@@ -82,7 +82,12 @@ from ivn.knowledge.corrections import angle_deg
 from ivn.mesh_qc import MeshError, check_mesh
 from ivn.mesh_selfint import TriangleBVH
 from ivn.multi_implant import CommonPathCheck, ImplantSite, check_common_insertion_path
-from ivn.safety_link import SafetyLinkConfig, measure_safety
+from ivn.safety_link import (
+    SafetyLinkConfig,
+    drill_envelope_diameter_mm,
+    drill_tip_extent_mm,
+    measure_safety,
+)
 from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
@@ -802,6 +807,14 @@ class _NormalizedCatalogItem:
     diameter_mm: float
     length_mm: float
     price_item_key: str | None
+    apex_diameter_mm: float | None = None
+
+    @property
+    def envelope_diameter_mm(self) -> float:
+        """Conservative cylindrical envelope diameter covering both platform and apex (P0-02)."""
+        if self.apex_diameter_mm is None:
+            return self.diameter_mm
+        return max(self.diameter_mm, self.apex_diameter_mm)
 
 
 @dataclass(frozen=True)
@@ -1032,6 +1045,29 @@ def _extract_catalog_items(
             f"catalog[{idx}].diameter_mm",
             strictly_greater_than=0.0,
         )
+        raw_apex = getattr(item, "apex_diameter_mm", None)
+        raw_apical = getattr(item, "apical_diameter_mm", None)
+        apex_diameter_mm: float | None = None
+        if raw_apex is not None:
+            apex_diameter_mm = _require_finite_float(
+                raw_apex,
+                f"catalog[{idx}].apex_diameter_mm",
+                strictly_greater_than=0.0,
+            )
+        if raw_apical is not None:
+            apical_val = _require_finite_float(
+                raw_apical,
+                f"catalog[{idx}].apical_diameter_mm",
+                strictly_greater_than=0.0,
+            )
+            if apex_diameter_mm is not None and not math.isclose(
+                apex_diameter_mm, apical_val, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise PlannerError(
+                    f"catalog[{idx}]: xung đột giữa apex_diameter_mm={apex_diameter_mm} "
+                    f"và apical_diameter_mm={apical_val}"
+                )
+            apex_diameter_mm = apical_val
         length_mm = _require_finite_float(
             getattr(item, "length_mm", None),
             f"catalog[{idx}].length_mm",
@@ -1053,6 +1089,7 @@ def _extract_catalog_items(
                 diameter_mm=diameter_mm,
                 length_mm=length_mm,
                 price_item_key=price_item_key,
+                apex_diameter_mm=apex_diameter_mm,
             )
         )
 
@@ -1266,6 +1303,54 @@ def _lps_to_index_fast(pts: np.ndarray, inv_affine: np.ndarray) -> np.ndarray:
     return pts2 @ inv_affine[:3, :3].T + inv_affine[:3, 3]
 
 
+def _cylinder_fov_gap_mm(
+    entry_lps: tuple[float, float, float],
+    apex_lps: tuple[float, float, float],
+    radius_mm: float,
+    vol_shape_kji: tuple[int, int, int],
+    inv_affine: np.ndarray,
+) -> float:
+    """Exact analytic signed FOV margin (mm) of a finite cylinder across all 3 grid axes (SE(3)-invariant, P1-04).
+
+    Projects both circular end-disks along every voxel-grid axis normal via
+    ``r * sqrt(max(0, ||g_m||^2 - (g_m . axis)^2))`` in index space, avoiding rotational flips
+    from discrete angular surface sampling. Positive/zero means fully inside ``[0, shape - 1]``.
+    """
+    p0 = np.asarray(entry_lps, dtype=np.float64)
+    p1 = np.asarray(apex_lps, dtype=np.float64)
+    d = p1 - p0
+    length = float(np.linalg.norm(d))
+    if not math.isfinite(length) or length <= 1e-12 or not math.isfinite(radius_mm) or radius_mm <= 0.0:
+        return -math.inf
+    u = d / length
+    ends = _lps_to_index_fast(np.vstack((p0, p1)), inv_affine)
+    if not np.all(np.isfinite(ends)):
+        return -math.inf
+    g = inv_affine[:3, :3]
+    g_norm2 = np.sum(g * g, axis=1)
+    g_dot_u = g @ u
+    radial_idx = float(radius_mm) * np.sqrt(np.maximum(0.0, g_norm2 - g_dot_u * g_dot_u))
+    nk, nj, ni = vol_shape_kji
+    upper_idx = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    lo_margin_idx = np.min(ends, axis=0) - radial_idx
+    hi_margin_idx = upper_idx - (np.max(ends, axis=0) + radial_idx)
+    min_margin_idx = np.minimum(lo_margin_idx, hi_margin_idx)
+    inv_gnorm = 1.0 / np.sqrt(np.maximum(1e-30, g_norm2))
+    gap_mm = float(np.min(min_margin_idx * inv_gnorm))
+    return gap_mm if math.isfinite(gap_mm) else -math.inf
+
+
+def _cylinder_in_fov_analytic(
+    entry_lps: tuple[float, float, float],
+    apex_lps: tuple[float, float, float],
+    radius_mm: float,
+    vol_shape_kji: tuple[int, int, int],
+    inv_affine: np.ndarray,
+) -> bool:
+    gap_mm = _cylinder_fov_gap_mm(entry_lps, apex_lps, radius_mm, vol_shape_kji, inv_affine)
+    return math.isfinite(gap_mm) and gap_mm >= -1e-12
+
+
 def _compute_batch_roi_ijk(
     poses: list[_PoseSpec],
     catalog_items: list[_NormalizedCatalogItem],
@@ -1273,15 +1358,36 @@ def _compute_batch_roi_ijk(
     inv_affine: np.ndarray,
     spacing: tuple[float, float, float],
     measurement: MeasurementConfig,
+    safety: SafetyLinkConfig | None = None,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Tính hộp bao voxel ``((lo_i, lo_j, lo_k), (hi_i, hi_j, hi_k))`` bao các ứng viên trong FOV + đệm."""
     nk, nj, ni = vol_shape_kji
     shape_ijk = np.array([ni, nj, nk], dtype=np.int64)
     shape_f = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
 
-    max_r = max(it.diameter_mm for it in catalog_items) * 0.5
+    max_r = max(it.envelope_diameter_mm for it in catalog_items) * 0.5
     max_l = max(it.length_mm for it in catalog_items)
     min_l = min(it.length_mm for it in catalog_items)
+
+    drill_extents: dict[str, float] = {}
+    if safety is not None and safety.canal is not None and safety.canal.drill is not None:
+        drill_cfg = safety.canal.drill
+        for it in catalog_items:
+            dummy_plan = ImplantPlan(
+                implant_kind=it.implant_kind,
+                diameter_mm=it.diameter_mm,
+                length_mm=it.length_mm,
+                platform_lps=(0.0, 0.0, 0.0),
+                axis_lps=(0.0, 0.0, 1.0),
+                graft_type="none",
+                catalog_ref=it.ref,
+            )
+            d_ext, _ = drill_tip_extent_mm(dummy_plan, drill_cfg)
+            d_diam = drill_envelope_diameter_mm(dummy_plan, drill_cfg, apex_diameter_mm=it.apex_diameter_mm)
+            max_r = max(max_r, 0.5 * d_diam)
+            if d_ext is not None:
+                drill_extents[it.ref] = d_ext
+                max_l = max(max_l, d_ext)
 
     in_fov_ends: list[np.ndarray] = []
     for p in poses:
@@ -1300,10 +1406,13 @@ def _compute_batch_roi_ijk(
             in_fov_ends.append(max_apex)
         else:
             for it in catalog_items:
-                cand_apex = p_arr + it.length_mm * a_arr
-                cand_ijk = _lps_to_index_fast(cand_apex, inv_affine)[0]
-                if np.all(cand_ijk >= 0.0) and np.all(cand_ijk <= shape_f):
-                    in_fov_ends.append(cand_apex)
+                for cand_l in (it.length_mm, drill_extents.get(it.ref)):
+                    if cand_l is None:
+                        continue
+                    cand_apex = p_arr + cand_l * a_arr
+                    cand_ijk = _lps_to_index_fast(cand_apex, inv_affine)[0]
+                    if np.all(cand_ijk >= 0.0) and np.all(cand_ijk <= shape_f):
+                        in_fov_ends.append(cand_apex)
 
     if not in_fov_ends:
         return (0, 0, 0), (0, 0, 0)
@@ -1562,7 +1671,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     # 6. Generate deterministic seed-free pose list and compute batch union ROI bbox.
     poses = _generate_poses(prosthetic, search_grid, b_hat, m_hat, a_hat, tilt_pairs)
     roi_lo_ijk, roi_hi_ijk = _compute_batch_roi_ijk(
-        poses, catalog_items, vol.data.shape, inv_affine, spacing, measurement
+        poses, catalog_items, vol.data.shape, inv_affine, spacing, measurement, safety=config.safety
     )
     roi_bbox_ijk = (roi_lo_ijk, roi_hi_ijk)
 
@@ -1679,6 +1788,13 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
 
+    drill_mask_enabled = (
+        canal_lm is not None
+        and config.safety is not None
+        and config.safety.canal is not None
+        and config.safety.canal.drill is not None
+    )
+
     pose_item_cache: dict[
         tuple[str, int],
         tuple[
@@ -1688,10 +1804,12 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             tuple[float | None, float | None, bool | None, float | None],
             tuple[float | None, float | None, bool | None, float | None],
             tuple[float | None, ...],
+            tuple[float | None, float | None, bool | None],
         ],
     ] = {}
 
     for item in catalog_items:
+        env_diameter_mm = item.envelope_diameter_mm
         for pose in poses:
             p = pose.platform_lps
             ax = pose.plan_axis_lps
@@ -1703,12 +1821,17 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             imp = Implant(
                 entry_lps=p,
                 apex_lps=apex_lps,
-                diameter_mm=item.diameter_mm,
+                diameter_mm=env_diameter_mm,
                 catalog_ref=item.ref,
             )
-            surf_pts = implant_surface_points(imp, step_mm=measurement.surface_step_mm)
-            ijk_pts = vol.lps_to_index(surf_pts)
-            in_fov = bool(np.all(ijk_pts >= 0.0) and np.all(ijk_pts <= shape_ijk - 1.0))
+            # P1-04: Exact SE(3)-invariant analytic cylinder FOV containment before sampling.
+            in_fov = _cylinder_in_fov_analytic(
+                p, apex_lps, 0.5 * env_diameter_mm, vol.data.shape, inv_affine
+            )
+            if in_fov:
+                surf_pts = implant_surface_points(imp, step_mm=measurement.surface_step_mm)
+                ijk_pts = vol.lps_to_index(surf_pts)
+                in_fov = bool(np.all(ijk_pts >= -1e-12) and np.all(ijk_pts <= shape_ijk - 1.0 + 1e-12))
 
             if in_fov:
                 canal_res = _eval_clearance_optional(
@@ -1752,6 +1875,53 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 roots_res = (None, None, None, None)
                 containment_tuple = tuple(None for _ in prepared_scenarios)
 
+            # P0-03: Extended drill solid measured against the supplied canal mask (with analytic FOV check).
+            drill_mask_res: tuple[float | None, float | None, bool | None] = (None, None, None)
+            if drill_mask_enabled:
+                assert config.safety is not None and config.safety.canal is not None and config.safety.canal.drill is not None
+                drill_cfg = config.safety.canal.drill
+                pose_plan = ImplantPlan(
+                    implant_kind=item.implant_kind,
+                    diameter_mm=item.diameter_mm,
+                    length_mm=item.length_mm,
+                    platform_lps=p,
+                    axis_lps=pose.axis_lps,
+                    graft_type="none",
+                    catalog_ref=item.ref,
+                )
+                drill_ext, _ = drill_tip_extent_mm(pose_plan, drill_cfg)
+                if drill_ext is not None:
+                    drill_diam = drill_envelope_diameter_mm(
+                        pose_plan, drill_cfg, apex_diameter_mm=item.apex_diameter_mm
+                    )
+                    drill_apex_lps = (
+                        p[0] + ax[0] * drill_ext,
+                        p[1] + ax[1] * drill_ext,
+                        p[2] + ax[2] * drill_ext,
+                    )
+                    drill_in_fov = _cylinder_in_fov_analytic(
+                        p, drill_apex_lps, 0.5 * drill_diam, vol.data.shape, inv_affine
+                    )
+                    if drill_in_fov:
+                        drill_imp = Implant(
+                            entry_lps=p,
+                            apex_lps=drill_apex_lps,
+                            diameter_mm=drill_diam,
+                            catalog_ref=item.ref,
+                        )
+                        d_surf = implant_surface_points(drill_imp, step_mm=measurement.surface_step_mm)
+                        d_ijk = vol.lps_to_index(d_surf)
+                        if bool(np.all(d_ijk >= -1e-12) and np.all(d_ijk <= shape_ijk - 1.0 + 1e-12)):
+                            dm_val, dm_eff, dm_col, _ = _eval_clearance_optional(
+                                canal_eval,
+                                drill_imp,
+                                error_budget_mm=measurement.error_budget_mm,
+                                surface_pts=d_surf,
+                                ijk_pts=d_ijk,
+                                surface_step_mm=measurement.surface_step_mm,
+                            )
+                            drill_mask_res = (dm_val, dm_eff, dm_col)
+
             pose_item_cache[(item.ref, pose.pose_idx)] = (
                 imp,
                 in_fov,
@@ -1759,6 +1929,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 sinus_res,
                 roots_res,
                 containment_tuple,
+                drill_mask_res,
             )
 
     # 11. Assemble Candidates in exact deterministic order: scenario -> catalog -> pose.
@@ -1784,7 +1955,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 validated_price_catalog=validated_price_catalog,
             )
             for pose in poses:
-                imp, in_fov, canal_res, sinus_res, roots_res, containment_tuple = pose_item_cache[
+                imp, in_fov, canal_res, sinus_res, roots_res, containment_tuple, drill_mask_res = pose_item_cache[
                     (item.ref, pose.pose_idx)
                 ]
                 clr_canal, clr_canal_eff, col_canal, disc_canal = canal_res
@@ -1866,7 +2037,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                         prof, min_buccal_bone, min_lingual_bone = cached_w
                         defs = width_deficit(prof, imp.diameter_mm, measurement.min_wall_mm)
                         if all(row["deficit_mm"] is not None for row in defs):
-                            radius = item.diameter_mm * 0.5
+                            radius = item.envelope_diameter_mm * 0.5
                             buccal_wall_mm = float(round(min_buccal_bone - radius, 3) + 0.0)
                             lingual_wall_mm = float(round(min_lingual_bone - radius, 3) + 0.0)
                             min_bone_wall_mm = float(min(buccal_wall_mm, lingual_wall_mm))
@@ -1912,7 +2083,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                                             platform_lps=pose.platform_lps,
                                             axis_lps=pose.plan_axis_lps,
                                             length_mm=item.length_mm,
-                                            radius_mm=0.5 * item.diameter_mm,
+                                            radius_mm=0.5 * item.envelope_diameter_mm,
                                         )
                                     )
                                 except (SinusError, GeometryError):
@@ -1977,6 +2148,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
 
                 if config.safety is not None:
                     # K10 opt-in: cùng một hàm đo với adapter (ivn.safety_link) -> parity ở biên.
+                    dm_val, dm_eff, dm_col = drill_mask_res
                     metrics.update(
                         measure_safety(
                             plan,
@@ -1984,6 +2156,11 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                             error_budget_mm=measurement.error_budget_mm,
                             mask_canal_effective_mm=clr_canal_eff,
                             mask_canal_supplied=canal_lm is not None,
+                            drill_mask_canal_mm=dm_val,
+                            drill_mask_canal_effective_mm=dm_eff,
+                            drill_mask_canal_collision=dm_col,
+                            drill_mask_canal_supplied=drill_mask_enabled,
+                            apex_diameter_mm=item.apex_diameter_mm,
                         ).metrics
                     )
 

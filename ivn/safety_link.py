@@ -237,6 +237,25 @@ def _implant_of(plan: ImplantPlan, apex_diameter_mm: Optional[float]) -> Implant
     )
 
 
+def drill_envelope_diameter_mm(
+    plan: ImplantPlan,
+    drill: DrillSafetyConfig,
+    *,
+    apex_diameter_mm: Optional[float] = None,
+) -> float:
+    """Đường kính bao mũi khoan (mm): tôn trọng ``drill_diameter_mm`` nếu có, mặc định lấy bao tối đa của implant."""
+    if not isinstance(plan, ImplantPlan):
+        raise SafetyLinkError("plan: cần ImplantPlan")
+    if not isinstance(drill, DrillSafetyConfig):
+        raise SafetyLinkError("drill: cần DrillSafetyConfig")
+    if drill.drill_diameter_mm is not None:
+        return float(drill.drill_diameter_mm)
+    if apex_diameter_mm is not None:
+        ap = _finite(apex_diameter_mm, "apex_diameter_mm", positive=True)
+        return float(max(plan.diameter_mm, ap))
+    return float(plan.diameter_mm)
+
+
 def drill_tip_extent_mm(plan: ImplantPlan, drill: DrillSafetyConfig) -> Tuple[Optional[float], str]:
     """Quãng mũi khoan nhô qua platform dọc trục (mm) khi khoan hết cỡ, hoặc ``(None, lý do)``.
 
@@ -264,18 +283,32 @@ def measure_safety(
     error_budget_mm: float,
     mask_canal_effective_mm: Optional[float] = None,
     mask_canal_supplied: bool = False,
+    drill_mask_canal_mm: Optional[float] = None,
+    drill_mask_canal_effective_mm: Optional[float] = None,
+    drill_mask_canal_collision: Optional[bool] = None,
+    drill_mask_canal_supplied: bool = False,
+    apex_diameter_mm: Optional[float] = None,
 ) -> SafetyMetrics:
     """Đo mọi metric an toàn đã bật cho một ``ImplantPlan``.
 
     ``mask_canal_effective_mm`` / ``mask_canal_supplied``: giá trị ``clearance_canal_effective_mm``
-    từ mask (K7) của đường cũ. ``clearance_canal_min_effective_mm`` = min của mọi nguồn khoảng cách
-    ống ĐÃ ĐƯỢC CẤP; nguồn đã cấp mà không đo được -> cả giá trị tổng hợp là ``None`` (fail closed,
-    không lờ nguồn hỏng). Mọi giá trị ``*_effective_mm`` đã trừ ``error_budget_mm``.
+    từ mask (K7) của đường cũ. ``drill_mask_canal_*`` / ``drill_mask_canal_supplied``: số đo mũi khoan
+    kéo dài tới đầu mũi so với mask ống thần kinh (P0-03). ``clearance_canal_min_effective_mm`` = min
+    của mọi nguồn khoảng cách ống ĐÃ ĐƯỢC CẤP (thân-mask, thân-path, mũi-mask, mũi-path); nguồn đã cấp
+    mà không đo được -> giá trị tương ứng và tổng hợp là ``None`` (fail closed, không lờ nguồn hỏng).
+    Mọi giá trị ``*_effective_mm`` đã trừ ``error_budget_mm``.
     """
     if not isinstance(plan, ImplantPlan):
         raise SafetyLinkError("plan: cần ImplantPlan")
     if not isinstance(config, SafetyLinkConfig):
         raise SafetyLinkError("config: cần SafetyLinkConfig")
+    if not isinstance(mask_canal_supplied, bool):
+        raise SafetyLinkError("mask_canal_supplied: cần bool")
+    if not isinstance(drill_mask_canal_supplied, bool):
+        raise SafetyLinkError("drill_mask_canal_supplied: cần bool")
+    explicit_apex_d: Optional[float] = None
+    if apex_diameter_mm is not None:
+        explicit_apex_d = _finite(apex_diameter_mm, "apex_diameter_mm", positive=True)
     item = None
     if (config.catalog_review is None and config.canal is not None and config.canal.drill is not None
             and config.canal.drill.kit.kit_ref is not None):
@@ -289,6 +322,10 @@ def measure_safety(
                 item = config.catalog_review.implant_for(plan)
         except (CatalogError, GuideError) as exc:
             raise SafetyLinkError(str(exc)) from exc
+    if item is not None and explicit_apex_d is not None:
+        if not math.isclose(float(item.apex_diameter_mm), explicit_apex_d, rel_tol=1e-9, abs_tol=1e-9):
+            raise SafetyLinkError("apex_diameter_mm không khớp catalog_review")
+    eff_apex_d: Optional[float] = float(item.apex_diameter_mm) if item is not None else explicit_apex_d
     budget = _finite(error_budget_mm, "error_budget_mm", non_negative=True)
     out: Dict[str, Any] = {}
     why: Dict[str, str] = {}
@@ -318,7 +355,7 @@ def measure_safety(
 
         # 1. thân implant ↔ đường ống (cận dưới bảo thủ, KHÔNG dùng clearance_estimate_mm)
         try:
-            implant = _implant_of(plan, item.apex_diameter_mm if item is not None else None)
+            implant = _implant_of(plan, eff_apex_d)
             res = implant_canal_clearance_from_implant(path, implant)
         except GeometryError as exc:
             for k in CANAL_PATH_METRICS:
@@ -331,16 +368,17 @@ def measure_safety(
             out["collision_canal_path"] = bool(res.collides)
             eff_sources.append(out["clearance_canal_path_effective_mm"])
 
-        # 2. mũi khoan tới đầu mũi
+        # 2. mũi khoan tới đầu mũi (đường ống VÀ mask ống nếu đã cấp)
         if canal.drill is not None:
             drill = canal.drill
             extent, reason = drill_tip_extent_mm(plan, drill)
             d_val: Optional[float] = None
             d_col: Optional[bool] = None
+            d_reason = ""
             if extent is None:
-                why["clearance_drill_canal_mm"] = reason
+                d_reason = reason
             else:
-                diameter = plan.diameter_mm if drill.drill_diameter_mm is None else drill.drill_diameter_mm
+                diameter = drill_envelope_diameter_mm(plan, drill, apex_diameter_mm=eff_apex_d)
                 try:
                     dres = implant_canal_clearance_mm(
                         path,
@@ -350,16 +388,53 @@ def measure_safety(
                         radius_mm=float(diameter) / 2.0,
                     )
                 except GeometryError as exc:
-                    why["clearance_drill_canal_mm"] = "không đo được khoảng cách mũi khoan–ống: %s" % exc
+                    d_reason = "không đo được khoảng cách mũi khoan–ống: %s" % exc
                 else:
                     d_val, d_col = float(dres.clearance_mm), bool(dres.collides)
-            out["clearance_drill_canal_mm"] = d_val
-            out["clearance_drill_canal_effective_mm"] = None if d_val is None else d_val - budget
-            out["collision_drill_canal"] = d_col
-            if d_val is None:
-                why["clearance_drill_canal_effective_mm"] = why["clearance_drill_canal_mm"]
-                why["collision_drill_canal"] = why["clearance_drill_canal_mm"]
-            eff_sources.append(out["clearance_drill_canal_effective_mm"])
+
+            dm_supplied = drill_mask_canal_supplied or any(
+                x is not None for x in (drill_mask_canal_mm, drill_mask_canal_effective_mm, drill_mask_canal_collision)
+            )
+            if dm_supplied:
+                dm_val: Optional[float] = None
+                if drill_mask_canal_mm is not None:
+                    fv = _as_float(drill_mask_canal_mm, "drill_mask_canal_mm")
+                    dm_val = fv if math.isfinite(fv) else None
+                dm_eff: Optional[float] = None
+                if drill_mask_canal_effective_mm is not None:
+                    fe = _as_float(drill_mask_canal_effective_mm, "drill_mask_canal_effective_mm")
+                    dm_eff = fe if math.isfinite(fe) else None
+                dm_col: Optional[bool] = None
+                if drill_mask_canal_collision is not None:
+                    if not isinstance(drill_mask_canal_collision, _BOOL_TYPES):
+                        raise SafetyLinkError(
+                            "drill_mask_canal_collision: cần bool hoặc None, nhận %r" % (drill_mask_canal_collision,)
+                        )
+                    dm_col = bool(drill_mask_canal_collision)
+
+                if d_val is None or d_col is None or dm_val is None or dm_eff is None or dm_col is None:
+                    out_d_val = None
+                    out_d_eff = None
+                    out_d_col = None
+                    fail_why = d_reason or "không đo được khoảng cách mũi khoan tới mask ống thần kinh"
+                    for k in DRILL_METRICS:
+                        why[k] = fail_why
+                else:
+                    out_d_val = min(d_val, dm_val)
+                    out_d_eff = min(d_val - budget, dm_eff)
+                    out_d_col = bool(d_col or dm_col)
+            else:
+                out_d_val = d_val
+                out_d_eff = None if d_val is None else d_val - budget
+                out_d_col = d_col
+                if out_d_val is None:
+                    for k in DRILL_METRICS:
+                        why[k] = d_reason
+
+            out["clearance_drill_canal_mm"] = out_d_val
+            out["clearance_drill_canal_effective_mm"] = out_d_eff
+            out["collision_drill_canal"] = out_d_col
+            eff_sources.append(out_d_eff)
 
         if any(s is None for s in eff_sources):
             out["clearance_canal_min_effective_mm"] = None
@@ -372,6 +447,8 @@ def measure_safety(
         try:
             if item is not None:
                 cand = ImplantSolid.from_plan(plan, _CANDIDATE_SOLID_ID, catalog_item=item)
+            elif eff_apex_d is not None:
+                cand = ImplantSolid.from_plan(plan, _CANDIDATE_SOLID_ID, apex_diameter_mm=eff_apex_d)
             else:
                 # Fresh planner candidates have only the cylindrical envelope.
                 cand = ImplantSolid.cylinder(_CANDIDATE_SOLID_ID, plan.platform_lps, plan.axis_lps,
@@ -400,22 +477,71 @@ def measure_safety(
 # ---------------------------------------------------------------------------
 # Ràng buộc: ngưỡng do người dùng cấp, thiếu -> raise
 # ---------------------------------------------------------------------------
-def require_constraints_for(metric_names: Iterable[str], constraints: Sequence[Any]) -> None:
-    """Raise ``SafetyLinkError`` nếu bất kỳ metric nào trong ``metric_names`` không có ``Constraint``.
+def _enforces_finite_lower_bound(constraint: Any) -> bool:
+    op = getattr(constraint, "op", None)
+    if op not in (">=", ">"):
+        return False
+    val = getattr(constraint, "value", None)
+    if isinstance(val, _BOOL_TYPES) or not isinstance(val, _REAL):
+        return False
+    try:
+        fv = float(val)
+    except OverflowError:
+        return False
+    return math.isfinite(fv)
 
-    Dùng khi đã bật khoảng cách ống / mũi khoan: một số đo không có ngưỡng của người dùng thì
-    không được coi là một kiểm tra an toàn. Chỉ xét metric khoảng cách (``clearance_*``) và cờ
-    cặp (``pair_violation_count``); ``collision_*``/``pair_overlap`` là cờ phụ.
+
+def _enforces_zero_pair_violations(constraint: Any) -> bool:
+    op = getattr(constraint, "op", None)
+    val = getattr(constraint, "value", None)
+    if isinstance(val, _BOOL_TYPES) or not isinstance(val, _REAL):
+        return False
+    try:
+        fv = float(val)
+    except OverflowError:
+        return False
+    if not math.isfinite(fv):
+        return False
+    if op == "==":
+        return fv == 0.0
+    if op == "<=":
+        return 0.0 <= fv < 1.0
+    if op == "<":
+        return 0.0 < fv <= 1.0
+    return False
+
+
+def require_constraints_for(metric_names: Iterable[str], constraints: Sequence[Any]) -> None:
+    """Raise ``SafetyLinkError`` nếu bất kỳ metric an toàn bắt buộc nào thiếu ngưỡng hợp lệ.
+
+    Dùng khi đã bật khoảng cách ống / mũi khoan / cặp implant: một số đo không có ràng buộc đúng
+    ngữ nghĩa an toàn (cận dưới hữu hạn ``>=``/``>`` cho ``clearance_*``; cưỡng chế 0 vi phạm
+    ``== 0`` / ``<= 0`` / ``< 1`` cho ``pair_violation_count``) thì không được coi là kiểm tra an toàn.
+    Các ràng buộc bổ sung khác có thể cùng tồn tại miễn có ít nhất một ràng buộc hiệu lực.
     """
-    have = {getattr(c, "metric", None) for c in constraints}
+    by_metric: Dict[str, list] = {}
+    for c in constraints:
+        m = getattr(c, "metric", None)
+        if isinstance(m, str):
+            by_metric.setdefault(m, []).append(c)
     required = [
         n for n in metric_names
         if n.startswith("clearance_") or n == "pair_violation_count"
     ]
-    missing = sorted(n for n in required if n not in have)
-    if missing:
+    missing_or_invalid: list = []
+    for n in required:
+        rules = by_metric.get(n, ())
+        if n.startswith("clearance_"):
+            if not any(_enforces_finite_lower_bound(c) for c in rules):
+                missing_or_invalid.append(n)
+        elif n == "pair_violation_count":
+            if not any(_enforces_zero_pair_violations(c) for c in rules):
+                missing_or_invalid.append(n)
+    if missing_or_invalid:
         raise SafetyLinkError(
-            "thiếu Constraint (ngưỡng do người dùng cấp) cho metric đã bật: %s" % ", ".join(missing)
+            "thiếu hoặc sai ngữ nghĩa Constraint an toàn cho metric đã bật "
+            "(cần >=/> hữu hạn cho clearance_* và ==0/<=0/<1 cho pair_violation_count): %s"
+            % ", ".join(sorted(missing_or_invalid))
         )
 
 
@@ -431,6 +557,7 @@ __all__ = [
     "PairSafetyConfig",
     "SafetyLinkConfig",
     "SafetyMetrics",
+    "drill_envelope_diameter_mm",
     "drill_tip_extent_mm",
     "measure_safety",
     "require_constraints_for",
