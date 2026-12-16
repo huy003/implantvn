@@ -5,10 +5,13 @@ Thuần Python. Không có đề xuất AI cho ca thật: ứng viên duy nhất
 """
 from __future__ import annotations
 
+import json
+import math
 import tempfile
+from dataclasses import fields as _dc_fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .implant_edit import (
     EditPose,
@@ -591,3 +594,345 @@ def export_real_xnav(session: Any, dest_dir: Path, actor: str) -> Dict[str, Path
         implant_id="doctor-placed", platform_lps=pose.platform_lps, axis_lps=pose.axis_lps, diameter_mm=pose.diameter_mm,
         length_mm=pose.length_mm, catalog_ref=pose.catalog_ref, image_affine_lps=b.volume_affine_lps,
     )
+
+
+# ---------------------------------------------------------------------------
+# V2-93: Tamper-proof, PHI-free multi-implant parallelism & papilla QC summary
+# ---------------------------------------------------------------------------
+def _summary_strict_real(value: Any, name: str) -> float:
+    import numpy as np
+
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Trường '{name}' không chấp nhận kiểu boolean")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise ValueError(f"Trường '{name}' không chấp nhận số phức")
+    if not (type(value) in (int, float) or isinstance(value, (np.integer, np.floating))):
+        raise ValueError(f"Trường '{name}' phải là số thực hữu hạn")
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"Trường '{name}' vượt phạm vi float64 hoặc không hợp lệ") from None
+    if not math.isfinite(fv):
+        raise ValueError(f"Trường '{name}' phải hữu hạn (từ chối NaN/Inf)")
+    return fv
+
+
+def _summary_strict_clean_str(value: Any, name: str) -> str:
+    """Enforce exact plain ``str`` (reject EvilStr), control-char/PHI/path/F06 free, 0 PHI echo."""
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.multi_implant import _par_phi_or_path_kind
+
+    if type(value) is not str:
+        raise ValueError(f"Trường '{name}' phải là chuỗi str thuần (từ chối lớp con/EvilStr)")
+    if not value.strip() or value != value.strip():
+        raise ValueError(f"Trường '{name}' không được rỗng hoặc có khoảng trắng đầu/cuối")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Trường '{name}' chứa ký tự điều khiển không hợp lệ")
+    phi_kind = _par_phi_or_path_kind(value)
+    if phi_kind is not None:
+        raise ValueError(
+            f"Từ chối trường '{name}': phát hiện dữ liệu nghi là PHI hoặc đường dẫn ({phi_kind}); không lặp lại giá trị"
+        )
+    try:
+        reject_quantitative_density(value, _path=name)
+    except BoneQualityError:
+        raise ValueError(
+            f"Từ chối trường '{name}': chứa thuật ngữ mật độ định lượng bị cấm theo F06; không lặp lại giá trị"
+        ) from None
+    return value
+
+
+def _summary_strict_vec3(value: Any, name: str) -> Tuple[float, float, float]:
+    if type(value) is not tuple or len(value) != 3:
+        raise ValueError(f"Trường '{name}' phải là tuple đúng 3 số thực hữu hạn")
+    return (
+        _summary_strict_real(value[0], f"{name}[0]"),
+        _summary_strict_real(value[1], f"{name}[1]"),
+        _summary_strict_real(value[2], f"{name}[2]"),
+    )
+
+
+def multi_implant_parallelism_summary(report: Any) -> Dict[str, Any]:
+    """Build a strictly read-only, tamper-proof, PHI-free, ``allow_nan=False`` UI/report summary
+    from a ``MultiImplantParallelismReport``.
+
+    Independently enforces exact runtime dataclass types (rejecting subclasses and ``object.__setattr__``
+    attribute/method shadowing), scans all string IDs/reasons against PHI markers & file paths with
+    zero PHI echo, rejects ``EvilStr`` / ``bool`` / ``np.bool_`` / ``NaN`` / ``Inf`` / overflow, and
+    independently recomputes & cross-verifies every child pair item and top-level aggregate/status
+    from ``report.implants`` and the caller-supplied thresholds. Never mutates ``ReviewGraph``.
+    """
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.multi_implant import (
+        COORD_MAX_MM,
+        SIZE_MAX_MM,
+        SIZE_MIN_MM,
+        ImplantPairParallelismItem,
+        ImplantParallelismInput,
+        MultiImplantError,
+        MultiImplantParallelismReport,
+        _MAX_PARALLELISM_IMPLANTS,
+        evaluate_multi_implant_parallelism_and_crestal_spacing,
+    )
+
+    if type(report) is not MultiImplantParallelismReport:
+        raise ValueError(
+            "report phải là đúng kiểu MultiImplantParallelismReport (từ chối lớp con hoặc đối tượng giả mạo)"
+        )
+    report_fields = {f.name for f in _dc_fields(MultiImplantParallelismReport)}
+    raw_report_dict = object.__getattribute__(report, "__dict__")
+    if set(raw_report_dict.keys()) != report_fields:
+        raise ValueError("MultiImplantParallelismReport chứa thuộc tính lạ hoặc phương thức bị ghi đè")
+
+    # 1. Governance metadata locks (never approved by AI).
+    if type(report.label) is not str or report.label != "ESTIMATED":
+        raise ValueError("report.label bắt buộc là 'ESTIMATED'")
+    if type(report.review_status) is not str or report.review_status != "draft_ai":
+        raise ValueError("report.review_status bắt buộc là 'draft_ai'")
+    if type(report.requires_doctor_confirmation) is not bool or report.requires_doctor_confirmation is not True:
+        raise ValueError("report.requires_doctor_confirmation bắt buộc là True")
+
+    # 2. Validate exact types, __dict__ keys, PHI/EvilStr, and numeric finiteness on every child input.
+    if type(report.implants) is not tuple or not (2 <= len(report.implants) <= _MAX_PARALLELISM_IMPLANTS):
+        raise ValueError("report.implants phải là tuple gồm 2..64 ImplantParallelismInput")
+    n = len(report.implants)
+    imp_fields = {f.name for f in _dc_fields(ImplantParallelismInput)}
+    validated_inputs: List[ImplantParallelismInput] = []
+    seen_ids: set = set()
+    for idx, imp in enumerate(report.implants):
+        if type(imp) is not ImplantParallelismInput:
+            raise ValueError(f"report.implants[{idx}] phải là đúng kiểu ImplantParallelismInput")
+        if set(object.__getattribute__(imp, "__dict__").keys()) != imp_fields:
+            raise ValueError(f"report.implants[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
+        cid = _summary_strict_clean_str(imp.implant_id, f"implants[{idx}].implant_id")
+        if cid in seen_ids:
+            raise ValueError("report.implants chứa implant_id trùng lặp")
+        seen_ids.add(cid)
+        plat = _summary_strict_vec3(imp.platform_lps, f"implants[{idx}].platform_lps")
+        if max(abs(plat[0]), abs(plat[1]), abs(plat[2])) > COORD_MAX_MM:
+            raise ValueError(f"report.implants[{idx}].platform_lps vượt miền tọa độ hợp lệ")
+        ax = _summary_strict_vec3(imp.axis_lps, f"implants[{idx}].axis_lps")
+        ax_n = math.hypot(ax[0], ax[1], ax[2])
+        if not math.isfinite(ax_n) or abs(ax_n - 1.0) > 1e-6:
+            raise ValueError(f"report.implants[{idx}].axis_lps không phải vector đơn vị")
+        diam = _summary_strict_real(imp.platform_diameter_mm, f"implants[{idx}].platform_diameter_mm")
+        if not (SIZE_MIN_MM < diam <= SIZE_MAX_MM):
+            raise ValueError(f"report.implants[{idx}].platform_diameter_mm ngoài miền kích thước hợp lệ")
+        fdi_val = imp.site_fdi
+        if fdi_val is not None and type(fdi_val) is not int:
+            raise ValueError(f"report.implants[{idx}].site_fdi phải là int thuần hoặc None")
+        validated_inputs.append(imp)
+
+    # 3. Validate thresholds & top-level scalar/tuple types.
+    t_straight = _summary_strict_real(report.max_straight_half_angle_deg, "max_straight_half_angle_deg")
+    t_angled = _summary_strict_real(report.max_angled_half_angle_deg, "max_angled_half_angle_deg")
+    t_edge = _summary_strict_real(report.min_inter_implant_edge_mm, "min_inter_implant_edge_mm")
+    t_vstep: Optional[float] = (
+        None
+        if report.max_vertical_step_mm is None
+        else _summary_strict_real(report.max_vertical_step_mm, "max_vertical_step_mm")
+    )
+    if not (0.0 <= t_straight <= t_angled < 90.0):
+        raise ValueError("Ngưỡng góc trong report không hợp lệ")
+    if not (0.0 <= t_edge <= COORD_MAX_MM):
+        raise ValueError("Ngưỡng khoảng cách bờ implant trong report không hợp lệ")
+    if t_vstep is not None and not (0.0 <= t_vstep <= COORD_MAX_MM):
+        raise ValueError("Ngưỡng bước đứng platform trong report không hợp lệ")
+
+    if type(report.implant_ids) is not tuple or len(report.implant_ids) != n:
+        raise ValueError("report.implant_ids không hợp lệ")
+    for idx, iid in enumerate(report.implant_ids):
+        _summary_strict_clean_str(iid, f"implant_ids[{idx}]")
+
+    draw_axis = _summary_strict_vec3(report.common_draw_axis_lps, "common_draw_axis_lps")
+    draw_n = math.hypot(draw_axis[0], draw_axis[1], draw_axis[2])
+    if not math.isfinite(draw_n) or abs(draw_n - 1.0) > 1e-6:
+        raise ValueError("report.common_draw_axis_lps không phải vector đơn vị")
+
+    if type(report.per_implant_divergence_deg) is not tuple or len(report.per_implant_divergence_deg) != n:
+        raise ValueError("report.per_implant_divergence_deg không khớp số lượng implant")
+    rep_divs = [
+        _summary_strict_real(v, f"per_implant_divergence_deg[{i}]")
+        for i, v in enumerate(report.per_implant_divergence_deg)
+    ]
+    rep_max_half = _summary_strict_real(report.max_half_angle_deg, "max_half_angle_deg")
+    rep_max_pair = _summary_strict_real(report.max_pairwise_divergence_deg, "max_pairwise_divergence_deg")
+    rep_min_edge = _summary_strict_real(report.min_platform_edge_clearance_mm, "min_platform_edge_clearance_mm")
+    rep_max_vstep = _summary_strict_real(report.max_vertical_step_mm_measured, "max_vertical_step_mm_measured")
+
+    if type(report.support_indices) is not tuple or not (1 <= len(report.support_indices) <= 3):
+        raise ValueError("report.support_indices không hợp lệ")
+    if any(type(si) is not int for si in report.support_indices):
+        raise ValueError("report.support_indices chỉ chấp nhận int thuần")
+
+    for str_field in ("status", "angle_status", "spacing_status"):
+        _summary_strict_clean_str(getattr(report, str_field), str_field)
+    if type(report.vertical_step_passed) is not bool or type(report.has_collision) is not bool:
+        raise ValueError("Cờ boolean tổng hợp trong report không hợp lệ")
+    if type(report.failure_reasons) is not tuple:
+        raise ValueError("report.failure_reasons phải là tuple chuỗi")
+    for r_idx, reason in enumerate(report.failure_reasons):
+        _summary_strict_clean_str(reason, f"failure_reasons[{r_idx}]")
+
+    # 4. Validate every child ImplantPairParallelismItem strictly.
+    expected_pair_count = n * (n - 1) // 2
+    if type(report.pairs) is not tuple or len(report.pairs) != expected_pair_count:
+        raise ValueError("report.pairs phải chứa đúng N*(N-1)/2 cặp ImplantPairParallelismItem")
+    pair_fields = {f.name for f in _dc_fields(ImplantPairParallelismItem)}
+    for idx, pair in enumerate(report.pairs):
+        if type(pair) is not ImplantPairParallelismItem:
+            raise ValueError(f"report.pairs[{idx}] phải là đúng kiểu ImplantPairParallelismItem")
+        if set(object.__getattribute__(pair, "__dict__").keys()) != pair_fields:
+            raise ValueError(f"report.pairs[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
+        _summary_strict_clean_str(pair.implant_id_a, f"pairs[{idx}].implant_id_a")
+        _summary_strict_clean_str(pair.implant_id_b, f"pairs[{idx}].implant_id_b")
+        _summary_strict_clean_str(pair.spacing_status, f"pairs[{idx}].spacing_status")
+        _summary_strict_real(pair.pairwise_divergence_deg, f"pairs[{idx}].pairwise_divergence_deg")
+        _summary_strict_real(pair.platform_center_distance_mm, f"pairs[{idx}].platform_center_distance_mm")
+        _summary_strict_real(pair.platform_edge_clearance_mm, f"pairs[{idx}].platform_edge_clearance_mm")
+        _summary_strict_real(pair.vertical_step_mm, f"pairs[{idx}].vertical_step_mm")
+        if (
+            type(pair.collision) is not bool
+            or type(pair.vertical_step_passed) is not bool
+            or type(pair.passed) is not bool
+        ):
+            raise ValueError(f"report.pairs[{idx}] chứa cờ không phải bool thuần")
+
+    # 5. Non-polymorphic structural validate + independent ground-truth recomputation & cross-check.
+    try:
+        MultiImplantParallelismReport.validate(report)
+        expected = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            validated_inputs,
+            max_straight_half_angle_deg=t_straight,
+            max_angled_half_angle_deg=t_angled,
+            min_inter_implant_edge_mm=t_edge,
+            max_vertical_step_mm=t_vstep,
+        )
+    except MultiImplantError:
+        raise ValueError("Báo cáo song song đa implant không vượt qua bước xác minh và tính lại độc lập") from None
+
+    if report.implant_ids != expected.implant_ids:
+        raise ValueError("report.implant_ids không khớp danh sách đã tính lại")
+    if not all(
+        math.isclose(a, b, rel_tol=0.0, abs_tol=1e-9)
+        for a, b in zip(draw_axis, expected.common_draw_axis_lps)
+    ):
+        raise ValueError("report.common_draw_axis_lps bị sai lệch so với nghiệm minimax độc lập")
+    if not all(
+        math.isclose(a, b, rel_tol=0.0, abs_tol=1e-9)
+        for a, b in zip(rep_divs, expected.per_implant_divergence_deg)
+    ):
+        raise ValueError("report.per_implant_divergence_deg không khớp giá trị tính lại")
+    if (
+        not math.isclose(rep_max_half, expected.max_half_angle_deg, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(rep_max_half, max(rep_divs), rel_tol=0.0, abs_tol=1e-9)
+    ):
+        raise ValueError("report.max_half_angle_deg mâu thuẫn với góc lệch từng implant")
+    if (
+        not math.isclose(rep_max_pair, expected.max_pairwise_divergence_deg, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(
+            rep_max_pair, max(p.pairwise_divergence_deg for p in report.pairs), rel_tol=0.0, abs_tol=1e-9
+        )
+    ):
+        raise ValueError("report.max_pairwise_divergence_deg mâu thuẫn với danh sách cặp")
+    if (
+        not math.isclose(rep_min_edge, expected.min_platform_edge_clearance_mm, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(
+            rep_min_edge, min(p.platform_edge_clearance_mm for p in report.pairs), rel_tol=0.0, abs_tol=1e-9
+        )
+    ):
+        raise ValueError("report.min_platform_edge_clearance_mm mâu thuẫn với danh sách cặp")
+    if (
+        not math.isclose(rep_max_vstep, expected.max_vertical_step_mm_measured, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(
+            rep_max_vstep, max(p.vertical_step_mm for p in report.pairs), rel_tol=0.0, abs_tol=1e-9
+        )
+    ):
+        raise ValueError("report.max_vertical_step_mm_measured mâu thuẫn với danh sách cặp")
+    if report.support_indices != expected.support_indices:
+        raise ValueError("report.support_indices không khớp tập hỗ trợ minimax")
+
+    for idx, (p, ep) in enumerate(zip(report.pairs, expected.pairs)):
+        if p.implant_id_a != ep.implant_id_a or p.implant_id_b != ep.implant_id_b:
+            raise ValueError(f"report.pairs[{idx}] sai cặp mã implant")
+        if (
+            not math.isclose(p.pairwise_divergence_deg, ep.pairwise_divergence_deg, rel_tol=0.0, abs_tol=1e-9)
+            or not math.isclose(p.platform_center_distance_mm, ep.platform_center_distance_mm, rel_tol=0.0, abs_tol=1e-9)
+            or not math.isclose(p.platform_edge_clearance_mm, ep.platform_edge_clearance_mm, rel_tol=0.0, abs_tol=1e-9)
+            or not math.isclose(p.vertical_step_mm, ep.vertical_step_mm, rel_tol=0.0, abs_tol=1e-9)
+        ):
+            raise ValueError(f"report.pairs[{idx}] chứa số đo sai lệch so với tính toán độc lập")
+        if (
+            p.collision is not ep.collision
+            or p.spacing_status != ep.spacing_status
+            or p.vertical_step_passed is not ep.vertical_step_passed
+            or p.passed is not ep.passed
+        ):
+            raise ValueError(f"report.pairs[{idx}] có trạng thái mâu thuẫn với kết quả tính lại")
+
+    if (
+        report.status != expected.status
+        or report.angle_status != expected.angle_status
+        or report.spacing_status != expected.spacing_status
+        or report.vertical_step_passed is not expected.vertical_step_passed
+        or report.has_collision is not expected.has_collision
+        or report.failure_reasons != expected.failure_reasons
+    ):
+        raise ValueError("Trạng thái tổng hợp của report mâu thuẫn với kết quả xác minh độc lập")
+
+    summary: Dict[str, Any] = {
+        "label": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "frame": "CBCT_LPS",
+        "units": {"distance": "mm", "angle": "deg"},
+        "status": expected.status,
+        "angle_status": expected.angle_status,
+        "spacing_status": expected.spacing_status,
+        "vertical_step_passed": bool(expected.vertical_step_passed),
+        "has_collision": bool(expected.has_collision),
+        "implant_count": len(expected.implants),
+        "pair_count": len(expected.pairs),
+        "implant_ids": list(expected.implant_ids),
+        "common_draw_axis_lps": [float(c) for c in expected.common_draw_axis_lps],
+        "per_implant_divergence_deg": [
+            {"implant_id": imp_id, "divergence_deg": float(div)}
+            for imp_id, div in zip(expected.implant_ids, expected.per_implant_divergence_deg)
+        ],
+        "max_half_angle_deg": float(expected.max_half_angle_deg),
+        "max_pairwise_divergence_deg": float(expected.max_pairwise_divergence_deg),
+        "min_platform_edge_clearance_mm": float(expected.min_platform_edge_clearance_mm),
+        "max_vertical_step_mm_measured": float(expected.max_vertical_step_mm_measured),
+        "thresholds": {
+            "max_straight_half_angle_deg": float(expected.max_straight_half_angle_deg),
+            "max_angled_half_angle_deg": float(expected.max_angled_half_angle_deg),
+            "min_inter_implant_edge_mm": float(expected.min_inter_implant_edge_mm),
+            "max_vertical_step_mm": (
+                None if expected.max_vertical_step_mm is None else float(expected.max_vertical_step_mm)
+            ),
+        },
+        "pairs": [
+            {
+                "implant_id_a": p.implant_id_a,
+                "implant_id_b": p.implant_id_b,
+                "pairwise_divergence_deg": float(p.pairwise_divergence_deg),
+                "platform_center_distance_mm": float(p.platform_center_distance_mm),
+                "platform_edge_clearance_mm": float(p.platform_edge_clearance_mm),
+                "vertical_step_mm": float(p.vertical_step_mm),
+                "collision": bool(p.collision),
+                "spacing_status": p.spacing_status,
+                "vertical_step_passed": bool(p.vertical_step_passed),
+                "passed": bool(p.passed),
+            }
+            for p in expected.pairs
+        ],
+        "failure_reasons": list(expected.failure_reasons),
+        "support_indices": [int(i) for i in expected.support_indices],
+    }
+    try:
+        reject_quantitative_density(summary, _path="multi_implant_parallelism_summary")
+        json.dumps(summary, allow_nan=False, ensure_ascii=False)
+    except (BoneQualityError, TypeError, ValueError):
+        raise ValueError("Tóm tắt song song đa implant không đạt yêu cầu JSON hữu hạn / F06") from None
+    return summary
