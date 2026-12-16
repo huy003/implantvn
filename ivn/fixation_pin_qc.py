@@ -1,0 +1,2087 @@
+"""V2-145 (BSP-M6-08): Surgical guide lateral fixation-pin (anchor-pin) trajectory,
+bicortical bone purchase, lingual over-penetration, buccal entry skive angle, and
+root/nerve/implant/inter-pin continuous 3D safety-corridor QC in ``CBCT_LPS`` (mm).
+
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+- Zero hardcoded clinical, vendor, or safety threshold defaults: every acceptance
+  threshold MUST be supplied explicitly by the caller.
+- Always marks ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``, and
+  ``requires_doctor_confirmation=True`` (never claims L7 clinical approval).
+- 100% ``SE(3) 1000 mm`` invariant (``< 1e-11``), pin-permutation invariant, with
+  scale-aware ULP boundary consistency (``1e-9 * max(1.0, abs(thr))``) and scale-safe
+  unit direction norms (immune to ``1e200`` overflow and ``1e-320`` subnormals).
+- Validates bone mesh topology via ``SE(3)``-invariant Euclidean vertex welding
+  (``<= 1e-9 * max(1, scale)``) prior to manifold, directed half-edge orientation,
+  positive closed signed-volume, and self-intersection checks (fail-closed
+  ``MESH_TOPOLOGY_INVALID`` on corrupt topology; domain error on malformed arrays).
+- Reuses canonical zero-echo PHI / DICOM / Vietnamese / F06 guards directly from
+  ``ivn.phi_f06_guard`` (zero duplicated regexes).
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence as AbcSequence
+from dataclasses import dataclass, fields as _dc_fields
+import math
+import unicodedata
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+from ivn.mesh_selfint import TriangleBVH, self_intersections
+from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
+    PhiF06GuardError,
+    validate_clean_identifier,
+    validate_clean_nested_payload,
+    validate_closed_failure_reasons,
+    validate_strict_dataclass_dict,
+)
+
+__all__ = [
+    "FixationPinError",
+    "VITAL_STRUCTURE_KINDS",
+    "FIXATION_PIN_FAILURE_REASONS",
+    "FIXATION_PIN_FAILURE_REASON_SET",
+    "FixationPinSpec",
+    "PlannedImplantObstacleSpec",
+    "VitalPolylineObstacleSpec",
+    "FixationPinThresholds",
+    "FixationPinMeasurement",
+    "FixationPinPairMeasurement",
+    "FixationPinQC",
+    "evaluate_fixation_pin_qc",
+]
+
+# Bind canonical guard references at import time so post-import monkeypatching on
+# ivn.phi_f06_guard cannot weaken validation.
+_validate_clean_identifier = validate_clean_identifier
+_validate_clean_nested_payload = validate_clean_nested_payload
+_validate_closed_failure_reasons = validate_closed_failure_reasons
+_validate_strict_dataclass_dict = validate_strict_dataclass_dict
+_DISALLOWED_DICOM_GEOM_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
+
+VITAL_STRUCTURE_KINDS: FrozenSet[str] = frozenset(
+    {
+        "ian_canal",
+        "mental_foramen",
+        "incisive_canal",
+        "sinus_floor",
+        "nasal_floor",
+        "tooth_root",
+    }
+)
+
+FIXATION_PIN_FAILURE_REASONS: Tuple[str, ...] = (
+    "INSUFFICIENT_FIXATION_PINS",
+    "MESH_TOPOLOGY_INVALID",
+    "INSUFFICIENT_BONE_ENGAGEMENT",
+    "LINGUAL_CORTEX_OVERPENETRATION",
+    "ENTRY_SKIVE_ANGLE_EXCEEDED",
+    "IMPLANT_CLEARANCE_VIOLATION",
+    "VITAL_STRUCTURE_CLEARANCE_VIOLATION",
+    "INTER_PIN_COLLISION_OR_CROWDING",
+    "PIN_SPREAD_SPAN_INSUFFICIENT",
+)
+FIXATION_PIN_FAILURE_REASON_SET: FrozenSet[str] = frozenset(FIXATION_PIN_FAILURE_REASONS)
+
+_MAX_PINS = 32
+_MAX_OBSTACLES = 128
+_MAX_POLYLINE_POINTS = 4096
+_MAX_COORD_MM = 1e6
+_MAX_LENGTH_MM = 1e4
+_DEGEN_AREA_TOL = 1e-12
+_BOUNDARY_REL_EPS = 1e-9
+_REVERIFY_REL_TOL = 1e-9
+_GJK_MAX_ITER = 256
+_GJK_EXACT_ERR_MM = 1e-13
+_CONTACT_TOL_MM = 1e-12
+
+_ALLOWED_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+    }
+)
+_ALLOWED_INT_SCALAR_TYPES = frozenset(
+    {
+        int,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+    }
+)
+
+
+class FixationPinError(ValueError):
+    """Fail-closed zero-echo domain error for surgical guide fixation-pin QC."""
+
+
+# =============================================================================
+# Strict Scalar, Identifier & Vector Helpers (Zero Echo, Scale-Safe)
+# =============================================================================
+
+
+def _clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _boundary_tol(threshold: float) -> float:
+    return _BOUNDARY_REL_EPS * max(1.0, abs(threshold))
+
+
+def _float_matches(actual: float, expected: float, rel_tol: float = _REVERIFY_REL_TOL) -> bool:
+    return abs(actual - expected) <= rel_tol * max(1.0, abs(expected))
+
+
+def _guard_identifier(value: object, field_name: str) -> str:
+    try:
+        out = _validate_clean_identifier(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+    if out in _DISALLOWED_DICOM_GEOM_KEYS:
+        raise FixationPinError(f"{field_name}: PHI_MARKER_DETECTED")
+    return out
+
+
+def _norm_id_key(identifier: str) -> str:
+    return unicodedata.normalize("NFC", identifier)
+
+
+def _coerce_finite_float(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = None,
+) -> float:
+    vtype = type(value)
+    if vtype is bool or vtype is np.bool_ or vtype not in _ALLOWED_REAL_SCALAR_TYPES:
+        raise FixationPinError(f"{label}: INVALID_NUMERIC_TYPE")
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise FixationPinError(f"{label}: NUMERIC_OVERFLOW_OR_INVALID") from None
+    if not math.isfinite(out):
+        raise FixationPinError(f"{label}: NON_FINITE_NUMBER")
+    if max_abs is not None and abs(out) > max_abs:
+        raise FixationPinError(f"{label}: EXCEEDS_SAFE_RANGE")
+    return _clean_zero(out)
+
+
+def _coerce_strict_int(value: object, label: str, *, min_val: int = 0, max_val: int = 10000) -> int:
+    vtype = type(value)
+    if vtype is bool or vtype is np.bool_ or vtype not in _ALLOWED_INT_SCALAR_TYPES:
+        raise FixationPinError(f"{label}: INVALID_INT_TYPE")
+    try:
+        out = int(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise FixationPinError(f"{label}: INT_OVERFLOW_OR_INVALID") from None
+    if out < min_val or out > max_val:
+        raise FixationPinError(f"{label}: INT_OUT_OF_RANGE")
+    return out
+
+
+def _require_exact_float(value: object, label: str, *, max_abs: Optional[float] = None) -> float:
+    if type(value) is not float or not math.isfinite(value):
+        raise FixationPinError(f"{label}: INVALID_FLOAT_FIELD")
+    if max_abs is not None and abs(value) > max_abs:
+        raise FixationPinError(f"{label}: EXCEEDS_SAFE_RANGE")
+    return value
+
+
+def _require_exact_int(value: object, label: str) -> int:
+    if type(value) is not int:
+        raise FixationPinError(f"{label}: INVALID_INT_FIELD")
+    return value
+
+
+def _require_exact_bool(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise FixationPinError(f"{label}: INVALID_BOOL_FIELD")
+    return value
+
+
+def _coerce_vec3(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = None,
+) -> Tuple[float, float, float]:
+    vtype = type(value)
+    if vtype is tuple or vtype is list:
+        if len(value) != 3:  # type: ignore[arg-type]
+            raise FixationPinError(f"{label}: VEC3_LENGTH_INVALID")
+        return (
+            _coerce_finite_float(value[0], f"{label}[0]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_finite_float(value[1], f"{label}[1]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_finite_float(value[2], f"{label}[2]", max_abs=max_abs),  # type: ignore[index]
+        )
+    if vtype is np.ndarray:
+        arr = value
+        if arr.ndim != 1 or arr.shape[0] != 3 or arr.dtype == np.bool_ or arr.dtype.kind == "b":  # type: ignore[union-attr]
+            raise FixationPinError(f"{label}: VEC3_ARRAY_INVALID")
+        return (
+            _coerce_finite_float(arr[0], f"{label}[0]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_finite_float(arr[1], f"{label}[1]", max_abs=max_abs),  # type: ignore[index]
+            _coerce_finite_float(arr[2], f"{label}[2]", max_abs=max_abs),  # type: ignore[index]
+        )
+    raise FixationPinError(f"{label}: VEC3_CONTAINER_INVALID")
+
+
+def _require_exact_vec3(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = None,
+) -> Tuple[float, float, float]:
+    if type(value) is not tuple or len(value) != 3:
+        raise FixationPinError(f"{label}: INVALID_VEC3_TUPLE")
+    return (
+        _require_exact_float(value[0], f"{label}[0]", max_abs=max_abs),
+        _require_exact_float(value[1], f"{label}[1]", max_abs=max_abs),
+        _require_exact_float(value[2], f"{label}[2]", max_abs=max_abs),
+    )
+
+
+def _safe_unit_vec3(vec: Tuple[float, float, float], label: str) -> Tuple[float, float, float]:
+    """Scale-safe unit normalization immune to 1e200 overflow and 1e-320 subnormal underflow."""
+    x, y, z = vec
+    scale = max(abs(x), abs(y), abs(z))
+    if not math.isfinite(scale) or scale == 0.0:
+        raise FixationPinError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    sx = x / scale
+    sy = y / scale
+    sz = z / scale
+    norm = math.hypot(sx, sy, sz)
+    if not math.isfinite(norm) or norm == 0.0:
+        raise FixationPinError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    ux = _clean_zero(sx / norm)
+    uy = _clean_zero(sy / norm)
+    uz = _clean_zero(sz / norm)
+    if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+        raise FixationPinError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    return (ux, uy, uz)
+
+
+def _two_pass_mean(arr: np.ndarray) -> np.ndarray:
+    m0 = np.mean(arr, axis=0, dtype=np.float64)
+    return m0 + np.mean(arr - m0, axis=0, dtype=np.float64)
+
+
+def _safe_fsum(values: np.ndarray, label: str) -> float:
+    if not np.all(np.isfinite(values)):
+        raise FixationPinError(f"{label}: NON_FINITE_SUM")
+    total = math.fsum(float(x) for x in values)
+    if not math.isfinite(total):
+        raise FixationPinError(f"{label}: NON_FINITE_SUM")
+    return total
+
+
+# =============================================================================
+# Public Frozen Dataclasses (ZERO Hardcoded Clinical/Vendor Threshold Defaults)
+# =============================================================================
+
+
+def _validate_pin_spec_raw(obj: object, label: str = "pin") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _PIN_SPEC_FIELDS,
+            label=label,
+            expected_type=FixationPinSpec,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    _guard_identifier(raw["pin_id"], f"{label}.pin_id")
+    _require_exact_vec3(raw["entry_point_lps"], f"{label}.entry_point_lps", max_abs=_MAX_COORD_MM)
+    ax = _require_exact_vec3(raw["axis_entry_to_tip_lps"], f"{label}.axis_entry_to_tip_lps")
+    _safe_unit_vec3(ax, f"{label}.axis_entry_to_tip_lps")
+    prad = _require_exact_float(raw["pin_radius_mm"], f"{label}.pin_radius_mm", max_abs=_MAX_LENGTH_MM)
+    off = _require_exact_float(raw["sleeve_to_bone_offset_mm"], f"{label}.sleeve_to_bone_offset_mm", max_abs=_MAX_LENGTH_MM)
+    depth = _require_exact_float(raw["drilling_depth_mm"], f"{label}.drilling_depth_mm", max_abs=_MAX_LENGTH_MM)
+    over = _require_exact_float(raw["drill_tip_overextend_mm"], f"{label}.drill_tip_overextend_mm", max_abs=_MAX_LENGTH_MM)
+
+    if prad <= 0.0:
+        raise FixationPinError(f"{label}.pin_radius_mm: MUST_BE_POSITIVE")
+    if off < 0.0:
+        raise FixationPinError(f"{label}.sleeve_to_bone_offset_mm: MUST_BE_NON_NEGATIVE")
+    if depth <= 0.0:
+        raise FixationPinError(f"{label}.drilling_depth_mm: MUST_BE_POSITIVE")
+    if over < 0.0:
+        raise FixationPinError(f"{label}.drill_tip_overextend_mm: MUST_BE_NON_NEGATIVE")
+    return raw
+
+
+def _validate_implant_obstacle_raw(obj: object, label: str = "planned_implant") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _IMPLANT_OBS_FIELDS,
+            label=label,
+            expected_type=PlannedImplantObstacleSpec,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    _guard_identifier(raw["site_id"], f"{label}.site_id")
+    c0 = _require_exact_vec3(raw["coronal_center_lps"], f"{label}.coronal_center_lps", max_abs=_MAX_COORD_MM)
+    c1 = _require_exact_vec3(raw["apical_center_lps"], f"{label}.apical_center_lps", max_abs=_MAX_COORD_MM)
+    dx, dy, dz = c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]
+    seg_len = math.hypot(dx, dy, dz)
+    if not math.isfinite(seg_len) or seg_len <= 1e-9:
+        raise FixationPinError(f"{label}: DEGENERATE_IMPLANT_AXIS")
+    r0 = _require_exact_float(raw["coronal_radius_mm"], f"{label}.coronal_radius_mm", max_abs=_MAX_LENGTH_MM)
+    r1 = _require_exact_float(raw["apical_radius_mm"], f"{label}.apical_radius_mm", max_abs=_MAX_LENGTH_MM)
+    if r0 <= 0.0 or r1 <= 0.0:
+        raise FixationPinError(f"{label}: RADII_MUST_BE_POSITIVE")
+    return raw
+
+
+def _validate_vital_obstacle_raw(obj: object, label: str = "vital_structure") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _VITAL_OBS_FIELDS,
+            label=label,
+            expected_type=VitalPolylineObstacleSpec,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    _guard_identifier(raw["structure_id"], f"{label}.structure_id")
+    kind = raw["structure_kind"]
+    if type(kind) is not str or kind not in VITAL_STRUCTURE_KINDS:
+        raise FixationPinError(f"{label}.structure_kind: INVALID_STRUCTURE_KIND")
+    pts = raw["points_lps"]
+    if type(pts) is not tuple or len(pts) < 2 or len(pts) > _MAX_POLYLINE_POINTS:
+        raise FixationPinError(f"{label}.points_lps: INVALID_POLYLINE_TUPLE")
+    for pi, pt in enumerate(pts):
+        _require_exact_vec3(pt, f"{label}.points_lps[{pi}]", max_abs=_MAX_COORD_MM)
+    srad = _require_exact_float(raw["safety_radius_mm"], f"{label}.safety_radius_mm", max_abs=_MAX_LENGTH_MM)
+    if srad < 0.0:
+        raise FixationPinError(f"{label}.safety_radius_mm: MUST_BE_NON_NEGATIVE")
+    return raw
+
+
+def _validate_thresholds_raw(obj: object, label: str = "thresholds") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _THRESHOLDS_FIELDS,
+            label=label,
+            expected_type=FixationPinThresholds,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    mpc = _require_exact_int(raw["min_pin_count"], f"{label}.min_pin_count")
+    if mpc < 1 or mpc > _MAX_PINS:
+        raise FixationPinError(f"{label}.min_pin_count: OUT_OF_RANGE")
+    for key in (
+        "min_bone_engagement_mm",
+        "max_lingual_protrusion_mm",
+        "min_implant_clearance_mm",
+        "min_vital_structure_clearance_mm",
+        "min_inter_pin_clearance_mm",
+        "min_pin_spread_span_mm",
+    ):
+        v = _require_exact_float(raw[key], f"{label}.{key}", max_abs=_MAX_COORD_MM)
+        if v < 0.0:
+            raise FixationPinError(f"{label}.{key}: MUST_BE_NON_NEGATIVE")
+    skive = _require_exact_float(raw["max_entry_skive_angle_deg"], f"{label}.max_entry_skive_angle_deg", max_abs=90.0)
+    if not (0.0 <= skive <= 90.0):
+        raise FixationPinError(f"{label}.max_entry_skive_angle_deg: OUT_OF_RANGE")
+    return raw
+
+
+def _validate_pin_measurement_raw(obj: object, label: str = "per_pin") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _PIN_MEAS_FIELDS,
+            label=label,
+            expected_type=FixationPinMeasurement,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    _guard_identifier(raw["pin_id"], f"{label}.pin_id")
+    ax_u = _require_exact_vec3(raw["axis_unit_lps"], f"{label}.axis_unit_lps", max_abs=2.0)
+    if abs(math.hypot(*ax_u) - 1.0) > 1e-9:
+        raise FixationPinError(f"{label}.axis_unit_lps: NOT_UNIT_VECTOR")
+    prad = _require_exact_float(raw["pin_radius_mm"], f"{label}.pin_radius_mm", max_abs=_MAX_LENGTH_MM)
+    off = _require_exact_float(raw["sleeve_to_bone_offset_mm"], f"{label}.sleeve_to_bone_offset_mm", max_abs=_MAX_LENGTH_MM)
+    depth = _require_exact_float(raw["drilling_depth_mm"], f"{label}.drilling_depth_mm", max_abs=_MAX_LENGTH_MM)
+    over = _require_exact_float(raw["drill_tip_overextend_mm"], f"{label}.drill_tip_overextend_mm", max_abs=_MAX_LENGTH_MM)
+    if prad <= 0.0 or off < 0.0 or depth <= 0.0 or over < 0.0:
+        raise FixationPinError(f"{label}: INVALID_PIN_DIMENSIONS")
+
+    has_entry = _require_exact_bool(raw["has_bone_entry"], f"{label}.has_bone_entry")
+    eng = _require_exact_float(raw["bone_engagement_mm"], f"{label}.bone_engagement_mm", max_abs=2.0 * _MAX_LENGTH_MM)
+    protr = _require_exact_float(raw["lingual_protrusion_mm"], f"{label}.lingual_protrusion_mm", max_abs=3.0 * _MAX_LENGTH_MM)
+    if eng < 0.0 or protr < 0.0:
+        raise FixationPinError(f"{label}: NEGATIVE_BONE_METRIC")
+    if eng > depth + over + 1e-9:
+        raise FixationPinError(f"{label}: ENGAGEMENT_EXCEEDS_DRILL_DEPTH")
+    if protr > off + depth + over + 1e-9:
+        raise FixationPinError(f"{label}: PROTRUSION_EXCEEDS_TRAJECTORY")
+
+    skive = raw["entry_skive_angle_deg"]
+    if not has_entry:
+        if eng != 0.0 or protr != 0.0 or skive is not None:
+            raise FixationPinError(f"{label}: NONZERO_BONE_METRIC_WITHOUT_ENTRY")
+    else:
+        if skive is not None:
+            sv = _require_exact_float(skive, f"{label}.entry_skive_angle_deg", max_abs=90.0)
+            if not (0.0 <= sv <= 90.0):
+                raise FixationPinError(f"{label}.entry_skive_angle_deg: OUT_OF_RANGE")
+
+    imp_clr = raw["min_implant_clearance_mm"]
+    imp_col = _require_exact_bool(raw["implant_collision"], f"{label}.implant_collision")
+    if imp_clr is None:
+        if imp_col is not False:
+            raise FixationPinError(f"{label}: IMPLANT_COLLISION_WITHOUT_CLEARANCE")
+    else:
+        ic = _require_exact_float(imp_clr, f"{label}.min_implant_clearance_mm", max_abs=_MAX_COORD_MM)
+        if ic < 0.0 or (imp_col and ic > _CONTACT_TOL_MM) or ((not imp_col) and ic == 0.0):
+            raise FixationPinError(f"{label}: IMPLANT_CLEARANCE_COLLISION_INCONSISTENT")
+
+    vit_clr = raw["min_vital_structure_clearance_mm"]
+    vit_col = _require_exact_bool(raw["vital_collision"], f"{label}.vital_collision")
+    if vit_clr is None:
+        if vit_col is not False:
+            raise FixationPinError(f"{label}: VITAL_COLLISION_WITHOUT_CLEARANCE")
+    else:
+        vc = _require_exact_float(vit_clr, f"{label}.min_vital_structure_clearance_mm", max_abs=_MAX_COORD_MM)
+        if vc < 0.0 or (vit_col and vc > _CONTACT_TOL_MM) or ((not vit_col) and vc == 0.0):
+            raise FixationPinError(f"{label}: VITAL_CLEARANCE_COLLISION_INCONSISTENT")
+
+    try:
+        reasons = _validate_closed_failure_reasons(
+            raw["failure_reasons"],
+            FIXATION_PIN_FAILURE_REASON_SET,
+            field_name=f"{label}.failure_reasons",
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+    passed = _require_exact_bool(raw["passed"], f"{label}.passed")
+    if passed is not (len(reasons) == 0):
+        raise FixationPinError(f"{label}: PASSED_INCONSISTENT_WITH_REASONS")
+    return raw
+
+
+def _validate_pair_measurement_raw(obj: object, label: str = "pairwise") -> Dict[str, Any]:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            obj,
+            _PAIR_MEAS_FIELDS,
+            label=label,
+            expected_type=FixationPinPairMeasurement,
+        )
+    except PhiF06GuardError as exc:
+        raise FixationPinError(str(exc)) from None
+
+    pa = _guard_identifier(raw["pin_a"], f"{label}.pin_a")
+    pb = _guard_identifier(raw["pin_b"], f"{label}.pin_b")
+    if _norm_id_key(pa) == _norm_id_key(pb):
+        raise FixationPinError(f"{label}: DUPLICATE_PAIR_PIN_ID")
+    clr = _require_exact_float(raw["min_clearance_mm"], f"{label}.min_clearance_mm", max_abs=_MAX_COORD_MM)
+    col = _require_exact_bool(raw["collision"], f"{label}.collision")
+    span = _require_exact_float(raw["entry_span_mm"], f"{label}.entry_span_mm", max_abs=2.0 * _MAX_COORD_MM)
+    if clr < 0.0 or span < 0.0:
+        raise FixationPinError(f"{label}: NEGATIVE_PAIR_METRIC")
+    if (col and clr > _CONTACT_TOL_MM) or ((not col) and clr == 0.0):
+        raise FixationPinError(f"{label}: PAIR_COLLISION_INCONSISTENT")
+    return raw
+
+
+@dataclass(frozen=True)
+class FixationPinSpec:
+    """Explicit lateral fixation-pin (anchor-pin) geometry in ``CBCT_LPS`` (mm)."""
+
+    pin_id: str
+    entry_point_lps: Tuple[float, float, float]
+    axis_entry_to_tip_lps: Tuple[float, float, float]
+    pin_radius_mm: float
+    sleeve_to_bone_offset_mm: float
+    drilling_depth_mm: float
+    drill_tip_overextend_mm: float = 0.0
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixationPinSpec:
+            raise FixationPinError("pin: SUBCLASS_FORBIDDEN")
+        pid = _guard_identifier(self.pin_id, "pin_id")
+        entry = _coerce_vec3(self.entry_point_lps, "entry_point_lps", max_abs=_MAX_COORD_MM)
+        ax = _coerce_vec3(self.axis_entry_to_tip_lps, "axis_entry_to_tip_lps")
+        _safe_unit_vec3(ax, "axis_entry_to_tip_lps")
+        prad = _coerce_finite_float(self.pin_radius_mm, "pin_radius_mm", max_abs=_MAX_LENGTH_MM)
+        off = _coerce_finite_float(self.sleeve_to_bone_offset_mm, "sleeve_to_bone_offset_mm", max_abs=_MAX_LENGTH_MM)
+        depth = _coerce_finite_float(self.drilling_depth_mm, "drilling_depth_mm", max_abs=_MAX_LENGTH_MM)
+        over = _coerce_finite_float(self.drill_tip_overextend_mm, "drill_tip_overextend_mm", max_abs=_MAX_LENGTH_MM)
+        object.__setattr__(self, "pin_id", pid)
+        object.__setattr__(self, "entry_point_lps", entry)
+        object.__setattr__(self, "axis_entry_to_tip_lps", ax)
+        object.__setattr__(self, "pin_radius_mm", prad)
+        object.__setattr__(self, "sleeve_to_bone_offset_mm", off)
+        object.__setattr__(self, "drilling_depth_mm", depth)
+        object.__setattr__(self, "drill_tip_overextend_mm", over)
+        _validate_pin_spec_raw(self)
+
+    def validate(self) -> None:
+        _validate_pin_spec_raw(self)
+
+
+@dataclass(frozen=True)
+class PlannedImplantObstacleSpec:
+    """Planned dental implant tapered frustum obstacle in ``CBCT_LPS`` (mm)."""
+
+    site_id: str
+    coronal_center_lps: Tuple[float, float, float]
+    apical_center_lps: Tuple[float, float, float]
+    coronal_radius_mm: float
+    apical_radius_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not PlannedImplantObstacleSpec:
+            raise FixationPinError("planned_implant: SUBCLASS_FORBIDDEN")
+        sid = _guard_identifier(self.site_id, "site_id")
+        c0 = _coerce_vec3(self.coronal_center_lps, "coronal_center_lps", max_abs=_MAX_COORD_MM)
+        c1 = _coerce_vec3(self.apical_center_lps, "apical_center_lps", max_abs=_MAX_COORD_MM)
+        r0 = _coerce_finite_float(self.coronal_radius_mm, "coronal_radius_mm", max_abs=_MAX_LENGTH_MM)
+        r1 = _coerce_finite_float(self.apical_radius_mm, "apical_radius_mm", max_abs=_MAX_LENGTH_MM)
+        object.__setattr__(self, "site_id", sid)
+        object.__setattr__(self, "coronal_center_lps", c0)
+        object.__setattr__(self, "apical_center_lps", c1)
+        object.__setattr__(self, "coronal_radius_mm", r0)
+        object.__setattr__(self, "apical_radius_mm", r1)
+        _validate_implant_obstacle_raw(self)
+
+    def validate(self) -> None:
+        _validate_implant_obstacle_raw(self)
+
+
+@dataclass(frozen=True)
+class VitalPolylineObstacleSpec:
+    """Vital neurovascular / sinus / root polyline obstacle in ``CBCT_LPS`` (mm)."""
+
+    structure_id: str
+    structure_kind: str
+    points_lps: Tuple[Tuple[float, float, float], ...]
+    safety_radius_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not VitalPolylineObstacleSpec:
+            raise FixationPinError("vital_structure: SUBCLASS_FORBIDDEN")
+        sid = _guard_identifier(self.structure_id, "structure_id")
+        if type(self.structure_kind) is not str or self.structure_kind not in VITAL_STRUCTURE_KINDS:
+            raise FixationPinError("structure_kind: INVALID_STRUCTURE_KIND")
+        raw_pts = self.points_lps
+        pts_list: List[Tuple[float, float, float]] = []
+        if type(raw_pts) is np.ndarray:
+            if raw_pts.ndim != 2 or raw_pts.shape[1] != 3 or raw_pts.shape[0] < 2 or raw_pts.shape[0] > _MAX_POLYLINE_POINTS:
+                raise FixationPinError("points_lps: INVALID_POLYLINE_SHAPE")
+            if raw_pts.dtype == bool or raw_pts.dtype.kind == "b":
+                raise FixationPinError("points_lps: BOOL_DTYPE_FORBIDDEN")
+            for idx in range(raw_pts.shape[0]):
+                pts_list.append(
+                    (
+                        _coerce_finite_float(raw_pts[idx, 0], f"points_lps[{idx}][0]", max_abs=_MAX_COORD_MM),
+                        _coerce_finite_float(raw_pts[idx, 1], f"points_lps[{idx}][1]", max_abs=_MAX_COORD_MM),
+                        _coerce_finite_float(raw_pts[idx, 2], f"points_lps[{idx}][2]", max_abs=_MAX_COORD_MM),
+                    )
+                )
+        elif type(raw_pts) in (tuple, list):
+            if len(raw_pts) < 2 or len(raw_pts) > _MAX_POLYLINE_POINTS:
+                raise FixationPinError("points_lps: INVALID_POLYLINE_LENGTH")
+            for idx, row in enumerate(raw_pts):
+                pts_list.append(_coerce_vec3(row, f"points_lps[{idx}]", max_abs=_MAX_COORD_MM))
+        else:
+            raise FixationPinError("points_lps: INVALID_POLYLINE_CONTAINER")
+        srad = _coerce_finite_float(self.safety_radius_mm, "safety_radius_mm", max_abs=_MAX_LENGTH_MM)
+        object.__setattr__(self, "structure_id", sid)
+        object.__setattr__(self, "points_lps", tuple(pts_list))
+        object.__setattr__(self, "safety_radius_mm", srad)
+        _validate_vital_obstacle_raw(self)
+
+    def validate(self) -> None:
+        _validate_vital_obstacle_raw(self)
+
+
+@dataclass(frozen=True)
+class FixationPinThresholds:
+    """Explicit fixation-pin acceptance thresholds supplied by caller (zero defaults)."""
+
+    min_pin_count: int
+    min_bone_engagement_mm: float
+    max_lingual_protrusion_mm: float
+    max_entry_skive_angle_deg: float
+    min_implant_clearance_mm: float
+    min_vital_structure_clearance_mm: float
+    min_inter_pin_clearance_mm: float
+    min_pin_spread_span_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixationPinThresholds:
+            raise FixationPinError("thresholds: SUBCLASS_FORBIDDEN")
+        object.__setattr__(
+            self,
+            "min_pin_count",
+            _coerce_strict_int(self.min_pin_count, "min_pin_count", min_val=1, max_val=_MAX_PINS),
+        )
+        for key in (
+            "min_bone_engagement_mm",
+            "max_lingual_protrusion_mm",
+            "min_implant_clearance_mm",
+            "min_vital_structure_clearance_mm",
+            "min_inter_pin_clearance_mm",
+            "min_pin_spread_span_mm",
+        ):
+            val = _coerce_finite_float(object.__getattribute__(self, key), key, max_abs=_MAX_COORD_MM)
+            object.__setattr__(self, key, val)
+        object.__setattr__(
+            self,
+            "max_entry_skive_angle_deg",
+            _coerce_finite_float(self.max_entry_skive_angle_deg, "max_entry_skive_angle_deg", max_abs=90.0),
+        )
+        _validate_thresholds_raw(self)
+
+    def validate(self) -> None:
+        _validate_thresholds_raw(self)
+
+
+@dataclass(frozen=True)
+class FixationPinMeasurement:
+    """Exact per-pin continuous 3D bone engagement, skive, and safety-corridor telemetry."""
+
+    pin_id: str
+    axis_unit_lps: Tuple[float, float, float]
+    pin_radius_mm: float
+    sleeve_to_bone_offset_mm: float
+    drilling_depth_mm: float
+    drill_tip_overextend_mm: float
+    has_bone_entry: bool
+    bone_engagement_mm: float
+    lingual_protrusion_mm: float
+    entry_skive_angle_deg: Optional[float]
+    min_implant_clearance_mm: Optional[float]
+    implant_collision: bool
+    min_vital_structure_clearance_mm: Optional[float]
+    vital_collision: bool
+    failure_reasons: Tuple[str, ...]
+    passed: bool
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixationPinMeasurement:
+            raise FixationPinError("per_pin: SUBCLASS_FORBIDDEN")
+        _validate_pin_measurement_raw(self)
+
+    def validate(self) -> None:
+        _validate_pin_measurement_raw(self)
+
+
+@dataclass(frozen=True)
+class FixationPinPairMeasurement:
+    """Exact pairwise 3D inter-pin cylinder clearance and bone-entry spatial spread."""
+
+    pin_a: str
+    pin_b: str
+    min_clearance_mm: float
+    collision: bool
+    entry_span_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixationPinPairMeasurement:
+            raise FixationPinError("pairwise: SUBCLASS_FORBIDDEN")
+        _validate_pair_measurement_raw(self)
+
+    def validate(self) -> None:
+        _validate_pair_measurement_raw(self)
+
+
+@dataclass(frozen=True)
+class FixationPinQC:
+    """Self-verifying surgical guide lateral fixation-pin trajectory & safety QC report."""
+
+    case_id: str
+    thresholds: FixationPinThresholds
+    pins: Tuple[FixationPinSpec, ...]
+    planned_implants: Tuple[PlannedImplantObstacleSpec, ...]
+    vital_structures: Tuple[VitalPolylineObstacleSpec, ...]
+    per_pin: Tuple[FixationPinMeasurement, ...]
+    pairwise: Tuple[FixationPinPairMeasurement, ...]
+    n_pins: int
+    n_pairs: int
+    n_planned_implants: int
+    n_vital_structures: int
+    bone_mesh_valid: bool
+    min_bone_engagement_mm: Optional[float]
+    max_lingual_protrusion_mm: Optional[float]
+    max_entry_skive_angle_deg: Optional[float]
+    min_implant_clearance_mm: Optional[float]
+    min_vital_structure_clearance_mm: Optional[float]
+    min_inter_pin_clearance_mm: Optional[float]
+    pin_spread_span_mm: Optional[float]
+    status: str
+    passed: bool
+    failure_reasons: Tuple[str, ...]
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixationPinQC:
+            raise FixationPinError("fixation_pin_qc: SUBCLASS_FORBIDDEN")
+        FixationPinQC.validate(self)
+
+    def validate(self) -> None:
+        try:
+            raw = _validate_strict_dataclass_dict(
+                self,
+                _QC_FIELDS,
+                label="fixation_pin_qc",
+                expected_type=FixationPinQC,
+            )
+        except PhiF06GuardError as exc:
+            raise FixationPinError(str(exc)) from None
+
+        _guard_identifier(raw["case_id"], "case_id")
+        th_d = _validate_thresholds_raw(raw["thresholds"], "thresholds")
+
+        raw_pins = raw["pins"]
+        if type(raw_pins) is not tuple or len(raw_pins) > _MAX_PINS:
+            raise FixationPinError("pins: INVALID_TUPLE_OR_COUNT")
+        pin_dicts: List[Dict[str, Any]] = []
+        seen_pins: Set[str] = set()
+        for idx, pin in enumerate(raw_pins):
+            pd = _validate_pin_spec_raw(pin, f"pins[{idx}]")
+            nk = _norm_id_key(pd["pin_id"])
+            if nk in seen_pins:
+                raise FixationPinError("pins: DUPLICATE_PIN_ID")
+            seen_pins.add(nk)
+            pin_dicts.append(pd)
+
+        raw_imps = raw["planned_implants"]
+        if type(raw_imps) is not tuple or len(raw_imps) > _MAX_OBSTACLES:
+            raise FixationPinError("planned_implants: INVALID_TUPLE_OR_COUNT")
+        imp_dicts: List[Dict[str, Any]] = []
+        seen_imps: Set[str] = set()
+        for idx, imp in enumerate(raw_imps):
+            imd = _validate_implant_obstacle_raw(imp, f"planned_implants[{idx}]")
+            nk = _norm_id_key(imd["site_id"])
+            if nk in seen_imps:
+                raise FixationPinError("planned_implants: DUPLICATE_SITE_ID")
+            seen_imps.add(nk)
+            imp_dicts.append(imd)
+
+        raw_vits = raw["vital_structures"]
+        if type(raw_vits) is not tuple or len(raw_vits) > _MAX_OBSTACLES:
+            raise FixationPinError("vital_structures: INVALID_TUPLE_OR_COUNT")
+        vit_dicts: List[Dict[str, Any]] = []
+        seen_vits: Set[str] = set()
+        for idx, vit in enumerate(raw_vits):
+            vd = _validate_vital_obstacle_raw(vit, f"vital_structures[{idx}]")
+            nk = _norm_id_key(vd["structure_id"])
+            if nk in seen_vits:
+                raise FixationPinError("vital_structures: DUPLICATE_STRUCTURE_ID")
+            seen_vits.add(nk)
+            vit_dicts.append(vd)
+
+        n_pins = _require_exact_int(raw["n_pins"], "n_pins")
+        n_pairs = _require_exact_int(raw["n_pairs"], "n_pairs")
+        n_imps = _require_exact_int(raw["n_planned_implants"], "n_planned_implants")
+        n_vits = _require_exact_int(raw["n_vital_structures"], "n_vital_structures")
+        if n_pins != len(pin_dicts) or n_imps != len(imp_dicts) or n_vits != len(vit_dicts):
+            raise FixationPinError("counts: MISMATCH")
+
+        mesh_valid = _require_exact_bool(raw["bone_mesh_valid"], "bone_mesh_valid")
+        status = raw["status"]
+        if type(status) is not str or status not in ("PASS", "FAIL"):
+            raise FixationPinError("status: INVALID_STATUS")
+        passed = _require_exact_bool(raw["passed"], "passed")
+        try:
+            reasons = _validate_closed_failure_reasons(
+                raw["failure_reasons"],
+                FIXATION_PIN_FAILURE_REASON_SET,
+                field_name="failure_reasons",
+            )
+        except PhiF06GuardError as exc:
+            raise FixationPinError(str(exc)) from None
+
+        if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+            raise FixationPinError("frame: MUST_BE_CBCT_LPS")
+        if type(raw["units"]) is not str or raw["units"] != "mm":
+            raise FixationPinError("units: MUST_BE_MM")
+        if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+            raise FixationPinError("evidence_tier: MUST_BE_ESTIMATED")
+        if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+            raise FixationPinError("review_mode: MUST_BE_DRAFT_AI")
+        if raw["requires_doctor_confirmation"] is not True:
+            raise FixationPinError("requires_doctor_confirmation: MUST_BE_TRUE")
+
+        raw_per = raw["per_pin"]
+        raw_pairs = raw["pairwise"]
+        if type(raw_per) is not tuple or type(raw_pairs) is not tuple:
+            raise FixationPinError("measurements: MUST_BE_TUPLES")
+
+        metric_keys = (
+            "min_bone_engagement_mm",
+            "max_lingual_protrusion_mm",
+            "max_entry_skive_angle_deg",
+            "min_implant_clearance_mm",
+            "min_vital_structure_clearance_mm",
+            "min_inter_pin_clearance_mm",
+            "pin_spread_span_mm",
+        )
+
+        if not mesh_valid:
+            if len(raw_per) != 0 or len(raw_pairs) != 0 or n_pairs != 0:
+                raise FixationPinError("invalid_mesh: MEASUREMENTS_MUST_BE_EMPTY")
+            for mkey in metric_keys:
+                if raw[mkey] is not None:
+                    raise FixationPinError(f"{mkey}: MUST_BE_NONE_WHEN_MESH_INVALID")
+            exp_bad: List[str] = []
+            if n_pins < th_d["min_pin_count"]:
+                exp_bad.append("INSUFFICIENT_FIXATION_PINS")
+            exp_bad.append("MESH_TOPOLOGY_INVALID")
+            if reasons != tuple(exp_bad) or passed is not False or status != "FAIL":
+                raise FixationPinError("invalid_mesh: MUST_FAIL_WITH_MESH_TOPOLOGY_INVALID")
+            return
+
+        if n_pins == 0:
+            if len(raw_per) != 0 or len(raw_pairs) != 0 or n_pairs != 0:
+                raise FixationPinError("empty_pins: MEASUREMENTS_MUST_BE_EMPTY")
+            for mkey in metric_keys:
+                if raw[mkey] is not None:
+                    raise FixationPinError(f"{mkey}: MUST_BE_NONE_WHEN_EMPTY")
+            if reasons != ("INSUFFICIENT_FIXATION_PINS",) or passed is not False or status != "FAIL":
+                raise FixationPinError("empty_pins: MUST_FAIL_WITH_INSUFFICIENT_FIXATION_PINS")
+            return
+
+        exp_n_pairs = (n_pins * (n_pins - 1)) // 2
+        if len(raw_per) != n_pins or n_pairs != exp_n_pairs or len(raw_pairs) != exp_n_pairs:
+            raise FixationPinError("measurements: LENGTH_MISMATCH")
+
+        top_reason_set: Set[str] = set()
+        if n_pins < th_d["min_pin_count"]:
+            top_reason_set.add("INSUFFICIENT_FIXATION_PINS")
+
+        per_dicts: List[Dict[str, Any]] = []
+        for idx, (pd, pm) in enumerate(zip(pin_dicts, raw_per)):
+            md = _validate_pin_measurement_raw(pm, f"per_pin[{idx}]")
+            if md["pin_id"] != pd["pin_id"]:
+                raise FixationPinError(f"per_pin[{idx}]: PIN_ID_MISMATCH")
+            u_exp = _safe_unit_vec3(pd["axis_entry_to_tip_lps"], f"pins[{idx}].axis")
+            for c_i in range(3):
+                if not _float_matches(md["axis_unit_lps"][c_i], u_exp[c_i], rel_tol=1e-9):
+                    raise FixationPinError(f"per_pin[{idx}].axis_unit_lps: MISMATCH")
+            if (
+                not _float_matches(md["pin_radius_mm"], pd["pin_radius_mm"], rel_tol=1e-12)
+                or not _float_matches(md["sleeve_to_bone_offset_mm"], pd["sleeve_to_bone_offset_mm"], rel_tol=1e-12)
+                or not _float_matches(md["drilling_depth_mm"], pd["drilling_depth_mm"], rel_tol=1e-12)
+                or not _float_matches(md["drill_tip_overextend_mm"], pd["drill_tip_overextend_mm"], rel_tol=1e-12)
+            ):
+                raise FixationPinError(f"per_pin[{idx}]: DIMENSIONS_MISMATCH")
+
+            # Independently recompute exact pin-to-implant & pin-to-vital clearances from specs!
+            if n_imps == 0:
+                if md["min_implant_clearance_mm"] is not None or md["implant_collision"] is not False:
+                    raise FixationPinError(f"per_pin[{idx}]: UNEXPECTED_IMPLANT_CLEARANCE")
+            else:
+                exp_ic, exp_icol = _pin_to_implants_clearance(pd, imp_dicts)
+                if md["min_implant_clearance_mm"] is None or md["implant_collision"] is not exp_icol:
+                    raise FixationPinError(f"per_pin[{idx}]: IMPLANT_COLLISION_MISMATCH_RECOMPUTED")
+                if not _float_matches(md["min_implant_clearance_mm"], exp_ic, rel_tol=1e-9):
+                    raise FixationPinError(f"per_pin[{idx}]: IMPLANT_CLEARANCE_MISMATCH_RECOMPUTED")
+
+            if n_vits == 0:
+                if md["min_vital_structure_clearance_mm"] is not None or md["vital_collision"] is not False:
+                    raise FixationPinError(f"per_pin[{idx}]: UNEXPECTED_VITAL_CLEARANCE")
+            else:
+                exp_vc, exp_vcol = _pin_to_vitals_clearance(pd, vit_dicts)
+                if md["min_vital_structure_clearance_mm"] is None or md["vital_collision"] is not exp_vcol:
+                    raise FixationPinError(f"per_pin[{idx}]: VITAL_COLLISION_MISMATCH_RECOMPUTED")
+                if not _float_matches(md["min_vital_structure_clearance_mm"], exp_vc, rel_tol=1e-9):
+                    raise FixationPinError(f"per_pin[{idx}]: VITAL_CLEARANCE_MISMATCH_RECOMPUTED")
+
+            exp_pin_reasons = _derive_pin_reasons(
+                bone_eng=md["bone_engagement_mm"],
+                lingual_protr=md["lingual_protrusion_mm"],
+                skive_deg=md["entry_skive_angle_deg"],
+                imp_clr=md["min_implant_clearance_mm"],
+                imp_col=md["implant_collision"],
+                vit_clr=md["min_vital_structure_clearance_mm"],
+                vit_col=md["vital_collision"],
+                th=th_d,
+            )
+            if md["failure_reasons"] != exp_pin_reasons or md["passed"] is not (len(exp_pin_reasons) == 0):
+                raise FixationPinError(f"per_pin[{idx}]: VERDICT_CONTRADICTS_METRICS")
+            top_reason_set.update(exp_pin_reasons)
+            per_dicts.append(md)
+
+        # Independently recompute every pairwise inter-pin clearance & spatial spread span!
+        p_idx = 0
+        min_pair_clr: Optional[float] = None
+        max_spread = 0.0
+        for i in range(n_pins):
+            for j in range(i + 1, n_pins):
+                pr = _validate_pair_measurement_raw(raw_pairs[p_idx], f"pairwise[{p_idx}]")
+                if pr["pin_a"] != pin_dicts[i]["pin_id"] or pr["pin_b"] != pin_dicts[j]["pin_id"]:
+                    raise FixationPinError(f"pairwise[{p_idx}]: PIN_PAIR_MISMATCH")
+                exp_clr, exp_col, exp_span = _pin_pair_clearance_and_span(pin_dicts[i], pin_dicts[j])
+                if pr["collision"] is not exp_col or not _float_matches(pr["min_clearance_mm"], exp_clr, rel_tol=1e-9):
+                    raise FixationPinError(f"pairwise[{p_idx}]: CLEARANCE_MISMATCH_RECOMPUTED")
+                if not _float_matches(pr["entry_span_mm"], exp_span, rel_tol=1e-9):
+                    raise FixationPinError(f"pairwise[{p_idx}]: SPAN_MISMATCH_RECOMPUTED")
+                if min_pair_clr is None or pr["min_clearance_mm"] < min_pair_clr:
+                    min_pair_clr = pr["min_clearance_mm"]
+                if pr["entry_span_mm"] > max_spread:
+                    max_spread = pr["entry_span_mm"]
+                if pr["collision"] or (
+                    pr["min_clearance_mm"]
+                    < th_d["min_inter_pin_clearance_mm"] - _boundary_tol(th_d["min_inter_pin_clearance_mm"])
+                ):
+                    top_reason_set.add("INTER_PIN_COLLISION_OR_CROWDING")
+                p_idx += 1
+
+        if max_spread < th_d["min_pin_spread_span_mm"] - _boundary_tol(th_d["min_pin_spread_span_mm"]):
+            top_reason_set.add("PIN_SPREAD_SPAN_INSUFFICIENT")
+
+        skives = [md["entry_skive_angle_deg"] for md in per_dicts if md["entry_skive_angle_deg"] is not None]
+        agg_expected: Dict[str, Optional[float]] = {
+            "min_bone_engagement_mm": min(md["bone_engagement_mm"] for md in per_dicts),
+            "max_lingual_protrusion_mm": max(md["lingual_protrusion_mm"] for md in per_dicts),
+            "max_entry_skive_angle_deg": max(skives) if skives else None,
+            "min_implant_clearance_mm": min(md["min_implant_clearance_mm"] for md in per_dicts) if n_imps > 0 else None,
+            "min_vital_structure_clearance_mm": (
+                min(md["min_vital_structure_clearance_mm"] for md in per_dicts) if n_vits > 0 else None
+            ),
+            "min_inter_pin_clearance_mm": min_pair_clr,
+            "pin_spread_span_mm": max_spread,
+        }
+        for mkey, exp_v in agg_expected.items():
+            act_v = raw[mkey]
+            if exp_v is None:
+                if act_v is not None:
+                    raise FixationPinError(f"{mkey}: MUST_BE_NONE")
+            else:
+                af = _require_exact_float(act_v, mkey, max_abs=2.0 * _MAX_COORD_MM)
+                if not _float_matches(af, exp_v, rel_tol=1e-12):
+                    raise FixationPinError(f"{mkey}: AGGREGATE_MISMATCH")
+
+        exp_top_reasons = tuple(r for r in FIXATION_PIN_FAILURE_REASONS if r in top_reason_set)
+        exp_passed = len(exp_top_reasons) == 0
+        exp_status = "PASS" if exp_passed else "FAIL"
+        if reasons != exp_top_reasons or passed is not exp_passed or status != exp_status:
+            raise FixationPinError("verdict: STATUS_OR_REASONS_CONTRADICT_METRICS")
+
+
+_PIN_SPEC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(FixationPinSpec))
+_IMPLANT_OBS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(PlannedImplantObstacleSpec))
+_VITAL_OBS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(VitalPolylineObstacleSpec))
+_THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(FixationPinThresholds))
+_PIN_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(FixationPinMeasurement))
+_PAIR_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(FixationPinPairMeasurement))
+_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(FixationPinQC))
+
+
+def _derive_pin_reasons(
+    *,
+    bone_eng: float,
+    lingual_protr: float,
+    skive_deg: Optional[float],
+    imp_clr: Optional[float],
+    imp_col: bool,
+    vit_clr: Optional[float],
+    vit_col: bool,
+    th: Dict[str, Any],
+) -> Tuple[str, ...]:
+    found: Set[str] = set()
+    if bone_eng < th["min_bone_engagement_mm"] - _boundary_tol(th["min_bone_engagement_mm"]):
+        found.add("INSUFFICIENT_BONE_ENGAGEMENT")
+    if lingual_protr > th["max_lingual_protrusion_mm"] + _boundary_tol(th["max_lingual_protrusion_mm"]):
+        found.add("LINGUAL_CORTEX_OVERPENETRATION")
+    if skive_deg is not None and (
+        skive_deg > th["max_entry_skive_angle_deg"] + _boundary_tol(th["max_entry_skive_angle_deg"])
+    ):
+        found.add("ENTRY_SKIVE_ANGLE_EXCEEDED")
+    if imp_clr is not None and (
+        imp_col or imp_clr < th["min_implant_clearance_mm"] - _boundary_tol(th["min_implant_clearance_mm"])
+    ):
+        found.add("IMPLANT_CLEARANCE_VIOLATION")
+    if vit_clr is not None and (
+        vit_col
+        or vit_clr < th["min_vital_structure_clearance_mm"] - _boundary_tol(th["min_vital_structure_clearance_mm"])
+    ):
+        found.add("VITAL_STRUCTURE_CLEARANCE_VIOLATION")
+    return tuple(r for r in FIXATION_PIN_FAILURE_REASONS if r in found)
+
+
+# =============================================================================
+# Mesh Coercion, Scale-Aware SE(3)-Invariant Vertex Welding & Topology Validation
+# =============================================================================
+
+
+class _MeshTopologyInvalid(Exception):
+    """Internal signal that a well-typed numeric mesh failed manifold/volume/self-int checks."""
+
+
+def _coerce_mesh_arrays(vertices_lps: Any, faces: Any, label: str) -> Tuple[np.ndarray, np.ndarray]:
+    if vertices_lps is None or isinstance(
+        vertices_lps, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)
+    ):
+        raise FixationPinError(f"{label}_vertices_lps: INVALID_CONTAINER")
+    if faces is None or isinstance(faces, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise FixationPinError(f"{label}_faces: INVALID_CONTAINER")
+
+    if type(vertices_lps) is np.ndarray:
+        raw_v = vertices_lps
+        if raw_v.ndim != 2 or raw_v.shape[1] != 3 or raw_v.shape[0] < 3:
+            raise FixationPinError(f"{label}_vertices_lps: INVALID_SHAPE")
+        if raw_v.dtype == bool or raw_v.dtype.kind == "b":
+            raise FixationPinError(f"{label}_vertices_lps: BOOL_DTYPE_FORBIDDEN")
+        if raw_v.dtype == object:
+            flat_v = [_coerce_finite_float(x, f"{label}_vertices_lps", max_abs=_MAX_COORD_MM) for x in raw_v.ravel()]
+            V = np.asarray(flat_v, dtype=np.float64).reshape(raw_v.shape)
+        elif raw_v.dtype.kind in "iuf":
+            with np.errstate(over="ignore", invalid="ignore"):
+                V = np.asarray(raw_v, dtype=np.float64)
+        else:
+            raise FixationPinError(f"{label}_vertices_lps: INVALID_DTYPE")
+    elif type(vertices_lps) in (list, tuple):
+        if len(vertices_lps) < 3:
+            raise FixationPinError(f"{label}_vertices_lps: INVALID_SHAPE")
+        v_rows = [
+            _coerce_vec3(row, f"{label}_vertices_lps[{i}]", max_abs=_MAX_COORD_MM)
+            for i, row in enumerate(vertices_lps)
+        ]
+        V = np.asarray(v_rows, dtype=np.float64)
+    else:
+        raise FixationPinError(f"{label}_vertices_lps: INVALID_CONTAINER")
+
+    if not np.all(np.isfinite(V)) or float(np.max(np.abs(V))) > _MAX_COORD_MM:
+        raise FixationPinError(f"{label}_vertices_lps: NON_FINITE_OR_OUT_OF_RANGE")
+
+    n_v = int(V.shape[0])
+
+    if type(faces) is np.ndarray:
+        raw_f = faces
+        if raw_f.ndim != 2 or raw_f.shape[1] != 3 or raw_f.shape[0] < 1:
+            raise FixationPinError(f"{label}_faces: INVALID_SHAPE")
+        if raw_f.dtype == bool or raw_f.dtype.kind == "b":
+            raise FixationPinError(f"{label}_faces: BOOL_DTYPE_FORBIDDEN")
+        if raw_f.dtype == object:
+            flat_f: List[int] = []
+            for x in raw_f.ravel():
+                if type(x) is bool or type(x) is np.bool_ or type(x) not in _ALLOWED_INT_SCALAR_TYPES:
+                    raise FixationPinError(f"{label}_faces: INVALID_INDEX_TYPE")
+                iv = int(x)
+                if iv < 0 or iv >= n_v:
+                    raise FixationPinError(f"{label}_faces: INDEX_OUT_OF_RANGE")
+                flat_f.append(iv)
+            try:
+                F = np.asarray(flat_f, dtype=np.int64).reshape(raw_f.shape)
+            except (OverflowError, TypeError, ValueError):
+                raise FixationPinError(f"{label}_faces: INDEX_OVERFLOW") from None
+        elif raw_f.dtype.kind in "iu":
+            if int(np.min(raw_f)) < 0 or int(np.max(raw_f)) >= n_v:
+                raise FixationPinError(f"{label}_faces: INDEX_OUT_OF_RANGE")
+            try:
+                F = np.asarray(raw_f, dtype=np.int64)
+            except (OverflowError, TypeError, ValueError):
+                raise FixationPinError(f"{label}_faces: INDEX_OVERFLOW") from None
+        else:
+            raise FixationPinError(f"{label}_faces: INVALID_DTYPE")
+    elif type(faces) in (list, tuple):
+        if len(faces) < 1:
+            raise FixationPinError(f"{label}_faces: INVALID_SHAPE")
+        f_rows: List[Tuple[int, int, int]] = []
+        for fi, row in enumerate(faces):
+            if type(row) not in (list, tuple) or len(row) != 3:
+                raise FixationPinError(f"{label}_faces[{fi}]: INVALID_FACE_CONTAINER")
+            idxs: List[int] = []
+            for item in row:
+                if type(item) is bool or type(item) is np.bool_ or type(item) not in _ALLOWED_INT_SCALAR_TYPES:
+                    raise FixationPinError(f"{label}_faces[{fi}]: INVALID_INDEX_TYPE")
+                iv = int(item)
+                if iv < 0 or iv >= n_v:
+                    raise FixationPinError(f"{label}_faces[{fi}]: INDEX_OUT_OF_RANGE")
+                idxs.append(iv)
+            f_rows.append((idxs[0], idxs[1], idxs[2]))
+        try:
+            F = np.asarray(f_rows, dtype=np.int64)
+        except (OverflowError, TypeError, ValueError):
+            raise FixationPinError(f"{label}_faces: INDEX_OVERFLOW") from None
+    else:
+        raise FixationPinError(f"{label}_faces: INVALID_CONTAINER")
+
+    if int(np.min(F)) < 0 or int(np.max(F)) >= n_v:
+        raise FixationPinError(f"{label}_faces: INDEX_OUT_OF_RANGE")
+    return V, F
+
+
+def _weld_coincident_vertices(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Scale-aware SE(3)-invariant Euclidean vertex welding (tol = 1e-9 * max(1, scale))."""
+    used = np.unique(F)
+    V_sub = V[used]
+    F_sub = np.searchsorted(used, F)
+    n = int(len(V_sub))
+    if n <= 1:
+        return V_sub.copy(), F_sub.copy()
+
+    origin = _two_pass_mean(V_sub)
+    Vc = V_sub - origin
+    scale = float(np.max(np.linalg.norm(Vc, axis=1)))
+    tol_mm = 1e-9 * max(1.0, scale)
+
+    tree = cKDTree(Vc)
+    pairs = tree.query_pairs(r=tol_mm, output_type="ndarray")
+    if len(pairs) == 0:
+        return V_sub.copy(), F_sub.copy()
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(int(a)), find(int(b))
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    roots = np.array([find(i) for i in range(n)], dtype=np.int64)
+    uniq_roots, inv = np.unique(roots, return_inverse=True)
+    n_new = int(len(uniq_roots))
+    counts = np.bincount(inv, minlength=n_new).astype(np.float64)
+    sums = np.zeros((n_new, 3), dtype=np.float64)
+    np.add.at(sums, inv, Vc)
+    V_welded = origin + (sums / counts[:, None])
+    F_welded = inv[F_sub].astype(np.int64)
+    return V_welded, F_welded
+
+
+def _validate_closed_bone_mesh(V_raw: np.ndarray, F_raw: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Weld and verify closed manifold, directed orientation, positive volume, and 0 self-intersections."""
+    if np.any((F_raw[:, 0] == F_raw[:, 1]) | (F_raw[:, 1] == F_raw[:, 2]) | (F_raw[:, 2] == F_raw[:, 0])):
+        raise _MeshTopologyInvalid("REPEATED_VERTEX_INDEX")
+
+    V, F = _weld_coincident_vertices(V_raw, F_raw)
+    n_v = int(V.shape[0])
+    n_f = int(F.shape[0])
+    if n_f < 4:
+        raise _MeshTopologyInvalid("TOO_FEW_FACES")
+    if np.any((F[:, 0] == F[:, 1]) | (F[:, 1] == F[:, 2]) | (F[:, 2] == F[:, 0])):
+        raise _MeshTopologyInvalid("DEGENERATE_FACE_AFTER_WELD")
+
+    v_origin = _two_pass_mean(V)
+    with np.errstate(over="ignore", invalid="ignore"):
+        Vc = V - v_origin
+        e1 = Vc[F[:, 1]] - Vc[F[:, 0]]
+        e2 = Vc[F[:, 2]] - Vc[F[:, 0]]
+        cr = np.cross(e1, e2)
+        twice_area = np.linalg.norm(cr, axis=1)
+    if not np.all(np.isfinite(twice_area)) or np.any(twice_area <= 2.0 * _DEGEN_AREA_TOL):
+        raise _MeshTopologyInvalid("DEGENERATE_TRIANGLE")
+
+    dir_edges = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], axis=0)
+    undir_edges = np.sort(dir_edges, axis=1)
+    face_ids_all = np.tile(np.arange(n_f, dtype=np.int64), 3)
+
+    if n_v <= 3_000_000_000:
+        dir_keys = dir_edges[:, 0] * n_v + dir_edges[:, 1]
+        s_dir = np.sort(dir_keys)
+        if len(s_dir) > 1 and np.any(s_dir[1:] == s_dir[:-1]):
+            raise _MeshTopologyInvalid("INCONSISTENT_ORIENTATION")
+        undir_keys = undir_edges[:, 0] * n_v + undir_edges[:, 1]
+        order = np.argsort(undir_keys, kind="mergesort")
+        s_keys = undir_keys[order]
+        diff_mask = np.empty(len(s_keys), dtype=bool)
+        diff_mask[0] = True
+        diff_mask[1:] = s_keys[1:] != s_keys[:-1]
+    else:
+        d_order = np.lexsort((dir_edges[:, 1], dir_edges[:, 0]))
+        s_dir = dir_edges[d_order]
+        if len(s_dir) > 1 and np.any((s_dir[1:, 0] == s_dir[:-1, 0]) & (s_dir[1:, 1] == s_dir[:-1, 1])):
+            raise _MeshTopologyInvalid("INCONSISTENT_ORIENTATION")
+        order = np.lexsort((undir_edges[:, 1], undir_edges[:, 0]))
+        s_u = undir_edges[order]
+        diff_mask = np.empty(len(s_u), dtype=bool)
+        diff_mask[0] = True
+        diff_mask[1:] = (s_u[1:, 0] != s_u[:-1, 0]) | (s_u[1:, 1] != s_u[:-1, 1])
+
+    run_starts = np.flatnonzero(diff_mask)
+    run_counts = np.diff(np.append(run_starts, len(order)))
+    if np.any(run_counts > 2):
+        raise _MeshTopologyInvalid("NON_MANIFOLD_EDGE")
+    if np.any(run_counts == 1):
+        raise _MeshTopologyInvalid("OPEN_MESH_BOUNDARY")
+
+    sorted_fids = face_ids_all[order]
+    cnt2_starts = run_starts[run_counts == 2]
+    fa = sorted_fids[cnt2_starts]
+    fb = sorted_fids[cnt2_starts + 1]
+    rows = np.concatenate([fa, fb])
+    cols = np.concatenate([fb, fa])
+    adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n_f, n_f))
+    n_comp, comp_labels = connected_components(adj, directed=False)
+    for cid in range(int(n_comp)):
+        c_mask = comp_labels == cid
+        cf = F[c_mask]
+        if len(cf) < 4:
+            raise _MeshTopologyInvalid("DEGENERATE_CLOSED_COMPONENT")
+        c_vidx = np.unique(cf)
+        c_origin = _two_pass_mean(Vc[c_vidx])
+        with np.errstate(over="ignore", invalid="ignore"):
+            a_c = Vc[cf[:, 0]] - c_origin
+            b_c = Vc[cf[:, 1]] - c_origin
+            c_c = Vc[cf[:, 2]] - c_origin
+            vol_terms = np.einsum("ij,ij->i", a_c, np.cross(b_c, c_c))
+        signed_vol = _safe_fsum(vol_terms, "bone_signed_volume") / 6.0
+        if not math.isfinite(signed_vol) or signed_vol <= 0.0:
+            raise _MeshTopologyInvalid("INVERTED_OR_ZERO_VOLUME")
+
+    try:
+        n_hits, _ = self_intersections(Vc, F, backend="numpy", check_patch=True)
+    except ValueError:
+        raise _MeshTopologyInvalid("SELF_INT_CHECK_FAILED") from None
+    if int(n_hits) > 0:
+        raise _MeshTopologyInvalid("SELF_INTERSECTING_MESH")
+
+    return V, F
+
+
+# =============================================================================
+# Exact Continuous 3D Ray-Bone Intervals, Skive Angle & Obstacle Clearances
+# =============================================================================
+
+
+def _solid_angle_winding_number(point: np.ndarray, tri: np.ndarray) -> float:
+    a = tri[:, 0] - point
+    b = tri[:, 1] - point
+    c = tri[:, 2] - point
+    na = np.linalg.norm(a, axis=1)
+    nb = np.linalg.norm(b, axis=1)
+    nc = np.linalg.norm(c, axis=1)
+    if bool(np.any((na == 0.0) | (nb == 0.0) | (nc == 0.0))):
+        return 0.5
+    num = np.einsum("ij,ij->i", a, np.cross(b, c))
+    den = (
+        na * nb * nc
+        + np.einsum("ij,ij->i", a, b) * nc
+        + np.einsum("ij,ij->i", b, c) * na
+        + np.einsum("ij,ij->i", c, a) * nb
+    )
+    return float(np.sum(2.0 * np.arctan2(num, den))) / (4.0 * math.pi)
+
+
+def _merge_intervals(intervals: List[Tuple[float, float]], eps: float = 1e-9) -> List[Tuple[float, float]]:
+    if not intervals:
+        return []
+    cleaned = [(a, b) for a, b in intervals if b > a + eps]
+    if not cleaned:
+        return []
+    cleaned.sort()
+    merged: List[Tuple[float, float]] = [cleaned[0]]
+    for a, b in cleaned[1:]:
+        pa, pb = merged[-1]
+        if a <= pb + eps:
+            if b > pb:
+                merged[-1] = (pa, b)
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _compute_pin_bone_metrics(
+    pin_d: Dict[str, Any],
+    bone_origin: np.ndarray,
+    bone_bvh: TriangleBVH,
+    bone_tri_local: np.ndarray,
+    bone_face_normals: np.ndarray,
+) -> Tuple[bool, float, float, Optional[float]]:
+    """Exact ray-mesh bone engagement, distal/lingual protrusion, and buccal entry skive angle."""
+    p0 = np.asarray(pin_d["entry_point_lps"], dtype=np.float64)
+    u = np.asarray(_safe_unit_vec3(pin_d["axis_entry_to_tip_lps"], "axis"), dtype=np.float64)
+    t_start = float(pin_d["sleeve_to_bone_offset_mm"])
+    t_end = t_start + float(pin_d["drilling_depth_mm"]) + float(pin_d["drill_tip_overextend_mm"])
+
+    ray_o = p0 - bone_origin
+    fids, ts = bone_bvh.intersections(ray_o, u, mode="line")
+    line_intervals: List[Tuple[float, float]] = []
+    if len(ts) >= 2:
+        uniq_t: List[float] = [float(ts[0])]
+        for tv in ts[1:]:
+            ft = float(tv)
+            if ft - uniq_t[-1] > 1e-9:
+                uniq_t.append(ft)
+        for k in range(len(uniq_t) - 1):
+            t_a, t_b = uniq_t[k], uniq_t[k + 1]
+            q_mid = ray_o + (0.5 * (t_a + t_b)) * u
+            if abs(_solid_angle_winding_number(q_mid, bone_tri_local)) > 0.5:
+                line_intervals.append((t_a, t_b))
+    line_intervals = _merge_intervals(line_intervals, eps=1e-9)
+
+    clipped: List[Tuple[float, float]] = []
+    engaged_full: List[Tuple[float, float]] = []
+    for a, b in line_intervals:
+        ca = max(t_start, a)
+        cb = min(t_end, b)
+        if cb > ca + 1e-12:
+            clipped.append((ca, cb))
+            engaged_full.append((a, b))
+
+    if not clipped:
+        return False, 0.0, 0.0, None
+
+    bone_eng = math.fsum(b - a for a, b in clipped)
+    b_exit = max(b for _a, b in engaged_full)
+    lingual_protr = max(0.0, t_end - b_exit)
+
+    # Buccal cortical entry skive incidence angle at first cortical entry (worst-case on shared edge)
+    t_entry = engaged_full[0][0]
+    skive_deg: Optional[float] = None
+    if len(ts) > 0:
+        entry_angles: List[float] = []
+        for fid, tv in zip(fids.tolist(), ts.tolist()):
+            if abs(float(tv) - t_entry) <= 1e-8:
+                n_hat = bone_face_normals[int(fid)]
+                cos_in = -float(np.dot(u, n_hat))
+                if cos_in > 0.0:
+                    sin_in = float(np.linalg.norm(np.cross(u, n_hat)))
+                    entry_angles.append(math.degrees(math.atan2(sin_in, cos_in)))
+        if entry_angles:
+            skive_deg = _clean_zero(max(entry_angles))
+
+    return True, _clean_zero(bone_eng), _clean_zero(lingual_protr), skive_deg
+
+
+def _frustum_sd_single(pt: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> float:
+    t = float(pt[0] * u[0] + pt[1] * u[1] + pt[2] * u[2])
+    px = float(pt[0]) - t * float(u[0])
+    py = float(pt[1]) - t * float(u[1])
+    pz = float(pt[2]) - t * float(u[2])
+    rho = math.hypot(px, py, pz)
+    d0 = math.hypot(max(0.0, rho - r0), t)
+    d2 = math.hypot(max(0.0, rho - r1), t - length_mm)
+    dr = r1 - r0
+    seg_l2 = dr * dr + length_mm * length_mm
+    s = ((rho - r0) * dr + t * length_mm) / seg_l2
+    if s < 0.0:
+        s = 0.0
+    elif s > 1.0:
+        s = 1.0
+    d1 = math.hypot(rho - (r0 + s * dr), t - s * length_mm)
+    dist = min(d0, d1, d2)
+    if 0.0 < t < length_mm and rho < r0 + dr * (t / length_mm):
+        return -dist
+    return dist
+
+
+def _project_point_onto_frustum(pt: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> np.ndarray:
+    t = float(np.dot(pt, u))
+    perp = pt - t * u
+    rho = float(np.linalg.norm(perp))
+    dr = r1 - r0
+    if 0.0 <= t <= length_mm and rho <= r0 + dr * (t / length_mm):
+        return pt.copy()
+    q = perp / rho if rho > 0.0 else np.zeros(3, dtype=np.float64)
+    r_c0 = min(rho, r0)
+    best_d = math.hypot(rho - r_c0, t)
+    best_t, best_r = 0.0, r_c0
+    r_c2 = min(rho, r1)
+    d2 = math.hypot(rho - r_c2, t - length_mm)
+    if d2 < best_d:
+        best_d, best_t, best_r = d2, length_mm, r_c2
+    seg_l2 = dr * dr + length_mm * length_mm
+    s = min(max(((rho - r0) * dr + t * length_mm) / seg_l2, 0.0), 1.0)
+    r_c1 = r0 + s * dr
+    t_c1 = s * length_mm
+    if math.hypot(rho - r_c1, t - t_c1) < best_d:
+        best_t, best_r = t_c1, r_c1
+    return best_t * u + best_r * q
+
+
+def _frustum_support_local(d: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> np.ndarray:
+    c1 = u * length_mm
+    dn = float(np.linalg.norm(d))
+    du = float(np.dot(d, u))
+    dp = d - du * u
+    npp = float(np.linalg.norm(dp))
+    if dn == 0.0 or npp <= 1e-14 * dn:
+        return c1 if du > 0.0 else np.zeros(3, dtype=np.float64)
+    q = dp / npp
+    p0 = r0 * q
+    p1 = c1 + r1 * q
+    return p0 if float(np.dot(p0, d)) >= float(np.dot(p1, d)) else p1
+
+
+def _cp_segment_origin(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, List[int]]:
+    ab = b - a
+    den = float(np.dot(ab, ab))
+    if den <= 0.0:
+        return a, [0]
+    t = -float(np.dot(a, ab)) / den
+    if t <= 0.0:
+        return a, [0]
+    if t >= 1.0:
+        return b, [1]
+    return a + t * ab, [0, 1]
+
+
+def _cp_triangle_origin(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> Tuple[np.ndarray, List[int]]:
+    ab, ac, ao = b - a, c - a, -a
+    d1, d2 = float(np.dot(ab, ao)), float(np.dot(ac, ao))
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a, [0]
+    bo = -b
+    d3, d4 = float(np.dot(ab, bo)), float(np.dot(ac, bo))
+    if d3 >= 0.0 and d4 <= d3:
+        return b, [1]
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        return a + (d1 / (d1 - d3)) * ab, [0, 1]
+    co = -c
+    d5, d6 = float(np.dot(ab, co)), float(np.dot(ac, co))
+    if d6 >= 0.0 and d5 <= d6:
+        return c, [2]
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        return a + (d2 / (d2 - d6)) * ac, [0, 2]
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + w * (c - b), [1, 2]
+    denom = 1.0 / (va + vb + vc)
+    return a + ab * (vb * denom) + ac * (vc * denom), [0, 1, 2]
+
+
+def _cp_tetra_origin(pts: List[np.ndarray]) -> Tuple[Optional[np.ndarray], List[int]]:
+    a, b, c, d = pts[0], pts[1], pts[2], pts[3]
+    best_v: Optional[np.ndarray] = None
+    best_vv = float("inf")
+    best_keep = [0, 1, 2, 3]
+    outside = False
+    for i0, i1, i2, opp in ((0, 1, 2, d), (0, 3, 1, c), (0, 2, 3, b), (1, 3, 2, a)):
+        p0, p1, p2 = pts[i0], pts[i1], pts[i2]
+        n = np.cross(p1 - p0, p2 - p0)
+        if float(np.dot(n, opp - p0)) > 0.0:
+            n = -n
+        if float(np.dot(n, -p0)) > 0.0:
+            outside = True
+            vf, kl = _cp_triangle_origin(p0, p1, p2)
+            vv = float(np.dot(vf, vf))
+            if vv < best_vv:
+                best_vv, best_v = vv, vf
+                imap = (i0, i1, i2)
+                best_keep = [imap[k] for k in kl]
+    return (best_v, best_keep) if outside else (None, [0, 1, 2, 3])
+
+
+def _pt_seg_dist_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    den = dx * dx + dy * dy
+    if den <= 0.0:
+        return math.hypot(px - ax, py - ay)
+    t = min(max(((px - ax) * dx + (py - ay) * dy) / den, 0.0), 1.0)
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _frustum_pair_distance(
+    p1: np.ndarray,
+    u1: np.ndarray,
+    L1: float,
+    r10: float,
+    r11: float,
+    p2: np.ndarray,
+    u2: np.ndarray,
+    L2: float,
+    r20: float,
+    r21: float,
+) -> Tuple[float, bool]:
+    """Exact SE(3)-invariant distance (< 1e-12 mm) between two circular frustums/cylinders."""
+    rel = p2 - p1
+
+    # Exact closed-form parallel / antiparallel branch
+    if float(np.linalg.norm(np.cross(u1, u2))) <= 1e-12:
+        sgn = 1.0 if float(np.dot(u1, u2)) >= 0.0 else -1.0
+        s0 = float(np.dot(rel, u1))
+        d_perp = float(np.linalg.norm(rel - s0 * u1))
+        t2_a, t2_b = s0, s0 + sgn * L2
+        if t2_a <= t2_b:
+            lo2, hi2, ra2, rb2 = t2_a, t2_b, r20, r21
+        else:
+            lo2, hi2, ra2, rb2 = t2_b, t2_a, r21, r20
+        ov_lo, ov_hi = max(0.0, lo2), min(L1, hi2)
+        if ov_lo <= ov_hi:
+            for tc in (ov_lo, ov_hi):
+                rr1 = r10 + (r11 - r10) * (tc / L1)
+                rr2 = ra2 + (rb2 - ra2) * ((tc - lo2) / max(hi2 - lo2, 1e-15))
+                if d_perp <= rr1 + rr2 + _CONTACT_TOL_MM:
+                    return 0.0, True
+        poly1 = [(0.0, -r10), (0.0, r10), (L1, r11), (L1, -r11)]
+        poly2 = [(lo2, d_perp - ra2), (lo2, d_perp + ra2), (hi2, d_perp + rb2), (hi2, d_perp - rb2)]
+        best = float("inf")
+        for px, py in poly1:
+            for k in range(4):
+                best = min(
+                    best,
+                    _pt_seg_dist_2d(px, py, poly2[k][0], poly2[k][1], poly2[(k + 1) % 4][0], poly2[(k + 1) % 4][1]),
+                )
+        for px, py in poly2:
+            for k in range(4):
+                best = min(
+                    best,
+                    _pt_seg_dist_2d(px, py, poly1[k][0], poly1[k][1], poly1[(k + 1) % 4][0], poly1[(k + 1) % 4][1]),
+                )
+        return _clean_zero(max(0.0, best)), best <= _CONTACT_TOL_MM
+
+    def sup_pair(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        qa = _frustum_support_local(d, u1, L1, r10, r11)
+        qb = rel + _frustum_support_local(-d, u2, L2, r20, r21)
+        return qa - qb, qa, qb
+
+    d0 = (0.5 * L1 * u1) - (rel + 0.5 * L2 * u2)
+    if float(np.linalg.norm(d0)) < 1e-12:
+        d0 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    w0, pa0, pb0 = sup_pair(d0)
+    simplex: List[np.ndarray] = [w0]
+    p1_list: List[np.ndarray] = [pa0]
+    p2_list: List[np.ndarray] = [pb0]
+    v = w0.copy()
+    prev_vv = float("inf")
+    nv = float(np.linalg.norm(v))
+    for _ in range(_GJK_MAX_ITER):
+        vv = float(np.dot(v, v))
+        if vv <= 1e-24:
+            return 0.0, True
+        nv = math.sqrt(vv)
+        w, pa, pb = sup_pair(-v)
+        gap = vv + float(np.dot(w, -v))
+        if gap / nv <= _GJK_EXACT_ERR_MM:
+            return _clean_zero(nv), nv <= _CONTACT_TOL_MM
+        if vv >= prev_vv * (1.0 - 1e-15) or any(float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex):
+            break
+        prev_vv = vv
+        simplex.append(w)
+        p1_list.append(pa)
+        p2_list.append(pb)
+        n = len(simplex)
+        if n == 2:
+            v, keep = _cp_segment_origin(simplex[0], simplex[1])
+        elif n == 3:
+            v, keep = _cp_triangle_origin(simplex[0], simplex[1], simplex[2])
+        else:
+            vq, keep = _cp_tetra_origin(simplex)
+            if vq is None:
+                return 0.0, True
+            v = vq
+        simplex = [simplex[i] for i in keep]
+        p1_list = [p1_list[i] for i in keep]
+        p2_list = [p2_list[i] for i in keep]
+
+    cur_p1, cur_p2 = p1_list[0].copy(), p2_list[0].copy()
+    best_dist = nv
+    for _ in range(256):
+        nxt_p2 = rel + _project_point_onto_frustum(cur_p1 - rel, u2, L2, r20, r21)
+        nxt_p1 = _project_point_onto_frustum(nxt_p2, u1, L1, r10, r11)
+        diff = nxt_p1 - nxt_p2
+        dist = float(np.linalg.norm(diff))
+        if dist <= _CONTACT_TOL_MM:
+            return 0.0, True
+        if dist < best_dist:
+            best_dist = dist
+        d_dir = diff / dist
+        w_sup, _, _ = sup_pair(-d_dir)
+        if dist - float(np.dot(w_sup, d_dir)) <= _GJK_EXACT_ERR_MM:
+            return _clean_zero(dist), False
+        step1, step2 = nxt_p1 - cur_p1, nxt_p2 - cur_p2
+        if float(np.dot(step1, step1)) + float(np.dot(step2, step2)) <= 1e-30:
+            break
+        cur_p1, cur_p2 = nxt_p1, nxt_p2
+    return _clean_zero(max(0.0, best_dist)), best_dist <= _CONTACT_TOL_MM
+
+
+def _brent_minimize_1d(fn, a: float, b: float, tol: float = 1e-14, max_iter: int = 80) -> float:
+    cg = 0.3819660112501051
+    x = w = v = a + cg * (b - a)
+    fx = fw = fv = fn(x)
+    d = 0.0
+    e = 0.0
+    for _ in range(max_iter):
+        xm = 0.5 * (a + b)
+        tol1 = tol * abs(x) + 1e-15
+        tol2 = 2.0 * tol1
+        if abs(x - xm) <= (tol2 - 0.5 * (b - a)):
+            break
+        use_golden = True
+        if abs(e) > tol1:
+            r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p = (x - v) * q - (x - w) * r
+            q = 2.0 * (q - r)
+            if q > 0.0:
+                p = -p
+            q = abs(q)
+            etemp = e
+            e = d
+            if abs(p) < abs(0.5 * q * etemp) and p > q * (a - x) and p < q * (b - x):
+                d = p / q
+                u_pt = x + d
+                if (u_pt - a) < tol2 or (b - u_pt) < tol2:
+                    d = tol1 if xm >= x else -tol1
+                use_golden = False
+        if use_golden:
+            e = (a - x) if x >= xm else (b - x)
+            d = cg * e
+        u_pt = (x + d) if abs(d) >= tol1 else (x + (tol1 if d > 0.0 else -tol1))
+        fu = fn(u_pt)
+        if fu <= fx:
+            if u_pt >= x:
+                a = x
+            else:
+                b = x
+            v, fv = w, fw
+            w, fw = x, fx
+            x, fx = u_pt, fu
+        else:
+            if u_pt < x:
+                a = u_pt
+            else:
+                b = u_pt
+            if fu <= fw or w == x:
+                v, fv = w, fw
+                w, fw = u_pt, fu
+            elif fu <= fv or v == x or v == w:
+                v, fv = u_pt, fu
+    return min(fx, fn(a), fn(b))
+
+
+def _segment_hits_cylinder_local(
+    q0: np.ndarray,
+    q1: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius: float,
+) -> bool:
+    """Exact closed-form test whether 3D segment [q0, q1] intersects closed cylinder [0, L*u], r."""
+    dq = q1 - q0
+    t0 = float(np.dot(q0, u))
+    dt = float(np.dot(dq, u))
+    # Clip s in [0, 1] to axial slab 0 <= t0 + s*dt <= length_mm
+    s_lo, s_hi = 0.0, 1.0
+    if abs(dt) <= 1e-15:
+        if t0 < -1e-12 or t0 > length_mm + 1e-12:
+            return False
+    else:
+        a = -t0 / dt
+        b = (length_mm - t0) / dt
+        if a > b:
+            a, b = b, a
+        s_lo = max(s_lo, a)
+        s_hi = min(s_hi, b)
+        if s_lo > s_hi + 1e-12:
+            return False
+        if s_lo > s_hi:
+            s_lo = s_hi = 0.5 * (s_lo + s_hi)
+
+    p0 = q0 - t0 * u
+    dp = dq - dt * u
+    qa = float(np.dot(dp, dp))
+    qb = float(np.dot(p0, dp))
+    s_min = s_lo if qa <= 1e-24 else min(max(-qb / qa, s_lo), s_hi)
+    v_min = p0 + s_min * dp
+    return float(np.dot(v_min, v_min)) <= (radius + _CONTACT_TOL_MM) ** 2
+
+
+def _cylinder_to_segment_distance(
+    p0: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    radius: float,
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+) -> float:
+    """Exact continuous 3D Euclidean distance from closed cylinder [p0, p0+L*u] (r) to segment [seg_a, seg_b]."""
+    qa = seg_a - p0
+    qb = seg_b - p0
+    if _segment_hits_cylinder_local(qa, qb, u, length_mm, radius):
+        return 0.0
+    edge = qb - qa
+    if float(np.dot(edge, edge)) <= 1e-24:
+        return max(0.0, _frustum_sd_single(qa, u, length_mm, radius, radius))
+
+    def _fn(s: float) -> float:
+        return _frustum_sd_single(qa + s * edge, u, length_mm, radius, radius)
+
+    return max(0.0, _brent_minimize_1d(_fn, 0.0, 1.0, tol=1e-14))
+
+
+def _pin_cylinder_params(pin_d: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    p0 = np.asarray(pin_d["entry_point_lps"], dtype=np.float64)
+    u = np.asarray(_safe_unit_vec3(pin_d["axis_entry_to_tip_lps"], "axis"), dtype=np.float64)
+    total_len = (
+        float(pin_d["sleeve_to_bone_offset_mm"])
+        + float(pin_d["drilling_depth_mm"])
+        + float(pin_d["drill_tip_overextend_mm"])
+    )
+    rad = float(pin_d["pin_radius_mm"])
+    return p0, u, total_len, rad
+
+
+def _pin_to_implants_clearance(
+    pin_d: Dict[str, Any],
+    imp_dicts: Sequence[Dict[str, Any]],
+) -> Tuple[float, bool]:
+    p0, u, pin_len, pin_rad = _pin_cylinder_params(pin_d)
+    best = float("inf")
+    for imp in imp_dicts:
+        c0 = np.asarray(imp["coronal_center_lps"], dtype=np.float64)
+        c1 = np.asarray(imp["apical_center_lps"], dtype=np.float64)
+        dv = c1 - c0
+        imp_len = float(np.linalg.norm(dv))
+        u_imp = dv / imp_len
+        r0 = float(imp["coronal_radius_mm"])
+        r1 = float(imp["apical_radius_mm"])
+        d, col = _frustum_pair_distance(p0, u, pin_len, pin_rad, pin_rad, c0, u_imp, imp_len, r0, r1)
+        if col:
+            return 0.0, True
+        if d < best:
+            best = d
+    return _clean_zero(best), False
+
+
+def _pin_to_vitals_clearance(
+    pin_d: Dict[str, Any],
+    vit_dicts: Sequence[Dict[str, Any]],
+) -> Tuple[float, bool]:
+    p0, u, pin_len, pin_rad = _pin_cylinder_params(pin_d)
+    best = float("inf")
+    for vit in vit_dicts:
+        pts = vit["points_lps"]
+        srad = float(vit["safety_radius_mm"])
+        arr = np.asarray(pts, dtype=np.float64)
+        for m in range(len(arr) - 1):
+            d_cyl = _cylinder_to_segment_distance(p0, u, pin_len, pin_rad, arr[m], arr[m + 1])
+            gap = d_cyl - srad
+            if gap <= _CONTACT_TOL_MM:
+                return 0.0, True
+            if gap < best:
+                best = gap
+    return _clean_zero(best), False
+
+
+def _pin_pair_clearance_and_span(
+    pin_a: Dict[str, Any],
+    pin_b: Dict[str, Any],
+) -> Tuple[float, bool, float]:
+    pa, ua, la, ra = _pin_cylinder_params(pin_a)
+    pb, ub, lb, rb = _pin_cylinder_params(pin_b)
+    d, col = _frustum_pair_distance(pa, ua, la, ra, ra, pb, ub, lb, rb, rb)
+    anchor_a = pa + float(pin_a["sleeve_to_bone_offset_mm"]) * ua
+    anchor_b = pb + float(pin_b["sleeve_to_bone_offset_mm"]) * ub
+    span = _clean_zero(float(np.linalg.norm(anchor_b - anchor_a)))
+    return d, col, span
+
+
+# =============================================================================
+# Public Evaluation Entry Point
+# =============================================================================
+
+
+def evaluate_fixation_pin_qc(
+    pins: Sequence[FixationPinSpec],
+    *,
+    bone_vertices_lps: Any,
+    bone_faces: Any,
+    planned_implants: Sequence[PlannedImplantObstacleSpec] = (),
+    vital_structures: Sequence[VitalPolylineObstacleSpec] = (),
+    thresholds: FixationPinThresholds,
+    case_id: str = "PIN-ALLON4",
+) -> FixationPinQC:
+    """Evaluate surgical guide lateral fixation-pin trajectory, purchase, skive & safety-corridor QC.
+
+    - Welds coincident bone mesh vertices (``<= 1e-9 * max(1, scale)``) before manifold,
+      directed orientation, positive closed signed-volume, and self-intersection validation.
+      Invalid bone topology returns fail-closed ``status="FAIL"``, ``bone_mesh_valid=False``,
+      ``MESH_TOPOLOGY_INVALID`` with ``None`` aggregate metrics; malformed arrays raise
+      ``FixationPinError``.
+    - 100% ``SE(3) 1000 mm`` invariant (``< 1e-11``) and pin-permutation invariant.
+    """
+    clean_case_id = _guard_identifier(case_id, "case_id")
+    th_d = _validate_thresholds_raw(thresholds, "thresholds")
+
+    if isinstance(pins, (str, bytes, bytearray, Mapping)) or not isinstance(pins, AbcSequence):
+        raise FixationPinError("pins: INVALID_SEQUENCE")
+    if len(pins) > _MAX_PINS:
+        raise FixationPinError("pins: EXCEEDS_MAX_COUNT")
+    validated_pins: List[FixationPinSpec] = []
+    pin_dicts: List[Dict[str, Any]] = []
+    seen_pins: Set[str] = set()
+    for idx in range(len(pins)):
+        p = pins[idx]
+        pd = _validate_pin_spec_raw(p, f"pins[{idx}]")
+        nk = _norm_id_key(pd["pin_id"])
+        if nk in seen_pins:
+            raise FixationPinError("pins: DUPLICATE_PIN_ID")
+        seen_pins.add(nk)
+        validated_pins.append(p)
+        pin_dicts.append(pd)
+
+    if isinstance(planned_implants, (str, bytes, bytearray, Mapping)) or not isinstance(planned_implants, AbcSequence):
+        raise FixationPinError("planned_implants: INVALID_SEQUENCE")
+    if len(planned_implants) > _MAX_OBSTACLES:
+        raise FixationPinError("planned_implants: EXCEEDS_MAX_COUNT")
+    validated_imps: List[PlannedImplantObstacleSpec] = []
+    imp_dicts: List[Dict[str, Any]] = []
+    seen_imps: Set[str] = set()
+    for idx in range(len(planned_implants)):
+        imp = planned_implants[idx]
+        imd = _validate_implant_obstacle_raw(imp, f"planned_implants[{idx}]")
+        nk = _norm_id_key(imd["site_id"])
+        if nk in seen_imps:
+            raise FixationPinError("planned_implants: DUPLICATE_SITE_ID")
+        seen_imps.add(nk)
+        validated_imps.append(imp)
+        imp_dicts.append(imd)
+
+    if isinstance(vital_structures, (str, bytes, bytearray, Mapping)) or not isinstance(vital_structures, AbcSequence):
+        raise FixationPinError("vital_structures: INVALID_SEQUENCE")
+    if len(vital_structures) > _MAX_OBSTACLES:
+        raise FixationPinError("vital_structures: EXCEEDS_MAX_COUNT")
+    validated_vits: List[VitalPolylineObstacleSpec] = []
+    vit_dicts: List[Dict[str, Any]] = []
+    seen_vits: Set[str] = set()
+    for idx in range(len(vital_structures)):
+        vit = vital_structures[idx]
+        vd = _validate_vital_obstacle_raw(vit, f"vital_structures[{idx}]")
+        nk = _norm_id_key(vd["structure_id"])
+        if nk in seen_vits:
+            raise FixationPinError("vital_structures: DUPLICATE_STRUCTURE_ID")
+        seen_vits.add(nk)
+        validated_vits.append(vit)
+        vit_dicts.append(vd)
+
+    # Always coerce mesh arrays (raises FixationPinError on NaN/Inf/bool/1e200/10**400/bad indices)
+    bone_v_raw, bone_f_raw = _coerce_mesh_arrays(bone_vertices_lps, bone_faces, "bone")
+
+    n_pins = len(pin_dicts)
+    n_imps = len(imp_dicts)
+    n_vits = len(vit_dicts)
+
+    try:
+        bone_v, bone_f = _validate_closed_bone_mesh(bone_v_raw, bone_f_raw)
+    except _MeshTopologyInvalid:
+        bad_reasons: List[str] = []
+        if n_pins < th_d["min_pin_count"]:
+            bad_reasons.append("INSUFFICIENT_FIXATION_PINS")
+        bad_reasons.append("MESH_TOPOLOGY_INVALID")
+        return FixationPinQC(
+            case_id=clean_case_id,
+            thresholds=thresholds,
+            pins=tuple(validated_pins),
+            planned_implants=tuple(validated_imps),
+            vital_structures=tuple(validated_vits),
+            per_pin=(),
+            pairwise=(),
+            n_pins=n_pins,
+            n_pairs=0,
+            n_planned_implants=n_imps,
+            n_vital_structures=n_vits,
+            bone_mesh_valid=False,
+            min_bone_engagement_mm=None,
+            max_lingual_protrusion_mm=None,
+            max_entry_skive_angle_deg=None,
+            min_implant_clearance_mm=None,
+            min_vital_structure_clearance_mm=None,
+            min_inter_pin_clearance_mm=None,
+            pin_spread_span_mm=None,
+            status="FAIL",
+            passed=False,
+            failure_reasons=tuple(bad_reasons),
+        )
+
+    if n_pins == 0:
+        return FixationPinQC(
+            case_id=clean_case_id,
+            thresholds=thresholds,
+            pins=(),
+            planned_implants=tuple(validated_imps),
+            vital_structures=tuple(validated_vits),
+            per_pin=(),
+            pairwise=(),
+            n_pins=0,
+            n_pairs=0,
+            n_planned_implants=n_imps,
+            n_vital_structures=n_vits,
+            bone_mesh_valid=True,
+            min_bone_engagement_mm=None,
+            max_lingual_protrusion_mm=None,
+            max_entry_skive_angle_deg=None,
+            min_implant_clearance_mm=None,
+            min_vital_structure_clearance_mm=None,
+            min_inter_pin_clearance_mm=None,
+            pin_spread_span_mm=None,
+            status="FAIL",
+            passed=False,
+            failure_reasons=("INSUFFICIENT_FIXATION_PINS",),
+        )
+
+    bone_origin = _two_pass_mean(bone_v)
+    bone_v_local = bone_v - bone_origin
+    bone_bvh = TriangleBVH(bone_v_local, bone_f)
+    bone_tri_local = bone_v_local[bone_f]
+    raw_normals = np.cross(
+        bone_tri_local[:, 1] - bone_tri_local[:, 0],
+        bone_tri_local[:, 2] - bone_tri_local[:, 0],
+    )
+    bone_face_normals = raw_normals / np.linalg.norm(raw_normals, axis=1, keepdims=True)
+
+    per_pin_list: List[FixationPinMeasurement] = []
+    top_reason_set: Set[str] = set()
+    if n_pins < th_d["min_pin_count"]:
+        top_reason_set.add("INSUFFICIENT_FIXATION_PINS")
+
+    for pd in pin_dicts:
+        u_tuple = _safe_unit_vec3(pd["axis_entry_to_tip_lps"], "axis_entry_to_tip_lps")
+        has_entry, bone_eng, lingual_protr, skive_deg = _compute_pin_bone_metrics(
+            pd, bone_origin, bone_bvh, bone_tri_local, bone_face_normals
+        )
+
+        imp_clr: Optional[float] = None
+        imp_col = False
+        if n_imps > 0:
+            imp_clr, imp_col = _pin_to_implants_clearance(pd, imp_dicts)
+
+        vit_clr: Optional[float] = None
+        vit_col = False
+        if n_vits > 0:
+            vit_clr, vit_col = _pin_to_vitals_clearance(pd, vit_dicts)
+
+        p_reasons = _derive_pin_reasons(
+            bone_eng=bone_eng,
+            lingual_protr=lingual_protr,
+            skive_deg=skive_deg,
+            imp_clr=imp_clr,
+            imp_col=imp_col,
+            vit_clr=vit_clr,
+            vit_col=vit_col,
+            th=th_d,
+        )
+        top_reason_set.update(p_reasons)
+
+        per_pin_list.append(
+            FixationPinMeasurement(
+                pin_id=pd["pin_id"],
+                axis_unit_lps=u_tuple,
+                pin_radius_mm=pd["pin_radius_mm"],
+                sleeve_to_bone_offset_mm=pd["sleeve_to_bone_offset_mm"],
+                drilling_depth_mm=pd["drilling_depth_mm"],
+                drill_tip_overextend_mm=pd["drill_tip_overextend_mm"],
+                has_bone_entry=has_entry,
+                bone_engagement_mm=bone_eng,
+                lingual_protrusion_mm=lingual_protr,
+                entry_skive_angle_deg=skive_deg,
+                min_implant_clearance_mm=imp_clr,
+                implant_collision=imp_col,
+                min_vital_structure_clearance_mm=vit_clr,
+                vital_collision=vit_col,
+                failure_reasons=p_reasons,
+                passed=(len(p_reasons) == 0),
+            )
+        )
+
+    pair_list: List[FixationPinPairMeasurement] = []
+    min_pair_clr: Optional[float] = None
+    max_spread = 0.0
+    for i in range(n_pins):
+        for j in range(i + 1, n_pins):
+            d_pair, col_pair, span_pair = _pin_pair_clearance_and_span(pin_dicts[i], pin_dicts[j])
+            pair_list.append(
+                FixationPinPairMeasurement(
+                    pin_a=pin_dicts[i]["pin_id"],
+                    pin_b=pin_dicts[j]["pin_id"],
+                    min_clearance_mm=d_pair,
+                    collision=col_pair,
+                    entry_span_mm=span_pair,
+                )
+            )
+            if min_pair_clr is None or d_pair < min_pair_clr:
+                min_pair_clr = d_pair
+            if span_pair > max_spread:
+                max_spread = span_pair
+            if col_pair or (
+                d_pair < th_d["min_inter_pin_clearance_mm"] - _boundary_tol(th_d["min_inter_pin_clearance_mm"])
+            ):
+                top_reason_set.add("INTER_PIN_COLLISION_OR_CROWDING")
+
+    if max_spread < th_d["min_pin_spread_span_mm"] - _boundary_tol(th_d["min_pin_spread_span_mm"]):
+        top_reason_set.add("PIN_SPREAD_SPAN_INSUFFICIENT")
+
+    skives = [m.entry_skive_angle_deg for m in per_pin_list if m.entry_skive_angle_deg is not None]
+    top_reasons = tuple(r for r in FIXATION_PIN_FAILURE_REASONS if r in top_reason_set)
+    passed = len(top_reasons) == 0
+
+    return FixationPinQC(
+        case_id=clean_case_id,
+        thresholds=thresholds,
+        pins=tuple(validated_pins),
+        planned_implants=tuple(validated_imps),
+        vital_structures=tuple(validated_vits),
+        per_pin=tuple(per_pin_list),
+        pairwise=tuple(pair_list),
+        n_pins=n_pins,
+        n_pairs=len(pair_list),
+        n_planned_implants=n_imps,
+        n_vital_structures=n_vits,
+        bone_mesh_valid=True,
+        min_bone_engagement_mm=_clean_zero(min(m.bone_engagement_mm for m in per_pin_list)),
+        max_lingual_protrusion_mm=_clean_zero(max(m.lingual_protrusion_mm for m in per_pin_list)),
+        max_entry_skive_angle_deg=(_clean_zero(max(skives)) if skives else None),
+        min_implant_clearance_mm=(
+            _clean_zero(min(m.min_implant_clearance_mm for m in per_pin_list))  # type: ignore[type-var]
+            if n_imps > 0
+            else None
+        ),
+        min_vital_structure_clearance_mm=(
+            _clean_zero(min(m.min_vital_structure_clearance_mm for m in per_pin_list))  # type: ignore[type-var]
+            if n_vits > 0
+            else None
+        ),
+        min_inter_pin_clearance_mm=(_clean_zero(min_pair_clr) if min_pair_clr is not None else None),
+        pin_spread_span_mm=_clean_zero(max_spread),
+        status="PASS" if passed else "FAIL",
+        passed=passed,
+        failure_reasons=top_reasons,
+    )
