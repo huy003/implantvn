@@ -16,10 +16,43 @@ from typing import Any
 
 from .atomic_io import atomic_replace_with_retry
 from .catalog import (
-    REQUIRED_ITEM_FIELDS, CatalogError, CatalogItem, HandpiecePreset, review_catalog,
+    COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+    COMMERCIAL_UNVERIFIED_LABEL,
+    REQUIRED_ITEM_FIELDS,
+    CatalogError,
+    CatalogItem,
+    HandpiecePreset,
+    _validate_commercial_dicts,
+    generate_commercial_catalog_template,
+    review_catalog,
+    scan_catalog_phi,
+    scan_placeholder_markers,
+    validate_commercial_catalog_bundle,
 )
 from .decision.model import _validate_reviewer
 from .guide import DrillKitSpec, GuideError
+
+__all__ = [
+    "APPROVED_SOURCE",
+    "CONFIG",
+    "Check",
+    "SetupError",
+    "TEMPLATE",
+    "WARNING",
+    "catalog_path",
+    "check_pair",
+    "generate_commercial_catalog_template",
+    "install",
+    "read_json",
+    "save_catalog",
+    "save_unlock",
+    "unlock_checks",
+    "unlock_path",
+    "validate_catalog",
+    "validate_commercial_catalog_bundle",
+    "validate_unlock",
+    "write_templates",
+]
 
 CONFIG = Path(__file__).resolve().parents[1] / "config"
 TEMPLATE = CONFIG / "presets" / "real_case_unlock_TEMPLATE.json"
@@ -85,6 +118,8 @@ def _check_labels(value: Any, field: str = "catalog") -> None:
     if isinstance(value, dict):
         if value.get("not_real_clinical_products", False) is not False:
             raise SetupError("Không nhận catalog SYNTHETIC hoặc sản phẩm thử")
+        if value.get("is_template", False) is not False:
+            raise SetupError("Không nhận catalog mẫu TEMPLATE chưa điền thông số thương mại")
         for name, child in value.items():
             _check_labels(child, name)
     elif isinstance(value, list):
@@ -92,10 +127,50 @@ def _check_labels(value: Any, field: str = "catalog") -> None:
             _check_labels(child, field)
 
 
+def _check_clinic_catalog_guards(data: dict) -> None:
+    """Block synthetic/template placeholders and PHI before clinic unlock (zero PHI echo)."""
+    _check_labels(data)
+    phi_findings = scan_catalog_phi(data, target="catalog")
+    if phi_findings:
+        codes = ", ".join(sorted({item["code"] for item in phi_findings}))
+        raise SetupError(f"Catalog chứa dữ liệu nghi là PHI ({codes}); giá trị đã bị chặn")
+    placeholder_findings = scan_placeholder_markers(data, target="catalog")
+    if placeholder_findings:
+        raise SetupError(
+            "Catalog vẫn còn nhãn mẫu TEMPLATE_PLACEHOLDER_NOT_CLINICAL / UNVERIFIED_EXAMPLE; "
+            "từ chối mở khóa phòng khám"
+        )
+
+
+_DRILL_KIT_SPEC_KEYS = (
+    "kit_ref",
+    "compatible_implant_refs",
+    "drill_tip_length_mm",
+    "available_drill_lengths_mm",
+    "handpiece",
+)
+_DRILL_KIT_EXTRA_ALLOWED_KEYS = frozenset({
+    "drill_protocol",
+    "drill_stop",
+    "units",
+    "catalog_version",
+    "template_status",
+    "verification_status",
+    "not_real_clinical_products",
+    "is_template",
+})
+
+
 def _check_kit(data: dict, refs: set) -> None:
     kit = data.get("drill_kit")
     if not isinstance(kit, dict) or not isinstance(kit.get("handpiece"), dict):
         raise SetupError("Thiếu drill_kit hoặc tay khoan handpiece")
+    unknown = [
+        k for k in kit
+        if k not in _DRILL_KIT_SPEC_KEYS and k not in _DRILL_KIT_EXTRA_ALLOWED_KEYS and not str(k).startswith("_")
+    ]
+    if unknown:
+        raise SetupError("drill_kit chứa trường không được hỗ trợ")
     if not _finite(kit.get("drill_tip_length_mm")) or kit["drill_tip_length_mm"] <= 0:
         raise SetupError("drill_kit.drill_tip_length_mm phải hữu hạn và > 0")
     lengths = kit.get("available_drill_lengths_mm")
@@ -103,19 +178,25 @@ def _check_kit(data: dict, refs: set) -> None:
         raise SetupError("available_drill_lengths_mm phải là danh sách")
     try:
         hp = HandpiecePreset(**kit["handpiece"])
-        spec = DrillKitSpec(**dict(kit, handpiece=hp))
+        spec_kwargs = {k: kit[k] for k in _DRILL_KIT_SPEC_KEYS if k in kit and k != "handpiece"}
+        spec = DrillKitSpec(handpiece=hp, **spec_kwargs)
     except (TypeError, CatalogError, GuideError) as exc:
         raise SetupError(f"drill_kit không hợp lệ ({exc})") from exc
     compatible = spec.compatible_implant_refs
     if set(compatible) != refs or len(kit["compatible_implant_refs"]) != len(compatible):
         raise SetupError("compatible_implant_refs phải khớp từng ref implant của kit, không trùng")
+    if "drill_protocol" in kit or "drill_stop" in kit:
+        report = _validate_commercial_dicts(data, None, bundle_mode="combined", catalog_provided=True, kit_provided=False)
+        if not report["valid"]:
+            codes = ", ".join(report["summary"]["error_codes"])
+            raise SetupError(f"drill_kit / drill_protocol thương mại không hợp lệ ({codes})")
 
 
 def validate_catalog(data: dict) -> dict:
     """Check one versioned kit. Normalize component names for V2-03 without altering the input."""
     if not isinstance(data, dict):
         raise SetupError("Catalog phải là đối tượng JSON")
-    _check_labels(data)
+    _check_clinic_catalog_guards(data)
     for key in ("manufacturer", "system", "source_note", "catalog_version"):
         if not _text(data.get(key)):
             raise SetupError(f"Thiếu hoặc sai {key}")
@@ -323,13 +404,22 @@ def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
             replaced.append(path)
         return replaced
     except BaseException:
+        rollback_error: BaseException | None = None
         for path in reversed(replaced):
-            # If restoration itself fails, retain the last good copy for recovery.
+            # If restoration itself fails, retain the last good copy for recovery
+            # and still attempt to restore all remaining replaced files (AUDIT-V216 P2-1).
             backup = backups.pop(path, None)
-            if backup is None:
-                path.unlink(missing_ok=True)
-            else:
-                _restore_backup(backup, path)
+            try:
+                if backup is None:
+                    _make_writable(path)
+                    path.unlink(missing_ok=True)
+                else:
+                    _restore_backup(backup, path)
+            except BaseException as exc:
+                if rollback_error is None:
+                    rollback_error = exc
+        if rollback_error is not None:
+            raise rollback_error
         raise
     finally:
         for tmp in (*staged.values(), *backups.values()):
@@ -392,6 +482,10 @@ def write_templates(directory: Path) -> tuple[Path, Path]:
         raise SetupError("Thư mục đã có file mẫu. Chọn thư mục khác để giữ bản đã nhập.")
     blank = dict(_README="Một hãng, một hệ, một phiên bản và một kit. Dùng ref duy nhất cho từng loại. "
                  "Liệt kê đủ ref implant trong compatible_implant_refs. Chỉ nhập thông số từ tài liệu hãng.",
+                 template_status=COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+                 verification_status=COMMERCIAL_UNVERIFIED_LABEL,
+                 not_real_clinical_products=True,
+                 is_template=True,
                  units="mm", catalog_version="", manufacturer="", system="", source_note="",
                  items=[dict(manufacturer="", model="", ref="", kind="", platform="",
                              diameter_mm=None, apex_diameter_mm=None, length_mm=None)],
