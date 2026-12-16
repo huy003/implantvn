@@ -1332,9 +1332,11 @@ _NAV_PHI_DASH_MAP = {
 }
 _NAV_PHI_PATIENT_MARKER_RE = re.compile(
     r"(?<![A-Za-z])(?:"
-    r"(?:patient(?:[\s_.-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|"
-    r"mrn|cccd|cmnd|s[dđ]t|dob|birth[\s_.-]*date|ssn)(?![A-Za-z])"
-    r"|bn\s*[:=](?:\s*\S|\s*$)"
+    r"(?:patient(?:[\s_.-]*[a-z]{1,32})*|b[eệ]nh[\s_.-]*nh[aâ]n|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n|"
+    r"ng[aà]y[\s_.-]*sinh|full[\s_.-]*name|(?:first|last|given|family|sur)[\s_.-]*name|"
+    r"phone[\s_.-]*num(?:ber)?|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*date|"
+    r"mrn|cccd|cmnd|s[dđ]t|dob|ssn)(?![A-Za-z])"
+    r"|(?:bn|name|phone|tel|address|email)\s*['\"]?\s*[:=](?:\s*\S|\s*$)"
     r")",
     re.IGNORECASE,
 )

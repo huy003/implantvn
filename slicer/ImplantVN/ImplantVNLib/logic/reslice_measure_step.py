@@ -388,10 +388,13 @@ _DIAG_DASH_MAP = {
     for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z])"
-    r"(?:patient(?:[\s_-]*(?:name|id|dob))?|benh[\s_-]*nhan|ho[\s_-]*(?:va[\s_-]*)?ten"
-    r"|bn|mrn|cccd|cmnd|sdt|dob|ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth)"
-    r"\s*[:=](?:\s*\S|\s*$)",
+    r"(?<![A-Za-z])(?:"
+    r"(?:patient(?:[\s_.-]*[a-z]{1,32})*|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten"
+    r"|ngay[\s_.-]*sinh|full[\s_.-]*name|(?:first|last|given|family|sur)[\s_.-]*name"
+    r"|phone[\s_.-]*num(?:ber)?|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*date"
+    r"|mrn|cccd|cmnd|sdt|dob|ssn)(?![A-Za-z])"
+    r"|(?:bn|name|phone|tel|address|email)\s*['\"]?\s*[:=](?:\s*\S|\s*$)"
+    r")",
     re.IGNORECASE,
 )
 # Character-class regexes keep portability & Windows static path scanners at 0 findings.
@@ -612,6 +615,14 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
         seen_depths.add(d_key)
         if b_ext > hw + _DIAG_VEC_TOL or l_ext > hw + _DIAG_VEC_TOL:
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] vượt quá half_width_mm")
+        if (
+            (not profile.fov_truncated)
+            and child.has_bone
+            and (b_ext >= hw - _DIAG_VEC_TOL or l_ext >= hw - _DIAG_VEC_TOL)
+        ):
+            raise ResliceMeasureError(
+                f"ridge_profile.depth_widths[{idx}] chạm biên cửa sổ ngang nhưng fov_truncated=False"
+            )
         if not math.isclose(w_val, b_ext + l_ext, rel_tol=1e-9, abs_tol=1e-9):
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] không khớp tổng bề rộng")
         if type(child.has_bone) is not bool:
@@ -702,6 +713,10 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
             or abs(va) > hh + _DIAG_VEC_TOL
         ):
             raise ResliceMeasureError("ridge_profile crest_lps/apical_lps không khớp trục đứng hoặc chiều cao")
+        if (not profile.fov_truncated) and (
+            abs(vc) >= hh - _DIAG_VEC_TOL or abs(va) >= hh - _DIAG_VEC_TOL
+        ):
+            raise ResliceMeasureError("ridge_profile chạm biên cửa sổ đứng nhưng fov_truncated=False")
         exp_min_w = min(recomputed_widths)
         if not math.isclose(min_w_val, exp_min_w, rel_tol=1e-9, abs_tol=1e-9):
             raise ResliceMeasureError("ridge_profile.min_width_mm không khớp giá trị nhỏ nhất của depth_widths")
@@ -817,15 +832,15 @@ def _verify_and_serialize_anterior_loop_qc(qc: object) -> dict[str, Any]:
     )
     if math.hypot(*end_err) > _DIAG_VEC_TOL * max(1.0, ext):
         raise ResliceMeasureError("anterior_loop_qc.anterior_loop_end_lps không khớp hình học capsule")
-    if not math.isclose(cap_r, max(end_r, for_r), rel_tol=1e-12, abs_tol=1e-12):
+    if cap_r != max(end_r, for_r):
         raise ResliceMeasureError("anterior_loop_qc.loop_capsule_radius_mm không khớp max(end_r, foramen_r)")
     exp_comb = min(canal_c, loop_c)
-    if not math.isclose(comb_c, exp_comb, rel_tol=1e-12, abs_tol=1e-12):
+    if comb_c != exp_comb:
         raise ResliceMeasureError("anterior_loop_qc.min_combined_clearance_mm không khớp min(canal, loop)")
-    if qc.collides is not bool(comb_c < 0.0):
+    if qc.collides is not bool(exp_comb < 0.0):
         raise ResliceMeasureError("anterior_loop_qc.collides mâu thuẫn với min_combined_clearance_mm")
 
-    exp_status = "COLLISION" if comb_c < 0.0 else ("BELOW_MARGIN" if comb_c < margin else "PASS")
+    exp_status = "COLLISION" if exp_comb < 0.0 else ("BELOW_MARGIN" if exp_comb < margin else "PASS")
     if qc.status != exp_status:
         raise ResliceMeasureError("anterior_loop_qc.status mâu thuẫn với khoảng cách an toàn")
 

@@ -1353,20 +1353,20 @@ class AnteriorLoopSafetyQC:
             raise CanalError("anterior_loop_end_lps inconsistent with foramen_point_lps + extension * exit_tangent_lps")
 
         expected_cap_r = max(end_r, for_r)
-        if not math.isclose(cap_r, expected_cap_r, rel_tol=1e-12, abs_tol=1e-12):
+        if cap_r != expected_cap_r:
             raise CanalError("loop_capsule_radius_mm must equal max(end_conservative_radius_mm, foramen_radius_mm)")
 
         expected_comb = min(canal_c, loop_c)
-        if not math.isclose(comb_c, expected_comb, rel_tol=1e-12, abs_tol=1e-12):
+        if comb_c != expected_comb:
             raise CanalError("min_combined_clearance_mm must equal min(canal_clearance_mm, anterior_loop_clearance_mm)")
 
-        expected_collides = bool(comb_c < 0.0)
+        expected_collides = bool(expected_comb < 0.0)
         if self.collides is not expected_collides:
             raise CanalError("collides flag disagrees with min_combined_clearance_mm")
 
-        if comb_c < 0.0:
+        if expected_comb < 0.0:
             expected_status = "COLLISION"
-        elif comb_c < margin:
+        elif expected_comb < margin:
             expected_status = "BELOW_MARGIN"
         else:
             expected_status = "PASS"

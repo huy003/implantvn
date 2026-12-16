@@ -390,13 +390,14 @@ def _compose_readiness_metrics(
     sinus_absent: bool = False,
 ) -> SinusReadinessMetrics:
     if (
-        isinstance(rbh_status, bool)
-        or not isinstance(rbh_status, str)
+        type(rbh_status) is not str
         or rbh_status not in _ALLOWED_READINESS_RBH_STATUSES
     ):
         raise SinusError("rbh_status: invalid readiness enum value — fail closed")
     if rbh_lower_bound_mm is not None:
         rbh_lower_bound_mm = _validate_finite_float(rbh_lower_bound_mm, "rbh_lower_bound_mm")
+        if rbh_lower_bound_mm < 0.0:
+            raise SinusError("rbh_lower_bound_mm must be >= 0 — fail closed")
     if rbh_display_mm is not None:
         rbh_display_mm = _validate_finite_float(rbh_display_mm, "rbh_display_mm")
     if rbh_discretization_mm is not None:
@@ -461,7 +462,7 @@ def _compose_readiness_metrics(
         truncated_sinus=bool(truncated_sinus),
         truncated_bone=bool(truncated_bone),
         fov_truncated_face_count=int(fov_truncated_face_count),
-        rbh_status=str(rbh_status),
+        rbh_status=rbh_status,
         rbh_lower_bound_mm=rbh_lower_bound_mm,
         rbh_display_mm=rbh_display_mm,
         rbh_discretization_mm=rbh_discretization_mm,
@@ -2502,6 +2503,8 @@ def sinus_lift_dome(
     except (SinusLiftError, GeometryError) as exc:
         raise SinusError(str(exc)) from exc
 
+    if type(lift_res.rbh_status) is not str or lift_res.rbh_status not in _ALLOWED_DOME_RBH_STATUSES:
+        raise SinusError("sinus_lift_dome: invalid lift_res.rbh_status — fail closed")
     if require_certified_rbh and (
         lift_res.residual_bone_height_mm is None or lift_res.rbh_status != RBH_STATUS_CERTIFIED
     ):
@@ -2529,7 +2532,7 @@ def sinus_lift_dome(
         truncated_sinus=False,
         truncated_bone=bone_fov.truncated,
         fov_truncated_face_count=0,
-        rbh_status=str(lift_res.rbh_status),
+        rbh_status=lift_res.rbh_status,
         rbh_lower_bound_mm=lift_res.residual_bone_height_mm,
         rbh_display_mm=disp_rbh,
         dome_analytic_volume_mm3=analytic_vol,
@@ -2548,7 +2551,7 @@ def sinus_lift_dome(
         rbh_lower_bound_mm=lift_res.residual_bone_height_mm,
         rbh_after_budget_mm=lift_res.rbh_after_budget_mm,
         rbh_display_mm=disp_rbh,
-        rbh_status=str(lift_res.rbh_status),
+        rbh_status=lift_res.rbh_status,
         graft_mask=graft_out,
         provenance={
             "frame": "CBCT_LPS",
@@ -2681,20 +2684,31 @@ def sinus_readiness_metrics(
             rbh_lb = _validate_finite_float(
                 rbh_result.rbh_lower_bound_mm, "rbh_result.rbh_lower_bound_mm"
             )
-        raw_stat = rbh_result.provenance.get("rbh_status")
-        if raw_stat is not None and (
-            isinstance(raw_stat, bool)
-            or not isinstance(raw_stat, str)
-            or raw_stat not in _ALLOWED_DOME_RBH_STATUSES
-        ):
+            if rbh_lb < 0.0:
+                raise SinusError("rbh_result.rbh_lower_bound_mm must be >= 0 — fail closed")
+        if not isinstance(rbh_result.provenance, dict):
+            raise SinusError("rbh_result.provenance: expected dict — fail closed")
+        if "rbh_status" in rbh_result.provenance:
+            raw_stat = rbh_result.provenance["rbh_status"]
+            if type(raw_stat) is not str or raw_stat not in _ALLOWED_DOME_RBH_STATUSES:
+                raise SinusError(
+                    "rbh_result.provenance['rbh_status']: invalid enum value — fail closed"
+                )
+            rbh_stat = raw_stat
+        else:
+            if rbh_lb is not None:
+                raise SinusError(
+                    "rbh_result: missing certified provenance['rbh_status'] for rbh_lower_bound_mm — fail closed"
+                )
+            rbh_stat = RBH_STATUS_UNKNOWN
+        if rbh_stat == RBH_STATUS_CERTIFIED and rbh_lb is None:
             raise SinusError(
-                "rbh_result.provenance['rbh_status']: invalid enum value — fail closed"
+                "rbh_result: CERTIFIED rbh_status requires finite rbh_lower_bound_mm — fail closed"
             )
-        rbh_stat = (
-            raw_stat
-            if raw_stat in _ALLOWED_DOME_RBH_STATUSES
-            else (RBH_STATUS_CERTIFIED if rbh_lb is not None else RBH_STATUS_UNKNOWN)
-        )
+        if rbh_stat == RBH_STATUS_UNKNOWN and rbh_lb is not None:
+            raise SinusError(
+                "rbh_result: UNKNOWN rbh_status cannot carry a certified rbh_lower_bound_mm — fail closed"
+            )
         if bool(rbh_result.provenance.get("truncated_sinus")):
             trunc_sinus = True
             rbh_stat = RBH_STATUS_UNKNOWN
@@ -2729,8 +2743,7 @@ def sinus_readiness_metrics(
             raise SinusError("dome_result.discretization_uncertainty_mm3 must be >= 0")
         raw_dome_stat = dome_result.rbh_status
         if (
-            isinstance(raw_dome_stat, bool)
-            or not isinstance(raw_dome_stat, str)
+            type(raw_dome_stat) is not str
             or raw_dome_stat not in _ALLOWED_DOME_RBH_STATUSES
         ):
             raise SinusError(
