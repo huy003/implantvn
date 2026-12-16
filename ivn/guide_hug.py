@@ -548,6 +548,9 @@ _TRIPOD_COLLINEAR_SIN_TOL = 1e-11
 _TRIPOD_MEASUREMENT_LABEL = "ESTIMATED"
 _TRIPOD_REVIEW_STATUS = "draft_ai"
 _TRIPOD_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN = "SUPPORT_POLYGON_AREA_BELOW_MIN"
+TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN = "AP_SPREAD_BELOW_MIN"
+TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN = "ACTIVE_CONTACT_AREA_BELOW_MIN"
 
 _TRIPOD_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
 _TRIPOD_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
@@ -584,15 +587,28 @@ _TRIPOD_PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _TRIPOD_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _TRIPOD_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
+_TRIPOD_PHI_CAMEL_RE = re.compile(
+    r"(?<=[a-z])(?:"
+    r"Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID"
+    r"|MRN|DOB|CCCD|CMND|SDT|SĐT|SSN|Mrn|Dob|Ssn"
+    r")"
+    r"|(?<=[A-Za-z])(?:Patient(?:Name|Names|ID|IDs|BirthDate|BirthTime|Dob|Age|Sex|Address|Phone|Tel|Uid)?|BirthDate|BirthTime|DateOfBirth)"
+)
 _TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\W_])"
-    r"(?:patient(?:[\s_-]*(?:name|id))?"
-    r"|b[eệ]nh[\s_-]*nh[aâ]n"
-    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
-    r"|ng[aà]y[\s_-]*sinh"
-    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    r"(?:"
+    r"patient"
+    r"|birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*id|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ]"
+    r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
+    r"|(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)\d"
+    r")",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -611,13 +627,21 @@ _TRIPOD_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _TRIPOD_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
-    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
-    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
-    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y[\s_-]*values?"
+    r"|(?<![^\W\d_])h[-_./]?u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[-_./]?u\.?(?![^\W\d_])"
+    r"|hu[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])g[-_./]?v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[-_./]?v(?![^\W\d_])"
+    r"|gv[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|d_*[1-4](?![^\W_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Za-z])(?:H[._]U|G[._]V)(?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
@@ -626,25 +650,12 @@ _TRIPOD_DASH_MAP = {
 }
 
 
-def _tripod_looks_like_compact_ts(run: str) -> bool:
-    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
-        return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
-        return False
-    return True
-
-
 def _tripod_phi_kind(text: str) -> Optional[str]:
     stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     cleaned = unicodedata.normalize("NFKC", stripped_cf)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_TRIPOD_DASH_MAP)
-    if _TRIPOD_PHI_PATIENT_MARKER_RE.search(cleaned):
+    if _TRIPOD_PHI_CAMEL_RE.search(cleaned) or _TRIPOD_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "nhãn định danh bệnh nhân"
     if _TRIPOD_PHI_PATH_RE.search(cleaned):
         return "đường dẫn hoặc ký tự tệp"
@@ -669,24 +680,36 @@ def _tripod_phi_kind(text: str) -> Optional[str]:
             if 9 <= digits <= 15:
                 return "số điện thoại"
     if _TRIPOD_PHI_ID_GROUPED_RE.search(cleaned):
-        return "số định danh 9–12 chữ số"
-    for m in _TRIPOD_PHI_ID_RUN_RE.finditer(cleaned):
-        if not _tripod_looks_like_compact_ts(m.group(0)):
-            return "số định danh 9–12 chữ số"
+        return "số định danh >= 9 chữ số"
+    if _TRIPOD_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số"
+    if re.search(r"\d{9,}", re.sub(r"[\s_.:;|-]+", "", cleaned)):
+        return "số định danh >= 9 chữ số"
     return None
 
 
-def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRIPOD_ID_LEN) -> str:
+def _tripod_is_allowed_id_char(ch: str) -> bool:
+    return ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
+
+
+def _tripod_validate_plain_str(
+    value: Any,
+    name: str,
+    *,
+    max_len: int = _MAX_TRIPOD_ID_LEN,
+    enforce_id_chars: bool = True,
+) -> str:
     if type(value) is not str:
         raise HuggingError(f"{name}: chỉ chấp nhận chuỗi str thuần")
-    if not value or not value.strip() or len(value) > max_len:
-        raise HuggingError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if not value or not value.strip() or value != value.strip() or len(value) > max_len:
+        raise HuggingError(f"{name}: chuỗi rỗng, có khoảng trắng đầu/cuối hoặc vượt độ dài cho phép")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise HuggingError(f"{name}: chứa ký tự điều khiển không hợp lệ")
     phi_kind = _tripod_phi_kind(value)
     if phi_kind is not None:
         raise HuggingError(f"{name}: từ chối dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
     norm_lit = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm_lit = "".join(ch for ch in norm_lit if unicodedata.category(ch) != "Cf").translate(_TRIPOD_DASH_MAP)
     if _TRIPOD_FORBIDDEN_LITERAL_RE.search(norm_lit):
         raise HuggingError(f"{name}: chứa literal bị cấm (nan/inf/bool)")
     if _TRIPOD_F06_DENSITY_RE.search(norm_lit):
@@ -696,6 +719,10 @@ def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRI
         reject_quantitative_density(value, _path=name)
     except BoneQualityError:
         raise HuggingError(f"{name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
+    if any(unicodedata.category(ch) == "Cf" for ch in value):
+        raise HuggingError(f"{name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
+    if enforce_id_chars and not all(_tripod_is_allowed_id_char(ch) for ch in value):
+        raise HuggingError(f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
     return value
 
 
@@ -1314,11 +1341,24 @@ class GuideTripodStabilityReport:
         if type(self.failure_reasons) is not tuple or len(self.failure_reasons) > _MAX_TRIPOD_SLEEVES + 8:
             raise HuggingError("failure_reasons phải là tuple chuỗi hợp lệ")
         for r_idx, reason in enumerate(self.failure_reasons):
-            _tripod_validate_plain_str(reason, f"failure_reasons[{r_idx}]", max_len=_MAX_TRIPOD_ID_LEN * 2)
-        if exp_passed and len(self.failure_reasons) != 0:
-            raise HuggingError("Báo cáo PASS không được chứa failure_reasons")
-        if not exp_passed and len(self.failure_reasons) == 0:
-            raise HuggingError("Báo cáo FAIL bắt buộc có failure_reasons")
+            _tripod_validate_plain_str(
+                reason, f"failure_reasons[{r_idx}]", max_len=_MAX_TRIPOD_ID_LEN * 2, enforce_id_chars=False
+            )
+        exp_reasons: List[str] = []
+        if not exp_poly_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN)
+        if not exp_ap_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN)
+        if not exp_contact_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN)
+        for item in self.sleeve_margins:
+            if not item.passed:
+                if item.cantilever_risk:
+                    exp_reasons.append(f"CANTILEVER_SLEEVE[{item.sleeve_id}]")
+                else:
+                    exp_reasons.append(f"SLEEVE_MARGIN_BELOW_MIN[{item.sleeve_id}]")
+        if self.failure_reasons != tuple(exp_reasons):
+            raise HuggingError("failure_reasons không khớp danh mục mã lý do kỹ thuật từ kết quả kiểm định tripod")
 
 
 _TRIPOD_REPORT_FIELDS = frozenset(f.name for f in _dc_fields(GuideTripodStabilityReport))
@@ -1458,21 +1498,17 @@ def evaluate_guide_seating_tripod_stability(
 
     reasons: List[str] = []
     if not poly_ok:
-        reasons.append("Diện tích đa giác đỡ tripod nhỏ hơn ngưỡng min_support_polygon_area_mm2.")
+        reasons.append(TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN)
     if not ap_ok:
-        reasons.append("Bề rộng phân bố AP của vùng đỡ nhỏ hơn ngưỡng min_ap_spread_mm.")
+        reasons.append(TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN)
     if not contact_ok:
-        reasons.append("Diện tích tiếp xúc hoạt động của máng nhỏ hơn ngưỡng min_active_contact_area_mm2.")
+        reasons.append(TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN)
     for item in items_tuple:
         if not item.passed:
             if item.cantilever_risk:
-                reasons.append(
-                    f"Ống dẫn {item.sleeve_id} nằm ngoài đa giác đỡ (nguy cơ bập bênh đòn bẩy cantilever)."
-                )
+                reasons.append(f"CANTILEVER_SLEEVE[{item.sleeve_id}]")
             else:
-                reasons.append(
-                    f"Ống dẫn {item.sleeve_id} có biên độ đỡ nhỏ hơn ngưỡng min_support_margin_mm."
-                )
+                reasons.append(f"SLEEVE_MARGIN_BELOW_MIN[{item.sleeve_id}]")
 
     return GuideTripodStabilityReport(
         insertion_axis_lps=(float(d[0]), float(d[1]), float(d[2])),

@@ -810,6 +810,14 @@ _RETENTION_BILATERAL_EPS = 1e-12
 _RETENTION_MEASUREMENT_LABEL = "ESTIMATED"
 _RETENTION_REVIEW_STATUS = "draft_ai"
 _RETENTION_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+RETENTION_FAIL_REASON_RETENTION_BELOW_MIN = "RETENTION_AREA_BELOW_MIN"
+RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX = "UNDERCUT_AREA_EXCEEDS_MAX"
+RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX = "BILATERAL_ASYMMETRY_EXCEEDS_MAX"
+_RETENTION_ALLOWED_FAILURE_REASONS = frozenset({
+    RETENTION_FAIL_REASON_RETENTION_BELOW_MIN,
+    RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX,
+    RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX,
+})
 
 _RET_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
 _RET_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
@@ -846,15 +854,28 @@ _RET_PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _RET_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _RET_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_RET_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_RET_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
+_RET_PHI_CAMEL_RE = re.compile(
+    r"(?<=[a-z])(?:"
+    r"Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID"
+    r"|MRN|DOB|CCCD|CMND|SDT|SĐT|SSN|Mrn|Dob|Ssn"
+    r")"
+    r"|(?<=[A-Za-z])(?:Patient(?:Name|Names|ID|IDs|BirthDate|BirthTime|Dob|Age|Sex|Address|Phone|Tel|Uid)?|BirthDate|BirthTime|DateOfBirth)"
+)
 _RET_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\W_])"
-    r"(?:patient(?:[\s_-]*(?:name|id))?"
-    r"|b[eệ]nh[\s_-]*nh[aâ]n"
-    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
-    r"|ng[aà]y[\s_-]*sinh"
-    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    r"(?:"
+    r"patient"
+    r"|birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*id|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ]"
+    r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
+    r"|(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)\d"
+    r")",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -873,13 +894,21 @@ _RET_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _RET_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
-    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
-    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
-    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y[\s_-]*values?"
+    r"|(?<![^\W\d_])h[-_./]?u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[-_./]?u\.?(?![^\W\d_])"
+    r"|hu[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])g[-_./]?v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[-_./]?v(?![^\W\d_])"
+    r"|gv[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|d_*[1-4](?![^\W_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Za-z])(?:H[._]U|G[._]V)(?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
@@ -888,25 +917,12 @@ _RET_DASH_MAP = {
 }
 
 
-def _ret_looks_like_compact_ts(run: str) -> bool:
-    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
-        return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
-        return False
-    return True
-
-
 def _ret_phi_kind(text: str) -> Optional[str]:
     stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     cleaned = unicodedata.normalize("NFKC", stripped_cf)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_RET_DASH_MAP)
-    if _RET_PHI_PATIENT_MARKER_RE.search(cleaned):
+    if _RET_PHI_CAMEL_RE.search(cleaned) or _RET_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "nhãn định danh bệnh nhân"
     if _RET_PHI_PATH_RE.search(cleaned):
         return "đường dẫn hoặc ký tự tệp"
@@ -931,10 +947,11 @@ def _ret_phi_kind(text: str) -> Optional[str]:
             if 9 <= digits <= 15:
                 return "số điện thoại"
     if _RET_PHI_ID_GROUPED_RE.search(cleaned):
-        return "số định danh 9–12 chữ số"
-    for m in _RET_PHI_ID_RUN_RE.finditer(cleaned):
-        if not _ret_looks_like_compact_ts(m.group(0)):
-            return "số định danh 9–12 chữ số"
+        return "số định danh >= 9 chữ số"
+    if _RET_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số"
+    if re.search(r"\d{9,}", re.sub(r"[\s_.:;|-]+", "", cleaned)):
+        return "số định danh >= 9 chữ số"
     return None
 
 
@@ -949,6 +966,7 @@ def _ret_validate_reason_str(value: Any, field_name: str) -> str:
     if phi_kind is not None:
         raise InsertionError(f"{field_name}: từ chối dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
     norm = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").translate(_RET_DASH_MAP)
     if _RET_FORBIDDEN_LITERAL_RE.search(norm):
         raise InsertionError(f"{field_name}: chứa literal bị cấm (nan/inf/bool)")
     if _RET_F06_DENSITY_RE.search(norm):
@@ -1390,10 +1408,19 @@ class RetentionUndercutBalanceQC:
             raise InsertionError("failure_reasons phải là tuple chuỗi hợp lệ")
         for r_idx, reason in enumerate(self.failure_reasons):
             _ret_validate_reason_str(reason, f"failure_reasons[{r_idx}]")
-        if exp_passed and len(self.failure_reasons) != 0:
-            raise InsertionError("Báo cáo PASS không được chứa failure_reasons")
-        if not exp_passed and len(self.failure_reasons) == 0:
-            raise InsertionError("Báo cáo FAIL bắt buộc có failure_reasons")
+            if reason not in _RETENTION_ALLOWED_FAILURE_REASONS:
+                raise InsertionError(
+                    f"failure_reasons[{r_idx}]: mã lý do không thuộc danh mục kỹ thuật cho phép; không lặp lại giá trị"
+                )
+        exp_reasons: List[str] = []
+        if not exp_ret_ok:
+            exp_reasons.append(RETENTION_FAIL_REASON_RETENTION_BELOW_MIN)
+        if not exp_und_ok:
+            exp_reasons.append(RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX)
+        if not exp_sym_ok:
+            exp_reasons.append(RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX)
+        if self.failure_reasons != tuple(exp_reasons):
+            raise InsertionError("failure_reasons không khớp danh sách mã lý do kỹ thuật từ kết quả kiểm định")
 
 
 _RETENTION_QC_FIELDS = frozenset(f.name for f in _dc_fields(RetentionUndercutBalanceQC))
@@ -1464,32 +1491,96 @@ def evaluate_insertion_retention_undercut_balance(
     if not np.any(non_degen):
         raise InsertionError("Lưới không có mặt tam giác không suy biến")
 
-    # P1-3: On closed manifolds (every undirected edge has incidence count == 2), require
-    # strictly positive outward signed volume so inverted meshes fail closed (preserving open IOS shells).
+    # P1-3 / V2-102 P1 #97: Split active mesh into edge-connected components; for EVERY component
+    # that is a closed 2-manifold (all undirected edges have incidence count == 2), require
+    # strictly positive centroid-shifted outward signed volume so a larger outward box can NEVER
+    # mask a separate inverted shell (while preserving open IOS shells).
     F_act = F[non_degen]
-    if len(F_act) >= 4:
+    n_act = len(F_act)
+    if n_act >= 4:
         e01 = np.sort(F_act[:, [0, 1]], axis=1)
         e12 = np.sort(F_act[:, [1, 2]], axis=1)
         e20 = np.sort(F_act[:, [2, 0]], axis=1)
         edges_all = np.concatenate([e01, e12, e20], axis=0)
         if not np.any(edges_all[:, 0] == edges_all[:, 1]):
+            face_ids_all = np.tile(np.arange(n_act, dtype=np.int64), 3)
             n_v = int(len(V))
             if n_v <= 3_000_000_000:
                 edge_keys = edges_all[:, 0] * n_v + edges_all[:, 1]
-                _, edge_cnt = np.unique(edge_keys, return_counts=True)
+                order = np.argsort(edge_keys, kind="mergesort")
+                sorted_keys = edge_keys[order]
+                diff_mask = np.empty(len(sorted_keys), dtype=bool)
+                diff_mask[0] = True
+                diff_mask[1:] = sorted_keys[1:] != sorted_keys[:-1]
             else:
-                _, edge_cnt = np.unique(edges_all, axis=0, return_counts=True)
-            if edge_cnt.size > 0 and np.all(edge_cnt == 2):
-                a_act = Vc[F_act[:, 0]]
-                b_act = Vc[F_act[:, 1]]
-                c_act = Vc[F_act[:, 2]]
-                with np.errstate(over="ignore", invalid="ignore"):
-                    vol_terms = np.einsum("ij,ij->i", a_act, np.cross(b_act, c_act))
-                signed_vol = _ret_safe_fsum(vol_terms, "signed_volume") / 6.0
-                if not math.isfinite(signed_vol) or signed_vol <= 0.0:
-                    raise InsertionError(
-                        "Lưới kín có thể tích có dấu <= 0 (pháp tuyến bị lật vào trong; từ chối fail-closed)"
-                    )
+                order = np.lexsort((edges_all[:, 1], edges_all[:, 0]))
+                sorted_edges = edges_all[order]
+                diff_mask = np.empty(len(sorted_edges), dtype=bool)
+                diff_mask[0] = True
+                diff_mask[1:] = (sorted_edges[1:, 0] != sorted_edges[:-1, 0]) | (
+                    sorted_edges[1:, 1] != sorted_edges[:-1, 1]
+                )
+            run_starts = np.flatnonzero(diff_mask)
+            run_counts = np.diff(np.append(run_starts, len(order)))
+            sorted_fids = face_ids_all[order]
+
+            non_closed_face = np.zeros(n_act, dtype=bool)
+            bad_runs = run_counts != 2
+            if np.any(bad_runs):
+                for st, cnt in zip(run_starts[bad_runs].tolist(), run_counts[bad_runs].tolist()):
+                    non_closed_face[sorted_fids[st : st + cnt]] = True
+
+            adj_rows_parts: List[np.ndarray] = []
+            adj_cols_parts: List[np.ndarray] = []
+            cnt2_starts = run_starts[run_counts == 2]
+            if len(cnt2_starts) > 0:
+                fa = sorted_fids[cnt2_starts]
+                fb = sorted_fids[cnt2_starts + 1]
+                adj_rows_parts.append(fa)
+                adj_cols_parts.append(fb)
+                adj_rows_parts.append(fb)
+                adj_cols_parts.append(fa)
+            gt2_runs = run_counts > 2
+            if np.any(gt2_runs):
+                for st, cnt in zip(run_starts[gt2_runs].tolist(), run_counts[gt2_runs].tolist()):
+                    f0_e = int(sorted_fids[st])
+                    others = sorted_fids[st + 1 : st + cnt]
+                    f0_arr = np.full(len(others), f0_e, dtype=np.int64)
+                    adj_rows_parts.append(f0_arr)
+                    adj_cols_parts.append(others)
+                    adj_rows_parts.append(others)
+                    adj_cols_parts.append(f0_arr)
+
+            if adj_rows_parts:
+                from scipy.sparse import csr_matrix
+                from scipy.sparse.csgraph import connected_components
+
+                rows = np.concatenate(adj_rows_parts)
+                cols = np.concatenate(adj_cols_parts)
+                adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n_act, n_act))
+                n_comp, comp_labels = connected_components(adj, directed=False)
+                for cid in range(int(n_comp)):
+                    c_mask = comp_labels == cid
+                    if np.any(non_closed_face[c_mask]):
+                        continue
+                    cf = F_act[c_mask]
+                    if len(cf) < 4:
+                        continue
+                    c_vidx = np.unique(cf)
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        c_origin = _two_pass_mean(Vc[c_vidx])
+                    if not np.all(np.isfinite(c_origin)):
+                        raise InsertionError("Tâm thành phần lưới kín không hữu hạn")
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        a_c = Vc[cf[:, 0]] - c_origin
+                        b_c = Vc[cf[:, 1]] - c_origin
+                        c_c = Vc[cf[:, 2]] - c_origin
+                        vol_terms = np.einsum("ij,ij->i", a_c, np.cross(b_c, c_c))
+                    signed_vol = _ret_safe_fsum(vol_terms, "signed_volume") / 6.0
+                    if not math.isfinite(signed_vol) or signed_vol <= 0.0:
+                        raise InsertionError(
+                            "Thành phần lưới kín có thể tích có dấu <= 0 (pháp tuyến bị lật vào trong; từ chối fail-closed)"
+                        )
 
     fn = cr[non_degen] / twice_area[non_degen, None]
     f_area = area[non_degen]
@@ -1746,11 +1837,11 @@ def evaluate_insertion_retention_undercut_balance(
 
     reasons: List[str] = []
     if not ret_ok:
-        reasons.append("Tỉ lệ diện tích thành dẫn lưu giữ nhỏ hơn ngưỡng min_retention_area_fraction.")
+        reasons.append(RETENTION_FAIL_REASON_RETENTION_BELOW_MIN)
     if not und_ok:
-        reasons.append("Tỉ lệ diện tích thành trục bị lẹm vượt ngưỡng max_undercut_area_fraction.")
+        reasons.append(RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX)
     if not sym_ok:
-        reasons.append("Mất cân đối hai bên (bilateral asymmetry) vượt ngưỡng max_bilateral_asymmetry.")
+        reasons.append(RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX)
 
     return RetentionUndercutBalanceQC(
         insertion_axis_lps=(float(d[0]), float(d[1]), float(d[2])),
