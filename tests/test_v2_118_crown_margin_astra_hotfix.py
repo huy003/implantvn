@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
@@ -837,3 +838,390 @@ def test_audit_v2118_p1_2_titlecase_vi_exemption_blocks_all_8_f06_bypasses_and_a
         assert summary["crown_id"] == clean_id
         assert summary["phi_free"] is True
         json.dumps(summary, allow_nan=False, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R P1-1: Scalloped Solid Crowns, Tilted Solid Cylinder & C-Shaped Solid Crowns
+# --------------------------------------------------------------------------------------------------
+def _extrude_xz_polygon(
+    xz_poly: Sequence[Tuple[float, float]], y_half: float = 2.0
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extrude a simple 2D (x, z) polygon across y in [-y_half, +y_half] into a closed outward genus-0 solid."""
+    n = len(xz_poly)
+    verts = [[x, -y_half, z] for x, z in xz_poly] + [[x, y_half, z] for x, z in xz_poly]
+    faces: List[List[int]] = []
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, n + i, n + j])
+        faces.append([i, n + j, j])
+    pts2 = np.asarray(xz_poly, dtype=np.float64)
+    area = 0.5 * sum(
+        float(pts2[i, 0] * pts2[(i + 1) % n, 1] - pts2[(i + 1) % n, 0] * pts2[i, 1]) for i in range(n)
+    )
+    idxs = list(range(n))
+    if area < 0.0:
+        idxs.reverse()
+    tris: List[Tuple[int, int, int]] = []
+    rem = idxs[:]
+    while len(rem) > 3:
+        for k in range(len(rem)):
+            a, b, c = rem[k - 1], rem[k], rem[(k + 1) % len(rem)]
+            pa, pb, pc = pts2[a], pts2[b], pts2[c]
+            if (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]) <= 1e-12:
+                continue
+            ear_ok = True
+            for m in rem:
+                if m in (a, b, c):
+                    continue
+                pm = pts2[m]
+                c1 = (pb[0] - pa[0]) * (pm[1] - pa[1]) - (pb[1] - pa[1]) * (pm[0] - pa[0])
+                c2 = (pc[0] - pb[0]) * (pm[1] - pb[1]) - (pc[1] - pb[1]) * (pm[0] - pb[0])
+                c3 = (pa[0] - pc[0]) * (pm[1] - pc[1]) - (pa[1] - pc[1]) * (pm[0] - pc[0])
+                if c1 >= -1e-12 and c2 >= -1e-12 and c3 >= -1e-12:
+                    ear_ok = False
+                    break
+            if ear_ok:
+                tris.append((a, b, c))
+                rem.pop(k)
+                break
+    tris.append((rem[0], rem[1], rem[2]))
+    for a, b, c in tris:
+        faces.append([a, b, c])
+        faces.append([n + a, n + c, n + b])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    vol6 = float(np.sum(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]]))))
+    if vol6 < 0.0:
+        f = f[:, [0, 2, 1]]
+    return v, f
+
+
+def _scalloped_prism_margin(
+    x_lo: float, x_hi: float, y_half: float, z_lo: float, z_hi: float, n_per_side: int = 8
+) -> np.ndarray:
+    corners = [
+        np.array([x_hi, -y_half, z_lo], dtype=np.float64),
+        np.array([x_hi, y_half, z_lo], dtype=np.float64),
+        np.array([x_lo, y_half, z_hi], dtype=np.float64),
+        np.array([x_lo, -y_half, z_hi], dtype=np.float64),
+    ]
+    pts: List[np.ndarray] = []
+    for k in range(4):
+        pa, pb = corners[k], corners[(k + 1) % 4]
+        for s in range(n_per_side):
+            pts.append(pa + (float(s) / float(n_per_side)) * (pb - pa))
+    return np.asarray(pts, dtype=np.float64)
+
+
+def _c_shaped_solid_crown(
+    z_rin_pairs: Sequence[Tuple[float, float]], *, r_out: float = 3.5, n_arc: int = 48
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a watertight C-shaped solid crown open across theta in (30 deg, 60 deg) with margin on bottom rim."""
+    ths = np.linspace(math.radians(60.0), math.radians(390.0), n_arc)
+    n_rings = len(z_rin_pairs)
+    n_loop = 2 * n_arc
+    verts: List[List[float]] = []
+    for z, r_in in z_rin_pairs:
+        for th in ths:
+            verts.append([r_out * math.cos(float(th)), r_out * math.sin(float(th)), z])
+        for th in reversed(ths):
+            verts.append([r_in * math.cos(float(th)), r_in * math.sin(float(th)), z])
+    faces: List[List[int]] = []
+    for k in range(n_rings - 1):
+        b0, b1 = k * n_loop, (k + 1) * n_loop
+        for i in range(n_loop):
+            j = (i + 1) % n_loop
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    top_b = (n_rings - 1) * n_loop
+    for i in range(n_arc - 1):
+        o0, o1 = i, i + 1
+        i0, i1 = n_loop - 1 - i, n_loop - 2 - i
+        faces.append([o0, i1, o1])
+        faces.append([o0, i0, i1])
+        faces.append([top_b + o0, top_b + o1, top_b + i1])
+        faces.append([top_b + o0, top_b + i1, top_b + i0])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, v[:n_loop].copy()
+
+
+def _assert_origin_and_se3_match(
+    v: np.ndarray, f: np.ndarray, m: np.ndarray, **kw
+) -> EmergenceProfileQC:
+    qc0 = evaluate_crown_emergence_profile_and_margin_fit(v, f, m, **kw)
+    plat0 = np.asarray(kw["implant_platform_lps"], dtype=np.float64)
+    axis0 = np.asarray(kw["occlusal_axis_lps"], dtype=np.float64)
+    kw_se3 = dict(kw)
+    kw_se3["implant_platform_lps"] = _RIGID_R @ plat0 + _RIGID_T
+    kw_se3["occlusal_axis_lps"] = _RIGID_R @ axis0
+    qc1 = evaluate_crown_emergence_profile_and_margin_fit(_pose(v), f, _pose(m), **kw_se3)
+    assert qc1.status == qc0.status
+    assert qc1.passed is qc0.passed
+    assert qc1.failure_reasons == qc0.failure_reasons
+    assert qc1.n_emergence_samples == qc0.n_emergence_samples
+    assert abs(qc1.max_emergence_angle_deg_measured - qc0.max_emergence_angle_deg_measured) < 1e-10
+    assert abs(qc1.mean_emergence_angle_deg_measured - qc0.mean_emergence_angle_deg_measured) < 1e-10
+    assert abs(qc1.max_margin_gap_mm_measured - qc0.max_margin_gap_mm_measured) < 1e-10
+    assert abs(qc1.rms_margin_gap_mm_measured - qc0.rms_margin_gap_mm_measured) < 1e-10
+    return qc0
+
+
+def test_audit_v2118r_p1_1_scalloped_solid_tilted_cylinder_and_c_shaped_crowns():
+    # (1) 60.0 deg scalloped solid crown (genus-0, NO bore, margin_encloses_axis=True, true gap=0.000 mm)
+    z60 = 1.0 + 0.9 / math.tan(math.radians(60.0))
+    v1, f1 = _extrude_xz_polygon(
+        [(3.5, 0.5), (3.5, 4.5), (-0.3, 4.5), (-0.3, z60), (0.6, 1.0), (0.6, 0.5)], y_half=2.0
+    )
+    m1 = _scalloped_prism_margin(-0.3, 3.5, 2.0, 0.5, 1.6)
+    qc1 = _assert_origin_and_se3_match(
+        v1, f1, m1, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.10)
+    )
+    assert qc1.status == "FAIL"
+    assert qc1.failure_reasons == ("emergence_angle_exceeds_max",)
+    assert qc1.max_emergence_angle_deg_measured == pytest.approx(60.0, abs=1e-6)
+    assert qc1.max_margin_gap_mm_measured < 1e-6
+
+    # (2) 28.0 deg scalloped solid crown (28 deg lower flare + 18 deg upper transition, threshold 20 deg / 0.10 mm)
+    x28 = 1.0 - 0.8 * math.tan(math.radians(28.0))
+    z18 = 1.8 + (x28 - (-0.2)) / math.tan(math.radians(18.0))
+    v2, f2 = _extrude_xz_polygon(
+        [(3.5, 0.5), (3.5, 5.2), (-0.2, 5.2), (-0.2, z18), (x28, 1.8), (1.0, 1.0), (1.0, 0.5)], y_half=2.0
+    )
+    m2 = _scalloped_prism_margin(-0.2, 3.5, 2.0, 0.5, 4.3)
+    qc2 = _assert_origin_and_se3_match(
+        v2, f2, m2, **_em_defaults(max_emergence_angle_deg=20.0, max_margin_gap_mm=0.10)
+    )
+    assert qc2.status == "FAIL"
+    assert qc2.failure_reasons == ("emergence_angle_exceeds_max",)
+    assert qc2.max_emergence_angle_deg_measured == pytest.approx(28.0, abs=1e-6)
+    assert qc2.max_margin_gap_mm_measured < 1e-6
+
+    # (3) 15 deg tilted solid cylinder (R=1.5, cx(z)=1.9-(z-0.5)*tan(15 deg), scalloped margin enclosing r=0):
+    # 0 of 384 side-wall cameo faces deleted (n_emergence_samples == 555 across full zone_h=5.0, gap == 0.000 mm)
+    n_th = 48
+    ths = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False)
+    zs = (0.5, 1.5, 2.5, 3.5, 4.5)
+    t15 = math.tan(math.radians(15.0))
+    verts3 = [
+        [1.9 - (z - 0.5) * t15 + 1.5 * math.cos(float(th)), 1.5 * math.sin(float(th)), z]
+        for z in zs
+        for th in ths
+    ]
+    bc3 = len(verts3)
+    verts3.append([1.9, 0.0, 0.5])
+    tc3 = len(verts3)
+    verts3.append([1.9 - 4.0 * t15, 0.0, 4.5])
+    faces3: List[List[int]] = []
+    for k in range(4):
+        b0, b1 = k * n_th, (k + 1) * n_th
+        for i in range(n_th):
+            j = (i + 1) % n_th
+            faces3.append([b0 + i, b0 + j, b1 + j])
+            faces3.append([b0 + i, b1 + j, b1 + i])
+    for i in range(n_th):
+        j = (i + 1) % n_th
+        faces3.append([bc3, j, i])
+        faces3.append([tc3, 4 * n_th + i, 4 * n_th + j])
+    v3 = np.asarray(verts3, dtype=np.float64)
+    f3 = np.asarray(faces3, dtype=np.int64)
+    m3 = np.asarray(
+        [
+            [
+                1.9 - (2.7 * 0.5 * (1.0 - math.cos(float(th)))) * t15 + 1.5 * math.cos(float(th)),
+                1.5 * math.sin(float(th)),
+                0.5 + 2.7 * 0.5 * (1.0 - math.cos(float(th))),
+            ]
+            for th in ths
+        ],
+        dtype=np.float64,
+    )
+    qc3 = _assert_origin_and_se3_match(
+        v3, f3, m3, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.10, emergence_zone_height_mm=5.0)
+    )
+    assert qc3.status == "PASS"
+    assert qc3.n_emergence_samples == 555  # 384/384 side cameo faces + 171 active vertices -> 0 deleted cameo faces
+    assert qc3.max_margin_gap_mm_measured < 1e-12
+
+    # (4) C-shaped closed solid crown open at theta in (30 deg, 60 deg) (margin_encloses_axis=False, NO bore)
+    dth_half = 0.5 * math.radians(330.0) / 47.0
+    vc28, fc28, mc28 = _c_shaped_solid_crown(
+        [(0.5, 1.5), (1.0, 1.5), (2.0, 1.5 - math.tan(math.radians(28.0))), (4.5, 1.5 - math.tan(math.radians(28.0)))]
+    )
+    qcc28 = _assert_origin_and_se3_match(
+        vc28, fc28, mc28, **_em_defaults(max_emergence_angle_deg=20.0, max_margin_gap_mm=5.0)
+    )
+    exp28 = math.degrees(math.atan(math.tan(math.radians(28.0)) * math.cos(dth_half)))
+    assert qcc28.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qcc28.failure_reasons
+    assert qcc28.max_emergence_angle_deg_measured == pytest.approx(exp28, abs=1e-6)
+
+    vc60, fc60, mc60 = _c_shaped_solid_crown(
+        [
+            (0.5, 1.5),
+            (1.0, 1.5),
+            (1.5, 1.5 - 0.5 * math.tan(math.radians(60.0))),
+            (4.5, 1.5 - 0.5 * math.tan(math.radians(60.0))),
+        ]
+    )
+    qcc60 = _assert_origin_and_se3_match(
+        vc60, fc60, mc60, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=5.0)
+    )
+    exp60 = math.degrees(math.atan(math.tan(math.radians(60.0)) * math.cos(dth_half)))
+    assert qcc60.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qcc60.failure_reasons
+    assert qcc60.max_emergence_angle_deg_measured == pytest.approx(exp60, abs=1e-6)
+
+    vc0, fc0, mc0 = _c_shaped_solid_crown([(0.5, 1.5), (4.5, 1.5)])
+    qcc0 = _assert_origin_and_se3_match(
+        vc0, fc0, mc0, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+    )
+    assert qcc0.status == "PASS"
+    assert qcc0.failure_reasons == ()
+    assert qcc0.max_margin_gap_mm_measured < 1e-6
+    assert qcc0.rms_margin_gap_mm_measured < 1e-6
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R P1-2: Knife-Edge / Feather-Edge Hollow Cup Monotonicity (80, 81, 82, 85, 88 deg)
+# --------------------------------------------------------------------------------------------------
+def _build_knife_edge_hollow_cup(
+    theta_deg: float, *, dr_mm: float = 0.08, n_theta: int = 48
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    dz = dr_mm / math.tan(math.radians(theta_deg))
+    r_out = 2.0 + dr_mm
+    verts = [
+        [r * math.cos(float(th)), r * math.sin(float(th)), z]
+        for z, r in ((0.5, 2.0), (0.5 + dz, r_out), (4.5, r_out), (1.5, 1.8), (3.5, 1.6))
+        for th in ths
+    ]
+    tc_out = len(verts)
+    verts.append([0.0, 0.0, 4.5])
+    tc_in = len(verts)
+    verts.append([0.0, 0.0, 3.5])
+    faces: List[List[int]] = []
+    for b0, b1 in ((0, n_theta), (n_theta, 2 * n_theta)):
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    for b0, b1 in ((0, 3 * n_theta), (3 * n_theta, 4 * n_theta)):
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b1 + j, b0 + j])
+            faces.append([b0 + i, b1 + i, b1 + j])
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([tc_out, 2 * n_theta + i, 2 * n_theta + j])
+        faces.append([tc_in, 4 * n_theta + j, 4 * n_theta + i])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, v[:n_theta].copy()
+
+
+def test_audit_v2118r_p1_2_knife_edge_hollow_cup_monotonicity_80_to_88_deg():
+    measured_angles: List[float] = []
+    for theta in (80.0, 81.0, 82.0, 85.0, 88.0):
+        vk, fk, mk = _build_knife_edge_hollow_cup(theta, dr_mm=0.08, n_theta=48)
+        qck = _assert_origin_and_se3_match(
+            vk,
+            fk,
+            mk,
+            **_em_defaults(
+                max_emergence_angle_deg=35.0,
+                max_margin_gap_mm=0.10,
+                min_cervical_collar_height_mm=0.30,
+                emergence_zone_height_mm=3.0,
+            ),
+        )
+        assert qck.status == "FAIL"
+        assert qck.passed is False
+        assert qck.failure_reasons == ("emergence_angle_exceeds_max",)
+        assert qck.max_margin_gap_mm_measured < 1e-6
+        assert qck.rms_margin_gap_mm_measured < 1e-6
+        dz = 0.08 / math.tan(math.radians(theta))
+        expected_ang = (
+            theta
+            if dz >= 0.003
+            else math.degrees(math.atan(math.tan(math.radians(theta)) * math.cos(math.pi / 48.0)))
+        )
+        assert qck.max_emergence_angle_deg_measured == pytest.approx(expected_ang, abs=1e-6)
+        assert qck.max_emergence_angle_deg_measured == pytest.approx(theta, abs=5e-3)
+        measured_angles.append(qck.max_emergence_angle_deg_measured)
+
+    for idx in range(len(measured_angles) - 1):
+        assert measured_angles[idx] < measured_angles[idx + 1]
+
+    # Also verify dr = 1.0 mm wide shelf at 85.0 deg and 88.0 deg -> exact theta & 0.000 mm gap
+    for theta_wide in (85.0, 88.0):
+        vw, fw, mw = _build_knife_edge_hollow_cup(theta_wide, dr_mm=1.0, n_theta=48)
+        qcw = _assert_origin_and_se3_match(vw, fw, mw, **_em_defaults())
+        assert qcw.status == "FAIL"
+        assert qcw.failure_reasons == ("emergence_angle_exceeds_max",)
+        assert qcw.max_emergence_angle_deg_measured == pytest.approx(theta_wide, abs=1e-6)
+        assert qcw.max_margin_gap_mm_measured < 1e-6
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R P1-3: Combining-Mark, Digit-Glued & Non-Vietnamese [A-Z]h<u-diacritic> Bypasses
+# --------------------------------------------------------------------------------------------------
+def test_audit_v2118r_p1_3_combining_mark_digit_and_non_vi_onset_bypasses_blocked():
+    v, f, margin = _cylinder()
+    valid_qc = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults())
+    ml = evaluate_margin_line_continuity_and_curvature(margin, **_ml_defaults())
+
+    new_10_bypasses = (
+        "SIT\u0301Ehú",
+        "SIT\u0301Ehu\u0301",
+        "SIT\u0301Ehü",
+        "CRN\u0302Xhủ",
+        "SITE\u0300\u0301Ehú",
+        "BONE\u0301\u0302Ehú",
+        "SITE1Ehú",
+        "850Ehú",
+        "SITE_Hhủ",
+        "CRN_Hhú",
+    )
+    prior_8_nfc = (
+        "Thử_SITEhu",
+        "Thử_SITEgv",
+        "Thử_CRNhu",
+        "Thử_BONEgv",
+        "Chủ_SITEhu",
+        "Phủ_SITEgv",
+        "Thử_SITEhU",
+        "Thử_SITEgV",
+    )
+    prior_16_bypasses = prior_8_nfc + tuple(unicodedata.normalize("NFD", s) for s in prior_8_nfc)
+    extra_adversarial = ("BONE_Xhú", "SITÉThú", "Thu\u031b\u0309_SIT\u0301Ehu", "Thử:850", "Thử(850)")
+
+    for payload in new_10_bypasses + prior_16_bypasses + extra_adversarial:
+        with pytest.raises(CrownBottomError) as cb_exc:
+            evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults(crown_id=payload))
+        assert payload not in str(cb_exc.value)
+
+        tampered = copy.copy(valid_qc)
+        object.__setattr__(tampered, "crown_id", payload)
+        with pytest.raises(EmergenceMarginQCError) as ui_exc:
+            emergence_and_margin_qc_summary(emergence_qc=tampered)
+        assert payload not in str(ui_exc.value)
+
+    clean_vi_6 = (
+        "Thử_răng_46",
+        "Chủ_hàm_dưới_46",
+        "Hàm dưới: răng 46",
+        "Thử_nghiệm_1",
+        "Chủ_Răng_46",
+        "Phủ_sứ_răng_21",
+    )
+    for base_label in clean_vi_6:
+        for norm_form in ("NFC", "NFD"):
+            clean_id = unicodedata.normalize(norm_form, base_label)
+            em = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults(crown_id=clean_id))
+            assert em.crown_id == clean_id
+            summary = emergence_and_margin_qc_summary(emergence_qc=em, margin_qc=ml)
+            assert summary["crown_id"] == clean_id
+            assert summary["phi_free"] is True
+            encoded = json.dumps(summary, allow_nan=False, ensure_ascii=False)
+            assert json.loads(encoded)["crown_id"] == clean_id

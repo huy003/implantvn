@@ -128,6 +128,8 @@ class ToothSegStep:
 # ==================================================================================================
 import json as _json_em
 import math as _math_em
+import re as _re_ui
+import unicodedata as _unicodedata_ui
 from typing import Any as _Any_em, Dict as _Dict_em, List as _List_em, Tuple as _Tuple_em
 
 from ivn.crown_bottom import (
@@ -213,6 +215,31 @@ _UI_MARGIN_REASONS = frozenset(
         "vertical_step_exceeds_max",
     }
 )
+
+_UI_VI_TITLE_HU_RE = _re_ui.compile(
+    r"(?:^|(?<=[\s_.:(),-]))(?:Ch|Kh|Nh|Ph|Th)([ùúủũụưừứửữự])(?:$|(?=[\s_.:(),-]))"
+)
+
+
+def _ui_normalize_vi_titlecase_hu_syllables(raw: _Any_em) -> Optional[str]:
+    """Chuẩn hóa NFC, từ chối ngay nếu còn dấu tổ hợp Mn, và chỉ hạ thường đúng âm tiết tiếng Việt thật."""
+    if type(raw) is not str:
+        return None
+    nfc = _unicodedata_ui.normalize("NFC", raw)
+    if _unicodedata_ui.normalize("NFKC", raw) != nfc:
+        return None
+    if any(_unicodedata_ui.category(ch) in ("Mn", "Mc", "Me") for ch in nfc):
+        return None
+    replaced = False
+
+    def _repl(m: _Any_em) -> str:
+        nonlocal replaced
+        replaced = True
+        return m.group(0).lower()
+
+    out = _UI_VI_TITLE_HU_RE.sub(_repl, nfc)
+    return out if replaced else None
+
 
 def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
     try:
@@ -509,21 +536,20 @@ def emergence_and_margin_qc_summary(
     try:
         _validate_clean_nested_payload_ui(payload, allow_dicom_geometry_keys=True, allow_iso_utc=False)
     except _PhiF06GuardError_ui as exc:
+        ui_norm_cid = _ui_normalize_vi_titlecase_hu_syllables(cid) if cid is not None else None
+        em_norm_cid = _em_normalize_vi_titlecase_hu_syllables(cid) if cid is not None else None
         if (
             cid is not None
             and "F06_DENSITY_CLAIM_DETECTED" in str(exc)
+            and ui_norm_cid is not None
+            and ui_norm_cid == em_norm_cid
             and _em_is_safe_titlecase_vi_crown_id(cid)
         ):
-            norm_cid = _em_normalize_vi_titlecase_hu_syllables(cid)
-            if norm_cid is None:
-                raise EmergenceMarginQCError(
-                    "Payload tóm tắt QC không vượt qua kiểm định 0-PHI/0-F06 chuẩn"
-                ) from None
             check_payload = dict(payload)
-            check_payload["crown_id"] = norm_cid
+            check_payload["crown_id"] = ui_norm_cid
             if em_dict is not None:
                 check_em = dict(em_dict)
-                check_em["crown_id"] = norm_cid
+                check_em["crown_id"] = ui_norm_cid
                 check_payload["emergence_qc"] = check_em
             try:
                 _validate_clean_nested_payload_ui(
