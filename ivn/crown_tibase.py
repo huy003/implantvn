@@ -36,6 +36,7 @@ Chỉ dùng numpy + scipy (+ VTK tùy chọn cho backend vtk_*); tương thích 
 from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
+from fractions import Fraction
 import json
 import math
 import re
@@ -1229,6 +1230,7 @@ def _bbox_far(av: np.ndarray, bv: np.ndarray, tol: float) -> bool:
 _TB_V291_MAX_ITER_ROWS = 500_000
 _TB_V291_N_SLICES = 21
 _TB_V291_SEATING_TOL_MM = 1e-6
+_TB_V291_MAX_GEOM_MAG_MM = 1e12
 
 _TB_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
 _TB_PHI_MASK_RES = (
@@ -1274,7 +1276,14 @@ _TB_PHI_PHONE_DOMESTIC_RES = (
 _TB_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _TB_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _TB_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob"
+    r"|bn|mrn|cccd|cmnd|s[dđ]t"
+    r")\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character classes prevent false positives in static portability path scanners.
@@ -1579,14 +1588,221 @@ def _tb_point_in_loop_2d(p_xy: np.ndarray, q_xy: np.ndarray, px: float, py: floa
     return bool(np.count_nonzero(crosses & (det * (by - ay) > 0.0)) % 2 == 1)
 
 
-def _tb_min_dist_origin_segments_2d(p_xy: np.ndarray, q_xy: np.ndarray) -> float:
+def _tb_min_dist_origin_segments_2d_info(
+    p_xy: np.ndarray,
+    q_xy: np.ndarray,
+) -> Tuple[float, np.ndarray, int]:
     d = q_xy - p_xy
-    dd = np.sum(d * d, axis=1)
-    safe = dd > 1e-24
-    t = np.where(safe, np.clip(-np.sum(p_xy * d, axis=1) / np.where(safe, dd, 1.0), 0.0, 1.0), 0.0)
-    proj = p_xy + t[:, None] * d
-    dists = np.linalg.norm(proj, axis=1)
-    return float(np.min(dists))
+    with np.errstate(over="ignore", invalid="ignore"):
+        dd = np.sum(d * d, axis=1)
+        safe = dd > 1e-24
+        t = np.where(safe, np.clip(-np.sum(p_xy * d, axis=1) / np.where(safe, dd, 1.0), 0.0, 1.0), 0.0)
+        proj = p_xy + t[:, None] * d
+        dists = np.linalg.norm(proj, axis=1)
+    if not np.all(np.isfinite(dists)):
+        raise CrownTiBaseError("Non-finite 2D segment distance")
+    idx = int(np.argmin(dists))
+    return float(dists[idx]), proj[idx].copy(), idx
+
+
+def _tb_min_dist_origin_segments_2d(p_xy: np.ndarray, q_xy: np.ndarray) -> float:
+    dist, _, _ = _tb_min_dist_origin_segments_2d_info(p_xy, q_xy)
+    return dist
+
+
+def _tb_outer_radial_hit_at_az(
+    s_level: float,
+    r_hat: np.ndarray,
+    s_verts: np.ndarray,
+    r_vecs: np.ndarray,
+    faces: np.ndarray,
+    axis: np.ndarray,
+) -> Optional[float]:
+    """Exact maximum radial crossing r > 0 along horizontal ray +r_hat at axial height s_level."""
+    s_tri = s_verts[faces]
+    active = faces[(s_tri.min(axis=1) < s_level) & (s_tri.max(axis=1) >= s_level)]
+    if active.shape[0] == 0:
+        return None
+    before = s_verts[active] < s_level
+    after = np.roll(before, -1, axis=1)
+    t_hat = np.cross(axis, r_hat)
+
+    def _cross_pts(mask: np.ndarray, reverse: bool) -> np.ndarray:
+        i, j = np.nonzero(mask)
+        low, high = active[i, j], active[i, (j + 1) % 3]
+        if reverse:
+            low, high = high, low
+        s_a, s_b = s_verts[low], s_verts[high]
+        denom = s_b - s_a
+        t = (s_level - s_a) / denom
+        return r_vecs[low] + t[:, None] * (r_vecs[high] - r_vecs[low])
+
+    p3 = _cross_pts(before & ~after, False)
+    q3 = _cross_pts(~before & after, True)
+    if p3.shape[0] == 0 or p3.shape[0] != q3.shape[0]:
+        return None
+
+    up = p3 @ r_hat
+    wp = p3 @ t_hat
+    uq = q3 @ r_hat
+    wq = q3 @ t_hat
+
+    # Segments straddling w = 0 along ray +r_hat (u > 0).
+    tol_w = 1e-11
+    straddle = ((wp <= tol_w) & (wq >= -tol_w)) | ((wq <= tol_w) & (wp >= -tol_w))
+    if not np.any(straddle):
+        return None
+    up_s, wp_s = up[straddle], wp[straddle]
+    uq_s, wq_s = uq[straddle], wq[straddle]
+    dw = wq_s - wp_s
+    non_col = np.abs(dw) > 1e-14
+    t_hit = np.where(non_col, np.clip(-wp_s / np.where(non_col, dw, 1.0), 0.0, 1.0), 0.5)
+    u_hits = np.where(non_col, up_s + t_hit * (uq_s - up_s), np.maximum(up_s, uq_s))
+    pos_hits = u_hits[np.isfinite(u_hits) & (u_hits > 0.0)]
+    if pos_hits.size == 0:
+        return None
+    return float(np.max(pos_hits))
+
+
+def _tb_hole_interior_point_in_disk(
+    hole: Dict[str, Any],
+    ch_rad: float,
+) -> Optional[Tuple[float, float]]:
+    """Return a 2D point (x, y) strictly inside both hole_loop and disk r <= ch_rad, if any."""
+    p_xy = hole["p"]
+    q_xy = hole["q"]
+    if _tb_point_in_loop_2d(p_xy, q_xy, 0.0, 0.0):
+        return (0.0, 0.0)
+    d_min, p_near, seg_idx = _tb_min_dist_origin_segments_2d_info(p_xy, q_xy)
+    if d_min > ch_rad + 1e-9:
+        return None
+    hx, hy = hole["centroid_xy"]
+    if math.hypot(hx, hy) <= ch_rad and _tb_point_in_loop_2d(p_xy, q_xy, hx, hy):
+        return (hx, hy)
+
+    # Walk slightly inward from p_near along left normal of hole edge (CCW in (e1, e2)) and toward centroid.
+    seg_d = q_xy[seg_idx] - p_xy[seg_idx]
+    seg_len = float(np.linalg.norm(seg_d))
+    c_vec = np.array([hx, hy], dtype=np.float64) - p_near
+    c_norm = float(np.linalg.norm(c_vec))
+    dirs: List[np.ndarray] = []
+    if seg_len > 1e-12:
+        # Hole loops have area_out < 0 -> CCW in (e1, e2), so interior lies to the left (-dy, dx).
+        dirs.append(np.array([-seg_d[1] / seg_len, seg_d[0] / seg_len], dtype=np.float64))
+        dirs.append(np.array([seg_d[1] / seg_len, -seg_d[0] / seg_len], dtype=np.float64))
+    if c_norm > 1e-12:
+        dirs.append(c_vec / c_norm)
+
+    base_pts = [p_near, 0.5 * (p_xy[seg_idx] + q_xy[seg_idx])]
+    for base in base_pts:
+        for direction in dirs:
+            for step in (1e-4, 1e-3, 1e-2, 5e-2, 0.15):
+                cand = base + step * direction
+                cx, cy = float(cand[0]), float(cand[1])
+                if math.hypot(cx, cy) <= ch_rad + 1e-9 and _tb_point_in_loop_2d(p_xy, q_xy, cx, cy):
+                    return (cx, cy)
+    # Fallback: if hole touches the disk boundary right at p_near
+    nx, ny = float(p_near[0]), float(p_near[1])
+    if math.hypot(nx, ny) <= ch_rad + 1e-9:
+        return (nx, ny)
+    return None
+
+
+def _tb_vertical_solid_intervals(
+    r_cand: np.ndarray,
+    up_r0: np.ndarray,
+    up_r1: np.ndarray,
+    up_r2: np.ndarray,
+    up_s0: np.ndarray,
+    up_s1: np.ndarray,
+    up_s2: np.ndarray,
+    up_area2: np.ndarray,
+    dn_r0: np.ndarray,
+    dn_r1: np.ndarray,
+    dn_r2: np.ndarray,
+    dn_s0: np.ndarray,
+    dn_s1: np.ndarray,
+    dn_s2: np.ndarray,
+    dn_area2: np.ndarray,
+    axis: np.ndarray,
+    tol_s: float,
+) -> List[Tuple[float, float]]:
+    """Exact 1D solid intervals [(s_enter, s_exit), ...] along vertical line at r_cand."""
+    def _hits(
+        r0: np.ndarray,
+        r1: np.ndarray,
+        r2: np.ndarray,
+        s0: np.ndarray,
+        s1: np.ndarray,
+        s2: np.ndarray,
+        area2: np.ndarray,
+        sign_dir: float,
+    ) -> List[float]:
+        if r0.shape[0] == 0:
+            return []
+        w0 = (np.einsum("ij,j->i", np.cross(r1 - r_cand[None, :], r2 - r_cand[None, :]), axis) * sign_dir) / area2
+        w1 = (np.einsum("ij,j->i", np.cross(r2 - r_cand[None, :], r0 - r_cand[None, :]), axis) * sign_dir) / area2
+        w2 = 1.0 - w0 - w1
+        hit = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
+        if not np.any(hit):
+            return []
+        vals = s0[hit] + w1[hit] * (s1[hit] - s0[hit]) + w2[hit] * (s2[hit] - s0[hit])
+        if not np.all(np.isfinite(vals)):
+            raise CrownTiBaseError("Non-finite vertical solid ray intersection")
+        vals = np.sort(vals)
+        # Deduplicate coincident shared-vertex / shared-edge fan hits within tol_s.
+        clustered: List[float] = [float(vals[0])]
+        for v in vals[1:]:
+            fv = float(v)
+            if fv - clustered[-1] > tol_s:
+                clustered.append(fv)
+        return clustered
+
+    exits = _hits(up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, 1.0)
+    enters = _hits(dn_r0, dn_r1, dn_r2, dn_s0, dn_s1, dn_s2, dn_area2, -1.0)
+    if not exits and not enters:
+        return []
+
+    events: List[Tuple[float, int]] = [(s, -1) for s in enters] + [(s, 1) for s in exits]
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    intervals: List[Tuple[float, float]] = []
+    in_solid = False
+    cur_enter = 0.0
+    for s_val, ev in events:
+        if ev == -1:
+            if not in_solid:
+                in_solid = True
+                cur_enter = s_val
+        else:
+            if in_solid:
+                if s_val >= cur_enter - tol_s:
+                    intervals.append((cur_enter, max(cur_enter, s_val)))
+                in_solid = False
+    return intervals
+
+
+def _tb_occlusal_cap_from_intervals(
+    intervals: List[Tuple[float, float]],
+    ch_h: float,
+) -> Tuple[bool, Optional[float]]:
+    """Evaluate occlusal cap coverage & contiguous thickness above chimney top s = ch_h.
+
+    - If a solid body starting below ch_h terminates strictly below ch_h (even beneath a higher
+      overhanging cusp separated by air), the chimney has perforated the roof -> (False, s_exit - ch_h).
+    - Otherwise uses the FIRST solid interval reaching >= ch_h: cap = s_exit - max(ch_h, s_enter).
+    """
+    if not intervals:
+        return False, None
+    # Detect perforation where the lower crown body ends strictly below ch_h (air gap at s = ch_h).
+    for s_enter, s_exit in intervals:
+        if s_enter < ch_h - 1e-9 and s_exit < ch_h - 1e-9:
+            return False, float(s_exit - ch_h)
+    for s_enter, s_exit in intervals:
+        if s_exit >= ch_h - 1e-9:
+            return True, float(s_exit - max(ch_h, s_enter))
+    max_exit = max(s_exit for _, s_exit in intervals)
+    return False, float(max_exit - ch_h)
 
 
 def _tb_slice_horizontal_loops(
@@ -1772,7 +1988,7 @@ def _tb_point_in_projected_tri_s(
     w1 = float(np.dot(np.cross(q2 - r_cand, q0 - r_cand), axis)) / area2
     w2 = 1.0 - w0 - w1
     if w0 >= -1e-10 and w1 >= -1e-10 and w2 >= -1e-10:
-        return float(w0 * s0 + w1 * s1 + w2 * s2)
+        return float(s0 + w1 * (s1 - s0) + w2 * (s2 - s0))
     return None
 
 
@@ -1822,6 +2038,7 @@ class TiBaseSeatingQC:
     overall_status: str
     violations: Tuple[str, ...]
     crown_id: Optional[str] = None
+    socket_radial_interference_mm: float = 0.0
     frame: str = "CBCT_LPS"
     status: str = "ESTIMATED"
     review_status: str = "draft_ai"
@@ -1837,7 +2054,12 @@ class TiBaseSeatingQC:
             val = object.__getattribute__(self, fname)
             if type(val) is not float or not math.isfinite(val) or val <= 0.0:
                 raise CrownTiBaseError(f"{fname} must be a positive finite float")
-        for fname in ("required_radial_wall_mm", "required_occlusal_cap_mm", "axial_seating_gap_mm"):
+        for fname in (
+            "required_radial_wall_mm",
+            "required_occlusal_cap_mm",
+            "axial_seating_gap_mm",
+            "socket_radial_interference_mm",
+        ):
             val = object.__getattribute__(self, fname)
             if type(val) is not float or not math.isfinite(val) or val < 0.0:
                 raise CrownTiBaseError(f"{fname} must be a non-negative finite float")
@@ -1847,15 +2069,24 @@ class TiBaseSeatingQC:
                 raise CrownTiBaseError(f"{fname} must be a finite float")
 
         ch_rad = object.__getattribute__(self, "chimney_radius_mm")
+        ch_h = object.__getattribute__(self, "chimney_height_mm")
         min_r = object.__getattribute__(self, "min_radial_distance_mm")
         min_rad_wall = object.__getattribute__(self, "min_radial_wall_mm_measured")
         min_occ_cap = object.__getattribute__(self, "min_occlusal_cap_mm_measured")
         seat_gap = object.__getattribute__(self, "axial_seating_gap_mm")
+        rad_interf = object.__getattribute__(self, "socket_radial_interference_mm")
         req_rad = object.__getattribute__(self, "required_radial_wall_mm")
         req_occ = object.__getattribute__(self, "required_occlusal_cap_mm")
 
-        if not math.isclose(min_rad_wall, min_r - ch_rad, rel_tol=1e-12, abs_tol=1e-12):
+        # Strict exact-sign arithmetic verification (prevents abs_tol=1e-12 sign-flip PASS forgery).
+        exact_diff_f = Fraction(min_r) - Fraction(ch_rad)
+        exact_diff = float(exact_diff_f)
+        if not math.isfinite(exact_diff) or not math.isclose(min_rad_wall, exact_diff, rel_tol=1e-12, abs_tol=1e-12):
             raise CrownTiBaseError("min_radial_wall_mm_measured inconsistent with min_radial_distance_mm - chimney_radius_mm")
+        if (exact_diff_f < 0) != (min_rad_wall < 0.0):
+            raise CrownTiBaseError("min_radial_wall_mm_measured sign inconsistent with min_radial_distance_mm < chimney_radius_mm")
+        if (exact_diff >= req_rad) != (min_rad_wall >= req_rad):
+            raise CrownTiBaseError("min_radial_wall_mm_measured threshold verdict inconsistent with min_radial_distance_mm - chimney_radius_mm")
 
         for bname in (
             "axial_seated",
@@ -1868,7 +2099,9 @@ class TiBaseSeatingQC:
             if type(object.__getattribute__(self, bname)) is not bool:
                 raise CrownTiBaseError(f"{bname} must be an exact bool")
 
-        exp_seated = seat_gap <= _TB_V291_SEATING_TOL_MM
+        exp_rad_interf = rad_interf > _TB_V291_SEATING_TOL_MM
+        exp_seat_gap = seat_gap > _TB_V291_SEATING_TOL_MM
+        exp_seated = (not exp_seat_gap) and (not exp_rad_interf)
         occ_cov = object.__getattribute__(self, "occlusal_disk_covered")
         exp_rad_perf = min_rad_wall < 0.0
         exp_occ_perf = (min_occ_cap < 0.0) or (not occ_cov)
@@ -1876,8 +2109,12 @@ class TiBaseSeatingQC:
         exp_rad_ok = (not exp_rad_perf) and (min_rad_wall >= req_rad)
         exp_occ_ok = (not exp_occ_perf) and (min_occ_cap >= req_occ)
 
+        # Physical consistency: a crown floating completely above chimney_height_mm cannot be unperforated.
+        if seat_gap > ch_h and not exp_perf:
+            raise CrownTiBaseError("axial_seating_gap_mm > chimney_height_mm requires chimney_perforated=True")
+
         if object.__getattribute__(self, "axial_seated") is not exp_seated:
-            raise CrownTiBaseError("axial_seated inconsistent with axial_seating_gap_mm")
+            raise CrownTiBaseError("axial_seated inconsistent with seating gap and socket interference")
         if object.__getattribute__(self, "chimney_perforated") is not exp_perf:
             raise CrownTiBaseError("chimney_perforated inconsistent with wall/occlusal measurements")
         if object.__getattribute__(self, "radial_wall_ok") is not exp_rad_ok:
@@ -1886,8 +2123,10 @@ class TiBaseSeatingQC:
             raise CrownTiBaseError("occlusal_cap_ok inconsistent with occlusal cap and threshold")
 
         exp_violations: List[str] = []
-        if not exp_seated:
+        if exp_seat_gap:
             exp_violations.append("axial_seating_gap")
+        if exp_rad_interf:
+            exp_violations.append("socket_radial_interference")
         if exp_rad_perf:
             exp_violations.append("chimney_radial_perforation")
         elif not exp_rad_ok:
@@ -1948,14 +2187,23 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     ch_h = _tb_strict_real(chimney_height_mm, "chimney_height_mm", allow_zero=False, allow_negative=False)
     req_rad_wall = _tb_strict_real(min_radial_wall_mm, "min_radial_wall_mm", allow_zero=True, allow_negative=False)
     req_occ_cap = _tb_strict_real(min_occlusal_cap_mm, "min_occlusal_cap_mm", allow_zero=True, allow_negative=False)
+    if (
+        ch_rad > _TB_V291_MAX_GEOM_MAG_MM
+        or ch_h > _TB_V291_MAX_GEOM_MAG_MM
+        or req_rad_wall > _TB_V291_MAX_GEOM_MAG_MM
+        or req_occ_cap > _TB_V291_MAX_GEOM_MAG_MM
+    ):
+        raise CrownTiBaseError("Ti-base chimney dimensions exceed finite geometric magnitude bound")
     clean_cid = _tb_validate_clean_id(crown_id, "crown_id") if crown_id is not None else None
 
     platform = _tb_validate_vec3(tibase_platform_lps, "tibase_platform_lps")
     axis_raw = _tb_validate_vec3(tibase_axis_lps, "tibase_axis_lps")
+    if float(np.max(np.abs(platform))) > _TB_V291_MAX_GEOM_MAG_MM:
+        raise CrownTiBaseError("tibase_platform_lps exceeds finite geometric magnitude bound")
     with np.errstate(over="ignore", invalid="ignore"):
         axis_norm = float(np.linalg.norm(axis_raw))
-    if not math.isfinite(axis_norm) or axis_norm <= 1e-9:
-        raise CrownTiBaseError("tibase_axis_lps must be a non-zero finite vector")
+    if not math.isfinite(axis_norm) or axis_norm <= 1e-9 or axis_norm > _TB_V291_MAX_GEOM_MAG_MM:
+        raise CrownTiBaseError("tibase_axis_lps must be a non-zero bounded finite vector")
     axis = axis_raw / axis_norm
 
     cv, cf = _tb_validate_closed_crown_mesh(crown_vertices_lps, crown_faces)
@@ -1965,13 +2213,16 @@ def verify_tibase_axial_seating_and_chimney_clearance(
         rel = cv - platform[None, :]
         s_verts = rel @ axis
         r_vecs = rel - s_verts[:, None] * axis[None, :]
-    if not (np.all(np.isfinite(rel)) and np.all(np.isfinite(s_verts)) and np.all(np.isfinite(r_vecs))):
+    if (
+        not (np.all(np.isfinite(rel)) and np.all(np.isfinite(s_verts)) and np.all(np.isfinite(r_vecs)))
+        or float(np.max(np.abs(rel))) > _TB_V291_MAX_GEOM_MAG_MM
+    ):
         raise CrownTiBaseError("Crown coordinates overflow local Ti-base cylindrical frame")
 
     s_crown_min = float(np.min(s_verts))
     s_crown_max = float(np.max(s_verts))
     seating_gap = max(0.0, s_crown_min)
-    axial_seated = bool(seating_gap <= _TB_V291_SEATING_TOL_MM)
+    socket_radial_interference = 0.0
 
     # Temporary orthonormal basis (e1, e2) with e1 x e2 = +axis solely for 2D slice loop area & point-in-loop.
     # Signed area and origin-to-segment distances are strictly invariant under arbitrary SO(2) spin of (e1, e2).
@@ -1997,7 +2248,7 @@ def verify_tibase_axial_seating_and_chimney_clearance(
             if idx_sl == _TB_V291_N_SLICES - 1:
                 top_slice_encloses_disk = False
             continue
-        outer_loops, _ = sliced
+        outer_loops, hole_loops = sliced
         enclosing = [lp for lp in outer_loops if _tb_point_in_loop_2d(lp["p"], lp["q"], 0.0, 0.0)]
         if not enclosing:
             axis_enclosed_all = False
@@ -2016,6 +2267,18 @@ def verify_tibase_axial_seating_and_chimney_clearance(
             if idx_sl == _TB_V291_N_SLICES - 1 and d_ring < ch_rad - 1e-9:
                 top_slice_encloses_disk = False
 
+            # P1-1: Validate internal cavity hole_loops inside outer_ring:
+            # every socket cavity wall around the chimney must clear r >= ch_rad.
+            for hl in hole_loops:
+                hx0, hy0 = float(hl["p"][0, 0]), float(hl["p"][0, 1])
+                if not _tb_point_in_loop_2d(outer_ring["p"], outer_ring["q"], hx0, hy0):
+                    continue
+                d_hl = _tb_min_dist_origin_segments_2d(hl["p"], hl["q"])
+                if d_hl < ch_rad - 1e-9:
+                    interf = float(ch_rad - d_hl)
+                    if interf > socket_radial_interference:
+                        socket_radial_interference = interf
+
     # Compute face outward normals and slab intersections.
     v0 = cv[cf[:, 0]]
     v1 = cv[cf[:, 1]]
@@ -2028,8 +2291,10 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     unit_n = np.zeros_like(cross_f)
     unit_n[valid_f] = cross_f[valid_f] / fn_norm[valid_f, None]
 
-    # Step B: Exact 3D triangle-to-axis distance over ALL outer-facing triangles intersecting [s_lo, ch_h].
-    # Catches localized dents/thin spots anywhere between horizontal slice stations without azimuthal bias.
+    # Step B: Exact 3D triangle-to-axis distance over ALL triangles intersecting [s_lo, ch_h].
+    # - For outer lateral walls, verifies against outermost contour at (s_cand, r_hat) (P2-2: inner
+    #   anti-rotation keyways with r_in >= ch_rad inside r_out are NOT misclassified as thin outer walls!).
+    # - For inward-facing internal socket walls, checks between-slice radial socket interference (P1-1).
     if axis_enclosed_all:
         s_tri = s_verts[cf]
         in_slab = valid_f & (s_tri.max(axis=1) > s_lo) & (s_tri.min(axis=1) < ch_h)
@@ -2044,24 +2309,53 @@ def verify_tibase_axial_seating_and_chimney_clearance(
             if len(clipped) < 3:
                 continue
             r_poly = [item[0] for item in clipped]
+            s_poly = [item[1] for item in clipped]
             r_mid = sum(r_poly) / float(len(r_poly))
+            s_mid = sum(s_poly) / float(len(s_poly))
             r_mid_norm = float(np.linalg.norm(r_mid))
             n_f = unit_n[f_idx]
-            # Exclude inner carved cavity walls (n . r_mid < 0) and strictly horizontal caps (n . r_mid == 0).
-            if r_mid_norm > 1e-12 and float(np.dot(n_f, r_mid)) <= 1e-12 * r_mid_norm:
-                continue
+            n_dot_r = float(np.dot(n_f, r_mid)) if r_mid_norm > 1e-12 else 0.0
             d_tri = _tb_min_dist_origin_convex_poly_3d(r_poly, axis)
-            if math.isfinite(d_tri) and d_tri < min_radial_dist:
-                min_radial_dist = d_tri
+            if not math.isfinite(d_tri):
+                raise CrownTiBaseError("Non-finite 3D triangle-to-axis distance")
+
+            if r_mid_norm > 1e-12 and n_dot_r < -1e-12 * r_mid_norm:
+                # Inward-facing internal cavity wall: check radial socket interference against ch_rad.
+                if d_tri < ch_rad - 1e-9:
+                    r_hat = r_mid / r_mid_norm
+                    r_outer_az = _tb_outer_radial_hit_at_az(s_mid, r_hat, s_verts, r_vecs, cf, axis)
+                    if r_outer_az is not None and r_outer_az > d_tri + 1e-6:
+                        interf = float(ch_rad - d_tri)
+                        if interf > socket_radial_interference:
+                            socket_radial_interference = interf
+                continue
+
+            if r_mid_norm > 1e-12 and n_dot_r <= 1e-12 * r_mid_norm:
+                continue
+
+            if d_tri < min_radial_dist:
+                # P2-2: Classify whether triangle f_idx lies inside an enclosing outer wall (e.g. an
+                # inner anti-rotation keyway flank) by shooting +r_mid from its own centroid (r_mid, s_mid).
+                # If r_outer_az > r_mid_norm + 1e-5, this face is strictly interior -> skip it;
+                # otherwise it is genuinely on the outer surface -> record exact 3D d_tri!
+                is_interior_face = False
+                if r_mid_norm > 1e-12:
+                    r_hat_mid = r_mid / r_mid_norm
+                    r_outer_az = _tb_outer_radial_hit_at_az(s_mid, r_hat_mid, s_verts, r_vecs, cf, axis)
+                    if r_outer_az is not None and r_outer_az > r_mid_norm + 1e-5:
+                        is_interior_face = True
+                if not is_interior_face and d_tri < min_radial_dist:
+                    min_radial_dist = d_tri
 
     if not math.isfinite(min_radial_dist):
-        min_radial_dist = 0.0
+        raise CrownTiBaseError("Non-finite minimum radial distance")
 
-    # Step C: Exact basis-free occlusal cap thickness above the chimney top disk D = {r <= ch_rad}.
+    # Step C: Upward-facing (n . axis > 0) and downward-facing (n . axis < 0) triangle tables
+    # for exact 1D solid-interval ray-tracing, P1-1 internal cavity roof axial hangup check,
+    # and P1-2 full 2D chimney disk coverage & unmasked occlusal cap thickness.
     n_dot_a = unit_n @ axis
-    up_mask = valid_f & (n_dot_a > 1e-9)
-    up_idx = np.flatnonzero(up_mask)
 
+    up_idx = np.flatnonzero(valid_f & (n_dot_a > 1e-9))
     up_r0 = r_vecs[cf[up_idx, 0]]
     up_r1 = r_vecs[cf[up_idx, 1]]
     up_r2 = r_vecs[cf[up_idx, 2]]
@@ -2075,55 +2369,53 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     up_s0, up_s1, up_s2 = up_s0[good_up], up_s1[good_up], up_s2[good_up]
     up_area2 = up_area2[good_up]
 
-    # Axis ray (r = 0) must hit an upward-facing outer occlusal surface.
-    origin_zero = np.zeros(3, dtype=np.float64)
-    axis_occ_s = _tb_outer_occlusal_s_at_point(
-        origin_zero, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
-    )
-    occlusal_disk_covered = bool((axis_occ_s is not None) and top_slice_encloses_disk)
-
-    # Also check for any CW hole loop (e.g. off-center through-hole / screw channel) piercing above chimney top.
-    if occlusal_disk_covered and s_crown_max > ch_h + 1e-5:
-        s_probe = min(s_crown_max - 1e-6 * max(1.0, s_crown_max - ch_h), ch_h + 1e-4 * ch_h)
-        probe_sliced = _tb_slice_horizontal_loops(s_verts, r_xy_verts, cf, float(s_probe))
-        if probe_sliced is None:
-            occlusal_disk_covered = False
-        else:
-            _, probe_holes = probe_sliced
-            for hole in probe_holes:
-                hx, hy = hole["centroid_xy"]
-                if math.hypot(hx, hy) <= ch_rad + 1e-9:
-                    r_hole = hx * e1 + hy * e2
-                    if _tb_outer_occlusal_s_at_point(
-                        r_hole, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
-                    ) is None:
-                        occlusal_disk_covered = False
-                        break
-
-    # Exact minimum of linear height s(r_vec) over (T_2D intersect D) for every upward-facing triangle.
-    min_occlusal_s = math.inf
-    if axis_occ_s is not None:
-        min_occlusal_s = min(min_occlusal_s, axis_occ_s)
+    dn_idx = np.flatnonzero(valid_f & (n_dot_a < -1e-9))
+    dn_r0 = r_vecs[cf[dn_idx, 0]]
+    dn_r1 = r_vecs[cf[dn_idx, 1]]
+    dn_r2 = r_vecs[cf[dn_idx, 2]]
+    dn_s0 = s_verts[cf[dn_idx, 0]]
+    dn_s1 = s_verts[cf[dn_idx, 1]]
+    dn_s2 = s_verts[cf[dn_idx, 2]]
+    dn_area2 = -np.einsum("ij,j->i", np.cross(dn_r1 - dn_r0, dn_r2 - dn_r0), axis)
+    good_dn = dn_area2 > 1e-14
+    dn_idx = dn_idx[good_dn]
+    dn_r0, dn_r1, dn_r2 = dn_r0[good_dn], dn_r1[good_dn], dn_r2[good_dn]
+    dn_s0, dn_s1, dn_s2 = dn_s0[good_dn], dn_s1[good_dn], dn_s2[good_dn]
+    dn_area2 = dn_area2[good_dn]
 
     ch_rad_sq = ch_rad * ch_rad
     rad_tol_sq = (ch_rad + 1e-9) ** 2
-    for k_u in range(len(up_idx)):
-        q0, q1, q2 = up_r0[k_u], up_r1[k_u], up_r2[k_u]
-        s0_u, s1_u, s2_u = float(up_s0[k_u]), float(up_s1[k_u]), float(up_s2[k_u])
-        # Quick radial reject if all 3 vertices and whole triangle are outside D.
+    if not (math.isfinite(ch_rad_sq) and math.isfinite(rad_tol_sq)):
+        raise CrownTiBaseError("chimney_radius_mm squared overflow")
+    tol_s = 1e-7 * max(1.0, ch_h)
+
+    # P1-1: Check downward-facing internal cavity roof triangles (n . axis < -1e-9) overlapping
+    # disk r <= ch_rad strictly ABOVE the crown cervical base (s_cav > max(s_lo, s_crown_min + s_lo))
+    # and strictly below ch_h -> premature axial hangup!
+    cav_s_floor = max(s_lo, s_crown_min + s_lo)
+    origin_zero = np.zeros(3, dtype=np.float64)
+    for k_d in range(len(dn_idx)):
+        q0, q1, q2 = dn_r0[k_d], dn_r1[k_d], dn_r2[k_d]
+        s0_d, s1_d, s2_d = float(dn_s0[k_d]), float(dn_s1[k_d]), float(dn_s2[k_d])
+        if max(s0_d, s1_d, s2_d) <= cav_s_floor or min(s0_d, s1_d, s2_d) >= ch_h - 1e-9:
+            continue
         if (
             min(float(np.dot(q0, q0)), float(np.dot(q1, q1)), float(np.dot(q2, q2))) > rad_tol_sq
             and _tb_min_dist_origin_convex_poly_3d([q0, q1, q2], axis) > ch_rad + 1e-9
         ):
             continue
-
-        cand_pts: List[Tuple[np.ndarray, float]] = []
-        # 1. Vertices inside D
-        for q_v, s_v in ((q0, s0_u), (q1, s1_u), (q2, s2_u)):
+        area2_d = float(dn_area2[k_d])
+        dn_cands: List[float] = []
+        # Origin inside triangle
+        s_orig = _tb_point_in_projected_tri_s(origin_zero, q0, q1, q2, s0_d, s1_d, s2_d, -axis, area2_d)
+        if s_orig is not None:
+            dn_cands.append(s_orig)
+        # Vertices inside D
+        for q_v, s_v in ((q0, s0_d), (q1, s1_d), (q2, s2_d)):
             if float(np.dot(q_v, q_v)) <= rad_tol_sq:
-                cand_pts.append((q_v, s_v))
-        # 2. Edge intersections with circle ||r|| = ch_rad
-        for (qa, sa), (qb, sb) in (((q0, s0_u), (q1, s1_u)), ((q1, s1_u), (q2, s2_u)), ((q2, s2_u), (q0, s0_u))):
+                dn_cands.append(s_v)
+        # Edge-circle intersections
+        for (qa, sa), (qb, sb) in (((q0, s0_d), (q1, s1_d)), ((q1, s1_d), (q2, s2_d)), ((q2, s2_d), (q0, s0_d))):
             d = qb - qa
             a_coef = float(np.dot(d, d))
             if a_coef <= 1e-24:
@@ -2136,45 +2428,140 @@ def verify_tibase_axial_seating_and_chimney_clearance(
                 for root in ((-b_coef - sq) / (2.0 * a_coef), (-b_coef + sq) / (2.0 * a_coef)):
                     if -1e-10 <= root <= 1.0 + 1e-10:
                         t_c = max(0.0, min(1.0, root))
-                        cand_pts.append((qa + t_c * d, sa + t_c * (sb - sa)))
-        # 3. Exact gradient minimizer on circle boundary r* = +ch_rad * n_perp / ||n_perp||
+                        dn_cands.append(sa + t_c * (sb - sa))
+        # Exact circle-boundary minimizer for downward-facing plane: r* = -ch_rad * n_perp / ||n_perp||
+        f_orig_d = int(dn_idx[k_d])
+        n_f_d = unit_n[f_orig_d]
+        n_perp_d = n_f_d - float(np.dot(n_f_d, axis)) * axis
+        np_norm_d = float(np.linalg.norm(n_perp_d))
+        if np_norm_d > 1e-12:
+            r_star_d = -(ch_rad / np_norm_d) * n_perp_d
+            s_star_d = _tb_point_in_projected_tri_s(r_star_d, q0, q1, q2, s0_d, s1_d, s2_d, -axis, area2_d)
+            if s_star_d is not None:
+                dn_cands.append(s_star_d)
+        for s_cav in dn_cands:
+            if cav_s_floor < s_cav < ch_h - 1e-9:
+                hangup = float(ch_h - s_cav)
+                if hangup > seating_gap:
+                    seating_gap = hangup
+
+    # P1-2: Exact 1D solid-interval occlusal cap & full 2D chimney disk coverage check.
+    occlusal_disk_covered = bool(top_slice_encloses_disk)
+    min_occlusal_cap = math.inf
+
+    def _eval_occlusal_ray(r_pt: np.ndarray) -> List[Tuple[float, float]]:
+        nonlocal occlusal_disk_covered, min_occlusal_cap
+        intervals = _tb_vertical_solid_intervals(
+            r_pt,
+            up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2,
+            dn_r0, dn_r1, dn_r2, dn_s0, dn_s1, dn_s2, dn_area2,
+            axis, tol_s,
+        )
+        cov, cap_val = _tb_occlusal_cap_from_intervals(intervals, ch_h)
+        if not cov:
+            occlusal_disk_covered = False
+        if cap_val is not None and math.isfinite(cap_val) and cap_val < min_occlusal_cap:
+            min_occlusal_cap = cap_val
+        return intervals
+
+    # 1. Center chimney axis ray (r = 0, basis-free & exact).
+    _eval_occlusal_ray(origin_zero)
+
+    # 2. Multi-level horizontal hole-loop check across (ch_h, s_crown_max) using exact origin-to-segment
+    #    distance <= ch_rad (catches vertical off-center cap holes AND angled screw channels / ASCs!).
+    if s_crown_max > ch_h + 2e-5:
+        eps_top = min(1e-4 * max(1.0, ch_h), 0.1 * (s_crown_max - ch_h))
+        upper_levels = np.linspace(ch_h + eps_top, s_crown_max - eps_top, _TB_V291_N_SLICES, dtype=np.float64)
+        for s_up in upper_levels:
+            up_sliced = _tb_slice_horizontal_loops(s_verts, r_xy_verts, cf, float(s_up))
+            if up_sliced is None:
+                continue
+            _, up_holes = up_sliced
+            for hl in up_holes:
+                p_in_hole = _tb_hole_interior_point_in_disk(hl, ch_rad)
+                if p_in_hole is None:
+                    continue
+                r_hole = p_in_hole[0] * e1 + p_in_hole[1] * e2
+                _eval_occlusal_ray(r_hole)
+
+    # 3. Exact basis-free analytical critical candidates across EVERY upward-facing triangle
+    #    overlapping D = {r <= ch_rad} (checks ALL vertices/edge-circle intersections/gradient
+    #    minimizer/clipped centroid so an overhanging cusp NEVER masks an exposed thin/perforated region!).
+    for k_u in range(len(up_idx)):
+        q0, q1, q2 = up_r0[k_u], up_r1[k_u], up_r2[k_u]
+        s0_u, s1_u, s2_u = float(up_s0[k_u]), float(up_s1[k_u]), float(up_s2[k_u])
+        if (
+            min(float(np.dot(q0, q0)), float(np.dot(q1, q1)), float(np.dot(q2, q2))) > rad_tol_sq
+            and _tb_min_dist_origin_convex_poly_3d([q0, q1, q2], axis) > ch_rad + 1e-9
+        ):
+            continue
+
+        cand_pts: List[np.ndarray] = []
+        # Vertices inside D
+        for q_v in (q0, q1, q2):
+            if float(np.dot(q_v, q_v)) <= rad_tol_sq:
+                cand_pts.append(q_v)
+        # Edge intersections with circle ||r|| = ch_rad
+        for qa, qb in ((q0, q1), (q1, q2), (q2, q0)):
+            d = qb - qa
+            a_coef = float(np.dot(d, d))
+            if a_coef <= 1e-24:
+                continue
+            b_coef = 2.0 * float(np.dot(qa, d))
+            c_coef = float(np.dot(qa, qa)) - ch_rad_sq
+            disc = b_coef * b_coef - 4.0 * a_coef * c_coef
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                for root in ((-b_coef - sq) / (2.0 * a_coef), (-b_coef + sq) / (2.0 * a_coef)):
+                    if -1e-10 <= root <= 1.0 + 1e-10:
+                        t_c = max(0.0, min(1.0, root))
+                        cand_pts.append(qa + t_c * d)
+        # Exact gradient minimizer on circle boundary r* = +ch_rad * n_perp / ||n_perp||
         f_orig = int(up_idx[k_u])
         n_f = unit_n[f_orig]
         n_perp = n_f - float(np.dot(n_f, axis)) * axis
         np_norm = float(np.linalg.norm(n_perp))
         if np_norm > 1e-12:
             r_star = (ch_rad / np_norm) * n_perp
-            s_star = _tb_point_in_projected_tri_s(
+            if _tb_point_in_projected_tri_s(
                 r_star, q0, q1, q2, s0_u, s1_u, s2_u, axis, float(up_area2[k_u])
-            )
-            if s_star is not None:
-                cand_pts.append((r_star, s_star))
-
+            ) is not None:
+                cand_pts.append(r_star)
         if not cand_pts:
             continue
-        best_r, best_s = min(cand_pts, key=lambda item: item[1])
-        if best_s < min_occlusal_s:
-            # Verify against outermost occlusal roof (handles internal voids beneath an intact occlusal roof).
-            outer_s = _tb_outer_occlusal_s_at_point(
-                best_r, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
-            )
-            eff_s = best_s if outer_s is None else outer_s
-            if eff_s < min_occlusal_s:
-                min_occlusal_s = eff_s
+        # Add centroid of clipped candidate set to sample exposed interior away from overhang seams.
+        cand_mean = sum(cand_pts) / float(len(cand_pts))
+        if float(np.dot(cand_mean, cand_mean)) <= rad_tol_sq:
+            cand_pts.append(cand_mean)
+        for r_c in cand_pts:
+            _eval_occlusal_ray(r_c)
 
-    if not math.isfinite(min_occlusal_s):
+    # 4. Canonical dense 2D polar probe grid covering disk r <= ch_rad (guarantees full 2D coverage
+    #    for arbitrary exposed pockets/holes while exact Step 3 preserves bit-exact SE(3) minima on faces).
+    n_az = 24
+    az_angles = np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False)
+    cos_a = np.cos(az_angles)
+    sin_a = np.sin(az_angles)
+    for r_frac in (0.25, 0.5, 0.75, 0.92, 0.999):
+        rad_k = ch_rad * r_frac
+        for c_ang, s_ang in zip(cos_a, sin_a):
+            r_probe = (rad_k * float(c_ang)) * e1 + (rad_k * float(s_ang)) * e2
+            _eval_occlusal_ray(r_probe)
+
+    if not math.isfinite(min_occlusal_cap):
         occlusal_disk_covered = False
         min_occlusal_cap = -ch_h
-    else:
-        min_occlusal_cap = float(min_occlusal_s - ch_h)
 
     min_radial_wall = float(min_radial_dist - ch_rad)
 
     # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.
-    for val in (min_radial_dist, min_radial_wall, min_occlusal_cap, seating_gap):
+    for val in (min_radial_dist, min_radial_wall, min_occlusal_cap, seating_gap, socket_radial_interference):
         if not math.isfinite(val):
             raise CrownTiBaseError("Non-finite Ti-base seating QC metric")
 
+    has_seat_gap = bool(seating_gap > _TB_V291_SEATING_TOL_MM)
+    has_rad_interf = bool(socket_radial_interference > _TB_V291_SEATING_TOL_MM)
+    axial_seated = bool((not has_seat_gap) and (not has_rad_interf))
     rad_perf = bool(min_radial_wall < 0.0)
     occ_perf = bool((min_occlusal_cap < 0.0) or (not occlusal_disk_covered))
     chimney_perforated = bool(rad_perf or occ_perf)
@@ -2182,8 +2569,10 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     occlusal_cap_ok = bool((not occ_perf) and (min_occlusal_cap >= req_occ_cap))
 
     violations: List[str] = []
-    if not axial_seated:
+    if has_seat_gap:
         violations.append("axial_seating_gap")
+    if has_rad_interf:
+        violations.append("socket_radial_interference")
     if rad_perf:
         violations.append("chimney_radial_perforation")
     elif not radial_wall_ok:
@@ -2212,4 +2601,5 @@ def verify_tibase_axial_seating_and_chimney_clearance(
         overall_status=overall_status,
         violations=tuple(violations),
         crown_id=clean_cid,
+        socket_radial_interference_mm=float(socket_radial_interference),
     )

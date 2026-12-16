@@ -987,7 +987,7 @@ def test_21_tibase_carved_hollow_crown_pass_and_open_screw_hole_fail() -> None:
     )
     expected_r = 4.0 * math.cos(math.pi / 128)
     assert r_hol.min_radial_distance_mm == pytest.approx(expected_r, abs=1e-9)
-    assert r_hol.min_occlusal_cap_mm_measured == pytest.approx(3.0, abs=1e-9)
+    assert r_hol.min_occlusal_cap_mm_measured == pytest.approx(8.0 - 5.05, abs=1e-9)
     assert r_hol.occlusal_disk_covered is True
     assert r_hol.chimney_perforated is False
     assert r_hol.overall_status == "PASS"
@@ -1746,4 +1746,579 @@ def test_35_multi_loop_curved_arch_slice_selects_central_connector() -> None:
     assert res.min_section_modulus_mm3 == pytest.approx(3.0 * 16.0 / 6.0, abs=1e-9)
     assert res.min_bucco_lingual_width_mm == pytest.approx(3.0, abs=1e-9)
     assert res.overall_status == "PASS"
+
+
+# ===========================================================================
+# 8. AUDIT-V291 R2 Regression Suite (P1-1..P1-3, P2-1..P2-4, P3-1..P3-2)
+# ===========================================================================
+
+
+def _asc_crown_mesh(
+    r_out: float,
+    r_ch: float,
+    z_bot: float,
+    z_top: float,
+    x_bot: float,
+    x_top: float,
+    *,
+    sides: int = 48,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward cylinder crown pierced by an Angled Screw Channel (ASC) from (x_bot,0,z_bot) to (x_top,0,z_top)."""
+    angles = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(angles), np.sin(angles)
+    # 0=outer_bot, 1=outer_top, 2=inner_bot (at x_bot), 3=inner_top (at x_top)
+    r0 = np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_bot)))
+    r1 = np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_top)))
+    r2 = np.column_stack((x_bot + r_ch * ca, r_ch * sa, np.full(sides, z_bot)))
+    r3 = np.column_stack((x_top + r_ch * ca, r_ch * sa, np.full(sides, z_top)))
+    verts = np.vstack((r0, r1, r2, r3))
+    faces: List[List[int]] = []
+    for k in range(sides):
+        kn = (k + 1) % sides
+        # Outer wall (+r outward)
+        faces.append([k, kn, sides + kn])
+        faces.append([k, sides + kn, sides + k])
+        # Tilted inner ASC wall (normal pointing into bore)
+        faces.append([2 * sides + k, 3 * sides + kn, 2 * sides + kn])
+        faces.append([2 * sides + k, 3 * sides + k, 3 * sides + kn])
+        # Bottom annulus (-Z outward)
+        faces.append([k, 2 * sides + k, 2 * sides + kn])
+        faces.append([k, 2 * sides + kn, kn])
+        # Top annulus (+Z outward)
+        faces.append([sides + k, sides + kn, 3 * sides + kn])
+        faces.append([sides + k, 3 * sides + kn, 3 * sides + k])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _stepped_overhang_crown(z_exposed: float, z_overhang: float = 8.0, x_split: float = -0.5) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed manifold crown spanning [-4,4]x[-4,4] with exposed cap at z_exposed on x in [-4, x_split]
+    and tall cusp at z_overhang on x in [x_split, 4], with a single triangle on the lower step."""
+    # Extrude L-shaped profile in (x, z) along Y in [-4, 4].
+    # CCW profile in (x, z): (-4,0)->(4,0)->(4,z_overhang)->(x_split,z_overhang)->(x_split,z_exposed)->(-4,z_exposed)
+    prof_xz = [
+        (-4.0, 0.0),
+        (4.0, 0.0),
+        (4.0, z_overhang),
+        (x_split, z_overhang),
+        (x_split, z_exposed),
+        (-4.0, z_exposed),
+    ]
+    n_p = len(prof_xz)
+    verts_list: List[List[float]] = []
+    for y_val in (-4.0, 4.0):
+        for x_val, z_val in prof_xz:
+            verts_list.append([x_val, y_val, z_val])
+    verts = np.asarray(verts_list, dtype=np.float64)
+    faces: List[List[int]] = []
+    # Side quads between y=-4 (0..n-1) and y=+4 (n..2n-1):
+    # At bottom edge (-4,0)->(4,0) (+x), +y x +x = -z (outward!).
+    for j in range(n_p):
+        jn = (j + 1) % n_p
+        faces.append([j, n_p + j, n_p + jn])
+        faces.append([j, n_p + jn, jn])
+    cap_tris = _ear_clip_2d(prof_xz)
+    for a, b, c in cap_tris:
+        # CCW in (x, z) has 3D normal +x x +z = -y -> outward on y=-4!
+        faces.append([a, b, c])
+        # Reverse on y=+4 (+y outward)
+        faces.append([n_p + a, n_p + c, n_p + b])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _cantilever_overhang_crown(z_lower: float, z_gap_top: float = 7.0, z_overhang: float = 8.0, x_split: float = -0.5) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed manifold C-shaped crown: solid base [-4,4]x[-4,4]x[0, z_lower], column on x in [2.5, 4] up to z_overhang,
+    and cantilevered cusp overhang spanning x in [x_split, 4] at z in [z_gap_top, z_overhang] over an air gap!"""
+    # CCW profile in (x, z)
+    prof_xz = [
+        (-4.0, 0.0),
+        (4.0, 0.0),
+        (4.0, z_overhang),
+        (x_split, z_overhang),
+        (x_split, z_gap_top),
+        (2.5, z_gap_top),
+        (2.5, z_lower),
+        (-4.0, z_lower),
+    ]
+    n_p = len(prof_xz)
+    verts = np.asarray([[x, y, z] for y in (-4.0, 4.0) for x, z in prof_xz], dtype=np.float64)
+    faces: List[List[int]] = []
+    for j in range(n_p):
+        jn = (j + 1) % n_p
+        faces.append([j, n_p + j, n_p + jn])
+        faces.append([j, n_p + jn, jn])
+    for a, b, c in _ear_clip_2d(prof_xz):
+        faces.append([a, b, c])
+        faces.append([n_p + a, n_p + c, n_p + b])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def test_36_p1_1_carved_crown_axial_hangup_and_radial_socket_interference_fail() -> None:
+    # Exact AUDIT-V291 P1-1 repro (a): r_out=4.0, r_in=2.05, z_cav_top=3.0 < ch_h=5.0 -> 2.0 mm axial hangup FAIL!
+    cv_hang, cf_hang = _hollow_tibase_crown_z(4.0, 2.05, 0.0, 3.0, 8.0, sides=96, through_hole=False)
+    r_hang = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_hang, cf_hang,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_hang.axial_seating_gap_mm == pytest.approx(2.0, abs=1e-6)
+    assert r_hang.axial_seated is False
+    assert "axial_seating_gap" in r_hang.violations
+    assert r_hang.overall_status == "FAIL"
+
+    # Exact AUDIT-V291 P1-1 repro (b): r_out=4.0, r_in=1.0 < ch_rad=2.0, z_cav_top=5.05 -> 1.0 mm radial collision FAIL!
+    cv_col, cf_col = _hollow_tibase_crown_z(4.0, 1.0, 0.0, 5.05, 8.0, sides=96, through_hole=False)
+    r_col = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_col, cf_col,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_col.socket_radial_interference_mm == pytest.approx(1.0, abs=2e-3)
+    assert r_col.axial_seated is False
+    assert "socket_radial_interference" in r_col.violations
+    assert r_col.overall_status == "FAIL"
+
+    # Both fail cleanly in summary as well!
+    summ = bridge_and_tibase_biomechanics_summary(tibase_qc=[r_hang, r_col])
+    assert summ["overall_status"] == "FAIL"
+    assert summ["tibase_status"] == "FAIL"
+    json.dumps(summ, allow_nan=False)
+
+
+def test_37_p1_2_asc_offcenter_cap_hole_and_overhanging_cusp_fail() -> None:
+    # Repro (a): 1.4 mm (r=0.7) Angled Screw Channel starting (0,0,0) exiting (1.6,0,8.0) -> leaves r=0 covered at top!
+    cv_asc, cf_asc = _asc_crown_mesh(4.0, 0.7, 0.0, 8.0, 0.0, 1.6, sides=64)
+    r_asc = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_asc, cf_asc,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_asc.occlusal_disk_covered is False
+    assert r_asc.chimney_perforated is True
+    assert r_asc.overall_status == "FAIL"
+
+    # Repro (b): Off-center vertical cap through-hole at cx=2.05, r=0.85 (centroid outside ch_rad=2.0,
+    # but cuts 0.80 mm into disk r <= 2.0 on x in [1.20, 2.00]!).
+    cv_off, cf_off = _asc_crown_mesh(4.0, 0.85, 0.0, 8.0, 2.05, 2.05, sides=64)
+    r_off = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_off, cf_off,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_off.occlusal_disk_covered is False
+    assert r_off.chimney_perforated is True
+    assert r_off.overall_status == "FAIL"
+
+    # Repro (c-1): Stepped overhang at z=8 over x>=-0.5 masking exposed 0.21 mm thin cap on x in [-2, -0.5]
+    cv_thin, cf_thin = _stepped_overhang_crown(z_exposed=5.21, z_overhang=8.0, x_split=-0.5)
+    r_thin = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_thin, cf_thin,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_thin.min_occlusal_cap_mm_measured == pytest.approx(0.21, abs=1e-6)
+    assert r_thin.occlusal_cap_ok is False
+    assert r_thin.overall_status == "FAIL"
+
+    # Repro (c-2): Cantilever overhang at z in [7, 8] over air gap above exposed perforated roof z=4.66!
+    cv_cant, cf_cant = _cantilever_overhang_crown(z_lower=4.66, z_gap_top=7.0, z_overhang=8.0, x_split=-0.5)
+    r_cant = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_cant, cf_cant,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_cant.min_occlusal_cap_mm_measured == pytest.approx(-0.34, abs=1e-6)
+    assert r_cant.chimney_perforated is True
+    assert r_cant.overall_status == "FAIL"
+
+
+def test_38_p1_3_between_station_pontic_protrusion_and_6000_vert_sloped_gingiva() -> None:
+    # Repro (a): 14 mm span, n_stations=21 -> stations at k*(14/22); x=3.5 sits strictly between stations 5 & 6!
+    # Add a downward basal protrusion vertex at (x=3.5, y=-3.0, z=0.0) stabbing 2.0 mm INTO flat gingiva at y=-1.0.
+    bv_base, bf_base = _box_mesh((0.0, 0.0, -2.0), (14.0, 4.0, 2.0))
+    # Replace bottom face ([0, 1, 5], [0, 5, 4]) with 4 triangles meeting at protrusion vertex idx 8 = (3.5, -3.0, 0.0)
+    bv = np.vstack((bv_base, np.array([[3.5, -3.0, 0.0]], dtype=np.float64)))
+    kept_f = [f.tolist() for f in bf_base if set(f.tolist()) not in ({0, 1, 5}, {0, 5, 4})]
+    kept_f.extend([[0, 1, 8], [1, 5, 8], [5, 4, 8], [4, 0, 8]])
+    bf = np.asarray(kept_f, dtype=np.int64)
+    # Flat gingiva surface at y = -1.0 (coarse 2-triangle quad)
+    gv_flat = np.array([[-1.0, -1.0, -4.0], [15.0, -1.0, -4.0], [15.0, -1.0, 4.0], [-1.0, -1.0, 4.0]], dtype=np.float64)
+    gf_flat = np.array([[0, 2, 1], [0, 3, 2]], dtype=np.int64)
+
+    r_prot = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf,
+        span_start_lps=(0.0, 2.0, 0.0),
+        span_end_lps=(14.0, 2.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=5.0,
+        min_occluso_gingival_height_mm=3.0,
+        gingiva_vertices_lps=gv_flat,
+        gingiva_faces=gf_flat,
+        max_pontic_compression_mm=0.2,
+        n_stations=21,
+    )
+    assert r_prot.pontic_max_compression_mm == pytest.approx(2.0, abs=1e-6)
+    assert r_prot.pontic_status == "FAIL"
+    assert r_prot.overall_status == "FAIL"
+
+    # Repro (b): Dense 6000-vertex sloped gingiva where distal side has higher global y,
+    # while a mesial spike penetrates 2.0 mm into a sloped bridge basal surface (old argpartition dropped it!).
+    # Sloped bridge: bottom y_bridge(x) = -2.0 + 0.5 * x (mesial x=0 -> y=-2.0, distal x=12 -> y=+4.0)
+    bv_slp, bf_slp = _box_mesh((0.0, -2.0, -2.0), (12.0, 2.0, 2.0))
+    for idx_v in range(len(bv_slp)):
+        bv_slp[idx_v, 1] += 0.5 * bv_slp[idx_v, 0]
+    # 120 x 50 = 6000 vertices on sloped gingiva y_g(x) = y_bridge(x) - 0.5 (0.5 mm clearance everywhere)
+    # EXCEPT a sharp mesial peak at x=1.5, z=0 rising +2.0 mm ABOVE y_bridge(1.5)!
+    nx_g, nz_g = 120, 50
+    gx = np.linspace(0.2, 11.8, nx_g)
+    gz = np.linspace(-1.8, 1.8, nz_g)
+    gxx, gzz = np.meshgrid(gx, gz, indexing="ij")
+    gyy = (-2.0 + 0.5 * gxx) - 0.5
+    # Inject 2.0 mm mesial penetration at one mesial grid vertex (low global y ~ -2.0 + 0.75 + 2.0 = 0.75,
+    # strictly lower than distal >4096 vertices at y in [1.0, 3.5]!)
+    i_peak, j_peak = 13, 25
+    gyy[i_peak, j_peak] = (-2.0 + 0.5 * gxx[i_peak, j_peak]) + 2.0
+    gv_dense = np.column_stack((gxx.ravel(), gyy.ravel(), gzz.ravel()))
+    gf_list: List[List[int]] = []
+    for ix in range(nx_g - 1):
+        for iz in range(nz_g - 1):
+            a = ix * nz_g + iz
+            b = (ix + 1) * nz_g + iz
+            c = (ix + 1) * nz_g + (iz + 1)
+            d = ix * nz_g + (iz + 1)
+            gf_list.append([a, c, b])
+            gf_list.append([a, d, c])
+    gf_dense = np.asarray(gf_list, dtype=np.int64)
+
+    r_dense = evaluate_bridge_connector_and_pontic_qc(
+        bv_slp, bf_slp,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=5.0,
+        min_occluso_gingival_height_mm=3.0,
+        gingiva_vertices_lps=gv_dense,
+        gingiva_faces=gf_dense,
+        max_pontic_compression_mm=0.2,
+        n_stations=11,
+    )
+    assert r_dense.pontic_max_compression_mm == pytest.approx(2.0, abs=1e-6)
+    assert r_dense.pontic_status == "FAIL"
+    assert r_dense.overall_status == "FAIL"
+
+
+def test_39_p2_1_tangent_cusp_vertex_at_exact_station_x_succeeds() -> None:
+    # Single-component closed beam from x=0 to x=10 with a raised cusp pyramid on its top face
+    # whose apex sits at exact midpoint station x = 5.0 (n_stations=9 -> station index 4 is x=5.0!).
+    bv_base, bf_base = _box_mesh((0.0, -2.0, -2.0), (10.0, 2.0, 2.0))
+    # Replace top face ([2, 3, 7], [2, 7, 6]) with a pyramid peaking at (5.0, 3.0, 0.0)
+    bv = np.vstack((bv_base, np.array([[5.0, 3.0, 0.0]], dtype=np.float64)))
+    kept = [f.tolist() for f in bf_base if set(f.tolist()) not in ({2, 3, 7}, {2, 7, 6})]
+    kept.extend([[2, 3, 8], [3, 7, 8], [7, 6, 8], [6, 2, 8]])
+    bf = np.asarray(kept, dtype=np.int64)
+
+    res = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(10.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=12.0,
+        min_section_modulus_mm3=8.0,
+        min_occluso_gingival_height_mm=3.5,
+        n_stations=9,
+    )
+    assert res.min_area_mm2 >= 16.0 - 1e-6
+    assert res.overall_status == "PASS"
+
+
+def test_40_p2_2_inner_antirotation_keyway_passes_and_huge_magnitudes_fail_closed() -> None:
+    # Part (a): Carved crown with r_out=4.5 and inner socket r_in>=2.15 having an anti-rotation
+    # keyway notch protruding outward to r=2.7 with beveled flanks (so dot(n, r_mid) > 0 on a flank!).
+    sides = 64
+    angles = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(angles), np.sin(angles)
+    # Modulate inner radius with an outward anti-rotation keyway groove: r_in in [2.15, 2.75]
+    r_in_arr = np.full(sides, 2.15, dtype=np.float64)
+    r_in_arr[0:5] = np.array([2.45, 2.75, 2.75, 2.75, 2.45])
+    r0 = np.column_stack((4.5 * ca, 4.5 * sa, np.full(sides, 0.0)))
+    r1 = np.column_stack((4.5 * ca, 4.5 * sa, np.full(sides, 8.0)))
+    r2 = np.column_stack((r_in_arr * ca, r_in_arr * sa, np.full(sides, 0.0)))
+    r3 = np.column_stack((r_in_arr * ca, r_in_arr * sa, np.full(sides, 5.05)))
+    top_c = np.array([[0.0, 0.0, 8.0]], dtype=np.float64)
+    cav_c = np.array([[0.0, 0.0, 5.05]], dtype=np.float64)
+    cv_kw = np.vstack((r0, r1, r2, r3, top_c, cav_c))
+    i_tc, i_cc = 4 * sides, 4 * sides + 1
+    faces_kw: List[List[int]] = []
+    for k in range(sides):
+        kn = (k + 1) % sides
+        faces_kw.append([k, kn, sides + kn])
+        faces_kw.append([k, sides + kn, sides + k])
+        faces_kw.append([2 * sides + k, 3 * sides + kn, 2 * sides + kn])
+        faces_kw.append([2 * sides + k, 3 * sides + k, 3 * sides + kn])
+        faces_kw.append([k, 2 * sides + k, 2 * sides + kn])
+        faces_kw.append([k, 2 * sides + kn, kn])
+        faces_kw.append([i_tc, sides + k, sides + kn])
+        faces_kw.append([i_cc, 3 * sides + kn, 3 * sides + k])
+    cf_kw = np.asarray(faces_kw, dtype=np.int64)
+
+    r_kw = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_kw, cf_kw,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.5,
+        min_occlusal_cap_mm=2.0,
+    )
+    assert r_kw.min_radial_wall_mm_measured == pytest.approx(4.5 * math.cos(math.pi / sides) - 2.0, abs=1e-6)
+    assert r_kw.socket_radial_interference_mm == pytest.approx(0.0, abs=1e-12)
+    assert r_kw.axial_seated is True
+    assert r_kw.overall_status == "PASS"
+
+    # Part (b): Huge finite chimney_radius_mm (1e155, 1e200) & platform (1e155, 0, 0) raise CrownTiBaseError (never OverflowError!)
+    cv_box, cf_box = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    for huge_r in (1e155, 1e200):
+        with pytest.raises(CrownTiBaseError):
+            verify_tibase_axial_seating_and_chimney_clearance(
+                cv_box, cf_box,
+                tibase_platform_lps=(0.0, 0.0, 0.0),
+                tibase_axis_lps=(0.0, 0.0, 1.0),
+                chimney_radius_mm=huge_r,
+                chimney_height_mm=5.0,
+                min_radial_wall_mm=1.0,
+                min_occlusal_cap_mm=1.0,
+            )
+    with pytest.raises(CrownTiBaseError):
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv_box, cf_box,
+            tibase_platform_lps=(1e155, 0.0, 0.0),
+            tibase_axis_lps=(0.0, 0.0, 1.0),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.0,
+        )
+
+
+def test_41_p2_3_tilted_concave_ridge_lap_saddle_over_sloped_ridge_flagged() -> None:
+    # Tilted concave ridge-lap saddle in (z, y):
+    # Buccal rim at (-3.0, -1.5), lingual rim at (+3.0, -0.3) -> supporting chord at z=0 is y=-0.9.
+    # Central arch recess rises +0.4 mm ABOVE chord to y=-0.5 (horizontal max(left, right)=-0.3 > -0.5!).
+    tilted_saddle_zy = [
+        (-3.0, -1.5),
+        (0.0, -0.5),
+        (3.0, -0.3),
+        (3.0, 4.0),
+        (-3.0, 4.0),
+    ]
+    bv, bf = _extrude_polygon_along_x(tilted_saddle_zy, [0.0, 12.0])
+    # Sloped gingival ridge crest sitting strictly BELOW pontic (0.2 mm clearance -> ZERO compression!),
+    # yet protruding above the buccal-lingual rim chord (-0.9) to y = -0.7 at z = 0!
+    ridge_zy = [(-3.0, -2.5), (3.0, -2.5), (3.0, -0.5), (0.0, -0.7), (-3.0, -1.7)]
+    gv, gf = _extrude_polygon_along_x(ridge_zy, [-1.0, 13.0])
+
+    res = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf,
+        span_start_lps=(0.0, 2.0, 0.0),
+        span_end_lps=(12.0, 2.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=8.0,
+        min_occluso_gingival_height_mm=3.0,
+        gingiva_vertices_lps=gv,
+        gingiva_faces=gf,
+        max_pontic_compression_mm=0.3,
+        n_stations=11,
+    )
+    assert res.pontic_min_basal_clearance_mm is not None and res.pontic_min_basal_clearance_mm > 0.0
+    assert res.pontic_max_compression_mm == pytest.approx(0.0, abs=1e-12)
+    assert res.pontic_basal_concavity_mm == pytest.approx(0.4 * 6.0 / math.hypot(6.0, 1.2), abs=1e-6)
+    assert res.pontic_ridge_lap_overhang is True
+    assert res.pontic_status == "FAIL"
+    assert res.overall_status == "FAIL"
+    assert res.violations == ("pontic_ridge_lap_overhang",)
+
+
+@pytest.mark.parametrize(
+    ("phi_id", "secret_tokens"),
+    [
+        ("BRG-PatientName: Nguyen Van A", ("Nguyen", "Van A")),
+        ("BRG_PatientName=NguyenVanA", ("NguyenVanA",)),
+        ("CASE-MRN:88991", ("88991",)),
+        ("ID-BN:TranVanB", ("TranVanB",)),
+        ("Benh_Nhan: Tran Van B", ("Tran", "Van B")),
+        ("Ho_Ten: Le Thi C", ("Le Thi C",)),
+        ("BRG:PatientName:Nguyen", ("Nguyen",)),
+        ("Ngay_Sinh: 1985-04-12", ("1985",)),
+        ("CASE-DOB=1990-01-01", ("1990",)),
+    ],
+)
+def test_42_p2_4_prefixed_and_underscored_phi_markers_blocked_zero_echo(
+    phi_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    bv, bf = _box_mesh((0.0, -2.0, -2.0), (10.0, 2.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_pass, t_pass = _valid_bridge_and_tibase_pair()
+
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(10, 0, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=5.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=phi_id,
+        )
+    for tok in secret_tokens:
+        assert tok not in str(eb.value)
+
+    with pytest.raises(CrownTiBaseError) as et:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.0,
+            crown_id=phi_id,
+        )
+    for tok in secret_tokens:
+        assert tok not in str(et.value)
+
+    b_mut = replace(b_pass)
+    object.__setattr__(b_mut, "bridge_id", phi_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+    for tok in secret_tokens:
+        assert tok not in str(esb.value)
+
+    t_mut = replace(t_pass)
+    object.__setattr__(t_mut, "crown_id", phi_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as est:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=t_mut)
+    for tok in secret_tokens:
+        assert tok not in str(est.value)
+
+
+def test_43_p3_1_contradictory_structs_rejected_across_validate_and_summary() -> None:
+    b_pass, t_pass = _valid_bridge_and_tibase_pair()
+
+    # 1. Bridge concavity == 0.0 with ridge_lap_overhang == True -> rejected
+    with pytest.raises(BridgeError):
+        replace(
+            b_pass,
+            pontic_basal_concavity_mm=0.0,
+            pontic_ridge_lap_overhang=True,
+            pontic_status="FAIL",
+            overall_status="FAIL",
+            violations=("pontic_ridge_lap_overhang",),
+        )
+
+    # 2. Bridge A = 1000 > h * w = 16 -> rejected
+    with pytest.raises(BridgeError):
+        replace(b_pass, bottleneck_area_mm2=1000.0)
+
+    # 3. Failing global min_area (9.0 < req 10.0) with passing bottleneck (16.0 >= 10.0) -> rejected
+    with pytest.raises(BridgeError):
+        replace(
+            b_pass,
+            min_area_mm2=9.0,
+            connector_area_ok=False,
+            connector_status="FAIL",
+            overall_status="FAIL",
+            violations=("connector_area_below_min",),
+        )
+
+    # 4. Overflow bypass of Z <= 2*I/h at 1e308 -> rejected by Fraction check
+    with pytest.raises(BridgeError):
+        replace(
+            b_pass,
+            min_second_moment_mm4=1e308,
+            bottleneck_second_moment_mm4=1e308,
+            min_section_modulus_mm3=3e308,
+            bottleneck_section_modulus_mm3=3e308,
+            min_occluso_gingival_height_mm=1.0,
+            bottleneck_height_mm=1.0,
+            required_occluso_gingival_height_mm=1.0,
+        )
+
+    # 5. Ti-base abs_tol=1e-12 sign-flip PASS forgery (min_r - ch_rad = -4e-13 < 0, wall = 0.0) -> rejected
+    with pytest.raises(CrownTiBaseError):
+        replace(
+            t_pass,
+            chimney_radius_mm=2.0,
+            min_radial_distance_mm=2.0 - 4e-13,
+            min_radial_wall_mm_measured=0.0,
+            required_radial_wall_mm=0.0,
+            chimney_perforated=False,
+            radial_wall_ok=True,
+            overall_status="PASS",
+            violations=(),
+        )
+
+    # 6. Ti-base axial_seating_gap = 10 > ch_h = 5 with chimney_perforated = False -> rejected
+    with pytest.raises(CrownTiBaseError):
+        replace(
+            t_pass,
+            axial_seating_gap_mm=10.0,
+            axial_seated=False,
+            chimney_perforated=False,
+            overall_status="FAIL",
+            violations=("axial_seating_gap",),
+        )
+
+    # 7. Post-hoc mutated socket_radial_interference_mm bypasses validate? Rejected by summary!
+    t_mut = replace(t_pass)
+    object.__setattr__(t_mut, "socket_radial_interference_mm", 0.5)
+    with pytest.raises((ValueError, CrownTiBaseError)):
+        bridge_and_tibase_biomechanics_summary(tibase_qc=t_mut)
+
+
+def test_44_p3_2_uniform_prism_se3_1000mm_bottleneck_station_stable() -> None:
+    bv, bf = _box_mesh((0.0, -2.0, -1.5), (12.0, 2.0, 1.5))
+    span_a = np.array([0.0, 0.0, 0.0])
+    span_b = np.array([12.0, 0.0, 0.0])
+    occ = np.array([0.0, 1.0, 0.0])
+
+    ref = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf,
+        span_start_lps=span_a, span_end_lps=span_b, occlusal_axis_lps=occ,
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=6.0, min_occluso_gingival_height_mm=3.0,
+        n_stations=21,
+    )
+    assert ref.bottleneck_station_index == 0
+
+    for seed in range(1, 16):
+        rot, trans = _se3_transform(seed + 900, translation_mm=1000.0)
+        got = evaluate_bridge_connector_and_pontic_qc(
+            _apply_rt(bv, rot, trans), bf,
+            span_start_lps=rot @ span_a + trans,
+            span_end_lps=rot @ span_b + trans,
+            occlusal_axis_lps=rot @ occ,
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=6.0, min_occluso_gingival_height_mm=3.0,
+            n_stations=21,
+        )
+        assert got.bottleneck_station_index == ref.bottleneck_station_index == 0
+        expected_c = rot @ np.asarray(ref.bottleneck_centroid_lps) + trans
+        assert np.linalg.norm(np.asarray(got.bottleneck_centroid_lps) - expected_c) < 1e-9
+
 

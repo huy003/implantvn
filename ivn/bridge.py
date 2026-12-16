@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -451,6 +452,7 @@ _V291_MAX_STATIONS = 1024
 _V291_MAX_ITER_ROWS = 500_000
 _V291_BASAL_GRID_SAMPLES = 17
 _V291_CONCAVITY_EPS_MM = 1e-6
+_V291_MAX_GEOM_MAG_MM = 1e12
 
 _V291_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
 _V291_PHI_MASK_RES = (
@@ -496,7 +498,14 @@ _V291_PHI_PHONE_DOMESTIC_RES = (
 _V291_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _V291_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _V291_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob"
+    r"|bn|mrn|cccd|cmnd|s[dđ]t"
+    r")\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character classes prevent false positives in static portability path scanners.
@@ -920,7 +929,8 @@ def _v291_slice_bridge_plane(
         if not (math.isfinite(area_s) and math.isfinite(cu) and math.isfinite(cv)):
             raise BridgeError("Non-finite cross-section loop geometry")
         if abs(area_s) <= 1e-12:
-            raise BridgeError("Degenerate zero-area cross-section loop")
+            # Skip zero-area tangent-vertex grazing loops when valid structural loops exist.
+            continue
         loop_records.append({
             "u_p": u_p,
             "v_p": v_p,
@@ -1071,6 +1081,67 @@ def _v291_basal_profile_samples(slice_info: Dict[str, Any]) -> Tuple[np.ndarray,
     return u_samples, v_low
 
 
+def _v291_basal_lower_hull_concavity(
+    u_samples: np.ndarray,
+    v_low: np.ndarray,
+) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Exact perpendicular concavity & supporting chord height from 2D lower convex hull.
+
+    Returns ``(max_concavity_mm, chord_v (K,), perp_concavity (K,))``.
+    On any flat or convex basal contour (rectangular, circular, ovate, bullet), every sample
+    lies on the lower convex hull so ``max_concavity_mm == 0.0``. On a horizontal OR tilted
+    concave ridge-lap saddle, interior arch samples rise strictly above the supporting chord
+    joining the buccal and lingual basal rim contacts.
+    """
+    n = int(len(u_samples))
+    chord_v = v_low.copy()
+    perp_conc = np.zeros(n, dtype=np.float64)
+    if n < 3:
+        return 0.0, chord_v, perp_conc
+
+    # Monotone chain lower convex hull over sorted u_samples.
+    hull: List[int] = []
+    for idx in range(n):
+        while len(hull) >= 2:
+            i_a, i_b = hull[-2], hull[-1]
+            cross = (
+                (float(u_samples[i_b]) - float(u_samples[i_a])) * (float(v_low[idx]) - float(v_low[i_a]))
+                - (float(v_low[i_b]) - float(v_low[i_a])) * (float(u_samples[idx]) - float(u_samples[i_a]))
+            )
+            if cross <= 1e-12:
+                hull.pop()
+            else:
+                break
+        hull.append(idx)
+
+    max_conc = 0.0
+    for seg_i in range(len(hull) - 1):
+        i_l = hull[seg_i]
+        i_r = hull[seg_i + 1]
+        if i_r - i_l <= 1:
+            continue
+        ul, vl = float(u_samples[i_l]), float(v_low[i_l])
+        ur, vr = float(u_samples[i_r]), float(v_low[i_r])
+        du = ur - ul
+        dv = vr - vl
+        chord_len = math.hypot(du, dv)
+        if not math.isfinite(chord_len) or chord_len <= 1e-12 or abs(du) <= 1e-12:
+            continue
+        for j in range(i_l + 1, i_r):
+            uj = float(u_samples[j])
+            vj = float(v_low[j])
+            vc = vl + ((uj - ul) / du) * dv
+            chord_v[j] = vc
+            d_vert = vj - vc
+            if d_vert > 0.0:
+                d_perp = d_vert * (du / chord_len)
+                if math.isfinite(d_perp):
+                    perp_conc[j] = d_perp
+                    if d_perp > max_conc:
+                        max_conc = d_perp
+    return float(max_conc), chord_v, perp_conc
+
+
 def _v291_vertical_ray_mesh_y(
     query_xz: np.ndarray,
     mesh_local_v: np.ndarray,
@@ -1078,9 +1149,10 @@ def _v291_vertical_ray_mesh_y(
     *,
     mode: str,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Intersect vertical lines at query_xz (K, 2) along occlusal e_y with triangles.
+    """Grid-accelerated exact vertical line-triangle intersection along occlusal e_y.
 
-    Returns (y_out (K,), hit_mask (K,)) with mode='max' (top crest) or mode='min' (bottom basal).
+    Evaluates ALL query_xz (K, 2) without truncation, returning (y_out (K,), hit_mask (K,))
+    with mode='max' (top crest) or mode='min' (bottom basal).
     """
     n_q = int(query_xz.shape[0])
     y_out = np.full(n_q, -np.inf if mode == "max" else np.inf, dtype=np.float64)
@@ -1118,7 +1190,6 @@ def _v291_vertical_ray_mesh_y(
     tri_z_min = tri_z_min[keep]
     tri_z_max = tri_z_max[keep]
 
-    # Precompute 2D barycentric denominators in (x, z)
     e01_x = t1[:, 0] - t0[:, 0]
     e01_z = t1[:, 2] - t0[:, 2]
     e02_x = t2[:, 0] - t0[:, 0]
@@ -1140,37 +1211,98 @@ def _v291_vertical_ray_mesh_y(
     e02_x = e02_x[non_vert]
     e02_z = e02_z[non_vert]
     inv_det = 1.0 / det[non_vert]
-
     y0 = t0[:, 1]
     dy1 = t1[:, 1] - y0
     dy2 = t2[:, 1] - y0
+    t0_x = t0[:, 0]
+    t0_z = t0[:, 2]
 
+    n_tri = int(t0.shape[0])
     bary_tol = 1e-9
-    for idx_q in range(n_q):
-        qx = float(query_xz[idx_q, 0])
-        qz = float(query_xz[idx_q, 1])
-        cand = (
-            (tri_x_min - eps_bb <= qx)
-            & (qx <= tri_x_max + eps_bb)
-            & (tri_z_min - eps_bb <= qz)
-            & (qz <= tri_z_max + eps_bb)
-        )
-        if not np.any(cand):
+
+    def _eval_batch(q_idx_arr: np.ndarray, t_idx_arr: np.ndarray) -> None:
+        if q_idx_arr.size == 0 or t_idx_arr.size == 0:
+            return
+        tx0 = t0_x[t_idx_arr]
+        tz0 = t0_z[t_idx_arr]
+        e1x = e01_x[t_idx_arr]
+        e1z = e01_z[t_idx_arr]
+        e2x = e02_x[t_idx_arr]
+        e2z = e02_z[t_idx_arr]
+        idv = inv_det[t_idx_arr]
+        ty0 = y0[t_idx_arr]
+        tdy1 = dy1[t_idx_arr]
+        tdy2 = dy2[t_idx_arr]
+
+        # Chunk queries to keep temporary arrays small and cache-friendly.
+        chunk_q = max(1, min(1024, 262144 // max(1, t_idx_arr.size)))
+        for s_q in range(0, q_idx_arr.size, chunk_q):
+            sub_q = q_idx_arr[s_q:s_q + chunk_q]
+            qx = query_xz[sub_q, 0][:, None]
+            qz = query_xz[sub_q, 1][:, None]
+            dx = qx - tx0[None, :]
+            dz = qz - tz0[None, :]
+            w1 = (dx * e2z[None, :] - dz * e2x[None, :]) * idv[None, :]
+            w2 = (e1x[None, :] * dz - e1z[None, :] * dx) * idv[None, :]
+            w0 = 1.0 - w1 - w2
+            inside = (w0 >= -bary_tol) & (w1 >= -bary_tol) & (w2 >= -bary_tol)
+            if not np.any(inside):
+                continue
+            row_has = np.any(inside, axis=1)
+            hit_rows = np.flatnonzero(row_has)
+            ins_sub = inside[hit_rows]
+            w1_sub = w1[hit_rows]
+            w2_sub = w2[hit_rows]
+            y_mat = ty0[None, :] + w1_sub * tdy1[None, :] + w2_sub * tdy2[None, :]
+            if not np.all(np.isfinite(y_mat[ins_sub])):
+                raise BridgeError("Non-finite vertical ray intersection with surface")
+            if mode == "max":
+                y_masked = np.where(ins_sub, y_mat, -np.inf)
+                best_y = np.max(y_masked, axis=1)
+                target_idx = sub_q[hit_rows]
+                y_out[target_idx] = np.maximum(y_out[target_idx], best_y)
+                hit_mask[target_idx] = True
+            else:
+                y_masked = np.where(ins_sub, y_mat, np.inf)
+                best_y = np.min(y_masked, axis=1)
+                target_idx = sub_q[hit_rows]
+                y_out[target_idx] = np.minimum(y_out[target_idx], best_y)
+                hit_mask[target_idx] = True
+
+    # Small triangle count: direct vectorized batching is fastest.
+    if n_tri <= 64 or n_q <= 16:
+        _eval_batch(np.arange(n_q, dtype=np.int64), np.arange(n_tri, dtype=np.int64))
+        return y_out, hit_mask
+
+    # 2D uniform spatial grid in (x, z) over the query bounding box.
+    grid_n = 32
+    span_x = float(q_max[0] - q_min[0])
+    span_z = float(q_max[1] - q_min[1])
+    inv_dx = float(grid_n) / max(span_x, 1e-9)
+    inv_dz = float(grid_n) / max(span_z, 1e-9)
+
+    q_ix = np.clip(((query_xz[:, 0] - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
+    q_iz = np.clip(((query_xz[:, 1] - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
+    q_cell = q_ix * grid_n + q_iz
+
+    order_q = np.argsort(q_cell, kind="mergesort")
+    sorted_cells = q_cell[order_q]
+    unique_cells, start_idx = np.unique(sorted_cells, return_index=True)
+    end_idx = np.append(start_idx[1:], n_q)
+
+    t_ix0 = np.clip(((tri_x_min - eps_bb - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
+    t_ix1 = np.clip(((tri_x_max + eps_bb - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
+    t_iz0 = np.clip(((tri_z_min - eps_bb - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
+    t_iz1 = np.clip(((tri_z_max + eps_bb - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
+
+    for c_idx, cell_id in enumerate(unique_cells.tolist()):
+        cx = cell_id // grid_n
+        cz = cell_id % grid_n
+        t_mask = (t_ix0 <= cx) & (cx <= t_ix1) & (t_iz0 <= cz) & (cz <= t_iz1)
+        if not np.any(t_mask):
             continue
-        dx = qx - t0[cand, 0]
-        dz = qz - t0[cand, 2]
-        inv_d = inv_det[cand]
-        w1 = (dx * e02_z[cand] - dz * e02_x[cand]) * inv_d
-        w2 = (e01_x[cand] * dz - e01_z[cand] * dx) * inv_d
-        w0 = 1.0 - w1 - w2
-        inside = (w0 >= -bary_tol) & (w1 >= -bary_tol) & (w2 >= -bary_tol)
-        if not np.any(inside):
-            continue
-        y_hits = y0[cand][inside] + w1[inside] * dy1[cand][inside] + w2[inside] * dy2[cand][inside]
-        if not np.all(np.isfinite(y_hits)):
-            raise BridgeError("Non-finite vertical ray intersection with surface")
-        hit_mask[idx_q] = True
-        y_out[idx_q] = float(np.max(y_hits)) if mode == "max" else float(np.min(y_hits))
+        q_in_cell = order_q[int(start_idx[c_idx]):int(end_idx[c_idx])]
+        _eval_batch(q_in_cell, np.flatnonzero(t_mask))
 
     return y_out, hit_mask
 
@@ -1293,8 +1425,18 @@ class BridgeConnectorBiomechanics:
             and math.isclose(min_w, bn_w, rel_tol=1e-12, abs_tol=1e-12)
         ):
             raise BridgeError("Single-station minima must match bottleneck station")
-        # Physical beam inequality: h/2 <= max(|y - y_c|) <= h => I/h <= Z <= 2*I/h.
-        if bn_z < (bn_i / bn_h) * (1.0 - 1e-9) - 1e-12 or bn_z > (2.0 * bn_i / bn_h) * (1.0 + 1e-9) + 1e-12:
+        # Overflow-safe exact rational physical bounds:
+        # 1) Cross-section area <= bounding box h * w
+        # 2) h/2 <= max(|y - y_c|) <= h  <=>  I <= Z * h <= 2 * I
+        f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
+        f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
+        if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+            raise BridgeError("Bottleneck cross-section area exceeds height * width bounding box")
+        f_zh = f_bn_z * f_bn_h
+        if (
+            f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
+            or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+        ):
             raise BridgeError("Bottleneck section modulus violates physical bounds relative to I_occ and height")
 
         for bname in (
@@ -1311,6 +1453,15 @@ class BridgeConnectorBiomechanics:
         req_a = object.__getattribute__(self, "required_connector_area_mm2")
         req_z = object.__getattribute__(self, "required_section_modulus_mm3")
         req_h = object.__getattribute__(self, "required_occluso_gingival_height_mm")
+        # Exact identity: min_k min(A_k/A_req, Z_k/Z_req, h_k/h_req) == min(min_A/A_req, min_Z/Z_req, min_h/h_req).
+        # Prevents forged structs with failing global minima and a passing bottleneck station.
+        f_g_ratio = min(Fraction(min_area) / Fraction(req_a), Fraction(min_z) / Fraction(req_z), Fraction(min_h) / Fraction(req_h))
+        f_bn_ratio = min(f_bn_a / Fraction(req_a), f_bn_z / Fraction(req_z), f_bn_h / Fraction(req_h))
+        if f_bn_ratio > f_g_ratio * Fraction(1_000_000_000_010, 1_000_000_000_000) + Fraction(1, 10**12):
+            raise BridgeError("Bottleneck normalized safety ratio inconsistent with global minima")
+        if f_g_ratio < 1 and f_bn_ratio >= 1:
+            raise BridgeError("Failing global minima cannot have a passing bottleneck station")
+
         exp_a_ok = min_area >= req_a
         exp_z_ok = min_z >= req_z
         exp_h_ok = min_h >= req_h
@@ -1332,6 +1483,9 @@ class BridgeConnectorBiomechanics:
         p_limit = object.__getattribute__(self, "max_pontic_compression_mm")
         p_rl = object.__getattribute__(self, "pontic_ridge_lap_overhang")
         p_status = object.__getattribute__(self, "pontic_status")
+
+        if p_rl and conc <= _V291_CONCAVITY_EPS_MM:
+            raise BridgeError("pontic_ridge_lap_overhang cannot be True when pontic_basal_concavity_mm is zero")
 
         exp_violations: List[str] = []
         if not exp_a_ok:
@@ -1446,13 +1600,13 @@ def evaluate_bridge_connector_and_pontic_qc(
         if not np.all(np.isfinite(span_vec)):
             raise BridgeError("Span vector overflow")
         span_len = float(np.linalg.norm(span_vec))
-        if not math.isfinite(span_len) or span_len <= 1e-6:
-            raise BridgeError("span_start_lps and span_end_lps must be distinct finite points")
+        if not math.isfinite(span_len) or span_len <= 1e-6 or span_len > _V291_MAX_GEOM_MAG_MM:
+            raise BridgeError("span_start_lps and span_end_lps must be distinct bounded finite points")
         e_x = span_vec / span_len
 
         occ_norm = float(np.linalg.norm(occ_raw))
-        if not math.isfinite(occ_norm) or occ_norm <= 1e-9:
-            raise BridgeError("occlusal_axis_lps must be a non-zero finite vector")
+        if not math.isfinite(occ_norm) or occ_norm <= 1e-9 or occ_norm > _V291_MAX_GEOM_MAG_MM:
+            raise BridgeError("occlusal_axis_lps must be a non-zero bounded finite vector")
         occ_unit = occ_raw / occ_norm
 
         proj_occ = occ_unit - float(np.dot(occ_unit, e_x)) * e_x
@@ -1479,7 +1633,7 @@ def evaluate_bridge_connector_and_pontic_qc(
     with np.errstate(over="ignore", invalid="ignore"):
         rel_b = bv - span_start[None, :]
         local_b = rel_b @ basis
-    if not np.all(np.isfinite(local_b)):
+    if not np.all(np.isfinite(local_b)) or float(np.max(np.abs(local_b))) > _V291_MAX_GEOM_MAG_MM:
         raise BridgeError("Bridge coordinates overflow local rigid frame")
 
     stations = np.linspace(0.0, span_len, n_st + 2, dtype=np.float64)[1:-1]
@@ -1491,13 +1645,24 @@ def evaluate_bridge_connector_and_pontic_qc(
     min_h = min(s["height_mm"] for s in slices)
     min_w = min(s["width_mm"] for s in slices)
 
-    # Identify bottleneck station by smallest normalized safety margin (tie-break: area, Z, index).
-    def _bn_key(idx_s: int) -> Tuple[float, float, float, int]:
-        s = slices[idx_s]
-        ratio = min(s["area_mm2"] / req_area, s["section_modulus_mm3"] / req_modulus, s["height_mm"] / req_height)
-        return (ratio, s["area_mm2"], s["section_modulus_mm3"], idx_s)
-
-    bn_idx = min(range(n_st), key=_bn_key)
+    # Identify bottleneck station with 1e-12 relative tie-break so uniform prisms remain
+    # deterministic under SE(3) 1000 mm floating-point noise (never jumping stations).
+    ratios = [
+        min(s["area_mm2"] / req_area, s["section_modulus_mm3"] / req_modulus, s["height_mm"] / req_height)
+        for s in slices
+    ]
+    min_ratio = min(ratios)
+    tied_ratio = [i for i, r in enumerate(ratios) if r <= min_ratio * (1.0 + 1e-12) + 1e-15]
+    # Never let a passing station tie a failing one.
+    if min_ratio < 1.0:
+        failing_tied = [i for i in tied_ratio if ratios[i] < 1.0]
+        if failing_tied:
+            tied_ratio = failing_tied
+    min_a_tied = min(slices[i]["area_mm2"] for i in tied_ratio)
+    tied_area = [i for i in tied_ratio if slices[i]["area_mm2"] <= min_a_tied * (1.0 + 1e-12) + 1e-15]
+    min_z_tied = min(slices[i]["section_modulus_mm3"] for i in tied_area)
+    tied_z = [i for i in tied_area if slices[i]["section_modulus_mm3"] <= min_z_tied * (1.0 + 1e-12) + 1e-15]
+    bn_idx = tied_z[0]
     bn = slices[bn_idx]
     bn_frac = float(bn_idx + 1) / float(n_st + 1)
     bn_local = np.array([bn["station_x"], bn["centroid_y"], bn["centroid_z"]], dtype=np.float64)
@@ -1506,19 +1671,16 @@ def evaluate_bridge_connector_and_pontic_qc(
         raise BridgeError("Non-finite bottleneck centroid in LPS frame")
     bn_centroid_lps = (float(bn_lps_arr[0]), float(bn_lps_arr[1]), float(bn_lps_arr[2]))
 
-    # Basal concavity along bucco-lingual axis across stations.
-    station_basal: List[Tuple[float, np.ndarray, np.ndarray]] = []
+    # Exact lower-convex-hull chord concavity along bucco-lingual axis across stations
+    # (detects both horizontal AND tilted concave ridge-lap saddles on sloped ridges).
+    station_basal: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     max_concavity = 0.0
     for s in slices:
         u_samp, v_low = _v291_basal_profile_samples(s)
-        station_basal.append((s["station_x"], u_samp, v_low))
-        if len(u_samp) >= 3:
-            for j in range(1, len(u_samp) - 1):
-                left_min = float(np.min(v_low[:j]))
-                right_min = float(np.min(v_low[j + 1:]))
-                conc_j = float(v_low[j]) - max(left_min, right_min)
-                if math.isfinite(conc_j) and conc_j > max_concavity:
-                    max_concavity = conc_j
+        st_conc, chord_v, perp_conc = _v291_basal_lower_hull_concavity(u_samp, v_low)
+        station_basal.append((s["station_x"], u_samp, v_low, chord_v, perp_conc))
+        if math.isfinite(st_conc) and st_conc > max_concavity:
+            max_concavity = st_conc
 
     pontic_checked = n_gingiva_present == 3
     pontic_min_clearance: Optional[float] = None
@@ -1532,20 +1694,20 @@ def evaluate_bridge_connector_and_pontic_qc(
         )
         with np.errstate(over="ignore", invalid="ignore"):
             local_g = (gv - span_start[None, :]) @ basis
-        if not np.all(np.isfinite(local_g)):
+        if not np.all(np.isfinite(local_g)) or float(np.max(np.abs(local_g))) > _V291_MAX_GEOM_MAG_MM:
             raise BridgeError("Gingiva coordinates overflow local rigid frame")
 
-        # Direction 1: bridge basal samples -> gingiva top surface along e_y
+        # Direction 1a: station basal samples -> gingiva top surface along e_y
         q1_list: List[np.ndarray] = []
         v1_list: List[np.ndarray] = []
-        station_offsets: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+        station_offsets: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         cursor = 0
-        for x_s, u_samp, v_low in station_basal:
+        for x_s, u_samp, v_low, chord_v, perp_conc in station_basal:
             k = len(u_samp)
             q_xz = np.column_stack((np.full(k, x_s, dtype=np.float64), u_samp))
             q1_list.append(q_xz)
             v1_list.append(v_low)
-            station_offsets.append((cursor, cursor + k, u_samp, v_low))
+            station_offsets.append((cursor, cursor + k, u_samp, v_low, chord_v, perp_conc))
             cursor += k
 
         q1_all = np.vstack(q1_list)
@@ -1559,9 +1721,35 @@ def evaluate_bridge_connector_and_pontic_qc(
                 raise BridgeError("Non-finite pontic basal clearance")
             clearances.append(float(np.min(clr1)))
 
-        # Check geometric ridge-lap overhang: concave basal arch whose buccal AND lingual skirts
-        # both drop gingival to the underlying gingival surface at the arch recess.
-        for start_i, end_i, u_samp, v_low in station_offsets:
+        # Direction 1b (P1-3): ALL bridge vertices & downward-facing face centroids strictly inside
+        # (eps_x, span_len - eps_x) -> gingiva top surface along -e_y (catches protrusions between
+        # stations while keeping exact end-cap vertices invariant under SE(3) 1000 mm FP rounding).
+        eps_x = 1e-6 * span_len
+        b_v_in_span = (local_b[:, 0] > eps_x) & (local_b[:, 0] < span_len - eps_x)
+        b_fn = np.cross(local_b[bf[:, 1]] - local_b[bf[:, 0]], local_b[bf[:, 2]] - local_b[bf[:, 0]])
+        b_down_faces = b_fn[:, 1] < -1e-12
+        b_cand_parts: List[np.ndarray] = []
+        if np.any(b_v_in_span):
+            b_cand_parts.append(local_b[b_v_in_span])
+        if np.any(b_down_faces):
+            df_idx = np.flatnonzero(b_down_faces)
+            b_down_c = (local_b[bf[df_idx, 0]] + local_b[bf[df_idx, 1]] + local_b[bf[df_idx, 2]]) / 3.0
+            c_in_span = (b_down_c[:, 0] > eps_x) & (b_down_c[:, 0] < span_len - eps_x)
+            if np.any(c_in_span):
+                b_cand_parts.append(b_down_c[c_in_span])
+        if b_cand_parts:
+            b_pts_span = np.vstack(b_cand_parts)
+            g_top_bv, g_hit_bv = _v291_vertical_ray_mesh_y(b_pts_span[:, [0, 2]], local_g, gf, mode="max")
+            if np.any(g_hit_bv):
+                clr1b = b_pts_span[g_hit_bv, 1] - g_top_bv[g_hit_bv]
+                if not np.all(np.isfinite(clr1b)):
+                    raise BridgeError("Non-finite bridge-vertex to gingiva clearance")
+                clearances.append(float(np.min(clr1b)))
+
+        # Check geometric ridge-lap overhang (P2-3): concave basal arch (horizontal OR tilted)
+        # whose supporting buccal-lingual rim chord drops below the underlying gingival surface
+        # (i.e., gingival ridge rises into the concave saddle recess above the rim chord).
+        for start_i, end_i, u_samp, _v_low, chord_v, perp_conc in station_offsets:
             if len(u_samp) < 3:
                 continue
             sub_y = g_top_y[start_i:end_i]
@@ -1569,33 +1757,26 @@ def evaluate_bridge_connector_and_pontic_qc(
             for j in range(1, len(u_samp) - 1):
                 if not bool(sub_hit[j]):
                     continue
-                left_min = float(np.min(v_low[:j]))
-                right_min = float(np.min(v_low[j + 1:]))
-                skirt_high = max(left_min, right_min)
-                conc_j = float(v_low[j]) - skirt_high
-                if conc_j > _V291_CONCAVITY_EPS_MM and skirt_high < float(sub_y[j]) - _V291_CONCAVITY_EPS_MM:
+                if float(perp_conc[j]) > _V291_CONCAVITY_EPS_MM and float(chord_v[j]) < float(sub_y[j]) - _V291_CONCAVITY_EPS_MM:
                     ridge_lap_overhang = True
                     break
             if ridge_lap_overhang:
                 break
 
-        # Direction 2: gingiva vertices & centroids inside bridge (x, z) footprint -> bridge basal surface
+        # Direction 2 (P1-3): ALL gingiva vertices & centroids inside bridge (x, z) footprint ->
+        # bridge basal surface (NO global-y truncation / argpartition blindness!).
         b_z_min = float(np.min(local_b[:, 2]))
         b_z_max = float(np.max(local_b[:, 2]))
         g_centroids = (local_g[gf[:, 0]] + local_g[gf[:, 1]] + local_g[gf[:, 2]]) / 3.0
         g_pts = np.vstack((local_g, g_centroids))
         in_fp = (
-            (g_pts[:, 0] > 0.0)
-            & (g_pts[:, 0] < span_len)
+            (g_pts[:, 0] > eps_x)
+            & (g_pts[:, 0] < span_len - eps_x)
             & (g_pts[:, 2] >= b_z_min - 1e-9)
             & (g_pts[:, 2] <= b_z_max + 1e-9)
         )
         if np.any(in_fp):
             cand_g = g_pts[in_fp]
-            if cand_g.shape[0] > 4096:
-                # Keep highest-y (most occlusal / worst impingement) vertices deterministically.
-                top_idx = np.argpartition(cand_g[:, 1], -4096)[-4096:]
-                cand_g = cand_g[top_idx]
             b_bot_y, b_hit = _v291_vertical_ray_mesh_y(cand_g[:, [0, 2]], local_b, bf, mode="min")
             if np.any(b_hit):
                 clr2 = b_bot_y[b_hit] - cand_g[b_hit, 1]

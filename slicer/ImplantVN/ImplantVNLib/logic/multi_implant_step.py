@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, fields as _dc_fields, replace
+from fractions import Fraction
 import json
 import math
 import re
@@ -516,7 +517,14 @@ _SUM_PHI_PHONE_DOMESTIC_RES = (
 _SUM_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _SUM_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _SUM_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob"
+    r"|bn|mrn|cccd|cmnd|s[dđ]t"
+    r")\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character classes prevent false positives in static portability path scanners.
@@ -710,8 +718,23 @@ def _sum_verify_and_serialize_bridge(item: Any, idx: int) -> Dict[str, Any]:
         and math.isclose(min_w, bn_w, rel_tol=1e-12, abs_tol=1e-12)
     ):
         raise ValueError(f"bridge_qc[{idx}] single-station minima inconsistent with bottleneck station")
-    if bn_z < (bn_i / bn_h) * (1.0 - 1e-9) - 1e-12 or bn_z > (2.0 * bn_i / bn_h) * (1.0 + 1e-9) + 1e-12:
+    f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
+    f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
+    if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+        raise ValueError(f"bridge_qc[{idx}] bottleneck area exceeds height * width bounding box")
+    f_zh = f_bn_z * f_bn_h
+    if (
+        f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
+        or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+    ):
         raise ValueError(f"bridge_qc[{idx}] section modulus violates physical I_occ/height bounds")
+
+    f_g_ratio = min(Fraction(min_area) / Fraction(req_area), Fraction(min_z) / Fraction(req_z), Fraction(min_h) / Fraction(req_h))
+    f_bn_ratio = min(f_bn_a / Fraction(req_area), f_bn_z / Fraction(req_z), f_bn_h / Fraction(req_h))
+    if f_bn_ratio > f_g_ratio * Fraction(1_000_000_000_010, 1_000_000_000_000) + Fraction(1, 10**12):
+        raise ValueError(f"bridge_qc[{idx}] bottleneck ratio inconsistent with global minima")
+    if f_g_ratio < 1 and f_bn_ratio >= 1:
+        raise ValueError(f"bridge_qc[{idx}] failing global minima inconsistent with passing bottleneck")
 
     # Independently cross-verify all pass/fail flags, statuses, and violations.
     exp_a_ok = bool(min_area >= req_area)
@@ -733,6 +756,8 @@ def _sum_verify_and_serialize_bridge(item: Any, idx: int) -> Dict[str, Any]:
     p_rl = get(item, "pontic_ridge_lap_overhang")
     if type(p_checked) is not bool or type(p_rl) is not bool:
         raise ValueError(f"bridge_qc[{idx}] pontic boolean flags invalid")
+    if p_rl and concavity <= 1e-6:
+        raise ValueError(f"bridge_qc[{idx}] ridge_lap_overhang inconsistent with zero basal concavity")
 
     exp_violations: List[str] = []
     if not exp_a_ok:
@@ -844,22 +869,34 @@ def _sum_verify_and_serialize_tibase(item: Any, idx: int) -> Dict[str, Any]:
     min_rad_wall = _sum_require_finite_float(get(item, "min_radial_wall_mm_measured"), "min_radial_wall_mm_measured")
     min_occ_cap = _sum_require_finite_float(get(item, "min_occlusal_cap_mm_measured"), "min_occlusal_cap_mm_measured")
     seat_gap = _sum_require_finite_float(get(item, "axial_seating_gap_mm"), "axial_seating_gap_mm", allow_zero=True, allow_negative=False)
+    rad_interf = _sum_require_finite_float(get(item, "socket_radial_interference_mm"), "socket_radial_interference_mm", allow_zero=True, allow_negative=False)
     req_rad = _sum_require_finite_float(get(item, "required_radial_wall_mm"), "required_radial_wall_mm", allow_zero=True, allow_negative=False)
     req_occ = _sum_require_finite_float(get(item, "required_occlusal_cap_mm"), "required_occlusal_cap_mm", allow_zero=True, allow_negative=False)
 
-    if not math.isclose(min_rad_wall, min_r - ch_rad, rel_tol=1e-12, abs_tol=1e-12):
+    exact_diff_f = Fraction(min_r) - Fraction(ch_rad)
+    exact_diff = float(exact_diff_f)
+    if not math.isfinite(exact_diff) or not math.isclose(min_rad_wall, exact_diff, rel_tol=1e-12, abs_tol=1e-12):
         raise ValueError(f"tibase_qc[{idx}] radial wall arithmetic tampered")
+    if (exact_diff_f < 0) != (min_rad_wall < 0.0):
+        raise ValueError(f"tibase_qc[{idx}] radial wall sign tampered")
+    if (exact_diff >= req_rad) != (min_rad_wall >= req_rad):
+        raise ValueError(f"tibase_qc[{idx}] radial wall threshold verdict tampered")
 
     occ_cov = get(item, "occlusal_disk_covered")
     if type(occ_cov) is not bool:
         raise ValueError(f"tibase_qc[{idx}].occlusal_disk_covered invalid")
 
-    exp_seated = bool(seat_gap <= 1e-6)
+    exp_seat_gap = bool(seat_gap > 1e-6)
+    exp_rad_interf = bool(rad_interf > 1e-6)
+    exp_seated = bool((not exp_seat_gap) and (not exp_rad_interf))
     exp_rad_perf = bool(min_rad_wall < 0.0)
     exp_occ_perf = bool((min_occ_cap < 0.0) or (not occ_cov))
     exp_perf = bool(exp_rad_perf or exp_occ_perf)
     exp_rad_ok = bool((not exp_rad_perf) and (min_rad_wall >= req_rad))
     exp_occ_ok = bool((not exp_occ_perf) and (min_occ_cap >= req_occ))
+
+    if seat_gap > ch_h and not exp_perf:
+        raise ValueError(f"tibase_qc[{idx}] seating gap exceeds chimney height without perforation")
 
     if (
         get(item, "axial_seated") is not exp_seated
@@ -870,8 +907,10 @@ def _sum_verify_and_serialize_tibase(item: Any, idx: int) -> Dict[str, Any]:
         raise ValueError(f"tibase_qc[{idx}] boolean flags tampered")
 
     exp_violations: List[str] = []
-    if not exp_seated:
+    if exp_seat_gap:
         exp_violations.append("axial_seating_gap")
+    if exp_rad_interf:
+        exp_violations.append("socket_radial_interference")
     if exp_rad_perf:
         exp_violations.append("chimney_radial_perforation")
     elif not exp_rad_ok:
@@ -912,6 +951,7 @@ def _sum_verify_and_serialize_tibase(item: Any, idx: int) -> Dict[str, Any]:
         "min_radial_wall_mm_measured": min_rad_wall,
         "min_occlusal_cap_mm_measured": min_occ_cap,
         "axial_seating_gap_mm": seat_gap,
+        "socket_radial_interference_mm": rad_interf,
         "required_radial_wall_mm": req_rad,
         "required_occlusal_cap_mm": req_occ,
         "axial_seated": exp_seated,
