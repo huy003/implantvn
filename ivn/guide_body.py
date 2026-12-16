@@ -35,6 +35,7 @@ Python 3.9, numpy, scipy; không GPU.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 import time
 from dataclasses import dataclass, field
@@ -267,10 +268,21 @@ class HuggingContext:
     checked_by_builder: bool = False
 
 
+def _mesh_sha256(vertices: np.ndarray, faces: np.ndarray) -> str:
+    """Cryptographic digest binding exact float64 vertices and int64 faces."""
+    v_c = np.ascontiguousarray(vertices, dtype=np.float64)
+    f_c = np.ascontiguousarray(faces, dtype=np.int64)
+    h = hashlib.sha256()
+    h.update(f"V:{v_c.shape[0]}x{v_c.shape[1]};F:{f_c.shape[0]}x{f_c.shape[1]};".encode("ascii"))
+    h.update(v_c.tobytes())
+    h.update(f_c.tobytes())
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class GuideBodyResult:
-    vertices: np.ndarray            # (V,3) LPS mm, pháp tuyến hướng ra ngoài
-    faces: np.ndarray               # (F,3) int64
+    vertices: np.ndarray            # (V,3) LPS mm, pháp tuyến hướng ra ngoài (read-only copy)
+    faces: np.ndarray               # (F,3) int64 (read-only copy)
     label: str
     params: Dict[str, Any]
     grid_shape: Tuple[int, int, int]
@@ -278,6 +290,14 @@ class GuideBodyResult:
     n_faces_iso: int
     checks: Dict[str, Any]
     timings_s: Dict[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        v_own = np.array(self.vertices, dtype=np.float64, copy=True, order="C")
+        f_own = np.array(self.faces, dtype=np.int64, copy=True, order="C")
+        v_own.setflags(write=False)
+        f_own.setflags(write=False)
+        object.__setattr__(self, "vertices", v_own)
+        object.__setattr__(self, "faces", f_own)
 
 
 LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE"
@@ -1298,6 +1318,11 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             seat_r.append(None)
             continue
         rc, rs = 0.5 * st.channel_diameter_mm, 0.5 * st.seat_diameter_mm
+        if st.channel_diameter_mm < sp.sleeve.inner_diameter_mm - 1e-12:
+            raise GuideBodyError(
+                f"hốc {i}: đường kính kênh seat {st.channel_diameter_mm:.4g} mm < "
+                f"đường kính trong sleeve {sp.sleeve.inner_diameter_mm:.4g} mm (hẹp hơn lỗ sleeve/mũi khoan)"
+            )
         if rs - rc < _MIN_RES_SHELL * s:
             raise GuideBodyError(f"hốc {i}: bậc (r_seat - r_kênh = {rs - rc:.4g}) < {_MIN_RES_SHELL}*spacing_mm: lưới quá thô")
         if rs >= 0.5 * sp.sleeve.outer_diameter_mm:
@@ -1305,6 +1330,22 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
                                  " (hốc xóa hết thành ống)")
         if st.shoulder_from_bottom_mm > sp.sleeve.total_height_mm:
             raise GuideBodyError(f"hốc {i}: vai {st.shoulder_from_bottom_mm} mm nằm ngoài sleeve (0..{sp.sleeve.total_height_mm})")
+        if st.opening_side == "coronal":
+            socket_depth = sp.sleeve.total_height_mm - st.shoulder_from_bottom_mm
+            channel_depth = st.shoulder_from_bottom_mm
+        else:
+            socket_depth = st.shoulder_from_bottom_mm
+            channel_depth = sp.sleeve.total_height_mm - st.shoulder_from_bottom_mm
+        if not math.isfinite(socket_depth) or socket_depth <= 0.0 or socket_depth < _MIN_RES_SHELL * s:
+            raise GuideBodyError(
+                f"hốc {i}: chiều sâu khả dụng của hốc {socket_depth:.4g} mm < {_MIN_RES_SHELL}*spacing_mm "
+                f"(hốc rỗng chiều sâu 0 hoặc lưới quá thô để phân giải hốc bậc thang)"
+            )
+        if not math.isfinite(channel_depth) or channel_depth <= 0.0 or channel_depth < _MIN_RES_SHELL * s:
+            raise GuideBodyError(
+                f"hốc {i}: chiều sâu đoạn kênh dưới vai {channel_depth:.4g} mm < {_MIN_RES_SHELL}*spacing_mm "
+                f"(không đủ chiều cao tạo vai bậc thang)"
+            )
         bore_r.append(rc)
         seat_r.append(rs)
     for i, r in enumerate(bore_r):
@@ -1403,6 +1444,13 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
 
     Fld = Dsh - np.float32(off + T)
     constrain_shell(Fld)
+    # Finding #5: reject an empty clipped intaglio shell BEFORE unioning sleeve housings,
+    # and preserve the shell support mask through every subsequent cut and opening.
+    shell_support_mask = Fld < 0
+    if not np.any(shell_support_mask):
+        raise GuideBodyError(
+            "vỏ máng rỗng trước khi ghép ống: footprint/w-range không giao với vùng giải phẫu [offset, offset+thickness]"
+        )
     thin_info: Optional[Dict[str, Any]] = None
     if opening_radius_mm is not None:
         if not final_opening:
@@ -1411,6 +1459,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             carve_bores_and_seats(Fld, with_seats=True)
         Fld, thin_info = morphological_opening_field(Fld, s, float(opening_radius_mm))
         thin_info["housing_inflate_mm"] = housing_inflate
+        if not np.any(Fld < 0):
+            raise GuideBodyError("vỏ máng rỗng sau khi mở hình thái trước khi ghép ống")
     tm["shell"] = time.perf_counter() - t0
 
     # --- ống: trường, kiểm va chạm trên hộp con
@@ -1475,9 +1525,49 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tm["tubes_bores"] = time.perf_counter() - t0
     # --- cửa sổ: hộp có hướng trừ ở trường (BSR bước 2), chỉ tính trên hộp con bao cửa sổ + 3 ô (ngoài đó -sd < -3s
     # nên max(F, -sd) không đổi dấu tại bất kỳ cạnh lưới nào cắt mức 0)
+    def _local_patch_euler(sub_fld: np.ndarray, *, ignore_closed_micro: bool = False) -> int:
+        from ivn.mesh_offset import _TIE_EPS, _extract_isosurface
+
+        phi = sub_fld.astype(np.float32) + np.float32(_ISO_SHIFT * s)
+        tie = phi == 0
+        if np.any(tie):
+            phi[tie] = np.float32(_TIE_EPS * s)
+        pv, pf = _extract_isosurface(phi, s, np.zeros(3, dtype=np.float64))
+        if pf.shape[0] == 0:
+            return 0
+        nv = int(pv.shape[0])
+        ed = np.concatenate([pf[:, [0, 1]], pf[:, [1, 2]], pf[:, [2, 0]]], axis=0)
+        elo = np.minimum(ed[:, 0], ed[:, 1]).astype(np.int64)
+        ehi = np.maximum(ed[:, 0], ed[:, 1]).astype(np.int64)
+        ekey = elo * max(1, nv) + ehi
+        u_ekey, e_cnt = np.unique(ekey, return_counts=True)
+        if not ignore_closed_micro:
+            return int(int(np.unique(pf).shape[0]) - int(u_ekey.shape[0]) + int(pf.shape[0]))
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        g = coo_matrix((np.ones(ed.shape[0], dtype=np.int8), (ed[:, 0], ed[:, 1])), shape=(nv, nv))
+        ncomp, lab = connected_components(g, directed=False)
+        v_cnt = np.bincount(lab[np.unique(pf)], minlength=ncomp)
+        f_cnt = np.bincount(lab[pf[:, 0]], minlength=ncomp)
+        u_e0 = u_ekey // max(1, nv)
+        e_comp = np.bincount(lab[u_e0], minlength=ncomp)
+        bnd_e0 = u_e0[e_cnt == 1]
+        bnd_comp = np.bincount(lab[bnd_e0], minlength=ncomp) if bnd_e0.size else np.zeros(ncomp, dtype=np.int64)
+        chi_comp = v_cnt - e_comp + f_cnt
+        keep = (f_cnt > 0) & ~((bnd_comp == 0) & (chi_comp == 2) & (f_cnt < 32))
+        return int(chi_comp[keep].sum())
+
     t0 = time.perf_counter()
     win_checks: List[Dict[str, Any]] = []
     window_cuts = []
+    window_hits_housing: List[bool] = []
+    win_expected_delta_genus: List[int] = []
+    pre_win_patches: List[np.ndarray] = []
+    if win_list:
+        pre_housings_mask = np.zeros(shape, dtype=bool)
+        for sl_t, ft_t, _ in tubes:
+            pre_housings_mask[sl_t] |= ft_t < 0
     for k, wsp in enumerate(win_list):
         cf = (wsp.corners_lps() - org) @ R.T
         i0 = np.maximum(np.floor((cf.min(axis=0) - 3.0 * s - lo) / s).astype(int), 0)
@@ -1490,13 +1580,49 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         sl = tuple(slice(int(a), int(b)) for a, b in zip(i0, i1))
         cut = (-sd).astype(np.float32)
         window_cuts.append((sl, cut))
+        window_hits_housing.append(bool(np.any(pre_housings_mask[sl] & (cut > 0))))
+        pre_win_patches.append(Fld[sl].copy())
+    if win_list:
+        del pre_housings_mask
+    ignore_micro_patch = opening_radius_mm is not None
+    for k, (wsp, (sl, cut), hits_h, base_patch) in enumerate(
+        zip(win_list, window_cuts, window_hits_housing, pre_win_patches)
+    ):
         sub = Fld[sl]
         before = int(np.count_nonzero(sub < 0))
+        if int(np.count_nonzero(np.maximum(base_patch, cut) < 0)) == int(np.count_nonzero(base_patch < 0)):
+            raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
+        chi_base = _local_patch_euler(base_patch, ignore_closed_micro=ignore_micro_patch)
+        chi_ind = _local_patch_euler(np.maximum(base_patch, cut), ignore_closed_micro=ignore_micro_patch)
+        d_chi_ind = chi_ind - chi_base
+        chi_prev = _local_patch_euler(sub, ignore_closed_micro=ignore_micro_patch)
         np.maximum(sub, cut, out=sub)
         if before == int(np.count_nonzero(sub < 0)):
             raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
-        win_checks.append({"size_mm": list(wsp.size_mm), "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
-                           "nodes_removed": before - int(np.count_nonzero(sub < 0))})
+        chi_seq = _local_patch_euler(sub, ignore_closed_micro=ignore_micro_patch)
+        d_chi_seq = chi_seq - chi_prev
+        if not hits_h:
+            if d_chi_ind != -2 or d_chi_seq != -2:
+                raise GuideBodyError(
+                    f"cửa sổ {k} không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
+                    f"(delta_euler={d_chi_ind}/{d_chi_seq}, kỳ vọng -2)"
+                )
+        else:
+            if d_chi_ind > -2 or d_chi_seq > -2 or (d_chi_seq % 2) != 0:
+                raise GuideBodyError(
+                    f"cửa sổ {k} chạm ống nhưng không tạo đủ lỗ xuyên kín "
+                    f"(delta_euler={d_chi_ind}/{d_chi_seq})"
+                )
+        d_gen = (-d_chi_seq) // 2
+        win_expected_delta_genus.append(int(d_gen))
+        win_checks.append({
+            "size_mm": list(wsp.size_mm),
+            "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
+            "nodes_removed": before - int(np.count_nonzero(sub < 0)),
+            "hits_housing": hits_h,
+            "delta_genus": int(d_gen),
+        })
+    del pre_win_patches
     tm["windows"] = time.perf_counter() - t0
 
     if opening_radius_mm is not None:
@@ -1523,6 +1649,35 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError("vật liệu chạm biên lưới (bất thường): từ chối")
     if not np.any(Fld < 0):
         raise GuideBodyError("thân rỗng: footprint/w-range không giao với vùng cách mesh [offset, offset+thickness]")
+
+    # Finding #5: verify surviving intaglio shell support outside housing-only regions AND
+    # positive-volume continuous 6-connected attachment from EVERY sleeve housing to that support.
+    final_solid_mask = (Fld + np.float32(_ISO_SHIFT * s)) < 0
+    all_housings_mask = np.zeros(shape, dtype=bool)
+    for sl, ft, _ in tubes:
+        all_housings_mask[sl] |= ft < 0
+    surviving_shell = final_solid_mask & shell_support_mask
+    surviving_shell_non_housing = surviving_shell & ~all_housings_mask
+    shell_support_voxels = int(np.count_nonzero(surviving_shell_non_housing))
+    if shell_support_voxels == 0:
+        raise GuideBodyError(
+            "không còn phần vỏ tựa giải phẫu trong dải [offset, offset+thickness] sau khi cắt/mở "
+            "(từ chối ống nổi đơn độc không có thân máng tựa răng/niêm mạc)"
+        )
+    from scipy.ndimage import label as _nd_label
+
+    solid_labels, _ = _nd_label(final_solid_mask)
+    shell_comp_ids = {int(c) for c in np.unique(solid_labels[surviving_shell_non_housing]) if c > 0}
+    for i, (sl, ft, _) in enumerate(tubes):
+        h_solid = final_solid_mask[sl] & (ft < 0)
+        if not np.any(h_solid):
+            raise GuideBodyError(f"ống {i}: không còn thể tích thân ống sau khi cắt/mở")
+        h_comp_ids = {int(c) for c in np.unique(solid_labels[sl][h_solid]) if c > 0}
+        if not (h_comp_ids & shell_comp_ids):
+            raise GuideBodyError(
+                f"ống {i} tách rời: không gắn liên tục có thể tích dương vào phần vỏ tựa giải phẫu sau mọi phép cắt"
+            )
+    del final_solid_mask, all_housings_mask, surviving_shell, surviving_shell_non_housing, solid_labels, shell_support_mask
 
     t0 = time.perf_counter()
     # Apply the same inward shift exactly once, including on the tets retry.
@@ -1702,7 +1857,46 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         win_checks[k]["min_signed_distance_mm"] = sdv
         if sdv < -tol:
             raise GuideBodyError(f"cửa sổ {k}: còn mặt máng sâu {-sdv:.4f} mm trong hộp (> cận {tol:.4f})")
-    # hốc seat: bán kính đo trong đoạn seat (cách vai > cận) >= r_seat - cận
+    # P2-2: direct build_guide_body(..., windows=[...]) enforces per-window perforation delta,
+    # unconditional float32 STL manifold/genus preservation, and 4-edge closed rim checks on
+    # every non-housing window so multi-window genus cancellation or housing-slot co-Windows
+    # can never smuggle exterior rim notches.
+    if win_list:
+        expected_final_genus = len(sleeves) + sum(win_expected_delta_genus)
+        if rep.genus != expected_final_genus:
+            raise GuideBodyError(
+                f"cửa sổ không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
+                f"(genus={rep.genus}, kỳ vọng {expected_final_genus})"
+            )
+        v_f32 = vw.astype(np.float32).astype(np.float64)
+        topo_f32 = mesh_topology_report(v_f32, fi)
+        if (
+            not topo_f32.is_closed_manifold
+            or topo_f32.n_components != 1
+            or topo_f32.n_zero_area_faces
+            or topo_f32.signed_volume is None
+            or topo_f32.signed_volume <= 0.0
+            or topo_f32.genus != expected_final_genus
+        ):
+            raise GuideBodyError(
+                f"lưới STL làm tròn mất lỗ xuyên cửa sổ hoặc hỏng đa tạp "
+                f"(genus={topo_f32.genus}, kỳ vọng {expected_final_genus})"
+            )
+        if any(not h for h in window_hits_housing):
+            from ivn.guide_window import GuideWindowError, _verify_window_opening
+
+            for k_w, (wsp_w, hits_h) in enumerate(zip(win_list, window_hits_housing)):
+                if hits_h:
+                    continue
+                try:
+                    _verify_window_opening(vw, fi, wsp_w, tol)
+                    _verify_window_opening(v_f32, fi, wsp_w, tol)
+                except GuideWindowError as exc:
+                    raise GuideBodyError(
+                        f"cửa sổ {k_w} không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài — {exc}"
+                    ) from exc
+    # hốc seat: đo LIÊN TỤC trên tam giác trong khoảng sâu đã xác minh (không chấp nhận +inf/NaN,
+    # bắt buộc có thành ngồi bao quanh trục và vai bậc thang đo được — Finding #6).
     seat_checks: List[Optional[Dict[str, Any]]] = []
     for i, sp in enumerate(sleeves):
         st = seat_list[i]
@@ -1711,15 +1905,64 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             continue
         a_u = np.asarray(sp.axis_lps, dtype=np.float64)
         p0 = np.asarray(sp.bottom_center_lps, dtype=np.float64)
-        t_cor = -((all_pts - p0) @ a_u)
-        into = (t_cor - st.shoulder_from_bottom_mm) if st.opening_side == "coronal" else (st.shoulder_from_bottom_mm - t_cor)
-        msk = into > tol
-        rmin = float(_rho(all_pts[msk], p0, a_u).min()) if np.any(msk) else float("inf")
-        seat_checks.append({"seat_radius_nominal_mm": seat_r[i], "seat_radius_min_mm": rmin,
-                            "channel_radius_nominal_mm": bore_r[i], "opening_side": st.opening_side,
-                            "shoulder_from_bottom_mm": st.shoulder_from_bottom_mm})
+        u_cor = -a_u
+        L_h = float(sp.sleeve.total_height_mm)
+        if st.opening_side == "coronal":
+            usable_depth = L_h - float(st.shoulder_from_bottom_mm)
+            t_s0, t_s1 = float(st.shoulder_from_bottom_mm) + tol, L_h - tol
+        else:
+            usable_depth = float(st.shoulder_from_bottom_mm)
+            t_s0, t_s1 = tol, float(st.shoulder_from_bottom_mm) - tol
+        if not math.isfinite(usable_depth) or usable_depth <= 0.0 or t_s1 <= t_s0:
+            raise GuideBodyError(
+                f"hốc {i}: chiều sâu khả dụng {usable_depth:.4f} mm không đủ phân giải ngoài cận lưới {tol:.4f} mm"
+            )
+        rmin = float(min_rho_clipped(vw, fi, p0, u_cor, t_s0, t_s1))
+        if not math.isfinite(rmin):
+            raise GuideBodyError(
+                f"hốc {i}: không đo được thành hốc seat (seat_radius_min_mm không hữu hạn trong [{t_s0:.3f}, {t_s1:.3f}] mm)"
+            )
         if rmin < seat_r[i] - tol:
             raise GuideBodyError(f"hốc {i}: bán kính seat đo {rmin:.4f} < {seat_r[i]:.4f} - cận {tol:.4f}")
+        if rmin > 0.5 * sp.sleeve.outer_diameter_mm + tol:
+            raise GuideBodyError(f"hốc {i}: thiếu thành bao hốc seat (rmin={rmin:.4f} > bán kính ngoài ống)")
+
+        # Verify circumferential seating wall AND measurable stepped shoulder around axis.
+        d_all = all_pts - p0
+        t_cor = d_all @ u_cor
+        rho_all = np.linalg.norm(d_all - t_cor[:, None] * u_cor, axis=1)
+        e1 = np.cross(u_cor, [1.0, 0.0, 0.0] if abs(u_cor[0]) < 0.9 else [0.0, 1.0, 0.0])
+        e1 = e1 / np.linalg.norm(e1)
+        e2 = np.cross(u_cor, e1)
+
+        wall_msk = (t_cor >= t_s0) & (t_cor <= t_s1) & (np.abs(rho_all - seat_r[i]) <= tol + 0.5 * s)
+        if not np.any(wall_msk):
+            raise GuideBodyError(f"hốc {i}: không đo được mặt thành hốc seat trong khoảng sâu khả dụng")
+        wall_ang = np.arctan2(d_all[wall_msk] @ e2, d_all[wall_msk] @ e1)
+        wall_quads = len({int(q) % 4 for q in np.floor((wall_ang + math.pi) / (0.5 * math.pi))})
+        if wall_quads < 4:
+            raise GuideBodyError(f"hốc {i}: thành ngồi hốc seat không khép kín quanh trục (chỉ có {wall_quads}/4 góc phần tư)")
+
+        sh_msk = (
+            (np.abs(t_cor - float(st.shoulder_from_bottom_mm)) <= tol + 0.5 * s)
+            & (rho_all >= bore_r[i] - tol)
+            & (rho_all <= seat_r[i] + tol)
+        )
+        if not np.any(sh_msk):
+            raise GuideBodyError(f"hốc {i}: không đo được mặt vai bậc thang tại {st.shoulder_from_bottom_mm:.3f} mm")
+        sh_ang = np.arctan2(d_all[sh_msk] @ e2, d_all[sh_msk] @ e1)
+        sh_quads = len({int(q) % 4 for q in np.floor((sh_ang + math.pi) / (0.5 * math.pi))})
+        if sh_quads < 4:
+            raise GuideBodyError(f"hốc {i}: vai bậc thang không đủ vòng tựa quanh trục (chỉ có {sh_quads}/4 góc phần tư)")
+
+        seat_checks.append({
+            "seat_radius_nominal_mm": seat_r[i],
+            "seat_radius_min_mm": rmin,
+            "channel_radius_nominal_mm": bore_r[i],
+            "opening_side": st.opening_side,
+            "shoulder_from_bottom_mm": st.shoulder_from_bottom_mm,
+            "usable_depth_mm": float(usable_depth),
+        })
     tol_t = 2.0 * tol
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
@@ -1745,7 +1988,9 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t, "thickness_stats": wall_stats,
         "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
-        "windows": win_checks, "seats": seat_checks, "thin_opening": thin_info, "iso_self_intersection": iso_si_info, "iso_method": iso_res.method, "sdf_backend": sdf_backend_used,
+        "windows": win_checks, "seats": seat_checks, "shell_support_voxels": shell_support_voxels,
+        "mesh_sha256": _mesh_sha256(vw, fi),
+        "thin_opening": thin_info, "iso_self_intersection": iso_si_info, "iso_method": iso_res.method, "sdf_backend": sdf_backend_used,
     }
     params = {"thickness_mm": T, "offset_mm": off, "spacing_mm": s, "bore_gap_mm": gap, "undercut": undercut,
               "n_sleeves": len(sleeves), "n_windows": len(win_list),
