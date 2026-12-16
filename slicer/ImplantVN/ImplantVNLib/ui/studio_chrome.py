@@ -1863,3 +1863,22 @@ __all__ = [
     "should_show_welcome",
     "try_select_slicer_module",
 ]
+
+
+def build_studio_qc_badge_text(state: Any) -> str:
+    """Return a compact, PHI-safe TopBar/HUD QC readiness badge string for ``CaseQcDashboardState``."""
+    from .case_qc_dashboard import CaseQcDashboardState
+
+    CaseQcDashboardState.validate(state)
+    passed = len(state.passed_domains)
+    total = len(state.cards)
+    status_vi = {
+        "PASS": "ĐẠT NHÁP",
+        "FAIL": "KHÔNG ĐẠT",
+        "UNKNOWN": "CHƯA ĐỦ DỮ LIỆU",
+        "BLOCKED": "ĐANG KHÓA",
+    }[state.overall_status]
+    return f"QC: {status_vi} ({passed}/{total}) · {state.evidence_tier}"
+
+
+__all__.append("build_studio_qc_badge_text")
