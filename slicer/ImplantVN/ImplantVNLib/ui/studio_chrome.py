@@ -1012,7 +1012,7 @@ class StudioTopBar:
 
 
 class StudioOrthoCard:
-    """PHI-safe integration-readiness card shown when CephVN is not installed in Slicer."""
+    """PHI-safe integration-readiness card shown when DIBIXOrtho is not installed in Slicer."""
 
     def __init__(
         self,
@@ -1300,7 +1300,7 @@ class StudioChrome:
         return getattr(self.shell, "drilling_sequence_provider", None)
 
     def select_app(self, app_id: str) -> str:
-        """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (CephVN).
+        """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (DIBIXOrtho).
 
         Never closes the active Implant case or mutates ``ReviewGraph``.
         """

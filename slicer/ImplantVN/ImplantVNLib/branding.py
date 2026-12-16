@@ -87,13 +87,13 @@ class BrandConfig:
             StudioAppDescriptor(
                 app_id="ortho",
                 display_name=self.ortho_module,
-                module_key="CephVN",
+                module_key="DIBIXOrtho",
                 description_vi=(
-                    "Phân tích đo sọ (Cephalometry) & lập kế hoạch chỉnh nha trong hệ sinh thái "
-                    f"{self.studio_name} (nguyên mẫu nghiên cứu)."
+                    "Lập kế hoạch chỉnh nha & khay trong suốt 3D trong hệ sinh thái "
+                    f"{self.studio_name} (phân hệ mở rộng giai đoạn sau — nguyên mẫu nghiên cứu)."
                 ),
                 available_by_default=False,
-                status_vi="Sẵn sàng tích hợp mô-đun CephVN",
+                status_vi="Phân hệ mở rộng giai đoạn sau (chưa kích hoạt)",
             ),
         )
 

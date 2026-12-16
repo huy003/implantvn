@@ -1,4 +1,4 @@
-"""V2-65 tests: StudioTopBar 1-click Bảng khoan + Xuất PDF (CS-2), DIBIX Ortho (CephVN) hook,
+"""V2-65 tests: StudioTopBar 1-click Bảng khoan + Xuất PDF (CS-2), DIBIX Ortho (DIBIXOrtho) hook,
 and GuideWindowPanel.dispose() / MainShell._refresh_impl lifecycle synchronization.
 
 100% synthetic fixtures (no PHI, no hardcoded machine paths, no Slicer GUI required).
@@ -178,7 +178,7 @@ def _fake_qt() -> Any:
     )
 
 
-def _fake_slicer(*, has_cephvn: bool = False, select_raises: bool = False) -> tuple[Any, List[str]]:
+def _fake_slicer(*, has_dibix_ortho: bool = False, select_raises: bool = False) -> tuple[Any, List[str]]:
     selected: List[str] = []
 
     def select_module(name: str) -> None:
@@ -186,7 +186,7 @@ def _fake_slicer(*, has_cephvn: bool = False, select_raises: bool = False) -> tu
             raise RuntimeError("Module unavailable in standalone mode")
         selected.append(name)
 
-    modules = NS(implantvn=object(), cephvn=object()) if has_cephvn else NS(implantvn=object())
+    modules = NS(implantvn=object(), dibixortho=object()) if has_dibix_ortho else NS(implantvn=object())
     slicer_mod = NS(
         vtkMRMLLayoutNode=NS(
             SlicerLayoutFourUpView=3,
@@ -454,7 +454,7 @@ def _make_shell_for_chrome(
 
 
 # ---------------------------------------------------------------------------
-# 1. Branding descriptors (DIBIX Implant | DIBIX Ortho / CephVN)
+# 1. Branding descriptors (DIBIX Implant | DIBIX Ortho / DIBIXOrtho)
 # ---------------------------------------------------------------------------
 def test_branding_ortho_descriptor_preserves_v255_defaults_and_is_phi_free() -> None:
     brand = get_brand()
@@ -467,25 +467,34 @@ def test_branding_ortho_descriptor_preserves_v255_defaults_and_is_phi_free() -> 
     assert IMPLANT_MODULE_DESCRIPTOR.module_key == "ImplantVN"
     assert ORTHO_MODULE_DESCRIPTOR.app_id == "ortho"
     assert ORTHO_MODULE_DESCRIPTOR.display_name == "DIBIX Ortho"
-    assert ORTHO_MODULE_DESCRIPTOR.module_key == "CephVN"
+    assert ORTHO_MODULE_DESCRIPTOR.module_key == "DIBIXOrtho"
     assert ORTHO_MODULE_DESCRIPTOR.available_by_default is False
     assert "DIBIX Studio" in ORTHO_MODULE_DESCRIPTOR.description_vi
+    assert "chưa kích hoạt" in ORTHO_MODULE_DESCRIPTOR.status_vi
     assert len(brand.app_descriptors) == 2
+
+    # Zero legacy CephVN strings anywhere in branding.py or studio_chrome.py
+    branding_src = (_EXT_DIR / "ImplantVNLib" / "branding.py").read_text(encoding="utf-8")
+    chrome_src = (_EXT_DIR / "ImplantVNLib" / "ui" / "studio_chrome.py").read_text(encoding="utf-8")
+    assert "cephvn" not in branding_src.lower()
+    assert "cephvn" not in chrome_src.lower()
+    assert "cephvn" not in ORTHO_MODULE_DESCRIPTOR.description_vi.lower()
+    assert "cephvn" not in ORTHO_MODULE_DESCRIPTOR.status_vi.lower()
 
     with pytest.raises(FrozenInstanceError):
         ORTHO_MODULE_DESCRIPTOR.module_key = "Other"  # type: ignore[misc]
 
     custom = BrandConfig(publisher="ACME", studio_name="ACME Dental", ortho_module="ACME Ortho")
     assert custom.app_descriptors[1].display_name == "ACME Ortho"
-    assert custom.app_descriptors[1].module_key == "CephVN"
+    assert custom.app_descriptors[1].module_key == "DIBIXOrtho"
 
 
 # ---------------------------------------------------------------------------
-# 2. DIBIX Implant <-> DIBIX Ortho (CephVN) switcher: both installed & missing
+# 2. DIBIX Implant <-> DIBIX Ortho (DIBIXOrtho) switcher: both installed & missing
 # ---------------------------------------------------------------------------
-def test_topbar_ortho_switch_installed_cephvn_preserves_session_and_review_graph(tmp_path: Path) -> None:
+def test_topbar_ortho_switch_installed_dibix_ortho_preserves_session_and_review_graph(tmp_path: Path) -> None:
     fake_qt = _fake_qt()
-    fake_slicer, selected_modules = _fake_slicer(has_cephvn=True)
+    fake_slicer, selected_modules = _fake_slicer(has_dibix_ortho=True)
     session, _pose = _make_session(jaw="lower", data_kind=REAL_DATA_KIND, workflow_mode="demo")
     shell = _make_shell_for_chrome(session, tmp_path)
     win = _FakeWidget()
@@ -497,9 +506,9 @@ def test_topbar_ortho_switch_installed_cephvn_preserves_session_and_review_graph
     assert ctrl.topbar.ortho_app_btn.checked is False
     assert ctrl.ortho_card.widget.visible is False
 
-    # Switch to DIBIX Ortho when CephVN is installed
+    # Switch to DIBIX Ortho when DIBIXOrtho is installed
     ctrl.topbar.ortho_app_btn.click()
-    assert selected_modules == ["CephVN"]
+    assert selected_modules == ["DIBIXOrtho"]
     assert ctrl.active_app_id == "ortho"
     assert ctrl.topbar.ortho_app_btn.checked is True
     assert ctrl.topbar.implant_app_btn.checked is False
@@ -508,7 +517,7 @@ def test_topbar_ortho_switch_installed_cephvn_preserves_session_and_review_graph
 
     # Switch back to DIBIX Implant
     ctrl.topbar.implant_app_btn.click()
-    assert selected_modules == ["CephVN", "ImplantVN"]
+    assert selected_modules == ["DIBIXOrtho", "ImplantVN"]
     assert ctrl.active_app_id == "implant"
     assert ctrl.topbar.implant_app_btn.checked is True
     assert ctrl.topbar.ortho_app_btn.checked is False
@@ -522,9 +531,9 @@ def test_topbar_ortho_switch_uninstalled_shows_phi_safe_card_and_preserves_state
 ) -> None:
     fake_qt = _fake_qt()
     if mode == "missing_module":
-        slicer_mod, selected = _fake_slicer(has_cephvn=False)
+        slicer_mod, selected = _fake_slicer(has_dibix_ortho=False)
     elif mode == "select_raises":
-        slicer_mod, selected = _fake_slicer(has_cephvn=True, select_raises=True)
+        slicer_mod, selected = _fake_slicer(has_dibix_ortho=True, select_raises=True)
     else:
         slicer_mod, selected = None, []
 
@@ -543,7 +552,7 @@ def test_topbar_ortho_switch_uninstalled_shows_phi_safe_card_and_preserves_state
         assert selected == []
     assert ctrl.active_app_id == "ortho"
     assert ctrl.ortho_card.widget.visible is True
-    assert "CephVN" in ctrl.ortho_card.title_label.text
+    assert "DIBIXOrtho" in ctrl.ortho_card.title_label.text
     assert "DIBIX Ortho" in ctrl.ortho_card.title_label.text
     assert "Quay lại DIBIX Implant" == ctrl.ortho_card.return_implant_btn.text
     card_blob = " ".join(
@@ -555,6 +564,7 @@ def test_topbar_ortho_switch_uninstalled_shows_phi_safe_card_and_preserves_state
             win._window_title,
         ]
     )
+    assert "cephvn" not in card_blob.lower()
     assert "PATIENT_SECRET" not in card_blob and "NGUYEN" not in card_blob
     assert _graph_snapshot(session) == snap_before
 
