@@ -31,11 +31,12 @@ import math
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from itertools import combinations, islice
-from typing import Any, Dict, List, Optional, Tuple
+from itertools import combinations, islice, permutations
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import ndimage
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -94,6 +95,35 @@ class AutoRegProposal:
     method: str
     notes: Tuple[str, ...] = ()
     frame: str = "CBCT_LPS"
+
+
+@dataclass(frozen=True)
+class DualScanMarkerProposal:
+    """Đề xuất đăng ký Dual-Scan (tâm hạt cản quang hàm giả -> CBCT_LPS) cho hàm mất răng toàn bộ.
+
+    Luôn mang nhãn ``ESTIMATED`` / ``draft_ai`` (hoặc ``UNKNOWN`` fail-closed khi suy biến/mơ hồ),
+    yêu cầu bác sĩ xác nhận trước khi duyệt Bước 4.
+    """
+
+    status: str                                      # ESTIMATED | UNKNOWN
+    review_status: str                               # luôn "draft_ai"
+    transform_denture_to_cbct: Optional[np.ndarray]  # 4x4 SE(3) hoặc None khi UNKNOWN
+    best_candidate: Optional[np.ndarray]             # tư thế 4x4 chẩn đoán, KHÔNG dùng lâm sàng khi UNKNOWN
+    matched_cbct_indices: Tuple[int, ...]
+    matched_denture_indices: Tuple[int, ...]
+    rms_mm: Optional[float]
+    max_error_mm: Optional[float]
+    reasons: Tuple[str, ...]
+    metrics: Dict[str, Any]
+    seconds: Dict[str, float]
+    method: str = "dual_scan_markers"
+    requires_doctor_confirmation: bool = True
+    frame: str = "CBCT_LPS"
+
+    @property
+    def transform_ios_to_cbct(self) -> Optional[np.ndarray]:
+        """Bí danh tương thích ngược với AutoRegProposal / RegistrationResult."""
+        return self.transform_denture_to_cbct
 
 
 # ---------------------------------------------------------------------------
@@ -2390,3 +2420,803 @@ def propose_ios_to_cbct(
         status, REVIEW_STATUS, None if reasons else t_best, t_best, tuple(reasons), metrics, secs, best_src,
         tuple(notes),
     )
+
+
+# ---------------------------------------------------------------------------
+# V2-83: Đăng ký Dual-Scan bằng hạt cản quang cho hàm mất răng toàn bộ
+# ---------------------------------------------------------------------------
+
+_DUAL_SCAN_MAX_COORD_MM = 1e100
+_DUAL_SCAN_COINCIDENT_MM = 1e-4
+_DUAL_SCAN_MAX_TUPLE_MATCHES = 6000
+_TETRA_PERMS_24 = tuple(permutations(range(4)))
+_TETRA_PAIR_A = np.array([0, 0, 0, 1, 1, 2], dtype=np.int64)
+_TETRA_PAIR_B = np.array([1, 2, 3, 2, 3, 3], dtype=np.int64)
+
+
+def _require_dual_float(val: Any, name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise AutoRegError(f"{name}: cần số thực hữu hạn (không chấp nhận bool)")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(f"{name}: số thực tràn hoặc không hợp lệ") from exc
+    if not math.isfinite(out) or (out < 0.0 if allow_zero else out <= 0.0):
+        op = ">=" if allow_zero else ">"
+        raise AutoRegError(f"{name}: cần số thực hữu hạn {op} 0, nhận {out!r}")
+    return out
+
+
+def _require_dual_int(val: Any, name: str, *, minimum: int, maximum: Optional[int] = None) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise AutoRegError(f"{name}: cần số nguyên (không chấp nhận bool)")
+    try:
+        out = int(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(f"{name}: số nguyên không hợp lệ") from exc
+    if out < minimum or (maximum is not None and out > maximum):
+        bound_desc = f">= {minimum}" if maximum is None else f"trong [{minimum}, {maximum}]"
+        raise AutoRegError(f"{name}: cần số nguyên {bound_desc}, nhận {out}")
+    return out
+
+
+def _validate_dual_scan_cloud(arr: Any, name: str, *, min_count: int, max_count: int) -> np.ndarray:
+    if (
+        isinstance(arr, (str, bytes, bytearray, Mapping, set, frozenset))
+        or np.ma.isMaskedArray(arr)
+        or not isinstance(arr, Iterable)
+    ):
+        raise AutoRegError(f"{name}: phải là mảng tọa độ 3D số thực (N, 3)")
+    obj = _materialize_iterators(arr)
+    if _contains_bool(obj):
+        raise AutoRegError(f"{name}: không được chứa phần tử kiểu bool")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == object:
+            for elem in obj.flat:
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, float, np.integer, np.floating)):
+                    raise AutoRegError(f"{name}: chứa phần tử không phải số thực")
+        elif obj.dtype.kind not in "iuf":
+            raise AutoRegError(f"{name}: kiểu dữ liệu phải là số thực")
+    else:
+        rows = list(obj)
+        for row in rows:
+            if (
+                isinstance(row, (str, bytes, bytearray, Mapping, set, frozenset))
+                or np.ma.isMaskedArray(row)
+                or not isinstance(row, Iterable)
+            ):
+                raise AutoRegError(f"{name}: mỗi điểm phải là 3 tọa độ số thực")
+            cols = list(row)
+            if len(cols) != 3:
+                raise AutoRegError(f"{name}: phải có shape (N, 3)")
+            for elem in cols:
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, float, np.integer, np.floating)):
+                    raise AutoRegError(f"{name}: chứa phần tử không phải số thực")
+        obj = rows
+
+    try:
+        pts = np.ascontiguousarray(np.asarray(obj, dtype=np.float64), dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(f"{name}: không chuyển được sang mảng float64 hữu hạn") from exc
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise AutoRegError(f"{name}: phải có shape (N, 3), nhận {pts.shape}")
+    if len(pts) < min_count or len(pts) > max_count:
+        raise AutoRegError(f"{name}: cần từ {min_count} đến {max_count} tâm hạt cản quang, nhận {len(pts)}")
+    if not np.all(np.isfinite(pts)):
+        raise AutoRegError(f"{name}: chứa NaN hoặc Inf")
+    if float(np.max(np.abs(pts))) > _DUAL_SCAN_MAX_COORD_MM:
+        raise AutoRegError(f"{name}: tọa độ tràn giới hạn an toàn số học float64")
+    d_nn = cKDTree(pts).query(pts, k=2)[0][:, 1]
+    if np.any(d_nn <= _DUAL_SCAN_COINCIDENT_MM):
+        raise AutoRegError(f"{name}: có tâm hạt trùng nhau (<= {_DUAL_SCAN_COINCIDENT_MM} mm)")
+    return pts
+
+
+def _fit_o3_procrustes(src: np.ndarray, dst: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """Khớp trực giao O(3) (cho phép det = ±1 để phát hiện phản xạ gương & đối xứng phi thủ tính)."""
+    src_mean = np.mean(src, axis=0)
+    dst_mean = np.mean(dst, axis=0)
+    src_c = src - src_mean
+    dst_c = dst - dst_mean
+    u, sv, vt = np.linalg.svd(src_c.T @ dst_c)
+    r_o3 = vt.T @ u.T
+    det_o3 = float(np.linalg.det(r_o3))
+    t_o3 = dst_mean - r_o3 @ src_mean
+    return r_o3, t_o3, det_o3, sv
+
+
+def _canonical_marker_pairs(
+    denture_pts: np.ndarray,
+    cbct_pts: np.ndarray,
+    pairs: Sequence[Tuple[int, int]],
+) -> Tuple[Tuple[int, ...], Tuple[int, ...], np.ndarray, np.ndarray]:
+    """Sắp xếp cặp khớp theo chữ ký khoảng cách nội tại bất biến SE(3) & bất biến hoán vị."""
+    idx_d = np.array([p[0] for p in pairs], dtype=np.int64)
+    idx_c = np.array([p[1] for p in pairs], dtype=np.int64)
+    p_sub = denture_pts[idx_d]
+    q_sub = cbct_pts[idx_c]
+    dp = np.linalg.norm(p_sub[:, None, :] - p_sub[None, :, :], axis=2)
+    dq = np.linalg.norm(q_sub[:, None, :] - q_sub[None, :, :], axis=2)
+    keys = []
+    for m in range(len(idx_d)):
+        kd = tuple(round(float(v), 8) for v in np.sort(dp[m]))
+        kc = tuple(round(float(v), 8) for v in np.sort(dq[m]))
+        keys.append((kd, kc, int(idx_d[m]), int(idx_c[m])))
+    order = sorted(range(len(idx_d)), key=lambda i: keys[i])
+    d_ord = tuple(int(idx_d[i]) for i in order)
+    c_ord = tuple(int(idx_c[i]) for i in order)
+    return d_ord, c_ord, denture_pts[list(d_ord)], cbct_pts[list(c_ord)]
+
+
+@dataclass(frozen=True)
+class _DualMarkerCand:
+    k: int
+    denture_idx: Tuple[int, ...]
+    cbct_idx: Tuple[int, ...]
+    det_o3: float
+    rms_o3: float
+    max_err_o3: float
+    t_so3: np.ndarray
+    rms_so3: float
+    max_err_so3: float
+    rms_sim: float
+    max_err_sim: float
+    max_pdiff_sim: float
+    rms_aff: float
+    max_err_aff: float
+    aff_bounded: bool
+    estimated_scale: float
+    scale_dev: float
+    aniso_dev: float
+    spread_ratio: float
+    planarity_sv_ratio: float
+    out_of_plane_sep_mm: float
+    max_pair_diff_mm: float
+    is_coplanar: bool
+    is_bad_scale: bool
+
+
+def register_dual_scan_markers(
+    cbct_markers_lps: Any,
+    denture_markers_lps: Any,
+    *,
+    max_rms_mm: float = 0.5,
+    max_marker_error_mm: Optional[float] = None,
+    pair_distance_tol_mm: Optional[float] = None,
+    min_matched_markers: int = 4,
+    max_markers: int = 12,
+    min_marker_separation_mm: float = 1.0,
+    min_spread_ratio: float = 0.10,
+    min_planarity_sv_ratio: float = 0.05,
+    max_scale_deviation: float = 0.025,
+    ambiguity_rms_ratio: float = 0.75,
+    ambiguity_rms_margin_mm: float = 0.25,
+    distinct_angle_deg: float = 5.0,
+    distinct_shift_mm: float = 1.0,
+) -> DualScanMarkerProposal:
+    """Đăng ký cứng SE(3) tất định cho quy trình Dual-Scan hàm mất răng toàn bộ (4..12 hạt cản quang).
+
+    Tìm tập ghép cặp 1-1 cực đại dựa trên đồ thị khoảng cách cặp bất biến cứng và giải Kabsch ``SE(3)``
+    (``det = +1``) đưa điểm từ hệ hàm giả (``denture_markers_lps``) sang ``CBCT_LPS`` (``cbct_markers_lps``):
+    ``p_cbct_lps = ivn.frames.apply(proposal.transform_denture_to_cbct, p_denture_lps)``.
+
+    Fail-closed tuyệt đối:
+    * Dữ liệu sai kiểu / ``bool`` / ``NaN`` / ``Inf`` / tọa độ tràn / ``< 4`` hoặc ``> max_markers`` hạt -> ``AutoRegError``.
+    * ``< min_matched_markers`` hạt khớp, cấu hình đồng phẳng / gần đồng phẳng, phản xạ gương ``det = -1``,
+      méo tỷ lệ ``scale != 1.0``, đối xứng xoay hoặc đối xứng gương mơ hồ, hoặc RMS vượt ngưỡng -> trả
+      ``DualScanMarkerProposal(status="UNKNOWN", transform_denture_to_cbct=None, ...)``.
+    * Khi hợp lệ -> trả ``status="ESTIMATED"``, ``review_status="draft_ai"``, ``requires_doctor_confirmation=True``.
+    """
+    t0 = time.perf_counter()
+    rms_cap = _require_dual_float(max_rms_mm, "max_rms_mm")
+    min_k = _require_dual_int(min_matched_markers, "min_matched_markers", minimum=4)
+    max_n = _require_dual_int(max_markers, "max_markers", minimum=min_k, maximum=16)
+    min_sep = _require_dual_float(min_marker_separation_mm, "min_marker_separation_mm")
+    spread_min = _require_dual_float(min_spread_ratio, "min_spread_ratio")
+    planar_min = _require_dual_float(min_planarity_sv_ratio, "min_planarity_sv_ratio")
+    scale_max = _require_dual_float(max_scale_deviation, "max_scale_deviation")
+    amb_ratio = _require_dual_float(ambiguity_rms_ratio, "ambiguity_rms_ratio")
+    amb_margin = _require_dual_float(ambiguity_rms_margin_mm, "ambiguity_rms_margin_mm", allow_zero=True)
+    dist_ang = _require_dual_float(distinct_angle_deg, "distinct_angle_deg")
+    dist_shift = _require_dual_float(distinct_shift_mm, "distinct_shift_mm")
+    if spread_min > 1.0 or planar_min > 1.0 or scale_max >= 1.0 or amb_ratio > 1.0:
+        raise AutoRegError("Tham số tỷ lệ/độ trải/mơ hồ của dual-scan vượt miền (0, 1]")
+
+    eff_max_err = (
+        max(2.0 * rms_cap, 0.75)
+        if max_marker_error_mm is None
+        else _require_dual_float(max_marker_error_mm, "max_marker_error_mm")
+    )
+    eff_pair_tol = (
+        2.0 * eff_max_err
+        if pair_distance_tol_mm is None
+        else _require_dual_float(pair_distance_tol_mm, "pair_distance_tol_mm")
+    )
+
+    cbct_pts = _validate_dual_scan_cloud(cbct_markers_lps, "cbct_markers_lps", min_count=min_k, max_count=max_n)
+    dent_pts = _validate_dual_scan_cloud(denture_markers_lps, "denture_markers_lps", min_count=min_k, max_count=max_n)
+
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            n_c = len(cbct_pts)
+            n_d = len(dent_pts)
+            d_mat_d = np.linalg.norm(dent_pts[:, None, :] - dent_pts[None, :, :], axis=2)
+            d_mat_c = np.linalg.norm(cbct_pts[:, None, :] - cbct_pts[None, :, :], axis=2)
+
+            base_metrics: Dict[str, Any] = {
+                "n_cbct_markers": int(n_c),
+                "n_denture_markers": int(n_d),
+                "n_matched": 0,
+                "rms_mm": None,
+                "max_error_mm": None,
+                "estimated_scale": None,
+                "det_unconstrained": None,
+                "spread_ratio": None,
+                "planarity_sv_ratio": None,
+                "second_best_rms_mm": None,
+                "second_pose_angle_deg": None,
+                "second_pose_shift_mm": None,
+                "reflection_rms_mm": None,
+                "n_candidate_sets": 0,
+            }
+
+            comb_d = np.asarray(list(combinations(range(n_d), 4)), dtype=np.int64)
+            comb_c = np.asarray(list(combinations(range(n_c), 4)), dtype=np.int64)
+            edges_d_all = d_mat_d[comb_d[:, _TETRA_PAIR_A], comb_d[:, _TETRA_PAIR_B]]
+            edges_c_base = d_mat_c[comb_c[:, _TETRA_PAIR_A], comb_c[:, _TETRA_PAIR_B]]
+
+            keep_d4 = np.min(edges_d_all, axis=1) >= min_sep
+            keep_c4 = np.min(edges_c_base, axis=1) >= min_sep
+            comb_d = comb_d[keep_d4]
+            edges_d = edges_d_all[keep_d4]
+            comb_c = comb_c[keep_c4]
+            if len(comb_d) == 0 or len(comb_c) == 0:
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, None, (), (), None, None,
+                    ("cum_hat_qua_gan_hoac_suy_bien",), base_metrics, secs,
+                )
+
+            ord_c_list = [comb_c[:, list(perm)] for perm in _TETRA_PERMS_24]
+            ord_c = np.vstack(ord_c_list)
+            edges_c = d_mat_c[ord_c[:, _TETRA_PAIR_A], ord_c[:, _TETRA_PAIR_B]]
+
+            tree_d4 = cKDTree(edges_d)
+            tree_c4 = cKDTree(edges_c)
+            hits = tree_d4.query_ball_tree(tree_c4, r=eff_pair_tol, p=np.inf)
+            total_hits = sum(len(h) for h in hits)
+
+            if total_hits > _DUAL_SCAN_MAX_TUPLE_MATCHES:
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, None, (), (), None, None,
+                    ("mo_ho_qua_nhieu_phep_gan",), base_metrics, secs,
+                )
+
+            candidate_sets: set[frozenset[Tuple[int, int]]] = set()
+            expand_cutoff = max(2.5 * eff_max_err, 1.5 * eff_pair_tol)
+            can_expand = min(n_d, n_c) > 4
+
+            for i_d4, matched_c4 in enumerate(hits):
+                if not matched_c4:
+                    continue
+                d4 = comb_d[i_d4]
+                for j_c4 in matched_c4:
+                    c4 = ord_c[j_c4]
+                    pairs4 = [(int(d4[m]), int(c4[m])) for m in range(4)]
+                    candidate_sets.add(frozenset(pairs4))
+                    if not can_expand:
+                        continue
+                    r4, t4, _det4, _sv4 = _fit_o3_procrustes(dent_pts[d4], cbct_pts[c4])
+                    p_tr = dent_pts @ r4.T + t4
+                    err_mat = np.linalg.norm(p_tr[:, None, :] - cbct_pts[None, :, :], axis=2)
+                    r_ind, c_ind = linear_sum_assignment(np.minimum(err_mat, expand_cutoff))
+                    cur_pairs = [
+                        (int(ri), int(ci))
+                        for ri, ci in zip(r_ind, c_ind)
+                        if float(err_mat[ri, ci]) < expand_cutoff
+                    ]
+                    while len(cur_pairs) > 4:
+                        candidate_sets.add(frozenset(cur_pairs))
+                        _do, _co, ps, qs = _canonical_marker_pairs(dent_pts, cbct_pts, cur_pairs)
+                        ro, to, _det_o, _sv_o = _fit_o3_procrustes(ps, qs)
+                        res_o = np.linalg.norm((ps @ ro.T + to) - qs, axis=1)
+                        dp_s = np.linalg.norm(ps[:, None, :] - ps[None, :, :], axis=2)
+                        dq_s = np.linalg.norm(qs[:, None, :] - qs[None, :, :], axis=2)
+                        pair_viol = np.max(np.abs(dp_s - dq_s), axis=1)
+                        if float(np.max(res_o)) <= eff_max_err and float(np.max(pair_viol)) <= eff_pair_tol:
+                            break
+                        score_drop = res_o + 0.5 * np.maximum(0.0, pair_viol - eff_pair_tol)
+                        worst = int(np.argmax(score_drop))
+                        drop_pair = (_do[worst], _co[worst])
+                        cur_pairs = [pr for pr in cur_pairs if pr != drop_pair]
+                    if len(cur_pairs) == 4:
+                        candidate_sets.add(frozenset(cur_pairs))
+
+            # Luôn chạy đối sánh bất biến tỷ lệ & biến dạng affine nhẹ cho mọi total_hits để phát hiện
+            # cấu hình thật k_sim >= k_so3 bị giãn tỷ lệ (0.97x/1.03x/1.05x/dị hướng), chặn lọt tập con giả k=4.
+            norm_d = np.linalg.norm(edges_d, axis=1, keepdims=True)
+            norm_c = np.linalg.norm(edges_c, axis=1, keepdims=True)
+            unit_d = edges_d / np.maximum(norm_d, 1e-12)
+            unit_c = edges_c / np.maximum(norm_c, 1e-12)
+            k_sim_nn = min(4, len(unit_c))
+            d_u, idx_u = cKDTree(unit_c).query(unit_d, k=k_sim_nn, p=np.inf)
+            if k_sim_nn == 1:
+                d_u = d_u[:, None]
+                idx_u = idx_u[:, None]
+
+            for i_d4 in range(len(edges_d)):
+                d4 = comb_d[i_d4]
+                p4 = dent_pts[d4]
+                p4_c = p4 - np.mean(p4, axis=0)
+                p4_var = float(np.sum(p4_c ** 2))
+                if p4_var <= 1e-18:
+                    continue
+                _, sv_p4, _ = np.linalg.svd(p4_c, full_matrices=False)
+                p4_is_3d = len(sv_p4) >= 3 and float(sv_p4[0]) > 1e-9 and float(sv_p4[2] / sv_p4[0]) >= 0.04
+                d_u0 = float(d_u[i_d4, 0])
+                if d_u0 > 0.085:
+                    continue
+                for m_nn in range(k_sim_nn):
+                    du_cur = float(d_u[i_d4, m_nn])
+                    if du_cur > 0.085 or du_cur > d_u0 + 0.025:
+                        continue
+                    j_c4 = int(idx_u[i_d4, m_nn])
+                    c4 = ord_c[j_c4]
+                    pairs4_s = [(int(d4[m]), int(c4[m])) for m in range(4)]
+                    candidate_sets.add(frozenset(pairs4_s))
+                    if not can_expand:
+                        continue
+                    q4 = cbct_pts[c4]
+                    r4s, _t4s, _det4s, sv4s = _fit_o3_procrustes(p4, q4)
+                    s4 = float(np.sum(sv4s) / p4_var)
+                    if s4 > 1e-12:
+                        s4_norm = math.sqrt(s4)
+                        t4_sim = np.mean(q4, axis=0) - s4 * (np.mean(p4, axis=0) @ r4s.T)
+                        p_tr_sim = s4 * (dent_pts @ r4s.T) + t4_sim
+                        err_sim_mat = np.linalg.norm(p_tr_sim[:, None, :] - cbct_pts[None, :, :], axis=2) / s4_norm
+                        rs_i, cs_i = linear_sum_assignment(np.minimum(err_sim_mat, expand_cutoff))
+                        sim_pairs = [
+                            (int(ri), int(ci))
+                            for ri, ci in zip(rs_i, cs_i)
+                            if float(err_sim_mat[ri, ci]) < expand_cutoff
+                        ]
+                        while len(sim_pairs) > 4:
+                            candidate_sets.add(frozenset(sim_pairs))
+                            _ds, _cs, pss, qss = _canonical_marker_pairs(dent_pts, cbct_pts, sim_pairs)
+                            pss_c = pss - np.mean(pss, axis=0)
+                            pss_var = float(np.sum(pss_c ** 2))
+                            if pss_var <= 1e-18:
+                                break
+                            ros, _tos, _det_os, sv_os = _fit_o3_procrustes(pss, qss)
+                            sos = float(np.sum(sv_os) / pss_var)
+                            if sos <= 1e-12:
+                                break
+                            sos_norm = math.sqrt(sos)
+                            tos_sim = np.mean(qss, axis=0) - sos * (np.mean(pss, axis=0) @ ros.T)
+                            res_sim = np.linalg.norm((sos * (pss @ ros.T) + tos_sim) - qss, axis=1) / sos_norm
+                            dp_ss = np.linalg.norm(pss[:, None, :] - pss[None, :, :], axis=2)
+                            dq_ss = np.linalg.norm(qss[:, None, :] - qss[None, :, :], axis=2)
+                            pviol_sim = np.max(np.abs(sos * dp_ss - dq_ss), axis=1) / sos_norm
+                            if float(np.max(res_sim)) <= eff_max_err and float(np.max(pviol_sim)) <= eff_pair_tol:
+                                break
+                            score_s = res_sim + 0.5 * np.maximum(0.0, pviol_sim - eff_pair_tol)
+                            worst_s = int(np.argmax(score_s))
+                            drop_s = (_ds[worst_s], _cs[worst_s])
+                            sim_pairs = [pr for pr in sim_pairs if pr != drop_s]
+                        if len(sim_pairs) == 4:
+                            candidate_sets.add(frozenset(sim_pairs))
+
+                    if p4_is_3d and du_cur > 1e-4:
+                        q4_c = q4 - np.mean(q4, axis=0)
+                        a4_t = np.linalg.lstsq(p4_c, q4_c, rcond=None)[0]
+                        sv_a4 = np.linalg.svd(a4_t, compute_uv=False)
+                        if len(sv_a4) == 3 and float(sv_a4[-1]) >= 0.80 and float(sv_a4[0]) <= 1.25:
+                            a4_norm = math.sqrt(max(float(sv_a4[0]), 1e-12))
+                            p_tr_aff = (dent_pts - np.mean(p4, axis=0)) @ a4_t + np.mean(q4, axis=0)
+                            err_aff_mat = np.linalg.norm(p_tr_aff[:, None, :] - cbct_pts[None, :, :], axis=2) / a4_norm
+                            ra_i, ca_i = linear_sum_assignment(np.minimum(err_aff_mat, expand_cutoff))
+                            aff_pairs = [
+                                (int(ri), int(ci))
+                                for ri, ci in zip(ra_i, ca_i)
+                                if float(err_aff_mat[ri, ci]) < expand_cutoff
+                            ]
+                            while len(aff_pairs) >= 5:
+                                candidate_sets.add(frozenset(aff_pairs))
+                                _da, _ca, psa, qsa = _canonical_marker_pairs(dent_pts, cbct_pts, aff_pairs)
+                                psa_c = psa - np.mean(psa, axis=0)
+                                qsa_c = qsa - np.mean(qsa, axis=0)
+                                ata = np.linalg.lstsq(psa_c, qsa_c, rcond=None)[0]
+                                sv_ata = np.linalg.svd(ata, compute_uv=False)
+                                if len(sv_ata) < 3 or float(sv_ata[-1]) < 0.80 or float(sv_ata[0]) > 1.25:
+                                    break
+                                res_a = np.linalg.norm(psa_c @ ata - qsa_c, axis=1) / math.sqrt(max(float(sv_ata[0]), 1e-12))
+                                if float(np.max(res_a)) <= 0.5 * eff_max_err:
+                                    break
+                                worst_a = int(np.argmax(res_a))
+                                drop_a = (_da[worst_a], _ca[worst_a])
+                                aff_pairs = [pr for pr in aff_pairs if pr != drop_a]
+
+            base_metrics["n_candidate_sets"] = int(len(candidate_sets))
+            evaluated: List[_DualMarkerCand] = []
+            for fset in candidate_sets:
+                if len(fset) < min_k:
+                    continue
+                d_ord, c_ord, p_sub, q_sub = _canonical_marker_pairs(dent_pts, cbct_pts, list(fset))
+                k = len(d_ord)
+                dp_sub = d_mat_d[np.ix_(d_ord, d_ord)]
+                dq_sub = d_mat_c[np.ix_(c_ord, c_ord)]
+                max_pdiff = float(np.max(np.abs(dp_sub - dq_sub)))
+
+                p_c = p_sub - np.mean(p_sub, axis=0)
+                q_c = q_sub - np.mean(q_sub, axis=0)
+                _, sv_p, _vt_p = np.linalg.svd(p_c, full_matrices=False)
+                _, sv_q, _vt_q = np.linalg.svd(q_c, full_matrices=False)
+                if sv_p[0] <= 1e-9 or sv_q[0] <= 1e-9:
+                    continue
+
+                spread = float(min(sv_p[1] / sv_p[0], sv_q[1] / sv_q[0]))
+                s3_p = float(sv_p[2]) if len(sv_p) >= 3 else 0.0
+                s3_q = float(sv_q[2]) if len(sv_q) >= 3 else 0.0
+                planarity = float(min(s3_p / float(sv_p[0]), s3_q / float(sv_q[0])))
+                out_plane_sep = 2.0 * min(s3_p, s3_q) / math.sqrt(float(k))
+                is_coplanar = (
+                    spread < spread_min
+                    or planarity < planar_min
+                    or out_plane_sep <= rms_cap
+                )
+
+                r_o3, t_o3, det_o3, sv_h = _fit_o3_procrustes(p_sub, q_sub)
+                err_o3 = np.linalg.norm((p_sub @ r_o3.T + t_o3) - q_sub, axis=1)
+                rms_o3 = float(np.sqrt(np.mean(err_o3 ** 2)))
+                max_err_o3 = float(np.max(err_o3))
+
+                t_so3 = reg._kabsch_se3(p_sub, q_sub)
+                err_so3 = np.linalg.norm(_apply(t_so3, p_sub) - q_sub, axis=1)
+                rms_so3 = float(np.sqrt(np.mean(err_so3 ** 2)))
+                max_err_so3 = float(np.max(err_so3))
+
+                p_var = float(np.sum(p_c ** 2))
+                q_var = float(np.sum(q_c ** 2))
+                s_rms = math.sqrt(q_var / max(p_var, 1e-24))
+                # Dùng tổng giá trị kỳ dị không ràng buộc dấu O(3) để không loại nhầm ứng viên phản xạ gương det=-1
+                s_umeyama = float(np.sum(sv_h) / max(p_var, 1e-24))
+                if s_umeyama <= 1e-12:
+                    s_umeyama = s_rms
+                scale_dev = max(
+                    max(s_rms, 1.0 / max(s_rms, 1e-12)) - 1.0,
+                    max(s_umeyama, 1.0 / max(s_umeyama, 1e-12)) - 1.0,
+                )
+
+                s_norm = math.sqrt(max(s_umeyama, 1e-12))
+                t_sim = np.mean(q_sub, axis=0) - s_umeyama * (np.mean(p_sub, axis=0) @ r_o3.T)
+                err_sim = np.linalg.norm((s_umeyama * (p_sub @ r_o3.T) + t_sim) - q_sub, axis=1) / s_norm
+                rms_sim = float(np.sqrt(np.mean(err_sim ** 2)))
+                max_err_sim = float(np.max(err_sim))
+                max_pdiff_sim = float(np.max(np.abs(s_umeyama * dp_sub - dq_sub))) / s_norm
+
+                # Kiểm tra chặt giãn dị hướng qua tỷ số cạnh dài VÀ giá trị kỳ dị kéo giãn 3D của ánh xạ tuyến tính A
+                edge_aniso_dev = 0.0
+                max_dp = float(np.max(dp_sub))
+                long_edges = dp_sub >= 0.40 * max_dp
+                if np.any(long_edges):
+                    ratios = dq_sub[long_edges] / np.maximum(dp_sub[long_edges], 1e-12)
+                    edge_aniso_dev = float(np.max(np.maximum(ratios, 1.0 / np.maximum(ratios, 1e-12)) - 1.0))
+
+                aff_aniso_dev = 0.0
+                rms_aff = float("inf")
+                max_err_aff = float("inf")
+                aff_bounded = False
+                if spread >= spread_min and planarity >= planar_min and s3_p > 1e-6:
+                    a_t = np.linalg.lstsq(p_c, q_c, rcond=None)[0]
+                    sv_a = np.linalg.svd(a_t, compute_uv=False)
+                    if len(sv_a) == 3 and float(sv_a[-1]) > 1e-9:
+                        aff_aniso_dev = float(np.max(np.maximum(sv_a, 1.0 / np.maximum(sv_a, 1e-12)) - 1.0))
+                        aff_bounded = (float(sv_a[-1]) >= 0.80) and (float(sv_a[0]) <= 1.25)
+                        a_norm = math.sqrt(max(float(sv_a[0]), 1e-12))
+                        err_aff_vec = np.linalg.norm(p_c @ a_t - q_c, axis=1) / a_norm
+                        rms_aff = float(np.sqrt(np.mean(err_aff_vec ** 2)))
+                        max_err_aff = float(np.max(err_aff_vec))
+
+                aniso_dev = max(edge_aniso_dev, aff_aniso_dev)
+                aniso_cap = scale_max
+                is_bad_scale = (scale_dev > scale_max) or (aniso_dev > aniso_cap)
+
+                if (
+                    max_pdiff > eff_pair_tol * 1.25
+                    and max_pdiff_sim > eff_pair_tol * 1.25
+                    and not (k >= 5 and aff_bounded and max_err_aff <= eff_max_err)
+                ):
+                    continue
+
+                evaluated.append(
+                    _DualMarkerCand(
+                        k=k,
+                        denture_idx=d_ord,
+                        cbct_idx=c_ord,
+                        det_o3=det_o3,
+                        rms_o3=rms_o3,
+                        max_err_o3=max_err_o3,
+                        t_so3=t_so3,
+                        rms_so3=rms_so3,
+                        max_err_so3=max_err_so3,
+                        rms_sim=rms_sim,
+                        max_err_sim=max_err_sim,
+                        max_pdiff_sim=max_pdiff_sim,
+                        rms_aff=rms_aff,
+                        max_err_aff=max_err_aff,
+                        aff_bounded=aff_bounded,
+                        estimated_scale=s_umeyama,
+                        scale_dev=float(scale_dev),
+                        aniso_dev=float(aniso_dev),
+                        spread_ratio=spread,
+                        planarity_sv_ratio=planarity,
+                        out_of_plane_sep_mm=float(out_plane_sep),
+                        max_pair_diff_mm=max_pdiff,
+                        is_coplanar=is_coplanar,
+                        is_bad_scale=is_bad_scale,
+                    )
+                )
+
+            if not evaluated:
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, None, (), (), None, None,
+                    ("khong_du_hat_khop",), base_metrics, secs,
+                )
+
+            def _rigid_err_ok(c: _DualMarkerCand) -> bool:
+                return (
+                    c.max_pair_diff_mm <= eff_pair_tol
+                    and c.rms_o3 <= rms_cap
+                    and c.max_err_o3 <= eff_max_err
+                )
+
+            def _sim_err_ok(c: _DualMarkerCand) -> bool:
+                return (
+                    c.max_pdiff_sim <= eff_pair_tol
+                    and c.rms_sim <= rms_cap
+                    and c.max_err_sim <= eff_max_err
+                )
+
+            def _aff_err_ok(c: _DualMarkerCand) -> bool:
+                return (
+                    c.k >= 5
+                    and c.aff_bounded
+                    and c.rms_aff <= 0.5 * rms_cap
+                    and c.max_err_aff <= 0.5 * eff_max_err
+                )
+
+            def _scaled_fit_rms(c: _DualMarkerCand) -> float:
+                best_r = float("inf")
+                if _rigid_err_ok(c):
+                    best_r = min(best_r, c.rms_o3)
+                if _sim_err_ok(c):
+                    best_r = min(best_r, c.rms_sim)
+                if _aff_err_ok(c):
+                    best_r = min(best_r, c.rms_aff)
+                return best_r
+
+            geom_matched = [c for c in evaluated if _rigid_err_ok(c) or _sim_err_ok(c) or _aff_err_ok(c)]
+            if not geom_matched:
+                dist_near = [c for c in evaluated if c.max_pair_diff_mm <= eff_pair_tol]
+                if not dist_near:
+                    best_raw = min(evaluated, key=lambda c: (-c.k, c.rms_sim, c.rms_o3))
+                    base_metrics.update({
+                        "estimated_scale": best_raw.estimated_scale,
+                        "det_unconstrained": best_raw.det_o3,
+                        "spread_ratio": best_raw.spread_ratio,
+                        "planarity_sv_ratio": best_raw.planarity_sv_ratio,
+                        "rms_mm": best_raw.rms_so3,
+                    })
+                    reasons_raw: Tuple[str, ...] = (
+                        ("dual_scan_scale_mismatch", "sai_ty_le_scale")
+                        if (best_raw.is_bad_scale and best_raw.rms_sim <= max(rms_cap * 2.0, 0.5 * best_raw.rms_o3))
+                        else ("khong_du_hat_khop",)
+                    )
+                    secs = {"total": float(time.perf_counter() - t0)}
+                    return DualScanMarkerProposal(
+                        STATUS_UNKNOWN, REVIEW_STATUS, None, None, (), (), None, None,
+                        reasons_raw, base_metrics, secs,
+                    )
+                best_fail = min(dist_near, key=lambda c: (c.rms_o3, -c.k))
+                base_metrics.update({
+                    "n_matched": best_fail.k,
+                    "rms_mm": best_fail.rms_so3,
+                    "max_error_mm": best_fail.max_err_so3,
+                    "estimated_scale": best_fail.estimated_scale,
+                    "det_unconstrained": best_fail.det_o3,
+                    "spread_ratio": best_fail.spread_ratio,
+                    "planarity_sv_ratio": best_fail.planarity_sv_ratio,
+                })
+                if best_fail.is_bad_scale:
+                    reasons_f: Tuple[str, ...] = ("dual_scan_scale_mismatch", "sai_ty_le_scale")
+                elif best_fail.is_coplanar:
+                    reasons_f = ("dong_phang",)
+                elif best_fail.det_o3 < 0.0 and best_fail.rms_o3 < best_fail.rms_so3:
+                    reasons_f = ("phan_xa_guong",)
+                else:
+                    reasons_f = ("rms_vuot_nguong",)
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, best_fail.t_so3, (), (), None, None,
+                    reasons_f, base_metrics, secs,
+                )
+
+            # Giữ nguyên is_coplanar trong rigid_pool và đối sánh trực tiếp với scaled_pool TRƯỚC KHI chốt k_max
+            rigid_pool = [c for c in geom_matched if _rigid_err_ok(c) and not c.is_bad_scale]
+            scaled_pool = [
+                c for c in geom_matched
+                if c.is_bad_scale and c.spread_ratio >= spread_min and c.planarity_sv_ratio >= planar_min
+            ]
+            if not rigid_pool:
+                pool_sc = scaled_pool if scaled_pool else [c for c in geom_matched if c.is_bad_scale]
+                best_sc = min(pool_sc, key=lambda c: (-c.k, _scaled_fit_rms(c), c.denture_idx, c.cbct_idx))
+                base_metrics.update({
+                    "estimated_scale": best_sc.estimated_scale,
+                    "scale_deviation": best_sc.scale_dev,
+                    "anisotropic_scale_deviation": best_sc.aniso_dev,
+                    "det_unconstrained": best_sc.det_o3,
+                    "spread_ratio": best_sc.spread_ratio,
+                    "planarity_sv_ratio": best_sc.planarity_sv_ratio,
+                    "rms_mm": best_sc.rms_so3,
+                })
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, best_sc.t_so3, (), (), None, None,
+                    ("dual_scan_scale_mismatch", "sai_ty_le_scale"), base_metrics, secs,
+                )
+
+            k_max = max(c.k for c in rigid_pool)
+            best_rigid_rms_k = min(c.rms_o3 for c in rigid_pool if c.k == k_max)
+            veto_scaled = [
+                c for c in scaled_pool
+                if (c.k > k_max) or (c.k == k_max and _scaled_fit_rms(c) < 0.5 * max(best_rigid_rms_k, 1e-12))
+            ]
+            if veto_scaled:
+                best_sc = min(veto_scaled, key=lambda c: (-c.k, _scaled_fit_rms(c), c.denture_idx, c.cbct_idx))
+                base_metrics.update({
+                    "estimated_scale": best_sc.estimated_scale,
+                    "scale_deviation": best_sc.scale_dev,
+                    "anisotropic_scale_deviation": best_sc.aniso_dev,
+                    "det_unconstrained": best_sc.det_o3,
+                    "spread_ratio": best_sc.spread_ratio,
+                    "planarity_sv_ratio": best_sc.planarity_sv_ratio,
+                    "rms_mm": best_sc.rms_so3,
+                })
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, best_sc.t_so3, (), (), None, None,
+                    ("dual_scan_scale_mismatch", "sai_ty_le_scale"), base_metrics, secs,
+                )
+
+            rigid_at_k = [c for c in rigid_pool if c.k == k_max]
+            valid_o3 = [c for c in rigid_at_k if not c.is_coplanar]
+            if not valid_o3:
+                best_cp = min(rigid_at_k, key=lambda c: (c.rms_o3, c.denture_idx, c.cbct_idx))
+                base_metrics.update({
+                    "n_matched": int(k_max),
+                    "estimated_scale": best_cp.estimated_scale,
+                    "det_unconstrained": best_cp.det_o3,
+                    "spread_ratio": best_cp.spread_ratio,
+                    "planarity_sv_ratio": best_cp.planarity_sv_ratio,
+                })
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, best_cp.t_so3, (), (), None, None,
+                    ("dong_phang",), base_metrics, secs,
+                )
+
+            cands_at_k = [
+                c for c in evaluated
+                if c.k >= k_max and not c.is_bad_scale and not c.is_coplanar and c.max_pair_diff_mm <= eff_pair_tol
+            ]
+            so3_valid_k = sorted(
+                [
+                    c for c in cands_at_k
+                    if c.det_o3 > 0.0 and c.rms_so3 <= rms_cap and c.max_err_so3 <= eff_max_err
+                ],
+                key=lambda c: (round(c.rms_so3, 12), c.denture_idx, c.cbct_idx),
+            )
+            refl_at_k = sorted(
+                [c for c in cands_at_k if c.det_o3 <= 0.0],
+                key=lambda c: (round(c.rms_o3, 12), c.denture_idx, c.cbct_idx),
+            )
+            best_refl_rms = refl_at_k[0].rms_o3 if refl_at_k else None
+
+            if not so3_valid_k:
+                best_r = refl_at_k[0] if refl_at_k else min(valid_o3, key=lambda c: c.rms_o3)
+                base_metrics.update({
+                    "n_matched": int(k_max),
+                    "rms_mm": best_r.rms_so3,
+                    "max_error_mm": best_r.max_err_so3,
+                    "estimated_scale": best_r.estimated_scale,
+                    "det_unconstrained": best_r.det_o3,
+                    "spread_ratio": best_r.spread_ratio,
+                    "planarity_sv_ratio": best_r.planarity_sv_ratio,
+                    "reflection_rms_mm": best_refl_rms,
+                })
+                secs = {"total": float(time.perf_counter() - t0)}
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, best_r.t_so3, (), (), None, None,
+                    ("phan_xa_guong",), base_metrics, secs,
+                )
+
+            best = so3_valid_k[0]
+            t_best = best.t_so3
+            assert_rigid(t_best, name="dual_scan_transform")
+
+            ambig_rms_cap = max(
+                rms_cap,
+                best.rms_so3 / amb_ratio,
+                best.rms_so3 + amb_margin,
+            )
+
+            reasons_out: List[str] = []
+            if best_refl_rms is not None and best_refl_rms <= ambig_rms_cap:
+                reasons_out.append("mo_ho_doi_xung_guong")
+
+            all_so3_k = sorted(
+                [c for c in cands_at_k if c.det_o3 > 0.0],
+                key=lambda c: (round(c.rms_so3, 12), c.denture_idx, c.cbct_idx),
+            )
+            second_rms: Optional[float] = None
+            second_ang: Optional[float] = None
+            second_shift: Optional[float] = None
+            for other in all_so3_k:
+                ang, shift = _pose_separation(other.t_so3, t_best, dent_pts)
+                if ang >= dist_ang or shift >= dist_shift:
+                    second_rms = other.rms_so3
+                    second_ang = ang
+                    second_shift = shift
+                    if other.rms_so3 <= ambig_rms_cap:
+                        reasons_out.append("mo_ho_doi_xung_xoay")
+                    break
+
+            # Xuất chỉ số cặp khớp theo thứ tự chỉ số denture tăng dần cho người dùng dễ tra cứu
+            paired_sorted = sorted(zip(best.denture_idx, best.cbct_idx), key=lambda pr: pr[0])
+            out_dent_idx = tuple(int(pr[0]) for pr in paired_sorted)
+            out_cbct_idx = tuple(int(pr[1]) for pr in paired_sorted)
+
+            base_metrics.update({
+                "n_matched": int(best.k),
+                "rms_mm": float(best.rms_so3),
+                "max_error_mm": float(best.max_err_so3),
+                "estimated_scale": float(best.estimated_scale),
+                "scale_deviation": float(best.scale_dev),
+                "anisotropic_scale_deviation": float(best.aniso_dev),
+                "det_unconstrained": float(best.det_o3),
+                "det_rotation": float(np.linalg.det(t_best[:3, :3])),
+                "spread_ratio": float(best.spread_ratio),
+                "planarity_sv_ratio": float(best.planarity_sv_ratio),
+                "out_of_plane_sep_mm": float(best.out_of_plane_sep_mm),
+                "max_pair_distance_diff_mm": float(best.max_pair_diff_mm),
+                "second_best_rms_mm": second_rms,
+                "second_pose_angle_deg": second_ang,
+                "second_pose_shift_mm": second_shift,
+                "reflection_rms_mm": best_refl_rms,
+            })
+
+            secs = {"total": float(time.perf_counter() - t0)}
+            if reasons_out:
+                return DualScanMarkerProposal(
+                    STATUS_UNKNOWN, REVIEW_STATUS, None, t_best, (), (), None, None,
+                    tuple(reasons_out), base_metrics, secs,
+                )
+            return DualScanMarkerProposal(
+                STATUS_ESTIMATED,
+                REVIEW_STATUS,
+                t_best,
+                t_best,
+                out_cbct_idx,
+                out_dent_idx,
+                float(best.rms_so3),
+                float(best.max_err_so3),
+                (),
+                base_metrics,
+                secs,
+            )
+    except AutoRegError:
+        raise
+    except (RegistrationError, ValueError, TypeError, FloatingPointError, OverflowError, np.linalg.LinAlgError) as exc:
+        raise AutoRegError(f"Đăng ký Dual-Scan thất bại (fail-closed): {exc}") from exc
