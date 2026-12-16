@@ -222,12 +222,25 @@ def _input_volume(bundle: RealSampleBundle):
     return vol, None
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise RealSampleError(f"JSON chứa hằng số không hợp chuẩn: {token}")
+
+
+def _loads_strict_json(raw: Any, label: str) -> Any:
+    try:
+        return json.loads(raw, parse_constant=_reject_json_constant)
+    except RealSampleError:
+        raise
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise RealSampleError(f"Tệp JSON {label} không hợp lệ.") from exc
+
+
 def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
     hashes = man["sha256"]
     for name in ("meta.json", "arrays.npz"):
         if hashes.get(name) != _sha256(d / name):
             raise RealSampleError(f"Sai sha256 volume ở {name}")
-    info = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    info = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
     if not info.get("case_id") or not info.get("case_key"):
         raise RealSampleError("Thiếu ID ca")
     return {"case_id": info["case_id"], "case_key": info["case_key"],
@@ -241,7 +254,7 @@ def run_real_segmentation(
     check_cancelled(cancel_requested)
     requested_device = get_configured_device(device)
     bdir = real_bundle_dir(case_key)
-    man = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    man = _loads_strict_json((bdir / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
     identity = _identity(bdir, man)
     bundle = load_real_bundle(bdir)
     if bundle.case_key != case_key or bundle.case_id != identity["case_id"]:
@@ -305,7 +318,7 @@ def save_segmentation(
         (stage / "seg_meta.json").write_text(
             json.dumps(bound, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
         )
-        man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
         if any(meta.get(k) != v for k, v in _identity(d, man).items()):
             raise RealSampleError("Volume thay đổi trong khi phân đoạn")
         man["seg_input_sha256"] = meta["input_sha256"]
@@ -383,16 +396,13 @@ def load_segmentation(
     d = Path(bundle_dir)
     if not (d / "seg.npz").is_file():
         return None
-    man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
     identity = _identity(d, man)
     payload = {name: (d / name).read_bytes() for name in SEG_FILES}
     for name, data in payload.items():
         if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
             raise RealSampleError(f"Phân đoạn ca thật: sai sha256 ở {name}")
-    try:
-        meta = json.loads(payload["seg_meta.json"])
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise RealSampleError("Siêu dữ liệu phân đoạn (seg_meta.json) không hợp lệ.") from exc
+    meta = _loads_strict_json(payload["seg_meta.json"], "seg_meta.json")
     _model_version(meta)
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
@@ -407,7 +417,7 @@ def load_segmentation(
         raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
     check_cancelled(cancel_requested)
     masks = {}
-    dims = json.loads((d / "meta.json").read_text(encoding="utf-8"))["info"]["dims_kji"]
+    dims = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")["info"]["dims_kji"]
     with np.load(io.BytesIO(payload["seg.npz"]), allow_pickle=False) as npz:
         for name, key in LABEL_TO_MASK_KEY.items():
             field = f"mask__{key}"

@@ -292,12 +292,11 @@ def extract_markups_control_points_lps(markups_node: Any) -> np.ndarray:
     get_local = getattr(markups_node, "GetNthControlPointPosition", None)
     if callable(get_world):
         getter = get_world
-        if parent_tf is not None and callable(getattr(parent_tf, "GetMatrixTransformToWorld", None)):
+        if parent_tf is not None:
             try:
                 from .mrml_bridge import _parent_world_matrix_ras
+
                 _parent_world_matrix_ras(markups_node)
-            except ImportError:
-                pass
             except Exception as exc:
                 raise PanoStepError(f"Parent transform của markups_node không hợp lệ: {exc}") from exc
     elif callable(get_local):
@@ -321,16 +320,23 @@ def extract_markups_control_points_lps(markups_node: Any) -> np.ndarray:
     for idx in range(n_pts):
         if callable(get_status):
             st = get_status(idx)
+            if isinstance(st, (bool, np.bool_)):
+                raise PanoStepError(f"Trạng thái điểm thứ {idx} không hợp lệ (boolean)")
             if pos_defined is not None:
-                if st != pos_defined:
-                    raise PanoStepError(f"Điểm thứ {idx} chưa ở trạng thái PositionDefined")
-            else:
                 if (
-                    st == 0
+                    st != pos_defined
                     or (pos_undefined is not None and st == pos_undefined)
                     or (pos_preview is not None and st == pos_preview)
                 ):
-                    raise PanoStepError(f"Điểm thứ {idx} chưa được đặt tọa độ hợp lệ")
+                    raise PanoStepError(f"Điểm thứ {idx} chưa ở trạng thái PositionDefined")
+            else:
+                if (
+                    not isinstance(st, (int, np.integer))
+                    or int(st) != 2
+                    or (pos_undefined is not None and st == pos_undefined)
+                    or (pos_preview is not None and st == pos_preview)
+                ):
+                    raise PanoStepError(f"Điểm thứ {idx} chưa ở trạng thái PositionDefined (mã={st!r})")
         pos: List[Any] = [math.nan, math.nan, math.nan]
         try:
             ok = getter(idx, pos)
@@ -639,7 +645,9 @@ class PanoStepPresenter:
     def preview_from_markups(self, node: Any, volume: Volume, slab_mm: float) -> PanoStepState:
         """Rebuild a display-only draft without any tooth selection or review action."""
         self.reset()
-        if node.GetNumberOfDefinedControlPoints() != node.GetNumberOfControlPoints():
+        get_def = getattr(node, "GetNumberOfDefinedControlPoints", None)
+        get_tot = getattr(node, "GetNumberOfControlPoints", None)
+        if callable(get_def) and callable(get_tot) and get_def() != get_tot():
             raise PanoStepError("Cần đặt xong các điểm trên cung.")
         points = extract_markups_control_points_lps(node)
         state = self.run(points, volume, None, config=_preview_config(volume, points, slab_mm))

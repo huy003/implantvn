@@ -26,13 +26,39 @@ def _finite_float(value: Any, field_name: str) -> float:
     return out
 
 
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (str, bytes, bytearray)):
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    if hasattr(obj, "__len__") and hasattr(obj, "__getitem__"):
+        try:
+            return any(_has_bool_elements(obj[i]) for i in range(len(obj)))
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def _finite_vec3(value: Any, field_name: str) -> list:
-    if isinstance(value, (bool, np.bool_)) or np.iscomplexobj(value):
-        raise ToothIsolationError(f"{field_name} must be a finite 3-vector")
+    if (
+        value is None
+        or isinstance(value, (str, bytes, bytearray))
+        or _has_bool_elements(value)
+        or np.iscomplexobj(value)
+    ):
+        raise ToothIsolationError(f"{field_name} must be a finite 3-vector (booleans forbidden)")
     raw = np.asarray(value)
     if raw.dtype == np.dtype(bool):
         raise ToothIsolationError(f"{field_name} must not be boolean")
-    if raw.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw.flat):
+    if raw.dtype == object and any(_has_bool_elements(x) for x in raw.flat):
         raise ToothIsolationError(f"{field_name} must not contain booleans")
     try:
         arr = np.asarray(raw, dtype=np.float64)

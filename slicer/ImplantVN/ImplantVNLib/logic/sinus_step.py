@@ -520,14 +520,58 @@ def create_point_node(name: str) -> Any:
 
 
 def point_node_to_lps(node: Any) -> tuple[float, float, float] | None:
-    if node is None or node.GetScene() is None or node.GetNumberOfDefinedControlPoints() == 0:
+    if node is None or node.GetScene() is None:
         return None
-    if node.GetNumberOfDefinedControlPoints() != 1 or node.GetParentTransformNode() is not None:
+    raw_def = node.GetNumberOfDefinedControlPoints()
+    if isinstance(raw_def, (bool, np.bool_)) or not isinstance(raw_def, (int, np.integer)):
+        raise sinus.SinusError("Số điểm đánh dấu xác định không hợp lệ.")
+    n_def = int(raw_def)
+    if n_def == 0:
+        return None
+    get_total = getattr(node, "GetNumberOfControlPoints", None)
+    if not callable(get_total):
+        raise sinus.SinusError("Node điểm đánh dấu thiếu GetNumberOfControlPoints khả gọi.")
+    raw_tot = get_total()
+    if (
+        isinstance(raw_tot, (bool, np.bool_))
+        or not isinstance(raw_tot, (int, np.integer))
+        or n_def != 1
+        or int(raw_tot) != 1
+        or node.GetParentTransformNode() is not None
+    ):
         raise sinus.SinusError("Cần đúng một điểm đánh dấu trực tiếp trong hệ tọa độ CBCT.")
-    ras = [math.nan, math.nan, math.nan]
-    if not node.GetNthControlPointPositionWorld(0, ras):
+    get_status = getattr(node, "GetNthControlPointPositionStatus", None)
+    if callable(get_status):
+        st = get_status(0)
+        pos_defined = getattr(node, "PositionDefined", None)
+        pos_undefined = getattr(node, "PositionUndefined", None)
+        pos_preview = getattr(node, "PositionPreview", None)
+        if isinstance(st, (bool, np.bool_)):
+            raise sinus.SinusError("Trạng thái điểm đánh dấu không hợp lệ.")
+        if pos_defined is not None:
+            if (
+                st != pos_defined
+                or (pos_undefined is not None and st == pos_undefined)
+                or (pos_preview is not None and st == pos_preview)
+            ):
+                raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+        elif (
+            not isinstance(st, (int, np.integer))
+            or int(st) != 2
+            or (pos_undefined is not None and st == pos_undefined)
+            or (pos_preview is not None and st == pos_preview)
+        ):
+            raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+    ras: list[Any] = [math.nan, math.nan, math.nan]
+    ok = node.GetNthControlPointPositionWorld(0, ras)
+    if (
+        ok is False
+        or (isinstance(ok, (int, np.integer)) and int(ok) == 0)
+        or (ok is not True and not (isinstance(ok, (int, np.integer)) and int(ok) == 1))
+    ):
         raise sinus.SinusError("Không đọc được tọa độ điểm đánh dấu.")
-    return _vec3(mrml_bridge.points_ras_to_lps([ras])[0], "Điểm đánh dấu")
+    ras_clean = _vec3(ras, "Điểm đánh dấu")
+    return _vec3(mrml_bridge.points_ras_to_lps([ras_clean])[0], "Điểm đánh dấu")
 
 
 def volume_from_mrml(node: Any) -> Volume:

@@ -62,19 +62,26 @@ def _resolve_arch_frame(
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Build a right-handed SE(3)-invariant arch frame ``(origin, e_left, e_ant, e_sup)``.
 
-    Returns ``None`` (fail closed) when the dental point cloud has degenerate plane
-    orientation or symmetric/ambiguous anterior-posterior polarity without explicit axes.
+    Uses the 2D convex-hull area centroid in the occlusal plane and identifies ``-e_ant``
+    from the largest uninterrupted empty angular sector (posterior throat opening), making
+    polarity invariant to molar-vs-incisor voxel volume/thickness asymmetry. Returns ``None``
+    (fail closed) on degenerate planes, closed rings, unilateral fragments, or ambiguous openings.
     """
-    mu = pts.mean(axis=0)
-    rel = pts - mu
-    cov = (rel.T @ rel) / float(len(rel))
+    from scipy.spatial import ConvexHull
+
+    mu0 = pts.mean(axis=0)
+    rel0 = pts - mu0
+    cov = (rel0.T @ rel0) / float(len(rel0))
     evals, evecs = np.linalg.eigh(cov)  # ascending: evals[0] <= evals[1] <= evals[2]
-    if not np.all(np.isfinite(evals)) or float(evals[1]) <= 1e-6 or float(evals[0]) / float(evals[1]) >= 0.90:
+    if (
+        not np.all(np.isfinite(evals))
+        or float(evals[1]) <= 1e-6
+        or float(evals[0]) / float(evals[1]) >= 0.90
+        or float(evals[1]) / float(evals[2]) < 0.10
+    ):
         return None
 
     e_sup = evecs[:, 0].copy()
-    v1 = evecs[:, 1].copy()
-    v0 = evecs[:, 2].copy()
     ref_sup = _unit_vec3(superior_axis_lps, "superior_axis_lps") if superior_axis_lps is not None else np.array([0.0, 0.0, 1.0])
     sup_dot = float(e_sup @ ref_sup)
     if abs(sup_dot) < 0.5:
@@ -82,6 +89,44 @@ def _resolve_arch_frame(
     if sup_dot < 0.0:
         e_sup = -e_sup
 
+    b1 = evecs[:, 2] - float(evecs[:, 2] @ e_sup) * e_sup
+    b1_norm = float(np.linalg.norm(b1))
+    if not math.isfinite(b1_norm) or b1_norm <= 1e-6:
+        return None
+    b1 = b1 / b1_norm
+    b2 = np.cross(e_sup, b1)
+    b2_norm = float(np.linalg.norm(b2))
+    if not math.isfinite(b2_norm) or b2_norm <= 1e-6:
+        return None
+    b2 = b2 / b2_norm
+
+    xy0 = np.c_[rel0 @ b1, rel0 @ b2]
+    r0 = np.linalg.norm(xy0, axis=1)
+    r0_cap = float(np.percentile(r0, 99.0))
+    xy_hull = xy0[r0 <= r0_cap] if math.isfinite(r0_cap) and r0_cap > 0.0 else xy0
+    if len(xy_hull) < 3:
+        xy_hull = xy0
+    try:
+        hull = ConvexHull(xy_hull)
+    except Exception:  # noqa: BLE001 — collinear/planar-degenerate hull fails closed
+        return None
+    poly = xy_hull[hull.vertices]
+    if len(poly) < 3:
+        return None
+    x0, y0 = poly[:, 0], poly[:, 1]
+    x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+    cross = x0 * y1 - x1 * y0
+    area2 = float(np.sum(cross))
+    if not math.isfinite(area2) or abs(area2) <= 2.0:
+        return None
+    cx = float(np.sum((x0 + x1) * cross) / (3.0 * area2))
+    cy = float(np.sum((y0 + y1) * cross) / (3.0 * area2))
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return None
+    origin = mu0 + cx * b1 + cy * b2
+    d_xy = xy0 - np.array([cx, cy], dtype=np.float64)
+
+    keep: Optional[np.ndarray] = None
     if anterior_axis_lps is not None:
         a_ref = _unit_vec3(anterior_axis_lps, "anterior_axis_lps")
         a_proj = a_ref - float(a_ref @ e_sup) * e_sup
@@ -90,30 +135,50 @@ def _resolve_arch_frame(
             return None
         e_ant = a_proj / a_norm
     else:
-        p_plane = rel - np.outer(rel @ e_sup, e_sup)
-        rn = np.linalg.norm(p_plane, axis=1)
-        valid = rn > 1e-6
-        if int(valid.sum()) < 100:
+        rn = np.linalg.norm(d_xy, axis=1)
+        med_r = float(np.median(rn))
+        if not math.isfinite(med_r) or med_r <= 1.0:
             return None
-        rhat = p_plane[valid] / rn[valid, None]
-        m_vec = rhat.mean(axis=0)
-        r_bar = float(np.linalg.norm(m_vec))
-        if not math.isfinite(r_bar) or r_bar < 0.04:
+        keep = rn >= 0.35 * med_r
+        if int(keep.sum()) < 100:
             return None
-        m_hat = m_vec / r_bar
-        if float(evals[1]) / float(evals[2]) < 0.98:
-            d0 = float(m_hat @ v0)
-            d1 = float(m_hat @ v1)
-            if abs(abs(d0) - abs(d1)) < 0.08:
-                return None
-            v_ap = v0 if abs(d0) >= abs(d1) else v1
-            e_ant = v_ap if float(m_hat @ v_ap) >= 0.0 else -v_ap
-        elif r_bar >= 0.12:
-            e_ant = m_hat
-        else:
+        ang = np.sort(np.arctan2(d_xy[keep, 1], d_xy[keep, 0]))
+        link_rad = np.deg2rad(3.0)
+        splits = np.flatnonzero(np.diff(ang) > link_rad) + 1
+        clusters = list(np.split(ang, splits))
+        if len(clusters) > 1 and (float(ang[0]) + 2.0 * math.pi - float(ang[-1])) <= link_rad:
+            clusters[0] = np.r_[clusters[-1] - 2.0 * math.pi, clusters[0]]
+            clusters.pop()
+        min_cluster_pts = max(10, int(0.005 * len(ang)))
+        clusters = [c for c in clusters if len(c) >= min_cluster_pts]
+        if not clusters:
             return None
+        voids: List[Tuple[float, float]] = []
+        for idx, c_cur in enumerate(clusters):
+            end_cur = float(c_cur[-1])
+            start_nxt = float(clusters[(idx + 1) % len(clusters)][0])
+            if idx + 1 == len(clusters):
+                start_nxt += 2.0 * math.pi
+            v_width = start_nxt - end_cur
+            v_mid = end_cur + 0.5 * v_width
+            voids.append((v_width, v_mid))
+        voids.sort(key=lambda item: item[0], reverse=True)
+        top1_void, top1_mid = voids[0]
+        top2_void = voids[1][0] if len(voids) > 1 else 0.0
+        if (
+            not math.isfinite(top1_void)
+            or top1_void < np.deg2rad(50.0)
+            or top1_void > np.deg2rad(250.0)
+            or (top1_void - top2_void) < np.deg2rad(12.0)
+        ):
+            return None
+        ant_2d = -np.array([math.cos(top1_mid), math.sin(top1_mid)], dtype=np.float64)
+        e_ant = ant_2d[0] * b1 + ant_2d[1] * b2
         e_ant = e_ant - float(e_ant @ e_sup) * e_sup
-        e_ant /= float(np.linalg.norm(e_ant))
+        e_ant_norm = float(np.linalg.norm(e_ant))
+        if not math.isfinite(e_ant_norm) or e_ant_norm <= 1e-6:
+            return None
+        e_ant /= e_ant_norm
 
     e_left = np.cross(e_sup, e_ant)
     l_norm = float(np.linalg.norm(e_left))
@@ -123,7 +188,16 @@ def _resolve_arch_frame(
     # Verify right-handed LPS anatomical basis: det([e_left, -e_ant, e_sup]) == +1.
     if float(np.linalg.det(np.column_stack((e_left, -e_ant, e_sup)))) <= 0.999:
         return None
-    return mu, e_left, e_ant, e_sup
+    if anterior_axis_lps is None and keep is not None:
+        rel_c = pts[keep] - origin
+        th_all = np.arctan2(rel_c @ e_left, rel_c @ e_ant)
+        if (
+            float(np.mean(np.abs(th_all) > np.deg2rad(155.0))) > 0.01
+            or float(np.mean(np.abs(th_all) > np.deg2rad(135.0))) > 0.20
+            or float(np.mean(np.abs(th_all) <= np.deg2rad(90.0))) < 0.25
+        ):
+            return None
+    return origin, e_left, e_ant, e_sup
 
 
 def _fdi(jaw: str, side: str, k: int) -> int:
@@ -196,11 +270,17 @@ def suggest_edentulous_site(
     sx = np.bincount(ib, weights=xy[:, 0], minlength=nb)
     sy = np.bincount(ib, weights=xy[:, 1], minlength=nb)
     occ = np.flatnonzero(cnt > 0)
+    mid_target = 0.5 * float(nb - 1)
+    if len(occ) < 2 or not (float(occ[0]) <= mid_target <= float(occ[-1])):
+        return {
+            "ok": False, "ambiguous": True, "gaps": [], "suggested_fdi": None,
+            "evidence_vi": "Cung hàm không phủ qua đường giữa hai bên: bác sĩ tự chọn vị trí FDI.",
+            "label_vi": SUGGEST_LABEL_VI, "voxels": int(len(kji)), "jaw": jaw,
+        }
     cen = np.c_[sx[occ] / cnt[occ], sy[occ] / cnt[occ]]  # trọng tâm mỗi bin góc, theo thứ tự quanh cung
     seg = np.linalg.norm(np.diff(cen, axis=0), axis=1)
     arc = np.r_[0.0, np.cumsum(seg)]  # chiều dài cung (mm) theo polyline thật
-    mid_bin = int(np.argmin(np.abs(occ - (nb // 2))))  # bin gần đường giữa nhất
-    s_mid = arc[mid_bin]
+    s_mid = float(np.interp(mid_target, occ.astype(np.float64), arc))
     gaps: List[Dict[str, Any]] = []
     for n in range(len(occ) - 1):
         if occ[n + 1] - occ[n] <= 1:
@@ -220,13 +300,14 @@ def suggest_edentulous_site(
             "suggested_fdi": _fdi(jaw, side, k) if k is not None else None,
             "plausible_missing_tooth": bool(width >= _MIN_GAP_MM),
         })
-    cands = [g for g in gaps if g["plausible_missing_tooth"] and g["suggested_fdi"] is not None]
-    ambiguous = len(cands) > 1
-    best = cands[0] if len(cands) == 1 else None
+    plausible_gaps = [g for g in gaps if g["plausible_missing_tooth"]]
+    cands = [g for g in plausible_gaps if g["suggested_fdi"] is not None]
+    ambiguous = len(plausible_gaps) > 1
+    best = cands[0] if (len(plausible_gaps) == 1 and len(cands) == 1) else None
     if ambiguous:
-        fdis = ", ".join(str(g["suggested_fdi"]) for g in cands)
+        fdis = ", ".join(str(g["suggested_fdi"]) if g["suggested_fdi"] is not None else "ngoài bảng" for g in plausible_gaps)
         ev = (
-            f"Phát hiện {len(cands)} khe mất răng khả dĩ cạnh tranh ({fdis}) — "
+            f"Phát hiện {len(plausible_gaps)} khe mất răng khả dĩ cạnh tranh ({fdis}) — "
             f"trạng thái mơ hồ, không tự chọn ({SUGGEST_LABEL_VI}; bác sĩ tự chọn vị trí FDI)."
         )
     elif best is None:

@@ -68,8 +68,36 @@ _PATH_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOWS_RESERVED_STEMS = frozenset(
-    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
 )
+_WINDOWS_ILLEGAL_STEM_CHARS = frozenset('<>:"/\\|?*')
+
+
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
 
 
 class MeshIOStepError(RuntimeError):
@@ -136,28 +164,27 @@ def _safe_source_label(
 
 
 def validate_single_segment_stem(stem: Any) -> str:
-    """Chặn đường dẫn thoát thư mục (``../outside``, ``/``, ``\\``, ``:``, tên thiết bị Windows, dấu chấm cuối)."""
+    """Chặn đường dẫn thoát thư mục, ký tự cấm Windows (``* ? < > | " : / \\``), ký tự điều khiển, tên thiết bị."""
     if not isinstance(stem, str):
         raise MeshIOStepError("Tên gốc tệp (stem) phải là chuỗi hợp lệ.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stem):
+        raise MeshIOStepError("Tên gốc tệp (stem) không được chứa ký tự điều khiển ASCII.")
     if stem != stem.rstrip():
         raise MeshIOStepError("Tên gốc tệp (stem) không được kết thúc bằng khoảng trắng.")
     clean = stem.strip()
-    base_before_dot = clean.split(".", 1)[0].rstrip().upper() if clean else ""
+    base_before_dot = clean.split(".", 1)[0].rstrip(" .").upper() if clean else ""
     if (
         not clean
         or clean in (".", "..")
         or ".." in clean
         or clean.endswith(".")
-        or "/" in clean
-        or "\\" in clean
-        or ":" in clean
-        or "\x00" in clean
+        or any(ch in _WINDOWS_ILLEGAL_STEM_CHARS for ch in clean)
         or Path(clean).name != clean
         or len(Path(clean).parts) != 1
         or clean.upper() in _WINDOWS_RESERVED_STEMS
         or base_before_dot in _WINDOWS_RESERVED_STEMS
     ):
-        raise MeshIOStepError("Tên gốc tệp (stem) phải là một đoạn tên hợp lệ, không chứa đường dẫn hay '..'.")
+        raise MeshIOStepError("Tên gốc tệp (stem) phải là một đoạn tên hợp lệ, không chứa ký tự cấm hay '..'.")
     return clean
 
 
@@ -749,17 +776,36 @@ def mesh_to_mrml_model_node(
     save_with_scene: bool = False,
 ) -> Any:
     """Tạo ``vtkMRMLModelNode`` trong Slicer RAS từ ``CBCT_LPS`` giữ nguyên độ chính xác ``float64``."""
-    import slicer  # type: ignore
-    import vtk  # type: ignore
-    from vtk.util import numpy_support  # type: ignore
-
     safe_name = _safe_source_label(name, fallback="ImplantVN_Mesh_IO_ESTIMATED")
-    verts = np.ascontiguousarray(vertices_lps, dtype=np.float64)
-    tris = np.ascontiguousarray(faces, dtype=np.int64)
+    if _has_bool_elements(vertices_lps) or np.iscomplexobj(vertices_lps):
+        raise MeshIOStepError(f"{safe_name}: đỉnh CBCT_LPS không chấp nhận kiểu boolean hoặc số phức.")
+    if _has_bool_elements(faces) or np.iscomplexobj(faces):
+        raise MeshIOStepError(f"{safe_name}: mặt tam giác không chấp nhận kiểu boolean hoặc số phức.")
+    try:
+        verts = np.ascontiguousarray(vertices_lps, dtype=np.float64)
+        raw_faces = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise MeshIOStepError(f"{safe_name}: không chuyển đổi được mảng đỉnh/mặt hợp lệ.") from exc
+    if raw_faces.dtype.kind not in "iu":
+        raise MeshIOStepError(f"{safe_name}: chỉ số mặt tam giác phải là số nguyên (không nhận float).")
+    tris = np.ascontiguousarray(raw_faces, dtype=np.int64)
     if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) == 0 or not np.all(np.isfinite(verts)):
         raise MeshIOStepError(f"{safe_name}: đỉnh CBCT_LPS phải có dạng (N, 3) hữu hạn và khác rỗng.")
     if tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0 or int(tris.min()) < 0 or int(tris.max()) >= len(verts):
         raise MeshIOStepError(f"{safe_name}: mặt tam giác không hợp lệ.")
+    if _has_bool_elements(color) or _has_bool_elements(opacity) or np.iscomplexobj(color) or np.iscomplexobj(opacity):
+        raise MeshIOStepError(f"{safe_name}: color/opacity không chấp nhận kiểu boolean hoặc số phức.")
+    try:
+        rgb = np.asarray(color, dtype=np.float64)
+        op_val = float(opacity)
+    except (TypeError, ValueError) as exc:
+        raise MeshIOStepError(f"{safe_name}: color/opacity phải là số thực hữu hạn.") from exc
+    if rgb.shape != (3,) or not np.all(np.isfinite(rgb)) or not math.isfinite(op_val):
+        raise MeshIOStepError(f"{safe_name}: color/opacity phải hữu hạn.")
+
+    import slicer  # type: ignore
+    import vtk  # type: ignore
+    from vtk.util import numpy_support  # type: ignore
 
     ras = np.ascontiguousarray(frames.lps_to_ras_points(verts), dtype=np.float64)
     points = vtk.vtkPoints()

@@ -12,9 +12,9 @@ import numpy as np
 from ivn import canal, frames, safety_link
 from ivn.canal import CanalClearance, CanalPath, implant_canal_clearance_mm
 from ivn.decision.model import DecisionError, ImplantPlan
-from ivn.geom.grid import GeometryError, assert_affine_matches
+from ivn.geom.grid import GeometryError, assert_affine_matches, validate_voxel_affine
 
-from .mrml_bridge import _parent_world_matrix_ras, ijk_ras_to_ijk_lps
+from .mrml_bridge import _has_bool_elements, _parent_world_matrix_ras, ijk_ras_to_ijk_lps
 
 STEP_INDEX = 3
 ARTIFACT_ID = "anatomy_canal"
@@ -30,14 +30,26 @@ GEOMETRY_ERRORS = (CanalStepError, frames.FrameError, GeometryError)
 
 def _check_fov(points_lps: np.ndarray, affine_lps: np.ndarray, extent: Any) -> None:
     """Check continuous IJK against the actual inclusive VTK extent, without rounding."""
+    if (
+        _has_bool_elements(points_lps)
+        or _has_bool_elements(affine_lps)
+        or _has_bool_elements(extent)
+        or np.iscomplexobj(points_lps)
+        or np.iscomplexobj(affine_lps)
+        or np.iscomplexobj(extent)
+    ):
+        raise CanalStepError("Dữ liệu điểm, affine hoặc FOV CBCT không chấp nhận boolean hoặc số phức.")
     try:
-        aff = np.asarray(affine_lps, dtype=np.float64)
+        aff = validate_voxel_affine(affine_lps, name="affine_lps")
+    except GeometryError as exc:
+        raise CanalStepError("Hệ tọa độ affine CBCT không hợp lệ hoặc bị phản xạ.") from exc
+    try:
         pts = np.asarray(points_lps, dtype=np.float64)
         bounds = np.asarray(extent, dtype=np.float64).reshape(3, 2)
     except (TypeError, ValueError) as exc:
-        raise CanalStepError("Dữ liệu affine hoặc FOV CBCT không hợp lệ.") from exc
-    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)) or not np.all(np.isfinite(bounds)):
-        raise CanalStepError("Hệ tọa độ affine hoặc FOV CBCT không hữu hạn.")
+        raise CanalStepError("Dữ liệu điểm hoặc FOV CBCT không hợp lệ.") from exc
+    if not np.all(np.isfinite(bounds)) or np.any(bounds[:, 0] > bounds[:, 1]):
+        raise CanalStepError("Giới hạn FOV CBCT không hữu hạn hoặc bị đảo cận.")
     if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
         raise CanalStepError("Điểm điều khiển ống thần kinh không hữu hạn.")
     try:
@@ -136,12 +148,20 @@ def build_canal_draft(points: Any, radius_mm: float, *, input_frame: str) -> Can
 
 def tube_polydata_ras(draft: CanalDraft) -> Any:
     """Build the display tube in world RAS using Slicer's VTK pipeline."""
+    if _has_bool_elements(draft.path.radii_mm) or np.iscomplexobj(draft.path.radii_mm):
+        raise CanalStepError("Bán kính ống thần kinh không chấp nhận boolean hoặc số phức.")
+    radii = np.asarray(draft.path.radii_mm, dtype=np.float64)
+    if radii.size < 1 or not np.all(np.isfinite(radii)) or np.any(radii <= 0.0):
+        raise CanalStepError("Bán kính ống thần kinh phải hữu hạn dương.")
+    if float(np.ptp(radii)) > 1e-6:
+        raise CanalStepError("tube_polydata_ras yêu cầu bán kính ống thần kinh đồng nhất.")
+    ras = frames.lps_to_ras_points(draft.centerline_lps)
+
     import vtk  # type: ignore
 
     points = vtk.vtkPoints()
     points.SetDataTypeToDouble()
     line = vtk.vtkPolyLine()
-    ras = frames.lps_to_ras_points(draft.centerline_lps)
     line.GetPointIds().SetNumberOfIds(len(ras))
     for index, point in enumerate(ras):
         points.InsertNextPoint(*point)
@@ -151,12 +171,6 @@ def tube_polydata_ras(draft: CanalDraft) -> Any:
     centerline = vtk.vtkPolyData()
     centerline.SetPoints(points)
     centerline.SetLines(cells)
-
-    radii = np.asarray(draft.path.radii_mm, dtype=np.float64)
-    if radii.size < 1 or not np.all(np.isfinite(radii)) or np.any(radii <= 0.0):
-        raise CanalStepError("Bán kính ống thần kinh phải hữu hạn dương.")
-    if float(np.ptp(radii)) > 1e-6:
-        raise CanalStepError("tube_polydata_ras yêu cầu bán kính ống thần kinh đồng nhất.")
     tube = vtk.vtkTubeFilter()
     tube.SetInputData(centerline)
     tube.SetRadius(float(radii[0]))

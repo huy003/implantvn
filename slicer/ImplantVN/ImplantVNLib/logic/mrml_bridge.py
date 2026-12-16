@@ -87,45 +87,122 @@ def ijk_lps_to_ijk_ras(m_ijk_to_lps: np.ndarray) -> np.ndarray:
     return m_ras
 
 
+def _validate_points_array(pts: Any, name: str) -> np.ndarray:
+    if (
+        pts is None
+        or isinstance(pts, (str, bytes, bytearray))
+        or _has_bool_elements(pts)
+        or np.iscomplexobj(pts)
+    ):
+        raise FrameError(f"{name}: không chấp nhận tọa độ điểm boolean, chuỗi hoặc số phức")
+    try:
+        arr = np.asarray(pts, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise FrameError(f"{name}: phải là tọa độ điểm 3D hữu hạn") from exc
+    if not (arr.shape == (3,) or (arr.ndim == 2 and arr.shape[1] == 3)) or not np.all(np.isfinite(arr)):
+        raise FrameError(f"{name}: phải có shape (3,) hoặc (N, 3) hữu hạn")
+    return arr
+
+
+class _FallbackVTKMatrix4x4:
+    """Pure-Python vtkMatrix4x4-compatible buffer for headless parent-transform validation."""
+
+    def __init__(self) -> None:
+        self._m = np.eye(4, dtype=float)
+
+    def Identity(self) -> None:
+        self._m[:] = np.eye(4, dtype=float)
+
+    def Zero(self) -> None:
+        self._m[:] = 0.0
+
+    def SetElement(self, r: int, c: int, val: float) -> None:
+        if isinstance(val, (bool, np.bool_)):
+            raise TypeError("vtkMatrix4x4 element cannot be bool")
+        self._m[int(r), int(c)] = float(val)
+
+    def GetElement(self, r: int, c: int) -> float:
+        return float(self._m[int(r), int(c)])
+
+    def DeepCopy(self, seq: Any) -> None:
+        if hasattr(seq, "GetElement"):
+            for r in range(4):
+                for c in range(4):
+                    self._m[r, c] = float(seq.GetElement(r, c))
+        else:
+            if _has_bool_elements(seq):
+                raise TypeError("vtkMatrix4x4 DeepCopy cannot accept bool")
+            arr = np.asarray(seq, dtype=float).reshape(4, 4)
+            self._m[:] = arr
+
+
 def transform_ras_to_lps(m_ras: np.ndarray, *, name: str = "mrml_transform") -> np.ndarray:
     """Convert a rigid 4x4 RAS world transform to CBCT_LPS via ``ivn.frames``."""
-    assert_rigid(m_ras, name=f"{name}_ras")
-    m_lps = ras_to_lps_matrix(m_ras)
+    clean_ras = _validate_homogeneous_4x4(m_ras, f"{name}_ras")
+    assert_rigid(clean_ras, name=f"{name}_ras")
+    m_lps = ras_to_lps_matrix(clean_ras)
     assert_rigid(m_lps, name=f"{name}_lps")
     return m_lps
 
 
 def transform_lps_to_ras(m_lps: np.ndarray, *, name: str = "lps_transform") -> np.ndarray:
     """Convert a rigid 4x4 CBCT_LPS world transform to Slicer RAS via ``ivn.frames``."""
-    assert_rigid(m_lps, name=f"{name}_lps")
-    m_ras = lps_to_ras_matrix(m_lps)
+    clean_lps = _validate_homogeneous_4x4(m_lps, f"{name}_lps")
+    assert_rigid(clean_lps, name=f"{name}_lps")
+    m_ras = lps_to_ras_matrix(clean_lps)
     assert_rigid(m_ras, name=f"{name}_ras")
     return m_ras
 
 
 def points_ras_to_lps(pts_ras: Sequence[Sequence[float]]) -> np.ndarray:
     """Convert ``(N, 3)`` RAS points to ``CBCT_LPS`` via ``ivn.frames``."""
-    return ras_to_lps_points(pts_ras)
+    return ras_to_lps_points(_validate_points_array(pts_ras, "points_ras"))
 
 
 def points_lps_to_ras(pts_lps: Sequence[Sequence[float]]) -> np.ndarray:
     """Convert ``(N, 3)`` ``CBCT_LPS`` points to Slicer RAS via ``ivn.frames``."""
-    return lps_to_ras_points(pts_lps)
+    return lps_to_ras_points(_validate_points_array(pts_lps, "points_lps"))
 
 
 def _parent_world_matrix_ras(node: Any) -> Optional[np.ndarray]:
-    import slicer  # type: ignore
-    import vtk  # type: ignore
-
-    parent_tf = node.GetParentTransformNode()
+    get_parent = getattr(node, "GetParentTransformNode", None)
+    if not callable(get_parent):
+        return None
+    parent_tf = get_parent()
     if parent_tf is None:
         return None
-    parent_vtk = vtk.vtkMatrix4x4()
-    if not parent_tf.GetMatrixTransformToWorld(parent_vtk):
+    get_to_world = getattr(parent_tf, "GetMatrixTransformToWorld", None)
+    if not callable(get_to_world):
+        raise FrameError(
+            "Parent transform thiếu GetMatrixTransformToWorld khả gọi — từ chối để tránh sai lệch hình học"
+        )
+    try:
+        import vtk  # type: ignore
+
+        parent_vtk: Any = vtk.vtkMatrix4x4()
+    except ImportError:
+        parent_vtk = _FallbackVTKMatrix4x4()
+
+    try:
+        ok = get_to_world(parent_vtk)
+    except Exception as exc:
+        raise FrameError(f"Không đọc được ma trận tuyến tính từ parent transform: {exc}") from exc
+    if (
+        ok is False
+        or (isinstance(ok, (int, np.integer)) and int(ok) == 0)
+        or not ok
+    ):
         raise FrameError(
             "Parent transform không phải biến đổi tuyến tính — từ chối để tránh sai lệch hình học"
         )
-    m_parent = np.array(slicer.util.arrayFromVTKMatrix(parent_vtk), dtype=float, copy=True)
+    try:
+        m_parent = np.array(
+            [[float(parent_vtk.GetElement(r, c)) for c in range(4)] for r in range(4)],
+            dtype=float,
+        )
+    except Exception as exc:
+        raise FrameError(f"Ma trận parent transform không hợp lệ: {exc}") from exc
+    _validate_homogeneous_4x4(m_parent, "parent_transform_ras")
     assert_rigid(m_parent, name="parent_transform_ras")
     return m_parent
 
@@ -255,10 +332,19 @@ def model_node_from_mesh_lps(
         raise FrameError(f"{name}: vertices phải là (N, 3) hữu hạn")
     if tris.ndim != 2 or tris.shape[1] != 3 or tris.size == 0 or tris.min() < 0 or tris.max() >= len(verts):
         raise FrameError(f"{name}: faces phải là (M, 3) với chỉ số hợp lệ")
-    if _has_bool_elements(color_rgb) or _has_bool_elements(opacity):
-        raise FrameError(f"{name}: color_rgb/opacity không chấp nhận kiểu boolean")
-    rgb = np.asarray(color_rgb, dtype=float)
-    if rgb.shape != (3,) or not np.all(np.isfinite(rgb)) or not math.isfinite(float(opacity)):
+    if (
+        _has_bool_elements(color_rgb)
+        or _has_bool_elements(opacity)
+        or np.iscomplexobj(color_rgb)
+        or np.iscomplexobj(opacity)
+    ):
+        raise FrameError(f"{name}: color_rgb/opacity không chấp nhận kiểu boolean hoặc số phức")
+    try:
+        rgb = np.asarray(color_rgb, dtype=float)
+        op_val = float(opacity)
+    except (TypeError, ValueError) as exc:
+        raise FrameError(f"{name}: color_rgb và opacity phải là số thực hữu hạn") from exc
+    if rgb.shape != (3,) or not np.all(np.isfinite(rgb)) or not math.isfinite(op_val):
         raise FrameError(f"{name}: color_rgb và opacity phải hữu hạn")
     verts_ras = points_lps_to_ras(verts)
 

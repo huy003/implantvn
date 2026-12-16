@@ -598,3 +598,469 @@ def test_p1_6_sinus_step_rejects_bool_inputs() -> None:
         sinus_step.with_ridge_probe(spec, object(), coronal_offset_mm=True, air_gv=-1000.0, cancellous_gv=200.0)
     with pytest.raises(ValueError):
         sinus_step.with_ridge_probe(spec, object(), coronal_offset_mm=2.0, air_gv=True, cancellous_gv=200.0)
+
+
+# =============================================================================
+# 9. AUDIT_V2154 Regression Suite: P0-1, P1-1..P1-3, P2-1..P2-6, P3-1..P3-3
+# =============================================================================
+
+
+def _se3_yaw_shift(yaw_deg: float, shift_mm: Tuple[float, float, float] = (1000.0, -750.0, 320.0)) -> np.ndarray:
+    rad = np.deg2rad(yaw_deg)
+    t = np.eye(4, dtype=np.float64)
+    t[:3, :3] = np.array(
+        [[math.cos(rad), -math.sin(rad), 0.0], [math.sin(rad), math.cos(rad), 0.0], [0.0, 0.0, 1.0]]
+    )
+    t[:3, 3] = shift_mm
+    return t
+
+
+def _build_wheeler_14tooth_mandible_missing_46() -> Tuple[np.ndarray, np.ndarray]:
+    """Discrete 14-tooth Wheeler mandible (47..41, 31..37) on circular arch r=22mm, missing ONLY FDI 46."""
+    widths = (5.0, 5.5, 7.0, 7.0, 7.0, 11.0, 10.5)
+    r_mm = 22.0
+    mask = np.zeros((40, 140, 140), dtype=bool)
+    for side_sgn in (-1.0, 1.0):  # -1 = patient right (Q4), +1 = patient left (Q3)
+        s_cum = 0.0
+        for idx, w in enumerate(widths):
+            s_center = s_cum + 0.5 * w
+            s_cum += w
+            if side_sgn < 0.0 and idx == 5:  # missing ONLY right first molar FDI 46
+                continue
+            theta = side_sgn * (s_center / r_mm)
+            cx = 35.0 + r_mm * math.sin(theta)
+            cy = 40.0 - r_mm * math.cos(theta)
+            bl = 5.5 if idx >= 5 else (4.0 if idx >= 3 else 3.2)
+            md = 0.46 * w
+            hz = 11.0 if idx >= 5 else 8.0
+            i0, i1 = max(0, int((cx - 8.0) / 0.5)), min(140, int((cx + 8.0) / 0.5))
+            j0, j1 = max(0, int((cy - 8.0) / 0.5)), min(140, int((cy + 8.0) / 0.5))
+            ii, jj = np.meshgrid(np.arange(i0, i1), np.arange(j0, j1), indexing="xy")
+            xx, yy = ii * 0.5 - cx, jj * 0.5 - cy
+            ur = xx * math.sin(theta) - yy * math.cos(theta)
+            ut = xx * math.cos(theta) + yy * math.sin(theta)
+            inside = (ur / (0.5 * bl)) ** 2 + (ut / md) ** 2 <= 1.0
+            k_hi = 10 + int(round(hz / 0.5))
+            mask[10:k_hi, j0:j1, i0:i1][:, inside] = True
+    return mask, np.diag([0.5, 0.5, 0.5, 1.0])
+
+
+def test_audit_p0_1_repro_a_thicker_molar_elliptical_mandible_no_q4_to_q3_flip() -> None:
+    m = np.zeros((40, 120, 120), dtype=bool)
+    for deg in np.arange(-105.0, 105.0, 0.15):
+        if -85.0 <= deg <= -63.0:
+            continue  # ONLY right Q4 missing molar (x < 0)
+        t = np.deg2rad(deg)
+        boost = 1.5 if abs(deg) > 50.0 else 1.0
+        z_hi = 10 + int(round(6 * boost))
+        for dr in np.arange(-4.0 * boost, 4.0 * boost, 0.5):
+            i = int(round(60.0 + (32.0 + dr) * math.sin(t)))
+            j = int(round(100.0 - (44.0 + dr) * math.cos(t)))
+            m[10:z_hi, j, i] = True
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+
+    r_ctrl = real_fdi.suggest_edentulous_site(m, aff, "lower", anterior_axis_lps=(0.0, -1.0, 0.0))
+    assert r_ctrl["ok"] is True and r_ctrl["ambiguous"] is False
+    assert r_ctrl["suggested_fdi"] is not None and r_ctrl["suggested_fdi"] // 10 == 4
+
+    for yaw_deg in (0.0, 45.0, 60.0, 135.0, 180.0, 270.0):
+        tf = _se3_yaw_shift(yaw_deg) if yaw_deg != 0.0 else np.eye(4, dtype=np.float64)
+        r_auto = real_fdi.suggest_edentulous_site(m, tf @ aff, "lower")
+        assert r_auto["ok"] is True
+        assert r_auto["ambiguous"] is False
+        assert r_auto["suggested_fdi"] == r_ctrl["suggested_fdi"]
+        assert r_auto["suggested_fdi"] // 10 == 4  # Q4 right, NEVER contralateral 35/36!
+        assert r_auto["gaps"][0]["side"] == "right"
+
+
+def test_audit_p0_1_repro_b_discrete_14tooth_wheeler_mandible_missing_46_all_yaws() -> None:
+    m46, aff = _build_wheeler_14tooth_mandible_missing_46()
+    for yaw_deg in (0.0, 45.0, 60.0, 135.0, 180.0, 270.0):
+        tf = _se3_yaw_shift(yaw_deg)
+        res = real_fdi.suggest_edentulous_site(m46, tf @ aff, "lower")
+        assert res["ok"] is True
+        assert res["ambiguous"] is False
+        assert res["suggested_fdi"] == 46  # exact FDI 46 (Q4), NEVER 35/36!
+        assert res["gaps"][0]["side"] == "right"
+
+    # Stray small noise speckle (12 voxels) inside posterior throat must not split void or flip side
+    m_noisy = m46.copy()
+    m_noisy[12:15, 108:110, 69:71] = True
+    res_noisy = real_fdi.suggest_edentulous_site(m_noisy, aff, "lower")
+    assert res_noisy["ok"] is True and res_noisy["suggested_fdi"] == 46
+
+
+def test_audit_p0_1_uniform_arch_with_anterior_and_q4_gaps_fails_closed_ambiguous() -> None:
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    for ant_gap, q4_gap in (((-30.0, 30.0), (-85.0, -65.0)), ((-40.0, 40.0), (-105.0, -85.0))):
+        m = np.zeros((30, 160, 160), dtype=bool)
+        for deg in np.arange(-135.0, 135.0, 0.15):
+            if (ant_gap[0] <= deg <= ant_gap[1]) or (q4_gap[0] <= deg <= q4_gap[1]):
+                continue
+            t = np.deg2rad(deg)
+            for r in np.arange(36.0, 46.0, 0.5):
+                i = int(round(80.0 + r * math.sin(t)))
+                j = int(round(80.0 - r * math.cos(t)))
+                m[10:16, j, i] = True
+        for yaw_deg in (0.0, 90.0, 180.0):
+            res = real_fdi.suggest_edentulous_site(m, _se3_yaw_shift(yaw_deg) @ aff, "lower")
+            assert res["ok"] is False
+            assert res["ambiguous"] is True
+            assert res["suggested_fdi"] is None
+
+
+def test_audit_p1_1_ios_is_open_rejects_inverted_and_mixed_orientation_closed_shells() -> None:
+    v_pos, f_pos = _valid_closed_tetrahedron()  # +166.67 mm³
+    f_inv = f_pos[:, [0, 2, 1]].copy()  # -166.67 mm³
+
+    with pytest.raises(IOSCloseError):
+        ios_close_step.is_open(v_pos, f_inv)
+    b_inv = SimpleNamespace(meshes=[MeshData("inv", v_pos, f_inv)], meta={}, cad_meshes={})
+    assert ios_close_step.close_bundle_meshes(b_inv)["inv"]["status"] == "UNKNOWN"
+    assert ios_close_step.cad_mesh_for(b_inv, "inv") is None
+
+    # Mixed-orientation 2-shell closed mesh: +1333.33 mm³ shell + -166.67 mm³ shell (net +1166.67 mm³)
+    v_big = v_pos * 2.0 + np.array([50.0, 0.0, 0.0])  # +1333.33 mm³
+    v_mix = np.vstack([v_big, v_pos])
+    f_mix = np.vstack([f_pos, f_inv + len(v_big)])
+    with pytest.raises(IOSCloseError):
+        ios_close_step.is_open(v_mix, f_mix)
+    b_mix = SimpleNamespace(meshes=[MeshData("mix", v_mix, f_mix)], meta={}, cad_meshes={})
+    assert ios_close_step.close_bundle_meshes(b_mix)["mix"]["status"] == "UNKNOWN"
+    assert ios_close_step.cad_mesh_for(b_mix, "mix") is None
+
+    # Disjoint outward 2-shell closed mesh (+1333.33 mm³ and +166.67 mm³) stays valid closed
+    f_two_pos = np.vstack([f_pos, f_pos + len(v_big)])
+    assert ios_close_step.is_open(v_mix, f_two_pos) is False
+
+
+def test_audit_p1_2_ios_is_open_rejects_unwelded_stl_soup_defects_and_zero_area() -> None:
+    # Unwelded STL-soup 3-face non-manifold T-junction (exact and 5e-10*scale jittered)
+    v_tj = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0], [5.0, 5.0, -5.0]])
+    f_tj = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]], dtype=np.int64)
+    v_tj_soup = v_tj[f_tj].reshape(-1, 3)
+    f_tj_soup = np.arange(len(v_tj_soup), dtype=np.int64).reshape(-1, 3)
+    v_tj_jitter = v_tj_soup.copy()
+    v_tj_jitter[3] += np.array([2e-9, -1e-9, 1e-9])  # <= 1e-9 * max(1, 10) = 1e-8
+
+    # Unwelded STL-soup 2-face zero-volume double sheet (opposite & identical winding)
+    v_tri = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
+    f_ds_opp = np.array([[0, 1, 2], [0, 2, 1]], dtype=np.int64)
+    v_ds_soup = v_tri[f_ds_opp].reshape(-1, 3)
+    f_ds_soup = np.arange(len(v_ds_soup), dtype=np.int64).reshape(-1, 3)
+    f_ds_same = np.array([[0, 1, 2], [0, 1, 2]], dtype=np.int64)
+    v_ds_same_soup = v_tri[f_ds_same].reshape(-1, 3)
+
+    # 0-area collinear triangle
+    v_col = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    f_col = np.array([[0, 1, 2]], dtype=np.int64)
+
+    # Unwelded STL-soup closed tetrahedron (disconnected raw soup)
+    v_tet, f_tet = _valid_closed_tetrahedron()
+    v_tet_soup = v_tet[f_tet].reshape(-1, 3)
+    f_tet_soup = np.arange(len(v_tet_soup), dtype=np.int64).reshape(-1, 3)
+
+    for tag, vs, fs in (
+        ("tj_soup", v_tj_soup, f_tj_soup),
+        ("tj_jitter", v_tj_jitter, f_tj_soup),
+        ("ds_opp_soup", v_ds_soup, f_ds_soup),
+        ("ds_same_soup", v_ds_same_soup, f_ds_soup),
+        ("collinear_0_area", v_col, f_col),
+        ("closed_tet_soup", v_tet_soup, f_tet_soup),
+    ):
+        with pytest.raises(IOSCloseError, match="."):
+            ios_close_step.is_open(vs, fs)
+        b = SimpleNamespace(meshes=[MeshData(tag, vs, fs)], meta={}, cad_meshes={})
+        assert ios_close_step.close_bundle_meshes(b)[tag]["status"] == "UNKNOWN"
+        assert ios_close_step.cad_mesh_for(b, tag) is None
+
+
+def test_audit_p1_3_tooth_measurements_rejects_mixed_python_bool_sequences() -> None:
+    v, f = _valid_closed_tetrahedron()
+    base = ToothIsolation(
+        target_fdi=46,
+        jaw="lower",
+        mask=LabelMap(np.ones((2, 2, 2), dtype=bool), np.eye(4, dtype=np.float64)),
+        vertices_lps=v,
+        faces=f,
+        volume_mm3=100.0,
+        mesh_volume_mm3=99.0,
+        enclosed_void_mm3=0.0,
+        axis_lps=np.array([0.0, 0.0, 1.0]),
+        apex_lps=np.array([0.0, 0.0, 0.0]),
+        crown_tip_lps=np.array([0.0, 0.0, 10.0]),
+        neck_lps=np.array([0.0, 0.0, 5.0]),
+        neck_method="waist",
+        mesh_method="marching_tets",
+        n_components=1,
+        euler_characteristic=2,
+        self_intersections=0,
+    )
+    for bad in (
+        replace(base, axis_lps=[True, 0.0, 1.0]),
+        replace(base, axis_lps=[False, 0, 1]),
+        replace(base, apex_lps=(True, 0.0, 1.0)),
+        replace(base, crown_tip_lps=np.array([True, 0.0, 1.0], dtype=object)),
+        replace(base, neck_lps=[0.0, False, 5.0]),
+    ):
+        with pytest.raises(ToothIsolationError):
+            tooth_seg_step.tooth_measurements(bad)
+
+
+def test_audit_p2_1_pano_markups_strict_status_without_attr_and_headless_parent_tf() -> None:
+    for bad_status in (0, 1, 3, 4, None, "undefined", True, False):
+        class _StatusNoDefinedAttr:
+            def GetNumberOfControlPoints(self) -> int:
+                return 1
+
+            def GetNthControlPointPositionStatus(self, _i: int) -> Any:
+                return bad_status
+
+            def GetNthControlPointPositionWorld(self, _i: int, pos: List[float]) -> bool:
+                pos[:] = [1.0, 2.0, 3.0]
+                return True
+
+        with pytest.raises(PanoStepError):
+            extract_markups_control_points_lps(_StatusNoDefinedAttr())
+
+    class _Status2NoAttrValid:
+        def GetNumberOfControlPoints(self) -> int:
+            return 1
+
+        def GetNthControlPointPositionStatus(self, _i: int) -> int:
+            return 2
+
+        def GetNthControlPointPositionWorld(self, _i: int, pos: List[float]) -> bool:
+            pos[:] = [4.0, -5.0, 6.0]
+            return True
+
+    np.testing.assert_allclose(extract_markups_control_points_lps(_Status2NoAttrValid()), [[-4.0, 5.0, 6.0]])
+
+    class _NonlinearParent:
+        def GetMatrixTransformToWorld(self, _mat: Any) -> bool:
+            return False
+
+    class _MirroredParent:
+        def GetMatrixTransformToWorld(self, mat: Any) -> bool:
+            mat.Identity()
+            mat.SetElement(0, 0, -1.0)
+            return True
+
+    class _RigidParent:
+        def GetMatrixTransformToWorld(self, mat: Any) -> bool:
+            mat.Identity()
+            mat.SetElement(0, 3, 12.0)
+            return True
+
+    for bad_parent in (_NonlinearParent(), _MirroredParent(), object()):
+        class _NodeWithBadParent:
+            def GetNumberOfControlPoints(self) -> int:
+                return 1
+
+            def GetParentTransformNode(self) -> Any:
+                return bad_parent
+
+            def GetNthControlPointPositionWorld(self, _i: int, pos: List[float]) -> bool:
+                pos[:] = [1.0, 2.0, 3.0]
+                return True
+
+        with pytest.raises(PanoStepError):
+            extract_markups_control_points_lps(_NodeWithBadParent())
+
+    class _NodeWithRigidParent:
+        def GetNumberOfControlPoints(self) -> int:
+            return 1
+
+        def GetParentTransformNode(self) -> Any:
+            return _RigidParent()
+
+        def GetNthControlPointPositionWorld(self, _i: int, pos: List[float]) -> bool:
+            pos[:] = [13.0, 2.0, 3.0]
+            return True
+
+    np.testing.assert_allclose(extract_markups_control_points_lps(_NodeWithRigidParent()), [[-13.0, -2.0, 3.0]])
+
+
+def test_audit_p2_2_ios_close_mesh_data_rejects_mixed_bool_and_float_faces() -> None:
+    v_tet, f_tet = _valid_closed_tetrahedron()
+    p0 = replace(ios_close_step.ios_close.load_preset(ios_close_step.ios_close.default_preset_path()), min_component_faces=0)
+    mixed_bool_v = [[True, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]
+    r_bool = ios_close_step.close_mesh_data(MeshData("mb", mixed_bool_v, f_tet), params=p0)
+    assert r_bool["ok"] is False and r_bool["status"] == "UNKNOWN"
+
+    r_ff = ios_close_step.close_mesh_data(MeshData("ff", v_tet, f_tet.astype(np.float64)), params=p0)
+    assert r_ff["ok"] is False and r_ff["status"] == "UNKNOWN"
+
+
+def test_audit_p2_3_mrml_bridge_rejects_bools_on_transforms_points_and_bad_colors() -> None:
+    bool_4x4 = np.eye(4, dtype=bool)
+    mixed_4x4 = [[True, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    for bad_m in (bool_4x4, mixed_4x4):
+        with pytest.raises(FrameError):
+            mrml_bridge.transform_ras_to_lps(bad_m)
+        with pytest.raises(FrameError):
+            mrml_bridge.transform_lps_to_ras(bad_m)
+
+    for bad_pts in ([[True, False, True]], [True, 0.0, 1.0], np.ones((2, 3), dtype=bool)):
+        with pytest.raises(FrameError):
+            mrml_bridge.points_ras_to_lps(bad_pts)
+        with pytest.raises(FrameError):
+            mrml_bridge.points_lps_to_ras(bad_pts)
+
+    # 1D (3,) and empty (0, 3) numeric points continue to work
+    np.testing.assert_allclose(mrml_bridge.points_lps_to_ras((1.0, 2.0, 3.0)), [[-1.0, -2.0, 3.0]])
+    assert mrml_bridge.points_ras_to_lps(np.empty((0, 3), dtype=float)).shape == (0, 3)
+
+    v, f = _valid_closed_tetrahedron()
+    with pytest.raises(FrameError):
+        mrml_bridge.model_node_from_mesh_lps(v, f, name="bad_c", color_rgb=("r", "g", "b"))  # type: ignore[arg-type]
+    with pytest.raises(FrameError):
+        mrml_bridge.model_node_from_mesh_lps(v, f, name="bad_o", opacity="bad")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "illegal_stem",
+    [
+        "guide*1",
+        "guide?1",
+        "guide<1",
+        "guide>1",
+        "guide|1",
+        'guide"1',
+        "guide\n1",
+        "guide\t1",
+        "\tguide",
+        "guide\x01",
+        "guide\x7f",
+        "COM\u00b9.stl",
+    ],
+)
+def test_audit_p2_4_and_p3_1_mesh_io_stem_windows_illegal_chars_and_mrml_guards(
+    illegal_stem: str, tmp_path: Path
+) -> None:
+    with pytest.raises(MeshIOStepError):
+        validate_single_segment_stem(illegal_stem)
+    v, f = _valid_closed_tetrahedron()
+    with pytest.raises(MeshIOStepError):
+        mesh_io_step.MeshIOStep().compare_formats(v, f, tmp_path, stem=illegal_stem, check_self_intersections=False)
+
+
+def test_audit_p3_1_mesh_to_mrml_model_node_rejects_bool_and_float_faces() -> None:
+    v, f = _valid_closed_tetrahedron()
+    with pytest.raises(MeshIOStepError):
+        mesh_io_step.mesh_to_mrml_model_node([[True, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0, 1, 2]])  # type: ignore[arg-type]
+    with pytest.raises(MeshIOStepError):
+        mesh_io_step.mesh_to_mrml_model_node(v, np.array([[0.9, 1.9, 2.9]], dtype=np.float64))
+
+
+def test_audit_p2_5_and_p3_3_canal_step_check_fov_strict_affine_and_tube_radii() -> None:
+    pts = np.array([[-1.0, 2.0, 3.0]], dtype=np.float64)
+    for bad_aff in (
+        np.diag([-0.5, 0.5, 0.5, 1.0]),  # mirrored det < 0
+        np.eye(4, dtype=bool),  # bool affine
+        np.diag([1.0, 1.0, 1.0, 2.0]),  # invalid homogeneous bottom row
+    ):
+        with pytest.raises(canal_step.CanalStepError):
+            canal_step._check_fov(pts, bad_aff, [0, 10, 0, 10, 0, 10])
+
+    draft = canal_step.build_canal_draft([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], 1.25, input_frame="CBCT_LPS")
+    bad_path = SimpleNamespace(radii_mm=np.array([1.0, 2.0]), points=draft.path.points)
+    with pytest.raises(canal_step.CanalStepError):
+        canal_step.tube_polydata_ras(replace(draft, path=bad_path))  # type: ignore[arg-type]
+
+
+def test_audit_p2_6_sinus_point_node_to_lps_strict_count_status_and_bool() -> None:
+    class _TwoPointFirstUndefined:
+        PositionDefined = 2
+
+        def GetScene(self) -> object:
+            return object()
+
+        def GetParentTransformNode(self) -> None:
+            return None
+
+        def GetNumberOfDefinedControlPoints(self) -> int:
+            return 1
+
+        def GetNumberOfControlPoints(self) -> int:
+            return 2
+
+        def GetNthControlPointPositionStatus(self, i: int) -> int:
+            return 0 if i == 0 else 2
+
+        def GetNthControlPointPositionWorld(self, _i: int, ras: List[float]) -> bool:
+            ras[:] = [0.0, 0.0, 0.0]
+            return True
+
+    class _StatusPreviewSinglePoint:
+        def GetScene(self) -> object:
+            return object()
+
+        def GetParentTransformNode(self) -> None:
+            return None
+
+        def GetNumberOfDefinedControlPoints(self) -> int:
+            return 1
+
+        def GetNumberOfControlPoints(self) -> int:
+            return 1
+
+        def GetNthControlPointPositionStatus(self, _i: int) -> int:
+            return 1  # PositionPreview
+
+        def GetNthControlPointPositionWorld(self, _i: int, ras: List[float]) -> bool:
+            ras[:] = [1.0, 2.0, 3.0]
+            return True
+
+    class _BoolCoordsPoint:
+        PositionDefined = 2
+
+        def GetScene(self) -> object:
+            return object()
+
+        def GetParentTransformNode(self) -> None:
+            return None
+
+        def GetNumberOfDefinedControlPoints(self) -> int:
+            return 1
+
+        def GetNumberOfControlPoints(self) -> int:
+            return 1
+
+        def GetNthControlPointPositionStatus(self, _i: int) -> int:
+            return 2
+
+        def GetNthControlPointPositionWorld(self, _i: int, ras: List[Any]) -> bool:
+            ras[:] = [True, False, 1.0]
+            return True
+
+    for bad_node in (_TwoPointFirstUndefined(), _StatusPreviewSinglePoint(), _BoolCoordsPoint()):
+        with pytest.raises(SinusError):
+            sinus_step.point_node_to_lps(bad_node)
+
+
+def test_audit_p3_2_load_segmentation_rejects_nan_json_constants(tmp_path: Path) -> None:
+    import hashlib
+
+    arr_bytes = b"synthetic-arrays"
+    (tmp_path / "arrays.npz").write_bytes(arr_bytes)
+    meta_bytes = json.dumps({"case_id": "C1", "case_key": "real_lower", "info": {"dims_kji": [2, 2, 2]}}).encode("utf-8")
+    (tmp_path / "meta.json").write_bytes(meta_bytes)
+    np.savez_compressed(tmp_path / "seg.npz", mask__lower_teeth=np.ones((2, 2, 2), dtype=bool))
+    seg_bytes = (tmp_path / "seg.npz").read_bytes()
+    seg_meta_raw = (
+        '{"case_id":"C1","case_key":"real_lower","model_version":"v1","review_status":"draft_ai",'
+        '"runtime_seconds":NaN}\n'
+    ).encode("utf-8")
+    (tmp_path / "seg_meta.json").write_bytes(seg_meta_raw)
+    man = {
+        "sha256": {
+            "arrays.npz": hashlib.sha256(arr_bytes).hexdigest(),
+            "meta.json": hashlib.sha256(meta_bytes).hexdigest(),
+            "seg.npz": hashlib.sha256(seg_bytes).hexdigest(),
+            "seg_meta.json": hashlib.sha256(seg_meta_raw).hexdigest(),
+        }
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    with pytest.raises(real_segmentation.RealSampleError):
+        real_segmentation.load_segmentation(tmp_path)
