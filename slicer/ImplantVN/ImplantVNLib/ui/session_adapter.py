@@ -224,7 +224,9 @@ class ShellSessionAdapter:
         if scene is None:
             return dict(canal_points_lps=(), canal_radius_mm=None)
         points = scene.read_points_ras()
-        return dict(canal_points_lps=_rows(ras_to_lps_points(points)) if len(points) else (),
+        if not len(points):
+            return dict(canal_points_lps=(), canal_radius_mm=None)
+        return dict(canal_points_lps=_rows(ras_to_lps_points(points)),
                     canal_radius_mm=float(self._canal._radius.value))
 
     def _remember_versions(self) -> None:

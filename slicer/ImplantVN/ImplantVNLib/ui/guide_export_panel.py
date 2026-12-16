@@ -37,7 +37,13 @@ from ..logic.guide_export_step import (
     run_pose_with_options,
     simulated_drill_inputs,
 )
-from ..logic.chairside_export import Package, is_clinic_case, require_export, require_plan_matches_approved
+from ..logic.chairside_export import (
+    Package,
+    approval_required,
+    is_clinic_case,
+    require_export,
+    require_plan_matches_approved,
+)
 from ..logic.real_sample import REAL_DATA_KIND, is_real_key
 from ..logic.workflow_gate import WorkflowGateError
 from .drill_protocol_panel import DrillProtocolPanel
@@ -65,6 +71,7 @@ class GuideExportPanel:
     _disposed = False
     _insertion_job = None
     _insertion_error = None
+    _package_plan: Any = None
     drill_panel = None
     actor_provider: Any = None
 
@@ -93,6 +100,7 @@ class GuideExportPanel:
         self._preview_inputs: Any = None
         self._preview_plan: Any = None
         self._package_job = None
+        self._package_plan: Any = None
         self._observers = []
         self._watched = ()
         self.on_change = None
@@ -363,9 +371,15 @@ class GuideExportPanel:
                       1: "Hướng theo đường tham chiếu.",
                       2: "Hướng theo vector LPS đã nhập."}
             mode = getattr(getattr(self, "insertion_mode", None), "currentIndex", 0)
-            self.insertion_status.setText(
-                f"BLOCKED · {self._insertion_error}" if self._insertion_error else
-                f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}")
+            context = getattr(self, "_context", None)
+            missing_ios = context is not None and len(context) > 3 and context[3] is None
+            if self._insertion_error:
+                text = f"BLOCKED · {self._insertion_error}"
+            elif missing_ios:
+                text = f"Cần ghép IOS–CBCT ở Bước 4 trước khi đo vùng lẹm. {source.get(mode, '')}"
+            else:
+                text = f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}"
+            self.insertion_status.setText(text)
 
     @staticmethod
     def _measure_insertion(bundle, plan, mesh, max_fraction, eps):
@@ -941,9 +955,24 @@ class GuideExportPanel:
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
             for spin in self.direction_spins:
                 spin.setEnabled(self.insertion_mode.currentIndex == 2)
-            # Only the automatic pose path can measure undercuts. A manual
-            # direction is compatible, manual mesh/rim/axis/window inputs aren't.
-            self.insertion_button.setEnabled(ready and context[2] is not None and not context[5])
+            # Only the automatic pose path with a registered IOS can measure undercuts.
+            # A manual direction is compatible; manual mesh/rim/axis/window inputs aren't.
+            can_measure = ready and context[2] is not None and context[3] is not None and not context[5]
+            self.insertion_button.setEnabled(can_measure)
+            if hasattr(self.insertion_button, "setToolTip"):
+                if self._insertion_error:
+                    tip = f"BLOCKED · {self._insertion_error}"
+                elif not allowed:
+                    tip = "Cần chế độ bác sĩ và đầu vào hợp lệ để đo vùng lẹm."
+                elif context[2] is None:
+                    tip = "Cần vị trí implant ở Bước 7 để đo vùng lẹm."
+                elif context[3] is None:
+                    tip = "Cần ghép IOS–CBCT ở Bước 4 trước khi đo vùng lẹm."
+                elif context[5]:
+                    tip = "Đo vùng lẹm chỉ áp dụng khi bỏ chọn dữ liệu thủ công (IOS, viền, trục, cửa sổ)."
+                else:
+                    tip = "Đo tỷ lệ vùng lẹm trên bề mặt IOS đã ghép theo hướng lắp đang chọn."
+                self.insertion_button.setToolTip(tip)
             can_simulate = self._drill_available()
             self.drill_box.setEnabled(can_simulate)
             if not can_simulate or self.session.current_step != 7:
@@ -1084,6 +1113,7 @@ class GuideExportPanel:
                 self.on_change()
 
     def cancel_package(self) -> None:
+        self._package_plan = None
         if getattr(self, "_package_job", None) is None:
             return
         self._package_timer.stop()
@@ -1128,6 +1158,7 @@ class GuideExportPanel:
                 self._run_from_pose, snapshot, plan, mesh, package.folder,
                 self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing, publish=True)
         except Exception:
+            self._package_plan = None
             package.discard()
             raise
         self.step.reset()
@@ -1139,7 +1170,10 @@ class GuideExportPanel:
 
     def _finish_package(self) -> None:
         job = self._package_job
-        if job is None or not job[0].done():
+        if job is None:
+            self._package_plan = None
+            return
+        if not job[0].done():
             return
         future, package, key, actor = job
         submitted_plan = getattr(self, "_package_plan", None)
@@ -1147,8 +1181,10 @@ class GuideExportPanel:
 
         def check() -> None:
             require_export(self.session, actor)
-            if submitted_plan is not None:
-                require_plan_matches_approved(self.session, submitted_plan)
+            plan_to_check = submitted_plan
+            if plan_to_check is None and approval_required(self.session):
+                plan_to_check = self._implant_plan()
+            require_plan_matches_approved(self.session, plan_to_check)
             if self._package_job is not job or key != (self._revision, self._export_key()):
                 raise GuidePipelineError("Dữ liệu hoặc quyền đã đổi. Không công bố gói.")
 
@@ -1171,8 +1207,9 @@ class GuideExportPanel:
             self.status.setText(f"Không xuất được gói. {exc}")
         finally:
             self._package_job = None
+            self._package_plan = None
             self.refresh()
-            if self.on_change:
+            if getattr(self, "on_change", None):
                 self.on_change()
 
     def _on_export(self) -> None:

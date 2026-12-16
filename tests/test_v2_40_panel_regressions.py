@@ -51,7 +51,7 @@ def test_audit_invalidates_only_dependent_drafts(audit_panel, change, with_tibas
     assert panel.presenter is presenter and panel._nodes == manual and panel._tibase_node is tibase
     assert not panel._draft_nodes and panel.last_collision is panel.last_print is None
     assert pending.cancelled() and panel._print_future is None
-    assert bool(panel._ios_observers) == with_tibase
+    assert not panel._ios_observers
     for node in (crown, model):
         assert node.GetScene().RemoveNode.call_args_list == [call(node), call(node.GetDisplayNode())]
     for node in manual + ([tibase] if with_tibase else []):

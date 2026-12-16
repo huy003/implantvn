@@ -194,8 +194,13 @@ class ImplantEditPanel:
         box = getattr(self, "multi_box", None)
         # Collapsing the drawer can synchronously trigger _refresh_multi.
         self.multi_panel = None
-        if box is not None and hasattr(box, "collapsed"):
-            box.collapsed = True
+        if (box is not None and hasattr(box, "collapsed") and not box.collapsed
+                and not getattr(self, "_dropping_multi", False)):
+            self._dropping_multi = True
+            try:
+                box.collapsed = True
+            finally:
+                self._dropping_multi = False
         if panel is not None:
             layout = getattr(self, "multi_layout", None)
             if layout is not None:

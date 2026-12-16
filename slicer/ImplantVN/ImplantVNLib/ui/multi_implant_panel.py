@@ -193,10 +193,15 @@ class MultiImplantPanel:
         catalog = self.catalog
         if not isinstance(catalog, dict):
             return False
-        items = catalog.get("items") or ()
-        components = catalog.get("components") or ()
-        return bool(len(items) > 0 and any(isinstance(c, dict) and c.get("component") == "sleeve"
-                                           for c in components))
+        items = catalog.get("items")
+        components = catalog.get("components")
+        if not isinstance(items, (list, tuple)) or not isinstance(components, (list, tuple)):
+            return False
+        return bool(
+            items
+            and all(isinstance(item, dict) for item in items)
+            and any(isinstance(c, dict) and c.get("component") == "sleeve" for c in components)
+        )
 
     def _sync(self):
         idle = self.step.future is None

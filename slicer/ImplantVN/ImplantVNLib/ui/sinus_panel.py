@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from ivn.frames import FrameError
@@ -429,11 +430,14 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
         bundle = session.demo_bundle
         if bundle is None:
             return None
+        masks = getattr(bundle, "masks", None)
+        if not isinstance(masks, Mapping):
+            return None
         if session.is_real_case():
             key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
-            data = (bundle.masks or {}).get(key)
+            data = masks.get(key)
             return None if data is None else LabelMap(data, bundle.volume_affine_lps)
-        mask = (getattr(bundle, "masks", None) or {}).get("bone")
+        mask = masks.get("bone")
         return None if mask is None else LabelMap(mask.data, mask.affine_ijk_to_lps)
 
     return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
