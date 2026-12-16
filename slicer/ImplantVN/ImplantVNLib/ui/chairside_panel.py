@@ -11,31 +11,47 @@ from threading import Event, Thread
 from typing import Any, Dict, Optional, Tuple
 
 _LOGGER = logging.getLogger(__name__)
-# Character-class path scrubbers (zero hardcoded host path literals; replaces raw local paths with basename or <dir>).
-_PATH_SEG_WORD = r"[^\s/\\:*?\"<>|'\"();,]+"
-_PATH_SEG_SPACED = rf"{_PATH_SEG_WORD}(?: {_PATH_SEG_WORD}){{0,6}}"
+# Character-class path/PHI/F06 scrubbers (zero hardcoded host path literals; replaces raw local paths with safe basename or <dir>).
+_PATH_SEG_WORD = r"[^\s/\\:*?\"<>|;]+"
+_PATH_SEG_SPACED = rf"{_PATH_SEG_WORD}(?: +{_PATH_SEG_WORD}){{0,64}}"
+_PATH_SEG_LAZY = rf"{_PATH_SEG_WORD}(?: +{_PATH_SEG_WORD}){{0,64}}?"
+_ALLOWED_FILE_EXT_RE = r"(?:nii\.gz|stl|ply|obj|vtk|vtp|pdf|jsonl|json|dcm|nii|nrrd|npz|png|csv|txt|mrml)"
+_SAFE_LEAF_FILE_RE = re.compile(
+    rf"^(?!\.)[A-Za-z0-9][A-Za-z0-9._-]*\.{_ALLOWED_FILE_EXT_RE}\Z",
+    re.IGNORECASE,
+)
 _FILE_EXT_RE = re.compile(
-    r"^(?!\.)[^\s/\\:*?\"<>|'\"]+(?: [^\s/\\:*?\"<>|'\"]+){0,6}\.[A-Za-z][A-Za-z0-9]{0,9}(?:\.[A-Za-z0-9]{1,5})?\Z"
+    rf"^(?!\.)[^\r\n/\\:*?\"<>|;]+\.{_ALLOWED_FILE_EXT_RE}\Z",
+    re.IGNORECASE,
 )
 _SAFE_EXPORT_DIR_RE = re.compile(r"^(?:guide-(?:package|research|windows)-[0-9a-f]{6,32}|slice_\d{3,6})\Z")
 _POSIX_KNOWN_ROOTS = (
     r"(?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|System|data|root|Library|Applications)"
 )
+_QUOTED_PATH_START_RE = (
+    r"(?:"
+    r"file://"
+    r"|\\\\[?.]\\"
+    r"|//\?/"
+    r"|[A-Za-z]:[\\/]"
+    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|//[^\s/\\:*?\"<>|'\"]+/"
+    r"|~[/\\]"
+    rf"|/{_POSIX_KNOWN_ROOTS}(?=[/\\'\"]|$)"
+    r"|/[^/\s:*?\"<>|\"][^/:*?\"<>|\r\n]{0,120}/"
+    r")"
+)
 _QUOTED_PATH_INNER_RE = re.compile(
-    r"^(?:"
-    r"file://[^\r\n]+"
-    r"|\\\\[?.]\\[^\r\n]+"
-    r"|//\?/[^\r\n]+"
-    r"|[A-Za-z]:[\\/][^\r\n]*"
-    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\[^\r\n]*"
-    r"|//[^\s/\\:*?\"<>|'\"]+/[^\r\n]*"
-    r"|~[/\\][^\r\n]*"
-    rf"|/{_POSIX_KNOWN_ROOTS}(?:[/\\][^\r\n]*)?"
-    r"|/[^/\s:*?\"<>|'\"]+/[^\r\n]*"
-    r")\Z",
+    rf"^{_QUOTED_PATH_START_RE}[^\r\n]*\Z",
     re.IGNORECASE,
 )
-_QUOTED_CANDIDATE_RE = re.compile(r"""(['"])([^'"\r\n]{2,512})\1""")
+_DOUBLE_QUOTED_PATH_RE = re.compile(r'"([^"\r\n]{2,1024})"')
+_SINGLE_QUOTED_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])'(?P<inner>{_QUOTED_PATH_START_RE}[^\r\n]{{0,1024}}?)'"
+    r"(?=$|[\s,;:.)\]}!?|])"
+    r"(?![^\r\n'\"]*[\\/][^\r\n'\"]*'(?:$|[\s,;:.)\]}!?|]))",
+    re.IGNORECASE,
+)
 _UNQUOTED_PATH_PREFIX = (
     r"(?:"
     r"file:///[A-Za-z]:[\\/]"
@@ -50,20 +66,52 @@ _UNQUOTED_PATH_PREFIX = (
     r"|(?<![:\w/])//[^\s/\\:*?\"<>|'\"]+/"
     r"|(?<![\w/\\])~[/\\]"
     rf"|(?<![\w/\\])/{_POSIX_KNOWN_ROOTS}[/\\]"
-    r"|(?<![\w/\\])/(?![/\s])(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF][^/\\:*?\"<>|'\";\r\n]{0,80}/)"
+    r"|(?<![\w/\\])/(?![/\s])(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF][^/\\:*?\"<>|;\r\n]{0,120}/)"
     r")"
 )
 _UNQUOTED_HOST_PATH_RE = re.compile(
     rf"{_UNQUOTED_PATH_PREFIX}"
     rf"(?:"
-    rf"(?:{_PATH_SEG_SPACED}[/\\])*{_PATH_SEG_SPACED}\.[A-Za-z][A-Za-z0-9]{{0,9}}(?:\.[A-Za-z0-9]{{1,5}})?(?=$|[\s,;:)\]}}'\"|])"
-    rf"|(?:{_PATH_SEG_SPACED}[/\\])+{_PATH_SEG_WORD}"
-    rf"|(?:{_PATH_SEG_SPACED}[/\\])+"
-    rf"|{_PATH_SEG_WORD}"
+    rf"(?:{_PATH_SEG_SPACED}[/\\])*{_PATH_SEG_LAZY}\.{_ALLOWED_FILE_EXT_RE}(?=$|[\s,;:)\]}}'\"|])"
+    rf"|(?:{_PATH_SEG_SPACED}[/\\])+(?:{_PATH_SEG_SPACED})?"
+    rf"|{_PATH_SEG_SPACED}"
     rf")",
     re.IGNORECASE,
 )
 _UI_HOST_PATH_RE = _UNQUOTED_HOST_PATH_RE
+_DICOM_PHI_TAG_RE = re.compile(
+    r"\(0010\s*,\s*[0-9A-Fa-f]{4}\)(?:\s*[A-Za-z_][A-Za-z0-9_ ]{0,32})?(?:\s*[:=]\s*[^\r\n;,)\]]+)?",
+    re.IGNORECASE,
+)
+_DICOM_PHI_KV_RE = re.compile(
+    r"\b(?:PatientName|PatientID|PatientBirthDate|PatientBirthTime|PatientAddress|"
+    r"PatientTelephoneNumbers|OtherPatientIDs|OtherPatientNames|ReferringPhysicianName|"
+    r"IssuerOfPatientID|PatientComments|Họ\s*(?:và\s*)?tên|Tên\s*bệnh\s*nhân|"
+    r"Ngày\s*sinh|Số\s*điện\s*thoại|CCCD|CMND|SĐT|SDT)\s*[:=]\s*[^\r\n;,)\]]+",
+    re.IGNORECASE,
+)
+_DICOM_PN_CARET_RE = re.compile(r"\b[A-Z]{2,}\^[A-Z]{1,}(?:\^[A-Z0-9]*){0,3}\b")
+_UI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
+)
+_UI_PHONE_CCCD_RE = re.compile(
+    r"(?<![\dA-Za-z._-])(?:"
+    r"(?:\+?84|0)[1-9](?:[\s.-]?\d){8,9}"
+    r"|\(0\d{1,3}\)\s*\d(?:[\s.-]?\d){6,9}"
+    r"|\+[1-9](?:[\s.-]?\d){7,14}"
+    r"|\d{9,15}"
+    r")(?![\dA-Za-z])"
+)
+_UI_F06_HU_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?\s*HU\b"
+    r"|\bHU\s*[:=~]\s*[-+]?\d+(?:\.\d+)?"
+    r"|\bHounsfield(?:\s+units?)?(?:\s*[:=~]?\s*[-+]?\d+(?:\.\d+)?)?\b"
+    r"|\b(?:Misch(?:\s*[-:]?\s*D[1-4])?|Lekholm(?:\s*[-&/]\s*Zarb)?)\b"
+    r"|\b(?:xương\s+loại|loại\s+xương|bone\s+type|bone\s+class|density\s+class)\s*[:=]?\s*D[1-4]\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _replacement_for_raw_path(raw_path: str) -> str:
@@ -79,30 +127,47 @@ def _replacement_for_raw_path(raw_path: str) -> str:
     if not parts:
         return "<dir>"
     leaf = parts[-1]
-    if _FILE_EXT_RE.match(leaf) or _SAFE_EXPORT_DIR_RE.match(leaf):
+    if _SAFE_LEAF_FILE_RE.match(leaf) or _SAFE_EXPORT_DIR_RE.match(leaf):
         return leaf
+    if _FILE_EXT_RE.match(leaf):
+        return "<file>"
     return "<dir>"
 
 
 def _sanitize_ui_status_text(text: str) -> str:
-    """Strip raw local/UNC/POSIX/Windows host filesystem paths from UI status text (zero PHI directory leak)."""
+    """Strip host paths, DICOM/VN PHI markers, and F06 HU tokens from UI status text (zero PHI echo)."""
     if not text:
         return ""
 
-    def _replace_quoted(match: re.Match[str]) -> str:
-        quote, inner = match.group(1), match.group(2)
+    def _replace_double_quoted(match: re.Match[str]) -> str:
+        inner = match.group(1)
         if not _QUOTED_PATH_INNER_RE.match(inner):
             return match.group(0)
-        return f"{quote}{_replacement_for_raw_path(inner)}{quote}"
+        return f'"{_replacement_for_raw_path(inner)}"'
+
+    def _replace_single_quoted(match: re.Match[str]) -> str:
+        inner = match.group("inner")
+        return f"'{_replacement_for_raw_path(inner)}'"
 
     def _replace_unquoted(match: re.Match[str]) -> str:
         full = match.group(0)
-        raw = full.rstrip(".,;:)]")
+        raw = full.rstrip(".,;:]")
+        while raw.endswith(")") and raw.count(")") > raw.count("("):
+            raw = raw[:-1]
+        raw = raw.rstrip(".,;:]")
         suffix = full[len(raw):]
         return _replacement_for_raw_path(raw) + suffix
 
-    scrubbed = _QUOTED_CANDIDATE_RE.sub(_replace_quoted, str(text))
-    return _UNQUOTED_HOST_PATH_RE.sub(_replace_unquoted, scrubbed)
+    scrubbed = _DOUBLE_QUOTED_PATH_RE.sub(_replace_double_quoted, str(text))
+    scrubbed = _SINGLE_QUOTED_PATH_RE.sub(_replace_single_quoted, scrubbed)
+    scrubbed = _UNQUOTED_HOST_PATH_RE.sub(_replace_unquoted, scrubbed)
+    scrubbed = _DICOM_PHI_TAG_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _DICOM_PHI_KV_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _DICOM_PN_CARET_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_EMAIL_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_PHONE_CCCD_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_F06_HU_RE.sub("<F06 đã ẩn>", scrubbed)
+    return scrubbed
 
 from ..logic.chairside_flow import (
     PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,

@@ -45,13 +45,19 @@ try:
     import ctk  # type: ignore
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QWidget") and hasattr(ctk, "ctkCollapsibleButton")
 except ImportError:
     ctk = None  # type: ignore
     qt = None  # type: ignore
     _HAS_QT = False
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _sanitize_ui_text(text: str) -> str:
+    from .ui.chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
 
 I017_SPEC_REF = "docs/specs/WP16b_decision_panel_SPEC.md (SPEC I017)"
 
@@ -658,10 +664,10 @@ class DecisionPanelPresenter:
             kb.verify()
             records = kb.records()
         except KnowledgeError as exc:
-            self._fail_block("E3", f"Lỗi toàn vẹn kho tri thức EKB (fail-closed): {exc}")
+            self._fail_block("E3", f"Lỗi toàn vẹn kho tri thức EKB (fail-closed): {_sanitize_ui_text(str(exc))}")
             return
         except Exception as exc:  # noqa: BLE001
-            self._fail_block("E3", f"Không kiểm tra được kho tri thức EKB: {exc}")
+            self._fail_block("E3", f"Không kiểm tra được kho tri thức EKB: {_sanitize_ui_text(str(exc))}")
             return
 
         matched = None
@@ -727,10 +733,10 @@ class DecisionPanelPresenter:
         cand_map: Dict[str, Candidate] = {}
         for c in cands:
             if not isinstance(c, Candidate):
-                self._fail_block("E4", f"Phần tử candidate không hợp lệ: {c!r}")
+                self._fail_block("E4", "Phần tử candidate không hợp lệ (giá trị gốc đã được ẩn để bảo vệ PHI).")
                 return False
             if c.id in cand_map:
-                self._fail_block("E4", f"Trùng mã phương án candidate.id={c.id!r}.")
+                self._fail_block("E4", "Trùng mã phương án candidate.id (giá trị gốc đã được ẩn để bảo vệ PHI).")
                 return False
             cand_map[c.id] = c
 
@@ -746,7 +752,7 @@ class DecisionPanelPresenter:
         if res["config_version"] != ctx.decision_config.version:
             self._fail_block(
                 "E4",
-                f"Lệch config_version: result={res['config_version']!r} != config={ctx.decision_config.version!r}",
+                "Lệch config_version giữa DecisionResult và DecisionConfig (giá trị gốc đã được ẩn).",
             )
             return False
 
@@ -780,7 +786,7 @@ class DecisionPanelPresenter:
                 return False
             for cid in front:
                 if not isinstance(cid, str) or cid not in cand_map:
-                    self._fail_block("E4", f"ID trong fronts không tồn tại trong candidates: {cid!r}")
+                    self._fail_block("E4", "ID trong fronts không tồn tại trong candidates (giá trị gốc đã được ẩn để bảo vệ PHI).")
                     return False
                 fronts_flat.append(cid)
 
@@ -793,16 +799,16 @@ class DecisionPanelPresenter:
 
         for cid, dom_list in dominated_by.items():
             if cid not in cand_map or not isinstance(dom_list, list):
-                self._fail_block("E4", f"dominated_by chứa khóa hoặc giá trị không hợp lệ: {cid!r}")
+                self._fail_block("E4", "dominated_by chứa khóa hoặc giá trị không hợp lệ (giá trị gốc đã được ẩn để bảo vệ PHI).")
                 return False
             for d_id in dom_list:
                 if not isinstance(d_id, str) or d_id not in cand_map:
-                    self._fail_block("E4", f"dominated_by[{cid!r}] tham chiếu ID lạ: {d_id!r}")
+                    self._fail_block("E4", "dominated_by tham chiếu ID không tồn tại trong candidates (giá trị gốc đã được ẩn để bảo vệ PHI).")
                     return False
 
         for cid, reasons in rejected.items():
             if cid not in cand_map or not isinstance(reasons, list):
-                self._fail_block("E4", f"rejected chứa khóa hoặc lý do không hợp lệ: {cid!r}")
+                self._fail_block("E4", "rejected chứa khóa hoặc lý do không hợp lệ (giá trị gốc đã được ẩn để bảo vệ PHI).")
                 return False
 
         if set(fronts_flat) & set(rejected.keys()):
@@ -834,7 +840,7 @@ class DecisionPanelPresenter:
             self._add_banner(
                 "warning",
                 "E7",
-                f"Bảng giá hết hạn/không hợp lệ — ẩn ước tính chi phí ({exc}).",
+                f"Bảng giá hết hạn/không hợp lệ — ẩn ước tính chi phí ({_sanitize_ui_text(str(exc))}).",
             )
 
     def _init_baseline_from_context(self) -> None:
@@ -1522,7 +1528,7 @@ class DecisionPanelPresenter:
                 reviewers_path=self.context.reviewers_config_path,
             )
         except KnowledgeError as exc:
-            self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
+            self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {_sanitize_ui_text(str(exc))}")
             raise
 
         self._commit_review_graph_approve(actor, verdict)
@@ -1598,7 +1604,7 @@ class DecisionPanelPresenter:
                 reviewers_path=self.context.reviewers_config_path,
             )
         except KnowledgeError as exc:
-            self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
+            self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {_sanitize_ui_text(str(exc))}")
             raise
 
         self._commit_review_graph_reject(actor)

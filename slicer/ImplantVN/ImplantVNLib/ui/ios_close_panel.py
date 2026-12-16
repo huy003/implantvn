@@ -57,7 +57,7 @@ class IOSClosePanel:
         if getattr(gate, "is_intake_blocked", None) is not False:
             return "BLOCKED: Hồ sơ đang bị khóa QC đầu vào — không đóng hoặc sửa lưới IOS."
         step_avail = getattr(sess, "step_available", None)
-        if callable(step_avail) and not step_avail(4):
+        if callable(step_avail) and step_avail(4) is not True:
             return "BLOCKED: Bước 4 chưa mở — chưa được phép đóng lưới IOS."
         return None
 

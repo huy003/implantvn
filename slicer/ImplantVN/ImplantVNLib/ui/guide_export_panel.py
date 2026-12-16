@@ -60,6 +60,12 @@ AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
 
 
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class _Identity:
     """Keep the input alive for the key's lifetime without comparing NumPy arrays."""
@@ -343,7 +349,7 @@ class GuideExportPanel:
             demo, sleeve, kit, review, opening = simulated_drill_inputs(plan, teeth, jaw)
             panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
         except Exception as exc:  # No partial table or collar on missing catalog/preset data.
-            panel.clear(str(exc))
+            panel.clear(_sanitize_status(str(exc)))
 
     def _direction_key(self):
         if not hasattr(self, "insertion_mode"):
@@ -456,7 +462,7 @@ class GuideExportPanel:
         except (DecisionError, GuideError, MeshError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(f"BLOCKED · {exc}")
+                self.sleeve_check_status.setText(_sanitize_status(f"BLOCKED · {exc}"))
             return None
 
     def _cancel_insertion(self):
@@ -475,7 +481,7 @@ class GuideExportPanel:
             # Do not rebuild the teeth surface on each spin-box change.
             self._direction_override()
         except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
-            self._insertion_error = str(exc) or "Hướng lắp không hợp lệ."
+            self._insertion_error = _sanitize_status(str(exc)) or "Hướng lắp không hợp lệ."
         context = getattr(self, "_context", None)
         missing_ios = context is not None and len(context) > 3 and context[3] is None
         if hasattr(self, "insertion_status"):
@@ -535,9 +541,10 @@ class GuideExportPanel:
         self._clear_undercut_heatmap()
         self.last_insertion = None
         self.last_sleeve_check = None
-        self._insertion_error = reason
+        safe_reason = _sanitize_status(str(reason))
+        self._insertion_error = safe_reason
         self._reset()
-        self.insertion_status.setText(f"BLOCKED · {reason}")
+        self.insertion_status.setText(f"BLOCKED · {safe_reason}")
 
     def _finish_insertion(self):
         job = self._insertion_job
@@ -736,7 +743,7 @@ class GuideExportPanel:
             self.refresh()
             self.status.setText("Đang kiểm tra mốc nướu và vùng IOS…")
         except (GuideError, MeshError, ValueError, RuntimeError) as exc:
-            self.status.setText(f"Không tạo gợi ý. {exc}")
+            self.status.setText(_sanitize_status(f"Không tạo gợi ý. {exc}"))
         if self.on_change:
             self.on_change()
 
@@ -773,7 +780,7 @@ class GuideExportPanel:
                 slicer.mrmlScene.RemoveNode(previous)
             self.status.setText(f"Đường nướu FDI {curve.site_fdi} · ESTIMATED · Kiểm tra và kéo điểm để sửa.")
         except Exception as exc:  # Surface worker failure on the UI thread, without a fallback rim.
-            self.status.setText(f"Không tạo gợi ý. {exc}")
+            self.status.setText(_sanitize_status(f"Không tạo gợi ý. {exc}"))
         finally:
             self.refresh()
             if self.on_change:
@@ -1059,7 +1066,7 @@ class GuideExportPanel:
             return True
         gate = getattr(self.session, "gate", None)
         can_export = getattr(gate, "can_export_report", None)
-        return bool(can_export()) if callable(can_export) else False
+        return (can_export() is True) if callable(can_export) else False
 
     def _preview_key(self) -> Any:
         if (self._insertion_error or not self.session.demo_mode or not self.session.is_real_case()
@@ -1227,11 +1234,11 @@ class GuideExportPanel:
             self.refresh()
         except WorkflowGateError as exc:
             self._clear_preview()
-            self.status.setText(f"BLOCKED — {exc}")
+            self.status.setText(_sanitize_status(f"BLOCKED — {exc}"))
             raise
         except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
             self._clear_preview()
-            self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
+            self.status.setText(_sanitize_status(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
 
     def _finish_preview(self) -> None:
         if self._preview_future is None or not self._preview_future.done():

@@ -31,6 +31,12 @@ from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 _LOGGER = logging.getLogger(__name__)
 _UNSET = object()
 
+
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
+
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
     "real_lower": "real_lower · Hàm dưới",
@@ -373,7 +379,7 @@ def _evaluate_drilling_kit_block(
     drilling_sequence_provider: Any,
 ) -> Optional[PdfActionState]:
     """Check early vendor drilling-kit readiness on real clinic/audit cases (AUDIT-V265 P3-1)."""
-    if drilling_sequence_ready is False:
+    if drilling_sequence_ready is not None and drilling_sequence_ready is not True:
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -510,8 +516,8 @@ def compute_pdf_action_state(
     bundle = getattr(session, "demo_bundle", None)
     is_clinic = chairside_export.is_clinic_case(session)
     is_real_fn = getattr(session, "is_real_case", None)
-    is_real = bool(is_real_fn()) if callable(is_real_fn) else bool(getattr(bundle, "is_real", False))
-    demo_mode = bool(getattr(session, "demo_mode", False))
+    is_real = (is_real_fn() is True) if callable(is_real_fn) else (getattr(bundle, "is_real", False) is True)
+    demo_mode = getattr(session, "demo_mode", False) is True
     pose_fn = getattr(session, "current_real_pose", None)
 
     if demo_mode and is_real and not is_clinic:
@@ -539,7 +545,7 @@ def compute_pdf_action_state(
         )
 
     can_export_fn = getattr(gate, "can_export_report", None)
-    if not (callable(can_export_fn) and bool(can_export_fn())):
+    if not (callable(can_export_fn) and can_export_fn() is True):
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -562,7 +568,7 @@ def compute_pdf_action_state(
             plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
             chairside_export.require_plan_matches_approved(session, plan)
         except WorkflowGateError as exc:
-            msg = str(exc)
+            msg = _sanitize_status(str(exc))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",
@@ -574,14 +580,15 @@ def compute_pdf_action_state(
             try:
                 missing = missing_fn(9)
             except Exception as exc:  # noqa: BLE001 - fail closed
+                safe_exc = _sanitize_status(str(exc))
                 return PdfActionState(
                     enabled=False,
                     label_vi="Xuất PDF",
                     tooltip_vi="Khóa xuất PDF (CS-2): không kiểm tra được điều kiện Bước 9.",
-                    block_reason_vi=f"Không kiểm tra được điều kiện Bước 9: {exc}",
+                    block_reason_vi=f"Không kiểm tra được điều kiện Bước 9: {safe_exc}",
                 )
             if missing:
-                detail = "; ".join(str(m) for m in missing)
+                detail = _sanitize_status("; ".join(str(m) for m in missing))
                 return PdfActionState(
                     enabled=False,
                     label_vi="Xuất PDF",
@@ -603,14 +610,15 @@ def compute_pdf_action_state(
         try:
             blocker = safety_fn()
         except Exception as exc:  # noqa: BLE001 - fail closed on safety error
+            safe_exc = _sanitize_status(str(exc))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",
                 tooltip_vi="Khóa xuất PDF (CS-2): lỗi kiểm tra an toàn vị trí implant.",
-                block_reason_vi=f"Lỗi kiểm tra an toàn: {exc}",
+                block_reason_vi=f"Lỗi kiểm tra an toàn: {safe_exc}",
             )
         if blocker:
-            msg = str(blocker)
+            msg = _sanitize_status(str(blocker))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",

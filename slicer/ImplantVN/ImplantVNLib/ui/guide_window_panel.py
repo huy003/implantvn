@@ -17,7 +17,7 @@ from ivn.guide_pipeline import GuidePipelineSettings, default_arch_site_params
 from ..logic import chairside_export
 from ..logic.guide_export_step import points_from_markups_node
 from ..logic.implant_edit import EditPose, PlacementEditError
-from ..logic.workflow_gate import WorkflowGateError
+from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
 try:
     import qt  # type: ignore
@@ -209,9 +209,15 @@ class GuideWindowPanel:
             or getattr(gate, "is_intake_blocked", None) is not False
         ):
             raise GuideWindowStepError("Nạp ca và mở chế độ bác sĩ trước khi chỉnh máng")
-        if not session.is_real_case():
+        if is_ai_actor(self._actor(guide)):
+            raise WorkflowGateError("AI/agent hoặc người dùng chưa định danh không được chỉnh cửa sổ hoặc dựng máng")
+        is_real = getattr(session, "is_real_case", None)
+        if not (callable(is_real) and is_real() is True):
             self._require_window_gate(guide, None)
             return None
+        step_avail = getattr(session, "step_available", None)
+        if callable(step_avail) and step_avail(7) is not True:
+            raise WorkflowGateError("Bước 7 chưa mở khóa — cần duyệt các bước trước.")
         if session.current_real_pose() is None:
             raise GuideWindowStepError("Đặt implant ở Bước 7 trước khi tạo cửa sổ")
         return guide
@@ -359,11 +365,13 @@ class GuideWindowPanel:
             or getattr(gate, "is_intake_blocked", None) is not False
         ):
             return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi chỉnh hoặc dựng máng."
+        if is_ai_actor(self._actor(guide)):
+            return "AI/agent hoặc người dùng chưa định danh không được chỉnh cửa sổ hoặc dựng máng."
         is_real = getattr(session, "is_real_case", None)
-        if not (callable(is_real) and is_real()):
+        if not (callable(is_real) and is_real() is True):
             return "Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ."
         step_avail = getattr(session, "step_available", None)
-        if callable(step_avail) and not step_avail(7):
+        if callable(step_avail) and step_avail(7) is not True:
             return "Bước 7 chưa mở khóa — cần duyệt các bước trước."
         pose_fn = getattr(session, "current_real_pose", None)
         if (pose_fn() if callable(pose_fn) else None) is None:
@@ -385,11 +393,13 @@ class GuideWindowPanel:
             or getattr(gate, "is_intake_blocked", None) is not False
         ):
             return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi dựng/xuất máng."
+        if is_ai_actor(self._actor(guide)):
+            return "AI/agent hoặc người dùng chưa định danh không được dựng hoặc xuất máng."
         is_real = getattr(session, "is_real_case", None)
-        if not (callable(is_real) and is_real()):
+        if not (callable(is_real) and is_real() is True):
             if chairside_export.approval_required(session):
                 can_export = getattr(gate, "can_export_report", None)
-                if not (callable(can_export) and can_export()):
+                if not (callable(can_export) and can_export() is True):
                     return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
             return "Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ trước khi dựng hoặc xuất máng có cửa sổ."
         pose_fn = getattr(session, "current_real_pose", None)
@@ -399,16 +409,16 @@ class GuideWindowPanel:
         if not chairside_export.approval_required(session):
             return None
         clinic_approved = getattr(guide, "_clinic_preview_approved", None)
-        if callable(clinic_approved) and not clinic_approved():
+        if callable(clinic_approved) and clinic_approved() is not True:
             return "Ca phòng khám chưa duyệt Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
         can_export = getattr(gate, "can_export_report", None)
-        if not (callable(can_export) and can_export()):
+        if not (callable(can_export) and can_export() is True):
             return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
         try:
             plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
             chairside_export.require_plan_matches_approved(session, plan)
         except WorkflowGateError as exc:
-            return str(exc)
+            return _sanitize_ui_status_text(str(exc))
         return None
 
     def _sync(self) -> Optional[str]:
