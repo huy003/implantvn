@@ -1117,6 +1117,42 @@ def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = Non
     return ctx
 
 
+_BOOL_METRIC_KEYS = frozenset({
+    "in_catalog",
+    "cost_has_uncertain_components",
+    "collision_canal",
+    "collision_root",
+    "collision_sinus",
+    "collision_canal_path",
+    "collision_drill_canal",
+    "collision_implant_pair",
+})
+
+
+def _is_bool_metric_key(key: Any) -> bool:
+    return type(key) is str and (key in _BOOL_METRIC_KEYS or key.startswith("collision_"))
+
+
+def _is_finite_real_metric(val: Any) -> bool:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        return False
+    try:
+        fv = float(val)
+    except OverflowError:
+        return False
+    return math.isfinite(fv)
+
+
+def _is_valid_metric_value(key: Any, val: Any) -> bool:
+    if type(key) is not str:
+        return False
+    if val is None:
+        return True
+    if _is_bool_metric_key(key):
+        return isinstance(val, (bool, np.bool_))
+    return _is_finite_real_metric(val)
+
+
 def _is_true_collision(val: Any) -> bool:
     return isinstance(val, (bool, np.bool_)) and bool(val)
 
@@ -1159,9 +1195,13 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
             return "Kết quả kiểm tra an toàn chứa dòng trạng thái không hợp lệ: không duyệt, không xuất báo cáo"
         if _has_nonfinite_number(r.value):
             return "Kết quả kiểm tra an toàn chứa chỉ số không hữu hạn (NaN/Inf): không duyệt, không xuất báo cáo"
-    for mval in report.metrics.values():
+        if not _is_valid_metric_value(r.key, r.value):
+            return "Kết quả kiểm tra an toàn chứa kiểu dữ liệu chỉ số không hợp lệ: không duyệt, không xuất báo cáo"
+    for mkey, mval in report.metrics.items():
         if _has_nonfinite_number(mval):
             return "Kết quả kiểm tra an toàn chứa chỉ số không hữu hạn (NaN/Inf): không duyệt, không xuất báo cáo"
+        if not _is_valid_metric_value(mkey, mval):
+            return "Kết quả kiểm tra an toàn chứa kiểu dữ liệu chỉ số không hợp lệ: không duyệt, không xuất báo cáo"
 
     gating_rows = [r for r in report.rows if bool(r.gating)]
     failed_gating = [r for r in gating_rows if r.status == FAIL]
@@ -1179,9 +1219,18 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
     if _is_true_collision(report.metrics.get("collision_sinus")):
         return "Implant giao với xoang hàm trên (va chạm): không duyệt, không xuất báo cáo"
 
+    ctx_canal_err = getattr(ctx, "clinician_canal_error", None)
+    if ctx_canal_err is not None:
+        why = (
+            ctx_canal_err
+            if isinstance(ctx_canal_err, str) and ctx_canal_err.strip()
+            else "ống thần kinh bác sĩ vẽ chưa hợp lệ"
+        )
+        return "Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
     missing = [r for r in report.rows if r.gating and r.key in _CANAL_KEYS and r.status == UNKNOWN]
     if missing:
-        why = getattr(ctx, "clinician_canal_error", None) or missing[0].reason_vi or "không tính được"
+        why = missing[0].reason_vi or "không tính được"
         return ("Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why)
 
     def _is_fov_reason(msg: Any) -> bool:
@@ -1198,9 +1247,14 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
 
     ctx_masks = getattr(ctx, "masks", None) or {}
     containment_val = report.metrics.get("bone_containment_ratio")
-    if isinstance(containment_val, (int, float, np.integer, np.floating)) and not isinstance(containment_val, (bool, np.bool_)):
-        if float(containment_val) <= 0.0:
+    if "bone_containment_ratio" in report.metrics and containment_val is not None:
+        if not _is_finite_real_metric(containment_val):
+            return "Kết quả kiểm tra an toàn có tỷ lệ chứa trong xương không hợp lệ: không duyệt, không xuất báo cáo"
+        c_ratio = float(containment_val)
+        if c_ratio <= 0.0:
             return "Implant nằm hoàn toàn ngoài xương (tỷ lệ chứa trong xương = 0): không duyệt, không xuất báo cáo"
+        if c_ratio > 1.0 + 1e-6:
+            return "Kết quả kiểm tra an toàn có tỷ lệ chứa trong xương vượt quá 1.0: không duyệt, không xuất báo cáo"
 
     missing_containment = [
         r for r in report.rows if r.gating and r.key == "bone_containment_ratio" and r.status == UNKNOWN
@@ -1208,7 +1262,7 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
     if missing_containment:
         why = missing_containment[0].reason_vi or "không tính được"
         return "Thiếu số đo tỷ lệ chứa trong xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
-    if containment_val is None and (
+    if not _is_finite_real_metric(containment_val) and (
         "bone" in ctx_masks
         or "bone_containment_ratio" in report.metrics
         or any(isinstance(v, str) and "thiếu mask xương" in v for v in report.reasons.values())
@@ -1230,27 +1284,45 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
         why = missing_wall_rows[0].reason_vi or "không đo được thành xương"
         return "Không đo được thành xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
 
-    if "mandibular_canal" in ctx_masks:
+    has_canal_source = (
+        "mandibular_canal" in ctx_masks
+        or getattr(ctx, "clinician_canal", None) is not None
+        or ctx_canal_err is not None
+    )
+    if has_canal_source:
+        missing_canal_row = next(
+            (
+                r for r in report.rows
+                if r.key == "clearance_canal_effective_mm"
+                and (not _is_finite_real_metric(r.value) or (r.gating and r.status == UNKNOWN))
+            ),
+            None,
+        )
         if (
-            not isinstance(report.metrics.get("collision_canal"), (bool, np.bool_))
-            or report.metrics.get("clearance_canal_effective_mm") is None
+            missing_canal_row is not None
+            or not isinstance(report.metrics.get("collision_canal"), (bool, np.bool_))
+            or not _is_finite_real_metric(report.metrics.get("clearance_canal_effective_mm"))
         ):
             why = (
-                getattr(ctx, "clinician_canal_error", None)
-                or report.reasons.get("clearance_canal_effective_mm")
+                report.reasons.get("clearance_canal_effective_mm")
+                or (missing_canal_row.reason_vi if missing_canal_row is not None else "")
                 or "không tính được"
             )
             return "Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why
 
     if "adjacent_roots" in ctx_masks:
         missing_root_row = next(
-            (r for r in report.rows if r.key == "clearance_root_effective_mm" and (r.value is None or (r.gating and r.status == UNKNOWN))),
+            (
+                r for r in report.rows
+                if r.key == "clearance_root_effective_mm"
+                and (not _is_finite_real_metric(r.value) or (r.gating and r.status == UNKNOWN))
+            ),
             None,
         )
         if (
             missing_root_row is not None
             or not isinstance(report.metrics.get("collision_root"), (bool, np.bool_))
-            or report.metrics.get("clearance_root_effective_mm") is None
+            or not _is_finite_real_metric(report.metrics.get("clearance_root_effective_mm"))
         ):
             why = (
                 report.reasons.get("clearance_root_effective_mm")
@@ -1261,13 +1333,17 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
 
     if "maxillary_sinus" in ctx_masks:
         missing_sinus_row = next(
-            (r for r in report.rows if r.key == "clearance_sinus_effective_mm" and (r.value is None or (r.gating and r.status == UNKNOWN))),
+            (
+                r for r in report.rows
+                if r.key == "clearance_sinus_effective_mm"
+                and (not _is_finite_real_metric(r.value) or (r.gating and r.status == UNKNOWN))
+            ),
             None,
         )
         if (
             missing_sinus_row is not None
             or not isinstance(report.metrics.get("collision_sinus"), (bool, np.bool_))
-            or report.metrics.get("clearance_sinus_effective_mm") is None
+            or not _is_finite_real_metric(report.metrics.get("clearance_sinus_effective_mm"))
         ):
             why = (
                 report.reasons.get("clearance_sinus_effective_mm")

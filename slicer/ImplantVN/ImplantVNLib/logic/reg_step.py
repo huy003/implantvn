@@ -638,26 +638,29 @@ def _reject_bool_input(value: Any, label: str, *, _depth: int = 0) -> None:
             arr_mv = np.asarray(value)
         except Exception:  # noqa: BLE001
             raise reg.RegistrationError(f"{label}: memoryview đầu vào không hợp lệ") from None
-        if arr_mv.dtype == np.dtype(bool) or (
-            arr_mv.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_mv.flat)
-        ):
+        if arr_mv.dtype == np.dtype(bool):
             raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
+        if arr_mv.dtype == np.dtype(object):
+            for x in arr_mv.flat:
+                _reject_bool_input(x, label, _depth=_depth + 1)
         return
     if isinstance(value, np.ndarray):
         if value.dtype == np.dtype(bool):
             raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
-        if value.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in value.flat):
-            raise reg.RegistrationError(f"{label}: không chấp nhận giá trị bool")
+        if value.dtype == np.dtype(object):
+            for x in value.flat:
+                _reject_bool_input(x, label, _depth=_depth + 1)
         return
     if hasattr(value, "__array__") or hasattr(value, "__array_interface__"):
         try:
             arr_custom = np.asarray(value)
         except Exception:  # noqa: BLE001
             raise reg.RegistrationError(f"{label}: đối tượng mảng đầu vào không hợp lệ") from None
-        if arr_custom.dtype == np.dtype(bool) or (
-            arr_custom.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_custom.flat)
-        ):
+        if arr_custom.dtype == np.dtype(bool):
             raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
+        if arr_custom.dtype == np.dtype(object):
+            for x in arr_custom.flat:
+                _reject_bool_input(x, label, _depth=_depth + 1)
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         for item in value:
             _reject_bool_input(item, label, _depth=_depth + 1)
@@ -692,7 +695,15 @@ def manual_transform(
 
 def manual_parameters(base_pose: np.ndarray, pose: np.ndarray, pivot_lps: Sequence[float]) -> np.ndarray:
     """Invert manual_transform in fixed LPS axes. Translation is the pivot displacement."""
-    pivot = np.asarray(pivot_lps, dtype=float)
+    _reject_bool_input(base_pose, "base_pose")
+    _reject_bool_input(pose, "pose")
+    _reject_bool_input(pivot_lps, "pivot_lps")
+    if isinstance(pivot_lps, (str, bytes, bytearray)) or np.ma.isMaskedArray(pivot_lps):
+        raise reg.RegistrationError("Tâm xoay CBCT không hợp lệ")
+    try:
+        pivot = np.asarray(pivot_lps, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        raise reg.RegistrationError("Tâm xoay CBCT không hợp lệ") from None
     if pivot.shape != (3,) or not np.isfinite(pivot).all():
         raise reg.RegistrationError("Tâm xoay CBCT không hợp lệ")
     base, current = _checked_pose(base_pose), _checked_pose(pose)
@@ -993,8 +1004,8 @@ def evaluate_registration(
     """Run the selected registration or recompute all QC at the exact manual pose."""
     obs_ratio = _checked_observability_ratio(observability_ratio)
     mode = preset.default_mode if mode is None else mode
-    if mode not in MODES:
-        raise reg.RegistrationError(f"Chế độ đăng ký không hợp lệ: {mode}")
+    if type(mode) is not str or mode not in MODES:
+        raise reg.RegistrationError("Chế độ đăng ký không hợp lệ")
     if isinstance(cbct_mesh, AutoSurface):
         if fixed_pose is None or len(fit_ios) or len(fit_cbct):
             raise reg.RegistrationError("Xem trước tự động cần tư thế cố định và không có mốc khớp")
@@ -1077,7 +1088,7 @@ def volume_from_bundle(bundle: Any) -> RegistrationVolume:
     if isinstance(meta, Mapping) and "frame" in meta and meta["frame"] is not None:
         frame_val = meta["frame"]
         if type(frame_val) is not str or frame_val != "CBCT_LPS":
-            raise reg.RegistrationError(f"Hệ tọa độ CBCT phải là 'CBCT_LPS', nhận {frame_val!r}")
+            raise reg.RegistrationError("Hệ tọa độ CBCT phải là chuỗi thuần 'CBCT_LPS'")
     vol = RegistrationVolume(
         data,
         affine,
@@ -1265,7 +1276,7 @@ def teeth_target_from_bundle(
         raise reg.RegistrationError("exposed_crowns_only: cần bool")
     pathway = getattr(bundle, "pathway", None)
     if type(pathway) is not str or pathway not in ("mandible", "maxilla"):
-        raise reg.RegistrationError(f"pathway không hợp lệ hoặc mơ hồ cho bề mặt răng: {pathway!r}")
+        raise reg.RegistrationError("pathway không hợp lệ hoặc mơ hồ cho bề mặt răng (cần 'mandible' hoặc 'maxilla')")
     jaw = "lower" if pathway == "mandible" else "upper"
     masks = getattr(bundle, "masks", None)
     mask = masks.get(f"{jaw}_teeth") if masks else None

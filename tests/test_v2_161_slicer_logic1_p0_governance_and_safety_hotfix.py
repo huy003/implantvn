@@ -1162,14 +1162,295 @@ def test_audit_v2161_p1_3_and_p2_3_decision_panel_locks_preview_editor_and_bool_
     assert gate_prev.graph.a["implant_candidates"].version == 1
     assert gate_prev.graph.a["implant_candidates"].state == "draft_ai"
 
-    # 4. P2-3: bool step indices rejected in ShellSession.step_available & WorkflowGate.step_spec
+    # 4. P2-3 & AUDIT_V2161R P3-2: bool step indices rejected across step_available, step_lock_reason & step_spec
     for mode in ("audit", "demo"):
         s_bool = ShellSession(workflow_mode=mode)
         for bad_step in (True, False):
             with pytest.raises(WorkflowGateError):
                 s_bool.step_available(bad_step)  # type: ignore[arg-type]
             with pytest.raises(WorkflowGateError):
+                s_bool.step_lock_reason(bad_step)  # type: ignore[arg-type]
+            with pytest.raises(WorkflowGateError):
                 s_bool.gate.step_spec(bad_step)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# AUDIT_V2161R.md Mandatory Regression Closures (0 P0 · 1 P1 · 3 P2 · 2 P3)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_v2161r_p1_1_and_p3_2_phantom_export_xnav_research_positive_and_negative_paths(tmp_path: Path):
+    from ivn.xnav_case_export import verify_xnav_research_package
+
+    # 1. Positive-path phantom/demo XNav export + full Step 1..9 review-gate sequence (test_demo_scene.py:567-582)
+    b_ph = _synth_phantom_bundle(tmp_path / "ph_xnav")
+    sess = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess.load_demo_bundle(b_ph)
+    out_dir = tmp_path / "xnav_out"
+    out_dir.mkdir()
+    with pytest.raises(WorkflowGateError):
+        sess.export_xnav_research(out_dir, "bs_demo")
+    for idx in range(1, 9):
+        sess.gate.approve_step(idx, "bs_demo")
+    with pytest.raises(WorkflowGateError):
+        sess.export_xnav_research(out_dir, "bs_demo")
+    sess.gate.approve_step(9, "bs_demo")
+    with pytest.raises(WorkflowGateError):
+        sess.export_xnav_research(out_dir, "ai")
+    assert not any(out_dir.iterdir())
+    out = sess.export_xnav_research(out_dir, DOCTOR)
+    assert out and all(p.is_file() for p in out.values())
+    assert all("RESEARCH_ONLY" in p.name for p in out.values())
+    pkg_dir = next(iter(out.values())).parent
+    verified = verify_xnav_research_package(pkg_dir)
+    assert verified["passed"] is True
+    assert verified["navident_checked"] is True
+
+    b_ph_nocat = _synth_phantom_bundle(tmp_path / "ph_xnav_nocat")
+    b_ph_nocat.selected_implant = replace(b_ph_nocat.selected_implant, catalog_ref=None)
+    sess_nocat = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess_nocat.load_demo_bundle(b_ph_nocat)
+    _approve_all_steps(sess_nocat)
+    out_nocat = sess_nocat.export_xnav_research(tmp_path / "xnav_out_nocat", DOCTOR)
+    assert out_nocat and all(p.is_file() for p in out_nocat.values())
+
+    # 2. Missing selected_implant or non-plain-str catalog_ref fails closed with XNav-specific WorkflowGateError
+    b_no_imp = _synth_phantom_bundle(tmp_path / "ph_no_imp")
+    b_no_imp.selected_implant = None
+    sess_no_imp = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess_no_imp.load_demo_bundle(b_no_imp)
+    _approve_all_steps(sess_no_imp)
+    empty_dir = tmp_path / "xnav_blocked"
+    empty_dir.mkdir()
+    with pytest.raises(WorkflowGateError, match="XNav") as exc_missing:
+        sess_no_imp.export_xnav_research(empty_dir, DOCTOR)
+    assert "PDF nháp" not in str(exc_missing.value)
+    assert list(empty_dir.iterdir()) == []
+
+    for bad_cat in (_EvilStr("SYN-4008"), 12345):
+        b_bad_cat = _synth_phantom_bundle(tmp_path / f"ph_bad_cat_{type(bad_cat).__name__}")
+        b_bad_cat.selected_implant = replace(b_bad_cat.selected_implant, catalog_ref=bad_cat)  # type: ignore[arg-type]
+        sess_bad_cat = ShellSession(pathway="mandible", workflow_mode="audit")
+        sess_bad_cat.load_demo_bundle(b_bad_cat)
+        _approve_all_steps(sess_bad_cat)
+        with pytest.raises(WorkflowGateError, match="XNav") as exc_cat:
+            sess_bad_cat.export_xnav_research(empty_dir, DOCTOR)
+        assert "PDF nháp" not in str(exc_cat.value)
+        assert list(empty_dir.iterdir()) == []
+
+    # 3. P3-2: step_lock_reason rejects bool even when real bundle is loaded
+    b_real = _synth_real_bundle(tmp_path / "real_bool", pathway="mandible")
+    sess_real = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess_real.load_real_bundle(b_real)
+    for bad_step in (True, False):
+        with pytest.raises(WorkflowGateError):
+            sess_real.step_lock_reason(bad_step)  # type: ignore[arg-type]
+
+
+def test_audit_v2161r_p2_1_safety_report_blocker_metric_types_and_clinician_canal_error(tmp_path: Path):
+    approved = _approved_values()
+    b_max = _synth_real_bundle(
+        tmp_path / "max_p21", pathway="maxilla", with_roots=True, with_sinus=True,
+        root_collides=False, sinus_collides=False, bl_dir_lps=(1.0, 0.0, 0.0),
+    )
+    ctx_max = EditContext.from_bundle(b_max, (), approved, preview_only=False)
+    ok_row = (CheckRow("min_bone_wall_effective_mm", "Thành xương", 2.0, PASS, ">= 1.0", "", True),)
+
+    # 1. Exact AUDIT_V2161R P2-1 forged metric-type bypasses MUST all block
+    base_metrics = {
+        "min_bone_wall_effective_mm": 2.0,
+        "bone_containment_ratio": 0.95,
+        "collision_sinus": False,
+        "clearance_sinus_effective_mm": 3.0,
+        "collision_root": False,
+        "clearance_root_effective_mm": 3.0,
+    }
+    assert safety_report_blocker(SafetyReport(ok_row, PASS, dict(base_metrics), {}), ctx_max) is None
+
+    for tampered in (
+        {"bone_containment_ratio": False, "clearance_sinus_effective_mm": True},
+        {"bone_containment_ratio": False},
+        {"bone_containment_ratio": np.bool_(True)},
+        {"bone_containment_ratio": "0.95"},
+        {"bone_containment_ratio": 1.25},
+        {"clearance_sinus_effective_mm": True},
+        {"clearance_sinus_effective_mm": "safe"},
+        {"clearance_root_effective_mm": True},
+        {"clearance_root_effective_mm": "safe"},
+        {"clearance_canal_effective_mm": True},
+        {"clearance_canal_effective_mm": "safe"},
+        {"collision_canal": 1},
+        {"collision_canal": 0},
+        {"collision_canal": "false"},
+        {"collision_root": 1},
+        {"collision_sinus": 1},
+    ):
+        forged = SafetyReport(ok_row, PASS, {**base_metrics, **tampered}, {})
+        assert safety_report_blocker(forged, ctx_max) is not None, tampered
+        assert safety_report_blocker(forged, None) is not None, tampered
+
+    # Bad CheckRow.value type (bool/str on numeric row) also fails closed
+    bad_row = (CheckRow("min_bone_wall_effective_mm", "Thành xương", True, PASS, ">= 1.0", "", True),)  # type: ignore[arg-type]
+    assert safety_report_blocker(SafetyReport(bad_row, PASS, dict(base_metrics), {}), ctx_max) is not None
+
+    # 2. Unconstrained EditContext with clinician_canal_error & WITHOUT mandibular_canal mask MUST block
+    vol = Volume(
+        data=np.zeros((24, 24, 24), dtype=np.float32), affine=np.eye(4), spacing=(1.0, 1.0, 1.0), series_uid="c0"
+    )
+    bone = np.zeros((24, 24, 24), dtype=bool)
+    bone[2:21, 4:21, 4:21] = True
+    ctx_no_canal_mask = EditContext(
+        volume=vol,
+        masks={"bone": LabelMap(bone, np.eye(4))},
+        graft_bone=None,
+        constraints=(),
+        pathway="mandible",
+        error_budget_mm=0.5,
+        min_wall_mm=1.0,
+        bl_dir_lps=(1.0, 0.0, 0.0),
+        clinician_canal=None,
+        clinician_canal_error="< 2 điểm kiểm soát",
+    )
+    pose = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0)
+    rep_err = evaluate_pose(ctx_no_canal_mask, pose)
+    blk_err = safety_report_blocker(rep_err, ctx_no_canal_mask)
+    assert blk_err is not None and "ống thần kinh" in blk_err
+
+    # Even against a forged PASS report with no canal rows, ctx.clinician_canal_error MUST block
+    blk_forged_err = safety_report_blocker(SafetyReport(ok_row, PASS, dict(base_metrics), {}), ctx_no_canal_mask)
+    assert blk_forged_err is not None and "ống thần kinh" in blk_forged_err
+
+    # Valid clinician_canal present without mandibular_canal mask STILL requires measured canal metrics
+    from ivn.canal import CanalPath
+
+    ctx_with_path = replace(
+        ctx_no_canal_mask,
+        clinician_canal=CanalPath(
+            points=np.array([[8.0, 12.0, 20.0], [16.0, 12.0, 20.0]], dtype=np.float64),
+            radii_mm=np.array([1.0, 1.0], dtype=np.float64),
+        ),
+        clinician_canal_error=None,
+    )
+    blk_missing_path_metrics = safety_report_blocker(SafetyReport(ok_row, PASS, dict(base_metrics), {}), ctx_with_path)
+    assert blk_missing_path_metrics is not None and "ống thần kinh" in blk_missing_path_metrics
+    rep_path_ok = evaluate_pose(ctx_with_path, pose)
+    assert safety_report_blocker(rep_path_ok, ctx_with_path) is None
+
+
+def test_audit_v2161r_p2_2_reg_step_object_array_bool_manual_parameters_and_zero_echo():
+    obj_bool_vec = np.empty(3, dtype=object)
+    obj_bool_vec[:] = [np.array(True), 0.0, 0.0]
+    obj_nested_vec = np.empty(3, dtype=object)
+    obj_nested_vec[:] = [[False], 0.0, 0.0]
+    obj_pose = np.empty((4, 4), dtype=object)
+    for r_idx in range(4):
+        for c_idx in range(4):
+            obj_pose[r_idx, c_idx] = np.array(True) if (r_idx == 0 and c_idx == 0) else float(r_idx == c_idx)
+
+    for bad_vec in (
+        obj_bool_vec,
+        obj_nested_vec,
+        [True, 0.0, 0.0],
+        np.array([False, False, True], dtype=bool),
+        np.array([False, 0.0, 0.0], dtype=object),
+    ):
+        with pytest.raises(reg.RegistrationError):
+            reg_step.manual_transform(np.eye(4), bad_vec, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])  # type: ignore[arg-type]
+        with pytest.raises(reg.RegistrationError):
+            reg_step.manual_transform(np.eye(4), [0.0, 0.0, 0.0], bad_vec, [0.0, 0.0, 0.0])  # type: ignore[arg-type]
+        with pytest.raises(reg.RegistrationError):
+            reg_step.manual_transform(np.eye(4), [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], bad_vec)  # type: ignore[arg-type]
+        with pytest.raises(reg.RegistrationError):
+            reg_step.manual_parameters(np.eye(4), np.eye(4), bad_vec)  # type: ignore[arg-type]
+
+    with pytest.raises(reg.RegistrationError):
+        reg_step.manual_transform(obj_pose, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    with pytest.raises(reg.RegistrationError):
+        reg_step.manual_parameters(obj_pose, np.eye(4), [0.0, 0.0, 0.0])
+    with pytest.raises(reg.RegistrationError):
+        reg_step.manual_parameters(np.eye(4), obj_pose, [0.0, 0.0, 0.0])
+
+    # Positive control: valid float manual_parameters round-trip still succeeds
+    posed = reg_step.manual_transform(np.eye(4), [1.5, -2.0, 0.5], [3.0, -4.0, 5.0], [10.0, 20.0, 30.0])
+    params = reg_step.manual_parameters(np.eye(4), posed, [10.0, 20.0, 30.0])
+    assert np.allclose(params, [1.5, -2.0, 0.5, 3.0, -4.0, 5.0], atol=1e-9)
+
+    # Zero-echo on volume_from_bundle frame, teeth_target_from_bundle pathway, manual_parameters pivot, and run_step mode
+    phi_payload = "PatientName=Nguyen_Van_A_0912-345-678_850HU"
+    preset = reg_step.load_registration_preset()
+    phi_bundle = SimpleNamespace(
+        volume_data=np.zeros((10, 10, 10), dtype=np.float32),
+        volume_affine_lps=np.eye(4, dtype=float),
+        meta={"frame": phi_payload, "spacing_mm": [1.0, 1.0, 1.0]},
+        pathway=phi_payload,
+        masks={"upper_teeth": np.ones((10, 10, 10), dtype=bool)},
+        case_id="SYN-ZERO-ECHO",
+    )
+    with pytest.raises(reg.RegistrationError) as exc_vol:
+        reg_step.volume_from_bundle(phi_bundle)
+    with pytest.raises(reg.RegistrationError) as exc_teeth:
+        reg_step.teeth_target_from_bundle(phi_bundle, preset)
+    with pytest.raises(reg.RegistrationError) as exc_piv:
+        reg_step.manual_parameters(np.eye(4), np.eye(4), [phi_payload, 0.0, 0.0])  # type: ignore[list-item]
+    for err_msg in (str(exc_vol.value), str(exc_teeth.value), str(exc_piv.value)):
+        for leak in ("PatientName", "Nguyen_Van_A", "0912-345-678", "850HU"):
+            assert leak not in err_msg
+
+
+def test_audit_v2161r_p2_3_and_p3_1_homoglyphs_versioned_ai_and_vietnamese_bot_nan_names(tmp_path: Path):
+    b_mand = _synth_real_bundle(tmp_path / "mand_p23", pathway="mandible")
+    pose_std = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0, implant_kind="standard")
+    sess_demo = ShellSession(pathway="mandible", workflow_mode="demo")
+    sess_demo.demo_bundle = b_mand
+    sess_demo.real_seed = pose_std.to_plan("standard")
+
+    for spoof in (
+        "a\u0308i2",
+        "a\u0308i4o",
+        "deskA\u0308i2",
+        "\u0441laude",
+        "g\u0440t",
+        "\u0430i",
+        "\u0430i2",
+        "\u0430\u0301i",
+        "\u03b1i",
+        "\u03aci",
+        "\u0430.\u0456.",
+        "\u043e1-preview",
+        "desk\u0421odex6",
+        "\u0431\u043e\u0442",
+        "\u0261pt",
+        "bo\u0308t",
+        "bo\u0308t2",
+        "n\u0308an",
+        "n\u0301an",
+        "bot",
+        "nan",
+    ):
+        assert is_ai_actor(spoof) is True, repr(spoof)
+        with pytest.raises(WorkflowGateError):
+            assert_human_clinician(spoof)
+        with pytest.raises(WorkflowGateError):
+            WorkflowGate().approve_step(1, spoof)
+        with pytest.raises(WorkflowGateError):
+            chairside_export.require_export(sess_demo, spoof)
+
+    for human_name in (
+        "BS. Nguyễn Thị Bột",
+        unicodedata.normalize("NFD", "BS. Nguyễn Thị Bột"),
+        "BS. NGUYỄN THỊ BỘT",
+        "BS. Lê Văn Bớt",
+        "BS. Trần Văn Nân",
+        unicodedata.normalize("NFD", "BS. Trần Văn Nân"),
+        "BS. TRẦN VĂN NÂN",
+        "BS. Trần Văn Năn",
+        "BS. Nguyễn Thị Nhàn",
+        "BS_Bột_02",
+        "BS. Nguyễn Văn Ái",
+    ):
+        assert is_ai_actor(human_name) is False, repr(human_name)
+        cleaned = assert_human_clinician(human_name)
+        assert type(cleaned) is str and len(cleaned) > 0
 
 
 # ---------------------------------------------------------------------------

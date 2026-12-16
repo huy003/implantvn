@@ -515,6 +515,7 @@ class ShellSession:
         Bước 7 đang mở: đồng bộ ống rồi dùng báo cáo của nó (phải hiện hành). Chưa có editor: đo lại bằng
         cùng hàm dựng ngữ cảnh. Không đo được -> chặn (fail closed).
         """
+        from ivn.decision.model import DecisionError
         from .implant_edit import (
             EditPose,
             PlacementEditError,
@@ -540,7 +541,7 @@ class ShellSession:
                 report = evaluate_pose(ctx, EditPose.from_pose(self.demo_bundle.selected_implant))
         except WorkflowGateError as exc:
             return str(exc)
-        except (PlacementEditError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        except (PlacementEditError, DecisionError, AttributeError, KeyError, TypeError, ValueError) as exc:
             return "Không kiểm tra được an toàn vị trí implant hiện tại (%s): không duyệt" % exc
         return safety_report_blocker(report, ctx)
 
@@ -688,6 +689,7 @@ class ShellSession:
 
     def step_lock_reason(self, step_idx: int) -> Optional[str]:
         """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này. Bước 4–9: danh sách thiếu tính được."""
+        self.gate.step_spec(step_idx)
         if not self.is_real_case():
             return None
         if step_idx > 1 and self.needs_clinic_segmentation():
@@ -1023,17 +1025,19 @@ class ShellSession:
             raise WorkflowGateError("Không xuất XNav nghiên cứu: " + fault)
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất XNav nghiên cứu")
+        b = self.demo_bundle
+        imp = getattr(b, "selected_implant", None)
+        if imp is None:
+            raise WorkflowGateError("Không xuất XNav nghiên cứu: ca demo chưa có implant được chọn")
+        if imp.catalog_ref is not None and type(imp.catalog_ref) is not str:
+            raise WorkflowGateError(
+                "Không xuất XNav nghiên cứu: catalog_ref phải là str thuần hoặc None"
+            )
         blocked = self.plan_safety_blocker()
         if blocked:
             raise WorkflowGateError("Không xuất XNav nghiên cứu: " + blocked)
         from ivn.xnav_case_export import export_xnav_research
 
-        if pose.catalog_ref is not None and type(pose.catalog_ref) is not str:
-            raise WorkflowGateError(
-                "Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: catalog_ref phải là str thuần hoặc None"
-            )
-        b = self.demo_bundle
-        imp = b.selected_implant
         return export_xnav_research(
             Path(dest_dir) / f"XNav_RESEARCH_ONLY_{b.case_key}", case_id=b.case_id, site_fdi=b.site_fdi,
             volume=b.volume_data, implant_id=b.selected_option_id, platform_lps=imp.platform_lps, axis_lps=imp.axis_lps,

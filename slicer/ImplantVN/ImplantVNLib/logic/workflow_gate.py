@@ -16,17 +16,26 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from ivn.decision.model import _AI_EXACT_TOKENS
+from ivn.phi_f06_guard import _CONFUSABLE_MAP
 from ivn.review import Artifact, ReviewError, ReviewGraph
 
 _COMBINING_OR_FORMAT_CATS = frozenset({"Cf", "Mn", "Mc", "Me"})
-_VIETNAMESE_AI_SYLLABLES = frozenset({"ái", "ài", "ải", "ãi", "ại"})
+_ACTOR_CONFUSABLE_MAP: Dict[int, int] = {
+    **_CONFUSABLE_MAP,
+    **str.maketrans({"\u03f2": "c", "\u03f9": "C", "\u0431": "b", "\u0433": "g", "\u050d": "g"}),
+}
+_VIETNAMESE_HUMAN_SYLLABLES = frozenset({
+    "ái", "ài", "ải", "ãi", "ại",
+    "bót", "bòt", "bỏt", "bõt", "bọt",
+    "bôt", "bốt", "bồt", "bổt", "bỗt", "bột",
+    "bơt", "bớt", "bờt", "bởt", "bỡt", "bợt",
+    "nán", "nàn", "nản", "nãn", "nạn",
+    "năn", "nắn", "nằn", "nẳn", "nẵn", "nặn",
+    "nân", "nấn", "nần", "nẩn", "nẫn", "nận",
+})
 _AI_GATE_TOKENS = _AI_EXACT_TOKENS | {"automated"}
-_AI_STRIPPED_TOKENS = frozenset(_AI_GATE_TOKENS - {"ai"})
 _AI_GATE_VERSIONED = re.compile(
     r"(?:%s)\d\w*" % "|".join(sorted(_AI_GATE_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
-)
-_AI_STRIPPED_VERSIONED = re.compile(
-    r"(?:%s)\d\w*" % "|".join(sorted(_AI_STRIPPED_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
 )
 _AI_DOTTED_RE = re.compile(
     r"(?<![^\W_])(?:a\s*\.\s*i|l\s*\.\s*l\s*\.\s*m)\.?(?![^\W_])",
@@ -77,39 +86,42 @@ def is_ai_actor(actor: Optional[str]) -> bool:
     if type(actor) is not str:
         return True
     name = _clean_actor_text(actor)
+    mapped_name = name.translate(_ACTOR_CONFUSABLE_MAP)
     name_ascii = "".join(
-        ch for ch in unicodedata.normalize("NFD", name)
+        ch for ch in unicodedata.normalize("NFD", mapped_name)
         if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
-    )
+    ).translate(_ACTOR_CONFUSABLE_MAP)
     if (
-        _AI_DOTTED_RE.search(name) is not None
+        _AI_DOTTED_RE.search(mapped_name) is not None
         or _AI_DOTTED_RE.search(name_ascii) is not None
-        or _AI_REASONING_RE.search(name) is not None
+        or _AI_REASONING_RE.search(mapped_name) is not None
         or _AI_REASONING_RE.search(name_ascii) is not None
     ):
         return True
     identified = False
-    for token in _actor_tokens(name):
+    for token in _actor_tokens(mapped_name):
         identified = True
-        # Dotted capital I folds to two code points. Keep Vietnamese accents on "Ái" -> "ái".
+        # Dotted capital I folds to two code points. Keep Vietnamese diacritics on "Ái"/"Bột"/"Nân".
         folded = token.casefold().replace("i\u0307", "i")
         stem = re.sub(r"\d+$", "", folded)
-        # Strip NFD combining marks against all non-"ai" AI tokens (including 3-char gpt/llm/bot)
-        # so precomposed Latin-Extended spoofs ("ǵpt", "ĺlm", "ćlaude") are blocked while "Ái" stays human.
-        stripped = "".join(
-            ch for ch in unicodedata.normalize("NFD", folded)
-            if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
-        )
-        stripped_stem = re.sub(r"\d+$", "", stripped)
         if (
             folded in _AI_GATE_TOKENS
             or (stem and stem in _AI_GATE_TOKENS)
             or _AI_GATE_VERSIONED.fullmatch(folded) is not None
             or folded.startswith(("agent", "subagent"))
-            or stripped in _AI_STRIPPED_TOKENS
-            or (stripped == "ai" and folded not in _VIETNAMESE_AI_SYLLABLES)
-            or (stripped_stem and stripped_stem in _AI_STRIPPED_TOKENS)
-            or _AI_STRIPPED_VERSIONED.fullmatch(stripped) is not None
+        ):
+            return True
+        if folded in _VIETNAMESE_HUMAN_SYLLABLES or (stem and stem in _VIETNAMESE_HUMAN_SYLLABLES):
+            continue
+        stripped = "".join(
+            ch for ch in unicodedata.normalize("NFD", folded)
+            if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
+        ).translate(_ACTOR_CONFUSABLE_MAP)
+        stripped_stem = re.sub(r"\d+$", "", stripped)
+        if (
+            stripped in _AI_GATE_TOKENS
+            or (stripped_stem and stripped_stem in _AI_GATE_TOKENS)
+            or _AI_GATE_VERSIONED.fullmatch(stripped) is not None
             or stripped.startswith(("agent", "subagent"))
         ):
             return True
