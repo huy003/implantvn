@@ -142,15 +142,23 @@ def _points(value: Any) -> tuple:
 def _pose(raw: Any) -> Optional[EditPose]:
     if raw is None:
         return None
-    p = _record(raw, EditPose)
-    axis = _vector(p["axis_lps"])
+    if not isinstance(raw, dict):
+        raise SessionStateError("Trường không hợp lệ hoặc bị thiếu trong EditPose.")
+    keys = set(raw)
+    base_keys = {f.name for f in fields(EditPose)}
+    all_keys = base_keys | {"implant_kind"}
+    if keys != base_keys and keys != all_keys:
+        raise SessionStateError("Trường không hợp lệ hoặc bị thiếu trong EditPose.")
+    axis = _vector(raw["axis_lps"])
     if not math.isclose(math.hypot(*axis), 1.0, rel_tol=1e-7):
         raise SessionStateError("Trục implant phải là vector đơn vị.")
+    kind = _identifier(raw["implant_kind"]) if "implant_kind" in raw else "custom"
     pose = EditPose(
-        _vector(p["platform_lps"]), axis,
-        _number(p["diameter_mm"], positive=True), _number(p["length_mm"], positive=True),
-        _identifier(p["catalog_ref"]) if p["catalog_ref"] is not None else None,
-        _identifier(p["graft_type"]),
+        _vector(raw["platform_lps"]), axis,
+        _number(raw["diameter_mm"], positive=True), _number(raw["length_mm"], positive=True),
+        _identifier(raw["catalog_ref"]) if raw["catalog_ref"] is not None else None,
+        _identifier(raw["graft_type"]),
+        implant_kind=kind,
     )
     # EditPose normalizes on construction. A second normalization of an already
     # unit vector can change its last bit and move the apex on every round trip.
@@ -279,8 +287,16 @@ def _clinic_metadata(payload: dict) -> None:
         if pose["catalog_ref"] is not None:
             from .real_unlock import real_catalog_status
 
-            if pose["catalog_ref"] not in {item.ref for item in real_catalog_status()[0]}:
+            matched = [item for item in real_catalog_status()[0] if item.ref == pose["catalog_ref"]]
+            if not matched:
                 raise SessionStateError("Mã implant không thuộc catalog tại máy.")
+            if "implant_kind" in pose and pose["implant_kind"] not in {item.kind for item in matched}:
+                raise SessionStateError("Loại implant không khớp catalog tại máy.")
+        elif "implant_kind" in pose and pose["implant_kind"] != "custom":
+            from .real_unlock import real_catalog_status
+
+            if pose["implant_kind"] not in {item.kind for item in real_catalog_status()[0]}:
+                raise SessionStateError("Loại implant không thuộc catalog tại máy.")
 
 
 def _encode_gate(gate: WorkflowGate) -> dict:
@@ -391,11 +407,20 @@ def _decode(raw: Any, path: Path) -> SessionState:
     )
 
 
+def _encode_cad(cad: CADState) -> dict:
+    raw = asdict(cad)
+    if cad.implant_pose is not None:
+        if not isinstance(cad.implant_pose, EditPose):
+            raise SessionStateError("Tư thế implant phải là EditPose hợp lệ.")
+        raw["implant_pose"]["implant_kind"] = cad.implant_pose.implant_kind
+    return raw
+
+
 def _encode(state: SessionState) -> dict:
     return {
         "format": SESSION_FORMAT, "version": SESSION_VERSION, "frame": "CBCT_LPS",
         "case_id": state.case_id, "data_kind": state.data_kind, "bundle_ref": state.bundle_ref,
-        "gate": _encode_gate(state.gate), "cad": asdict(state.cad),
+        "gate": _encode_gate(state.gate), "cad": _encode_cad(state.cad),
         "current_step": state.current_step, "site_fdi": state.site_fdi,
         "real_fdi_confirmed_by": state.real_fdi_confirmed_by,
         "bundle_manifest_sha256": state.bundle_manifest_sha256,
@@ -534,7 +559,7 @@ class CADCommandStack:
     @staticmethod
     def _checked(state: CADState) -> CADState:
         try:
-            return _decode_cad(asdict(state))
+            return _decode_cad(_encode_cad(state))
         except _INVALID_DATA as exc:
             raise SessionStateError("Trạng thái CAD không hợp lệ.") from exc
 
