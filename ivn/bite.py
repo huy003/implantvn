@@ -47,7 +47,8 @@ Core geometric, frame-algebra, and clinical-safety invariants:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, fields
 import math
 from typing import Any
 
@@ -2929,5 +2930,1217 @@ def align_bite(
         reasons=reasons,
         provenance=provenance,
         review_status="draft_ai",
+        frame="CBCT_LPS",
+    )
+
+
+# ---------------------------------------------------------------------------
+# V2-95 / BSP-M4-05: Deterministic SE(3)-invariant Scanbody Mesh Geometry QC
+# ---------------------------------------------------------------------------
+# Internal numerical/algorithmic caps (underscore-prefixed per zero-public-
+# numeric-constants contract; NOT clinical thresholds).
+_SCANBODY_MAX_COORD_MM = 1.0e100
+_SCANBODY_MAX_VERTICES = 2_000_000
+_SCANBODY_MAX_FACES = 4_000_000
+_SCANBODY_CAP_COS = math.cos(math.radians(15.0))
+_SCANBODY_LAT_SIN = math.sin(math.radians(15.0))
+_SCANBODY_FLAT_EDGE_COS = math.cos(math.radians(2.0))
+_SCANBODY_FLAT_CONE_COS = math.cos(math.radians(5.0))
+_SCANBODY_OFFCYL_EDGE_COS = math.cos(math.radians(25.0))
+_SCANBODY_OFFCYL_MEAN_COS = math.cos(math.radians(25.0))
+_SCANBODY_RADIAL_NORMAL_COS = math.cos(math.radians(15.0))
+_SCANBODY_OFFCYL_NORMAL_COS = math.cos(math.radians(12.0))
+_SCANBODY_CYL_AXIS_ORTHO_MAX_RMS = math.sin(math.radians(6.0))
+_SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG = 32.0
+_SCANBODY_BEVEL_CROSS_EDGE_COS = math.cos(math.radians(35.0))
+_SCANBODY_BEVEL_MIN_RECESS_FRAC = 0.03
+_SCANBODY_MAX_CYL_RMS_FRAC = 0.08
+_SCANBODY_MAX_CYL_RMS_FLOOR_MM = 0.05
+_SCANBODY_STATUS_VALUES = frozenset({"PASS", "FAIL"})
+_SCANBODY_INT_SCALAR_TYPES = frozenset(
+    {
+        int,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+_SCANBODY_REAL_SCALAR_TYPES = _SCANBODY_INT_SCALAR_TYPES | frozenset(
+    {
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+    }
+)
+
+
+def _scanbody_strict_float(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise BiteError(f"{name} must be a finite real number (not bool)")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise BiteError(f"{name} must be a scalar finite real number")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise BiteError(f"{name} must be a finite real number (not bool)")
+    if type(value) not in _SCANBODY_REAL_SCALAR_TYPES:
+        raise BiteError(f"{name} must be a plain int/float or standard numpy numeric scalar")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise BiteError(f"{name} overflow or invalid real number") from None
+    if type(out) is not float or not math.isfinite(out) or abs(out) > _SCANBODY_MAX_COORD_MM:
+        raise BiteError(f"{name} must be finite and within numeric range")
+    if not allow_negative and out < 0.0:
+        raise BiteError(f"{name} must be >= 0")
+    if not allow_negative and not allow_zero and out <= 0.0:
+        raise BiteError(f"{name} must be > 0")
+    return out
+
+
+def _scanbody_strict_int(
+    value: Any,
+    name: str,
+    *,
+    min_val: int = 0,
+    max_val: int | None = None,
+) -> int:
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise BiteError(f"{name} must be an integer (not bool)")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise BiteError(f"{name} must be a scalar integer")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise BiteError(f"{name} must be an integer (not bool)")
+    if type(value) not in _SCANBODY_INT_SCALAR_TYPES:
+        raise BiteError(f"{name} must be a plain int or standard numpy integer")
+    try:
+        out = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise BiteError(f"{name} invalid or overflowing integer") from None
+    if out < min_val:
+        raise BiteError(f"{name} must be >= {min_val}")
+    if max_val is not None and out > max_val:
+        raise BiteError(f"{name} index out of range [{min_val}, {max_val}]")
+    return out
+
+
+def _scanbody_coerce_vertices(raw: Any) -> np.ndarray:
+    """Recursively reject bool/np.bool_/overflow across ndarray/UserList/deque/Iterable."""
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+        raise BiteError("vertices_lps must be an (N, 3) array/sequence of finite 3D coordinates")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise BiteError("vertices_lps must not have bool dtype")
+        if raw.ndim != 2 or raw.shape[1] != 3:
+            raise BiteError(f"vertices_lps must have shape (N, 3), got {raw.shape}")
+        n = int(raw.shape[0])
+        if n < 4 or n > _SCANBODY_MAX_VERTICES:
+            raise BiteError(f"vertices_lps count {n} out of range [4, {_SCANBODY_MAX_VERTICES}]")
+        if raw.dtype == object:
+            rows = [
+                [
+                    _scanbody_strict_float(c, "vertices_lps", allow_zero=True, allow_negative=True)
+                    for c in row
+                ]
+                for row in raw
+            ]
+            arr = np.asarray(rows, dtype=np.float64)
+        else:
+            if raw.dtype.kind not in "iuf":
+                raise BiteError(f"vertices_lps must have real numeric dtype, got {raw.dtype}")
+            try:
+                arr = np.asarray(raw, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BiteError(f"vertices_lps float64 conversion failed: {exc}") from exc
+            if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _SCANBODY_MAX_COORD_MM:
+                raise BiteError("vertices_lps contains NaN, Inf, or overflowing coordinates")
+        return np.ascontiguousarray(arr, dtype=np.float64)
+
+    if not isinstance(raw, Iterable):
+        raise BiteError("vertices_lps must be an iterable of 3D points")
+
+    rows_list: list[list[float]] = []
+    for idx, row in enumerate(raw):
+        if idx >= _SCANBODY_MAX_VERTICES:
+            raise BiteError(f"vertices_lps exceeds maximum vertex count {_SCANBODY_MAX_VERTICES}")
+        if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+            raise BiteError(f"vertices_lps[{idx}] must be a 3-element numeric point")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b" or row.ndim != 1 or row.shape[0] != 3:
+                raise BiteError(f"vertices_lps[{idx}] must be a 3-element non-bool point")
+            src = row if row.dtype == object else (row.tolist() if row.dtype.kind in "iuf" else None)
+            if src is None:
+                raise BiteError(f"vertices_lps[{idx}] must have numeric dtype")
+            coords = [
+                _scanbody_strict_float(c, f"vertices_lps[{idx}]", allow_zero=True, allow_negative=True)
+                for c in src
+            ]
+        elif isinstance(row, Iterable):
+            coords = []
+            for c_idx, c in enumerate(row):
+                if c_idx >= 3:
+                    raise BiteError(f"vertices_lps[{idx}] must have exactly 3 coordinates")
+                coords.append(
+                    _scanbody_strict_float(c, f"vertices_lps[{idx}]", allow_zero=True, allow_negative=True)
+                )
+            if len(coords) != 3:
+                raise BiteError(f"vertices_lps[{idx}] must have exactly 3 coordinates")
+        else:
+            raise BiteError(f"vertices_lps[{idx}] must be iterable")
+        rows_list.append(coords)
+
+    if len(rows_list) < 4:
+        raise BiteError(f"vertices_lps requires at least 4 vertices, got {len(rows_list)}")
+    return np.ascontiguousarray(np.asarray(rows_list, dtype=np.float64), dtype=np.float64)
+
+
+def _scanbody_coerce_faces(raw: Any, n_vertices: int) -> np.ndarray:
+    """Recursively reject bool/np.bool_/non-integer/overflow/out-of-range faces before np.asarray."""
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+        raise BiteError("faces must be an (M, 3) integer triangle array/sequence")
+    max_idx = n_vertices - 1
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise BiteError("faces must not have bool dtype")
+        if raw.ndim != 2 or raw.shape[1] != 3:
+            raise BiteError(f"faces must have shape (M, 3), got {raw.shape}")
+        m = int(raw.shape[0])
+        if m < 4 or m > _SCANBODY_MAX_FACES:
+            raise BiteError(f"faces count {m} out of range [4, {_SCANBODY_MAX_FACES}]")
+        if raw.dtype == object:
+            rows = [[_scanbody_strict_int(c, "faces", min_val=0, max_val=max_idx) for c in row] for row in raw]
+            try:
+                arr = np.asarray(rows, dtype=np.int64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BiteError(f"faces int64 conversion failed: {exc}") from exc
+        else:
+            if raw.dtype.kind not in "iu":
+                raise BiteError(f"faces must have integer dtype, got {raw.dtype}")
+            if raw.dtype.kind == "u" and int(raw.max()) > max_idx:
+                raise BiteError(f"faces vertex indices out of range [0, {max_idx}]")
+            try:
+                arr = np.asarray(raw, dtype=np.int64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BiteError(f"faces int64 conversion failed: {exc}") from exc
+    elif isinstance(raw, Iterable):
+        rows_list: list[list[int]] = []
+        for idx, row in enumerate(raw):
+            if idx >= _SCANBODY_MAX_FACES:
+                raise BiteError(f"faces exceeds maximum face count {_SCANBODY_MAX_FACES}")
+            if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+                raise BiteError(f"faces[{idx}] must be a 3-integer triangle")
+            if isinstance(row, np.ndarray):
+                if row.dtype == bool or row.dtype.kind == "b" or row.ndim != 1 or row.shape[0] != 3:
+                    raise BiteError(f"faces[{idx}] must be a 3-integer non-bool triangle")
+                src = row if row.dtype == object else (row.tolist() if row.dtype.kind in "iu" else None)
+                if src is None:
+                    raise BiteError(f"faces[{idx}] must have integer dtype")
+                tri = [_scanbody_strict_int(c, f"faces[{idx}]", min_val=0, max_val=max_idx) for c in src]
+            elif isinstance(row, Iterable):
+                tri = []
+                for c_idx, c in enumerate(row):
+                    if c_idx >= 3:
+                        raise BiteError(f"faces[{idx}] must have exactly 3 vertex indices")
+                    tri.append(_scanbody_strict_int(c, f"faces[{idx}]", min_val=0, max_val=max_idx))
+                if len(tri) != 3:
+                    raise BiteError(f"faces[{idx}] must have exactly 3 vertex indices")
+            else:
+                raise BiteError(f"faces[{idx}] must be iterable")
+            rows_list.append(tri)
+        if len(rows_list) < 4:
+            raise BiteError(f"faces requires at least 4 triangles, got {len(rows_list)}")
+        try:
+            arr = np.asarray(rows_list, dtype=np.int64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise BiteError(f"faces int64 conversion failed: {exc}") from exc
+    else:
+        raise BiteError("faces must be an iterable of 3-integer triangles")
+
+    if int(arr.min()) < 0 or int(arr.max()) >= n_vertices:
+        raise BiteError(f"faces vertex indices out of range [0, {max_idx}]")
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def _scanbody_validate_unit_vec3(vec: Any, name: str) -> tuple[float, float, float]:
+    if type(vec) is not tuple or len(vec) != 3:
+        raise BiteError(f"{name} must be a 3-tuple of finite floats")
+    v = (
+        _scanbody_strict_float(vec[0], f"{name}[0]", allow_zero=True, allow_negative=True),
+        _scanbody_strict_float(vec[1], f"{name}[1]", allow_zero=True, allow_negative=True),
+        _scanbody_strict_float(vec[2], f"{name}[2]", allow_zero=True, allow_negative=True),
+    )
+    nrm = math.hypot(v[0], math.hypot(v[1], v[2]))
+    if not math.isfinite(nrm) or abs(nrm - 1.0) > 1e-6:
+        raise BiteError(f"{name} must be a unit vector")
+    return v
+
+
+@dataclass(frozen=True)
+class ScanbodyGeometryQC:
+    """Deterministic SE(3)-invariant scanbody mesh geometry QC result in ``CBCT_LPS`` (mm).
+
+    All acceptance tolerances are caller-supplied (zero hardcoded clinical defaults).
+    ``review_status`` is strictly ``"draft_ai"`` and ``requires_doctor_confirmation`` is
+    strictly ``True`` (never auto-approved).
+    """
+
+    n_vertices: int
+    n_faces: int
+    is_manifold: bool
+    is_watertight: bool
+    post_axis_lps: tuple[float, float, float] | None
+    post_center_lps: tuple[float, float, float] | None
+    estimated_post_radius_mm: float | None
+    radius_error_mm: float | None
+    estimated_post_height_mm: float | None
+    cylindrical_radial_rms_mm: float | None
+    flat_facet_normal_lps: tuple[float, float, float] | None
+    flat_facet_area_mm2: float
+    flat_facet_planarity_rms_mm: float | None
+    expected_post_radius_mm: float
+    radius_tol_mm: float
+    min_post_height_mm: float
+    min_flat_facet_area_mm2: float
+    flat_planarity_tol_mm: float
+    status: str
+    passed: bool
+    reasons: tuple[str, ...]
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+    frame: str = "CBCT_LPS"
+
+    def __post_init__(self) -> None:
+        ScanbodyGeometryQC.validate(self)
+
+    def validate(self) -> None:
+        """Independently cross-verify exact runtime type, attributes, geometry metrics, and status."""
+        if type(self) is not ScanbodyGeometryQC:
+            raise BiteError("Subclasses of ScanbodyGeometryQC are not permitted")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if set(inst_dict.keys()) != _SCANBODY_QC_DC_FIELD_NAMES:
+            raise BiteError("Unexpected or shadowed attributes on ScanbodyGeometryQC")
+        if type(self.requires_doctor_confirmation) is not bool or self.requires_doctor_confirmation is not True:
+            raise BiteError("requires_doctor_confirmation must be True")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise BiteError("review_status must be 'draft_ai'")
+        if type(self.frame) is not str or self.frame != "CBCT_LPS":
+            raise BiteError("frame must be 'CBCT_LPS'")
+        if type(self.status) is not str or self.status not in _SCANBODY_STATUS_VALUES:
+            raise BiteError("status must be 'PASS' or 'FAIL'")
+        if type(self.passed) is not bool:
+            raise BiteError("passed must be bool")
+        if type(self.is_manifold) is not bool or type(self.is_watertight) is not bool:
+            raise BiteError("is_manifold and is_watertight must be bool")
+        if type(self.reasons) is not tuple or any(type(r) is not str or not r for r in self.reasons):
+            raise BiteError("reasons must be a tuple of non-empty str")
+
+        if type(self.n_vertices) is not int or self.n_vertices < 4:
+            raise BiteError("n_vertices must be int >= 4")
+        if type(self.n_faces) is not int or self.n_faces < 4:
+            raise BiteError("n_faces must be int >= 4")
+
+        exp_r = _scanbody_strict_float(self.expected_post_radius_mm, "expected_post_radius_mm")
+        r_tol = _scanbody_strict_float(self.radius_tol_mm, "radius_tol_mm", allow_zero=True)
+        min_h = _scanbody_strict_float(self.min_post_height_mm, "min_post_height_mm")
+        min_a = _scanbody_strict_float(self.min_flat_facet_area_mm2, "min_flat_facet_area_mm2")
+        p_tol = _scanbody_strict_float(self.flat_planarity_tol_mm, "flat_planarity_tol_mm", allow_zero=True)
+
+        axis_vec: tuple[float, float, float] | None = None
+        if self.post_axis_lps is not None:
+            axis_vec = _scanbody_validate_unit_vec3(self.post_axis_lps, "post_axis_lps")
+        if self.post_center_lps is not None:
+            if type(self.post_center_lps) is not tuple or len(self.post_center_lps) != 3:
+                raise BiteError("post_center_lps must be a 3-tuple of finite floats")
+            for idx, c in enumerate(self.post_center_lps):
+                _scanbody_strict_float(c, f"post_center_lps[{idx}]", allow_zero=True, allow_negative=True)
+        flat_n_vec: tuple[float, float, float] | None = None
+        if self.flat_facet_normal_lps is not None:
+            flat_n_vec = _scanbody_validate_unit_vec3(self.flat_facet_normal_lps, "flat_facet_normal_lps")
+
+        if axis_vec is not None and flat_n_vec is not None:
+            axis_bevel_dot = abs(
+                axis_vec[0] * flat_n_vec[0] + axis_vec[1] * flat_n_vec[1] + axis_vec[2] * flat_n_vec[2]
+            )
+            if not math.isfinite(axis_bevel_dot) or axis_bevel_dot >= _SCANBODY_CAP_COS:
+                raise BiteError("flat_facet_normal_lps cannot be aligned with post_axis_lps (end-cap rejected)")
+
+        est_r = (
+            None
+            if self.estimated_post_radius_mm is None
+            else _scanbody_strict_float(self.estimated_post_radius_mm, "estimated_post_radius_mm")
+        )
+        r_err = (
+            None
+            if self.radius_error_mm is None
+            else _scanbody_strict_float(self.radius_error_mm, "radius_error_mm", allow_zero=True)
+        )
+        if est_r is None:
+            if r_err is not None:
+                raise BiteError("radius_error_mm must be None when estimated_post_radius_mm is None")
+        else:
+            if r_err is None or not math.isclose(r_err, abs(est_r - exp_r), rel_tol=1e-9, abs_tol=1e-12):
+                raise BiteError("radius_error_mm does not match |estimated_post_radius_mm - expected_post_radius_mm|")
+
+        est_h = (
+            None
+            if self.estimated_post_height_mm is None
+            else _scanbody_strict_float(self.estimated_post_height_mm, "estimated_post_height_mm")
+        )
+        cyl_rms = (
+            None
+            if self.cylindrical_radial_rms_mm is None
+            else _scanbody_strict_float(self.cylindrical_radial_rms_mm, "cylindrical_radial_rms_mm", allow_zero=True)
+        )
+        max_cyl_rms = (
+            min(max(r_tol, 1e-9), max(_SCANBODY_MAX_CYL_RMS_FRAC * est_r, _SCANBODY_MAX_CYL_RMS_FLOOR_MM))
+            if est_r is not None
+            else None
+        )
+
+        flat_area = _scanbody_strict_float(self.flat_facet_area_mm2, "flat_facet_area_mm2", allow_zero=True)
+        flat_rms = (
+            None
+            if self.flat_facet_planarity_rms_mm is None
+            else _scanbody_strict_float(self.flat_facet_planarity_rms_mm, "flat_facet_planarity_rms_mm", allow_zero=True)
+        )
+
+        # Independently verify PASS/FAIL gates with strict math.isfinite guards.
+        bevel_non_cap = (
+            axis_vec is not None
+            and flat_n_vec is not None
+            and abs(axis_vec[0] * flat_n_vec[0] + axis_vec[1] * flat_n_vec[1] + axis_vec[2] * flat_n_vec[2])
+            < _SCANBODY_CAP_COS
+        )
+        all_ok = (
+            self.is_manifold is True
+            and axis_vec is not None
+            and self.post_center_lps is not None
+            and flat_n_vec is not None
+            and bevel_non_cap
+            and est_r is not None
+            and math.isfinite(est_r)
+            and r_err is not None
+            and math.isfinite(r_err)
+            and r_err <= r_tol
+            and cyl_rms is not None
+            and max_cyl_rms is not None
+            and math.isfinite(cyl_rms)
+            and cyl_rms <= max_cyl_rms
+            and est_h is not None
+            and math.isfinite(est_h)
+            and est_h >= min_h
+            and math.isfinite(flat_area)
+            and flat_area >= min_a
+            and flat_rms is not None
+            and math.isfinite(flat_rms)
+            and flat_rms <= p_tol
+        )
+        expected_status = "PASS" if all_ok else "FAIL"
+        if self.status != expected_status or self.passed is not all_ok:
+            raise BiteError("ScanbodyGeometryQC status/passed inconsistent with geometry metrics and tolerances")
+        if all_ok and len(self.reasons) != 0:
+            raise BiteError("ScanbodyGeometryQC reasons must be empty when status is PASS")
+        if not all_ok and len(self.reasons) == 0:
+            raise BiteError("ScanbodyGeometryQC reasons must be non-empty when status is FAIL")
+
+
+_SCANBODY_QC_DC_FIELD_NAMES = frozenset(f.name for f in fields(ScanbodyGeometryQC))
+
+
+def _scanbody_orthonormal_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic right-handed orthonormal basis (e1, e2) perpendicular to unit axis."""
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(axis[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e1 = ref - float(np.dot(ref, axis)) * axis
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(axis, e1)
+    e2 = e2 / float(np.linalg.norm(e2))
+    return e1, e2
+
+
+def _scanbody_fit_circle_irls(pts_2d: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """Deterministic weighted Kasa + Tukey-biweight IRLS 2D circle fit (RANSAC-free)."""
+    if len(pts_2d) < 3 or float(np.sum(weights)) <= 0.0:
+        return None
+    w = weights / float(np.sum(weights))
+
+    def _kasa(w_cur: np.ndarray) -> tuple[np.ndarray, float] | None:
+        if float(np.sum(w_cur)) <= 1e-15:
+            return None
+        mu = np.sum(w_cur[:, None] * pts_2d, axis=0) / float(np.sum(w_cur))
+        q = pts_2d - mu[None, :]
+        a_mat = np.column_stack((2.0 * q[:, 0], 2.0 * q[:, 1], np.ones(len(q), dtype=np.float64)))
+        b_vec = q[:, 0] ** 2 + q[:, 1] ** 2
+        sw = np.sqrt(np.maximum(w_cur, 0.0))
+        aw = a_mat * sw[:, None]
+        bw = b_vec * sw
+        try:
+            sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        if rank < 3 or not np.all(np.isfinite(sol)):
+            return None
+        r2 = float(sol[0] ** 2 + sol[1] ** 2 + sol[2])
+        if not math.isfinite(r2) or r2 <= 1e-18:
+            return None
+        center = mu + np.array([float(sol[0]), float(sol[1])], dtype=np.float64)
+        return center, math.sqrt(r2)
+
+    init = _kasa(w)
+    if init is None:
+        return None
+    center, radius = init
+
+    # Deterministic IRLS (Tukey biweight) rejects depressed flat bevel vertices cleanly.
+    for _ in range(10):
+        diff = pts_2d - center[None, :]
+        dist = np.linalg.norm(diff, axis=1)
+        res = dist - radius
+        med = float(np.median(res))
+        mad = float(np.median(np.abs(res - med)))
+        scale = max(1.4826 * mad, 1e-3 * max(radius, 1e-6), 1e-5)
+        u = res / (4.685 * scale)
+        w_tukey = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+        w_eff = w * w_tukey
+        if int(np.sum(w_eff > 0.0)) < 3 or float(np.sum(w_eff)) <= 1e-15:
+            break
+        nxt = _kasa(w_eff)
+        if nxt is None:
+            break
+        n_center, n_radius = nxt
+        shift = float(np.linalg.norm(n_center - center)) + abs(n_radius - radius)
+        center, radius = n_center, n_radius
+        if shift <= 1e-10 * max(radius, 1.0):
+            break
+
+    if not (np.all(np.isfinite(center)) and math.isfinite(radius) and radius > 0.0):
+        return None
+    return center, float(radius)
+
+
+def _scanbody_face_adjacency(faces: np.ndarray, n_vertices: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build undirected adjacent face pairs (f_a, f_b) for every shared interior mesh edge."""
+    n_f = len(faces)
+    e01 = faces[:, [0, 1]]
+    e12 = faces[:, [1, 2]]
+    e20 = faces[:, [2, 0]]
+    all_e = np.sort(np.concatenate((e01, e12, e20), axis=0), axis=1)
+    tri_ids = np.tile(np.arange(n_f, dtype=np.int64), 3)
+    if n_vertices < (1 << 32):
+        keys = (all_e[:, 0].astype(np.uint64) << np.uint64(32)) | all_e[:, 1].astype(np.uint64)
+        order = np.argsort(keys, kind="stable")
+        keys_s = keys[order]
+        tris_s = tri_ids[order]
+        same = keys_s[1:] == keys_s[:-1]
+    else:
+        order = np.lexsort((all_e[:, 1], all_e[:, 0]))
+        e_s = all_e[order]
+        tris_s = tri_ids[order]
+        same = (e_s[1:, 0] == e_s[:-1, 0]) & (e_s[1:, 1] == e_s[:-1, 1])
+    idx = np.flatnonzero(same)
+    if len(idx) == 0:
+        return np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.int64)
+    fa = tris_s[idx]
+    fb = tris_s[idx + 1]
+    diff_f = fa != fb
+    return fa[diff_f], fb[diff_f]
+
+
+def _scanbody_connected_components(n_faces: int, mask: np.ndarray, fa: np.ndarray, fb: np.ndarray, edge_keep: np.ndarray) -> list[np.ndarray]:
+    """Deterministic Union-Find connected components over masked faces."""
+    parent = np.arange(n_faces, dtype=np.int64)
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = int(parent[x])
+        return x
+
+    valid_edges = np.flatnonzero(edge_keep & mask[fa] & mask[fb])
+    for ei in valid_edges:
+        ra = _find(int(fa[ei]))
+        rb = _find(int(fb[ei]))
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    groups: dict[int, list[int]] = {}
+    for fi in np.flatnonzero(mask):
+        r = _find(int(fi))
+        groups.setdefault(r, []).append(int(fi))
+    return [np.asarray(g, dtype=np.int64) for g in groups.values()]
+
+
+def _scanbody_fit_plane_cluster(
+    comp_faces: np.ndarray,
+    vertices_c: np.ndarray,
+    faces: np.ndarray,
+    face_normals: np.ndarray,
+    face_areas: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    """Fit exact least-squares plane to cluster vertices; return (centroid, unit_normal, area_mm2, rms_mm)."""
+    area_mm2 = float(np.sum(face_areas[comp_faces]))
+    if not math.isfinite(area_mm2) or area_mm2 <= 0.0:
+        return None
+    u_verts = np.unique(faces[comp_faces].ravel())
+    if len(u_verts) < 3:
+        return None
+    pts = vertices_c[u_verts]
+    mean_p = np.mean(pts, axis=0)
+    q = pts - mean_p[None, :]
+    mean_n = np.sum(face_areas[comp_faces, None] * face_normals[comp_faces], axis=0)
+    mn_norm = float(np.linalg.norm(mean_n))
+    if not math.isfinite(mn_norm) or mn_norm <= 1e-12:
+        return None
+    mean_n = mean_n / mn_norm
+
+    try:
+        _, s_vals, vt = np.linalg.svd(q, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    if vt.shape != (3, 3) or not (np.all(np.isfinite(s_vals)) and np.all(np.isfinite(vt))):
+        return None
+    normal = vt[2].copy()
+    if float(np.dot(normal, mean_n)) < 0.0:
+        normal = -normal
+    n_len = float(np.linalg.norm(normal))
+    if not math.isfinite(n_len) or n_len <= 1e-12:
+        return None
+    normal = normal / n_len
+    dists = q @ normal
+    rms_mm = float(np.sqrt(np.mean(dists * dists)))
+    if not math.isfinite(rms_mm):
+        return None
+    return mean_p, normal, area_mm2, rms_mm
+
+
+def _scanbody_max_azimuth_gap_deg(angles_rad: np.ndarray) -> float:
+    """Exact SO(2)-invariant maximum angular gap (deg) on the unit circle."""
+    if len(angles_rad) < 2:
+        return 360.0
+    ang = np.sort(np.mod(angles_rad, 2.0 * math.pi))
+    diffs = np.diff(ang)
+    wrap = (2.0 * math.pi) - float(ang[-1] - ang[0])
+    max_gap = max(float(np.max(diffs)), wrap)
+    return math.degrees(max_gap)
+
+
+def _scanbody_second_largest_gap_deg(angles_rad: np.ndarray) -> float:
+    """Exact SO(2)-invariant second-largest angular gap (deg) on the unit circle.
+
+    On a circular cylinder with one flat bevel cut, the largest gap spans the bevel
+    while the second-largest gap equals the facet step (<= 30 deg for >= 12 segments).
+    On boxes (90 deg), hexagons (60 deg), and octagons (45 deg), the second-largest
+    gap stays >= 45 deg.
+    """
+    if len(angles_rad) < 3:
+        return 360.0
+    ang = np.sort(np.mod(angles_rad, 2.0 * math.pi))
+    diffs = np.diff(ang)
+    wrap = (2.0 * math.pi) - float(ang[-1] - ang[0])
+    all_gaps = np.append(diffs, wrap)
+    all_gaps.sort()
+    return math.degrees(float(all_gaps[-2]))
+
+
+def _scanbody_evaluate_axis_candidate(
+    init_axis: np.ndarray,
+    vertices_c: np.ndarray,
+    faces: np.ndarray,
+    face_centroids_c: np.ndarray,
+    face_normals: np.ndarray,
+    face_areas: np.ndarray,
+    total_area: float,
+) -> dict[str, Any] | None:
+    """Refine a candidate cylinder axis via lateral normal eigen-fit and fit circle/height."""
+    a_nrm = float(np.linalg.norm(init_axis))
+    if not math.isfinite(a_nrm) or a_nrm <= 1e-12:
+        return None
+    axis = init_axis / a_nrm
+
+    # Deterministic lateral-normal eigen refinement (up to 4 iterations)
+    for _ in range(4):
+        abs_dot = np.abs(face_normals @ axis)
+        lat_mask = abs_dot <= _SCANBODY_LAT_SIN
+        lat_area = float(np.sum(face_areas[lat_mask]))
+        if int(np.sum(lat_mask)) < 6 or lat_area < 0.10 * total_area:
+            return None
+        lat_n = face_normals[lat_mask]
+        lat_w = face_areas[lat_mask]
+        m_lat = (lat_n.T * lat_w[None, :]) @ lat_n / lat_area
+        try:
+            evals, evecs = np.linalg.eigh(m_lat)
+        except np.linalg.LinAlgError:
+            return None
+        if not (np.all(np.isfinite(evals)) and np.all(np.isfinite(evecs))):
+            return None
+        # Lateral normals on a cylinder span a 2D circle perpendicular to the axis:
+        # smallest eigenvalue ~ 0, middle and largest eigenvalues both strictly positive.
+        if float(evals[2]) <= 1e-12 or float(evals[1]) < 0.05 * float(evals[2]):
+            return None
+        new_axis = evecs[:, 0]
+        if float(np.dot(new_axis, axis)) < 0.0:
+            new_axis = -new_axis
+        new_axis = new_axis / float(np.linalg.norm(new_axis))
+        if abs(float(np.dot(new_axis, axis))) >= 1.0 - 1e-12:
+            axis = new_axis
+            break
+        axis = new_axis
+
+    abs_dot = np.abs(face_normals @ axis)
+    lat_mask = abs_dot <= _SCANBODY_LAT_SIN
+    lat_idx = np.flatnonzero(lat_mask)
+    if len(lat_idx) < 6:
+        return None
+
+    e1, e2 = _scanbody_orthonormal_basis(axis)
+
+    # Accumulate area weights onto unique lateral vertices (zero chord-sagitta bias on cylinders)
+    lat_faces = faces[lat_idx]
+    lat_areas = face_areas[lat_idx]
+    vert_w = np.zeros(len(vertices_c), dtype=np.float64)
+    third_a = lat_areas / 3.0
+    np.add.at(vert_w, lat_faces[:, 0], third_a)
+    np.add.at(vert_w, lat_faces[:, 1], third_a)
+    np.add.at(vert_w, lat_faces[:, 2], third_a)
+    u_lat_verts = np.flatnonzero(vert_w > 0.0)
+    if len(u_lat_verts) < 6:
+        return None
+
+    v_lat = vertices_c[u_lat_verts]
+    v_2d = np.column_stack((v_lat @ e1, v_lat @ e2))
+    circ = _scanbody_fit_circle_irls(v_2d, vert_w[u_lat_verts])
+    if circ is None:
+        return None
+    c2d, radius = circ
+    if not math.isfinite(radius) or radius <= 1e-6:
+        return None
+
+    # Evaluate true cylindrical-wall inliers using both radial distance and radial normal alignment
+    fc_lat = face_centroids_c[lat_idx]
+    fc_2d = np.column_stack((fc_lat @ e1, fc_lat @ e2))
+    rel_fc = fc_2d - c2d[None, :]
+    r_fc = np.linalg.norm(rel_fc, axis=1)
+    ok_r = r_fc > 1e-9
+    if int(np.sum(ok_r)) < 6:
+        return None
+
+    r_hat = np.zeros_like(rel_fc)
+    r_hat[ok_r] = rel_fc[ok_r] / r_fc[ok_r, None]
+    fn_lat = face_normals[lat_idx]
+    fn_2d = np.column_stack((fn_lat @ e1, fn_lat @ e2))
+    fn_2d_norm = np.linalg.norm(fn_2d, axis=1)
+    ok_n = fn_2d_norm > 1e-9
+    signed_radial_align = np.zeros(len(lat_idx), dtype=np.float64)
+    both_ok = ok_r & ok_n
+    signed_radial_align[both_ok] = np.einsum(
+        "ij,ij->i", fn_2d[both_ok] / fn_2d_norm[both_ok, None], r_hat[both_ok]
+    )
+
+    rad_tol = max(0.05 * radius, 0.05)
+    # Every vertex of a true cylindrical-wall triangle must also lie near the cylinder radius
+    # (excludes end-cap fan triangles whose center vertex lies on the axis when testing orthogonal axes).
+    all_v_2d = np.column_stack((vertices_c @ e1, vertices_c @ e2))
+    all_v_r = np.linalg.norm(all_v_2d - c2d[None, :], axis=1)
+    lat_f_vr = all_v_r[lat_faces]
+    verts_on_cyl = np.all(np.abs(lat_f_vr - radius) <= rad_tol, axis=1)
+
+    geom_cyl = both_ok & verts_on_cyl & (np.abs(r_fc - radius) <= rad_tol)
+    cyl_sub = geom_cyl & (signed_radial_align >= _SCANBODY_RADIAL_NORMAL_COS)
+    cyl_inward = geom_cyl & (signed_radial_align <= -_SCANBODY_RADIAL_NORMAL_COS)
+
+    outward_area = float(np.sum(face_areas[lat_idx[cyl_sub]])) if np.any(cyl_sub) else 0.0
+    inward_area = float(np.sum(face_areas[lat_idx[cyl_inward]])) if np.any(cyl_inward) else 0.0
+    if int(np.sum(cyl_inward)) >= 6 and inward_area >= 0.15 * total_area and inward_area > outward_area:
+        inward_idx = lat_idx[cyl_inward]
+        inward_axis_dots = face_normals[inward_idx] @ axis
+        inward_ortho_rms = float(np.sqrt(np.average(inward_axis_dots ** 2, weights=face_areas[inward_idx])))
+        inward_angles = np.arctan2(rel_fc[cyl_inward, 1], rel_fc[cyl_inward, 0])
+        inward_n_angles = np.arctan2(fn_2d[cyl_inward, 1], fn_2d[cyl_inward, 0])
+        if (
+            math.isfinite(inward_ortho_rms)
+            and inward_ortho_rms <= _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS
+            and _scanbody_max_azimuth_gap_deg(inward_angles) < 180.0
+            and _scanbody_second_largest_gap_deg(inward_n_angles) <= _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG
+        ):
+            return {"inverted_open_shell": True}
+
+    if int(np.sum(cyl_sub)) < 6:
+        return None
+
+    cyl_faces_idx = lat_idx[cyl_sub]
+    cyl_area = float(np.sum(face_areas[cyl_faces_idx]))
+    if cyl_area < 0.15 * total_area:
+        return None
+    # Reject spheres/ellipsoids whose equatorial belt normals tilt monotonically along the axis
+    axis_dots_cyl = face_normals[cyl_faces_idx] @ axis
+    axis_ortho_rms = float(np.sqrt(np.average(axis_dots_cyl ** 2, weights=face_areas[cyl_faces_idx])))
+    if not math.isfinite(axis_ortho_rms) or axis_ortho_rms > _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS:
+        return None
+
+    # Require > 180 deg circular azimuthal span AND smooth cylindrical normal sampling
+    # (SO(2)-invariant 2nd-largest normal gap <= 32 deg rejects boxes, hexagons, octagons).
+    angles = np.arctan2(rel_fc[cyl_sub, 1], rel_fc[cyl_sub, 0])
+    max_gap_deg = _scanbody_max_azimuth_gap_deg(angles)
+    if max_gap_deg >= 180.0:
+        return None
+    cyl_n_angles = np.arctan2(fn_2d[cyl_sub, 1], fn_2d[cyl_sub, 0])
+    if _scanbody_second_largest_gap_deg(cyl_n_angles) > _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG:
+        return None
+
+    # Re-fit circle strictly on vertices of verified cylindrical-wall faces for exact radius
+    cyl_v_w = np.zeros(len(vertices_c), dtype=np.float64)
+    cyl_f_arr = faces[cyl_faces_idx]
+    cyl_third = face_areas[cyl_faces_idx] / 3.0
+    np.add.at(cyl_v_w, cyl_f_arr[:, 0], cyl_third)
+    np.add.at(cyl_v_w, cyl_f_arr[:, 1], cyl_third)
+    np.add.at(cyl_v_w, cyl_f_arr[:, 2], cyl_third)
+    u_cyl_v = np.flatnonzero(cyl_v_w > 0.0)
+    if len(u_cyl_v) >= 6:
+        vc_2d = np.column_stack((vertices_c[u_cyl_v] @ e1, vertices_c[u_cyl_v] @ e2))
+        refined = _scanbody_fit_circle_irls(vc_2d, cyl_v_w[u_cyl_v])
+        if refined is not None:
+            c2d, radius = refined
+
+    vc_all = vertices_c[u_cyl_v]
+    vc_2d_fin = np.column_stack((vc_all @ e1, vc_all @ e2))
+    r_verts = np.linalg.norm(vc_2d_fin - c2d[None, :], axis=1)
+    cyl_rms = float(np.sqrt(np.average((r_verts - radius) ** 2, weights=cyl_v_w[u_cyl_v])))
+    # Reject square/triangular prisms whose vertices match a circle but whose face centroids sag deeply
+    fc_rel_fin = fc_2d[cyl_sub] - c2d[None, :]
+    r_fc_fin = np.linalg.norm(fc_rel_fin, axis=1)
+    fc_rms = float(np.sqrt(np.average((r_fc_fin - radius) ** 2, weights=face_areas[cyl_faces_idx])))
+    if not (math.isfinite(cyl_rms) and math.isfinite(fc_rms)) or fc_rms > 0.08 * radius + 0.05:
+        return None
+
+    axial_proj = vc_all @ axis
+    z_min = float(np.min(axial_proj))
+    z_max = float(np.max(axial_proj))
+    height = z_max - z_min
+    if not math.isfinite(height) or height <= 1e-6:
+        return None
+    z_mid = 0.5 * (z_min + z_max)
+    center_c = float(c2d[0]) * e1 + float(c2d[1]) * e2 + z_mid * axis
+
+    return {
+        "axis": axis,
+        "e1": e1,
+        "e2": e2,
+        "c2d": c2d,
+        "center_c": center_c,
+        "radius": float(radius),
+        "height": float(height),
+        "cyl_rms": float(cyl_rms),
+        "cyl_area": float(cyl_area),
+        "max_gap_deg": float(max_gap_deg),
+        "cyl_faces_idx": cyl_faces_idx,
+    }
+
+
+def evaluate_scanbody_mesh_geometry_qc(
+    vertices_lps: Any,
+    faces: Any,
+    *,
+    expected_post_radius_mm: float,
+    radius_tol_mm: float,
+    min_post_height_mm: float,
+    min_flat_facet_area_mm2: float,
+    flat_planarity_tol_mm: float,
+) -> ScanbodyGeometryQC:
+    """Deterministic SE(3)-invariant scanbody mesh geometry QC in ``CBCT_LPS`` (mm).
+
+    Verifies a finite, non-degenerate, oriented 2-manifold triangle mesh, fits the
+    primary cylindrical post axis/center/radius/height via deterministic PCA +
+    normal-covariance eigen-refinement and Tukey IRLS circle fitting (RANSAC-free),
+    detects the flat indexing-bevel planar face cluster (total area mm^2 and vertex
+    planarity RMS mm, strictly excluding cylinder end-caps and regular-polygon wall
+    facets), and returns ``"PASS"`` or ``"FAIL"`` strictly against caller-supplied
+    tolerances (zero hardcoded clinical thresholds).
+
+    Fails closed (:class:`BiteError`) on degenerate, empty, non-manifold, unoriented,
+    inverted-closed, ``bool``/``np.bool_``, ``NaN``/``Inf``, or overflowing inputs.
+    """
+    from ivn.mesh_ops import MeshOpsError, mesh_topology_report
+
+    exp_r = _scanbody_strict_float(expected_post_radius_mm, "expected_post_radius_mm")
+    r_tol = _scanbody_strict_float(radius_tol_mm, "radius_tol_mm", allow_zero=True)
+    min_h = _scanbody_strict_float(min_post_height_mm, "min_post_height_mm")
+    min_a = _scanbody_strict_float(min_flat_facet_area_mm2, "min_flat_facet_area_mm2")
+    p_tol = _scanbody_strict_float(flat_planarity_tol_mm, "flat_planarity_tol_mm", allow_zero=True)
+
+    v = _scanbody_coerce_vertices(vertices_lps)
+    f = _scanbody_coerce_faces(faces, len(v))
+
+    try:
+        qc = check_mesh(v, f)
+    except (MeshError, TypeError, ValueError, OverflowError) as exc:
+        raise BiteError(f"Scanbody mesh failed QC validation: {exc}") from exc
+    if not qc["ok"]:
+        raise BiteError(
+            f"Scanbody mesh is degenerate or non-manifold: "
+            f"degenerate_faces={qc['degenerate_faces']}, non_manifold_edges={qc['non_manifold_edges']}"
+        )
+
+    try:
+        topo = mesh_topology_report(v, f)
+    except (MeshOpsError, MeshError, TypeError, ValueError, OverflowError) as exc:
+        raise BiteError(f"Scanbody mesh topology check failed: {exc}") from exc
+    if topo.n_unreferenced_vertices > 0:
+        raise BiteError(
+            f"Scanbody mesh contains {topo.n_unreferenced_vertices} orphan unreferenced vertices"
+        )
+    if topo.n_nonmanifold_edges > 0 or topo.n_nonmanifold_vertices > 0 or not topo.is_oriented:
+        raise BiteError(
+            f"Scanbody mesh failed 2-manifold orientation check: "
+            f"nonmanifold_edges={topo.n_nonmanifold_edges}, "
+            f"nonmanifold_vertices={topo.n_nonmanifold_vertices}, oriented={topo.is_oriented}"
+        )
+    if topo.is_watertight and (topo.signed_volume is None or not math.isfinite(topo.signed_volume) or topo.signed_volume <= 0.0):
+        raise BiteError("Closed scanbody mesh has non-positive signed volume (inverted winding)")
+
+    fa, fb = _scanbody_face_adjacency(f, len(v))
+    all_f_mask = np.ones(len(f), dtype=bool)
+    mesh_comps = _scanbody_connected_components(len(f), all_f_mask, fa, fb, np.ones(len(fa), dtype=bool))
+    for comp_f in mesh_comps:
+        cf = f[comp_f]
+        ce01 = cf[:, [0, 1]]
+        ce12 = cf[:, [1, 2]]
+        ce20 = cf[:, [2, 0]]
+        c_edges = np.sort(np.concatenate((ce01, ce12, ce20), axis=0), axis=1)
+        if len(v) < (1 << 32):
+            c_keys = (c_edges[:, 0].astype(np.uint64) << np.uint64(32)) | c_edges[:, 1].astype(np.uint64)
+            _, c_counts = np.unique(c_keys, return_counts=True)
+        else:
+            _, c_counts = np.unique(c_edges, axis=0, return_counts=True)
+        if bool(np.all(c_counts == 2)):
+            c_pts = v[np.unique(cf.ravel())]
+            c_mean = np.mean(c_pts, axis=0)
+            cp0 = v[cf[:, 0]] - c_mean
+            cp1 = v[cf[:, 1]] - c_mean
+            cp2 = v[cf[:, 2]] - c_mean
+            comp_vol = float(np.einsum("ij,ij->i", cp0, np.cross(cp1, cp2)).sum() / 6.0)
+            if not math.isfinite(comp_vol) or comp_vol <= 0.0:
+                raise BiteError("Closed scanbody mesh component has non-positive signed volume (inverted winding)")
+    if topo.n_components != 1 or len(mesh_comps) != 1:
+        raise BiteError(
+            f"Scanbody mesh must be a single connected component, got {topo.n_components}"
+        )
+
+    # Center coordinates immediately for SE(3) 1000 mm translation invariance.
+    with np.errstate(over="ignore", invalid="ignore"):
+        v0 = v[f[:, 0]]
+        v1 = v[f[:, 1]]
+        v2 = v[f[:, 2]]
+        cr = np.cross(v1 - v0, v2 - v0)
+        cr_norm = np.linalg.norm(cr, axis=1)
+        if not np.all(np.isfinite(cr_norm)) or float(np.min(cr_norm)) <= 1e-12:
+            raise BiteError("Scanbody mesh contains zero-area or overflowing triangles")
+        face_areas = 0.5 * cr_norm
+        face_normals = cr / cr_norm[:, None]
+        total_area = float(np.sum(face_areas))
+        if not math.isfinite(total_area) or total_area <= 0.0:
+            raise BiteError("Scanbody mesh has non-positive or non-finite surface area")
+
+        fc = (v0 + v1 + v2) / 3.0
+        origin = np.sum(face_areas[:, None] * fc, axis=0) / total_area
+        if not np.all(np.isfinite(origin)):
+            raise BiteError("Scanbody mesh centroid overflowed")
+        v_c = v - origin[None, :]
+        fc_c = fc - origin[None, :]
+        # Second compensated pass
+        resid = np.sum(face_areas[:, None] * fc_c, axis=0) / total_area
+        if np.all(np.isfinite(resid)):
+            origin = origin + resid
+            v_c = v - origin[None, :]
+            fc_c = fc - origin[None, :]
+        if not (np.all(np.isfinite(v_c)) and np.all(np.isfinite(fc_c))):
+            raise BiteError("Scanbody centered coordinates overflowed")
+
+        # Build deterministic SE(3)-equivariant candidate axes:
+        # (1) PCA of area-weighted face centroids, (2) eigen of normal covariance,
+        # (3) dominant sharp-dihedral planar cluster normals & their cross products.
+        cov_p = (fc_c.T * face_areas[None, :]) @ fc_c / total_area
+        cov_n = (face_normals.T * face_areas[None, :]) @ face_normals / total_area
+        try:
+            evals_p, evecs_p = np.linalg.eigh(cov_p)
+            _, evecs_n = np.linalg.eigh(cov_n)
+        except np.linalg.LinAlgError as exc:
+            raise BiteError(f"PCA eigen decomposition failed on scanbody mesh: {exc}") from exc
+
+        if not np.all(np.isfinite(evals_p)) or float(evals_p[2]) <= 1e-12:
+            raise BiteError("Scanbody mesh is degenerate (zero 3D extent)")
+        if float(evals_p[0]) <= 1e-12 * max(float(evals_p[2]), 1.0):
+            raise BiteError("Scanbody mesh is degenerate/flat (zero thickness)")
+
+    edge_dot = np.einsum("ij,ij->i", face_normals[fa], face_normals[fb]) if len(fa) > 0 else np.empty((0,), dtype=np.float64)
+
+    cand_axes: list[np.ndarray] = [
+        evecs_p[:, 2],
+        evecs_p[:, 1],
+        evecs_p[:, 0],
+        evecs_n[:, 0],
+        evecs_n[:, 1],
+        evecs_n[:, 2],
+    ]
+
+    all_mask = np.ones(len(f), dtype=bool)
+    seed_comps = _scanbody_connected_components(len(f), all_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS)
+    seed_planes: list[tuple[float, np.ndarray]] = []
+    for comp in seed_comps:
+        fit = _scanbody_fit_plane_cluster(comp, v_c, f, face_normals, face_areas)
+        if fit is None:
+            continue
+        _, n_u, a_u, _ = fit
+        if float(np.min(face_normals[comp] @ n_u)) >= _SCANBODY_FLAT_CONE_COS:
+            seed_planes.append((a_u, n_u))
+    seed_planes.sort(key=lambda item: -item[0])
+    top_plane_normals = [item[1] for item in seed_planes[:6]]
+    cand_axes.extend(top_plane_normals)
+    for i in range(min(4, len(top_plane_normals))):
+        for j in range(i + 1, min(4, len(top_plane_normals))):
+            cp = np.cross(top_plane_normals[i], top_plane_normals[j])
+            cp_n = float(np.linalg.norm(cp))
+            if cp_n > 0.1:
+                cand_axes.append(cp / cp_n)
+
+    # Deduplicate candidate axes up to sign (deterministic, SE(3)-invariant)
+    unique_axes: list[np.ndarray] = []
+    for ax in cand_axes:
+        nrm = float(np.linalg.norm(ax))
+        if not math.isfinite(nrm) or nrm <= 1e-12:
+            continue
+        u = ax / nrm
+        if not any(abs(float(np.dot(u, prev))) > 0.9999 for prev in unique_axes):
+            unique_axes.append(u)
+
+    best_cyl: dict[str, Any] | None = None
+    inverted_open_detected = False
+    for ax in unique_axes:
+        res = _scanbody_evaluate_axis_candidate(ax, v_c, f, fc_c, face_normals, face_areas, total_area)
+        if res is None:
+            continue
+        if res.get("inverted_open_shell"):
+            inverted_open_detected = True
+            continue
+        if best_cyl is None:
+            best_cyl = res
+        else:
+            # Prefer larger cylindrical inlier area; tie-break by lower relative radial RMS
+            cur_score = (res["cyl_area"], -res["cyl_rms"] / max(res["radius"], 1e-9))
+            best_score = (best_cyl["cyl_area"], -best_cyl["cyl_rms"] / max(best_cyl["radius"], 1e-9))
+            if cur_score > best_score:
+                best_cyl = res
+
+    if best_cyl is None:
+        if inverted_open_detected:
+            raise BiteError("Open scanbody mesh has inward-facing inverted normals")
+        return ScanbodyGeometryQC(
+            n_vertices=int(len(v)),
+            n_faces=int(len(f)),
+            is_manifold=True,
+            is_watertight=bool(topo.is_watertight),
+            post_axis_lps=None,
+            post_center_lps=None,
+            estimated_post_radius_mm=None,
+            radius_error_mm=None,
+            estimated_post_height_mm=None,
+            cylindrical_radial_rms_mm=None,
+            flat_facet_normal_lps=None,
+            flat_facet_area_mm2=0.0,
+            flat_facet_planarity_rms_mm=None,
+            expected_post_radius_mm=exp_r,
+            radius_tol_mm=r_tol,
+            min_post_height_mm=min_h,
+            min_flat_facet_area_mm2=min_a,
+            flat_planarity_tol_mm=p_tol,
+            status="FAIL",
+            passed=False,
+            reasons=("cylindrical_post_not_detected",),
+            review_status="draft_ai",
+            requires_doctor_confirmation=True,
+            frame="CBCT_LPS",
+        )
+
+    axis = best_cyl["axis"]
+    e1 = best_cyl["e1"]
+    e2 = best_cyl["e2"]
+    c2d = best_cyl["c2d"]
+    est_r = float(best_cyl["radius"])
+    est_h = float(best_cyl["height"])
+    cyl_rms = float(best_cyl["cyl_rms"])
+    center_c = best_cyl["center_c"]
+    cyl_faces_idx = best_cyl["cyl_faces_idx"]
+    center_lps = center_c + origin
+
+    # Detect flat indexing-bevel planar face cluster (strictly excluding end-caps, cylinder strips,
+    # regular N-gon chords, skipped ring vertices, oval walls, and kinked non-planar V-bevels).
+    abs_dot_axis = np.abs(face_normals @ axis)
+    non_cap_mask = abs_dot_axis < _SCANBODY_CAP_COS
+
+    # Compute signed per-face radial alignment & signed apothemal plane distance h_signed from axis.
+    fc_2d_all = np.column_stack((fc_c @ e1, fc_c @ e2))
+    rel_all = fc_2d_all - c2d[None, :]
+    r_all = np.linalg.norm(rel_all, axis=1)
+    fn_2d_all = np.column_stack((face_normals @ e1, face_normals @ e2))
+    fn_2d_nrm = np.linalg.norm(fn_2d_all, axis=1)
+    ok_ra = (r_all > 1e-9) & (fn_2d_nrm > 1e-9)
+    h_signed = np.full(len(f), np.inf, dtype=np.float64)
+    rad_align_all = np.zeros(len(f), dtype=np.float64)
+    if np.any(ok_ra):
+        fn_2d_unit = fn_2d_all[ok_ra] / fn_2d_nrm[ok_ra, None]
+        h_signed[ok_ra] = np.einsum("ij,ij->i", rel_all[ok_ra], fn_2d_unit)
+        rad_align_all[ok_ra] = np.einsum("ij,ij->i", fn_2d_unit, rel_all[ok_ra] / r_all[ok_ra, None])
+
+    lat_ra_mask = (abs_dot_axis <= _SCANBODY_LAT_SIN) & ok_ra
+    if np.any(lat_ra_mask):
+        lat_area_sum = float(np.sum(face_areas[lat_ra_mask]))
+        if lat_area_sum > 0.0:
+            lat_align_mean = float(np.sum(face_areas[lat_ra_mask] * rad_align_all[lat_ra_mask]) / lat_area_sum)
+            if not math.isfinite(lat_align_mean) or lat_align_mean <= 0.0:
+                raise BiteError("Scanbody mesh lateral normals point inward (inverted orientation)")
+
+    # Baseline cylinder wall apothem (accounts for polygonal chord sagitta R*cos(pi/N) on N-gons).
+    cyl_h_vals = h_signed[cyl_faces_idx]
+    cyl_h_w = face_areas[cyl_faces_idx]
+    valid_cyl_h = np.isfinite(cyl_h_vals) & (cyl_h_vals > 0.0)
+    if np.any(valid_cyl_h):
+        order_h = np.argsort(cyl_h_vals[valid_cyl_h], kind="stable")
+        sh = cyl_h_vals[valid_cyl_h][order_h]
+        sw = cyl_h_w[valid_cyl_h][order_h]
+        cdf = np.cumsum(sw) / float(np.sum(sw))
+        h_cyl = float(sh[min(int(np.searchsorted(cdf, 0.5)), len(sh) - 1)])
+    else:
+        h_cyl = est_r
+
+    recess_tol = max(_SCANBODY_BEVEL_MIN_RECESS_FRAC * est_r, 2.0 * p_tol)
+    recess_limit = min(est_r, h_cyl) - recess_tol
+    axis_pt_c = float(c2d[0]) * e1 + float(c2d[1]) * e2
+
+    # Collect the ENTIRE contiguous recessed lateral or oblique non-cap bevel region and fit ONE single plane
+    # per contiguous region (never splitting a kinked V-bevel into isolated half-facets).
+    is_oblique_face = non_cap_mask & (abs_dot_axis > _SCANBODY_LAT_SIN)
+    is_recessed_lat_face = (
+        non_cap_mask
+        & (abs_dot_axis <= _SCANBODY_LAT_SIN)
+        & ok_ra
+        & (h_signed > 0.0)
+        & (h_signed < recess_limit)
+    )
+    bevel_region_mask = is_oblique_face | is_recessed_lat_face
+    if len(fa) > 0:
+        both_lat = is_recessed_lat_face[fa] & is_recessed_lat_face[fb]
+        both_obl = is_oblique_face[fa] & is_oblique_face[fb]
+        edge_keep_bevel = both_lat | both_obl | (edge_dot >= _SCANBODY_BEVEL_CROSS_EDGE_COS)
+    else:
+        edge_keep_bevel = np.empty((0,), dtype=bool)
+    bevel_comps = _scanbody_connected_components(len(f), bevel_region_mask, fa, fb, edge_keep_bevel)
+
+    bevel_candidates: list[tuple[np.ndarray, float, float]] = []
+    for comp in bevel_comps:
+        fit = _scanbody_fit_plane_cluster(comp, v_c, f, face_normals, face_areas)
+        if fit is None:
+            continue
+        p_c, n_u, a_u, rms_u = fit
+        # Enforce strict non-cap orientation and outward normal relative to post_center.
+        if abs(float(np.dot(n_u, axis))) >= _SCANBODY_CAP_COS:
+            continue
+        if float(np.dot(n_u, p_c - center_c)) <= 0.0:
+            continue
+        mean_align = float(np.sum(face_areas[comp] * (face_normals[comp] @ n_u)) / a_u)
+        if not math.isfinite(mean_align) or mean_align < _SCANBODY_OFFCYL_MEAN_COS:
+            continue
+        if abs(float(np.dot(n_u, axis))) <= _SCANBODY_LAT_SIN:
+            n_perp = n_u - float(np.dot(n_u, axis)) * axis
+            n_perp_nrm = float(np.linalg.norm(n_perp))
+            if n_perp_nrm <= 1e-9:
+                continue
+            d_plane = float(np.dot(p_c - axis_pt_c, n_perp / n_perp_nrm))
+            if not math.isfinite(d_plane) or d_plane <= 0.0 or d_plane >= recess_limit:
+                continue
+        bevel_candidates.append((n_u, a_u, rms_u))
+
+    # Select winning bevel candidate deterministically (prefer largest passing; else largest overall).
+    passing_bevels = [
+        c for c in bevel_candidates if math.isfinite(c[1]) and c[1] >= min_a and math.isfinite(c[2]) and c[2] <= p_tol
+    ]
+    chosen_bevel: tuple[np.ndarray, float, float] | None = None
+    if passing_bevels:
+        passing_bevels.sort(key=lambda c: (-c[1], c[2]))
+        chosen_bevel = passing_bevels[0]
+    elif bevel_candidates:
+        bevel_candidates.sort(key=lambda c: (-c[1], c[2]))
+        chosen_bevel = bevel_candidates[0]
+
+    if chosen_bevel is None:
+        flat_normal: tuple[float, float, float] | None = None
+        flat_area = 0.0
+        flat_rms: float | None = None
+    else:
+        n_b, flat_area, flat_rms = chosen_bevel
+        flat_normal = (float(n_b[0]), float(n_b[1]), float(n_b[2]))
+
+    radius_err = abs(est_r - exp_r)
+    max_cyl_rms = min(max(r_tol, 1e-9), max(_SCANBODY_MAX_CYL_RMS_FRAC * est_r, _SCANBODY_MAX_CYL_RMS_FLOOR_MM))
+    reasons_list: list[str] = []
+    if not (math.isfinite(radius_err) and radius_err <= r_tol):
+        reasons_list.append("post_radius_out_of_tolerance")
+    if not (math.isfinite(cyl_rms) and cyl_rms <= max_cyl_rms):
+        reasons_list.append("cylindrical_radial_rms_exceeded")
+    if not (math.isfinite(est_h) and est_h >= min_h):
+        reasons_list.append("post_height_below_minimum")
+    if flat_rms is None:
+        reasons_list.append("flat_bevel_not_detected")
+    else:
+        if not (math.isfinite(flat_area) and flat_area >= min_a):
+            reasons_list.append("flat_bevel_area_below_minimum")
+        if not (math.isfinite(flat_rms) and flat_rms <= p_tol):
+            reasons_list.append("flat_bevel_planarity_exceeded")
+
+    passed = len(reasons_list) == 0
+    status = "PASS" if passed else "FAIL"
+
+    return ScanbodyGeometryQC(
+        n_vertices=int(len(v)),
+        n_faces=int(len(f)),
+        is_manifold=True,
+        is_watertight=bool(topo.is_watertight),
+        post_axis_lps=(float(axis[0]), float(axis[1]), float(axis[2])),
+        post_center_lps=(float(center_lps[0]), float(center_lps[1]), float(center_lps[2])),
+        estimated_post_radius_mm=est_r,
+        radius_error_mm=radius_err,
+        estimated_post_height_mm=est_h,
+        cylindrical_radial_rms_mm=cyl_rms,
+        flat_facet_normal_lps=flat_normal,
+        flat_facet_area_mm2=float(flat_area),
+        flat_facet_planarity_rms_mm=None if flat_rms is None else float(flat_rms),
+        expected_post_radius_mm=exp_r,
+        radius_tol_mm=r_tol,
+        min_post_height_mm=min_h,
+        min_flat_facet_area_mm2=min_a,
+        flat_planarity_tol_mm=p_tol,
+        status=status,
+        passed=passed,
+        reasons=tuple(reasons_list),
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
         frame="CBCT_LPS",
     )

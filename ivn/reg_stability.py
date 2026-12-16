@@ -26,9 +26,10 @@ Quy ước:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -461,4 +462,475 @@ def check_registration_stability(
         best_competing_index=best_comp,
         thresholds=thresholds,
         runs=tuple(runs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# V2-95 / BSP-M9-03: Fitzpatrick, West & Maurer (1998) exact rigid-body TRE
+# ---------------------------------------------------------------------------
+# Internal float64 overflow / loop caps (NOT clinical thresholds).
+_FITZPATRICK_MAX_COORD_MM = 1.0e100
+_FITZPATRICK_MAX_POINTS = 200_000
+_FITZPATRICK_STATUS_VALUES = frozenset({"PASS", "FAIL"})
+_FITZPATRICK_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+_FITZPATRICK_SQRT_3 = math.sqrt(3.0)
+
+
+def _strict_fitzpatrick_pos_float(
+    value: Any,
+    name: str,
+    *,
+    max_val: Optional[float] = _FITZPATRICK_MAX_COORD_MM,
+) -> float:
+    """Validate strictly positive finite float (accept standard numpy scalars; reject bool/EvilFloat/Overflow)."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise StabilityError(f"{name} must be a finite positive real number (not bool)")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise StabilityError(f"{name} must be a scalar finite positive real number")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise StabilityError(f"{name} must be a finite positive real number (not bool)")
+    if type(value) not in _FITZPATRICK_REAL_SCALAR_TYPES:
+        raise StabilityError(f"{name} must be a plain int/float or standard numpy numeric scalar")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise StabilityError(f"{name} overflow or invalid float") from None
+    if type(out) is not float or not math.isfinite(out) or out <= 0.0:
+        raise StabilityError(f"{name} must be finite, > 0, and within float64 numeric range")
+    if max_val is not None and out > max_val:
+        raise StabilityError(f"{name} exceeds float64 coordinate range")
+    return out
+
+
+def _strict_fitzpatrick_real(value: Any, name: str) -> float:
+    """Validate finite real coordinate (accept standard numpy scalars; reject bool/EvilFloat/Overflow/>1e100)."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise StabilityError(f"{name} must not contain bool or None values")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise StabilityError(f"{name} must contain scalar finite real numbers")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise StabilityError(f"{name} must not contain bool values")
+    if type(value) not in _FITZPATRICK_REAL_SCALAR_TYPES:
+        raise StabilityError(f"{name} must contain plain int/float or standard numpy numeric scalars")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise StabilityError(f"{name} overflow or invalid coordinate") from None
+    if type(out) is not float or not math.isfinite(out) or abs(out) > _FITZPATRICK_MAX_COORD_MM:
+        raise StabilityError(f"{name} contains NaN, Inf, or overflowing coordinate")
+    return out
+
+
+def _coerce_fitzpatrick_points(raw: Any, name: str, *, min_count: int) -> np.ndarray:
+    """Recursively reject bool/np.bool_/overflow across ndarray/Sequence/Iterable before np.asarray."""
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+        raise StabilityError(f"{name} must be an (N, 3) array/sequence of finite 3D points")
+
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise StabilityError(f"{name} must not have bool dtype")
+        if raw.ndim != 2 or raw.shape[1] != 3:
+            raise StabilityError(f"{name} must have shape (N, 3), got {raw.shape}")
+        n_rows = int(raw.shape[0])
+        if n_rows < min_count or n_rows > _FITZPATRICK_MAX_POINTS:
+            raise StabilityError(f"{name} count {n_rows} out of valid range [{min_count}, {_FITZPATRICK_MAX_POINTS}]")
+        if raw.dtype == object:
+            rows_obj = []
+            for row in raw:
+                rows_obj.append([_strict_fitzpatrick_real(c, name) for c in row])
+            pts = np.asarray(rows_obj, dtype=np.float64)
+        else:
+            if raw.dtype.kind not in "iuf":
+                raise StabilityError(f"{name} must have real numeric dtype, got {raw.dtype}")
+            try:
+                pts = np.asarray(raw, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StabilityError(f"{name} failed float64 conversion: {exc}") from exc
+            if not np.all(np.isfinite(pts)) or float(np.max(np.abs(pts))) > _FITZPATRICK_MAX_COORD_MM:
+                raise StabilityError(f"{name} contains NaN, Inf, or overflowing coordinates")
+        return np.ascontiguousarray(pts, dtype=np.float64)
+
+    if not isinstance(raw, Iterable):
+        raise StabilityError(f"{name} must be an iterable of 3D points")
+
+    rows: list = []
+    for idx, row in enumerate(raw):
+        if idx >= _FITZPATRICK_MAX_POINTS:
+            raise StabilityError(f"{name} exceeds maximum point count {_FITZPATRICK_MAX_POINTS}")
+        if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+            raise StabilityError(f"{name}[{idx}] must be a 3-element numeric point")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b" or row.ndim != 1 or row.shape[0] != 3:
+                raise StabilityError(f"{name}[{idx}] must be a 3-element non-bool numeric point")
+            if row.dtype == object:
+                coords = [_strict_fitzpatrick_real(c, f"{name}[{idx}]") for c in row]
+            elif row.dtype.kind in "iuf":
+                coords = [_strict_fitzpatrick_real(c, f"{name}[{idx}]") for c in row.tolist()]
+            else:
+                raise StabilityError(f"{name}[{idx}] must have numeric dtype")
+        elif isinstance(row, Iterable):
+            coords = []
+            for c_idx, c in enumerate(row):
+                if c_idx >= 3:
+                    raise StabilityError(f"{name}[{idx}] must have exactly 3 coordinates")
+                coords.append(_strict_fitzpatrick_real(c, f"{name}[{idx}]"))
+            if len(coords) != 3:
+                raise StabilityError(f"{name}[{idx}] must have exactly 3 coordinates")
+        else:
+            raise StabilityError(f"{name}[{idx}] must be an iterable of 3 coordinates")
+        rows.append(coords)
+
+    if len(rows) < min_count:
+        raise StabilityError(f"{name} requires at least {min_count} points, got {len(rows)}")
+    return np.ascontiguousarray(np.asarray(rows, dtype=np.float64), dtype=np.float64)
+
+
+def _validate_vec3_exact_tuple(vec: Any, name: str) -> Tuple[float, float, float]:
+    if type(vec) is not tuple or len(vec) != 3:
+        raise StabilityError(f"{name} must be a 3-tuple of finite floats")
+    return (
+        _strict_fitzpatrick_real(vec[0], f"{name}[0]"),
+        _strict_fitzpatrick_real(vec[1], f"{name}[1]"),
+        _strict_fitzpatrick_real(vec[2], f"{name}[2]"),
+    )
+
+
+@dataclass(frozen=True)
+class FiducialTREPrediction:
+    """Deterministic SE(3)-invariant Fitzpatrick, West & Maurer (1998) rigid-body TRE prediction.
+
+    All coordinates are in ``CBCT_LPS`` (mm). All thresholds (``fle_rms_mm``,
+    ``max_allowed_tre_mm``, ``min_principal_radius_mm``) are caller-supplied
+    (zero hardcoded clinical defaults). Research/pre-op QC only; never auto-approved.
+    """
+
+    n_fiducials: int
+    n_targets: int
+    centroid_lps: Tuple[float, float, float]
+    principal_axes_lps: Tuple[
+        Tuple[float, float, float],
+        Tuple[float, float, float],
+        Tuple[float, float, float],
+    ]
+    principal_radii_mm: Tuple[float, float, float]
+    fle_rms_mm: float
+    max_allowed_tre_mm: float
+    min_principal_radius_mm: float
+    rms_fre_mm: float
+    target_tre_mm: Tuple[float, ...]
+    max_tre_mm: float
+    mean_tre_mm: float
+    lever_arm_ratio: float
+    status: str
+    passed: bool
+    reasons: Tuple[str, ...] = ()
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+    frame: str = "CBCT_LPS"
+
+    def __post_init__(self) -> None:
+        FiducialTREPrediction.validate(self)
+
+    def validate(self) -> None:
+        """Independently cross-verify exact runtime type, attributes, child TREs, and status."""
+        if type(self) is not FiducialTREPrediction:
+            raise StabilityError("Subclasses of FiducialTREPrediction are not permitted")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if set(inst_dict.keys()) != _FIDUCIAL_TRE_DC_FIELD_NAMES:
+            raise StabilityError("Unexpected or shadowed attributes on FiducialTREPrediction")
+        if type(self.requires_doctor_confirmation) is not bool or self.requires_doctor_confirmation is not True:
+            raise StabilityError("requires_doctor_confirmation must be True")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise StabilityError("review_status must be 'draft_ai'")
+        if type(self.frame) is not str or self.frame != "CBCT_LPS":
+            raise StabilityError("frame must be 'CBCT_LPS'")
+        if type(self.status) is not str or self.status not in _FITZPATRICK_STATUS_VALUES:
+            raise StabilityError("status must be 'PASS' or 'FAIL'")
+        if type(self.passed) is not bool:
+            raise StabilityError("passed must be bool")
+        if type(self.reasons) is not tuple or any(type(r) is not str or not r for r in self.reasons):
+            raise StabilityError("reasons must be a tuple of non-empty str")
+
+        if type(self.n_fiducials) is not int or self.n_fiducials < 3 or self.n_fiducials > _FITZPATRICK_MAX_POINTS:
+            raise StabilityError("n_fiducials must be an int >= 3")
+        if type(self.n_targets) is not int or self.n_targets < 1 or self.n_targets > _FITZPATRICK_MAX_POINTS:
+            raise StabilityError("n_targets must be an int >= 1")
+
+        _validate_vec3_exact_tuple(self.centroid_lps, "centroid_lps")
+        if type(self.principal_axes_lps) is not tuple or len(self.principal_axes_lps) != 3:
+            raise StabilityError("principal_axes_lps must be a 3-tuple of unit 3-tuples")
+        axes_arr = np.asarray(
+            [_validate_vec3_exact_tuple(ax, f"principal_axes_lps[{i}]") for i, ax in enumerate(self.principal_axes_lps)],
+            dtype=np.float64,
+        )
+        if float(np.max(np.abs(axes_arr @ axes_arr.T - np.eye(3)))) > 1e-6:
+            raise StabilityError("principal_axes_lps must be orthonormal")
+        det_axes = float(np.linalg.det(axes_arr))
+        if not math.isfinite(det_axes) or det_axes <= 0.999:
+            raise StabilityError("principal_axes_lps must be right-handed (det > 0.999)")
+
+        fle = _strict_fitzpatrick_pos_float(self.fle_rms_mm, "fle_rms_mm")
+        max_allowed = _strict_fitzpatrick_pos_float(self.max_allowed_tre_mm, "max_allowed_tre_mm")
+        min_r = _strict_fitzpatrick_pos_float(self.min_principal_radius_mm, "min_principal_radius_mm")
+
+        if type(self.principal_radii_mm) is not tuple or len(self.principal_radii_mm) != 3:
+            raise StabilityError("principal_radii_mm must be a 3-tuple of finite positive floats")
+        radii = tuple(
+            _strict_fitzpatrick_pos_float(fk, f"principal_radii_mm[{i}]")
+            for i, fk in enumerate(self.principal_radii_mm)
+        )
+        if min(radii) < min_r:
+            raise StabilityError("principal_radii_mm below min_principal_radius_mm")
+        if radii[0] > radii[1] * (1.0 + 1e-9) or radii[1] > radii[2] * (1.0 + 1e-9):
+            raise StabilityError("principal_radii_mm must be sorted non-decreasing")
+        # Triangle inequality of squared principal radii: f_2^2 <= f_0^2 + f_1^2 (hypot avoids overflow/underflow).
+        if radii[2] > math.hypot(radii[0], radii[1]) * (1.0 + 1e-9):
+            raise StabilityError("principal_radii_mm violates squared-radius triangle inequality (f_max^2 <= f_mid^2 + f_min^2)")
+
+        expected_fre = fle * math.sqrt(1.0 - 2.0 / float(self.n_fiducials))
+        actual_fre = _strict_fitzpatrick_pos_float(self.rms_fre_mm, "rms_fre_mm")
+        if not math.isclose(actual_fre, expected_fre, rel_tol=1e-9, abs_tol=1e-12):
+            raise StabilityError("rms_fre_mm does not match Fitzpatrick FRE identity")
+
+        if type(self.target_tre_mm) is not tuple or len(self.target_tre_mm) != self.n_targets:
+            raise StabilityError("target_tre_mm length must equal n_targets")
+        min_theoretical_tre = fle / math.sqrt(float(self.n_fiducials))
+        tres = tuple(
+            _strict_fitzpatrick_pos_float(t, f"target_tre_mm[{i}]") for i, t in enumerate(self.target_tre_mm)
+        )
+        if any(t < min_theoretical_tre * (1.0 - 1e-9) - 1e-12 for t in tres):
+            raise StabilityError("target_tre_mm violates theoretical Fitzpatrick lower bound FLE/sqrt(N)")
+
+        exp_max = max(tres)
+        exp_mean = math.fsum(tres) / float(len(tres))
+        exp_ratio = exp_max / fle
+        actual_max = _strict_fitzpatrick_pos_float(self.max_tre_mm, "max_tre_mm")
+        actual_mean = _strict_fitzpatrick_pos_float(self.mean_tre_mm, "mean_tre_mm")
+        actual_ratio = _strict_fitzpatrick_pos_float(self.lever_arm_ratio, "lever_arm_ratio", max_val=None)
+        if not math.isclose(actual_max, exp_max, rel_tol=1e-9, abs_tol=1e-12):
+            raise StabilityError("max_tre_mm does not match max(target_tre_mm)")
+        if (actual_max <= max_allowed) != (exp_max <= max_allowed):
+            raise StabilityError("max_tre_mm crosses max_allowed_tre_mm boundary relative to max(target_tre_mm)")
+        if not math.isclose(actual_mean, exp_mean, rel_tol=1e-9, abs_tol=1e-12):
+            raise StabilityError("mean_tre_mm does not match mean(target_tre_mm)")
+        if not math.isclose(actual_ratio, exp_ratio, rel_tol=1e-9, abs_tol=1e-12):
+            raise StabilityError("lever_arm_ratio does not match max_tre_mm / fle_rms_mm")
+
+        all_ok = (
+            math.isfinite(exp_max)
+            and math.isfinite(actual_max)
+            and math.isfinite(max_allowed)
+            and all(math.isfinite(t) and t <= max_allowed for t in tres)
+            and exp_max <= max_allowed
+            and actual_max <= max_allowed
+        )
+        expected_status = "PASS" if all_ok else "FAIL"
+        if self.status != expected_status or self.passed is not all_ok:
+            raise StabilityError("status/passed inconsistent with target_tre_mm and max_allowed_tre_mm")
+        if all_ok and len(self.reasons) != 0:
+            raise StabilityError("reasons must be empty when status is PASS")
+        if not all_ok and len(self.reasons) == 0:
+            raise StabilityError("reasons must be non-empty when status is FAIL")
+
+
+_FIDUCIAL_TRE_DC_FIELD_NAMES = frozenset(f.name for f in fields(FiducialTREPrediction))
+
+
+def predict_fitzpatrick_target_registration_error(
+    fiducials_lps: Any,
+    target_points_lps: Any,
+    *,
+    fle_rms_mm: float,
+    max_allowed_tre_mm: float,
+    min_principal_radius_mm: float,
+) -> FiducialTREPrediction:
+    """Predict spatial rigid-body TRE distribution via Fitzpatrick, West & Maurer (IEEE TMI 1998).
+
+    Given ``N >= 3`` non-collinear fiducials in ``CBCT_LPS`` (mm) and ``M >= 1`` target
+    points ``r``, computes the 3 principal axes of inertia of the fiducial cloud via SVD
+    of centered coordinates ``X_c``, principal RMS radii
+    ``f_k = sqrt((sum_j lambda_j - lambda_k) / N)`` (strictly positive for all 3 axes on
+    any non-collinear configuration, including planar ``N >= 3``), exact expected
+    ``rms_fre_mm = sqrt((1 - 2/N) * fle_rms_mm^2)``, per-target
+    ``rms_tre_mm(r) = sqrt((fle_rms_mm^2 / N) * (1 + (1/3) * sum_{k=1..3} (d_k^2 / f_k^2)))``,
+    and lever-arm amplification ratio ``max_tre_mm / fle_rms_mm``.
+
+    Fail-closed (:class:`StabilityError`, subclass of :class:`RegistrationError`) on
+    ``< 3`` fiducials, collinear/nearly-collinear fiducials (``min(f_k) < min_principal_radius_mm``),
+    non-positive tolerances, ``bool``/``np.bool_``, ``NaN``/``Inf``, or numeric overflow.
+    """
+    fle = _strict_fitzpatrick_pos_float(fle_rms_mm, "fle_rms_mm")
+    max_allowed = _strict_fitzpatrick_pos_float(max_allowed_tre_mm, "max_allowed_tre_mm")
+    min_r = _strict_fitzpatrick_pos_float(min_principal_radius_mm, "min_principal_radius_mm")
+
+    fid = _coerce_fitzpatrick_points(fiducials_lps, "fiducials_lps", min_count=3)
+    tgt = _coerce_fitzpatrick_points(target_points_lps, "target_points_lps", min_count=1)
+    n_fid = int(len(fid))
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        centroid = np.mean(fid, axis=0)
+        if not np.all(np.isfinite(centroid)):
+            raise StabilityError("fiducials_lps centroid is non-finite")
+        xc = fid - centroid[None, :]
+        if not np.all(np.isfinite(xc)):
+            raise StabilityError("fiducials_lps centering produced non-finite coordinates")
+        # Two-pass compensated centering preserves SE(3) invariance at >= 1000 mm offsets.
+        resid = np.mean(xc, axis=0)
+        if np.all(np.isfinite(resid)):
+            centroid = centroid + resid
+            xc = fid - centroid[None, :]
+        if not (np.all(np.isfinite(centroid)) and np.all(np.isfinite(xc))):
+            raise StabilityError("fiducials_lps compensated centering failed")
+
+        max_abs = float(np.max(np.abs(xc)))
+        if not math.isfinite(max_abs) or max_abs <= 0.0:
+            raise StabilityError("fiducials_lps are coincident (zero spread)")
+
+        # Reject duplicate or near-coincident fiducials (prevents artificial TRE deflation via point tiling).
+        xc_scaled = xc / max_abs
+        max_r = float(np.max(np.linalg.norm(xc_scaled, axis=1))) * max_abs
+        if not math.isfinite(max_r) or max_r <= 0.0:
+            raise StabilityError("fiducials_lps are coincident (zero radius)")
+        xc_unit = xc / max_r
+        dup_tol = max(1e-3 * min_r, min(1e-6, 1e-3 * max_r))
+        nn_dists, _ = cKDTree(xc_unit).query(xc_unit, k=2)
+        min_pair_dist = float(np.min(nn_dists[:, 1])) * max_r
+        if not math.isfinite(min_pair_dist) or min_pair_dist <= dup_tol:
+            raise StabilityError(
+                f"Duplicate or near-coincident fiducials detected: "
+                f"min pairwise distance {min_pair_dist:.6g} mm <= {dup_tol:.6g} mm"
+            )
+
+        try:
+            _, s_scaled, vt = np.linalg.svd(xc_scaled, full_matrices=False)
+        except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
+            raise StabilityError(f"SVD failed on fiducials_lps: {exc}") from exc
+
+        if s_scaled.shape != (3,) or vt.shape != (3, 3):
+            raise StabilityError("Unexpected SVD factor shapes for fiducials_lps")
+        if not (np.all(np.isfinite(s_scaled)) and np.all(np.isfinite(vt))):
+            raise StabilityError("Non-finite SVD factors on fiducials_lps")
+
+        axes = vt.copy()
+        if float(np.linalg.det(axes)) < 0.0:
+            axes[2] = -axes[2]
+
+        inv_sqrt_n = 1.0 / math.sqrt(float(n_fid))
+        # f_k^2 = (sum_all lambda - lambda_k) / N = (lambda_j + lambda_m) / N,
+        # computed via hypot to avoid intermediate overflow.
+        f0 = math.hypot(float(s_scaled[1]), float(s_scaled[2])) * max_abs * inv_sqrt_n
+        f1 = math.hypot(float(s_scaled[0]), float(s_scaled[2])) * max_abs * inv_sqrt_n
+        f2 = math.hypot(float(s_scaled[0]), float(s_scaled[1])) * max_abs * inv_sqrt_n
+        principal_radii = (float(f0), float(f1), float(f2))
+
+        if not all(math.isfinite(fk) and fk > 0.0 for fk in principal_radii):
+            raise StabilityError("Degenerate or non-finite fiducial principal radii")
+        if min(principal_radii) < min_r:
+            raise StabilityError(
+                f"Collinear or nearly-collinear fiducials: min principal radius "
+                f"{min(principal_radii):.6g} mm < {min_r:.6g} mm"
+            )
+
+        q = tgt - centroid[None, :]
+        if not np.all(np.isfinite(q)):
+            raise StabilityError("target_points_lps offset from fiducial centroid overflowed")
+        proj = q @ axes.T
+        if not np.all(np.isfinite(proj)):
+            raise StabilityError("target_points_lps projection onto principal axes overflowed")
+
+    base_scale = fle * inv_sqrt_n
+    if not math.isfinite(base_scale) or base_scale <= 0.0:
+        raise StabilityError("Non-finite Fitzpatrick base TRE scale")
+
+    target_tres: list = []
+    for row in proj:
+        c0, c1, c2 = float(row[0]), float(row[1]), float(row[2])
+        d0 = math.hypot(c1, c2)
+        d1 = math.hypot(c0, c2)
+        d2 = math.hypot(c0, c1)
+        r0 = d0 / f0
+        r1 = d1 / f1
+        r2 = d2 / f2
+        if not (math.isfinite(r0) and math.isfinite(r1) and math.isfinite(r2)):
+            raise StabilityError("Target lever-arm ratio overflowed float64")
+        try:
+            r_norm = math.hypot(r0, r1, r2)
+            factor_sqrt = math.hypot(1.0, r_norm / _FITZPATRICK_SQRT_3)
+            tre_i = base_scale * factor_sqrt
+        except (OverflowError, ValueError) as exc:
+            raise StabilityError(f"TRE computation overflowed: {exc}") from exc
+        if not math.isfinite(tre_i) or tre_i <= 0.0 or tre_i > _FITZPATRICK_MAX_COORD_MM:
+            raise StabilityError("Computed target TRE is non-finite or overflowed")
+        target_tres.append(float(tre_i))
+
+    rms_fre = fle * math.sqrt(1.0 - 2.0 / float(n_fid))
+    max_tre = max(target_tres)
+    mean_tre = math.fsum(target_tres) / float(len(target_tres))
+    lever_arm = max_tre / fle
+    for val_name, val, cap in (
+        ("rms_fre_mm", rms_fre, _FITZPATRICK_MAX_COORD_MM),
+        ("max_tre_mm", max_tre, _FITZPATRICK_MAX_COORD_MM),
+        ("mean_tre_mm", mean_tre, _FITZPATRICK_MAX_COORD_MM),
+        ("lever_arm_ratio", lever_arm, None),
+    ):
+        if not math.isfinite(val) or val <= 0.0 or (cap is not None and val > cap):
+            raise StabilityError(f"{val_name} overflowed or non-finite")
+
+    all_within = (
+        math.isfinite(max_tre)
+        and math.isfinite(max_allowed)
+        and all(math.isfinite(t) and t <= max_allowed for t in target_tres)
+        and max_tre <= max_allowed
+    )
+    status = "PASS" if all_within else "FAIL"
+    reasons = () if all_within else ("target_tre_exceeds_max_allowed",)
+
+    return FiducialTREPrediction(
+        n_fiducials=n_fid,
+        n_targets=len(target_tres),
+        centroid_lps=(float(centroid[0]), float(centroid[1]), float(centroid[2])),
+        principal_axes_lps=(
+            (float(axes[0, 0]), float(axes[0, 1]), float(axes[0, 2])),
+            (float(axes[1, 0]), float(axes[1, 1]), float(axes[1, 2])),
+            (float(axes[2, 0]), float(axes[2, 1]), float(axes[2, 2])),
+        ),
+        principal_radii_mm=principal_radii,
+        fle_rms_mm=fle,
+        max_allowed_tre_mm=max_allowed,
+        min_principal_radius_mm=min_r,
+        rms_fre_mm=float(rms_fre),
+        target_tre_mm=tuple(target_tres),
+        max_tre_mm=float(max_tre),
+        mean_tre_mm=float(mean_tre),
+        lever_arm_ratio=float(lever_arm),
+        status=status,
+        passed=all_within,
+        reasons=reasons,
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
+        frame="CBCT_LPS",
     )

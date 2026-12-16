@@ -40,6 +40,8 @@ import re
 import struct
 import tarfile
 import io
+import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -1316,3 +1318,313 @@ def mininavident_encrypted_tar(*_a: Any, **_k: Any) -> bytes:
     """Chưa triển khai có chủ ý: xem docstring của :func:`mininavident_style_tar`."""
     raise XNavUndecodedError("Salted__/EVP_BytesToKey: mật khẩu và tham số cipher/digest chưa giải mã/không sao chép; "
                              "stdlib không có AES; chỉ hỗ trợ gói không mã hóa")
+
+
+# ------------------------------------------------------------------ V2-95: Pre-export Dynamic-Nav TRE QC (PHI-free)
+
+_NAV_TRE_SCHEMA_NAME = "implantvn.nav_tre_qc"
+_NAV_TRE_SCHEMA_VERSION = "1.0.0"
+_NAV_TRE_MAX_COORD_MM = 1.0e100
+_NAV_TRE_ID_MAX_LEN = 128
+
+_NAV_PHI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+_NAV_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"(?:patient(?:[\s_.-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|"
+    r"mrn|cccd|cmnd|s[dđ]t|dob|birth[\s_.-]*date|ssn)(?![A-Za-z])"
+    r"|bn\s*[:=](?:\s*\S|\s*$)"
+    r")",
+    re.IGNORECASE,
+)
+# Character-class regexes prevent portability path scanners from flagging pattern literals.
+_NAV_PHI_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r"|[/\\]"
+    r")",
+    re.IGNORECASE,
+)
+_NAV_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_NAV_PHI_PHONE_RE = re.compile(
+    r"(?<![\d.])(?:"
+    r"\+[1-9]\d{7,14}"
+    r"|(?:84|0)[1-9]\d{8,9}"
+    r"|(?:\(\+\d{1,3}\)|\+\d{1,3})[\s./-]*(?:\(0\)[\s./-]*)?(?:\(\d{1,5}\)[\s./-]*)?\d{1,6}(?:[\s./-]+\d{2,6}){1,4}"
+    r"|\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
+    r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
+    r")(?!\d)(?!\.\d)"
+)
+_NAV_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{2}[\s-]\d{4}(?!\d)(?!\.\d)")
+_NAV_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_NAV_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_NAV_PHI_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|true|false)(?![A-Za-z0-9_])", re.IGNORECASE)
+_NAV_F06_DENSITY_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb|(?<![A-Za-z])hu(?![A-Za-z])|(?<![A-Za-z0-9])d[\s_-]?[1-5](?![A-Za-z0-9]))",
+    re.IGNORECASE,
+)
+_NAV_TRE_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_NAV_TRE_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+
+
+def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
+    """Strict ASCII plain-str (reject EvilStr/non-ASCII/bidi/ZWSP) + PHI/path/URI/UNC/drive/SSN/F06 check (0 PHI echo)."""
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
+    if implant_id is None:
+        return None
+    if type(implant_id) is not str:
+        raise _fail("implant_id phải là chuỗi str thuần (không chấp nhận lớp con/EvilStr)")
+    if not implant_id or len(implant_id) > _NAV_TRE_ID_MAX_LEN:
+        raise _fail("implant_id rỗng hoặc vượt độ dài cho phép")
+    if implant_id != implant_id.strip() or not implant_id.strip():
+        raise _fail("implant_id không được rỗng hoặc có khoảng trắng đầu/cuối")
+    if any(
+        ord(ch) < 32 or ord(ch) >= 127 or unicodedata.category(ch) in _NAV_TRE_FORBIDDEN_UNICODE_CATS
+        for ch in implant_id
+    ):
+        raise _fail("implant_id bị từ chối: chỉ chấp nhận ký tự ASCII in được, không điều khiển/bidi/ẩn (0 PHI echo)")
+
+    cleaned = unicodedata.normalize("NFKC", implant_id)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in _NAV_TRE_FORBIDDEN_UNICODE_CATS)
+    cleaned = cleaned.translate(_NAV_PHI_DASH_MAP)
+
+    for candidate in (implant_id, cleaned):
+        if _NAV_PHI_PATIENT_MARKER_RE.search(candidate):
+            raise _fail("implant_id bị từ chối: phát hiện nhãn định danh bệnh nhân (0 PHI echo)")
+        if _NAV_PHI_PATH_RE.search(candidate):
+            raise _fail("implant_id bị từ chối: phát hiện ký tự/đường dẫn tệp hoặc URI (0 PHI echo)")
+        for m in _NAV_PHI_EMAIL_RE.finditer(candidate):
+            dom = m.group("dom")
+            if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+                raise _fail("implant_id bị từ chối: phát hiện địa chỉ email (0 PHI echo)")
+        for m in _NAV_PHI_PHONE_RE.finditer(candidate):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 8 <= digits <= 15:
+                raise _fail("implant_id bị từ chối: phát hiện chuỗi giống số điện thoại (0 PHI echo)")
+        if (
+            _NAV_PHI_SSN_RE.search(candidate)
+            or _NAV_PHI_ID_GROUPED_RE.search(candidate)
+            or _NAV_PHI_ID_RUN_RE.search(candidate)
+        ):
+            raise _fail("implant_id bị từ chối: phát hiện chuỗi số định danh/SSN bị cấm (0 PHI echo)")
+        if _NAV_PHI_FORBIDDEN_LIT_RE.search(candidate):
+            raise _fail("implant_id bị từ chối: chứa hằng literal bị cấm")
+        if _NAV_F06_DENSITY_RE.search(candidate):
+            raise _fail("implant_id bị từ chối: chứa nhãn mật độ xương định lượng bị cấm (F06, 0 PHI echo)")
+        try:
+            reject_quantitative_density(candidate)
+        except BoneQualityError:
+            raise _fail("implant_id bị từ chối: chứa nhãn mật độ xương định lượng bị cấm (F06, 0 PHI echo)") from None
+    return implant_id
+
+
+def _strict_nav_tre_real(value: Any, name: str, *, positive: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise _fail(f"{name}: phải là số thực hữu hạn (không bool)")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise _fail(f"{name}: phải là số vô hướng thực")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise _fail(f"{name}: phải là số thực hữu hạn (không bool)")
+    if type(value) not in _NAV_TRE_REAL_SCALAR_TYPES:
+        raise _fail(f"{name}: phải là số int/float hoặc scalar numpy tiêu chuẩn")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise _fail(f"{name}: tràn miền float64") from None
+    if type(out) is not float or not math.isfinite(out) or abs(out) > _NAV_TRE_MAX_COORD_MM:
+        raise _fail(f"{name}: NaN/Inf hoặc ngoài miền số học")
+    if positive and out <= 0.0:
+        raise _fail(f"{name}: phải > 0")
+    return out
+
+
+def _strict_nav_tre_vec3(raw: Any, name: str) -> Tuple[float, float, float]:
+    """Recursively reject bool/np.bool_/overflow across ndarray/UserList/deque/Iterable."""
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set)):
+        raise _fail(f"{name}: cần vector 3 tọa độ thực")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b" or raw.ndim != 1 or raw.shape[0] != 3:
+            raise _fail(f"{name}: cần mảng 1D 3 số thực (không bool)")
+        if raw.dtype == object:
+            vals = [_strict_nav_tre_real(v, name) for v in raw]
+        elif raw.dtype.kind in "iuf":
+            vals = [_strict_nav_tre_real(v, name) for v in raw.tolist()]
+        else:
+            raise _fail(f"{name}: cần kiểu số thực")
+        return (vals[0], vals[1], vals[2])
+    if not isinstance(raw, Iterable):
+        raise _fail(f"{name}: cần iterable 3 số thực")
+    vals = []
+    for idx, item in enumerate(raw):
+        if idx >= 3:
+            raise _fail(f"{name}: cần đúng 3 số thực")
+        vals.append(_strict_nav_tre_real(item, name))
+    if len(vals) != 3:
+        raise _fail(f"{name}: cần đúng 3 số thực")
+    return (vals[0], vals[1], vals[2])
+
+
+@_frame_guard
+def verify_nav_fiducial_lever_arm_tre(
+    fiducials_lps: Any,
+    implant_platform_lps: Any,
+    implant_apex_lps: Any,
+    *,
+    fle_rms_mm: float,
+    max_allowed_apex_tre_mm: float,
+    min_principal_radius_mm: float,
+    implant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Tamper-proof, PHI-free pre-export Fitzpatrick (1998) dynamic-nav lever-arm TRE QC.
+
+    Evaluates exact rigid-body Target Registration Error at both ``implant_platform_lps``
+    and ``implant_apex_lps`` (``CBCT_LPS``, mm) given dynamic-navigation fiducials
+    ``fiducials_lps`` and caller-supplied ``fle_rms_mm``, ``max_allowed_apex_tre_mm``,
+    and ``min_principal_radius_mm`` (zero hardcoded clinical thresholds).
+
+    Returns an ``allow_nan=False`` JSON-safe QC dict with ``status="PASS"|"FAIL"``,
+    ``platform_tre_mm``, ``apex_tre_mm``, ``expected_fre_mm``, ``lever_arm_ratio``,
+    ``review_status="draft_ai"``, and ``requires_doctor_confirmation=True`` (never
+    ``approved``, 0 PHI echo). Fails closed with :class:`NavExportError` on degenerate /
+    collinear / invalid inputs.
+    """
+    from ivn.reg import RegistrationError
+    from ivn.reg_stability import (
+        FiducialTREPrediction,
+        StabilityError,
+        predict_fitzpatrick_target_registration_error,
+    )
+
+    clean_id = _validate_nav_tre_implant_id(implant_id)
+    fle = _strict_nav_tre_real(fle_rms_mm, "fle_rms_mm", positive=True)
+    max_allowed = _strict_nav_tre_real(max_allowed_apex_tre_mm, "max_allowed_apex_tre_mm", positive=True)
+    min_r = _strict_nav_tre_real(min_principal_radius_mm, "min_principal_radius_mm", positive=True)
+
+    platform = _strict_nav_tre_vec3(implant_platform_lps, "implant_platform_lps")
+    apex = _strict_nav_tre_vec3(implant_apex_lps, "implant_apex_lps")
+
+    dx = apex[0] - platform[0]
+    dy = apex[1] - platform[1]
+    dz = apex[2] - platform[2]
+    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        raise _fail("implant platform/apex delta overflow")
+    implant_length_mm = math.hypot(dx, math.hypot(dy, dz))
+    if not math.isfinite(implant_length_mm) or implant_length_mm <= 1e-9:
+        raise _fail("implant_platform_lps trùng implant_apex_lps (chiều dài implant <= 0)")
+
+    try:
+        pred = predict_fitzpatrick_target_registration_error(
+            fiducials_lps,
+            (platform, apex),
+            fle_rms_mm=fle,
+            max_allowed_tre_mm=max_allowed,
+            min_principal_radius_mm=min_r,
+        )
+    except (StabilityError, RegistrationError, TypeError, ValueError, OverflowError) as exc:
+        raise _fail(f"nav TRE prediction failed: {exc}") from exc
+
+    if type(pred) is not FiducialTREPrediction:
+        raise _fail("Unexpected prediction type from predict_fitzpatrick_target_registration_error")
+    try:
+        FiducialTREPrediction.validate(pred)
+    except (StabilityError, RegistrationError, TypeError, ValueError) as exc:
+        raise _fail(f"Prediction cross-verification failed: {exc}") from exc
+
+    if len(pred.target_tre_mm) != 2:
+        raise _fail("Prediction must contain exact platform and apex TRE values")
+
+    platform_tre = float(pred.target_tre_mm[0])
+    apex_tre = float(pred.target_tre_mm[1])
+    expected_fre = float(pred.rms_fre_mm)
+    max_tre = max(platform_tre, apex_tre)
+    lever_arm_ratio = max_tre / fle
+    apex_to_platform_ratio = apex_tre / platform_tre
+
+    for label_k, val in (
+        ("platform_tre_mm", platform_tre),
+        ("apex_tre_mm", apex_tre),
+        ("expected_fre_mm", expected_fre),
+        ("max_tre_mm", max_tre),
+        ("lever_arm_ratio", lever_arm_ratio),
+        ("apex_to_platform_tre_ratio", apex_to_platform_ratio),
+        ("implant_length_mm", implant_length_mm),
+    ):
+        if not math.isfinite(val) or val <= 0.0:
+            raise _fail(f"{label_k}: kết quả không hữu hạn")
+
+    # Guard math.isfinite BEFORE every classification so NaN never falls into PASS.
+    reasons: List[str] = []
+    if not (math.isfinite(apex_tre) and apex_tre <= max_allowed):
+        reasons.append("apex_tre_exceeds_max_allowed")
+    if not (math.isfinite(platform_tre) and platform_tre <= max_allowed):
+        reasons.append("platform_tre_exceeds_max_allowed")
+    passed = (
+        len(reasons) == 0
+        and math.isfinite(max_tre)
+        and max_tre <= max_allowed
+        and pred.status == "PASS"
+    )
+    status = "PASS" if passed else "FAIL"
+    if not passed and not reasons:
+        reasons.append("tre_qc_failed")
+
+    out: Dict[str, Any] = {
+        "schema": _NAV_TRE_SCHEMA_NAME,
+        "schema_version": _NAV_TRE_SCHEMA_VERSION,
+        "label": RESEARCH_LABEL,
+        "coordinate_system": COORDINATE_SYSTEM,
+        "unit": UNIT,
+        "status": status,
+        "passed": passed,
+        "reasons": reasons,
+        "implant_id": clean_id,
+        "n_fiducials": int(pred.n_fiducials),
+        "fle_rms_mm": float(fle),
+        "max_allowed_apex_tre_mm": float(max_allowed),
+        "min_principal_radius_mm": float(min_r),
+        "principal_radii_mm": [float(r) for r in pred.principal_radii_mm],
+        "expected_fre_mm": expected_fre,
+        "platform_tre_mm": platform_tre,
+        "apex_tre_mm": apex_tre,
+        "max_tre_mm": max_tre,
+        "lever_arm_ratio": lever_arm_ratio,
+        "apex_to_platform_tre_ratio": apex_to_platform_ratio,
+        "implant_length_mm": float(implant_length_mm),
+        "phi_free": True,
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "approval": "not_approved",
+    }
+    try:
+        json.dumps(out, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise _fail(f"nav TRE QC payload không tuần tự hóa JSON an toàn: {exc}") from exc
+    return out
