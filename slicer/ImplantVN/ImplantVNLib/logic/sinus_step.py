@@ -591,11 +591,27 @@ class SinusAugmentationQCError(ValueError):
 
 def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *, site_id=None) -> dict:
     """Return only validated scalar draft data. No scene or review state is consulted."""
+    import re
     from ivn.graft_region import ParticulateGraftEstimate, _check_augmentation_id
     from ivn.sinus_lift import SinusLiftError, SinusMembraneTentingQC
 
     if graft_estimate is None and tenting_qc is None:
         raise SinusAugmentationQCError("Missing augmentation data")
+
+    _sinus_blocked_compact_re = re.compile(
+        r"(?:requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+        r"procedurestepid|scheduledprocedurestep|performedprocedurestep|"
+        r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|"
+        r"cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu)",
+        re.ASCII,
+    )
+
+    def _check_summary_id(val: object) -> None:
+        _check_augmentation_id(val)
+        if val is not None:
+            compact = re.sub(r"[^A-Za-z0-9]+", "", str(val)).lower()
+            if _sinus_blocked_compact_re.search(compact):
+                raise SinusAugmentationQCError("Invalid technical identifier")
 
     def checked_copy(obj, cls):
         if obj is None:
@@ -616,11 +632,11 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
         return cls(**inst_dict)
 
     try:
-        _check_augmentation_id(site_id)
+        _check_summary_id(site_id)
         graft = checked_copy(graft_estimate, ParticulateGraftEstimate)
         qc = checked_copy(tenting_qc, SinusMembraneTentingQC)
         if graft is not None:
-            _check_augmentation_id(graft.defect_id)
+            _check_summary_id(graft.defect_id)
             g_pos = (
                 graft.volume_mm3,
                 graft.surface_area_mm2,

@@ -1058,8 +1058,10 @@ def canal_continuity_from_mask(
     """
     if not isinstance(mask, LabelMap):
         raise GeometryError("mask: cần LabelMap")
-    if path is not None and not isinstance(path, CanalPath):
-        raise GeometryError("path: cần CanalPath hoặc None")
+    if path is not None:
+        if not isinstance(path, CanalPath):
+            raise GeometryError("path: cần CanalPath hoặc None")
+        _require_certified_mask_coverage(path, error_cls=GeometryError)
     corr_opt = None if corridor_mm is None else _positive(corridor_mm, "corridor_mm")
     try:
         _validate_arch_curve(arch, allow_collinear=True, require_uniform_s=True)
@@ -1084,7 +1086,7 @@ def canal_continuity_from_mask(
             site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
         )
 
-    # Cắt bbox sát mask để gán nhãn 26-liên thông nhanh và chính xác 100%
+    # Cắt bbox sát mask, lọc hành lang path (nếu có) TRƯỚC khi gán nhãn 26-liên thông (P1-05)
     kk_any = np.where(data.any(axis=(1, 2)))[0]
     jj_any = np.where(data.any(axis=(0, 2)))[0]
     ii_any = np.where(data.any(axis=(0, 1)))[0]
@@ -1092,9 +1094,7 @@ def canal_continuity_from_mask(
     j0, j1 = int(jj_any[0]), int(jj_any[-1]) + 1
     i0, i1 = int(ii_any[0]), int(ii_any[-1]) + 1
     sub = data[k0:k1, j0:j1, i0:i1]
-    comp_sub, _ = ndimage.label(sub, structure=np.ones((3, 3, 3), dtype=np.int8))
     kk, jj, ii = np.nonzero(sub)
-    cids = comp_sub[kk, jj, ii]
     ijk = np.column_stack([ii + i0, jj + j0, kk + k0]).astype(np.float64)
     affine = np.asarray(mask.affine, dtype=np.float64)
     xyz = ijk @ affine[:3, :3].T + affine[:3, 3]
@@ -1103,7 +1103,6 @@ def canal_continuity_from_mask(
 
     # Nếu caller cung cấp path đã chọn, chỉ giữ voxel trong hành lang 3D quanh path
     if path is not None:
-        _require_certified_mask_coverage(path, error_cls=GeometryError)
         poly, piece_r, bound, _ = path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
         d_path, q_path = _point_to_segments_nearest(xyz, poly[:-1], poly[1:])
         extra = corr_opt if corr_opt is not None else max(half_diag, 2.0 * sp_max)
@@ -1113,8 +1112,10 @@ def canal_continuity_from_mask(
                 sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
                 site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
             )
+        kk = kk[keep]
+        jj = jj[keep]
+        ii = ii[keep]
         xyz = xyz[keep]
-        cids = cids[keep]
 
     d_xy, indices = cKDTree(arch.sample_points_lps[:, :2]).query(xyz[:, :2])
     vox_side = np.sign(s[indices] - arch.midline_s_mm).astype(np.int8)
@@ -1135,14 +1136,27 @@ def canal_continuity_from_mask(
     except (TypeError, ValueError):
         w_eff = 0.5 * step
 
+    cids = np.zeros(len(xyz), dtype=np.int32)
+    label_struct = np.ones((3, 3, 3), dtype=np.int8)
     for side_val in (-1, 1):
         side_mask = vox_side == side_val
         if not bool(side_mask.any()):
             continue
-        u_cids = np.unique(cids[side_mask])
-        if u_cids.size == 1:
+        kk_s = kk[side_mask]
+        jj_s = jj[side_mask]
+        ii_s = ii[side_mask]
+        ks0, js0, is0 = int(kk_s.min()), int(jj_s.min()), int(ii_s.min())
+        sub_side = np.zeros(
+            (int(kk_s.max()) - ks0 + 1, int(jj_s.max()) - js0 + 1, int(ii_s.max()) - is0 + 1),
+            dtype=bool,
+        )
+        sub_side[kk_s - ks0, jj_s - js0, ii_s - is0] = True
+        comp_side, n_comp_side = ndimage.label(sub_side, structure=label_struct)
+        cids[side_mask] = comp_side[kk_s - ks0, jj_s - js0, ii_s - is0]
+        if n_comp_side == 1:
             sides[indices[side_mask]] = side_val
             continue
+        u_cids = np.arange(1, n_comp_side + 1, dtype=np.int32)
 
         # Tóm tắt từng thành phần 26-liên thông trên cùng bên
         comps = []

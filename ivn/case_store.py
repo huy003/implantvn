@@ -272,6 +272,8 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0040, 0x0004): "X",      # ScheduledProcedureStepEndDate
     (0x0040, 0x0005): "X",      # ScheduledProcedureStepEndTime
     (0x0040, 0x0006): "X",      # ScheduledPerformingPhysicianName
+    (0x0040, 0x0007): "X",      # ScheduledProcedureStepDescription
+    (0x0040, 0x0009): "X",      # ScheduledProcedureStepID
     (0x0040, 0x000B): "X",      # ScheduledPerformingPhysicianIdentificationSequence
     (0x0040, 0x0010): "X",      # ScheduledStationName
     (0x0040, 0x0011): "X",      # ScheduledProcedureStepLocation
@@ -335,6 +337,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0070, 0x0083): "X",      # PresentationCreationTime
     (0x0070, 0x0084): "Z/D",    # ContentCreatorsName
     (0x0070, 0x0086): "X",      # ContentCreatorsIdentificationCodeSequence
+    (0x0400, 0x0550): "X",      # ModifiedAttributesSequence
     (0x0400, 0x0561): "X",      # OriginalAttributesSequence
     (0x300E, 0x0004): "Z",      # ReviewDate
     (0x300E, 0x0005): "Z",      # ReviewTime
@@ -353,9 +356,32 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x4008, 0x4000): "X",      # ResultsComments
 }
 
+_OPAQUE_CONTAINER_TAGS: dict[tuple[int, int], str] = {
+    (0x0400, 0x0500): "EncryptedAttributesSequence",
+    (0xFFFA, 0xFFFA): "DigitalSignaturesSequence",
+    (0x0088, 0x0200): "IconImageSequence",
+}
+_OPAQUE_BINARY_VRS = frozenset({"OB", "OW", "UN"})
+_OPAQUE_PAYLOAD_SUBTAGS: dict[tuple[int, int], str] = {
+    (0x0400, 0x0115): "CertificateOfSigner",
+    (0x0400, 0x0120): "Signature",
+    (0x0400, 0x0310): "CertifiedTimestamp",
+    (0x0400, 0x0404): "MAC",
+    (0x0400, 0x0520): "EncryptedContent",
+}
+
 
 class CaseError(Exception):
     pass
+
+
+def _no_duplicate_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise CaseError("JSON chứa khóa trùng lặp không hợp lệ")
+        out[key] = val
+    return out
 
 
 def _utc_now_iso() -> str:
@@ -608,7 +634,10 @@ def _load_manifest(case_dir: Path) -> dict:
     if not manifest_path.is_file():
         raise CaseError("Thiếu raw/manifest.json trong thư mục ca")
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
     except (OSError, json.JSONDecodeError) as exc:
         raise CaseError(f"Không đọc được raw/manifest.json: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
@@ -717,7 +746,7 @@ def _copy_directory_source(src_dir: Path, dest_dir: Path, salt_bytes: bytes) -> 
 def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | None = None) -> dict:
     """Copy nguồn bất biến vào raw/<kind>/ theo tên chuẩn hóa, tính SHA-256, ghi raw/manifest.json và audit.log."""
     cdir = Path(case_dir)
-    if not cdir.is_dir() or not (cdir / "raw").is_dir():
+    if cdir.is_symlink() or not cdir.is_dir() or (cdir / "raw").is_symlink() or not (cdir / "raw").is_dir():
         raise CaseError(f"Thư mục ca không hợp lệ: {cdir}")
     if kind not in SOURCE_KINDS:
         raise CaseError(f"Loại nguồn không hợp lệ '{kind}'; chỉ chấp nhận {SOURCE_KINDS}")
@@ -734,6 +763,12 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
     if src_path.is_symlink():
         raise CaseError("Từ chối đăng ký symlink làm nguồn gốc")
 
+    cdir_resolved = cdir.resolve()
+    raw_resolved = (cdir / "raw").resolve()
+    src_resolved = src_path.resolve()
+    if src_resolved == raw_resolved or raw_resolved in src_resolved.parents or src_resolved in raw_resolved.parents:
+        raise CaseError("Từ chối đăng ký nguồn nằm chồng lấn với thư mục raw/ của ca")
+
     manifest = _load_manifest(cdir)
     salt_bytes = _load_case_salt(cdir)
     if "case_id" in manifest:
@@ -748,10 +783,69 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
         if not hmac.compare_digest(existing_hmac.lower(), expected_existing_hmac):
             raise CaseError("Chữ ký HMAC của raw/manifest.json không hợp lệ (nghi bị thay thế trước khi đăng ký)")
     kind_dir = cdir / "raw" / kind
+    if kind_dir.is_symlink():
+        raise CaseError(f"Từ chối symlink tại raw/{kind}")
+
+    # P2-23: Kiểm tra lồng nhau file <-> thư mục nguồn TRƯỚC khi tạo thư mục hay ghi dữ liệu ra đĩa.
+    if src_path.is_dir():
+        new_is_dir = True
+        dest_file: Path | None = None
+        dest_rel_parts: tuple[str, ...] = ("raw", kind)
+    elif src_path.is_file():
+        new_is_dir = False
+        if kind_dir.exists() and not kind_dir.is_dir():
+            raise CaseError(f"Đích raw/{kind} không phải thư mục hợp lệ")
+        ext = _safe_ext(src_path)
+        dest_file = kind_dir / f"{kind}{ext}"
+        if kind_dir.exists() and (dest_file.exists() or dest_file.is_symlink()):
+            n = 2
+            while True:
+                candidate = kind_dir / f"{kind}_{n}{ext}"
+                if not candidate.exists() and not candidate.is_symlink():
+                    dest_file = candidate
+                    break
+                n += 1
+        dest_rel_parts = ("raw", kind, dest_file.name)
+    else:
+        raise CaseError("Nguồn không phải file thường hay thư mục")
+
+    for existing_rec in manifest["sources"]:
+        if not isinstance(existing_rec, dict):
+            raise CaseError("Bản ghi nguồn hiện có trong manifest không hợp lệ")
+        ex_stored = existing_rec.get("stored_path")
+        ex_is_dir = existing_rec.get("is_dir")
+        if type(ex_is_dir) is not bool:
+            raise CaseError("Trường is_dir trong manifest hiện có không hợp lệ")
+        ex_target = _resolve_inside(cdir, ex_stored)
+        try:
+            ex_target.relative_to(raw_resolved)
+        except ValueError as exc:
+            raise CaseError("stored_path hiện có trong manifest nằm ngoài raw/") from exc
+        ex_rel_parts = ex_target.relative_to(cdir_resolved).parts
+        if ex_rel_parts == dest_rel_parts:
+            raise CaseError("Đường dẫn lưu trữ nguồn bị trùng với nguồn đã đăng ký")
+        if ex_is_dir and len(ex_rel_parts) <= len(dest_rel_parts) and dest_rel_parts[: len(ex_rel_parts)] == ex_rel_parts:
+            raise CaseError("Từ chối đăng ký file nằm bên trong thư mục nguồn đã đăng ký")
+        if new_is_dir and len(dest_rel_parts) <= len(ex_rel_parts) and ex_rel_parts[: len(dest_rel_parts)] == dest_rel_parts:
+            raise CaseError("Từ chối đăng ký thư mục chứa file nguồn đã đăng ký")
+
+    if new_is_dir:
+        if kind_dir.exists():
+            raise CaseError(f"Thư mục nguồn đã tồn tại trong raw/, từ chối ghi đè: {kind_dir.name}")
+    elif kind_dir.exists() and kind_dir.is_dir():
+        known_in_kind = {
+            _resolve_inside(cdir, r["stored_path"])
+            for r in manifest["sources"]
+            if isinstance(r, dict) and isinstance(r.get("stored_path"), str) and r.get("is_dir") is False
+        }
+        for existing_p in kind_dir.rglob("*"):
+            if existing_p.is_symlink() or (existing_p.is_file() and existing_p.resolve() not in known_in_kind):
+                raise CaseError(f"Thư mục raw/{kind} đang chứa file nguồn khác chưa khớp danh mục, từ chối ghi chồng lấn")
+
     registered_at = _utc_now_iso()
     orig_name_sha256 = _hmac_sha256_text(salt_bytes, src_path.name)
 
-    if src_path.is_dir():
+    if new_is_dir:
         file_records, agg_sha256, total_size, filename_warnings = _copy_directory_source(
             src_path, kind_dir, salt_bytes
         )
@@ -769,20 +863,9 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
             "pano_source": pano_source,
             "registered_at": registered_at,
         }
-    elif src_path.is_file():
-        if kind_dir.exists() and not kind_dir.is_dir():
-            raise CaseError(f"Đích raw/{kind} không phải thư mục hợp lệ")
+    else:
+        assert dest_file is not None
         kind_dir.mkdir(parents=True, exist_ok=True)
-        ext = _safe_ext(src_path)
-        dest_file = kind_dir / f"{kind}{ext}"
-        if dest_file.exists():
-            n = 2
-            while True:
-                candidate = kind_dir / f"{kind}_{n}{ext}"
-                if not candidate.exists():
-                    dest_file = candidate
-                    break
-                n += 1
         shutil.copy2(src_path, dest_file)
         file_sha256 = _sha256_file(dest_file)
         stored_rel = dest_file.relative_to(cdir).as_posix()
@@ -796,8 +879,6 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
             "pano_source": pano_source,
             "registered_at": registered_at,
         }
-    else:
-        raise CaseError("Nguồn không phải file thường hay thư mục")
 
     manifest["sources"].append(record)
     sealed_manifest, manifest_sha, manifest_hmac = _seal_manifest(manifest, salt_bytes)
@@ -855,7 +936,7 @@ def _verify_audit_log_binding(
     reg_events: list[dict] = []
     for line in raw_lines:
         try:
-            entry = json.loads(line)
+            entry = json.loads(line, object_pairs_hook=_no_duplicate_object_pairs)
         except json.JSONDecodeError as exc:
             raise CaseError(f"audit.log chứa dòng JSON hỏng: {exc}") from exc
         if not isinstance(entry, dict):
@@ -1066,11 +1147,34 @@ def _is_non_empty_dicom_value(elem: pydicom.DataElement) -> bool:
     return bool(str(val).strip())
 
 
-def _scan_dataset(ds: pydicom.Dataset, file_label: str, case_id: str, findings: list[dict]) -> None:
+def _is_non_empty_opaque_payload(elem: pydicom.DataElement) -> bool:
+    val = elem.value
+    if val is None:
+        return False
+    if elem.VR == "SQ":
+        return len(val) > 0
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return len(val) > 0
+    if isinstance(val, (list, tuple)):
+        return any(
+            (len(item) > 0 if isinstance(item, (bytes, bytearray, memoryview)) else bool(item))
+            for item in val
+        )
+    return _is_non_empty_dicom_value(elem)
+
+
+def _scan_dataset(
+    ds: pydicom.Dataset,
+    file_label: str,
+    case_id: str,
+    findings: list[dict],
+    *,
+    in_opaque_container: bool = False,
+) -> None:
     for tag in list(ds.keys()):
         tag_pair = (int(tag.group), int(tag.element))
-        if tag_pair in _PIXEL_DATA_TAGS:
-            # Skip bulky pixel payload without stopping before trailing elements/private tags.
+        if tag_pair in _PIXEL_DATA_TAGS and not in_opaque_container:
+            # Skip bulky main pixel payload without stopping before trailing elements/private tags.
             continue
         if tag.is_private:
             findings.append({
@@ -1082,20 +1186,51 @@ def _scan_dataset(ds: pydicom.Dataset, file_label: str, case_id: str, findings: 
 
         raw_entry = ds._dict.get(tag)
         ps315_action = _ps315_tag_action(tag_pair)
+        opaque_container_name = _OPAQUE_CONTAINER_TAGS.get(tag_pair)
+        opaque_subtag_name = _OPAQUE_PAYLOAD_SUBTAGS.get(tag_pair)
         try:
             elem = ds[tag]
         except Exception:  # noqa: BLE001
-            # Deferred element whose stream is unavailable: fail closed if it is an identifying tag.
+            # Deferred element whose stream is unavailable: fail closed if identifying or opaque container/payload.
             raw_len = getattr(raw_entry, "length", 1)
             raw_vr = getattr(raw_entry, "VR", None)
-            if ps315_action is not None or raw_vr == "PN" or tag_pair in _CASE_ID_MATCH_NUMERIC:
-                if raw_len != 0:
+            if raw_len != 0:
+                if (
+                    opaque_container_name is not None
+                    or opaque_subtag_name is not None
+                    or (in_opaque_container and raw_vr in _OPAQUE_BINARY_VRS)
+                ):
+                    tag_label = opaque_container_name or opaque_subtag_name or f"({tag.group:04X},{tag.element:04X})"
+                    findings.append({
+                        "file": file_label,
+                        "tag": tag_label,
+                        "reason": (
+                            f"Chứa vùng chứa/payload nhị phân DICOM mờ "
+                            f"({tag_label}, ({tag.group:04X},{tag.element:04X})) cần rà soát trước khi sử dụng"
+                        ),
+                    })
+                elif ps315_action is not None or raw_vr == "PN" or tag_pair in _CASE_ID_MATCH_NUMERIC:
                     tag_label = _CASE_ID_MATCH_NUMERIC.get(tag_pair) or f"({tag.group:04X},{tag.element:04X})"
                     findings.append({
                         "file": file_label,
                         "tag": tag_label,
                         "reason": f"Chứa thẻ định danh DICOM PS3.15 ({tag}) cần gỡ bỏ trước khi sử dụng",
                     })
+            continue
+
+        if opaque_container_name is not None:
+            if _is_non_empty_opaque_payload(elem):
+                findings.append({
+                    "file": file_label,
+                    "tag": opaque_container_name,
+                    "reason": (
+                        f"Chứa vùng chứa DICOM mờ ({opaque_container_name}, "
+                        f"({tag.group:04X},{tag.element:04X}), VR={elem.VR}) cần rà soát trước khi sử dụng"
+                    ),
+                })
+            if elem.VR == "SQ":
+                for item_ds in elem.value:
+                    _scan_dataset(item_ds, file_label, case_id, findings, in_opaque_container=True)
             continue
 
         kw = elem.keyword
@@ -1133,10 +1268,21 @@ def _scan_dataset(ds: pydicom.Dataset, file_label: str, case_id: str, findings: 
                     "tag": tag_label,
                     "reason": f"Chứa thẻ kiểu PersonName (VR=PN, {tag}) cần gỡ bỏ trước khi sử dụng",
                 })
+        elif opaque_subtag_name is not None or (in_opaque_container and elem.VR in _OPAQUE_BINARY_VRS):
+            if _is_non_empty_opaque_payload(elem):
+                tag_label = opaque_subtag_name or kw or f"({tag.group:04X},{tag.element:04X})"
+                findings.append({
+                    "file": file_label,
+                    "tag": tag_label,
+                    "reason": (
+                        f"Chứa payload nhị phân DICOM mờ ({tag_label}, "
+                        f"({tag.group:04X},{tag.element:04X}), VR={elem.VR}) cần rà soát trước khi sử dụng"
+                    ),
+                })
 
         if elem.VR == "SQ":
             for item_ds in elem.value:
-                _scan_dataset(item_ds, file_label, case_id, findings)
+                _scan_dataset(item_ds, file_label, case_id, findings, in_opaque_container=in_opaque_container)
 
 
 def _has_deid_evidence(ds: pydicom.Dataset) -> bool:
@@ -1228,7 +1374,10 @@ def assert_purpose(case_dir: Path, purpose: str) -> None:
     if not consent_path.is_file():
         raise CaseError("Thiếu consent_and_rights.json — chặn sử dụng dữ liệu")
     try:
-        data = json.loads(consent_path.read_text(encoding="utf-8"))
+        data = json.loads(
+            consent_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
     except (OSError, json.JSONDecodeError) as exc:
         raise CaseError(f"Không đọc được consent_and_rights.json: {exc}") from exc
 
@@ -1254,7 +1403,10 @@ def load_case_plan(case_dir: Path, catalog: dict) -> tuple[dict, CatalogReview]:
     if path.parent.is_symlink() or path.is_symlink():
         raise CaseError("Từ chối symlink trong đường dẫn plan")
     try:
-        plan = json.loads(path.read_text(encoding="utf-8"))
+        plan = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
         return plan, review_catalog(plan, catalog)
     except (OSError, ValueError, CatalogError) as exc:
         raise CaseError(f"Không thể đối chiếu plan: {exc}") from exc

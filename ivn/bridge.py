@@ -502,7 +502,7 @@ _V291_PHI_PHONE_DOMESTIC_RES = (
 _V291_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _V291_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _V291_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"(?:^|[^\w]|_)(?:"
     r"patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
@@ -516,17 +516,17 @@ _V291_PHI_PATIENT_MARKER_RE = re.compile(
 _V291_PHI_USER_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
-    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<![\w\u0300-\u036f])~[/\\][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:(?=$|[\s\"'])"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
 _V291_PHI_PATH_TOKEN_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    r"(?:[/\\]|(?<![\w\u0300-\u036f])[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _V291_FORBIDDEN_LITERAL_RE = re.compile(
@@ -556,7 +556,8 @@ _V291_PHI_COMPACT_RE = re.compile(
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
-    r"requestedprocedureid|admissionid|"
+    r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+    r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
     r"sodienthoai|dienthoai|diachi|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
@@ -573,6 +574,7 @@ _V291_DICOM_TAG_RE = re.compile(
 )
 _V291_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
     r"density[0-9]+|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
@@ -2738,18 +2740,20 @@ def evaluate_bridge_connector_and_pontic_qc(
     raw_min_h = min(s["height_mm"] for s in all_slices)
     raw_min_w = min(s["width_mm"] for s in all_slices)
 
-    # P2-08: Consistent scale-aware input-coordinate ULP roundoff policy (strictly bounded by
-    # float64 representation noise at coord_scale — never relaxing clinical thresholds!).
-    coord_scale = max(
-        1.0,
-        float(np.max(np.abs(bv))),
-        float(np.max(np.abs(span_start))),
-        float(np.max(np.abs(span_end))),
+    # P2-08 / P2-30: Directional axis-projected float64 ULP roundoff policy so translating along
+    # an unrelated/orthogonal coordinate (e.g. x=+1000 for e_y height) cannot relax sub-limit thresholds.
+    world_mag = np.maximum(
+        np.max(np.abs(bv), axis=0),
+        np.maximum(np.abs(span_start), np.abs(span_end)),
     )
+    coord_scale = max(1.0, float(np.max(world_mag)))
+    scale_y = max(1.0, float(np.dot(world_mag, np.abs(e_y))))
+    scale_z = max(1.0, float(np.dot(world_mag, np.abs(e_z))))
+    scale_yz = max(scale_y, scale_z)
     eps_f64 = sys.float_info.epsilon
-    eps_h = 16.0 * eps_f64 * coord_scale
-    eps_a = 32.0 * eps_f64 * coord_scale * max(1.0, raw_min_h + raw_min_w)
-    eps_z = 64.0 * eps_f64 * coord_scale * max(1.0, raw_min_h * (raw_min_h + raw_min_w))
+    eps_h = 2.5 * eps_f64 * scale_y
+    eps_a = 4.0 * eps_f64 * (scale_y * max(1.0, raw_min_w) + scale_z * max(1.0, raw_min_h))
+    eps_z = 6.0 * eps_f64 * scale_yz * max(1.0, raw_min_h * (raw_min_h + raw_min_w))
 
     def _snap_slice_metrics(sl: Dict[str, Any]) -> Tuple[float, float, float, float, float]:
         a_v = float(sl["area_mm2"])
@@ -2932,8 +2936,9 @@ def evaluate_bridge_connector_and_pontic_qc(
         if not math.isfinite(pontic_min_clearance):
             raise BridgeError("Non-finite pontic clearance")
         pontic_max_comp = max(0.0, -pontic_min_clearance)
-        g_scale = max(coord_scale, float(np.max(np.abs(gv))))
-        eps_comp = 16.0 * eps_f64 * g_scale
+        g_world_mag = np.maximum(world_mag, np.max(np.abs(gv), axis=0))
+        g_scale_y = max(1.0, float(np.dot(g_world_mag, np.abs(e_y))))
+        eps_comp = 2.5 * eps_f64 * g_scale_y
         if 0.0 < pontic_max_comp - max_comp_limit <= eps_comp:
             pontic_max_comp = float(max_comp_limit)
             pontic_min_clearance = -float(max_comp_limit)

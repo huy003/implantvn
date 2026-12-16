@@ -1279,7 +1279,7 @@ _TB_PHI_PHONE_DOMESTIC_RES = (
 _TB_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _TB_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _TB_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"(?:^|[^\w]|_)(?:"
     r"patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
@@ -1293,17 +1293,17 @@ _TB_PHI_PATIENT_MARKER_RE = re.compile(
 _TB_PHI_USER_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
-    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<![\w\u0300-\u036f])~[/\\][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:(?=$|[\s\"'])"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
 _TB_PHI_PATH_TOKEN_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    r"(?:[/\\]|(?<![\w\u0300-\u036f])[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _TB_FORBIDDEN_LITERAL_RE = re.compile(
@@ -1333,7 +1333,8 @@ _TB_PHI_COMPACT_RE = re.compile(
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
-    r"requestedprocedureid|admissionid|"
+    r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+    r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
     r"sodienthoai|dienthoai|diachi|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
@@ -1350,6 +1351,7 @@ _TB_DICOM_TAG_RE = re.compile(
 )
 _TB_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
     r"density[0-9]+|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
@@ -3074,27 +3076,25 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     elif not occlusal_disk_covered and min_occlusal_cap > 0.0:
         min_occlusal_cap = 0.0
 
-    # P2-08: Consistent scale-aware input-coordinate ULP roundoff policy (strictly bounded by
-    # float64 representation noise at coord_scale — never relaxing clinical thresholds!).
-    coord_scale = max(
-        1.0,
-        float(np.max(np.abs(cv))),
-        float(np.max(np.abs(platform))),
-        ch_rad,
-        ch_h,
-    )
-    eps_lin = 16.0 * sys.float_info.epsilon * coord_scale
-    if 0.0 < ch_rad - min_radial_dist <= eps_lin:
+    # P2-08 / P2-30: Directional axis-projected float64 ULP roundoff policy so translating along
+    # an unrelated/orthogonal coordinate (e.g. y=+1000 for z-axis cap) cannot relax sub-limit thresholds.
+    world_mag = np.maximum(np.max(np.abs(cv), axis=0), np.abs(platform))
+    radial_proj = np.sqrt(np.maximum(0.0, 1.0 - axis * axis))
+    scale_radial = max(1.0, float(np.dot(world_mag, radial_proj)), ch_rad)
+    scale_axial = max(1.0, float(np.dot(world_mag, np.abs(axis))), ch_h)
+    eps_rad = 2.5 * sys.float_info.epsilon * scale_radial
+    eps_ax = 2.5 * sys.float_info.epsilon * scale_axial
+    if 0.0 < ch_rad - min_radial_dist <= eps_rad:
         min_radial_dist = float(ch_rad)
     target_rad_dist = float(Fraction(ch_rad) + Fraction(req_rad_wall))
-    if 0.0 < target_rad_dist - min_radial_dist <= eps_lin:
+    if 0.0 < target_rad_dist - min_radial_dist <= eps_rad:
         min_radial_dist = target_rad_dist
     min_radial_wall = float(Fraction(min_radial_dist) - Fraction(ch_rad))
 
     if occlusal_disk_covered:
-        if 0.0 < -min_occlusal_cap <= eps_lin:
+        if 0.0 < -min_occlusal_cap <= eps_ax:
             min_occlusal_cap = 0.0
-        if 0.0 < req_occ_cap - min_occlusal_cap <= eps_lin:
+        if 0.0 < req_occ_cap - min_occlusal_cap <= eps_ax:
             min_occlusal_cap = float(req_occ_cap)
 
     # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.

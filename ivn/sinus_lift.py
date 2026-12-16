@@ -1919,12 +1919,14 @@ def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
     if np.any(h < 0.0):
         raise SinusLiftError("Lift heights must be nonnegative")
     if lift_result is not None:
-        if (
-            float(h.max()) <= _TENTING_ABS_FLOOR_MM
-            and lift_result.elevation_height_mm > _TENTING_ABS_FLOOR_MM
-            and lift_result.planned_volume_mm3 > lift_result.discretization_uncertainty_mm3 + 1e-12
-        ):
-            raise SinusLiftError("All-zero lift height grid conflicts with positive planned elevation volume")
+        peak_grid = float(h.max())
+        f_peak = Fraction(peak_grid)
+        f_elev = Fraction(lift_result.elevation_height_mm)
+        f_tol_h = max(Fraction(1, 1_000_000), Fraction(5, 100) * f_elev)
+        if abs(f_peak - f_elev) > f_tol_h:
+            raise SinusLiftError(
+                "Lift height grid max elevation materially contradicts declared elevation_height_mm"
+            )
     return h
 
 
@@ -2018,6 +2020,15 @@ def evaluate_sinus_membrane_tenting_qc(
             volume_cc = volume / 1000.0
             if not all(math.isfinite(x) for x in (peak, slope, area, diameter, aspect, volume, volume_cc)):
                 raise SinusLiftError("Tenting metrics overflowed float64")
+            if isinstance(lift_heights_mm, SinusLiftResult):
+                f_vol = Fraction(volume)
+                f_pvol = Fraction(lift_heights_mm.planned_volume_mm3)
+                f_unc = Fraction(lift_heights_mm.discretization_uncertainty_mm3)
+                f_tol_v = f_unc + max(Fraction(1, 1_000_000), Fraction(1, 1_000_000_000) * f_pvol)
+                if abs(f_vol - f_pvol) > f_tol_v:
+                    raise SinusLiftError(
+                        "Lift height grid integrated volume materially contradicts declared planned_volume_mm3"
+                    )
     except SinusLiftError:
         raise
     except (ArithmeticError, TypeError, ValueError, AttributeError, IndexError):

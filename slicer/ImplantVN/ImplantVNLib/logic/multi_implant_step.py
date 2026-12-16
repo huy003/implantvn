@@ -517,7 +517,7 @@ _SUM_PHI_PHONE_DOMESTIC_RES = (
 _SUM_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _SUM_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _SUM_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"(?:^|[^\w]|_)(?:"
     r"patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
@@ -531,17 +531,17 @@ _SUM_PHI_PATIENT_MARKER_RE = re.compile(
 _SUM_PHI_USER_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
-    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<![\w\u0300-\u036f])~[/\\][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![\w\u0300-\u036f])[A-Za-z]:(?=$|[\s\"'])"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
 _SUM_PHI_PATH_TOKEN_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    r"(?:[/\\]|(?<![\w\u0300-\u036f])[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _SUM_FORBIDDEN_LITERAL_RE = re.compile(
@@ -571,7 +571,8 @@ _SUM_PHI_COMPACT_RE = re.compile(
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
-    r"requestedprocedureid|admissionid|"
+    r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+    r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
     r"sodienthoai|dienthoai|diachi|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
@@ -588,6 +589,7 @@ _SUM_DICOM_TAG_RE = re.compile(
 )
 _SUM_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
     r"density[0-9]+|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
