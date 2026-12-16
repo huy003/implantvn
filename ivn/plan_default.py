@@ -186,7 +186,9 @@ def planned_size_for_fdi(presets: PlanningPresets, fdi: int) -> Optional[Tuple[f
     rec = presets.demo.get(f"planned_size.fdi{int(fdi)}")
     if not isinstance(rec, dict):
         return None
-    return float(rec["diameter_mm"]), float(rec["length_mm"])
+    if "diameter_mm" not in rec or "length_mm" not in rec:
+        raise PlanningPresetError(f"preset planned_size.fdi{int(fdi)} thiếu diameter_mm/length_mm")
+    return _validate_planned_size_pair((rec["diameter_mm"], rec["length_mm"]))
 
 
 def pathway_for_fdi(fdi: int) -> str:
@@ -254,7 +256,12 @@ def _validate_planned_size_pair(planned_size: Any) -> Tuple[float, float]:
             raise PlanningPresetError(
                 f"planned_size.{label} phải là số thực hữu hạn > 0 (không nhận bool/chuỗi), nhận {raw!r}"
             )
-        fval = float(raw)
+        try:
+            fval = float(raw)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise PlanningPresetError(
+                f"planned_size.{label} vượt phạm vi số thực hữu hạn, nhận {raw!r}"
+            ) from exc
         if not math.isfinite(fval) or fval <= 0.0:
             raise PlanningPresetError(
                 f"planned_size.{label} phải là số thực hữu hạn > 0, nhận {raw!r}"
