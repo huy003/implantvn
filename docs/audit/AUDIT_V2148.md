@@ -1,0 +1,17 @@
+VERDICT: PASS
+Audited Commit SHA: `62cbb18` | Main Base SHA: `5ddaa39` (live repo main `33b8dde`; merge-base `8d2f6fb`; `git merge-tree --write-tree main HEAD` clean `262286d9f0`, `0` conflicts)
+Auditor: Independent Opposite-Model Adversarial Audit (`Carbon High`) — `AUDIT-V2148` on `V2-148` (`Neon Extra`)
+Counts: **0 P0 · 0 P1 · 1 P2 · 1 P3** (100% read-only audit; 0 edits to `ivn/`, `slicer/`, `tests/`, `scripts/`, `outputs/`; all Python wrapped via `resource_guard.py`)
+
+## 1. Scope, Static Gates, Pytest & Real Bundles (Dual-Runtime: `.venv 3.14.6` & Headless `PythonSlicer 3.9.10`)
+- **Scope, Imports & 4 Static Gates PASS:** Exact 4 new files (`ivn/overdenture_locator_qc.py`, `slicer/ImplantVN/ImplantVNLib/logic/overdenture_locator_step.py`, `tests/test_v2_148_overdenture_locator_retention_qc.py`, `outputs/agent_mailbox/to_claude/V2-148_DONE.md`); `0` `tests/contracts/` edits; `0` legacy ortho branding; in-worktree `ivn.__file__` & `ImplantVNLib.__file__` asserted on both runtimes; `AST_39_OK 3`; `check_portability.py` `0`; `check_windows_readiness.py` `276 files, 0`; `check_wp_gate.py --wp V2-148 --base main` `OK`.
+- **Pytest & Real Cases PASS:** `pytest -q -n 1 --tb=short -rs` → **`50 passed, 0 failed, 0 skipped`** (`10.41s`). Headless `PythonSlicer 3.9.10` `real_lower` (`[450,550,550]`) & `real_upper` (`[262,394,394]`) via `get_real_bundle` PASS (`span=22.00 mm`, `hinge=0.00°`, `ReviewGraph` 100% immutable).
+
+## 2. Adversarial Geometry, Biomechanics & Security Verification (All Pass on Both Runtimes)
+- **Minimax `S^2` Insertion Path:** Symmetric 2/3(coplanar & equilateral)/4(square)/5(pentagon) ties (`err <= 3.55e-15°`); `89.99°` & `89.9995°` equilat/clustered-obtuse/clustered-acute caps (`err <= 1.42e-14°`, `diag=PASS`); antipodal `180°` & great-circle `90°` fail closed; `100` random 2–7 implant configs vs 4000-pt Fibonacci sphere (`worst_subopt=0.00e+00°`, `worst_se3=1.42e-14°` / `2.84e-14°`); `24x` permutations bit-identical; `N=24` (`0.10s/0.23s`) & `N=48` (`1.03s/2.75s`).
+- **Biomechanics & 7-Way Exact ULP Boundary:** Degenerate bilateral centroids fail `HINGE_LINE_ASYMMETRY_EXCEEDED`; `midline`+`left`+`right` & negative overhead (`-1.5 mm`)/flange (`-0.5 mm`) exact; simultaneous 7-way exact boundary across `16x SE(3) 1000 mm` → `PASS=16/16`, `FAIL(1e-6)=16/16`.
+- **Security & Governance:** `0` hardcoded defaults; `0` duplicated regexes (module-load-bound `ivn.phi_f06_guard`); `1e200`/`1e-320` directions pass; `NaN`/`Inf`/`bool`/`np.bool_`/`deque`/`UserList`, NFC/NFD/NFKC dup `site_id`/`case_id`, forged `PASS`/`dataclasses.replace`/`EvilStr` keys/class `@property` on all 5 dataclasses, and `validate`/`phi_f06_guard`/`json.dumps` monkeypatches all blocked; clean Vietnamese (`"Hàm dưới: răng 46"`) & `ReviewGraph` immutability verified.
+
+## 3. Non-Blocking Findings (`1 P2 · 1 P3` — Safe to Merge; Optional Follow-Up)
+- **`P2-1` (`slicer/ImplantVN/ImplantVNLib/logic/overdenture_locator_step.py:1109`):** `_VALIDATE_CLEAN_PAYLOAD(payload, ...)` omits `max_nodes` (default `10_000`), so valid large batches within `_MAX_CASES=64` (repro: `64` cases × `12` attachments on both runtimes) fail with `OverdentureLocatorStepError: payload: MAX_NODES_EXCEEDED`. *Fix:* pass `max_nodes=max(10_000, 128 * len(case_rows) + 16 * total_attachments)`.
+- **`P3-1` (`overdenture_locator_step.py:624-636`):** `_inspect_review_graph_readonly` uses `object.__getattribute__(review_graph, "a")` without checking class descriptors on `ReviewGraph.__mro__` (harmless since `review_graph` is never read/mutated).
