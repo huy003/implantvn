@@ -1,0 +1,1130 @@
+"""V2-111 (BSP-M5-03 / BSP-M5-04): Immediate Extraction Socket Engagement, Jumping Gap & Labial Plate QC.
+
+RESEARCH ONLY — KHÔNG DÙNG ĐIỀU TRỊ.
+Đánh giá hình học đặt implant tức thì sau nhổ răng (immediate placement) trên mặt nạ xương và
+hốc nhổ răng trong hệ tọa độ ``CBCT_LPS`` (mm), hoàn toàn bất biến ``SE(3) 1000 mm`` và tuân thủ
+tuyệt đối F06 (chỉ dựa trên mặt nạ hình học đã chứng nhận, tuyệt đối KHÔNG dùng HU/mật độ xương
+định lượng trên CBCT chưa hiệu chuẩn, 0 ngưỡng lâm sàng mặc định).
+
+Thuật toán hình học liên tục (không có điểm mù giữa voxel):
+- Xương bản địa ``native_bone = bone_mask & (~socket_void_mask)``.
+- Truy vết tia biên ô voxel chính xác (Amanatides–Woo 3D DDA trên ô ``[i-0.5, i+0.5)``):
+  * Dọc trục implant tại ``n_angles`` phương vị: tổng hợp chính xác độ dài tiếp xúc xương bản địa
+    vùng chóp (``apical_engagement_mm``, 0 lỗi lượng tử hóa theo trục) và tỉ lệ diện tích tiếp xúc
+    mặt khẩu cái/lưỡi (``palatal_engagement_fraction`` trong cung ``±45°`` quanh ``-buccal_dir``).
+  * Tia hướng tâm mặt ngoài/môi (cung ``±30°`` quanh ``+buccal_dir``) tại các lát trục dày đặc:
+    đo chính xác khoảng hở nhảy mặt ngoài (``buccal_jumping_gap_mm``) xuyên hốc nhổ tới vách xương
+    ngoài và bề dày tối thiểu bản xương ngoài (``min_buccal_plate_mm``).
+  * Kiểm tra xuyên vỏ chóp (``apex_fenestration_detected``) trên đĩa chóp implant.
+- Fail-closed F06/chứng nhận: khi ``bone_geometry_certified=False``, luôn trả ``status="UNKNOWN"``,
+  ``failure_reasons=("BONE_GEOMETRY_UNCERTIFIED",)`` — không bao giờ tạo ``PASS`` trên mặt nạ chưa duyệt.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable as _Iterable, Mapping as _Mapping
+from dataclasses import dataclass
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
+
+import numpy as np
+
+from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
+__all__ = [
+    "SocketEngagementError",
+    "SOCKET_ENGAGEMENT_FAILURE_REASONS",
+    "SocketImplantSpec",
+    "SocketEngagementThresholds",
+    "ImmediateSocketEngagementQC",
+    "evaluate_immediate_socket_engagement_qc",
+]
+
+
+class SocketEngagementError(ValueError):
+    """Lỗi fail-closed cho đầu vào, tham số hoặc tính nhất quán của QC implant tức thì."""
+
+
+SOCKET_ENGAGEMENT_FAILURE_REASONS: Tuple[str, ...] = (
+    "BONE_GEOMETRY_UNCERTIFIED",
+    "APICAL_ENGAGEMENT_INSUFFICIENT",
+    "BUCCAL_PLATE_THIN_OR_DEHISCENCE",
+    "PALATAL_ENGAGEMENT_INSUFFICIENT",
+    "APEX_FENESTRATION_DETECTED",
+    "JUMPING_GAP_REQUIRES_GRAFT",
+)
+_FAILURE_REASON_SET = frozenset(SOCKET_ENGAGEMENT_FAILURE_REASONS)
+_VALID_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
+
+_MAX_FINITE_MAGNITUDE = 1e30
+_MAX_CONTAINER_NODES = 1024
+_MAX_CONTAINER_DEPTH = 8
+_MAX_MASK_VOXELS = 64_000_000
+_MAX_SITE_ID_LEN = 64
+_MAX_ANGLES = 1024
+_MAX_DEPTHS = 1024
+
+_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
+    dict.fromkeys(
+        t
+        for t in (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.intc,
+            np.int_,
+            np.longlong,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uintc,
+            np.float16,
+            np.float32,
+            np.float64,
+        )
+        if np.dtype(t) != np.dtype(np.uint64)
+    )
+)
+_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + _ALLOWED_NUMPY_REAL_TYPES
+
+# Toàn bộ 47 thẻ định danh DICOM PS3.15 Basic Profile (đồng bộ từ ivn/case_store.py)
+_DICOM_PS315_TAGS: Tuple[str, ...] = (
+    "patientname",
+    "patientid",
+    "otherpatientids",
+    "otherpatientidssequence",
+    "otherpatientnames",
+    "issuerofpatientid",
+    "patientbirthdate",
+    "patientbirthtime",
+    "patientbirthname",
+    "patientmotherbirthname",
+    "patientsex",
+    "patientage",
+    "patientaddress",
+    "patienttelephonenumbers",
+    "patientcomments",
+    "ethnicgroup",
+    "occupation",
+    "patientreligiouspreference",
+    "militaryrank",
+    "branchofservice",
+    "medicalrecordlocator",
+    "currentpatientlocation",
+    "patientinstitutionresidence",
+    "institutionname",
+    "institutionaddress",
+    "institutionaldepartmentname",
+    "referringphysicianname",
+    "referringphysicianaddress",
+    "referringphysiciantelephonenumbers",
+    "physiciansofrecord",
+    "performingphysicianname",
+    "nameofphysiciansreadingstudy",
+    "operatorsname",
+    "requestingphysician",
+    "reviewername",
+    "stationname",
+    "deviceserialnumber",
+    "accessionnumber",
+    "studyid",
+    "studydate",
+    "seriesdate",
+    "acquisitiondate",
+    "contentdate",
+    "studytime",
+    "seriestime",
+    "acquisitiontime",
+    "contenttime",
+)
+
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
+        "\u0406": "I", "\u0419": "I", "\u041a": "K", "\u041c": "M", "\u041e": "O",
+        "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+        "\u0408": "J", "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k", "\u043c": "m",
+        "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0442": "t", "\u0443": "y",
+        "\u0445": "x", "\u0458": "j", "\u0391": "A", "\u0392": "B", "\u0395": "E",
+        "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y",
+        "\u03a7": "X", "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
+        "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u", "\u03c7": "x",
+        "\u0110": "D", "\u0111": "d",
+    }
+)
+
+_DICOM_TAG_RE = re.compile("|".join(_DICOM_PS315_TAGS), re.IGNORECASE)
+_PATH_OR_META_RE = re.compile(
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`;|]"
+)
+_DIGIT_STRIP_RE = re.compile(r"[\s_.\-()/+,:'\";|]+")
+_NINE_DIGITS_RE = re.compile(r"\d{9,}")
+_CAMEL_SPLIT_RE = re.compile(
+    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
+)
+_FORBIDDEN_LITERALS = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"}
+)
+_PHI_SUBSTR_RE = re.compile(
+    r"patient(?:name|id|birth|address|phone|sex|age|comments)?"
+    r"|dateofbirth|birthdate|benhnhan|ngaysinh|hovaten|sodienthoai|diachi"
+    r"|hounsfield|misch|lekholm|zarb|matdoxuong|grayvalue|greyvalue|bonedensity|density"
+    r"|cccd|cmnd|mrn|ssn",
+    re.IGNORECASE,
+)
+_PHI_WORD_RE = re.compile(
+    r"(?:^|[\W_])(?:"
+    r"patient|dob|mrn|ssn|cccd|cmnd|sdt|bn"
+    r"|first[\s_.\-]*name|last[\s_.\-]*name|full[\s_.\-]*name"
+    r"|birth[\s_.\-]*date|date[\s_.\-]*of[\s_.\-]*birth"
+    r"|benh[\s_.\-]*nhan|ngay[\s_.\-]*sinh|ho[\s_.\-]*va[\s_.\-]*ten|ho[\s_.\-]+ten"
+    r"|so[\s_.\-]*dien[\s_.\-]*thoai|dia[\s_.\-]*chi"
+    r"|email|e[\s_.\-]*mail|phone|telephone|mobile"
+    r")(?:$|[\W_])",
+    re.IGNORECASE,
+)
+_PHI_DELIM_RE = re.compile(
+    r"(?:patient(?:name|id)?|dob|mrn|ssn|cccd|cmnd|sdt|bn|birth|name|email|phone|tel|benhnhan|ngaysinh|hoten)[\"']?\s*[:=]",
+    re.IGNORECASE,
+)
+_PHI_UPPER_CODE_RE = re.compile(r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s]|$)")
+_F06_UNIT_RE = re.compile(
+    r"(?i:(?:^|[\W_])(?:h[\s_.\-/:]*u\.?|g[\s_.\-/:]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5])(?:$|[\W_]))"
+    r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?i:[0-9]+[\s_.\-]*(?:hu|gv)(?:$|[\W_]))"
+    r"|(?:^|[\W_])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?i:(?:^|[\W_])d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+    r"|(?<=[a-z])D[\s_.\-/:]*[1-5](?:$|[\W_])"
+    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density)d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+)
+
+_SPEC_FIELDS = frozenset(
+    {
+        "site_id",
+        "platform_lps",
+        "axis_lps",
+        "buccal_dir_lps",
+        "implant_diameter_mm",
+        "implant_length_mm",
+        "collar_diameter_mm",
+        "collar_height_mm",
+    }
+)
+_THRESHOLD_FIELDS = frozenset(
+    {
+        "min_apical_engagement_mm",
+        "min_circumferential_contact_deg",
+        "max_ungrafted_jumping_gap_mm",
+        "min_buccal_plate_mm",
+        "min_palatal_engagement_fraction",
+    }
+)
+_QC_FIELDS = frozenset(
+    {
+        "site_id",
+        "implant_diameter_mm",
+        "implant_length_mm",
+        "probe_max_mm",
+        "n_angles",
+        "n_depths",
+        "apical_engagement_mm",
+        "buccal_jumping_gap_mm",
+        "min_buccal_plate_mm",
+        "palatal_engagement_fraction",
+        "graft_recommended_for_jumping_gap",
+        "apex_fenestration_detected",
+        "bone_geometry_certified",
+        "thresholds",
+        "status",
+        "passed",
+        "failure_reasons",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    }
+)
+
+
+def _strip_diacritics_for_scan(text: str) -> str:
+    """Ánh xạ homoglyph + khử dấu tiếng Việt chỉ dùng nội bộ để quét PHI/F06 (không làm biến dạng nhãn gốc)."""
+    mapped = text.translate(_CONFUSABLE_MAP)
+    nfkd = unicodedata.normalize("NFKD", mapped)
+    return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+
+
+def validate_clean_label(value: Any, name: str = "site_id", *, allow_empty: bool = False) -> str:
+    """Bộ lọc zero-echo PHI / DICOM PS3.15 (47 thẻ) / F06, bảo toàn nhãn tiếng Việt & kỹ thuật sạch."""
+    if type(value) is not str:
+        raise SocketEngagementError(f"{name}: phải là chuỗi str thuần")
+    if not value or value != value.strip() or len(value) > _MAX_SITE_ID_LEN:
+        if not (allow_empty and value == ""):
+            raise SocketEngagementError(f"{name}: chuỗi rỗng, dư khoảng trắng biên hoặc vượt {_MAX_SITE_ID_LEN} ký tự")
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if ord(ch) < 32 or ord(ch) == 127 or cat in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            raise SocketEngagementError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn không hợp lệ")
+
+    folded = _strip_diacritics_for_scan(value)
+    if folded.lower() in _FORBIDDEN_LITERALS:
+        raise SocketEngagementError(f"{name}: không được là literal đặc biệt bị cấm")
+
+    digits_compact = _DIGIT_STRIP_RE.sub("", folded)
+    if _NINE_DIGITS_RE.search(digits_compact) is not None:
+        raise SocketEngagementError(f"{name}: từ chối chuỗi chứa >= 9 chữ số nghi ngờ PII/PHI")
+
+    # Kiểm tra trước F06/PHI trên cả bản gốc, bản khử dấu, tách CamelCase và bản bỏ dấu phân tách
+    camel = _CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped_sep = re.sub(r"[\s_.\-/:=+,;]+", "", folded)
+
+    if (
+        _DICOM_TAG_RE.search(folded) is not None
+        or _DICOM_TAG_RE.search(stripped_sep) is not None
+        or _PHI_SUBSTR_RE.search(folded) is not None
+        or _PHI_SUBSTR_RE.search(stripped_sep) is not None
+        or _PHI_WORD_RE.search(folded) is not None
+        or _PHI_WORD_RE.search(camel) is not None
+        or _PHI_DELIM_RE.search(folded) is not None
+        or _PHI_UPPER_CODE_RE.search(folded) is not None
+    ):
+        raise SocketEngagementError(f"{name}: từ chối dấu hiệu định danh bệnh nhân hoặc thẻ DICOM PS3.15 (PHI)")
+
+    if (
+        _F06_UNIT_RE.search(folded) is not None
+        or _F06_UNIT_RE.search(camel) is not None
+    ):
+        raise SocketEngagementError(f"{name}: từ chối từ khóa mật độ xương định lượng bị cấm (F06)")
+
+    if _PATH_OR_META_RE.search(value) is not None or _PATH_OR_META_RE.search(folded) is not None:
+        raise SocketEngagementError(f"{name}: từ chối ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
+
+    try:
+        reject_quantitative_density(value, _path=name)
+        reject_quantitative_density(folded, _path=name)
+    except BoneQualityError:
+        raise SocketEngagementError(f"{name}: từ chối chỉ số mật độ xương định lượng bị cấm (F06)") from None
+
+    return value
+
+
+def _coerce_real_scalar(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+    max_val: Optional[float] = None,
+) -> float:
+    if type(val) not in _ALLOWED_REAL_TYPES:
+        raise SocketEngagementError(f"{name}: yêu cầu số thực hợp lệ (từ chối bool/uint64/lớp con)")
+    try:
+        out = float(val)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise SocketEngagementError(f"{name}: tràn số hoặc không chuyển được sang float hữu hạn") from exc
+    if not math.isfinite(out) or abs(out) > _MAX_FINITE_MAGNITUDE:
+        raise SocketEngagementError(f"{name}: giá trị phải hữu hạn trong phạm vi an toàn")
+    if not allow_negative and out < 0.0:
+        raise SocketEngagementError(f"{name}: giá trị phải >= 0")
+    if not allow_zero and out <= 0.0:
+        raise SocketEngagementError(f"{name}: giá trị phải > 0")
+    if max_val is not None and out > max_val:
+        raise SocketEngagementError(f"{name}: giá trị vượt quá giới hạn tối đa")
+    return out
+
+
+def _coerce_strict_int(val: Any, name: str, *, min_val: int, max_val: int) -> int:
+    if type(val) is not int:
+        if type(val) in _ALLOWED_NUMPY_REAL_TYPES and np.dtype(type(val)).kind in "iu":
+            iv = int(val)
+        else:
+            raise SocketEngagementError(f"{name}: yêu cầu số nguyên thuần hợp lệ")
+    else:
+        iv = val
+    if iv < min_val or iv > max_val:
+        raise SocketEngagementError(f"{name}: giá trị phải thuộc [{min_val}, {max_val}]")
+    return iv
+
+
+def _materialize_real_nested(obj: Any, name: str, *, depth: int, counter: List[int]) -> Any:
+    counter[0] += 1
+    if counter[0] > _MAX_CONTAINER_NODES:
+        raise SocketEngagementError(f"{name}: số nút vùng chứa vượt giới hạn xử lý an toàn")
+    if depth > _MAX_CONTAINER_DEPTH:
+        raise SocketEngagementError(f"{name}: độ sâu lồng nhau vượt giới hạn")
+    if obj is None or isinstance(obj, (str, bytes, bytearray, _Mapping, set, frozenset)):
+        raise SocketEngagementError(f"{name}: kiểu vùng chứa không hợp lệ")
+    if type(obj) in _ALLOWED_REAL_TYPES:
+        return _coerce_real_scalar(obj, name)
+    if isinstance(obj, np.ndarray):
+        if type(obj) is not np.ndarray:
+            raise SocketEngagementError(f"{name}: không chấp nhận lớp con của ndarray")
+        if obj.dtype == np.dtype(bool) or obj.dtype == np.dtype(np.uint64) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
+            raise SocketEngagementError(f"{name}: dtype mảng không hợp lệ")
+        counter[0] += int(obj.size)
+        if counter[0] > _MAX_CONTAINER_NODES:
+            raise SocketEngagementError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
+        arr = obj.astype(np.float64, copy=True)
+        if not np.all(np.isfinite(arr)) or (arr.size > 0 and float(np.max(np.abs(arr))) > _MAX_FINITE_MAGNITUDE):
+            raise SocketEngagementError(f"{name}: chứa NaN/Inf hoặc biên độ vượt ngưỡng an toàn")
+        return arr.tolist()
+    if isinstance(obj, _Iterable):
+        out_list: List[Any] = []
+        for item in obj:
+            out_list.append(_materialize_real_nested(item, name, depth=depth + 1, counter=counter))
+        return out_list
+    raise SocketEngagementError(f"{name}: phần tử không phải số thực hợp lệ")
+
+
+def _coerce_vec3(vec: Any, name: str) -> np.ndarray:
+    if type(vec) is np.ndarray:
+        if vec.dtype == np.dtype(bool) or vec.dtype == np.dtype(np.uint64) or np.iscomplexobj(vec) or vec.dtype.kind not in "fiu":
+            raise SocketEngagementError(f"{name}: dtype vector 3D không hợp lệ")
+        arr = vec.astype(np.float64, copy=True)
+    else:
+        raw = _materialize_real_nested(vec, name, depth=0, counter=[0])
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SocketEngagementError(f"{name}: không chuyển được sang vector 3D") from exc
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _MAX_FINITE_MAGNITUDE:
+        raise SocketEngagementError(f"{name}: cần vector 3D hữu hạn shape (3,)")
+    return arr
+
+
+def _coerce_dir3x3(mat: Any, name: str = "grid_direction_3x3") -> np.ndarray:
+    if type(mat) is np.ndarray:
+        if mat.dtype == np.dtype(bool) or mat.dtype == np.dtype(np.uint64) or np.iscomplexobj(mat) or mat.dtype.kind not in "fiu":
+            raise SocketEngagementError(f"{name}: dtype ma trận hướng không hợp lệ")
+        arr = mat.astype(np.float64, copy=True)
+    else:
+        raw = _materialize_real_nested(mat, name, depth=0, counter=[0])
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SocketEngagementError(f"{name}: không chuyển được sang ma trận 3x3") from exc
+    if arr.shape != (3, 3) or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _MAX_FINITE_MAGNITUDE:
+        raise SocketEngagementError(f"{name}: cần ma trận 3x3 hữu hạn")
+    err_orth = float(np.max(np.abs(arr.T @ arr - np.eye(3, dtype=np.float64))))
+    if not math.isfinite(err_orth) or err_orth > 1e-4:
+        raise SocketEngagementError(f"{name}: ma trận hướng lưới không trực chuẩn (R^T R != I)")
+    det = float(np.linalg.det(arr))
+    if not math.isfinite(det) or det <= 0.999:
+        raise SocketEngagementError(f"{name}: ma trận hướng lưới phải thuận tay phải (det > 0.999)")
+    return arr
+
+
+def _coerce_mask_zyx(mask: Any, name: str) -> np.ndarray:
+    if type(mask) is not np.ndarray:
+        raise SocketEngagementError(f"{name}: mặt nạ 3D phải là numpy.ndarray thuần (không chấp nhận lớp con/list)")
+    if mask.ndim != 3:
+        raise SocketEngagementError(f"{name}: mặt nạ phải có 3 chiều (nz, ny, nx)")
+    if any(dim < 2 for dim in mask.shape):
+        raise SocketEngagementError(f"{name}: mỗi chiều mặt nạ phải >= 2 voxel")
+    if int(mask.size) > _MAX_MASK_VOXELS:
+        raise SocketEngagementError(f"{name}: số voxel vượt giới hạn xử lý an toàn")
+    if mask.dtype == np.dtype(bool):
+        return np.ascontiguousarray(mask, dtype=bool)
+    if mask.dtype == np.dtype(np.uint64) or np.iscomplexobj(mask) or mask.dtype.kind not in "iu":
+        raise SocketEngagementError(f"{name}: mặt nạ chỉ chấp nhận bool hoặc mảng nguyên nhị phân (0/1), từ chối float/uint64/object")
+    if int(mask.min()) < 0 or int(mask.max()) > 1:
+        raise SocketEngagementError(f"{name}: mảng mặt nạ nguyên chỉ được chứa giá trị nhị phân 0/1")
+    return np.ascontiguousarray(mask != 0, dtype=bool)
+
+
+def _unit_vec3(v: np.ndarray, name: str) -> np.ndarray:
+    nrm = math.hypot(float(v[0]), float(v[1]), float(v[2]))
+    if not math.isfinite(nrm) or nrm <= 1e-12:
+        raise SocketEngagementError(f"{name}: vector hướng không được có độ dài ~0")
+    u = np.array([float(v[0]) / nrm, float(v[1]) / nrm, float(v[2]) / nrm], dtype=np.float64)
+    if not np.all(np.isfinite(u)):
+        raise SocketEngagementError(f"{name}: chuẩn hóa vector không hữu hạn")
+    return u
+
+
+def _snap_ulp(val: float) -> float:
+    """Khử nhiễu làm tròn ULP (~1e-13 mm) phát sinh khi tịnh tiến SE(3) 1000 mm gần mốc thập phân chính xác."""
+    rounded = round(val, 9)
+    return float(rounded) if abs(val - rounded) <= 1e-11 else float(val)
+
+
+def _safe_fsum(vals: List[float], name: str) -> float:
+    if not vals:
+        return 0.0
+    for v in vals:
+        if not math.isfinite(v):
+            raise SocketEngagementError(f"{name}: chứa giá trị không hữu hạn khi cộng tổng")
+    try:
+        tot = float(math.fsum(vals))
+    except (OverflowError, ValueError) as exc:
+        raise SocketEngagementError(f"{name}: tràn số khi cộng tổng") from exc
+    if not math.isfinite(tot):
+        raise SocketEngagementError(f"{name}: tổng không hữu hạn")
+    return tot
+
+
+def _check_dict_exact(obj: Any, expected_cls: type, expected_fields: frozenset, name: str) -> Dict[str, Any]:
+    if type(obj) is not expected_cls:
+        raise SocketEngagementError(f"{name}: yêu cầu đúng kiểu {expected_cls.__name__} (từ chối lớp con)")
+    inst_dict = object.__getattribute__(obj, "__dict__")
+    if type(inst_dict) is not dict:
+        raise SocketEngagementError(f"{name}: __dict__ phải là dict thuần")
+    if "validate" in inst_dict:
+        raise SocketEngagementError(f"{name}: phát hiện ghi đè thuộc tính validate")
+    if not all(type(k) is str for k in inst_dict.keys()):
+        raise SocketEngagementError(f"{name}: khóa __dict__ phải là str thuần (từ chối EvilStr)")
+    if set(inst_dict.keys()) != expected_fields:
+        raise SocketEngagementError(f"{name}: tập thuộc tính không khớp lược đồ chuẩn")
+    return inst_dict
+
+
+@dataclass(frozen=True)
+class SocketImplantSpec:
+    """Thông số hình học trụ implant đặt tức thì trong hệ tọa độ CBCT_LPS (mm)."""
+
+    site_id: str
+    platform_lps: Tuple[float, float, float]
+    axis_lps: Tuple[float, float, float]
+    buccal_dir_lps: Tuple[float, float, float]
+    implant_diameter_mm: float
+    implant_length_mm: float
+    collar_diameter_mm: Optional[float] = None
+    collar_height_mm: float = 0.0
+
+    def __post_init__(self) -> None:
+        SocketImplantSpec.validate(self)
+
+    def validate(self) -> None:
+        d = _check_dict_exact(self, SocketImplantSpec, _SPEC_FIELDS, "SocketImplantSpec")
+        validate_clean_label(d["site_id"], "site_id")
+        plat = _coerce_vec3(d["platform_lps"], "platform_lps")
+        ax = _unit_vec3(_coerce_vec3(d["axis_lps"], "axis_lps"), "axis_lps")
+        buc_raw = _unit_vec3(_coerce_vec3(d["buccal_dir_lps"], "buccal_dir_lps"), "buccal_dir_lps")
+        buc_orth = buc_raw - float(np.dot(buc_raw, ax)) * ax
+        buc_nrm = math.hypot(float(buc_orth[0]), float(buc_orth[1]), float(buc_orth[2]))
+        if not math.isfinite(buc_nrm) or buc_nrm <= 1e-6:
+            raise SocketEngagementError("buccal_dir_lps không được đồng tuyến với axis_lps")
+        if type(d["platform_lps"]) is not tuple or type(d["axis_lps"]) is not tuple or type(d["buccal_dir_lps"]) is not tuple:
+            raise SocketEngagementError("platform_lps, axis_lps, buccal_dir_lps phải là tuple 3 phần tử")
+        _ = plat
+        diam = _coerce_real_scalar(d["implant_diameter_mm"], "implant_diameter_mm", allow_zero=False, allow_negative=False)
+        length = _coerce_real_scalar(d["implant_length_mm"], "implant_length_mm", allow_zero=False, allow_negative=False)
+        if diam > 50.0 or length > 100.0:
+            raise SocketEngagementError("implant_diameter_mm hoặc implant_length_mm vượt giới hạn giải phẫu hợp lệ")
+        if d["collar_diameter_mm"] is not None:
+            cdiam = _coerce_real_scalar(d["collar_diameter_mm"], "collar_diameter_mm", allow_zero=False, allow_negative=False)
+            if cdiam > 50.0:
+                raise SocketEngagementError("collar_diameter_mm vượt giới hạn giải phẫu hợp lệ")
+        ch = _coerce_real_scalar(d["collar_height_mm"], "collar_height_mm", allow_zero=True, allow_negative=False)
+        if ch > length:
+            raise SocketEngagementError("collar_height_mm không được lớn hơn implant_length_mm")
+
+
+@dataclass(frozen=True)
+class SocketEngagementThresholds:
+    """Ngưỡng QC do bác sĩ/caller cấu hình rõ ràng (0 ngưỡng lâm sàng mặc định)."""
+
+    min_apical_engagement_mm: float
+    min_circumferential_contact_deg: float
+    max_ungrafted_jumping_gap_mm: float
+    min_buccal_plate_mm: float
+    min_palatal_engagement_fraction: float
+
+    def __post_init__(self) -> None:
+        SocketEngagementThresholds.validate(self)
+
+    def validate(self) -> None:
+        d = _check_dict_exact(self, SocketEngagementThresholds, _THRESHOLD_FIELDS, "SocketEngagementThresholds")
+        _coerce_real_scalar(d["min_apical_engagement_mm"], "min_apical_engagement_mm", allow_zero=True, allow_negative=False)
+        min_deg = _coerce_real_scalar(
+            d["min_circumferential_contact_deg"], "min_circumferential_contact_deg", allow_zero=False, allow_negative=False
+        )
+        if min_deg > 360.0:
+            raise SocketEngagementError("min_circumferential_contact_deg phải thuộc (0, 360]")
+        _coerce_real_scalar(d["max_ungrafted_jumping_gap_mm"], "max_ungrafted_jumping_gap_mm", allow_zero=True, allow_negative=False)
+        _coerce_real_scalar(d["min_buccal_plate_mm"], "min_buccal_plate_mm", allow_zero=True, allow_negative=False)
+        min_pal = _coerce_real_scalar(
+            d["min_palatal_engagement_fraction"], "min_palatal_engagement_fraction", allow_zero=True, allow_negative=False
+        )
+        if min_pal > 1.0:
+            raise SocketEngagementError("min_palatal_engagement_fraction phải thuộc [0, 1]")
+
+
+def _expected_status_and_reasons(
+    *,
+    bone_geometry_certified: bool,
+    apical_engagement_mm: float,
+    buccal_jumping_gap_mm: float,
+    min_buccal_plate_mm: float,
+    palatal_engagement_fraction: float,
+    apex_fenestration_detected: bool,
+    thresholds: SocketEngagementThresholds,
+) -> Tuple[str, bool, Tuple[str, ...]]:
+    if not bone_geometry_certified:
+        return "UNKNOWN", False, ("BONE_GEOMETRY_UNCERTIFIED",)
+    reasons: List[str] = []
+    if apical_engagement_mm < float(thresholds.min_apical_engagement_mm):
+        reasons.append("APICAL_ENGAGEMENT_INSUFFICIENT")
+    if min_buccal_plate_mm < float(thresholds.min_buccal_plate_mm):
+        reasons.append("BUCCAL_PLATE_THIN_OR_DEHISCENCE")
+    if palatal_engagement_fraction < float(thresholds.min_palatal_engagement_fraction):
+        reasons.append("PALATAL_ENGAGEMENT_INSUFFICIENT")
+    if apex_fenestration_detected:
+        reasons.append("APEX_FENESTRATION_DETECTED")
+    if buccal_jumping_gap_mm > float(thresholds.max_ungrafted_jumping_gap_mm):
+        reasons.append("JUMPING_GAP_REQUIRES_GRAFT")
+    if reasons:
+        return "FAIL", False, tuple(reasons)
+    return "PASS", True, ()
+
+
+@dataclass(frozen=True)
+class ImmediateSocketEngagementQC:
+    """Báo cáo QC tự kiểm chứng cho đặt implant tức thì trong hốc nhổ răng (BSP-M5-03/04)."""
+
+    site_id: str
+    implant_diameter_mm: float
+    implant_length_mm: float
+    probe_max_mm: float
+    n_angles: int
+    n_depths: int
+    apical_engagement_mm: float
+    buccal_jumping_gap_mm: float
+    min_buccal_plate_mm: float
+    palatal_engagement_fraction: float
+    graft_recommended_for_jumping_gap: bool
+    apex_fenestration_detected: bool
+    bone_geometry_certified: bool
+    thresholds: SocketEngagementThresholds
+    status: str
+    passed: bool
+    failure_reasons: Tuple[str, ...]
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        ImmediateSocketEngagementQC.validate(self)
+
+    def validate(self) -> None:
+        d = _check_dict_exact(self, ImmediateSocketEngagementQC, _QC_FIELDS, "ImmediateSocketEngagementQC")
+        validate_clean_label(d["site_id"], "site_id")
+
+        def _req_float(key: str) -> float:
+            val = d[key]
+            if type(val) is not float or not math.isfinite(val) or abs(val) > _MAX_FINITE_MAGNITUDE:
+                raise SocketEngagementError(f"{key}: phải là float thuần hữu hạn")
+            return val
+
+        def _req_bool(key: str) -> bool:
+            val = d[key]
+            if type(val) is not bool:
+                raise SocketEngagementError(f"{key}: phải là bool thuần")
+            return val
+
+        diam = _req_float("implant_diameter_mm")
+        length = _req_float("implant_length_mm")
+        probe_max = _req_float("probe_max_mm")
+        apical = _req_float("apical_engagement_mm")
+        gap = _req_float("buccal_jumping_gap_mm")
+        plate = _req_float("min_buccal_plate_mm")
+        palatal = _req_float("palatal_engagement_fraction")
+
+        if diam <= 0.0 or length <= 0.0 or probe_max <= 0.0:
+            raise SocketEngagementError("Kích thước implant và probe_max_mm phải > 0")
+        if type(d["n_angles"]) is not int or not (8 <= d["n_angles"] <= _MAX_ANGLES):
+            raise SocketEngagementError("n_angles không hợp lệ")
+        if type(d["n_depths"]) is not int or not (8 <= d["n_depths"] <= _MAX_DEPTHS):
+            raise SocketEngagementError("n_depths không hợp lệ")
+
+        if not (0.0 <= apical <= length + 1e-9):
+            raise SocketEngagementError("apical_engagement_mm phải thuộc [0, implant_length_mm]")
+        if not (0.0 <= gap <= probe_max + 1e-9):
+            raise SocketEngagementError("buccal_jumping_gap_mm phải thuộc [0, probe_max_mm]")
+        if not (0.0 <= plate <= probe_max + 1e-9):
+            raise SocketEngagementError("min_buccal_plate_mm phải thuộc [0, probe_max_mm]")
+        if gap + plate > probe_max + 1e-9:
+            raise SocketEngagementError("buccal_jumping_gap_mm + min_buccal_plate_mm vượt quá probe_max_mm")
+        if not (0.0 <= palatal <= 1.0 + 1e-9):
+            raise SocketEngagementError("palatal_engagement_fraction phải thuộc [0, 1]")
+
+        graft_rec = _req_bool("graft_recommended_for_jumping_gap")
+        apex_fen = _req_bool("apex_fenestration_detected")
+        certified = _req_bool("bone_geometry_certified")
+        passed = _req_bool("passed")
+        req_doc = _req_bool("requires_doctor_confirmation")
+
+        thr = d["thresholds"]
+        if type(thr) is not SocketEngagementThresholds:
+            raise SocketEngagementError("thresholds phải là SocketEngagementThresholds thuần")
+        SocketEngagementThresholds.validate(thr)
+
+        expected_graft = gap > float(thr.max_ungrafted_jumping_gap_mm)
+        if graft_rec is not expected_graft:
+            raise SocketEngagementError("graft_recommended_for_jumping_gap không khớp ngưỡng max_ungrafted_jumping_gap_mm")
+
+        st = d["status"]
+        if type(st) is not str or st not in _VALID_STATUSES:
+            raise SocketEngagementError("status phải thuộc {'PASS', 'FAIL', 'UNKNOWN'}")
+        reasons = d["failure_reasons"]
+        if type(reasons) is not tuple:
+            raise SocketEngagementError("failure_reasons phải là tuple")
+        for r in reasons:
+            if type(r) is not str or r not in _FAILURE_REASON_SET:
+                raise SocketEngagementError("failure_reasons chứa mã ngoài danh mục kỹ thuật cho phép")
+
+        exp_status, exp_passed, exp_reasons = _expected_status_and_reasons(
+            bone_geometry_certified=certified,
+            apical_engagement_mm=apical,
+            buccal_jumping_gap_mm=gap,
+            min_buccal_plate_mm=plate,
+            palatal_engagement_fraction=palatal,
+            apex_fenestration_detected=apex_fen,
+            thresholds=thr,
+        )
+        if st != exp_status or passed is not exp_passed or reasons != exp_reasons:
+            raise SocketEngagementError("status/passed/failure_reasons mâu thuẫn với số đo và chứng nhận xương")
+
+        if type(d["evidence_tier"]) is not str or d["evidence_tier"] != "ESTIMATED":
+            raise SocketEngagementError("evidence_tier phải là 'ESTIMATED'")
+        if type(d["review_mode"]) is not str or d["review_mode"] != "draft_ai":
+            raise SocketEngagementError("review_mode phải là 'draft_ai'")
+        if req_doc is not True:
+            raise SocketEngagementError("requires_doctor_confirmation phải là True")
+
+
+def _dda_ray_segments(
+    bone_zyx: np.ndarray,
+    void_zyx: np.ndarray,
+    origin_lps: np.ndarray,
+    spacing_xyz: np.ndarray,
+    dir_3x3_t: np.ndarray,
+    ray_origin_lps: np.ndarray,
+    ray_dir_lps: np.ndarray,
+    t_max_mm: float,
+) -> List[Tuple[float, float, bool, bool, bool]]:
+    """Amanatides–Woo 3D DDA chính xác dọc đoạn [0, t_max_mm] (không điểm mù giữa voxel, bất biến SE(3)).
+
+    Mỗi ô voxel (k, j, i) chiếm hình hộp chính xác [i-0.5, i+0.5) x [j-0.5, j+0.5) x [k-0.5, k+0.5).
+    Trả danh sách (t_start, t_end, is_bone, is_void, is_native) phủ kín [0, t_max_mm].
+    """
+    if t_max_mm <= 0.0:
+        return []
+    nz, ny, nx = bone_zyx.shape
+    sx, sy, sz = float(spacing_xyz[0]), float(spacing_xyz[1]), float(spacing_xyz[2])
+
+    # Quy đổi sang hệ chỉ số liên tục: (D^T (p - o)) / spacing — triệt tiêu hoàn toàn SE(3) 1000 mm
+    rel_o = ray_origin_lps - origin_lps
+    ox = float(dir_3x3_t[0, 0] * rel_o[0] + dir_3x3_t[0, 1] * rel_o[1] + dir_3x3_t[0, 2] * rel_o[2]) / sx
+    oy = float(dir_3x3_t[1, 0] * rel_o[0] + dir_3x3_t[1, 1] * rel_o[1] + dir_3x3_t[1, 2] * rel_o[2]) / sy
+    oz = float(dir_3x3_t[2, 0] * rel_o[0] + dir_3x3_t[2, 1] * rel_o[1] + dir_3x3_t[2, 2] * rel_o[2]) / sz
+
+    dx = float(dir_3x3_t[0, 0] * ray_dir_lps[0] + dir_3x3_t[0, 1] * ray_dir_lps[1] + dir_3x3_t[0, 2] * ray_dir_lps[2]) / sx
+    dy = float(dir_3x3_t[1, 0] * ray_dir_lps[0] + dir_3x3_t[1, 1] * ray_dir_lps[1] + dir_3x3_t[1, 2] * ray_dir_lps[2]) / sy
+    dz = float(dir_3x3_t[2, 0] * ray_dir_lps[0] + dir_3x3_t[2, 1] * ray_dir_lps[1] + dir_3x3_t[2, 2] * ray_dir_lps[2]) / sz
+
+    # Dịch nhẹ theo hướng tia ở quy mô 1e-8 mm để ô khởi đầu bất biến trước nhiễu làm tròn ±1e-13 ngay trên mặt phân cách;
+    # với trục song song (|d| <= 1e-15), cộng dung sai chuẩn +1e-9 để bất biến tuyệt đối dưới SE(3) 1000 mm.
+    eps_t = min(1e-8, 1e-6 * t_max_mm)
+    ix = int(math.floor(ox + (dx * eps_t if abs(dx) > 1e-15 else 1e-9) + 0.5))
+    iy = int(math.floor(oy + (dy * eps_t if abs(dy) > 1e-15 else 1e-9) + 0.5))
+    iz = int(math.floor(oz + (dz * eps_t if abs(dz) > 1e-15 else 1e-9) + 0.5))
+
+    if abs(dx) > 1e-15:
+        step_x = 1 if dx > 0.0 else -1
+        bound_x = (ix + 0.5) if step_x > 0 else (ix - 0.5)
+        t_max_x = max(0.0, (bound_x - ox) / dx)
+        t_delta_x = 1.0 / abs(dx)
+    else:
+        step_x = 0
+        t_max_x = math.inf
+        t_delta_x = math.inf
+
+    if abs(dy) > 1e-15:
+        step_y = 1 if dy > 0.0 else -1
+        bound_y = (iy + 0.5) if step_y > 0 else (iy - 0.5)
+        t_max_y = max(0.0, (bound_y - oy) / dy)
+        t_delta_y = 1.0 / abs(dy)
+    else:
+        step_y = 0
+        t_max_y = math.inf
+        t_delta_y = math.inf
+
+    if abs(dz) > 1e-15:
+        step_z = 1 if dz > 0.0 else -1
+        bound_z = (iz + 0.5) if step_z > 0 else (iz - 0.5)
+        t_max_z = max(0.0, (bound_z - oz) / dz)
+        t_delta_z = 1.0 / abs(dz)
+    else:
+        step_z = 0
+        t_max_z = math.inf
+        t_delta_z = math.inf
+
+    out: List[Tuple[float, float, bool, bool, bool]] = []
+    t_cur = 0.0
+    max_steps = 4 * (nx + ny + nz) + 64
+    for _ in range(max_steps):
+        if t_cur >= t_max_mm - 1e-12:
+            break
+        t_next = min(t_max_x, t_max_y, t_max_z, t_max_mm)
+        if t_next < t_cur:
+            t_next = t_cur
+        if 0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz:
+            is_b = bool(bone_zyx[iz, iy, ix])
+            is_v = bool(void_zyx[iz, iy, ix])
+            is_n = is_b and (not is_v)
+        else:
+            is_b = False
+            is_v = False
+            is_n = False
+
+        if t_next > t_cur + 1e-13:
+            if out and out[-1][2] == is_b and out[-1][3] == is_v and out[-1][4] == is_n:
+                prev = out[-1]
+                out[-1] = (prev[0], t_next, is_b, is_v, is_n)
+            else:
+                out.append((t_cur, t_next, is_b, is_v, is_n))
+        t_cur = t_next
+        if t_cur >= t_max_mm - 1e-12:
+            break
+
+        # Tiến đồng thời tất cả các trục cắt mặt phân cách tại cùng mốc t_next (chống góc cạnh voxel)
+        tol_tie = 1e-12 * max(1.0, t_next)
+        if t_max_x <= t_next + tol_tie:
+            ix += step_x
+            t_max_x += t_delta_x
+        if t_max_y <= t_next + tol_tie:
+            iy += step_y
+            t_max_y += t_delta_y
+        if t_max_z <= t_next + tol_tie:
+            iz += step_z
+            t_max_z += t_delta_z
+
+    return out
+
+
+def _sample_point_in_bone(
+    bone_zyx: np.ndarray,
+    origin_lps: np.ndarray,
+    spacing_xyz: np.ndarray,
+    dir_3x3_t: np.ndarray,
+    point_lps: np.ndarray,
+) -> bool:
+    nz, ny, nx = bone_zyx.shape
+    rel = point_lps - origin_lps
+    q = dir_3x3_t @ rel
+    ix = int(math.floor(float(q[0]) / float(spacing_xyz[0]) + 0.5 + 1e-9))
+    iy = int(math.floor(float(q[1]) / float(spacing_xyz[1]) + 0.5 + 1e-9))
+    iz = int(math.floor(float(q[2]) / float(spacing_xyz[2]) + 0.5 + 1e-9))
+    if 0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz:
+        return bool(bone_zyx[iz, iy, ix])
+    return False
+
+
+def _measure_buccal_ray_gap_and_plate(
+    segs: List[Tuple[float, float, bool, bool, bool]],
+    probe_max_mm: float,
+) -> Tuple[float, float]:
+    """Đo chính xác khoảng hở nhảy (buccal_jumping_gap_mm) và bề dày bản xương ngoài (buccal_plate_mm) dọc tia."""
+    if not segs:
+        return 0.0, 0.0
+    # 1. Xác định trạng thái tại bề mặt implant t = 0
+    _, _, b0, v0, n0 = segs[0]
+    if n0:
+        # Tiếp xúc trực tiếp vách xương bản địa: jumping gap = 0
+        plate_end = segs[0][1]
+        idx = 1
+        while idx < len(segs) and segs[idx][4]:
+            plate_end = segs[idx][1]
+            idx += 1
+        # Nếu tia nghiêng cắt qua mép sàn hốc rồi đi xuyên hốc nhổ (is_void) tới bản xương ngoài, đo đúng bản xương ngoài
+        if idx < len(segs) and segs[idx][3] and (not segs[idx][4]):
+            while idx < len(segs) and segs[idx][3] and (not segs[idx][4]):
+                idx += 1
+            if idx < len(segs) and segs[idx][4]:
+                outer_start = segs[idx][0]
+                outer_end = segs[idx][1]
+                idx += 1
+                while idx < len(segs) and segs[idx][4]:
+                    outer_end = segs[idx][1]
+                    idx += 1
+                return 0.0, min(probe_max_mm, max(0.0, outer_end - outer_start))
+            return 0.0, 0.0
+        return 0.0, min(probe_max_mm, max(0.0, plate_end))
+
+    if v0:
+        # Khởi đầu trong hốc nhổ răng (socket void): đi xuyên hốc tới khi gặp thành xương bản địa hoặc thoát ra ngoài
+        gap_end = segs[0][1]
+        idx = 1
+        while idx < len(segs) and segs[idx][3] and (not segs[idx][4]):
+            gap_end = segs[idx][1]
+            idx += 1
+        jumping_gap = min(probe_max_mm, max(0.0, gap_end))
+        if idx < len(segs) and segs[idx][4]:
+            plate_start = segs[idx][0]
+            plate_end = segs[idx][1]
+            idx += 1
+            while idx < len(segs) and segs[idx][4]:
+                plate_end = segs[idx][1]
+                idx += 1
+            return jumping_gap, min(probe_max_mm - jumping_gap, max(0.0, plate_end - plate_start))
+        # Thoát thẳng ra ngoài không gặp vách xương ngoài -> hở bản xương (dehiscence, plate = 0)
+        return jumping_gap, 0.0
+
+    # Bắt đầu ngoài xương (không phải xương bản địa, không phải hốc nhổ -> khuyết xương/dehiscence hoàn toàn)
+    _ = b0
+    return 0.0, 0.0
+
+
+def evaluate_immediate_socket_engagement_qc(
+    bone_mask_zyx: Any,
+    socket_void_mask_zyx: Any,
+    grid_origin_lps: Any,
+    grid_spacing_mm: Any,
+    grid_direction_3x3: Any,
+    spec: SocketImplantSpec,
+    *,
+    thresholds: SocketEngagementThresholds,
+    bone_geometry_certified: bool = False,
+    n_angles: int = 36,
+    n_depths: int = 32,
+    probe_max_mm: float = 6.0,
+) -> ImmediateSocketEngagementQC:
+    """Đánh giá QC đặt implant tức thì sau nhổ răng bất biến SE(3) 1000 mm (BSP-M5-03 / BSP-M5-04).
+
+    Fail-closed:
+    - ``bone_geometry_certified=False`` luôn trả ``status="UNKNOWN"``, ``failure_reasons=("BONE_GEOMETRY_UNCERTIFIED",)``.
+    - Không có ngưỡng lâm sàng mặc định (``thresholds`` là tham số bắt buộc).
+    - Sử dụng truy vết tia biên voxel liên tục (Amanatides–Woo 3D DDA) tránh hoàn toàn điểm mù giữa voxel.
+    """
+    if type(spec) is not SocketImplantSpec:
+        raise SocketEngagementError("spec phải là thực thể SocketImplantSpec thuần")
+    SocketImplantSpec.validate(spec)
+    if type(thresholds) is not SocketEngagementThresholds:
+        raise SocketEngagementError("thresholds phải là thực thể SocketEngagementThresholds thuần")
+    SocketEngagementThresholds.validate(thresholds)
+    if type(bone_geometry_certified) is not bool:
+        raise SocketEngagementError("bone_geometry_certified phải là bool thuần")
+
+    n_ang = _coerce_strict_int(n_angles, "n_angles", min_val=8, max_val=_MAX_ANGLES)
+    n_dep = _coerce_strict_int(n_depths, "n_depths", min_val=8, max_val=_MAX_DEPTHS)
+    probe_max = _coerce_real_scalar(probe_max_mm, "probe_max_mm", allow_zero=False, allow_negative=False, max_val=100.0)
+
+    bone = _coerce_mask_zyx(bone_mask_zyx, "bone_mask_zyx")
+    void = _coerce_mask_zyx(socket_void_mask_zyx, "socket_void_mask_zyx")
+    if bone.shape != void.shape:
+        raise SocketEngagementError("bone_mask_zyx và socket_void_mask_zyx phải có cùng kích thước 3D")
+    if not bool(np.any(bone)):
+        raise SocketEngagementError("bone_mask_zyx rỗng (không có voxel xương)")
+
+    origin = _coerce_vec3(grid_origin_lps, "grid_origin_lps")
+    spacing = _coerce_vec3(grid_spacing_mm, "grid_spacing_mm")
+    if float(np.min(spacing)) <= 1e-6 or float(np.max(spacing)) > 50.0:
+        raise SocketEngagementError("grid_spacing_mm phải dương hữu hạn trong phạm vi hợp lệ")
+    direction = _coerce_dir3x3(grid_direction_3x3, "grid_direction_3x3")
+    dir_t = np.ascontiguousarray(direction.T, dtype=np.float64)
+
+    platform = _coerce_vec3(spec.platform_lps, "spec.platform_lps")
+    u_ax = _unit_vec3(_coerce_vec3(spec.axis_lps, "spec.axis_lps"), "spec.axis_lps")
+    buc_raw = _unit_vec3(_coerce_vec3(spec.buccal_dir_lps, "spec.buccal_dir_lps"), "spec.buccal_dir_lps")
+    e_b = _unit_vec3(buc_raw - float(np.dot(buc_raw, u_ax)) * u_ax, "spec.buccal_dir_lps")
+    e_m = _unit_vec3(np.cross(u_ax, e_b), "mesiodistal_axis")
+
+    diam = float(spec.implant_diameter_mm)
+    length = float(spec.implant_length_mm)
+    r_body = 0.5 * diam
+    collar_h = float(spec.collar_height_mm)
+    r_collar = 0.5 * float(spec.collar_diameter_mm) if spec.collar_diameter_mm is not None else r_body
+    min_sp = float(np.min(spacing))
+    surf_nudge = 1e-5 * min_sp
+
+    # 1. Truy vết liên tục theo trục (z in [0, L]) tại n_angles phương vị cho apical_engagement & palatal_engagement
+    angles_rad = [(2.0 * math.pi * float(a)) / float(n_ang) for a in range(n_ang)]
+    radial_dirs = [math.cos(th) * e_b + math.sin(th) * e_m for th in angles_rad]
+
+    axial_segs_per_angle: List[List[Tuple[float, float, bool, bool, bool]]] = []
+    breakpoints: List[float] = [0.0, length]
+    if 0.0 < collar_h < length:
+        breakpoints.append(collar_h)
+
+    has_stepped_collar = (collar_h > 1e-9) and (abs(r_collar - r_body) > 1e-12) and (collar_h < length - 1e-9)
+    for d_r in radial_dirs:
+        if has_stepped_collar:
+            s_col = _dda_ray_segments(
+                bone, void, origin, spacing, dir_t,
+                platform + (r_collar + surf_nudge) * d_r, u_ax, collar_h,
+            )
+            s_bod_raw = _dda_ray_segments(
+                bone, void, origin, spacing, dir_t,
+                platform + collar_h * u_ax + (r_body + surf_nudge) * d_r, u_ax, length - collar_h,
+            )
+            s_bod = [(t0 + collar_h, t1 + collar_h, b, v, n) for (t0, t1, b, v, n) in s_bod_raw]
+            combined = s_col + s_bod
+        else:
+            r_use = r_collar if (collar_h >= length - 1e-9 and spec.collar_diameter_mm is not None) else r_body
+            combined = _dda_ray_segments(
+                bone, void, origin, spacing, dir_t,
+                platform + (r_use + surf_nudge) * d_r, u_ax, length,
+            )
+        axial_segs_per_angle.append(combined)
+        for t0, t1, _, _, _ in combined:
+            breakpoints.append(t0)
+            breakpoints.append(t1)
+
+    # Khử trùng mốc trục trong dung sai 1e-11 mm để dựng lưới phân mảnh liên tục chính xác
+    breakpoints.sort()
+    uniq_bp: List[float] = [breakpoints[0]]
+    for bp in breakpoints[1:]:
+        if bp - uniq_bp[-1] > 1e-11:
+            uniq_bp.append(bp)
+    if uniq_bp[-1] < length - 1e-11:
+        uniq_bp.append(length)
+    else:
+        uniq_bp[-1] = length
+
+    # Quét liên tục trên từng khoảng sơ cấp [z0, z1]: tính điểm kết thúc hốc nhổ & độ dài tiếp xúc chóp
+    n_intervals = len(uniq_bp) - 1
+    interval_native_counts = [0] * n_intervals
+    interval_has_void = [False] * n_intervals
+    for segs in axial_segs_per_angle:
+        s_idx = 0
+        n_segs = len(segs)
+        for m_i in range(n_intervals):
+            z_mid = 0.5 * (uniq_bp[m_i] + uniq_bp[m_i + 1])
+            while s_idx < n_segs and segs[s_idx][1] < z_mid - 1e-12:
+                s_idx += 1
+            if s_idx < n_segs and segs[s_idx][0] <= z_mid + 1e-12 <= segs[s_idx][1] + 2e-12:
+                _, _, _, is_v, is_n = segs[s_idx]
+                if is_n:
+                    interval_native_counts[m_i] += 1
+                if is_v:
+                    interval_has_void[m_i] = True
+
+    # Phần chóp nằm phía chóp của đáy hốc nhổ chạm bề mặt implant (0 socket void)
+    last_void_idx = -1
+    for m_i in range(n_intervals):
+        if interval_has_void[m_i]:
+            last_void_idx = m_i
+    start_apical_idx = last_void_idx + 1
+
+    min_deg = float(thresholds.min_circumferential_contact_deg)
+    apical_terms: List[float] = []
+    for m_i in range(start_apical_idx, n_intervals):
+        contact_deg = 360.0 * (float(interval_native_counts[m_i]) / float(n_ang))
+        if (not interval_has_void[m_i]) and (contact_deg + 1e-9 >= min_deg):
+            apical_terms.append(uniq_bp[m_i + 1] - uniq_bp[m_i])
+    apical_engagement_mm = min(length, max(0.0, _snap_ulp(_safe_fsum(apical_terms, "apical_engagement_mm"))))
+
+    # 2. Tỉ lệ diện tích tiếp xúc xương bản địa mặt khẩu cái/lưỡi (cung ±45° quanh -buccal_dir_lps)
+    cos45 = math.cos(math.radians(45.0)) - 1e-12
+    palatal_indices = [a for a, th in enumerate(angles_rad) if (-math.cos(th)) >= cos45]
+    if not palatal_indices:
+        raise SocketEngagementError("Không tìm thấy tia lấy mẫu trong cung khẩu cái ±45°")
+
+    def _radius_at_z(z_val: float) -> float:
+        if collar_h > 0.0 and z_val < collar_h:
+            return r_collar
+        return r_body
+
+    palatal_num_terms: List[float] = []
+    palatal_den_terms: List[float] = []
+    for a in palatal_indices:
+        for t0, t1, _, _, is_n in axial_segs_per_angle[a]:
+            seg_dz = max(0.0, t1 - t0)
+            if seg_dz <= 0.0:
+                continue
+            r_mid = _radius_at_z(0.5 * (t0 + t1))
+            area_w = r_mid * seg_dz
+            palatal_den_terms.append(area_w)
+            if is_n:
+                palatal_num_terms.append(area_w)
+    pal_den = _safe_fsum(palatal_den_terms, "palatal_area_den")
+    pal_num = _safe_fsum(palatal_num_terms, "palatal_area_num")
+    palatal_engagement_fraction = min(1.0, max(0.0, _snap_ulp(pal_num / pal_den))) if pal_den > 0.0 else 0.0
+
+    # 3. Tia hướng tâm mặt ngoài/môi (cung ±30° quanh +buccal_dir_lps) tại lát trục đều + trung điểm đoạn chuyển tiếp
+    cos30 = math.cos(math.radians(30.0)) - 1e-12
+    buccal_indices = [a for a, th in enumerate(angles_rad) if math.cos(th) >= cos30]
+    if not buccal_indices:
+        raise SocketEngagementError("Không tìm thấy tia lấy mẫu trong cung mặt ngoài ±30°")
+
+    # Bảo đảm mật độ lát trục đạt chuẩn Nyquist (<= 0.5*min_spacing, chặn <= 256 nếu n_dep nhỏ) để không bỏ sót hở bản xương 1 voxel
+    n_grid_depths = max(n_dep, min(256, int(math.ceil(2.0 * length / max(min_sp, 1e-3)))))
+    depth_stations: List[float] = [((float(k) + 0.5) / float(n_grid_depths)) * length for k in range(n_grid_depths)]
+    for m_i in range(n_intervals):
+        if uniq_bp[m_i + 1] - uniq_bp[m_i] > 1e-5:
+            depth_stations.append(0.5 * (uniq_bp[m_i] + uniq_bp[m_i + 1]))
+    depth_stations.sort()
+    dedup_depths: List[float] = [depth_stations[0]]
+    for z_s in depth_stations[1:]:
+        if z_s - dedup_depths[-1] > 1e-6:
+            dedup_depths.append(z_s)
+
+    max_jumping_gap = 0.0
+    min_buccal_plate = probe_max
+    for z_s in dedup_depths:
+        r_s = _radius_at_z(z_s)
+        c_z = platform + z_s * u_ax
+        for a in buccal_indices:
+            d_r = radial_dirs[a]
+            ray_o = c_z + r_s * d_r
+            segs = _dda_ray_segments(bone, void, origin, spacing, dir_t, ray_o, d_r, probe_max)
+            gap_mm, plate_mm = _measure_buccal_ray_gap_and_plate(segs, probe_max)
+            if gap_mm > max_jumping_gap:
+                max_jumping_gap = gap_mm
+            if plate_mm < min_buccal_plate:
+                min_buccal_plate = plate_mm
+
+    # Đảm bảo tính nhất quán đại số sau khử nhiễu ULP SE(3) 1000 mm
+    max_jumping_gap = min(probe_max, max(0.0, _snap_ulp(max_jumping_gap)))
+    min_buccal_plate = _snap_ulp(min_buccal_plate)
+    min_buccal_plate = min(probe_max - max_jumping_gap, max(0.0, min_buccal_plate)) if (max_jumping_gap + min_buccal_plate > probe_max) else max(0.0, min_buccal_plate)
+
+    # 4. Kiểm tra xuyên vỏ chóp (apex_fenestration_detected): tâm chóp + vành đĩa chóp implant
+    z_apex_eval = max(0.0, length - 1e-5 * min_sp)
+    r_apex = _radius_at_z(z_apex_eval)
+    apex_center = platform + z_apex_eval * u_ax
+    apex_fenestration = not _sample_point_in_bone(bone, origin, spacing, dir_t, apex_center)
+    if not apex_fenestration:
+        r_probe_apex = max(0.0, r_apex - 1e-5 * min_sp)
+        for d_r in radial_dirs:
+            if not _sample_point_in_bone(bone, origin, spacing, dir_t, apex_center + r_probe_apex * d_r):
+                apex_fenestration = True
+                break
+
+    graft_recommended = max_jumping_gap > float(thresholds.max_ungrafted_jumping_gap_mm)
+    status, passed, reasons = _expected_status_and_reasons(
+        bone_geometry_certified=bone_geometry_certified,
+        apical_engagement_mm=apical_engagement_mm,
+        buccal_jumping_gap_mm=max_jumping_gap,
+        min_buccal_plate_mm=min_buccal_plate,
+        palatal_engagement_fraction=palatal_engagement_fraction,
+        apex_fenestration_detected=apex_fenestration,
+        thresholds=thresholds,
+    )
+
+    return ImmediateSocketEngagementQC(
+        site_id=spec.site_id,
+        implant_diameter_mm=float(diam),
+        implant_length_mm=float(length),
+        probe_max_mm=float(probe_max),
+        n_angles=int(n_ang),
+        n_depths=int(n_dep),
+        apical_engagement_mm=float(apical_engagement_mm),
+        buccal_jumping_gap_mm=float(max_jumping_gap),
+        min_buccal_plate_mm=float(min_buccal_plate),
+        palatal_engagement_fraction=float(palatal_engagement_fraction),
+        graft_recommended_for_jumping_gap=bool(graft_recommended),
+        apex_fenestration_detected=bool(apex_fenestration),
+        bone_geometry_certified=bool(bone_geometry_certified),
+        thresholds=thresholds,
+        status=status,
+        passed=bool(passed),
+        failure_reasons=reasons,
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )

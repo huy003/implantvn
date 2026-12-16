@@ -1,0 +1,514 @@
+"""V2-111 (BSP-M5-03 / BSP-M5-04): Read-Only Chairside Diagnostics for Immediate Extraction Socket QC.
+
+Chạy độc lập ngoài MRML; KHÔNG bao giờ thay đổi ``ReviewGraph`` / ``WorkflowGate``.
+Mọi báo cáo đều được tái xác thực độc lập chống giả mạo lớp con, ``EvilStr``, ghi đè/monkeypatch
+``validate``, đồng thời lọc 0-echo toàn bộ 47 thẻ DICOM PS3.15 & F06, tuần tự hóa JSON ``allow_nan=False``.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import unicodedata
+
+import numpy as np
+
+from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+from ivn.socket_engagement_qc import (
+    ImmediateSocketEngagementQC,
+    SOCKET_ENGAGEMENT_FAILURE_REASONS,
+    SocketEngagementError,
+    SocketEngagementThresholds,
+)
+
+__all__ = [
+    "SocketEngagementStepError",
+    "immediate_socket_engagement_diagnostics",
+]
+
+
+class SocketEngagementStepError(RuntimeError):
+    """Lỗi fail-closed khi tổng hợp chẩn đoán QC đặt implant tức thì (0 PHI echo)."""
+
+
+_UI_MAX_FINITE_MAGNITUDE = 1e30
+_UI_MAX_LABEL_LEN = 64
+_UI_MAX_SITES = 64
+_UI_MAX_ANGLES = 1024
+_UI_MAX_DEPTHS = 1024
+_UI_FAILURE_REASON_SET = frozenset(SOCKET_ENGAGEMENT_FAILURE_REASONS)
+_UI_VALID_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
+_UI_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + tuple(
+    dict.fromkeys(
+        t
+        for t in (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.intc,
+            np.int_,
+            np.longlong,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uintc,
+            np.float16,
+            np.float32,
+            np.float64,
+        )
+        if np.dtype(t) != np.dtype(np.uint64)
+    )
+)
+
+_UI_THRESHOLD_FIELDS = frozenset(
+    {
+        "min_apical_engagement_mm",
+        "min_circumferential_contact_deg",
+        "max_ungrafted_jumping_gap_mm",
+        "min_buccal_plate_mm",
+        "min_palatal_engagement_fraction",
+    }
+)
+_UI_QC_FIELDS = frozenset(
+    {
+        "site_id",
+        "implant_diameter_mm",
+        "implant_length_mm",
+        "probe_max_mm",
+        "n_angles",
+        "n_depths",
+        "apical_engagement_mm",
+        "buccal_jumping_gap_mm",
+        "min_buccal_plate_mm",
+        "palatal_engagement_fraction",
+        "graft_recommended_for_jumping_gap",
+        "apex_fenestration_detected",
+        "bone_geometry_certified",
+        "thresholds",
+        "status",
+        "passed",
+        "failure_reasons",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    }
+)
+
+_UI_DICOM_PS315_TAGS: Tuple[str, ...] = (
+    "patientname",
+    "patientid",
+    "otherpatientids",
+    "otherpatientidssequence",
+    "otherpatientnames",
+    "issuerofpatientid",
+    "patientbirthdate",
+    "patientbirthtime",
+    "patientbirthname",
+    "patientmotherbirthname",
+    "patientsex",
+    "patientage",
+    "patientaddress",
+    "patienttelephonenumbers",
+    "patientcomments",
+    "ethnicgroup",
+    "occupation",
+    "patientreligiouspreference",
+    "militaryrank",
+    "branchofservice",
+    "medicalrecordlocator",
+    "currentpatientlocation",
+    "patientinstitutionresidence",
+    "institutionname",
+    "institutionaddress",
+    "institutionaldepartmentname",
+    "referringphysicianname",
+    "referringphysicianaddress",
+    "referringphysiciantelephonenumbers",
+    "physiciansofrecord",
+    "performingphysicianname",
+    "nameofphysiciansreadingstudy",
+    "operatorsname",
+    "requestingphysician",
+    "reviewername",
+    "stationname",
+    "deviceserialnumber",
+    "accessionnumber",
+    "studyid",
+    "studydate",
+    "seriesdate",
+    "acquisitiondate",
+    "contentdate",
+    "studytime",
+    "seriestime",
+    "acquisitiontime",
+    "contenttime",
+)
+
+_UI_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
+        "\u0406": "I", "\u0419": "I", "\u041a": "K", "\u041c": "M", "\u041e": "O",
+        "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+        "\u0408": "J", "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k", "\u043c": "m",
+        "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0442": "t", "\u0443": "y",
+        "\u0445": "x", "\u0458": "j", "\u0391": "A", "\u0392": "B", "\u0395": "E",
+        "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y",
+        "\u03a7": "X", "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
+        "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u", "\u03c7": "x",
+        "\u0110": "D", "\u0111": "d",
+    }
+)
+
+_UI_DICOM_TAG_RE = re.compile("|".join(_UI_DICOM_PS315_TAGS), re.IGNORECASE)
+_UI_PATH_OR_META_RE = re.compile(
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`;|]"
+)
+_UI_DIGIT_STRIP_RE = re.compile(r"[\s_.\-()/+,:'\";|]+")
+_UI_NINE_DIGITS_RE = re.compile(r"\d{9,}")
+_UI_CAMEL_SPLIT_RE = re.compile(
+    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
+)
+_UI_FORBIDDEN_LITERALS = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"}
+)
+_UI_PHI_SUBSTR_RE = re.compile(
+    r"patient(?:name|id|birth|address|phone|sex|age|comments)?"
+    r"|dateofbirth|birthdate|benhnhan|ngaysinh|hovaten|sodienthoai|diachi"
+    r"|hounsfield|misch|lekholm|zarb|matdoxuong|grayvalue|greyvalue|bonedensity|density"
+    r"|cccd|cmnd|mrn|ssn",
+    re.IGNORECASE,
+)
+_UI_PHI_WORD_RE = re.compile(
+    r"(?:^|[\W_])(?:"
+    r"patient|dob|mrn|ssn|cccd|cmnd|sdt|bn"
+    r"|first[\s_.\-]*name|last[\s_.\-]*name|full[\s_.\-]*name"
+    r"|birth[\s_.\-]*date|date[\s_.\-]*of[\s_.\-]*birth"
+    r"|benh[\s_.\-]*nhan|ngay[\s_.\-]*sinh|ho[\s_.\-]*va[\s_.\-]*ten|ho[\s_.\-]+ten"
+    r"|so[\s_.\-]*dien[\s_.\-]*thoai|dia[\s_.\-]*chi"
+    r"|email|e[\s_.\-]*mail|phone|telephone|mobile"
+    r")(?:$|[\W_])",
+    re.IGNORECASE,
+)
+_UI_PHI_DELIM_RE = re.compile(
+    r"(?:patient(?:name|id)?|dob|mrn|ssn|cccd|cmnd|sdt|bn|birth|name|email|phone|tel|benhnhan|ngaysinh|hoten)[\"']?\s*[:=]",
+    re.IGNORECASE,
+)
+_UI_PHI_UPPER_CODE_RE = re.compile(r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s]|$)")
+_UI_F06_UNIT_RE = re.compile(
+    r"(?i:(?:^|[\W_])(?:h[\s_.\-/:]*u\.?|g[\s_.\-/:]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5])(?:$|[\W_]))"
+    r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?i:[0-9]+[\s_.\-]*(?:hu|gv)(?:$|[\W_]))"
+    r"|(?:^|[\W_])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?i:(?:^|[\W_])d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+    r"|(?<=[a-z])D[\s_.\-/:]*[1-5](?:$|[\W_])"
+    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density)d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+)
+
+
+def _ui_fold_for_scan(text: str) -> str:
+    mapped = text.translate(_UI_CONFUSABLE_MAP)
+    nfkd = unicodedata.normalize("NFKD", mapped)
+    return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+
+
+def _ui_validate_label(value: Any, name: str) -> str:
+    """Bộ lọc zero-echo độc lập tại tầng Slicer logic (miễn nhiễm monkeypatch module ivn)."""
+    if type(value) is not str:
+        raise SocketEngagementStepError(f"{name}: phải là chuỗi str thuần")
+    if not value or value != value.strip() or len(value) > _UI_MAX_LABEL_LEN:
+        raise SocketEngagementStepError(f"{name}: chuỗi rỗng, có khoảng trắng biên hoặc vượt {_UI_MAX_LABEL_LEN} ký tự")
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if ord(ch) < 32 or ord(ch) == 127 or cat in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            raise SocketEngagementStepError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn bị cấm")
+    folded = _ui_fold_for_scan(value)
+    if folded.lower() in _UI_FORBIDDEN_LITERALS:
+        raise SocketEngagementStepError(f"{name}: không được là literal đặc biệt bị cấm")
+    if _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", folded)) is not None:
+        raise SocketEngagementStepError(f"{name}: từ chối chuỗi chứa >= 9 chữ số nghi ngờ PII/PHI")
+    camel = _UI_CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped_sep = re.sub(r"[\s_.\-/:=+,;]+", "", folded)
+    if (
+        _UI_DICOM_TAG_RE.search(folded) is not None
+        or _UI_DICOM_TAG_RE.search(stripped_sep) is not None
+        or _UI_PHI_SUBSTR_RE.search(folded) is not None
+        or _UI_PHI_SUBSTR_RE.search(stripped_sep) is not None
+        or _UI_PHI_WORD_RE.search(folded) is not None
+        or _UI_PHI_WORD_RE.search(camel) is not None
+        or _UI_PHI_DELIM_RE.search(folded) is not None
+        or _UI_PHI_UPPER_CODE_RE.search(folded) is not None
+    ):
+        raise SocketEngagementStepError(f"{name}: từ chối dấu hiệu PHI hoặc thẻ DICOM PS3.15")
+    if _UI_F06_UNIT_RE.search(folded) is not None or _UI_F06_UNIT_RE.search(camel) is not None:
+        raise SocketEngagementStepError(f"{name}: từ chối từ khóa mật độ xương định lượng bị cấm (F06)")
+    if _UI_PATH_OR_META_RE.search(value) is not None or _UI_PATH_OR_META_RE.search(folded) is not None:
+        raise SocketEngagementStepError(f"{name}: từ chối ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
+    try:
+        reject_quantitative_density(value, _path=name)
+        reject_quantitative_density(folded, _path=name)
+    except BoneQualityError:
+        raise SocketEngagementStepError(f"{name}: từ chối chỉ số mật độ xương định lượng bị cấm (F06)") from None
+    return value
+
+
+def _ui_check_dict(obj: Any, expected_cls: type, expected_fields: frozenset, name: str) -> Dict[str, Any]:
+    if type(obj) is not expected_cls:
+        raise SocketEngagementStepError(f"{name}: phải là đúng kiểu {expected_cls.__name__}")
+    inst_dict = object.__getattribute__(obj, "__dict__")
+    if type(inst_dict) is not dict:
+        raise SocketEngagementStepError(f"{name}: __dict__ phải là dict thuần")
+    if "validate" in inst_dict:
+        raise SocketEngagementStepError(f"{name}: phát hiện ghi đè thuộc tính validate")
+    if not all(type(k) is str for k in inst_dict.keys()):
+        raise SocketEngagementStepError(f"{name}: khóa __dict__ phải là str thuần")
+    if set(inst_dict.keys()) != expected_fields:
+        raise SocketEngagementStepError(f"{name}: tập thuộc tính bị giả mạo")
+    return inst_dict
+
+
+def _ui_req_float(d: Dict[str, Any], key: str) -> float:
+    val = d[key]
+    if type(val) is not float or not math.isfinite(val) or abs(val) > _UI_MAX_FINITE_MAGNITUDE:
+        raise SocketEngagementStepError(f"{key}: phải là float thuần hữu hạn")
+    return val
+
+
+def _ui_req_bool(d: Dict[str, Any], key: str) -> bool:
+    val = d[key]
+    if type(val) is not bool:
+        raise SocketEngagementStepError(f"{key}: phải là bool thuần")
+    return val
+
+
+def _ui_verify_thresholds(thr: Any) -> Dict[str, float]:
+    td = _ui_check_dict(thr, SocketEngagementThresholds, _UI_THRESHOLD_FIELDS, "thresholds")
+    try:
+        SocketEngagementThresholds.validate(thr)
+    except SocketEngagementError:
+        raise SocketEngagementStepError("thresholds không vượt qua kiểm định nội tại") from None
+
+    def _thr_num(key: str) -> float:
+        val = td[key]
+        if type(val) not in _UI_ALLOWED_REAL_TYPES:
+            raise SocketEngagementStepError(f"thresholds.{key}: phải là số thực hợp lệ (từ chối bool/uint64/lớp con)")
+        try:
+            out = float(val)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise SocketEngagementStepError(f"thresholds.{key}: tràn số khi chuyển đổi float") from exc
+        if not math.isfinite(out) or abs(out) > _UI_MAX_FINITE_MAGNITUDE:
+            raise SocketEngagementStepError(f"thresholds.{key}: giá trị không hữu hạn")
+        return out
+
+    min_ap = _thr_num("min_apical_engagement_mm")
+    min_deg = _thr_num("min_circumferential_contact_deg")
+    max_gap = _thr_num("max_ungrafted_jumping_gap_mm")
+    min_pl = _thr_num("min_buccal_plate_mm")
+    min_pal = _thr_num("min_palatal_engagement_fraction")
+    if min_ap < 0.0 or not (0.0 < min_deg <= 360.0) or max_gap < 0.0 or min_pl < 0.0 or not (0.0 <= min_pal <= 1.0):
+        raise SocketEngagementStepError("Ngưỡng đánh giá trong thresholds nằm ngoài miền hợp lệ")
+    return {
+        "min_apical_engagement_mm": min_ap,
+        "min_circumferential_contact_deg": min_deg,
+        "max_ungrafted_jumping_gap_mm": max_gap,
+        "min_buccal_plate_mm": min_pl,
+        "min_palatal_engagement_fraction": min_pal,
+    }
+
+
+def _ui_verify_site_qc(item: Any) -> Tuple[Dict[str, Any], str, List[str], bool, bool]:
+    d = _ui_check_dict(item, ImmediateSocketEngagementQC, _UI_QC_FIELDS, "qc_item")
+    try:
+        ImmediateSocketEngagementQC.validate(item)
+    except SocketEngagementError:
+        raise SocketEngagementStepError("Báo cáo QC đặt implant tức thì không vượt qua kiểm định nội tại") from None
+
+    site_id = _ui_validate_label(d["site_id"], "site_id")
+    thr = _ui_verify_thresholds(d["thresholds"])
+
+    diam = _ui_req_float(d, "implant_diameter_mm")
+    length = _ui_req_float(d, "implant_length_mm")
+    probe_max = _ui_req_float(d, "probe_max_mm")
+    apical = _ui_req_float(d, "apical_engagement_mm")
+    gap = _ui_req_float(d, "buccal_jumping_gap_mm")
+    plate = _ui_req_float(d, "min_buccal_plate_mm")
+    palatal = _ui_req_float(d, "palatal_engagement_fraction")
+
+    n_ang = d["n_angles"]
+    n_dep = d["n_depths"]
+    if type(n_ang) is not int or not (8 <= n_ang <= _UI_MAX_ANGLES):
+        raise SocketEngagementStepError("n_angles trong báo cáo QC không hợp lệ")
+    if type(n_dep) is not int or not (8 <= n_dep <= _UI_MAX_DEPTHS):
+        raise SocketEngagementStepError("n_depths trong báo cáo QC không hợp lệ")
+    if diam <= 0.0 or length <= 0.0 or probe_max <= 0.0:
+        raise SocketEngagementStepError("Kích thước implant hoặc probe_max_mm không hợp lệ")
+    if not (0.0 <= apical <= length + 1e-9) or not (0.0 <= gap <= probe_max + 1e-9) or not (0.0 <= plate <= probe_max + 1e-9):
+        raise SocketEngagementStepError("Số đo tiếp xúc hoặc bản xương vượt quá phạm vi vật lý")
+    if gap + plate > probe_max + 1e-9 or not (0.0 <= palatal <= 1.0 + 1e-9):
+        raise SocketEngagementStepError("Số đo đại số buccal/palatal không nhất quán")
+
+    graft_rec = _ui_req_bool(d, "graft_recommended_for_jumping_gap")
+    apex_fen = _ui_req_bool(d, "apex_fenestration_detected")
+    certified = _ui_req_bool(d, "bone_geometry_certified")
+    passed = _ui_req_bool(d, "passed")
+    req_doc = _ui_req_bool(d, "requires_doctor_confirmation")
+
+    expected_graft = gap > thr["max_ungrafted_jumping_gap_mm"]
+    if graft_rec is not expected_graft:
+        raise SocketEngagementStepError("graft_recommended_for_jumping_gap mâu thuẫn với ngưỡng khoảng hở nhảy")
+
+    st = d["status"]
+    reasons = d["failure_reasons"]
+    if type(st) is not str or st not in _UI_VALID_STATUSES or type(reasons) is not tuple:
+        raise SocketEngagementStepError("status/failure_reasons không đúng kiểu thuần")
+    for r in reasons:
+        if type(r) is not str or r not in _UI_FAILURE_REASON_SET:
+            raise SocketEngagementStepError("failure_reasons chứa mã ngoài danh mục kỹ thuật cho phép")
+
+    # Tái tính độc lập status/passed/failure_reasons (miễn nhiễm monkeypatch ImmediateSocketEngagementQC.validate)
+    if not certified:
+        exp_status, exp_passed, exp_reasons = "UNKNOWN", False, ["BONE_GEOMETRY_UNCERTIFIED"]
+    else:
+        exp_reasons = []
+        if apical < thr["min_apical_engagement_mm"]:
+            exp_reasons.append("APICAL_ENGAGEMENT_INSUFFICIENT")
+        if plate < thr["min_buccal_plate_mm"]:
+            exp_reasons.append("BUCCAL_PLATE_THIN_OR_DEHISCENCE")
+        if palatal < thr["min_palatal_engagement_fraction"]:
+            exp_reasons.append("PALATAL_ENGAGEMENT_INSUFFICIENT")
+        if apex_fen:
+            exp_reasons.append("APEX_FENESTRATION_DETECTED")
+        if gap > thr["max_ungrafted_jumping_gap_mm"]:
+            exp_reasons.append("JUMPING_GAP_REQUIRES_GRAFT")
+        if exp_reasons:
+            exp_status, exp_passed = "FAIL", False
+        else:
+            exp_status, exp_passed = "PASS", True
+
+    if st != exp_status or passed is not exp_passed or reasons != tuple(exp_reasons):
+        raise SocketEngagementStepError("Trạng thái PASS/FAIL/UNKNOWN mâu thuẫn với số đo và chứng nhận hình học xương")
+    if (
+        type(d["evidence_tier"]) is not str
+        or d["evidence_tier"] != "ESTIMATED"
+        or type(d["review_mode"]) is not str
+        or d["review_mode"] != "draft_ai"
+        or req_doc is not True
+    ):
+        raise SocketEngagementStepError("Nhãn an toàn lâm sàng (ESTIMATED/draft_ai/requires_doctor_confirmation) bị giả mạo")
+
+    site_dict: Dict[str, Any] = {
+        "site_id": site_id,
+        "implant_diameter_mm": diam,
+        "implant_length_mm": length,
+        "probe_max_mm": probe_max,
+        "n_angles": n_ang,
+        "n_depths": n_dep,
+        "apical_engagement_mm": apical,
+        "buccal_jumping_gap_mm": gap,
+        "min_buccal_plate_mm": plate,
+        "palatal_engagement_fraction": palatal,
+        "graft_recommended_for_jumping_gap": graft_rec,
+        "apex_fenestration_detected": apex_fen,
+        "bone_geometry_certified": certified,
+        "thresholds": thr,
+        "status": exp_status,
+        "passed": exp_passed,
+        "failure_reasons": list(exp_reasons),
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+    }
+    return site_dict, exp_status, exp_reasons, graft_rec, apex_fen
+
+
+def immediate_socket_engagement_diagnostics(
+    qc_results: Any,
+    *,
+    case_tag: str = "case",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Tổng hợp chẩn đoán QC đặt implant tức thì chỉ-đọc, chống giả mạo, 0 PHI, ``allow_nan=False`` JSON.
+
+    Không bao giờ sửa đổi ``review_graph`` (chỉ giữ tham số chỉ-đọc để đối chiếu trạng thái quy trình).
+    """
+    _ = review_graph  # Tuyệt đối không đột biến ReviewGraph / WorkflowGate
+    clean_tag = _ui_validate_label(case_tag, "case_tag")
+
+    if qc_results is None:
+        items: List[Any] = []
+    elif type(qc_results) is ImmediateSocketEngagementQC:
+        items = [qc_results]
+    elif type(qc_results) in (list, tuple):
+        if len(qc_results) > _UI_MAX_SITES:
+            raise SocketEngagementStepError(f"qc_results vượt quá giới hạn {_UI_MAX_SITES} vị trí")
+        items = list(qc_results)
+    else:
+        raise SocketEngagementStepError("qc_results phải là ImmediateSocketEngagementQC hoặc list/tuple các báo cáo QC")
+
+    site_dicts: List[Dict[str, Any]] = []
+    seen_site_ids: set = set()
+    all_reasons: List[str] = []
+    n_passed = 0
+    n_failed = 0
+    n_unknown = 0
+    any_graft = False
+    any_fen = False
+
+    for item in items:
+        sd, st, reasons, graft_rec, apex_fen = _ui_verify_site_qc(item)
+        if sd["site_id"] in seen_site_ids:
+            raise SocketEngagementStepError("Phát hiện trùng lặp site_id trong danh sách báo cáo QC")
+        seen_site_ids.add(sd["site_id"])
+        site_dicts.append(sd)
+        if st == "PASS":
+            n_passed += 1
+        elif st == "FAIL":
+            n_failed += 1
+        else:
+            n_unknown += 1
+        if graft_rec:
+            any_graft = True
+        if apex_fen:
+            any_fen = True
+        for r in reasons:
+            if r not in all_reasons:
+                all_reasons.append(r)
+
+    if not site_dicts:
+        overall_status = "UNKNOWN"
+    elif n_failed > 0:
+        overall_status = "FAIL"
+    elif n_unknown > 0:
+        overall_status = "UNKNOWN"
+    else:
+        overall_status = "PASS"
+
+    payload: Dict[str, Any] = {
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "case_tag": clean_tag,
+        "overall_status": overall_status,
+        "passed": bool(overall_status == "PASS"),
+        "n_sites": len(site_dicts),
+        "n_passed": n_passed,
+        "n_failed": n_failed,
+        "n_unknown": n_unknown,
+        "any_graft_recommended": any_graft,
+        "any_apex_fenestration": any_fen,
+        "failure_reasons": all_reasons,
+        "sites": site_dicts,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "not_for_clinical_use": True,
+    }
+    try:
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise SocketEngagementStepError("Kết quả chẩn đoán không thể tuần tự hóa JSON sạch (allow_nan=False)") from exc
+    return payload
