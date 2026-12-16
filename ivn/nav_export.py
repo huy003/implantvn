@@ -1365,6 +1365,11 @@ _NAV_PHI_PHONE_RE = re.compile(
 _NAV_PHI_UNAMBIGUOUS_SUBSTR_RE = re.compile(
     r"(?:patient[\s_.-]*(?:name|names|id|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|ssn|comment)"
     r"|other[\s_.-]*patient[\s_.-]*names?|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth"
+    r"|(?:full|first|last|given|family|sur)[\s_.-]*name"
+    r"|accession[\s_.-]*number|study[\s_.-]*id"
+    r"|cccd|cmnd"
+    r"|(?:dob|mrn|ssn)(?:\s*['\"]?\s*[:=]|\s*\d)"
+    r"|(?:name|phone|tel|address|email)\s*['\"]?\s*[:=]"
     r"|b[eệ]nh[\s_.-]*nh[aâ]n|ng[aà]y[\s_.-]*sinh|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n)",
     re.IGNORECASE,
 )
@@ -1376,8 +1381,10 @@ _NAV_PHI_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|tr
 _NAV_F06_DENSITY_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb"
     r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
+    r"|h[\s_.-]*u[\s_.-]*\d"
     r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
-    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9]))",
+    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9])"
+    r"|(?<![0-9])d[\s_.-]*[1-4](?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _NAV_TRE_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})

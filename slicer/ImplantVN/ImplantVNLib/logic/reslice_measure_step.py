@@ -429,6 +429,11 @@ _DIAG_PHI_PHONE_GROUPED_RES = (
 _DIAG_PHI_UNAMBIGUOUS_SUBSTR_RE = re.compile(
     r"(?:patient[\s_.-]*(?:name|names|id|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|ssn|comment)"
     r"|other[\s_.-]*patient[\s_.-]*names?|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth"
+    r"|(?:full|first|last|given|family|sur)[\s_.-]*name"
+    r"|accession[\s_.-]*number|study[\s_.-]*id"
+    r"|cccd|cmnd"
+    r"|(?:dob|mrn|ssn)(?:\s*['\"]?\s*[:=]|\s*\d)"
+    r"|(?:name|phone|tel|address|email)\s*['\"]?\s*[:=]"
     r"|benh[\s_.-]*nhan|ngay[\s_.-]*sinh|ho[\s_.-]*(?:va[\s_.-]*)?ten)",
     re.IGNORECASE,
 )
@@ -443,8 +448,10 @@ _DIAG_FORBIDDEN_LITERAL_RE = re.compile(
 _DIAG_F06_DENSITY_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb"
     r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
+    r"|h[\s_.-]*u[\s_.-]*\d"
     r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
-    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9]))",
+    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9])"
+    r"|(?<![0-9])d[\s_.-]*[1-4](?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _DIAG_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
@@ -514,8 +521,14 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
         )
     norm = unicodedata.normalize("NFKC", value)
     norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
-    norm_camel = _diag_split_camel(norm)
-    if _DIAG_F06_DENSITY_RE.search(norm) or _DIAG_F06_DENSITY_RE.search(norm_camel):
+    nfd_norm = unicodedata.normalize("NFD", norm)
+    folded_norm = "".join(
+        "d" if ch == "\u0111" else ("D" if ch == "\u0110" else ch)
+        for ch in nfd_norm
+        if unicodedata.category(ch) != "Mn"
+    )
+    folded_camel = _diag_split_camel(folded_norm)
+    if _DIAG_F06_DENSITY_RE.search(folded_norm) or _DIAG_F06_DENSITY_RE.search(folded_camel):
         raise ResliceMeasureError(
             f"Từ chối trường '{field_name}': chứa thuật ngữ mật độ định lượng bị cấm (F06)"
         )

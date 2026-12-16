@@ -4212,28 +4212,87 @@ def evaluate_scanbody_mesh_geometry_qc(
             if comp_az_span_deg > 180.0:
                 comp_mask = np.zeros(len(f), dtype=bool)
                 comp_mask[comp] = True
-                for sub_mask in (comp_mask & is_recessed_lat_face, comp_mask & is_oblique_face):
+                for is_lat_sub, sub_mask in (
+                    (True, comp_mask & is_recessed_lat_face),
+                    (False, comp_mask & is_oblique_face),
+                ):
                     if not bool(np.any(sub_mask)):
                         continue
                     sub_comps = _scanbody_connected_components(
                         len(f), sub_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
                     )
-                    for sub_comp in sub_comps:
-                        cand_res = _eval_bevel_comp(sub_comp)
-                        if cand_res is not None:
+                    if is_lat_sub and len(sub_comps) > 1:
+                        # Reject any recessed-lateral sub-facet sharing a sharp crease (edge_dot < cos(2 deg))
+                        # with another large coplanar recessed-lateral sub-facet (e.g., stepped-collar V-bevel).
+                        sub_id = np.full(len(f), -1, dtype=np.int64)
+                        sub_planar_area = np.zeros(len(sub_comps), dtype=np.float64)
+                        for s_idx, sc in enumerate(sub_comps):
+                            sub_id[sc] = s_idx
+                            s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
+                            if s_fit is None:
+                                continue
+                            _, sn_u, sa_u, _ = s_fit
+                            s_ma = float(np.sum(face_areas[sc] * (face_normals[sc] @ sn_u)) / sa_u)
+                            if not math.isfinite(s_ma) or s_ma < _SCANBODY_OFFCYL_MEAN_COS:
+                                continue
+                            s_ang = np.degrees(np.arccos(np.clip(face_normals[sc] @ sn_u, -1.0, 1.0)))
+                            s_nrms = float(np.sqrt(np.average(s_ang ** 2, weights=face_areas[sc])))
+                            if math.isfinite(s_nrms) and s_nrms <= _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG:
+                                sub_planar_area[s_idx] = sa_u
+                        sharp_e = (sub_id[fa] >= 0) & (sub_id[fb] >= 0) & (sub_id[fa] != sub_id[fb]) & (
+                            edge_dot < _SCANBODY_FLAT_EDGE_COS
+                        )
+                        adj_subs: list[set[int]] = [set() for _ in range(len(sub_comps))]
+                        for ei in np.flatnonzero(sharp_e):
+                            ia = int(sub_id[fa[ei]])
+                            ib = int(sub_id[fb[ei]])
+                            adj_subs[ia].add(ib)
+                            adj_subs[ib].add(ia)
+                        for s_idx, sub_comp in enumerate(sub_comps):
+                            cand_res = _eval_bevel_comp(sub_comp)
+                            if cand_res is None:
+                                continue
+                            _, a_cand, _ = cand_res
+                            nb_thresh = 0.25 * a_cand
+                            if any(sub_planar_area[nb] >= nb_thresh for nb in adj_subs[s_idx]):
+                                continue
                             bevel_candidates.append(cand_res)
+                    else:
+                        for sub_comp in sub_comps:
+                            cand_res = _eval_bevel_comp(sub_comp)
+                            if cand_res is not None:
+                                bevel_candidates.append(cand_res)
 
-    # Select winning bevel candidate deterministically (prefer largest passing; else largest overall).
+    # Select winning bevel candidate deterministically (prefer largest passing; else largest overall),
+    # and fail closed on ambiguous multi-flat ties (prevents SE(3) normal branch flips).
     passing_bevels = [
         c for c in bevel_candidates if math.isfinite(c[1]) and c[1] >= min_a and math.isfinite(c[2]) and c[2] <= p_tol
     ]
     chosen_bevel: tuple[np.ndarray, float, float] | None = None
     if passing_bevels:
         passing_bevels.sort(key=lambda c: (-c[1], c[2]))
-        chosen_bevel = passing_bevels[0]
+        n_top, a_top, _ = passing_bevels[0]
+        ambiguous_tie = any(
+            math.isfinite(c[1])
+            and math.isfinite(c[2])
+            and c[2] <= p_tol
+            and float(np.dot(n_top, c[0])) < _SCANBODY_FLAT_CONE_COS
+            and c[1] >= 0.70 * a_top
+            for c in bevel_candidates
+        )
+        if not ambiguous_tie:
+            chosen_bevel = passing_bevels[0]
     elif bevel_candidates:
         bevel_candidates.sort(key=lambda c: (-c[1], c[2]))
-        chosen_bevel = bevel_candidates[0]
+        n_top, a_top, _ = bevel_candidates[0]
+        ambiguous_tie = any(
+            math.isfinite(c[1])
+            and float(np.dot(n_top, c[0])) < _SCANBODY_FLAT_CONE_COS
+            and c[1] >= 0.70 * a_top
+            for c in bevel_candidates[1:]
+        )
+        if not ambiguous_tie:
+            chosen_bevel = bevel_candidates[0]
 
     if chosen_bevel is None:
         flat_normal: tuple[float, float, float] | None = None

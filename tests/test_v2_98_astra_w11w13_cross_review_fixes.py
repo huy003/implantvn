@@ -4,15 +4,22 @@ import ast
 import dataclasses
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from ImplantVNLib.logic import reslice_measure_step as rm
-from ivn import bite, canal, frames, guide_window, nav_export, pano, sinus
-from tests import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SLICER_PKG = REPO_ROOT / "slicer" / "ImplantVN"
+for _path in (str(SLICER_PKG), str(REPO_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from ImplantVNLib.logic import reslice_measure_step as rm  # noqa: E402
+from ivn import bite, canal, frames, guide_window, nav_export, pano, sinus  # noqa: E402
+from tests import (  # noqa: E402
     test_v2_80_wave11_cad_geometry_p2_hardening as w80,
     test_v2_94_ridge_cross_section_profiler_and_anterior_loop_qc as r94,
     test_v2_95_nav_tre_prediction_and_scanbody_qc as s95,
@@ -854,6 +861,189 @@ def test_r2_p2_2_f06_gv_variants_and_sinus_lb_exceeding_display() -> None:
     )
     with pytest.raises(sinus.SinusError):
         sinus.sinus_readiness_metrics(vol, segmentation=seg, rbh_result=bad_rbh)
+
+
+# ===========================================================================
+# AUDIT-V298R R3 Regression Tests (P1-1R, P1-2R, P3-1)
+# ===========================================================================
+
+
+def _make_stepped_360_collar_v_bevel_scanbody(
+    *,
+    r_post: float = 3.0,
+    r_collar: float = 2.2,
+    h_collar: float = 3.0,
+    h_post: float = 9.0,
+    x_cut: float = 2.35,
+    kink_deg: float = 30.0,
+    asymmetry: float = 0.0,
+    n_seg: int = 72,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build watertight closed stepped 360-deg collared scanbody with an upper kinked V-bevel."""
+    half_ang = math.acos(x_cut / r_post)
+    y_max = r_post * math.sin(half_ang)
+    arc_thetas = np.linspace(half_ang, 2.0 * math.pi - half_ang, n_seg, endpoint=True)
+
+    # Upper post profile: circular arc + 2-facet kinked V-bevel across [-y_max, +y_max]
+    post_ring: list[tuple[float, float]] = [
+        (r_post * math.cos(th), r_post * math.sin(th)) for th in arc_thetas
+    ]
+    y_apex = asymmetry * y_max
+    tan_half = math.tan(math.radians(kink_deg / 2.0))
+    x_apex = x_cut - (y_max - abs(y_apex)) * tan_half
+    n_sub = 8
+    for k in range(1, n_sub):
+        t = k / n_sub
+        post_ring.append((x_cut + t * (x_apex - x_cut), -y_max + t * (y_apex - (-y_max))))
+    post_ring.append((x_apex, y_apex))
+    for k in range(1, n_sub):
+        t = k / n_sub
+        post_ring.append((x_apex + t * (x_cut - x_apex), y_apex + t * (y_max - y_apex)))
+
+    # Map every ring vertex angle onto the lower 360-deg collar circle r = r_collar
+    post_xy = np.asarray(post_ring, dtype=np.float64)
+    ring_ang = np.arctan2(post_xy[:, 1], post_xy[:, 0])
+    collar_xy = np.column_stack((r_collar * np.cos(ring_ang), r_collar * np.sin(ring_ang)))
+    m = len(post_xy)
+
+    # Lower collar -> chamfered transition (joins recessed collar directly into V-bevel) -> upper post
+    rings: list[tuple[np.ndarray, float]] = [
+        (collar_xy, 0.0),
+        (collar_xy, 0.5 * h_collar),
+        (collar_xy, h_collar),
+        (0.5 * (collar_xy + post_xy), h_collar + 0.35),
+    ]
+    for z in np.linspace(h_collar + 0.7, h_collar + h_post, 8, dtype=np.float64):
+        rings.append((post_xy, float(z)))
+
+    n_rings = len(rings)
+    verts_list: list[np.ndarray] = []
+    for xy_arr, z_val in rings:
+        verts_list.append(np.column_stack((xy_arr, np.full(m, z_val, dtype=np.float64))))
+    verts = np.vstack(verts_list)
+    bot_c = len(verts)
+    top_c = len(verts) + 1
+    verts = np.vstack((verts, [[0.0, 0.0, 0.0], [0.0, 0.0, h_collar + h_post]]))
+
+    faces_list: list[tuple[int, int, int]] = []
+    for ri in range(n_rings - 1):
+        b0 = ri * m
+        b1 = (ri + 1) * m
+        for j in range(m):
+            jn = (j + 1) % m
+            faces_list.append((b0 + j, b0 + jn, b1 + jn))
+            faces_list.append((b0 + j, b1 + jn, b1 + j))
+    top_base = (n_rings - 1) * m
+    for j in range(m):
+        jn = (j + 1) % m
+        faces_list.append((bot_c, jn, j))
+        faces_list.append((top_c, top_base + j, top_base + jn))
+
+    return verts, np.asarray(faces_list, dtype=np.int64)
+
+
+def test_r3_p1_1r_stepped_360_collar_kinked_v_bevels_fail_and_zero_se3_flips() -> None:
+    """R3 P1-1R: Stepped 360-deg collared scanbody with 15/30/45/60/90-deg V-bevel MUST FAIL with 0 SE(3) flips."""
+    for kink_deg in (15.0, 30.0, 45.0, 60.0, 90.0):
+        for asym in (0.0, 0.25):
+            v_sc, f_sc = _make_stepped_360_collar_v_bevel_scanbody(
+                r_post=3.0,
+                r_collar=2.2,
+                h_collar=3.0,
+                h_post=9.0,
+                x_cut=2.35,
+                kink_deg=kink_deg,
+                asymmetry=asym,
+            )
+            base = bite.evaluate_scanbody_mesh_geometry_qc(
+                v_sc,
+                f_sc,
+                expected_post_radius_mm=3.0,
+                radius_tol_mm=0.10,
+                min_post_height_mm=6.0,
+                min_flat_facet_area_mm2=4.0,
+                flat_planarity_tol_mm=0.02,
+            )
+            assert base.status == "FAIL", f"Collared V-bevel kink={kink_deg} asym={asym} falsely passed"
+            assert base.passed is False
+            assert base.flat_facet_normal_lps is None
+
+            if asym == 0.0:
+                for seed in range(6):
+                    pose = w80._rigid_1000mm(30 + seed)
+                    cur = bite.evaluate_scanbody_mesh_geometry_qc(
+                        frames.apply(pose, v_sc),
+                        f_sc,
+                        expected_post_radius_mm=3.0,
+                        radius_tol_mm=0.10,
+                        min_post_height_mm=6.0,
+                        min_flat_facet_area_mm2=4.0,
+                        flat_planarity_tol_mm=0.02,
+                    )
+                    assert cur.status == "FAIL"
+                    assert cur.passed is False
+                    assert cur.flat_facet_normal_lps is None
+                    assert cur.reasons == base.reasons
+
+
+def test_r3_p1_2r_allcaps_lowercase_concat_phi_and_embedded_f06_zero_echo() -> None:
+    """R3 P1-2R: Block ALL-CAPS/lowercase concatenated PHI & embedded F06 (0 echo) while keeping clean IDs."""
+    fid = np.eye(3, dtype=np.float64) * 10.0
+    plat = [0.0, 0.0, 0.0]
+    apex = [0.0, 0.0, 9.0]
+    ridge_pass, loop_pass = r94._sample_pass_ridge_and_loop()
+
+    blocked = [
+        ("SITEDOB=20000101", "20000101"),
+        ("SITEMRN88991", "88991"),
+        ("CASEDOB=20000101", "20000101"),
+        ("casedob=20000101", "20000101"),
+        ("casemrn=8899", "8899"),
+        ("MYFULLNAME=NGUYEN", "NGUYEN"),
+        ("MYNAME=NGUYEN", "NGUYEN"),
+        ("SITECCCD=12345678", "12345678"),
+        ("AccessionNumber-TEST", "AccessionNumber"),
+        ("StudyID-SYN", "StudyID"),
+        ("SITEhu_850", "850"),
+        ("SITEd2", "SITEd2"),
+    ]
+    for payload, secret in blocked:
+        with pytest.raises(nav_export.NavExportError) as nav_exc:
+            nav_export.verify_nav_fiducial_lever_arm_tre(
+                fid,
+                plat,
+                apex,
+                fle_rms_mm=0.2,
+                max_allowed_apex_tre_mm=1.0,
+                min_principal_radius_mm=1.0,
+                implant_id=payload,
+            )
+        assert payload not in str(nav_exc.value)
+        assert secret not in str(nav_exc.value)
+
+        with pytest.raises(rm.ResliceMeasureError) as rm_exc:
+            rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=payload)
+        assert payload not in str(rm_exc.value)
+        assert secret not in str(rm_exc.value)
+
+    # Clean ASCII IDs pass BOTH modules (including "adobe")
+    for ok_ascii in ("IMP-46", "site_16", "XNav_F1", "adobe"):
+        nav_ok = nav_export.verify_nav_fiducial_lever_arm_tre(
+            fid,
+            plat,
+            apex,
+            fle_rms_mm=0.2,
+            max_allowed_apex_tre_mm=1.0,
+            min_principal_radius_mm=1.0,
+            implant_id=ok_ascii,
+        )
+        assert nav_ok["implant_id"] == ok_ascii and nav_ok["phi_free"] is True
+        diag_ok = rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=ok_ascii)
+        assert diag_ok["site_id"] == ok_ascii and diag_ok["phi_free"] is True
+
+    # Clean Vietnamese technical string remains accepted on reslice_measure_step (not falsely flagged as HU)
+    vn_ok = rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id="huấn_luyện_mô_hình")
+    assert vn_ok["site_id"] == "huấn_luyện_mô_hình" and vn_ok["phi_free"] is True
 
 
 def test_python_39_ast_compatibility_for_all_v2_98_files() -> None:
