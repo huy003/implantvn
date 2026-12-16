@@ -462,9 +462,25 @@ def _compute_sequence_metrics(
     rpm_fracs = [_dec_frac(s.rpm) for s in steps]
     irrig_fracs = [_dec_frac(s.irrigation_clearance_radial_mm) for s in steps]
 
-    # Exact piecewise-constant stepped-cylinder axial grid for incremental removed volume.
+    # Exact piecewise-constant stepped-cylinder axial grid for incremental removed volume
+    # and effective apical/body cavity diameter verification.
     unique_depths = sorted({Fraction(0), *depth_fracs})
+    slab_max_d: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
     slab_max_d_sq: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
+
+    non_cs_depths = [depth_fracs[k] for k, st in enumerate(steps) if not st.is_countersink]
+    max_non_cs_depth_f: Optional[Fraction] = max(non_cs_depths) if non_cs_depths else None
+    max_non_cs_d_f: Optional[Fraction] = (
+        max(d_fracs[k] for k, st in enumerate(steps) if not st.is_countersink)
+        if non_cs_depths
+        else None
+    )
+    coronal_half_l_f = _HALF * planned_l_f
+    coronal_limit_f: Optional[Fraction] = (
+        min(coronal_half_l_f, _HALF * max_non_cs_depth_f)
+        if max_non_cs_depth_f is not None
+        else None
+    )
 
     step_jumps: List[float] = []
     step_d_sq_incs: List[float] = []
@@ -494,7 +510,8 @@ def _compute_sequence_metrics(
     total_d_sq_vol_f = Fraction(0)
     total_d_sq_vol_rpm_f = Fraction(0)
 
-    last_non_cs_d: Optional[Fraction] = None if steps[0].is_countersink else d_fracs[0]
+    last_non_cs_d: Optional[Fraction] = None
+    prev_was_valid_cs = False
 
     for i, step in enumerate(steps):
         d_f = d_fracs[i]
@@ -503,14 +520,8 @@ def _compute_sequence_metrics(
         rpm_f = rpm_fracs[i]
         irrig_f = irrig_fracs[i]
 
-        # Annular area increment & consecutive transitions
-        if i == 0:
-            ann_area = _canonical_float(d_sq_f, "step_annular_areas_mm2[0]") * _PI_OVER_4
-            if not math.isfinite(ann_area):
-                raise DrillSequenceQCError("step_annular_areas_mm2[0]: non-finite area")
-            step_annular_areas.append(0.0 if ann_area == 0.0 else ann_area)
-        else:
-            prev_step = steps[i - 1]
+        # Consecutive transitions
+        if i > 0:
             prev_d_f = d_fracs[i - 1]
             prev_d_sq_f = prev_d_f * prev_d_f
 
@@ -524,11 +535,6 @@ def _compute_sequence_metrics(
             )
             step_area_ratios.append(_canonical_float(ratio_f, f"step_area_removal_ratios[{i - 1}]"))
 
-            ann_area = _canonical_float(inc_d_sq_f, f"step_annular_areas_mm2[{i}]") * _PI_OVER_4
-            if not math.isfinite(ann_area):
-                raise DrillSequenceQCError(f"step_annular_areas_mm2[{i}]: non-finite area")
-            step_annular_areas.append(0.0 if ann_area == 0.0 else ann_area)
-
             if jump_f > max_positive_jump_f:
                 max_positive_jump_f = jump_f
             if ratio_f > max_positive_area_ratio_f:
@@ -536,37 +542,80 @@ def _compute_sequence_metrics(
             if jump_f > max_jump_thresh_f:
                 jump_ok = False
 
-            # Monotonic non-decreasing diameter check with explicit countersink exception.
-            if d_f < prev_d_f:
+        # Strictly coronal countersink rules + monotonic/jump/area-ratio progression checks.
+        cur_is_valid_cs = False
+        if step.is_countersink:
+            # Coronal countersink exception: must follow a non-countersink pilot drill,
+            # cannot be stacked consecutively, and must remain strictly coronal (shallower
+            # than planned implant length, full body depth, and coronal half-depth).
+            cur_is_valid_cs = (
+                (last_non_cs_d is not None)
+                and (i > 0 and not steps[i - 1].is_countersink)
+                and (max_non_cs_depth_f is not None)
+                and (coronal_limit_f is not None)
+                and (dep_f < planned_l_f)
+                and (dep_f < max_non_cs_depth_f)
+                and (dep_f <= coronal_limit_f)
+            )
+            if not cur_is_valid_cs:
+                monotonic_ok = False
+            if i > 0 and d_f < d_fracs[i - 1]:
+                monotonic_ok = False
+            if last_non_cs_d is not None:
+                cs_body_jump_f = d_f - last_non_cs_d
+                if cs_body_jump_f < 0:
+                    monotonic_ok = False
+                if cs_body_jump_f > max_positive_jump_f:
+                    max_positive_jump_f = cs_body_jump_f
+                if cs_body_jump_f > max_jump_thresh_f:
+                    jump_ok = False
+                cs_body_ratio_f = (d_sq_f - last_non_cs_d * last_non_cs_d) / d_sq_f
+                if cs_body_ratio_f > max_positive_area_ratio_f:
+                    max_positive_area_ratio_f = cs_body_ratio_f
+        else:
+            if i > 0 and d_f < d_fracs[i - 1]:
                 excused = (
-                    prev_step.is_countersink
-                    and (not step.is_countersink)
-                    and (last_non_cs_d is None or d_f >= last_non_cs_d)
+                    prev_was_valid_cs
+                    and (last_non_cs_d is not None)
+                    and (d_f >= last_non_cs_d)
                 )
                 if not excused:
                     monotonic_ok = False
+            if last_non_cs_d is not None:
+                non_cs_jump_f = d_f - last_non_cs_d
+                if non_cs_jump_f < 0:
+                    monotonic_ok = False
+                if non_cs_jump_f > max_positive_jump_f:
+                    max_positive_jump_f = non_cs_jump_f
+                if non_cs_jump_f > max_jump_thresh_f:
+                    jump_ok = False
+                non_cs_ratio_f = (d_sq_f - last_non_cs_d * last_non_cs_d) / d_sq_f
+                if non_cs_ratio_f > max_positive_area_ratio_f:
+                    max_positive_area_ratio_f = non_cs_ratio_f
+            last_non_cs_d = d_f
+        prev_was_valid_cs = cur_is_valid_cs
 
-            # Non-countersink progression must remain monotonic & bounded in jump even across
-            # an intervening shallow countersink drill.
-            if not step.is_countersink:
-                if last_non_cs_d is not None:
-                    non_cs_jump_f = d_f - last_non_cs_d
-                    if non_cs_jump_f < 0:
-                        monotonic_ok = False
-                    if non_cs_jump_f > max_positive_jump_f:
-                        max_positive_jump_f = non_cs_jump_f
-                    if non_cs_jump_f > max_jump_thresh_f:
-                        jump_ok = False
-                last_non_cs_d = d_f
-
-        # Exact stepped-cylinder incremental volume removed at step i.
+        # Exact stepped-cylinder incremental volume & non-negative effective annular area at step i.
         step_d_sq_vol_f = Fraction(0)
+        step_eff_inc_d_sq_f = Fraction(0)
         for s_idx in range(len(slab_max_d_sq)):
             z_lo = unique_depths[s_idx]
             z_hi = unique_depths[s_idx + 1]
             if z_hi <= dep_f and d_sq_f > slab_max_d_sq[s_idx]:
-                step_d_sq_vol_f += (d_sq_f - slab_max_d_sq[s_idx]) * (z_hi - z_lo)
+                slab_inc_d_sq = d_sq_f - slab_max_d_sq[s_idx]
+                if slab_inc_d_sq > step_eff_inc_d_sq_f:
+                    step_eff_inc_d_sq_f = slab_inc_d_sq
+                step_d_sq_vol_f += slab_inc_d_sq * (z_hi - z_lo)
+                slab_max_d[s_idx] = d_f
                 slab_max_d_sq[s_idx] = d_sq_f
+        ann_area = (
+            0.0
+            if step_eff_inc_d_sq_f == 0
+            else _canonical_float(step_eff_inc_d_sq_f, f"step_annular_areas_mm2[{i}]") * _PI_OVER_4
+        )
+        if not math.isfinite(ann_area):
+            raise DrillSequenceQCError(f"step_annular_areas_mm2[{i}]: non-finite area")
+        step_annular_areas.append(0.0 if ann_area == 0.0 else ann_area)
         step_d_sq_vol_rpm_f = step_d_sq_vol_f * rpm_f
         total_d_sq_vol_f += step_d_sq_vol_f
         total_d_sq_vol_rpm_f += step_d_sq_vol_rpm_f
@@ -620,9 +669,31 @@ def _compute_sequence_metrics(
         if rpm_f > max_rpm_f:
             rpm_ok = False
 
-    # Final osteotomy diameter check
-    final_d_f = d_fracs[-1]
-    final_diameter_ok = min_allowed_final_f <= final_d_f <= max_allowed_final_f
+    # Effective full-depth / apical osteotomy body diameter check:
+    # Requires at least one non-countersink body drill reaching max_depth_f; checks both the
+    # deepest apical slab diameter and that no drill over-prepared the apical body zone (or
+    # any non-countersink body drill exceeded max_allowed_final_f).
+    has_non_cs_reaching_max_depth = any(
+        (not st.is_countersink) and depth_fracs[k] == max_depth_f
+        for k, st in enumerate(steps)
+    )
+    if (not has_non_cs_reaching_max_depth) or (coronal_limit_f is None) or (max_non_cs_d_f is None):
+        final_d_f: Optional[Fraction] = None
+        final_diameter_ok = False
+    else:
+        apical_d_f = slab_max_d[-1]
+        apical_body_slabs = [
+            slab_max_d[s_idx]
+            for s_idx in range(len(slab_max_d))
+            if unique_depths[s_idx + 1] > coronal_limit_f
+        ]
+        apical_body_d_max_f = max(apical_body_slabs) if apical_body_slabs else apical_d_f
+        overprep_d_f = apical_body_d_max_f if apical_body_d_max_f > max_non_cs_d_f else max_non_cs_d_f
+        final_d_f = overprep_d_f if overprep_d_f > max_allowed_final_f else apical_d_f
+        final_diameter_ok = (
+            (min_allowed_final_f <= apical_d_f <= max_allowed_final_f)
+            and (overprep_d_f <= max_allowed_final_f)
+        )
 
     cum_vol = (
         0.0
@@ -673,7 +744,9 @@ def _compute_sequence_metrics(
         "step_removed_volumes_mm3": tuple(step_removed_vols),
         "step_energy_indices_mm3_rpm": tuple(step_energy_indices),
         "sleeve_radial_clearances_mm": tuple(sleeve_clearances),
-        "final_diameter_mm": _canonical_float(final_d_f, "final_diameter_mm"),
+        "final_diameter_mm": (
+            None if final_d_f is None else _canonical_float(final_d_f, "final_diameter_mm")
+        ),
         "min_allowed_final_diameter_mm": min_allowed_final_mm,
         "max_allowed_final_diameter_mm": max_allowed_final_mm,
         "max_diameter_step_jump_mm_measured": _canonical_float(

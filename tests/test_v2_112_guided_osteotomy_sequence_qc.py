@@ -25,8 +25,9 @@ import copy
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -376,11 +377,31 @@ def test_05_explicit_countersink_exception_and_anti_bypass() -> None:
     assert qc_mid.passed is True
     assert qc_mid.monotonic_diameter_passed is True
     assert qc_mid.diameter_step_jump_passed is True
+    assert qc_mid.final_diameter_mm == 3.5
+    assert all(a >= 0.0 for a in qc_mid.step_annular_areas_mm2)
     # Exact stepped cavity volume: 3.8mm across [0,3] + 3.5mm across [3,10]
     exp_vol = (math.pi / 4.0) * ((3.8 ** 2) * 3.0 + (3.5 ** 2) * 7.0)
     assert math.isclose(qc_mid.cumulative_removed_volume_mm3, exp_vol, rel_tol=1e-14)
 
-    # 2) Opening countersink before pilot -> PASS
+    # 2) Valid terminal coronal countersink after full-depth body drills -> PASS
+    steps_cs_term = (
+        _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+        _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+        _make_step(3, "FINAL-35", 3.5, 10.0, 3.7, 600.0, True, 0.15),
+        _make_step(4, "CSK-42", 4.2, 2.5, 4.4, 500.0, True, 0.15, is_countersink=True),
+    )
+    qc_term = evaluate_guided_osteotomy_sequence_qc(
+        steps_cs_term,
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=0.8),
+    )
+    assert qc_term.passed is True
+    assert qc_term.final_diameter_mm == 3.5
+    assert all(a >= 0.0 for a in qc_term.step_annular_areas_mm2)
+
+    # 2b) Opening countersink before any non-countersink pilot drill -> FAIL (strictly coronal rule)
     steps_cs_open = (
         _make_step(1, "CSK-36", 3.6, 2.5, 3.8, 500.0, True, 0.15, is_countersink=True),
         _make_step(2, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
@@ -394,7 +415,8 @@ def test_05_explicit_countersink_exception_and_anti_bypass() -> None:
         max_apical_overdrill_allowance_mm=0.0,
         thresholds=_default_thresholds(max_diameter_step_jump_mm=0.8),
     )
-    assert qc_open.passed is True
+    assert qc_open.passed is False
+    assert qc_open.failure_reasons == ("NON_MONOTONIC_DIAMETER",)
 
     # 3) Anti-bypass: cannot hide a non-countersink diameter jump > max_jump behind a shallow countersink!
     steps_bypass_jump = (
@@ -429,7 +451,7 @@ def test_05_explicit_countersink_exception_and_anti_bypass() -> None:
     assert qc_bd.passed is False
     assert "NON_MONOTONIC_DIAMETER" in qc_bd.failure_reasons
 
-    # 5) Consecutive narrowing countersinks still fail NON_MONOTONIC_DIAMETER.
+    # 5) Consecutive countersinks without any non-countersink body drill fail closed.
     steps_two_cs = (
         _make_step(1, "CSK-40", 4.0, 2.5, 4.2, 500.0, True, 0.15, is_countersink=True),
         _make_step(2, "CSK-36", 3.6, 2.5, 3.8, 500.0, True, 0.15, is_countersink=True),
@@ -441,7 +463,8 @@ def test_05_explicit_countersink_exception_and_anti_bypass() -> None:
         max_apical_overdrill_allowance_mm=0.0,
         thresholds=_default_thresholds(max_diameter_step_jump_mm=1.0),
     )
-    assert qc_2cs.failure_reasons == ("NON_MONOTONIC_DIAMETER",)
+    assert qc_2cs.final_diameter_mm is None
+    assert qc_2cs.failure_reasons == ("NON_MONOTONIC_DIAMETER", "FINAL_DIAMETER_OUT_OF_RANGE")
 
 
 # =============================================================================
@@ -1519,3 +1542,433 @@ def test_19_zero_based_gap_indices_caller_list_mutation_and_dup_non_ordered() ->
     assert diag_e["blocking_reasons"] == ["EMPTY_SEQUENCE"]
     validate_clean_nested_payload(diag_e)
     json.dumps(diag_e, allow_nan=False, ensure_ascii=False)
+
+
+# =============================================================================
+# 9. AUDIT-V2112 R2 regression proofs (P1-1, P1-2, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def _find_demo_bundles_dir() -> Optional[Path]:
+    repo_root = Path(__file__).resolve().parents[1]
+    env_dir = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    candidates: List[Path] = []
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.append(repo_root / "outputs" / "demo_bundles")
+    candidates.append(repo_root.parent.parent / "implantvn" / "outputs" / "demo_bundles")
+    for cand in candidates:
+        if (cand / "real_lower" / "manifest.json").is_file() and (
+            cand / "real_upper" / "manifest.json"
+        ).is_file():
+            return cand
+    return None
+
+
+def test_20_r2_p1_1_countersink_full_depth_stacked_opening_and_re_stacked_rejected() -> None:
+    t_10 = _default_thresholds(max_diameter_step_jump_mm=1.0)
+    t_08 = _default_thresholds(max_diameter_step_jump_mm=0.8)
+
+    # P1-1(a): Full-depth CSK 4.8(10mm) sandwiched between 3.8(10) and 3.8(10)
+    qc_a = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(2, "CSK-48", 4.8, 10.0, 5.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(3, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P11A",
+    )
+    assert qc_a.passed is False
+    assert qc_a.final_diameter_mm == 4.8
+    assert "NON_MONOTONIC_DIAMETER" in qc_a.failure_reasons
+    assert "FINAL_DIAMETER_OUT_OF_RANGE" in qc_a.failure_reasons
+    diag_a = guided_osteotomy_sequence_diagnostics(qc_a, case_tag="r2_p11a")
+    assert diag_a["overall_status"] == "FAIL"
+
+    # P1-1(b): Stacked full-depth CSK 4.8(10)->5.8(10)->6.8(10)->3.8(10)
+    qc_b = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(2, "CSK-48", 4.8, 10.0, 5.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(3, "CSK-58", 5.8, 10.0, 6.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(4, "CSK-68", 6.8, 10.0, 7.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(5, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P11B",
+    )
+    assert qc_b.passed is False
+    assert qc_b.final_diameter_mm == 6.8
+    assert qc_b.max_diameter_step_jump_mm_measured == 3.0
+    assert qc_b.failure_reasons == (
+        "NON_MONOTONIC_DIAMETER",
+        "DIAMETER_STEP_JUMP_EXCEEDED",
+        "FINAL_DIAMETER_OUT_OF_RANGE",
+    )
+    diag_b = guided_osteotomy_sequence_diagnostics(qc_b, case_tag="r2_p11b")
+    assert diag_b["overall_status"] == "FAIL"
+
+    # P1-1(c): Opening full-depth CSK 12.0(10)->2.0(10)->2.8(10)->3.6(10)
+    qc_c = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "CSK-120", 12.0, 10.0, 12.2, 400.0, True, 0.15, is_countersink=True),
+            _make_step(2, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(3, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(4, "FINAL-36", 3.6, 10.0, 3.8, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_08,
+        site_id="IMP-P11C",
+    )
+    assert qc_c.passed is False
+    assert qc_c.final_diameter_mm == 12.0
+    assert "NON_MONOTONIC_DIAMETER" in qc_c.failure_reasons
+    assert "FINAL_DIAMETER_OUT_OF_RANGE" in qc_c.failure_reasons
+    diag_c = guided_osteotomy_sequence_diagnostics(qc_c, case_tag="r2_p11c")
+    assert diag_c["overall_status"] == "FAIL"
+
+    # Near-full-depth & beyond-coronal-half countersinks (9.99 mm and 5.01 mm on 10 mm implant) -> FAIL
+    for deep_cs_mm in (9.99, 5.01):
+        qc_deep = evaluate_guided_osteotomy_sequence_qc(
+            (
+                _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+                _make_step(2, "CSK-48", 4.8, deep_cs_mm, 5.0, 500.0, True, 0.15, is_countersink=True),
+                _make_step(3, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            ),
+            planned_implant_diameter_mm=4.0,
+            planned_implant_length_mm=10.0,
+            max_apical_overdrill_allowance_mm=0.0,
+            thresholds=t_10,
+        )
+        assert qc_deep.passed is False
+        assert qc_deep.final_diameter_mm == 4.8
+        assert "NON_MONOTONIC_DIAMETER" in qc_deep.failure_reasons
+        assert "FINAL_DIAMETER_OUT_OF_RANGE" in qc_deep.failure_reasons
+        assert guided_osteotomy_sequence_diagnostics(qc_deep)["overall_status"] == "FAIL"
+
+    # Stacked shallow countersinks & interleaved re-stacked countersinks -> FAIL
+    qc_stack_shallow = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(2, "CSK-48", 4.8, 3.0, 5.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(3, "CSK-58", 5.8, 3.0, 6.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(4, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+    )
+    assert qc_stack_shallow.passed is False
+    assert qc_stack_shallow.failure_reasons == ("NON_MONOTONIC_DIAMETER", "DIAMETER_STEP_JUMP_EXCEEDED")
+
+    qc_interleaved = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(2, "CSK-48", 4.8, 3.0, 5.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(3, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(4, "CSK-58", 5.8, 3.0, 6.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(5, "BODY-38C", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+    )
+    assert qc_interleaved.passed is False
+    assert qc_interleaved.max_diameter_step_jump_mm_measured == 2.0
+    assert qc_interleaved.failure_reasons == ("DIAMETER_STEP_JUMP_EXCEEDED",)
+    assert guided_osteotomy_sequence_diagnostics(qc_interleaved)["overall_status"] == "FAIL"
+
+
+def test_21_r2_p1_2_shallow_terminal_countersink_and_shallow_final_drill_rejected() -> None:
+    t_10 = _default_thresholds(max_diameter_step_jump_mm=1.0)
+
+    # P1-2(a): 2.0(10)->2.8(10)->CSK 3.8(1.0) -> apical body only 2.8 mm < 3.5 mm!
+    qc_a = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "CSK-38", 3.8, 1.0, 4.0, 500.0, True, 0.15, is_countersink=True),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P12A",
+    )
+    assert qc_a.passed is False
+    assert qc_a.final_diameter_mm == 2.8
+    assert qc_a.final_diameter_passed is False
+    assert qc_a.failure_reasons == ("FINAL_DIAMETER_OUT_OF_RANGE",)
+    assert guided_osteotomy_sequence_diagnostics(qc_a)["overall_status"] == "FAIL"
+
+    # P1-2(b): Single-step [CSK 3.8(1.0)] -> no non-countersink body drill at all!
+    qc_b = evaluate_guided_osteotomy_sequence_qc(
+        (_make_step(1, "CSK-38", 3.8, 1.0, 4.0, 500.0, True, 0.15, is_countersink=True),),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P12B",
+    )
+    assert qc_b.passed is False
+    assert qc_b.final_diameter_mm is None
+    assert qc_b.final_diameter_passed is False
+    assert qc_b.failure_reasons == ("NON_MONOTONIC_DIAMETER", "FINAL_DIAMETER_OUT_OF_RANGE")
+    diag_b = guided_osteotomy_sequence_diagnostics(qc_b)
+    assert diag_b["overall_status"] == "FAIL"
+    assert diag_b["sites"][0]["final_diameter_mm"] is None
+
+    # P1-2(c): 2.0(10)->2.8(10)->FINAL 3.8(0.5) (non-countersink shallow final drill!)
+    qc_c = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "FINAL-38", 3.8, 0.5, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P12C",
+    )
+    assert qc_c.passed is False
+    assert qc_c.final_diameter_mm == 2.8
+    assert qc_c.final_diameter_passed is False
+    assert qc_c.failure_reasons == ("FINAL_DIAMETER_OUT_OF_RANGE",)
+    assert guided_osteotomy_sequence_diagnostics(qc_c)["overall_status"] == "FAIL"
+
+    # Bonus: Non-countersink shallow over-prep 4.8(4.0) after 3.8(10.0) -> FAIL
+    qc_d = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "BODY-38", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(4, "OVER-48", 4.8, 4.0, 5.0, 500.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=t_10,
+        site_id="IMP-P12D",
+    )
+    assert qc_d.passed is False
+    assert qc_d.final_diameter_mm == 4.8
+    assert qc_d.failure_reasons == ("FINAL_DIAMETER_OUT_OF_RANGE",)
+    assert guided_osteotomy_sequence_diagnostics(qc_d)["overall_status"] == "FAIL"
+
+
+def test_22_r2_p2_1_intervening_countersink_area_ratio_and_non_negative_annular_area() -> None:
+    # 1) 2.0(10)->CSK 2.5(2.0)->3.5(10): body ratio (3.5^2 - 2.0^2)/3.5^2 = 8.25/12.25 = 33/49
+    qc_ratio = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "CSK-25", 2.5, 2.0, 2.7, 600.0, True, 0.15, is_countersink=True),
+            _make_step(3, "FINAL-35", 3.5, 10.0, 3.7, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=1.5),
+        site_id="IMP-P21A",
+    )
+    assert qc_ratio.passed is True
+    assert qc_ratio.max_diameter_step_jump_mm_measured == 1.5
+    assert math.isclose(qc_ratio.max_area_removal_ratio_measured or 0.0, 33.0 / 49.0, rel_tol=1e-15)
+    assert all(a >= 0.0 for a in qc_ratio.step_annular_areas_mm2)
+    diag_r = guided_osteotomy_sequence_diagnostics(qc_ratio)
+    assert diag_r["overall_status"] == "PASS"
+    assert math.isclose(diag_r["max_area_removal_ratio_measured"], 33.0 / 49.0, rel_tol=1e-15)
+
+    # 2) Valid mid-countersink 2.0->2.8->CSK 3.8(3)->3.5(10): step 3 annular area MUST be positive!
+    qc_mid = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "CSK-38", 3.8, 3.0, 4.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(4, "FINAL-35", 3.5, 10.0, 3.7, 500.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=1.0),
+        site_id="IMP-P21B",
+    )
+    assert qc_mid.passed is True
+    assert all(a >= 0.0 for a in qc_mid.step_annular_areas_mm2)
+    exp_ann_3 = (math.pi / 4.0) * (3.5 ** 2 - 2.8 ** 2)
+    assert math.isclose(qc_mid.step_annular_areas_mm2[3], exp_ann_3, rel_tol=1e-14)
+    assert math.isclose(qc_mid.step_annular_areas_mm2[3] * 7.0, qc_mid.step_removed_volumes_mm3[3], rel_tol=1e-14)
+    diag_m = guided_osteotomy_sequence_diagnostics(qc_mid)
+    assert diag_m["overall_status"] == "PASS"
+    assert all(a >= 0.0 for a in diag_m["sites"][0]["step_annular_areas_mm2"])
+
+
+def test_23_r2_p2_2_review_graph_evil_str_keys_and_p3_1_duplicate_site_id() -> None:
+    qc_46 = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id="IMP-46",
+    )
+    qc_46_copy = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id="IMP-46",
+    )
+    qc_47 = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id="IMP-47",
+    )
+
+    # P2-2: EvilStr keys in ReviewGraph.__dict__ ("a" or "log") rejected cleanly with 0 echo
+    for evil_key_name in ("a", "log"):
+        rg_bad = ReviewGraph()
+        rg_bad.add(Artifact("implant", "plan"))
+        d = object.__getattribute__(rg_bad, "__dict__")
+        val = d.pop(evil_key_name)
+        d[_EvilStr(evil_key_name)] = val
+        with pytest.raises(DrillSequenceQCStepError) as exc_rg:
+            guided_osteotomy_sequence_diagnostics(qc_46, review_graph=rg_bad)
+        assert "NguyenVanA" not in str(exc_rg.value)
+
+    # P2-2: EvilStr keys in Artifact.__dict__ ("state" or extra key) rejected cleanly with 0 echo
+    rg_art_state = ReviewGraph()
+    art1 = Artifact("implant", "plan")
+    rg_art_state.add(art1)
+    ad1 = object.__getattribute__(art1, "__dict__")
+    st_val = ad1.pop("state")
+    ad1[_EvilStr("state")] = st_val
+    with pytest.raises(DrillSequenceQCStepError) as exc_as:
+        guided_osteotomy_sequence_diagnostics(qc_46, review_graph=rg_art_state)
+    assert "NguyenVanA" not in str(exc_as.value)
+
+    rg_art_extra = ReviewGraph()
+    art2 = Artifact("implant", "plan")
+    rg_art_extra.add(art2)
+    object.__getattribute__(art2, "__dict__")[_EvilStr("extra")] = 1
+    with pytest.raises(DrillSequenceQCStepError) as exc_ae:
+        guided_osteotomy_sequence_diagnostics(qc_46, review_graph=rg_art_extra)
+    assert "NguyenVanA" not in str(exc_ae.value)
+
+    # P3-1: Duplicate site_id rejected in multi-site diagnostics (same object & distinct objects)
+    for dup_batch in ([qc_46, qc_46], (qc_46, qc_46_copy)):
+        with pytest.raises(DrillSequenceQCStepError):
+            guided_osteotomy_sequence_diagnostics(dup_batch)
+
+    # Distinct site_ids PASS cleanly
+    diag_pair = guided_osteotomy_sequence_diagnostics([qc_46, qc_47], case_tag="multi_distinct")
+    assert diag_pair["overall_status"] == "PASS"
+    assert diag_pair["site_count"] == 2
+
+
+@pytest.mark.parametrize(("case_key", "fdi"), [("real_lower", 46), ("real_upper", 16)])
+def test_24_r2_p3_2_real_lower_and_real_upper_bundle_qc_and_review_graph(
+    case_key: str,
+    fdi: int,
+) -> None:
+    bundle_root = _find_demo_bundles_dir()
+    if bundle_root is None:
+        pytest.skip("real_lower/real_upper demo bundles not available in environment")
+    if not _HAS_PYDICOM:
+        pytest.skip("pydicom not installed in minimal test runtime")
+
+    from slicer.ImplantVN.ImplantVNLib.logic.real_sample import load_real_bundle
+
+    bundle = load_real_bundle(bundle_root / case_key)
+    assert bundle.case_key == case_key
+    assert bundle.volume_data.ndim == 3
+    assert all(dim > 0 for dim in bundle.volume_data.shape)
+    affine = np.asarray(bundle.volume_affine_lps, dtype=np.float64)
+    assert affine.shape == (4, 4)
+    voxel_z_mm = float(np.linalg.norm(affine[:3, 2]))
+    fov_z_mm = voxel_z_mm * float(bundle.volume_data.shape[0])
+    assert math.isfinite(fov_z_mm) and fov_z_mm > 15.0
+
+    # Standard 4-step progression + valid terminal coronal countersink site on real clinical bundle
+    qc_std = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id=f"{case_key}_IMP_{fdi}",
+    )
+    qc_csk = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "TWIST-28", 2.8, 10.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "FINAL-35", 3.5, 10.0, 3.7, 600.0, True, 0.15),
+            _make_step(4, "CSK-42", 4.2, 2.5, 4.4, 500.0, True, 0.15, is_countersink=True),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id=f"{case_key}_IMP_{fdi}_CSK",
+    )
+    assert qc_std.passed is True
+    assert qc_csk.passed is True
+    assert qc_csk.final_diameter_mm == 3.5
+
+    # ReviewGraph remains 100% immutable across chairside diagnostics
+    rg = ReviewGraph()
+    rg.add(Artifact("implant_plan", f"site_{fdi}"))
+    snap_a = copy.deepcopy(rg.a)
+    snap_log = copy.deepcopy(rg.log)
+
+    diag = guided_osteotomy_sequence_diagnostics(
+        [qc_std, qc_csk],
+        case_tag=f"{case_key}_osteotomy_qc",
+        review_graph=rg,
+    )
+    assert diag["overall_status"] == "PASS"
+    assert diag["site_count"] == 2
+    assert diag["evidence_tier"] == "ESTIMATED"
+    assert diag["review_mode"] == "draft_ai"
+    assert diag["requires_doctor_confirmation"] is True
+    assert diag["phi_free"] is True
+    assert diag["review_graph_mutated"] is False
+    assert rg.a == snap_a
+    assert rg.log == snap_log
+    validate_clean_nested_payload(diag)
+    json.dumps(diag, allow_nan=False, ensure_ascii=False)
+
+    # Adversarial full-depth CSK bypass fails closed on the same real case
+    qc_bad = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "BODY-38A", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+            _make_step(2, "CSK-48", 4.8, 10.0, 5.0, 500.0, True, 0.15, is_countersink=True),
+            _make_step(3, "BODY-38B", 3.8, 10.0, 4.0, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=1.0),
+        site_id=f"{case_key}_IMP_{fdi}_BAD",
+    )
+    assert qc_bad.passed is False
+    assert "NON_MONOTONIC_DIAMETER" in qc_bad.failure_reasons
+    assert "FINAL_DIAMETER_OUT_OF_RANGE" in qc_bad.failure_reasons
+    assert guided_osteotomy_sequence_diagnostics(qc_bad, review_graph=rg)["overall_status"] == "FAIL"
+    assert rg.a == snap_a
+    assert rg.log == snap_log

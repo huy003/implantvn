@@ -165,7 +165,11 @@ def _inspect_review_graph_readonly(review_graph: Optional[Any]) -> Optional[Dict
         rg_dict = object.__getattribute__(review_graph, "__dict__")
     except AttributeError:
         raise DrillSequenceQCStepError("review_graph missing __dict__") from None
-    if type(rg_dict) is not dict or set(rg_dict.keys()) != {"a", "log"}:
+    if (
+        type(rg_dict) is not dict
+        or not all(type(k) is str for k in rg_dict.keys())
+        or set(rg_dict.keys()) != {"a", "log"}
+    ):
         raise DrillSequenceQCStepError("review_graph has unexpected attributes")
     artifacts = rg_dict["a"]
     log_entries = rg_dict["log"]
@@ -177,7 +181,11 @@ def _inspect_review_graph_readonly(review_graph: Optional[Any]) -> Optional[Dict
         if type(aid) is not str or type(art) is not _ART_CLS:
             raise DrillSequenceQCStepError("review_graph contains invalid artifact entry")
         art_dict = object.__getattribute__(art, "__dict__")
-        if type(art_dict) is not dict or "state" not in art_dict:
+        if (
+            type(art_dict) is not dict
+            or not all(type(k) is str for k in art_dict.keys())
+            or "state" not in art_dict
+        ):
             raise DrillSequenceQCStepError("review_graph artifact missing state")
         st = art_dict["state"]
         if type(st) is not str or st not in _RG_ALLOWED_STATES:
@@ -391,8 +399,24 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         rpm_fs = [_dec_frac(s["rpm"]) for s in step_snaps]
         irr_fs = [_dec_frac(s["irrigation_clearance_radial_mm"]) for s in step_snaps]
 
+        planned_l_f = _dec_frac(planned_l)
         unique_z = sorted({Fraction(0), *dep_fs})
+        slab_d: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
         slab_d2: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
+
+        non_cs_depths = [dep_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"]]
+        max_non_cs_dep_f: Optional[Fraction] = max(non_cs_depths) if non_cs_depths else None
+        max_non_cs_d_f: Optional[Fraction] = (
+            max(d_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"])
+            if non_cs_depths
+            else None
+        )
+        coronal_half_l_f = _HALF * planned_l_f
+        coronal_limit_f: Optional[Fraction] = (
+            min(coronal_half_l_f, _HALF * max_non_cs_dep_f)
+            if max_non_cs_dep_f is not None
+            else None
+        )
 
         jumps_l: List[float] = []
         d_sq_l: List[float] = []
@@ -420,7 +444,8 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         all_irr = True
         tot_d2v = Fraction(0)
         tot_d2vr = Fraction(0)
-        last_non_cs: Optional[Fraction] = None if step_snaps[0]["is_countersink"] else d_fs[0]
+        last_non_cs: Optional[Fraction] = None
+        prev_was_valid_cs = False
 
         for k, s in enumerate(step_snaps):
             df = d_fs[k]
@@ -429,10 +454,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             rpmf = rpm_fs[k]
             irrf = irr_fs[k]
 
-            if k == 0:
-                ann_l.append(_canon_float(d2f, f"{prefix}.annular[0]") * _PI_OVER_4)
-            else:
-                prev_s = step_snaps[k - 1]
+            if k > 0:
                 prev_df = d_fs[k - 1]
                 prev_d2f = prev_df * prev_df
                 jf = df - prev_df
@@ -442,8 +464,6 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
                 jumps_l.append(_canon_float(jf, f"{prefix}.jump[{k - 1}]"))
                 d_sq_l.append(_canon_float(incf, f"{prefix}.d_sq[{k - 1}]"))
                 ratios_l.append(_canon_float(ratf, f"{prefix}.ratio[{k - 1}]"))
-                ann_v = _canon_float(incf, f"{prefix}.annular[{k}]") * _PI_OVER_4
-                ann_l.append(0.0 if ann_v == 0.0 else ann_v)
 
                 if jf > max_pos_jump_f:
                     max_pos_jump_f = jf
@@ -451,30 +471,70 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
                     max_pos_ratio_f = ratf
                 if jf > max_jump_f:
                     jump_ok = False
-                if df < prev_df:
+
+            cur_valid_cs = False
+            if s["is_countersink"]:
+                cur_valid_cs = (
+                    (last_non_cs is not None)
+                    and (k > 0 and not step_snaps[k - 1]["is_countersink"])
+                    and (max_non_cs_dep_f is not None)
+                    and (coronal_limit_f is not None)
+                    and (depf < planned_l_f)
+                    and (depf < max_non_cs_dep_f)
+                    and (depf <= coronal_limit_f)
+                )
+                if not cur_valid_cs:
+                    mono_ok = False
+                if k > 0 and df < d_fs[k - 1]:
+                    mono_ok = False
+                if last_non_cs is not None:
+                    cs_jump = df - last_non_cs
+                    if cs_jump < 0:
+                        mono_ok = False
+                    if cs_jump > max_pos_jump_f:
+                        max_pos_jump_f = cs_jump
+                    if cs_jump > max_jump_f:
+                        jump_ok = False
+                    cs_rat = (d2f - last_non_cs * last_non_cs) / d2f
+                    if cs_rat > max_pos_ratio_f:
+                        max_pos_ratio_f = cs_rat
+            else:
+                if k > 0 and df < d_fs[k - 1]:
                     excused = (
-                        prev_s["is_countersink"]
-                        and (not s["is_countersink"])
-                        and (last_non_cs is None or df >= last_non_cs)
+                        prev_was_valid_cs
+                        and (last_non_cs is not None)
+                        and (df >= last_non_cs)
                     )
                     if not excused:
                         mono_ok = False
-                if not s["is_countersink"]:
-                    if last_non_cs is not None:
-                        nc_jump = df - last_non_cs
-                        if nc_jump < 0:
-                            mono_ok = False
-                        if nc_jump > max_pos_jump_f:
-                            max_pos_jump_f = nc_jump
-                        if nc_jump > max_jump_f:
-                            jump_ok = False
-                    last_non_cs = df
+                if last_non_cs is not None:
+                    nc_jump = df - last_non_cs
+                    if nc_jump < 0:
+                        mono_ok = False
+                    if nc_jump > max_pos_jump_f:
+                        max_pos_jump_f = nc_jump
+                    if nc_jump > max_jump_f:
+                        jump_ok = False
+                    nc_rat = (d2f - last_non_cs * last_non_cs) / d2f
+                    if nc_rat > max_pos_ratio_f:
+                        max_pos_ratio_f = nc_rat
+                last_non_cs = df
+            prev_was_valid_cs = cur_valid_cs
 
             step_d2v = Fraction(0)
+            step_eff_d2 = Fraction(0)
             for z_i in range(len(slab_d2)):
                 if unique_z[z_i + 1] <= depf and d2f > slab_d2[z_i]:
-                    step_d2v += (d2f - slab_d2[z_i]) * (unique_z[z_i + 1] - unique_z[z_i])
+                    slab_inc = d2f - slab_d2[z_i]
+                    if slab_inc > step_eff_d2:
+                        step_eff_d2 = slab_inc
+                    step_d2v += slab_inc * (unique_z[z_i + 1] - unique_z[z_i])
+                    slab_d[z_i] = df
                     slab_d2[z_i] = d2f
+            ann_v = 0.0 if step_eff_d2 == 0 else _canon_float(step_eff_d2, f"{prefix}.annular[{k}]") * _PI_OVER_4
+            if not math.isfinite(ann_v):
+                raise DrillSequenceQCStepError(f"{prefix}.annular[{k}]: non-finite area")
+            ann_l.append(0.0 if ann_v == 0.0 else ann_v)
             step_d2vr = step_d2v * rpmf
             tot_d2v += step_d2v
             tot_d2vr += step_d2vr
@@ -509,8 +569,27 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             if rpmf > max_rpm_f:
                 rpm_ok = False
 
-        final_d_f = d_fs[-1]
-        final_ok = min_allowed_final_f <= final_d_f <= max_allowed_final_f
+        has_non_cs_max_dep = any(
+            (not sn["is_countersink"]) and dep_fs[idx_s] == max_dep_obs_f
+            for idx_s, sn in enumerate(step_snaps)
+        )
+        if (not has_non_cs_max_dep) or (coronal_limit_f is None) or (max_non_cs_d_f is None):
+            final_d_f: Optional[Fraction] = None
+            final_ok = False
+        else:
+            apical_d_f = slab_d[-1]
+            apical_body_slabs = [
+                slab_d[z_i]
+                for z_i in range(len(slab_d))
+                if unique_z[z_i + 1] > coronal_limit_f
+            ]
+            apical_body_max_f = max(apical_body_slabs) if apical_body_slabs else apical_d_f
+            overprep_d_f = apical_body_max_f if apical_body_max_f > max_non_cs_d_f else max_non_cs_d_f
+            final_d_f = overprep_d_f if overprep_d_f > max_allowed_final_f else apical_d_f
+            final_ok = (
+                (min_allowed_final_f <= apical_d_f <= max_allowed_final_f)
+                and (overprep_d_f <= max_allowed_final_f)
+            )
 
         r_list: List[str] = []
         if not mono_ok:
@@ -543,7 +622,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         exp_vols = tuple(vols_l)
         exp_energies = tuple(en_l)
         exp_sleeve_clrs = tuple(rc_l)
-        exp_final_d = _canon_float(final_d_f, f"{prefix}.final_diameter_mm")
+        exp_final_d = None if final_d_f is None else _canon_float(final_d_f, f"{prefix}.final_diameter_mm")
         exp_max_jump_m = _canon_float(max_pos_jump_f, f"{prefix}.max_jump")
         exp_max_ratio_m = _canon_float(max_pos_ratio_f, f"{prefix}.max_ratio")
         exp_max_depth_m = _canon_float(max_dep_obs_f, f"{prefix}.max_depth")
@@ -705,9 +784,14 @@ def guided_osteotomy_sequence_diagnostics(
         )
 
     serialized_sites: List[Dict[str, Any]] = []
+    seen_site_ids: Set[str] = set()
     reason_set: Set[str] = set()
     for idx, qc in enumerate(items):
         site_dict, site_reasons = _verify_and_serialize_site_qc(qc, idx)
+        sid = site_dict["site_id"]
+        if sid in seen_site_ids:
+            raise DrillSequenceQCStepError(f"qc_results[{idx}]: duplicate site_id rejected")
+        seen_site_ids.add(sid)
         serialized_sites.append(site_dict)
         reason_set.update(site_reasons)
 
