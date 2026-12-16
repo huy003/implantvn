@@ -1596,3 +1596,40 @@ def test_r2_p2_2_mro_property_descriptor_and_evaluate_spec_validate_monkeypatch_
         evaluate_immediate_socket_engagement_qc(
             bone, void, origin, spacing, direction, spec, thresholds=forged_thr, bone_geometry_certified=True,
         )
+
+
+def test_r3_p1_1r_interpunct_bullet_and_vietnamese_gray_value_f06_blocked() -> None:
+    """Close AUDIT-V2111R P1-1R: interpunct/bullet F06 spoofs and Vietnamese gray-value phrases blocked 0-echo."""
+    r3_blocked = (
+        "850 H\u00b7U",
+        "\u0110\u1ed9 x\u00e1m: 850",
+        "H\u2022U",
+        "G\u00b7V_850",
+        "D\u00b72",
+        "Gi\u00e1 tr\u1ecb x\u00e1m 850",
+        "\u0111\u1ed9 x\u00e1m",
+        "do_xam_850",
+        "xam 850",
+        "850 H\u2219U",
+        "H\u2027U",
+        "H\u30fbU",
+        "H\uff65U",
+    )
+    for payload in r3_blocked:
+        with pytest.raises(SocketEngagementError) as e1:
+            _make_standard_spec(site_id=payload)
+        assert payload not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(SocketEngagementStepError) as e2:
+            immediate_socket_engagement_diagnostics(None, case_tag=payload)
+        assert payload not in str(e2.value) and e2.value.__cause__ is None
+
+    clean_19 = (
+        "IMP-46", "QUAD_1", "QUAD1", "QUAD-1", "ID_1", "CAD2", "MOD1", "END4", "GUIDED2",
+        "mand_1", "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh", "thu_nghiem_1", "chu_vi_1", "adobe",
+        "Site-11.A", "BUILD_1", "GRID_3", "FIELD_1", "SEED_2",
+    )
+    for label in clean_19:
+        assert _make_standard_spec(site_id=label).site_id == label
+        diag = immediate_socket_engagement_diagnostics(None, case_tag=label)
+        assert diag["case_tag"] == label and diag["phi_free"] is True
