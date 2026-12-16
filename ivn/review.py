@@ -12,6 +12,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from ivn.phi_f06_guard import _CONFUSABLE_MAP
+
 ALLOWED = {
     "draft_ai": {"under_review", "edited_by_clinician", "rejected"},
     "edited_by_clinician": {"under_review"},
@@ -27,11 +29,12 @@ class ReviewError(Exception):
 
 
 # Danh tính máy/AI không bao giờ được duyệt/rá soát/từ chối/chỉnh sửa (P2-7, AUDIT-V215 P2-3,
-# AUDIT-V250, CS-1, CS-3). Đồng bộ chuẩn hóa NFKC + bỏ ký tự ẩn Unicode (Cf) + gập chữ I có chấm
-# + tách camelCase và mọi dấu phân cách Unicode; không chặn nhầm tên bác sĩ như ``dr.claudette``.
+# AUDIT-V250, CS-1, CS-3, V2-138). Đồng bộ ánh xạ homoglyph Cyrillic/Greek + chuẩn hóa NFKC
+# + bỏ ký tự ẩn Unicode (Cf) + chặn ký tự điều khiển (Cc/Zl/Zp) + gập chữ I có chấm
+# + tách camelCase và mọi dấu phân cách Unicode; không chặn nhầm tên bác sĩ như ``dr.claudette`` hay ``BS. Ái``.
 _AI_ACTOR_TOKENS = frozenset({
     "ai", "llm", "bot", "chatbot", "gpt", "chatgpt", "openai", "anthropic",
-    "claude", "gemini", "copilot", "codex", "agent", "subagent", "system",
+    "claude", "gemini", "copilot", "codex", "astra", "agent", "subagent", "system",
     "auto", "autogen", "autogpt", "assistant", "neon", "carbon", "hydrogen",
     "antigravity", "deepseek", "llama", "mistral", "sonnet", "opus", "haiku",
     "none", "null", "nan", "automated",
@@ -42,8 +45,19 @@ _AI_MODEL_VERSIONED = re.compile(
 )
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _TRAILING_DIGITS_RE = re.compile(r"\d+$")
-_HUMAN_ONLY_TRANSITIONS = frozenset({"approved", "under_review", "rejected", "edited_by_clinician"})
+_HUMAN_ONLY_TRANSITIONS = frozenset({"approved", "under_review", "rejected", "edited_by_clinician", "superseded"})
 _NEW_VERSION_STATES = frozenset({"edited_by_clinician", "draft_ai"})
+_FORBIDDEN_CONTROL_CATS = frozenset({"Cc", "Zl", "Zp", "Cs", "Co", "Cn"})
+_FORBIDDEN_ID_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_RESERVED_NOTE_RE = re.compile(r"^(?:create|new version [0-9]+|upstream .+ v[0-9]+)\Z")
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_CONTROL_CATS for ch in text)
+
+
+def _has_forbidden_id_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_ID_CATS for ch in text)
 
 
 def _iter_actor_tokens(text: str):
@@ -62,11 +76,15 @@ def _iter_actor_tokens(text: str):
 
 
 def _strip_invisible(text: str) -> str:
-    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    mapped = no_cf.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    # Giữ nguyên chữ tiếng Việt đã tổ hợp NFC (vd 'Ái'), chỉ loại dấu tổ hợp dư thừa (Mn/Mc/Me).
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
 
 def actor_tokens(by: str) -> list[str]:
-    """Các từ của mã người duyệt sau chuẩn hóa NFKC, bỏ ký tự định dạng ẩn và tách camelCase."""
+    """Các từ của mã người duyệt sau ánh xạ homoglyph, NFKC, bỏ ký tự định dạng ẩn và tách camelCase."""
     cleaned = _strip_invisible(by)
     return [tok.casefold().replace("i\u0307", "i") for tok in _iter_actor_tokens(cleaned)]
 
@@ -82,13 +100,21 @@ def _is_ai_token(token: str) -> bool:
 
 
 def is_ai_actor(by: object) -> bool:
-    """True nếu ``by`` rỗng/không phải chuỗi, ``system`` hoặc danh tính AI/agent (fail closed)."""
+    """True nếu ``by`` rỗng/không phải chuỗi, chứa ký tự điều khiển, ``system`` hoặc danh tính AI/agent (fail closed)."""
     if not isinstance(by, str):
+        return True
+    if _has_control_chars(by):
         return True
     tokens = actor_tokens(by)
     if not tokens:
         return True  # rỗng hoặc chỉ có dấu câu/ký tự ẩn: không phải mã bác sĩ
     return any(_is_ai_token(t) for t in tokens)
+
+
+def _validate_clean_label(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip() or _has_forbidden_id_chars(value):
+        raise ReviewError(f"{label} phải là chuỗi định danh sạch, không rỗng: {value!r}")
+    return value
 
 
 @dataclass
@@ -99,26 +125,70 @@ class Artifact:
     state: str = "draft_ai"
     depends_on: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        _validate_clean_label(self.id, "Artifact.id")
+        _validate_clean_label(self.kind, "Artifact.kind")
+        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
+            raise ReviewError(f"Artifact.version phải là số nguyên >= 1, nhận {self.version!r}")
+        if not isinstance(self.state, str) or self.state not in ALLOWED:
+            raise ReviewError(f"Artifact.state không hợp lệ: {self.state!r}")
+        if not isinstance(self.depends_on, (list, tuple)):
+            raise ReviewError(f"Artifact.depends_on phải là danh sách chuỗi, nhận {type(self.depends_on).__name__}")
+        clean_deps: list[str] = []
+        seen: set[str] = set()
+        for dep in self.depends_on:
+            _validate_clean_label(dep, f"Artifact({self.id}).depends_on item")
+            if dep == self.id:
+                raise ReviewError(f"Artifact {self.id!r} không được tự phụ thuộc chính nó")
+            if dep not in seen:
+                seen.add(dep)
+                clean_deps.append(dep)
+        self.depends_on = clean_deps
+
 
 class ReviewGraph:
     def __init__(self) -> None:
         self.a: dict[str, Artifact] = {}
         self.log: list[dict] = []
+        self._events: list[dict] = []
+
+    def events(self) -> tuple[dict, ...]:
+        """Trả bản sao nhật ký sự kiện có cấu trúc (``op``, ``version`` tách khỏi ``note`` tự do)."""
+        return tuple(dict(ev) for ev in self._events)
 
     def add(self, art: Artifact) -> Artifact:
-        for d in art.depends_on:
+        if not isinstance(art, Artifact):
+            raise ReviewError(f"add() yêu cầu Artifact hợp lệ, nhận {type(art).__name__}")
+        if art.id in self.a:
+            raise ReviewError(f"Artifact {art.id!r} đã tồn tại; dùng new_version() để tạo phiên bản mới")
+        if art.state != "draft_ai":
+            raise ReviewError(
+                f"Artifact mới {art.id!r} phải khởi tạo ở trạng thái 'draft_ai', không được nạp sẵn {art.state!r}"
+            )
+        deps = list(art.depends_on)
+        for d in deps:
+            if d == art.id:
+                raise ReviewError(f"Artifact {art.id!r} không được tự phụ thuộc chính nó")
             if d not in self.a:
                 raise ReviewError(f"{art.id} phụ thuộc {d} chưa tồn tại")
+        art.depends_on = deps
         self.a[art.id] = art
-        self._log(art.id, None, art.state, "create", "system")
+        self._record_event("create", art.id, art.version, None, art.state, "create", "system")
         return art
 
     def transition(self, aid: str, new: str, *, by: str, note: str = "") -> None:
+        if aid not in self.a:
+            raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
+        if not isinstance(note, str):
+            raise ReviewError(f"{aid}: note phải là chuỗi, nhận {type(note).__name__}")
         art = self.a[aid]
-        if new not in ALLOWED[art.state]:
+        if not isinstance(new, str) or new not in ALLOWED[art.state]:
             raise ReviewError(f"{aid}: {art.state} -> {new} không hợp lệ")
         if new == "approved":
-            bad = [d for d in self.upstream(aid) if self.a[d].state != "approved"]
+            bad = [
+                d for d in sorted(self.upstream(aid))
+                if self.a[d].state != "approved" or not self.has_valid_human_approval(d)
+            ]
             if bad:
                 raise ReviewError(f"{aid}: upstream chưa duyệt {bad}")
         if new in _HUMAN_ONLY_TRANSITIONS and is_ai_actor(by):
@@ -126,8 +196,23 @@ class ReviewGraph:
                 "AI/agent không được duyệt" if new == "approved"
                 else f"AI/agent không được chuyển sang trạng thái {new!r}"
             )
-        self._log(aid, art.state, new, note, by)
+        log_note = f"clinician_note: {note}" if _RESERVED_NOTE_RE.fullmatch(note) else note
+        old_state = art.state
+        self._record_event("transition", aid, art.version, old_state, new, note, by, log_note=log_note)
         art.state = new
+        if new == "superseded":
+            for d in sorted(self.downstream(aid)):
+                if self.a[d].state != "superseded":
+                    self._record_event(
+                        "cascade_superseded",
+                        d,
+                        self.a[d].version,
+                        self.a[d].state,
+                        "superseded",
+                        f"upstream {aid} v{art.version}",
+                        "system",
+                    )
+                    self.a[d].state = "superseded"
 
     def new_version(self, aid: str, *, by: str, state: str = "edited_by_clinician") -> list[str]:
         """Artifact đổi nội dung -> version+1, mọi downstream thành superseded. Trả danh sách bị ảnh hưởng."""
@@ -137,23 +222,35 @@ class ReviewGraph:
             )
         if state == "edited_by_clinician" and is_ai_actor(by):
             raise ReviewError("AI/agent không được tạo phiên bản edited_by_clinician")
-        if state == "draft_ai" and (not isinstance(by, str) or not _strip_invisible(by).strip()):
+        if state == "draft_ai" and (
+            not isinstance(by, str) or _has_control_chars(by) or not _strip_invisible(by).strip()
+        ):
             raise ReviewError(f"{aid}: thiếu mã tác nhân cho phiên bản {state!r}")
         if aid not in self.a:
             raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
         art = self.a[aid]
         art.version += 1
-        self._log(aid, art.state, state, f"new version {art.version}", by)
+        self._record_event("new_version", aid, art.version, art.state, state, f"new version {art.version}", by)
         art.state = state
         hit = []
-        for d in self.downstream(aid):
+        for d in sorted(self.downstream(aid)):
             if self.a[d].state != "superseded":
-                self._log(d, self.a[d].state, "superseded", f"upstream {aid} v{art.version}", "system")
+                self._record_event(
+                    "cascade_superseded",
+                    d,
+                    self.a[d].version,
+                    self.a[d].state,
+                    "superseded",
+                    f"upstream {aid} v{art.version}",
+                    "system",
+                )
                 self.a[d].state = "superseded"
                 hit.append(d)
         return hit
 
     def upstream(self, aid: str) -> set[str]:
+        if aid not in self.a:
+            raise KeyError(aid)
         out, stack = set(), list(self.a[aid].depends_on)
         while stack:
             x = stack.pop()
@@ -172,15 +269,108 @@ class ReviewGraph:
                     changed = True
         return out
 
+    def has_valid_human_approval(self, aid: str) -> bool:
+        """True chỉ khi artifact đang 'approved' và có bằng chứng chuyển trạng thái duyệt bởi bác sĩ trong log."""
+        if aid not in self.a:
+            return False
+        art = self.a[aid]
+        if art.state != "approved":
+            return False
+        if not self.log:
+            return False
+
+        latest_log: dict | None = None
+        for ev in reversed(self.log):
+            if ev.get("artifact") == aid:
+                latest_log = ev
+                break
+        if latest_log is None:
+            return False
+        if (
+            latest_log.get("to") != "approved"
+            or latest_log.get("from") != "under_review"
+            or is_ai_actor(latest_log.get("by"))
+        ):
+            return False
+
+        if self._events and len(self._events) == len(self.log):
+            latest_ev: dict | None = None
+            for ev in reversed(self._events):
+                if ev.get("artifact") == aid:
+                    latest_ev = ev
+                    break
+            if (
+                latest_ev is None
+                or latest_ev.get("op") != "transition"
+                or latest_ev.get("version") != art.version
+                or latest_ev.get("from") != "under_review"
+                or latest_ev.get("to") != "approved"
+                or is_ai_actor(latest_ev.get("by"))
+            ):
+                return False
+
+        return True
+
+    def is_clinician_edited(self, aid: str) -> bool:
+        """Xác định phiên bản hiện tại của artifact có từng qua ``edited_by_clinician`` hay không."""
+        if aid not in self.a:
+            raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
+        art = self.a[aid]
+        if art.state == "edited_by_clinician":
+            return True
+        if self._events and len(self._events) == len(self.log):
+            return any(
+                ev.get("artifact") == aid
+                and ev.get("version") == art.version
+                and ev.get("to") == "edited_by_clinician"
+                for ev in self._events
+            )
+        start_idx = 0
+        version_marker = f"new version {art.version}"
+        for idx in range(len(self.log) - 1, -1, -1):
+            ev = self.log[idx]
+            if ev.get("artifact") != aid:
+                continue
+            if ev.get("from") is None:
+                start_idx = idx
+                break
+            if ev.get("note") == version_marker and ev.get("to") in _NEW_VERSION_STATES:
+                start_idx = idx
+                break
+        for ev in self.log[start_idx:]:
+            if ev.get("artifact") == aid and ev.get("to") == "edited_by_clinician":
+                return True
+        return False
+
     def can_render(self, aid: str) -> bool:
         if aid not in self.a:
             return False
         try:
             deps = self.upstream(aid)
+            if aid in deps or any(d in self.upstream(d) for d in deps):
+                return False
         except (ReviewError, KeyError):
             return False
-        return all(d in self.a and self.a[d].state == "approved" for d in deps | {aid})
+        return all(
+            d in self.a and self.a[d].state == "approved" and self.has_valid_human_approval(d)
+            for d in deps | {aid}
+        )
+
+    def _record_event(self, op, aid, version, old, new, note, by, *, log_note=None):
+        ts = datetime.now(timezone.utc).isoformat()
+        shown_note = note if log_note is None else log_note
+        self.log.append({"t": ts, "artifact": aid, "from": old, "to": new, "by": by, "note": shown_note})
+        self._events.append({
+            "t": ts,
+            "op": op,
+            "artifact": aid,
+            "version": version,
+            "from": old,
+            "to": new,
+            "by": by,
+            "note": note,
+        })
 
     def _log(self, aid, old, new, note, by):
-        self.log.append({"t": datetime.now(timezone.utc).isoformat(), "artifact": aid,
-                         "from": old, "to": new, "by": by, "note": note})
+        version = self.a[aid].version if aid in self.a else 1
+        self._record_event("manual", aid, version, old, new, note, by)

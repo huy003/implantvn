@@ -20,12 +20,23 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
+import unicodedata
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS,
+    _CONFUSABLE_MAP,
+    _FORBIDDEN_UNICODE_CATS,
+    _fold_diacritics_ascii,
+)
 from ivn.review import ALLOWED as REVIEW_ALLOWED
+from ivn.review import is_ai_actor
+
+_FLOAT_MAX = sys.float_info.max
 
 try:
     import jsonschema
@@ -165,46 +176,30 @@ _IDENTIFIER_SPLIT_RE = re.compile(
 )
 _UNIT_KEY_RE = re.compile(r"(?:^|_)(?:units?|currency)$|(?:Units?|Currency)$")
 _CANDIDATE_D_ID_RE = re.compile(r"^[dD][1-4]\Z")
+_NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
+_NOT_LETTER_AFTER = r"(?![^\W\d_])"
+_NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
 _FORBIDDEN_BONE_VALUE_RE = re.compile(
-    r"(?:\bD[1-4]\b|\bHounsfield\b|(?:\b|\d)HU\b)", re.IGNORECASE
+    rf"(?:{_NOT_LETTER_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:hounsfield|misch|lekholm|zarb){_NOT_LETTER_AFTER}"
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[./]?u\.?{_NOT_LETTER_AFTER})",
+    re.IGNORECASE,
 )
+_UNCALIBRATED_NEGATION_RE = re.compile(
+    r"(?:!=|≠|\bnot\s+calibrated\b|\buncalibrated\b|\bnon[\s_-]?hu\b|kh[oô]ng\s+ph[aả]i|ch[uư]a\s+hi[eệ]u\s+chu[aẩ]n)",
+    re.IGNORECASE,
+)
+_CALIBRATED_OR_HU_RE = re.compile(
+    rf"(?:{_NOT_LETTER_BEFORE}(?:calibrated|hounsfield){_NOT_LETTER_AFTER}"
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[./]?u\.?{_NOT_LETTER_AFTER})",
+    re.IGNORECASE,
+)
+_RAS_TOKEN_RE = re.compile(r"(?:^|[^A-Za-z0-9])RAS(?:$|[^A-Za-z0-9])|CBCT_RAS", re.IGNORECASE)
+_LPS_TOKEN_RE = re.compile(r"(?:^|[^A-Za-z0-9])LPS(?:$|[^A-Za-z0-9])|CBCT_LPS", re.IGNORECASE)
 _CANDIDATE_ID_MAP_PATHS: frozenset[str] = frozenset({
     "$.decision.rejected",
     "$.decision.dominated_by",
 })
-
-_AI_EXACT_TOKENS: frozenset[str] = frozenset({
-    "ai",
-    "agent",
-    "subagent",
-    "claude",
-    "gemini",
-    "gpt",
-    "chatgpt",
-    "openai",
-    "anthropic",
-    "antigravity",
-    "system",
-    "llm",
-    "bot",
-    "auto",
-    "automated",
-})
-_AI_LONG_PREFIXES: tuple[str, ...] = (
-    "gemini",
-    "claude",
-    "gpt",
-    "chatgpt",
-    "openai",
-    "anthropic",
-    "antigravity",
-    "system",
-    "llm",
-    "subagent",
-    "agent",
-)
-_AI_SHORT_PREFIX_RE = re.compile(r"^(?:ai|auto|bot)(?:[\s_\-./:\d]|$)", re.IGNORECASE)
-_AI_SHORT_CAMEL_RE = re.compile(r"^(?:ai|auto|bot)[A-Z]")
 
 
 class SchemaValidationError(Exception):
@@ -219,8 +214,39 @@ class SchemaValidationError(Exception):
         super().__init__(message)
 
 
+def _normalize_f06_text(text: str) -> str:
+    """Bỏ ký tự ẩn (Cf), ánh xạ homoglyph, NFKC rồi loại dấu tổ hợp dư thừa (giữ NFC tiếng Việt)."""
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    mapped = no_cf.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+
+
+def _has_forbidden_f06_claim(text: str) -> bool:
+    return _FORBIDDEN_BONE_VALUE_RE.search(_normalize_f06_text(text)) is not None
+
+
 def _normalize_key(key: str) -> str:
-    return re.sub(r"[\s_\-]+", "", key.strip().lower())
+    no_cf = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
+    folded = _fold_diacritics_ascii(no_cf)
+    return re.sub(r"[\s_\-\.]+", "", folded.strip().lower())
+
+
+_FORBIDDEN_DICOM_KEYS_NORMALIZED: frozenset[str] = frozenset(
+    _normalize_key(tag) for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS
+)
+
+
+def _is_clean_identifier(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and value == value.strip()
+        and not any(
+            ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+            for ch in value
+        )
+    )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -235,7 +261,7 @@ def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool):
         return False
     if isinstance(value, int):
-        return True
+        return abs(value) <= _FLOAT_MAX
     if isinstance(value, float):
         return math.isfinite(value)
     return False
@@ -245,8 +271,19 @@ def _is_zero_number(value: Any) -> bool:
     return _is_finite_number(value) and float(value) == 0.0
 
 
+def _safe_vec3(value: Any) -> tuple[float, float, float] | None:
+    if not isinstance(value, list) or len(value) != 3 or not all(_is_finite_number(x) for x in value):
+        return None
+    return (float(value[0]), float(value[1]), float(value[2]))
+
+
+def _vec3_norm(vec: tuple[float, float, float]) -> float:
+    return math.hypot(vec[0], vec[1], vec[2])
+
+
 def _split_identifier_tokens(key: str) -> list[str]:
-    return [tok.lower() for tok in _IDENTIFIER_SPLIT_RE.split(key.strip()) if tok]
+    norm_key = _normalize_f06_text(key)
+    return [tok.lower() for tok in _IDENTIFIER_SPLIT_RE.split(norm_key.strip()) if tok]
 
 
 def _is_forbidden_bone_key(raw_key: str, parent_path: str) -> bool:
@@ -262,23 +299,8 @@ def _is_forbidden_bone_key(raw_key: str, parent_path: str) -> bool:
 
 
 def _is_ai_identity(who: str | None) -> bool:
-    raw = (who or "").strip()
-    if not raw:
-        return True
-    w = raw.lower()
-    if w in _AI_EXACT_TOKENS or w.startswith(_AI_LONG_PREFIXES):
-        return True
-    if _AI_SHORT_PREFIX_RE.match(w) or _AI_SHORT_CAMEL_RE.match(raw):
-        return True
-    for raw_tok in re.split(r"[\s_\-./:]+", raw):
-        if not raw_tok:
-            continue
-        low_tok = raw_tok.lower()
-        if low_tok in _AI_EXACT_TOKENS or low_tok.startswith(_AI_LONG_PREFIXES):
-            return True
-        if _AI_SHORT_PREFIX_RE.match(low_tok) or _AI_SHORT_CAMEL_RE.match(raw_tok):
-            return True
-    return False
+    """Ủy quyền cho bộ kiểm tra danh tính chuẩn ``ivn.review.is_ai_actor`` (fail closed)."""
+    return is_ai_actor(who)
 
 
 def _is_valid_iso_datetime(value: Any) -> bool:
@@ -494,10 +516,24 @@ def _validate_against_schema(
 # Kiểm tra ngữ nghĩa fail-closed đặc thù ImplantVN
 # ---------------------------------------------------------------------------
 def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
-    """Quét đệ quy: NaN/Infinity, khóa PHI, khóa HU/D1-D4, đơn vị lạ."""
+    """Quét đệ quy: NaN/Infinity/tràn số nguyên, khóa PHI/DICOM, khóa HU/D1-D4, đơn vị lạ."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        if abs(obj) > _FLOAT_MAX:
+            errors.append(f"{path}: giá trị số nguyên vượt phạm vi IEEE-754 float hữu hạn")
+        return
     if isinstance(obj, float):
         if not math.isfinite(obj):
             errors.append(f"{path}: giá trị số không hữu hạn ({obj!r}) không hợp lệ trong JSON")
+        return
+
+    in_metrics = path.endswith(".metrics") or ".metrics." in path or ".metrics[" in path
+    if isinstance(obj, str):
+        if in_metrics and _has_forbidden_f06_claim(obj):
+            errors.append(
+                f"{path}: giá trị định lượng HU/D1–D4 bị cấm trong metrics ({obj!r})"
+            )
         return
 
     if isinstance(obj, dict):
@@ -508,8 +544,8 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
             child_path = f"{path}.{raw_key}"
             norm = _normalize_key(raw_key)
 
-            if norm in _FORBIDDEN_PHI_KEYS_NORMALIZED:
-                errors.append(f"{child_path}: khóa định danh bệnh nhân (PHI) bị cấm: {raw_key!r}")
+            if norm in _FORBIDDEN_PHI_KEYS_NORMALIZED or norm in _FORBIDDEN_DICOM_KEYS_NORMALIZED:
+                errors.append(f"{child_path}: khóa định danh bệnh nhân/DICOM (PHI) bị cấm: {raw_key!r}")
 
             if _is_forbidden_bone_key(raw_key, path):
                 errors.append(
@@ -530,11 +566,6 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
                                 f"{child_path}.{u_key}: đơn vị không được hỗ trợ {u_val!r} "
                                 f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)})"
                             )
-
-            if path.endswith(".metrics") and isinstance(val, str) and _FORBIDDEN_BONE_VALUE_RE.search(val):
-                errors.append(
-                    f"{child_path}: giá trị định lượng HU/D1–D4 bị cấm trong metrics ({val!r})"
-                )
 
             _walk_global_guards(val, child_path, errors)
     elif isinstance(obj, (list, tuple)):
@@ -600,15 +631,47 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     else:
         if units.get("length") != "mm":
             errors.append(f"$.units.length: đơn vị chiều dài bắt buộc là 'mm', nhận {units.get('length')!r}")
-        if units.get("volume") not in ALLOWED_VOLUME_UNITS:
+        vol_unit = units.get("volume")
+        if not isinstance(vol_unit, str) or vol_unit not in ALLOWED_VOLUME_UNITS:
             errors.append(
                 f"$.units.volume: đơn vị thể tích bắt buộc thuộc {sorted(ALLOWED_VOLUME_UNITS)}, "
-                f"nhận {units.get('volume')!r}"
+                f"nhận {vol_unit!r}"
             )
         if units.get("angle") != "deg":
             errors.append(f"$.units.angle: đơn vị góc bắt buộc là 'deg', nhận {units.get('angle')!r}")
         if units.get("currency") != "VND":
             errors.append(f"$.units.currency: đơn vị tiền tệ bắt buộc là 'VND', nhận {units.get('currency')!r}")
+
+    # 1b. Volume: frame phải thuộc LPS (cấm RAS) và gray_values không được khẳng định calibrated HU / D1–D4
+    volume = data.get("volume")
+    if isinstance(volume, dict):
+        vframe = volume.get("frame")
+        if isinstance(vframe, str):
+            norm_vf = _normalize_f06_text(vframe)
+            if not norm_vf.strip() or _RAS_TOKEN_RE.search(norm_vf) or not _LPS_TOKEN_RE.search(norm_vf):
+                errors.append(
+                    f"$.volume.frame: hệ tọa độ ảnh CBCT phải thuộc LPS (cấm RAS), nhận {vframe!r}"
+                )
+        gv = volume.get("gray_values")
+        if isinstance(gv, str):
+            norm_gv = _normalize_f06_text(gv)
+            if not norm_gv.strip() or any(
+                ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+                for ch in gv
+            ):
+                errors.append(f"$.volume.gray_values: nhãn giá trị xám CBCT không hợp lệ: {gv!r}")
+            elif re.search(
+                rf"(?:{_NOT_LETTER_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}|{_NOT_LETTER_BEFORE}(?:misch|lekholm|zarb){_NOT_LETTER_AFTER})",
+                norm_gv,
+                re.IGNORECASE,
+            ):
+                errors.append(
+                    f"$.volume.gray_values: cấm gắn phân loại D1–D4 / Misch / Lekholm cho CBCT ({gv!r})"
+                )
+            elif _CALIBRATED_OR_HU_RE.search(norm_gv) and not _UNCALIBRATED_NEGATION_RE.search(norm_gv):
+                errors.append(
+                    f"$.volume.gray_values: CBCT gray value không phải HU chuẩn hóa; cấm khẳng định {gv!r}"
+                )
 
     # 2. Source consistency
     source = data.get("source")
@@ -626,20 +689,34 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             else:
                 errors.append("$.qc.registration_tre_mm: registration_ok chưa xác nhận nên TRE phải là null")
 
-    # 4. Measurements: null != 0, đơn vị khớp trường, trường suy dẫn phải null khi value_mm=null
+    # 4. Measurements: null != 0, đơn vị khớp trường, ID sạch/không trùng, trường suy dẫn phải null khi value_mm=null
     measurements = data.get("measurements")
     if isinstance(measurements, list):
+        seen_meas_ids: set[str] = set()
         for idx, m in enumerate(measurements):
             mpath = f"$.measurements[{idx}]"
             if not isinstance(m, dict):
                 continue
+            mid = m.get("id")
+            if mid is not None:
+                if not _is_clean_identifier(mid):
+                    errors.append(f"{mpath}.id: mã phép đo phải là chuỗi định danh sạch, nhận {mid!r}")
+                elif mid in seen_meas_ids:
+                    errors.append(f"{mpath}.id: trùng id phép đo {mid!r}")
+                else:
+                    seen_meas_ids.add(mid)
+            mnote = m.get("note")
+            if isinstance(mnote, str) and _has_forbidden_f06_claim(mnote):
+                errors.append(f"{mpath}.note: cấm tuyên bố định lượng HU/D1–D4 trong ghi chú phép đo ({mnote!r})")
+
             has_mm = "value_mm" in m
             has_deg = "value_deg" in m
             if has_mm and has_deg:
                 errors.append(f"{mpath}: một phép đo không được chứa đồng thời cả 'value_mm' và 'value_deg'")
 
             mstatus = m.get("review_status")
-            if mstatus in UNMEASURED_STATUSES:
+            mstatus_unmeasured = isinstance(mstatus, str) and mstatus in UNMEASURED_STATUSES
+            if mstatus_unmeasured:
                 _check_unmeasured_fields(
                     m,
                     mpath,
@@ -660,7 +737,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             # Bất kể review_status (kể cả draft_ai/under_review): khi giá trị đo là null thì các trường suy dẫn phải null
             if (
                 ((has_mm and m.get("value_mm") is None) or (has_deg and m.get("value_deg") is None))
-                and mstatus not in UNMEASURED_STATUSES
+                and not mstatus_unmeasured
             ):
                 _check_unmeasured_fields(
                     m,
@@ -705,7 +782,8 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     #    - width_mm phải > 0 khi khác null (cấm 0.0)
     #    - width_mm=null -> deficit_mm phải null
     #    - kế thừa trạng thái chưa đo từ case.review_status nếu dòng bỏ trống review_status
-    top_unmeasured = data.get("review_status") in UNMEASURED_STATUSES
+    top_status = data.get("review_status")
+    top_unmeasured = isinstance(top_status, str) and top_status in UNMEASURED_STATUSES
     for wkey in ("width_before", "width_after_target"):
         rows = data.get(wkey)
         if not isinstance(rows, list):
@@ -715,7 +793,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if not isinstance(row, dict):
                 continue
             rstatus = row.get("review_status")
-            effective_unmeasured = (rstatus in UNMEASURED_STATUSES) or (rstatus is None and top_unmeasured)
+            effective_unmeasured = (isinstance(rstatus, str) and rstatus in UNMEASURED_STATUSES) or (
+                rstatus is None and top_unmeasured
+            )
+            if top_status == "approved" and rstatus is not None and rstatus != "approved":
+                errors.append(
+                    f"{rpath}.review_status: ca đã duyệt (approved) nhưng dòng đo bề rộng có trạng thái {rstatus!r}"
+                )
             if effective_unmeasured:
                 _check_unmeasured_fields(
                     row,
@@ -753,7 +837,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     implant = data.get("implant")
     if isinstance(implant, dict):
         istatus = implant.get("review_status")
-        if istatus in UNMEASURED_STATUSES:
+        if isinstance(istatus, str) and istatus in UNMEASURED_STATUSES:
             _check_unmeasured_fields(
                 implant,
                 "$.implant",
@@ -762,11 +846,41 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 errors=errors,
                 reason_status=str(istatus),
             )
-        axis = implant.get("axis_lps")
-        if isinstance(axis, list) and len(axis) == 3 and all(_is_finite_number(x) for x in axis):
-            norm = math.sqrt(sum(float(x) ** 2 for x in axis))
-            if norm < 1e-9:
+        axis_vec = _safe_vec3(implant.get("axis_lps"))
+        if axis_vec is not None:
+            norm = _vec3_norm(axis_vec)
+            if not math.isfinite(norm) or norm < 1e-9:
                 errors.append("$.implant.axis_lps: vector trục implant suy biến (độ dài = 0)")
+            elif abs(norm - 1.0) > 1e-3:
+                errors.append(f"$.implant.axis_lps: vector trục implant phải có độ dài đơn vị (norm={norm:.6g})")
+
+        # Kiểm tra nhất quán hình học nội bộ: platform/entry + length_mm * axis_lps == apex_lps
+        imp_len = implant.get("length_mm")
+        p0_vec = _safe_vec3(implant.get("platform_lps"))
+        if p0_vec is None:
+            p0_vec = _safe_vec3(implant.get("entry_lps"))
+        apex_vec = _safe_vec3(implant.get("apex_lps"))
+        if p0_vec is not None and apex_vec is not None and _is_finite_number(imp_len) and float(imp_len) > 0.0:
+            flen = float(imp_len)
+            geom_tol = max(1e-2, 1e-3 * flen)
+            span_dist = _vec3_norm((apex_vec[0] - p0_vec[0], apex_vec[1] - p0_vec[1], apex_vec[2] - p0_vec[2]))
+            if abs(span_dist - flen) > geom_tol:
+                errors.append(
+                    f"$.implant.length_mm: chiều dài khai báo ({flen} mm) không khớp khoảng cách "
+                    f"|apex_lps - platform_lps| ({span_dist:.6g} mm)"
+                )
+            if axis_vec is not None and abs(_vec3_norm(axis_vec) - 1.0) <= 1e-3:
+                pred_err = _vec3_norm((
+                    p0_vec[0] + axis_vec[0] * flen - apex_vec[0],
+                    p0_vec[1] + axis_vec[1] * flen - apex_vec[1],
+                    p0_vec[2] + axis_vec[2] * flen - apex_vec[2],
+                ))
+                if pred_err > geom_tol:
+                    errors.append(
+                        f"$.implant.axis_lps: chiều trục implant không khớp vector platform_lps -> apex_lps "
+                        f"(sai lệch {pred_err:.6g} mm)"
+                    )
+
         if implant.get("graft_type") == "none" and implant.get("graft_volume_mm3") is not None:
             gv = implant.get("graft_volume_mm3")
             if _is_zero_number(gv):
@@ -780,7 +894,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     aug = data.get("augmentation")
     if isinstance(aug, dict):
         astatus = aug.get("review_status")
-        if astatus in UNMEASURED_STATUSES:
+        if isinstance(astatus, str) and astatus in UNMEASURED_STATUSES:
             _check_unmeasured_fields(
                 aug,
                 "$.augmentation",
@@ -795,6 +909,11 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 extra_null_fields=(),
                 errors=errors,
                 reason_status=str(astatus),
+            )
+        aug_note = aug.get("note")
+        if isinstance(aug_note, str) and _has_forbidden_f06_claim(aug_note):
+            errors.append(
+                f"$.augmentation.note: cấm tuyên bố định lượng HU hoặc D1–D4 trong ghi chú ghép xương ({aug_note!r})"
             )
         if aug.get("clinician_indicated") in (False, None):
             for fld in ("planned_volume_mm3", "planned_volume_cm3", "discretization_uncertainty_mm3", "voxel_count"):
@@ -824,7 +943,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     if isinstance(bq, dict):
         for fld in ("cortical", "trabecular", "defect", "note"):
             val = bq.get(fld)
-            if isinstance(val, str) and _FORBIDDEN_BONE_VALUE_RE.search(val):
+            if isinstance(val, str) and _has_forbidden_f06_claim(val):
                 errors.append(
                     f"$.bone_quality.{fld}: cấm tuyên bố định lượng HU hoặc phân loại D1–D4 "
                     f"trong đánh giá chất lượng xương định tính ({val!r})"
@@ -834,8 +953,14 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             errors.append(
                 f"$.bone_quality.evaluated_by: đánh giá chất lượng xương phải do bác sĩ thực hiện, không phải AI/agent ({ev_by!r})"
             )
+        if bq.get("review_status") == "approved" and (not isinstance(ev_by, str) or _is_ai_identity(ev_by)):
+            errors.append(
+                "$.bone_quality.evaluated_by: đánh giá chất lượng xương đã duyệt (approved) bắt buộc có bác sĩ đánh giá hợp lệ"
+            )
 
     # 9. Options & Implant candidates
+    option_ids: set[str] = set()
+    options_list = data.get("options")
     for list_key in ("options", "implant_candidates"):
         items = data.get(list_key)
         if not isinstance(items, list):
@@ -846,27 +971,91 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if not isinstance(item, dict):
                 continue
             oid = item.get("id")
-            if isinstance(oid, str):
-                if oid in seen_ids:
+            if oid is not None:
+                if not _is_clean_identifier(oid):
+                    errors.append(f"{ipath}.id: mã phương án phải là chuỗi định danh sạch, nhận {oid!r}")
+                elif oid in seen_ids:
                     errors.append(f"{ipath}.id: trùng id {oid!r} trong {list_key}")
-                seen_ids.add(oid)
+                else:
+                    seen_ids.add(oid)
+                    if list_key == "options":
+                        option_ids.add(oid)
+            onote = item.get("note")
+            if isinstance(onote, str) and _has_forbidden_f06_claim(onote):
+                errors.append(
+                    f"{ipath}.note: cấm tuyên bố định lượng HU hoặc D1–D4 trong ghi chú phương án ({onote!r})"
+                )
             plan = item.get("plan")
             if isinstance(plan, dict):
-                axis = plan.get("axis_lps")
-                if isinstance(axis, list) and len(axis) == 3 and all(_is_finite_number(x) for x in axis):
-                    if math.sqrt(sum(float(x) ** 2 for x in axis)) < 1e-9:
+                p_axis = _safe_vec3(plan.get("axis_lps"))
+                if p_axis is not None:
+                    p_norm = _vec3_norm(p_axis)
+                    if not math.isfinite(p_norm) or p_norm < 1e-9:
                         errors.append(f"{ipath}.plan.axis_lps: vector trục implant suy biến (độ dài = 0)")
+                    elif abs(p_norm - 1.0) > 1e-3:
+                        errors.append(
+                            f"{ipath}.plan.axis_lps: vector trục implant phải có độ dài đơn vị (norm={p_norm:.6g})"
+                        )
             cost_summary = item.get("cost_summary")
             if isinstance(cost_summary, dict):
                 _check_priced_option_math(cost_summary, f"{ipath}.cost_summary", errors)
 
-    # 10. Decision & Config human approver guards
+    # 10. Decision & Config human approver guards + nhất quán đối chiếu phương án
     decision = data.get("decision")
+    rejected_option_ids: set[str] = set()
     if isinstance(decision, dict):
         for fld in ("config_approved_by", "selected_by"):
             who = decision.get(fld)
             if who is not None and _is_ai_identity(who if isinstance(who, str) else None):
                 errors.append(f"$.decision.{fld}: phải là người có chuyên môn, không phải AI/agent ({who!r})")
+
+        dec_fronts = decision.get("fronts")
+        dec_presented = decision.get("presented")
+        dec_rejected = decision.get("rejected")
+        flat_fronts: list[str] = []
+        seen_front_ids: set[str] = set()
+        if isinstance(dec_fronts, list):
+            for f_idx, front in enumerate(dec_fronts):
+                if not isinstance(front, list):
+                    continue
+                for cid in front:
+                    if isinstance(cid, str):
+                        if cid in seen_front_ids:
+                            errors.append(f"$.decision.fronts[{f_idx}]: trùng phương án {cid!r}")
+                        seen_front_ids.add(cid)
+                        flat_fronts.append(cid)
+        if isinstance(dec_fronts, list) and isinstance(dec_presented, list):
+            if dec_presented != flat_fronts:
+                errors.append("$.decision.presented: phải khớp chính xác thứ tự phẳng của decision.fronts")
+        if isinstance(dec_rejected, dict):
+            for rid in dec_rejected.keys():
+                if isinstance(rid, str):
+                    rejected_option_ids.add(rid)
+                    if rid in seen_front_ids or (isinstance(dec_presented, list) and rid in dec_presented):
+                        errors.append(
+                            f"$.decision.rejected: phương án bị loại {rid!r} không được đồng thời nằm trong fronts/presented"
+                        )
+        sel_id = decision.get("selected_option_id")
+        if sel_id is not None:
+            if isinstance(sel_id, str):
+                if sel_id in rejected_option_ids:
+                    errors.append(
+                        f"$.decision.selected_option_id: không được chọn phương án đã bị loại ({sel_id!r})"
+                    )
+                if isinstance(dec_presented, list) and dec_presented and sel_id not in dec_presented:
+                    errors.append(
+                        f"$.decision.selected_option_id: phương án {sel_id!r} không nằm trong decision.presented"
+                    )
+                if option_ids and sel_id not in option_ids:
+                    errors.append(
+                        f"$.decision.selected_option_id: phương án {sel_id!r} không tồn tại trong danh sách options"
+                    )
+            if (decision.get("review_status") == "approved" or top_status == "approved") and (
+                not isinstance(decision.get("selected_by"), str) or _is_ai_identity(decision.get("selected_by"))
+            ):
+                errors.append(
+                    "$.decision.selected_by: ca/quyết định đã duyệt có selected_option_id bắt buộc có bác sĩ chọn hợp lệ"
+                )
 
     cfg = data.get("config")
     if isinstance(cfg, dict):
@@ -874,12 +1063,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         if who is not None and _is_ai_identity(who if isinstance(who, str) else None):
             errors.append(f"$.config.approved_by: cấu hình ngưỡng phải do người duyệt, không phải AI/agent ({who!r})")
 
-    # 11. Cost: null != 0 + nhất quán trạng thái duyệt + khớp tổng cấu phần
+    # 11. Cost: null != 0 + nhất quán trạng thái duyệt + khớp tổng cấu phần + đối chiếu option_id
     cost = data.get("cost")
     if isinstance(cost, dict):
         cstatus = cost.get("review_status")
         total = cost.get("total_vnd")
-        if cstatus in UNMEASURED_STATUSES:
+        cstatus_unmeasured = isinstance(cstatus, str) and cstatus in UNMEASURED_STATUSES
+        if cstatus_unmeasured:
             _check_unmeasured_fields(
                 cost,
                 "$.cost",
@@ -894,13 +1084,19 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if cost.get("approved") is not True:
                 errors.append("$.cost.approved: cost ở trạng thái 'approved' bắt buộc có approved=True")
         if (
-            cstatus in UNMEASURED_STATUSES
-            or cstatus in {"rejected", "superseded"}
+            cstatus_unmeasured
+            or (isinstance(cstatus, str) and cstatus in {"rejected", "superseded"})
             or total is None
         ) and cost.get("approved") is True:
             errors.append(
                 f"$.cost.approved: không được đặt approved=True khi review_status={cstatus!r} hoặc total_vnd=null"
             )
+        cost_opt_id = cost.get("option_id")
+        if isinstance(cost_opt_id, str):
+            if cost_opt_id in rejected_option_ids:
+                errors.append(f"$.cost.option_id: không được báo giá phương án đã bị loại ({cost_opt_id!r})")
+            if option_ids and cost_opt_id not in option_ids:
+                errors.append(f"$.cost.option_id: phương án {cost_opt_id!r} không tồn tại trong danh sách options")
         comps = cost.get("components")
         if isinstance(comps, list) and comps and _is_strict_int(total):
             _check_components_sum(comps, total, "$.cost", errors)
@@ -913,6 +1109,11 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     # 12. Clinician approval & top-level approval consistency (AGENTS.md luật 7 + ivn.review)
     approval = data.get("clinician_approval")
     if isinstance(approval, dict):
+        ap_note = approval.get("note")
+        if isinstance(ap_note, str) and _has_forbidden_f06_claim(ap_note):
+            errors.append(
+                f"$.clinician_approval.note: cấm tuyên bố định lượng HU hoặc D1–D4 trong ghi chú duyệt ({ap_note!r})"
+            )
         ap_by = approval.get("approved_by")
         if ap_by is not None and _is_ai_identity(ap_by if isinstance(ap_by, str) else None):
             errors.append(
@@ -923,10 +1124,40 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 errors.append("$.clinician_approval.approved_by: ca đã duyệt bắt buộc có người duyệt hợp lệ")
             if not _is_valid_iso_datetime(approval.get("approved_at")):
                 errors.append("$.clinician_approval.approved_at: ca đã duyệt bắt buộc có thời điểm ISO-8601 hợp lệ")
+            if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                errors.append(
+                    f"$.review_status: clinician_approval.status='approved' mâu thuẫn với review_status={top_status!r}"
+                )
 
-    if data.get("review_status") == "approved":
+    if isinstance(top_status, str) and top_status in {"rejected", "superseded"}:
+        if isinstance(cost, dict) and cost.get("approved") is True:
+            errors.append(f"$.cost.approved: ca đang ở trạng thái {top_status!r} nhưng cost.approved=True")
+        if isinstance(options_list, list):
+            for idx, opt in enumerate(options_list):
+                if isinstance(opt, dict) and opt.get("approved") is True:
+                    errors.append(
+                        f"$.options[{idx}].approved: ca đang ở trạng thái {top_status!r} nhưng phương án có approved=True"
+                    )
+
+    if top_status == "approved":
         if not isinstance(approval, dict) or approval.get("status") != "approved":
             errors.append("$.clinician_approval.status: review_status='approved' đòi hỏi clinician_approval.status='approved'")
+        if isinstance(options_list, list):
+            for idx, opt in enumerate(options_list):
+                if not isinstance(opt, dict):
+                    continue
+                if opt.get("review_status") != "approved":
+                    errors.append(
+                        f"$.options[{idx}].review_status: ca đã duyệt (approved) nhưng phương án có trạng thái {opt.get('review_status')!r}"
+                    )
+                if "approved" in opt and opt.get("approved") is not True:
+                    errors.append(
+                        f"$.options[{idx}].approved: ca đã duyệt (approved) nhưng phương án có approved={opt.get('approved')!r}"
+                    )
+                if isinstance(opt.get("id"), str) and opt["id"] in rejected_option_ids:
+                    errors.append(
+                        f"$.options[{idx}].id: phương án {opt['id']!r} đã bị loại trong decision.rejected không thể duyệt"
+                    )
         if isinstance(measurements, list):
             for idx, m in enumerate(measurements):
                 if isinstance(m, dict) and m.get("review_status") != "approved":
@@ -965,7 +1196,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                         f"nhưng mục {sec_name} có trạng thái {sec_status!r}"
                     )
 
-    # 13. Artifacts DAG consistency với ivn.review
+    # 13. Artifacts DAG consistency với ivn.review (ID sạch, không trùng, không chu trình / tự phụ thuộc)
     artifacts = data.get("artifacts")
     if isinstance(artifacts, list):
         by_id: dict[str, dict[str, Any]] = {}
@@ -973,29 +1204,66 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if not isinstance(art, dict):
                 continue
             aid = art.get("id")
-            if isinstance(aid, str):
-                if aid in by_id:
-                    errors.append(f"$.artifacts[{idx}].id: trùng artifact id {aid!r}")
-                by_id[aid] = art
+            if not _is_clean_identifier(aid):
+                errors.append(f"$.artifacts[{idx}].id: mã artifact phải là chuỗi định danh sạch, nhận {aid!r}")
+                continue
+            if aid in by_id:
+                errors.append(f"$.artifacts[{idx}].id: trùng artifact id {aid!r}")
+            by_id[aid] = art
         for idx, art in enumerate(artifacts):
             if not isinstance(art, dict):
                 continue
             apath = f"$.artifacts[{idx}]"
-            if data.get("review_status") == "approved" and art.get("state") != "approved":
+            if top_status == "approved" and art.get("state") != "approved":
                 errors.append(
                     f"{apath}.state: ca đã duyệt (approved) nhưng artifact có trạng thái {art.get('state')!r}"
                 )
             deps = art.get("depends_on")
             if not isinstance(deps, list):
                 continue
+            aid_self = art.get("id")
             for dep in deps:
-                if dep not in by_id:
+                if not isinstance(dep, str):
+                    errors.append(f"{apath}.depends_on: mã phụ thuộc phải là chuỗi, nhận {type(dep).__name__}")
+                elif dep == aid_self:
+                    errors.append(f"{apath}.depends_on: artifact {aid_self!r} không được tự phụ thuộc chính nó")
+                elif dep not in by_id:
                     errors.append(f"{apath}.depends_on: phụ thuộc {dep!r} không tồn tại trong artifacts")
                 elif art.get("state") == "approved" and by_id[dep].get("state") != "approved":
                     errors.append(
                         f"{apath}.state: artifact 'approved' nhưng upstream {dep!r} "
                         f"đang ở trạng thái {by_id[dep].get('state')!r}"
                     )
+        # Kiểm tra chu trình DAG trong artifacts (3-color DFS)
+        visit_color: dict[str, int] = {}
+        cycle_reported = False
+        for start_id in by_id:
+            if visit_color.get(start_id, 0) != 0:
+                continue
+            stack: list[tuple[str, int]] = [(start_id, 0)]
+            while stack and not cycle_reported:
+                node, phase = stack.pop()
+                if phase == 1:
+                    visit_color[node] = 2
+                    continue
+                c_state = visit_color.get(node, 0)
+                if c_state == 2:
+                    continue
+                visit_color[node] = 1
+                stack.append((node, 1))
+                node_deps = by_id[node].get("depends_on")
+                if not isinstance(node_deps, list):
+                    continue
+                for dep in node_deps:
+                    if not isinstance(dep, str) or dep not in by_id:
+                        continue
+                    dep_color = visit_color.get(dep, 0)
+                    if dep_color == 1:
+                        errors.append(f"$.artifacts: phát hiện chu trình phụ thuộc liên quan đến {node!r} -> {dep!r}")
+                        cycle_reported = True
+                        break
+                    if dep_color == 0:
+                        stack.append((dep, 0))
 
 
 def _check_components_sum(
@@ -1097,12 +1365,25 @@ def dumps_case(data: dict[str, Any], *, indent: int | None = 2) -> str:
         raise SchemaValidationError([f"$: không thể tuần tự hóa JSON hợp lệ: {exc}"]) from exc
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise SchemaValidationError([f"$: phát hiện khóa JSON trùng lặp bị cấm ({key!r})"])
+        out[key] = value
+    return out
+
+
 def loads_case(raw_json: str) -> dict[str, Any]:
-    """Đọc chuỗi JSON nghiêm ngặt (cấm NaN/Infinity) và validate theo schema."""
+    """Đọc chuỗi JSON nghiêm ngặt (cấm NaN/Infinity và khóa trùng lặp) và validate theo schema."""
     if not isinstance(raw_json, str):
         raise SchemaValidationError([f"$: đầu vào phải là chuỗi JSON, nhận {type(raw_json).__name__}"])
     try:
-        parsed = json.loads(raw_json, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            raw_json,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except SchemaValidationError:
         raise
     except json.JSONDecodeError as exc:

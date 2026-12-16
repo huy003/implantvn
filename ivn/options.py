@@ -12,15 +12,38 @@ Nguyên tắc cốt lõi (``PROJECT_CONTEXT.md``, ``docs/ARCHITECTURE.md``, ``AG
 """
 from __future__ import annotations
 
-import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
+import math
+from types import MappingProxyType
 from typing import Any, Sequence
 
-from ivn.decision.engine import DecisionResult
-from ivn.decision.model import Candidate, _is_ai, _json_safe_value
+import numpy as np
+
+from ivn.decision.constraints import filter_feasible
+from ivn.decision.engine import DecisionResult, decide
+from ivn.decision.model import Candidate, DecisionConfig, DecisionError, ImplantPlan, Objective, _is_ai, _json_safe_value
+from ivn.decision.pareto import non_dominated_sort, objective_vector
 from ivn.review import ALLOWED as _REVIEW_STATES
-from ivn.review import ReviewGraph
+from ivn.review import ReviewError, ReviewGraph, is_ai_actor
+
+_SAFETY_DISTANCE_SUBSTRINGS: tuple[str, ...] = (
+    "clearance",
+    "min_bone_wall",
+    "residual_bone_height",
+    "bone_containment",
+    "pair_min_surface_distance",
+)
+_HARD_COLLISION_SUBSTRINGS: tuple[str, ...] = (
+    "collision_canal",
+    "collision_ian",
+    "collision_root",
+    "collision_drill",
+    "pair_overlap",
+)
+_ALL_COLLISION_SUBSTRINGS: tuple[str, ...] = ("collision", "overlap")
+_VIOLATION_COUNT_SUBSTRINGS: tuple[str, ...] = ("violation_count",)
 
 NO_BEST_DISCLAIMER = (
     "Không có phương án tốt nhất tuyệt đối; thứ tự trình bày tạm thời không dùng trọng số."
@@ -47,7 +70,7 @@ def _deep_json_safe(value: object, label: str = "dữ liệu") -> Any:
     """Chuẩn hóa đệ quy sang dữ liệu thuần JSON an toàn; ``None`` và ``NaN/±Inf`` -> ``None``."""
     if value is None:
         return None
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for k, v in value.items():
             if not isinstance(k, str):
@@ -70,6 +93,110 @@ def _deep_json_safe(value: object, label: str = "dữ liệu") -> Any:
     if isinstance(converted, str):
         return converted
     raise OptionsError(f"{label}: giá trị không tuần tự hóa được sang JSON: {value!r}")
+
+
+def _freeze_json_safe(value: object, label: str = "dữ liệu") -> Any:
+    """Đóng băng đệ quy ``dict`` -> ``MappingProxyType``, ``list`` -> ``tuple`` để chống đột biến sau tạo."""
+    safe = _deep_json_safe(value, label)
+    if isinstance(safe, dict):
+        return MappingProxyType({k: _freeze_json_safe(v, f"{label}.{k}") for k, v in safe.items()})
+    if isinstance(safe, list):
+        return tuple(_freeze_json_safe(item, label) for item in safe)
+    return safe
+
+
+def _is_safety_key(key: str) -> bool:
+    kl = key.lower()
+    return (
+        kl == "in_catalog"
+        or any(sub in kl for sub in _SAFETY_DISTANCE_SUBSTRINGS)
+        or any(sub in kl for sub in _ALL_COLLISION_SUBSTRINGS)
+        or any(sub in kl for sub in _VIOLATION_COUNT_SUBSTRINGS)
+    )
+
+
+def _is_strict_finite_real(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    try:
+        fv = float(value)
+    except (OverflowError, ValueError):
+        return False
+    return math.isfinite(fv)
+
+
+def _verify_feasible_safety_metrics(
+    cid: str,
+    metrics: Mapping[str, Any],
+    plan: Mapping[str, Any] | None = None,
+    *,
+    required_safety_keys: set[str] | None = None,
+) -> None:
+    """Fail closed trên phương án trình bày cho bệnh nhân / xuất duyệt nếu số đo an toàn thiếu, bool, NaN/Inf hoặc xung đột."""
+    if not isinstance(metrics, Mapping):
+        raise OptionsError(f"Phương án {cid!r} có metrics không hợp lệ")
+
+    if required_safety_keys:
+        missing_keys = sorted(k for k in required_safety_keys if k not in metrics)
+        if missing_keys:
+            raise OptionsError(
+                f"Phương án {cid!r} thiếu khóa đo an toàn bắt buộc: {missing_keys}"
+            )
+
+    if isinstance(plan, Mapping) and plan:
+        for dim_key in ("diameter_mm", "length_mm"):
+            if dim_key in plan:
+                dv = plan[dim_key]
+                if not _is_strict_finite_real(dv) or float(dv) <= 0.0:
+                    raise OptionsError(
+                        f"Phương án {cid!r} có plan[{dim_key!r}] không hợp lệ (cần số hữu hạn > 0): {dv!r}"
+                    )
+
+    measured_safety_count = 0
+    for k, v in metrics.items():
+        if not isinstance(k, str):
+            raise OptionsError(f"Phương án {cid!r} có khóa metrics không phải str: {k!r}")
+        kl = k.lower()
+        if kl == "in_catalog":
+            if isinstance(v, (bool, np.bool_)):
+                if not bool(v):
+                    raise OptionsError(f"Phương án {cid!r} có in_catalog=False — không được duyệt/xuất")
+            else:
+                raise OptionsError(f"Phương án {cid!r} có in_catalog không hợp lệ: {v!r}")
+            continue
+        if any(sub in kl for sub in _VIOLATION_COUNT_SUBSTRINGS):
+            if v is not None:
+                if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or int(v) != 0:
+                    raise OptionsError(
+                        f"Phương án {cid!r} có {k!r}={v!r} (phải là 0 hoặc None)"
+                    )
+            continue
+        if any(sub in kl for sub in _ALL_COLLISION_SUBSTRINGS):
+            if v is None:
+                continue
+            if not isinstance(v, (bool, np.bool_)):
+                raise OptionsError(f"Phương án {cid!r} có cờ va chạm {k!r} không phải bool/None: {v!r}")
+            if bool(v) and any(sub in kl for sub in _HARD_COLLISION_SUBSTRINGS):
+                raise OptionsError(f"Phương án {cid!r} có va chạm giải phẫu {k!r}=True — chặn xuất")
+            continue
+        if any(sub in kl for sub in _SAFETY_DISTANCE_SUBSTRINGS):
+            if v is None:
+                continue
+            if not _is_strict_finite_real(v):
+                raise OptionsError(
+                    f"Phương án {cid!r} có số đo an toàn {k!r}={v!r} không phải số thực hữu hạn (cấm bool/NaN/Inf)"
+                )
+            fv = float(v)
+            if "clearance" in kl and "effective" not in kl and "sinus" not in kl and fv <= 0.0:
+                raise OptionsError(
+                    f"Phương án {cid!r} có khoảng cách an toàn {k!r}={fv!r} <= 0 mm — chặn xuất"
+                )
+            measured_safety_count += 1
+
+    if measured_safety_count == 0:
+        raise OptionsError(
+            f"Phương án {cid!r} không có số đo an toàn giải phẫu hữu hạn nào (thiếu hoặc toàn bộ None) — fail closed"
+        )
 
 
 def _extract_ordering_rule(result: DecisionResult) -> str:
@@ -102,6 +229,11 @@ def _get_artifact_state(review_graph: ReviewGraph, artifact_id: str) -> str:
 
 def _is_clinician_edited(review_graph: ReviewGraph, artifact_id: str) -> bool:
     """Xác định phiên bản hiện tại của artifact có từng qua ``edited_by_clinician`` hay không."""
+    if hasattr(review_graph, "is_clinician_edited"):
+        try:
+            return bool(review_graph.is_clinician_edited(artifact_id))
+        except ReviewError as exc:
+            raise OptionsError(str(exc)) from exc
     art = review_graph.a[artifact_id]
     if art.state == "edited_by_clinician":
         return True
@@ -111,8 +243,10 @@ def _is_clinician_edited(review_graph: ReviewGraph, artifact_id: str) -> bool:
         ev = review_graph.log[idx]
         if ev.get("artifact") != artifact_id:
             continue
-        note = ev.get("note", "")
-        if note == "create" or note == version_marker:
+        if ev.get("from") is None:
+            start_idx = idx
+            break
+        if ev.get("note") == version_marker and ev.get("to") in ("edited_by_clinician", "draft_ai"):
             start_idx = idx
             break
     for ev in review_graph.log[start_idx:]:
@@ -122,44 +256,61 @@ def _is_clinician_edited(review_graph: ReviewGraph, artifact_id: str) -> bool:
 
 
 def _verify_human_approval(review_graph: ReviewGraph, artifact_id: str) -> None:
-    """Fail closed trừ khi ``can_render(artifact_id)`` là True và không có AI/agent duyệt."""
+    """Fail closed trừ khi ``can_render(artifact_id)`` là True và có bằng chứng duyệt bởi bác sĩ trong log."""
     state = _get_artifact_state(review_graph, artifact_id)
     try:
-        can_render = bool(review_graph.can_render(artifact_id))
         upstream_ids = review_graph.upstream(artifact_id)
+        if artifact_id in upstream_ids or any(d in review_graph.upstream(d) for d in upstream_ids):
+            raise OptionsError(f"Đồ thị ReviewGraph chứa chu trình liên quan đến {artifact_id!r}")
+        can_render = bool(review_graph.can_render(artifact_id))
     except KeyError as exc:
         raise OptionsError(
             f"Đồ thị ReviewGraph bị hỏng (thiếu phụ thuộc upstream của {artifact_id!r}): {exc}"
         ) from exc
 
-    if not can_render:
-        unapproved_upstream = sorted(
-            dep for dep in upstream_ids
-            if review_graph.a[dep].state != "approved"
-        )
-        if state != "approved":
-            raise OptionsError(
-                f"Artifact {artifact_id!r} đang ở trạng thái {state!r}, chưa được bác sĩ duyệt (cần 'approved')"
-            )
-        raise OptionsError(
-            f"Artifact {artifact_id!r} bị chặn do upstream chưa ở trạng thái 'approved': {unapproved_upstream}"
-        )
-
     chain = upstream_ids | {artifact_id}
     for aid in sorted(chain):
         art = review_graph.a[aid]
         if art.state != "approved":
-            raise OptionsError(
-                f"Artifact {aid!r} trong chuỗi phụ thuộc của {artifact_id!r} không ở trạng thái 'approved'"
+            if aid == artifact_id:
+                raise OptionsError(
+                    f"Artifact {artifact_id!r} đang ở trạng thái {state!r}, chưa được bác sĩ duyệt (cần 'approved')"
+                )
+            unapproved_upstream = sorted(
+                dep for dep in upstream_ids
+                if review_graph.a[dep].state != "approved"
             )
-        # Kiểm tra người duyệt gần nhất trong nhật ký ReviewGraph (chặn mọi danh tính AI/agent).
+            raise OptionsError(
+                f"Artifact {artifact_id!r} bị chặn do upstream chưa ở trạng thái 'approved': {unapproved_upstream}"
+            )
+        # Bắt buộc phải có sự kiện duyệt cuối cùng hợp lệ trong ReviewGraph.log (cấm log trống, from=None, hoặc AI/agent).
+        latest_ev: dict[str, Any] | None = None
         for ev in reversed(review_graph.log):
-            if ev.get("artifact") == aid and ev.get("to") == "approved":
-                if ev.get("from") is not None and _is_ai(ev.get("by")):
-                    raise OptionsError(
-                        f"Artifact {aid!r} bị từ chối: tác nhân {ev.get('by')!r} không phải bác sĩ duyệt hợp lệ"
-                    )
+            if ev.get("artifact") == aid:
+                latest_ev = ev
                 break
+        if latest_ev is None or latest_ev.get("to") != "approved":
+            raise OptionsError(
+                f"Artifact {aid!r} bị từ chối: thiếu sự kiện chuyển sang 'approved' trong nhật ký ReviewGraph"
+            )
+        if latest_ev.get("from") != "under_review":
+            raise OptionsError(
+                f"Artifact {aid!r} bị từ chối: không có bước duyệt hợp lệ từ 'under_review' "
+                f"(from={latest_ev.get('from')!r}, by={latest_ev.get('by')!r})"
+            )
+        if _is_ai(latest_ev.get("by")) or is_ai_actor(latest_ev.get("by")):
+            raise OptionsError(
+                f"Artifact {aid!r} bị từ chối: tác nhân {latest_ev.get('by')!r} không phải bác sĩ duyệt hợp lệ"
+            )
+        if hasattr(review_graph, "has_valid_human_approval") and not review_graph.has_valid_human_approval(aid):
+            raise OptionsError(
+                f"Artifact {aid!r} bị từ chối: bằng chứng duyệt trong ReviewGraph không khớp phiên bản hiện tại"
+            )
+
+    if not can_render:
+        raise OptionsError(
+            f"Artifact {artifact_id!r} không đạt điều kiện can_render() trên ReviewGraph"
+        )
 
 
 def _validate_result_and_candidates(
@@ -222,19 +373,10 @@ def _validate_result_and_candidates(
             _require_non_empty_str(r, f"Lý do loại của {cid!r}")
         rejected_ids.add(cid)
 
-    for dom_target, dominators in result.dominated_by.items():
-        if dom_target not in seen_fronts:
-            raise OptionsError(f"dominated_by chứa khóa không nằm trong presented: {dom_target!r}")
-        if not isinstance(dominators, (list, tuple)):
-            raise OptionsError(f"dominated_by[{dom_target!r}] phải là danh sách")
-        for dom_id in dominators:
-            _require_non_empty_str(dom_id, f"dominated_by[{dom_target!r}] item")
-            if dom_id not in seen_fronts:
-                raise OptionsError(
-                    f"dominated_by[{dom_target!r}] tham chiếu phương án không hợp lệ: {dom_id!r}"
-                )
-            if dom_id == dom_target:
-                raise OptionsError(f"Phương án {dom_target!r} không thể tự trội hơn chính nó")
+    front_of: dict[str, int] = {}
+    for f_idx, front in enumerate(result.fronts):
+        for cid in front:
+            front_of[cid] = f_idx
 
     if result.fronts:
         for cid in result.fronts[0]:
@@ -250,6 +392,39 @@ def _validate_result_and_candidates(
                         f"Phương án bị trội (Front {f_idx}) {cid!r} thiếu danh sách dominated_by"
                     )
 
+    n_dominates: dict[str, int] = {cid: 0 for cid in seen_fronts}
+    for dom_target, dominators in result.dominated_by.items():
+        if dom_target not in seen_fronts:
+            raise OptionsError(f"dominated_by chứa khóa không nằm trong presented: {dom_target!r}")
+        if not isinstance(dominators, (list, tuple)):
+            raise OptionsError(f"dominated_by[{dom_target!r}] phải là danh sách")
+        seen_doms: set[str] = set()
+        for dom_id in dominators:
+            _require_non_empty_str(dom_id, f"dominated_by[{dom_target!r}] item")
+            if dom_id not in seen_fronts:
+                raise OptionsError(
+                    f"dominated_by[{dom_target!r}] tham chiếu phương án không hợp lệ: {dom_id!r}"
+                )
+            if dom_id == dom_target:
+                raise OptionsError(f"Phương án {dom_target!r} không thể tự trội hơn chính nó")
+            if front_of[dom_id] >= front_of[dom_target]:
+                raise OptionsError(
+                    f"dominated_by[{dom_target!r}] chứa phương án trội {dom_id!r} không thuộc front trước "
+                    f"(front {front_of[dom_id]} >= {front_of[dom_target]}) — có thể chứa chu trình trội"
+                )
+            if dom_id not in seen_doms:
+                seen_doms.add(dom_id)
+                n_dominates[dom_id] += 1
+
+    if ordering_rule == "front_then_dominance_count_then_id":
+        for f_idx, front in enumerate(result.fronts):
+            expected_front = sorted(front, key=lambda cid: (-n_dominates[cid], cid))
+            if front != expected_front:
+                raise OptionsError(
+                    f"DecisionResult.fronts[{f_idx}] vi phạm quy tắc sắp xếp tất định "
+                    f"{ordering_rule!r}: nhận {front!r}, mong đợi {expected_front!r}"
+                )
+
     result_ids = seen_fronts | rejected_ids
     cand_ids = set(cand_map.keys())
     missing = sorted(result_ids - cand_ids)
@@ -258,6 +433,59 @@ def _validate_result_and_candidates(
     extra = sorted(cand_ids - result_ids)
     if extra:
         raise OptionsError(f"Danh sách candidates thừa ID không có trong DecisionResult: {extra}")
+
+    # Kiểm tra chỉ số mục tiêu hữu hạn và đối chiếu lại sắp xếp Pareto với các Candidate hiện tại.
+    raw_objectives = getattr(result, "objectives", None)
+    if raw_objectives is not None:
+        if not isinstance(raw_objectives, list):
+            raise OptionsError("DecisionResult.objectives phải là list")
+        if raw_objectives and seen_fronts:
+            parsed_objs: list[Objective] = []
+            for idx, obj in enumerate(raw_objectives):
+                if not isinstance(obj, Mapping):
+                    raise OptionsError(f"DecisionResult.objectives[{idx}] phải là dict")
+                try:
+                    parsed_objs.append(
+                        Objective(
+                            metric=obj.get("metric"),  # type: ignore[arg-type]
+                            sense=obj.get("sense"),  # type: ignore[arg-type]
+                            label=str(obj.get("label", "")),
+                        )
+                    )
+                except DecisionError as exc:
+                    raise OptionsError(f"DecisionResult.objectives[{idx}] không hợp lệ: {exc}") from exc
+
+            vectors: dict[str, list[float]] = {}
+            for cid in flat_fronts:
+                cand = cand_map[cid]
+                for obj in parsed_objs:
+                    if obj.metric not in cand.metrics or not _is_strict_finite_real(cand.metrics[obj.metric]):
+                        raise OptionsError(
+                            f"Phương án khả thi {cid!r} thiếu hoặc có giá trị mục tiêu không hữu hạn "
+                            f"cho {obj.metric!r}: {cand.metrics.get(obj.metric)!r}"
+                        )
+                try:
+                    vectors[cid] = objective_vector(cand, tuple(parsed_objs))
+                except DecisionError as exc:
+                    raise OptionsError(
+                        f"Không tính được vector mục tiêu cho phương án khả thi {cid!r}: {exc}"
+                    ) from exc
+
+            re_fronts, re_dom = non_dominated_sort(vectors)
+            re_n_dom = {cid: 0 for cid in vectors}
+            for doms in re_dom.values():
+                for dom_id in doms:
+                    re_n_dom[dom_id] += 1
+            re_fronts_sorted = [sorted(f, key=lambda cid: (-re_n_dom[cid], cid)) for f in re_fronts]
+            if ordering_rule == "front_then_dominance_count_then_id" and re_fronts_sorted != result.fronts:
+                raise OptionsError(
+                    "DecisionResult.fronts không khớp kết quả sắp xếp Pareto của các Candidate hiện tại"
+                )
+            for cid in flat_fronts:
+                if set(result.dominated_by.get(cid, ())) != set(re_dom.get(cid, ())):
+                    raise OptionsError(
+                        f"DecisionResult.dominated_by[{cid!r}] không khớp quan hệ trội của các Candidate hiện tại"
+                    )
 
     return cand_map, ordering_rule
 
@@ -310,19 +538,19 @@ class PresentedOption:
         if self.section in ("pareto", "dominated") and len(self.rejection_reasons) != 0:
             raise OptionsError(f"PresentedOption thuộc {self.section!r} không được có rejection_reasons")
 
-        if not isinstance(self.plan, dict):
+        if not isinstance(self.plan, Mapping):
             raise OptionsError("PresentedOption.plan phải là dict")
-        if not isinstance(self.metrics, dict):
+        if not isinstance(self.metrics, Mapping):
             raise OptionsError("PresentedOption.metrics phải là dict")
         if not isinstance(self.review_status, str) or self.review_status not in _REVIEW_STATES:
             raise OptionsError(f"PresentedOption.review_status không hợp lệ: {self.review_status!r}")
         if not isinstance(self.clinician_edited, bool):
             raise OptionsError("PresentedOption.clinician_edited phải là bool")
 
-        safe_plan = _deep_json_safe(self.plan, f"PresentedOption({self.candidate_id}).plan")
-        safe_metrics = _deep_json_safe(self.metrics, f"PresentedOption({self.candidate_id}).metrics")
-        object.__setattr__(self, "plan", safe_plan)
-        object.__setattr__(self, "metrics", safe_metrics)
+        frozen_plan = _freeze_json_safe(self.plan, f"PresentedOption({self.candidate_id}).plan")
+        frozen_metrics = _freeze_json_safe(self.metrics, f"PresentedOption({self.candidate_id}).metrics")
+        object.__setattr__(self, "plan", frozen_plan)
+        object.__setattr__(self, "metrics", frozen_metrics)
 
     def to_dict(self) -> dict[str, Any]:
         """Xuất dict JSON-safe (bản sao độc lập, giữ nguyên ``None``)."""
@@ -352,6 +580,9 @@ class OptionPresentationBundle:
     rejected_options: tuple[PresentedOption, ...]
     presented_order: tuple[str, ...]
     mode: str
+    source_artifact_id: str | None = None
+    source_artifact_version: int | None = None
+    upstream_versions: tuple[tuple[str, int], ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.ordering_rule, "OptionPresentationBundle.ordering_rule")
@@ -416,6 +647,29 @@ class OptionPresentationBundle:
                     raise OptionsError(
                         f"Chế độ bệnh nhân chỉ chấp nhận phương án đã duyệt ('approved'), nhận {opt.review_status!r}"
                     )
+
+        if self.source_artifact_id is not None:
+            _require_non_empty_str(self.source_artifact_id, "OptionPresentationBundle.source_artifact_id")
+            if not _is_strict_int(self.source_artifact_version) or self.source_artifact_version < 1:
+                raise OptionsError(
+                    "OptionPresentationBundle.source_artifact_version phải là số nguyên >= 1 khi có source_artifact_id"
+                )
+        elif self.source_artifact_version is not None:
+            raise OptionsError(
+                "OptionPresentationBundle.source_artifact_version đòi hỏi source_artifact_id"
+            )
+        if not isinstance(self.upstream_versions, tuple):
+            raise OptionsError("OptionPresentationBundle.upstream_versions phải là tuple[(str, int), ...]")
+        for pair in self.upstream_versions:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not pair[0].strip()
+                or not _is_strict_int(pair[1])
+                or pair[1] < 1
+            ):
+                raise OptionsError(f"OptionPresentationBundle.upstream_versions phần tử không hợp lệ: {pair!r}")
 
     def to_dict(self) -> dict[str, Any]:
         """Xuất dict JSON-safe (``allow_nan=False``), giữ nguyên ``None``, không có khóa xếp hạng/trọng số."""
@@ -485,6 +739,33 @@ def _validate_approved_option_ids(
     return seen
 
 
+def _verify_result_matches_config(
+    result: DecisionResult,
+    candidates: Sequence[Candidate],
+    config: DecisionConfig,
+) -> None:
+    if not isinstance(config, DecisionConfig):
+        raise OptionsError("config phải là DecisionConfig hợp lệ")
+    if config.version != result.config_version:
+        raise OptionsError(
+            f"DecisionConfig.version ({config.version!r}) không khớp DecisionResult.config_version ({result.config_version!r})"
+        )
+    try:
+        redecided = decide(list(candidates), config)
+    except DecisionError as exc:
+        raise OptionsError(f"Không thể xác minh lại DecisionResult theo DecisionConfig: {exc}") from exc
+    if (
+        redecided.fronts != result.fronts
+        or redecided.presented != result.presented
+        or set(redecided.rejected.keys()) != set(result.rejected.keys())
+        or {k: set(v) for k, v in redecided.dominated_by.items()} != {k: set(v) for k, v in result.dominated_by.items()}
+        or redecided.objectives != result.objectives
+    ):
+        raise OptionsError(
+            "DecisionResult đã lỗi thời hoặc không khớp với các Candidate hiện tại theo DecisionConfig"
+        )
+
+
 def build_option_presentation(
     result: DecisionResult,
     candidates: list[Candidate],
@@ -493,6 +774,7 @@ def build_option_presentation(
     artifact_id: str = "implant_candidates",
     mode: str = "clinician",
     approved_option_ids: tuple[str, ...] | None = None,
+    config: DecisionConfig | None = None,
 ) -> OptionPresentationBundle:
     """Dựng gói trình bày phương án từ ``DecisionResult`` + ``candidates`` qua cổng ``ReviewGraph``.
 
@@ -502,13 +784,27 @@ def build_option_presentation(
       là ``True`` (toàn chuỗi upstream đã được bác sĩ duyệt, không bị ``superseded``); ẩn hoàn toàn
       ``rejected_options`` và chỉ xuất các phương án khả thi đã duyệt (hoặc lọc theo
       ``approved_option_ids`` nhưng vẫn bảo toàn nguyên thứ tự từ engine, không xếp hạng lại).
+    - Nếu cung cấp ``config`` (``DecisionConfig``): xác minh lại toàn bộ ràng buộc cứng và Pareto
+      từ ``candidates`` để chặn tuyệt đối tái sử dụng ``DecisionResult`` cũ.
     """
     if mode not in VALID_MODES:
         raise OptionsError(f"mode không hợp lệ: {mode!r}; chỉ chấp nhận {VALID_MODES}")
 
     cand_map, ordering_rule = _validate_result_and_candidates(result, candidates)
+    if config is not None:
+        _verify_result_matches_config(result, candidates, config)
+
     review_status = _get_artifact_state(review_graph, artifact_id)
     clinician_edited = _is_clinician_edited(review_graph, artifact_id)
+    source_version = review_graph.a[artifact_id].version
+    try:
+        upstream_versions = tuple(
+            sorted((uid, review_graph.a[uid].version) for uid in review_graph.upstream(artifact_id))
+        )
+    except KeyError as exc:
+        raise OptionsError(
+            f"Đồ thị ReviewGraph bị hỏng (thiếu phụ thuộc upstream của {artifact_id!r}): {exc}"
+        ) from exc
 
     if mode == "clinician":
         if approved_option_ids is not None:
@@ -561,6 +857,9 @@ def build_option_presentation(
             rejected_options=rejected_opts,
             presented_order=tuple(result.presented),
             mode="clinician",
+            source_artifact_id=artifact_id,
+            source_artifact_version=source_version,
+            upstream_versions=upstream_versions,
         )
 
     # mode == "patient": fail closed nếu artifact hoặc bất kỳ upstream nào chưa được bác sĩ duyệt
@@ -579,6 +878,19 @@ def build_option_presentation(
         )
     else:
         allowed_ids = feasible_ids
+
+    # Bảo vệ chống tái sử dụng DecisionResult cũ trên ứng viên bị xóa/hỏng số đo an toàn:
+    # xác minh trực tiếp trên raw metrics TRƯỚC khi _deep_json_safe đổi NaN/Inf thành None.
+    all_safety_keys = {k for c in candidates for k in c.metrics if isinstance(k, str) and _is_safety_key(k)}
+    for cid in result.presented:
+        if cid in allowed_ids:
+            cand = cand_map[cid]
+            _verify_feasible_safety_metrics(
+                cid,
+                cand.metrics,
+                cand.plan.to_dict(),
+                required_safety_keys=all_safety_keys,
+            )
 
     pareto_opts = tuple(
         _make_presented_option(
@@ -619,6 +931,9 @@ def build_option_presentation(
         rejected_options=(),
         presented_order=presented_order,
         mode="patient",
+        source_artifact_id=artifact_id,
+        source_artifact_version=source_version,
+        upstream_versions=upstream_versions,
     )
 
 
@@ -636,7 +951,9 @@ def _extract_graft_volume_cm3(opt: PresentedOption) -> float | None:
             )
         if gv_mm3 == 0:
             return None
-        cm3 = float(Decimal(str(gv_mm3)) / Decimal("1000"))
+        with localcontext() as ctx:
+            ctx.prec = 50
+            cm3 = float(Decimal(str(gv_mm3)) / Decimal("1000"))
         if not math.isfinite(cm3) or cm3 <= 0.0:
             raise OptionsError(
                 f"Phương án {opt.candidate_id!r} có graft_volume_mm3={gv_mm3!r} không thể đổi sang cm³ dương"
@@ -695,10 +1012,12 @@ def export_approved_options_for_cost(
     review_graph: ReviewGraph,
     *,
     artifact_id: str = "approved_plan",
+    config: DecisionConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Xuất danh sách phương án sạch sẵn sàng cho ``ivn.cost`` / báo cáo sau khi ``ivn.review`` xác thực duyệt.
 
     Fail closed (``OptionsError``) nếu ``review_graph.can_render(artifact_id)`` là ``False``,
+    nếu ``bundle`` thuộc phiên bản artifact cũ hơn đồ thị hiện tại, nếu số đo an toàn thiếu/không hợp lệ,
     hoặc nếu ``bundle`` không có phương án khả thi nào. Luôn bỏ qua ``rejected_options`` và giữ
     nguyên thứ tự ``bundle.presented_order`` (không trọng số, không gắn nhãn phương án tốt nhất).
     """
@@ -712,6 +1031,43 @@ def export_approved_options_for_cost(
         raise OptionsError(
             "Không có phương án khả thi nào trong bundle để xuất cho chi phí/báo cáo"
         )
+    for opt in feasible_options:
+        if opt.review_status in ("rejected", "superseded"):
+            raise OptionsError(
+                f"Không thể xuất phương án {opt.candidate_id!r} mang trạng thái nguồn {opt.review_status!r}"
+            )
+
+    # Ràng buộc phiên bản artifact: gói dựng từ phiên bản cũ (v1) KHÔNG BAO GIỜ được xuất trên đồ thị mới (v2).
+    if bundle.source_artifact_id is not None:
+        src_aid = bundle.source_artifact_id
+        if src_aid not in review_graph.a:
+            raise OptionsError(
+                f"Artifact nguồn {src_aid!r} của bundle không tồn tại trong ReviewGraph"
+            )
+        chain_ids = review_graph.upstream(artifact_id) | {artifact_id}
+        if src_aid not in chain_ids:
+            raise OptionsError(
+                f"Artifact nguồn {src_aid!r} của bundle không nằm trong chuỗi phụ thuộc của {artifact_id!r}"
+            )
+        cur_ver = review_graph.a[src_aid].version
+        if cur_ver != bundle.source_artifact_version:
+            raise OptionsError(
+                f"Bundle đã lỗi thời: artifact {src_aid!r} đã chuyển từ v{bundle.source_artifact_version} sang v{cur_ver}"
+            )
+        for uid, ver in bundle.upstream_versions:
+            if uid not in review_graph.a or review_graph.a[uid].version != ver:
+                cur_u_ver = review_graph.a[uid].version if uid in review_graph.a else None
+                raise OptionsError(
+                    f"Bundle đã lỗi thời: upstream {uid!r} đã đổi từ v{ver} sang v{cur_u_ver}"
+                )
+
+    if config is not None:
+        if not isinstance(config, DecisionConfig):
+            raise OptionsError("config phải là DecisionConfig hợp lệ")
+        if config.version != bundle.config_version:
+            raise OptionsError(
+                f"DecisionConfig.version ({config.version!r}) không khớp bundle.config_version ({bundle.config_version!r})"
+            )
 
     artifact_edited = _is_clinician_edited(review_graph, artifact_id)
     exported: list[dict[str, Any]] = []
@@ -720,6 +1076,23 @@ def export_approved_options_for_cost(
             raise OptionsError(
                 f"Không thể xuất phương án {opt.candidate_id!r} mang trạng thái nguồn {opt.review_status!r}"
             )
+        _verify_feasible_safety_metrics(opt.candidate_id, opt.metrics, opt.plan)
+        if config is not None:
+            try:
+                cand_check = Candidate(
+                    id=opt.candidate_id,
+                    plan=ImplantPlan.from_dict(_deep_json_safe(opt.plan, f"{opt.candidate_id}.plan")),
+                    metrics=_deep_json_safe(opt.metrics, f"{opt.candidate_id}.metrics"),
+                )
+            except DecisionError as exc:
+                raise OptionsError(
+                    f"Phương án {opt.candidate_id!r} không thể dựng lại Candidate để kiểm tra ràng buộc: {exc}"
+                ) from exc
+            _, rej = filter_feasible([cand_check], config.constraints)
+            if rej:
+                raise OptionsError(
+                    f"Phương án {opt.candidate_id!r} vi phạm ràng buộc cứng của DecisionConfig: {rej[opt.candidate_id]}"
+                )
         entry: dict[str, Any] = {
             "id": opt.candidate_id,
             "approved": True,
