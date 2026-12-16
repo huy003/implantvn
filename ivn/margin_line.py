@@ -1836,3 +1836,521 @@ def _provenance(
             "propose refinement, follow/region, làm mịn và lấy mẫu lại polyline",
         ]
     return prov
+
+
+# ==================================================================================================
+# V2-100 (BSP-M7): Margin-Line Continuity & Discrete Menger Curvature QC
+# ==================================================================================================
+from collections.abc import Iterable as _Iterable_ml, Mapping as _Mapping_ml
+from fractions import Fraction as _Fraction_ml
+
+_ML_MAX_FINITE_MAGNITUDE = 1e30
+_ML_MAX_CONTAINER_NODES = 2_000_000
+_ML_MAX_CONTAINER_DEPTH = 8
+_ML_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
+    dict.fromkeys(
+        t
+        for t in (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.intc,
+            np.int_,
+            np.longlong,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uintc,
+            np.float16,
+            np.float32,
+            np.float64,
+        )
+        if np.dtype(t) != np.dtype(np.uint64)
+    )
+)
+_ML_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + _ML_ALLOWED_NUMPY_REAL_TYPES
+_ML_CONTINUITY_FAILURE_REASON_ALLOWLIST: Tuple[str, ...] = (
+    "segment_length_exceeds_max",
+    "curvature_exceeds_max",
+    "loop_perimeter_below_min",
+    "vertical_step_exceeds_max",
+)
+_ML_CONTINUITY_QC_FIELDS = frozenset(
+    {
+        "n_points",
+        "perimeter_mm",
+        "max_segment_length_mm_measured",
+        "max_segment_length_mm_threshold",
+        "max_curvature_inv_mm_measured",
+        "mean_curvature_inv_mm_measured",
+        "max_curvature_inv_mm_threshold",
+        "min_loop_perimeter_mm_threshold",
+        "max_vertical_step_mm_measured",
+        "max_vertical_step_mm_threshold",
+        "status",
+        "passed",
+        "failure_reasons",
+        "measurement_label",
+        "review_status",
+        "requires_doctor_confirmation",
+    }
+)
+
+
+def _ml_safe_fsum(values: Any) -> float:
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    if arr.size == 0:
+        return 0.0
+    if not np.all(np.isfinite(arr)):
+        raise MarginLineError("Phát hiện giá trị không hữu hạn khi cộng tổng hình học margin")
+    if float(np.max(np.abs(arr))) > _ML_MAX_FINITE_MAGNITUDE * _ML_MAX_FINITE_MAGNITUDE:
+        raise MarginLineError("Giá trị hình học margin vượt ngưỡng an toàn hữu hạn")
+    try:
+        total = float(math.fsum(arr.tolist()))
+    except (OverflowError, ValueError) as exc:
+        raise MarginLineError("Tràn số khi cộng tổng hình học margin") from exc
+    if not math.isfinite(total):
+        raise MarginLineError("Tổng hình học margin không hữu hạn")
+    return total
+
+
+def _ml_coerce_real_scalar(val: Any, name: str, *, allow_zero: bool = True, allow_negative: bool = True) -> float:
+    if type(val) not in _ML_ALLOWED_REAL_TYPES:
+        raise MarginLineError(f"{name}: yêu cầu số thực hợp lệ (từ chối bool/uint64/lớp con)")
+    try:
+        out = float(val)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise MarginLineError(f"{name}: tràn số hoặc không chuyển được sang float hữu hạn") from exc
+    if not math.isfinite(out) or abs(out) > _ML_MAX_FINITE_MAGNITUDE:
+        raise MarginLineError(f"{name}: giá trị phải hữu hạn trong phạm vi an toàn")
+    if not allow_negative and out < 0.0:
+        raise MarginLineError(f"{name}: giá trị phải >= 0")
+    if not allow_zero and out <= 0.0:
+        raise MarginLineError(f"{name}: giá trị phải > 0")
+    return out
+
+
+def _ml_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: List[int]) -> Any:
+    if depth > _ML_MAX_CONTAINER_DEPTH:
+        raise MarginLineError(f"{name}: độ sâu lồng nhau vượt giới hạn")
+    if isinstance(obj, (str, bytes, bytearray, _Mapping_ml, set, frozenset)) or obj is None:
+        raise MarginLineError(f"{name}: kiểu vùng chứa không hợp lệ")
+    if type(obj) in _ML_ALLOWED_REAL_TYPES:
+        counter[0] += 1
+        if counter[0] > _ML_MAX_CONTAINER_NODES:
+            raise MarginLineError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
+        return _ml_coerce_real_scalar(obj, name)
+    if isinstance(obj, np.ndarray):
+        if type(obj) is not np.ndarray:
+            raise MarginLineError(f"{name}: không chấp nhận lớp con của ndarray")
+        if obj.dtype == np.dtype(bool) or obj.dtype == np.dtype(np.uint64) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
+            raise MarginLineError(f"{name}: dtype mảng không hợp lệ (từ chối bool/uint64/object/complex)")
+        counter[0] += int(obj.size)
+        if counter[0] > _ML_MAX_CONTAINER_NODES:
+            raise MarginLineError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
+        arr = obj.astype(np.float64, copy=True)
+        if not np.all(np.isfinite(arr)) or (arr.size > 0 and float(np.max(np.abs(arr))) > _ML_MAX_FINITE_MAGNITUDE):
+            raise MarginLineError(f"{name}: chứa NaN/Inf hoặc biên độ vượt ngưỡng an toàn")
+        return arr.tolist()
+    if isinstance(obj, _Iterable_ml):
+        out_list: List[Any] = []
+        for item in obj:
+            out_list.append(_ml_materialize_real_nested(item, name, depth=depth + 1, counter=counter))
+        return out_list
+    raise MarginLineError(f"{name}: phần tử không phải số thực hợp lệ")
+
+
+def _ml_coerce_vec3(vec: Any, name: str) -> np.ndarray:
+    if type(vec) is np.ndarray:
+        if vec.dtype == np.dtype(bool) or vec.dtype == np.dtype(np.uint64) or np.iscomplexobj(vec) or vec.dtype.kind not in "fiu":
+            raise MarginLineError(f"{name}: dtype vector 3D không hợp lệ")
+        arr = vec.astype(np.float64, copy=True)
+    else:
+        raw = _ml_materialize_real_nested(vec, name, depth=0, counter=[0])
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise MarginLineError(f"{name}: không chuyển được sang vector 3D") from exc
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _ML_MAX_FINITE_MAGNITUDE:
+        raise MarginLineError(f"{name}: cần vector 3D hữu hạn có shape (3,)")
+    return arr
+
+
+def _ml_coerce_points_n3(pts: Any, name: str, *, min_rows: int = 3) -> np.ndarray:
+    if type(pts) is np.ndarray:
+        if pts.dtype == np.dtype(bool) or pts.dtype == np.dtype(np.uint64) or np.iscomplexobj(pts) or pts.dtype.kind not in "fiu":
+            raise MarginLineError(f"{name}: dtype mảng điểm không hợp lệ (từ chối bool/uint64/object/complex)")
+        if pts.size > _ML_MAX_CONTAINER_NODES:
+            raise MarginLineError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
+        arr = pts.astype(np.float64, copy=True)
+    else:
+        raw = _ml_materialize_real_nested(pts, name, depth=0, counter=[0])
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise MarginLineError(f"{name}: mảng điểm không đồng đều hoặc không phải (N,3)") from exc
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] < min_rows:
+        raise MarginLineError(f"{name}: cần mảng điểm shape (N, 3) với N >= {min_rows}")
+    if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > _ML_MAX_FINITE_MAGNITUDE:
+        raise MarginLineError(f"{name}: tọa độ chứa NaN/Inf hoặc biên độ vượt ngưỡng an toàn")
+    return arr
+
+
+def _ml_unit_axis(axis_raw: np.ndarray, name: str) -> np.ndarray:
+    nrm = math.hypot(float(axis_raw[0]), float(axis_raw[1]), float(axis_raw[2]))
+    if not math.isfinite(nrm) or nrm <= 1e-12:
+        raise MarginLineError(f"{name}: trục không được có độ dài ~0")
+    u = np.array(
+        [float(axis_raw[0]) / nrm, float(axis_raw[1]) / nrm, float(axis_raw[2]) / nrm],
+        dtype=np.float64,
+    )
+    if not np.all(np.isfinite(u)):
+        raise MarginLineError(f"{name}: chuẩn hóa trục không hữu hạn")
+    return u
+
+
+def _ml_orient2d_exact_sign(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> int:
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    cx, cy = float(c[0]), float(c[1])
+    ux, uy = bx - ax, by - ay
+    vx, vy = cx - ax, cy - ay
+    det = ux * vy - uy * vx
+    err_bound = 16.0 * np.finfo(np.float64).eps * (abs(ux * vy) + abs(uy * vx))
+    if abs(det) > err_bound:
+        return 1 if det > 0.0 else -1
+    exact = (_Fraction_ml(bx) - _Fraction_ml(ax)) * (_Fraction_ml(cy) - _Fraction_ml(ay)) - (
+        _Fraction_ml(by) - _Fraction_ml(ay)
+    ) * (_Fraction_ml(cx) - _Fraction_ml(ax))
+    if exact > 0:
+        return 1
+    if exact < 0:
+        return -1
+    return 0
+
+
+def _ml_on_segment_exact_2d(a: np.ndarray, p: np.ndarray, b: np.ndarray) -> bool:
+    ax, ay = _Fraction_ml(float(a[0])), _Fraction_ml(float(a[1]))
+    bx, by = _Fraction_ml(float(b[0])), _Fraction_ml(float(b[1]))
+    px, py = _Fraction_ml(float(p[0])), _Fraction_ml(float(p[1]))
+    return min(ax, bx) <= px <= max(ax, bx) and min(ay, by) <= py <= max(ay, by)
+
+
+def _ml_pt_seg_dist2_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab0 = float(b[0] - a[0])
+    ab1 = float(b[1] - a[1])
+    ap0 = float(p[0] - a[0])
+    ap1 = float(p[1] - a[1])
+    denom = ab0 * ab0 + ab1 * ab1
+    if denom <= 0.0:
+        return ap0 * ap0 + ap1 * ap1
+    t = (ap0 * ab0 + ap1 * ab1) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    dx = ap0 - t * ab0
+    dy = ap1 - t * ab1
+    return dx * dx + dy * dy
+
+
+def _ml_segments_intersect_2d_exact(
+    p1: np.ndarray, p2: np.ndarray, p3: np.ndarray, p4: np.ndarray, touch_tol: float
+) -> bool:
+    s1 = _ml_orient2d_exact_sign(p1, p2, p3)
+    s2 = _ml_orient2d_exact_sign(p1, p2, p4)
+    s3 = _ml_orient2d_exact_sign(p3, p4, p1)
+    s4 = _ml_orient2d_exact_sign(p3, p4, p2)
+    if (s1 * s2 < 0) and (s3 * s4 < 0):
+        return True
+    if s1 == 0 and _ml_on_segment_exact_2d(p1, p3, p2):
+        return True
+    if s2 == 0 and _ml_on_segment_exact_2d(p1, p4, p2):
+        return True
+    if s3 == 0 and _ml_on_segment_exact_2d(p3, p1, p4):
+        return True
+    if s4 == 0 and _ml_on_segment_exact_2d(p3, p2, p4):
+        return True
+    tol2 = touch_tol * touch_tol
+    return (
+        _ml_pt_seg_dist2_2d(p3, p1, p2) <= tol2
+        or _ml_pt_seg_dist2_2d(p4, p1, p2) <= tol2
+        or _ml_pt_seg_dist2_2d(p1, p3, p4) <= tol2
+        or _ml_pt_seg_dist2_2d(p2, p3, p4) <= tol2
+    )
+
+
+def _ml_closed_polygon_has_self_intersection_2d(uv: np.ndarray) -> bool:
+    m = len(uv)
+    if m < 4:
+        return False
+    p1 = uv
+    p2 = np.roll(uv, -1, axis=0)
+    min_x = np.minimum(p1[:, 0], p2[:, 0])
+    max_x = np.maximum(p1[:, 0], p2[:, 0])
+    min_y = np.minimum(p1[:, 1], p2[:, 1])
+    max_y = np.maximum(p1[:, 1], p2[:, 1])
+    scale = max(1.0, float(np.max(np.hypot(uv[:, 0], uv[:, 1]))))
+    touch_tol = max(1e-12, 64.0 * np.finfo(np.float64).eps * scale)
+    order = np.argsort(min_x, kind="mergesort")
+    for pos_a in range(m):
+        i = int(order[pos_a])
+        hi_x = float(max_x[i]) + touch_tol
+        lo_y = float(min_y[i]) - touch_tol
+        hi_y = float(max_y[i]) + touch_tol
+        for pos_b in range(pos_a + 1, m):
+            j = int(order[pos_b])
+            if float(min_x[j]) > hi_x:
+                break
+            diff = abs(i - j)
+            if diff <= 1 or diff == m - 1:
+                continue
+            if float(max_y[j]) < lo_y or float(min_y[j]) > hi_y:
+                continue
+            if _ml_segments_intersect_2d_exact(p1[i], p2[i], p1[j], p2[j], touch_tol):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class MarginLineContinuityQC:
+    """Báo cáo QC tính liên tục và độ cong Menger rời rạc của đường hoàn tất margin (BSP-M7 / V2-100)."""
+
+    n_points: int
+    perimeter_mm: float
+    max_segment_length_mm_measured: float
+    max_segment_length_mm_threshold: float
+    max_curvature_inv_mm_measured: float
+    mean_curvature_inv_mm_measured: float
+    max_curvature_inv_mm_threshold: float
+    min_loop_perimeter_mm_threshold: float
+    max_vertical_step_mm_measured: float
+    max_vertical_step_mm_threshold: float
+    status: str
+    passed: bool
+    failure_reasons: Tuple[str, ...]
+    measurement_label: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        MarginLineContinuityQC.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not MarginLineContinuityQC:
+            raise MarginLineError("MarginLineContinuityQC không chấp nhận lớp con")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if "validate" in inst_dict or set(inst_dict.keys()) != _ML_CONTINUITY_QC_FIELDS:
+            raise MarginLineError("MarginLineContinuityQC chứa thuộc tính lạ hoặc ghi đè validate")
+
+        def _req_float(val: Any, name: str) -> float:
+            if type(val) is not float or not math.isfinite(val) or abs(val) > _ML_MAX_FINITE_MAGNITUDE:
+                raise MarginLineError(f"{name}: phải là float hữu hạn thuần")
+            return val
+
+        if type(self.n_points) is not int or self.n_points < 3 or self.n_points > 10_000_000:
+            raise MarginLineError("n_points phải là int thuộc [3, 10000000]")
+        perim = _req_float(self.perimeter_mm, "perimeter_mm")
+        max_seg = _req_float(self.max_segment_length_mm_measured, "max_segment_length_mm_measured")
+        max_seg_thr = _req_float(self.max_segment_length_mm_threshold, "max_segment_length_mm_threshold")
+        max_kap = _req_float(self.max_curvature_inv_mm_measured, "max_curvature_inv_mm_measured")
+        mean_kap = _req_float(self.mean_curvature_inv_mm_measured, "mean_curvature_inv_mm_measured")
+        max_kap_thr = _req_float(self.max_curvature_inv_mm_threshold, "max_curvature_inv_mm_threshold")
+        min_perim_thr = _req_float(self.min_loop_perimeter_mm_threshold, "min_loop_perimeter_mm_threshold")
+        max_vstep = _req_float(self.max_vertical_step_mm_measured, "max_vertical_step_mm_measured")
+        max_vstep_thr = _req_float(self.max_vertical_step_mm_threshold, "max_vertical_step_mm_threshold")
+
+        if perim <= 0.0 or max_seg <= 0.0:
+            raise MarginLineError("perimeter_mm và max_segment_length_mm_measured phải > 0")
+        if max_seg > perim + max(1e-9, 1e-9 * perim):
+            raise MarginLineError("max_segment_length_mm_measured không được vượt quá perimeter_mm")
+        if perim > float(self.n_points) * max_seg + max(1e-9, 1e-9 * perim):
+            raise MarginLineError("perimeter_mm vượt quá n_points * max_segment_length_mm_measured")
+        if max_vstep < 0.0 or max_vstep > max_seg + max(1e-9, 1e-9 * max_seg):
+            raise MarginLineError("max_vertical_step_mm_measured không hợp lệ so với độ dài đoạn lớn nhất")
+        if max_kap < 0.0 or mean_kap < 0.0:
+            raise MarginLineError("Độ cong Menger không được âm")
+        if mean_kap > max_kap + max(1e-9, 1e-9 * max_kap):
+            raise MarginLineError("mean_curvature_inv_mm_measured không được lớn hơn max_curvature_inv_mm_measured")
+        if max_seg_thr <= 0.0 or max_kap_thr <= 0.0 or min_perim_thr <= 0.0 or max_vstep_thr < 0.0:
+            raise MarginLineError("Ngưỡng đánh giá margin không hợp lệ")
+
+        if type(self.status) is not str or type(self.passed) is not bool:
+            raise MarginLineError("status/passed không đúng kiểu thuần")
+        if type(self.failure_reasons) is not tuple:
+            raise MarginLineError("failure_reasons phải là tuple")
+        for r in self.failure_reasons:
+            if type(r) is not str or r not in _ML_CONTINUITY_FAILURE_REASON_ALLOWLIST:
+                raise MarginLineError("failure_reasons chứa mã không nằm trong danh sách cho phép")
+
+        expected_reasons: List[str] = []
+        if max_seg > max_seg_thr:
+            expected_reasons.append("segment_length_exceeds_max")
+        if max_kap > max_kap_thr:
+            expected_reasons.append("curvature_exceeds_max")
+        if perim < min_perim_thr:
+            expected_reasons.append("loop_perimeter_below_min")
+        if max_vstep > max_vstep_thr:
+            expected_reasons.append("vertical_step_exceeds_max")
+        expected_tuple = tuple(expected_reasons)
+        expected_passed = len(expected_tuple) == 0
+        expected_status = "PASS" if expected_passed else "FAIL"
+        if self.failure_reasons != expected_tuple or self.passed is not expected_passed or self.status != expected_status:
+            raise MarginLineError("Trạng thái PASS/FAIL hoặc failure_reasons không khớp ngưỡng đo")
+
+        if type(self.measurement_label) is not str or self.measurement_label != "ESTIMATED":
+            raise MarginLineError("measurement_label phải là 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise MarginLineError("review_status phải là 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise MarginLineError("requires_doctor_confirmation phải là True")
+
+
+def evaluate_margin_line_continuity_and_curvature(
+    margin_loop_lps: Any,
+    *,
+    occlusal_axis_lps: Any,
+    max_segment_length_mm: float,
+    max_curvature_inv_mm: float,
+    min_loop_perimeter_mm: float,
+    max_vertical_step_mm: float,
+) -> MarginLineContinuityQC:
+    """Đánh giá tính liên tục, tự cắt 2D, bước nhảy trục và độ cong Menger rời rạc (bất biến SE(3) 1000 mm).
+
+    Độ cong Menger tại mỗi đỉnh ``i``: ``kappa_i = 4 * Area(p_{i-1}, p_i, p_{i+1}) / (a * b * c)`` (``1/mm``),
+    bằng chính xác ``1/R`` trên đường tròn bán kính ``R``. Mọi ngưỡng là tham số bắt buộc (0 mặc định).
+    """
+    max_seg_thr = _ml_coerce_real_scalar(max_segment_length_mm, "max_segment_length_mm", allow_zero=False, allow_negative=False)
+    max_kap_thr = _ml_coerce_real_scalar(max_curvature_inv_mm, "max_curvature_inv_mm", allow_zero=False, allow_negative=False)
+    min_perim_thr = _ml_coerce_real_scalar(min_loop_perimeter_mm, "min_loop_perimeter_mm", allow_zero=False, allow_negative=False)
+    max_vstep_thr = _ml_coerce_real_scalar(max_vertical_step_mm, "max_vertical_step_mm", allow_zero=True, allow_negative=False)
+
+    u_occ = _ml_unit_axis(_ml_coerce_vec3(occlusal_axis_lps, "occlusal_axis_lps"), "occlusal_axis_lps")
+    pts = _ml_coerce_points_n3(margin_loop_lps, "margin_loop_lps", min_rows=3)
+    n = int(pts.shape[0])
+
+    # Khử trung bình hai lượt để bất biến tịnh tiến SE(3) 1000 mm
+    q = pts - pts.mean(axis=0)
+    q = q - q.mean(axis=0)
+    if not np.all(np.isfinite(q)):
+        raise MarginLineError("Tọa độ quy tâm vòng margin không hữu hạn")
+
+    seg_vecs = np.roll(q, -1, axis=0) - q
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+    if not np.all(np.isfinite(seg_lens)):
+        raise MarginLineError("Độ dài đoạn vòng margin không hữu hạn")
+    perimeter_mm = _ml_safe_fsum(seg_lens)
+    if perimeter_mm <= 1e-9:
+        raise MarginLineError("Chu vi vòng margin suy biến ~0")
+
+    min_seg_tol = max(1e-9, 1e-7 * (perimeter_mm / float(n)))
+    if np.any(seg_lens <= min_seg_tol):
+        raise MarginLineError("Vòng margin có cạnh độ dài ~0 hoặc hai điểm liên tiếp trùng nhau")
+
+    pair_dists, _ = cKDTree(q).query(q, k=2)
+    if float(np.min(pair_dists[:, 1])) <= min_seg_tol:
+        raise MarginLineError("Vòng margin có hai đỉnh không kề trùng tọa độ 3D")
+
+    seg_dirs = seg_vecs / seg_lens[:, None]
+    prev_dirs = np.roll(seg_dirs, 1, axis=0)
+    turn_dots = np.sum(prev_dirs * seg_dirs, axis=1)
+    if not np.all(np.isfinite(turn_dots)) or np.any(turn_dots <= -0.985):
+        raise MarginLineError("Vòng margin có gấp khúc đảo chiều (180° foldback / hairpin)")
+
+    # Kiểm tự cắt / hình nơ / figure-8 chính xác trên mặt phẳng chiếu vuông góc trục nhai
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    if abs(float(np.dot(u_occ, ref))) > 0.9:
+        ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e1 = ref - float(np.dot(ref, u_occ)) * u_occ
+    e1 = e1 / math.hypot(float(e1[0]), float(e1[1]), float(e1[2]))
+    e2 = np.cross(u_occ, e1)
+    e2 = e2 / math.hypot(float(e2[0]), float(e2[1]), float(e2[2]))
+    uv_occ = np.column_stack((q @ e1, q @ e2))
+    if _ml_closed_polygon_has_self_intersection_2d(uv_occ):
+        raise MarginLineError("Vòng margin tự cắt hoặc chéo hình nơ (bowtie/figure-8) trên mặt chiếu trục nhai")
+    area2d = 0.5 * _ml_safe_fsum(uv_occ[:, 0] * np.roll(uv_occ[:, 1], -1) - uv_occ[:, 1] * np.roll(uv_occ[:, 0], -1))
+    if abs(area2d) <= 1e-12:
+        raise MarginLineError("Vòng margin đồng tuyến hoặc suy biến diện tích chiếu ~0")
+
+    # Kiểm bổ sung trên mặt phẳng PCA chính khi vòng gần phẳng để chặn hình nơ 3D nghiêng
+    cov = (q.T @ q) / float(n)
+    eig_w, eig_v = np.linalg.eigh(cov)
+    if not np.all(np.isfinite(eig_w)) or float(eig_w[2]) <= 1e-18 or float(eig_w[1]) <= 1e-6 * float(eig_w[2]):
+        raise MarginLineError("Vòng margin suy biến đồng tuyến trong không gian 3D")
+    if float(eig_w[0]) <= 0.15 * float(eig_w[1]):
+        uv_pca = np.column_stack((q @ eig_v[:, 2], q @ eig_v[:, 1]))
+        if _ml_closed_polygon_has_self_intersection_2d(uv_pca):
+            raise MarginLineError("Vòng margin gần phẳng tự cắt trên mặt phẳng PCA chính")
+
+    # Độ cong Menger rời rạc: kappa_i = 4 * Area(p_{i-1}, p_i, p_{i+1}) / (a * b * c)
+    p_prev = np.roll(q, 1, axis=0)
+    p_next = np.roll(q, -1, axis=0)
+    v_a = q - p_prev
+    v_b = p_next - q
+    v_c = p_next - p_prev
+    len_a = np.linalg.norm(v_a, axis=1)
+    len_b = np.linalg.norm(v_b, axis=1)
+    len_c = np.linalg.norm(v_c, axis=1)
+    if not (np.all(np.isfinite(len_a)) and np.all(np.isfinite(len_b)) and np.all(np.isfinite(len_c))):
+        raise MarginLineError("Chiều dài dây cung tính độ cong Menger không hữu hạn")
+    if np.any(len_c <= min_seg_tol):
+        raise MarginLineError("Vòng margin có đỉnh lân cận trùng nhau (gập ngược 180°)")
+    two_area = np.linalg.norm(np.cross(v_a, v_b), axis=1)
+    denom = len_a * len_b * len_c
+    if not np.all(np.isfinite(two_area)) or not np.all(np.isfinite(denom)) or np.any(denom <= 0.0):
+        raise MarginLineError("Phép tính độ cong Menger suy biến hoặc tràn số")
+    kappa = (2.0 * two_area) / denom
+    if not np.all(np.isfinite(kappa)):
+        raise MarginLineError("Độ cong Menger không hữu hạn")
+
+    max_seg = float(np.max(seg_lens))
+    max_kappa = float(np.max(kappa))
+    mean_kappa = float(_ml_safe_fsum(kappa) / float(n))
+    if mean_kappa > max_kappa and mean_kappa <= max_kappa + 1e-12:
+        mean_kappa = max_kappa
+
+    dz_steps = np.abs(seg_vecs @ u_occ)
+    if not np.all(np.isfinite(dz_steps)):
+        raise MarginLineError("Bước nhảy theo trục nhai không hữu hạn")
+    max_vstep = float(np.max(dz_steps))
+    if max_vstep > max_seg and max_vstep <= max_seg + 1e-12:
+        max_vstep = max_seg
+
+    reasons: List[str] = []
+    if max_seg > max_seg_thr:
+        reasons.append("segment_length_exceeds_max")
+    if max_kappa > max_kap_thr:
+        reasons.append("curvature_exceeds_max")
+    if perimeter_mm < min_perim_thr:
+        reasons.append("loop_perimeter_below_min")
+    if max_vstep > max_vstep_thr:
+        reasons.append("vertical_step_exceeds_max")
+    passed = len(reasons) == 0
+
+    return MarginLineContinuityQC(
+        n_points=n,
+        perimeter_mm=float(perimeter_mm),
+        max_segment_length_mm_measured=float(max_seg),
+        max_segment_length_mm_threshold=float(max_seg_thr),
+        max_curvature_inv_mm_measured=float(max_kappa),
+        mean_curvature_inv_mm_measured=float(mean_kappa),
+        max_curvature_inv_mm_threshold=float(max_kap_thr),
+        min_loop_perimeter_mm_threshold=float(min_perim_thr),
+        max_vertical_step_mm_measured=float(max_vstep),
+        max_vertical_step_mm_threshold=float(max_vstep_thr),
+        status="PASS" if passed else "FAIL",
+        passed=bool(passed),
+        failure_reasons=tuple(reasons),
+        measurement_label="ESTIMATED",
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+__all__.extend(
+    [
+        "MarginLineContinuityQC",
+        "evaluate_margin_line_continuity_and_curvature",
+    ]
+)
