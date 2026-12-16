@@ -46,9 +46,10 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import numpy as np
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .plan_refine import (
     _PoseEvaluator,
@@ -993,7 +994,188 @@ def _refine_k6_vns(planner_input: PlannerInput, seeds: Sequence[Candidate], conf
     return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
 
 
+_MAX_PARALLELISM_REF_AXES = 256
+_PAR_PENALTY_MIN_NORM = 1e-9
+_PAR_PENALTY_MAX_NODES = 4096
+_PAR_PENALTY_MAX_DEPTH = 8
+
+
+def _vns_reject_nested_bools(obj: Any, name: str) -> None:
+    """Recursively reject ``bool`` / ``np.bool_`` across Sequence/Iterable (UserList/deque) BEFORE ``np.asarray``."""
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    visited = 0
+    while stack:
+        cur, depth = stack.pop()
+        visited += 1
+        if visited > _PAR_PENALTY_MAX_NODES:
+            raise RefineError(f"{name}: vượt giới hạn số phần tử kiểm tra ({_PAR_PENALTY_MAX_NODES})")
+        if depth > _PAR_PENALTY_MAX_DEPTH:
+            raise RefineError(f"{name}: độ sâu dữ liệu vượt giới hạn ({_PAR_PENALTY_MAX_DEPTH})")
+        if isinstance(cur, (bool, np.bool_)):
+            raise RefineError(f"{name}: không chấp nhận kiểu boolean (bool/np.bool_)")
+        if isinstance(cur, np.ndarray):
+            if cur.dtype == np.dtype(bool):
+                raise RefineError(f"{name}: không chấp nhận mảng boolean")
+            if np.iscomplexobj(cur):
+                raise RefineError(f"{name}: không chấp nhận số phức")
+            if cur.size > _PAR_PENALTY_MAX_NODES:
+                raise RefineError(f"{name}: kích thước mảng vượt giới hạn ({_PAR_PENALTY_MAX_NODES})")
+            if cur.dtype == object:
+                for elem in cur.flat:
+                    stack.append((elem, depth + 1))
+            continue
+        if isinstance(cur, (int, float, np.integer, np.floating, str, bytes, bytearray)) or cur is None:
+            continue
+        if isinstance(cur, (complex, np.complexfloating)):
+            raise RefineError(f"{name}: không chấp nhận số phức")
+        if isinstance(cur, (Mapping, set, frozenset)):
+            raise RefineError(f"{name}: không chấp nhận kiểu ánh xạ/tập hợp không có thứ tự")
+        if isinstance(cur, Iterable):
+            count = 0
+            for elem in cur:
+                count += 1
+                if count > _PAR_PENALTY_MAX_NODES:
+                    raise RefineError(f"{name}: chuỗi đầu vào vượt giới hạn ({_PAR_PENALTY_MAX_NODES})")
+                stack.append((elem, depth + 1))
+
+
+def _vns_strict_real(value: Any, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise RefineError(f"{name}: không chấp nhận kiểu boolean")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise RefineError(f"{name}: không chấp nhận số phức")
+    if not (type(value) in (int, float) or isinstance(value, (np.integer, np.floating))):
+        raise RefineError(f"{name}: phải là số thực hữu hạn")
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RefineError(f"{name}: vượt phạm vi float64 hoặc không hợp lệ") from exc
+    if not math.isfinite(fv):
+        raise RefineError(f"{name}: phải là số thực hữu hạn")
+    return fv
+
+
+def _vns_strict_unit3(raw: Any, name: str) -> np.ndarray:
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise RefineError(f"{name}: phải là vector trục 3 số thực")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == np.dtype(bool):
+            raise RefineError(f"{name}: không chấp nhận mảng boolean")
+        if np.iscomplexobj(raw):
+            raise RefineError(f"{name}: không chấp nhận mảng số phức")
+        if raw.ndim != 1 or raw.shape[0] != 3:
+            raise RefineError(f"{name}: phải là vector 1D gồm đúng 3 số thực")
+        items = [raw[0], raw[1], raw[2]]
+    elif isinstance(raw, Iterable):
+        items = []
+        for elem in raw:
+            if len(items) >= 4:
+                raise RefineError(f"{name}: phải gồm đúng 3 số thực")
+            items.append(elem)
+        if len(items) != 3:
+            raise RefineError(f"{name}: phải gồm đúng 3 số thực")
+    else:
+        raise RefineError(f"{name}: phải là vector trục 3 số thực")
+    _vns_reject_nested_bools(items, name)
+
+    vec = (_vns_strict_real(items[0], f"{name}[0]"),
+           _vns_strict_real(items[1], f"{name}[1]"),
+           _vns_strict_real(items[2], f"{name}[2]"))
+    m = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    if not math.isfinite(m) or m < _PAR_PENALTY_MIN_NORM:
+        raise RefineError(f"{name}: vector trục suy biến")
+    w0, w1, w2 = vec[0] / m, vec[1] / m, vec[2] / m
+    n_sq = w0 * w0 + w1 * w1 + w2 * w2
+    if not math.isfinite(n_sq) or n_sq <= 0.0:
+        raise RefineError(f"{name}: không thể chuẩn hóa vector trục")
+    n = math.sqrt(n_sq)
+    if not math.isfinite(n) or n <= 0.0:
+        raise RefineError(f"{name}: không thể chuẩn hóa vector trục")
+    u = np.array((w0 / n, w1 / n, w2 / n), dtype=np.float64)
+    if not np.all(np.isfinite(u)):
+        raise RefineError(f"{name}: vector trục chuẩn hóa không hữu hạn")
+    return u
+
+
+def score_axis_parallelism_penalty(
+    candidate_axis_lps: Sequence[float],
+    reference_axes_lps: Sequence[Sequence[float]],
+    *,
+    max_allowed_divergence_deg: float,
+    weight: float,
+) -> float:
+    """Opt-in SE(3)-invariant smooth quadratic parallelism penalty for multi-implant VNS refinement.
+
+    Returns ``0.0`` when ``candidate_axis_lps`` lies within ``max_allowed_divergence_deg`` of every
+    axis in ``reference_axes_lps`` (or when ``reference_axes_lps`` is empty / ``weight == 0.0``).
+    Outside the limit, returns ``weight * sum(max(0.0, theta_j - max_allowed_divergence_deg) ** 2)``
+    where ``theta_j = degrees(atan2(||u x r_j||, u . r_j))``. Does not alter existing default VNS
+    behavior unless explicitly invoked by the caller.
+    """
+    max_deg = _vns_strict_real(max_allowed_divergence_deg, "max_allowed_divergence_deg")
+    if not (0.0 <= max_deg <= 180.0):
+        raise RefineError("max_allowed_divergence_deg: phải nằm trong [0, 180] độ")
+    w = _vns_strict_real(weight, "weight")
+    if w < 0.0:
+        raise RefineError("weight: không được âm")
+
+    u = _vns_strict_unit3(candidate_axis_lps, "candidate_axis_lps")
+
+    if reference_axes_lps is None or isinstance(
+        reference_axes_lps, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)
+    ):
+        raise RefineError("reference_axes_lps: phải là dãy các vector trục 3D")
+    if isinstance(reference_axes_lps, np.ndarray):
+        if reference_axes_lps.dtype == np.dtype(bool):
+            raise RefineError("reference_axes_lps: không chấp nhận mảng boolean")
+        if np.iscomplexobj(reference_axes_lps):
+            raise RefineError("reference_axes_lps: không chấp nhận mảng số phức")
+        if reference_axes_lps.ndim != 2 or reference_axes_lps.shape[1] != 3:
+            raise RefineError("reference_axes_lps: mảng ndarray phải có shape (K, 3)")
+        if reference_axes_lps.shape[0] > _MAX_PARALLELISM_REF_AXES:
+            raise RefineError(f"reference_axes_lps: vượt giới hạn tối đa {_MAX_PARALLELISM_REF_AXES} trục")
+        ref_raw: List[Any] = [reference_axes_lps[i] for i in range(int(reference_axes_lps.shape[0]))]
+    elif isinstance(reference_axes_lps, Iterable):
+        ref_raw = []
+        for elem in reference_axes_lps:
+            if len(ref_raw) >= _MAX_PARALLELISM_REF_AXES:
+                raise RefineError(f"reference_axes_lps: vượt giới hạn tối đa {_MAX_PARALLELISM_REF_AXES} trục")
+            ref_raw.append(elem)
+    else:
+        raise RefineError("reference_axes_lps: phải là dãy các vector trục 3D")
+    _vns_reject_nested_bools(ref_raw, "reference_axes_lps")
+
+    if not ref_raw:
+        return 0.0
+
+    sq_excesses: List[float] = []
+    for idx, raw_ref in enumerate(ref_raw):
+        r = _vns_strict_unit3(raw_ref, f"reference_axes_lps[{idx}]")
+        cr = float(np.linalg.norm(np.cross(u, r)))
+        dt = float(np.dot(u, r))
+        if not (math.isfinite(cr) and math.isfinite(dt)):
+            raise RefineError("Góc lệch so với trục tham chiếu không hữu hạn")
+        theta_deg = math.degrees(math.atan2(cr, dt))
+        if not math.isfinite(theta_deg):
+            raise RefineError("Góc lệch so với trục tham chiếu không hữu hạn")
+        if theta_deg > max_deg:
+            excess = theta_deg - max_deg
+            sq = excess * excess
+            if not math.isfinite(sq):
+                raise RefineError("Phạt song song bị tràn số học")
+            sq_excesses.append(sq)
+
+    if not sq_excesses or w == 0.0:
+        return 0.0
+    sq_excesses.sort()
+    total_sq = math.fsum(sq_excesses)
+    penalty = w * total_sq
+    if not math.isfinite(penalty) or penalty < 0.0:
+        raise RefineError("Giá trị phạt song song không hữu hạn hoặc âm")
+    return float(penalty)
+
+
 __all__ = ["inclination_profile", "compare_inclinations", "compare_r11",
            "GAP_SEED_GRID_SHAPE", "default_gap_seed_offsets", "search_local_gap_seed", "preview_pose_vns",
            "VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
-           "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns"]
+           "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns", "score_axis_parallelism_penalty"]

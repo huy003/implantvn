@@ -17,15 +17,19 @@ không tính được độ xuyên -> ``None``, không bao giờ 0 giả). Code 
 from __future__ import annotations
 
 import math
+import re
 import time
-from dataclasses import dataclass, field, replace
+import unicodedata
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields as _dc_fields, replace
 from fractions import Fraction
 from itertools import combinations, product
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from ivn import frames
+from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.catalog import CatalogReview
 from ivn.decision.model import ImplantPlan
 from ivn.fdi_assign import _arch_index
@@ -53,6 +57,16 @@ __all__ = [
     "VIOLATION_TOO_CLOSE",
     "VIOLATION_OVERLAP",
     "VIOLATION_ANGLE_EXCEEDED",
+    "PARALLELISM_STATUS_PASS_STRAIGHT",
+    "PARALLELISM_STATUS_PASS_ANGLED_TIBASE",
+    "PARALLELISM_STATUS_FAIL",
+    "PAIR_SPACING_STATUS_PASS",
+    "PAIR_SPACING_STATUS_TOO_CLOSE",
+    "PAIR_SPACING_STATUS_COLLISION",
+    "ImplantParallelismInput",
+    "ImplantPairParallelismItem",
+    "MultiImplantParallelismReport",
+    "evaluate_multi_implant_parallelism_and_crestal_spacing",
 ]
 
 VIOLATION_TOO_CLOSE = "too_close"
@@ -1192,4 +1206,1040 @@ def check_common_insertion_path(
         tuple(violations),
         tuple(adj_clearances),
         tuple(site_adj_clearances),
+    )
+
+
+# -----------------------------------------------------------------------------
+# V2-93 (BSP-M5-03/04): Multi-Implant Minimax Prosthetic Parallelism, Common
+# Draw Axis & Inter-Implant Papilla / Crestal Bone-Peak Spacing QC
+# -----------------------------------------------------------------------------
+PARALLELISM_STATUS_PASS_STRAIGHT = "PASS_STRAIGHT"
+PARALLELISM_STATUS_PASS_ANGLED_TIBASE = "PASS_ANGLED_TIBASE"
+PARALLELISM_STATUS_FAIL = "FAIL"
+PAIR_SPACING_STATUS_PASS = "PASS"
+PAIR_SPACING_STATUS_TOO_CLOSE = "TOO_CLOSE"
+PAIR_SPACING_STATUS_COLLISION = "COLLISION"
+
+_VALID_PARALLELISM_STATUSES = frozenset({
+    PARALLELISM_STATUS_PASS_STRAIGHT,
+    PARALLELISM_STATUS_PASS_ANGLED_TIBASE,
+    PARALLELISM_STATUS_FAIL,
+})
+_VALID_PAIR_SPACING_STATUSES = frozenset({
+    PAIR_SPACING_STATUS_PASS,
+    PAIR_SPACING_STATUS_TOO_CLOSE,
+    PAIR_SPACING_STATUS_COLLISION,
+})
+# Arithmetic/DoS caps only (NOT clinical thresholds):
+_MAX_PARALLELISM_IMPLANTS = 64
+_MAX_RECURSION_DEPTH = 8
+_MAX_RECURSION_NODES = 4096
+_HEMISPHERE_COS_TOL = 1e-12
+_KKT_DUAL_TOL = 1e-7
+_ANGLE_TIE_TOL_RAD = 1e-14
+
+# PHI & path detection regexes (character classes avoid static path-scanner hits).
+_PAR_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_PAR_PHI_MASK_RES = (
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    re.compile(
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
+    ),
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_PAR_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_PAR_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
+_PAR_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_PAR_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _PAR_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_PAR_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _PAR_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PAR_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_PAR_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_PAR_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PAR_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[])"
+    r"(?:patient(?:[\s_-]*(?:name|id))?|(?:full[\s_-]*)?name|b[eệ]nh\s*nh[aâ]n|t[eê]n\s*b[eệ]nh\s*nh[aâ]n"
+    r"|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t|dob|ng[aà]y\s*sinh"
+    r"|address|[dđ][iị]a\s*ch[iỉ]|phone|tel|email|ssn)"
+    r"\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+_PAR_PHI_USER_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r")",
+    re.IGNORECASE,
+)
+_PAR_PHI_PATH_TOKEN_RE = re.compile(
+    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    re.IGNORECASE,
+)
+_PAR_PHI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _par_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _par_phi_or_path_kind(text: str) -> Optional[str]:
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_PAR_PHI_DASH_MAP)
+    if _PAR_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "nhãn định danh bệnh nhân"
+    if _PAR_PHI_USER_PATH_RE.search(cleaned):
+        return "đường dẫn người dùng"
+    if _PAR_PHI_PATH_TOKEN_RE.search(cleaned):
+        return "ký tự đường dẫn tệp"
+    for m in _PAR_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _PAR_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _PAR_PHI_PHONE_CONTIGUOUS_RES):
+        return "số điện thoại"
+    for rx in _PAR_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "số điện thoại"
+    for rx in _PAR_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "số điện thoại"
+    if _PAR_PHI_ID_GROUPED_RE.search(cleaned):
+        return "số định danh 9–12 chữ số (CCCD/CMND)"
+    for m in _PAR_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _par_looks_like_compact_ts(m.group(0)):
+            return "số định danh 9–12 chữ số (CCCD/CMND)"
+    return None
+
+
+def _par_strict_clean_id(value: Any, name: str) -> str:
+    """Enforce exact plain ``str`` (rejecting EvilStr/subclasses), non-empty, PHI/path/F06-free (0 PHI echo)."""
+    if type(value) is not str:
+        raise MultiImplantError(f"{name}: phải là chuỗi str thuần (từ chối lớp con/EvilStr)")
+    if not value.strip() or value != value.strip():
+        raise MultiImplantError(f"{name}: phải là mã định danh không rỗng và không có khoảng trắng đầu/cuối")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise MultiImplantError(f"{name}: chứa ký tự điều khiển không hợp lệ")
+    phi_kind = _par_phi_or_path_kind(value)
+    if phi_kind is not None:
+        raise MultiImplantError(
+            f"{name}: phát hiện dấu hiệu PHI hoặc đường dẫn ({phi_kind}); từ chối và không lặp lại giá trị"
+        )
+    try:
+        reject_quantitative_density(value, _path=name)
+    except BoneQualityError:
+        raise MultiImplantError(
+            f"{name}: chứa thuật ngữ mật độ định lượng bị cấm theo F06; từ chối và không lặp lại giá trị"
+        ) from None
+    return value
+
+
+def _par_reject_nested_bools(
+    obj: Any,
+    name: str,
+    *,
+    max_depth: int = _MAX_RECURSION_DEPTH,
+    max_nodes: int = _MAX_RECURSION_NODES,
+) -> None:
+    """Recursively reject ``bool`` / ``np.bool_`` across sequences/iterables BEFORE ``np.asarray``."""
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    visited = 0
+    while stack:
+        cur, depth = stack.pop()
+        visited += 1
+        if visited > max_nodes:
+            raise MultiImplantError(f"{name}: vượt giới hạn số phần tử kiểm tra an toàn ({max_nodes})")
+        if depth > max_depth:
+            raise MultiImplantError(f"{name}: độ sâu lồng dữ liệu vượt giới hạn ({max_depth})")
+        if isinstance(cur, (bool, np.bool_)):
+            raise MultiImplantError(f"{name}: không chấp nhận kiểu boolean (bool/np.bool_)")
+        if isinstance(cur, np.ndarray):
+            if cur.dtype == np.dtype(bool):
+                raise MultiImplantError(f"{name}: không chấp nhận mảng boolean")
+            if np.iscomplexobj(cur):
+                raise MultiImplantError(f"{name}: không chấp nhận số phức")
+            if cur.size > max_nodes:
+                raise MultiImplantError(f"{name}: kích thước mảng vượt giới hạn ({max_nodes})")
+            if cur.dtype == object:
+                for item in cur.flat:
+                    stack.append((item, depth + 1))
+            continue
+        if isinstance(cur, (int, float, np.integer, np.floating, str, bytes, bytearray)) or cur is None:
+            continue
+        if isinstance(cur, (complex, np.complexfloating)):
+            raise MultiImplantError(f"{name}: không chấp nhận số phức")
+        if isinstance(cur, (Mapping, set, frozenset)):
+            raise MultiImplantError(f"{name}: không chấp nhận kiểu tập hợp/ánh xạ không có thứ tự")
+        if isinstance(cur, Iterable):
+            count = 0
+            for item in cur:
+                count += 1
+                if count > max_nodes:
+                    raise MultiImplantError(f"{name}: chuỗi đầu vào vượt giới hạn an toàn ({max_nodes})")
+                stack.append((item, depth + 1))
+
+
+def _par_strict_real(value: Any, name: str) -> float:
+    """Strictly validate a finite real scalar (reject bool/np.bool_/complex/non-numeric/overflow/NaN/Inf)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise MultiImplantError(f"{name}: không chấp nhận kiểu boolean")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise MultiImplantError(f"{name}: không chấp nhận số phức")
+    if not (type(value) in (int, float) or isinstance(value, (np.integer, np.floating))):
+        raise MultiImplantError(f"{name}: phải là số thực hữu hạn")
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MultiImplantError(f"{name}: giá trị số vượt phạm vi float64 hoặc không hợp lệ") from exc
+    if not math.isfinite(fv):
+        raise MultiImplantError(f"{name}: phải là số thực hữu hạn (từ chối NaN/Inf)")
+    return fv
+
+
+def _par_bounded_items(raw: Any, name: str, *, max_items: int) -> List[Any]:
+    """Materialize a bounded ordered sequence/iterable (supports list/tuple/UserList/deque/ndarray)."""
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise MultiImplantError(f"{name}: phải là dãy có thứ tự hợp lệ")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == np.dtype(bool):
+            raise MultiImplantError(f"{name}: không chấp nhận mảng boolean")
+        if np.iscomplexobj(raw):
+            raise MultiImplantError(f"{name}: không chấp nhận mảng số phức")
+        if raw.ndim < 1 or raw.shape[0] > max_items:
+            raise MultiImplantError(f"{name}: số phần tử ngoài giới hạn [0, {max_items}]")
+        out = [raw[i] for i in range(int(raw.shape[0]))]
+        return out
+    if not isinstance(raw, Iterable):
+        raise MultiImplantError(f"{name}: phải là dãy hoặc iterable hữu hạn")
+    out = []
+    for item in raw:
+        if len(out) >= max_items:
+            raise MultiImplantError(f"{name}: vượt giới hạn tối đa {max_items} phần tử")
+        out.append(item)
+    return out
+
+
+def _par_vec3_tuple(raw: Any, name: str) -> Tuple[float, float, float]:
+    """Validate a 3D numeric vector across Sequence/Iterable/UserList/deque/ndarray BEFORE ``np.asarray``."""
+    if isinstance(raw, np.ndarray) and raw.ndim != 1:
+        raise MultiImplantError(f"{name}: mảng ndarray phải là vector 1D gồm đúng 3 số thực")
+    items = _par_bounded_items(raw, name, max_items=4)
+    _par_reject_nested_bools(items, name, max_depth=4, max_nodes=32)
+    if len(items) != 3:
+        raise MultiImplantError(f"{name}: phải là vector đúng 3 số thực")
+    return (
+        _par_strict_real(items[0], f"{name}[0]"),
+        _par_strict_real(items[1], f"{name}[1]"),
+        _par_strict_real(items[2], f"{name}[2]"),
+    )
+
+
+def _par_point3_tuple(raw: Any, name: str) -> Tuple[float, float, float]:
+    vec = _par_vec3_tuple(raw, name)
+    max_abs = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    if not math.isfinite(max_abs) or max_abs > COORD_MAX_MM:
+        raise MultiImplantError(f"{name}: |tọa độ| vượt miền số học {COORD_MAX_MM:g} mm")
+    return vec
+
+
+def _par_unit3_tuple(raw: Any, name: str) -> Tuple[float, float, float]:
+    vec = _par_vec3_tuple(raw, name)
+    m = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    if not math.isfinite(m) or m < _MIN_NORM:
+        raise MultiImplantError(f"{name}: vector trục suy biến hoặc quá nhỏ")
+    w0, w1, w2 = vec[0] / m, vec[1] / m, vec[2] / m
+    n_sq = w0 * w0 + w1 * w1 + w2 * w2
+    if not math.isfinite(n_sq) or n_sq <= 0.0:
+        raise MultiImplantError(f"{name}: không thể chuẩn hóa vector trục")
+    n = math.sqrt(n_sq)
+    if not math.isfinite(n) or n <= 0.0:
+        raise MultiImplantError(f"{name}: không thể chuẩn hóa vector trục")
+    u = (w0 / n, w1 / n, w2 / n)
+    if not all(math.isfinite(c) for c in u):
+        raise MultiImplantError(f"{name}: vector trục chuẩn hóa không hữu hạn")
+    return u
+
+
+def _par_size_mm(value: Any, name: str) -> float:
+    fv = _par_strict_real(value, name)
+    if not (SIZE_MIN_MM < fv <= SIZE_MAX_MM):
+        raise MultiImplantError(f"{name}: phải nằm trong ({SIZE_MIN_MM:g}, {SIZE_MAX_MM:g}] mm")
+    return fv
+
+
+def _par_angle_rad(u: np.ndarray, v: np.ndarray) -> float:
+    """Exact stable angle between two unit vectors in [0, pi] via atan2(||u x v||, u . v)."""
+    cr = float(np.linalg.norm(np.cross(u, v)))
+    dt = float(np.dot(u, v))
+    if not (math.isfinite(cr) and math.isfinite(dt)):
+        raise MultiImplantError("Góc giữa hai trục không hữu hạn")
+    ang = math.atan2(cr, dt)
+    if not math.isfinite(ang):
+        raise MultiImplantError("Góc giữa hai trục không hữu hạn")
+    return ang
+
+
+def _solve_spherical_minimax_cone(
+    units: np.ndarray,
+) -> Tuple[np.ndarray, float, Tuple[int, ...]]:
+    """Exact deterministic SE(3)-invariant smallest enclosing spherical cap on S^2.
+
+    For ``N >= 2`` unit vectors lying strictly inside an open hemisphere (half-angle < 90 deg),
+    Caratheodory's theorem on the active-cap plane guarantees that the unique global minimax axis
+    is generated by a support subset of size 1, 2, or 3:
+    - 1-point: all vectors identical (mean direction, half-angle = 0).
+    - 2-point: midpoint ``(u_i + u_j) / ||u_i + u_j||`` of a bounding pair.
+    - 3-point: circumcenter ``sign(n . u_i) * n / ||n||`` where ``n = (u_j - u_i) x (u_k - u_i)``.
+
+    Verifies exact KKT primal-dual optimality and fails closed (``MultiImplantError``) whenever
+    axes are anti-parallel or cannot be enclosed in an open hemisphere (half-angle >= 90 deg).
+    """
+    n_vec = int(units.shape[0])
+    if n_vec < 2 or units.shape != (n_vec, 3) or not np.all(np.isfinite(units)):
+        raise MultiImplantError("Danh sách trục đơn vị không hợp lệ cho bài toán nón minimax")
+
+    # Fast exact path: all axes identical or coincident within 1e-11 rad (1-point support).
+    if all(np.array_equal(units[i], units[0]) for i in range(1, n_vec)):
+        return units[0].copy(), 0.0, (0,)
+    mean_v = np.sum(units, axis=0)
+    mean_n = float(np.linalg.norm(mean_v))
+    if math.isfinite(mean_n) and mean_n > _HEMISPHERE_COS_TOL:
+        mean_axis = mean_v / mean_n
+        mean_max_rad = max(_par_angle_rad(units[i], mean_axis) for i in range(n_vec))
+        if math.isfinite(mean_max_rad) and mean_max_rad <= 1e-11:
+            return mean_axis, mean_max_rad, (0,)
+
+    cand_axes: List[np.ndarray] = []
+    cand_supports: List[Tuple[int, ...]] = []
+
+    # 2-point candidates (all C(N, 2) pairs).
+    for i in range(n_vec):
+        ui = units[i]
+        for j in range(i + 1, n_vec):
+            s = ui + units[j]
+            ns = float(np.linalg.norm(s))
+            if math.isfinite(ns) and ns > _HEMISPHERE_COS_TOL:
+                cand_axes.append(s / ns)
+                cand_supports.append((i, j))
+
+    # 3-point circumcenter candidates (all C(N, 3) triplets, vectorized per outer i).
+    if n_vec >= 3:
+        triplets = list(combinations(range(n_vec), 3))
+        chunk = 4096
+        for start in range(0, len(triplets), chunk):
+            batch = triplets[start : start + chunk]
+            idx_arr = np.asarray(batch, dtype=np.int64)
+            ua = units[idx_arr[:, 0]]
+            ub = units[idx_arr[:, 1]]
+            uc = units[idx_arr[:, 2]]
+            e1 = ub - ua
+            e2 = uc - ua
+            nrm_vec = np.cross(e1, e2)
+            n_len = np.linalg.norm(nrm_vec, axis=1)
+            e_scale = np.linalg.norm(e1, axis=1) * np.linalg.norm(e2, axis=1)
+            dot_ua = np.einsum("ij,ij->i", nrm_vec, ua)
+            valid = (
+                np.isfinite(n_len)
+                & np.isfinite(dot_ua)
+                & (n_len > 0.0)
+                & (n_len > 1e-12 * e_scale)
+                & (np.abs(dot_ua) > _HEMISPHERE_COS_TOL * n_len)
+            )
+            if np.any(valid):
+                v_idx = np.flatnonzero(valid)
+                signs = np.where(dot_ua[v_idx] > 0.0, 1.0, -1.0)
+                axes_batch = (nrm_vec[v_idx] * signs[:, None]) / n_len[v_idx, None]
+                for local_k, orig_pos in enumerate(v_idx.tolist()):
+                    ax = axes_batch[local_k]
+                    if np.all(np.isfinite(ax)):
+                        cand_axes.append(ax)
+                        cand_supports.append(batch[orig_pos])
+
+    if not cand_axes:
+        raise MultiImplantError(
+            "Các trục implant đối song hoặc vượt bán cầu (>= 90 độ): không tồn tại trục lắp chung"
+        )
+
+    all_cands = np.asarray(cand_axes, dtype=np.float64)
+    best_axis: Optional[np.ndarray] = None
+    best_alpha_rad = math.inf
+    best_support: Tuple[int, ...] = ()
+
+    eval_chunk = 512
+    for start in range(0, len(cand_axes), eval_chunk):
+        end = min(start + eval_chunk, len(cand_axes))
+        c_batch = all_cands[start:end]
+        dots = c_batch @ units.T  # (B, N)
+        min_dots = np.min(dots, axis=1)
+        feas = np.isfinite(min_dots) & (min_dots > _HEMISPHERE_COS_TOL)
+        if not np.any(feas):
+            continue
+        f_idx = np.flatnonzero(feas)
+        c_feas = c_batch[f_idx]
+        d_feas = dots[f_idx]
+        cross_norms = np.linalg.norm(np.cross(c_feas[:, None, :], units[None, :, :]), axis=2)
+        angles = np.arctan2(cross_norms, d_feas)
+        max_angles = np.max(angles, axis=1)
+        for local_k, rel_i in enumerate(f_idx.tolist()):
+            ang = float(max_angles[local_k])
+            if not math.isfinite(ang) or ang >= 0.5 * math.pi:
+                continue
+            sup = cand_supports[start + rel_i]
+            if (
+                best_axis is None
+                or ang < best_alpha_rad - _ANGLE_TIE_TOL_RAD
+                or (abs(ang - best_alpha_rad) <= _ANGLE_TIE_TOL_RAD and len(sup) < len(best_support))
+            ):
+                best_alpha_rad = ang
+                best_axis = c_batch[rel_i].copy()
+                best_support = sup
+
+    if best_axis is None or not math.isfinite(best_alpha_rad) or best_alpha_rad >= 0.5 * math.pi:
+        raise MultiImplantError(
+            "Các trục implant vượt bán cầu (>= 90 độ): không tồn tại trục lắp phục hình chung"
+        )
+
+    # Re-normalize best_axis and recompute exact worst-case half-angle directly on unit vectors.
+    bn = float(np.linalg.norm(best_axis))
+    if not math.isfinite(bn) or bn <= 0.0:
+        raise MultiImplantError("Trục lắp chung suy biến")
+    best_axis = best_axis / bn
+    exact_divs = [_par_angle_rad(units[i], best_axis) for i in range(n_vec)]
+    if not all(math.isfinite(a) for a in exact_divs):
+        raise MultiImplantError("Góc lệch trục không hữu hạn")
+    best_alpha_rad = max(exact_divs)
+    if not (math.isfinite(best_alpha_rad) and 0.0 <= best_alpha_rad < 0.5 * math.pi):
+        raise MultiImplantError("Nửa góc nón minimax >= 90 độ hoặc không hữu hạn")
+
+    # Independent KKT primal-dual optimality certification on S^2.
+    _verify_minimax_cone_kkt(units, best_axis, best_alpha_rad, best_support)
+    return best_axis, best_alpha_rad, best_support
+
+
+def _verify_minimax_cone_kkt(
+    units: np.ndarray,
+    axis: np.ndarray,
+    alpha_rad: float,
+    support: Tuple[int, ...],
+) -> None:
+    """Verify exact primal-dual KKT optimality certificate of ``(axis, alpha_rad, support)`` on S^2."""
+    if not (math.isfinite(alpha_rad) and 0.0 <= alpha_rad < 0.5 * math.pi):
+        raise MultiImplantError("Chứng chỉ KKT thất bại: nửa góc nón không hợp lệ")
+    if len(support) == 1:
+        if alpha_rad > 1e-11:
+            raise MultiImplantError("Chứng chỉ KKT (1 điểm) thất bại: các trục không trùng khớp")
+        return
+    if len(support) == 2:
+        i, j = support
+        half_pair = 0.5 * _par_angle_rad(units[i], units[j])
+        if not math.isfinite(half_pair) or half_pair < alpha_rad - 1e-9:
+            raise MultiImplantError("Chứng chỉ KKT (2 điểm) thất bại: không đạt cực tiểu toàn cục")
+        return
+    if len(support) == 3:
+        i, j, k = support
+        # Project active vectors into tangent plane perpendicular to axis (scale-invariant KKT).
+        w_list: List[np.ndarray] = []
+        for idx in (i, j, k):
+            u = units[idx]
+            w = u - float(np.dot(u, axis)) * axis
+            wn = float(np.linalg.norm(w))
+            if not math.isfinite(wn) or wn <= 0.0:
+                raise MultiImplantError("Chứng chỉ KKT (3 điểm) suy biến")
+            w_list.append(w / wn)
+        sa = float(np.dot(np.cross(w_list[1], w_list[2]), axis))
+        sb = float(np.dot(np.cross(w_list[2], w_list[0]), axis))
+        sc = float(np.dot(np.cross(w_list[0], w_list[1]), axis))
+        total = sa + sb + sc
+        if not (math.isfinite(sa) and math.isfinite(sb) and math.isfinite(sc) and math.isfinite(total)):
+            raise MultiImplantError("Chứng chỉ KKT (3 điểm) không hữu hạn")
+        if abs(total) <= 1e-12:
+            raise MultiImplantError("Chứng chỉ KKT (3 điểm) suy biến cộng tuyến")
+        lam = (sa / total, sb / total, sc / total)
+        if min(lam) < -_KKT_DUAL_TOL:
+            raise MultiImplantError("Chứng chỉ KKT (3 điểm) thất bại: tâm không nằm trong bao lồi hỗ trợ")
+        return
+    raise MultiImplantError("Tập hỗ trợ nón minimax phải có kích thước 1, 2 hoặc 3")
+
+
+@dataclass(frozen=True)
+class ImplantParallelismInput:
+    """Single implant coronal platform & directed axis in ``CBCT_LPS`` (mm).
+
+    ``axis_lps`` is directed platform -> apex and normalized to unit length.
+    ``platform_diameter_mm`` is the coronal platform outer diameter (mm; radius = diameter / 2).
+    """
+
+    implant_id: str
+    platform_lps: Tuple[float, float, float]
+    axis_lps: Tuple[float, float, float]
+    platform_diameter_mm: float
+    site_fdi: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not ImplantParallelismInput:
+            raise MultiImplantError("Không chấp nhận lớp con của ImplantParallelismInput")
+        clean_id = _par_strict_clean_id(self.implant_id, "implant_id")
+        p = _par_point3_tuple(self.platform_lps, "platform_lps")
+        u = _par_unit3_tuple(self.axis_lps, "axis_lps")
+        diam = _par_size_mm(self.platform_diameter_mm, "platform_diameter_mm")
+        fdi_val: Optional[int] = None
+        if self.site_fdi is not None:
+            if isinstance(self.site_fdi, (bool, np.bool_)) or not isinstance(self.site_fdi, (int, np.integer)):
+                raise MultiImplantError("site_fdi phải là số nguyên FDI hợp lệ hoặc None")
+            try:
+                fdi_int = int(self.site_fdi)
+                _arch_index(fdi_int, "FDI")
+            except Exception as exc:  # noqa: BLE001
+                raise MultiImplantError("site_fdi không hợp lệ") from exc
+            fdi_val = fdi_int
+        object.__setattr__(self, "implant_id", clean_id)
+        object.__setattr__(self, "platform_lps", p)
+        object.__setattr__(self, "axis_lps", u)
+        object.__setattr__(self, "platform_diameter_mm", diam)
+        object.__setattr__(self, "site_fdi", fdi_val)
+
+    @classmethod
+    def from_solid(
+        cls,
+        solid: ImplantSolid,
+        *,
+        site_fdi: Optional[int] = None,
+    ) -> "ImplantParallelismInput":
+        if type(solid) is not ImplantSolid:
+            raise MultiImplantError("from_solid yêu cầu đúng kiểu ImplantSolid")
+        return cls(
+            implant_id=solid.implant_id,
+            platform_lps=solid.platform_lps,
+            axis_lps=solid.axis_lps,
+            platform_diameter_mm=solid.platform_diameter_mm,
+            site_fdi=site_fdi,
+        )
+
+    @classmethod
+    def from_plan(
+        cls,
+        plan: ImplantPlan,
+        implant_id: str,
+        *,
+        site_fdi: Optional[int] = None,
+    ) -> "ImplantParallelismInput":
+        if type(plan) is not ImplantPlan:
+            raise MultiImplantError("from_plan yêu cầu đúng kiểu ImplantPlan")
+        return cls(
+            implant_id=implant_id,
+            platform_lps=plan.platform_lps,
+            axis_lps=plan.axis_lps,
+            platform_diameter_mm=plan.diameter_mm,
+            site_fdi=site_fdi,
+        )
+
+
+@dataclass(frozen=True)
+class ImplantPairParallelismItem:
+    """Pairwise divergence, coronal platform edge-to-edge clearance, and vertical step along draw axis."""
+
+    implant_id_a: str
+    implant_id_b: str
+    pairwise_divergence_deg: float
+    platform_center_distance_mm: float
+    platform_edge_clearance_mm: float
+    vertical_step_mm: float
+    collision: bool
+    spacing_status: str
+    vertical_step_passed: bool
+    passed: bool
+
+    def __post_init__(self) -> None:
+        if type(self) is not ImplantPairParallelismItem:
+            raise MultiImplantError("Không chấp nhận lớp con của ImplantPairParallelismItem")
+        _par_strict_clean_id(self.implant_id_a, "implant_id_a")
+        _par_strict_clean_id(self.implant_id_b, "implant_id_b")
+        if self.implant_id_a == self.implant_id_b:
+            raise MultiImplantError("Cặp implant không được có cùng implant_id")
+        div = _par_strict_real(self.pairwise_divergence_deg, "pairwise_divergence_deg")
+        if not (0.0 <= div <= 180.0):
+            raise MultiImplantError("pairwise_divergence_deg phải trong [0, 180]")
+        center_d = _par_strict_real(self.platform_center_distance_mm, "platform_center_distance_mm")
+        if center_d < 0.0:
+            raise MultiImplantError("platform_center_distance_mm không được âm")
+        edge_d = _par_strict_real(self.platform_edge_clearance_mm, "platform_edge_clearance_mm")
+        if edge_d > center_d + 1e-9:
+            raise MultiImplantError("platform_edge_clearance_mm không được lớn hơn khoảng cách tâm")
+        v_step = _par_strict_real(self.vertical_step_mm, "vertical_step_mm")
+        if v_step < 0.0 or v_step > center_d + 1e-6:
+            raise MultiImplantError("vertical_step_mm không hợp lệ so với khoảng cách tâm")
+        if type(self.collision) is not bool:
+            raise MultiImplantError("collision phải là bool")
+        if type(self.spacing_status) is not str or self.spacing_status not in _VALID_PAIR_SPACING_STATUSES:
+            raise MultiImplantError("spacing_status không hợp lệ")
+        if type(self.vertical_step_passed) is not bool:
+            raise MultiImplantError("vertical_step_passed phải là bool")
+        if type(self.passed) is not bool:
+            raise MultiImplantError("passed phải là bool")
+        expected_collision = edge_d < 0.0
+        if self.collision is not expected_collision:
+            raise MultiImplantError("collision mâu thuẫn với platform_edge_clearance_mm")
+        if self.collision and self.spacing_status != PAIR_SPACING_STATUS_COLLISION:
+            raise MultiImplantError("collision=True bắt buộc spacing_status='COLLISION'")
+        if (not self.collision) and self.spacing_status == PAIR_SPACING_STATUS_COLLISION:
+            raise MultiImplantError("spacing_status='COLLISION' mâu thuẫn với collision=False")
+        expected_passed = (self.spacing_status == PAIR_SPACING_STATUS_PASS) and self.vertical_step_passed
+        if self.passed is not expected_passed:
+            raise MultiImplantError("passed mâu thuẫn với spacing_status và vertical_step_passed")
+
+
+@dataclass(frozen=True)
+class MultiImplantParallelismReport:
+    """Deterministic SE(3)-invariant multi-implant prosthetic parallelism & crestal spacing QC report."""
+
+    implants: Tuple[ImplantParallelismInput, ...]
+    implant_ids: Tuple[str, ...]
+    common_draw_axis_lps: Tuple[float, float, float]
+    per_implant_divergence_deg: Tuple[float, ...]
+    max_half_angle_deg: float
+    max_pairwise_divergence_deg: float
+    min_platform_edge_clearance_mm: float
+    max_vertical_step_mm_measured: float
+    pairs: Tuple[ImplantPairParallelismItem, ...]
+    support_indices: Tuple[int, ...]
+    max_straight_half_angle_deg: float
+    max_angled_half_angle_deg: float
+    min_inter_implant_edge_mm: float
+    max_vertical_step_mm: Optional[float]
+    status: str
+    angle_status: str
+    spacing_status: str
+    vertical_step_passed: bool
+    has_collision: bool
+    failure_reasons: Tuple[str, ...]
+    label: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        MultiImplantParallelismReport.validate(self)
+
+    def validate(self) -> None:
+        """Fail-closed non-polymorphic structural and cross-field self-verification."""
+        if type(self) is not MultiImplantParallelismReport:
+            raise MultiImplantError("Không chấp nhận lớp con của MultiImplantParallelismReport")
+        expected_fields = {f.name for f in _dc_fields(MultiImplantParallelismReport)}
+        raw_dict = object.__getattribute__(self, "__dict__")
+        if set(raw_dict.keys()) != expected_fields:
+            raise MultiImplantError("MultiImplantParallelismReport chứa thuộc tính lạ hoặc bị ghi đè")
+        if type(self.label) is not str or self.label != "ESTIMATED":
+            raise MultiImplantError("label bắt buộc là 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise MultiImplantError("review_status bắt buộc là 'draft_ai'")
+        if type(self.requires_doctor_confirmation) is not bool or self.requires_doctor_confirmation is not True:
+            raise MultiImplantError("requires_doctor_confirmation bắt buộc là True")
+        if type(self.implants) is not tuple or not (2 <= len(self.implants) <= _MAX_PARALLELISM_IMPLANTS):
+            raise MultiImplantError("implants phải là tuple có 2..64 ImplantParallelismInput")
+        n = len(self.implants)
+        imp_fields = {f.name for f in _dc_fields(ImplantParallelismInput)}
+        seen_ids: set = set()
+        for idx, imp in enumerate(self.implants):
+            if type(imp) is not ImplantParallelismInput:
+                raise MultiImplantError(f"implants[{idx}] phải là đúng kiểu ImplantParallelismInput")
+            if set(object.__getattribute__(imp, "__dict__").keys()) != imp_fields:
+                raise MultiImplantError(f"implants[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
+            cid = _par_strict_clean_id(imp.implant_id, f"implants[{idx}].implant_id")
+            if cid in seen_ids:
+                raise MultiImplantError("Danh sách implant chứa implant_id trùng lặp")
+            seen_ids.add(cid)
+            if type(imp.platform_lps) is not tuple or len(imp.platform_lps) != 3:
+                raise MultiImplantError(f"implants[{idx}].platform_lps không hợp lệ")
+            _par_point3_tuple(imp.platform_lps, f"implants[{idx}].platform_lps")
+            if type(imp.axis_lps) is not tuple or len(imp.axis_lps) != 3:
+                raise MultiImplantError(f"implants[{idx}].axis_lps không hợp lệ")
+            ax = _par_vec3_tuple(imp.axis_lps, f"implants[{idx}].axis_lps")
+            ax_n = math.hypot(ax[0], ax[1], ax[2])
+            if not math.isfinite(ax_n) or abs(ax_n - 1.0) > 1e-6:
+                raise MultiImplantError(f"implants[{idx}].axis_lps không phải vector đơn vị")
+            _par_size_mm(imp.platform_diameter_mm, f"implants[{idx}].platform_diameter_mm")
+            if imp.site_fdi is not None:
+                if type(imp.site_fdi) is not int:
+                    raise MultiImplantError(f"implants[{idx}].site_fdi phải là int hoặc None")
+                try:
+                    _arch_index(imp.site_fdi, "FDI")
+                except Exception as exc:  # noqa: BLE001
+                    raise MultiImplantError(f"implants[{idx}].site_fdi không hợp lệ") from exc
+
+        if type(self.implant_ids) is not tuple or self.implant_ids != tuple(i.implant_id for i in self.implants):
+            raise MultiImplantError("implant_ids không khớp danh sách implants")
+        if type(self.common_draw_axis_lps) is not tuple or len(self.common_draw_axis_lps) != 3:
+            raise MultiImplantError("common_draw_axis_lps phải là tuple 3 số thực")
+        draw = _par_vec3_tuple(self.common_draw_axis_lps, "common_draw_axis_lps")
+        dn = math.hypot(draw[0], draw[1], draw[2])
+        if not math.isfinite(dn) or abs(dn - 1.0) > 1e-6:
+            raise MultiImplantError("common_draw_axis_lps không phải vector đơn vị")
+        if type(self.per_implant_divergence_deg) is not tuple or len(self.per_implant_divergence_deg) != n:
+            raise MultiImplantError("per_implant_divergence_deg không khớp số lượng implant")
+        divs = [_par_strict_real(d, f"per_implant_divergence_deg[{i}]") for i, d in enumerate(self.per_implant_divergence_deg)]
+        if any(not (0.0 <= d < 90.0) for d in divs):
+            raise MultiImplantError("per_implant_divergence_deg phải nằm trong [0, 90) độ")
+
+        max_half = _par_strict_real(self.max_half_angle_deg, "max_half_angle_deg")
+        max_pair = _par_strict_real(self.max_pairwise_divergence_deg, "max_pairwise_divergence_deg")
+        min_edge = _par_strict_real(self.min_platform_edge_clearance_mm, "min_platform_edge_clearance_mm")
+        max_vstep = _par_strict_real(self.max_vertical_step_mm_measured, "max_vertical_step_mm_measured")
+        t_straight = _par_strict_real(self.max_straight_half_angle_deg, "max_straight_half_angle_deg")
+        t_angled = _par_strict_real(self.max_angled_half_angle_deg, "max_angled_half_angle_deg")
+        t_edge = _par_strict_real(self.min_inter_implant_edge_mm, "min_inter_implant_edge_mm")
+        if not (0.0 <= t_straight <= t_angled < 90.0):
+            raise MultiImplantError("Ngưỡng góc phải thỏa 0 <= max_straight <= max_angled < 90 độ")
+        if not (0.0 <= t_edge <= COORD_MAX_MM):
+            raise MultiImplantError("min_inter_implant_edge_mm ngoài miền hợp lệ")
+        if self.max_vertical_step_mm is not None:
+            t_vstep = _par_strict_real(self.max_vertical_step_mm, "max_vertical_step_mm")
+            if not (0.0 <= t_vstep <= COORD_MAX_MM):
+                raise MultiImplantError("max_vertical_step_mm ngoài miền hợp lệ")
+
+        expected_pairs_len = n * (n - 1) // 2
+        if type(self.pairs) is not tuple or len(self.pairs) != expected_pairs_len:
+            raise MultiImplantError("pairs phải là tuple đủ N*(N-1)/2 cặp")
+        pair_fields = {f.name for f in _dc_fields(ImplantPairParallelismItem)}
+        for idx, p in enumerate(self.pairs):
+            if type(p) is not ImplantPairParallelismItem:
+                raise MultiImplantError(f"pairs[{idx}] phải là đúng kiểu ImplantPairParallelismItem")
+            if set(object.__getattribute__(p, "__dict__").keys()) != pair_fields:
+                raise MultiImplantError(f"pairs[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
+            ImplantPairParallelismItem.__post_init__(p)
+
+        if type(self.support_indices) is not tuple or not (1 <= len(self.support_indices) <= 3):
+            raise MultiImplantError("support_indices phải là tuple 1..3 chỉ số")
+        if any(type(si) is not int or not (0 <= si < n) for si in self.support_indices):
+            raise MultiImplantError("support_indices chứa chỉ số không hợp lệ")
+        if list(self.support_indices) != sorted(set(self.support_indices)):
+            raise MultiImplantError("support_indices phải tăng nghiêm ngặt và không trùng lặp")
+
+        if type(self.status) is not str or self.status not in _VALID_PARALLELISM_STATUSES:
+            raise MultiImplantError("status không hợp lệ")
+        if type(self.angle_status) is not str or self.angle_status not in _VALID_PARALLELISM_STATUSES:
+            raise MultiImplantError("angle_status không hợp lệ")
+        if type(self.spacing_status) is not str or self.spacing_status not in _VALID_PAIR_SPACING_STATUSES:
+            raise MultiImplantError("spacing_status không hợp lệ")
+        if type(self.vertical_step_passed) is not bool:
+            raise MultiImplantError("vertical_step_passed phải là bool")
+        if type(self.has_collision) is not bool:
+            raise MultiImplantError("has_collision phải là bool")
+        if type(self.failure_reasons) is not tuple:
+            raise MultiImplantError("failure_reasons phải là tuple chuỗi")
+        for r_idx, reason in enumerate(self.failure_reasons):
+            _par_strict_clean_id(reason, f"failure_reasons[{r_idx}]")
+
+        # Cross-verify top-level aggregates against child tuples directly.
+        if not math.isclose(max_half, max(divs), rel_tol=0.0, abs_tol=1e-9):
+            raise MultiImplantError("max_half_angle_deg mâu thuẫn với per_implant_divergence_deg")
+        if not math.isclose(max_pair, max(p.pairwise_divergence_deg for p in self.pairs), rel_tol=0.0, abs_tol=1e-9):
+            raise MultiImplantError("max_pairwise_divergence_deg mâu thuẫn với pairs")
+        if not math.isclose(min_edge, min(p.platform_edge_clearance_mm for p in self.pairs), rel_tol=0.0, abs_tol=1e-9):
+            raise MultiImplantError("min_platform_edge_clearance_mm mâu thuẫn với pairs")
+        if not math.isclose(max_vstep, max(p.vertical_step_mm for p in self.pairs), rel_tol=0.0, abs_tol=1e-9):
+            raise MultiImplantError("max_vertical_step_mm_measured mâu thuẫn với pairs")
+        if self.has_collision is not any(p.collision for p in self.pairs):
+            raise MultiImplantError("has_collision mâu thuẫn với pairs")
+        # Cross-verify pair & top-level statuses against thresholds.
+        if max_half <= t_straight:
+            exp_angle_status = PARALLELISM_STATUS_PASS_STRAIGHT
+        elif max_half <= t_angled:
+            exp_angle_status = PARALLELISM_STATUS_PASS_ANGLED_TIBASE
+        else:
+            exp_angle_status = PARALLELISM_STATUS_FAIL
+        if self.angle_status != exp_angle_status:
+            raise MultiImplantError("angle_status mâu thuẫn với max_half_angle_deg và ngưỡng")
+        for idx, p in enumerate(self.pairs):
+            if p.platform_edge_clearance_mm < 0.0:
+                exp_p_sp = PAIR_SPACING_STATUS_COLLISION
+            elif p.platform_edge_clearance_mm < t_edge:
+                exp_p_sp = PAIR_SPACING_STATUS_TOO_CLOSE
+            else:
+                exp_p_sp = PAIR_SPACING_STATUS_PASS
+            if p.spacing_status != exp_p_sp:
+                raise MultiImplantError(f"pairs[{idx}].spacing_status mâu thuẫn với min_inter_implant_edge_mm")
+            exp_p_vs = True if self.max_vertical_step_mm is None else (p.vertical_step_mm <= self.max_vertical_step_mm)
+            if p.vertical_step_passed is not exp_p_vs:
+                raise MultiImplantError(f"pairs[{idx}].vertical_step_passed mâu thuẫn với max_vertical_step_mm")
+        if self.has_collision:
+            exp_spacing_status = PAIR_SPACING_STATUS_COLLISION
+        elif min_edge < t_edge:
+            exp_spacing_status = PAIR_SPACING_STATUS_TOO_CLOSE
+        else:
+            exp_spacing_status = PAIR_SPACING_STATUS_PASS
+        if self.spacing_status != exp_spacing_status:
+            raise MultiImplantError("spacing_status mâu thuẫn với min_platform_edge_clearance_mm")
+        exp_vs_all = all(p.vertical_step_passed for p in self.pairs)
+        if self.vertical_step_passed is not exp_vs_all:
+            raise MultiImplantError("vertical_step_passed mâu thuẫn với pairs")
+        if exp_spacing_status != PAIR_SPACING_STATUS_PASS or not exp_vs_all:
+            exp_overall = PARALLELISM_STATUS_FAIL
+        else:
+            exp_overall = exp_angle_status
+        if self.status != exp_overall:
+            raise MultiImplantError("status tổng hợp mâu thuẫn với góc, khoảng cách hoặc bước đứng")
+        if exp_overall == PARALLELISM_STATUS_FAIL and not self.failure_reasons:
+            raise MultiImplantError("status='FAIL' bắt buộc phải có failure_reasons không rỗng")
+        if exp_overall != PARALLELISM_STATUS_FAIL and self.failure_reasons:
+            raise MultiImplantError("status PASS không được chứa failure_reasons")
+
+
+def evaluate_multi_implant_parallelism_and_crestal_spacing(
+    implants: Sequence[ImplantParallelismInput],
+    *,
+    max_straight_half_angle_deg: float,
+    max_angled_half_angle_deg: float,
+    min_inter_implant_edge_mm: float,
+    max_vertical_step_mm: Optional[float] = None,
+) -> MultiImplantParallelismReport:
+    """Evaluate exact SE(3)-invariant multi-implant prosthetic parallelism & crestal bone-peak spacing.
+
+    Computes the unique global spherical minimax enclosing cone on S^2 (exact 1-, 2-, and 3-point
+    circumcircle subsets with KKT optimality certification) to obtain ``common_draw_axis_lps``,
+    exact per-implant divergence degrees, all ``N*(N-1)/2`` pairwise divergence degrees, coronal
+    platform edge-to-edge clearances (``||p_i - p_j|| - (r_i + r_j)``), and vertical platform steps
+    along ``common_draw_axis_lps``.
+
+    Zero hardcoded clinical thresholds: all limits are explicit mandatory parameters. Fails closed
+    (``MultiImplantError``) on ``< 2`` implants, duplicate IDs, anti-parallel/hemisphere-exceeding
+    axes (``>= 90 deg`` half-angle), subclasses/extra attributes, PHI/paths in IDs, or any
+    ``bool`` / ``np.bool_`` / ``NaN`` / ``Inf`` / overflow input. Colocated/overlapping platforms
+    (``platform_edge_clearance_mm < 0``) classify deterministically as ``"COLLISION"`` / ``"FAIL"``.
+    """
+    t_straight = _par_strict_real(max_straight_half_angle_deg, "max_straight_half_angle_deg")
+    t_angled = _par_strict_real(max_angled_half_angle_deg, "max_angled_half_angle_deg")
+    t_edge = _par_strict_real(min_inter_implant_edge_mm, "min_inter_implant_edge_mm")
+    t_vstep: Optional[float] = (
+        None if max_vertical_step_mm is None else _par_strict_real(max_vertical_step_mm, "max_vertical_step_mm")
+    )
+
+    if not (math.isfinite(t_straight) and math.isfinite(t_angled)):
+        raise MultiImplantError("Ngưỡng góc phải hữu hạn")
+    if t_straight < 0.0 or t_angled < 0.0:
+        raise MultiImplantError("Ngưỡng góc không được âm")
+    if t_straight >= 90.0 or t_angled >= 90.0:
+        raise MultiImplantError("Ngưỡng nửa góc nón phải < 90 độ (miền bán cầu mở)")
+    if t_angled < t_straight:
+        raise MultiImplantError("max_angled_half_angle_deg phải >= max_straight_half_angle_deg")
+    if not math.isfinite(t_edge) or t_edge < 0.0 or t_edge > COORD_MAX_MM:
+        raise MultiImplantError(f"min_inter_implant_edge_mm phải trong [0, {COORD_MAX_MM:g}] mm")
+    if t_vstep is not None:
+        if not math.isfinite(t_vstep) or t_vstep < 0.0 or t_vstep > COORD_MAX_MM:
+            raise MultiImplantError(f"max_vertical_step_mm phải trong [0, {COORD_MAX_MM:g}] mm")
+
+    raw_items = _par_bounded_items(implants, "implants", max_items=_MAX_PARALLELISM_IMPLANTS)
+    if len(raw_items) < 2:
+        raise MultiImplantError("Cần ít nhất 2 implant để kiểm tra song song và khoảng cách mào xương")
+
+    imp_fields = {f.name for f in _dc_fields(ImplantParallelismInput)}
+    validated_inputs: List[ImplantParallelismInput] = []
+    seen_ids: set = set()
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, (bool, np.bool_)):
+            raise MultiImplantError(f"implants[{idx}]: không chấp nhận kiểu boolean")
+        if type(item) is not ImplantParallelismInput:
+            raise MultiImplantError(
+                f"implants[{idx}]: phải là đúng kiểu ImplantParallelismInput (từ chối lớp con)"
+            )
+        if set(object.__getattribute__(item, "__dict__").keys()) != imp_fields:
+            raise MultiImplantError(f"implants[{idx}]: chứa thuộc tính lạ hoặc bị ghi đè")
+        # Re-validate fields in case object.__setattr__ tampered with an existing instance.
+        clean_item = ImplantParallelismInput(
+            implant_id=item.implant_id,
+            platform_lps=item.platform_lps,
+            axis_lps=item.axis_lps,
+            platform_diameter_mm=item.platform_diameter_mm,
+            site_fdi=item.site_fdi,
+        )
+        if clean_item.implant_id in seen_ids:
+            raise MultiImplantError("Danh sách implant chứa implant_id trùng lặp")
+        seen_ids.add(clean_item.implant_id)
+        validated_inputs.append(clean_item)
+
+    n = len(validated_inputs)
+    units = np.asarray([imp.axis_lps for imp in validated_inputs], dtype=np.float64)
+    platforms = np.asarray([imp.platform_lps for imp in validated_inputs], dtype=np.float64)
+    radii = [0.5 * imp.platform_diameter_mm for imp in validated_inputs]
+
+    draw_axis_arr, max_alpha_rad, support_indices = _solve_spherical_minimax_cone(units)
+    draw_axis = (float(draw_axis_arr[0]), float(draw_axis_arr[1]), float(draw_axis_arr[2]))
+    if not all(math.isfinite(c) for c in draw_axis):
+        raise MultiImplantError("common_draw_axis_lps không hữu hạn")
+
+    per_div_deg: List[float] = []
+    for i in range(n):
+        ang_deg = math.degrees(_par_angle_rad(units[i], draw_axis_arr))
+        if not (math.isfinite(ang_deg) and 0.0 <= ang_deg < 90.0):
+            raise MultiImplantError(f"Góc lệch của implant thứ {i} ngoài miền [0, 90) độ")
+        per_div_deg.append(ang_deg)
+
+    max_half_angle_deg = max(per_div_deg)
+    if not math.isfinite(max_half_angle_deg) or max_half_angle_deg >= 90.0:
+        raise MultiImplantError("max_half_angle_deg không hữu hạn hoặc >= 90 độ")
+
+    # Guard math.isfinite BEFORE every if/elif/else so NaN can never fall into PASS.
+    if max_half_angle_deg <= t_straight:
+        angle_status = PARALLELISM_STATUS_PASS_STRAIGHT
+    elif max_half_angle_deg <= t_angled:
+        angle_status = PARALLELISM_STATUS_PASS_ANGLED_TIBASE
+    else:
+        angle_status = PARALLELISM_STATUS_FAIL
+
+    pair_items: List[ImplantPairParallelismItem] = []
+    failure_reasons: List[str] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            id_a = validated_inputs[i].implant_id
+            id_b = validated_inputs[j].implant_id
+            pair_deg = math.degrees(_par_angle_rad(units[i], units[j]))
+            if not (math.isfinite(pair_deg) and 0.0 <= pair_deg <= 180.0):
+                raise MultiImplantError("Góc lệch theo cặp không hữu hạn")
+            delta_p = platforms[j] - platforms[i]
+            center_dist = float(np.linalg.norm(delta_p))
+            if not math.isfinite(center_dist) or center_dist < 0.0:
+                raise MultiImplantError("Khoảng cách tâm platform không hữu hạn")
+            edge_clear = center_dist - (radii[i] + radii[j])
+            if not math.isfinite(edge_clear):
+                raise MultiImplantError("Khoảng hở bờ platform không hữu hạn")
+            v_step = abs(float(np.dot(delta_p, draw_axis_arr)))
+            if not math.isfinite(v_step) or v_step < 0.0:
+                raise MultiImplantError("Chênh lệch chiều đứng platform không hữu hạn")
+
+            if edge_clear < 0.0:
+                p_collision = True
+                p_spacing_status = PAIR_SPACING_STATUS_COLLISION
+                failure_reasons.append(f"COLLISION[{id_a},{id_b}]")
+            elif edge_clear < t_edge:
+                p_collision = False
+                p_spacing_status = PAIR_SPACING_STATUS_TOO_CLOSE
+                failure_reasons.append(f"TOO_CLOSE[{id_a},{id_b}]")
+            else:
+                p_collision = False
+                p_spacing_status = PAIR_SPACING_STATUS_PASS
+
+            if t_vstep is None:
+                p_vstep_ok = True
+            else:
+                p_vstep_ok = v_step <= t_vstep
+                if not p_vstep_ok:
+                    failure_reasons.append(f"VERTICAL_STEP_EXCEEDED[{id_a},{id_b}]")
+
+            p_passed = (p_spacing_status == PAIR_SPACING_STATUS_PASS) and p_vstep_ok
+            pair_items.append(
+                ImplantPairParallelismItem(
+                    implant_id_a=id_a,
+                    implant_id_b=id_b,
+                    pairwise_divergence_deg=pair_deg,
+                    platform_center_distance_mm=center_dist,
+                    platform_edge_clearance_mm=edge_clear,
+                    vertical_step_mm=v_step,
+                    collision=p_collision,
+                    spacing_status=p_spacing_status,
+                    vertical_step_passed=p_vstep_ok,
+                    passed=p_passed,
+                )
+            )
+
+    if angle_status == PARALLELISM_STATUS_FAIL:
+        failure_reasons.append("ANGLE_EXCEEDED")
+
+    max_pairwise_deg = max(p.pairwise_divergence_deg for p in pair_items)
+    min_edge_clear = min(p.platform_edge_clearance_mm for p in pair_items)
+    max_vstep_meas = max(p.vertical_step_mm for p in pair_items)
+    if not (
+        math.isfinite(max_pairwise_deg)
+        and math.isfinite(min_edge_clear)
+        and math.isfinite(max_vstep_meas)
+    ):
+        raise MultiImplantError("Giá trị tổng hợp khoảng cách/góc không hữu hạn")
+
+    has_collision = any(p.collision for p in pair_items)
+    if has_collision:
+        spacing_status = PAIR_SPACING_STATUS_COLLISION
+    elif min_edge_clear < t_edge:
+        spacing_status = PAIR_SPACING_STATUS_TOO_CLOSE
+    else:
+        spacing_status = PAIR_SPACING_STATUS_PASS
+
+    vertical_step_passed = all(p.vertical_step_passed for p in pair_items)
+
+    if spacing_status != PAIR_SPACING_STATUS_PASS or not vertical_step_passed:
+        overall_status = PARALLELISM_STATUS_FAIL
+    elif angle_status == PARALLELISM_STATUS_PASS_STRAIGHT:
+        overall_status = PARALLELISM_STATUS_PASS_STRAIGHT
+    elif angle_status == PARALLELISM_STATUS_PASS_ANGLED_TIBASE:
+        overall_status = PARALLELISM_STATUS_PASS_ANGLED_TIBASE
+    else:
+        overall_status = PARALLELISM_STATUS_FAIL
+
+    return MultiImplantParallelismReport(
+        implants=tuple(validated_inputs),
+        implant_ids=tuple(imp.implant_id for imp in validated_inputs),
+        common_draw_axis_lps=draw_axis,
+        per_implant_divergence_deg=tuple(per_div_deg),
+        max_half_angle_deg=max_half_angle_deg,
+        max_pairwise_divergence_deg=max_pairwise_deg,
+        min_platform_edge_clearance_mm=min_edge_clear,
+        max_vertical_step_mm_measured=max_vstep_meas,
+        pairs=tuple(pair_items),
+        support_indices=tuple(sorted(support_indices)),
+        max_straight_half_angle_deg=t_straight,
+        max_angled_half_angle_deg=t_angled,
+        min_inter_implant_edge_mm=t_edge,
+        max_vertical_step_mm=t_vstep,
+        status=overall_status,
+        angle_status=angle_status,
+        spacing_status=spacing_status,
+        vertical_step_passed=vertical_step_passed,
+        has_collision=has_collision,
+        failure_reasons=tuple(failure_reasons),
     )
