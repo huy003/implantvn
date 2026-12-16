@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -332,6 +333,9 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0040, 0xA353): "X",      # AddressTrial
     (0x0040, 0xA354): "X",      # TelephoneNumberTrial
     (0x0040, 0xA358): "X",      # VerbalSourceIdentifierCodeSequenceTrial
+    # Group 0042 — Encapsulated Document Titles / Identifiers
+    (0x0042, 0x0010): "X",      # DocumentTitle
+    (0x0042, 0x0014): "X",      # HL7InstanceIdentifier
     # Group 0070 / 0400 / 300E / 4008 — Presentation / Original Attributes / Review / Interpretation
     (0x0070, 0x0082): "X",      # PresentationCreationDate
     (0x0070, 0x0083): "X",      # PresentationCreationTime
@@ -361,8 +365,9 @@ _OPAQUE_CONTAINER_TAGS: dict[tuple[int, int], str] = {
     (0xFFFA, 0xFFFA): "DigitalSignaturesSequence",
     (0x0088, 0x0200): "IconImageSequence",
 }
-_OPAQUE_BINARY_VRS = frozenset({"OB", "OW", "UN"})
+_OPAQUE_BINARY_VRS = frozenset({"OB", "OW", "OB or OW", "OF", "OD", "OL", "OV", "UN"})
 _OPAQUE_PAYLOAD_SUBTAGS: dict[tuple[int, int], str] = {
+    (0x0042, 0x0011): "EncapsulatedDocument",
     (0x0400, 0x0115): "CertificateOfSigner",
     (0x0400, 0x0120): "Signature",
     (0x0400, 0x0310): "CertifiedTimestamp",
@@ -384,6 +389,26 @@ def _no_duplicate_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, obj
     return out
 
 
+def _reject_json_constant(_token: str) -> object:
+    raise CaseError("JSON chứa hằng số không chuẩn RFC 8259 (NaN/Infinity)")
+
+
+def _strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise CaseError("JSON chứa số thực vượt ngưỡng hữu hạn float64")
+    return val
+
+
+def _strict_json_loads(raw_text: str) -> object:
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_no_duplicate_object_pairs,
+        parse_constant=_reject_json_constant,
+        parse_float=_strict_json_float,
+    )
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -397,15 +422,33 @@ def _validate_case_id(case_id: object) -> str:
 
 
 def _append_audit(case_dir: Path, event: str, payload: dict) -> None:
-    record = {"t": _utc_now_iso(), "event": event, **payload}
+    if case_dir.is_symlink():
+        raise CaseError("Từ chối ghi audit.log trong thư mục ca là symlink")
     audit_path = case_dir / "audit.log"
+    if audit_path.is_symlink():
+        raise CaseError("Từ chối symlink cho audit.log")
+    if audit_path.exists() and not audit_path.is_file():
+        raise CaseError("Đường dẫn audit.log không phải file thường")
+    record = {"t": _utc_now_iso(), "event": event, **payload}
+    try:
+        serialized = json.dumps(record, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise CaseError("Không thể tuần tự hóa bản ghi audit.log chuẩn RFC 8259") from None
     with audit_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.write(serialized + "\n")
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise CaseError("Từ chối ghi JSON qua symlink")
+    try:
+        serialized = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    except (TypeError, ValueError):
+        raise CaseError("Không thể tuần tự hóa JSON chuẩn RFC 8259") from None
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if tmp_path.is_symlink():
+        raise CaseError("Từ chối ghi file tạm JSON qua symlink")
+    tmp_path.write_text(serialized + "\n", encoding="utf-8")
     os.replace(tmp_path, path)
 
 
@@ -465,8 +508,10 @@ def _load_case_salt(case_dir: Path) -> bytes:
         raise CaseError("File salt bí mật của ca (.case_salt) rỗng hoặc kích thước bất thường")
     try:
         raw = salt_path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise CaseError(f"Không đọc được file salt bí mật của ca (.case_salt): {exc}") from exc
+    except UnicodeDecodeError:
+        raise CaseError("Không giải mã được UTF-8 cho file salt bí mật của ca (.case_salt)") from None
+    except OSError:
+        raise CaseError("Không đọc được file salt bí mật của ca (.case_salt)") from None
     if not _CASE_SALT_HEX_RE.fullmatch(raw):
         raise CaseError("File salt bí mật của ca (.case_salt) bị hỏng (phải gồm đúng 64 ký tự hex)")
     return bytes.fromhex(raw)
@@ -608,7 +653,12 @@ def _resolve_inside(base_dir: Path, rel_path: str) -> Path:
 
 def _manifest_canonical_bytes(manifest: dict) -> bytes:
     core = {k: v for k, v in manifest.items() if k != _MANIFEST_HMAC_FIELD}
-    return json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps(
+            core, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        raise CaseError("raw/manifest.json chứa giá trị không chuẩn RFC 8259") from None
 
 
 def _manifest_sha256(manifest: dict) -> str:
@@ -634,12 +684,13 @@ def _load_manifest(case_dir: Path) -> dict:
     if not manifest_path.is_file():
         raise CaseError("Thiếu raw/manifest.json trong thư mục ca")
     try:
-        data = json.loads(
-            manifest_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_no_duplicate_object_pairs,
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise CaseError(f"Không đọc được raw/manifest.json: {exc}") from exc
+        data = _strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+    except CaseError:
+        raise
+    except UnicodeDecodeError:
+        raise CaseError("Không giải mã được UTF-8 cho raw/manifest.json") from None
+    except (OSError, json.JSONDecodeError, ValueError):
+        raise CaseError("Không đọc được hoặc JSON hỏng trong raw/manifest.json") from None
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
         raise CaseError("Cấu trúc raw/manifest.json không hợp lệ (thiếu danh sách 'sources')")
     return data
@@ -747,7 +798,10 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
     """Copy nguồn bất biến vào raw/<kind>/ theo tên chuẩn hóa, tính SHA-256, ghi raw/manifest.json và audit.log."""
     cdir = Path(case_dir)
     if cdir.is_symlink() or not cdir.is_dir() or (cdir / "raw").is_symlink() or not (cdir / "raw").is_dir():
-        raise CaseError(f"Thư mục ca không hợp lệ: {cdir}")
+        raise CaseError("Thư mục ca không hợp lệ hoặc là symlink")
+    audit_log_path = cdir / "audit.log"
+    if audit_log_path.is_symlink() or (audit_log_path.exists() and not audit_log_path.is_file()):
+        raise CaseError("Từ chối symlink hoặc đường dẫn không hợp lệ cho audit.log")
     if kind not in SOURCE_KINDS:
         raise CaseError(f"Loại nguồn không hợp lệ '{kind}'; chỉ chấp nhận {SOURCE_KINDS}")
 
@@ -927,8 +981,10 @@ def _verify_audit_log_binding(
         raise CaseError("Thiếu audit.log — không thể đối chiếu chuỗi sự kiện toàn vẹn của ca")
     try:
         raw_lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except (OSError, UnicodeDecodeError) as exc:
-        raise CaseError(f"Không đọc được audit.log: {exc}") from exc
+    except UnicodeDecodeError:
+        raise CaseError("Không giải mã được UTF-8 cho audit.log") from None
+    except OSError:
+        raise CaseError("Không đọc được audit.log") from None
     if not raw_lines:
         raise CaseError("audit.log rỗng — không thể xác thực lịch sử manifest")
 
@@ -936,9 +992,11 @@ def _verify_audit_log_binding(
     reg_events: list[dict] = []
     for line in raw_lines:
         try:
-            entry = json.loads(line, object_pairs_hook=_no_duplicate_object_pairs)
-        except json.JSONDecodeError as exc:
-            raise CaseError(f"audit.log chứa dòng JSON hỏng: {exc}") from exc
+            entry = _strict_json_loads(line)
+        except CaseError:
+            raise
+        except (json.JSONDecodeError, ValueError):
+            raise CaseError("audit.log chứa dòng JSON hỏng") from None
         if not isinstance(entry, dict):
             raise CaseError("audit.log chứa bản ghi không phải JSON object")
         ev = entry.get("event")
@@ -1191,30 +1249,30 @@ def _scan_dataset(
         try:
             elem = ds[tag]
         except Exception:  # noqa: BLE001
-            # Deferred element whose stream is unavailable: fail closed if identifying or opaque container/payload.
+            # Deferred non-pixel element whose stream is unavailable: fail closed whenever non-empty.
             raw_len = getattr(raw_entry, "length", 1)
             raw_vr = getattr(raw_entry, "VR", None)
             if raw_len != 0:
                 if (
-                    opaque_container_name is not None
-                    or opaque_subtag_name is not None
-                    or (in_opaque_container and raw_vr in _OPAQUE_BINARY_VRS)
-                ):
-                    tag_label = opaque_container_name or opaque_subtag_name or f"({tag.group:04X},{tag.element:04X})"
-                    findings.append({
-                        "file": file_label,
-                        "tag": tag_label,
-                        "reason": (
-                            f"Chứa vùng chứa/payload nhị phân DICOM mờ "
-                            f"({tag_label}, ({tag.group:04X},{tag.element:04X})) cần rà soát trước khi sử dụng"
-                        ),
-                    })
-                elif ps315_action is not None or raw_vr == "PN" or tag_pair in _CASE_ID_MATCH_NUMERIC:
+                    ps315_action is not None
+                    or raw_vr == "PN"
+                    or tag_pair in _CASE_ID_MATCH_NUMERIC
+                ) and opaque_container_name is None and opaque_subtag_name is None:
                     tag_label = _CASE_ID_MATCH_NUMERIC.get(tag_pair) or f"({tag.group:04X},{tag.element:04X})"
                     findings.append({
                         "file": file_label,
                         "tag": tag_label,
                         "reason": f"Chứa thẻ định danh DICOM PS3.15 ({tag}) cần gỡ bỏ trước khi sử dụng",
+                    })
+                else:
+                    tag_label = opaque_container_name or opaque_subtag_name or f"({tag.group:04X},{tag.element:04X})"
+                    findings.append({
+                        "file": file_label,
+                        "tag": tag_label,
+                        "reason": (
+                            f"Chứa vùng chứa/payload nhị phân DICOM mờ hoặc trì hoãn không đọc được "
+                            f"({tag_label}, ({tag.group:04X},{tag.element:04X})) cần rà soát trước khi sử dụng"
+                        ),
                     })
             continue
 
@@ -1268,7 +1326,7 @@ def _scan_dataset(
                     "tag": tag_label,
                     "reason": f"Chứa thẻ kiểu PersonName (VR=PN, {tag}) cần gỡ bỏ trước khi sử dụng",
                 })
-        elif opaque_subtag_name is not None or (in_opaque_container and elem.VR in _OPAQUE_BINARY_VRS):
+        elif opaque_subtag_name is not None or elem.VR == "UN" or (in_opaque_container and elem.VR in _OPAQUE_BINARY_VRS):
             if _is_non_empty_opaque_payload(elem):
                 tag_label = opaque_subtag_name or kw or f"({tag.group:04X},{tag.element:04X})"
                 findings.append({
@@ -1374,12 +1432,13 @@ def assert_purpose(case_dir: Path, purpose: str) -> None:
     if not consent_path.is_file():
         raise CaseError("Thiếu consent_and_rights.json — chặn sử dụng dữ liệu")
     try:
-        data = json.loads(
-            consent_path.read_text(encoding="utf-8"),
-            object_pairs_hook=_no_duplicate_object_pairs,
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise CaseError(f"Không đọc được consent_and_rights.json: {exc}") from exc
+        data = _strict_json_loads(consent_path.read_text(encoding="utf-8"))
+    except CaseError:
+        raise
+    except UnicodeDecodeError:
+        raise CaseError("Không giải mã được UTF-8 cho consent_and_rights.json") from None
+    except (OSError, json.JSONDecodeError, ValueError):
+        raise CaseError("Không đọc được hoặc JSON hỏng trong consent_and_rights.json") from None
 
     if not isinstance(data, dict):
         raise CaseError("consent_and_rights.json phải là JSON object")
@@ -1399,14 +1458,24 @@ def assert_purpose(case_dir: Path, purpose: str) -> None:
 
 def load_case_plan(case_dir: Path, catalog: dict) -> tuple[dict, CatalogReview]:
     """Read plan/plan.json unchanged and report every catalog discrepancy."""
-    path = Path(case_dir) / "plan" / "plan.json"
-    if path.parent.is_symlink() or path.is_symlink():
-        raise CaseError("Từ chối symlink trong đường dẫn plan")
+    if not isinstance(case_dir, (str, os.PathLike)):
+        raise CaseError("case_dir phải là đường dẫn hợp lệ")
+    cdir = Path(case_dir)
+    if cdir.is_symlink() or not cdir.is_dir():
+        raise CaseError("Từ chối symlink hoặc thư mục ca không hợp lệ trong load_case_plan")
+    path = cdir / "plan" / "plan.json"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise CaseError("Từ chối symlink hoặc thiếu file trong đường dẫn plan")
     try:
-        plan = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_no_duplicate_object_pairs,
-        )
+        plan = _strict_json_loads(path.read_text(encoding="utf-8"))
+        if not isinstance(plan, dict):
+            raise CaseError("plan/plan.json phải là JSON object")
         return plan, review_catalog(plan, catalog)
-    except (OSError, ValueError, CatalogError) as exc:
-        raise CaseError(f"Không thể đối chiếu plan: {exc}") from exc
+    except CaseError:
+        raise
+    except UnicodeDecodeError:
+        raise CaseError("Không giải mã được UTF-8 cho plan/plan.json") from None
+    except CatalogError as exc:
+        raise CaseError(f"Không thể đối chiếu plan: {exc}") from None
+    except (OSError, ValueError):
+        raise CaseError("Không thể đọc hoặc giải mã JSON cho plan/plan.json") from None

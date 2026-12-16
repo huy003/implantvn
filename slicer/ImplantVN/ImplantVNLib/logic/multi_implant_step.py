@@ -15,6 +15,12 @@ import numpy as np
 
 from ivn import frames, planner, real_setup, safety_link
 from ivn.bone_quality import reject_quantitative_density
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    _CONFUSABLE_MAP as _GUARD_CONFUSABLE_MAP,
+    _FORBIDDEN_UNICODE_CATS as _GUARD_FORBIDDEN_CATS,
+    _has_non_latin_script_letter as _guard_has_non_latin_letter,
+)
 from ivn.bridge import (
     BridgeCollisionSettings,
     BridgeConnectorBiomechanics,
@@ -531,17 +537,17 @@ _SUM_PHI_PATIENT_MARKER_RE = re.compile(
 _SUM_PHI_USER_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
-    r"|(?<![\w\u0300-\u036f])~[/\\][^\s\"']*"
-    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
-    r"|(?<![\w\u0300-\u036f])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![\w\u0300-\u036f])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<!\w)~[/\\][^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:(?=$|[\s\"'])"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
 _SUM_PHI_PATH_TOKEN_RE = re.compile(
-    r"(?:[/\\]|(?<![\w\u0300-\u036f])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    r"(?:[/\\]|(?<!\w)[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _SUM_FORBIDDEN_LITERAL_RE = re.compile(
@@ -566,11 +572,15 @@ def _sum_looks_like_compact_ts(run: str) -> bool:
     return True
 
 
+_SUM_EXTRA_DICOM_ALTS = "|".join(re.escape(t.lower()) for t in sorted(_GUARD_DICOM_TAGS))
 _SUM_PHI_COMPACT_RE = re.compile(
-    r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+    r"(?:"
+    + _SUM_EXTRA_DICOM_ALTS
+    + r"|patient|mrn|dob|birthdate|dateofbirth|"
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
+    r"operatorsname|operatorname|deviceserialnumber|"
     r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
     r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
@@ -584,13 +594,16 @@ _SUM_PHI_DATE_RE = re.compile(
     re.ASCII,
 )
 _SUM_DICOM_TAG_RE = re.compile(
-    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0042)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
     re.IGNORECASE | re.ASCII,
 )
 _SUM_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
-    r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
+    r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
+    r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|"
+    r"matdodinhluong|donvihu|giatrihu|chisohu|xam[0-9]+|"
     r"density[0-9]+|"
+    r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
@@ -605,15 +618,17 @@ _SUM_F06_FOLDED_RE = re.compile(
 
 
 def _sum_fold_ascii(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    mapped = text.translate(_GUARD_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mc", "Me"))
     nfkc = nfkc.translate(_SUM_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
     nfd = unicodedata.normalize("NFD", nfkc)
-    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")).replace("đ", "d").replace("Đ", "D")
 
 
 def _sum_phi_kind(text: str) -> Optional[str]:
-    cleaned = unicodedata.normalize("NFKC", text)
+    mapped = text.translate(_GUARD_CONFUSABLE_MAP)
+    cleaned = unicodedata.normalize("NFKC", mapped)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_SUM_PHI_DASH_MAP)
     if _SUM_PHI_PATIENT_MARKER_RE.search(cleaned):
@@ -665,14 +680,16 @@ def _sum_validate_plain_id(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} must be an exact plain str")
     if not value.strip() or len(value) > 128:
         raise ValueError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError(f"{field_name} contains disallowed control characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _GUARD_FORBIDDEN_CATS for ch in value):
+        raise ValueError(f"{field_name} contains disallowed control or format characters")
     if any(ch in value for ch in ('"', "'", "=")):
         raise ValueError(f"{field_name} contains disallowed delimiter characters")
     phi_kind = _sum_phi_kind(value)
     if phi_kind is not None:
         raise ValueError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
-    norm = unicodedata.normalize("NFKC", value)
+    norm = unicodedata.normalize("NFKC", value.translate(_GUARD_CONFUSABLE_MAP))
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _GUARD_FORBIDDEN_CATS for ch in norm):
+        raise ValueError(f"{field_name} contains disallowed control or format characters")
     if _SUM_FORBIDDEN_LITERAL_RE.search(norm):
         raise ValueError(f"{field_name} contains forbidden literal token")
     ascii_folded = _sum_fold_ascii(value)
@@ -681,8 +698,12 @@ def _sum_validate_plain_id(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label")
     try:
         reject_quantitative_density(value, _path=field_name)
+        reject_quantitative_density(ascii_folded, _path=field_name)
     except Exception:
         raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label") from None
+    raw_nfkc = unicodedata.normalize("NFKC", value)
+    if _guard_has_non_latin_letter(value) or _guard_has_non_latin_letter(raw_nfkc):
+        raise ValueError(f"{field_name} rejected: disallowed non-Latin homoglyph script character")
     return value
 
 

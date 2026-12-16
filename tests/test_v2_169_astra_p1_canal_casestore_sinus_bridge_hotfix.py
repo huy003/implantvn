@@ -40,9 +40,11 @@ from dataclasses import replace
 import io
 import json
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any, Tuple
+import unicodedata
 
 import numpy as np
 import pydicom
@@ -50,6 +52,7 @@ from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian
 import pytest
 from scipy import ndimage
+from scipy.spatial.transform import Rotation
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _EXT_DIR = _REPO_ROOT / "slicer" / "ImplantVN"
@@ -72,9 +75,12 @@ from ivn.canal import (  # noqa: E402
 )
 import ivn.case_store as cs  # noqa: E402
 from ivn.case_store import (  # noqa: E402
+    CASE_SALT_FILENAME,
     CaseError,
     assert_purpose,
+    compute_manifest_sha256,
     create_case,
+    load_case_plan,
     register_source,
     scan_dicom_identifiers,
     verify_integrity,
@@ -831,3 +837,614 @@ def test_p3_38_clean_vietnamese_colon_label_accepted_while_drive_paths_blocked()
         if secret:
             assert secret not in str(eb.value)
             assert secret not in str(ec.value)
+
+
+# ===========================================================================
+# 5. AUDIT-V2169 Closures (P1-1..2, P2-1..5, P3-1..4)
+# ===========================================================================
+
+
+def _make_symlink_or_skip(link_path: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link_path.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if os.name == "nt":
+            pytest.skip(f"Symlink unavailable on Windows without privilege: {exc}")
+        raise
+
+
+def _build_staircase_continuity(
+    *,
+    yaw_deg: float = 0.0,
+    shift: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    use_path: bool = False,
+    sp: float = 1.0,
+    max_gap: float = 2.0,
+    mode: str = "thick_step",
+) -> Any:
+    n = 61
+    s = np.linspace(0.0, 60.0, n, dtype=np.float64)
+    th = math.radians(yaw_deg)
+    rot = np.array(
+        [
+            [math.cos(th), -math.sin(th), 0.0],
+            [math.sin(th), math.cos(th), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    sh = np.asarray(shift, dtype=np.float64)
+    pts = np.column_stack([s - 30.0, np.zeros(n), np.zeros(n)]) @ rot.T + sh
+    arch = ArchCurve(
+        control_points_lps=pts[[0, 30, 60]],
+        sample_points_lps=pts,
+        sample_tangents_lps=np.tile([1.0, 0.0, 0.0], (n, 1)) @ rot.T,
+        sample_buccal_normals_lps=np.tile([0.0, -1.0, 0.0], (n, 1)) @ rot.T,
+        sample_s_mm=s,
+        arc_length_mm=60.0,
+        midline_s_mm=30.0,
+        arch_jaw="lower",
+    )
+    z_ax = np.arange(-2.0, 23.0 + 1e-9, sp, dtype=np.float64)
+    y_ax = np.arange(-7.0, 8.0 + 1e-9, sp, dtype=np.float64)
+    x_ax = np.arange(-31.0, 32.0 + 1e-9, sp, dtype=np.float64)
+    zz, yy, xx = np.meshgrid(z_ax, y_ax, x_ax, indexing="ij")
+    data = np.zeros_like(xx, dtype=bool)
+    corr: Any = None if use_path else 0.5
+    if mode == "tilted_zero_hop":
+        segs = [
+            (36.0, 39.0, 3.0, 5.0),
+            (41.0, 44.0, 5.0, 7.0),
+            (46.0, 49.0, 7.0, 9.0),
+            (51.0, 54.0, 9.0, 11.0),
+            (56.0, 59.0, 11.0, 13.0),
+        ]
+        for s0, s1, z0, z1 in segs:
+            t_seg = np.clip((xx - (s0 - 30.0)) / max(1e-9, s1 - s0), 0.0, 1.0)
+            zc = z0 + t_seg * (z1 - z0)
+            data |= (xx >= s0 - 30.0) & (xx <= s1 - 30.0) & (yy * yy + (zz - zc) ** 2 <= 1.5 ** 2 + 1e-9)
+    elif mode == "micro_step_default_corridor":
+        corr = None
+        for idx_i in range(9):
+            s0 = 34.0 + 3.0 * idx_i
+            s1 = s0 + 1.0
+            zc = 3.0 + 0.8 * idx_i  # 6.4 mm total drift across 9 islands (> tol_trans = 3.0 mm)
+            data |= (xx >= s0 - 30.0) & (xx <= s1 - 30.0) & (yy * yy + (zz - zc) ** 2 <= 1.5 ** 2 + 1e-9)
+    elif mode == "intact_control":
+        data |= (xx >= 36.0 - 30.0) & (xx <= 59.0 - 30.0) & (yy * yy + (zz - 7.0) ** 2 <= 1.5 ** 2 + 1e-9)
+    else:
+        if sp == 0.5:
+            islands = [
+                (36.0, 39.0, 3.0),
+                (40.0, 43.0, 5.5),
+                (44.0, 47.0, 8.0),
+                (48.0, 51.0, 10.5),
+                (52.0, 59.0, 13.0),
+            ]
+        elif use_path:
+            islands = [(36.0, 40.0, 3.5), (42.0, 46.0, 6.0), (48.0, 52.0, 8.5), (54.0, 58.0, 10.5)]
+        else:
+            islands = [
+                (36.0, 39.0, 3.0),
+                (41.0, 44.0, 5.5),
+                (46.0, 49.0, 8.0),
+                (51.0, 54.0, 10.5),
+                (56.0, 59.0, 13.0),
+            ]
+        for s0, s1, zc in islands:
+            data |= (xx >= s0 - 30.0) & (xx <= s1 - 30.0) & (yy * yy + (zz - zc) ** 2 <= 1.5 ** 2 + 1e-9)
+
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, :3] = rot * sp
+    aff[:3, 3] = rot @ np.array([x_ax[0], y_ax[0], z_ax[0]], dtype=np.float64) + sh
+    path = None
+    if use_path:
+        p_pts = np.array([[6.0, 0.0, 7.0], [18.0, 0.0, 7.0], [29.0, 0.0, 7.0]], dtype=np.float64) @ rot.T + sh
+        path = CanalPath(p_pts, radii_mm=2.0)
+    return canal_continuity_from_mask(
+        LabelMap(data, aff),
+        arch,
+        site_s_mm=48.0,
+        window_mm=9.0 if use_path else 10.0,
+        max_gap_mm=max_gap,
+        corridor_mm=corr,
+        path=path,
+    )
+
+
+def test_audit_p1_1_thick_tube_staircase_and_tilted_drift_fail_closed() -> None:
+    """AUDIT-V2169 P1-1 + XA-MATH-VERIF-MAIN P1-1: center-to-center & corridor drift blocks thick staircases."""
+    # 1. 5-island staircase (10.0 mm drift, 20x corridor_mm=0.5) at origin & SE(3) 1000 mm
+    c_orig = _build_staircase_continuity(yaw_deg=0.0, shift=(0.0, 0.0, 0.0))
+    c_se3 = _build_staircase_continuity(yaw_deg=37.3, shift=(1000.0, -1000.0, 1000.0))
+    assert c_se3.sides == c_orig.sides
+    with pytest.raises(GeometryError):
+        c_orig.require_continuous()
+    with pytest.raises(GeometryError):
+        c_se3.require_continuous()
+
+    # 2. sp=0.5 mm, max_gap_mm=0.0, corridor_mm=0.5 mm (0 missing arch stations, 10.0 mm drift)
+    c_fine = _build_staircase_continuity(sp=0.5, max_gap=0.0)
+    c_fine_se3 = _build_staircase_continuity(yaw_deg=-28.4, shift=(-700.0, 850.0, -900.0), sp=0.5, max_gap=0.0)
+    assert c_fine_se3.sides == c_fine.sides
+    with pytest.raises(GeometryError):
+        c_fine.require_continuous()
+    with pytest.raises(GeometryError):
+        c_fine_se3.require_continuous()
+
+    # 3. 4-island staircase inside certified CanalPath (radii_mm=2.0, 7.0 mm drift inside 8.02 mm tube)
+    c_path = _build_staircase_continuity(use_path=True)
+    c_path_se3 = _build_staircase_continuity(yaw_deg=41.2, shift=(900.0, 750.0, -650.0), use_path=True)
+    assert c_path_se3.sides == c_path.sides
+    with pytest.raises(GeometryError):
+        c_path.require_continuous()
+    with pytest.raises(GeometryError):
+        c_path_se3.require_continuous()
+
+    # 4. Adversarial tilted islands (0.0 mm hop jump, 10.0 mm total drift) & 9-island micro-step
+    with pytest.raises(GeometryError):
+        _build_staircase_continuity(mode="tilted_zero_hop").require_continuous()
+    with pytest.raises(GeometryError):
+        _build_staircase_continuity(mode="micro_step_default_corridor").require_continuous()
+
+    # 5. Positive control: intact r=1.5 mm canal passes at origin and SE(3) 1000 mm
+    assert _build_staircase_continuity(mode="intact_control", use_path=True).require_continuous() == 0.0
+    assert (
+        _build_staircase_continuity(
+            yaw_deg=37.3, shift=(1000.0, -1000.0, 1000.0), mode="intact_control", use_path=True
+        ).require_continuous()
+        == 0.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret_tokens"),
+    [
+        # P1-2: Cyrillic & Greek homoglyph lookalikes
+        ("ScheduledProcedureSte\u0440ID-Q7", ("\u0440", "Q7", "ScheduledProcedureSte")),
+        ("PerformedProcedureSte\u0440ID-Q7", ("\u0440", "Q7", "PerformedProcedureSte")),
+        ("gia_tri_x\u0430m_850", ("\u0430", "850", "gia_tri")),
+        ("độ x\u0430m 850", ("\u0430", "850", "độ")),
+        ("ScheduledProcedureSte\u03c1ID-Q7", ("\u03c1", "Q7")),
+        ("gr\u0430y_850", ("\u0430", "850")),
+        ("Op\u0435ratorsName-DrX", ("\u0435", "DrX")),
+        ("\u0421:secret_drive", ("\u0421", "secret_drive")),
+        # P2-5: Plain-ASCII Vietnamese/English gray-value & PS3.15 tag names
+        ("xam_850", ("xam_850", "850")),
+        ("trung_binh_xam_850", ("trung_binh_xam_850", "850")),
+        ("gia_tri_anh_xam_850", ("gia_tri_anh_xam_850", "850")),
+        ("gray_850", ("gray_850", "850")),
+        ("grey_850", ("grey_850", "850")),
+        ("grayscale_850", ("grayscale_850", "850")),
+        ("OperatorsName-DrX", ("OperatorsName", "DrX")),
+        ("DeviceSerialNumber-99", ("DeviceSerialNumber", "99")),
+    ],
+)
+def test_audit_p1_2_and_p2_5_homoglyphs_gray_values_and_ps315_blocked_zero_echo(
+    bad_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    """AUDIT-V2169 P1-2 + P2-5: Cyrillic/Greek homoglyphs, plain-ASCII gray-value & PS3.15 tags blocked (0 echo)."""
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+    c_clean = verify_tibase_axial_seating_and_chimney_clearance(
+        cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+        chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+        crown_id="IMP-46",
+    )
+    g_clean = estimate_particulate_graft_volume_and_mass(
+        cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id="IMP-46",
+    )
+
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=bad_id,
+        )
+    with pytest.raises(CrownTiBaseError) as ec:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+            crown_id=bad_id,
+        )
+    b_mut = replace(b_clean)
+    object.__setattr__(b_mut, "bridge_id", bad_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+
+    c_mut = replace(c_clean)
+    object.__setattr__(c_mut, "crown_id", bad_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as esc:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=c_mut)
+
+    with pytest.raises(GraftRegionError) as eg:
+        estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=bad_id,
+        )
+    with pytest.raises(SinusAugmentationQCError) as ess:
+        sinus_augmentation_qc_summary(g_clean, site_id=bad_id)
+
+    g_mut = replace(g_clean)
+    object.__setattr__(g_mut, "defect_id", bad_id)
+    with pytest.raises(SinusAugmentationQCError) as esg:
+        sinus_augmentation_qc_summary(g_mut, site_id="IMP-46")
+
+    for exc_info in (eb, ec, esb, esc, eg, ess, esg):
+        msg = str(exc_info.value)
+        rep = repr(exc_info.value)
+        assert bad_id not in msg and bad_id not in rep
+        for tok in secret_tokens:
+            assert tok not in msg and tok not in rep
+
+
+def test_audit_p3_1_dangling_combining_mark_drive_blocked_and_nfd_vietnamese_preserved() -> None:
+    """AUDIT-V2169 P3-1: dangling combining mark before C:secret blocked; NFC & NFD Vietnamese colons pass."""
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+
+    for bad_drive in (" \u0301C:secret_tok", "X\u0301C:secret_tok", " \u0301~" + "\\secret_tok"):
+        with pytest.raises(BridgeError) as eb:
+            evaluate_bridge_connector_and_pontic_qc(
+                bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+                min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+                bridge_id=bad_drive,
+            )
+        with pytest.raises(CrownTiBaseError) as ec:
+            verify_tibase_axial_seating_and_chimney_clearance(
+                cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+                chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+                crown_id=bad_drive,
+            )
+        b_mut = replace(b_clean)
+        object.__setattr__(b_mut, "bridge_id", bad_drive)
+        with pytest.raises((ValueError, BridgeError)) as es:
+            bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+        for exc_info in (eb, ec, es):
+            assert "secret_tok" not in str(exc_info.value)
+
+    for raw_vi in ("Hàm dưới: răng 46", "Vị trí: răng 36"):
+        for form in ("NFC", "NFD"):
+            vi_id = unicodedata.normalize(form, raw_vi)
+            rb = evaluate_bridge_connector_and_pontic_qc(
+                bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+                min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+                bridge_id=vi_id,
+            )
+            rc = verify_tibase_axial_seating_and_chimney_clearance(
+                cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+                chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+                crown_id=vi_id,
+            )
+            sm = bridge_and_tibase_biomechanics_summary(bridge_qc=rb, tibase_qc=rc)
+            assert sm["overall_status"] == "PASS" and sm["phi_free"] is True
+
+
+def test_audit_p2_1_case_store_rejects_nonfinite_json_and_wraps_utf8_errors_zero_echo(tmp_path: Path) -> None:
+    """AUDIT-V2169 P2-1: Reject NaN/Infinity/1e400 across all 4 json.loads gates & wrap UnicodeDecodeError (0 echo)."""
+    # 1. consent_and_rights.json
+    c_con = create_case(tmp_path, "IVN-P21-CON")
+    for tok in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400"):
+        (c_con / "consent_and_rights.json").write_text(
+            f'{{"purposes_allowed":["internal_dev"],"revoked":false,"x":{tok}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(CaseError):
+            assert_purpose(c_con, "internal_dev")
+    (c_con / "consent_and_rights.json").write_bytes(b"\xff\xfe\x00SECRET_CONSENT_PHI")
+    with pytest.raises(CaseError) as e_con:
+        assert_purpose(c_con, "internal_dev")
+    assert "SECRET_CONSENT_PHI" not in str(e_con.value) and e_con.value.__cause__ is None
+
+    # 2. audit.log
+    c_aud = create_case(tmp_path, "IVN-P21-AUD")
+    orig_audit = (c_aud / "audit.log").read_text(encoding="utf-8")
+    for tok in ("NaN", "Infinity", "-Infinity", "1e400"):
+        (c_aud / "audit.log").write_text(
+            orig_audit + f'{{"t":"2026-01-01T00:00:00Z","event":"note","x":{tok}}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(CaseError):
+            verify_integrity(c_aud)
+    (c_aud / "audit.log").write_bytes(b"\xff\xfe\x00SECRET_AUDIT_PHI")
+    with pytest.raises(CaseError) as e_aud:
+        verify_integrity(c_aud)
+    assert "SECRET_AUDIT_PHI" not in str(e_aud.value) and e_aud.value.__cause__ is None
+
+    # 3. raw/manifest.json (and _manifest_canonical_bytes / _atomic_write_json allow_nan=False)
+    c_man = create_case(tmp_path, "IVN-P21-MAN")
+    mp = c_man / "raw" / "manifest.json"
+    orig_man = mp.read_text(encoding="utf-8")
+    for tok in ("NaN", "Infinity", "-Infinity", "1e400"):
+        mp.write_text(orig_man.rstrip().rstrip("}") + f',"extra":{tok}}}', encoding="utf-8")
+        with pytest.raises(CaseError):
+            compute_manifest_sha256(c_man)
+        with pytest.raises(CaseError):
+            verify_integrity(c_man)
+    mp.write_bytes(b"\xff\xfe\x00SECRET_MANIFEST_PHI")
+    with pytest.raises(CaseError) as e_man:
+        compute_manifest_sha256(c_man)
+    assert "SECRET_MANIFEST_PHI" not in str(e_man.value) and e_man.value.__cause__ is None
+    with pytest.raises(CaseError):
+        cs._manifest_canonical_bytes({"case_id": "IVN-P21-MAN", "sources": [], "x": math.nan})
+
+    # 4. plan/plan.json & .case_salt UTF-8 decode protection
+    c_pln = create_case(tmp_path, "IVN-P21-PLN")
+    for tok in ("NaN", "Infinity", "-Infinity", "1e400"):
+        (c_pln / "plan" / "plan.json").write_text(f'{{"extra":{tok}}}', encoding="utf-8")
+        with pytest.raises(CaseError):
+            load_case_plan(c_pln, {})
+    (c_pln / "plan" / "plan.json").write_bytes(b"\xff\xfe\x00SECRET_PLAN_PHI")
+    with pytest.raises(CaseError) as e_pln:
+        load_case_plan(c_pln, {})
+    assert "SECRET_PLAN_PHI" not in str(e_pln.value) and e_pln.value.__cause__ is None
+
+    (c_pln / CASE_SALT_FILENAME).write_bytes(b"\xff\xfe\x00SECRET_SALT_PHI")
+    with pytest.raises(CaseError) as e_salt:
+        verify_integrity(c_pln)
+    assert "SECRET_SALT_PHI" not in str(e_salt.value) and e_salt.value.__cause__ is None
+
+
+def test_audit_p2_2_rejects_symlink_audit_log_before_write_and_symlink_case_dir_in_load_plan(
+    tmp_path: Path,
+) -> None:
+    """AUDIT-V2169 P2-2: symlink audit.log blocked BEFORE writing in register_source; symlink case_dir blocked in load_case_plan."""
+    c_dir = create_case(tmp_path, "IVN-P22-AUD")
+    manifest_before = (c_dir / "raw" / "manifest.json").read_text(encoding="utf-8")
+    victim = tmp_path / "external_victim.txt"
+    victim.write_text("INIT\n", encoding="utf-8")
+    (c_dir / "audit.log").unlink()
+    _make_symlink_or_skip(c_dir / "audit.log", victim)
+
+    src = tmp_path / "scan.stl"
+    src.write_bytes(b"solid t\nendsolid t\n")
+    with pytest.raises(CaseError):
+        register_source(c_dir, "ios_lower", src)
+    assert victim.read_text(encoding="utf-8") == "INIT\n"
+    assert not (c_dir / "raw" / "ios_lower").exists()
+    assert (c_dir / "raw" / "manifest.json").read_text(encoding="utf-8") == manifest_before
+
+    valid_case = create_case(tmp_path, "IVN-P22-PLN")
+    (valid_case / "plan" / "plan.json").write_text('{"implants": []}', encoding="utf-8")
+    sym_case = tmp_path / "IVN-P22-SYM"
+    _make_symlink_or_skip(sym_case, valid_case, target_is_directory=True)
+    with pytest.raises(CaseError):
+        load_case_plan(sym_case, {"implants": []})
+
+
+def test_audit_p2_3_and_p3_4_encapsulated_document_un_and_deferred_unreadable_flagged_zero_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2169 P2-3 + P3-4: top-level (0042,0011) OB PDF, VR=UN, deferred >65KB & OB or OW / OF / OD flagged."""
+    cid = "IVN-OPAQUE-02"
+    ds = _make_base_dicom_dataset()
+    ds.PatientName = cid
+    ds.PatientID = cid
+    ds.add_new(0x00420010, "ST", "Report_SecretPatient_Title")
+    ds.add_new(0x00420011, "OB", b"%PDF-1.4 SecretPdfPatient DOB 1980-01-01" + b"\x00" * 70_000)
+    ds.add_new(0x00089999, "UN", b"SecretUnTagPayload_0912345678" + b"\x00" * 70_000)
+    icon_item = Dataset()
+    icon_item.add_new(0x7FE00008, "OF", b"\x00\x00\x80\x3F")
+    icon_item.add_new(0x7FE00009, "OD", b"\x00" * 8)
+    ds.add_new(0x00880200, "SQ", [icon_item])
+
+    dcm_dir = tmp_path / "p23_disk"
+    dcm_dir.mkdir()
+    raw_bytes = _serialize_dicom(ds)
+    (dcm_dir / "slice_0001.dcm").write_bytes(raw_bytes)
+    findings = scan_dicom_identifiers(dcm_dir, cid)
+    tags = {f["tag"] for f in findings}
+    assert {"DocumentTitle", "EncapsulatedDocument", "(0008,9999)", "IconImageSequence", "FloatPixelData", "DoubleFloatPixelData"} <= tags
+    dumped = json.dumps(findings, ensure_ascii=False)
+    for sec in ("SecretPatient", "SecretPdfPatient", "SecretUnTagPayload", "0912345678"):
+        assert sec not in dumped
+
+    # Also test ImplicitVR "OB or OW" element inside opaque container
+    assert {"OB or OW", "OF", "OD"} <= cs._OPAQUE_BINARY_VRS
+    ds_imp = _make_base_dicom_dataset()
+    it_imp = Dataset()
+    it_imp._dict[pydicom.tag.Tag(0x7FE0, 0x0010)] = pydicom.DataElement(
+        pydicom.tag.Tag(0x7FE0, 0x0010), "OB or OW", b"\x01\x02"
+    )
+    ds_imp.add_new(0x00880200, "SQ", [it_imp])
+    f_imp: list[dict[str, str]] = []
+    cs._scan_dataset(ds_imp, "file_0001", cid, f_imp)
+    assert "PixelData" in {f["tag"] for f in f_imp}
+
+    # Unavailable deferred >65 KB stream via BytesIO for (0042,0011) OB and (0008,9999) UN
+    orig_dcmread = pydicom.dcmread
+    mem_dir = tmp_path / "p23_deferred"
+    mem_dir.mkdir()
+    (mem_dir / "slice_0001.dcm").write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        cs.pydicom,
+        "dcmread",
+        lambda _p, **kw: orig_dcmread(io.BytesIO(raw_bytes), **kw),
+    )
+    mem_findings = scan_dicom_identifiers(mem_dir, cid)
+    mem_tags = {f["tag"] for f in mem_findings}
+    assert {"EncapsulatedDocument", "(0008,9999)"} <= mem_tags
+    monkeypatch.setattr(cs.pydicom, "dcmread", orig_dcmread)
+
+
+def test_audit_p2_4_and_p3_3_sinus_height_consistency_uncertainty_cap_and_noncert_rbh_finiteness() -> None:
+    """AUDIT-V2169 P2-4 + P3-3: 4.2 > peak 4.0 fails, uncertainty bounded <= 10%, non-certified NaN/Inf RBH rejected."""
+    u, v = np.meshgrid(np.linspace(-5.0, 5.0, 21), np.linspace(-5.0, 5.0, 21), indexing="ij")
+    cone4 = 4.0 * np.maximum(0.0, 1.0 - np.hypot(u, v) / 4.0)
+    w_trap = np.ones(cone4.shape, dtype=np.float64)
+    w_trap[[0, -1], :] *= 0.5
+    w_trap[:, [0, -1]] *= 0.5
+    lifted = cone4 > max(1e-6, 1e-3 * 4.0)
+    v4 = float(np.sum(cone4[lifted] * w_trap[lifted]) * 0.25)
+    limits = dict(
+        grid_spacing_u_mm=0.5,
+        grid_spacing_v_mm=0.5,
+        max_lift_height_mm=4.0,
+        max_membrane_slope_deg=60.0,
+        max_tenting_aspect_ratio=4.0,
+    )
+
+    # 1. P2-4a: Declared elevation_height_mm = 4.2 (> peak 4.0) or straddling 4.0 + 1e-7 MUST fail closed!
+    for bad_elev in (4.2, 3.8, 4.0 + 1e-7):
+        bad_h = _certified_lift_result(
+            cone4,
+            elevation_height_mm=bad_elev,
+            planned_volume_mm3=v4,
+            planned_volume_cm3=v4 / 1000.0,
+            discretization_uncertainty_mm3=0.1,
+        )
+        with pytest.raises(SinusLiftError):
+            evaluate_sinus_membrane_tenting_qc(bad_h, **limits)
+
+    # 2. P2-4b: Unbounded discretization_uncertainty_mm3 (500 on 500, or >10% of planned_volume_mm3) MUST fail closed!
+    for pvol, unc in ((500.0, 500.0), (500.0, 55.0), (v4, 0.25 * v4)):
+        bad_u = _certified_lift_result(
+            cone4,
+            elevation_height_mm=4.0,
+            planned_volume_mm3=pvol,
+            planned_volume_cm3=pvol / 1000.0,
+            discretization_uncertainty_mm3=unc,
+        )
+        with pytest.raises(SinusLiftError):
+            evaluate_sinus_membrane_tenting_qc(bad_u, **limits)
+
+    # 3. P3-3: Non-certified SinusLiftResult with NaN/Inf/negative in residual_bone_height_mm / rbh_lower_bound_mm rejected!
+    for field_override in (
+        dict(residual_bone_height_mm=math.nan, rbh_lower_bound_mm=None),
+        dict(residual_bone_height_mm=math.inf, rbh_lower_bound_mm=None),
+        dict(residual_bone_height_mm=-0.5, rbh_lower_bound_mm=None),
+        dict(residual_bone_height_mm=None, rbh_lower_bound_mm=math.nan),
+        dict(residual_bone_height_mm=None, rbh_lower_bound_mm=-math.inf),
+        dict(residual_bone_height_mm=None, rbh_lower_bound_mm=None, residual_bone_height_display_mm=math.nan),
+    ):
+        bad_nc = _certified_lift_result(
+            cone4,
+            elevation_height_mm=4.0,
+            planned_volume_mm3=v4,
+            planned_volume_cm3=v4 / 1000.0,
+            discretization_uncertainty_mm3=0.1,
+            rbh_status="UNAVAILABLE",
+            rbh_after_budget_mm=None,
+            rbh_lower_bound_after_budget_mm=None,
+            **field_override,
+        )
+        with pytest.raises(SinusLiftError):
+            evaluate_sinus_membrane_tenting_qc(bad_nc, require_certified_rbh=False, **limits)
+
+    # Positive control: consistent 4.0 mm cone passes
+    ok_cone = _certified_lift_result(
+        cone4,
+        elevation_height_mm=4.0,
+        planned_volume_mm3=v4,
+        planned_volume_cm3=v4 / 1000.0,
+        discretization_uncertainty_mm3=0.1,
+    )
+    assert evaluate_sinus_membrane_tenting_qc(ok_cone, **limits).status == "PASS"
+
+
+def test_audit_p3_2_bridge_eps_a_eps_z_scaling_and_tibase_non_dyadic_radial_wall() -> None:
+    """AUDIT-V2169 P3-2: A=16-1e-12 & Z=32/3-1e-12 stay FAIL at y/z=+1000; exact SE(3) 1000mm & r=2.3 PASS."""
+    # 1. Sub-threshold area (16 - 1e-12) & modulus (32/3 - 1e-12) stay FAIL on ALL +1000 mm shifts
+    s_a = math.sqrt(16.0 - 1e-12) / 2.0
+    s_z = (((32.0 / 3.0 - 1e-12) * 6.0) ** (1.0 / 3.0)) / 2.0
+    sub_cases = [
+        (_box_mesh((0.0, -s_a, -s_a), (12.0, s_a, s_a)), 16.0, 8.0, "connector_area_below_min"),
+        (_box_mesh((0.0, -2.0, -((16.0 - 1e-12) / 8.0)), (12.0, 2.0, (16.0 - 1e-12) / 8.0)), 16.0, 8.0, "connector_area_below_min"),
+        (_box_mesh((0.0, -s_z, -s_z), (12.0, s_z, s_z)), 10.0, 32.0 / 3.0, "section_modulus_below_min"),
+        (
+            _box_mesh((0.0, -2.0, -(((32.0 / 3.0 - 1e-12) * 6.0 / 16.0) / 2.0)), (12.0, 2.0, ((32.0 / 3.0 - 1e-12) * 6.0 / 16.0) / 2.0)),
+            10.0,
+            32.0 / 3.0,
+            "section_modulus_below_min",
+        ),
+    ]
+    for (bv_sub, bf_sub), req_a, req_z, exp_viol in sub_cases:
+        for sh in (
+            np.array([0.0, 0.0, 0.0]),
+            np.array([1000.0, 0.0, 0.0]),
+            np.array([0.0, 1000.0, 0.0]),
+            np.array([0.0, 0.0, 1000.0]),
+        ):
+            rb = evaluate_bridge_connector_and_pontic_qc(
+                bv_sub + sh,
+                bf_sub,
+                span_start_lps=sh,
+                span_end_lps=sh + np.array([12.0, 0.0, 0.0]),
+                occlusal_axis_lps=(0.0, 1.0, 0.0),
+                min_connector_area_mm2=req_a,
+                min_section_modulus_mm3=req_z,
+                min_occluso_gingival_height_mm=3.0,
+            )
+            assert rb.overall_status == "FAIL"
+            assert exp_viol in rb.violations
+
+    # 2. Exact boundary bridge (h=4, A=16, Z=32/3) & non-dyadic Ti-base (ch_r=2.0, req_wall=0.3, r=2.3) PASS 60/60 SE(3) 1000 mm
+    bv_ex, bf_ex = _box_mesh((0.0, -2.0, -2.0), (12.0, 2.0, 2.0))
+    cv_ex, cf_ex = _box_mesh((-2.3, -2.3, 0.0), (2.3, 2.3, 8.0))
+    rng = np.random.default_rng(2169)
+    for _ in range(60):
+        rot = Rotation.random(random_state=rng).as_matrix()
+        t_vec = rng.normal(size=3)
+        t_vec = t_vec / float(np.linalg.norm(t_vec)) * 1000.0
+        rb_ok = evaluate_bridge_connector_and_pontic_qc(
+            (bv_ex @ rot.T) + t_vec,
+            bf_ex,
+            span_start_lps=t_vec,
+            span_end_lps=(np.array([12.0, 0.0, 0.0]) @ rot.T) + t_vec,
+            occlusal_axis_lps=np.array([0.0, 1.0, 0.0]) @ rot.T,
+            min_connector_area_mm2=16.0,
+            min_section_modulus_mm3=32.0 / 3.0,
+            min_occluso_gingival_height_mm=4.0,
+        )
+        rc_ok = verify_tibase_axial_seating_and_chimney_clearance(
+            (cv_ex @ rot.T) + t_vec,
+            cf_ex,
+            tibase_platform_lps=t_vec,
+            tibase_axis_lps=np.array([0.0, 0.0, 1.0]) @ rot.T,
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=0.3,
+            min_occlusal_cap_mm=3.0,
+        )
+        assert rb_ok.overall_status == "PASS"
+        assert rc_ok.overall_status == "PASS"
+        assert rc_ok.min_radial_wall_mm_measured >= 0.3
+        assert rc_ok.min_radial_wall_mm_measured == pytest.approx(0.3, abs=1e-11)
+        assert bridge_and_tibase_biomechanics_summary(bridge_qc=rb_ok, tibase_qc=rc_ok)["overall_status"] == "PASS"
+
+    rc_origin23 = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_ex,
+        cf_ex,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=0.3,
+        min_occlusal_cap_mm=3.0,
+    )
+    assert rc_origin23.overall_status == "PASS" and rc_origin23.min_radial_wall_mm_measured == 0.3
+
+    # Sub-threshold non-dyadic r = 2.3 - 1e-12 stays FAIL
+    cv_sub23, cf_sub23 = _box_mesh((-(2.3 - 1e-12), -2.3, 0.0), (2.3, 2.3, 8.0))
+    rc_fail23 = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_sub23,
+        cf_sub23,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=0.3,
+        min_occlusal_cap_mm=3.0,
+    )
+    assert rc_fail23.overall_status == "FAIL" and "radial_wall_below_min" in rc_fail23.violations

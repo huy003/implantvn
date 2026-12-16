@@ -1155,6 +1155,7 @@ def _check_augmentation_id(value: object) -> None:
     import re
     import unicodedata
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.phi_f06_guard import DICOM_FORBIDDEN_IDENTIFIER_TAGS
 
     if value is None:
         return
@@ -1182,23 +1183,28 @@ def _check_augmentation_id(value: object) -> None:
             re.ASCII,
         )
         or re.search(
-            r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+            r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0042)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
             value,
             re.IGNORECASE | re.ASCII,
         )
+        or any(tag.lower() in compact for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS)
         or re.search(
             r"(?:patient|mrn|dob|birthdate|dateofbirth|"
             r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
             r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
             r"referringphysician|performingphysician|institutionname|medicalrecord|"
+            r"operatorsname|operatorname|deviceserialnumber|"
             r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
             r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
             r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
             r"sodienthoai|dienthoai|diachi|bhyt|"
             r"cccd|cmnd|sdt|ssn|phone|email|address|"
             r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
-            r"giatrixam|giatridoxam|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
+            r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
+            r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|"
+            r"matdodinhluong|donvihu|giatrihu|chisohu|xam[0-9]+|"
             r"density[0-9]+|"
+            r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])|"
             r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
             r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
             r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*)",
