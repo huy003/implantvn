@@ -164,6 +164,7 @@ def test_analytical_allon4_conversion_pass_and_wrapper() -> None:
     assert qc.review_mode == "draft_ai"
     assert qc.requires_doctor_confirmation is True
     assert qc.phi_free is True
+    assert qc.not_for_clinical_use is True
 
     # Analytical verification of distal tilted cylinder (15 deg mesially, labial at 45 deg):
     # top_z = 5.5 * cos(15) = 5.31259...; rim overhang = 1.8 * sin(15) = 0.46587...
@@ -193,6 +194,7 @@ def test_analytical_allon4_conversion_pass_and_wrapper() -> None:
     assert diag["requires_doctor_confirmation"] is True
     assert diag["approval"] == "not_approved"
     assert diag["phi_free"] is True
+    assert diag["not_for_clinical_use"] is True
     assert diag["n_cases"] == 1
     assert diag["n_cylinders_total"] == 4
     assert diag["blocking_reasons"] == []
@@ -265,7 +267,22 @@ def test_tilted_cylinder_rim_poking_into_opposing_occlusion_fails_even_when_cent
     assert qc.status == "FAIL"
     assert qc.failure_reasons == ("OPPOSING_OCCLUSAL_INTERFERENCE",)
 
-    # Inverted cylinder whose base protrudes above the opposing plane must also FAIL.
+    # Coronal cylinder whose base already protrudes above the opposing plane must FAIL with negative clearance.
+    high_base_cyl = PickupCylinderSpec(
+        site_id="MUA-HIGH-BASE",
+        base_center_lps=(0.0, 0.0, 7.5),
+        axis_apical_to_coronal_lps=(0.0, 0.0, 1.0),
+        outer_radius_mm=1.5,
+        trimmed_height_mm=5.0,
+        retention_groove_count=3,
+        labial_dir_lps=(0.0, -1.0, 0.0),
+    )
+    qc_high = evaluate_provisional_pickup_qc([high_base_cyl], envelope=env, thresholds=thr)
+    assert qc_high.min_opposing_clearance_mm == pytest.approx(-5.9, abs=1e-12)
+    assert qc_high.status == "FAIL"
+    assert "OPPOSING_OCCLUSAL_INTERFERENCE" in qc_high.failure_reasons
+
+    # Inverted (apically-directed) cylinder MUST fail closed rather than silently ignoring trimmed height.
     inv_cyl = PickupCylinderSpec(
         site_id="MUA-INV",
         base_center_lps=(0.0, 0.0, 7.5),
@@ -275,10 +292,8 @@ def test_tilted_cylinder_rim_poking_into_opposing_occlusion_fails_even_when_cent
         retention_groove_count=3,
         labial_dir_lps=(0.0, -1.0, 0.0),
     )
-    qc_inv = evaluate_provisional_pickup_qc([inv_cyl], envelope=env, thresholds=thr)
-    assert qc_inv.min_opposing_clearance_mm == pytest.approx(-0.9, abs=1e-12)
-    assert qc_inv.status == "FAIL"
-    assert "OPPOSING_OCCLUSAL_INTERFERENCE" in qc_inv.failure_reasons
+    with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+        evaluate_provisional_pickup_qc([inv_cyl], envelope=env, thresholds=thr)
 
 
 def test_tilted_cylinder_thins_buccal_and_lingual_acrylic_wall_fail() -> None:
@@ -889,3 +904,327 @@ def test_real_sample_bundle_pickup_qc_smoke(case_key: str) -> None:
     diag = provisional_pickup_diagnostics(qc, case_tag=f"REAL-{bundle.pathway.upper()}")
     assert diag["overall_status"] == "PASS"
     assert diag["phi_free"] is True
+    assert diag["not_for_clinical_use"] is True
+
+
+def test_p1_1_non_coronal_inverted_and_horizontal_cylinders_fail_closed() -> None:
+    """AUDIT_V2163 P1-1: Non-coronal, inverted, and 90-deg horizontal cylinders must fail closed in core & step."""
+    thr = _baseline_thresholds()
+    mand_env = _baseline_envelope()
+    max_env = ConversionProsthesisEnvelopeSpec(
+        opposing_plane_point_lps=(0.0, 0.0, -9.0),
+        occlusal_up_normal_lps=(0.0, 0.0, -1.0),
+        provisional_buccolingual_half_width_mm=4.5,
+        labial_emergence_margin_deg=15.0,
+    )
+
+    # 1. Mandible inverted 20 mm cylinder in 9 mm space -> MUST_POINT_CORONALLY (never silent PASS).
+    inv_mand = PickupCylinderSpec("INV-180", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 1.8, 20.0, 3, (0.0, -1.0, 0.0))
+    with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+        evaluate_provisional_pickup_qc([inv_mand], envelope=mand_env, thresholds=thr)
+
+    # 2. Maxilla forgotten-negation (+Z axis on -Z occlusal normal) -> MUST_POINT_CORONALLY.
+    inv_max = PickupCylinderSpec("INV-MAX", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.8, 20.0, 3, (0.0, -1.0, 0.0))
+    with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+        evaluate_provisional_pickup_qc([inv_max], envelope=max_env, thresholds=thr)
+
+    # 3. 90-degree horizontal and <= 1e-6 dot-product cylinders -> MUST_POINT_CORONALLY across SE(3) 1000 mm.
+    horiz = PickupCylinderSpec("HORIZ-90", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 1.8, 20.0, 3, (0.0, -1.0, 0.0))
+    barely_non_coronal = PickupCylinderSpec(
+        "BARELY-FLAT", (0.0, 0.0, 0.0), (1.0, 0.0, 5e-7), 1.8, 6.0, 3, (0.0, -1.0, 0.0)
+    )
+    for bad_c in (horiz, barely_non_coronal):
+        with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+            evaluate_provisional_pickup_qc([bad_c], envelope=mand_env, thresholds=thr)
+
+    rng = np.random.default_rng(20261631)
+    for _ in range(16):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((horiz,), mand_env, rot, trans)
+        with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+            evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+
+    # 4. Simultaneous 3-way clinical failure: true coronal pair FAILS all 3 checks, negated pair fails closed!
+    env_wide = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 9.0), (0.0, 0.0, 1.0), 12.0, 15.0)
+    p1 = PickupCylinderSpec("C-L", (-3.5, 0.0, 0.0), (0.4, -0.573576, 0.71485), 1.8, 10.0, 3, (0.0, -1.0, 0.0))
+    p2 = PickupCylinderSpec("C-R", (3.5, 0.0, 0.0), (-0.4, -0.573576, 0.71485), 1.8, 10.0, 3, (0.0, -1.0, 0.0))
+    qc_true = evaluate_provisional_pickup_qc([p1, p2], envelope=env_wide, thresholds=thr)
+    assert qc_true.status == "FAIL"
+    assert qc_true.failure_reasons == (
+        "OPPOSING_OCCLUSAL_INTERFERENCE",
+        "INTER_CYLINDER_COLLISION_OR_CROWDING",
+        "LABIAL_ESTHETIC_EMERGENCE_VIOLATION",
+    )
+
+    p1_neg = dataclasses.replace(p1, axis_apical_to_coronal_lps=(-0.4, 0.573576, -0.71485))
+    p2_neg = dataclasses.replace(p2, axis_apical_to_coronal_lps=(0.4, 0.573576, -0.71485))
+    with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+        evaluate_provisional_pickup_qc([p1_neg, p2_neg], envelope=env_wide, thresholds=thr)
+
+    # 5. Independently verify step rejects forged QC containing an inverted cylinder.
+    qc_valid = evaluate_provisional_pickup_qc([_baseline_allon4_cylinders()[1]], envelope=mand_env, thresholds=thr)
+    forged_inv = object.__new__(ProvisionalPickupQC)
+    for k, v in object.__getattribute__(qc_valid, "__dict__").items():
+        object.__setattr__(forged_inv, k, v)
+    object.__setattr__(forged_inv, "cylinders", (inv_mand,))
+    with pytest.raises(ProvisionalPickupStepError, match="MUST_POINT_CORONALLY"):
+        provisional_pickup_diagnostics(forged_inv)
+
+
+def test_p1_2_lagrange_triple_product_near_parallel_intersection_and_se3_drift() -> None:
+    """AUDIT_V2163 P1-2: Near-parallel intersecting cylinders report exact collision and < 1e-11 SE(3) drift."""
+    # 1. Exact audit repro: L=1e6, th=1e-5, r=0.25 -> intersecting at s=0.8, t=0.2 -> clearance = -0.500 mm FAIL.
+    th, length = 1e-5, 1.0e6
+    u1 = (0.0, 0.0, 1.0)
+    u2 = (math.sin(th), 0.0, math.cos(th))
+    c1 = PickupCylinderSpec("C1", (0.0, 0.0, -0.8 * length), u1, 0.25, length, 3, (0.0, -1.0, 0.0))
+    c2 = PickupCylinderSpec(
+        "C2", (-0.2 * length * u2[0], 0.0, -0.2 * length * u2[2]), u2, 0.25, length, 3, (0.0, -1.0, 0.0)
+    )
+    env_big = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 1.0e6), (0.0, 0.0, 1.0), 100.0, 15.0)
+    thr_big = ProvisionalPickupThresholds(4.0, 2, 2.0, 1.5, 0.5, 0.35)
+    qc_big = evaluate_provisional_pickup_qc([c1, c2], envelope=env_big, thresholds=thr_big)
+    assert qc_big.status == "FAIL"
+    assert "INTER_CYLINDER_COLLISION_OR_CROWDING" in qc_big.failure_reasons
+    assert qc_big.min_inter_cylinder_clearance_mm is not None
+    assert abs(qc_big.min_inter_cylinder_clearance_mm - (-0.5)) < 1e-9
+    diag_big = provisional_pickup_diagnostics(qc_big)
+    assert diag_big["overall_status"] == "FAIL"
+    assert abs(diag_big["min_inter_cylinder_clearance_mm_overall"] - (-0.5)) < 1e-9
+
+    # 2. Clinical L=5.5 mm, th=1e-5, r=1.8 -> exact -3.6 mm & < 1e-11 drift across 16x SE(3) 1000 mm.
+    lc = 5.5
+    cc1 = PickupCylinderSpec("CL1", (0.0, 0.0, -0.8 * lc), u1, 1.8, lc, 3, (0.0, -1.0, 0.0))
+    cc2 = PickupCylinderSpec(
+        "CL2", (-0.2 * lc * u2[0], 0.0, -0.2 * lc * u2[2]), u2, 1.8, lc, 3, (0.0, -1.0, 0.0)
+    )
+    env_clin = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 10.0), (0.0, 0.0, 1.0), 10.0, 15.0)
+    thr_clin = _baseline_thresholds()
+    qc_clin = evaluate_provisional_pickup_qc([cc1, cc2], envelope=env_clin, thresholds=thr_clin)
+    assert qc_clin.status == "FAIL"
+    assert qc_clin.min_inter_cylinder_clearance_mm is not None
+    assert abs(qc_clin.min_inter_cylinder_clearance_mm - (-3.6)) < 1e-12
+
+    # Symmetry under cylinder order swap.
+    qc_clin_sw = evaluate_provisional_pickup_qc([cc2, cc1], envelope=env_clin, thresholds=thr_clin)
+    assert qc_clin_sw.min_inter_cylinder_clearance_mm == qc_clin.min_inter_cylinder_clearance_mm
+
+    rng = np.random.default_rng(20261632)
+    max_drift = 0.0
+    for _ in range(16):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((cc1, cc2), env_clin, rot, trans)
+        q_t = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr_clin)
+        assert q_t.min_inter_cylinder_clearance_mm is not None
+        max_drift = max(max_drift, abs(q_t.min_inter_cylinder_clearance_mm - (-3.6)))
+        assert q_t.status == "FAIL"
+        diag_t = provisional_pickup_diagnostics(q_t)
+        assert abs(diag_t["min_inter_cylinder_clearance_mm_overall"] - (-3.6)) < 1e-11
+    assert max_drift < 1e-11
+
+    # 3. Exact boundary case: L=100 mm, gap=5.6 mm, th=1e-5, r=1.8 -> clearance == 2.0 mm -> 0/16 SE(3) flips.
+    lm = 100.0
+    m1 = PickupCylinderSpec("M1", (0.0, 0.0, -0.8 * lm), u1, 1.8, lm, 3, (0.0, -1.0, 0.0))
+    m2 = PickupCylinderSpec(
+        "M2", (-0.2 * lm * u2[0], 5.6, -0.2 * lm * u2[2]), u2, 1.8, lm, 3, (0.0, -1.0, 0.0)
+    )
+    env_m = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 120.0), (0.0, 0.0, 1.0), 20.0, 15.0)
+    qc_m = evaluate_provisional_pickup_qc([m1, m2], envelope=env_m, thresholds=thr_clin)
+    assert qc_m.status == "PASS"
+    assert qc_m.min_inter_cylinder_clearance_mm == pytest.approx(2.0, abs=1e-12)
+    for _ in range(16):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((m1, m2), env_m, rot, trans)
+        q_mt = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr_clin)
+        assert q_mt.status == "PASS"
+        assert q_mt.min_inter_cylinder_clearance_mm is not None
+        assert abs(q_mt.min_inter_cylinder_clearance_mm - 2.0) < 1e-11
+
+
+def test_p2_1_full_batch_capacity_32_cases_64_cylinders_payload_nodes() -> None:
+    """AUDIT_V2163 P2-1: Declared 32 cases x 64 cylinders capacity must serialize without MAX_NODES_EXCEEDED."""
+    env = _baseline_envelope()
+    thr = _baseline_thresholds()
+    cyls_64 = tuple(
+        PickupCylinderSpec(
+            site_id=f"CYL-{i:02d}",
+            base_center_lps=(float(i * 10.0), 0.0, 0.0),
+            axis_apical_to_coronal_lps=(0.0, 0.0, 1.0),
+            outer_radius_mm=1.8,
+            trimmed_height_mm=5.5,
+            retention_groove_count=3,
+            labial_dir_lps=(0.0, -1.0, 0.0),
+        )
+        for i in range(64)
+    )
+    base_qc = evaluate_provisional_pickup_qc(cyls_64, envelope=env, thresholds=thr, case_id="BATCH-00")
+
+    # Full declared capacity: 32 cases x 64 cylinders = 2048 cylinders (~44.3k JSON nodes).
+    cases_32 = [
+        base_qc if idx == 0 else dataclasses.replace(base_qc, case_id=f"BATCH-{idx:02d}")
+        for idx in range(32)
+    ]
+    diag = provisional_pickup_diagnostics(cases_32, case_tag="FULL-CAPACITY-32X64")
+    assert diag["overall_status"] == "PASS"
+    assert diag["n_cases"] == 32
+    assert diag["n_cylinders_total"] == 2048
+
+    # Exceeding _MAX_CASES (33) or _MAX_CYLINDERS (65) still fails closed.
+    extra_case = dataclasses.replace(base_qc, case_id="BATCH-32")
+    with pytest.raises(ProvisionalPickupStepError, match="EXCEEDS_MAX_CASES"):
+        provisional_pickup_diagnostics(cases_32 + [extra_case])
+    cyls_65 = cyls_64 + (
+        PickupCylinderSpec("CYL-64", (640.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.8, 5.5, 3, (0.0, -1.0, 0.0)),
+    )
+    with pytest.raises(ProvisionalPickupQCError, match="EXCEEDS_MAX_CYLINDERS"):
+        evaluate_provisional_pickup_qc(cyls_65, envelope=env, thresholds=thr)
+
+
+def test_p2_2_core_step_identifier_parity_iso_and_dicom_keys() -> None:
+    """AUDIT_V2163 P2-2: Core and step must have exact identifier parity for ISO-like IDs and DICOM keys."""
+    env = _baseline_envelope()
+    thr = _baseline_thresholds()
+    base_cyl = _baseline_allon4_cylinders()[1]
+
+    # ISO-like identifiers accepted by core (allow_iso_utc=False) must also be accepted by step!
+    for iso_id in ("2026-01-01T00:00:00+07:00", "2026-02-30T00:00:00Z"):
+        cyl_iso = dataclasses.replace(base_cyl, site_id=iso_id)
+        qc_iso = evaluate_provisional_pickup_qc([cyl_iso], envelope=env, thresholds=thr, case_id=iso_id)
+        assert qc_iso.status == "PASS"
+        diag_iso = provisional_pickup_diagnostics(qc_iso, case_tag=iso_id)
+        assert diag_iso["overall_status"] == "PASS"
+        assert diag_iso["case_tag"] == iso_id
+        assert diag_iso["cases"][0]["case_id"] == iso_id
+        assert diag_iso["cases"][0]["cylinders"][0]["site_id"] == iso_id
+
+    # DICOM geometry allowlist keys containing "patient" must be rejected consistently in BOTH core & step (zero echo).
+    qc_clean = evaluate_provisional_pickup_qc([base_cyl], envelope=env, thresholds=thr, case_id="CLEAN-1")
+    for dkey in ("image_position_patient_mm", "image_orientation_patient"):
+        with pytest.raises(ProvisionalPickupQCError) as exc_qc:
+            evaluate_provisional_pickup_qc([base_cyl], envelope=env, thresholds=thr, case_id=dkey)
+        assert dkey not in str(exc_qc.value)
+        with pytest.raises(ProvisionalPickupStepError) as exc_step:
+            provisional_pickup_diagnostics(qc_clean, case_tag=dkey)
+        assert dkey not in str(exc_step.value)
+
+
+def test_p2_3_non_orthogonal_labial_dir_orthogonalized_in_check4_and_check6() -> None:
+    """AUDIT_V2163 P2-3: Check #4 and Check #6 must both use orthogonalized u_labial_perp."""
+    env = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 15.0), (0.0, 0.0, 1.0), 12.0, 15.0)
+    thr = _baseline_thresholds()
+    s45 = math.sqrt(0.5)
+
+    # Exact audit repro: 45-deg labially-flared cylinder with apically-slanted labial_dir_lps=(0, -0.5, -0.866...).
+    cyl_slanted = PickupCylinderSpec(
+        site_id="MUA-SLANT",
+        base_center_lps=(0.0, 0.0, 0.0),
+        axis_apical_to_coronal_lps=(0.0, -s45, s45),
+        outer_radius_mm=1.8,
+        trimmed_height_mm=5.5,
+        retention_groove_count=3,
+        labial_dir_lps=(0.0, -0.5, -math.sqrt(0.75)),
+    )
+    cyl_horiz = dataclasses.replace(cyl_slanted, labial_dir_lps=(0.0, -1.0, 0.0))
+
+    qc_slanted = evaluate_provisional_pickup_qc([cyl_slanted], envelope=env, thresholds=thr)
+    qc_horiz = evaluate_provisional_pickup_qc([cyl_horiz], envelope=env, thresholds=thr)
+
+    assert qc_slanted.status == "FAIL"
+    assert qc_slanted.failure_reasons == ("LABIAL_ESTHETIC_EMERGENCE_VIOLATION",)
+    assert math.isclose(qc_slanted.max_labial_alignment_cos, s45, abs_tol=1e-12)
+    assert math.isclose(qc_slanted.min_labial_emergence_angle_deg, 45.0, abs_tol=1e-12)
+    assert math.isclose(qc_slanted.min_acrylic_wall_mm, qc_horiz.min_acrylic_wall_mm, abs_tol=1e-12)
+    assert math.isclose(qc_slanted.max_labial_alignment_cos, qc_horiz.max_labial_alignment_cos, abs_tol=1e-12)
+    assert math.isclose(
+        qc_slanted.min_labial_emergence_angle_deg, qc_horiz.min_labial_emergence_angle_deg, abs_tol=1e-12
+    )
+
+    diag = provisional_pickup_diagnostics(qc_slanted)
+    assert diag["overall_status"] == "FAIL"
+    assert diag["blocking_reasons"] == ["LABIAL_ESTHETIC_EMERGENCE_VIOLATION"]
+    lab_u = diag["cases"][0]["cylinders"][0]["labial_unit_lps"]
+    assert math.isclose(lab_u[0], 0.0, abs_tol=1e-12)
+    assert math.isclose(lab_u[1], -1.0, abs_tol=1e-12)
+    assert math.isclose(lab_u[2], 0.0, abs_tol=1e-12)
+
+    # Verify SE(3) 1000 mm invariance with non-orthogonal labial_dir_lps.
+    rng = np.random.default_rng(20261633)
+    for _ in range(8):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((cyl_slanted,), env, rot, trans)
+        q_t = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+        assert q_t.status == "FAIL"
+        assert abs(q_t.max_labial_alignment_cos - s45) < 1e-11
+        assert abs(q_t.min_labial_emergence_angle_deg - 45.0) < 1e-11
+
+
+def test_p3_canonical_blocking_reasons_research_only_and_type_hygiene() -> None:
+    """AUDIT_V2163 P3-1..P3-3: Deterministic blocking_reasons order, RESEARCH ONLY governance, LP64 & strict ReviewGraph."""
+    import ImplantVNLib.logic.provisional_pickup_step as pps
+
+    # P3-2: Explicit RESEARCH ONLY docstring banners & tamper-proof not_for_clinical_use flag.
+    assert ppqc.__doc__ is not None and "RESEARCH ONLY" in ppqc.__doc__
+    assert pps.__doc__ is not None and "RESEARCH ONLY" in pps.__doc__
+
+    env = _baseline_envelope()
+    thr = _baseline_thresholds()
+    c_short = PickupCylinderSpec("S-1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.8, 3.0, 3, (0.0, -1.0, 0.0))
+    ang = math.radians(30.0)
+    c_lab = PickupCylinderSpec(
+        "L-1", (0.0, 0.0, 0.0), (0.0, -math.sin(ang), math.cos(ang)), 1.8, 5.0, 3, (0.0, -1.0, 0.0)
+    )
+    env_wide = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 15.0), (0.0, 0.0, 1.0), 10.0, 15.0)
+    qc_short = evaluate_provisional_pickup_qc([c_short], envelope=env, thresholds=thr, case_id="CASE-SHORT")
+    qc_lab = evaluate_provisional_pickup_qc([c_lab], envelope=env_wide, thresholds=thr, case_id="CASE-LAB")
+    assert qc_short.failure_reasons == ("CYLINDER_RETENTION_HEIGHT_TOO_SHORT",)
+    assert qc_lab.failure_reasons == ("LABIAL_ESTHETIC_EMERGENCE_VIOLATION",)
+
+    # P3-1: Multi-case blocking_reasons must follow canonical PROVISIONAL_PICKUP_FAILURE_REASONS regardless of order.
+    diag_ab = provisional_pickup_diagnostics([qc_lab, qc_short], case_tag="PERM-AB")
+    diag_ba = provisional_pickup_diagnostics([qc_short, qc_lab], case_tag="PERM-BA")
+    expected_canonical = [
+        "CYLINDER_RETENTION_HEIGHT_TOO_SHORT",
+        "LABIAL_ESTHETIC_EMERGENCE_VIOLATION",
+    ]
+    assert diag_ab["blocking_reasons"] == expected_canonical
+    assert diag_ba["blocking_reasons"] == expected_canonical
+
+    # P3-2: Tampering not_for_clinical_use=False blocked in BOTH core and step.
+    with pytest.raises(ProvisionalPickupQCError, match="not_for_clinical_use"):
+        dataclasses.replace(qc_short, not_for_clinical_use=False)
+    forged_clinical = object.__new__(ProvisionalPickupQC)
+    for k, v in object.__getattribute__(qc_short, "__dict__").items():
+        object.__setattr__(forged_clinical, k, v)
+    object.__setattr__(forged_clinical, "not_for_clinical_use", False)
+    with pytest.raises(ProvisionalPickupQCError, match="not_for_clinical_use"):
+        forged_clinical.validate()
+    with pytest.raises(ProvisionalPickupStepError, match="not_for_clinical_use"):
+        provisional_pickup_diagnostics(forged_clinical)
+
+    # P3-3(c): np.longlong array accepted consistently on LP64/LLP64.
+    c_ll = PickupCylinderSpec(
+        site_id="LL-1",
+        base_center_lps=np.array([0, 0, 0], dtype=np.longlong),
+        axis_apical_to_coronal_lps=np.array([0, 0, 1], dtype=np.longlong),
+        outer_radius_mm=1.8,
+        trimmed_height_mm=5.5,
+        retention_groove_count=np.longlong(3),
+        labial_dir_lps=np.array([0, -1, 0], dtype=np.longlong),
+    )
+    qc_ll = evaluate_provisional_pickup_qc([c_ll], envelope=env, thresholds=thr)
+    assert qc_ll.status == "PASS"
+
+    # P3-3(d): ReviewGraph subclass rejected fail-closed.
+    class EvilReviewGraph(ReviewGraph):
+        pass
+
+    with pytest.raises(ProvisionalPickupStepError, match="MUST_BE_REVIEW_GRAPH_OR_NONE"):
+        provisional_pickup_diagnostics(qc_ll, review_graph=EvilReviewGraph())

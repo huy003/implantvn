@@ -1,21 +1,26 @@
 """V2-163 (BSP-M7-16): Immediate All-on-X provisional denture-conversion pick-up cylinder QC.
 
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+
 Pure-Python/NumPy, deterministic, SE(3)-invariant (including ``||t|| = 1000 mm``), permutation-invariant
 kinematic and restorative clearance QC for chairside temporary titanium pick-up cylinders seated on
 multi-unit abutments (MUAs) or implant platforms during immediate-loading denture conversion.
 
 Verifies every cylinder strictly against caller-supplied limits (zero hardcoded clinical or vendor
-defaults):
+defaults), failing closed if any cylinder axis fails to emerge coronally toward the opposing occlusal
+plane (``dot(axis_unit, occlusal_up_unit) <= 1e-6``):
 1. Trimmed chimney retention height (``min_trimmed_retention_height_mm``).
 2. Mechanical acrylic retention grooves (``min_retention_grooves``).
 3. Continuous 3D rim-worst-case opposing occlusal plane clearance, accounting for tilted top/base
    cylinder rim overhang ``outer_radius_mm * ||axis x occlusal_up||``.
-4. Surrounding conversion-denture acrylic/PMMA buccolingual wall thickness accounting for cylinder
-   radius and coronal buccolingual projection ``trimmed_height_mm * |dot(axis, labial_dir_perp)|``.
-5. Continuous 3D pairwise cylinder-to-cylinder clearance (exact segment-to-segment distance over
-   ``[0, trimmed_height_mm]`` minus the sum of outer radii) across every cylinder pair.
-6. Labial esthetic screw-channel emergence alignment (``dot(axis, labial_unit) <= max_labial_flare_component_cos``
-   and ``angle(axis, labial_unit) >= labial_emergence_margin_deg``).
+4. Conservative surrounding conversion-denture acrylic/PMMA buccolingual wall thickness lower bound
+   accounting for cylinder radius and coronal buccolingual projection
+   ``trimmed_height_mm * |dot(axis, labial_dir_perp)|`` against orthogonalized ``labial_dir_perp``.
+5. Conservative 3D capsule-envelope pairwise cylinder-to-cylinder clearance (exact segment-to-segment
+   distance over ``[0, trimmed_height_mm]`` minus the sum of outer radii) across every cylinder pair.
+6. Labial esthetic screw-channel emergence alignment evaluated against the orthogonalized horizontal
+   labial direction ``labial_dir_perp`` (``dot(axis, labial_dir_perp) <= max_labial_flare_component_cos``
+   and ``angle(axis, labial_dir_perp) >= labial_emergence_margin_deg``).
 
 All string identifiers, dataclass integrity checks, and closed failure-reason allowlists reuse
 canonical :mod:`ivn.phi_f06_guard` bound at module load (zero duplicated regexes).
@@ -30,6 +35,7 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS as _DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError as _PhiF06GuardError,
     validate_clean_identifier as _guard_validate_clean_identifier,
     validate_closed_failure_reasons as _guard_validate_closed_failure_reasons,
@@ -69,20 +75,27 @@ _VALIDATE_CLEAN_ID = _guard_validate_clean_identifier
 _VALIDATE_STRICT_DC = _guard_validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = _guard_validate_closed_failure_reasons
 _PHI_GUARD_ERROR = _PhiF06GuardError
+_DICOM_GEOMETRY_KEYS: FrozenSet[str] = frozenset(_DICOM_GEOMETRY_ALLOWLIST_KEYS)
 
 _MAX_COORD_MM = 1.0e9
 _MAX_LENGTH_MM = 1.0e6
 _MAX_CYLINDERS = 64
 _MAX_GROOVES = 10_000
-_CONCRETE_NP_INTS: Tuple[type, ...] = (
-    np.int8,
-    np.int16,
-    np.int32,
-    np.int64,
-    np.uint8,
-    np.uint16,
-    np.uint32,
-    np.uint64,
+_CONCRETE_NP_INTS: Tuple[type, ...] = tuple(
+    dict.fromkeys(
+        (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.longlong,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uint64,
+            np.ulonglong,
+        )
+    )
 )
 _CONCRETE_NP_FLOATS: Tuple[type, ...] = (
     np.float16,
@@ -103,9 +116,18 @@ def _canonical_id_key(text: str) -> str:
 
 def _clean_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(value, field_name=field_name, ascii_only=False, max_len=128)
+        cleaned = _VALIDATE_CLEAN_ID(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
     except _PHI_GUARD_ERROR as exc:
         raise ProvisionalPickupQCError(str(exc)) from None
+    if cleaned in _DICOM_GEOMETRY_KEYS:
+        raise ProvisionalPickupQCError(f"{field_name}: PHI_MARKER_DETECTED")
+    return cleaned
 
 
 def _coerce_finite_float(
@@ -174,7 +196,7 @@ def _coerce_vec3(
             raise ProvisionalPickupQCError(f"{field_name}: MUST_HAVE_SHAPE_3")
         if value.dtype == np.bool_ or value.dtype == object:
             raise ProvisionalPickupQCError(f"{field_name}: INVALID_ARRAY_DTYPE")
-        if not (np.issubdtype(value.dtype, np.floating) or np.issubdtype(value.dtype, np.integer)):
+        if value.dtype.type not in _CONCRETE_NP_FLOATS and value.dtype.type not in _CONCRETE_NP_INTS:
             raise ProvisionalPickupQCError(f"{field_name}: INVALID_ARRAY_DTYPE")
         raw_items = (value[0], value[1], value[2])
     else:
@@ -253,22 +275,25 @@ def _add_scaled3(
 def _point_to_segment_dist3_origin(
     pt: Tuple[float, float, float],
     seg_start: Tuple[float, float, float],
-    seg_dir: Tuple[float, float, float],
-    seg_len_sq: float,
+    seg_unit: Tuple[float, float, float],
+    seg_len: float,
 ) -> float:
-    """Exact 3D Euclidean distance from ``pt`` to segment ``[seg_start, seg_start + seg_dir]``."""
+    """Exact 3D Euclidean distance from ``pt`` to segment ``[seg_start, seg_start + seg_len*seg_unit]``."""
     rel = _sub3(pt, seg_start)
-    if seg_len_sq <= 0.0:
+    if seg_len <= 0.0:
         return math.hypot(rel[0], rel[1], rel[2])
-    t = _dot3(rel, seg_dir) / seg_len_sq
-    if t < 0.0:
-        t = 0.0
-    elif t > 1.0:
-        t = 1.0
+    u_sq = _dot3(seg_unit, seg_unit)
+    if u_sq <= 0.0:
+        return math.hypot(rel[0], rel[1], rel[2])
+    proj = _dot3(rel, seg_unit) / u_sq
+    if proj < 0.0:
+        proj = 0.0
+    elif proj > seg_len:
+        proj = seg_len
     diff = (
-        rel[0] - t * seg_dir[0],
-        rel[1] - t * seg_dir[1],
-        rel[2] - t * seg_dir[2],
+        rel[0] - proj * seg_unit[0],
+        rel[1] - proj * seg_unit[1],
+        rel[2] - proj * seg_unit[2],
     )
     return math.hypot(diff[0], diff[1], diff[2])
 
@@ -285,44 +310,49 @@ def _segment_to_segment_distance_3d(
     and ``[base_j, base_j + len_j*axis_j]``.
 
     Uses pairwise relative origin ``r = base_i - base_j`` (exact cancellation of global translations
-    ``||t|| = 1000 mm``) and cross-product denominator ``||d1 x d2||^2`` (zero catastrophic cancellation
-    for near-parallel cylinders), combined with exact boundary evaluation on all 4 edges of ``[0, 1]^2``.
+    ``||t|| = 1000 mm``), unit-axis Lagrange triple products ``dot(cx, cross(u2, r)) / ||cx||^2`` and
+    ``dot(cx, cross(u1, r)) / ||cx||^2`` with one exact-``fsum`` residual refinement step (eliminating
+    ``O(1/theta^2)`` catastrophic cancellation for near-parallel cylinders), combined with exact
+    boundary evaluation on all 4 edges of ``[0, len_i] x [0, len_j]``.
     """
-    d1 = (len_i * axis_i[0], len_i * axis_i[1], len_i * axis_i[2])
-    d2 = (len_j * axis_j[0], len_j * axis_j[1], len_j * axis_j[2])
     # Express both segments in local coordinates anchored at base_j:
-    # seg_i = [r, r + d1], seg_j = [0, d2].
+    # seg_i = [r, r + len_i*axis_i], seg_j = [0, len_j*axis_j].
     r = _sub3(base_i, base_j)
     zero = (0.0, 0.0, 0.0)
-    p1 = (r[0] + d1[0], r[1] + d1[1], r[2] + d1[2])
+    p1 = (r[0] + len_i * axis_i[0], r[1] + len_i * axis_i[1], r[2] + len_i * axis_i[2])
+    d2 = (len_j * axis_j[0], len_j * axis_j[1], len_j * axis_j[2])
 
-    a = _dot3(d1, d1)
-    e = _dot3(d2, d2)
-
-    # Boundary minimum over the 4 edges of [0, 1]^2 (symmetric under i <-> j swap).
+    # Boundary minimum over the 4 edges of [0, len_i] x [0, len_j] (symmetric under i <-> j swap).
     best = min(
-        _point_to_segment_dist3_origin(r, zero, d2, e),
-        _point_to_segment_dist3_origin(p1, zero, d2, e),
-        _point_to_segment_dist3_origin(zero, r, d1, a),
-        _point_to_segment_dist3_origin(d2, r, d1, a),
+        _point_to_segment_dist3_origin(r, zero, axis_j, len_j),
+        _point_to_segment_dist3_origin(p1, zero, axis_j, len_j),
+        _point_to_segment_dist3_origin(zero, r, axis_i, len_i),
+        _point_to_segment_dist3_origin(d2, r, axis_i, len_i),
     )
 
-    # Interior stationary point check (valid when non-parallel).
-    cx = _cross3(d1, d2)
+    # Interior stationary point check (valid when non-parallel) via Lagrange triple products.
+    cx = _cross3(axis_i, axis_j)
     denom = _dot3(cx, cx)
-    if denom > 1e-24 * a * e:
-        b = _dot3(d1, d2)
-        c = _dot3(d1, r)
-        f = _dot3(d2, r)
-        s = (b * f - c * e) / denom
-        t = (a * f - b * c) / denom
-        if 0.0 < s < 1.0 and 0.0 < t < 1.0:
-            diff = (
-                r[0] + s * d1[0] - t * d2[0],
-                r[1] + s * d1[1] - t * d2[1],
-                r[2] + s * d1[2] - t * d2[2],
+    if denom > 1e-24:
+        sig = _dot3(cx, _cross3(axis_j, r)) / denom
+        tau = _dot3(cx, _cross3(axis_i, r)) / denom
+        if 0.0 < sig < len_i and 0.0 < tau < len_j:
+            w = (
+                math.fsum((r[0], sig * axis_i[0], -tau * axis_j[0])),
+                math.fsum((r[1], sig * axis_i[1], -tau * axis_j[1])),
+                math.fsum((r[2], sig * axis_i[2], -tau * axis_j[2])),
             )
-            interior_dist = math.hypot(diff[0], diff[1], diff[2])
+            dsig = _dot3(cx, _cross3(axis_j, w)) / denom
+            dtau = _dot3(cx, _cross3(axis_i, w)) / denom
+            sig_ref = sig + dsig
+            tau_ref = tau + dtau
+            if 0.0 <= sig_ref <= len_i and 0.0 <= tau_ref <= len_j:
+                w = (
+                    math.fsum((r[0], sig_ref * axis_i[0], -tau_ref * axis_j[0])),
+                    math.fsum((r[1], sig_ref * axis_i[1], -tau_ref * axis_j[1])),
+                    math.fsum((r[2], sig_ref * axis_i[2], -tau_ref * axis_j[2])),
+                )
+            interior_dist = math.hypot(w[0], w[1], w[2])
             if interior_dist < best:
                 best = interior_dist
     return best
@@ -596,6 +626,10 @@ def _compute_pickup_metrics(
 
     for cyl in ordered:
         u_axis = _unit_vec3(cyl.axis_apical_to_coronal_lps, "axis_apical_to_coronal_lps")
+        axis_dot_occ = _dot3(u_axis, u_occ)
+        if not math.isfinite(axis_dot_occ) or axis_dot_occ <= 1e-6:
+            raise ProvisionalPickupQCError("axis_apical_to_coronal_lps: MUST_POINT_CORONALLY")
+
         u_labial = _unit_vec3(cyl.labial_dir_lps, "labial_dir_lps")
         unit_axes.append(u_axis)
 
@@ -633,7 +667,7 @@ def _compute_pickup_metrics(
         if opp_clr < min_opp_clr:
             min_opp_clr = opp_clr
 
-        # 4. Exact surrounding conversion-denture acrylic/PMMA wall thickness.
+        # 4. Conservative surrounding conversion-denture acrylic/PMMA wall thickness lower bound.
         acrylic_wall = (
             half_width
             - cyl.outer_radius_mm
@@ -642,15 +676,15 @@ def _compute_pickup_metrics(
         if acrylic_wall < min_acrylic_wall:
             min_acrylic_wall = acrylic_wall
 
-        # 6. Labial esthetic emergence alignment & Kahan atan2 emergence angle from labial vector.
-        lab_cos = _dot3(u_axis, u_labial)
+        # 6. Labial esthetic emergence alignment & Kahan atan2 emergence angle against orthogonalized u_labial_perp.
+        lab_cos = _dot3(u_axis, u_labial_perp)
         if lab_cos > 1.0:
             lab_cos = 1.0
         elif lab_cos < -1.0:
             lab_cos = -1.0
         if lab_cos > max_labial_cos:
             max_labial_cos = lab_cos
-        cross_axis_lab = _cross3(u_axis, u_labial)
+        cross_axis_lab = _cross3(u_axis, u_labial_perp)
         lab_angle_deg = math.degrees(
             math.atan2(
                 math.hypot(cross_axis_lab[0], cross_axis_lab[1], cross_axis_lab[2]),
@@ -660,7 +694,7 @@ def _compute_pickup_metrics(
         if lab_angle_deg < min_labial_angle_deg:
             min_labial_angle_deg = lab_angle_deg
 
-    # 5. Exact continuous 3D pairwise cylinder-to-cylinder clearance.
+    # 5. Conservative 3D capsule-envelope pairwise cylinder-to-cylinder clearance.
     min_inter_clr: Optional[float] = None
     n_cyl = len(ordered)
     if n_cyl >= 2:
@@ -750,6 +784,7 @@ class ProvisionalPickupQC:
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
     phi_free: bool = True
+    not_for_clinical_use: bool = True
 
     def __post_init__(self) -> None:
         ProvisionalPickupQC.validate(self)
@@ -813,6 +848,8 @@ class ProvisionalPickupQC:
             raise ProvisionalPickupQCError("requires_doctor_confirmation: MUST_BE_TRUE")
         if d["phi_free"] is not True:
             raise ProvisionalPickupQCError("phi_free: MUST_BE_TRUE")
+        if d["not_for_clinical_use"] is not True:
+            raise ProvisionalPickupQCError("not_for_clinical_use: MUST_BE_TRUE")
 
         # Independent full analytical recomputation from persisted specs.
         (
@@ -930,4 +967,5 @@ def evaluate_provisional_pickup_qc(
         review_mode="draft_ai",
         requires_doctor_confirmation=True,
         phi_free=True,
+        not_for_clinical_use=True,
     )

@@ -1,11 +1,13 @@
 """V2-163 (BSP-M7-16): Chairside Slicer logic wrapper for provisional pick-up cylinder QC.
 
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+
 Pure-Python read-only diagnostics wrapper producing a tamper-proof, monkeypatch-proof, PHI/F06-free,
 ``allow_nan=False`` JSON summary from one or more :class:`ivn.provisional_pickup_qc.ProvisionalPickupQC`
 objects. Independently recomputes all kinematic and clearance metrics directly from validated
 ``__dict__`` snapshots using module-load-bound :mod:`ivn.phi_f06_guard` helpers, enforces
 ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``, ``requires_doctor_confirmation=True``,
-``phi_free=True``, and NEVER mutates ``ReviewGraph``.
+``phi_free=True``, ``not_for_clinical_use=True``, and NEVER mutates ``ReviewGraph``.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from dataclasses import fields as _dc_fields
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS as _DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError as _PhiF06GuardError,
     validate_clean_identifier as _guard_validate_clean_identifier,
     validate_clean_nested_payload as _guard_validate_clean_nested_payload,
@@ -25,6 +28,7 @@ from ivn.phi_f06_guard import (
 from ivn.provisional_pickup_qc import (
     ConversionProsthesisEnvelopeSpec as _EnvelopeSpecCls,
     PROVISIONAL_PICKUP_ALLOWED_STATUSES as _ALLOWED_STATUSES,
+    PROVISIONAL_PICKUP_FAILURE_REASONS as _CANONICAL_FAILURE_REASONS_TUPLE,
     PROVISIONAL_PICKUP_FAILURE_REASON_SET as _ALLOWED_FAILURE_REASONS,
     PickupCylinderSpec as _PickupCylinderSpecCls,
     ProvisionalPickupQC as _ProvisionalPickupQCCls,
@@ -48,6 +52,8 @@ _VALIDATE_CLEAN_NESTED = _guard_validate_clean_nested_payload
 _VALIDATE_STRICT_DC = _guard_validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = _guard_validate_closed_failure_reasons
 _PHI_GUARD_ERROR = _PhiF06GuardError
+_DICOM_GEOMETRY_KEYS: FrozenSet[str] = frozenset(_DICOM_GEOMETRY_ALLOWLIST_KEYS)
+_CANONICAL_FAILURE_REASONS: Tuple[str, ...] = tuple(_CANONICAL_FAILURE_REASONS_TUPLE)
 
 _CYLINDER_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_PickupCylinderSpecCls))
 _ENVELOPE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_EnvelopeSpecCls))
@@ -56,6 +62,8 @@ _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ProvisionalPi
 
 _MAX_CASES = 32
 _MAX_CYLINDERS = 64
+# Worst-case full capacity (32 cases x 64 cylinders = 2048 cylinders) occupies ~44.3k JSON nodes.
+_MAX_PAYLOAD_NODES = 60_000
 _MAX_COORD_MM = 1.0e9
 _MAX_LENGTH_MM = 1.0e6
 _MAX_GROOVES = 10_000
@@ -71,9 +79,18 @@ def _canonical_key(text: str) -> str:
 
 def _clean_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(value, field_name=field_name, ascii_only=False, max_len=128)
+        cleaned = _VALIDATE_CLEAN_ID(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
     except _PHI_GUARD_ERROR as exc:
         raise ProvisionalPickupStepError(str(exc)) from None
+    if cleaned in _DICOM_GEOMETRY_KEYS:
+        raise ProvisionalPickupStepError(f"{field_name}: PHI_MARKER_DETECTED")
+    return cleaned
 
 
 def _exact_float(
@@ -152,21 +169,24 @@ def _sub3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple
 def _pt_seg_dist3(
     pt: Tuple[float, float, float],
     seg_start: Tuple[float, float, float],
-    seg_dir: Tuple[float, float, float],
-    seg_len_sq: float,
+    seg_unit: Tuple[float, float, float],
+    seg_len: float,
 ) -> float:
     rel = _sub3(pt, seg_start)
-    if seg_len_sq <= 0.0:
+    if seg_len <= 0.0:
         return math.hypot(rel[0], rel[1], rel[2])
-    t = _dot3(rel, seg_dir) / seg_len_sq
-    if t < 0.0:
-        t = 0.0
-    elif t > 1.0:
-        t = 1.0
+    u_sq = _dot3(seg_unit, seg_unit)
+    if u_sq <= 0.0:
+        return math.hypot(rel[0], rel[1], rel[2])
+    proj = _dot3(rel, seg_unit) / u_sq
+    if proj < 0.0:
+        proj = 0.0
+    elif proj > seg_len:
+        proj = seg_len
     return math.hypot(
-        rel[0] - t * seg_dir[0],
-        rel[1] - t * seg_dir[1],
-        rel[2] - t * seg_dir[2],
+        rel[0] - proj * seg_unit[0],
+        rel[1] - proj * seg_unit[1],
+        rel[2] - proj * seg_unit[2],
     )
 
 
@@ -178,34 +198,39 @@ def _seg_seg_dist3(
     axis_j: Tuple[float, float, float],
     len_j: float,
 ) -> float:
-    d1 = (len_i * axis_i[0], len_i * axis_i[1], len_i * axis_i[2])
-    d2 = (len_j * axis_j[0], len_j * axis_j[1], len_j * axis_j[2])
     r = _sub3(base_i, base_j)
     zero = (0.0, 0.0, 0.0)
-    p1 = (r[0] + d1[0], r[1] + d1[1], r[2] + d1[2])
-    a = _dot3(d1, d1)
-    e = _dot3(d2, d2)
+    p1 = (r[0] + len_i * axis_i[0], r[1] + len_i * axis_i[1], r[2] + len_i * axis_i[2])
+    d2 = (len_j * axis_j[0], len_j * axis_j[1], len_j * axis_j[2])
 
     best = min(
-        _pt_seg_dist3(r, zero, d2, e),
-        _pt_seg_dist3(p1, zero, d2, e),
-        _pt_seg_dist3(zero, r, d1, a),
-        _pt_seg_dist3(d2, r, d1, a),
+        _pt_seg_dist3(r, zero, axis_j, len_j),
+        _pt_seg_dist3(p1, zero, axis_j, len_j),
+        _pt_seg_dist3(zero, r, axis_i, len_i),
+        _pt_seg_dist3(d2, r, axis_i, len_i),
     )
-    cx = _cross3(d1, d2)
+    cx = _cross3(axis_i, axis_j)
     denom = _dot3(cx, cx)
-    if denom > 1e-24 * a * e:
-        b = _dot3(d1, d2)
-        c = _dot3(d1, r)
-        f = _dot3(d2, r)
-        s = (b * f - c * e) / denom
-        t = (a * f - b * c) / denom
-        if 0.0 < s < 1.0 and 0.0 < t < 1.0:
-            interior = math.hypot(
-                r[0] + s * d1[0] - t * d2[0],
-                r[1] + s * d1[1] - t * d2[1],
-                r[2] + s * d1[2] - t * d2[2],
+    if denom > 1e-24:
+        sig = _dot3(cx, _cross3(axis_j, r)) / denom
+        tau = _dot3(cx, _cross3(axis_i, r)) / denom
+        if 0.0 < sig < len_i and 0.0 < tau < len_j:
+            w = (
+                math.fsum((r[0], sig * axis_i[0], -tau * axis_j[0])),
+                math.fsum((r[1], sig * axis_i[1], -tau * axis_j[1])),
+                math.fsum((r[2], sig * axis_i[2], -tau * axis_j[2])),
             )
+            dsig = _dot3(cx, _cross3(axis_j, w)) / denom
+            dtau = _dot3(cx, _cross3(axis_i, w)) / denom
+            sig_ref = sig + dsig
+            tau_ref = tau + dtau
+            if 0.0 <= sig_ref <= len_i and 0.0 <= tau_ref <= len_j:
+                w = (
+                    math.fsum((r[0], sig_ref * axis_i[0], -tau_ref * axis_j[0])),
+                    math.fsum((r[1], sig_ref * axis_i[1], -tau_ref * axis_j[1])),
+                    math.fsum((r[2], sig_ref * axis_i[2], -tau_ref * axis_j[2])),
+                )
+            interior = math.hypot(w[0], w[1], w[2])
             if interior < best:
                 best = interior
     return best
@@ -238,6 +263,8 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
         raise ProvisionalPickupStepError(f"{prefix}.requires_doctor_confirmation: MUST_BE_TRUE")
     if d["phi_free"] is not True:
         raise ProvisionalPickupStepError(f"{prefix}.phi_free: MUST_BE_TRUE")
+    if d["not_for_clinical_use"] is not True:
+        raise ProvisionalPickupStepError(f"{prefix}.not_for_clinical_use: MUST_BE_TRUE")
 
     # Validate envelope strictly from its __dict__ snapshot.
     env_d = _extract_dc_dict(d["envelope"], _ENVELOPE_FIELDS, _EnvelopeSpecCls, f"{prefix}.envelope")
@@ -319,6 +346,11 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
             cd["axis_apical_to_coronal_lps"], f"{prefix}.cylinders[{c_idx}].axis_apical_to_coronal_lps", max_abs=None
         )
         u_axis = _unit_vec3(axis_raw, f"{prefix}.cylinders[{c_idx}].axis_apical_to_coronal_lps")
+        axis_dot_occ = _dot3(u_axis, u_occ)
+        if not math.isfinite(axis_dot_occ) or axis_dot_occ <= 1e-6:
+            raise ProvisionalPickupStepError(
+                f"{prefix}.cylinders[{c_idx}].axis_apical_to_coronal_lps: MUST_POINT_CORONALLY"
+            )
         rad = _exact_float(
             cd["outer_radius_mm"],
             f"{prefix}.cylinders[{c_idx}].outer_radius_mm",
@@ -361,12 +393,12 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
         opp_clr = min(-_dot3(delta_top, u_occ), -_dot3(delta_base, u_occ)) - rad * sin_tilt
         acrylic_wall = half_width - rad - ht * abs(_dot3(u_axis, u_lab_perp))
 
-        lab_cos = _dot3(u_axis, u_lab)
+        lab_cos = _dot3(u_axis, u_lab_perp)
         if lab_cos > 1.0:
             lab_cos = 1.0
         elif lab_cos < -1.0:
             lab_cos = -1.0
-        cx_al = _cross3(u_axis, u_lab)
+        cx_al = _cross3(u_axis, u_lab_perp)
         lab_angle_deg = math.degrees(math.atan2(math.hypot(cx_al[0], cx_al[1], cx_al[2]), lab_cos))
 
         parsed_cyls.append(
@@ -375,7 +407,7 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
                 "canonical_key": skey,
                 "base": base,
                 "u_axis": u_axis,
-                "u_lab": u_lab,
+                "u_lab_perp": u_lab_perp,
                 "outer_radius_mm": rad,
                 "trimmed_height_mm": ht,
                 "retention_groove_count": grooves,
@@ -483,7 +515,7 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
             "site_id": item["site_id"],
             "base_center_lps": [item["base"][0], item["base"][1], item["base"][2]],
             "axis_unit_lps": [item["u_axis"][0], item["u_axis"][1], item["u_axis"][2]],
-            "labial_unit_lps": [item["u_lab"][0], item["u_lab"][1], item["u_lab"][2]],
+            "labial_unit_lps": [item["u_lab_perp"][0], item["u_lab_perp"][1], item["u_lab_perp"][2]],
             "outer_radius_mm": item["outer_radius_mm"],
             "trimmed_height_mm": item["trimmed_height_mm"],
             "retention_groove_count": item["retention_groove_count"],
@@ -542,7 +574,7 @@ def provisional_pickup_diagnostics(
     """
     clean_tag = _clean_id(case_tag, "case_tag")
 
-    if review_graph is not None and not isinstance(review_graph, _ReviewGraphCls):
+    if review_graph is not None and type(review_graph) is not _ReviewGraphCls:
         raise ProvisionalPickupStepError("review_graph: MUST_BE_REVIEW_GRAPH_OR_NONE")
 
     if type(qc_results) is _ProvisionalPickupQCCls:
@@ -558,7 +590,7 @@ def provisional_pickup_diagnostics(
 
     case_rows: List[Dict[str, Any]] = []
     seen_case_keys: Set[str] = set()
-    blocking_reasons: List[str] = []
+    blocking_reason_set: Set[str] = set()
     n_passed = 0
     n_failed = 0
     n_cylinders_total = 0
@@ -584,9 +616,7 @@ def provisional_pickup_diagnostics(
             n_passed += 1
         else:
             n_failed += 1
-        for r in reasons:
-            if r not in blocking_reasons:
-                blocking_reasons.append(r)
+        blocking_reason_set.update(reasons)
 
         if overall_min_h is None or row["min_trimmed_height_mm"] < overall_min_h:
             overall_min_h = row["min_trimmed_height_mm"]
@@ -604,6 +634,7 @@ def provisional_pickup_diagnostics(
         if overall_min_lab_deg is None or row["min_labial_emergence_angle_deg"] < overall_min_lab_deg:
             overall_min_lab_deg = row["min_labial_emergence_angle_deg"]
 
+    blocking_reasons: List[str] = [r for r in _CANONICAL_FAILURE_REASONS if r in blocking_reason_set]
     overall_status = "PASS" if n_failed == 0 else "FAIL"
     payload: Dict[str, Any] = {
         "diagnostics_kind": "provisional_pickup_cylinder_qc",
@@ -616,6 +647,7 @@ def provisional_pickup_diagnostics(
         "requires_doctor_confirmation": True,
         "approval": "not_approved",
         "phi_free": True,
+        "not_for_clinical_use": True,
         "n_cases": len(case_rows),
         "n_passed": n_passed,
         "n_failed": n_failed,
@@ -632,7 +664,13 @@ def provisional_pickup_diagnostics(
     }
 
     try:
-        _VALIDATE_CLEAN_NESTED(payload, max_depth=32, max_nodes=10_000)
+        _VALIDATE_CLEAN_NESTED(
+            payload,
+            max_depth=32,
+            max_nodes=_MAX_PAYLOAD_NODES,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
     except _PHI_GUARD_ERROR as exc:
         raise ProvisionalPickupStepError(str(exc)) from None
 
