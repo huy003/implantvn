@@ -545,6 +545,10 @@ _MAX_TRIPOD_PY_ROWS = 500_000
 _MAX_TRIPOD_ID_LEN = 128
 _TRIPOD_DEGEN_TOL = 1e-12
 _TRIPOD_COLLINEAR_SIN_TOL = 1e-11
+_TRIPOD_COPLANAR_SIN_TOL = 1e-6
+_TRIPOD_COPLANAR_PLANE_H = 1e-6
+_TRIPOD_COPLANAR_MERGE_R = 6e-6
+_TRIPOD_COPLANAR_TIE_BAND = 1e-4
 _TRIPOD_MEASUREMENT_LABEL = "ESTIMATED"
 _TRIPOD_REVIEW_STATUS = "draft_ai"
 _TRIPOD_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
@@ -1364,6 +1368,445 @@ class GuideTripodStabilityReport:
 _TRIPOD_REPORT_FIELDS = frozenset(f.name for f in _dc_fields(GuideTripodStabilityReport))
 
 
+def _tripod_tri2d_has_interior_overlap(
+    t1: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    t2: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    tol: float,
+) -> bool:
+    """Exact 2D SAT check: True iff two CCW triangles have strictly positive 2D overlap area."""
+    for a, b in ((t1, t2), (t2, t1)):
+        for k in range(3):
+            ax, ay = a[k]
+            bx, by = a[(k + 1) % 3]
+            ex = bx - ax
+            ey = by - ay
+            elen = math.hypot(ex, ey)
+            if elen <= 1e-15:
+                return False
+            ctol = tol * elen
+            if (
+                ex * (b[0][1] - ay) - ey * (b[0][0] - ax) <= ctol
+                and ex * (b[1][1] - ay) - ey * (b[1][0] - ax) <= ctol
+                and ex * (b[2][1] - ay) - ey * (b[2][0] - ax) <= ctol
+            ):
+                return False
+    return True
+
+
+def _tripod_tri2d_contains_all(
+    outer: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    inner: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    tol: float,
+) -> bool:
+    """True iff CCW triangle outer encloses all 3 vertices of inner within perpendicular tol."""
+    for k in range(3):
+        ax, ay = outer[k]
+        bx, by = outer[(k + 1) % 3]
+        ex = bx - ax
+        ey = by - ay
+        elen = math.hypot(ex, ey)
+        if elen <= 1e-15:
+            return False
+        ctol = tol * elen
+        if (
+            ex * (inner[0][1] - ay) - ey * (inner[0][0] - ax) < -ctol
+            or ex * (inner[1][1] - ay) - ey * (inner[1][0] - ax) < -ctol
+            or ex * (inner[2][1] - ay) - ey * (inner[2][0] - ax) < -ctol
+        ):
+            return False
+    return True
+
+
+def _tripod_dedup_contact_faces(
+    Vc: np.ndarray,
+    active_faces: np.ndarray,
+    face_cr: np.ndarray,
+    twice_area: np.ndarray,
+    face_area: np.ndarray,
+) -> Tuple[np.ndarray, float]:
+    """Deduplicate repeated/flipped/re-indexed & overlapping coplanar contact triangles.
+
+    Computes the exact non-overlapping geometric 3D contact area (mm^2) across all active
+    contact faces in O(M log M) time with full SE(3) invariance:
+    1. Exact unordered vertex-triple deduplication (eliminates repeated/permuted/flipped index faces).
+    2. Sign-invariant 4D coplanar plane clustering via quantized collapse + cKDTree merge (zero
+       bin-boundary or sign-flip seams, fast on 500k+ face curved IOS meshes).
+    3. Exact 2D coplanar overlap subtraction inside multi-face plane groups (eliminates fresh-vertex
+       duplicate patches, opposite-diagonal overlays, subdivided overlays, and partial overlaps).
+    """
+    # 1. Exact unordered vertex-triple deduplication preserving first-seen order.
+    m0 = int(len(active_faces))
+    if m0 > 1:
+        sorted_tri = np.ascontiguousarray(np.sort(active_faces, axis=1), dtype=np.int64)
+        tri_view = sorted_tri.view(np.dtype((np.void, sorted_tri.dtype.itemsize * 3))).ravel()
+        order0 = np.argsort(tri_view, kind="mergesort")
+        s_view0 = tri_view[order0]
+        keep_diff0 = np.empty(m0, dtype=bool)
+        keep_diff0[0] = True
+        keep_diff0[1:] = s_view0[1:] != s_view0[:-1]
+        first_idx = np.sort(order0[keep_diff0])
+        if len(first_idx) < m0:
+            active_faces = active_faces[first_idx]
+            face_cr = face_cr[first_idx]
+            twice_area = twice_area[first_idx]
+            face_area = face_area[first_idx]
+
+    m = int(len(active_faces))
+    if m == 1:
+        return active_faces, _tripod_safe_fsum(face_area, "active_contact_area_mm2")
+
+    v_used = np.unique(active_faces)
+    with np.errstate(over="ignore", invalid="ignore"):
+        rad3 = np.linalg.norm(Vc[v_used], axis=1)
+        fn = face_cr / twice_area[:, None]
+    if not (np.all(np.isfinite(rad3)) and np.all(np.isfinite(fn))):
+        raise HuggingError("Pháp tuyến hoặc bán kính mặt tiếp xúc không hữu hạn")
+    scale = float(rad3.max())
+    if not math.isfinite(scale) or scale <= _TRIPOD_DEGEN_TOL:
+        raise HuggingError("Tọa độ mặt tiếp xúc suy biến")
+
+    # 2. Sign-canonicalized 4D plane coordinates q = [n, p/scale] / ||[n, p/scale]|| on S^3.
+    with np.errstate(over="ignore", invalid="ignore"):
+        p_norm = np.einsum("ij,ij->i", Vc[active_faces[:, 0]], fn) / scale
+        q = np.column_stack([fn, p_norm])
+        q_len = np.linalg.norm(q, axis=1, keepdims=True)
+        q = q / q_len
+    if not np.all(np.isfinite(q)):
+        raise HuggingError("Biểu diễn mặt phẳng tiếp xúc không hữu hạn")
+
+    abs_q = np.abs(q)
+    lead = np.argmax(abs_q, axis=1)
+    sgn = np.where(q[np.arange(m), lead] < 0.0, -1.0, 1.0)
+    q = q * sgn[:, None]
+
+    # Collapse identical quantized plane cells in O(M log M) so flat multi-thousand-face patches
+    # collapse to 1..few unique cells before cKDTree neighbor merging.
+    keys = np.ascontiguousarray(np.rint(q / _TRIPOD_COPLANAR_PLANE_H), dtype=np.int64)
+    key_view = keys.view(np.dtype((np.void, keys.dtype.itemsize * 4))).ravel()
+    order = np.argsort(key_view, kind="mergesort")
+    s_view = key_view[order]
+    diff = np.empty(m, dtype=bool)
+    diff[0] = True
+    diff[1:] = s_view[1:] != s_view[:-1]
+    starts = np.flatnonzero(diff)
+    ends = np.append(starts[1:], m)
+    n_cells = int(len(starts))
+    cell_reps = q[order[starts]]
+
+    # Merge neighboring cells within 4D radius _TRIPOD_COPLANAR_MERGE_R (including antipodal ties).
+    parent = list(range(n_cells))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    if n_cells > 1:
+        part = np.partition(np.abs(cell_reps), 2, axis=1)
+        near_tie = (part[:, 3] - part[:, 2]) < _TRIPOD_COPLANAR_TIE_BAND
+        tie_ids = np.flatnonzero(near_tie)
+        if tie_ids.size:
+            pts4 = np.vstack([cell_reps, -cell_reps[tie_ids]])
+        else:
+            pts4 = cell_reps
+        pairs = cKDTree(pts4).query_pairs(r=_TRIPOD_COPLANAR_MERGE_R)
+        for ia, ib in pairs:
+            ca = ia if ia < n_cells else int(tie_ids[ia - n_cells])
+            cb = ib if ib < n_cells else int(tie_ids[ib - n_cells])
+            if ca != cb:
+                _union(ca, cb)
+
+    # Group cells into connected plane components; fast-path singleton faces directly.
+    comp_cells: Dict[int, List[int]] = {}
+    for cid in range(n_cells):
+        root = _find(cid)
+        comp_cells.setdefault(root, []).append(cid)
+
+    kept_face_indices: List[int] = []
+    kept_areas: List[float] = []
+    multi_groups: List[List[int]] = []
+    for cids in comp_cells.values():
+        if len(cids) == 1:
+            cid = cids[0]
+            st, en = int(starts[cid]), int(ends[cid])
+            if en - st == 1:
+                fi = int(order[st])
+                kept_face_indices.append(fi)
+                kept_areas.append(float(face_area[fi]))
+                continue
+        grp: List[int] = []
+        for cid in cids:
+            grp.extend(order[int(starts[cid]) : int(ends[cid])].tolist())
+        grp.sort()
+        multi_groups.append(grp)
+
+    if multi_groups:
+        from ivn.insertion import _covered_area_in_convex_tri, _poly2d_area
+
+        plane_dist_tol = max(1e-7 * scale, 1e-9)
+        sin_tol2 = _TRIPOD_COPLANAR_SIN_TOL * _TRIPOD_COPLANAR_SIN_TOL
+        tol_2d = 1e-11 * max(scale, 1.0)
+
+        for grp in multi_groups:
+            k_g = len(grp)
+            g_arr = np.asarray(grp, dtype=np.int64)
+            v3_g = Vc[active_faces[g_arr]]
+            fn_g = fn[g_arr]
+            n_ref = fn_g[0]
+            with np.errstate(over="ignore", invalid="ignore"):
+                cr_ref = np.cross(fn_g, n_ref[None, :])
+                max_spread = float(np.linalg.norm(cr_ref, axis=1).max())
+            if not math.isfinite(max_spread):
+                raise HuggingError("Độ lệch pháp tuyến trong nhóm mặt phẳng không hữu hạn")
+
+            if max_spread > 1e-4:
+                # Curved chain of near-tangent facets: compare each face strictly in its OWN local plane
+                # against earlier mutually coplanar faces whose 3D AABBs overlap (never drops turned facets).
+                bb_min = v3_g.min(axis=1)
+                bb_max = v3_g.max(axis=1)
+                kept_local: List[int] = []
+                for loc_i in range(k_g):
+                    fi = grp[loc_i]
+                    area_i = float(face_area[fi])
+                    ni = fn_g[loc_i]
+                    v3i = v3_g[loc_i]
+                    pi0 = v3i[0]
+                    b0i = bb_min[loc_i]
+                    b1i = bb_max[loc_i]
+                    copl_j: List[int] = []
+                    for j_loc in kept_local:
+                        if np.any(bb_max[j_loc] < b0i - plane_dist_tol) or np.any(bb_min[j_loc] > b1i + plane_dist_tol):
+                            continue
+                        nj = fn_g[j_loc]
+                        cx_n = float(ni[1] * nj[2] - ni[2] * nj[1])
+                        cy_n = float(ni[2] * nj[0] - ni[0] * nj[2])
+                        cz_n = float(ni[0] * nj[1] - ni[1] * nj[0])
+                        if cx_n * cx_n + cy_n * cy_n + cz_n * cz_n > sin_tol2:
+                            continue
+                        v3j = v3_g[j_loc]
+                        if float(np.max(np.abs((v3j - pi0) @ ni))) > plane_dist_tol:
+                            continue
+                        if float(np.max(np.abs((v3i - v3j[0]) @ nj))) > plane_dist_tol:
+                            continue
+                        copl_j.append(j_loc)
+                    if not copl_j:
+                        kept_local.append(loc_i)
+                        kept_face_indices.append(fi)
+                        kept_areas.append(area_i)
+                        continue
+                    ui, vi = _tripod_ortho_basis(ni)
+                    t_raw = (
+                        (float(v3i[0] @ ui), float(v3i[0] @ vi)),
+                        (float(v3i[1] @ ui), float(v3i[1] @ vi)),
+                        (float(v3i[2] @ ui), float(v3i[2] @ vi)),
+                    )
+                    a2_raw = _poly2d_area(t_raw)
+                    tri_i = (t_raw[0], t_raw[2], t_raw[1]) if a2_raw < 0.0 else t_raw
+                    area2_i = abs(a2_raw)
+                    if area2_i <= 0.0:
+                        kept_local.append(loc_i)
+                        kept_face_indices.append(fi)
+                        kept_areas.append(area_i)
+                        continue
+                    fully_dup = False
+                    overlap_polys: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+                    for j_loc in copl_j:
+                        v3j = v3_g[j_loc]
+                        tj_raw = (
+                            (float(v3j[0] @ ui), float(v3j[0] @ vi)),
+                            (float(v3j[1] @ ui), float(v3j[1] @ vi)),
+                            (float(v3j[2] @ ui), float(v3j[2] @ vi)),
+                        )
+                        tri_j = (tj_raw[0], tj_raw[2], tj_raw[1]) if _poly2d_area(tj_raw) < 0.0 else tj_raw
+                        if not _tripod_tri2d_has_interior_overlap(tri_i, tri_j, tol_2d):
+                            continue
+                        if _tripod_tri2d_contains_all(tri_j, tri_i, tol_2d):
+                            fully_dup = True
+                            break
+                        overlap_polys.append(tri_j)
+                    if fully_dup:
+                        continue
+                    if not overlap_polys:
+                        inc_area = area_i
+                    else:
+                        cov2 = _covered_area_in_convex_tri(tri_i, overlap_polys, tol_2d)
+                        rem_frac = 1.0 - cov2 / area2_i
+                        if rem_frac <= 1e-11:
+                            continue
+                        inc_area = min(area_i, max(0.0, rem_frac * area_i))
+                        if inc_area <= _TRIPOD_DEGEN_TOL:
+                            continue
+                    kept_local.append(loc_i)
+                    kept_face_indices.append(fi)
+                    kept_areas.append(inc_area)
+                continue
+
+            u_p, v_p = _tripod_ortho_basis(n_ref)
+            with np.errstate(over="ignore", invalid="ignore"):
+                tu_g = v3_g @ u_p
+                tv_g = v3_g @ v_p
+            if not (np.all(np.isfinite(tu_g)) and np.all(np.isfinite(tv_g))):
+                raise HuggingError("Hình chiếu 2D của nhóm mặt phẳng tiếp xúc không hữu hạn")
+            bu0_g = tu_g.min(axis=1)
+            bu1_g = tu_g.max(axis=1)
+            bv0_g = tv_g.min(axis=1)
+            bv1_g = tv_g.max(axis=1)
+
+            gx0, gx1 = float(bu0_g.min()), float(bu1_g.max())
+            gy0, gy1 = float(bv0_g.min()), float(bv1_g.max())
+            span_x = max(gx1 - gx0, 1e-9)
+            span_y = max(gy1 - gy0, 1e-9)
+            pad = 1e-9 * max(span_x, span_y, 1.0)
+            gx0 -= pad
+            gx1 += pad
+            gy0 -= pad
+            gy1 += pad
+            span_x = gx1 - gx0
+            span_y = gy1 - gy0
+            target_cells = max(4, min(4096, k_g))
+            aspect = span_x / span_y if span_y > 0.0 else 1.0
+            nx = max(1, min(64, int(round(math.sqrt(target_cells * max(0.05, min(20.0, aspect)))))))
+            ny = max(1, min(64, int(round(target_cells / nx))))
+            inv_cx = nx / span_x
+            inv_cy = ny / span_y
+            grid_cells: List[List[int]] = [[] for _ in range(nx * ny)]
+            grid_large: List[int] = []
+
+            kept_tris2: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+            kept_boxes: List[Tuple[float, float, float, float]] = []
+            kept_fn: List[np.ndarray] = []
+            kept_v3: List[np.ndarray] = []
+
+            for loc_i in range(k_g):
+                fi = grp[loc_i]
+                area_i = float(face_area[fi])
+                t_raw = (
+                    (float(tu_g[loc_i, 0]), float(tv_g[loc_i, 0])),
+                    (float(tu_g[loc_i, 1]), float(tv_g[loc_i, 1])),
+                    (float(tu_g[loc_i, 2]), float(tv_g[loc_i, 2])),
+                )
+                a2_raw = _poly2d_area(t_raw)
+                if a2_raw < 0.0:
+                    tri_i = (t_raw[0], t_raw[2], t_raw[1])
+                    area2_i = -a2_raw
+                else:
+                    tri_i = t_raw
+                    area2_i = a2_raw
+                if area2_i <= 0.0:
+                    continue
+
+                bx0 = float(bu0_g[loc_i])
+                bx1 = float(bu1_g[loc_i])
+                by0 = float(bv0_g[loc_i])
+                by1 = float(bv1_g[loc_i])
+
+                ix0 = max(0, min(nx - 1, int(math.floor((bx0 - tol_2d - gx0) * inv_cx))))
+                ix1 = max(0, min(nx - 1, int(math.floor((bx1 + tol_2d - gx0) * inv_cx))))
+                iy0 = max(0, min(ny - 1, int(math.floor((by0 - tol_2d - gy0) * inv_cy))))
+                iy1 = max(0, min(ny - 1, int(math.floor((by1 + tol_2d - gy0) * inv_cy))))
+
+                if ix0 == ix1 and iy0 == iy1:
+                    cell = grid_cells[iy0 * nx + ix0]
+                    cands = cell if not grid_large else (grid_large if not cell else cell + grid_large)
+                else:
+                    seen_c: set = set()
+                    cands = []
+                    for cy in range(iy0, iy1 + 1):
+                        row_off = cy * nx
+                        for cx in range(ix0, ix1 + 1):
+                            for j_idx in grid_cells[row_off + cx]:
+                                if j_idx not in seen_c:
+                                    seen_c.add(j_idx)
+                                    cands.append(j_idx)
+                    for j_idx in grid_large:
+                        if j_idx not in seen_c:
+                            seen_c.add(j_idx)
+                            cands.append(j_idx)
+
+                ni = fn_g[loc_i]
+                v3i = v3_g[loc_i]
+                pi0 = v3i[0]
+                fully_dup = False
+                overlap_polys: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+
+                for j_idx in cands:
+                    jbx0, jbx1, jby0, jby1 = kept_boxes[j_idx]
+                    if jbx1 < bx0 - tol_2d or jbx0 > bx1 + tol_2d or jby1 < by0 - tol_2d or jby0 > by1 + tol_2d:
+                        continue
+                    nj = kept_fn[j_idx]
+                    cx_n = float(ni[1] * nj[2] - ni[2] * nj[1])
+                    cy_n = float(ni[2] * nj[0] - ni[0] * nj[2])
+                    cz_n = float(ni[0] * nj[1] - ni[1] * nj[0])
+                    if cx_n * cx_n + cy_n * cy_n + cz_n * cz_n > sin_tol2:
+                        continue
+                    v3j = kept_v3[j_idx]
+                    # Verify mutual 3D coplanarity within plane_dist_tol
+                    if float(np.max(np.abs((v3j - pi0) @ ni))) > plane_dist_tol:
+                        continue
+                    if float(np.max(np.abs((v3i - v3j[0]) @ nj))) > plane_dist_tol:
+                        continue
+                    tri_j = kept_tris2[j_idx]
+                    if not _tripod_tri2d_has_interior_overlap(tri_i, tri_j, tol_2d):
+                        continue
+                    if (
+                        jbx0 <= bx0 + tol_2d
+                        and jbx1 >= bx1 - tol_2d
+                        and jby0 <= by0 + tol_2d
+                        and jby1 >= by1 - tol_2d
+                        and _tripod_tri2d_contains_all(tri_j, tri_i, tol_2d)
+                    ):
+                        fully_dup = True
+                        break
+                    overlap_polys.append(tri_j)
+
+                if fully_dup:
+                    continue
+
+                if not overlap_polys:
+                    inc_area = area_i
+                else:
+                    cov2 = _covered_area_in_convex_tri(tri_i, overlap_polys, tol_2d)
+                    rem_frac = 1.0 - cov2 / area2_i
+                    if rem_frac <= 1e-11:
+                        continue
+                    inc_area = min(area_i, max(0.0, rem_frac * area_i))
+                    if inc_area <= _TRIPOD_DEGEN_TOL:
+                        continue
+
+                # Keep this non-redundant face & insert into the group's dynamic 2D grid
+                slot = len(kept_tris2)
+                kept_tris2.append(tri_i)
+                kept_boxes.append((bx0, bx1, by0, by1))
+                kept_fn.append(ni)
+                kept_v3.append(v3i)
+                n_span = (ix1 - ix0 + 1) * (iy1 - iy0 + 1)
+                if n_span > 64:
+                    grid_large.append(slot)
+                else:
+                    for cy in range(iy0, iy1 + 1):
+                        row_off = cy * nx
+                        for cx in range(ix0, ix1 + 1):
+                            grid_cells[row_off + cx].append(slot)
+                kept_face_indices.append(fi)
+                kept_areas.append(inc_area)
+
+    if not kept_face_indices:
+        raise HuggingError("Không có mặt tiếp xúc không trùng lặp hợp lệ (diện tích tiếp xúc = 0)")
+    kept_face_indices_arr = np.sort(np.asarray(kept_face_indices, dtype=np.int64))
+    effective_faces = active_faces[kept_face_indices_arr]
+    total_area = _tripod_safe_fsum(np.asarray(kept_areas, dtype=np.float64), "active_contact_area_mm2")
+    return effective_faces, total_area
+
+
 def evaluate_guide_seating_tripod_stability(
     contact_vertices_lps: Any,
     contact_faces: Any,
@@ -1427,8 +1870,9 @@ def evaluate_guide_seating_tripod_stability(
     if not np.any(non_degen):
         raise HuggingError("Không có mặt tiếp xúc không suy biến (diện tích tiếp xúc = 0)")
 
-    active_faces = F[non_degen]
-    active_contact_area = _tripod_safe_fsum(face_area[non_degen], "active_contact_area_mm2")
+    active_faces, active_contact_area = _tripod_dedup_contact_faces(
+        Vc, F[non_degen], cr[non_degen], twice_area[non_degen], face_area[non_degen]
+    )
     if not math.isfinite(active_contact_area) or active_contact_area <= _TRIPOD_DEGEN_TOL:
         raise HuggingError("Tổng diện tích mặt tiếp xúc hoạt động không hữu hạn hoặc <= 0")
 
