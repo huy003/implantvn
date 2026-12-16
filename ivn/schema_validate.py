@@ -293,39 +293,52 @@ _PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
     ("study", "id"),
 })
 
-# Nhãn thẻ DICOM dạng mã hex (nhóm 0010 Patient, 0038 Visit/Admission, và các thẻ định danh PS3.15).
+# Nhãn thẻ DICOM dạng mã hex (nhóm 0010 Patient, 0038 Visit/Admission, và đầy đủ thẻ định danh PS3.15 ở cả dạng ngoặc đơn lẫn 8-hex).
+_DICOM_0008_ELEMS = (
+    r"(?:0014|0018|0020|0021|0022|0023|002a|0030|0031|0032|0033"
+    r"|0050|0080|0081|0082|0090|0092|0094|0096"
+    r"|1010|1030|103e|1040|1048|1050|1060|1070)"
+)
+_DICOM_0018_ELEMS = r"(?:1000|1004|1007|1008|4000)"
+_DICOM_0020_ELEMS = r"(?:000d|000e|0010|0052|0200|4000)"
+_DICOM_0032_ELEMS = r"(?:1032|1033)"
+_DICOM_0040_ELEMS = r"(?:0006|0007|0009|0253|0254|0275|1001|2016|2017|a124|a730)"
 _DICOM_HEX_TAG_RE = re.compile(
-    r"(?:"
-    r"\(\s*(?:0010|0038)\s*[,;:\-_/\s]\s*[0-9a-fA-F]{4}\s*\)"
-    r"|\(\s*0008\s*[,;:\-_/\s]\s*(?:0020|0021|0022|0023|0030|0031|0032|0033|0050|0080|0081|0090|0092|0094|1010|1040|1048|1050|1060|1070)\s*\)"
-    r"|\(\s*0018\s*[,;:\-_/\s]\s*1000\s*\)"
-    r"|\(\s*0020\s*[,;:\-_/\s]\s*0010\s*\)"
-    r"|\(\s*0032\s*[,;:\-_/\s]\s*1032\s*\)"
-    r"|\(\s*0040\s*[,;:\-_/\s]\s*(?:0009|0253|1001|2016|2017)\s*\)"
-    r"|(?<![0-9a-fA-F.])(?:0010|0038)[\s_,:\-./]?[0-9a-fA-F]{4}(?![0-9a-fA-F])"
-    r"|(?<![0-9a-fA-F.])0008[\s_,:\-./]?(?:0050|0080|0081|0090|0092|0094|1010|1040|1048|1050|1060|1070)(?![0-9a-fA-F])"
-    r"|(?<![0-9a-fA-F.])0040[\s_,:\-./]?1001(?![0-9a-fA-F])"
-    r")",
+    rf"(?:"
+    rf"\(\s*(?:0010|0038)\s*[,;:\-_/\s]\s*[0-9a-fA-F]{{4}}\s*\)"
+    rf"|\(\s*0008\s*[,;:\-_/\s]\s*{_DICOM_0008_ELEMS}\s*\)"
+    rf"|\(\s*0018\s*[,;:\-_/\s]\s*{_DICOM_0018_ELEMS}\s*\)"
+    rf"|\(\s*0020\s*[,;:\-_/\s]\s*{_DICOM_0020_ELEMS}\s*\)"
+    rf"|\(\s*0032\s*[,;:\-_/\s]\s*{_DICOM_0032_ELEMS}\s*\)"
+    rf"|\(\s*0040\s*[,;:\-_/\s]\s*{_DICOM_0040_ELEMS}\s*\)"
+    rf"|(?<![0-9a-fA-F.])(?:0010|0038)[\s_,:\-./]?[0-9a-fA-F]{{4}}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F.])0008[\s_,:\-./]?{_DICOM_0008_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F.])0018[\s_,:\-./]?{_DICOM_0018_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F.])0020[\s_,:\-./]?{_DICOM_0020_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F.])0032[\s_,:\-./]?{_DICOM_0032_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F.])0040[\s_,:\-./]?{_DICOM_0040_ELEMS}(?![0-9a-fA-F])"
+    rf")",
     re.IGNORECASE,
 )
 
+_PHI_VAL_SEP = r"[\s_.\-/:;\\|]*"
 _PHI_VALUE_MARKER_RE = re.compile(
-    r"(?:^|[\W_])(?:"
-    r"patient[\s_.-]*(?:name|id|birth[\s_.-]*(?:date|time|name)|mother[\s_.-]*birth[\s_.-]*name|dob|sex|age|phone|telephone(?:[\s_.-]*numbers)?|address|email|mrn|comments?)"
-    r"|other[\s_.-]*patient[\s_.-]*(?:names?|ids?(?:[\s_.-]*sequence)?)"
-    r"|issuer[\s_.-]*of[\s_.-]*(?:patient|admission)[\s_.-]*id"
-    r"|admission[\s_.-]*id|service[\s_.-]*episode[\s_.-]*id|visit[\s_.-]*id"
-    r"|accession[\s_.-]*num(?:ber)?|requested[\s_.-]*procedure[\s_.-]*id"
-    r"|scheduled[\s_.-]*procedure[\s_.-]*step[\s_.-]*id|performed[\s_.-]*procedure[\s_.-]*step[\s_.-]*id"
-    r"|medical[\s_.-]*record(?:[\s_.-]*(?:number|locator))?|national[\s_.-]*id"
-    r"|birth[\s_.-]*(?:date|time)|date[\s_.-]*of[\s_.-]*birth"
-    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name"
-    r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ten[\s_.-]*benh[\s_.-]*nhan|benh[\s_.-]*nhan[\s_.-]*[:=]"
-    r"|ngay[\s_.-]*sinh|nam[\s_.-]*sinh[\s_.-]*[:=]|(?:so[\s_.-]*)?dien[\s_.-]*thoai|dia[\s_.-]*chi[\s_.-]*[:=]"
-    r"|can[\s_.-]*cuoc|chung[\s_.-]*minh"
-    r"|(?:address|phone|telephone|tel|email|passport|dob|mrn|sdt|cccd|cmnd|ssn|bhyt)(?=\s*['\"]?\s*[:=])"
-    r"|(?:dob|mrn|sdt|cccd|cmnd|ssn|bhyt|passport)(?=\s+[0-9A-Za-z])"
-    r")",
+    rf"(?:^|[\W_])(?:"
+    rf"patient{_PHI_VAL_SEP}(?:name|id|birth{_PHI_VAL_SEP}(?:date|time|name)|mother{_PHI_VAL_SEP}birth{_PHI_VAL_SEP}name|dob|sex|age|phone|telephone(?:{_PHI_VAL_SEP}numbers)?|address|email|mrn|comments?)"
+    rf"|other{_PHI_VAL_SEP}patient{_PHI_VAL_SEP}(?:names?|ids?(?:{_PHI_VAL_SEP}sequence)?)"
+    rf"|issuer{_PHI_VAL_SEP}of{_PHI_VAL_SEP}(?:patient|admission){_PHI_VAL_SEP}id"
+    rf"|admission{_PHI_VAL_SEP}id|service{_PHI_VAL_SEP}episode{_PHI_VAL_SEP}id|visit{_PHI_VAL_SEP}id"
+    rf"|accession{_PHI_VAL_SEP}num(?:ber)?|requested{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}id"
+    rf"|scheduled{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}step{_PHI_VAL_SEP}id|performed{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}step{_PHI_VAL_SEP}id"
+    rf"|medical{_PHI_VAL_SEP}record(?:{_PHI_VAL_SEP}(?:number|locator))?|national{_PHI_VAL_SEP}id"
+    rf"|birth{_PHI_VAL_SEP}(?:date|time)|date{_PHI_VAL_SEP}of{_PHI_VAL_SEP}birth"
+    rf"|full{_PHI_VAL_SEP}name|first{_PHI_VAL_SEP}name|last{_PHI_VAL_SEP}name|given{_PHI_VAL_SEP}name|family{_PHI_VAL_SEP}name|sur{_PHI_VAL_SEP}name"
+    rf"|ho{_PHI_VAL_SEP}(?:va{_PHI_VAL_SEP})?ten|ten{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}nhan|benh{_PHI_VAL_SEP}nhan[\s_.\-]*[:=]"
+    rf"|ngay{_PHI_VAL_SEP}sinh|nam{_PHI_VAL_SEP}sinh[\s_.\-]*[:=]|(?:so{_PHI_VAL_SEP})?dien{_PHI_VAL_SEP}thoai|dia{_PHI_VAL_SEP}chi[\s_.\-]*[:=]"
+    rf"|can{_PHI_VAL_SEP}cuoc|chung{_PHI_VAL_SEP}minh"
+    rf"|(?:address|phone|telephone|tel|email|passport|dob|mrn|sdt|cccd|cmnd|ssn|bhyt)(?:[\s_.\-/:]+[A-Za-z0-9_]+){{0,2}}(?=\s*['\"]?\s*[:=])"
+    rf"|(?:dob|mrn|sdt|cccd|cmnd|ssn|bhyt|passport)(?=[\s_.\-/:]+[0-9A-Za-z])"
+    rf")",
     re.IGNORECASE,
 )
 # Số điện thoại quốc tế E.164 ngắn từ 7–15 chữ số sau '+' (vd '+65123456'), tránh khớp mũ khoa học 1e+07 hoặc +07:00.
@@ -333,7 +346,7 @@ _E164_SHORT_PHONE_RE = re.compile(r"(?<![A-Za-z\d.])\+[1-9]\d{6,14}(?!\d)(?!\.\d
 _SCHEMA_DICOM_TAG_VALUE_RE = re.compile(
     r"(?<![^\W\d_])(?:"
     + "|".join(
-        r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
+        r"[\s_.\-/:]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
         for tag in sorted(DICOM_FORBIDDEN_IDENTIFIER_TAGS)
     )
     + r")(?![^\W\d_])",
@@ -354,12 +367,16 @@ _HEX_HASH_VALUE_RE = re.compile(
     r"|(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F]))",
     re.IGNORECASE,
 )
-_STRICT_DICOM_UID_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+\Z")
+_DOTTED_DIGITS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+\Z")
+# Chỉ miễn trừ DICOM UID thật theo chuẩn OID (1.2.*, 1.3.*, 2.16.*, 2.25.*), không có số 0 đứng đầu thành phần.
+_STRICT_DICOM_UID_RE = re.compile(
+    r"^(?:(?:1\.2|1\.3|2\.16)(?:\.(?:0|[1-9][0-9]*)){2,}|2\.25\.[1-9][0-9]{4,})\Z"
+)
 _SORTED_BY_GEOM_TAG_RE = re.compile(
     r"\b(?:ImagePositionPatient|ImageOrientationPatient|image_position_patient(?:_mm)?|image_orientation_patient)\b"
 )
 
-# Khóa định lượng mật độ xương / HU / D1-D4 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn).
+# Khóa định lượng mật độ xương / HU / GV / D1-D5 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn).
 _FORBIDDEN_HU_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "hu",
     "hounsfield",
@@ -369,39 +386,115 @@ _FORBIDDEN_HU_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "minhu",
     "maxhu",
     "medianhu",
+    "huraw",
+    "rawhu",
     "bonehu",
     "bonedensityhu",
     "densityhu",
     "cbcthu",
+    "gv",
     "gvhu",
+    "meangv",
+    "mingv",
+    "maxgv",
+    "mediangv",
+    "gvraw",
+    "rawgv",
+    "bonegv",
+    "cbctgv",
+    "gray",
+    "grey",
+    "grayvalue",
+    "grayvalues",
+    "greyvalue",
+    "greyvalues",
+    "meangray",
+    "meangrey",
     "grayvaluehu",
+    "doxam",
+    "giatridoxam",
+    "matdo",
+    "matdoxuong",
+    "matdodinhluong",
+    "density",
+    "bonedensity",
+    "cbctdensity",
+    "voxeldensity",
+    "corticaldensity",
+    "trabeculardensity",
     "quantitativehu",
     "quantitativedensity",
+    "bmd",
+    "bonemineraldensity",
+    "qb",
     "mischclass",
+    "mischtype",
+    "mischgrade",
     "mischdensity",
     "lekholmzarb",
     "lekholmzarbclass",
+    "lekholmzarbtype",
+    "lekholmzarbgrade",
+    "boneclass",
+    "bonetype",
+    "bonegrade",
+    "densityclass",
+    "densitytype",
+    "densitygrade",
+    "qualityclass",
+    "qualitytype",
+    "qualitygrade",
     "bonedensityclass",
     "bonedensitygrade",
+    "xuongloai",
+    "loaixuong",
 })
 _FORBIDDEN_D_CLASS_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "d1",
     "d2",
     "d3",
     "d4",
+    "d5",
     "d1d4",
+    "d1d5",
     "boneclassd1d4",
+    "boneclassd1d5",
 })
 _FORBIDDEN_HU_TOKENS: frozenset[str] = frozenset({
     "hu",
     "hounsfield",
     "hounsfieldunit",
     "hounsfieldunits",
+    "gv",
+    "gray",
+    "grey",
+    "grayvalue",
+    "grayvalues",
+    "greyvalue",
+    "greyvalues",
+    "density",
+    "bmd",
     "misch",
     "lekholm",
+    "zarb",
     "lekholmzarb",
 })
-_FORBIDDEN_D_CLASS_TOKENS: frozenset[str] = frozenset({"d1", "d2", "d3", "d4", "d1d4"})
+_FORBIDDEN_BONE_KEY_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
+    ("do", "xam"),
+    ("mat", "do"),
+    ("bone", "class"),
+    ("bone", "type"),
+    ("bone", "grade"),
+    ("density", "class"),
+    ("density", "type"),
+    ("density", "grade"),
+    ("quality", "class"),
+    ("quality", "type"),
+    ("quality", "grade"),
+    ("xuong", "loai"),
+    ("loai", "xuong"),
+})
+_FORBIDDEN_D_CLASS_TOKENS: frozenset[str] = frozenset({"d1", "d2", "d3", "d4", "d5", "d1d4", "d1d5"})
 _IDENTIFIER_SPLIT_RE = re.compile(
     r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
@@ -412,11 +505,18 @@ _NOT_ALNUM_BEFORE = r"(?<![^\W_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W_])"
 _F06_SEP = r"[\s_.\-/:=|*]"
+_HU_GV_AFFIX = (
+    r"(?:mean|min|max|med(?:ian)?|avg|average|std|bone|cbct|voxel|raw|val(?:ue)?|"
+    r"density|quant(?:itative)?|cortical|trabecular)"
+)
 
 # Quy tắc F06 gắn với chữ cái tiếng Việt NFC (tránh bắt nhầm 'hư', 'hủ', 'hướng', 'dự'):
-# bắt 'HU', '850HU', '850 H=U', '850 H:U', 'H_U', 'HUraw', 'meanHU', 'meanHu', 'huRaw', 'GVraw', 'meanGV'.
+# bắt 'HU', '850HU', '850 H=U', '850 H:U', 'H_U', 'HUraw', 'meanHU', 'meanhu=850', 'huRaw', 'GVraw', 'meanGV'.
 _FORBIDDEN_NORM_HU_GV_RE = re.compile(
     rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}*u\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
+    r"|[A-Za-z0-9_]*(?:hu|gv)\s*(?:[:=~]|>=|<=|>|<)\s*[+-]?\d"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![a-z]))"
     r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z0-9]))"
     r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?![a-z]))"
@@ -425,6 +525,9 @@ _FORBIDDEN_NORM_HU_GV_RE = re.compile(
 )
 _OBFUSCATED_OR_CAMEL_HU_GV_RE = re.compile(
     rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}+u\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
+    r"|[A-Za-z0-9_]*(?:hu|gv)\s*(?:[:=~]|>=|<=|>|<)\s*[+-]?\d"
     r"|(?<=\d)hu\b"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![a-z]))"
     r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z0-9]))"
@@ -434,32 +537,36 @@ _OBFUSCATED_OR_CAMEL_HU_GV_RE = re.compile(
 )
 # Quy tắc F06 không phụ thuộc dấu (chạy trên cả norm lẫn ASCII-folded, dùng chung cho narrative và volume.gray_values).
 _FORBIDDEN_NON_HU_F06_RE = re.compile(
-    rf"(?:{_NOT_ALNUM_BEFORE}d{_F06_SEP}*[1-5]{_NOT_ALNUM_AFTER}"
-    rf"|(?-i:(?<=[a-z])D{_F06_SEP}*[1-5]{_NOT_ALNUM_AFTER})"
+    rf"(?:{_NOT_ALNUM_BEFORE}d(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
+    rf"|(?-i:(?<=[a-z])D(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER})"
     rf"|{_NOT_LETTER_BEFORE}(?:misch|lekholm|zarb){_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}b{_F06_SEP}*m{_F06_SEP}*d{_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb){_F06_SEP}+"
-    rf"(?:class|type|grade){_F06_SEP}*(?:[1-5]|i{{1,3}}|iv|v){_NOT_ALNUM_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:xuong{_F06_SEP}+loai|loai{_F06_SEP}+xuong){_F06_SEP}*"
-    rf"(?:[1-5]|i{{1,3}}|iv|v){_NOT_ALNUM_AFTER}"
+    rf"(?:class|type|grade)(?:{_F06_SEP}+|\s+(?:is|was|are|la|bang)\s+|\s*[\(\[\{{~#]\s*)*"
+    rf"(?:d{_F06_SEP}*)?(?:[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:xuong{_F06_SEP}+loai|loai{_F06_SEP}+xuong)"
+    rf"(?:{_F06_SEP}+|\s+(?:la|bang|is)\s+|\s*[\(\[\{{~#]\s*)*"
+    rf"(?:d{_F06_SEP}*)?(?:[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}g{_F06_SEP}*v(?=\s*(?:[:=_\-~|*]|\bis\b|\bla\b)?\s*[+-]?\d)"
     rf"|\d[\d.,]*\s*g{_F06_SEP}*v{_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:gr[ae]y{_F06_SEP}+values?|(?:mean{_F06_SEP}+)?gr[ae]y"
+    rf"|{_NOT_LETTER_BEFORE}(?:gr[ae]y{_F06_SEP}*values?|(?:mean{_F06_SEP}*)?gr[ae]y"
     rf"|do{_F06_SEP}+xam|mat{_F06_SEP}+do(?:\s+xuong|\s+dinh\s+luong)?"
     rf"|(?:(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical){_F06_SEP}+)*density)"
     r"(?:\s*(?:[:=~|*\-]|\bis\b|\bla\b)\s*|\s+)[+-]?\d"
-    rf"|[+-]?\d[\d.,]*\s*(?:gr[ae]y{_F06_SEP}+values?|do{_F06_SEP}+xam"
+    rf"|[+-]?\d[\d.,]*\s*(?:gr[ae]y{_F06_SEP}*values?|do{_F06_SEP}+xam"
     rf"|mat{_F06_SEP}+do(?:\s+xuong|\s+dinh\s+luong)?"
     rf"|(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical)\s+density){_NOT_LETTER_AFTER})",
     re.IGNORECASE,
 )
 _STANDALONE_GRAY_VALUE_RE = re.compile(
-    rf"{_NOT_LETTER_BEFORE}(?:hounsfield|gr[ae]y{_F06_SEP}+values?){_NOT_LETTER_AFTER}",
+    rf"{_NOT_LETTER_BEFORE}(?:hounsfield|gr[ae]y{_F06_SEP}*values?){_NOT_LETTER_AFTER}",
     re.IGNORECASE,
 )
 _GV_DIGIT_DENSITY_TERM_RE = re.compile(
-    rf"(?:{_NOT_LETTER_BEFORE}(?:hu|hounsfield|gv|gr[ae]y|density){_NOT_LETTER_AFTER}"
+    rf"(?:{_NOT_LETTER_BEFORE}(?:hu|hounsfield|gv|gr[ae]y(?:{_F06_SEP}*values?)?|density){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?{_HU_GV_AFFIX}{_NOT_LETTER_AFTER}"
     rf"|(?:do{_F06_SEP}*xam|mat{_F06_SEP}*do))",
     re.IGNORECASE,
 )
@@ -582,14 +689,16 @@ def _is_forbidden_phi_key(raw_key: str) -> bool:
     for i in range(len(tokens) - 1):
         if (tokens[i], tokens[i + 1]) in _PHI_TOKEN_BIGRAMS:
             return True
+    if _has_forbidden_phi_value(raw_key, "$key"):
+        return True
     return False
 
 
 def _has_forbidden_phi_value(val: str, path: str) -> bool:
     if _is_valid_iso_datetime(val):
         return False
-    if path == "$.source.cbct" and _STRICT_DICOM_UID_RE.fullmatch(val) is not None:
-        return False
+    if path == "$.source.cbct" and _DOTTED_DIGITS_RE.fullmatch(val.strip()) is not None:
+        return not (len(val) <= 64 and _STRICT_DICOM_UID_RE.fullmatch(val) is not None)
     target = _SORTED_BY_GEOM_TAG_RE.sub("geom_tag", val) if path == "$.volume.sorted_by" else val
     cleaned_no_hash = _HEX_HASH_VALUE_RE.sub(" ", target)
     folded = _fold_schema_ascii(cleaned_no_hash)
@@ -660,25 +769,32 @@ def _vec3_norm(vec: tuple[float, float, float]) -> float:
 
 
 def _split_identifier_tokens(key: str) -> list[str]:
-    norm_key = _normalize_f06_text(key)
-    return [tok.lower() for tok in _IDENTIFIER_SPLIT_RE.split(norm_key.strip()) if tok]
+    folded_key = _fold_schema_ascii(key)
+    return [tok.lower() for tok in _IDENTIFIER_SPLIT_RE.split(folded_key.strip()) if tok]
 
 
 def _is_forbidden_bone_key(raw_key: str, parent_path: str) -> bool:
+    if parent_path == "$.volume" and raw_key == "gray_values":
+        return False
+    if parent_path == "$.bone_quality.indicators" and raw_key == "quantitative_density_validated":
+        return False
     norm = _normalize_key(raw_key)
     norm_text = _normalize_f06_text(raw_key)
     tokens = _split_identifier_tokens(raw_key)
-    # HU / Hounsfield / Misch / Lekholm / Q&B / camelCase HU-GV bị cấm ở MỌI nơi (không miễn trừ kể cả trong decision maps).
+    # HU / Hounsfield / Misch / Lekholm / Q&B / GV / gray_value / độ xám / bone class bị cấm ở MỌI nơi.
     if (
         norm in _FORBIDDEN_HU_KEYS_NORMALIZED
         or any(t in _FORBIDDEN_HU_TOKENS for t in tokens)
+        or any((tokens[i], tokens[i + 1]) in _FORBIDDEN_BONE_KEY_BIGRAMS for i in range(len(tokens) - 1))
         or _FORBIDDEN_NORM_HU_GV_RE.search(norm_text) is not None
     ):
         return True
     # Chỉ miễn trừ mã ứng viên ngắn dạng 'd1'..'d4' trong decision.rejected / dominated_by.
     if parent_path in _CANDIDATE_ID_MAP_PATHS and _CANDIDATE_D_ID_RE.fullmatch(raw_key):
         return False
-    return norm in _FORBIDDEN_D_CLASS_KEYS_NORMALIZED or any(t in _FORBIDDEN_D_CLASS_TOKENS for t in tokens)
+    if norm in _FORBIDDEN_D_CLASS_KEYS_NORMALIZED or any(t in _FORBIDDEN_D_CLASS_TOKENS for t in tokens):
+        return True
+    return _has_forbidden_f06_claim(raw_key)
 
 
 def _is_ai_identity(who: str | None) -> bool:
@@ -944,9 +1060,8 @@ def _walk_global_guards(
                     phi_errors.append(msg)
 
             if _is_forbidden_bone_key(raw_key, path):
-                shown_key = "<redacted_key>" if is_phi_key else repr(raw_key)
                 errors.append(
-                    f"{child_path}: khóa định lượng HU/D1–D4 bị cấm (CBCT gray value ≠ HU chuẩn): {shown_key}"
+                    f"{child_path}: khóa định lượng HU/GV/D1–D5 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn) (0 echo)"
                 )
 
             if _UNIT_KEY_RE.search(raw_key):
@@ -1375,6 +1490,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
 
     # 9. Options & Implant candidates
     option_ids: set[str] = set()
+    options_by_id: dict[str, dict[str, Any]] = {}
     options_list = data.get("options")
     for list_key in ("options", "implant_candidates"):
         items = data.get(list_key)
@@ -1400,6 +1516,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                         seen_ids_nfkc.add(oid_nfkc)
                         if list_key == "options":
                             option_ids.add(oid)
+                            options_by_id[oid] = item
             onote = item.get("note")
             if isinstance(onote, str) and _has_forbidden_f06_claim(onote):
                 errors.append(
@@ -1419,6 +1536,17 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             cost_summary = item.get("cost_summary")
             if isinstance(cost_summary, dict):
                 _check_priced_option_math(cost_summary, f"{ipath}.cost_summary", errors)
+                cs_id = cost_summary.get("id")
+                if isinstance(cs_id, str) and isinstance(oid, str) and cs_id != oid:
+                    errors.append(
+                        f"{ipath}.cost_summary.id: mã báo giá ({cs_id!r}) không khớp mã phương án ({oid!r})"
+                    )
+                if cost_summary.get("approved") is True and (
+                    item.get("review_status") != "approved" or item.get("approved") is False
+                ):
+                    errors.append(
+                        f"{ipath}.cost_summary.approved: cost_summary có approved=True nhưng phương án ở trạng thái {item.get('review_status')!r}"
+                    )
 
     # 10. Decision & Config human approver guards + nhất quán đối chiếu phương án
     decision = data.get("decision")
@@ -1538,9 +1666,53 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             _check_components_sum(comps, total, "$.cost", errors)
         priced_opts = cost.get("options")
         if isinstance(priced_opts, list):
+            dec_presented_for_cost = decision.get("presented") if isinstance(decision, dict) else None
+            seen_priced_nfc: set[str] = set()
+            seen_priced_nfkc: set[str] = set()
             for idx, po in enumerate(priced_opts):
-                if isinstance(po, dict):
-                    _check_priced_option_math(po, f"$.cost.options[{idx}]", errors)
+                bpath = f"$.cost.options[{idx}]"
+                if not isinstance(po, dict):
+                    continue
+                _check_priced_option_math(po, bpath, errors)
+                pid = po.get("id")
+                if pid is not None:
+                    if not _is_clean_identifier(pid):
+                        errors.append(f"{bpath}.id: mã phương án báo giá phải là chuỗi định danh sạch, nhận {pid!r}")
+                    else:
+                        pid_nfc = unicodedata.normalize("NFC", pid)
+                        pid_nfkc = unicodedata.normalize("NFKC", pid)
+                        if pid_nfc in seen_priced_nfc or pid_nfkc in seen_priced_nfkc:
+                            errors.append(f"{bpath}.id: trùng id {pid!r} trong cost.options (NFC/NFD/NFKC)")
+                        else:
+                            seen_priced_nfc.add(pid_nfc)
+                            seen_priced_nfkc.add(pid_nfkc)
+                if isinstance(pid, str):
+                    if pid in rejected_option_ids:
+                        errors.append(f"{bpath}.id: không được báo giá phương án đã bị loại ({pid!r})")
+                    if not isinstance(options_list, list) or pid not in option_ids:
+                        errors.append(f"{bpath}.id: phương án {pid!r} không tồn tại trong danh sách options")
+                if po.get("approved") is True:
+                    if (
+                        not isinstance(dec_presented_for_cost, list)
+                        or not isinstance(pid, str)
+                        or pid not in dec_presented_for_cost
+                    ):
+                        errors.append(
+                            f"{bpath}.id: báo giá đã duyệt ({pid!r}) đòi hỏi decision hợp lệ và nằm trong decision.presented"
+                        )
+                    matched_opt = options_by_id.get(pid) if isinstance(pid, str) else None
+                    if matched_opt is None or matched_opt.get("review_status") != "approved" or matched_opt.get("approved") is False:
+                        errors.append(
+                            f"{bpath}.approved: báo giá có approved=True nhưng phương án {pid!r} chưa ở trạng thái 'approved'"
+                        )
+                    if cstatus_unmeasured or (isinstance(cstatus, str) and cstatus in {"rejected", "superseded"}):
+                        errors.append(
+                            f"{bpath}.approved: không được đặt approved=True trong cost.options khi cost.review_status={cstatus!r}"
+                        )
+                    if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                        errors.append(
+                            f"{bpath}.approved: ca đang ở trạng thái {top_status!r} nhưng cost.options[{idx}] có approved=True"
+                        )
 
     # 12. Clinician approval & top-level approval consistency (AGENTS.md luật 7 + ivn.review)
     approval = data.get("clinician_approval")

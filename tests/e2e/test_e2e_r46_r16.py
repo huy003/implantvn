@@ -1100,8 +1100,21 @@ def _export_and_verify_case_pdf(
         **case_data,
         "review_status": "draft_ai",
         "clinician_approval": {**case_data["clinician_approval"], "status": "draft_ai"},
-        "cost": {**case_data["cost"], "review_status": "draft_ai", "approved": False},
-        "options": [{**opt, "review_status": "draft_ai", "approved": False} for opt in case_data["options"]],
+        "cost": {
+            **case_data["cost"],
+            "review_status": "draft_ai",
+            "approved": False,
+            "options": [],
+        },
+        "options": [
+            {
+                **opt,
+                "review_status": "draft_ai",
+                "approved": False,
+                **({"cost_summary": None} if "cost_summary" in opt else {}),
+            }
+            for opt in case_data["options"]
+        ],
     }
     draft_json_path = case_dir / "exports" / f"draft_{case_json_filename}"
     draft_json_path.write_text(

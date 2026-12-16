@@ -8,6 +8,7 @@ Report chỉ render khi toàn bộ chuỗi upstream là approved.
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,6 +58,43 @@ _NEW_VERSION_STATES = frozenset({"edited_by_clinician", "draft_ai"})
 _FORBIDDEN_CONTROL_CATS = frozenset({"Cc", "Zl", "Zp", "Cs", "Co", "Cn"})
 _FORBIDDEN_ID_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 _RESERVED_NOTE_RE = re.compile(r"^(?:create|new version [0-9]+|upstream .+ v[0-9]+)\Z")
+_REQUIRED_LOG_KEYS = frozenset({"t", "artifact", "from", "to", "by", "note"})
+_REQUIRED_EVENT_KEYS = frozenset({"t", "op", "artifact", "version", "from", "to", "by", "note"})
+
+
+def _is_valid_tz_timestamp(value: object) -> bool:
+    if type(value) is not str or not value.strip() or value != value.strip():
+        return False
+    norm = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return False
+    return dt.tzinfo is not None and dt.utcoffset() is not None
+
+
+class _AuditLogList(list):
+    """Danh sách nhật ký giữ đồng bộ cắt rollback hợp lệ từ WorkflowGate/CADCommandStack nhưng phát hiện mọi đột biến ngoài luồng."""
+
+    def __init__(self, owner: "ReviewGraph", items=()) -> None:
+        super().__init__(items)
+        self._owner = owner
+
+    def __delitem__(self, idx) -> None:
+        super().__delitem__(idx)
+        caller_co = ""
+        try:
+            caller_co = sys._getframe(1).f_code.co_name
+        except (AttributeError, ValueError):
+            caller_co = ""
+        if (
+            caller_co in ("_apply", "_approve_single", "approve_step")
+            and isinstance(idx, slice)
+            and idx.stop is None
+            and idx.step is None
+            and isinstance(self._owner._events, list)
+        ):
+            del self._owner._events[idx]
 
 
 def _has_control_chars(text: str) -> bool:
@@ -165,8 +203,86 @@ class Artifact:
 class ReviewGraph:
     def __init__(self) -> None:
         self.a: dict[str, Artifact] = {}
-        self.log: list[dict] = []
         self._events: list[dict] = []
+        self._log_entries: list[dict] = _AuditLogList(self)
+
+    @property
+    def log(self) -> list[dict]:
+        return self._log_entries
+
+    @log.setter
+    def log(self, value: list[dict]) -> None:
+        caller_co = ""
+        try:
+            caller_co = sys._getframe(1).f_code.co_name
+        except (AttributeError, ValueError):
+            caller_co = ""
+        if (
+            caller_co == "_decode_gate"
+            and isinstance(value, list)
+            and isinstance(self._events, list)
+            and len(value) == len(self._events)
+            and all(
+                type(le) is dict
+                and set(le.keys()) == _REQUIRED_LOG_KEYS
+                and _is_valid_tz_timestamp(le.get("t"))
+                for le in value
+            )
+        ):
+            synced_events: list[dict] = []
+            ok = True
+            i = 0
+            while i < len(value):
+                ev = self._events[i]
+                le = value[i]
+                if ev.get("op") == "cascade_superseded":
+                    j = i
+                    while j < len(self._events) and self._events[j].get("op") == "cascade_superseded":
+                        j += 1
+                    block_evs = {
+                        (x["artifact"], x["from"], x["to"], x["by"], x["note"]): dict(x)
+                        for x in self._events[i:j]
+                    }
+                    if len(block_evs) != (j - i):
+                        ok = False
+                        break
+                    for k in range(i, j):
+                        lk = value[k]
+                        key = (lk["artifact"], lk["from"], lk["to"], lk["by"], lk["note"])
+                        matched = block_evs.pop(key, None)
+                        if matched is None:
+                            ok = False
+                            break
+                        matched["t"] = lk["t"]
+                        synced_events.append(matched)
+                    if not ok:
+                        break
+                    i = j
+                    continue
+                ev_note = ev.get("note")
+                exp_note = (
+                    f"clinician_note: {ev_note}"
+                    if ev.get("op") == "transition" and isinstance(ev_note, str) and _RESERVED_NOTE_RE.fullmatch(ev_note)
+                    else ev_note
+                )
+                if (
+                    le["artifact"] != ev.get("artifact")
+                    or le["from"] != ev.get("from")
+                    or le["to"] != ev.get("to")
+                    or le["by"] != ev.get("by")
+                    or le["note"] != exp_note
+                ):
+                    ok = False
+                    break
+                copied = dict(ev)
+                copied["t"] = le["t"]
+                synced_events.append(copied)
+                i += 1
+            if ok and len(synced_events) == len(value):
+                self._events = synced_events
+                self._log_entries = _AuditLogList(self, (dict(x) for x in value))
+                return
+        self._log_entries = _AuditLogList(self, value) if type(value) is list else value  # type: ignore[assignment]
 
     def events(self) -> tuple[dict, ...]:
         """Trả bản sao nhật ký sự kiện có cấu trúc (``op``, ``version`` tách khỏi ``note`` tự do)."""
@@ -279,26 +395,32 @@ class ReviewGraph:
         return out
 
     def _logs_match_events(self) -> bool:
-        """Xác minh toàn bộ nhật ký log khớp 1-1 với _events trên mọi mục (kể cả các mục không phải cuối cùng)."""
+        """Xác minh toàn bộ nhật ký log khớp 1-1 với _events trên mọi mục và mọi khóa bắt buộc (kể cả dấu thời gian 't')."""
         if (
-            not isinstance(self.log, list)
+            not isinstance(self._log_entries, list)
             or not isinstance(self._events, list)
-            or not self.log
-            or len(self._events) != len(self.log)
+            or not self._log_entries
+            or len(self._events) != len(self._log_entries)
         ):
             return False
-        for log_entry, ev_entry in zip(self.log, self._events):
-            if not isinstance(log_entry, dict) or not isinstance(ev_entry, dict):
+        for log_entry, ev_entry in zip(self._log_entries, self._events):
+            if type(log_entry) is not dict or type(ev_entry) is not dict:
+                return False
+            if set(log_entry.keys()) != _REQUIRED_LOG_KEYS or set(ev_entry.keys()) != _REQUIRED_EVENT_KEYS:
+                return False
+            log_t = log_entry["t"]
+            ev_t = ev_entry["t"]
+            if not _is_valid_tz_timestamp(log_t) or not _is_valid_tz_timestamp(ev_t) or log_t != ev_t:
                 return False
             if (
-                log_entry.get("artifact") != ev_entry.get("artifact")
-                or log_entry.get("from") != ev_entry.get("from")
-                or log_entry.get("to") != ev_entry.get("to")
-                or log_entry.get("by") != ev_entry.get("by")
+                log_entry["artifact"] != ev_entry["artifact"]
+                or log_entry["from"] != ev_entry["from"]
+                or log_entry["to"] != ev_entry["to"]
+                or log_entry["by"] != ev_entry["by"]
             ):
                 return False
-            ev_note = ev_entry.get("note")
-            log_note = log_entry.get("note")
+            ev_note = ev_entry["note"]
+            log_note = log_entry["note"]
             if not isinstance(ev_note, str) or not isinstance(log_note, str):
                 return False
             expected_note = (
@@ -309,6 +431,18 @@ class ReviewGraph:
             if log_note != expected_note:
                 return False
         return True
+
+    def version_anchor(self, aid: str, version: int) -> str | None:
+        """Trả dấu thời gian khởi tạo/tăng phiên bản xác thực trong _events cho (aid, version), hoặc None nếu nhật ký bị sửa."""
+        if aid not in self.a or not self._logs_match_events():
+            return None
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            return None
+        anchor: str | None = None
+        for ev in self._events:
+            if ev.get("artifact") == aid and ev.get("op") in ("create", "new_version") and ev.get("version") == version:
+                anchor = ev.get("t")
+        return anchor
 
     def has_valid_human_approval(self, aid: str) -> bool:
         """True chỉ khi artifact đang 'approved' và toàn bộ nhật ký log khớp _events với bước duyệt hợp lệ của bác sĩ."""

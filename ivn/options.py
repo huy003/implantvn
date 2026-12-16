@@ -13,9 +13,14 @@ Nguyên tắc cốt lõi (``PROJECT_CONTEXT.md``, ``docs/ARCHITECTURE.md``, ``AG
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
+import hashlib
+import hmac
+import json
 import math
+import os
+import re
 from types import MappingProxyType
 from typing import Any, Sequence
 
@@ -44,33 +49,26 @@ _HARD_COLLISION_SUBSTRINGS: tuple[str, ...] = (
 )
 _ALL_COLLISION_SUBSTRINGS: tuple[str, ...] = ("collision", "overlap")
 _VIOLATION_COUNT_SUBSTRINGS: tuple[str, ...] = ("violation_count",)
-_NERVE_CLEARANCE_TOKENS: tuple[str, ...] = ("ian", "canal", "nerve", "mental")
+_NERVE_CLEARANCE_TOKENS: frozenset[str] = frozenset({"ian", "canal", "nerve", "mental"})
 _SINUS_LIFT_GRAFT_TYPES: frozenset[str] = frozenset({
     "sinus_lift_closed",
     "sinus_lift_crestal",
     "sinus_lift_lateral",
 })
 _NO_CONFIG_MIN_NERVE_CLEARANCE_MM: float = 2.0
-_NON_PLAN_ANCESTOR_KINDS: frozenset[str] = frozenset({
-    "intake",
-    "fdi_site",
-    "pano",
-    "segmentation",
-    "mask",
-    "canal",
-    "volume",
-    "cbct_volume",
-    "registration",
-    "bite",
-    "measurement",
-    "clinician_form",
-    "assessment",
-    "prosthetic",
-    "augmentation",
-    "graft",
-    "arch_curve",
+_DECISION_PROPOSAL_KINDS: frozenset[str] = frozenset({"decision_proposal", "implant_plan", "plan"})
+_DECISION_APPROVED_KINDS: frozenset[str] = frozenset({"decision_approved", "implant_plan", "plan"})
+_VALID_DECISION_ARTIFACT_KINDS: frozenset[str] = _DECISION_PROPOSAL_KINDS | _DECISION_APPROVED_KINDS
+_CAMEL_TOKEN_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NON_ALNUM_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_NON_PRIMARY_CLEARANCE_MODIFIERS: frozenset[str] = frozenset({
+    "effective",
+    "uncertified",
+    "display",
+    "estimate",
+    "estimated",
 })
-_PLAN_SOURCE_TOKENS: tuple[str, ...] = ("plan", "candidate", "decision", "option")
+_BUNDLE_HMAC_KEY: bytes = os.urandom(32)
 
 NO_BEST_DISCLAIMER = (
     "Không có phương án tốt nhất tuyệt đối; thứ tự trình bày tạm thời không dùng trọng số."
@@ -176,6 +174,41 @@ def _detect_corrupt_safety_keys(metrics: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(set(corrupt)))
 
 
+def _key_tokens(key: str) -> frozenset[str]:
+    split_camel = _CAMEL_TOKEN_BOUNDARY_RE.sub("_", key)
+    return frozenset(tok for tok in _NON_ALNUM_SPLIT_RE.split(split_camel.lower()) if tok)
+
+
+def _has_nerve_token(key: str) -> bool:
+    return bool(_key_tokens(key) & _NERVE_CLEARANCE_TOKENS)
+
+
+def _has_sinus_token(key: str) -> bool:
+    return "sinus" in _key_tokens(key)
+
+
+def _has_root_token(key: str) -> bool:
+    return "root" in _key_tokens(key)
+
+
+def _is_primary_nerve_clearance_key(key: str) -> bool:
+    toks = _key_tokens(key)
+    return (
+        "clearance" in toks
+        and bool(toks & _NERVE_CLEARANCE_TOKENS)
+        and not bool(toks & _NON_PRIMARY_CLEARANCE_MODIFIERS)
+    )
+
+
+def _is_primary_sinus_clearance_key(key: str) -> bool:
+    toks = _key_tokens(key)
+    return (
+        "clearance" in toks
+        and "sinus" in toks
+        and not bool(toks & _NON_PRIMARY_CLEARANCE_MODIFIERS)
+    )
+
+
 def _compute_bundle_safety_context(
     items: Sequence[tuple[Mapping[str, Any], tuple[str, ...]]],
     config: DecisionConfig | None = None,
@@ -187,12 +220,12 @@ def _compute_bundle_safety_context(
     any_root_present = False
 
     for metrics, corrupt_keys in items:
-        corrupt_low = {ck.lower() for ck in corrupt_keys if isinstance(ck, str)}
-        if any("sinus" in ck for ck in corrupt_low):
+        corrupt_strs = [ck for ck in corrupt_keys if isinstance(ck, str)]
+        if any(_has_sinus_token(ck) for ck in corrupt_strs):
             any_sinus_present = True
-        if any(any(tok in ck for tok in _NERVE_CLEARANCE_TOKENS) for ck in corrupt_low):
+        if any(_has_nerve_token(ck) for ck in corrupt_strs):
             any_canal_present = True
-        if any("root" in ck for ck in corrupt_low):
+        if any(_has_root_token(ck) for ck in corrupt_strs):
             any_root_present = True
         if not isinstance(metrics, Mapping):
             continue
@@ -200,23 +233,21 @@ def _compute_bundle_safety_context(
             if not isinstance(k, str) or not _is_safety_key(k):
                 continue
             all_safety_keys.add(k)
-            kl = k.lower()
             if v is not None:
-                if "sinus" in kl:
+                if _has_sinus_token(k):
                     any_sinus_present = True
-                if any(tok in kl for tok in _NERVE_CLEARANCE_TOKENS):
+                if _has_nerve_token(k):
                     any_canal_present = True
-                if "root" in kl:
+                if _has_root_token(k):
                     any_root_present = True
 
     if isinstance(config, DecisionConfig):
         for c in config.constraints:
-            ml = c.metric.lower()
-            if "sinus" in ml:
+            if _has_sinus_token(c.metric):
                 any_sinus_present = True
-            if any(tok in ml for tok in _NERVE_CLEARANCE_TOKENS):
+            if _has_nerve_token(c.metric):
                 any_canal_present = True
-            if "root" in ml:
+            if _has_root_token(c.metric):
                 any_root_present = True
 
     return (
@@ -280,17 +311,16 @@ def _verify_feasible_safety_metrics(
     is_sinus_lift = graft_type in _SINUS_LIFT_GRAFT_TYPES
     has_finite_canal = any(
         isinstance(k, str)
-        and "clearance" in k.lower()
-        and any(tok in k.lower() for tok in _NERVE_CLEARANCE_TOKENS)
+        and _is_primary_nerve_clearance_key(k)
         and _is_strict_finite_real(v)
-        and float(v) > 0.0
+        and float(v) >= _NO_CONFIG_MIN_NERVE_CLEARANCE_MM
         for k, v in metrics.items()
     )
     has_finite_sinus = any(
         isinstance(k, str)
-        and "clearance" in k.lower()
-        and "sinus" in k.lower()
+        and _is_primary_sinus_clearance_key(k)
         and _is_strict_finite_real(v)
+        and (float(v) >= 0.0 if is_sinus_lift else float(v) > 0.0)
         for k, v in metrics.items()
     )
     has_finite_wall = any(
@@ -306,6 +336,7 @@ def _verify_feasible_safety_metrics(
         if not isinstance(k, str):
             raise OptionsError(f"Phương án {cid!r} có khóa metrics không phải str: {k!r}")
         kl = k.lower()
+        ktoks = _key_tokens(k)
         if kl == "in_catalog":
             if isinstance(v, (bool, np.bool_)):
                 if not bool(v):
@@ -338,7 +369,7 @@ def _verify_feasible_safety_metrics(
             if not isinstance(v, (bool, np.bool_)):
                 raise OptionsError(f"Phương án {cid!r} có cờ va chạm {k!r} không phải bool: {v!r}")
             if bool(v):
-                if "sinus" in kl and is_sinus_lift:
+                if "sinus" in ktoks and is_sinus_lift:
                     continue
                 raise OptionsError(f"Phương án {cid!r} có va chạm giải phẫu {k!r}=True — chặn xuất")
             continue
@@ -372,14 +403,14 @@ def _verify_feasible_safety_metrics(
                     f"Phương án {cid!r} có số đo an toàn {k!r}={v!r} không phải số thực hữu hạn (cấm bool/NaN/Inf)"
                 )
             fv = float(v)
-            if "sinus" in kl and "effective" in kl and is_sinus_lift:
+            if "sinus" in ktoks and "effective" in ktoks and is_sinus_lift:
                 measured_safety_count += 1
                 continue
             if fv < 0.0:
                 raise OptionsError(
                     f"Phương án {cid!r} có số đo an toàn âm {k!r}={fv!r} < 0 — chặn xuất"
                 )
-            if "sinus" in kl and is_sinus_lift:
+            if "sinus" in ktoks and is_sinus_lift:
                 measured_safety_count += 1
                 continue
             if fv <= 0.0 and (
@@ -389,26 +420,21 @@ def _verify_feasible_safety_metrics(
                 or "bone_containment" in kl
                 or "pair_min_surface_distance" in kl
             ):
-                if "effective" not in kl or fv < 0.0 or any(tok in kl for tok in _NERVE_CLEARANCE_TOKENS):
+                if "effective" not in ktoks or fv < 0.0 or bool(ktoks & _NERVE_CLEARANCE_TOKENS):
                     raise OptionsError(
                         f"Phương án {cid!r} có khoảng cách/bề dày an toàn {k!r}={fv!r} <= 0 — chặn xuất"
                     )
-            if (
-                not has_explicit_config
-                and "clearance" in kl
-                and "effective" not in kl
-                and any(tok in kl for tok in _NERVE_CLEARANCE_TOKENS)
-                and fv < _NO_CONFIG_MIN_NERVE_CLEARANCE_MM
-            ):
+            if _is_primary_nerve_clearance_key(k) and fv < _NO_CONFIG_MIN_NERVE_CLEARANCE_MM:
                 raise OptionsError(
                     f"Phương án {cid!r} có {k!r}={fv!r} < {_NO_CONFIG_MIN_NERVE_CLEARANCE_MM} mm "
-                    "khi không có DecisionConfig xác minh — fail closed"
+                    "(vi phạm sàn khoảng cách an toàn thần kinh tối thiểu) — fail closed"
                 )
             measured_safety_count += 1
 
-    if measured_safety_count == 0:
+    if measured_safety_count == 0 or not (has_finite_canal or has_finite_sinus):
         raise OptionsError(
-            f"Phương án {cid!r} không có số đo an toàn giải phẫu hữu hạn nào (thiếu hoặc toàn bộ None) — fail closed"
+            f"Phương án {cid!r} thiếu số đo khoảng cách an toàn giải phẫu chính hữu hạn "
+            "(ống thần kinh / xoang hàm; bề dày vách xương đơn lẻ không thay thế được) — fail closed"
         )
 
 
@@ -821,6 +847,9 @@ class OptionPresentationBundle:
     source_artifact_id: str | None = None
     source_artifact_version: int | None = None
     upstream_versions: tuple[tuple[str, int], ...] = ()
+    _bound_config_digest: str = field(default="", repr=False, compare=False)
+    _downstream_decision_versions: tuple[tuple[str, int], ...] = field(default=(), repr=False, compare=False)
+    _provenance_seal: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.ordering_rule, "OptionPresentationBundle.ordering_rule")
@@ -914,6 +943,10 @@ class OptionPresentationBundle:
                     f"OptionPresentationBundle.upstream_versions chứa artifact trùng lặp: {pair[0]!r}"
                 )
             seen_up_uids.add(pair[0])
+        if not isinstance(self._bound_config_digest, str) or not isinstance(self._provenance_seal, str):
+            raise OptionsError("OptionPresentationBundle chứa dấu niêm phong nguồn gốc không hợp lệ")
+        if not isinstance(self._downstream_decision_versions, tuple):
+            raise OptionsError("OptionPresentationBundle._downstream_decision_versions không hợp lệ")
 
     def to_dict(self) -> dict[str, Any]:
         """Xuất dict JSON-safe (``allow_nan=False``), giữ nguyên ``None``, không có khóa xếp hạng/trọng số."""
@@ -985,6 +1018,159 @@ def _validate_approved_option_ids(
     return seen
 
 
+def _config_digest(config: DecisionConfig) -> str:
+    payload = _deep_json_safe(config.to_dict(), "DecisionConfig")
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _verify_config_safety_coverage(
+    metrics_list: Sequence[Mapping[str, Any]],
+    config: DecisionConfig,
+) -> None:
+    """Chặn thay thế DecisionConfig bị làm yếu (vd xóa C-IAN hoặc hạ ngưỡng thần kinh < 2.0 mm)."""
+    if not isinstance(config, DecisionConfig):
+        raise OptionsError("config phải là DecisionConfig hợp lệ")
+    if len(config.constraints) == 0:
+        raise OptionsError("DecisionConfig không có ràng buộc cứng nào (constraints rỗng) — fail closed")
+
+    any_nerve_metric = False
+    any_sinus_metric = False
+    for m in metrics_list:
+        if not isinstance(m, Mapping):
+            continue
+        for k, v in m.items():
+            if not isinstance(k, str) or v is None:
+                continue
+            if "clearance" in _key_tokens(k) and _has_nerve_token(k):
+                any_nerve_metric = True
+            if _has_sinus_token(k):
+                any_sinus_metric = True
+
+    has_nerve_lb = False
+    for c in config.constraints:
+        ctoks = _key_tokens(c.metric)
+        if "clearance" in ctoks and bool(ctoks & _NERVE_CLEARANCE_TOKENS) and c.op in (">=", ">"):
+            if not _is_strict_finite_real(c.value) or float(c.value) <= 0.0:
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc thần kinh {c.id!r} không dương ({c.value!r}) — fail closed"
+                )
+            if _is_primary_nerve_clearance_key(c.metric) and float(c.value) < _NO_CONFIG_MIN_NERVE_CLEARANCE_MM:
+                raise OptionsError(
+                    f"DecisionConfig hạ ngưỡng thần kinh {c.id!r}={c.value!r} < {_NO_CONFIG_MIN_NERVE_CLEARANCE_MM} mm — fail closed"
+                )
+            has_nerve_lb = True
+
+    if any_nerve_metric and not has_nerve_lb:
+        raise OptionsError(
+            "DecisionConfig thiếu ràng buộc cứng chặn dưới cho khoảng cách an toàn ống thần kinh (vd C-IAN) — fail closed"
+        )
+
+    rbh_unknown = "RBH-UNKNOWN" in str(config.version).upper()
+    has_sinus_or_rbh = any(
+        _has_sinus_token(c.metric) or "residual_bone_height" in c.metric.lower()
+        for c in config.constraints
+    )
+    if not any_nerve_metric and any_sinus_metric and not rbh_unknown and not has_sinus_or_rbh:
+        raise OptionsError(
+            "DecisionConfig thiếu ràng buộc cứng cho xoang hàm / chiều cao xương còn lại (RBH) — fail closed"
+        )
+    if not has_nerve_lb and not has_sinus_or_rbh and not rbh_unknown:
+        raise OptionsError(
+            "DecisionConfig không chứa bất kỳ ràng buộc an toàn giải phẫu chính nào (thần kinh / xoang hàm / RBH) — fail closed"
+        )
+
+
+def _is_valid_presentation_artifact(review_graph: ReviewGraph, aid: str) -> bool:
+    if aid not in review_graph.a:
+        return False
+    art = review_graph.a[aid]
+    if art.kind not in _VALID_DECISION_ARTIFACT_KINDS:
+        return False
+    try:
+        downstream_ids = review_graph.downstream(aid)
+    except (ReviewError, KeyError):
+        return False
+    return not any(
+        d in review_graph.a and review_graph.a[d].kind == "decision_proposal"
+        for d in downstream_ids
+    )
+
+
+def _collect_graph_anchors(
+    review_graph: ReviewGraph,
+    src_aid: str,
+    src_ver: int,
+    upstream_versions: tuple[tuple[str, int], ...],
+    downstream_decision_versions: tuple[tuple[str, int], ...],
+) -> tuple[list[list[Any]], bool]:
+    anchor_fn = getattr(review_graph, "version_anchor", None)
+    pairs = sorted({(src_aid, src_ver), *upstream_versions, *downstream_decision_versions})
+    anchors: list[list[Any]] = []
+    all_valid = True
+    for uid, ver in pairs:
+        anc = anchor_fn(uid, ver) if callable(anchor_fn) else None
+        if not isinstance(anc, str) or not anc:
+            all_valid = False
+            anchors.append([uid, ver, None])
+        else:
+            anchors.append([uid, ver, anc])
+    return anchors, all_valid
+
+
+def _compute_bundle_provenance_seal(
+    *,
+    ordering_rule: str,
+    disclaimer: str,
+    config_version: str,
+    no_feasible: bool,
+    mode: str,
+    presented_order: tuple[str, ...],
+    pareto_options: tuple[PresentedOption, ...],
+    dominated_options: tuple[PresentedOption, ...],
+    rejected_options: tuple[PresentedOption, ...],
+    source_artifact_id: str,
+    source_artifact_version: int,
+    upstream_versions: tuple[tuple[str, int], ...],
+    downstream_decision_versions: tuple[tuple[str, int], ...],
+    bound_config_digest: str,
+    graph_anchors: list[list[Any]],
+) -> str:
+    def _opt_doc(opt: PresentedOption) -> dict[str, Any]:
+        return {
+            "candidate_id": opt.candidate_id,
+            "section": opt.section,
+            "front_index": opt.front_index,
+            "dominated_by": list(opt.dominated_by),
+            "rejection_reasons": list(opt.rejection_reasons),
+            "plan": _deep_json_safe(opt.plan, f"{opt.candidate_id}.plan"),
+            "metrics": _deep_json_safe(opt.metrics, f"{opt.candidate_id}.metrics"),
+            "review_status": opt.review_status,
+            "clinician_edited": opt.clinician_edited,
+            "corrupt_safety_keys": list(opt.corrupt_safety_keys),
+        }
+
+    doc = {
+        "ordering_rule": ordering_rule,
+        "disclaimer": disclaimer,
+        "config_version": config_version,
+        "no_feasible": no_feasible,
+        "mode": mode,
+        "presented_order": list(presented_order),
+        "pareto_options": [_opt_doc(o) for o in pareto_options],
+        "dominated_options": [_opt_doc(o) for o in dominated_options],
+        "rejected_options": [_opt_doc(o) for o in rejected_options],
+        "source_artifact_id": source_artifact_id,
+        "source_artifact_version": source_artifact_version,
+        "upstream_versions": [[u, v] for u, v in upstream_versions],
+        "downstream_decision_versions": [[u, v] for u, v in downstream_decision_versions],
+        "bound_config_digest": bound_config_digest,
+        "graph_anchors": graph_anchors,
+    }
+    raw = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hmac.new(_BUNDLE_HMAC_KEY, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _verify_result_matches_config(
     result: DecisionResult,
     candidates: Sequence[Candidate],
@@ -996,6 +1182,7 @@ def _verify_result_matches_config(
         raise OptionsError(
             f"DecisionConfig.version ({config.version!r}) không khớp DecisionResult.config_version ({result.config_version!r})"
         )
+    _verify_config_safety_coverage([c.metrics for c in candidates], config)
     try:
         redecided = decide(list(candidates), config)
     except DecisionError as exc:
@@ -1003,7 +1190,7 @@ def _verify_result_matches_config(
     if (
         redecided.fronts != result.fronts
         or redecided.presented != result.presented
-        or set(redecided.rejected.keys()) != set(result.rejected.keys())
+        or redecided.rejected != result.rejected
         or {k: set(v) for k, v in redecided.dominated_by.items()} != {k: set(v) for k, v in result.dominated_by.items()}
         or redecided.objectives != result.objectives
     ):
@@ -1041,20 +1228,40 @@ def build_option_presentation(
         _verify_result_matches_config(result, candidates, config)
 
     review_status = _get_artifact_state(review_graph, artifact_id)
+    is_valid_decision_art = _is_valid_presentation_artifact(review_graph, artifact_id)
     clinician_edited = _is_clinician_edited(review_graph, artifact_id)
     source_version = review_graph.a[artifact_id].version
     try:
         upstream_versions = tuple(
             sorted((uid, review_graph.a[uid].version) for uid in review_graph.upstream(artifact_id))
         )
+        downstream_decision_versions = tuple(
+            sorted(
+                (did, review_graph.a[did].version)
+                for did in review_graph.downstream(artifact_id)
+                if did in review_graph.a and review_graph.a[did].kind in _VALID_DECISION_ARTIFACT_KINDS
+            )
+        )
     except KeyError as exc:
         raise OptionsError(
             f"Đồ thị ReviewGraph bị hỏng (thiếu phụ thuộc upstream của {artifact_id!r}): {exc}"
         ) from exc
 
+    bound_cfg_digest = _config_digest(config) if config is not None else ""
+    graph_anchors, _ = _collect_graph_anchors(
+        review_graph,
+        artifact_id,
+        source_version,
+        upstream_versions,
+        downstream_decision_versions,
+    )
+
     if mode == "clinician":
         if approved_option_ids is not None:
             raise OptionsError("approved_option_ids chỉ dùng khi mode='patient'")
+        effective_clin_status = (
+            "draft_ai" if (not is_valid_decision_art and review_status == "approved") else review_status
+        )
 
         pareto_opts = tuple(
             _make_presented_option(
@@ -1063,7 +1270,7 @@ def build_option_presentation(
                 front_index=0,
                 dominated_by=(),
                 rejection_reasons=(),
-                review_status=review_status,
+                review_status=effective_clin_status,
                 clinician_edited=clinician_edited,
             )
             for cid in (result.fronts[0] if result.fronts else [])
@@ -1075,7 +1282,7 @@ def build_option_presentation(
                 front_index=front_idx,
                 dominated_by=tuple(result.dominated_by[cid]),
                 rejection_reasons=(),
-                review_status=review_status,
+                review_status=effective_clin_status,
                 clinician_edited=clinician_edited,
             )
             for front_idx, front in enumerate(result.fronts[1:], start=1)
@@ -1088,27 +1295,54 @@ def build_option_presentation(
                 front_index=None,
                 dominated_by=(),
                 rejection_reasons=tuple(reasons),
-                review_status=review_status,
+                review_status=effective_clin_status,
                 clinician_edited=clinician_edited,
             )
             for cid, reasons in result.rejected.items()
+        )
+        clin_order = tuple(result.presented)
+        clin_no_feasible = bool(result.no_feasible)
+        clin_seal = _compute_bundle_provenance_seal(
+            ordering_rule=ordering_rule,
+            disclaimer=NO_BEST_DISCLAIMER,
+            config_version=result.config_version,
+            no_feasible=clin_no_feasible,
+            mode="clinician",
+            presented_order=clin_order,
+            pareto_options=pareto_opts,
+            dominated_options=dominated_opts,
+            rejected_options=rejected_opts,
+            source_artifact_id=artifact_id,
+            source_artifact_version=source_version,
+            upstream_versions=upstream_versions,
+            downstream_decision_versions=downstream_decision_versions,
+            bound_config_digest=bound_cfg_digest,
+            graph_anchors=graph_anchors,
         )
         return OptionPresentationBundle(
             ordering_rule=ordering_rule,
             disclaimer=NO_BEST_DISCLAIMER,
             config_version=result.config_version,
-            no_feasible=bool(result.no_feasible),
+            no_feasible=clin_no_feasible,
             pareto_options=pareto_opts,
             dominated_options=dominated_opts,
             rejected_options=rejected_opts,
-            presented_order=tuple(result.presented),
+            presented_order=clin_order,
             mode="clinician",
             source_artifact_id=artifact_id,
             source_artifact_version=source_version,
             upstream_versions=upstream_versions,
+            _bound_config_digest=bound_cfg_digest,
+            _downstream_decision_versions=downstream_decision_versions,
+            _provenance_seal=clin_seal,
         )
 
-    # mode == "patient": fail closed nếu artifact hoặc bất kỳ upstream nào chưa được bác sĩ duyệt
+    # mode == "patient": bắt buộc đúng bước phương án/kế hoạch và toàn chuỗi upstream đã được bác sĩ duyệt
+    if not is_valid_decision_art:
+        raise OptionsError(
+            f"Artifact {artifact_id!r} (kind={review_graph.a[artifact_id].kind!r}) không phải bước phương án/kế hoạch "
+            "hợp lệ để trình bày cho bệnh nhân"
+        )
     _verify_human_approval(review_graph, artifact_id)
 
     if result.no_feasible:
@@ -1180,6 +1414,23 @@ def build_option_presentation(
         if cid in allowed_ids
     )
     presented_order = tuple(cid for cid in result.presented if cid in allowed_ids)
+    pat_seal = _compute_bundle_provenance_seal(
+        ordering_rule=ordering_rule,
+        disclaimer=NO_BEST_DISCLAIMER,
+        config_version=result.config_version,
+        no_feasible=False,
+        mode="patient",
+        presented_order=presented_order,
+        pareto_options=pareto_opts,
+        dominated_options=dominated_opts,
+        rejected_options=(),
+        source_artifact_id=artifact_id,
+        source_artifact_version=source_version,
+        upstream_versions=upstream_versions,
+        downstream_decision_versions=downstream_decision_versions,
+        bound_config_digest=bound_cfg_digest,
+        graph_anchors=graph_anchors,
+    )
 
     return OptionPresentationBundle(
         ordering_rule=ordering_rule,
@@ -1194,6 +1445,9 @@ def build_option_presentation(
         source_artifact_id=artifact_id,
         source_artifact_version=source_version,
         upstream_versions=upstream_versions,
+        _bound_config_digest=bound_cfg_digest,
+        _downstream_decision_versions=downstream_decision_versions,
+        _provenance_seal=pat_seal,
     )
 
 
@@ -1285,6 +1539,34 @@ def export_approved_options_for_cost(
         raise OptionsError("bundle phải là OptionPresentationBundle hợp lệ")
 
     _verify_human_approval(review_graph, artifact_id)
+    target_art = review_graph.a[artifact_id]
+    if target_art.kind not in _VALID_DECISION_ARTIFACT_KINDS:
+        raise OptionsError(
+            f"Artifact đích {artifact_id!r} (kind={target_art.kind!r}) không phải bước phê duyệt kế hoạch/phương án hợp lệ để xuất chi phí"
+        )
+    downstream_decision_aids = sorted(
+        d
+        for d in review_graph.downstream(artifact_id)
+        if d in review_graph.a and (review_graph.a[d].kind in _VALID_DECISION_ARTIFACT_KINDS or d == "approved_plan")
+    )
+    if downstream_decision_aids:
+        raise OptionsError(
+            f"Artifact {artifact_id!r} chưa phải cổng phê duyệt kế hoạch cuối cùng; "
+            f"còn bước quyết định downstream bắt buộc duyệt: {downstream_decision_aids}"
+        )
+    approved_kind_aids = sorted(
+        aid_k
+        for aid_k, art_k in review_graph.a.items()
+        if art_k.kind == "decision_approved" or aid_k == "approved_plan"
+    )
+    if approved_kind_aids and artifact_id not in approved_kind_aids:
+        raise OptionsError(
+            f"Đồ thị ReviewGraph có bước phê duyệt kế hoạch chính thức {approved_kind_aids}; "
+            f"không được dùng {artifact_id!r} thay thế để xuất chi phí"
+        )
+    for req_aid in approved_kind_aids:
+        if req_aid != artifact_id:
+            _verify_human_approval(review_graph, req_aid)
 
     feasible_options = bundle.pareto_options + bundle.dominated_options
     if bundle.no_feasible or not feasible_options:
@@ -1297,8 +1579,8 @@ def export_approved_options_for_cost(
                 f"Không thể xuất phương án {opt.candidate_id!r} mang trạng thái nguồn {opt.review_status!r}"
             )
 
-    # Ràng buộc phiên bản artifact bắt buộc: gói không gắn nguồn (source_artifact_id=None), gắn vào tổ tiên không phải
-    # artifact phương án/kế hoạch trực tiếp, thiếu upstream_versions hoặc lỗi thời (v1 trên v2) ĐỀU BỊ CHẶN.
+    # Ràng buộc phiên bản & chữ ký nội dung bắt buộc: gói không gắn nguồn, gắn vào artifact không phải quyết định,
+    # thiếu upstream_versions, hoặc bị gán lại phiên bản mới trên dữ liệu cũ ĐỀU BỊ CHẶN.
     if bundle.source_artifact_id is None or bundle.source_artifact_version is None:
         raise OptionsError(
             "Bundle thiếu ràng buộc phiên bản artifact nguồn (source_artifact_id/source_artifact_version) — chặn xuất"
@@ -1308,20 +1590,14 @@ def export_approved_options_for_cost(
         raise OptionsError(
             f"Artifact nguồn {src_aid!r} của bundle không tồn tại trong ReviewGraph"
         )
-    target_art = review_graph.a[artifact_id]
     if src_aid != artifact_id and src_aid not in target_art.depends_on:
         raise OptionsError(
             f"Artifact nguồn {src_aid!r} không phải là {artifact_id!r} hoặc phụ thuộc phương án trực tiếp của {artifact_id!r}"
         )
     src_art = review_graph.a[src_aid]
-    src_kind_low = src_art.kind.lower()
-    src_aid_low = src_aid.lower()
-    if src_kind_low in _NON_PLAN_ANCESTOR_KINDS or (
-        src_aid != artifact_id
-        and not any(tok in src_aid_low or tok in src_kind_low for tok in _PLAN_SOURCE_TOKENS)
-    ):
+    if not _is_valid_presentation_artifact(review_graph, src_aid):
         raise OptionsError(
-            f"Artifact nguồn {src_aid!r} (kind={src_art.kind!r}) là bước tổ tiên, không phải artifact phương án/kế hoạch để xuất duyệt"
+            f"Artifact nguồn {src_aid!r} (kind={src_art.kind!r}) không phải bước phương án/kế hoạch hợp lệ để xuất duyệt"
         )
     cur_ver = src_art.version
     if cur_ver != bundle.source_artifact_version:
@@ -1346,7 +1622,14 @@ def export_approved_options_for_cost(
             raise OptionsError(
                 f"Bundle đã lỗi thời: upstream {uid!r} đã đổi từ v{ver} sang v{cur_u_ver}"
             )
+    for did, dver in bundle._downstream_decision_versions:
+        if did not in review_graph.a or review_graph.a[did].version != dver:
+            cur_d_ver = review_graph.a[did].version if did in review_graph.a else None
+            raise OptionsError(
+                f"Bundle đã lỗi thời: bước quyết định downstream {did!r} đã đổi từ v{dver} sang v{cur_d_ver}"
+            )
 
+    all_bundle_opts = bundle.pareto_options + bundle.dominated_options + bundle.rejected_options
     if config is not None:
         if not isinstance(config, DecisionConfig):
             raise OptionsError("config phải là DecisionConfig hợp lệ")
@@ -1354,8 +1637,12 @@ def export_approved_options_for_cost(
             raise OptionsError(
                 f"DecisionConfig.version ({config.version!r}) không khớp bundle.config_version ({bundle.config_version!r})"
             )
+        _verify_config_safety_coverage([o.metrics for o in all_bundle_opts], config)
+        if bundle._bound_config_digest and _config_digest(config) != bundle._bound_config_digest:
+            raise OptionsError(
+                "DecisionConfig truyền vào export không khớp nội dung ràng buộc DecisionConfig lúc dựng bundle — chặn xuất"
+            )
 
-    all_bundle_opts = bundle.pareto_options + bundle.dominated_options + bundle.rejected_options
     (
         all_safety_keys,
         allow_unseg_sinus,
@@ -1422,6 +1709,40 @@ def export_approved_options_for_cost(
         if total_vnd is not None:
             entry["total_vnd"] = total_vnd
         exported.append(entry)
+
+    expected_anchors, anchors_valid = _collect_graph_anchors(
+        review_graph,
+        src_aid,
+        bundle.source_artifact_version,
+        bundle.upstream_versions,
+        bundle._downstream_decision_versions,
+    )
+    if not anchors_valid or not bundle._provenance_seal:
+        raise OptionsError(
+            "Bundle thiếu hoặc không xác minh được dấu niêm phong nguồn gốc trên ReviewGraph — chặn xuất"
+        )
+    expected_seal = _compute_bundle_provenance_seal(
+        ordering_rule=bundle.ordering_rule,
+        disclaimer=bundle.disclaimer,
+        config_version=bundle.config_version,
+        no_feasible=bundle.no_feasible,
+        mode=bundle.mode,
+        presented_order=bundle.presented_order,
+        pareto_options=bundle.pareto_options,
+        dominated_options=bundle.dominated_options,
+        rejected_options=bundle.rejected_options,
+        source_artifact_id=src_aid,
+        source_artifact_version=bundle.source_artifact_version,
+        upstream_versions=bundle.upstream_versions,
+        downstream_decision_versions=bundle._downstream_decision_versions,
+        bound_config_digest=bundle._bound_config_digest,
+        graph_anchors=expected_anchors,
+    )
+    if not hmac.compare_digest(bundle._provenance_seal, expected_seal):
+        raise OptionsError(
+            "Bundle không khớp dấu niêm phong nội dung/phiên bản đã duyệt trên ReviewGraph "
+            "(phát hiện sửa phiên bản hoặc dữ liệu cũ chưa duyệt lại) — chặn xuất"
+        )
 
     return exported
 
