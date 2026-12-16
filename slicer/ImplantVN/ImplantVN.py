@@ -131,7 +131,7 @@ class ImplantVN(ScriptedLoadableModule):
     def __init__(self, parent: Any) -> None:
         ScriptedLoadableModule.__init__(self, parent)
         if self.parent is not None:
-            self.parent.title = _("ImplantVN")
+            self.parent.title = _("DIBIX Implant")
             self.parent.categories = [translate("qSlicerAbstractCoreModule", "Dental")]
             self.parent.dependencies = []
             self.parent.contributors = ["ImplantVN Team"]

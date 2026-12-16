@@ -150,7 +150,7 @@ FORBIDDEN_OPTION_KEY_SUBSTRINGS = (
 )
 
 _FIXED_PDF_TEXTS_ALLOWLIST = frozenset({
-    "HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH",
+    "HỒ SƠ CA DIBIX STUDIO — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH",
     REPORT_DISCLAIMER,
     AUGMENTATION_WATERMARK,
     "1. Hồ sơ ca & Cảnh báo sử dụng",
@@ -760,7 +760,7 @@ def _strip_allowed_non_data_tokens(
         if any(ch.isdigit() for ch in s):
             cleaned = cleaned.replace(s, " ")
     # Also strip footer banner carrying case_id.
-    cleaned = re.sub(r"ImplantVN \| [^|]* \| Không dùng điều trị thật", " ", cleaned)
+    cleaned = re.sub(r"DIBIX Studio \| [^|]* \| Không dùng điều trị thật", " ", cleaned)
     return cleaned
 
 

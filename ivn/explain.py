@@ -503,7 +503,7 @@ def render_template_explanation(case_data: dict[str, Any], *, audience: str = "c
     if is_patient:
         lines.append("Thông tin giải thích kế hoạch điều trị implant (dành cho trao đổi cùng bệnh nhân)")
     else:
-        lines.append("Tóm tắt hỗ trợ quyết định lâm sàng (ImplantVN)")
+        lines.append("Tóm tắt hỗ trợ quyết định lâm sàng (DIBIX Studio)")
 
     # 1. Thông tin chung & vị trí răng
     case_id = validated["case_id"]

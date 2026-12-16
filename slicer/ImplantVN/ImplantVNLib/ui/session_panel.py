@@ -240,7 +240,7 @@ class SessionPanel:
         dialog = qt.QFileDialog.getSaveFileName if saving else qt.QFileDialog.getOpenFileName
         chosen = dialog(
             self.widget, "Lưu phiên ca" if saving else "Mở phiên ca", "",
-            f"Phiên ImplantVN (*{SESSION_SUFFIX})",
+            f"Phiên DIBIX Studio (*{SESSION_SUFFIX})",
         )
         if not chosen:
             return

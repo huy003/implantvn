@@ -242,7 +242,7 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
 
     # QPrinter có sẵn trong Slicer 5.8.1, kể cả khi chưa cài matplotlib.
     escape = html.escape
-    markup = ['<meta charset="utf-8"><h1 style="margin:0">ImplantVN · Báo cáo ca mẫu</h1>']
+    markup = ['<meta charset="utf-8"><h1 style="margin:0">DIBIX Studio · Báo cáo ca mẫu</h1>']
     for section in sections:
         markup.append(f'<h2 style="margin:10px 0 4px">{escape(str(section["title"]))}</h2>')
         for note in section.get("notes", ()):
