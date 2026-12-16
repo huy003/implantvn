@@ -91,13 +91,16 @@ _MAX_LOAD_N: float = 1e5
 _MAX_STRESS_RATIO_THR: float = 1e3
 _MAX_SUPPORT_TEETH: int = 64
 _MIN_WING_SPAN_MM: float = 1e-9
-_MAX_HOUSINGS: int = 256
-_MAX_WINGS: int = 256
-_MAX_CASES: int = 256
+_MAX_HOUSINGS: int = 32
+_MAX_WINGS: int = 32
+_MAX_CASES: int = 64
+_MAX_PAIRS: int = (_MAX_HOUSINGS * (_MAX_HOUSINGS - 1)) // 2
+_MAX_CASE_NODES: int = 64 + 8 * _MAX_PAIRS + 16 * _MAX_WINGS
+_MAX_DIAG_PAYLOAD_NODES: int = 64 + _MAX_CASES * _MAX_CASE_NODES
 
 _BOUNDARY_REL_TOL: float = 1e-9
 _REVERIFY_REL_TOL: float = 1e-11
-_PARALLEL_SIN_TOL: float = 1e-12
+_PARALLEL_SIN_TOL: float = 1e-15
 _CYL_OVERLAP_TOL_MM: float = 1e-13
 
 
@@ -187,11 +190,13 @@ def _cross3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tup
 
 
 def _btol(thr: float) -> float:
-    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
+    return _BOUNDARY_REL_TOL * abs(thr)
 
 
 def _fmatch(actual: float, expected: float) -> bool:
-    return abs(actual - expected) <= _REVERIFY_REL_TOL * max(1.0, abs(expected))
+    if expected == 0.0:
+        return actual == 0.0
+    return abs(actual - expected) <= _REVERIFY_REL_TOL * abs(expected)
 
 
 # =============================================================================
@@ -203,8 +208,7 @@ def _proj_a(qx: float, qy: float, qz: float, r_a: float, h_a: float) -> Tuple[fl
     px = -h_a if qx < -h_a else (h_a if qx > h_a else qx)
     rho = _HYPOT(qy, qz)
     if rho > r_a:
-        sc = r_a / rho
-        return (px, qy * sc, qz * sc)
+        return (px, r_a * (qy / rho), r_a * (qz / rho))
     return (px, qy, qz)
 
 
@@ -223,22 +227,20 @@ def _proj_b(
     rx, ry, rz = px - dx, py - dy, pz - dz
     t_raw = rx * c + ry * s
     t = -h_b if t_raw < -h_b else (h_b if t_raw > h_b else t_raw)
-    wx, wy, wz = rx - t_raw * c, ry - t_raw * s, rz
-    rho = _HYPOT(wx, wy, wz)
+    wv = -rx * s + ry * c
+    wz = rz
+    rho = _HYPOT(wv, wz)
     if rho > r_b:
-        sc = r_b / rho
-        wx *= sc
-        wy *= sc
-        wz *= sc
-    return (dx + t * c + wx, dy + t * s + wy, dz + wz)
+        wv = r_b * (wv / rho)
+        wz = r_b * (wz / rho)
+    return (dx + t * c - wv * s, dy + t * s + wv * c, dz + wz)
 
 
 def _sup_a(nx: float, ny: float, nz: float, r_a: float, h_a: float) -> Tuple[float, float, float]:
     ax = h_a if nx >= 0.0 else -h_a
     rho = _HYPOT(ny, nz)
-    if rho > 0.0:
-        sc = r_a / rho
-        return (ax, ny * sc, nz * sc)
+    if rho > 1e-300:
+        return (ax, r_a * (ny / rho), r_a * (nz / rho))
     return (ax, 0.0, 0.0)
 
 
@@ -256,11 +258,13 @@ def _sup_b(
 ) -> Tuple[float, float, float]:
     dot = nx * c + ny * s
     t = h_b if dot >= 0.0 else -h_b
-    wx, wy, wz = nx - dot * c, ny - dot * s, nz
-    rho = _HYPOT(wx, wy, wz)
-    if rho > 0.0:
-        sc = r_b / rho
-        return (dx + t * c + wx * sc, dy + t * s + wy * sc, dz + wz * sc)
+    wv = -nx * s + ny * c
+    wz = nz
+    rho = _HYPOT(wv, wz)
+    if rho > 1e-300:
+        rv = r_b * (wv / rho)
+        rz = r_b * (wz / rho)
+        return (dx + t * c - rv * s, dy + t * s + rv * c, dz + rz)
     return (dx + t * c, dy + t * s, dz)
 
 
@@ -302,7 +306,20 @@ def _cp_tri(a: Any, b: Any, c: Any) -> Tuple[Any, List[int], List[float]]:
     if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
         w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
         return b + w * (c - b), [1, 2], [1.0 - w, w]
-    den = 1.0 / (va + vb + vc)
+    denom = va + vb + vc
+    if denom <= 1e-30:
+        best_q, best_keep, best_w = _cp_seg(a, b)
+        best_d2 = float(_NP_DOT(best_q, best_q))
+        for p0, p1, idx_map in ((a, c, (0, 2)), (b, c, (1, 2))):
+            q_e, k_e, w_e = _cp_seg(p0, p1)
+            d2_e = float(_NP_DOT(q_e, q_e))
+            if d2_e < best_d2:
+                best_q = q_e
+                best_d2 = d2_e
+                best_keep = [idx_map[m] for m in k_e]
+                best_w = w_e
+        return best_q, best_keep, best_w
+    den = 1.0 / denom
     v, w = vb * den, vc * den
     return a + v * ab + w * ac, [0, 1, 2], [1.0 - v - w, v, w]
 
@@ -316,9 +333,13 @@ def _cp_tet(pts: List[Any]) -> Tuple[Optional[Any], List[int], List[float]]:
     for i, j, k, opp in ((0, 1, 2, 3), (0, 2, 3, 1), (0, 3, 1, 2), (1, 3, 2, 0)):
         pi, pj, pk, po = pts[i], pts[j], pts[k], pts[opp]
         n = _NP_CROSS(pj - pi, pk - pi)
-        s_opp = float(_NP_DOT(n, po - pi))
+        po_vec = po - pi
+        s_opp = float(_NP_DOT(n, po_vec))
         s_o = float(_NP_DOT(n, -pi))
-        if s_opp * s_o < 0.0 or (s_opp == 0.0 and s_o != 0.0):
+        n2 = float(_NP_DOT(n, n))
+        po2 = float(_NP_DOT(po_vec, po_vec))
+        deg_tol = max(1e-24, 1e-14 * _SQRT(n2 * po2))
+        if abs(s_opp) <= deg_tol or s_opp * s_o < 0.0:
             inside = False
             q, keep, w = _cp_tri(pi, pj, pk)
             d2 = float(_NP_DOT(q, q))
@@ -326,8 +347,8 @@ def _cp_tet(pts: List[Any]) -> Tuple[Optional[Any], List[int], List[float]]:
                 best_p, best_d2 = q, d2
                 best_k = [[i, j, k][m] for m in keep]
                 best_w = w
-    if inside:
-        return None, [0, 1, 2, 3], [0.25, 0.25, 0.25, 0.25]
+    if inside or best_p is None or best_d2 <= 1e-30:
+        return None, best_k, best_w
     return best_p, best_k, best_w
 
 
@@ -442,7 +463,7 @@ def _indep_cyl_dist_intrinsic(
         if best_u - best_l <= 1e-13 * max(1.0, best_u):
             return _clean_zero(best_u)
 
-    best_u, best_l, best_q, g_vec = _spg_step(
+    best_u, best_l, best_q, _ = _spg_step(
         best_q, r_a, h_a, r_b, h_b, dx, dy, dz, c, s, best_u, best_l, 60
     )
     if best_u <= _CYL_OVERLAP_TOL_MM:
@@ -455,7 +476,11 @@ def _indep_cyl_dist_intrinsic(
         ax, ay, az = _sup_a(-vx, -vy, -vz, r_a, h_a)
         return _NP_ARRAY([bx - ax, by - ay, bz - az], dtype=_NP_FLOAT64), (bx, by, bz)
 
-    v = _NP_ARRAY(g_vec, dtype=_NP_FLOAT64)
+    p_best = _proj_a(best_q[0], best_q[1], best_q[2], r_a, h_a)
+    v = _NP_ARRAY(
+        [best_q[0] - p_best[0], best_q[1] - p_best[1], best_q[2] - p_best[2]],
+        dtype=_NP_FLOAT64,
+    )
     w0, b0 = _sup(-float(v[0]), -float(v[1]), -float(v[2]))
     simp_w: List[Any] = [v.copy(), w0]
     simp_b: List[Tuple[float, float, float]] = [best_q, b0]
@@ -481,7 +506,8 @@ def _indep_cyl_dist_intrinsic(
             best_l = lb
         if best_u - best_l <= 1e-13 * max(1.0, best_u):
             return _clean_zero(best_u)
-        if any(float(_NP_DOT(w - s_, w - s_)) <= 1e-30 for s_ in simp_w):
+        w_tol = 1e-28 * max(1.0, float(_NP_DOT(w, w)))
+        if any(float(_NP_DOT(w - s_, w - s_)) <= w_tol for s_ in simp_w):
             break
         simp_w.append(w)
         simp_b.append(bw)
@@ -528,14 +554,19 @@ def _indep_pair_clearance(
     else:
         u_b_al = u_b
         cos_al = cos_raw
-    if cos_al > 1.0:
-        cos_al = 1.0
 
     cross = _cross3(u_a, u_b_al)
     sin_al = _HYPOT(cross[0], cross[1], cross[2])
-    angle_deg = _clean_zero(_DEGREES(_ATAN2(sin_al, cos_al)))
+    norm_cs = _HYPOT(cos_al, sin_al)
+    if norm_cs > 0.0:
+        c_int = cos_al / norm_cs
+        s_int = sin_al / norm_cs
+    else:
+        c_int = 1.0
+        s_int = 0.0
+    angle_deg = _clean_zero(_DEGREES(_ATAN2(s_int, c_int)))
 
-    if sin_al <= _PARALLEL_SIN_TOL:
+    def _parallel_clearance() -> Tuple[float, float, float, bool]:
         d_par = _dot3(delta, u_a)
         d_perp_vec = (
             delta[0] - d_par * u_a[0],
@@ -545,35 +576,37 @@ def _indep_pair_clearance(
         d_perp = _HYPOT(d_perp_vec[0], d_perp_vec[1], d_perp_vec[2])
         g_par = max(0.0, abs(d_par) - (h_a + h_b))
         g_perp = max(0.0, d_perp - (r_a + r_b))
-        clearance = _clean_zero(_HYPOT(g_par, g_perp))
-        overlapping = clearance <= _CYL_OVERLAP_TOL_MM
-        if overlapping:
-            clearance = 0.0
-        return center_dist, angle_deg, clearance, overlapping
+        clr_par = _clean_zero(_HYPOT(g_par, g_perp))
+        ov_par = clr_par <= _CYL_OVERLAP_TOL_MM
+        if ov_par:
+            clr_par = 0.0
+        return center_dist, angle_deg, clr_par, ov_par
+
+    if sin_al <= _PARALLEL_SIN_TOL or s_int <= _PARALLEL_SIN_TOL:
+        return _parallel_clearance()
 
     e1 = u_a
-    v_perp = (
-        u_b_al[0] - cos_al * e1[0],
-        u_b_al[1] - cos_al * e1[1],
-        u_b_al[2] - cos_al * e1[2],
+    e3_raw = (cross[0] / sin_al, cross[1] / sin_al, cross[2] / sin_al)
+    e3_dot = _dot3(e3_raw, e1)
+    e3_orth = (
+        e3_raw[0] - e3_dot * e1[0],
+        e3_raw[1] - e3_dot * e1[1],
+        e3_raw[2] - e3_dot * e1[2],
     )
-    v_norm = _HYPOT(v_perp[0], v_perp[1], v_perp[2])
-    e2 = (v_perp[0] / v_norm, v_perp[1] / v_norm, v_perp[2] / v_norm)
-    e3 = _cross3(e1, e2)
-    e3_norm = _HYPOT(e3[0], e3[1], e3[2])
-    e3 = (e3[0] / e3_norm, e3[1] / e3_norm, e3[2] / e3_norm)
+    e3_norm = _HYPOT(e3_orth[0], e3_orth[1], e3_orth[2])
+    if e3_norm <= 1e-6:
+        return _parallel_clearance()
+    e3 = (e3_orth[0] / e3_norm, e3_orth[1] / e3_norm, e3_orth[2] / e3_norm)
+    e2_raw = _cross3(e3, e1)
+    e2_norm = _HYPOT(e2_raw[0], e2_raw[1], e2_raw[2])
+    if e2_norm <= 1e-6:
+        return _parallel_clearance()
+    e2 = (e2_raw[0] / e2_norm, e2_raw[1] / e2_norm, e2_raw[2] / e2_norm)
 
     dx = _dot3(delta, e1)
     dy = _dot3(delta, e2)
     dz = abs(_dot3(delta, e3))
-    c_int = max(0.0, min(1.0, cos_al))
-    s_int = _SQRT(max(0.0, 1.0 - c_int * c_int))
-    if s_int <= _PARALLEL_SIN_TOL:
-        g_par = max(0.0, abs(dx) - (h_a + h_b))
-        g_perp = max(0.0, _HYPOT(dy, dz) - (r_a + r_b))
-        clearance = _clean_zero(_HYPOT(g_par, g_perp))
-    else:
-        clearance = _indep_cyl_dist_intrinsic(r_a, h_a, r_b, h_b, dx, dy, dz, c_int, s_int)
+    clearance = _indep_cyl_dist_intrinsic(r_a, h_a, r_b, h_b, dx, dy, dz, c_int, s_int)
     overlapping = clearance <= _CYL_OVERLAP_TOL_MM
     if overlapping:
         clearance = 0.0
@@ -772,16 +805,33 @@ def _independent_recompute(
 
 
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
-    """Read-only inspection of optional ``ReviewGraph`` (NEVER mutates state)."""
+    """Read-only inspection of optional ``ReviewGraph`` (NEVER invokes descriptors or mutates state)."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise GuideBridgeStrengthStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    for base in _REVIEW_GRAPH_CLS.__mro__:
+        if base is object:
+            break
+        cls_dict = base.__dict__
+        dict_desc = cls_dict.get("__dict__")
+        if dict_desc is not None and type(dict_desc).__name__ not in ("getset_descriptor", "member_descriptor"):
+            raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        for attr_name in ("a", "log"):
+            if attr_name in cls_dict:
+                attr_obj = cls_dict[attr_name]
+                if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
+                    raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
     try:
-        artifacts = object.__getattribute__(review_graph, "a")
-        log_entries = object.__getattribute__(review_graph, "log")
+        raw_dict = object.__getattribute__(review_graph, "__dict__")
     except AttributeError:
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE") from None
+    if type(raw_dict) is not dict or not all(type(k) is str for k in raw_dict.keys()):
+        raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE")
+    if "a" not in raw_dict or "log" not in raw_dict:
+        raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE")
+    artifacts = raw_dict["a"]
+    log_entries = raw_dict["log"]
     if type(artifacts) is not dict or type(log_entries) is not list:
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_CONTAINERS")
     return {
@@ -1261,6 +1311,7 @@ def guide_bridge_strength_diagnostics(
     try:
         _VALIDATE_CLEAN_PAYLOAD(
             payload,
+            max_nodes=_MAX_DIAG_PAYLOAD_NODES,
             allow_dicom_geometry_keys=False,
             allow_iso_utc=False,
         )

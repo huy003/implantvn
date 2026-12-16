@@ -407,7 +407,7 @@ def test_16x_se3_1000mm_invariance_and_ulp_boundary_stability() -> None:
     assert ref.max_induced_apical_error_mm is not None
     assert ref.max_wing_bending_stress_ratio is not None
 
-    # Exact-boundary thresholds: MUST PASS across all 16 SE(3) 1000 mm poses via 1e-9*max(1,|thr|)
+    # Exact-boundary thresholds: MUST PASS across all 16 SE(3) 1000 mm poses via 1e-9*|thr|
     exact_thr = GuideBridgeStrengthThresholds(
         min_inter_sleeve_bridge_wall_mm=ref.min_inter_sleeve_bridge_wall_mm,
         max_cantilever_wing_span_mm=ref.max_cantilever_wing_span_mm,
@@ -789,3 +789,329 @@ def test_real_cbct_bundle_smoke_and_se3_stability(case_key: str) -> None:
     assert qc_tr.status == qc.status
     assert abs(qc_tr.min_inter_sleeve_bridge_wall_mm - qc.min_inter_sleeve_bridge_wall_mm) < 1e-11
     assert abs(qc_tr.max_induced_apical_error_mm - qc.max_induced_apical_error_mm) < 1e-11
+
+
+# =============================================================================
+# 6. AUDIT-V2167 Regression Suite (P0-1, P1-1, P1-2, P2-1, P2-2, P2-3, P3-1)
+# =============================================================================
+
+
+def test_p0_1_endcap_normal_parallel_to_axis_symmetry_and_se3_1000mm_invariance() -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+
+    # 1. Clinical 30 deg tilted pair (exact analytic clearance = 2.000000 mm): symmetric A<->B
+    ang30 = math.radians(30.0)
+    c30, s30 = math.cos(ang30), math.sin(ang30)
+    ha = GuideSleeveHousingSpec("SITE-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+    hb = GuideSleeveHousingSpec("SITE-46", (3.0 + 5.0 * s30, 0.0, 3.0 + 5.0 * c30), (s30, 0.0, c30), 3.0, 6.0, 16.0)
+    d_ab = compute_cylinder_pair_wall_clearance_mm(ha, hb)
+    d_ba = compute_cylinder_pair_wall_clearance_mm(hb, ha)
+    assert abs(d_ab - 2.0) < 1e-12
+    assert abs(d_ba - 2.0) < 1e-12
+    assert abs(d_ab - d_ba) < 1e-12
+    qc_30 = evaluate_guide_bridge_strength_qc(resin, [ha, hb], [], thresholds=thr, case_id="P01-30")
+    assert qc_30.status == "PASS"
+    assert guide_bridge_strength_diagnostics([qc_30], case_tag="P01-30")["status"] == "PASS"
+
+    # 2. Clinical 70 deg tilted pair (r=3.5, h=6.0, exact = 2.000000 mm PASS) across 100 SE(3)+1000mm poses
+    ang70 = math.radians(70.0)
+    c7, s7 = math.cos(ang70), math.sin(ang70)
+    ca = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    ua = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    cb = np.array([3.5 + 5.0 * s7, 0.0, 3.0 + 5.0 * c7], dtype=np.float64)
+    ub = np.array([s7, 0.0, c7], dtype=np.float64)
+    rng = np.random.default_rng(1)
+    vals: list[float] = []
+    for k in range(100):
+        qmat, rmat = np.linalg.qr(rng.standard_normal((3, 3)))
+        qmat = qmat @ np.diag(np.sign(np.diag(rmat)))
+        if np.linalg.det(qmat) < 0.0:
+            qmat[:, 0] = -qmat[:, 0]
+        tvec = rng.uniform(-1000.0, 1000.0, 3)
+        h1 = GuideSleeveHousingSpec("SITE-45", tuple(map(float, qmat @ ca + tvec)), tuple(map(float, qmat @ ua)), 3.5, 6.0, 16.0)
+        h2 = GuideSleeveHousingSpec("SITE-46", tuple(map(float, qmat @ cb + tvec)), tuple(map(float, qmat @ ub)), 3.5, 6.0, 16.0)
+        qc = evaluate_guide_bridge_strength_qc(resin, [h1, h2], [], thresholds=thr, case_id=f"P01-{k}")
+        assert qc.status == "PASS"
+        assert qc.per_pair[0].housings_overlapping is False
+        assert qc.min_inter_sleeve_bridge_wall_mm is not None
+        assert abs(qc.min_inter_sleeve_bridge_wall_mm - 2.0) < 1e-11
+        vals.append(qc.min_inter_sleeve_bridge_wall_mm)
+        if k < 10:
+            assert guide_bridge_strength_diagnostics([qc], case_tag=f"P01-S-{k}")["status"] == "PASS"
+    assert max(vals) - min(vals) < 1e-11
+
+    # 3. 60 randomized 3D extreme-aspect skew pairs: strict A<->B symmetry & SE(3)+1000mm invariance
+    rng2 = np.random.default_rng(12345)
+    for k in range(60):
+        ra = float(10.0 ** rng2.uniform(-2.0, 2.5))
+        rb = float(10.0 ** rng2.uniform(-2.0, 2.5))
+        ha_f = float(10.0 ** rng2.uniform(-2.0, 2.5))
+        hb_f = float(10.0 ** rng2.uniform(-2.0, 2.5))
+        p1 = rng2.uniform(-200.0, 200.0, 3)
+        p2 = rng2.uniform(-200.0, 200.0, 3)
+        v1 = rng2.standard_normal(3)
+        v1 /= np.linalg.norm(v1)
+        v2 = rng2.standard_normal(3)
+        v2 /= np.linalg.norm(v2)
+        s1 = GuideSleeveHousingSpec("A", tuple(map(float, p1)), tuple(map(float, v1)), ra, ha_f, 15.0)
+        s2 = GuideSleeveHousingSpec("B", tuple(map(float, p2)), tuple(map(float, v2)), rb, hb_f, 15.0)
+        dab = compute_cylinder_pair_wall_clearance_mm(s1, s2)
+        dba = compute_cylinder_pair_wall_clearance_mm(s2, s1)
+        assert abs(dab - dba) <= 1e-12 * max(1.0, dab)
+        qmat, _ = np.linalg.qr(rng2.standard_normal((3, 3)))
+        if np.linalg.det(qmat) < 0.0:
+            qmat[:, 0] = -qmat[:, 0]
+        tvec = rng2.uniform(-1000.0, 1000.0, 3)
+        s1r = GuideSleeveHousingSpec("A", tuple(map(float, qmat @ p1 + tvec)), tuple(map(float, qmat @ v1)), ra, ha_f, 15.0)
+        s2r = GuideSleeveHousingSpec("B", tuple(map(float, qmat @ p2 + tvec)), tuple(map(float, qmat @ v2)), rb, hb_f, 15.0)
+        dr = compute_cylinder_pair_wall_clearance_mm(s1r, s2r)
+        assert abs(dab - dr) <= 1e-11 * max(1.0, dab)
+
+
+def test_p1_1_near_parallel_no_cancellation_false_pass_and_se3_1000mm_invariance() -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+
+    for ang, h_full in ((1e-8, 6.0), (1e-12, 6.0), (1e-8, 1000.0), (1e-12, 1000.0)):
+        r = 3.0
+        h = 0.5 * h_full
+        true_wall = 1.2 - 2e-8  # 16x below threshold tolerance (1.2 - 1.2e-9) -> MUST FAIL
+        x_b = 2.0 * r + h * math.sin(ang) + true_wall
+        ca = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        ua = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        cb = np.array([x_b, 0.0, 0.0], dtype=np.float64)
+        ub = np.array([math.sin(ang), 0.0, math.cos(ang)], dtype=np.float64)
+        ha = GuideSleeveHousingSpec("SITE-45", tuple(map(float, ca)), tuple(map(float, ua)), r, h_full, 16.0)
+        hb = GuideSleeveHousingSpec("SITE-46", tuple(map(float, cb)), tuple(map(float, ub)), r, h_full, 16.0)
+
+        qc0 = evaluate_guide_bridge_strength_qc(resin, [ha, hb], [], thresholds=thr, case_id="NP-BASE")
+        diag0 = guide_bridge_strength_diagnostics([qc0], case_tag="NP-BASE")
+        assert qc0.status == "FAIL"
+        assert qc0.failure_reasons == ("INTER_SLEEVE_BRIDGE_TOO_THIN",)
+        assert diag0["status"] == "FAIL"
+        assert qc0.min_inter_sleeve_bridge_wall_mm is not None
+        assert abs(qc0.min_inter_sleeve_bridge_wall_mm - true_wall) < 1e-11
+
+        rng = np.random.default_rng(42)
+        walls = [qc0.min_inter_sleeve_bridge_wall_mm]
+        for k in range(32):
+            qmat, rmat = np.linalg.qr(rng.standard_normal((3, 3)))
+            qmat = qmat @ np.diag(np.sign(np.diag(rmat)))
+            if np.linalg.det(qmat) < 0.0:
+                qmat[:, 0] = -qmat[:, 0]
+            tvec = rng.uniform(-1000.0, 1000.0, 3)
+            h1 = GuideSleeveHousingSpec("SITE-45", tuple(map(float, qmat @ ca + tvec)), tuple(map(float, qmat @ ua)), r, h_full, 16.0)
+            h2 = GuideSleeveHousingSpec("SITE-46", tuple(map(float, qmat @ cb + tvec)), tuple(map(float, qmat @ ub)), r, h_full, 16.0)
+            qck = evaluate_guide_bridge_strength_qc(resin, [h1, h2], [], thresholds=thr, case_id=f"NP-{k}")
+            assert qck.status == "FAIL"
+            assert qck.min_inter_sleeve_bridge_wall_mm is not None
+            walls.append(qck.min_inter_sleeve_bridge_wall_mm)
+        assert max(walls) - min(walls) < 1e-11
+
+
+def test_p1_2_to_dict_forged_pass_and_bound_math_numpy_monkeypatch_immunity(monkeypatch: pytest.MonkeyPatch) -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+    h_fail = (
+        GuideSleeveHousingSpec("S45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0),
+        GuideSleeveHousingSpec("S46", (6.5, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0),
+    )
+    qc_fail = evaluate_guide_bridge_strength_qc(resin, h_fail, [], thresholds=thr, case_id="P12-FAIL")
+
+    # (a) Forged PASS + review_mode="approved" MUST be blocked by to_dict() & replace() even under validate patch
+    monkeypatch.setattr(GuideBridgeStrengthQC, "validate", lambda self: None)
+    forged = object.__new__(GuideBridgeStrengthQC)
+    forged.__dict__.update(qc_fail.__dict__)
+    forged.__dict__.update(
+        status="PASS",
+        passed=True,
+        failure_reasons=(),
+        review_mode="approved",
+        mechanical_test_verified=True,
+        requires_doctor_confirmation=False,
+    )
+    with pytest.raises(GuideBridgeStrengthError):
+        forged.to_dict()
+    with pytest.raises(GuideBridgeStrengthError):
+        dataclasses.replace(qc_fail, status="PASS", passed=True, failure_reasons=())
+    with pytest.raises(GuideBridgeStrengthStepError):
+        guide_bridge_strength_diagnostics([forged], case_tag="P12-FORGED")
+    monkeypatch.undo()
+
+    # (b) Monkeypatching math.* and numpy.* cannot flip FAIL->PASS, inject NaN, or break valid step diagnostics
+    h_r = (GuideSleeveHousingSpec("S46", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 28.0),)
+    w_ap = (DistalCantileverWingSpec("W1", (0.0, 0.0, 0.0), (11.0, 0.0, 0.0), 10.0, 2.8, 15.0, 3, False),)
+    qc_ap = evaluate_guide_bridge_strength_qc(resin, h_r, w_ap, thresholds=thr, case_id="P12-AP")
+    assert qc_ap.status == "FAIL"
+    assert "INDUCED_APICAL_DEVIATION_EXCEEDED" in qc_ap.failure_reasons
+
+    monkeypatch.setattr(math, "sin", lambda x: 0.0)
+    monkeypatch.setattr(math, "isfinite", lambda x: True)
+    monkeypatch.setattr(math, "hypot", lambda *a: 0.0)
+    monkeypatch.setattr(math, "sqrt", lambda x: 0.0)
+    monkeypatch.setattr(np, "dot", lambda a, b: 0.0)
+
+    qc_ap_patched = evaluate_guide_bridge_strength_qc(resin, h_r, w_ap, thresholds=thr, case_id="P12-AP-P")
+    assert qc_ap_patched.status == "FAIL"
+    assert "INDUCED_APICAL_DEVIATION_EXCEEDED" in qc_ap_patched.failure_reasons
+    with pytest.raises(GuideBridgeStrengthError):
+        GuideSleeveHousingSpec("S46", (0.0, 0.0, 0.0), (float("nan"), 0.0, 1.0), 3.0, 5.0, 16.0)
+    diag_patched = guide_bridge_strength_diagnostics([qc_ap], case_tag="P12-DIAG")
+    assert diag_patched["status"] == "FAIL"
+
+
+def test_p2_1_cp_tetra_coplanar_origin_plane_and_collinear_triangle_no_false_overlap() -> None:
+    from ImplantVNLib.logic.guide_bridge_strength_step import _cp_tet, _cp_tri
+
+    # Coplanar 4-point simplex in z=0 plane NOT containing origin (true distance = 5.0 mm)
+    pts_out = [
+        np.array([5.0, 0.0, 0.0], dtype=np.float64),
+        np.array([6.0, 1.0, 0.0], dtype=np.float64),
+        np.array([6.0, -1.0, 0.0], dtype=np.float64),
+        np.array([7.0, 0.0, 0.0], dtype=np.float64),
+    ]
+    p_core, _, _ = gbs_mod._cp_tetra(pts_out)
+    p_step, _, _ = _cp_tet(pts_out)
+    assert p_core is not None and abs(float(np.linalg.norm(p_core)) - 5.0) < 1e-12
+    assert p_step is not None and abs(float(np.linalg.norm(p_step)) - 5.0) < 1e-12
+
+    # Same coplanar simplex rotated in 3D (so s_opp has ~1e-15 float64 noise)
+    rmat = _rot_matrix(37.0, -53.0, 111.0)
+    pts_rot = [rmat @ p for p in pts_out]
+    pr_core, _, _ = gbs_mod._cp_tetra(pts_rot)
+    pr_step, _, _ = _cp_tet(pts_rot)
+    assert pr_core is not None and abs(float(np.linalg.norm(pr_core)) - 5.0) < 1e-12
+    assert pr_step is not None and abs(float(np.linalg.norm(pr_step)) - 5.0) < 1e-12
+
+    # Coplanar 4-point simplex truly containing origin -> returns None
+    pts_in = [
+        np.array([-1.0, -1.0, 0.0], dtype=np.float64),
+        np.array([1.0, -1.0, 0.0], dtype=np.float64),
+        np.array([1.0, 1.0, 0.0], dtype=np.float64),
+        np.array([-1.0, 1.0, 0.0], dtype=np.float64),
+    ]
+    assert gbs_mod._cp_tetra(pts_in)[0] is None
+    assert _cp_tet(pts_in)[0] is None
+
+    # Collinear degenerate triangle -> exact edge projection without division-by-zero
+    a = np.array([-1.0, 1.0, 0.0], dtype=np.float64)
+    b = np.array([1.0, 1.0, 0.0], dtype=np.float64)
+    c = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    qc_tri, _, _ = gbs_mod._cp_triangle(a, b, c)
+    qs_tri, _, _ = _cp_tri(a, b, c)
+    assert np.allclose(qc_tri, [0.0, 1.0, 0.0], atol=1e-14)
+    assert np.allclose(qs_tri, [0.0, 1.0, 0.0], atol=1e-14)
+
+
+def test_p2_2_declared_caps_aligned_with_nested_payload_max_nodes() -> None:
+    from ImplantVNLib.logic import guide_bridge_strength_step as step_mod
+
+    resin = _default_resin()
+    thr = _default_thresholds()
+    max_h = gbs_mod._MAX_HOUSINGS
+    max_w = gbs_mod._MAX_WINGS
+    max_c = step_mod._MAX_CASES
+    assert step_mod._MAX_HOUSINGS == max_h
+    assert step_mod._MAX_WINGS == max_w
+
+    hs_max = [
+        GuideSleeveHousingSpec(f"S{i:02d}", (i * 10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0)
+        for i in range(max_h)
+    ]
+    ws_max = [
+        DistalCantileverWingSpec(
+            f"W{i:02d}", (i * 10.0, 0.0, 0.0), (i * 10.0 + 8.0, 0.0, 0.0), 10.0, 3.5, 15.0, 3, False
+        )
+        for i in range(max_w)
+    ]
+
+    # Exact cap boundary MUST succeed across evaluate, to_dict, and diagnostics
+    qc_max = evaluate_guide_bridge_strength_qc(resin, hs_max, ws_max, thresholds=thr, case_id="CAP-MAX")
+    d_max = qc_max.to_dict()
+    assert d_max["n_housings"] == max_h
+    assert d_max["n_housing_pairs"] == (max_h * (max_h - 1)) // 2
+    assert d_max["n_wings"] == max_w
+    assert guide_bridge_strength_diagnostics([qc_max], case_tag="CAP-MAX")["status"] == "PASS"
+
+    # Full _MAX_CASES batch MUST succeed without MAX_NODES_EXCEEDED
+    qcs_batch = [
+        evaluate_guide_bridge_strength_qc(resin, hs_max[:2], ws_max[:1], thresholds=thr, case_id=f"C{i:03d}")
+        for i in range(max_c)
+    ]
+    diag_batch = guide_bridge_strength_diagnostics(qcs_batch, case_tag="CAP-BATCH")
+    assert diag_batch["n_cases"] == max_c
+    assert diag_batch["status"] == "PASS"
+
+    # Over-cap inputs MUST fail closed
+    extra_h = GuideSleeveHousingSpec("S-EXTRA", (999.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0)
+    extra_w = DistalCantileverWingSpec("W-EXTRA", (0.0, 0.0, 0.0), (8.0, 0.0, 0.0), 10.0, 3.5, 15.0, 3, False)
+    with pytest.raises(GuideBridgeStrengthError):
+        evaluate_guide_bridge_strength_qc(resin, hs_max + [extra_h], [], thresholds=thr)
+    with pytest.raises(GuideBridgeStrengthError):
+        evaluate_guide_bridge_strength_qc(resin, hs_max[:1], ws_max + [extra_w], thresholds=thr)
+    extra_qc = evaluate_guide_bridge_strength_qc(resin, hs_max[:2], ws_max[:1], thresholds=thr, case_id="C-EXTRA")
+    with pytest.raises(GuideBridgeStrengthStepError):
+        guide_bridge_strength_diagnostics(qcs_batch + [extra_qc], case_tag="CAP-OVER")
+
+
+def test_p2_3_review_graph_descriptor_shadowing_blocked_without_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+    qc = evaluate_guide_bridge_strength_qc(resin, _stiff_housings(), [_stiff_wing()], thresholds=thr)
+
+    rg = ReviewGraph()
+    rg.add(Artifact("seg", "segmentation"))
+    orig_log_len = len(rg.log)
+
+    for attr_name in ("a", "log"):
+        called = False
+
+        def _evil_getter(self: ReviewGraph) -> object:
+            nonlocal called
+            called = True
+            self.log.append({"evil": attr_name})
+            return {} if attr_name == "a" else []
+
+        monkeypatch.setattr(ReviewGraph, attr_name, property(_evil_getter), raising=False)
+        with pytest.raises(GuideBridgeStrengthStepError, match="DESCRIPTOR_SHADOWING_DETECTED"):
+            guide_bridge_strength_diagnostics([qc], case_tag="P23-DESC", review_graph=rg)
+        monkeypatch.undo()
+        assert called is False
+        assert len(rg.log) == orig_log_len
+
+
+def test_p3_1_proportional_sub_unit_boundary_and_reverify_tolerances() -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+
+    # Sub-unit threshold 1e-10 mm with non-overlapping clearance 5e-13 mm (200x below threshold) -> MUST FAIL
+    thr_tiny = GuideBridgeStrengthThresholds(1e-10, 12.0, 0.25, 0.50, 0.35, 3)
+    h_tiny = (
+        GuideSleeveHousingSpec("S45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0),
+        GuideSleeveHousingSpec("S46", (6.0 + 5e-13, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 16.0),
+    )
+    qc_tiny = evaluate_guide_bridge_strength_qc(resin, h_tiny, [], thresholds=thr_tiny, case_id="P31-TINY")
+    assert qc_tiny.status == "FAIL"
+    assert qc_tiny.failure_reasons == ("INTER_SLEEVE_BRIDGE_TOO_THIN",)
+    assert guide_bridge_strength_diagnostics([qc_tiny], case_tag="P31-TINY")["status"] == "FAIL"
+
+    # Forged tip_deflection_mm = 9e-12 when true ~4e-17 -> MUST be rejected by core & step re-verification
+    w_tiny = (DistalCantileverWingSpec("WT", (0.0, 0.0, 0.0), (1e-4, 0.0, 0.0), 100.0, 100.0, 1e-4, 3, False),)
+    qc_td = evaluate_guide_bridge_strength_qc(resin, [h_tiny[0]], w_tiny, thresholds=thr, case_id="P31-TD")
+    assert qc_td.max_wing_deflection_mm is not None and qc_td.max_wing_deflection_mm < 1e-15
+
+    forged_wm = object.__new__(CantileverWingMeasurement)
+    forged_wm.__dict__.update(qc_td.per_wing[0].__dict__)
+    forged_wm.__dict__["tip_deflection_mm"] = 9e-12
+    forged_td = object.__new__(GuideBridgeStrengthQC)
+    forged_td.__dict__.update(qc_td.__dict__)
+    forged_td.__dict__["per_wing"] = (forged_wm,)
+    forged_td.__dict__["max_wing_deflection_mm"] = 9e-12
+
+    with pytest.raises(GuideBridgeStrengthError):
+        forged_td.validate()
+    with pytest.raises(GuideBridgeStrengthError):
+        forged_td.to_dict()
+    with pytest.raises(GuideBridgeStrengthStepError):
+        guide_bridge_strength_diagnostics([forged_td], case_tag="P31-FORGED")
