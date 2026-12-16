@@ -6,12 +6,14 @@ Lỗi đóng được ghi lại bằng chữ (fail closed: không có lưới CA
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ivn import ios_close
 from ivn.ios_close import IOSCloseError, IOSCloseParams
+from ivn.mesh_ops import MeshOpsError, mesh_topology_report
 
 from .demo_case import MeshData
 
@@ -19,23 +21,175 @@ LABEL_VI = "ƯỚC LƯỢNG (ESTIMATED) — lưới IOS đã đóng ở lớp CA
 CLOSED_SUFFIX = "_CAD_closed"
 
 
-def is_open(vertices: Any, faces: Any) -> bool:
-    f = np.asarray(faces, dtype=np.int64)
-    if f.ndim != 2 or f.shape[0] == 0:
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
         return False
-    nv = int(np.asarray(vertices).shape[0])
-    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    k, r = d[:, 0] * nv + d[:, 1], d[:, 1] * nv + d[:, 0]
-    return bool(np.any(~np.isin(r, k)))
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
+def _sanitize_close_error(exc: BaseException) -> str:
+    """Map exceptions to fixed Vietnamese technical reasons without raw path/PHI echo."""
+    if isinstance(exc, IOSCloseError):
+        return "IOSCloseError: lưới IOS không đạt điều kiện hình học/tô-pô để đóng an toàn"
+    if isinstance(exc, OSError):
+        return "OSError: không đọc được cấu hình đóng lưới IOS"
+    if isinstance(exc, (ValueError, TypeError)):
+        return "ValueError: dữ liệu lưới IOS không hợp lệ"
+    return "Error: lỗi không xác định khi đóng lưới IOS"
+
+
+def _weld_coincident_vertices(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Weld coincident vertices within ``<= 1e-9 * max(1.0, scale)`` before topology checks."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    scale = float(np.max(np.abs(v))) if v.size else 1.0
+    tol = 1e-9 * max(1.0, scale)
+    u, inv_exact = np.unique(v, axis=0, return_inverse=True)
+    inv_exact = np.asarray(inv_exact, dtype=np.int64).reshape(-1)
+    if len(u) >= 2 and tol > 0.0:
+        pairs = cKDTree(u).query_pairs(r=tol, output_type="ndarray")
+        if len(pairs) > 0:
+            rows = np.concatenate([pairs[:, 0], pairs[:, 1]])
+            cols = np.concatenate([pairs[:, 1], pairs[:, 0]])
+            graph = coo_matrix(
+                (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+                shape=(len(u), len(u)),
+            )
+            n_comp, labels = connected_components(graph, directed=False)
+            if n_comp < len(u):
+                first_idx = np.full(n_comp, len(u), dtype=np.int64)
+                np.minimum.at(first_idx, labels, np.arange(len(u), dtype=np.int64))
+                order = np.argsort(first_idx)
+                remap_comp = np.empty(n_comp, dtype=np.int64)
+                remap_comp[order] = np.arange(n_comp, dtype=np.int64)
+                canon_labels = remap_comp[labels]
+                u_new = u[first_idx[order]]
+                f_new = canon_labels[inv_exact[f]]
+                return u_new, np.ascontiguousarray(f_new, dtype=np.int64)
+    if len(u) == len(v):
+        return v, f
+    return u, np.ascontiguousarray(inv_exact[f], dtype=np.int64)
+
+
+def _check_closed_components_positive_volume(v: np.ndarray, f: np.ndarray) -> None:
+    """Reject any closed connected component that has pinch vertices or signed volume <= 1e-9."""
+    from ivn.mesh_ops import _build_edge_table, _face_labels, _has_pinch, _signed_volume
+
+    distinct = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])
+    fv = f[distinct]
+    if len(fv) == 0:
+        raise IOSCloseError("Lưới không có mặt tam giác hợp lệ sau khi gộp đỉnh trùng")
+    et = _build_edge_table(fv, len(v))
+    n_comp, lab = _face_labels(et)
+    edge_first_half = et.order[et.group_start]
+    edge_comp = lab[edge_first_half // 3]
+    comp_is_open_or_bad = np.zeros(n_comp, dtype=bool)
+    bad_edge = et.group_count != 2
+    two_mask = et.group_count == 2
+    if np.any(two_mask):
+        two_starts = et.group_start[two_mask]
+        h0 = et.order[two_starts]
+        h1 = et.order[two_starts + 1]
+        incons = et.a[h0] == et.a[h1]
+        if np.any(incons):
+            bad_edge[np.flatnonzero(two_mask)[incons]] = True
+    if np.any(bad_edge):
+        comp_is_open_or_bad[edge_comp[bad_edge]] = True
+    for cid in range(n_comp):
+        if comp_is_open_or_bad[cid]:
+            continue
+        fc = fv[lab == cid]
+        if len(fc) < 4 or _has_pinch(fc, len(v)):
+            raise IOSCloseError("Thành phần lưới kín suy biến hoặc có đỉnh thắt")
+        vol_c = float(_signed_volume(v, fc))
+        if not math.isfinite(vol_c) or vol_c <= 1e-9:
+            raise IOSCloseError("Thành phần lưới kín bị đảo hướng hoặc có thể tích có dấu <= 0")
+
+
+def is_open(vertices: Any, faces: Any) -> bool:
+    """Return True for valid open surface meshes, False for valid closed positive-volume manifolds.
+
+    Raises ``IOSCloseError`` (fail closed) on empty, OOB, bool/float-face, non-finite,
+    non-manifold (raw or welded), inconsistent, inverted/mixed-orientation, zero-area,
+    or zero-volume degenerate meshes.
+    """
+    if _has_bool_elements(vertices) or _has_bool_elements(faces):
+        raise IOSCloseError("Lưới không chấp nhận kiểu boolean")
+    if np.iscomplexobj(vertices) or np.iscomplexobj(faces):
+        raise IOSCloseError("Lưới không chấp nhận số phức")
+    try:
+        v = np.asarray(vertices, dtype=np.float64)
+        f_raw = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise IOSCloseError("Không chuyển đổi được mảng đỉnh/mặt hợp lệ") from exc
+    if v.ndim != 2 or v.shape[1] != 3 or v.shape[0] < 3 or not np.all(np.isfinite(v)):
+        raise IOSCloseError("Đỉnh lưới rỗng hoặc chứa giá trị không hữu hạn")
+    if f_raw.ndim != 2 or f_raw.shape[1] != 3 or f_raw.shape[0] < 1:
+        raise IOSCloseError("Danh sách mặt lưới rỗng hoặc sai kích thước")
+    if f_raw.dtype.kind not in "iu":
+        raise IOSCloseError("Chỉ số mặt lưới phải là số nguyên")
+    f = f_raw.astype(np.int64, copy=False)
+    if int(f.min()) < 0 or int(f.max()) >= int(v.shape[0]):
+        raise IOSCloseError("Chỉ số đỉnh mặt lưới vượt ngoài phạm vi số đỉnh")
+
+    v_weld, f_weld = _weld_coincident_vertices(v, f)
+    try:
+        rep = mesh_topology_report(v_weld, f_weld)
+        rep_raw = mesh_topology_report(v, f)
+    except (MeshOpsError, ValueError, TypeError) as exc:
+        raise IOSCloseError("Tô-pô lưới không hợp lệ") from exc
+    if (
+        rep.n_nonmanifold_edges > 0
+        or rep.n_inconsistent_edges > 0
+        or rep_raw.n_nonmanifold_edges > 0
+        or rep_raw.n_inconsistent_edges > 0
+    ):
+        raise IOSCloseError("Lưới không đa tạp hoặc định hướng cạnh mâu thuẫn")
+    if not math.isfinite(float(rep.surface_area)) or float(rep.surface_area) <= 1e-12:
+        raise IOSCloseError("Lưới suy biến có diện tích bề mặt bằng 0")
+    _check_closed_components_positive_volume(v_weld, f_weld)
+    if rep.n_boundary_edges > 0:
+        return True
+    if (
+        not rep.is_closed_manifold
+        or rep.n_index_degenerate_faces > 0
+        or rep.n_zero_area_faces > 0
+        or rep.signed_volume is None
+        or not math.isfinite(float(rep.signed_volume))
+        or float(rep.signed_volume) <= 1e-9
+        or not rep_raw.is_closed_manifold
+        or rep_raw.n_index_degenerate_faces > 0
+        or rep_raw.n_zero_area_faces > 0
+    ):
+        raise IOSCloseError("Lưới kín không phải đa tạp hướng dương hợp lệ hoặc chưa gộp đỉnh trùng")
+    return False
 
 
 def close_mesh_data(mesh: MeshData, params: Optional[IOSCloseParams] = None) -> Dict[str, Any]:
     """``{"ok": True, "mesh": MeshData, "report": dict}`` hoặc ``{"ok": False, "error": str}``; không raise."""
     try:
+        if mesh is None or not hasattr(mesh, "vertices_lps") or not hasattr(mesh, "faces"):
+            raise IOSCloseError("Thiếu dữ liệu lưới IOS")
+        if _has_bool_elements(mesh.vertices_lps) or _has_bool_elements(mesh.faces):
+            raise IOSCloseError("Lưới không chấp nhận kiểu boolean")
+        if np.iscomplexobj(mesh.vertices_lps) or np.iscomplexobj(mesh.faces):
+            raise IOSCloseError("Lưới không chấp nhận số phức")
+        if np.asarray(mesh.faces).dtype.kind not in "iu":
+            raise IOSCloseError("Chỉ số mặt lưới phải là số nguyên")
         p = params if params is not None else ios_close.load_preset(ios_close.default_preset_path())
         v, f, rep = ios_close.close_open_scan(mesh.vertices_lps, mesh.faces, params=p)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "status": "UNKNOWN"}
+        return {"ok": False, "error": _sanitize_close_error(exc), "status": "UNKNOWN"}
     out = MeshData(name=mesh.name + CLOSED_SUFFIX, vertices_lps=v, faces=f)
     return {"ok": True, "mesh": out, "report": rep.as_dict(), "label_vi": LABEL_VI}
 
@@ -50,7 +204,13 @@ def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *,
     for m in bundle.meshes:
         if m.name in info and not force:
             continue
-        if not is_open(m.vertices_lps, m.faces):
+        try:
+            mesh_is_open = is_open(m.vertices_lps, m.faces)
+        except IOSCloseError as exc:
+            cad.pop(m.name, None)
+            info[m.name] = {"status": "UNKNOWN", "error": _sanitize_close_error(exc)}
+            continue
+        if not mesh_is_open:
             info[m.name] = {"status": "NOT_NEEDED", "reason": "lưới đã kín"}
             continue
         res = close_mesh_data(m, params)
@@ -68,7 +228,20 @@ def cad_mesh_for(bundle: Any, name: str, params: Optional[IOSCloseParams] = None
     src = next((m for m in bundle.meshes if m.name == name), None)
     if src is None:
         return None
-    if not is_open(src.vertices_lps, src.faces):
+    try:
+        mesh_is_open = is_open(src.vertices_lps, src.faces)
+    except IOSCloseError as exc:
+        cad = getattr(bundle, "cad_meshes", None)
+        if isinstance(cad, dict):
+            cad.pop(name, None)
+        meta = getattr(bundle, "meta", None)
+        if isinstance(meta, dict):
+            meta.setdefault("ios_close", {})[name] = {
+                "status": "UNKNOWN",
+                "error": _sanitize_close_error(exc),
+            }
+        return None
+    if not mesh_is_open:
         return src
     if name not in getattr(bundle, "cad_meshes", {}):
         close_bundle_meshes(bundle, params)
