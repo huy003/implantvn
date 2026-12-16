@@ -1008,7 +1008,6 @@ def evaluate_isolated_die_insertion_qc(
     die_diam_2d = max(2.0 * float(np.linalg.norm(die_2d - die_cent_2d[None, :], axis=1).max()), 1e-6)
     d_loop_to_die = unsigned_distance_to_mesh(v_rel, f, loop_rel)
     encircle_tol = 1e-6 * die_diam_2d
-    cent_inside = bool(_points_in_loop_2d(die_cent_2d[None, :], loop_2d, encircle_tol)[0])
     die_inside_frac = float(np.count_nonzero(_points_in_loop_2d(die_2d, loop_2d, encircle_tol))) / float(len(die_2d))
     if (
         not np.all(np.isfinite(d_loop_to_die))
@@ -1018,7 +1017,7 @@ def evaluate_isolated_die_insertion_qc(
         or float(np.median(d_loop_to_die)) > 0.35 * die_diam_2d
         or float(loop_h.min()) > float(die_h_vert.max()) + 1e-6
         or float(loop_h.max()) < float(die_h_vert.min()) - 1e-6
-        or ((not cent_inside) and die_inside_frac < 0.25)
+        or die_inside_frac < 0.25
     ):
         raise ToothIsolationError("margin_loop_lps is disjoint from or does not encircle the die mesh")
 

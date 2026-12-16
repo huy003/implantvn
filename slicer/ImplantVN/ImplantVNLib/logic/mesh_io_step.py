@@ -83,11 +83,11 @@ class ModelBuilderQCError(MeshIOStepError, ValueError):
 _STRICT_LAB_CODE_RE = re.compile(r"\A[A-Z0-9_-]{1,16}\Z", re.ASCII)
 _LAB_CODE_PHI_DIGITS_RE = re.compile(r"\d{9,}", re.ASCII)
 _LAB_CODE_PHI_UNANCHORED_RE = re.compile(
-    r"(?:PATIENT|MRN|HOUNSFIELD|MISCH|LEKHOLM|ZARB|CCCD|CMND|BENH[_-]?NHAN|HO[_-]?TEN|EMAIL|PHONE|GRAY[_-]?VAL|GRAYVALUE)",
+    r"(?:PATIENT|MRN|HOUNSFIELD|MISCH|LEKHOLM|ZARB|CCCD|CMND|BENH[_-]?NHAN|HO[_-]?(?:VA[_-]?)?TEN|NGAY[_-]?SINH|BIRTH[_-]?DATE|ACCESSION|STUDY[_-]?ID|EMAIL|PHONE|GRAY[_-]?VAL|GRAYVALUE)",
     re.ASCII,
 )
 _LAB_CODE_PHI_DELIMITED_RE = re.compile(
-    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-])",
+    r"(?:^|[\W_0-9])(?:HU|BN|DOB|SDT|SSN|MRN|CCCD|CMND|GV)(?:$|[\W_0-9])|(?:^|[\W_0-9])D[_-]*[1-4](?:$|[\W_0-9])",
     re.ASCII,
 )
 _LAB_CODE_FORBIDDEN_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
@@ -1412,6 +1412,8 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
         or print_qc.vented_cavity_count < 0
         or print_qc.vented_cavity_count > print_qc.cavity_count
         or print_qc.vented_cavity_count > print_qc.valid_drain_hole_count
+        or (print_qc.valid_drain_hole_count > 0 and print_qc.vented_cavity_count < 1)
+        or ((not print_qc.is_hollow) and (print_qc.valid_drain_hole_count != 0 or print_qc.vented_cavity_count != 0))
         or (print_qc.is_hollow and print_qc.cavity_count < 1)
     ):
         raise ModelBuilderQCError("Số khoang rỗng hoặc số khoang có lỗ thoát không nhất quán.")
