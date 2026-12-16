@@ -1,0 +1,39 @@
+VERDICT: PASS
+
+# AUDIT-V258R4 · Kiểm toán đối kháng độc lập vòng 5 `V2-58` (`c621ab6..3e41b33`)
+
+**Đủ điều kiện ghép (`0 P0 · 0 P1 · 0 P2`).** `Gemini 4 Carbon High` kiểm toán độc lập bản vá kiến trúc 3 lớp `3e41b33` ngày 16/12/2026 trên `team/AUDIT-V258R4` (`CBCT_LPS`, mm). `ivn.__file__` trỏ đúng `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V258R4/ivn/__init__.py` ở cả `.venv` (Python `3.14.6`, NumPy `2.5.5`) và `PythonSlicer` (Python `3.9.10`, NumPy `1.26.4`, VTK `9.2.20230607`). Không sửa `ivn/`, `slicer/`, `tests/`, `scripts/`.
+
+## 1. Đóng triệt để 4 phản ví dụ P0 `AUDIT_V258R3` & kiểm tấn công 3 lớp (`0 P0`)
+
+- **Kiến trúc 3 lớp nhất quán ([guide_pipeline.py L214–223](../../ivn/guide_pipeline.py#L214), [L897–945](../../ivn/guide_pipeline.py#L897), [L1080–1110](../../ivn/guide_pipeline.py#L1080), [L1273–1365](../../ivn/guide_pipeline.py#L1273), [L1990](../../ivn/guide_pipeline.py#L1990)):**
+  1. **Lớp 1 (`_verify_open_ios_orientation` + 3 caller Slicer):** Thực thi tại cả `run_guide_pipeline.recheck()` lẫn `run_guide_from_pose` (trước `close_research_scan`); luôn kiểm chiều quấn ra ngoài từng vòng biên + cổng kép `ios_up · ref_target ≥ cos 35°` VÀ `ios_up · occlusal_up ≥ cos 25°`. Cả 3 mô-đun Slicer ([guide_export_panel.py L711–723](../../slicer/ImplantVN/ImplantVNLib/ui/guide_export_panel.py#L711), [guide_export_step.py L71–76](../../slicer/ImplantVN/ImplantVNLib/logic/guide_export_step.py#L71)/[L183–188](../../slicer/ImplantVN/ImplantVNLib/logic/guide_export_step.py#L183)/[L246–274](../../slicer/ImplantVN/ImplantVNLib/logic/guide_export_step.py#L246), [guide_window_step.py L345–379](../../slicer/ImplantVN/ImplantVNLib/logic/guide_window_step.py#L345)) đều truyền `reference_up_lps = (0, 0, +1/−1)` chuẩn `CBCT_LPS`, giữ tương thích ngược với monkeypatch và fail-closed sạch (`GuidePipelineError` / `GuideWindowStepError`) khi `jaw` ∈ `{None, "", "auto", "both", 1}` hoặc `reference_up_lps` suy biến/`NaN`/`±Inf`.
+  2. **Lớp 2 (Cổng nón `45°` từng trụ trên `S²`):** `np.all(axes @ normal <= -cos 45°)` chặn mọi trụ lệch `> 45°` khỏi `-normal` thành `WARNING` → `_require_orientation` chặn xuất `guide.stl`. Do mọi nhánh 3D của `occlusal_axis` thỏa `∠(n, ref) ≤ 35°`, bất đẳng thức tam giác cầu đảm bảo mọi trụ lệch ngang `≥ 80.01°` khỏi `-ref` (gồm `bad` ở `81.37°`) luôn lệch `≥ 45.01° > 45°` khỏi `-n` (`0%` `CONSISTENT` giả kể cả khi truyền `reference_up_lps=(0,0,±1)`).
+  3. **Lớp 3 (`occlusal_axis` khi `reference_up_lps is None`):** Siết toàn cung `≤ 14°`, cung cong bán phần `≤ 22°`, bề dày `P98 − P02 ≥ 13.0 mm`, chặn đám mây đa đảo dọc `v[:, 2]` (`max diff > max(12.5, 0.38·p2)`), khóa `k_star ∈ {0, 2}` và tách `k_star == 1` thành Chế độ A (`p0 ≤ 8.5, p1 ≥ 16.5, s1/s0 ≥ 2.15`), B1 (`≤ 22°, p0 ≤ 11.5, p1 ≥ 19.5, s1/s0 ≥ 2.15`) và B2 (`p2 ≥ 45, p1 ≥ 22, 13 ≤ p0 ≤ 21, ≤ 20°`).
+
+| Mẫu đối kháng (`45°/48°/60°/75°`, `100` seed `0..99`, `bad`) | Thiếu `ref_up` (`strict=F/T`) | Có `ref_up=(0,0,−1)` | `run_guide_pipeline` (`.venv` & `PythonSlicer`, model kín + IOS hở) |
+|---|---|---|---|
+| Răng sau 2 bên mất răng cửa (`x∈±[14,21], y∈[−10,10], H=10` + bản nhiễu bắc cầu khe) | `UNKNOWN 100/100` (`0` giả) | `WARNING / UNKNOWN` (`0` giả) | Chặn `GuidePipelineError`, **`0` `guide.stl`** |
+| Lưới kín 4 khối răng sau (`7×8×10 mm` tại `(±17.5, ±6)`, `validate_closed_mesh`) | `UNKNOWN` cả 4 góc | `UNKNOWN` (`45°/48°`), `WARNING` (`60°/75°`) | Chặn `GuidePipelineError`, **`0` `guide.stl`** |
+| Thân răng cối + vòm khẩu cái (`32×17×9 mm`) | `UNKNOWN 100/100` (`0` giả) | `WARNING / UNKNOWN` (`0` giả) | Chặn `GuidePipelineError`, **`0` `guide.stl`** |
+| Chữ U vành vùng răng cối (`r∈[16,21], φ∈±0.52π, BL=12.5 mm`) | `UNKNOWN 100/100` (`0` giả) | `WARNING / UNKNOWN` (`0` giả) | Chặn `GuidePipelineError`, **`0` `guide.stl`** |
+| Toàn bộ mẫu P0 cũ `AUDIT_V258..R2` (cung cong khe, 6 răng kín, thanh 3 răng `bad_roll`, chữ U `BL=7`, đĩa hở đảo `F[:,::-1]`, `open_occlusal`) | `UNKNOWN 100/100` (`0` giả) | `WARNING / UNKNOWN` (`0` giả) | Chặn `GuidePipelineError`, **`0` `guide.stl`** |
+
+- **Probe tấn công biên bổ sung:** (a) Quét `24` góc phương vị `0°..345°` quanh pháp tuyến mặt phẳng răng: `0°/30°/44.99° → CONSISTENT`, `45.01°/60°/90°/135° → WARNING`, đa trụ `4 trụ 0° + 1 trụ 45.5° → WARNING`; (b) Biên kép `_verify_open_ios_orientation`: lệch `occlusal_up` `24.9° → PASS / 25.1° → BLOCKED`, đồng lệch `ref_target` `34.9° → PASS / 35.1° → BLOCKED`, chặn `F[:, ::-1]` & `Rx(180°)` tại `run_guide_from_pose` (`0` `guide.stl`); (c) ROI răng cối FOV nhỏ thẳng đứng `0°` (`32×17×9 mm`) qua đường Slicer có `ref_up=(0,0,−1)` đạt `CONSISTENT` cho `(0,0,+1)` và `WARNING` cho `bad`; (d) `64` phép `SE(3)` ngẫu nhiên (`‖t‖ = 1000 mm` + hoán vị đỉnh) đạt `max ‖n′ − Rn‖ = 1.068e-15` (`.venv`) / `1.316e-15` (`PythonSlicer`).
+
+## 2. Khôi phục 12/12 lát cắt trên 2 ca mẫu BlueSky (`PythonSlicer 3.9.10`, `0 P1`)
+
+| Ca mẫu (`CBCT_LPS`) | `full` (`ok/inv/bad`, drift) | `p50` | `kennedy2` | `p25` | `quad_right` | `quad_left` | Lưới IOS hở (`ok/inv/flip/flip_ref/rx180`) |
+|---|---|---|---|---|---|---|---|
+| `real_lower` (`N=42,409`) | `C/W/W` (`0.00°`) | `C/W/W` (`13.47°`) | `C/W/W` (`0.31°`) | `C/W/W` (`15.50°`) | `C/W/W` (`9.04°`) | `C/W/W` (`6.60°`) | `C / W / U / U / BLOCKED` |
+| `real_upper` (`N=34,955`) | `C/W/W` (`0.00°`) | `C/W/W` (`9.21°`) | `C/W/W` (`5.59°`) | `C/W/W` (`21.83°`) | `C/W/W` (`9.31°`) | `C/W/W` (`20.86°`) | `C / W / U / U / BLOCKED` |
+
+- Cả **12/12 lát cắt** đều đạt đồng nhất `ok=CONSISTENT (C), inv=WARNING (W), bad=WARNING (W)` với cùng góc drift ở **cả hai chế độ** `reference_up_lps=None` và `reference_up_lps=(0,0,±1)`. `prepare_pose` + `run_guide_from_pose(..., spacing_mm=0.23, prepare_only=True)` PASS trên cả 2 ca (`real_lower`: `38,356` △; `real_upper`: `49,128` △, `iso=flying_edges`).
+- `scripts/slicer_insertion_and_drill_check.py` (`PythonSlicer`): `real_lower PASS 0.106190% -> 0.024128% backend=vtk steps=3 Euler=2` · `real_upper PASS 0.000000% -> 0.277219% backend=vtk steps=3 Euler=2`.
+
+## 3. Kiểm thử đích, cổng tĩnh, đối chiếu BSR/OSS & lưu ý merge
+
+- **Pytest (qua `resource_guard.py --kind python --wait`, `-n 1`):** 10 tệp đích theo yêu cầu (`test_v2_58_guide_pipeline_p0_p1.py`, `test_guide.py`, `test_guide_pipeline.py`, `test_v2_04_sleeve_collision_jaw_axis.py`, `test_audit_v204.py`, `test_v2_47_safety_flipped_axis_and_dispose.py`, `test_v2_43_chairside_streamline.py`, `slicer/ImplantVN/tests/test_guide_export_step.py`, `test_guide_window_step.py`, `test_v2_33_guide_insertion_drill_ui.py`) → **`206 passed in 55.97s`**; chạy thêm `test_audit_v214.py`, `test_audit_v220.py`, `test_v2_14_guide_ui_options.py` → **`23 passed`**.
+- **Cổng tĩnh & phạm vi Git:** `git diff c621ab6..3e41b33` đúng 6 tệp (`+276/−51`, `git diff --check` sạch, không chạm `config/`, `tests/contracts/`, G1–G3); `AST_39_OK (5 files)`; `check_portability.py`: `0 violations`; `check_windows_readiness.py ivn slicer scripts`: `257 files, 0 findings`; `check_wp_gate.py --repo "$PWD" --wp V2-58 --base main`: `OK`. Đối chiếu BSR (`x/kb/K3_guide_dossier.md`, `BSP!0x140275540`) & OSS (`Dental-CBCT-Viewer/src/core/{guideValidate,guideGeom}.ts`, `dentistry-implant-planner/dentistry/plan_geometry.py`).
+- **Lưu ý gộp nhánh cho Lead:** `git merge-tree --write-tree main HEAD` với `main` hiện tại (`54b3de6`, đã tiến thêm `V2-42`/`V2-53`/`V2-56` sau gốc `689631e`) báo 1 xung đột dòng kề tại [guide_window_step.py L375–380](../../slicer/ImplantVN/ImplantVNLib/logic/guide_window_step.py#L375) (chỗ `V2-58` thêm `reference_up_lps=ref_up` vào `gp.run_guide_pipeline(...)` ngay sát khối `drill_stop` của `V2-42`; `guide_export_panel.py` tự auto-merge sạch).
+- **Mức kiểm chứng:** **synthetic có đáp án giải tích + chạy trên 2 ca mẫu `real_lower`/`real_upper` trong `PythonSlicer` thật (macOS, không GUI, không PHI)**; chưa chạy máy trạm Windows, chưa nghiệm thu lâm sàng.
