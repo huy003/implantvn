@@ -22,6 +22,7 @@ from fractions import Fraction
 import json
 import math
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+import unicodedata
 
 from ivn.drill_sequence_qc import (
     DrillSequenceQCError,
@@ -57,6 +58,7 @@ _GUARD_NESTED = validate_clean_nested_payload
 _GUARD_DC_DICT = validate_strict_dataclass_dict
 _GUARD_CLOSED_REASONS = validate_closed_failure_reasons
 _JSON_DUMPS = json.dumps
+_UNICODE_NORMALIZE = unicodedata.normalize
 
 _QC_CLS = OsteotomySequenceQC
 _STEP_CLS = OsteotomyDrillStep
@@ -405,6 +407,10 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         slab_d2: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
 
         non_cs_depths = [dep_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"]]
+        first_pilot_d_f: Optional[Fraction] = next(
+            (d_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"]),
+            None,
+        )
         max_non_cs_dep_f: Optional[Fraction] = max(non_cs_depths) if non_cs_depths else None
         max_non_cs_d_f: Optional[Fraction] = (
             max(d_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"])
@@ -525,7 +531,25 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             step_eff_d2 = Fraction(0)
             for z_i in range(len(slab_d2)):
                 if unique_z[z_i + 1] <= depf and d2f > slab_d2[z_i]:
-                    slab_inc = d2f - slab_d2[z_i]
+                    prev_sd = slab_d[z_i]
+                    prev_sd2 = slab_d2[z_i]
+                    slab_inc = d2f - prev_sd2
+                    if prev_sd > 0:
+                        slab_j = df - prev_sd
+                        slab_r = slab_inc / d2f
+                        if slab_j > max_pos_jump_f:
+                            max_pos_jump_f = slab_j
+                        if slab_j > max_jump_f:
+                            jump_ok = False
+                        if slab_r > max_pos_ratio_f:
+                            max_pos_ratio_f = slab_r
+                    elif k > 0 and (first_pilot_d_f is None or df > first_pilot_d_f):
+                        if df > max_pos_jump_f:
+                            max_pos_jump_f = df
+                        if df > max_jump_f:
+                            jump_ok = False
+                        if Fraction(1) > max_pos_ratio_f:
+                            max_pos_ratio_f = Fraction(1)
                     if slab_inc > step_eff_d2:
                         step_eff_d2 = slab_inc
                     step_d2v += slab_inc * (unique_z[z_i + 1] - unique_z[z_i])
@@ -789,9 +813,10 @@ def guided_osteotomy_sequence_diagnostics(
     for idx, qc in enumerate(items):
         site_dict, site_reasons = _verify_and_serialize_site_qc(qc, idx)
         sid = site_dict["site_id"]
-        if sid in seen_site_ids:
+        sid_key = _UNICODE_NORMALIZE("NFC", sid)
+        if sid_key in seen_site_ids:
             raise DrillSequenceQCStepError(f"qc_results[{idx}]: duplicate site_id rejected")
-        seen_site_ids.add(sid)
+        seen_site_ids.add(sid_key)
         serialized_sites.append(site_dict)
         reason_set.update(site_reasons)
 

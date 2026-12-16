@@ -1972,3 +1972,124 @@ def test_24_r2_p3_2_real_lower_and_real_upper_bundle_qc_and_review_graph(
     assert guided_osteotomy_sequence_diagnostics(qc_bad, review_graph=rg)["overall_status"] == "FAIL"
     assert rg.a == snap_a
     assert rg.log == snap_log
+
+
+# =============================================================================
+# 10. AUDIT-V2112R R3 regression proofs (per-slab jump/ratio & NFC/NFD site_id)
+# =============================================================================
+
+
+def test_25_r3_per_slab_jump_unpiloted_plunge_and_nfc_nfd_duplicate_site_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import unicodedata
+
+    # 1) 1-bit flip of test_05 #3: shallow non-CS intermediate drill cannot hide 1.6 mm body jump!
+    qc_flip = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "MID-30", 3.0, 2.0, 3.2, 600.0, True, 0.15, is_countersink=False),
+            _make_step(3, "FINAL-36", 3.6, 10.0, 3.8, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=1.0),
+        site_id="IMP-R3A",
+    )
+    assert qc_flip.passed is False
+    assert qc_flip.failure_reasons == ("DIAMETER_STEP_JUMP_EXCEEDED",)
+    assert qc_flip.max_diameter_step_jump_mm_measured == 1.6
+    assert math.isclose(qc_flip.max_area_removal_ratio_measured or 0.0, 8.96 / 12.96, rel_tol=1e-15)
+    diag_flip = guided_osteotomy_sequence_diagnostics(qc_flip, case_tag="r3_flip")
+    assert diag_flip["overall_status"] == "FAIL"
+    assert diag_flip["blocking_reasons"] == ["DIAMETER_STEP_JUMP_EXCEEDED"]
+
+    # 2) 6x jump bypass via five 0.1 mm dummy steps -> FAIL (max_jump=3.0, max_ratio=15/16=0.9375)
+    qc_6x = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-10", 1.0, 10.0, 1.2, 800.0, True, 0.15),
+            _make_step(2, "SH-15", 1.5, 0.1, 1.7, 700.0, True, 0.15),
+            _make_step(3, "SH-20", 2.0, 0.1, 2.2, 700.0, True, 0.15),
+            _make_step(4, "SH-25", 2.5, 0.1, 2.7, 700.0, True, 0.15),
+            _make_step(5, "SH-30", 3.0, 0.1, 3.2, 700.0, True, 0.15),
+            _make_step(6, "SH-35", 3.5, 0.1, 3.7, 700.0, True, 0.15),
+            _make_step(7, "FINAL-40", 4.0, 10.0, 4.2, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=0.5),
+        site_id="IMP-R3B",
+    )
+    assert qc_6x.passed is False
+    assert qc_6x.failure_reasons == ("DIAMETER_STEP_JUMP_EXCEEDED",)
+    assert qc_6x.max_diameter_step_jump_mm_measured == 3.0
+    assert qc_6x.max_area_removal_ratio_measured == 0.9375
+    assert guided_osteotomy_sequence_diagnostics(qc_6x)["overall_status"] == "FAIL"
+
+    # 3) Unpiloted bone plunge: 2.0(1.0)->2.8(1.0)->3.6(10.0) (max_jump=0.8) -> FAIL
+    qc_plunge = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 1.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "SH-28", 2.8, 1.0, 3.0, 700.0, True, 0.15),
+            _make_step(3, "FINAL-36", 3.6, 10.0, 3.8, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=0.8),
+        site_id="IMP-R3C",
+    )
+    assert qc_plunge.passed is False
+    assert qc_plunge.failure_reasons == ("DIAMETER_STEP_JUMP_EXCEEDED",)
+    assert qc_plunge.max_diameter_step_jump_mm_measured == 3.6
+    assert qc_plunge.max_area_removal_ratio_measured == 1.0
+    assert guided_osteotomy_sequence_diagnostics(qc_plunge)["overall_status"] == "FAIL"
+
+    # 4) P2-1 flip: shallow non-CS 2.5(2.0) between 2.0(10) and 3.5(10) reports exact body ratio 33/49
+    qc_ratio = evaluate_guided_osteotomy_sequence_qc(
+        (
+            _make_step(1, "PILOT-20", 2.0, 10.0, 2.2, 800.0, True, 0.15),
+            _make_step(2, "MID-25", 2.5, 2.0, 2.7, 600.0, True, 0.15, is_countersink=False),
+            _make_step(3, "FINAL-35", 3.5, 10.0, 3.7, 600.0, True, 0.15),
+        ),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.0,
+        thresholds=_default_thresholds(max_diameter_step_jump_mm=1.5),
+        site_id="IMP-R3D",
+    )
+    assert qc_ratio.passed is True
+    assert qc_ratio.max_diameter_step_jump_mm_measured == 1.5
+    assert math.isclose(qc_ratio.max_area_removal_ratio_measured or 0.0, 33.0 / 49.0, rel_tol=1e-15)
+    diag_r = guided_osteotomy_sequence_diagnostics(qc_ratio)
+    assert diag_r["overall_status"] == "PASS"
+    assert math.isclose(diag_r["max_area_removal_ratio_measured"], 33.0 / 49.0, rel_tol=1e-15)
+
+    # 5) P3-1: Unicode NFC vs NFD visually identical Vietnamese site_id rejected (even if monkeypatched)
+    s_nfc = unicodedata.normalize("NFC", "răng_46")
+    s_nfd = unicodedata.normalize("NFD", "răng_46")
+    assert s_nfc != s_nfd
+    qc_nfc = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id=s_nfc,
+    )
+    qc_nfd = evaluate_guided_osteotomy_sequence_qc(
+        _valid_4_step_sequence(),
+        planned_implant_diameter_mm=4.0,
+        planned_implant_length_mm=10.0,
+        max_apical_overdrill_allowance_mm=0.5,
+        thresholds=_default_thresholds(),
+        site_id=s_nfd,
+    )
+    with pytest.raises(DrillSequenceQCStepError):
+        guided_osteotomy_sequence_diagnostics([qc_nfc, qc_nfd])
+
+    monkeypatch.setattr(unicodedata, "normalize", lambda form, s: s)
+    with pytest.raises(DrillSequenceQCStepError):
+        guided_osteotomy_sequence_diagnostics([qc_nfc, qc_nfd])

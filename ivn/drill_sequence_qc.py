@@ -469,6 +469,10 @@ def _compute_sequence_metrics(
     slab_max_d_sq: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
 
     non_cs_depths = [depth_fracs[k] for k, st in enumerate(steps) if not st.is_countersink]
+    first_pilot_d_f: Optional[Fraction] = next(
+        (d_fracs[k] for k, st in enumerate(steps) if not st.is_countersink),
+        None,
+    )
     max_non_cs_depth_f: Optional[Fraction] = max(non_cs_depths) if non_cs_depths else None
     max_non_cs_d_f: Optional[Fraction] = (
         max(d_fracs[k] for k, st in enumerate(steps) if not st.is_countersink)
@@ -595,14 +599,32 @@ def _compute_sequence_metrics(
             last_non_cs_d = d_f
         prev_was_valid_cs = cur_is_valid_cs
 
-        # Exact stepped-cylinder incremental volume & non-negative effective annular area at step i.
+        # Exact stepped-cylinder incremental volume, per-slab jump/area-ratio & non-negative annular area.
         step_d_sq_vol_f = Fraction(0)
         step_eff_inc_d_sq_f = Fraction(0)
         for s_idx in range(len(slab_max_d_sq)):
             z_lo = unique_depths[s_idx]
             z_hi = unique_depths[s_idx + 1]
             if z_hi <= dep_f and d_sq_f > slab_max_d_sq[s_idx]:
-                slab_inc_d_sq = d_sq_f - slab_max_d_sq[s_idx]
+                prev_slab_d = slab_max_d[s_idx]
+                prev_slab_d_sq = slab_max_d_sq[s_idx]
+                slab_inc_d_sq = d_sq_f - prev_slab_d_sq
+                if prev_slab_d > 0:
+                    slab_jump_f = d_f - prev_slab_d
+                    slab_ratio_f = slab_inc_d_sq / d_sq_f
+                    if slab_jump_f > max_positive_jump_f:
+                        max_positive_jump_f = slab_jump_f
+                    if slab_jump_f > max_jump_thresh_f:
+                        jump_ok = False
+                    if slab_ratio_f > max_positive_area_ratio_f:
+                        max_positive_area_ratio_f = slab_ratio_f
+                elif i > 0 and (first_pilot_d_f is None or d_f > first_pilot_d_f):
+                    if d_f > max_positive_jump_f:
+                        max_positive_jump_f = d_f
+                    if d_f > max_jump_thresh_f:
+                        jump_ok = False
+                    if Fraction(1) > max_positive_area_ratio_f:
+                        max_positive_area_ratio_f = Fraction(1)
                 if slab_inc_d_sq > step_eff_inc_d_sq_f:
                     step_eff_inc_d_sq_f = slab_inc_d_sq
                 step_d_sq_vol_f += slab_inc_d_sq * (z_hi - z_lo)
