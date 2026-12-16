@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import itertools
 import math
 
 import numpy as np
@@ -21,6 +20,60 @@ _EYE3 = np.eye(3, dtype=np.float64)
 
 class GeometryError(Exception):
     """Lỗi hình học hoặc bất đồng nhất lưới voxel — fail closed."""
+
+
+def _take_exact_seq(seq: object, expected_len: int, label: str) -> list[object]:
+    """Đọc đúng expected_len phần tử bằng vòng lặp tường minh (không gọi __len__/__length_hint__)."""
+    try:
+        it = iter(seq)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise GeometryError(f"{label}: không thể duyệt các phần tử: {exc}") from exc
+    out: list[object] = []
+    for item in it:
+        out.append(item)
+        if len(out) > expected_len:
+            raise GeometryError(
+                f"{label}: cần đúng {expected_len} phần tử, nhận nhiều hơn {expected_len}"
+            )
+    if len(out) != expected_len:
+        raise GeometryError(f"{label}: cần đúng {expected_len} phần tử, nhận {len(out)}")
+    return out
+
+
+def _validate_affine_scalar(cell: object, name: str) -> float:
+    """Kiểm tra đệ quy phần tử vô hướng affine (chặn mảng 0-D bool / object lồng bool / tràn float)."""
+    cur = cell
+    for _ in range(8):
+        if isinstance(cur, (bool, np.bool_)):
+            raise GeometryError(f"{name}: affine không được chứa phần tử bool")
+        if isinstance(cur, np.ndarray):
+            if cur.dtype == np.dtype(bool) or cur.dtype.kind == "b":
+                raise GeometryError(f"{name}: affine không được chứa mảng bool")
+            if cur.dtype.kind in ("c", "U", "S", "V", "M", "m"):
+                raise GeometryError(f"{name}: affine chứa phần tử có dtype không hợp lệ ({cur.dtype})")
+            if cur.ndim != 0:
+                raise GeometryError(
+                    f"{name}: phần tử affine phải là vô hướng số thực, nhận mảng shape={cur.shape}"
+                )
+            cur = cur.item()
+            continue
+        break
+    else:
+        raise GeometryError(f"{name}: phần tử affine lồng quá sâu")
+
+    if isinstance(cur, (bool, np.bool_)) or np.iscomplexobj(cur):
+        raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
+    if not isinstance(cur, (int, float, np.integer, np.floating)):
+        raise GeometryError(
+            f"{name}: phần tử affine phải là số thực hữu hạn, nhận {type(cur).__name__}"
+        )
+    try:
+        val = float(cur)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+    if not math.isfinite(val):
+        raise GeometryError(f"{name}: affine chứa giá trị NaN hoặc Inf")
+    return val
 
 
 def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
@@ -47,43 +100,32 @@ def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
             raise GeometryError(f"{name}: affine có dtype không hợp lệ ({affine.dtype})")
         if affine.shape != (4, 4):
             raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {affine.shape}")
-        if affine.dtype == np.dtype(object):
-            for item in affine.flat:
-                if isinstance(item, (bool, np.bool_)) or np.iscomplexobj(item):
-                    raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
-        try:
-            arr = np.array(affine, dtype=np.float64, copy=True)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+        if affine.dtype == np.dtype(object) or affine.dtype.kind == "O":
+            arr = np.empty((4, 4), dtype=np.float64)
+            for r_idx in range(4):
+                for c_idx in range(4):
+                    arr[r_idx, c_idx] = _validate_affine_scalar(affine[r_idx, c_idx], name)
+        else:
+            try:
+                arr = np.array(affine, dtype=np.float64, copy=True)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise GeometryError(
+                    f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}"
+                ) from exc
     else:
-        try:
-            raw_rows = list(itertools.islice(affine, 5))  # type: ignore[arg-type]
-        except TypeError as exc:
-            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
-        if len(raw_rows) != 4:
-            raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {len(raw_rows)} hàng")
-        parsed_rows: list[list[object]] = []
+        raw_rows = _take_exact_seq(affine, 4, name)
+        arr = np.empty((4, 4), dtype=np.float64)
         for r_idx, row in enumerate(raw_rows):
             if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping)):
                 raise GeometryError(f"{name}[{r_idx}]: hàng affine không hợp lệ")
-            if isinstance(row, np.ndarray) and (row.dtype == np.dtype(bool) or row.dtype.kind == "b"):
-                raise GeometryError(f"{name}[{r_idx}]: affine không được chứa hàng dtype bool")
-            try:
-                cols = list(itertools.islice(row, 5))
-            except TypeError as exc:
-                raise GeometryError(f"{name}[{r_idx}]: hàng affine không hợp lệ: {exc}") from exc
-            if len(cols) != 4:
-                raise GeometryError(
-                    f"{name}: affine phải có shape (4, 4), hàng {r_idx} có {len(cols)} cột"
-                )
-            for cell in cols:
-                if isinstance(cell, (bool, np.bool_)) or np.iscomplexobj(cell):
-                    raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
-            parsed_rows.append(cols)
-        try:
-            arr = np.array(parsed_rows, dtype=np.float64, copy=True)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+            if isinstance(row, np.ndarray):
+                if row.dtype == np.dtype(bool) or row.dtype.kind == "b":
+                    raise GeometryError(f"{name}[{r_idx}]: affine không được chứa hàng dtype bool")
+                if row.dtype.kind in ("c", "U", "S", "V", "M", "m") or row.ndim != 1:
+                    raise GeometryError(f"{name}[{r_idx}]: hàng affine không hợp lệ")
+            cols = _take_exact_seq(row, 4, f"{name}[{r_idx}]")
+            for c_idx, cell in enumerate(cols):
+                arr[r_idx, c_idx] = _validate_affine_scalar(cell, name)
 
     if arr.shape != (4, 4):
         raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {arr.shape}")

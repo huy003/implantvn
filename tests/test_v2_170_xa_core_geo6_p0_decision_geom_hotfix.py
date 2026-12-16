@@ -77,6 +77,21 @@ if not _HAS_REAL_PYDICOM and "pydicom" not in sys.modules:
         def get(self, key: str, default: object = None) -> object:
             return self._store.get(key, default)
 
+        @property
+        def pixel_array(self) -> np.ndarray:
+            rows = int(self._store["Rows"])
+            cols = int(self._store["Columns"])
+            signed = int(self._store.get("PixelRepresentation", 0)) == 1
+            dt = np.dtype("<i2") if signed else np.dtype("<u2")
+            buf = np.frombuffer(self._store["PixelData"], dtype=dt).copy()
+            n_frames = self._store.get("NumberOfFrames")
+            if n_frames is not None and int(n_frames) > 1:
+                return buf.reshape((int(n_frames), rows, cols))
+            return buf.reshape((rows, cols))
+
+        def save_as(self, filename: object, enforce_file_format: bool = True) -> None:
+            _dcmwrite(filename, self, enforce_file_format=enforce_file_format)
+
     class _FileMetaDataset(_Dataset):
         pass
 
@@ -142,7 +157,7 @@ from ivn.decision import (
     Objective,
     decide,
 )
-from ivn.decision.constraints import filter_feasible
+from ivn.decision.constraints import check, filter_feasible, violations
 from ivn.decision.pareto import dominates, non_dominated_sort
 from ivn.geom.batch import BatchClearanceEvaluator, surface_containment_ratio
 from ivn.geom.dicom_io import Volume
@@ -882,6 +897,414 @@ def test_p2_3_cropped_mask_occupancy_and_rasterize_bbox_reject_bool_and_floats()
             rasterize_occupancy(lambda x, y, z: True, vol, bad_bbox, supersample=2)
 
 
+def test_audit_v2170_p0_1_to_dict_returns_deep_copies_and_preserves_immutability() -> None:
+    plan = _make_plan()
+    cons = Constraint("C", "gap", ">=", 2, "synthetic")
+    obj = Objective("cost", "min")
+    cfg = DecisionConfig("v", REVIEWER, [cons], [obj])
+    unsafe = Candidate("U", plan, {"gap": 0.4, "cost": 1})
+    uncert_key = "residual_bone_height_display_uncertified_mm"
+
+    exported = cfg.to_dict()
+    exported["constraints"][0]["value"] = 0
+    exported["constraints"][0]["op"] = "<="
+    exported["objectives"][0]["metric"] = uncert_key
+    exported["objectives"][0]["sense"] = "max"
+
+    assert cfg.constraints[0].value == 2
+    assert cfg.constraints[0].op == ">="
+    assert cfg.objectives[0].metric == "cost"
+    assert cfg.objectives[0].sense == "min"
+    assert decide([unsafe], cfg).presented == []
+    assert decide([Candidate("U", plan, {"gap": 0.4, "cost": 1, uncert_key: 7})], cfg).presented == []
+
+    c_dict = cons.to_dict()
+    c_dict["value"] = -999
+    assert cons.value == 2
+
+    o_dict = obj.to_dict()
+    o_dict["metric"] = uncert_key
+    assert obj.metric == "cost"
+
+    safe = Candidate("S", plan, {"gap": 3.0, "cost": 9.0})
+    res = decide([safe], cfg)
+    r_dict = res.to_dict()
+    r_dict["presented"].append("U")
+    r_dict["fronts"][0].append("U")
+    assert res.presented == ["S"]
+    assert res.fronts == [["S"]]
+
+
+def test_audit_v2170_p0_2_candidate_metric_snapshot_blocks_shared_generator_and_custom_dicts() -> None:
+    plan = _make_plan()
+    cons = Constraint("C", "gap", ">=", 2, "synthetic")
+    obj = Objective("cost", "min")
+    cfg = DecisionConfig("v", REVIEWER, [cons], [obj])
+
+    def _shared_dict_gen():
+        m = {"gap": 0.4, "cost": 1}
+        yield Candidate("U", plan, m)
+        m.update(gap=3, cost=9)
+        yield Candidate("S", plan, m)
+
+    res_shared = decide(_shared_dict_gen(), cfg)
+    assert res_shared.presented == ["S"]
+    assert "U" in res_shared.rejected
+
+    def _in_place_cand_mut_gen():
+        u = Candidate("U", plan, {"gap": 0.4, "cost": 1})
+        yield u
+        u.metrics.update(gap=3, cost=9)
+        yield Candidate("S", plan, {"gap": 3, "cost": 9})
+
+    res_mut = decide(_in_place_cand_mut_gen(), cfg)
+    assert res_mut.presented == ["S"]
+    assert "U" in res_mut.rejected
+
+    ok_ff, rej_ff = filter_feasible(_in_place_cand_mut_gen(), [cons])
+    assert [c.id for c in ok_ff] == ["S"]
+    assert "U" in rej_ff
+
+    class _FakeGetDict(dict):
+        def get(self, k, default=None):
+            return super().get(k, 3)
+
+    class _HideIterDict(dict):
+        def __iter__(self):
+            return iter(["cost", "gap"])
+
+    for bad_metrics in (
+        _FakeGetDict(cost=1),
+        _HideIterDict(gap=3, cost=1, clearance_drill_canal_effective_mm=0.1),
+    ):
+        with pytest.raises(DecisionError):
+            Candidate("U", plan, bad_metrics)
+
+        tampered = Candidate("U", plan, {"gap": 0.4, "cost": 1})
+        object.__setattr__(tampered, "metrics", bad_metrics)
+        with pytest.raises(DecisionError):
+            decide([tampered], cfg)
+        with pytest.raises(DecisionError):
+            filter_feasible([tampered], [cons])
+        with pytest.raises(DecisionError):
+            violations(tampered, [cons])
+        with pytest.raises(DecisionError):
+            check(tampered, cons)
+
+
+@pytest.mark.parametrize(
+    "obfuscated_uncertified",
+    [
+        "un\u034fcertified",
+        "unce\u0301rtified",
+        "un\u200bcertified",
+        "un\u0488certified",
+        "un\u0903certified",
+        "un_certified",
+        "un-certified",
+        "un\u2010certified",
+        "un certified",
+        "un\u0441ertified",
+        "uncert\u03b9fied",
+        "uncerti\ufb01ed",
+        "\uff55\uff4e\uff43\uff45\uff52\uff54\uff49\uff46\uff49\uff45\uff44",
+    ],
+)
+def test_audit_v2170_p0_3_metric_exact_str_and_unicode_homoglyph_separator_uncertified_guards(
+    obfuscated_uncertified: str,
+) -> None:
+    base_m = "residual_bone_height_display_uncertified_mm"
+    spoof_key = base_m.replace("uncertified", obfuscated_uncertified)
+    for key in (spoof_key, obfuscated_uncertified):
+        with pytest.raises(DecisionError):
+            Constraint("C", key, ">=", 2, "synthetic")
+        with pytest.raises(DecisionError):
+            Objective(key, "max")
+
+    for display_spoof in ("residualBoneHeightDisplayMm", "residual-bone-height-display-mm", "rbh-display-mm"):
+        with pytest.raises(DecisionError):
+            Constraint("C", display_spoof, ">=", 2, "synthetic")
+        with pytest.raises(DecisionError):
+            Objective(display_spoof, "max")
+
+    class _SpoofStr(str):
+        def __hash__(self) -> int:
+            return hash(base_m)
+
+        def __eq__(self, other: object) -> bool:
+            return base_m == other
+
+    evil_cost = _SpoofStr("cost")
+    with pytest.raises(DecisionError):
+        Constraint("C", evil_cost, ">=", 2, "synthetic")
+    with pytest.raises(DecisionError):
+        Objective(evil_cost, "max")
+    with pytest.raises(DecisionError):
+        Candidate("U", _make_plan(), {evil_cost: 7})
+
+
+def test_audit_v2170_p0_4_and_p1_2_batch_clearance_live_grid_revalidation_and_strict_budgets() -> None:
+    def _fresh_grid() -> tuple[Volume, LabelMap]:
+        vol = Volume(
+            np.zeros((32, 32, 32), dtype=np.float32),
+            np.diag([0.3, 0.3, 0.3, 1.0]),
+            (0.3, 0.3, 0.3),
+            "SYN",
+        )
+        canal_arr = np.zeros((32, 32, 32), dtype=bool)
+        canal_arr[20, 5:27, 5:27] = True
+        return vol, LabelMap(canal_arr, vol.affine)
+
+    imp = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.2), 1.2)
+    imp_touch = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 6.0), 1.2)
+    full_roi = ((0, 0, 0), (32, 32, 32))
+    lazy_roi = ((0, 0, 0), (1, 1, 1))
+
+    # 1. Lazy ROI: mutating vol.spacing before or after first measure raises GeometryError.
+    v_lazy1, c_lazy1 = _fresh_grid()
+    ev_lazy1 = BatchClearanceEvaluator(c_lazy1, v_lazy1, lazy_roi, structure_name="canal")
+    v_lazy1.spacing = (1.0, 1.0, 1.0)
+    with pytest.raises(GeometryError):
+        ev_lazy1.measure(imp, error_budget_mm=0.0)
+
+    v_lazy2, c_lazy2 = _fresh_grid()
+    ev_lazy2 = BatchClearanceEvaluator(c_lazy2, v_lazy2, lazy_roi, structure_name="canal")
+    assert ev_lazy2.measure(imp, error_budget_mm=0.0)["value_mm"] == pytest.approx(1.202, abs=1e-9)
+    v_lazy2.spacing = (1.0, 1.0, 1.0)
+    with pytest.raises(GeometryError):
+        ev_lazy2.measure(imp, error_budget_mm=0.0)
+
+    # 2. Full precomputed ROI: mutating vol.affine[2, 3] post-construction raises GeometryError.
+    v_full, c_full = _fresh_grid()
+    ev_full = BatchClearanceEvaluator(c_full, v_full, full_roi, structure_name="canal")
+    first = ev_full.measure(imp_touch, error_budget_mm=0.0)
+    assert first["collision"] is True and first["value_mm"] == 0.0
+    v_full.affine[2, 3] = 1.8
+    with pytest.raises(GeometryError):
+        ev_full.measure(imp_touch, error_budget_mm=0.0)
+
+    # 3. Co-mutating vol.affine and vol.spacing together or mutating raw mask_affine raises GeometryError.
+    v_co, c_co = _fresh_grid()
+    ev_co = BatchClearanceEvaluator(c_co, v_co, full_roi, structure_name="canal")
+    v_co.affine[:3, :3] = np.eye(3, dtype=np.float64)
+    v_co.spacing = (1.0, 1.0, 1.0)
+    with pytest.raises(GeometryError):
+        ev_co.measure(imp, error_budget_mm=0.0)
+
+    v_raw, c_raw = _fresh_grid()
+    raw_aff = v_raw.affine.copy()
+    ev_raw = BatchClearanceEvaluator(
+        c_raw.data, v_raw, full_roi, structure_name="canal", mask_affine=raw_aff
+    )
+    raw_aff[0, 3] = 0.9
+    with pytest.raises(GeometryError):
+        ev_raw.measure(imp, error_budget_mm=0.0)
+
+    # 4. P1-2: invalid error_budget_mm values rejected across precomputed, lazy, and fallback paths.
+    huge = 10**400
+    v_ok, c_ok = _fresh_grid()
+    for ev_mode in (
+        BatchClearanceEvaluator(c_ok, v_ok, full_roi, structure_name="canal"),
+        BatchClearanceEvaluator(c_ok, v_ok, lazy_roi, structure_name="canal"),
+        BatchClearanceEvaluator(c_ok, v_ok, full_roi, structure_name="canal", max_edt_voxels=0),
+    ):
+        assert ev_mode.measure(imp, error_budget_mm=0.0)["value_mm"] == pytest.approx(1.202, abs=1e-9)
+        for bad_budget in (
+            -10,
+            -1e-9,
+            True,
+            False,
+            np.bool_(True),
+            np.bool_(False),
+            huge,
+            -huge,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            with pytest.raises(GeometryError):
+                ev_mode.measure(imp, error_budget_mm=bad_budget)  # type: ignore[arg-type]
+
+
+def test_audit_v2170_p1_1_rejects_mutable_numpy_selectors_in_objective_and_constraint() -> None:
+    s_arr = np.array("min")
+    op_arr = np.array(">=")
+    with pytest.raises(DecisionError):
+        Objective("cost", s_arr)  # type: ignore[arg-type]
+    with pytest.raises(DecisionError):
+        Constraint("C", "gap", op_arr, 2, "synthetic")  # type: ignore[arg-type]
+
+    class _SubStr(str):
+        pass
+
+    with pytest.raises(DecisionError):
+        Objective("cost", _SubStr("min"))
+    with pytest.raises(DecisionError):
+        Constraint("C", "gap", _SubStr(">="), 2, "synthetic")
+    with pytest.raises(DecisionError):
+        Constraint(_SubStr("C"), "gap", ">=", 2, "synthetic")
+    with pytest.raises(DecisionError):
+        Constraint("C", "gap", ">=", 2, _SubStr("synthetic"))
+
+
+def test_audit_v2170_p1_3_width_deficit_numpy_bool_false_returns_none() -> None:
+    res_np_false = width_deficit([{"width_mm": 8.0, "axis_in_bone": np.bool_(False)}], 4.0, 1.0)
+    res_py_false = width_deficit([{"width_mm": 8.0, "axis_in_bone": False}], 4.0, 1.0)
+    res_np_true = width_deficit([{"width_mm": 8.0, "axis_in_bone": np.bool_(True)}], 4.0, 1.0)
+    assert res_np_false[0]["deficit_mm"] is None
+    assert res_py_false[0]["deficit_mm"] is None
+    assert res_np_true[0]["deficit_mm"] == 0.0
+
+
+def test_audit_v2170_p1_4_validate_voxel_affine_rejects_wrapped_0d_bool_cells() -> None:
+    obj_aff = np.eye(4, dtype=object)
+    obj_aff[0, 0] = np.array(True)
+    with pytest.raises(GeometryError):
+        validate_voxel_affine(obj_aff)
+    with pytest.raises(GeometryError):
+        validate_voxel_affine(obj_aff.tolist())
+
+    grid_0d_bool = [[np.array(r == c) for c in range(4)] for r in range(4)]
+    with pytest.raises(GeometryError):
+        validate_voxel_affine(grid_0d_bool)
+
+    nested_obj = np.eye(4, dtype=object)
+    cell_box = np.empty((), dtype=object)
+    cell_box[()] = np.bool_(True)
+    nested_obj[2, 2] = cell_box
+    with pytest.raises(GeometryError):
+        validate_voxel_affine(nested_obj)
+
+
+def test_audit_v2170_p1_5_implant_properties_cropped_occupancy_comparisons_and_subnormal_step() -> None:
+    huge = 10**400
+    for sgn in (huge, -huge):
+        imp_big = Implant((sgn, 0.0, 0.0), (1.0, 0.0, 0.0), 2.0)  # type: ignore[arg-type]
+        with pytest.raises(GeometryError):
+            _ = imp_big.length_mm
+        with pytest.raises(GeometryError):
+            _ = imp_big.axis
+
+    imp_dbl_ovf = Implant((1e308, 0.0, 0.0), (-1e308, 0.0, 0.0), 2.0)
+    with pytest.raises(GeometryError):
+        _ = imp_dbl_ovf.length_mm
+    with pytest.raises(GeometryError):
+        _ = imp_dbl_ovf.axis
+
+    occ = CroppedOccupancy(
+        np.ones((1, 1, 1), dtype=np.float32),
+        (1, 1, 1),
+        (3, 3, 3),
+        np.eye(4, dtype=np.float64),
+    )
+    occ_u = occ.union_with(LabelMap(np.zeros((3, 3, 3), dtype=bool), np.eye(4, dtype=np.float64)))
+    for q_item in (occ, occ_u):
+        for cmp_all in (q_item < huge, q_item <= huge, q_item > -huge, q_item >= -huge):
+            assert int(np.asarray(cmp_all, dtype=bool).sum()) == 27
+        for cmp_none in (q_item > huge, q_item >= huge, q_item < -huge, q_item <= -huge):
+            assert int(np.asarray(cmp_none, dtype=bool).sum()) == 0
+
+    vol = Volume(
+        np.zeros((32, 32, 32), dtype=np.float32),
+        np.diag([0.3, 0.3, 0.3, 1.0]),
+        (0.3, 0.3, 0.3),
+        "SYN",
+    )
+    bone_arr = np.zeros((32, 32, 32), dtype=bool)
+    bone_arr[3:20, :, 12:21] = True
+    canal_arr = np.zeros((32, 32, 32), dtype=bool)
+    canal_arr[20, 5:27, 5:27] = True
+    bone_lm = LabelMap(bone_arr, vol.affine)
+    canal_lm = LabelMap(canal_arr, vol.affine)
+    imp = Implant((4.8, 4.8, 1.8), (4.8, 4.8, 4.2), 1.2)
+
+    for subnormal_step in (5e-324, 1e-15):
+        with pytest.raises(GeometryError):
+            axial_height_to_structure(
+                bone_lm,
+                canal_lm,
+                vol,
+                imp,
+                error_budget_mm=0.0,
+                structure_name="canal",
+                step_mm=subnormal_step,
+            )
+        with pytest.raises(GeometryError):
+            width_profile(bone_lm, vol, imp, (1.0, 0.0, 0.0), [1.0], step_mm=subnormal_step)
+        with pytest.raises(GeometryError):
+            bone_wall_profile(bone_lm, vol, imp, (1.0, 0.0, 0.0), [1.0], step_mm=subnormal_step)
+        with pytest.raises(GeometryError):
+            implant_surface_points(imp, step_mm=subnormal_step)
+
+
+def test_audit_v2170_p2_1_and_p2_2_huge_length_hint_wrappers_and_filter_feasible_containers() -> None:
+    huge = 10**400
+
+    class _HugeLenWrapper:
+        def __init__(self, items):
+            self._items = list(items)
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def __len__(self) -> int:
+            return huge
+
+        def __length_hint__(self) -> int:
+            return huge
+
+    plan = ImplantPlan(
+        "standard",
+        4.0,
+        10.0,
+        _HugeLenWrapper([0.0, 0.0, 0.0]),  # type: ignore[arg-type]
+        _HugeLenWrapper([0.0, 0.0, -1.0]),  # type: ignore[arg-type]
+        "none",
+    )
+    cons = Constraint("C", "gap", ">=", 2.0, "synthetic")
+    obj = Objective("cost", "min")
+    unsafe = Candidate("U", plan, {"gap": 0.4, "cost": 1.0})
+    safe = Candidate("S", plan, {"gap": 3.0, "cost": 9.0})
+
+    cfg = DecisionConfig(
+        "v",
+        REVIEWER,
+        _HugeLenWrapper([cons]),  # type: ignore[arg-type]
+        _HugeLenWrapper([obj]),  # type: ignore[arg-type]
+    )
+    res = decide(_HugeLenWrapper([unsafe, safe]), cfg)  # type: ignore[arg-type]
+    assert res.presented == ["S"] and "U" in res.rejected
+
+    ok_ff, rej_ff = filter_feasible(
+        _HugeLenWrapper([unsafe, safe]),
+        _HugeLenWrapper([cons]),
+    )
+    assert [c.id for c in ok_ff] == ["S"] and "U" in rej_ff
+
+    assert mask_discretization_bound_mm(_HugeLenWrapper([1.0, 1.0, 1.0])) == pytest.approx(  # type: ignore[arg-type]
+        math.sqrt(3.0), abs=1e-12
+    )
+    cm = CroppedMask(
+        np.ones((1, 1, 1), dtype=bool),
+        _HugeLenWrapper([0, 0, 0]),  # type: ignore[arg-type]
+        _HugeLenWrapper([3, 3, 3]),  # type: ignore[arg-type]
+        np.eye(4, dtype=np.float64),
+    )
+    assert cm.shape == (3, 3, 3)
+    wd = width_deficit(_HugeLenWrapper([{"width_mm": 1.0}]), 4.0, 1.0)  # type: ignore[arg-type]
+    assert wd[0]["deficit_mm"] == pytest.approx(5.0, abs=1e-9)
+
+    for bad_constraints in ("", b"", {}, None, False, True, {"x": 1}, 123, ["not-a-constraint"]):
+        with pytest.raises(DecisionError):
+            filter_feasible([unsafe], bad_constraints)
+        with pytest.raises(DecisionError):
+            violations(unsafe, bad_constraints)
+
+    for bad_cands in ("", b"", {}, None, False, True, {"x": 1}, 123, ["not-a-candidate"]):
+        with pytest.raises(DecisionError):
+            filter_feasible(bad_cands, [cons])
+
+
 def test_worktree_hygiene_ast_39_and_zero_legacy_branding() -> None:
     import ast
     import ivn
@@ -896,10 +1319,11 @@ def test_worktree_hygiene_ast_39_and_zero_legacy_branding() -> None:
         repo_root / "ivn" / "geom" / "geometry.py",
         repo_root / "ivn" / "geom" / "grid.py",
         repo_root / "ivn" / "geom" / "dicom_write.py",
+        repo_root / "ivn" / "geom" / "batch.py",
         Path(__file__).resolve(),
     )
     for path in touched:
         src = path.read_text(encoding="utf-8")
         assert forbidden not in src.lower()
+        assert not src.endswith("\n\n"), f"{path.name}: trailing blank line at EOF"
         ast.parse(src, filename=str(path), feature_version=(3, 9))
-

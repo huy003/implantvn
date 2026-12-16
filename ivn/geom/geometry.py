@@ -27,7 +27,54 @@ _MAX_EDT_VOXELS = 1_000_000    # ~20 MiB peak với _edt_3d_low_mem (~20 B/voxel
 _SLAB_MAX_VOXELS = 1_000_000   # ~1 MiB bool / ~4 MiB float32 mỗi lát cắt z
 _OCC_SLAB_VOXELS = 200_000     # ~14 MiB peak float64 tạm trong rasterize_occupancy
 _SLICE_EDT_VEC_MAX_VOXELS = 200_000
+_MAX_GEOM_SEQ_ITEMS = 2_000_000
+_MAX_SURFACE_SAMPLE_POINTS = 10_000_000
 _FOV_INDEX_EPS = 1e-6
+
+
+def _take_exact_items(value: object, expected_len: int, name: str) -> list[object]:
+    """Đọc đúng expected_len phần tử bằng vòng lặp tường minh (không gọi __len__/__length_hint__)."""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GeometryError(
+            f"{name}: cần dãy {expected_len} phần tử, nhận {type(value).__name__}"
+        )
+    try:
+        it = iter(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise GeometryError(
+            f"{name}: cần dãy {expected_len} phần tử, nhận {type(value).__name__}"
+        ) from exc
+    out: list[object] = []
+    for item in it:
+        out.append(item)
+        if len(out) > expected_len:
+            raise GeometryError(
+                f"{name}: cần đúng {expected_len} phần tử, nhận nhiều hơn {expected_len}"
+            )
+    if len(out) != expected_len:
+        raise GeometryError(f"{name}: cần đúng {expected_len} phần tử, nhận {len(out)}")
+    return out
+
+
+def _materialize_geom_list(
+    value: object,
+    name: str,
+    *,
+    max_items: int = _MAX_GEOM_SEQ_ITEMS,
+) -> list[object]:
+    """Đọc iterable sang list bằng vòng lặp tường minh (tránh OverflowError từ __len__ lớn)."""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GeometryError(f"{name}: cần dãy hợp lệ, nhận {type(value).__name__}")
+    try:
+        it = iter(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise GeometryError(f"{name}: cần iterable hợp lệ, nhận {type(value).__name__}") from exc
+    out: list[object] = []
+    for item in it:
+        out.append(item)
+        if len(out) > max_items:
+            raise GeometryError(f"{name}: số phần tử vượt giới hạn an toàn ({max_items})")
+    return out
 
 
 @dataclass(frozen=True)
@@ -39,12 +86,24 @@ class Implant:
 
     @property
     def length_mm(self) -> float:
-        return float(np.linalg.norm(np.subtract(self.apex_lps, self.entry_lps)))
+        entry = _validate_vec3(self.entry_lps, "Implant.entry_lps")
+        apex = _validate_vec3(self.apex_lps, "Implant.apex_lps")
+        with np.errstate(over="ignore", invalid="ignore"):
+            length = float(np.linalg.norm(apex - entry))
+        if not math.isfinite(length):
+            raise GeometryError("Implant.length_mm: chiều dài implant tràn miền số thực hữu hạn")
+        return length
 
     @property
     def axis(self) -> np.ndarray:
-        v = np.subtract(self.apex_lps, self.entry_lps)
-        return v / np.linalg.norm(v)
+        entry = _validate_vec3(self.entry_lps, "Implant.entry_lps")
+        apex = _validate_vec3(self.apex_lps, "Implant.apex_lps")
+        with np.errstate(over="ignore", invalid="ignore"):
+            diff = apex - entry
+            length = float(np.linalg.norm(diff))
+        if not math.isfinite(length) or length <= 1e-9:
+            raise GeometryError("Implant.axis: trục implant suy biến hoặc tràn miền hữu hạn")
+        return diff / length
 
 
 def _validate_int_vec3(value: object, name: str) -> tuple[int, int, int]:
@@ -58,12 +117,7 @@ def _validate_int_vec3(value: object, name: str) -> tuple[int, int, int]:
             raise GeometryError(f"{name}: cần shape (3,), nhận {value.shape}")
         seq = value.tolist()
     else:
-        try:
-            seq = list(value)  # type: ignore[arg-type]
-        except TypeError as exc:
-            raise GeometryError(f"{name}: phải gồm 3 số nguyên, nhận {type(value).__name__}") from exc
-        if len(seq) != 3:
-            raise GeometryError(f"{name}: phải gồm đúng 3 số nguyên, nhận {len(seq)}")
+        seq = _take_exact_items(value, 3, name)
     out: list[int] = []
     for idx, item in enumerate(seq):
         if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
@@ -109,7 +163,7 @@ def _slice_cropped_bool_3d(
     if len(keys) > 3:
         return None
     for k in keys:
-        if isinstance(k, bool) or not isinstance(k, (int, np.integer, slice)):
+        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer, slice)):
             return None
 
     padded = keys + (slice(None),) * (3 - len(keys))
@@ -399,12 +453,18 @@ class CroppedOccupancy:
             arr = arr.astype(dtype)
         return arr
 
-    def __ge__(self, other):
+    @staticmethod
+    def _coerce_cmp_scalar(other: object) -> float | None:
         if not isinstance(other, (bool, np.bool_)) and isinstance(other, (int, float, np.number)):
             try:
-                val = float(other)
+                return float(other)
             except OverflowError:
-                val = math.copysign(math.inf, -1.0 if other < 0 else 1.0)
+                return -math.inf if int(other) < 0 else math.inf  # type: ignore[arg-type]
+        return None
+
+    def __ge__(self, other):
+        val = self._coerce_cmp_scalar(other)
+        if val is not None:
             if self.base_mask is None and val > 0.0:
                 return CroppedMask(
                     data=(self.data >= val),
@@ -417,14 +477,15 @@ class CroppedOccupancy:
                 if self.data.size > 0:
                     out[self.bbox_slices] |= self.data >= val
                 return out
-        return self.to_dense() >= other
+            return self.to_dense() >= val
+        try:
+            return self.to_dense() >= other
+        except OverflowError as exc:
+            raise GeometryError("CroppedOccupancy.__ge__: giá trị so sánh tràn miền số thực") from exc
 
     def __gt__(self, other):
-        if not isinstance(other, (bool, np.bool_)) and isinstance(other, (int, float, np.number)):
-            try:
-                val = float(other)
-            except OverflowError:
-                val = math.copysign(math.inf, -1.0 if other < 0 else 1.0)
+        val = self._coerce_cmp_scalar(other)
+        if val is not None:
             if self.base_mask is None and val >= 0.0:
                 return CroppedMask(
                     data=(self.data > val),
@@ -437,13 +498,29 @@ class CroppedOccupancy:
                 if self.data.size > 0:
                     out[self.bbox_slices] |= self.data > val
                 return out
-        return self.to_dense() > other
+            return self.to_dense() > val
+        try:
+            return self.to_dense() > other
+        except OverflowError as exc:
+            raise GeometryError("CroppedOccupancy.__gt__: giá trị so sánh tràn miền số thực") from exc
 
     def __le__(self, other):
-        return self.to_dense() <= other
+        val = self._coerce_cmp_scalar(other)
+        if val is not None:
+            return self.to_dense() <= val
+        try:
+            return self.to_dense() <= other
+        except OverflowError as exc:
+            raise GeometryError("CroppedOccupancy.__le__: giá trị so sánh tràn miền số thực") from exc
 
     def __lt__(self, other):
-        return self.to_dense() < other
+        val = self._coerce_cmp_scalar(other)
+        if val is not None:
+            return self.to_dense() < val
+        try:
+            return self.to_dense() < other
+        except OverflowError as exc:
+            raise GeometryError("CroppedOccupancy.__lt__: giá trị so sánh tràn miền số thực") from exc
 
     def __repr__(self) -> str:
         return (
@@ -672,22 +749,17 @@ def _validate_non_negative_float(value: object, name: str) -> float:
 
 def _validate_vec3(value: object, name: str) -> np.ndarray:
     """Kiểm tra vector 3 phần tử thực hữu hạn (không bool/complex) và trả ndarray float64 (3,)."""
-    if value is None or isinstance(value, (str, bytes)):
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_)):
         raise GeometryError(f"{name}: cần vector 3 phần tử, nhận {type(value).__name__}")
     if isinstance(value, np.ndarray):
-        if value.dtype == np.dtype(bool) or np.iscomplexobj(value):
+        if value.dtype == np.dtype(bool) or value.dtype.kind == "b" or np.iscomplexobj(value):
             raise GeometryError(f"{name}: không chấp nhận mảng bool hoặc số phức")
         if value.shape != (3,):
             raise GeometryError(f"{name}: cần shape (3,), nhận {value.shape}")
         raw = value.tolist()
         items = (raw[0], raw[1], raw[2])
     else:
-        try:
-            seq = list(value)  # type: ignore[arg-type]
-        except TypeError as exc:
-            raise GeometryError(f"{name}: cần dãy 3 phần tử, nhận {type(value).__name__}") from exc
-        if len(seq) != 3:
-            raise GeometryError(f"{name}: cần đúng 3 phần tử, nhận {len(seq)}")
+        seq = _take_exact_items(value, 3, name)
         items = (seq[0], seq[1], seq[2])
     return np.array(
         [
@@ -738,8 +810,9 @@ def _validate_implant(imp: Implant) -> tuple[np.ndarray, np.ndarray, np.ndarray,
     entry = _validate_vec3(imp.entry_lps, "imp.entry_lps")
     apex = _validate_vec3(imp.apex_lps, "imp.apex_lps")
     diameter = _validate_positive_float(imp.diameter_mm, "imp.diameter_mm")
-    diff = apex - entry
-    length = float(np.linalg.norm(diff))
+    with np.errstate(over="ignore", invalid="ignore"):
+        diff = apex - entry
+        length = float(np.linalg.norm(diff))
     if not math.isfinite(length) or length <= 1e-9:
         raise GeometryError("imp: chiều dài implant phải > 0 (entry_lps trùng apex_lps)")
     axis = diff / length
@@ -878,6 +951,8 @@ def implant_surface_points(imp: Implant, step_mm: float = 0.1) -> np.ndarray:
         n_rad = max(2, int(r / step) + 1)
     except OverflowError as exc:
         raise GeometryError("implant_surface_points: mật độ lấy mẫu tràn giới hạn số nguyên") from exc
+    if n_ang * (n_len + 2 * n_rad) > _MAX_SURFACE_SAMPLE_POINTS:
+        raise GeometryError("implant_surface_points: step_mm quá nhỏ vượt giới hạn điểm lấy mẫu")
     ang = np.linspace(0, 2 * np.pi, n_ang, endpoint=False)
     ring = np.cos(ang)[:, None] * u + np.sin(ang)[:, None] * w
     ts = np.linspace(0, 1, n_len)
@@ -1364,6 +1439,8 @@ def width_profile(
         raise GeometryError("max_half_mm / step_mm tràn giới hạn số nguyên") from exc
     if n_half < 1:
         raise GeometryError(f"max_half_mm ({max_half}) phải >= step_mm ({step})")
+    if n_half > _MAX_GEOM_SEQ_ITEMS:
+        raise GeometryError("max_half_mm / step_mm vượt quá giới hạn điểm lấy mẫu an toàn")
 
     bl_raw = _validate_vec3(bl_dir_lps, "bl_dir_lps")
     bl = bl_raw - float(np.dot(bl_raw, axis)) * axis   # chiếu về mặt phẳng trực giao trục
@@ -1372,14 +1449,10 @@ def width_profile(
         raise GeometryError("bl_dir_lps không hợp lệ hoặc song song trục implant")
     bl /= norm_bl
 
-    if depths_mm is None or isinstance(depths_mm, (str, bytes)):
-        raise GeometryError(f"depths_mm: cần dãy độ sâu số thực, nhận {type(depths_mm).__name__}")
-    try:
-        dep_values = [_validate_finite_float(dep, "depths_mm") for dep in depths_mm]
-    except TypeError as exc:
-        raise GeometryError(
-            f"depths_mm: cần iterable các độ sâu số thực, nhận {type(depths_mm).__name__}"
-        ) from exc
+    raw_depths = _materialize_geom_list(depths_mm, "depths_mm")
+    dep_values: list[float] = []
+    for dep in raw_depths:
+        dep_values.append(_validate_finite_float(dep, "depths_mm"))
 
     nk, nj, ni = bone_mask.shape
     max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
@@ -1458,6 +1531,8 @@ def bone_wall_profile(
         raise GeometryError("max_half_mm / step_mm tràn giới hạn số nguyên") from exc
     if n_half < 1:
         raise GeometryError(f"max_half_mm ({max_half}) phải >= step_mm ({step})")
+    if n_half > _MAX_GEOM_SEQ_ITEMS:
+        raise GeometryError("max_half_mm / step_mm vượt quá giới hạn điểm lấy mẫu an toàn")
 
     bl_raw = _validate_vec3(bl_dir_lps, "bl_dir_lps")
     bl = bl_raw - float(np.dot(bl_raw, axis)) * axis
@@ -1466,14 +1541,10 @@ def bone_wall_profile(
         raise GeometryError("bl_dir_lps không hợp lệ hoặc song song trục implant")
     bl /= norm_bl
 
-    if depths_mm is None or isinstance(depths_mm, (str, bytes)):
-        raise GeometryError(f"depths_mm: cần dãy độ sâu số thực, nhận {type(depths_mm).__name__}")
-    try:
-        dep_values = [_validate_finite_float(dep, "depths_mm") for dep in depths_mm]
-    except TypeError as exc:
-        raise GeometryError(
-            f"depths_mm: cần iterable các độ sâu số thực, nhận {type(depths_mm).__name__}"
-        ) from exc
+    raw_depths = _materialize_geom_list(depths_mm, "depths_mm")
+    dep_values: list[float] = []
+    for dep in raw_depths:
+        dep_values.append(_validate_finite_float(dep, "depths_mm"))
 
     nk, nj, ni = bone_mask.shape
     max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
@@ -1682,9 +1753,20 @@ def _trace_axial_bone_height(
 
     # Lưới tham số tia neo chính xác tại t = 0.0 (chỉ số idx0); nửa tia tiến t >= 0
     # trùng khớp bit-for-bit giữa hai chế độ walk_back_to_crest=False/True.
-    n_pos = int(math.floor(max(0.0, t_fov_max) / step))
+    pos_ratio = max(0.0, t_fov_max) / step
+    neg_ratio = max(0.0, -t_fov_min) / step if walk_back_to_crest else 0.0
+    if not (math.isfinite(pos_ratio) and math.isfinite(neg_ratio)):
+        raise GeometryError("step_mm quá nhỏ gây tràn số điểm lấy mẫu dọc tia")
+    try:
+        n_pos = int(math.floor(pos_ratio))
+        n_neg = int(math.floor(neg_ratio)) if walk_back_to_crest else 0
+    except OverflowError as exc:
+        raise GeometryError("step_mm quá nhỏ gây tràn số điểm lấy mẫu dọc tia") from exc
+    if n_pos + n_neg > _MAX_GEOM_SEQ_ITEMS:
+        raise GeometryError(
+            f"step_mm ({step}) quá nhỏ: số điểm lấy mẫu ({n_pos + n_neg + 1}) vượt giới hạn an toàn"
+        )
     if walk_back_to_crest:
-        n_neg = int(math.floor(max(0.0, -t_fov_min) / step))
         ts = np.arange(-n_neg, n_pos + 1, dtype=np.float64) * step
         idx0 = n_neg
         if t_fov_min < ts[0] - 1e-9:
@@ -2012,12 +2094,7 @@ def width_deficit(profile: list[dict], implant_diameter_mm: float, min_wall_mm: 
     req = diam + 2.0 * wall
     if not math.isfinite(req):
         raise GeometryError("required_mm vượt miền số thực hữu hạn")
-    if profile is None or isinstance(profile, (str, bytes, bytearray, Mapping)):
-        raise GeometryError(f"profile: cần dãy các bản ghi độ sâu, nhận {type(profile).__name__}")
-    try:
-        rows = list(profile)
-    except TypeError as exc:
-        raise GeometryError(f"profile: cần iterable các bản ghi độ sâu, nhận {type(profile).__name__}") from exc
+    rows = _materialize_geom_list(profile, "profile")
 
     out = []
     for idx, p in enumerate(rows):
@@ -2032,7 +2109,8 @@ def width_deficit(profile: list[dict], implant_diameter_mm: float, min_wall_mm: 
         w_val: float | None = None
         if w is not None:
             w_val = _validate_non_negative_float(w, f"profile[{idx}].width_mm")
-        deficit = None if (w_val is None or axis_in_bone is False) else round(max(0.0, req - w_val), 3)
+        axis_outside_bone = axis_in_bone is not None and (bool(axis_in_bone) is False)
+        deficit = None if (w_val is None or axis_outside_bone) else round(max(0.0, req - w_val), 3)
         out.append({**p, "required_mm": req, "deficit_mm": deficit})
     return out
 
@@ -2058,18 +2136,11 @@ def rasterize_occupancy(
         raise GeometryError(f"supersample phải là số nguyên trong [1, 256], nhận {supersample!r}")
     ss = int(supersample)
 
-    if bbox_lps is None or isinstance(bbox_lps, (str, bytes, bytearray, Mapping, bool, np.bool_)):
-        raise GeometryError("bbox_lps: phải gồm 2 điểm 3D (min_lps, max_lps)")
     if isinstance(bbox_lps, np.ndarray) and (
         bbox_lps.dtype == np.dtype(bool) or bbox_lps.dtype.kind == "b"
     ):
         raise GeometryError("bbox_lps: không chấp nhận mảng bool")
-    try:
-        bbox_seq = list(bbox_lps)
-    except TypeError as exc:
-        raise GeometryError("bbox_lps: phải gồm 2 điểm 3D (min_lps, max_lps)") from exc
-    if len(bbox_seq) != 2:
-        raise GeometryError(f"bbox_lps: phải gồm đúng 2 điểm 3D, nhận {len(bbox_seq)}")
+    bbox_seq = _take_exact_items(bbox_lps, 2, "bbox_lps")
     p0 = _validate_vec3(bbox_seq[0], "bbox_lps[0]")
     p1 = _validate_vec3(bbox_seq[1], "bbox_lps[1]")
     x0, y0, z0 = float(p0[0]), float(p0[1]), float(p0[2])

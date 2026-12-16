@@ -120,7 +120,18 @@ def write_multiframe_ct(
     if arr.ndim != 3 or arr.dtype.kind not in "iu" or arr.dtype.itemsize != 2:
         raise ValueError("frames phải là mảng int16/uint16 [n, rows, cols]")
     n, rows, cols = arr.shape
-    if len(positions) != n:
+    if positions is None or isinstance(positions, (str, bytes, bytearray)):
+        raise ValueError("positions phải có n phần tử")
+    try:
+        pos_it = iter(positions)
+    except TypeError as exc:
+        raise ValueError("positions phải có n phần tử") from exc
+    pos_list = []
+    for p_item in pos_it:
+        pos_list.append(p_item)
+        if len(pos_list) > n:
+            raise ValueError("positions phải có n phần tử")
+    if len(pos_list) != n:
         raise ValueError("positions phải có n phần tử")
     sop_class = "1.2.840.10008.5.1.4.1.1.2.1"  # Enhanced CT Image Storage
     meta = FileMetaDataset()
@@ -168,7 +179,7 @@ def write_multiframe_ct(
     for f in range(n):
         pf = Dataset()
         pp = Dataset()
-        pp.ImagePositionPatient = [float(v) for v in positions[f]]
+        pp.ImagePositionPatient = [float(v) for v in pos_list[f]]
         pf.PlanePositionSequence = Sequence([pp])
         if per_frame_rescale:
             pf.PixelValueTransformationSequence = _pvt(rescale_slope[f], rescale_intercept[f])
