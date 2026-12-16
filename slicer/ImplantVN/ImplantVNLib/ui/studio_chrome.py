@@ -26,6 +26,8 @@ from ..branding import (
 from ..logic import chairside_export
 from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
+_UNSET = object()
+
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
     "real_lower": "real_lower · Hàm dưới",
@@ -185,16 +187,119 @@ def try_select_slicer_module(slicer_module: Any, module_key: str) -> bool:
     return result is not False
 
 
-def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> PdfActionState:
+def _evaluate_drilling_kit_block(
+    pose: Any,
+    *,
+    drilling_sequence_ready: Optional[bool],
+    drilling_sequence_provider: Any,
+) -> Optional[PdfActionState]:
+    """Check early vendor drilling-kit readiness on real clinic/audit cases (AUDIT-V265 P3-1)."""
+    if drilling_sequence_ready is False:
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=(
+                "Khóa xuất PDF (CS-2 · MISSING_KIT): ca phòng khám / kiểm định cần gắn "
+                "bộ kit khoan hãng hợp lệ đã đối chiếu catalog (mở Bước 7 · Bảng khoan)."
+            ),
+            block_reason_vi=(
+                "Thiếu bộ kit khoan hãng hợp lệ đã đối chiếu với catalog thật (MISSING_KIT)."
+            ),
+        )
+    if drilling_sequence_provider is _UNSET:
+        return None
+    if drilling_sequence_provider is None or not callable(drilling_sequence_provider):
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=(
+                "Khóa xuất PDF (CS-2 · MISSING_KIT): ca phòng khám / kiểm định cần gắn "
+                "bộ kit khoan hãng hợp lệ đã đối chiếu catalog (mở Bước 7 · Bảng khoan)."
+            ),
+            block_reason_vi=(
+                "Không xuất báo cáo chính thức khi thiếu trình tự khoan từ bộ kit hãng đã đối chiếu (MISSING_KIT)."
+            ),
+        )
+    try:
+        sequence = drilling_sequence_provider()
+    except Exception:  # noqa: BLE001 - fail closed without echoing arbitrary paths/PHI
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Khóa xuất PDF (CS-2 · MISSING_KIT): không đọc được trình tự khoan từ bộ kit hãng.",
+            block_reason_vi="Không đọc được trình tự khoan từ bộ kit hãng (MISSING_KIT).",
+        )
+    if sequence is None:
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=(
+                "Khóa xuất PDF (CS-2 · MISSING_KIT): chưa gắn bộ kit khoan hãng hợp lệ "
+                "(mở Bước 7 · Bảng khoan để chọn kit hãng)."
+            ),
+            block_reason_vi=(
+                "Thiếu trình tự khoan từ bộ kit hãng đã đối chiếu (MISSING_KIT)."
+            ),
+        )
+    from ivn.report_data import is_simulated_kit
+    from ..logic.real_plan import _validate_sequence_for_pose, _verify_real_catalog_match
+
+    if is_simulated_kit(getattr(sequence, "kit", None)):
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=(
+                "Khóa xuất PDF (CS-2 · SIMULATED_KIT_FORBIDDEN): không dùng bộ khoan mô phỏng "
+                "trên ca phòng khám / kiểm định; cần bộ kit hãng đã đối chiếu."
+            ),
+            block_reason_vi=(
+                "Từ chối xuất báo cáo chính thức với bộ khoan mô phỏng / synthetic (SIMULATED_KIT_FORBIDDEN)."
+            ),
+        )
+    try:
+        seq_err = _validate_sequence_for_pose(pose, sequence, allow_uncataloged_pose=False)
+    except Exception:  # noqa: BLE001 - fail closed
+        seq_err = "Không xác thực được trình tự khoan với vị trí implant hiện tại"
+    if seq_err is not None:
+        code = "POSE_MISMATCH" if ("vị trí" in seq_err or "catalog_ref" in seq_err) else "INVALID_KIT"
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=f"Khóa xuất PDF (CS-2 · {code}): {seq_err}",
+            block_reason_vi=f"Trình tự khoan không hợp lệ ({code}): {seq_err}",
+        )
+    try:
+        cat_err = _verify_real_catalog_match(pose, sequence)
+    except Exception:  # noqa: BLE001 - fail closed
+        cat_err = "Không đối chiếu được bộ khoan với catalog thật của ca"
+    if cat_err is not None:
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi=f"Khóa xuất PDF (CS-2 · INVALID_KIT): {cat_err}",
+            block_reason_vi=f"Không đối chiếu được bảng khoan với catalog thật (INVALID_KIT): {cat_err}",
+        )
+    return None
+
+
+def compute_pdf_action_state(
+    session: Any,
+    *,
+    actor: Optional[str] = None,
+    drilling_sequence_ready: Optional[bool] = None,
+    drilling_sequence_provider: Any = _UNSET,
+) -> PdfActionState:
     """Evaluate CS-2 fail-closed export eligibility for the TopBar 1-click PDF button.
 
-    - Unloaded case, patient consultation mode, or QC intake block -> locked.
+    - Unloaded case, patient consultation mode, missing gate, or QC intake block -> locked.
     - Anonymized real sample in ``demo`` mode (never ``LOCAL_CLINIC_CBCT``) ->
       1-click draft PDF enabled once an implant pose exists.
     - ``LOCAL_CLINIC_CBCT`` (in ANY mode), ``audit`` mode (``demo_mode=False``),
       or phantom reports -> require real human clinician actor, Steps 1..9
       approved (``can_export_report``), matching Step 8 decision pose, zero
-      missing Step 9 items, and passing safety checks.
+      missing Step 9 items, passing safety checks, and (when ``drilling_sequence_ready``
+      or ``drilling_sequence_provider`` is supplied on real clinic/audit cases) a
+      verified vendor drilling kit matching pose & real catalog (``MISSING_KIT`` gate).
     """
     if session is None or getattr(session, "demo_bundle", None) is None:
         return PdfActionState(
@@ -215,12 +320,12 @@ def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> Pd
         )
 
     gate = getattr(session, "gate", None)
-    if bool(getattr(gate, "is_intake_blocked", False)):
+    if gate is None or getattr(gate, "is_intake_blocked", True) is not False:
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
-            tooltip_vi="Hồ sơ đang bị khóa QC đầu vào: không thể xuất PDF.",
-            block_reason_vi="Hồ sơ bị khóa QC đầu vào.",
+            tooltip_vi="Hồ sơ đang bị khóa QC đầu vào hoặc thiếu cổng kiểm định: không thể xuất PDF.",
+            block_reason_vi="Hồ sơ bị khóa QC đầu vào hoặc thiếu cổng kiểm định.",
         )
 
     bundle = getattr(session, "demo_bundle", None)
@@ -263,6 +368,7 @@ def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> Pd
             block_reason_vi="Chưa duyệt đủ Bước 1–9 (CS-2): khóa xuất PDF.",
         )
 
+    real_pose: Any = None
     if is_real:
         pose = pose_fn() if callable(pose_fn) else None
         if pose is None:
@@ -272,6 +378,7 @@ def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> Pd
                 tooltip_vi="Khóa xuất PDF (CS-2): thiếu vị trí implant ở Bước 7/8.",
                 block_reason_vi="Thiếu vị trí implant hợp lệ ở Bước 7/8.",
             )
+        real_pose = pose
         try:
             plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
             chairside_export.require_plan_matches_approved(session, plan)
@@ -331,6 +438,15 @@ def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> Pd
                 tooltip_vi=f"Khóa xuất PDF (CS-2): {msg}",
                 block_reason_vi=msg,
             )
+
+    if is_real:
+        kit_block = _evaluate_drilling_kit_block(
+            real_pose,
+            drilling_sequence_ready=drilling_sequence_ready,
+            drilling_sequence_provider=drilling_sequence_provider,
+        )
+        if kit_block is not None:
+            return kit_block
 
     return PdfActionState(
         enabled=True,
@@ -417,12 +533,19 @@ def compute_chrome_state(
     active_app: str = "implant",
     show_ortho_card: bool = False,
     actor: Optional[str] = None,
+    drilling_sequence_ready: Optional[bool] = None,
+    drilling_sequence_provider: Any = _UNSET,
 ) -> ChromeState:
     """Compute all PHI-safe strings and visibility flags for the studio chrome."""
     preset = resolve_layout_preset(layout_key)
     case_status = format_case_status(session)
     show_welcome = should_show_welcome(session)
-    pdf_state = compute_pdf_action_state(session, actor=actor)
+    pdf_state = compute_pdf_action_state(
+        session,
+        actor=actor,
+        drilling_sequence_ready=drilling_sequence_ready,
+        drilling_sequence_provider=drilling_sequence_provider,
+    )
     layers = getattr(session, "layers", None) if session is not None else None
     is_readonly = getattr(layers, "mode", None) not in (None, "clinician")
     drill_enabled = not is_readonly
@@ -1173,6 +1296,9 @@ class StudioChrome:
                 return ""
         return None
 
+    def _drilling_sequence_provider(self) -> Any:
+        return getattr(self.shell, "drilling_sequence_provider", None)
+
     def select_app(self, app_id: str) -> str:
         """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (CephVN).
 
@@ -1225,7 +1351,11 @@ class StudioChrome:
         if self._disposed:
             return None
         session = getattr(self.shell, "session", None)
-        pdf_state = compute_pdf_action_state(session, actor=self._actor_id())
+        pdf_state = compute_pdf_action_state(
+            session,
+            actor=self._actor_id(),
+            drilling_sequence_provider=self._drilling_sequence_provider(),
+        )
         if not pdf_state.enabled:
             set_status = getattr(self.shell, "_set_status", None)
             if callable(set_status):
@@ -1253,6 +1383,7 @@ class StudioChrome:
             active_app=self.active_app_id,
             show_ortho_card=self._show_ortho_card,
             actor=self._actor_id(),
+            drilling_sequence_provider=self._drilling_sequence_provider(),
         )
         if not self._disposed:
             if hasattr(self.window, "setWindowTitle"):
