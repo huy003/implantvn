@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as _dc_fields
+from decimal import Decimal, localcontext
 import math
 import unicodedata
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
@@ -51,6 +52,10 @@ __all__ = [
 
 class BoneReductionQCError(ValueError):
     """Fail-closed domain or validation error for bone-reduction alveoloplasty QC."""
+
+
+class _MeshTopologyInvalidSignal(BoneReductionQCError):
+    """Internal fail-closed signal when planar cross-section winding violates valid solid topology."""
 
 
 BONE_REDUCTION_ALLOWED_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL", "UNKNOWN"})
@@ -307,7 +312,7 @@ def _validate_clean_id_domain(value: Any, field_name: str) -> str:
 
 
 def _nfc_key(text: str) -> str:
-    return unicodedata.normalize("NFC", text).casefold()
+    return unicodedata.normalize("NFKC", text).casefold()
 
 
 def _extract_mesh_arrays(vertices_lps: Any, faces: Any) -> Tuple[np.ndarray, np.ndarray]:
@@ -675,7 +680,7 @@ class SiteReductionMetrics:
                 exact_plain_float=True,
             )
         # Exact geometric bound: min(d_buccal, d_lingual) <= plateau_width / 2 => margin <= (width - diam) / 2.
-        if margin > 0.5 * (width - diam) + 1e-7 * max(1.0, width, diam):
+        if margin > 0.5 * (width - diam) + 1e-11 * max(1.0, width, diam):
             raise BoneReductionQCError("buccolingual_wall_margin_mm exceeds geometric half-width bound")
         if width == 0.0 and res_h > 0.0:
             raise BoneReductionQCError("residual_bone_height_mm must be 0.0 when site misses reduction plateau")
@@ -804,7 +809,9 @@ class BoneReductionQC:
         if not topo_ok and has_ix:
             raise BoneReductionQCError("has_plane_intersection cannot be True when mesh_topology_valid is False")
 
-        _coerce_strict_int(raw["n_bone_faces"], "n_bone_faces", min_value=4, max_value=_MAX_FACES, exact_plain_int=True)
+        n_faces = _coerce_strict_int(
+            raw["n_bone_faces"], "n_bone_faces", min_value=4, max_value=_MAX_FACES, exact_plain_int=True
+        )
         n_sites = _coerce_strict_int(raw["n_sites"], "n_sites", min_value=1, max_value=_MAX_SITES, exact_plain_int=True)
         n_vitals = _coerce_strict_int(
             raw["n_vital_structures"], "n_vital_structures", min_value=0, max_value=_MAX_VITAL_STRUCTURES, exact_plain_int=True
@@ -817,7 +824,7 @@ class BoneReductionQC:
             raw["plane_occlusal_tilt_deg"], "plane_occlusal_tilt_deg", allow_zero=True, max_abs=180.0, exact_plain_float=True
         )
         exp_tilt = _angle_deg_between_unit_vectors(n_cut, n_occ)
-        if abs(tilt_deg - exp_tilt) > 1e-5:
+        if abs(tilt_deg - exp_tilt) > 1e-10:
             raise BoneReductionQCError("plane_occlusal_tilt_deg does not match plane normals")
 
         status = raw["status"]
@@ -841,14 +848,20 @@ class BoneReductionQC:
         max_d = raw["max_bone_reduction_depth_mm"]
         min_v = raw["min_vital_structure_clearance_mm"]
 
+        cls_min_w: Optional[float] = None
+        cls_min_m: Optional[float] = None
+        cls_min_h: Optional[float] = None
+        cls_max_d: Optional[float] = None
+        cls_min_v: Optional[float] = None
+
         if not topo_ok or not has_ix:
             if n_loops != 0 or len(site_items) != 0:
                 raise BoneReductionQCError("cross-section loops and site_metrics must be empty without valid intersection")
             if any(x is not None for x in (p_area, min_w, min_m, min_h, max_d, min_v)):
                 raise BoneReductionQCError("geometric metrics must be None without valid plane intersection")
         else:
-            if n_loops < 1:
-                raise BoneReductionQCError("n_cross_section_loops must be >= 1 when has_plane_intersection is True")
+            if n_loops < 1 or n_loops > n_faces // 3:
+                raise BoneReductionQCError("n_cross_section_loops out of geometric bounds for n_bone_faces")
             if len(site_items) != n_sites:
                 raise BoneReductionQCError("site_metrics length must equal n_sites")
 
@@ -891,31 +904,36 @@ class BoneReductionQC:
             exp_min_m = min(s.buccolingual_wall_margin_mm for s in site_items)
             exp_min_h = min(s.residual_bone_height_mm for s in site_items)
             exp_max_d = max(s.bone_reduction_depth_mm for s in site_items)
-            if abs(min_w - exp_min_w) > 1e-9 * max(1.0, abs(exp_min_w)):
+            if abs(min_w - exp_min_w) > 1e-12:
                 raise BoneReductionQCError("min_plateau_width_mm does not match site_metrics")
-            if abs(min_m - exp_min_m) > 1e-9 * max(1.0, abs(exp_min_m)):
+            if abs(min_m - exp_min_m) > 1e-12:
                 raise BoneReductionQCError("min_buccolingual_wall_margin_mm does not match site_metrics")
-            if abs(min_h - exp_min_h) > 1e-9 * max(1.0, abs(exp_min_h)):
+            if abs(min_h - exp_min_h) > 1e-12:
                 raise BoneReductionQCError("min_residual_bone_height_mm does not match site_metrics")
-            if abs(max_d - exp_max_d) > 1e-9 * max(1.0, abs(exp_max_d)):
+            if abs(max_d - exp_max_d) > 1e-12:
                 raise BoneReductionQCError("max_bone_reduction_depth_mm does not match site_metrics")
+            cls_min_w = exp_min_w
+            cls_min_m = exp_min_m
+            cls_min_h = exp_min_h
+            cls_max_d = exp_max_d
             if n_vitals > 0:
                 exp_min_v = min(float(s.vital_structure_clearance_mm) for s in site_items if s.vital_structure_clearance_mm is not None)
                 assert min_v is not None
-                if abs(min_v - exp_min_v) > 1e-9 * max(1.0, abs(exp_min_v)):
+                if abs(min_v - exp_min_v) > 1e-12:
                     raise BoneReductionQCError("min_vital_structure_clearance_mm does not match site_metrics")
+                cls_min_v = exp_min_v
 
         exp_reasons, exp_status, exp_passed = _recompute_expected_classification(
             mesh_topology_valid=topo_ok,
             has_plane_intersection=has_ix,
             n_vital_structures=n_vitals,
             plateau_area_mm2=p_area,
-            min_plateau_width_mm=min_w,
-            min_buccolingual_wall_margin_mm=min_m,
-            min_residual_bone_height_mm=min_h,
-            max_bone_reduction_depth_mm=max_d,
-            min_vital_structure_clearance_mm=min_v,
-            plane_occlusal_tilt_deg=tilt_deg,
+            min_plateau_width_mm=cls_min_w,
+            min_buccolingual_wall_margin_mm=cls_min_m,
+            min_residual_bone_height_mm=cls_min_h,
+            max_bone_reduction_depth_mm=cls_max_d,
+            min_vital_structure_clearance_mm=cls_min_v,
+            plane_occlusal_tilt_deg=exp_tilt,
             thresholds=thr,
         )
         if reasons != exp_reasons or status != exp_status or passed_v != exp_passed:
@@ -948,6 +966,28 @@ def _signed_volume_shifted(v: np.ndarray, f: np.ndarray) -> float:
     p2 = v[f[:, 2]] - c
     det_terms = np.einsum("ij,ij->i", p0, np.cross(p1, p2))
     return _safe_fsum(det_terms.tolist(), "signed_volume") / 6.0
+
+
+def _solid_angle_winding_3d(point: np.ndarray, verts: np.ndarray, comp_faces: np.ndarray) -> float:
+    """Exact 3-D generalized winding number via Van Oosterom & Strackee (1983) solid angles."""
+    u = verts[comp_faces[:, 0]] - point[None, :]
+    v = verts[comp_faces[:, 1]] - point[None, :]
+    w = verts[comp_faces[:, 2]] - point[None, :]
+    nu = np.linalg.norm(u, axis=1)
+    nv = np.linalg.norm(v, axis=1)
+    nw = np.linalg.norm(w, axis=1)
+    if bool(np.any((nu <= 1e-15) | (nv <= 1e-15) | (nw <= 1e-15))):
+        return 1.0
+    vw_cross = np.cross(v, w)
+    num = np.einsum("ij,ij->i", u, vw_cross)
+    den = (
+        nu * nv * nw
+        + np.einsum("ij,ij->i", u, v) * nw
+        + np.einsum("ij,ij->i", v, w) * nu
+        + np.einsum("ij,ij->i", w, u) * nv
+    )
+    omega = 2.0 * np.arctan2(num, den)
+    return _safe_fsum(omega.tolist(), "solid_angle_winding_3d") / (4.0 * math.pi)
 
 
 def _validate_and_weld_closed_bone_mesh(v: np.ndarray, f: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -1070,6 +1110,40 @@ def _validate_and_weld_closed_bone_mesh(v: np.ndarray, f: np.ndarray) -> Optiona
     if n_si_hits > 0:
         return None
 
+    # Reject nested/overlapping closed shells (e.g., concentric outward trabecular/duplicate shells):
+    # test one representative vertex per component against every other component whose AABB encloses it.
+    if n_comp > 1:
+        comp_faces_list: List[np.ndarray] = []
+        comp_bmin = np.empty((n_comp, 3), dtype=np.float64)
+        comp_bmax = np.empty((n_comp, 3), dtype=np.float64)
+        comp_rep = np.empty((n_comp, 3), dtype=np.float64)
+        for cid in range(n_comp):
+            fc = f_topo[lab == cid]
+            comp_faces_list.append(fc)
+            vc = v_topo_rel[np.unique(fc)]
+            comp_bmin[cid] = vc.min(axis=0)
+            comp_bmax[cid] = vc.max(axis=0)
+            comp_rep[cid] = vc[0]
+
+        aabb_tol = 1e-9 * mesh_scale
+        order_rep_x = np.argsort(comp_rep[:, 0], kind="mergesort")
+        sorted_rep_x = comp_rep[order_rep_x, 0]
+        for outer_cid in range(n_comp):
+            outer_bmin = comp_bmin[outer_cid] - aabb_tol
+            outer_bmax = comp_bmax[outer_cid] + aabb_tol
+            lo_pos = int(np.searchsorted(sorted_rep_x, outer_bmin[0], side="left"))
+            hi_pos = int(np.searchsorted(sorted_rep_x, outer_bmax[0], side="right"))
+            for pos_inner in range(lo_pos, hi_pos):
+                inner_cid = int(order_rep_x[pos_inner])
+                if inner_cid == outer_cid:
+                    continue
+                p_rep = comp_rep[inner_cid]
+                if not bool(np.all((p_rep >= outer_bmin) & (p_rep <= outer_bmax))):
+                    continue
+                w3d = _solid_angle_winding_3d(p_rep, v_topo_rel, comp_faces_list[outer_cid])
+                if abs(w3d) > 0.5:
+                    return None
+
     return v_topo_lps, f_topo
 
 
@@ -1185,10 +1259,108 @@ def _slice_closed_mesh_by_plane(
 
     if not loops_out:
         return None
+    _validate_2d_cross_section_loop_winding(loops_out)
     total_area = _safe_fsum([lp[2] for lp in loops_out], "plateau_area_mm2")
     if total_area <= 1e-12:
         return None
     return loops_out, total_area
+
+
+def _point_to_loop_min_dist_sq_2d(qu: float, qv: float, ub_p: np.ndarray, vb_p: np.ndarray) -> float:
+    ub_q = np.roll(ub_p, -1)
+    vb_q = np.roll(vb_p, -1)
+    du = ub_q - ub_p
+    dv = vb_q - vb_p
+    len_sq = du * du + dv * dv
+    rel_u = qu - ub_p
+    rel_v = qv - vb_p
+    t = np.where(len_sq > 0.0, np.clip((rel_u * du + rel_v * dv) / np.where(len_sq > 0.0, len_sq, 1.0), 0.0, 1.0), 0.0)
+    err_u = rel_u - t * du
+    err_v = rel_v - t * dv
+    return float(np.min(err_u * err_u + err_v * err_v))
+
+
+def _validate_2d_cross_section_loop_winding(
+    loops_out: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+) -> None:
+    """Enforce valid 2-D solid cross-section winding in {0, 1} everywhere (rejecting winding > 1 or < 0)."""
+    n_loops = len(loops_out)
+    if n_loops == 0:
+        return
+    if n_loops == 1:
+        if loops_out[0][2] <= 0.0:
+            raise _MeshTopologyInvalidSignal("inverted 2-D cross-section loop")
+        return
+
+    bmin_u = np.array([float(np.min(lp[0])) for lp in loops_out], dtype=np.float64)
+    bmax_u = np.array([float(np.max(lp[0])) for lp in loops_out], dtype=np.float64)
+    bmin_v = np.array([float(np.min(lp[1])) for lp in loops_out], dtype=np.float64)
+    bmax_v = np.array([float(np.max(lp[1])) for lp in loops_out], dtype=np.float64)
+    span_2d = max(1.0, float(np.max(bmax_u) - np.min(bmin_u)), float(np.max(bmax_v) - np.min(bmin_v)))
+    bbox_tol = 1e-9 * span_2d
+    touch_sq_tol = (1e-11 * span_2d) ** 2
+
+    for idx_a, (u_a, v_a, area_a) in enumerate(loops_out):
+        exp_ext_winding = 0 if area_a > 0.0 else 1
+        u_a_next = np.roll(u_a, -1)
+        v_a_next = np.roll(v_a, -1)
+        edge_len_sq = (u_a_next - u_a) ** 2 + (v_a_next - v_a) ** 2
+        edge_order = np.argsort(-edge_len_sq, kind="mergesort")
+
+        chosen_uv: Optional[Tuple[float, float]] = None
+        for idx_e in edge_order[: min(8, len(edge_order))].tolist():
+            cand_u = 0.5 * float(u_a[idx_e] + u_a_next[idx_e])
+            cand_v = 0.5 * float(v_a[idx_e] + v_a_next[idx_e])
+            touches_other = False
+            for idx_b in range(n_loops):
+                if idx_b == idx_a:
+                    continue
+                if (
+                    cand_u < bmin_u[idx_b] - bbox_tol
+                    or cand_u > bmax_u[idx_b] + bbox_tol
+                    or cand_v < bmin_v[idx_b] - bbox_tol
+                    or cand_v > bmax_v[idx_b] + bbox_tol
+                ):
+                    continue
+                if _point_to_loop_min_dist_sq_2d(cand_u, cand_v, loops_out[idx_b][0], loops_out[idx_b][1]) <= touch_sq_tol:
+                    touches_other = True
+                    break
+            if not touches_other:
+                chosen_uv = (cand_u, cand_v)
+                break
+
+        if chosen_uv is None:
+            raise _MeshTopologyInvalidSignal("overlapping 2-D cross-section loops")
+
+        qu, qv = chosen_uv
+        ext_winding = 0
+        for idx_b in range(n_loops):
+            if idx_b == idx_a:
+                continue
+            if (
+                qu < bmin_u[idx_b] - bbox_tol
+                or qu > bmax_u[idx_b] + bbox_tol
+                or qv < bmin_v[idx_b] - bbox_tol
+                or qv > bmax_v[idx_b] + bbox_tol
+            ):
+                continue
+            ub_p, vb_p = loops_out[idx_b][0], loops_out[idx_b][1]
+            ub_q = np.roll(ub_p, -1)
+            vb_q = np.roll(vb_p, -1)
+            du0 = ub_p - qu
+            dv0 = vb_p - qv
+            du1 = ub_q - qu
+            dv1 = vb_q - qv
+            ang = _safe_fsum(
+                np.arctan2(du0 * dv1 - dv0 * du1, du0 * du1 + dv0 * dv1).tolist(),
+                "loop_winding_2d",
+            )
+            ext_winding += int(round(ang / (2.0 * math.pi)))
+
+        # Both exterior winding (ext_winding) and interior winding (ext_winding + (+1 if area_a>0 else -1))
+        # must lie strictly in {0, 1}; nested outward loops yield interior winding >= 2.
+        if ext_winding != exp_ext_winding:
+            raise _MeshTopologyInvalidSignal("invalid 2-D cross-section loop winding")
 
 
 def _site_buccolingual_plateau_metrics(
@@ -1318,8 +1490,12 @@ def _site_vertical_bone_depths(
     h0, h1, h2 = h_all[f_c[:, 0]], h_all[f_c[:, 1]], h_all[f_c[:, 2]]
 
     # Signed 2-D area (2*A = dot(tri_normal, n_hat)): > 0 upward-facing, < 0 downward-facing.
+    # Scale-invariant cosine filter skips vertical faces under SE(3) 1000 mm coordinate roundoff.
     det = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)
-    non_vert = np.abs(det) > 1e-18
+    p0_c = v_rel_plane[f_c[:, 0]]
+    n_tri = np.cross(v_rel_plane[f_c[:, 1]] - p0_c, v_rel_plane[f_c[:, 2]] - p0_c)
+    n_tri_norm = np.linalg.norm(n_tri, axis=1)
+    non_vert = np.abs(det) > 1e-10 * n_tri_norm
     if not bool(np.any(non_vert)):
         return 0.0, 0.0
 
@@ -1403,22 +1579,245 @@ def _seg_to_seg_distance_3d(
     return math.hypot(float(diff[0]), float(diff[1]), float(diff[2]))
 
 
+def _citardauq_roots(a_q: float, b_half: float, c_q: float) -> List[float]:
+    """Numerically stable roots of ``a_q * tau^2 + 2 * b_half * tau + c_q = 0``."""
+    scale_q = max(abs(a_q), abs(b_half), abs(c_q))
+    if scale_q == 0.0 or not math.isfinite(scale_q):
+        return []
+    a_s = a_q / scale_q
+    b_s = b_half / scale_q
+    c_s = c_q / scale_q
+    if a_s == 0.0:
+        if b_s != 0.0:
+            r_lin = -0.5 * c_s / b_s
+            return [r_lin] if math.isfinite(r_lin) else []
+        return []
+    disc = b_s * b_s - a_s * c_s
+    if disc < 0.0:
+        if disc >= -1e-14:
+            disc = 0.0
+        else:
+            return []
+    sqrt_d = math.sqrt(disc)
+    q_term = -(b_s + (sqrt_d if b_s >= 0.0 else -sqrt_d))
+    if q_term == 0.0:
+        return [0.0]
+    roots: List[float] = []
+    try:
+        r1 = q_term / a_s
+    except OverflowError:
+        r1 = math.nan
+    if math.isfinite(r1):
+        roots.append(r1)
+    try:
+        r2 = c_s / q_term
+    except OverflowError:
+        r2 = math.nan
+    if math.isfinite(r2):
+        roots.append(r2)
+    return roots
+
+
+def _flat_cylinder_to_segment_signed_distance_3d(
+    p_top_rel: np.ndarray,
+    n_hat: np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+    q0: np.ndarray,
+    q1: np.ndarray,
+) -> float:
+    """Exact continuous 3-D signed distance from a finite flat-capped solid cylinder to segment [q0, q1].
+
+    Cylinder axis spans ``[p_top_rel - length_mm * n_hat, p_top_rel]`` with radius ``radius_mm > 0``.
+    Returns strictly positive Euclidean separation outside the solid cylinder, ``0.0`` on its boundary
+    (lateral wall, circular rims, or flat caps), and negative penetration depth inside the cylinder.
+    """
+    half_len = 0.5 * length_mm
+    p_mid = p_top_rel - half_len * n_hat
+    d0 = q0 - p_mid
+    d1 = q1 - p_mid
+    z0 = float(np.dot(d0, n_hat))
+    z1 = float(np.dot(d1, n_hat))
+    dz_seg = z1 - z0
+    w0 = d0 - z0 * n_hat
+    w1 = d1 - z1 * n_hat
+    dw = w1 - w0
+
+    def _sdf_at(t_val: float) -> float:
+        tc = 0.0 if t_val <= 0.0 else (1.0 if t_val >= 1.0 else t_val)
+        om = 1.0 - tc
+        wt = om * w0 + tc * w1
+        wt = wt - float(np.dot(wt, n_hat)) * n_hat
+        zt = om * z0 + tc * z1
+        rt = math.hypot(float(wt[0]), float(wt[1]), float(wt[2]))
+        dr = rt - radius_mm
+        dz = abs(zt) - half_len
+        if dr > 0.0 and dz > 0.0:
+            return math.hypot(dr, dz)
+        if dr > 0.0:
+            return dr
+        if dz > 0.0:
+            return dz
+        return dr if dr >= dz else dz
+
+    breakpoints: List[float] = [0.0, 1.0]
+    extra_candidates: List[float] = []
+
+    if abs(dz_seg) > 0.0:
+        for z_target in (-half_len, 0.0, half_len):
+            tz = (z_target - z0) / dz_seg
+            if math.isfinite(tz) and 0.0 < tz < 1.0:
+                breakpoints.append(tz)
+
+    a_rad = float(np.dot(dw, dw))
+    b_rad0 = float(np.dot(w0, dw))
+    if a_rad > 0.0:
+        t_free = -b_rad0 / a_rad
+        t_c = 0.0 if t_free <= 0.0 else (1.0 if t_free >= 1.0 else t_free)
+    else:
+        t_c = 0.0
+    if 0.0 < t_c < 1.0:
+        extra_candidates.append(t_c)
+
+    om_tc = 1.0 - t_c
+    wc = om_tc * w0 + t_c * w1
+    wc = wc - float(np.dot(wc, n_hat)) * n_hat
+    rc = math.hypot(float(wc[0]), float(wc[1]), float(wc[2]))
+    bc = float(np.dot(wc, dw))
+    zc = om_tc * z0 + t_c * z1
+
+    # Radial wall crossings r(t) == R.
+    for tau in _citardauq_roots(a_rad, bc, (rc - radius_mm) * (rc + radius_mm)):
+        tr = t_c + tau
+        if 0.0 < tr < 1.0:
+            breakpoints.append(tr)
+
+    # Interior SDF ridge crossings r(t) - R == +-z(t) - H.
+    for sig in (1.0, -1.0):
+        k0 = (radius_mm - half_len) + sig * zc
+        k1 = sig * dz_seg
+        for tau in _citardauq_roots(a_rad - k1 * k1, bc - k0 * k1, (rc - k0) * (rc + k0)):
+            tridge = t_c + tau
+            if 0.0 < tridge < 1.0:
+                extra_candidates.append(tridge)
+
+    bp_sorted = sorted(breakpoints)
+    uniq_bp: List[float] = [bp_sorted[0]]
+    for tb in bp_sorted[1:]:
+        if tb - uniq_bp[-1] > 1e-14:
+            uniq_bp.append(tb)
+    if uniq_bp[-1] < 1.0:
+        uniq_bp[-1] = 1.0
+
+    # Exterior rim corner intervals (r > R and |z| > H): strictly convex squared distance to 3-D circle.
+    for idx_bp in range(len(uniq_bp) - 1):
+        ta = uniq_bp[idx_bp]
+        tb = uniq_bp[idx_bp + 1]
+        tm = 0.5 * (ta + tb)
+        om_m = 1.0 - tm
+        wm = om_m * w0 + tm * w1
+        rm = math.hypot(float(wm[0]), float(wm[1]), float(wm[2]))
+        zm = om_m * z0 + tm * z1
+        if rm > radius_mm and abs(zm) > half_len:
+            sig_z = 1.0 if zm >= 0.0 else -1.0
+
+            def _rim_grad(tv: float, _sig: float = sig_z) -> Tuple[float, float]:
+                om_v = 1.0 - tv
+                wt_v = om_v * w0 + tv * w1
+                rt_v = math.hypot(float(wt_v[0]), float(wt_v[1]), float(wt_v[2]))
+                zt_v = om_v * z0 + tv * z1
+                w_dot_dw = float(np.dot(wt_v, dw))
+                if rt_v <= 0.0:
+                    return (_sig * zt_v - half_len) * (_sig * dz_seg), dz_seg * dz_seg
+                inv_r = 1.0 / rt_v
+                ratio = radius_mm * inv_r
+                g_val = (1.0 - ratio) * w_dot_dw + (_sig * zt_v - half_len) * (_sig * dz_seg)
+                gp_val = a_rad * max(0.0, 1.0 - ratio) + ratio * (w_dot_dw * inv_r) ** 2 + dz_seg * dz_seg
+                return g_val, gp_val
+
+            ga, _ = _rim_grad(ta)
+            gb, _ = _rim_grad(tb)
+            if ga < 0.0 < gb:
+                lo, hi = ta, tb
+                cur = tm
+                for _ in range(40):
+                    gv, gpv = _rim_grad(cur)
+                    if gv == 0.0:
+                        break
+                    if gv < 0.0:
+                        lo = cur
+                    else:
+                        hi = cur
+                    if hi - lo <= 1e-15:
+                        cur = 0.5 * (lo + hi)
+                        break
+                    nxt = cur - gv / gpv if gpv > 0.0 else 0.5 * (lo + hi)
+                    if not (lo < nxt < hi):
+                        nxt = 0.5 * (lo + hi)
+                    cur = nxt
+                extra_candidates.append(cur)
+        else:
+            extra_candidates.append(tm)
+
+    all_t = uniq_bp + extra_candidates
+    best_t = 0.0
+    best_d = math.inf
+    for tv in all_t:
+        dv = _sdf_at(tv)
+        if dv < best_d:
+            best_d = dv
+            best_t = tv
+
+    # Final local golden-section polish exploiting global convexity of cylinder SDF along [q0, q1].
+    t_sorted_all = sorted(set(0.0 if t <= 0.0 else (1.0 if t >= 1.0 else t) for t in all_t))
+    if len(t_sorted_all) >= 2:
+        pos_b = int(np.searchsorted(np.asarray(t_sorted_all, dtype=np.float64), best_t))
+        lo_g = t_sorted_all[max(0, pos_b - 1)]
+        hi_g = t_sorted_all[min(len(t_sorted_all) - 1, pos_b + 1)]
+        if hi_g - lo_g > 1e-15:
+            inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)
+            c_g = hi_g - inv_phi * (hi_g - lo_g)
+            d_g = lo_g + inv_phi * (hi_g - lo_g)
+            fc_g = _sdf_at(c_g)
+            fd_g = _sdf_at(d_g)
+            for _ in range(32):
+                if hi_g - lo_g <= 1e-15:
+                    break
+                if fc_g <= fd_g:
+                    hi_g = d_g
+                    d_g = c_g
+                    fd_g = fc_g
+                    c_g = hi_g - inv_phi * (hi_g - lo_g)
+                    fc_g = _sdf_at(c_g)
+                else:
+                    lo_g = c_g
+                    c_g = d_g
+                    fc_g = fd_g
+                    d_g = lo_g + inv_phi * (hi_g - lo_g)
+                    fd_g = _sdf_at(d_g)
+            gm = _sdf_at(0.5 * (lo_g + hi_g))
+            if gm < best_d:
+                best_d = gm
+
+    return best_d
+
+
 def _compute_vital_structure_clearances(
     sites_sorted: Sequence[ReductionSiteSpec],
     site_on_plane_rel: Sequence[np.ndarray],
     vital_structures: Sequence[VitalStructurePolylineSpec],
-    origin: np.ndarray,
+    anchor: np.ndarray,
     n_hat: np.ndarray,
 ) -> List[Optional[float]]:
-    """Compute exact continuous polyline-segment clearance per site (and cut plane) in mm."""
+    """Compute exact continuous flat-capped implant-cylinder to vital-polyline clearance per site in mm."""
     if not vital_structures:
         return [None for _ in sites_sorted]
 
-    # Pre-shift vital structure vertices relative to plane origin for SE(3) 1000 mm invariance.
+    # Pre-shift vital structure vertices relative to projected plane anchor for SE(3) & 1e8 sliding invariance.
     vital_segs: List[Tuple[np.ndarray, np.ndarray, float]] = []
     global_plane_min_clr = math.inf
     for vs in vital_structures:
-        pts_rel = np.asarray(vs.points_lps, dtype=np.float64) - origin[None, :]
+        pts_rel = np.asarray(vs.points_lps, dtype=np.float64) - anchor[None, :]
         h_pts = pts_rel @ n_hat
         # Signed clearance to cut plane: negative whenever any point rises coronal to the cut plane.
         plane_clr = -float(np.max(h_pts)) - vs.safety_radius_mm
@@ -1429,10 +1828,20 @@ def _compute_vital_structure_clearances(
 
     out: List[Optional[float]] = []
     for site, p_top_rel in zip(sites_sorted, site_on_plane_rel):
-        p_apex_rel = p_top_rel - site.planned_implant_length_mm * n_hat
+        r_imp = 0.5 * site.planned_implant_diameter_mm
         best_clr = global_plane_min_clr
         for a_seg, b_seg, rad in vital_segs:
-            d_seg = _seg_to_seg_distance_3d(p_top_rel, p_apex_rel, a_seg, b_seg) - rad
+            d_seg = (
+                _flat_cylinder_to_segment_signed_distance_3d(
+                    p_top_rel,
+                    n_hat,
+                    site.planned_implant_length_mm,
+                    r_imp,
+                    a_seg,
+                    b_seg,
+                )
+                - rad
+            )
             if d_seg < best_clr:
                 best_clr = d_seg
         out.append(0.0 if best_clr == 0.0 else float(best_clr))
@@ -1484,7 +1893,7 @@ def evaluate_bone_reduction_qc(
         ReductionSiteSpec.validate(s_obj)
         sk = _nfc_key(s_obj.site_id)
         if sk in seen_site_keys:
-            raise BoneReductionQCError("sites: duplicate site_id detected (NFC/NFD)")
+            raise BoneReductionQCError("sites: duplicate site_id detected (NFKC)")
         seen_site_keys.add(sk)
         validated_sites.append(s_obj)
 
@@ -1501,7 +1910,7 @@ def evaluate_bone_reduction_qc(
         VitalStructurePolylineSpec.validate(v_obj)
         vk = _nfc_key(v_obj.structure_id)
         if vk in seen_vital_keys:
-            raise BoneReductionQCError("vital_structures: duplicate structure_id detected (NFC/NFD)")
+            raise BoneReductionQCError("vital_structures: duplicate structure_id detected (NFKC)")
         seen_vital_keys.add(vk)
         validated_vitals.append(v_obj)
 
@@ -1511,8 +1920,6 @@ def evaluate_bone_reduction_qc(
     e_u, e_v = _orthonormal_plane_basis(n_hat)
 
     site_bl_uv: List[Tuple[float, float]] = []
-    site_on_plane_rel: List[np.ndarray] = []
-    site_uv_list: List[Tuple[float, float]] = []
     for s_obj in sites_sorted:
         bl_vec = np.asarray(s_obj.buccolingual_dir_lps, dtype=np.float64)
         bl_proj = bl_vec - float(np.dot(bl_vec, n_hat)) * n_hat
@@ -1521,10 +1928,6 @@ def evaluate_bone_reduction_qc(
             raise BoneReductionQCError("site buccolingual_dir_lps is parallel to coronal_normal_lps")
         bl_unit = bl_proj / bl_norm
         site_bl_uv.append((float(np.dot(bl_unit, e_u)), float(np.dot(bl_unit, e_v))))
-        p_rel = np.asarray(s_obj.platform_lps, dtype=np.float64) - origin
-        p_plane_rel = p_rel - float(np.dot(p_rel, n_hat)) * n_hat
-        site_on_plane_rel.append(p_plane_rel)
-        site_uv_list.append((float(np.dot(p_plane_rel, e_u)), float(np.dot(p_plane_rel, e_v))))
 
     # Validate bone mesh arrays (rejects bool/NaN/Inf/10**400/OOB) before topology check.
     v_arr, f_arr = _extract_mesh_arrays(bone_vertices_lps, bone_faces)
@@ -1559,8 +1962,59 @@ def evaluate_bone_reduction_qc(
         )
 
     v_topo, f_topo = welded
-    v_rel_plane = v_topo - origin[None, :]
-    sliced = _slice_closed_mesh_by_plane(v_rel_plane, f_topo, e_u, e_v, n_hat)
+    # Project welded bone centroid onto the cut plane in 80-digit exact arithmetic so tangential
+    # plane-origin sliding (e.g. 1e8 mm) loses zero intermediate dot-product or coordinate precision.
+    c_bone = _two_pass_centroid(v_topo)
+    with localcontext() as _dec_ctx:
+        _dec_ctx.prec = 80
+        d_origin_bone = float(
+            sum(
+                (Decimal.from_float(float(origin[k])) - Decimal.from_float(float(c_bone[k])))
+                * Decimal.from_float(float(n_hat[k]))
+                for k in range(3)
+            )
+        )
+    if not math.isfinite(d_origin_bone):
+        raise BoneReductionQCError("non-finite plane-anchor projection offset")
+    p_anchor = c_bone + d_origin_bone * n_hat
+    v_rel_plane = v_topo - p_anchor[None, :]
+    if not np.all(np.isfinite(v_rel_plane)):
+        raise BoneReductionQCError("non-finite plane-relative bone mesh coordinates")
+
+    site_on_plane_rel: List[np.ndarray] = []
+    site_uv_list: List[Tuple[float, float]] = []
+    for s_obj in sites_sorted:
+        p_rel = np.asarray(s_obj.platform_lps, dtype=np.float64) - p_anchor
+        p_plane_rel = p_rel - float(np.dot(p_rel, n_hat)) * n_hat
+        site_on_plane_rel.append(p_plane_rel)
+        site_uv_list.append((float(np.dot(p_plane_rel, e_u)), float(np.dot(p_plane_rel, e_v))))
+    try:
+        sliced = _slice_closed_mesh_by_plane(v_rel_plane, f_topo, e_u, e_v, n_hat)
+    except _MeshTopologyInvalidSignal:
+        return BoneReductionQC(
+            case_id=clean_case_id,
+            plane_id=plane_spec.plane_id,
+            coronal_normal_lps=plane_spec.coronal_normal_lps,
+            occlusal_normal_lps=plane_spec.occlusal_normal_lps,
+            thresholds=thresholds,
+            mesh_topology_valid=False,
+            has_plane_intersection=False,
+            n_bone_faces=n_bone_faces,
+            n_sites=len(sites_sorted),
+            n_vital_structures=len(validated_vitals),
+            n_cross_section_loops=0,
+            plane_occlusal_tilt_deg=tilt_deg,
+            plateau_area_mm2=None,
+            min_plateau_width_mm=None,
+            min_buccolingual_wall_margin_mm=None,
+            min_residual_bone_height_mm=None,
+            max_bone_reduction_depth_mm=None,
+            min_vital_structure_clearance_mm=None,
+            site_metrics=(),
+            passed=False,
+            status="FAIL",
+            failure_reasons=("MESH_TOPOLOGY_INVALID",),
+        )
     if sliced is None:
         return BoneReductionQC(
             case_id=clean_case_id,
@@ -1588,7 +2042,7 @@ def evaluate_bone_reduction_qc(
         )
 
     loops, plateau_area = sliced
-    vital_clrs = _compute_vital_structure_clearances(sites_sorted, site_on_plane_rel, validated_vitals, origin, n_hat)
+    vital_clrs = _compute_vital_structure_clearances(sites_sorted, site_on_plane_rel, validated_vitals, p_anchor, n_hat)
 
     site_metrics_list: List[SiteReductionMetrics] = []
     for s_obj, s_uv, bl_uv, v_clr in zip(sites_sorted, site_uv_list, site_bl_uv, vital_clrs):

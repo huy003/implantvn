@@ -277,7 +277,8 @@ def test_deep_over_reduction_fails_depth_residual_height_and_vital_clearance() -
     assert qc.status == "FAIL"
     assert qc.max_bone_reduction_depth_mm == pytest.approx(7.0, abs=1e-11)
     assert qc.min_residual_bone_height_mm == pytest.approx(9.0, abs=1e-11)
-    assert qc.min_vital_structure_clearance_mm == pytest.approx(-0.5, abs=1e-11)
+    # Solid Ø4.0 mm cylinder (z in [0, 9]) penetrates canal at z=0.5 by 0.5 mm past apical cap + 0.5 mm safety radius = -1.0 mm.
+    assert qc.min_vital_structure_clearance_mm == pytest.approx(-1.0, abs=1e-11)
     assert set(qc.failure_reasons) == {
         "RESIDUAL_BONE_HEIGHT_INSUFFICIENT",
         "VITAL_STRUCTURE_CLEARANCE_VIOLATION",
@@ -906,3 +907,476 @@ def test_real_lower_and_real_upper_bone_reduction_smoke(case_key: str, mask_key:
     assert diag["phi_free"] is True
     assert diag["requires_doctor_confirmation"] is True
     assert json.loads(json.dumps(diag, allow_nan=False)) == diag
+
+
+# ---------------------------------------------------------------------------
+# 8. AUDIT-V2143 Regression Suite (P1-1, P1-2, P2-1..3, P3-1..2)
+# ---------------------------------------------------------------------------
+
+
+def _axis_aligned_box_mesh(
+    xmin: float, xmax: float, ymin: float, ymax: float, zmin: float, zmax: float
+) -> Tuple[np.ndarray, np.ndarray]:
+    verts = np.array(
+        [
+            [xmin, ymin, zmin],
+            [xmax, ymin, zmin],
+            [xmax, ymax, zmin],
+            [xmin, ymax, zmin],
+            [xmin, ymin, zmax],
+            [xmax, ymin, zmax],
+            [xmax, ymax, zmax],
+            [xmin, ymax, zmax],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [1, 2, 6],
+            [1, 6, 5],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+        dtype=np.int64,
+    )
+    return verts, faces
+
+
+def _genus1_through_hole_block(
+    *,
+    x_out: float = 10.0,
+    y_out: float = 5.0,
+    x_in: float = 2.0,
+    y_in: float = 1.0,
+    z_bot: float = 0.0,
+    z_top: float = 16.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward genus-1 bone block with a vertical rectangular through-hole."""
+    ox = (-x_out, +x_out, +x_out, -x_out)
+    oy = (-y_out, -y_out, +y_out, +y_out)
+    ix = (-x_in, +x_in, +x_in, -x_in)
+    iy = (-y_in, -y_in, +y_in, +y_in)
+    verts: List[List[float]] = []
+    for z in (z_bot, z_top):
+        for x, y in zip(ox, oy):
+            verts.append([x, y, z])
+    for z in (z_bot, z_top):
+        for x, y in zip(ix, iy):
+            verts.append([x, y, z])
+    faces: List[List[int]] = []
+    for k in range(4):
+        kn = (k + 1) % 4
+        # Outer wall (+outward)
+        faces.append([k, kn, 4 + kn])
+        faces.append([k, 4 + kn, 4 + k])
+        # Inner hole wall (normal points into hole)
+        faces.append([8 + k, 12 + kn, 8 + kn])
+        faces.append([8 + k, 12 + k, 12 + kn])
+        # Top cap (+Z)
+        faces.append([4 + k, 4 + kn, 12 + kn])
+        faces.append([4 + k, 12 + kn, 12 + k])
+        # Bottom cap (-Z)
+        faces.append([k, 8 + kn, kn])
+        faces.append([k, 8 + k, 8 + kn])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_p1_1_vital_clearance_accounts_for_implant_cylinder_diameter_and_apical_rim() -> None:
+    """AUDIT P1-1: Vital clearance uses finite flat-capped solid implant cylinder (R = diameter/2) under SE(3) 1000 mm."""
+    bv, bf = _knife_edge_ridge_mesh(x_half=20.0, z_bot=0.0, z_top=16.0, hw_bot=10.0, hw_top=2.0)
+    plane = AlveoloplastyPlaneSpec("ALV-P1-1", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    thr = _default_thresholds()
+
+    # Case A: Ø5.0 mm (R=2.5), lateral nerve at y=2.0, z=7.0, r_v=0.5 -> 0.5 mm inside titanium wall => -1.0 mm FAIL.
+    site_5 = (ReductionSiteSpec("SITE-46", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 5.0, 9.0),)
+    vit_a = (VitalStructurePolylineSpec("IAN-A", "ian_canal", ((-15.0, 2.0, 7.0), (15.0, 2.0, 7.0)), 0.5),)
+    qc_a = evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=site_5, vital_structures=vit_a, thresholds=thr)
+    assert qc_a.status == "FAIL"
+    assert qc_a.failure_reasons == ("VITAL_STRUCTURE_CLEARANCE_VIOLATION",)
+    assert qc_a.min_vital_structure_clearance_mm == pytest.approx(-1.0, abs=1e-11)
+    assert bone_reduction_diagnostics(qc_a)["status"] == "FAIL"
+
+    # Case B: Ø4.0 mm (R=2.0) grazing wall (y=2.0 -> -0.5 mm) & penetrating 0.2 mm (y=1.8 -> -0.7 mm, thr=1.2).
+    site_4 = (ReductionSiteSpec("SITE-46", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    qc_b1 = evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=site_4, vital_structures=vit_a, thresholds=thr)
+    assert qc_b1.status == "FAIL"
+    assert qc_b1.min_vital_structure_clearance_mm == pytest.approx(-0.5, abs=1e-11)
+    vit_b2 = (VitalStructurePolylineSpec("IAN-B2", "ian_canal", ((-15.0, 1.8, 7.0), (15.0, 1.8, 7.0)), 0.5),)
+    qc_b2 = evaluate_bone_reduction_qc(
+        bv, bf, plane_spec=plane, sites=site_4, vital_structures=vit_b2, thresholds=replace(thr, min_vital_structure_clearance_mm=1.2)
+    )
+    assert qc_b2.status == "FAIL"
+    assert qc_b2.min_vital_structure_clearance_mm == pytest.approx(-0.7, abs=1e-11)
+
+    # Case C: Ø5.0 mm (R=2.5) apical-rim proximity at y=2.0 <= R, z=2.5 (0.5 mm below flat apex z=3.0), r_v=0.5 -> 0.0 mm FAIL.
+    vit_c = (VitalStructurePolylineSpec("IAN-C", "ian_canal", ((-15.0, 2.0, 2.5), (15.0, 2.0, 2.5)), 0.5),)
+    qc_c = evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=site_5, vital_structures=vit_c, thresholds=thr)
+    assert qc_c.status == "FAIL"
+    assert qc_c.failure_reasons == ("VITAL_STRUCTURE_CLEARANCE_VIOLATION",)
+    assert qc_c.min_vital_structure_clearance_mm == pytest.approx(0.0, abs=1e-11)
+
+    # Case D: Ø5.0 mm centerline transection (y=0, z=7), r_v=0.0, thr=0.0 -> -2.5 mm FAIL.
+    vit_d = (VitalStructurePolylineSpec("IAN-D", "ian_canal", ((-15.0, 0.0, 7.0), (15.0, 0.0, 7.0)), 0.0),)
+    qc_d = evaluate_bone_reduction_qc(
+        bv, bf, plane_spec=plane, sites=site_5, vital_structures=vit_d, thresholds=replace(thr, min_vital_structure_clearance_mm=0.0)
+    )
+    assert qc_d.status == "FAIL"
+    assert qc_d.min_vital_structure_clearance_mm == pytest.approx(-2.5, abs=1e-11)
+
+    # Case E: Exterior circular apical-rim corner (y=5.5 -> dr=3.0, z=0.0 -> dz=3.0, r_v=0.5) => hypot(3, 3) - 0.5 PASS.
+    vit_e = (VitalStructurePolylineSpec("IAN-E", "ian_canal", ((-15.0, 5.5, 0.0), (15.0, 5.5, 0.0)), 0.5),)
+    qc_e = evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=site_5, vital_structures=vit_e, thresholds=thr)
+    exp_e = math.hypot(3.0, 3.0) - 0.5
+    assert qc_e.status == "PASS"
+    assert qc_e.min_vital_structure_clearance_mm == pytest.approx(exp_e, abs=1e-11)
+
+    # 8x SE(3) 1000 mm invariance across lateral penetration (A), apical face (C), and exterior rim corner (E).
+    for seed in range(1, 9):
+        rot = _se3_rotation(seed + 400)
+        trans = np.random.default_rng(seed + 500).uniform(-1000.0, 1000.0, size=3)
+        for vit_case, exp_val, exp_st in ((vit_a, -1.0, "FAIL"), (vit_c, 0.0, "FAIL"), (vit_e, exp_e, "PASS")):
+            bv_t, p_t, s_t, vs_t = _transform_problem(bv, plane, site_5, vit_case, rot, trans)
+            q_t = evaluate_bone_reduction_qc(bv_t, bf, plane_spec=p_t, sites=s_t, vital_structures=vs_t, thresholds=thr)
+            assert q_t.status == exp_st
+            assert q_t.min_vital_structure_clearance_mm == pytest.approx(exp_val, abs=1e-11)
+
+
+def test_p1_1_cylinder_sdf_skew_segments_matches_exact_convex_golden_section() -> None:
+    """AUDIT P1-1: 120 seeded 3-D skew segments match exact global golden-section SDF to < 1e-12 across all regimes."""
+    rng = np.random.default_rng(14301)
+    inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)
+    max_err = 0.0
+    for idx in range(120):
+        rot = _se3_rotation(idx + 600)
+        n_hat = rot[:, 2]
+        p_top = rng.uniform(-50.0, 50.0, size=3)
+        length = float(rng.uniform(0.5, 15.0))
+        rad = float(rng.uniform(0.25, 5.0))
+        q0 = p_top + rng.uniform(-15.0, 15.0, size=3)
+        q1 = p_top + rng.uniform(-15.0, 15.0, size=3)
+        got = br_mod._flat_cylinder_to_segment_signed_distance_3d(p_top, n_hat, length, rad, q0, q1)
+
+        half_l = 0.5 * length
+        p_mid = p_top - half_l * n_hat
+
+        def _ref_sdf(t_val: float) -> float:
+            d_vec = (1.0 - t_val) * q0 + t_val * q1 - p_mid
+            z_v = float(np.dot(d_vec, n_hat))
+            w_v = d_vec - z_v * n_hat
+            r_v = float(np.linalg.norm(w_v))
+            dr_v = r_v - rad
+            dz_v = abs(z_v) - half_l
+            return math.hypot(dr_v, dz_v) if (dr_v > 0.0 and dz_v > 0.0) else max(dr_v, dz_v)
+
+        a_g, b_g = 0.0, 1.0
+        c_g = b_g - inv_phi * (b_g - a_g)
+        d_g = a_g + inv_phi * (b_g - a_g)
+        fc_g, fd_g = _ref_sdf(c_g), _ref_sdf(d_g)
+        for _ in range(95):
+            if fc_g <= fd_g:
+                b_g, d_g, fd_g = d_g, c_g, fc_g
+                c_g = b_g - inv_phi * (b_g - a_g)
+                fc_g = _ref_sdf(c_g)
+            else:
+                a_g, c_g, fc_g = c_g, d_g, fd_g
+                d_g = a_g + inv_phi * (b_g - a_g)
+                fd_g = _ref_sdf(d_g)
+        ref = min(_ref_sdf(0.0), _ref_sdf(1.0), _ref_sdf(0.5 * (a_g + b_g)))
+        max_err = max(max_err, abs(got - ref))
+    assert max_err < 1e-12
+
+
+def test_p1_2_nested_concentric_outward_shells_rejected_and_valid_genus1_passes_se3() -> None:
+    """AUDIT P1-2: Nested concentric outward shells fail MESH_TOPOLOGY_INVALID; valid genus-1 & island-in-hole PASS under SE(3)."""
+    bv_out, bf_out = _knife_edge_ridge_mesh(x_half=20.0, z_bot=0.0, z_top=16.0, hw_bot=9.0, hw_top=1.0)
+    bv_in1, bf_in1 = _axis_aligned_box_mesh(-19.0, 19.0, -1.15, 1.15, 1.0, 15.5)
+    bv_in2, bf_in2 = _axis_aligned_box_mesh(-18.0, 18.0, -1.0, 1.0, 2.0, 15.3)
+    plane15 = AlveoloplastyPlaneSpec("ALV-NEST", (0.0, 0.0, 15.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    site15 = (ReductionSiteSpec("S15", (0.0, 0.0, 15.0), (0.0, 1.0, 0.0), 1.0, 5.0),)
+    thr15 = _default_thresholds(min_plateau_width_mm=2.0, min_buccolingual_wall_margin_mm=0.5, min_plateau_area_mm2=200.0)
+
+    v_nest1 = np.vstack((bv_out, bv_in1))
+    f_nest1 = np.vstack((bf_out, bf_in1 + len(bv_out)))
+    v_nest2 = np.vstack((bv_out, bv_in1, bv_in2))
+    f_nest2 = np.vstack((bf_out, bf_in1 + len(bv_out), bf_in2 + len(bv_out) + len(bv_in1)))
+
+    for v_bad, f_bad, min_a in ((v_nest1, f_nest1, 200.0), (v_nest2, f_nest2, 250.0)):
+        qc_bad = evaluate_bone_reduction_qc(
+            v_bad, f_bad, plane_spec=plane15, sites=site15, vital_structures=(), thresholds=replace(thr15, min_plateau_area_mm2=min_a)
+        )
+        assert qc_bad.mesh_topology_valid is False
+        assert qc_bad.status == "FAIL"
+        assert qc_bad.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+        assert bone_reduction_diagnostics(qc_bad)["failure_reasons"] == ["MESH_TOPOLOGY_INVALID"]
+
+    # Defense-in-depth 2-D cross-section loop winding check rejects concentric CCW loops directly.
+    sq_out_u = np.array([-10.0, 10.0, 10.0, -10.0], dtype=np.float64)
+    sq_out_v = np.array([-5.0, -5.0, 5.0, 5.0], dtype=np.float64)
+    sq_in_u = np.array([-2.0, 2.0, 2.0, -2.0], dtype=np.float64)
+    sq_in_v = np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float64)
+    with pytest.raises(br_mod._MeshTopologyInvalidSignal):
+        br_mod._validate_2d_cross_section_loop_winding([(sq_out_u, sq_out_v, 200.0), (sq_in_u, sq_in_v, 8.0)])
+
+    # Valid genus-1 bone block with through-hole (192.0 mm^2) + disjoint bone island inside hole (192.8 mm^2) PASS under SE(3).
+    vg1, fg1 = _genus1_through_hole_block()
+    visl, fisl = _axis_aligned_box_mesh(-0.5, 0.5, -0.4, 0.4, 0.0, 16.0)
+    vg1_isl = np.vstack((vg1, visl))
+    fg1_isl = np.vstack((fg1, fisl + len(vg1)))
+    plane12 = AlveoloplastyPlaneSpec("ALV-G1", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    site_g1 = (ReductionSiteSpec("S-SOLID", (6.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    thr_g1 = _default_thresholds(min_plateau_area_mm2=180.0)
+
+    for seed in range(1, 9):
+        rot = _se3_rotation(seed + 700)
+        trans = np.random.default_rng(seed + 800).uniform(-1000.0, 1000.0, size=3)
+        # Nested shell stays MESH_TOPOLOGY_INVALID under SE(3) 1000 mm.
+        vn_t, pn_t, sn_t, _ = _transform_problem(v_nest1, plane15, site15, (), rot, trans)
+        qn_t = evaluate_bone_reduction_qc(vn_t, f_nest1, plane_spec=pn_t, sites=sn_t, vital_structures=(), thresholds=thr15)
+        assert qn_t.mesh_topology_valid is False and qn_t.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+        # Valid genus-1 through-hole stays exact 192.0 mm^2 PASS under SE(3) 1000 mm.
+        vg_t, pg_t, sg_t, _ = _transform_problem(vg1, plane12, site_g1, (), rot, trans)
+        qg_t = evaluate_bone_reduction_qc(vg_t, fg1, plane_spec=pg_t, sites=sg_t, vital_structures=(), thresholds=thr_g1)
+        assert qg_t.status == "PASS"
+        assert qg_t.n_cross_section_loops == 2
+        assert qg_t.plateau_area_mm2 == pytest.approx(192.0, abs=1e-11)
+
+        # Valid genus-1 + disjoint island inside hole stays exact 192.8 mm^2 PASS under SE(3) 1000 mm.
+        vi_t, pi_t, si_t, _ = _transform_problem(vg1_isl, plane12, site_g1, (), rot, trans)
+        qi_t = evaluate_bone_reduction_qc(vi_t, fg1_isl, plane_spec=pi_t, sites=si_t, vital_structures=(), thresholds=thr_g1)
+        assert qi_t.status == "PASS"
+        assert qi_t.n_cross_section_loops == 3
+        assert qi_t.plateau_area_mm2 == pytest.approx(192.8, abs=1e-11)
+
+
+def test_p2_1_vertical_face_filter_buccal_wall_site_50x_se3_1000mm() -> None:
+    """AUDIT P2-1: Scale-invariant vertical-face cosine filter eliminates 10.88 mm phantom resH collapse on 50x SE(3) 1000 mm."""
+    bv_box, bf_box = _axis_aligned_box_mesh(-20.0, 20.0, -3.0, 3.0, 0.0, 16.0)
+    plane = AlveoloplastyPlaneSpec("ALV-P2-1", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    site_wall = (ReductionSiteSpec("S-ON", (0.0, 3.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    thr = _default_thresholds()
+
+    for seed in range(1, 51):
+        rot = _se3_rotation(seed + 2000)
+        trans = np.random.default_rng(seed + 2100).uniform(-1000.0, 1000.0, size=3)
+        v_t, p_t, s_t, _ = _transform_problem(bv_box, plane, site_wall, (), rot, trans)
+        q_t = evaluate_bone_reduction_qc(v_t, bf_box, plane_spec=p_t, sites=s_t, vital_structures=(), thresholds=thr)
+        assert q_t.min_plateau_width_mm == pytest.approx(6.0, abs=1e-11)
+        assert q_t.min_residual_bone_height_mm == pytest.approx(12.0, abs=1e-11)
+        assert q_t.max_bone_reduction_depth_mm == pytest.approx(4.0, abs=1e-11)
+
+
+def test_p2_2_nfkc_duplicate_site_and_vital_ids_rejected_across_all_entrypoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUDIT P2-2: Fullwidth/compatibility NFKC-equivalent duplicate site_id & structure_id rejected everywhere."""
+    bv, bf = _knife_edge_ridge_mesh()
+    plane = AlveoloplastyPlaneSpec("ALV-NFKC", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    thr = _default_thresholds()
+
+    dup_site_pairs = (
+        ("SITE-34", "\uff33ITE-34"),
+        ("SITE-34", "SITE-\uff13\uff14"),
+        ("SITE-34", "SITE\uff0d34"),
+        ("SITE-2", "SITE-\u00b2"),
+    )
+    for id_a, id_b in dup_site_pairs:
+        sites_dup = (
+            ReductionSiteSpec(id_a, (-5.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),
+            ReductionSiteSpec(id_b, (5.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),
+        )
+        with pytest.raises(BoneReductionQCError):
+            evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=sites_dup, vital_structures=(), thresholds=thr)
+
+    vitals_dup = (
+        VitalStructurePolylineSpec("IAN-1", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5),
+        VitalStructurePolylineSpec("IAN-\uff11", "ian_canal", ((-10.0, 0.0, 0.5), (10.0, 0.0, 0.5)), 0.5),
+    )
+    with pytest.raises(BoneReductionQCError):
+        evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=_default_sites(12.0), vital_structures=vitals_dup, thresholds=thr)
+
+    qc_ref = evaluate_bone_reduction_qc(bv, bf, plane_spec=plane, sites=_default_sites(12.0), vital_structures=(), thresholds=thr)
+    for id_a, id_b in dup_site_pairs:
+        sm_pair = tuple(
+            sorted(
+                (
+                    SiteReductionMetrics(id_a, 4.0, 9.0, 6.0, 1.0, 12.0, 4.0, None),
+                    SiteReductionMetrics(id_b, 4.0, 9.0, 6.0, 1.0, 12.0, 4.0, None),
+                ),
+                key=lambda x: x.site_id,
+            )
+        )
+        forged_dup = replace(qc_ref)
+        object.__setattr__(forged_dup, "site_metrics", sm_pair)
+        with pytest.raises(BoneReductionQCError):
+            BoneReductionQC.validate(forged_dup)
+        with pytest.raises(BoneReductionStepError):
+            bone_reduction_diagnostics(forged_dup)
+
+    # Even with BoneReductionQC.validate monkeypatched, bone_reduction_diagnostics independently catches NFKC duplicates.
+    monkeypatch.setattr(BoneReductionQC, "validate", lambda self: None)
+    forged_mp = replace(qc_ref)
+    object.__setattr__(
+        forged_mp,
+        "site_metrics",
+        tuple(
+            sorted(
+                (
+                    SiteReductionMetrics("SITE-34", 4.0, 9.0, 6.0, 1.0, 12.0, 4.0, None),
+                    SiteReductionMetrics("\uff33ITE-34", 4.0, 9.0, 6.0, 1.0, 12.0, 4.0, None),
+                ),
+                key=lambda x: x.site_id,
+            )
+        ),
+    )
+    with pytest.raises(BoneReductionStepError):
+        bone_reduction_diagnostics(forged_mp)
+
+
+def test_p2_3_tight_forgery_tolerances_and_loop_bound_block_fail_to_pass_tampering() -> None:
+    """AUDIT P2-3: Forged tilt (8e-6 & 8e-11), wall margin (5e-7), aggregates (4e-9 & 4e-13), and impossible loop count all fail."""
+    bv, bf = _knife_edge_ridge_mesh()
+    plane = AlveoloplastyPlaneSpec("ALV-P2-3", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    thr = _default_thresholds()
+
+    # 1. Forged tilt (8e-6 deg slack AND sub-1e-10 deg boundary nudge).
+    for deg_val, forged_tilt in ((5.000008, 5.0), (5.0 + 5.05e-9, 5.0 + 4.97e-9)):
+        th = math.radians(deg_val)
+        p_t = AlveoloplastyPlaneSpec("ALV-TILT", (0.0, 0.0, 12.0), (math.sin(th), 0.0, math.cos(th)), (0.0, 0.0, 1.0))
+        q_t = evaluate_bone_reduction_qc(
+            bv, bf, plane_spec=p_t, sites=(ReductionSiteSpec("S1", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 8.0),), vital_structures=(), thresholds=thr
+        )
+        assert q_t.status == "FAIL" and "PLANE_OCCLUSAL_TILT_EXCEEDED" in q_t.failure_reasons
+        f_t = replace(q_t)
+        object.__setattr__(f_t, "plane_occlusal_tilt_deg", forged_tilt)
+        object.__setattr__(f_t, "status", "PASS")
+        object.__setattr__(f_t, "passed", True)
+        object.__setattr__(f_t, "failure_reasons", ())
+        with pytest.raises(BoneReductionQCError):
+            BoneReductionQC.validate(f_t)
+        with pytest.raises(BoneReductionStepError):
+            bone_reduction_diagnostics(f_t)
+
+    # 2. Forged wall margin exceeding geometric half-width bound by 5e-7.
+    with pytest.raises(BoneReductionQCError):
+        SiteReductionMetrics("S1", 4.0, 9.0, 6.0, 1.0 + 5e-7, 12.0, 4.0, None)
+    q_ref = evaluate_bone_reduction_qc(
+        bv,
+        bf,
+        plane_spec=plane,
+        sites=(ReductionSiteSpec("S1", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),),
+        vital_structures=(),
+        thresholds=replace(thr, min_buccolingual_wall_margin_mm=0.5),
+    )
+    sm_forged = SiteReductionMetrics("S1", 4.0, 9.0, 6.0, 1.0, 12.0, 4.0, None)
+    object.__setattr__(sm_forged, "buccolingual_wall_margin_mm", 1.0 + 5e-7)
+    q_m = replace(q_ref)
+    object.__setattr__(q_m, "site_metrics", (sm_forged,))
+    object.__setattr__(q_m, "min_buccolingual_wall_margin_mm", 1.0 + 5e-7)
+    with pytest.raises(BoneReductionStepError):
+        bone_reduction_diagnostics(q_m)
+
+    # 3. Forged aggregate (4e-9 gap AND 4e-13 sub-tolerance boundary nudge across 5.5 - 5.5e-9).
+    for site_w, agg_w in ((5.5 - 8.0e-9, 5.5 - 4.0e-9), (5.5 - 5.5002e-9, 5.5 - 5.4998e-9)):
+        s_f = SiteReductionMetrics("S1", 4.0, 9.0, site_w, 0.74, 12.0, 4.0, None)
+        q_a = replace(q_ref)
+        object.__setattr__(q_a, "site_metrics", (s_f,))
+        object.__setattr__(q_a, "min_plateau_width_mm", agg_w)
+        object.__setattr__(q_a, "min_buccolingual_wall_margin_mm", 0.74)
+        with pytest.raises(BoneReductionQCError):
+            BoneReductionQC.validate(q_a)
+        with pytest.raises(BoneReductionStepError):
+            bone_reduction_diagnostics(q_a)
+
+    # 4. Impossible cross-section loop count (> n_bone_faces // 3).
+    for bad_loops in (q_ref.n_bone_faces // 3 + 1, 4_000_000):
+        q_lp = replace(q_ref)
+        object.__setattr__(q_lp, "n_cross_section_loops", bad_loops)
+        with pytest.raises(BoneReductionQCError):
+            BoneReductionQC.validate(q_lp)
+        with pytest.raises(BoneReductionStepError):
+            bone_reduction_diagnostics(q_lp)
+
+
+def test_p3_1_plane_origin_sliding_1e8_mm_preserves_full_precision() -> None:
+    """AUDIT P3-1: 80-digit Decimal plane-anchor projection preserves < 1e-11 precision under 1e8 mm origin sliding."""
+    from decimal import Decimal, localcontext
+
+    bv, bf = _knife_edge_ridge_mesh()
+    thr = _default_thresholds()
+    sites_u = _default_sites(12.0)
+    vitals_u = _default_ian_canal(0.5, 0.5)
+
+    # Axis-aligned 1e8 mm origin slide -> exact bitwise / < 1e-12 equivalence.
+    p_u0 = AlveoloplastyPlaneSpec("ALV-U0", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    p_u8 = AlveoloplastyPlaneSpec("ALV-U8", (1e8, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    q_u0 = evaluate_bone_reduction_qc(bv, bf, plane_spec=p_u0, sites=sites_u, vital_structures=vitals_u, thresholds=thr)
+    q_u8 = evaluate_bone_reduction_qc(bv, bf, plane_spec=p_u8, sites=sites_u, vital_structures=vitals_u, thresholds=thr)
+    assert q_u8.plateau_area_mm2 == pytest.approx(q_u0.plateau_area_mm2, abs=1e-12)
+    assert q_u8.min_plateau_width_mm == pytest.approx(q_u0.min_plateau_width_mm, abs=1e-12)
+    assert q_u8.min_residual_bone_height_mm == pytest.approx(q_u0.min_residual_bone_height_mm, abs=1e-12)
+    assert q_u8.min_vital_structure_clearance_mm == pytest.approx(q_u0.min_vital_structure_clearance_mm, abs=1e-12)
+
+    # Exact-tangent rotated 1e8 mm slide -> zero precision degradation.
+    rot_ex = np.array([[1.0, 0.0, 0.0], [0.0, 0.8, -0.6], [0.0, 0.6, 0.8]], dtype=np.float64)
+    trans_ex = np.array([10.0, -20.0, 30.0], dtype=np.float64)
+    bv_e, p0_e, s_e, vs_e = _transform_problem(bv, p_u0, sites_u, vitals_u, rot_ex, trans_ex)
+    _, p8_e, _, _ = _transform_problem(bv, p_u8, sites_u, vitals_u, rot_ex, trans_ex)
+    q_e0 = evaluate_bone_reduction_qc(bv_e, bf, plane_spec=p0_e, sites=s_e, vital_structures=vs_e, thresholds=thr)
+    q_e8 = evaluate_bone_reduction_qc(bv_e, bf, plane_spec=p8_e, sites=s_e, vital_structures=vs_e, thresholds=thr)
+    assert q_e8.plateau_area_mm2 == pytest.approx(q_e0.plateau_area_mm2, abs=1e-11)
+    assert q_e8.min_plateau_width_mm == pytest.approx(q_e0.min_plateau_width_mm, abs=1e-11)
+    assert q_e8.min_residual_bone_height_mm == pytest.approx(q_e0.min_residual_bone_height_mm, abs=1e-11)
+    assert q_e8.min_vital_structure_clearance_mm == pytest.approx(q_e0.min_vital_structure_clearance_mm, abs=1e-11)
+
+    # General se3_rot(42) + [10, -20, 30] 1e8 mm slide: matches exact float64-encoded plane height z_eff to < 1e-11.
+    rot42 = _se3_rotation(42)
+    t42 = np.array([10.0, -20.0, 30.0], dtype=np.float64)
+    bv_42, p0_42, s_42, vs_42 = _transform_problem(bv, p_u0, sites_u, vitals_u, rot42, t42)
+    _, p8_42, _, _ = _transform_problem(bv, p_u8, sites_u, vitals_u, rot42, t42)
+    q_42 = evaluate_bone_reduction_qc(bv_42, bf, plane_spec=p8_42, sites=s_42, vital_structures=vs_42, thresholds=thr)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        dz_enc = float(
+            sum(
+                (Decimal.from_float(p8_42.origin_lps[k]) - Decimal.from_float(p0_42.origin_lps[k]))
+                * Decimal.from_float(p8_42.coronal_normal_lps[k])
+                for k in range(3)
+            )
+        )
+    z_eff = 12.0 + dz_enc
+    exp_w = 2.0 * (9.0 - 0.5 * z_eff)
+    assert q_42.plateau_area_mm2 == pytest.approx(40.0 * exp_w, abs=1e-11)
+    assert q_42.min_plateau_width_mm == pytest.approx(exp_w, abs=1e-11)
+    assert q_42.min_residual_bone_height_mm == pytest.approx(z_eff, abs=1e-11)
+    assert q_42.min_vital_structure_clearance_mm == pytest.approx((z_eff - 9.0) - 1.0, abs=1e-11)
+
+
+def test_p3_2_review_graph_and_artifact_extra_dict_keys_rejected_zero_echo() -> None:
+    """AUDIT P3-2: Extra rogue keys in ReviewGraph.__dict__ or Artifact.__dict__ are rejected with zero echo."""
+    bv, bf = _knife_edge_ridge_mesh()
+    plane = AlveoloplastyPlaneSpec("ALV-P3-2", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    qc_ok = evaluate_bone_reduction_qc(
+        bv, bf, plane_spec=plane, sites=_default_sites(12.0), vital_structures=_default_ian_canal(), thresholds=_default_thresholds()
+    )
+
+    rg_rogue = ReviewGraph()
+    rg_rogue.add(Artifact("bone", "bone_mesh"))
+    rg_rogue.__dict__["rogue_key"] = "PatientName:Leak"
+    with pytest.raises(BoneReductionStepError) as exc_rg:
+        bone_reduction_diagnostics(qc_ok, review_graph=rg_rogue)
+    assert "PatientName" not in str(exc_rg.value) and "Leak" not in str(exc_rg.value)
+
+    rg_art_rogue = ReviewGraph()
+    art = Artifact("bone", "bone_mesh")
+    art.__dict__["rogue_art"] = "PatientName:LeakArt"
+    rg_art_rogue.add(art)
+    with pytest.raises(BoneReductionStepError) as exc_art:
+        bone_reduction_diagnostics(qc_ok, review_graph=rg_art_rogue)
+    assert "PatientName" not in str(exc_art.value) and "LeakArt" not in str(exc_art.value)

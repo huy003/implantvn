@@ -61,6 +61,8 @@ _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
 _THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
 _SITE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_SITE_CLS))
+_ARTIFACT_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ARTIFACT_CLS))
+_REVIEW_GRAPH_FIELDS: FrozenSet[str] = frozenset({"a", "log"})
 
 _MAX_ABS_METRIC: float = 1e9
 _UNIT_NORM_TOL: float = 1e-6
@@ -192,8 +194,8 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise BoneReductionStepError("review_graph: malformed ReviewGraph state") from None
     if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict.keys()):
         raise BoneReductionStepError("review_graph: invalid ReviewGraph __dict__")
-    if "a" not in rg_dict or "log" not in rg_dict:
-        raise BoneReductionStepError("review_graph: missing required attributes")
+    if set(rg_dict.keys()) != _REVIEW_GRAPH_FIELDS:
+        raise BoneReductionStepError("review_graph: unexpected or missing ReviewGraph attributes")
     artifacts = rg_dict["a"]
     log_entries = rg_dict["log"]
     if type(artifacts) is not dict or type(log_entries) is not list:
@@ -205,7 +207,11 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
             art_dict = object.__getattribute__(art_obj, "__dict__")
         except AttributeError:
             raise BoneReductionStepError("review_graph: malformed Artifact state") from None
-        if type(art_dict) is not dict or not all(type(ak) is str for ak in art_dict.keys()):
+        if (
+            type(art_dict) is not dict
+            or not all(type(ak) is str for ak in art_dict.keys())
+            or set(art_dict.keys()) != _ARTIFACT_FIELDS
+        ):
             raise BoneReductionStepError("review_graph: invalid Artifact __dict__")
     return {
         "attached": True,
@@ -300,7 +306,7 @@ def bone_reduction_diagnostics(
         raw_qc["plane_occlusal_tilt_deg"], "qc_result.plane_occlusal_tilt_deg", allow_zero=True, max_abs=180.0
     )
     exp_tilt = _angle_deg_unit(n_cut, n_occ)
-    if abs(tilt_deg - exp_tilt) > 1e-5:
+    if abs(tilt_deg - exp_tilt) > 1e-10:
         raise BoneReductionStepError("qc_result.plane_occlusal_tilt_deg: inconsistent with unit normals")
 
     topo_ok = raw_qc["mesh_topology_valid"]
@@ -334,13 +340,18 @@ def bone_reduction_diagnostics(
     min_v: Optional[float] = raw_qc["min_vital_structure_clearance_mm"]
 
     sites_payload: List[Dict[str, Any]] = []
+    cls_min_w: Optional[float] = None
+    cls_min_m: Optional[float] = None
+    cls_min_h: Optional[float] = None
+    cls_max_d: Optional[float] = None
+    cls_min_v: Optional[float] = None
     if not topo_ok or not has_ix:
         if n_loops != 0 or len(site_items) != 0:
             raise BoneReductionStepError("qc_result: loops and site_metrics must be empty without valid intersection")
         if any(x is not None for x in (p_area, min_w, min_m, min_h, max_d, min_v)):
             raise BoneReductionStepError("qc_result: metrics must be None without valid intersection")
     else:
-        if n_loops < 1 or len(site_items) != n_sites:
+        if n_loops < 1 or n_loops > n_faces // 3 or len(site_items) != n_sites:
             raise BoneReductionStepError("qc_result: invalid loop or site_metrics count")
         p_area = _exact_float(p_area, "qc_result.plateau_area_mm2", allow_zero=False)
         min_w = _exact_float(min_w, "qc_result.min_plateau_width_mm", allow_zero=True)
@@ -367,7 +378,7 @@ def bone_reduction_diagnostics(
                 clean_sid = _VALIDATE_CLEAN_ID(raw_s["site_id"], field_name=f"site_metrics[{idx_s}].site_id")
             except PhiF06GuardError as exc:
                 raise BoneReductionStepError(str(exc)) from None
-            sk = _NORMALIZE("NFC", clean_sid).casefold()
+            sk = _NORMALIZE("NFKC", clean_sid).casefold()
             if sk in seen_site_keys:
                 raise BoneReductionStepError("site_metrics: duplicate site_id")
             seen_site_keys.add(sk)
@@ -403,7 +414,7 @@ def bone_reduction_diagnostics(
                 )
                 v_clrs.append(s_v)
 
-            if s_m > 0.5 * (s_w - s_diam) + 1e-7 * max(1.0, s_w, s_diam):
+            if s_m > 0.5 * (s_w - s_diam) + 1e-11 * max(1.0, s_w, s_diam):
                 raise BoneReductionStepError("site_metrics: buccolingual_wall_margin_mm exceeds geometric half-width bound")
             if s_w == 0.0 and s_h > 0.0:
                 raise BoneReductionStepError("site_metrics: residual_bone_height_mm must be 0.0 when plateau_width_mm == 0.0")
@@ -428,30 +439,40 @@ def bone_reduction_diagnostics(
         if site_ids_order != sorted(site_ids_order):
             raise BoneReductionStepError("site_metrics: must be canonically sorted by site_id")
 
-        if abs(min_w - min(widths)) > 1e-9 * max(1.0, abs(min(widths))):
+        exp_min_w = min(widths)
+        exp_min_m = min(margins)
+        exp_min_h = min(res_hs)
+        exp_max_d = max(red_ds)
+        if abs(min_w - exp_min_w) > 1e-12:
             raise BoneReductionStepError("qc_result.min_plateau_width_mm: inconsistent with site_metrics")
-        if abs(min_m - min(margins)) > 1e-9 * max(1.0, abs(min(margins))):
+        if abs(min_m - exp_min_m) > 1e-12:
             raise BoneReductionStepError("qc_result.min_buccolingual_wall_margin_mm: inconsistent with site_metrics")
-        if abs(min_h - min(res_hs)) > 1e-9 * max(1.0, abs(min(res_hs))):
+        if abs(min_h - exp_min_h) > 1e-12:
             raise BoneReductionStepError("qc_result.min_residual_bone_height_mm: inconsistent with site_metrics")
-        if abs(max_d - max(red_ds)) > 1e-9 * max(1.0, abs(max(red_ds))):
+        if abs(max_d - exp_max_d) > 1e-12:
             raise BoneReductionStepError("qc_result.max_bone_reduction_depth_mm: inconsistent with site_metrics")
+        cls_min_w = exp_min_w
+        cls_min_m = exp_min_m
+        cls_min_h = exp_min_h
+        cls_max_d = exp_max_d
         if n_vitals > 0:
             assert min_v is not None
-            if abs(min_v - min(v_clrs)) > 1e-9 * max(1.0, abs(min(v_clrs))):
+            exp_min_v = min(v_clrs)
+            if abs(min_v - exp_min_v) > 1e-12:
                 raise BoneReductionStepError("qc_result.min_vital_structure_clearance_mm: inconsistent with site_metrics")
+            cls_min_v = exp_min_v
 
     exp_reasons, exp_status, exp_passed = _recompute_expected(
         mesh_topology_valid=topo_ok,
         has_plane_intersection=has_ix,
         n_vital_structures=n_vitals,
         plateau_area=p_area,
-        min_width=min_w,
-        min_margin=min_m,
-        min_res_h=min_h,
-        max_red_d=max_d,
-        min_v_clr=min_v,
-        tilt_deg=tilt_deg,
+        min_width=cls_min_w,
+        min_margin=cls_min_m,
+        min_res_h=cls_min_h,
+        max_red_d=cls_max_d,
+        min_v_clr=cls_min_v,
+        tilt_deg=exp_tilt,
         thr_min_w=thr_min_w,
         thr_min_m=thr_min_m,
         thr_min_a=thr_min_a,
