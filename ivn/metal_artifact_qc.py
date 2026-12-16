@@ -900,7 +900,7 @@ def _dedup_sorted_floats(values: List[float], tol: float = 1e-14) -> List[float]
 
 
 def _bisect_root(eval_fn, lo: float, hi: float, g_lo: float) -> float:
-    """Guaranteed 60-step monotone bisection fallback on a sign-changing bracket."""
+    """Guaranteed 60-step monotone bisection solver on a sign-changing bracket."""
     a, b = lo, hi
     fa = g_lo
     for _ in range(60):
@@ -1039,7 +1039,7 @@ def _target_scatter_slab_analysis(
     bp_vals = [eval_g(bp) for bp in bps]
     min_clearance = min(bp_vals)
 
-    # 2. Exact closed-form overlap sub-intervals on each smooth piece [t0, t1].
+    # 2. Exact overlap sub-intervals on each smooth piece [t0, t1].
     intervals: List[Tuple[float, float]] = []
     h_tot = src_half_height + target_radius
 
@@ -1084,70 +1084,11 @@ def _target_scatter_slab_analysis(
                         intervals.append((sr, t1))
             continue
 
-        # Case B: exterior flare concave region g(s) = M(s) - k * rho(s), M(s) = alpha*s + gamma.
-        gamma = beta - h_tot + slope_k * src_radius
-        k2 = slope_k * slope_k
-        c2 = alpha * alpha - k2 * a_coef
-        c1 = alpha * gamma - k2 * b_coef
-        c0 = gamma * gamma - k2 * c_coef
-
-        # Cancellation-free discriminant: k^2 * (||gamma*vp - alpha*p0||^2 - k^2 * ||p0 x vp||^2).
-        gv_x = gamma * vp[0] - alpha * p0[0]
-        gv_y = gamma * vp[1] - alpha * p0[1]
-        gv_z = gamma * vp[2] - alpha * p0[2]
-        gv_sq = gv_x * gv_x + gv_y * gv_y + gv_z * gv_z
-        disc4 = k2 * (gv_sq - k2 * d_perp_sq)
-        scale_q = max(abs(c2), abs(c1), abs(c0))
-        # Tangency-aware tolerance: disc4 is a difference of k^2*gv_sq and k^4*d_perp_sq, so its
-        # rounding floor scales with those terms (not with scale_q^2) near cone-generatrix tangency.
-        disc_tol = 1e-14 * max(scale_q * scale_q, k2 * gv_sq, k2 * k2 * d_perp_sq)
-
-        cand_roots: List[float] = []
-        if scale_q > 0.0:
-            if abs(c2) <= 1e-13 * scale_q:
-                if abs(c1) > 0.0:
-                    cand_roots.append(-c0 / (2.0 * c1))
-            elif disc4 >= -disc_tol:
-                sq = math.sqrt(max(0.0, disc4))
-                u_q = -(c1 + math.copysign(sq, c1))
-                if u_q != 0.0:
-                    cand_roots.append(u_q / c2)
-                    cand_roots.append(c0 / u_q)
-                else:
-                    cand_roots.append(0.0)
-
-        m_scale = max(1.0, abs(alpha), abs(gamma))
-        valid_roots: List[float] = []
-        for rt in cand_roots:
-            if not math.isfinite(rt) or rt <= t0 or rt >= t1:
-                continue
-            if alpha * rt + gamma < -1e-10 * m_scale:
-                continue
-            # Safeguarded 2-step Newton polish to full float64 precision.
-            for _ in range(2):
-                g_cur = eval_g(rt)
-                if abs(g_cur) <= 1e-14:
-                    break
-                rho_rt = math.hypot(
-                    p0[0] + rt * vp[0],
-                    p0[1] + rt * vp[1],
-                    p0[2] + rt * vp[2],
-                )
-                if rho_rt <= 0.0:
-                    break
-                gp = alpha - slope_k * (a_coef * rt + b_coef) / rho_rt
-                if abs(gp) <= 1e-12:
-                    break
-                rt_next = rt - g_cur / gp
-                if t0 < rt_next < t1 and abs(eval_g(rt_next)) < abs(g_cur):
-                    rt = rt_next
-                else:
-                    break
-            valid_roots.append(rt)
-
+        # Case B: exterior flare concave region g(s) = (alpha*s + gamma) - k * rho(s).
         # Exact concave structure on [t0, t1]: {g < 0} = [t0, r_l) U (r_r, t1] around the unique
-        # maximiser s_pk. The peak is located by _concave_peak (no discriminant gate, no single-point
-        # test), so near-tangent arches can never silently drop or keep the whole interval.
+        # maximiser s_pk. Locate the peak via _concave_peak (no discriminant gate, no squared-quadratic
+        # cancellation) and bisect directly on the guaranteed monotone brackets [t0, s_pk] / [s_pk, t1].
+        c2 = alpha * alpha - (slope_k * slope_k) * a_coef
         seeds = [0.5 * (t0 + t1)]
         if c2 < 0.0 and a_coef > 0.0:
             seeds.append(
@@ -1171,16 +1112,12 @@ def _target_scatter_slab_analysis(
             # Peak indistinguishable from tangency: g <= 0 on all of [t0, t1] (min endpoint < -eps).
             intervals.append((t0, t1))
             continue
-        if g0 < -_OVERLAP_PENETRATION_EPS:
-            r_l = next((r for r in valid_roots if t0 < r < s_pk), None)
-            if r_l is None:
-                r_l = _bisect_root(eval_g, t0, s_pk, g0)
+        if g0 < 0.0:
+            r_l = _bisect_root(eval_g, t0, s_pk, g0)
             if r_l > t0:
                 intervals.append((t0, r_l))
-        if g1 < -_OVERLAP_PENETRATION_EPS:
-            r_r = next((r for r in valid_roots if s_pk < r < t1), None)
-            if r_r is None:
-                r_r = _bisect_root(eval_g, s_pk, t1, g_pk)
+        if g1 < 0.0:
+            r_r = _bisect_root(eval_g, s_pk, t1, g_pk)
             if t1 > r_r:
                 intervals.append((r_r, t1))
 

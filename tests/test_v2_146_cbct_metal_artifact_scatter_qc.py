@@ -1467,3 +1467,165 @@ def test_21_r3_t_smax_slope_sweep_exact_roots_preserved_after_peak_rewrite(k: fl
     assert qc.max_corridor_scatter_overlap_fraction == pytest.approx(1.0 - math.sqrt(44.0) / 10.0, abs=1e-6)
     diag = metal_artifact_diagnostics([qc], case_tag="r3_smax_sweep")
     assert diag["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(1.0 - math.sqrt(44.0) / 10.0, abs=1e-6)
+
+
+# =============================================================================
+# 16. R4 Regression Tests — Close AUDIT-V2146R2 (P1-1R2 & P2-1R2)
+# =============================================================================
+
+
+def _build_near_generatrix_corridor(
+    target_id: str,
+    theta_deg: float,
+    y_mm: float,
+    x_near: float,
+    x_far: float,
+    s_tan: float,
+    frac: float,
+) -> Tuple[MetalSourceSpec, CbctScanAxisSpec, ArtifactTargetCorridorSpec]:
+    k = math.tan(math.radians(theta_deg))
+    r_mm, h_mm = 2.0, 3.0
+    dx = x_near - x_far
+    x_t = x_far + s_tan * dx
+    alpha = k * x_t * dx / math.hypot(x_t, y_mm)
+    z_base = h_mm + k * (math.hypot(x_t, y_mm) - r_mm) - s_tan * alpha
+    g1_0 = (z_base + alpha) - h_mm - k * (math.hypot(x_near, y_mm) - r_mm)
+    delta = frac * abs(g1_0)
+    src = MetalSourceSpec(f"M_{target_id}", (0.0, 0.0, 0.0), r_mm, h_mm)
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), theta_deg)
+    tgt = ArtifactTargetCorridorSpec(
+        target_id,
+        "guide_seating_zone",
+        (x_far, y_mm, z_base + delta),
+        (x_near, y_mm, z_base + delta + alpha),
+        0.0,
+    )
+    return src, ax, tgt
+
+
+def _assert_expected_overlap_fail_across_poses(
+    src: MetalSourceSpec,
+    ax: CbctScanAxisSpec,
+    tgt: ArtifactTargetCorridorSpec,
+    expected_ov: float,
+    ov_tol: float,
+    seeds: range,
+    t_norm: float,
+) -> None:
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)
+    poses = [(np.eye(3), np.zeros(3))] + [_random_se3(sd, t_norm=t_norm) for sd in seeds]
+    for rot, trans in poses:
+        ax_r = CbctScanAxisSpec(
+            _se3_pt(rot, trans, ax.scan_origin_lps),
+            _se3_vec(rot, ax.superior_axis_lps),
+            ax.cone_beam_half_angle_deg,
+        )
+        src_r = MetalSourceSpec(
+            src.source_id,
+            _se3_pt(rot, trans, src.center_lps),
+            src.radius_mm,
+            src.axial_half_height_mm,
+            src.material_kind,
+        )
+        tgt_r = ArtifactTargetCorridorSpec(
+            tgt.target_id,
+            tgt.target_kind,
+            _se3_pt(rot, trans, tgt.start_lps),
+            _se3_pt(rot, trans, tgt.end_lps),
+            tgt.radius_mm,
+        )
+        qc = evaluate_metal_artifact_qc([src_r], scan_axis=ax_r, targets=[tgt_r], thresholds=thr, case_id="MAR_R4_RAY")
+        assert qc.status == "FAIL"
+        assert qc.passed is False
+        assert qc.failure_reasons == ("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",)
+        assert qc.max_corridor_scatter_overlap_fraction == pytest.approx(expected_ov, abs=ov_tol)
+        diag = metal_artifact_diagnostics([qc], case_tag="r4_ray")
+        assert diag["status"] == "FAIL"
+        assert diag["blocking_reasons"] == ["CORRIDOR_SCATTER_OVERLAP_EXCEEDED"]
+        assert diag["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(expected_ov, abs=ov_tol)
+
+
+def test_22_r4_p1_1r2_near_generatrix_8deg_t_ray_8_se3_64_zero_flips() -> None:
+    """AUDIT-V2146R2 P1-1R2 Repro A: T_RAY_8 (8.0 deg, seed=92001..92064 incl. 92041) must stay ~0.6059 FAIL (0/64 flips)."""
+    src, ax, tgt = _build_near_generatrix_corridor("T_RAY_8", 8.0, 0.0003, 2.5, 52.5, 0.05, 0.01)
+    _assert_expected_overlap_fail_across_poses(
+        src, ax, tgt, expected_ov=0.605907, ov_tol=5e-4, seeds=range(92001, 92065), t_norm=1000.0
+    )
+
+
+def test_23_r4_p1_1r2_near_generatrix_15deg_t_ray_15_se3_64_zero_flips() -> None:
+    """AUDIT-V2146R2 P1-1R2 Repro B: T_RAY_15 (15.0 deg, seed=91001..91064 incl. 91032) must stay ~0.5804 FAIL (0/64 flips)."""
+    src, ax, tgt = _build_near_generatrix_corridor("T_RAY_15", 15.0, 0.0003, 2.5, 52.5, 0.1, 0.01)
+    _assert_expected_overlap_fail_across_poses(
+        src, ax, tgt, expected_ov=0.580428, ov_tol=5e-4, seeds=range(91001, 91065), t_norm=1000.0
+    )
+
+
+def test_24_r4_p1_1r2_tilted_gantry_zero_translation_and_se3_t_mono_8_zero_flips() -> None:
+    """AUDIT-V2146R2 P1-1R2 Repro C: T_MONO_8 (8.0 deg, s_tan=0, seed=501..628 incl. 587 at t=0 + 64x SE(3) 1000 mm) must stay ~0.5218 FAIL."""
+    src, ax, tgt = _build_near_generatrix_corridor("T_MONO_8", 8.0, 0.0004, 3.0, 63.0, 0.0, 0.02)
+    _assert_expected_overlap_fail_across_poses(
+        src, ax, tgt, expected_ov=0.521765, ov_tol=5e-4, seeds=range(501, 629), t_norm=0.0
+    )
+    _assert_expected_overlap_fail_across_poses(
+        src, ax, tgt, expected_ov=0.521765, ov_tol=5e-4, seeds=range(501, 565), t_norm=1000.0
+    )
+
+
+def test_25_r4_p2_1r2_smooth_overlap_continuity_across_peak_tol_with_sub_eps_endpoint() -> None:
+    """AUDIT-V2146R2 P2-1R2: endpoint in (-_OVERLAP_PENETRATION_EPS, 0) transitions smoothly (1.0 -> 0.9177, no 0.738 cliff) across peak_tol."""
+    theta_deg = 8.0
+    k = math.tan(math.radians(theta_deg))
+    r_mm, h_mm = 0.5, 2.0
+    x_far, x_near, s_tan = 50.0, 0.51, 0.7
+    dx = x_near - x_far
+    x_t = x_far + s_tan * dx
+
+    def g0_for_y(y_val: float) -> float:
+        alp = k * x_t * dx / math.hypot(x_t, y_val)
+        zb = h_mm + k * (math.hypot(x_t, y_val) - r_mm) - s_tan * alp
+        return zb - h_mm - k * (math.hypot(x_far, y_val) - r_mm)
+
+    lo, hi = 0.0, 1.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if g0_for_y(mid) > -5.0e-11:
+            lo = mid
+        else:
+            hi = mid
+    y_sol = 0.5 * (lo + hi)
+
+    alpha = k * x_t * dx / math.hypot(x_t, y_sol)
+    z_base = h_mm + k * (math.hypot(x_t, y_sol) - r_mm) - s_tan * alpha
+    rho_hi = max(r_mm, math.hypot(x_far, y_sol), math.hypot(x_near, y_sol))
+    g_mag = max(abs(z_base), abs(z_base + alpha), h_mm, k * rho_hi)
+    peak_tol = 256.0 * 2.220446049250313e-16 * g_mag
+
+    src = MetalSourceSpec("M_P2", (0.0, 0.0, 0.0), r_mm, h_mm)
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), theta_deg)
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)
+
+    ovs_fwd: List[float] = []
+    for mult in (0.9, 1.1, 1.5, 2.0):
+        delta = mult * peak_tol
+        p_start = (x_far, y_sol, z_base + delta)
+        p_end = (x_near, y_sol, z_base + delta + alpha)
+        tgt_fwd = ArtifactTargetCorridorSpec("T_P2_FWD", "guide_seating_zone", p_start, p_end, 0.0)
+        tgt_rev = ArtifactTargetCorridorSpec("T_P2_REV", "guide_seating_zone", p_end, p_start, 0.0)
+        qc_f = evaluate_metal_artifact_qc([src], scan_axis=ax, targets=[tgt_fwd], thresholds=thr, case_id="MAR_R4_P2F")
+        qc_r = evaluate_metal_artifact_qc([src], scan_axis=ax, targets=[tgt_rev], thresholds=thr, case_id="MAR_R4_P2R")
+        diag_f = metal_artifact_diagnostics([qc_f], case_tag="r4_p2f")
+        diag_r = metal_artifact_diagnostics([qc_r], case_tag="r4_p2r")
+        assert qc_f.status == "FAIL" and qc_r.status == "FAIL"
+        assert diag_f["status"] == "FAIL" and diag_r["status"] == "FAIL"
+        ov_f = qc_f.max_corridor_scatter_overlap_fraction
+        ov_r = qc_r.max_corridor_scatter_overlap_fraction
+        # Near second-order grazing g_pk = 1.1 * peak_tol (~5.6e-13), 1-ULP endpoint reversal shifts sqrt(g_pk) by ~4e-5
+        assert ov_r == pytest.approx(ov_f, abs=2e-4)
+        assert diag_f["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(ov_f, abs=1e-12)
+        assert diag_r["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(ov_r, abs=1e-12)
+        ovs_fwd.append(ov_f)
+
+    assert ovs_fwd[0] == pytest.approx(1.0, abs=1e-12)
+    assert ovs_fwd[1] == pytest.approx(0.917716, abs=1e-4)
+    assert all(ovs_fwd[i] >= ovs_fwd[i + 1] and ovs_fwd[i + 1] > 0.85 for i in range(len(ovs_fwd) - 1))

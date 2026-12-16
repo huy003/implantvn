@@ -337,56 +337,7 @@ def _slab_clearance_and_intervals(
                     ivs.append((sr, t1))
             continue
 
-        gamma = beta - h_tot + slope_k * src_r
-        k2 = slope_k * slope_k
-        c2 = alpha * alpha - k2 * a_coef
-        c1 = alpha * gamma - k2 * b_coef
-        c0 = gamma * gamma - k2 * c_coef
-        gv_x = gamma * vp[0] - alpha * p0[0]
-        gv_y = gamma * vp[1] - alpha * p0[1]
-        gv_z = gamma * vp[2] - alpha * p0[2]
-        disc4 = k2 * (gv_x * gv_x + gv_y * gv_y + gv_z * gv_z - k2 * d_perp_sq)
-        scale_q = max(abs(c2), abs(c1), abs(c0))
-        disc_tol = 1e-14 * max(scale_q * scale_q, k2 * (gv_x * gv_x + gv_y * gv_y + gv_z * gv_z), k2 * k2 * d_perp_sq)
-
-        cand: List[float] = []
-        if scale_q > 0.0:
-            if abs(c2) <= 1e-13 * scale_q:
-                if abs(c1) > 0.0:
-                    cand.append(-c0 / (2.0 * c1))
-            elif disc4 >= -disc_tol:
-                sq = math.sqrt(max(0.0, disc4))
-                u_q = -(c1 + math.copysign(sq, c1))
-                if u_q != 0.0:
-                    cand.append(u_q / c2)
-                    cand.append(c0 / u_q)
-                else:
-                    cand.append(0.0)
-
-        m_scale = max(1.0, abs(alpha), abs(gamma))
-        vroots: List[float] = []
-        for rt in cand:
-            if not math.isfinite(rt) or rt <= t0 or rt >= t1:
-                continue
-            if alpha * rt + gamma < -1e-10 * m_scale:
-                continue
-            for _ in range(2):
-                g_cur = eval_g(rt)
-                if abs(g_cur) <= 1e-14:
-                    break
-                rho_rt = math.hypot(p0[0] + rt * vp[0], p0[1] + rt * vp[1], p0[2] + rt * vp[2])
-                if rho_rt <= 0.0:
-                    break
-                gp = alpha - slope_k * (a_coef * rt + b_coef) / rho_rt
-                if abs(gp) <= 1e-12:
-                    break
-                rt_n = rt - g_cur / gp
-                if t0 < rt_n < t1 and abs(eval_g(rt_n)) < abs(g_cur):
-                    rt = rt_n
-                else:
-                    break
-            vroots.append(rt)
-
+        c2 = alpha * alpha - (slope_k * slope_k) * a_coef
         seeds = [0.5 * (t0 + t1)]
         if c2 < 0.0 and a_coef > 0.0:
             seeds.append(
@@ -403,16 +354,12 @@ def _slab_clearance_and_intervals(
         if g_pk <= 256.0 * 2.220446049250313e-16 * g_mag:
             ivs.append((t0, t1))
             continue
-        if g0 < -_OVERLAP_PENETRATION_EPS:
-            r_l = next((r for r in vroots if t0 < r < s_pk), None)
-            if r_l is None:
-                r_l = _bisect(eval_g, t0, s_pk, g0)
+        if g0 < 0.0:
+            r_l = _bisect(eval_g, t0, s_pk, g0)
             if r_l > t0:
                 ivs.append((t0, r_l))
-        if g1 < -_OVERLAP_PENETRATION_EPS:
-            r_r = next((r for r in vroots if s_pk < r < t1), None)
-            if r_r is None:
-                r_r = _bisect(eval_g, s_pk, t1, g_pk)
+        if g1 < 0.0:
+            r_r = _bisect(eval_g, s_pk, t1, g_pk)
             if t1 > r_r:
                 ivs.append((r_r, t1))
 
