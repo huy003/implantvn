@@ -19,7 +19,7 @@ from scipy.signal import find_peaks
 from . import frames
 from .fdi_assign import FDI_ORDER
 from .geom.grid import LabelMap, assert_affine_matches, validate_voxel_affine
-from .mesh_offset import iso_surface
+from .mesh_offset import iso_surface, unsigned_distance_to_mesh
 from .mesh_ops import mesh_topology_report
 from .mesh_selfint import self_intersections
 from .seg_post import fill_holes, nearest_seed_labels_2d
@@ -407,8 +407,8 @@ _MAX_MARGIN_LOOP_VERTICES: int = 1024
 _MAX_DIE_MESH_LIST_ROWS: int = 500_000
 _MAX_DIE_FINITE_MAGNITUDE: float = 1e50
 _DIE_UNDERCUT_NORMAL_TOL: float = 1e-6
-_DIE_BASE_NORMAL_COS_MIN: float = 0.995
-_DIE_MARGIN_PLANE_EPS_MM: float = 1e-6
+_DIE_BASE_NORMAL_COS_MIN: float = 0.98
+_DIE_MARGIN_PLANE_EPS_MM: float = 1e-5
 _DIE_AREA_EPS_MM2: float = 1e-12
 _DIE_EDGE_EPS_MM: float = 1e-9
 
@@ -838,6 +838,9 @@ class IsolatedDieInsertionQC:
             raise ToothIsolationError("undercut_area_mm2 must be 0 when undercut_face_count is 0")
         if self.undercut_face_count > 0 and self.undercut_area_mm2 <= 0.0:
             raise ToothIsolationError("undercut_area_mm2 must be positive when undercut_face_count > 0")
+        if self.undercut_face_count == self.evaluated_face_count:
+            if abs(self.undercut_area_mm2 - self.evaluated_surface_area_mm2) > 1e-6 * self.evaluated_surface_area_mm2 + 1e-9:
+                raise ToothIsolationError("undercut_area_mm2 must equal evaluated_surface_area_mm2 when all faces are undercut")
 
         expected_frac = self.undercut_area_mm2 / self.evaluated_surface_area_mm2
         if not math.isfinite(expected_frac) or abs(self.undercut_area_fraction - expected_frac) > 1e-12:
@@ -865,7 +868,11 @@ class IsolatedDieInsertionQC:
             expected_failed.append("undercut")
         if not exp_margin_ok:
             expected_failed.append("margin_smoothness")
-        if type(self.failed_checks) is not tuple or self.failed_checks != tuple(expected_failed):
+        if (
+            type(self.failed_checks) is not tuple
+            or not all(type(x) is str for x in self.failed_checks)
+            or self.failed_checks != tuple(expected_failed)
+        ):
             raise ToothIsolationError("failed_checks disagrees with sub-check verdicts")
         exp_overall = "PASS" if not expected_failed else "FAIL"
         if type(self.overall_status) is not str or self.overall_status != exp_overall:
@@ -953,6 +960,24 @@ def evaluate_isolated_die_insertion_qc(
     u_ax, v_ax = _plane_basis(a_hat)
     loop_2d = np.column_stack((loop_rel @ u_ax, loop_rel @ v_ax))
     _validate_simple_2d_loop(loop_2d)
+    loop_h = loop_rel @ a_hat
+    if not np.all(np.isfinite(loop_h)):
+        raise ToothIsolationError("Non-finite margin loop heights")
+
+    # P1-3(a): Verify margin_loop_lps is geometrically proximate to the die mesh (reject disjoint loops)
+    die_2d = np.column_stack((v_rel @ u_ax, v_rel @ v_ax))
+    die_h_vert = v_rel @ a_hat
+    die_diag = float(np.linalg.norm(v_rel.max(axis=0) - v_rel.min(axis=0)))
+    die_span_xy = max(float(np.ptp(die_2d[:, 0])), float(np.ptp(die_2d[:, 1])), 1e-6)
+    d_loop_to_die = unsigned_distance_to_mesh(v_rel, f, loop_rel)
+    if (
+        not np.all(np.isfinite(d_loop_to_die))
+        or float(d_loop_to_die.max()) > 0.5 * die_diag
+        or float(np.median(d_loop_to_die)) > 0.35 * die_span_xy
+        or float(loop_h.min()) > float(die_h_vert.max()) + 1e-6
+        or float(loop_h.max()) < float(die_h_vert.min()) - 1e-6
+    ):
+        raise ToothIsolationError("margin_loop_lps is disjoint from or does not encircle the die mesh")
 
     # Exact SE(3)-invariant discrete 3D turning angles at every loop vertex
     rel_edges = np.roll(loop_rel, -1, axis=0) - loop_rel
@@ -970,7 +995,7 @@ def evaluate_isolated_die_insertion_qc(
     max_turn_meas = float(turn_deg.max())
     mean_turn_meas = float(turn_deg.mean())
 
-    # Face geometry and supra-margin axial undercut area fraction (excluding flat apical base)
+    # Face geometry and supra-margin axial undercut area fraction against actual 3D margin curve z_m(theta)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         v0 = v_rel[f[:, 0]]
         v1 = v_rel[f[:, 1]]
@@ -982,17 +1007,74 @@ def evaluate_isolated_die_insertion_qc(
         areas = 0.5 * area2
         normals = cross / area2[:, None]
         centroids = (v0 + v1 + v2) * (1.0 / 3.0)
-        h_vert = v_rel @ a_hat
+        h_vert = die_h_vert
         h_cent = centroids @ a_hat
+        cent_2d = np.column_stack((centroids @ u_ax, centroids @ v_ax))
         ndot = normals @ a_hat
 
     if not (np.all(np.isfinite(normals)) and np.all(np.isfinite(h_cent)) and np.all(np.isfinite(ndot))):
         raise ToothIsolationError("Die face geometry computation produced non-finite values")
 
+    # P1-3(b): Interpolate local 3D margin curve height h_margin(q) along nearest segment(s) of loop_2d
+    seg_a = loop_2d
+    seg_b = np.roll(loop_2d, -1, axis=0)
+    seg_ab = seg_b - seg_a
+    seg_ab2 = np.sum(seg_ab * seg_ab, axis=1)
+    seg_ha = loop_h
+    seg_hb = np.roll(loop_h, -1)
+    h_margin_at_face = np.empty(len(f), dtype=np.float64)
+    chunk_f = 1024
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for s0 in range(0, len(f), chunk_f):
+            s1 = min(s0 + chunk_f, len(f))
+            q = cent_2d[s0:s1]  # (B, 2)
+            aq = q[:, None, :] - seg_a[None, :, :]  # (B, K, 2)
+            t_seg = np.clip(
+                np.sum(aq * seg_ab[None, :, :], axis=2) / np.where(seg_ab2 > 0.0, seg_ab2, 1.0)[None, :],
+                0.0,
+                1.0,
+            )
+            closest = seg_a[None, :, :] + t_seg[:, :, None] * seg_ab[None, :, :]
+            d2 = np.sum((q[:, None, :] - closest) ** 2, axis=2)  # (B, K)
+            d2_min = np.min(d2, axis=1, keepdims=True)
+            tied = d2 <= d2_min + 1e-11 * np.maximum(d2_min, 1.0)
+            h_interp = (1.0 - t_seg) * seg_ha[None, :] + t_seg * seg_hb[None, :]
+            h_margin_at_face[s0:s1] = np.sum(np.where(tied, h_interp, 0.0), axis=1) / np.sum(tied, axis=1)
+
+    if not np.all(np.isfinite(h_margin_at_face)):
+        raise ToothIsolationError("Margin curve height interpolation produced non-finite values")
+
+    # P1-3(c): Connected-component flat/near-flat apical base exclusion (handles 0.01-deg tilt & float32 STL at 1000mm)
     h_min_die = float(h_vert.min())
-    face_h_max = np.max(h_vert[f], axis=1)
-    flat_apical_base = (ndot <= -_DIE_BASE_NORMAL_COS_MIN) & (face_h_max <= h_min_die + _DIE_MARGIN_PLANE_EPS_MM)
-    above_margin = (h_cent > _DIE_MARGIN_PLANE_EPS_MM) & (~flat_apical_base)
+    down_idx = np.flatnonzero(ndot <= -_DIE_BASE_NORMAL_COS_MIN)
+    flat_apical_base = np.zeros(len(f), dtype=bool)
+    if len(down_idx) > 0:
+        down_faces = f[down_idx]
+        v_to_f: dict[int, List[int]] = {}
+        for local_i in range(len(down_faces)):
+            for vi in (int(down_faces[local_i, 0]), int(down_faces[local_i, 1]), int(down_faces[local_i, 2])):
+                v_to_f.setdefault(vi, []).append(local_i)
+        visited = np.zeros(len(down_faces), dtype=bool)
+        for start in range(len(down_faces)):
+            if visited[start]:
+                continue
+            stack = [start]
+            visited[start] = True
+            comp: List[int] = []
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for vi in (int(down_faces[cur, 0]), int(down_faces[cur, 1]), int(down_faces[cur, 2])):
+                    for nb in v_to_f[vi]:
+                        if not visited[nb]:
+                            visited[nb] = True
+                            stack.append(nb)
+            c_global = down_idx[np.asarray(comp, dtype=np.int64)]
+            c_h_min = float(h_vert[f[c_global]].min())
+            if c_h_min <= h_min_die + 1e-3:
+                flat_apical_base[c_global] = True
+
+    above_margin = (h_cent > h_margin_at_face + _DIE_MARGIN_PLANE_EPS_MM) & (~flat_apical_base)
 
     eval_count = int(np.count_nonzero(above_margin))
     if eval_count == 0:

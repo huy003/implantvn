@@ -82,19 +82,21 @@ class ModelBuilderQCError(MeshIOStepError, ValueError):
 
 _STRICT_LAB_CODE_RE = re.compile(r"\A[A-Z0-9_-]{1,16}\Z", re.ASCII)
 _LAB_CODE_PHI_DIGITS_RE = re.compile(r"\d{9,}", re.ASCII)
-_LAB_CODE_PHI_TOKEN_RE = re.compile(
-    r"(?:^|[_-])(?:PATIENT|BENH[_-]?NHAN|HO[_-]?TEN|MRN|CCCD|CMND|SDT|PHONE|EMAIL|SSN|DOB)(?:$|[_-]|[0-9])",
+_LAB_CODE_PHI_UNANCHORED_RE = re.compile(
+    r"(?:PATIENT|MRN|HOUNSFIELD|MISCH|LEKHOLM|ZARB|CCCD|CMND|BENH[_-]?NHAN|HO[_-]?TEN|EMAIL|PHONE|GRAY[_-]?VAL|GRAYVALUE)",
+    re.ASCII,
+)
+_LAB_CODE_PHI_DELIMITED_RE = re.compile(
+    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN)(?:$|[_-])",
     re.ASCII,
 )
 _LAB_CODE_FORBIDDEN_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
-_LAB_CODE_F06_TOKEN_RE = re.compile(
-    r"(?:^|[_-])(?:HOUNSFIELD|MISCH|GRAY[_-]?VAL|GRAYVALUE|LEKHOLM|ZARB)(?:$|[_-]|[0-9])|\d+HU(?:$|[_-])",
-    re.ASCII,
-)
 
 
 def _validate_lab_code(lab_code: Optional[Any]) -> Optional[str]:
-    """Xác thực mã lab chặt chẽ ^[A-Z0-9_-]{1,16}$ (từ chối EvilStr/PHI/đường dẫn, 0 echo)."""
+    """Xác thực mã lab chặt chẽ ^[A-Z0-9_-]{1,16}$ (từ chối EvilStr/PHI/F06/đường dẫn, 0 echo)."""
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
     if lab_code is None:
         return None
     if type(lab_code) is not str:
@@ -103,13 +105,18 @@ def _validate_lab_code(lab_code: Optional[Any]) -> Optional[str]:
         raise ModelBuilderQCError(
             "Mã lab (lab_code) không hợp lệ; chỉ chấp nhận ^[A-Z0-9_-]{1,16}$ và không chứa PHI hoặc đường dẫn."
         )
+    stripped_digits = re.sub(r"[_-]", "", lab_code)
     if (
         lab_code in _LAB_CODE_FORBIDDEN_LITERALS
-        or _LAB_CODE_PHI_DIGITS_RE.search(lab_code) is not None
-        or _LAB_CODE_PHI_TOKEN_RE.search(lab_code) is not None
-        or _LAB_CODE_F06_TOKEN_RE.search(lab_code) is not None
+        or _LAB_CODE_PHI_DIGITS_RE.search(stripped_digits) is not None
+        or _LAB_CODE_PHI_UNANCHORED_RE.search(lab_code) is not None
+        or _LAB_CODE_PHI_DELIMITED_RE.search(lab_code) is not None
     ):
         raise ModelBuilderQCError("Mã lab (lab_code) bị từ chối bởi chính sách chống PHI/F06.")
+    try:
+        reject_quantitative_density(lab_code, _path="lab_code")
+    except BoneQualityError:
+        raise ModelBuilderQCError("Mã lab (lab_code) bị từ chối bởi chính sách chống mật độ định lượng F06.") from None
     return lab_code
 
 
@@ -1368,6 +1375,8 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
                 "hole_id": did,
                 "center_lps": [float(c) for c in dh.center_lps],
                 "radius_mm": float(dh.radius_mm),
+                "axis_lps": None if dh.axis_lps is None else [float(c) for c in dh.axis_lps],
+                "depth_mm": None if dh.depth_mm is None else float(dh.depth_mm),
             }
         )
 
@@ -1397,6 +1406,15 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
     if print_qc.valid_drain_hole_count > re_eligible_drains:
         raise ModelBuilderQCError("Số lỗ thoát hợp lệ vượt quá số lỗ thoát đạt bán kính và không va chạm.")
 
+    if len(mount_items) > 0:
+        if print_qc.base_face_count == 0 and print_qc.mount_all_on_base is True:
+            raise ModelBuilderQCError("mount_all_on_base không thể True khi base_face_count bằng 0.")
+        if (
+            print_qc.min_mount_edge_margin_measured_mm is None
+            or (print_qc.min_mount_edge_margin_measured_mm < 0.0 and print_qc.mount_all_on_base is True)
+        ):
+            raise ModelBuilderQCError("mount_all_on_base mâu thuẫn với biên khoảng cách khớp cắn đo được.")
+
     # Đối chiếu chéo 6 cờ con và trạng thái tổng
     checks = {
         "base_planarity": (print_qc.base_face_count > 0)
@@ -1422,7 +1440,12 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
     }
     expected_failed = [name for name, ok in checks.items() if not ok]
     expected_overall = "PASS" if not expected_failed else "FAIL"
-    if list(print_qc.failed_checks) != expected_failed or print_qc.overall_status != expected_overall:
+    if (
+        type(print_qc.failed_checks) is not tuple
+        or not all(type(x) is str for x in print_qc.failed_checks)
+        or list(print_qc.failed_checks) != expected_failed
+        or print_qc.overall_status != expected_overall
+    ):
         raise ModelBuilderQCError("Trạng thái tổng hợp của print_qc mâu thuẫn với các kiểm tra con.")
     if (
         print_qc.status != STATUS_ESTIMATED
@@ -1486,6 +1509,9 @@ def _verify_and_serialize_die_qc(die_qc: Any) -> Dict[str, Any]:
     re_frac = die_qc.undercut_area_mm2 / die_qc.evaluated_surface_area_mm2
     if not math.isfinite(re_frac) or abs(die_qc.undercut_area_fraction - re_frac) > 1e-12:
         raise ModelBuilderQCError("Tỉ lệ diện tích undercut trong die_qc mâu thuẫn với diện tích đo được.")
+    if die_qc.undercut_face_count == die_qc.evaluated_face_count:
+        if abs(die_qc.undercut_area_mm2 - die_qc.evaluated_surface_area_mm2) > 1e-6 * die_qc.evaluated_surface_area_mm2 + 1e-9:
+            raise ModelBuilderQCError("Toàn bộ mặt đều undercut nhưng diện tích undercut không khớp tổng diện tích.")
 
     checks = {
         "undercut": re_frac <= die_qc.max_undercut_area_fraction,
@@ -1493,7 +1519,12 @@ def _verify_and_serialize_die_qc(die_qc: Any) -> Dict[str, Any]:
     }
     expected_failed = [name for name, ok in checks.items() if not ok]
     expected_overall = "PASS" if not expected_failed else "FAIL"
-    if list(die_qc.failed_checks) != expected_failed or die_qc.overall_status != expected_overall:
+    if (
+        type(die_qc.failed_checks) is not tuple
+        or not all(type(x) is str for x in die_qc.failed_checks)
+        or list(die_qc.failed_checks) != expected_failed
+        or die_qc.overall_status != expected_overall
+    ):
         raise ModelBuilderQCError("Trạng thái tổng hợp của die_qc mâu thuẫn với các kiểm tra con.")
     if (
         die_qc.status != STATUS_ESTIMATED
