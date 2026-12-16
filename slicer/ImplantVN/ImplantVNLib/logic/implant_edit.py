@@ -282,6 +282,38 @@ def preview_autoplan(session: Any, editor: PlacementEditor) -> dict:
     return prepare_autoplan(session, editor)()
 
 
+def _gap_md_bounds_mm(
+    teeth: Any,
+    origin: np.ndarray,
+    basis: Tuple[np.ndarray, np.ndarray, np.ndarray],
+    pose: EditPose,
+    config: Any,
+    vns_cfg: Any,
+) -> Optional[Tuple[float, float]]:
+    """Estimate SE(3)-invariant mesiodistal gap corridor ``(md_lo, md_hi)`` from segmented teeth."""
+    pts = np.asarray(teeth, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) < 10 or not np.all(np.isfinite(pts)):
+        return None
+    bl, md, axis = basis
+    rel = pts - origin
+    t_bl = rel @ bl
+    t_md = rel @ md
+    t_ax = rel @ axis
+    corridor = (
+        (np.abs(t_bl) <= max(4.0, float(pose.diameter_mm) + 1.0))
+        & (t_ax >= -6.0)
+        & (t_ax <= float(pose.length_mm))
+    )
+    neg = t_md[corridor & (t_md < -0.5)]
+    pos = t_md[corridor & (t_md > 0.5)]
+    if not neg.size and not pos.size:
+        return None
+    cap = float(max(config.max_abs_offset_mm[2], vns_cfg.pos_large_mm) + config.max_abs_offset_mm[2])
+    md_lo = min(0.0, float(neg.max()) + 0.1) if neg.size else -cap
+    md_hi = max(0.0, float(pos.min()) - 0.1) if pos.size else cap
+    return (max(-cap, md_lo), min(cap, md_hi))
+
+
 def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
     from ivn.plan_default import build_bsr_vns_config, build_refine_config, load_planning_presets
     from ivn.vns_refine import preview_pose_vns
@@ -289,6 +321,7 @@ def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
 
     presets = load_planning_presets()
     config = build_refine_config(presets, bundle.pathway)
+    vns_cfg = build_bsr_vns_config(presets)
     lower = bundle.pathway == "mandible"
     bone_key = "mandible" if lower else "maxilla_skull"
     if not bundle.masks or bone_key not in bundle.masks or (lower and "mandibular_canal" not in bundle.masks):
@@ -298,9 +331,11 @@ def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
     # No FDI inference and no grey-value orientation.
     teeth, _, _ = teeth_target_from_bundle(bundle, load_registration_preset())
     axis = np.asarray(pose.axis_lps)
-    radial = np.asarray(pose.platform_lps) - teeth.mean(axis=0)
+    origin = np.asarray(pose.platform_lps, dtype=float)
+    radial = origin - teeth.mean(axis=0)
     bl = _unit(radial - axis * (radial @ axis))
     basis = (bl, np.cross(axis, bl), axis)
+    md_bounds = _gap_md_bounds_mm(teeth, origin, basis, pose, config, vns_cfg)
     structures = {}
     for key, name in (("mandibular_canal", "canal"), ("maxillary_sinus", "sinus"), ("adjacent_roots", "root")):
         if key not in bundle.masks or (name == "canal" and not lower) or (name == "sinus" and lower):
@@ -334,7 +369,7 @@ def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
         except GeometryError:
             return {}
 
-    return preview_pose_vns(pose.platform_lps, basis, measure, config, build_bsr_vns_config(presets))
+    return preview_pose_vns(pose.platform_lps, basis, measure, config, vns_cfg, md_bounds_mm=md_bounds)
 
 
 # ---------------------------------------------------------------------------

@@ -5,7 +5,15 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ivn.bone_quality import BoneQualityError, FIXED_INDICATORS, GRAY_VALUE_LABEL, implant_gray_profile
+from ivn.bone_quality import (
+    BoneQualityError,
+    ConcentricGvProfile,
+    FIXED_INDICATORS,
+    GRAY_VALUE_LABEL,
+    UNCALIBRATED_GV_UNIT,
+    implant_concentric_gv_profile,
+    implant_gray_profile,
+)
 from ivn.frames import FrameError
 
 from ..logic.reslice import build_implant_frame
@@ -44,6 +52,59 @@ _OPTIONS = {
     }),
 }
 _GEOMETRY_ERRORS = (ValueError, FrameError, np.linalg.LinAlgError)
+GV_PROFILE_TABLE_HEADERS_VI: tuple[str, ...] = (
+    "Độ sâu (mm)",
+    "Tâm r=0 (GV)",
+    "Giữa 0.6R (GV)",
+    "Vỏ 1.0R (GV)",
+    "Tương đối (GV chưa hiệu chuẩn)",
+)
+_EMPTY_CONCENTRIC_SUMMARY_VI = f"{UNCALIBRATED_GV_UNIT} · 3 lớp đồng tâm (chưa lấy mẫu)"
+
+
+def _relative_gv_bar(value: float, gv_min: float, gv_max: float, width: int = 5) -> str:
+    """Relative visual bar scaled strictly within the sampled uncalibrated GV span."""
+    span = gv_max - gv_min
+    if not np.isfinite(span) or span <= 1e-12:
+        filled = max(1, width // 2)
+    else:
+        ratio = max(0.0, min(1.0, (value - gv_min) / span))
+        filled = int(round(ratio * width))
+    return ("█" * filled) + ("░" * (width - filled))
+
+
+def format_concentric_gv_summary(profile: ConcentricGvProfile) -> str:
+    """Vietnamese F06-compliant summary for the 11-depth x 3-layer uncalibrated GV profile."""
+    return (
+        f"{profile.unit_label} · {len(profile.depths_mm)} mức sâu × 3 lớp đồng tâm "
+        f"(r=0, r={profile.mid_radius_mm:.2f} mm, r={profile.outer_radius_mm:.2f} mm) · "
+        f"dải tương đối {profile.gv_min:.1f}..{profile.gv_max:.1f} GV · "
+        "chỉ tham khảo hình thái, cần bác sĩ duyệt"
+    )
+
+
+def format_concentric_gv_rows(profile: ConcentricGvProfile) -> list[dict[str, str]]:
+    """Format 11 depths x 3 concentric layers into F06-compliant Vietnamese table rows."""
+    gv_min, gv_max = profile.gv_min, profile.gv_max
+    rows: list[dict[str, str]] = []
+    n_rows = len(profile.depths_mm)
+    for idx, (depth, c_gv, m_gv, o_gv) in enumerate(
+        zip(profile.depths_mm, profile.axis_gv, profile.mid_ring_gv, profile.outer_ring_gv)
+    ):
+        depth_str = f"{depth:.2f} (chóp)" if idx == n_rows - 1 else f"{depth:.2f}"
+        bar_str = (
+            f"T:{_relative_gv_bar(c_gv, gv_min, gv_max)} "
+            f"G:{_relative_gv_bar(m_gv, gv_min, gv_max)} "
+            f"V:{_relative_gv_bar(o_gv, gv_min, gv_max)}"
+        )
+        rows.append({
+            "depth_mm": depth_str,
+            "axis_gv": f"{c_gv:.1f}",
+            "mid_ring_gv": f"{m_gv:.1f}",
+            "outer_ring_gv": f"{o_gv:.1f}",
+            "bar_vi": bar_str,
+        })
+    return rows
 
 
 class ResliceMeasurePanel:
@@ -58,6 +119,8 @@ class ResliceMeasurePanel:
         self._on_saved = on_saved
         self._views: list[tuple[Any, Any, Any, Any, str]] = []
         self._rulers: dict[str, Any] = {}
+        self._ruler_tags: dict[str, list[Any]] = {}
+        self._last_concentric_profile: ConcentricGvProfile | None = None
         self._preview_editor: Callable[[], Any] | None = None
         self._preview_transform = self._preview_tag = None
         self._mpr_key = self._profile_key = None
@@ -102,6 +165,22 @@ class ResliceMeasurePanel:
         self.profile.setMaximumHeight(130)
         layout.addRow(self.profile)
 
+        self.gv_profile_summary = qt.QLabel(_EMPTY_CONCENTRIC_SUMMARY_VI)
+        self.gv_profile_summary.setTextFormat(qt.Qt.PlainText)
+        self.gv_profile_summary.setWordWrap(True)
+        layout.addRow(self.gv_profile_summary)
+        self.gv_profile_table = qt.QTableWidget(0, len(GV_PROFILE_TABLE_HEADERS_VI))
+        self.gv_profile_table.setHorizontalHeaderLabels(list(GV_PROFILE_TABLE_HEADERS_VI))
+        self.gv_profile_table.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self.gv_profile_table.setSelectionMode(qt.QAbstractItemView.NoSelection)
+        self.gv_profile_table.setAlternatingRowColors(True)
+        v_header = self.gv_profile_table.verticalHeader()
+        if v_header is not None:
+            v_header.setVisible(False)
+        self.gv_profile_table.setMinimumHeight(140)
+        self.gv_profile_table.setMaximumHeight(230)
+        layout.addRow(self.gv_profile_table)
+
         form = qt.QGroupBox("Chất lượng xương định tính")
         form_layout = qt.QFormLayout(form)
         self._choices = {}
@@ -137,6 +216,7 @@ class ResliceMeasurePanel:
             self.notes.clear()
             self.assessment_status.clear()
             self.mpr_status.clear()
+            self._clear_concentric_profile()
         self.step.bind_editor(self._on_implant_changed)
         editor = self._preview_editor() if self._preview_editor else None
         self._bind_preview(getattr(getattr(editor, "scene", None), "transform_node", None))
@@ -163,6 +243,7 @@ class ResliceMeasurePanel:
             key = None
         if key != self._profile_key:
             self.profile.clear()
+            self._clear_concentric_profile()
             self._profile_key = key
         self._sync_mpr()
 
@@ -262,8 +343,13 @@ class ResliceMeasurePanel:
                 node.SetMaximumNumberOfControlPoints(count)
                 node.SetRequiredNumberOfControlPoints(count)
             node.SetControlPointLabelFormat("%d")
+            ruler_tags = getattr(self, "_ruler_tags", None)
+            if ruler_tags is None:
+                ruler_tags = {}
+                self._ruler_tags = ruler_tags
+            tags = ruler_tags.setdefault(kind, [])
             for event in (node.PointModifiedEvent, node.PointPositionDefinedEvent, node.PointPositionUndefinedEvent):
-                node.AddObserver(event, lambda *_, ruler=kind: self._read_ruler(ruler))
+                tags.append(node.AddObserver(event, lambda *_, ruler=kind: self._read_ruler(ruler)))
         node.RemoveAllControlPoints()
         node.SetLastUsedControlPointNumber(0)
         markups = slicer.modules.markups.logic()
@@ -303,17 +389,50 @@ class ResliceMeasurePanel:
             app_logic.GetInteractionNode().SwitchToViewTransformMode()
 
     def _clear_rulers(self, *_args: Any) -> None:
+        ruler_tags = getattr(self, "_ruler_tags", None)
         if self._rulers:
             import slicer  # type: ignore
 
-            for node in self._rulers.values():
+            for kind, node in self._rulers.items():
+                if ruler_tags and kind in ruler_tags:
+                    for tag in ruler_tags[kind]:
+                        if tag is not None and hasattr(node, "RemoveObserver"):
+                            node.RemoveObserver(tag)
                 scene = node.GetScene()
                 if scene is not None:
                     self._stop_placing_ruler(slicer, node)
                     scene.RemoveNode(node)
             self._rulers.clear()
+        if ruler_tags is not None:
+            ruler_tags.clear()
         for label in self._ruler_labels.values():
             label.clear()
+
+    def _clear_concentric_profile(self, message: str = "") -> None:
+        self._last_concentric_profile = None
+        table = getattr(self, "gv_profile_table", None)
+        if table is not None:
+            table.setRowCount(0)
+        summary = getattr(self, "gv_profile_summary", None)
+        if summary is not None:
+            summary.setText(message or _EMPTY_CONCENTRIC_SUMMARY_VI)
+
+    def _render_concentric_profile(self, profile: ConcentricGvProfile) -> None:
+        self._last_concentric_profile = profile
+        summary = getattr(self, "gv_profile_summary", None)
+        if summary is not None:
+            summary.setText(format_concentric_gv_summary(profile))
+        table = getattr(self, "gv_profile_table", None)
+        if table is None:
+            return
+        import qt  # type: ignore
+
+        rows = format_concentric_gv_rows(profile)
+        table.setRowCount(len(rows))
+        keys = ("depth_mm", "axis_gv", "mid_ring_gv", "outer_ring_gv", "bar_vi")
+        for r_idx, row in enumerate(rows):
+            for c_idx, key in enumerate(keys):
+                table.setItem(r_idx, c_idx, qt.QTableWidgetItem(row[key]))
 
     def _sample_profile(self, *_args: Any) -> None:
         import slicer  # type: ignore
@@ -341,8 +460,21 @@ class ResliceMeasurePanel:
             if self._profile_key is None:
                 message += ". Đặt trục implant ở Bước 7 rồi quay lại lấy mẫu."
             self.profile.setPlainText(message)
+            self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {message}")
+            return
         except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
             self.profile.setPlainText(str(exc))
+            self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {exc}")
+            return
+
+        try:
+            concentric = implant_concentric_gv_profile(
+                data, affine, frame.T_lps, pose.length_mm, pose.diameter_mm,
+            )
+        except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
+            self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · Chưa lấy mẫu đủ 3 lớp: {exc}")
+            return
+        self._render_concentric_profile(concentric)
 
     def _save_assessment(self, *_args: Any) -> None:
         payload = {key: combo.currentData for key, combo in self._choices.items()}
@@ -361,6 +493,7 @@ class ResliceMeasurePanel:
         self._bind_preview(None)
         self._restore_views()
         self._clear_rulers()
+        self._clear_concentric_profile()
 
 
 def attach_reslice_measure_panel(
