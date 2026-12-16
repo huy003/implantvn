@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -26,15 +27,48 @@ from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 VALID_PATHWAYS: Tuple[str, ...] = ("mandible", "maxilla")
 VALID_STEPS: FrozenSet[int] = frozenset(range(1, 10))
 _ISO_WHEN_RE = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2})"
-    r"(?:[T ](?P<hms>\d{2}:\d{2}(?::\d{2})?)(?:\.(?P<frac>\d{1,9}))?"
-    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})?)?$"
+    r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"(?:T(?P<hh>[0-9]{2}):(?P<mm>[0-9]{2}):(?P<ss>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>[Zz]|(?P<tz_sign>[+-])(?P<tz_h>[0-9]{2}):(?P<tz_m>[0-9]{2}))?)?\Z"
 )
-_SAFE_TECH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_EXTRA_SENSITIVE_TOKEN_RE = re.compile(
-    r"(?:requested[\s_.-]*procedure[\s_.-]*id|admission[\s_.-]*id|do[\s_.-]*xam|gia[\s_.-]*tri[\s_.-]*xam)",
+_SAFE_TECH_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_SEP_NORM_MAP = str.maketrans({
+    "=": ".",
+    "\uff1d": ".",
+    "\u00b7": ".",
+    "\u2022": ".",
+    "\u22c5": ".",
+    "\u2219": ".",
+    "\u2027": ".",
+    "\u30fb": ".",
+    "\uff65": ".",
+})
+_EXTRA_PHI_F06_FOLDED_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?:do|muc|thang)[\s_.\-=:/]*xam(?![A-Za-z])"
+    r"|(?:gia[\s_.\-=:/]*tri|chi[\s_.\-=:/]*so|he[\s_.\-=:/]*so)[\s_.\-=:/]*xam"
+    r"|requested[\s_.\-=:/]*procedure[\s_.\-=:/]*id"
+    r"|admission[\s_.\-=:/]*id"
+    r"|scheduled[\s_.\-=:/]*procedure[\s_.\-=:/]*step[\s_.\-=:/]*id"
+    r"|performed[\s_.\-=:/]*procedure[\s_.\-=:/]*step[\s_.\-=:/]*id"
+    r"|service[\s_.\-=:/]*episode[\s_.\-=:/]*id"
+    r"|(?:placer|filler)[\s_.\-=:/]*order[\s_.\-=:/]*number"
+    r"|sop[\s_.\-=:/]*instance[\s_.\-=:/]*uid"
+    r"|(?<![A-Za-z])(?:h\s*[:=~|+]{1,2}\s*u\.?|g\s*[:=~|+]{1,2}\s*v|d\s*[:=~|+]{1,2}\s*[1-5])(?![A-Za-z])"
+    r"|(?<![A-Za-z])[0-9]+(?:\.[0-9]+)?[\s_.\-]*h\s*[:=~|+]{1,2}\s*u\.?(?![A-Za-z])"
+    r")",
     re.IGNORECASE,
 )
+_EXTRA_PHI_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"doxam|giatrixam|chisoxam|mucxam|thangxam|hesoxam"
+    r"|requestedprocedureid|admissionid|scheduledprocedurestepid"
+    r"|performedprocedurestepid|serviceepisodeid|placerordernumber"
+    r"|fillerordernumber|sopinstanceuid"
+    r")"
+)
+_ALNUM_STRIP_RE = re.compile(r"[^a-z0-9]+")
 
 ENV_UNLOCK_FILE = "IVN_REAL_UNLOCK_FILE"
 ENV_CATALOG_FILE = "IVN_REAL_CATALOG_FILE"
@@ -156,14 +190,46 @@ def resolve_unlock_path(path: Optional[Path] = None, repo_root: Optional[Path] =
     return Path(root) / "config" / DEFAULT_UNLOCK_NAME
 
 
+def _has_spoof_unicode(text: str) -> bool:
+    """Reject control characters, IPA/Phonetic/Latin-Ext-D/E spoofs, small capitals, and modifier/non-cased letters."""
+    for ch in text:
+        cp = ord(ch)
+        if cp < 32 or cp == 127:
+            return True
+        if 0x0250 <= cp <= 0x02FF or 0x1D00 <= cp <= 0x1DBF or 0xA720 <= cp <= 0xA7FF or 0xAB30 <= cp <= 0xAB6F:
+            return True
+        cat = unicodedata.category(ch)
+        if cat in ("Lm", "Lo"):
+            return True
+        if cp > 127:
+            uname = unicodedata.name(ch, "")
+            if "SMALL CAPITAL" in uname or "MODIFIER LETTER" in uname:
+                return True
+    return False
+
+
+def _has_extra_phi_f06(text: str) -> bool:
+    """Detect Vietnamese gray-value claims, equals/colon F06 separators, and extra DICOM PS3.15 IDs."""
+    nfd = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text))
+    folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    folded = folded.replace("\u0111", "d").replace("\u0110", "D")
+    if _EXTRA_PHI_F06_FOLDED_RE.search(folded) is not None:
+        return True
+    stripped = _ALNUM_STRIP_RE.sub("", folded.lower())
+    return _EXTRA_PHI_F06_STRIPPED_RE.search(stripped) is not None
+
+
 def _is_safe_technical_token(value: Any) -> bool:
     """Allow echoing only short ASCII non-PHI/non-F06/non-path technical IDs (e.g. reviewer code)."""
     if type(value) is not str or _SAFE_TECH_ID_RE.fullmatch(value) is None:
         return False
-    if _EXTRA_SENSITIVE_TOKEN_RE.search(value) is not None:
+    if _has_spoof_unicode(value) or _has_extra_phi_f06(value):
+        return False
+    probe = value.translate(_SEP_NORM_MAP)
+    if _has_extra_phi_f06(probe):
         return False
     try:
-        validate_clean_identifier(value, field_name="reviewer_id", ascii_only=True, max_len=64)
+        validate_clean_identifier(probe, field_name="reviewer_id", ascii_only=True, max_len=64)
     except PhiF06GuardError:
         return False
     return True
@@ -181,33 +247,51 @@ def _require_step_idx(step_idx: Any) -> int:
     return step_idx
 
 
+def _canonical_when_for_py39(value: Any) -> Optional[str]:
+    """Return a Python 3.9 & 3.14 compatible ISO-8601 date/datetime string if strictly valid, else None."""
+    if type(value) is not str:
+        return None
+    m = _ISO_WHEN_RE.fullmatch(value)
+    if m is None:
+        return None
+    y, mo, d = int(m.group("y")), int(m.group("mo")), int(m.group("d"))
+    try:
+        datetime(y, mo, d)
+    except ValueError:
+        return None
+    if m.group("hh") is None:
+        return value
+    hh, mm, ss = int(m.group("hh")), int(m.group("mm")), int(m.group("ss"))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    tz = m.group("tz")
+    if m.group("tz_sign") is not None:
+        tz_h, tz_m = int(m.group("tz_h")), int(m.group("tz_m"))
+        if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+            return None
+    frac = m.group("frac")
+    frac_6 = (frac + "000000")[:6] if frac is not None else None
+    date_hms = f"{m.group('y')}-{m.group('mo')}-{m.group('d')}T{m.group('hh')}:{m.group('mm')}:{m.group('ss')}"
+    py39_probe = date_hms
+    if frac_6 is not None:
+        py39_probe += f".{frac_6}"
+    if tz is not None:
+        py39_probe += "+00:00" if tz in ("Z", "z") else tz
+    try:
+        datetime.fromisoformat(py39_probe)
+    except ValueError:
+        return None
+    norm_tz = ("Z" if tz in ("Z", "z") else tz) if tz is not None else ""
+    if frac is None:
+        return f"{date_hms}{norm_tz}"
+    if len(frac) in (3, 6) and tz != "z":
+        return value
+    return f"{date_hms}.{frac_6}{norm_tz}"
+
+
 def _parse_when(value: Any) -> bool:
     """Validate ISO-8601 date or datetime identically across Python 3.9 and 3.14+."""
-    if type(value) is not str or not value.strip():
-        return False
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        return False
-    s = value.strip()
-    m = _ISO_WHEN_RE.fullmatch(s)
-    if m is None:
-        return False
-    date_part = m.group("date")
-    hms = m.group("hms")
-    frac = m.group("frac")
-    tz = m.group("tz")
-    if hms is None:
-        canonical = date_part
-    else:
-        canonical = f"{date_part}T{hms}"
-        if frac is not None:
-            canonical += "." + (frac + "000000")[:6]
-        if tz is not None:
-            canonical += "+00:00" if tz in ("Z", "z") else tz
-    try:
-        datetime.fromisoformat(canonical)
-    except ValueError:
-        return False
-    return True
+    return _canonical_when_for_py39(value) is not None
 
 
 def _check_value(key: str, raw: Any) -> Tuple[Optional[float], str]:
@@ -215,7 +299,10 @@ def _check_value(key: str, raw: Any) -> Tuple[Optional[float], str]:
         return None, ""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None, "approved_value phải là số"
-    v = float(raw)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, "approved_value phải hữu hạn"
     if not math.isfinite(v):
         return None, "approved_value phải hữu hạn"
     kind = _KIND[key]

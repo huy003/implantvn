@@ -28,6 +28,7 @@ from ivn.review import ALLOWED, ReviewError
 from .guide_window_step import WindowDraft
 from .implant_edit import EditPose
 from .real_sample import CLINIC_DATA_KIND, _CLINIC_KEY, real_bundle_dir
+from .real_unlock import _SEP_NORM_MAP, _has_extra_phi_f06, _has_spoof_unicode
 from .workflow_gate import STEPS, WorkflowGate, assert_human_clinician, is_ai_actor
 
 SESSION_FORMAT = "implantvn-session"
@@ -43,30 +44,18 @@ _FIELDS_TO_ARTIFACTS = {
     "registration_landmarks_lps": "registration",
     "guide_windows": "approved_plan",
 }
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MACHINE_HASH_ID_RE = re.compile(
-    r"(?:IVN-[0-9A-F]{32}|reviewer-[0-9a-f]{64}|clinic_(?:lower|upper)_[0-9a-f]{32})"
+    r"\A(?:IVN-[0-9A-F]{32}|reviewer-[0-9a-f]{64}|clinic_(?:lower|upper)_[0-9a-f]{32})\Z"
 )
 _ISO_TZ_TS_RE = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<hms>\d{2}:\d{2}(?::\d{2})?)"
-    r"(?:\.(?P<frac>\d{1,9}))?(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
+    r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})T"
+    r"(?P<hh>[0-9]{2}):(?P<mm>[0-9]{2}):(?P<ss>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>[Zz]|(?P<tz_sign>[+-])(?P<tz_h>[0-9]{2}):(?P<tz_m>[0-9]{2}))\Z"
 )
 _WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 _PATH_IN_TEXT = re.compile(r"(?:^|[\s\"'=:([{])[/\\]|[A-Za-z]:[/\\]|~[/\\]|file:[/]{2,}", re.IGNORECASE)
-_INTERPUNCT_MAP = str.maketrans({
-    "\u00b7": ".",
-    "\u2022": ".",
-    "\u22c5": ".",
-    "\u2219": ".",
-    "\u2027": ".",
-    "\u30fb": ".",
-    "\uff65": ".",
-})
-_VN_GRAY_F06_RE = re.compile(
-    r"(?:do[\s_.\-=:]*xam|gia[\s_.\-=:]*tri[\s_.\-=:]*xam|doxam|giatrixam|"
-    r"requested[\s_.\-]*procedure[\s_.\-]*id|admission[\s_.\-]*id)",
-    re.IGNORECASE,
-)
 _INVALID_DATA = (ValueError, TypeError, KeyError, RuntimeError, ReviewError, FrameError, GuideError, OverflowError)
 
 
@@ -112,27 +101,26 @@ def _record(raw: Any, cls: type) -> dict:
 
 
 def _has_vn_gray_f06(text: str) -> bool:
-    nfd = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text))
-    folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
-    folded = folded.replace("\u0111", "d").replace("\u0110", "D")
-    return _VN_GRAY_F06_RE.search(folded) is not None
+    return _has_extra_phi_f06(text)
 
 
 def _is_clean_metadata_text(value: str, *, allow_empty: bool = True, max_len: int = 512) -> bool:
     if type(value) is not str:
         return False
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if _has_spoof_unicode(value) or _has_spoof_unicode(unicodedata.normalize("NFKC", value)):
         return False
     if value == "":
         return allow_empty
     if _MACHINE_HASH_ID_RE.fullmatch(value) is not None:
         return True
-    if _PATH_IN_TEXT.search(value) or _has_vn_gray_f06(value):
+    if _PATH_IN_TEXT.search(value) or _has_extra_phi_f06(value):
         return False
     stripped = value.strip()
     if not stripped:
         return allow_empty
-    probe = stripped.translate(_INTERPUNCT_MAP)
+    probe = stripped.translate(_SEP_NORM_MAP)
+    if _has_extra_phi_f06(probe):
+        return False
     try:
         validate_clean_identifier(probe, field_name="session_metadata", max_len=max_len)
     except PhiF06GuardError:
@@ -162,15 +150,26 @@ def _portable_text(value: str) -> str:
 
 def _parse_iso_tz_timestamp(value: Any) -> datetime:
     """Parse timezone-aware ISO-8601 timestamp identically on Python 3.9 and 3.14+ (supports 'Z')."""
-    if type(value) is not str or any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or _PATH_IN_TEXT.search(value):
+    if type(value) is not str:
         raise SessionStateError("Mốc thời gian duyệt không hợp lệ.")
-    raw = value.strip()
-    m = _ISO_TZ_TS_RE.fullmatch(raw)
+    m = _ISO_TZ_TS_RE.fullmatch(value)
     if m is None:
         raise SessionStateError("Mốc thời gian duyệt thiếu múi giờ hoặc sai định dạng ISO-8601.")
+    y, mo, d = int(m.group("y")), int(m.group("mo")), int(m.group("d"))
+    hh, mm, ss = int(m.group("hh")), int(m.group("mm")), int(m.group("ss"))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        raise SessionStateError("Mốc thời gian duyệt không hợp lệ.")
+    if m.group("tz_sign") is not None:
+        tz_h, tz_m = int(m.group("tz_h")), int(m.group("tz_m"))
+        if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+            raise SessionStateError("Mốc thời gian duyệt không hợp lệ.")
+    try:
+        datetime(y, mo, d)
+    except ValueError as exc:
+        raise SessionStateError("Mốc thời gian duyệt không hợp lệ.") from exc
     frac = m.group("frac")
     tz = m.group("tz")
-    canonical = f"{m.group('date')}T{m.group('hms')}"
+    canonical = f"{m.group('y')}-{m.group('mo')}-{m.group('d')}T{m.group('hh')}:{m.group('mm')}:{m.group('ss')}"
     if frac is not None:
         canonical += "." + (frac + "000000")[:6]
     canonical += "+00:00" if tz in ("Z", "z") else tz
@@ -289,12 +288,16 @@ def _decode_cad(raw: Any) -> CADState:
 
 
 def _bundle_path(ref: Any, location: Path) -> Path:
-    if not isinstance(ref, str):
+    if type(ref) is not str:
         raise SessionStateError("Thiếu tham chiếu bundle.")
     rel = PurePosixPath(ref)
     if rel.as_posix() != ref or any(
-        part in (".", "..") or _ID.fullmatch(part) is None or part.endswith(".")
-        or _WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0]) for part in rel.parts
+        part in (".", "..")
+        or _ID.fullmatch(part) is None
+        or part.endswith(".")
+        or _WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0])
+        or not _is_clean_metadata_text(part, allow_empty=False, max_len=128)
+        for part in rel.parts
     ):
         raise SessionStateError("Bundle cần đường dẫn tương đối, có tên thư mục di động.")
     root = location.parent.resolve()
@@ -323,7 +326,7 @@ def _bundle_root(kind: str, ref: str, case_id: str, pathway: str, path: Path) ->
         return _bundle_path(ref, path)
     # A clinic reference is an opaque import key. Never resolve it relative
     # to the session or fall back to a sample when the workstation changes.
-    match = _CLINIC_KEY.fullmatch(ref) if isinstance(ref, str) and _ID.fullmatch(ref) else None
+    match = _CLINIC_KEY.fullmatch(ref) if type(ref) is str and _ID.fullmatch(ref) else None
     if (not match or case_id != "IVN-" + ref[-32:].upper()
             or pathway != {"lower": "mandible", "upper": "maxilla"}[match[1]]):
         raise SessionStateError("Mã ca không khớp loại dữ liệu phòng khám.")
@@ -467,16 +470,26 @@ def _decode_gate(raw: Any) -> WorkflowGate:
     return gate
 
 
+def _gate_requires_edit_flags(gate: WorkflowGate) -> bool:
+    return any(
+        art.state == "edited_by_clinician"
+        or (art.state == "under_review" and gate._current_version_edited(aid))
+        for aid, art in gate.graph.a.items()
+    )
+
+
 def _decode(raw: Any, path: Path) -> SessionState:
     s = _fields(raw, ("format", "version", "frame", *(f.name for f in fields(SessionState))), "session")
     if s["format"] != SESSION_FORMAT or type(s["version"]) is not int or s["version"] != SESSION_VERSION:
         raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
-    if s["frame"] != "CBCT_LPS" or s["data_kind"] not in DATA_KINDS:
+    if type(s["frame"]) is not str or s["frame"] != "CBCT_LPS" or type(s["data_kind"]) is not str or s["data_kind"] not in DATA_KINDS:
         raise SessionStateError("Hệ tọa độ hoặc loại dữ liệu không hợp lệ.")
     digest = s["bundle_manifest_sha256"]
-    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+    if type(digest) is not str or re.fullmatch(r"\A[0-9a-f]{64}\Z", digest) is None:
         raise SessionStateError("Thiếu SHA-256 manifest của bundle.")
     gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"])
+    if _gate_requires_edit_flags(gate) and (not cad.user_edited or not cad.requires_doctor_confirmation):
+        raise SessionStateError("Phiên có chỉnh sửa của bác sĩ nhưng thiếu cờ xác nhận CAD.")
     _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
     if s["data_kind"] == CLINIC_DATA_KIND:
         clean = deepcopy(s)
@@ -669,7 +682,10 @@ class CADCommandStack:
 
     @property
     def current(self) -> CADState:
-        return deepcopy(self._current)
+        snap = deepcopy(self._current)
+        if (not snap.user_edited or not snap.requires_doctor_confirmation) and _gate_requires_edit_flags(self._gate):
+            return replace(snap, user_edited=True, requires_doctor_confirmation=True)
+        return snap
 
     @property
     def can_undo(self) -> bool:

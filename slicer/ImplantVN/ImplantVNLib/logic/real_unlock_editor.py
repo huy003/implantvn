@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
+from typing import Any
 
 from ivn import real_setup as setup
 from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
@@ -14,15 +16,6 @@ _HOST_PATH_RE = re.compile(
 )
 _QUOTED_VALUE_RE = re.compile(r"'([^']*)'|\"([^\"]*)\"")
 _REVIEWER_CONFIG_SAFE = "config/reviewers.json"
-_INTERPUNCT_MAP = str.maketrans({
-    "\u00b7": ".",
-    "\u2022": ".",
-    "\u22c5": ".",
-    "\u2219": ".",
-    "\u2027": ".",
-    "\u30fb": ".",
-    "\uff65": ".",
-})
 
 
 def _sanitize_ui_detail(text: str) -> str:
@@ -30,13 +23,26 @@ def _sanitize_ui_detail(text: str) -> str:
     if type(text) is not str or not text.strip():
         return "Lỗi không xác định"
     is_reviewer_err = "reviewers.json" in text or "người duyệt" in text.lower()
+    if real_unlock._has_spoof_unicode(text) or real_unlock._has_spoof_unicode(unicodedata.normalize("NFKC", text)):
+        return (
+            "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+            if is_reviewer_err
+            else "Nội dung lỗi cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
+        )
     # Allow the static repo-relative hint "config/reviewers.json" when scanning for host paths.
-    probe = text.replace(_REVIEWER_CONFIG_SAFE, "reviewers_cfg").translate(_INTERPUNCT_MAP)
-    if _HOST_PATH_RE.search(probe):
+    raw_without_cfg = text.replace(_REVIEWER_CONFIG_SAFE, "reviewers_cfg")
+    probe = raw_without_cfg.translate(real_unlock._SEP_NORM_MAP)
+    if _HOST_PATH_RE.search(raw_without_cfg) or _HOST_PATH_RE.search(probe):
         return (
             "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
             if is_reviewer_err
             else "Không đọc được cấu hình (đường dẫn cục bộ đã bị ẩn)"
+        )
+    if real_unlock._has_extra_phi_f06(raw_without_cfg) or real_unlock._has_extra_phi_f06(probe):
+        return (
+            "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+            if is_reviewer_err
+            else "Nội dung lỗi cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
         )
     for match in _QUOTED_VALUE_RE.finditer(text):
         inner = match.group(1) if match.group(1) is not None else match.group(2)
@@ -55,6 +61,25 @@ def _sanitize_ui_detail(text: str) -> str:
             else "Nội dung lỗi cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
         )
     return text
+
+
+def _normalize_unlock_timestamps(data: Any) -> Any:
+    """Enforce Python 3.9/3.14 ISO-8601 parity before delegating to ivn.real_setup."""
+    if not isinstance(data, dict) or not isinstance(data.get("thresholds"), list):
+        return data
+    new_rows = []
+    changed = False
+    for entry in data["thresholds"]:
+        if isinstance(entry, dict) and "approved_at" in entry:
+            at = entry.get("approved_at")
+            if at is not None and at != "":
+                canon = real_unlock._canonical_when_for_py39(at)
+                replacement = "invalid-iso" if canon is None else canon
+                if replacement != at or type(at) is not str:
+                    entry = dict(entry, approved_at=replacement)
+                    changed = True
+        new_rows.append(entry)
+    return dict(data, thresholds=new_rows) if changed else data
 
 
 def _sanitize_check(row: setup.Check) -> setup.Check:
@@ -105,6 +130,7 @@ class RealUnlockEditor:
                 data = setup.validate_catalog(data)
                 rows = _catalog_rows(data)
             else:
+                data = _normalize_unlock_timestamps(data)
                 rows = [_sanitize_check(row) for row in setup.unlock_checks(data)]
                 if any(row.status != "Hợp lệ" for row in rows):
                     self._checks[name] = rows
