@@ -63,15 +63,95 @@ def build_polydata(V: np.ndarray, F: np.ndarray):
     return poly
 
 
+def _sdf_pos_float(val: Any, name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise SdfBackendError(f"{name}: cần số thực hữu hạn (không nhận bool)")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise SdfBackendError(f"{name}: vượt phạm vi float64") from None
+    if not math.isfinite(out) or out < 0.0 or (out == 0.0 and not allow_zero):
+        op = ">= 0" if allow_zero else "> 0"
+        raise SdfBackendError(f"{name}: phải hữu hạn và {op}")
+    return out
+
+
+def _sdf_pos_int(val: Any, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise SdfBackendError(f"{name}: cần số nguyên dương (không nhận bool)")
+    iv = int(val)
+    if iv < 1:
+        raise SdfBackendError(f"{name}: cần số nguyên >= 1")
+    return iv
+
+
+def _sdf_validate_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if isinstance(V, (bool, np.bool_, str, bytes)) or isinstance(F, (bool, np.bool_, str, bytes)):
+        raise SdfBackendError("V/F không hợp lệ")
+    try:
+        v_raw = np.asarray(V)
+        f_raw = np.asarray(F)
+    except (TypeError, ValueError, OverflowError):
+        raise SdfBackendError("V/F không hợp lệ hoặc tràn số học") from None
+    if v_raw.dtype == bool or v_raw.dtype.kind == "b" or f_raw.dtype == bool or f_raw.dtype.kind == "b":
+        raise SdfBackendError("V/F không được có kiểu bool")
+    if v_raw.dtype == object:
+        for elem in v_raw.flat:
+            if isinstance(elem, (bool, np.bool_)):
+                raise SdfBackendError("V không được chứa bool")
+    if f_raw.dtype == object:
+        for elem in f_raw.flat:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, np.integer)):
+                raise SdfBackendError("F phải gồm các chỉ số nguyên (không nhận bool)")
+    elif f_raw.dtype.kind not in "iu":
+        raise SdfBackendError("F phải có kiểu số nguyên")
+    try:
+        v_arr = np.asarray(v_raw, dtype=np.float64)
+        f_arr = np.asarray(f_raw, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError):
+        raise SdfBackendError("V/F không chuyển được sang float64/int64") from None
+    if v_arr.ndim != 2 or v_arr.shape[1] != 3 or not bool(np.all(np.isfinite(v_arr))):
+        raise SdfBackendError("V phải có shape (N, 3) hữu hạn")
+    if f_arr.ndim != 2 or f_arr.shape[1] != 3:
+        raise SdfBackendError("F phải có shape (M, 3)")
+    if f_arr.shape[0] > 0:
+        if v_arr.shape[0] < 1 or int(f_arr.min()) < 0 or int(f_arr.max()) >= v_arr.shape[0]:
+            raise SdfBackendError("Chỉ số đỉnh trong F nằm ngoài phạm vi V")
+    return v_arr, f_arr
+
+
+def _sdf_validate_shape(shape: Any) -> Tuple[int, int, int]:
+    if isinstance(shape, (bool, np.bool_, str, bytes)):
+        raise SdfBackendError("shape phải là bộ 3 số nguyên dương")
+    try:
+        items = list(shape)
+    except TypeError:
+        raise SdfBackendError("shape phải là bộ 3 số nguyên dương") from None
+    if len(items) != 3:
+        raise SdfBackendError("shape phải gồm đúng 3 chiều")
+    return (
+        _sdf_pos_int(items[0], "shape[0]"),
+        _sdf_pos_int(items[1], "shape[1]"),
+        _sdf_pos_int(items[2], "shape[2]"),
+    )
+
+
 def refine_long_triangles(V: np.ndarray, F: np.ndarray, max_edge: float, *, max_faces: int = 20_000_000) -> Tuple[np.ndarray, np.ndarray]:
     """Chia đôi cạnh dài nhất của mọi tam giác có cạnh > ``max_edge`` cho tới khi hết. Tập điểm của mặt KHÔNG đổi
     (khoảng cách tới mặt không đổi); chỉ làm các mảnh nhỏ hơn cho locator."""
-    V = np.asarray(V, dtype=np.float64)
-    F = np.asarray(F, dtype=np.int64)
+    max_edge_f = _sdf_pos_float(max_edge, "max_edge", allow_zero=False)
+    max_faces_i = _sdf_pos_int(max_faces, "max_faces")
+    V, F = _sdf_validate_mesh(V, F)
+    if F.shape[0] > max_faces_i:
+        raise SdfBackendError(f"chia nhỏ tam giác vượt {max_faces_i} mặt")
+    if F.shape[0] == 0:
+        return V, F
     for _ in range(64):
         a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
         e = np.stack([np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1), np.linalg.norm(a - c, axis=1)], axis=1)
-        big = e.max(axis=1) > max_edge
+        if not bool(np.all(np.isfinite(e))):
+            raise SdfBackendError("độ dài cạnh tam giác không hữu hạn")
+        big = e.max(axis=1) > max_edge_f
         if not np.any(big):
             return V, F
         k = e[big].argmax(axis=1)
@@ -82,8 +162,8 @@ def refine_long_triangles(V: np.ndarray, F: np.ndarray, max_edge: float, *, max_
         mi = np.arange(mid.shape[0], dtype=np.int64) + V.shape[0]
         V = np.vstack([V, mid])
         F = np.vstack([F[~big], np.stack([i0, mi, i2], axis=1), np.stack([mi, i1, i2], axis=1)])
-        if F.shape[0] > max_faces:
-            raise SdfBackendError(f"chia nhỏ tam giác vượt {max_faces} mặt")
+        if F.shape[0] > max_faces_i:
+            raise SdfBackendError(f"chia nhỏ tam giác vượt {max_faces_i} mặt")
     raise SdfBackendError("chia nhỏ tam giác không hội tụ")
 
 
@@ -111,16 +191,23 @@ def near_mask(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, shape,
 
 
 def _sample_block(imp, lo_xyz: np.ndarray, n: Tuple[int, int, int], s: float, sf_cls, ns):
+    n0, n1, n2 = int(n[0]), int(n[1]), int(n[2])
+    if min(n0, n1, n2) < 1:
+        raise SdfBackendError("số mẫu trên mỗi trục phải >= 1")
+    # vtkSampleFunction requires >= 2 samples per axis so sample spacing equals (hi - lo)/(n - 1) == s.
+    # For 1-voxel axes (n_a == 1), sample 2 points [lo_a, lo_a + s] and slice index [:1].
+    n_vtk = (max(n0, 2), max(n1, 2), max(n2, 2))
     sf = sf_cls()
     sf.SetImplicitFunction(imp)
-    hi = lo_xyz + s * (np.asarray(n) - 1)
+    hi = lo_xyz + s * (np.asarray(n_vtk, dtype=np.float64) - 1.0)
     sf.SetModelBounds(float(lo_xyz[0]), float(hi[0]), float(lo_xyz[1]), float(hi[1]), float(lo_xyz[2]), float(hi[2]))
-    sf.SetSampleDimensions(int(n[0]), int(n[1]), int(n[2]))
+    sf.SetSampleDimensions(n_vtk[0], n_vtk[1], n_vtk[2])
     sf.ComputeNormalsOff()
     sf.CappingOff()
     sf.SetOutputScalarTypeToFloat()
     sf.Update()
-    return ns.vtk_to_numpy(sf.GetOutput().GetPointData().GetScalars()).reshape((int(n[0]), int(n[1]), int(n[2])), order="F")
+    sampled = ns.vtk_to_numpy(sf.GetOutput().GetPointData().GetScalars()).reshape(n_vtk, order="F")
+    return sampled[:n0, :n1, :n2]
 
 
 def _ipd(poly):
@@ -133,37 +220,68 @@ def _ipd(poly):
 
 def ipd_full_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, shape, w: float) -> np.ndarray:
     """|d| (float32, chặn ở w) trên TOÀN lưới bằng một ``vtkSampleFunction`` + ``vtkImplicitPolyDataDistance``."""
+    s_f = _sdf_pos_float(s, "s", allow_zero=False)
+    w_f = _sdf_pos_float(w, "w", allow_zero=True)
+    sh = _sdf_validate_shape(shape)
+    V_c, F_c = _sdf_validate_mesh(V, F)
+    org = np.asarray(origin, dtype=np.float64)
+    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
     m = _need()
     ns, sf_cls = m[0], m[5]
-    d = _sample_block(_ipd(build_polydata(V, F)), np.asarray(origin, dtype=np.float64), tuple(int(x) for x in shape), s, sf_cls, ns)
-    return np.minimum(np.abs(d), np.float32(w)).astype(np.float32)
+    d = _sample_block(_ipd(build_polydata(V_c, F_c)), org, sh, s_f, sf_cls, ns)
+    return np.minimum(np.abs(d), np.float32(w_f)).astype(np.float32)
 
 
 def ipd_block_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, shape, w: float, mask: np.ndarray,
                        *, block: int = 8) -> Tuple[np.ndarray, int]:
     """|d| (float32, chặn ở w) chỉ trên các khối ``block``^3 nút có nút nằm trong ``mask``; nút còn lại = w.
     Trả ``(d, số_nút_đã_đánh_giá)``."""
+    block_i = _sdf_pos_int(block, "block")
+    s_f = _sdf_pos_float(s, "s", allow_zero=False)
+    w_f = _sdf_pos_float(w, "w", allow_zero=True)
+    sh = _sdf_validate_shape(shape)
+    V_c, F_c = _sdf_validate_mesh(V, F)
+    if isinstance(origin, (bool, np.bool_, str, bytes)):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
+    try:
+        org_raw = np.asarray(origin)
+        if org_raw.dtype == bool or org_raw.dtype.kind == "b":
+            raise SdfBackendError("origin không nhận bool")
+        org = np.asarray(org_raw, dtype=np.float64)
+    except SdfBackendError:
+        raise
+    except (TypeError, ValueError, OverflowError):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn") from None
+    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
+    mask_arr = np.asarray(mask)
+    if mask_arr.shape != sh:
+        raise SdfBackendError("mask.shape phải khớp shape")
+    mask_bool = mask_arr.astype(bool, copy=False)
+
     m = _need()
     ns, sf_cls = m[0], m[5]
-    imp = _ipd(build_polydata(V, F))
-    sh = tuple(int(x) for x in shape)
-    d = np.full(sh, np.float32(w), dtype=np.float32)
-    nb = tuple((n + block - 1) // block for n in sh)
-    pad = np.zeros(tuple(b * block for b in nb), dtype=bool)
-    pad[: sh[0], : sh[1], : sh[2]] = mask
-    blk = pad.reshape(nb[0], block, nb[1], block, nb[2], block).any(axis=(1, 3, 5))
-    org = np.asarray(origin, dtype=np.float64)
+    imp = _ipd(build_polydata(V_c, F_c))
+    d = np.full(sh, np.float32(w_f), dtype=np.float32)
+    nb = tuple((n + block_i - 1) // block_i for n in sh)
+    pad = np.zeros(tuple(b * block_i for b in nb), dtype=bool)
+    pad[: sh[0], : sh[1], : sh[2]] = mask_bool
+    blk = pad.reshape(nb[0], block_i, nb[1], block_i, nb[2], block_i).any(axis=(1, 3, 5))
     evaluated = 0
     for bi, bj, bk in np.argwhere(blk):
-        i0, j0, k0 = bi * block, bj * block, bk * block
-        i1, j1, k1 = min(i0 + block, sh[0]), min(j0 + block, sh[1]), min(k0 + block, sh[2])
+        i0, j0, k0 = int(bi) * block_i, int(bj) * block_i, int(bk) * block_i
+        i1, j1, k1 = min(i0 + block_i, sh[0]), min(j0 + block_i, sh[1]), min(k0 + block_i, sh[2])
         n = (i1 - i0, j1 - j0, k1 - k0)
-        if min(n) < 2:  # vtkSampleFunction cần >= 2 mẫu/trục: lùi gốc khối để đủ mẫu
-            i0, j0, k0 = min(i0, sh[0] - 2), min(j0, sh[1] - 2), min(k0, sh[2] - 2)
+        if min(n) < 2:
+            # Back up by 1 node on axes with sh[a] >= 2; clamp at 0 on 1-voxel axes (handled in _sample_block).
+            i0 = max(0, min(i0, sh[0] - 2))
+            j0 = max(0, min(j0, sh[1] - 2))
+            k0 = max(0, min(k0, sh[2] - 2))
             n = (i1 - i0, j1 - j0, k1 - k0)
-        lo = org + s * np.array([i0, j0, k0], dtype=np.float64)
-        blkd = _sample_block(imp, lo, n, s, sf_cls, ns)
-        d[i0:i1, j0:j1, k0:k1] = np.minimum(np.abs(blkd), np.float32(w))
+        lo = org + s_f * np.array([i0, j0, k0], dtype=np.float64)
+        blkd = _sample_block(imp, lo, n, s_f, sf_cls, ns)
+        d[i0:i1, j0:j1, k0:k1] = np.minimum(np.abs(blkd), np.float32(w_f))
         evaluated += int(np.prod(n))
     return d, evaluated
 

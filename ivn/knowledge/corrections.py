@@ -20,6 +20,19 @@ REASON_CODES = ("bone_volume", "anatomy_clearance", "prosthetic_axis", "soft_tis
                 "patient_preference", "cost", "surgeon_experience", "measurement_error", "other")
 
 
+def _safe_finite(raw: object, label: str, *, err_cls=ValueError) -> float:
+    if isinstance(raw, _BOOL_TYPES):
+        raise err_cls(f"{label} phải là số thực hữu hạn, không nhận bool")
+    try:
+        return _finite_number(raw, label)
+    except DecisionError as exc:
+        if issubclass(err_cls, DecisionError):
+            raise
+        raise err_cls(str(exc)) from None
+    except (TypeError, ValueError, OverflowError):
+        raise err_cls(f"{label} phải là số thực hữu hạn trong miền float64") from None
+
+
 @dataclass(frozen=True)
 class PlanTolerance:
     """Sai khác nhỏ hơn hoặc bằng ngưỡng này thì coi là "cùng phương án". Bắt buộc có người duyệt."""
@@ -37,7 +50,7 @@ class PlanTolerance:
         )
         for field_name in ("position_mm", "angle_deg", "diameter_mm", "length_mm"):
             raw = getattr(self, field_name)
-            val = _finite_number(raw, f"PlanTolerance.{field_name}")
+            val = _safe_finite(raw, f"PlanTolerance.{field_name}", err_cls=DecisionError)
             if val < 0.0:
                 raise DecisionError(f"ngưỡng so khớp {field_name} phải >= 0")
             object.__setattr__(self, field_name, val)
@@ -46,12 +59,7 @@ class PlanTolerance:
 def _unit_vec3(v, name: str) -> tuple[float, float, float]:
     if isinstance(v, (str, bytes)) or not hasattr(v, "__len__") or len(v) != 3:
         raise ValueError(f"{name} phải là vector 3D")
-    coords = []
-    for c in v:
-        try:
-            coords.append(_finite_number(c, name))
-        except DecisionError as exc:
-            raise ValueError(str(exc)) from exc
+    coords = [_safe_finite(c, name, err_cls=ValueError) for c in v]
     n = math.hypot(coords[0], coords[1], coords[2])
     if not math.isfinite(n) or n < 1e-12:
         raise ValueError(f"{name} là vector suy biến (độ dài ≈ 0)")
@@ -70,21 +78,61 @@ def angle_deg(a, b) -> float:
     return math.degrees(math.atan2(cross_norm, dot))
 
 
+def _vec3_finite(v, name: str) -> tuple[float, float, float]:
+    if isinstance(v, (str, bytes)) or not hasattr(v, "__len__") or len(v) != 3:
+        raise ValueError(f"{name} phải là tọa độ 3D")
+    return (
+        _safe_finite(v[0], name, err_cls=ValueError),
+        _safe_finite(v[1], name, err_cls=ValueError),
+        _safe_finite(v[2], name, err_cls=ValueError),
+    )
+
+
 def plan_deltas(ai: ImplantPlan, approved: ImplantPlan) -> dict:
     """Độ lệch có dấu (approved - ai) cho số, bool cho loại. Thể tích ghép None nếu một bên chưa tính."""
+    ai_plat = _vec3_finite(ai.platform_lps, "ai.platform_lps")
+    ap_plat = _vec3_finite(approved.platform_lps, "approved.platform_lps")
+    ai_apex = _vec3_finite(ai.apex_lps, "ai.apex_lps")
+    ap_apex = _vec3_finite(approved.apex_lps, "approved.apex_lps")
+    ai_d = _safe_finite(ai.diameter_mm, "ai.diameter_mm", err_cls=ValueError)
+    ap_d = _safe_finite(approved.diameter_mm, "approved.diameter_mm", err_cls=ValueError)
+    ai_l = _safe_finite(ai.length_mm, "ai.length_mm", err_cls=ValueError)
+    ap_l = _safe_finite(approved.length_mm, "approved.length_mm", err_cls=ValueError)
+
     gv = None
     if ai.graft_volume_mm3 is not None and approved.graft_volume_mm3 is not None:
-        gv = float(approved.graft_volume_mm3) - float(ai.graft_volume_mm3)
+        ai_gv = _safe_finite(ai.graft_volume_mm3, "ai.graft_volume_mm3", err_cls=ValueError)
+        ap_gv = _safe_finite(approved.graft_volume_mm3, "approved.graft_volume_mm3", err_cls=ValueError)
+        gv = ap_gv - ai_gv
+        if not math.isfinite(gv):
+            raise ValueError("graft_volume_mm3 delta không hữu hạn")
+    elif ai.graft_volume_mm3 is not None:
+        _safe_finite(ai.graft_volume_mm3, "ai.graft_volume_mm3", err_cls=ValueError)
+    elif approved.graft_volume_mm3 is not None:
+        _safe_finite(approved.graft_volume_mm3, "approved.graft_volume_mm3", err_cls=ValueError)
+
+    plat_shift = math.dist(ap_plat, ai_plat)
+    apex_shift = math.dist(ap_apex, ai_apex)
+    diam_delta = ap_d - ai_d
+    len_delta = ap_l - ai_l
+    if not (
+        math.isfinite(plat_shift)
+        and math.isfinite(apex_shift)
+        and math.isfinite(diam_delta)
+        and math.isfinite(len_delta)
+    ):
+        raise ValueError("plan_deltas tràn miền số thực hữu hạn")
+
     gv_changed = (
         (ai.graft_volume_mm3 is None) != (approved.graft_volume_mm3 is None)
         or (gv is not None and abs(gv) > 1e-9)
     )
     return {
-        "platform_shift_mm": math.dist(approved.platform_lps, ai.platform_lps),
-        "apex_shift_mm": math.dist(approved.apex_lps, ai.apex_lps),
+        "platform_shift_mm": plat_shift,
+        "apex_shift_mm": apex_shift,
         "axis_angle_deg": angle_deg(ai.axis_lps, approved.axis_lps),
-        "diameter_mm": approved.diameter_mm - ai.diameter_mm,
-        "length_mm": approved.length_mm - ai.length_mm,
+        "diameter_mm": diam_delta,
+        "length_mm": len_delta,
         "implant_kind_changed": approved.implant_kind != ai.implant_kind,
         "graft_type_changed": approved.graft_type != ai.graft_type,
         "graft_volume_mm3": gv,
@@ -95,21 +143,26 @@ def plan_deltas(ai: ImplantPlan, approved: ImplantPlan) -> dict:
 
 def changed_fields(d: dict) -> list[str]:
     """Các mục có thay đổi khác 0 (chính xác, không dùng ngưỡng). Mỗi mục cần một lý do."""
+    if not isinstance(d, dict):
+        raise ValueError("deltas phải là dict")
     out: list[str] = []
     gv_val = d.get("graft_volume_mm3")
-    gv_numeric_changed = (
-        gv_val is not None
-        and not isinstance(gv_val, _BOOL_TYPES)
-        and abs(gv_val) > 1e-9
-    )
+    gv_numeric_changed = False
+    if gv_val is not None:
+        if isinstance(gv_val, _BOOL_TYPES):
+            raise ValueError("graft_volume_mm3 không nhận bool")
+        gv_f = _safe_finite(gv_val, "graft_volume_mm3", err_cls=ValueError)
+        gv_numeric_changed = abs(gv_f) > 1e-9
     for k, v in d.items():
         if k == "graft_volume_changed" and gv_numeric_changed:
             continue
         if isinstance(v, _BOOL_TYPES):
             if bool(v):
                 out.append(k)
-        elif v is not None and abs(v) > 1e-9:
-            out.append(k)
+        elif v is not None:
+            vf = _safe_finite(v, str(k), err_cls=ValueError)
+            if abs(vf) > 1e-9:
+                out.append(k)
     return out
 
 

@@ -40,6 +40,7 @@ cổng fail-closed (ICP + ``evaluate_registration_gates``) như mọi tư thế 
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _Iterable, Mapping as _Mapping
 import itertools
 import math
 from dataclasses import dataclass
@@ -98,22 +99,94 @@ class TripletInitResult:
     n_match_truncated: int = 0       # số truy vấn bị chặn bởi _TOP_K_PER_TRIPLET (BSR duyệt hết); >0 => có thể bỏ sót
 
 
+def _cloud_has_bool_or_invalid(obj: object, *, _depth: int = 0) -> bool:
+    if _depth > 8:
+        raise TripletInitError("dữ liệu đám điểm lồng quá sâu")
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            return True
+        if obj.dtype == object:
+            return any(_cloud_has_bool_or_invalid(x, _depth=_depth + 1) for x in obj.flat)
+        return False
+    if isinstance(obj, (str, bytes, bytearray, memoryview, _Mapping, set, frozenset)):
+        raise TripletInitError("dữ liệu đám điểm không nhận chuỗi, dict hoặc tập hợp")
+    if isinstance(obj, _Iterable):
+        return any(_cloud_has_bool_or_invalid(x, _depth=_depth + 1) for x in obj)
+    return False
+
+
+def _materialize_cloud(arr: object, name: str) -> object:
+    if isinstance(arr, np.ndarray):
+        return arr
+    if isinstance(arr, (bool, np.bool_, str, bytes, bytearray, memoryview, _Mapping, set, frozenset)):
+        raise TripletInitError("%s: cần mảng (N>=3, 3) hữu hạn (không nhận bool/chuỗi)" % name)
+    if isinstance(arr, (list, tuple)):
+        return arr
+    if isinstance(arr, _Iterable):
+        return [list(r) if (isinstance(r, _Iterable) and not isinstance(r, (str, bytes, np.ndarray))) else r for r in arr]
+    raise TripletInitError("%s: cần mảng (N>=3, 3) hữu hạn" % name)
+
+
 def _require_pts(arr: object, name: str) -> np.ndarray:
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 2 or a.shape[1] != 3 or len(a) < 3 or not np.all(np.isfinite(a)):
+    mat = _materialize_cloud(arr, name)
+    if _cloud_has_bool_or_invalid(mat):
+        raise TripletInitError("%s: không được chứa giá trị bool" % name)
+    try:
+        raw = np.asarray(mat)
+    except (TypeError, ValueError, OverflowError):
+        raise TripletInitError("%s: cần mảng (N>=3, 3) hữu hạn" % name) from None
+    if raw.dtype == bool or raw.dtype.kind == "b":
+        raise TripletInitError("%s: không được có kiểu bool" % name)
+    try:
+        a = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise TripletInitError("%s: cần mảng số thực float64 hữu hạn" % name) from None
+    if a.ndim != 2 or a.shape[1] != 3 or len(a) < 3 or not bool(np.all(np.isfinite(a))):
         raise TripletInitError("%s: cần mảng (N>=3, 3) hữu hạn" % name)
+    if float(np.max(np.abs(a))) > 1.0e150:
+        raise TripletInitError("%s: biên độ tọa độ quá lớn gây tràn bình phương khoảng cách" % name)
     return a
 
 
 def _require_pos(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0.0:
-        raise TripletInitError("%s: cần số hữu hạn > 0, nhận %r" % (name, value))
-    return float(value)
+    if isinstance(value, (bool, np.bool_)):
+        raise TripletInitError("%s: không nhận kiểu bool" % name)
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise TripletInitError("%s: cần số thực vô hướng > 0" % name)
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise TripletInitError("%s: không nhận kiểu bool" % name)
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TripletInitError("%s: cần số hữu hạn > 0" % name)
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise TripletInitError("%s: giá trị vượt phạm vi float64" % name) from None
+    if not math.isfinite(val) or val <= 0.0:
+        raise TripletInitError("%s: cần số hữu hạn > 0, nhận %r" % (name, val))
+    return val
+
+
+def _require_unit_normals(arr: object, name: str) -> np.ndarray:
+    n = _require_pts(arr, name)
+    row_max = np.max(np.abs(n), axis=1, keepdims=True)
+    if not bool(np.all(np.isfinite(row_max))) or bool(np.any(row_max <= 1e-12)):
+        raise TripletInitError("%s: chứa vector pháp tuyến độ dài 0 (suy biến)" % name)
+    n_scaled = n / row_max
+    nn = np.linalg.norm(n_scaled, axis=1, keepdims=True)
+    if not bool(np.all(np.isfinite(nn))) or bool(np.any(nn <= 1e-12)):
+        raise TripletInitError("%s: chứa vector pháp tuyến suy biến" % name)
+    unit = n_scaled / nn
+    if not bool(np.all(np.isfinite(unit))):
+        raise TripletInitError("%s: chuẩn hóa pháp tuyến không hữu hạn" % name)
+    return unit
 
 
 def _unit_rows(n: np.ndarray) -> np.ndarray:
-    nn = np.linalg.norm(n, axis=1, keepdims=True)
-    return n / np.maximum(nn, 1e-12)
+    return _require_unit_normals(n, "normals")
 
 
 def farthest_point_indices(pts: np.ndarray, m: int) -> np.ndarray:
@@ -268,7 +341,14 @@ def _rank_one_sign(
     empty = (np.zeros((0, 3, 3)), np.zeros((0, 3)), np.zeros(0, dtype=np.int64), np.zeros(0), np.zeros(0, dtype=np.int64), 0)
     diag = diag if diag is not None else {}
     if method == METHOD_BSR:
-        ai, bi, n_matched, n_trunc, why = _bsr_match(ksp, ksn, kdp, kdn, match_tol_mm ** 2, min_e, max_e, ang_tol, k_cap)
+        try:
+            tau = match_tol_mm * match_tol_mm
+            tau_ub = tau * (1.0 + 1e-9)
+        except OverflowError:
+            raise TripletInitError("match_tol_mm quá lớn gây tràn bình phương khoảng cách") from None
+        if not (math.isfinite(tau) and math.isfinite(tau_ub) and tau > 0.0):
+            raise TripletInitError("match_tol_mm^2 vượt miền số thực hữu hạn")
+        ai, bi, n_matched, n_trunc, why = _bsr_match(ksp, ksn, kdp, kdn, tau, min_e, max_e, ang_tol, k_cap)
         diag["n_matched"] = diag.get("n_matched", 0) + n_matched
         diag["n_trunc"] = diag.get("n_trunc", 0) + n_trunc
         if len(ai) == 0:
@@ -380,9 +460,23 @@ def _pose_far(r1, t1, r2, t2, ang_deg, shift_mm) -> bool:
 
 
 def _req_frac(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 < float(value) <= 1.0):
-        raise TripletInitError("%s: cần số trong (0, 1], nhận %r" % (name, value))
-    return float(value)
+    if isinstance(value, (bool, np.bool_)):
+        raise TripletInitError("%s: không nhận kiểu bool" % name)
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise TripletInitError("%s: cần số thực trong (0, 1]" % name)
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise TripletInitError("%s: không nhận kiểu bool" % name)
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TripletInitError("%s: cần số trong (0, 1]" % name)
+    try:
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise TripletInitError("%s: giá trị vượt phạm vi float64" % name) from None
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise TripletInitError("%s: cần số trong (0, 1], nhận %r" % (name, val))
+    return val
 
 
 def triplet_initial_pose(
@@ -432,12 +526,19 @@ def triplet_initial_pose(
         if match_tol_mm is None:
             raise TripletInitError("method=bsr_d2_perm: match_tol_mm là bắt buộc (không có mặc định lâm sàng)")
         match_tol = _require_pos(match_tol_mm, "match_tol_mm")
+        try:
+            tau_check = match_tol * match_tol
+            tau_ub_check = tau_check * (1.0 + 1e-9)
+        except OverflowError:
+            raise TripletInitError("match_tol_mm quá lớn gây tràn bình phương khoảng cách") from None
+        if not (math.isfinite(tau_check) and math.isfinite(tau_ub_check) and tau_check > 0.0):
+            raise TripletInitError("match_tol_mm^2 vượt miền số thực hữu hạn (hoặc suy biến về 0)")
     else:
         match_tol = 0.0
     sp = _require_pts(src_pts, "src_pts")
     dp = _require_pts(dst_pts, "dst_pts")
-    sn = _unit_rows(_require_pts(src_normals, "src_normals"))
-    dn = _unit_rows(_require_pts(dst_normals, "dst_normals"))
+    sn = _require_unit_normals(src_normals, "src_normals")
+    dn = _require_unit_normals(dst_normals, "dst_normals")
     if len(sn) != len(sp) or len(dn) != len(dp):
         raise TripletInitError("pháp tuyến phải cùng số hàng với điểm")
     edge_tol = _require_pos(edge_tol_mm, "edge_tol_mm")
@@ -454,12 +555,29 @@ def triplet_initial_pose(
         raise TripletInitError("cần max_edge_mm > min_edge_mm và normal_angle_tol_deg <= 180")
     if edge_tol >= _MAX_TOL_FRAC_OF_MIN_EDGE * min_e or in_tol >= _MAX_TOL_FRAC_OF_MIN_EDGE * min_e:
         raise TripletInitError("edge_tol_mm và inlier_tol_mm phải < %.2f * min_edge_mm" % _MAX_TOL_FRAC_OF_MIN_EDGE)
-    if normals_sign not in (1.0, -1.0, 0.0):
+    if isinstance(normals_sign, (bool, np.bool_)) or not isinstance(
+        normals_sign, (int, float, np.integer, np.floating)
+    ):
+        raise TripletInitError("normals_sign phải là +1, -1 hoặc 0 (không nhận bool)")
+    try:
+        normals_sign_f = float(normals_sign)
+    except (TypeError, ValueError, OverflowError):
+        raise TripletInitError("normals_sign phải là +1, -1 hoặc 0") from None
+    if normals_sign_f not in (1.0, -1.0, 0.0):
         raise TripletInitError("normals_sign phải là +1, -1 hoặc 0")
+    normals_sign = normals_sign_f
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+        raise TripletInitError("seed: cần số nguyên (không nhận bool)")
+    seed = int(seed)
     for nm, v in (("n_keypoints", n_keypoints), ("max_matches_per_triplet", max_matches_per_triplet), ("n_score_points", n_score_points),
                   ("max_candidates", max_candidates), ("top_k", top_k)):
-        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or int(v) < 1:
             raise TripletInitError("%s: cần số nguyên >= 1" % nm)
+    n_keypoints = int(n_keypoints)
+    max_matches_per_triplet = int(max_matches_per_triplet)
+    n_score_points = int(n_score_points)
+    max_candidates = int(max_candidates)
+    top_k = int(top_k)
     if not 4 <= n_keypoints <= _MAX_KEYPOINTS:
         raise TripletInitError("n_keypoints phải trong [4, %d]" % _MAX_KEYPOINTS)
     diag = float(np.linalg.norm(dp.max(axis=0) - dp.min(axis=0)))

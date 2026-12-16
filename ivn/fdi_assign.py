@@ -115,21 +115,24 @@ class FdiAssignResult:
 
 
 def _fin(x: object, name: str) -> float:
-    if isinstance(x, bool) or not isinstance(x, (int, float, np.integer, np.floating)):
-        raise FdiAssignError("%s must be a real number, got %r" % (name, x))
-    v = float(x)
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
+        raise FdiAssignError("%s must be a real number (not bool)" % name)
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        raise FdiAssignError("%s overflows float64" % name) from None
     if not math.isfinite(v):
         raise FdiAssignError("%s must be finite" % name)
     return v
 
 
 def _arch_index(number: int, system: str) -> int:
-    if isinstance(number, (int, np.integer)) and not isinstance(number, bool):
+    if isinstance(number, (int, np.integer)) and not isinstance(number, (bool, np.bool_)):
         if system == "FDI" and number in _ARCH_FDI:
-            return _ARCH_FDI.index(number)
+            return _ARCH_FDI.index(int(number))
         if system == "Universal" and 1 <= number <= 32:
             return int(number) - 1
-    raise FdiAssignError(f"Invalid permanent tooth number {number!r} in {system!r}")
+    raise FdiAssignError(f"Invalid permanent tooth number in {system!r}")
 
 
 def tooth_neighbors(number: int, *, system: str) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -397,6 +400,41 @@ def assign_fdi_mincost(
         raise FdiAssignError("invalid input: %s" % e) from e
 
 
+def _coerce_class_probs(raw: object, idx: int, prob_sum_tol: float) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise FdiAssignError("instances[%d].class_probs must be a 1D sequence of 32 real values" % idx)
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b" or raw.ndim != 1 or raw.shape != (32,):
+            raise FdiAssignError("instances[%d].class_probs must be 32 finite real values (not bool)" % idx)
+        if raw.dtype == object:
+            vals = [_fin(v, "instances[%d].class_probs[%d]" % (idx, k)) for k, v in enumerate(raw)]
+            probs = np.asarray(vals, dtype=np.float64)
+        elif raw.dtype.kind in "iuf":
+            probs = np.asarray(raw, dtype=np.float64)
+        else:
+            raise FdiAssignError("instances[%d].class_probs must be 32 finite real values" % idx)
+    else:
+        try:
+            it = iter(raw)  # type: ignore[arg-type]
+        except TypeError:
+            raise FdiAssignError("instances[%d].class_probs must be a 1D sequence of 32 real values" % idx) from None
+        vals = []
+        for k, elem in enumerate(it):
+            if k >= 32:
+                raise FdiAssignError("instances[%d].class_probs must have exact length 32" % idx)
+            vals.append(_fin(elem, "instances[%d].class_probs[%d]" % (idx, k)))
+        if len(vals) != 32:
+            raise FdiAssignError("instances[%d].class_probs must have exact length 32" % idx)
+        probs = np.asarray(vals, dtype=np.float64)
+    if probs.shape != (32,) or not bool(np.all(np.isfinite(probs))):
+        raise FdiAssignError("instances[%d].class_probs must be 32 finite values" % idx)
+    if bool(np.any(probs < 0.0)) or bool(np.any(probs > 1.0)) or float(math.fsum(probs.tolist())) > 1.0 + prob_sum_tol:
+        raise FdiAssignError(
+            "instances[%d].class_probs must lie in [0,1] with sum <= 1 + prob_sum_tol" % idx
+        )
+    return probs
+
+
 def _assign_impl(
     instances: Sequence[ToothInstance],
     *,
@@ -406,7 +444,8 @@ def _assign_impl(
     """Gan FDI toan cuc, chiu mat rang/rang thua/nhan nhieu; mo ho -> ``None``.
 
     Quy uoc goc phan tu theo ``ivn.pano``: ``s < midline`` = ben PHAI benh nhan
-    (Q1 ham tren, Q4 ham duoi), ``s >= midline`` = ben trai (Q2, Q3).
+    (Q1 ham tren, Q4 ham duoi), ``s > midline`` = ben trai (Q2, Q3),
+    ``s == midline`` (hoac ``|s - midline| < midline_tolerance_mm``) = ``midline_ambiguous``.
     Ket qua khong phu thuoc thu tu danh sach dau vao.
     """
     cfg = _validate_config(config)
@@ -424,19 +463,16 @@ def _assign_impl(
             raise FdiAssignError("instances[%d].jaw must be 'upper' or 'lower'" % i)
         probs = None
         if ins.class_probs is not None:
-            probs = np.asarray(ins.class_probs, dtype=np.float64)
-            if probs.shape != (32,) or not np.all(np.isfinite(probs)):
-                raise FdiAssignError("instances[%d].class_probs must be 32 finite values" % i)
-            if np.any(probs < 0) or np.any(probs > 1) or float(probs.sum()) > 1.0 + cfg.prob_sum_tol:
-                raise FdiAssignError(
-                    "instances[%d].class_probs must lie in [0,1] with sum <= 1 + prob_sum_tol" % i)
+            probs = _coerce_class_probs(ins.class_probs, i, cfg.prob_sum_tol)
         parsed.append((s, ins.jaw, probs))
 
     out = {}  # index -> InstanceAssignment
     quads = {1: [], 2: [], 3: [], 4: []}
     for i, (s, jaw, probs) in enumerate(parsed):
         d = abs(s - mid)
-        if d < cfg.midline_tolerance_mm:
+        if not math.isfinite(d):
+            raise FdiAssignError("instances[%d].s_mm distance from midline overflowed float64" % i)
+        if s == mid or d <= 0.0 or d < cfg.midline_tolerance_mm:
             out[i] = InstanceAssignment(i, None, None, 0.0, False, ("midline_ambiguous",))
             continue
         right = s < mid
