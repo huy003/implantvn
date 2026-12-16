@@ -6,7 +6,10 @@ front trước, trong cùng front xếp theo số phương án mà nó trội h�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import hashlib, hmac, json, math, os, time
+import numpy as np
 
 from .constraints import filter_feasible
 from .model import Candidate, DecisionConfig, DecisionError
@@ -14,6 +17,63 @@ from .pareto import non_dominated_sort, objective_vector
 
 ENGINE_VERSION = "de-0.1"
 ORDERING_RULE = "front_then_dominance_count_then_id"
+_DECISION_HMAC_KEY: bytes = os.urandom(32)
+
+
+def _norm_dec(v: object) -> object:
+    if v is None or isinstance(v, str):
+        return v
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        fv = float(v)
+        return ({"__nf__": "nan" if math.isnan(fv) else ("inf" if fv > 0 else "-inf")} if not math.isfinite(fv) else (0.0 if fv == 0.0 else fv))
+    if isinstance(v, Mapping):
+        return {str(k): _norm_dec(val) for k, val in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_norm_dec(x) for x in v]
+    raise TypeError(type(v).__name__)
+
+
+def _dec_dumps(obj: object) -> bytes:
+    return json.dumps(_norm_dec(obj), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _dec_seal(res: "DecisionResult") -> str:
+    doc = {
+        "engine_version": res.engine_version, "config_version": res.config_version, "ordering_rule": ORDERING_RULE,
+        "objectives": res.objectives, "rejected": res.rejected, "fronts": res.fronts,
+        "dominated_by": {k: sorted(v) for k, v in res.dominated_by.items()}, "presented": res.presented,
+        "config_digest": res._bound_config_digest, "constraints": list(res._bound_constraints),
+        "candidates_digest": res._bound_candidates_digest, "decided_ns": res._bound_decided_ns,
+    }
+    return hmac.new(_DECISION_HMAC_KEY, _dec_dumps(doc), hashlib.sha256).hexdigest()
+
+
+def verify_decision_provenance(
+    result: "DecisionResult", candidates: Sequence[Candidate], config: DecisionConfig | None = None,
+) -> tuple[bool, str]:
+    """Xác minh DecisionResult khớp cấu hình ràng buộc và ứng viên lúc decide()."""
+    if not isinstance(result, DecisionResult):
+        return False, "DecisionResult không hợp lệ"
+    is_hex64 = lambda s: type(s) is str and len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+    if not (is_hex64(result._decision_seal) and is_hex64(result._bound_config_digest) and is_hex64(result._bound_candidates_digest)
+            and type(result._bound_constraints) is tuple and type(result._bound_decided_ns) is int and result._bound_decided_ns > 0):
+        return False, "DecisionResult thiếu dấu niêm phong nguồn gốc tại thời điểm quyết định"
+    try:
+        if not hmac.compare_digest(result._decision_seal, _dec_seal(result)):
+            return False, "DecisionResult đã bị sửa đổi sau khi chạy Decision Engine"
+        cands_digest = hashlib.sha256(_dec_dumps([{"id": c.id, "plan": c.plan.to_dict(), "metrics": dict(c.metrics)} for c in sorted(candidates, key=lambda x: x.id)])).hexdigest()
+        if not hmac.compare_digest(cands_digest, result._bound_candidates_digest):
+            return False, "Kế hoạch hoặc số đo của Candidate đã thay đổi so với thời điểm chạy Decision Engine"
+        if config is not None:
+            if not isinstance(config, DecisionConfig) or not hmac.compare_digest(hashlib.sha256(_dec_dumps(config.to_dict())).hexdigest(), result._bound_config_digest):
+                return False, "DecisionConfig không khớp cấu hình ràng buộc/mục tiêu lúc chạy Decision Engine"
+    except (TypeError, ValueError):
+        return False, "Dữ liệu không hợp lệ khi xác minh nguồn gốc DecisionResult"
+    return True, ""
 
 
 @dataclass
@@ -25,6 +85,11 @@ class DecisionResult:
     dominated_by: dict[str, list[str]]
     presented: list[str]                    # thứ tự trình bày cho bác sĩ
     objectives: list[dict] = field(default_factory=list)
+    _bound_config_digest: str = field(default="", repr=False, compare=False)
+    _bound_constraints: tuple[dict, ...] = field(default=(), repr=False, compare=False)
+    _bound_candidates_digest: str = field(default="", repr=False, compare=False)
+    _bound_decided_ns: int = field(default=0, repr=False, compare=False)
+    _decision_seal: str = field(default="", repr=False, compare=False)
 
     @property
     def pareto(self) -> list[str]:
@@ -72,7 +137,16 @@ def decide(cands: list[Candidate], config: DecisionConfig) -> DecisionResult:
         for dom_id in doms:
             n_dominates[dom_id] += 1
     fronts = [sorted(f, key=lambda i: (-n_dominates[i], i)) for f in fronts]
-    return DecisionResult(
+    res = DecisionResult(
         engine_version=ENGINE_VERSION, config_version=config.version, rejected=rejected,
         fronts=fronts, dominated_by=dominated_by, presented=[i for f in fronts for i in f],
         objectives=[{"metric": o.metric, "sense": o.sense} for o in config.objectives])
+    try:
+        res._bound_config_digest = hashlib.sha256(_dec_dumps(config.to_dict())).hexdigest()
+        res._bound_constraints = tuple(dict(vars(c)) for c in config.constraints)
+        res._bound_candidates_digest = hashlib.sha256(_dec_dumps([{"id": c.id, "plan": c.plan.to_dict(), "metrics": dict(c.metrics)} for c in sorted(cands, key=lambda x: x.id)])).hexdigest()
+        res._bound_decided_ns = time.perf_counter_ns()
+        res._decision_seal = _dec_seal(res)
+    except (TypeError, ValueError):
+        pass
+    return res

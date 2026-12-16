@@ -7,8 +7,13 @@ Report chỉ render khi toàn bộ chuỗi upstream là approved.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
+import os
 import re
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -60,17 +65,24 @@ _FORBIDDEN_ID_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
 _RESERVED_NOTE_RE = re.compile(r"^(?:create|new version [0-9]+|upstream .+ v[0-9]+)\Z")
 _REQUIRED_LOG_KEYS = frozenset({"t", "artifact", "from", "to", "by", "note"})
 _REQUIRED_EVENT_KEYS = frozenset({"t", "op", "artifact", "version", "from", "to", "by", "note"})
+_REQUIRED_CREATE_EVENT_KEYS = _REQUIRED_EVENT_KEYS | frozenset({"kind", "depends_on"})
 
 
-def _is_valid_tz_timestamp(value: object) -> bool:
+def _parse_tz_timestamp(value: object) -> datetime | None:
     if type(value) is not str or not value.strip() or value != value.strip():
-        return False
+        return None
     norm = f"{value[:-1]}+00:00" if value.endswith("Z") else value
     try:
         dt = datetime.fromisoformat(norm)
     except ValueError:
-        return False
-    return dt.tzinfo is not None and dt.utcoffset() is not None
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt
+
+
+def _is_valid_tz_timestamp(value: object) -> bool:
+    return _parse_tz_timestamp(value) is not None
 
 
 class _AuditLogList(list):
@@ -154,15 +166,37 @@ def _is_ai_token(token: str) -> bool:
 
 
 def is_ai_actor(by: object) -> bool:
-    """True nếu ``by`` rỗng/không phải chuỗi, chứa ký tự điều khiển/ngoài Latin, ``system`` hoặc danh tính AI/agent (fail closed)."""
+    """True nếu ``by`` rỗng/không phải chuỗi, chứa ký tự điều khiển/ngoài Latin, ``system``, hoặc danh tính AI/agent (kể cả tách chữ chấm như ``A.I.``/``C.O.D.E.X.``; fail closed)."""
     if not isinstance(by, str):
         return True
     if _has_control_chars(by) or _has_non_latin_script_letter(by):
         return True
+    cleaned = _strip_invisible(by)
+    compact_non_ws = "".join(ch for ch in cleaned if not ch.isspace())
+    if len(compact_non_ws) < 2 or not any(ch.isalpha() for ch in cleaned):
+        return True  # rỗng, chỉ có chữ số/dấu câu, hoặc 1 ký tự không xác định được bác sĩ
     tokens = actor_tokens(by)
     if not tokens:
         return True  # rỗng hoặc chỉ có dấu câu/ký tự ẩn: không phải mã bác sĩ
-    return any(_is_ai_token(t) for t in tokens)
+    if any(_is_ai_token(t) for t in tokens):
+        return True
+    # Chặn nhãn máy/AI bị tách từng ký tự hoặc mảnh bằng dấu chấm/gạch/khoảng trắng (vd 'A.I.', 'C.O.D.E.X.', 'Co.De.X', 'G.P.T.4o')
+    # mà KHÔNG gập dấu tiếng Việt (giữ nguyên tên hợp lệ như 'BS. Ái' và 'dr.claudette').
+    raw_words = [w.casefold().replace("i\u0307", "i") for w in _WORD_RE.findall(cleaned)]
+    n_words = len(raw_words)
+    for i in range(n_words):
+        max_j = min(n_words, i + 12)
+        for j in range(i + 2, max_j + 1):
+            span = raw_words[i:j]
+            joined = "".join(span)
+            is_single_char_run = all(len(tok) == 1 for tok in span[:-1]) and (
+                len(span[-1]) == 1 or (bool(span[-1]) and span[-1][0].isdigit())
+            )
+            if is_single_char_run and _is_ai_token(joined):
+                return True
+            if len(joined) >= 3 and _is_ai_token(joined):
+                return True
+    return False
 
 
 def _validate_clean_label(value: object, label: str) -> str:
@@ -205,6 +239,27 @@ class ReviewGraph:
         self.a: dict[str, Artifact] = {}
         self._events: list[dict] = []
         self._log_entries: list[dict] = _AuditLogList(self)
+        self._artifact_specs: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._reviewed_payload_digests: dict[tuple[str, int], str] = {}
+        self._export_payload_digests: dict[tuple[str, int], str] = {}
+        self._version_bump_ns: dict[str, int] = {}
+        self._bound_decision_seals: dict[str, tuple[str, int]] = {}
+        self._graph_nonce: str = os.urandom(16).hex()
+
+    def __deepcopy__(self, memo: dict) -> "ReviewGraph":
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        clone.a = copy.deepcopy(self.a, memo)
+        clone._events = copy.deepcopy(self._events, memo)
+        clone._log_entries = _AuditLogList(clone, copy.deepcopy(list(self._log_entries), memo))
+        clone._artifact_specs = copy.deepcopy(self._artifact_specs, memo)
+        clone._reviewed_payload_digests = copy.deepcopy(self._reviewed_payload_digests, memo)
+        clone._export_payload_digests = copy.deepcopy(self._export_payload_digests, memo)
+        clone._version_bump_ns = copy.deepcopy(self._version_bump_ns, memo)
+        clone._bound_decision_seals = copy.deepcopy(self._bound_decision_seals, memo)
+        clone._graph_nonce = os.urandom(16).hex()
+        return clone
 
     @property
     def log(self) -> list[dict]:
@@ -219,18 +274,20 @@ class ReviewGraph:
             caller_co = ""
         if (
             caller_co == "_decode_gate"
+            and self._topology_ok()
             and isinstance(value, list)
             and isinstance(self._events, list)
             and len(value) == len(self._events)
             and all(
                 type(le) is dict
                 and set(le.keys()) == _REQUIRED_LOG_KEYS
-                and _is_valid_tz_timestamp(le.get("t"))
+                and _parse_tz_timestamp(le.get("t")) is not None
                 for le in value
             )
         ):
             synced_events: list[dict] = []
             ok = True
+            prev_dt: datetime | None = None
             i = 0
             while i < len(value):
                 ev = self._events[i]
@@ -248,6 +305,11 @@ class ReviewGraph:
                         break
                     for k in range(i, j):
                         lk = value[k]
+                        lk_dt = _parse_tz_timestamp(lk["t"])
+                        if lk_dt is None or (prev_dt is not None and lk_dt < prev_dt):
+                            ok = False
+                            break
+                        prev_dt = lk_dt
                         key = (lk["artifact"], lk["from"], lk["to"], lk["by"], lk["note"])
                         matched = block_evs.pop(key, None)
                         if matched is None:
@@ -259,6 +321,11 @@ class ReviewGraph:
                         break
                     i = j
                     continue
+                le_dt = _parse_tz_timestamp(le["t"])
+                if le_dt is None or (prev_dt is not None and le_dt < prev_dt):
+                    ok = False
+                    break
+                prev_dt = le_dt
                 ev_note = ev.get("note")
                 exp_note = (
                     f"clinician_note: {ev_note}"
@@ -288,7 +355,78 @@ class ReviewGraph:
         """Trả bản sao nhật ký sự kiện có cấu trúc (``op``, ``version`` tách khỏi ``note`` tự do)."""
         return tuple(dict(ev) for ev in self._events)
 
+    def _topology_ok(self) -> bool:
+        """Xác minh mọi artifact có kind và depends_on khớp tuyệt đối với bản ghi khởi tạo ban đầu (bất biến, phi chu trình)."""
+        if not isinstance(self.a, dict) or not isinstance(self._artifact_specs, dict):
+            return False
+        if set(self.a.keys()) != set(self._artifact_specs.keys()):
+            return False
+        for aid, art in self.a.items():
+            if not isinstance(art, Artifact) or art.id != aid:
+                return False
+            spec = self._artifact_specs.get(aid)
+            if (
+                not isinstance(spec, tuple)
+                or len(spec) != 2
+                or type(spec[0]) is not str
+                or not isinstance(spec[1], tuple)
+            ):
+                return False
+            exp_kind, exp_deps = spec
+            if art.kind != exp_kind:
+                return False
+            if not isinstance(art.depends_on, list) or tuple(art.depends_on) != exp_deps:
+                return False
+            for dep in exp_deps:
+                if dep == aid or dep not in self.a:
+                    return False
+        if not isinstance(self._events, list):
+            return False
+        created_specs: dict[str, tuple[str, tuple[str, ...]]] = {}
+        for ev in self._events:
+            if type(ev) is not dict:
+                return False
+            if ev.get("op") == "create":
+                ev_aid = ev.get("artifact")
+                ev_kind = ev.get("kind")
+                ev_deps = ev.get("depends_on")
+                if (
+                    type(ev_aid) is not str
+                    or ev_aid in created_specs
+                    or type(ev_kind) is not str
+                    or not isinstance(ev_deps, (tuple, list))
+                    or not all(type(d) is str for d in ev_deps)
+                ):
+                    return False
+                created_specs[ev_aid] = (ev_kind, tuple(ev_deps))
+        if created_specs != self._artifact_specs:
+            return False
+        # Xác minh đồ thị phi chu trình bằng 3-color DFS
+        color: dict[str, int] = {}
+        for start in self._artifact_specs:
+            if color.get(start, 0) != 0:
+                continue
+            stack: list[tuple[str, int]] = [(start, 0)]
+            while stack:
+                node, phase = stack.pop()
+                if phase == 1:
+                    color[node] = 2
+                    continue
+                if color.get(node, 0) == 2:
+                    continue
+                color[node] = 1
+                stack.append((node, 1))
+                for dep in self._artifact_specs[node][1]:
+                    st = color.get(dep, 0)
+                    if st == 1:
+                        return False
+                    if st == 0:
+                        stack.append((dep, 0))
+        return True
+
     def add(self, art: Artifact) -> Artifact:
+        if not self._topology_ok():
+            raise ReviewError("Đồ thị ReviewGraph bị hỏng hoặc đã bị sửa đổi cấu trúc (kind/depends_on)")
         if not isinstance(art, Artifact):
             raise ReviewError(f"add() yêu cầu Artifact hợp lệ, nhận {type(art).__name__}")
         # Xác thực lại mọi bất biến Artifact để chặn đột biến sau khởi tạo (vd art.version = -5).
@@ -307,10 +445,22 @@ class ReviewGraph:
                 raise ReviewError(f"{art.id} phụ thuộc {d} chưa tồn tại")
         art.depends_on = deps
         self.a[art.id] = art
-        self._record_event("create", art.id, art.version, None, art.state, "create", "system")
+        self._artifact_specs[art.id] = (art.kind, tuple(deps))
+        self._record_event(
+            "create",
+            art.id,
+            art.version,
+            None,
+            art.state,
+            "create",
+            "system",
+            extra_ev={"kind": art.kind, "depends_on": tuple(deps)},
+        )
         return art
 
     def transition(self, aid: str, new: str, *, by: str, note: str = "") -> None:
+        if not self._topology_ok():
+            raise ReviewError("Đồ thị ReviewGraph bị hỏng hoặc đã bị sửa đổi cấu trúc (kind/depends_on)")
         if aid not in self.a:
             raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
         if not isinstance(note, str):
@@ -338,9 +488,26 @@ class ReviewGraph:
         old_state = art.state
         self._record_event("transition", aid, art.version, old_state, new, note, by, log_note=log_note)
         art.state = new
+        if new in ("edited_by_clinician", "rejected"):
+            self._invalidate_payload_bindings(aid)
+
+    def _invalidate_payload_bindings(self, aid: str) -> None:
+        affected = {aid}
+        if aid in self.a:
+            try:
+                affected |= self.downstream(aid)
+            except (ReviewError, KeyError):
+                pass
+        for target_id in affected:
+            if target_id in self.a:
+                key = (target_id, self.a[target_id].version)
+                self._reviewed_payload_digests.pop(key, None)
+                self._export_payload_digests.pop(key, None)
 
     def new_version(self, aid: str, *, by: str, state: str = "edited_by_clinician") -> list[str]:
         """Artifact đổi nội dung -> version+1, mọi downstream thành superseded. Trả danh sách bị ảnh hưởng."""
+        if not self._topology_ok():
+            raise ReviewError("Đồ thị ReviewGraph bị hỏng hoặc đã bị sửa đổi cấu trúc (kind/depends_on)")
         if state not in _NEW_VERSION_STATES:
             raise ReviewError(
                 f"{aid}: new_version chỉ chấp nhận trạng thái {sorted(_NEW_VERSION_STATES)}, nhận {state!r}"
@@ -355,6 +522,7 @@ class ReviewGraph:
             raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
         art = self.a[aid]
         art.version += 1
+        self._version_bump_ns[aid] = time.perf_counter_ns()
         self._record_event("new_version", aid, art.version, art.state, state, f"new version {art.version}", by)
         art.state = state
         hit = []
@@ -371,11 +539,14 @@ class ReviewGraph:
                 )
                 self.a[d].state = "superseded"
                 hit.append(d)
+        self._invalidate_payload_bindings(aid)
         return hit
 
     def upstream(self, aid: str) -> set[str]:
         if aid not in self.a:
             raise KeyError(aid)
+        if not self._topology_ok():
+            raise ReviewError("Đồ thị ReviewGraph bị hỏng (thay đổi kind/depends_on sau khi khởi tạo)")
         out, stack = set(), list(self.a[aid].depends_on)
         while stack:
             x = stack.pop()
@@ -385,6 +556,8 @@ class ReviewGraph:
         return out
 
     def downstream(self, aid: str) -> set[str]:
+        if not self._topology_ok():
+            raise ReviewError("Đồ thị ReviewGraph bị hỏng (thay đổi kind/depends_on sau khi khởi tạo)")
         out, changed = set(), True
         while changed:
             changed = False
@@ -395,7 +568,9 @@ class ReviewGraph:
         return out
 
     def _logs_match_events(self) -> bool:
-        """Xác minh toàn bộ nhật ký log khớp 1-1 với _events trên mọi mục và mọi khóa bắt buộc (kể cả dấu thời gian 't')."""
+        """Xác minh toàn bộ nhật ký log khớp 1-1 với _events, đúng trình tự thời gian không giảm, và cấu trúc đồ thị bất biến."""
+        if not self._topology_ok():
+            return False
         if (
             not isinstance(self._log_entries, list)
             or not isinstance(self._events, list)
@@ -403,15 +578,26 @@ class ReviewGraph:
             or len(self._events) != len(self._log_entries)
         ):
             return False
+        prev_dt: datetime | None = None
         for log_entry, ev_entry in zip(self._log_entries, self._events):
             if type(log_entry) is not dict or type(ev_entry) is not dict:
                 return False
-            if set(log_entry.keys()) != _REQUIRED_LOG_KEYS or set(ev_entry.keys()) != _REQUIRED_EVENT_KEYS:
+            expected_ev_keys = (
+                _REQUIRED_CREATE_EVENT_KEYS
+                if ev_entry.get("op") == "create"
+                else _REQUIRED_EVENT_KEYS
+            )
+            if set(log_entry.keys()) != _REQUIRED_LOG_KEYS or set(ev_entry.keys()) != expected_ev_keys:
                 return False
             log_t = log_entry["t"]
             ev_t = ev_entry["t"]
-            if not _is_valid_tz_timestamp(log_t) or not _is_valid_tz_timestamp(ev_t) or log_t != ev_t:
+            log_dt = _parse_tz_timestamp(log_t)
+            ev_dt = _parse_tz_timestamp(ev_t)
+            if log_dt is None or ev_dt is None or log_t != ev_t:
                 return False
+            if prev_dt is not None and ev_dt < prev_dt:
+                return False
+            prev_dt = ev_dt
             if (
                 log_entry["artifact"] != ev_entry["artifact"]
                 or log_entry["from"] != ev_entry["from"]
@@ -443,6 +629,85 @@ class ReviewGraph:
             if ev.get("artifact") == aid and ev.get("op") in ("create", "new_version") and ev.get("version") == version:
                 anchor = ev.get("t")
         return anchor
+
+    def history_digest(self, prefix_len: int | None = None) -> str | None:
+        """Trả băm SHA-256 chuẩn của tiền tố lịch sử sự kiện (kể cả dấu thời gian, người duyệt, chỉnh sửa, cấu trúc)."""
+        if not self._logs_match_events():
+            return None
+        end = len(self._events) if prefix_len is None else prefix_len
+        if isinstance(end, bool) or not isinstance(end, int) or end < 0 or end > len(self._events):
+            return None
+        norm_events: list[dict] = []
+        for ev in self._events[:end]:
+            item = dict(ev)
+            if "depends_on" in item and isinstance(item["depends_on"], tuple):
+                item["depends_on"] = list(item["depends_on"])
+            norm_events.append(item)
+        raw = json.dumps(norm_events, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def has_invalidating_events_since(self, prefix_len: int, artifacts: set[str]) -> bool:
+        """True nếu sau prefix_len có bất kỳ chỉnh sửa, tăng phiên bản, từ chối hoặc superseded nào trên tập artifacts."""
+        if not self._logs_match_events():
+            return True
+        if isinstance(prefix_len, bool) or not isinstance(prefix_len, int) or prefix_len < 0 or prefix_len > len(self._events):
+            return True
+        for ev in self._events[prefix_len:]:
+            if ev.get("artifact") in artifacts and (
+                ev.get("op") in ("new_version", "cascade_superseded", "manual")
+                or ev.get("to") in ("edited_by_clinician", "rejected", "superseded")
+            ):
+                return True
+        return False
+
+    def latest_version_bump_time(self, artifacts: set[str]) -> datetime | None:
+        """Trả mốc thời gian new_version mới nhất trên tập artifacts (hoặc None nếu chưa từng tăng phiên bản)."""
+        if not self._logs_match_events():
+            return None
+        latest: datetime | None = None
+        for ev in self._events:
+            if ev.get("artifact") in artifacts and ev.get("op") == "new_version":
+                dt = _parse_tz_timestamp(ev.get("t"))
+                if dt is not None and (latest is None or dt > latest):
+                    latest = dt
+        return latest
+
+    def latest_version_bump_ns(self, artifacts: set[str]) -> int | None:
+        """Trả dấu đồng hồ đơn điệu (ns) của bước new_version mới nhất trên tập artifacts."""
+        if not self._logs_match_events():
+            return None
+        latest: int | None = None
+        for aid in artifacts:
+            ns = self._version_bump_ns.get(aid)
+            if isinstance(ns, int) and not isinstance(ns, bool) and (latest is None or ns > latest):
+                latest = ns
+        return latest
+
+    def bind_decision_seal(self, aid: str, version: int, seal: str) -> bool:
+        """Gắn dấu niêm phong DecisionResult vào (aid, version); chặn tái sử dụng kết quả cũ ở phiên bản mới."""
+        if not self._logs_match_events() or aid not in self.a or self.a[aid].version != version:
+            return False
+        if type(seal) is not str or not seal:
+            return False
+        existing = self._bound_decision_seals.get(seal)
+        if existing is not None:
+            return existing[1] == version
+        self._bound_decision_seals[seal] = (aid, version)
+        return True
+
+    def bind_reviewed_payload(self, aid: str, version: int, digest: str, *, scope: str = "patient") -> bool:
+        """Gắn băm nội dung phương án/số đo/cấu hình vào phiên bản đã duyệt; trả False nếu mâu thuẫn bản đã gắn."""
+        if not self._logs_match_events() or aid not in self.a or self.a[aid].version != version:
+            return False
+        if type(digest) is not str or not digest:
+            return False
+        store = self._export_payload_digests if scope == "export" else self._reviewed_payload_digests
+        key = (aid, version)
+        existing = store.get(key)
+        if existing is not None:
+            return existing == digest
+        store[key] = digest
+        return True
 
     def has_valid_human_approval(self, aid: str) -> bool:
         """True chỉ khi artifact đang 'approved' và toàn bộ nhật ký log khớp _events với bước duyệt hợp lệ của bác sĩ."""
@@ -547,11 +812,11 @@ class ReviewGraph:
             for d in deps | {aid}
         )
 
-    def _record_event(self, op, aid, version, old, new, note, by, *, log_note=None):
+    def _record_event(self, op, aid, version, old, new, note, by, *, log_note=None, extra_ev=None):
         ts = datetime.now(timezone.utc).isoformat()
         shown_note = note if log_note is None else log_note
         self.log.append({"t": ts, "artifact": aid, "from": old, "to": new, "by": by, "note": shown_note})
-        self._events.append({
+        ev_doc = {
             "t": ts,
             "op": op,
             "artifact": aid,
@@ -560,7 +825,10 @@ class ReviewGraph:
             "to": new,
             "by": by,
             "note": note,
-        })
+        }
+        if extra_ev:
+            ev_doc.update(extra_ev)
+        self._events.append(ev_doc)
 
     def _log(self, aid, old, new, note, by):
         version = self.a[aid].version if aid in self.a else 1

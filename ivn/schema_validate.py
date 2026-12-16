@@ -311,38 +311,46 @@ _DICOM_HEX_TAG_RE = re.compile(
     rf"|\(\s*0020\s*[,;:\-_/\s]\s*{_DICOM_0020_ELEMS}\s*\)"
     rf"|\(\s*0032\s*[,;:\-_/\s]\s*{_DICOM_0032_ELEMS}\s*\)"
     rf"|\(\s*0040\s*[,;:\-_/\s]\s*{_DICOM_0040_ELEMS}\s*\)"
-    rf"|(?<![0-9a-fA-F.])(?:0010|0038)[\s_,:\-./]?[0-9a-fA-F]{{4}}(?![0-9a-fA-F])"
-    rf"|(?<![0-9a-fA-F.])0008[\s_,:\-./]?{_DICOM_0008_ELEMS}(?![0-9a-fA-F])"
-    rf"|(?<![0-9a-fA-F.])0018[\s_,:\-./]?{_DICOM_0018_ELEMS}(?![0-9a-fA-F])"
-    rf"|(?<![0-9a-fA-F.])0020[\s_,:\-./]?{_DICOM_0020_ELEMS}(?![0-9a-fA-F])"
-    rf"|(?<![0-9a-fA-F.])0032[\s_,:\-./]?{_DICOM_0032_ELEMS}(?![0-9a-fA-F])"
-    rf"|(?<![0-9a-fA-F.])0040[\s_,:\-./]?{_DICOM_0040_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)(?:0010|0038)[\s_,:\-./]?[0-9a-fA-F]{{4}}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)0008[\s_,:\-./]?{_DICOM_0008_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)0018[\s_,:\-./]?{_DICOM_0018_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)0020[\s_,:\-./]?{_DICOM_0020_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)0032[\s_,:\-./]?{_DICOM_0032_ELEMS}(?![0-9a-fA-F])"
+    rf"|(?<![0-9a-fA-F])(?<!\d\.)0040[\s_,:\-./]?{_DICOM_0040_ELEMS}(?![0-9a-fA-F])"
     rf")",
     re.IGNORECASE,
 )
 
-_PHI_VAL_SEP = r"[\s_.\-/:;\\|]*"
+_PHI_VAL_SEP = r"[\s_.\-/:;\\|\[\]\(\)\{\}]*"
 _PHI_VALUE_MARKER_RE = re.compile(
     rf"(?:^|[\W_])(?:"
-    rf"patient{_PHI_VAL_SEP}(?:name|id|birth{_PHI_VAL_SEP}(?:date|time|name)|mother{_PHI_VAL_SEP}birth{_PHI_VAL_SEP}name|dob|sex|age|phone|telephone(?:{_PHI_VAL_SEP}numbers)?|address|email|mrn|comments?)"
+    rf"patient{_PHI_VAL_SEP}(?:name|id(?:entifier)?|birth{_PHI_VAL_SEP}(?:date|time|name)|mother{_PHI_VAL_SEP}birth{_PHI_VAL_SEP}name|dob|sex|age|phone|telephone(?:{_PHI_VAL_SEP}numbers)?|address|email|mrn|comments?)"
     rf"|other{_PHI_VAL_SEP}patient{_PHI_VAL_SEP}(?:names?|ids?(?:{_PHI_VAL_SEP}sequence)?)"
     rf"|issuer{_PHI_VAL_SEP}of{_PHI_VAL_SEP}(?:patient|admission){_PHI_VAL_SEP}id"
     rf"|admission{_PHI_VAL_SEP}id|service{_PHI_VAL_SEP}episode{_PHI_VAL_SEP}id|visit{_PHI_VAL_SEP}id"
     rf"|accession{_PHI_VAL_SEP}num(?:ber)?|requested{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}id"
     rf"|scheduled{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}step{_PHI_VAL_SEP}id|performed{_PHI_VAL_SEP}procedure{_PHI_VAL_SEP}step{_PHI_VAL_SEP}id"
     rf"|medical{_PHI_VAL_SEP}record(?:{_PHI_VAL_SEP}(?:number|locator))?|national{_PHI_VAL_SEP}id"
+    rf"|insurance{_PHI_VAL_SEP}(?:id|num(?:ber)?|code|card)"
     rf"|birth{_PHI_VAL_SEP}(?:date|time)|date{_PHI_VAL_SEP}of{_PHI_VAL_SEP}birth"
     rf"|full{_PHI_VAL_SEP}name|first{_PHI_VAL_SEP}name|last{_PHI_VAL_SEP}name|given{_PHI_VAL_SEP}name|family{_PHI_VAL_SEP}name|sur{_PHI_VAL_SEP}name"
-    rf"|ho{_PHI_VAL_SEP}(?:va{_PHI_VAL_SEP})?ten|ten{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}nhan|benh{_PHI_VAL_SEP}nhan[\s_.\-]*[:=]"
-    rf"|ngay{_PHI_VAL_SEP}sinh|nam{_PHI_VAL_SEP}sinh[\s_.\-]*[:=]|(?:so{_PHI_VAL_SEP})?dien{_PHI_VAL_SEP}thoai|dia{_PHI_VAL_SEP}chi[\s_.\-]*[:=]"
-    rf"|can{_PHI_VAL_SEP}cuoc|chung{_PHI_VAL_SEP}minh"
-    rf"|(?:address|phone|telephone|tel|email|passport|dob|mrn|sdt|cccd|cmnd|ssn|bhyt)(?:[\s_.\-/:]+[A-Za-z0-9_]+){{0,2}}(?=\s*['\"]?\s*[:=])"
-    rf"|(?:dob|mrn|sdt|cccd|cmnd|ssn|bhyt|passport)(?=[\s_.\-/:]+[0-9A-Za-z])"
+    rf"|ho{_PHI_VAL_SEP}(?:va{_PHI_VAL_SEP})?ten|ten{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}nhan|ma{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}nhan"
+    rf"|tuoi{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}nhan|gioi{_PHI_VAL_SEP}tinh|ho{_PHI_VAL_SEP}so{_PHI_VAL_SEP}benh{_PHI_VAL_SEP}an"
+    rf"|benh{_PHI_VAL_SEP}nhan[\s_.\-]*[:=|#?&]"
+    rf"|ngay{_PHI_VAL_SEP}sinh|nam{_PHI_VAL_SEP}sinh[\s_.\-]*[:=|#?&]|(?:so{_PHI_VAL_SEP})?dien{_PHI_VAL_SEP}thoai|dia{_PHI_VAL_SEP}chi[\s_.\-]*[:=|#?&]"
+    rf"|can{_PHI_VAL_SEP}cuoc|chung{_PHI_VAL_SEP}minh|(?:so|ma){_PHI_VAL_SEP}(?:cccd|cmnd|bhyt)"
+    r"|(?:address|phone|telephone|tel|email|passport|dob|mrn|sdt|cccd|cmnd|ssn|bhyt)(?:[\s_.\-/:|#@?&\[\]\(\)\{\}]+[A-Za-z0-9_]+){0,2}(?=\s*['\"]?\s*[:=|#?&])"
+    r"|(?:dob|mrn|sdt|cccd|cmnd|ssn|bhyt|passport)(?=[\s_.\-/:=|#?&\[\]\(\)\{\}]+[0-9A-Za-z])"
     rf")",
     re.IGNORECASE,
 )
-# Số điện thoại quốc tế E.164 ngắn từ 7–15 chữ số sau '+' (vd '+65123456'), tránh khớp mũ khoa học 1e+07 hoặc +07:00.
+# Email bao gồm dấu chấm cuối câu (vd 'verify@example.invalid.').
+_SCHEMA_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9_%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{1,}\.?(?![A-Za-z0-9_%+-])"
+)
+# Số điện thoại quốc tế E.164 ngắn từ 7–15 chữ số sau '+' (liền nhau '+65123456' hoặc phân tách dấu chấm/gạch '+65.123.456').
 _E164_SHORT_PHONE_RE = re.compile(r"(?<![A-Za-z\d.])\+[1-9]\d{6,14}(?!\d)(?!\.\d)")
+_E164_SEP_PHONE_RE = re.compile(r"(?<![A-Za-z\d.])\+[1-9]\d{0,2}(?:[\s./\-()]+\d{2,6}){2,4}(?!\d)")
 _SCHEMA_DICOM_TAG_VALUE_RE = re.compile(
     r"(?<![^\W\d_])(?:"
     + "|".join(
@@ -412,6 +420,7 @@ _FORBIDDEN_HU_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "meangrey",
     "grayvaluehu",
     "doxam",
+    "giatrixam",
     "giatridoxam",
     "matdo",
     "matdoxuong",
@@ -473,14 +482,59 @@ _FORBIDDEN_HU_TOKENS: frozenset[str] = frozenset({
     "greyvalue",
     "greyvalues",
     "density",
+    "bonedensity",
+    "cbctdensity",
+    "voxeldensity",
+    "boneclass",
+    "bonetype",
+    "bonegrade",
+    "densityclass",
+    "densitytype",
+    "densitygrade",
+    "qualityclass",
+    "qualitytype",
+    "qualitygrade",
+    "doxam",
+    "giatrixam",
+    "giatridoxam",
+    "matdo",
+    "matdoxuong",
+    "loaixuong",
+    "xuongloai",
     "bmd",
     "misch",
+    "mischclass",
+    "mischtype",
+    "mischgrade",
     "lekholm",
     "zarb",
     "lekholmzarb",
 })
+_FORBIDDEN_BONE_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "hounsfield",
+    "grayvalue",
+    "greyvalue",
+    "doxam",
+    "giatrixam",
+    "matdoxuong",
+    "bonedensity",
+    "cbctdensity",
+    "voxeldensity",
+    "boneclass",
+    "bonetype",
+    "bonegrade",
+    "densityclass",
+    "densitytype",
+    "densitygrade",
+    "qualityclass",
+    "qualitytype",
+    "qualitygrade",
+    "misch",
+    "lekholm",
+)
 _FORBIDDEN_BONE_KEY_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
     ("do", "xam"),
+    ("tri", "xam"),
     ("mat", "do"),
     ("bone", "class"),
     ("bone", "type"),
@@ -495,27 +549,40 @@ _FORBIDDEN_BONE_KEY_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
     ("loai", "xuong"),
 })
 _FORBIDDEN_D_CLASS_TOKENS: frozenset[str] = frozenset({"d1", "d2", "d3", "d4", "d5", "d1d4", "d1d5"})
+_FORBIDDEN_D_CLASS_KEY_RE = re.compile(r"^d0*[1-5](?:d0*[1-5])?\Z")
 _IDENTIFIER_SPLIT_RE = re.compile(
     r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
 _UNIT_KEY_RE = re.compile(r"(?:^|_)(?:units?|currency)$|(?:Units?|Currency)$")
 _CANDIDATE_D_ID_RE = re.compile(r"^[dD][1-4]\Z")
+_CANDIDATE_ID_VALUE_PATH_RE = re.compile(
+    r"^\$(?:"
+    r"\.(?:options|implant_candidates)\[[0-9]+\](?:\.cost_summary)?\.id"
+    r"|\.cost\.option_id"
+    r"|\.cost\.options\[[0-9]+\]\.id"
+    r"|\.decision\.selected_option_id"
+    r"|\.decision\.presented\[[0-9]+\]"
+    r"|\.decision\.fronts\[[0-9]+\]\[[0-9]+\]"
+    r"|\.decision\.dominated_by\.[^.\[]+\[[0-9]+\]"
+    r")\Z"
+)
 _NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
 _NOT_ALNUM_BEFORE = r"(?<![^\W_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W_])"
-_F06_SEP = r"[\s_.\-/:=|*]"
+_F06_SEP = r"[\s_.\-/:=|*+~#&;,\\]"
 _HU_GV_AFFIX = (
     r"(?:mean|min|max|med(?:ian)?|avg|average|std|bone|cbct|voxel|raw|val(?:ue)?|"
     r"density|quant(?:itative)?|cortical|trabecular)"
 )
 
 # Quy tắc F06 gắn với chữ cái tiếng Việt NFC (tránh bắt nhầm 'hư', 'hủ', 'hướng', 'dự'):
-# bắt 'HU', '850HU', '850 H=U', '850 H:U', 'H_U', 'HUraw', 'meanHU', 'meanhu=850', 'huRaw', 'GVraw', 'meanGV'.
+# bắt 'HU', '850HU', '850 H+U', '850 H=U', '850 H:U', 'H_U', 'G.V._mean', 'HUraw', 'meanHU', 'meanhu=850', 'GVraw', 'meanGV'.
 _FORBIDDEN_NORM_HU_GV_RE = re.compile(
-    rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}*u\.?{_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
+    rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}{{0,3}}u\.?{_NOT_LETTER_AFTER}"
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)g{_F06_SEP}{{1,3}}v\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}{_F06_SEP}{{0,2}}(?:h{_F06_SEP}{{0,2}}u|g{_F06_SEP}{{0,2}}v)\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:h{_F06_SEP}{{0,2}}u|g{_F06_SEP}{{0,2}}v)\.?{_F06_SEP}{{0,2}}(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
     r"|[A-Za-z0-9_]*(?:hu|gv)\s*(?:[:=~]|>=|<=|>|<)\s*[+-]?\d"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![a-z]))"
     r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z0-9]))"
@@ -524,9 +591,10 @@ _FORBIDDEN_NORM_HU_GV_RE = re.compile(
     re.IGNORECASE,
 )
 _OBFUSCATED_OR_CAMEL_HU_GV_RE = re.compile(
-    rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}+u\.?{_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
+    rf"(?:(?:{_NOT_LETTER_BEFORE}|\d)h{_F06_SEP}{{1,3}}u\.?{_NOT_LETTER_AFTER}"
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)g{_F06_SEP}{{1,3}}v\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}{_F06_SEP}{{0,2}}(?:h{_F06_SEP}{{0,2}}u|g{_F06_SEP}{{0,2}}v)\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:h{_F06_SEP}{{0,2}}u|g{_F06_SEP}{{0,2}}v)\.?{_F06_SEP}{{0,2}}(?:{_HU_GV_AFFIX}|units?|scores?|class|grade){_NOT_LETTER_AFTER}"
     r"|[A-Za-z0-9_]*(?:hu|gv)\s*(?:[:=~]|>=|<=|>|<)\s*[+-]?\d"
     r"|(?<=\d)hu\b"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![a-z]))"
@@ -537,26 +605,26 @@ _OBFUSCATED_OR_CAMEL_HU_GV_RE = re.compile(
 )
 # Quy tắc F06 không phụ thuộc dấu (chạy trên cả norm lẫn ASCII-folded, dùng chung cho narrative và volume.gray_values).
 _FORBIDDEN_NON_HU_F06_RE = re.compile(
-    rf"(?:{_NOT_ALNUM_BEFORE}d(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
-    rf"|(?-i:(?<=[a-z])D(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER})"
+    rf"(?:{_NOT_ALNUM_BEFORE}d(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)0*[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
+    rf"|(?-i:(?<=[a-z])D(?:{_F06_SEP}*|\s*[\(\[\{{~#]\s*)0*[1-5](?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER})"
     rf"|{_NOT_LETTER_BEFORE}(?:misch|lekholm|zarb){_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}b{_F06_SEP}*m{_F06_SEP}*d{_NOT_LETTER_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb){_F06_SEP}+"
+    rf"|{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb){_F06_SEP}*"
     rf"(?:class|type|grade)(?:{_F06_SEP}+|\s+(?:is|was|are|la|bang)\s+|\s*[\(\[\{{~#]\s*)*"
-    rf"(?:d{_F06_SEP}*)?(?:[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}(?:xuong{_F06_SEP}+loai|loai{_F06_SEP}+xuong)"
+    rf"(?:d{_F06_SEP}*)?(?:0*[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:xuong{_F06_SEP}*loai|loai{_F06_SEP}*xuong)"
     rf"(?:{_F06_SEP}+|\s+(?:la|bang|is)\s+|\s*[\(\[\{{~#]\s*)*"
-    rf"(?:d{_F06_SEP}*)?(?:[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
-    rf"|{_NOT_LETTER_BEFORE}g{_F06_SEP}*v(?=\s*(?:[:=_\-~|*]|\bis\b|\bla\b)?\s*[+-]?\d)"
-    rf"|\d[\d.,]*\s*g{_F06_SEP}*v{_NOT_LETTER_AFTER}"
+    rf"(?:d{_F06_SEP}*)?(?:0*[1-5]|i{{1,3}}|iv|v)(?:\s*[\)\]\}}])?{_NOT_ALNUM_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}g{_F06_SEP}*v\.?(?=\s*(?:[:=_\-~|*]|\bis\b|\bla\b)?\s*[+-]?\d)"
+    rf"|\d[\d.,]*\s*g{_F06_SEP}*v\.?{_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}(?:gr[ae]y{_F06_SEP}*values?|(?:mean{_F06_SEP}*)?gr[ae]y"
-    rf"|do{_F06_SEP}+xam|mat{_F06_SEP}+do(?:\s+xuong|\s+dinh\s+luong)?"
-    rf"|(?:(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical){_F06_SEP}+)*density)"
+    rf"|gia{_F06_SEP}*tri{_F06_SEP}*(?:do{_F06_SEP}*)?xam|do{_F06_SEP}*xam|mat{_F06_SEP}*do(?:\s+xuong|\s+dinh\s+luong)?"
+    rf"|(?:(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical){_F06_SEP}*)*density)"
     r"(?:\s*(?:[:=~|*\-]|\bis\b|\bla\b)\s*|\s+)[+-]?\d"
-    rf"|[+-]?\d[\d.,]*\s*(?:gr[ae]y{_F06_SEP}*values?|do{_F06_SEP}+xam"
-    rf"|mat{_F06_SEP}+do(?:\s+xuong|\s+dinh\s+luong)?"
-    rf"|(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical)\s+density){_NOT_LETTER_AFTER})",
+    rf"|[+-]?\d[\d.,]*\s*(?:gr[ae]y{_F06_SEP}*values?|gia{_F06_SEP}*tri{_F06_SEP}*(?:do{_F06_SEP}*)?xam|do{_F06_SEP}*xam"
+    rf"|mat{_F06_SEP}*do(?:\s+xuong|\s+dinh\s+luong)?"
+    rf"|(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical){_F06_SEP}*density){_NOT_LETTER_AFTER})",
     re.IGNORECASE,
 )
 _STANDALONE_GRAY_VALUE_RE = re.compile(
@@ -564,10 +632,11 @@ _STANDALONE_GRAY_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _GV_DIGIT_DENSITY_TERM_RE = re.compile(
-    rf"(?:{_NOT_LETTER_BEFORE}(?:hu|hounsfield|gv|gr[ae]y(?:{_F06_SEP}*values?)?|density){_NOT_LETTER_AFTER}"
+    rf"(?:{_NOT_LETTER_BEFORE}(?:h{_F06_SEP}{{0,2}}u|hounsfield|g{_F06_SEP}{{0,2}}v|gr[ae]y(?:{_F06_SEP}*values?)?|density){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:bone|cbct|voxel|quantitative|mean|trabecular|cortical){_F06_SEP}*density{_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}{_HU_GV_AFFIX}[_\-]?(?:hu|gv){_NOT_LETTER_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}(?:hu|gv)[_\-]?{_HU_GV_AFFIX}{_NOT_LETTER_AFTER}"
-    rf"|(?:do{_F06_SEP}*xam|mat{_F06_SEP}*do))",
+    rf"|(?:gia{_F06_SEP}*tri{_F06_SEP}*(?:do{_F06_SEP}*)?xam|do{_F06_SEP}*xam|mat{_F06_SEP}*do))",
     re.IGNORECASE,
 )
 _UNCALIBRATED_NEGATION_RE = re.compile(
@@ -694,6 +763,16 @@ def _is_forbidden_phi_key(raw_key: str) -> bool:
     return False
 
 
+def _has_extended_intl_phone(text: str) -> bool:
+    if _E164_SHORT_PHONE_RE.search(text) is not None:
+        return True
+    for m in _E164_SEP_PHONE_RE.finditer(text):
+        digits = sum(ch.isdigit() for ch in m.group(0))
+        if 7 <= digits <= 15:
+            return True
+    return False
+
+
 def _has_forbidden_phi_value(val: str, path: str) -> bool:
     if _is_valid_iso_datetime(val):
         return False
@@ -702,7 +781,7 @@ def _has_forbidden_phi_value(val: str, path: str) -> bool:
     target = _SORTED_BY_GEOM_TAG_RE.sub("geom_tag", val) if path == "$.volume.sorted_by" else val
     cleaned_no_hash = _HEX_HASH_VALUE_RE.sub(" ", target)
     folded = _fold_schema_ascii(cleaned_no_hash)
-    if _PHI_EMAIL_RE.search(folded) is not None:
+    if _PHI_EMAIL_RE.search(folded) is not None or _SCHEMA_PHI_EMAIL_RE.search(folded) is not None:
         return True
     if _DICOM_HEX_TAG_RE.search(folded) is not None:
         return True
@@ -714,7 +793,7 @@ def _has_forbidden_phi_value(val: str, path: str) -> bool:
         return True
     if (
         _PHI_SSN_RE.search(folded) is not None
-        or _E164_SHORT_PHONE_RE.search(folded) is not None
+        or _has_extended_intl_phone(folded)
         or _has_phone_match(folded)
     ):
         return True
@@ -780,19 +859,26 @@ def _is_forbidden_bone_key(raw_key: str, parent_path: str) -> bool:
         return False
     norm = _normalize_key(raw_key)
     norm_text = _normalize_f06_text(raw_key)
+    folded_text = _fold_schema_ascii(raw_key)
     tokens = _split_identifier_tokens(raw_key)
     # HU / Hounsfield / Misch / Lekholm / Q&B / GV / gray_value / độ xám / bone class bị cấm ở MỌI nơi.
     if (
         norm in _FORBIDDEN_HU_KEYS_NORMALIZED
+        or any(sub in norm for sub in _FORBIDDEN_BONE_KEY_SUBSTRINGS)
         or any(t in _FORBIDDEN_HU_TOKENS for t in tokens)
         or any((tokens[i], tokens[i + 1]) in _FORBIDDEN_BONE_KEY_BIGRAMS for i in range(len(tokens) - 1))
         or _FORBIDDEN_NORM_HU_GV_RE.search(norm_text) is not None
+        or _FORBIDDEN_NORM_HU_GV_RE.search(folded_text) is not None
     ):
         return True
     # Chỉ miễn trừ mã ứng viên ngắn dạng 'd1'..'d4' trong decision.rejected / dominated_by.
     if parent_path in _CANDIDATE_ID_MAP_PATHS and _CANDIDATE_D_ID_RE.fullmatch(raw_key):
         return False
-    if norm in _FORBIDDEN_D_CLASS_KEYS_NORMALIZED or any(t in _FORBIDDEN_D_CLASS_TOKENS for t in tokens):
+    if (
+        norm in _FORBIDDEN_D_CLASS_KEYS_NORMALIZED
+        or _FORBIDDEN_D_CLASS_KEY_RE.fullmatch(norm) is not None
+        or any(t in _FORBIDDEN_D_CLASS_TOKENS or _FORBIDDEN_D_CLASS_KEY_RE.fullmatch(t) is not None for t in tokens)
+    ):
         return True
     return _has_forbidden_f06_claim(raw_key)
 
@@ -843,6 +929,39 @@ def _load_schema_cached() -> dict[str, Any]:
     if not isinstance(data, dict):
         raise SchemaValidationError(["Schema gốc phải là JSON object"])
     return data
+
+
+@lru_cache(maxsize=1)
+def _known_schema_property_keys() -> frozenset[str]:
+    """Tập khóa thuộc tính đã biết trong case.schema.json (để không bao giờ echo khóa lạ/không tin cậy trong lỗi)."""
+    keys: set[str] = set()
+    stack: list[Any] = [_load_schema_cached()]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            props = cur.get("properties")
+            if isinstance(props, dict):
+                for pk in props:
+                    if isinstance(pk, str):
+                        keys.add(pk)
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return frozenset(keys)
+
+
+def _safe_diagnostic_key(raw_key: str, parent_path: str) -> str:
+    if (
+        raw_key in _known_schema_property_keys()
+        and not _is_forbidden_phi_key(raw_key)
+        and not _is_forbidden_bone_key(raw_key, parent_path)
+    ):
+        return raw_key
+    return "<redacted_key>"
 
 
 def load_schema() -> dict[str, Any]:
@@ -907,20 +1026,26 @@ def _validate_against_schema(
 
     if "const" in schema:
         if not _json_equal(instance, schema["const"]):
-            errors.append(f"{path}: phải bằng {schema['const']!r}, nhận {instance!r}")
+            if isinstance(instance, str):
+                errors.append(f"{path}: phải bằng {schema['const']!r} (0 echo)")
+            else:
+                errors.append(f"{path}: phải bằng {schema['const']!r}, nhận {instance!r}")
 
     if "enum" in schema:
         if not any(_json_equal(instance, opt) for opt in schema["enum"]):
-            errors.append(f"{path}: giá trị {instance!r} không thuộc tập cho phép {schema['enum']!r}")
+            if isinstance(instance, str):
+                errors.append(f"{path}: giá trị không thuộc tập cho phép {schema['enum']!r} (0 echo)")
+            else:
+                errors.append(f"{path}: giá trị {instance!r} không thuộc tập cho phép {schema['enum']!r}")
 
     if isinstance(instance, str):
         if "minLength" in schema and len(instance) < schema["minLength"]:
             errors.append(f"{path}: chuỗi quá ngắn (độ dài tối thiểu {schema['minLength']})")
         if "pattern" in schema:
             if "\n" in instance or re.search(schema["pattern"], instance) is None:
-                errors.append(f"{path}: chuỗi {instance!r} không khớp mẫu {schema['pattern']!r}")
+                errors.append(f"{path}: chuỗi không khớp mẫu {schema['pattern']!r} (0 echo)")
         if schema.get("format") == "date-time" and not _is_valid_iso_datetime(instance):
-            errors.append(f"{path}: không phải thời điểm ISO-8601 hợp lệ: {instance!r}")
+            errors.append(f"{path}: không phải thời điểm ISO-8601 hợp lệ (0 echo)")
 
     if _is_finite_number(instance):
         if "minimum" in schema and instance < schema["minimum"]:
@@ -953,7 +1078,8 @@ def _validate_against_schema(
         prop_names_schema = schema.get("propertyNames")
 
         for k, v in instance.items():
-            child_path = f"{path}.{k}"
+            safe_k = k if k in props else _safe_diagnostic_key(k, path) if isinstance(k, str) else "<redacted_key>"
+            child_path = f"{path}.{safe_k}"
             if prop_names_schema is not None:
                 _validate_against_schema(k, prop_names_schema, root_schema, f"{child_path}(key)", errors)
             matched_schema = False
@@ -966,7 +1092,7 @@ def _validate_against_schema(
                     matched_schema = True
             if not matched_schema:
                 if addl is False:
-                    errors.append(f"{child_path}: khóa không được phép trong schema ({k!r})")
+                    errors.append(f"{path}.<redacted_key>: khóa không được phép trong schema (0 echo)")
                 elif isinstance(addl, dict):
                     _validate_against_schema(v, addl, root_schema, child_path, errors)
 
@@ -1039,19 +1165,26 @@ def _walk_global_guards(
             errors.append(msg)
             if phi_errors is not None:
                 phi_errors.append(msg)
-        if path != "$.volume.gray_values" and _has_forbidden_f06_claim(obj):
+        is_exempt_cand_id = (
+            _CANDIDATE_ID_VALUE_PATH_RE.fullmatch(path) is not None
+            and _CANDIDATE_D_ID_RE.fullmatch(obj) is not None
+        )
+        if path != "$.volume.gray_values" and not is_exempt_cand_id and _has_forbidden_f06_claim(obj):
             errors.append(
-                f"{path}: giá trị định lượng HU/GV/D1–D5 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn)"
+                f"{path}: giá trị định lượng mật độ xương bị cấm theo F06 (CBCT không hiệu chuẩn) (0 echo)"
             )
         return
 
     if isinstance(obj, dict):
+        known_props = _known_schema_property_keys()
         for raw_key, val in obj.items():
             if not isinstance(raw_key, str):
                 errors.append(f"{path}: khóa JSON phải là chuỗi, nhận {type(raw_key).__name__}")
                 continue
             is_phi_key = _is_forbidden_phi_key(raw_key)
-            child_path = f"{path}.<redacted_key>" if is_phi_key else f"{path}.{raw_key}"
+            is_bone_key = _is_forbidden_bone_key(raw_key, path)
+            is_known_safe = raw_key in known_props and not is_phi_key and not is_bone_key
+            child_path = f"{path}.{raw_key}" if is_known_safe else f"{path}.<redacted_key>"
 
             if is_phi_key:
                 msg = f"{child_path}: khóa định danh bệnh nhân/DICOM (PHI) bị cấm (0 echo)"
@@ -1059,31 +1192,29 @@ def _walk_global_guards(
                 if phi_errors is not None:
                     phi_errors.append(msg)
 
-            if _is_forbidden_bone_key(raw_key, path):
+            if is_bone_key:
                 errors.append(
-                    f"{child_path}: khóa định lượng HU/GV/D1–D5 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn) (0 echo)"
+                    f"{child_path}: khóa định lượng mật độ xương bị cấm theo F06 (CBCT không hiệu chuẩn) (0 echo)"
                 )
 
             if _UNIT_KEY_RE.search(raw_key):
                 if isinstance(val, str):
                     if val not in ALLOWED_UNITS:
-                        shown_val = "<redacted>" if _has_forbidden_phi_value(val, child_path) else repr(val)
                         errors.append(
-                            f"{child_path}: đơn vị không được hỗ trợ {shown_val} "
-                            f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)})"
+                            f"{child_path}: đơn vị không được hỗ trợ "
+                            f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)}) (0 echo)"
                         )
                 elif isinstance(val, dict):
                     for u_key, u_val in val.items():
-                        safe_ukey = "<redacted_key>" if (isinstance(u_key, str) and _is_forbidden_phi_key(u_key)) else u_key
+                        safe_ukey = (
+                            u_key
+                            if (isinstance(u_key, str) and u_key in known_props and not _is_forbidden_phi_key(u_key) and not _is_forbidden_bone_key(u_key, child_path))
+                            else "<redacted_key>"
+                        )
                         if isinstance(u_val, str) and u_val not in ALLOWED_UNITS:
-                            shown_uval = (
-                                "<redacted>"
-                                if _has_forbidden_phi_value(u_val, f"{child_path}.{safe_ukey}")
-                                else repr(u_val)
-                            )
                             errors.append(
-                                f"{child_path}.{safe_ukey}: đơn vị không được hỗ trợ {shown_uval} "
-                                f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)})"
+                                f"{child_path}.{safe_ukey}: đơn vị không được hỗ trợ "
+                                f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)}) (0 echo)"
                             )
 
             _walk_global_guards(val, child_path, errors, phi_errors)
@@ -1128,38 +1259,37 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     # 1. Metadata lõi
     sv = data.get("schema_version")
     if not isinstance(sv, str) or not _SEMVER_RE.fullmatch(sv):
-        errors.append(f"$.schema_version: thiếu hoặc sai định dạng semver: {sv!r}")
+        errors.append("$.schema_version: thiếu hoặc sai định dạng semver (0 echo)")
 
     cid = data.get("case_id")
     if not isinstance(cid, str) or not _CASE_ID_RE.fullmatch(cid):
         errors.append(
-            f"$.case_id: phải là mã ca ẩn danh khớp ^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$, nhận {cid!r}"
+            "$.case_id: phải là mã ca ẩn danh khớp ^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$ (0 echo)"
         )
 
     cf = data.get("coordinate_frame")
     if cf != COORDINATE_FRAME:
-        errors.append(f"$.coordinate_frame: hệ tọa độ bắt buộc là {COORDINATE_FRAME!r}, nhận {cf!r}")
+        errors.append(f"$.coordinate_frame: hệ tọa độ bắt buộc là {COORDINATE_FRAME!r} (0 echo)")
 
     fdi = data.get("site_fdi")
     if fdi is not None and (not _is_strict_int(fdi) or fdi not in VALID_SITE_FDI):
-        errors.append(f"$.site_fdi: mã răng FDI không hợp lệ (nhận {fdi!r}; nếu chưa chọn phải là null, cấm 0)")
+        errors.append("$.site_fdi: mã răng FDI không hợp lệ (nếu chưa chọn phải là null, cấm 0) (0 echo)")
 
     units = data.get("units")
     if not isinstance(units, dict):
-        errors.append(f"$.units: phải là object khai báo đơn vị chuẩn (mm, mm3/cm3, deg, VND), nhận {units!r}")
+        errors.append("$.units: phải là object khai báo đơn vị chuẩn (mm, mm3/cm3, deg, VND) (0 echo)")
     else:
         if units.get("length") != "mm":
-            errors.append(f"$.units.length: đơn vị chiều dài bắt buộc là 'mm', nhận {units.get('length')!r}")
+            errors.append("$.units.length: đơn vị chiều dài bắt buộc là 'mm' (0 echo)")
         vol_unit = units.get("volume")
         if not isinstance(vol_unit, str) or vol_unit not in ALLOWED_VOLUME_UNITS:
             errors.append(
-                f"$.units.volume: đơn vị thể tích bắt buộc thuộc {sorted(ALLOWED_VOLUME_UNITS)}, "
-                f"nhận {vol_unit!r}"
+                f"$.units.volume: đơn vị thể tích bắt buộc thuộc {sorted(ALLOWED_VOLUME_UNITS)} (0 echo)"
             )
         if units.get("angle") != "deg":
-            errors.append(f"$.units.angle: đơn vị góc bắt buộc là 'deg', nhận {units.get('angle')!r}")
+            errors.append("$.units.angle: đơn vị góc bắt buộc là 'deg' (0 echo)")
         if units.get("currency") != "VND":
-            errors.append(f"$.units.currency: đơn vị tiền tệ bắt buộc là 'VND', nhận {units.get('currency')!r}")
+            errors.append("$.units.currency: đơn vị tiền tệ bắt buộc là 'VND' (0 echo)")
 
     # 1b. Volume: frame phải thuộc LPS (cấm RAS) và gray_values không được khẳng định calibrated HU / D1–D4
     volume = data.get("volume")
@@ -1169,7 +1299,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             norm_vf = _normalize_f06_text(vframe)
             if not norm_vf.strip() or _RAS_TOKEN_RE.search(norm_vf) or not _LPS_TOKEN_RE.search(norm_vf):
                 errors.append(
-                    f"$.volume.frame: hệ tọa độ ảnh CBCT phải thuộc LPS (cấm RAS), nhận {vframe!r}"
+                    "$.volume.frame: hệ tọa độ ảnh CBCT phải thuộc LPS (cấm RAS) (0 echo)"
                 )
         gv = volume.get("gray_values")
         if isinstance(gv, str):
@@ -1226,12 +1356,12 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             mid = m.get("id")
             if mid is not None:
                 if not _is_clean_identifier(mid):
-                    errors.append(f"{mpath}.id: mã phép đo phải là chuỗi định danh sạch, nhận {mid!r}")
+                    errors.append(f"{mpath}.id: mã phép đo phải là chuỗi định danh sạch (0 echo)")
                 else:
                     mid_nfc = unicodedata.normalize("NFC", mid)
                     mid_nfkc = unicodedata.normalize("NFKC", mid)
                     if mid_nfc in seen_meas_ids_nfc or mid_nfkc in seen_meas_ids_nfkc:
-                        errors.append(f"{mpath}.id: trùng id phép đo (NFC/NFD/NFKC) {mid!r}")
+                        errors.append(f"{mpath}.id: trùng id phép đo (NFC/NFD/NFKC) (0 echo)")
                     else:
                         seen_meas_ids_nfc.add(mid_nfc)
                         seen_meas_ids_nfkc.add(mid_nfkc)
@@ -1288,13 +1418,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if isinstance(m_unit, str):
                 if m_unit not in ALLOWED_MEASUREMENT_UNITS:
                     errors.append(
-                        f"{mpath}.unit: đơn vị phép đo không hợp lệ {m_unit!r} "
-                        f"(chỉ chấp nhận {sorted(ALLOWED_MEASUREMENT_UNITS)})"
+                        f"{mpath}.unit: đơn vị phép đo không hợp lệ "
+                        f"(chỉ chấp nhận {sorted(ALLOWED_MEASUREMENT_UNITS)}) (0 echo)"
                     )
                 elif has_mm and not has_deg and m_unit != "mm":
-                    errors.append(f"{mpath}.unit: phép đo dùng value_mm phải có unit='mm', nhận {m_unit!r}")
+                    errors.append(f"{mpath}.unit: phép đo dùng value_mm phải có unit='mm' (0 echo)")
                 elif has_deg and not has_mm and m_unit != "deg":
-                    errors.append(f"{mpath}.unit: phép đo dùng value_deg phải có unit='deg', nhận {m_unit!r}")
+                    errors.append(f"{mpath}.unit: phép đo dùng value_deg phải có unit='deg' (0 echo)")
 
             # Kiểm tra value_after_budget_mm = value_mm - error_budget_mm
             v_mm = m.get("value_mm")
@@ -1481,7 +1611,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         ev_by = bq.get("evaluated_by")
         if ev_by is not None and _is_ai_identity(ev_by if isinstance(ev_by, str) else None):
             errors.append(
-                f"$.bone_quality.evaluated_by: đánh giá chất lượng xương phải do bác sĩ thực hiện, không phải AI/agent ({ev_by!r})"
+                "$.bone_quality.evaluated_by: đánh giá chất lượng xương phải do bác sĩ thực hiện, không phải AI/agent (0 echo)"
             )
         if bq.get("review_status") == "approved" and (not isinstance(ev_by, str) or _is_ai_identity(ev_by)):
             errors.append(
@@ -1505,12 +1635,12 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             oid = item.get("id")
             if oid is not None:
                 if not _is_clean_identifier(oid):
-                    errors.append(f"{ipath}.id: mã phương án phải là chuỗi định danh sạch, nhận {oid!r}")
+                    errors.append(f"{ipath}.id: mã phương án phải là chuỗi định danh sạch (0 echo)")
                 else:
                     oid_nfc = unicodedata.normalize("NFC", oid)
                     oid_nfkc = unicodedata.normalize("NFKC", oid)
                     if oid_nfc in seen_ids_nfc or oid_nfkc in seen_ids_nfkc:
-                        errors.append(f"{ipath}.id: trùng id {oid!r} trong {list_key} (NFC/NFD/NFKC)")
+                        errors.append(f"{ipath}.id: trùng id trong {list_key} (NFC/NFD/NFKC) (0 echo)")
                     else:
                         seen_ids_nfc.add(oid_nfc)
                         seen_ids_nfkc.add(oid_nfkc)
@@ -1539,13 +1669,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 cs_id = cost_summary.get("id")
                 if isinstance(cs_id, str) and isinstance(oid, str) and cs_id != oid:
                     errors.append(
-                        f"{ipath}.cost_summary.id: mã báo giá ({cs_id!r}) không khớp mã phương án ({oid!r})"
+                        f"{ipath}.cost_summary.id: mã báo giá không khớp mã phương án (0 echo)"
                     )
                 if cost_summary.get("approved") is True and (
                     item.get("review_status") != "approved" or item.get("approved") is False
                 ):
                     errors.append(
-                        f"{ipath}.cost_summary.approved: cost_summary có approved=True nhưng phương án ở trạng thái {item.get('review_status')!r}"
+                        f"{ipath}.cost_summary.approved: cost_summary có approved=True nhưng phương án chưa ở trạng thái 'approved' (0 echo)"
                     )
 
     # 10. Decision & Config human approver guards + nhất quán đối chiếu phương án
@@ -1555,7 +1685,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         for fld in ("config_approved_by", "selected_by"):
             who = decision.get(fld)
             if who is not None and _is_ai_identity(who if isinstance(who, str) else None):
-                errors.append(f"$.decision.{fld}: phải là người có chuyên môn, không phải AI/agent ({who!r})")
+                errors.append(f"$.decision.{fld}: phải là người có chuyên môn, không phải AI/agent (0 echo)")
 
         dec_fronts = decision.get("fronts")
         dec_presented = decision.get("presented")
@@ -1569,7 +1699,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 for cid in front:
                     if isinstance(cid, str):
                         if cid in seen_front_ids:
-                            errors.append(f"$.decision.fronts[{f_idx}]: trùng phương án {cid!r}")
+                            errors.append(f"$.decision.fronts[{f_idx}]: trùng phương án (0 echo)")
                         seen_front_ids.add(cid)
                         flat_fronts.append(cid)
         if isinstance(dec_fronts, list) and isinstance(dec_presented, list):
@@ -1581,22 +1711,22 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                     rejected_option_ids.add(rid)
                     if rid in seen_front_ids or (isinstance(dec_presented, list) and rid in dec_presented):
                         errors.append(
-                            f"$.decision.rejected: phương án bị loại {rid!r} không được đồng thời nằm trong fronts/presented"
+                            "$.decision.rejected: phương án bị loại không được đồng thời nằm trong fronts/presented (0 echo)"
                         )
         sel_id = decision.get("selected_option_id")
         if sel_id is not None:
             if isinstance(sel_id, str):
                 if sel_id in rejected_option_ids:
                     errors.append(
-                        f"$.decision.selected_option_id: không được chọn phương án đã bị loại ({sel_id!r})"
+                        "$.decision.selected_option_id: không được chọn phương án đã bị loại (0 echo)"
                     )
                 if isinstance(dec_presented, list) and sel_id not in dec_presented:
                     errors.append(
-                        f"$.decision.selected_option_id: phương án {sel_id!r} không nằm trong decision.presented"
+                        "$.decision.selected_option_id: phương án được chọn không nằm trong decision.presented (0 echo)"
                     )
                 if isinstance(options_list, list) and sel_id not in option_ids:
                     errors.append(
-                        f"$.decision.selected_option_id: phương án {sel_id!r} không tồn tại trong danh sách options"
+                        "$.decision.selected_option_id: phương án được chọn không tồn tại trong danh sách options (0 echo)"
                     )
             if (decision.get("review_status") == "approved" or top_status == "approved") and (
                 not isinstance(decision.get("selected_by"), str) or _is_ai_identity(decision.get("selected_by"))
@@ -1618,14 +1748,14 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                     or opt_id not in dec_presented_list
                 ):
                     errors.append(
-                        f"$.options[{idx}].id: phương án đã duyệt {opt_id!r} không nằm trong decision.presented"
+                        f"$.options[{idx}].id: phương án đã duyệt không nằm trong decision.presented (0 echo)"
                     )
 
     cfg = data.get("config")
     if isinstance(cfg, dict):
         who = cfg.get("approved_by")
         if who is not None and _is_ai_identity(who if isinstance(who, str) else None):
-            errors.append(f"$.config.approved_by: cấu hình ngưỡng phải do người duyệt, không phải AI/agent ({who!r})")
+            errors.append("$.config.approved_by: cấu hình ngưỡng phải do người duyệt, không phải AI/agent (0 echo)")
 
     # 11. Cost: null != 0 + nhất quán trạng thái duyệt + khớp tổng cấu phần + đối chiếu option_id
     cost = data.get("cost")
@@ -1658,15 +1788,63 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         cost_opt_id = cost.get("option_id")
         if isinstance(cost_opt_id, str):
             if cost_opt_id in rejected_option_ids:
-                errors.append(f"$.cost.option_id: không được báo giá phương án đã bị loại ({cost_opt_id!r})")
+                errors.append("$.cost.option_id: không được báo giá phương án đã bị loại (0 echo)")
             if isinstance(options_list, list) and cost_opt_id not in option_ids:
-                errors.append(f"$.cost.option_id: phương án {cost_opt_id!r} không tồn tại trong danh sách options")
+                errors.append("$.cost.option_id: phương án báo giá không tồn tại trong danh sách options (0 echo)")
         comps = cost.get("components")
         if isinstance(comps, list) and comps and _is_strict_int(total):
             _check_components_sum(comps, total, "$.cost", errors)
         priced_opts = cost.get("options")
+        dec_presented_for_cost = decision.get("presented") if isinstance(decision, dict) else None
+        dec_status_for_cost = decision.get("review_status") if isinstance(decision, dict) else None
+        approval_for_cost = data.get("clinician_approval")
+        approval_status_for_cost = approval_for_cost.get("status") if isinstance(approval_for_cost, dict) else None
+        price_records_by_id: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        if isinstance(cost_opt_id, str):
+            price_records_by_id.setdefault(cost_opt_id, []).append(("$.cost", cost))
+
+        def _check_nested_price_approval(priced_rec: dict[str, Any], rec_id: Any, rec_path: str) -> None:
+            if isinstance(rec_id, str):
+                if rec_id in rejected_option_ids:
+                    errors.append(f"{rec_path}.id: không được báo giá phương án đã bị loại (0 echo)")
+                if not isinstance(options_list, list) or rec_id not in option_ids:
+                    errors.append(f"{rec_path}.id: phương án không tồn tại trong danh sách options (0 echo)")
+            if priced_rec.get("approved") is True:
+                if (
+                    not isinstance(dec_presented_for_cost, list)
+                    or not isinstance(rec_id, str)
+                    or rec_id not in dec_presented_for_cost
+                ):
+                    errors.append(
+                        f"{rec_path}.id: báo giá đã duyệt đòi hỏi decision hợp lệ và nằm trong decision.presented"
+                    )
+                matched_opt = options_by_id.get(rec_id) if isinstance(rec_id, str) else None
+                if matched_opt is None or matched_opt.get("review_status") != "approved" or matched_opt.get("approved") is False:
+                    errors.append(
+                        f"{rec_path}.approved: báo giá có approved=True nhưng phương án chưa ở trạng thái 'approved'"
+                    )
+                if cstatus_unmeasured or (isinstance(cstatus, str) and cstatus in {"rejected", "superseded"}):
+                    errors.append(
+                        f"{rec_path}.approved: không được đặt approved=True khi cost.review_status={cstatus!r}"
+                    )
+                if cost.get("approved") is False or (cstatus == "draft_ai" and cost.get("approved") is not True):
+                    errors.append(
+                        f"{rec_path}.approved: báo giá con có approved=True mâu thuẫn với cost.approved={cost.get('approved')!r} (cost.review_status={cstatus!r})"
+                    )
+                if isinstance(dec_status_for_cost, str) and dec_status_for_cost in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                    errors.append(
+                        f"{rec_path}.approved: không được đặt approved=True khi decision.review_status={dec_status_for_cost!r}"
+                    )
+                if isinstance(approval_status_for_cost, str) and approval_status_for_cost in {"rejected", "superseded"}:
+                    errors.append(
+                        f"{rec_path}.approved: không được đặt approved=True khi clinician_approval.status={approval_status_for_cost!r}"
+                    )
+                if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                    errors.append(
+                        f"{rec_path}.approved: ca đang ở trạng thái {top_status!r} nhưng báo giá có approved=True"
+                    )
+
         if isinstance(priced_opts, list):
-            dec_presented_for_cost = decision.get("presented") if isinstance(decision, dict) else None
             seen_priced_nfc: set[str] = set()
             seen_priced_nfkc: set[str] = set()
             for idx, po in enumerate(priced_opts):
@@ -1677,42 +1855,73 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 pid = po.get("id")
                 if pid is not None:
                     if not _is_clean_identifier(pid):
-                        errors.append(f"{bpath}.id: mã phương án báo giá phải là chuỗi định danh sạch, nhận {pid!r}")
+                        errors.append(f"{bpath}.id: mã phương án báo giá phải là chuỗi định danh sạch (0 echo)")
                     else:
                         pid_nfc = unicodedata.normalize("NFC", pid)
                         pid_nfkc = unicodedata.normalize("NFKC", pid)
                         if pid_nfc in seen_priced_nfc or pid_nfkc in seen_priced_nfkc:
-                            errors.append(f"{bpath}.id: trùng id {pid!r} trong cost.options (NFC/NFD/NFKC)")
+                            errors.append(f"{bpath}.id: trùng id trong cost.options (NFC/NFD/NFKC) (0 echo)")
                         else:
                             seen_priced_nfc.add(pid_nfc)
                             seen_priced_nfkc.add(pid_nfkc)
                 if isinstance(pid, str):
-                    if pid in rejected_option_ids:
-                        errors.append(f"{bpath}.id: không được báo giá phương án đã bị loại ({pid!r})")
-                    if not isinstance(options_list, list) or pid not in option_ids:
-                        errors.append(f"{bpath}.id: phương án {pid!r} không tồn tại trong danh sách options")
-                if po.get("approved") is True:
-                    if (
-                        not isinstance(dec_presented_for_cost, list)
-                        or not isinstance(pid, str)
-                        or pid not in dec_presented_for_cost
-                    ):
+                    price_records_by_id.setdefault(pid, []).append((bpath, po))
+                _check_nested_price_approval(po, pid, bpath)
+
+        # Kiểm tra đồng nhất trạng thái duyệt & tổng giá cho mọi options[*].cost_summary và đối chiếu cùng bản ghi chuẩn
+        for list_key in ("options", "implant_candidates"):
+            items_for_cost = data.get(list_key)
+            if not isinstance(items_for_cost, list):
+                continue
+            for idx, opt_item in enumerate(items_for_cost):
+                if not isinstance(opt_item, dict):
+                    continue
+                cs = opt_item.get("cost_summary")
+                if not isinstance(cs, dict):
+                    continue
+                cspath = f"$.{list_key}[{idx}].cost_summary"
+                cs_id = cs.get("id") if isinstance(cs.get("id"), str) else opt_item.get("id")
+                if isinstance(cs_id, str):
+                    price_records_by_id.setdefault(cs_id, []).append((cspath, cs))
+                _check_nested_price_approval(cs, cs_id, cspath)
+
+        for recs in price_records_by_id.values():
+            if len(recs) < 2:
+                continue
+            ref_path, ref_rec = recs[0]
+            for other_path, other_rec in recs[1:]:
+                for fld in ("approved", "catalog_version", "currency", "total_vnd", "has_uncertain_components", "components"):
+                    if fld in ref_rec and fld in other_rec and not _json_equal(ref_rec[fld], other_rec[fld]):
                         errors.append(
-                            f"{bpath}.id: báo giá đã duyệt ({pid!r}) đòi hỏi decision hợp lệ và nằm trong decision.presented"
+                            f"{other_path}.{fld}: báo giá cho cùng phương án mâu thuẫn với {ref_path}.{fld}"
                         )
-                    matched_opt = options_by_id.get(pid) if isinstance(pid, str) else None
-                    if matched_opt is None or matched_opt.get("review_status") != "approved" or matched_opt.get("approved") is False:
-                        errors.append(
-                            f"{bpath}.approved: báo giá có approved=True nhưng phương án {pid!r} chưa ở trạng thái 'approved'"
-                        )
-                    if cstatus_unmeasured or (isinstance(cstatus, str) and cstatus in {"rejected", "superseded"}):
-                        errors.append(
-                            f"{bpath}.approved: không được đặt approved=True trong cost.options khi cost.review_status={cstatus!r}"
-                        )
-                    if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
-                        errors.append(
-                            f"{bpath}.approved: ca đang ở trạng thái {top_status!r} nhưng cost.options[{idx}] có approved=True"
-                        )
+    else:
+        # Không có khối cost hợp lệ: mọi options[*].cost_summary có approved=True vẫn phải tuân cùng quy tắc duyệt
+        dec_presented_no_cost = decision.get("presented") if isinstance(decision, dict) else None
+        dec_status_no_cost = decision.get("review_status") if isinstance(decision, dict) else None
+        for list_key in ("options", "implant_candidates"):
+            items_no_cost = data.get(list_key)
+            if not isinstance(items_no_cost, list):
+                continue
+            for idx, opt_item in enumerate(items_no_cost):
+                if not isinstance(opt_item, dict):
+                    continue
+                cs = opt_item.get("cost_summary")
+                if not isinstance(cs, dict) or cs.get("approved") is not True:
+                    continue
+                cspath = f"$.{list_key}[{idx}].cost_summary"
+                cs_id = cs.get("id") if isinstance(cs.get("id"), str) else opt_item.get("id")
+                if (
+                    not isinstance(dec_presented_no_cost, list)
+                    or not isinstance(cs_id, str)
+                    or cs_id not in dec_presented_no_cost
+                    or cs_id in rejected_option_ids
+                ):
+                    errors.append(f"{cspath}.id: báo giá đã duyệt đòi hỏi decision.presented hợp lệ")
+                if isinstance(dec_status_no_cost, str) and dec_status_no_cost in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                    errors.append(f"{cspath}.approved: không được đặt approved=True khi decision.review_status={dec_status_no_cost!r}")
+                if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+                    errors.append(f"{cspath}.approved: ca đang ở trạng thái {top_status!r} nhưng cost_summary có approved=True")
 
     # 12. Clinician approval & top-level approval consistency (AGENTS.md luật 7 + ivn.review)
     approval = data.get("clinician_approval")
@@ -1725,7 +1934,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         ap_by = approval.get("approved_by")
         if ap_by is not None and _is_ai_identity(ap_by if isinstance(ap_by, str) else None):
             errors.append(
-                f"$.clinician_approval.approved_by: AI/agent không được duyệt ca ({ap_by!r})"
+                "$.clinician_approval.approved_by: AI/agent không được duyệt ca (0 echo)"
             )
         if approval.get("status") == "approved":
             if not isinstance(ap_by, str) or _is_ai_identity(ap_by):
@@ -1777,7 +1986,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                     )
                 if isinstance(opt.get("id"), str) and opt["id"] in rejected_option_ids:
                     errors.append(
-                        f"$.options[{idx}].id: phương án {opt['id']!r} đã bị loại trong decision.rejected không thể duyệt"
+                        f"$.options[{idx}].id: phương án đã bị loại trong decision.rejected không thể duyệt (0 echo)"
                     )
         if isinstance(measurements, list):
             for idx, m in enumerate(measurements):
@@ -1828,12 +2037,12 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 continue
             aid = art.get("id")
             if not _is_clean_identifier(aid):
-                errors.append(f"$.artifacts[{idx}].id: mã artifact phải là chuỗi định danh sạch, nhận {aid!r}")
+                errors.append(f"$.artifacts[{idx}].id: mã artifact phải là chuỗi định danh sạch (0 echo)")
                 continue
             aid_nfc = unicodedata.normalize("NFC", aid)
             aid_nfkc = unicodedata.normalize("NFKC", aid)
             if aid in by_id or aid_nfc in seen_art_nfc or aid_nfkc in seen_art_nfkc:
-                errors.append(f"$.artifacts[{idx}].id: trùng artifact id (NFC/NFD/NFKC) {aid!r}")
+                errors.append(f"$.artifacts[{idx}].id: trùng artifact id (NFC/NFD/NFKC) (0 echo)")
             by_id[aid] = art
             seen_art_nfc.add(aid_nfc)
             seen_art_nfkc.add(aid_nfkc)
@@ -1853,13 +2062,12 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 if not isinstance(dep, str):
                     errors.append(f"{apath}.depends_on: mã phụ thuộc phải là chuỗi, nhận {type(dep).__name__}")
                 elif dep == aid_self:
-                    errors.append(f"{apath}.depends_on: artifact {aid_self!r} không được tự phụ thuộc chính nó")
+                    errors.append(f"{apath}.depends_on: artifact không được tự phụ thuộc chính nó (0 echo)")
                 elif dep not in by_id:
-                    errors.append(f"{apath}.depends_on: phụ thuộc {dep!r} không tồn tại trong artifacts")
+                    errors.append(f"{apath}.depends_on: phụ thuộc không tồn tại trong artifacts (0 echo)")
                 elif art.get("state") == "approved" and by_id[dep].get("state") != "approved":
                     errors.append(
-                        f"{apath}.state: artifact 'approved' nhưng upstream {dep!r} "
-                        f"đang ở trạng thái {by_id[dep].get('state')!r}"
+                        f"{apath}.state: artifact 'approved' nhưng upstream chưa ở trạng thái 'approved' (0 echo)"
                     )
         # Kiểm tra chu trình DAG trong artifacts (3-color DFS)
         visit_color: dict[str, int] = {}
@@ -1886,7 +2094,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                         continue
                     dep_color = visit_color.get(dep, 0)
                     if dep_color == 1:
-                        errors.append(f"$.artifacts: phát hiện chu trình phụ thuộc liên quan đến {node!r} -> {dep!r}")
+                        errors.append("$.artifacts: phát hiện chu trình phụ thuộc trong DAG artifacts (0 echo)")
                         cycle_reported = True
                         break
                     if dep_color == 0:
@@ -1928,14 +2136,32 @@ def _check_priced_option_math(priced: dict[str, Any], base_path: str, errors: li
         _check_components_sum(comps, total, base_path, errors)
 
 
+_SAFE_JSONSCHEMA_SEG_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+
+
 def _format_jsonschema_error(err: Any) -> str:
     parts = ["$"]
     for p in err.absolute_path:
         if isinstance(p, int):
             parts.append(f"[{p}]")
-        else:
+        elif (
+            isinstance(p, str)
+            and _SAFE_JSONSCHEMA_SEG_RE.fullmatch(p) is not None
+            and not _is_forbidden_phi_key(p)
+            and not _is_forbidden_bone_key(p, "".join(parts))
+        ):
             parts.append(f".{p}")
-    return f"{''.join(parts)}: {err.message}"
+        else:
+            parts.append(".<redacted_key>")
+    path_str = "".join(parts)
+    validator_name = getattr(err, "validator", None)
+    raw_msg = str(getattr(err, "message", ""))
+    if (
+        validator_name in ("additionalProperties", "pattern", "enum", "const", "format")
+        or _has_forbidden_phi_value(raw_msg, path_str)
+    ):
+        return f"{path_str}: vi phạm quy tắc schema ({validator_name or 'validation'}) (0 echo)"
+    return f"{path_str}: {raw_msg}"
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -1997,9 +2223,19 @@ def dumps_case(data: dict[str, Any], *, indent: int | None = 2) -> str:
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    known_props = _known_schema_property_keys()
     for key, value in pairs:
         if key in out:
-            shown = "<redacted_key>" if (isinstance(key, str) and _is_forbidden_phi_key(key)) else repr(key)
+            shown = (
+                repr(key)
+                if (
+                    isinstance(key, str)
+                    and key in known_props
+                    and not _is_forbidden_phi_key(key)
+                    and not _is_forbidden_bone_key(key, "$")
+                )
+                else "<redacted_key>"
+            )
             raise SchemaValidationError([f"$: phát hiện khóa JSON trùng lặp bị cấm ({shown})"])
         out[key] = value
     return out
