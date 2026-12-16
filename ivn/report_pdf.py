@@ -13,6 +13,22 @@
      không bao giờ thay bằng ``0`` hay ``0.0``.
   4. Mọi văn bản tường thuật (``narrative_text``) bắt buộc đi qua ``ivn.report_guard.guard``
      và kiểm tra chống tuyên bố HU/D1–D4 trước khi vào PDF.
+  5. Quét giá trị PHI (email, SĐT, dãy 9–12 chữ số kiểu CCCD/CMND) trong văn bản tự do
+     (``approved_by``, ``clinician_approval.note``, ``notes``, ...) — raise ``ReportPDFError``
+     TRƯỚC khi ghi PDF; thông báo lỗi không lặp lại giá trị bị chặn. Đây là quét theo mẫu
+     (best-effort), không thay thế việc bác sĩ rà soát và không phải khử định danh đầy đủ.
+
+Biên tin cậy (trung thực):
+- ``generate_report_pdf`` / ``generate_report_pdf_from_file`` là đường tài liệu/dev: tin vào
+  ``case_data`` đã qua ``validate_case`` + quét PHI ở trên; KHÔNG tự chứng minh ca đã được
+  bác sĩ duyệt (``require_approved`` chỉ kiểm cờ trong dữ liệu đầu vào).
+- Bản sản xuất trong Slicer đi qua ``ReviewGraph`` (cổng duyệt ``ivn.review``/``ivn.decision``)
+  rồi dựng mục và gọi ``render_sections_pdf``; hàm này chỉ vẽ các mục đã dựng.
+- Chuỗi hash EKB (``ivn.knowledge``) là tamper-evidence bằng SHA-256 nối chuỗi: phát hiện
+  sửa/xóa bản ghi sau khi ghi, KHÔNG phải HMAC hay chữ ký khóa, không xác thực người ghi và
+  không chống kẻ có quyền ghi tệp dựng lại toàn bộ chuỗi.
+- Thương hiệu hiển thị cho người dùng cuối là ``DIBIX Studio (DITHABI)``; định danh kỹ thuật
+  (``ivn/``, ``IMPLANTVN_*``) giữ nguyên.
 """
 from __future__ import annotations
 
@@ -43,6 +59,17 @@ from ivn.schema_validate import (
 UNMEASURED_TEXT = _UNMEASURED
 REPORT_DISCLAIMER = "TÀI LIỆU HỖ TRỢ QUYẾT ĐỊNH NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 AUGMENTATION_WATERMARK = "Thể tích hình học dự kiến; không phải dự đoán sinh học"
+# Thương hiệu hiển thị cho người dùng cuối (khớp ImplantVNLib.branding.DEFAULT_BRAND);
+# định danh kỹ thuật (``ivn/``, ``IMPLANTVN_*``) giữ nguyên.
+BRAND_STUDIO_NAME = "DIBIX Studio"
+BRAND_PUBLISHER_LABEL = "(DITHABI)"
+REPORT_BANNER_TITLE = "HỒ SƠ CA DIBIX STUDIO — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH"
+
+
+def _pdf_info_title(case_id: str) -> str:
+    return f"Hồ sơ ca {BRAND_STUDIO_NAME} {BRAND_PUBLISHER_LABEL} — {case_id}"
+
+
 SAFE_NARRATIVE_FALLBACK = (
     "Nội dung giải thích tự động đã được thay thế bằng văn bản mẫu an toàn "
     "do phát hiện số liệu hoặc thuật ngữ không khớp với hồ sơ ca đã xác thực."
@@ -585,6 +612,68 @@ def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[st
     return safe_text, False, []
 
 
+_PHI_EMAIL_RE = re.compile(r"\S+@\S+\.\S+")
+_PHI_PHONE_RES = (
+    re.compile(r"(?<![\d+])(?:\+84|0)[3-9]\d{8}(?!\d)"),
+    re.compile(r"(?<!\d)0\d{2,3}[-.\s]\d{3}[-.\s]\d{3,4}(?!\d)"),
+)
+# Chuỗi 9–12 chữ số liên tiếp (CCCD/CMND); lookaround hex loại SHA-256/UUID và
+# chuỗi số dài hơn 12 (timestamp nén) khỏi kết quả khớp.
+_PHI_ID_NUMBER_RE = re.compile(r"(?<![0-9a-fA-F])\d{9,12}(?![0-9a-fA-F])")
+
+
+def _phi_value_kind(text: str, *, allow_id_number: bool = True) -> str | None:
+    """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
+    cleaned = unicodedata.normalize("NFKC", text)
+    if _PHI_EMAIL_RE.search(cleaned):
+        return "email"
+    if any(rx.search(cleaned) for rx in _PHI_PHONE_RES):
+        return "số điện thoại"
+    if allow_id_number and _PHI_ID_NUMBER_RE.search(cleaned):
+        return "số định danh 9–12 chữ số (CCCD/CMND)"
+    return None
+
+
+def _iter_free_text(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_free_text(item)
+
+
+def _reject_phi_values(case_data: dict[str, Any]) -> None:
+    """Fail closed nếu văn bản tự do in ra PDF chứa email/SĐT/CCCD (P2-1).
+
+    Chỉ quét các trường chuỗi được in ra PDF; thông báo lỗi chỉ nêu đường dẫn
+    trường + loại PHI, KHÔNG lặp lại giá trị bị chặn.
+    """
+    approval = case_data.get("clinician_approval")
+    decision = case_data.get("decision")
+    bone = case_data.get("bone_quality")
+    fields: list[tuple[str, Any, bool]] = [
+        # case_id: mã kỹ thuật IVN-..., chỉ chặn email/SĐT (dãy số dài trong mã ca là hợp lệ).
+        ("$.case_id", case_data.get("case_id"), False),
+        ("$.notes", case_data.get("notes"), True),
+    ]
+    if isinstance(approval, dict):
+        fields.append(("$.clinician_approval.approved_by", approval.get("approved_by"), True))
+        fields.append(("$.clinician_approval.note", approval.get("note"), True))
+    if isinstance(decision, dict):
+        fields.append(("$.decision.config_approved_by", decision.get("config_approved_by"), True))
+    if isinstance(bone, dict):
+        for key in ("cortical", "trabecular", "defect", "note"):
+            fields.append((f"$.bone_quality.{key}", bone.get(key), True))
+    for path, raw, allow_id in fields:
+        for text in _iter_free_text(raw):
+            kind = _phi_value_kind(text, allow_id_number=allow_id)
+            if kind is not None:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                    "giá trị đã bị chặn và không được in ra PDF."
+                )
+
+
 def build_report_sections(
     case_data: dict[str, Any],
     *,
@@ -605,6 +694,8 @@ def build_report_sections(
         validate_case(case_data)
     except SchemaValidationError as exc:
         raise ReportPDFError(f"Hồ sơ ca không hợp lệ: {exc}") from exc
+
+    _reject_phi_values(case_data)
 
     if require_approved and case_data.get("review_status") != "approved":
         raise ReportPDFError(
@@ -896,7 +987,7 @@ class _PDFPageBuilder:
             ax.text(
                 _MARGIN_LEFT + 0.012,
                 0.953,
-                "HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH",
+                REPORT_BANNER_TITLE,
                 fontproperties=self.font_bold,
                 fontsize=10.5,
                 color="#FFFFFF",
@@ -916,7 +1007,7 @@ class _PDFPageBuilder:
             ax.text(
                 _MARGIN_LEFT,
                 0.955,
-                f"ImplantVN | Hồ sơ ca: {self.case_id} | Không dùng điều trị thật",
+                f"{BRAND_STUDIO_NAME} | Hồ sơ ca: {self.case_id} | Không dùng điều trị thật",
                 fontproperties=self.font_regular,
                 fontsize=7.8,
                 color="#475569",
@@ -1130,7 +1221,7 @@ class _PDFPageBuilder:
             ax.text(
                 _MARGIN_LEFT,
                 0.036,
-                f"ImplantVN | {self.case_id} | Không dùng điều trị thật",
+                f"{BRAND_STUDIO_NAME} | {self.case_id} | Không dùng điều trị thật",
                 fontproperties=self.font_regular,
                 fontsize=7.5,
                 color="#475569",
@@ -1390,7 +1481,7 @@ def _render_sections_pdf_pure_python(
             _emit_line(r_text, r_bold, r_size)
 
     for text, is_bold, size in (
-        ("HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH", True, 10.5),
+        (REPORT_BANNER_TITLE, True, 10.5),
         (REPORT_DISCLAIMER, False, 8.0),
         (f"Mã hồ sơ: {case_id}", True, 8.5),
     ):
@@ -1436,7 +1527,7 @@ def _render_sections_pdf_pure_python(
     total_pages = len(pages)
     for idx, page in enumerate(pages, start=1):
         footer = _fit_lines(
-            f"ImplantVN | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}",
+            f"{BRAND_STUDIO_NAME} | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}",
             7.5,
         )[0]
         page.append((footer, False, 7.5, 24.0))
@@ -1492,12 +1583,12 @@ def _render_sections_pdf_pure_python(
 
     catalog_id = _add_obj(b"")  # 1
     pages_id = _add_obj(b"")  # 2
-    title_hex = unicodedata.normalize("NFC", f"Hồ sơ ca ImplantVN — {case_id}").encode("utf-16-be").hex().upper()
+    title_hex = unicodedata.normalize("NFC", _pdf_info_title(case_id)).encode("utf-16-be").hex().upper()
     subject_hex = REPORT_DISCLAIMER.encode("utf-16-be").hex().upper()
     info_id = _add_obj(
         (
             f"<< /Title <FEFF{title_hex}> "
-            f"/Creator (ImplantVN ivn.report_pdf pure-python) "
+            f"/Creator ({BRAND_STUDIO_NAME} {BRAND_PUBLISHER_LABEL} ivn.report_pdf pure-python) "
             f"/Subject <FEFF{subject_hex}> >>"
         ).encode("ascii")
     )
@@ -1957,8 +2048,8 @@ def render_sections_pdf(
                 for fig in builder.figures:
                     pdf.savefig(fig)
                 info = pdf.infodict()
-                info["Title"] = f"Hồ sơ ca ImplantVN — {case_id}"
-                info["Creator"] = "ImplantVN (ivn.report_pdf)"
+                info["Title"] = _pdf_info_title(case_id)
+                info["Creator"] = f"{BRAND_STUDIO_NAME} {BRAND_PUBLISHER_LABEL} (ivn.report_pdf)"
                 info["Subject"] = REPORT_DISCLAIMER
         atomic_replace_with_retry(tmp_path, target)
     except Exception as exc:
