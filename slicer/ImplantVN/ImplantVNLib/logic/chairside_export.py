@@ -59,6 +59,14 @@ def require_plan_matches_approved(session: Any, plan: Any) -> None:
             "Trục, vị trí hoặc kích thước implant đưa vào CAD khác phương án đã chốt ở Bước 8: "
             "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
         )
+    plan_kind = getattr(plan, "implant_kind", None)
+    for ref in (decided, current):
+        ref_kind = getattr(ref, "implant_kind", None)
+        if ref_kind is not None and plan_kind is not None and ref_kind != plan_kind:
+            raise WorkflowGateError(
+                "Loại implant đưa vào CAD khác phương án đã chốt ở Bước 8: "
+                "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
+            )
 
 
 def require_export(session: Any, actor: str, *, plan: Any = None) -> None:

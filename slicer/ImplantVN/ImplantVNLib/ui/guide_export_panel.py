@@ -91,6 +91,7 @@ class GuideExportPanel:
         self._preview_future: Any = None
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._preview_inputs: Any = None
+        self._preview_plan: Any = None
         self._package_job = None
         self._observers = []
         self._watched = ()
@@ -979,6 +980,7 @@ class GuideExportPanel:
     def _clear_preview(self) -> None:
         self._preview_timer.stop()
         self._preview_inputs = None
+        self._preview_plan = None
         future, self._preview_future = self._preview_future, None
         folder, self._preview_dir = getattr(self, "_preview_dir", None), None
         if future is not None:
@@ -1017,6 +1019,7 @@ class GuideExportPanel:
             args = (self._snapshot(), plan, mesh, output_dir, self._opt("undercut", 0.5),
                     self._opt("eps", 0.05))
             self._preview_inputs = key
+            self._preview_plan = plan
             self._preview_future = self._executor.submit(self._run_preview, *args)
             self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
             self._preview_timer.start()
@@ -1043,7 +1046,17 @@ class GuideExportPanel:
                 return
             if is_clinic_case(self.session):
                 try:
-                    require_export(self.session, self._export_actor())
+                    live_pose = self.session.current_real_pose()
+                    live_plan = (
+                        live_pose.to_plan()
+                        if live_pose is not None and callable(getattr(live_pose, "to_plan", None))
+                        else None
+                    )
+                    require_export(self.session, self._export_actor(), plan=live_plan)
+                    require_plan_matches_approved(self.session, live_plan)
+                    submitted_plan = getattr(self, "_preview_plan", None)
+                    if submitted_plan is not None:
+                        require_plan_matches_approved(self.session, submitted_plan)
                 except WorkflowGateError:
                     self._clear_preview()
                     self.status.setText("")

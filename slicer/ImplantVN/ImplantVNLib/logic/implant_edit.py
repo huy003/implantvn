@@ -180,12 +180,16 @@ class EditPose:
         )
 
     def same_as(self, other: "EditPose", *, pos_tol_mm: float = _POS_TOL_MM) -> bool:
+        sk = getattr(self, "implant_kind", None)
+        ok = getattr(other, "implant_kind", None)
         return (
             float(np.linalg.norm(np.subtract(self.platform_lps, other.platform_lps))) <= pos_tol_mm
             and float(np.linalg.norm(np.subtract(self.axis_lps, other.axis_lps))) <= 1e-7
             and abs(self.diameter_mm - other.diameter_mm) <= 1e-9
             and abs(self.length_mm - other.length_mm) <= 1e-9
             and self.catalog_ref == other.catalog_ref
+            and self.graft_type == other.graft_type
+            and (sk is None or ok is None or sk == ok)
         )
 
     def replaced(self, **changes: Any) -> "EditPose":
