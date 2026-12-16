@@ -18,7 +18,7 @@ ALLOWED = {
     "draft_ai": {"under_review", "edited_by_clinician", "rejected"},
     "edited_by_clinician": {"under_review"},
     "under_review": {"approved", "rejected", "edited_by_clinician"},
-    "approved": {"superseded"},
+    "approved": set(),
     "rejected": set(),
     "superseded": set(),
 }
@@ -37,8 +37,15 @@ _AI_ACTOR_TOKENS = frozenset({
     "claude", "gemini", "copilot", "codex", "astra", "agent", "subagent", "system",
     "auto", "autogen", "autogpt", "assistant", "neon", "carbon", "hydrogen",
     "antigravity", "deepseek", "llama", "mistral", "sonnet", "opus", "haiku",
+    "o1", "o3", "qwen", "grok",
     "none", "null", "nan", "automated",
 })
+_REVIEW_CONFUSABLE_MAP = {
+    **_CONFUSABLE_MAP,
+    ord("\u03c3"): ord("s"),
+    ord("\u03c2"): ord("s"),
+    ord("\u03a3"): ord("S"),
+}
 # Tên model/tác nhân + hậu tố phiên bản bắt đầu bằng chữ số: codex7, gpt4o, claude3, agent01.
 _AI_MODEL_VERSIONED = re.compile(
     r"(?:%s)\d\w*" % "|".join(sorted(_AI_ACTOR_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
@@ -75,9 +82,18 @@ def _iter_actor_tokens(text: str):
             yield word[start:]
 
 
+def _has_non_latin_script_letter(text: str) -> bool:
+    """Từ chối chữ cái thuộc bảng chữ cái ngoài Latin (vd Greek 'σ', Cyrillic 'а') để chặn homoglyph."""
+    for ch in text:
+        if unicodedata.category(ch).startswith("L"):
+            if "LATIN" not in unicodedata.name(ch, ""):
+                return True
+    return False
+
+
 def _strip_invisible(text: str) -> str:
     no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    mapped = no_cf.translate(_CONFUSABLE_MAP)
+    mapped = no_cf.translate(_REVIEW_CONFUSABLE_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped)
     # Giữ nguyên chữ tiếng Việt đã tổ hợp NFC (vd 'Ái'), chỉ loại dấu tổ hợp dư thừa (Mn/Mc/Me).
     return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
@@ -100,10 +116,10 @@ def _is_ai_token(token: str) -> bool:
 
 
 def is_ai_actor(by: object) -> bool:
-    """True nếu ``by`` rỗng/không phải chuỗi, chứa ký tự điều khiển, ``system`` hoặc danh tính AI/agent (fail closed)."""
+    """True nếu ``by`` rỗng/không phải chuỗi, chứa ký tự điều khiển/ngoài Latin, ``system`` hoặc danh tính AI/agent (fail closed)."""
     if not isinstance(by, str):
         return True
-    if _has_control_chars(by):
+    if _has_control_chars(by) or _has_non_latin_script_letter(by):
         return True
     tokens = actor_tokens(by)
     if not tokens:
@@ -159,6 +175,8 @@ class ReviewGraph:
     def add(self, art: Artifact) -> Artifact:
         if not isinstance(art, Artifact):
             raise ReviewError(f"add() yêu cầu Artifact hợp lệ, nhận {type(art).__name__}")
+        # Xác thực lại mọi bất biến Artifact để chặn đột biến sau khởi tạo (vd art.version = -5).
+        art.__post_init__()
         if art.id in self.a:
             raise ReviewError(f"Artifact {art.id!r} đã tồn tại; dùng new_version() để tạo phiên bản mới")
         if art.state != "draft_ai":
@@ -182,6 +200,10 @@ class ReviewGraph:
         if not isinstance(note, str):
             raise ReviewError(f"{aid}: note phải là chuỗi, nhận {type(note).__name__}")
         art = self.a[aid]
+        if new == "superseded":
+            raise ReviewError(
+                f"{aid}: không cho phép chuyển trực tiếp sang 'superseded'; hãy dùng new_version() để tăng phiên bản và vô hiệu hóa downstream"
+            )
         if not isinstance(new, str) or new not in ALLOWED[art.state]:
             raise ReviewError(f"{aid}: {art.state} -> {new} không hợp lệ")
         if new == "approved":
@@ -200,19 +222,6 @@ class ReviewGraph:
         old_state = art.state
         self._record_event("transition", aid, art.version, old_state, new, note, by, log_note=log_note)
         art.state = new
-        if new == "superseded":
-            for d in sorted(self.downstream(aid)):
-                if self.a[d].state != "superseded":
-                    self._record_event(
-                        "cascade_superseded",
-                        d,
-                        self.a[d].version,
-                        self.a[d].state,
-                        "superseded",
-                        f"upstream {aid} v{art.version}",
-                        "system",
-                    )
-                    self.a[d].state = "superseded"
 
     def new_version(self, aid: str, *, by: str, state: str = "edited_by_clinician") -> list[str]:
         """Artifact đổi nội dung -> version+1, mọi downstream thành superseded. Trả danh sách bị ảnh hưởng."""
@@ -270,18 +279,25 @@ class ReviewGraph:
         return out
 
     def has_valid_human_approval(self, aid: str) -> bool:
-        """True chỉ khi artifact đang 'approved' và có bằng chứng chuyển trạng thái duyệt bởi bác sĩ trong log."""
+        """True chỉ khi artifact đang 'approved' và có bằng chứng chuyển trạng thái duyệt khớp phiên bản trong log & _events."""
         if aid not in self.a:
             return False
         art = self.a[aid]
         if art.state != "approved":
             return False
-        if not self.log:
+        if isinstance(art.version, bool) or not isinstance(art.version, int) or art.version < 1:
+            return False
+        if (
+            not isinstance(self.log, list)
+            or not isinstance(self._events, list)
+            or not self.log
+            or len(self._events) != len(self.log)
+        ):
             return False
 
         latest_log: dict | None = None
         for ev in reversed(self.log):
-            if ev.get("artifact") == aid:
+            if isinstance(ev, dict) and ev.get("artifact") == aid:
                 latest_log = ev
                 break
         if latest_log is None:
@@ -293,21 +309,35 @@ class ReviewGraph:
         ):
             return False
 
-        if self._events and len(self._events) == len(self.log):
-            latest_ev: dict | None = None
-            for ev in reversed(self._events):
-                if ev.get("artifact") == aid:
-                    latest_ev = ev
-                    break
-            if (
-                latest_ev is None
-                or latest_ev.get("op") != "transition"
-                or latest_ev.get("version") != art.version
-                or latest_ev.get("from") != "under_review"
-                or latest_ev.get("to") != "approved"
-                or is_ai_actor(latest_ev.get("by"))
-            ):
-                return False
+        init_ver: int | None = None
+        new_ver_count = 0
+        latest_ev: dict | None = None
+        for ev in self._events:
+            if not isinstance(ev, dict) or ev.get("artifact") != aid:
+                continue
+            latest_ev = ev
+            if ev.get("op") == "create":
+                cv = ev.get("version")
+                if isinstance(cv, bool) or not isinstance(cv, int) or cv < 1:
+                    return False
+                init_ver = cv
+            elif ev.get("op") == "new_version":
+                new_ver_count += 1
+
+        if init_ver is None or art.version != init_ver + new_ver_count:
+            return False
+        if (
+            latest_ev is None
+            or latest_ev.get("op") != "transition"
+            or latest_ev.get("version") != art.version
+            or latest_ev.get("from") != "under_review"
+            or latest_ev.get("to") != "approved"
+            or is_ai_actor(latest_ev.get("by"))
+            or latest_ev.get("from") != latest_log.get("from")
+            or latest_ev.get("to") != latest_log.get("to")
+            or latest_ev.get("by") != latest_log.get("by")
+        ):
+            return False
 
         return True
 

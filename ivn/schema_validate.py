@@ -29,8 +29,11 @@ from typing import Any
 
 from ivn.phi_f06_guard import (
     DICOM_FORBIDDEN_IDENTIFIER_TAGS,
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
     _CONFUSABLE_MAP,
+    _DIGIT_SEP_STRIP_RE,
     _FORBIDDEN_UNICODE_CATS,
+    _LONG_DIGIT_RUN_RE,
     _fold_diacritics_ascii,
 )
 from ivn.review import ALLOWED as REVIEW_ALLOWED
@@ -126,6 +129,108 @@ _FORBIDDEN_PHI_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "patientage",
     "tuoibenhnhan",
     "gioitinh",
+    "requestedprocedureid",
+    "scheduledprocedurestepid",
+    "performedprocedurestepid",
+})
+
+# Dấu hiệu khóa PHI ghép (vd patient_name_vi, ho_ten_bn, my_patient_id, dob_str, mrn_code, AccessionNumber1).
+_PHI_COMPOUND_SUBSTRINGS: tuple[str, ...] = (
+    "patientname",
+    "patientid",
+    "patientbirth",
+    "patientdob",
+    "patientsex",
+    "patientage",
+    "patientaddress",
+    "patientphone",
+    "patienttelephone",
+    "patientemail",
+    "otherpatient",
+    "accessionnumber",
+    "requestedprocedureid",
+    "medicalrecord",
+    "hoten",
+    "hovaten",
+    "tenbenhnhan",
+    "benhnhan",
+    "ngaysinh",
+    "namsinh",
+    "sodienthoai",
+    "dienthoai",
+    "diachi",
+    "socccd",
+    "socmnd",
+    "mabhyt",
+    "sobhyt",
+    "hosobenhan",
+    "mabenhnhan",
+    "tuoibenhnhan",
+    "gioitinh",
+    "birthdate",
+    "dateofbirth",
+    "fullname",
+    "phonenumber",
+    "nationalid",
+    "insuranceid",
+    "institutionname",
+    "referringphysician",
+    "performingphysician",
+    "operatorsname",
+    "studyid",
+)
+_PHI_STANDALONE_TOKENS: frozenset[str] = frozenset({
+    "dob",
+    "mrn",
+    "cccd",
+    "cmnd",
+    "sdt",
+    "ssn",
+    "bhyt",
+    "bn",
+    "passport",
+    "email",
+    "phone",
+    "telephone",
+    "address",
+})
+_PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
+    ("ho", "ten"),
+    ("patient", "name"),
+    ("patient", "id"),
+    ("full", "name"),
+    ("birth", "date"),
+    ("ngay", "sinh"),
+    ("dia", "chi"),
+    ("benh", "nhan"),
+    ("dien", "thoai"),
+})
+_PHI_VALUE_MARKER_RE = re.compile(
+    r"(?:^|[\W_])(?:"
+    r"patient[\s_.-]*(?:name|id|birth[\s_.-]*date|dob|sex|age|phone|telephone|address|email|mrn)"
+    r"|other[\s_.-]*patient[\s_.-]*(?:names?|ids?)"
+    r"|accession[\s_.-]*number|requested[\s_.-]*procedure[\s_.-]*id"
+    r"|medical[\s_.-]*record[\s_.-]*(?:number|locator)"
+    r"|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth|full[\s_.-]*name"
+    r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ten[\s_.-]*benh[\s_.-]*nhan|benh[\s_.-]*nhan[\s_.-]*[:=]"
+    r"|ngay[\s_.-]*sinh|so[\s_.-]*dien[\s_.-]*thoai|dia[\s_.-]*chi[\s_.-]*[:=]"
+    r"|(?:dob|mrn|sdt|cccd|cmnd|ssn|bhyt)(?=\s*['\"]?\s*[:=]|\s+[0-9A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+_EMAIL_VALUE_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_HEX_HASH_VALUE_RE = re.compile(
+    r"(?:\b(?:last_hash|sha256|hash)\s*[:=]\s*[0-9a-fA-F]{32,64}\b|(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F]))",
+    re.IGNORECASE,
+)
+_PHI_VALUE_EXEMPT_PATHS: frozenset[str] = frozenset({
+    "$.source.cbct",
+    "$.source.manifest_sha256",
+    "$.created_at",
+    "$.updated_at",
+    "$.clinician_approval.approved_at",
+    "$.bone_quality.evaluated_at",
+    "$.volume.sorted_by",
 })
 
 # Khóa định lượng mật độ xương / HU / D1-D4 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn).
@@ -180,9 +285,23 @@ _NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
 _FORBIDDEN_BONE_VALUE_RE = re.compile(
-    rf"(?:{_NOT_LETTER_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}"
+    rf"(?:{_NOT_LETTER_BEFORE}d[\s_.\-/]*[1-5]{_NOT_ALNUM_AFTER}"
     rf"|{_NOT_LETTER_BEFORE}(?:hounsfield|misch|lekholm|zarb){_NOT_LETTER_AFTER}"
-    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[./]?u\.?{_NOT_LETTER_AFTER})",
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[\s_.\-/]*u\.?{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}g[\s_.\-/]*v(?=\s*[:=_\-]?\s*[+-]?\d)"
+    rf"|\d[\d.,]*\s*g[\s_.\-/]*v{_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}b[\s_.\-/]*m[\s_.\-/]*d{_NOT_LETTER_AFTER}"
+    rf"|(?:mat\s+do\s+xuong|bone\s+density|trabecular\s+density|cortical\s+density)\s*[:=\-]?\s*[+-]?\d"
+    rf"|[+-]?\d[\d.,]*\s*(?:mat\s+do\s+xuong|bone\s+density))",
+    re.IGNORECASE,
+)
+_OBFUSCATED_HU_RE = re.compile(
+    rf"(?:{_NOT_LETTER_BEFORE}|\d)h[\s_.\-/]+u\.?{_NOT_LETTER_AFTER}",
+    re.IGNORECASE,
+)
+_NUMERIC_HU_RE = re.compile(
+    rf"(?:[+-]?\d[\d.,]*\s*(?:h[\s_.\-/]*u\.?|hounsfield){_NOT_LETTER_AFTER}"
+    rf"|{_NOT_LETTER_BEFORE}(?:h[\s_.\-/]*u\.?|hounsfield)\s*[:=\-]?\s*[+-]?\d)",
     re.IGNORECASE,
 )
 _UNCALIBRATED_NEGATION_RE = re.compile(
@@ -191,7 +310,7 @@ _UNCALIBRATED_NEGATION_RE = re.compile(
 )
 _CALIBRATED_OR_HU_RE = re.compile(
     rf"(?:{_NOT_LETTER_BEFORE}(?:calibrated|hounsfield){_NOT_LETTER_AFTER}"
-    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[./]?u\.?{_NOT_LETTER_AFTER})",
+    rf"|(?:{_NOT_LETTER_BEFORE}|\d)h[\s_.\-/]*u\.?{_NOT_LETTER_AFTER})",
     re.IGNORECASE,
 )
 _RAS_TOKEN_RE = re.compile(r"(?:^|[^A-Za-z0-9])RAS(?:$|[^A-Za-z0-9])|CBCT_RAS", re.IGNORECASE)
@@ -223,18 +342,67 @@ def _normalize_f06_text(text: str) -> str:
 
 
 def _has_forbidden_f06_claim(text: str) -> bool:
-    return _FORBIDDEN_BONE_VALUE_RE.search(_normalize_f06_text(text)) is not None
+    cleaned = _HEX_HASH_VALUE_RE.sub(" ", text)
+    norm = _normalize_f06_text(cleaned)
+    if _FORBIDDEN_BONE_VALUE_RE.search(norm) is not None:
+        return True
+    no_cf = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    folded = _fold_diacritics_ascii(no_cf.translate(_CONFUSABLE_MAP))
+    return _FORBIDDEN_BONE_VALUE_RE.search(folded) is not None
 
 
 def _normalize_key(key: str) -> str:
     no_cf = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
-    folded = _fold_diacritics_ascii(no_cf)
+    folded = _fold_diacritics_ascii(no_cf.translate(_CONFUSABLE_MAP))
     return re.sub(r"[\s_\-\.]+", "", folded.strip().lower())
 
 
 _FORBIDDEN_DICOM_KEYS_NORMALIZED: frozenset[str] = frozenset(
     _normalize_key(tag) for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS
 )
+
+
+def _is_forbidden_phi_key(raw_key: str) -> bool:
+    if raw_key in DICOM_GEOMETRY_ALLOWLIST_KEYS:
+        return False
+    norm = _normalize_key(raw_key)
+    norm_no_digits = re.sub(r"[0-9]+$", "", norm)
+    if (
+        norm in _FORBIDDEN_PHI_KEYS_NORMALIZED
+        or norm in _FORBIDDEN_DICOM_KEYS_NORMALIZED
+        or norm_no_digits in _FORBIDDEN_PHI_KEYS_NORMALIZED
+        or norm_no_digits in _FORBIDDEN_DICOM_KEYS_NORMALIZED
+    ):
+        return True
+    if any(sub in norm for sub in _PHI_COMPOUND_SUBSTRINGS):
+        return True
+    no_cf = "".join(ch for ch in raw_key if unicodedata.category(ch) != "Cf")
+    folded = _fold_diacritics_ascii(no_cf.translate(_CONFUSABLE_MAP))
+    raw_tokens = [re.sub(r"[0-9]+$", "", tok.lower()) for tok in _IDENTIFIER_SPLIT_RE.split(folded.strip()) if tok]
+    tokens = [t for t in raw_tokens if t]
+    if any(t in _PHI_STANDALONE_TOKENS for t in tokens):
+        return True
+    for i in range(len(tokens) - 1):
+        if (tokens[i], tokens[i + 1]) in _PHI_TOKEN_BIGRAMS:
+            return True
+    return False
+
+
+def _has_forbidden_phi_value(val: str, path: str) -> bool:
+    if path in _PHI_VALUE_EXEMPT_PATHS:
+        return False
+    if _is_valid_iso_datetime(val):
+        return False
+    no_cf = "".join(ch for ch in val if unicodedata.category(ch) != "Cf")
+    folded = _fold_diacritics_ascii(no_cf.translate(_CONFUSABLE_MAP))
+    if _EMAIL_VALUE_RE.search(folded) is not None:
+        return True
+    if _PHI_VALUE_MARKER_RE.search(folded) is not None:
+        return True
+    digits_collapsed = _DIGIT_SEP_STRIP_RE.sub("", _HEX_HASH_VALUE_RE.sub(" ", folded))
+    if _LONG_DIGIT_RUN_RE.search(digits_collapsed) is not None:
+        return True
+    return False
 
 
 def _is_clean_identifier(value: Any) -> bool:
@@ -528,11 +696,12 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
             errors.append(f"{path}: giá trị số không hữu hạn ({obj!r}) không hợp lệ trong JSON")
         return
 
-    in_metrics = path.endswith(".metrics") or ".metrics." in path or ".metrics[" in path
     if isinstance(obj, str):
-        if in_metrics and _has_forbidden_f06_claim(obj):
+        if _has_forbidden_phi_value(obj, path):
+            errors.append(f"{path}: phát hiện thông tin định danh bệnh nhân/DICOM (PHI) bị cấm (0 echo)")
+        if path != "$.volume.gray_values" and _has_forbidden_f06_claim(obj):
             errors.append(
-                f"{path}: giá trị định lượng HU/D1–D4 bị cấm trong metrics ({obj!r})"
+                f"{path}: giá trị định lượng HU/GV/D1–D5 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn)"
             )
         return
 
@@ -542,10 +711,9 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
                 errors.append(f"{path}: khóa JSON phải là chuỗi, nhận {type(raw_key).__name__}")
                 continue
             child_path = f"{path}.{raw_key}"
-            norm = _normalize_key(raw_key)
 
-            if norm in _FORBIDDEN_PHI_KEYS_NORMALIZED or norm in _FORBIDDEN_DICOM_KEYS_NORMALIZED:
-                errors.append(f"{child_path}: khóa định danh bệnh nhân/DICOM (PHI) bị cấm: {raw_key!r}")
+            if _is_forbidden_phi_key(raw_key):
+                errors.append(f"{path}.<redacted_key>: khóa định danh bệnh nhân/DICOM (PHI) bị cấm (0 echo)")
 
             if _is_forbidden_bone_key(raw_key, path):
                 errors.append(
@@ -655,18 +823,30 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         gv = volume.get("gray_values")
         if isinstance(gv, str):
             norm_gv = _normalize_f06_text(gv)
+            no_cf_gv = "".join(ch for ch in gv if unicodedata.category(ch) != "Cf")
+            folded_gv = _fold_diacritics_ascii(no_cf_gv.translate(_CONFUSABLE_MAP))
             if not norm_gv.strip() or any(
                 ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
                 for ch in gv
             ):
                 errors.append(f"$.volume.gray_values: nhãn giá trị xám CBCT không hợp lệ: {gv!r}")
-            elif re.search(
-                rf"(?:{_NOT_LETTER_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}|{_NOT_LETTER_BEFORE}(?:misch|lekholm|zarb){_NOT_LETTER_AFTER})",
-                norm_gv,
-                re.IGNORECASE,
+            elif (
+                re.search(
+                    rf"(?:{_NOT_LETTER_BEFORE}d[\s_.\-/]*[1-5]{_NOT_ALNUM_AFTER}"
+                    rf"|{_NOT_LETTER_BEFORE}(?:misch|lekholm|zarb){_NOT_LETTER_AFTER}"
+                    rf"|{_NOT_LETTER_BEFORE}g[\s_.\-/]*v(?=\s*[:=_\-]?\s*[+-]?\d)"
+                    rf"|\d[\d.,]*\s*g[\s_.\-/]*v{_NOT_LETTER_AFTER}"
+                    rf"|{_NOT_LETTER_BEFORE}b[\s_.\-/]*m[\s_.\-/]*d{_NOT_LETTER_AFTER}"
+                    rf"|(?:mat\s+do\s+xuong|bone\s+density|trabecular\s+density|cortical\s+density)\s*[:=\-]?\s*[+-]?\d"
+                    rf"|[+-]?\d[\d.,]*\s*(?:mat\s+do\s+xuong|bone\s+density))",
+                    folded_gv,
+                    re.IGNORECASE,
+                )
+                or _OBFUSCATED_HU_RE.search(folded_gv)
+                or _NUMERIC_HU_RE.search(folded_gv)
             ):
                 errors.append(
-                    f"$.volume.gray_values: cấm gắn phân loại D1–D4 / Misch / Lekholm cho CBCT ({gv!r})"
+                    f"$.volume.gray_values: cấm tuyên bố định lượng HU/GV/D1–D5 cho CBCT ({gv!r})"
                 )
             elif _CALIBRATED_OR_HU_RE.search(norm_gv) and not _UNCALIBRATED_NEGATION_RE.search(norm_gv):
                 errors.append(
@@ -692,7 +872,8 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     # 4. Measurements: null != 0, đơn vị khớp trường, ID sạch/không trùng, trường suy dẫn phải null khi value_mm=null
     measurements = data.get("measurements")
     if isinstance(measurements, list):
-        seen_meas_ids: set[str] = set()
+        seen_meas_ids_nfc: set[str] = set()
+        seen_meas_ids_nfkc: set[str] = set()
         for idx, m in enumerate(measurements):
             mpath = f"$.measurements[{idx}]"
             if not isinstance(m, dict):
@@ -701,10 +882,14 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if mid is not None:
                 if not _is_clean_identifier(mid):
                     errors.append(f"{mpath}.id: mã phép đo phải là chuỗi định danh sạch, nhận {mid!r}")
-                elif mid in seen_meas_ids:
-                    errors.append(f"{mpath}.id: trùng id phép đo {mid!r}")
                 else:
-                    seen_meas_ids.add(mid)
+                    mid_nfc = unicodedata.normalize("NFC", mid)
+                    mid_nfkc = unicodedata.normalize("NFKC", mid)
+                    if mid_nfc in seen_meas_ids_nfc or mid_nfkc in seen_meas_ids_nfkc:
+                        errors.append(f"{mpath}.id: trùng id phép đo (NFC/NFD/NFKC) {mid!r}")
+                    else:
+                        seen_meas_ids_nfc.add(mid_nfc)
+                        seen_meas_ids_nfkc.add(mid_nfkc)
             mnote = m.get("note")
             if isinstance(mnote, str) and _has_forbidden_f06_claim(mnote):
                 errors.append(f"{mpath}.note: cấm tuyên bố định lượng HU/D1–D4 trong ghi chú phép đo ({mnote!r})")
@@ -965,7 +1150,8 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         items = data.get(list_key)
         if not isinstance(items, list):
             continue
-        seen_ids: set[str] = set()
+        seen_ids_nfc: set[str] = set()
+        seen_ids_nfkc: set[str] = set()
         for idx, item in enumerate(items):
             ipath = f"$.{list_key}[{idx}]"
             if not isinstance(item, dict):
@@ -974,12 +1160,16 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if oid is not None:
                 if not _is_clean_identifier(oid):
                     errors.append(f"{ipath}.id: mã phương án phải là chuỗi định danh sạch, nhận {oid!r}")
-                elif oid in seen_ids:
-                    errors.append(f"{ipath}.id: trùng id {oid!r} trong {list_key}")
                 else:
-                    seen_ids.add(oid)
-                    if list_key == "options":
-                        option_ids.add(oid)
+                    oid_nfc = unicodedata.normalize("NFC", oid)
+                    oid_nfkc = unicodedata.normalize("NFKC", oid)
+                    if oid_nfc in seen_ids_nfc or oid_nfkc in seen_ids_nfkc:
+                        errors.append(f"{ipath}.id: trùng id {oid!r} trong {list_key} (NFC/NFD/NFKC)")
+                    else:
+                        seen_ids_nfc.add(oid_nfc)
+                        seen_ids_nfkc.add(oid_nfkc)
+                        if list_key == "options":
+                            option_ids.add(oid)
             onote = item.get("note")
             if isinstance(onote, str) and _has_forbidden_f06_claim(onote):
                 errors.append(
@@ -1042,7 +1232,7 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                     errors.append(
                         f"$.decision.selected_option_id: không được chọn phương án đã bị loại ({sel_id!r})"
                     )
-                if isinstance(dec_presented, list) and dec_presented and sel_id not in dec_presented:
+                if isinstance(dec_presented, list) and sel_id not in dec_presented:
                     errors.append(
                         f"$.decision.selected_option_id: phương án {sel_id!r} không nằm trong decision.presented"
                     )
@@ -1056,6 +1246,16 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 errors.append(
                     "$.decision.selected_by: ca/quyết định đã duyệt có selected_option_id bắt buộc có bác sĩ chọn hợp lệ"
                 )
+        if isinstance(options_list, list) and isinstance(dec_presented, list):
+            for idx, opt in enumerate(options_list):
+                if not isinstance(opt, dict):
+                    continue
+                opt_id = opt.get("id")
+                if isinstance(opt_id, str) and (opt.get("approved") is True or opt.get("review_status") == "approved"):
+                    if opt_id not in dec_presented:
+                        errors.append(
+                            f"$.options[{idx}].id: phương án đã duyệt {opt_id!r} không nằm trong decision.presented"
+                        )
 
     cfg = data.get("config")
     if isinstance(cfg, dict):
@@ -1124,12 +1324,21 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 errors.append("$.clinician_approval.approved_by: ca đã duyệt bắt buộc có người duyệt hợp lệ")
             if not _is_valid_iso_datetime(approval.get("approved_at")):
                 errors.append("$.clinician_approval.approved_at: ca đã duyệt bắt buộc có thời điểm ISO-8601 hợp lệ")
-            if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
+            if top_status != "approved":
                 errors.append(
                     f"$.review_status: clinician_approval.status='approved' mâu thuẫn với review_status={top_status!r}"
                 )
 
-    if isinstance(top_status, str) and top_status in {"rejected", "superseded"}:
+    if isinstance(options_list, list):
+        for idx, opt in enumerate(options_list):
+            if not isinstance(opt, dict):
+                continue
+            if opt.get("approved") is True and opt.get("review_status") != "approved":
+                errors.append(
+                    f"$.options[{idx}].approved: phương án có approved=True nhưng review_status={opt.get('review_status')!r}"
+                )
+
+    if isinstance(top_status, str) and top_status in ({"rejected", "superseded"} | UNMEASURED_STATUSES):
         if isinstance(cost, dict) and cost.get("approved") is True:
             errors.append(f"$.cost.approved: ca đang ở trạng thái {top_status!r} nhưng cost.approved=True")
         if isinstance(options_list, list):
@@ -1200,6 +1409,8 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
     artifacts = data.get("artifacts")
     if isinstance(artifacts, list):
         by_id: dict[str, dict[str, Any]] = {}
+        seen_art_nfc: set[str] = set()
+        seen_art_nfkc: set[str] = set()
         for idx, art in enumerate(artifacts):
             if not isinstance(art, dict):
                 continue
@@ -1207,9 +1418,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if not _is_clean_identifier(aid):
                 errors.append(f"$.artifacts[{idx}].id: mã artifact phải là chuỗi định danh sạch, nhận {aid!r}")
                 continue
-            if aid in by_id:
-                errors.append(f"$.artifacts[{idx}].id: trùng artifact id {aid!r}")
+            aid_nfc = unicodedata.normalize("NFC", aid)
+            aid_nfkc = unicodedata.normalize("NFKC", aid)
+            if aid in by_id or aid_nfc in seen_art_nfc or aid_nfkc in seen_art_nfkc:
+                errors.append(f"$.artifacts[{idx}].id: trùng artifact id (NFC/NFD/NFKC) {aid!r}")
             by_id[aid] = art
+            seen_art_nfc.add(aid_nfc)
+            seen_art_nfkc.add(aid_nfkc)
         for idx, art in enumerate(artifacts):
             if not isinstance(art, dict):
                 continue

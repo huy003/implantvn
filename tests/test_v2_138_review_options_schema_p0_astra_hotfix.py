@@ -14,10 +14,11 @@ import math
 from pathlib import Path
 import sys
 from typing import Any
+import unicodedata
 
 import pytest
 
-from ivn.decision import Candidate, DecisionConfig, ImplantPlan, decide
+from ivn.decision import Candidate, DecisionConfig, DecisionResult, ImplantPlan, decide
 from ivn.options import (
     OptionPresentationBundle,
     OptionsError,
@@ -287,25 +288,29 @@ def test_p1_9_reserved_notes_cannot_hide_clinician_edit_or_break_session_roundtr
 
 
 def test_p1_10_superseded_cascade_and_ai_actor_homoglyph_control_char_hardening() -> None:
-    # 1) transition(..., "superseded") rejects AI/None and cascades to all downstream approved nodes.
+    # 1) Direct transition(..., "superseded") is disallowed (forces new_version() for clean session_state replay).
     g = _chain()
     _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
     with pytest.raises(ReviewError):
         g.transition("anatomy_canal", "superseded", by="ai")
     with pytest.raises(ReviewError):
         g.transition("anatomy_canal", "superseded", by=None)  # type: ignore[arg-type]
+    with pytest.raises(ReviewError, match="new_version"):
+        g.transition("anatomy_canal", "superseded", by=REVIEWER)
 
-    g.transition("anatomy_canal", "superseded", by=REVIEWER)
-    assert g.a["anatomy_canal"].state == "superseded"
+    # new_version() cleanly bumps version and cascades superseded downstream.
+    hit = g.new_version("anatomy_canal", by=REVIEWER)
+    assert set(hit) == {"implant_candidates", "approved_plan"}
     assert g.a["implant_candidates"].state == "superseded"
     assert g.a["approved_plan"].state == "superseded"
     assert g.can_render("approved_plan") is False
 
-    # 2) NUL-split, newline, Cyrillic/Greek homoglyphs, fullwidth, astra, codex9 blocked.
+    # 2) NUL-split, newline, Cyrillic/Greek homoglyphs (incl. Greek sigma), fullwidth, o1/o3/qwen/grok blocked.
     bad_actors = [
         None, "", " ", "---", "\u200b", "system", "codex9", "copilot", "sonnet",
         "neon", "carbon", "astra", "astra1", "ＡＩ", "a\u200bi",
         "a\x00i", "c\x00odex", "\u0430i", "\u0441laude", "s\u0443stem", "\u0391I", "DR-1\n",
+        "\u03c3ystem", "o1", "o3", "qwen", "grok", "o3-mini", "qwen2",
     ]
     for actor in bad_actors:
         assert is_ai_actor(actor) is True, f"Expected AI actor blocked: {actor!r}"
@@ -506,3 +511,273 @@ def test_p2_5_review_artifact_validation_defensive_copy_typed_error_and_determin
     hits = g2.new_version("root", by=REVIEWER)
     assert hits == ["a_child", "z_child"]
     assert [e["artifact"] for e in g2.log[-2:]] == ["a_child", "z_child"]
+
+
+# ---------------------------------------------------------------------------
+# R2 Regression Tests closing ALL 8 AUDIT_V2138.md findings (2 P0, 4 P1, 2 P2)
+# ---------------------------------------------------------------------------
+def test_r2_p0_1_all_four_options_safety_and_version_bypasses_closed() -> None:
+    cfg = _cfg()
+    cand_a = _cand("A", 10, 1, 5, clr=3.0)
+    res_a = decide([cand_a], cfg)
+    g = _chain()
+    _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
+
+    # 1) Exact Astra P0-1 no-config call: clr mutated 3.0 -> 1.0 MUST fail closed even with config=None.
+    x = deepcopy(cand_a)
+    x.metrics["clearance_ian_mm"] = 1.0
+    assert decide([x], cfg).no_feasible is True
+    with pytest.raises(OptionsError):
+        build_option_presentation(res_a, [x], g, mode="patient")
+    b_clin_x = build_option_presentation(res_a, [x], g, mode="clinician")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_clin_x, g)
+
+    # 2) Multi-safety-key None/NaN/Inf bypass: 2nd safety key cannot mask None/NaN/Inf on clearance_ian_mm.
+    c_two = _cand("A", 10, 1, 5, clr=3.0, extra={"min_bone_wall_mm": 2.0})
+    res_two = decide([c_two], cfg)
+    for bad_clr in (None, float("nan"), float("inf"), float("-inf")):
+        c_mut = deepcopy(c_two)
+        c_mut.metrics["clearance_ian_mm"] = bad_clr
+        with pytest.raises(OptionsError):
+            build_option_presentation(res_two, [c_mut], g, mode="patient")
+        b_clin_mut = build_option_presentation(res_two, [c_mut], g, mode="clinician")
+        with pytest.raises(OptionsError):
+            export_approved_options_for_cost(b_clin_mut, g)
+
+    # 3) All negative safety distances and True collision flags MUST fail closed.
+    unsafe_extras = [
+        {"clearance_sinus_mm": -5.0},
+        {"clearance_effective_ian_mm": -5.0},
+        {"min_bone_wall_mm": -2.0},
+        {"residual_bone_height_mm": -2.0},
+        {"bone_containment": -1.0},
+        {"pair_min_surface_distance_mm": -3.0},
+        {"collision_sinus": True},
+        {"collision_adjacent_tooth": True},
+        {"collision_nerve": True},
+        {"collision_mental_foramen": True},
+        {"collision_root": True},
+        {"collision_canal": True},
+    ]
+    for extra in unsafe_extras:
+        c_bad = _cand("A", 10, 1, 5, clr=3.0, extra=extra)
+        r_bad = decide([c_bad], cfg)
+        with pytest.raises(OptionsError):
+            build_option_presentation(r_bad, [c_bad], g, mode="patient")
+        b_clin_bad = build_option_presentation(r_bad, [c_bad], g, mode="clinician")
+        with pytest.raises(OptionsError):
+            export_approved_options_for_cost(b_clin_bad, g)
+
+    # 4a) Unversioned OptionPresentationBundle (source_artifact_id=None) MUST fail export on any graph.
+    unversioned = OptionPresentationBundle(
+        ordering_rule="front_then_dominance_count_then_id",
+        disclaimer="No best option",
+        config_version=cfg.version,
+        no_feasible=False,
+        pareto_options=(
+            PresentedOption(
+                candidate_id="A",
+                section="pareto",
+                front_index=0,
+                dominated_by=(),
+                rejection_reasons=(),
+                plan={"diameter_mm": 4.0, "length_mm": 10.0},
+                metrics={"clearance_ian_mm": 3.0, "in_catalog": True},
+                review_status="approved",
+                clinician_edited=False,
+            ),
+        ),
+        dominated_options=(),
+        rejected_options=(),
+        presented_order=("A",),
+        mode="patient",
+    )
+    with pytest.raises(OptionsError, match="source_artifact_id"):
+        export_approved_options_for_cost(unversioned, g)
+
+    # 4b) Forged DecisionResult with objectives=[] MUST NOT skip Pareto verification.
+    c_dom_a = _cand("A", 10, 1, 5, clr=3.0)
+    c_dom_b = _cand("B", 20, 2, 10, clr=3.0)
+    forged_empty_obj = DecisionResult(
+        engine_version="de-0.1",
+        config_version=cfg.version,
+        rejected={},
+        fronts=[["B"], ["A"]],
+        dominated_by={"B": [], "A": ["B"]},
+        presented=["B", "A"],
+        objectives=[],
+    )
+    with pytest.raises(OptionsError, match="objectives"):
+        build_option_presentation(forged_empty_obj, [c_dom_a, c_dom_b], g, mode="patient")
+
+
+def test_r2_p0_2_events_log_desync_bypass_closed() -> None:
+    cfg = _cfg()
+    cand_a = _cand("A", 10, 1, 5, clr=3.0)
+    res_a = decide([cand_a], cfg)
+
+    g = _chain()
+    _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
+    b_v1 = build_option_presentation(res_a, [cand_a], g, mode="patient")
+    assert g.can_render("approved_plan") is True
+
+    # Desyncing _events (clear or pop) + silent version bump MUST fail closed everywhere.
+    g.a["anatomy_canal"].version = 2
+    g._events.clear()
+    assert g.can_render("approved_plan") is False
+    assert g.has_valid_human_approval("anatomy_canal") is False
+    with pytest.raises(OptionsError):
+        build_option_presentation(res_a, [cand_a], g, mode="patient")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_v1, g)
+
+    g2 = _chain()
+    _approve(g2, "anatomy_canal", "implant_candidates", "approved_plan")
+    g2._events.pop()
+    assert g2.can_render("approved_plan") is False
+    with pytest.raises(OptionsError):
+        build_option_presentation(res_a, [cand_a], g2, mode="patient")
+
+
+def test_r2_p1_1_f06_quantitative_bypasses_closed() -> None:
+    # Control passes with clean negation disclaimer.
+    base = make_valid_approved_case()
+    validate_case(base)
+
+    gv_bad = [
+        "uncalibrated 340 HU",
+        "not calibrated - 850 HU",
+        "D/2",
+        "H_U",
+        "GV 850",
+        "mật độ xương 850",
+    ]
+    for val in gv_bad:
+        d = make_valid_approved_case()
+        d["volume"]["gray_values"] = val
+        with pytest.raises(SchemaValidationError):
+            validate_case(d)
+
+    note_bad = [
+        "D/2",
+        "D.2",
+        "D__2",
+        "H_U",
+        "H-U",
+        "GV 850",
+        "mật độ xương 850",
+        "bone density 850",
+    ]
+    for val in note_bad:
+        for path_fn in (
+            lambda c, v=val: c["options"][0].__setitem__("note", v),
+            lambda c, v=val: c["bone_quality"].__setitem__("note", v),
+        ):
+            d = make_valid_approved_case()
+            path_fn(d)
+            with pytest.raises(SchemaValidationError):
+                validate_case(d)
+
+    d_rej = make_valid_approved_case()
+    d_rej["decision"]["rejected"] = {"opt-99": ["340 HU, Misch D2"]}
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_rej)
+
+
+def test_r2_p1_2_compound_phi_keys_and_string_value_phi_closed_zero_echo() -> None:
+    bad_keys = [
+        "patient_name_vi",
+        "ho_ten_bn",
+        "my_patient_id",
+        "dob_str",
+        "mrn_code",
+        "AccessionNumber1",
+        "RequestedProcedureID",
+    ]
+    for bad_k in bad_keys:
+        d = make_valid_approved_case()
+        d["options"][0]["metrics"][bad_k] = "SYNTH"
+        with pytest.raises(SchemaValidationError) as exc_info:
+            validate_case(d)
+        assert bad_k not in str(exc_info.value)
+
+    bad_notes = [
+        ("options", "PatientName: Nguyen Van A, DOB 1990-01-01, SDT 0912345678"),
+        ("approval", "PatientBirthDate=20000101 patient@clinic.vn"),
+    ]
+    for where, bad_val in bad_notes:
+        d = make_valid_approved_case()
+        if where == "options":
+            d["options"][0]["note"] = bad_val
+        else:
+            d["clinician_approval"]["note"] = bad_val
+        with pytest.raises(SchemaValidationError) as exc_info:
+            validate_case(d)
+        assert "Nguyen Van A" not in str(exc_info.value)
+        assert "patient@clinic.vn" not in str(exc_info.value)
+        assert "0912345678" not in str(exc_info.value)
+
+
+def test_r2_p1_3_semantic_contradictions_and_nfc_duplicate_ids_closed() -> None:
+    # 1) draft_ai / under_review contradicting clinician_approval.status='approved'
+    for st in ("draft_ai", "under_review"):
+        d = make_valid_approved_case()
+        d["review_status"] = st
+        with pytest.raises(SchemaValidationError):
+            validate_case(d)
+
+    # 1b) option.approved=True with non-approved option review_status
+    d_opt_st = make_valid_approved_case()
+    d_opt_st["options"][0]["review_status"] = "draft_ai"
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_opt_st)
+
+    # 2) decision.fronts=[] and decision.presented=[] with selected_option_id='opt-1'
+    d_empty = make_valid_approved_case()
+    d_empty["decision"]["fronts"] = []
+    d_empty["decision"]["presented"] = []
+    d_empty["decision"]["dominated_by"] = {}
+    d_empty["decision"]["selected_option_id"] = "opt-1"
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_empty)
+
+    # 3) Unlisted approved option not in decision.presented
+    d_unlisted = make_valid_approved_case()
+    extra_opt = deepcopy(d_unlisted["options"][0])
+    extra_opt["id"] = "opt-unlisted"
+    d_unlisted["options"].append(extra_opt)
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_unlisted)
+
+    # 4) NFC vs NFD duplicate measurements[*].id
+    d_dup = make_valid_approved_case()
+    d_dup["measurements"][0]["id"] = unicodedata.normalize("NFC", "m-vùng-1")
+    d_dup["measurements"][1]["id"] = unicodedata.normalize("NFD", "m-vùng-1")
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_dup)
+
+
+def test_r2_p1_4_p2_2_session_state_roundtrip_and_mutated_artifact_rejected() -> None:
+    if str(SLICER_PKG) not in sys.path:
+        sys.path.insert(0, str(SLICER_PKG))
+    from ImplantVNLib.logic import session_state as ss
+
+    # P1-4: Direct transition to superseded blocked; new_version() round-trips cleanly through _decode_gate.
+    gate = ss.WorkflowGate()
+    gate.graph.transition("case_intake", "under_review", by=REVIEWER)
+    gate.graph.transition("case_intake", "approved", by=REVIEWER)
+    with pytest.raises(ReviewError):
+        gate.graph.transition("case_intake", "superseded", by=REVIEWER)
+    gate.graph.new_version("case_intake", by=REVIEWER)
+    raw = ss._encode_gate(gate)
+    restored = ss._decode_gate(json.loads(json.dumps(raw)))
+    assert ss._encode_gate(restored) == raw
+    assert restored.graph.log == gate.graph.log
+
+    # P2-2: Post-init mutated Artifact (a.version = -5) rejected inside ReviewGraph.add().
+    g = ReviewGraph()
+    bad_art = Artifact("mutated_node", "mask")
+    bad_art.version = -5
+    with pytest.raises(ReviewError):
+        g.add(bad_art)
