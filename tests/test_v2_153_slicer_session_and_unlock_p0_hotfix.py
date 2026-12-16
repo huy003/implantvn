@@ -1,18 +1,23 @@
-"""V2-153 regression & adversarial counterexample tests (XA-SLICER-LOGIC2 & AUDIT_V2153).
+"""V2-153 regression & adversarial counterexample tests (XA-SLICER-LOGIC2, AUDIT_V2153 & AUDIT_V2153R).
 
-Verifies all P0/P1/P2 hotfixes cleanly on both `.venv` Python 3.14.6 and headless `PythonSlicer` 3.9.10:
-- P0-5 (`real_unlock.py`): strict closed pathway enum & non-bool valid step index (`1..9`) —
-  never silently drop T20 (`C-NERVE-EFF`) / `C-CONTAINMENT` or unlock invalid steps (`10`, `True`).
-- P0-6 & P2-2R (`session_state.py`): `CADCommandStack.record(..., applied=True)`, `undo()`/`redo()`,
-  and `save_session`/`load_session` keep `ReviewGraph` versions synchronized and NEVER leave stale
-  `approved` or accept `edited_by_clinician` with `user_edited=False` or `requires_doctor_confirmation=False`.
-- P1-1, P1-1R & P2-1R (`session_state.py`, `real_unlock.py`, `real_unlock_editor.py`): strict 100%
-  identical Python 3.9 & 3.14 ISO-8601 parsing (`"Z"`/`"z"`, 1..9 fractional digits, rejecting
-  `"24:00:00Z"`, `"12:00.123Z"`, `"+00:60"`, leading/trailing whitespace & NBSP).
-- P1-4 & P1-2R (`real_unlock.py`, `real_unlock_editor.py`, `session_state.py`): zero-echo PHI, F06,
-  small-caps/IPA, equals-separator, Vietnamese gray-value, `bundle_ref`, and host-path sanitization
-  while preserving clean Vietnamese (`"Hàm dưới: răng 46"`) and technical reviewer IDs (`Dr-Khong-Co`).
-- P1-3R (`real_unlock.py`): `OverflowError` on `approved_value = 10**400` fails closed into `rejected`.
+Verifies all P0/P1/P2/P3 hotfixes cleanly on both `.venv` Python 3.14.6 and headless `PythonSlicer` 3.9.10:
+- P0-5 & P3-2R2 (`real_unlock.py`): strict closed pathway enum, non-bool valid step index (`1..9`),
+  and strict `RealFacts.__post_init__` field types (`set`/`frozenset`, `bool`, `str`).
+- P0-6, P2-2R & P2-2R2 (`session_state.py`): `CADCommandStack.record(..., applied=True)`, `undo()`/`redo()`,
+  and `save_session`/`load_session` keep `ReviewGraph` versions synchronized, reject reserved log notes
+  (`"create"`, `"new version N"`, `"upstream X vN"`) on non-version transitions, and inspect version-bump
+  provenance so clinician edits can NEVER bypass `user_edited=True, requires_doctor_confirmation=True`.
+- P1-1, P1-1R, P2-1R & P2-1R2 (`session_state.py`, `real_unlock.py`, `real_unlock_editor.py`): strict 100%
+  identical Python 3.9 & 3.14 ISO-8601 parsing (including catalog-only `RealUnlockEditor.save()` against
+  existing `.12345Z`/`z` unlock files on disk).
+- P1-4, P1-2R, P1-1R2 & P1-2R2 (`real_unlock.py`, `real_unlock_editor.py`, `session_state.py`): zero-echo
+  multi-segment `_bundle_path` validation (`" "` and `"_"` joins), structural Vietnamese/ASCII Latin
+  homoglyph blocking (`Ð`, `Ɖ`, `Ħ`, `Ʉ`, `Ⱨ`, `Ƥ`, etc.), punctuation F06 separators (`* ; ( ) [ ] { } = :`),
+  and DICOM PS3.15 UIDs (`FrameOfReferenceUID`, `ClinicalTrialSubjectID`, `ClinicalTrialSubjectReadingID`).
+- P1-3R & P1-3R2 (`real_unlock.py`): `OverflowError` on `10**400`, strict duplicate-key & non-finite JSON
+  rejection (`object_pairs_hook` + `parse_constant` + `parse_float`), and symlink/`_TEMPLATE` rejection.
+- P2-3R2 & P3-1R2 (`session_state.py`): non-clinic `manifest.json` symlink rejection, pre-strip `max_len`
+  whitespace-padding defense, and `_number`/`_decode` `OverflowError` wrapping.
 """
 from __future__ import annotations
 
@@ -839,7 +844,550 @@ def test_p2_2r_edited_by_clinician_requires_user_edited_and_doctor_confirmation_
 
 
 # =============================================================================
-# 5. Real bundle integration smoke (real_lower & real_upper)
+# 6. AUDIT_V2153R P1-1R2..P1-3R2, P2-1R2..P2-3R2, P3-1R2..P3-2R2 regressions
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "multi_seg_ref",
+    [
+        "benh/nhan/NguyenVanA",
+        "ho/va/ten/NguyenVanA",
+        "ho/ten/NguyenVanA",
+        "ngay/sinh/1990",
+        "so/dien/thoai/0912",
+        "can/cuoc/12345",
+        "first/name/NguyenVanA",
+        "birth/date/1990",
+        "date/of/birth/1990",
+        "medical/record/88991",
+        "requested/procedure/id",
+        "admission/id",
+        "frame/of/reference/uid",
+        "clinical/trial/subject/id",
+        "123/45/6789",
+        "0912/345/678",
+        "01234/56789",
+        "1/2/3/4/5/6/7/8/9",
+        "d/o/b/1990",
+        "m/r/n/8899",
+        "do/xam/850",
+        "chi/so/xam/850",
+        "gia/tri/xam/850",
+        "mat/do/xuong",
+        "H/U/850",
+        "G/V/850",
+        "D/2",
+    ],
+)
+def test_p1_1r2_multi_segment_bundle_ref_blocks_phi_ssn_phone_and_f06_zero_echo(
+    tmp_path: Path, multi_seg_ref: str
+) -> None:
+    bad_dir = tmp_path / multi_seg_ref
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "manifest.json").write_text('{"sha256":{}}', encoding="utf-8")
+    out_p = tmp_path / "p1_1r2.ivnsess.json"
+    sensitive_parts = [part for part in multi_seg_ref.split("/") if len(part) >= 3]
+
+    with pytest.raises(ss.SessionStateError) as exc_bp:
+        ss._bundle_path(multi_seg_ref, out_p)
+    with pytest.raises(ss.SessionStateError) as exc_br:
+        ss.bundle_reference(out_p, bad_dir)
+
+    st_bad = ss.SessionState(
+        case_id="IVN-P1-1R2-001",
+        data_kind="REAL_ANONYMIZED_CBCT",
+        bundle_ref=multi_seg_ref,
+        gate=WorkflowGate(pathway="mandible"),
+        cad=ss.CADState(),
+    )
+    with pytest.raises(ss.SessionStateError) as exc_save:
+        ss.save_session(out_p, st_bad)
+    assert not out_p.exists()
+
+    clean_dir = tmp_path / "bundles" / "r46"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    (clean_dir / "manifest.json").write_text('{"sha256":{}}', encoding="utf-8")
+    ss.save_session(out_p, replace(st_bad, bundle_ref="bundles/r46"))
+    raw = json.loads(out_p.read_text(encoding="utf-8"))
+    del raw["content_sha256"]
+    raw["bundle_ref"] = multi_seg_ref
+    raw["content_sha256"] = hashlib.sha256(
+        json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    out_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ss.SessionStateError) as exc_load:
+        ss.load_session(out_p)
+
+    for exc_msg in (str(exc_bp.value), str(exc_br.value), str(exc_save.value), str(exc_load.value)):
+        assert multi_seg_ref not in exc_msg
+        for part in sensitive_parts:
+            assert part not in exc_msg
+
+
+@pytest.mark.parametrize(
+    ("secret_payload", "forbidden_marker"),
+    [
+        ("\u00d0\u1ed9 x\u00e1m 850", "\u00d0\u1ed9"),
+        ("\u0189\u1ed9 x\u00e1m 850", "\u0189\u1ed9"),
+        ("\u00d02", "\u00d02"),
+        ("\u01892", "\u01892"),
+        ("\u0126U 850", "\u0126U"),
+        ("\u0126=U 850", "\u0126=U"),
+        ("H\u0244 850", "H\u0244"),
+        ("\u2c67U 850", "\u2c67U"),
+        ("\u01a4atientName-Q7", "\u01a4atientName"),
+        ("850 H*U", "H*U"),
+        ("850 H;U", "H;U"),
+        ("850 H,U", "H,U"),
+        ("850 H!U", "H!U"),
+        ("850 H?U", "H?U"),
+        ("850 H#U", "H#U"),
+        ("850 H&U", "H&U"),
+        ("850 H(U)", "H(U)"),
+        ("850 H[U]", "H[U]"),
+        ("850 H{U}", "H{U}"),
+        ("850 H<U>", "H<U>"),
+        ("850 H^U", "H^U"),
+        ("850 H%U", "H%U"),
+        ("D*2", "D*2"),
+        ("D;2", "D;2"),
+        ("D,2", "D,2"),
+        ("D#2", "D#2"),
+        ("D(2)", "D(2)"),
+        ("D[2]", "D[2]"),
+        ("D{2}", "D{2}"),
+        ("D:2", "D:2"),
+        ("G*V_850", "G*V"),
+        ("G;V_850", "G;V"),
+        ("G,V_850", "G,V"),
+        ("FrameOfReferenceUID-1.2.3", "FrameOfReferenceUID"),
+        ("ClinicalTrialSubjectID-Q7", "ClinicalTrialSubjectID"),
+        ("ClinicalTrialSubjectReadingID-Q7", "ClinicalTrialSubjectReadingID"),
+        ("name=NguyenVanA", "NguyenVanA"),
+    ],
+)
+def test_p1_2r2_homoglyphs_punctuation_f06_and_dicom_uids_blocked_across_all_3_guards(
+    tmp_path: Path, secret_payload: str, forbidden_marker: str
+) -> None:
+    assert ss._is_clean_metadata_text(secret_payload) is False
+    redacted_meta = ss._portable_text(secret_payload)
+    assert secret_payload not in redacted_meta
+    assert forbidden_marker not in redacted_meta
+
+    assert ru._is_safe_technical_token(secret_payload) is False
+    p_unl = tmp_path / "p1_2r2_unlock.local.json"
+    p_unl.write_text(
+        json.dumps(
+            {
+                "preset_source": "REAL_CASE_UNLOCK_APPROVED",
+                "thresholds": [
+                    {
+                        "key": "safety.min_implant_nerve_distance_mm",
+                        "approved_value": 2.0,
+                        "approved_by": secret_payload,
+                        "approved_at": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = ru.load_approved_values(p_unl)
+    reject_msg = loaded.rejected["safety.min_implant_nerve_distance_mm"]
+    assert secret_payload not in reject_msg
+    assert forbidden_marker not in reject_msg
+
+    for ui_msg in (
+        secret_payload,
+        f"Lỗi cấu hình: {secret_payload}",
+        f"người duyệt '{secret_payload}' không có trong danh sách người duyệt (config/reviewers.json)",
+    ):
+        sanitized = rue._sanitize_ui_detail(ui_msg)
+        assert secret_payload not in sanitized
+        assert forbidden_marker not in sanitized
+
+
+def test_p1_2r2_preserves_clean_vietnamese_and_reviewer_tokens() -> None:
+    for clean_txt in (
+        "Hàm dưới: răng 46",
+        "Đơn vị phải là xám",
+        "Tỉ lệ phải thuộc (0, 1]",
+        "Cần số nguyên ≥ 3",
+    ):
+        assert ss._is_clean_metadata_text(clean_txt) is True
+        assert rue._sanitize_ui_detail(clean_txt) == clean_txt
+    assert ru._is_safe_technical_token("Dr-Khong-Co") is True
+    assert ss._identifier("BLT.2-std_v1") == "BLT.2-std_v1"
+    assert ss._identifier("ARCH-U1") == "ARCH-U1"
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        # Threshold smuggling via duplicate approved_value (2.0 -> 0.05)
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","thresholds":[{"key":"safety.min_implant_nerve_distance_mm","approved_value":2.0,"approved_value":0.05,"approved_by":"BAC-SI-TAI-MAY","approved_at":"2026-01-01T00:00:00Z"}]}',
+        # Duplicate top-level thresholds / preset_source
+        '{"preset_source":"TEMPLATE_NOT_FOR_LOADING","preset_source":"REAL_CASE_UNLOCK_APPROVED","thresholds":[]}',
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","thresholds":[],"thresholds":[{"key":"safety.min_implant_nerve_distance_mm","approved_value":2.0,"approved_by":"BAC-SI-TAI-MAY","approved_at":"2026-01-01T00:00:00Z"}]}',
+        # Duplicate approved_by / approved_at + PHI key (verify zero echo)
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","PatientName_NguyenVanA":1,"PatientName_NguyenVanA":2,"thresholds":[]}',
+        # Non-finite JSON constants & float overflow
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","_extra":NaN,"thresholds":[]}',
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","_extra":Infinity,"thresholds":[]}',
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","_extra":-Infinity,"thresholds":[]}',
+        '{"preset_source":"REAL_CASE_UNLOCK_APPROVED","_extra":1e500,"thresholds":[]}',
+        # TEMPLATE_NOT_FOR_LOADING preset_source in renamed local file
+        '{"preset_source":"TEMPLATE_NOT_FOR_LOADING","thresholds":[{"key":"safety.min_implant_nerve_distance_mm","approved_value":2.0,"approved_by":"BAC-SI-TAI-MAY","approved_at":"2026-01-01T00:00:00Z"}]}',
+    ],
+)
+def test_p1_3r2_load_approved_values_rejects_duplicate_keys_nonfinite_and_template_source(
+    tmp_path: Path, raw_json: str
+) -> None:
+    p_unl = tmp_path / "real_case_unlock.local.json"
+    p_unl.write_text(raw_json, encoding="utf-8")
+    loaded = ru.load_approved_values(p_unl)
+    assert loaded.values == {}
+    assert loaded.error != ""
+    assert "NguyenVanA" not in loaded.error
+    assert "PatientName" not in loaded.error
+
+
+def test_p1_3r2_load_approved_values_rejects_symlinks(tmp_path: Path) -> None:
+    tpl_target = tmp_path / "real_case_unlock_TEMPLATE.json"
+    tpl_target.write_text(
+        json.dumps(
+            {
+                "preset_source": "TEMPLATE_NOT_FOR_LOADING",
+                "thresholds": [
+                    {
+                        "key": "safety.min_implant_nerve_distance_mm",
+                        "approved_value": 2.0,
+                        "approved_by": ACTOR,
+                        "approved_at": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    filled_target = tmp_path / "other_approved.local.json"
+    filled_target.write_text(
+        json.dumps(
+            {
+                "preset_source": "REAL_CASE_UNLOCK_APPROVED",
+                "thresholds": [
+                    {
+                        "key": "safety.min_implant_nerve_distance_mm",
+                        "approved_value": 2.0,
+                        "approved_by": ACTOR,
+                        "approved_at": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sym_to_tpl = tmp_path / "real_case_unlock.local.json"
+    sym_to_filled = tmp_path / "alt_unlock.local.json"
+    try:
+        sym_to_tpl.symlink_to(tpl_target)
+        sym_to_filled.symlink_to(filled_target)
+    except OSError:
+        pytest.skip("Filesystem/OS disallows creating symlinks")
+
+    res_tpl = ru.load_approved_values(sym_to_tpl)
+    assert res_tpl.values == {}
+    assert res_tpl.error != ""
+
+    res_filled = ru.load_approved_values(sym_to_filled)
+    assert res_filled.values == {}
+    assert res_filled.error != ""
+
+
+@pytest.mark.parametrize(
+    "py39_unfriendly_ts",
+    [
+        "2026-01-01T12:00:00.12345Z",
+        "2026-01-01T12:00:00.1Z",
+        "2026-01-01T12:00:00.123456789+07:00",
+        "2026-01-01T12:00:00.12345z",
+        "2026-01-01T12:00:00z",
+    ],
+)
+def test_p2_1r2_catalog_only_save_normalizes_existing_unlock_for_python39_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, py39_unfriendly_ts: str
+) -> None:
+    import re as _re
+    from datetime import datetime as _real_dt
+
+    cat_target = tmp_path / "local" / "real_catalog.local.json"
+    unl_target = tmp_path / "local" / "real_case_unlock.local.json"
+    cat_target.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("IVN_REAL_CATALOG_FILE", str(cat_target))
+    monkeypatch.setenv("IVN_REAL_UNLOCK_FILE", str(unl_target))
+
+    cat_payload = {
+        "manufacturer": "Fixture",
+        "system": "A",
+        "source_note": "Tài liệu thử",
+        "units": "mm",
+        "catalog_version": "1",
+        "items": [
+            {
+                "manufacturer": "Fixture",
+                "model": "M",
+                "ref": "I",
+                "kind": "standard",
+                "platform": "P",
+                "diameter_mm": 4.0,
+                "length_mm": 10.0,
+                "apex_diameter_mm": 3.0,
+            }
+        ],
+        "components": [
+            {
+                "component": "drill_sleeve",
+                "ref": "S",
+                "inner_diameter_mm": 4.0,
+                "outer_diameter_mm": 5.0,
+                "height_mm": 3.0,
+                "offset_mm": 0.0,
+            }
+        ],
+        "drill_kit": {
+            "kit_ref": "K",
+            "compatible_implant_refs": ["I"],
+            "drill_tip_length_mm": 1.25,
+            "available_drill_lengths_mm": [18.0, 26.0],
+            "handpiece": {"kit_ref": "K", "ref": "H", "short_mm": 10.0, "long_mm": 12.0, "source": "Fixture"},
+        },
+    }
+    overrides = {
+        "registration.min_icp_fitness": 0.55,
+        "registration.min_landmark_pairs": 4,
+        "registration.min_landmark_spread_ratio": 0.12,
+        "registration.max_scale_deviation": 0.05,
+        "registration.min_reference_teeth": 3,
+        "sinus.air_threshold": -400.0,
+        "sinus.bone_threshold": 0.0,
+        "safety.drill_tip_length_mm": 1.25,
+        "decision.bone_containment_ratio_min": 0.9,
+    }
+    unl_payload = {
+        "preset_source": setup.APPROVED_SOURCE,
+        "thresholds": [
+            {
+                "key": key,
+                "approved_value": overrides.get(key, 1.5),
+                "approved_at": py39_unfriendly_ts,
+                "approved_by": ACTOR,
+            }
+            for key in ru.KNOWN_KEYS
+        ],
+    }
+    # Pre-existing unlock on disk has .12345Z / lowercase z; only catalog will be imported
+    unl_target.write_text(json.dumps(unl_payload, ensure_ascii=False), encoding="utf-8")
+    new_cat_src = tmp_path / "new_cat.json"
+    new_cat_src.write_text(json.dumps(dict(cat_payload, catalog_version="2"), ensure_ascii=False), encoding="utf-8")
+
+    # Emulate Python 3.9's strict datetime.fromisoformat inside ivn.real_setup
+    py39_iso_re = _re.compile(
+        r"\A\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.(?:\d{3}|\d{6}))?(?:[+-]\d{2}:\d{2})?)?\Z"
+    )
+
+    class _Py39DateTimeProxy:
+        @staticmethod
+        def fromisoformat(val: str) -> Any:
+            if not isinstance(val, str) or py39_iso_re.fullmatch(val) is None:
+                raise ValueError(f"Invalid isoformat string on Py3.9: {val!r}")
+            return _real_dt.fromisoformat(val)
+
+    monkeypatch.setattr(setup, "datetime", _Py39DateTimeProxy)
+
+    ed = rue.RealUnlockEditor()
+    ed.load("catalog", new_cat_src)
+    assert ed.pending == {"catalog"}
+    assert ed.can_save() is True
+    ed.save()
+
+    loaded = ru.load_approved_values(unl_target)
+    assert loaded.error == ""
+    assert loaded.rejected == {}
+    assert len(loaded.values) == len(ru.KNOWN_KEYS)
+
+
+@pytest.mark.parametrize(
+    "reserved_note",
+    ["create", "new version 1", "new version 2", "upstream fdi_site v2"],
+)
+def test_p2_2r2_reserved_log_notes_cannot_spoof_provenance_or_bypass_edit_flags(
+    tmp_path: Path, reserved_note: str
+) -> None:
+    _bdir, out_p = _session_fixture(tmp_path)
+    gate = WorkflowGate(pathway="mandible")
+    gate.mark_clinician_edited("implant_candidates", ACTOR, note="edit")
+    gate.begin_review("implant_candidates", ACTOR, note=reserved_note)
+
+    # 1. Forward version-bump provenance check still detects the clinician edit
+    assert ss._gate_requires_edit_flags(gate) is True
+    stack = ss.CADCommandStack(ss.CADState(implant_pose=POSE_1), gate)
+    assert stack.current.user_edited is True
+    assert stack.current.requires_doctor_confirmation is True
+
+    # 2. save_session rejects reserved system note on non-version transition (even with flags True)
+    for flags in ((False, False), (True, True)):
+        st = ss.SessionState(
+            case_id="IVN-P2-2R2-001",
+            data_kind="REAL_ANONYMIZED_CBCT",
+            bundle_ref="b1",
+            gate=gate,
+            cad=ss.CADState(implant_pose=POSE_1, user_edited=flags[0], requires_doctor_confirmation=flags[1]),
+        )
+        with pytest.raises(ss.SessionStateError):
+            ss.save_session(out_p, st)
+    assert not out_p.exists()
+
+    # 3. Tampered + re-hashed session file with reserved note on under_review fails closed on load_session
+    clean_gate = WorkflowGate(pathway="mandible")
+    clean_gate.mark_clinician_edited("implant_candidates", ACTOR, note="edit")
+    clean_gate.begin_review("implant_candidates", ACTOR, note="Hàm dưới: răng 46")
+    ss.save_session(
+        out_p,
+        ss.SessionState(
+            case_id="IVN-P2-2R2-001",
+            data_kind="REAL_ANONYMIZED_CBCT",
+            bundle_ref="b1",
+            gate=clean_gate,
+            cad=ss.CADState(implant_pose=POSE_1, user_edited=True, requires_doctor_confirmation=True),
+        ),
+    )
+    raw = json.loads(out_p.read_text(encoding="utf-8"))
+    del raw["content_sha256"]
+    raw["gate"]["log"][-1]["note"] = reserved_note
+    raw["cad"]["user_edited"] = False
+    raw["cad"]["requires_doctor_confirmation"] = False
+    raw["content_sha256"] = hashlib.sha256(
+        json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    out_p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ss.SessionStateError):
+        ss.load_session(out_p)
+
+
+@pytest.mark.parametrize("data_kind", ["REAL_ANONYMIZED_CBCT", "SYNTHETIC_PHANTOM"])
+def test_p2_3r2_non_clinic_manifest_symlink_rejected_on_save_and_load(
+    tmp_path: Path, data_kind: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    outside_manifest = outside / "manifest.json"
+    outside_manifest.write_text('{"sha256":{}}', encoding="utf-8")
+
+    sess_root = tmp_path / "session_dir"
+    b2 = sess_root / "b2"
+    b2.mkdir(parents=True, exist_ok=True)
+    out_p = sess_root / "case.ivnsess.json"
+
+    # Save valid session first so we can also test post-save symlink swap on load_session & load_session_bundle
+    real_manifest = b2 / "manifest.json"
+    real_manifest.write_text('{"sha256":{}}', encoding="utf-8")
+    valid_state = ss.SessionState(
+        case_id="IVN-P2-3R2-001",
+        data_kind=data_kind,
+        bundle_ref="b2",
+        gate=WorkflowGate(pathway="mandible"),
+        cad=ss.CADState(),
+    )
+    ss.save_session(out_p, valid_state)
+    saved_state = ss.load_session(out_p)
+
+    # Replace b2/manifest.json with symlink to outside/manifest.json
+    real_manifest.unlink()
+    try:
+        real_manifest.symlink_to(outside_manifest)
+    except OSError:
+        pytest.skip("Filesystem/OS disallows creating symlinks")
+
+    with pytest.raises(ss.SessionStateError):
+        ss.bundle_reference(out_p, b2)
+    with pytest.raises(ss.SessionStateError):
+        ss.save_session(sess_root / "new.ivnsess.json", valid_state)
+    with pytest.raises(ss.SessionStateError):
+        ss.load_session(out_p)
+    with pytest.raises(ss.SessionStateError):
+        ss.load_session_bundle(out_p, saved_state)
+
+
+def test_p3_1r2_whitespace_padding_max_len_and_direct_decode_overflow(tmp_path: Path) -> None:
+    assert ss._is_clean_metadata_text(" " * 10000 + "ok", max_len=512) is False
+    assert ss._is_clean_metadata_text(" " * 100000, max_len=512) is False
+    assert ss._is_clean_metadata_text(" " * 513, max_len=512) is False
+    padded_ui = " " * 10000 + "ok"
+    assert rue._sanitize_ui_detail(padded_ui) != padded_ui
+
+    for huge in (10**400, -(10**400)):
+        with pytest.raises(ss.SessionStateError):
+            ss._number(huge)
+
+    _bdir, out_p = _session_fixture(tmp_path)
+    ss.save_session(
+        out_p,
+        ss.SessionState(
+            case_id="IVN-P3-1R2-001",
+            data_kind="REAL_ANONYMIZED_CBCT",
+            bundle_ref="b1",
+            gate=WorkflowGate(pathway="mandible"),
+            cad=ss.CADState(implant_pose=POSE_0),
+        ),
+    )
+    payload = json.loads(out_p.read_text(encoding="utf-8"))
+    del payload["content_sha256"]
+    payload["cad"]["implant_pose"]["diameter_mm"] = 10**400
+    with pytest.raises(ss.SessionStateError):
+        ss._decode(payload, out_p)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_val"),
+    [
+        ("approved_steps", ""),
+        ("approved_steps", {}),
+        ("approved_steps", [1]),
+        ("approved_steps", (1,)),
+        ("approved_steps", None),
+        ("sinus_seed", "false"),
+        ("sinus_seed", 1),
+        ("sinus_seed", None),
+        ("implant_seed", "no"),
+        ("implant_seed", 1),
+        ("crest_point", 1),
+        ("crest_point", "true"),
+        ("catalog_missing", None),
+        ("catalog_missing", False),
+        ("catalog_missing", _EvilStr("")),
+        ("price_missing", None),
+        ("price_missing", 0),
+        ("price_missing", _EvilStr("")),
+    ],
+)
+def test_p3_2r2_realfacts_enforces_strict_set_bool_and_str_types(
+    field_name: str, bad_val: Any
+) -> None:
+    with pytest.raises(ValueError):
+        ru.RealFacts(**{field_name: bad_val})  # type: ignore[arg-type]
+
+    # Post-construction mutation before missing_for_step must ALSO fail closed
+    facts = ru.RealFacts(pathway="mandible", approved_steps={1, 2})
+    assert type(facts.approved_steps) is frozenset
+    setattr(facts, field_name, bad_val)
+    with pytest.raises(ValueError):
+        ru.missing_for_step(7, _approved_sample(), facts)
+
+
+# =============================================================================
+# 7. Real bundle integration smoke (real_lower & real_upper)
 # =============================================================================
 
 

@@ -23,7 +23,14 @@ def _sanitize_ui_detail(text: str) -> str:
     if type(text) is not str or not text.strip():
         return "Lỗi không xác định"
     is_reviewer_err = "reviewers.json" in text or "người duyệt" in text.lower()
-    if real_unlock._has_spoof_unicode(text) or real_unlock._has_spoof_unicode(unicodedata.normalize("NFKC", text)):
+    if len(text) > 512:
+        return (
+            "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+            if is_reviewer_err
+            else "Nội dung lỗi cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
+        )
+    nfkc = unicodedata.normalize("NFKC", text)
+    if len(nfkc) > 512 or real_unlock._has_spoof_unicode(text) or real_unlock._has_spoof_unicode(nfkc):
         return (
             "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
             if is_reviewer_err
@@ -53,7 +60,11 @@ def _sanitize_ui_detail(text: str) -> str:
                 else "Giá trị cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
             )
     try:
-        validate_clean_identifier(probe.strip(), field_name="ui_detail", max_len=512)
+        raw_clean = raw_without_cfg.strip()
+        probe_clean = probe.strip()
+        validate_clean_identifier(raw_clean, field_name="ui_detail", max_len=512)
+        if probe_clean != raw_clean:
+            validate_clean_identifier(probe_clean, field_name="ui_detail", max_len=512)
     except PhiF06GuardError:
         return (
             "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
@@ -115,27 +126,36 @@ class RealUnlockEditor:
         self.sources = dict(self.targets)
         self._documents: dict[str, dict] = {}
         self._checks: dict[str, list] = {}
+        self._normalized: set[str] = set()
         self.pending: set[str] = set()
         for name, path in self.targets.items():
             self.load(name, path)
 
     def load(self, name: str, source: Path) -> None:
         self.pending.discard(name)
+        self._normalized.discard(name)
         self._documents.pop(name, None)
         self.sources[name] = Path(source)
         title = "Catalog và kit" if name == "catalog" else "Ngưỡng mở khóa"
         try:
+            if self.sources[name].is_symlink() and "TEMPLATE" in self.sources[name].resolve().name.upper():
+                raise setup.SetupError("Từ chối nạp liên kết tượng trưng trỏ tới mẫu TEMPLATE")
             data = setup.read_json(source)
             if name == "catalog":
                 data = setup.validate_catalog(data)
                 rows = _catalog_rows(data)
             else:
-                data = _normalize_unlock_timestamps(data)
+                raw_data = data
+                data = _normalize_unlock_timestamps(raw_data)
+                if data != raw_data:
+                    self._normalized.add(name)
                 rows = [_sanitize_check(row) for row in setup.unlock_checks(data)]
                 if any(row.status != "Hợp lệ" for row in rows):
+                    self._normalized.discard(name)
                     self._checks[name] = rows
                     return
                 if {row.key for row in rows} != set(real_unlock.KNOWN_KEYS):
+                    self._normalized.discard(name)
                     raise setup.SetupError("Mẫu không khớp bộ đọc của Slicer")
             self._documents[name] = data
             self._checks[name] = rows
@@ -166,7 +186,16 @@ class RealUnlockEditor:
     def save(self) -> None:
         if not self.can_save():
             raise setup.SetupError("Cần đủ catalog và 29 ngưỡng hợp lệ, khớp kit")
+        payloads = {name: self._documents[name] for name in self.pending}
+        if "unlock" not in payloads:
+            if self.targets["unlock"].exists():
+                disk_raw = setup.read_json(self.targets["unlock"])
+                disk_norm = _normalize_unlock_timestamps(disk_raw)
+                if disk_norm != disk_raw:
+                    payloads["unlock"] = disk_norm
+            elif "unlock" in self._normalized and "unlock" in self._documents:
+                payloads["unlock"] = self._documents["unlock"]
         setup.install(catalog_file=self.targets["catalog"], unlock_file=self.targets["unlock"],
-                      **{name: self._documents[name] for name in self.pending})
+                      **payloads)
         for name, path in self.targets.items():
             self.load(name, path)

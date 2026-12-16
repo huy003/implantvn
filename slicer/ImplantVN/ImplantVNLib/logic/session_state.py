@@ -56,6 +56,8 @@ _ISO_TZ_TS_RE = re.compile(
 )
 _WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 _PATH_IN_TEXT = re.compile(r"(?:^|[\s\"'=:([{])[/\\]|[A-Za-z]:[/\\]|~[/\\]|file:[/]{2,}", re.IGNORECASE)
+_RESERVED_LOG_NOTE_RE = re.compile(r"\A(?:create|new version [0-9]+|upstream [A-Za-z0-9_.-]+ v[0-9]+)\Z")
+_BUNDLE_CORE_FILES = ("manifest.json", "arrays.npz", "meta.json", "seg.npz", "seg_meta.json")
 _INVALID_DATA = (ValueError, TypeError, KeyError, RuntimeError, ReviewError, FrameError, GuideError, OverflowError)
 
 
@@ -105,9 +107,12 @@ def _has_vn_gray_f06(text: str) -> bool:
 
 
 def _is_clean_metadata_text(value: str, *, allow_empty: bool = True, max_len: int = 512) -> bool:
-    if type(value) is not str:
+    if type(value) is not str or type(allow_empty) is not bool or type(max_len) is not int or max_len < 1:
         return False
-    if _has_spoof_unicode(value) or _has_spoof_unicode(unicodedata.normalize("NFKC", value)):
+    if len(value) > max_len:
+        return False
+    nfkc = unicodedata.normalize("NFKC", value)
+    if len(nfkc) > max_len or _has_spoof_unicode(value) or _has_spoof_unicode(nfkc):
         return False
     if value == "":
         return allow_empty
@@ -122,7 +127,9 @@ def _is_clean_metadata_text(value: str, *, allow_empty: bool = True, max_len: in
     if _has_extra_phi_f06(probe):
         return False
     try:
-        validate_clean_identifier(probe, field_name="session_metadata", max_len=max_len)
+        validate_clean_identifier(stripped, field_name="session_metadata", max_len=max_len)
+        if probe != stripped:
+            validate_clean_identifier(probe, field_name="session_metadata", max_len=max_len)
     except PhiF06GuardError:
         return False
     return True
@@ -183,9 +190,15 @@ def _parse_iso_tz_timestamp(value: Any) -> datetime:
 
 
 def _number(value: Any, *, positive: bool = False) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or (positive and value <= 0):
+    if type(value) not in (int, float):
         raise SessionStateError("Cần giá trị hữu hạn và đúng miền.")
-    return float(value)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SessionStateError("Cần giá trị hữu hạn và đúng miền.") from exc
+    if not math.isfinite(num) or (positive and num <= 0.0):
+        raise SessionStateError("Cần giá trị hữu hạn và đúng miền.")
+    return num
 
 
 def _integer(value: Any, minimum: int, maximum: Optional[int] = None) -> int:
@@ -288,22 +301,42 @@ def _decode_cad(raw: Any) -> CADState:
 
 
 def _bundle_path(ref: Any, location: Path) -> Path:
-    if type(ref) is not str:
+    if type(ref) is not str or not ref or len(ref) > 512:
         raise SessionStateError("Thiếu tham chiếu bundle.")
     rel = PurePosixPath(ref)
-    if rel.as_posix() != ref or any(
-        part in (".", "..")
-        or _ID.fullmatch(part) is None
-        or part.endswith(".")
-        or _WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0])
-        or not _is_clean_metadata_text(part, allow_empty=False, max_len=128)
-        for part in rel.parts
+    if (
+        rel.as_posix() != ref
+        or any(
+            part in (".", "..")
+            or _ID.fullmatch(part) is None
+            or part.endswith(".")
+            or _WINDOWS_DEVICE.fullmatch(part.split(".", 1)[0])
+            or not _is_clean_metadata_text(part, allow_empty=False, max_len=128)
+            for part in rel.parts
+        )
+        or (
+            bool(rel.parts)
+            and (
+                not _is_clean_metadata_text(" ".join(rel.parts), allow_empty=False, max_len=512)
+                or not _is_clean_metadata_text("_".join(rel.parts), allow_empty=False, max_len=512)
+            )
+        )
     ):
         raise SessionStateError("Bundle cần đường dẫn tương đối, có tên thư mục di động.")
     root = location.parent.resolve()
-    target = root.joinpath(*rel.parts).resolve()
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink() or not cur.resolve().is_relative_to(root):
+            raise SessionStateError("Bundle nằm ngoài thư mục phiên.")
+    target = cur.resolve()
     if not target.is_relative_to(root):
         raise SessionStateError("Bundle nằm ngoài thư mục phiên.")
+    for name in _BUNDLE_CORE_FILES:
+        raw_entry = cur / name
+        res_entry = target / name
+        if raw_entry.is_symlink() or res_entry.is_symlink() or not res_entry.resolve().is_relative_to(root):
+            raise SessionStateError("Manifest hoặc tệp bundle chứa liên kết tượng trưng không hợp lệ.")
     return target
 
 
@@ -318,7 +351,10 @@ def bundle_reference(path: Path, bundle_dir: Path) -> str:
 
 
 def _manifest_sha256(bundle_dir: Path) -> str:
-    return hashlib.sha256((bundle_dir / "manifest.json").read_bytes()).hexdigest()
+    manifest = Path(bundle_dir) / "manifest.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise SessionStateError("Manifest bundle không hợp lệ.")
+    return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
 
 def _bundle_root(kind: str, ref: str, case_id: str, pathway: str, path: Path) -> Path:
@@ -450,6 +486,8 @@ def _decode_gate(raw: Any) -> WorkflowGate:
                 raise SessionStateError("Lịch sử thiếu bước đánh dấu superseded.")
             i += 1 + len(hit)
             continue
+        if _RESERVED_LOG_NOTE_RE.fullmatch(note) is not None:
+            raise SessionStateError("Ghi chú sự kiện duyệt dùng từ khóa hệ thống không hợp lệ.")
         if new != art.state:
             if new == "approved":
                 assert_human_clinician(actor)
@@ -470,50 +508,78 @@ def _decode_gate(raw: Any) -> WorkflowGate:
     return gate
 
 
+def _artifact_current_version_edited(gate: WorkflowGate, artifact_id: str) -> bool:
+    art = gate.graph.a[artifact_id]
+    if art.state == "edited_by_clinician":
+        return True
+    ver = 0
+    edited = False
+    for ev in gate.graph.log:
+        if ev.get("artifact") != artifact_id:
+            continue
+        frm = ev.get("from")
+        to = ev.get("to")
+        note = ev.get("note", "")
+        if frm is None:
+            ver = 1
+            edited = to == "edited_by_clinician"
+        elif to in ("draft_ai", "edited_by_clinician") and note == f"new version {ver + 1}" and ver + 1 <= art.version:
+            ver += 1
+            edited = to == "edited_by_clinician"
+        elif to == "edited_by_clinician" or frm == "edited_by_clinician":
+            edited = True
+    return edited
+
+
 def _gate_requires_edit_flags(gate: WorkflowGate) -> bool:
     return any(
         art.state == "edited_by_clinician"
-        or (art.state == "under_review" and gate._current_version_edited(aid))
+        or (art.state in ("under_review", "rejected") and _artifact_current_version_edited(gate, aid))
         for aid, art in gate.graph.a.items()
     )
 
 
 def _decode(raw: Any, path: Path) -> SessionState:
-    s = _fields(raw, ("format", "version", "frame", *(f.name for f in fields(SessionState))), "session")
-    if s["format"] != SESSION_FORMAT or type(s["version"]) is not int or s["version"] != SESSION_VERSION:
-        raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
-    if type(s["frame"]) is not str or s["frame"] != "CBCT_LPS" or type(s["data_kind"]) is not str or s["data_kind"] not in DATA_KINDS:
-        raise SessionStateError("Hệ tọa độ hoặc loại dữ liệu không hợp lệ.")
-    digest = s["bundle_manifest_sha256"]
-    if type(digest) is not str or re.fullmatch(r"\A[0-9a-f]{64}\Z", digest) is None:
-        raise SessionStateError("Thiếu SHA-256 manifest của bundle.")
-    gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"])
-    if _gate_requires_edit_flags(gate) and (not cad.user_edited or not cad.requires_doctor_confirmation):
-        raise SessionStateError("Phiên có chỉnh sửa của bác sĩ nhưng thiếu cờ xác nhận CAD.")
-    _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
-    if s["data_kind"] == CLINIC_DATA_KIND:
-        clean = deepcopy(s)
-        inferred_kind = _clinic_metadata(clean)
-        if clean != s:
-            raise SessionStateError("Metadata ca phòng khám không hợp lệ.")
-        if inferred_kind is not None and cad.implant_pose is not None:
-            upgraded_pose = cad.implant_pose.replaced(implant_kind=inferred_kind)
-            # Preserve exact unit-vector bits from _pose so round-trip apex does not drift.
-            object.__setattr__(upgraded_pose, "axis_lps", cad.implant_pose.axis_lps)
-            cad = replace(cad, implant_pose=upgraded_pose)
-    if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
-        raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
-    site = _fdi(s["site_fdi"])
-    actor = s["real_fdi_confirmed_by"]
-    if actor is not None:
-        _identifier(actor)
-        assert_human_clinician(actor)
-        if site is None or s["data_kind"] not in ("REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND):
-            raise SessionStateError("Xác nhận FDI không khớp hồ sơ.")
-    return SessionState(
-        _identifier(s["case_id"]), s["data_kind"], s["bundle_ref"], gate, cad,
-        _integer(s["current_step"], 1, len(STEPS)), site, actor, digest,
-    )
+    try:
+        s = _fields(raw, ("format", "version", "frame", *(f.name for f in fields(SessionState))), "session")
+        if s["format"] != SESSION_FORMAT or type(s["version"]) is not int or s["version"] != SESSION_VERSION:
+            raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
+        if type(s["frame"]) is not str or s["frame"] != "CBCT_LPS" or type(s["data_kind"]) is not str or s["data_kind"] not in DATA_KINDS:
+            raise SessionStateError("Hệ tọa độ hoặc loại dữ liệu không hợp lệ.")
+        digest = s["bundle_manifest_sha256"]
+        if type(digest) is not str or re.fullmatch(r"\A[0-9a-f]{64}\Z", digest) is None:
+            raise SessionStateError("Thiếu SHA-256 manifest của bundle.")
+        gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"])
+        if _gate_requires_edit_flags(gate) and (not cad.user_edited or not cad.requires_doctor_confirmation):
+            raise SessionStateError("Phiên có chỉnh sửa của bác sĩ nhưng thiếu cờ xác nhận CAD.")
+        _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
+        if s["data_kind"] == CLINIC_DATA_KIND:
+            clean = deepcopy(s)
+            inferred_kind = _clinic_metadata(clean)
+            if clean != s:
+                raise SessionStateError("Metadata ca phòng khám không hợp lệ.")
+            if inferred_kind is not None and cad.implant_pose is not None:
+                upgraded_pose = cad.implant_pose.replaced(implant_kind=inferred_kind)
+                # Preserve exact unit-vector bits from _pose so round-trip apex does not drift.
+                object.__setattr__(upgraded_pose, "axis_lps", cad.implant_pose.axis_lps)
+                cad = replace(cad, implant_pose=upgraded_pose)
+        if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
+            raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
+        site = _fdi(s["site_fdi"])
+        actor = s["real_fdi_confirmed_by"]
+        if actor is not None:
+            _identifier(actor)
+            assert_human_clinician(actor)
+            if site is None or s["data_kind"] not in ("REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND):
+                raise SessionStateError("Xác nhận FDI không khớp hồ sơ.")
+        return SessionState(
+            _identifier(s["case_id"]), s["data_kind"], s["bundle_ref"], gate, cad,
+            _integer(s["current_step"], 1, len(STEPS)), site, actor, digest,
+        )
+    except SessionStateError:
+        raise
+    except _INVALID_DATA as exc:
+        raise SessionStateError("Dữ liệu phiên ca không hợp lệ.") from exc
 
 
 def _encode_cad(cad: CADState) -> dict:
@@ -606,10 +672,27 @@ def load_session(path: Path) -> SessionState:
 def load_session_bundle(path: Path, state: SessionState) -> Any:
     """Load and verify the referenced bundle before changing the live Slicer session."""
     try:
-        root = _bundle_root(state.data_kind, state.bundle_ref, state.case_id, state.gate.pathway, Path(path))
-        manifest_bytes = (root / "manifest.json").read_bytes()
+        sess_path = Path(path)
+        root = _bundle_root(state.data_kind, state.bundle_ref, state.case_id, state.gate.pathway, sess_path)
+        manifest_path = root / "manifest.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise SessionStateError("Manifest bundle không hợp lệ.")
+        if state.data_kind != CLINIC_DATA_KIND and not manifest_path.resolve().is_relative_to(sess_path.parent.resolve()):
+            raise SessionStateError("Manifest bundle nằm ngoài thư mục phiên.")
+        manifest_bytes = manifest_path.read_bytes()
         if hashlib.sha256(manifest_bytes).hexdigest() != state.bundle_manifest_sha256:
             raise SessionStateError("Manifest bundle đã thay đổi hoặc không khớp phiên.")
+        manifest_obj = json.loads(manifest_bytes, object_pairs_hook=_unique_keys)
+        if not isinstance(manifest_obj, dict):
+            raise SessionStateError("Manifest bundle không hợp lệ.")
+        sha_map = manifest_obj.get("sha256")
+        if isinstance(sha_map, dict):
+            for rel_name in sha_map:
+                if type(rel_name) is not str or not rel_name:
+                    raise SessionStateError("Manifest bundle chứa đường dẫn tệp không hợp lệ.")
+                entry = root / rel_name
+                if entry.is_symlink() or not entry.resolve().is_relative_to(root):
+                    raise SessionStateError("Tệp trong bundle chứa liên kết tượng trưng hoặc nằm ngoài bundle.")
         if state.data_kind == "SYNTHETIC_PHANTOM":
             from .demo_bundle_io import load_bundle
 
@@ -619,7 +702,7 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
             from .real_segmentation import SEG_FILES, load_segmentation
 
             bundle = load_real_bundle(root)
-            listed = json.loads(manifest_bytes)["sha256"]
+            listed = manifest_obj["sha256"]
             if any(name in listed or (root / name).exists() for name in SEG_FILES):
                 if not all((root / name).is_file() for name in SEG_FILES):
                     raise SessionStateError("Bundle thiếu tệp phân đoạn.")
