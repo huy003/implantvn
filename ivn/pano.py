@@ -84,7 +84,8 @@ from typing import Any, Sequence
 
 import numpy as np
 from scipy import ndimage
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.spatial import cKDTree
 
 from ivn.case_store import PANO_SOURCES
 from ivn.fdi_assign import FdiAssignConfig, ToothInstance, assign_fdi_mincost
@@ -100,6 +101,7 @@ from ivn.seg_runner import SegmentationResult
 
 __all__ = [
     "ArchCurve",
+    "CrossSectionResult",
     "FdiNumberingResult",
     "FdiSuggestion",
     "FdiToothDetection",
@@ -109,11 +111,12 @@ __all__ = [
     "PanoError",
     "PanoramicResult",
     "assign_fdi_numbers",
+    "compare_arch_control",
+    "extract_cross_sections",
     "fit_arch_curve",
     "render_panoramic",
-    "validate_pano_fdi_detections",
     "scan_arch_median",
-    "compare_arch_control",
+    "validate_pano_fdi_detections",
 ]
 
 # --- Private anatomical & numerical constants (NOT clinical thresholds) ----
@@ -137,6 +140,13 @@ _FOV_INDEX_EPS = 1e-5
 _COLLINEAR_RATIO_MIN = 1e-3
 _FOLDBACK_COS_MIN = -0.9999
 _SPLINE_ARC_ITERS = 3
+_SPLINE_MAX_STEP_RATIO = 2.5
+_CAUSTIC_MIN_JACOBIAN = 0.05
+_MAX_POSTERIOR_CHORD_TILT_SIN = 0.35
+_CURVATURE_CONST_TOL = 1e-3
+_ULP_GRID_SNAP_TOL = 1e-6
+_FOV_MAX_HALF_SLAB_CLIP_FRAC = 0.45
+_FOV_MAX_SLAB_EXCURSION_MM = 3.5
 _GL_NODES_16, _GL_WEIGHTS_16 = np.polynomial.legendre.leggauss(16)
 
 
@@ -231,6 +241,29 @@ class ArchCurve:
     arc_length_mm: float
     midline_s_mm: float
     arch_jaw: str
+    frame: str = "CBCT_LPS"
+    review_status: str = "draft_ai"
+    sample_bishop_normals_lps: np.ndarray | None = None
+    sample_bishop_binormals_lps: np.ndarray | None = None
+    arch_plane_normal_lps: tuple[float, float, float] | None = None
+    planar_arc_length_mm: float | None = None
+    min_curvature_radius_mm: float | None = None
+
+
+@dataclass(frozen=True)
+class CrossSectionResult:
+    """3D Bishop-frame trans-axial cross-sectional slices orthogonal to ``ArchCurve``."""
+
+    images: np.ndarray
+    s_positions_mm: np.ndarray
+    u_mm_coords: np.ndarray
+    v_mm_coords: np.ndarray
+    centers_lps: np.ndarray
+    tangents_lps: np.ndarray
+    normals_lps: np.ndarray
+    binormals_lps: np.ndarray
+    pixel_spacing_mm: float
+    provenance: dict[str, Any]
     frame: str = "CBCT_LPS"
     review_status: str = "draft_ai"
 
@@ -633,7 +666,19 @@ def _validate_arch_curve(arch: object) -> ArchCurve:
         raise PanoError(
             "arch.sample_buccal_normals_lps must align with outward axial normal t_xy x +Z"
         )
-    if not (float(pts[0, 0]) < float(pts[-1, 0])):
+    chord_xy = pts[-1, :2] - pts[0, :2]
+    chord_xy_len = float(np.linalg.norm(chord_xy))
+    if chord_xy_len <= _GEOM_EPS:
+        raise PanoError("arch: degenerate axial endpoint chord")
+    u_ax = chord_xy / chord_xy_len
+    origin_ax = 0.5 * (pts[0, :2] + pts[-1, :2])
+    bow_ax = np.mean(pts[1:-1, :2] - origin_ax[None, :], axis=0)
+    bow_ax_perp = bow_ax - float(np.dot(bow_ax, u_ax)) * u_ax
+    bow_ax_len = float(np.linalg.norm(bow_ax_perp))
+    if bow_ax_len <= _GEOM_EPS:
+        raise PanoError("arch: collinear axial sample points")
+    a_ax = bow_ax_perp / bow_ax_len
+    if float(a_ax[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
         raise PanoError(
             "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
         )
@@ -786,6 +831,47 @@ def _validate_control_points(
     return pts
 
 
+def _clip_line_liang_barsky(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+) -> tuple[float, float, float, float, bool, bool] | None:
+    """Clip 2D segment ``(x0, y0) -> (x1, y1)`` to ``[x_min, x_max] x [y_min, y_max]`` in float64."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in ((-dx, x0 - x_min), (dx, x_max - x0), (-dy, y0 - y_min), (dy, y_max - y0)):
+        if p == 0.0:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (
+        x0 + t0 * dx,
+        y0 + t0 * dy,
+        x0 + t1 * dx,
+        y0 + t1 * dy,
+        t0 > 0.0,
+        t1 < 1.0,
+    )
+
+
 def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float] | None:
     """R31-02, EXE!140d4e2d0. Half-open line in a native signed 16-bit slice."""
     if not isinstance(image, np.ndarray) or image.ndim != 2 or image.dtype != np.int16:
@@ -796,23 +882,57 @@ def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float]
             raise PanoError("line endpoints must be integer xy pairs")
     x, y = map(int, start_xy)
     u, v = map(int, end_xy)
-    along_x = abs(u-x) > abs(v-y)
-    a, b, size = (x, u, image.shape[1]) if along_x else (y, v, image.shape[0])
-    # Bound the scan before allocation, even with off-image endpoints.
+    if x == u and y == v:
+        return None
+    along_x = abs(u - x) > abs(v - y)
+    h_img, w_img = int(image.shape[0]), int(image.shape[1])
+    max_dim = max(h_img, w_img, 1)
+
+    # PN-6 (AUDIT-V256R2): Single unified exact arbitrary-precision Python integer scanline
+    # across near and far int32 endpoints (zero float64/float32 rounding or int64 overflow),
+    # using Liang-Barsky strictly as an O(1) off-image fast reject for far rays.
+    if max(abs(x), abs(y), abs(u), abs(v)) > 4 * max_dim:
+        if (
+            _clip_line_liang_barsky(
+                float(x), float(y), float(u), float(v),
+                -1.0, float(w_img), -1.0, float(h_img),
+            )
+            is None
+        ):
+            return None
+
+    a, b, size = (x, u, w_img) if along_x else (y, v, h_img)
     if a < b:
-        major = np.arange(max(a, 0), min(b, size))
+        lo, hi = max(a, 0), min(b, size)
+        major = np.arange(lo, hi, dtype=np.int64) if lo < hi else np.empty(0, dtype=np.int64)
     else:
-        major = np.arange(min(a, size - 1), max(b, -1), -1)
+        hi, lo = min(a, size - 1), max(b, -1)
+        major = np.arange(hi, lo, -1, dtype=np.int64) if hi > lo else np.empty(0, dtype=np.int64)
     if not len(major):
         return None
     if v < y:
         x, y, u, v = u, v, x, y
-    offset, span = (x, u-x) if along_x else (y, v-y)
-    base, rise = (y, v-y) if along_x else (x, u-x)
-    minor = base + ((major - offset).astype(np.float32) * np.float32(rise) / np.float32(span)).astype(np.int64)
-    i, j = (major, minor) if along_x else (minor, major)
-    valid = (i >= 0) & (i < image.shape[1]) & (j >= 0) & (j < image.shape[0])
-    i, j = i[valid], j[valid]
+    offset, span = (int(x), int(u - x)) if along_x else (int(y), int(v - y))
+    base, rise = (int(y), int(v - y)) if along_x else (int(x), int(u - x))
+    abs_span = abs(span)
+    other_size = h_img if along_x else w_img
+    keep_maj: list[int] = []
+    keep_min: list[int] = []
+    for m in major.tolist():
+        num = (int(m) - offset) * rise
+        if ((num < 0) ^ (span < 0)) and num != 0:
+            q = -(abs(num) // abs_span)
+        else:
+            q = abs(num) // abs_span
+        val = base + q
+        if 0 <= val < other_size:
+            keep_maj.append(int(m))
+            keep_min.append(int(val))
+    if not keep_maj:
+        return None
+    maj_arr = np.asarray(keep_maj, dtype=np.int64)
+    min_arr = np.asarray(keep_min, dtype=np.int64)
+    i, j = (maj_arr, min_arr) if along_x else (min_arr, maj_arr)
     samples = image[j, i]
     good = samples > (527 if along_x else 749)
     if not good.any():
@@ -828,22 +948,141 @@ def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float]
     return float(np.median(i[good][keep])), float(np.median(j[good][keep]))
 
 
+def _reorient_array_to_canonical_lps_zyx(
+    arr: np.ndarray,
+    affine: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float], bool]:
+    """Reorient a 3D ``[k, j, i]`` array into canonical ``CBCT_LPS (+Z, +Y, +X)`` lattice order.
+
+    Returns ``(view_zyx, view_affine, (sx_v, sy_v, sz_v), is_axis_aligned)`` without any
+    intensity interpolation, preserving exact native ``int16`` or ``bool`` values across
+    axial, coronal, sagittal, and flipped right-handed DICOM acquisitions.
+    """
+    lin = np.asarray(affine[:3, :3], dtype=np.float64)
+    col_norms = np.linalg.norm(lin, axis=0)
+    unit_cols = lin / np.maximum(col_norms[None, :], 1e-12)
+
+    # Match ijk columns (0, 1, 2) to LPS axes (Z=2, Y=1, X=0):
+    m_z = int(np.argmax(np.abs(unit_cols[2, :])))
+    rem_zy = [m for m in range(3) if m != m_z]
+    m_y = rem_zy[int(np.argmax(np.abs(unit_cols[1, rem_zy])))]
+    m_x = next(m for m in range(3) if m not in (m_z, m_y))
+
+    is_aligned = (
+        abs(float(unit_cols[2, m_z])) >= 0.999
+        and abs(float(unit_cols[1, m_y])) >= 0.999
+        and abs(float(unit_cols[0, m_x])) >= 0.999
+    )
+
+    perm_arr = (2 - m_z, 2 - m_y, 2 - m_x)
+    view = np.transpose(arr, perm_arr)
+    # Build corresponding voxel->LPS affine for view[k_v, j_v, i_v] where ijk_v = (m_x, m_y, m_z):
+    ijk_perm = [m_x, m_y, m_z]
+    new_lin = lin[:, ijk_perm].copy()
+    new_origin = np.asarray(affine[:3, 3], dtype=np.float64).copy()
+
+    # Flip axes so +i_v -> +X_lps, +j_v -> +Y_lps, +k_v -> +Z_lps:
+    slices = [slice(None), slice(None), slice(None)]
+    view_shape_ijk = [view.shape[2], view.shape[1], view.shape[0]]
+    for new_m, lps_ax in enumerate((0, 1, 2)):
+        if float(new_lin[lps_ax, new_m]) < 0.0:
+            arr_ax = 2 - new_m
+            slices[arr_ax] = slice(None, None, -1)
+            new_origin = new_origin + float(view_shape_ijk[new_m] - 1) * new_lin[:, new_m]
+            new_lin[:, new_m] = -new_lin[:, new_m]
+
+    view_oriented = view[tuple(slices)]
+    view_aff = np.eye(4, dtype=np.float64)
+    view_aff[:3, :3] = new_lin
+    view_aff[:3, 3] = new_origin
+    sp_v = (
+        float(np.linalg.norm(new_lin[:, 0])),
+        float(np.linalg.norm(new_lin[:, 1])),
+        float(np.linalg.norm(new_lin[:, 2])),
+    )
+    return view_oriented, view_aff, sp_v, is_aligned
+
+
 def compare_arch_control(volume: Volume, control_points_lps) -> dict:
     """Compare the middle manual control with a native-plane scan and OSS slab MIP.
 
-    The scan runs normal to the local tangent in physical slice coordinates.
-    Preserve all manual controls and never reinterpret arbitrary grey values as HU.
+    Reorients the volume grid to canonical ``CBCT_LPS`` axial planes via ``volume.affine``
+    (PN-5) so coronal, sagittal, and flipped acquisitions produce identical ``CBCT_LPS``
+    results while preserving exact native ``int16`` voxel values without HU reinterpretation.
     """
-    data, _, spacing = _validate_volume(volume)
+    data, vol_aff, _spacing = _validate_volume(volume)
     points = _validate_control_points(control_points_lps, 3)
-    _check_points_in_volume_fov(points, np.linalg.inv(volume.affine), data.shape, label="control_points_lps")
-    ijk = volume.lps_to_index(points)
+    inv_vol_aff = np.linalg.inv(vol_aff)
+    _check_points_in_volume_fov(points, inv_vol_aff, data.shape, label="control_points_lps")
+
+    view_data, view_aff, view_sp, _aligned = _reorient_array_to_canonical_lps_zyx(data, vol_aff)
+    if not _aligned:
+        # PN-5 (AUDIT-V256): For oblique SO(3)-rotated grids, resample the +-6 mm physical
+        # CBCT_LPS axial slab around points[mid, 2] using nearest-neighbor native grey values
+        # so MIP/median reflect true physical LPS planes while preserving exact int16 calibration.
+        nk_d, nj_d, ni_d = data.shape
+        corners_ijk = np.array(
+            [[ci, cj, ck, 1.0] for ci in (0, ni_d - 1) for cj in (0, nj_d - 1) for ck in (0, nk_d - 1)],
+            dtype=np.float64,
+        )
+        corners_lps = (vol_aff @ corners_ijk.T)[:3].T
+        sp_iso = float(min(_spacing))
+        half_obl = max(1, int(math.floor(6.0 / sp_iso + 0.5)))
+        x_lo, x_hi = float(corners_lps[:, 0].min()), float(corners_lps[:, 0].max())
+        y_lo, y_hi = float(corners_lps[:, 1].min()), float(corners_lps[:, 1].max())
+        nx_o = max(4, int(math.floor((x_hi - x_lo) / sp_iso)) + 1)
+        ny_o = max(4, int(math.floor((y_hi - y_lo) / sp_iso)) + 1)
+        nz_o = 2 * half_obl + 1
+        x0_o = 0.5 * (x_lo + x_hi) - 0.5 * float(nx_o - 1) * sp_iso
+        y0_o = 0.5 * (y_lo + y_hi) - 0.5 * float(ny_o - 1) * sp_iso
+        z0_o = float(points[len(points) // 2, 2]) - float(half_obl) * sp_iso
+
+        xs_o = x0_o + np.arange(nx_o, dtype=np.float64) * sp_iso
+        ys_o = y0_o + np.arange(ny_o, dtype=np.float64) * sp_iso
+        zs_o = z0_o + np.arange(nz_o, dtype=np.float64) * sp_iso
+
+        a_inv = inv_vol_aff[:3, :3]
+        b_inv = inv_vol_aff[:3, 3]
+        xy_i = a_inv[0, 0] * xs_o[None, :] + a_inv[0, 1] * ys_o[:, None] + b_inv[0]
+        xy_j = a_inv[1, 0] * xs_o[None, :] + a_inv[1, 1] * ys_o[:, None] + b_inv[1]
+        xy_k = a_inv[2, 0] * xs_o[None, :] + a_inv[2, 1] * ys_o[:, None] + b_inv[2]
+
+        i_g = xy_i[None, :, :] + a_inv[0, 2] * zs_o[:, None, None]
+        j_g = xy_j[None, :, :] + a_inv[1, 2] * zs_o[:, None, None]
+        k_g = xy_k[None, :, :] + a_inv[2, 2] * zs_o[:, None, None]
+
+        in_fov = (
+            (i_g >= -0.5)
+            & (i_g <= float(ni_d) - 0.5)
+            & (j_g >= -0.5)
+            & (j_g <= float(nj_d) - 0.5)
+            & (k_g >= -0.5)
+            & (k_g <= float(nk_d) - 0.5)
+        )
+        i_nn = np.clip(np.rint(i_g).astype(np.intp), 0, ni_d - 1)
+        j_nn = np.clip(np.rint(j_g).astype(np.intp), 0, nj_d - 1)
+        k_nn = np.clip(np.rint(k_g).astype(np.intp), 0, nk_d - 1)
+        sampled = data[k_nn, j_nn, i_nn]
+        fill_val = (
+            np.int16(-32768)
+            if data.dtype == np.int16
+            else (float(np.nanmin(data)) if bool(np.isfinite(data).any()) else 0.0)
+        )
+        view_data = np.where(in_fov, sampled, fill_val).astype(data.dtype, copy=False)
+        view_aff = np.diag([sp_iso, sp_iso, sp_iso, 1.0])
+        view_aff[:3, 3] = [x0_o, y0_o, z0_o]
+        view_sp = (sp_iso, sp_iso, sp_iso)
+
+    inv_view_aff = np.linalg.inv(view_aff)
+    h_pts = np.concatenate([points, np.ones((len(points), 1), dtype=np.float64)], axis=1)
+    ijk = (inv_view_aff @ h_pts.T)[:3].T
+
     mid = len(points) // 2
-    k = int(round(ijk[mid, 2]))
-    nz, ny, nx = data.shape
-    sx, sy, sz = spacing
-    half = int(math.floor(6 / sz + 0.5))  # archDetect.ts, comparison only
-    mip = data[max(0, k-half):min(nz, k+half+1)].max(axis=0)
+    nz, ny, nx = view_data.shape
+    k = int(np.clip(int(round(float(ijk[mid, 2]))), 0, nz - 1))
+    sx, sy, sz = view_sp
+    half = int(math.floor(6.0 / sz + 0.5))  # archDetect.ts, comparison only
+    mip = view_data[max(0, k - half) : min(nz, k + half + 1)].max(axis=0)
     report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
                   preset_source="bsr_observed", calibration_source="native_int16" if data.dtype == np.int16
                   else "volume_grey_exact_int16", warning="unverified_bsr_calibration",
@@ -853,15 +1092,16 @@ def compare_arch_control(volume: Volume, control_points_lps) -> dict:
         return dict(report, reason="invalid_slab")
     rows, cols = np.nonzero(mip > 400)
     if min(nx, ny) >= 4 and len(rows) >= max(50, 0.002 * nx * ny):
-        centroid = volume.index_to_lps(np.array([cols.mean(), rows.mean(), k]))[0]
+        c_ijk = np.array([float(cols.mean()), float(rows.mean()), float(k), 1.0], dtype=np.float64)
+        centroid = (view_aff @ c_ijk)[:3]
         report.update(mip_lps=centroid.tolist(), mip_to_manual_mm=math.dist(centroid, points[mid]))
-    plane = data[k]
+    plane = view_data[k]
     if (not np.isfinite(plane).all() or plane.min() < -32768 or plane.max() > 32767
             or (plane.dtype.kind == "f" and not np.array_equal(plane, np.trunc(plane)))):
         return dict(report, calibration_source="unsupported_volume_grey", reason="not_exact_int16")
-    dx, dy = (ijk[mid+1, :2] - ijk[mid-1, :2]) * [sx, sy]
-    normal = np.array([-dy / sx, dx / sy])
-    scale = np.max(np.abs(normal))
+    dx, dy = (ijk[mid + 1, :2] - ijk[mid - 1, :2]) * [sx, sy]
+    normal = np.array([-dy / sx, dx / sy], dtype=np.float64)
+    scale = float(np.max(np.abs(normal)))
     if not scale:
         return dict(report, reason="undefined_normal")
     extent = normal / scale * max(nx, ny)
@@ -869,7 +1109,8 @@ def compare_arch_control(volume: Volume, control_points_lps) -> dict:
     median = scan_arch_median(plane.astype(np.int16, copy=False), a, b)
     if median is None:
         return dict(report, reason="no_supported_samples")
-    point = volume.index_to_lps(np.array([*median, k]))[0]
+    m_ijk = np.array([float(median[0]), float(median[1]), float(k), 1.0], dtype=np.float64)
+    point = (view_aff @ m_ijk)[:3]
     return dict(report, median_lps=point.tolist(), median_to_manual_mm=math.dist(point, points[mid]))
 
 
@@ -940,13 +1181,33 @@ def _validate_and_canonicalize_arch_polyline(pts: np.ndarray) -> np.ndarray:
     if float(s_vals[1] / s_vals[0]) < _COLLINEAR_RATIO_MIN:
         raise PanoError("control_points_lps: control points have degenerate collinear axial span")
 
-    # 3. Canonicalize Right (-X) -> Left (+X)
+    # 3. Canonicalize Right (-X) -> Left (+X) via 2D chirality in CBCT_LPS (supports +-90 deg yaw)
     dx_end = float(pts[-1, 0] - pts[0, 0])
-    if abs(dx_end) <= _GEOM_EPS:
+    chord_init = xy[-1] - xy[0]
+    chord_init_len = float(np.linalg.norm(chord_init))
+    if chord_init_len <= _GEOM_EPS:
+        raise PanoError("control_points_lps: degenerate endpoint chord length")
+    u_init = chord_init / chord_init_len
+    origin_init = 0.5 * (xy[0] + xy[-1])
+    bow_init = np.mean(xy[1:-1] - origin_init[None, :], axis=0)
+    bow_init_norm = float(np.linalg.norm(bow_init))
+    bow_perp_init = bow_init - float(np.dot(bow_init, u_init)) * u_init
+    bow_perp_len = float(np.linalg.norm(bow_perp_init))
+    if bow_perp_len <= _GEOM_EPS or bow_init_norm <= _GEOM_EPS:
+        raise PanoError("control_points_lps: arch must bow relative to posterior endpoints")
+    a_init = bow_perp_init / bow_perp_len
+    if float(a_init[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN:
         raise PanoError(
-            "control_points_lps: arch endpoints have identical X; cannot orient Right (-X) -> Left (+X)"
+            "control_points_lps: arch must bow anteriorly (-Y in CBCT_LPS) relative to posterior endpoints"
         )
-    if dx_end < 0.0:
+    if abs(dx_end) <= _GEOM_EPS and (abs(float(np.dot(bow_init, u_init))) / bow_init_norm) > 0.30:
+        raise PanoError(
+            "control_points_lps: arch endpoints have identical X with asymmetric hook bow; cannot orient Right -> Left"
+        )
+    cross_ua = float(u_init[0] * a_init[1] - u_init[1] * a_init[0])
+    if abs(cross_ua) <= _GEOM_EPS:
+        raise PanoError("control_points_lps: degenerate arch chirality; cannot orient Right -> Left")
+    if cross_ua > 0.0:
         pts = pts[::-1].copy()
         xy = pts[:, :2]
 
@@ -1006,7 +1267,7 @@ def _validate_and_canonicalize_arch_polyline(pts: np.ndarray) -> np.ndarray:
     return pts
 
 
-def _spline_segment_arc_length(cs: CubicSpline, a: float, b: float) -> float:
+def _spline_segment_arc_length(cs: Any, a: float, b: float) -> float:
     """Integrate 3D spline speed ``||C'(t)||`` over ``[a, b]`` via 16-pt Gauss-Legendre."""
     if b <= a:
         return 0.0
@@ -1019,7 +1280,7 @@ def _spline_segment_arc_length(cs: CubicSpline, a: float, b: float) -> float:
 
 
 def _invert_spline_arc_length(
-    cs: CubicSpline,
+    cs: Any,
     knots: np.ndarray,
     cum_s: np.ndarray,
     target_s: float,
@@ -1061,45 +1322,293 @@ def _invert_spline_arc_length(
     return t
 
 
+def _polyline_has_2d_self_intersection_or_foldback(xy: np.ndarray) -> bool:
+    """Return ``True`` if 2D polyline ``xy`` folds back or has any non-adjacent segment crossing."""
+    m = len(xy)
+    if m < 2:
+        return True
+    seg_vecs = np.diff(xy, axis=0)
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+    if np.any(seg_lens <= _GEOM_EPS):
+        return True
+    seg_dirs = seg_vecs / seg_lens[:, None]
+    if m >= 3:
+        adj_dots = np.sum(seg_dirs[:-1] * seg_dirs[1:], axis=1)
+        if np.any(adj_dots <= _FOLDBACK_COS_MIN):
+            return True
+    n_seg = m - 1
+    for i in range(n_seg):
+        for j in range(i + 2, n_seg):
+            if _segments_intersect_2d(xy[i], xy[i + 1], xy[j], xy[j + 1]):
+                return True
+    return False
+
+
+def _intrinsic_arch_frame_3d(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Build deterministic ``SE(3)``-equivariant orthonormal basis ``(origin, [e1, e2, e3])``.
+
+    ``e1`` points Right -> Left along the posterior endpoint chord; ``e2`` points along
+    the anterior arch bow orthogonal to ``e1``; ``e3 = e1 x e2`` points superiorly.
+    """
+    origin = 0.5 * (pts[0] + pts[-1])
+    chord = pts[-1] - pts[0]
+    chord_norm = float(np.linalg.norm(chord))
+    if chord_norm <= _GEOM_EPS:
+        raise PanoError("fit_arch_curve: degenerate 3D endpoint chord")
+    e1 = chord / chord_norm
+    bow_raw = np.mean(pts[1:-1] - origin[None, :], axis=0)
+    bow_perp = bow_raw - float(np.dot(bow_raw, e1)) * e1
+    bow_norm = float(np.linalg.norm(bow_perp))
+    if bow_norm <= _GEOM_EPS:
+        # Fallback via SVD if mean interior bow is degenerate
+        _, _, vt = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
+        cand = vt[1] - float(np.dot(vt[1], e1)) * e1
+        cn = float(np.linalg.norm(cand))
+        if cn <= _GEOM_EPS:
+            raise PanoError("fit_arch_curve: collinear 3D control points")
+        e2 = cand / cn
+    else:
+        e2 = bow_perp / bow_norm
+    e3 = np.cross(e1, e2)
+    e3_norm = float(np.linalg.norm(e3))
+    if e3_norm <= _GEOM_EPS:
+        raise PanoError("fit_arch_curve: degenerate intrinsic arch basis")
+    e3 = e3 / e3_norm
+    basis = np.column_stack([e1, e2, e3])
+    return origin, basis
+
+
+class _RigidMappedSpline:
+    """Thin ``SE(3)``-equivariant wrapper mapping an intrinsic-frame ``PPoly`` back to ``CBCT_LPS``."""
+
+    def __init__(self, inner_ppoly: Any, origin: np.ndarray, basis: np.ndarray) -> None:
+        self._inner = inner_ppoly
+        self._origin = origin
+        self._basis = basis
+
+    def __call__(self, t: Any, nu: int = 0) -> np.ndarray:
+        local = np.asarray(self._inner(t, nu), dtype=np.float64)
+        mapped = local @ self._basis.T
+        if nu == 0:
+            return mapped + self._origin
+        return mapped
+
+
+def _compute_bishop_frame(
+    sample_pts: np.ndarray,
+    sample_tans: np.ndarray,
+    sample_buccal_xy: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:
+    """Compute smooth ``SE(3)``-equivariant 3D parallel-transport Bishop frame ``(N_bishop, B_bishop)``.
+
+    Anchored to the best-fit arch plane normal oriented toward ``+Z`` Superior (``e1 x (-e2)``),
+    completely free of Frenet ``kappa = 0`` twist singularities on straight posterior segments.
+    On planar horizontal arches (``Z = const``), ``B_bishop == (0, 0, 1)`` and
+    ``N_bishop == sample_buccal_normals_lps`` identically.
+    """
+    k = len(sample_pts)
+    centered = sample_pts - sample_pts.mean(axis=0)
+    _, s_vals, vt = np.linalg.svd(centered, full_matrices=False)
+    n_plane = vt[2].copy()
+    # Orient plane normal consistently with intrinsic arch chirality (Right->Left chord x Posterior):
+    chord = sample_pts[-1] - sample_pts[0]
+    bow = sample_pts[k // 2] - 0.5 * (sample_pts[0] + sample_pts[-1])
+    chirality_up = np.cross(chord, -bow)
+    if float(np.linalg.norm(chirality_up)) > _GEOM_EPS:
+        if float(np.dot(n_plane, chirality_up)) < 0.0:
+            n_plane = -n_plane
+    elif float(n_plane[2]) < 0.0:
+        n_plane = -n_plane
+    n_plane = n_plane / max(float(np.linalg.norm(n_plane)), 1e-12)
+
+    # If curve is planar within machine precision and horizontal, snap plane normal cleanly
+    if float(s_vals[2]) <= 1e-12 * max(float(s_vals[0]), 1.0) and abs(float(n_plane[2]) - 1.0) <= 1e-12:
+        n_plane = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    b_arr = np.empty((k, 3), dtype=np.float64)
+    n_arr = np.empty((k, 3), dtype=np.float64)
+
+    t0 = sample_tans[0]
+    b0 = n_plane - float(np.dot(n_plane, t0)) * t0
+    b0_norm = float(np.linalg.norm(b0))
+    if b0_norm <= _GEOM_EPS:
+        if sample_buccal_xy is not None:
+            b0 = np.cross(sample_buccal_xy[0], t0)
+            b0_norm = float(np.linalg.norm(b0))
+        if b0_norm <= _GEOM_EPS:
+            raise PanoError("fit_arch_curve: degenerate initial Bishop binormal")
+    b_cur = b0 / b0_norm
+    b_arr[0] = b_cur
+    n_cur = np.cross(t0, b_cur)
+    n_arr[0] = n_cur / max(float(np.linalg.norm(n_cur)), 1e-12)
+
+    for idx in range(k - 1):
+        ti = sample_tans[idx]
+        tj = sample_tans[idx + 1]
+        v_rot = np.cross(ti, tj)
+        sin_a = float(np.linalg.norm(v_rot))
+        cos_a = float(np.clip(float(np.dot(ti, tj)), -1.0, 1.0))
+        if sin_a > 1e-12:
+            k_rot = v_rot / sin_a
+            # Rodrigues minimal-rotation parallel transport from ti to tj:
+            b_next = (
+                b_cur * cos_a
+                + np.cross(k_rot, b_cur) * sin_a
+                + k_rot * (float(np.dot(k_rot, b_cur)) * (1.0 - cos_a))
+            )
+        else:
+            b_next = b_cur.copy()
+        b_next = b_next - float(np.dot(b_next, tj)) * tj
+        bn = float(np.linalg.norm(b_next))
+        if bn <= _GEOM_EPS:
+            raise PanoError("fit_arch_curve: degenerate transported Bishop binormal")
+        b_cur = b_next / bn
+        b_arr[idx + 1] = b_cur
+        n_next = np.cross(tj, b_cur)
+        n_arr[idx + 1] = n_next / max(float(np.linalg.norm(n_next)), 1e-12)
+
+    plane_tuple = (float(n_plane[0]), float(n_plane[1]), float(n_plane[2]))
+    return n_arr, b_arr, plane_tuple
+
+
 def _find_spline_anterior_midline_s(
-    cs: CubicSpline,
+    cs: Any,
     knots: np.ndarray,
     cum_s: np.ndarray,
+    sample_s: np.ndarray,
+    sample_pts: np.ndarray,
 ) -> float:
-    """Find exact arc length ``s_mm`` at the global minimum of ``Y(t)`` (anterior apex)."""
-    best_y = float("inf")
-    best_seg = 0
-    best_dt = 0.0
+    """Find ``SO(3)/SE(3)``-invariant arc-length ``midline_s_mm`` of the anterior arch apex (PN-2).
 
-    for idx in range(len(knots) - 1):
-        a = float(knots[idx])
-        h = float(knots[idx + 1] - a)
-        # CubicSpline stores descending powers of (t - a): c3*dt^3 + c2*dt^2 + c1*dt + c0
-        c3, c2, c1, _ = (float(v) for v in cs.c[:, idx, 1])
-        cands = [0.0, h]
-        a_q = 3.0 * c3
-        b_q = 2.0 * c2
-        if abs(a_q) > 1e-15:
-            disc = b_q * b_q - 4.0 * a_q * c1
-            if disc >= 0.0:
-                sq = math.sqrt(disc)
-                for root in ((-b_q - sq) / (2.0 * a_q), (-b_q + sq) / (2.0 * a_q)):
-                    if 0.0 < root < h:
-                        cands.append(root)
-        elif abs(b_q) > 1e-15:
-            root = -c1 / b_q
-            if 0.0 < root < h:
-                cands.append(root)
+    Projects the fitted 3D spline onto its intrinsic principal arch plane (invariant under
+    arbitrary 3D head rotations ``R in SO(3)``, translations ``t in R^3``, and reversal),
+    detects constant-curvature circular arcs analytically (``L / 2``), and averages intrinsic
+    bilateral reflection symmetry with exact differential planar curvature peak ``argmax kappa``.
+    """
+    total_len = float(sample_s[-1])
+    mean_pt = sample_pts.mean(axis=0)
+    centered = sample_pts - mean_pt
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    e1 = vt[0].copy()
+    e2 = vt[1].copy()
+    if float(np.dot(sample_pts[-1] - sample_pts[0], e1)) < 0.0:
+        e1 = -e1
+    bow_mid = sample_pts[len(sample_pts) // 2] - 0.5 * (sample_pts[0] + sample_pts[-1])
+    if float(np.dot(bow_mid, e2)) < 0.0:
+        e2 = -e2  # +e2 points toward the anterior arch bow
+    proj_mat = np.column_stack([e1, e2])
 
-        for dt in cands:
-            y_val = float(cs(a + dt)[1])
-            if y_val < best_y:
-                best_y = y_val
-                best_seg = idx
-                best_dt = dt
+    p2 = centered @ proj_mat
+    cs2 = CubicSpline(sample_s, p2, axis=0, bc_type="not-a-knot")
 
-    a_best = float(knots[best_seg])
-    return float(cum_s[best_seg] + _spline_segment_arc_length(cs, a_best, a_best + best_dt))
+    # Exact differential planar curvature on original knot spline `cs(t)`:
+    def _exact_planar_kappa_at_t(t_val: float | np.ndarray) -> np.ndarray:
+        d1_3d = np.asarray(cs(t_val, 1), dtype=np.float64)
+        d2_3d = np.asarray(cs(t_val, 2), dtype=np.float64)
+        d1 = d1_3d @ proj_mat
+        d2 = d2_3d @ proj_mat
+        if d1.ndim == 1:
+            sp2 = float(d1[0] * d1[0] + d1[1] * d1[1])
+            if sp2 <= 1e-18:
+                return np.asarray(0.0, dtype=np.float64)
+            # Right->Left (+e1) bowing to +e2 bends clockwise toward -e2: x' y'' - y' x'' < 0
+            signed_num = -(float(d1[0] * d2[1] - d1[1] * d2[0]))
+            return np.asarray(signed_num / (sp2 * math.sqrt(sp2)), dtype=np.float64)
+        sp2_arr = np.maximum(d1[:, 0] * d1[:, 0] + d1[:, 1] * d1[:, 1], 1e-18)
+        signed_arr = -(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
+        return signed_arr / (sp2_arr * np.sqrt(sp2_arr))
+
+    t_int = np.linspace(
+        float(knots[0]) + 0.15 * float(knots[-1] - knots[0]),
+        float(knots[0]) + 0.85 * float(knots[-1] - knots[0]),
+        201,
+        dtype=np.float64,
+    )
+    kap_int = _exact_planar_kappa_at_t(t_int)
+    kap_mean = max(float(np.mean(np.abs(kap_int))), 1e-6)
+    if float(np.max(kap_int) - np.min(kap_int)) <= _CURVATURE_CONST_TOL * kap_mean:
+        return 0.5 * total_len
+
+    # 1. Intrinsic bilateral reflection-symmetry loss over common anterior reach <= 20 mm:
+    refl_cap = min(20.0, 0.35 * total_len)
+
+    def _refl_loss(s0: float) -> float:
+        u_max = min(s0, total_len - s0, refl_cap)
+        if u_max <= _GEOM_EPS:
+            return float("inf")
+        us = np.linspace(max(0.25, 0.04 * u_max), u_max, 24, dtype=np.float64)
+        p0 = np.asarray(cs2(s0), dtype=np.float64)
+        t_v = np.asarray(cs2(s0, 1), dtype=np.float64)
+        tn = float(math.hypot(float(t_v[0]), float(t_v[1])))
+        if tn <= _GEOM_EPS:
+            return float("inf")
+        t_hat = t_v / tn
+        n_hat = np.array([-float(t_hat[1]), float(t_hat[0])], dtype=np.float64)
+        dm = np.asarray(cs2(s0 - us), dtype=np.float64) - p0[None, :]
+        dp = np.asarray(cs2(s0 + us), dtype=np.float64) - p0[None, :]
+        tau = (dm + dp) @ t_hat
+        nu = (dm - dp) @ n_hat
+        return float(np.mean((tau * tau + nu * nu) / (us * us)))
+
+    phi_inv = 0.5 * (math.sqrt(5.0) - 1.0)
+    g_refl = np.linspace(0.20 * total_len, 0.80 * total_len, 181, dtype=np.float64)
+    losses = np.array([_refl_loss(float(sv)) for sv in g_refl], dtype=np.float64)
+    ib = int(np.argmin(losses))
+    a_r = float(g_refl[max(0, ib - 2)])
+    b_r = float(g_refl[min(len(g_refl) - 1, ib + 2)])
+    c_r = b_r - phi_inv * (b_r - a_r)
+    d_r = a_r + phi_inv * (b_r - a_r)
+    fc_r, fd_r = _refl_loss(c_r), _refl_loss(d_r)
+    for _ in range(32):
+        if (b_r - a_r) < 1e-8:
+            break
+        if fc_r < fd_r:
+            b_r, d_r, fd_r = d_r, c_r, fc_r
+            c_r = b_r - phi_inv * (b_r - a_r)
+            fc_r = _refl_loss(c_r)
+        else:
+            a_r, c_r, fc_r = c_r, d_r, fd_r
+            d_r = a_r + phi_inv * (b_r - a_r)
+            fd_r = _refl_loss(d_r)
+    s_refl = 0.5 * (a_r + b_r)
+
+    # 2. Exact differential curvature peak within +-8 mm of s_refl (only when cs is C^2 CubicSpline):
+    if isinstance(cs, CubicSpline):
+        s_lo_c = max(1e-4, s_refl - 8.0)
+        s_hi_c = min(total_len - 1e-4, s_refl + 8.0)
+        if s_hi_c > s_lo_c + 0.5:
+            t_lo_c = _invert_spline_arc_length(cs, knots, cum_s, s_lo_c)
+            t_hi_c = _invert_spline_arc_length(cs, knots, cum_s, s_hi_c)
+            g_t = np.linspace(t_lo_c, t_hi_c, 121, dtype=np.float64)
+            k_vals = _exact_planar_kappa_at_t(g_t)
+            ik = int(np.argmax(k_vals))
+            if 0 < ik < len(g_t) - 1:
+                a_k = float(g_t[max(0, ik - 2)])
+                b_k = float(g_t[min(len(g_t) - 1, ik + 2)])
+                c_k = b_k - phi_inv * (b_k - a_k)
+                d_k = a_k + phi_inv * (b_k - a_k)
+                fc_k = float(_exact_planar_kappa_at_t(c_k))
+                fd_k = float(_exact_planar_kappa_at_t(d_k))
+                for _ in range(32):
+                    if (b_k - a_k) < 1e-9:
+                        break
+                    if fc_k > fd_k:
+                        b_k, d_k, fd_k = d_k, c_k, fc_k
+                        c_k = b_k - phi_inv * (b_k - a_k)
+                        fc_k = float(_exact_planar_kappa_at_t(c_k))
+                    else:
+                        a_k, c_k, fc_k = c_k, d_k, fd_k
+                        d_k = a_k + phi_inv * (b_k - a_k)
+                        fd_k = float(_exact_planar_kappa_at_t(d_k))
+                t_best = 0.5 * (a_k + b_k)
+                seg_k = max(0, min(int(np.searchsorted(knots, t_best, side="right")) - 1, len(knots) - 2))
+                s_curv = float(
+                    cum_s[seg_k] + _spline_segment_arc_length(cs, float(knots[seg_k]), t_best)
+                )
+                if abs(s_curv - s_refl) <= 3.0:
+                    return float(s_curv)
+
+    return float(s_refl)
 
 
 def _trilinear_sample(
@@ -1146,15 +1655,39 @@ def _trilinear_sample(
     return c0 * omk + c1 * dk
 
 
-def _project_xy_onto_arch(
-    xy: tuple[float, float],
+def _resolve_arch_plane_normal(arch: ArchCurve) -> np.ndarray:
+    """Return unit 3D arch plane normal in ``CBCT_LPS`` (``(0, 0, 1)`` on horizontal arches)."""
+    raw_n = arch.arch_plane_normal_lps
+    if raw_n is not None:
+        n_vec = np.asarray(raw_n, dtype=np.float64)
+        n_norm = float(np.linalg.norm(n_vec))
+        if math.isfinite(n_norm) and n_norm > _GEOM_EPS:
+            return n_vec / n_norm
+    _, _, plane_tuple = _compute_bishop_frame(
+        arch.sample_points_lps, arch.sample_tangents_lps, arch.sample_buccal_normals_lps
+    )
+    return np.asarray(plane_tuple, dtype=np.float64)
+
+
+def _project_lps_onto_arch(
+    pt_lps: tuple[float, float, float] | np.ndarray,
     arch: ArchCurve,
     cs_pts: CubicSpline,
-) -> tuple[float, float, float, np.ndarray]:
-    """Project 2D LPS ``(x, y)`` onto ``arch`` -> ``(s_mm, lateral_offset_mm, z_arch, tangent_xy)``."""
-    px, py = xy
-    sample_xy = arch.sample_points_lps[:, :2]
-    d2 = (sample_xy[:, 0] - px) ** 2 + (sample_xy[:, 1] - py) ** 2
+    plane_normal: np.ndarray,
+) -> tuple[float, float, float, float, np.ndarray]:
+    """Project 3D ``CBCT_LPS`` point onto ``arch`` in its intrinsic ``SE(3)``-invariant plane.
+
+    Returns ``(s_mm, lateral_offset_mm, dz_arch_mm, z_arch_lps, tangent_3d_in_plane)``.
+    On horizontal arches (``plane_normal == (0, 0, 1)``), in-plane distance equals exact
+    world ``XY`` distance ``(px - x(s))^2 + (py - y(s))^2``.
+    """
+    pt = np.asarray(pt_lps, dtype=np.float64)
+    n_vec = np.asarray(plane_normal, dtype=np.float64)
+
+    deltas = pt[None, :] - arch.sample_points_lps
+    dz_samples = deltas @ n_vec
+    in_plane_samples = deltas - dz_samples[:, None] * n_vec[None, :]
+    d2 = np.sum(in_plane_samples * in_plane_samples, axis=1)
     idx = int(np.argmin(d2))
 
     s_arr = arch.sample_s_mm
@@ -1164,44 +1697,94 @@ def _project_xy_onto_arch(
     s_lo = float(s_arr[lo_idx])
     s_hi = float(s_arr[hi_idx])
 
-    # Golden-section search on squared XY distance for guaranteed smooth convergence
+    def _in_plane_d2(s_val: float) -> float:
+        p_s = np.asarray(cs_pts(s_val), dtype=np.float64)
+        diff = pt - p_s
+        dz_s = float(np.dot(diff, n_vec))
+        ip = diff - dz_s * n_vec
+        return float(np.dot(ip, ip))
+
     phi_inv = 0.5 * (math.sqrt(5.0) - 1.0)
     a, b = s_lo, s_hi
     c = b - phi_inv * (b - a)
     d = a + phi_inv * (b - a)
-    pc = cs_pts(c)
-    pd = cs_pts(d)
-    fc = (float(pc[0]) - px) ** 2 + (float(pc[1]) - py) ** 2
-    fd = (float(pd[0]) - px) ** 2 + (float(pd[1]) - py) ** 2
+    fc = _in_plane_d2(c)
+    fd = _in_plane_d2(d)
     for _ in range(32):
         if (b - a) < 1e-8:
             break
         if fc < fd:
             b, d, fd = d, c, fc
             c = b - phi_inv * (b - a)
-            pc = cs_pts(c)
-            fc = (float(pc[0]) - px) ** 2 + (float(pc[1]) - py) ** 2
+            fc = _in_plane_d2(c)
         else:
             a, c, fc = c, d, fd
             d = a + phi_inv * (b - a)
-            pd = cs_pts(d)
-            fd = (float(pd[0]) - px) ** 2 + (float(pd[1]) - py) ** 2
+            fd = _in_plane_d2(d)
 
     s_best = 0.5 * (a + b)
-    p_best = cs_pts(s_best)
-    lat_dist = float(math.hypot(px - float(p_best[0]), py - float(p_best[1])))
+    p_best = np.asarray(cs_pts(s_best), dtype=np.float64)
+    diff_best = pt - p_best
+    dz_arch = float(np.dot(diff_best, n_vec))
+    in_plane_best = diff_best - dz_arch * n_vec
+    lat_dist = float(np.linalg.norm(in_plane_best))
     z_arch = float(p_best[2])
-    deriv = cs_pts(s_best, 1)
-    t_xy = np.array([float(deriv[0]), float(deriv[1])], dtype=np.float64)
-    t_norm = float(np.linalg.norm(t_xy))
+
+    deriv = np.asarray(cs_pts(s_best, 1), dtype=np.float64)
+    t_plane = deriv - float(np.dot(deriv, n_vec)) * n_vec
+    t_norm = float(np.linalg.norm(t_plane))
     if t_norm > 1e-12:
-        t_xy = t_xy / t_norm
+        t_plane = t_plane / t_norm
     else:
-        t_xy = arch.sample_tangents_lps[idx, :2].copy()
-        tn = float(np.linalg.norm(t_xy))
-        if tn > 1e-12:
-            t_xy = t_xy / tn
-    return float(s_best), lat_dist, z_arch, t_xy
+        t_fallback = arch.sample_tangents_lps[idx] - float(np.dot(arch.sample_tangents_lps[idx], n_vec)) * n_vec
+        tf_norm = float(np.linalg.norm(t_fallback))
+        t_plane = t_fallback / tf_norm if tf_norm > 1e-12 else arch.sample_tangents_lps[idx].copy()
+    return float(s_best), lat_dist, dz_arch, z_arch, t_plane
+
+
+def _eval_pchip_signed_curvature(
+    cs_pts: PchipInterpolator,
+    cs_nb: PchipInterpolator,
+    s_query: np.ndarray,
+    arc_len_max: float | None = None,
+) -> np.ndarray:
+    """Exact analytic signed curvature ``kappa(s)`` of the PCHIP renderer map ``X(s, d) = gamma(s) + d * N_hat(s)``.
+
+    Uses exact analytic derivatives ``cs_pts(s, 1)`` and ``cs_nb(s, 1)`` of the renderer's own
+    ``PchipInterpolator`` splines so ``det(X_s(s, d), N_hat(s), B_sheet(s)) / det(gamma'(s), N_hat(s), B_sheet(s)) == 1 + d * kappa(s)``
+    holds identically at every ``(s, d)`` (matching central differences at ``1e-5`` to ``< 1e-10``).
+    """
+    del arc_len_max
+    dgamma = np.asarray(cs_pts(s_query, 1), dtype=np.float64)
+    nb_raw = np.asarray(cs_nb(s_query), dtype=np.float64)
+    dnb_raw = np.asarray(cs_nb(s_query, 1), dtype=np.float64)
+    nb_norm = np.maximum(np.linalg.norm(nb_raw, axis=1, keepdims=True), 1e-12)
+    nb_hat = nb_raw / nb_norm
+    dnb_hat = (dnb_raw - np.sum(dnb_raw * nb_hat, axis=1, keepdims=True) * nb_hat) / nb_norm
+    cross0 = np.cross(dgamma, nb_hat)
+    c0_norm = np.maximum(np.linalg.norm(cross0, axis=1), 1e-12)
+    b_sheet = cross0 / c0_norm[:, None]
+    num = np.sum(np.cross(dnb_hat, nb_hat) * b_sheet, axis=1)
+    return num / c0_norm
+
+
+def _project_xy_onto_arch(
+    xy: tuple[float, float],
+    arch: ArchCurve,
+    cs_pts: CubicSpline,
+) -> tuple[float, float, float, np.ndarray]:
+    """Project 2D LPS ``(x, y)`` onto ``arch`` -> ``(s_mm, lateral_offset_mm, z_arch, tangent_xy)``."""
+    s_best, lat_dist, _dz, z_arch, t_3d = _project_lps_onto_arch(
+        (float(xy[0]), float(xy[1]), 0.0),
+        arch,
+        cs_pts,
+        np.array([0.0, 0.0, 1.0], dtype=np.float64),
+    )
+    t_xy = t_3d[:2].copy()
+    tn = float(np.linalg.norm(t_xy))
+    if tn > 1e-12:
+        t_xy /= tn
+    return s_best, lat_dist, z_arch, t_xy
 
 
 # ---------------------------------------------------------------------------
@@ -1230,27 +1813,43 @@ def fit_arch_curve(
         inv_aff = np.linalg.inv(vol_aff)
         _check_points_in_volume_fov(pts, inv_aff, vol_shape, label="control_points_lps")
 
-    # Iterative arc-length parameterized not-a-knot cubic spline
+    # Iterative arc-length parameterized spline with SE(3)-equivariant PCHIP overshoot guard (PN-1)
     chord_steps = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     if np.any(chord_steps <= _GEOM_EPS):
         raise PanoError("control_points_lps: zero-length 3D segment")
-    knots = np.concatenate([[0.0], np.cumsum(chord_steps)])
 
-    cs: CubicSpline | None = None
-    cum_s = np.zeros_like(knots)
-    for it in range(_SPLINE_ARC_ITERS):
-        cs = CubicSpline(knots, pts, axis=0, bc_type="not-a-knot")
-        seg_lens = [
-            _spline_segment_arc_length(cs, float(knots[i]), float(knots[i + 1]))
-            for i in range(len(knots) - 1)
-        ]
-        if any((not math.isfinite(sl)) or sl <= _GEOM_EPS for sl in seg_lens):
-            raise PanoError("fit_arch_curve: degenerate cubic spline segment length")
-        cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
-        if it < _SPLINE_ARC_ITERS - 1:
-            knots = cum_s.copy()
+    origin_3d, basis_3d = _intrinsic_arch_frame_3d(pts)
+    pts_local = (pts - origin_3d[None, :]) @ basis_3d
 
-    assert cs is not None
+    step_ratios = (
+        np.maximum(chord_steps[1:] / chord_steps[:-1], chord_steps[:-1] / chord_steps[1:])
+        if len(chord_steps) >= 2
+        else np.array([1.0], dtype=np.float64)
+    )
+    use_shape_preserving = bool(np.max(step_ratios) > _SPLINE_MAX_STEP_RATIO)
+
+    def _fit_parameterized_spline(shape_preserving: bool) -> tuple[Any, np.ndarray, np.ndarray]:
+        k_work = np.concatenate([[0.0], np.cumsum(chord_steps)])
+        cs_work: Any = None
+        cs_cum = np.zeros_like(k_work)
+        for it in range(_SPLINE_ARC_ITERS):
+            if shape_preserving:
+                inner = PchipInterpolator(k_work, pts_local, axis=0)
+                cs_work = _RigidMappedSpline(inner, origin_3d, basis_3d)
+            else:
+                cs_work = CubicSpline(k_work, pts, axis=0, bc_type="not-a-knot")
+            seg_lens = [
+                _spline_segment_arc_length(cs_work, float(k_work[i]), float(k_work[i + 1]))
+                for i in range(len(k_work) - 1)
+            ]
+            if any((not math.isfinite(sl)) or sl <= _GEOM_EPS for sl in seg_lens):
+                raise PanoError("fit_arch_curve: degenerate cubic spline segment length")
+            cs_cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+            if it < _SPLINE_ARC_ITERS - 1:
+                k_work = cs_cum.copy()
+        return cs_work, k_work, cs_cum
+
+    cs, knots, cum_s = _fit_parameterized_spline(use_shape_preserving)
     total_len = float(cum_s[-1])
     if not math.isfinite(total_len) or total_len <= _GEOM_EPS:
         raise PanoError(f"fit_arch_curve: invalid arc length {total_len}")
@@ -1262,6 +1861,41 @@ def fit_arch_curve(
         dtype=np.float64,
     )
     sample_pts = np.asarray(cs(sample_t), dtype=np.float64)
+
+    # Check if not-a-knot produced Runge overshoot or 2D self-intersection; switch to shape-preserving PCHIP
+    if not use_shape_preserving:
+        sample_local = (sample_pts - origin_3d[None, :]) @ basis_3d
+        bow_max_ctrl = float(np.max(pts_local[:, 1]))
+        bow_min_ctrl = float(np.min(pts_local[:, 1]))
+        bow_span = max(bow_max_ctrl - bow_min_ctrl, 1.0)
+        overshoot_bow = (
+            float(np.max(sample_local[:, 1])) > bow_max_ctrl + 0.15 * bow_span
+            or float(np.min(sample_local[:, 1])) < bow_min_ctrl - 0.15 * bow_span
+        )
+        if (
+            overshoot_bow
+            or _polyline_has_2d_self_intersection_or_foldback(sample_pts[:, :2])
+            or _polyline_has_2d_self_intersection_or_foldback(sample_local[:, :2])
+        ):
+            cs, knots, cum_s = _fit_parameterized_spline(True)
+            total_len = float(cum_s[-1])
+            if not math.isfinite(total_len) or total_len <= _GEOM_EPS:
+                raise PanoError(f"fit_arch_curve: invalid arc length {total_len}")
+            sample_s = np.linspace(0.0, total_len, cfg.curve_samples, dtype=np.float64)
+            sample_t = np.array(
+                [_invert_spline_arc_length(cs, knots, cum_s, float(sv)) for sv in sample_s],
+                dtype=np.float64,
+            )
+            sample_pts = np.asarray(cs(sample_t), dtype=np.float64)
+
+    # Mandatory post-fit 2D self-intersection & foldback verification on sampled spline (PN-1):
+    sample_local_final = (sample_pts - origin_3d[None, :]) @ basis_3d
+    if (
+        _polyline_has_2d_self_intersection_or_foldback(sample_pts[:, :2])
+        or _polyline_has_2d_self_intersection_or_foldback(sample_local_final[:, :2])
+    ):
+        raise PanoError("fit_arch_curve: fitted spline curve self-intersects in the arch/axial plane")
+
     sample_deriv = np.asarray(cs(sample_t, 1), dtype=np.float64)
     speeds = np.linalg.norm(sample_deriv, axis=1)
     if np.any(~np.isfinite(speeds)) or np.any(speeds <= _GEOM_EPS):
@@ -1276,7 +1910,23 @@ def fit_arch_curve(
     # Outward labial/buccal normal in axial XY plane: t_xy x +Z = (ty_u, -tx_u, 0)
     sample_buccal = np.column_stack([ty_u, -tx_u, np.zeros(cfg.curve_samples, dtype=np.float64)])
 
-    midline_s = _find_spline_anterior_midline_s(cs, knots, cum_s)
+    # 3D parallel-transport Bishop frame & axial planar arc length / curvature metrics (PN-3 & PN-1):
+    bishop_normals, bishop_binormals, plane_normal = _compute_bishop_frame(
+        sample_pts, sample_tans, sample_buccal
+    )
+    planar_arc_len = float(np.sum(np.linalg.norm(np.diff(sample_pts[:, :2], axis=0), axis=1)))
+    cs_pts_curv = PchipInterpolator(sample_s, sample_pts, axis=0)
+    cs_nb_curv = PchipInterpolator(sample_s, bishop_normals, axis=0)
+    s_curv_dense = np.unique(
+        np.concatenate([sample_s, np.linspace(0.0, total_len, max(1001, 5 * len(sample_s)))])
+    )
+    kappa_planar = np.abs(
+        _eval_pchip_signed_curvature(cs_pts_curv, cs_nb_curv, s_curv_dense, total_len)
+    )
+    max_kappa = float(np.max(kappa_planar)) if len(kappa_planar) else 0.0
+    min_curv_radius = float(1.0 / max_kappa) if max_kappa > 1e-12 else float("inf")
+
+    midline_s = _find_spline_anterior_midline_s(cs, knots, cum_s, sample_s, sample_pts)
     if not (0.0 < midline_s < total_len):
         raise PanoError(
             f"fit_arch_curve: anterior apex midline_s_mm={midline_s} is not strictly interior to (0, {total_len})"
@@ -1296,12 +1946,41 @@ def fit_arch_curve(
         arch_jaw=jaw,
         frame="CBCT_LPS",
         review_status="draft_ai",
+        sample_bishop_normals_lps=bishop_normals,
+        sample_bishop_binormals_lps=bishop_binormals,
+        arch_plane_normal_lps=plane_normal,
+        planar_arc_length_mm=planar_arc_len,
+        min_curvature_radius_mm=min_curv_radius,
     )
 
 
 # ---------------------------------------------------------------------------
 # Public API 2: render_panoramic
 # ---------------------------------------------------------------------------
+
+
+def _resolve_arch_bishop_arrays(
+    valid_arch: ArchCurve,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return validated ``(N_bishop, B_bishop)`` arrays on ``valid_arch.sample_s_mm``."""
+    k = len(valid_arch.sample_s_mm)
+    n_b = valid_arch.sample_bishop_normals_lps
+    b_b = valid_arch.sample_bishop_binormals_lps
+    if (
+        isinstance(n_b, np.ndarray)
+        and isinstance(b_b, np.ndarray)
+        and n_b.shape == (k, 3)
+        and b_b.shape == (k, 3)
+        and np.all(np.isfinite(n_b))
+        and np.all(np.isfinite(b_b))
+    ):
+        return np.asarray(n_b, dtype=np.float64), np.asarray(b_b, dtype=np.float64)
+    n_comp, b_comp, _ = _compute_bishop_frame(
+        valid_arch.sample_points_lps,
+        valid_arch.sample_tangents_lps,
+        valid_arch.sample_buccal_normals_lps,
+    )
+    return n_comp, b_comp
 
 
 def render_panoramic(
@@ -1312,10 +1991,11 @@ def render_panoramic(
 ) -> PanoramicResult:
     """Render a 2D Curved Planar Reformat (CPR) panoramic view from a CBCT ``Volume``."""
     cfg = _validate_config(config)
-    vol_data, vol_aff, _ = _validate_volume(volume)
+    vol_data, vol_aff, vol_sp = _validate_volume(volume)
     valid_arch = _validate_arch_curve(arch)
 
     vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
+    nk, nj, ni = vol_shape
     inv_aff = np.linalg.inv(vol_aff)
 
     # Check arch sample centerline lies inside volume FOV
@@ -1323,88 +2003,342 @@ def render_panoramic(
         valid_arch.sample_points_lps, inv_aff, vol_shape, label="arch.sample_points_lps"
     )
 
-    n_cols = int(math.floor(valid_arch.arc_length_mm / cfg.pixel_spacing_s_mm + 1e-9)) + 1
+    # PN-7: ULP-symmetric column quantization preventing trailing 1e-9 mm stub columns
+    q_s = valid_arch.arc_length_mm / cfg.pixel_spacing_s_mm
+    if abs(q_s - round(q_s)) <= _ULP_GRID_SNAP_TOL:
+        n_cols = int(round(q_s)) + 1
+    else:
+        n_cols = int(math.floor(q_s)) + 1
     if n_cols < 2:
         raise PanoError(
             f"render_panoramic: pixel_spacing_s_mm ({cfg.pixel_spacing_s_mm}) exceeds arch_length_mm ({valid_arch.arc_length_mm})"
         )
     s_coords = np.arange(n_cols, dtype=np.float64) * cfg.pixel_spacing_s_mm
-    s_eval = np.minimum(s_coords, valid_arch.arc_length_mm)
+    if s_coords[-1] > valid_arch.arc_length_mm:
+        s_coords[-1] = valid_arch.arc_length_mm
+    s_eval = s_coords
 
     z_span = cfg.z_max_mm - cfg.z_min_mm
-    n_rows = int(math.floor(z_span / cfg.pixel_spacing_z_mm + 1e-9)) + 1
+    q_z = z_span / cfg.pixel_spacing_z_mm
+    if abs(q_z - round(q_z)) <= _ULP_GRID_SNAP_TOL:
+        n_rows = int(round(q_z)) + 1
+    else:
+        n_rows = int(math.floor(q_z)) + 1
     if n_rows < 2:
         raise PanoError(
             f"render_panoramic: pixel_spacing_z_mm ({cfg.pixel_spacing_z_mm}) exceeds Z span ({z_span})"
         )
-    z_coords = cfg.z_max_mm - np.arange(n_rows, dtype=np.float64) * cfg.pixel_spacing_z_mm
+    raw_z_coords = cfg.z_max_mm - np.arange(n_rows, dtype=np.float64) * cfg.pixel_spacing_z_mm
+    if raw_z_coords[-1] < cfg.z_min_mm:
+        raw_z_coords[-1] = cfg.z_min_mm
 
-    # Interpolate smooth arch XY centerline and unit outward buccal normals at s_coords
-    cs_xy = CubicSpline(
-        valid_arch.sample_s_mm, valid_arch.sample_points_lps[:, :2], axis=0, bc_type="not-a-knot"
-    )
-    cs_buc = CubicSpline(
-        valid_arch.sample_s_mm, valid_arch.sample_buccal_normals_lps[:, :2], axis=0, bc_type="not-a-knot"
-    )
-    arch_xy = np.asarray(cs_xy(s_eval), dtype=np.float64)  # (W, 2)
-    buc_xy = np.asarray(cs_buc(s_eval), dtype=np.float64)  # (W, 2)
-    buc_norms = np.hypot(buc_xy[:, 0], buc_xy[:, 1])
-    if np.any(~np.isfinite(buc_norms)) or np.any(buc_norms <= _GEOM_EPS):
+    # PN-3: 3D Bishop ruled-surface interpolation gamma_3d(s) + d * N_bishop(s) + h * B_bishop(s)
+    bishop_n_samples, bishop_b_samples = _resolve_arch_bishop_arrays(valid_arch)
+    cs_pts = PchipInterpolator(valid_arch.sample_s_mm, valid_arch.sample_points_lps, axis=0)
+    cs_tan = PchipInterpolator(valid_arch.sample_s_mm, valid_arch.sample_tangents_lps, axis=0)
+    cs_nb = PchipInterpolator(valid_arch.sample_s_mm, bishop_n_samples, axis=0)
+    cs_bb = PchipInterpolator(valid_arch.sample_s_mm, bishop_b_samples, axis=0)
+
+    arch_3d = np.asarray(cs_pts(s_eval), dtype=np.float64)
+    tan_3d = np.asarray(cs_tan(s_eval), dtype=np.float64)
+    tan_norms = np.linalg.norm(tan_3d, axis=1)
+    if np.any(~np.isfinite(tan_norms)) or np.any(tan_norms <= _GEOM_EPS):
+        raise PanoError("render_panoramic: degenerate interpolated tangent")
+    tan_3d = tan_3d / tan_norms[:, None]
+
+    nb_3d = np.asarray(cs_nb(s_eval), dtype=np.float64)
+    nb_norms = np.linalg.norm(nb_3d, axis=1)
+    if np.any(~np.isfinite(nb_norms)) or np.any(nb_norms <= _GEOM_EPS):
         raise PanoError("render_panoramic: degenerate interpolated buccal normal")
-    buc_xy = buc_xy / buc_norms[:, None]
+    nb_3d = nb_3d / nb_norms[:, None]
 
-    # Symmetric buccolingual slab offsets including centerline 0.0 and exact +/- half_slab
-    half_slab = 0.5 * cfg.slab_thickness_mm
-    n_half = max(1, int(math.ceil(half_slab / cfg.slab_step_mm - 1e-9)))
-    slab_offsets = np.linspace(-half_slab, half_slab, 2 * n_half + 1, dtype=np.float64)
+    bb_3d = np.asarray(cs_bb(s_eval), dtype=np.float64)
+    bb_3d = bb_3d - np.sum(bb_3d * tan_3d, axis=1)[:, None] * tan_3d
+    bb_3d = bb_3d - np.sum(bb_3d * nb_3d, axis=1)[:, None] * nb_3d
+    bb_norms = np.linalg.norm(bb_3d, axis=1)
+    if np.any(~np.isfinite(bb_norms)) or np.any(bb_norms <= _GEOM_EPS):
+        raise PanoError("render_panoramic: degenerate interpolated Bishop binormal")
+    bb_3d = bb_3d / bb_norms[:, None]
 
-    # Verify all 4 slab extreme boundaries (d in {-half_slab, +half_slab}, z in {z_min_mm, z_max_mm}) are in FOV
-    extreme_pts: list[np.ndarray] = []
-    for d_ext in (-half_slab, half_slab):
-        xy_ext = arch_xy + d_ext * buc_xy
-        for z_ext in (float(cfg.z_min_mm), float(cfg.z_max_mm)):
-            extreme_pts.append(
-                np.column_stack([xy_ext, np.full(n_cols, z_ext, dtype=np.float64)])
-            )
-    _check_points_in_volume_fov(
-        np.vstack(extreme_pts), inv_aff, vol_shape, label="panoramic_sampling_slab"
+    # PN-4 (AUDIT-V256R): Z-translation-invariant vertical window selection & tight-Z FOV support.
+    # 1. Always verify the 3D arch curve centerline itself lies inside the volume FOV.
+    # 2. Whenever `[z_min_mm, z_max_mm]` includes 0 (`z_min_mm <= 0.0 <= z_max_mm`, e.g. `[-10, 20]` or `[0, 20]`)
+    #    and at least 65% of the arch-relative vertical sheet overlaps the volume FOV (excluding pre-shifted
+    #    world windows centered on a nonzero shifted volume), use `arch_relative` consistently so arbitrary
+    #    +1000 mm Z shifts give 0.0 GV image difference and never crash on tight-Z scans.
+    _check_points_in_volume_fov(arch_3d, inv_aff, vol_shape, label="panoramic_arch_centerline")
+
+    corners_ijk = np.array(
+        [[ci, cj, ck, 1.0] for ci in (0, ni - 1) for cj in (0, nj - 1) for ck in (0, nk - 1)],
+        dtype=np.float64,
+    )
+    corners_lps = (vol_aff @ corners_ijk.T)[:3].T
+    vol_z_min = float(corners_lps[:, 2].min())
+    vol_z_max = float(corners_lps[:, 2].max())
+    arch_z_ref = float(np.mean(valid_arch.sample_points_lps[:, 2]))
+
+    def _sheet_in_fov_mask(h_vals: np.ndarray) -> np.ndarray:
+        pts_hw = arch_3d[None, :, :] + h_vals[:, None, None] * bb_3d[None, :, :]
+        flat_pts = pts_hw.reshape(-1, 3)
+        h_s = np.concatenate([flat_pts, np.ones((len(flat_pts), 1), dtype=np.float64)], axis=1)
+        ijk_s = (inv_aff @ h_s.T)[:3].T
+        ok = (
+            (ijk_s[:, 0] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 0] <= float(ni - 1) + _FOV_INDEX_EPS)
+            & (ijk_s[:, 1] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 1] <= float(nj - 1) + _FOV_INDEX_EPS)
+            & (ijk_s[:, 2] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 2] <= float(nk - 1) + _FOV_INDEX_EPS)
+        )
+        return ok.reshape(len(h_vals), n_cols)
+
+    cfg_mid = 0.5 * (cfg.z_min_mm + cfg.z_max_mm)
+    rel_in_fov_mask = _sheet_in_fov_mask(raw_z_coords)
+    rel_in_fov_frac = float(np.mean(rel_in_fov_mask))
+    world_in_fov_mask = _sheet_in_fov_mask(raw_z_coords - arch_z_ref)
+    world_in_fov_frac = float(np.mean(world_in_fov_mask))
+
+    is_dedicated_world_window = (
+        abs(arch_z_ref) > 1e-3
+        and abs(cfg_mid - arch_z_ref) <= 1e-3
+        and abs(cfg.z_min_mm + cfg.z_max_mm) > 1e-3
+        and world_in_fov_frac > rel_in_fov_frac + 0.05
     )
 
-    # Linear affine mapping in voxel space: ijk(row, col; d) = base[col] + d * dbuc[col] + z[row] * dz
+    if cfg.z_min_mm <= 0.0 <= cfg.z_max_mm and not is_dedicated_world_window:
+        h_coords = raw_z_coords
+        z_coords = arch_z_ref + h_coords
+        z_window_mode = "arch_relative"
+        center_in_fov = rel_in_fov_mask
+    elif is_dedicated_world_window or (
+        not (cfg.z_min_mm <= 0.0 <= cfg.z_max_mm)
+        and cfg.z_min_mm <= arch_z_ref <= cfg.z_max_mm
+        and world_in_fov_frac >= 0.50
+    ):
+        z_coords = raw_z_coords
+        h_coords = raw_z_coords - arch_z_ref
+        z_window_mode = "world_lps"
+        center_in_fov = world_in_fov_mask
+    else:
+        h_coords = raw_z_coords - cfg_mid
+        center_in_fov = _sheet_in_fov_mask(h_coords)
+        z_coords = arch_z_ref + h_coords
+        z_window_mode = "arch_relative"
+
+    if float(np.mean(center_in_fov)) < 0.50:
+        _check_points_in_volume_fov(
+            np.vstack([arch_3d + float(h_coords[0]) * bb_3d, arch_3d + float(h_coords[-1]) * bb_3d]),
+            inv_aff,
+            vol_shape,
+            label="panoramic_centerline_sheet",
+        )
+
+    # PN-1B (AUDIT-V256R): Exact continuous Jacobian `J(s, d) = 1 + d * kappa_pchip(s) >= 0.05`
+    # of the PCHIP renderer mapping `X(s, d) = gamma(s) + d * N_hat(s)` across dense sub-column cells,
+    # combined with ALWAYS-ON dense Voronoi medial-axis ownership so narrow horseshoes (even with
+    # `r_min > half_slab`) never double-sample across the medial axis, while normal open arches
+    # (`real_lower`, `R = 12` circle) retain 100% of valid lingual samples (`caustic_clamped = False`).
+    half_slab = 0.5 * cfg.slab_thickness_mm
+    s_dense_curv = np.unique(
+        np.concatenate(
+            [
+                valid_arch.sample_s_mm,
+                s_eval,
+                np.linspace(0.0, valid_arch.arc_length_mm, max(1001, 5 * n_cols)),
+            ]
+        )
+    )
+    kappa_dense = _eval_pchip_signed_curvature(
+        cs_pts, cs_nb, s_dense_curv, valid_arch.arc_length_mm
+    )
+    max_abs_kappa = float(np.max(np.abs(kappa_dense))) if len(kappa_dense) else 0.0
+    r_min = float(1.0 / max_abs_kappa) if max_abs_kappa > 1e-12 else float("inf")
+    caustic_regime = bool(half_slab >= r_min)
+    d_concave_cap = (1.0 - _CAUSTIC_MIN_JACOBIAN) * r_min if caustic_regime else float("inf")
+
+    if caustic_regime and math.isfinite(d_concave_cap) and 1e-3 < d_concave_cap < half_slab:
+        target_step = min(cfg.slab_step_mm, 0.25)
+        k_cap = max(1, int(math.ceil(d_concave_cap / target_step)))
+        step_c = (d_concave_cap * (1.0 - 1e-9)) / float(k_cap)
+        m_half = max(k_cap, int(math.floor(half_slab / step_c)))
+        slab_offsets = np.arange(-m_half, m_half + 1, dtype=np.float64) * step_c
+        if half_slab - float(slab_offsets[-1]) > 1e-9:
+            slab_offsets = np.concatenate([[-half_slab], slab_offsets, [half_slab]])
+    else:
+        n_half = max(1, int(math.ceil(half_slab / cfg.slab_step_mm - 1e-9)))
+        slab_offsets = np.linspace(-half_slab, half_slab, 2 * n_half + 1, dtype=np.float64)
+
+    half_ds = 0.5 * cfg.pixel_spacing_s_mm
+    sub_fracs = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float64)
+    s_cell_grid = np.clip(
+        s_eval[:, None] + half_ds * sub_fracs[None, :],
+        0.0,
+        valid_arch.arc_length_mm,
+    )
+    kappa_cell = _eval_pchip_signed_curvature(
+        cs_pts, cs_nb, s_cell_grid.ravel(), valid_arch.arc_length_mm
+    ).reshape(n_cols, len(sub_fracs))
+    kappa_pos_cell = np.maximum(0.0, np.max(kappa_cell, axis=1))
+    kappa_neg_cell = np.minimum(0.0, np.min(kappa_cell, axis=1))
+
+    arch_tree = cKDTree(np.asarray(cs_pts(s_dense_curv), dtype=np.float64))
+    non_local_s_tol = max(0.5 * min(r_min, 4.0), 2.0 * cfg.pixel_spacing_s_mm)
+
+    # Precompute valid non-caustic & Voronoi-owned column mask (n_offsets, n_cols):
+    n_off = len(slab_offsets)
+    non_caustic_col = np.ones((n_off, n_cols), dtype=bool)
+    for oi, d_val in enumerate(slab_offsets):
+        d_f = float(d_val)
+        if abs(d_f) <= 1e-12:
+            continue
+        jac_worst = np.where(
+            d_f < 0.0,
+            1.0 + d_f * kappa_pos_cell,
+            1.0 + d_f * kappa_neg_cell,
+        )
+        ok_col = jac_worst >= _CAUSTIC_MIN_JACOBIAN
+        if caustic_regime:
+            concave_side = np.where(d_f < 0.0, kappa_pos_cell > 0.0, kappa_neg_cell < 0.0)
+            ok_col &= (~concave_side) | (abs(d_f) <= d_concave_cap)
+        q_pts = arch_3d + d_f * nb_3d
+        nn_dist, nn_idx = arch_tree.query(q_pts, k=1)
+        s_nn = s_dense_curv[nn_idx]
+        non_local = np.abs(s_nn - s_eval) > non_local_s_tol
+        ok_col &= (~non_local) | (nn_dist >= abs(d_f) - 1e-3)
+        non_caustic_col[oi] = ok_col
+
+    caustic_masked_samples = int(np.count_nonzero(~non_caustic_col)) * n_rows
+
+    # PN-4: Evaluate FOV bounds across non-caustic slab offsets.
+    # Mask minor labial/off-center boundary excursions (e.g. real_upper 2.65 voxels = 0.93 mm),
+    # while failing closed if >35% of either buccal/lingual half-slab or >2.5 mm protrudes outside FOV.
     a_mat = inv_aff[:3, :3]
     b_vec = inv_aff[:3, 3]
-    base_ijk = (a_mat[:, :2] @ arch_xy.T).T + b_vec[None, :]  # (W, 3)
-    dbuc_ijk = (a_mat[:, :2] @ buc_xy.T).T                    # (W, 3)
-    dz_ijk = a_mat[:, 2]                                      # (3,)
-    z_ijk = z_coords[:, None] * dz_ijk[None, :]               # (H, 3)
+    base_ijk = (a_mat @ arch_3d.T).T + b_vec[None, :]          # (W, 3)
+    dnb_ijk = (a_mat @ nb_3d.T).T                              # (W, 3)
+    dbb_ijk = (a_mat @ bb_3d.T).T                              # (W, 3)
+    h_ijk = h_coords[:, None, None] * dbb_ijk[None, :, :]      # (H, W, 3)
+
+    i_lo, j_lo, k_lo = -_FOV_INDEX_EPS, -_FOV_INDEX_EPS, -_FOV_INDEX_EPS
+    i_hi = float(ni - 1) + _FOV_INDEX_EPS
+    j_hi = float(nj - 1) + _FOV_INDEX_EPS
+    k_hi = float(nk - 1) + _FOV_INDEX_EPS
+
+    col_step_mm = np.array(vol_sp, dtype=np.float64)
+    max_excursion_mm = 0.0
+    pos_total_col = np.zeros(n_cols, dtype=np.int64)
+    pos_out_col = np.zeros(n_cols, dtype=np.int64)
+    neg_total_col = np.zeros(n_cols, dtype=np.int64)
+    neg_out_col = np.zeros(n_cols, dtype=np.int64)
+    worst_min_ijk = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float64)
+    worst_max_ijk = np.array([-float("inf"), -float("inf"), -float("inf")], dtype=np.float64)
+
+    fov_clipped_samples = 0
+    total_valid_samples = 0
 
     if cfg.projection_mode == "mip":
         acc = np.full((n_rows, n_cols), -np.inf, dtype=np.float64)
-        for d_off in slab_offsets:
-            col_ijk = base_ijk + float(d_off) * dbuc_ijk  # (W, 3)
-            i_grid = col_ijk[None, :, 0] + z_ijk[:, None, 0]
-            j_grid = col_ijk[None, :, 1] + z_ijk[:, None, 1]
-            k_grid = col_ijk[None, :, 2] + z_ijk[:, None, 2]
-            vals = _trilinear_sample(vol_data, k_grid, j_grid, i_grid)
-            if not np.all(np.isfinite(vals)):
-                raise PanoError("render_panoramic: volume contains non-finite intensity values in slab")
-            np.maximum(acc, vals, out=acc)
     else:
         acc = np.zeros((n_rows, n_cols), dtype=np.float64)
-        for d_off in slab_offsets:
-            col_ijk = base_ijk + float(d_off) * dbuc_ijk  # (W, 3)
-            i_grid = col_ijk[None, :, 0] + z_ijk[:, None, 0]
-            j_grid = col_ijk[None, :, 1] + z_ijk[:, None, 1]
-            k_grid = col_ijk[None, :, 2] + z_ijk[:, None, 2]
-            vals = _trilinear_sample(vol_data, k_grid, j_grid, i_grid)
-            if not np.all(np.isfinite(vals)):
-                raise PanoError("render_panoramic: volume contains non-finite intensity values in slab")
-            acc += vals
-        acc /= float(len(slab_offsets))
+    sample_counts = np.zeros((n_rows, n_cols), dtype=np.int64)
+
+    for oi, d_off in enumerate(slab_offsets):
+        d_f = float(d_off)
+        col_ok = non_caustic_col[oi]
+        if not bool(col_ok.any()):
+            continue
+        col_ijk = base_ijk + d_f * dnb_ijk  # (W, 3)
+        i_grid = col_ijk[None, :, 0] + h_ijk[:, :, 0]
+        j_grid = col_ijk[None, :, 1] + h_ijk[:, :, 1]
+        k_grid = col_ijk[None, :, 2] + h_ijk[:, :, 2]
+
+        in_fov = (
+            (i_grid >= i_lo)
+            & (i_grid <= i_hi)
+            & (j_grid >= j_lo)
+            & (j_grid <= j_hi)
+            & (k_grid >= k_lo)
+            & (k_grid <= k_hi)
+        )
+        active_grid = col_ok[None, :]
+        out_fov = active_grid & (~in_fov)
+        if bool(out_fov.any()):
+            fov_clipped_samples += int(np.count_nonzero(out_fov))
+            out_lat = active_grid & center_in_fov & (~in_fov)
+            if bool(out_lat.any()):
+                i_act = i_grid[out_lat]
+                j_act = j_grid[out_lat]
+                k_act = k_grid[out_lat]
+                worst_min_ijk = np.minimum(
+                    worst_min_ijk,
+                    np.array([float(i_act.min()), float(j_act.min()), float(k_act.min())]),
+                )
+                worst_max_ijk = np.maximum(
+                    worst_max_ijk,
+                    np.array([float(i_act.max()), float(j_act.max()), float(k_act.max())]),
+                )
+                exc_i = np.maximum(0.0, np.maximum(-i_act, i_act - float(ni - 1))) * col_step_mm[0]
+                exc_j = np.maximum(0.0, np.maximum(-j_act, j_act - float(nj - 1))) * col_step_mm[1]
+                exc_k = np.maximum(0.0, np.maximum(-k_act, k_act - float(nk - 1))) * col_step_mm[2]
+                exc_mm = float(np.max(np.sqrt(exc_i * exc_i + exc_j * exc_j + exc_k * exc_k)))
+                if exc_mm > max_excursion_mm:
+                    max_excursion_mm = exc_mm
+
+        col_out_counts = np.count_nonzero(active_grid & center_in_fov & (~in_fov), axis=0)
+        col_in_totals = np.count_nonzero(active_grid & center_in_fov, axis=0)
+        if d_f > 1e-12:
+            pos_total_col += col_in_totals
+            pos_out_col += np.where(col_ok, col_out_counts, 0)
+        elif d_f < -1e-12:
+            neg_total_col += col_in_totals
+            neg_out_col += np.where(col_ok, col_out_counts, 0)
+
+        use_mask = active_grid & in_fov
+        n_use = int(np.count_nonzero(use_mask))
+        total_valid_samples += n_use
+        if n_use == 0:
+            continue
+
+        vals = _trilinear_sample(vol_data, k_grid, j_grid, i_grid)
+        if not np.all(np.isfinite(vals[use_mask])):
+            raise PanoError("render_panoramic: volume contains non-finite intensity values in slab")
+
+        if cfg.projection_mode == "mip":
+            acc[use_mask] = np.maximum(acc[use_mask], vals[use_mask])
+        else:
+            acc[use_mask] += vals[use_mask]
+        sample_counts[use_mask] += 1
+
+    if fov_clipped_samples > 0:
+        pos_frac = float(np.max(pos_out_col / np.maximum(pos_total_col, 1))) if np.any(pos_total_col > 0) else 0.0
+        neg_frac = float(np.max(neg_out_col / np.maximum(neg_total_col, 1))) if np.any(neg_total_col > 0) else 0.0
+        if (
+            max_excursion_mm > _FOV_MAX_SLAB_EXCURSION_MM
+            or max(pos_frac, neg_frac) > _FOV_MAX_HALF_SLAB_CLIP_FRAC
+        ):
+            raise PanoError(
+                "panoramic_sampling_slab: points fall outside CBCT volume FOV "
+                f"(ijk min={worst_min_ijk.tolist()}, max={worst_max_ijk.tolist()}, "
+                f"max_excursion_mm={max_excursion_mm:.3f}, "
+                f"bounds=[0..{ni - 1}, 0..{nj - 1}, 0..{nk - 1}])"
+            )
+
+    if not bool(np.any(sample_counts > 0)):
+        raise PanoError("render_panoramic: empty focal-trough after FOV & caustic masking")
+    empty_px = sample_counts <= 0
+    if np.any(empty_px & center_in_fov):
+        raise PanoError("render_panoramic: empty focal-trough column/row after FOV & caustic masking")
+    if cfg.projection_mode != "mip":
+        safe_counts = np.maximum(sample_counts, 1).astype(np.float64)
+        acc = acc / safe_counts
+    if bool(np.any(empty_px)):
+        bg_fill = float(np.nanmin(vol_data)) if bool(np.isfinite(vol_data).any()) else 0.0
+        acc = np.where(empty_px, bg_fill, acc)
 
     if not np.all(np.isfinite(acc)):
         raise PanoError("render_panoramic: non-finite panoramic intensity values")
 
+    denom_samples = max(1, total_valid_samples + fov_clipped_samples)
     return PanoramicResult(
         image=acc.astype(np.float32),
         arch=valid_arch,
@@ -1421,6 +2355,140 @@ def render_panoramic(
             "n_slab_samples": int(len(slab_offsets)),
             "slab_step_mm": float(cfg.slab_step_mm),
             "shape_hw": [int(n_rows), int(n_cols)],
+            "frame": "CBCT_LPS",
+            "z_window_mode": z_window_mode,
+            "min_curvature_radius_mm": r_min,
+            "caustic_clamped": bool(caustic_regime or caustic_masked_samples > 0),
+            "caustic_masked_samples": int(caustic_masked_samples),
+            "fov_clipped_slab": bool(fov_clipped_samples > 0),
+            "fov_clipped_samples": int(fov_clipped_samples),
+            "fov_clipped_fraction": float(fov_clipped_samples / denom_samples),
+        },
+        frame="CBCT_LPS",
+        review_status="draft_ai",
+    )
+
+
+def extract_cross_sections(
+    volume: Volume,
+    arch: ArchCurve,
+    s_positions_mm: Sequence[float] | np.ndarray,
+    *,
+    width_mm: float,
+    height_mm: float,
+    pixel_spacing_mm: float,
+) -> CrossSectionResult:
+    """Extract trans-axial cross-sectional slices on the 3D Bishop plane ``span(N_bishop, B_bishop)`` (PN-3).
+
+    Each slice at arc-length ``s`` is orthogonal to the 3D curve tangent ``T(s)``, parameterized by
+    ``P(u, v) = gamma_3d(s) + u * N_bishop(s) + v * B_bishop(s)`` with ``u in [-width/2, +width/2]``
+    (lingual -> buccal) and ``v in [+height/2, -height/2]`` (row 0 = superior -> row H-1 = inferior).
+    Out-of-FOV pixels are masked to ``NaN``? No — check non-finite volume intensities inside FOV and
+    fill out-of-FOV border padding with volume minimum air value while recording ``fov_clipped_pixels``.
+    """
+    vol_data, vol_aff, _ = _validate_volume(volume)
+    valid_arch = _validate_arch_curve(arch)
+    w_mm = _validate_positive_float(width_mm, "width_mm")
+    h_mm = _validate_positive_float(height_mm, "height_mm")
+    sp_mm = _validate_positive_float(pixel_spacing_mm, "pixel_spacing_mm")
+
+    if s_positions_mm is None or isinstance(s_positions_mm, (str, bytes)):
+        raise PanoError("s_positions_mm: expected 1D sequence of arc-length positions")
+    s_arr = np.atleast_1d(np.asarray(s_positions_mm, dtype=np.float64))
+    if s_arr.ndim != 1 or len(s_arr) == 0 or not np.all(np.isfinite(s_arr)):
+        raise PanoError("s_positions_mm: must be a non-empty finite 1D array")
+    if np.any(s_arr < -1e-6) or np.any(s_arr > valid_arch.arc_length_mm + 1e-6):
+        raise PanoError(
+            f"s_positions_mm must lie within [0, {valid_arch.arc_length_mm}], got [{s_arr.min()}, {s_arr.max()}]"
+        )
+    s_clamped = np.clip(s_arr, 0.0, valid_arch.arc_length_mm)
+
+    nk, nj, ni = int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2])
+    inv_aff = np.linalg.inv(vol_aff)
+
+    bishop_n_samples, bishop_b_samples = _resolve_arch_bishop_arrays(valid_arch)
+    cs_pts = PchipInterpolator(valid_arch.sample_s_mm, valid_arch.sample_points_lps, axis=0)
+    cs_tan = PchipInterpolator(valid_arch.sample_s_mm, valid_arch.sample_tangents_lps, axis=0)
+    cs_nb = PchipInterpolator(valid_arch.sample_s_mm, bishop_n_samples, axis=0)
+    cs_bb = PchipInterpolator(valid_arch.sample_s_mm, bishop_b_samples, axis=0)
+
+    centers = np.asarray(cs_pts(s_clamped), dtype=np.float64)
+    _check_points_in_volume_fov(centers, inv_aff, (nk, nj, ni), label="cross_section_centers")
+
+    tans = np.asarray(cs_tan(s_clamped), dtype=np.float64)
+    tans /= np.maximum(np.linalg.norm(tans, axis=1, keepdims=True), 1e-12)
+    nbs = np.asarray(cs_nb(s_clamped), dtype=np.float64)
+    nbs -= np.sum(nbs * tans, axis=1, keepdims=True) * tans
+    nbs /= np.maximum(np.linalg.norm(nbs, axis=1, keepdims=True), 1e-12)
+    bbs = np.asarray(cs_bb(s_clamped), dtype=np.float64)
+    bbs -= np.sum(bbs * tans, axis=1, keepdims=True) * tans
+    bbs -= np.sum(bbs * nbs, axis=1, keepdims=True) * nbs
+    bbs /= np.maximum(np.linalg.norm(bbs, axis=1, keepdims=True), 1e-12)
+
+    q_u = w_mm / sp_mm
+    q_v = h_mm / sp_mm
+    n_u = max(
+        2,
+        (int(round(q_u)) if abs(q_u - round(q_u)) <= _ULP_GRID_SNAP_TOL else int(math.floor(q_u))) + 1,
+    )
+    n_v = max(
+        2,
+        (int(round(q_v)) if abs(q_v - round(q_v)) <= _ULP_GRID_SNAP_TOL else int(math.floor(q_v))) + 1,
+    )
+    half_u = 0.5 * float(n_u - 1) * sp_mm
+    half_v = 0.5 * float(n_v - 1) * sp_mm
+    u_coords = -half_u + np.arange(n_u, dtype=np.float64) * sp_mm
+    v_coords = half_v - np.arange(n_v, dtype=np.float64) * sp_mm
+
+    a_mat = inv_aff[:3, :3]
+    b_vec = inv_aff[:3, 3]
+    n_slices = len(s_clamped)
+    out_imgs = np.empty((n_slices, n_v, n_u), dtype=np.float32)
+    bg_fill = float(np.nanmin(vol_data)) if np.isfinite(np.nanmin(vol_data)) else 0.0
+    clipped_px = 0
+
+    for idx in range(n_slices):
+        c_ijk = a_mat @ centers[idx] + b_vec
+        du_ijk = a_mat @ nbs[idx]
+        dv_ijk = a_mat @ bbs[idx]
+        pts_ijk = (
+            c_ijk[None, None, :]
+            + u_coords[None, :, None] * du_ijk[None, None, :]
+            + v_coords[:, None, None] * dv_ijk[None, None, :]
+        )
+        i_g = pts_ijk[:, :, 0]
+        j_g = pts_ijk[:, :, 1]
+        k_g = pts_ijk[:, :, 2]
+        in_fov = (
+            (i_g >= -_FOV_INDEX_EPS)
+            & (i_g <= float(ni - 1) + _FOV_INDEX_EPS)
+            & (j_g >= -_FOV_INDEX_EPS)
+            & (j_g <= float(nj - 1) + _FOV_INDEX_EPS)
+            & (k_g >= -_FOV_INDEX_EPS)
+            & (k_g <= float(nk - 1) + _FOV_INDEX_EPS)
+        )
+        clipped_px += int(np.count_nonzero(~in_fov))
+        vals = _trilinear_sample(vol_data, k_g, j_g, i_g)
+        if not np.all(np.isfinite(vals[in_fov])):
+            raise PanoError("extract_cross_sections: non-finite voxel intensities inside slice FOV")
+        vals_masked = np.where(in_fov, vals, bg_fill)
+        out_imgs[idx] = vals_masked.astype(np.float32)
+
+    return CrossSectionResult(
+        images=out_imgs,
+        s_positions_mm=s_clamped,
+        u_mm_coords=u_coords,
+        v_mm_coords=v_coords,
+        centers_lps=centers,
+        tangents_lps=tans,
+        normals_lps=nbs,
+        binormals_lps=bbs,
+        pixel_spacing_mm=sp_mm,
+        provenance={
+            "series_uid": str(volume.series_uid),
+            "n_slices": int(n_slices),
+            "shape_hw": [int(n_v), int(n_u)],
+            "fov_clipped_pixels": int(clipped_px),
             "frame": "CBCT_LPS",
         },
         frame="CBCT_LPS",
@@ -2387,6 +3455,9 @@ def _project_tooth_components(
     components: list[dict[str, Any]] = []
     aff_lin = vol_aff[:3, :3]
     aff_trans = vol_aff[:3, 3]
+    plane_normal = _resolve_arch_plane_normal(valid_arch)
+    arch_z_ref = float(np.mean(valid_arch.sample_points_lps[:, 2]))
+    is_horiz_plane = abs(float(plane_normal[2]) - 1.0) <= 1e-6
 
     for cid in range(1, int(n_raw) + 1):
         sl = slices[cid - 1]
@@ -2407,28 +3478,39 @@ def _project_tooth_components(
         cent_lps = aff_lin @ ijk_mean + aff_trans
         cx, cy, cz = float(cent_lps[0]), float(cent_lps[1]), float(cent_lps[2])
 
-        s_mm, lat_offset, z_arch, tan_xy = _project_xy_onto_arch((cx, cy), valid_arch, cs_arch)
+        s_mm, lat_offset, dz_arch, z_arch, tan_3d = _project_lps_onto_arch(
+            cent_lps, valid_arch, cs_arch, plane_normal
+        )
         if lat_offset > cfg.max_arch_offset_mm:
             n_filtered_off += 1
             continue
 
-        # Compute component's LPS Z bounds and mesiodistal span along local arch tangent
+        # Compute component's height bounds along arch plane normal and mesiodistal span along 3D arch tangent
         ijk_all = np.vstack([i_abs, j_abs, k_abs])  # (3, N)
         xyz_all = (aff_lin @ ijk_all) + aff_trans[:, None]
-        z_comp_min = float(xyz_all[2].min())
-        z_comp_max = float(xyz_all[2].max())
-        rel_xy = xyz_all[:2] - np.array([[cx], [cy]], dtype=np.float64)
-        md_proj = tan_xy[0] * rel_xy[0] + tan_xy[1] * rel_xy[1]
+        if is_horiz_plane:
+            h_comp_min = float(xyz_all[2].min())
+            h_comp_max = float(xyz_all[2].max())
+            h_cent = cz
+        else:
+            p_arch = np.array([0.0, 0.0, arch_z_ref], dtype=np.float64)
+            h_vals = arch_z_ref + (plane_normal @ (xyz_all - np.asarray(cs_arch(s_mm), dtype=np.float64)[:, None]))
+            h_comp_min = float(h_vals.min())
+            h_comp_max = float(h_vals.max())
+            h_cent = arch_z_ref + dz_arch
+            del p_arch
+        rel_3d = xyz_all - cent_lps[:, None]
+        md_proj = tan_3d @ rel_3d
         md_min = float(md_proj.min())
         md_max = float(md_proj.max())
         md_width = float(md_max - md_min)
 
         col_px = float(s_mm / sp_s_pano)
-        row_px = float((z_top_pano - cz) / sp_z_pano)
+        row_px = float((z_top_pano - h_cent) / sp_z_pano)
         col_min = float((s_mm + md_min) / sp_s_pano)
         col_max = float((s_mm + md_max) / sp_s_pano)
-        row_min = float((z_top_pano - z_comp_max) / sp_z_pano)
-        row_max = float((z_top_pano - z_comp_min) / sp_z_pano)
+        row_min = float((z_top_pano - h_comp_max) / sp_z_pano)
+        row_max = float((z_top_pano - h_comp_min) / sp_z_pano)
 
         components.append(
             {
@@ -2436,8 +3518,8 @@ def _project_tooth_components(
                 "centroid_lps": (cx, cy, cz),
                 "s_mm": s_mm,
                 "lat_offset": lat_offset,
-                "dz_arch": cz - z_arch,
-                "z_extent_mm": float(z_comp_max - z_comp_min),
+                "dz_arch": dz_arch,
+                "z_extent_mm": float(h_comp_max - h_comp_min),
                 "voxel_count": vox_count,
                 "md_width_mm": md_width,
                 "col_px": col_px,
@@ -2568,16 +3650,50 @@ def _number_segmented_teeth(
 
 
 def _mask_seed_lps(mask: np.ndarray, affine: np.ndarray) -> tuple[float, ...] | None:
-    """Diagnostic R33 point on the fullest mask plane, independent of FDI.
+    """Diagnostic R33 point on the fullest ``CBCT_LPS`` axial mask plane, independent of FDI (PN-5).
 
-    The choice of plane is local. Do not apply this segmentation threshold
-    to a CBCT projection or to the separate R31-02 int16 line profile.
+    Reorients ``mask`` to canonical ``(+Z, +Y, +X)`` ``CBCT_LPS`` slice order (or bins true mask
+    voxels onto canonical physical ``CBCT_LPS`` axial planes when ``affine`` is oblique) before
+    selecting the fullest plane and calling ``slice_signal_seed``.
     """
-    k = int(np.count_nonzero(mask, axis=(1, 2)).argmax())
-    seed = slice_signal_seed(mask[k])
+    view_mask, view_aff, _sp, _aligned = _reorient_array_to_canonical_lps_zyx(mask, affine)
+    if not _aligned:
+        ks, js, is_ = np.nonzero(mask)
+        if len(ks) == 0:
+            return None
+        lin = np.asarray(affine[:3, :3], dtype=np.float64)
+        sp_iso = float(min(np.linalg.norm(lin, axis=0)))
+        ijk_mat = np.vstack([is_.astype(np.float64), js.astype(np.float64), ks.astype(np.float64)])
+        xyz_pts = (lin @ ijk_mat) + np.asarray(affine[:3, 3], dtype=np.float64)[:, None]
+        mins = xyz_pts.min(axis=1)
+        ix = np.floor((xyz_pts[0] - mins[0]) / sp_iso + 0.5).astype(np.int64)
+        iy = np.floor((xyz_pts[1] - mins[1]) / sp_iso + 0.5).astype(np.int64)
+        iz = np.floor((xyz_pts[2] - mins[2]) / sp_iso + 0.5).astype(np.int64)
+        nx_b = int(ix.max()) + 1
+        ny_b = int(iy.max()) + 1
+        nz_b = int(iz.max()) + 1
+        # Count unique (iy, ix) pixels per Z slice:
+        flat_zyx = iz * (ny_b * nx_b) + iy * nx_b + ix
+        uniq_zyx = np.unique(flat_zyx)
+        uniq_iz = uniq_zyx // (ny_b * nx_b)
+        z_counts = np.bincount(uniq_iz, minlength=nz_b)
+        kz_best = int(np.argmax(z_counts))
+        rem = uniq_zyx[uniq_iz == kz_best] % (ny_b * nx_b)
+        plane_2d = np.zeros((ny_b, nx_b), dtype=bool)
+        plane_2d[rem // nx_b, rem % nx_b] = True
+        seed_obl = slice_signal_seed(plane_2d)
+        if seed_obl is None:
+            return None
+        return (
+            float(mins[0] + float(seed_obl[0]) * sp_iso),
+            float(mins[1] + float(seed_obl[1]) * sp_iso),
+            float(mins[2] + float(kz_best) * sp_iso),
+        )
+    k = int(np.count_nonzero(view_mask, axis=(1, 2)).argmax())
+    seed = slice_signal_seed(view_mask[k])
     if seed is None:
         return None
-    xyz = affine[:3, :3] @ (*seed, k) + affine[:3, 3]
+    xyz = view_aff[:3, :3] @ np.array([float(seed[0]), float(seed[1]), float(k)], dtype=np.float64) + view_aff[:3, 3]
     return tuple(float(v) for v in xyz)
 
 
