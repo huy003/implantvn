@@ -135,6 +135,7 @@ from ivn.crown_bottom import (
     EmergenceProfileQC,
     _em_eval_emergence_decision,
     _em_is_safe_titlecase_vi_crown_id,
+    _em_normalize_vi_titlecase_hu_syllables,
     _em_validate_crown_id,
 )
 from ivn.margin_line import (
@@ -513,11 +514,16 @@ def emergence_and_margin_qc_summary(
             and "F06_DENSITY_CLAIM_DETECTED" in str(exc)
             and _em_is_safe_titlecase_vi_crown_id(cid)
         ):
+            norm_cid = _em_normalize_vi_titlecase_hu_syllables(cid)
+            if norm_cid is None:
+                raise EmergenceMarginQCError(
+                    "Payload tóm tắt QC không vượt qua kiểm định 0-PHI/0-F06 chuẩn"
+                ) from None
             check_payload = dict(payload)
-            check_payload["crown_id"] = cid.lower()
+            check_payload["crown_id"] = norm_cid
             if em_dict is not None:
                 check_em = dict(em_dict)
-                check_em["crown_id"] = cid.lower()
+                check_em["crown_id"] = norm_cid
                 check_payload["emergence_qc"] = check_em
             try:
                 _validate_clean_nested_payload_ui(

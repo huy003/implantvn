@@ -663,3 +663,177 @@ def test_v2_118_real_bundles_se3_invariance(sample_name: str, upper: bool):
     assert abs(em1.max_emergence_angle_deg_measured - em0.max_emergence_angle_deg_measured) < 1e-10
     assert abs(em1.max_margin_gap_mm_measured - em0.max_margin_gap_mm_measured) < 1e-10
     assert abs(em1.rms_margin_gap_mm_measured - em0.rms_margin_gap_mm_measured) < 1e-10
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118 P1-1: Eccentric / Cantilevered Crowns (BVH Intaglio 3-Ray Enclosure Gate)
+# --------------------------------------------------------------------------------------------------
+def _eccentric_flared_box(
+    z_xnear: tuple[tuple[float, float], ...],
+    x_far: float,
+    y_half: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a closed outward-oriented rectangular crown prism with near-wall flare."""
+    verts: list[list[float]] = []
+    for z_val, x_near in z_xnear:
+        verts.extend(
+            [
+                [x_near, -y_half, z_val],
+                [x_far, -y_half, z_val],
+                [x_far, y_half, z_val],
+                [x_near, y_half, z_val],
+            ]
+        )
+    v = np.asarray(verts, dtype=np.float64)
+    faces: list[list[int]] = []
+    n_rings = len(z_xnear)
+    for k in range(n_rings - 1):
+        b0 = 4 * k
+        b1 = 4 * (k + 1)
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    # Bottom cap (outward normal -z) and top cap (outward normal +z)
+    faces.append([0, 2, 1])
+    faces.append([0, 3, 2])
+    top = 4 * (n_rings - 1)
+    faces.append([top + 0, top + 1, top + 2])
+    faces.append([top + 0, top + 2, top + 3])
+    f = np.asarray(faces, dtype=np.int64)
+
+    # Dense perimeter margin loop on the bottom rim
+    z0, x0 = z_xnear[0]
+    corners = [
+        np.array([x0, -y_half, z0]),
+        np.array([x_far, -y_half, z0]),
+        np.array([x_far, y_half, z0]),
+        np.array([x0, y_half, z0]),
+    ]
+    m_pts: list[np.ndarray] = []
+    for c_idx in range(4):
+        p_a = corners[c_idx]
+        p_b = corners[(c_idx + 1) % 4]
+        for s in range(4):
+            m_pts.append(p_a + (s / 4.0) * (p_b - p_a))
+    return v, f, np.asarray(m_pts, dtype=np.float64)
+
+
+def test_audit_v2118_p1_1_eccentric_cantilever_crowns_preserve_near_cameo_wall():
+    # (1) 60.0 deg overhang (> 35 deg) on eccentric box x in [3, 7], y in [-2, 2], z in [0.5, 4.5]
+    x_60 = 3.0 - 0.5 * math.tan(math.radians(60.0))
+    v1, f1, m1 = _eccentric_flared_box(((0.5, 3.0), (1.0, 3.0), (1.5, x_60), (4.5, x_60)), 7.0, 2.0)
+    kw1 = dict(
+        implant_platform_lps=[0.0, 0.0, 0.0],
+        occlusal_axis_lps=[0.0, 0.0, 1.0],
+        max_emergence_angle_deg=35.0,
+        max_margin_gap_mm=5.0,
+        min_cervical_collar_height_mm=0.2,
+        emergence_zone_height_mm=3.0,
+    )
+    qc1 = evaluate_crown_emergence_profile_and_margin_fit(v1, f1, m1, **kw1)
+    assert qc1.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc1.failure_reasons
+    assert qc1.max_emergence_angle_deg_measured == pytest.approx(60.0, abs=1e-5)
+    qc1_se3 = evaluate_crown_emergence_profile_and_margin_fit(
+        _pose(v1), f1, _pose(m1),
+        **{**kw1, "implant_platform_lps": _RIGID_T, "occlusal_axis_lps": _RIGID_R @ _Z_AXIS},
+    )
+    assert qc1_se3.status == "FAIL"
+    assert abs(qc1_se3.max_emergence_angle_deg_measured - qc1.max_emergence_angle_deg_measured) < 1e-10
+
+    # (2) 28.0 deg flare (> 20 deg, nz = -0.469 >= -0.5) on eccentric box x in [3, 7]
+    x_28 = 3.0 - 1.0 * math.tan(math.radians(28.0))
+    v2, f2, m2 = _eccentric_flared_box(((0.5, 3.0), (1.0, 3.0), (2.0, x_28), (4.5, x_28)), 7.0, 2.0)
+    kw2 = {**kw1, "max_emergence_angle_deg": 20.0}
+    qc2 = evaluate_crown_emergence_profile_and_margin_fit(v2, f2, m2, **kw2)
+    assert qc2.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc2.failure_reasons
+    assert qc2.max_emergence_angle_deg_measured == pytest.approx(28.0, abs=1e-5)
+    qc2_se3 = evaluate_crown_emergence_profile_and_margin_fit(
+        _pose(v2), f2, _pose(m2),
+        **{**kw2, "implant_platform_lps": _RIGID_T, "occlusal_axis_lps": _RIGID_R @ _Z_AXIS},
+    )
+    assert qc2_se3.status == "FAIL"
+    assert abs(qc2_se3.max_emergence_angle_deg_measured - qc2.max_emergence_angle_deg_measured) < 1e-10
+
+    # (3) 63.435 deg cantilever overhang (0.5 mm platform offset, x=0.5 -> 0.1 over z=1.0 -> 1.2)
+    v3, f3, m3 = _eccentric_flared_box(((0.5, 0.5), (1.0, 0.5), (1.2, 0.1), (4.5, 0.1)), 5.5, 3.0)
+    qc3 = evaluate_crown_emergence_profile_and_margin_fit(v3, f3, m3, **kw1)
+    expected_63 = math.degrees(math.atan2(0.4, 0.2))
+    assert qc3.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc3.failure_reasons
+    assert qc3.max_emergence_angle_deg_measured == pytest.approx(expected_63, abs=1e-5)
+    qc3_se3 = evaluate_crown_emergence_profile_and_margin_fit(
+        _pose(v3), f3, _pose(m3),
+        **{**kw1, "implant_platform_lps": _RIGID_T, "occlusal_axis_lps": _RIGID_R @ _Z_AXIS},
+    )
+    assert qc3_se3.status == "FAIL"
+    assert abs(qc3_se3.max_emergence_angle_deg_measured - qc3.max_emergence_angle_deg_measured) < 1e-10
+
+    # (4) Clean vertical cylinder R=2.0 centered at x=+5.0 with margin on bottom rim (0.000 mm gap -> PASS)
+    v_cyl, f_cyl = _rings(((0.5, 2.0), (4.5, 2.0)), n_theta=48)
+    m_cyl = _circle(2.0, 0.5, n=48)
+    shift = np.array([5.0, 0.0, 0.0], dtype=np.float64)
+    v4 = v_cyl + shift[None, :]
+    m4 = m_cyl + shift[None, :]
+    kw4 = {**kw1, "max_margin_gap_mm": 0.2}
+    qc4 = evaluate_crown_emergence_profile_and_margin_fit(v4, f_cyl, m4, **kw4)
+    assert qc4.status == "PASS"
+    assert qc4.passed is True
+    assert qc4.failure_reasons == ()
+    assert qc4.max_margin_gap_mm_measured < 1e-6
+    assert qc4.rms_margin_gap_mm_measured < 1e-6
+    assert qc4.max_emergence_angle_deg_measured < 1e-6
+    qc4_se3 = evaluate_crown_emergence_profile_and_margin_fit(
+        _pose(v4), f_cyl, _pose(m4),
+        **{**kw4, "implant_platform_lps": _RIGID_T, "occlusal_axis_lps": _RIGID_R @ _Z_AXIS},
+    )
+    assert qc4_se3.status == "PASS"
+    assert abs(qc4_se3.max_margin_gap_mm_measured - qc4.max_margin_gap_mm_measured) < 1e-10
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118 P1-2: Minimal TitleCase Vietnamese Syllable Exemption Blocks All 8 F06 Bypasses
+# --------------------------------------------------------------------------------------------------
+def test_audit_v2118_p1_2_titlecase_vi_exemption_blocks_all_8_f06_bypasses_and_allows_clean_vi():
+    v, f, margin = _cylinder()
+    valid_qc = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults())
+    ml = evaluate_margin_line_continuity_and_curvature(margin, **_ml_defaults())
+
+    bypasses = (
+        "Thử_SITEhu",
+        "Thử_SITEgv",
+        "Thử_CRNhu",
+        "Thử_BONEgv",
+        "Chủ_SITEhu",
+        "Phủ_SITEgv",
+        "Thử_SITEhU",
+        "Thử_SITEgV",
+        "Thu\u031b\u0309_SITEhu",  # NFD decomposed Vietnamese syllable + uppercase-prefixed F06
+    )
+    for payload in bypasses:
+        with pytest.raises(CrownBottomError) as cb_exc:
+            evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults(crown_id=payload))
+        assert payload not in str(cb_exc.value)
+
+        tampered = copy.copy(valid_qc)
+        object.__setattr__(tampered, "crown_id", payload)
+        with pytest.raises(EmergenceMarginQCError) as ui_exc:
+            emergence_and_margin_qc_summary(emergence_qc=tampered)
+        assert payload not in str(ui_exc.value)
+
+    clean_vi_labels = (
+        "Thử_răng_46",
+        "Chủ_hàm_dưới_46",
+        "Hàm dưới: răng 46",
+        "Thử_nghiệm_1",
+        "Chủ_Răng_46",
+    )
+    for clean_id in clean_vi_labels:
+        em = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_em_defaults(crown_id=clean_id))
+        assert em.crown_id == clean_id
+        summary = emergence_and_margin_qc_summary(emergence_qc=em, margin_qc=ml)
+        assert summary["crown_id"] == clean_id
+        assert summary["phi_free"] is True
+        json.dumps(summary, allow_nan=False, ensure_ascii=False)

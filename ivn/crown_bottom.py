@@ -2462,7 +2462,7 @@ _EM_QC_FIELDS = frozenset(
 )
 
 _EM_PATH_OR_META_RE = _re_em.compile(
-    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`:;|=]"
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`;|=]"
 )
 _EM_SEP_STRIP_RE = _re_em.compile(r"[_.\-\s()+,:;|/]+")
 _EM_NINE_DIGITS_RE = _re_em.compile(r"\d{9,}")
@@ -2488,8 +2488,8 @@ _EM_CROWN_EXTRA_PHI_RE = _re_em.compile(
     _re_em.IGNORECASE,
 )
 _EM_CROWN_EXTRA_BN_RE = _re_em.compile(r"(?<=[A-Z])BN(?=\d|[\W_]|$)")
-_EM_VI_TITLE_HU_RE = _re_em.compile(r"(?<![A-Za-z])[A-Z]h([^\x00-\x7f])")
-_EM_ASCII_HU_GV_UPPER_RE = _re_em.compile(r"(?:HU|GV|Hu|Gv)")
+_EM_VI_TITLE_HU_RE = _re_em.compile(r"(?<![^\W\d_])[A-Z]h([^\x00-\x7f])(?![^\W\d_])")
+_EM_ASCII_HU_GV_UPPER_RE = _re_em.compile(r"(?:HU|GV|Hu|Gv|hU|gV)(?:[\s_.-]*\d+|(?![A-Za-z]))")
 _EM_ASCII_HU_GV_DIGIT_RE = _re_em.compile(r"(?:hu|gv)[\s._-]*\d|\d[\s._-]*(?:hu|gv)", _re_em.IGNORECASE)
 
 
@@ -2499,30 +2499,46 @@ def _em_fold_latin_ascii(raw: str) -> str:
     return stripped.translate(_EM_LATIN_FOLD_MAP)
 
 
-def _em_is_safe_titlecase_vi_crown_id(raw: str) -> bool:
-    """Cho phép đúng từ tiếng Việt viết hoa đầu chữ có dấu nguyên âm 'u' (vd. 'Thử_nghiệm_1') khi bản thường sạch 100%."""
+def _em_normalize_vi_titlecase_hu_syllables(raw: str) -> Optional[str]:
+    """Thay duy nhất âm tiết tiếng Việt viết hoa đầu chữ dạng [A-Z]h<u-có-dấu>
+    sang chữ thường (bảo toàn 100% chữ hoa/thường mọi ký tự khác trong chuỗi)."""
     nfc = _unicodedata_em.normalize("NFC", raw)
-    matches = list(_EM_VI_TITLE_HU_RE.finditer(nfc))
-    if not matches:
-        return False
-    has_vi_u = False
-    for m in matches:
+    replaced = False
+
+    def _repl(m: Any) -> str:
+        nonlocal replaced
         ch = m.group(1)
-        if _em_fold_latin_ascii(ch) == "u" and "LATIN" in _unicodedata_em.name(ch, ""):
-            has_vi_u = True
-    if not has_vi_u:
+        if (
+            ch.islower()
+            and _em_fold_latin_ascii(ch) == "u"
+            and "LATIN" in _unicodedata_em.name(ch, "")
+        ):
+            replaced = True
+            return m.group(0).lower()
+        return m.group(0)
+
+    out = _EM_VI_TITLE_HU_RE.sub(_repl, nfc)
+    return out if replaced else None
+
+
+def _em_is_safe_titlecase_vi_crown_id(raw: str) -> bool:
+    """Cho phép đúng âm tiết tiếng Việt viết hoa đầu chữ có dấu nguyên âm 'u' (vd. 'Thử_răng_46')
+    khi bản chỉ hạ thường đúng âm tiết đó vượt qua 100% bộ canh chuẩn ivn.phi_f06_guard."""
+    norm_raw = _em_normalize_vi_titlecase_hu_syllables(raw)
+    if norm_raw is None:
         return False
-    folded = _em_fold_latin_ascii(nfc)
+    folded = _em_fold_latin_ascii(norm_raw)
     if not folded.isascii():
         return False
     if _EM_ASCII_HU_GV_UPPER_RE.search(folded) is not None or _EM_ASCII_HU_GV_DIGIT_RE.search(folded) is not None:
         return False
     try:
-        _validate_clean_identifier_em(raw.lower(), field_name="crown_id", max_len=64, allow_iso_utc=False)
+        _validate_clean_identifier_em(norm_raw, field_name="crown_id", max_len=64, allow_iso_utc=False)
     except _PhiF06GuardError_em:
         return False
     try:
         _reject_quantitative_density_em(raw)
+        _reject_quantitative_density_em(norm_raw)
         _reject_quantitative_density_em(folded)
     except _BoneQualityError_em:
         return False
@@ -4125,6 +4141,18 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     bvh: Optional[_TriangleBVH_em] = None
     if np.any(inner_cand):
         bvh = _TriangleBVH_em(v_u, f_u)
+        # Kiểm tra vòng đường hoàn tất margin chiếu phẳng vuông góc u_occ có bao quanh trục r=0 không (bất biến SE(3))
+        m_x2 = m_rel @ e1_p
+        m_y2 = m_rel @ e2_p
+        m_r2 = np.hypot(m_x2, m_y2)
+        margin_encloses_axis = False
+        if bool(np.all(m_r2 > 1e-9)):
+            m_x_next = np.roll(m_x2, -1)
+            m_y_next = np.roll(m_y2, -1)
+            ang_steps = np.arctan2(m_x2 * m_y_next - m_y2 * m_x_next, m_x2 * m_x_next + m_y2 * m_y_next)
+            margin_encloses_axis = abs(_em_safe_fsum(ang_steps)) > math.pi
+        z_scallop_ref = min(z_max_crown - max(1e-4, 1e-5 * mesh_scale), margin_z_max + max(1e-3, 1e-4 * mesh_scale))
+        p_axis_scallop = float(z_scallop_ref) * u_occ
         for fi_c in np.flatnonzero(inner_cand).tolist():
             r_cur = float(rc_f[fi_c])
             eps_r = min(1e-4, 0.05 * r_cur)
@@ -4137,6 +4165,34 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                 hit_ids_in, hit_t_in = bvh.intersections(p_in, in_dir, mode="segment")
                 if np.any((hit_ids_in != fi_c) & (hit_t_in > 1e-7) & (hit_t_in < 1.0 - 1e-7)):
                     continue
+            # P1-1: Xác minh trục r=0 thực sự bị bao kín ngang trong hốc intaglio
+            # (bắn 3 tia từ p_axis theo -d_c và ±(u_occ × d_c); riêng phần lượn sóng thấp hơn đỉnh margin
+            # trên mão có vòng margin bao kín r=0 kiểm tra bổ sung ngay trên đỉnh lượn sóng z_scallop_ref).
+            t_c = np.cross(u_occ, d_c)
+            t_norm = math.hypot(float(t_c[0]), float(t_c[1]), float(t_c[2]))
+            if t_norm <= 1e-12:
+                continue
+            t_c = t_c / t_norm
+            axis_enclosed = True
+            for enc_dir in (-d_c, t_c, -t_c):
+                hit_ids_enc, hit_t_enc = bvh.intersections(p_axis, enc_dir, mode="ray")
+                if not np.any((hit_ids_enc != fi_c) & (hit_t_enc > 1e-7)):
+                    axis_enclosed = False
+                    break
+            if (
+                not axis_enclosed
+                and margin_encloses_axis
+                and float(zc_f[fi_c]) <= margin_z_max + 1e-4
+                and z_scallop_ref > float(zc_f[fi_c])
+            ):
+                axis_enclosed = True
+                for enc_dir in (-d_c, t_c, -t_c):
+                    hit_ids_enc, hit_t_enc = bvh.intersections(p_axis_scallop, enc_dir, mode="ray")
+                    if not np.any((hit_ids_enc != fi_c) & (hit_t_enc > 1e-7)):
+                        axis_enclosed = False
+                        break
+            if not axis_enclosed:
+                continue
             p_out = p_c + eps_r * d_c
             hit_ids_out, hit_t_out = bvh.intersections(p_out, d_c, mode="ray")
             if np.any((hit_ids_out != fi_c) & (hit_t_out > 1e-7)):
