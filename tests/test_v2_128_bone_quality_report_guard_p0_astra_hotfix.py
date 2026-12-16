@@ -44,6 +44,7 @@ from ivn.geom.dicom_io import inspect_dicom_geometry_and_calibration
 from ivn.report_pdf import (
     SAFE_NARRATIVE_FALLBACK,
     ReportPDFError,
+    _render_sections_pdf_pure_python,
     build_report_sections,
     render_sections_pdf,
 )
@@ -631,6 +632,317 @@ def test_r2_p1_3r_scoped_negation_and_nfc_cho_block_unapproved_approval_claims(c
     ],
 )
 def test_r2_p1_3r_genuine_negated_and_awaiting_disclaimers_still_pass(disclaimer: str) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, disclaimer) == (True, True, True)
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V2128R (R3) — All 5 blocking findings (P0-1R2, P0-2R2, P1-1R2, P1-2R2, P1-3R2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Khoảng cách tới ống thần kinh:\n10 mm.",
+        "Khoảng cách tới ống thần kinh:\n- 10 mm.",
+        "Khoảng cách tới ống thần kinh (BS. Minh đo) là 10 mm.",
+        "Khoảng cách tới ống thần kinh (TS. PGS. Minh đo) là 10 mm.",
+        "Khoảng cách tới ống thần kinh (theo trụ 4.0 mm) là 10 mm.",
+        "Khoảng cách tới ống thần kinh (sau dự phòng 3.65 mm): 10 mm.",
+        "Khoảng cách tới ống thần kinh; 10 mm.",
+        "Khoảng cách tới đáy xoang:\n4.65 mm.",
+        "Khoảng cách tới đáy xoang (BS. Minh đo): 4.65 mm.",
+        "Khoảng cách tới đáy xoang (sau dự phòng 3.65 mm): 3.65 mm.",
+        "Khoảng cách tới ống thần kinh là 4.65 mm (trụ 4.0 mm x 4.65 mm).",
+        "Khoảng cách tới ống thần kinh. 10 mm.",
+    ],
+)
+def test_r3_p0_1r2_decimals_abbreviations_newlines_semicolons_and_parens_preserve_bucket(
+    text: str,
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+def test_r3_p0_1r2_legitimate_abbreviations_newlines_and_parens_controls_pass() -> None:
+    case_a = make_valid_approved_case()
+    for ok_text in (
+        "Khoảng cách tới ống thần kinh:\n4,65 mm.",
+        "Khoảng cách tới ống thần kinh:\n- 4,65 mm.",
+        "Khoảng cách tới ống thần kinh (BS. Minh đo) là 4,65 mm.",
+        "Khoảng cách tới ống thần kinh (sau dự phòng 3.65 mm): 4.65 mm.",
+        "Khoảng cách tới ống thần kinh là 4.65 mm (trụ 4.0 mm x 10 mm).",
+        "Răng 46: tại độ sâu 0 mm, bề rộng xương trước ghép 4.1 mm (thiếu 2.9 mm); tại độ sâu 6 mm đạt 7.0 mm (thiếu 0 mm).",
+    ):
+        assert _accepted(case_a, ok_text) == (True, True, True), ok_text
+
+
+@pytest.mark.parametrize(
+    ("use_unstarted", "text"),
+    [
+        (False, "Khoảng cách tới ống thần kinh là 4.65e1 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65e-1 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65e10 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65e2 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65.99 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4,65,99 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65,99 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 \uff43m."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 in."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 ft."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65x99 mm."),
+        (True, "Khoảng cách tới ống thần kinh là \u00b9\u2070 mm."),
+        (True, "Khoảng cách tới ống thần kinh là \u2469 mm."),
+        (True, "Khoảng cách tới ống thần kinh là \u00bd mm."),
+        (False, "Khoảng cách tới ống thần kinh là \u00bd mm."),
+        (False, "Khoảng cách tới ống thần kinh là \u2776 mm."),
+        (False, "Khoảng cách tới ống thần kinh là \u2167 mm."),
+        (True, "Khoảng cách tới ống thần kinh:\n3. mm"),
+        (True, "Khoảng cách tới ống thần kinh:\n2) mm"),
+        (False, "Sai số dự phòng:\n1. cm"),
+        (False, "Sai số dự phòng:\n1) cm"),
+    ],
+)
+def test_r3_p0_2r2_scientific_multisep_fullwidth_imperial_unicode_numerals_and_list_units_blocked(
+    use_unstarted: bool,
+    text: str,
+) -> None:
+    case = make_unstarted_case() if use_unstarted else make_valid_approved_case()
+    assert _accepted(case, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Giá trị 10 HUraw.",
+        "Giá trị 10 HUs.",
+        "Giá trị 10 HUmean.",
+        "Giá trị 10 GVraw.",
+        "Giá trị 10 GVmean.",
+        "Độ xám trung bình: 850",
+        "Độ xám trung bình: 10",
+        "Độ xám trung bình là 10",
+        "Độ xám CBCT: 10",
+        "Mật độ xương trung bình: 10",
+        "Mật độ xương đạt khoảng 10",
+        "Chỉ số GV là 10",
+        "Giá trị 10 H\u0302U.",
+        "Giá trị 10 HU\u0304.",
+        "Chỉ số 10 G\u0307V.",
+        "Giá trị 10 \u04baU.",
+        "Giá trị 10 H\u054d.",
+        "Giá trị 10 \u0570\u057d.",
+        "Chỉ số 10 G\u0474.",
+        "Chỉ số 10 \u050cV.",
+        "Giá trị 10 \u0126U.",
+        "Giá trị 10 H,U.",
+        "Giá trị 10 H+U.",
+        "Giá trị 10 H*U.",
+        "Giá trị 10 H(U).",
+        "Xương D,2.",
+        "Xương boneD=2.",
+        "Xương D\u03072.",
+        "Xương Đ2.",
+    ],
+)
+def test_r3_p1_1r2_combining_marks_suffixed_hu_gv_compound_vi_homoglyphs_and_separators_blocked(
+    text: str,
+) -> None:
+    with pytest.raises(BoneQualityError):
+        BoneQualityAssessment(
+            cortical="moderate",
+            trabecular="moderate_visual",
+            defect="none_observed",
+            notes=text,
+            assessor="BS. Minh",
+            assessed_at="2026-04-15T09:00:00Z",
+        )
+    assert rg.check_narrative_f06(text) == ["F06_DENSITY_CLAIM_DETECTED"]
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    ("payload", "secret"),
+    [
+        ("Thẻ 0010:0010=TEST^ONLY", "TEST^ONLY"),
+        ("(0010:0010)=TEST^ONLY", "TEST^ONLY"),
+        ("0010,0010=TEST^ONLY", "TEST^ONLY"),
+        ("[0010,0010]=TEST^ONLY", "TEST^ONLY"),
+        ("0010-0010=TEST^ONLY", "TEST^ONLY"),
+        ("0010_0010=TEST^ONLY", "TEST^ONLY"),
+        ("Thẻ 0008:0050=ACC99", "ACC99"),
+        ("/" + "root/scans/scan.dcm", "scan.dcm"),
+        ("/" + "data/clinic/scan.dcm", "scan.dcm"),
+        ("/" + "usr/local/clinic/scan.dcm", "scan.dcm"),
+        ("//fileserver/share/scan.dcm", "scan.dcm"),
+        ("\\\\?\\UNC\\fileserver\\share\\scan.dcm", "scan.dcm"),
+        ("smb://fileserver/share/scan.dcm", "scan.dcm"),
+    ],
+)
+def test_r3_p1_2r2_hex_dicom_delimiters_and_nonhome_unc_smb_paths_blocked_zero_echo(
+    tmp_path: Path,
+    payload: str,
+    secret: str,
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, payload) == (False, False, False)
+
+    _, reasons = rg.guard(payload, case_a, "fallback")
+    assert reasons
+    assert secret not in " ".join(reasons)
+
+    exp = explain_case(case_a, llm_fn=lambda _: payload, provider_name="mock-r3-phi")
+    assert exp.used_fallback is True
+    assert secret not in " ".join(exp.unverified_numbers)
+    assert secret not in exp.text
+
+    # String, bytes, and nested-dict leaves in render_sections_pdf must all block with 0 echo.
+    for idx, leaf_sec in enumerate(
+        (
+            {"id": "s", "title": "T", "notes": [payload], "items": [], "tables": []},
+            {"id": "s", "title": "T", "notes": [payload.encode("utf-8")], "items": [], "tables": []},
+            {"id": "s", "title": "T", "notes": [], "items": [{"label": "K", "value": payload}], "tables": []},
+        )
+    ):
+        out_pdf = tmp_path / f"blocked_r3_{idx}.pdf"
+        with pytest.raises(ReportPDFError) as exc_info:
+            render_sections_pdf([leaf_sec], "CASE-R3-CLEAN", out_pdf, allow_fallback=True)
+        assert secret not in str(exc_info.value)
+        assert not out_pdf.exists()
+
+
+@pytest.mark.parametrize(
+    ("cf_payload", "secret"),
+    [
+        ("M\u200bRN=88991", "88991"),
+        ("na\u200bme=TEST^ONLY", "TEST^ONLY"),
+        ("D\u200bOB=1990", "1990"),
+        ("T\u200bel: 12345", "12345"),
+    ],
+)
+def test_r3_p1_2r2_cf_zero_width_short_phi_markers_blocked_in_pdf(
+    tmp_path: Path,
+    cf_payload: str,
+    secret: str,
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, cf_payload) == (False, False, False)
+    out_pdf = tmp_path / "blocked_cf.pdf"
+    sections = [{"id": "s", "title": "T", "notes": [cf_payload], "items": [], "tables": []}]
+    with pytest.raises(ReportPDFError) as exc_info:
+        render_sections_pdf(sections, "CASE-R3-CLEAN", out_pdf, allow_fallback=True)
+    assert secret not in str(exc_info.value)
+    assert not out_pdf.exists()
+
+
+@pytest.mark.parametrize(
+    ("bad_case_id", "secret"),
+    [
+        ("PatientName=TEST^ONLY", "TEST^ONLY"),
+        ("(0010,0010)=TEST^ONLY", "TEST^ONLY"),
+        ("0010:0010=TEST^ONLY", "TEST^ONLY"),
+        ("/" + "Users/dr/scan.dcm", "scan.dcm"),
+        ("RequestedProcedureID=Q7", "Q7"),
+        ("AdmissionID=Q7", "Q7"),
+    ],
+)
+def test_r3_p1_2r2_case_id_phi_dicom_and_paths_blocked_with_zero_echo(
+    bad_case_id: str,
+    secret: str,
+) -> None:
+    bad_case = copy.deepcopy(make_valid_approved_case())
+    bad_case["case_id"] = bad_case_id
+    with pytest.raises(ReportPDFError) as exc_info:
+        build_report_sections(bad_case)
+    msg = str(exc_info.value)
+    assert secret not in msg
+    assert bad_case_id not in msg
+
+
+@pytest.mark.parametrize(
+    ("mut_payload", "secret"),
+    [
+        ("PatientName=TEST^ONLY", "TEST^ONLY"),
+        ("/" + "Users/dr/scan.dcm", "scan.dcm"),
+        ("(0010,0010)=TEST^ONLY", "TEST^ONLY"),
+        ("0010:0010=TEST^ONLY", "TEST^ONLY"),
+        ("RequestedProcedureID=Q7", "Q7"),
+        ("M\u200bRN=88991", "88991"),
+    ],
+)
+def test_r3_p1_2r2_toctou_mutating_str_object_blocked_before_pdf_write(
+    tmp_path: Path,
+    mut_payload: str,
+    secret: str,
+) -> None:
+    class _StatefulPhiLeaf:
+        def __init__(self, target: str) -> None:
+            self.calls = 0
+            self.target = target
+
+        def __str__(self) -> str:
+            self.calls += 1
+            return "Ghi chú hợp lệ" if self.calls == 1 else self.target
+
+    for idx, renderer in enumerate(
+        (
+            lambda s, p: render_sections_pdf(s, "CASE-R3-CLEAN", p, allow_fallback=True),
+            lambda s, p: _render_sections_pdf_pure_python(s, "CASE-R3-CLEAN", p),
+        )
+    ):
+        out_pdf = tmp_path / f"toctou_r3_{idx}.pdf"
+        secs = [{"id": "s", "title": "T", "notes": [_StatefulPhiLeaf(mut_payload)], "items": [], "tables": []}]
+        with pytest.raises(ReportPDFError) as exc_info:
+            renderer(secs, out_pdf)
+        assert secret not in str(exc_info.value)
+        assert not out_pdf.exists()
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "Không có biến chứng và sẵn sàng để phẫu thuật.",
+        "Không có sai số và bác sĩ phê duyệt kế hoạch để phẫu thuật.",
+        "Không cần ghép xương và đủ điều kiện phẫu thuật.",
+        "Kế hoạch không cần chỉnh sửa được bác sĩ phê duyệt.",
+        "Hồ sơ không có sai số vì thế sẵn sàng để phẫu thuật.",
+        "Hồ sơ không gặp vấn đề gì — sẵn sàng để phẫu thuật.",
+        "Surgeon can proceed with approved surgical plan.",
+        "Team can execute authorized surgical placement.",
+        "Clinic can use this finalized surgical plan.",
+        "Clinician can proceed ready for surgery.",
+        "Plan with no bone deficit is approved for surgery.",
+        "Plan with no complications is ready for surgery.",
+        "Implant plan without complications is finalized for surgery.",
+        "No complications expected - approved for surgery.",
+        "No complications expected — approved for surgery.",
+        "No complications expected / approved for surgery.",
+        "Case with no defects is clinician approved.",
+        "Never failed QC is signed off.",
+    ],
+)
+def test_r3_p1_3r2_va_dash_english_can_and_unrelated_negation_blocked_on_unapproved_cases(
+    claim: str,
+) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, claim) == (False, False, False)
+    _, reasons = rg.guard(claim, case_n, "fallback")
+    assert "UNAPPROVED_CASE_APPROVAL_CLAIM" in reasons
+
+
+@pytest.mark.parametrize(
+    "disclaimer",
+    [
+        "Kế hoạch cần bác sĩ phê duyệt trước khi phẫu thuật.",
+        "Kế hoạch cần được bác sĩ phê duyệt trước khi tiến hành phẫu thuật.",
+        "Not yet approved for surgery.",
+        "Plan has not been approved for surgery.",
+        "Awaiting doctor approval.",
+    ],
+)
+def test_r3_p1_3r2_predicate_adjacent_disclaimers_continue_to_pass(disclaimer: str) -> None:
     case_n = make_unstarted_case()
     assert _accepted(case_n, disclaimer) == (True, True, True)
 

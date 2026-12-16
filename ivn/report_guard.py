@@ -46,7 +46,7 @@ _NARRATIVE_PHI_RAW_RE = re.compile(
     r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|(?:so[\s_.-]+)?chung[\s_.-]*minh(?:[\s_.-]*(?:nhan[\s_.-]*dan|thu)|[\"']?\s*[:=|#?&]|[\s_.-]*\d)"
     r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
-    r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![A-Za-z0-9_])(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
     r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
@@ -69,13 +69,20 @@ _NARRATIVE_PHI_STRIPPED_RE = re.compile(
     r")"
 )
 
+_DICOM_GEOM_ALLOWLIST_RE = re.compile(
+    r"image[\s_.-]*(?:position|orientation)[\s_.-]*patient(?:[\s_.-]*mm)?",
+    re.IGNORECASE,
+)
+
 _NARRATIVE_PATH_RE = re.compile(
     r"(?:"
-    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|root|data|usr|Library|System|Applications)[/][^\s\"']+"
+    r"|(?:^|(?<=[\s\"'=:(\[{<,|;]))[/][A-Za-z0-9._-]+(?:[/][A-Za-z0-9._-]+)+"
+    r"|(?:^|(?<=[\s\"'=(\[{<,|;]))[/]{2}[A-Za-z0-9._-]+[/][^\s\"']+"
     r"|(?<!\w)[~][/\\][^\s\"']*"
     r"|(?<!\w)[A-Za-z]:(?:[/\\]|[^:\s\"'.,;]{2,}\.[A-Za-z0-9]{1,8})"
-    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
-    r"|file:[/]{2,}[^\s\"']*"
+    r"|\\\\(?:[?.]\\(?:UNC\\)?)?[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|\b(?:file|smb|cifs|nfs|afp|sftp|ftp|scp):[/\\]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
@@ -87,13 +94,21 @@ _VND_AMOUNT_RE = re.compile(
 
 _OID_RE = re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)")
 
-# Thẻ DICOM PS3.15 dạng hex 8 ký tự (00100010) và (gggg,eeee) ((0010,0010)); loại trừ chuỗi hex dài & UUID.
-_DICOM_PS315_GROUPS = r"(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)"
+# Thẻ DICOM PS3.15 dạng hex 8 ký tự (00100010), phân tách trần (0010:0010 / 0010,0010 / 0010-0010 / 0010_0010)
+# và bọc ngoặc ((0010,0010), (0010:0010), [0010,0010]); loại trừ chuỗi hex dài (SHA-256/sha16) & UUID.
+_DICOM_PS315_GROUPS = r"(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0070)"
 _DICOM_TAG_HEX_RE = re.compile(
     r"(?:"
-    r"\(\s*" + _DICOM_PS315_GROUPS + r"\s*,\s*[0-9a-fA-F]{4}\s*\)"
-    r"|(?<![0-9a-fA-F])" + _DICOM_PS315_GROUPS + r"[0-9a-fA-F]{4}"
-    r"(?![0-9a-fA-F]|-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"\(\s*" + _DICOM_PS315_GROUPS + r"\s*[,:_\-\s]\s*[0-9a-fA-F]{4}\s*\)"
+    r"|\[\s*" + _DICOM_PS315_GROUPS + r"\s*[,:_\-\s]\s*[0-9a-fA-F]{4}\s*\]"
+    r"|\{\s*" + _DICOM_PS315_GROUPS + r"\s*[,:_\-\s]\s*[0-9a-fA-F]{4}\s*\}"
+    r"|<\s*" + _DICOM_PS315_GROUPS + r"\s*[,:_\-\s]\s*[0-9a-fA-F]{4}\s*>"
+    r"|(?<![0-9a-fA-F])(?<![0-9a-fA-F][-:_,])"
+    + _DICOM_PS315_GROUPS
+    + r"[,:_-][0-9a-fA-F]{4}(?![0-9a-fA-F])(?![-:_,][0-9a-fA-F]{4})"
+    r"|(?<![0-9a-fA-F])(?<![0-9a-fA-F]-)"
+    + _DICOM_PS315_GROUPS
+    + r"[0-9a-fA-F]{4}(?![0-9a-fA-F])(?!-[0-9a-fA-F]{4})"
     r")",
     re.IGNORECASE,
 )
@@ -120,9 +135,11 @@ def check_narrative_phi(text: str, case: dict[str, Any] | None = None) -> list[s
         return ["FORBIDDEN_UNICODE_CATEGORY"]
 
     nfkc_dash = nfkc.translate(_DASH_MAP)
-    folded = _fold_diacritics_ascii(text)
+    geom_safe_text = _DICOM_GEOM_ALLOWLIST_RE.sub("dicom_geom_tag", text)
+    folded = _fold_diacritics_ascii(geom_safe_text)
     camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _SEP_STRIP_RE.sub("", folded.lower())
+    folded_raw_path = _fold_diacritics_ascii(text)
 
     reasons: list[str] = []
     if (
@@ -151,7 +168,7 @@ def check_narrative_phi(text: str, case: dict[str, Any] | None = None) -> list[s
     ):
         reasons.append("PHI_PHONE_OR_SSN_DETECTED")
 
-    if _NARRATIVE_PATH_RE.search(nfkc_dash) or _NARRATIVE_PATH_RE.search(folded):
+    if _NARRATIVE_PATH_RE.search(nfkc_dash) or _NARRATIVE_PATH_RE.search(folded_raw_path):
         reasons.append("PHI_PATH_DETECTED")
 
     # Kiểm dãy >= 9 chữ số sau khi che các giá trị tiền VND hợp lệ trong case & OID kỹ thuật.
@@ -242,21 +259,63 @@ _APPROVAL_CLAIM_RES: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Phủ định / trạng thái chờ phải nằm trên bản NFC có dấu để không nhầm 'chờ' (awaiting) với 'cho' (allow/for),
-# đồng thời không cho phép phủ định vượt qua liên từ đối lập/nối ('nhưng', 'tuy nhiên', 'and', 'but') hay 'đã'.
+# Phủ định / trạng thái chờ phải nằm trên bản NFC có dấu để không nhầm 'chờ' (awaiting) với 'cho' (allow/for)
+# và tuyệt đối không đánh đồng trợ động từ khẳng định tiếng Anh 'can' với tiếng Việt 'cần'.
+# Cửa sổ phủ định bắt buộc bám sát ngay trước cụm vị ngữ phê duyệt (chỉ cho phép trợ từ bị động / chủ thể bác sĩ),
+# đồng thời ngắt tại mọi liên từ nối/đối lập ('và', 'vì thế', 'nhưng', 'and', 'but'), dấu gạch ngang ('-', '—', '/') và 'đã'.
+_APPROVAL_VI_NEG_HEAD = (
+    r"(?:"
+    r"\b(?:chưa|chua|không(?:\s+nên|\s+nen)?|khong(?:\s+nen)?|chẳng|chang|chờ|đợi|doi"
+    r"|trước\s+khi|truoc\s+khi|yêu\s+cầu|yeu\s+cau|bắt\s+buộc|bat\s+buoc)\b"
+    r"|(?<!không\s)(?<!khong\s)(?<!chưa\s)(?<!chua\s)\bcần\b"
+    r")"
+)
+_APPROVAL_VI_AUX_TOKEN = (
+    r"(?:"
+    r"được|duoc|bị|bi|do|bởi|boi|bác\s+sĩ|bac\s+si|chuyên\s+gia|chuyen\s+gia|bs\.?"
+    r"|từng|tung|hề|he|bao\s+giờ|bao\s+gio|phải|phai|thể|the|đang|dang|vẫn|van|còn|con"
+    r"|tự\s+động|tu\s+dong|dùng|dung|sử\s+dụng|su\s+dung|áp\s+dụng|ap\s+dung"
+    r"|tiến\s+hành|tien\s+hanh|thực\s+hiện|thuc\s+hien|cho\s+phép|cho\s+phep"
+    r"|có(?:\s+(?:kế\s+hoạch|ke\s+hoach|hồ\s+sơ|ho\s+so|phương\s+án|phuong\s+an|ca\s+này|ca\s+nay))?(?:\s+nào|\s+nao)?"
+    r"|(?:phê\s+duyệt|phe\s+duyet|duyệt|duyet|ký\s+duyệt|ky\s+duyet)\s+(?:hoặc|hoac|hay)"
+    r")"
+)
+_APPROVAL_EN_DIRECT_NEG = (
+    r"(?:"
+    r"\b(?:not|never)\s+(?:yet\s+|ever\s+)?(?:been\s+|being\s+)?(?:fully\s+|formally\s+|officially\s+|clinically\s+|automatically\s+)?"
+    r"|\b(?:pending|awaiting|without|before|requires?|needs?|lacking|lacks)\s+"
+    r"(?:any\s+|formal\s+|final\s+|official\s+|prior\s+)?"
+    r"(?:clinician\s+|doctor\s+|surgeon\s+|expert\s+|specialist\s+|medical\s+|surgical\s+)?"
+    r"|\b(?:cannot|can't|must\s+not|should\s+not|shouldn't|may\s+not|do\s+not|does\s+not|did\s+not"
+    r"|don't|doesn't|didn't|is\s+not|isn't|are\s+not|aren't|was\s+not|wasn't|were\s+not|weren't"
+    r"|has\s+not|hasn't|have\s+not|haven't)\s+(?:yet\s+|ever\s+)?(?:be\s+|been\s+|being\s+)?"
+    r"(?:fully\s+|formally\s+|officially\s+|clinically\s+|automatically\s+)?"
+    r"|\bno\s+(?:prior\s+|formal\s+|final\s+|official\s+|valid\s+)?(?:clinician\s+|doctor\s+)?"
+    r"|\bnon-"
+    r")(?:(?:approved|signed[\s_-]*off|authorized|authorised|cleared|finalized|finalised)\s+(?:or|nor)\s+)?"
+)
 _APPROVAL_NEGATION_NFC_RE = re.compile(
     r"(?:"
-    r"\b(?:chưa|chua|không|khong|chờ|đợi|doi|trước\s+khi|truoc\s+khi"
-    r"|not|no|never|without|pending|awaiting|requires?|needs?|cannot|can't|before)\b"
-    r"|(?<!không\s)(?<!khong\s)\b(?:cần|can)\b"
-    r")",
+    + _APPROVAL_VI_NEG_HEAD
+    + r"(?:\s+"
+    + _APPROVAL_VI_AUX_TOKEN
+    + r"){0,5}\s*$"
+    + r"|"
+    + _APPROVAL_EN_DIRECT_NEG
+    + r"\s*$"
+    + r")",
     re.IGNORECASE,
 )
 _APPROVAL_NEG_BREAKER_NFC_RE = re.compile(
     r"(?:"
-    r"[:;()\[\]]"
-    r"|\b(?:nhưng|nhung|tuy\s+nhiên|tuy\s+nhien|tuy\s+vậy|tuy\s+vay|song|nên|nen|do\s+đó|do\s+do|vì\s+vậy|vi\s+vay"
-    r"|đã|da|but|however|yet|although|though|while|whereas|and|so|therefore|thus)\b"
+    r"[:;()\[\]/]"
+    r"|(?<!\bnon)-"
+    r"|(?<!\bkhông\s)(?<!\bkhong\s)(?<!\bchưa\s)(?<!\bchua\s)\b(?:nên|nen)\b"
+    r"|(?<!\bnot\s)(?<!n't\s)(?<!\bnever\s)\byet\b"
+    r"|\b(?:nhưng|nhung|tuy\s+nhiên|tuy\s+nhien|tuy\s+vậy|tuy\s+vay|song|cho\s+nên|cho\s+nen"
+    r"|do\s+đó|do\s+do|vì\s+vậy|vi\s+vay|vì\s+thế|vi\s+the|bởi\s+vậy|boi\s+vay|bởi\s+thế|boi\s+the"
+    r"|và|va|thì|thi|mà|ma"
+    r"|đã|da|but|however|although|though|while|whereas|and|so|therefore|thus|hence)\b"
     r")",
     re.IGNORECASE,
 )
@@ -358,6 +417,9 @@ _UNIT_PATTERN = (
     r"mm³|mm3|mm²|mm2|mm"
     r"|cm³|cm3|cm²|cm2|cm"
     r"|µm|μm|um|nm|dm|km"
+    r"|inch(?:es)?(?![A-Za-zÀ-ỹ0-9_²³])|feet(?![A-Za-zÀ-ỹ0-9_²³])|foot(?![A-Za-zÀ-ỹ0-9_²³])"
+    r"|ft(?![A-Za-zÀ-ỹ0-9_²³])|yards?(?![A-Za-zÀ-ỹ0-9_²³])|yd(?![A-Za-zÀ-ỹ0-9_²³])|in(?![A-Za-zÀ-ỹ0-9_²³])"
+    r"|\u2033|\u2032{1,2}"
     r"|ml|cc|deg|°"
     r"|N\s*[·.]?\s*cm"
     r"|phần\s+trăm|%"
@@ -379,8 +441,28 @@ _NUM = re.compile(
     re.IGNORECASE,
 )
 
-# Chặn tiền tố thập phân/phẩy lặp (vd '..85 mm', ',,85 mm', '4..65 mm') mà _NUM lookbehind có thể bỏ qua.
-_MALFORMED_NUM_SEP_RE = re.compile(r"(?:\.{2,}|,{2,}|\.,|,\.)\d+")
+# Chặn tiền tố thập phân/phẩy lặp (vd '..85 mm', ',,85 mm', '4..65 mm', '.65.99 mm') mà _NUM lookbehind có thể bỏ qua.
+_MALFORMED_NUM_SEP_RE = re.compile(
+    r"(?:\.{2,}|,{2,}|\.,|,\.)\d+"
+    r"|(?<![0-9.,])[.,]\d+(?:[.,]\d+)+"
+)
+_MULTI_SEP_NUM_RE = re.compile(r"(?<![0-9.,])\d+(?:[.,]\d+){2,}(?![0-9.,])")
+_VALID_VI_THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+")
+_SCI_NOTATION_RE = re.compile(r"(?<![A-Za-zÀ-ỹ_])(?:\d+(?:[.,]\d+)?|[.,]\d+)[eE][+-]?\d+")
+_DIGIT_ALPHA_DIGIT_RE = re.compile(r"(?:\d+(?:[.,]\d+)?|[.,]\d+)[A-Za-zÀ-ỹ×]+[+-]?\d+[A-Za-zÀ-ỹ0-9_]*")
+_ALLOWED_COMPACT_EXP_UNIT_RE = re.compile(r"(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:mm|cm)[23]\Z", re.IGNORECASE)
+_ALLOWED_SUPER_UNIT_RE = re.compile(r"(?<=(?:mm|cm))[\u00b2\u00b3]", re.IGNORECASE)
+
+# Chặn dạng dấu chấm/ngoặc mục liệt kê đi liền đơn vị đo (vd ':\n3. mm', ':\n2) mm', '4.65. cm')
+_DOT_BEFORE_UNIT_RE = re.compile(
+    r"\d\.[ \t]*(?:" + _UNIT_PATTERN + r")(?![A-Za-zÀ-ỹ0-9_])",
+    re.IGNORECASE,
+)
+_AFTER_MARKER_UNIT_RE = re.compile(
+    r"^[ \t]*[.):-]?[ \t]*(?:" + _UNIT_PATTERN + r")(?![A-Za-zÀ-ỹ0-9_])",
+    re.IGNORECASE,
+)
+_AFTER_MARKER_CAPITAL_IN_WORD_RE = re.compile(r"^[ \t]*[.):-]?[ \t]*In[ \t]+[a-z]{2,}")
 
 # Bắt các số dính liền tiền tố kỹ thuật như R16, R99, FDI99, Ø987.65, L18.5, D9.5
 _PREFIXED_NUM_RE = re.compile(
@@ -771,20 +853,57 @@ def _canonical_unit(raw_unit: str | None) -> str | None:
     return "UNSUPPORTED"
 
 
+_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ])(?:"
+    r"BS|ThS|TS|PGS|GS|BSCKI|BSCKII|CKI|CKII|CN|DS|KTV|ĐD|YS"
+    r"|Dr|Prof|Mr|Mrs|Ms|St|Jr|Sr"
+    r"|vd|v\.d|tp|tt|tr|đc|sđt|stt|ks"
+    r"|vs|approx|ca|cf|al|e\.g|i\.e|fig|no|vol|ver|rev|ref|min|max|avg|est|std"
+    r")\Z",
+    re.IGNORECASE,
+)
+_LINE_LIST_DOT_BEFORE_RE = re.compile(r"(?:^|\n)[ \t]*\d+\Z")
+_HAS_ALPHA_RE = re.compile(r"[A-Za-zÀ-ỹ]")
+
+
+def _is_true_sentence_boundary(text: str, idx: int, pos: int) -> bool:
+    ch = text[idx]
+    if ch in ("!", "?"):
+        return _HAS_ALPHA_RE.search(text[idx + 1 : pos]) is not None
+    if ch != ".":
+        return False
+    if idx + 1 < len(text) and text[idx + 1].isdigit():
+        return False
+    if idx > 0 and text[idx - 1].isdigit() and idx + 1 < len(text) and text[idx + 1] in (",", "."):
+        return False
+    if _ABBREV_BEFORE_DOT_RE.search(text[:idx]) is not None:
+        return False
+    if _LINE_LIST_DOT_BEFORE_RE.search(text[:idx]) is not None:
+        return False
+    return _HAS_ALPHA_RE.search(text[idx + 1 : pos]) is not None
+
+
 def _local_prefix(text: str, pos: int, prev_num_end: int) -> tuple[str, str]:
     """Trả về ``(immediate_prefix, clause_prefix)`` trước vị trí ``pos``.
 
-    ``clause_prefix`` giữ trọn ngữ cảnh giải phẫu xuyên qua ``:``, ``,`` và cụm ngoặc đơn
-    như ``(răng 46)``; chỉ ngắt theo ranh giới câu / mệnh đề chính.
+    ``clause_prefix`` giữ trọn ngữ cảnh giải phẫu xuyên qua ``:``, ``,``, ``;``, ``\\n`` (tiếp nối mục),
+    số thập phân (``4.0``), chữ viết tắt (``BS.``) và cụm ngoặc đơn; chỉ ngắt tại dấu kết câu thật sự
+    nằm ngoài ngoặc khi phần sau có chủ ngữ chữ cái mới.
     """
     clause_start = 0
-    for sep in (".", ";", "!", "?", "\n"):
-        idx = text.rfind(sep, 0, pos)
-        if idx >= clause_start:
-            clause_start = idx + 1
+    paren_depth = 0
+    for i in range(pos):
+        ch = text[i]
+        if ch in ("(", "["):
+            paren_depth += 1
+        elif ch in (")", "]"):
+            if paren_depth > 0:
+                paren_depth -= 1
+        elif paren_depth == 0 and ch in (".", "!", "?") and _is_true_sentence_boundary(text, i, pos):
+            clause_start = i + 1
     clause_prefix = text[clause_start:pos]
     imm_start = max(clause_start, prev_num_end)
-    for sep in (",", ":", "(", ")"):
+    for sep in (",", ":", ";", "\n", "(", ")", "[", "]"):
         idx = text.rfind(sep, imm_start, pos)
         if idx >= imm_start:
             imm_start = idx + 1
@@ -830,29 +949,72 @@ _CONSUMED_DEPTH_QUALIFIER_RE = re.compile(
 )
 
 
+def _split_paren_scopes(clause_prefix: str) -> tuple[str | None, str]:
+    """Tách phạm vi ngoặc chưa đóng (nếu con trỏ đang ở trong ``(...``) và mệnh đề ngoài đã bỏ ``(...)`` đóng."""
+    stack: list[int] = []
+    closed_spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(clause_prefix):
+        if ch in ("(", "["):
+            stack.append(idx)
+        elif ch in (")", "]") and stack:
+            open_idx = stack.pop()
+            closed_spans.append((open_idx, idx + 1))
+
+    def _blank_spans(src: str, base_offset: int, limit_end: int) -> str:
+        chars = list(src)
+        for s_idx, e_idx in closed_spans:
+            if s_idx >= base_offset and e_idx <= limit_end:
+                for k in range(s_idx - base_offset, e_idx - base_offset):
+                    chars[k] = " "
+        return "".join(chars)
+
+    if stack:
+        last_open = stack[-1]
+        first_open = stack[0]
+        inner_raw = clause_prefix[last_open + 1 :]
+        inner_clean = _blank_spans(inner_raw, last_open + 1, len(clause_prefix))
+        outer_raw = clause_prefix[:first_open]
+        outer_clean = _blank_spans(outer_raw, 0, first_open)
+        return inner_clean, outer_clean
+
+    return None, _blank_spans(clause_prefix, 0, len(clause_prefix))
+
+
+def _scan_scope_mm_bucket(scope: str, buckets: dict[str, set[float]]) -> set[float] | None:
+    for sub_clause in reversed(re.split(r"[\n;]+", scope)):
+        for seg in reversed(sub_clause.split(",")):
+            cleaned_seg = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", seg)
+            seg_hit = _match_mm_bucket_priority(cleaned_seg, buckets)
+            if seg_hit is not None:
+                return seg_hit
+    return None
+
+
 def _expected_mm_bucket_or_none(
     immediate: str,
     clause_prefix: str,
     buckets: dict[str, set[float]],
 ) -> set[float] | None:
-    """Chọn đúng tập giá trị mm theo ngữ cảnh gần nhất (immediate -> clause_prefix phải sang trái)."""
+    """Chọn đúng tập giá trị mm theo ngữ cảnh gần nhất (immediate -> ngoặc mở -> mệnh đề ngoài phải sang trái)."""
+    inner_unclosed, outer_clean = _split_paren_scopes(clause_prefix)
+    active_scope = inner_unclosed if inner_unclosed is not None else outer_clean
+
     # Trường hợp "trụ 4.0 mm x 10 mm": số sau dấu 'x'/'×' thuộc cùng ngữ cảnh kích thước implant.
-    if re.fullmatch(r"\s*[x×]\s*", immediate, re.IGNORECASE) and _CTX_IMPLANT_ANY_RE.search(clause_prefix):
-        return buckets["implant_any_mm"]
+    if re.fullmatch(r"\s*[x×]\s*", immediate, re.IGNORECASE):
+        tail_seg = re.split(r"[,;:\n]", active_scope)[-1]
+        if _CTX_IMPLANT_ANY_RE.search(tail_seg):
+            return buckets["implant_any_mm"]
 
     imm_hit = _match_mm_bucket_priority(immediate, buckets)
     if imm_hit is not None:
         return imm_hit
 
-    # Khi immediate trống hoặc chỉ còn từ nối (do ':', ',', '(răng 46)'), tra ngược theo từng phân đoạn
-    # trong clause_prefix từ phải sang trái để giữ đúng ngữ cảnh giải phẫu gần số đo nhất;
-    # loại bỏ cụm định vị độ sâu đã gắn số đo trước đó (vd "Bề rộng xương tại độ sâu 2 mm: 4.1 mm").
-    for seg in reversed(clause_prefix.split(",")):
-        cleaned_seg = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", seg)
-        seg_hit = _match_mm_bucket_priority(cleaned_seg, buckets)
-        if seg_hit is not None:
-            return seg_hit
-    return None
+    if inner_unclosed is not None:
+        inner_hit = _scan_scope_mm_bucket(inner_unclosed, buckets)
+        if inner_hit is not None:
+            return inner_hit
+
+    return _scan_scope_mm_bucket(outer_clean, buckets)
 
 
 def _expected_mm_bucket(
@@ -868,7 +1030,7 @@ def _expected_mm_bucket(
 
 
 def _mask_exact_ids_for_numeric_scan(text: str, case: dict[str, Any]) -> str:
-    """Che các mã định danh chính xác có trong case (giữ nguyên độ dài chuỗi) để tránh báo nhầm số trong mã."""
+    """Che các mã định danh chính xác có trong case để tránh báo nhầm số trong mã."""
     out = unicodedata.normalize("NFC", text)
     for exact_id in _collect_exact_case_ids(case):
         pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(exact_id) + r"(?![A-Za-z0-9_])")
@@ -876,15 +1038,45 @@ def _mask_exact_ids_for_numeric_scan(text: str, case: dict[str, Any]) -> str:
     return out
 
 
+def _has_forbidden_unicode_numerals(masked_nfc: str) -> list[str]:
+    """Chặn ký tự số Unicode nhóm No/Nl (¹, ⁰, ⑩, ½, ❶, Ⅷ...) ngoài số mũ đơn vị mm²/mm³/cm²/cm³."""
+    cleaned = _ALLOWED_SUPER_UNIT_RE.sub(lambda m: "2" if m.group(0) == "\u00b2" else "3", masked_nfc)
+    bad_numerals: list[str] = []
+    for ch in cleaned:
+        if unicodedata.category(ch) in ("No", "Nl"):
+            bad_numerals.append(ch)
+    return bad_numerals
+
+
 def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 3) -> list[str]:
     buckets = _extract_case_buckets(case)
-    # Chuẩn hóa gạch ngang / dấu trừ Unicode để bắt số âm kiểu '−4,65 mm' và giữ ngữ cảnh.
-    scan_text = _mask_exact_ids_for_numeric_scan(text, case).translate(_DASH_MAP)
+    masked_nfc = _mask_exact_ids_for_numeric_scan(text, case)
     bad: list[str] = []
 
-    # 0. Chặn tiền tố thập phân/phẩy lặp (vd '..85 mm', ',,85 mm')
+    # 0a. Chặn chữ số Unicode phi-Nd (No/Nl: ¹⁰, ⑩, ½, Ⅷ...) trước khi chuẩn hóa NFKC.
+    bad.extend(_has_forbidden_unicode_numerals(masked_nfc))
+
+    # Chuẩn hóa số mũ đơn vị hợp lệ (mm³/cm³), rồi NFKC (bắt đơn vị fullwidth 'ｃm') + gạch ngang/homoglyph.
+    unit_norm = _ALLOWED_SUPER_UNIT_RE.sub(lambda m: "2" if m.group(0) == "\u00b2" else "3", masked_nfc)
+    scan_text = unicodedata.normalize("NFKC", unit_norm).translate(_DASH_MAP).translate(_CONFUSABLE_MAP)
+    scan_text = _mask_exact_ids_for_numeric_scan(scan_text, case)
+
+    # 0b. Chặn tiền tố thập phân/phẩy lặp ('..85', ',,85', '4..65'), đa dấu phân cách ('4.65.99', '4,65,99'),
+    # ký hiệu khoa học ('4.65e1', '4.65e-1'), token chữ-số xen giữa ('4.65x99') và dấu chấm trước đơn vị ('3. mm').
     for mm in _MALFORMED_NUM_SEP_RE.finditer(scan_text):
         bad.append(mm.group(0))
+    for msep in _MULTI_SEP_NUM_RE.finditer(scan_text):
+        tok = msep.group(0)
+        if _VALID_VI_THOUSANDS_RE.fullmatch(tok) is None:
+            bad.append(tok)
+    for sm in _SCI_NOTATION_RE.finditer(scan_text):
+        bad.append(sm.group(0))
+    for dam in _DIGIT_ALPHA_DIGIT_RE.finditer(scan_text):
+        tok = dam.group(0)
+        if _ALLOWED_COMPACT_EXP_UNIT_RE.fullmatch(tok) is None:
+            bad.append(tok)
+    for dbu in _DOT_BEFORE_UNIT_RE.finditer(scan_text):
+        bad.append(dbu.group(0).strip())
 
     # A. Kiểm tra các số gắn tiền tố (R16, R99, FDI99, Ø987.65, L18.5, D9.5, B99, T99...)
     for pm in _PREFIXED_NUM_RE.finditer(scan_text):
@@ -993,19 +1185,27 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
                 bad.append(full)
             continue
 
-        # 2. Chỉ cho phép đánh số thứ tự nhỏ (1..ignore_small_ints) trong đúng ngữ cảnh liệt kê / phương án
+        # 2. Chỉ cho phép đánh số thứ tự nhỏ (1..ignore_small_ints) trong đúng ngữ cảnh liệt kê / phương án,
+        # và KHÔNG bao giờ miễn trừ khi ngay sau dấu mục ('3. mm', '2) mm') là đơn vị lâm sàng.
+        tail_after_num = scan_text[start + len(raw_num) :]
+        has_following_unit = (
+            _AFTER_MARKER_UNIT_RE.search(tail_after_num) is not None
+            and _AFTER_MARKER_CAPITAL_IN_WORD_RE.search(tail_after_num) is None
+        )
+        is_line_list_marker = (
+            _LINE_LIST_MARKER_RE.search(scan_text[max(0, start - 8) : start]) is not None
+            and start + len(raw_num) < len(scan_text)
+            and scan_text[start + len(raw_num)] in (".", ")")
+        )
+        if is_line_list_marker and has_following_unit:
+            bad.append(full)
+            continue
         if (
             not sign
             and re.fullmatch(r"[1-9]\d*", raw_num)
             and val <= ignore_small_ints
-            and (
-                _LIST_PREFIX_RE.search(immediate) is not None
-                or (
-                    _LINE_LIST_MARKER_RE.search(scan_text[max(0, start - 8) : start]) is not None
-                    and start + len(raw_num) < len(scan_text)
-                    and scan_text[start + len(raw_num)] in (".", ")")
-                )
-            )
+            and not has_following_unit
+            and (_LIST_PREFIX_RE.search(immediate) is not None or is_line_list_marker)
         ):
             continue
 

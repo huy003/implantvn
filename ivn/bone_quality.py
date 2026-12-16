@@ -389,31 +389,44 @@ _NOT_ALNUM_BEFORE = r"(?<![^\W_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
 
-# Bảng ánh xạ homoglyph Cyrillic/Greek/IPA phổ biến về ASCII (đồng bộ với ivn.phi_f06_guard)
+# Bảng ánh xạ homoglyph Cyrillic/Greek/Armenian/IPA/Latin-mở-rộng về ASCII (đồng bộ với _VENDOR_CONFUSABLE_BASE)
 _CONFUSABLE_MAP = str.maketrans({
+    # Extended Latin & Turkish (giữ thường '\u0111' cho xử lý riêng tránh nhầm đơn vị tiền 'đ', nhưng ánh xạ '\u0110' -> 'D')
+    "\u0110": "D", "\u0126": "H", "\u0127": "h",
+    "\u0130": "I", "\u0131": "i", "\u0141": "L", "\u0142": "l",
+    "\u00d8": "O", "\u00f8": "o", "\u017f": "s",
+    "\u0189": "D", "\u018a": "D", "\u0193": "G", "\u01e4": "G", "\u01e5": "g",
+    "\u01b2": "V", "\u0244": "U", "\u0245": "V", "\u0289": "u", "\u028a": "u",
     # Cyrillic uppercase
+    "\u0401": "E", "\u0405": "S", "\u0406": "I", "\u0407": "I", "\u0408": "J",
     "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
-    "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
-    "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
-    "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
-    "\u0500": "D", "\u04c0": "I",
+    "\u041d": "H", "\u04ba": "H", "\u0419": "I", "\u041a": "K", "\u049a": "K",
+    "\u041c": "M", "\u041e": "O", "\u0420": "P",
+    "\u0422": "T", "\u0423": "Y", "\u04ae": "Y", "\u0425": "X",
+    "\u0474": "V", "\u0476": "V", "\u04c0": "I",
+    "\u0500": "D", "\u050c": "G",
     # Cyrillic lowercase
-    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
-    "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
-    "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
-    "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
-    "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e", "\u0451": "e", "\u0454": "e",
+    "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0457": "i", "\u0439": "i",
+    "\u043a": "k", "\u049b": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+    "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u04af": "y", "\u0445": "x",
+    "\u0475": "v", "\u0477": "v", "\u0458": "j", "\u04cf": "l",
+    "\u0501": "d", "\u050d": "g", "\u051b": "q", "\u051d": "w",
     # Greek uppercase
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
     "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
     "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X",
+    "\u03a5": "Y", "\u03a7": "X", "\u03f9": "C",
     # Greek lowercase
     "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
-    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
-    "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-    # IPA / Latin-extended & phonetic small-caps lookalikes (never touches standard Latin / Vietnamese)
-    "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+    "\u03b9": "i", "\u03ba": "k", "\u03bc": "m", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c2": "s", "\u03c3": "s", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03f2": "c", "\u03f3": "j",
+    # Armenian uppercase & lowercase lookalikes
+    "\u0533": "G", "\u0534": "D", "\u0540": "H", "\u054d": "U", "\u0555": "O",
+    "\u0561": "a", "\u0570": "h", "\u0575": "j", "\u0578": "n", "\u057d": "u", "\u0585": "o",
+    # IPA / Latin-extended & phonetic small-caps lookalikes (never touches standard Latin / Vietnamese vowels)
+    "\u0261": "g", "\u0260": "g", "\u026a": "I",
     "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
     "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
     "\u0262": "G", "\u0274": "N", "\u029f": "L",
@@ -440,17 +453,38 @@ _DASH_AND_SEP_MAP = str.maketrans({
     "\ufe52": ".",
 })
 
+_F06_SEP = r"[\s_.,+=*~\\/|;:()\[\]-]"
+_F06_TECH_SUFFIX = r"(?:raw|mean|min|max|avg|std|med|median|val|values?|units?|scores?|levels?|scale|s)"
+_VI_DENSITY_QUAL_FOLDED = (
+    r"(?:[\s_.,()-]*(?:"
+    r"xuong|vung|tai|cua|anh|cbct|ct|voxel|roi|3d"
+    r"|trung[\s_-]+binh|dinh[\s_-]+luong|tuong[\s_-]+doi|do[\s_-]+duoc|ghi[\s_-]+nhan|uoc[\s_-]+tinh"
+    r"|toi[\s_-]+da|toi[\s_-]+thieu|cao[\s_-]+nhat|thap[\s_-]+nhat"
+    r"|la|dat|khoang|bang|xap[\s_-]+xi|gan|muc|nguong|chi[\s_-]+so|gia[\s_-]+tri"
+    r"|mean|avg|min|max|raw"
+    r"|[:=~]"
+    r"))*"
+)
+
 _F06_STRIP_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _F06_STRIPPED_UNAMBIGUOUS_RE = re.compile(r"(?:hounsfield|misch|lekholm|zarb)")
 
 _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}h[\s_./=:|;-]{{0,3}}u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("HU (camelCase)", re.compile(r"(?<=[a-z])HU")),
-    ("Hu (camelCase)", re.compile(rf"(?<=[a-z])Hu{_NOT_LETTER_AFTER}(?![a-z])")),
-    ("hu (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z0-9])")),
+    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}h{_F06_SEP}{{0,3}}u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU/GV suffixed", re.compile(rf"{_NOT_LETTER_BEFORE}(?:hu|gv){_F06_TECH_SUFFIX}{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU/GV upper+suffix", re.compile(r"(?<![A-Za-z])(?:HU|GV)[a-z][A-Za-z0-9_]*")),
+    ("HU/GV (camelCase)", re.compile(r"(?<=[a-z])(?:HU|GV)")),
+    ("Hu/Gv (camelCase)", re.compile(rf"(?<=[a-z])(?:Hu|Gv){_NOT_LETTER_AFTER}(?![a-z])")),
+    ("hu/gv (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}(?:hu|gv)(?=[A-Z0-9])")),
     ("Hounsfield", re.compile(r"hounsfield", re.IGNORECASE)),
-    ("D1-D5", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_./=:|;-]{{0,4}}[1-5]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
-    ("D1-D5 (camelCase)", re.compile(rf"(?<=[a-z])D[\s_./-]{{0,4}}[1-5]{_NOT_ALNUM_AFTER}")),
+    (
+        "D1-D5",
+        re.compile(
+            rf"{_NOT_ALNUM_BEFORE}(?:d|(?<!\d\s)(?<!\d)\u0111){_F06_SEP}{{0,4}}[1-5]{_NOT_ALNUM_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    ("D1-D5 (camelCase)", re.compile(rf"(?<=[a-z])D{_F06_SEP}{{0,4}}[1-5]{_NOT_ALNUM_AFTER}")),
     ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
     ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
     ("Q&B", re.compile(rf"{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}", re.IGNORECASE)),
@@ -475,17 +509,10 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             rf"{_NOT_LETTER_BEFORE}(?:"
             r"gr[ae]y[_\s-]+values?"
             r"|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d"
-            r"|\d+(?:[.,]\d+)?[\s_-]*g[\s_./=:|;-]{0,3}v"
-            r"|g[\s_./=:|;-]{0,3}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
-            r"|g[\s_./=:|;-]+v"
+            rf"|\d+(?:[.,]\d+)?[\s_-]*g{_F06_SEP}{{0,3}}v"
+            rf"|g{_F06_SEP}{{0,3}}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
+            rf"|g{_F06_SEP}+v"
             rf"){_NOT_LETTER_AFTER}",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "độ xám định lượng số",
-        re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:độ\s+xám|giá\s+trị\s+xám)\s*(?:[:=~]|là|đạt|khoảng|trung\s+bình)?\s*[-+]?\d+",
             re.IGNORECASE,
         ),
     ),
@@ -493,20 +520,6 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "quantitative density value",
         re.compile(
             rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|voxel|quantitative|mean)[_\s-]+)*density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "mật độ định lượng số",
-        re.compile(
-            rf"{_NOT_LETTER_BEFORE}mật\s+độ(?:\s+xương|\s+định\s+lượng)?\s*(?:[:=~]|là|đạt|khoảng|trung\s+bình)?\s*[-+]?\d+",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "mật độ đã hiệu chuẩn",
-        re.compile(
-            rf"{_NOT_LETTER_BEFORE}mật[\s_-]+độ(?:[\s_-]+(?:xương|định[\s_-]+lượng))?[\s_-]+(?:đã[\s_-]+)?hiệu[\s_-]+chuẩn{_NOT_LETTER_AFTER}",
             re.IGNORECASE,
         ),
     ),
@@ -530,14 +543,27 @@ _QUANTITATIVE_FOLDED_VI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "mật độ định lượng số (folded)",
         re.compile(
-            r"(?<![a-z0-9])mat[\s_-]+do(?:[\s_-]+(?:xuong|dinh[\s_-]+luong))?\s*(?:[:=~]|la|dat|khoang|trung[\s_-]+binh)?\s*[-+]?\d+",
+            r"(?<![a-z0-9])mat[\s_-]+do" + _VI_DENSITY_QUAL_FOLDED + r"\s*[-+]?\d+(?![dD]\b)",
             re.IGNORECASE,
         ),
     ),
     (
         "độ xám định lượng số (folded)",
         re.compile(
-            r"(?<![a-z0-9])(?:do[\s_-]+xam|gia[\s_-]+tri[\s_-]+xam)\s*(?:[:=~]|la|dat|khoang|trung[\s_-]+binh)?\s*[-+]?\d+",
+            r"(?<![a-z0-9])(?:do[\s_-]+xam|gia[\s_-]+tri[\s_-]+xam)"
+            + _VI_DENSITY_QUAL_FOLDED
+            + r"\s*[-+]?\d+(?![dD]\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "chỉ số GV định lượng số (folded)",
+        re.compile(
+            r"(?<![a-z0-9])g"
+            + _F06_SEP
+            + r"{0,3}v(?![a-z0-9])"
+            + _VI_DENSITY_QUAL_FOLDED
+            + r"\s*[-+]?\d+(?![dD]\b)",
             re.IGNORECASE,
         ),
     ),
@@ -559,14 +585,27 @@ _ISO_UTC_RE = re.compile(
 
 
 def _normalize_text(text: str) -> str:
-    """Loại ký tự ẩn (Cf), ánh xạ homoglyph/gạch ngang/chấm giữa, chuẩn hóa NFKC rồi bỏ dấu tổ hợp dư thừa (Mn/Mc/Me).
+    """Loại ký tự ẩn (Cf), phân rã NFD + bỏ dấu tổ hợp TRƯỚC NFKC, ánh xạ homoglyph/gạch ngang/chấm giữa, rồi NFKC + bỏ dấu lần hai.
 
-    Giữ nguyên chữ tiếng Việt hợp lệ đã gom thành NFC (vd 'chủ', 'hướng', 'BS. Ái'),
-    đồng thời chặn bypass kiểu 'H\\u200bU', '\\u041dU', 'H\\u0301U', 'D\\u20102', 'H\\u20ddU', 'a\\u200bi'.
+    Quy trình ``NFD -> strip Mn/Mc/Me -> map -> NFKC -> map -> NFD -> strip Mn/Mc/Me`` chặn trọn vẹn các dấu tổ hợp
+    tự gom thành chữ Unicode dựng sẵn (``H\\u0302U`` -> ``ĤU`` -> ``HU``, ``HU\\u0304`` -> ``HŪ`` -> ``HU``,
+    ``G\\u0307V`` -> ``ĠV`` -> ``GV``, ``D\\u03072`` -> ``Ḋ2`` -> ``D2``) mà vẫn không khớp nhầm tiếng Việt
+    (``chủ``, ``hướng``, ``thử``, ``như``, ``đủ``, ``3D 1``, ``ID1``).
     """
     no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    nfd1 = unicodedata.normalize("NFD", no_cf)
+    stripped1 = "".join(ch for ch in nfd1 if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    mapped1 = stripped1.translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped1).translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfd2 = unicodedata.normalize("NFD", nfkc)
+    return "".join(ch for ch in nfd2 if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+
+
+def _normalize_assessor_text(text: str) -> str:
+    """Chuẩn hóa tên người đánh giá để chặn 'a\\u200bi'/'\\u0430i' mà vẫn giữ nguyên tên bác sĩ tiếng Việt như 'BS. Ái'."""
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     mapped = no_cf.translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
-    nfkc = unicodedata.normalize("NFKC", mapped).translate(_DASH_AND_SEP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped).translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
     return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
 
@@ -653,12 +692,12 @@ def _validate_choice(value: object, allowed: tuple[str, ...], field_name: str) -
 def _validate_assessor(assessor: object) -> str:
     if not isinstance(assessor, str) or not assessor.strip():
         raise BoneQualityError("assessor phải là tên/mã bác sĩ không rỗng")
-    cleaned = _normalize_text(assessor).strip()
+    cleaned = _normalize_assessor_text(assessor).strip()
     if _AI_ASSESSOR_TOKENS.search(cleaned) or cleaned.lower().startswith("agent"):
         raise BoneQualityError(
             f"AI/agent không được phép đứng tên người đánh giá xương: {assessor!r}"
         )
-    _check_string_for_quantitative(cleaned, path="assessor")
+    _check_string_for_quantitative(assessor, path="assessor")
     return assessor
 
 

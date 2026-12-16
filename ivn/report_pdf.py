@@ -75,6 +75,7 @@ from ivn.phi_f06_guard import (
     _fold_diacritics_ascii as _canonical_fold_diacritics_ascii,
 )
 from ivn.report_guard import (
+    _DICOM_GEOM_ALLOWLIST_RE as _CANONICAL_DICOM_GEOM_ALLOWLIST_RE,
     _DICOM_TAG_HEX_RE as _CANONICAL_DICOM_TAG_HEX_RE,
     _NARRATIVE_PATH_RE as _CANONICAL_NARRATIVE_PATH_RE,
     _NARRATIVE_PHI_RAW_RE as _CANONICAL_NARRATIVE_PHI_RAW_RE,
@@ -771,9 +772,15 @@ def _looks_like_compact_timestamp(run: str) -> bool:
     return True
 
 
+_DICOM_HASH_MASK_RES = _PHI_MASK_RES[:3]
+
+
 def _has_dicom_identifier_tag(text: str) -> bool:
     cleaned = _normalize_for_phi(text)
-    folded = _canonical_fold_diacritics_ascii(text)
+    for hrx in _DICOM_HASH_MASK_RES:
+        cleaned = hrx.sub(" ", cleaned)
+    geom_safe = _CANONICAL_DICOM_GEOM_ALLOWLIST_RE.sub("dicom_geom_tag", cleaned)
+    folded = _canonical_fold_diacritics_ascii(geom_safe)
     camel_split = _CANONICAL_CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _CANONICAL_SEP_STRIP_RE.sub("", folded.lower())
     return bool(
@@ -790,14 +797,8 @@ def _has_dicom_identifier_tag(text: str) -> bool:
 
 def _phi_value_kind(text: str, *, check_dicom_tags: bool = False) -> str | None:
     """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
-    cleaned = _normalize_for_phi(text)
-    if check_dicom_tags:
-        if _has_dicom_identifier_tag(text):
-            return "thẻ định danh DICOM (PHI)"
-        if _CANONICAL_NARRATIVE_PATH_RE.search(cleaned) or _CANONICAL_NARRATIVE_PATH_RE.search(
-            _canonical_fold_diacritics_ascii(text)
-        ):
-            return "đường dẫn tệp hệ thống (PHI)"
+    raw_cleaned = _normalize_for_phi(text)
+    cleaned = raw_cleaned
     # Email trước khi mask (local-part có thể là chuỗi hex).
     for m in _PHI_EMAIL_RE.finditer(cleaned):
         dom = m.group("dom")
@@ -824,12 +825,23 @@ def _phi_value_kind(text: str, *, check_dicom_tags: bool = False) -> str | None:
     for m in _PHI_ID_RUN_RE.finditer(cleaned):
         if not _looks_like_compact_timestamp(m.group(0)):
             return "số định danh 9–12 chữ số (CCCD/CMND)"
+    if check_dicom_tags:
+        if _has_dicom_identifier_tag(raw_cleaned):
+            return "thẻ định danh DICOM (PHI)"
+        if _CANONICAL_NARRATIVE_PATH_RE.search(raw_cleaned) or _CANONICAL_NARRATIVE_PATH_RE.search(
+            _canonical_fold_diacritics_ascii(raw_cleaned)
+        ):
+            return "đường dẫn tệp hệ thống (PHI)"
     return None
 
 
 def _safe_phi_path_key(key: Any) -> str:
     """Khóa an toàn để đưa vào đường dẫn lỗi (khóa lạ/PHI -> ``?``)."""
-    if type(key) is str and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", key) and _phi_value_kind(key) is None:
+    if (
+        type(key) is str
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", key)
+        and _phi_value_kind(key, check_dicom_tags=True) is None
+    ):
         return key
     return "?"
 
@@ -948,26 +960,24 @@ def _extract_str_variants(value: str, *, path: str) -> tuple[str, tuple[str, ...
 
 
 def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = False) -> str:
-    """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` thuần an toàn trước khi vẽ PDF."""
+    """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` thuần an toàn (ép chuỗi 1 lần chống TOCTOU)."""
     if isinstance(value, str):
         rendered, variants = _extract_str_variants(value, path=path)
-        if type(value) is not str:
-            for candidate in variants:
-                kind = _phi_value_kind(candidate)
-                if kind is not None:
-                    raise ReportPDFError(
-                        f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
-                        "giá trị đã bị chặn và không được in ra PDF."
-                    )
-        if check_f06:
-            for candidate in variants:
+        for candidate in variants:
+            kind = _phi_value_kind(candidate, check_dicom_tags=True)
+            if kind is not None:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                    "giá trị đã bị chặn và không được in ra PDF."
+                )
+            if check_f06:
                 _assert_no_f06_text(candidate, path=path)
-        return rendered
+        return str.__str__(rendered)
     if isinstance(value, (bytes, bytearray, memoryview)):
         rendered = bytes(value).decode("utf-8", errors="replace")
-        kind = _phi_value_kind(rendered)
+        kind = _phi_value_kind(rendered, check_dicom_tags=True)
         if kind is None and "\x00" in rendered:
-            kind = _phi_value_kind(rendered.replace("\x00", ""))
+            kind = _phi_value_kind(rendered.replace("\x00", ""), check_dicom_tags=True)
         if kind is not None:
             raise ReportPDFError(
                 f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
@@ -979,6 +989,13 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = Fa
                 _assert_no_f06_text(rendered.replace("\x00", ""), path=path)
         return rendered
     if value is None or type(value) in (bool, int, float):
+        if type(value) is int:
+            int_kind = _non_str_section_leaf_phi_kind(value, path, check_dicom_tags=True)
+            if int_kind is not None:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({int_kind}); "
+                    "giá trị đã bị chặn và không được in ra PDF."
+                )
         return str(value)
     try:
         rendered_obj = str(value)
@@ -988,7 +1005,7 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = Fa
         ) from None
     rendered, variants = _extract_str_variants(rendered_obj, path=path)
     for candidate in variants:
-        kind = _phi_value_kind(candidate)
+        kind = _phi_value_kind(candidate, check_dicom_tags=True)
         if kind is not None:
             raise ReportPDFError(
                 f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
@@ -996,7 +1013,7 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = Fa
             )
         if check_f06:
             _assert_no_f06_text(candidate, path=path)
-    return rendered
+    return str.__str__(rendered)
 
 
 def _scan_phi_obj(
@@ -1071,13 +1088,13 @@ def _scan_phi_obj(
 
 
 def _reject_phi_values(case_data: Any) -> None:
-    """Fail closed nếu BẤT KỲ chuỗi nào trong ``case_data`` (lồng nhau) chứa email/SĐT/CCCD.
+    """Fail closed nếu BẤT KỲ chuỗi nào trong ``case_data`` (lồng nhau) chứa PHI/thẻ DICOM/đường dẫn hệ thống.
 
     Chạy TRƯỚC ``validate_case`` để thông báo lỗi schema không echo PHI. Thông báo lỗi chỉ nêu
     đường dẫn trường (khóa an toàn) + loại PHI, KHÔNG lặp lại giá trị bị chặn.
     """
     if case_data is not None and not isinstance(case_data, (int, float, bool)):
-        _scan_phi_obj(case_data, "$")
+        _scan_phi_obj(case_data, "$", check_dicom_tags=True)
 
 
 def _normalize_sections_input(sections: Any) -> tuple[Mapping[str, Any], ...]:
@@ -1168,7 +1185,7 @@ def _validate_chart_text_field(
     if isinstance(value, str):
         rendered, variants = _extract_str_variants(value, path=path)
         for candidate in variants:
-            kind = _phi_value_kind(candidate)
+            kind = _phi_value_kind(candidate, check_dicom_tags=True)
             if kind is not None:
                 raise ReportPDFError(
                     f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
@@ -1256,23 +1273,23 @@ def build_report_sections(
         _scan_phi_obj(narrative_text, "narrative_text")
         narrative_plain, narrative_variants = _extract_str_variants(narrative_text, path="narrative_text")
     if isinstance(drill_protocol_blocked_reason, str):
-        _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason")
+        _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason", check_dicom_tags=True)
         drill_protocol_blocked_reason = _coerce_pdf_text(
             drill_protocol_blocked_reason, path="drill_protocol_blocked_reason"
         )
     if isinstance(drill_protocol_status_code, str):
-        _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code")
+        _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code", check_dicom_tags=True)
         drill_protocol_status_code = _coerce_pdf_text(
             drill_protocol_status_code, path="drill_protocol_status_code"
         )
     if gray_profile is not None:
         if isinstance(gray_profile, Mapping):
-            _scan_phi_obj(gray_profile, "gray_profile", scan_non_str_leaves=True)
+            _scan_phi_obj(gray_profile, "gray_profile", scan_non_str_leaves=True, check_dicom_tags=True)
         else:
             for attr in ("depths_mm", "axis_gv", "ring_mean_gv"):
                 raw_attr = getattr(gray_profile, attr, None)
                 if raw_attr is not None:
-                    _scan_phi_obj(raw_attr, f"gray_profile.{attr}", scan_non_str_leaves=True)
+                    _scan_phi_obj(raw_attr, f"gray_profile.{attr}", scan_non_str_leaves=True, check_dicom_tags=True)
 
     try:
         validate_case(case_data)
