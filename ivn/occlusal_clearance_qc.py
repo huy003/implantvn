@@ -88,99 +88,222 @@ _REAL_SCALAR_TYPES = frozenset(
     }
 )
 
-_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+# Forbidden Unicode categories: control, format/bidi, line/para sep, surrogate, private, unassigned,
+# plus enclosing (Me) and spacing combining (Mc) marks (Vietnamese uses strictly Mn combining marks).
+_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
-
-# All non-patient DICOM PS3.15 Basic Profile forbidden identifier tags (ivn/case_store.py:66-112).
-# All patient-containing tags (PatientName, PatientID, PatientBirthDate, OtherPatientNames, etc.)
-# are unconditionally covered by the "patient" rule in _PHI_MARKER_RE.
-_DICOM_PS315_TOKENS = (
-    "accessionnumber",
-    "studyid",
-    "studydate",
-    "studytime",
-    "seriesdate",
-    "seriestime",
-    "acquisitiondate",
-    "acquisitiontime",
-    "contentdate",
-    "contenttime",
-    "institutionname",
-    "institutionaddress",
-    "institutionaldepartmentname",
-    "referringphysician",
-    "performingphysician",
-    "requestingphysician",
-    "physiciansofrecord",
-    "nameofphysiciansreadingstudy",
-    "operatorsname",
-    "reviewername",
-    "stationname",
-    "deviceserial",
-    "medicalrecord",
-    "ethnicgroup",
-    "occupation",
-    "militaryrank",
-    "branchofservice",
+# Cyrillic/Greek/IPA homoglyph map (never touches standard Latin / Vietnamese code points).
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        # Cyrillic uppercase
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+        "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+        "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+        "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0500": "D", "\u04c0": "I",
+        # Cyrillic lowercase
+        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+        "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        # Greek uppercase
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+        "\u03a5": "Y", "\u03a7": "X",
+        # Greek lowercase
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        # IPA / Latin-extended lookalikes
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    }
 )
 
-_PHI_MARKER_RE = re.compile(
+# Complete DICOM PS3.15 Basic Profile forbidden identifier tags (synced with ivn/case_store.py:63-112
+# plus RequestedProcedureID and AdmissionID).
+_DICOM_PS315_TAGS = (
+    "PatientName",
+    "PatientID",
+    "OtherPatientIDs",
+    "OtherPatientIDsSequence",
+    "OtherPatientNames",
+    "IssuerOfPatientID",
+    "PatientBirthDate",
+    "PatientBirthTime",
+    "PatientBirthName",
+    "PatientMotherBirthName",
+    "PatientSex",
+    "PatientAge",
+    "PatientAddress",
+    "PatientTelephoneNumbers",
+    "PatientComments",
+    "EthnicGroup",
+    "Occupation",
+    "PatientReligiousPreference",
+    "MilitaryRank",
+    "BranchOfService",
+    "MedicalRecordLocator",
+    "CurrentPatientLocation",
+    "PatientInstitutionResidence",
+    "InstitutionName",
+    "InstitutionAddress",
+    "InstitutionalDepartmentName",
+    "ReferringPhysicianName",
+    "ReferringPhysicianAddress",
+    "ReferringPhysicianTelephoneNumbers",
+    "PhysiciansOfRecord",
+    "PerformingPhysicianName",
+    "NameOfPhysiciansReadingStudy",
+    "OperatorsName",
+    "RequestingPhysician",
+    "ReviewerName",
+    "StationName",
+    "DeviceSerialNumber",
+    "AccessionNumber",
+    "RequestedProcedureID",
+    "AdmissionID",
+    "StudyID",
+    "StudyDate",
+    "SeriesDate",
+    "AcquisitionDate",
+    "ContentDate",
+    "StudyTime",
+    "SeriesTime",
+    "AcquisitionTime",
+    "ContentTime",
+)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
+
+_DICOM_TAG_RAW_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
+        for tag in _DICOM_PS315_TAGS
+    )
+    + r")",
+    re.IGNORECASE,
+)
+_DICOM_TAG_STRIPPED_RE = re.compile(
+    r"(?:" + "|".join(re.escape(tag.lower()) for tag in _DICOM_PS315_TAGS) + r")"
+)
+
+_PHI_RAW_MARKER_RE = re.compile(
     r"(?:"
     r"patient"
-    r"|b[eệ]nh[\s_.-]*nh[aâ]n"
-    r"|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n"
-    r"|ng[aà]y[\s_.-]*sinh"
-    r"|birth[\s_.-]*date"
-    r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])bn(?![^\W\d_])"
+    r"|birth[\s_.-]*date|birth[\s_.-]*time|date[\s_.-]*of[\s_.-]*birth"
+    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name|my[\s_.-]*name"
+    r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|requested[\s_.-]*procedure[\s_.-]*id|admission[\s_.-]*id"
+    r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
+    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
+    r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
+    r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
+    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
 )
+_PHI_STRIPPED_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birthdate|birthtime|dateofbirth"
+    r"|fullname|firstname|lastname|givenname|familyname|surname|myname"
+    r"|medicalrecord|nationalid|accessionnumber|accessionnum|requestedprocedureid|admissionid"
+    r"|studyinstanceuid|seriesinstanceuid|studyid"
+    r"|passport|bhyt"
+    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|email|phone|address"
+    r")"
+)
 # Character-class regexes keep portability scanners at zero findings.
-_PHI_PATH_RE = re.compile(
+_PHI_EXPLICIT_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|root)[/][^\s\"']+"
+    r"|(?<!\w)[~][/\\][^\s\"']*"
     r"|(?<!\w)[A-Za-z]:"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
-    r"|[~][/\\]"
-    r"|\\"
     r")",
     re.IGNORECASE,
 )
+_PHI_SLASH_PATH_RE = re.compile(r"[/\\]")
 _PHI_EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{1,})(?![A-Za-z0-9._%+-])"
 )
 _PHI_PHONE_RE = re.compile(
     r"(?<![\d.])(?:"
     r"\+[1-9]\d{7,14}"
+    r"|(?:\+?1[\s./-]?)?\(\d{3}\)[\s./-]*\d{3}[\s./-]*\d{4}"
     r"|\(\d{2,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
-    r"|\d{3}[\s./-]\d{3}[\s./-]\d{4}"
+    r"|(?:\+?1[\s/-])?\d{3}[\s./-]\d{3}[\s./-]\d{4}"
+    r"|(?:84|0)[1-9]\d{8,9}"
     r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
     r")(?!\d)(?!\.\d)"
 )
-_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
-_F06_RE = re.compile(
+_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s./-]\d{2}[\s./-]\d{4}(?!\d)(?!\.\d)")
+# F06 quantitative bone density / uncalibrated CBCT HU claims.
+# Preserves clean technical/Vietnamese IDs (QUAD1, QUAD_1, CAD2, MOD1, END4, ID_1, IMP-46,
+# huấn_luyện_mô_hình, thu_nghiem_1, chu_vi_1, adobe).
+_F06_RAW_RE = re.compile(
     r"(?:"
     r"hounsfield"
-    r"|density"
-    r"|mat[\s_./-]*do[\s_./-]*xuong"
-    r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
-    r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
-    r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|g[\s_.-]*v[\s_.-]*\d+"
-    r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
-    r"|gr[ae]y[\s_.-]*values?"
+    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|density"
+    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r"|(?<![^\W\d_])h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|h[._]u\.?(?![^\W_])"
+    r"|hu[\s_.-]*(?:value|val|unit|mean|min|max|avg|std|med|median|cal|calibrated|score|density|bone|scale|map|\d+)"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.-]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.-]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|g[._]v(?![^\W_])"
+    r"|gv[\s_.-]*(?:\d+|mean|min|max|avg|std|med|val(?:ue)?)"
+    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-5](?![^\W_])"
+    r"|(?:site|bone|type|class|qual(?:ity)?|misch|cort(?:ical)?|trabec(?:ular)?|dens(?:ity)?|implant|tooth|jaw|arch|case|grade|score|level|zone|region)[\s_./-]*d[\s_./-]{0,4}[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
+)
+_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|grayvalue|greyvalue"
+    r"|density"
+    r"|matdoxuong|matdodinhluong"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r"|huvalue"
+    r")"
 )
 _FORBIDDEN_LIT_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
@@ -188,63 +311,85 @@ _FORBIDDEN_LIT_RE = re.compile(
 )
 
 
-def _camel_split(text: str) -> str:
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+def _has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
 
 
-def _fold_diacritics(text: str) -> str:
-    nfd = unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+def _has_non_latin_script_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
+def _fold_diacritics_ascii(text: str) -> str:
+    mapped = text.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
+    return no_marks.translate(_DASH_MAP)
 
 
 def _check_clean_id_str(value: Any, field_name: str, *, max_len: int = _MAX_SITE_ID_LEN) -> str:
-    """Zero-echo validation for technical/Vietnamese IDs (blocks PHI, DICOM PS3.15, paths, F06)."""
+    """Zero-echo validation for technical/Vietnamese IDs (blocks PHI, DICOM PS3.15, homoglyphs, paths, F06)."""
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 
     if type(value) is not str:
         raise OcclusalClearanceError(f"{field_name}: must be exact plain str (subclasses forbidden)")
     if not value or not value.strip() or value != value.strip() or len(value) > max_len:
         raise OcclusalClearanceError(f"{field_name}: empty, untrimmed, or exceeds max length")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+    if _has_forbidden_unicode(value):
+        raise OcclusalClearanceError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
+    nfkc = unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(nfkc):
         raise OcclusalClearanceError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
 
-    norm = unicodedata.normalize("NFKC", value).translate(_DASH_MAP)
-    split_norm = _camel_split(norm)
-    folded = _fold_diacritics(norm)
-    split_folded = _camel_split(folded)
-    alnum_folded = re.sub(r"[\s_./-]+", "", folded).lower()
+    nfkc_dash = nfkc.translate(_DASH_MAP)
+    folded = _fold_diacritics_ascii(value)
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _SEP_STRIP_RE.sub("", folded.lower())
 
-    if any(tok in alnum_folded for tok in _DICOM_PS315_TOKENS):
+    if (
+        _DICOM_TAG_RAW_RE.search(folded)
+        or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _DICOM_TAG_STRIPPED_RE.search(stripped)
+    ):
         raise OcclusalClearanceError(f"{field_name}: suspected DICOM PS3.15 identifier detected (0 echo)")
 
-    for cand in (norm, split_norm, folded, split_folded):
-        if _PHI_MARKER_RE.search(cand):
-            raise OcclusalClearanceError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
-        if _F06_RE.search(cand):
-            raise OcclusalClearanceError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
+    if (
+        _PHI_RAW_MARKER_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(camel_split)
+        or _PHI_STRIPPED_MARKER_RE.search(stripped)
+    ):
+        raise OcclusalClearanceError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
 
-    for cand in (norm, split_norm):
-        if _PHI_PATH_RE.search(cand):
-            raise OcclusalClearanceError(f"{field_name}: suspected file path or URI detected (0 echo)")
-        for m in _PHI_EMAIL_RE.finditer(cand):
-            dom = m.group("dom")
-            if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
-                raise OcclusalClearanceError(f"{field_name}: suspected email address detected (0 echo)")
+    for cand in (nfkc_dash, folded):
+        if _PHI_EMAIL_RE.search(cand):
+            raise OcclusalClearanceError(f"{field_name}: suspected email address detected (0 echo)")
+        if _PHI_SSN_RE.search(cand):
+            raise OcclusalClearanceError(f"{field_name}: suspected SSN identifier detected (0 echo)")
         for m in _PHI_PHONE_RE.finditer(cand):
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 8 <= digits <= 15:
                 raise OcclusalClearanceError(f"{field_name}: suspected phone number detected (0 echo)")
-        if _PHI_SSN_RE.search(cand):
-            raise OcclusalClearanceError(f"{field_name}: suspected SSN identifier detected (0 echo)")
-        compact = re.sub(r"[_\-./():;| ]+", "", cand)
-        if re.search(r"\d{9,}", compact):
+        if _PHI_EXPLICIT_PATH_RE.search(cand):
+            raise OcclusalClearanceError(f"{field_name}: suspected file path or URI detected (0 echo)")
+        if _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", cand)):
             raise OcclusalClearanceError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _FORBIDDEN_LIT_RE.search(cand):
             raise OcclusalClearanceError(f"{field_name}: forbidden boolean/NaN/Inf literal detected (0 echo)")
+
+    if (
+        _F06_RAW_RE.search(nfkc_dash)
+        or _F06_RAW_RE.search(folded)
+        or _F06_RAW_RE.search(camel_split)
+        or _F06_STRIPPED_RE.search(stripped)
+    ):
+        raise OcclusalClearanceError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
 
     try:
         reject_quantitative_density(value, _path=field_name)
@@ -253,6 +398,13 @@ def _check_clean_id_str(value: Any, field_name: str, *, max_len: int = _MAX_SITE
         raise OcclusalClearanceError(
             f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)"
         ) from None
+
+    if _PHI_SLASH_PATH_RE.search(nfkc_dash) or _PHI_SLASH_PATH_RE.search(folded):
+        raise OcclusalClearanceError(f"{field_name}: suspected file path or URI detected (0 echo)")
+
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise OcclusalClearanceError(f"{field_name}: forbidden non-Latin script character (0 echo)")
+
     return value
 
 
@@ -673,12 +825,16 @@ class InterArchRestorativeSpaceQC:
                 allow_zero=True,
                 max_abs=90.0,
             )
-            if min_v > mean_v + 1e-12 or mean_v > max_v + 1e-12:
-                raise OcclusalClearanceError("vertical space metrics violate min <= mean <= max")
+            if min_v > mean_v or mean_v > max_v:
+                raise OcclusalClearanceError("vertical space metrics violate strict min <= mean <= max")
             if min_v > probe_h + 1e-9:
                 raise OcclusalClearanceError("min_vertical_space_mm exceeds probe_max_height_mm")
             if tilt_v > 90.0:
                 raise OcclusalClearanceError("opposing_plane_tilt_deg must be <= 90")
+            if fp_area == 0.0 and tilt_v != 90.0:
+                raise OcclusalClearanceError(
+                    "opposing_plane_tilt_deg must be 90.0 when footprint_area_mm2 == 0.0 with triangles in cylinder"
+                )
 
             exp_reasons: List[str] = []
             if min_v < 0.0:
@@ -753,6 +909,8 @@ def _validate_mesh_inputs(
     if not np.all(np.isfinite(V)) or float(np.max(np.abs(V))) > _MAX_COORD_MM:
         raise OcclusalClearanceError("opposing_vertices_lps contains non-finite or extreme coordinates")
 
+    n_v = int(V.shape[0])
+
     if isinstance(faces, np.ndarray):
         raw_f = faces
         if raw_f.ndim != 2 or raw_f.shape[1] != 3 or raw_f.shape[0] < 1:
@@ -764,10 +922,21 @@ def _validate_mesh_inputs(
             for x in raw_f.ravel():
                 if isinstance(x, (bool, np.bool_)) or type(x) not in _INT_SCALAR_TYPES:
                     raise OcclusalClearanceError("opposing_faces must contain exact integer indices")
-                flat_f.append(int(x))
-            F = np.asarray(flat_f, dtype=np.int64).reshape(raw_f.shape)
+                iv = int(x)
+                if iv < 0 or iv >= n_v:
+                    raise OcclusalClearanceError("opposing_faces contains out-of-range vertex index")
+                flat_f.append(iv)
+            try:
+                F = np.asarray(flat_f, dtype=np.int64).reshape(raw_f.shape)
+            except (OverflowError, TypeError, ValueError):
+                raise OcclusalClearanceError("opposing_faces contains invalid integer index") from None
         elif raw_f.dtype.kind in "iu":
-            F = np.asarray(raw_f, dtype=np.int64)
+            if int(np.min(raw_f)) < 0 or int(np.max(raw_f)) >= n_v:
+                raise OcclusalClearanceError("opposing_faces contains out-of-range vertex index")
+            try:
+                F = np.asarray(raw_f, dtype=np.int64)
+            except (OverflowError, TypeError, ValueError):
+                raise OcclusalClearanceError("opposing_faces contains invalid integer index") from None
         else:
             raise OcclusalClearanceError("opposing_faces must have integer dtype")
     else:
@@ -785,13 +954,18 @@ def _validate_mesh_inputs(
                     raise OcclusalClearanceError(f"opposing_faces[{fi}]: expected exactly 3 integer indices")
                 if isinstance(item, (bool, np.bool_)) or type(item) not in _INT_SCALAR_TYPES:
                     raise OcclusalClearanceError(f"opposing_faces[{fi}]: expected exact integer index")
-                idxs.append(int(item))
+                iv = int(item)
+                if iv < 0 or iv >= n_v:
+                    raise OcclusalClearanceError(f"opposing_faces[{fi}]: out-of-range vertex index")
+                idxs.append(iv)
             if len(idxs) != 3:
                 raise OcclusalClearanceError(f"opposing_faces[{fi}]: expected exactly 3 integer indices")
             f_rows.append((idxs[0], idxs[1], idxs[2]))
-        F = np.asarray(f_rows, dtype=np.int64)
+        try:
+            F = np.asarray(f_rows, dtype=np.int64)
+        except (OverflowError, TypeError, ValueError):
+            raise OcclusalClearanceError("opposing_faces contains invalid integer index") from None
 
-    n_v = int(V.shape[0])
     n_f = int(F.shape[0])
     if int(np.min(F)) < 0 or int(np.max(F)) >= n_v:
         raise OcclusalClearanceError("opposing_faces contains out-of-range vertex index")
@@ -889,6 +1063,22 @@ def _validate_mesh_inputs(
                 )
             is_closed_face[c_mask] = True
 
+        # Reject self-intersecting closed opposing meshes (intra- and inter-component) while
+        # keeping valid open IOS opposing shells at zero overhead.
+        if np.any(is_closed_face):
+            from ivn.mesh_selfint import self_intersections
+
+            f_cl = F[is_closed_face]
+            v_cl_idx = np.unique(f_cl)
+            v_cl_origin = _two_pass_mean(Vc[v_cl_idx])
+            v_cl_local = Vc[v_cl_idx] - v_cl_origin
+            f_cl_local = np.searchsorted(v_cl_idx, f_cl)
+            n_hits, _ = self_intersections(v_cl_local, f_cl_local, backend="numpy", check_patch=True)
+            if int(n_hits) > 0:
+                raise OcclusalClearanceError(
+                    "opposing mesh closed component is self-intersecting (invalid opposing crown topology)"
+                )
+
     return V, F, is_closed_face
 
 
@@ -921,65 +1111,125 @@ def _segment_circle_roots(px: float, py: float, qx: float, qy: float, radius: fl
     return roots
 
 
-def _signed_origin_tri_disk_moments(
+def _clip_segment_to_disk(
     px: float,
     py: float,
     qx: float,
     qy: float,
     radius: float,
-) -> Tuple[float, float, float]:
-    """Exact signed ``(area, M_u, M_v)`` of triangle ``(O, P, Q)`` intersected with disk ``D_radius``."""
-    cross_pq = px * qy - py * qx
-    if abs(cross_pq) <= 1e-24:
-        return 0.0, 0.0, 0.0
+) -> Optional[Tuple[float, float, float, float, float, float]]:
+    """Clip directed 2D segment ``P -> Q`` against closed disk ``r <= radius``.
 
-    roots = _segment_circle_roots(px, py, qx, qy, radius)
-    params = [0.0]
-    for r in roots:
-        if 1e-12 < r < 1.0 - 1e-12:
-            params.append(r)
-    params.append(1.0)
-
+    Returns ``(t0, t1, ax, ay, bx, by)`` with ``0 <= t0 < t1 <= 1`` when the segment has strictly
+    positive intersection length inside the closed disk, else ``None``.
+    """
     r2 = radius * radius
-    r3_over_3 = (radius * r2) / 3.0
+    tol_r2 = r2 + 1e-12 * max(1.0, r2)
     dx = qx - px
     dy = qy - py
+    a = dx * dx + dy * dy
+    if a <= 1e-24:
+        return None
+    b = 2.0 * (px * dx + py * dy)
+    c = px * px + py * py - r2
+    disc = b * b - 4.0 * a * c
+    if disc <= 0.0:
+        return None
+    sd = math.sqrt(disc)
+    inv2a = 0.5 / a
+    t_enter = (-b - sd) * inv2a
+    t_exit = (-b + sd) * inv2a
+    t0 = 0.0 if t_enter < 0.0 else t_enter
+    t1 = 1.0 if t_exit > 1.0 else t_exit
+    if t1 - t0 <= 1e-14:
+        return None
+    ax = px if t0 == 0.0 else px + t0 * dx
+    ay = py if t0 == 0.0 else py + t0 * dy
+    bx = qx if t1 == 1.0 else px + t1 * dx
+    by = qy if t1 == 1.0 else py + t1 * dy
+    xm = 0.5 * (ax + bx)
+    ym = 0.5 * (ay + by)
+    if xm * xm + ym * ym > tol_r2:
+        return None
+    return t0, t1, ax, ay, bx, by
 
-    area_acc = 0.0
-    mu_acc = 0.0
-    mv_acc = 0.0
 
-    for i in range(len(params) - 1):
-        t0 = params[i]
-        t1 = params[i + 1]
-        if t1 - t0 <= 1e-15:
-            continue
-        x0 = px + t0 * dx
-        y0 = py + t0 * dy
-        x1 = px + t1 * dx
-        y1 = py + t1 * dy
-        xm = 0.5 * (x0 + x1)
-        ym = 0.5 * (y0 + y1)
-        if xm * xm + ym * ym <= r2 + 1e-12 * max(1.0, r2):
-            # Sub-segment lies inside disk: exact triangle (O, X0, X1).
-            a_sub = 0.5 * (x0 * y1 - y0 * x1)
-            area_acc += a_sub
-            mu_acc += a_sub * (x0 + x1) / 3.0
-            mv_acc += a_sub * (y0 + y1) / 3.0
-        else:
-            # Sub-segment lies outside disk: exact circular sector of radius R from ray X0 to ray X1.
-            n0 = math.hypot(x0, y0)
-            n1 = math.hypot(x1, y1)
-            if n0 <= 1e-15 or n1 <= 1e-15:
-                continue
-            ux0, uy0 = x0 / n0, y0 / n0
-            ux1, uy1 = x1 / n1, y1 / n1
-            dtheta = math.atan2(ux0 * uy1 - uy0 * ux1, ux0 * ux1 + uy0 * uy1)
-            area_acc += 0.5 * r2 * dtheta
-            mu_acc += r3_over_3 * (uy1 - uy0)
-            mv_acc += r3_over_3 * (ux0 - ux1)
+def _cap_area_and_centroid(
+    bx: float,
+    by: float,
+    ax: float,
+    ay: float,
+    radius: float,
+) -> Tuple[float, float, float]:
+    """Return ``(area_cap, cx_cap, cy_cap)`` for CCW circular cap from ``B`` to ``A`` on circle ``r == radius``."""
+    t0 = math.atan2(by, bx)
+    t1 = math.atan2(ay, ax)
+    dt = (t1 - t0) % (2.0 * math.pi)
+    if dt <= 1e-15:
+        return 0.0, 0.5 * (bx + ax), 0.5 * (by + ay)
+    r2 = radius * radius
+    if dt < 1e-3:
+        dt2 = dt * dt
+        dt3 = dt2 * dt
+        area = 0.5 * r2 * dt3 * (1.0 / 6.0 - dt2 * (1.0 / 120.0 - dt2 / 5040.0))
+        r_cap = radius * (1.0 - 0.075 * dt2 + (41.0 / 22400.0) * dt2 * dt2)
+    else:
+        area = 0.5 * r2 * (dt - math.sin(dt))
+        if area <= 1e-30:
+            return 0.0, 0.5 * (bx + ax), 0.5 * (by + ay)
+        s = math.sin(0.5 * dt)
+        m_rad = (2.0 / 3.0) * (r2 * radius) * (s * s * s)
+        r_cap = m_rad / area
+    t_mid = t0 + 0.5 * dt
+    return area, r_cap * math.cos(t_mid), r_cap * math.sin(t_mid)
 
-    return area_acc, mu_acc, mv_acc
+
+def _vertical_chord_fallback(
+    verts: Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]],
+    cand_h: List[float],
+    radius: float,
+    tol_r2: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Return ``(h_min, h_max, 0.0, 0.0)`` iff triangle has a genuine strictly interior 2D chord in ``D_radius``."""
+    if not cand_h:
+        return None
+    chord_pts: List[Tuple[float, float]] = []
+    for ux, vx, _hx in verts:
+        if ux * ux + vx * vx <= tol_r2:
+            chord_pts.append((ux, vx))
+    for (ax, ay, _ah), (bx, by, _bh) in (
+        (verts[0], verts[1]),
+        (verts[1], verts[2]),
+        (verts[2], verts[0]),
+    ):
+        for t in _segment_circle_roots(ax, ay, bx, by, radius):
+            chord_pts.append((ax + t * (bx - ax), ay + t * (by - ay)))
+    if len(chord_pts) < 2:
+        return None
+    max_chord = 0.0
+    best_i = 0
+    best_j = 1
+    for p_i in range(len(chord_pts)):
+        xi, yi = chord_pts[p_i]
+        for p_j in range(p_i + 1, len(chord_pts)):
+            d_ij = math.hypot(chord_pts[p_j][0] - xi, chord_pts[p_j][1] - yi)
+            if d_ij > max_chord:
+                max_chord = d_ij
+                best_i = p_i
+                best_j = p_j
+    if max_chord <= 1e-9:
+        return None
+    # Distinguish genuine interior wall chords from single-point exterior grazing blurred by ~1e-15 SE(3) noise.
+    inner_r = max(0.0, radius - 1e-9)
+    inner_r2 = inner_r * inner_r
+    mx = 0.5 * (chord_pts[best_i][0] + chord_pts[best_j][0])
+    my = 0.5 * (chord_pts[best_i][1] + chord_pts[best_j][1])
+    has_strict_interior = (mx * mx + my * my < inner_r2) or any(
+        px * px + py * py < inner_r2 for px, py in chord_pts
+    )
+    if not has_strict_interior:
+        return None
+    return min(cand_h), max(cand_h), 0.0, 0.0
 
 
 def _point_in_tri_2d(
@@ -1014,8 +1264,8 @@ def _clip_triangle_to_cylinder_exact(
 ) -> Optional[Tuple[float, float, float, float]]:
     """Exact continuous intersection of 3D triangle with vertical cylinder ``u^2 + v^2 <= radius^2``.
 
-    Returns ``(h_min, h_max, area_uv, integral_h_uv)`` when the closed triangle intersects the closed
-    cylinder, or ``None`` if strictly disjoint.
+    Returns ``(h_min, h_max, area_uv, integral_h_uv)`` when the closed triangle intersects the interior
+    of the cylinder, or ``None`` if disjoint or externally tangent.
     """
     r2 = radius * radius
     tol_r2 = r2 + 1e-12 * max(1.0, r2)
@@ -1041,38 +1291,21 @@ def _clip_triangle_to_cylinder_exact(
         for t in _segment_circle_roots(ax, ay, bx, by, radius):
             cand_h.append(ah + t * (bh - ah))
 
-    if abs(det2) <= 1e-14:
-        # Purely vertical triangle: require strictly positive interior chord inside D_R (not single-point grazing).
-        if not cand_h:
-            return None
-        chord_pts: List[Tuple[float, float]] = []
-        for ux, vx, _hx in verts:
-            if ux * ux + vx * vx <= tol_r2:
-                chord_pts.append((ux, vx))
-        for (ax, ay, _ah), (bx, by, _bh) in (
-            (verts[0], verts[1]),
-            (verts[1], verts[2]),
-            (verts[2], verts[0]),
-        ):
-            for t in _segment_circle_roots(ax, ay, bx, by, radius):
-                chord_pts.append((ax + t * (bx - ax), ay + t * (by - ay)))
-        max_chord = 0.0
-        for p_i in range(len(chord_pts)):
-            for p_j in range(p_i + 1, len(chord_pts)):
-                d_ij = math.hypot(
-                    chord_pts[p_j][0] - chord_pts[p_i][0],
-                    chord_pts[p_j][1] - chord_pts[p_i][1],
-                )
-                if d_ij > max_chord:
-                    max_chord = d_ij
-        if max_chord <= 1e-9:
-            return None
-        return min(cand_h), max(cand_h), 0.0, 0.0
+    if abs(det2) <= 1e-10:
+        # Pure or near-vertical triangle (closes SE(3) 1000mm float64 det2 noise dead zone).
+        return _vertical_chord_fallback(verts, cand_h, radius, tol_r2)
+
+    inv_det2 = 1.0 / det2
+
+    def _h_bary(px: float, py: float) -> float:
+        w1 = ((px - u0) * dv2 - (py - v0) * du2) * inv_det2
+        w2 = (du1 * (py - v0) - dv1 * (px - u0)) * inv_det2
+        w0 = 1.0 - w1 - w2
+        return w0 * h0 + w1 * h1 + w2 * h2
 
     # Non-vertical triangle: h(u, v) = g_u * u + g_v * v + h_const is exact affine.
-    g_u = (dh1 * dv2 - dh2 * dv1) / det2
-    g_v = (du1 * dh2 - du2 * dh1) / det2
-    h_const = h0 - g_u * u0 - g_v * v0
+    g_u = (dh1 * dv2 - dh2 * dv1) * inv_det2
+    g_v = (du1 * dh2 - du2 * dh1) * inv_det2
     g_norm = math.hypot(g_u, g_v)
 
     # (c) Exact circle-boundary extrema ±R * g / ||g|| if inside 2D triangle T.
@@ -1082,42 +1315,104 @@ def _clip_triangle_to_cylinder_exact(
             ex = sgn * g_u * inv_g
             ey = sgn * g_v * inv_g
             if _point_in_tri_2d(ex, ey, u0, v0, u1, v1, u2, v2, det2):
-                cand_h.append(g_u * ex + g_v * ey + h_const)
+                cand_h.append(_h_bary(ex, ey))
     else:
-        # Constant-height horizontal triangle: check if origin (0, 0) lies inside T (disk completely inside T).
         if _point_in_tri_2d(0.0, 0.0, u0, v0, u1, v1, u2, v2, det2):
-            cand_h.append(h_const)
+            cand_h.append(_h_bary(0.0, 0.0))
 
-    # If no boundary candidates yet, check if disk lies strictly inside T (already covered above, guard anyway).
     if not cand_h:
         if _point_in_tri_2d(0.0, 0.0, u0, v0, u1, v1, u2, v2, det2):
-            cand_h.append(h_const - radius * g_norm)
-            cand_h.append(h_const + radius * g_norm)
+            h_ctr = _h_bary(0.0, 0.0)
+            cand_h.append(h_ctr - radius * g_norm)
+            cand_h.append(h_ctr + radius * g_norm)
         else:
             return None
 
     h_min = min(cand_h)
     h_max = max(cand_h)
 
-    # Exact analytical Green's-theorem area & first moments on CCW-oriented triangle.
+    # Exact cancellation-free clipped-polygon + circular-cap integration on CCW-oriented triangle.
     if det2 > 0.0:
-        edges_ccw = ((u0, v0, u1, v1), (u1, v1, u2, v2), (u2, v2, u0, v0))
+        edges_ccw = (
+            (0, u0, v0, h0, u1, v1, h1),
+            (1, u1, v1, h1, u2, v2, h2),
+            (2, u2, v2, h2, u0, v0, h0),
+        )
     else:
-        edges_ccw = ((u0, v0, u2, v2), (u2, v2, u1, v1), (u1, v1, u0, v0))
+        edges_ccw = (
+            (0, u0, v0, h0, u2, v2, h2),
+            (1, u2, v2, h2, u1, v1, h1),
+            (2, u1, v1, h1, u0, v0, h0),
+        )
+
+    chords: List[Tuple[int, float, float, float, float, float, float, float, float]] = []
+    for ek, px, py, ph, qx, qy, qh in edges_ccw:
+        seg = _clip_segment_to_disk(px, py, qx, qy, radius)
+        if seg is None:
+            continue
+        t0, t1, ax, ay, bx, by = seg
+        ha = ph if t0 == 0.0 else ph + t0 * (qh - ph)
+        hb = qh if t1 == 1.0 else ph + t1 * (qh - ph)
+        chords.append((ek, t0, t1, ax, ay, ha, bx, by, hb))
 
     area_uv = 0.0
-    mu_uv = 0.0
-    mv_uv = 0.0
-    for px, py, qx, qy in edges_ccw:
-        a_s, mu_s, mv_s = _signed_origin_tri_disk_moments(px, py, qx, qy, radius)
-        area_uv += a_s
-        mu_uv += mu_s
-        mv_uv += mv_s
+    integral_h = 0.0
+
+    if not chords:
+        if _point_in_tri_2d(0.0, 0.0, u0, v0, u1, v1, u2, v2, det2):
+            area_uv = math.pi * r2
+            integral_h = area_uv * _h_bary(0.0, 0.0)
+    else:
+        dup_tol = 1e-13 * max(1.0, radius)
+        poly_pts: List[Tuple[float, float, float]] = []
+        for _ek, _t0, _t1, ax, ay, ha, bx, by, hb in chords:
+            if not poly_pts or math.hypot(ax - poly_pts[-1][0], ay - poly_pts[-1][1]) > dup_tol:
+                poly_pts.append((ax, ay, ha))
+            if not poly_pts or math.hypot(bx - poly_pts[-1][0], by - poly_pts[-1][1]) > dup_tol:
+                poly_pts.append((bx, by, hb))
+        if len(poly_pts) >= 2 and math.hypot(poly_pts[-1][0] - poly_pts[0][0], poly_pts[-1][1] - poly_pts[0][1]) <= dup_tol:
+            poly_pts.pop()
+
+        n_poly = len(poly_pts)
+        if n_poly >= 3:
+            inv_n = 1.0 / float(n_poly)
+            cu = sum(p[0] for p in poly_pts) * inv_n
+            cv = sum(p[1] for p in poly_pts) * inv_n
+            ch = sum(p[2] for p in poly_pts) * inv_n
+            for idx_p in range(n_poly):
+                p_cur = poly_pts[idx_p]
+                p_nxt = poly_pts[(idx_p + 1) % n_poly]
+                a_tri = 0.5 * (
+                    (p_cur[0] - cu) * (p_nxt[1] - cv) - (p_cur[1] - cv) * (p_nxt[0] - cu)
+                )
+                if a_tri > 0.0:
+                    area_uv += a_tri
+                    integral_h += a_tri * ((ch + p_cur[2] + p_nxt[2]) / 3.0)
+
+        m_ch = len(chords)
+        cap_dup_tol = 1e-12 * max(1.0, radius)
+        for k_ch in range(m_ch):
+            ek, _t0_k, t1_k, _ax_k, _ay_k, _ha_k, bx_k, by_k, _hb_k = chords[k_ch]
+            ekn, t0_kn, _t1_kn, ax_kn, ay_kn, _ha_kn, _bx_kn, _by_kn, _hb_kn = chords[(k_ch + 1) % m_ch]
+            if t1_k == 1.0 and t0_kn == 0.0 and (ek + 1) % 3 == ekn:
+                continue
+            if m_ch >= 2 and math.hypot(ax_kn - bx_k, ay_kn - by_k) <= cap_dup_tol:
+                continue
+            a_cap, cap_u, cap_v = _cap_area_and_centroid(bx_k, by_k, ax_kn, ay_kn, radius)
+            if a_cap > 0.0:
+                h_cap = _h_bary(cap_u, cap_v)
+                if h_cap < h_min:
+                    h_cap = h_min
+                elif h_cap > h_max:
+                    h_cap = h_max
+                area_uv += a_cap
+                integral_h += a_cap * h_cap
 
     if area_uv <= 1e-12:
-        # Pure exterior tangency/vertex touch on circle boundary r == R with zero interior overlap.
-        return None
-    integral_h = g_u * mu_uv + g_v * mv_uv + h_const * area_uv
+        # Near-vertical / sliver triangles with genuine interior chord still report exact h_min..h_max;
+        # true exterior tangency has no strictly interior chord and returns None.
+        return _vertical_chord_fallback(verts, cand_h, radius, tol_r2)
+
     # Clamp tiny float64 drift so mean strictly stays within [h_min, h_max].
     lo_int = h_min * area_uv
     hi_int = h_max * area_uv
@@ -1182,6 +1477,7 @@ def evaluate_inter_arch_restorative_space_qc(
     n_in_cyl = 0
     global_h_min = float("inf")
     global_h_max = float("-inf")
+    min_culled_closed_h = float("inf")
     total_fp_area = 0.0
     total_h_integral = 0.0
     normal_acc = np.zeros(3, dtype=np.float64)
@@ -1211,9 +1507,12 @@ def evaluate_inter_arch_restorative_space_qc(
         n_unit = n_vec / n_len
         nz = float(n_unit[2])
 
-        # On closed opposing meshes, ignore root-side back faces (pointing away from platform, nz >= 0).
+        # On closed opposing meshes, ignore root-side back faces (pointing away from platform, nz >= 0),
+        # while tracking strictly upward back-faces as a topological belt-and-suspenders invariant check.
         is_closed = bool(is_closed_face[fi])
         if is_closed and nz >= -1e-12:
+            if nz > 1e-12 and tri_h_min < min_culled_closed_h:
+                min_culled_closed_h = tri_h_min
             continue
 
         n_in_cyl += 1
@@ -1230,6 +1529,12 @@ def evaluate_inter_arch_restorative_space_qc(
             normal_acc += tri_area_uv * n_oriented
         else:
             fallback_h_vals.append(0.5 * (tri_h_min + tri_h_max))
+
+    if math.isfinite(min_culled_closed_h):
+        if n_in_cyl == 0 or min_culled_closed_h < global_h_min - 1e-6:
+            raise OcclusalClearanceError(
+                "opposing mesh closed back-face penetrates below opposing occlusal envelope"
+            )
 
     occ_tuple = (float(w_hat[0]), float(w_hat[1]), float(w_hat[2]))
 

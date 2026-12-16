@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -927,3 +928,368 @@ def test_17_partial_disk_overlap_exact_circle_arc_extremum_and_area() -> None:
     assert qc.mean_vertical_space_mm == pytest.approx(exp_mean, abs=1e-12)
     assert qc.max_vertical_space_mm == pytest.approx(exp_max, abs=1e-12)
     assert qc.opposing_plane_tilt_deg == pytest.approx(tilt, abs=1e-11)
+
+
+# ---------------------------------------------------------------------------
+# Section I: AUDIT-V2109 R2 Closure Regression Tests (P1-1..P3-1)
+# ---------------------------------------------------------------------------
+
+def _make_wall_quad(u_half: float, v0: float, dv: float, h_lo: float, h_hi: float) -> Tuple[np.ndarray, np.ndarray]:
+    verts = np.array(
+        [
+            [-u_half, v0, h_lo],
+            [u_half, v0, h_lo],
+            [u_half, v0 + dv, h_hi],
+            [-u_half, v0 + dv, h_hi],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    return verts, faces
+
+
+def test_18_r2_p1_1_vertical_and_near_vertical_walls_se3_1000mm() -> None:
+    # 1. Pure vertical wall (h=2..10 mm): MUST FAIL across 20/20 SE(3) 1000 mm poses (never UNKNOWN).
+    v_wall, f_wall = _make_wall_quad(10.0, 0.0, 0.0, 2.0, 10.0)
+    spec = _default_spec()
+    qc_id = evaluate_inter_arch_restorative_space_qc(v_wall, f_wall, spec)
+    assert qc_id.status == "FAIL" and qc_id.passed is False
+    assert qc_id.min_vertical_space_mm == pytest.approx(2.0, abs=1e-12)
+    assert qc_id.mean_vertical_space_mm == pytest.approx(6.0, abs=1e-12)
+    assert qc_id.opposing_plane_tilt_deg == pytest.approx(90.0, abs=1e-12)
+    assert qc_id.failure_reasons == ("RESTORATIVE_SPACE_INSUFFICIENT", "OPPOSING_PLANE_TILT_EXCEEDED")
+
+    for trial in range(20):
+        R = _random_so3(2100 + trial)
+        rng = np.random.default_rng(3100 + trial)
+        d = rng.normal(size=3)
+        d /= np.linalg.norm(d)
+        t_shift = d * 1000.0
+        v_s = (R @ v_wall.T).T + t_shift
+        spec_s = dataclasses.replace(
+            spec,
+            platform_lps=tuple(float(x) for x in t_shift),
+            occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+        )
+        qc_s = evaluate_inter_arch_restorative_space_qc(v_s, f_wall, spec_s)
+        assert qc_s.status == "FAIL" and qc_s.passed is False
+        assert qc_s.min_vertical_space_mm == pytest.approx(2.0, abs=1e-10)
+        assert qc_s.opposing_plane_tilt_deg == pytest.approx(90.0, abs=1e-10)
+
+    # 2. Penetrating vertical wall (h=-3..10 mm) + h=9 mm occlusal plane: MUST catch interference 20/20 SE(3) poses.
+    v_pen, f_pen = _make_wall_quad(10.0, 0.0, 0.0, -3.0, 10.0)
+    v_pl, f_pl = _make_flat_plane_mesh(9.0)
+    v_comb = np.vstack([v_pen, v_pl])
+    f_comb = np.vstack([f_pen, f_pl + len(v_pen)])
+    for trial in range(20):
+        R = _random_so3(4100 + trial)
+        rng = np.random.default_rng(5100 + trial)
+        d = rng.normal(size=3)
+        d /= np.linalg.norm(d)
+        t_shift = d * 1000.0
+        v_s = (R @ v_comb.T).T + t_shift
+        spec_s = dataclasses.replace(
+            spec,
+            platform_lps=tuple(float(x) for x in t_shift),
+            occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+        )
+        qc_c = evaluate_inter_arch_restorative_space_qc(v_s, f_comb, spec_s)
+        assert qc_c.status == "FAIL" and qc_c.passed is False
+        assert qc_c.min_vertical_space_mm == pytest.approx(-3.0, abs=1e-10)
+        assert "OPPOSING_CONTACT_INTERFERENCE" in qc_c.failure_reasons
+        assert "RESTORATIVE_SPACE_INSUFFICIENT" in qc_c.failure_reasons
+
+    # 3. Near-vertical penetrating walls in the old det2 dead zone (dv in {1e-13, 2e-13, 4e-13}) at identity & SE(3).
+    for dv in (1e-13, 2e-13, 4e-13):
+        v_nv, f_nv = _make_wall_quad(10.0, 0.0, dv, -3.0, 10.0)
+        qc_nv = evaluate_inter_arch_restorative_space_qc(v_nv, f_nv, spec)
+        assert qc_nv.status == "FAIL" and qc_nv.passed is False
+        assert qc_nv.min_vertical_space_mm == pytest.approx(-3.0, abs=1e-10)
+        assert "OPPOSING_CONTACT_INTERFERENCE" in qc_nv.failure_reasons
+
+        R = _random_so3(6100)
+        t_shift = np.array([600.0, -700.0, 387.2983346207417], dtype=np.float64)
+        qc_nv_se3 = evaluate_inter_arch_restorative_space_qc(
+            (R @ v_nv.T).T + t_shift,
+            f_nv,
+            dataclasses.replace(
+                spec,
+                platform_lps=tuple(float(x) for x in t_shift),
+                occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            ),
+        )
+        assert qc_nv_se3.status == "FAIL"
+        assert qc_nv_se3.min_vertical_space_mm == pytest.approx(-3.0, abs=1e-10)
+        assert "OPPOSING_CONTACT_INTERFERENCE" in qc_nv_se3.failure_reasons
+
+    # 4. Exterior tangent flat plane stays UNKNOWN across 20/20 SE(3) 1000 mm poses (zero false-positive wall catch).
+    v_tan, f_tan = _make_flat_plane_mesh(5.0, half_extent=4.0, cx=8.0, cy=0.0)
+    for trial in range(20):
+        R = _random_so3(7100 + trial)
+        t_shift = np.array([500.0 + trial, -600.0, 624.4997998398398], dtype=np.float64)
+        qc_t = evaluate_inter_arch_restorative_space_qc(
+            (R @ v_tan.T).T + t_shift,
+            f_tan,
+            dataclasses.replace(
+                spec,
+                platform_lps=tuple(float(x) for x in t_shift),
+                occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            ),
+        )
+        assert qc_t.status == "UNKNOWN" and qc_t.n_opposing_triangles_in_cylinder == 0
+
+
+def test_19_r2_p1_2_phi_dicom_homoglyph_unicode_f06_and_clean_id_allowlist() -> None:
+    r2_forbidden_payloads = [
+        # Dotted & extra DICOM PS3.15
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "O.t.h.e.r.P.a.t.i.e.n.t.N.a.m.e.s",
+        "P.a.t.i.e.n.t.N.a.m.e",
+        # Dotted / generic PHI
+        "D.O.B=20000101",
+        "M.R.N=88991",
+        "C.C.C.D",
+        "S.S.N",
+        "S.D.T",
+        "B.N",
+        "MYFULLNAME=Alice",
+        "MYNAME",
+        "FirstName=Tran",
+        "LastName=An",
+        "Email:test",
+        "Phone:1234",
+        "Address:HCMC",
+        # Vietnamese PHI (NFC & NFD)
+        "Số điện thoại",
+        unicodedata.normalize("NFD", "Số điện thoại"),
+        "Địa chỉ",
+        unicodedata.normalize("NFD", "Địa chỉ"),
+        # Comma / Mn / Me / Mc digits & markers
+        "1,2,3,4,5,6,7,8,9",
+        "1\u030123456789",
+        "1\u20dd23456789",
+        "1\u090323456789",
+        "D\u20ddO\u20ddB=2000",
+        "H\u20ddU_850",
+        "D\u20dd2",
+        # Cyrillic / Greek / IPA homoglyphs
+        "\u0420atientName",
+        "pa\u03c4ient_id",
+        "H\u03bfu\u03b7sfield",
+        "850g\u03bd",
+        "850\u0261v",
+        "\u05012",
+        # F06 bypasses
+        "HUvalue850",
+        "D5",
+        "D-5",
+        "D_5",
+        "SITED5",
+        "d.e.n.s.i.t.y",
+        "c.o.r.t",
+        "cort_850",
+        "trabec_1",
+        "mineral_1",
+        "b.m.d",
+        "bmd_1",
+        "calibrated_1",
+    ]
+
+    v, f = _make_flat_plane_mesh(9.0)
+    clean_qc = evaluate_inter_arch_restorative_space_qc(v, f, _default_spec(site_id="QUAD1"))
+    for payload in r2_forbidden_payloads:
+        with pytest.raises(OcclusalClearanceError) as exc1:
+            _default_spec(site_id=payload)
+        assert payload not in str(exc1.value)
+        assert exc1.value.__cause__ is None
+
+        with pytest.raises(OcclusalClearanceStepError) as exc2:
+            inter_arch_restorative_space_diagnostics([clean_qc], case_tag=payload)
+        assert payload not in str(exc2.value)
+        assert exc2.value.__cause__ is None
+
+    # Clean technical & Vietnamese IDs MUST ALL PASS (zero false positives).
+    clean_allowlist = [
+        "QUAD1",
+        "QUAD_1",
+        "QUAD-1",
+        "CAD2",
+        "MOD1",
+        "END4",
+        "ID_1",
+        "IMP-46",
+        "Site-11.A",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "adobe",
+    ]
+    for cid in clean_allowlist:
+        qc_ok = evaluate_inter_arch_restorative_space_qc(v, f, _default_spec(site_id=cid))
+        assert qc_ok.site_id == cid and qc_ok.status == "PASS"
+        diag = inter_arch_restorative_space_diagnostics([qc_ok], case_tag=cid)
+        assert diag["case_tag"] == cid and diag["overall_status"] == "PASS" and diag["phi_free"] is True
+
+
+def test_20_r2_p2_1_self_intersecting_closed_crown_funnel_rejected() -> None:
+    # Watertight positive-volume box [-5,5]^2 x [8,14] whose subdivided top center vertex is pulled
+    # down to z=1.0 (piercing right through the bottom face z=8.0!). Must fail closed!
+    v_funnel = np.array(
+        [
+            [-5.0, -5.0, 8.0],  # 0 bottom SW
+            [5.0, -5.0, 8.0],   # 1 bottom SE
+            [5.0, 5.0, 8.0],    # 2 bottom NE
+            [-5.0, 5.0, 8.0],   # 3 bottom NW
+            [-5.0, -5.0, 14.0], # 4 top SW
+            [5.0, -5.0, 14.0],  # 5 top SE
+            [5.0, 5.0, 14.0],   # 6 top NE
+            [-5.0, 5.0, 14.0],  # 7 top NW
+            [0.0, 0.0, 1.0],    # 8 top center funnel piercing below bottom z=8 to z=1!
+        ],
+        dtype=np.float64,
+    )
+    f_funnel = np.array(
+        [
+            # bottom (nz = -1)
+            [0, 2, 1], [0, 3, 2],
+            # top funnel (outward normal points +z / into funnel, pierces bottom!)
+            [4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8],
+            # sides (outward)
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ],
+        dtype=np.int64,
+    )
+    with pytest.raises(OcclusalClearanceError):
+        evaluate_inter_arch_restorative_space_qc(v_funnel, f_funnel, _default_spec())
+
+    # Also under SE(3) 1000 mm
+    R = _random_so3(2020)
+    t_shift = np.array([-400.0, 750.0, 526.7826876426369], dtype=np.float64)
+    with pytest.raises(OcclusalClearanceError):
+        evaluate_inter_arch_restorative_space_qc(
+            (R @ v_funnel.T).T + t_shift,
+            f_funnel,
+            dataclasses.replace(
+                _default_spec(),
+                platform_lps=tuple(float(x) for x in t_shift),
+                occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            ),
+        )
+
+    # Valid non-self-intersecting closed opposing box still passes cleanly.
+    v_ok, f_ok = _make_closed_box_mesh(-5.0, 5.0, -5.0, 5.0, 8.0, 14.0)
+    qc_ok = evaluate_inter_arch_restorative_space_qc(v_ok, f_ok, _default_spec())
+    assert qc_ok.status == "PASS" and qc_ok.min_vertical_space_mm == pytest.approx(8.0, abs=1e-12)
+
+
+def test_21_r2_p2_2_strict_min_mean_max_and_zero_footprint_tilt_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
+    v, f = _make_flat_plane_mesh(9.0)
+    base_qc = evaluate_inter_arch_restorative_space_qc(v, f, _default_spec())
+
+    # 1. Forged min > mean by 5e-13 must fail BOTH .validate() and step mirror (even under monkeypatched .validate).
+    with pytest.raises(OcclusalClearanceError):
+        dataclasses.replace(base_qc, min_vertical_space_mm=9.0 + 5e-13, mean_vertical_space_mm=9.0, max_vertical_space_mm=9.0 + 1e-12)
+    with pytest.raises(OcclusalClearanceError):
+        dataclasses.replace(base_qc, min_vertical_space_mm=9.0, mean_vertical_space_mm=9.0 + 5e-13, max_vertical_space_mm=9.0)
+
+    # 2. Forged n_tri=1, footprint_area_mm2=0.0, opposing_plane_tilt_deg=0.0, status="PASS" must fail.
+    with pytest.raises(OcclusalClearanceError):
+        dataclasses.replace(
+            base_qc,
+            n_opposing_triangles_in_cylinder=1,
+            footprint_area_mm2=0.0,
+            opposing_plane_tilt_deg=0.0,
+            status="PASS",
+            passed=True,
+            failure_reasons=(),
+        )
+
+    # Monkeypatch InterArchRestorativeSpaceQC.validate to no-op and verify step mirror independently blocks both!
+    forged_order = object.__new__(InterArchRestorativeSpaceQC)
+    forged_order.__dict__.update(base_qc.__dict__)
+    forged_order.__dict__["min_vertical_space_mm"] = 9.0 + 5e-13
+    forged_order.__dict__["mean_vertical_space_mm"] = 9.0
+    forged_order.__dict__["max_vertical_space_mm"] = 9.0 + 1e-12
+
+    forged_fp0 = object.__new__(InterArchRestorativeSpaceQC)
+    forged_fp0.__dict__.update(base_qc.__dict__)
+    forged_fp0.__dict__["n_opposing_triangles_in_cylinder"] = 1
+    forged_fp0.__dict__["footprint_area_mm2"] = 0.0
+    forged_fp0.__dict__["opposing_plane_tilt_deg"] = 0.0
+
+    monkeypatch.setattr(InterArchRestorativeSpaceQC, "validate", lambda self: None)
+    with pytest.raises(OcclusalClearanceStepError):
+        inter_arch_restorative_space_diagnostics([forged_order], case_tag="case")
+    with pytest.raises(OcclusalClearanceStepError):
+        inter_arch_restorative_space_diagnostics([forged_fp0], case_tag="case")
+
+
+def test_22_r2_p2_3_huge_int_10_pow_400_in_opposing_faces_raises_domain_error() -> None:
+    v, _ = _make_flat_plane_mesh(9.0)
+    spec = _default_spec()
+
+    # Python list with 10**400 -> OcclusalClearanceError (never raw OverflowError).
+    with pytest.raises(OcclusalClearanceError):
+        evaluate_inter_arch_restorative_space_qc(v, [[0, 1, 10**400]], spec)
+
+    # Object ndarray with 10**400 -> OcclusalClearanceError (never raw OverflowError).
+    f_obj = np.empty((1, 3), dtype=object)
+    f_obj[0, 0] = 0
+    f_obj[0, 1] = 1
+    f_obj[0, 2] = 10**400
+    with pytest.raises(OcclusalClearanceError):
+        evaluate_inter_arch_restorative_space_qc(v, f_obj, spec)
+
+    # uint64 overflow past int64 max -> OcclusalClearanceError (never wraps negative).
+    f_u64 = np.array([[0, 1, 2**63]], dtype=np.uint64)
+    with pytest.raises(OcclusalClearanceError):
+        evaluate_inter_arch_restorative_space_qc(v, f_u64, spec)
+
+
+def test_23_r2_p3_1_steep_near_vertical_long_wall_exact_mean_no_cancellation() -> None:
+    # Steep near-vertical long wall (dv=1e-10, h=2..10): exact analytical mean inside disk R=4 is 6.000 mm!
+    spec = _default_spec()
+    for v0 in (0.0, 1.0):
+        v_steep, f_steep = _make_wall_quad(10.0, v0, 1e-10, 2.0, 10.0)
+        qc = evaluate_inter_arch_restorative_space_qc(v_steep, f_steep, spec)
+        assert qc.status == "FAIL"
+        assert qc.min_vertical_space_mm == pytest.approx(2.0, abs=1e-9)
+        assert qc.mean_vertical_space_mm == pytest.approx(6.0, abs=1e-6)
+        assert qc.max_vertical_space_mm == pytest.approx(10.0, abs=1e-9)
+        assert qc.opposing_plane_tilt_deg == pytest.approx(90.0, abs=1e-5)
+
+        # Pure SO(3) rotation (input float64 ULP at ||x||~14 is ~2e-15 -> ~2e-5 relative on dv=1e-10).
+        R = _random_so3(8888 if v0 == 0.0 else 8889)
+        qc_rot = evaluate_inter_arch_restorative_space_qc(
+            (R @ v_steep.T).T,
+            f_steep,
+            dataclasses.replace(
+                spec,
+                occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            ),
+        )
+        assert qc_rot.status == "FAIL"
+        assert qc_rot.min_vertical_space_mm == pytest.approx(2.0, abs=1e-9)
+        assert qc_rot.mean_vertical_space_mm == pytest.approx(6.0, abs=1e-4)
+        assert qc_rot.max_vertical_space_mm == pytest.approx(10.0, abs=1e-9)
+
+        # SE(3) 1000 mm (IEEE-754 ULP of 1000 + 1e-10 is ~2.3e-13, ~0.2% input quantization on dv):
+        # still stays within 5e-3 of 6.000 (vs old sector cancellation drifting to 4.667).
+        t_shift = np.array([300.0, -800.0, 519.6152422706632], dtype=np.float64)
+        qc_se3 = evaluate_inter_arch_restorative_space_qc(
+            (R @ v_steep.T).T + t_shift,
+            f_steep,
+            dataclasses.replace(
+                spec,
+                platform_lps=tuple(float(x) for x in t_shift),
+                occlusal_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            ),
+        )
+        assert qc_se3.status == "FAIL"
+        assert qc_se3.min_vertical_space_mm == pytest.approx(2.0, abs=1e-7)
+        assert qc_se3.mean_vertical_space_mm == pytest.approx(6.0, abs=5e-3)
+        assert qc_se3.max_vertical_space_mm == pytest.approx(10.0, abs=1e-7)
