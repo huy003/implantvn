@@ -267,8 +267,25 @@ def _clinic_actor(actor: str) -> str:
     return "reviewer-" + hashlib.sha256(actor.encode("utf-8")).hexdigest()
 
 
-def _clinic_metadata(payload: dict) -> None:
-    """Keep only machine-generated strings required to replay the review graph."""
+def _clinic_catalog_kind(catalog_ref: str) -> str:
+    """Resolve the unique valid ``implant_kind`` for *catalog_ref* from the local clinic catalog."""
+    from .real_unlock import real_catalog_status
+
+    matched = [item for item in real_catalog_status()[0] if getattr(item, "ref", None) == catalog_ref]
+    if not matched:
+        raise SessionStateError("Mã implant không thuộc catalog tại máy.")
+    kinds = {_identifier(getattr(item, "kind", None)) for item in matched}
+    if len(kinds) != 1:
+        raise SessionStateError("Mã implant trong catalog không xác định duy nhất loại implant.")
+    return next(iter(kinds))
+
+
+def _clinic_metadata(payload: dict) -> Optional[str]:
+    """Keep only machine-generated strings required to replay the review graph.
+
+    Returns the catalog-inferred ``implant_kind`` when a legacy 6-field clinic
+    ``implant_pose`` omits ``implant_kind`` while referencing a valid local catalog item.
+    """
     gate = payload["gate"]
     for event in gate["log"]:
         event["by"] = _clinic_actor(event["by"])
@@ -280,23 +297,21 @@ def _clinic_metadata(payload: dict) -> None:
     gate["intake_block_reasons"] = ["Hồ sơ đang khóa QC tại máy."] * len(gate["intake_block_reasons"])
     if payload["real_fdi_confirmed_by"] is not None:
         payload["real_fdi_confirmed_by"] = _clinic_actor(payload["real_fdi_confirmed_by"])
+    inferred_kind: Optional[str] = None
     pose = payload["cad"]["implant_pose"]
     if pose:
         if pose["graft_type"] not in ("none", "gbr", "sinus_lift_crestal", "sinus_lift_lateral"):
             raise SessionStateError("Loại ghép không hợp lệ.")
         if pose["catalog_ref"] is not None:
-            from .real_unlock import real_catalog_status
-
-            matched = [item for item in real_catalog_status()[0] if item.ref == pose["catalog_ref"]]
-            if not matched:
-                raise SessionStateError("Mã implant không thuộc catalog tại máy.")
-            if "implant_kind" in pose and pose["implant_kind"] not in {item.kind for item in matched}:
-                raise SessionStateError("Loại implant không khớp catalog tại máy.")
+            expected_kind = _clinic_catalog_kind(pose["catalog_ref"])
+            if "implant_kind" in pose:
+                if pose["implant_kind"] != expected_kind:
+                    raise SessionStateError("Loại implant không khớp catalog tại máy.")
+            else:
+                inferred_kind = expected_kind
         elif "implant_kind" in pose and pose["implant_kind"] != "custom":
-            from .real_unlock import real_catalog_status
-
-            if pose["implant_kind"] not in {item.kind for item in real_catalog_status()[0]}:
-                raise SessionStateError("Loại implant không thuộc catalog tại máy.")
+            raise SessionStateError("Implant không có mã catalog trong ca phòng khám chỉ chấp nhận loại 'custom'.")
+    return inferred_kind
 
 
 def _encode_gate(gate: WorkflowGate) -> dict:
@@ -389,9 +404,14 @@ def _decode(raw: Any, path: Path) -> SessionState:
     _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
     if s["data_kind"] == CLINIC_DATA_KIND:
         clean = deepcopy(s)
-        _clinic_metadata(clean)
+        inferred_kind = _clinic_metadata(clean)
         if clean != s:
             raise SessionStateError("Metadata ca phòng khám không hợp lệ.")
+        if inferred_kind is not None and cad.implant_pose is not None:
+            upgraded_pose = cad.implant_pose.replaced(implant_kind=inferred_kind)
+            # Preserve exact unit-vector bits from _pose so round-trip apex does not drift.
+            object.__setattr__(upgraded_pose, "axis_lps", cad.implant_pose.axis_lps)
+            cad = replace(cad, implant_pose=upgraded_pose)
     if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
         raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
     site = _fdi(s["site_fdi"])

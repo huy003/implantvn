@@ -184,7 +184,8 @@ def format_value(value: Any, unit: str = "") -> str:
         joined = ", ".join(formatted_items)
         return f"[{joined}] {unit}" if unit else f"[{joined}]"
     if isinstance(value, str):
-        cleaned = value.strip()
+        rendered, _variants = _extract_str_variants(value, path="format_value")
+        cleaned = rendered.strip()
         if not cleaned:
             return UNMEASURED_TEXT
         return f"{cleaned} {unit}" if unit else cleaned
@@ -345,6 +346,10 @@ def _build_bone_quality_section(
     bq = case_data.get("bone_quality")
     if not isinstance(bq, dict):
         bq = {}
+    for _bq_fld in ("review_status", "cortical", "trabecular", "defect", "note", "evaluated_by", "evaluated_at"):
+        _bq_val = bq.get(_bq_fld)
+        if isinstance(_bq_val, str) and type(_bq_val) is not str:
+            _coerce_pdf_text(_bq_val, path=f"bone_quality.{_bq_fld}", check_f06=True)
     indicators = bq.get("indicators")
     if not isinstance(indicators, dict):
         indicators = {}
@@ -599,9 +604,11 @@ def _allowed_case_strings(case_data: dict[str, Any]) -> list[str]:
 
     def _walk(obj: Any) -> None:
         if isinstance(obj, str):
-            tok = unicodedata.normalize("NFC", obj).strip()
-            if tok and any(ch.isdigit() for ch in tok):
-                found.add(tok)
+            _rendered, variants = _extract_str_variants(obj, path="case_data")
+            for variant in variants:
+                tok = unicodedata.normalize("NFC", variant).strip()
+                if tok and any(ch.isdigit() for ch in tok):
+                    found.add(tok)
         elif isinstance(obj, dict):
             for val in obj.values():
                 _walk(val)
@@ -776,7 +783,7 @@ def _phi_value_kind(text: str) -> str | None:
 
 def _safe_phi_path_key(key: Any) -> str:
     """Khóa an toàn để đưa vào đường dẫn lỗi (khóa lạ/PHI -> ``?``)."""
-    if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", key) and _phi_value_kind(key) is None:
+    if type(key) is str and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", key) and _phi_value_kind(key) is None:
         return key
     return "?"
 
@@ -825,12 +832,17 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
             kind = _phi_value_kind(decoded.replace("\x00", ""))
         return kind
     try:
-        rendered = str(obj)
+        rendered_obj = str(obj)
     except Exception:
         raise ReportPDFError(
             f"Từ chối xuất báo cáo: {path} chứa đối tượng không thể chuỗi hóa an toàn để quét PHI."
         ) from None
-    return _phi_value_kind(rendered)
+    _plain, variants = _extract_str_variants(rendered_obj, path=path)
+    for candidate in variants:
+        kind = _phi_value_kind(candidate)
+        if kind is not None:
+            return kind
+    return None
 
 
 _FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
@@ -853,12 +865,56 @@ def _assert_no_f06_text(text: str, *, path: str) -> None:
         ) from None
 
 
+def _extract_str_variants(value: str, *, path: str) -> tuple[str, tuple[str, ...]]:
+    """Chuẩn hóa ``str`` (kể cả lớp con ``str`` lồng nhau ghi đè ``__str__``) về ``str`` thuần.
+
+    Trả về ``(plain_rendered, variants)`` trong đó mọi phần tử đều có ``type(...) is str``.
+    Khi ``type(value) is not str``, mở lần lượt mọi lớp con (tối đa 8 tầng), thu cả ``str.__str__``
+    lẫn kết quả ``str(...)`` ở từng tầng để mọi cổng PHI / F06 / strict display kiểm tra trọn vẹn
+    và chỉ truyền ``str`` thuần xuống backend ``matplotlib`` & pure-Python.
+    """
+    if type(value) is str:
+        return value, (value,)
+    variants_list: list[str] = []
+    seen: set[str] = set()
+    cur: Any = value
+    for _ in range(8):
+        raw_base = str.__str__(cur)
+        if raw_base not in seen:
+            seen.add(raw_base)
+            variants_list.append(raw_base)
+        if type(cur) is str:
+            return raw_base, tuple(variants_list)
+        try:
+            nxt = str(cur)
+        except Exception:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa chuỗi con không thể chuỗi hóa an toàn."
+            ) from None
+        if nxt is cur:
+            return raw_base, tuple(variants_list)
+        cur = nxt
+    raise ReportPDFError(
+        f"Từ chối xuất báo cáo: {path} chứa chuỗi con lồng nhau quá sâu hoặc tự tham chiếu."
+    )
+
+
 def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = False) -> str:
-    """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` an toàn trước khi vẽ PDF."""
+    """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` thuần an toàn trước khi vẽ PDF."""
     if isinstance(value, str):
+        rendered, variants = _extract_str_variants(value, path=path)
+        if type(value) is not str:
+            for candidate in variants:
+                kind = _phi_value_kind(candidate)
+                if kind is not None:
+                    raise ReportPDFError(
+                        f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                        "giá trị đã bị chặn và không được in ra PDF."
+                    )
         if check_f06:
-            _assert_no_f06_text(value, path=path)
-        return value
+            for candidate in variants:
+                _assert_no_f06_text(candidate, path=path)
+        return rendered
     if isinstance(value, (bytes, bytearray, memoryview)):
         rendered = bytes(value).decode("utf-8", errors="replace")
         kind = _phi_value_kind(rendered)
@@ -874,22 +930,24 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = Fa
             if "\x00" in rendered:
                 _assert_no_f06_text(rendered.replace("\x00", ""), path=path)
         return rendered
-    if value is None or _is_bool_like(value) or isinstance(value, (int, float, numbers.Number)):
+    if value is None or type(value) in (bool, int, float):
         return str(value)
     try:
-        rendered = str(value)
+        rendered_obj = str(value)
     except Exception:
         raise ReportPDFError(
             f"Từ chối xuất báo cáo: {path} chứa đối tượng không thể chuỗi hóa an toàn để vẽ PDF."
         ) from None
-    kind = _phi_value_kind(rendered)
-    if kind is not None:
-        raise ReportPDFError(
-            f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
-            "giá trị đã bị chặn và không được in ra PDF."
-        )
-    if check_f06:
-        _assert_no_f06_text(rendered, path=path)
+    rendered, variants = _extract_str_variants(rendered_obj, path=path)
+    for candidate in variants:
+        kind = _phi_value_kind(candidate)
+        if kind is not None:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                "giá trị đã bị chặn và không được in ra PDF."
+            )
+        if check_f06:
+            _assert_no_f06_text(candidate, path=path)
     return rendered
 
 
@@ -908,17 +966,23 @@ def _scan_phi_obj(
             f"Từ chối xuất báo cáo: {path} chứa iterator/generator không thể quét PHI an toàn."
         )
     if isinstance(obj, str):
-        kind = _phi_value_kind(obj)
-        if kind is not None:
-            raise ReportPDFError(
-                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
-                "giá trị đã bị chặn và không được in ra PDF."
-            )
+        _rendered, variants = _extract_str_variants(obj, path=path)
+        for candidate in variants:
+            kind = _phi_value_kind(candidate)
+            if kind is not None:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                    "giá trị đã bị chặn và không được in ra PDF."
+                )
     elif isinstance(obj, Mapping):
         for key, val in obj.items():
             key_kind: str | None = None
             if isinstance(key, str):
-                key_kind = _phi_value_kind(key)
+                _k_rendered, k_variants = _extract_str_variants(key, path=f"{path}.?")
+                for k_cand in k_variants:
+                    key_kind = _phi_value_kind(k_cand)
+                    if key_kind is not None:
+                        break
             elif scan_non_str_leaves:
                 key_kind = _non_str_section_leaf_phi_kind(key, f"{path}.?")
             if key_kind is not None:
@@ -1005,21 +1069,26 @@ def _scan_f06_chart_obj(obj: Any, path: str, depth: int = 0) -> None:
     if obj is None or _is_bool_like(obj) or isinstance(obj, numbers.Real):
         return
     if isinstance(obj, str):
-        _assert_no_f06_text(obj, path=path)
+        _coerce_pdf_text(obj, path=path, check_f06=True)
         return
     if isinstance(obj, (bytes, bytearray, memoryview)):
         _coerce_pdf_text(obj, path=path, check_f06=True)
         return
     if isinstance(obj, Mapping):
         for key, val in obj.items():
-            k_str = _coerce_pdf_text(key, path=f"{path}.?", check_f06=True)
-            try:
-                reject_quantitative_density({k_str: ""}, _path=f"{path}.?")
-            except BoneQualityError:
-                raise ReportPDFError(
-                    "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
-                    "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
-                ) from None
+            if isinstance(key, str):
+                _k_str, k_variants = _extract_str_variants(key, path=f"{path}.?")
+            else:
+                k_variants = (_coerce_pdf_text(key, path=f"{path}.?", check_f06=True),)
+            for k_cand in k_variants:
+                _assert_no_f06_text(k_cand, path=f"{path}.?")
+                try:
+                    reject_quantitative_density({k_cand: ""}, _path=f"{path}.?")
+                except BoneQualityError:
+                    raise ReportPDFError(
+                        "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
+                        "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
+                    ) from None
             _scan_f06_chart_obj(val, f"{path}.{_safe_phi_path_key(key)}", depth + 1)
         return
     if isinstance(obj, (list, tuple, set, frozenset)) or _is_concrete_sequence(obj):
@@ -1045,15 +1114,28 @@ def _validate_chart_text_field(
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} không chấp nhận giá trị bool.")
     if isinstance(value, numbers.Real):
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi văn bản hợp lệ (không nhận số/NaN/Inf).")
+    if isinstance(value, str):
+        rendered, variants = _extract_str_variants(value, path=path)
+        for candidate in variants:
+            kind = _phi_value_kind(candidate)
+            if kind is not None:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                    "giá trị đã bị chặn và không được in ra PDF."
+                )
+            _assert_no_f06_text(candidate, path=path)
+            if strict_display and (
+                _FORBIDDEN_DISPLAY_LITERAL_RE.search(candidate)
+                or _FORBIDDEN_DISPLAY_LITERAL_RE.search(unicodedata.normalize("NFKC", candidate))
+            ):
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool)."
+                )
+        return str.__str__(unicodedata.normalize("NFC", rendered).strip())
     rendered = _coerce_pdf_text(value, path=path, check_f06=True)
     if strict_display:
-        if not isinstance(value, str):
-            raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
-        if _FORBIDDEN_DISPLAY_LITERAL_RE.search(rendered) or _FORBIDDEN_DISPLAY_LITERAL_RE.search(
-            unicodedata.normalize("NFKC", rendered)
-        ):
-            raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool).")
-    return unicodedata.normalize("NFC", rendered).strip()
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
+    return str.__str__(unicodedata.normalize("NFC", rendered).strip())
 
 
 def _validate_chart_payload(chart: Mapping[str, Any], *, path: str) -> None:
@@ -1117,12 +1199,21 @@ def build_report_sections(
     """
     # Quét PHI TRƯỚC validate_case: lỗi schema có thể lặp nguyên văn giá trị (vd. case_id).
     _reject_phi_values(case_data)
+    narrative_plain: str | None = None
+    narrative_variants: tuple[str, ...] = ()
     if isinstance(narrative_text, str):
         _scan_phi_obj(narrative_text, "narrative_text")
+        narrative_plain, narrative_variants = _extract_str_variants(narrative_text, path="narrative_text")
     if isinstance(drill_protocol_blocked_reason, str):
         _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason")
+        drill_protocol_blocked_reason = _coerce_pdf_text(
+            drill_protocol_blocked_reason, path="drill_protocol_blocked_reason"
+        )
     if isinstance(drill_protocol_status_code, str):
         _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code")
+        drill_protocol_status_code = _coerce_pdf_text(
+            drill_protocol_status_code, path="drill_protocol_status_code"
+        )
     if gray_profile is not None:
         if isinstance(gray_profile, Mapping):
             _scan_phi_obj(gray_profile, "gray_profile", scan_non_str_leaves=True)
@@ -1186,8 +1277,16 @@ def build_report_sections(
         *k14_sections,
     ]
 
-    if narrative_text is not None and narrative_text.strip():
-        safe_text, used_fallback, flagged = _guard_narrative(narrative_text, case_data)
+    if narrative_plain is not None and any(v.strip() for v in narrative_variants):
+        safe_text, used_fallback, flagged = _guard_narrative(narrative_plain, case_data)
+        if not used_fallback:
+            for extra_variant in narrative_variants:
+                if extra_variant == narrative_plain or not extra_variant.strip():
+                    continue
+                _alt_safe, alt_fb, alt_flagged = _guard_narrative(extra_variant, case_data)
+                if alt_fb:
+                    safe_text, used_fallback, flagged = SAFE_NARRATIVE_FALLBACK, True, alt_flagged
+                    break
         sections.append({
             "id": "narrative",
             "title": "6. Giải thích & Tóm tắt hỗ trợ tư vấn",
@@ -1415,7 +1514,8 @@ def _chart_num_text(val: float) -> str:
 def _hex_to_rgb(hex_color: Any, default: tuple[float, float, float] = (0.01, 0.52, 0.78)) -> tuple[float, float, float]:
     if not isinstance(hex_color, str):
         return default
-    raw = hex_color.strip().lstrip("#")
+    plain_hex, _variants = _extract_str_variants(hex_color, path="chart.color")
+    raw = plain_hex.strip().lstrip("#")
     if len(raw) != 6:
         return default
     try:
@@ -1604,7 +1704,7 @@ class _PDFPageBuilder:
             _, _, _, default_fig, default_rect = _import_matplotlib()
             figure_cls = figure_cls or default_fig
             rectangle_cls = rectangle_cls or default_rect
-        self.case_id = case_id
+        self.case_id = _coerce_pdf_text(case_id, path="case_id")
         self.font_regular = font_regular
         self.font_bold = font_bold
         self._figure_cls = figure_cls
@@ -1761,7 +1861,8 @@ class _PDFPageBuilder:
         self.y -= needed
 
     def draw_table(self, table: dict[str, Any]) -> None:
-        title = _coerce_pdf_text(table.get("title") or "")
+        raw_title = table.get("title")
+        title = "" if raw_title is None else _coerce_pdf_text(raw_title, path="table.title")
         headers: list[str] = [_coerce_pdf_text(h) for h in table.get("headers", ())]
         rows: list[list[str]] = [[_coerce_pdf_text(c) for c in row] for row in table.get("rows", ())]
         col_widths: list[float] = _rebalance_col_widths(table["col_widths"], rows)
@@ -1814,7 +1915,7 @@ class _PDFPageBuilder:
             avail_pt = max(12.0, (w - 0.010) * _PAGE_WIDTH_IN * 72.0)
             target_em = (avail_pt * safety) / 7.3
             max_em = (avail_pt * safety) / 4.5
-            lines = _wrap_to_em_budget(str(cell_text), target_em=target_em, max_em=max_em) or [""]
+            lines = _wrap_to_em_budget(_coerce_pdf_text(cell_text), target_em=target_em, max_em=max_em) or [""]
             wrapped_cells.append(lines)
             if len(lines) > max_lines:
                 max_lines = len(lines)
@@ -2861,7 +2962,8 @@ def _render_sections_pdf_pure_python(
             ):
                 _emit_line(ln, False, 8.0)
         for table in section.get("tables", ()):
-            t_title = _coerce_pdf_text(table.get("title") or "")
+            raw_t_title = table.get("title")
+            t_title = "" if raw_t_title is None else _coerce_pdf_text(raw_t_title, path="table.title")
             if t_title:
                 for ln in _fit_lines(t_title, 8.0):
                     _emit_line(ln, True, 8.0)
@@ -3348,7 +3450,7 @@ def generate_report_pdf(
         gray_profile=gray_profile,
         include_charts=include_charts,
     )
-    return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
+    return render_sections_pdf(sections, _coerce_pdf_text(case_data["case_id"], path="case_id"), out_path)
 
 
 def render_sections_pdf(
