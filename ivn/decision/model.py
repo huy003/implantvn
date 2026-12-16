@@ -630,6 +630,10 @@ class ImplantPlan:
     graft_type: str                       # "none", "gbr", "sinus_lift_crestal", "sinus_lift_lateral"...
     graft_volume_mm3: float | None = None  # None = chưa tính, KHÔNG phải 0
     catalog_ref: str | None = None
+    platform_diameter_mm: float | None = None
+    collar_height_mm: float | None = None
+    apex_diameter_mm: float | None = None
+    apical_dome_height_mm: float | None = None
 
     def __post_init__(self):
         if type(self.implant_kind) is not str or not self.implant_kind.strip():
@@ -651,7 +655,8 @@ class ImplantPlan:
         n = math.hypot(ax_raw[0], ax_raw[1], ax_raw[2])
         if not math.isfinite(n) or n < 1e-9:
             raise DecisionError("trục implant suy biến")
-        object.__setattr__(self, "axis_lps", (ax_raw[0] / n, ax_raw[1] / n, ax_raw[2] / n))
+        ax_unit = ax_raw if abs(n - 1.0) <= 1e-15 else (ax_raw[0] / n, ax_raw[1] / n, ax_raw[2] / n)
+        object.__setattr__(self, "axis_lps", ax_unit)
         object.__setattr__(self, "platform_lps", plat)
 
         if self.graft_volume_mm3 is not None:
@@ -662,6 +667,83 @@ class ImplantPlan:
                 raise DecisionError("graft_type='none' nhưng có thể tích ghép")
             object.__setattr__(self, "graft_volume_mm3", gv)
 
+        plat_d: float | None = None
+        if self.platform_diameter_mm is not None:
+            plat_d = _finite_number(self.platform_diameter_mm, "platform_diameter_mm")
+            if not (plat_d > 0.0):
+                raise DecisionError("platform_diameter_mm phải > 0")
+            object.__setattr__(self, "platform_diameter_mm", plat_d)
+
+        collar_h: float | None = None
+        if self.collar_height_mm is not None:
+            collar_h = _finite_number(self.collar_height_mm, "collar_height_mm")
+            if collar_h < 0.0:
+                raise DecisionError("collar_height_mm phải >= 0")
+            collar_h = 0.0 if collar_h == 0.0 else collar_h
+            if collar_h >= l_mm or not (l_mm - collar_h > 0.0):
+                raise DecisionError("collar_height_mm phải nhỏ hơn length_mm")
+            object.__setattr__(self, "collar_height_mm", collar_h)
+
+        apex_d: float | None = None
+        if self.apex_diameter_mm is not None:
+            apex_d = _finite_number(self.apex_diameter_mm, "apex_diameter_mm")
+            if not (apex_d > 0.0):
+                raise DecisionError("apex_diameter_mm phải > 0")
+            object.__setattr__(self, "apex_diameter_mm", apex_d)
+
+        dome_h: float | None = None
+        if self.apical_dome_height_mm is not None:
+            dome_h = _finite_number(self.apical_dome_height_mm, "apical_dome_height_mm")
+            if dome_h < 0.0:
+                raise DecisionError("apical_dome_height_mm phải >= 0")
+            dome_h = 0.0 if dome_h == 0.0 else dome_h
+            if dome_h >= l_mm:
+                raise DecisionError("apical_dome_height_mm phải nhỏ hơn length_mm")
+            object.__setattr__(self, "apical_dome_height_mm", dome_h)
+
+        eff_collar = 0.0 if collar_h is None else collar_h
+        eff_dome = 0.0 if dome_h is None else dome_h
+        if collar_h is not None or dome_h is not None:
+            z_dome = l_mm - eff_dome
+            body_h = z_dome - eff_collar
+            if eff_collar + eff_dome >= l_mm or not (math.isfinite(body_h) and body_h > 0.0):
+                raise DecisionError("collar_height_mm + apical_dome_height_mm phải nhỏ hơn length_mm")
+            if eff_dome > 0.0 and not (eff_collar < z_dome < l_mm):
+                raise DecisionError("apical_dome_height_mm suy biến theo độ chính xác float64")
+        if plat_d is not None and plat_d != d_mm and (collar_h is None or collar_h <= 0.0):
+            raise DecisionError("collar_height_mm phải > 0 khi platform_diameter_mm khác diameter_mm")
+
+    @property
+    def apical_diameter_mm(self) -> float | None:
+        return self.apex_diameter_mm
+
+    @property
+    def implant_spec(self):
+        if (
+            self.platform_diameter_mm is None
+            and self.collar_height_mm is None
+            and self.apex_diameter_mm is None
+            and self.apical_dome_height_mm is None
+        ):
+            return None
+        eff_apex = self.diameter_mm if self.apex_diameter_mm is None else self.apex_diameter_mm
+        if eff_apex > self.diameter_mm:
+            return None
+        from ivn.catalog_select import ParametricImplantSpec
+        return ParametricImplantSpec(
+            diameter_mm=self.diameter_mm,
+            apical_diameter_mm=eff_apex,
+            length_mm=self.length_mm,
+            collar_height_mm=0.0 if self.collar_height_mm is None else self.collar_height_mm,
+            platform_diameter_mm=(
+                self.diameter_mm if self.platform_diameter_mm is None else self.platform_diameter_mm
+            ),
+            apical_dome_height_mm=(
+                0.0 if self.apical_dome_height_mm is None else self.apical_dome_height_mm
+            ),
+            catalog_ref=self.catalog_ref,
+        )
+
     @property
     def apex_lps(self) -> tuple[float, float, float]:
         return (
@@ -671,10 +753,25 @@ class ImplantPlan:
         )
 
     def to_dict(self) -> dict:
-        return {"implant_kind": self.implant_kind, "diameter_mm": self.diameter_mm,
-                "length_mm": self.length_mm, "platform_lps": list(self.platform_lps),
-                "axis_lps": list(self.axis_lps), "graft_type": self.graft_type,
-                "graft_volume_mm3": self.graft_volume_mm3, "catalog_ref": self.catalog_ref}
+        out = {
+            "implant_kind": self.implant_kind,
+            "diameter_mm": self.diameter_mm,
+            "length_mm": self.length_mm,
+            "platform_lps": list(self.platform_lps),
+            "axis_lps": list(self.axis_lps),
+            "graft_type": self.graft_type,
+            "graft_volume_mm3": self.graft_volume_mm3,
+            "catalog_ref": self.catalog_ref,
+        }
+        if self.platform_diameter_mm is not None:
+            out["platform_diameter_mm"] = self.platform_diameter_mm
+        if self.collar_height_mm is not None:
+            out["collar_height_mm"] = self.collar_height_mm
+        if self.apex_diameter_mm is not None:
+            out["apex_diameter_mm"] = self.apex_diameter_mm
+        if self.apical_dome_height_mm is not None:
+            out["apical_dome_height_mm"] = self.apical_dome_height_mm
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "ImplantPlan":
@@ -694,6 +791,10 @@ class ImplantPlan:
                 graft_type=dict.__getitem__(d, "graft_type"),
                 graft_volume_mm3=dict.get(d, "graft_volume_mm3"),
                 catalog_ref=dict.get(d, "catalog_ref"),
+                platform_diameter_mm=dict.get(d, "platform_diameter_mm"),
+                collar_height_mm=dict.get(d, "collar_height_mm"),
+                apex_diameter_mm=dict.get(d, "apex_diameter_mm"),
+                apical_dome_height_mm=dict.get(d, "apical_dome_height_mm"),
             )
         except DecisionError:
             raise

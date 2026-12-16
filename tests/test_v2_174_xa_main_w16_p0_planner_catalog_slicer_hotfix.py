@@ -82,7 +82,7 @@ from ivn.catalog_select import (  # noqa: E402
     ParametricImplantSpec,
     implant_profile_frustum_segments,
 )
-from ivn.decision import Constraint, DecisionConfig, Objective, decide  # noqa: E402
+from ivn.decision import Constraint, DecisionConfig, ImplantPlan, Objective, decide  # noqa: E402
 from ivn.decision.adapter import AdapterMeasurementConfig, build_candidate  # noqa: E402
 import ivn.frames as fr  # noqa: E402
 from ivn.frames import FrameError  # noqa: E402
@@ -171,6 +171,7 @@ def _make_planner_input(
     safety: SafetyLinkConfig | None = None,
     mandibular_canal: LabelMap | None = None,
     error_budget_mm: float = 0.0,
+    surface_step_mm: float = 0.25,
 ) -> PlannerInput:
     grid = SearchGridConfig(
         apical_offsets_mm=(0.0,),
@@ -185,7 +186,7 @@ def _make_planner_input(
         approved_by=SYNTH_REVIEWER,
         min_wall_mm=1.0,
         error_budget_mm=error_budget_mm,
-        surface_step_mm=0.25,
+        surface_step_mm=surface_step_mm,
     )
     return PlannerInput(
         case_ref="synthetic-w16-v2-174",
@@ -211,7 +212,7 @@ def _decide_single(candidate: Any, constraints: list[Constraint], maximize_metri
         version="1",
         approved_by=SYNTH_REVIEWER,
         constraints=tuple(constraints),
-        objectives=(Objective(maximize_metric, "max", 1.0),),
+        objectives=(Objective(maximize_metric, "max"),),
     )
     return decide([candidate], cfg)
 
@@ -822,6 +823,49 @@ def test_p1_02_commercial_catalog_phi_and_f06_source_note_and_free_text_fail_clo
     assert rep_vn["phi_detected"] is False
     assert rep_vn["clinic_unlock_allowed"] is True
 
+    # AUDIT_V2174 P1-1: Block Latin Small Caps, non-Latin homoglyphs, disclaimer prefix-stripping, and >12-digit IDs
+    p1_1_bypasses = (
+        "\u1d18\u1d00\u1d1b\u026a\u1d07\u0274\u1d1b\u026a\u1d05 TEST",
+        "\u1d0d\u026a\ua731\u1d04\u029c \u1d052",
+        "\u0299\u1d0f\u0274\u1d07 \u1d05\u1d07\u0274\ua731\u026a\u1d1b\u028f 850 \u029c\u1d1c",
+        "A\u03f2\u03f2essionNumber TEST",
+        "\u041fatientID TEST",
+        "\u13e2atientID TEST",
+        "\u13b7isch \u13a02",
+        "850 \u13bbU",
+        "no patient data: Nguyen Van A",
+        "no patient phi=SECRET_VAL",
+        "zero patient info: 123456",
+        "Ref 12345678901234",
+        "Card 4111222233334444",
+    )
+    for idx, bypass_val in enumerate(p1_1_bypasses):
+        cb, kb = _valid_commercial_bundle()
+        cb["source_note"] = bypass_val
+        cbp = tmp_path / f"p11_val_{idx}_c.json"
+        kbp = tmp_path / f"p11_val_{idx}_k.json"
+        cbp.write_text(json.dumps(cb, ensure_ascii=False), encoding="utf-8")
+        kbp.write_text(json.dumps(kb, ensure_ascii=False), encoding="utf-8")
+        rep_b = validate_commercial_catalog_bundle(cbp, kbp)
+        assert rep_b["clinic_unlock_allowed"] is False, (bypass_val, rep_b)
+        assert rep_b["status"] != "READY_FOR_L6", (bypass_val, rep_b)
+        raw_rep = json.dumps(rep_b, ensure_ascii=False)
+        assert bypass_val not in raw_rep
+        for leaked_tok in ("Nguyen Van A", "SECRET_VAL", "12345678901234", "4111222233334444"):
+            assert leaked_tok not in raw_rep
+
+    # Also reject small-cap / non-Latin bypasses placed inside JSON keys with zero key echo
+    for idx, bad_key in enumerate(("\u1d18\u1d00\u1d1b\u026a\u1d07\u0274\u1d1b\u026a\u1d05", "\u1d0d\u026a\ua731\u1d04\u029c_\u1d052", "\u041fatientID")):
+        ck, kk = _valid_commercial_bundle()
+        ck[bad_key] = "clean"
+        ckp = tmp_path / f"p11_key_{idx}_c.json"
+        kkp = tmp_path / f"p11_key_{idx}_k.json"
+        ckp.write_text(json.dumps(ck, ensure_ascii=False), encoding="utf-8")
+        kkp.write_text(json.dumps(kk, ensure_ascii=False), encoding="utf-8")
+        rep_bk = validate_commercial_catalog_bundle(ckp, kkp)
+        assert rep_bk["clinic_unlock_allowed"] is False, (bad_key, rep_bk)
+        assert bad_key not in json.dumps(rep_bk, ensure_ascii=False)
+
 
 # =============================================================================
 # 4. P0-07 — Planner Binds Full Collar Profile Onto Returned Plan & Review
@@ -859,10 +903,6 @@ def test_p0_07_planner_binds_resolved_collar_profile_onto_plan_and_witnesses_col
         Constraint(keys[4], keys[4], ">=", 0.25, source="fixture"),
         Constraint(keys[5], keys[5], ">=", 0.25, source="fixture"),
     ]
-
-    # Detect whether V2-164's collar-aware safety_link / adapter has been merged in this tree
-    adapter_src = inspect.getsource(build_candidate)
-    v2_164_merged = ("platform_diameter_mm" in adapter_src) or ("collar_height_mm" in adapter_src)
 
     for pose_idx, rot, trans in _se3_poses_1000mm():
         point = lambda xyz: tuple((rot @ np.asarray(xyz, dtype=np.float64) + trans).tolist())
@@ -902,26 +942,41 @@ def test_p0_07_planner_binds_resolved_collar_profile_onto_plan_and_witnesses_col
             assert cand.metrics["collision_canal"] is True, f"pose {pose_idx} ({mode_name})"
             assert cand.metrics["clearance_canal_mm"] == pytest.approx(0.0, abs=1e-9)
             assert cand.metrics["collision_canal_path"] is True
-            # At z_local=0.5 (world z=5.5), 8->4 collar over 2 mm has radius 4.0 - 0.5 = 3.5 mm;
-            # centerline distance is 3.0 mm, canal radius 0.25 mm -> analytic clearance = 3.0 - 3.5 - 0.25 = -0.75 mm
-            # (or conservative max-collar envelope 3.0 - 4.0 - 0.25 = -1.25 mm). Both are strictly < -0.70 mm!
             assert cand.metrics["clearance_canal_path_mm"] <= -0.75 + 1e-6
             assert _decide_single(cand, rules, keys[-1]).presented == []
 
-            # 2) Returned Candidate.plan binds complete collar & apex profile for downstream replay
-            assert getattr(cand.plan, "platform_diameter_mm", None) == pytest.approx(8.0)
-            assert getattr(cand.plan, "collar_height_mm", None) == pytest.approx(2.0)
-            assert getattr(cand.plan, "apex_diameter_mm", None) == pytest.approx(3.0)
-            assert getattr(cand.plan, "apical_diameter_mm", None) == pytest.approx(3.0)
-            assert getattr(cand.plan, "apical_dome_height_mm", None) == pytest.approx(0.0)
-            bound_spec = getattr(cand.plan, "implant_spec", None)
+            # 2) Returned Candidate.plan declares real ImplantPlan profile fields surviving replace/to_dict/from_dict/eq/hash
+            assert cand.plan.platform_diameter_mm == pytest.approx(8.0)
+            assert cand.plan.collar_height_mm == pytest.approx(2.0)
+            assert cand.plan.apex_diameter_mm == pytest.approx(3.0)
+            assert cand.plan.apical_diameter_mm == pytest.approx(3.0)
+            assert cand.plan.apical_dome_height_mm == pytest.approx(0.0)
+            replaced_plan = replace(cand.plan, graft_type="gbr", graft_volume_mm3=10.0)
+            assert replaced_plan.platform_diameter_mm == pytest.approx(8.0)
+            assert replaced_plan.collar_height_mm == pytest.approx(2.0)
+            assert replaced_plan.apex_diameter_mm == pytest.approx(3.0)
+            assert replaced_plan.apical_dome_height_mm == pytest.approx(0.0)
+            rt_plan = ImplantPlan.from_dict(cand.plan.to_dict())
+            assert rt_plan == cand.plan and hash(rt_plan) == hash(cand.plan)
+            assert rt_plan.platform_diameter_mm == pytest.approx(8.0)
+            assert rt_plan.collar_height_mm == pytest.approx(2.0)
+            bare_plan = ImplantPlan(
+                "standard", 4.0, 10.0, cand.plan.platform_lps, cand.plan.axis_lps, "none", None, "R"
+            )
+            assert cand.plan != bare_plan
+            assert hash(cand.plan) != hash(bare_plan)
+            assert rev8.implants[0].matches(bare_plan) is False
+            with pytest.raises(CatalogError):
+                rev8.implant_for(bare_plan)
+
+            bound_spec = cand.plan.implant_spec
             assert isinstance(bound_spec, ParametricImplantSpec)
             assert bound_spec.radius_at_depth(0.0) == pytest.approx(4.0)
             assert bound_spec.radius_at_depth(0.5) == pytest.approx(3.5)
             assert ParametricImplantSpec.from_entry(cand.plan).radius_at_depth(0.5) == pytest.approx(3.5)
             assert rev8.implant_for(cand.plan).platform_diameter_mm == pytest.approx(8.0)
 
-            # 3) When V2-164's collar-aware adapter/safety_link is merged, build_candidate replay also rejects
+            # 3) Unconditional build_candidate replay parity across all 9/9 poses (NO skip!)
             replay_cand = build_candidate(
                 "replay",
                 cand.plan,
@@ -931,10 +986,10 @@ def test_p0_07_planner_binds_resolved_collar_profile_onto_plan_and_witnesses_col
                 config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0)),
                 safety=safety,
             )
-            if v2_164_merged:
-                assert replay_cand.metrics["collision_canal"] is True
-                assert replay_cand.metrics["collision_canal_path"] is True
-                assert _decide_single(replay_cand, rules, keys[-1]).presented == []
+            assert replay_cand.metrics["collision_canal"] is True, f"pose {pose_idx} ({mode_name})"
+            assert replay_cand.metrics["clearance_canal_mm"] == pytest.approx(0.0, abs=1e-9)
+            assert replay_cand.metrics["collision_canal_path"] is True
+            assert _decide_single(replay_cand, rules, keys[-1]).presented == []
 
 
 # =============================================================================
@@ -1328,3 +1383,179 @@ def test_p2_02_covariant_surface_sampling_preserves_identical_clearance_and_deci
 
     assert max(mask_clearances) - min(mask_clearances) < 1e-9, f"pose drift: {mask_clearances}"
     assert max(wide_collar_clearances) - min(wide_collar_clearances) < 1e-9, f"wide collar drift: {wide_collar_clearances}"
+
+
+def test_audit_v2174_p2_1_p2_2_ulp_multiple_lengths_replay_and_flush_z0_collar_9_poses() -> None:
+    """AUDIT_V2174 P2-1 & P2-2: L=11.2/9.2 (step=0.2) + build_candidate replay + flush z=0 collar/body invariant across 9/9 poses."""
+    # P2-1: Plain cylinders at ULP-multiple lengths L=11.2 and L=9.2 with step=0.2
+    for length_mm in (11.2, 9.2):
+        planner_vals: list[float] = []
+        adapter_vals: list[float] = []
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            point = lambda xyz: tuple((rot @ np.asarray(xyz, dtype=np.float64) + trans).tolist())
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = rot * 0.25
+            aff[:3, 3] = trans
+            axis = tuple(rot[:, 2].tolist())
+            bl = tuple(rot[:, 0].tolist())
+            vol = _make_volume(aff)
+            canal = np.zeros(vol.data.shape, dtype=bool)
+            canal[20, 40, 52] = True  # single voxel at local [13, 10, 5]
+            lm = LabelMap(canal, aff)
+            it_plain = CatalogItem("M", "X", "R", 4.0, length_mm, "standard", "P")
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol,
+                    platform_lps=point([10.0, 10.0, 5.0]),
+                    axis_lps=axis,
+                    bl_dir_lps=bl,
+                    catalog=(it_plain,),
+                    mandibular_canal=lm,
+                    surface_step_mm=0.2,
+                )
+            ).candidates[0]
+            ac = build_candidate(
+                "replay",
+                pc.plan,
+                vol,
+                {"mandibular_canal": lm},
+                metric_names=("clearance_canal_mm", "collision_canal"),
+                config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 9.0), surface_step_mm=0.2),
+            )
+            assert pc.metrics["clearance_canal_mm"] is not None, (length_mm, pose_idx)
+            assert ac.metrics["clearance_canal_mm"] == pc.metrics["clearance_canal_mm"], (length_mm, pose_idx)
+            planner_vals.append(float(pc.metrics["clearance_canal_mm"]))
+            adapter_vals.append(float(ac.metrics["clearance_canal_mm"]))
+        assert len(set(planner_vals)) == 1, (length_mm, planner_vals)
+        assert planner_vals == adapter_vals
+
+    # P2-1 replay check on W16 P2-02 fixture (build_candidate default step=0.1 across 9/9 poses)
+    replay_p202_vals: list[float] = []
+    for pose_idx, rot, trans in _se3_poses_1000mm():
+        point = lambda xyz: tuple((rot @ np.asarray(xyz, dtype=np.float64) + trans).tolist())
+        aff = np.eye(4, dtype=np.float64)
+        aff[:3, :3] = rot * 0.25
+        aff[:3, 3] = trans
+        axis = tuple(rot[:, 2].tolist())
+        bl = tuple(rot[:, 0].tolist())
+        vol = _make_volume(aff)
+        lm = _line_mask(vol, 13.0, 5.5)
+        pl = ImplantPlan("standard", 4.0, 10.0, point([10.0, 10.0, 5.0]), axis, "none", None, "R")
+        rc = build_candidate(
+            "replay", pl, vol, {"mandibular_canal": lm},
+            metric_names=("clearance_canal_mm", "collision_canal"),
+            config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0)),
+        )
+        replay_p202_vals.append(float(rc.metrics["clearance_canal_mm"]))
+    assert len(set(replay_p202_vals)) == 1, replay_p202_vals
+
+    # P2-2: Flush z_local=0.0 wider-collar (Ø6 H2) AND body-only (Ø4) remain valid & invariant across all 9/9 poses
+    for it_flush in (
+        CatalogItem("M", "X", "R-WIDE", 4.0, 10.0, "standard", "P", apex_diameter_mm=3.0, platform_diameter_mm=6.0, collar_height_mm=2.0),
+        CatalogItem("M", "X", "R-BODY", 4.0, 10.0, "standard", "P"),
+    ):
+        z0_results: list[tuple[Any, Any]] = []
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            point = lambda xyz: tuple((rot @ np.asarray(xyz, dtype=np.float64) + trans).tolist())
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = rot * 0.25
+            aff[:3, 3] = trans
+            axis = tuple(rot[:, 2].tolist())
+            bl = tuple(rot[:, 0].tolist())
+            vol = _make_volume(aff)
+            canal = np.zeros(vol.data.shape, dtype=bool)
+            canal[20, 40, 64] = True  # [16, 10, 5]
+            lm = LabelMap(canal, aff)
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol,
+                    platform_lps=point([10.0, 10.0, 0.0]),
+                    axis_lps=axis,
+                    bl_dir_lps=bl,
+                    catalog=(it_flush,),
+                    mandibular_canal=lm,
+                    surface_step_mm=0.25,
+                )
+            ).candidates[0]
+            assert pc.metrics["clearance_canal_mm"] is not None, (it_flush.ref, pose_idx)
+            assert pc.metrics["collision_canal"] is False, (it_flush.ref, pose_idx)
+            assert pc.metrics["bone_containment_ratio"] is not None, (it_flush.ref, pose_idx)
+            z0_results.append((pc.metrics["clearance_canal_mm"], pc.metrics["collision_canal"]))
+        assert len(set(z0_results)) == 1, (it_flush.ref, z0_results)
+
+
+def test_audit_v2174_p3_1_duck_review_collar_none_and_p3_2_real_seg_non_dict_manifest(tmp_path: Path) -> None:
+    """AUDIT_V2174 P3-1 (duck-typed review collar_height_mm=None) & P3-2 (non-dict sha256/info -> RealSampleError)."""
+    # P3-1: Duck-typed review exposing collar_height_mm=None against explicit collar_height_mm=2.0 raises SafetyLinkError
+    class _DuckNullCollarReview:
+        ref = "R"
+        diameter_mm = 4.0
+        apex_diameter_mm = 3.0
+        length_mm = 10.0
+        platform_diameter_mm = 4.0
+        collar_height_mm = None
+
+        def matches(self, plan: Any) -> bool:
+            return (self.ref, self.diameter_mm, self.length_mm) == (
+                plan.catalog_ref, plan.diameter_mm, plan.length_mm
+            )
+
+    vol = _make_volume(np.diag([0.25, 0.25, 0.25, 1.0]))
+    rev_duck = CatalogReview("1", (), (_DuckNullCollarReview(),), (), None, None)  # type: ignore[arg-type]
+    it_collar = CatalogItem(
+        "M", "X", "R", 4.0, 10.0, "standard", "P",
+        apex_diameter_mm=3.0, platform_diameter_mm=4.0, collar_height_mm=2.0,
+    )
+    with pytest.raises(SafetyLinkError, match="collar_height_mm"):
+        plan_with_diagnostics(
+            _make_planner_input(
+                vol=vol,
+                platform_lps=(10.0, 10.0, 5.0),
+                axis_lps=(0.0, 0.0, 1.0),
+                bl_dir_lps=(1.0, 0.0, 0.0),
+                catalog=(it_collar,),
+                safety=SafetyLinkConfig(catalog_review=rev_duck),
+            )
+        )
+
+    # P3-2: Malformed non-dict manifest["sha256"] and meta["info"] raise RealSampleError (not AttributeError/KeyError)
+    bdir = tmp_path / "bundle_p32"
+    bdir.mkdir()
+    (bdir / "arrays.npz").write_bytes(b"dummy")
+    (bdir / "meta.json").write_text(json.dumps({"case_id": "SYN-1", "case_key": "k1", "info": None}), encoding="utf-8")
+    (bdir / "seg.npz").write_bytes(b"dummy")
+    (bdir / "seg_meta.json").write_text(json.dumps({"review_status": "draft_ai", "model_version": "m1"}), encoding="utf-8")
+    (bdir / "manifest.json").write_text(json.dumps({"sha256": None}), encoding="utf-8")
+    with pytest.raises(RealSampleError, match="sha256"):
+        rs.load_segmentation(bdir)
+
+    # Valid sha256 dict, but meta["info"] is null -> RealSampleError
+    meta_bytes = (bdir / "meta.json").read_bytes()
+    arr_bytes = (bdir / "arrays.npz").read_bytes()
+    seg_bytes = (bdir / "seg.npz").read_bytes()
+    seg_meta_dict = {
+        "case_id": "SYN-1",
+        "case_key": "k1",
+        "volume_sha256": hashlib.sha256(arr_bytes).hexdigest(),
+        "meta_sha256": hashlib.sha256(meta_bytes).hexdigest(),
+        "input_sha256": "abc123",
+        "mask_sha256": hashlib.sha256(seg_bytes).hexdigest(),
+        "review_status": "draft_ai",
+        "model_version": "m1",
+    }
+    seg_meta_bytes = json.dumps(seg_meta_dict).encode("utf-8")
+    (bdir / "seg_meta.json").write_bytes(seg_meta_bytes)
+    (bdir / "manifest.json").write_text(
+        json.dumps({
+            "seg_input_sha256": "abc123",
+            "sha256": {
+                "meta.json": hashlib.sha256(meta_bytes).hexdigest(),
+                "arrays.npz": hashlib.sha256(arr_bytes).hexdigest(),
+                "seg.npz": hashlib.sha256(seg_bytes).hexdigest(),
+                "seg_meta.json": hashlib.sha256(seg_meta_bytes).hexdigest(),
+            },
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(RealSampleError, match="info"):
+        rs.load_segmentation(bdir)

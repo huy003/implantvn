@@ -85,10 +85,10 @@ from ivn.geom.batch import BatchClearanceEvaluator
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
     _DEFAULT_SURFACE_STEP_MM,
+    _covariant_implant_surface_in_volume,
     CroppedOccupancy,
     Implant,
     clearance_to_structure,
-    implant_surface_points,
     planned_augmentation,
     width_deficit,
     width_profile,
@@ -105,9 +105,8 @@ from ivn.safety_link import (
     SafetyLinkConfig,
     _cap_effective_mm,
     _resolve_envelope_dims,
-    drill_envelope_diameter_mm,
-    drill_tip_extent_mm,
     measure_safety,
+    resolve_drill_envelope_mm,
 )
 from ivn.sinus import (
     SinusError,
@@ -198,6 +197,11 @@ class AdapterMeasurementConfig:
     bl_dir_lps: tuple[float, float, float]
     depths_mm: tuple[float, ...]
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> AdapterMeasurementConfig:
+        if cls is AdapterMeasurementConfig and (len(args) >= 5 or "surface_step_mm" in kwargs):
+            return object.__new__(_SteppedAdapterMeasurementConfig)
+        return object.__new__(cls)
+
     def __init__(
         self,
         error_budget_mm: float,
@@ -244,6 +248,16 @@ class AdapterMeasurementConfig:
             f"min_wall_mm={self.min_wall_mm!r}, bl_dir_lps={self.bl_dir_lps!r}, "
             f"depths_mm={self.depths_mm!r}, surface_step_mm={self.surface_step_mm!r})"
         )
+
+
+@dataclass(frozen=True, eq=False)
+class _SteppedAdapterMeasurementConfig(AdapterMeasurementConfig):
+    """Frozen dataclass carrying explicit ``surface_step_mm`` across ``replace``/``asdict``/``copy`` (AUDIT-V2164R2 P2-3)."""
+
+    surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> _SteppedAdapterMeasurementConfig:
+        return object.__new__(cls)
 
 
 # ---------------------------------------------------------------------------
@@ -505,15 +519,14 @@ def _cylinder_in_fov_analytic(
     if not np.all(np.isfinite(ends)):
         return False
     g = inv_affine[:3, :3]
-    g_norm2 = np.sum(g * g, axis=1)
-    g_dot_u = g @ u
-    radial_idx = float(radius_mm) * np.sqrt(np.maximum(0.0, g_norm2 - g_dot_u * g_dot_u))
+    g_norm = np.linalg.norm(g, axis=1)
+    radial_idx = float(radius_mm) * np.linalg.norm(np.cross(g, u), axis=1)
     nk, nj, ni = vol_shape_kji
     upper_idx = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
     lo_margin_idx = np.min(ends, axis=0) - radial_idx
     hi_margin_idx = upper_idx - (np.max(ends, axis=0) + radial_idx)
     min_margin_idx = np.minimum(lo_margin_idx, hi_margin_idx)
-    inv_gnorm = 1.0 / np.sqrt(np.maximum(1e-30, g_norm2))
+    inv_gnorm = 1.0 / np.maximum(1e-15, g_norm)
     gap_mm = float(np.min(min_margin_idx * inv_gnorm))
     return math.isfinite(gap_mm) and gap_mm >= -1e-12
 
@@ -530,8 +543,8 @@ def _implant_in_fov(
         imp.entry_lps, imp.apex_lps, 0.5 * imp.diameter_mm, volume.data.shape, inv_aff
     ):
         return False
-    pts = implant_surface_points(imp, step_mm=surface_step_mm)
-    ijk = volume.lps_to_index(pts)
+    vol_aff = np.asarray(volume.affine, dtype=np.float64)
+    _, ijk = _covariant_implant_surface_in_volume(imp, vol_aff, volume.spacing, surface_step_mm)
     nk, nj, ni = volume.data.shape
     shape_max = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
     return bool(np.all(ijk >= -1e-12) and np.all(ijk <= shape_max + 1e-12))
@@ -547,33 +560,16 @@ def _eval_structure_clearance(
     surface_step_mm: float,
     evaluator_cache: dict[str, BatchClearanceEvaluator],
 ) -> dict[str, Any]:
-    """Evaluate K7 risk-structure clearance at ``surface_step_mm`` (exact parity with ``ivn.planner``)."""
-    if math.isclose(surface_step_mm, _DEFAULT_SURFACE_STEP_MM, rel_tol=0.0, abs_tol=1e-12):
-        return clearance_to_structure(
-            imp,
-            struct_lm,
-            volume,
-            error_budget_mm=error_budget_mm,
-            structure_name=structure_name,
-        )
-    ev = evaluator_cache.get(structure_name)
-    if ev is None:
-        nk, nj, ni = volume.data.shape
-        ev = BatchClearanceEvaluator(
-            struct_lm,
-            volume,
-            ((0, 0, 0), (ni, nj, nk)),
-            structure_name=structure_name,
-        )
-        evaluator_cache[structure_name] = ev
-    pts = implant_surface_points(imp, step_mm=surface_step_mm)
-    ijk = volume.lps_to_index(pts)
-    return ev.measure(
+    """Evaluate K7 risk-structure clearance at ``surface_step_mm`` (exact SE(3) & fallback parity with ``ivn.planner``)."""
+    del evaluator_cache
+    return clearance_to_structure(
         imp,
+        struct_lm,
+        volume,
         error_budget_mm=error_budget_mm,
-        surface_pts=pts,
-        ijk_pts=ijk,
+        structure_name=structure_name,
         surface_step_mm=surface_step_mm,
+        covariant=True,
     )
 
 
@@ -775,6 +771,9 @@ def build_candidate(
         explicit_apex_mm is not None
         or explicit_plat_mm is not None
         or explicit_collar_mm is not None
+        or getattr(plan, "apex_diameter_mm", None) is not None
+        or getattr(plan, "platform_diameter_mm", None) is not None
+        or getattr(plan, "collar_height_mm", None) is not None
         or (safety is not None and safety.catalog_review is not None)
     ):
         env_diameter_mm, resolved_apex_mm, resolved_plat_mm, resolved_collar_mm = _resolve_envelope_dims(
@@ -1011,17 +1010,20 @@ def build_candidate(
         drill_mask_enabled = bool(mask_canal_supplied and drill_enabled)
         drill_in_fov = True
         drill_imp: Implant | None = None
+        drill_env_diam: float | None = None
         if drill_enabled:
             assert safety is not None and safety.canal is not None and safety.canal.drill is not None
             drill_cfg = safety.canal.drill
-            drill_ext, _ = drill_tip_extent_mm(plan, drill_cfg)
+            drill_ext, drill_diam, _ = resolve_drill_envelope_mm(
+                plan,
+                drill_cfg,
+                config=safety,
+                apex_diameter_mm=resolved_apex_mm,
+                platform_diameter_mm=resolved_plat_mm,
+                collar_height_mm=resolved_collar_mm,
+            )
             if drill_ext is not None:
-                drill_diam = drill_envelope_diameter_mm(
-                    plan,
-                    drill_cfg,
-                    apex_diameter_mm=resolved_apex_mm,
-                    platform_diameter_mm=resolved_plat_mm,
-                )
+                drill_env_diam = drill_diam
                 p = plan.platform_lps
                 ax = plan.axis_lps
                 drill_apex_lps = (
@@ -1087,6 +1089,8 @@ def build_candidate(
             drill_mask_canal_effective_mm=dm_eff,
             drill_mask_canal_collision=dm_col,
             drill_mask_canal_supplied=drill_mask_enabled,
+            drill_mask_envelope_diameter_mm=drill_env_diam if drill_mask_enabled else None,
+            body_in_fov=body_in_fov,
             drill_in_fov=drill_in_fov,
             apex_diameter_mm=resolved_apex_mm,
             platform_diameter_mm=resolved_plat_mm,

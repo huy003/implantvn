@@ -22,7 +22,7 @@ Metric tùy chọn (tên không nằm trong ``CANONICAL_METRIC_NAMES`` cũ để
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 import numpy as np
@@ -304,15 +304,59 @@ def _resolve_catalog_and_apex(
     plan_body_d = _finite(plan.diameter_mm, "plan.diameter_mm", positive=True)
     plan_len = _finite(plan.length_mm, "plan.length_mm", positive=True)
 
+    plan_apex_raw = getattr(plan, "apex_diameter_mm", None)
+    plan_apex_d: Optional[float] = (
+        _finite(plan_apex_raw, "plan.apex_diameter_mm", positive=True)
+        if plan_apex_raw is not None
+        else None
+    )
+    plan_plat_raw = getattr(plan, "platform_diameter_mm", None)
+    plan_plat_d: Optional[float] = (
+        _finite(plan_plat_raw, "plan.platform_diameter_mm", positive=True)
+        if plan_plat_raw is not None
+        else None
+    )
+    plan_collar_raw = getattr(plan, "collar_height_mm", None)
+    plan_collar_h: Optional[float] = (
+        _validate_collar_height(plan_collar_raw, "plan.collar_height_mm", plan_len)
+        if plan_collar_raw is not None
+        else None
+    )
+
     explicit_apex_d: Optional[float] = None
     if apex_diameter_mm is not None:
         explicit_apex_d = _finite(apex_diameter_mm, "apex_diameter_mm", positive=True)
+        if plan_apex_d is not None and not math.isclose(explicit_apex_d, plan_apex_d, rel_tol=1e-9, abs_tol=1e-9):
+            raise SafetyLinkError("apex_diameter_mm không khớp plan.apex_diameter_mm")
     explicit_plat_d: Optional[float] = None
     if platform_diameter_mm is not None:
         explicit_plat_d = _finite(platform_diameter_mm, "platform_diameter_mm", positive=True)
+        if plan_plat_d is not None and not math.isclose(explicit_plat_d, plan_plat_d, rel_tol=1e-9, abs_tol=1e-9):
+            raise SafetyLinkError("platform_diameter_mm không khớp plan.platform_diameter_mm")
     explicit_collar_h: Optional[float] = None
     if collar_height_mm is not None:
         explicit_collar_h = _validate_collar_height(collar_height_mm, "collar_height_mm", plan_len)
+        if plan_collar_h is not None and not math.isclose(explicit_collar_h, plan_collar_h, rel_tol=1e-9, abs_tol=1e-9):
+            raise SafetyLinkError("collar_height_mm không khớp plan.collar_height_mm")
+
+    supplied_apex_d: Optional[float] = explicit_apex_d if explicit_apex_d is not None else plan_apex_d
+    supplied_plat_d: Optional[float] = explicit_plat_d if explicit_plat_d is not None else plan_plat_d
+    supplied_collar_h: Optional[float] = explicit_collar_h if explicit_collar_h is not None else plan_collar_h
+
+    # Reconcile explicit kwargs onto a copy for CatalogReview matching (only when caller explicitly passed them).
+    match_plan = plan
+    replace_kwargs: Dict[str, Any] = {}
+    if plan_apex_d is None and explicit_apex_d is not None:
+        replace_kwargs["apex_diameter_mm"] = explicit_apex_d
+    if plan_plat_d is None and explicit_plat_d is not None:
+        replace_kwargs["platform_diameter_mm"] = explicit_plat_d
+    if plan_collar_h is None and explicit_collar_h is not None:
+        replace_kwargs["collar_height_mm"] = explicit_collar_h
+    if replace_kwargs:
+        try:
+            match_plan = replace(plan, **replace_kwargs)
+        except Exception as exc:
+            raise SafetyLinkError(str(exc)) from exc
 
     item = None
     item_apex_d: Optional[float] = None
@@ -339,16 +383,16 @@ def _resolve_catalog_and_apex(
             try:
                 if config.canal is not None and config.canal.drill is not None:
                     drill = config.canal.drill
-                    item = check_catalog_drill(review, plan, drill.sleeve, drill.kit)
+                    item = check_catalog_drill(review, match_plan, drill.sleeve, drill.kit)
                 else:
-                    item = review.implant_for(plan)
+                    item = review.implant_for(match_plan)
             except (CatalogError, GuideError, TypeError, AttributeError) as exc:
                 raise SafetyLinkError(str(exc)) from exc
 
             matching: list = []
             for idx, row, dims in validated_rows:
                 try:
-                    is_match = bool(row.matches(plan))
+                    is_match = bool(row.matches(match_plan))
                 except Exception as exc:
                     raise SafetyLinkError(f"catalog_review.implants[{idx}].matches lỗi: {exc}") from exc
                 if is_match:
@@ -401,19 +445,19 @@ def _resolve_catalog_and_apex(
             item_apex_d = first_apex_d
             item_plat_d = first_plat_d
             item_collar_h = first_collar_h
-            if explicit_apex_d is not None:
-                if not math.isclose(item_apex_d, explicit_apex_d, rel_tol=1e-9, abs_tol=1e-9):
+            if supplied_apex_d is not None:
+                if not math.isclose(item_apex_d, supplied_apex_d, rel_tol=1e-9, abs_tol=1e-9):
                     raise SafetyLinkError("apex_diameter_mm không khớp catalog_review")
-            if item_plat_d is not None and explicit_plat_d is not None:
-                if not math.isclose(item_plat_d, explicit_plat_d, rel_tol=1e-9, abs_tol=1e-9):
+            if item_plat_d is not None and supplied_plat_d is not None:
+                if not math.isclose(item_plat_d, supplied_plat_d, rel_tol=1e-9, abs_tol=1e-9):
                     raise SafetyLinkError("platform_diameter_mm không khớp catalog_review")
-            if item_collar_h is not None and explicit_collar_h is not None:
-                if not math.isclose(item_collar_h, explicit_collar_h, rel_tol=1e-9, abs_tol=1e-9):
+            if item_collar_h is not None and supplied_collar_h is not None:
+                if not math.isclose(item_collar_h, supplied_collar_h, rel_tol=1e-9, abs_tol=1e-9):
                     raise SafetyLinkError("collar_height_mm không khớp catalog_review")
 
-    eff_apex_d: Optional[float] = item_apex_d if item is not None else explicit_apex_d
-    eff_plat_d: Optional[float] = item_plat_d if item_plat_d is not None else explicit_plat_d
-    eff_collar_h: Optional[float] = item_collar_h if item_collar_h is not None else explicit_collar_h
+    eff_apex_d: Optional[float] = item_apex_d if item is not None else supplied_apex_d
+    eff_plat_d: Optional[float] = item_plat_d if item_plat_d is not None else supplied_plat_d
+    eff_collar_h: Optional[float] = item_collar_h if item_collar_h is not None else supplied_collar_h
 
     # AUDIT-V2168 P0-02 / AUDIT-V2164R P0-2: Any platform_diameter_mm differing from body diameter_mm
     # requires positive collar_height_mm > 0.
@@ -423,7 +467,7 @@ def _resolve_catalog_and_apex(
                 "collar_height_mm phải > 0 khi platform_diameter_mm (%r) khác plan.diameter_mm (%r)"
                 % (eff_plat_d, plan_body_d)
             )
-    return item, explicit_apex_d, eff_apex_d, explicit_plat_d, eff_plat_d, explicit_collar_h, eff_collar_h
+    return item, supplied_apex_d, eff_apex_d, supplied_plat_d, eff_plat_d, supplied_collar_h, eff_collar_h
 
 
 def _resolve_envelope_dims(
@@ -508,16 +552,32 @@ def drill_envelope_diameter_mm(
         raise SafetyLinkError("drill: cần DrillSafetyConfig")
     # P2-2: Always validate apex_diameter_mm and platform_diameter_mm even when drill.drill_diameter_mm is set.
     plan_d = _finite(plan.diameter_mm, "plan.diameter_mm", positive=True)
+    plan_ap_raw = getattr(plan, "apex_diameter_mm", None)
+    plan_ap_d: Optional[float] = (
+        _finite(plan_ap_raw, "plan.apex_diameter_mm", positive=True)
+        if plan_ap_raw is not None
+        else None
+    )
+    plan_plat_raw = getattr(plan, "platform_diameter_mm", None)
+    plan_plat_d: Optional[float] = (
+        _finite(plan_plat_raw, "plan.platform_diameter_mm", positive=True)
+        if plan_plat_raw is not None
+        else None
+    )
     ap_d: Optional[float] = (
         _finite(apex_diameter_mm, "apex_diameter_mm", positive=True)
         if apex_diameter_mm is not None
-        else None
+        else plan_ap_d
     )
+    if apex_diameter_mm is not None and plan_ap_d is not None and not math.isclose(ap_d, plan_ap_d, rel_tol=1e-9, abs_tol=1e-9):  # type: ignore[arg-type]
+        raise SafetyLinkError("apex_diameter_mm không khớp plan.apex_diameter_mm")
     plat_d: Optional[float] = (
         _finite(platform_diameter_mm, "platform_diameter_mm", positive=True)
         if platform_diameter_mm is not None
-        else None
+        else plan_plat_d
     )
+    if platform_diameter_mm is not None and plan_plat_d is not None and not math.isclose(plat_d, plan_plat_d, rel_tol=1e-9, abs_tol=1e-9):  # type: ignore[arg-type]
+        raise SafetyLinkError("platform_diameter_mm không khớp plan.platform_diameter_mm")
     if drill.drill_diameter_mm is not None:
         return float(drill.drill_diameter_mm)
     dims = [plan_d]
@@ -526,6 +586,34 @@ def drill_envelope_diameter_mm(
     if plat_d is not None:
         dims.append(plat_d)
     return float(max(dims))
+
+
+def resolve_drill_envelope_mm(
+    plan: ImplantPlan,
+    drill: DrillSafetyConfig,
+    *,
+    config: Optional[SafetyLinkConfig] = None,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: Optional[float] = None,
+) -> Tuple[Optional[float], float, str]:
+    """Single source of truth resolving ``(extent_mm, envelope_diameter_mm, reason)`` for ROI, FOV, path & mask."""
+    _, _, eff_apex_d, _, eff_plat_d, _, _ = _resolve_catalog_and_apex(
+        plan,
+        config,
+        apex_diameter_mm=apex_diameter_mm,
+        platform_diameter_mm=platform_diameter_mm,
+        collar_height_mm=collar_height_mm,
+        require_kit_review=False,
+    )
+    diam = drill_envelope_diameter_mm(
+        plan,
+        drill,
+        apex_diameter_mm=eff_apex_d,
+        platform_diameter_mm=eff_plat_d,
+    )
+    extent, reason = drill_tip_extent_mm(plan, drill)
+    return extent, diam, reason
 
 
 def drill_tip_extent_mm(plan: ImplantPlan, drill: DrillSafetyConfig) -> Tuple[Optional[float], str]:
@@ -561,6 +649,8 @@ def measure_safety(
     drill_mask_canal_effective_mm: Optional[float] = None,
     drill_mask_canal_collision: Optional[bool] = None,
     drill_mask_canal_supplied: bool = False,
+    drill_mask_envelope_diameter_mm: Optional[float] = None,
+    body_in_fov: bool = True,
     drill_in_fov: bool = True,
     apex_diameter_mm: Optional[float] = None,
     platform_diameter_mm: Optional[float] = None,
@@ -585,6 +675,8 @@ def measure_safety(
         raise SafetyLinkError("mask_canal_supplied: cần bool")
     if not isinstance(drill_mask_canal_supplied, bool):
         raise SafetyLinkError("drill_mask_canal_supplied: cần bool")
+    if not isinstance(body_in_fov, bool):
+        raise SafetyLinkError("body_in_fov: cần bool")
     if not isinstance(drill_in_fov, bool):
         raise SafetyLinkError("drill_in_fov: cần bool")
     (
@@ -665,7 +757,7 @@ def measure_safety(
             raise SafetyLinkError(
                 "mask_canal_collision=True mâu thuẫn với mask_canal_mm=%r > 0" % (m_raw,)
             )
-        if m_eff is not None and m_eff > -budget + 1e-3 + 1e-9:
+        if m_eff is not None and (m_eff > 0.0 or m_eff > -budget + 1e-3 + 1e-9):
             raise SafetyLinkError(
                 "mask_canal_effective_mm (%r) mâu thuẫn với mask_canal_collision=True (vượt -error_budget_mm=%r)"
                 % (m_eff, -budget)
@@ -677,6 +769,8 @@ def measure_safety(
             mval = None
         elif m_raw is not None:
             mval = _cap_effective_mm(m_raw, m_eff, budget)
+        elif m_col is True:
+            mval = _cap_effective_mm(0.0, m_eff, budget)
         else:
             mval = m_eff
 
@@ -713,7 +807,7 @@ def measure_safety(
                 "drill_mask_canal_collision=True mâu thuẫn với drill_mask_canal_mm=%r > 0"
                 % (dm_val,)
             )
-        if dm_eff is not None and dm_eff > -budget + 1e-3 + 1e-9:
+        if dm_eff is not None and (dm_eff > 0.0 or dm_eff > -budget + 1e-3 + 1e-9):
             raise SafetyLinkError(
                 "drill_mask_canal_effective_mm (%r) mâu thuẫn với drill_mask_canal_collision=True "
                 "(vượt -error_budget_mm=%r)" % (dm_eff, -budget)
@@ -722,6 +816,40 @@ def measure_safety(
         raise SafetyLinkError(
             "drill_mask_canal_supplied=False mâu thuẫn với tham số drill_mask_canal_* đã truyền"
         )
+    drill_configured = config.canal is not None and config.canal.drill is not None
+    if not drill_configured and (
+        drill_mask_canal_supplied or dm_any_arg or drill_mask_envelope_diameter_mm is not None
+    ):
+        raise SafetyLinkError(
+            "tham số drill_mask_canal_* không hợp lệ khi cấu hình không bật mũi khoan (canal.drill=None)"
+        )
+    if drill_mask_envelope_diameter_mm is not None:
+        supplied_drill_env_d = _finite(
+            drill_mask_envelope_diameter_mm, "drill_mask_envelope_diameter_mm", positive=True
+        )
+        assert config.canal is not None and config.canal.drill is not None
+        expected_drill_env_d = drill_envelope_diameter_mm(
+            plan,
+            config.canal.drill,
+            apex_diameter_mm=eff_apex_d,
+            platform_diameter_mm=eff_plat_d,
+        )
+        if not math.isclose(supplied_drill_env_d, expected_drill_env_d, rel_tol=1e-9, abs_tol=1e-9):
+            raise SafetyLinkError(
+                "drill_mask_envelope_diameter_mm (%r) không khớp đường kính bao mũi khoan đã đối chiếu (%r)"
+                % (supplied_drill_env_d, expected_drill_env_d)
+            )
+    elif drill_configured and (drill_mask_canal_supplied or dm_any_arg):
+        assert config.canal is not None and config.canal.drill is not None
+        if config.canal.drill.drill_diameter_mm is None:
+            if eff_apex_d is not None and eff_apex_d > plan_body_d and explicit_apex_d is None:
+                raise SafetyLinkError(
+                    "thiếu apex_diameter_mm khớp đường kính bao mũi khoan cho implant có chóp rộng hơn đường kính thân"
+                )
+            if eff_plat_d is not None and eff_plat_d > plan_body_d and explicit_plat_d is None:
+                raise SafetyLinkError(
+                    "thiếu platform_diameter_mm khớp đường kính bao mũi khoan cho implant có cổ rộng hơn đường kính thân"
+                )
 
     has_collar = eff_collar_h is not None and eff_collar_h > 0.0
     has_wider_collar = has_collar and eff_plat_d is not None and eff_plat_d > plan_body_d
@@ -754,33 +882,39 @@ def measure_safety(
             eff_sources.append(mval)
 
         # 1. thân implant (+ cổ mở rộng nếu có) ↔ đường ống (cận dưới bảo thủ, KHÔNG dùng clearance_estimate_mm)
-        try:
-            implant = _implant_of(plan, eff_apex_d)
-            res = implant_canal_clearance_from_implant(path, implant)
-            path_clr = float(res.clearance_mm)
-            path_col = bool(res.collides)
-            if has_wider_collar:
-                assert eff_plat_d is not None and eff_collar_h is not None
-                collar_res = implant_canal_clearance_mm(
-                    path,
-                    platform_lps=plan.platform_lps,
-                    axis=plan.axis_lps,
-                    length_mm=eff_collar_h,
-                    radius_mm=0.5 * eff_plat_d,
-                    apex_radius_mm=0.5 * plan_body_d,
-                )
-                path_clr = min(path_clr, float(collar_res.clearance_mm))
-                path_col = bool(path_col or collar_res.collides)
-        except GeometryError as exc:
+        if not body_in_fov:
             for k in CANAL_PATH_METRICS:
                 out[k] = None
-                why[k] = "không đo được khoảng cách thân implant–ống: %s" % exc
+                why[k] = "thân implant nằm (một phần) ngoài FOV — không đo"
             eff_sources.append(None)
         else:
-            out["clearance_canal_path_mm"] = path_clr
-            out["clearance_canal_path_effective_mm"] = path_clr - budget
-            out["collision_canal_path"] = path_col
-            eff_sources.append(out["clearance_canal_path_effective_mm"])
+            try:
+                implant = _implant_of(plan, eff_apex_d)
+                res = implant_canal_clearance_from_implant(path, implant)
+                path_clr = float(res.clearance_mm)
+                path_col = bool(res.collides)
+                if has_wider_collar:
+                    assert eff_plat_d is not None and eff_collar_h is not None
+                    collar_res = implant_canal_clearance_mm(
+                        path,
+                        platform_lps=plan.platform_lps,
+                        axis=plan.axis_lps,
+                        length_mm=eff_collar_h,
+                        radius_mm=0.5 * eff_plat_d,
+                        apex_radius_mm=0.5 * plan_body_d,
+                    )
+                    path_clr = min(path_clr, float(collar_res.clearance_mm))
+                    path_col = bool(path_col or collar_res.collides)
+            except GeometryError as exc:
+                for k in CANAL_PATH_METRICS:
+                    out[k] = None
+                    why[k] = "không đo được khoảng cách thân implant–ống: %s" % exc
+                eff_sources.append(None)
+            else:
+                out["clearance_canal_path_mm"] = path_clr
+                out["clearance_canal_path_effective_mm"] = path_clr - budget
+                out["collision_canal_path"] = path_col
+                eff_sources.append(out["clearance_canal_path_effective_mm"])
 
         # 2. mũi khoan tới đầu mũi (đường ống VÀ mask ống nếu đã cấp; phải nằm trọn trong FOV nếu đã kiểm)
         if canal.drill is not None:
@@ -839,7 +973,10 @@ def measure_safety(
                         why[k] = fail_why
                 else:
                     out_d_val = min(d_val, dm_val)
-                    out_d_eff = min(d_val - budget, _cap_effective_mm(dm_val, dm_eff, budget))
+                    out_d_eff = min(
+                        d_val - budget,
+                        _cap_effective_mm(0.0 if dm_col else dm_val, dm_eff, budget),
+                    )
                     out_d_col = bool(d_col or dm_col)
             else:
                 out_d_val = d_val
@@ -1049,5 +1186,6 @@ __all__ = [
     "drill_tip_extent_mm",
     "measure_safety",
     "require_constraints_for",
+    "resolve_drill_envelope_mm",
     "resolve_envelope_diameter_mm",
 ]

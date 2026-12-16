@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 import json
 import math
@@ -36,6 +37,7 @@ from .phi_f06_guard import (
     _PHI_SSN_RE as _GUARD_SSN_RE,
     _PHI_STRIPPED_MARKER_RE as _GUARD_PHI_STRIPPED_RE,
     _SEP_STRIP_RE as _GUARD_SEP_STRIP_RE,
+    _has_non_latin_script_letter as _guard_has_non_latin_script_letter,
 )
 
 REQUIRED_UNIT = "mm"
@@ -569,14 +571,32 @@ class ReviewedImplant:
             return False
         if (self.ref, self.diameter_mm, self.length_mm) != (p_ref, p_diam, p_len):
             return False
-        for aliases, expected in (
-            (("apex_diameter_mm", "apical_diameter_mm"), self.apex_diameter_mm),
-            (("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"), self.platform_diameter_mm),
-            (("collar_height_mm", "neck_height_mm"), self.collar_height_mm),
-            (("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"), self.apical_dome_height_mm),
+        # Require explicit matching profile dims whenever the reviewed implant carries
+        # non-default coronal collar/platform or apical dome geometry (AUDIT_V2174 P0-1).
+        for aliases, expected, required in (
+            (("apex_diameter_mm", "apical_diameter_mm"), self.apex_diameter_mm, False),
+            (
+                ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+                self.platform_diameter_mm,
+                self.platform_diameter_mm != self.diameter_mm,
+            ),
+            (
+                ("collar_height_mm", "neck_height_mm"),
+                self.collar_height_mm,
+                (self.collar_height_mm is not None and self.collar_height_mm > 0.0)
+                or (self.platform_diameter_mm != self.diameter_mm),
+            ),
+            (
+                ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+                self.apical_dome_height_mm,
+                self.apical_dome_height_mm is not None and self.apical_dome_height_mm > 0.0,
+            ),
         ):
             has_attr, ok_attr, val_attr = _plan_optional_float(plan, aliases)
-            if has_attr and (not ok_attr or val_attr != expected):
+            if has_attr:
+                if not ok_attr or val_attr != expected:
+                    return False
+            elif required:
                 return False
         return True
 
@@ -957,7 +977,7 @@ _PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
 _PHI_EXTRA_DICOM_TAGS: frozenset[str] = frozenset({
     "RequestedProcedureID",
     "AdmissionID",
@@ -986,8 +1006,8 @@ _PHI_DICOM_MARKER_ALTS: tuple[str, ...] = tuple(
 )
 _PHI_PATIENT_MARKER_RE = re.compile(
     r"(?:^|[\s;,|(\[\"'/])(?:"
-    r"patient(?:[\s_.-]*(?:name|id|code))?"
-    r"|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"patient(?:[\s_.-]*(?:name|id|code|data|info(?:rmation)?|phi|record|identifiers?))?"
+    r"|benh[\s_.-]*nhan|(?:du[\s_.-]*lieu|thong[\s_.-]*tin)[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
     r"|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth|full[\s_.-]*name|medical[\s_.-]*record|national[\s_.-]*id"
     r"|b[._-]?n\.?|m[._-]?r[._-]?n\.?|d[._-]?o[._-]?b\.?|c[._-]?c[._-]?c[._-]?d\.?|c[._-]?m[._-]?n[._-]?d\.?|s[._-]?d[._-]?t\.?|s[._-]?s[._-]?n\.?"
@@ -1063,11 +1083,84 @@ def _normalize_phi_text(text: str) -> str:
     return cleaned.translate(_PHI_DASH_TRANSLATION)
 
 
+_LATIN_SMALL_CAP_AND_MOD_MAP = str.maketrans({
+    0x0131: "i",
+    0x017F: "s",
+    0x0237: "j",
+    0x0251: "a",
+    0x025B: "e",
+    0x0261: "g",
+    0x0262: "g",
+    0x0269: "i",
+    0x026A: "i",
+    0x026F: "m",
+    0x0271: "m",
+    0x0274: "n",
+    0x0275: "o",
+    0x0280: "r",
+    0x028B: "v",
+    0x028F: "y",
+    0x0299: "b",
+    0x029C: "h",
+    0x029F: "l",
+    0x03F2: "c",
+    0x03F9: "C",
+    0x1D00: "a",
+    0x1D01: "ae",
+    0x1D04: "c",
+    0x1D05: "d",
+    0x1D06: "d",
+    0x1D07: "e",
+    0x1D0A: "j",
+    0x1D0B: "k",
+    0x1D0D: "m",
+    0x1D0F: "o",
+    0x1D10: "o",
+    0x1D15: "ou",
+    0x1D18: "p",
+    0x1D1B: "t",
+    0x1D1C: "u",
+    0x1D20: "v",
+    0x1D21: "w",
+    0x1D22: "z",
+    0x1D26: "g",
+    0x1D27: "l",
+    0x1D28: "p",
+    0x1D29: "r",
+    0x1D2B: "l",
+    0x1D7F: "u",
+    0xA730: "f",
+    0xA731: "s",
+    0xA7AF: "q",
+    0xA7FA: "m",
+})
+_LATIN_SMALL_CAP_NAME_RE = re.compile(
+    r"^(?:LATIN LETTER SMALL CAPITAL|MODIFIER LETTER (?:SMALL|CAPITAL)) ([A-Z])$"
+)
+
+
+def _fold_latin_small_caps(text: str) -> str:
+    mapped = text.translate(_LATIN_SMALL_CAP_AND_MOD_MAP)
+    if mapped.isascii():
+        return mapped
+    out: list[str] = []
+    for ch in mapped:
+        if ord(ch) > 127:
+            uname = unicodedata.name(ch, "")
+            m = _LATIN_SMALL_CAP_NAME_RE.match(uname)
+            if m is not None:
+                out.append(m.group(1).lower())
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _fold_phi_text(text: str) -> str:
-    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables + strip NFD combining marks (Mn/Mc/Me)."""
+    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables & Latin small caps + strip combining marks."""
     cleaned = _normalize_phi_text(text)
     cleaned = cleaned.replace("\u0111", "d").replace("\u0110", "D")
     cleaned = cleaned.translate(_PHI_CONFUSABLE_MAP)
+    cleaned = _fold_latin_small_caps(cleaned)
     decomposed = unicodedata.normalize("NFD", cleaned)
     return "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
@@ -1075,12 +1168,12 @@ def _fold_phi_text(text: str) -> str:
 def _looks_like_compact_timestamp(run: str) -> bool:
     if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
         return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
+    year, month, day, hour = int(run[0:4]), int(run[4:6]), int(run[6:8]), int(run[8:10])
+    minute = int(run[10:12]) if len(run) >= 12 else 0
+    second = int(run[12:14]) if len(run) == 14 else 0
+    try:
+        datetime(year, month, day, hour, minute, second)
+    except ValueError:
         return False
     return True
 
@@ -1122,8 +1215,8 @@ _PHI_EXTRA_DICOM_STRIPPED_RE = re.compile(
 )
 _PHI_NEG_DISCLAIMER_RE = re.compile(
     r"(?:"
-    r"\bkhong\s+chua\s+(?:du\s+lieu|thong\s+tin)\s+benh\s+nhan\b"
-    r"|\b(?:never\s+(?:store|include)|no|without|zero)\s+patient\s+(?:phi|data|info(?:rmation)?|identifiers?)\b"
+    r"\bkhong\s+chua\s+(?:du\s+lieu|thong\s+tin)\s+benh\s+nhan\b(?=$|\s*[.),;\]])"
+    r"|\b(?:never\s+(?:store|include)|no|without|zero)\s+patient\s+(?:phi|data|info(?:rmation)?|identifiers?)\b(?=$|\s*[.),;\]])"
     r")",
     re.IGNORECASE,
 )
@@ -1204,6 +1297,8 @@ def _phi_code_for_text(text: str) -> str | None:
     for m in _PHI_ID_RUN_RE.finditer(masked):
         if not _looks_like_compact_timestamp(m.group(0)):
             return "PHI_NATIONAL_ID"
+    if _guard_has_non_latin_script_letter(text) or _guard_has_non_latin_script_letter(cleaned):
+        return "PHI_FORBIDDEN_UNICODE"
     return None
 
 

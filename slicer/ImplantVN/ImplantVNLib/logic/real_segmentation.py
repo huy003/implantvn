@@ -272,7 +272,9 @@ def _loads_strict_json(raw: Any, label: str) -> Dict[str, Any]:
 
 
 def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
-    hashes = man["sha256"]
+    hashes = man.get("sha256")
+    if not isinstance(hashes, dict):
+        raise RealSampleError("manifest.json thiếu hoặc sai kiểu trường sha256")
     for name in ("meta.json", "arrays.npz"):
         if hashes.get(name) != _sha256(d / name):
             raise RealSampleError(f"Sai sha256 volume ở {name}")
@@ -453,7 +455,17 @@ def load_segmentation(
         raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
     check_cancelled(cancel_requested)
     masks = {}
-    dims = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")["info"]["dims_kji"]
+    meta_doc = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
+    info_block = meta_doc.get("info")
+    if not isinstance(info_block, dict):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info")
+    dims = info_block.get("dims_kji")
+    if (
+        not isinstance(dims, (list, tuple))
+        or len(dims) != 3
+        or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in dims)
+    ):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info.dims_kji")
     with np.load(io.BytesIO(payload["seg.npz"]), allow_pickle=False) as npz:
         for name, key in LABEL_TO_MASK_KEY.items():
             field = f"mask__{key}"
