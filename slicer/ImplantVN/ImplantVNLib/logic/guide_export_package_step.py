@@ -29,6 +29,7 @@ from ivn.guide_export_package_qc import (
     SleeveBoreMatchResult,
 )
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
     validate_clean_identifier,
     validate_clean_nested_payload,
@@ -42,13 +43,25 @@ __all__ = [
     "guide_export_package_diagnostics",
 ]
 
-# Bind canonical guards and schema invariants at module load so post-import
-# monkeypatching on ivn.phi_f06_guard or ivn.guide_export_package_qc cannot weaken checks.
+# Bind canonical guards, stdlib primitives, and schema invariants at module load so post-import
+# monkeypatching on json, hashlib, math, unicodedata, ivn.phi_f06_guard, or core QC cannot weaken checks.
 _validate_clean_identifier = validate_clean_identifier
 _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
+_DICOM_GEOMETRY_ALLOWLIST_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(GUIDE_EXPORT_FAILURE_REASON_SET)
+
+_json_dumps = json.dumps
+_sha256 = hashlib.sha256
+_unicodedata_normalize = unicodedata.normalize
+_math_isfinite = math.isfinite
+_math_hypot = math.hypot
+_math_copysign = math.copysign
+_DEDUP_DASH_MAP: Dict[int, str] = str.maketrans(
+    {cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)}
+)
+_PAYLOAD_MAX_NODES = 20_000
 
 _LABEL_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(EmbossedGuideLabelSpec))
 _BOM_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideSleeveBomEntry))
@@ -74,7 +87,7 @@ def _btol(thr: float) -> float:
 
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -83,15 +96,21 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise GuideExportPackageStepError(str(exc)) from None
+    if clean in _DICOM_GEOMETRY_ALLOWLIST_KEYS:
+        raise GuideExportPackageStepError(f"{field_name}: PHI_MARKER_DETECTED")
+    return clean
 
 
 def _normalize_dedup_key(text: str) -> str:
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFC", text)).casefold()
+    norm = _unicodedata_normalize("NFKC", _unicodedata_normalize("NFC", text))
+    return norm.translate(_DEDUP_DASH_MAP).casefold()
 
 
 def _req_float(val: object, label: str) -> float:
-    if type(val) is not float or not math.isfinite(val):
+    if type(val) is not float or not _math_isfinite(val):
         raise GuideExportPackageStepError(f"{label}: INVALID_FLOAT")
+    if val == 0.0 and _math_copysign(1.0, val) < 0.0:
+        raise GuideExportPackageStepError(f"{label}: NEGATIVE_ZERO_REJECTED")
     return val
 
 
@@ -127,13 +146,13 @@ def _check_axis_nonzero(en: Tuple[float, float, float], ex: Tuple[float, float, 
     dx = ex[0] - en[0]
     dy = ex[1] - en[1]
     dz = ex[2] - en[2]
-    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+    if not (_math_isfinite(dx) and _math_isfinite(dy) and _math_isfinite(dz)):
         raise GuideExportPackageStepError(f"{label}: NON_FINITE_AXIS_DELTA")
     scale = max(abs(dx), abs(dy), abs(dz))
-    if not math.isfinite(scale) or scale == 0.0:
+    if not _math_isfinite(scale) or scale == 0.0:
         raise GuideExportPackageStepError(f"{label}: ZERO_LENGTH_AXIS")
-    n_sc = math.hypot(dx / scale, dy / scale, dz / scale)
-    if not math.isfinite(n_sc) or n_sc == 0.0 or not math.isfinite(scale * n_sc):
+    n_sc = _math_hypot(dx / scale, dy / scale, dz / scale)
+    if not _math_isfinite(n_sc) or n_sc == 0.0 or not _math_isfinite(scale * n_sc):
         raise GuideExportPackageStepError(f"{label}: INVALID_AXIS_NORM")
 
 
@@ -199,14 +218,14 @@ def _independent_verdict(
 
 
 def _independent_manifest_sha256(core: Dict[str, Any]) -> str:
-    encoded = json.dumps(
+    encoded = _json_dumps(
         core,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
         ensure_ascii=False,
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return _sha256(encoded).hexdigest()
 
 
 def guide_export_package_diagnostics(
@@ -442,7 +461,7 @@ def guide_export_package_diagnostics(
     f32_ok = _req_bool(raw_qc["stl_float32_safe"], "stl_float32_safe")
     if f32_col < 0 or f32_col > n_f or f32_flp < 0 or f32_flp > n_f:
         raise GuideExportPackageStepError("stl_float32_counts: OUT_OF_RANGE")
-    if f32_ok is not ((f32_col == 0) and (f32_flp == 0) and (not f32_vfl)):
+    if f32_ok and ((f32_col > 0) or (f32_flp > 0) or f32_vfl):
         raise GuideExportPackageStepError("stl_float32_safe: MISMATCH_COUNTS")
 
     vol = _req_float(raw_qc["mesh_volume_mm3"], "mesh_volume_mm3")
@@ -459,15 +478,18 @@ def guide_export_package_diagnostics(
         raise GuideExportPackageStepError("n_open_matched_sleeves: MISMATCH")
 
     open_errs = [row["bore_radius_error_mm"] for row in per_clean if row["bore_open_and_unobstructed"]]
-    exp_max_err = float(max(open_errs)) if open_errs else None
+    exp_max_err = (0.0 if float(max(open_errs)) == 0.0 else float(max(open_errs))) if open_errs else None
     act_max_err = raw_qc["max_bore_radius_error_mm"]
+    act_max_err_val: Optional[float]
     if exp_max_err is None:
         if act_max_err is not None:
             raise GuideExportPackageStepError("max_bore_radius_error_mm: MUST_BE_NONE")
+        act_max_err_val = None
     else:
         act_max_err_f = _req_float(act_max_err, "max_bore_radius_error_mm")
-        if abs(act_max_err_f - exp_max_err) > 1e-12 * max(1.0, exp_max_err):
+        if act_max_err_f != exp_max_err:
             raise GuideExportPackageStepError("max_bore_radius_error_mm: MISMATCH")
+        act_max_err_val = act_max_err_f
 
     mesh_sha = _req_hex64(raw_qc["mesh_sha256"], "mesh_sha256")
     manifest_sha = _req_hex64(raw_qc["manifest_sha256"], "manifest_sha256")
@@ -534,7 +556,7 @@ def guide_export_package_diagnostics(
         "max_extent_mm": ext,
         "n_bom_sleeves": n_bom,
         "n_open_matched_sleeves": n_open,
-        "max_bore_radius_error_mm": exp_max_err,
+        "max_bore_radius_error_mm": act_max_err_val,
         "mesh_sha256": mesh_sha,
         "status": status,
         "passed": passed,
@@ -578,7 +600,7 @@ def guide_export_package_diagnostics(
             "max_extent_mm": ext,
             "n_bom_sleeves": n_bom,
             "n_open_matched_sleeves": n_open,
-            "max_bore_radius_error_mm": exp_max_err,
+            "max_bore_radius_error_mm": act_max_err_val,
         },
         "embossed_label": lbl_clean,
         "thresholds": th_clean,
@@ -601,6 +623,7 @@ def guide_export_package_diagnostics(
     try:
         _validate_clean_nested_payload(
             check_payload,
+            max_nodes=_PAYLOAD_MAX_NODES,
             allow_dicom_geometry_keys=False,
             allow_iso_utc=False,
         )
@@ -608,7 +631,7 @@ def guide_export_package_diagnostics(
         raise GuideExportPackageStepError(str(exc)) from None
 
     try:
-        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        _json_dumps(payload, allow_nan=False, ensure_ascii=False)
     except (TypeError, ValueError):
         raise GuideExportPackageStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
