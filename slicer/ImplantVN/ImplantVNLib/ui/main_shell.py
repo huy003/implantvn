@@ -6,6 +6,7 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 from dataclasses import asdict
@@ -28,10 +29,12 @@ from ..logic.real_sample import REAL_CASE_KEYS, REAL_COMBO_LABELS, real_samples_
 from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import DEMO_MODE_BADGE_VI, EXPORT_BLOCKED_DEMO_VI, ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
-from .chairside_panel import CaseReadinessSummary, build_case_readiness_summary
+from .chairside_panel import CaseReadinessSummary, _sanitize_ui_status_text, build_case_readiness_summary
 from .implant_edit import ImplantEditPanel
 from .guide_window_panel import GuideWindowPanel
 from .ios_close_panel import IOSClosePanel
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def build_verified_drilling_sequence_for_session(
@@ -69,6 +72,7 @@ def build_verified_drilling_sequence_for_session(
             build_drilling_sequence,
         )
         from ivn.guide import LipSpec, SleeveSpec
+        from ivn.real_setup import _check_clinic_catalog_guards, read_json
         from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
 
         from ..logic.real_plan import _verify_real_catalog_match
@@ -96,6 +100,8 @@ def build_verified_drilling_sequence_for_session(
         cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
         if not cat_path.is_file():
             return None
+        raw_catalog = read_json(cat_path)
+        _check_clinic_catalog_guards(raw_catalog)
         meta = load_catalog_metadata(cat_path)
         meta_ver = meta.get("catalog_version")
         if type(meta_ver) is not str or not meta_ver.strip():
@@ -1060,10 +1066,10 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            text = str(message)
+            text = _sanitize_ui_status_text(str(message))
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
-            self._status_label.setText(text)  # nguyên văn (script đọc .text); nhãn bị chặn chiều cao, đủ chữ ở tooltip
+            self._status_label.setText(text)  # đã khử đường dẫn máy trạm/PHI; đủ chữ ở tooltip
             if self.chairside is not None:
                 self.chairside.show_message(text)
 
@@ -1224,7 +1230,8 @@ class ImplantVNShellView:
             self.chairside.prepare_masks()
 
     def _export_blocked_text(self, exc: Exception) -> str:
-        text = f"BLOCKED: {exc}"
+        safe_exc = _sanitize_ui_status_text(str(exc))
+        text = f"BLOCKED: {safe_exc}"
         return text + " | " + EXPORT_BLOCKED_DEMO_VI if self.session.demo_mode else text
 
     def open_drill_protocol(self) -> bool:
@@ -1513,8 +1520,12 @@ class ImplantVNShellView:
             if panel is not None and hasattr(panel, "dispose"):
                 try:
                     panel.dispose()
-                except Exception:  # noqa: BLE001 - dọn dẹp không được làm hỏng việc đóng module
-                    pass
+                except Exception as exc:  # noqa: BLE001 - dọn dẹp không được làm hỏng việc đóng module
+                    _LOGGER.warning(
+                        "ImplantVNShellView.cleanup: %s.dispose failed (%s)",
+                        name,
+                        type(exc).__name__,
+                    )
 
     def refresh(self) -> None:
         """Synchronize UI buttons, read-only guards, layers, and audit log with state."""
@@ -1691,5 +1702,8 @@ class ImplantVNShellView:
         for listener in list(self._refresh_listeners):
             try:
                 listener()
-            except Exception:  # noqa: BLE001 - outer chrome must never break core shell refresh
-                pass
+            except Exception as exc:  # noqa: BLE001 - outer chrome must never break core shell refresh
+                _LOGGER.warning(
+                    "ImplantVNShellView._refresh_impl: refresh listener failed (%s)",
+                    type(exc).__name__,
+                )

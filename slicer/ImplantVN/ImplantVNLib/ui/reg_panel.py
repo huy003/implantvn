@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import logging
 import sys
 from typing import Any, Callable, Optional
 
@@ -15,6 +16,7 @@ from ..logic import mrml_bridge as mrml
 from ..logic import reg_step as step
 from ..logic.workflow_gate import assert_human_clinician
 
+_LOGGER = logging.getLogger(__name__)
 _MODES = ("Bộ ba BSR + ICP", "Landmark + ICP", "Thân răng + ICP")
 _LISTS = ("Khớp trên IOS", "Khớp trên CBCT", "Kiểm định trên IOS", "Kiểm định trên CBCT")
 _QC_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, reg.RegistrationError,
@@ -284,8 +286,8 @@ class RegistrationPanel:
             if node is not None and hasattr(node, "RemoveObserver"):
                 try:
                     node.RemoveObserver(tag)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("RegPanel._clear_external_observers: RemoveObserver skipped (%s)", type(exc).__name__)
         self._ext_node_observers = []
 
     def _sync_external_observers(self) -> None:
@@ -621,8 +623,8 @@ class RegistrationPanel:
             if combo is not None and hasattr(combo, "setMRMLScene"):
                 try:
                     combo.setMRMLScene(None)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("RegPanel.dispose: setMRMLScene(None) skipped (%s)", type(exc).__name__)
 
     def _drop_pose(self) -> None:
         self._timer.stop()

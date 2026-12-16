@@ -7,6 +7,7 @@ widgets are constructed only when a Qt module is available or injected.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import weakref
 
@@ -27,6 +28,7 @@ from ..branding import (
 from ..logic import chairside_export
 from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
+_LOGGER = logging.getLogger(__name__)
 _UNSET = object()
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
@@ -314,8 +316,11 @@ def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[
         try:
             names = set(names_fn())
             return module_key in names
-        except Exception:  # noqa: BLE001 - fall through to other registries
-            pass
+        except Exception as exc:  # noqa: BLE001 - fall through to other registries
+            _LOGGER.debug(
+                "is_slicer_module_installed: util.moduleNames probe failed (%s)",
+                type(exc).__name__,
+            )
     app = getattr(slicer_module, "app", None)
     mgr_fn = getattr(app, "moduleManager", None)
     if callable(mgr_fn):
@@ -324,8 +329,11 @@ def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[
             mod_fn = getattr(mgr, "module", None)
             if callable(mod_fn):
                 return mod_fn(module_key) is not None
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug(
+                "is_slicer_module_installed: app.moduleManager probe failed (%s)",
+                type(exc).__name__,
+            )
     modules_ns = getattr(slicer_module, "modules", None)
     if modules_ns is not None:
         return (
@@ -482,7 +490,7 @@ def compute_pdf_action_state(
 
     layers = getattr(session, "layers", None)
     layer_mode = getattr(layers, "mode", None)
-    if layer_mode is not None and layer_mode != "clinician":
+    if layer_mode != "clinician":
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -712,7 +720,7 @@ def format_hud_status(
         return "HUD: Chưa mở ca · PDF: Khóa (CS-2) · Ctrl+1/2/3 Bố cục"
 
     layers = getattr(session, "layers", None)
-    readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    readonly = getattr(layers, "mode", None) != "clinician"
     raw_step = getattr(session, "current_step", 1)
     step = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and 1 <= raw_step <= 9 else 1
 
@@ -769,8 +777,11 @@ def compute_chrome_state(
         drilling_sequence_ready=drilling_sequence_ready,
         drilling_sequence_provider=drilling_sequence_provider,
     )
-    layers = getattr(session, "layers", None) if session is not None else None
-    is_readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    if session is not None:
+        layers = getattr(session, "layers", None)
+        is_readonly = getattr(layers, "mode", None) != "clinician"
+    else:
+        is_readonly = False
     drill_enabled = not is_readonly
     if is_readonly:
         drill_tooltip = "Chỉ mở Bảng khoan trong chế độ Bác sĩ (chế độ Tư vấn chỉ đọc)."
@@ -1487,8 +1498,11 @@ class StudioChrome:
             try:
                 advanced_btn.toggled.connect(self._advanced_toggled_cb)
                 self._advanced_btn_connected = advanced_btn
-            except Exception:  # noqa: BLE001 - mock objects without full Qt signal API
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug(
+                    "StudioChrome.__init__: connect advanced.toggled skipped (%s)",
+                    type(exc).__name__,
+                )
         self._install_shortcuts(self._qt)
 
     def _install_shortcuts(self, qt_module: Any) -> None:
@@ -1808,25 +1822,25 @@ class StudioChrome:
             if hasattr(sc, "setEnabled"):
                 try:
                     sc.setEnabled(False)
-                except Exception:  # noqa: BLE001 - guard against disposed QShortcut
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: setEnabled(False) skipped (%s)", type(exc).__name__)
             activated = getattr(sc, "activated", None)
             disconnect_sc = getattr(activated, "disconnect", None)
             if callable(disconnect_sc):
                 try:
                     disconnect_sc(cb)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect shortcut skipped (%s)", type(exc).__name__)
             if hasattr(sc, "setParent"):
                 try:
                     sc.setParent(None)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: setParent(None) skipped (%s)", type(exc).__name__)
             if hasattr(sc, "deleteLater"):
                 try:
                     sc.deleteLater()
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: deleteLater skipped (%s)", type(exc).__name__)
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
@@ -1837,8 +1851,8 @@ class StudioChrome:
             if callable(disconnect):
                 try:
                     disconnect(self._advanced_toggled_cb)
-                except Exception:  # noqa: BLE001 - guard against disposed Qt widget/signal
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect advanced.toggled skipped (%s)", type(exc).__name__)
 
 
 __all__ = [

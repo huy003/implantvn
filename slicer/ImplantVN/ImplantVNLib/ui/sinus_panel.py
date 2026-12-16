@@ -166,8 +166,9 @@ class SinusPanel:
         self._invalidate()
         direction = self._points.get("direction")
         if direction is not None and direction.GetScene() is not None:
-            direction.SetDisplayVisibility(not self._draft_collapsed())
-            if self._draft_collapsed():
+            show_draft = bool(self._active) and not self._draft_collapsed()
+            direction.SetDisplayVisibility(show_draft)
+            if not show_draft:
                 self._stop_placement(direction)
 
     def _draft_collapsed(self) -> bool:
@@ -234,6 +235,8 @@ class SinusPanel:
         self._site_button.setEnabled(False)
         self._lift.setEnabled(False)
         self._graft.setEnabled(False)
+        if hasattr(self._draft, "setEnabled"):
+            self._draft.setEnabled(False)
 
     def _clear_points(self) -> None:
         for node in self._points.values():
@@ -284,6 +287,8 @@ class SinusPanel:
         self._site_button.setEnabled(active)
         self._lift.setEnabled(active and implant is not None)
         self._graft.setEnabled(active and implant is not None)
+        if hasattr(self._draft, "setEnabled"):
+            self._draft.setEnabled(active)
         if volume is None:
             self._status.setText("Nạp ảnh CBCT để chọn vùng xoang.")
 
@@ -443,10 +448,12 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
     def _is_active() -> bool:
         layers = getattr(session, "layers", None)
         gate = getattr(session, "gate", None)
+        step_avail = getattr(session, "step_available", None)
         return (
             session.current_step == 3
             and getattr(layers, "mode", None) == "clinician"
             and getattr(gate, "is_intake_blocked", None) is False
+            and (not callable(step_avail) or bool(step_avail(3)))
         )
 
     return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,

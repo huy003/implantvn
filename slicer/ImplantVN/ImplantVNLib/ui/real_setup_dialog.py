@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ivn import real_setup as setup
 from ..logic import real_unlock
 from ..logic.real_unlock_editor import RealUnlockEditor
+from .chairside_panel import _sanitize_ui_status_text
 
 _DEMO_MARKER_TOKENS: Tuple[str, ...] = ("synthetic", "demo", "template", "placeholder")
 _DEMO_STRICT_KEYS = frozenset(
@@ -553,7 +554,8 @@ class RealSetupDialog:
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             title = real_unlock.label_of(row.key) if row.key in real_unlock.TID_BY_KEY else row.key
-            for col, text in enumerate((title, row.status, row.detail)):
+            safe_detail = _sanitize_ui_status_text(str(row.detail))
+            for col, text in enumerate((title, row.status, safe_detail)):
                 item = qt.QTableWidgetItem(text)
                 item.setToolTip(text)
                 self.table.setItem(index, col, item)
@@ -592,7 +594,7 @@ class RealSetupDialog:
                 setup.write_templates(Path(folder))
                 self.status.setText("Đã tạo hai mẫu chưa duyệt. Điền trên bản sao rồi chọn lại từng file.")
             except (ValueError, OSError) as exc:
-                self.status.setText(str(exc))
+                self.status.setText(_sanitize_ui_status_text(str(exc)))
 
     def _save(self) -> None:
         import qt
@@ -607,7 +609,7 @@ class RealSetupDialog:
             self.editor.save()
         except (ValueError, OSError) as exc:
             self.refresh()
-            self.status.setText(f"Lỗi khi lưu. Kiểm tra lại từng file. {exc}")
+            self.status.setText(_sanitize_ui_status_text(f"Lỗi khi lưu. Kiểm tra lại từng file. {exc}"))
         else:
             self.refresh()
             self.status.setText("Đã lưu. Mở lại ca để nạp cấu hình và rà soát các bước.")

@@ -1277,8 +1277,10 @@ class GuideExportPanel:
             self.last_preview = result
             self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
+            from .chairside_panel import _sanitize_ui_status_text
+
             self._clear_preview()
-            self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
+            self.status.setText(_sanitize_ui_status_text(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
         finally:
             self.refresh()
             if getattr(self, "on_change", None):
@@ -1385,8 +1387,10 @@ class GuideExportPanel:
             self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})",
                                            *self._option_lines(self.last_result.metadata)]))
         except Exception as exc:
+            from .chairside_panel import _sanitize_ui_status_text
+
             package.discard()
-            self.status.setText(f"Không xuất được gói. {exc}")
+            self.status.setText(_sanitize_ui_status_text(f"Không xuất được gói. {exc}"))
         finally:
             self._package_job = None
             self._package_plan = None
@@ -1465,10 +1469,14 @@ class GuideExportPanel:
             lines.append(f"Tệp STL: {Path(result.stl_path).name}")
             self.status.setText("\n".join(lines))
         except WorkflowGateError as exc:
-            self.status.setText(f"BLOCKED — {exc}")
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self.status.setText(_sanitize_ui_status_text(f"BLOCKED — {exc}"))
             raise
         except (DecisionError, GuideError, MeshError, ValueError, OSError) as exc:
-            self.status.setText(f"Xuất STL thất bại — {exc}")
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self.status.setText(_sanitize_ui_status_text(f"Xuất STL thất bại — {exc}"))
         finally:
             self.refresh()
 

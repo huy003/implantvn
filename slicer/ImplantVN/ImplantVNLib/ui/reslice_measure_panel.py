@@ -29,7 +29,7 @@ from ..logic.reslice_measure_step import (
     sample_raw_intensity,
     volume_affine_lps,
 )
-from ..logic.workflow_gate import WorkflowGateError
+from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
 _VIEW_NAMES = {"long_mesiodistal": "Yellow", "long_buccolingual": "Green", "cross_axial": "Red"}
 _RULERS = {
@@ -144,16 +144,19 @@ class ResliceMeasurePanel:
         self.mpr_status.setWordWrap(True)
         layout.addRow(self.mpr_status)
 
+        self._ruler_buttons: dict[str, Any] = {}
         self._ruler_labels = {}
         for key, (_, _, prompt) in _RULERS.items():
             button = qt.QPushButton(prompt)
             button.clicked.connect(lambda _checked=False, kind=key: self._place_ruler(kind))
+            self._ruler_buttons[key] = button
             layout.addRow(button)
             label = self._ruler_labels[key] = qt.QLabel()
             label.setWordWrap(True)
             layout.addRow(label)
         clear = qt.QPushButton("Xóa điểm đo")
         clear.clicked.connect(self._clear_rulers)
+        self.clear_button = clear
         layout.addRow(clear)
 
         self.profile_button = qt.QPushButton("Lấy mẫu GV dọc trục và quanh chóp implant")
@@ -198,17 +201,62 @@ class ResliceMeasurePanel:
         form_layout.addRow(fixed)
         sign = qt.QPushButton("Ký và ghi đánh giá định tính")
         sign.clicked.connect(self._save_assessment)
+        self.sign_button = sign
         form_layout.addRow(sign)
         self.assessment_status = qt.QLabel()
         self.assessment_status.setTextFormat(qt.Qt.PlainText)
         self.assessment_status.setWordWrap(True)
         form_layout.addRow(self.assessment_status)
         layout.addRow(form)
+        self._set_controls_enabled(self._edit_block_reason() is None)
+
+    def _edit_block_reason(self) -> str | None:
+        step = getattr(self, "step", None)
+        sess = getattr(step, "session", None)
+        if sess is None:
+            return "BLOCKED: Thiếu phiên làm việc hợp lệ cho Bước 5."
+        layers = getattr(sess, "layers", None)
+        if getattr(layers, "mode", None) != "clinician":
+            return "BLOCKED: Chế độ Tư vấn chỉ đọc — không chỉnh sửa hoặc ký Bước 5."
+        gate = getattr(sess, "gate", None)
+        if getattr(gate, "is_intake_blocked", None) is not False:
+            return "BLOCKED: Hồ sơ đang bị khóa QC đầu vào — không chỉnh sửa hoặc ký Bước 5."
+        step_avail = getattr(sess, "step_available", None)
+        if callable(step_avail) and not step_avail(5):
+            return "BLOCKED: Bước 5 chưa mở khóa — cần duyệt các bước trước."
+        actor_fn = getattr(self, "_actor", None)
+        actor = actor_fn() if callable(actor_fn) else None
+        if is_ai_actor(actor):
+            return "BLOCKED: AI/agent hoặc người dùng chưa định danh không được thao tác Bước 5."
+        return None
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        controls = [
+            getattr(self, "follow", None),
+            getattr(self, "angle", None),
+            getattr(self, "depth", None),
+            *getattr(self, "_ruler_buttons", {}).values(),
+            getattr(self, "clear_button", None),
+            getattr(self, "profile_button", None),
+            *getattr(self, "_choices", {}).values(),
+            getattr(self, "notes", None),
+            getattr(self, "sign_button", None),
+        ]
+        for ctrl in controls:
+            if ctrl is not None and hasattr(ctrl, "setEnabled"):
+                ctrl.setEnabled(enabled)
 
     def refresh(self) -> None:
         if self.step.sync_case():
-            self.follow.setChecked(False)
-            self._clear_rulers()
+            if hasattr(self.follow, "blockSignals"):
+                self.follow.blockSignals(True)
+            try:
+                self.follow.setChecked(False)
+            finally:
+                if hasattr(self.follow, "blockSignals"):
+                    self.follow.blockSignals(False)
+            self._restore_views()
+            self._drop_rulers_internal()
             self.angle.setValue(0.0)
             self.depth.setValue(0.0)
             for combo in self._choices.values():
@@ -217,6 +265,18 @@ class ResliceMeasurePanel:
             self.assessment_status.clear()
             self.mpr_status.clear()
             self._clear_concentric_profile()
+        editable = self._edit_block_reason() is None
+        if not editable and getattr(self, "follow", None) is not None and getattr(self.follow, "checked", False):
+            if hasattr(self.follow, "blockSignals"):
+                self.follow.blockSignals(True)
+            try:
+                self.follow.setChecked(False)
+            finally:
+                if hasattr(self.follow, "blockSignals"):
+                    self.follow.blockSignals(False)
+            self._restore_views()
+            self.mpr_status.clear()
+        self._set_controls_enabled(editable)
         self.step.bind_editor(self._on_implant_changed)
         editor = self._preview_editor() if self._preview_editor else None
         self._bind_preview(getattr(getattr(editor, "scene", None), "transform_node", None))
@@ -248,6 +308,22 @@ class ResliceMeasurePanel:
         self._sync_mpr()
 
     def _follow_toggled(self, checked: bool) -> None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            follow = getattr(self, "follow", None)
+            if follow is not None and checked:
+                if hasattr(follow, "blockSignals"):
+                    follow.blockSignals(True)
+                try:
+                    if hasattr(follow, "setChecked"):
+                        follow.setChecked(False)
+                finally:
+                    if hasattr(follow, "blockSignals"):
+                        follow.blockSignals(False)
+            mpr_status = getattr(self, "mpr_status", None)
+            if mpr_status is not None and hasattr(mpr_status, "setText"):
+                mpr_status.setText(reason)
+            return
         if checked:
             self._sync_mpr()
         else:
@@ -268,7 +344,7 @@ class ResliceMeasurePanel:
         return widgets
 
     def _sync_mpr(self, *_args: Any) -> None:
-        if not self.follow.checked:
+        if not self.follow.checked or self._edit_block_reason() is not None:
             return
         try:
             pose = self.step.pose()
@@ -324,13 +400,11 @@ class ResliceMeasurePanel:
         self._mpr_key = None
 
     def _place_ruler(self, kind: str) -> None:
-        sess = getattr(self.step, "session", None)
-        layers = getattr(sess, "layers", None)
-        gate = getattr(sess, "gate", None)
-        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", None) is not False:
-            label = self._ruler_labels.get(kind)
+        reason = self._edit_block_reason()
+        if reason is not None:
+            label = getattr(self, "_ruler_labels", {}).get(kind)
             if label is not None and hasattr(label, "setText"):
-                label.setText("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để đặt thước đo.")
+                label.setText(reason)
             return
 
         import slicer  # type: ignore
@@ -397,12 +471,13 @@ class ResliceMeasurePanel:
         if app_logic.GetSelectionNode().GetActivePlaceNodeID() == node.GetID():
             app_logic.GetInteractionNode().SwitchToViewTransformMode()
 
-    def _clear_rulers(self, *_args: Any) -> None:
+    def _drop_rulers_internal(self) -> None:
         ruler_tags = getattr(self, "_ruler_tags", None)
-        if self._rulers:
+        rulers = getattr(self, "_rulers", None)
+        if rulers:
             import slicer  # type: ignore
 
-            for kind, node in self._rulers.items():
+            for kind, node in rulers.items():
                 if ruler_tags and kind in ruler_tags:
                     for tag in ruler_tags[kind]:
                         if tag is not None and hasattr(node, "RemoveObserver"):
@@ -411,11 +486,21 @@ class ResliceMeasurePanel:
                 if scene is not None:
                     self._stop_placing_ruler(slicer, node)
                     scene.RemoveNode(node)
-            self._rulers.clear()
+            rulers.clear()
         if ruler_tags is not None:
             ruler_tags.clear()
-        for label in self._ruler_labels.values():
-            label.clear()
+        for label in getattr(self, "_ruler_labels", {}).values():
+            if label is not None and hasattr(label, "clear"):
+                label.clear()
+
+    def _clear_rulers(self, *_args: Any) -> None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            for label in getattr(self, "_ruler_labels", {}).values():
+                if label is not None and hasattr(label, "setText"):
+                    label.setText(reason)
+            return
+        self._drop_rulers_internal()
 
     def _clear_concentric_profile(self, message: str = "") -> None:
         self._last_concentric_profile = None
@@ -444,6 +529,14 @@ class ResliceMeasurePanel:
                 table.setItem(r_idx, c_idx, qt.QTableWidgetItem(row[key]))
 
     def _sample_profile(self, *_args: Any) -> None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            prof = getattr(self, "profile", None)
+            if prof is not None and hasattr(prof, "setPlainText"):
+                prof.setPlainText(reason)
+            self._clear_concentric_profile(f"{UNCALIBRATED_GV_UNIT} · {reason}")
+            return
+
         import slicer  # type: ignore
 
         try:
@@ -486,6 +579,12 @@ class ResliceMeasurePanel:
         self._render_concentric_profile(concentric)
 
     def _save_assessment(self, *_args: Any) -> None:
+        reason = self._edit_block_reason()
+        if reason is not None:
+            st = getattr(self, "assessment_status", None)
+            if st is not None and hasattr(st, "setText"):
+                st.setText(reason)
+            return
         payload = {key: combo.currentData for key, combo in self._choices.items()}
         payload["notes"] = self.notes.toPlainText()
         try:
@@ -501,7 +600,7 @@ class ResliceMeasurePanel:
         self.step.unbind_editor()
         self._bind_preview(None)
         self._restore_views()
-        self._clear_rulers()
+        self._drop_rulers_internal()
         self._clear_concentric_profile()
 
 

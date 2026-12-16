@@ -11,26 +11,98 @@ from threading import Event, Thread
 from typing import Any, Dict, Optional, Tuple
 
 _LOGGER = logging.getLogger(__name__)
-# Character-class path scrubbers (zero hardcoded host path literals; replaces raw local paths with basename).
-_UI_HOST_PATH_RE = re.compile(
-    r"(?:"
-    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"'\n]+"
-    r"|(?<!\w)[A-Za-z]:[\\/][^\s\"'\n]+"
-    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"'\n]+"
-    r")",
+# Character-class path scrubbers (zero hardcoded host path literals; replaces raw local paths with basename or <dir>).
+_PATH_SEG_WORD = r"[^\s/\\:*?\"<>|'\"();,]+"
+_PATH_SEG_SPACED = rf"{_PATH_SEG_WORD}(?: {_PATH_SEG_WORD}){{0,6}}"
+_FILE_EXT_RE = re.compile(
+    r"^(?!\.)[^\s/\\:*?\"<>|'\"]+(?: [^\s/\\:*?\"<>|'\"]+){0,6}\.[A-Za-z][A-Za-z0-9]{0,9}(?:\.[A-Za-z0-9]{1,5})?\Z"
+)
+_SAFE_EXPORT_DIR_RE = re.compile(r"^(?:guide-(?:package|research|windows)-[0-9a-f]{6,32}|slice_\d{3,6})\Z")
+_POSIX_KNOWN_ROOTS = (
+    r"(?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|System|data|root|Library|Applications)"
+)
+_QUOTED_PATH_INNER_RE = re.compile(
+    r"^(?:"
+    r"file://[^\r\n]+"
+    r"|\\\\[?.]\\[^\r\n]+"
+    r"|//\?/[^\r\n]+"
+    r"|[A-Za-z]:[\\/][^\r\n]*"
+    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\[^\r\n]*"
+    r"|//[^\s/\\:*?\"<>|'\"]+/[^\r\n]*"
+    r"|~[/\\][^\r\n]*"
+    rf"|/{_POSIX_KNOWN_ROOTS}(?:[/\\][^\r\n]*)?"
+    r"|/[^/\s:*?\"<>|'\"]+/[^\r\n]*"
+    r")\Z",
     re.IGNORECASE,
 )
+_QUOTED_CANDIDATE_RE = re.compile(r"""(['"])([^'"\r\n]{2,512})\1""")
+_UNQUOTED_PATH_PREFIX = (
+    r"(?:"
+    r"file:///[A-Za-z]:[\\/]"
+    r"|file://[^\s/\\:*?\"<>|'\"()]+/"
+    r"|file:///"
+    r"|\\\\[?.]\\UNC\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|\\\\[?.]\\[A-Za-z]:[\\/]"
+    r"|//\?/UNC/[^\s/\\:*?\"<>|'\"]+/"
+    r"|//\?/[A-Za-z]:/"
+    r"|(?<![A-Za-z0-9_\\])[A-Za-z]:[\\/]"
+    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|(?<![:\w/])//[^\s/\\:*?\"<>|'\"]+/"
+    r"|(?<![\w/\\])~[/\\]"
+    rf"|(?<![\w/\\])/{_POSIX_KNOWN_ROOTS}[/\\]"
+    r"|(?<![\w/\\])/(?![/\s])(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF][^/\\:*?\"<>|'\";\r\n]{0,80}/)"
+    r")"
+)
+_UNQUOTED_HOST_PATH_RE = re.compile(
+    rf"{_UNQUOTED_PATH_PREFIX}"
+    rf"(?:"
+    rf"(?:{_PATH_SEG_SPACED}[/\\])*{_PATH_SEG_SPACED}\.[A-Za-z][A-Za-z0-9]{{0,9}}(?:\.[A-Za-z0-9]{{1,5}})?(?=$|[\s,;:)\]}}'\"|])"
+    rf"|(?:{_PATH_SEG_SPACED}[/\\])+{_PATH_SEG_WORD}"
+    rf"|(?:{_PATH_SEG_SPACED}[/\\])+"
+    rf"|{_PATH_SEG_WORD}"
+    rf")",
+    re.IGNORECASE,
+)
+_UI_HOST_PATH_RE = _UNQUOTED_HOST_PATH_RE
+
+
+def _replacement_for_raw_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return "<path>"
+    if cleaned.endswith(("/", "\\")):
+        return "<dir>"
+    stripped = re.sub(r"^file://+", "", cleaned, flags=re.IGNORECASE)
+    stripped = re.sub(r"^(?:\\\\[?.]\\UNC\\|//\?/UNC/)", r"\\\\", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"^(?:\\\\[?.]\\|//\?/)", "", stripped, flags=re.IGNORECASE)
+    parts = [p for p in re.split(r"[/\\]+", stripped) if p and p not in ("~", ".") and not re.fullmatch(r"[A-Za-z]:", p)]
+    if not parts:
+        return "<dir>"
+    leaf = parts[-1]
+    if _FILE_EXT_RE.match(leaf) or _SAFE_EXPORT_DIR_RE.match(leaf):
+        return leaf
+    return "<dir>"
 
 
 def _sanitize_ui_status_text(text: str) -> str:
-    """Strip raw local host filesystem paths from mirrored UI status text, preserving only basename."""
-    def _to_basename(match: Any) -> str:
-        raw = match.group(0).rstrip(".,;:)]")
-        suffix = match.group(0)[len(raw):]
-        parts = [p for p in re.split(r"[/\\]+", raw) if p]
-        return (parts[-1] if parts else "<path>") + suffix
+    """Strip raw local/UNC/POSIX/Windows host filesystem paths from UI status text (zero PHI directory leak)."""
+    if not text:
+        return ""
 
-    return _UI_HOST_PATH_RE.sub(_to_basename, text)
+    def _replace_quoted(match: re.Match[str]) -> str:
+        quote, inner = match.group(1), match.group(2)
+        if not _QUOTED_PATH_INNER_RE.match(inner):
+            return match.group(0)
+        return f"{quote}{_replacement_for_raw_path(inner)}{quote}"
+
+    def _replace_unquoted(match: re.Match[str]) -> str:
+        full = match.group(0)
+        raw = full.rstrip(".,;:)]")
+        suffix = full[len(raw):]
+        return _replacement_for_raw_path(raw) + suffix
+
+    scrubbed = _QUOTED_CANDIDATE_RE.sub(_replace_quoted, str(text))
+    return _UNQUOTED_HOST_PATH_RE.sub(_replace_unquoted, scrubbed)
 
 from ..logic.chairside_flow import (
     PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,
@@ -128,11 +200,14 @@ def build_case_readiness_summary(
     ios_aligned: Optional[bool] = None,
 ) -> CaseReadinessSummary:
     """Compute a strictly PHI-safe ``CaseReadinessSummary`` without mutating state."""
-    layers = getattr(session, "layers", None) if session is not None else None
-    readonly = layers is not None and getattr(layers, "mode", None) != "clinician"
-
-    gate = getattr(session, "gate", None) if session is not None else None
-    intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", None) is not False)
+    if session is not None:
+        layers = getattr(session, "layers", None)
+        readonly = layers is None or getattr(layers, "mode", None) != "clinician"
+        gate = getattr(session, "gate", None)
+        intake_blocked = bool(gate is None or getattr(gate, "is_intake_blocked", None) is not False)
+    else:
+        readonly = False
+        intake_blocked = False
 
     bundle = getattr(session, "demo_bundle", None) if session is not None else None
     if session is None or bundle is None:
@@ -515,8 +590,11 @@ class ChairsidePanel:
         self.show_message("")
 
     def show_message(self, text):
+        text = str(text or "")
         if text.startswith(("Đang mở Bước", "Đã nạp ca", "Chế độ Trải nghiệm: xem tự do")):
             text = ""
+        else:
+            text = _sanitize_ui_status_text(text)
         self.message.setText(text)
         self.message.setVisible(bool(text))
         self.inline_status.setText(text)
@@ -927,8 +1005,8 @@ class ChairsidePanel:
                 if isinstance(exc, SegmentationUnavailable):
                     detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
                 elif isinstance(exc, ClinicImportError):
-                    detail = str(exc)
-                self.shell._set_status("Chưa có phân đoạn. " + detail)
+                    detail = _sanitize_ui_status_text(str(exc))
+                self.shell._set_status(_sanitize_ui_status_text("Chưa có phân đoạn. " + detail))
             else:
                 from ivn.seg_runner import sanitize_diagnostic_text
 
@@ -998,7 +1076,7 @@ class ChairsidePanel:
                 return "Chưa có phân đoạn. Kiểm tra DentalSegmentator tại máy."
             if shell.reg_panel._model is not None and shell.reg_panel._model.GetParentTransformNode() is not None:
                 return "CBCT và IOS · Khớp tạm, cần kiểm tra. Chưa xác nhận sai số độc lập."
-            return "Chưa ghép IOS. " + str(shell.reg_panel._status.text).split("\n")[0]
+            return "Chưa ghép IOS. " + _sanitize_ui_status_text(str(shell.reg_panel._status.text).split("\n")[0])
         if self.page == 2:
             hint = getattr(b, "fdi_suggestion", {}).get("suggested_fdi")
             suggestion = f"Gợi ý FDI {hint}, chưa xác nhận. " if hint and not s.real_fdi_confirmed else ""

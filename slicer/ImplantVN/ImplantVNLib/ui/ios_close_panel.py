@@ -15,7 +15,6 @@ from ..logic.ios_close_step import LABEL_VI, close_bundle_meshes, report_lines
 
 BUTTON_TEXT = "Đóng lưới IOS hở (ESTIMATED)"
 _STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
-_MISSING = object()
 
 
 class IOSClosePanel:
@@ -44,17 +43,18 @@ class IOSClosePanel:
         lay.addWidget(self.button)
         lay.addWidget(self.report_text)
         self.widget = box
+        self.refresh()
 
     def _block_reason(self) -> Optional[str]:
         """Fail closed when clinician mode, QC intake gate, or Step 4 access is not satisfied."""
         sess = self.session
         if sess is None:
             return "BLOCKED: Thiếu phiên làm việc để đóng lưới IOS."
-        layers = getattr(sess, "layers", _MISSING)
-        if layers is not _MISSING and getattr(layers, "mode", None) != "clinician":
+        layers = getattr(sess, "layers", None)
+        if getattr(layers, "mode", None) != "clinician":
             return "BLOCKED: Chế độ tư vấn chỉ đọc — không đóng hoặc sửa lưới IOS."
-        gate = getattr(sess, "gate", _MISSING)
-        if gate is not _MISSING and getattr(gate, "is_intake_blocked", None) is not False:
+        gate = getattr(sess, "gate", None)
+        if getattr(gate, "is_intake_blocked", None) is not False:
             return "BLOCKED: Hồ sơ đang bị khóa QC đầu vào — không đóng hoặc sửa lưới IOS."
         step_avail = getattr(sess, "step_available", None)
         if callable(step_avail) and not step_avail(4):

@@ -14,6 +14,7 @@ and ``ivn.review``.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -49,6 +50,8 @@ except ImportError:
     ctk = None  # type: ignore
     qt = None  # type: ignore
     _HAS_QT = False
+
+_LOGGER = logging.getLogger(__name__)
 
 I017_SPEC_REF = "docs/specs/WP16b_decision_panel_SPEC.md (SPEC I017)"
 
@@ -251,11 +254,30 @@ def format_cell_value(
     return f"{num_str} {unit}"
 
 
+def _redact_reviewer_auth_error(exc: Exception) -> str:
+    """Return a zero-echo Vietnamese diagnostic for rejected clinician/reviewer values."""
+    msg = str(exc)
+    if "phải là tên người duyệt hợp lệ" in msg:
+        return "Mã người duyệt không hợp lệ (không rỗng, không khoảng trắng thừa, không phải AI/agent)."
+    if "AI/agent không được duyệt" in msg:
+        return "Mã người duyệt bị từ chối: AI/agent không được duyệt (giá trị gốc đã được ẩn để bảo vệ PHI)."
+    if "không có trong danh sách người duyệt" in msg:
+        return (
+            "Mã người duyệt không có trong danh sách người duyệt (config/reviewers.json; "
+            "giá trị gốc đã được ẩn để bảo vệ PHI) — người duyệt mặc định tại máy: BAC-SI-TAI-MAY"
+        )
+    if "danh sách người duyệt" in msg or "mục người duyệt" in msg:
+        return "Không xác thực được config/reviewers.json (thiếu tệp hoặc định dạng danh sách người duyệt không hợp lệ)."
+    return "Chưa xác thực được danh tính bác sĩ duyệt (giá trị gốc đã được ẩn để bảo vệ PHI)."
+
+
 def verify_clinician_identity(
     clinician_id: Any,
     reviewers_config_path: Optional[Union[Path, str]] = None,
 ) -> Tuple[bool, str]:
-    """Validate clinician identity strictly via ``ivn.decision.model._validate_reviewer``."""
+    """Validate clinician identity strictly via ``ivn.decision.model._validate_reviewer`` (zero PHI echo)."""
+    if type(clinician_id) is not str:
+        return False, "Mã người duyệt không hợp lệ (giá trị gốc đã được ẩn để bảo vệ PHI)."
     try:
         _decision_model._validate_reviewer(
             clinician_id,
@@ -264,10 +286,7 @@ def verify_clinician_identity(
             reviewers_path=reviewers_config_path,
         )
     except DecisionPanelError as exc:
-        msg = str(exc)
-        if "không có trong danh sách người duyệt" in msg:
-            msg += " — người duyệt mặc định tại máy: BAC-SI-TAI-MAY"
-        return False, msg
+        return False, _redact_reviewer_auth_error(exc)
     return True, ""
 
 
@@ -606,15 +625,15 @@ class DecisionPanelPresenter:
                 )
                 return
 
-        # 2. Pseudonymous case_id & valid FDI site (P0-04: zero-echo redaction — never echo raw PHI)
-        if not isinstance(ctx.case_id, str) or not _CASE_ID_RE.match(ctx.case_id):
+        # 2. Pseudonymous case_id & valid FDI site (P0-04: exact type + zero-echo redaction — never echo raw PHI)
+        if type(ctx.case_id) is not str or not _CASE_ID_RE.match(ctx.case_id):
             self._fail_block(
                 "E4",
                 "case_id phải khớp ^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$ "
                 "(không PII; giá trị gốc đã được ẩn để bảo vệ PHI).",
             )
             return
-        if not _is_int_like(ctx.site_fdi) or int(ctx.site_fdi) not in _VALID_SITE_FDI:
+        if type(ctx.site_fdi) is not int or ctx.site_fdi not in _VALID_SITE_FDI:
             self._fail_block("E4", "site_fdi không hợp lệ (giá trị gốc đã được ẩn).")
             return
 
@@ -646,10 +665,12 @@ class DecisionPanelPresenter:
             return
 
         matched = None
-        for rec in records:
-            if rec.get("record_id") == ctx.proposal_record_id:
-                matched = rec
-                break
+        if type(ctx.proposal_record_id) is str and bool(ctx.proposal_record_id.strip()):
+            for rec in records:
+                rec_id = rec.get("record_id") if isinstance(rec, dict) else None
+                if type(rec_id) is str and rec_id == ctx.proposal_record_id:
+                    matched = rec
+                    break
         if matched is None or matched.get("proposal") is None:
             self._fail_block(
                 "E4",
@@ -1394,6 +1415,8 @@ class DecisionPanelPresenter:
 
     def _validate_reviewer_for_commit(self, reviewer: Optional[str]) -> str:
         actor = self.context.clinician_id if reviewer is None else reviewer
+        if type(actor) is not str:
+            raise DecisionPanelError("Mã người duyệt không hợp lệ (giá trị gốc đã được ẩn để bảo vệ PHI).")
         try:
             actor = _decision_model._validate_reviewer(
                 actor,
@@ -1402,10 +1425,7 @@ class DecisionPanelPresenter:
                 reviewers_path=self.context.reviewers_config_path,
             )
         except DecisionPanelError as exc:
-            msg = str(exc)
-            if "không có trong danh sách người duyệt" in msg:
-                msg += " — người duyệt mặc định tại máy: BAC-SI-TAI-MAY"
-            raise DecisionPanelError(msg) from exc
+            raise DecisionPanelError(_redact_reviewer_auth_error(exc)) from exc
         if self.review_graph is not None:
             if "approved_plan" not in self.review_graph.a:
                 raise DecisionPanelError("ReviewGraph thiếu artifact 'approved_plan'.")
@@ -1652,8 +1672,8 @@ class DecisionPanelWidget:
         if self._qtimer is not None:
             try:
                 self._qtimer.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug("DecisionPanelWidget.dispose: stop qtimer skipped (%s)", type(exc).__name__)
             self._qtimer = None
         w = self.widget
         self.widget = None
@@ -1662,8 +1682,8 @@ class DecisionPanelWidget:
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug("DecisionPanelWidget.dispose: widget teardown skipped (%s)", type(exc).__name__)
 
     def register_callback(self, event: str, fn: Callable[..., None]) -> None:
         self._callbacks.setdefault(event, []).append(fn)
@@ -2235,12 +2255,34 @@ class DecisionPanelPlaceholder:
     def summary_text(self) -> str:
         if self.context is None:
             return f"Slot Bước 8 chờ dữ liệu DecisionResult ({self.spec_reference})."
-        n_cands = len(self.context.candidates)
-        fronts = self.context.decision_result_dict.get("fronts") or []
-        n_pareto = len(fronts[0]) if fronts else 0
-        n_rejected = len(self.context.decision_result_dict.get("rejected") or {})
+        raw_cid = self.context.case_id
+        safe_case_id = (
+            raw_cid
+            if (type(raw_cid) is str and _CASE_ID_RE.match(raw_cid) is not None)
+            else "<case_id đã ẩn>"
+        )
+        raw_fdi = self.context.site_fdi
+        safe_fdi = (
+            str(raw_fdi)
+            if (type(raw_fdi) is int and raw_fdi in _VALID_SITE_FDI)
+            else "<FDI đã ẩn>"
+        )
+        cands = self.context.candidates
+        n_cands = len(cands) if isinstance(cands, Sequence) and not isinstance(cands, (str, bytes)) else 0
+        res_dict = self.context.decision_result_dict if isinstance(self.context.decision_result_dict, dict) else {}
+        raw_fronts = res_dict.get("fronts")
+        fronts = raw_fronts if isinstance(raw_fronts, Sequence) and not isinstance(raw_fronts, (str, bytes)) else ()
+        first_front = (
+            fronts[0]
+            if len(fronts) > 0 and isinstance(fronts[0], Sequence) and not isinstance(fronts[0], (str, bytes))
+            else ()
+        )
+        n_pareto = len(first_front)
+        raw_rejected = res_dict.get("rejected")
+        n_rejected = len(raw_rejected) if isinstance(raw_rejected, dict) else 0
+        blocked_tag = " | BLOCKED" if (self.presenter is not None and self.presenter.status == "BLOCKED") else ""
         return (
-            f"Ca {self.context.case_id} | FDI {self.context.site_fdi} | "
+            f"Ca {safe_case_id} | FDI {safe_fdi}{blocked_tag} | "
             f"Ứng viên: {n_cands}, Pareto: {n_pareto}, Bị loại: {n_rejected} | "
             f"Spec: {self.spec_reference}"
         )

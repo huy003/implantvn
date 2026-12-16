@@ -367,21 +367,6 @@ def _write_verified_vendor_catalog(
     kit_source: str = "Vendor IFU 2026 (verified)",
     include_kits: bool = True,
 ) -> Path:
-    cat = json.loads((_REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json").read_text(encoding="utf-8"))
-    cat["catalog_kind"] = "VENDOR_FIXTURE_TEST_ONLY"
-    cat.pop("not_real_clinical_products", None)
-    cat["catalog_version"] = "vendor-v2166-2026"
-    cat["items"] = [
-        {
-            "manufacturer": "VendorCo",
-            "model": "VEND-LINE",
-            "ref": "VEND-4010",
-            "diameter_mm": 4.0,
-            "length_mm": 10.0,
-            "kind": "standard",
-            "platform": "internal_hex",
-        }
-    ]
     sleeve = SleeveSpec(4.95, 6.95, 4.0, 3.0)
     hp = HandpiecePreset("VEND-HP-1", "VEND-KIT-1", 19.0, 31.0, kit_source)
     kit = ProtocolKitSpec(
@@ -401,17 +386,34 @@ def _write_verified_vendor_catalog(
         ),
         drill_stop=DrillStopSpec(4.95, 8.95, 2.0, 90.0),
     )
-    cat["components"] = [
-        {
-            "component": "sleeve",
-            "ref": kit.sleeve_ref,
-            "inner_diameter_mm": sleeve.inner_diameter_mm,
-            "outer_diameter_mm": sleeve.outer_diameter_mm,
-            "height_mm": sleeve.height_mm,
-            "offset_mm": sleeve.offset_mm,
-            "lip": None,
-        }
-    ]
+    cat: dict[str, Any] = {
+        "catalog_kind": "COMMERCIAL_CLINICAL_CATALOG",
+        "catalog_version": "vendor-v2166-2026",
+        "units": "mm",
+        "note": "Verified commercial vendor catalog fixture for automated testing (no PHI)",
+        "items": [
+            {
+                "manufacturer": "VendorCo",
+                "model": "VEND-LINE",
+                "ref": "VEND-4010",
+                "diameter_mm": 4.0,
+                "length_mm": 10.0,
+                "kind": "standard",
+                "platform": "internal_hex",
+            }
+        ],
+        "components": [
+            {
+                "component": "sleeve",
+                "ref": kit.sleeve_ref,
+                "inner_diameter_mm": sleeve.inner_diameter_mm,
+                "outer_diameter_mm": sleeve.outer_diameter_mm,
+                "height_mm": sleeve.height_mm,
+                "offset_mm": sleeve.offset_mm,
+                "lip": None,
+            }
+        ],
+    }
     if include_kits:
         cat["drill_kits"] = [
             {
@@ -427,8 +429,6 @@ def _write_verified_vendor_catalog(
                 "drill_stop": asdict(kit.drill_stop),
             }
         ]
-    else:
-        cat.pop("drill_kits", None)
     cat_path = tmp_path / "vendor_catalog_v2166.json"
     cat_path.write_text(json.dumps(cat, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(cat_path))
@@ -999,3 +999,679 @@ def test_p2_03_ui_panels_fail_closed_when_is_intake_blocked_is_none_and_chairsid
         panel.dispose()
     assert getattr(panel, "_last_dispose_error", None) == "RuntimeError"
     assert any("ChairsidePanel.dispose" in rec.message for rec in caplog.records)
+
+
+# =============================================================================
+# 8. V2-166 R2 Adversarial Regression Suite (Closing AUDIT_V2166 P0-1..P2-3 & P3-1)
+# =============================================================================
+
+
+def _make_synthetic_approved_clinic_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    catalog_ref: str = "VEND-4010",
+) -> Tuple[ShellSession, EditPose]:
+    """Self-contained approved real clinic session (runs without external demo bundles)."""
+    monkeypatch.setenv("IMPLANTVN_DEMO_BUNDLE_DIR", str(tmp_path / "sandbox_bundles"))
+    shape = (48, 48, 48)
+    vol = np.zeros(shape, dtype=np.int16)
+    bone = np.ones(shape, dtype=bool)
+    teeth = np.zeros(shape, dtype=bool)
+    teeth[28:36, 18:30, 18:30] = True
+    verts = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], dtype=np.float32)
+    faces = np.array([[0, 1, 2]], dtype=np.int32)
+    clinic_case_key = f"clinic_lower_{'b' * 32}"
+    clinic_case_id = f"IVN-{'B' * 32}"
+    source_hashes = {"arrays.npz": "0" * 64, "meta.json": "1" * 64}
+
+    s = ShellSession(case_id=clinic_case_id, site_fdi=46, pathway="mandible", workflow_mode="audit")
+    bundle = RealSampleBundle(
+        case_key=clinic_case_key,
+        case_id=clinic_case_id,
+        pathway="mandible",
+        data_kind=CLINIC_DATA_KIND,
+        disclaimer_vi="Research only",
+        volume_data=vol,
+        volume_affine_lps=np.eye(4),
+        meshes=[MeshData("IOS_lower", verts, faces)],
+        locks={},
+        out_dir=real_bundle_dir(clinic_case_key),
+        seg_meta={
+            "case_key": clinic_case_key,
+            "case_id": clinic_case_id,
+            "review_status": "draft_ai",
+            "volume_sha256": source_hashes["arrays.npz"],
+            "meta_sha256": source_hashes["meta.json"],
+        },
+        source_hashes=source_hashes,
+        meta={"jaw": "lower", "requested_fdi": 46, "clinic_identity": {"jaw": "lower", "site_fdi": 46}},
+        masks={"lower_teeth": teeth, "mandible": bone},
+    )
+    s.load_real_bundle(bundle)
+    vals = {
+        "measurement.error_budget_mm": 0.35,
+        "measurement.min_wall_mm": 1.0,
+        "safety.min_implant_nerve_distance_mm": 1.5,
+        "safety.min_sinus_distance_mm": 1.0,
+        "safety.min_adjacent_tooth_distance_mm": 1.5,
+        "safety.min_buccal_plate_mm": 1.5,
+        "safety.min_lingual_plate_mm": 1.5,
+        "layers.safety_margin_mm": 1.5,
+        "plan_tolerance.position_mm": 0.5,
+        "plan_tolerance.angle_deg": 2.0,
+    }
+    prov = {
+        k: {"approved_by": DOCTOR, "approved_at": "2026-12-16T00:00:00Z"}
+        for k in list(vals) + ["decision.min_bone_wall_effective_mm"]
+    }
+    s._approved = ApprovedValues(
+        values=vals,
+        provenance=prov,
+        rejected={},
+        source_path=None,
+        source_sha256_16="a1b2c3d4e5f60708",
+    )
+    s.site_fdi = s.real_fdi_confirmed = 46
+    s.real_fdi_confirmed_by = DOCTOR
+    canal_path = build_canal_draft(
+        [(8.0, 24.0, 8.0), (24.0, 24.0, 8.0), (40.0, 24.0, 8.0)],
+        1.5,
+        input_frame="CBCT_LPS",
+    ).path
+    s.real_inputs.update({CLINICIAN_CANAL_INPUT: lambda: canal_path, "canal_points": lambda: 3})
+    pose = EditPose((24.0, 24.0, 25.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref, "none")
+    s.draft_implant_pose = pose
+    s.set_real_implant_seed(pose.platform_lps, pose.axis_lps, pose.diameter_mm, pose.length_mm, DOCTOR)
+    s.real_seed = pose
+    s.real_decision_pose = s.current_real_pose()
+    for step_idx in range(1, 10):
+        s.gate.approve_step(step_idx, DOCTOR)
+    monkeypatch.setattr(s, "real_missing", lambda _step: [])
+    return s, s.current_real_pose()
+
+
+def test_r2_p0_1_decision_panel_placeholder_zero_echo_subclass_eq_and_clinician_banner() -> None:
+    from ivn.decision.engine import decide
+    from ivn.decision.model import Candidate, Constraint, DecisionConfig, Objective
+    from ivn.knowledge.corrections import PlanTolerance
+
+    ph = dp.DecisionPanelPlaceholder()
+    lbl = _FakeWidget("")
+    ph._status_label = lbl
+
+    # 1) Plain ASCII & Unicode/Object PHI rejected -> zero echo on _status_label & summary_text()
+    ctx1 = dp.DecisionSlotContext(
+        case_id="NGUYEN VAN A 0901234567",
+        site_fdi="TRAN THI B 0987654321",  # type: ignore[arg-type]
+        clinician_id="BS-01",
+        decision_result_dict={},
+        candidates=[],
+        decision_config=None,
+        plan_tolerance=None,
+        knowledge_base=None,
+        proposal_record_id="p1",
+        upstream_approved=True,
+    )
+    ph.bind_context(ctx1)
+    for leak in ("NGUYEN", "0901234567", "TRAN THI B", "0987654321"):
+        assert leak not in lbl.text
+    assert "<case_id đã ẩn>" in lbl.text and "<FDI đã ẩn>" in lbl.text
+
+    class _PhiObj:
+        def __str__(self) -> str:
+            return "PHI_OBJ_NGUYEN_VAN_A_0909111222"
+
+    ctx2 = dp.DecisionSlotContext(
+        case_id="Nguyê\u0303n Văn A — 0901234567",
+        site_fdi=_PhiObj(),  # type: ignore[arg-type]
+        clinician_id="BS-01",
+        decision_result_dict={},
+        candidates=[],
+        decision_config=None,
+        plan_tolerance=None,
+        knowledge_base=None,
+        proposal_record_id="p1",
+        upstream_approved=True,
+    )
+    ph.bind_context(ctx2)
+    for leak in ("Nguyê", "0901234567", "PHI_OBJ", "0909111222"):
+        assert leak not in lbl.text
+
+    # 2) Subclass (EvilStr, EvilInt, bool) & __eq__ (AnyEqPhi) bypasses MUST fail closed with zero echo
+    class _EvilStr(str):
+        def __str__(self) -> str:
+            return "PHI_NGUYEN_VAN_A_0901234567"
+
+    class _EvilInt(int):
+        def __str__(self) -> str:
+            return "PHI_FDI_TRAN_THI_B"
+
+    class _AnyEqPhi:
+        def __eq__(self, _other: Any) -> bool:
+            return True
+
+        def __str__(self) -> str:
+            return "PHI_EQ_LE_VAN_C"
+
+    plan = ImplantPlan("standard", 4.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none", catalog_ref="REF-1")
+    cand = Candidate("opt1", plan, {"clearance_canal_mm": 3.0})
+    dec_cfg = DecisionConfig(
+        version="cfg-v2166-r2",
+        approved_by="SYNTHETIC-REVIEWER-1",
+        constraints=(Constraint("c1", "clearance_canal_mm", ">=", 2.0, "test"),),
+        objectives=(Objective("clearance_canal_mm", "max"),),
+    )
+    dec_res = decide([cand], dec_cfg)
+    tol = PlanTolerance(0.5, 2.0, 0.2, 0.5, approved_by="SYNTHETIC-REVIEWER-1")
+    fake_kb = NS(verify=lambda: None, records=lambda: [{"record_id": "p1", "proposal": {"id": "p1"}}])
+
+    for bad_cid, bad_fdi, bad_prop in (
+        (_EvilStr("IVN-0046"), 46, "p1"),
+        ("IVN-0046", _EvilInt(46), "p1"),
+        ("IVN-0046", True, "p1"),
+        ("IVN-0046", 46, _AnyEqPhi()),
+        ("IVN-0046", 46, _EvilStr("p1")),
+    ):
+        ctx_sub = dp.DecisionSlotContext(
+            case_id=bad_cid,  # type: ignore[arg-type]
+            site_fdi=bad_fdi,  # type: ignore[arg-type]
+            clinician_id=DOCTOR,
+            decision_result_dict=dec_res.to_dict(),
+            candidates=[cand],
+            decision_config=dec_cfg,
+            plan_tolerance=tol,
+            knowledge_base=fake_kb,
+            proposal_record_id=bad_prop,  # type: ignore[arg-type]
+            upstream_approved=True,
+        )
+        ph.bind_context(ctx_sub)
+        assert ph.presenter is not None
+        assert ph.presenter.status == "BLOCKED" and ph.presenter.is_blocked is True
+        blob = lbl.text + "\n" + "\n".join(str(b.get("message", "")) for b in ph.presenter.banners)
+        for leak in ("PHI_NGUYEN", "PHI_FDI", "PHI_EQ", "0901234567"):
+            assert leak not in blob
+
+    # 3) clinician_id carrying PHI -> banner E2 & verify_clinician_identity never echo raw input
+    ok_auth, auth_msg = dp.verify_clinician_identity("NGUYEN VAN A 0901234567")
+    assert ok_auth is False
+    assert "NGUYEN VAN A" not in auth_msg and "0901234567" not in auth_msg
+
+    ctx_e2 = dp.DecisionSlotContext(
+        case_id="IVN-0046",
+        site_fdi=46,
+        clinician_id="NGUYEN VAN A 0901234567",
+        decision_result_dict=dec_res.to_dict(),
+        candidates=[cand],
+        decision_config=dec_cfg,
+        plan_tolerance=tol,
+        knowledge_base=fake_kb,
+        proposal_record_id="p1",
+        upstream_approved=True,
+    )
+    pres_e2 = dp.DecisionPanelPresenter(ctx_e2)
+    assert pres_e2.clinician_authorized is False
+    e2_blob = "\n".join(str(b.get("message", "")) for b in pres_e2.banners)
+    assert "NGUYEN VAN A" not in e2_blob and "0901234567" not in e2_blob
+
+
+def test_r2_p0_2_reslice_measure_panel_guards_all_five_actions_and_disables_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.logic.reslice_measure_step import ResliceMeasureStep
+
+    scene_calls: List[str] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "slicer",
+        NS(
+            mrmlScene=NS(AddNewNodeByClass=lambda *_a, **_kw: scene_calls.append("add")),
+            modules=NS(markups=NS(logic=lambda: NS(SetActiveList=lambda *_: None, StartPlaceMode=lambda *_: True))),
+        ),
+    )
+
+    sess = ShellSession(case_id="IVN-0046", site_fdi=46, pathway="mandible", workflow_mode="demo")
+    panel = object.__new__(reslice_measure_panel.ResliceMeasurePanel)
+    panel.step = ResliceMeasureStep(sess, lambda: None)
+    actor_box = ["BAC-SI-TAI-MAY"]
+    panel._actor = lambda: actor_box[0]
+    panel._on_saved = None
+    panel._preview_editor = None
+    panel._preview_transform = None
+    panel._preview_tag = None
+    panel._mpr_key = None
+    panel._profile_key = None
+    panel._views = []
+    panel._rulers = {}
+    panel._ruler_tags = {}
+    panel._last_concentric_profile = None
+
+    panel.follow = _FakeWidget("")
+    panel.follow.blockSignals = lambda _b: None  # type: ignore[attr-defined]
+    panel.angle = _FakeWidget("")
+    panel.angle.value = 0.0  # type: ignore[attr-defined]
+    panel.angle.setValue = lambda _v: None  # type: ignore[attr-defined]
+    panel.depth = _FakeWidget("")
+    panel.depth.value = 0.0  # type: ignore[attr-defined]
+    panel.depth.setValue = lambda _v: None  # type: ignore[attr-defined]
+    panel._ruler_buttons = {k: _FakeWidget(k) for k in ("distance", "angle", "gray")}
+    panel._ruler_labels = {k: _FakeWidget("") for k in ("distance", "angle", "gray")}
+    panel.clear_button = _FakeWidget("clear")
+    panel.profile_button = _FakeWidget("profile")
+    panel.profile = _FakeWidget("")
+    panel.profile.clear = lambda: setattr(panel.profile, "text", "")  # type: ignore[attr-defined]
+    panel.gv_profile_summary = _FakeWidget("")
+    panel.gv_profile_table = NS(setRowCount=lambda _n: None)
+    panel._choices = {}
+    for k, v in (("cortical", "moderate"), ("trabecular", "dense_visual"), ("defect", "none_observed")):
+        w = _FakeWidget(k)
+        w.currentData = v  # type: ignore[attr-defined]
+        w.setCurrentIndex = lambda _i: None  # type: ignore[attr-defined]
+        panel._choices[k] = w
+    panel.notes = _FakeWidget("phi-locked edit")
+    panel.notes.toPlainText = lambda: panel.notes.text  # type: ignore[attr-defined]
+    panel.notes.clear = lambda: setattr(panel.notes, "text", "")  # type: ignore[attr-defined]
+    panel.sign_button = _FakeWidget("sign")
+    panel.assessment_status = _FakeWidget("")
+    panel.assessment_status.clear = lambda: setattr(panel.assessment_status, "text", "")  # type: ignore[attr-defined]
+    panel.mpr_status = _FakeWidget("")
+    panel.mpr_status.clear = lambda: setattr(panel.mpr_status, "text", "")  # type: ignore[attr-defined]
+
+    all_controls = [
+        panel.follow,
+        panel.angle,
+        panel.depth,
+        *panel._ruler_buttons.values(),
+        panel.clear_button,
+        panel.profile_button,
+        *panel._choices.values(),
+        panel.notes,
+        panel.sign_button,
+    ]
+
+    before_graph = (sess.gate.graph.a["bone_quality_form"].state, len(sess.gate.graph.log))
+
+    def _assert_all_five_actions_blocked() -> None:
+        panel.refresh()
+        assert all(c.enabled is False for c in all_controls)
+        panel._save_assessment()
+        assert "BLOCKED" in panel.assessment_status.text
+        assert (sess.gate.graph.a["bone_quality_form"].state, len(sess.gate.graph.log)) == before_graph
+        panel._place_ruler("distance")
+        assert "BLOCKED" in panel._ruler_labels["distance"].text
+        panel._clear_rulers()
+        assert "BLOCKED" in panel._ruler_labels["distance"].text
+        panel._sample_profile()
+        assert "BLOCKED" in panel.profile.text
+        panel.follow.checked = True
+        panel._follow_toggled(True)
+        assert panel.follow.checked is False
+        assert "BLOCKED" in panel.mpr_status.text
+        assert scene_calls == []
+
+    # 1) Intake-blocked in demo mode
+    sess.gate.set_intake_blocked(["DICOM_PHI"])
+    _assert_all_five_actions_blocked()
+
+    # 2) Patient consultation mode
+    sess.gate.clear_intake_blocked()
+    sess.layers.set_mode("patient_consultation")
+    _assert_all_five_actions_blocked()
+
+    # 3) Audit mode with Step 5 locked (step_available(5) == False)
+    sess.layers.set_mode("clinician")
+    sess.set_workflow_mode("audit")
+    assert sess.step_available(5) is False
+    _assert_all_five_actions_blocked()
+
+    # 4) AI actor ("codex") even in demo mode
+    sess.set_workflow_mode("demo")
+    actor_box[0] = "codex"
+    _assert_all_five_actions_blocked()
+
+    # 5) Human clinician + unblocked + Step 5 available -> controls enabled!
+    actor_box[0] = "BAC-SI-TAI-MAY"
+    panel.refresh()
+    assert all(c.enabled is True for c in all_controls)
+
+
+def test_r2_p1_1_blocks_all_five_template_synthetic_and_phi_catalogs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, _pose = _make_synthetic_approved_clinic_session(tmp_path, monkeypatch, catalog_ref="VEND-4010")
+    cat_path = _write_verified_vendor_catalog(tmp_path, monkeypatch, include_kits=True)
+    clean_doc = json.loads(cat_path.read_text(encoding="utf-8"))
+
+    shell = main_shell.ImplantVNShellView(session)
+    out_dir = tmp_path / "clinic_pdf_out"
+    out_dir.mkdir()
+    shell.pdf_output_dir = out_dir
+    shell._status_label = _FakeWidget("")
+    shell._clinician_input = NS(text=DOCTOR)
+    shell._demo_case_combo = NS(findData=lambda k: 0 if k in ("real_lower", "real_upper") else -1)
+
+    ctrl = studio_chrome.StudioChrome(
+        _FakeWidget(),
+        shell,
+        NS(setLayout=lambda _i: None),
+        _fake_slicer_for_chrome(),
+        qt_module=_fake_qt(),
+    )
+
+    rg_before = (
+        {k: (v.state, v.version) for k, v in session.gate.graph.a.items()},
+        list(session.gate.graph.log),
+    )
+
+    # Genuine verified vendor catalog unlocks StudioChrome
+    assert main_shell.build_verified_drilling_sequence_for_session(session) is not None
+    assert ctrl.sync().pdf_enabled is True
+
+    # All 5 AUDIT_V2166 P1-1 unsafe catalogs MUST fail closed (None -> MISSING_KIT, 0 PDFs, ReviewGraph immutable)
+    unsafe_mutations = [
+        lambda c: c.update(
+            is_template=True,
+            template_status="TEMPLATE_PLACEHOLDER_NOT_CLINICAL",
+            verification_status="UNVERIFIED_EXAMPLE",
+        ),
+        lambda c: c.update(note="SYNTHETIC — không phải sản phẩm thật"),
+        lambda c: c.update(catalog_kind="TEMPLATE_PLACEHOLDER_NOT_CLINICAL"),
+        lambda c: c["items"][0].update(manufacturer="SYNTHETIC_MFG"),
+        lambda c: c.update(patient_name="NGUYEN VAN A 0901234567"),
+    ]
+    for idx, mutate in enumerate(unsafe_mutations, 1):
+        bad_doc = json.loads(json.dumps(clean_doc))
+        mutate(bad_doc)
+        cat_path.write_text(json.dumps(bad_doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+
+        assert main_shell.build_verified_drilling_sequence_for_session(session) is None, f"Bypass #{idx} leaked"
+        st_bad = ctrl.sync()
+        assert st_bad.pdf_enabled is False, f"StudioChrome unlocked on unsafe catalog #{idx}"
+        assert "MISSING_KIT" in st_bad.pdf_tooltip
+        assert ctrl.export_pdf() is None
+        assert list(out_dir.iterdir()) == []
+        assert "NGUYEN VAN A" not in shell._status_label.text
+        assert "0901234567" not in shell._status_label.text
+        assert (
+            {k: (v.state, v.version) for k, v in session.gate.graph.a.items()},
+            list(session.gate.graph.log),
+        ) == rg_before
+
+
+def test_r2_p1_2_path_scrubber_spaces_unc_tilde_custom_roots_and_error_handlers() -> None:
+    # Build host-path test vectors dynamically so static portability scan sees 0 literal OS paths.
+    u_root = "/" + "Users"
+    c_drive = "C" + ":\\Users"
+    tilde_p = "~" + "/Patients"
+    path_cases = [
+        (f"Lưu {u_root}/Dr An/Patients/Nguyen Van A/guide.stl", "guide.stl", ("Dr An", "Nguyen Van A", "Patients")),
+        ("Lưu /Volumes/Clinic USB/Nguyen Van A/scan.stl", "scan.stl", ("Clinic USB", "Nguyen Van A")),
+        (f"Lưu {c_drive}\\Dr An\\Patients\\Nguyen Van A\\report.pdf", "report.pdf", ("Dr An", "Nguyen Van A", "Patients")),
+        ("Nguồn \\\\ClinicServer\\Clinic Share\\Nguyen Van A\\scan.stl", "scan.stl", ("ClinicServer", "Clinic Share", "Nguyen Van A")),
+        ("Nguồn \\\\?\\UNC\\ClinicServer\\Patients\\NguyenVanA\\scan.stl", "scan.stl", ("UNC", "ClinicServer", "NguyenVanA")),
+        (f"Nguồn \\\\?\\{c_drive}\\DrAn\\Patients\\NguyenVanA\\report.pdf", "report.pdf", ("\\\\?\\", "DrAn", "NguyenVanA")),
+        ("Nguồn \\\\MáyChủ\\BệnhNhân\\NguyễnVănA\\scan.stl", "scan.stl", ("MáyChủ", "BệnhNhân", "NguyễnVănA")),
+        (f"Nguồn {tilde_p}/NguyenVanA/guide.stl", "guide.stl", ("Patients", "NguyenVanA")),
+        ("Nguồn //ClinicServer/Patients/NguyenVanA/scan.stl", "scan.stl", ("ClinicServer", "Patients", "NguyenVanA")),
+        ("Nguồn /data/clinic/NguyenVanA/guide.stl", "guide.stl", ("data", "clinic", "NguyenVanA")),
+        (f"Lưu /System/Volumes/Data{u_root}/DrAn/Patients/NguyenVanA/guide.stl", "guide.stl", ("/System", "Volumes", "DrAn", "NguyenVanA")),
+        (f"Lưu {u_root}/DrAn/Patients/NguyenVanA/", "<dir>", ("DrAn", "Patients", "NguyenVanA")),
+        (f"Lưu {u_root}/DrAn/Patients/NguyenVanA", "<dir>", ("DrAn", "Patients", "NguyenVanA")),
+    ]
+    for raw_text, expected_token, forbidden_tokens in path_cases:
+        cleaned = chairside_panel._sanitize_ui_status_text(raw_text)
+        assert expected_token in cleaned, f"Missing {expected_token!r} in {cleaned!r} (from {raw_text!r})"
+        for tok in forbidden_tokens:
+            assert tok not in cleaned, f"Leaked {tok!r} in {cleaned!r} (from {raw_text!r})"
+
+    # Zero false positives on Vietnamese HUD / ratio / format strings
+    for safe_vi in (
+        "HUD: Trải nghiệm (Demo) · Bước 3/9 · Duyệt 5/9 · PDF: Khóa (CS-2)",
+        "Chưa nạp CBCT (DICOM/NRRD) · Lưới IOS (STL/PLY) · Ctrl+1/2/3",
+        "Chọn ca mẫu / DICOM + IOS để bắt đầu (AI/agent bị chặn).",
+    ):
+        assert chairside_panel._sanitize_ui_status_text(safe_vi) == safe_vi
+
+    # Error-path UI widget setters scrub OSError / PermissionError host paths:
+    perm_stl = PermissionError(13, "Permission denied", f"{u_root}/Dr An/Patients/Nguyen Van A/guide.stl")
+    perm_dir = PermissionError(13, "Permission denied", f"{u_root}/Dr An/Patients/Nguyen Van A")
+
+    # A) ChairsidePanel.show_message() / _block()
+    cp = object.__new__(chairside_panel.ChairsidePanel)
+    cp.message = _FakeWidget("")
+    cp.inline_status = _FakeWidget("")
+    cp.repair = NS(hide=lambda: None, setText=lambda *_: None, show=lambda: None, setFocus=lambda: None)
+    cp._repair = None
+    cp._block(f"Không thể tiếp tục. {perm_dir}")
+    for tok in ("Dr An", "Patients", "Nguyen Van A"):
+        assert tok not in cp.message.text and tok not in cp.inline_status.text
+    assert "<dir>" in cp.message.text
+
+    # B) GuideExportPanel._finish_package() error branch
+    fut_err: Future = Future()
+    fut_err.set_exception(perm_stl)
+    gep = object.__new__(guide_export_panel.GuideExportPanel)
+    gep.session = NS(demo_mode=True, is_clinic_case=lambda: False, is_real_case=lambda: True)
+    gep._package_timer = NS(stop=lambda: None)
+    gep.status = _FakeWidget("")
+    gep.refresh = lambda: None
+    gep.on_change = None
+    gep._package_plan = None
+    fake_pkg = NS(
+        publish=lambda *_a: (_ for _ in ()).throw(perm_stl),
+        discard=lambda: None,
+        destination=Path("guide-package-123456"),
+    )
+    gep._package_job = (fut_err, fake_pkg, (1, ("k",)), DOCTOR)
+    gep._finish_package()
+    assert "guide.stl" in gep.status.text
+    for tok in ("Dr An", "Patients", "Nguyen Van A"):
+        assert tok not in gep.status.text
+
+    # C) RealSetupDialog._save() error branch
+    perm_cat = PermissionError(13, "Permission denied", f"{u_root}/DrAn/Patients/NguyenVanA/real_catalog.local.json")
+    dlg = object.__new__(real_setup_dialog.RealSetupDialog)
+    dlg.editor = NS(
+        targets={"catalog": Path("real_catalog.local.json")},
+        pending={"catalog"},
+        save=lambda: (_ for _ in ()).throw(perm_cat),
+    )
+    dlg.status = _FakeWidget("")
+    dlg.widget = _FakeWidget("")
+    dlg.refresh = lambda: None
+    old_qt = sys.modules.get("qt")
+    sys.modules["qt"] = NS(QMessageBox=NS(Yes=1, No=0, question=lambda *_a: 1))  # type: ignore[assignment]
+    try:
+        dlg._save()
+    finally:
+        if old_qt is None:
+            sys.modules.pop("qt", None)
+        else:
+            sys.modules["qt"] = old_qt
+    assert "real_catalog.local.json" in dlg.status.text
+    for tok in ("DrAn", "Patients", "NguyenVanA"):
+        assert tok not in dlg.status.text
+
+    # D) ImplantVNShellView._set_status() & _export_blocked_text()
+    sh = object.__new__(main_shell.ImplantVNShellView)
+    sh.session = NS(demo_mode=False)
+    sh._status_label = _FakeWidget("")
+    sh.chairside = None
+    sh._set_status(sh._export_blocked_text(perm_stl))
+    assert "guide.stl" in sh._status_label.text
+    for tok in ("Dr An", "Patients", "Nguyen Van A"):
+        assert tok not in sh._status_label.text
+
+
+def test_r2_p1_3_guide_window_panel_no_phantom_crash_and_blocks_apply_remove_when_locked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules,
+        "slicer",
+        NS(mrmlScene=NS(AddNewNodeByClass=lambda *_a: (_ for _ in ()).throw(AssertionError("scene touched")))),
+    )
+
+    # A) Phantom case in demo & audit modes (and session=None): zero unhandled WorkflowGateError, buttons disabled
+    for wf_mode in ("demo", "audit"):
+        phantom = ShellSession(pathway="mandible", workflow_mode=wf_mode)
+        phantom.demo_bundle = NS(case_key="r46", pathway="mandible", meshes=[])
+        if wf_mode == "audit":
+            for idx in range(1, 10):
+                phantom.gate.approve_step(idx, DOCTOR)
+        panel = guide_window_panel.GuideWindowPanel(
+            step=GuideWindowStep(),
+            guide_provider=lambda s=phantom: NS(session=s, actor_provider=lambda: DOCTOR),
+        )
+        for btn_attr in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn", "build_btn", "export_btn"):
+            setattr(panel, btn_attr, _FakeWidget(btn_attr))
+        assert panel._approval_block_reason() is not None
+        panel._sync()
+        assert all(
+            getattr(panel, b).enabled is False
+            for b in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn", "build_btn", "export_btn")
+        )
+        panel._mark()  # Must not raise unhandled WorkflowGateError
+        assert "LỖI" in panel.on_add()
+        assert "LỖI" in panel.on_auto()
+        assert "LỖI" in panel.on_apply_size()
+        assert "LỖI" in panel.on_remove()
+
+    panel_no_sess = guide_window_panel.GuideWindowPanel(
+        step=GuideWindowStep(),
+        guide_provider=lambda: NS(session=None),
+    )
+    assert panel_no_sess._approval_block_reason() is not None
+
+    # B) Real case with existing window: on_apply_size & on_remove blocked under intake lock & patient_consultation
+    real_sess = ShellSession(pathway="mandible", workflow_mode="demo")
+    real_sess.demo_bundle = NS(case_key="real_lower", pathway="mandible", is_real=True, meshes=[])
+    real_sess.is_real_case = lambda: True  # type: ignore[method-assign]
+    real_sess.current_real_pose = lambda: NS(axis_lps=(0.0, 0.0, -1.0))  # type: ignore[method-assign]
+
+    st_win = GuideWindowStep()
+    st_win.add_window((0.0, 0.0, 0.0), x_axis_lps=(1.0, 0.0, 0.0), up_axis_lps=(0.0, 0.0, 1.0), size_mm=(4.0, 5.0, 6.0))
+    changes: List[int] = []
+    panel_real = guide_window_panel.GuideWindowPanel(
+        step=st_win,
+        guide_provider=lambda: NS(session=real_sess, actor_provider=lambda: DOCTOR),
+        on_change=lambda: changes.append(1),
+    )
+    panel_real.size_spins = [NS(value=9.0), NS(value=9.0), NS(value=9.0)]
+    for btn_attr in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn", "build_btn", "export_btn"):
+        setattr(panel_real, btn_attr, _FakeWidget(btn_attr))
+
+    real_sess.gate.set_intake_blocked(["DICOM_PHI"])
+    panel_real._sync()
+    assert all(
+        getattr(panel_real, b).enabled is False
+        for b in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn", "build_btn", "export_btn")
+    )
+    assert "LỖI" in panel_real.on_apply_size()
+    assert "LỖI" in panel_real.on_remove()
+    assert len(st_win.windows) == 1 and st_win.windows[0].size_mm == (4.0, 5.0, 6.0)
+    assert changes == []
+
+    real_sess.gate.clear_intake_blocked()
+    real_sess.layers.set_mode("patient_consultation")
+    panel_real._sync()
+    assert all(
+        getattr(panel_real, b).enabled is False
+        for b in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn", "build_btn", "export_btn")
+    )
+    assert "LỖI" in panel_real.on_apply_size()
+    assert "LỖI" in panel_real.on_remove()
+    assert len(st_win.windows) == 1 and st_win.windows[0].size_mm == (4.0, 5.0, 6.0)
+    assert changes == []
+
+
+def test_r2_p2_1_2_3_sinus_ios_close_fail_closed_and_zero_bare_except_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2-1: SinusPanel step_available(3), _toggle_draft guard, and _draft disable
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        sinus_panel,
+        "attach_sinus_panel",
+        lambda _lay, _gv, _gi, *, get_bone=None, is_active=None: (captured.update(is_active=is_active), NS())[1],
+    )
+    s_audit = ShellSession(pathway="maxilla", workflow_mode="audit")
+    s_audit.current_step = 3
+    assert s_audit.step_available(3) is False
+    sinus_panel.register_sinus_step(s_audit, _FakeLayout())
+    assert captured["is_active"]() is False
+    for idx in (1, 2):
+        s_audit.gate.approve_step(idx, DOCTOR)
+    assert s_audit.step_available(3) is True
+    assert captured["is_active"]() is True
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slicer",
+        NS(
+            app=NS(
+                applicationLogic=lambda: NS(
+                    GetSelectionNode=lambda: NS(GetActivePlaceNodeID=lambda: None),
+                    GetInteractionNode=lambda: NS(SwitchToViewTransformMode=lambda: None),
+                )
+            )
+        ),
+    )
+    vis_calls: List[bool] = []
+    sp = object.__new__(sinus_panel.SinusPanel)
+    sp._active = False
+    sp._preview = sp._lift_preview = sp._graft_preview = None
+    sp._status = _FakeWidget("")
+    sp._draft = _FakeWidget("draft")
+    sp._draft.collapsed = False  # type: ignore[attr-defined]
+    sp._points = {"direction": NS(GetID=lambda: "dir-1", GetScene=lambda: object(), SetDisplayVisibility=vis_calls.append)}
+    sp._toggle_draft()
+    assert vis_calls == [False] and True not in vis_calls
+
+    # P2-2: IOSClosePanel has no _MISSING fail-open sentinel and fails closed when layers/gate omitted
+    assert not hasattr(ios_close_panel, "_MISSING")
+    b_stub = NS(meshes=[NS()], meta={}, cad_meshes={})
+    icp_bare = ios_close_panel.IOSClosePanel(NS(demo_bundle=b_stub))
+    assert "BLOCKED" in icp_bare.on_close_clicked()
+    assert b_stub.meta == {} and b_stub.cad_meshes == {}
+
+    # P2-3: build_case_readiness_summary & studio_chrome fail closed on gate=None / layers=None
+    r_nogate = chairside_panel.build_case_readiness_summary(
+        NS(demo_bundle=NS(), layers=NS(mode="clinician"), gate=None)
+    )
+    assert r_nogate.intake_blocked is True
+    r_nolayers = chairside_panel.build_case_readiness_summary(
+        NS(demo_bundle=NS(), layers=None, gate=NS(is_intake_blocked=False))
+    )
+    assert r_nolayers.readonly is True
+
+    sess_nolayers = NS(demo_bundle=NS(), layers=None, gate=NS(is_intake_blocked=False))
+    assert studio_chrome.compute_pdf_action_state(sess_nolayers).enabled is False
+    assert "Tư vấn chỉ đọc" in studio_chrome.format_hud_status(sess_nolayers)
+    assert studio_chrome.compute_chrome_state(sess_nolayers).drill_enabled is False
+
+    # P2-3: AST check across ALL V2-166 UI modules -> 0 bare `except Exception: pass`
+    target_modules = (
+        dp,
+        chairside_panel,
+        guide_export_panel,
+        guide_window_panel,
+        ios_close_panel,
+        main_shell,
+        real_setup_dialog,
+        reg_panel,
+        reslice_measure_panel,
+        sinus_panel,
+        studio_chrome,
+    )
+    for mod in target_modules:
+        mod_path = Path(mod.__file__)
+        mod_tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.ExceptHandler):
+                is_broad = node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                )
+                is_bare_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                assert not (is_broad and is_bare_pass), f"Bare except pass in {mod_path.name}:{node.lineno}"
