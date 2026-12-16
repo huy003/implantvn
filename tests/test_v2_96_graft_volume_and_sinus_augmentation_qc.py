@@ -273,8 +273,61 @@ def test_vial_rounding_and_overflow():
     # Tiny positive ratio (1e-13) must require at least 1 vial, never 0!
     tiny_ratio = _estimate(*mesh, bulk_packing_fraction=1.0, overfill_factor=1.0, vial_unit_cc=1e13)
     assert tiny_ratio.min_vials_required == 1
+    # P2-2: Cap min_vials_required <= 1_000_000; reject 200-309 digit vial counts.
+    for tiny_unit in (5e-324, 1e-308, 1e-200, 1e-7):
+        with pytest.raises(GraftRegionError):
+            _estimate(*mesh, vial_unit_cc=tiny_unit)
+
+
+def test_self_intersecting_overlapping_and_nested_shells_rejected():
+    # P1-1a: Crossing hourglass / bow-tie (closed 2-manifold, chi=2, self-intersecting)
+    v_h = np.array([
+        [0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0],
+        [4, 4, 10], [0, 4, 10], [0, 0, 10], [4, 0, 10],
+    ], dtype=float)
+    f_h = np.array([
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+        (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+    ], dtype=np.int64)
+    # Orient outward so signed volume > 0 if negative
+    a, b, c = v_h[f_h[:, 0]], v_h[f_h[:, 1]], v_h[f_h[:, 2]]
+    if float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) < 0:
+        f_h = f_h[:, ::-1]
     with pytest.raises(GraftRegionError):
-        _estimate(*mesh, vial_unit_cc=5e-324)
+        _estimate(v_h, f_h)
+
+    # P1-1b: [0,10]^3 box with top [3,7]^2 shaft poked through z=0 to z=-50 (volume cancellation!)
+    outer = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], float)
+    inner = np.array([[3, 3], [7, 3], [7, 7], [3, 7]], float)
+    v_p = np.vstack([
+        np.c_[outer, np.zeros(4)],       # 0..3 bottom outer
+        np.c_[outer, np.full(4, 10.0)],  # 4..7 top outer
+        np.c_[inner, np.full(4, 10.0)],  # 8..11 top inner rim
+        np.c_[inner, np.full(4, -50.0)], # 12..15 poked shaft bottom
+    ])
+    f_p = [(0, 2, 1), (0, 3, 2), (12, 13, 14), (12, 14, 15)]
+    for i in range(4):
+        j = (i + 1) % 4
+        f_p.extend([
+            (i, j, j + 4), (i, j + 4, i + 4),          # outer walls
+            (4 + i, 4 + j, 8 + j), (4 + i, 8 + j, 8 + i),  # top annulus
+            (8 + i, 8 + j, 12 + j), (8 + i, 12 + j, 12 + i),  # shaft walls going down
+        ])
+    with pytest.raises(GraftRegionError):
+        _estimate(v_p, np.array(f_p, dtype=np.int64))
+
+    # P1-1c: Overlapping outward cubes [0,10]^3 + [5,15]x[0,10]^2 (double-count attack)
+    v1, f1 = _frustum(10.0, 10.0, 10.0)
+    v2 = v1 + np.array([5.0, 0.0, 0.0])
+    with pytest.raises(GraftRegionError):
+        _estimate(np.vstack((v1, v2)), np.vstack((f1, f1 + len(v1))))
+
+    # P1-1d: Nested outward cube [2,8]^3 strictly inside [0,10]^3 (non-disjoint)
+    v_in, f_in = _frustum(6.0, 6.0, 6.0)
+    v_in = v_in + np.array([2.0, 2.0, 2.0])
+    with pytest.raises(GraftRegionError):
+        _estimate(np.vstack((v1, v_in)), np.vstack((f1, f_in + len(v1))))
 
 
 def test_uint64_face_overflow_rejected():
@@ -302,7 +355,7 @@ def test_dome_pass_and_height_threshold_equality():
     qc = _qc(h)
     assert type(qc) is SinusMembraneTentingQC and qc.peak_lift_mm == 2.0
     assert qc.status == "PASS" and qc.failure_reasons == ()
-    assert qc.lifted_footprint_area_mm2 == np.count_nonzero(h > 1e-9) * 0.375
+    assert qc.lifted_footprint_area_mm2 == np.count_nonzero(h > max(1e-6, 1e-3 * 2.0)) * 0.375
     assert qc.effective_footprint_diameter_mm == 2 * math.sqrt(qc.lifted_footprint_area_mm2 / math.pi)
     assert qc.tenting_aspect_ratio == 2 / qc.effective_footprint_diameter_mm
     exact = _qc(h, max_lift_height_mm=2.0, max_membrane_slope_deg=qc.max_slope_deg,
@@ -313,9 +366,10 @@ def test_dome_pass_and_height_threshold_equality():
         qc.status = "FAIL"
 
 
-def test_single_pixel_spike_uses_adjacent_edges():
+def test_single_pixel_spike_uses_2d_corner_gradients():
     qc = _qc(_spike())
-    assert qc.status == "FAIL" and qc.max_slope_deg == math.degrees(math.atan(6.0))
+    expected_slope = math.degrees(math.atan(math.hypot(3.0 / 0.5, 3.0 / 0.75)))
+    assert qc.status == "FAIL" and math.isclose(qc.max_slope_deg, expected_slope, rel_tol=1e-12)
     assert qc.failure_reasons == ("excessive_membrane_slope", "excessive_tenting_aspect_ratio")
     assert qc.n_lifted_cells == 1 and qc.lifted_volume_mm3 == 1.125
     assert qc.lifted_volume_cc == 1.125 / 1000.0
@@ -324,15 +378,68 @@ def test_single_pixel_spike_uses_adjacent_edges():
     assert summary(tenting_qc=high)["overall_status"] == "FAIL"
 
 
-def test_flat_zero_lift_and_subnanometer_footprint():
+def test_2d_cell_corner_slopes_on_steps_ridges_checkerboard_and_corner_spike():
+    # P1-3: All 4 cases have true 2D corner gradient 1.1 * sqrt(2) -> 57.265 deg > 50.0 -> FAIL!
+    i, j = np.indices((7, 7))
+    step45 = np.where(i + j >= 6, 1.1, 0.0)
+    ridge = np.eye(7, dtype=float) * 1.1
+    checker = np.where((i + j) % 2 == 0, 1.1, 0.0)
+    corner = np.zeros((7, 7), dtype=float)
+    corner[0, 0] = 1.1
+    expected_deg = math.degrees(math.atan(1.1 * math.sqrt(2.0)))
+    for grid in (step45, ridge, checker, corner):
+        ref = evaluate_sinus_membrane_tenting_qc(
+            grid,
+            grid_spacing_u_mm=1.0,
+            grid_spacing_v_mm=1.0,
+            max_lift_height_mm=4.0,
+            max_membrane_slope_deg=50.0,
+            max_tenting_aspect_ratio=5.0,
+            rbh_status="CERTIFIED",
+        )
+        assert ref.status == "FAIL" and "excessive_membrane_slope" in ref.failure_reasons
+        assert abs(ref.max_slope_deg - expected_deg) < 1e-12
+        for rot in (grid.T, np.rot90(grid), grid[::-1], grid[:, ::-1]):
+            r2 = evaluate_sinus_membrane_tenting_qc(
+                rot,
+                grid_spacing_u_mm=1.0,
+                grid_spacing_v_mm=1.0,
+                max_lift_height_mm=4.0,
+                max_membrane_slope_deg=50.0,
+                max_tenting_aspect_ratio=5.0,
+                rbh_status="CERTIFIED",
+            )
+            assert r2.max_slope_deg == ref.max_slope_deg
+
+
+def test_flat_zero_lift_noise_floor_and_trapezoidal_domain_area():
     flat = _qc(np.zeros((3, 5)))
     assert flat.status == "PASS" and flat.failure_reasons == ()
     assert flat.peak_lift_mm == flat.max_slope_deg == flat.lifted_volume_cc == 0
     assert flat.tenting_aspect_ratio == flat.effective_footprint_diameter_mm == 0
-    h = np.full((3, 3), 1e-9)
+    h = np.full((3, 3), 1e-6)
     assert _qc(h).n_lifted_cells == 0
-    h[0, 0] = math.nextafter(1e-9, 1.0)
+    h[0, 0] = math.nextafter(1e-6, 1.0)
     assert _qc(h).n_lifted_cells == 1
+    # P2-1a: Unpadded 3x3 uniform lift has exact trapezoidal domain area 4.0 mm2 (not 9.0 mm2).
+    unif = evaluate_sinus_membrane_tenting_qc(
+        np.full((3, 3), 2.0),
+        grid_spacing_u_mm=1.0,
+        grid_spacing_v_mm=1.0,
+        max_lift_height_mm=4.0,
+        max_membrane_slope_deg=50.0,
+        max_tenting_aspect_ratio=5.0,
+        rbh_status="CERTIFIED",
+    )
+    assert unif.lifted_footprint_area_mm2 == 4.0 and unif.lifted_volume_mm3 == 8.0
+    # P2-1b: 101x101 spike with 2e-9 or 1e-7 mm floor cannot dilute tenting_aspect_ratio into PASS!
+    for eps_floor in (2e-9, 1e-7):
+        noisy = np.full((101, 101), eps_floor, dtype=float)
+        noisy[50, 50] = 3.0
+        qc_n = _qc(noisy)
+        assert qc_n.status == "FAIL"
+        assert qc_n.n_lifted_cells == 1 and qc_n.lifted_footprint_area_mm2 == 0.375
+        assert "excessive_tenting_aspect_ratio" in qc_n.failure_reasons
 
 
 def test_anisotropic_ramp_central_gradient_and_trapezoids():
@@ -341,7 +448,7 @@ def test_anisotropic_ramp_central_gradient_and_trapezoids():
     qc = _qc(h, grid_spacing_u_mm=2.0, grid_spacing_v_mm=3.0)
     assert abs(qc.max_slope_deg - math.degrees(math.atan(math.hypot(0.5, 1.0)))) < 1e-12
     assert qc.lifted_volume_mm3 == 4 * 7 * 2 * 3 * ((2 + 27) / 2)
-    assert qc.lifted_footprint_area_mm2 == 5 * 8 * 2 * 3
+    assert qc.lifted_footprint_area_mm2 == 4 * 7 * 2 * 3
 
 
 def test_both_diagonal_slopes_can_dominate():
@@ -368,7 +475,7 @@ def test_rotation_reflection_and_transpose_invariance(seed):
             assert abs(getattr(result, attr) - getattr(ref, attr)) < 1e-12
 
 
-@pytest.mark.parametrize("status", [None, "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE"])
+@pytest.mark.parametrize("status", [None, "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE", "UNKNOWN"])
 def test_default_certification_required_and_opt_out_explicit(status):
     with pytest.raises(SinusLiftError):
         evaluate_sinus_membrane_tenting_qc(_dome(), rbh_status=status, **LIMITS)
@@ -379,8 +486,21 @@ def test_default_certification_required_and_opt_out_explicit(status):
         replace(result, require_certified_rbh=True)
 
 
-def test_result_with_explicit_grid_and_disagreement_guard():
-    lifted = SinusLiftResult(
+def test_result_with_explicit_grid_and_strict_certification_guard():
+    def _make_lifted(**overrides):
+        base = dict(
+            planned_volume_mm3=1.125, planned_volume_cm3=0.001125, discretization_uncertainty_mm3=0.1,
+            elevation_height_mm=3.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
+            error_budget_mm=0.5, approach="crestal", graft_mask=LabelMap(np.ones((3, 3, 3), bool), np.eye(4)),
+            not_a_biological_prediction=True, note="synthetic", rbh_status="CERTIFIED",
+            rbh_lower_bound_mm=3.0, rbh_lower_bound_after_budget_mm=2.5,
+        )
+        base.update(overrides)
+        res = SinusLiftResult(**base)
+        object.__setattr__(res, "lift_heights_mm", _dome())
+        return res
+
+    lifted_no_grid = SinusLiftResult(
         planned_volume_mm3=1.125, planned_volume_cm3=0.001125, discretization_uncertainty_mm3=0.1,
         elevation_height_mm=3.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
         error_budget_mm=0.5, approach="crestal", graft_mask=LabelMap(np.ones((3, 3, 3), bool), np.eye(4)),
@@ -388,19 +508,45 @@ def test_result_with_explicit_grid_and_disagreement_guard():
         rbh_lower_bound_mm=3.0, rbh_lower_bound_after_budget_mm=2.5,
     )
     with pytest.raises(SinusLiftError):
-        _qc(lifted)
-    object.__setattr__(lifted, "lift_heights_mm", _spike())
-    assert _qc(lifted) == _qc(_spike())
-    # Inheriting CERTIFIED status from SinusLiftResult when rbh_status=None works,
-    # while CERTIFIED with missing lower bound or UNCERTIFIED fails closed.
-    assert evaluate_sinus_membrane_tenting_qc(lifted, **LIMITS) == _qc(_spike())
-    object.__setattr__(lifted, "rbh_lower_bound_mm", None)
+        _qc(lifted_no_grid)
+    lifted = _make_lifted()
+    assert _qc(lifted) == _qc(_dome())
+    assert evaluate_sinus_membrane_tenting_qc(lifted, **LIMITS) == _qc(_dome())
+
+    # P1-2: All 11 tampered CERTIFIED SinusLiftResult payloads must fail closed!
+    class SubSinusLiftResult(SinusLiftResult):
+        pass
+
+    tampered_cases = [
+        _make_lifted(rbh_lower_bound_mm=-5.0, residual_bone_height_mm=-5.0),
+        _make_lifted(residual_bone_height_mm=3.0, rbh_lower_bound_mm=-2.0),
+        _make_lifted(rbh_lower_bound_mm=math.nan, residual_bone_height_mm=math.nan),
+        _make_lifted(rbh_lower_bound_mm=math.inf, residual_bone_height_mm=math.inf),
+        _make_lifted(rbh_lower_bound_mm=True, residual_bone_height_mm=True),
+        _make_lifted(rbh_lower_bound_mm="3.0", residual_bone_height_mm="3.0"),
+        _make_lifted(rbh_lower_bound_mm=EvilFloat(3.0), residual_bone_height_mm=EvilFloat(3.0)),
+        _make_lifted(residual_bone_height_mm=5.0, rbh_lower_bound_mm=1.0),
+        _make_lifted(frame="RAS"),
+        _make_lifted(not_a_biological_prediction=False),
+        _make_lifted(rbh_lower_bound_mm=None),
+    ]
+    sub = SubSinusLiftResult(**{k: v for k, v in vars(lifted).items() if k != "lift_heights_mm"})
+    object.__setattr__(sub, "lift_heights_mm", _dome())
+    tampered_cases.append(sub)
+    for bad_res in tampered_cases:
+        with pytest.raises(SinusLiftError):
+            evaluate_sinus_membrane_tenting_qc(bad_res, **LIMITS)
+        with pytest.raises(SinusLiftError):
+            _qc(bad_res)
+
+    # P3-2: simulate_sinus_lift UNKNOWN status rejected when required, accepted when require_certified_rbh=False
+    unk = _make_lifted(rbh_status="UNKNOWN", residual_bone_height_mm=None, rbh_lower_bound_mm=None)
     with pytest.raises(SinusLiftError):
-        evaluate_sinus_membrane_tenting_qc(lifted, **LIMITS)
-    object.__setattr__(lifted, "rbh_lower_bound_mm", 3.0)
-    object.__setattr__(lifted, "rbh_status", "UNKNOWN")
+        evaluate_sinus_membrane_tenting_qc(unk, **LIMITS)
     with pytest.raises(SinusLiftError):
-        _qc(lifted)
+        _qc(unk)
+    ok_unk = evaluate_sinus_membrane_tenting_qc(unk, require_certified_rbh=False, **LIMITS)
+    assert ok_unk.rbh_status == "UNKNOWN" and summary(tenting_qc=ok_unk)["tenting_qc"]["rbh_status"] == "UNKNOWN"
 
 
 class EvilFloat(float):
@@ -415,7 +561,7 @@ class EvilStr(str):
     pass
 
 
-@pytest.mark.parametrize("status", [EvilStr("CERTIFIED"), True, ["CERTIFIED"], "UNKNOWN", "certified", ""])
+@pytest.mark.parametrize("status", [EvilStr("CERTIFIED"), True, ["CERTIFIED"], "BOGUS", "certified", ""])
 def test_strict_rbh_enum_even_when_optional(status):
     for required in (True, False):
         with pytest.raises(SinusLiftError):
@@ -527,6 +673,11 @@ def test_empty_graft_and_numeric_overflow_are_domain_errors():
     "SITE-Misch", "SITE-Misch-D2", "SITE-Lekholm", "SITE-Lekholm-Zarb", "SITE-H.U.",
     "SITE-H.U.850", "SITE-D_2", "SITE-850HU", "SITE-bone_density_700", "SITE-nan", "SITE-true",
     "SITE-123_45_6789", "SITE-0912-345-678", "SITE-091-234-5678",
+    # P1-4: CamelCase / prefix / 13+ digit / H_U / GV / D2 bypass payloads
+    "SITEPatientName", "SITEPatientBirthDate", "R16MRN12345", "R16DOB19850412",
+    "R16CCCD012345", "1234567890123", "0084912345678", "SITEHU_CALIBRATED",
+    "SITEHU850", "SITEhu850", "SITE_H_U", "SITE-H-U", "SITEH_U", "SITED2",
+    "SITEMISCH", "SITELEKHOLM", "SITEZARB", "SITE_GV_850", "SITEGV850", "SITEBN123",
     "SITE-patientNAME", "SITE_mRn", "SITE_DOB20240101",
     "SITE.pAtIeNt_iD", "SITE-Benh_Nhan", r"C:\patient", "../draft", "SITE/dir", "site..token",
     "SITE\u202eR16", "SITE\u2067R16", "SITE\u200bR16", "SITE\ufeffR16", "SITE\nR16",
@@ -544,6 +695,60 @@ def test_identifier_rejections_never_echo_input(payload):
         summary(mutated)
     for error in (graft_error, site_error, mutation_error):
         assert payload not in str(error.value) and payload not in repr(error.value)
+
+
+def test_clean_technical_ids_accepted():
+    for cid in ("SITE-16", "SINUS_R26", "GRAFT-01", "MAX_L26", "DEFECT_14", "SITE-R16.2", "REAL_LOWER"):
+        est = _estimate(*_frustum(), defect_id=cid)
+        assert est.defect_id == cid
+        assert summary(est, site_id=cid)["site_id"] == cid
+
+
+def test_p3_1_evilstr_dict_keys_and_physical_bounds_rejected():
+    # EvilStr key in __dict__ rejected on direct .validate() and summary()
+    g = _estimate(*_frustum())
+    d_g = object.__getattribute__(g, "__dict__")
+    val_cc = d_g.pop("volume_cc")
+    d_g[EvilStr("volume_cc")] = val_cc
+    with pytest.raises(GraftRegionError):
+        g.validate()
+    with pytest.raises(SinusAugmentationQCError):
+        summary(g)
+
+    q = _qc(_dome())
+    d_q = object.__getattribute__(q, "__dict__")
+    val_pk = d_q.pop("peak_lift_mm")
+    d_q[EvilStr("peak_lift_mm")] = val_pk
+    with pytest.raises(SinusLiftError):
+        q.validate()
+    with pytest.raises(SinusAugmentationQCError):
+        summary(tenting_qc=q)
+
+    # 3D isoperimetric bound violation (V=1e6, A=1e-6)
+    g_iso = _estimate(*_frustum(100.0, 100.0, 100.0))
+    object.__setattr__(g_iso, "surface_area_mm2", 1e-6)
+    with pytest.raises(GraftRegionError):
+        g_iso.validate()
+    with pytest.raises(SinusAugmentationQCError):
+        summary(g_iso)
+
+    # Tenting physical bounds: single-cell peak=3.0 with slope=0.0, and volume=1e9 > peak * area
+    q_bad = _qc(_spike())
+    object.__setattr__(q_bad, "max_slope_deg", 0.0)
+    object.__setattr__(q_bad, "status", "FAIL")
+    object.__setattr__(q_bad, "failure_reasons", ("excessive_tenting_aspect_ratio",))
+    with pytest.raises(SinusLiftError):
+        q_bad.validate()
+    with pytest.raises(SinusAugmentationQCError):
+        summary(tenting_qc=q_bad)
+
+    q_vol = _qc(_spike())
+    object.__setattr__(q_vol, "lifted_volume_mm3", 1e9)
+    object.__setattr__(q_vol, "lifted_volume_cc", 1e6)
+    with pytest.raises(SinusLiftError):
+        q_vol.validate()
+    with pytest.raises(SinusAugmentationQCError):
+        summary(tenting_qc=q_vol)
 
 
 @pytest.mark.parametrize("key,value", [

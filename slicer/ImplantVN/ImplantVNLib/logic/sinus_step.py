@@ -645,7 +645,11 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
                 or graft.euler_characteristic > 2 * graft.n_components
                 or abs(graft.euler_characteristic) > 16_000_000
                 or type(graft.min_vials_required) is not int
-                or graft.min_vials_required < 1
+                or not (1 <= graft.min_vials_required <= 1_000_000)
+                or (
+                    math.log(36.0 * math.pi) + 2.0 * math.log(graft.volume_mm3)
+                    > 3.0 * math.log(graft.surface_area_mm2) + math.log(1.0 + 1e-6)
+                )
             ):
                 raise SinusAugmentationQCError("Inconsistent graft estimate")
             cc = graft.volume_mm3 / 1000.0
@@ -656,6 +660,7 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
             if (
                 not all(math.isfinite(x) for x in (cc, dispensed, solid, void, ratio_vials, ratio_vials - 1e-12))
                 or ratio_vials <= 0.0
+                or ratio_vials - 1e-12 > 1_000_000.0
                 or graft.volume_cc != cc
                 or graft.dispensed_graft_cc != dispensed
                 or graft.particulate_solid_cc != solid
@@ -669,7 +674,7 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
             if (
                 type(qc.require_certified_rbh) is not bool
                 or type(qc.rbh_status) is not str
-                or qc.rbh_status not in ("CERTIFIED", "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE")
+                or qc.rbh_status not in ("CERTIFIED", "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE", "UNKNOWN")
                 or (qc.require_certified_rbh and qc.rbh_status != "CERTIFIED")
             ):
                 raise SinusAugmentationQCError("Missing or inconsistent RBH certification")
@@ -702,18 +707,25 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
             ):
                 raise SinusAugmentationQCError("Invalid tenting measurements")
             cell_area = qc.grid_spacing_u_mm * qc.grid_spacing_v_mm
-            area = qc.n_lifted_cells * cell_area
+            min_area = 0.25 * qc.n_lifted_cells * cell_area
+            max_area = qc.n_lifted_cells * cell_area
+            area = qc.lifted_footprint_area_mm2
             diameter = 2.0 * math.sqrt(area / math.pi)
             ratio = qc.peak_lift_mm / diameter if diameter > 0.0 else 0.0
             vol_cc = qc.lifted_volume_mm3 / 1000.0
+            max_vol = qc.peak_lift_mm * area * (1.0 + 1e-6)
             if (
-                not all(math.isfinite(x) for x in (cell_area, area, diameter, ratio, vol_cc))
+                not all(math.isfinite(x) for x in (cell_area, min_area, max_area, diameter, ratio, vol_cc, max_vol))
                 or cell_area <= 0.0
-                or (qc.peak_lift_mm > 1e-9) != (qc.n_lifted_cells > 0)
+                or (qc.peak_lift_mm > 1e-6) != (qc.n_lifted_cells > 0)
+                or (qc.n_lifted_cells > 0) != (area > 0.0)
+                or (qc.n_lifted_cells > 0) != (qc.lifted_volume_mm3 > 0.0)
+                or area < min_area * (1.0 - 1e-12)
+                or area > max_area * (1.0 + 1e-12)
                 or (qc.peak_lift_mm == 0.0 and qc.max_slope_deg != 0.0)
-                or (qc.peak_lift_mm == 0.0) != (qc.lifted_volume_mm3 == 0.0)
+                or (1 <= qc.n_lifted_cells < 9 and qc.max_slope_deg <= 0.0)
+                or qc.lifted_volume_mm3 > max_vol
                 or (qc.lifted_volume_mm3 > 0.0 and qc.lifted_volume_cc == 0.0)
-                or qc.lifted_footprint_area_mm2 != area
                 or qc.effective_footprint_diameter_mm != diameter
                 or qc.tenting_aspect_ratio != ratio
                 or qc.lifted_volume_cc != vol_cc

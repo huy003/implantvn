@@ -1107,8 +1107,11 @@ _AUG_REAL_SCALAR_TYPES = _AUG_INT_SCALAR_TYPES | frozenset(
 )
 _AUG_MAX_VERTICES = 2_000_000
 _AUG_MAX_FACES = 4_000_000
+_AUG_MAX_VIALS = 1_000_000
 _AUG_MAX_GRID_DIM = 2048
 _AUG_MAX_COORD = math.sqrt(np.finfo(float).max)
+_AUG_LOG_36_PI = math.log(36.0 * math.pi)
+_AUG_ISOPERIMETRIC_TOL_LOG = math.log(1.0 + 1e-6)
 
 
 def _aug_strict_float(value: object) -> float:
@@ -1158,22 +1161,44 @@ def _check_augmentation_id(value: object) -> None:
     if (
         type(value) is not str
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
-        or any(ord(ch) < 32 or ord(ch) >= 127 or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"} for ch in value)
+        or any(
+            ord(ch) < 32
+            or ord(ch) >= 127
+            or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"}
+            for ch in value
+        )
         or ".." in value
         or value.endswith(".")
+    ):
+        raise GraftRegionError("Invalid technical identifier")
+    compact = re.sub(r"[-._]", "", value)
+    if (
+        re.search(r"\d{9,}", value)
+        or re.search(r"\d{9,}", compact)
         or re.search(
-            r"(?<!\d)(?:\d{9,12}|\d{3}[-._]\d{2}[-._]\d{4}|\d{3}[-._]\d{3}[-._]\d{4}"
-            r"|\d{4}[-._]\d{3}[-._]\d{3}|\d{3}(?:[-._]\d{3}){2,3})(?!\d)",
-            value,
-        )
-        or re.search(
-            r"(?:^|[^A-Za-z0-9]|_)(?:patient|mrn|bn|dob|birth[-_.]*date|date[-_.]*of[-_.]*birth|"
-            r"ngay[-_.]*sinh|ho[-_.]*(?:va[-_.]*)?ten|benh[-_.]*nhan|cccd|cmnd|sdt|"
-            r"ssn|phone|email|address|hu[-_.]*calibrated|hounsfield|misch|lekholm|zarb|"
-            r"bone[-_.]*density|density[-_.]*\d+|(?:nan|inf|infinity|true|false)(?![A-Za-z0-9])|"
-            r"d[-_.]*[1-5](?![A-Za-z0-9]))",
+            r"(?:patient|mrn|dob|birth[-_.]*date|date[-_.]*of[-_.]*birth|"
+            r"ngay[-_.]*sinh|ho[-_.]*va[-_.]*ten|ho[-_.]*ten|benh[-_.]*nhan|"
+            r"cccd|cmnd|sdt|ssn|phone|email|address|"
+            r"hounsfield|misch|lekholm|zarb|calibrated|bone[-_.]*density|"
+            r"density[-_.]*\d+|gray[-_.]*val|grey[-_.]*val)",
             value,
             re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:^|[^A-Za-z0-9]|_)(?:bn|(?:nan|inf|infinity|true|false)(?![A-Za-z0-9])|"
+            r"d[-_.]?[1-5](?![A-Za-z0-9]))",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:^|[^A-Za-z])(?:h[-_.]u|hu|gv)(?![A-Za-z])|(?:hu|gv)\d+",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:H[-_.]U(?![a-z])|HU(?![a-z])|GV(?![a-z])|BN\d+|D[-_.]?[1-5](?![A-Za-z0-9]))",
+            value,
+            re.ASCII,
         )
     ):
         raise GraftRegionError("Invalid technical identifier")
@@ -1283,7 +1308,12 @@ def _vial_count(amount: float, unit: float) -> int:
     ratio = amount / unit
     if not math.isfinite(ratio) or ratio <= 0.0 or not math.isfinite(ratio - 1e-12):
         raise GraftRegionError("Vial count outside numeric range")
-    return max(1, int(math.ceil(ratio - 1e-12)))
+    if ratio - 1e-12 > float(_AUG_MAX_VIALS):
+        raise GraftRegionError("Vial count exceeds safe numeric cap")
+    count = max(1, int(math.ceil(ratio - 1e-12)))
+    if count > _AUG_MAX_VIALS:
+        raise GraftRegionError("Vial count exceeds safe numeric cap")
+    return count
 
 
 @dataclass(frozen=True)
@@ -1311,7 +1341,11 @@ class ParticulateGraftEstimate:
         if type(self) is not ParticulateGraftEstimate:
             raise GraftRegionError("Invalid graft estimate fields")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if type(inst_dict) is not dict or set(inst_dict.keys()) != _PARTICULATE_GRAFT_FIELD_NAMES:
+        if (
+            type(inst_dict) is not dict
+            or any(type(k) is not str for k in inst_dict)
+            or set(inst_dict.keys()) != _PARTICULATE_GRAFT_FIELD_NAMES
+        ):
             raise GraftRegionError("Invalid graft estimate fields")
         _check_augmentation_id(self.defect_id)
         _check_packing(self.bulk_packing_fraction, self.overfill_factor, self.vial_unit_cc, strict_float=True)
@@ -1329,6 +1363,12 @@ class ParticulateGraftEstimate:
             or self.void_space_cc < 0.0
         ):
             raise GraftRegionError("Invalid graft volumes or area")
+        # 3D isoperimetric bound: 36 * pi * V^2 <= A^3 * (1 + 1e-6), evaluated in log space (overflow-safe).
+        if (
+            _AUG_LOG_36_PI + 2.0 * math.log(self.volume_mm3)
+            > 3.0 * math.log(self.surface_area_mm2) + _AUG_ISOPERIMETRIC_TOL_LOG
+        ):
+            raise GraftRegionError("Graft volume violates 3D isoperimetric surface-area bound")
         if (
             type(self.n_components) is not int
             or not (1 <= self.n_components <= _AUG_MAX_FACES)
@@ -1337,7 +1377,7 @@ class ParticulateGraftEstimate:
             or self.euler_characteristic > 2 * self.n_components
             or abs(self.euler_characteristic) > 4 * _AUG_MAX_FACES
             or type(self.min_vials_required) is not int
-            or self.min_vials_required < 1
+            or not (1 <= self.min_vials_required <= _AUG_MAX_VIALS)
         ):
             raise GraftRegionError("Invalid graft counts or topology")
         cc = self.volume_mm3 / 1000.0
@@ -1360,6 +1400,7 @@ _PARTICULATE_GRAFT_FIELD_NAMES = frozenset(ParticulateGraftEstimate.__dataclass_
 
 def _particulate_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[float, float, int, int]:
     from ivn.mesh_ops import mesh_topology_report
+    from ivn.mesh_selfint import self_intersections
 
     topology = mesh_topology_report(vertices, faces)
     if (
@@ -1391,19 +1432,60 @@ def _particulate_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[floa
 
     volumes = []
     areas = []
+    comp_meta = []
     for group in groups:
-        u_pts = vertices[np.unique(group)]
+        u_idx, inv_idx = np.unique(group, return_inverse=True)
+        u_pts = vertices[u_idx]
         center = u_pts.mean(axis=0)
         resid = (u_pts - center).mean(axis=0)
         if np.all(np.isfinite(resid)):
             center = center + resid
-        a, b, c = (vertices[group[:, i]] - center for i in range(3))
+        v_rel = np.ascontiguousarray(u_pts - center, dtype=np.float64)
+        f_loc = np.ascontiguousarray(inv_idx.reshape(-1, 3), dtype=np.int64)
+        a, b, c = v_rel[f_loc[:, 0]], v_rel[f_loc[:, 1]], v_rel[f_loc[:, 2]]
         volume = math.fsum(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0
         area = 0.5 * math.fsum(np.linalg.norm(np.cross(b - a, c - a), axis=1))
         if not math.isfinite(volume) or volume <= 0.0 or not math.isfinite(area) or area <= 0.0:
             raise GraftRegionError("Each graft shell must enclose positive signed volume")
+        # Reject intra-component geometric self-intersections on centroid-shifted coords (SE(3)-accurate).
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            n_si, _ = self_intersections(v_rel, f_loc, check_patch=True)
+        if int(n_si) > 0:
+            raise GraftRegionError("Self-intersecting graft shell is not permitted")
         volumes.append(volume)
         areas.append(area)
+        comp_meta.append((center, v_rel, f_loc, u_pts.min(axis=0), u_pts.max(axis=0), u_pts[0]))
+
+    # Reject cross-component geometric overlap or nested containment while preserving disjoint shells.
+    if len(comp_meta) >= 2:
+        testers: dict[int, _ClosedMeshPointTester] = {}
+        for i in range(len(comp_meta)):
+            ci, vi_rel, fi_loc, loi, hii, pti = comp_meta[i]
+            for j in range(i + 1, len(comp_meta)):
+                cj, vj_rel, fj_loc, loj, hij, ptj = comp_meta[j]
+                if not (bool(np.all(loi <= hij)) and bool(np.all(loj <= hii))):
+                    continue
+                pair_center = 0.5 * (ci + cj)
+                vi_pair = vi_rel + (ci - pair_center)
+                vj_pair = vj_rel + (cj - pair_center)
+                v_pair = np.ascontiguousarray(np.vstack((vi_pair, vj_pair)), dtype=np.float64)
+                f_pair = np.ascontiguousarray(np.vstack((fi_loc, fj_loc + len(vi_pair))), dtype=np.int64)
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    n_pair_si, _ = self_intersections(v_pair, f_pair, check_patch=True)
+                if int(n_pair_si) > 0:
+                    raise GraftRegionError("Overlapping graft shells are not permitted")
+                if i not in testers:
+                    testers[i] = _ClosedMeshPointTester(vi_rel, fi_loc)
+                if j not in testers:
+                    testers[j] = _ClosedMeshPointTester(vj_rel, fj_loc)
+                q_i_in_j = pti - cj
+                q_j_in_i = ptj - ci
+                if (
+                    float(testers[j](q_i_in_j[0], q_i_in_j[1], q_i_in_j[2])) > 0.0
+                    or float(testers[i](q_j_in_i[0], q_j_in_i[1], q_j_in_i[2])) > 0.0
+                ):
+                    raise GraftRegionError("Nested graft shells are not permitted")
+
     total_vol = math.fsum(volumes)
     total_area = math.fsum(areas)
     if not (math.isfinite(total_vol) and total_vol > 0.0 and math.isfinite(total_area) and total_area > 0.0):
