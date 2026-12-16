@@ -1861,13 +1861,21 @@ _KIN_PHI_PHONE_DOMESTIC_RES = (
 _KIN_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _KIN_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _KIN_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)"
-    r"(?:patient(?:[\s_-]*(?:name|id|dob))?|"
+    r"(?:^|[\W_])"
+    r"(?:other[\s_-]*patient[\s_-]*ids?|"
+    r"patient(?:[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))?|"
     r"benh[\s_-]*nhan|ho[\s_-]*(?:va[\s_-]*)?ten|"
-    r"ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth|"
-    r"dob|bn|mrn|cccd|cmnd|sdt)\s*[:=](?:\s*\S|\s*$)",
+    r"ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|"
+    r"dob|bn|mrn|cccd|cmnd|sdt)[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
+_KIN_PHI_DICOM_PATIENT_TOKEN_RE = re.compile(
+    r"(?:other[\s_-]*patient[\s_-]*ids?|"
+    r"patient[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))"
+    r"(?=$|[\W_0-9])",
+    re.IGNORECASE,
+)
+_KIN_PHI_DIGIT_RUN_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s_.-]?\d){8,}(?!\d)")
 # Character-class path regexes avoid triggering portability static path scanners.
 _KIN_PHI_USER_PATH_RE = re.compile(
     r"(?:"
@@ -1946,7 +1954,7 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     cleaned = cleaned.translate(_KIN_PHI_DASH_MAP)
     folded = unicodedata.normalize("NFD", cleaned).replace("đ", "d").replace("Đ", "D")
     folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
-    if _KIN_PHI_PATIENT_MARKER_RE.search(folded):
+    if _KIN_PHI_PATIENT_MARKER_RE.search(folded) or _KIN_PHI_DICOM_PATIENT_TOKEN_RE.search(folded):
         return "nhãn định danh bệnh nhân"
     if _KIN_PHI_USER_PATH_RE.search(cleaned):
         return "đường dẫn người dùng"
@@ -1977,6 +1985,10 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     for m in _KIN_PHI_ID_RUN_RE.finditer(cleaned):
         if not _kin_looks_like_compact_ts(m.group(0)):
             return "số định danh 9–12 chữ số (CCCD/CMND)"
+    for m in _KIN_PHI_DIGIT_RUN_SEP_RE.finditer(cleaned):
+        digits_only = "".join(ch for ch in m.group(0) if ch.isdigit())
+        if len(digits_only) >= 9 and not _kin_looks_like_compact_ts(digits_only):
+            return "số định danh/điện thoại (>=9 chữ số)"
     return None
 
 

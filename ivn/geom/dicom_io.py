@@ -1003,7 +1003,11 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
         rescale_intercept=float(min(icpts)),
     )
     vendor_family = detect_cbct_vendor_family(mfr_joined)
-    if cal_prov.is_cbct_device or cal_prov.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED":
+    if (
+        cal_prov.is_cbct_device
+        or cal_prov.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED"
+        or (cal_prov.reason_code == "NON_CT_MODALITY" and unit == "HU")
+    ):
         unit = INTENSITY_UNIT_GV_UNCALIBRATED
         basis = (
             f"CBCT/thiết bị chưa xác minh hiệu chuẩn ({cal_prov.vendor_family}, "

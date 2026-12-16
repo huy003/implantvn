@@ -170,7 +170,11 @@ def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
         and cal_prov_meta.get("intensity_unit") == bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
         and (
             bool(cal_prov_meta.get("is_cbct_device"))
-            or cal_prov_meta.get("reason_code") == "NON_ASCII_MANUFACTURER_UNVERIFIED"
+            or cal_prov_meta.get("reason_code") in (
+                "NON_ASCII_MANUFACTURER_UNVERIFIED",
+                "NON_CT_MODALITY",
+            )
+            or meta_intensity_unit == "HU"
         )
     ):
         meta_intensity_unit = bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED

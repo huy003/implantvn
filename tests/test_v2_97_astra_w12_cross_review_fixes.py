@@ -404,13 +404,13 @@ def test_p2_2_polygonal_boss_bore_inscribed_radius_never_interferes_with_pin() -
         p0 = inner_ring[i]
         p1 = inner_ring[(i + 1) % 8]
         mid_r = float(np.linalg.norm(0.5 * (p0 + p1)))
-        assert mid_r >= 1.05 - 1e-9  # strictly >= bore_radius_mm and >= pin_radius (1.0 mm)!
+        assert mid_r >= 1.0 - 1e-9  # strictly >= pin_radius (1.0 mm) with zero interference!
 
-    # If compensated circumradius >= boss_outer_radius_mm -> must fail closed!
+    # If compensated circumradius (pin_rad / cos(pi/8) = 1.08239) >= boss_outer_radius_mm -> fail closed!
     with pytest.raises(GuideBodyError):
         build_fixation_pin_boss_mesh(
             pin,
-            boss_outer_radius_mm=1.10,
+            boss_outer_radius_mm=1.07,
             bore_radius_mm=1.05,
             boss_length_mm=5.0,
             n_segments=8,
@@ -976,6 +976,21 @@ def test_p1_9_unmeasured_crest_to_sleeve_bottom_never_passes_checklist() -> None
         ("pin-MRN=77889", ("77889", "MRN"), ValueError),
         ("IMP-850 HU", ("850 HU", "850"), BoneQualityError),
         ("IMP-Misch D2", ("Misch", "D2"), BoneQualityError),
+        ("PatientBirthDate=20000101", ("20000101", "PatientBirthDate"), ValueError),
+        ('{"PatientName":"X"}', ("PatientName",), ValueError),
+        ('"PatientID":"12345"', ("12345", "PatientID"), ValueError),
+        ("PatientSex=M", ("PatientSex",), ValueError),
+        ("PatientAge=45Y", ("45Y", "PatientAge"), ValueError),
+        ("PatientAddress=123 Main", ("123 Main", "PatientAddress"), ValueError),
+        ("PatientPhone=5550199", ("5550199", "PatientPhone"), ValueError),
+        ("PatientComments=secret", ("secret", "PatientComments"), ValueError),
+        ("OtherPatientIDs=999", ("999", "OtherPatientIDs"), ValueError),
+        ("BirthDate=19900101", ("19900101", "BirthDate"), ValueError),
+        ("fooPatientBirthDate", ("PatientBirthDate",), ValueError),
+        ("IMP_091_234_5678", ("091_234_5678",), ValueError),
+        ("HU_CALIBRATED", ("HU_CALIBRATED", "HU"), BoneQualityError),
+        ("H.U.", ("H.U.",), BoneQualityError),
+        ("D_2", ("D_2",), BoneQualityError),
     ],
 )
 def test_p1_10_delimiter_prefixed_phi_and_f06_blocked_zero_echo(
@@ -1125,3 +1140,139 @@ def test_real_cases_smoke_envelope_pins_and_review_graph_immutable(case_name: st
         copy.deepcopy(gate.graph.log),
     )
     assert snap_after == snap_before
+
+
+# =============================================================================
+# AUDIT-V297 R2 Regression Tests (P1-1, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def test_r2_p2_1_spec_rejects_conflicting_or_invalid_collar_platform_dome_kwargs() -> None:
+    spacing = 0.25
+    mask = np.zeros((48, 41, 41), dtype=bool)
+    mask[4:44, 7:34, 7:34] = True
+    aff = np.diag([spacing, spacing, spacing, 1.0])
+    pose = _se3(np.eye(3), (20 * spacing, 20 * spacing, 8 * spacing))
+    straight_spec = ParametricImplantSpec(diameter_mm=4.0, apical_diameter_mm=4.0, length_mm=6.0)
+
+    for bad_kw in (
+        {"collar_height_mm": 2.0},
+        {"platform_diameter_mm": 5.0},
+        {"apical_dome_height_mm": 1.0},
+        {"collar_height_mm": float("nan")},
+        {"collar_height_mm": True},
+        {"collar_height_mm": -99.0},
+        {"platform_diameter_mm": float("inf")},
+        {"platform_diameter_mm": False},
+        {"apical_dome_height_mm": -1.0},
+    ):
+        with pytest.raises(BoneAuditError):
+            evaluate_peri_implant_bone_envelope(
+                pose,
+                bone_mask=mask,
+                bone_affine=aff,
+                spec=straight_spec,
+                min_wall_thickness_mm=1.0,
+                max_probe_mm=2.0,
+                n_angles=4,
+                n_depths=4,
+                mask_certified=True,
+                **bad_kw,
+            )
+
+    # Matching explicit collar/platform/dome kwargs with spec succeeds cleanly
+    flared_spec = ParametricImplantSpec(
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=6.0,
+        collar_height_mm=1.5,
+        platform_diameter_mm=4.5,
+        apical_dome_height_mm=0.5,
+    )
+    env_ok = evaluate_peri_implant_bone_envelope(
+        pose,
+        bone_mask=mask,
+        bone_affine=aff,
+        spec=flared_spec,
+        collar_height_mm=1.5,
+        platform_diameter_mm=4.5,
+        apical_dome_height_mm=0.5,
+        min_wall_thickness_mm=1.0,
+        max_probe_mm=2.0,
+        n_angles=4,
+        n_depths=4,
+        mask_certified=True,
+    )
+    assert env_ok.status == "PASS"
+
+
+def test_r2_p2_2_mixed_ct_mr_ct_series_propagates_gv_uncalibrated_consistently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mixed_slices = [
+        _make_dicom_slice(z_mm=0.0, instance_number=1, modality="CT", rescale_type="HU"),
+        _make_dicom_slice(z_mm=0.5, instance_number=2, modality="MR", rescale_type="HU"),
+        _make_dicom_slice(z_mm=1.0, instance_number=3, modality="CT", rescale_type="HU"),
+    ]
+    series_dir = _write_dicom_series(tmp_path / "mixed_ct_mr_ct", mixed_slices)
+    loaded = load_series(series_dir)
+    cal = loaded.provenance["calibration_provenance"]
+    assert cal["reason_code"] == "NON_CT_MODALITY"
+    assert cal["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert loaded.provenance["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 20.0]],
+        dtype=np.float64,
+    )
+    faces = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    ios_path = tmp_path / "ios_mixed.stl"
+    write_stl_binary(ios_path, verts, faces, note="v2_97_r2")
+    monkeypatch.setenv("IVN_CLINIC_CASE_DIR", str(tmp_path / "clinic_mixed"))
+    res = import_clinic_case(series_dir, ios_path, jaw="lower", fdi=46)
+    meta = json.loads((res.out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert res.meta["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert meta["info"]["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+
+
+def test_r2_p3_1_root_target_rejects_ambiguous_crown_lps_and_coronal_lps() -> None:
+    pin = FixationPinSpec("PIN-1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), diameter_mm=2.0, length_mm=10.0)
+    ambiguous_root = {
+        "root_id": "tooth_45",
+        "crown_lps": [4.0, 0.0, 0.0],
+        "coronal_lps": [1.0, 0.0, 0.0],
+        "apex_lps": [4.0, 0.0, 10.0],
+        "radius_mm": 1.5,
+    }
+    with pytest.raises(GuideError, match="crown_lps.*coronal_lps"):
+        evaluate_fixation_pin_clearances(
+            [pin],
+            root_targets=[ambiguous_root],
+            min_pin_to_implant_mm=2.0,
+            min_pin_to_pin_mm=3.0,
+            min_pin_to_canal_mm=2.0,
+            min_pin_to_sleeve_mm=1.5,
+            min_pin_to_root_clearance_mm=1.5,
+        )
+
+
+def test_r2_p3_2_boss_inscribed_bore_radius_is_monotonically_non_decreasing() -> None:
+    pin = FixationPinSpec("PIN-MONO", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), diameter_mm=2.0, length_mm=10.0)
+    apothems: List[float] = []
+    for r_bore in (1.00, 1.05, 1.08, 1.085, 1.15):
+        verts, _ = build_fixation_pin_boss_mesh(
+            pin,
+            boss_outer_radius_mm=3.0,
+            bore_radius_mm=r_bore,
+            boss_length_mm=5.0,
+            n_segments=8,
+        )
+        inner_ring = verts[:8, :2]
+        min_apothem = min(
+            float(np.linalg.norm(0.5 * (inner_ring[i] + inner_ring[(i + 1) % 8])))
+            for i in range(8)
+        )
+        assert min_apothem >= pin.radius_mm - 1e-12
+        apothems.append(min_apothem)
+    for prev, curr in zip(apothems, apothems[1:]):
+        assert curr >= prev - 1e-12

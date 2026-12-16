@@ -1406,6 +1406,8 @@ def _validate_root_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.
         if "crown_lps" in item or "coronal_lps" in item or "apex_lps" in item:
             if "points" in item or "points_lps" in item:
                 raise GuideError(f"root_targets[{idx}]: không trộn lẫn endpoints và points")
+            if "crown_lps" in item and "coronal_lps" in item:
+                raise GuideError(f"root_targets[{idx}]: không cung cấp đồng thời cả crown_lps và coronal_lps")
             p_top_key = "crown_lps" if "crown_lps" in item else "coronal_lps"
             if p_top_key not in item or "apex_lps" not in item:
                 raise GuideError(f"root_targets[{idx}]: thiếu {p_top_key} hoặc apex_lps")

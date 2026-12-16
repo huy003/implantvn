@@ -444,9 +444,9 @@ def evaluate_peri_implant_bone_envelope(
     apical_diameter_mm: float | None = None,
     length_mm: float | None = None,
     spec: Any = None,
-    collar_height_mm: float = 0.0,
+    collar_height_mm: float | None = None,
     platform_diameter_mm: float | None = None,
-    apical_dome_height_mm: float = 0.0,
+    apical_dome_height_mm: float | None = None,
     bone_mask: Any,
     bone_affine: Any,
     min_wall_thickness_mm: float,
@@ -506,14 +506,39 @@ def evaluate_peri_implant_bone_envelope(
             l_chk = _strict_audit_real(length_mm, "length_mm", allow_zero=False)
             if not math.isclose(l_chk, length, rel_tol=1e-9, abs_tol=1e-9):
                 raise BoneAuditError("length_mm disagrees with spec.length_mm")
+        if collar_height_mm is not None:
+            c_chk = _strict_audit_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+            if not math.isclose(c_chk, float(resolved_spec.collar_height_mm), rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("collar_height_mm disagrees with spec.collar_height_mm")
+        if platform_diameter_mm is not None:
+            p_chk = _strict_audit_real(platform_diameter_mm, "platform_diameter_mm", allow_zero=False)
+            spec_plat = (
+                float(resolved_spec.platform_diameter_mm)
+                if resolved_spec.platform_diameter_mm is not None
+                else d_cor
+            )
+            if not math.isclose(p_chk, spec_plat, rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("platform_diameter_mm disagrees with spec.platform_diameter_mm")
+        if apical_dome_height_mm is not None:
+            ad_chk = _strict_audit_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+            if not math.isclose(ad_chk, float(resolved_spec.apical_dome_height_mm), rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("apical_dome_height_mm disagrees with spec.apical_dome_height_mm")
     else:
         d_cor = _strict_audit_real(diameter_mm, "diameter_mm", allow_zero=False)
         d_api = _strict_audit_real(apical_diameter_mm, "apical_diameter_mm", allow_zero=False)
         if d_api > d_cor:
             raise BoneAuditError(f"apical_diameter_mm ({d_api}) must be <= diameter_mm ({d_cor})")
         length = _strict_audit_real(length_mm, "length_mm", allow_zero=False)
-        collar_h = _strict_audit_real(collar_height_mm, "collar_height_mm", allow_zero=True)
-        dome_h = _strict_audit_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+        collar_h = (
+            0.0
+            if collar_height_mm is None
+            else _strict_audit_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+        )
+        dome_h = (
+            0.0
+            if apical_dome_height_mm is None
+            else _strict_audit_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+        )
         plat_d = (
             None
             if platform_diameter_mm is None
