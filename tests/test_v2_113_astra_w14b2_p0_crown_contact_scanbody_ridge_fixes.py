@@ -1,0 +1,684 @@
+"""V2-113 adversarial regression tests closing XA-W14B2 P0-1 and all #101/#103 findings.
+
+Covers:
+- P0-1: Bent exterior slot under roof classified as outer wall (ivn/crown_axis.py).
+- P1-1: Sub-step air interval exact trilinear cubic ray crossing (ivn/pano.py).
+- P1-2: Explicit rbh_lower_bound_certified=False denial & contradictory dome RBH (ivn/sinus.py).
+- P1-3: Asymmetric stepped-collar V-bevel sustained axial crease veto (ivn/bite.py).
+- P1-8, P1-9, P2-4, P2-5, P2-6: Open antagonist transverse cut, complete solid containment,
+  immutable vertex distance arrays, pose-invariant clipped penetration area, and positive
+  face-interior gap + bounded in-band integration (ivn/crown_eval.py + prosthetic_step.py).
+- P1-4, P2-1, P3-2, stub_n1: DICOM PS3.15 keywords/8-hex tags, HUvalue850/GVscore400 F06
+  blocking with 0 echo, and clean-ID preservation (QUAD_1/ID_1/CAD_2/SITE_ID_4/stub_n1)
+  across ivn/phi_f06_guard.py and all 6 #101/#103 modules.
+- P3-3: Portable ImplantVNLib.logic.* imports in tests/test_v2_102_*.py.
+"""
+from __future__ import annotations
+
+import dataclasses
+import math
+import sys
+from pathlib import Path
+from typing import Tuple
+
+import numpy as np
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SLICER_MOD_DIR = str(_REPO_ROOT / "slicer" / "ImplantVN")
+if _SLICER_MOD_DIR not in sys.path:
+    sys.path.insert(0, _SLICER_MOD_DIR)
+
+from ivn.bite import evaluate_scanbody_mesh_geometry_qc
+from ivn.crown_axis import evaluate_screw_channel_emergence
+from ivn.crown_eval import ProstheticContactMap, compute_prosthetic_contact_map
+from ivn.guide_hug import HuggingError, evaluate_guide_seating_tripod_stability
+from ivn.multi_implant import (
+    ImplantParallelismInput,
+    MultiImplantError,
+    evaluate_multi_implant_parallelism_and_crestal_spacing,
+)
+from ivn.nav_export import NavExportError, verify_nav_fiducial_lever_arm_tre
+from ivn.pano import ArchCurve, measure_arch_cross_section_ridge_profile
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+from ivn.sinus import (
+    ResidualBoneHeightResult,
+    SinusError,
+    SinusLiftDomeResult,
+    segment_sinus_roi,
+    sinus_readiness_metrics,
+)
+from ImplantVNLib.logic.guide_window_step import (
+    GuideWindowStepError,
+    guide_seating_stability_diagnostics,
+)
+from ImplantVNLib.logic.prosthetic_step import (
+    ProstheticStepError,
+    prosthetic_contact_and_channel_qc,
+)
+from ImplantVNLib.logic.real_plan import multi_implant_parallelism_summary
+from ImplantVNLib.logic.reslice_measure_step import (
+    ResliceMeasureError,
+    ridge_and_anterior_loop_diagnostics,
+)
+from tests.test_v2_80_wave11_cad_geometry_p2_hardening import _make_synthetic_sinus_case
+from tests.test_v2_88_crown_contact_map_and_screw_channel_qc import make_hollow_box
+from tests.test_v2_94_ridge_cross_section_profiler_and_anterior_loop_qc import _straight_arch
+from tests.test_v2_98_astra_w11w13_cross_review_fixes import (
+    _make_stepped_360_collar_v_bevel_scanbody,
+)
+from tests.test_v2_99_mesh_printability_and_decimation_fidelity_qc import (
+    _extrude_2d_polygon_prism,
+)
+from tests.test_v2_102_astra_w12w13b2_cross_review_fixes import (
+    _equilateral_tripod,
+    _valid_pass_tripod,
+    make_box,
+    random_se3_1000mm,
+    transform_mesh,
+)
+
+
+def _make_bent_exterior_slot_under_roof(*, bend_y: float = 1.1) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact XA-W14B2 P0-1 closed 26-vertex, 48-face mesh with bent exterior slot under roof."""
+    poly = [
+        (-5.0, -5.0),
+        (5.0, -5.0),
+        (5.0, bend_y),
+        (3.0, bend_y),
+        (3.0, -1.5),
+        (0.8, -1.5),
+        (0.8, 1.5),
+        (5.0, 1.5),
+        (5.0, 5.0),
+        (-5.0, 5.0),
+    ]
+    v, f = _extrude_2d_polygon_prism(poly, z1=8.0)
+    f = f[~np.all(f >= 10, axis=1)]
+    underside = [(12, 13, 17), (13, 16, 17), (13, 14, 15), (13, 15, 16)]
+    ring = [10 + idx for idx in (0, 1, 2, 7, 8, 9)]
+    v_top = np.array([[v[idx, 0], v[idx, 1], 10.0] for idx in ring], dtype=np.float64)
+    v = np.vstack([v, v_top])
+    extra_f = list(underside)
+    for k in range(len(ring)):
+        a, b = ring[k], ring[(k + 1) % len(ring)]
+        c, d = 20 + k, 20 + (k + 1) % len(ring)
+        extra_f.append((a, b, d))
+        extra_f.append((a, d, c))
+    for k in range(1, len(ring) - 1):
+        extra_f.append((20, 20 + k, 20 + k + 1))
+    f = np.vstack([f, np.asarray(extra_f, dtype=np.int64)])
+    return v, f
+
+
+def _transform_arch(arch: ArchCurve, rot: np.ndarray, trans: np.ndarray) -> ArchCurve:
+    kw = {}
+    for fld in dataclasses.fields(arch):
+        val = getattr(arch, fld.name)
+        if isinstance(val, np.ndarray) and val.ndim == 2 and val.shape[1] == 3:
+            kw[fld.name] = (val @ rot.T + trans) if "point" in fld.name else (val @ rot.T)
+        elif isinstance(val, np.ndarray) and val.ndim == 1 and val.shape[0] == 3:
+            kw[fld.name] = rot @ val
+    return dataclasses.replace(arch, **kw)
+
+
+def _make_stepped_collar_single_flat_scanbody(
+    *,
+    r_post: float = 3.0,
+    r_collar: float = 2.2,
+    h_collar: float = 3.0,
+    h_post: float = 9.0,
+    x_cut: float = 2.35,
+    n_seg: int = 72,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Valid closed stepped-collar scanbody with ONE true planar lateral bevel flat."""
+    half_ang = math.acos(x_cut / r_post)
+    y_max = r_post * math.sin(half_ang)
+    arc_thetas = np.linspace(half_ang, 2.0 * math.pi - half_ang, n_seg, endpoint=True)
+    post_ring = [(r_post * math.cos(th), r_post * math.sin(th)) for th in arc_thetas]
+    for k in range(1, 16):
+        t = k / 16.0
+        post_ring.append((x_cut, -y_max + t * (2.0 * y_max)))
+    post_xy = np.asarray(post_ring, dtype=np.float64)
+    ring_ang = np.arctan2(post_xy[:, 1], post_xy[:, 0])
+    collar_xy = np.column_stack((r_collar * np.cos(ring_ang), r_collar * np.sin(ring_ang)))
+    m = len(post_xy)
+    rings = [
+        (collar_xy, 0.0),
+        (collar_xy, 0.5 * h_collar),
+        (collar_xy, h_collar),
+        (0.5 * (collar_xy + post_xy), h_collar + 0.35),
+    ]
+    for z_val in np.linspace(h_collar + 0.7, h_collar + h_post, 8, dtype=np.float64):
+        rings.append((post_xy, float(z_val)))
+    verts = np.vstack(
+        [np.column_stack((xy, np.full(m, z_v, dtype=np.float64))) for xy, z_v in rings]
+    )
+    bot_c = len(verts)
+    top_c = len(verts) + 1
+    verts = np.vstack((verts, [[0.0, 0.0, 0.0], [0.0, 0.0, h_collar + h_post]]))
+    faces_list = []
+    for ri in range(len(rings) - 1):
+        b0, b1 = ri * m, (ri + 1) * m
+        for j in range(m):
+            jn = (j + 1) % m
+            faces_list.append((b0 + j, b0 + jn, b1 + jn))
+            faces_list.append((b0 + j, b1 + jn, b1 + j))
+    top_base = (len(rings) - 1) * m
+    for j in range(m):
+        jn = (j + 1) % m
+        faces_list.append((bot_c, jn, j))
+        faces_list.append((top_c, top_base + j, top_base + jn))
+    return verts, np.asarray(faces_list, dtype=np.int64)
+
+
+# =============================================================================
+# 1. P0-1: Bent exterior slot under a roof (ivn/crown_axis.py)
+# =============================================================================
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0, 2])
+def test_01_p0_1_bent_exterior_slot_under_roof_fails_perforation(pose_seed: int | None) -> None:
+    v, f = _make_bent_exterior_slot_under_roof(bend_y=1.1)
+    assert v.shape == (26, 3) and f.shape == (48, 3)
+    if pose_seed is None:
+        vm, plat, ax = v, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+    else:
+        rot, trans = random_se3_1000mm(pose_seed)
+        vm = transform_mesh((v, f), rot, trans)[0]
+        plat = tuple(trans.tolist())
+        ax = tuple((rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)).tolist())
+
+    qc = evaluate_screw_channel_emergence(
+        (vm, f),
+        implant_platform_lps=plat,
+        implant_axis_lps=ax,
+        crown_occlusal_axis_lps=ax,
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=0.5,
+    )
+    assert qc.outer_radial_clearance_mm == pytest.approx(0.8, abs=1e-7)
+    assert qc.min_wall_thickness_mm == pytest.approx(-0.2, abs=1e-7)
+    assert qc.lateral_wall_perforation is True
+    assert qc.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(None, qc)["status"] == "FAIL"
+
+
+def test_02_p0_1_straight_slot_and_true_closed_cervical_socket_controls() -> None:
+    v_str, f_str = _make_bent_exterior_slot_under_roof(bend_y=0.0)
+    qc_str = evaluate_screw_channel_emergence(
+        (v_str, f_str),
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=0.5,
+    )
+    assert qc_str.outer_radial_clearance_mm == pytest.approx(0.8, abs=1e-7)
+    assert qc_str.min_wall_thickness_mm == pytest.approx(-0.2, abs=1e-7)
+    assert qc_str.lateral_wall_perforation is True
+    assert qc_str.status == "FAIL"
+
+    # True closed cervical internal socket stays internal -> PASS with 4.0 outer clearance, 1.5 wall.
+    hollow = make_hollow_box(outer_half_xy=4.0, inner_half_xy=2.5, z0=0.0, z_cavity_top=6.0, z_outer_top=8.0)
+    rot, trans = random_se3_1000mm(7)
+    z_rot = tuple((rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)).tolist())
+    qc_sock = evaluate_screw_channel_emergence(
+        transform_mesh(hollow, rot, trans),
+        implant_platform_lps=tuple(trans.tolist()),
+        implant_axis_lps=z_rot,
+        crown_occlusal_axis_lps=z_rot,
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+    )
+    assert qc_sock.outer_radial_clearance_mm == pytest.approx(4.0, abs=1e-7)
+    assert qc_sock.min_wall_thickness_mm == pytest.approx(1.5, abs=1e-7)
+    assert qc_sock.lateral_wall_perforation is False
+    assert qc_sock.status == "PASS"
+
+
+# =============================================================================
+# 2. P1-1: Sub-step air interval exact trilinear cubic ray crossing (ivn/pano.py)
+# =============================================================================
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0])
+@pytest.mark.parametrize("step_mm", [0.25, 0.125])
+def test_03_p1_1_substep_air_interval_exact_ridge_width_and_summary(
+    pose_seed: int | None, step_mm: float
+) -> None:
+    z, y, x = np.mgrid[-20:21, -12:13, -8:9]
+    mask = ((-10 <= z) & (z <= 0) & (-1 <= y) & (y <= 5) & ~((x == 0) & (y == 2))).astype(bool)
+    aff = np.eye(4, dtype=np.float64)
+    aff[:3, 3] = [-8.49, -11.875, -20.0]
+    arch0 = _straight_arch()
+
+    if pose_seed is None:
+        arch_use, aff_use, occ = arch0, aff, (0.0, 0.0, 1.0)
+    else:
+        rot, trans = random_se3_1000mm(pose_seed)
+        arch_use = _transform_arch(arch0, rot, trans)
+        aff_use = aff.copy()
+        aff_use[:3, :3] = rot @ aff[:3, :3]
+        aff_use[:3, 3] = rot @ aff[:3, 3] + trans
+        occ = tuple((rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)).tolist())
+
+    prof = measure_arch_cross_section_ridge_profile(
+        arch_use,
+        10.0,
+        bone_mask=mask,
+        bone_affine=aff_use,
+        occlusal_axis_lps=occ,
+        depths_below_crest_mm=(1.0,),
+        half_width_mm=9.0,
+        half_height_mm=17.0,
+        step_mm=step_mm,
+        min_required_width_mm=4.0,
+        min_required_height_mm=8.0,
+        mask_certified=True,
+    )
+    expected_w = 2.125 - (1.0 / 51.0) + 1.375
+    assert prof.min_width_mm == pytest.approx(expected_w, abs=1e-6)
+    assert prof.ridge_height_mm == pytest.approx(11.0, abs=1e-6)
+    assert prof.status == "INSUFFICIENT_BONE"
+
+    diag = ridge_and_anterior_loop_diagnostics(ridge_profile=prof, site_id="QUAD_1")
+    assert diag["overall_status"] == "FAIL"
+    assert diag["ridge_status"] == "INSUFFICIENT_BONE"
+    assert diag["site_id"] == "QUAD_1"
+    assert diag["phi_free"] is True
+
+
+# =============================================================================
+# 3. P1-2: Explicit RBH certification denial & contradictory dome (ivn/sinus.py)
+# =============================================================================
+
+
+def test_04_p1_2_explicit_rbh_denial_and_contradictory_dome_rejected() -> None:
+    vol, roi = _make_synthetic_sinus_case()
+    seg = segment_sinus_roi(vol, roi, bone_threshold=500.0, air_threshold=-500.0)
+    origin = (0.0, 0.0, 0.0)
+    axis_z = (0.0, 0.0, 1.0)
+
+    # Explicit rbh_lower_bound_certified=False or non-bool must NEVER certify!
+    for bad_flag in (False, 0, 1, "true", "false", None):
+        bad_rbh = ResidualBoneHeightResult(
+            6.0, 5.0, 1.0, 0.5, origin, (0.0, 0.0, 6.0), origin, axis_z,
+            provenance={"rbh_status": "CERTIFIED", "rbh_lower_bound_certified": bad_flag},
+            rbh_lower_bound_mm=5.0,
+            rbh_lower_bound_after_budget_mm=4.0,
+        )
+        with pytest.raises(SinusError):
+            sinus_readiness_metrics(vol, segmentation=seg, rbh_result=bad_rbh)
+
+    # Valid certified rbh_result passes alone.
+    good_rbh = ResidualBoneHeightResult(
+        6.0, 5.0, 1.0, 0.5, origin, (0.0, 0.0, 6.0), origin, axis_z,
+        provenance={"rbh_status": "CERTIFIED", "rbh_lower_bound_certified": True},
+        rbh_lower_bound_mm=5.0,
+        rbh_lower_bound_after_budget_mm=4.0,
+    )
+    ok_ready = sinus_readiness_metrics(vol, segmentation=seg, rbh_result=good_rbh)
+    assert ok_ready.rbh_status == "CERTIFIED"
+    assert ok_ready.l6_quant_ready is True
+    assert ok_ready.blocker_code == "NONE"
+
+    # Contradictory dome (bound=50 > display=6) rejected even alongside valid rbh_result.
+    bad_dome_impossible = SinusLiftDomeResult(
+        analytic_volume_mm3=10.0, planned_volume_mm3=10.0, planned_volume_cm3=0.01,
+        discretization_uncertainty_mm3=0.1, elevation_height_mm=4.0, lift_radius_mm=3.5,
+        error_budget_mm=0.5, approach="crestal",
+        rbh_lower_bound_mm=50.0, rbh_after_budget_mm=49.5, rbh_display_mm=6.0,
+        rbh_status="CERTIFIED", graft_mask=seg.bone_mask,
+    )
+    with pytest.raises(SinusError):
+        sinus_readiness_metrics(vol, segmentation=seg, rbh_result=good_rbh, dome_result=bad_dome_impossible)
+    with pytest.raises(SinusError):
+        sinus_readiness_metrics(vol, segmentation=seg, dome_result=bad_dome_impossible)
+
+    # Contradictory simultaneous certified rbh_result (5.0) vs dome_result (4.0) rejected.
+    bad_dome_conflict = dataclasses.replace(
+        bad_dome_impossible, rbh_lower_bound_mm=4.0, rbh_after_budget_mm=3.5
+    )
+    with pytest.raises(SinusError):
+        sinus_readiness_metrics(vol, segmentation=seg, rbh_result=good_rbh, dome_result=bad_dome_conflict)
+
+
+# =============================================================================
+# 4. P1-3: Asymmetric stepped-collar V-bevel veto (ivn/bite.py)
+# =============================================================================
+
+
+@pytest.mark.parametrize("asymmetry", [0.0, 0.25, 0.65, 0.75])
+@pytest.mark.parametrize("kink_deg", [15.0, 30.0, 45.0, 60.0, 90.0])
+def test_05_p1_3_asymmetric_stepped_collar_v_bevels_fail_zero_leaks(
+    asymmetry: float, kink_deg: float
+) -> None:
+    v_sc, f_sc = _make_stepped_360_collar_v_bevel_scanbody(
+        asymmetry=asymmetry, kink_deg=kink_deg
+    )
+    for seed in (None, 30, 33, 35):
+        if seed is None:
+            vm = v_sc
+        else:
+            rot, trans = random_se3_1000mm(seed)
+            vm = transform_mesh((v_sc, f_sc), rot, trans)[0]
+        qc = evaluate_scanbody_mesh_geometry_qc(
+            vm,
+            f_sc,
+            expected_post_radius_mm=3.0,
+            radius_tol_mm=0.10,
+            min_post_height_mm=6.0,
+            min_flat_facet_area_mm2=4.0,
+            flat_planarity_tol_mm=0.02,
+        )
+        assert qc.status == "FAIL", f"Leaked asym={asymmetry}, kink={kink_deg}, seed={seed}"
+
+
+def test_06_p1_3_valid_stepped_collar_single_flat_scanbody_passes() -> None:
+    v_ok, f_ok = _make_stepped_collar_single_flat_scanbody()
+    for seed in (None, 42):
+        vm = v_ok if seed is None else transform_mesh((v_ok, f_ok), *random_se3_1000mm(seed))[0]
+        qc = evaluate_scanbody_mesh_geometry_qc(
+            vm,
+            f_ok,
+            expected_post_radius_mm=3.0,
+            radius_tol_mm=0.10,
+            min_post_height_mm=6.0,
+            min_flat_facet_area_mm2=4.0,
+            flat_planarity_tol_mm=0.02,
+        )
+        assert qc.status == "PASS"
+        assert qc.flat_facet_area_mm2 >= 25.0
+
+
+# =============================================================================
+# 5. P1-8, P1-9, P2-4, P2-5, P2-6: Crown contact map & summary (ivn/crown_eval.py + prosthetic_step.py)
+# =============================================================================
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0])
+def test_07_p1_8_open_antagonist_transverse_crossing_fails_and_flush_passes(
+    pose_seed: int | None,
+) -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    b_v, b_f = make_box((-2.0, 0.93, -0.3), (2.0, 0.97, 0.3))
+    bar_open = (b_v, b_f[:-2])
+    flush_v, flush_f = make_box((-0.5, -0.5, 0.0), (0.5, 0.5, 1.0))
+    flush_open = (flush_v, flush_f[:-2])
+
+    if pose_seed is not None:
+        rot, trans = random_se3_1000mm(pose_seed)
+        crown = transform_mesh(crown, rot, trans)
+        bar_open = transform_mesh(bar_open, rot, trans)
+        flush_open = transform_mesh(flush_open, rot, trans)
+
+    # Zero tolerance: strict transverse crossing MUST FAIL in both map and summary.
+    cmap = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=bar_open,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.0,
+    )
+    assert cmap.min_occlusal_clearance_mm is not None and cmap.min_occlusal_clearance_mm < 0.0
+    assert cmap.occlusal_penetration_area_mm2 == pytest.approx(0.104, abs=1e-6)
+    assert cmap.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "FAIL"
+
+    # Positive tolerance > observed open depth: signed extent unbounded -> UNKNOWN.
+    cmap_unk = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=bar_open,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.5,
+    )
+    assert cmap_unk.occlusal_status == "UNKNOWN"
+    assert prosthetic_contact_and_channel_qc(cmap_unk, None)["status"] == "UNKNOWN"
+
+    # Flush-touching open antagonist remains PASS!
+    cmap_flush = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=flush_open,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.0,
+    )
+    assert cmap_flush.status == "PASS"
+    assert prosthetic_contact_and_channel_qc(cmap_flush, None)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0])
+def test_08_p1_9_complete_containment_blocks_solid_overlap(pose_seed: int | None) -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    inside = make_box((-0.95, -0.95, -0.6), (0.95, 0.95, -0.05))
+    if pose_seed is not None:
+        rot, trans = random_se3_1000mm(pose_seed)
+        crown = transform_mesh(crown, rot, trans)
+        inside = transform_mesh(inside, rot, trans)
+
+    cmap = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=inside,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.0,
+    )
+    assert cmap.occlusal_solid_containment is True
+    assert cmap.min_occlusal_clearance_mm is not None and cmap.min_occlusal_clearance_mm < 0.0
+    assert cmap.occlusal_signed_distances_mm is not None
+    assert float(np.min(cmap.occlusal_signed_distances_mm)) == pytest.approx(
+        math.sqrt(0.05**2 + 0.05**2 + 0.05**2), abs=1e-6
+    )
+    assert cmap.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "FAIL"
+
+
+def test_09_p2_4_immutable_vertex_arrays_and_anti_forgery_witnesses() -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    antag = make_box((-0.9, -0.9, -0.5), (0.9, 0.9, 1.0))
+    cmap = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=antag,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.0,
+    )
+    assert cmap.occlusal_signed_distances_mm is not None
+    assert cmap.occlusal_unsigned_distances_mm is not None
+    assert float(np.min(cmap.occlusal_signed_distances_mm)) == pytest.approx(math.sqrt(0.02), abs=1e-9)
+    assert float(np.min(cmap.occlusal_unsigned_distances_mm)) == pytest.approx(math.sqrt(0.02), abs=1e-9)
+    assert cmap.min_occlusal_clearance_mm == pytest.approx(-0.5, abs=1e-9)
+    assert cmap.occlusal_interior_min_clearance_mm == pytest.approx(-0.5, abs=1e-9)
+    assert cmap.occlusal_penetration_area_mm2 == pytest.approx(3.24, abs=1e-9)
+    assert cmap.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "FAIL"
+
+    # Forged witness checks in prosthetic_step.py remain fail-closed!
+    for forged in (
+        dataclasses.replace(cmap, occlusal_status="PASS", status="PASS"),
+        dataclasses.replace(cmap, occlusal_interior_min_clearance_mm=0.2),
+        dataclasses.replace(cmap, occlusal_solid_containment=True, min_occlusal_clearance_mm=0.05, occlusal_interior_min_clearance_mm=0.05, occlusal_penetration_area_mm2=0.0),
+        dataclasses.replace(cmap, occlusal_penetration_area_mm2=0.0, occlusal_solid_containment=False),
+    ):
+        with pytest.raises(ProstheticStepError):
+            prosthetic_contact_and_channel_qc(forged, None)
+
+
+def test_10_p2_5_pose_invariant_exact_penetration_area_0104() -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    bar = make_box((-2.0, 0.93, -0.3), (2.0, 0.97, 0.3))
+    areas = []
+    for seed in (None, 0, 2):
+        if seed is None:
+            cm, bm = crown, bar
+        else:
+            rot, trans = random_se3_1000mm(seed)
+            cm, bm = transform_mesh(crown, rot, trans), transform_mesh(bar, rot, trans)
+        cmap = compute_prosthetic_contact_map(
+            cm,
+            antagonist_mesh=bm,
+            occlusal_contact_band_mm=(0.0, 0.15),
+            interproximal_contact_band_mm=(0.0, 0.15),
+            penetration_tol_mm=0.0,
+        )
+        assert cmap.occlusal_penetration_area_mm2 == pytest.approx(0.104, abs=1e-9)
+        assert cmap.status == "FAIL"
+        assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "FAIL"
+        areas.append(cmap.occlusal_penetration_area_mm2)
+    assert max(areas) - min(areas) < 1e-9
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0])
+def test_11_p2_6_positive_face_interior_gap_and_in_band_integration(
+    pose_seed: int | None,
+) -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    antag = make_box((-0.5, -0.5, 0.05), (0.5, 0.5, 1.0))
+    if pose_seed is not None:
+        rot, trans = random_se3_1000mm(pose_seed)
+        crown = transform_mesh(crown, rot, trans)
+        antag = transform_mesh(antag, rot, trans)
+
+    cmap = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=antag,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.0,
+    )
+    assert cmap.min_occlusal_clearance_mm == pytest.approx(0.05, abs=1e-9)
+    assert cmap.occlusal_signed_distances_mm is not None
+    assert float(np.min(cmap.occlusal_signed_distances_mm)) == pytest.approx(
+        math.sqrt(0.5**2 + 0.5**2 + 0.05**2), abs=1e-6
+    )
+    assert cmap.occlusal_contact_area_mm2 is not None and cmap.occlusal_contact_area_mm2 >= 1.0
+    assert cmap.occlusal_penetration_area_mm2 == 0.0
+    assert cmap.status == "PASS"
+    assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "PASS"
+
+
+# =============================================================================
+# 6. P1-4, P2-1, P3-2, stub_n1: DICOM/F06 blocking (0 echo) & clean IDs across all 6 modules
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "00100010",
+        "(0040,1001)",
+        "00380010",
+        "HUvalue850",
+        "HUmean600",
+        "GVscore400",
+    ],
+)
+def test_12_p1_4_p2_1_dicom_and_hu_value_blocked_zero_echo_all_modules(bad_id: str) -> None:
+    # 1. Canonical guard
+    with pytest.raises(PhiF06GuardError) as exc_g:
+        validate_clean_identifier(bad_id, field_name="test_id")
+    assert bad_id not in str(exc_g.value)
+
+    # 2. nav_export TRE
+    fid = np.array([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 0.0, 20.0]])
+    with pytest.raises(NavExportError) as exc_nav:
+        verify_nav_fiducial_lever_arm_tre(
+            fid,
+            implant_platform_lps=(5.0, 5.0, 0.0),
+            implant_apex_lps=(5.0, 5.0, 10.0),
+            fle_rms_mm=0.25,
+            max_allowed_apex_tre_mm=1.0,
+            min_principal_radius_mm=1.0,
+            implant_id=bad_id,
+        )
+    assert bad_id not in str(exc_nav.value)
+
+    # 3. reslice_measure_step ridge diagnostics
+    with pytest.raises(ResliceMeasureError) as exc_res:
+        ridge_and_anterior_loop_diagnostics(site_id=bad_id)
+    assert bad_id not in str(exc_res.value)
+
+    # 4. multi_implant parallelism
+    with pytest.raises(MultiImplantError) as exc_mi:
+        ImplantParallelismInput(bad_id, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0)
+    assert bad_id not in str(exc_mi.value)
+
+    # 5. real_plan summary (forged report carrying bad_id)
+    rep_ok = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("IMP-46", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    object.__setattr__(rep_ok.implants[0], "implant_id", bad_id)
+    with pytest.raises(ValueError) as exc_rp:
+        multi_implant_parallelism_summary(rep_ok)
+    assert bad_id not in str(exc_rp.value)
+
+    # 6. guide_hug tripod
+    v_tri, f_tri = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc_gh:
+        evaluate_guide_seating_tripod_stability(
+            v_tri,
+            f_tri,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(bad_id,),
+        )
+    assert bad_id not in str(exc_gh.value)
+
+    # 7. guide_window_step diagnostics (forged sleeve_id)
+    t_mut = _valid_pass_tripod()
+    object.__setattr__(t_mut.sleeve_margins[0], "sleeve_id", bad_id)
+    with pytest.raises(GuideWindowStepError) as exc_gw:
+        guide_seating_stability_diagnostics(tripod_report=t_mut)
+    assert bad_id not in str(exc_gw.value)
+
+
+@pytest.mark.parametrize("clean_id", ["QUAD_1", "ID_1", "CAD_2", "SITE_ID_4", "stub_n1", "IMP-46"])
+def test_13_p3_2_and_stub_n1_clean_ids_pass_all_gates(clean_id: str) -> None:
+    assert validate_clean_identifier(clean_id, field_name="id") == clean_id
+    fid = np.array([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 0.0, 20.0]])
+    tre = verify_nav_fiducial_lever_arm_tre(
+        fid,
+        implant_platform_lps=(5.0, 5.0, 0.0),
+        implant_apex_lps=(5.0, 5.0, 10.0),
+        fle_rms_mm=0.25,
+        max_allowed_apex_tre_mm=1.0,
+        min_principal_radius_mm=1.0,
+        implant_id=clean_id,
+    )
+    assert tre["implant_id"] == clean_id
+    assert tre["phi_free"] is True
+    diag = ridge_and_anterior_loop_diagnostics(site_id=clean_id)
+    assert diag["site_id"] == clean_id
+    assert diag["phi_free"] is True
+
+
+# =============================================================================
+# 7. P3-3: Portable ImplantVNLib.logic.* imports in tests/test_v2_102_*.py
+# =============================================================================
+
+
+def test_14_p3_3_test_v2_102_uses_portable_implantvnlib_imports() -> None:
+    src = (_REPO_ROOT / "tests" / "test_v2_102_astra_w12w13b2_cross_review_fixes.py").read_text(
+        encoding="utf-8"
+    )
+    assert "from slicer.ImplantVN.ImplantVNLib" not in src
+    assert "from ImplantVNLib.logic.guide_window_step import" in src
+    assert "from ImplantVNLib.logic.prosthetic_step import" in src
+    assert "from ImplantVNLib.logic.real_plan import" in src

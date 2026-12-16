@@ -723,6 +723,14 @@ def _tripod_validate_plain_str(
         raise HuggingError(f"{name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
     if enforce_id_chars and not all(_tripod_is_allowed_id_char(ch) for ch in value):
         raise HuggingError(f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    try:
+        validate_clean_identifier(value, field_name=name, ascii_only=False, max_len=max_len)
+    except PhiF06GuardError:
+        raise HuggingError(
+            f"{name}: phát hiện dấu hiệu PHI/DICOM/F06 bị cấm; không lặp lại giá trị"
+        ) from None
     return value
 
 

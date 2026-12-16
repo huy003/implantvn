@@ -764,173 +764,155 @@ _ENCLOSURE_GAP_TOL = 1e-6
 _EDGE_PAIR_BATCH_TARGET = 262_144
 
 
-def _is_enclosed_360_continuous(
-    fi: int,
+def _is_enclosed_in_2d_section_contours(
     qu: float,
     qv: float,
     qw: float,
     slab_idx: np.ndarray,
-    u0_a: np.ndarray,
-    u1_a: np.ndarray,
-    u2_a: np.ndarray,
-    v0_a: np.ndarray,
-    v1_a: np.ndarray,
-    v2_a: np.ndarray,
-    w0_a: np.ndarray,
-    w1_a: np.ndarray,
-    w2_a: np.ndarray,
+    f0: np.ndarray,
+    f1: np.ndarray,
+    f2: np.ndarray,
+    u_coords: np.ndarray,
+    v_coords: np.ndarray,
+    w_coords: np.ndarray,
+    n_verts: int,
 ) -> bool:
-    """Exact continuous 2D angular-interval 360-deg horizontal enclosure test on plane ``W == qw``.
+    """Exact topological 2D section-contour nesting test on horizontal plane ``W == qw + 0^+``.
 
-    Slices every W-slab triangle (excluding ``fi`` itself and coplanar horizontal triangles)
-    with the plane ``W == qw`` to obtain exact 2D line segments in ``(U, V)``, projects each
-    non-degenerate segment not passing within ``1e-9`` of ``q_uv`` onto its angular interval(s)
-    on ``S^1 = [-pi, pi)``, and returns True iff the merged union covers all of ``[-pi, pi)``
-    with zero angular gap ``> 1e-6 rad`` (100% SO(3)-invariant; eliminates discrete-ray blind spots).
+    Slices every W-slab triangle of the closed oriented 2-manifold using Simulation of Simplicity
+    (``w > qw`` vs ``w <= qw``), chains exact directed solid-on-left segments by undirected integer
+    mesh edge IDs into closed simple 2D contours, and computes each contour's exact Dan Sunday
+    winding number around ``(qu, qv)``.
+
+    Returns True iff every contour closes cleanly, ``(qu, qv)`` lies strictly off the boundary in
+    air (``sum(wn) == 0``), and at least one CCW outer solid contour strictly encloses ``(qu, qv)``
+    (``wn > 0``). Points in the unbounded exterior complement — including arbitrarily bent L/U/spiral
+    exterior slots under a roof — have ``wn == 0`` for every contour and return False (outer wall).
     """
     if len(slab_idx) == 0:
         return False
-    s_idx = slab_idx[slab_idx != fi]
-    if len(s_idx) == 0:
+
+    v0 = f0[slab_idx]
+    v1 = f1[slab_idx]
+    v2 = f2[slab_idx]
+    w0 = w_coords[v0]
+    w1 = w_coords[v1]
+    w2 = w_coords[v2]
+
+    p0 = w0 > qw
+    p1 = w1 > qw
+    p2 = w2 > qw
+    cross_mask = (p0 != p1) | (p0 != p2)
+    if not np.any(cross_mask):
         return False
 
-    d0 = w0_a[s_idx] - qw
-    d1 = w1_a[s_idx] - qw
-    d2 = w2_a[s_idx] - qw
+    v0c = v0[cross_mask]
+    v1c = v1[cross_mask]
+    v2c = v2[cross_mask]
+    p0c = p0[cross_mask]
+    p1c = p1[cross_mask]
+    p2c = p2[cross_mask]
 
-    tol = _ENCLOSURE_PLANE_TOL
-    s0 = np.where(d0 > tol, 1, np.where(d0 < -tol, -1, 0))
-    s1 = np.where(d1 > tol, 1, np.where(d1 < -tol, -1, 0))
-    s2 = np.where(d2 > tol, 1, np.where(d2 < -tol, -1, 0))
+    # Identify lone vertex L and cyclic successors (O1, O2) of each crossed triangle.
+    lone0 = (p0c != p1c) & (p0c != p2c)
+    lone1 = (p1c != p0c) & (p1c != p2c)
+    vl = np.where(lone0, v0c, np.where(lone1, v1c, v2c))
+    vo1 = np.where(lone0, v1c, np.where(lone1, v2c, v0c))
+    vo2 = np.where(lone0, v2c, np.where(lone1, v0c, v1c))
+    s_lone = np.where(lone0, p0c, np.where(lone1, p1c, p2c))
 
-    au_parts: list[np.ndarray] = []
-    av_parts: list[np.ndarray] = []
-    bu_parts: list[np.ndarray] = []
-    bv_parts: list[np.ndarray] = []
+    # Undirected integer mesh edge keys: guaranteed unique 1-regular directed permutation on closed manifolds.
+    # Interpolate each crossed edge canonically from (e_lo -> e_hi) so adjacent triangles sharing an edge
+    # produce bit-identical 2D vertices (zero ULP seam drift at ray-vertex ties in Dan Sunday's rule).
+    e1_lo = np.minimum(vl, vo1)
+    e1_hi = np.maximum(vl, vo1)
+    e2_lo = np.minimum(vl, vo2)
+    e2_hi = np.maximum(vl, vo2)
 
-    # Case A: strict crossing (no vertex on plane, 1 lone vertex opposite 2 others).
-    strict = (s0 != 0) & (s1 != 0) & (s2 != 0) & ((s0 != s1) | (s0 != s2))
-    if np.any(strict):
-        si = s_idx[strict]
-        d0s, d1s, d2s = d0[strict], d1[strict], d2[strict]
-        s0s, s1s, s2s = s0[strict], s1[strict], s2[strict]
-        u0s, u1s, u2s = u0_a[si], u1_a[si], u2_a[si]
-        v0s, v1s, v2s = v0_a[si], v1_a[si], v2_a[si]
+    w1_lo = w_coords[e1_lo]
+    w1_hi = w_coords[e1_hi]
+    t1 = (qw - w1_lo) / (w1_hi - w1_lo)
+    p1u = u_coords[e1_lo] + t1 * (u_coords[e1_hi] - u_coords[e1_lo])
+    p1v = v_coords[e1_lo] + t1 * (v_coords[e1_hi] - v_coords[e1_lo])
 
-        lone0 = (s0s != s1s) & (s0s != s2s)
-        lone1 = (s1s != s0s) & (s1s != s2s)
-        dl = np.where(lone0, d0s, np.where(lone1, d1s, d2s))
-        do1 = np.where(lone0, d1s, np.where(lone1, d0s, d0s))
-        do2 = np.where(lone0, d2s, np.where(lone1, d2s, d1s))
-        ul = np.where(lone0, u0s, np.where(lone1, u1s, u2s))
-        vl = np.where(lone0, v0s, np.where(lone1, v1s, v2s))
-        uo1 = np.where(lone0, u1s, np.where(lone1, u0s, u0s))
-        vo1 = np.where(lone0, v1s, np.where(lone1, v0s, v0s))
-        uo2 = np.where(lone0, u2s, np.where(lone1, u2s, u1s))
-        vo2 = np.where(lone0, v2s, np.where(lone1, v2s, v1s))
+    w2_lo = w_coords[e2_lo]
+    w2_hi = w_coords[e2_hi]
+    t2 = (qw - w2_lo) / (w2_hi - w2_lo)
+    p2u = u_coords[e2_lo] + t2 * (u_coords[e2_hi] - u_coords[e2_lo])
+    p2v = v_coords[e2_lo] + t2 * (v_coords[e2_hi] - v_coords[e2_lo])
 
-        t1 = dl / (dl - do1)
-        t2 = dl / (dl - do2)
-        au_parts.append(ul + t1 * (uo1 - ul))
-        av_parts.append(vl + t1 * (vo1 - vl))
-        bu_parts.append(ul + t2 * (uo2 - ul))
-        bv_parts.append(vl + t2 * (vo2 - vl))
+    stride = int(n_verts)
+    if stride < (1 << 31):
+        e1_key = e1_lo.astype(np.int64) * stride + e1_hi.astype(np.int64)
+        e2_key = e2_lo.astype(np.int64) * stride + e2_hi.astype(np.int64)
+    else:
+        e1_key = [int(a) * stride + int(b) for a, b in zip(e1_lo.tolist(), e1_hi.tolist())]
+        e2_key = [int(a) * stride + int(b) for a, b in zip(e2_lo.tolist(), e2_hi.tolist())]
 
-    # Case B/C: 1 or 2 vertices on plane (|d| <= tol); coplanar (all 3 == 0) skipped.
-    has_zero = (s0 == 0) | (s1 == 0) | (s2 == 0)
-    if np.any(has_zero):
-        for sz, sa, sb, uz_a, vz_a, ua_a, va_a, ub_a, vb_a, da, db in (
-            (s0, s1, s2, u0_a, v0_a, u1_a, v1_a, u2_a, v2_a, d1, d2),
-            (s1, s2, s0, u1_a, v1_a, u2_a, v2_a, u0_a, v0_a, d2, d0),
-            (s2, s0, s1, u2_a, v2_a, u0_a, v0_a, u1_a, v1_a, d0, d1),
-        ):
-            m_b = (sz == 0) & ((sa * sb) < 0)
-            if np.any(m_b):
-                si = s_idx[m_b]
-                t_ab = da[m_b] / (da[m_b] - db[m_b])
-                au_parts.append(uz_a[si])
-                av_parts.append(vz_a[si])
-                bu_parts.append(ua_a[si] + t_ab * (ub_a[si] - ua_a[si]))
-                bv_parts.append(va_a[si] + t_ab * (vb_a[si] - va_a[si]))
+    # Outward-normal solid-on-left orientation: s_lone=True -> P1->P2 (e1->e2); s_lone=False -> P2->P1 (e2->e1).
+    au = np.where(s_lone, p1u, p2u) - qu
+    av = np.where(s_lone, p1v, p2v) - qv
+    bu = np.where(s_lone, p2u, p1u) - qu
+    bv = np.where(s_lone, p2v, p1v) - qv
 
-        for sa, sb, sc, ua_a, va_a, ub_a, vb_a in (
-            (s0, s1, s2, u0_a, v0_a, u1_a, v1_a),
-            (s1, s2, s0, u1_a, v1_a, u2_a, v2_a),
-            (s2, s0, s1, u2_a, v2_a, u0_a, v0_a),
-        ):
-            m_c = (sa == 0) & (sb == 0) & (sc != 0)
-            if np.any(m_c):
-                si = s_idx[m_c]
-                au_parts.append(ua_a[si])
-                av_parts.append(va_a[si])
-                bu_parts.append(ub_a[si])
-                bv_parts.append(vb_a[si])
-
-    if not au_parts:
-        return False
-
-    au = (au_parts[0] if len(au_parts) == 1 else np.concatenate(au_parts)) - qu
-    av = (av_parts[0] if len(av_parts) == 1 else np.concatenate(av_parts)) - qv
-    bu = (bu_parts[0] if len(bu_parts) == 1 else np.concatenate(bu_parts)) - qu
-    bv = (bv_parts[0] if len(bv_parts) == 1 else np.concatenate(bv_parts)) - qv
-
+    # Reject conservatively (keep outer) if query point sits on/within 1e-11 mm of any section edge.
     du = bu - au
     dv = bv - av
     dd = du * du + dv * dv
-    la2 = au * au + av * av
-    lb2 = bu * bu + bv * bv
-    cross = au * bv - av * bu
-
     safe_dd = np.where(dd > 1e-24, dd, 1.0)
     s_proj = np.clip(-(au * du + av * dv) / safe_dd, 0.0, 1.0)
     px = au + s_proj * du
     py = av + s_proj * dv
-    dist2 = px * px + py * py
-
-    valid = (
-        (dd > 1e-24)
-        & (dist2 > 1e-18)
-        & ((cross * cross) > (1e-24 * np.maximum(la2 * lb2, 1e-36)))
-    )
-    if not np.any(valid):
+    if bool(np.any((px * px + py * py) <= 1e-22)):
         return False
 
-    au_v = au[valid]
-    av_v = av[valid]
-    bu_v = bu[valid]
-    bv_v = bv[valid]
-    cr_v = cross[valid]
+    # Vectorized exact Dan Sunday winding-number increments across the +U ray.
+    cross = au * bv - av * bu
+    dw = ((av <= 0.0) & (bv > 0.0) & (cross > 0.0)).astype(np.int8) - (
+        (bv <= 0.0) & (av > 0.0) & (cross < 0.0)
+    ).astype(np.int8)
 
-    th_a = np.arctan2(av_v, au_v)
-    th_b = np.arctan2(bv_v, bu_v)
-    lo = np.where(cr_v > 0.0, th_a, th_b)
-    hi = np.where(cr_v > 0.0, th_b, th_a)
+    # Exact vectorized early exit: enclosed air requires total_wn == 0 AND at least one +1 crossing.
+    if int(dw.sum()) != 0 or not bool(np.any(dw > 0)):
+        return False
 
-    wrap = lo > hi
-    if np.any(wrap):
-        nw = ~wrap
-        lo_w = lo[wrap]
-        hi_w = hi[wrap]
-        pi_arr = np.full(len(lo_w), math.pi, dtype=np.float64)
-        starts = np.concatenate((lo[nw], lo_w, -pi_arr))
-        ends = np.concatenate((hi[nw], pi_arr, hi_w))
+    if isinstance(e1_key, np.ndarray):
+        tail_list = np.where(s_lone, e1_key, e2_key).tolist()
+        head_list = np.where(s_lone, e2_key, e1_key).tolist()
     else:
-        starts = lo
-        ends = hi
+        s_list = s_lone.tolist()
+        tail_list = [k1 if sl else k2 for k1, k2, sl in zip(e1_key, e2_key, s_list)]
+        head_list = [k2 if sl else k1 for k1, k2, sl in zip(e1_key, e2_key, s_list)]
 
-    order = np.argsort(starts, kind="quicksort")
-    starts_s = starts[order]
-    ends_s = ends[order]
-    if float(starts_s[0]) > -math.pi + _ENCLOSURE_GAP_TOL:
-        return False
-    running_max = np.maximum.accumulate(ends_s)
-    if float(running_max[-1]) < math.pi - _ENCLOSURE_GAP_TOL:
-        return False
-    if (float(starts_s[0]) - float(running_max[-1]) + 2.0 * math.pi) > _ENCLOSURE_GAP_TOL:
-        return False
-    if len(starts_s) > 1 and bool(np.any(starts_s[1:] > running_max[:-1] + _ENCLOSURE_GAP_TOL)):
-        return False
-    return True
+    nxt: dict[int, tuple[int, int]] = {}
+    for tk, hk, dwi in zip(tail_list, head_list, dw.tolist()):
+        if tk in nxt:
+            return False
+        nxt[tk] = (hk, dwi)
+
+    visited: set[int] = set()
+    has_enclosing_outer = False
+    total_wn = 0
+    for start in nxt:
+        if start in visited:
+            continue
+        cur = start
+        loop_wn = 0
+        while cur not in visited:
+            visited.add(cur)
+            step = nxt.get(cur)
+            if step is None:
+                return False
+            nxt_k, dwi = step
+            loop_wn += dwi
+            cur = nxt_k
+        if cur != start:
+            return False
+        if loop_wn > 0:
+            has_enclosing_outer = True
+        total_wn += loop_wn
+
+    return bool(has_enclosing_outer and total_wn == 0)
 
 
 def _extract_forward_non_shared_edges(
@@ -1343,51 +1325,30 @@ def _classify_inner_cavity_walls(
             outer_list.append(fi)
             continue
 
-        # 2. Required for all inner cavity faces: exact continuous 360-deg horizontal enclosure on W == qw.
-        if qw < w_lo or qw > w_hi:
-            outer_list.append(fi)
-            continue
-        if w_bins is not None:
-            iw = min(b_w - 1, max(0, int((qw - w_lo) / w_span * b_w)))
-            wcand = w_bins[iw]
-            if len(wcand) == 0:
-                outer_list.append(fi)
-                continue
-            slab_idx = wcand[(w_min[wcand] <= qw + 1e-9) & (w_max[wcand] >= qw - 1e-9)]
-        else:
-            slab_idx = np.flatnonzero((w_min <= qw + 1e-9) & (w_max >= qw - 1e-9))
-        if len(slab_idx) == 0:
-            outer_list.append(fi)
-            continue
+        def _slab_at_w(w_q: float) -> np.ndarray:
+            if w_q < w_lo or w_q > w_hi:
+                return np.empty((0,), dtype=np.int64)
+            if w_bins is not None:
+                iw_q = min(b_w - 1, max(0, int((w_q - w_lo) / w_span * b_w)))
+                wc_q = w_bins[iw_q]
+                if len(wc_q) == 0:
+                    return np.empty((0,), dtype=np.int64)
+                return wc_q[(w_min[wc_q] <= w_q + 1e-9) & (w_max[wc_q] >= w_q - 1e-9)]
+            return np.flatnonzero((w_min <= w_q + 1e-9) & (w_max >= w_q - 1e-9))
 
-        if not _is_enclosed_360_continuous(
-            fi,
-            qu,
-            qv,
-            qw,
-            slab_idx,
-            u0_a,
-            u1_a,
-            u2_a,
-            v0_a,
-            v1_a,
-            v2_a,
-            w0_a,
-            w1_a,
-            w2_a,
-        ):
-            outer_list.append(fi)
-            continue
+        slab_idx: np.ndarray | None = None
 
-        # 3. Downward-facing intaglio ceiling/fillet faces (n_f . u_occ <= -1e-2) point out the open socket,
-        #    so occ_hits >= 2 & enclosed_360 is both necessary and sufficient.
-        #    Lateral/vertical faces (n_f . u_occ > -1e-2) additionally require n_hits(+n_f) >= 2 (ray-AABB prefiltered).
+        # 2. Fast 1-ray filter FIRST for lateral/vertical faces (n_f . u_occ > -1e-2):
+        #    require n_hits(+n_f) >= 2 (eliminates exterior overhanging crown faces before 2D slicing).
         if n_dot_occ > -1e-2:
             du = float(np.dot(n_f, e1_fb))
             dv = float(np.dot(n_f, e2_fb))
             dw = n_dot_occ
             if abs(dw) <= 1e-9:
-                # Strictly horizontal +n_f lies inside the already-extracted W-slab.
+                slab_idx = _slab_at_w(qw)
+                if len(slab_idx) == 0:
+                    outer_list.append(fi)
+                    continue
                 n_sub = _ray_aabb_mask(
                     (qu, qv, qw),
                     (du, dv, dw),
@@ -1456,6 +1417,67 @@ def _classify_inner_cavity_walls(
                 outer_list.append(fi)
                 continue
             if _count_distinct_ray_hits(q, n_f, p0[n_idx], p1[n_idx], p2[n_idx], min_t=1e-5) < 2:
+                outer_list.append(fi)
+                continue
+
+        # 3. Required for all inner cavity faces: exact topological 2D section-contour enclosure
+        #    (points in the unbounded exterior complement — including bent exterior slots — stay outer).
+        if slab_idx is None:
+            slab_idx = _slab_at_w(qw)
+            if len(slab_idx) == 0:
+                outer_list.append(fi)
+                continue
+
+        n_v_total = len(p)
+        if not _is_enclosed_in_2d_section_contours(
+            qu,
+            qv,
+            qw,
+            slab_idx,
+            f0,
+            f1,
+            f2,
+            u_coords,
+            v_coords,
+            w_coords,
+            n_v_total,
+        ):
+            outer_list.append(fi)
+            continue
+
+        # On tall lateral/vertical faces spanning > 0.5 mm axially, also verify lower & upper
+        # interior slices so a face spanning a connectivity change (closed above, open slot below)
+        # is conservatively retained as an outer wall.
+        if n_dot_occ > -1e-2 and (float(w_max[fi] - w_min[fi]) > 0.5):
+            tv = (p0[fi], p1[fi], p2[fi])
+            tw = (float(w0_a[fi]), float(w1_a[fi]), float(w2_a[fi]))
+            ord_v = sorted((0, 1, 2), key=lambda idx: tw[idx])
+            v_lo_pt, v_md_pt, v_hi_pt = tv[ord_v[0]], tv[ord_v[1]], tv[ord_v[2]]
+            tall_ok = True
+            for q_alt in (
+                0.80 * v_lo_pt + 0.10 * v_md_pt + 0.10 * v_hi_pt + eps * n_f,
+                0.10 * v_lo_pt + 0.10 * v_md_pt + 0.80 * v_hi_pt + eps * n_f,
+            ):
+                au_q = float(np.dot(q_alt, e1_fb))
+                av_q = float(np.dot(q_alt, e2_fb))
+                aw_q = float(np.dot(q_alt, u_occ))
+                s_alt = _slab_at_w(aw_q)
+                if not _is_enclosed_in_2d_section_contours(
+                    au_q,
+                    av_q,
+                    aw_q,
+                    s_alt,
+                    f0,
+                    f1,
+                    f2,
+                    u_coords,
+                    v_coords,
+                    w_coords,
+                    n_v_total,
+                ):
+                    tall_ok = False
+                    break
+            if not tall_ok:
                 outer_list.append(fi)
                 continue
 

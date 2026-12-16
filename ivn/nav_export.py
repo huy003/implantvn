@@ -1381,10 +1381,10 @@ _NAV_PHI_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|tr
 _NAV_F06_DENSITY_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb"
     r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
-    r"|h[\s_.-]*u[\s_.-]*\d"
+    r"|h[\s_.-]*u[\s_.-]*(?:values?|vals?|mean|min|max|avg|std|med|scores?|calibrated)?[\s_.-]*\d"
     r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
     r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9])"
-    r"|(?<![0-9])d[\s_.-]*[1-4](?![A-Za-z0-9]))",
+    r"|(?<=[A-Za-z])d[1-5](?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _NAV_TRE_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
@@ -1464,6 +1464,14 @@ def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
             reject_quantitative_density(candidate)
         except BoneQualityError:
             raise _fail("implant_id bị từ chối: chứa nhãn mật độ xương định lượng bị cấm (F06, 0 PHI echo)") from None
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    try:
+        validate_clean_identifier(
+            implant_id, field_name="implant_id", ascii_only=True, max_len=_NAV_TRE_ID_MAX_LEN
+        )
+    except PhiF06GuardError:
+        raise _fail("implant_id bị từ chối: phát hiện nhãn PHI/DICOM/F06 bị cấm (0 PHI echo)") from None
     return implant_id
 
 

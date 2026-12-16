@@ -4223,15 +4223,25 @@ def evaluate_scanbody_mesh_geometry_qc(
                     )
                     if is_lat_sub and len(sub_comps) > 1:
                         # Reject any recessed-lateral sub-facet sharing a sharp crease (edge_dot < cos(2 deg))
-                        # with another large coplanar recessed-lateral sub-facet (e.g., stepped-collar V-bevel).
+                        # with another recessed-lateral planar sub-facet — either large (>=25% area) OR
+                        # spanning a sustained fraction of the candidate's axial bevel interval (>=30%)
+                        # regardless of area ratio (catches asymmetric stepped-collar V-bevels).
                         sub_id = np.full(len(f), -1, dtype=np.int64)
                         sub_planar_area = np.zeros(len(sub_comps), dtype=np.float64)
+                        sub_planar_rms = np.full(len(sub_comps), np.inf, dtype=np.float64)
+                        sub_planar_normal: list[np.ndarray | None] = [None] * len(sub_comps)
+                        sub_z_span = np.zeros(len(sub_comps), dtype=np.float64)
+                        v_axis_proj = v_c @ axis
                         for s_idx, sc in enumerate(sub_comps):
                             sub_id[sc] = s_idx
+                            sc_verts = np.unique(f[sc].ravel())
+                            if len(sc_verts) > 0:
+                                sc_z = v_axis_proj[sc_verts]
+                                sub_z_span[s_idx] = float(np.max(sc_z) - np.min(sc_z))
                             s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
                             if s_fit is None:
                                 continue
-                            _, sn_u, sa_u, _ = s_fit
+                            _, sn_u, sa_u, s_rms_u = s_fit
                             s_ma = float(np.sum(face_areas[sc] * (face_normals[sc] @ sn_u)) / sa_u)
                             if not math.isfinite(s_ma) or s_ma < _SCANBODY_OFFCYL_MEAN_COS:
                                 continue
@@ -4239,22 +4249,78 @@ def evaluate_scanbody_mesh_geometry_qc(
                             s_nrms = float(np.sqrt(np.average(s_ang ** 2, weights=face_areas[sc])))
                             if math.isfinite(s_nrms) and s_nrms <= _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG:
                                 sub_planar_area[s_idx] = sa_u
+                                sub_planar_rms[s_idx] = s_rms_u
+                                sub_planar_normal[s_idx] = sn_u
                         sharp_e = (sub_id[fa] >= 0) & (sub_id[fb] >= 0) & (sub_id[fa] != sub_id[fb]) & (
                             edge_dot < _SCANBODY_FLAT_EDGE_COS
                         )
                         adj_subs: list[set[int]] = [set() for _ in range(len(sub_comps))]
+                        crease_z_min: dict[tuple[int, int], float] = {}
+                        crease_z_max: dict[tuple[int, int], float] = {}
+                        crease_z_len: dict[tuple[int, int], float] = {}
                         for ei in np.flatnonzero(sharp_e):
-                            ia = int(sub_id[fa[ei]])
-                            ib = int(sub_id[fb[ei]])
+                            fa_i = int(fa[ei])
+                            fb_i = int(fb[ei])
+                            ia = int(sub_id[fa_i])
+                            ib = int(sub_id[fb_i])
                             adj_subs[ia].add(ib)
                             adj_subs[ib].add(ia)
+                            pair_k = (ia, ib) if ia < ib else (ib, ia)
+                            fa_vs = f[fa_i]
+                            fb_vs = f[fb_i]
+                            shared_v = [
+                                int(v_id)
+                                for v_id in (int(fa_vs[0]), int(fa_vs[1]), int(fa_vs[2]))
+                                if v_id == int(fb_vs[0]) or v_id == int(fb_vs[1]) or v_id == int(fb_vs[2])
+                            ]
+                            if len(shared_v) >= 2:
+                                za = float(v_axis_proj[shared_v[0]])
+                                zb = float(v_axis_proj[shared_v[1]])
+                                zlo_e = za if za <= zb else zb
+                                zhi_e = zb if za <= zb else za
+                                prev_lo = crease_z_min.get(pair_k)
+                                if prev_lo is None or zlo_e < prev_lo:
+                                    crease_z_min[pair_k] = zlo_e
+                                prev_hi = crease_z_max.get(pair_k)
+                                if prev_hi is None or zhi_e > prev_hi:
+                                    crease_z_max[pair_k] = zhi_e
+                                crease_z_len[pair_k] = crease_z_len.get(pair_k, 0.0) + abs(zb - za)
                         for s_idx, sub_comp in enumerate(sub_comps):
                             cand_res = _eval_bevel_comp(sub_comp)
                             if cand_res is None:
                                 continue
-                            _, a_cand, _ = cand_res
+                            n_cand, a_cand, _ = cand_res
                             nb_thresh = 0.25 * a_cand
-                            if any(sub_planar_area[nb] >= nb_thresh for nb in adj_subs[s_idx]):
+                            cand_z_s = float(sub_z_span[s_idx])
+                            sustained_area_floor = min(0.25, 0.01 * a_cand)
+                            vetoed = False
+                            for nb in adj_subs[s_idx]:
+                                if sub_planar_area[nb] <= 0.0:
+                                    continue
+                                if sub_planar_area[nb] >= nb_thresh:
+                                    vetoed = True
+                                    break
+                                nb_n = sub_planar_normal[nb]
+                                if (
+                                    nb_n is not None
+                                    and float(np.dot(n_cand, nb_n)) < _SCANBODY_FLAT_EDGE_COS
+                                    and cand_z_s > 1e-6
+                                    and sub_planar_area[nb] >= sustained_area_floor
+                                    and sub_planar_rms[nb] <= max(p_tol, 0.02)
+                                ):
+                                    pair_k = (s_idx, nb) if s_idx < nb else (nb, s_idx)
+                                    c_lo = crease_z_min.get(pair_k)
+                                    c_hi = crease_z_max.get(pair_k)
+                                    c_len = crease_z_len.get(pair_k, 0.0)
+                                    if (
+                                        c_lo is not None
+                                        and c_hi is not None
+                                        and (c_hi - c_lo) >= 0.30 * cand_z_s
+                                        and c_len >= 0.30 * cand_z_s
+                                    ):
+                                        vetoed = True
+                                        break
+                            if vetoed:
                                 continue
                             bevel_candidates.append(cand_res)
                     else:

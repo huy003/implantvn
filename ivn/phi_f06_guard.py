@@ -42,7 +42,8 @@ DICOM_GEOMETRY_ALLOWLIST_KEYS: FrozenSet[str] = frozenset(
     }
 )
 
-# Complete DICOM PS3.15 Basic Profile identifier tag set (synced with ivn/case_store.py:63-112).
+# Complete DICOM PS3.15 Table E.1-1 Basic Application Level Confidentiality Profile identifier tag set
+# (strict superset of ivn/case_store.py:63-112).
 DICOM_FORBIDDEN_IDENTIFIER_TAGS: FrozenSet[str] = frozenset(
     {
         "PatientName",
@@ -92,6 +93,97 @@ DICOM_FORBIDDEN_IDENTIFIER_TAGS: FrozenSet[str] = frozenset(
         "SeriesTime",
         "AcquisitionTime",
         "ContentTime",
+        # Additional DICOM PS3.15 Table E.1-1 Basic Profile X/Z/D identifiers (P1-4).
+        "RequestedProcedureID",
+        "RequestedProcedureDescription",
+        "RequestedProcedureComments",
+        "AdmissionID",
+        "IssuerOfAdmissionID",
+        "IssuerOfAdmissionIDSequence",
+        "ScheduledProcedureStepID",
+        "ScheduledProcedureStepDescription",
+        "ScheduledProcedureStepLocation",
+        "ScheduledStationName",
+        "ScheduledStationAETitle",
+        "ScheduledPerformingPhysicianName",
+        "PerformedProcedureStepID",
+        "PerformedProcedureStepDescription",
+        "PerformedProcedureStepStartDate",
+        "PerformedProcedureStepStartTime",
+        "PerformedProcedureStepEndDate",
+        "PerformedProcedureStepEndTime",
+        "PerformedStationName",
+        "PerformedStationAETitle",
+        "PerformedLocation",
+        "PlacerOrderNumberImagingServiceRequest",
+        "FillerOrderNumberImagingServiceRequest",
+        "OrderEnteredBy",
+        "OrderEntererLocation",
+        "OrderCallbackPhoneNumber",
+        "OrderCallbackTelecomInformation",
+        "PersonName",
+        "PersonAddress",
+        "PersonTelephoneNumbers",
+        "PersonTelecomInformation",
+        "ConsultingPhysicianName",
+        "ConsultingPhysicianIdentificationSequence",
+        "VerifyingObserverName",
+        "ContentCreatorName",
+        "HumanPerformerName",
+        "AuthorObserverSequence",
+        "ParticipantSequence",
+        "CustodialOrganizationSequence",
+        "RequestingService",
+        "ReasonForTheRequestedProcedure",
+        "ReasonForStudy",
+        "AdmittingDiagnosesDescription",
+        "StudyDescription",
+        "SeriesDescription",
+        "StudyComments",
+        "ImageComments",
+        "TextComments",
+        "ClinicalTrialSponsorName",
+        "ClinicalTrialProtocolID",
+        "ClinicalTrialProtocolName",
+        "ClinicalTrialSiteID",
+        "ClinicalTrialSiteName",
+        "ClinicalTrialSubjectID",
+        "ClinicalTrialSubjectReadingID",
+        "ClinicalTrialTimePointID",
+        "ClinicalTrialTimePointDescription",
+        "ClinicalTrialCoordinatingCenterName",
+        "PatientIdentityRemoved",
+        "DeidentificationMethod",
+        "PatientWeight",
+        "PatientSize",
+        "PatientSexNeutered",
+        "PatientState",
+        "PregnancyStatus",
+        "MedicalAlerts",
+        "Allergies",
+        "SmokingStatus",
+        "AdditionalPatientHistory",
+        "SpecialNeeds",
+        "LastMenstrualDate",
+        "ServiceEpisodeID",
+        "ServiceEpisodeDescription",
+        "VisitComments",
+        "DischargeDiagnosisDescription",
+        "DetectorID",
+        "CassetteID",
+        "GantryID",
+        "PlateID",
+        "UniqueDeviceIdentifier",
+        "DeviceUID",
+        "StorageMediaFileSetUID",
+        "MediaStorageSOPInstanceUID",
+        "SOPInstanceUID",
+        "StudyInstanceUID",
+        "SeriesInstanceUID",
+        "FrameOfReferenceUID",
+        "SynchronizationFrameOfReferenceUID",
+        "IrradiationEventUID",
+        "TransactionUID",
     }
 )
 
@@ -166,6 +258,10 @@ _DICOM_TAG_RAW_RE = re.compile(r"(?:" + "|".join(_DICOM_TAG_RAW_ALTS) + r")", re
 _DICOM_TAG_STRIPPED_RE = re.compile(
     r"(?:" + "|".join(re.escape(tag.lower()) for tag in sorted(DICOM_FORBIDDEN_IDENTIFIER_TAGS)) + r")"
 )
+# Standalone 8-hex-digit (or gggg,eeee) DICOM PS3.15 confidentiality tag numbers (boundary-safe vs 64-hex SHA256).
+_DICOM_HEX_TAG_RE = re.compile(
+    r"(?<![A-Fa-f0-9])\(?(?:0008|0010|0012|0018|0020|0032|0038|0040)[\s,._:-]?[0-9A-Fa-f]{4}\)?(?![A-Fa-f0-9])"
+)
 
 # Email (including short 1-char TLDs like a@b.c).
 _PHI_EMAIL_RE = re.compile(
@@ -235,7 +331,8 @@ _PHI_RAW_MARKER_RE = re.compile(
     r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
     r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
     r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
-    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|b[._-]?n[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])b[._-]?n\d"
     r")",
     re.IGNORECASE,
 )
@@ -275,6 +372,9 @@ _F06_RAW_RE = re.compile(
     r"|(?<![^\W\d_])h[\s_./-]{0,3}u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[\s_./-]{0,3}u\.?(?![^\W\d_])"
     r"|h[._]u\.?(?![^\W_])"
+    r"|(?<![^\W\d_])(?:hu|gv)[\s_.-]*(?:values?|vals?|mean|min|max|avg|std|med|scores?|calibrated)?[\s_.-]*\d+"
+    r"|(?<![^\W\d_])(?:hu|gv)[\s_.-]*(?:values?|vals?|mean|min|max|avg|std|med|scores?)(?![^\W\d_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)[\s_.-]*(?:values?|vals?|mean|min|max|avg|std|med|scores?|calibrated)?[\s_.-]*\d+)"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
     r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.-]*\d+|(?![A-Za-z])))"
     r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.-]*\d+|(?![a-z])))"
@@ -303,6 +403,7 @@ _F06_STRIPPED_RE = re.compile(
     r"|mineral"
     r"|bmd"
     r"|calibrated"
+    r"|(?:hu|gv)(?:values?|vals?|mean|min|max|avg|std|med|scores?)\d+"
     r")"
 )
 
@@ -438,12 +539,14 @@ def _validate_clean_identifier_impl(
     camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _SEP_STRIP_RE.sub("", folded.lower())
 
-    # 1. PHI & DICOM PS3.15 identifier tags (Pass A + Pass B).
+    # 1. PHI & DICOM PS3.15 identifier tags (Pass A + Pass B + 8-hex-digit DICOM tags).
     if (
         _PHI_RAW_MARKER_RE.search(folded)
         or _PHI_RAW_MARKER_RE.search(camel_split)
         or _DICOM_TAG_RAW_RE.search(folded)
         or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _DICOM_HEX_TAG_RE.search(nfkc_dash)
+        or _DICOM_HEX_TAG_RE.search(folded)
         or _PHI_STRIPPED_MARKER_RE.search(stripped)
         or _DICOM_TAG_STRIPPED_RE.search(stripped)
     ):
