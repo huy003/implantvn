@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
@@ -21,6 +22,7 @@ from typing import Any, Callable, Optional
 from ivn.atomic_io import atomic_replace_with_retry
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from ivn.review import ALLOWED, ReviewError
 
 from .guide_window_step import WindowDraft
@@ -42,8 +44,29 @@ _FIELDS_TO_ARTIFACTS = {
     "guide_windows": "approved_plan",
 }
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_MACHINE_HASH_ID_RE = re.compile(
+    r"(?:IVN-[0-9A-F]{32}|reviewer-[0-9a-f]{64}|clinic_(?:lower|upper)_[0-9a-f]{32})"
+)
+_ISO_TZ_TS_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<hms>\d{2}:\d{2}(?::\d{2})?)"
+    r"(?:\.(?P<frac>\d{1,9}))?(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
+)
 _WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
-_PATH_IN_TEXT = re.compile(r"(?:^|[\s\"'=:([{])[/\\]|[A-Za-z]:[/\\]|~[/\\]")
+_PATH_IN_TEXT = re.compile(r"(?:^|[\s\"'=:([{])[/\\]|[A-Za-z]:[/\\]|~[/\\]|file:[/]{2,}", re.IGNORECASE)
+_INTERPUNCT_MAP = str.maketrans({
+    "\u00b7": ".",
+    "\u2022": ".",
+    "\u22c5": ".",
+    "\u2219": ".",
+    "\u2027": ".",
+    "\u30fb": ".",
+    "\uff65": ".",
+})
+_VN_GRAY_F06_RE = re.compile(
+    r"(?:do[\s_.\-=:]*xam|gia[\s_.\-=:]*tri[\s_.\-=:]*xam|doxam|giatrixam|"
+    r"requested[\s_.\-]*procedure[\s_.\-]*id|admission[\s_.\-]*id)",
+    re.IGNORECASE,
+)
 _INVALID_DATA = (ValueError, TypeError, KeyError, RuntimeError, ReviewError, FrameError, GuideError, OverflowError)
 
 
@@ -88,22 +111,76 @@ def _record(raw: Any, cls: type) -> dict:
     return _fields(raw, (f.name for f in fields(cls)), cls.__name__)
 
 
+def _has_vn_gray_f06(text: str) -> bool:
+    nfd = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text))
+    folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    folded = folded.replace("\u0111", "d").replace("\u0110", "D")
+    return _VN_GRAY_F06_RE.search(folded) is not None
+
+
+def _is_clean_metadata_text(value: str, *, allow_empty: bool = True, max_len: int = 512) -> bool:
+    if type(value) is not str:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    if value == "":
+        return allow_empty
+    if _MACHINE_HASH_ID_RE.fullmatch(value) is not None:
+        return True
+    if _PATH_IN_TEXT.search(value) or _has_vn_gray_f06(value):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return allow_empty
+    probe = stripped.translate(_INTERPUNCT_MAP)
+    try:
+        validate_clean_identifier(probe, field_name="session_metadata", max_len=max_len)
+    except PhiF06GuardError:
+        return False
+    return True
+
+
 def _identifier(value: Any) -> str:
-    if not isinstance(value, str) or _ID.fullmatch(value) is None:
+    if type(value) is not str or _ID.fullmatch(value) is None:
         raise SessionStateError("Cần mã định danh phiên hợp lệ.")
+    if not _is_clean_metadata_text(value, allow_empty=False, max_len=128):
+        raise SessionStateError("Mã định danh phiên chứa nội dung PHI/F06 hoặc đường dẫn không hợp lệ.")
     return value
 
 
 def _text(value: Any) -> str:
-    if not isinstance(value, str) or _PATH_IN_TEXT.search(value):
-        raise SessionStateError("Nội dung metadata không hợp lệ hoặc chứa đường dẫn cục bộ.")
+    if type(value) is not str or not _is_clean_metadata_text(value, allow_empty=True, max_len=512):
+        raise SessionStateError("Nội dung metadata không hợp lệ hoặc chứa đường dẫn/PHI/F06.")
     return value
 
 
 def _portable_text(value: str) -> str:
-    if _PATH_IN_TEXT.search(value):
-        return "Đã ẩn nội dung chứa đường dẫn cục bộ."
+    if type(value) is not str or not _is_clean_metadata_text(value, allow_empty=True, max_len=512):
+        return "Đã ẩn nội dung chứa đường dẫn cục bộ hoặc thông tin nhạy cảm."
     return value
+
+
+def _parse_iso_tz_timestamp(value: Any) -> datetime:
+    """Parse timezone-aware ISO-8601 timestamp identically on Python 3.9 and 3.14+ (supports 'Z')."""
+    if type(value) is not str or any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or _PATH_IN_TEXT.search(value):
+        raise SessionStateError("Mốc thời gian duyệt không hợp lệ.")
+    raw = value.strip()
+    m = _ISO_TZ_TS_RE.fullmatch(raw)
+    if m is None:
+        raise SessionStateError("Mốc thời gian duyệt thiếu múi giờ hoặc sai định dạng ISO-8601.")
+    frac = m.group("frac")
+    tz = m.group("tz")
+    canonical = f"{m.group('date')}T{m.group('hms')}"
+    if frac is not None:
+        canonical += "." + (frac + "000000")[:6]
+    canonical += "+00:00" if tz in ("Z", "z") else tz
+    try:
+        dt = datetime.fromisoformat(canonical)
+    except ValueError as exc:
+        raise SessionStateError("Mốc thời gian duyệt không hợp lệ.") from exc
+    if dt.utcoffset() is None:
+        raise SessionStateError("Mốc thời gian duyệt thiếu múi giờ.")
+    return dt
 
 
 def _number(value: Any, *, positive: bool = False) -> float:
@@ -326,8 +403,7 @@ def _encode_gate(gate: WorkflowGate) -> dict:
 
 def _event(raw: Any) -> dict:
     e = _fields(raw, ("t", "artifact", "from", "to", "by", "note"), "review event")
-    if datetime.fromisoformat(_text(e["t"])).utcoffset() is None:
-        raise SessionStateError("Mốc thời gian duyệt thiếu múi giờ.")
+    _parse_iso_tz_timestamp(e["t"])
     _identifier(e["artifact"])
     _identifier(e["by"])
     _text(e["note"])
@@ -575,6 +651,14 @@ class CADCommandStack:
         self._gate = gate
         self._on_change = on_change
         self._applying = False
+        self._last_versions: dict[str, int] = {
+            aid: art.version for aid, art in gate.graph.a.items()
+        }
+
+    def _sync_versions(self) -> None:
+        self._last_versions = {
+            aid: art.version for aid, art in self._gate.graph.a.items()
+        }
 
     @staticmethod
     def _checked(state: CADState) -> CADState:
@@ -607,13 +691,15 @@ class CADCommandStack:
         old = self._current
         saved = deepcopy(graph.a)
         log_size = len(graph.log)
+        saved_versions = dict(self._last_versions)
         self._applying = True
         try:
             # Process inputs before dependents when a single edit changes both.
             for aid in graph.a:
                 if aid in changed:
                     graph.new_version(aid, by=clinician, state="edited_by_clinician")
-            self._current = target
+            self._current = replace(target, user_edited=True, requires_doctor_confirmation=True) if changed else target
+            self._sync_versions()
             if self._on_change is not None:
                 self._on_change(self.current)
         except Exception:
@@ -621,26 +707,67 @@ class CADCommandStack:
             graph.a.update(saved)
             del graph.log[log_size:]
             self._current = old
+            self._last_versions = saved_versions
             raise
         finally:
             self._applying = False
 
     def record(self, target: CADState, *, actor: str, applied: bool = False) -> CADState:
-        """Track a CAD change. ``applied=True``: the editor already versioned the gate and
-        updated the scene (for example PlacementEditor commit), so only history is pushed."""
+        """Track a CAD change. ``applied=True``: the editor already updated the scene;
+        synchronize ReviewGraph whenever any modified artifact remained approved or unversioned."""
         target = self._checked(target)
         old = self._current
-        if all(getattr(target, field) == getattr(old, field) for field in _FIELDS_TO_ARTIFACTS):
+        changed = {
+            aid for field, aid in _FIELDS_TO_ARTIFACTS.items()
+            if getattr(target, field) != getattr(old, field)
+        }
+        if not changed:
             return self.current
         target = replace(target, user_edited=True, requires_doctor_confirmation=True)
         if applied:
             if self._applying or self._gate.is_intake_blocked:
                 raise SessionStateError("Không thể thay đổi CAD trong lúc phiên đang khóa.")
-            if any(aid not in self._gate.graph.a and getattr(target, field) != getattr(old, field)
-                   for field, aid in _FIELDS_TO_ARTIFACTS.items()):
+            graph = self._gate.graph
+            if not changed.issubset(graph.a):
                 raise SessionStateError("Thao tác CAD không thuộc workflow của ca.")
-            assert_human_clinician(actor, action="chỉnh sửa CAD")
-            self._current = target
+            clinician = assert_human_clinician(actor, action="chỉnh sửa CAD")
+            partial_canal = (
+                changed == {"anatomy_canal"}
+                and graph.a["anatomy_canal"].state != "approved"
+                and len(target.canal_points_lps) < 2
+                and len(old.canal_points_lps) < 2
+            )
+            needs_version = set()
+            if not partial_canal:
+                for aid in graph.a:
+                    if aid not in changed:
+                        continue
+                    art = graph.a[aid]
+                    if art.state == "approved" or art.version <= self._last_versions.get(aid, 0):
+                        needs_version.add(aid)
+            if needs_version:
+                saved = deepcopy(graph.a)
+                log_size = len(graph.log)
+                saved_versions = dict(self._last_versions)
+                self._applying = True
+                try:
+                    for aid in graph.a:
+                        if aid in needs_version:
+                            graph.new_version(aid, by=clinician, state="edited_by_clinician")
+                    self._current = target
+                    self._sync_versions()
+                except Exception:
+                    graph.a.clear()
+                    graph.a.update(saved)
+                    del graph.log[log_size:]
+                    self._current = old
+                    self._last_versions = saved_versions
+                    raise
+                finally:
+                    self._applying = False
+            else:
+                self._current = target
+                self._sync_versions()
         else:
             self._apply(target, actor)
         self._past.append(old)
@@ -651,7 +778,8 @@ class CADCommandStack:
         if not self._past:
             return None
         old = self._current
-        self._apply(self._past[-1], actor)
+        restored = replace(self._past[-1], user_edited=True, requires_doctor_confirmation=True)
+        self._apply(restored, actor)
         self._past.pop()
         self._future.append(old)
         return self.current
@@ -660,7 +788,8 @@ class CADCommandStack:
         if not self._future:
             return None
         old = self._current
-        self._apply(self._future[-1], actor)
+        restored = replace(self._future[-1], user_edited=True, requires_doctor_confirmation=True)
+        self._apply(restored, actor)
         self._future.pop()
         self._past.append(old)
         return self.current

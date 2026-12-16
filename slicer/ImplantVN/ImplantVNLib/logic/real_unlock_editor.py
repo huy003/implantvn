@@ -1,10 +1,66 @@
 """Preview local research settings without changing the current shell session."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ivn import real_setup as setup
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from . import real_unlock
+
+_HOST_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=:(\[{])[/\\]|[A-Za-z]:[/\\]|~[/\\]|file:[/]{2,}|\\\\[A-Za-z0-9._-]+\\",
+    re.IGNORECASE,
+)
+_QUOTED_VALUE_RE = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+_REVIEWER_CONFIG_SAFE = "config/reviewers.json"
+_INTERPUNCT_MAP = str.maketrans({
+    "\u00b7": ".",
+    "\u2022": ".",
+    "\u22c5": ".",
+    "\u2219": ".",
+    "\u2027": ".",
+    "\u30fb": ".",
+    "\uff65": ".",
+})
+
+
+def _sanitize_ui_detail(text: str) -> str:
+    """Zero-echo sanitization for UI error table cells: never leak host paths, PHI, or F06."""
+    if type(text) is not str or not text.strip():
+        return "Lỗi không xác định"
+    is_reviewer_err = "reviewers.json" in text or "người duyệt" in text.lower()
+    # Allow the static repo-relative hint "config/reviewers.json" when scanning for host paths.
+    probe = text.replace(_REVIEWER_CONFIG_SAFE, "reviewers_cfg").translate(_INTERPUNCT_MAP)
+    if _HOST_PATH_RE.search(probe):
+        return (
+            "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+            if is_reviewer_err
+            else "Không đọc được cấu hình (đường dẫn cục bộ đã bị ẩn)"
+        )
+    for match in _QUOTED_VALUE_RE.finditer(text):
+        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        if not real_unlock._is_safe_technical_token(inner):
+            return (
+                "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+                if is_reviewer_err
+                else "Giá trị cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
+            )
+    try:
+        validate_clean_identifier(probe.strip(), field_name="ui_detail", max_len=512)
+    except PhiF06GuardError:
+        return (
+            "Người duyệt không hợp lệ (không thuộc config/reviewers.json; giá trị đã bị ẩn)"
+            if is_reviewer_err
+            else "Nội dung lỗi cấu hình không hợp lệ (đã bị ẩn để tránh lộ PHI/F06)"
+        )
+    return text
+
+
+def _sanitize_check(row: setup.Check) -> setup.Check:
+    if row.status == "Hợp lệ":
+        return row
+    return setup.Check(row.key, row.status, _sanitize_ui_detail(row.detail))
 
 
 def _catalog_rows(catalog: dict) -> list[setup.Check]:
@@ -49,7 +105,7 @@ class RealUnlockEditor:
                 data = setup.validate_catalog(data)
                 rows = _catalog_rows(data)
             else:
-                rows = setup.unlock_checks(data)
+                rows = [_sanitize_check(row) for row in setup.unlock_checks(data)]
                 if any(row.status != "Hợp lệ" for row in rows):
                     self._checks[name] = rows
                     return
@@ -64,8 +120,10 @@ class RealUnlockEditor:
             if name == "unlock":
                 self._checks[name].extend(setup.Check(key, "Thiếu", "Chưa nạp ngưỡng")
                                           for key in real_unlock.KNOWN_KEYS)
-        except (ValueError, OSError) as exc:
-            self._checks[name] = [setup.Check(title, "Lỗi", str(exc))]
+        except OSError as exc:
+            self._checks[name] = [setup.Check(title, "Lỗi", f"Không đọc được tệp cấu hình ({type(exc).__name__})")]
+        except ValueError as exc:
+            self._checks[name] = [setup.Check(title, "Lỗi", _sanitize_ui_detail(str(exc)))]
 
     def checks(self) -> list[setup.Check]:
         rows = self._checks["catalog"] + self._checks["unlock"]
@@ -73,7 +131,7 @@ class RealUnlockEditor:
             try:
                 setup.check_pair(self._documents["catalog"], self._documents["unlock"])
             except setup.SetupError as exc:
-                rows.append(setup.Check("Đối chiếu kit", "Lỗi", str(exc)))
+                rows.append(setup.Check("Đối chiếu kit", "Lỗi", _sanitize_ui_detail(str(exc))))
         return rows
 
     def can_save(self) -> bool:
