@@ -571,7 +571,8 @@ _QUANTITATIVE_FOLDED_VI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _F06_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?!\d)|[;!?\n]+")
 _F06_CAL_SUBCLAUSE_SPLIT_RE = re.compile(
-    r",|\b(?:nhung|tuy[\s_-]+nhien|tuy[\s_-]+vay|song|but|however|yet|whereas|while|although|though)\b",
+    r"[,()\[\]{}]|--|[ \t]+-[ \t]+|\b(?:nhung|tuy[\s_-]+nhien|tuy[\s_-]+vay|song|ngoai[\s_-]+tru|tru[\s_-]+khi"
+    r"|but|however|yet|except|unless|instead|whereas|while|although|though)\b",
     re.IGNORECASE,
 )
 _F06_VI_DENSITY_HEAD = (
@@ -599,7 +600,7 @@ _F06_VI_CALIBRATED_REV_RE = re.compile(
     re.IGNORECASE,
 )
 _F06_VI_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
-    r"(?<![a-z0-9])(?:chua|khong|chang|phi)(?:[\s_-]+(?:duoc|he|tung|bao[\s_-]+gio|co|the))?[\s_-]+$",
+    r"(?<![a-z0-9])(?:chua|khong|chang|phi)(?:[\s_-]+(?:duoc|he|tung|bao[\s_-]+gio|co|the)){0,2}[\s_-]+$",
     re.IGNORECASE,
 )
 _F06_VI_DOUBLE_NEG_BEFORE_CAL_RE = re.compile(
@@ -624,9 +625,46 @@ _F06_EN_CALIBRATED_REV_RE = re.compile(
 )
 _F06_EN_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"(?:not|never|no|without|neither|nor|cannot)"
-    r"|(?:is|are|was|were|has|have|had|can|could|must|should|does|do|did)n't"
+    r"(?:not|never|no|non|without|neither|nor|cannot)"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|would|will|does|do|did)n't"
+    r"|won't"
     r")(?:[\s_-]+(?:yet|ever|been|be|being|fully|properly|clinically|phantom|any)){0,3}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_ANY_CALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibrat(?:ed|es|ing|e))(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_CALIBRATION_FWD_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibration)(?:"
+    r"(?:[\s_-]+(?:is|are|was|were|has[\s_-]+been|have[\s_-]+been))?[\s_-]+"
+    r"(?:verified|applied|performed|confirmed|completed|done|validated|established"
+    r"|active|enabled|available|present|valid|passed|ok|achieved|obtained|used)"
+    r"|\s*[:=~]\s*(?:yes|true|ok|1|on|done|verified|applied|performed|confirmed|valid)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_CALIBRATION_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:verified|applied|performed|confirmed|completed|validated|established"
+    r"|uses?|using|used|with|has|have|had|under|via|through|after)"
+    r"(?:[\s_-]+[a-z0-9]+){0,2}[\s_-]+calibration)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:not|never|no|non|without|neither|nor|cannot|lack(?:s|ed|ing)?|absent|missing)"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|would|will|does|do|did)n't"
+    r"|won't"
+    r")(?:[\s_-]+(?:any|a|the|phantom|clinical|clinically|valid|verified|proper|properly|full|fully|been|be|being)){0,3}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_NEG_WORD_INSIDE_RE = re.compile(
+    r"(?<![a-z0-9])(?:no|not|never|non|without|neither|nor|zero|none|absent|missing|lack(?:s|ed|ing)?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_ANY_CALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?|duoc[\s_-]+)?hieu[\s_-]+chuan"
+    r"|(?:da[\s_-]+(?:duoc[\s_-]+)?|duoc[\s_-]+)chuan[\s_-]+hoa)(?![a-z0-9])",
     re.IGNORECASE,
 )
 _F06_GRAY_VALUE_PHRASE_RE = re.compile(
@@ -747,10 +785,55 @@ _F06_EN_NOT_UNCALIBRATED_RE = re.compile(
 )
 
 
-def _is_gray_value_explicit_non_cal_disclaimer(cal_sub: str, gm: re.Match[str]) -> bool:
+def _has_unnegated_calibration_claim(folded: str) -> bool:
+    """Kiểm tra toàn văn bản (xuyên mọi ranh giới câu/mệnh đề, ``but``/``however``/``yet``/``except``/``nhưng``/``tuy nhiên``/``.``/``;``)
+    xem có bất kỳ khẳng định hiệu chuẩn nào không bị phủ định cục bộ hay không (fail-closed cho F06).
+    """
+    for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
+        if not clause.strip():
+            continue
+        for cal_sub in _F06_CAL_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not cal_sub.strip():
+                continue
+            if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+                return True
+            for m_vi in _F06_VI_ANY_CALIBRATED_RE.finditer(cal_sub):
+                if not _is_vi_cal_match_negated(cal_sub, m_vi):
+                    return True
+            for m_en in _F06_EN_ANY_CALIBRATED_RE.finditer(cal_sub):
+                if not _is_en_cal_match_negated(cal_sub, m_en):
+                    return True
+            for m_cf in _F06_EN_AFFIRM_CALIBRATION_FWD_RE.finditer(cal_sub):
+                before_cf = cal_sub[max(0, m_cf.start("cal") - 48) : m_cf.start("cal")]
+                if (
+                    _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cf) is not None
+                    or _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cf) is None
+                ):
+                    return True
+            for m_cr in _F06_EN_AFFIRM_CALIBRATION_REV_RE.finditer(cal_sub):
+                if _F06_EN_NEG_WORD_INSIDE_RE.search(m_cr.group("cal")) is not None:
+                    continue
+                before_cr = cal_sub[max(0, m_cr.start("cal") - 48) : m_cr.start("cal")]
+                if (
+                    _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cr) is not None
+                    or _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cr) is None
+                ):
+                    return True
+    return False
+
+
+def _is_gray_value_explicit_non_cal_disclaimer(
+    cal_sub: str,
+    gm: re.Match[str],
+    *,
+    full_folded: str | None = None,
+) -> bool:
     """Chỉ miễn trừ cụm ``gray/grey value(s)`` khi đi kèm tuyên bố phủ định hiệu chuẩn tường minh
-    trực tiếp trong cùng vế câu (vd ``CBCT gray values are not calibrated`` / ``uncalibrated CBCT gray values``).
+    trực tiếp trong cùng vế câu (vd ``CBCT gray values are not calibrated`` / ``uncalibrated CBCT gray values``)
+    VÀ toàn bộ văn bản không chứa bất kỳ khẳng định hiệu chuẩn nào (kể cả sau ``but``/``however``/``.``/``;``).
     Mọi nhắc rời (``gray value``), khẳng định hiệu chuẩn, phủ định kép hoặc có giá trị số đều bị chặn."""
+    if full_folded is not None and _has_unnegated_calibration_claim(full_folded):
+        return False
     if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
         return False
     after_gm = cal_sub[gm.end() :]
@@ -774,6 +857,12 @@ def _is_gray_value_explicit_non_cal_disclaimer(cal_sub: str, gm: re.Match[str]) 
 
 def _check_folded_quantitative_clauses(folded: str, *, path: str) -> None:
     """Kiểm tra cấu trúc theo mệnh đề cho tuyên bố mật độ/độ xám định lượng và hiệu chuẩn (VI & EN)."""
+    has_any_density_head = _F06_QUANT_HEAD_FOLDED_RE.search(folded) is not None
+    doc_has_unnegated_cal = _has_unnegated_calibration_claim(folded)
+    if has_any_density_head and doc_has_unnegated_cal:
+        raise BoneQualityError(
+            f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+        )
     for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
         if not clause.strip():
             continue
@@ -797,7 +886,7 @@ def _check_folded_quantitative_clauses(folded: str, *, path: str) -> None:
                     f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
                 )
             for gm in _F06_GRAY_VALUE_PHRASE_RE.finditer(cal_sub):
-                if not _is_gray_value_explicit_non_cal_disclaimer(cal_sub, gm):
+                if not _is_gray_value_explicit_non_cal_disclaimer(cal_sub, gm, full_folded=folded):
                     raise BoneQualityError(
                         f"Cấm chỉ số định lượng (gray/grey value) tại {path}: phát hiện vi phạm F06"
                     )
