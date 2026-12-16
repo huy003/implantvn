@@ -1984,6 +1984,97 @@ def test_r7_p0_1_dual_anatomy_value_first_sinus_control() -> None:
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R6 (R8) — P0-1: Comma-separated anatomy lists & trailing budget qualifiers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        # Exact rows 13–27 from docs/audit/AUDIT_V2128R6.md:47-61
+        (True, "Implant length is 10 mm, diameter is 4 mm and IAN clearance is 4.65 mm."),
+        (False, "Implant length is 10 mm, diameter is 4 mm and IAN clearance is 10 mm."),
+        (True, "Trụ implant dài 10 mm, đường kính 4 mm và cách ống thần kinh 4.65 mm."),
+        (False, "Trụ implant dài 10 mm, đường kính 4 mm và cách chân răng kế cận 4.65 mm."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal, sinus floor and adjacent root."),
+        (False, "Trụ implant 4 mm đường kính, cách ống thần kinh, đáy xoang và chân răng kế cận 4.65 mm."),
+        (False, "Trụ implant 4 mm đường kính và 4.65 mm cách ống thần kinh, đáy xoang và chân răng kế cận."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance (after error budget)."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance (after error budget)."),
+        (True, "Trụ implant đường kính 4 mm, khoảng cách tới ống thần kinh sau trừ dự phòng sai số là 3.65 mm."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal and the sinus floor."),
+        (True, "Implant diameter is 4 mm, ridge width is 4.1 mm and TRE is 0.28 mm."),
+        (False, "Trụ implant 10 mm chiều dài, 4.1 mm bề rộng sống hàm và 4 mm thành xương."),
+        (False, "The implant is 10 mm long with 1.5 mm of buccal wall and 4.1 mm of TRE."),
+        (False, "Trụ implant đường kính 4 mm, chiều dài 10 mm và bề rộng sống hàm 10 mm."),
+        # Generalized Oxford-comma / slash / bracket / comma-budget / VI-paren / boundary variants
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal, sinus floor, and adjacent root."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal; sinus floor; and adjacent root."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal/sinus floor/adjacent root."),
+        (False, "Trụ implant 4 mm đường kính và 4.65 mm cách ống thần kinh / đáy xoang & chân răng kế cận."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm from the canal, from the sinus floor, and from the adjacent root."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of clearance to the canal (and sinus floor)."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance [after budget]."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance [after budget]."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance, after error budget."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance, after error budget."),
+        (False, "Trụ implant 4 mm đường kính và 4.65 mm cách ống thần kinh (sau trừ dự phòng sai số)."),
+        (True, "Trụ implant 4 mm đường kính và 3.65 mm cách ống thần kinh (sau trừ dự phòng sai số)."),
+        (False, "Trụ implant 4 mm đường kính và 4.65 mm cách ống thần kinh, sau dự phòng."),
+        (True, "Trụ implant 4 mm đường kính và 3.65 mm cách ống thần kinh, sau dự phòng."),
+        (False, "The implant is 10 mm in length with IAN clearance of 4.65 mm (after error budget)."),
+        (True, "The implant is 10 mm in length with IAN clearance of 3.65 mm (after error budget)."),
+        (False, "The implant is 4 mm in diameter (after error budget)."),
+        (False, "The implant is 10 mm long (after error budget)."),
+        (False, "The implant is 10 mm in length with 4.65 mm (IAN clearance) (after error budget)."),
+        (True, "The implant is 10 mm in length with 3.65 mm (IAN clearance) (after error budget)."),
+        # Boundary controls: separate clauses & parenthesized numbers stay cleanly bounded
+        (True, "The implant is 4.65 mm from the canal, and 10 mm in length."),
+        (True, "The implant is 4.65 mm from the canal (BS. Minh đo)."),
+        (True, "The implant is 10 mm in length with 4.65 mm of IAN clearance, after error budget is 3.65 mm."),
+        (False, "The implant is 4.65 mm from the canal, sinus clearance is 10 mm."),
+    ],
+)
+def test_r8_p0_1_comma_anatomy_lists_and_parenthetical_budget_qualifiers(expected: bool, text: str) -> None:
+    case_a = make_valid_approved_case()
+    want = (True, True, True) if expected else (False, False, False)
+    assert (rg.check_text(text, case_a) == []) is expected
+    assert _accepted(case_a, text) == want
+
+
+def test_r8_p0_1_dual_anatomy_comma_clause_boundary_control() -> None:
+    dual_case = copy.deepcopy(make_valid_approved_case())
+    dual_case["measurements"].append(
+        {
+            "id": "m-sinus-r8",
+            "type": "clearance_sinus",
+            "review_status": "approved",
+            "unit": "mm",
+            "value_mm": 8.2,
+            "error_budget_mm": 0.5,
+            "value_after_budget_mm": 7.7,
+            "discretization_mm": 0.2,
+            "collision": False,
+            "interior_overlap": False,
+            "contact_within_discretization": False,
+            "closest_implant_point_lps": [0.0, 0.0, -11.0],
+        }
+    )
+    assert _accepted(
+        dual_case,
+        "The implant is 4 mm in diameter with 4.65 mm of canal clearance, sinus floor clearance is 8.2 mm.",
+    ) == (True, True, True)
+    assert _accepted(
+        dual_case,
+        "The implant is 4 mm in diameter with 7.7 mm of sinus clearance (after error budget).",
+    ) == (True, True, True)
+    assert _accepted(
+        dual_case,
+        "The implant is 4 mm in diameter with 8.2 mm of sinus clearance (after error budget).",
+    ) == (False, False, False)
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 

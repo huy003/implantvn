@@ -1868,7 +1868,9 @@ def _expected_mm_bucket(
     return buckets["all_clinical_mm"]
 
 
-_TRAILING_PAREN_RE = re.compile(r"^[ \t]*\((?P<inner>[^()\[\]{}\d\n;:]{2,72})\)")
+_TRAILING_PAREN_RE = re.compile(
+    r"^[ \t]*(?:\((?P<inner_p>[^()\[\]{}\d\n;:]{2,80})\)|\[(?P<inner_b>[^()\[\]{}\d\n;:]{2,80})\])"
+)
 _TRAILING_EN_PREP_RE = re.compile(
     r"^[ \t]+(?P<prep>"
     r"in|of|from|to|off|away[ \t]+from|clear[ \t]+of"
@@ -1887,7 +1889,12 @@ _TRAILING_BARE_STOP_HEAD_RE = re.compile(
     r"|và|với|hoặc|hay|nhưng|song|còn|là|có|được|bị|khi|tại|ở|cho|của|về|theo|gần|quanh|cạnh|kề|sát)\b",
     re.IGNORECASE,
 )
-_TRAILING_HARD_STOP_RE = re.compile(r"[.,;:!?\n()\[\]{}=]|\d")
+_TRAILING_HARD_STOP_RE = re.compile(r"[.,;:!?\n()\[\]{}=/&]|\d")
+_TRAILING_ANAT_LIST_SEP_RE = re.compile(
+    r"^[ \t]*(?:[,;/&]+[ \t]*(?:(?:and|or|và|hoặc|hay|lẫn)\b[ \t]*)?|(?:and|or|và|hoặc|hay|lẫn)\b[ \t]+)",
+    re.IGNORECASE,
+)
+_TRAILING_BUDGET_SEP_RE = re.compile(r"^[ \t]*(?:,|--|[—–-])[ \t]+")
 _TRAILING_CLAUSE_BREAK_WORD_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ0-9_-])(?:"
     r"with|by|but|while|whereas|although|though|however|yet|since|because|unless|until"
@@ -2036,6 +2043,40 @@ def _classify_trailing_mm_phrase(
     return None
 
 
+def _is_trailing_clinical_qualifier(inner: str) -> bool:
+    return bool(
+        _find_trailing_anatomies(inner)
+        or _CTX_AFTER_BUDGET_RE.search(inner)
+        or _CTX_ERROR_BUDGET_RE.search(inner)
+        or _TRAILING_EN_AFTER_BUDGET_RE.search(inner)
+        or _TRAILING_DIM_HEAD_RE.search(inner)
+        or _CTX_CLEARANCE_RE.search(inner)
+        or _TRAILING_CLEARANCE_EXTRA_RE.search(inner)
+        or _CTX_WIDTH_RE.search(inner)
+        or _CTX_WALL_RE.search(inner)
+        or _CTX_TRE_RE.search(inner)
+        or _TRAILING_TRE_EXTRA_RE.search(inner)
+        or _CTX_DEPTH_RE.search(inner)
+        or _TRAILING_DEPTH_EXTRA_RE.search(inner)
+        or _CTX_DEFICIT_RE.search(inner)
+        or _TRAILING_DEFICIT_EXTRA_RE.search(inner)
+    )
+
+
+def _next_trailing_item_end(segment: str) -> int:
+    limit = len(segment)
+    hm = _TRAILING_HARD_STOP_RE.search(segment)
+    if hm is not None and hm.start() < limit:
+        limit = hm.start()
+    cm = _TRAILING_CLAUSE_BREAK_WORD_RE.search(segment, 0, limit)
+    if cm is not None and cm.start() < limit:
+        limit = cm.start()
+    coord = _TRAILING_COORD_WORD_RE.search(segment, 0, limit)
+    if coord is not None and coord.start() < limit:
+        limit = coord.start()
+    return len(segment[:limit].rstrip(" \t-+/&"))
+
+
 def _extract_trailing_span_end(tail_after_num: str) -> int:
     limit = len(tail_after_num)
     hm = _TRAILING_HARD_STOP_RE.search(tail_after_num)
@@ -2063,8 +2104,78 @@ def _extract_trailing_span_end(tail_after_num: str) -> int:
         limit = coord.start()
         break
 
-    trimmed = tail_after_num[:limit].rstrip(" \t-+")
-    return len(trimmed)
+    end_idx = len(tail_after_num[:limit].rstrip(" \t-+/&"))
+    if end_idx <= 0:
+        return 0
+
+    # Mở rộng có kiểm soát qua (a) danh sách mục tiêu giải phẫu nối bằng dấu phẩy / '/' / '&' / liên từ,
+    # (b) cụm bổ ngữ cùng giá trị không chứa chữ số trong ngoặc '(after error budget)' / '(sau dự phòng)',
+    # và (c) bổ ngữ dự phòng nối sau dấu phẩy/gạch ngang không mở giá trị mới.
+    while end_idx < len(tail_after_num):
+        cur_phrase = tail_after_num[:end_idx]
+        rest = tail_after_num[end_idx:]
+
+        if _find_trailing_anatomies(cur_phrase):
+            sep_m = _TRAILING_ANAT_LIST_SEP_RE.match(rest)
+            if sep_m is not None:
+                item_start = end_idx + sep_m.end()
+                item_len = _next_trailing_item_end(tail_after_num[item_start:])
+                if item_len > 0:
+                    item_text = tail_after_num[item_start : item_start + item_len].strip()
+                    after_item = tail_after_num[item_start + item_len :]
+                    if (
+                        _find_trailing_anatomies(item_text)
+                        and not (
+                            _CTX_IMPLANT_DIAM_RE.search(item_text)
+                            or _CTX_IMPLANT_LEN_RE.search(item_text)
+                            or _CTX_WIDTH_RE.search(item_text)
+                            or _CTX_WALL_RE.search(item_text)
+                            or _CTX_TRE_RE.search(item_text)
+                            or _TRAILING_TRE_EXTRA_RE.search(item_text)
+                        )
+                        and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_item) is None
+                    ):
+                        end_idx = item_start + item_len
+                        continue
+
+        pm = _TRAILING_PAREN_RE.match(rest)
+        if pm is not None:
+            inner = (pm.group("inner_p") or pm.group("inner_b") or "").strip()
+            if inner and _is_trailing_clinical_qualifier(inner):
+                end_idx += pm.end()
+                continue
+
+        bsep_m = _TRAILING_BUDGET_SEP_RE.match(rest)
+        if bsep_m is not None:
+            b_start = end_idx + bsep_m.end()
+            b_len = _next_trailing_item_end(tail_after_num[b_start:])
+            if b_len > 0:
+                b_text = tail_after_num[b_start : b_start + b_len].strip()
+                after_b = tail_after_num[b_start + b_len :]
+                has_budget_qual = bool(
+                    _CTX_AFTER_BUDGET_RE.search(b_text)
+                    or _TRAILING_EN_AFTER_BUDGET_RE.search(b_text)
+                    or _CTX_ERROR_BUDGET_RE.search(b_text)
+                )
+                has_other_metric = bool(
+                    _CTX_IMPLANT_DIAM_RE.search(b_text)
+                    or _CTX_IMPLANT_LEN_RE.search(b_text)
+                    or _CTX_WIDTH_RE.search(b_text)
+                    or _CTX_WALL_RE.search(b_text)
+                    or _CTX_TRE_RE.search(b_text)
+                    or _TRAILING_TRE_EXTRA_RE.search(b_text)
+                )
+                if (
+                    has_budget_qual
+                    and not has_other_metric
+                    and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_b) is None
+                ):
+                    end_idx = b_start + b_len
+                    continue
+
+        break
+
+    return end_idx
 
 
 def _match_trailing_mm_label(
@@ -2077,15 +2188,36 @@ def _match_trailing_mm_label(
     """
     pm = _TRAILING_PAREN_RE.match(tail_after_num)
     if pm is not None:
-        inner = pm.group("inner").strip()
+        inner = (pm.group("inner_p") or pm.group("inner_b") or "").strip()
         if inner:
-            classified = _classify_trailing_mm_phrase(inner, mode="paren", prep_word="", buckets=buckets)
+            end_p = pm.end()
+            parts = [inner]
+            while True:
+                pm2 = _TRAILING_PAREN_RE.match(tail_after_num[end_p:])
+                if pm2 is None:
+                    break
+                inner2 = (pm2.group("inner_p") or pm2.group("inner_b") or "").strip()
+                if not inner2 or not _is_trailing_clinical_qualifier(inner2):
+                    break
+                parts.append(inner2)
+                end_p += pm2.end()
+            classified = _classify_trailing_mm_phrase(" ".join(parts), mode="paren", prep_word="", buckets=buckets)
             if classified is not None:
-                return classified[0], classified[1], pm.end()
+                return classified[0], classified[1], end_p
 
     lm = _TRAILING_LONG_ADJ_RE.match(tail_after_num)
     if lm is not None:
-        return "implant_length_mm", buckets["implant_length_mm"], lm.end()
+        end_l = lm.end()
+        pm_after_l = _TRAILING_PAREN_RE.match(tail_after_num[end_l:])
+        if pm_after_l is not None:
+            inner_l = (pm_after_l.group("inner_p") or pm_after_l.group("inner_b") or "").strip()
+            if inner_l and _is_trailing_clinical_qualifier(inner_l):
+                classified_l = _classify_trailing_mm_phrase(
+                    f"length {inner_l}", mode="bare", prep_word="", buckets=buckets
+                )
+                if classified_l is not None:
+                    return classified_l[0], classified_l[1], end_l + pm_after_l.end()
+        return "implant_length_mm", buckets["implant_length_mm"], end_l
 
     en_prep = _TRAILING_EN_PREP_RE.match(tail_after_num)
     vi_prep = _TRAILING_VI_PREP_RE.match(tail_after_num) if en_prep is None else None
