@@ -540,7 +540,7 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "quantitative density value",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|voxel|quantitative|mean)[_\s-]+)*density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
+            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|ct|voxel|quantitative|mean)[_\s-]+)*(?:radio[_\s-]*)?density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
             re.IGNORECASE,
         ),
     ),
@@ -557,59 +557,93 @@ _QUANTITATIVE_FOLDED_VI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _F06_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?!\d)|[;!?\n]+")
-_F06_VI_CALIBRATED_CLAIM_RE = re.compile(
-    r"(?<![a-z0-9])(?:mat[\s_-]+do|do[\s_-]+xam|gia[\s_-]+tri[\s_-]+xam|muc[\s_-]+xam|gv)"
-    r"(?:[\s_-]+[a-z0-9]+){0,6}[\s_-]+(?:da[\s_-]+)?hieu[\s_-]+chuan(?![a-z0-9])",
+_F06_CAL_SUBCLAUSE_SPLIT_RE = re.compile(
+    r",|\b(?:nhung|tuy[\s_-]+nhien|tuy[\s_-]+vay|song|but|however|yet|whereas|while|although|though)\b",
     re.IGNORECASE,
 )
-_F06_VI_CALIBRATED_NEG_RE = re.compile(
-    r"(?<![a-z0-9])(?:chua|khong)(?:[\s_-]+duoc)?[\s_-]+hieu[\s_-]+chuan(?![a-z0-9])",
+_F06_VI_DENSITY_HEAD = (
+    r"(?:mat[\s_-]+do|do[\s_-]+xam|gia[\s_-]+tri[\s_-]+xam|muc[\s_-]+xam"
+    r"|t[yi][\s_-]+trong(?:[\s_-]+xuong)?|do[\s_-]+can[\s_-]+quang(?:[\s_-]+xuong)?|gv)"
+)
+_F06_EN_DENSITY_HEAD = (
+    r"(?:(?:(?:bone|cbct|ct|voxel|cortical|trabecular|mean|quantitative)[\s_-]+)*(?:radio[\s_-]*)?density"
+    r"|radiodensity"
+    r"|ct[\s_-]+(?:numbers?|values?)"
+    r"|(?:bone|cbct|ct|voxel|x[\s_-]*ray)[\s_-]+attenuation"
+    r"|gr[ae]y[\s_-]*(?:levels?|scales?|values?|intensit(?:y|ies)))"
+)
+_F06_VI_CALIBRATED_FWD_RE = re.compile(
+    r"(?<![a-z0-9])"
+    + _F06_VI_DENSITY_HEAD
+    + r"(?:[\s_-]+[a-z0-9]+){0,6}[\s_-]+(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?)?hieu[\s_-]+chuan)(?![a-z0-9])",
     re.IGNORECASE,
 )
-_F06_EN_CALIBRATED_CLAIM_RE = re.compile(
+_F06_VI_CALIBRATED_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?|duoc[\s_-]+)?hieu[\s_-]+chuan)"
+    r"(?:[\s_-]+[a-z0-9]+){0,6}[\s_-]+"
+    + _F06_VI_DENSITY_HEAD
+    + r"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:chua|khong|chang|phi)(?:[\s_-]+(?:duoc|he|tung|bao[\s_-]+gio|co|the))?[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_VI_DOUBLE_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chang|chua)[\s_-]+(?:phai|the|he|bao[\s_-]+gio|tung)(?:[\s_-]+duoc)?[\s_-]+(?:chua|khong)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_VI_LOCAL_NEG_BEFORE_DA_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong[\s_-]+phai|chua[\s_-]+tung|khong[\s_-]+he)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATED_FWD_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"(?<!not[\s_-])(?<!never[\s_-])calibrated(?:[\s_-]+[a-z0-9]+){0,4}[\s_-]+(?:bone[\s_-]+)?(?:density|gr[ae]y(?:[\s_-]*(?:level|scale|value))?|gv)"
-    r"|(?:bone[\s_-]+density|density|gr[ae]y(?:[\s_-]*(?:level|scale|value))?|gv)(?:[\s_-]+[a-z0-9]+){0,4}[\s_-]+(?:is[\s_-]+|was[\s_-]+|are[\s_-]+)?(?<!not[\s_-])(?<!never[\s_-])calibrated"
-    r")(?![a-z0-9])",
+    + _F06_EN_DENSITY_HEAD
+    + r"|gv)(?:[\s_-]+[a-z0-9]+){0,5}[\s_-]+(?P<cal>calibrated)(?![a-z0-9])",
     re.IGNORECASE,
 )
-_F06_EN_CALIBRATED_NEG_RE = re.compile(
-    r"(?<![a-z0-9])(?:not|never)(?:[\s_-]+(?:yet|been|be))?[\s_-]+calibrated(?![a-z0-9])",
+_F06_EN_CALIBRATED_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibrated)(?:[\s_-]+[a-z0-9]+){0,4}[\s_-]+(?:"
+    + _F06_EN_DENSITY_HEAD
+    + r"|gv)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:not|never|no|without|neither|nor)"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|does|do|did)n't"
+    r")(?:[\s_-]+(?:yet|ever|been|be|being|fully|properly|clinically|phantom|any)){0,3}[\s_-]+$",
     re.IGNORECASE,
 )
 _F06_QUANT_HEAD_FOLDED_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"mat[\s_-]+do"
-    r"|do[\s_-]+xam"
-    r"|gia[\s_-]+tri[\s_-]+xam"
-    r"|muc[\s_-]+xam"
-    r"|gv"
-    r"|(?:(?:bone|cbct|voxel|cortical|trabecular|mean|quantitative)[\s_-]+)*density"
-    r"|gr[ae]y[\s_-]*(?:level|scale|values?|intensity)"
-    r")(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:" + _F06_VI_DENSITY_HEAD + r"|" + _F06_EN_DENSITY_HEAD + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
-_F06_QUANT_CLAUSE_NEG_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"khong[\s_-]+(?:quy[\s_-]+doi|xac[\s_-]+thuc|khang[\s_-]+dinh|suy[\s_-]+dien|de[\s_-]+cap|dung|su[\s_-]+dung|hieu[\s_-]+chuan|cho[\s_-]+phep)"
-    r"|chua[\s_-]+(?:xac[\s_-]+thuc|hieu[\s_-]+chuan|duoc[\s_-]+xac[\s_-]+thuc|duoc[\s_-]+hieu[\s_-]+chuan|co)"
-    r"|uncalibrated|unvalidated|not[\s_-]+(?:calibrated|validated|quantified|converted|asserted|used)"
-    r"|no[\s_-]+quantitative"
-    r")(?![a-z0-9])",
+_F06_NUM_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?![.,]\d)|\d+(?:[.,]\d+)?)(?![a-z0-9])"
+)
+_F06_NON_DENSITY_AFTER_NUM_RE = re.compile(
+    r"^\s*(?:mm[23]?|cm[23]?|deg|°|vnd|d(?![a-z0-9])|%)(?![a-z0-9])",
     re.IGNORECASE,
 )
-_F06_NUM_TOKEN_RE = re.compile(r"(?<![a-z0-9])[-+]?\d+(?:[.,]\d+)?(?![a-z0-9])")
-_F06_NON_DENSITY_AFTER_NUM_RE = re.compile(r"^\s*(?:mm[23]?|cm[23]?|deg|vnd|d(?![a-z0-9]))(?![a-z0-9])", re.IGNORECASE)
-_F06_TOOTH_PREFIX_BEFORE_NUM_RE = re.compile(r"(?<![a-z0-9])(?:rang(?:\s+so)?|fdi)\s*$", re.IGNORECASE)
-_F06_REVERSED_QUANT_RE = re.compile(
-    r"(?<![a-z0-9])[-+]?\d+(?:[.,]\d+)?\s*(?:la|is|equals?|=)\s*"
-    r"(?:gia[\s_-]+tri[\s_-]+)?(?:mat[\s_-]+do|do[\s_-]+xam|muc[\s_-]+xam|gv|bone[\s_-]+density|gr[ae]y[\s_-]*(?:level|scale|value))(?![a-z0-9])",
+_F06_TOOTH_PREFIX_BEFORE_NUM_RE = re.compile(
+    r"(?<![a-z0-9])(?:rang(?:\s+so)?|tooth|fdi|phuong\s+an|lua\s+chon|buoc|phan|muc|option|step|section)\s*[:=#]?\s*$",
+    re.IGNORECASE,
+)
+_F06_AFTER_NUM_TO_HEAD_RE = re.compile(
+    r"^(?:\s*[:=~-]\s*|\s+)"
+    r"(?:(?:la|is|was|are|equals?|bang|cho|cua|doi|ung|voi|theo|don[\s_-]+vi|gia[\s_-]+tri|muc|chi[\s_-]+so"
+    r"|units?|values?|levels?|scores?|of|for|in)\s+){0,4}"
+    r"(?:" + _F06_VI_DENSITY_HEAD + r"|" + _F06_EN_DENSITY_HEAD + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
 
 _FORBIDDEN_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gray/grey key", re.compile(rf"{_NOT_LETTER_BEFORE}gr[ae]y{_NOT_LETTER_AFTER}|gr[ae]y[_\s-]*value", re.IGNORECASE)),
     ("density key", re.compile(r"density", re.IGNORECASE)),
+    ("ct number/value key", re.compile(r"(?<![a-z])ct[_\s-]*(?:number|value)s?(?![a-z])", re.IGNORECASE)),
+    ("bone attenuation key", re.compile(r"(?:bone|cbct|ct|voxel|x[_\s-]*ray)[_\s-]*attenuation", re.IGNORECASE)),
 )
 
 _AI_ASSESSOR_TOKENS = re.compile(
@@ -653,37 +687,85 @@ def _fold_ascii_for_f06(norm: str) -> str:
     return no_marks.replace("\u0111", "d").replace("\u0110", "D")
 
 
+def _is_vi_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
+    cal_tok = m.group("cal").strip().lower()
+    cal_start = m.start("cal")
+    before_cal = sub[max(0, cal_start - 48) : cal_start]
+    if cal_tok.startswith("da") and not cal_tok.startswith("dax"):
+        return _F06_VI_LOCAL_NEG_BEFORE_DA_CAL_RE.search(before_cal) is not None
+    if _F06_VI_DOUBLE_NEG_BEFORE_CAL_RE.search(before_cal) is not None:
+        return False
+    return _F06_VI_LOCAL_NEG_BEFORE_CAL_RE.search(before_cal) is not None
+
+
+def _is_en_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
+    cal_start = m.start("cal")
+    before_cal = sub[max(0, cal_start - 48) : cal_start]
+    if re.search(
+        r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|cannot|can't|isn't|aren't|wasn't|weren't)"
+        r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:not|never)[\s_-]+$",
+        before_cal,
+        re.IGNORECASE,
+    ):
+        return False
+    return _F06_EN_LOCAL_NEG_BEFORE_CAL_RE.search(before_cal) is not None
+
+
+_F06_EN_NOT_UNCALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|isn't|aren't|wasn't|weren't)"
+    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+uncalibrated(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
 def _check_folded_quantitative_clauses(folded: str, *, path: str) -> None:
     """Kiểm tra cấu trúc theo mệnh đề cho tuyên bố mật độ/độ xám định lượng và hiệu chuẩn (VI & EN)."""
     for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
         if not clause.strip():
             continue
-        if _F06_VI_CALIBRATED_CLAIM_RE.search(clause) is not None and _F06_VI_CALIBRATED_NEG_RE.search(clause) is None:
-            raise BoneQualityError(
-                f"Cấm chỉ số định lượng (mật độ/độ xám đã hiệu chuẩn) tại {path}: phát hiện vi phạm F06"
-            )
-        if _F06_EN_CALIBRATED_CLAIM_RE.search(clause) is not None and _F06_EN_CALIBRATED_NEG_RE.search(clause) is None:
-            raise BoneQualityError(
-                f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
-            )
-        if _F06_REVERSED_QUANT_RE.search(clause) is not None:
-            raise BoneQualityError(
-                f"Cấm chỉ số định lượng (mật độ/độ xám định lượng số) tại {path}: phát hiện vi phạm F06"
-            )
-        clause_negated = _F06_QUANT_CLAUSE_NEG_RE.search(clause) is not None
+        for cal_sub in _F06_CAL_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not cal_sub.strip():
+                continue
+            for rx_vi in (_F06_VI_CALIBRATED_FWD_RE, _F06_VI_CALIBRATED_REV_RE):
+                for m_vi in rx_vi.finditer(cal_sub):
+                    if not _is_vi_cal_match_negated(cal_sub, m_vi):
+                        raise BoneQualityError(
+                            f"Cấm chỉ số định lượng (mật độ/độ xám đã hiệu chuẩn) tại {path}: phát hiện vi phạm F06"
+                        )
+            for rx_en in (_F06_EN_CALIBRATED_FWD_RE, _F06_EN_CALIBRATED_REV_RE):
+                for m_en in rx_en.finditer(cal_sub):
+                    if not _is_en_cal_match_negated(cal_sub, m_en):
+                        raise BoneQualityError(
+                            f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+                        )
+            if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+                raise BoneQualityError(
+                    f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+                )
+
+        for nm_rev in _F06_NUM_TOKEN_RE.finditer(clause):
+            before_num = clause[: nm_rev.start()]
+            after_num_rev = clause[nm_rev.end() :]
+            if _F06_TOOTH_PREFIX_BEFORE_NUM_RE.search(before_num) is not None:
+                continue
+            if _F06_NON_DENSITY_AFTER_NUM_RE.search(after_num_rev) is not None:
+                continue
+            if _F06_AFTER_NUM_TO_HEAD_RE.search(after_num_rev) is not None:
+                raise BoneQualityError(
+                    f"Cấm chỉ số định lượng (mật độ/độ xám định lượng số) tại {path}: phát hiện vi phạm F06"
+                )
+
         for hm in _F06_QUANT_HEAD_FOLDED_RE.finditer(clause):
             tail = clause[hm.end() :]
             for nm in _F06_NUM_TOKEN_RE.finditer(tail):
                 between = tail[: nm.start()]
                 words_between = re.findall(r"[a-z0-9]+", between.lower())
-                if len(words_between) > 10:
+                if len(words_between) > 16:
                     break
                 after_num = tail[nm.end() :]
                 if _F06_NON_DENSITY_AFTER_NUM_RE.search(after_num) is not None:
                     continue
                 if _F06_TOOTH_PREFIX_BEFORE_NUM_RE.search(between) is not None:
-                    continue
-                if clause_negated and "," in between:
                     continue
                 raise BoneQualityError(
                     f"Cấm chỉ số định lượng (mật độ/độ xám định lượng số) tại {path}: phát hiện vi phạm F06"

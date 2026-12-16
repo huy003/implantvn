@@ -77,9 +77,11 @@ from ivn.phi_f06_guard import (
 from ivn.report_guard import (
     _DICOM_GEOM_ALLOWLIST_RE as _CANONICAL_DICOM_GEOM_ALLOWLIST_RE,
     _DICOM_TAG_HEX_RE as _CANONICAL_DICOM_TAG_HEX_RE,
+    _GUARD_CONFUSABLE_MAP as _CANONICAL_GUARD_CONFUSABLE_MAP,
     _NARRATIVE_PATH_RE as _CANONICAL_NARRATIVE_PATH_RE,
     _NARRATIVE_PHI_RAW_RE as _CANONICAL_NARRATIVE_PHI_RAW_RE,
     _NARRATIVE_PHI_STRIPPED_RE as _CANONICAL_NARRATIVE_PHI_STRIPPED_RE,
+    _fold_guard_ascii as _canonical_fold_guard_ascii,
     allowed_values as _allowed_case_values,
     check_narrative_approval_claims as _check_narrative_approval_claims,
     check_narrative_phi as _check_narrative_phi,
@@ -753,9 +755,10 @@ _PHI_MAX_DEPTH = 40
 
 
 def _normalize_for_phi(text: str) -> str:
-    cleaned = unicodedata.normalize("NFKC", text)
-    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-    return cleaned.translate(_PHI_DASH_TRANSLATION)
+    pre = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Lm"))
+    cleaned = unicodedata.normalize("NFKC", pre)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cf", "Lm"))
+    return cleaned.translate(_PHI_DASH_TRANSLATION).translate(_CANONICAL_GUARD_CONFUSABLE_MAP)
 
 
 def _looks_like_compact_timestamp(run: str) -> bool:
@@ -780,7 +783,7 @@ def _has_dicom_identifier_tag(text: str) -> bool:
     for hrx in _DICOM_HASH_MASK_RES:
         cleaned = hrx.sub(" ", cleaned)
     geom_safe = _CANONICAL_DICOM_GEOM_ALLOWLIST_RE.sub("dicom_geom_tag", cleaned)
-    folded = _canonical_fold_diacritics_ascii(geom_safe)
+    folded = _canonical_fold_guard_ascii(geom_safe)
     camel_split = _CANONICAL_CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _CANONICAL_SEP_STRIP_RE.sub("", folded.lower())
     return bool(
@@ -829,7 +832,7 @@ def _phi_value_kind(text: str, *, check_dicom_tags: bool = False) -> str | None:
         if _has_dicom_identifier_tag(raw_cleaned):
             return "thẻ định danh DICOM (PHI)"
         if _CANONICAL_NARRATIVE_PATH_RE.search(raw_cleaned) or _CANONICAL_NARRATIVE_PATH_RE.search(
-            _canonical_fold_diacritics_ascii(raw_cleaned)
+            _canonical_fold_guard_ascii(raw_cleaned)
         ):
             return "đường dẫn tệp hệ thống (PHI)"
     return None
@@ -1273,19 +1276,32 @@ def build_report_sections(
     _reject_phi_values(case_data)
     narrative_plain: str | None = None
     narrative_variants: tuple[str, ...] = ()
+    if narrative_text is not None:
+        _scan_phi_obj(narrative_text, "narrative_text", scan_non_str_leaves=True)
     if isinstance(narrative_text, str):
-        _scan_phi_obj(narrative_text, "narrative_text")
         narrative_plain, narrative_variants = _extract_str_variants(narrative_text, path="narrative_text")
-    if isinstance(drill_protocol_blocked_reason, str):
-        _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason", check_dicom_tags=True)
-        drill_protocol_blocked_reason = _coerce_pdf_text(
-            drill_protocol_blocked_reason, path="drill_protocol_blocked_reason"
+    if drill_protocol_blocked_reason is not None:
+        _scan_phi_obj(
+            drill_protocol_blocked_reason,
+            "drill_protocol_blocked_reason",
+            scan_non_str_leaves=True,
+            check_dicom_tags=True,
         )
-    if isinstance(drill_protocol_status_code, str):
-        _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code", check_dicom_tags=True)
-        drill_protocol_status_code = _coerce_pdf_text(
-            drill_protocol_status_code, path="drill_protocol_status_code"
+        if isinstance(drill_protocol_blocked_reason, str):
+            drill_protocol_blocked_reason = _coerce_pdf_text(
+                drill_protocol_blocked_reason, path="drill_protocol_blocked_reason"
+            )
+    if drill_protocol_status_code is not None:
+        _scan_phi_obj(
+            drill_protocol_status_code,
+            "drill_protocol_status_code",
+            scan_non_str_leaves=True,
+            check_dicom_tags=True,
         )
+        if isinstance(drill_protocol_status_code, str):
+            drill_protocol_status_code = _coerce_pdf_text(
+                drill_protocol_status_code, path="drill_protocol_status_code"
+            )
     if gray_profile is not None:
         if isinstance(gray_profile, Mapping):
             _scan_phi_obj(gray_profile, "gray_profile", scan_non_str_leaves=True, check_dicom_tags=True)
@@ -1334,6 +1350,11 @@ def build_report_sections(
                 include_charts=include_charts,
             )
         except GuideError as exc:
+            if _phi_value_kind(str(exc), check_dicom_tags=True) is not None:
+                raise ReportPDFError(
+                    "Từ chối xuất báo cáo: bảng trình tự khoan không hợp lệ và thông báo lỗi chứa dữ liệu nghi là PHI "
+                    "(giá trị đã bị chặn)."
+                ) from None
             raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
     else:
         try:
@@ -1343,6 +1364,11 @@ def build_report_sections(
                 include_charts=include_charts,
             )
         except GuideError as exc:
+            if _phi_value_kind(str(exc), check_dicom_tags=True) is not None:
+                raise ReportPDFError(
+                    "Từ chối xuất báo cáo: hồ sơ báo cáo không nhất quán và thông báo lỗi chứa dữ liệu nghi là PHI "
+                    "(giá trị đã bị chặn)."
+                ) from None
             raise ReportPDFError(f"Hồ sơ báo cáo không nhất quán: {exc}") from exc
 
     sections: list[dict[str, Any]] = [
@@ -3665,6 +3691,11 @@ def generate_report_pdf_from_file(
     try:
         case_data = validate_case_file(case_json_path)
     except SchemaValidationError as exc:
+        if _phi_value_kind(str(exc), check_dicom_tags=True) is not None:
+            raise ReportPDFError(
+                "Từ chối xuất báo cáo: không đọc/xác thực được file case JSON và thông báo lỗi chứa dữ liệu nghi là PHI "
+                "(giá trị đã bị chặn)."
+            ) from None
         raise ReportPDFError(f"Không đọc/xác thực được file case JSON: {exc}") from exc
     resolved_kb = (
         knowledge_base_path

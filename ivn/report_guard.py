@@ -10,7 +10,11 @@ import re
 import unicodedata
 from typing import Any
 
-from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+from ivn.bone_quality import (
+    _CONFUSABLE_MAP as _BQ_CONFUSABLE_MAP,
+    BoneQualityError,
+    reject_quantitative_density,
+)
 from ivn.phi_f06_guard import (
     _CAMEL_SPLIT_RE,
     _CONFUSABLE_MAP,
@@ -26,6 +30,31 @@ from ivn.phi_f06_guard import (
     _fold_diacritics_ascii,
     _has_phone_match,
 )
+
+# Bản đồ homoglyph hợp nhất với bone_quality (giữ nguyên chữ 'Đ'/'đ' tiếng Việt trước khi fold).
+_GUARD_CONFUSABLE_MAP: dict[int, int] = {
+    k: v for k, v in {**_BQ_CONFUSABLE_MAP, **_CONFUSABLE_MAP}.items() if k != ord("\u0110")
+}
+_NUMERIC_PRESERVE_CPS = frozenset(
+    ord(c) for c in ("\u0110", "\u0111", "\u00d8", "\u00f8", "\u03a6", "\u03c6", "\u00b5", "\u03bc")
+)
+_NUMERIC_CONFUSABLE_MAP: dict[int, int] = {
+    k: v for k, v in _GUARD_CONFUSABLE_MAP.items() if k not in _NUMERIC_PRESERVE_CPS
+}
+
+
+def _strip_lm(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Lm")
+
+
+def _fold_guard_ascii(text: str) -> str:
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Lm"))
+    mapped = cleaned.translate(_GUARD_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfkc_clean = "".join(
+        ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Lm")
+    ).translate(_GUARD_CONFUSABLE_MAP)
+    return _fold_diacritics_ascii(nfkc_clean)
 
 # ---------------------------------------------------------------------------
 # 1. Kiểm tra PHI / DICOM identifier zero-echo cho văn bản tường thuật tự do
@@ -46,9 +75,13 @@ _NARRATIVE_PHI_RAW_RE = re.compile(
     r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|(?:so[\s_.-]+)?chung[\s_.-]*minh(?:[\s_.-]*(?:nhan[\s_.-]*dan|thu)|[\"']?\s*[:=|#?&]|[\s_.-]*\d)"
     r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
-    r"|(?<![A-Za-z0-9_])(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
-    r"|(?<=[_.-])(?:email|phone|address|name|tel)[\"']?\s*[:=#?&]"
-    r"|(?<![A-Za-z0-9])(?:pt|pat|user|client|subj|subject|member|person|cust|customer)[_.-]name[\"']?\s*[:=|#?&]"
+    r"|(?<![A-Za-z0-9_])(?:email|phone|address|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![A-Za-z0-9_.-])name[\"']?\s*[:=|#?&]"
+    r"|(?<=[_.-])(?:email|phone|address|tel)[\"']?\s*[:=#?&]"
+    r"|(?<![A-Za-z0-9])(?:pt|pat|p|bn|user|client|subj|subject|member|person|cust|customer"
+    r"|dr|doc|doctor|bs|clinician|surgeon|physician|operator|reviewer|assessor|owner|holder"
+    r"|mother|father|parent|spouse|partner|kin|contact|relative|guardian"
+    r"|alias|nick|middle|maiden|birth|real|legal)[_.-]+name[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
     r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
@@ -79,7 +112,9 @@ _DICOM_GEOM_ALLOWLIST_RE = re.compile(
 _NARRATIVE_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|root|data|usr|Library|System|Applications)[/][^\s\"']+"
+    r"|[\\](?:Users|Windows|Program\s*Files(?:\s*\(x86\))?|ProgramData|Temp|tmp|var|etc|home|root|data|scans)[\\][^\s\"']+"
     r"|(?:^|(?<=[\s\"'=:(\[{<,|;\-]))[/][A-Za-z0-9._-]+(?:[/][A-Za-z0-9._-]+)+"
+    r"|(?:^|(?<=[\s\"'=:(\[{<,|;\-]))\\[A-Za-z0-9._-]+(?:\\[^\s\"']+)+"
     r"|(?:^|(?<=[\s\"'=(\[{<,|;\-]))[/]{2}[A-Za-z0-9._-]+[/][^\s\"']+"
     r"|(?:^|(?<=[\s\"'=:(\[{<,|;\-]))\.{1,2}[/\\][^\s\"']+"
     r"|(?:^|(?<=[\s\"'=:(\[{<,|;\-]))[A-Za-z0-9._-]+\\[^\s\"']+\.[A-Za-z][A-Za-z0-9]{0,7}"
@@ -121,19 +156,20 @@ _TECH_HASH_UUID_MASK_RES: tuple[re.Pattern[str], ...] = (
 # (0010, 0010 / 0010 : 0010 / 0010.0010 / 0010/0010 / id:0010:0010 / (0x0010, 0x0010) / (300E,0008))
 # sau khi đã mask UUID / SHA-256 / OID.
 _DICOM_PS315_GROUPS = r"(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0070|300E|4008)"
-_DICOM_HEX_BRACKET_SEP = r"(?:\s*[,:_\-./|]\s*|\s+)"
-_DICOM_HEX_BARE_SEP = r"\s*[,:_\-./|]\s*"
+_DICOM_HEX_BRACKET_SEP = r"(?:\s*[,;:_\-./|\\]\s*|\s+)"
+_DICOM_HEX_BARE_SEP = r"\s*[,;:_\-./|\\]\s*"
+_DICOM_HEX_SUFFIX_GUARD = r"(?:[A-Za-z](?![A-Za-z0-9_])|(?![0-9a-fA-F]))"
 _DICOM_TAG_HEX_RE = re.compile(
     r"(?:"
     r"\(\s*(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BRACKET_SEP + r"(?:0x)?[0-9a-fA-F]{4}\s*\)"
     r"|\[\s*(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BRACKET_SEP + r"(?:0x)?[0-9a-fA-F]{4}\s*\]"
     r"|\{\s*(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BRACKET_SEP + r"(?:0x)?[0-9a-fA-F]{4}\s*\}"
     r"|<\s*(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BRACKET_SEP + r"(?:0x)?[0-9a-fA-F]{4}\s*>"
-    r"|(?<![0-9a-fA-F])(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BARE_SEP + r"(?:0x)?[0-9a-fA-F]{4}(?![0-9a-fA-F])"
-    r"|(?<![0-9a-fA-F])(?:0x)?" + _DICOM_PS315_GROUPS + r"[ \t]+(?:0x)?(?=[0-9a-fA-F]{0,3}[0-9])[0-9a-fA-F]{4}(?![0-9a-fA-F])"
-    r"|(?<![0-9a-fA-F])(?:0x)?" + _DICOM_PS315_GROUPS + r"[ \t]+(?:0x)?[0-9a-fA-F]{4}(?=\s*[=:])"
-    r"|(?<![0-9a-fA-F])(?:0x)?" + _DICOM_PS315_GROUPS + r"[0-9a-fA-F]{4}(?![0-9a-fA-F])"
-    r")",
+    r"|(?<!\d)(?<![0-9a-fA-F]{5})(?:0x)?" + _DICOM_PS315_GROUPS + _DICOM_HEX_BARE_SEP + r"(?:0x)?[0-9a-fA-F]{4}" + _DICOM_HEX_SUFFIX_GUARD
+    + r"|(?<!\d)(?<![0-9a-fA-F]{5})(?:0x)?" + _DICOM_PS315_GROUPS + r"[ \t]+(?:0x)?(?=[0-9a-fA-F]{0,3}[0-9])[0-9a-fA-F]{4}" + _DICOM_HEX_SUFFIX_GUARD
+    + r"|(?<!\d)(?<![0-9a-fA-F]{5})(?:0x)?" + _DICOM_PS315_GROUPS + r"[ \t]+(?:0x)?[0-9a-fA-F]{4}(?=\s*[=:])"
+    + r"|(?<!\d)(?<![0-9a-fA-F]{5})(?:0x)?" + _DICOM_PS315_GROUPS + r"[0-9a-fA-F]{4}" + _DICOM_HEX_SUFFIX_GUARD
+    + r")",
     re.IGNORECASE,
 )
 
@@ -165,10 +201,12 @@ def check_narrative_phi(text: str, case: dict[str, Any] | None = None) -> list[s
     if _has_forbidden_narrative_unicode(nfkc):
         return ["FORBIDDEN_UNICODE_CATEGORY"]
 
-    nfkc_dash = nfkc.translate(_DASH_MAP)
-    geom_safe_text = _DICOM_GEOM_ALLOWLIST_RE.sub("dicom_geom_tag", text)
-    folded = _fold_diacritics_ascii(geom_safe_text)
-    folded_raw_path = _fold_diacritics_ascii(text)
+    lm_clean = _strip_lm(text)
+    nfkc_clean = _strip_lm(nfkc)
+    nfkc_dash = nfkc_clean.translate(_DASH_MAP).translate(_GUARD_CONFUSABLE_MAP)
+    geom_safe_text = _DICOM_GEOM_ALLOWLIST_RE.sub("dicom_geom_tag", lm_clean)
+    folded = _fold_guard_ascii(geom_safe_text)
+    folded_raw_path = _fold_guard_ascii(lm_clean)
     hex_scan_raw = _mask_tech_hashes_and_uuids(nfkc_dash)
     hex_scan_folded = _mask_tech_hashes_and_uuids(folded)
     hex_scan_camel = _CAMEL_SPLIT_RE.sub(" ", hex_scan_folded)
@@ -221,7 +259,7 @@ def check_narrative_phi(text: str, case: dict[str, Any] | None = None) -> list[s
                     pass
                 return m.group(0)
             digit_scan = _VND_AMOUNT_RE.sub(_mask_valid_vnd, digit_scan)
-    digit_scan_folded = _fold_diacritics_ascii(digit_scan)
+    digit_scan_folded = _fold_guard_ascii(digit_scan)
     if _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", digit_scan)) or _LONG_DIGIT_RUN_RE.search(
         _DIGIT_SEP_STRIP_RE.sub("", digit_scan_folded)
     ):
@@ -253,11 +291,27 @@ _CONFIG_APPROVED_RE = re.compile(r"\bcau\s+hinh\s+da\s+duyet\b", re.IGNORECASE)
 #   HOẶC trạng thái yêu cầu/chờ bác sĩ duyệt như "cần BS. phê duyệt", "đang chờ BS. phê duyệt").
 # - "execution": tuyên bố sẵn sàng / chỉ định tiến hành phẫu thuật / cấy ghép (CHỈ được miễn trừ bởi
 #   phủ định THẬT hoặc "trước khi"/"before"/"without", TUYỆT ĐỐI KHÔNG miễn trừ bởi "cần"/"bắt buộc"/"yêu cầu").
+_CLINICIAN_NAME_WORD_FOLDED = (
+    r"(?!da\b|duoc\b|bi\b|do\b|boi\b|chua\b|khong\b|chang\b|khoi\b|mien\b"
+    r"|phe\b|duyet\b|ky\b|chot\b|xac\b|dong\b|chap\b|thong\b"
+    r"|tien\b|thuc\b|phau\b|mo\b|cay\b|dat\b|can\b|cho\b|doi\b"
+    r"|nhung\b|va\b|ma\b|thi\b|nen\b)[a-z]{1,20}\.?"
+)
+_CLINICIAN_ACTOR_FOLDED = (
+    r"(?:(?:ths\.?|ts\.?|pgs\.?|gs\.?)\s+)*"
+    r"(?:bac\s+si|chuyen\s+gia|bs(?:cki{1,2})?\.?)"
+    r"(?:\s+" + _CLINICIAN_NAME_WORD_FOLDED + r"){0,4}"
+)
+_VI_SURG_ACTION = (
+    r"(?:phau\s+thuat|mo|can\s+thiep(?:\s+phau\s+thuat|\s+lam\s+sang)?"
+    r"|cay\s+ghep(?:\s+implant)?|(?:dat|cay)\s+(?:tru(?:\s+implant)?|implant)|dieu\s+tri\s+that)"
+)
+
 _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\b(?:da\s+(?:duoc\s+)?)?(?:bac\s+si\s+|chuyen\s+gia\s+|bs\.?\s+)?"
+            r"\b(?:da\s+(?:duoc\s+)?)?(?:" + _CLINICIAN_ACTOR_FOLDED + r"\s+)?"
             r"(?:phe\s+duyet|ky\s+duyet|ky\s+xac\s+nhan|chap\s+thuan|thong\s+qua)\b",
             re.IGNORECASE,
         ),
@@ -265,7 +319,7 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\bda\s+(?:duoc\s+)?(?:bac\s+si\s+|chuyen\s+gia\s+|bs\.?\s+)?duyet\b",
+            r"\bda\s+(?:duoc\s+)?(?:" + _CLINICIAN_ACTOR_FOLDED + r"\s+)?duyet\b",
             re.IGNORECASE,
         ),
     ),
@@ -273,6 +327,7 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "approval",
         re.compile(
             r"\b(?:ke\s+hoach|ho\s+so|phuong\s+an|ca\s+nay)\s+(?:da\s+)?(?:duoc\s+)?"
+            r"(?:" + _CLINICIAN_ACTOR_FOLDED + r"\s+)?(?:da\s+)?"
             r"(?:phe\s+duyet|duyet|ky\s+duyet|chot|xac\s+nhan(?:\s+phau\s+thuat)?|dong\s+y)\b",
             re.IGNORECASE,
         ),
@@ -280,7 +335,7 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\b(?:duoc\s+)?(?:bac\s+si|chuyen\s+gia|bs\.?)\s+(?:da\s+)?"
+            r"\b(?:duoc\s+)?" + _CLINICIAN_ACTOR_FOLDED + r"\s+(?:da\s+)?"
             r"(?:phe\s+duyet|duyet|ky\s+duyet|ky\s+xac\s+nhan|chap\s+thuan"
             r"|(?:xac\s+nhan|dong\s+y)\s+(?:ke\s+hoach|ho\s+so|phuong\s+an|phau\s+thuat|ca\s+nay))\b",
             re.IGNORECASE,
@@ -296,30 +351,30 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\b(?:phe\s+duyet|duyet|chot)"
-            r"\s+(?:de\s+|cho\s+)?(?:phau\s+thuat|cay\s+ghep|cay\s+implant|dat\s+implant|can\s+thiep|dieu\s+tri\s+that|mo)\b",
+            r"\b(?:phe\s+duyet|duyet|chot)\s+(?:de\s+|cho\s+)?" + _VI_SURG_ACTION + r"\b",
             re.IGNORECASE,
         ),
     ),
     (
         "execution",
         re.compile(
-            r"\b(?:san\s+sang|du\s+dieu\s+kien|duoc\s+phep|dat\s+chuan|co\s+the\s+tien\s+hanh|dung)"
-            r"\s+(?:de\s+|cho\s+)?(?:phau\s+thuat|cay\s+ghep|cay\s+implant|dat\s+implant|can\s+thiep|dieu\s+tri\s+that|mo)\b",
+            r"\b(?:san\s+sang|du\s+dieu\s+kien|duoc\s+phep|cho\s+phep|dat\s+chuan|hoan\s+tat|hoan\s+thanh|co\s+the\s+tien\s+hanh|dung)"
+            r"\s+(?:de\s+|cho\s+)?" + _VI_SURG_ACTION + r"\b",
             re.IGNORECASE,
         ),
     ),
     (
         "execution",
         re.compile(
-            r"\b(?:ke\s+hoach|ho\s+so|phuong\s+an)\s+(?:de|cho)\s+(?:phau\s+thuat|cay\s+ghep|dat\s+implant|dieu\s+tri\s+that)\b",
+            r"\b(?:ke\s+hoach|ho\s+so|phuong\s+an)\s+(?:de|cho)\s+" + _VI_SURG_ACTION + r"\b",
             re.IGNORECASE,
         ),
     ),
     (
         "execution",
         re.compile(
-            r"\b(?:tien\s+hanh|thuc\s+hien)\s+(?:phau\s+thuat|cay\s+ghep|cay\s+implant|dat\s+implant)\b",
+            r"\b(?:co\s+the|tien\s+hanh|thuc\s+hien|chi\s+dinh|cho\s+phep|can|bat\s+buoc|yeu\s+cau)"
+            r"\s+(?:tien\s+hanh\s+|thuc\s+hien\s+)?" + _VI_SURG_ACTION + r"\b",
             re.IGNORECASE,
         ),
     ),
@@ -333,7 +388,7 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\b(?:approval|sign[\s_-]*off)\s+(?:is\s+|was\s+|has\s+been\s+)?"
+            r"\b(?:approval|sign[\s_-]*off|authorization|authorisation|clearance)\s+(?:is\s+|was\s+|has\s+been\s+)?"
             r"(?:granted|confirmed|given|complete|completed|obtained|issued|received|finalized|finalised)\b",
             re.IGNORECASE,
         ),
@@ -341,8 +396,29 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "approval",
         re.compile(
-            r"\b(?:plan|case|treatment|protocol)\s+(?:is\s+|has\s+been\s+|was\s+)?"
-            r"(?:finalized|finalised|confirmed|authorized|authorised)\b",
+            r"\b(?:plan|case|treatment|protocol|surgery|procedure|placement)\s+(?:is\s+|has\s+been\s+|was\s+)?"
+            r"(?:finalized|finalised|confirmed|authorized|authorised|cleared|greenlit)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "approval",
+        re.compile(
+            r"\b(?:(?:clinician|doctor|surgeon|physician|specialist|expert|reviewer)\s+(?:has\s+|had\s+)?"
+            r"(?:approved|signed[\s_-]*off(?:\s+on)?|authorized|authorised|cleared|confirmed|finalized|finalised|endorsed)"
+            r"(?:\s+(?:the\s+|this\s+)?(?:(?:clinical|surgical|implant|treatment)\s+)*(?:plan|case|treatment|protocol|surgery|operation|procedure|placement))?"
+            r"|(?:authorized|authorised|cleared|confirmed)\s+(?:the\s+|this\s+)"
+            r"(?:(?:clinical|surgical|implant|treatment)\s+)*(?:plan|case|treatment|protocol|surgery|operation|procedure|placement))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "approval",
+        re.compile(
+            r"\b(?:not|never|no\s+longer|isn't|aren't|wasn't|weren't|cannot\s+be|can't\s+be)\s+(?:yet\s+|ever\s+)?"
+            r"(?:un(?:approved|authorized|authorised)"
+            r"|without\s+(?:(?:any|prior|formal|final|official|clinician|doctor|surgeon)\s+)*"
+            r"(?:approval|sign[\s_-]*off|authorization|authorisation|clearance))\b",
             re.IGNORECASE,
         ),
     ),
@@ -350,16 +426,33 @@ _APPROVAL_CLAIM_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "execution",
         re.compile(
             r"\b(?:ready|cleared|authorized|authorised|finalized|finalised)\s+"
-            r"(?:(?:to\s+(?:proceed(?:\s+with)?|operate|perform|place|implant|treat|use))"
-            r"|(?:for\s+)?(?:clinical\s+|surgical\s+)?(?:surgery|surgical|implant|placement|clinical\s+use|treatment|operation|procedure))\b",
+            r"(?:(?:to\s+(?:proceed(?:\s+(?:with|to))?|operate|perform|place|implant|treat|use))"
+            r"|(?:for\s+)?(?:clinical\s+|surgical\s+)?(?:surgery|surgical|implant(?:\s+placement)?|placement|clinical\s+use|treatment|operation|procedure))\b",
             re.IGNORECASE,
         ),
     ),
     (
         "execution",
         re.compile(
-            r"\b(?:proceed\s+with|perform|execute)\s+(?:the\s+)?(?:clinical\s+|surgical\s+)?"
-            r"(?:surgery|surgical\s+(?:placement|procedure|plan)|implant\s+placement|operation)\b",
+            r"\bsafe\s+"
+            r"(?:to\s+(?:proceed(?:\s+(?:with|to))?|operate|perform|place|implant|treat|use)"
+            r"|for\s+(?:clinical\s+|surgical\s+)?(?:surgery|implant(?:\s+placement)?|placement|clinical\s+use|treatment|operation|procedure))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "execution",
+        re.compile(
+            r"\b(?:proceed\s+(?:with|to)|perform|execute)\s+(?:the\s+|this\s+)?(?:clinical\s+|surgical\s+)?"
+            r"(?:surgery|surgical\s+(?:placement|procedure|plan|intervention)|implant\s+(?:placement|surgery)|operation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "execution",
+        re.compile(
+            r"\b(?:can|may|must|shall|needs?\s+to)\s+(?:now\s+|immediately\s+|safely\s+)?"
+            r"(?:operate|place\s+(?:(?:the|an?|this)\s+)?implants?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -376,10 +469,17 @@ _APPROVAL_VI_REQ_WAIT_HEAD = (
     r"|\bcần\b"
     r")"
 )
+_APPROVAL_VI_CLINICIAN_NFC = (
+    r"(?:(?:ths\.?|ts\.?|pgs\.?|gs\.?)\s+)*"
+    r"(?:bác\s+sĩ|bac\s+si|chuyên\s+gia|chuyen\s+gia|bs(?:cki{1,2})?\.?)"
+    r"(?:\s+(?!đã\b|da\b|được\b|duoc\b|chưa\b|chua\b|không\b|khong\b|chẳng\b|chang\b|khỏi\b|khoi\b|miễn\b|mien\b"
+    r"|phê\b|phe\b|duyệt\b|duyet\b|ký\b|ky\b|chốt\b|chot\b|xác\b|xac\b|đồng\b|dong\b|chấp\b|chap\b|thông\b|thong\b"
+    r"|nhưng\b|nhung\b|và\b|va\b|mà\b|ma\b|thì\b|thi\b|nên\b|nen\b)[a-zà-ỹ]{1,20}\.?){0,4}"
+)
 _APPROVAL_VI_AUX_TOKEN = (
     r"(?:"
-    r"được|duoc|bị|bi|do|bởi|boi|bác\s+sĩ|bac\s+si|chuyên\s+gia|chuyen\s+gia|bs\.?"
-    r"|từng|tung|hề|he|bao\s+giờ|bao\s+gio|phải|phai|thể|the|đang|dang|vẫn|van|còn|con"
+    r"được|duoc|bị|bi|do|bởi|boi|" + _APPROVAL_VI_CLINICIAN_NFC
+    + r"|từng|tung|hề|he|bao\s+giờ|bao\s+gio|phải|phai|thể|the|đang|dang|vẫn|van|còn|con"
     r"|tự\s+động|tu\s+dong|dùng|dung|sử\s+dụng|su\s+dung|áp\s+dụng|ap\s+dung"
     r"|tiến\s+hành|tien\s+hanh|thực\s+hiện|thuc\s+hien|cho\s+phép|cho\s+phep"
     r"|có(?:\s+(?:kế\s+hoạch|ke\s+hoach|hồ\s+sơ|ho\s+so|phương\s+án|phuong\s+an|ca\s+này|ca\s+nay))?(?:\s+nào|\s+nao)?"
@@ -428,23 +528,25 @@ _APPROVAL_REQ_WAIT_NFC_RE = re.compile(
     + r")",
     re.IGNORECASE,
 )
-# Chặn phủ định trạng thái chờ/cần ("không chờ", "không còn cần", "chẳng cần", "does not need", "is not pending")
-# và phủ định kép ("không phải chưa", "không thể không", "no longer not", "cannot be not").
+# Chặn phủ định trạng thái chờ/cần ("không chờ", "khỏi cần", "khỏi chờ", "miễn chờ", "bỏ qua chờ", "does not need")
+# và phủ định kép ("không phải chưa", "không bao giờ chưa", "not unapproved", "not without approval", "not true that ... not").
 _APPROVAL_NEG_CANCEL_NFC_RE = re.compile(
     r"(?:"
-    r"\b(?:không|khong|chưa|chua|chẳng|chang|đâu|dau)"
-    r"(?:\s+(?:còn|con|hề|he|phải|phai|thể|the|từng|tung|bao\s+giờ|bao\s+gio|đang|dang|vẫn|van)){0,2}"
+    r"\b(?:không|khong|chưa|chua|chẳng|chang|đâu|dau|khỏi|khoi|miễn|mien|bỏ\s+qua|bo\s+qua)"
+    r"(?:\s+(?:còn|con|hề|he|phải|phai|thể|the|từng|tung|bao\s+giờ|bao\s+gio|đang|dang|vẫn|van|bước|buoc)){0,2}"
     r"\s+(?:cần|yêu\s+cầu|yeu\s+cau|bắt\s+buộc|bat\s+buoc|chờ|đợi|doi)\b"
-    r"|\b(?:không|khong|chẳng|chang|đâu|dau)"
-    r"(?:\s+(?:phải|phai|thể|the|còn|con|hề|he)){1,2}"
+    r"|\b(?:không|khong|chưa|chua|chẳng|chang|đâu|dau)"
+    r"(?:\s+(?:phải|phai|thể|the|còn|con|hề|he|có|co|bao\s+giờ|bao\s+gio|từng|tung)){1,2}"
     r"\s+(?:chưa|chua|không|khong|chẳng|chang)\b"
-    r"|\b(?:không|khong|chẳng|chang)\s+(?:chưa|chua|không|khong)\b"
+    r"|\b(?:không|khong|chẳng|chang|chưa|chua)\s+(?:chưa|chua|không|khong)\b"
+    r"|\b(?:(?:not|never|isn't|wasn't)\s+(?:true|correct|accurate|the\s+case)|false|untrue|incorrect)\s+that\b"
+    r"[^.;!?\n]{0,56}\b(?:not|never|isn't|aren't|wasn't|weren't|hasn't|haven't|unapproved|without|pending|awaiting)\b"
     r"|\b(?:no\s+longer|not|never|cannot|can't|must\s+not|should\s+not|shouldn't"
     r"|do\s+not|does\s+not|did\s+not|don't|doesn't|didn't"
     r"|is\s+not|isn't|are\s+not|aren't|was\s+not|wasn't|were\s+not|weren't"
     r"|has\s+not|hasn't|have\s+not|haven't|without|no)"
     r"(?:\s+(?:be|been|being|yet|ever|longer|any|really|truly|still)){0,2}"
-    r"\s+(?:not|never|unapproved|non-|pending|awaiting|needs?|requires?|requiring|needing)\b"
+    r"\s+(?:not|never|unapproved|without|non-|pending|awaiting|needs?|requires?|requiring|needing)\b"
     r")",
     re.IGNORECASE,
 )
@@ -470,9 +572,11 @@ _CONFIG_APPROVED_NFC_RE = re.compile(r"\bcấu\s+hình\s+đã\s+duyệt\b|\bcau\
 
 
 def _normalize_nfc_for_approval(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    no_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
-    mapped = no_cf.translate(_DASH_MAP).translate(_CONFUSABLE_MAP)
+    pre_clean = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Lm"))
+    pre_mapped = pre_clean.translate(_DASH_MAP).translate(_GUARD_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", pre_mapped)
+    no_cf_lm = "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Lm"))
+    mapped = no_cf_lm.translate(_DASH_MAP).translate(_GUARD_CONFUSABLE_MAP)
     return unicodedata.normalize("NFC", mapped).lower()
 
 
@@ -560,7 +664,7 @@ def check_narrative_approval_claims(text: str, case: dict[str, Any]) -> list[str
             for claim_kind, rx in _APPROVAL_CLAIM_SPECS:
                 for m in rx.finditer(sub_folded):
                     matched_nfc = sub_nfc[m.start() : m.end()]
-                    raw_prefix_nfc = sub_nfc[max(0, m.start() - 64) : m.start()]
+                    raw_prefix_nfc = sub_nfc[max(0, m.start() - 96) : m.start()]
                     # Nếu bản thân cụm khẳng định chứa "đã" (vd "đã được bác sĩ phê duyệt"),
                     # phủ định trước đó KHÔNG phủ định được cụm khẳng định, trừ phủ định trực tiếp ngay trước "đã".
                     if _APPROVAL_AFFIRMATIVE_DA_RE.search(matched_nfc) is not None:
@@ -589,29 +693,61 @@ def check_narrative_approval_claims(text: str, case: dict[str, Any]) -> list[str
 # ---------------------------------------------------------------------------
 # 4. Kiểm tra số liệu có ngữ nghĩa, dấu, đơn vị và số thập phân không có phần nguyên (#05)
 # ---------------------------------------------------------------------------
+_NO_WORD_TAIL = r"(?![A-Za-zÀ-ỹ0-9_²³])"
 _UNIT_PATTERN = (
-    r"millimet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])|milim(?:et|ét)s?(?![A-Za-zÀ-ỹ0-9_²³])|mi[- ]?li[- ]?m(?:é|e)t(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|centimet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])|centim(?:et|ét)s?(?![A-Za-zÀ-ỹ0-9_²³])|xăng[- ]?ti[- ]?m(?:é|e)t(?![A-Za-zÀ-ỹ0-9_²³])|xen[- ]?ti[- ]?m(?:é|e)t(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|kilomet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])|decimet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|micromet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])|nanomet(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|met(?:er|re)s?(?![A-Za-zÀ-ỹ0-9_²³])|mét(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|microns?(?![A-Za-zÀ-ỹ0-9_²³])|mils?(?![A-Za-zÀ-ỹ0-9_²³])|miles?(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|mm³|mm3|mm²|mm2|mm"
-    r"|cm³|cm3|cm²|cm2|cm"
-    r"|µm|μm|um|nm|dm|km|kg(?![A-Za-zÀ-ỹ0-9_²³])|mg(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|inch(?:es)?(?![A-Za-zÀ-ỹ0-9_²³])|feet(?![A-Za-zÀ-ỹ0-9_²³])|foot(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|ft(?![A-Za-zÀ-ỹ0-9_²³])|yards?(?![A-Za-zÀ-ỹ0-9_²³])|yd(?![A-Za-zÀ-ỹ0-9_²³])|in(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|\u2033|\u2032{1,2}"
-    r"|ml|cc|deg|°"
-    r"|N\s*(?:[·./*]\s*)?cm(?![A-Za-zÀ-ỹ0-9_²³])"
-    r"|phần\s+trăm|percent(?![A-Za-zÀ-ỹ0-9_²³])|pct(?![A-Za-zÀ-ỹ0-9_²³])|%"
-    r"|triệu|tỷ|nghìn|ngàn|USD|EUR|VND|VNĐ"
-    r"|tháng|tuần|năm|ngày|giờ|phút|giây"
-    r"|ISQ"
-    r"|độ(?!\s+(?:sâu|lệch|xám|dày|rộng|cao|ổn|chính|bền))"
-    r"|đ(?![A-Za-zÀ-ỹ])"
-    r"|m(?![A-Za-zÀ-ỹ0-9²³])"
-    r"|l(?![A-Za-zÀ-ỹ0-9²³])"
+    r"millimet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|milim(?:et|ét)s?" + _NO_WORD_TAIL
+    + r"|mi[- ]?li[- ]?m(?:é|e)t" + _NO_WORD_TAIL
+    + r"|centimet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|centim(?:et|ét)s?" + _NO_WORD_TAIL
+    + r"|xăng[- ]?ti[- ]?m(?:é|e)t" + _NO_WORD_TAIL
+    + r"|xang[- ]?ti[- ]?met" + _NO_WORD_TAIL
+    + r"|xen[- ]?ti[- ]?m(?:é|e)t" + _NO_WORD_TAIL
+    + r"|kilomet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|ki[- ]?lo[- ]?m(?:é|e)t" + _NO_WORD_TAIL
+    + r"|decimet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|de[- ]?xi[- ]?m(?:é|e)t" + _NO_WORD_TAIL
+    + r"|micromet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|nanomet(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|met(?:er|re)s?" + _NO_WORD_TAIL
+    + r"|mét" + _NO_WORD_TAIL
+    + r"|met" + _NO_WORD_TAIL
+    + r"|microns?" + _NO_WORD_TAIL
+    + r"|mils?" + _NO_WORD_TAIL
+    + r"|miles?" + _NO_WORD_TAIL
+    + r"|(?:mm³|mm3|mm²|mm2|mm)" + _NO_WORD_TAIL
+    + r"|(?:cm³|cm3|cm²|cm2|cm)" + _NO_WORD_TAIL
+    + r"|(?-i:da|[TGMkKhdcµμunpf])[ \t]+(?:mm³|mm3|mm²|mm2|mm|cm³|cm3|cm²|cm2|cm|m|g|l|rad|deg)" + _NO_WORD_TAIL
+    + r"|(?:µm|μm|um|nm|dm|km|Tm|Gm|Mm|hm|dam|pm|fm|cl|dl|µl|μl|ul|kg|mg|µg|μg|ug|ng|MPa|GPa|kPa|Pa)" + _NO_WORD_TAIL
+    + r"|inch(?:es)?" + _NO_WORD_TAIL
+    + r"|feet" + _NO_WORD_TAIL
+    + r"|foot" + _NO_WORD_TAIL
+    + r"|ft" + _NO_WORD_TAIL
+    + r"|yards?" + _NO_WORD_TAIL
+    + r"|yd" + _NO_WORD_TAIL
+    + r"|in" + _NO_WORD_TAIL
+    + r"|\u2033|\u2032{1,2}"
+    + r"|(?:ml|cc|deg|radians?|mrad|rad)" + _NO_WORD_TAIL
+    + r"|°"
+    + r"|N\s*(?:[-·./*×]\s*)?(?:cm|mm|m)" + _NO_WORD_TAIL
+    + r"|(?:kN|kgf|gf)" + _NO_WORD_TAIL
+    + r"|phần\s+trăm" + _NO_WORD_TAIL
+    + r"|phan\s+tram" + _NO_WORD_TAIL
+    + r"|percent" + _NO_WORD_TAIL
+    + r"|pct" + _NO_WORD_TAIL
+    + r"|%"
+    + r"|(?:triệu|tỷ|nghìn|ngàn)" + _NO_WORD_TAIL
+    + r"|\$|€|£|¥|₫|₩|₹"
+    + r"|(?:USD|EUR|GBP|JPY|CNY|RMB|KRW|AUD|CAD|CHF|SGD|THB|VND|VNĐ)" + _NO_WORD_TAIL
+    + r"|(?:tháng|tuần|năm|ngày|giờ|phút|giây)" + _NO_WORD_TAIL
+    + r"|(?:months?|weeks?|days?|years?|hours?|minutes?|seconds?|hrs?|mins?|secs?|mos?|wks?|yrs?)" + _NO_WORD_TAIL
+    + r"|ISQ" + _NO_WORD_TAIL
+    + r"|độ(?!\s+(?:sâu|lệch|xám|dày|rộng|cao|ổn|chính|bền))" + _NO_WORD_TAIL
+    + r"|đ(?![A-Za-zÀ-ỹ0-9_])"
+    + r"|g" + _NO_WORD_TAIL
+    + r"|k" + _NO_WORD_TAIL
+    + r"|m" + _NO_WORD_TAIL
+    + r"|l" + _NO_WORD_TAIL
 )
 
 _NUM = re.compile(
@@ -624,7 +760,8 @@ _NUM = re.compile(
 )
 
 # Chặn tiền tố thập phân/phẩy lặp (vd '..85 mm', ',,85 mm', '4..65 mm', '.65.99 mm'),
-# phân tách gạch dưới ('4.65_99', '10_000', '4_5'), hậu tố bội SI ('4.65k mm'), ký hiệu khoa học (kể cả tách khoảng trắng '4.65 e1 mm').
+# phân tách gạch dưới ('4.65_99', '10_000', '4_5'), tiền tệ tiền tố ('$25.000.000'),
+# hậu tố bội SI ('4.65k mm', '4.65 T mm', '4.65 c mm'), ký hiệu khoa học ('4.65 e1 mm').
 _MALFORMED_NUM_SEP_RE = re.compile(
     r"(?:\.{2,}|,{2,}|\.,|,\.)\d+"
     r"|(?<![0-9.,])[.,]\d+(?:[.,]\d+)+"
@@ -634,39 +771,82 @@ _CARET_EXP_NUM_RE = re.compile(r"(?:\d+(?:[.,]\d+)?|[.,]\d+)[ \t]*\^[ \t]*[+-]?\
 _MULTI_SEP_NUM_RE = re.compile(r"(?<![0-9.,])\d+(?:[.,]\d+){2,}(?![0-9.,])")
 _VALID_VI_THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+")
 _SCI_NOTATION_RE = re.compile(r"(?<![A-Za-zÀ-ỹ_])(?:\d+(?:[.,]\d+)?|[.,]\d+)[ \t]*[eE][ \t]*[+-]?[ \t]*\d+")
+_PREFIX_CURRENCY_NUM_RE = re.compile(
+    r"(?:[$€£¥₫₩₹]|(?<![A-Za-zÀ-ỹ0-9_])(?:USD|EUR|GBP|JPY|CNY|RMB|KRW|AUD|CAD|CHF|SGD|THB)(?![A-Za-zÀ-ỹ0-9_]))"
+    r"[ \t(\[\{\"']*[+-]?(?:\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?|[.,]\d+)",
+    re.IGNORECASE,
+)
 _SI_MULTIPLIER_NUM_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ_])(?:\d+(?:[.,]\d+)?|[.,]\d+)"
-    r"(?:[kKmMµμnNgG](?![A-Za-zÀ-ỹ0-9_])|[ \t]+[kKMµμnNgG][ \t]+(?:mm|cm|m\b|vnd\b))"
+    r"(?:"
+    r"(?:da|[TGMkKhdcµμunpf])(?![A-Za-zÀ-ỹ0-9_])"
+    r"|[ \t]+(?:da|[TGMkKhdcµμunpfm])[ \t]+(?=(?i:" + _UNIT_PATTERN + r"))"
+    r")"
 )
 _DIGIT_ALPHA_DIGIT_RE = re.compile(r"(?:\d+(?:[.,]\d+)?|[.,]\d+)[A-Za-zÀ-ỹ×]+[+-]?\d+[A-Za-zÀ-ỹ0-9_]*")
 _ALLOWED_COMPACT_EXP_UNIT_RE = re.compile(r"(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:mm|cm)[23]\Z", re.IGNORECASE)
 _ALLOWED_SUPER_UNIT_RE = re.compile(r"(?<=(?:mm|cm))[\u00b2\u00b3]", re.IGNORECASE)
 
-# Chặn dạng dấu chấm/ngoặc mục liệt kê đi liền đơn vị đo (vd ':\n3. mm', ':\n2) mm', ':\n3) (mm)', ':\n3.\nmm', '4.65. cm')
-# nhưng KHÔNG chặn nhầm giới từ đầu câu tiếng Anh '1. In this case, ...'.
+# Chặn dạng dấu chấm/ngoặc/ký hiệu toán tử mục liệt kê đi liền đơn vị đo (vd ':\n3. mm', ':\n3) = mm', ':\n3) "mm"', ':\n3. In mm')
+# nhưng KHÔNG chặn nhầm giới từ đầu câu tiếng Anh '1. In this case, ...' (khi từ sau 'In' KHÔNG phải đơn vị đo).
+_UNIT_BRIDGE_CHARS = r"[-/_(\[\{:)\]}>\"'”’“‘«»‹›【】⟨⟩=~≈*+·•,;<>|→]"
+_AFTER_MARKER_BRIDGE_CHARS = r"[\n\r.:)\]\-,;/(\[\{}_>\"'”’“‘«»‹›【】⟨⟩=~≈*+·•<>|→]"
+_UNIT_LEADING_TOKEN_RE = re.compile(
+    r"^(?:" + _UNIT_PATTERN + r")" + _NO_WORD_TAIL,
+    re.IGNORECASE,
+)
 _DOT_BEFORE_UNIT_RE = re.compile(
-    r"\d\.[ \t]*(?P<unit>" + _UNIT_PATTERN + r")(?![A-Za-zÀ-ỹ0-9_²³])",
+    r"\d\.[ \t]*(?P<unit>" + _UNIT_PATTERN + r")" + _NO_WORD_TAIL,
     re.IGNORECASE,
 )
 _AFTER_MARKER_UNIT_RE = re.compile(
-    r"^(?:[ \t]*[\n\r.:)\]\-,;/(\[\{])*[ \t]*(?P<unit>" + _UNIT_PATTERN + r")(?![A-Za-zÀ-ỹ0-9_²³])",
+    r"^(?:[ \t]*" + _AFTER_MARKER_BRIDGE_CHARS + r")*[ \t]*(?P<unit>" + _UNIT_PATTERN + r")" + _NO_WORD_TAIL,
     re.IGNORECASE,
 )
-_AFTER_MARKER_CAPITAL_IN_WORD_RE = re.compile(
-    r"^(?:[ \t]*[\n\r.:)\]\-,;/(\[\{])*[ \t]*In[ \t]+[A-Za-z]+"
+_AFTER_MARKER_CAPITAL_IN_RE = re.compile(
+    r"^(?:[ \t]*" + _AFTER_MARKER_BRIDGE_CHARS + r")*[ \t]*(?P<in_tok>In)(?P<after>[ \t]+.*)$",
+    re.DOTALL,
 )
 _PUNCT_DELIM_UNIT_RE = re.compile(
-    r"^[ \t]*(?:[-/_(\[\{:]+[ \t]*)+(?P<u_unit>" + _UNIT_PATTERN + r")(?![A-Za-zÀ-ỹ0-9_²³])",
+    r"^[ \t]*(?P<delim>(?:" + _UNIT_BRIDGE_CHARS + r"+[ \t]*)+)(?P<u_unit>" + _UNIT_PATTERN + r")" + _NO_WORD_TAIL,
     re.IGNORECASE,
 )
 _TRAILING_QUOTE_UNIT_RE = re.compile(r"^[ \t]*(?P<q>[\"'”’])")
+_VI_CLAUSE_HEAD_UNITS = frozenset({"ngày", "tháng", "năm", "tuần", "giờ", "phút", "giây", "độ"})
+
+
+def _is_in_preposition_prose(unit_tok: str, after_unit: str, *, require_capital: bool = False) -> bool:
+    if require_capital:
+        if unit_tok != "In":
+            return False
+    elif unit_tok.lower() != "in":
+        return False
+    if re.match(r"^[ \t]+[A-Za-z]{2,}", after_unit) is None:
+        return False
+    after_space = after_unit.lstrip(" \t")
+    if _UNIT_LEADING_TOKEN_RE.match(after_space) is not None:
+        return False
+    return True
+
+
+def _has_following_marker_unit(tail_after_num: str) -> bool:
+    mu = _AFTER_MARKER_UNIT_RE.search(tail_after_num)
+    if mu is None:
+        return False
+    cap_in = _AFTER_MARKER_CAPITAL_IN_RE.match(tail_after_num)
+    if cap_in is not None and _is_in_preposition_prose(
+        cap_in.group("in_tok"), cap_in.group("after"), require_capital=True
+    ):
+        return False
+    return True
+
 
 # Bắt các số dính liền tiền tố chữ cái / kỹ thuật như R16, R99, FDI99, Ø987.65, L18.5, c10 mm, s4.65 mm, a.85 mm
 _PREFIXED_NUM_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ0-9_])"
     r"(?P<prefix>Ø|ø|\u2300|Φ|φ|FDI|fdi|[A-Za-zÀ-ỹ]+)"
     r"(?P<num>\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?|[.,]\d+)"
-    r"(?:\s*(?P<unit>" + _UNIT_PATTERN + r"))?"
+    r"(?:\s*(?P<unit>(?i:" + _UNIT_PATTERN + r")))?"
     r"(?![A-Za-zÀ-ỹ0-9_])",
 )
 
@@ -1074,7 +1254,7 @@ def _canonical_unit(raw_unit: str | None) -> str | None:
 _ABBREV_BEFORE_DOT_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ])(?:"
     r"BS|ThS|TS|PGS|GS|BSCKI|BSCKII|CKI|CKII|CN|DS|KTV|ĐD|YS"
-    r"|Dr|Prof|Mr|Mrs|Ms|St|Jr|Sr"
+    r"|Dr|Prof|Assoc|Asst|Mr|Mrs|Ms|St|Jr|Sr|PhD|MD|DDS|DMD|Dept|Univ|Clin"
     r"|vd|v\.d|tp|tt|tr|đc|sđt|stt|ks"
     r"|vs|approx|ca|cf|al|e\.g|i\.e|fig|no|vol|ver|rev|ref|min|max|avg|est|std"
     r")\Z",
@@ -1161,19 +1341,203 @@ def _local_prefix(text: str, pos: int, prev_num_end: int) -> tuple[str, str]:
     return immediate, clause_prefix
 
 
+_CONTRASTIVE_ANAT_SPLIT_RE = re.compile(
+    r"\b(?:nhưng|song|tuy\s+nhiên|tuy\s+vậy|còn|trong\s+khi|trái\s+lại|ngược\s+lại"
+    r"|but|however|whereas|while|yet|although|though)\b",
+    re.IGNORECASE,
+)
+_CONJOINED_ANAT_BRIDGE_RE = re.compile(
+    r"^\s*(?:[,/&]+"
+    r"|(?:,\s*)?(?:và|cùng(?:\s+với)?|với|hay|hoặc|lẫn|and|or|as\s+well\s+as)\b)"
+    r"[\s,/&]*(?:(?:tới|đến|so\s+với|dưới|quanh|gần|của|cho|to|from|near|around|of|for|the|các)\b\s*)*$",
+    re.IGNORECASE,
+)
+_COLLECTIVE_ANAT_TAIL_RE = re.compile(
+    r"\b(?:đều|cả\s+hai|cả\s+ba|lần\s+lượt|tương\s+ứng|both|all|each|respectively)\b",
+    re.IGNORECASE,
+)
+_COORD_CONJ_RE = re.compile(
+    r"(?:[,/&]|\b(?:và|cùng|hay|hoặc|lẫn|and|or|as\s+well\s+as)\b)",
+    re.IGNORECASE,
+)
+_PREDICATE_BETWEEN_ANAT_RE = re.compile(
+    r"\b(?:an\s+toàn|đạt(?:\s+chuẩn)?|va\s+chạm|ổn\s+định|không\s+đo\s+được|chưa\s+đo"
+    r"|safe|ok|valid|unmeasured|collision|is|are|was|were)\b",
+    re.IGNORECASE,
+)
+_LOCATIVE_ANAT_PREP_RE = re.compile(
+    r"\b(?:gần|quanh|xung\s+quanh|cạnh|bên\s+cạnh|kề|sát|ngay\s+sát"
+    r"|phía\s+trên|phía\s+dưới|ngay\s+trên|ngay\s+dưới|trên|dưới|dọc(?:\s+theo)?|vùng|khu\s+vực"
+    r"|near|close\s+to|around|adjacent\s+to|next\s+to|beside|above|below|over|under|along"
+    r"|in\s+the\s+(?:region|vicinity)\s+of)\s+(?:the\s+|các\s+)?\Z",
+    re.IGNORECASE,
+)
+_COMPLETED_CLAUSE_BEFORE_SEMI_RE = re.compile(
+    r"(?:\d|\b(?:không\s+đo\s+được|chưa\s+đo|unmeasured|not\s+measured|unknown)\b)",
+    re.IGNORECASE,
+)
+
+
+def _rightmost_end(rx: re.Pattern[str], span: str) -> int:
+    last = -1
+    for m in rx.finditer(span):
+        if m.end() > last:
+            last = m.end()
+    return last
+
+
+def _has_non_clearance_metric_before(prefix: str) -> bool:
+    return any(
+        rx.search(prefix) is not None
+        for rx in (
+            _CTX_WIDTH_RE,
+            _CTX_IMPLANT_DIAM_RE,
+            _CTX_IMPLANT_LEN_RE,
+            _CTX_IMPLANT_ANY_RE,
+            _CTX_WALL_RE,
+            _CTX_TRE_RE,
+        )
+    )
+
+
+def _find_active_clearance_anatomies(
+    span: str,
+    *,
+    filter_locative: bool = True,
+) -> tuple[frozenset[str], int]:
+    """Xác định (các) mục tiêu giải phẫu khoảng cách gần nhất từ phải sang trái trong ``span``.
+
+    - Ưu tiên chủ ngữ gần số đo nhất (rightmost) thay vì thứ tự cứng ``canal > sinus > root``.
+    - Khi nhiều mục tiêu giải phẫu được nối đồng đẳng trong cùng cụm chủ ngữ
+      (vd ``"ống thần kinh và đáy xoang đều là 4.65 mm"``, ``"đáy xoang, ống thần kinh: 4.65 mm"``),
+      trả về tập hợp đầy đủ để giao (intersect) các bucket (fail closed nếu bất kỳ mục tiêu nào chưa đo).
+    - Bỏ qua cụm bổ ngữ định vị thuần túy (``"gần ống thần kinh"``, ``"near the canal"``) đi sau một
+      đại lượng phi-khoảng-cách (``bề rộng sống hàm``, ``đường kính trụ``) khi không có từ khóa khoảng cách.
+    """
+    raw_matches: list[tuple[int, int, str]] = []
+    for label, rx in (
+        ("canal", _CTX_CANAL_RE),
+        ("sinus", _CTX_SINUS_RE),
+        ("root", _CTX_ROOT_RE),
+    ):
+        for m in rx.finditer(span):
+            s, e = m.start(), m.end()
+            if filter_locative:
+                prefix = span[:s]
+                if (
+                    _LOCATIVE_ANAT_PREP_RE.search(prefix) is not None
+                    and _CTX_CLEARANCE_RE.search(prefix) is None
+                    and re.search(r"\bcách\s+\Z", prefix, re.IGNORECASE) is None
+                    and _has_non_clearance_metric_before(prefix)
+                ):
+                    continue
+            raw_matches.append((s, e, label))
+
+    if not raw_matches:
+        return frozenset(), -1
+
+    raw_matches.sort(key=lambda item: (item[0], item[1]))
+    s_last, e_last, anat_last = raw_matches[-1]
+    active: set[str] = {anat_last}
+    max_end = e_last
+    has_collective = _COLLECTIVE_ANAT_TAIL_RE.search(span[e_last:]) is not None
+
+    cur_start = s_last
+    for idx in range(len(raw_matches) - 2, -1, -1):
+        s_prev, e_prev, anat_prev = raw_matches[idx]
+        if e_prev > cur_start:
+            active.add(anat_prev)
+            cur_start = min(cur_start, s_prev)
+            continue
+        between = span[e_prev:cur_start]
+        if ";" in between or _CONTRASTIVE_ANAT_SPLIT_RE.search(between) is not None:
+            break
+        if _CONJOINED_ANAT_BRIDGE_RE.fullmatch(between) is not None or (
+            has_collective
+            and _COORD_CONJ_RE.search(between) is not None
+            and _PREDICATE_BETWEEN_ANAT_RE.search(between) is None
+            and not any(ch.isdigit() for ch in between)
+        ):
+            active.add(anat_prev)
+            cur_start = s_prev
+        else:
+            break
+
+    return frozenset(active), max_end
+
+
 def _find_clearance_anatomy(span: str) -> str | None:
-    if _CTX_CANAL_RE.search(span):
-        return "canal"
-    if _CTX_SINUS_RE.search(span):
-        return "sinus"
-    if _CTX_ROOT_RE.search(span):
-        return "root"
-    return None
+    """Giữ helper đơn mục tiêu (trả mục tiêu gần nhất bên phải nếu chỉ có 1 cấu trúc)."""
+    anats, _ = _find_active_clearance_anatomies(span, filter_locative=True)
+    if len(anats) == 1:
+        return next(iter(anats))
+    if not anats:
+        return None
+    # Nhiều mục tiêu đồng đẳng: trả mục tiêu xuất hiện sau cùng.
+    best_label: str | None = None
+    best_end = -1
+    for label, rx in (("canal", _CTX_CANAL_RE), ("sinus", _CTX_SINUS_RE), ("root", _CTX_ROOT_RE)):
+        end = _rightmost_end(rx, span)
+        if label in anats and end > best_end:
+            best_end = end
+            best_label = label
+    return best_label
+
+
+def _clearance_bucket_for_anatomies(
+    anatomies: frozenset[str],
+    buckets: dict[str, set[float]],
+) -> set[float]:
+    per_target: list[set[float]] = []
+    for anat in anatomies:
+        if anat == "canal":
+            per_target.append(set(buckets["clearance_canal_mm"]))
+        elif anat == "sinus":
+            per_target.append(buckets["clearance_sinus_mm"] | buckets["rbh_mm"])
+        elif anat == "root":
+            per_target.append(set(buckets["clearance_root_mm"]))
+    if not per_target:
+        return set()
+    out = set(per_target[0])
+    for s in per_target[1:]:
+        out &= s
+    return out
 
 
 def _resolve_modifier_bucket(
     modifier: str,
-    anatomy: str | None,
+    anatomy: str | frozenset[str] | None,
+    buckets: dict[str, set[float]],
+) -> set[float]:
+    if isinstance(anatomy, frozenset):
+        if not anatomy:
+            anatomy_set: frozenset[str] = frozenset()
+        else:
+            anatomy_set = anatomy
+    elif isinstance(anatomy, str):
+        anatomy_set = frozenset({anatomy})
+    else:
+        anatomy_set = frozenset()
+
+    if anatomy_set:
+        resolved_each = [_resolve_single_modifier_bucket(modifier, a, buckets) for a in anatomy_set]
+        out = set(resolved_each[0])
+        for s in resolved_each[1:]:
+            out &= s
+        return out
+
+    if modifier == "after_budget":
+        return buckets["after_budget_mm"]
+    if modifier == "error_budget":
+        return buckets["error_budget_mm"]
+    if modifier == "deficit":
+        return buckets["deficit_mm"]
+    return buckets["depth_mm"]
+
+
+def _resolve_single_modifier_bucket(
+    modifier: str,
+    anatomy: str,
     buckets: dict[str, set[float]],
 ) -> set[float]:
     if modifier == "after_budget":
@@ -1208,50 +1572,71 @@ def _match_mm_bucket_or_modifier(
     span: str,
     buckets: dict[str, set[float]],
 ) -> tuple[str | None, set[float] | None]:
-    """Khớp tập giá trị mm theo ưu tiên giải phẫu rõ ràng.
-
-    Trả về ``(modifier_kind, bucket)``:
-    - Nếu là ``("after_budget"|"error_budget"|"deficit"|"depth", None)``, bổ ngữ chưa gắn cấu trúc
-      trong cùng đoạn -> caller đối chiếu phạm vi bao quanh gần nhất để không cho ``after_budget``/``depth``/``deficit``
-      ghi đè cấu trúc giải phẫu (``canal`` / ``sinus`` / ``root``).
+    """Khớp tập giá trị mm theo chủ ngữ lâm sàng gần nhất bên trái số đo (rightmost resolution)
+    kết hợp giao tập hợp khi nhiều cấu trúc giải phẫu đồng đẳng trong cùng cụm chủ ngữ.
     """
-    anat = _find_clearance_anatomy(span)
     if _CTX_AFTER_BUDGET_RE.search(span):
-        if anat is not None:
-            return None, _resolve_modifier_bucket("after_budget", anat, buckets)
+        anats_all, _ = _find_active_clearance_anatomies(span, filter_locative=False)
+        if anats_all:
+            return None, _resolve_modifier_bucket("after_budget", anats_all, buckets)
+        if _CTX_IMPLANT_DIAM_RE.search(span) or _CTX_IMPLANT_LEN_RE.search(span) or _CTX_WIDTH_RE.search(span):
+            return None, set()
         return "after_budget", None
     if _CTX_ERROR_BUDGET_RE.search(span):
-        if anat is not None:
-            return None, _resolve_modifier_bucket("error_budget", anat, buckets)
+        anats_all, _ = _find_active_clearance_anatomies(span, filter_locative=False)
+        if anats_all:
+            return None, _resolve_modifier_bucket("error_budget", anats_all, buckets)
         return "error_budget", None
-    if anat == "canal":
-        return None, buckets["clearance_canal_mm"]
-    if anat == "sinus":
-        return None, buckets["clearance_sinus_mm"] | buckets["rbh_mm"]
-    if anat == "root":
-        return None, buckets["clearance_root_mm"]
-    if _CTX_TRE_RE.search(span):
-        return None, buckets["tre_mm"]
-    if _CTX_DEFICIT_RE.search(span):
-        if _CTX_WIDTH_RE.search(span):
-            return None, buckets["deficit_mm"]
+
+    anats, anat_end = _find_active_clearance_anatomies(span, filter_locative=True)
+    tre_end = _rightmost_end(_CTX_TRE_RE, span)
+    diam_end = _rightmost_end(_CTX_IMPLANT_DIAM_RE, span)
+    len_end = _rightmost_end(_CTX_IMPLANT_LEN_RE, span)
+    width_end = _rightmost_end(_CTX_WIDTH_RE, span)
+    wall_end = _rightmost_end(_CTX_WALL_RE, span)
+    deficit_end = _rightmost_end(_CTX_DEFICIT_RE, span)
+    depth_end = _rightmost_end(_CTX_DEPTH_RE, span)
+
+    # Nếu deficit/depth đứng sau (hoặc đi kèm) bề rộng sống hàm mà không bị cấu trúc giải phẫu đứng sau ghi đè:
+    candidates: list[tuple[int, str, set[float] | None]] = []
+    if anats and anat_end >= 0:
+        candidates.append((anat_end, "direct", _clearance_bucket_for_anatomies(anats, buckets)))
+    if tre_end >= 0:
+        candidates.append((tre_end, "direct", buckets["tre_mm"]))
+    if diam_end >= 0:
+        candidates.append((diam_end, "direct", buckets["implant_diameter_mm"]))
+    if len_end >= 0:
+        candidates.append((len_end, "direct", buckets["implant_length_mm"]))
+    if wall_end >= 0:
+        candidates.append((wall_end, "direct", buckets["wall_mm"]))
+    if width_end >= 0:
+        if deficit_end > width_end:
+            candidates.append((deficit_end, "direct", buckets["deficit_mm"]))
+        elif depth_end > width_end:
+            candidates.append((depth_end, "direct", buckets["depth_mm"]))
+        else:
+            candidates.append((width_end, "direct", buckets["ridge_width_mm"]))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        best_pos, _kind, best_bucket = candidates[-1]
+        # Nếu bổ ngữ depth/deficit xuất hiện SAU cấu trúc giải phẫu mà không có bề rộng sống hàm,
+        # giải quyết qua _resolve_modifier_bucket để giữ ràng buộc vào cấu trúc giải phẫu đó.
+        if anats and best_pos == anat_end and width_end < anat_end:
+            if deficit_end > anat_end:
+                return None, _resolve_modifier_bucket("deficit", anats, buckets)
+            if depth_end > anat_end:
+                return None, _resolve_modifier_bucket("depth", anats, buckets)
+        return None, best_bucket
+
+    if deficit_end >= 0:
         return "deficit", None
-    if _CTX_DEPTH_RE.search(span):
-        if _CTX_WIDTH_RE.search(span):
-            return None, buckets["depth_mm"]
+    if depth_end >= 0:
         return "depth", None
     if _CTX_CLEARANCE_RE.search(span):
         return None, buckets["clearance_any_mm"]
-    if _CTX_IMPLANT_DIAM_RE.search(span):
-        return None, buckets["implant_diameter_mm"]
-    if _CTX_IMPLANT_LEN_RE.search(span):
-        return None, buckets["implant_length_mm"]
     if _CTX_IMPLANT_ANY_RE.search(span):
         return None, buckets["implant_any_mm"]
-    if _CTX_WIDTH_RE.search(span):
-        return None, buckets["ridge_width_mm"]
-    if _CTX_WALL_RE.search(span):
-        return None, buckets["wall_mm"]
     return None, None
 
 
@@ -1308,42 +1693,73 @@ def _parse_paren_scope_stack(clause_prefix: str) -> tuple[list[str], list[str]]:
     return open_scopes, closed_fallback_scopes
 
 
+def _split_scope_preserving_heading_continuations(scope: str, *, cross_semicolon: bool) -> list[str]:
+    """Phân tách mệnh đề con theo ``;`` (khác với tiếp nối tiêu đề ``:\\n`` / ``\\n``).
+
+    Khi ``cross_semicolon=False`` (cho ``depth``/``deficit``), chỉ dừng tại ``;`` nếu vế trước ``;``
+    đã là một mệnh đề hoàn chỉnh (có số đo hoặc ``không đo được``/``chưa đo``); không bao giờ làm rơi
+    tiêu đề giải phẫu qua ``:\\n`` hoặc ``\\n``.
+    """
+    semi_parts = re.split(r";+", scope)
+    if cross_semicolon or len(semi_parts) <= 1:
+        return list(reversed(semi_parts))
+    # Kiểm tra từ phải sang trái: dừng sau vế đầu tiên có tiền đề hoàn chỉnh trước ';'.
+    kept: list[str] = [semi_parts[-1]]
+    for idx in range(len(semi_parts) - 2, -1, -1):
+        prev_part = semi_parts[idx]
+        if _COMPLETED_CLAUSE_BEFORE_SEMI_RE.search(prev_part) is not None:
+            break
+        kept.append(prev_part)
+    return kept
+
+
+def _iter_post_measurement_segments_rtl(sub_clause: str) -> list[str]:
+    """Tách ``sub_clause`` từ phải sang trái: nếu chưa có số đo nào trong ``sub_clause`` (sau khi bỏ
+    ``tại độ sâu X mm``) thì giữ nguyên cả cụm để không cắt đứt danh sách đồng đẳng ``đáy xoang, ống thần kinh``;
+    nếu đã có số đo trước đó thì ưu tiên đoạn sau dấu ``,``/``\\n`` gần nhất có chứa sau số đo.
+    """
+    cleaned = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", sub_clause)
+    if not any(ch.isdigit() for ch in cleaned):
+        return [cleaned]
+    segs = [s for s in re.split(r"[,\n]+", cleaned) if s.strip()]
+    return list(reversed(segs)) if segs else [cleaned]
+
+
 def _scan_scope_mm_hit(
     scope: str,
     buckets: dict[str, set[float]],
 ) -> tuple[str | None, set[float] | None]:
-    for sub_clause in reversed(re.split(r"[\n;]+", scope)):
-        for seg in reversed(sub_clause.split(",")):
-            cleaned_seg = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", seg)
-            mod, hit = _match_mm_bucket_or_modifier(cleaned_seg, buckets)
+    for sub_clause in reversed(re.split(r";+", scope)):
+        for seg in _iter_post_measurement_segments_rtl(sub_clause):
+            mod, hit = _match_mm_bucket_or_modifier(seg, buckets)
             if hit is not None or mod is not None:
                 return mod, hit
     return None, None
 
 
-def _find_nearest_clearance_anatomy_in_scopes(
+def _find_nearest_clearance_anatomies_in_scopes(
     scopes: list[str],
     *,
     cross_semicolon: bool = True,
-) -> str | None:
-    """Tìm cấu trúc giải phẫu khoảng cách (canal/sinus/root) gần nhất từ phải sang trái trên danh sách phạm vi."""
+) -> frozenset[str]:
+    """Tìm (các) cấu trúc giải phẫu khoảng cách (canal/sinus/root) gần nhất trên ngăn xếp phạm vi.
+
+    Không bao giờ bỏ cuộc khi gặp danh từ xen giữa (``trụ implant``, ``thành xương``, ``bề rộng sống hàm``)
+    để ngăn ``after_budget``/``error_budget`` rơi về tập toàn cục khi cùng mệnh đề đã có mục tiêu giải phẫu.
+    """
     for scope in scopes:
-        sub_clauses = list(reversed(re.split(r"[\n;]+", scope)))
-        if not cross_semicolon:
-            sub_clauses = sub_clauses[:1]
+        sub_clauses = _split_scope_preserving_heading_continuations(scope, cross_semicolon=cross_semicolon)
         for sub_clause in sub_clauses:
-            for seg in reversed(sub_clause.split(",")):
-                cleaned_seg = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", seg)
-                anat = _find_clearance_anatomy(cleaned_seg)
-                if anat is not None:
-                    return anat
-                if (
-                    _CTX_WIDTH_RE.search(cleaned_seg)
-                    or _CTX_IMPLANT_ANY_RE.search(cleaned_seg)
-                    or _CTX_WALL_RE.search(cleaned_seg)
-                ):
-                    return None
-    return None
+            for seg in _iter_post_measurement_segments_rtl(sub_clause):
+                anats, _ = _find_active_clearance_anatomies(seg, filter_locative=False)
+                if anats:
+                    return anats
+            # Trường hợp các mục tiêu nối qua dấu phẩy sau một vế khác, quét toàn bộ sub_clause không lọc.
+            cleaned_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", sub_clause)
+            anats_full, _ = _find_active_clearance_anatomies(cleaned_sub, filter_locative=False)
+            if anats_full:
+                return anats_full
+    return frozenset()
 
 
 def _expected_mm_bucket_or_none(
@@ -1361,15 +1777,20 @@ def _expected_mm_bucket_or_none(
         if _CTX_IMPLANT_ANY_RE.search(tail_seg):
             return buckets["implant_any_mm"]
 
-    imm_mod, imm_hit = _match_mm_bucket_or_modifier(immediate, buckets)
+    # Nếu mệnh đề con hiện tại chưa tiêu thụ số nào trước đó, giữ nguyên cụm trước dấu phẩy để bắt
+    # đồng đẳng qua dấu phẩy ('Khoảng cách tới đáy xoang, ống thần kinh là 4.65 mm') và bổ ngữ xen giữa.
+    tail_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", re.split(r"[;:\n]", active_scope)[-1])
+    effective_immediate = tail_sub if not any(ch.isdigit() for ch in tail_sub) else immediate
+
+    imm_mod, imm_hit = _match_mm_bucket_or_modifier(effective_immediate, buckets)
     if imm_hit is not None:
         return imm_hit
     if imm_mod is not None:
         cross_semi = imm_mod in ("after_budget", "error_budget")
-        anat = _find_nearest_clearance_anatomy_in_scopes(open_scopes, cross_semicolon=cross_semi)
-        if anat is None and cross_semi:
-            anat = _find_nearest_clearance_anatomy_in_scopes(closed_fallback_scopes, cross_semicolon=True)
-        return _resolve_modifier_bucket(imm_mod, anat, buckets)
+        anats = _find_nearest_clearance_anatomies_in_scopes(open_scopes, cross_semicolon=cross_semi)
+        if not anats and cross_semi:
+            anats = _find_nearest_clearance_anatomies_in_scopes(closed_fallback_scopes, cross_semicolon=True)
+        return _resolve_modifier_bucket(imm_mod, anats, buckets)
 
     for idx, scope in enumerate(open_scopes):
         mod, hit = _scan_scope_mm_hit(scope, buckets)
@@ -1377,10 +1798,10 @@ def _expected_mm_bucket_or_none(
             return hit
         if mod is not None:
             cross_semi = mod in ("after_budget", "error_budget")
-            anat = _find_nearest_clearance_anatomy_in_scopes(open_scopes[idx:], cross_semicolon=cross_semi)
-            if anat is None and cross_semi:
-                anat = _find_nearest_clearance_anatomy_in_scopes(closed_fallback_scopes, cross_semicolon=True)
-            return _resolve_modifier_bucket(mod, anat, buckets)
+            anats = _find_nearest_clearance_anatomies_in_scopes(open_scopes[idx:], cross_semicolon=cross_semi)
+            if not anats and cross_semi:
+                anats = _find_nearest_clearance_anatomies_in_scopes(closed_fallback_scopes, cross_semicolon=True)
+            return _resolve_modifier_bucket(mod, anats, buckets)
 
     for idx, scope in enumerate(closed_fallback_scopes):
         mod, hit = _scan_scope_mm_hit(scope, buckets)
@@ -1388,8 +1809,8 @@ def _expected_mm_bucket_or_none(
             return hit
         if mod is not None:
             cross_semi = mod in ("after_budget", "error_budget")
-            anat = _find_nearest_clearance_anatomy_in_scopes(closed_fallback_scopes[idx:], cross_semicolon=cross_semi)
-            return _resolve_modifier_bucket(mod, anat, buckets)
+            anats = _find_nearest_clearance_anatomies_in_scopes(closed_fallback_scopes[idx:], cross_semicolon=cross_semi)
+            return _resolve_modifier_bucket(mod, anats, buckets)
 
     return None
 
@@ -1433,14 +1854,18 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
     # 0a. Chặn chữ số Unicode phi-Nd (No/Nl: ¹⁰, ⑩, ½, Ⅷ...) trước khi chuẩn hóa NFKC.
     bad.extend(_has_forbidden_unicode_numerals(masked_nfc))
 
-    # Chuẩn hóa số mũ đơn vị hợp lệ (mm³/cm³), rồi NFKC (bắt đơn vị fullwidth 'ｃm') + gạch ngang/homoglyph.
-    unit_norm = _ALLOWED_SUPER_UNIT_RE.sub(lambda m: "2" if m.group(0) == "\u00b2" else "3", masked_nfc)
-    scan_text = unicodedata.normalize("NFKC", unit_norm).translate(_DASH_MAP).translate(_CONFUSABLE_MAP)
+    # Chuẩn hóa số mũ đơn vị hợp lệ (mm³/cm³), xóa ký tự ẩn/Lm ('4.65 cʼm', '4.65ʼ cm'), rồi NFKC + gạch ngang/homoglyph.
+    clean_nfc = "".join(ch for ch in masked_nfc if unicodedata.category(ch) not in ("Cf", "Lm"))
+    unit_norm = _ALLOWED_SUPER_UNIT_RE.sub(lambda m: "2" if m.group(0) == "\u00b2" else "3", clean_nfc)
+    nfkc_num = "".join(
+        ch for ch in unicodedata.normalize("NFKC", unit_norm) if unicodedata.category(ch) not in ("Cf", "Lm")
+    )
+    scan_text = nfkc_num.translate(_DASH_MAP).translate(_NUMERIC_CONFUSABLE_MAP)
     scan_text = _mask_exact_ids_for_numeric_scan(scan_text, case)
 
     # 0b. Chặn tiền tố thập phân/phẩy lặp ('..85', ',,85', '4..65'), gạch dưới trong số ('4.65_99', '10_000'),
-    # đa dấu phân cách ('4.65.99', '4,65,99'), ký hiệu khoa học ('4.65e1', '4.65 e1'), hậu tố bội SI ('4.65k mm'),
-    # token chữ-số xen giữa ('4.65x99') và dấu chấm trước đơn vị ('3. mm', miễn trừ '1. In this case...').
+    # đa dấu phân cách ('4.65.99', '4,65,99'), ký hiệu khoa học ('4.65e1', '4.65 e1'), tiền tệ tiền tố ('$25.000.000'),
+    # hậu tố bội SI ('4.65k mm', '4.65 T mm', '4.65 c mm'), token chữ-số xen giữa ('4.65x99') và dấu chấm trước đơn vị ('3. mm').
     for mm in _MALFORMED_NUM_SEP_RE.finditer(scan_text):
         bad.append(mm.group(0))
     for um in _UNDERSCORE_NUM_RE.finditer(scan_text):
@@ -1453,14 +1878,17 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             bad.append(tok)
     for sm in _SCI_NOTATION_RE.finditer(scan_text):
         bad.append(sm.group(0))
+    for pcm in _PREFIX_CURRENCY_NUM_RE.finditer(scan_text):
+        bad.append(pcm.group(0).strip())
     for sim in _SI_MULTIPLIER_NUM_RE.finditer(scan_text):
-        bad.append(sim.group(0))
+        if sim.group(0).strip().lower() not in _UNIT_EXPONENT_TOKENS:
+            bad.append(sim.group(0).strip())
     for dam in _DIGIT_ALPHA_DIGIT_RE.finditer(scan_text):
         tok = dam.group(0)
         if _ALLOWED_COMPACT_EXP_UNIT_RE.fullmatch(tok) is None:
             bad.append(tok)
     for dbu in _DOT_BEFORE_UNIT_RE.finditer(scan_text):
-        if dbu.group("unit") == "In" and re.match(r"^[ \t]+[A-Za-z]+", scan_text[dbu.end() :]):
+        if _is_in_preposition_prose(dbu.group("unit"), scan_text[dbu.end() :], require_capital=True):
             continue
         bad.append(dbu.group(0).strip())
 
@@ -1524,19 +1952,25 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             bad.append(full)
             continue
 
-        # Bắt đơn vị bọc ngoặc / phân cách dấu câu ngay sau số (vd '4.65 (cm)', '4.65-cm', '4.65/cm', '4.65_cm', 'mục 3 (mm)')
+        # Bắt đơn vị bọc ngoặc / phân cách dấu câu / toán tử ngay sau số (vd '(4.65) cm', '"4.65" cm', '4.65 = cm', '4.65 <cm>', 'mục 3 = mm')
         # và dấu ngoặc kép/đơn lẻ kiểu inch/foot ('4.65"', "4.65'").
         tail_after_num = scan_text[m.end() :]
         if raw_unit is None:
             pm_punct = _PUNCT_DELIM_UNIT_RE.search(tail_after_num)
             if pm_punct is not None:
                 cand_u = pm_punct.group("u_unit")
-                is_in_prose = (
-                    cand_u is not None
-                    and cand_u.lower() == "in"
-                    and re.match(r"^[ \t]+[A-Za-z]+", tail_after_num[pm_punct.end() :]) is not None
+                delim_str = pm_punct.group("delim") or ""
+                after_cand = tail_after_num[pm_punct.end() :]
+                is_in_prose = cand_u is not None and _is_in_preposition_prose(
+                    cand_u, after_cand, require_capital=False
                 )
-                if cand_u is not None and not is_in_prose:
+                is_vi_clause_head = (
+                    cand_u is not None
+                    and cand_u.strip().lower() in _VI_CLAUSE_HEAD_UNITS
+                    and re.fullmatch(r"[\s,;]+", delim_str) is not None
+                    and re.match(r"^[ \t]+[A-Za-zÀ-ỹ]", after_cand) is not None
+                )
+                if cand_u is not None and not is_in_prose and not is_vi_clause_head:
                     raw_unit = cand_u
                     full = (full + pm_punct.group(0)).strip()
             if raw_unit is None:
@@ -1599,11 +2033,8 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             continue
 
         # 2. Chỉ cho phép đánh số thứ tự nhỏ (1..ignore_small_ints) trong đúng ngữ cảnh liệt kê / phương án,
-        # và KHÔNG bao giờ miễn trừ khi sau dấu mục ('3. mm', '3) (mm)', '3. - mm', '3.\nmm') là đơn vị lâm sàng.
-        has_following_unit = (
-            _AFTER_MARKER_UNIT_RE.search(tail_after_num) is not None
-            and _AFTER_MARKER_CAPITAL_IN_WORD_RE.search(tail_after_num) is None
-        )
+        # và KHÔNG bao giờ miễn trừ khi sau dấu mục ('3. mm', '3) = mm', '3) "mm"', '3. In mm') là đơn vị lâm sàng.
+        has_following_unit = _has_following_marker_unit(tail_after_num)
         is_line_list_marker = (
             _LINE_LIST_MARKER_RE.search(scan_text[max(0, start - 8) : start]) is not None
             and m.end() < len(scan_text)

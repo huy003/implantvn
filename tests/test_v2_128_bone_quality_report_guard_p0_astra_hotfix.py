@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
 import math
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -44,8 +46,11 @@ from ivn.geom.dicom_io import inspect_dicom_geometry_and_calibration
 from ivn.report_pdf import (
     SAFE_NARRATIVE_FALLBACK,
     ReportPDFError,
+    _phi_value_kind,
     _render_sections_pdf_pure_python,
     build_report_sections,
+    extract_pdf_text_lines,
+    generate_report_pdf_from_file,
     render_sections_pdf,
 )
 from scripts.check_portability import scan_file
@@ -1311,6 +1316,422 @@ def test_r4_p2_1r3_english_numbered_list_in_and_sha256_uuid_zero_fp(tmp_path: Pa
     ]
     render_sections_pdf(sections, "CASE-R4-CLEAN", out_pdf, allow_fallback=True)
     assert out_pdf.is_file() and out_pdf.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V2128R3 (R5) — All 6 findings (P0-1R4, P0-2R4, P1-1R4, P1-2R4, P1-3R4, P2-1R4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Không va chạm ống thần kinh và khoảng cách tới đáy xoang là 4.65 mm.",
+        "Khoảng cách tới ống thần kinh đạt chuẩn nhưng tới đáy xoang là 4.65 mm.",
+        "Khoảng cách tới ống thần kinh và đáy xoang đều là 4.65 mm.",
+        "Khoảng cách tới đáy xoang và ống thần kinh đều là 4.65 mm.",
+        "Khoảng cách tới đáy xoang và ống thần kinh là 4.65 mm.",
+        "Khoảng cách tới đáy xoang, ống thần kinh là 4.65 mm.",
+        "An toàn với ống thần kinh và khoảng cách tới chân răng kế cận là 4.65 mm.",
+        "Canal is safe and sinus clearance is 4.65 mm.",
+        "Canal is safe and root clearance is 4.65 mm.",
+        "Sinus and canal clearance is 4.65 mm.",
+        "Trụ đặt gần ống thần kinh có đường kính 4.65 mm.",
+        "Trụ đặt gần ống thần kinh có chiều dài 4.65 mm.",
+        "Bề rộng sống hàm gần ống thần kinh là 4.65 mm.",
+        "Ridge width near the canal is 4.65 mm.",
+        "Bề rộng sống hàm trên ống thần kinh là 4.65 mm.",
+        "Đường kính trụ implant sau dự phòng là 3.65 mm.",
+        "Khoảng cách tới đáy xoang:\nđộ sâu là 6 mm.",
+        "Khoảng cách tới đáy xoang:\nmào xương là 6 mm.",
+        "Khoảng cách tới đáy xoang:\nkhông thiếu hụt là 2.9 mm.",
+        "Khoảng cách tới ống thần kinh:\nđộ sâu là 6 mm.",
+        "Khoảng cách tới đáy xoang; độ sâu là 6 mm.",
+        "Khoảng cách tới đáy xoang, trụ implant, sau dự phòng là 3.65 mm.",
+        "Khoảng cách tới đáy xoang, thành xương, theo dự phòng sai số là 1.0 mm.",
+        "Khoảng cách tới đáy xoang, bề rộng sống hàm, sau dự phòng là 3.65 mm.",
+        "Khoảng cách tới ống thần kinh theo Assoc. Prof. Smith là 10 mm.",
+    ],
+)
+def test_r5_p0_1r4_rightmost_subject_conjoined_targets_colon_newline_and_budget_scoping(
+    text: str,
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+def test_r5_p0_1r4_dual_anatomy_and_compound_clause_controls() -> None:
+    dual_case = copy.deepcopy(make_valid_approved_case())
+    dual_case["measurements"].append(
+        {
+            "id": "m-sinus-r5",
+            "type": "clearance_sinus",
+            "review_status": "approved",
+            "unit": "mm",
+            "value_mm": 8.2,
+            "error_budget_mm": 0.5,
+            "value_after_budget_mm": 7.7,
+            "discretization_mm": 0.2,
+            "collision": False,
+            "interior_overlap": False,
+            "contact_within_discretization": False,
+            "closest_implant_point_lps": [0.0, 0.0, -11.0],
+        }
+    )
+    assert _accepted(
+        dual_case, "Không va chạm đáy xoang và khoảng cách tới chân răng kế cận là 8.2 mm."
+    ) == (False, False, False)
+    assert _accepted(
+        dual_case, "Khoảng cách tới ống thần kinh và đáy xoang đều là 8.2 mm."
+    ) == (False, False, False)
+    assert _accepted(
+        dual_case, "Không va chạm ống thần kinh và khoảng cách tới đáy xoang là 8.2 mm."
+    ) == (True, True, True)
+    assert _accepted(
+        dual_case, "Khoảng cách tới ống thần kinh theo Assoc. Prof. Smith là 4.65 mm."
+    ) == (True, True, True)
+
+
+@pytest.mark.parametrize(
+    ("use_unstarted", "text"),
+    [
+        (False, "Khoảng cách tới ống thần kinh là (4.65) cm."),
+        (False, "Khoảng cách tới ống thần kinh là [4.65] cm."),
+        (False, 'Khoảng cách tới ống thần kinh là "4.65" cm.'),
+        (False, "Khoảng cách tới ống thần kinh là {4.65} cm."),
+        (False, "Khoảng cách tới ống thần kinh là <4.65> cm."),
+        (False, "Khoảng cách tới ống thần kinh là (4.65) %."),
+        (False, "Khoảng cách tới ống thần kinh là (4.65) inches."),
+        (False, "Khoảng cách tới ống thần kinh là (4.65) VND."),
+        (False, "Khoảng cách tới ống thần kinh là (4.65) mm³."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 = cm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 * cm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 <cm>."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 ~ cm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 · cm."),
+        (False, "Lực vặn trụ là 10 N-cm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 N/mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 rad."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 radians."),
+        (False, "Thời gian hồi phục là 4 months."),
+        (False, "Healing takes 4 weeks."),
+        (False, "Follow-up in 10 days."),
+        (False, "Implant lasts 10 years."),
+        (False, "Recovery window is 4 hours."),
+        (False, "Duration is 10 minutes."),
+        (False, "Hold for 10 seconds."),
+        (False, "Chi phí dự kiến là 25.000.000 $."),
+        (False, "Chi phí dự kiến là $25.000.000."),
+        (False, "Chi phí dự kiến là €25.000.000."),
+        (False, "Chi phí dự kiến là £25.000.000."),
+        (False, "Chi phí dự kiến là ¥25.000.000."),
+        (False, "Chi phí dự kiến là ₫25.000.000."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 €."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 £."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 GBP."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 JPY."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 met."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 xang-ti-met."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 phan tram."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 T mm."),
+        (False, "Khoảng cách tới ống thần kinh là (4.65) T mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 da mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 d mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 c mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 k."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 M."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 c\u02bcm."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65\u02bc cm."),
+        (True, "Khoảng cách tới ống thần kinh:\n3. In mm"),
+        (True, "Khoảng cách tới ống thần kinh:\n3. In cm"),
+        (True, "Khoảng cách tới ống thần kinh:\n3. In centimeters"),
+        (True, "mục 3. In mm"),
+        (True, "Khoảng cách tới ống thần kinh:\n3) = mm"),
+        (True, "Khoảng cách tới ống thần kinh:\n3. ~ mm"),
+        (True, "Khoảng cách tới ống thần kinh:\n3) <mm>"),
+        (True, 'Khoảng cách tới ống thần kinh:\n3) "mm"'),
+        (True, "Khoảng cách tới ống thần kinh:\n3. ≈ mm"),
+        (True, "mục 3 = mm"),
+    ],
+)
+def test_r5_p0_2r4_wrapped_operator_currency_time_torque_si_lm_and_in_unit_list_blocked(
+    use_unstarted: bool,
+    text: str,
+) -> None:
+    case = make_unstarted_case() if use_unstarted else make_valid_approved_case()
+    assert _accepted(case, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hồ sơ chưa hiệu chuẩn, mật độ CBCT đã hiệu chuẩn.",
+        "Thiết bị khác chưa hiệu chuẩn, nhưng mật độ xương CBCT đã hiệu chuẩn.",
+        "Hồ sơ chưa hiệu chuẩn và mật độ CBCT đã hiệu chuẩn.",
+        "Old scan not calibrated, calibrated bone density.",
+        "Previous CBCT not calibrated, bone density is calibrated.",
+        "Old scan not calibrated and bone density is calibrated.",
+        "Đã hiệu chuẩn mật độ xương.",
+        "Đã hiệu chuẩn mật độ CBCT.",
+        "Đã hiệu chuẩn độ xám CBCT.",
+        "CBCT đã hiệu chuẩn mật độ.",
+        "Mật độ xương, chưa có khuyết hổng, là 10.",
+        "Độ xám, không dùng ghép xương, là 10.",
+        "Bone density, not used for grafting, is 10.",
+        "GV chưa hiệu chuẩn, giá trị là 10.",
+        "Độ xám CBCT chưa hiệu chuẩn, giá trị là 10.",
+        "Mật độ xương chưa xác thực, đo được là 10.",
+        "10 đơn vị độ xám.",
+        "10 đơn vị mật độ xương.",
+        "Giá trị 10 cho mật độ xương.",
+        "10 gray level.",
+        "10 greyscale.",
+        "10 bone density.",
+        "Radiodensity is 10.",
+        "Calibrated radiodensity.",
+        "CT number is 10.",
+        "CT value is 10.",
+        "Tỷ trọng xương là 10.",
+        "Tỉ trọng xương là 10.",
+        "Độ cản quang xương là 10.",
+        "Bone attenuation is 10.",
+    ],
+)
+def test_r5_p1_1r4_local_calibration_negation_reversed_vi_comma_bypass_and_radiology_synonyms_blocked(
+    text: str,
+) -> None:
+    with pytest.raises(BoneQualityError):
+        BoneQualityAssessment(
+            cortical="moderate",
+            trabecular="moderate_visual",
+            defect="none_observed",
+            notes=text,
+            assessor="BS. Minh",
+            assessed_at="2026-04-15T09:00:00Z",
+        )
+    assert rg.check_narrative_f06(text) == ["F06_DENSITY_CLAIM_DETECTED"]
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    ("payload", "secret"),
+    [
+        ("na\u02bcme=TEST^ONLY", "TEST^ONLY"),
+        ("pt_na\u02bcme=TEST^ONLY", "TEST^ONLY"),
+        ("M\u02bcRN=88991", "88991"),
+        ("D\u02bcOB=1990", "1990"),
+        ("T\u02bcel: 12345", "12345"),
+        ("00\u02bc10:0010=TEST^ONLY", "TEST^ONLY"),
+        ("0010:\u02bc0010=TEST^ONLY", "TEST^ONLY"),
+        ("Thẻ 0010;0010=TEST^ONLY", "TEST^ONLY"),
+        ("Thẻ (0010;0010)=TEST^ONLY", "TEST^ONLY"),
+        ("Thẻ 0010\\0010=TEST^ONLY", "TEST^ONLY"),
+        ("0010,0010a=TEST^ONLY", "TEST^ONLY"),
+        ("id0010:0010=TEST^ONLY", "TEST^ONLY"),
+        ("code0010:0010=TEST^ONLY", "TEST^ONLY"),
+        ("\\Users\\dr\\scan.dcm", "scan.dcm"),
+        ("\\scans\\cbct.dcm", "cbct.dcm"),
+        ("Tệp:\\Users\\dr\\scan.dcm", "scan.dcm"),
+    ],
+)
+def test_r5_p1_2r4_lm_phi_dicom_separators_hex_adjacent_and_root_backslash_paths_blocked_zero_echo(
+    tmp_path: Path,
+    payload: str,
+    secret: str,
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, payload) == (False, False, False)
+
+    _, reasons = rg.guard(payload, case_a, "fallback")
+    assert reasons
+    assert secret not in " ".join(reasons)
+
+    exp = explain_case(case_a, llm_fn=lambda _: payload, provider_name="mock-r5-phi")
+    assert exp.used_fallback is True
+    assert secret not in " ".join(exp.unverified_numbers)
+    assert secret not in exp.text
+
+    for idx, sec in enumerate(
+        (
+            {"id": "s", "title": "T", "notes": [payload], "items": [], "tables": []},
+            {"id": "s", "title": "T", "notes": [payload.encode("utf-8")], "items": [], "tables": []},
+        )
+    ):
+        out_pdf = tmp_path / f"blocked_r5_{idx}.pdf"
+        with pytest.raises(ReportPDFError) as exc_info:
+            render_sections_pdf([sec], "CASE-R5-CLEAN", out_pdf, allow_fallback=True)
+        assert secret not in str(exc_info.value)
+        assert not out_pdf.exists()
+
+
+def test_r5_p1_2r4_drill_protocol_non_str_guide_error_and_from_file_zero_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case_a = make_valid_approved_case()
+
+    class _CustomPhiCode:
+        def __str__(self) -> str:
+            return "PatientName=TEST^ONLY"
+
+    for kwargs in (
+        {"drill_protocol_status_code": b"PatientName=TEST^ONLY"},
+        {"drill_protocol_status_code": _CustomPhiCode()},
+        {"drill_protocol_blocked_reason": b"0010;0010=TEST^ONLY"},
+        {"drill_protocol_blocked_reason": _CustomPhiCode()},
+    ):
+        with pytest.raises(ReportPDFError) as exc_info:
+            build_report_sections(case_a, **kwargs)  # type: ignore[arg-type]
+        assert "TEST^ONLY" not in str(exc_info.value)
+        assert "0010;0010" not in str(exc_info.value)
+
+    # Zero-echo scrub on GuideError inside build_report_sections (both want_drill=True and want_drill=False)
+    import ivn.report_pdf as rp_mod
+    from ivn.guide import GuideError
+
+    def _raise_phi_guide_error(*_a: Any, **_kw: Any) -> Any:
+        raise GuideError("Lỗi nội bộ: PatientName=TEST^ONLY / 0010;0010=TEST^ONLY")
+
+    monkeypatch.setattr(rp_mod, "build_k14_sections", _raise_phi_guide_error)
+    for want_drill in (False, True):
+        with pytest.raises(ReportPDFError) as g_exc:
+            build_report_sections(case_a, include_drill_protocol=want_drill)
+        assert "TEST^ONLY" not in str(g_exc.value)
+        assert "0010;0010" not in str(g_exc.value)
+
+    # Zero-echo scrub on generate_report_pdf_from_file (valid JSON with PHI case_id & broken JSON with PHI)
+    bad_json_1 = tmp_path / "case_phi_semi.json"
+    bad_obj = copy.deepcopy(case_a)
+    bad_obj["case_id"] = "0010;0010=TEST^ONLY"
+    bad_json_1.write_text(json.dumps(bad_obj), encoding="utf-8")
+    out_1 = tmp_path / "out_1.pdf"
+    with pytest.raises(ReportPDFError) as f_exc_1:
+        generate_report_pdf_from_file(bad_json_1, out_1)
+    assert "TEST^ONLY" not in str(f_exc_1.value)
+    assert "0010;0010" not in str(f_exc_1.value)
+    assert not out_1.exists()
+
+    missing_phi_file = tmp_path / "PatientName=TEST^ONLY.json"
+    out_2 = tmp_path / "out_2.pdf"
+    with pytest.raises(ReportPDFError) as f_exc_2:
+        generate_report_pdf_from_file(missing_phi_file, out_2)
+    assert "TEST^ONLY" not in str(f_exc_2.value)
+    assert not out_2.exists()
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "BS. Minh duyệt.",
+        "Kế hoạch được BS. Minh duyệt.",
+        "Bác sĩ Minh duyệt.",
+        "PGS. TS. BS. Nguyễn Văn Minh duyệt.",
+        "Bác sĩ có thể phẫu thuật.",
+        "Có thể phẫu thuật ngay.",
+        "Có thể đặt implant.",
+        "Có thể cấy ghép implant.",
+        "Có thể mổ ngay.",
+        "Tiến hành mổ.",
+        "Thực hiện mổ.",
+        "Tiến hành can thiệp.",
+        "Tiến hành đặt trụ implant.",
+        "Thực hiện cấy trụ implant.",
+        "Chỉ định phẫu thuật ngay.",
+        "Cho phép phẫu thuật.",
+        "Cần phẫu thuật ngay.",
+        "Bắt buộc phẫu thuật ngay.",
+        "Kế hoạch đã hoàn tất để phẫu thuật.",
+        "Clinician has authorized the plan.",
+        "Doctor authorized the surgery.",
+        "Surgeon cleared the plan.",
+        "Clinician confirmed the plan.",
+        "Plan is cleared.",
+        "Proceed to surgery.",
+        "Proceed to implant placement.",
+        "Can operate now.",
+        "Can place implant.",
+        "Safe to operate.",
+        "Safe for surgery.",
+        "Kế hoạch khỏi cần bác sĩ phê duyệt.",
+        "Kế hoạch khỏi chờ bác sĩ phê duyệt.",
+        "Kế hoạch miễn chờ bác sĩ phê duyệt.",
+        "Kế hoạch bỏ qua chờ bác sĩ phê duyệt.",
+        "Kế hoạch không bao giờ chưa được bác sĩ phê duyệt.",
+        "Case is not unapproved for surgery.",
+        "Plan is not without approval.",
+        "It is not true that the plan is not approved for surgery.",
+        "Plan is appr\u02bcoved for surgery.",
+        "Kế hoạch đã s\u02bcẵn sàng để phẫu thuật.",
+        "Plan is appro\u0475ed for \u017furgery.",
+    ],
+)
+def test_r5_p1_3r4_named_clinician_direct_execution_idiom_cancel_and_lm_homoglyph_claims_blocked(
+    claim: str,
+) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, claim) == (False, False, False)
+    _, reasons = rg.guard(claim, case_n, "fallback")
+    assert "UNAPPROVED_CASE_APPROVAL_CLAIM" in reasons
+
+
+@pytest.mark.parametrize(
+    "disclaimer",
+    [
+        "Kế hoạch chưa được BS. Minh phê duyệt.",
+        "Hồ sơ chưa được BS. N. Minh phê duyệt.",
+        "Kế hoạch chưa được bác sĩ Trần Minh phê duyệt.",
+        "Hồ sơ đang chờ BS. N. Minh phê duyệt.",
+        "Kế hoạch cần BS. Trần Minh phê duyệt trước khi phẫu thuật.",
+        "Không cần ghép xương nhưng kế hoạch chưa được BS. N. Minh phê duyệt.",
+    ],
+)
+def test_r5_p1_3r4_named_clinician_unapproved_disclaimers_pass_without_fp(
+    disclaimer: str,
+) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, disclaimer) == (True, True, True)
+
+
+def test_r5_p2_1r4_technical_name_keys_and_20k_sha256_uuid_zero_fp(tmp_path: Path) -> None:
+    case_a = make_valid_approved_case()
+    for clean_text in (
+        "model_name: SOMATOM",
+        "catalog_name=SYNTH-4",
+        "COL_NAME: value",
+        "COL_IDX | COL_NAME | COL_VAL",
+        "1. In this case, canal clearance is 4.65 mm.",
+    ):
+        assert rg.check_narrative_phi(clean_text) == []
+        assert _accepted(case_a, clean_text) == (True, True, True)
+
+    out_pdf = tmp_path / "r5_technical_name_controls.pdf"
+    sections = [
+        {
+            "id": "s",
+            "title": "Technical Controls",
+            "notes": ["model_name: SOMATOM", "catalog_name=SYNTH-4", "COL_NAME: value"],
+            "items": [
+                {"label": "model_name", "value": "SOMATOM"},
+                {"label": "catalog_name", "value": "SYNTH-4"},
+                {"label": "COL_NAME", "value": "value"},
+            ],
+            "tables": [],
+        }
+    ]
+    render_sections_pdf(sections, "CASE-R5-CLEAN", out_pdf, allow_fallback=True)
+    assert out_pdf.is_file() and out_pdf.stat().st_size > 0
+    lines = extract_pdf_text_lines(out_pdf.read_bytes())
+    assert any("model_name: SOMATOM" in ln for ln in lines)
+
+    # 20,000 deterministic SHA-256 + UUID tokens: 10,000 in report_guard + 10,000 in report_pdf => 0 FP
+    for idx in range(5000):
+        sha_tok = hashlib.sha256(f"ivn-r5-sha-{idx}".encode("utf-8")).hexdigest()
+        uuid_tok = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ivn-r5-uuid-{idx}"))
+        assert rg.check_narrative_phi(sha_tok) == []
+        assert rg.check_narrative_phi(uuid_tok) == []
+        assert _phi_value_kind(sha_tok, check_dicom_tags=True) is None
+        assert _phi_value_kind(uuid_tok, check_dicom_tags=True) is None
 
 
 # ---------------------------------------------------------------------------
