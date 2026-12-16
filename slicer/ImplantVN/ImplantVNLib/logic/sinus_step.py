@@ -583,3 +583,169 @@ def _preview_mask(data_kji, voxel_affine, offset_kji, key, title, color, preset_
         remove_draft_node(node)
         raise
     return node
+
+
+class SinusAugmentationQCError(ValueError):
+    """Invalid or inconsistent augmentation data at the draft display boundary."""
+
+
+def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *, site_id=None) -> dict:
+    """Return only validated scalar draft data. No scene or review state is consulted."""
+    from ivn.graft_region import ParticulateGraftEstimate, _check_augmentation_id
+    from ivn.sinus_lift import SinusLiftError, SinusMembraneTentingQC
+
+    if graft_estimate is None and tenting_qc is None:
+        raise SinusAugmentationQCError("Missing augmentation data")
+
+    def checked_copy(obj, cls):
+        if obj is None:
+            return None
+        if type(obj) is not cls:
+            raise SinusAugmentationQCError("Unexpected augmentation data")
+        inst_dict = object.__getattribute__(obj, "__dict__")
+        if (
+            type(inst_dict) is not dict
+            or "validate" in inst_dict
+            or any(type(k) is not str for k in inst_dict)
+            or inst_dict.keys() != cls.__dataclass_fields__.keys()
+        ):
+            raise SinusAugmentationQCError("Unexpected augmentation data")
+        cls.validate(obj)
+        # Recheck the snapshot that will be serialized, without copying any
+        # user-defined attributes or calling instance validation hooks.
+        return cls(**inst_dict)
+
+    try:
+        _check_augmentation_id(site_id)
+        graft = checked_copy(graft_estimate, ParticulateGraftEstimate)
+        qc = checked_copy(tenting_qc, SinusMembraneTentingQC)
+        if graft is not None:
+            _check_augmentation_id(graft.defect_id)
+            g_pos = (
+                graft.volume_mm3,
+                graft.surface_area_mm2,
+                graft.volume_cc,
+                graft.bulk_packing_fraction,
+                graft.overfill_factor,
+                graft.vial_unit_cc,
+                graft.dispensed_graft_cc,
+                graft.particulate_solid_cc,
+            )
+            if (
+                any(type(x) is not float or not math.isfinite(x) or x <= 0.0 for x in g_pos)
+                or type(graft.void_space_cc) is not float
+                or not math.isfinite(graft.void_space_cc)
+                or graft.void_space_cc < 0.0
+                or not (0.0 < graft.bulk_packing_fraction <= 1.0)
+                or not (1.0 <= graft.overfill_factor <= 5.0)
+                or type(graft.n_components) is not int
+                or not (1 <= graft.n_components <= 4_000_000)
+                or type(graft.euler_characteristic) is not int
+                or graft.euler_characteristic % 2 != 0
+                or graft.euler_characteristic > 2 * graft.n_components
+                or abs(graft.euler_characteristic) > 16_000_000
+                or type(graft.min_vials_required) is not int
+                or graft.min_vials_required < 1
+            ):
+                raise SinusAugmentationQCError("Inconsistent graft estimate")
+            cc = graft.volume_mm3 / 1000.0
+            dispensed = cc * graft.overfill_factor
+            solid = dispensed * graft.bulk_packing_fraction
+            void = dispensed - solid
+            ratio_vials = dispensed / graft.vial_unit_cc
+            if (
+                not all(math.isfinite(x) for x in (cc, dispensed, solid, void, ratio_vials, ratio_vials - 1e-12))
+                or ratio_vials <= 0.0
+                or graft.volume_cc != cc
+                or graft.dispensed_graft_cc != dispensed
+                or graft.particulate_solid_cc != solid
+                or graft.void_space_cc != void
+                or graft.min_vials_required != max(1, int(math.ceil(ratio_vials - 1e-12)))
+            ):
+                raise SinusAugmentationQCError("Inconsistent graft estimate")
+
+        reasons: list[str] = []
+        if qc is not None:
+            if (
+                type(qc.require_certified_rbh) is not bool
+                or type(qc.rbh_status) is not str
+                or qc.rbh_status not in ("CERTIFIED", "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE")
+                or (qc.require_certified_rbh and qc.rbh_status != "CERTIFIED")
+            ):
+                raise SinusAugmentationQCError("Missing or inconsistent RBH certification")
+            lim_vals = (
+                qc.grid_spacing_u_mm,
+                qc.grid_spacing_v_mm,
+                qc.max_lift_height_mm,
+                qc.max_membrane_slope_deg,
+                qc.max_tenting_aspect_ratio,
+            )
+            meas_vals = (
+                qc.peak_lift_mm,
+                qc.max_slope_deg,
+                qc.lifted_footprint_area_mm2,
+                qc.effective_footprint_diameter_mm,
+                qc.tenting_aspect_ratio,
+                qc.lifted_volume_mm3,
+                qc.lifted_volume_cc,
+            )
+            if (
+                any(type(x) is not float or not math.isfinite(x) or x <= 0.0 for x in lim_vals)
+                or qc.max_membrane_slope_deg >= 90.0
+                or any(type(x) is not float or not math.isfinite(x) or x < 0.0 for x in meas_vals)
+                or qc.max_slope_deg > 90.0
+                or type(qc.n_lifted_cells) is not int
+                or not (0 <= qc.n_lifted_cells <= 2048 ** 2)
+                or type(qc.status) is not str
+                or type(qc.failure_reasons) is not tuple
+                or any(type(r) is not str for r in qc.failure_reasons)
+            ):
+                raise SinusAugmentationQCError("Invalid tenting measurements")
+            cell_area = qc.grid_spacing_u_mm * qc.grid_spacing_v_mm
+            area = qc.n_lifted_cells * cell_area
+            diameter = 2.0 * math.sqrt(area / math.pi)
+            ratio = qc.peak_lift_mm / diameter if diameter > 0.0 else 0.0
+            vol_cc = qc.lifted_volume_mm3 / 1000.0
+            if (
+                not all(math.isfinite(x) for x in (cell_area, area, diameter, ratio, vol_cc))
+                or cell_area <= 0.0
+                or (qc.peak_lift_mm > 1e-9) != (qc.n_lifted_cells > 0)
+                or (qc.peak_lift_mm == 0.0 and qc.max_slope_deg != 0.0)
+                or (qc.peak_lift_mm == 0.0) != (qc.lifted_volume_mm3 == 0.0)
+                or (qc.lifted_volume_mm3 > 0.0 and qc.lifted_volume_cc == 0.0)
+                or qc.lifted_footprint_area_mm2 != area
+                or qc.effective_footprint_diameter_mm != diameter
+                or qc.tenting_aspect_ratio != ratio
+                or qc.lifted_volume_cc != vol_cc
+            ):
+                raise SinusAugmentationQCError("Inconsistent tenting geometry")
+            if qc.peak_lift_mm > qc.max_lift_height_mm:
+                reasons.append("excessive_lift_height")
+            if qc.max_slope_deg > qc.max_membrane_slope_deg:
+                reasons.append("excessive_membrane_slope")
+            if ratio > qc.max_tenting_aspect_ratio:
+                reasons.append("excessive_tenting_aspect_ratio")
+        status = "FAIL" if reasons else "PASS"
+        if qc is not None and (qc.status != status or qc.failure_reasons != tuple(reasons)):
+            raise SinusAugmentationQCError("Inconsistent tenting outcome")
+
+        out = {
+            "site_id": site_id,
+            "overall_status": status,
+            "phi_free": True,
+            "confidence_tier": "ESTIMATED",
+            "evidence_source": "draft_ai",
+            "requires_doctor_confirmation": True,
+            "graft_estimate": dict(object.__getattribute__(graft, "__dict__")) if graft is not None else None,
+            "tenting_qc": (
+                dict(object.__getattribute__(qc, "__dict__"), failure_reasons=list(reasons))
+                if qc is not None
+                else None
+            ),
+        }
+        json.dumps(out, allow_nan=False, sort_keys=True)
+        return out
+    except SinusAugmentationQCError:
+        raise
+    except (GraftRegionError, SinusLiftError, ArithmeticError, TypeError, ValueError, AttributeError):
+        raise SinusAugmentationQCError("Invalid augmentation summary") from None
