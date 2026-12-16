@@ -1819,3 +1819,254 @@ def test_26_r4_p2_1r2_standalone_guard_dicom_hex_dates_ipa_smallcaps_vn_and_clea
         assert diag["case_tag"] == ok_lbl
 
 
+# ---------------------------------------------------------------------------
+# 11. R5 Regression Suite — Closing AUDIT-V2108R3 (P1-1R3 & P2-1R3)
+# ---------------------------------------------------------------------------
+
+
+def test_27_r5_p1_1r3_oblique_and_horizontal_collinear_fulcrum_tilt_50x_se3_invariance() -> None:
+    def _ra_site(
+        sid: str, r: float, a: float, *, tilt_deg: float = 0.0, flagged: bool = False
+    ) -> ArchImplantSite:
+        rad = math.radians(tilt_deg)
+        axis = (0.0, math.sin(rad), -math.cos(rad))
+        return ArchImplantSite(sid, (-r, -a, 0.0), axis, is_distal_tilted=flagged)
+
+    def _ra_end(r: float, a: float) -> Tuple[float, float, float]:
+        return (-r, -a, 0.0)
+
+    occ0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ant0 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    thr = _default_thresholds()
+
+    # (a) Exact AUDIT-V2108R3 [P1-1R3] repro: 4-imp [(-18,0), (0,3), (18,6), (0,20)], tilts [0, 60, 0, 0],
+    #     endpoints [(-20,-4), (20,2)], max_distal_tilt_deg=45.0 -> origin & 50/50 SE(3) 1000 mm MUST FAIL (60.0 deg)
+    oblique_4 = (
+        _ra_site("M-R", -18.0, 0.0, tilt_deg=0.0),
+        _ra_site("M-MID", 0.0, 3.0, tilt_deg=60.0),
+        _ra_site("M-L", 18.0, 6.0, tilt_deg=0.0),
+        _ra_site("ANT", 0.0, 20.0, tilt_deg=0.0),
+    )
+    ends_oblique = (_ra_end(-20.0, -4.0), _ra_end(20.0, 2.0))
+    ref = evaluate_full_arch_ap_spread_qc(
+        oblique_4,
+        occlusal_axis_lps=occ0,
+        anterior_dir_lps=ant0,
+        cantilever_endpoints_lps=ends_oblique,
+        thresholds=thr,
+    )
+    assert ref.status == "FAIL"
+    assert "DISTAL_TILT_EXCEEDED" in ref.failure_reasons
+    assert ref.max_distal_tilt_deg == pytest.approx(60.0, abs=1e-11)
+    assert full_arch_ap_spread_diagnostics(ref)["status"] == "FAIL"
+
+    for perm in itertools.permutations(oblique_4):
+        got_perm = evaluate_full_arch_ap_spread_qc(
+            perm,
+            occlusal_axis_lps=occ0,
+            anterior_dir_lps=ant0,
+            cantilever_endpoints_lps=ends_oblique,
+            thresholds=thr,
+        )
+        assert got_perm == ref
+
+    for seed in range(27001, 27051):
+        rot, trans = _random_se3_1000mm(seed)
+        got = evaluate_full_arch_ap_spread_qc(
+            tuple(_transform_site(s, rot, trans) for s in oblique_4),
+            occlusal_axis_lps=rot @ occ0,
+            anterior_dir_lps=rot @ ant0,
+            cantilever_endpoints_lps=tuple(tuple(float(c) for c in (rot @ np.array(e) + trans)) for e in ends_oblique),
+            thresholds=thr,
+        )
+        assert got.status == "FAIL", f"Oblique collinear fulcrum false-PASSED on seed={seed}: {got}"
+        assert "DISTAL_TILT_EXCEEDED" in got.failure_reasons
+        assert abs(got.max_distal_tilt_deg - 60.0) < 1e-11
+        assert abs(got.ap_spread_mm - ref.ap_spread_mm) < 1e-11
+        assert abs(got.max_cantilever_mm - ref.max_cantilever_mm) < 1e-11
+        assert full_arch_ap_spread_diagnostics(got)["status"] == "FAIL"
+
+    # (b) 5-point oblique posterior chord + horizontal collinear posterior chord (bilateral & narrow unilateral)
+    multi_chords = (
+        (
+            (
+                _ra_site("S1", -18.0, 0.0),
+                _ra_site("S2", -9.0, 2.5),
+                _ra_site("S3", 0.0, 5.0, tilt_deg=60.0),
+                _ra_site("S4", 9.0, 7.5),
+                _ra_site("S5", 18.0, 10.0),
+                _ra_site("ANT", 0.0, 24.0),
+            ),
+            thr,
+        ),
+        (
+            (
+                _ra_site("S1", -18.0, 0.0),
+                _ra_site("S2", 0.0, 0.0, tilt_deg=60.0),
+                _ra_site("S3", 18.0, 0.0),
+                _ra_site("ANT", 0.0, 20.0),
+            ),
+            thr,
+        ),
+        (
+            (
+                _ra_site("S1", -2.0, 0.0),
+                _ra_site("S2", 0.0, 0.0, tilt_deg=60.0),
+                _ra_site("S3", 2.0, 0.0),
+                _ra_site("ANT", 0.0, 40.0),
+            ),
+            ApSpreadThresholds(10.0, 1.0, 15.0, 10.0, 45.0, 1.0),
+        ),
+    )
+    for idx_case, (sites_c, thr_c) in enumerate(multi_chords):
+        ref_c = evaluate_full_arch_ap_spread_qc(
+            sites_c, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, thresholds=thr_c
+        )
+        assert ref_c.status == "FAIL" and "DISTAL_TILT_EXCEEDED" in ref_c.failure_reasons
+        assert ref_c.max_distal_tilt_deg == pytest.approx(60.0, abs=1e-11)
+        for seed in range(27101 + 50 * idx_case, 27151 + 50 * idx_case):
+            rot, trans = _random_se3_1000mm(seed)
+            got_c = evaluate_full_arch_ap_spread_qc(
+                tuple(_transform_site(s, rot, trans) for s in sites_c),
+                occlusal_axis_lps=rot @ occ0,
+                anterior_dir_lps=rot @ ant0,
+                thresholds=thr_c,
+            )
+            assert got_c.status == "FAIL" and "DISTAL_TILT_EXCEEDED" in got_c.failure_reasons
+            assert abs(got_c.max_distal_tilt_deg - 60.0) < 1e-11
+            assert full_arch_ap_spread_diagnostics(got_c)["status"] == "FAIL"
+
+    # (c) Inverse non-fulcrum checks stay 50/50 PASS (0.0 deg) across SE(3) 1000 mm
+    non_fulcrum_cases = (
+        (
+            _ra_site("M-R", -18.0, 0.0, tilt_deg=0.0),
+            _ra_site("PM-R", -18.0, 10.0, tilt_deg=60.0),
+            _ra_site("ANT-R", -8.0, 20.0),
+            _ra_site("ANT-L", 8.0, 20.0),
+            _ra_site("M-L", 18.0, 0.0),
+        ),
+        (
+            _ra_site("ANT-L", -15.0, 4.9, tilt_deg=60.0),
+            _ra_site("POST", 0.0, -10.0, tilt_deg=0.0),
+            _ra_site("ANT-R", 15.0, 5.0, tilt_deg=0.0),
+        ),
+    )
+    thr_nf = ApSpreadThresholds(10.0, 1.0, 15.0, 100.0, 45.0, 3.0)
+    for idx_nf, sites_nf in enumerate(non_fulcrum_cases):
+        ref_nf = evaluate_full_arch_ap_spread_qc(
+            sites_nf, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, thresholds=thr_nf
+        )
+        assert ref_nf.status == "PASS" and ref_nf.max_distal_tilt_deg == pytest.approx(0.0, abs=1e-11)
+        for seed in range(27301 + 50 * idx_nf, 27351 + 50 * idx_nf):
+            rot, trans = _random_se3_1000mm(seed)
+            got_nf = evaluate_full_arch_ap_spread_qc(
+                tuple(_transform_site(s, rot, trans) for s in sites_nf),
+                occlusal_axis_lps=rot @ occ0,
+                anterior_dir_lps=rot @ ant0,
+                thresholds=thr_nf,
+            )
+            assert got_nf.status == "PASS"
+            assert got_nf.max_distal_tilt_deg == pytest.approx(0.0, abs=1e-11)
+
+
+def test_28_r5_p2_1r3_standalone_guard_compact_raw_and_stat_prefix_f06_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sites = _all_on_4_sites()
+    thr = _default_thresholds()
+    qc_ok = evaluate_full_arch_ap_spread_qc(
+        sites, occlusal_axis_lps=(0.0, 0.0, 1.0), anterior_dir_lps=(0.0, -1.0, 0.0), thresholds=thr
+    )
+    monkeypatch.setitem(sys.modules, "ivn.phi_f06_guard", None)
+
+    r5_blocked = (
+        "HUraw",
+        "GVraw",
+        "huraw",
+        "gvraw",
+        "HU_raw",
+        "GV_raw",
+        "SITEhuraw",
+        "SITEgvraw",
+        "850HUraw",
+        "GVraw850",
+        "rawhu",
+        "rawgv",
+        "meanhu",
+        "meangv",
+        "minhu",
+        "mingv",
+        "maxhu",
+        "maxgv",
+        "avghu",
+        "avggv",
+        "stdhu",
+        "stdgv",
+        "medhu",
+        "medgv",
+        "medianhu",
+        "mediangv",
+        "valhu",
+        "valgv",
+        "valuehu",
+        "valuegv",
+        "calhu",
+        "calgv",
+        "bonehu",
+        "bonegv",
+        "scorehu",
+        "scoregv",
+        "\u029c\u1d1craw",
+        "\u0262\u1d20raw",
+        "mean\u029c\u1d1c",
+        "max\u0262\u1d20",
+    )
+    for bad in r5_blocked:
+        with pytest.raises(ApSpreadQCError) as e1:
+            ArchImplantSite(bad, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+        assert bad not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(ApSpreadQCError) as e2:
+            evaluate_full_arch_ap_spread_qc(
+                sites,
+                occlusal_axis_lps=(0.0, 0.0, 1.0),
+                anterior_dir_lps=(0.0, -1.0, 0.0),
+                thresholds=thr,
+                case_tag=bad,
+            )
+        assert bad not in str(e2.value) and e2.value.__cause__ is None
+
+        with pytest.raises(ApSpreadStepError) as e3:
+            full_arch_ap_spread_diagnostics(qc_ok, case_tag=bad)
+        assert bad not in str(e3.value) and e3.value.__cause__ is None
+
+    clean_r5 = (
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "H\u00e0m tr\u00ean: r\u0103ng 16",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_1",
+        "chu_1",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "\u0111\u1ed9_nghi\u00eang_30",
+        "v\u1ecb_tr\u00ed_36",
+        "m\u00e1ng_h\u01b0\u1edbng_d\u1eabn",
+        "ca_m\u1eabu_1",
+        "exam_1",
+        "record",
+        "coord",
+        "accord",
+        "adobe",
+        "3D",
+        "IMP-46",
+        "Site-11.A",
+        "QUAD-1",
+    )
+    for ok_lbl in clean_r5:
+        s = ArchImplantSite(ok_lbl, (-8.0, -10.0, 0.0), (0.0, 0.0, -1.0))
+        assert s.site_id == ok_lbl
+        diag = full_arch_ap_spread_diagnostics(qc_ok, case_tag=ok_lbl)
+        assert diag["case_tag"] == ok_lbl
+
+
+

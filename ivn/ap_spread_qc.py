@@ -275,7 +275,9 @@ _F06_RE = re.compile(
     r"|calibrated"
     r"|(?<![^\W\d_])h" + _F06_SEP_CLS + r"{0,3}u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?" + _F06_SEP_CLS + r"*h" + _F06_SEP_CLS + r"{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|(?<![^\W\d_])hu" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|raw|\d+)"
+    r"|hu(?:calibrated|cal|val(?:ue)?|unit|max|avg|std|median|density|bone|scale|map|score|raw)"
+    r"|(?:mean|min|max|avg|std|med(?:ian)?|val(?:ue)?|raw|cal(?:ibrated)?|bone|unit|scale|map|score)(?:hu|gv)"
     r"|h" + _F06_COMPACT_SEP_CLS + r"u\.?(?![^\W_])"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
     r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:" + _F06_SEP_CLS + r"*\d+|(?![A-Za-z])))"
@@ -283,7 +285,7 @@ _F06_RE = re.compile(
     r"|(?<![^\W\d_])g" + _F06_SEP_CLS + r"{0,3}v(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?" + _F06_SEP_CLS + r"*g" + _F06_SEP_CLS + r"{0,3}v(?![^\W\d_])"
     r"|g" + _F06_COMPACT_SEP_CLS + r"v(?![^\W_])"
-    r"|gv" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|gv" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|raw|\d+)"
     r"|(?<![^\W\d_])d" + _F06_SEP_CLS + r"{0,4}[1-5](?![^\W_])"
     r"|(?<=[A-HJ-Za-hj-z])d[1-5](?![^\W_])"
     r")",
@@ -1156,7 +1158,13 @@ def evaluate_full_arch_ap_spread_qc(
             r1, a1 = curve[j + 1]
             if r0 <= r_val <= r1:
                 dr = r1 - r0
-                return min(a0, a1) if dr == 0.0 else a0 + ((r_val - r0) / dr) * (a1 - a0)
+                if dr == 0.0:
+                    return min(a0, a1)
+                if r_val == r0:
+                    return a0
+                if r_val == r1:
+                    return a1
+                return a0 + ((r_val - r0) / dr) * (a1 - a0)
         return curve[-1][1]
 
     def _dist_to_clamped_curve(q: Tuple[float, float], curve: Sequence[Tuple[float, float]]) -> float:
@@ -1193,10 +1201,10 @@ def evaluate_full_arch_ap_spread_qc(
         r_vals_h = [pts_2d[idx][0] for idx in hull_idx]
         a_vals_h = [pts_2d[idx][1] for idx in hull_idx]
         r_span_h = max(r_vals_h) - min(r_vals_h)
-        a_min_h = min(a_vals_h)
-        a_max_h = max(a_vals_h)
+        a_min_h = min(p[1] for p in pts_2d)
+        a_max_h = max(p[1] for p in pts_2d)
         a_span_h = a_max_h - a_min_h
-        min_a_site_indices = [idx for idx in hull_idx if pts_2d[idx][1] <= a_min_h + 1e-9]
+        min_a_site_indices = [idx for idx, p in enumerate(pts_2d) if p[1] <= a_min_h + 1e-6]
 
         if a_span_h <= 1e-9:
             n_hull = 0
@@ -1246,9 +1254,10 @@ def evaluate_full_arch_ap_spread_qc(
 
                 for idx in min_a_site_indices:
                     fulcrum_site_indices.add(idx)
-                if beta_eff > 0.0:
-                    for j, idx in enumerate(lh_idx):
-                        if a_k[j] < a_max_h - 1e-6 and pts_2d[idx][1] <= a_k[j] + 1e-6:
+                if beta_eff > 1e-12:
+                    for idx, (r_p, a_p) in enumerate(pts_2d):
+                        a_env = _eval_clamped_curve(r_p, curve_k)
+                        if a_env < a_max_h - 1e-6 and a_p <= a_env + 1e-6:
                             fulcrum_site_indices.add(idx)
 
                 best_ap = 0.0
