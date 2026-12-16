@@ -81,8 +81,10 @@ from ivn.cost import (
     load_price_catalog,
 )
 from ivn.decision.model import Candidate, ImplantPlan
+from ivn.geom.batch import BatchClearanceEvaluator
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
+    _DEFAULT_SURFACE_STEP_MM,
     CroppedOccupancy,
     Implant,
     clearance_to_structure,
@@ -101,6 +103,7 @@ from ivn.knowledge.corrections import angle_deg
 from ivn.safety_link import (
     OPTIONAL_SAFETY_METRIC_NAMES,
     SafetyLinkConfig,
+    _cap_effective_mm,
     _resolve_envelope_dims,
     drill_envelope_diameter_mm,
     drill_tip_extent_mm,
@@ -165,12 +168,13 @@ class AdapterError(Exception):
     """Raised fail-closed when structural adapter inputs or configuration are invalid."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False, eq=False)
 class AdapterMeasurementConfig:
     """Mandatory measurement parameters for ``build_candidate`` (NO clinical defaults).
 
-    All fields are required (``THAM_SO_MO``) and must be supplied explicitly by
-    the caller / clinician-approved configuration:
+    All 4 core fields are required (``THAM_SO_MO``) and must be supplied explicitly by
+    the caller / clinician-approved configuration; ``surface_step_mm`` is an optional
+    numerical surface-sampling resolution (default ``0.1 mm``, matching ``ivn.planner``):
 
     Attributes:
         error_budget_mm: Mandatory non-negative safety/error budget in mm
@@ -193,6 +197,53 @@ class AdapterMeasurementConfig:
     min_wall_mm: float
     bl_dir_lps: tuple[float, float, float]
     depths_mm: tuple[float, ...]
+
+    def __init__(
+        self,
+        error_budget_mm: float,
+        min_wall_mm: float,
+        bl_dir_lps: tuple[float, float, float],
+        depths_mm: tuple[float, ...],
+        surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
+    ) -> None:
+        object.__setattr__(self, "error_budget_mm", error_budget_mm)
+        object.__setattr__(self, "min_wall_mm", min_wall_mm)
+        object.__setattr__(self, "bl_dir_lps", bl_dir_lps)
+        object.__setattr__(self, "depths_mm", depths_mm)
+        object.__setattr__(self, "surface_step_mm", surface_step_mm)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, AdapterMeasurementConfig):
+            return NotImplemented
+        return (
+            self.error_budget_mm,
+            self.min_wall_mm,
+            self.bl_dir_lps,
+            self.depths_mm,
+            self.surface_step_mm,
+        ) == (
+            other.error_budget_mm,
+            other.min_wall_mm,
+            other.bl_dir_lps,
+            other.depths_mm,
+            other.surface_step_mm,
+        )
+
+    def __hash__(self) -> int:
+        return hash((
+            self.error_budget_mm,
+            self.min_wall_mm,
+            self.bl_dir_lps,
+            self.depths_mm,
+            self.surface_step_mm,
+        ))
+
+    def __repr__(self) -> str:
+        return (
+            f"AdapterMeasurementConfig(error_budget_mm={self.error_budget_mm!r}, "
+            f"min_wall_mm={self.min_wall_mm!r}, bl_dir_lps={self.bl_dir_lps!r}, "
+            f"depths_mm={self.depths_mm!r}, surface_step_mm={self.surface_step_mm!r})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -467,17 +518,63 @@ def _cylinder_in_fov_analytic(
     return math.isfinite(gap_mm) and gap_mm >= -1e-12
 
 
-def _implant_in_fov(imp: Implant, volume: Volume, *, inv_affine: np.ndarray | None = None) -> bool:
+def _implant_in_fov(
+    imp: Implant,
+    volume: Volume,
+    *,
+    inv_affine: np.ndarray | None = None,
+    surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
+) -> bool:
     inv_aff = np.linalg.inv(volume.affine) if inv_affine is None else inv_affine
     if not _cylinder_in_fov_analytic(
         imp.entry_lps, imp.apex_lps, 0.5 * imp.diameter_mm, volume.data.shape, inv_aff
     ):
         return False
-    pts = implant_surface_points(imp)
+    pts = implant_surface_points(imp, step_mm=surface_step_mm)
     ijk = volume.lps_to_index(pts)
     nk, nj, ni = volume.data.shape
     shape_max = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
     return bool(np.all(ijk >= -1e-12) and np.all(ijk <= shape_max + 1e-12))
+
+
+def _eval_structure_clearance(
+    imp: Implant,
+    struct_lm: LabelMap,
+    volume: Volume,
+    *,
+    error_budget_mm: float,
+    structure_name: str,
+    surface_step_mm: float,
+    evaluator_cache: dict[str, BatchClearanceEvaluator],
+) -> dict[str, Any]:
+    """Evaluate K7 risk-structure clearance at ``surface_step_mm`` (exact parity with ``ivn.planner``)."""
+    if math.isclose(surface_step_mm, _DEFAULT_SURFACE_STEP_MM, rel_tol=0.0, abs_tol=1e-12):
+        return clearance_to_structure(
+            imp,
+            struct_lm,
+            volume,
+            error_budget_mm=error_budget_mm,
+            structure_name=structure_name,
+        )
+    ev = evaluator_cache.get(structure_name)
+    if ev is None:
+        nk, nj, ni = volume.data.shape
+        ev = BatchClearanceEvaluator(
+            struct_lm,
+            volume,
+            ((0, 0, 0), (ni, nj, nk)),
+            structure_name=structure_name,
+        )
+        evaluator_cache[structure_name] = ev
+    pts = implant_surface_points(imp, step_mm=surface_step_mm)
+    ijk = volume.lps_to_index(pts)
+    return ev.measure(
+        imp,
+        error_budget_mm=error_budget_mm,
+        surface_pts=pts,
+        ijk_pts=ijk,
+        surface_step_mm=surface_step_mm,
+    )
 
 
 def _clean_float(value: float | None) -> float | None:
@@ -567,6 +664,7 @@ def build_candidate(
     apex_diameter_mm: float | None = None,
     platform_diameter_mm: float | None = None,
     collar_height_mm: float | None = None,
+    surface_step_mm: float | None = None,
 ) -> Candidate:
     """Measure canonical anatomical, prosthetic, and cost metrics for one ``ImplantPlan``.
 
@@ -615,6 +713,24 @@ def build_candidate(
     if not math.isfinite(bl_perp_norm) or bl_perp_norm <= 1e-9:
         raise AdapterError("config.bl_dir_lps: orthogonal projection perpendicular to plan.axis_lps is zero")
     depths_mm = _require_depths(config.depths_mm)
+    cfg_surface_step_mm = _require_finite_float(
+        getattr(config, "surface_step_mm", _DEFAULT_SURFACE_STEP_MM),
+        "config.surface_step_mm",
+        strictly_greater_than=0.0,
+    )
+    if surface_step_mm is not None:
+        arg_surface_step_mm = _require_finite_float(
+            surface_step_mm, "surface_step_mm", strictly_greater_than=0.0
+        )
+        if not math.isclose(
+            cfg_surface_step_mm, _DEFAULT_SURFACE_STEP_MM, rel_tol=0.0, abs_tol=1e-12
+        ) and not math.isclose(arg_surface_step_mm, cfg_surface_step_mm, rel_tol=1e-9, abs_tol=1e-9):
+            raise AdapterError(
+                f"surface_step_mm ({arg_surface_step_mm}) conflicts with config.surface_step_mm ({cfg_surface_step_mm})"
+            )
+        eff_surface_step_mm = arg_surface_step_mm
+    else:
+        eff_surface_step_mm = cfg_surface_step_mm
 
     valid_ideal_axis: tuple[float, float, float] | None = (
         _require_vec3(ideal_axis_lps, "ideal_axis_lps", require_nonzero=True)
@@ -684,9 +800,12 @@ def build_candidate(
         diameter_mm=env_diameter_mm,
         catalog_ref=plan.catalog_ref,
     )
-    body_in_fov = _implant_in_fov(imp, volume, inv_affine=inv_affine)
+    body_in_fov = _implant_in_fov(
+        imp, volume, inv_affine=inv_affine, surface_step_mm=eff_surface_step_mm
+    )
     computed: dict[str, float | int | bool | None] = {}
     disc_candidates: list[float] = []
+    evaluator_cache: dict[str, BatchClearanceEvaluator] = {}
 
     # 3. Risk-structure clearances & collisions via ivn.geom.geometry.clearance_to_structure.
     canal_lm_validated: LabelMap | None = None
@@ -713,20 +832,26 @@ def build_candidate(
             computed[k_col] = None
             continue
         try:
-            clr_res = clearance_to_structure(
+            clr_res = _eval_structure_clearance(
                 imp,
                 struct_lm,
                 volume,
                 error_budget_mm=error_budget_mm,
                 structure_name=struct_name,
+                surface_step_mm=eff_surface_step_mm,
+                evaluator_cache=evaluator_cache,
             )
         except GeometryError:
             computed[k_val] = None
             computed[k_eff] = None
             computed[k_col] = None
         else:
-            computed[k_val] = _clean_float(float(clr_res["value_mm"]))
-            computed[k_eff] = _clean_float(float(clr_res["value_after_budget_mm"]))
+            raw_val = float(clr_res["value_mm"])
+            raw_eff = _cap_effective_mm(
+                raw_val, float(clr_res["value_after_budget_mm"]), error_budget_mm
+            )
+            computed[k_val] = _clean_float(raw_val)
+            computed[k_eff] = _clean_float(raw_eff)
             computed[k_col] = bool(clr_res["collision"])
             clr_disc = _clean_float(float(clr_res["discretization_mm"]))
             if clr_disc is not None:
@@ -880,74 +1005,89 @@ def build_candidate(
     # 7b. K10 opt-in safety metrics (single source: ivn.safety_link, shared with the planner).
     if requested_optional:
         mask_canal_supplied = masks.get("mandibular_canal") is not None
-        drill_mask_enabled = bool(
-            mask_canal_supplied
-            and safety is not None
-            and safety.canal is not None
-            and safety.canal.drill is not None
+        drill_enabled = bool(
+            safety is not None and safety.canal is not None and safety.canal.drill is not None
         )
+        drill_mask_enabled = bool(mask_canal_supplied and drill_enabled)
+        drill_in_fov = True
+        drill_imp: Implant | None = None
+        if drill_enabled:
+            assert safety is not None and safety.canal is not None and safety.canal.drill is not None
+            drill_cfg = safety.canal.drill
+            drill_ext, _ = drill_tip_extent_mm(plan, drill_cfg)
+            if drill_ext is not None:
+                drill_diam = drill_envelope_diameter_mm(
+                    plan,
+                    drill_cfg,
+                    apex_diameter_mm=resolved_apex_mm,
+                    platform_diameter_mm=resolved_plat_mm,
+                )
+                p = plan.platform_lps
+                ax = plan.axis_lps
+                drill_apex_lps = (
+                    p[0] + ax[0] * drill_ext,
+                    p[1] + ax[1] * drill_ext,
+                    p[2] + ax[2] * drill_ext,
+                )
+                drill_imp = Implant(
+                    entry_lps=p,
+                    apex_lps=drill_apex_lps,
+                    diameter_mm=drill_diam,
+                    catalog_ref=plan.catalog_ref,
+                )
+                # AUDIT-V2164R P1-1: Check drill-tip FOV containment unconditionally whenever drill safety
+                # is enabled — even on path-only cases with mandibular_canal mask absent.
+                drill_in_fov = _implant_in_fov(
+                    drill_imp, volume, inv_affine=inv_affine, surface_step_mm=eff_surface_step_mm
+                )
+
         dm_val: float | None = None
         dm_eff: float | None = None
         dm_col: bool | None = None
-        if drill_mask_enabled:
-            assert safety is not None and safety.canal is not None and safety.canal.drill is not None
+        if drill_mask_enabled and drill_in_fov and drill_imp is not None:
             canal_lm = (
                 canal_lm_validated
                 if canal_lm_checked
                 else _get_valid_label_map(masks, "mandibular_canal", volume, require_non_empty=True)
             )
             if canal_lm is not None:
-                drill_cfg = safety.canal.drill
-                drill_ext, _ = drill_tip_extent_mm(plan, drill_cfg)
-                if drill_ext is not None:
-                    drill_diam = drill_envelope_diameter_mm(
-                        plan,
-                        drill_cfg,
-                        apex_diameter_mm=resolved_apex_mm,
-                        platform_diameter_mm=resolved_plat_mm,
+                try:
+                    d_clr = _eval_structure_clearance(
+                        drill_imp,
+                        canal_lm,
+                        volume,
+                        error_budget_mm=error_budget_mm,
+                        structure_name="mandibular_canal",
+                        surface_step_mm=eff_surface_step_mm,
+                        evaluator_cache=evaluator_cache,
                     )
-                    p = plan.platform_lps
-                    ax = plan.axis_lps
-                    drill_apex_lps = (
-                        p[0] + ax[0] * drill_ext,
-                        p[1] + ax[1] * drill_ext,
-                        p[2] + ax[2] * drill_ext,
+                except GeometryError:
+                    dm_val, dm_eff, dm_col = None, None, None
+                else:
+                    d_raw_val = float(d_clr["value_mm"])
+                    d_raw_eff = _cap_effective_mm(
+                        d_raw_val, float(d_clr["value_after_budget_mm"]), error_budget_mm
                     )
-                    drill_imp = Implant(
-                        entry_lps=p,
-                        apex_lps=drill_apex_lps,
-                        diameter_mm=drill_diam,
-                        catalog_ref=plan.catalog_ref,
-                    )
-                    if _implant_in_fov(drill_imp, volume, inv_affine=inv_affine):
-                        try:
-                            d_clr = clearance_to_structure(
-                                drill_imp,
-                                canal_lm,
-                                volume,
-                                error_budget_mm=error_budget_mm,
-                                structure_name="mandibular_canal",
-                            )
-                        except GeometryError:
-                            dm_val, dm_eff, dm_col = None, None, None
-                        else:
-                            dm_val = _clean_float(float(d_clr["value_mm"]))
-                            dm_eff = _clean_float(float(d_clr["value_after_budget_mm"]))
-                            dm_col = bool(d_clr["collision"])
-                            d_disc = _clean_float(float(d_clr["discretization_mm"]))
-                            if d_disc is not None:
-                                disc_candidates.append(d_disc)
+                    dm_val = _clean_float(d_raw_val)
+                    dm_eff = _clean_float(d_raw_eff)
+                    dm_col = bool(d_clr["collision"])
+                    d_disc = _clean_float(float(d_clr["discretization_mm"]))
+                    if d_disc is not None:
+                        disc_candidates.append(d_disc)
 
         sm = measure_safety(
             plan,
             safety,  # type: ignore[arg-type]
             error_budget_mm=error_budget_mm,
-            mask_canal_effective_mm=computed.get("clearance_canal_effective_mm"),
+            mask_canal_mm=computed.get("clearance_canal_mm") if mask_canal_supplied else None,
+            mask_canal_effective_mm=computed.get("clearance_canal_effective_mm") if mask_canal_supplied else None,
+            mask_canal_collision=computed.get("collision_canal") if mask_canal_supplied else None,  # type: ignore[arg-type]
             mask_canal_supplied=mask_canal_supplied,
             drill_mask_canal_mm=dm_val,
             drill_mask_canal_effective_mm=dm_eff,
             drill_mask_canal_collision=dm_col,
             drill_mask_canal_supplied=drill_mask_enabled,
+            drill_in_fov=drill_in_fov,
             apex_diameter_mm=resolved_apex_mm,
             platform_diameter_mm=resolved_plat_mm,
             collar_height_mm=resolved_collar_mm,

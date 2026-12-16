@@ -18,6 +18,7 @@ from scipy.spatial.transform import Rotation
 import ivn
 from ivn.canal import CanalPath
 from ivn.catalog import CatalogItem, CatalogReview, HandpiecePreset, ReviewedImplant, ReviewedSleeve, load_catalog
+from ivn.catalog_select import ParametricImplantSpec
 from ivn.decision import Constraint, DecisionConfig, Objective, decide
 from ivn.decision.adapter import (
     AdapterError,
@@ -27,7 +28,7 @@ from ivn.decision.adapter import (
 from ivn.decision.model import Candidate, ImplantPlan
 from ivn.geom import phantom as P
 from ivn.geom.dicom_io import Volume, load_series
-from ivn.geom.geometry import CanalContinuity
+from ivn.geom.geometry import CanalContinuity, Implant, conservative_clearance_bound_mm
 from ivn.geom.grid import LabelMap
 from ivn.guide import DrillKitSpec, SleeveSpec
 from ivn.multi_implant import ImplantSolid
@@ -43,6 +44,7 @@ from ivn.planner import (
     plan_with_diagnostics,
 )
 from ivn.safety_link import (
+    PAIR_METRICS,
     CanalSafetyConfig,
     DrillSafetyConfig,
     PairSafetyConfig,
@@ -1538,3 +1540,507 @@ def test_12_v2168_p0_02_wider_coronal_collar_canal_path_pairs_and_adapter() -> N
         assert sm_t.metrics["clearance_canal_path_mm"] == pytest.approx(sm_col_in.metrics["clearance_canal_path_mm"], abs=1e-5), seed
         assert sm_t.metrics["pair_overlap"] is True, seed
         assert sm_t.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9), seed
+
+
+# =============================================================================
+# 13. AUDIT-V2164R P0-1: Short-Body Flared Collar Never Undercuts Intermediate Section
+# =============================================================================
+
+
+def test_13_audit_v2164r_p0_1_short_body_flared_collar_never_undercuts_and_se3_invariance() -> None:
+    """Exact AUDIT-V2164R P0-1 repro: Ø8 H=9.9995 on Ø4 L10 apex Ø2 vs neighbor (13.8, 10, 14) -> overlap=True, rejected."""
+    vol = _make_volume()
+    plan = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    cons_pair = (
+        Constraint("V0", "pair_violation_count", "==", 0, source="synthetic-test"),
+        Constraint("V1", "pair_overlap", "==", False, source="synthetic-test"),
+    )
+
+    # Independent analytic radius check at depth 9.0 mm (z = 14.0): 4 - 2*9/9.9995 = 2.199910 -> 0.399910 mm overlap!
+    spec = ParametricImplantSpec(4.0, 2.0, 10.0, collar_height_mm=9.9995, platform_diameter_mm=8.0)
+    r_d9 = spec.radius_at_depth(9.0)
+    assert r_d9 == pytest.approx(4.0 - 2.0 * 9.0 / 9.9995, abs=1e-12)
+    assert (r_d9 + 2.0) - 3.8 == pytest.approx(0.399910, abs=1e-6)
+
+    neighbor_hit = ImplantSolid.cylinder("nb_p01", (13.8, 10.0, 14.0), (0.0, 0.0, 1.0), 6.0, 4.0)
+    sc_hit = SafetyLinkConfig(pairs=PairSafetyConfig((neighbor_hit,), 0.05, 20.0))
+
+    for hc in (9.998, 9.999, 9.9995, 9.99999):
+        sm = measure_safety(
+            plan, sc_hit, error_budget_mm=0.0,
+            apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=hc,
+        )
+        ac = build_candidate(
+            "probe", plan, vol, {}, metric_names=PAIR_METRICS, config=_adapter_cfg(error_budget_mm=0.0),
+            safety=sc_hit, apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=hc,
+        )
+        for m, cand in ((sm.metrics, Candidate("probe", plan, sm.metrics)), (ac.metrics, ac)):
+            assert m["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9), hc
+            assert m["pair_overlap"] is True, hc
+            assert m["pair_violation_count"] >= 1, hc
+            assert _decide_single(cand, cons_pair, "pair_min_surface_distance_mm").presented == [], hc
+
+    # Symmetric micro-collar (hc=0.0005 <= 1e-3) with narrow platform Ø2, body Ø4, apex Ø2 vs neighbor at depth 0.5
+    neighbor_coronal = ImplantSolid.cylinder("nb_cor", (13.9, 10.0, 5.5), (0.0, 0.0, 1.0), 6.0, 4.0)
+    sc_cor = SafetyLinkConfig(pairs=PairSafetyConfig((neighbor_coronal,), 0.05, 20.0))
+    sm_micro_col = measure_safety(
+        plan, sc_cor, error_budget_mm=0.0,
+        apex_diameter_mm=2.0, platform_diameter_mm=2.0, collar_height_mm=0.0005,
+    )
+    assert sm_micro_col.metrics["pair_overlap"] is True
+    assert sm_micro_col.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9)
+    assert sm_micro_col.metrics["pair_violation_count"] >= 1
+
+    # Micro-implant (1e-3 < plan_len <= 2e-3) where both hc and body_len are <= 1e-3
+    micro_plan = ImplantPlan("standard", 4.0, 1.5e-3, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    sc_at_5 = SafetyLinkConfig(
+        pairs=PairSafetyConfig((ImplantSolid.cylinder("nb_5", (15.0, 10.0, 5.0), (0.0, 0.0, 1.0), 6.0, 4.0),), 0.05, 20.0)
+    )
+    sm_both_micro = measure_safety(
+        micro_plan, sc_at_5, error_budget_mm=0.0,
+        apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=0.75e-3,
+    )
+    assert sm_both_micro.metrics["pair_overlap"] is True
+    assert sm_both_micro.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9)
+
+    # Unrepresentable sub-SIZE_MIN_MM total implant length fails closed to None (and rejected by decide)
+    sub_min_plan = ImplantPlan("standard", 4.0, 0.5e-3, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    sm_sub_min = measure_safety(
+        sub_min_plan, sc_cor, error_budget_mm=0.0,
+        apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=0.25e-3,
+    )
+    for k in PAIR_METRICS:
+        assert sm_sub_min.metrics[k] is None
+    assert _decide_single(Candidate("probe", sub_min_plan, sm_sub_min.metrics), cons_pair, "pair_min_surface_distance_mm").presented == []
+
+    # External non-overlapping control neighbor at (14.5, 10, 14) -> ~0.30 mm gap (> 0.05 mm), presented=['probe']!
+    neighbor_clear = ImplantSolid.cylinder("nb_clr", (14.5, 10.0, 14.0), (0.0, 0.0, 1.0), 6.0, 4.0)
+    sc_clear = SafetyLinkConfig(pairs=PairSafetyConfig((neighbor_clear,), 0.05, 20.0))
+    ac_clear = build_candidate(
+        "probe", plan, vol, {}, metric_names=PAIR_METRICS, config=_adapter_cfg(error_budget_mm=0.0),
+        safety=sc_clear, apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=9.9995,
+    )
+    assert ac_clear.metrics["pair_overlap"] is False
+    assert ac_clear.metrics["pair_violation_count"] == 0
+    assert ac_clear.metrics["pair_min_surface_distance_mm"] > 0.25
+    assert _decide_single(ac_clear, cons_pair, "pair_min_surface_distance_mm").presented == ["probe"]
+
+    # 6-seed SE(3) 1000 mm rigid invariance for P0-1
+    base_aff = np.diag([0.25, 0.25, 0.25, 1.0])
+    for seed in range(6):
+        rot, trans = _se3_transform(3101 + seed, t_norm=1000.0)
+        se3 = np.eye(4, dtype=np.float64)
+        se3[:3, :3], se3[:3, 3] = rot, trans
+        vol_t = _make_volume(se3 @ base_aff)
+        p_t = tuple((rot @ np.array([10.0, 10.0, 5.0]) + trans).tolist())
+        ax_t = tuple((rot @ np.array([0.0, 0.0, 1.0])).tolist())
+        bl_t = tuple((rot @ np.array([1.0, 0.0, 0.0])).tolist())
+        nb_p = tuple((rot @ np.array([13.8, 10.0, 14.0]) + trans).tolist())
+        plan_t = ImplantPlan("standard", 4.0, 10.0, p_t, ax_t, "none", catalog_ref="r")
+        sc_t = SafetyLinkConfig(pairs=PairSafetyConfig((ImplantSolid.cylinder("nb", nb_p, ax_t, 6.0, 4.0),), 0.05, 20.0))
+        ac_t = build_candidate(
+            "probe", plan_t, vol_t, {}, metric_names=PAIR_METRICS,
+            config=_adapter_cfg(error_budget_mm=0.0, bl_dir_lps=bl_t),
+            safety=sc_t, apex_diameter_mm=2.0, platform_diameter_mm=8.0, collar_height_mm=9.9995,
+        )
+        assert ac_t.metrics["pair_overlap"] is True, seed
+        assert ac_t.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9), seed
+        assert ac_t.metrics["pair_violation_count"] >= 1, seed
+
+
+# =============================================================================
+# 14. AUDIT-V2164R P0-2: Positive Collar Preserved Independently of Platform Flare
+# =============================================================================
+
+
+def test_14_audit_v2164r_p0_2_positive_collar_preserved_without_platform_flare_and_se3_invariance() -> None:
+    """Exact AUDIT-V2164R P0-2 repro: H=2, apex=2 on Ø4 L10 with platform=4/None/3.5/4+5e-10 vs (13.9, 10, 7)."""
+    vol = _make_volume()
+    plan = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    cons_pair = (
+        Constraint("V0", "pair_violation_count", "==", 0, source="synthetic-test"),
+        Constraint("V1", "pair_overlap", "==", False, source="synthetic-test"),
+    )
+    neighbor_hit = ImplantSolid.cylinder("nb_p02", (13.9, 10.0, 7.0), (0.0, 0.0, 1.0), 6.0, 4.0)
+    sc_hit = SafetyLinkConfig(pairs=PairSafetyConfig((neighbor_hit,), 0.05, 20.0))
+
+    for plat_v in (4.0, None, 3.5, 4.0000000005, 4.000000002):
+        spec = ParametricImplantSpec(4.0, 2.0, 10.0, collar_height_mm=2.0, platform_diameter_mm=plat_v)
+        assert spec.radius_at_depth(2.0) == pytest.approx(2.0, abs=1e-12)
+        sm = measure_safety(
+            plan, sc_hit, error_budget_mm=0.0,
+            apex_diameter_mm=2.0, platform_diameter_mm=plat_v, collar_height_mm=2.0,
+        )
+        ac = build_candidate(
+            "probe", plan, vol, {}, metric_names=PAIR_METRICS, config=_adapter_cfg(error_budget_mm=0.0),
+            safety=sc_hit, apex_diameter_mm=2.0, platform_diameter_mm=plat_v, collar_height_mm=2.0,
+        )
+        for m, cand in ((sm.metrics, Candidate("probe", plan, sm.metrics)), (ac.metrics, ac)):
+            assert m["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9), plat_v
+            assert m["pair_overlap"] is True, plat_v
+            assert m["pair_violation_count"] >= 1, plat_v
+            assert _decide_single(cand, cons_pair, "pair_min_surface_distance_mm").presented == [], plat_v
+
+    # Auto-read from CatalogReview item when platform_diameter_mm is None/4.0 and collar_height_mm=2.0
+    class _EqualCollarItem:
+        ref = "r"
+        diameter_mm = 4.0
+        apex_diameter_mm = 2.0
+        length_mm = 10.0
+        platform_diameter_mm = None
+        collar_height_mm = 2.0
+
+        def matches(self, p):
+            return (self.ref, self.diameter_mm, self.length_mm) == (p.catalog_ref, p.diameter_mm, p.length_mm)
+
+    sc_rev = SafetyLinkConfig(
+        pairs=PairSafetyConfig((neighbor_hit,), 0.05, 20.0),
+        catalog_review=CatalogReview("1", (), (_EqualCollarItem(),), (), None, None),  # type: ignore[arg-type]
+    )
+    ac_rev = build_candidate(
+        "probe", plan, vol, {}, metric_names=PAIR_METRICS, config=_adapter_cfg(error_budget_mm=0.0), safety=sc_rev
+    )
+    assert ac_rev.metrics["pair_overlap"] is True
+    assert ac_rev.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9)
+
+    # Narrower platform_diameter_mm=3.5 without positive collar_height_mm also fails closed
+    for bad_h in (None, 0.0):
+        with pytest.raises(SafetyLinkError, match="collar_height_mm"):
+            measure_safety(plan, sc_hit, error_budget_mm=0.0, platform_diameter_mm=3.5, collar_height_mm=bad_h)
+
+    # Clear neighbor at (14.1, 10, 7) -> exact 0.1 mm gap (> 0.05 mm), presented=['probe']
+    neighbor_clear = ImplantSolid.cylinder("nb_p02_clr", (14.1, 10.0, 7.0), (0.0, 0.0, 1.0), 6.0, 4.0)
+    sc_clear = SafetyLinkConfig(pairs=PairSafetyConfig((neighbor_clear,), 0.05, 20.0))
+    ac_clear = build_candidate(
+        "probe", plan, vol, {}, metric_names=PAIR_METRICS, config=_adapter_cfg(error_budget_mm=0.0),
+        safety=sc_clear, apex_diameter_mm=2.0, platform_diameter_mm=4.0, collar_height_mm=2.0,
+    )
+    assert ac_clear.metrics["pair_overlap"] is False
+    assert ac_clear.metrics["pair_violation_count"] == 0
+    assert ac_clear.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.1, abs=1e-5)
+    assert _decide_single(ac_clear, cons_pair, "pair_min_surface_distance_mm").presented == ["probe"]
+
+    # 6-seed SE(3) 1000 mm rigid invariance for P0-2
+    base_aff = np.diag([0.25, 0.25, 0.25, 1.0])
+    for seed in range(6):
+        rot, trans = _se3_transform(3102 + seed, t_norm=1000.0)
+        se3 = np.eye(4, dtype=np.float64)
+        se3[:3, :3], se3[:3, 3] = rot, trans
+        vol_t = _make_volume(se3 @ base_aff)
+        p_t = tuple((rot @ np.array([10.0, 10.0, 5.0]) + trans).tolist())
+        ax_t = tuple((rot @ np.array([0.0, 0.0, 1.0])).tolist())
+        bl_t = tuple((rot @ np.array([1.0, 0.0, 0.0])).tolist())
+        nb_p = tuple((rot @ np.array([13.9, 10.0, 7.0]) + trans).tolist())
+        plan_t = ImplantPlan("standard", 4.0, 10.0, p_t, ax_t, "none", catalog_ref="r")
+        sc_t = SafetyLinkConfig(pairs=PairSafetyConfig((ImplantSolid.cylinder("nb", nb_p, ax_t, 6.0, 4.0),), 0.05, 20.0))
+        ac_t = build_candidate(
+            "probe", plan_t, vol_t, {}, metric_names=PAIR_METRICS,
+            config=_adapter_cfg(error_budget_mm=0.0, bl_dir_lps=bl_t),
+            safety=sc_t, apex_diameter_mm=2.0, platform_diameter_mm=4.0, collar_height_mm=2.0,
+        )
+        assert ac_t.metrics["pair_overlap"] is True, seed
+        assert ac_t.metrics["pair_min_surface_distance_mm"] == pytest.approx(0.0, abs=1e-9), seed
+
+
+# =============================================================================
+# 15. AUDIT-V2164R P1-1: Path-Only Drill Leaving Volume FOV Fails Closed
+# =============================================================================
+
+
+def test_15_audit_v2164r_p1_1_path_only_drill_fov_containment_and_se3_invariance() -> None:
+    """Exact AUDIT-V2164R P1-1 repro: entry (10, 10, 14) (body z=24, drill z=27 > FOV 25), P(20, 22), no mask -> None & rejected."""
+    vol = _make_volume()
+    path = CanalPath(points=np.array([[20.0, 5.0, 22.0], [20.0, 15.0, 22.0]]), radii_mm=0.25)
+    drill_cfg = DrillSafetyConfig(SleeveSpec(5.0, 6.0, 5.0, 2.0), DrillKitSpec(3.0))
+    safety = SafetyLinkConfig(canal=CanalSafetyConfig(path, drill_cfg))
+    all_names = safety.enabled_metric_names()
+
+    def _canal_rules(names: Sequence[str], lb: float = 0.5) -> list[Constraint]:
+        return [
+            Constraint(f"C_{k}", k, ">=", lb, source="synthetic-test")
+            if k.startswith("clearance_")
+            else Constraint(f"F_{k}", k, "==", False, source="synthetic-test")
+            for k in names
+        ]
+
+    # (A) Exact repro: axial drill breach z=27 > 25 with NO mask -> 4 nulls & rejected across all metric subsets!
+    plan_oob = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 14.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    ac_oob = build_candidate("probe", plan_oob, vol, {}, metric_names=all_names, config=_adapter_cfg(error_budget_mm=0.0), safety=safety)
+    assert ac_oob.metrics["clearance_drill_canal_mm"] is None
+    assert ac_oob.metrics["clearance_drill_canal_effective_mm"] is None
+    assert ac_oob.metrics["collision_drill_canal"] is None
+    assert ac_oob.metrics["clearance_canal_min_effective_mm"] is None
+    assert _decide_single(ac_oob, _canal_rules(all_names), "clearance_canal_min_effective_mm").presented == []
+
+    for sub_names in (
+        ("clearance_drill_canal_mm", "clearance_drill_canal_effective_mm", "collision_drill_canal"),
+        ("clearance_canal_min_effective_mm",),
+    ):
+        ac_sub = build_candidate("probe", plan_oob, vol, {}, metric_names=sub_names, config=_adapter_cfg(error_budget_mm=0.0), safety=safety)
+        assert all(ac_sub.metrics[k] is None for k in sub_names)
+        assert _decide_single(ac_sub, _canal_rules(sub_names), sub_names[0]).presented == []
+
+    # (B) Radial rim breach by 0.0005 mm (x=1.9995, r_drill=2.0 -> -0.0005 < 0) with NO mask -> 4 nulls & rejected!
+    plan_rim = ImplantPlan("standard", 4.0, 10.0, (1.9995, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    ac_rim = build_candidate("probe", plan_rim, vol, {}, metric_names=all_names, config=_adapter_cfg(error_budget_mm=0.0), safety=safety)
+    assert ac_rim.metrics["clearance_drill_canal_mm"] is None
+    assert ac_rim.metrics["clearance_canal_min_effective_mm"] is None
+
+    # (C) Direct measure_safety(..., drill_in_fov=False) & non-bool validation
+    sm_oob = measure_safety(plan_oob, safety, error_budget_mm=0.0, drill_in_fov=False)
+    assert sm_oob.metrics["clearance_drill_canal_mm"] is None
+    assert sm_oob.metrics["clearance_canal_min_effective_mm"] is None
+    with pytest.raises(SafetyLinkError, match="drill_in_fov"):
+        measure_safety(plan_oob, safety, error_budget_mm=0.0, drill_in_fov="no")  # type: ignore[arg-type]
+
+    # (D) In-FOV positive control: entry (10, 10, 11) (body z=21, drill z=24 <= 25), P(20, 22), no mask -> 7.75 mm & presented!
+    plan_in = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 11.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    ac_in = build_candidate("probe", plan_in, vol, {}, metric_names=all_names, config=_adapter_cfg(error_budget_mm=0.0), safety=safety)
+    assert ac_in.metrics["clearance_drill_canal_mm"] == pytest.approx(7.75, abs=1e-6)
+    assert ac_in.metrics["collision_drill_canal"] is False
+    assert ac_in.metrics["clearance_canal_min_effective_mm"] == pytest.approx(7.75, abs=1e-6)
+    assert _decide_single(ac_in, _canal_rules(all_names), "clearance_canal_min_effective_mm").presented == ["probe"]
+
+    # (E) 6-seed SE(3) 1000 mm rigid invariance for P1-1
+    base_aff = np.diag([0.25, 0.25, 0.25, 1.0])
+    for seed in range(6):
+        rot, trans = _se3_transform(3111 + seed, t_norm=1000.0)
+        se3 = np.eye(4, dtype=np.float64)
+        se3[:3, :3], se3[:3, 3] = rot, trans
+        vol_t = _make_volume(se3 @ base_aff)
+        p_t = tuple((rot @ np.array([10.0, 10.0, 14.0]) + trans).tolist())
+        ax_t = tuple((rot @ np.array([0.0, 0.0, 1.0])).tolist())
+        bl_t = tuple((rot @ np.array([1.0, 0.0, 0.0])).tolist())
+        pts_t = np.array([[20.0, 5.0, 22.0], [20.0, 15.0, 22.0]]) @ rot.T + trans
+        sc_t = SafetyLinkConfig(canal=CanalSafetyConfig(CanalPath(points=pts_t, radii_mm=0.25), drill_cfg))
+        ac_t = build_candidate(
+            "probe",
+            ImplantPlan("standard", 4.0, 10.0, p_t, ax_t, "none", catalog_ref="r"),
+            vol_t,
+            {},
+            metric_names=all_names,
+            config=_adapter_cfg(error_budget_mm=0.0, bl_dir_lps=bl_t),
+            safety=sc_t,
+        )
+        assert ac_t.metrics["clearance_drill_canal_mm"] is None, seed
+        assert ac_t.metrics["clearance_canal_min_effective_mm"] is None, seed
+
+
+# =============================================================================
+# 16. AUDIT-V2164R P1-2: Ambiguous / Malformed Duplicate CatalogReview Rows Fail Closed
+# =============================================================================
+
+
+def test_16_audit_v2164r_p1_2_catalog_review_ambiguous_or_malformed_duplicates_fail_closed() -> None:
+    """Exact AUDIT-V2164R P1-2 repro: conflicting (3, 6)/(6, 3) or malformed (3, NaN)/(NaN, 3) raise SafetyLinkError."""
+    vol = _make_volume()
+    mask = _line_mask(vol, 12.5, 14.5)
+    plan3 = ImplantPlan("standard", 3.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    cfg0 = _adapter_cfg(error_budget_mm=0.0)
+
+    bad_apex_pairs = (
+        (3.0, 6.0),
+        (6.0, 3.0),
+        (3.0, float("nan")),
+        (float("nan"), 3.0),
+        (3.0, float("inf")),
+        (3.0, -3.0),
+        (3.0, 0.0),
+        (3.0, True),
+        (3.0, np.bool_(True)),
+        (3.0, "6.0"),
+        (3.0, 10**400),
+        (3.0, None),
+    )
+    for ap0, ap1 in bad_apex_pairs:
+        rows = (ReviewedImplant("r", 3.0, ap0, 10.0), ReviewedImplant("r", 3.0, ap1, 10.0))  # type: ignore[arg-type]
+        rev = CatalogReview("1", (), rows, (), None, None)
+        sc = SafetyLinkConfig(catalog_review=rev)
+        with pytest.raises(SafetyLinkError):
+            resolve_envelope_diameter_mm(plan3, sc)
+        with pytest.raises(SafetyLinkError):
+            measure_safety(plan3, sc, error_budget_mm=0.0)
+        with pytest.raises(SafetyLinkError):
+            build_candidate(
+                "probe", plan3, vol, {"mandibular_canal": mask},
+                metric_names=("clearance_canal_mm", "collision_canal"), config=cfg0, safety=sc,
+            )
+
+    # Second row with boolean diameter_mm=True matching plan.diameter_mm=1.0 in Python
+    plan1 = ImplantPlan("standard", 1.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r1")
+    rev_bool2 = CatalogReview(
+        "1", (), (ReviewedImplant("r1", 1.0, 1.0, 10.0), ReviewedImplant("r1", True, 1.0, 10.0)), (), None, None  # type: ignore[arg-type]
+    )
+    with pytest.raises(SafetyLinkError):
+        measure_safety(plan1, SafetyLinkConfig(catalog_review=rev_bool2), error_budget_mm=0.0)
+
+    # Conflicting coronal platform/collar attributes on duplicate duck-typed rows (both orders)
+    class _DuckRow:
+        def __init__(self, plat=None, collar=None):
+            self.ref = "r"
+            self.diameter_mm = 3.0
+            self.apex_diameter_mm = 3.0
+            self.length_mm = 10.0
+            self.platform_diameter_mm = plat
+            self.collar_height_mm = collar
+
+        def matches(self, p):
+            return (self.ref, self.diameter_mm, self.length_mm) == (p.catalog_ref, p.diameter_mm, p.length_mm)
+
+    for r_pair in (
+        (_DuckRow(None, None), _DuckRow(6.0, 2.0)),
+        (_DuckRow(6.0, 2.0), _DuckRow(None, None)),
+        (_DuckRow(6.0, 1.0), _DuckRow(6.0, 2.0)),
+        (_DuckRow(None, None), _DuckRow(3.0, 2.0)),
+    ):
+        sc_duck = SafetyLinkConfig(catalog_review=CatalogReview("1", (), r_pair, (), None, None))  # type: ignore[arg-type]
+        with pytest.raises(SafetyLinkError):
+            measure_safety(plan3, sc_duck, error_budget_mm=0.0)
+
+    # Identical duplicates remain unambiguous!
+    rev_dup6 = CatalogReview("1", (), (ReviewedImplant("r", 3.0, 6.0, 10.0), ReviewedImplant("r", 3.0, 6.0, 10.0)), (), None, None)
+    ac_dup6 = build_candidate(
+        "probe", plan3, vol, {"mandibular_canal": mask},
+        metric_names=("clearance_canal_mm", "collision_canal"), config=cfg0, safety=SafetyLinkConfig(catalog_review=rev_dup6),
+    )
+    assert ac_dup6.metrics["clearance_canal_mm"] == pytest.approx(0.0, abs=1e-9)
+    assert ac_dup6.metrics["collision_canal"] is True
+
+    rev_dup3 = CatalogReview("1", (), (ReviewedImplant("r", 3.0, 3.0, 10.0), ReviewedImplant("r", 3.0, 3.0, 10.0)), (), None, None)
+    ac_dup3 = build_candidate(
+        "probe", plan3, vol, {"mandibular_canal": mask},
+        metric_names=("clearance_canal_mm", "collision_canal"), config=cfg0, safety=SafetyLinkConfig(catalog_review=rev_dup3),
+    )
+    assert ac_dup3.metrics["clearance_canal_mm"] == pytest.approx(0.497, abs=0.01)
+    assert ac_dup3.metrics["collision_canal"] is False
+
+
+# =============================================================================
+# 17. AUDIT-V2164R P2-1, P2-2 & P2-3: K7 Sampling Parity, Tip-Zero Effective & Mask Contradictions
+# =============================================================================
+
+
+def test_17_audit_v2164r_p2_1_k7_sampling_parity_p2_2_tip_zero_effective_and_p2_3_contradictory_mask_args() -> None:
+    """Closes AUDIT-V2164R P2-1 (step=0.25 parity), P2-2 (tip=0, budget=0.1234 parity) & P2-3 (contradictory mask kwargs)."""
+    vol = _make_volume()
+    bone_lm = _bone_mask(vol)
+
+    def _canal_rules(names: Sequence[str], lb: float) -> list[Constraint]:
+        return [
+            Constraint(f"C_{k}", k, ">=", lb, source="synthetic-test")
+            if k.startswith("clearance_")
+            else Constraint(f"F_{k}", k, "==", False, source="synthetic-test")
+            for k in names
+            if "canal" in k
+        ]
+
+    # --- P2-1: K7 sampling parity at surface_step_mm=0.25 vs 0.1 (entry z=5.2, M(10, 18.75), P(10, 24)) ---
+    mask_p21 = _line_mask(vol, 10.0, 18.75)
+    path_far = CanalPath(points=np.array([[10.0, 5.0, 24.0], [10.0, 15.0, 24.0]]), radii_mm=0.25)
+    sc_p21 = SafetyLinkConfig(
+        canal=CanalSafetyConfig(path_far, DrillSafetyConfig(SleeveSpec(5.0, 6.0, 5.0, 2.0), DrillKitSpec(3.0)))
+    )
+    drill_ref = Implant((10.0, 10.0, 5.2), (10.0, 10.0, 18.2), 4.0, "r")
+    assert conservative_clearance_bound_mm(drill_ref, vol.spacing, 0.25) == pytest.approx(0.610259, abs=1e-6)
+    assert conservative_clearance_bound_mm(drill_ref, vol.spacing, 0.1) == pytest.approx(0.503911, abs=1e-6)
+
+    names_p21 = ("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal") + sc_p21.enabled_metric_names()
+    for step, exp_drill_clr, exp_presented in ((0.25, 0.0, []), (0.1, 0.046, ["probe"])):
+        inp = PlannerInput(
+            case_ref=f"v2164r_p21_{int(round(step * 100))}",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=mask_p21),
+            prosthetic=ProstheticTarget(46, (10.0, 10.0, 5.2), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+            catalog=(CatalogItem("M", "X", "r", 4.0, 10.0, "standard", "P", 4.0),),
+            catalog_meta=CatalogMetadata("T", "1", REVIEWER, "s"),
+            config=PlannerConfig(
+                SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), 2),
+                MeasurementConfig("1", REVIEWER, 1.0, 0.0, surface_step_mm=step),
+                safety=sc_p21,
+            ),
+        )
+        pc = plan_with_diagnostics(inp).candidates[0]
+        cfg_step = AdapterMeasurementConfig(0.0, 1.0, (1.0, 0.0, 0.0), (0.0, 5.0, 10.0), surface_step_mm=step)
+        ac_cfg = build_candidate(
+            "probe", pc.plan, vol, {"bone": bone_lm, "mandibular_canal": mask_p21},
+            metric_names=names_p21, config=cfg_step, safety=sc_p21,
+        )
+        ac_kw = build_candidate(
+            "probe", pc.plan, vol, {"bone": bone_lm, "mandibular_canal": mask_p21},
+            metric_names=names_p21, config=_adapter_cfg(error_budget_mm=0.0), safety=sc_p21, surface_step_mm=step,
+        )
+        assert ac_cfg.metrics == ac_kw.metrics
+        for k in names_p21:
+            assert ac_cfg.metrics[k] == pc.metrics[k], (step, k)
+        assert ac_cfg.metrics["clearance_drill_canal_mm"] == pytest.approx(exp_drill_clr, abs=1e-9)
+        assert ac_cfg.metrics["collision_drill_canal"] is False
+        rules_002 = _canal_rules(names_p21, 0.02)
+        pc_probe = Candidate("probe", pc.plan, {k: pc.metrics[k] for k in names_p21})
+        assert _decide_single(pc_probe, rules_002, "clearance_canal_min_effective_mm").presented == exp_presented
+        assert _decide_single(ac_cfg, rules_002, "clearance_canal_min_effective_mm").presented == exp_presented
+
+    # Invalid or conflicting surface_step_mm fails closed with AdapterError
+    for bad_step in (0.0, -0.1, float("nan"), float("inf"), True, "0.25", 10**400):
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "bad", pc.plan, vol, {"mandibular_canal": mask_p21},
+                metric_names=("clearance_canal_mm",),
+                config=AdapterMeasurementConfig(0.0, 1.0, (1.0, 0.0, 0.0), (0.0, 5.0), surface_step_mm=bad_step),  # type: ignore[arg-type]
+            )
+    with pytest.raises(AdapterError, match="surface_step_mm"):
+        build_candidate(
+            "conflict", pc.plan, vol, {"mandibular_canal": mask_p21},
+            metric_names=("clearance_canal_mm",),
+            config=AdapterMeasurementConfig(0.0, 1.0, (1.0, 0.0, 0.0), (0.0, 5.0), surface_step_mm=0.2),
+            surface_step_mm=0.25,
+        )
+
+    # --- P2-2: Tip-zero effective parity (tip=0, M(10, 15.25), P(10, 24), budget=0.1234) ---
+    plan0 = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", catalog_ref="r")
+    mask_p22 = _line_mask(vol, 10.0, 15.25)
+    sc_p22 = SafetyLinkConfig(
+        canal=CanalSafetyConfig(path_far, DrillSafetyConfig(SleeveSpec(5.0, 6.0, 5.0, 2.0), DrillKitSpec(0.0)))
+    )
+    names_p22 = ("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal") + sc_p22.enabled_metric_names()
+    ac_p22 = build_candidate(
+        "probe", plan0, vol, {"bone": bone_lm, "mandibular_canal": mask_p22},
+        metric_names=names_p22, config=_adapter_cfg(error_budget_mm=0.1234), safety=sc_p22,
+    )
+    assert ac_p22.metrics["clearance_canal_mm"] == 0.0 and ac_p22.metrics["collision_canal"] is False
+    assert ac_p22.metrics["clearance_drill_canal_mm"] == 0.0 and ac_p22.metrics["collision_drill_canal"] is False
+    assert ac_p22.metrics["clearance_canal_effective_mm"] == -0.1234
+    assert ac_p22.metrics["clearance_drill_canal_effective_mm"] == -0.1234
+    assert ac_p22.metrics["clearance_canal_min_effective_mm"] == -0.1234
+
+    # --- P2-3: Contradictory direct measure_safety mask arguments ---
+    path_p23 = CanalPath(points=np.array([[10.0, 5.0, 22.0], [10.0, 15.0, 22.0]]), radii_mm=0.25)
+    sc_p23 = SafetyLinkConfig(canal=CanalSafetyConfig(path_p23))
+    sc_p23_drill = SafetyLinkConfig(
+        canal=CanalSafetyConfig(path_p23, DrillSafetyConfig(SleeveSpec(5.0, 6.0, 5.0, 2.0), DrillKitSpec(3.0)))
+    )
+    for sc_use in (sc_p23, sc_p23_drill, SafetyLinkConfig()):
+        with pytest.raises(SafetyLinkError, match="mask_canal_supplied"):
+            measure_safety(plan0, sc_use, error_budget_mm=0.5, mask_canal_effective_mm=-0.5)
+        with pytest.raises(SafetyLinkError, match="mask_canal_supplied"):
+            measure_safety(plan0, sc_use, error_budget_mm=0.5, mask_canal_mm=0.0)
+        with pytest.raises(SafetyLinkError, match="mask_canal_supplied"):
+            measure_safety(plan0, sc_use, error_budget_mm=0.5, mask_canal_collision=False)
+
+    # Also reject drill_mask_canal_* when BOTH mask_canal_supplied=False and drill_mask_canal_supplied=False
+    with pytest.raises(SafetyLinkError, match="drill_mask_canal_supplied"):
+        measure_safety(plan0, sc_p23_drill, error_budget_mm=0.5, drill_mask_canal_effective_mm=-0.5)
+
+    # Also reject forged body-mask kwargs when mask_canal_supplied=True
+    with pytest.raises(SafetyLinkError, match="mask_canal_mm"):
+        measure_safety(plan0, sc_p23, error_budget_mm=0.5, mask_canal_supplied=True, mask_canal_mm=-0.1, mask_canal_effective_mm=-0.6)
+    with pytest.raises(SafetyLinkError, match="mask_canal_effective_mm"):
+        measure_safety(plan0, sc_p23, error_budget_mm=0.5, mask_canal_supplied=True, mask_canal_mm=0.0, mask_canal_effective_mm=2.0)
+    with pytest.raises(SafetyLinkError, match="mask_canal_collision"):
+        measure_safety(plan0, sc_p23, error_budget_mm=0.5, mask_canal_supplied=True, mask_canal_mm=0.5, mask_canal_effective_mm=0.0, mask_canal_collision=True)
+
+    # Setting mask_canal_supplied=True with drill enabled & no drill-mask check yields None & rejection!
+    sm_p23_true = measure_safety(plan0, sc_p23_drill, error_budget_mm=0.5, mask_canal_supplied=True, mask_canal_effective_mm=-0.5)
+    assert sm_p23_true.metrics["clearance_drill_canal_mm"] is None
+    assert sm_p23_true.metrics["clearance_canal_min_effective_mm"] is None
+    cand_p23 = Candidate("probe", plan0, sm_p23_true.metrics)
+    assert _decide_single(cand_p23, _canal_rules(tuple(sm_p23_true.metrics), 0.25), "clearance_canal_min_effective_mm").presented == []
