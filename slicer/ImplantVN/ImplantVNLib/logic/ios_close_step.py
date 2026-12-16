@@ -115,10 +115,11 @@ _QC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
 _QC_DEC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
 _QC_PRINT_FIELDS = frozenset(f.name for f in _dc_fields(GuidePrintabilityMeshQC))
 _QC_DEC_FIELDS = frozenset(f.name for f in _dc_fields(DecimationDeviationQC))
-_QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _QC_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_QC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
 
 _QC_PHI_PATH_RE = _re.compile(r"(?:[/\\]|(?<!\w)[A-Za-z]:|[~])", _re.IGNORECASE)
 _QC_PHI_EMAIL_RE = _re.compile(
@@ -127,7 +128,7 @@ _QC_PHI_EMAIL_RE = _re.compile(
 _QC_MAX_EXTRA_SAMPLES: int = 12_000
 _QC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
-    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth|comments?|address|telephone))?"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|birth[\s_.\-]*time|id|birth|comments?|address|telephone))?"
     r"|other[\s_.\-]*patient(?:[\s_.\-]*(?:names?|ids?))?"
     r"|accession[\s_.\-]*number|accessionnumber"
     r"|requested[\s_.\-]*procedure[\s_.\-]*id|requestedprocedureid"
@@ -135,31 +136,52 @@ _QC_PHI_SUBSTR_RE = _re.compile(
     r"|scheduled[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|scheduledprocedurestepid"
     r"|performed[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|performedprocedurestepid"
     r"|admission[\s_.\-]*id|admissionid"
+    r"|admitting[\s_.\-]*diagnos\w*|admittingdiagnoses"
+    r"|issuer[\s_.\-]*of[\s_.\-]*(?:admission|patient)[\s_.\-]*id|issuerofadmissionid|issuerofpatientid"
     r"|service[\s_.\-]*episode[\s_.\-]*id|serviceepisodeid"
-    r"|study[\s_.\-]*id|studyid"
+    r"|study[\s_.\-]*(?:id|date|time)|studyid|studydate|studytime"
+    r"|series[\s_.\-]*(?:date|time)|seriesdate|seriestime"
+    r"|acquisition[\s_.\-]*(?:date|time)|acquisitiondate|acquisitiontime"
+    r"|content[\s_.\-]*(?:date|time)|contentdate|contenttime"
     r"|study[\s_.\-]*instance[\s_.\-]*uid|studyinstanceuid"
     r"|series[\s_.\-]*instance[\s_.\-]*uid|seriesinstanceuid"
     r"|sop[\s_.\-]*instance[\s_.\-]*uid|sopinstanceuid"
     r"|frame[\s_.\-]*of[\s_.\-]*reference[\s_.\-]*uid|frameofreferenceuid"
-    r"|institution[\s_.\-]*name|institutionname"
+    r"|institution[\s_.\-]*(?:name|address)|institutionname|institutionaddress"
+    r"|institutional[\s_.\-]*department[\s_.\-]*name|institutionaldepartmentname"
     r"|referring[\s_.\-]*physician|referringphysician"
     r"|performing[\s_.\-]*physician|performingphysician"
+    r"|requesting[\s_.\-]*physician|requestingphysician"
+    r"|physicians?[\s_.\-]*of[\s_.\-]*record|physiciansofrecord"
+    r"|name[\s_.\-]*of[\s_.\-]*physicians[\s_.\-]*reading[\s_.\-]*study|nameofphysiciansreadingstudy"
     r"|operators?[\s_.\-]*name|operatorsname"
-    r"|birth[\s_.\-]*date"
+    r"|reviewer[\s_.\-]*name|reviewername"
+    r"|verifying[\s_.\-]*observer|verifyingobserver"
+    r"|person[\s_.\-]*name|personname"
+    r"|station[\s_.\-]*name|stationname"
+    r"|device[\s_.\-]*serial|deviceserial"
+    r"|medical[\s_.\-]*record|medicalrecord"
+    r"|visit[\s_.\-]*comments?|visitcomments"
+    r"|ethnic[\s_.\-]*group|ethnicgroup"
+    r"|occupation"
+    r"|military[\s_.\-]*rank|militaryrank"
+    r"|branch[\s_.\-]*of[\s_.\-]*service|branchofservice"
+    r"|birth[\s_.\-]*(?:date|time)"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
     r"|ho[\s_.\-]*va[\s_.\-]*ten"
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
     r"|mat[\s_./\-]*do[\s_./\-]*xuong"
-    r"|hounsfield|misch|lekholm|zarb|density"
+    r"|do[\s_./\-]*xam"
+    r"|hounsfield|misch|lekholm|zarb|density|cort|trabec|mineral|bmd"
     r")",
     _re.IGNORECASE,
 )
 _QC_DICOM_TAG_RE = _re.compile(
     r"(?<![0-9a-fA-F])(?:"
-    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
-    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
     r")(?![0-9a-fA-F])"
 )
 _QC_PHI_PREFIXED_CODE_RE = _re.compile(
@@ -171,12 +193,20 @@ _QC_PHI_SEP_UNIT_RE = _re.compile(
     r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
+    r"|(?i:[0-9]+[\s_.\-]*h[._\-\s]*u\.?(?:$|[\W_]))"
+    r"|(?i:[0-9]+[\s_.\-]*g[._\-\s]*v\.?(?:$|[\W_]))"
     r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
-    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
-    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
-    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
+    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
+)
+_QC_CLEAN_PARTICIPLE_D_RE = _re.compile(
+    r"(?<![A-Za-z0-9])(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)[1-4](?=$|[\W_])"
 )
 _QC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
@@ -217,16 +247,20 @@ class MeshPrintQCError(Exception):
 
 
 def _qc_fold_diacritics(text: str) -> str:
-    import unicodedata as _ud
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
 
-    nfd = _ud.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _ud.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    return _fold_diacritics_ascii(text.translate(_QC_MIDDOT_MAP))
 
 
 def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
     """Independent zero-echo PHI/DICOM/F06/PII guard on part_id."""
     import unicodedata as _ud
+    from ivn.phi_f06_guard import (
+        PhiF06GuardError,
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+        validate_clean_identifier,
+    )
 
     if value is None:
         return None
@@ -234,20 +268,26 @@ def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
         raise MeshPrintQCError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
     if not value or not value.strip() or len(value) > _QC_MAX_PART_ID_LEN:
         raise MeshPrintQCError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or _ud.category(ch) in _QC_FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+    nfkc_raw = _ud.normalize("NFKC", value)
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
         raise MeshPrintQCError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
-    norm = _ud.normalize("NFKC", value).translate(_QC_DASH_MAP)
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise MeshPrintQCError(f"{name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
+    dot_norm = value.translate(_QC_MIDDOT_MAP)
+    guard_probe = _QC_CLEAN_PARTICIPLE_D_RE.sub("CLEANPART", dot_norm.strip())
+    try:
+        validate_clean_identifier(guard_probe, field_name=name, max_len=_QC_MAX_PART_ID_LEN)
+    except PhiF06GuardError:
+        raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
+    norm = _ud.normalize("NFKC", dot_norm).translate(_QC_DASH_MAP)
     folded = _qc_fold_diacritics(norm)
-    if _QC_PHI_PATH_RE.search(norm):
+    if _QC_PHI_PATH_RE.search(norm) or _QC_PHI_PATH_RE.search(folded):
         raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
-    for m in _QC_PHI_EMAIL_RE.finditer(norm):
+    for m in _QC_PHI_EMAIL_RE.finditer(folded):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
-    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", norm)
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", folded)
     if _re.search(r"\d{9,}", compact_digits):
         raise MeshPrintQCError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
     camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
@@ -256,7 +296,7 @@ def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
     stripped_sep = _re.sub(r"[\s_.\-]+", "", folded)
     if (
-        _QC_DICOM_TAG_RE.search(norm)
+        _QC_DICOM_TAG_RE.search(folded)
         or _QC_PHI_SUBSTR_RE.search(norm)
         or _QC_PHI_SUBSTR_RE.search(folded)
         or _QC_PHI_SUBSTR_RE.search(camel)

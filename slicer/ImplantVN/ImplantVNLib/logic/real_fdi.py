@@ -112,10 +112,11 @@ _FDI_SUM_LOWER_ORDER: _FdiTuple[int, ...] = (
     48, 47, 46, 45, 44, 43, 42, 41,
     31, 32, 33, 34, 35, 36, 37, 38,
 )
-_FDI_SUM_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_FDI_SUM_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _FDI_SUM_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_FDI_SUM_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
 _FDI_SUM_PHI_MARKER_RE = _fdi_re.compile(
     r"(?:"
     r"patient"
@@ -206,8 +207,8 @@ _FDI_SUM_DICOM_PS315_TOKENS = (
 )
 _FDI_SUM_DICOM_TAG_RE = _fdi_re.compile(
     r"(?<![0-9a-fA-F])(?:"
-    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
-    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
     r")(?![0-9a-fA-F])"
 )
 _FDI_SUM_F06_RE = _fdi_re.compile(
@@ -215,18 +216,21 @@ _FDI_SUM_F06_RE = _fdi_re.compile(
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
+    r"|do[\s_./-]*xam"
+    r"|cort|trabec|mineral|bmd"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
-    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
-    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
+    r"|\d+[\s_.-]*h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
+    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
     r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
+    r"|\d+[\s_.-]*g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
@@ -275,38 +279,49 @@ def _fdi_sum_camel_split(text: str) -> str:
 
 
 def _fdi_sum_fold_diacritics(text: str) -> str:
-    nfd = _fdi_unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _fdi_unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
+
+    return _fold_diacritics_ascii(text.translate(_FDI_SUM_MIDDOT_MAP))
 
 
 def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
     """Strictly validate exact plain ``str`` with 0-echo PHI, PII, path, and F06 blocking."""
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.phi_f06_guard import (
+        PhiF06GuardError,
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+        validate_clean_identifier,
+    )
 
     if type(value) is not str:
         raise FdiNavIntegrityError(f"{field_name}: must be exact plain str (subclasses/EvilStr forbidden)")
     if not value or not value.strip() or value != value.strip() or len(value) > max_len:
         raise FdiNavIntegrityError(f"{field_name}: empty, untrimmed, or exceeds max length")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or _fdi_unicodedata.category(ch) in _FDI_SUM_FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+    nfkc_raw = _fdi_unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
         raise FdiNavIntegrityError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise FdiNavIntegrityError(f"{field_name}: forbidden non-Latin or homoglyph character (0 echo)")
+    dot_norm = value.translate(_FDI_SUM_MIDDOT_MAP)
+    try:
+        validate_clean_identifier(dot_norm, field_name=field_name, max_len=max_len)
+    except PhiF06GuardError:
+        raise FdiNavIntegrityError(f"{field_name}: rejected by canonical PHI/DICOM/F06 guard (0 echo)") from None
 
-    norm = _fdi_unicodedata.normalize("NFKC", value).translate(_FDI_SUM_DASH_MAP)
+    norm = _fdi_unicodedata.normalize("NFKC", dot_norm).translate(_FDI_SUM_DASH_MAP)
     split_norm = _fdi_sum_camel_split(norm)
     folded = _fdi_sum_fold_diacritics(norm)
     split_folded = _fdi_sum_camel_split(folded)
     alnum_folded = _fdi_re.sub(r"[\s_./-]+", "", folded).lower()
-    if any(tok in alnum_folded for tok in _FDI_SUM_DICOM_PS315_TOKENS) or _FDI_SUM_DICOM_TAG_RE.search(norm):
+    if any(tok in alnum_folded for tok in _FDI_SUM_DICOM_PS315_TOKENS) or _FDI_SUM_DICOM_TAG_RE.search(folded):
         raise FdiNavIntegrityError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _FDI_SUM_PHI_MARKER_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected patient PHI/PII marker detected (0 echo)")
         if _FDI_SUM_F06_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
-    for cand in (norm, split_norm):
+    for cand in (norm, split_norm, folded):
         if _FDI_SUM_PHI_PATH_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _FDI_SUM_PHI_EMAIL_RE.finditer(cand):

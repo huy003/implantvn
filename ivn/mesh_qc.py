@@ -489,10 +489,11 @@ from typing import Any as _Any, List as _List, Optional as _Optional, Tuple as _
 _PQC_MAX_ABS_COORD: float = 1e100
 _PQC_MAX_PART_ID_LEN: int = 128
 _PQC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
-_PQC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_PQC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _PQC_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_PQC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
 
 PRINTABILITY_FAILURE_REASONS = frozenset(
     {
@@ -550,7 +551,7 @@ _PQC_PHI_EMAIL_RE = _re.compile(
 )
 _PQC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
-    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth|comments?|address|telephone))?"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|birth[\s_.\-]*time|id|birth|comments?|address|telephone))?"
     r"|other[\s_.\-]*patient(?:[\s_.\-]*(?:names?|ids?))?"
     r"|accession[\s_.\-]*number|accessionnumber"
     r"|requested[\s_.\-]*procedure[\s_.\-]*id|requestedprocedureid"
@@ -558,31 +559,52 @@ _PQC_PHI_SUBSTR_RE = _re.compile(
     r"|scheduled[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|scheduledprocedurestepid"
     r"|performed[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|performedprocedurestepid"
     r"|admission[\s_.\-]*id|admissionid"
+    r"|admitting[\s_.\-]*diagnos\w*|admittingdiagnoses"
+    r"|issuer[\s_.\-]*of[\s_.\-]*(?:admission|patient)[\s_.\-]*id|issuerofadmissionid|issuerofpatientid"
     r"|service[\s_.\-]*episode[\s_.\-]*id|serviceepisodeid"
-    r"|study[\s_.\-]*id|studyid"
+    r"|study[\s_.\-]*(?:id|date|time)|studyid|studydate|studytime"
+    r"|series[\s_.\-]*(?:date|time)|seriesdate|seriestime"
+    r"|acquisition[\s_.\-]*(?:date|time)|acquisitiondate|acquisitiontime"
+    r"|content[\s_.\-]*(?:date|time)|contentdate|contenttime"
     r"|study[\s_.\-]*instance[\s_.\-]*uid|studyinstanceuid"
     r"|series[\s_.\-]*instance[\s_.\-]*uid|seriesinstanceuid"
     r"|sop[\s_.\-]*instance[\s_.\-]*uid|sopinstanceuid"
     r"|frame[\s_.\-]*of[\s_.\-]*reference[\s_.\-]*uid|frameofreferenceuid"
-    r"|institution[\s_.\-]*name|institutionname"
+    r"|institution[\s_.\-]*(?:name|address)|institutionname|institutionaddress"
+    r"|institutional[\s_.\-]*department[\s_.\-]*name|institutionaldepartmentname"
     r"|referring[\s_.\-]*physician|referringphysician"
     r"|performing[\s_.\-]*physician|performingphysician"
+    r"|requesting[\s_.\-]*physician|requestingphysician"
+    r"|physicians?[\s_.\-]*of[\s_.\-]*record|physiciansofrecord"
+    r"|name[\s_.\-]*of[\s_.\-]*physicians[\s_.\-]*reading[\s_.\-]*study|nameofphysiciansreadingstudy"
     r"|operators?[\s_.\-]*name|operatorsname"
-    r"|birth[\s_.\-]*date"
+    r"|reviewer[\s_.\-]*name|reviewername"
+    r"|verifying[\s_.\-]*observer|verifyingobserver"
+    r"|person[\s_.\-]*name|personname"
+    r"|station[\s_.\-]*name|stationname"
+    r"|device[\s_.\-]*serial|deviceserial"
+    r"|medical[\s_.\-]*record|medicalrecord"
+    r"|visit[\s_.\-]*comments?|visitcomments"
+    r"|ethnic[\s_.\-]*group|ethnicgroup"
+    r"|occupation"
+    r"|military[\s_.\-]*rank|militaryrank"
+    r"|branch[\s_.\-]*of[\s_.\-]*service|branchofservice"
+    r"|birth[\s_.\-]*(?:date|time)"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
     r"|ho[\s_.\-]*va[\s_.\-]*ten"
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
     r"|mat[\s_./\-]*do[\s_./\-]*xuong"
-    r"|hounsfield|misch|lekholm|zarb|density"
+    r"|do[\s_./\-]*xam"
+    r"|hounsfield|misch|lekholm|zarb|density|cort|trabec|mineral|bmd"
     r")",
     _re.IGNORECASE,
 )
 _PQC_DICOM_TAG_RE = _re.compile(
     r"(?<![0-9a-fA-F])(?:"
-    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
-    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
     r")(?![0-9a-fA-F])"
 )
 _PQC_PHI_PREFIXED_CODE_RE = _re.compile(
@@ -594,12 +616,20 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
+    r"|(?i:[0-9]+[\s_.\-]*h[._\-\s]*u\.?(?:$|[\W_]))"
+    r"|(?i:[0-9]+[\s_.\-]*g[._\-\s]*v\.?(?:$|[\W_]))"
     r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
-    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
-    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
-    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
+    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
+)
+_PQC_CLEAN_PARTICIPLE_D_RE = _re.compile(
+    r"(?<![A-Za-z0-9])(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)[1-4](?=$|[\W_])"
 )
 _PQC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
@@ -636,33 +666,46 @@ _PQC_FORBIDDEN_TOKENS = frozenset(
 
 
 def _pqc_fold_diacritics(text: str) -> str:
-    nfd = _unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
+
+    return _fold_diacritics_ascii(text.translate(_PQC_MIDDOT_MAP))
 
 
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     """Zero-echo PHI/DICOM/F06/PII guard for optional part identifier."""
+    from ivn.phi_f06_guard import (
+        PhiF06GuardError,
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+        validate_clean_identifier,
+    )
+
     if value is None:
         return None
     if type(value) is not str:
         raise MeshError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
     if not value or not value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
         raise MeshError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or _unicodedata.category(ch) in _PQC_FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+    nfkc_raw = _unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
         raise MeshError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
-    norm = _unicodedata.normalize("NFKC", value).translate(_PQC_DASH_MAP)
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise MeshError(f"{name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
+    dot_norm = value.translate(_PQC_MIDDOT_MAP)
+    guard_probe = _PQC_CLEAN_PARTICIPLE_D_RE.sub("CLEANPART", dot_norm.strip())
+    try:
+        validate_clean_identifier(guard_probe, field_name=name, max_len=_PQC_MAX_PART_ID_LEN)
+    except PhiF06GuardError:
+        raise MeshError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
+    norm = _unicodedata.normalize("NFKC", dot_norm).translate(_PQC_DASH_MAP)
     folded = _pqc_fold_diacritics(norm)
-    if _PQC_PHI_PATH_RE.search(norm):
+    if _PQC_PHI_PATH_RE.search(norm) or _PQC_PHI_PATH_RE.search(folded):
         raise MeshError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
-    for m in _PQC_PHI_EMAIL_RE.finditer(norm):
+    for m in _PQC_PHI_EMAIL_RE.finditer(folded):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             raise MeshError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
-    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", norm)
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", folded)
     if _re.search(r"\d{9,}", compact_digits):
         raise MeshError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
     camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
@@ -671,7 +714,7 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
     stripped_sep = _re.sub(r"[\s_.\-]+", "", folded)
     if (
-        _PQC_DICOM_TAG_RE.search(norm)
+        _PQC_DICOM_TAG_RE.search(folded)
         or _PQC_PHI_SUBSTR_RE.search(norm)
         or _PQC_PHI_SUBSTR_RE.search(folded)
         or _PQC_PHI_SUBSTR_RE.search(camel)
@@ -1050,6 +1093,35 @@ def _pqc_max_edge_ulp_tol(min_edge_thr: float) -> float:
     return min(1e-7, 1e-3 * min_edge_thr)
 
 
+def _pqc_seg_seg_dist2(
+    p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray
+) -> np.ndarray:
+    """Exact vectorized minimum squared distance between 3D segments [p0,p1] and [q0,q1] (Ericson 5.1.9)."""
+    d1 = p1 - p0
+    d2 = q1 - q0
+    r = p0 - q0
+    a = np.einsum("ij,ij->i", d1, d1)
+    e = np.einsum("ij,ij->i", d2, d2)
+    f = np.einsum("ij,ij->i", d2, r)
+    c = np.einsum("ij,ij->i", d1, r)
+    b = np.einsum("ij,ij->i", d1, d2)
+    denom = a * e - b * b
+
+    a_safe = np.where(a > 1e-30, a, 1.0)
+    e_safe = np.where(e > 1e-30, e, 1.0)
+    non_par = denom > 1e-24 * a * e
+    denom_safe = np.where(non_par, denom, 1.0)
+    s = np.where(non_par, np.clip((b * f - c * e) / denom_safe, 0.0, 1.0), 0.0)
+    t_nom = b * s + f
+    t_lt0 = t_nom < 0.0
+    t_gt1 = t_nom > e
+    t = np.where(t_lt0, 0.0, np.where(t_gt1, 1.0, t_nom / e_safe))
+    s = np.where(t_lt0, np.clip(-c / a_safe, 0.0, 1.0), np.where(t_gt1, np.clip((b - c) / a_safe, 0.0, 1.0), s))
+
+    diff = (p0 + s[:, None] * d1) - (q0 + t[:, None] * d2)
+    return np.einsum("ij,ij->i", diff, diff)
+
+
 def _pqc_count_inter_shell_contacts(
     v_rel: np.ndarray,
     f_used: np.ndarray,
@@ -1057,13 +1129,15 @@ def _pqc_count_inter_shell_contacts(
     n_components: int,
     contact_tol: float,
 ) -> int:
-    """Detect exact geometric point-to-face / edge-to-edge contacts between distinct components."""
+    """Detect exact geometric point-to-face AND edge-to-edge contacts between distinct components."""
     if n_components < 2:
         return 0
     from ivn.mesh_offset import _point_tri_dist2
 
+    n_v = int(len(v_rel))
     comp_faces: _List[np.ndarray] = []
     comp_verts: _List[np.ndarray] = []
+    comp_edges: _List[np.ndarray] = []
     comp_lo: _List[np.ndarray] = []
     comp_hi: _List[np.ndarray] = []
     for cid in range(n_components):
@@ -1072,8 +1146,14 @@ def _pqc_count_inter_shell_contacts(
             continue
         vc_idx = np.unique(fc)
         vc = v_rel[vc_idx]
+        e_all = np.vstack((fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]))
+        e_min = np.minimum(e_all[:, 0], e_all[:, 1])
+        e_max = np.maximum(e_all[:, 0], e_all[:, 1])
+        _, uniq_idx = np.unique(e_min * (n_v + 1) + e_max, return_index=True)
+        ue_c = np.column_stack((e_min[uniq_idx], e_max[uniq_idx]))
         comp_faces.append(fc)
         comp_verts.append(vc)
+        comp_edges.append(ue_c)
         comp_lo.append(vc.min(axis=0))
         comp_hi.append(vc.max(axis=0))
     m = len(comp_faces)
@@ -1082,6 +1162,7 @@ def _pqc_count_inter_shell_contacts(
 
     tol2 = contact_tol * contact_tol
     contacts = 0
+    chunk = 1024
     for i in range(m):
         for j in range(i + 1, m):
             if bool(np.any(comp_hi[i] + contact_tol < comp_lo[j]) or np.any(comp_hi[j] + contact_tol < comp_lo[i])):
@@ -1089,6 +1170,7 @@ def _pqc_count_inter_shell_contacts(
             ov_lo = np.maximum(comp_lo[i], comp_lo[j]) - contact_tol
             ov_hi = np.minimum(comp_hi[i], comp_hi[j]) + contact_tol
             found_pair = False
+            # 1. Exact vertex-to-face contacts in both directions
             for vi_pts, fj_idx in ((comp_verts[i], comp_faces[j]), (comp_verts[j], comp_faces[i])):
                 in_v = np.all((vi_pts >= ov_lo) & (vi_pts <= ov_hi), axis=1)
                 if not bool(np.any(in_v)):
@@ -1102,17 +1184,49 @@ def _pqc_count_inter_shell_contacts(
                     continue
                 ta, tb, tc = ta[in_t], tb[in_t], tc[in_t]
                 t_lo, t_hi = t_lo[in_t], t_hi[in_t]
-                cand = np.all(
-                    (pts[:, None, :] >= t_lo[None, :, :] - contact_tol)
-                    & (pts[:, None, :] <= t_hi[None, :, :] + contact_tol),
-                    axis=2,
-                )
-                if bool(np.any(cand)):
-                    qi, ti = np.nonzero(cand)
-                    d2 = _point_tri_dist2(pts[qi], ta[ti], tb[ti], tc[ti])
-                    if bool(np.any(d2 <= tol2)):
-                        found_pair = True
-                        break
+                for p_s in range(0, len(pts), chunk):
+                    pts_c = pts[p_s : p_s + chunk]
+                    cand = np.all(
+                        (pts_c[:, None, :] >= t_lo[None, :, :] - contact_tol)
+                        & (pts_c[:, None, :] <= t_hi[None, :, :] + contact_tol),
+                        axis=2,
+                    )
+                    if bool(np.any(cand)):
+                        qi, ti = np.nonzero(cand)
+                        d2 = _point_tri_dist2(pts_c[qi], ta[ti], tb[ti], tc[ti])
+                        if bool(np.any(d2 <= tol2)):
+                            found_pair = True
+                            break
+                if found_pair:
+                    break
+            # 2. Exact edge-to-edge contacts across AABB-overlapping distinct-shell edges
+            if not found_pair:
+                ei = comp_edges[i]
+                ej = comp_edges[j]
+                pi0, pi1 = v_rel[ei[:, 0]], v_rel[ei[:, 1]]
+                pj0, pj1 = v_rel[ej[:, 0]], v_rel[ej[:, 1]]
+                ei_lo, ei_hi = np.minimum(pi0, pi1), np.maximum(pi0, pi1)
+                ej_lo, ej_hi = np.minimum(pj0, pj1), np.maximum(pj0, pj1)
+                in_ei = np.all((ei_hi >= ov_lo) & (ei_lo <= ov_hi), axis=1)
+                in_ej = np.all((ej_hi >= ov_lo) & (ej_lo <= ov_hi), axis=1)
+                if bool(np.any(in_ei)) and bool(np.any(in_ej)):
+                    pi0, pi1, ei_lo, ei_hi = pi0[in_ei], pi1[in_ei], ei_lo[in_ei], ei_hi[in_ei]
+                    pj0, pj1, ej_lo, ej_hi = pj0[in_ej], pj1[in_ej], ej_lo[in_ej], ej_hi[in_ej]
+                    for e_s in range(0, len(pi0), chunk):
+                        lo_c = ei_lo[e_s : e_s + chunk]
+                        hi_c = ei_hi[e_s : e_s + chunk]
+                        cand_e = np.all(
+                            (hi_c[:, None, :] >= ej_lo[None, :, :] - contact_tol)
+                            & (lo_c[:, None, :] <= ej_hi[None, :, :] + contact_tol),
+                            axis=2,
+                        )
+                        if bool(np.any(cand_e)):
+                            ai, bj = np.nonzero(cand_e)
+                            ai_g = ai + e_s
+                            d2_e = _pqc_seg_seg_dist2(pi0[ai_g], pi1[ai_g], pj0[bj], pj1[bj])
+                            if bool(np.any(d2_e <= tol2)):
+                                found_pair = True
+                                break
             if found_pair:
                 contacts += 1
     return contacts

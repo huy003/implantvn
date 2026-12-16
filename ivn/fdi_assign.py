@@ -545,10 +545,11 @@ _ARCH_REAL_SCALAR_TYPES = frozenset(
         np.float64,
     }
 )
-_ARCH_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_ARCH_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _ARCH_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_ARCH_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
 _ARCH_PHI_MARKER_RE = _arch_re.compile(
     r"(?:"
     r"patient"
@@ -638,8 +639,8 @@ _ARCH_DICOM_PS315_TOKENS = (
 )
 _ARCH_DICOM_TAG_RE = _arch_re.compile(
     r"(?<![0-9a-fA-F])(?:"
-    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
-    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
     r")(?![0-9a-fA-F])"
 )
 _ARCH_F06_RE = _arch_re.compile(
@@ -647,18 +648,21 @@ _ARCH_F06_RE = _arch_re.compile(
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
+    r"|do[\s_./-]*xam"
+    r"|cort|trabec|mineral|bmd"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
-    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
-    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
+    r"|\d+[\s_.-]*h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
+    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
     r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
+    r"|\d+[\s_.-]*g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
@@ -671,36 +675,47 @@ def _arch_camel_split(text: str) -> str:
 
 
 def _arch_fold_diacritics(text: str) -> str:
-    nfd = _arch_unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _arch_unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
+
+    return _fold_diacritics_ascii(text.translate(_ARCH_MIDDOT_MAP))
 
 
 def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.phi_f06_guard import (
+        PhiF06GuardError,
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+        validate_clean_identifier,
+    )
 
     if type(value) is not str:
         raise FdiAssignError(f"{field_name}: must be exact plain str")
     if not value or not value.strip() or value != value.strip() or len(value) > _ARCH_REASON_MAX_LEN:
         raise FdiAssignError(f"{field_name}: empty, untrimmed, or exceeds max length")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or _arch_unicodedata.category(ch) in _ARCH_FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+    nfkc_raw = _arch_unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
         raise FdiAssignError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
-    norm = _arch_unicodedata.normalize("NFKC", value).translate(_ARCH_DASH_MAP)
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise FdiAssignError(f"{field_name}: forbidden non-Latin or homoglyph character (0 echo)")
+    dot_norm = value.translate(_ARCH_MIDDOT_MAP)
+    try:
+        validate_clean_identifier(dot_norm, field_name=field_name, max_len=_ARCH_REASON_MAX_LEN)
+    except PhiF06GuardError:
+        raise FdiAssignError(f"{field_name}: rejected by canonical PHI/DICOM/F06 guard (0 echo)") from None
+    norm = _arch_unicodedata.normalize("NFKC", dot_norm).translate(_ARCH_DASH_MAP)
     split_norm = _arch_camel_split(norm)
     folded = _arch_fold_diacritics(norm)
     split_folded = _arch_camel_split(folded)
     alnum_folded = _arch_re.sub(r"[\s_./-]+", "", folded).lower()
-    if any(tok in alnum_folded for tok in _ARCH_DICOM_PS315_TOKENS) or _ARCH_DICOM_TAG_RE.search(norm):
+    if any(tok in alnum_folded for tok in _ARCH_DICOM_PS315_TOKENS) or _ARCH_DICOM_TAG_RE.search(folded):
         raise FdiAssignError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _ARCH_PHI_MARKER_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
         if _ARCH_F06_RE.search(cand):
             raise FdiAssignError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
-    for cand in (norm, split_norm):
+    for cand in (norm, split_norm, folded):
         if _ARCH_PHI_PATH_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _ARCH_PHI_EMAIL_RE.finditer(cand):

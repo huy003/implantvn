@@ -874,3 +874,218 @@ def test_13_review_graph_immutable_and_real_bundles_fast() -> None:
             assert dqc.status == "PASS"
             s_real = print_and_decimation_qc_summary(decimation_qc=dqc, part_id=case)
             assert s_real["overall_status"] == "PASS"
+
+
+# =============================================================================
+# 12. V2-114 R2: Regression Tests Closing ALL 4 AUDIT-V2114 Findings (3 P1 · 1 P2)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("payload", "secret"),
+    [
+        # Cyrillic / Greek / IPA homoglyphs
+        ("\u0420atientName-Q7", "atientName"),
+        ("P\u0430tientID-Q7", "tientID"),
+        ("\u0410dmissionID-Q7", "dmissionID"),
+        ("\u041dUvalue850", "Uvalue850"),
+        ("\u03a1atientName-Q7", "atientName"),
+        ("\u0397Uvalue850", "Uvalue850"),
+        ("P\u0251tientID-Q7", "tientID"),
+        ("\u029cUvalue850", "Uvalue850"),
+        # Forbidden Me / Mc / Zl / Zp Unicode marks
+        ("P\u20ddatientName", "atientName"),
+        ("H\u20ddU850", "U850"),
+        ("IMP\u20dd46", "IMP"),
+        ("P\u0903atientName", "atientName"),
+        ("H\u0903U850", "U850"),
+        ("IMP\u090346", "IMP"),
+        ("IMP\u202846", "IMP"),
+        ("IMP\u202946", "IMP"),
+        # Unseparated raw F06, bone-density, middle-dot H·U, Vietnamese gray value
+        ("HUraw", "HUraw"),
+        ("GVraw", "GVraw"),
+        ("SITEHUraw", "SITEHUraw"),
+        ("SITEGVraw", "SITEGVraw"),
+        ("BMD_120", "BMD_120"),
+        ("cortical_1", "cortical_1"),
+        ("850 H\u00b7U", "850"),
+        ("Độ xám: 850", "850"),
+        # All 17 DICOM PS3.15 Basic Profile tags previously leaking in mesh_qc/ios_close_step
+        ("StudyDate-2026", "StudyDate"),
+        ("SeriesDate-2026", "SeriesDate"),
+        ("AcquisitionDate-2026", "AcquisitionDate"),
+        ("ContentDate-2026", "ContentDate"),
+        ("StudyTime-1200", "StudyTime"),
+        ("DeviceSerialNumber-99", "DeviceSerialNumber"),
+        ("StationName-CBCT1", "StationName"),
+        ("MedicalRecordLocator-X1", "MedicalRecordLocator"),
+        ("ReviewerName-DrX", "ReviewerName"),
+        ("EthnicGroup-A", "EthnicGroup"),
+        ("Occupation-Eng", "Occupation"),
+        ("MilitaryRank-1", "MilitaryRank"),
+        ("InstitutionAddress-123", "InstitutionAddress"),
+        ("VerifyingObserver-DrX", "VerifyingObserver"),
+        ("PersonName-QA", "PersonName"),
+        ("AdmittingDiagnoses-Q7", "AdmittingDiagnoses"),
+        ("VisitComments-OK", "VisitComments"),
+        # Additional DICOM 8-hex groups
+        ("00020010", "00020010"),
+        ("30060020", "30060020"),
+    ],
+)
+def test_14_r2_p1_1_homoglyphs_me_mc_raw_f06_and_ps315_blocked_zero_echo_all_5(payload: str, secret: str) -> None:
+    for xpayload in (
+        _make_valid_xnav_dict(extra={"nested": {"val": payload}}),
+        _make_valid_xnav_dict(extra={"nested": {payload: "clean"}}),
+    ):
+        with pytest.raises(N.NavExportError) as exc_x:
+            verify_xnav_case_export_integrity(xpayload, **_XNAV_KW)
+        assert payload not in str(exc_x.value) and secret not in str(exc_x.value)
+        assert exc_x.value.__cause__ is None
+
+    with pytest.raises(FdiAssignError) as exc_a:
+        _arch_check_clean_str(payload, "probe")
+    assert payload not in str(exc_a.value) and secret not in str(exc_a.value)
+    assert exc_a.value.__cause__ is None
+
+    with pytest.raises(FdiNavIntegrityError) as exc_s:
+        fdi_and_xnav_integrity_summary(case_tag=payload)
+    assert payload not in str(exc_s.value) and secret not in str(exc_s.value)
+    assert exc_s.value.__cause__ is None
+
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    with pytest.raises(MeshError) as exc_p:
+        evaluate_guide_printability_mesh_qc(
+            v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=payload
+        )
+    assert payload not in str(exc_p.value) and secret not in str(exc_p.value)
+    assert exc_p.value.__cause__ is None
+
+    with pytest.raises(MeshPrintQCError) as exc_ps:
+        print_and_decimation_qc_summary(part_id=payload)
+    assert payload not in str(exc_ps.value) and secret not in str(exc_ps.value)
+    assert exc_ps.value.__cause__ is None
+
+
+def test_15_r2_p1_1_lowercase_and_case_variant_dicom_json_blocked_zero_echo() -> None:
+    for bad_meta in (
+        {"x": {"vr": "PN", "value": [{"alphabetic": "SYNTH^QA"}]}},
+        {"x": {"VR": "SH", "value": ["Q7"]}},
+        {"x": {"vr": "OB", "inlineBinary": "QUJD"}},
+        {"x": {"vr": "PN"}},
+        {"x": {"alphabetic": "SYNTH^QA"}},
+    ):
+        with pytest.raises(N.NavExportError) as exc:
+            verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"meta": bad_meta}), **_XNAV_KW)
+        assert "SYNTH^QA" not in str(exc.value)
+        assert "QUJD" not in str(exc.value)
+        assert exc.value.__cause__ is None
+
+
+def test_16_r2_p1_2_explicit_reversed_apex_without_axis_and_camelcase_frame_overrides_fail() -> None:
+    # Reversed explicit-fixture apex (20 mm discrepancy vs matrix_4x4 +Z) WITHOUT axis_lps
+    mat_id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    rev_no_axis = _make_valid_xnav_dict()
+    rev_no_axis["implants"][0].update(
+        {"platform_lps": [0.0, 0.0, 0.0], "apex_lps": [0.0, 0.0, -10.0], "matrix_4x4": mat_id}
+    )
+    qc_rev = verify_xnav_case_export_integrity(rev_no_axis, **_XNAV_KW)
+    assert qc_rev.status == "FAIL" and "implant_geometry_frame_inconsistent" in qc_rev.failure_reasons
+    assert fdi_and_xnav_integrity_summary(xnav_qc=qc_rev)["overall_status"] == "FAIL"
+
+    # Consistent explicit-fixture apex WITHOUT axis_lps still PASSES
+    ok_no_axis = copy.deepcopy(rev_no_axis)
+    ok_no_axis["implants"][0]["apex_lps"] = [0.0, 0.0, 10.0]
+    qc_ok = verify_xnav_case_export_integrity(ok_no_axis, **_XNAV_KW)
+    assert qc_ok.status == "PASS" and qc_ok.passed is True
+
+    # CamelCase / plural unit, coordinate_system, and handedness overrides at top level & PB dict
+    id_flat = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    for bad_extra in (
+        {"units": "cm"},
+        {"coordinateSystem": "RAS"},
+        {"frameHandedness": "left"},
+        {"metadata": {"row": 4, "col": 4, "data": id_flat, "coordinateSystem": "RAS"}},
+        {"metadata": {"row": 4, "col": 4, "data": id_flat, "frameHandedness": "left"}},
+    ):
+        qc_bad = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=bad_extra), **_XNAV_KW)
+        assert qc_bad.status == "FAIL" and "invalid_coordinate_frame_or_unit" in qc_bad.failure_reasons, bad_extra
+        assert fdi_and_xnav_integrity_summary(xnav_qc=qc_bad)["overall_status"] == "FAIL", bad_extra
+
+
+def test_17_r2_p1_3_inter_shell_edge_to_edge_x_kiss_rejected_disjoint_passes() -> None:
+    va = np.array(
+        [
+            [-1.0, -0.5, 0.0],
+            [-1.0, 0.5, 0.0],
+            [-1.0, 0.0, 1.0],
+            [1.0, -0.5, 0.0],
+            [1.0, 0.5, 0.0],
+            [1.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    fa = np.array(
+        [[0, 2, 1], [3, 4, 5], [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [2, 0, 3], [2, 3, 5]],
+        dtype=np.int64,
+    )
+    vb = np.array(
+        [
+            [-0.5, -1.0, 2.0],
+            [0.5, -1.0, 2.0],
+            [0.0, -1.0, 1.0],
+            [-0.5, 1.0, 2.0],
+            [0.5, 1.0, 2.0],
+            [0.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    fb = np.array(
+        [[0, 2, 1], [3, 4, 5], [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [2, 0, 3], [2, 3, 5]],
+        dtype=np.int64,
+    )
+    p_kw = dict(min_edge_length_mm=0.001, max_aspect_ratio=1000.0, min_wall_volume_mm3=0.001)
+    assert evaluate_guide_printability_mesh_qc(va, fa, **p_kw).status == "PASS"
+    assert evaluate_guide_printability_mesh_qc(vb, fb, **p_kw).status == "PASS"
+
+    v_kiss, f_kiss = _merge_meshes((va, fa), (vb, fb))
+    vb_disj = vb + np.array([0.0, 0.0, 0.0001], dtype=np.float64)
+    v_disj, f_disj = _merge_meshes((va, fa), (vb_disj, fb))
+
+    for rot, t in ((np.eye(3), np.zeros(3)), _random_se3_1000mm(0), _random_se3_1000mm(7)):
+        qc_kiss = evaluate_guide_printability_mesh_qc(_apply_se3_pts(v_kiss, rot, t), f_kiss, **p_kw)
+        assert qc_kiss.status == "FAIL" and qc_kiss.passed is False
+        assert qc_kiss.n_self_intersections is not None and qc_kiss.n_self_intersections >= 1
+        assert "SELF_INTERSECTIONS_EXCEEDED" in qc_kiss.failure_reasons
+        assert print_and_decimation_qc_summary(qc_kiss)["overall_status"] == "FAIL"
+
+        qc_disj = evaluate_guide_printability_mesh_qc(_apply_se3_pts(v_disj, rot, t), f_disj, **p_kw)
+        assert qc_disj.status == "PASS" and qc_disj.passed is True
+        assert qc_disj.volume_mm3 == pytest.approx(2.0, abs=1e-9)
+        assert print_and_decimation_qc_summary(qc_disj)["overall_status"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        {"approvedForSurgery": True},
+        {"readyForSurgery": True},
+        {"clinicalUse": True},
+        {"surgicalUse": True},
+        {"clinicalClearance": "approved"},
+        {"review_status": "not_unapproved"},
+        {"review_status": "clinical_ready"},
+        {"clinical_status": "ready"},
+        {"meta": {"approvedForSurgery": True}},
+    ],
+)
+def test_18_r2_p2_1_contradictory_surgical_clinical_approval_flags_and_double_negation_fail(
+    bad_extra: Dict[str, Any],
+) -> None:
+    qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=bad_extra), **_XNAV_KW)
+    assert qc.status == "FAIL" and qc.schema_passed is False
+    assert "approval_must_be_not_approved" in qc.failure_reasons
+    s = fdi_and_xnav_integrity_summary(xnav_qc=qc)
+    assert s["overall_status"] == "FAIL" and s["passed"] is False
+    assert s["review_status"] == "draft_ai" and s["requires_doctor_confirmation"] is True
