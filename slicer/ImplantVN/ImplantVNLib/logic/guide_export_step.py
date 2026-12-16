@@ -9,8 +9,9 @@ import numpy as np
 
 from ivn import frames, guide_pipeline as gp, insertion, ios_close, ios_crop
 from ivn.catalog import HandpiecePreset, review_catalog
+from ivn.decision.model import ImplantPlan
 from ivn.drill_protocol import DrillSpec, DrillStopSpec, ProtocolKitSpec
-from ivn.guide import SleeveSpec
+from ivn.guide import GuideError, SleeveSpec, place_sleeve
 from ivn.guide_body import DecimateSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
@@ -22,6 +23,8 @@ from .mrml_bridge import _parent_world_matrix_ras
 
 STEP_INDEX = 7
 STATUS_TEXT = "RESEARCH ONLY · ESTIMATED · Bản nháp cần bác sĩ xác nhận"
+UNDERCUT_HEATMAP_NAME = "ESTIMATED · Bản đồ màu vùng lẹm 3D · RESEARCH ONLY"
+_UNDERCUT_COLOR_NODE_NAME = "IVN_UndercutHeatmapLUT"
 
 
 @dataclass(frozen=True)
@@ -153,18 +156,314 @@ def _pose_footprint(closed, options):
 
 
 @dataclass(frozen=True)
+class SleeveOffsetDiagnostic:
+    """Step 7 diagnostic-only sleeve offset & model clearance check in CBCT_LPS (mm).
+
+    Purely informational: never bypasses or replaces the CAD/export safety gates.
+    """
+
+    sleeve_offset_mm: Optional[float]
+    sleeve_height_mm: Optional[float]
+    sleeve_outer_diameter_mm: Optional[float]
+    sleeve_inner_diameter_mm: Optional[float]
+    tissue_thickness_along_axis_mm: Optional[float]
+    sleeve_clearance_mm: Optional[float]
+    min_signed_mm: Optional[float]
+    lower_bound_mm: Optional[float]
+    clearance_status: str
+    reason: str
+    source: str
+    requires_doctor_confirmation: bool = True
+
+
+def inspect_pose_sleeve_offset(
+    mesh: Any,
+    plan: Any,
+    *,
+    offset_override_mm: Optional[float] = None,
+    closed_mesh: Optional[tuple] = None,
+    preset_path: Any = None,
+    strict: bool = False,
+) -> SleeveOffsetDiagnostic:
+    """Inspect ``sleeve.offset_mm`` and geometric ``sleeve_clearance_mm`` against the registered IOS.
+
+    Fail-closed on unmeasurable geometry: ``clearance_status="UNKNOWN"`` and ``sleeve_clearance_mm=None``
+    (never returns ``0.0`` or ``"CLEAR"`` when measurement fails). When ``strict=True``, raises
+    :class:`GuidePipelineError` on invalid inputs.
+    """
+    try:
+        if not isinstance(plan, ImplantPlan):
+            raise GuidePipelineError("Cần ImplantPlan để kiểm tra sleeve offset")
+        vertices, faces = ios_close._check_input(*mesh)
+        prm = gp.default_arch_site_params()
+        _, _, tissue = gp._pose_tissue_along(plan.platform_lps, plan.axis_lps, vertices, prm)
+        sleeve_in = gp.sleeve_input_for_pose(
+            plan.platform_lps, plan.axis_lps, plan.diameter_mm, plan.length_mm, vertices, prm, preset_path,
+        )
+        sleeve = sleeve_in.sleeve
+        source = "auto_pose_bsr_observed"
+        if offset_override_mm is not None:
+            sleeve = SleeveSpec(
+                sleeve.inner_diameter_mm,
+                sleeve.outer_diameter_mm,
+                sleeve.height_mm,
+                offset_override_mm,
+                sleeve.lip,
+            )
+            source = "manual_offset_override"
+        placement = place_sleeve(plan, sleeve)
+        if closed_mesh is not None:
+            mc = gp.check_sleeve_model(placement, closed_mesh[0], closed_mesh[1], original_scan=(vertices, faces))
+        else:
+            try:
+                validate_closed_mesh(vertices, faces)
+            except MeshError:
+                mc = gp._surface_gap(placement, vertices, faces)
+            else:
+                mc = gp.check_sleeve_model(placement, vertices, faces)
+        if mc.status == "CLEAR":
+            clearance_mm = mc.lower_bound_mm
+        elif mc.status in ("CONTACT", "COLLISION"):
+            clearance_mm = mc.min_signed_mm
+        else:
+            clearance_mm = None
+        return SleeveOffsetDiagnostic(
+            sleeve_offset_mm=float(sleeve.offset_mm),
+            sleeve_height_mm=float(sleeve.height_mm),
+            sleeve_outer_diameter_mm=float(sleeve.outer_diameter_mm),
+            sleeve_inner_diameter_mm=float(sleeve.inner_diameter_mm),
+            tissue_thickness_along_axis_mm=float(tissue),
+            sleeve_clearance_mm=None if clearance_mm is None else float(clearance_mm),
+            min_signed_mm=None if mc.min_signed_mm is None else float(mc.min_signed_mm),
+            lower_bound_mm=None if mc.lower_bound_mm is None else float(mc.lower_bound_mm),
+            clearance_status=str(mc.status),
+            reason=str(mc.reason),
+            source=source,
+            requires_doctor_confirmation=True,
+        )
+    except (GuideError, MeshError, frames.FrameError, ValueError, TypeError) as exc:
+        if strict:
+            raise GuidePipelineError(str(exc)) from exc
+        return SleeveOffsetDiagnostic(
+            None, None, None, None, None, None, None, None,
+            "UNKNOWN", str(exc), "unknown", True,
+        )
+
+
+def format_sleeve_diagnostic(diag: Optional[SleeveOffsetDiagnostic]) -> str:
+    """Human-readable Vietnamese diagnostic line for Step 7 UI (always tagged ESTIMATED/WARNING/UNKNOWN)."""
+    if diag is None or diag.clearance_status == "UNKNOWN" or diag.sleeve_offset_mm is None:
+        reason = "Chưa có dữ liệu" if diag is None else diag.reason
+        return f"UNKNOWN · Chưa xác định khe hở ống dẫn: {reason}"
+    src_note = "nhập tay" if diag.source == "manual_offset_override" else "tự động BSR"
+    tissue_txt = (
+        ""
+        if diag.tissue_thickness_along_axis_mm is None
+        else f", mô dọc trục {diag.tissue_thickness_along_axis_mm:.2f} mm"
+    )
+    if diag.clearance_status == "CLEAR" and diag.sleeve_clearance_mm is not None:
+        return (
+            f"ESTIMATED · Sleeve offset {diag.sleeve_offset_mm:.2f} mm ({src_note}{tissue_txt}, "
+            f"cao {diag.sleeve_height_mm:.2f} mm, Øngoài {diag.sleeve_outer_diameter_mm:.2f} mm) · "
+            f"Khe hở ống dẫn (sleeve_clearance_mm) >= {diag.sleeve_clearance_mm:.3f} mm (CLEAR) · "
+            "Cần bác sĩ xác nhận."
+        )
+    val_txt = "" if diag.sleeve_clearance_mm is None else f" ({diag.sleeve_clearance_mm:+.3f} mm)"
+    return (
+        f"WARNING · Sleeve offset {diag.sleeve_offset_mm:.2f} mm ({src_note}{tissue_txt}) · "
+        f"Khe hở ống dẫn {diag.clearance_status}{val_txt}: {diag.reason} · Cần bác sĩ kiểm tra."
+    )
+
+
+def build_undercut_heatmap_polydata_ras(
+    vertices_lps: Any,
+    faces: Any,
+    undercut_scalars: insertion.UndercutMap,
+    *,
+    scalar_mode: str = "undercut_angle_deg",
+) -> tuple[Any, Any, tuple[float, float], str]:
+    """Build a RAS ``vtkPolyData`` + ``vtkLookupTable`` carrying per-vertex & per-face undercut scalars.
+
+    Uses only ``vtkmodules`` and ``ivn.frames.lps_to_ras_points`` (importable in headless ``PythonSlicer``
+    without opening Slicer GUI).
+    """
+    if scalar_mode not in ("undercut_angle_deg", "depth_mm"):
+        raise GuidePipelineError("scalar_mode phải là 'undercut_angle_deg' hoặc 'depth_mm'")
+    if not isinstance(undercut_scalars, insertion.UndercutMap):
+        raise GuidePipelineError("Cần insertion.UndercutMap để dựng bản đồ màu vùng lẹm")
+    verts = np.asarray(vertices_lps, dtype=np.float64)
+    tris = np.asarray(faces, dtype=np.int64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)):
+        raise GuidePipelineError("Đỉnh lưới bản đồ vùng lẹm phải là (N, 3) hữu hạn")
+    if tris.ndim != 2 or tris.shape[1] != 3 or len(tris) < 1 or int(tris.min()) < 0 or int(tris.max()) >= len(verts):
+        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm không hợp lệ")
+    if len(undercut_scalars.is_undercut) != len(verts):
+        raise GuidePipelineError("Kích thước mảng vô hướng undercut không khớp số đỉnh lưới")
+
+    from vtkmodules.util import numpy_support as ns
+    from vtkmodules.vtkCommonCore import vtkLookupTable, vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+
+    verts_ras = np.ascontiguousarray(frames.lps_to_ras_points(verts), dtype=np.float64)
+    poly = vtkPolyData()
+    pts = vtkPoints()
+    pts.SetData(ns.numpy_to_vtk(verts_ras, deep=True))
+    poly.SetPoints(pts)
+    conn = np.hstack([np.full((len(tris), 1), 3, dtype=np.int64), tris]).ravel()
+    ca = vtkCellArray()
+    ca.ImportLegacyFormat(ns.numpy_to_vtkIdTypeArray(conn, deep=True))
+    poly.SetPolys(ca)
+
+    pd = poly.GetPointData()
+    ang = undercut_scalars.undercut_angle_deg
+    if ang is None:
+        ang = np.where(undercut_scalars.is_undercut, 45.0, 0.0)
+    ang_disp = np.where(np.isfinite(ang), ang, 90.0).astype(np.float32)
+    arr_ang = ns.numpy_to_vtk(ang_disp, deep=True)
+    arr_ang.SetName("undercut_angle_deg")
+    pd.AddArray(arr_ang)
+
+    vmax_depth = max(0.5, float(undercut_scalars.depth_limit_mm or 0.2) * 2.5)
+    if undercut_scalars.depth_mm is not None:
+        dep = np.asarray(undercut_scalars.depth_mm, dtype=np.float64)
+        finite_pos = dep[np.isfinite(dep) & (dep > 0.0)]
+        if finite_pos.size:
+            vmax_depth = max(vmax_depth, float(finite_pos.max()))
+        dep_disp = np.where(
+            ~undercut_scalars.is_undercut,
+            0.0,
+            np.where(np.isfinite(dep), dep, vmax_depth),
+        ).astype(np.float32)
+        arr_dep = ns.numpy_to_vtk(dep_disp, deep=True)
+        arr_dep.SetName("undercut_depth_mm")
+        pd.AddArray(arr_dep)
+
+    arr_u = ns.numpy_to_vtk(np.asarray(undercut_scalars.is_undercut, dtype=np.uint8), deep=True)
+    arr_u.SetName("is_undercut")
+    pd.AddArray(arr_u)
+
+    if undercut_scalars.above_limit is not None:
+        arr_lim = ns.numpy_to_vtk(np.asarray(undercut_scalars.above_limit, dtype=np.uint8), deep=True)
+        arr_lim.SetName("undercut_above_limit")
+        pd.AddArray(arr_lim)
+
+    if undercut_scalars.face_undercut_angle_deg is not None and len(undercut_scalars.face_undercut_angle_deg) == len(tris):
+        f_ang = np.where(
+            np.isfinite(undercut_scalars.face_undercut_angle_deg),
+            undercut_scalars.face_undercut_angle_deg,
+            90.0,
+        ).astype(np.float32)
+        arr_fang = ns.numpy_to_vtk(f_ang, deep=True)
+        arr_fang.SetName("face_undercut_angle_deg")
+        poly.GetCellData().AddArray(arr_fang)
+
+    if scalar_mode == "depth_mm" and undercut_scalars.depth_mm is not None:
+        active_name = "undercut_depth_mm"
+        vmax = float(vmax_depth)
+    else:
+        active_name = "undercut_angle_deg"
+        finite_ang = ang_disp[ang_disp > 0.0]
+        vmax = max(30.0, float(finite_ang.max())) if finite_ang.size else 45.0
+    pd.SetActiveScalars(active_name)
+
+    lut = vtkLookupTable()
+    lut.SetNumberOfTableValues(256)
+    lut.SetRange(0.0, vmax)
+    lut.Build()
+    lut.SetTableValue(0, 0.30, 0.78, 0.48, 1.0)  # 0 deg / 0 mm: vùng thoát khuôn an toàn (xanh dịu)
+    for idx in range(1, 256):
+        t = idx / 255.0
+        if t < 0.5:
+            s = t / 0.5
+            r = 0.30 + s * (0.98 - 0.30)
+            g = 0.78 + s * (0.76 - 0.78)
+            b = 0.48 + s * (0.14 - 0.48)
+        else:
+            s = (t - 0.5) / 0.5
+            r = 0.98 + s * (0.88 - 0.98)
+            g = 0.76 + s * (0.14 - 0.76)
+            b = 0.14 + s * (0.14 - 0.14)
+        lut.SetTableValue(idx, r, g, b, 1.0)
+    return poly, lut, (0.0, vmax), active_name
+
+
+def publish_undercut_heatmap_node(
+    vertices_lps: Any,
+    faces: Any,
+    undercut_scalars: insertion.UndercutMap,
+    *,
+    name: str = UNDERCUT_HEATMAP_NAME,
+    scalar_mode: str = "undercut_angle_deg",
+    opacity: float = 0.92,
+) -> Any:
+    """Publish a non-persistent MRML 3D scalar heatmap model node for Step 7 undercut inspection."""
+    import slicer
+
+    poly, lut, srange, active_name = build_undercut_heatmap_polydata_ras(
+        vertices_lps, faces, undercut_scalars, scalar_mode=scalar_mode,
+    )
+    scene = slicer.mrmlScene
+    color_node = scene.GetFirstNodeByName(_UNDERCUT_COLOR_NODE_NAME) if hasattr(scene, "GetFirstNodeByName") else None
+    if color_node is None and hasattr(scene, "AddNewNodeByClass"):
+        try:
+            color_node = scene.AddNewNodeByClass("vtkMRMLColorTableNode", _UNDERCUT_COLOR_NODE_NAME)
+            if color_node is not None:
+                color_node.SetSaveWithScene(False)
+                if hasattr(color_node, "SetHideFromEditors"):
+                    color_node.SetHideFromEditors(True)
+                if hasattr(color_node, "SetTypeToUser"):
+                    color_node.SetTypeToUser()
+                if hasattr(color_node, "SetNumberOfColors"):
+                    color_node.SetNumberOfColors(256)
+        except Exception:  # noqa: BLE001 - fallback to display-node default LUT in minimal MRML stubs
+            color_node = None
+    if color_node is not None and hasattr(color_node, "GetLookupTable") and color_node.GetLookupTable() is not None:
+        target_lut = color_node.GetLookupTable()
+        target_lut.DeepCopy(lut)
+
+    node = scene.AddNewNodeByClass("vtkMRMLModelNode", name)
+    node.SetSaveWithScene(False)
+    if hasattr(node, "SetAttribute"):
+        node.SetAttribute("ImplantVN.Provenance", STATUS_TEXT)
+    node.SetAndObservePolyData(poly)
+    node.CreateDefaultDisplayNodes()
+    disp = node.GetDisplayNode()
+    if disp is not None:
+        if color_node is not None and hasattr(disp, "SetAndObserveColorNodeID") and hasattr(color_node, "GetID"):
+            disp.SetAndObserveColorNodeID(color_node.GetID())
+        if hasattr(disp, "SetScalarVisibility"):
+            disp.SetScalarVisibility(True)
+        if hasattr(disp, "SetActiveScalarName"):
+            disp.SetActiveScalarName(active_name)
+        if hasattr(disp, "SetActiveScalar"):
+            disp.SetActiveScalar(active_name, 0)
+        if hasattr(disp, "SetScalarRangeFlag") and hasattr(disp, "UseManualScalarRange"):
+            disp.SetScalarRangeFlag(disp.UseManualScalarRange)
+        if hasattr(disp, "SetScalarRange"):
+            disp.SetScalarRange(float(srange[0]), float(srange[1]))
+        if hasattr(disp, "SetOpacity"):
+            disp.SetOpacity(float(opacity))
+    return node
+
+
+@dataclass(frozen=True)
 class InsertionEstimate:
     check: insertion.InsertionCheck
     requires_doctor_confirmation: bool = True
+    undercut_scalars: Optional[insertion.UndercutMap] = None
+    closed_vertices_lps: Optional[np.ndarray] = None
+    closed_faces: Optional[np.ndarray] = None
+    sleeve_diagnostic: Optional[SleeveOffsetDiagnostic] = None
 
     @property
     def status(self):
         return "ESTIMATED" if self.check.passed else "BLOCKED"
 
 
-def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps):
+def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps, *, sleeve_offset_mm=None):
     """Measure only the registered draft footprint. CAD recomputes its own check."""
-    closed = prepare_pose(mesh, plan, teeth, jaw, load_guide_preset(), preview=True,
+    preset = load_guide_preset()
+    closed = prepare_pose(mesh, plan, teeth, jaw, preset, preview=True,
                           direction=options.insertion_direction)
     direction, rim = _pose_footprint(closed, options)
     if rim is None:
@@ -173,7 +472,35 @@ def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps):
     check = insertion.insertion_direction_check(
         (closed.vertices, closed.faces), footprint.insertion_axis_lps, jaw=jaw, footprint=footprint,
         max_undercut_fraction=max_fraction, eps=eps, backend="auto")
-    return InsertionEstimate(check)
+    limit_mm = float(preset.value("guide.offset_mm"))
+    cap_mm = max(2.0, 2.0 * limit_mm)
+    res_mm = min(max(float(eps), 0.005), cap_mm)
+    scalars = insertion.undercut_map(
+        (closed.vertices, closed.faces),
+        footprint.insertion_axis_lps,
+        eps,
+        depth_cap_mm=cap_mm,
+        depth_resolution_mm=res_mm,
+        depth_limit_mm=limit_mm,
+        footprint=footprint,
+        include_faces=True,
+        backend="auto",
+    )
+    sleeve_diag = inspect_pose_sleeve_offset(
+        mesh,
+        plan,
+        offset_override_mm=sleeve_offset_mm,
+        closed_mesh=(closed.vertices, closed.faces),
+        strict=False,
+    )
+    return InsertionEstimate(
+        check,
+        requires_doctor_confirmation=True,
+        undercut_scalars=scalars,
+        closed_vertices_lps=closed.vertices,
+        closed_faces=closed.faces,
+        sleeve_diagnostic=sleeve_diag,
+    )
 
 
 def simulated_drill_inputs(plan, teeth, jaw, *, reference_up_lps=None):
