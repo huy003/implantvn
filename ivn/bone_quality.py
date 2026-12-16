@@ -541,7 +541,7 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "gray/grey value",
         re.compile(
             rf"{_NOT_LETTER_BEFORE}(?:"
-            r"gr[ae]y[_\s-]+values?"
+            r"gr[ae]y[\s_-]*_[\s_-]*values?"
             r"|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d"
             rf"|\d+(?:[.,]\d+)?[\s_-]*g{_F06_SEP}{{0,12}}v"
             rf"|g{_F06_SEP}{{0,12}}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
@@ -624,9 +624,30 @@ _F06_EN_CALIBRATED_REV_RE = re.compile(
 )
 _F06_EN_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"(?:not|never|no|without|neither|nor)"
+    r"(?:not|never|no|without|neither|nor|cannot)"
     r"|(?:is|are|was|were|has|have|had|can|could|must|should|does|do|did)n't"
     r")(?:[\s_-]+(?:yet|ever|been|be|being|fully|properly|clinically|phantom|any)){0,3}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_GRAY_VALUE_PHRASE_RE = re.compile(
+    r"(?<![a-z0-9])gr[ae]y[\s-]+values?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_UNCALIBRATED_BEFORE_GRAY_RE = re.compile(
+    r"(?<![a-z0-9])(?:uncalibrated|non[\s-]+calibrated)(?:[\s-]+[a-z0-9]+){0,3}[\s-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_UNCALIBRATED_AFTER_GRAY_RE = re.compile(
+    r"^(?:[\s-]+[a-z0-9]+){0,4}[\s-]+(?:uncalibrated|non[\s-]+calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NEG_CAL_AFTER_GRAY_RE = re.compile(
+    r"^(?:[\s-]+[a-z0-9]+){0,5}[\s-]+(?P<cal>calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_DOUBLE_NEG_BEFORE_RE = re.compile(
+    r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|cannot|can't|isn't|aren't|wasn't|weren't)"
+    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:not|never)[\s_-]+$",
     re.IGNORECASE,
 )
 _F06_QUANT_HEAD_FOLDED_RE = re.compile(
@@ -714,21 +735,41 @@ def _is_vi_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
 def _is_en_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
     cal_start = m.start("cal")
     before_cal = sub[max(0, cal_start - 48) : cal_start]
-    if re.search(
-        r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|cannot|can't|isn't|aren't|wasn't|weren't)"
-        r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:not|never)[\s_-]+$",
-        before_cal,
-        re.IGNORECASE,
-    ):
+    if _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cal) is not None:
         return False
     return _F06_EN_LOCAL_NEG_BEFORE_CAL_RE.search(before_cal) is not None
 
 
 _F06_EN_NOT_UNCALIBRATED_RE = re.compile(
     r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|isn't|aren't|wasn't|weren't)"
-    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+uncalibrated(?![a-z0-9])",
+    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:uncalibrated|non[\s_-]+calibrated)(?![a-z0-9])",
     re.IGNORECASE,
 )
+
+
+def _is_gray_value_explicit_non_cal_disclaimer(cal_sub: str, gm: re.Match[str]) -> bool:
+    """Chỉ miễn trừ cụm ``gray/grey value(s)`` khi đi kèm tuyên bố phủ định hiệu chuẩn tường minh
+    trực tiếp trong cùng vế câu (vd ``CBCT gray values are not calibrated`` / ``uncalibrated CBCT gray values``).
+    Mọi nhắc rời (``gray value``), khẳng định hiệu chuẩn, phủ định kép hoặc có giá trị số đều bị chặn."""
+    if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+        return False
+    after_gm = cal_sub[gm.end() :]
+    m_after_cal = _F06_EN_NEG_CAL_AFTER_GRAY_RE.match(after_gm)
+    if m_after_cal is not None:
+        between = after_gm[: m_after_cal.start("cal")]
+        cal_abs_start = gm.end() + m_after_cal.start("cal")
+        before_cal = cal_sub[max(0, cal_abs_start - 48) : cal_abs_start]
+        if (
+            _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cal) is None
+            and _F06_EN_LOCAL_NEG_BEFORE_CAL_RE.search(between) is not None
+        ):
+            return True
+    before_gm = cal_sub[: gm.start()]
+    if _F06_EN_UNCALIBRATED_BEFORE_GRAY_RE.search(before_gm) is not None:
+        return True
+    if _F06_EN_UNCALIBRATED_AFTER_GRAY_RE.match(after_gm) is not None:
+        return True
+    return False
 
 
 def _check_folded_quantitative_clauses(folded: str, *, path: str) -> None:
@@ -755,6 +796,11 @@ def _check_folded_quantitative_clauses(folded: str, *, path: str) -> None:
                 raise BoneQualityError(
                     f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
                 )
+            for gm in _F06_GRAY_VALUE_PHRASE_RE.finditer(cal_sub):
+                if not _is_gray_value_explicit_non_cal_disclaimer(cal_sub, gm):
+                    raise BoneQualityError(
+                        f"Cấm chỉ số định lượng (gray/grey value) tại {path}: phát hiện vi phạm F06"
+                    )
 
         for nm_rev in _F06_NUM_TOKEN_RE.finditer(clause):
             before_num = clause[: nm_rev.start()]

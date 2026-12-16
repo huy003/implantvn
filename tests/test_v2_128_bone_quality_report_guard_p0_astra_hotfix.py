@@ -2179,6 +2179,219 @@ def test_r9_p2_1_dual_anatomy_independent_clause_controls() -> None:
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R8 (R10) — P0-1, P1-1, P2-1, P3-1:
+# Balanced nested delimiters, post-budget qualifier vs error-budget target,
+# discretization vs error-budget separation, coordinated-target whitelist,
+# budget-of-amount validation, and explicit F06 non-calibration disclaimers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("expected", "expected_flags", "text"),
+    [
+        # Exact B1–B12 & C1–C7 probes from docs/audit/AUDIT_V2128R8.md:49-67
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm, after applying the error budget."),
+        (False, ["1.0 mm"], "The IAN clearance (after applying the error budget) is 1.0 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, after the error budget is deducted."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm, sau khi trừ dự phòng sai số."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh (sau khi trừ dự phòng sai số) là 4.65 mm."),
+        (
+            False,
+            ["4.65 mm"],
+            "The clearance to the canal is 4.65 mm (after subtracting the 1.0 mm error budget for registration).",
+        ),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm [after the error budget (registration)]."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm {sau trừ dự phòng sai số [đăng ký]}."),
+        (False, ["4.65 mm"], "The clearance to the canal (and sinus floor [bilaterally]) is 4.65 mm."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh (và đáy xoang [hai bên]) là 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the canal is 4.65 mm and to the sinus floor as well."),
+        (False, ["0.2 mm"], "IAN clearance is 3.65 mm (after the 0.2 mm error budget)."),
+        (True, [], "IAN clearance is 3.65 mm, after applying the error budget."),
+        (True, [], "The IAN clearance (after applying the error budget) is 3.65 mm."),
+        (True, [], "IAN clearance is 4.65 mm; we did not assess the sinus floor."),
+        (True, [], "Khoảng cách tới ống thần kinh là 4.65 mm, chưa đánh giá đáy xoang."),
+        (True, [], "IAN clearance is 3.65 mm (after subtracting the error budget of 1.0 mm)."),
+        (True, [], "IAN clearance is 4.65 mm (sinus floor not measured)."),
+        (True, [], "CBCT gray values are not calibrated."),
+        # Generalized P0-1: EN/VI post-budget phrasing, nested delimiters, coordinated tail idioms
+        (True, [], "IAN clearance is 3.65 mm, after the error budget is deducted."),
+        (True, [], "Khoảng cách tới ống thần kinh là 3.65 mm, sau khi trừ dự phòng sai số."),
+        (True, [], "Khoảng cách tới ống thần kinh (sau khi trừ dự phòng sai số) là 3.65 mm."),
+        (
+            True,
+            [],
+            "The clearance to the canal is 3.65 mm (after subtracting the 1.0 mm error budget for registration).",
+        ),
+        (True, [], "IAN clearance is 3.65 mm [after the error budget (registration)]."),
+        (True, [], "Khoảng cách tới ống thần kinh là 3.65 mm {sau trừ dự phòng sai số [đăng ký]}."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, after the error budget has been applied."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, with the error budget deducted."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm after applying the error budget."),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm after applying the error budget."),
+        (True, [], "IAN clearance is 3.65 mm after applying the error budget."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm sau khi trừ dự phòng sai số."),
+        (True, [], "Khoảng cách tới ống thần kinh là 3.65 mm sau khi trừ dự phòng sai số."),
+        (False, ["1.0 mm"], "Khoảng cách tới ống thần kinh (sau khi áp dụng dự phòng sai số) là 1.0 mm."),
+        (True, [], "Khoảng cách tới ống thần kinh (sau khi áp dụng dự phòng sai số) là 3.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm ((after error budget))."),
+        (False, ["4.65 mm"], "The IAN clearance ((after error budget)) is 4.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after error budget, registration)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm [after applying the error budget — registration]."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (and sinus floor [bilaterally])."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm (và đáy xoang [hai bên])."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm và tới đáy xoang cũng vậy."),
+        (False, ["4.65 mm"], "Clearance to the canal is 4.65 mm as well as to the sinus floor."),
+        (False, ["3.65 mm"], "IAN clearance is 3.65 mm (after subtracting the 1.0 mm error budget) and to the sinus floor."),
+        # Generalized P1-1: discretization vs error-budget separation
+        (False, ["0.2 mm"], "IAN clearance is 3.65 mm (after subtracting the error budget of 0.2 mm)."),
+        (False, ["0.2 mm"], "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ 0.2 mm dự phòng sai số)."),
+        (False, ["0.2 mm"], "IAN error budget is 0.2 mm."),
+        (False, ["0.2 mm"], "Dự phòng sai số tới ống thần kinh là 0.2 mm."),
+        (True, [], "IAN error budget is 1.0 mm."),
+        (True, [], "IAN discretization error is 0.2 mm."),
+        (False, ["1.0 mm"], "IAN discretization error is 1.0 mm."),
+        (True, [], "Sai số rời rạc tới ống thần kinh là 0.2 mm."),
+        (False, ["1.0 mm"], "Sai số rời rạc tới ống thần kinh là 1.0 mm."),
+        # Generalized P2-1: budget-of-amount, independent clauses, unmeasured & pre-budget controls
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after subtracting the error budget of 1.0 mm)."),
+        (True, [], "The IAN clearance (after subtracting the error budget of 1.0 mm) is 3.65 mm."),
+        (False, ["4.65 mm"], "The IAN clearance (after subtracting the error budget of 1.0 mm) is 4.65 mm."),
+        (True, [], "IAN clearance is 3.65 mm (after subtracting 1.0 mm for the error budget)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after subtracting 1.0 mm for the error budget)."),
+        (False, ["0.2 mm"], "IAN clearance is 3.65 mm (after subtracting 0.2 mm for the error budget)."),
+        (True, [], "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ dự phòng sai số bằng 1.0 mm)."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm (sau khi trừ dự phòng sai số bằng 1.0 mm)."),
+        (True, [], "IAN clearance is 4.65 mm (sinus floor was not assessed)."),
+        (True, [], "Khoảng cách tới ống thần kinh là 4.65 mm (chưa đánh giá đáy xoang)."),
+        (True, [], "IAN clearance is 4.65 mm, sinus floor (not measured)."),
+        (True, [], "IAN clearance is 4.65 mm, before applying the error budget."),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm, before applying the error budget."),
+    ],
+)
+def test_r10_audit_v2128r8_p0_p1_p2_and_generalized_variants(
+    expected: bool, expected_flags: list[str], text: str
+) -> None:
+    case_a = make_valid_approved_case()
+    want = (True, True, True) if expected else (False, False, False)
+    assert rg.check_text(text, case_a) == expected_flags
+    assert _accepted(case_a, text) == want
+
+
+def test_r10_p1_1_dual_anatomy_cross_structure_budget_and_discretization() -> None:
+    dual_case = copy.deepcopy(make_valid_approved_case())
+    dual_case["measurements"].append(
+        {
+            "id": "m-sinus-r10",
+            "type": "clearance_sinus",
+            "review_status": "approved",
+            "unit": "mm",
+            "value_mm": 8.2,
+            "error_budget_mm": 0.5,
+            "value_after_budget_mm": 7.7,
+            "discretization_mm": 0.2,
+            "collision": False,
+            "interior_overlap": False,
+            "contact_within_discretization": False,
+            "closest_implant_point_lps": [0.0, 0.0, -11.0],
+        }
+    )
+    # Cross-structure error budget mismatch and discretization-as-budget both blocked
+    assert rg.check_text("IAN clearance is 3.65 mm (after the 0.5 mm error budget).", dual_case) == ["0.5 mm"]
+    assert _accepted(dual_case, "IAN clearance is 3.65 mm (after the 0.5 mm error budget).") == (False, False, False)
+    assert rg.check_text("Sinus clearance is 7.7 mm (after the 1.0 mm error budget).", dual_case) == ["1.0 mm"]
+    assert _accepted(dual_case, "Sinus clearance is 7.7 mm (after the 1.0 mm error budget).") == (False, False, False)
+    assert rg.check_text("Sinus clearance is 7.7 mm (after the 0.2 mm error budget).", dual_case) == ["0.2 mm"]
+    assert _accepted(dual_case, "Sinus clearance is 7.7 mm (after the 0.2 mm error budget).") == (False, False, False)
+    assert rg.check_text("Sinus clearance is 8.2 mm (after subtracting the error budget of 0.5 mm).", dual_case) == [
+        "8.2 mm"
+    ]
+    assert _accepted(dual_case, "Sinus clearance is 8.2 mm (after subtracting the error budget of 0.5 mm).") == (
+        False,
+        False,
+        False,
+    )
+    # Exact same-measurement error budget passes across all three paths
+    assert _accepted(dual_case, "Sinus clearance is 7.7 mm (after the 0.5 mm error budget).") == (True, True, True)
+    assert _accepted(dual_case, "Sinus clearance is 7.7 mm (after subtracting the error budget of 0.5 mm).") == (
+        True,
+        True,
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "CBCT gray values are not calibrated.",
+        "CBCT grey values are not calibrated.",
+        "CBCT gray values are uncalibrated.",
+        "Uncalibrated CBCT gray values.",
+        "Giá trị xám CBCT chưa được hiệu chuẩn.",
+        "Giá trị xám CBCT chưa hiệu chuẩn.",
+        "IAN clearance is 4.65 mm. CBCT gray values are not calibrated.",
+    ],
+)
+def test_r10_p3_1_explicit_non_calibration_disclaimers_accepted(text: str) -> None:
+    case_a = make_valid_approved_case()
+    item = BoneQualityAssessment(
+        cortical="moderate",
+        trabecular="moderate_visual",
+        defect="none_observed",
+        notes=text,
+        assessor="BS. Minh",
+        assessed_at="2026-04-15T09:00:00Z",
+    )
+    reject_quantitative_density(item)
+    assert rg.check_text(text, case_a) == []
+    assert _accepted(case_a, text) == (True, True, True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "gray value",
+        "grey value",
+        "CBCT gray values.",
+        "CBCT gray values are calibrated.",
+        "CBCT gray values are not uncalibrated.",
+        "CBCT gray values are not non-calibrated.",
+        "CBCT gray values are not calibrated, mean is 650.",
+        "CBCT gray values are not calibrated; bone is D2.",
+        "CBCT gray values are not calibrated to HU.",
+        "Mean bone density is 500 HU.",
+        "Bone density is D2.",
+        "Misch D3 cortical bone.",
+    ],
+)
+def test_r10_p3_1_f06_quantitative_and_unqualified_gray_value_still_blocked(text: str) -> None:
+    case_a = make_valid_approved_case()
+    with pytest.raises(BoneQualityError):
+        reject_quantitative_density(text)
+    assert "F06_DENSITY_CLAIM_DETECTED" in rg.check_narrative_f06(text)
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("PatientName=SYNTHETIC_TOK_9981; mean HU is 650.", "SYNTHETIC_TOK_9981"),
+        ("Bệnh nhân: SYNTHETIC_BN_7721; mật độ xương D2 là 500 HU.", "SYNTHETIC_BN_7721"),
+    ],
+)
+def test_r10_p3_1_mixed_phi_and_f06_fallback_zero_echo(text: str, secret: str) -> None:
+    case_a = make_valid_approved_case()
+    flags = rg.check_text(text, case_a)
+    g_out, g_flags = rg.guard(text, case_a, "fallback")
+    ex = explain_case(case_a, llm_fn=lambda _: text)
+    pdf = build_report_sections(case_a, narrative_text=text)[-1]
+    assert flags != []
+    assert g_out == "fallback" and g_flags == flags
+    assert ex.used_fallback is True and ex.text != text
+    assert pdf["fallback_used"] is True and pdf["flagged_count"] >= 1
+    assert secret not in repr((flags, g_out, g_flags, ex.text, pdf))
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 
