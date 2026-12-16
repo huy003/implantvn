@@ -2075,6 +2075,110 @@ def test_r8_p0_1_dual_anatomy_comma_clause_boundary_control() -> None:
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R7 (R9) — P0-1 & P2-1: Unified prefix/suffix qualifiers, braces,
+# subtracted-budget-amount parens, preceding closed parens, and clause boundaries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        # Exact A1–A17 single-anatomy probes from docs/audit/AUDIT_V2128R7.md:133-150
+        (True, "The implant is 4 mm in diameter with 4.65 mm of canal clearance (after error budget 3.65 mm)."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of canal clearance (after error budget 4.65 mm)."),
+        (False, "The implant is 10 mm in length with IAN clearance of 4.65 mm, after error budget."),
+        (False, "IAN clearance is 4.65 mm — after error budget."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 mm, sau trừ dự phòng sai số."),
+        (False, "The implant is 4 mm in diameter with IAN clearance of 4.65 mm, sinus floor and adjacent root."),
+        (False, "Clearance to the canal is 4.65 mm and to the sinus floor."),
+        (False, "Khoảng cách tới ống thần kinh là 4.65 mm và tới đáy xoang."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance {after error budget}."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance (after the 1.0 mm error budget)."),
+        (False, "Trụ implant dài 10 mm với 4.65 mm cách ống thần kinh (sau trừ 1.0 mm dự phòng sai số)."),
+        (False, "The IAN clearance (after error budget) is 4.65 mm."),
+        (False, "Khoảng cách tới ống thần kinh (sau trừ dự phòng sai số) là 4.65 mm."),
+        (False, "The clearance to the canal (and sinus floor) is 4.65 mm."),
+        (False, "Khoảng cách tới ống thần kinh (và đáy xoang) là 4.65 mm."),
+        (True, "The implant is 4.65 mm from the canal; the sinus floor remains intact."),
+        (True, "The implant is 4.65 mm from the canal; đáy xoang chưa đo."),
+        # Positive counterparts & generalized EN/VI combos
+        (True, "The implant is 10 mm in length with IAN clearance of 3.65 mm, after error budget."),
+        (True, "IAN clearance is 3.65 mm — after error budget."),
+        (True, "Khoảng cách tới ống thần kinh là 3.65 mm, sau trừ dự phòng sai số."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance {after error budget}."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance (after the 1.0 mm error budget)."),
+        (False, "The implant is 10 mm in length with 3.65 mm of IAN clearance (after the 4.65 mm error budget)."),
+        (True, "Trụ implant dài 10 mm với 3.65 mm cách ống thần kinh (sau trừ 1.0 mm dự phòng sai số)."),
+        (False, "Trụ implant dài 10 mm với 3.65 mm cách ống thần kinh (sau trừ 4.65 mm dự phòng sai số)."),
+        (False, "IAN clearance of 4.65 mm (after the 1.0 mm error budget)."),
+        (True, "IAN clearance of 3.65 mm (after the 1.0 mm error budget)."),
+        (False, "The implant is 10 mm in length with 4.65 mm of IAN clearance after the 1.0 mm error budget."),
+        (True, "The implant is 10 mm in length with 3.65 mm of IAN clearance after the 1.0 mm error budget."),
+        (False, "Trụ implant dài 10 mm với 4.65 mm cách ống thần kinh sau trừ 1.0 mm dự phòng sai số."),
+        (True, "Trụ implant dài 10 mm với 3.65 mm cách ống thần kinh sau trừ 1.0 mm dự phòng sai số."),
+        (True, "The IAN clearance (after error budget) is 3.65 mm."),
+        (True, "Khoảng cách tới ống thần kinh (sau trừ dự phòng sai số) là 3.65 mm."),
+        (False, "The IAN clearance (after the 1.0 mm error budget) is 4.65 mm."),
+        (True, "The IAN clearance (after the 1.0 mm error budget) is 3.65 mm."),
+        (False, "Khoảng cách tới ống thần kinh (sau trừ 1.0 mm dự phòng sai số) là 4.65 mm."),
+        (True, "Khoảng cách tới ống thần kinh (sau trừ 1.0 mm dự phòng sai số) là 3.65 mm."),
+        (False, "The IAN clearance {after error budget} is 4.65 mm."),
+        (False, "The clearance to the canal [and sinus floor] is 4.65 mm."),
+        (True, "Khoảng cách tới ống thần kinh (đáy xoang chưa đo) là 4.65 mm."),
+        (True, "Khoảng cách tới ống thần kinh (thần kinh hàm dưới) là 4.65 mm."),
+        (True, "The implant is 4.65 mm from the canal and the sinus floor remains intact."),
+        (True, "The implant is 4.65 mm from the canal; the sinus floor appears intact."),
+        (True, "Bề rộng sống hàm (gần ống thần kinh) là 4.1 mm."),
+    ],
+)
+def test_r9_p0_1_and_p2_1_unified_qualifiers_braces_budget_amounts_and_clause_stops(
+    expected: bool, text: str
+) -> None:
+    case_a = make_valid_approved_case()
+    want = (True, True, True) if expected else (False, False, False)
+    assert (rg.check_text(text, case_a) == []) is expected
+    assert _accepted(case_a, text) == want
+
+
+def test_r9_p2_1_dual_anatomy_independent_clause_controls() -> None:
+    dual_case = copy.deepcopy(make_valid_approved_case())
+    dual_case["measurements"].append(
+        {
+            "id": "m-sinus-r9",
+            "type": "clearance_sinus",
+            "review_status": "approved",
+            "unit": "mm",
+            "value_mm": 8.2,
+            "error_budget_mm": 0.5,
+            "value_after_budget_mm": 7.7,
+            "discretization_mm": 0.2,
+            "collision": False,
+            "interior_overlap": False,
+            "contact_within_discretization": False,
+            "closest_implant_point_lps": [0.0, 0.0, -11.0],
+        }
+    )
+    # Exact A18–A19 probes from docs/audit/AUDIT_V2128R7.md:151-152
+    assert _accepted(
+        dual_case,
+        "The implant is 4 mm in diameter with 4.65 mm of canal clearance, sinus floor clearance measures 8.2 mm.",
+    ) == (True, True, True)
+    assert _accepted(
+        dual_case,
+        "Trụ implant đường kính 4 mm với 4.65 mm cách ống thần kinh, khoảng cách đáy xoang đạt 8.2 mm.",
+    ) == (True, True, True)
+    # Adversarial swapped value in second clause remains blocked
+    assert _accepted(
+        dual_case,
+        "The implant is 4 mm in diameter with 4.65 mm of canal clearance, sinus floor clearance measures 4.65 mm.",
+    ) == (False, False, False)
+    assert _accepted(
+        dual_case,
+        "Trụ implant đường kính 4 mm với 4.65 mm cách ống thần kinh, khoảng cách đáy xoang đạt 10 mm.",
+    ) == (False, False, False)
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 

@@ -1708,12 +1708,20 @@ def _parse_paren_scope_stack(clause_prefix: str) -> tuple[list[str], list[str]]:
             if match_idx != -1:
                 while len(stack) - 1 >= match_idx:
                     popped = stack.pop()
-                    stack[-1][0].append(" ")
-                    stack[-1][1].append(popped)
+                    inlined = _inline_closed_paren_text(popped)
+                    if inlined is not None:
+                        stack[-1][0].append(inlined)
+                    else:
+                        stack[-1][0].append(" ")
+                        stack[-1][1].append(popped)
             else:
                 popped = stack.pop()
-                stack[-1][0].append(" ")
-                stack[-1][1].append(popped)
+                inlined = _inline_closed_paren_text(popped)
+                if inlined is not None:
+                    stack[-1][0].append(inlined)
+                else:
+                    stack[-1][0].append(" ")
+                    stack[-1][1].append(popped)
         else:
             stack[-1][0].append(ch)
 
@@ -1869,7 +1877,36 @@ def _expected_mm_bucket(
 
 
 _TRAILING_PAREN_RE = re.compile(
-    r"^[ \t]*(?:\((?P<inner_p>[^()\[\]{}\d\n;:]{2,80})\)|\[(?P<inner_b>[^()\[\]{}\d\n;:]{2,80})\])"
+    r"^[ \t]*(?:"
+    r"\((?P<inner_p>[^()\[\]{}\d\n;:]{2,80})\)"
+    r"|\[(?P<inner_b>[^()\[\]{}\d\n;:]{2,80})\]"
+    r"|\{(?P<inner_c>[^()\[\]{}\d\n;:]{2,80})\}"
+    r")"
+)
+_TRAILING_BUDGET_AMOUNT_PAREN_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"\((?P<inner_p>[^()\[\]{}\n;:]{6,96})\)"
+    r"|\[(?P<inner_b>[^()\[\]{}\n;:]{6,96})\]"
+    r"|\{(?P<inner_c>[^()\[\]{}\n;:]{6,96})\}"
+    r")"
+)
+_SUBTRACTED_BUDGET_AMOUNT_INNER_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:after|post)(?:\s+(?:subtracting|deducting|applying))?(?:\s+(?:the|a|an))?"
+    r"\s+[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:error\s+|discretization\s+)?budget"
+    r"|sau(?:\s+khi)?\s+trừ(?:\s+đi)?"
+    r"\s+[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:biên\s+)?(?:dự\s+phòng(?:\s+sai\s+số)?|sai\s+số(?:\s+rời\s+rạc)?)"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE = re.compile(
+    r"(?:[ \t]*(?:,[ \t]+|(?:--|[—–])[ \t]*|-[ \t]+)|[ \t]+)(?:"
+    r"(?:after|post)(?:\s+(?:subtracting|deducting|applying))?(?:\s+(?:the|a|an))?"
+    r"\s+[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:error\s+|discretization\s+)?budget\b"
+    r"|sau(?:\s+khi)?\s+trừ(?:\s+đi)?"
+    r"\s+[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:biên\s+)?(?:dự\s+phòng(?:\s+sai\s+số)?|sai\s+số(?:\s+rời\s+rạc)?)"
+    r")",
+    re.IGNORECASE,
 )
 _TRAILING_EN_PREP_RE = re.compile(
     r"^[ \t]+(?P<prep>"
@@ -1894,7 +1931,43 @@ _TRAILING_ANAT_LIST_SEP_RE = re.compile(
     r"^[ \t]*(?:[,;/&]+[ \t]*(?:(?:and|or|và|hoặc|hay|lẫn)\b[ \t]*)?|(?:and|or|và|hoặc|hay|lẫn)\b[ \t]+)",
     re.IGNORECASE,
 )
-_TRAILING_BUDGET_SEP_RE = re.compile(r"^[ \t]*(?:,|--|[—–-])[ \t]+")
+_TRAILING_BUDGET_SEP_RE = re.compile(r"^[ \t]*(?:,[ \t]+|(?:--|[—–])[ \t]*|-[ \t]+)")
+_TRAILING_ANAT_HEAD_SPAN_RE = re.compile(
+    r"(?:ống\s+thần\s+kinh(?:\s+hàm\s+dưới)?|thần\s+kinh\s+hàm\s+dưới|inferior\s+alveolar\s+nerve"
+    r"|\bmandibular\s+canal\b|\bcanal\b|\bian\b"
+    r"|đáy\s+xoang(?:\s+hàm)?|dưới\s+xoang(?:\s+hàm)?|xoang\s+hàm|\bxoang\b"
+    r"|maxillary\s+sinus|sinus(?:\s+floor)?|\brbh\b|residual\s+bone\s+height|chiều\s+cao\s+xương\s+còn\s+lại"
+    r"|chân\s+răng(?:\s+kế\s+cận)?|(?:adjacent\s+)?roots?)",
+    re.IGNORECASE,
+)
+_TRAILING_ANAT_ITEM_ALLOWED_TAIL_RE = re.compile(
+    r"^(?:[\s-]*(?:floor|clearance|safety\s+margin|margin|distance|separation"
+    r"|hàm(?:\s+dưới)?|kế\s+cận|bên\s+cạnh|của\s+răng))*$",
+    re.IGNORECASE,
+)
+_TRAILING_ALLOWED_AFTER_ITEM_RE = re.compile(
+    r"^(?:"
+    r"[ \t]*$"
+    r"|[ \t]*[.!?\n)\]}>]"
+    r"|[ \t]*[,;/&]"
+    r"|[ \t]*[\(\[\{]"
+    r"|[ \t]*(?:--|[—–-])"
+    r"|[ \t]+(?:and|or|và|hoặc|hay|lẫn)\b"
+    r"|[ \t]+(?:after\s+(?:subtracting\s+|deducting\s+)?(?:the\s+)?(?:error\s+)?budget"
+    r"|post[- ]?(?:error[- ]?)?budget|sau\s+(?:trừ\s+)?(?:dự\s+phòng|sai\s+số))"
+    r")",
+    re.IGNORECASE,
+)
+_TRAILING_UNMEASURED_PAREN_HEAD_RE = re.compile(
+    r"^[ \t]*[\(\[\{][^()\[\]{}\n]{1,64}(?:chưa\s+đo|không\s+đo\s+được|unmeasured|not\s+measured|unknown)",
+    re.IGNORECASE,
+)
+_INLINE_PAREN_LOCATIVE_HEAD_RE = re.compile(
+    r"^(?:near|around|adjacent\s+to|next\s+to|beside|in\s+the\s+(?:region|vicinity)"
+    r"|gần|quanh|xung\s+quanh|cạnh|bên\s+cạnh|kề|sát|vùng|khu\s+vực)\b",
+    re.IGNORECASE,
+)
+_TRAILING_SHORT_BUDGET_RE = re.compile(r"(?:\bbudget\b|dự\s+phòng)", re.IGNORECASE)
 _TRAILING_CLAUSE_BREAK_WORD_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ0-9_-])(?:"
     r"with|by|but|while|whereas|although|though|however|yet|since|because|unless|until"
@@ -1970,7 +2043,10 @@ def _classify_trailing_mm_phrase(
     """Phân loại cụm nhãn hậu vị gắn trực tiếp sau giá trị mm (kích thước implant, khoảng cách giải phẫu, bề rộng, thành xương, TRE, dự phòng...)."""
     anats = _find_trailing_anatomies(phrase)
     has_after_budget = bool(_CTX_AFTER_BUDGET_RE.search(phrase) or _TRAILING_EN_AFTER_BUDGET_RE.search(phrase))
-    has_error_budget = bool(_CTX_ERROR_BUDGET_RE.search(phrase))
+    has_error_budget = bool(
+        _CTX_ERROR_BUDGET_RE.search(phrase)
+        or (not has_after_budget and _TRAILING_SHORT_BUDGET_RE.search(phrase))
+    )
     has_clearance_word = bool(_CTX_CLEARANCE_RE.search(phrase) or _TRAILING_CLEARANCE_EXTRA_RE.search(phrase))
     has_non_dim_metric = bool(
         anats
@@ -2043,6 +2119,84 @@ def _classify_trailing_mm_phrase(
     return None
 
 
+def _extract_paren_inner(pm: re.Match[str]) -> str:
+    return (pm.group("inner_p") or pm.group("inner_b") or pm.group("inner_c") or "").strip()
+
+
+def _inline_closed_paren_text(popped_frame: list[Any]) -> str | None:
+    """Giữ lại cụm ngoặc đóng ((), [], {}) vào phạm vi cha nếu nó là bổ ngữ dự phòng hoặc
+    mục tiêu giải phẫu đồng đẳng cùng giá trị (không phải phép đo hay mệnh đề độc lập).
+    """
+    if popped_frame[1]:
+        return None
+    inner = "".join(popped_frame[0]).strip()
+    if not inner:
+        return None
+    if _SUBTRACTED_BUDGET_AMOUNT_INNER_RE.fullmatch(inner):
+        return " after error budget "
+    if any(ch.isdigit() for ch in inner):
+        return None
+    if (
+        _PREDICATE_BETWEEN_ANAT_RE.search(inner)
+        or _COMPLETED_CLAUSE_BEFORE_SEMI_RE.search(inner)
+        or _TRAILING_CLAUSE_BREAK_WORD_RE.search(inner)
+    ):
+        return None
+    if (
+        _CTX_AFTER_BUDGET_RE.search(inner)
+        or _TRAILING_EN_AFTER_BUDGET_RE.search(inner)
+        or _CTX_ERROR_BUDGET_RE.search(inner)
+    ):
+        return f" {inner} "
+    if (
+        _find_trailing_anatomies(inner)
+        and _INLINE_PAREN_LOCATIVE_HEAD_RE.match(inner) is None
+        and not (
+            _CTX_IMPLANT_DIAM_RE.search(inner)
+            or _CTX_IMPLANT_LEN_RE.search(inner)
+            or _CTX_WIDTH_RE.search(inner)
+            or _CTX_WALL_RE.search(inner)
+            or _CTX_TRE_RE.search(inner)
+            or _TRAILING_TRE_EXTRA_RE.search(inner)
+        )
+    ):
+        normalized = re.sub(r"[,;/&]+", " and ", inner)
+        if not re.match(r"^(?:and|or|và|hoặc|hay|lẫn|cùng)\b", normalized, re.IGNORECASE):
+            normalized = f"and {normalized}"
+        return f" {normalized} "
+    return None
+
+
+def _is_pure_trailing_anatomy_item(item_text: str) -> bool:
+    if not item_text or not _find_trailing_anatomies(item_text):
+        return False
+    if (
+        _PREDICATE_BETWEEN_ANAT_RE.search(item_text)
+        or _COMPLETED_CLAUSE_BEFORE_SEMI_RE.search(item_text)
+        or _CTX_IMPLANT_DIAM_RE.search(item_text)
+        or _CTX_IMPLANT_LEN_RE.search(item_text)
+        or _CTX_WIDTH_RE.search(item_text)
+        or _CTX_WALL_RE.search(item_text)
+        or _CTX_TRE_RE.search(item_text)
+        or _TRAILING_TRE_EXTRA_RE.search(item_text)
+    ):
+        return False
+    last_end = -1
+    for am in _TRAILING_ANAT_HEAD_SPAN_RE.finditer(item_text):
+        last_end = am.end()
+    if last_end < 0:
+        return False
+    return _TRAILING_ANAT_ITEM_ALLOWED_TAIL_RE.fullmatch(item_text[last_end:]) is not None
+
+
+def _is_valid_after_trailing_item(after_item: str) -> bool:
+    if _TRAILING_NEXT_VALUE_STRICT_RE.match(after_item) is not None:
+        return False
+    if _TRAILING_UNMEASURED_PAREN_HEAD_RE.match(after_item) is not None:
+        return False
+    return _TRAILING_ALLOWED_AFTER_ITEM_RE.match(after_item) is not None
+
+
 def _is_trailing_clinical_qualifier(inner: str) -> bool:
     return bool(
         _find_trailing_anatomies(inner)
@@ -2074,48 +2228,28 @@ def _next_trailing_item_end(segment: str) -> int:
     coord = _TRAILING_COORD_WORD_RE.search(segment, 0, limit)
     if coord is not None and coord.start() < limit:
         limit = coord.start()
+    ub = _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.search(segment)
+    if ub is not None and ub.start() < limit:
+        limit = ub.start()
     return len(segment[:limit].rstrip(" \t-+/&"))
 
 
-def _extract_trailing_span_end(tail_after_num: str) -> int:
-    limit = len(tail_after_num)
-    hm = _TRAILING_HARD_STOP_RE.search(tail_after_num)
-    if hm is not None and hm.start() < limit:
-        limit = hm.start()
-    cm = _TRAILING_CLAUSE_BREAK_WORD_RE.search(tail_after_num, 0, limit)
-    if cm is not None and cm.start() < limit:
-        limit = cm.start()
-
-    chunk = tail_after_num[:limit]
-    after_chunk = tail_after_num[limit:]
-    for coord in _TRAILING_COORD_WORD_RE.finditer(chunk):
-        left_part = chunk[: coord.start()]
-        right_part = chunk[coord.end() :]
-        left_anats = _find_trailing_anatomies(left_part)
-        right_anats = _find_trailing_anatomies(right_part)
-        # Chỉ giữ liên từ nối đồng đẳng hai cấu trúc giải phẫu khi phần sau không mở mệnh đề giá trị mới.
-        if (
-            left_anats
-            and right_anats
-            and not (_CTX_IMPLANT_DIAM_RE.search(right_part) or _CTX_IMPLANT_LEN_RE.search(right_part))
-            and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_chunk) is None
-        ):
-            continue
-        limit = coord.start()
-        break
-
-    end_idx = len(tail_after_num[:limit].rstrip(" \t-+/&"))
-    if end_idx <= 0:
-        return 0
-
-    # Mở rộng có kiểm soát qua (a) danh sách mục tiêu giải phẫu nối bằng dấu phẩy / '/' / '&' / liên từ,
-    # (b) cụm bổ ngữ cùng giá trị không chứa chữ số trong ngoặc '(after error budget)' / '(sau dự phòng)',
-    # và (c) bổ ngữ dự phòng nối sau dấu phẩy/gạch ngang không mở giá trị mới.
+def _extend_trailing_qualifiers(
+    tail_after_num: str,
+    end_idx: int,
+    *,
+    allow_anat_list: bool,
+) -> tuple[int, bool]:
+    """Mở rộng có kiểm soát qua danh sách giải phẫu đồng đẳng, ngoặc bổ ngữ không chứa phép đo mới,
+    ngoặc/cụm trừ dự phòng sai số (``(after the 1.0 mm error budget)``), và bổ ngữ dự phòng sau dấu phẩy/gạch ngang.
+    Trả về ``(new_end_idx, has_implicit_after_budget)`` — không bao giờ đẩy ``new_end_idx`` vượt qua chữ số bên trong.
+    """
+    implicit_after_budget = False
     while end_idx < len(tail_after_num):
         cur_phrase = tail_after_num[:end_idx]
         rest = tail_after_num[end_idx:]
 
-        if _find_trailing_anatomies(cur_phrase):
+        if allow_anat_list or _find_trailing_anatomies(cur_phrase):
             sep_m = _TRAILING_ANAT_LIST_SEP_RE.match(rest)
             if sep_m is not None:
                 item_start = end_idx + sep_m.end()
@@ -2123,27 +2257,28 @@ def _extract_trailing_span_end(tail_after_num: str) -> int:
                 if item_len > 0:
                     item_text = tail_after_num[item_start : item_start + item_len].strip()
                     after_item = tail_after_num[item_start + item_len :]
-                    if (
-                        _find_trailing_anatomies(item_text)
-                        and not (
-                            _CTX_IMPLANT_DIAM_RE.search(item_text)
-                            or _CTX_IMPLANT_LEN_RE.search(item_text)
-                            or _CTX_WIDTH_RE.search(item_text)
-                            or _CTX_WALL_RE.search(item_text)
-                            or _CTX_TRE_RE.search(item_text)
-                            or _TRAILING_TRE_EXTRA_RE.search(item_text)
-                        )
-                        and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_item) is None
-                    ):
+                    if _is_pure_trailing_anatomy_item(item_text) and _is_valid_after_trailing_item(after_item):
                         end_idx = item_start + item_len
+                        allow_anat_list = True
                         continue
 
         pm = _TRAILING_PAREN_RE.match(rest)
         if pm is not None:
-            inner = (pm.group("inner_p") or pm.group("inner_b") or "").strip()
+            inner = _extract_paren_inner(pm)
             if inner and _is_trailing_clinical_qualifier(inner):
                 end_idx += pm.end()
                 continue
+
+        bpm = _TRAILING_BUDGET_AMOUNT_PAREN_RE.match(rest)
+        if bpm is not None:
+            b_inner = _extract_paren_inner(bpm)
+            if b_inner and _SUBTRACTED_BUDGET_AMOUNT_INNER_RE.fullmatch(b_inner):
+                implicit_after_budget = True
+                break
+
+        if _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.match(rest) is not None:
+            implicit_after_budget = True
+            break
 
         bsep_m = _TRAILING_BUDGET_SEP_RE.match(rest)
         if bsep_m is not None:
@@ -2165,17 +2300,20 @@ def _extract_trailing_span_end(tail_after_num: str) -> int:
                     or _CTX_TRE_RE.search(b_text)
                     or _TRAILING_TRE_EXTRA_RE.search(b_text)
                 )
-                if (
-                    has_budget_qual
-                    and not has_other_metric
-                    and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_b) is None
-                ):
+                if has_budget_qual and not has_other_metric and _is_valid_after_trailing_item(after_b):
                     end_idx = b_start + b_len
                     continue
 
         break
 
-    return end_idx
+    return end_idx, implicit_after_budget
+
+
+def _extract_trailing_span_end(tail_after_num: str) -> tuple[int, bool]:
+    base_len = _next_trailing_item_end(tail_after_num)
+    if base_len <= 0:
+        return 0, False
+    return _extend_trailing_qualifiers(tail_after_num, base_len, allow_anat_list=False)
 
 
 def _match_trailing_mm_label(
@@ -2184,11 +2322,12 @@ def _match_trailing_mm_label(
 ) -> tuple[str, set[float], int] | None:
     """Nhận diện nhãn hậu vị tường minh gắn trực tiếp sau giá trị mm
     (vd ``'4 mm in diameter'``, ``'10 mm in overall length'``, ``'4.65 mm of canal clearance'``,
-    ``'10 mm from the sinus floor'``, ``'10 mm clearance to the adjacent root'``, ``'10 mm cách ống thần kinh'``).
+    ``'10 mm from the sinus floor'``, ``'10 mm clearance to the adjacent root'``, ``'10 mm cách ống thần kinh'``,
+    cũng như bổ ngữ dự phòng và mục tiêu giải phẫu đồng đẳng đi sau số đo nhãn-trước).
     """
     pm = _TRAILING_PAREN_RE.match(tail_after_num)
     if pm is not None:
-        inner = (pm.group("inner_p") or pm.group("inner_b") or "").strip()
+        inner = _extract_paren_inner(pm)
         if inner:
             end_p = pm.end()
             parts = [inner]
@@ -2196,7 +2335,7 @@ def _match_trailing_mm_label(
                 pm2 = _TRAILING_PAREN_RE.match(tail_after_num[end_p:])
                 if pm2 is None:
                     break
-                inner2 = (pm2.group("inner_p") or pm2.group("inner_b") or "").strip()
+                inner2 = _extract_paren_inner(pm2)
                 if not inner2 or not _is_trailing_clinical_qualifier(inner2):
                     break
                 parts.append(inner2)
@@ -2205,12 +2344,63 @@ def _match_trailing_mm_label(
             if classified is not None:
                 return classified[0], classified[1], end_p
 
+    bpm = _TRAILING_BUDGET_AMOUNT_PAREN_RE.match(tail_after_num)
+    if bpm is not None:
+        b_inner = _extract_paren_inner(bpm)
+        if b_inner and _SUBTRACTED_BUDGET_AMOUNT_INNER_RE.fullmatch(b_inner):
+            return "mod:after_budget", buckets["after_budget_mm"], 0
+
+    if _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.match(tail_after_num) is not None:
+        return "mod:after_budget", buckets["after_budget_mm"], 0
+
+    bsep_m = _TRAILING_BUDGET_SEP_RE.match(tail_after_num)
+    if bsep_m is not None:
+        b_start = bsep_m.end()
+        b_len = _next_trailing_item_end(tail_after_num[b_start:])
+        if b_len > 0:
+            b_text = tail_after_num[b_start : b_start + b_len].strip()
+            after_b = tail_after_num[b_start + b_len :]
+            has_after_b = bool(_CTX_AFTER_BUDGET_RE.search(b_text) or _TRAILING_EN_AFTER_BUDGET_RE.search(b_text))
+            has_err_b = bool(_CTX_ERROR_BUDGET_RE.search(b_text))
+            has_other_metric = bool(
+                _find_trailing_anatomies(b_text)
+                or _CTX_IMPLANT_DIAM_RE.search(b_text)
+                or _CTX_IMPLANT_LEN_RE.search(b_text)
+                or _CTX_WIDTH_RE.search(b_text)
+                or _CTX_WALL_RE.search(b_text)
+                or _CTX_TRE_RE.search(b_text)
+                or _TRAILING_TRE_EXTRA_RE.search(b_text)
+            )
+            if (has_after_b or has_err_b) and not has_other_metric and _is_valid_after_trailing_item(after_b):
+                if has_after_b:
+                    return "mod:after_budget", buckets["after_budget_mm"], b_start + b_len
+                return "mod:error_budget", buckets["error_budget_mm"], b_start + b_len
+
+    # Tiếp nối danh sách cấu trúc giải phẫu đồng đẳng ngay sau số đo nhãn-trước
+    # (vd 'IAN clearance of 4.65 mm, sinus floor and adjacent root.', 'Clearance to the canal is 4.65 mm and to the sinus floor.').
+    if _TRAILING_ANAT_LIST_SEP_RE.match(tail_after_num) is not None:
+        coord_end, coord_implicit_after = _extend_trailing_qualifiers(tail_after_num, 0, allow_anat_list=True)
+        if coord_end > 0:
+            coord_phrase = tail_after_num[:coord_end].strip()
+            coord_anats = _find_trailing_anatomies(coord_phrase)
+            if coord_anats:
+                anat_key = ",".join(sorted(coord_anats))
+                has_after_c = coord_implicit_after or bool(
+                    _CTX_AFTER_BUDGET_RE.search(coord_phrase) or _TRAILING_EN_AFTER_BUDGET_RE.search(coord_phrase)
+                )
+                has_err_c = bool(_CTX_ERROR_BUDGET_RE.search(coord_phrase))
+                if has_after_c:
+                    return f"coord_after_budget:{anat_key}", _resolve_modifier_bucket("after_budget", coord_anats, buckets), coord_end
+                if has_err_c:
+                    return f"coord_error_budget:{anat_key}", _resolve_modifier_bucket("error_budget", coord_anats, buckets), coord_end
+                return f"coord_clearance:{anat_key}", _clearance_bucket_for_anatomies(coord_anats, buckets), coord_end
+
     lm = _TRAILING_LONG_ADJ_RE.match(tail_after_num)
     if lm is not None:
         end_l = lm.end()
         pm_after_l = _TRAILING_PAREN_RE.match(tail_after_num[end_l:])
         if pm_after_l is not None:
-            inner_l = (pm_after_l.group("inner_p") or pm_after_l.group("inner_b") or "").strip()
+            inner_l = _extract_paren_inner(pm_after_l)
             if inner_l and _is_trailing_clinical_qualifier(inner_l):
                 classified_l = _classify_trailing_mm_phrase(
                     f"length {inner_l}", mode="bare", prep_word="", buckets=buckets
@@ -2235,7 +2425,7 @@ def _match_trailing_mm_label(
         mode = "bare"
         prep_word = ""
 
-    end_idx = _extract_trailing_span_end(tail_after_num)
+    end_idx, implicit_after_budget = _extract_trailing_span_end(tail_after_num)
     if end_idx <= 0:
         return None
     phrase = tail_after_num[:end_idx].strip()
@@ -2243,14 +2433,16 @@ def _match_trailing_mm_label(
         return None
 
     after_phrase = tail_after_num[end_idx:]
-    if mode == "bare" and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_phrase) is not None:
-        return None
-    if mode == "vi_prep" and _TRAILING_NEXT_VALUE_VI_PREP_RE.match(after_phrase) is not None:
-        return None
-    if mode == "en_prep" and _TRAILING_NEXT_VALUE_EN_PREP_RE.match(after_phrase) is not None:
-        return None
+    if not implicit_after_budget:
+        if mode == "bare" and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_phrase) is not None:
+            return None
+        if mode == "vi_prep" and _TRAILING_NEXT_VALUE_VI_PREP_RE.match(after_phrase) is not None:
+            return None
+        if mode == "en_prep" and _TRAILING_NEXT_VALUE_EN_PREP_RE.match(after_phrase) is not None:
+            return None
 
-    classified = _classify_trailing_mm_phrase(phrase, mode=mode, prep_word=prep_word, buckets=buckets)
+    effective_phrase = f"{phrase} after error budget" if implicit_after_budget else phrase
+    classified = _classify_trailing_mm_phrase(effective_phrase, mode=mode, prep_word=prep_word, buckets=buckets)
     if classified is None:
         return None
     return classified[0], classified[1], end_idx
@@ -2358,6 +2550,21 @@ def _resolve_mm_bucket_with_trailing(
 
     own_kind, own_bucket, own_anats = _match_own_prefix_mm(immediate, clause_prefix, buckets)
     open_scopes, closed_fallback_scopes = _parse_paren_scope_stack(clause_prefix)
+
+    # Tiếp nối mục tiêu giải phẫu đồng đẳng sau số đo nhãn-trước (vd 'Clearance to the canal is 4.65 mm and to the sinus floor.').
+    if trailing_kind.startswith("coord_"):
+        coord_head, coord_anat_csv = trailing_kind.split(":", 1)
+        coord_anats = frozenset(a for a in coord_anat_csv.split(",") if a)
+        if own_kind is None or own_kind == "clearance_any_mm":
+            return trailing_bucket, True
+        if own_kind.startswith(("clearance:", "after_budget:", "error_budget:")) and own_anats:
+            combined_anats = own_anats | coord_anats
+            if coord_head == "coord_after_budget" or own_kind.startswith("after_budget:"):
+                return _resolve_modifier_bucket("after_budget", combined_anats, buckets), True
+            if coord_head == "coord_error_budget" or own_kind.startswith("error_budget:"):
+                return _resolve_modifier_bucket("error_budget", combined_anats, buckets), True
+            return _clearance_bucket_for_anatomies(combined_anats, buckets), True
+        return set(), False
 
     # Nhãn hậu vị thuần bổ ngữ dự phòng ("sau dự phòng" / "after error budget"): ràng vào cấu trúc giải phẫu gần nhất.
     if trailing_kind in ("mod:after_budget", "mod:error_budget"):
