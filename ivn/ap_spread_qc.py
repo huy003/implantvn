@@ -39,7 +39,9 @@ _MIN_COINCIDENT_MM: float = 1e-6
 _MIN_HULL_AREA_MM2: float = 1e-9
 _RATIO_TOL_REL: float = 1e-9
 _BOUNDARY_TOL_REL: float = 1e-9
-_COS_45: float = math.sqrt(0.5)
+_FULCRUM_SLOPE_CAP: float = 2.0
+_V_ARCH_BLEND_ALPHA: float = 0.25
+_UNILATERAL_WIDTH_RATIO: float = 0.25
 
 _REAL_SCALAR_TYPES = frozenset(
     {
@@ -146,7 +148,7 @@ _DICOM_PS315_TOKENS: Tuple[str, ...] = tuple(
 )
 
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
-_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,\u00b7\u2027\u30fb\u2219\u2022]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
 
 _PHI_MARKER_RE = re.compile(
@@ -220,26 +222,30 @@ _F06_RE = re.compile(
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|gr[ae]y(?:[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
     r"|density"
-    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])mat[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*do(?:[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])do[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])gia[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*tri[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])xam[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
     r"|cort"
     r"|trabec"
     r"|mineral"
     r"|bmd"
     r"|calibrated"
-    r"|(?<![^\W\d_])h[\s_./:;|=-]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=-]*h[\s_./:;|=-]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu[\s_./:;|=-]*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
-    r"|h[._]u\.?(?![^\W_])"
+    r"|(?<![^\W\d_])h[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*h[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|h[._\u00b7\u2027\u30fb\u2219\u2022]u\.?(?![^\W_])"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
-    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_./:;|=-]*\d+|(?![A-Za-z])))"
-    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_./:;|=-]*\d+|(?![a-z])))"
-    r"|(?<![^\W\d_])g[\s_./:;|=-]{0,3}v(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=-]*g[\s_./:;|=-]{0,3}v(?![^\W\d_])"
-    r"|g[._]v(?![^\W_])"
-    r"|gv[\s_./:;|=-]*(?:\d+|mean|min|max|avg|std|med|val)"
-    r"|(?<![^\W\d_])d[\s_./:;|=-]{0,4}[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*g[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}v(?![^\W\d_])"
+    r"|g[._\u00b7\u2027\u30fb\u2219\u2022]v(?![^\W_])"
+    r"|gv[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*(?:\d+|mean|min|max|avg|std|med|val)"
+    r"|(?<![^\W\d_])d[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,4}[1-5](?![^\W_])"
     r"|(?<=[A-HJ-Za-hj-z])d[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
@@ -253,7 +259,7 @@ _F06_STRIPPED_RE = re.compile(
     r"|zarb"
     r"|grayvalue|greyvalue"
     r"|density"
-    r"|matdoxuong|matdodinhluong"
+    r"|matdoxuong|matdodinhluong|doxam|giatrixam"
     r"|cort"
     r"|trabec"
     r"|mineral"
@@ -1070,37 +1076,71 @@ def evaluate_full_arch_ap_spread_qc(
     n_hull = len(hull_idx)
 
     # Exact continuous posterior fulcrum, A-P spread, and strictly posterior distal cantilever overhang.
-    # Clamped fulcrum curve C(e) = R_L U [pa, pb] U R_R guarantees:
-    # - Lipschitz-1 continuity (no 0.25..0.75 r_frac cliffs),
+    # Uses the K-Lipschitz clamped lower convex hull (posterior envelope) C_post(r) with zero hard angle
+    # (45 deg), V-apex depth (60%), or discrete fulcrum-switch cliffs:
+    # - Globally continuous in every implant coordinate (Lipschitz-bounded under 0.05 mm perturbations),
+    # - Exact perpendicular distance on all bilateral All-on-4/All-on-6 and asymmetric tilted fulcrums,
+    # - Smooth C^1 blend (via alpha = h_above(L_K) / a_span) to horizontal a_min on 3-implant V-arches,
     # - ap_spread_mm <= total A-P arch depth ALWAYS,
-    # - anterior/buccal endpoints ahead of the fulcrum/distal support NEVER score as distal cantilever.
-    def _clamped_fulcrum_height(r_val: float, pa: Tuple[float, float], pb: Tuple[float, float]) -> float:
-        if r_val <= pa[0]:
-            return pa[1]
-        if r_val >= pb[0]:
-            return pb[1]
-        er_loc = pb[0] - pa[0]
-        if er_loc <= 1e-12:
-            return min(pa[1], pb[1])
-        return pa[1] + ((r_val - pa[0]) / er_loc) * (pb[1] - pa[1])
+    # - Anterior/buccal endpoints ahead of C_post(r) NEVER score as distal cantilever,
+    # - Narrow unilateral strips (r_span < 0.25 * a_span) fail closed with ap_spread=0.0 & ratio=None.
+    def _lower_hull_indices(points: Sequence[Tuple[float, float]]) -> List[int]:
+        order_r = sorted(range(len(points)), key=lambda i: (points[i][0], points[i][1]))
+        uniq_r: List[int] = []
+        for idx in order_r:
+            if uniq_r and abs(points[idx][0] - points[uniq_r[-1]][0]) <= 1e-12:
+                continue
+            uniq_r.append(idx)
+        lh: List[int] = []
+        for idx in uniq_r:
+            while len(lh) >= 2:
+                o = points[lh[-2]]
+                a = points[lh[-1]]
+                b = points[idx]
+                if (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]) <= 1e-12:
+                    lh.pop()
+                else:
+                    break
+            lh.append(idx)
+        return lh
 
-    def _dist_to_clamped_fulcrum(q: Tuple[float, float], pa: Tuple[float, float], pb: Tuple[float, float]) -> float:
-        r_q, a_q = q
-        d_left = abs(a_q - pa[1]) if r_q <= pa[0] else math.hypot(r_q - pa[0], a_q - pa[1])
-        d_right = abs(a_q - pb[1]) if r_q >= pb[0] else math.hypot(r_q - pb[0], a_q - pb[1])
-        er_loc = pb[0] - pa[0]
-        ea_loc = pb[1] - pa[1]
-        l2 = er_loc * er_loc + ea_loc * ea_loc
-        if l2 <= 1e-24:
-            d_seg = math.hypot(r_q - pa[0], a_q - pa[1])
-        else:
-            t_seg = ((r_q - pa[0]) * er_loc + (a_q - pa[1]) * ea_loc) / l2
-            if t_seg < 0.0:
-                t_seg = 0.0
-            elif t_seg > 1.0:
-                t_seg = 1.0
-            d_seg = math.hypot(r_q - (pa[0] + t_seg * er_loc), a_q - (pa[1] + t_seg * ea_loc))
-        return min(d_left, d_seg, d_right)
+    def _eval_clamped_curve(r_val: float, curve: Sequence[Tuple[float, float]]) -> float:
+        if r_val <= curve[0][0]:
+            return curve[0][1]
+        if r_val >= curve[-1][0]:
+            return curve[-1][1]
+        for j in range(len(curve) - 1):
+            r0, a0 = curve[j]
+            r1, a1 = curve[j + 1]
+            if r0 <= r_val <= r1:
+                dr = r1 - r0
+                return a0 if dr <= 1e-12 else a0 + ((r_val - r0) / dr) * (a1 - a0)
+        return curve[-1][1]
+
+    def _dist_to_clamped_curve(q: Tuple[float, float], curve: Sequence[Tuple[float, float]]) -> float:
+        rq, aq = q
+        best = abs(aq - curve[0][1]) if rq <= curve[0][0] else math.hypot(rq - curve[0][0], aq - curve[0][1])
+        d_right = abs(aq - curve[-1][1]) if rq >= curve[-1][0] else math.hypot(rq - curve[-1][0], aq - curve[-1][1])
+        if d_right < best:
+            best = d_right
+        for j in range(len(curve) - 1):
+            r0, a0 = curve[j]
+            r1, a1 = curve[j + 1]
+            er_loc = r1 - r0
+            ea_loc = a1 - a0
+            l2 = er_loc * er_loc + ea_loc * ea_loc
+            if l2 <= 1e-24:
+                d_seg = math.hypot(rq - r0, aq - a0)
+            else:
+                t_seg = ((rq - r0) * er_loc + (aq - a0) * ea_loc) / l2
+                if t_seg < 0.0:
+                    t_seg = 0.0
+                elif t_seg > 1.0:
+                    t_seg = 1.0
+                d_seg = math.hypot(rq - (r0 + t_seg * er_loc), aq - (a0 + t_seg * ea_loc))
+            if d_seg < best:
+                best = d_seg
+        return best
 
     fulcrum_site_indices: set = set()
     ap_spread: float = 0.0
@@ -1108,135 +1148,89 @@ def evaluate_full_arch_ap_spread_qc(
     ratio: Optional[float] = None
 
     if n_hull >= 3:
-        edge_records: List[Tuple[float, float, float, int, int]] = []
-        for k in range(n_hull):
-            ia = hull_idx[k]
-            ib = hull_idx[(k + 1) % n_hull]
-            pa = pts_2d[ia]
-            pb = pts_2d[ib]
-            er = pb[0] - pa[0]
-            ea = pb[1] - pa[1]
-            elen = math.hypot(er, ea)
-            if elen <= 1e-12:
-                continue
-            # Alignment of outward CCW edge normal (ea/elen, -er/elen) with posterior (0, -1) is er/elen.
-            post_align = er / elen
-            mean_a = 0.5 * (pa[1] + pb[1])
-            edge_records.append((post_align, mean_a, elen, ia, ib))
+        r_vals_h = [pts_2d[idx][0] for idx in hull_idx]
+        a_vals_h = [pts_2d[idx][1] for idx in hull_idx]
+        r_span_h = max(r_vals_h) - min(r_vals_h)
+        a_min_h = min(a_vals_h)
+        a_max_h = max(a_vals_h)
+        a_span_h = a_max_h - a_min_h
+        min_a_site_indices = [idx for idx in hull_idx if pts_2d[idx][1] <= a_min_h + 1e-9]
 
-        if not edge_records:
+        if a_span_h <= 1e-9:
             n_hull = 0
             hull_area = 0.0
+        elif r_span_h < _UNILATERAL_WIDTH_RATIO * a_span_h:
+            # Strictly narrow unilateral strip (no bilateral posterior fulcrum): fail closed.
+            for idx in min_a_site_indices:
+                fulcrum_site_indices.add(idx)
+            for q_e in end_2d:
+                overhang = a_min_h - q_e[1]
+                if not math.isfinite(overhang):
+                    raise ApSpreadQCError("Non-finite cantilever overhang")
+                if overhang > max_cant:
+                    max_cant = float(overhang)
+            ap_spread = 0.0
+            ratio = None
         else:
-            r_vals_h = [pts_2d[idx][0] for idx in hull_idx]
-            a_vals_h = [pts_2d[idx][1] for idx in hull_idx]
-            r_span_h = max(r_vals_h) - min(r_vals_h)
-            a_min_h = min(a_vals_h)
-            a_max_h = max(a_vals_h)
-            a_span_h = a_max_h - a_min_h
+            lh_idx = _lower_hull_indices(pts_2d)
+            if len(lh_idx) < 2:
+                n_hull = 0
+                hull_area = 0.0
+            else:
+                # 1. K-Lipschitz lower convex envelope L_K (globally Lipschitz-continuous in every coordinate).
+                rs_lh = [pts_2d[idx][0] for idx in lh_idx]
+                a_k = [pts_2d[idx][1] for idx in lh_idx]
+                for j in range(1, len(rs_lh)):
+                    cap_a = a_k[j - 1] + _FULCRUM_SLOPE_CAP * (rs_lh[j] - rs_lh[j - 1])
+                    if a_k[j] > cap_a:
+                        a_k[j] = cap_a
+                for j in range(len(rs_lh) - 2, -1, -1):
+                    cap_a = a_k[j + 1] + _FULCRUM_SLOPE_CAP * (rs_lh[j + 1] - rs_lh[j])
+                    if a_k[j] > cap_a:
+                        a_k[j] = cap_a
+                curve_k = list(zip(rs_lh, a_k))
 
-            # Detect whether the unique posterior-most hull vertex is a strict interior V-apex
-            # (both incident hull edges rise anteriorly from v_min: er_in > 0, ea_in < 0 and er_out > 0, ea_out > 0).
-            min_a_pos = [k for k in range(n_hull) if pts_2d[hull_idx[k]][1] <= a_min_h + 1e-9]
-            is_v_apex = False
-            if len(min_a_pos) == 1:
-                k0 = min_a_pos[0]
-                p_prev = pts_2d[hull_idx[(k0 - 1) % n_hull]]
-                p_curr = pts_2d[hull_idx[k0]]
-                p_next = pts_2d[hull_idx[(k0 + 1) % n_hull]]
-                if (
-                    (p_curr[0] - p_prev[0]) > 1e-9
-                    and (p_curr[1] - p_prev[1]) < -1e-9
-                    and (p_next[0] - p_curr[0]) > 1e-9
-                    and (p_next[1] - p_curr[1]) > 1e-9
-                ):
-                    is_v_apex = True
+                # 2. Smooth C^1 blend toward horizontal a_min ONLY when all sites collapse onto L_K (3-implant V-arch).
+                h_above = 0.0
+                for p in pts_2d:
+                    dh_p = p[1] - _eval_clamped_curve(p[0], curve_k)
+                    if dh_p > h_above:
+                        h_above = dh_p
+                alpha = h_above / a_span_h
+                u_blend = 1.0 if alpha >= _V_ARCH_BLEND_ALPHA else (0.0 if alpha <= 0.0 else alpha / _V_ARCH_BLEND_ALPHA)
+                beta = u_blend * u_blend * (3.0 - 2.0 * u_blend)
+                curve = [(rs_lh[j], a_min_h + beta * (a_k[j] - a_min_h)) for j in range(len(rs_lh))]
 
-            # Genuine bilateral posterior fulcrum edges:
-            # 1) Posterior alignment >= cos(45 deg) (excludes steep >45 deg unilateral medial/buccal walls),
-            # 2) Both endpoints strictly posterior to anterior-most arch line, and on a V-apex both endpoints
-            #    must lie in the posterior 60% of A-P depth (excludes V-walls reaching the anterior incisors).
-            bilateral_edges = [
-                rec
-                for rec in edge_records
-                if rec[0] >= _COS_45 - 1e-12
-                and max(pts_2d[rec[3]][1], pts_2d[rec[4]][1]) < a_max_h - 1e-6
-                and (not is_v_apex or max(pts_2d[rec[3]][1], pts_2d[rec[4]][1]) <= a_min_h + 0.6 * a_span_h + 1e-9)
-            ]
+                for idx in min_a_site_indices:
+                    fulcrum_site_indices.add(idx)
+                if beta > 0.0:
+                    for j, idx in enumerate(lh_idx):
+                        if a_k[j] < a_max_h - 1e-6:
+                            fulcrum_site_indices.add(idx)
 
-            if bilateral_edges:
-                max_align = max(rec[0] for rec in bilateral_edges)
-                tied_edges = [rec for rec in bilateral_edges if rec[0] >= max_align - 1e-12]
-                min_mean_a = min(rec[1] for rec in tied_edges)
-                fulcrum_edges = [rec for rec in tied_edges if rec[1] <= min_mean_a + 1e-12]
+                best_ap = 0.0
+                for p in pts_2d:
+                    if p[1] > _eval_clamped_curve(p[0], curve):
+                        d_ant = _dist_to_clamped_curve(p, curve)
+                        if d_ant > best_ap:
+                            best_ap = d_ant
+                ap_spread = min(best_ap, a_span_h)
 
-                ap_vals: List[float] = []
-                for _, _, _, ia, ib in fulcrum_edges:
-                    fulcrum_site_indices.add(ia)
-                    fulcrum_site_indices.add(ib)
-                    pa, pb = pts_2d[ia], pts_2d[ib]
-                    best_d = 0.0
-                    for p in pts_2d:
-                        if p[1] > _clamped_fulcrum_height(p[0], pa, pb):
-                            d_ant = _dist_to_clamped_fulcrum(p, pa, pb)
-                            if d_ant > best_d:
-                                best_d = d_ant
-                    ap_vals.append(min(best_d, a_span_h))
-                ap_spread = min(ap_vals) if ap_vals else 0.0
                 if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
                     n_hull = 0
                     hull_area = 0.0
                     ap_spread = 0.0
                 else:
                     for q_e in end_2d:
-                        for _, _, _, ia, ib in fulcrum_edges:
-                            pa, pb = pts_2d[ia], pts_2d[ib]
-                            # Strictly posterior to clamped fulcrum curve C(e); anterior/buccal points score 0.0.
-                            if q_e[1] < _clamped_fulcrum_height(q_e[0], pa, pb):
-                                overhang = _dist_to_clamped_fulcrum(q_e, pa, pb)
-                                if not math.isfinite(overhang):
-                                    raise ApSpreadQCError("Non-finite cantilever overhang")
-                                if overhang > max_cant:
-                                    max_cant = float(overhang)
+                        if q_e[1] < _eval_clamped_curve(q_e[0], curve):
+                            overhang = _dist_to_clamped_curve(q_e, curve)
+                            if not math.isfinite(overhang):
+                                raise ApSpreadQCError("Non-finite cantilever overhang")
+                            if overhang > max_cant:
+                                max_cant = float(overhang)
                     ratio = float(max_cant / ap_spread)
                     if not math.isfinite(ratio):
                         raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
-            else:
-                # No bilateral posterior fulcrum edge: distinguish strictly narrow unilateral strip
-                # (all edges tilted >45 deg and r_span < 0.5 * a_span -> fail closed with ap_spread=0.0)
-                # from a wide bilateral single-posterior-apex V-arch (continuous transverse tangent at a_min).
-                for k0 in min_a_pos:
-                    fulcrum_site_indices.add(hull_idx[k0])
-                    fulcrum_site_indices.add(hull_idx[(k0 - 1) % n_hull])
-                    fulcrum_site_indices.add(hull_idx[(k0 + 1) % n_hull])
-
-                max_all_align = max(rec[0] for rec in edge_records)
-                is_narrow_unilateral = (max_all_align < _COS_45 - 1e-12) and (
-                    a_span_h > 1e-9 and r_span_h < 0.5 * a_span_h
-                )
-
-                # Strictly posterior distal overhang along -ant_hat beyond posterior-most support a_min_h.
-                for q_e in end_2d:
-                    overhang = a_min_h - q_e[1]
-                    if not math.isfinite(overhang):
-                        raise ApSpreadQCError("Non-finite cantilever overhang")
-                    if overhang > max_cant:
-                        max_cant = float(overhang)
-
-                if is_narrow_unilateral:
-                    ap_spread = 0.0
-                    ratio = None
-                else:
-                    ap_spread = max(0.0, float(a_span_h))
-                    if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
-                        n_hull = 0
-                        hull_area = 0.0
-                        ap_spread = 0.0
-                        ratio = None
-                    else:
-                        ratio = float(max_cant / ap_spread)
-                        if not math.isfinite(ratio):
-                            raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
 
     if n_hull < 3:
         ap_spread = 0.0
