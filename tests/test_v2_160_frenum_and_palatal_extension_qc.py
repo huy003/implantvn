@@ -1343,3 +1343,362 @@ def test_11_real_lower_and_real_upper_smoke_se3_and_diagnostics(case_key: str) -
     assert diag["requires_doctor_confirmation"] is True and diag["phi_free"] is True
     assert (rg.a, rg.log) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# =============================================================================
+# 12. Audit V2160 Regressions: P0-1, P1-1, P2-1..P2-4, P3-1..P3-2
+# =============================================================================
+
+
+def test_12_p0_1_sliver_triangle_cancellation_and_zero_length_segment_regression() -> None:
+    """P0-1: Sliver triangles passing _DEGEN_SIN_TOL and zero-length landmarks must NEVER overestimate clearance."""
+    rng = np.random.default_rng(100)
+    rot_179 = np.eye(3, dtype=np.float64)
+    for trial in range(180):
+        q_mat, r_mat = np.linalg.qr(rng.standard_normal((3, 3)))
+        rot = q_mat * np.sign(np.diag(r_mat))
+        if np.linalg.det(rot) < 0.0:
+            rot[:, 0] *= -1.0
+        if trial == 179:
+            rot_179 = rot
+
+    h = 4e-11
+    vt = np.array(
+        [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [10.1234567, h, 0.0], [10.6789123, 0.5 * h, h]],
+        dtype=np.float64,
+    )
+    ft = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    c = vt.mean(axis=0)
+    if np.einsum("ij,ij->i", vt[ft[:, 0]] - c, np.cross(vt[ft[:, 1]] - c, vt[ft[:, 2]] - c)).sum() < 0.0:
+        ft = ft[:, [0, 2, 1]]
+
+    trans_base = np.array([600.0, -500.0, 624.5], dtype=np.float64)
+    for sc, req in ((1.0, 0.5), (4.0, 2.5), (8.0, 3.0)):
+        vt_r = (vt * sc) @ rot_179.T + (trans_base * sc)
+        p_r = rot_179 @ (np.array([5.0, -1e-7, 0.0], dtype=np.float64) * sc) + (trans_base * sc)
+        rel = [
+            AnatomicalReliefPolylineSpec(
+                "MNT-L",
+                "mental_nerve_emergence",
+                (tuple(float(x) for x in p_r), tuple(float(x) for x in p_r)),
+                req,
+            )
+        ]
+        thr = FrenumPalatalThresholds(0.0, req, 0.0, 1.5, 12.0)
+        qc = evaluate_frenum_palatal_extension_qc(
+            vt_r,
+            ft,
+            relief_structures=rel,
+            vibrating_line=None,
+            flange_edge_thickness_mm=2.0,
+            flange_extension_depth_mm=5.0,
+            thresholds=thr,
+            case_id="P0-SLIVER",
+        )
+        diag = frenum_palatal_extension_diagnostics([qc])
+        assert qc.mesh_topology_valid is True
+        assert qc.min_mental_emergence_clearance_mm == pytest.approx(sc * 1e-7, abs=1e-11)
+        assert qc.status == "FAIL" and qc.passed is False
+        assert qc.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+        assert diag["status"] == "FAIL" and diag["passed"] is False
+
+    # Direct unit sweep of _point_to_triangles_dist_sq across 200 random SO(3) rotations on both
+    # L=10 mm (true 1e-8 mm) and L=1000 mm (true 0.01 mm = 10 um) extreme slivers.
+    sliver_small = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.1234567, 2e-11, 0.0]], dtype=np.float64)
+    p_small = np.array([2.5, -1e-8, 0.0], dtype=np.float64)
+    sliver_large = np.array([[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [512.34567, 2e-9, 0.0]], dtype=np.float64)
+    p_large = np.array([250.0, -0.01, 0.0], dtype=np.float64)
+    p_above_interior = np.array([5.0, 1e-11, 1.5], dtype=np.float64)
+
+    rng_rot = np.random.default_rng(160200)
+    for _ in range(200):
+        q_m, r_m = np.linalg.qr(rng_rot.standard_normal((3, 3)))
+        rot = q_m * np.sign(np.diag(r_m))
+        if np.linalg.det(rot) < 0.0:
+            rot[:, 0] *= -1.0
+
+        d_s = math.sqrt(float(fpe_mod._point_to_triangles_dist_sq(rot @ p_small, (sliver_small @ rot.T)[None, :, :])[0]))
+        assert d_s == pytest.approx(1e-8, abs=1e-12)
+
+        d_l = math.sqrt(float(fpe_mod._point_to_triangles_dist_sq(rot @ p_large, (sliver_large @ rot.T)[None, :, :])[0]))
+        assert d_l == pytest.approx(0.01, abs=1e-10)
+
+        d_above = math.sqrt(
+            float(fpe_mod._point_to_triangles_dist_sq(rot @ p_above_interior, (sliver_small @ rot.T)[None, :, :])[0])
+        )
+        assert d_above == pytest.approx(1.5, abs=1e-11)
+
+
+def test_13_p1_1_forged_impinged_margin_and_isoperimetric_bypass_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Close all 3 self-verification & Slicer cross-verification forged-PASS bypasses."""
+    v, f, relief, vib, thr = _maxillary_pass_fixture()
+    qc_base = evaluate_frenum_palatal_extension_qc(
+        v, f, relief_structures=relief, vibrating_line=vib, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+    )
+
+    # (a1) Forged PASS contradicting per_structure[0].impinged == True (shifted min_frenum_margin_mm).
+    qc_forge_imp = deepcopy(qc_base)
+    m_imp = ReliefClearanceMeasurement("FRN-1", "labial_frenum", 2.0, 2.0 - 1.5e-9, -1.5e-9, True)
+    object.__setattr__(qc_forge_imp, "n_relief_structures", 1)
+    object.__setattr__(qc_forge_imp, "n_frenum_structures", 1)
+    object.__setattr__(qc_forge_imp, "n_mental_emergence_structures", 0)
+    object.__setattr__(qc_forge_imp, "per_structure", (m_imp,))
+    object.__setattr__(qc_forge_imp, "min_frenum_clearance_mm", 2.0 - 1.5e-9)
+    object.__setattr__(qc_forge_imp, "min_frenum_margin_mm", -0.6e-9)
+    object.__setattr__(qc_forge_imp, "status", "PASS")
+    object.__setattr__(qc_forge_imp, "passed", True)
+    object.__setattr__(qc_forge_imp, "failure_reasons", ())
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        FrenumPalatalExtensionQC.validate(qc_forge_imp)
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_forge_imp])
+
+    # (a2) Exact min_frenum_margin_mm = -1.5e-9 with impinged=True STILL cannot forge status="PASS".
+    qc_forge_imp_exact = deepcopy(qc_forge_imp)
+    object.__setattr__(qc_forge_imp_exact, "min_frenum_margin_mm", -1.5e-9)
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        FrenumPalatalExtensionQC.validate(qc_forge_imp_exact)
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_forge_imp_exact])
+
+    # (a3) Symmetric reverse contradiction: impinged=False with forged min_frenum_margin_mm=-1.4e-9 -> FAIL.
+    qc_forge_rev = deepcopy(qc_base)
+    m_ok = ReliefClearanceMeasurement("FRN-1", "labial_frenum", 2.0, 2.0 - 0.5e-9, -0.5e-9, False)
+    object.__setattr__(qc_forge_rev, "n_relief_structures", 1)
+    object.__setattr__(qc_forge_rev, "n_frenum_structures", 1)
+    object.__setattr__(qc_forge_rev, "n_mental_emergence_structures", 0)
+    object.__setattr__(qc_forge_rev, "per_structure", (m_ok,))
+    object.__setattr__(qc_forge_rev, "min_frenum_clearance_mm", 2.0 - 0.5e-9)
+    object.__setattr__(qc_forge_rev, "min_frenum_margin_mm", -1.4e-9)
+    object.__setattr__(qc_forge_rev, "status", "FAIL")
+    object.__setattr__(qc_forge_rev, "passed", False)
+    object.__setattr__(qc_forge_rev, "failure_reasons", ("FRENUM_IMPINGEMENT_VIOLATION",))
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        FrenumPalatalExtensionQC.validate(qc_forge_rev)
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_forge_rev])
+
+    # (b) Forged clearance_margin_mm = 0.0 hiding deficits across scales (9e-9 mm up to 0.9 mm).
+    for req_v, deficit in ((10.0, 9e-9), (1e6, 9e-4), (1e9, 0.9), (1e9, 1.1920928955078125e-7)):
+        meas_v = req_v - deficit
+        with pytest.raises(FrenumPalatalExtensionQCError):
+            ReliefClearanceMeasurement("FRN-M", "labial_frenum", req_v, meas_v, 0.0, False)
+        # Also test direct __dict__ injection bypassing ReliefClearanceMeasurement.__post_init__.
+        m_forged = object.__new__(ReliefClearanceMeasurement)
+        object.__setattr__(m_forged, "relief_id", "FRN-M")
+        object.__setattr__(m_forged, "anatomy_kind", "labial_frenum")
+        object.__setattr__(m_forged, "required_clearance_mm", req_v)
+        object.__setattr__(m_forged, "measured_clearance_mm", meas_v)
+        object.__setattr__(m_forged, "clearance_margin_mm", 0.0)
+        object.__setattr__(m_forged, "impinged", False)
+        qc_fm = deepcopy(qc_base)
+        object.__setattr__(qc_fm, "n_relief_structures", 1)
+        object.__setattr__(qc_fm, "n_frenum_structures", 1)
+        object.__setattr__(qc_fm, "n_mental_emergence_structures", 0)
+        object.__setattr__(qc_fm, "per_structure", (m_forged,))
+        object.__setattr__(qc_fm, "min_frenum_clearance_mm", meas_v)
+        object.__setattr__(qc_fm, "min_frenum_margin_mm", 0.0)
+        with pytest.raises(FrenumPalatalExtensionQCError):
+            FrenumPalatalExtensionQC.validate(qc_fm)
+        with pytest.raises(FrenumPalatalExtensionStepError):
+            frenum_palatal_extension_diagnostics([qc_fm])
+
+    # (c) Homogeneous 3D isoperimetric bound: reject 30.8x and 1.01x violations at tiny area=1e-4; accept feasible.
+    for bad_vol in (2.9e-6, 9.5e-8):
+        qc_iso_bad = deepcopy(qc_base)
+        object.__setattr__(qc_iso_bad, "guide_surface_area_mm2", 1e-4)
+        object.__setattr__(qc_iso_bad, "guide_volume_mm3", bad_vol)
+        with pytest.raises(FrenumPalatalExtensionQCError):
+            FrenumPalatalExtensionQC.validate(qc_iso_bad)
+        with pytest.raises(FrenumPalatalExtensionStepError):
+            frenum_palatal_extension_diagnostics([qc_iso_bad])
+
+    qc_iso_ok = deepcopy(qc_base)
+    object.__setattr__(qc_iso_ok, "guide_surface_area_mm2", 1e-4)
+    object.__setattr__(qc_iso_ok, "guide_volume_mm3", 9.0e-8)
+    FrenumPalatalExtensionQC.validate(qc_iso_ok)
+    assert frenum_palatal_extension_diagnostics([qc_iso_ok])["status"] == "PASS"
+
+    # Verify step wrapper independently blocks all 3 attacks even if .validate() is monkeypatched!
+    monkeypatch.setattr(FrenumPalatalExtensionQC, "validate", lambda self: None)
+    monkeypatch.setattr(ReliefClearanceMeasurement, "validate", lambda self: None)
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_forge_imp])
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_forge_rev])
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_iso_bad])
+
+
+def test_14_p2_1_to_p2_4_and_p3_1_to_p3_2_regressions() -> None:
+    """Close P2-1 (nested/kissing shells), P2-2 (150-256 case batches), P2-3 (1e9 coord/metric parity),
+    P2-4 (DICOM geom key parity), P3-1 (MaskedArray parity), and P3-2 (even faces / -0.0 / list aliasing).
+    """
+    v_box, f_box, relief, vib, thr = _maxillary_pass_fixture()
+
+    # P2-1(a): Nested concentric outward boxes [-10,10]^3 and [-5,5]^3 -> MESH_TOPOLOGY_INVALID!
+    v_out, f_out = _closed_box_mesh(-10.0, 10.0, -10.0, 10.0, -10.0, 10.0)
+    v_in, f_in = _closed_box_mesh(-5.0, 5.0, -5.0, 5.0, -5.0, 5.0)
+    v_nest = np.vstack([v_out, v_in])
+    f_nest = np.vstack([f_out, f_in + len(v_out)])
+    qc_nest = evaluate_frenum_palatal_extension_qc(
+        v_nest, f_nest, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+    )
+    assert qc_nest.mesh_topology_valid is False and qc_nest.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    rot_p2, trans_p2 = _random_se3(16201, t_norm=1000.0)
+    qc_nest_se3 = evaluate_frenum_palatal_extension_qc(
+        _apply_se3_pts(rot_p2, trans_p2, v_nest),
+        f_nest,
+        relief_structures=(),
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+    assert qc_nest_se3.mesh_topology_valid is False and qc_nest_se3.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # P2-1(b): Outward tetrahedron whose apex (5, 5, 10) kisses interior of box [0,10]^3 top face z=10!
+    v_b0, f_b0 = _closed_box_mesh(0.0, 10.0, 0.0, 10.0, 0.0, 10.0)
+    v_tet = np.array([[5.0, 5.0, 10.0], [4.0, 4.0, 12.0], [6.0, 4.0, 12.0], [5.0, 6.0, 12.0]], dtype=np.float64)
+    f_tet = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=np.int64)
+    ct = v_tet.mean(axis=0)
+    if np.einsum("ij,ij->i", v_tet[f_tet[:, 0]] - ct, np.cross(v_tet[f_tet[:, 1]] - ct, v_tet[f_tet[:, 2]] - ct)).sum() < 0.0:
+        f_tet = f_tet[:, [0, 2, 1]]
+    v_kiss = np.vstack([v_b0, v_tet])
+    f_kiss = np.vstack([f_b0, f_tet + len(v_b0)])
+    qc_kiss = evaluate_frenum_palatal_extension_qc(
+        v_kiss, f_kiss, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+    )
+    assert qc_kiss.mesh_topology_valid is False and qc_kiss.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    qc_kiss_se3 = evaluate_frenum_palatal_extension_qc(
+        _apply_se3_pts(rot_p2, trans_p2, v_kiss),
+        f_kiss,
+        relief_structures=(),
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+    assert qc_kiss_se3.mesh_topology_valid is False and qc_kiss_se3.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # Control: genuinely disjoint 2-component closed boxes STILL PASS with exact summed volume!
+    v_d1, f_d1 = _closed_box_mesh(-10.0, -2.0, 0.0, 5.0, 0.0, 5.0)
+    v_d2, f_d2 = _closed_box_mesh(2.0, 10.0, 0.0, 5.0, 0.0, 5.0)
+    qc_disj = evaluate_frenum_palatal_extension_qc(
+        np.vstack([v_d1, v_d2]),
+        np.vstack([f_d1, f_d2 + len(v_d1)]),
+        relief_structures=(),
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+    assert qc_disj.mesh_topology_valid is True and qc_disj.status == "PASS"
+    assert qc_disj.guide_volume_mm3 == pytest.approx(400.0, abs=1e-12)
+
+    # P2-2: Legal 150-case and 256-case batches with 6 relief structures each succeed in diagnostics; 257 fails!
+    six_relief = [
+        AnatomicalReliefPolylineSpec("S-LAB", "labial_frenum", ((-2.0, -18.5, 2.0), (2.0, -18.5, 2.0)), 2.0),
+        AnatomicalReliefPolylineSpec("S-BUC", "buccal_frenum", ((-24.0, -10.0, 3.0), (-24.0, -5.0, 3.0)), 2.0),
+        AnatomicalReliefPolylineSpec("S-LNG", "lingual_frenum", ((-2.0, 4.0, 2.0), (2.0, 4.0, 2.0)), 2.0),
+        AnatomicalReliefPolylineSpec("S-MYL", "mylohyoid_ridge", ((24.0, -10.0, 2.0), (24.0, -5.0, 2.0)), 2.0),
+        AnatomicalReliefPolylineSpec("S-HAM", "hamular_notch", ((24.0, 0.0, 1.0), (24.0, 0.0, 5.0)), 2.0),
+        AnatomicalReliefPolylineSpec("S-MNT", "mental_nerve_emergence", ((-25.0, -8.0, 2.0), (-25.0, -4.0, 2.0)), 3.0),
+    ]
+    qc_6_tpl = evaluate_frenum_palatal_extension_qc(
+        v_box, f_box, relief_structures=six_relief, vibrating_line=vib, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr, case_id="BATCH-0"
+    )
+    batch_256: List[FrenumPalatalExtensionQC] = []
+    for i in range(256):
+        qci = deepcopy(qc_6_tpl)
+        object.__setattr__(qci, "case_id", f"BATCH-{i}")
+        batch_256.append(qci)
+    diag_150 = frenum_palatal_extension_diagnostics(batch_256[:150], case_tag="BATCH-150")
+    assert diag_150["status"] == "PASS" and diag_150["n_cases"] == 150
+    diag_256 = frenum_palatal_extension_diagnostics(batch_256, case_tag="BATCH-256")
+    assert diag_256["status"] == "PASS" and diag_256["n_cases"] == 256
+    json.dumps(diag_256, allow_nan=False)
+
+    extra_257 = deepcopy(qc_6_tpl)
+    object.__setattr__(extra_257, "case_id", "BATCH-256")
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics(batch_256 + [extra_257])
+
+    # P2-3: Derived volume/distance bounds aligned with _MAX_ABS_COORD_MM = 1e9!
+    v_1500, f_1500 = _closed_box_mesh(0.0, 1500.0, 0.0, 1500.0, 0.0, 1500.0)
+    qc_1500 = evaluate_frenum_palatal_extension_qc(
+        v_1500, f_1500, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr, case_id="BIG-1500"
+    )
+    assert qc_1500.status == "PASS" and qc_1500.guide_volume_mm3 == pytest.approx(3.375e9, rel=1e-12)
+    assert frenum_palatal_extension_diagnostics([qc_1500])["status"] == "PASS"
+
+    far_rel = [AnatomicalReliefPolylineSpec("FAR-1", "labial_frenum", ((8e8, 8e8, 0.0), (8e8 + 10.0, 8e8, 0.0)), 2.0)]
+    qc_far = evaluate_frenum_palatal_extension_qc(
+        v_b0, f_b0, relief_structures=far_rel, vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr, case_id="FAR-POLY"
+    )
+    assert qc_far.status == "PASS" and qc_far.min_frenum_clearance_mm is not None and qc_far.min_frenum_clearance_mm > 1.13e9
+    assert frenum_palatal_extension_diagnostics([qc_far])["status"] == "PASS"
+
+    # P2-4: DICOM geometry keys rejected consistently & early (zero echo) on open/closed meshes & step wrapper!
+    for dicom_key in ("image_position_patient_mm", "image_orientation_patient"):
+        with pytest.raises(FrenumPalatalExtensionQCError) as e_spec:
+            AnatomicalReliefPolylineSpec(dicom_key, "labial_frenum", ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), 1.0)
+        assert dicom_key not in str(e_spec.value)
+
+        for faces_use in (f_box[:-1], f_box):
+            with pytest.raises(FrenumPalatalExtensionQCError) as e_eval:
+                evaluate_frenum_palatal_extension_qc(
+                    v_box, faces_use, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr, case_id=dicom_key
+                )
+            assert dicom_key not in str(e_eval.value)
+
+        with pytest.raises(FrenumPalatalExtensionStepError) as e_step:
+            frenum_palatal_extension_diagnostics([qc_6_tpl], case_tag=dicom_key)
+        assert dicom_key not in str(e_step.value)
+
+    # P3-1: MaskedArray container parity across vertices, faces, rows, vec3, and polylines.
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        evaluate_frenum_palatal_extension_qc(
+            np.ma.array(v_box), f_box, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        evaluate_frenum_palatal_extension_qc(
+            v_box, np.ma.array(f_box), relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        evaluate_frenum_palatal_extension_qc(
+            [np.ma.array(row) for row in v_box], f_box, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        evaluate_frenum_palatal_extension_qc(
+            v_box, [np.ma.array(row) for row in f_box], relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+
+    # P3-2(a): Odd n_guide_faces with mesh_topology_valid=True rejected by both core & Slicer validator.
+    qc_odd_f = deepcopy(qc_6_tpl)
+    object.__setattr__(qc_odd_f, "n_guide_faces", 5)
+    with pytest.raises(FrenumPalatalExtensionQCError):
+        FrenumPalatalExtensionQC.validate(qc_odd_f)
+    with pytest.raises(FrenumPalatalExtensionStepError):
+        frenum_palatal_extension_diagnostics([qc_odd_f])
+
+    # P3-2(b): ReliefClearanceMeasurement normalizes -0.0 to +0.0 on direct construction.
+    m_nz1 = ReliefClearanceMeasurement("NZ-1", "labial_frenum", 2.0, -0.0, -2.0, True)
+    m_nz2 = ReliefClearanceMeasurement("NZ-2", "labial_frenum", 2.0, 2.0, -0.0, False)
+    assert math.copysign(1.0, m_nz1.measured_clearance_mm) == 1.0
+    assert math.copysign(1.0, m_nz2.clearance_margin_mm) == 1.0
+
+    # P3-2(c): failure_reasons and blocking_reasons are distinct list instances (not aliased).
+    qc_fail_edge = evaluate_frenum_palatal_extension_qc(
+        v_box, f_box, relief_structures=relief, vibrating_line=vib, flange_edge_thickness_mm=0.4, flange_extension_depth_mm=8.0, thresholds=thr
+    )
+    diag_alias = frenum_palatal_extension_diagnostics([qc_fail_edge])
+    assert diag_alias["failure_reasons"] == ["FLANGE_EDGE_TOO_THIN"]
+    assert diag_alias["blocking_reasons"] == ["FLANGE_EDGE_TOO_THIN"]
+    assert diag_alias["failure_reasons"] is not diag_alias["blocking_reasons"]
+    diag_alias["failure_reasons"].append("MUTATED")
+    assert diag_alias["blocking_reasons"] == ["FLANGE_EDGE_TOO_THIN"]

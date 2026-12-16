@@ -37,6 +37,7 @@ from scipy.spatial import cKDTree
 from ivn.mesh_ops import _build_edge_table, _face_labels, _pinch_vertices
 from ivn.mesh_selfint import TriangleBVH, self_intersections
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
     validate_clean_identifier,
     validate_clean_nested_payload,
@@ -64,11 +65,14 @@ _VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
+_DICOM_GEOM_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 _UNIDATA_NORM = unicodedata.normalize
 _ISFINITE = math.isfinite
 _HYPOT = math.hypot
 _ISCLOSE = math.isclose
 _FSUM = math.fsum
+_LOG = math.log
+_LOG1P = math.log1p
 _PI = math.pi
 _SELF_INTERSECTIONS = self_intersections
 _TRIANGLE_BVH_CLS = TriangleBVH
@@ -100,6 +104,12 @@ FRENUM_PALATAL_ALLOWED_FAILURE_REASONS: FrozenSet[str] = frozenset(FRENUM_PALATA
 # Pure numerical / DoS safety bounds (NEVER clinical thresholds).
 _MAX_ABS_COORD_MM: float = 1e9
 _MAX_ABS_THRESHOLD: float = 1e9
+# Derived geometric bounds aligned with [-_MAX_ABS_COORD_MM, +_MAX_ABS_COORD_MM]^3:
+# max distance <= 2*sqrt(3)*1e9 (~3.464e9 mm), max volume <= (2e9)^3 = 8e27 mm^3,
+# max total area over <= 4e6 faces <= 1e26 mm^2.
+_MAX_ABS_DISTANCE_MM: float = 1e10
+_MAX_SURFACE_AREA_MM2: float = 1e26
+_MAX_VOLUME_MM3: float = 1e28
 _MAX_VERTICES: int = 2_000_000
 _MAX_FACES: int = 4_000_000
 _MAX_RELIEF_STRUCTURES: int = 512
@@ -138,7 +148,7 @@ def _canonical_id_key(ident: str) -> str:
 
 def _guard_identifier(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(
+        clean = _VALIDATE_CLEAN_ID(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -147,6 +157,9 @@ def _guard_identifier(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise FrenumPalatalExtensionQCError(str(exc)) from None
+    if clean in _DICOM_GEOM_KEYS:
+        raise FrenumPalatalExtensionQCError(f"{field_name}: PHI_MARKER_DETECTED")
+    return clean
 
 
 def _strict_float(
@@ -336,7 +349,7 @@ def _coerce_polyline_points(raw: Any, name: str) -> Tuple[Tuple[float, float, fl
 
 
 def _coerce_vertices(raw: Any, name: str) -> np.ndarray:
-    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset, np.ma.MaskedArray)):
         raise FrenumPalatalExtensionQCError(f"{name}: INVALID_VERTICES_CONTAINER")
     if type(raw) is np.ndarray:
         if raw.dtype == bool or raw.dtype.kind == "b":
@@ -362,7 +375,7 @@ def _coerce_vertices(raw: Any, name: str) -> np.ndarray:
     for r_idx, row in enumerate(raw):
         if r_idx >= _MAX_VERTICES:
             raise FrenumPalatalExtensionQCError(f"{name}: VERTICES_LIMIT_EXCEEDED")
-        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset, np.ma.MaskedArray)):
             raise FrenumPalatalExtensionQCError(f"{name}[{r_idx}]: INVALID_VERTEX_ROW")
         if isinstance(row, np.ndarray) and row.ndim == 0:
             raise FrenumPalatalExtensionQCError(f"{name}[{r_idx}]: ZERO_DIM_ARRAY_INVALID")
@@ -403,7 +416,7 @@ def _coerce_vertices(raw: Any, name: str) -> np.ndarray:
 
 
 def _coerce_faces(raw: Any, n_vertices: int, name: str) -> np.ndarray:
-    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset, np.ma.MaskedArray)):
         raise FrenumPalatalExtensionQCError(f"{name}: INVALID_FACES_CONTAINER")
     max_idx = min(n_vertices - 1, (1 << 62) - 1)
     if type(raw) is np.ndarray:
@@ -428,7 +441,7 @@ def _coerce_faces(raw: Any, n_vertices: int, name: str) -> np.ndarray:
     for r_idx, row in enumerate(raw):
         if r_idx >= _MAX_FACES:
             raise FrenumPalatalExtensionQCError(f"{name}: FACES_LIMIT_EXCEEDED")
-        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset, np.ma.MaskedArray)):
             raise FrenumPalatalExtensionQCError(f"{name}[{r_idx}]: INVALID_FACE_ROW")
         if isinstance(row, np.ndarray) and row.ndim == 0:
             raise FrenumPalatalExtensionQCError(f"{name}[{r_idx}]: ZERO_DIM_ARRAY_INVALID")
@@ -652,7 +665,10 @@ class ReliefClearanceMeasurement:
     def __post_init__(self) -> None:
         if type(self) is not ReliefClearanceMeasurement:
             raise FrenumPalatalExtensionQCError("per_structure: SUBCLASS_FORBIDDEN")
-        ReliefClearanceMeasurement.validate(self)
+        raw = _validate_measurement_raw(self)
+        object.__setattr__(self, "required_clearance_mm", _clean_zero(raw["required_clearance_mm"]))
+        object.__setattr__(self, "measured_clearance_mm", _clean_zero(raw["measured_clearance_mm"]))
+        object.__setattr__(self, "clearance_margin_mm", _clean_zero(raw["clearance_margin_mm"]))
 
     def validate(self) -> None:
         _validate_measurement_raw(self)
@@ -673,11 +689,11 @@ def _validate_measurement_raw(obj: object) -> Dict[str, Any]:
     if type(kind) is not str or kind not in ALLOWED_ANATOMY_KINDS:
         raise FrenumPalatalExtensionQCError("per_structure.anatomy_kind: INVALID_ANATOMY_KIND")
     req = _strict_float(raw["required_clearance_mm"], "per_structure.required_clearance_mm", exact_float=True, allow_negative=False, allow_zero=False)
-    meas = _strict_float(raw["measured_clearance_mm"], "per_structure.measured_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True)
-    margin = _strict_float(raw["clearance_margin_mm"], "per_structure.clearance_margin_mm", exact_float=True, allow_negative=True, allow_zero=True)
+    meas = _strict_float(raw["measured_clearance_mm"], "per_structure.measured_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
+    margin = _strict_float(raw["clearance_margin_mm"], "per_structure.clearance_margin_mm", exact_float=True, allow_negative=True, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
     _strict_bool(raw["impinged"], "per_structure.impinged")
-    exp_margin = meas - req
-    if not _ISCLOSE(margin, exp_margin, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(meas), abs(req))):
+    exp_margin = _clean_zero(meas - req)
+    if not _ISCLOSE(margin, exp_margin, rel_tol=1e-14, abs_tol=1e-14):
         raise FrenumPalatalExtensionQCError("per_structure.clearance_margin_mm: INCONSISTENT_WITH_CLEARANCE")
     return raw
 
@@ -691,18 +707,20 @@ def _structure_is_impinged(
     min_frenum_clearance_margin_mm: float,
     min_mental_emergence_clearance_mm: float,
 ) -> bool:
+    _ = clearance_margin_mm
+    true_margin = _clean_zero(measured_clearance_mm - required_clearance_mm)
     if anatomy_kind == _MENTAL_ANATOMY_KIND:
         return (
             measured_clearance_mm < min_mental_emergence_clearance_mm - _boundary_tol(min_mental_emergence_clearance_mm)
-            or clearance_margin_mm < -_boundary_tol(required_clearance_mm)
+            or true_margin < -_boundary_tol(required_clearance_mm)
         )
-    return clearance_margin_mm < min_frenum_clearance_margin_mm - _boundary_tol(min_frenum_clearance_margin_mm)
+    return true_margin < min_frenum_clearance_margin_mm - _boundary_tol(min_frenum_clearance_margin_mm)
 
 
 def _expected_failure_reasons_and_status(
     *,
     mesh_topology_valid: bool,
-    min_frenum_margin_mm: Optional[float],
+    frenum_impinged: bool,
     mental_impinged: bool,
     vibrating_line_enforced: bool,
     posterior_palatal_overextension_mm: Optional[float],
@@ -713,14 +731,11 @@ def _expected_failure_reasons_and_status(
     if not mesh_topology_valid:
         return ("MESH_TOPOLOGY_INVALID",), "FAIL", False
     reasons: List[str] = []
-    thr_frenum_margin = thr_raw["min_frenum_clearance_margin_mm"]
     thr_post_over = thr_raw["max_posterior_palatal_overextension_mm"]
     thr_edge_thick = thr_raw["min_flange_edge_thickness_mm"]
     thr_max_depth = thr_raw["max_flange_extension_depth_mm"]
 
-    if min_frenum_margin_mm is not None and (
-        min_frenum_margin_mm < thr_frenum_margin - _boundary_tol(thr_frenum_margin)
-    ):
+    if frenum_impinged:
         reasons.append("FRENUM_IMPINGEMENT_VIOLATION")
     if mental_impinged:
         reasons.append("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION")
@@ -782,13 +797,6 @@ class FrenumPalatalExtensionQC:
                 label="frenum_palatal_qc",
                 expected_type=FrenumPalatalExtensionQC,
             )
-            clean_case_id = _VALIDATE_CLEAN_ID(
-                raw["case_id"],
-                field_name="case_id",
-                ascii_only=False,
-                max_len=128,
-                allow_iso_utc=False,
-            )
             reasons = _VALIDATE_CLOSED_REASONS(
                 raw["failure_reasons"],
                 FRENUM_PALATAL_ALLOWED_FAILURE_REASONS,
@@ -796,6 +804,7 @@ class FrenumPalatalExtensionQC:
             )
         except PhiF06GuardError as exc:
             raise FrenumPalatalExtensionQCError(str(exc)) from None
+        clean_case_id = _guard_identifier(raw["case_id"], "case_id")
 
         thr_raw = _validate_thresholds_raw(raw["thresholds"])
 
@@ -849,8 +858,8 @@ class FrenumPalatalExtensionQC:
             "posterior_palatal_overextension_mm",
         )
 
-        min_frn_margin: Optional[float]
         post_over: Optional[float]
+        frenum_impinged = False
         mental_impinged = False
         relief_ids_payload: List[str] = []
 
@@ -860,17 +869,15 @@ class FrenumPalatalExtensionQC:
             for mk in geom_metric_keys:
                 if raw[mk] is not None:
                     raise FrenumPalatalExtensionQCError(f"{mk}: MUST_BE_NONE_WHEN_TOPOLOGY_INVALID")
-            min_frn_margin = None
             post_over = None
         else:
-            if n_gv < 4 or n_gf < 4:
-                raise FrenumPalatalExtensionQCError("mesh_counts: CLOSED_MESH_REQUIRES_AT_LEAST_4_VERTICES_AND_FACES")
-            area = _strict_float(raw["guide_surface_area_mm2"], "guide_surface_area_mm2", exact_float=True, allow_negative=False, allow_zero=False)
-            vol = _strict_float(raw["guide_volume_mm3"], "guide_volume_mm3", exact_float=True, allow_negative=False, allow_zero=False)
-            # Exact 3D isoperimetric inequality: 36 * pi * V^2 <= A^3.
-            lhs_iso = 36.0 * _PI * vol * vol
-            rhs_iso = area * area * area * (1.0 + 1e-6) + 1e-9
-            if not (_ISFINITE(lhs_iso) and _ISFINITE(rhs_iso)) or lhs_iso > rhs_iso:
+            if n_gv < 4 or n_gf < 4 or (n_gf % 2 != 0):
+                raise FrenumPalatalExtensionQCError("mesh_counts: CLOSED_MESH_REQUIRES_AT_LEAST_4_VERTICES_AND_EVEN_FACES")
+            area = _strict_float(raw["guide_surface_area_mm2"], "guide_surface_area_mm2", exact_float=True, allow_negative=False, allow_zero=False, max_abs=_MAX_SURFACE_AREA_MM2)
+            vol = _strict_float(raw["guide_volume_mm3"], "guide_volume_mm3", exact_float=True, allow_negative=False, allow_zero=False, max_abs=_MAX_VOLUME_MM3)
+            # Exact homogeneous scale-invariant 3D isoperimetric inequality: 36 * pi * V^2 <= A^3 * (1 + 1e-6).
+            log_iso = _LOG(36.0 * _PI) + 2.0 * _LOG(vol) - 3.0 * _LOG(area)
+            if not _ISFINITE(log_iso) or log_iso > _LOG1P(1e-6):
                 raise FrenumPalatalExtensionQCError("guide_volume_mm3: VIOLATES_3D_ISOPERIMETRIC_BOUND")
 
             if len(per_raw) != n_rel:
@@ -903,13 +910,15 @@ class FrenumPalatalExtensionQC:
                     raise FrenumPalatalExtensionQCError(f"per_structure[{idx}].impinged: CONTRADICTS_THRESHOLDS")
 
                 if md["anatomy_kind"] == _MENTAL_ANATOMY_KIND:
-                    mental_dists.append(md["measured_clearance_mm"])
-                    mental_margins.append(md["clearance_margin_mm"])
+                    mental_dists.append(_clean_zero(md["measured_clearance_mm"]))
+                    mental_margins.append(_clean_zero(md["clearance_margin_mm"]))
                     if exp_imp:
                         mental_impinged = True
                 else:
-                    frenum_dists.append(md["measured_clearance_mm"])
-                    frenum_margins.append(md["clearance_margin_mm"])
+                    frenum_dists.append(_clean_zero(md["measured_clearance_mm"]))
+                    frenum_margins.append(_clean_zero(md["clearance_margin_mm"]))
+                    if exp_imp:
+                        frenum_impinged = True
 
             if len(frenum_dists) != n_frn or len(mental_dists) != n_mnt:
                 raise FrenumPalatalExtensionQCError("relief_counts: MISMATCH_WITH_PER_STRUCTURE")
@@ -917,28 +926,27 @@ class FrenumPalatalExtensionQC:
             if n_frn == 0:
                 if raw["min_frenum_clearance_mm"] is not None or raw["min_frenum_margin_mm"] is not None:
                     raise FrenumPalatalExtensionQCError("min_frenum_metrics: MUST_BE_NONE_WHEN_NO_FRENUM")
-                min_frn_margin = None
             else:
-                min_fc = _strict_float(raw["min_frenum_clearance_mm"], "min_frenum_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True)
-                min_frn_margin = _strict_float(raw["min_frenum_margin_mm"], "min_frenum_margin_mm", exact_float=True, allow_negative=True, allow_zero=True)
+                min_fc = _strict_float(raw["min_frenum_clearance_mm"], "min_frenum_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
+                min_frn_margin = _strict_float(raw["min_frenum_margin_mm"], "min_frenum_margin_mm", exact_float=True, allow_negative=True, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
                 exp_fc = min(frenum_dists)
                 exp_fm = min(frenum_margins)
-                if not _ISCLOSE(min_fc, exp_fc, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_fc))):
+                if min_fc != exp_fc:
                     raise FrenumPalatalExtensionQCError("min_frenum_clearance_mm: MISMATCH_PER_STRUCTURE")
-                if not _ISCLOSE(min_frn_margin, exp_fm, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_fm))):
+                if min_frn_margin != exp_fm:
                     raise FrenumPalatalExtensionQCError("min_frenum_margin_mm: MISMATCH_PER_STRUCTURE")
 
             if n_mnt == 0:
                 if raw["min_mental_emergence_clearance_mm"] is not None or raw["min_mental_emergence_margin_mm"] is not None:
                     raise FrenumPalatalExtensionQCError("min_mental_metrics: MUST_BE_NONE_WHEN_NO_MENTAL")
             else:
-                min_mc = _strict_float(raw["min_mental_emergence_clearance_mm"], "min_mental_emergence_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True)
-                min_mm = _strict_float(raw["min_mental_emergence_margin_mm"], "min_mental_emergence_margin_mm", exact_float=True, allow_negative=True, allow_zero=True)
+                min_mc = _strict_float(raw["min_mental_emergence_clearance_mm"], "min_mental_emergence_clearance_mm", exact_float=True, allow_negative=False, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
+                min_mm = _strict_float(raw["min_mental_emergence_margin_mm"], "min_mental_emergence_margin_mm", exact_float=True, allow_negative=True, allow_zero=True, max_abs=_MAX_ABS_DISTANCE_MM)
                 exp_mc = min(mental_dists)
                 exp_mm = min(mental_margins)
-                if not _ISCLOSE(min_mc, exp_mc, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_mc))):
+                if min_mc != exp_mc:
                     raise FrenumPalatalExtensionQCError("min_mental_emergence_clearance_mm: MISMATCH_PER_STRUCTURE")
-                if not _ISCLOSE(min_mm, exp_mm, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_mm))):
+                if min_mm != exp_mm:
                     raise FrenumPalatalExtensionQCError("min_mental_emergence_margin_mm: MISMATCH_PER_STRUCTURE")
 
             if vib_norm_raw is None:
@@ -952,11 +960,12 @@ class FrenumPalatalExtensionQC:
                     exact_float=True,
                     allow_negative=False,
                     allow_zero=True,
+                    max_abs=_MAX_ABS_DISTANCE_MM,
                 )
 
         exp_reasons, exp_status, exp_passed = _expected_failure_reasons_and_status(
             mesh_topology_valid=topo_ok,
-            min_frenum_margin_mm=min_frn_margin,
+            frenum_impinged=frenum_impinged,
             mental_impinged=mental_impinged,
             vibrating_line_enforced=vib_enforced,
             posterior_palatal_overextension_mm=post_over,
@@ -1164,7 +1173,9 @@ def _validate_and_weld_closed_guide_mesh(
 
     # Every closed connected component must have strictly positive signed outward volume.
     n_comp, lab = _face_labels(et)
-    total_vol = 0.0
+    comp_vols: List[float] = []
+    comp_face_lists: List[np.ndarray] = []
+    comp_vert_lists: List[np.ndarray] = []
     for cid in range(n_comp):
         fc = f_topo[lab == cid]
         used_c = np.unique(fc)
@@ -1176,8 +1187,12 @@ def _validate_and_weld_closed_guide_mesh(
         vol_c = _safe_fsum(det_terms.tolist(), "component_volume") / 6.0
         if vol_c <= 0.0:
             return False, None, None, None, None, None
-        total_vol += vol_c
+        comp_vols.append(vol_c)
+        if n_comp > 1:
+            comp_face_lists.append(fc)
+            comp_vert_lists.append(used_c)
 
+    total_vol = _safe_fsum(comp_vols, "guide_volume")
     if not _ISFINITE(total_vol) or total_vol <= 0.0:
         return False, None, None, None, None, None
 
@@ -1188,6 +1203,46 @@ def _validate_and_weld_closed_guide_mesh(
         return False, None, None, None, None, None
     if int(n_hits) > 0:
         return False, None, None, None, None, None
+
+    # Reject nested concentric outward shells (volume double-counting) and inter-component
+    # vertex-to-face/edge kissing (non-manifold contact without shared vertices).
+    if n_comp > 1:
+        comp_tris = [v_topo[fc] for fc in comp_face_lists]
+        comp_tlo = [tr.min(axis=1) for tr in comp_tris]
+        comp_thi = [tr.max(axis=1) for tr in comp_tris]
+        comp_lo = [tlo.min(axis=0) for tlo in comp_tlo]
+        comp_hi = [thi.max(axis=0) for thi in comp_thi]
+        kiss_tol_sq = weld_tol * weld_tol
+
+        for cid in range(n_comp):
+            lo_c, hi_c = comp_lo[cid], comp_hi[cid]
+            pts_c = v_topo[comp_vert_lists[cid]]
+            for oid in range(n_comp):
+                if oid == cid:
+                    continue
+                lo_o, hi_o = comp_lo[oid], comp_hi[oid]
+                if bool(np.any(lo_c > hi_o + weld_tol) or np.any(lo_o > hi_c + weld_tol)):
+                    continue
+
+                # 1. Inter-component vertex-to-face/edge kissing check (distance <= weld_tol).
+                in_o = np.all((pts_c >= lo_o - weld_tol) & (pts_c <= hi_o + weld_tol), axis=1)
+                if bool(np.any(in_o)):
+                    tlo_o = comp_tlo[oid]
+                    thi_o = comp_thi[oid]
+                    tri_o = comp_tris[oid]
+                    for pt in pts_c[in_o]:
+                        cand = np.flatnonzero(
+                            np.all((pt[None, :] >= tlo_o - weld_tol) & (pt[None, :] <= thi_o + weld_tol), axis=1)
+                        )
+                        if cand.size > 0:
+                            if float(np.min(_point_to_triangles_dist_sq(pt, tri_o[cand]))) <= kiss_tol_sq:
+                                return False, None, None, None, None, None
+
+                # 2. Nested concentric outward shell check (winding number > 0.5).
+                p_rep = pts_c[0]
+                if bool(np.all((p_rep >= lo_o - weld_tol) & (p_rep <= hi_o + weld_tol))):
+                    if _generalized_winding_number(p_rep, comp_tris[oid]) > 0.5:
+                        return False, None, None, None, None, None
 
     # Recenter welded mesh once more on unique welded vertices so centroid is independent of
     # duplicate vertex multiplicity (e.g. STL soup vs indexed mesh -> bit-identical centering!).
@@ -1209,76 +1264,84 @@ def _validate_and_weld_closed_guide_mesh(
 
 
 def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
-    """Exact vectorized squared Euclidean distance from point ``p`` to triangles ``tri`` (Ericson §5.1.5)."""
+    """Exact vectorized squared Euclidean distance from point ``p`` to triangles ``tri``.
+
+    Always computes exact clamped squared distances to all 3 edges (covering all 3 vertices)
+    and combines via ``np.minimum`` with the feasible interior orthogonal projection (strict
+    convex combination ``v_f >= 0, w_f >= 0, v_f + w_f <= 1``). This eliminates sliver-triangle
+    catastrophic cancellation overestimates AND prevents infeasible underestimates.
+    """
     a = tri[:, 0, :]
     b = tri[:, 1, :]
     c = tri[:, 2, :]
     ab = b - a
+    bc = c - b
+    ca = a - c
     ac = c - a
-    ap = p[None, :] - a
 
-    d1 = np.einsum("ij,ij->i", ab, ap)
-    d2 = np.einsum("ij,ij->i", ac, ap)
+    # Exact squared distance to all 3 edges (and vertices via clamping to [0, 1]).
+    ap = p[None, :] - a
+    ab_sq = np.einsum("ij,ij->i", ab, ab)
+    t_ab = np.where(
+        ab_sq > 0.0,
+        np.clip(np.einsum("ij,ij->i", ap, ab) / np.where(ab_sq > 0.0, ab_sq, 1.0), 0.0, 1.0),
+        0.0,
+    )
+    d_ab = ap - ab * t_ab[:, None]
+    edge_min_sq = np.maximum(0.0, np.einsum("ij,ij->i", d_ab, d_ab))
 
     bp = p[None, :] - b
-    d3 = np.einsum("ij,ij->i", ab, bp)
-    d4 = np.einsum("ij,ij->i", ac, bp)
+    bc_sq = np.einsum("ij,ij->i", bc, bc)
+    t_bc = np.where(
+        bc_sq > 0.0,
+        np.clip(np.einsum("ij,ij->i", bp, bc) / np.where(bc_sq > 0.0, bc_sq, 1.0), 0.0, 1.0),
+        0.0,
+    )
+    d_bc = bp - bc * t_bc[:, None]
+    edge_min_sq = np.minimum(edge_min_sq, np.maximum(0.0, np.einsum("ij,ij->i", d_bc, d_bc)))
 
     cp = p[None, :] - c
-    d5 = np.einsum("ij,ij->i", ab, cp)
-    d6 = np.einsum("ij,ij->i", ac, cp)
+    ca_sq = np.einsum("ij,ij->i", ca, ca)
+    t_ca = np.where(
+        ca_sq > 0.0,
+        np.clip(np.einsum("ij,ij->i", cp, ca) / np.where(ca_sq > 0.0, ca_sq, 1.0), 0.0, 1.0),
+        0.0,
+    )
+    d_ca = cp - ca * t_ca[:, None]
+    edge_min_sq = np.minimum(edge_min_sq, np.maximum(0.0, np.einsum("ij,ij->i", d_ca, d_ca)))
 
-    vc = d1 * d4 - d3 * d2
-    vb = d5 * d2 - d1 * d6
-    va = d3 * d6 - d5 * d4
+    # Interior orthogonal projection via plane-projected cross-product barycentric coords.
+    # Evaluating ||ap - v_f*ab - w_f*ac||^2 on strictly feasible convex weights guarantees
+    # a true in-triangle witness (no infeasible underestimates), while np.minimum with
+    # edge_min_sq mathematically prevents sliver cancellation overestimates.
+    n = np.cross(ab, ac)
+    n_sq = np.einsum("ij,ij->i", n, n)
+    n_norm = np.sqrt(np.maximum(0.0, n_sq))
+    safe_n = np.isfinite(n_norm) & (n_norm > 0.0)
+    safe_n_val = np.where(safe_n, n_norm, 1.0)
+    n_unit = np.where(safe_n[:, None], n / safe_n_val[:, None], 0.0)
 
-    denom_face = va + vb + vc
-    safe_face = denom_face > 0.0
-    inv_face = np.where(safe_face, 1.0 / np.where(safe_face, denom_face, 1.0), 0.0)
-    v_f = vb * inv_face
-    w_f = vc * inv_face
-    closest = a + ab * v_f[:, None] + ac * w_f[:, None]
+    h_plane = np.einsum("ij,ij->i", ap, n_unit)
+    ap_plane = ap - h_plane[:, None] * n_unit
+    v_f = np.where(safe_n, np.einsum("ij,ij->i", np.cross(ap_plane, ac), n_unit) / safe_n_val, -1.0)
+    w_f = np.where(safe_n, np.einsum("ij,ij->i", np.cross(ab, ap_plane), n_unit) / safe_n_val, -1.0)
 
-    # Edge BC
-    m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
-    if np.any(m_bc):
-        num_bc = d4[m_bc] - d3[m_bc]
-        den_bc = num_bc + (d5[m_bc] - d6[m_bc])
-        t_bc = np.where(den_bc > 0.0, num_bc / np.where(den_bc > 0.0, den_bc, 1.0), 0.0)
-        t_bc = np.clip(t_bc, 0.0, 1.0)
-        closest[m_bc] = b[m_bc] + (c[m_bc] - b[m_bc]) * t_bc[:, None]
+    valid_face = (
+        safe_n
+        & np.isfinite(v_f)
+        & np.isfinite(w_f)
+        & (v_f >= 0.0)
+        & (w_f >= 0.0)
+        & (v_f + w_f <= 1.0)
+    )
+    if np.any(valid_face):
+        vf_s = np.where(valid_face, v_f, 0.0)
+        wf_s = np.where(valid_face, w_f, 0.0)
+        diff_face = ap - ab * vf_s[:, None] - ac * wf_s[:, None]
+        face_dist_sq = np.maximum(0.0, np.einsum("ij,ij->i", diff_face, diff_face))
+        edge_min_sq = np.where(valid_face, np.minimum(edge_min_sq, face_dist_sq), edge_min_sq)
 
-    # Edge AC
-    m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
-    if np.any(m_ac):
-        den_ac = d2[m_ac] - d6[m_ac]
-        t_ac = np.where(den_ac > 0.0, d2[m_ac] / np.where(den_ac > 0.0, den_ac, 1.0), 0.0)
-        t_ac = np.clip(t_ac, 0.0, 1.0)
-        closest[m_ac] = a[m_ac] + ac[m_ac] * t_ac[:, None]
-
-    # Edge AB
-    m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
-    if np.any(m_ab):
-        den_ab = d1[m_ab] - d3[m_ab]
-        t_ab = np.where(den_ab > 0.0, d1[m_ab] / np.where(den_ab > 0.0, den_ab, 1.0), 0.0)
-        t_ab = np.clip(t_ab, 0.0, 1.0)
-        closest[m_ab] = a[m_ab] + ab[m_ab] * t_ab[:, None]
-
-    # Vertices C, B, A (highest precedence on shared boundaries)
-    m_c = (d6 >= 0.0) & (d5 <= d6)
-    if np.any(m_c):
-        closest[m_c] = c[m_c]
-
-    m_b = (d3 >= 0.0) & (d4 <= d3)
-    if np.any(m_b):
-        closest[m_b] = b[m_b]
-
-    m_a = (d1 <= 0.0) & (d2 <= 0.0)
-    if np.any(m_a):
-        closest[m_a] = a[m_a]
-
-    diff = p[None, :] - closest
-    return np.maximum(0.0, np.einsum("ij,ij->i", diff, diff))
+    return edge_min_sq
 
 
 def _segment_to_segments_dist_sq(
@@ -1403,9 +1466,9 @@ def _polyline_to_closed_mesh_distance(
         seg_min_sq = float(np.min(_point_to_triangles_dist_sq(p0, ctri)))
         if seg_len_sq > 0.0:
             seg_min_sq = min(seg_min_sq, float(np.min(_point_to_triangles_dist_sq(p1, ctri))))
-            for e0, e1 in ((0, 1), (1, 2), (2, 0)):
-                edge_sq = _segment_to_segments_dist_sq(p0, p1, ctri[:, e0, :], ctri[:, e1, :])
-                seg_min_sq = min(seg_min_sq, float(np.min(edge_sq)))
+        for e0, e1 in ((0, 1), (1, 2), (2, 0)):
+            edge_sq = _segment_to_segments_dist_sq(p0, p1, ctri[:, e0, :], ctri[:, e1, :])
+            seg_min_sq = min(seg_min_sq, float(np.min(edge_sq)))
 
         seg_min = math.sqrt(max(0.0, seg_min_sq))
         if seg_min < best_dist:
@@ -1527,6 +1590,7 @@ def evaluate_frenum_palatal_extension_qc(
     frenum_margins: List[float] = []
     mental_dists: List[float] = []
     mental_margins: List[float] = []
+    frenum_impinged = False
     mental_impinged = False
 
     # Evaluate in deterministic canonical ID order for bit-identical permutation invariance.
@@ -1567,6 +1631,8 @@ def evaluate_frenum_palatal_extension_qc(
         else:
             frenum_dists.append(dist_mm)
             frenum_margins.append(margin_mm)
+            if impinged:
+                frenum_impinged = True
 
     min_frenum_clearance = _clean_zero(min(frenum_dists)) if frenum_dists else None
     min_frenum_margin = _clean_zero(min(frenum_margins)) if frenum_margins else None
@@ -1585,7 +1651,7 @@ def evaluate_frenum_palatal_extension_qc(
 
     reasons, status, passed = _expected_failure_reasons_and_status(
         mesh_topology_valid=True,
-        min_frenum_margin_mm=min_frenum_margin,
+        frenum_impinged=frenum_impinged,
         mental_impinged=mental_impinged,
         vibrating_line_enforced=vib_enforced,
         posterior_palatal_overextension_mm=posterior_over,

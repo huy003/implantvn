@@ -35,6 +35,7 @@ from ivn.frenum_palatal_extension_qc import (
     ReliefClearanceMeasurement as _MEAS_CLS,
 )
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
     validate_clean_identifier,
     validate_clean_nested_payload,
@@ -53,6 +54,8 @@ _JSON_DUMPS = _json_mod.dumps
 _ISFINITE = _math_mod.isfinite
 _HYPOT = _math_mod.hypot
 _ISCLOSE = _math_mod.isclose
+_LOG = _math_mod.log
+_LOG1P = _math_mod.log1p
 _PI = _math_mod.pi
 _UNIDATA_NORM = _unicodedata_mod.normalize
 
@@ -60,6 +63,7 @@ _VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
+_DICOM_GEOM_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(_ALLOWED_REASONS_SRC)
 _ALLOWED_STATUSES: FrozenSet[str] = frozenset(_ALLOWED_STATUSES_SRC)
@@ -72,9 +76,13 @@ _MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_MEAS_CLS))
 
 _MAX_CASES: int = 256
 _MAX_RELIEF_STRUCTURES: int = 512
+_MAX_PAYLOAD_NODES: int = 1_000_000
 _MAX_VERTICES: int = 2_000_000
 _MAX_FACES: int = 4_000_000
 _MAX_ABS_METRIC: float = 1e9
+_MAX_ABS_DISTANCE_MM: float = 1e10
+_MAX_SURFACE_AREA_MM2: float = 1e26
+_MAX_VOLUME_MM3: float = 1e28
 _UNIT_AXIS_TOL: float = 1e-6
 _BOUNDARY_REL_TOL: float = 1e-9
 
@@ -98,7 +106,7 @@ def _canonical_id_key(ident: str) -> str:
 
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(
+        clean = _VALIDATE_CLEAN_ID(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -107,6 +115,9 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise FrenumPalatalExtensionStepError(str(exc)) from None
+    if clean in _DICOM_GEOM_KEYS:
+        raise FrenumPalatalExtensionStepError(f"{field_name}: PHI_MARKER_DETECTED")
+    return clean
 
 
 def _exact_float(
@@ -170,24 +181,25 @@ def _recompute_impinged(
     thr_min_frenum_margin: float,
     thr_min_mental_clearance: float,
 ) -> bool:
+    _ = clearance_margin_mm
+    true_margin = _clean_zero(measured_clearance_mm - required_clearance_mm)
     if anatomy_kind == _MENTAL_ANATOMY_KIND:
         return (
             measured_clearance_mm < thr_min_mental_clearance - _boundary_tol(thr_min_mental_clearance)
-            or clearance_margin_mm < -_boundary_tol(required_clearance_mm)
+            or true_margin < -_boundary_tol(required_clearance_mm)
         )
-    return clearance_margin_mm < thr_min_frenum_margin - _boundary_tol(thr_min_frenum_margin)
+    return true_margin < thr_min_frenum_margin - _boundary_tol(thr_min_frenum_margin)
 
 
 def _recompute_expected(
     *,
     mesh_topology_valid: bool,
-    min_frenum_margin_mm: Optional[float],
+    frenum_impinged: bool,
     mental_impinged: bool,
     vibrating_line_enforced: bool,
     posterior_palatal_overextension_mm: Optional[float],
     flange_edge_thickness_mm: float,
     flange_extension_depth_mm: float,
-    thr_min_frenum_margin: float,
     thr_max_post_over: float,
     thr_min_edge_thick: float,
     thr_max_depth: float,
@@ -195,9 +207,7 @@ def _recompute_expected(
     if not mesh_topology_valid:
         return ("MESH_TOPOLOGY_INVALID",), "FAIL", False
     reasons: List[str] = []
-    if min_frenum_margin_mm is not None and (
-        min_frenum_margin_mm < thr_min_frenum_margin - _boundary_tol(thr_min_frenum_margin)
-    ):
+    if frenum_impinged:
         reasons.append("FRENUM_IMPINGEMENT_VIOLATION")
     if mental_impinged:
         reasons.append("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION")
@@ -383,6 +393,7 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
     min_mc: Optional[float]
     min_mm: Optional[float]
     post_over: Optional[float]
+    frenum_impinged = False
     mental_impinged = False
     per_rows: List[Dict[str, Any]] = []
 
@@ -394,23 +405,24 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
                 raise FrenumPalatalExtensionStepError(f"{prefix}.{mk}: MUST_BE_NONE_WHEN_TOPOLOGY_INVALID")
         area_v = vol_v = min_fc = min_fm = min_mc = min_mm = post_over = None
     else:
-        if n_gv < 4 or n_gf < 4:
-            raise FrenumPalatalExtensionStepError(f"{prefix}: CLOSED_MESH_REQUIRES_AT_LEAST_4_VERTICES_AND_FACES")
+        if n_gv < 4 or n_gf < 4 or (n_gf % 2 != 0):
+            raise FrenumPalatalExtensionStepError(f"{prefix}: CLOSED_MESH_REQUIRES_AT_LEAST_4_VERTICES_AND_EVEN_FACES")
         area_v = _exact_float(
             raw_qc["guide_surface_area_mm2"],
             f"{prefix}.guide_surface_area_mm2",
             allow_negative=False,
             allow_zero=False,
+            max_abs=_MAX_SURFACE_AREA_MM2,
         )
         vol_v = _exact_float(
             raw_qc["guide_volume_mm3"],
             f"{prefix}.guide_volume_mm3",
             allow_negative=False,
             allow_zero=False,
+            max_abs=_MAX_VOLUME_MM3,
         )
-        lhs_iso = 36.0 * _PI * vol_v * vol_v
-        rhs_iso = area_v * area_v * area_v * (1.0 + 1e-6) + 1e-9
-        if not (_ISFINITE(lhs_iso) and _ISFINITE(rhs_iso)) or lhs_iso > rhs_iso:
+        log_iso = _LOG(36.0 * _PI) + 2.0 * _LOG(vol_v) - 3.0 * _LOG(area_v)
+        if not _ISFINITE(log_iso) or log_iso > _LOG1P(1e-6):
             raise FrenumPalatalExtensionStepError(f"{prefix}.guide_volume_mm3: VIOLATES_3D_ISOPERIMETRIC_BOUND")
 
         if len(per_raw) != n_rel:
@@ -451,15 +463,23 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
                 raw_m["required_clearance_mm"], f"{spref}.required_clearance_mm", allow_negative=False, allow_zero=False
             )
             meas_mm = _exact_float(
-                raw_m["measured_clearance_mm"], f"{spref}.measured_clearance_mm", allow_negative=False, allow_zero=True
+                raw_m["measured_clearance_mm"],
+                f"{spref}.measured_clearance_mm",
+                allow_negative=False,
+                allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             marg_mm = _exact_float(
-                raw_m["clearance_margin_mm"], f"{spref}.clearance_margin_mm", allow_negative=True, allow_zero=True
+                raw_m["clearance_margin_mm"],
+                f"{spref}.clearance_margin_mm",
+                allow_negative=True,
+                allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             imp_val = _exact_bool(raw_m["impinged"], f"{spref}.impinged")
 
-            exp_marg = meas_mm - req_mm
-            if not _ISCLOSE(marg_mm, exp_marg, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(meas_mm), abs(req_mm))):
+            exp_marg = _clean_zero(meas_mm - req_mm)
+            if not _ISCLOSE(marg_mm, exp_marg, rel_tol=1e-14, abs_tol=1e-14):
                 raise FrenumPalatalExtensionStepError(f"{spref}.clearance_margin_mm: INCONSISTENT_WITH_CLEARANCE")
 
             exp_imp = _recompute_impinged(
@@ -481,6 +501,8 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
             else:
                 frenum_dists.append(meas_mm)
                 frenum_margins.append(marg_mm)
+                if exp_imp:
+                    frenum_impinged = True
 
             per_rows.append(
                 {
@@ -506,18 +528,20 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
                 f"{prefix}.min_frenum_clearance_mm",
                 allow_negative=False,
                 allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             min_fm = _exact_float(
                 raw_qc["min_frenum_margin_mm"],
                 f"{prefix}.min_frenum_margin_mm",
                 allow_negative=True,
                 allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             exp_fc = min(frenum_dists)
             exp_fm = min(frenum_margins)
-            if not _ISCLOSE(min_fc, exp_fc, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_fc))):
+            if min_fc != exp_fc:
                 raise FrenumPalatalExtensionStepError(f"{prefix}.min_frenum_clearance_mm: MISMATCH_PER_STRUCTURE")
-            if not _ISCLOSE(min_fm, exp_fm, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_fm))):
+            if min_fm != exp_fm:
                 raise FrenumPalatalExtensionStepError(f"{prefix}.min_frenum_margin_mm: MISMATCH_PER_STRUCTURE")
 
         if n_mnt == 0:
@@ -533,20 +557,22 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
                 f"{prefix}.min_mental_emergence_clearance_mm",
                 allow_negative=False,
                 allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             min_mm = _exact_float(
                 raw_qc["min_mental_emergence_margin_mm"],
                 f"{prefix}.min_mental_emergence_margin_mm",
                 allow_negative=True,
                 allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
             exp_mc = min(mental_dists)
             exp_mm = min(mental_margins)
-            if not _ISCLOSE(min_mc, exp_mc, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_mc))):
+            if min_mc != exp_mc:
                 raise FrenumPalatalExtensionStepError(
                     f"{prefix}.min_mental_emergence_clearance_mm: MISMATCH_PER_STRUCTURE"
                 )
-            if not _ISCLOSE(min_mm, exp_mm, rel_tol=1e-9, abs_tol=1e-9 * max(1.0, abs(exp_mm))):
+            if min_mm != exp_mm:
                 raise FrenumPalatalExtensionStepError(
                     f"{prefix}.min_mental_emergence_margin_mm: MISMATCH_PER_STRUCTURE"
                 )
@@ -563,18 +589,18 @@ def _verify_and_serialize_case_qc(qc_item: Any, idx: int) -> Tuple[Dict[str, Any
                 f"{prefix}.posterior_palatal_overextension_mm",
                 allow_negative=False,
                 allow_zero=True,
+                max_abs=_MAX_ABS_DISTANCE_MM,
             )
 
     # 7. Independent verdict cross-verification.
     exp_reasons, exp_status, exp_passed = _recompute_expected(
         mesh_topology_valid=topo_ok,
-        min_frenum_margin_mm=min_fm,
+        frenum_impinged=frenum_impinged,
         mental_impinged=mental_impinged,
         vibrating_line_enforced=vib_enforced,
         posterior_palatal_overextension_mm=post_over,
         flange_edge_thickness_mm=flange_thick,
         flange_extension_depth_mm=flange_depth,
-        thr_min_frenum_margin=thr_min_frenum,
         thr_max_post_over=thr_max_post,
         thr_min_edge_thick=thr_min_edge,
         thr_max_depth=thr_max_depth,
@@ -651,6 +677,7 @@ def frenum_palatal_extension_diagnostics(
     blocking_reasons: List[str] = []
     n_passed = 0
     n_failed = 0
+    total_relief_structures = 0
     min_fc_all: Optional[float] = None
     min_fm_all: Optional[float] = None
     min_mc_all: Optional[float] = None
@@ -663,6 +690,7 @@ def frenum_palatal_extension_diagnostics(
             raise FrenumPalatalExtensionStepError(f"qc_results[{idx}]: DUPLICATE_CASE_ID")
         seen_case_ids.add(ckey)
         case_rows.append(row)
+        total_relief_structures += len(row["per_structure"])
 
         if row["status"] == "PASS":
             n_passed += 1
@@ -717,14 +745,19 @@ def frenum_palatal_extension_diagnostics(
         "min_frenum_margin_mm_overall": min_fm_all,
         "min_mental_emergence_clearance_mm_overall": min_mc_all,
         "max_posterior_palatal_overextension_mm_overall": max_post_all,
-        "failure_reasons": blocking_reasons,
-        "blocking_reasons": blocking_reasons,
+        "failure_reasons": list(blocking_reasons),
+        "blocking_reasons": list(blocking_reasons),
         "cases": case_rows,
     }
 
+    payload_max_nodes = max(
+        10_000,
+        min(_MAX_PAYLOAD_NODES, 128 + 48 * len(case_rows) + 8 * total_relief_structures),
+    )
     try:
         _VALIDATE_CLEAN_PAYLOAD(
             payload,
+            max_nodes=payload_max_nodes,
             allow_dicom_geometry_keys=False,
             allow_iso_utc=False,
         )
