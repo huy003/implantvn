@@ -600,8 +600,8 @@ _TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
     r"patient"
     r"|birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
-    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_-]*num(?:ber)?"
-    r"|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*id|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid"
     r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ]"
     r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
@@ -634,12 +634,12 @@ _TRIPOD_F06_DENSITY_RE = re.compile(
     r"|gr[ae]y[\s_-]*values?"
     r"|(?<![^\W\d_])h[-_./]?u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[-_./]?u\.?(?![^\W\d_])"
-    r"|hu(?:[\s_.-]*calibrated|\d+)"
+    r"|hu[\s_.-]*(?:calibrated|\d+)"
     r"|(?<![^\W\d_])g[-_./]?v(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[-_./]?v(?![^\W\d_])"
-    r"|gv[\s_.-]*\d+"
-    r"|(?<![^\W\d_])d[\s_-]?[1-4](?![^\W_])"
-    r"|d_?[1-4](?![^\W_])"
+    r"|gv[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|d_*[1-4](?![^\W_])"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
     r"|(?-i:(?<=[A-Za-z])(?:H[._]U|G[._]V)(?![A-Za-z0-9]))"
     r")",
@@ -682,6 +682,8 @@ def _tripod_phi_kind(text: str) -> Optional[str]:
     if _TRIPOD_PHI_ID_GROUPED_RE.search(cleaned):
         return "số định danh >= 9 chữ số"
     if _TRIPOD_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số"
+    if re.search(r"\d{9,}", re.sub(r"[\s_.:;|-]+", "", cleaned)):
         return "số định danh >= 9 chữ số"
     return None
 

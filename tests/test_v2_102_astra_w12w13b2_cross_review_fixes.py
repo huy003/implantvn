@@ -895,6 +895,23 @@ def test_12_r2_p1_1b_closed_crown_permitted_pad_cannot_mask_offgrid_crossed_bar(
         ("G-V", ("G-V",)),
         ("SITE_G_V", ("SITE_G_V",)),
         ("H\u2013U", ("H\u2013U",)),
+        # R3 closure of AUDIT-V2102R residual P1-1 (4 sibling patterns)
+        ("123:456:7890", ("123:456:7890", "7890")),
+        ("012:345:6789", ("012:345:6789", "6789")),
+        ("123_456_7890", ("123_456_7890", "7890")),
+        ("123.456.7890", ("123.456.7890", "7890")),
+        ("123;456;7890", ("123;456;7890", "7890")),
+        ("123|456|7890", ("123|456|7890", "7890")),
+        ("StudyID-SYN", ("StudyID", "SYN")),
+        ("AccessionNumber-TEST", ("AccessionNumber", "TEST")),
+        ("SeriesInstanceUID-1", ("SeriesInstanceUID",)),
+        ("SITEhu_850", ("SITEhu_850", "850")),
+        ("SITEgv_850", ("SITEgv_850", "850")),
+        ("SITEgv_calibrated", ("SITEgv_calibrated", "calibrated")),
+        ("D__2", ("D__2",)),
+        ("D - 2", ("D - 2",)),
+        ("D. 2", ("D. 2",)),
+        ("SITEd2", ("SITEd2",)),
     ],
 )
 def test_13_r2_p1_2_all_22_phi_and_f06_bypasses_blocked_zero_echo_across_all_5_modules(
@@ -987,6 +1004,10 @@ def test_13_r2_p1_2_all_22_phi_and_f06_bypasses_blocked_zero_echo_across_all_5_m
         "FDI-16",
         "Site-11.A",
         "3D",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "adobe",
     ],
 )
 def test_14_r2_p1_2_legitimate_vietnamese_and_clinical_labels_stay_clean(clean_label: str) -> None:
