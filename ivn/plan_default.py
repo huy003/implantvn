@@ -56,7 +56,7 @@ from .plan_refine import (
     refine_candidates,
     select_seed_candidates,
 )
-from .planner import PlannerInput, plan_with_diagnostics
+from .planner import PlannerError, PlannerInput, _extract_catalog_items, plan_with_diagnostics
 from .vns_refine import METHOD_BSR as REFINE_METHOD_BSR
 from .vns_refine import METHOD_IVN as REFINE_METHOD_IVN
 from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns
@@ -222,20 +222,37 @@ def _base_provenance(presets: Optional[PlanningPresets]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------- A12
 
 
+def _eligible_catalog_by_ref(
+    planner_input: PlannerInput,
+    *,
+    apply_subset: bool = True,
+) -> Dict[str, Any]:
+    """Single source of truth for eligible catalog items via planner's kind & subset filters (P1-08)."""
+    grid = planner_input.config.search_grid
+    if not apply_subset and grid.catalog_subset_refs is not None:
+        grid = dataclasses.replace(grid, catalog_subset_refs=None)
+    return {
+        it.ref: it
+        for it in _extract_catalog_items(planner_input.catalog, grid)
+    }
+
+
 def _catalog_items(planner_input: PlannerInput) -> List[Any]:
-    sub = planner_input.config.search_grid.catalog_subset_refs
-    items = []
-    for it in planner_input.catalog:
-        ref = getattr(it, "ref", None)
-        if ref is None:
-            ref = getattr(it, "catalog_ref", None)
-        if sub is not None and ref not in sub:
-            continue
-        kind = getattr(it, "kind", None) or getattr(it, "implant_kind", None)
-        items.append(SimpleNamespace(ref=ref, diameter_mm=it.diameter_mm, length_mm=it.length_mm,
-                                     manufacturer=getattr(it, "manufacturer", None), model=getattr(it, "model", None),
-                                     kind=kind))
-    return items
+    try:
+        eligible = _extract_catalog_items(planner_input.catalog, planner_input.config.search_grid)
+    except PlannerError as exc:
+        raise CatalogSelectError(str(exc)) from exc
+    return [
+        SimpleNamespace(
+            ref=it.ref,
+            diameter_mm=it.diameter_mm,
+            length_mm=it.length_mm,
+            manufacturer=it.manufacturer,
+            model=it.model,
+            kind=it.implant_kind,
+        )
+        for it in eligible
+    ]
 
 
 def _select_catalog(planner_input: PlannerInput, planned_size: Optional[Tuple[float, float]],
@@ -331,15 +348,32 @@ def _refine(planner_input: PlannerInput, grid: Sequence[Candidate], presets: Opt
         info["seconds"] = round(time.perf_counter() - t0, 3)
         return [], info
 
+    eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=True)
+    kind_eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=False)
+    explicit_radius_refs = (
+        frozenset(vns.radius_candidate_refs)
+        if isinstance(vns, BsrVnsConfig) and vns.radius_candidate_refs is not None
+        else None
+    )
     by_seed = {s.id: s for s in seeds}
     kept: List[Candidate] = []
     id_to_seed = {r.refined_id: r.seed_id for r in res.reports if r.refined_id and r.status == "improved"}
     pose_changes = {}
     for cand in res.refined:
         seed = by_seed.get(id_to_seed.get(cand.id, ""))
-        # Recompute geometric improvement and safety even if the optimizer
-        # reports success. A voxel score cannot break a tie or replace a metric.
-        if seed is None or not improves_seed(cand.metrics, seed.metrics, cfg):
+        # Recompute geometric improvement, safety, and catalog eligibility (P1-08) even if the
+        # optimizer reports success. A voxel score cannot break a tie or replace a metric.
+        cand_ref = cand.plan.catalog_ref
+        if explicit_radius_refs is not None and cand_ref in explicit_radius_refs:
+            eligible_item = kind_eligible_by_ref.get(cand_ref)
+        else:
+            eligible_item = eligible_by_ref.get(cand_ref) if cand_ref is not None else None
+        if (
+            seed is None
+            or eligible_item is None
+            or cand.plan.implant_kind != eligible_item.implant_kind
+            or not improves_seed(cand.metrics, seed.metrics, cfg)
+        ):
             info["guard_rejected"] += 1
             continue
         kept.append(cand)
