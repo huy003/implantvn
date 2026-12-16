@@ -1,0 +1,381 @@
+"""V2-135 regression tests closing all 7 XA-CORE-GEO4 findings (4 P1, 3 P2).
+
+Covers:
+- P1-7  (`ivn/mesh_io.py`): STL float32 orientation/volume inversion & collapsed direct writes.
+- P1-8  (`ivn/mesh_ops.py`): `taubin_smooth` foldover/inversion & `mesh_topology_report` 1e200 overflow.
+- P1-10 (`ivn/cost.py`): `present_options` fail-closed when `"approved"` key is omitted.
+- P1-11 (`ivn/frames.py`): `assert_rigid` scale/perspective/`tol=True`/`tol=inf` rejection.
+- P2-2  (`ivn/mesh_io.py`): `_finalize_mesh` mixed-bool, ASCII PLY integer bounds, OBJ `# ... \\`.
+- P2-3  (`ivn/cost.py`): `graft_units` ambient Decimal isolation & exact `Fraction` handling.
+- P2-5  (`ivn/frames.py`): `lps_to_ras_points`/`ras_to_lps_points`/`apply` exact `(N, 3)` validation.
+"""
+from __future__ import annotations
+
+import decimal
+from decimal import Decimal
+from fractions import Fraction
+import math
+from pathlib import Path
+import struct
+
+import numpy as np
+import pytest
+
+from ivn import cost, frames, mesh_io, mesh_ops
+from ivn.cost import CostError, graft_units, present_options
+from ivn.frames import FrameError, apply, assert_rigid, inverse_rigid, lps_to_ras_points, ras_to_lps_points
+from ivn.mesh_io import MeshIOError, _finalize_mesh, load_mesh, write_mesh, write_stl_binary
+from ivn.mesh_ops import MeshOpsError, mesh_topology_report, taubin_smooth
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _unit_tet() -> tuple[np.ndarray, np.ndarray]:
+    """Outward-oriented unit tetrahedron with exact signed_volume = +1/6."""
+    v = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1],
+            [0, 1, 3],
+            [1, 2, 3],
+            [2, 0, 3],
+        ],
+        dtype=np.int64,
+    )
+    return v, f
+
+
+def _concave_l_fan() -> tuple[np.ndarray, np.ndarray]:
+    """Open concave L-polygon fan with interior vertex 0 and all face normals pointing +z (min_nz >= 0.40)."""
+    # Boundary forms an L-shape around interior vertex at (0.35, 0.35, 0.25); uniform neighbor mean lies
+    # outside the concave notch around (1.0, 1.0), so smoothing moves vertex 0 past the notch edge.
+    v = np.array(
+        [
+            [0.25, 0.25, 0.15],  # 0: interior vertex
+            [0.0, 0.0, 0.0],     # 1
+            [4.0, 0.0, 0.0],     # 2
+            [4.0, 0.45, 0.0],    # 3
+            [0.45, 0.45, 0.0],   # 4: concave reflex corner
+            [0.45, 4.0, 0.0],    # 5
+            [0.0, 4.0, 0.0],     # 6
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 3, 4],
+            [0, 4, 5],
+            [0, 5, 6],
+            [0, 6, 1],
+        ],
+        dtype=np.int64,
+    )
+    return v, f
+
+
+# ---------------------------------------------------------------------------
+# P1-7: Strict STL export & write_stl_binary float32 quantization safety
+# ---------------------------------------------------------------------------
+
+def test_p1_7_stl_float32_signed_volume_and_normal_inversion_rejected(tmp_path: Path) -> None:
+    q = 2.0 ** -14
+    v = np.array(
+        [
+            [0.0, 1000.0, 0.0],
+            [1.0, 1000.0 + 0.51 * q, 0.0],
+            [2.0, 1000.0 + 1.49 * q, 0.0],
+            [0.0, 1000.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    # Outward-oriented closed tetrahedron: float64 signed volume is strictly positive (~+4.781e-6),
+    # whereas float32 quantization at y=1000 mm inverts face 0 normal and flips signed volume negative!
+    f = np.array(
+        [
+            [0, 2, 1],
+            [0, 1, 3],
+            [1, 2, 3],
+            [2, 0, 3],
+        ],
+        dtype=np.int64,
+    )
+    rep64 = mesh_topology_report(v, f)
+    assert rep64.is_closed_manifold is True
+    assert rep64.signed_volume is not None and rep64.signed_volume > 0.0
+
+    stl_strict = tmp_path / "inverted_strict.stl"
+    with pytest.raises(MeshIOError):
+        write_mesh(stl_strict, v, f, strict=True)
+    assert not stl_strict.exists()
+
+    stl_bin = tmp_path / "inverted_bin.stl"
+    with pytest.raises(MeshIOError):
+        write_stl_binary(stl_bin, v, f)
+    assert not stl_bin.exists()
+
+    # Exact float64 formats (PLY / OBJ) preserve positive signed volume without float32 distortion.
+    for ext in (".ply", ".obj"):
+        out = tmp_path / f"exact{ext}"
+        assert write_mesh(out, v, f, strict=True) == 4
+        lv, lf = load_mesh(out, strict=True)
+        lrep = mesh_topology_report(lv, lf)
+        assert lrep.signed_volume is not None and lrep.signed_volume > 0.0
+
+
+def test_p1_7_write_stl_binary_rejects_float32_collapsed_triangle_and_writes_quantized_normals(
+    tmp_path: Path,
+) -> None:
+    # 1e-5 mm triangle at y=1000 mm collapses to zero area in float32 (ULP ~ 6.1e-5).
+    v_tiny = np.array(
+        [
+            [0.0, 1000.0, 0.0],
+            [1e-5, 1000.0, 0.0],
+            [0.0, 1000.0 + 1e-5, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    f_tiny = np.array([[0, 1, 2]], dtype=np.int64)
+    out_tiny = tmp_path / "tiny_1000mm.stl"
+    with pytest.raises(MeshIOError):
+        write_stl_binary(out_tiny, v_tiny, f_tiny)
+    assert not out_tiny.exists()
+
+    # Valid closed tetrahedron shifted by 1000 mm exports cleanly with stored normals matching float32 geometry.
+    v_ok, f_ok = _unit_tet()
+    v_ok = v_ok * 5.0 + np.array([1000.0, -1000.0, 1000.0])
+    out_ok = tmp_path / "valid_1000mm.stl"
+    assert write_stl_binary(out_ok, v_ok, f_ok) == 4
+    raw = out_ok.read_bytes()
+    n_tri = struct.unpack_from("<I", raw, 80)[0]
+    assert n_tri == 4
+    recs = np.frombuffer(raw[84:], dtype=mesh_io._STL_BINARY_DTYPE)
+    for rec in recs:
+        tri = rec["vertices"].astype(np.float64)
+        c = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+        c /= np.linalg.norm(c)
+        n_stored = rec["normal"].astype(np.float64)
+        assert float(np.dot(c, n_stored)) > 1.0 - 1e-5
+    lv, lf = load_mesh(out_ok, strict=True)
+    lrep = mesh_topology_report(lv, lf)
+    assert lrep.is_closed_manifold and lrep.signed_volume is not None and lrep.signed_volume > 0.0
+
+
+# ---------------------------------------------------------------------------
+# P1-8: taubin_smooth foldover/volume-inversion & mesh_topology_report 1e200
+# ---------------------------------------------------------------------------
+
+def test_p1_8_taubin_smooth_rejects_concave_fan_foldover_and_closed_tet_inversion() -> None:
+    # 1. Open concave L-polygon fan: interior vertex crosses reflex edge -> foldover rejected.
+    v_fan, f_fan = _concave_l_fan()
+    c0 = np.cross(v_fan[f_fan[:, 1]] - v_fan[f_fan[:, 0]], v_fan[f_fan[:, 2]] - v_fan[f_fan[:, 0]])
+    nz0 = c0[:, 2] / np.linalg.norm(c0, axis=1)
+    assert float(nz0.min()) > 0.40
+    with pytest.raises(MeshOpsError):
+        taubin_smooth(v_fan, f_fan, iterations=1, lam=0.5, mu=-0.53, fix_boundary=True)
+
+    # 2. Closed unit tetrahedron with aggressive lam=0.8, mu=-0.85 -> volume inversion rejected (1 and 2 iters!).
+    v_tet, f_tet = _unit_tet()
+    assert mesh_topology_report(v_tet, f_tet).signed_volume == pytest.approx(1.0 / 6.0, rel=1e-12)
+    for iters in (1, 2):
+        with pytest.raises(MeshOpsError):
+            taubin_smooth(v_tet, f_tet, iterations=iters, lam=0.8, mu=-0.85)
+
+
+def test_p1_8_mesh_topology_report_rejects_1e200_overflow() -> None:
+    v_tet, f_tet = _unit_tet()
+    with pytest.raises(MeshOpsError):
+        mesh_topology_report(v_tet * 1e200, f_tet)
+    with pytest.raises(MeshOpsError):
+        taubin_smooth(v_tet * 1e200, f_tet, iterations=1, lam=0.2, mu=-0.25)
+
+
+# ---------------------------------------------------------------------------
+# P1-10: present_options fail-closed when "approved" key is omitted
+# ---------------------------------------------------------------------------
+
+def test_p1_10_present_options_rejects_omitted_or_non_true_approved_key() -> None:
+    with pytest.raises(CostError):
+        present_options([{"id": "unapproved_opt", "total_vnd": 1_000_000}], budget_vnd=2_000_000)
+    for bad_approved in (False, None, 1, "true", "yes"):
+        with pytest.raises(CostError):
+            present_options(
+                [{"id": "bad_opt", "approved": bad_approved, "total_vnd": 1_000_000}],
+                budget_vnd=2_000_000,
+            )
+    ok = present_options(
+        [{"id": "approved_opt", "approved": True, "total_vnd": 1_000_000}],
+        budget_vnd=2_000_000,
+    )
+    assert len(ok) == 1 and ok[0]["within_budget"] is True and ok[0]["approved"] is True
+
+
+# ---------------------------------------------------------------------------
+# P1-11: assert_rigid tightens scale, perspective bottom row, and tol checks
+# ---------------------------------------------------------------------------
+
+def test_p1_11_assert_rigid_rejects_small_scale_perspective_and_bad_tol() -> None:
+    # 1.00005x scaling must be rejected at default tol=1e-6.
+    with pytest.raises(FrameError):
+        assert_rigid(np.diag([1.00005, 1.0, 1.0, 1.0]))
+
+    # Perspective bottom row (even 1e-8 or 1e-13) must be rejected consistently with inverse_rigid.
+    for eps in (1e-8, 1e-13, -1e-12):
+        persp = np.eye(4, dtype=np.float64)
+        persp[3, 0] = eps
+        with pytest.raises(FrameError):
+            assert_rigid(persp)
+
+    # Boolean / infinite / NaN / non-positive / excessive tol must be rejected.
+    singular = np.diag([0.0, 1.0, 1.0, 1.0])
+    scaled2x = np.diag([2.0, 1.0, 1.0, 1.0])
+    with pytest.raises(FrameError):
+        assert_rigid(singular, tol=True)  # type: ignore[arg-type]
+    with pytest.raises(FrameError):
+        assert_rigid(scaled2x, tol=math.inf)
+    for bad_tol in (False, math.nan, 0.0, -1e-6, 0.01, "1e-6"):
+        with pytest.raises(FrameError):
+            assert_rigid(np.eye(4), tol=bad_tol)  # type: ignore[arg-type]
+
+    # Genuine rigid transform at 1000 mm and its inverse pass cleanly.
+    th = math.radians(37.0)
+    m = np.eye(4, dtype=np.float64)
+    m[:3, :3] = [[math.cos(th), -math.sin(th), 0.0], [math.sin(th), math.cos(th), 0.0], [0.0, 0.0, 1.0]]
+    m[:3, 3] = [1000.0, -1000.0, 1000.0]
+    assert_rigid(m)
+    inv_m = inverse_rigid(m)
+    assert np.allclose(inv_m @ m, np.eye(4), atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# P2-2: _finalize_mesh mixed bools, ASCII PLY integer bounds, OBJ `# ... \`
+# ---------------------------------------------------------------------------
+
+def test_p2_2_finalize_mesh_rejects_mixed_bools(tmp_path: Path) -> None:
+    with pytest.raises(MeshIOError):
+        _finalize_mesh([[0, 0, 0], [1, 0, 0], [0, True, 0]], [[0, 1, 2]])  # type: ignore[arg-type]
+    with pytest.raises(MeshIOError):
+        _finalize_mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, True, 2]])  # type: ignore[arg-type]
+    with pytest.raises(MeshIOError):
+        write_stl_binary(tmp_path / "mixbool.stl", [[0, 0, 0], [1, 0, 0], [0, True, 0]], [[0, 1, 2]])  # type: ignore[arg-type]
+
+
+def test_p2_2_ascii_ply_enforces_integer_type_bounds(tmp_path: Path) -> None:
+    bad_uchar = (
+        "ply\nformat ascii 1.0\n"
+        "element vertex 3\nproperty uchar x\nproperty uchar y\nproperty uchar z\n"
+        "element face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        "0 0 0\n256 0 0\n0 1 0\n"
+        "3 0 1 2\n"
+    )
+    p_bad = tmp_path / "uchar_overflow.ply"
+    p_bad.write_text(bad_uchar, encoding="utf-8")
+    with pytest.raises(MeshIOError):
+        load_mesh(p_bad)
+
+    bad_neg_uchar = bad_uchar.replace("256 0 0", "-1 0 0")
+    p_neg = tmp_path / "uchar_neg.ply"
+    p_neg.write_text(bad_neg_uchar, encoding="utf-8")
+    with pytest.raises(MeshIOError):
+        load_mesh(p_neg)
+
+    good_uchar = bad_uchar.replace("256 0 0", "255 0 0")
+    p_ok = tmp_path / "uchar_ok.ply"
+    p_ok.write_text(good_uchar, encoding="utf-8")
+    v, f = load_mesh(p_ok, strict=True)
+    assert v.shape == (3, 3) and v[1, 0] == 255.0 and f.shape == (1, 3)
+
+
+def test_p2_2_obj_comment_trailing_backslash_does_not_swallow_next_face(tmp_path: Path) -> None:
+    obj_text = (
+        "v 0 0 0\n"
+        "v 1 0 0\n"
+        "v 0 1 0\n"
+        "v 1 1 0\n"
+        "f 1 2 3\n"
+        "# note \\\n"
+        "f 2 4 3\n"
+    )
+    p = tmp_path / "comment_backslash.obj"
+    p.write_text(obj_text, encoding="utf-8")
+    v, f = load_mesh(p, strict=True)
+    assert v.shape == (4, 3)
+    assert f.shape == (2, 3)
+
+    # Genuine line continuation outside comments still works cleanly.
+    obj_cont = (
+        "v 0 0 0\n"
+        "v 1 0 0\n"
+        "v 0 1 0\n"
+        "f 1 2 \\\n"
+        "3 # trailing inline comment\n"
+    )
+    p_cont = tmp_path / "valid_cont.obj"
+    p_cont.write_text(obj_cont, encoding="utf-8")
+    vc, fc = load_mesh(p_cont, strict=True)
+    assert vc.shape == (3, 3) and fc.shape == (1, 3)
+
+
+# ---------------------------------------------------------------------------
+# P2-3: graft_units ambient Decimal precision isolation & exact Fraction
+# ---------------------------------------------------------------------------
+
+def test_p2_3_graft_units_isolated_decimal_precision_and_exact_fraction() -> None:
+    with decimal.localcontext() as ctx:
+        ctx.prec = 10
+        assert graft_units(math.nextafter(0.5, 1.0)) == 2
+        assert graft_units(math.nextafter(0.5, 0.0)) == 1
+        assert graft_units(0.5) == 1
+
+    # Exact Fraction strictly > 0.5 that rounds down to 0.5 in float64 must return 2!
+    assert graft_units(Fraction(2**53 + 1, 2**54)) == 2
+    assert graft_units(Fraction(10**100 + 1, 2 * 10**100)) == 2
+    assert graft_units(Fraction(1, 2)) == 1
+    assert graft_units(Fraction(0, 1)) == 0
+    with pytest.raises(CostError):
+        graft_units(Fraction(-1, 2))
+    # Decimal remains rejected per WP-13 / test_cost_extra contract.
+    with pytest.raises(CostError):
+        graft_units(Decimal("0.5"))  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# P2-5: lps_to_ras_points / ras_to_lps_points / apply exact (N, 3) shapes
+# ---------------------------------------------------------------------------
+
+def test_p2_5_frames_points_reject_silent_broadcast_and_non_finite() -> None:
+    for bad_pts in (
+        [[1.0], [2.0]],
+        [1.0, 2.0],
+        [[1.0, 2.0]],
+        [[1.0, 2.0, 3.0, 4.0]],
+        np.zeros((2, 2, 3)),
+        [[1.0, float("nan"), 0.0]],
+        [[1.0, float("inf"), 0.0]],
+        [[True, 0.0, 0.0]],
+    ):
+        with pytest.raises(FrameError):
+            lps_to_ras_points(bad_pts)
+        with pytest.raises(FrameError):
+            ras_to_lps_points(bad_pts)
+        with pytest.raises(FrameError):
+            apply(np.eye(4), bad_pts)
+
+    # Valid (3,), (N, 3), and empty (0, 3) inputs continue working cleanly.
+    p1 = lps_to_ras_points([1.0, 2.0, 3.0])
+    assert p1.shape == (1, 3) and np.allclose(p1, [[-1.0, -2.0, 3.0]])
+    p0 = lps_to_ras_points(np.empty((0, 3), dtype=np.float64))
+    assert p0.shape == (0, 3)
+    a0 = apply(np.eye(4), np.empty((0, 3), dtype=np.float64))
+    assert a0.shape == (0, 3)

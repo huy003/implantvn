@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -458,14 +459,46 @@ class TopologyReport:
 
 
 def _face_areas(V: np.ndarray, F: np.ndarray) -> np.ndarray:
-    p0, p1, p2 = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
-    return 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = V[F[:, 1]] - V[F[:, 0]]
+        e2 = V[F[:, 2]] - V[F[:, 0]]
+        if not (np.all(np.isfinite(e1)) and np.all(np.isfinite(e2))):
+            raise MeshOpsError("Cạnh tam giác tràn giới hạn float64 (không hữu hạn)")
+        scale = float(max(np.abs(e1).max(initial=0.0), np.abs(e2).max(initial=0.0)))
+        if scale == 0.0:
+            return np.zeros(len(F), dtype=np.float64)
+        if scale > 1e140 or scale < 1e-140:
+            e1_s = e1 / scale
+            e2_s = e2 / scale
+            areas = 0.5 * np.linalg.norm(np.cross(e1_s, e2_s), axis=1) * (scale * scale)
+        else:
+            areas = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)
+    if not np.all(np.isfinite(areas)):
+        raise MeshOpsError("Diện tích mặt tràn giới hạn float64 (không hữu hạn)")
+    return areas
 
 
 def _signed_volume(V: np.ndarray, F: np.ndarray) -> float:
-    c = V[np.unique(F)].mean(axis=0)  # dời gốc về tâm để giảm sai số số học
-    p0, p1, p2 = V[F[:, 0]] - c, V[F[:, 1]] - c, V[F[:, 2]] - c
-    return float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() / 6.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        ref_v = V[np.unique(F)]
+        scale = float(np.abs(ref_v).max(initial=0.0))
+        if scale == 0.0:
+            return 0.0
+        if scale > 1e90 or scale < 1e-90:
+            vs = ref_v / scale
+            c = vs.mean(axis=0, dtype=np.float64)
+            p0 = (V[F[:, 0]] / scale) - c
+            p1 = (V[F[:, 1]] / scale) - c
+            p2 = (V[F[:, 2]] / scale) - c
+            vol_u = float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() / 6.0)
+            vol = vol_u * (scale ** 3)
+        else:
+            c = ref_v.mean(axis=0, dtype=np.float64)  # dời gốc về tâm để giảm sai số số học
+            p0, p1, p2 = V[F[:, 0]] - c, V[F[:, 1]] - c, V[F[:, 2]] - c
+            vol = float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() / 6.0)
+    if not math.isfinite(vol):
+        raise MeshOpsError("Thể tích có dấu tràn giới hạn float64 (không hữu hạn)")
+    return vol
 
 
 def _trace_boundary_loops(V: np.ndarray, et: _EdgeTable) -> List[BoundaryLoop]:
@@ -552,8 +585,13 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
     ncomp, lab = _face_labels(et)
     comp_faces = np.bincount(lab, minlength=ncomp)
     comp_area = np.bincount(lab, weights=areas, minlength=ncomp)
+    surface_area = float(areas.sum())
+    if not (math.isfinite(surface_area) and np.all(np.isfinite(comp_area))):
+        raise MeshOpsError("Tổng diện tích bề mặt tràn giới hạn float64 (không hữu hạn)")
 
     loops = _trace_boundary_loops(v, et)
+    if not all(math.isfinite(lp.perimeter) for lp in loops):
+        raise MeshOpsError("Chu vi biên tràn giới hạn float64 (không hữu hạn)")
     n_ref = len(np.unique(fv))
     n_edges = et.n_edges
     chi = int(n_ref - n_edges + len(fv))
@@ -565,6 +603,8 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
         twice = 2 * ncomp - chi
         genus = int(twice // 2) if twice % 2 == 0 else None
     volume = _signed_volume(v, fv) if (watertight and oriented) else None
+    if volume is not None and not math.isfinite(volume):
+        raise MeshOpsError("Thể tích có dấu không hữu hạn")
 
     return TopologyReport(
         n_vertices=nv,
@@ -584,7 +624,7 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
         component_face_counts=comp_faces,
         component_areas=comp_area,
         boundary_loops=loops,
-        surface_area=float(areas.sum()),
+        surface_area=surface_area,
         euler_characteristic=chi,
         genus=genus,
         is_watertight=bool(watertight),
@@ -826,6 +866,15 @@ def taubin_smooth(
             fixed[fv_idx] = True
     free = (~fixed) & has
 
+    rep0 = _quick_volume_area(v, f)
+    vb = rep0[0]
+    with np.errstate(over="ignore", invalid="ignore"):
+        cross0 = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        ln0 = np.linalg.norm(cross0, axis=1)
+    if not (np.all(np.isfinite(cross0)) and np.all(np.isfinite(ln0))):
+        raise MeshOpsError("Diện tích/pháp tuyến đầu vào tràn giới hạn float64")
+    nondeg0 = ln0 > 0.0
+
     x = v.copy()
 
     def lap(p: np.ndarray) -> np.ndarray:
@@ -835,14 +884,30 @@ def taubin_smooth(
         for step in (lam_f, mu_f):
             d = lap(x)
             x[free] += step * d[free]
-    if not np.all(np.isfinite(x)):
-        raise MeshOpsError("Làm mịn cho kết quả không hữu hạn (toán tử mất ổn định)")
+        if not np.all(np.isfinite(x)):
+            raise MeshOpsError("Làm mịn cho kết quả không hữu hạn (toán tử mất ổn định)")
+        with np.errstate(over="ignore", invalid="ignore"):
+            cross_cur = np.cross(x[f[:, 1]] - x[f[:, 0]], x[f[:, 2]] - x[f[:, 0]])
+            ln_cur = np.linalg.norm(cross_cur, axis=1)
+        if not (np.all(np.isfinite(cross_cur)) and np.all(np.isfinite(ln_cur))):
+            raise MeshOpsError("Làm mịn làm tràn giới hạn diện tích/pháp tuyến")
+        if np.any(nondeg0 & (ln_cur <= 0.0)):
+            raise MeshOpsError("Làm mịn làm sập tam giác thành suy biến (diện tích = 0)")
+        if np.any(nondeg0 & (np.einsum("ij,ij->i", cross0, cross_cur) <= 0.0)):
+            raise MeshOpsError("Làm mịn làm đảo chiều/gấp ngược tam giác (foldover)")
+        if vb is not None and vb != 0.0:
+            v_cur = _signed_volume(x, f)
+            if v_cur * vb <= 0.0:
+                raise MeshOpsError("Làm mịn làm đảo chiều hoặc sập thể tích mesh kín")
 
     disp = np.linalg.norm(x - v, axis=1)
     ref = np.flatnonzero(referenced)
-    rep0 = _quick_volume_area(v, f)
     rep1 = _quick_volume_area(x, f)
-    vb, va = rep0[0], rep1[0]
+    va = rep1[0]
+    if not (math.isfinite(rep0[1]) and math.isfinite(rep1[1])):
+        raise MeshOpsError("Diện tích sau làm mịn không hữu hạn")
+    if vb is not None and (va is None or not math.isfinite(va) or (vb != 0.0 and vb * va <= 0.0)):
+        raise MeshOpsError("Làm mịn làm đảo chiều hoặc sập thể tích mesh kín")
     rel_vol = (va - vb) / vb if (vb is not None and va is not None and vb != 0.0) else None
     rel_area = (rep1[1] - rep0[1]) / rep0[1] if rep0[1] > 0 else float("nan")
     return SmoothResult(
