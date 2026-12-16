@@ -160,7 +160,10 @@ def _make_base_dicom_dataset() -> Dataset:
 
 def _serialize_dicom(ds: Dataset) -> bytes:
     buf = io.BytesIO()
-    pydicom.dcmwrite(buf, ds, write_like_original=False)
+    try:
+        pydicom.dcmwrite(buf, ds, enforce_file_format=True)
+    except TypeError:
+        pydicom.dcmwrite(buf, ds, write_like_original=False)
     return buf.getvalue()
 
 
@@ -1448,3 +1451,156 @@ def test_audit_p3_2_bridge_eps_a_eps_z_scaling_and_tibase_non_dyadic_radial_wall
         min_occlusal_cap_mm=3.0,
     )
     assert rc_fail23.overall_status == "FAIL" and "radial_wall_below_min" in rc_fail23.violations
+
+
+# ===========================================================================
+# 6. AUDIT-V2169R Closures (P1-1 Latin Small Caps/Ext-B & P2-1 Non-ASCII Nd/Colon)
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret_tokens"),
+    [
+        # AUDIT-V2169R P1-1: Latin Small Capitals & Latin-Extended-B / IPA lookalikes
+        ("ScheduledProcedureSte\u1d18ID-Q7", ("\u1d18", "Q7", "ScheduledProcedureSte")),
+        ("PerformedProcedureSte\u1d18ID-Q7", ("\u1d18", "Q7", "PerformedProcedureSte")),
+        ("gia_tri_x\u1d00m_850", ("\u1d00", "850", "gia_tri")),
+        ("độ x\u1d00m 850", ("\u1d00", "850", "độ")),
+        ("P\u1d00tientName-Nguyen", ("\u1d00", "Nguyen")),
+        ("B\u1d07nhNhan-Nguyen", ("\u1d07", "Nguyen")),
+        ("H\u1d1c_850", ("\u1d1c", "850")),
+        ("Oper\u1d00torsName-DrX", ("\u1d00", "DrX")),
+        ("D\u1d07viceSerialNumber-99", ("\u1d07", "99")),
+        ("\u019fperatorsName", ("\u019f", "peratorsName")),
+        ("\u1d04:secret", ("\u1d04", "secret")),
+        # Non-PHI Latin Small Capital / Ext-B / IPA lookalikes also fail closed
+        ("IMP-\u1d18-Q9", ("\u1d18", "Q9")),
+        ("IMP-\u0250-Q9", ("\u0250", "Q9")),
+        ("IMP-\u0131-Q9", ("\u0131", "Q9")),
+        ("IMP-\u0261-Q9", ("\u0261", "Q9")),
+        # AUDIT-V2169R P2-1: Non-ASCII decimal digits (Nd), other numbers (No), & colon/slash homoglyphs
+        ("xam_\u0668\u0665\u0660", ("\u0668", "xam_")),
+        ("gray_\u0668\u0665\u0660", ("\u0668", "gray_")),
+        ("grey_\u0668\u0665\u0660", ("\u0668", "grey_")),
+        ("D\u0662_site", ("\u0662", "_site")),
+        ("density_\u0668\u0665\u0660", ("\u0668", "density_")),
+        ("bn\u0661\u0662\u0663\u0664", ("\u0661", "bn")),
+        ("0010,\u0660\u0660\u0661\u0660", ("\u0660", "0010")),
+        ("C\u2236secret", ("\u2236", "secret")),
+        ("C\ua789secret", ("\ua789", "secret")),
+        ("C\ufe55secret", ("\ufe55", "secret")),
+        ("C\uff1asecret", ("\uff1a", "secret")),
+        ("IMP-\u0664\u0666", ("\u0664",)),
+        ("IMP-\u096a\u096c", ("\u096a",)),
+        ("IMP-\uff14\uff16", ("\uff14",)),
+        ("D\u2777_site", ("\u2777", "_site")),
+        ("IMP\u223646", ("\u2236",)),
+        ("IMP\u221546", ("\u2215",)),
+    ],
+)
+def test_audit_r3_p1_1_and_p2_1_latin_small_caps_unicode_digits_and_colons_blocked_zero_echo(
+    bad_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    """AUDIT-V2169R P1-1 & P2-1: Latin Small Caps, Ext-B, non-ASCII Nd/No digits, and colon homoglyphs fail closed (0 echo)."""
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+    c_clean = verify_tibase_axial_seating_and_chimney_clearance(
+        cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+        chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+        crown_id="IMP-46",
+    )
+    g_clean = estimate_particulate_graft_volume_and_mass(
+        cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id="IMP-46",
+    )
+
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=bad_id,
+        )
+    with pytest.raises(CrownTiBaseError) as ec:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+            crown_id=bad_id,
+        )
+    b_mut = replace(b_clean)
+    object.__setattr__(b_mut, "bridge_id", bad_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+
+    c_mut = replace(c_clean)
+    object.__setattr__(c_mut, "crown_id", bad_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as esc:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=c_mut)
+
+    with pytest.raises(GraftRegionError) as eg:
+        estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=bad_id,
+        )
+    with pytest.raises(SinusAugmentationQCError) as ess:
+        sinus_augmentation_qc_summary(g_clean, site_id=bad_id)
+
+    g_mut = replace(g_clean)
+    object.__setattr__(g_mut, "defect_id", bad_id)
+    with pytest.raises(SinusAugmentationQCError) as esg:
+        sinus_augmentation_qc_summary(g_mut, site_id="IMP-46")
+
+    for exc_info in (eb, ec, esb, esc, eg, ess, esg):
+        msg = str(exc_info.value)
+        rep = repr(exc_info.value)
+        assert bad_id not in msg and bad_id not in rep
+        for tok in secret_tokens:
+            assert tok not in msg and tok not in rep
+
+
+def test_audit_r3_all_134_vietnamese_letters_and_clean_labels_preserved_nfc_nfd() -> None:
+    """AUDIT-V2169R P1-1 & P2-1 positive control: all 134 Vietnamese letters & clean colon labels pass NFC & NFD."""
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+
+    vi_lower = (
+        "àáảãạăằắẳẵặâầấẩẫậ"
+        "èéẻẽẹêềếểễệ"
+        "ìíỉĩị"
+        "òóỏõọôồốổỗộơờớởỡợ"
+        "ùúủũụưừứửữự"
+        "ỳýỷỹỵ"
+        "đ"
+    )
+    vi_134 = vi_lower + vi_lower.upper()
+    assert len(vi_134) == 134
+
+    # Test all 134 Vietnamese letters in safe chunked labels (<= 128 chars, avoiding accidental F06 tokens)
+    chunks = [f"vị_trí_{vi_134[i : i + 20]}" for i in range(0, len(vi_134), 20)]
+    labels = chunks + [
+        "Hàm dưới: răng 46",
+        "Vị trí: răng 36",
+        "Cầu dưới: vị trí 35-37",
+        "Mão tạm: trụ 46",
+        "huấn_luyện_mô_hình",
+    ]
+    for raw_label in labels:
+        for form in ("NFC", "NFD"):
+            vi_id = unicodedata.normalize(form, raw_label)
+            rb = evaluate_bridge_connector_and_pontic_qc(
+                bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+                min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+                bridge_id=vi_id,
+            )
+            rc = verify_tibase_axial_seating_and_chimney_clearance(
+                cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+                chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+                crown_id=vi_id,
+            )
+            sm = bridge_and_tibase_biomechanics_summary(bridge_qc=rb, tibase_qc=rc)
+            assert sm["overall_status"] == "PASS" and sm["phi_free"] is True
+            assert sm["bridge"]["bridge_id"] == vi_id
+            assert sm["tibase"]["crown_id"] == vi_id

@@ -1319,6 +1319,57 @@ _TB_FORBIDDEN_LITERAL_RE = re.compile(
 _TB_PHI_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_TB_PHI_COLON_SLASH_MAP: Dict[int, str] = {
+    0x02D0: ":",
+    0x02F8: ":",
+    0x0589: ":",
+    0x05C3: ":",
+    0x1365: ":",
+    0x1366: ":",
+    0x1804: ":",
+    0x205A: ":",
+    0x205D: ":",
+    0x2236: ":",
+    0x2982: ":",
+    0x2AF6: ":",
+    0xA789: ":",
+    0xFE13: ":",
+    0xFE55: ":",
+    0xFF1A: ":",
+    0x2044: "/",
+    0x2215: "/",
+    0x29F8: "/",
+    0x2216: "\\",
+    0x29F5: "\\",
+    0x29F9: "\\",
+}
+_TB_CONFUSABLE_MAP: Dict[int, int] = {
+    **_GUARD_CONFUSABLE_MAP,
+    **str.maketrans(
+        {
+            "\u019f": "O",
+            "\u0250": "a",
+            "\u0262": "G",
+            "\u0274": "N",
+            "\u028f": "Y",
+            "\u1d00": "A",
+            "\u1d04": "C",
+            "\u1d05": "D",
+            "\u1d07": "E",
+            "\u1d0a": "J",
+            "\u1d0b": "K",
+            "\u1d0c": "L",
+            "\u1d0d": "M",
+            "\u1d0f": "O",
+            "\u1d18": "P",
+            "\u1d1b": "T",
+            "\u1d1c": "U",
+            "\u1d20": "V",
+            "\u1d21": "W",
+            "\u1d22": "Z",
+        }
+    ),
+}
 
 
 def _tb_looks_like_compact_ts(run: str) -> bool:
@@ -1379,20 +1430,32 @@ _TB_F06_FOLDED_RE = re.compile(
 )
 
 
+def _tb_fold_unicode_digits(text: str) -> str:
+    out: List[str] = []
+    for ch in text:
+        if not ch.isascii() and unicodedata.category(ch) == "Nd":
+            out.append(str(unicodedata.decimal(ch)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _tb_fold_ascii(text: str) -> str:
-    mapped = text.translate(_GUARD_CONFUSABLE_MAP)
+    mapped = text.translate(_TB_CONFUSABLE_MAP).translate(_TB_PHI_COLON_SLASH_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped)
     nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mc", "Me"))
-    nfkc = nfkc.translate(_TB_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
+    nfkc = _tb_fold_unicode_digits(nfkc)
+    nfkc = nfkc.translate(_TB_PHI_DASH_MAP).translate(_TB_PHI_COLON_SLASH_MAP).replace("đ", "d").replace("Đ", "D")
     nfd = unicodedata.normalize("NFD", nfkc)
     return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")).replace("đ", "d").replace("Đ", "D")
 
 
 def _tb_phi_kind(text: str) -> Optional[str]:
-    mapped = text.translate(_GUARD_CONFUSABLE_MAP)
+    mapped = text.translate(_TB_CONFUSABLE_MAP).translate(_TB_PHI_COLON_SLASH_MAP)
     cleaned = unicodedata.normalize("NFKC", mapped)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-    cleaned = cleaned.translate(_TB_PHI_DASH_MAP)
+    cleaned = _tb_fold_unicode_digits(cleaned)
+    cleaned = cleaned.translate(_TB_PHI_DASH_MAP).translate(_TB_PHI_COLON_SLASH_MAP)
     if _TB_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "patient_marker"
     ascii_folded = _tb_fold_ascii(text)
@@ -1449,7 +1512,7 @@ def _tb_validate_clean_id(value: Any, field_name: str) -> str:
     phi_kind = _tb_phi_kind(value)
     if phi_kind is not None:
         raise CrownTiBaseError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
-    norm = unicodedata.normalize("NFKC", value.translate(_GUARD_CONFUSABLE_MAP))
+    norm = unicodedata.normalize("NFKC", value.translate(_TB_CONFUSABLE_MAP))
     if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _GUARD_FORBIDDEN_CATS for ch in norm):
         raise CrownTiBaseError(f"{field_name} contains disallowed control or format characters")
     if _TB_FORBIDDEN_LITERAL_RE.search(norm):
@@ -1464,8 +1527,24 @@ def _tb_validate_clean_id(value: Any, field_name: str) -> str:
     except Exception:
         raise CrownTiBaseError(f"{field_name} rejected: disallowed quantitative bone density label") from None
     raw_nfkc = unicodedata.normalize("NFKC", value)
-    if _guard_has_non_latin_letter(value) or _guard_has_non_latin_letter(raw_nfkc):
-        raise CrownTiBaseError(f"{field_name} rejected: disallowed non-Latin homoglyph script character")
+    raw_nfd = unicodedata.normalize("NFD", raw_nfkc)
+    raw_folded = "".join(
+        ch for ch in raw_nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")
+    ).replace("đ", "d").replace("Đ", "D")
+    if (
+        _guard_has_non_latin_letter(value)
+        or _guard_has_non_latin_letter(raw_nfkc)
+        or any(unicodedata.category(ch).startswith("L") and not ch.isascii() for ch in raw_folded)
+    ):
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed non-ASCII Unicode letter or homoglyph")
+    if any(unicodedata.category(ch) == "Nd" and not ch.isascii() for ch in value) or any(
+        unicodedata.category(ch).startswith("N") and not ch.isascii() for ch in raw_nfkc
+    ):
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed non-ASCII Unicode digit or numeric character")
+    if any(ord(ch) in _TB_PHI_COLON_SLASH_MAP for ch in value) or any(
+        ord(ch) in _TB_PHI_COLON_SLASH_MAP for ch in raw_nfkc
+    ):
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed Unicode delimiter homoglyph")
     return value
 
 
