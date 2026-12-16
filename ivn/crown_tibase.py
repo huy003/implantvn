@@ -148,6 +148,15 @@ class ScrewChannelSpec:
     direction_lps: Tuple[float, float, float]
     sides: int = 100
 
+    def validate(self) -> Tuple[float, float, np.ndarray, np.ndarray, int]:
+        """Kiểm tra chặt đầu vào kênh vít (từ chối bool/NaN/Inf/10**400/hình dạng sai; chuẩn hóa tỷ lệ cho 1e200)."""
+        d = _strict_real_tb(self.diameter_mm, "screw_channel.diameter_mm", positive=True, max_abs=1e6)
+        length = _strict_real_tb(self.length_mm, "screw_channel.length_mm", positive=True, max_abs=1e6)
+        sides = _strict_int_tb(self.sides, "screw_channel.sides", min_val=3, max_val=10000)
+        center = _strict_vec3_tb(self.center_lps, "screw_channel.center_lps", max_abs=1e100)
+        direction = _unit(self.direction_lps, "screw_channel.direction_lps")
+        return d, length, center, direction, sides
+
 
 @dataclass(frozen=True)
 class EmergenceProfileSpec:
@@ -384,6 +393,96 @@ def load_crown_tibase_params(preset_path: Path = DEFAULT_TIBASE_PRESET, *, gap_m
 # --------------------------------------------------------------------------------------------------
 # Tiện ích mesh / khung
 # --------------------------------------------------------------------------------------------------
+_TB_INT_SCALAR_TYPES = frozenset({
+    int, np.int8, np.int16, np.int32, np.int64,
+    np.uint8, np.uint16, np.uint32, np.uint64,
+    np.intc, np.uintc, np.longlong, np.ulonglong,
+})
+_TB_REAL_SCALAR_TYPES = frozenset(set(_TB_INT_SCALAR_TYPES) | {float, np.float16, np.float32, np.float64})
+
+
+def _strict_real_tb(
+    v: Any,
+    name: str,
+    *,
+    positive: bool = False,
+    non_negative: bool = False,
+    max_abs: Optional[float] = None,
+) -> float:
+    """Chấp nhận số thực hữu hạn (int/float/NumPy scalar); từ chối bool/np.bool_/NaN/Inf/10**400/chuỗi."""
+    if v is None or isinstance(v, (bool, np.bool_)):
+        raise CrownTiBaseError(f"{name}: cần số thực hữu hạn (không nhận bool)")
+    if isinstance(v, np.ndarray):
+        if v.ndim != 0 or v.dtype == bool or v.dtype.kind == "b":
+            raise CrownTiBaseError(f"{name}: cần số thực vô hướng (không nhận bool/mảng nhiều chiều)")
+        v = v.item()
+        if isinstance(v, (bool, np.bool_)):
+            raise CrownTiBaseError(f"{name}: cần số thực hữu hạn (không nhận bool)")
+    if type(v) not in _TB_REAL_SCALAR_TYPES:
+        raise CrownTiBaseError(f"{name}: kiểu số không hợp lệ ({type(v).__name__})")
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        raise CrownTiBaseError(f"{name}: tràn float64 hoặc không phải số thực") from None
+    if not math.isfinite(x):
+        raise CrownTiBaseError(f"{name}: phải hữu hạn")
+    if max_abs is not None and abs(x) > max_abs:
+        raise CrownTiBaseError(f"{name}: vượt quá giới hạn an toàn")
+    if positive and x <= 0.0:
+        raise CrownTiBaseError(f"{name}: phải > 0")
+    if non_negative and x < 0.0:
+        raise CrownTiBaseError(f"{name}: phải >= 0")
+    return 0.0 if x == 0.0 else x
+
+
+def _strict_int_tb(v: Any, name: str, *, min_val: int = 0, max_val: Optional[int] = None) -> int:
+    if v is None or isinstance(v, (bool, np.bool_)):
+        raise CrownTiBaseError(f"{name}: cần số nguyên (không nhận bool)")
+    if isinstance(v, np.ndarray):
+        if v.ndim != 0 or v.dtype == bool or v.dtype.kind == "b":
+            raise CrownTiBaseError(f"{name}: cần số nguyên vô hướng")
+        v = v.item()
+        if isinstance(v, (bool, np.bool_)):
+            raise CrownTiBaseError(f"{name}: cần số nguyên (không nhận bool)")
+    if type(v) not in _TB_INT_SCALAR_TYPES:
+        raise CrownTiBaseError(f"{name}: cần số nguyên chính xác ({type(v).__name__})")
+    try:
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        raise CrownTiBaseError(f"{name}: số nguyên không hợp lệ") from None
+    if iv < min_val or (max_val is not None and iv > max_val):
+        raise CrownTiBaseError(f"{name}: số nguyên ngoài miền hợp lệ")
+    return iv
+
+
+def _strict_vec3_tb(a: Any, name: str, *, max_abs: Optional[float] = 1e100) -> np.ndarray:
+    """Kiểm tra vectơ 3D 1 chiều gồm 3 số thực hữu hạn (từ chối bool/2D/UserList/deque/NaN/Inf/10**400)."""
+    if a is None or isinstance(a, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)):
+        raise CrownTiBaseError(f"{name}: cần vectơ 3 số thực (không nhận bool/chuỗi)")
+    if isinstance(a, np.ndarray):
+        if a.dtype == bool or a.dtype.kind == "b" or a.ndim != 1 or a.shape[0] != 3:
+            raise CrownTiBaseError(f"{name}: cần mảng 1D độ dài 3 (không nhận bool hoặc sai hình dạng)")
+        if a.dtype == object:
+            vals = [_strict_real_tb(v, f"{name}[{i}]", max_abs=max_abs) for i, v in enumerate(a)]
+        elif a.dtype.kind in "iuf":
+            vals = [_strict_real_tb(v, f"{name}[{i}]", max_abs=max_abs) for i, v in enumerate(a.tolist())]
+        else:
+            raise CrownTiBaseError(f"{name}: cần mảng số thực")
+        return np.array(vals, dtype=np.float64)
+    if type(a) not in (tuple, list):
+        if isinstance(a, _AbcIterable):
+            for idx, item in enumerate(a):
+                if idx >= 3:
+                    break
+                if isinstance(item, (bool, np.bool_)):
+                    raise CrownTiBaseError(f"{name}: phần tử bool bị cấm")
+        raise CrownTiBaseError(f"{name}: cần tuple/list/ndarray 1D độ dài 3")
+    if len(a) != 3:
+        raise CrownTiBaseError(f"{name}: cần đúng 3 thành phần số thực")
+    vals = [_strict_real_tb(a[i], f"{name}[{i}]", max_abs=max_abs) for i in range(3)]
+    return np.array(vals, dtype=np.float64)
+
+
 def _closed(v: Any, f: Any, name: str) -> Tuple[np.ndarray, np.ndarray, float]:
     try:
         return validate_closed_mesh(v, f)
@@ -392,10 +491,27 @@ def _closed(v: Any, f: Any, name: str) -> Tuple[np.ndarray, np.ndarray, float]:
 
 
 def _unit(a: Any, name: str) -> np.ndarray:
-    x = np.asarray(a, dtype=np.float64).reshape(-1)
-    if x.shape != (3,) or not np.all(np.isfinite(x)) or np.linalg.norm(x) < 1e-9:
+    """Chuẩn hóa đơn vị an toàn tràn/tiệm cận (``frexp``/``ldexp``, chịu được ``1e200`` và ``1e-320``; cấm bool)."""
+    x = _strict_vec3_tb(a, name, max_abs=None)
+    ax, ay, az = float(x[0]), float(x[1]), float(x[2])
+    scale = max(abs(ax), abs(ay), abs(az))
+    if not math.isfinite(scale) or scale == 0.0:
         raise CrownTiBaseError(f"{name}: cần vectơ 3 số hữu hạn khác 0")
-    return x / np.linalg.norm(x)
+    _, exp = math.frexp(scale)
+    sx = math.ldexp(ax, -exp)
+    sy = math.ldexp(ay, -exp)
+    sz = math.ldexp(az, -exp)
+    nrm = math.sqrt(sx * sx + sy * sy + sz * sz)
+    if not math.isfinite(nrm) or nrm <= 0.0:
+        raise CrownTiBaseError(f"{name}: chuẩn hóa vectơ đơn vị thất bại")
+    u = np.array([sx / nrm, sy / nrm, sz / nrm], dtype=np.float64)
+    u[u == 0.0] = 0.0
+    if not np.all(np.isfinite(u)):
+        raise CrownTiBaseError(f"{name}: kết quả chuẩn hóa không hữu hạn")
+    u_nrm = math.hypot(float(u[0]), float(u[1]), float(u[2]))
+    if not math.isfinite(u_nrm) or abs(u_nrm - 1.0) > 1e-9:
+        raise CrownTiBaseError(f"{name}: hậu điều kiện vectơ đơn vị thất bại")
+    return u
 
 
 def _rotation(axis: np.ndarray) -> np.ndarray:
@@ -426,23 +542,25 @@ def _volume(v: np.ndarray, f: np.ndarray) -> float:
 
 def cylinder_mesh(radius: float, length: float, center: Any, direction: Any, sides: int = 100) -> Tuple[np.ndarray, np.ndarray]:
     """Trụ kín ``sides`` cạnh, bán kính ngoại tiếp ``radius``, dài ``length`` quanh ``center``, trục ``direction``; pháp tuyến ra ngoài."""
-    if sides < 3:
-        raise CrownTiBaseError("sides phải >= 3")
+    r = _strict_real_tb(radius, "radius", positive=True, max_abs=1e6)
+    length_v = _strict_real_tb(length, "length", positive=True, max_abs=1e6)
+    n_sides = _strict_int_tb(sides, "sides", min_val=3, max_val=10000)
+    ctr = _strict_vec3_tb(center, "center", max_abs=1e100)
     d = _unit(direction, "direction")
     R = _rotation(d)
-    ang = np.arange(sides) * (2.0 * math.pi / sides)
-    ring = np.stack([radius * np.cos(ang), radius * np.sin(ang)], axis=1)
-    lo = np.concatenate([ring, np.full((sides, 1), -length / 2.0)], axis=1)
-    hi = np.concatenate([ring, np.full((sides, 1), length / 2.0)], axis=1)
-    verts = np.concatenate([lo, hi, [[0.0, 0.0, -length / 2.0], [0.0, 0.0, length / 2.0]]])
+    ang = np.arange(n_sides) * (2.0 * math.pi / n_sides)
+    ring = np.stack([r * np.cos(ang), r * np.sin(ang)], axis=1)
+    lo = np.concatenate([ring, np.full((n_sides, 1), -length_v / 2.0)], axis=1)
+    hi = np.concatenate([ring, np.full((n_sides, 1), length_v / 2.0)], axis=1)
+    verts = np.concatenate([lo, hi, [[0.0, 0.0, -length_v / 2.0], [0.0, 0.0, length_v / 2.0]]])
     faces = []
-    for i in range(sides):
-        j = (i + 1) % sides
-        faces.append([i, j, sides + j])
-        faces.append([i, sides + j, sides + i])
-        faces.append([2 * sides, j, i])
-        faces.append([2 * sides + 1, sides + i, sides + j])
-    verts = verts @ R.T + np.asarray(center, dtype=np.float64)
+    for i in range(n_sides):
+        j = (i + 1) % n_sides
+        faces.append([i, j, n_sides + j])
+        faces.append([i, n_sides + j, n_sides + i])
+        faces.append([2 * n_sides, j, i])
+        faces.append([2 * n_sides + 1, n_sides + i, n_sides + j])
+    verts = verts @ R.T + ctr
     return verts, np.asarray(faces, dtype=np.int64)
 
 
@@ -955,9 +1073,7 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     cv, cf, crown_vol = _closed(crown_vertices, crown_faces, "mão")
     tv, tf, _ = _closed(tibase_vertices, tibase_faces, "Ti-base")
     axis = _unit(axis_lps, "axis_lps")
-    o = np.asarray(axis_origin_lps, dtype=np.float64).reshape(-1)
-    if o.shape != (3,) or not np.all(np.isfinite(o)):
-        raise CrownTiBaseError("axis_origin_lps: cần 3 số hữu hạn")
+    o = _strict_vec3_tb(axis_origin_lps, "axis_origin_lps", max_abs=1e100)
     R = _rotation(axis)
 
     def loc(p):
@@ -968,19 +1084,16 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
 
     cv_l, tv_l = loc(cv), loc(tv)
 
-    ch_spec: Optional[Tuple[float, float, np.ndarray, np.ndarray]] = None
+    ch_spec: Optional[Tuple[float, float, np.ndarray, np.ndarray, int]] = None
     if params.screw_channel_enabled:
         if screw_channel is None:
             raise CrownTiBaseError("kênh vít đang bật (mặc định BSR) nhưng thiếu ScrewChannelSpec (đường kính, dài, tâm, trục)")
-        D, L = float(screw_channel.diameter_mm), float(screw_channel.length_mm)
-        if not (math.isfinite(D) and D > 0 and math.isfinite(L) and L > 0):
-            raise CrownTiBaseError("kênh vít: diameter_mm, length_mm phải > 0")
-        if int(screw_channel.sides) < 3:
-            raise CrownTiBaseError("kênh vít: sides >= 3")
-        cd = loc(np.asarray(screw_channel.center_lps, dtype=np.float64))
-        dd = _unit(screw_channel.direction_lps, "screw_channel.direction_lps")
-        dd_l = dd @ R
-        ch_spec = (D / 2.0, L, cd, dd_l / np.linalg.norm(dd_l))
+        if not isinstance(screw_channel, ScrewChannelSpec):
+            raise CrownTiBaseError("screw_channel phải là ScrewChannelSpec")
+        D, L, c_wld, dd, n_sides = screw_channel.validate()
+        cd = loc(c_wld)
+        dd_l = _unit(dd @ R, "screw_channel.direction_lps")
+        ch_spec = (D / 2.0, L, cd, dd_l, n_sides)
 
     s = float(params.spacing_mm)
     t_min = float(params.min_thickness_mm)
@@ -1162,7 +1275,7 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
         v2, f2 = _vtk_boolean(v1, f1, iso_gap.vertices, iso_gap.faces, CARVE_DIFFERENCE, kind)
         v3, f3 = v2, f2
         if ch_spec is not None:
-            cyl_v, cyl_f = cylinder_mesh(ch_spec[0], ch_spec[1], ch_spec[2], ch_spec[3], int(screw_channel.sides))  # type: ignore[union-attr]
+            cyl_v, cyl_f = cylinder_mesh(ch_spec[0], ch_spec[1], ch_spec[2], ch_spec[3], ch_spec[4])
             near_ch = (not _bbox_far(v2, cyl_v, tol)) and _vtk_near(v2, f2, cyl_v, cyl_f, tol)
             ops.append({"step": "screw_channel", "op": CARVE_DIFFERENCE, "disjoint": not near_ch})
             if near_ch:
@@ -1186,6 +1299,38 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     ncomp = count_components(faces, verts_l.shape[0])
     if ncomp > 1:
         warnings.append(f"n_components={ncomp}: kết quả nhiều thành phần (cần bác sĩ duyệt)")
+
+    # Validate connected socket-to-exterior screw-channel clearance over the required passage disk
+    # on the FINAL carved solid (catches blind/incomplete channels even when subtraction removes material).
+    if ch_spec is not None:
+        t_ch_chk = time.perf_counter()
+        ch_qc = _verify_screw_channel_through_passage(
+            verts_l,
+            np.asarray(faces, dtype=np.int64),
+            ch_radius=ch_spec[0],
+            ch_length=ch_spec[1],
+            ch_center_local=ch_spec[2],
+            ch_dir_local=ch_spec[3],
+            socket_phi_gap=phi_gap if params.backend == "sdf" else None,
+            socket_origin=origin,
+            socket_spacing=s,
+            tibase_verts_local=tv_l,
+            tibase_gap_mm=gap,
+            tibase_top_z=h,
+            chimney_top_z=ztop,
+            channel_disjoint=not near_ch,
+            euler=euler,
+        )
+        verification.update(ch_qc)
+        if not ch_qc["screw_channel_through"]:
+            blk = float(ch_qc["screw_channel_blocking_thickness_mm"])
+            warnings.append(
+                f"screw_channel_blind_or_incomplete: kênh vít bị bịt/không thông từ lòng Ti-base ra mặt ngoài "
+                f"(vật liệu chặn {blk:.3f} mm, tia bị chặn {ch_qc['screw_channel_disk_rays_blocked']}/"
+                f"{ch_qc['screw_channel_disk_rays_total']}, euler={euler}); cần bác sĩ duyệt"
+            )
+        timings["screw_channel_check"] = time.perf_counter() - t_ch_chk
+
     verification.update({"closed": closed, "euler": euler, "n_components": ncomp})
     if params.backend == "sdf":
         verification["sdf_backend"] = ",".join(sorted(set(sdf_used)))  # provenance (A11-08)
@@ -1224,6 +1369,199 @@ def _ray_wall(outer: np.ndarray, void: np.ndarray, pts: np.ndarray, origin: np.n
 def _bbox_far(av: np.ndarray, bv: np.ndarray, tol: float) -> bool:
     gap = np.maximum(bv.min(0) - av.max(0), av.min(0) - bv.max(0))
     return bool(np.max(gap) > tol)
+
+
+def _ray_solid_intervals_in_frame(
+    u0: np.ndarray,
+    v0: np.ndarray,
+    t0: np.ndarray,
+    u1: np.ndarray,
+    v1: np.ndarray,
+    t1: np.ndarray,
+    u2: np.ndarray,
+    v2: np.ndarray,
+    t2: np.ndarray,
+    umin: np.ndarray,
+    umax: np.ndarray,
+    vmin: np.ndarray,
+    vmax: np.ndarray,
+    ru: float,
+    rv: float,
+    jitter_scale: float,
+) -> List[Tuple[float, float]]:
+    """Exact solid intervals ``[(t_enter, t_exit), ...]`` along ray ``(ru, rv, t)`` through closed outward mesh."""
+    offsets = (
+        (0.0, 0.0),
+        (1.13e-6 * jitter_scale, 1.71e-6 * jitter_scale),
+        (-1.97e-6 * jitter_scale, 1.31e-6 * jitter_scale),
+        (2.41e-6 * jitter_scale, -1.63e-6 * jitter_scale),
+    )
+    for du_j, dv_j in offsets:
+        qu = ru + du_j
+        qv = rv + dv_j
+        cand = np.flatnonzero((umin <= qu) & (umax >= qu) & (vmin <= qv) & (vmax >= qv))
+        if cand.size == 0:
+            return []
+        cu0, cv0, ct0 = u0[cand], v0[cand], t0[cand]
+        cu1, cv1, ct1 = u1[cand], v1[cand], t1[cand]
+        cu2, cv2, ct2 = u2[cand], v2[cand], t2[cand]
+        e0 = (cu1 - cu0) * (qv - cv0) - (cv1 - cv0) * (qu - cu0)
+        e1 = (cu2 - cu1) * (qv - cv1) - (cv2 - cv1) * (qu - cu1)
+        e2 = (cu0 - cu2) * (qv - cv2) - (cv0 - cv2) * (qu - cu2)
+        area2 = e0 + e1 + e2
+        non_vert = np.abs(area2) > 1e-14
+        if not np.any(non_vert):
+            return []
+        e0, e1, e2, area2 = e0[non_vert], e1[non_vert], e2[non_vert], area2[non_vert]
+        ct0, ct1, ct2 = ct0[non_vert], ct1[non_vert], ct2[non_vert]
+        # Check if any candidate ray hit grazes a triangle edge/vertex -> retry with deterministic micro-jitter.
+        edge_tol = 1e-11 * np.abs(area2)
+        pos_hit = (area2 > 0.0) & (e0 >= -edge_tol) & (e1 >= -edge_tol) & (e2 >= -edge_tol)
+        neg_hit = (area2 < 0.0) & (e0 <= edge_tol) & (e1 <= edge_tol) & (e2 <= edge_tol)
+        any_hit = pos_hit | neg_hit
+        if not np.any(any_hit):
+            return []
+        he0, he1, he2, ha2 = e0[any_hit], e1[any_hit], e2[any_hit], area2[any_hit]
+        min_edge = np.minimum(np.minimum(np.abs(he0), np.abs(he1)), np.abs(he2))
+        if np.any(min_edge <= 1e-11 * np.abs(ha2)) and (du_j, dv_j) != offsets[-1]:
+            continue
+        ht0, ht1, ht2 = ct0[any_hit], ct1[any_hit], ct2[any_hit]
+        t_hits = (he1 * ht0 + he2 * ht1 + he0 * ht2) / ha2
+        # area2 < 0 => n . d_ch < 0 (entering solid, +1); area2 > 0 => n . d_ch > 0 (exiting solid, -1).
+        deltas = np.where(ha2 < 0.0, 1, -1)
+        order = np.argsort(t_hits, kind="mergesort")
+        t_sorted = t_hits[order]
+        d_sorted = deltas[order]
+        if int(np.sum(d_sorted)) != 0 and (du_j, dv_j) != offsets[-1]:
+            continue
+        intervals: List[Tuple[float, float]] = []
+        depth = 0
+        t_start = 0.0
+        for tk, dk in zip(t_sorted.tolist(), d_sorted.tolist()):
+            prev = depth
+            depth += dk
+            if prev <= 0 and depth > 0:
+                t_start = tk
+            elif prev > 0 and depth <= 0:
+                if tk > t_start:
+                    intervals.append((t_start, tk))
+        return intervals
+    return []
+
+
+def _verify_screw_channel_through_passage(
+    verts_local: np.ndarray,
+    faces: np.ndarray,
+    *,
+    ch_radius: float,
+    ch_length: float,
+    ch_center_local: np.ndarray,
+    ch_dir_local: np.ndarray,
+    socket_phi_gap: Optional[np.ndarray],
+    socket_origin: np.ndarray,
+    socket_spacing: float,
+    tibase_verts_local: np.ndarray,
+    tibase_gap_mm: float,
+    tibase_top_z: float,
+    chimney_top_z: float,
+    channel_disjoint: bool,
+    euler: int,
+) -> Dict[str, Any]:
+    """Validate unobstructed socket-to-exterior screw-channel clearance over the required passage disk."""
+    d_ch = np.asarray(ch_dir_local, dtype=np.float64)
+    if float(d_ch[2]) < 0.0:
+        d_ch = -d_ch
+    R_ch = _rotation(d_ch)
+    u_ch = R_ch[:, 0]
+    v_ch = R_ch[:, 1]
+
+    rel = verts_local - ch_center_local[None, :]
+    pu = rel @ u_ch
+    pv = rel @ v_ch
+    pt = rel @ d_ch
+
+    u0, u1, u2 = pu[faces[:, 0]], pu[faces[:, 1]], pu[faces[:, 2]]
+    v0, v1, v2 = pv[faces[:, 0]], pv[faces[:, 1]], pv[faces[:, 2]]
+    t0, t1, t2 = pt[faces[:, 0]], pt[faces[:, 1]], pt[faces[:, 2]]
+    umin = np.minimum(np.minimum(u0, u1), u2)
+    umax = np.maximum(np.maximum(u0, u1), u2)
+    vmin = np.minimum(np.minimum(v0, v1), v2)
+    vmax = np.maximum(np.maximum(v0, v1), v2)
+
+    # Required clearance disk shrunk by iso-surface quantization margin (1.5 * spacing) so valid
+    # carved cylinders never false-trigger on SDF staircase facets.
+    r_eff = max(0.0, ch_radius - max(1.5 * socket_spacing, 0.05 * ch_radius))
+    jitter_scale = max(r_eff, 0.01)
+
+    ray_uv: List[Tuple[float, float]] = [(0.0, 0.0)]
+    if r_eff > 1e-6:
+        base_ang = 0.3719
+        for ring_frac, n_ang in ((0.45, 6), (0.85, 12)):
+            rr = ring_frac * r_eff
+            for k in range(n_ang):
+                ang = base_ang + (2.0 * math.pi * k) / float(n_ang)
+                ray_uv.append((rr * math.cos(ang), rr * math.sin(ang)))
+
+    half_l = 0.5 * ch_length
+    tb_r_max = float(np.max(np.hypot(tibase_verts_local[:, 0], tibase_verts_local[:, 1]))) + tibase_gap_mm
+    tb_z_min = float(np.min(tibase_verts_local[:, 2])) - tibase_gap_mm
+    t_mesh_min = float(np.min(pt))
+    t_mesh_max = float(np.max(pt))
+    block_tol = max(0.5 * socket_spacing, 1e-3)
+
+    rays_blocked = 0
+    max_blocking_mm = 0.0
+    any_socket_overlap = False
+
+    for ru, rv in ray_uv:
+        p_origin = ch_center_local + ru * u_ch + rv * v_ch
+        t_pass_start = -half_l
+
+        # Determine whether this passage ray intersects the Ti-base socket cavity (M_gap) and, if so,
+        # start clearance tracing from the coronal socket cavity roof so any solid bridge between
+        # the Ti-base socket and an occlusal blind pocket is ALWAYS caught!
+        t_lo_scan = min(-half_l, t_mesh_min - socket_spacing)
+        t_hi_scan = max(half_l, t_mesh_max + socket_spacing)
+        n_samp = max(16, min(256, int(math.ceil((t_hi_scan - t_lo_scan) / max(0.5 * socket_spacing, 0.05))) + 1))
+        ts_scan = np.linspace(t_lo_scan, t_hi_scan, n_samp)
+        pts_scan = p_origin[None, :] + ts_scan[:, None] * d_ch[None, :]
+        if socket_phi_gap is not None:
+            g_vals = _interp(socket_phi_gap, pts_scan, socket_origin, socket_spacing)
+            in_sock = (g_vals < -0.25 * socket_spacing) & (pts_scan[:, 2] >= tb_z_min) & (pts_scan[:, 2] <= chimney_top_z + tibase_gap_mm)
+        else:
+            r_xy = np.hypot(pts_scan[:, 0], pts_scan[:, 1])
+            in_sock = (r_xy <= tb_r_max - 0.5 * socket_spacing) & (pts_scan[:, 2] >= tb_z_min) & (pts_scan[:, 2] <= max(tibase_top_z, chimney_top_z) + tibase_gap_mm)
+        if np.any(in_sock):
+            any_socket_overlap = True
+            t_sock_top = float(ts_scan[np.flatnonzero(in_sock)[-1]])
+            if t_sock_top < t_pass_start:
+                t_pass_start = t_sock_top
+
+        ivs = _ray_solid_intervals_in_frame(
+            u0, v0, t0, u1, v1, t1, u2, v2, t2, umin, umax, vmin, vmax, ru, rv, jitter_scale
+        )
+        blocked_len = 0.0
+        for t_en, t_ex in ivs:
+            if t_ex <= t_pass_start + 1e-4:
+                continue
+            seg_lo = max(t_en, t_pass_start)
+            if t_ex > seg_lo:
+                blocked_len += t_ex - seg_lo
+        if blocked_len > block_tol:
+            rays_blocked += 1
+            if blocked_len > max_blocking_mm:
+                max_blocking_mm = blocked_len
+
+    through_ok = (not channel_disjoint) and (rays_blocked == 0) and (any_socket_overlap or euler <= 0)
+    return {
+        "screw_channel_through": bool(through_ok),
+        "screw_channel_blind": bool(not through_ok),
+        "screw_channel_blocking_thickness_mm": float(0.0 if max_blocking_mm <= block_tol else max_blocking_mm),
+        "screw_channel_disk_radius_checked_mm": float(r_eff),
+        "screw_channel_disk_rays_blocked": int(rays_blocked),
+        "screw_channel_disk_rays_total": int(len(ray_uv)),
+        "screw_channel_socket_connected": bool(any_socket_overlap),
+    }
 
 
 # --------------------------------------------------------------------------------------------------
