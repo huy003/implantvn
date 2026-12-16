@@ -62,13 +62,15 @@ def _pos(value: object, name: str) -> float:
 
 def _validate_item_ref(it: Any) -> str:
     ref = getattr(it, "ref", None)
+    if type(ref) is not str:
+        raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+    cleaned = ref.strip()
     if (
-        type(ref) is not str
-        or not ref.strip()
+        not cleaned
         or any(unicodedata.category(ch) in _FORBIDDEN_REF_UNICODE_CATS for ch in ref)
     ):
         raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
-    return ref
+    return cleaned
 
 
 def _flag(value: object, name: str) -> bool:
@@ -222,7 +224,7 @@ def _select_bsr_euclid(
         if longer is False and e_l > 0.0:
             viol.append("L > L* nhưng allow_longer=False")
         within: Optional[bool] = (not viol) if checked else None
-        out.append(SizeMatch(it.ref, float(it.diameter_mm), float(it.length_mm), abs(e_d), abs(e_l), dist,
+        out.append(SizeMatch(_validate_item_ref(it), float(it.diameter_mm), float(it.length_mm), abs(e_d), abs(e_l), dist,
                              METHOD_BSR, within, tuple(viol)))
     return tuple(out)
 
@@ -375,9 +377,16 @@ def _validate_pose_lps(pose_lps: Any, name: str = "pose_lps") -> np.ndarray:
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
         raise CatalogSelectError(f"{name}: phải là ma trận 4x4 hữu hạn")
     try:
-        assert_rigid(arr, name=name)
+        assert_rigid(arr, tol=1e-8, name=name)
     except FrameError as exc:
         raise CatalogSelectError(f"{name}: không phải biến đổi cứng thuận tay phải SE(3): {exc}") from exc
+    r_mat = arr[:3, :3]
+    if (
+        not np.allclose(arr[3], [0.0, 0.0, 0.0, 1.0], rtol=0.0, atol=1e-12)
+        or float(np.max(np.abs(r_mat @ r_mat.T - np.eye(3)))) > 1e-6
+        or abs(float(np.linalg.det(r_mat)) - 1.0) > 1e-6
+    ):
+        raise CatalogSelectError(f"{name}: không phải biến đổi cứng thuận tay phải SE(3) (có scale/shear)")
     arr.setflags(write=False)
     return arr
 
@@ -537,13 +546,16 @@ class ParametricImplantSpec:
             )
         if isinstance(entry, CatalogItem):
             apical = entry.diameter_mm if entry.apex_diameter_mm is None else entry.apex_diameter_mm
+            collar = 0.0 if entry.collar_height_mm is None else entry.collar_height_mm
+            plat = entry.diameter_mm if entry.platform_diameter_mm is None else entry.platform_diameter_mm
+            dome = 0.0 if entry.apical_dome_height_mm is None else entry.apical_dome_height_mm
             return cls(
                 diameter_mm=entry.diameter_mm,
                 apical_diameter_mm=apical,
                 length_mm=entry.length_mm,
-                collar_height_mm=0.0,
-                platform_diameter_mm=entry.diameter_mm,
-                apical_dome_height_mm=0.0,
+                collar_height_mm=collar,
+                platform_diameter_mm=plat,
+                apical_dome_height_mm=dome,
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, Mapping):
