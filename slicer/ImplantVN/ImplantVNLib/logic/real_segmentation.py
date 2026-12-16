@@ -302,14 +302,18 @@ def save_segmentation(
         stage = Path(tmp)
         np.savez_compressed(stage / "seg.npz", **{f"mask__{k}": np.asarray(v, bool) for k, v in masks.items()})
         bound = dict(meta, mask_sha256=_sha256(stage / "seg.npz"))
-        (stage / "seg_meta.json").write_text(json.dumps(bound, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (stage / "seg_meta.json").write_text(
+            json.dumps(bound, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
         man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
         if any(meta.get(k) != v for k, v in _identity(d, man).items()):
             raise RealSampleError("Volume thay đổi trong khi phân đoạn")
         man["seg_input_sha256"] = meta["input_sha256"]
         for name in SEG_FILES:
             man["sha256"][name] = _sha256(stage / name)
-        (stage / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+        (stage / "manifest.json").write_text(
+            json.dumps(man, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
         check_cancelled(cancel_requested)
         publish_order = (*SEG_FILES, "manifest.json")
         backups: Dict[str, Path] = {}

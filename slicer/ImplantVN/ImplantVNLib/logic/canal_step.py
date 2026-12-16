@@ -30,8 +30,20 @@ GEOMETRY_ERRORS = (CanalStepError, frames.FrameError, GeometryError)
 
 def _check_fov(points_lps: np.ndarray, affine_lps: np.ndarray, extent: Any) -> None:
     """Check continuous IJK against the actual inclusive VTK extent, without rounding."""
-    ijk = np.linalg.solve(affine_lps[:3, :3], (points_lps - affine_lps[:3, 3]).T).T
-    bounds = np.asarray(extent).reshape(3, 2)
+    try:
+        aff = np.asarray(affine_lps, dtype=np.float64)
+        pts = np.asarray(points_lps, dtype=np.float64)
+        bounds = np.asarray(extent, dtype=np.float64).reshape(3, 2)
+    except (TypeError, ValueError) as exc:
+        raise CanalStepError("Dữ liệu affine hoặc FOV CBCT không hợp lệ.") from exc
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)) or not np.all(np.isfinite(bounds)):
+        raise CanalStepError("Hệ tọa độ affine hoặc FOV CBCT không hữu hạn.")
+    if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
+        raise CanalStepError("Điểm điều khiển ống thần kinh không hữu hạn.")
+    try:
+        ijk = np.linalg.solve(aff[:3, :3], (pts - aff[:3, 3]).T).T
+    except np.linalg.LinAlgError as exc:
+        raise CanalStepError("Hệ tọa độ affine CBCT suy biến, không thể quy đổi IJK kiểm FOV.") from exc
     inside = np.isfinite(ijk) & (ijk >= bounds[:, 0]) & (ijk <= bounds[:, 1])
     outside = np.flatnonzero(~inside.all(axis=1))
     if outside.size:
@@ -42,7 +54,12 @@ def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
     if preset_path is None:
         preset_path = Path(canal.__file__).resolve().parents[1] / "config" / "presets" / "canal_bsr_observed.json"
     with preset_path.open(encoding="utf-8") as stream:
-        preset = json.load(stream)
+        try:
+            preset = json.load(stream)
+        except json.JSONDecodeError as exc:
+            raise CanalStepError("Preset ống thần kinh không phải JSON hợp lệ.") from exc
+    if not isinstance(preset, dict):
+        raise CanalStepError("Preset ống thần kinh phải là JSON object hợp lệ.")
     if preset.get("preset_source") != PRESET_SOURCE or preset.get("requires_doctor_confirmation") is not True:
         raise CanalStepError("Preset ống thần kinh thiếu nguồn hoặc cờ xác nhận của bác sĩ.")
     radius = preset.get("radius_mm")
@@ -135,9 +152,14 @@ def tube_polydata_ras(draft: CanalDraft) -> Any:
     centerline.SetPoints(points)
     centerline.SetLines(cells)
 
+    radii = np.asarray(draft.path.radii_mm, dtype=np.float64)
+    if radii.size < 1 or not np.all(np.isfinite(radii)) or np.any(radii <= 0.0):
+        raise CanalStepError("Bán kính ống thần kinh phải hữu hạn dương.")
+    if float(np.ptp(radii)) > 1e-6:
+        raise CanalStepError("tube_polydata_ras yêu cầu bán kính ống thần kinh đồng nhất.")
     tube = vtk.vtkTubeFilter()
     tube.SetInputData(centerline)
-    tube.SetRadius(float(draft.path.radii_mm[0]))
+    tube.SetRadius(float(radii[0]))
     tube.SetNumberOfSides(32)  # Display tessellation.
     tube.CappingOn()
     triangles = vtk.vtkTriangleFilter()

@@ -6,12 +6,14 @@ Lỗi đóng được ghi lại bằng chữ (fail closed: không có lưới CA
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from ivn import ios_close
 from ivn.ios_close import IOSCloseError, IOSCloseParams
+from ivn.mesh_ops import MeshOpsError, mesh_topology_report
 
 from .demo_case import MeshData
 
@@ -19,14 +21,73 @@ LABEL_VI = "ƯỚC LƯỢNG (ESTIMATED) — lưới IOS đã đóng ở lớp CA
 CLOSED_SUFFIX = "_CAD_closed"
 
 
-def is_open(vertices: Any, faces: Any) -> bool:
-    f = np.asarray(faces, dtype=np.int64)
-    if f.ndim != 2 or f.shape[0] == 0:
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
         return False
-    nv = int(np.asarray(vertices).shape[0])
-    d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    k, r = d[:, 0] * nv + d[:, 1], d[:, 1] * nv + d[:, 0]
-    return bool(np.any(~np.isin(r, k)))
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
+def _sanitize_close_error(exc: BaseException) -> str:
+    """Map exceptions to fixed Vietnamese technical reasons without raw path/PHI echo."""
+    if isinstance(exc, IOSCloseError):
+        return "IOSCloseError: lưới IOS không đạt điều kiện hình học/tô-pô để đóng an toàn"
+    if isinstance(exc, OSError):
+        return "OSError: không đọc được cấu hình đóng lưới IOS"
+    if isinstance(exc, (ValueError, TypeError)):
+        return "ValueError: dữ liệu lưới IOS không hợp lệ"
+    return "Error: lỗi không xác định khi đóng lưới IOS"
+
+
+def is_open(vertices: Any, faces: Any) -> bool:
+    """Return True for valid open surface meshes, False for valid closed positive-volume manifolds.
+
+    Raises ``IOSCloseError`` (fail closed) on empty, OOB, bool/float-face, non-finite,
+    non-manifold, inconsistent, or zero-volume degenerate meshes.
+    """
+    if _has_bool_elements(vertices) or _has_bool_elements(faces):
+        raise IOSCloseError("Lưới không chấp nhận kiểu boolean")
+    if np.iscomplexobj(vertices) or np.iscomplexobj(faces):
+        raise IOSCloseError("Lưới không chấp nhận số phức")
+    try:
+        v = np.asarray(vertices, dtype=np.float64)
+        f_raw = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise IOSCloseError("Không chuyển đổi được mảng đỉnh/mặt hợp lệ") from exc
+    if v.ndim != 2 or v.shape[1] != 3 or v.shape[0] < 3 or not np.all(np.isfinite(v)):
+        raise IOSCloseError("Đỉnh lưới rỗng hoặc chứa giá trị không hữu hạn")
+    if f_raw.ndim != 2 or f_raw.shape[1] != 3 or f_raw.shape[0] < 1:
+        raise IOSCloseError("Danh sách mặt lưới rỗng hoặc sai kích thước")
+    if f_raw.dtype.kind not in "iu":
+        raise IOSCloseError("Chỉ số mặt lưới phải là số nguyên")
+    f = f_raw.astype(np.int64, copy=False)
+    if int(f.min()) < 0 or int(f.max()) >= int(v.shape[0]):
+        raise IOSCloseError("Chỉ số đỉnh mặt lưới vượt ngoài phạm vi số đỉnh")
+    try:
+        rep = mesh_topology_report(v, f)
+    except (MeshOpsError, ValueError, TypeError) as exc:
+        raise IOSCloseError("Tô-pô lưới không hợp lệ") from exc
+    if rep.n_nonmanifold_edges > 0 or rep.n_inconsistent_edges > 0:
+        raise IOSCloseError("Lưới không đa tạp hoặc định hướng cạnh mâu thuẫn")
+    if rep.n_boundary_edges > 0:
+        return True
+    if (
+        not rep.is_closed_manifold
+        or rep.n_index_degenerate_faces > 0
+        or rep.n_zero_area_faces > 0
+        or rep.signed_volume is None
+        or not math.isfinite(float(rep.signed_volume))
+        or abs(float(rep.signed_volume)) <= 1e-9
+    ):
+        raise IOSCloseError("Lưới kín không phải đa tạp hợp lệ hoặc có thể tích bằng 0")
+    return False
 
 
 def close_mesh_data(mesh: MeshData, params: Optional[IOSCloseParams] = None) -> Dict[str, Any]:
@@ -35,7 +96,7 @@ def close_mesh_data(mesh: MeshData, params: Optional[IOSCloseParams] = None) -> 
         p = params if params is not None else ios_close.load_preset(ios_close.default_preset_path())
         v, f, rep = ios_close.close_open_scan(mesh.vertices_lps, mesh.faces, params=p)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "status": "UNKNOWN"}
+        return {"ok": False, "error": _sanitize_close_error(exc), "status": "UNKNOWN"}
     out = MeshData(name=mesh.name + CLOSED_SUFFIX, vertices_lps=v, faces=f)
     return {"ok": True, "mesh": out, "report": rep.as_dict(), "label_vi": LABEL_VI}
 
@@ -50,7 +111,13 @@ def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *,
     for m in bundle.meshes:
         if m.name in info and not force:
             continue
-        if not is_open(m.vertices_lps, m.faces):
+        try:
+            mesh_is_open = is_open(m.vertices_lps, m.faces)
+        except IOSCloseError as exc:
+            cad.pop(m.name, None)
+            info[m.name] = {"status": "UNKNOWN", "error": _sanitize_close_error(exc)}
+            continue
+        if not mesh_is_open:
             info[m.name] = {"status": "NOT_NEEDED", "reason": "lưới đã kín"}
             continue
         res = close_mesh_data(m, params)
@@ -68,7 +135,20 @@ def cad_mesh_for(bundle: Any, name: str, params: Optional[IOSCloseParams] = None
     src = next((m for m in bundle.meshes if m.name == name), None)
     if src is None:
         return None
-    if not is_open(src.vertices_lps, src.faces):
+    try:
+        mesh_is_open = is_open(src.vertices_lps, src.faces)
+    except IOSCloseError as exc:
+        cad = getattr(bundle, "cad_meshes", None)
+        if isinstance(cad, dict):
+            cad.pop(name, None)
+        meta = getattr(bundle, "meta", None)
+        if isinstance(meta, dict):
+            meta.setdefault("ios_close", {})[name] = {
+                "status": "UNKNOWN",
+                "error": _sanitize_close_error(exc),
+            }
+        return None
+    if not mesh_is_open:
         return src
     if name not in getattr(bundle, "cad_meshes", {}):
         close_bundle_meshes(bundle, params)

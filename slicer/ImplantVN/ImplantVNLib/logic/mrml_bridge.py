@@ -9,6 +9,7 @@ Design constraints (WP03_slicer_shell_SPEC.md, I009 section 4.2, AGENTS.md):
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,12 +24,43 @@ from ivn.frames import (
 )
 
 
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
 def _validate_homogeneous_4x4(mat: np.ndarray, name: str) -> np.ndarray:
-    arr = np.asarray(mat, dtype=float)
+    if _has_bool_elements(mat) or np.iscomplexobj(mat):
+        raise FrameError(f"{name}: không chấp nhận ma trận boolean hoặc số phức")
+    try:
+        arr = np.array(mat, dtype=float, copy=True)
+    except (TypeError, ValueError) as exc:
+        raise FrameError(f"{name}: phải là ma trận 4x4 hữu hạn") from exc
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
         raise FrameError(f"{name}: phải là ma trận 4x4 hữu hạn")
     if not np.allclose(arr[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
         raise FrameError(f"{name}: hàng cuối phải là [0, 0, 0, 1]")
+    return arr
+
+
+def _validate_voxel_affine_4x4(mat: np.ndarray, name: str) -> np.ndarray:
+    arr = _validate_homogeneous_4x4(mat, name)
+    a3 = arr[:3, :3]
+    norms = np.linalg.norm(a3, axis=0)
+    if np.any(~np.isfinite(norms)) or np.any(norms <= 1e-9):
+        raise FrameError(f"{name}: ma trận affine suy biến (cột trục bằng 0)")
+    det_unit = float(np.linalg.det(a3 / norms))
+    if not math.isfinite(det_unit) or det_unit <= 1e-6:
+        raise FrameError(f"{name}: ma trận affine suy biến hoặc phản xạ (det={det_unit:.6g} <= 0)")
     return arr
 
 
@@ -39,7 +71,7 @@ def ijk_ras_to_ijk_lps(m_ijk_to_ras: np.ndarray) -> np.ndarray:
     are NOT in RAS/LPS space, so only the output world coordinates are
     converted via ``ivn.frames.ras_to_lps_points``.
     """
-    m_ras = _validate_homogeneous_4x4(m_ijk_to_ras, "ijk_to_ras")
+    m_ras = _validate_voxel_affine_4x4(m_ijk_to_ras, "ijk_to_ras")
     m_lps = np.eye(4, dtype=float)
     m_lps[:3, :3] = ras_to_lps_points(m_ras[:3, :3].T).T
     m_lps[:3, 3] = ras_to_lps_points(m_ras[:3, 3])[0]
@@ -48,7 +80,7 @@ def ijk_ras_to_ijk_lps(m_ijk_to_ras: np.ndarray) -> np.ndarray:
 
 def ijk_lps_to_ijk_ras(m_ijk_to_lps: np.ndarray) -> np.ndarray:
     """Convert voxel-to-LPS affine ``M_IJK->LPS`` to ``M_IJK->RAS = D @ M``."""
-    m_lps = _validate_homogeneous_4x4(m_ijk_to_lps, "ijk_to_lps")
+    m_lps = _validate_voxel_affine_4x4(m_ijk_to_lps, "ijk_to_lps")
     m_ras = np.eye(4, dtype=float)
     m_ras[:3, :3] = lps_to_ras_points(m_lps[:3, :3].T).T
     m_ras[:3, 3] = lps_to_ras_points(m_lps[:3, 3])[0]
@@ -207,16 +239,31 @@ def model_node_from_mesh_lps(
     opacity: float = 1.0,
 ) -> Any:
     """Create a ``vtkMRMLModelNode`` from a ``CBCT_LPS`` triangle mesh (converted to RAS via ``ivn.frames``)."""
-    import slicer  # type: ignore
-    import vtk  # type: ignore
-
-    verts = np.asarray(vertices_lps, dtype=float)
-    tris = np.asarray(faces, dtype=np.int64)
-    if verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)):
+    if _has_bool_elements(vertices_lps) or np.iscomplexobj(vertices_lps):
+        raise FrameError(f"{name}: vertices không chấp nhận kiểu boolean hoặc số phức")
+    if _has_bool_elements(faces) or np.iscomplexobj(faces):
+        raise FrameError(f"{name}: faces không chấp nhận kiểu boolean hoặc số phức")
+    try:
+        verts = np.asarray(vertices_lps, dtype=float)
+        raw_tris = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise FrameError(f"{name}: vertices/faces không chuyển đổi được thành mảng số hợp lệ") from exc
+    if raw_tris.dtype.kind not in "iu":
+        raise FrameError(f"{name}: faces phải là chỉ số số nguyên (không chấp nhận float)")
+    tris = raw_tris.astype(np.int64, copy=False)
+    if verts.ndim != 2 or verts.shape[1] != 3 or verts.shape[0] == 0 or not np.all(np.isfinite(verts)):
         raise FrameError(f"{name}: vertices phải là (N, 3) hữu hạn")
     if tris.ndim != 2 or tris.shape[1] != 3 or tris.size == 0 or tris.min() < 0 or tris.max() >= len(verts):
         raise FrameError(f"{name}: faces phải là (M, 3) với chỉ số hợp lệ")
+    if _has_bool_elements(color_rgb) or _has_bool_elements(opacity):
+        raise FrameError(f"{name}: color_rgb/opacity không chấp nhận kiểu boolean")
+    rgb = np.asarray(color_rgb, dtype=float)
+    if rgb.shape != (3,) or not np.all(np.isfinite(rgb)) or not math.isfinite(float(opacity)):
+        raise FrameError(f"{name}: color_rgb và opacity phải hữu hạn")
     verts_ras = points_lps_to_ras(verts)
+
+    import slicer  # type: ignore
+    import vtk  # type: ignore
 
     points = vtk.vtkPoints()
     for x, y, z in verts_ras:

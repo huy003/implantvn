@@ -8,9 +8,12 @@ có kèm bằng chứng (vị trí, bề rộng khe, số voxel) và nhãn ``g�
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from ivn.geom.grid import GeometryError, validate_voxel_affine
 
 SUGGEST_LABEL_VI = "gợi ý AI — bác sĩ phải xác nhận"
 # Bề rộng gần-xa trung bình (mm) từ răng cửa giữa ra sau, theo hàm (tham khảo Wheeler).
@@ -22,30 +25,171 @@ _MIN_GAP_MM = min(min(v) for v in MESIODISTAL_MM.values())  # khe nhỏ hơn ră
 _BIN_DEG = 2.0
 
 
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
+def _unit_vec3(values: Any, name: str) -> np.ndarray:
+    if _has_bool_elements(values) or np.iscomplexobj(values):
+        raise ValueError(f"{name}: không chấp nhận kiểu boolean hoặc số phức")
+    try:
+        arr = np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name}: phải là vector 3 thành phần hữu hạn") from exc
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name}: phải là vector 3 thành phần hữu hạn")
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm <= 1e-9:
+        raise ValueError(f"{name}: vector có độ dài bằng 0")
+    return arr / norm
+
+
+def _resolve_arch_frame(
+    pts: np.ndarray,
+    *,
+    anterior_axis_lps: Optional[Sequence[float]] = None,
+    superior_axis_lps: Optional[Sequence[float]] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Build a right-handed SE(3)-invariant arch frame ``(origin, e_left, e_ant, e_sup)``.
+
+    Returns ``None`` (fail closed) when the dental point cloud has degenerate plane
+    orientation or symmetric/ambiguous anterior-posterior polarity without explicit axes.
+    """
+    mu = pts.mean(axis=0)
+    rel = pts - mu
+    cov = (rel.T @ rel) / float(len(rel))
+    evals, evecs = np.linalg.eigh(cov)  # ascending: evals[0] <= evals[1] <= evals[2]
+    if not np.all(np.isfinite(evals)) or float(evals[1]) <= 1e-6 or float(evals[0]) / float(evals[1]) >= 0.90:
+        return None
+
+    e_sup = evecs[:, 0].copy()
+    v1 = evecs[:, 1].copy()
+    v0 = evecs[:, 2].copy()
+    ref_sup = _unit_vec3(superior_axis_lps, "superior_axis_lps") if superior_axis_lps is not None else np.array([0.0, 0.0, 1.0])
+    sup_dot = float(e_sup @ ref_sup)
+    if abs(sup_dot) < 0.5:
+        return None
+    if sup_dot < 0.0:
+        e_sup = -e_sup
+
+    if anterior_axis_lps is not None:
+        a_ref = _unit_vec3(anterior_axis_lps, "anterior_axis_lps")
+        a_proj = a_ref - float(a_ref @ e_sup) * e_sup
+        a_norm = float(np.linalg.norm(a_proj))
+        if not math.isfinite(a_norm) or a_norm <= 1e-6:
+            return None
+        e_ant = a_proj / a_norm
+    else:
+        p_plane = rel - np.outer(rel @ e_sup, e_sup)
+        rn = np.linalg.norm(p_plane, axis=1)
+        valid = rn > 1e-6
+        if int(valid.sum()) < 100:
+            return None
+        rhat = p_plane[valid] / rn[valid, None]
+        m_vec = rhat.mean(axis=0)
+        r_bar = float(np.linalg.norm(m_vec))
+        if not math.isfinite(r_bar) or r_bar < 0.04:
+            return None
+        m_hat = m_vec / r_bar
+        if float(evals[1]) / float(evals[2]) < 0.98:
+            d0 = float(m_hat @ v0)
+            d1 = float(m_hat @ v1)
+            if abs(abs(d0) - abs(d1)) < 0.08:
+                return None
+            v_ap = v0 if abs(d0) >= abs(d1) else v1
+            e_ant = v_ap if float(m_hat @ v_ap) >= 0.0 else -v_ap
+        elif r_bar >= 0.12:
+            e_ant = m_hat
+        else:
+            return None
+        e_ant = e_ant - float(e_ant @ e_sup) * e_sup
+        e_ant /= float(np.linalg.norm(e_ant))
+
+    e_left = np.cross(e_sup, e_ant)
+    l_norm = float(np.linalg.norm(e_left))
+    if not math.isfinite(l_norm) or l_norm <= 1e-6:
+        return None
+    e_left /= l_norm
+    # Verify right-handed LPS anatomical basis: det([e_left, -e_ant, e_sup]) == +1.
+    if float(np.linalg.det(np.column_stack((e_left, -e_ant, e_sup)))) <= 0.999:
+        return None
+    return mu, e_left, e_ant, e_sup
+
+
 def _fdi(jaw: str, side: str, k: int) -> int:
     quadrant = {("upper", "right"): 1, ("upper", "left"): 2, ("lower", "left"): 3, ("lower", "right"): 4}[(jaw, side)]
     return quadrant * 10 + k + 1
 
 
-def suggest_edentulous_site(teeth_mask: np.ndarray, affine_ijk_to_lps: np.ndarray, jaw: str) -> Dict[str, Any]:
-    """Trả {'ok', 'gaps', 'suggested_fdi', 'evidence_vi'}; không đủ bằng chứng -> suggested_fdi=None (không đoán)."""
-    if jaw not in MESIODISTAL_MM:
+def suggest_edentulous_site(
+    teeth_mask: np.ndarray,
+    affine_ijk_to_lps: np.ndarray,
+    jaw: str,
+    *,
+    anterior_axis_lps: Optional[Sequence[float]] = None,
+    superior_axis_lps: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Trả {'ok', 'gaps', 'suggested_fdi', 'evidence_vi'}; không đủ bằng chứng hoặc mơ hồ -> suggested_fdi=None."""
+    if type(jaw) is not str or jaw not in MESIODISTAL_MM:
         raise ValueError(f"jaw phải là 'upper' hoặc 'lower', nhận {jaw!r}")
-    mask = np.asarray(teeth_mask, dtype=bool)
+    if _has_bool_elements(affine_ijk_to_lps):
+        raise ValueError("affine_ijk_to_lps không được là kiểu boolean")
+    try:
+        aff = validate_voxel_affine(affine_ijk_to_lps, name="affine_ijk_to_lps")
+    except GeometryError as exc:
+        raise ValueError(str(exc)) from exc
+    if np.iscomplexobj(teeth_mask):
+        raise ValueError("teeth_mask không được chứa số phức")
+    raw_mask = np.asarray(teeth_mask)
+    if raw_mask.ndim != 3:
+        raise ValueError(f"teeth_mask phải là mảng 3D [k, j, i], nhận shape={raw_mask.shape}")
+    if raw_mask.dtype.kind == "f" and not np.all(np.isfinite(raw_mask)):
+        raise ValueError("teeth_mask chứa NaN hoặc Inf")
+    mask = raw_mask.astype(bool, copy=False)
     kji = np.argwhere(mask)
     if len(kji) < 1000:
-        return {"ok": False, "gaps": [], "suggested_fdi": None,
-                "evidence_vi": f"Mask răng quá nhỏ ({len(kji)} voxel): không đủ bằng chứng, không gợi ý."}
-    ijk = kji[:, ::-1].astype(float)
-    pts = (np.asarray(affine_ijk_to_lps) @ np.c_[ijk, np.ones(len(ijk))].T).T[:, :3]
-    xy = pts[:, :2]
-    c = xy.mean(axis=0)
-    dx, dy = xy[:, 0] - c[0], xy[:, 1] - c[1]
-    theta = np.arctan2(dx, -dy)  # 0 = phía trước (đường giữa); âm = bên phải bệnh nhân
+        return {
+            "ok": False, "ambiguous": False, "gaps": [], "suggested_fdi": None,
+            "evidence_vi": f"Mask răng quá nhỏ ({len(kji)} voxel): không đủ bằng chứng, không gợi ý.",
+            "label_vi": SUGGEST_LABEL_VI, "voxels": int(len(kji)), "jaw": jaw,
+        }
+    ijk = kji[:, ::-1].astype(np.float64)
+    pts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+    frame = _resolve_arch_frame(
+        pts,
+        anterior_axis_lps=anterior_axis_lps,
+        superior_axis_lps=superior_axis_lps,
+    )
+    if frame is None:
+        return {
+            "ok": False, "ambiguous": True, "gaps": [], "suggested_fdi": None,
+            "evidence_vi": "Không xác định được khung giải phẫu cung hàm đáng tin cậy: bác sĩ tự chọn vị trí FDI.",
+            "label_vi": SUGGEST_LABEL_VI, "voxels": int(len(kji)), "jaw": jaw,
+        }
+    mu, e_left, e_ant, e_sup = frame
+    rel = pts - mu
+    u_left = rel @ e_left
+    u_ant = rel @ e_ant
+    theta = np.arctan2(u_left, u_ant)  # 0 = phía trước (đường giữa); âm = bên phải bệnh nhân
     sel = np.abs(theta) < np.deg2rad(135)  # bỏ đầu mút sau của cung
-    theta, xy = theta[sel], xy[sel]
+    theta = theta[sel]
+    xy = np.c_[u_left[sel], u_ant[sel]]
     if len(theta) < 1000:
-        return {"ok": False, "gaps": [], "suggested_fdi": None, "evidence_vi": "Cung hàm suy biến: không gợi ý."}
+        return {
+            "ok": False, "ambiguous": False, "gaps": [], "suggested_fdi": None,
+            "evidence_vi": "Cung hàm suy biến: không gợi ý.",
+            "label_vi": SUGGEST_LABEL_VI, "voxels": int(len(kji)), "jaw": jaw,
+        }
     nb = int(round(np.deg2rad(270) / np.deg2rad(_BIN_DEG)))
     ib = np.clip(((theta + np.deg2rad(135)) / np.deg2rad(_BIN_DEG)).astype(int), 0, nb - 1)
     cnt = np.bincount(ib, minlength=nb)
@@ -77,16 +221,37 @@ def suggest_edentulous_site(teeth_mask: np.ndarray, affine_ijk_to_lps: np.ndarra
             "plausible_missing_tooth": bool(width >= _MIN_GAP_MM),
         })
     cands = [g for g in gaps if g["plausible_missing_tooth"] and g["suggested_fdi"] is not None]
-    best = max(cands, key=lambda g: g["width_mm"]) if cands else None
-    if best is None:
+    ambiguous = len(cands) > 1
+    best = cands[0] if len(cands) == 1 else None
+    if ambiguous:
+        fdis = ", ".join(str(g["suggested_fdi"]) for g in cands)
+        ev = (
+            f"Phát hiện {len(cands)} khe mất răng khả dĩ cạnh tranh ({fdis}) — "
+            f"trạng thái mơ hồ, không tự chọn ({SUGGEST_LABEL_VI}; bác sĩ tự chọn vị trí FDI)."
+        )
+    elif best is None:
         ev = (f"Không thấy khe mất răng bên trong cung ({len(gaps)} khe nhỏ hơn răng nhỏ nhất {_MIN_GAP_MM:.1f} mm): "
               "bác sĩ tự chọn vị trí FDI.")
     else:
         ev = (f"Khe rộng {best['width_mm']} mm, cách đường giữa {best['distance_from_midline_mm']} mm về bên "
               f"{'phải' if best['side'] == 'right' else 'trái'} bệnh nhân -> FDI {best['suggested_fdi']} "
               f"({SUGGEST_LABEL_VI}; ước lượng theo bề rộng răng trung bình, sai lệch ±1 răng là khả dĩ).")
-    return {"ok": best is not None, "gaps": gaps, "suggested_fdi": best["suggested_fdi"] if best else None,
-            "evidence_vi": ev, "label_vi": SUGGEST_LABEL_VI, "voxels": int(len(kji)), "jaw": jaw}
+    return {
+        "ok": best is not None,
+        "ambiguous": ambiguous,
+        "gaps": gaps,
+        "suggested_fdi": best["suggested_fdi"] if best else None,
+        "evidence_vi": ev,
+        "label_vi": SUGGEST_LABEL_VI,
+        "voxels": int(len(kji)),
+        "jaw": jaw,
+        "arch_frame_lps": {
+            "origin": [float(x) for x in mu],
+            "left": [float(x) for x in e_left],
+            "anterior": [float(x) for x in e_ant],
+            "superior": [float(x) for x in e_sup],
+        },
+    }
 
 
 # =============================================================================

@@ -20,6 +20,7 @@ Invariants enforced:
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -274,22 +275,79 @@ def extract_markups_control_points_lps(markups_node: Any) -> np.ndarray:
     if n_pts < 1:
         raise PanoStepError("markups_node chưa có điểm cung hàm nào")
 
+    get_defined_count = getattr(markups_node, "GetNumberOfDefinedControlPoints", None)
+    if callable(get_defined_count):
+        raw_def = get_defined_count()
+        if isinstance(raw_def, (bool, np.bool_)) or not isinstance(raw_def, (int, np.integer)):
+            raise PanoStepError("GetNumberOfDefinedControlPoints phải trả về số nguyên hợp lệ")
+        if int(raw_def) != n_pts:
+            raise PanoStepError(
+                f"markups_node có điểm chưa xác định tọa độ ({int(raw_def)}/{n_pts})"
+            )
+
+    get_parent = getattr(markups_node, "GetParentTransformNode", None)
+    parent_tf = get_parent() if callable(get_parent) else None
+
     get_world = getattr(markups_node, "GetNthControlPointPositionWorld", None)
     get_local = getattr(markups_node, "GetNthControlPointPosition", None)
-    getter = get_world if callable(get_world) else (get_local if callable(get_local) else None)
-    if getter is None:
+    if callable(get_world):
+        getter = get_world
+        if parent_tf is not None and callable(getattr(parent_tf, "GetMatrixTransformToWorld", None)):
+            try:
+                from .mrml_bridge import _parent_world_matrix_ras
+                _parent_world_matrix_ras(markups_node)
+            except ImportError:
+                pass
+            except Exception as exc:
+                raise PanoStepError(f"Parent transform của markups_node không hợp lệ: {exc}") from exc
+    elif callable(get_local):
+        if parent_tf is not None:
+            raise PanoStepError(
+                "markups_node có parent transform nhưng thiếu GetNthControlPointPositionWorld "
+                "— từ chối đọc tọa độ cục bộ chưa biến đổi"
+            )
+        getter = get_local
+    else:
         raise PanoStepError(
             "markups_node thiếu phương thức đọc tọa độ điểm khả gọi (GetNthControlPointPositionWorld)"
         )
 
+    get_status = getattr(markups_node, "GetNthControlPointPositionStatus", None)
+    pos_defined = getattr(markups_node, "PositionDefined", None)
+    pos_undefined = getattr(markups_node, "PositionUndefined", None)
+    pos_preview = getattr(markups_node, "PositionPreview", None)
+
     pts_ras: List[List[Any]] = []
     for idx in range(n_pts):
-        pos: List[Any] = [0.0, 0.0, 0.0]
+        if callable(get_status):
+            st = get_status(idx)
+            if pos_defined is not None:
+                if st != pos_defined:
+                    raise PanoStepError(f"Điểm thứ {idx} chưa ở trạng thái PositionDefined")
+            else:
+                if (
+                    st == 0
+                    or (pos_undefined is not None and st == pos_undefined)
+                    or (pos_preview is not None and st == pos_preview)
+                ):
+                    raise PanoStepError(f"Điểm thứ {idx} chưa được đặt tọa độ hợp lệ")
+        pos: List[Any] = [math.nan, math.nan, math.nan]
         try:
-            getter(idx, pos)
-            pts_ras.append([pos[0], pos[1], pos[2]])
+            ok = getter(idx, pos)
         except Exception as exc:
             raise PanoStepError(f"Không đọc được tọa độ điểm thứ {idx}: {exc}") from exc
+        if ok is False or (isinstance(ok, (int, np.integer)) and int(ok) == 0):
+            raise PanoStepError(f"Không đọc được tọa độ thế giới của điểm thứ {idx} (trả về False)")
+        if ok is not None and ok is not True and not (isinstance(ok, (int, np.integer)) and int(ok) == 1):
+            raise PanoStepError(f"Giá trị trả về đọc tọa độ điểm thứ {idx} không hợp lệ")
+        if len(pos) != 3 or any(
+            isinstance(c, (bool, np.bool_))
+            or not isinstance(c, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(c))
+            for c in pos
+        ):
+            raise PanoStepError(f"Điểm thứ {idx} có tọa độ không hữu hạn hoặc chưa được ghi")
+        pts_ras.append([float(pos[0]), float(pos[1]), float(pos[2])])
 
     return convert_control_points_to_lps(pts_ras, input_frame="SLICER_RAS")
 
