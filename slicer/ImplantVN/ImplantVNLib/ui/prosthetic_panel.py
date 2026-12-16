@@ -13,7 +13,7 @@ from typing import Any, Callable, List, Optional
 try:
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QGroupBox")
 except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
@@ -21,6 +21,7 @@ except ImportError:
 from ..logic.guide_export_step import registered_ios_key
 from ..logic.prosthetic_step import (
     PROSTHETIC_LABELS_VI,
+    MarginPreviewResult,
     ProstheticStepError,
     ProstheticStepPresenter,
     axis_from_points,
@@ -29,6 +30,7 @@ from ..logic.prosthetic_step import (
     solve_draft_crown,
     extract_mesh_from_model_node,
     extract_points_from_markups,
+    publish_closed_curve,
     publish_mesh,
 )
 
@@ -38,6 +40,15 @@ _OK_STYLE = "background-color: #1e3a8a; color: #ffffff; padding: 4px;"
 _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
+_MARGIN_NODE_EVENTS = (
+    "PointModifiedEvent",
+    "PointEndInteractionEvent",
+    "PointAddedEvent",
+    "PointRemovedEvent",
+    "PointPositionDefinedEvent",
+    "PointPositionUndefinedEvent",
+    "TransformModifiedEvent",
+)
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -63,6 +74,12 @@ class ProstheticPanel:
         self._ios_provider = ios_provider
         self._inputs = self._input_key()
         self._ios_observers: list = []
+        self._margin_observers: list = []
+        self._margin_control_node: Any = None
+        self._margin_owned_control_node: Any = None
+        self._margin_preview_node: Any = None
+        self._margin_last_pts_key: Any = None
+        self._updating_margin_preview: bool = False
         self._tibase_node: Any = None
         self._tibase_auto: bool = False
         self._draft_nodes = {}
@@ -70,6 +87,7 @@ class ProstheticPanel:
         self._print_timer = None
         self._worker = None
         self.last_print = self.last_collision = None
+        self.last_margin_preview: Optional[MarginPreviewResult] = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
         self.combos: dict = {}
@@ -77,8 +95,11 @@ class ProstheticPanel:
         self.min_thk_spin: Any = None
         self.channel_check: Any = None
         self.channel_d_spin: Any = None
+        self.emergence_check: Any = None
         self.reach_combo: Any = None
         self.backend_combo: Any = None
+        self.margin_preview_btn: Any = None
+        self.margin_preview_label: Any = None
         self.status_label: Any = None
         self.report_text: Any = None
         self._nodes: List[Any] = []
@@ -86,12 +107,12 @@ class ProstheticPanel:
             self._build()
 
     # --- dựng UI ---
-    def _node_combo(self, label: str, node_class: str, grid: Any, row: int) -> None:
+    def _node_combo(self, label: str, node_class: Any, grid: Any, row: int) -> None:
         import slicer  # type: ignore
 
         grid.addWidget(qt.QLabel(label), row, 0)
         combo = slicer.qMRMLNodeComboBox()
-        combo.nodeTypes = [node_class]
+        combo.nodeTypes = [node_class] if isinstance(node_class, str) else list(node_class)
         combo.selectNodeUponCreation = False
         combo.addEnabled = False
         combo.removeEnabled = False
@@ -126,7 +147,12 @@ class ProstheticPanel:
 
         grid = qt.QGridLayout()
         self._node_combo("Mesh trụ mài (model)", "vtkMRMLModelNode", grid, 0)
-        self._node_combo("Điểm margin (markups, theo thứ tự quanh vòng)", "vtkMRMLMarkupsFiducialNode", grid, 1)
+        self._node_combo(
+            "Điểm margin (markups, theo thứ tự quanh vòng)",
+            ["vtkMRMLMarkupsClosedCurveNode", "vtkMRMLMarkupsFiducialNode"],
+            grid,
+            1,
+        )
         self._node_combo("Trục (đường 2 điểm: gốc → hướng +)", "vtkMRMLMarkupsLineNode", grid, 2)
         self._node_combo("Mão ngoài (model kín)", "vtkMRMLModelNode", grid, 3)
         self._node_combo("Ti-base (model kín)", "vtkMRMLModelNode", grid, 4)
@@ -142,29 +168,38 @@ class ProstheticPanel:
         self.channel_d_spin = self._spin(0.0, 10.0, 0.1, 0.0, 2)
         grid.addWidget(qt.QLabel("Đường kính kênh vít D (bắt buộc khi bật)"), 8, 0)
         grid.addWidget(self.channel_d_spin, 8, 1)
+        self.emergence_check = qt.QCheckBox("Vát thoát cổ 45° Ti-base (BSR CAD!0x1802582e0)")
+        self.emergence_check.setChecked(False)
+        grid.addWidget(self.emergence_check, 9, 0, 1, 2)
         self.reach_combo = qt.QComboBox()
         self.reach_combo.addItem("Ống khói tới đỉnh mão + 1.0 (brief/§7)", "crown_top")
         self.reach_combo.addItem("Ống khói tới đỉnh Ti-base + 1.0 (dossier §4.1)", "tibase_top")
-        grid.addWidget(qt.QLabel("Ống khói"), 9, 0)
-        grid.addWidget(self.reach_combo, 9, 1, 1, 2)
+        grid.addWidget(qt.QLabel("Ống khói"), 10, 0)
+        grid.addWidget(self.reach_combo, 10, 1, 1, 2)
         self.backend_combo = qt.QComboBox()
         for key, text in (("sdf", "SDF + FlyingEdges (mặc định)"), ("vtk_loop", "VTK Loop Boolean (A/B)"),
                           ("vtk_boolean", "VTK Boolean (A/B)")):
             self.backend_combo.addItem(text, key)
-        grid.addWidget(qt.QLabel("Backend CSG"), 10, 0)
-        grid.addWidget(self.backend_combo, 10, 1, 1, 2)
+        grid.addWidget(qt.QLabel("Backend CSG"), 11, 0)
+        grid.addWidget(self.backend_combo, 11, 1, 1, 2)
         lay.addLayout(grid)
 
         row = qt.QHBoxLayout()
+        self.margin_preview_btn = qt.QPushButton("Xem trước vòng margin (K21 bám IOS)")
         self.margin_btn = qt.QPushButton("Vẽ đường viền (margin)")
         self.bottom_btn = qt.QPushButton("Tạo đáy mão")
         self.tibase_btn = qt.QPushButton("Tạo mão trên Ti-base")
+        self.margin_preview_btn.clicked.connect(lambda _c=False: self._run(self._on_margin_preview))
         self.margin_btn.clicked.connect(lambda _c=False: self._run(self._on_margin))
         self.bottom_btn.clicked.connect(lambda _c=False: self._run(self._on_bottom))
         self.tibase_btn.clicked.connect(lambda _c=False: self._run(self._on_tibase))
-        for b in (self.margin_btn, self.bottom_btn, self.tibase_btn):
+        for b in (self.margin_preview_btn, self.margin_btn, self.bottom_btn, self.tibase_btn):
             row.addWidget(b)
         lay.addLayout(row)
+
+        self.margin_preview_label = qt.QLabel("")
+        self.margin_preview_label.setWordWrap(True)
+        lay.addWidget(self.margin_preview_label)
 
         self.status_label = qt.QLabel("")
         self.status_label.setWordWrap(True)
@@ -362,6 +397,153 @@ class ProstheticPanel:
         axis, origin = axis_from_points(pts[0], pts[1])
         self.presenter.set_axis(axis, origin)
 
+    def _margin_surface_mesh(self):
+        if getattr(self.session, "current_step", None) != 6:
+            raise ProstheticStepError("Chỉ xem trước vòng margin ở Bước 6")
+        prep_combo = self.combos.get("Mesh trụ mài (model)")
+        prep_node = prep_combo.currentNode() if prep_combo is not None else None
+        if prep_node is not None:
+            return extract_mesh_from_model_node(prep_node)
+        return self._registered_mesh()
+
+    def _watch_margin(self, node: Any) -> None:
+        self._unwatch_margin()
+        self._margin_control_node = node
+        if node is None:
+            return
+        seen: list = []
+        for attr in _MARGIN_NODE_EVENTS:
+            event = getattr(node, attr, None)
+            if event is not None and event not in seen:
+                seen.append(event)
+                self._margin_observers.append((node, node.AddObserver(event, self._on_margin_control_changed)))
+
+    def _unwatch_margin(self) -> None:
+        for node, tag in self._margin_observers:
+            node.RemoveObserver(tag)
+        self._margin_observers.clear()
+        self._margin_last_pts_key = None
+
+    def _remove_margin_preview_node(self) -> None:
+        node = self._margin_preview_node
+        self._margin_preview_node = None
+        if node is not None and node.GetScene() is not None:
+            scene = node.GetScene()
+            display = node.GetDisplayNode() if getattr(node, "GetDisplayNode", None) is not None else None
+            scene.RemoveNode(node)
+            if display is not None and display.GetScene() is not None:
+                scene.RemoveNode(display)
+
+    def _drop_margin_preview(self, *, remove_owned_control: bool = False) -> None:
+        self._unwatch_margin()
+        self._remove_margin_preview_node()
+        if remove_owned_control:
+            ctrl = self._margin_owned_control_node
+            self._margin_owned_control_node = None
+            if ctrl is not None and ctrl.GetScene() is not None:
+                scene = ctrl.GetScene()
+                display = ctrl.GetDisplayNode() if getattr(ctrl, "GetDisplayNode", None) is not None else None
+                scene.RemoveNode(ctrl)
+                if display is not None and display.GetScene() is not None:
+                    scene.RemoveNode(display)
+        self._margin_control_node = None
+        self.last_margin_preview = None
+        self.presenter.state.margin_preview = None
+        if self.margin_preview_label is not None:
+            self.margin_preview_label.clear()
+
+    def _sync_margin_preview(self, *, force: bool = False) -> Optional[MarginPreviewResult]:
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
+            self._drop_margin_preview()
+            return None
+        ctrl = self._margin_control_node
+        if ctrl is None:
+            return None
+        if int(ctrl.GetNumberOfControlPoints()) < 3:
+            self._remove_margin_preview_node()
+            self.last_margin_preview = None
+            self.presenter.state.margin_preview = None
+            self._margin_last_pts_key = None
+            if self.margin_preview_label is not None:
+                self.margin_preview_label.setText("Đặt ít nhất 3 mốc trên mặt IOS/trụ mài để xem trước vòng margin K21.")
+            return None
+        pts_lps = extract_points_from_markups(ctrl, min_points=3)
+        pts_key = pts_lps.tobytes()
+        if not force and pts_key == self._margin_last_pts_key and self._margin_preview_node is not None:
+            return self.last_margin_preview
+        v, f = self._margin_surface_mesh()
+        res = self.presenter.preview_margin_curve(pts_lps, vertices=v, faces=f)
+        preview = publish_closed_curve(
+            res.curve_points_lps,
+            name="ImplantVN_MarginPreview_DRAFT",
+            color_rgb=_COLOR_MARGIN,
+            node=self._margin_preview_node,
+            save_with_scene=False,
+        )
+        if getattr(preview, "SetLocked", None) is not None:
+            preview.SetLocked(True)
+        self._margin_preview_node = preview
+        self._margin_last_pts_key = pts_key
+        self.last_margin_preview = res
+        summary = (
+            f"ESTIMATED · vòng margin K21 ({len(res.vertex_ids)} đỉnh, chu vi {res.total_length_mm:.2f} mm"
+            + (f", CẢNH BÁO mặt gấp gắt {res.max_dihedral_deg:.1f}°" if res.steep_surface_warning else "")
+            + ") · kéo mốc để cập nhật trực tiếp."
+        )
+        if self.margin_preview_label is not None:
+            self.margin_preview_label.setText(summary)
+        self._show(summary, _WARN_STYLE if res.steep_surface_warning else _OK_STYLE)
+        return res
+
+    def _on_margin_control_changed(self, *_args: Any) -> None:
+        if self._updating_margin_preview:
+            return
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
+            self._drop_margin_preview()
+            return
+        self._updating_margin_preview = True
+        try:
+            self._sync_margin_preview()
+        except ProstheticStepError as exc:
+            self._remove_margin_preview_node()
+            self.last_margin_preview = None
+            self._margin_last_pts_key = None
+            self._show(f"Lỗi xem trước margin (fail closed): {exc}", _ERR_STYLE)
+        except Exception as exc:  # noqa: BLE001
+            self._remove_margin_preview_node()
+            self.last_margin_preview = None
+            self._margin_last_pts_key = None
+            self._show(f"Lỗi không mong đợi khi xem trước margin: {type(exc).__name__}: {exc}", _ERR_STYLE)
+        finally:
+            self._updating_margin_preview = False
+
+    def _on_margin_preview(self) -> None:
+        self.refresh()
+        if getattr(self.session, "current_step", None) != 6:
+            raise ProstheticStepError("Chỉ xem trước vòng margin ở Bước 6")
+        combo = self.combos.get("Điểm margin (markups, theo thứ tự quanh vòng)")
+        ctrl = combo.currentNode() if combo is not None else self._margin_control_node
+        if ctrl is None:
+            try:
+                import slicer  # type: ignore
+            except Exception as exc:  # noqa: BLE001
+                raise ProstheticStepError(f"Cần chọn node markups margin hoặc runtime Slicer: {exc}") from exc
+            ctrl = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsClosedCurveNode", "ImplantVN_MarginControl_DRAFT")
+            if getattr(ctrl, "SetSaveWithScene", None) is not None:
+                ctrl.SetSaveWithScene(False)
+            if getattr(ctrl, "SetAttribute", None) is not None:
+                ctrl.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
+            self._margin_owned_control_node = ctrl
+            if combo is not None and getattr(combo, "setCurrentNode", None) is not None:
+                combo.setCurrentNode(ctrl)
+        self._margin_surface_mesh()
+        self._watch_margin(ctrl)
+        self._updating_margin_preview = True
+        try:
+            self._sync_margin_preview(force=True)
+        finally:
+            self._updating_margin_preview = False
+
     def _on_margin(self) -> None:
         v, f = extract_mesh_from_model_node(self._selected("Mesh trụ mài (model)"))
         self.presenter.set_prep_mesh(v, f)
@@ -413,10 +595,26 @@ class ProstheticPanel:
             cv, cf = extract_mesh_from_model_node(crown)
             tv, tf = extract_mesh_from_model_node(tibase)
             self._load_common()
+        use_emergence = bool(self.emergence_check.isChecked()) if self.emergence_check is not None else False
+        tibase_diam = None
+        if use_emergence:
+            pose_ep = self.session.current_real_pose() if getattr(self.session, "current_real_pose", None) else None
+            if pose_ep is not None and getattr(pose_ep, "diameter_mm", None):
+                tibase_diam = float(pose_ep.diameter_mm)
+            else:
+                import numpy as np
+
+                # Ước lượng đường kính từ mesh Ti-base quanh trục cục bộ khi người dùng bật vát 45° thủ công
+                ax_l = self.presenter.state.axis_lps
+                org_l = self.presenter.state.axis_origin_lps
+                rel_tb = tv - org_l
+                rad_tb = np.linalg.norm(rel_tb - np.outer(rel_tb @ ax_l, ax_l), axis=1)
+                tibase_diam = float(2.0 * np.max(rad_tb))
         res = self.presenter.build_crown_tibase(
             cv, cf, tv, tf, cement_spacer_mm=self.cement_spin.value, screw_channel_enabled=self.channel_check.isChecked(),
             screw_channel_diameter_mm=self.channel_d_spin.value, min_thickness_mm=self.min_thk_spin.value,
-            chimney_reach=self.reach_combo.currentData, backend=self.backend_combo.currentData)
+            chimney_reach=self.reach_combo.currentData, backend=self.backend_combo.currentData,
+            tibase_diameter_mm=tibase_diam)
         node = publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN)
         node.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
         if auto:
@@ -432,9 +630,11 @@ class ProstheticPanel:
                    _WARN_STYLE if res.warnings else _OK_STYLE)
 
     def _show(self, text: str, style: str) -> None:
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(style)
-        self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
+        if self.status_label is not None:
+            self.status_label.setText(text)
+            self.status_label.setStyleSheet(style)
+        if self.report_text is not None:
+            self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 
     def _input_key(self) -> tuple:
         # Các bản nháp mới phụ thuộc IOS cả trong chế độ kiểm định.
@@ -443,8 +643,10 @@ class ProstheticPanel:
         return key + (self.session.current_real_pose(), self.session.real_fdi_confirmed, registered_ios_key(model))
 
     def _watch_ios(self) -> None:
-        self._unwatch_ios()
         model = self._ios_provider() if self._ios_provider else None
+        if model is not None and self._ios_observers and all(m is model for m, _ in self._ios_observers):
+            return
+        self._unwatch_ios()
         if model is not None:
             for event in (model.TransformModifiedEvent, model.MeshModifiedEvent):
                 tag = model.AddObserver(event, self._on_ios_change)
@@ -461,6 +663,7 @@ class ProstheticPanel:
     def dispose(self) -> None:
         self._drop_crown()
         self._drop_print()
+        self._drop_margin_preview(remove_owned_control=True)
         if self._worker is not None:
             self._worker.shutdown(wait=False, cancel_futures=True)
             self._worker = None
@@ -492,11 +695,14 @@ class ProstheticPanel:
             and (
                 self._draft_nodes
                 or self._print_future is not None
+                or self._margin_observers
+                or self._margin_preview_node is not None
                 or (self._ios_observers and not keep_auto_tibase_watch)
             )
         ):
             self._drop_crown()
             self._drop_print()
+            self._drop_margin_preview()
             if not keep_auto_tibase_watch:
                 self._unwatch_ios()
         if self.widget is not None:

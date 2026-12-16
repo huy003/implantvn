@@ -3,16 +3,32 @@
   "requires_doctor_confirmation": true,
   "bsr_observations": {
     "crown_tibase": {
-      "source": "R-03 dossier 4.1/4.2: CAD!0x18013ec50 pipeline, ctor CAD!0x18013ab60, CAD!0x18027fca0, carve CAD!0x1801c9a80/0x1800f0b60. Observed values, not clinical thresholds.",
+      "source": "R-03 dossier 4.1/4.2 & R-08 §4.3: CAD!0x18013ec50 pipeline, ctor CAD!0x18013ab60, CAD!0x18027fca0, emergence cutter CAD!0x1802582e0, carve CAD!0x1801c9a80/0x1800f0b60. Observed values, not clinical thresholds.",
       "parameters": {
-        "min_thickness_mm": {"value": 0.5, "range": [0.05, 2.5], "source": "CAD!0x18013ab60 +0x2a0..+0x2b0"},
-        "tibase_margin_mm": {"value": 1.0, "range": [-3.0, 3.0], "source": "CAD!0x18013ab60 ('Titanium base margin'); use in geometry still L2"},
+        "min_thickness_mm": {
+          "value": 0.5,
+          "range": [0.05, 2.5],
+          "bsr_offset": "+0x3f0",
+          "bsr_r08_observed_h_mm": 0.3,
+          "source": "CAD!0x18013ab60 +0x3f0 ('Minimal thickness', global +0x5c via 0x180001f60/0x180e3628c, R-08 §4.3 observed h=0.3 mm [S]; kept value 0.5 [0.05, 2.5] from +0x2a0..+0x2b0 for backward compatibility)"
+        },
+        "tibase_margin_mm": {"value": 1.0, "range": [-3.0, 3.0], "source": "CAD!0x18013ab60 (R-08 §4.3: Crown margin +0x158 = 1.0 [-3, 3], Titanium base margin +0x2a0..+0x2b0 = 0.5 [0.05, 2.5]); use in geometry still L2"},
         "chimney_cut_below_top_mm": {"value": 0.05, "source": "CAD!0x18027fca0 const 0x180e2d978 (cut at h - 0.05)"},
         "chimney_extension_mm": {"value": 1.0, "source": "CAD!0x18027fca0 const 0x180e23050 (vtkLinearExtrusionFilter)"},
         "local_tolerance_mm": {"value": 1.0, "source": "CAD!0x1800f0b60 +0x38 (carve tolerance; unit [S])"},
         "screw_channel_enabled": {"value": true, "source": "CAD!0x18013ab60 +0x4b9 (default on)"},
         "screw_channel_polygon_sides": {"value": 100, "source": "CAD!0x18016fd00/0x1801cf750 (closed cylinder N=100)"},
         "simplify_factor": {"value": 0.5, "source": "0x180e23030 (not applied: iso-surface from field)"}
+      },
+      "emergence_profile": {
+        "source": "R-08 §4.3 (L3): CAD!0x1802582e0 (caller 0x18013ec50) 45-deg emergence cutter revolved around Z, profile (0,0.01)->(r0,0.01)->(R,0.01-1.5h)->(4R,0.01-1.5h)->(4R,4R+0.01)->(r0,4R+0.01)->(0,4R+0.01), r0=0.5*diameter, R=r0+1.5h.",
+        "parameters": {
+          "bevel_height_h_mm": {"value": 0.3, "source": "CAD!0x180001f60 (+0x5c / 0x180e3628c; 1.5*h = 0.45 mm)"},
+          "margin_z_offset_mm": {"value": 0.01, "source": "CAD!0x180e2e940 (z_margin = 0.01 mm, z_bevel = -0.44 mm)"},
+          "bevel_factor": {"value": 1.5, "source": "CAD!0x180e30fd8 (45-deg bevel: dr = dz = 1.5*h)"},
+          "outer_scale": {"value": 4.0, "source": "CAD!0x180e2fae0 (r_outer = 4*R, z_top = 4*R + 0.01)"},
+          "sides": {"value": 200, "source": "CAD!0x1802582e0 rotational resolution"}
+        }
       }
     }
   },
@@ -29,7 +45,8 @@
     }
   },
   "case_parameters": {
-    "gap_mm": "Required (case cement spacer; BSR +0x3f0 shares source with cement_spacer, dossier 4.1).",
-    "screw_channel": "Required when enabled: diameter_mm, length_mm, center_lps, direction_lps (axis of abutment)."
+    "gap_mm": "Required (case cement spacer; R-08 §4.3 verified CAD!0x18013ab60 +0x3f0 is labeled 'Minimal thickness', not cement_spacer).",
+    "screw_channel": "Required when enabled: diameter_mm, length_mm, center_lps, direction_lps (axis of abutment).",
+    "tibase_diameter_mm": "Optional (required when enabling BSR 45-deg emergence profile cutter CAD!0x1802582e0; r0 = 0.5 * tibase_diameter_mm)."
   }
 }

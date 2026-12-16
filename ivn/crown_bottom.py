@@ -64,11 +64,13 @@ __all__ = [
     "MinThicknessParams",
     "CrownBottomParams",
     "CrownBottomResult",
+    "DEFAULT_STEEP_DIHEDRAL_WARNING_DEG",
     "rational_bias_s",
     "smoothstep_s",
     "transition_weight",
     "gap_from_weight",
     "geodesic_from_margin",
+    "assess_steep_surface",
     "closest_on_mesh",
     "build_crown_bottom",
     "crown_bottom_from_margin",
@@ -82,6 +84,7 @@ _MAX_EDGE_RATIO_CAP = 1.0  # cạnh <= min(L, g): tối thiểu 1 cạnh/đoạn
 _KS_MAX_ITERS = 2000
 _KS_TOL = 1e-12
 _MAX_ACTIVE_WINDOWS = 250000
+DEFAULT_STEEP_DIHEDRAL_WARNING_DEG = 45.0  # ngưỡng cảnh báo kỹ thuật AUDIT-V207R (không phải ngưỡng lâm sàng)
 
 
 class CrownBottomError(MeshError):
@@ -127,6 +130,8 @@ class CrownBottomParams:
     max_voxels: int = MAX_VOXELS_DEFAULT          # giới hạn tài nguyên, không phải ngưỡng lâm sàng
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT
     knn: int = 8
+    steep_dihedral_warning_deg: float = DEFAULT_STEEP_DIHEDRAL_WARNING_DEG
+    fail_on_steep_surface: bool = False
 
     def validate(self) -> None:
         def num(name: str, value: Any) -> float:
@@ -198,6 +203,11 @@ class CrownBottomParams:
         for nm, val in (("max_voxels", self.max_voxels), ("max_pair_evals", self.max_pair_evals), ("knn", self.knn)):
             if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)) or val <= 0:
                 raise CrownBottomError(f"{nm}: cần số nguyên > 0")
+        sd = num("steep_dihedral_warning_deg", self.steep_dihedral_warning_deg)
+        if not (0.0 < sd < 180.0):
+            raise CrownBottomError(f"steep_dihedral_warning_deg phải trong (0, 180), nhận {sd}")
+        if not isinstance(self.fail_on_steep_surface, (bool, np.bool_)):
+            raise CrownBottomError("fail_on_steep_surface phải là bool")
 
     def to_dict(self) -> Dict[str, Any]:
         d = {k: v for k, v in self.__dict__.items() if k != "min_thickness"}
@@ -1063,6 +1073,162 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     return d
 
 
+def assess_steep_surface(
+    V: Any,
+    F: Any,
+    seed_vertex_ids: Any = None,
+    *,
+    cutoff_mm: Optional[float] = None,
+    steep_dihedral_deg: float = DEFAULT_STEEP_DIHEDRAL_WARNING_DEG,
+    selection_scalars: Any = None,
+    active_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Đánh giá định lượng độ gập/độ dốc bề mặt cho bước nội suy KS (``AUDIT-V207R`` P2 / R-12-02).
+
+    Đo góc nhị diện (độ, bất biến ``SE(3)``) trên mọi cạnh trong vùng tác động (hoặc toàn lưới nếu không
+    truyền nguồn/``active_mask``). Đặt ``steep_surface_warning = True`` khi có cạnh với góc nhị diện
+    ``>= steep_dihedral_deg``, đồng thời tính chỉ số sai số bậc một của KS ``max(h * (1 - cos(theta/2)))``.
+    Từ chối fail-closed lưới lỗi, cạnh > 2 mặt kề, hoặc tham số không hợp lệ.
+    """
+    v, f = _distance_mesh(V, F)
+    if (isinstance(steep_dihedral_deg, (bool, np.bool_, str, bytes))
+            or not isinstance(steep_dihedral_deg, (int, float, np.integer, np.floating))
+            or not (math.isfinite(float(steep_dihedral_deg)) and 0.0 < float(steep_dihedral_deg) < 180.0)):
+        raise CrownBottomError(f"steep_dihedral_deg phải trong (0, 180), nhận {steep_dihedral_deg!r}")
+    thresh = float(steep_dihedral_deg)
+
+    if seed_vertex_ids is not None and selection_scalars is not None:
+        raise CrownBottomError("chỉ truyền tối đa một trong seed_vertex_ids hoặc selection_scalars")
+
+    if active_mask is not None:
+        act = np.asarray(active_mask, dtype=bool)
+        if act.ndim != 1 or len(act) != len(v):
+            raise CrownBottomError("active_mask phải là mảng bool 1 chiều khớp số đỉnh")
+    elif seed_vertex_ids is not None or selection_scalars is not None:
+        if (cutoff_mm is None or isinstance(cutoff_mm, (bool, np.bool_, str, bytes))
+                or not isinstance(cutoff_mm, (int, float, np.integer, np.floating))
+                or not (math.isfinite(float(cutoff_mm)) and float(cutoff_mm) > 0.0)):
+            raise CrownBottomError("cutoff_mm phải hữu hạn và > 0 khi truyền nguồn")
+        cut = float(cutoff_mm)
+        ordered = None
+        if selection_scalars is not None:
+            try:
+                mask = _selection_mask(selection_scalars)
+            except MarginLineError as exc:
+                raise CrownBottomError(str(exc)) from exc
+            if len(mask) != len(v):
+                raise CrownBottomError("one selection scalar required per vertex")
+            seeds = np.flatnonzero(mask)
+        else:
+            try:
+                raw = np.asarray(seed_vertex_ids)
+            except (TypeError, ValueError) as exc:
+                raise CrownBottomError("invalid seed IDs") from exc
+            if (raw.ndim != 1 or raw.dtype.kind not in "iu"
+                    or (not isinstance(seed_vertex_ids, np.ndarray)
+                        and any(isinstance(i, (bool, np.bool_)) for i in seed_vertex_ids))):
+                raise CrownBottomError("seed IDs must be a vector of integers")
+            seeds, first = np.unique(raw, return_index=True)
+            ordered = raw[np.sort(first)].astype(np.int64, copy=False)
+        if seeds.size == 0 or int(seeds.min()) < 0 or int(seeds.max()) >= len(v):
+            raise CrownBottomError("đỉnh nguồn rỗng hoặc ngoài phạm vi")
+        if ordered is not None and len(ordered) >= 3:
+            graph, _ = _edge_graph(v, f)
+            if np.all(graph[ordered, np.roll(ordered, -1)] > 0):
+                act = np.isfinite(_euclid_to_margin(v, v[ordered], cut))
+            else:
+                act = cKDTree(v[seeds]).query(v)[0] <= cut
+        else:
+            act = cKDTree(v[seeds]).query(v)[0] <= cut
+    else:
+        act = np.ones(len(v), dtype=bool)
+
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    fn_norm = np.linalg.norm(fn, axis=1)
+    fn = fn / fn_norm[:, None]
+
+    gu = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
+    gw = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+    opp = np.concatenate([f[:, 2], f[:, 0], f[:, 1]])
+    fid = np.concatenate([np.arange(len(f), dtype=np.int64)] * 3)
+    lo = np.minimum(gu, gw)
+    hi = np.maximum(gu, gw)
+    order = np.lexsort((hi, lo))
+    slo, shi = lo[order], hi[order]
+    diff_e = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1]) if len(order) > 1 else np.empty(0, dtype=bool)
+    starts = np.flatnonzero(np.r_[True, diff_e, True])
+    counts = np.diff(starts)
+    if np.any(counts > 2):
+        raise CrownBottomError("lưới không đa tạp: cạnh có > 2 mặt kề")
+
+    g2 = starts[:-1][counts == 2]
+    if len(g2) == 0:
+        return {
+            "steep_surface_warning": False,
+            "steep_dihedral_threshold_deg": thresh,
+            "n_active_interior_edges": 0,
+            "n_steep_edges": 0,
+            "steep_edge_fraction": 0.0,
+            "max_dihedral_deg": 0.0,
+            "max_convex_dihedral_deg": 0.0,
+            "max_concave_dihedral_deg": 0.0,
+            "max_steep_edge_length_mm": 0.0,
+            "ks_fold_error_indicator_mm": 0.0,
+            "audit_ref": "AUDIT-V207R P2 (R-12-02)",
+        }
+
+    h1 = order[g2]
+    h2 = order[g2 + 1]
+    in_act = act[gu[h1]] | act[gw[h1]]
+    h1 = h1[in_act]
+    h2 = h2[in_act]
+    n_act = int(len(h1))
+    if n_act == 0:
+        return {
+            "steep_surface_warning": False,
+            "steep_dihedral_threshold_deg": thresh,
+            "n_active_interior_edges": 0,
+            "n_steep_edges": 0,
+            "steep_edge_fraction": 0.0,
+            "max_dihedral_deg": 0.0,
+            "max_convex_dihedral_deg": 0.0,
+            "max_concave_dihedral_deg": 0.0,
+            "max_steep_edge_length_mm": 0.0,
+            "ks_fold_error_indicator_mm": 0.0,
+            "audit_ref": "AUDIT-V207R P2 (R-12-02)",
+        }
+
+    n1 = fn[fid[h1]]
+    n2 = fn[fid[h2]]
+    same_dir = gu[h1] == gu[h2]
+    if np.any(same_dir):
+        n2 = np.where(same_dir[:, None], -n2, n2)
+    dot = np.clip(np.einsum("ij,ij->i", n1, n2), -1.0, 1.0)
+    dihedral_rad = np.arccos(dot)
+    dihedral_deg = np.degrees(dihedral_rad)
+
+    scale = max(1.0, float(np.abs(v).max()))
+    conc = np.einsum("ij,ij->i", v[opp[h2]] - v[gu[h1]], n1) > 1e-12 * scale
+    elen = np.linalg.norm(v[gw[h1]] - v[gu[h1]], axis=1)
+    steep = dihedral_deg >= thresh
+    n_steep = int(np.count_nonzero(steep))
+    ks_ind = elen * (1.0 - np.cos(0.5 * dihedral_rad))
+
+    return {
+        "steep_surface_warning": bool(n_steep > 0),
+        "steep_dihedral_threshold_deg": thresh,
+        "n_active_interior_edges": n_act,
+        "n_steep_edges": n_steep,
+        "steep_edge_fraction": float(n_steep / n_act),
+        "max_dihedral_deg": float(dihedral_deg.max()),
+        "max_convex_dihedral_deg": float(dihedral_deg[~conc].max()) if np.any(~conc) else 0.0,
+        "max_concave_dihedral_deg": float(dihedral_deg[conc].max()) if np.any(conc) else 0.0,
+        "max_steep_edge_length_mm": float(elen[steep].max()) if n_steep > 0 else 0.0,
+        "ks_fold_error_indicator_mm": float(ks_ind.max()),
+        "audit_ref": "AUDIT-V207R P2 (R-12-02)",
+    }
+
+
 # --------------------------------------------------------------------------------------------------
 # Điểm gần nhất chính xác + tọa độ trọng tâm
 # --------------------------------------------------------------------------------------------------
@@ -1499,6 +1665,18 @@ def build_crown_bottom(
     if mt is not None:
         reach = max(reach, float(mt.T_mm))
     E = _input_gates(V, F, margin, params, reach)
+    steep_rep = assess_steep_surface(
+        V,
+        F,
+        steep_dihedral_deg=float(params.steep_dihedral_warning_deg),
+        active_mask=np.isfinite(E),
+    )
+    if params.fail_on_steep_surface and steep_rep["steep_surface_warning"]:
+        raise CrownBottomError(
+            f"bề mặt đáy mão gấp gắt trong vùng tác động: {steep_rep['n_steep_edges']} cạnh có góc nhị diện tới "
+            f"{steep_rep['max_dihedral_deg']:.2f}° >= {steep_rep['steep_dihedral_threshold_deg']:.2f}° "
+            "(AUDIT-V207R fail_on_steep_surface)"
+        )
     try:
         partition = _partition_margin(V, F, margin)
     except MarginLineError as exc:
@@ -1557,8 +1735,14 @@ def build_crown_bottom(
         raise CrownBottomError(f"dựng mặt trong mão thất bại (fail closed): {exc}") from exc
     _check_result_mesh("intaglio", verts, fcs, vol_in)
     ver_a = _verify_surface("intaglio", verts, fcs, V, F, f_g, None, params, grid_bound, geo_err)
+    ver_a["steep_surface_warning"] = bool(steep_rep["steep_surface_warning"])
+    ver_a["max_active_dihedral_deg"] = float(steep_rep["max_dihedral_deg"])
     env_v = env_f = None
-    verification: Dict[str, Any] = {"intaglio": ver_a}
+    verification: Dict[str, Any] = {
+        "intaglio": ver_a,
+        "steep_surface_warning": bool(steep_rep["steep_surface_warning"]),
+        "steep_surface": steep_rep,
+    }
     if mt is not None:
         phi_b = make_phi(gap_env_n, gap_max)
         try:
@@ -1585,6 +1769,8 @@ def build_crown_bottom(
         "synthetic_only": True,
         "label": "RESEARCH ONLY - KHÔNG DÙNG ĐIỀU TRỊ",
         "geodesic_error_estimate_mm": geo_err,
+        "steep_surface_warning": bool(steep_rep["steep_surface_warning"]),
+        "steep_surface_max_dihedral_deg": float(steep_rep["max_dihedral_deg"]),
         "note": "mô phỏng công thức BSR (R_G2 §1,§2,§4,§5), không phải chạy BlueSky; hằng là giá trị người gọi đặt",
     }
     return CrownBottomResult(
