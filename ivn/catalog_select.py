@@ -29,8 +29,8 @@ import math
 import numbers
 from collections.abc import Iterable as AbcIterable, Mapping, Sequence as AbcSequence
 from dataclasses import dataclass, field
-from functools import cmp_to_key
 from typing import Any, Iterable, Optional, Tuple, Union
+import unicodedata
 
 import numpy as np
 
@@ -45,13 +45,30 @@ class CatalogSelectError(CatalogError, ValueError):
     """Đầu vào không hợp lệ hoặc không có mục nào đạt - fail closed."""
 
 
+_FORBIDDEN_REF_UNICODE_CATS = frozenset({"Cf", "Cc", "Zl", "Zp", "Cs"})
+
+
 def _pos(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float)):
         raise CatalogSelectError(f"{name}: phải là số thực, nhận {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise CatalogSelectError(f"{name}: số vượt phạm vi float hữu hạn") from exc
     if not math.isfinite(v) or v <= 0.0:
         raise CatalogSelectError(f"{name}: phải là số hữu hạn > 0, nhận {value!r}")
     return v
+
+
+def _validate_item_ref(it: Any) -> str:
+    ref = getattr(it, "ref", None)
+    if (
+        type(ref) is not str
+        or not ref.strip()
+        or any(unicodedata.category(ch) in _FORBIDDEN_REF_UNICODE_CATS for ch in ref)
+    ):
+        raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+    return ref
 
 
 def _flag(value: object, name: str) -> bool:
@@ -64,8 +81,6 @@ METHOD_BSR = "bsr_euclid"
 METHOD_IVN = "ivn_maxscore"
 METHODS = (METHOD_BSR, METHOD_IVN)
 
-# Hằng số thuật toán (không lâm sàng): dung sai so sánh khi sắp (D, L) trước khi duyệt; K24 §2 (mức L3).
-_SORT_EPS_MM = 1e-4
 # Giá trị khởi tạo của "khoảng cách nhỏ nhất" (float32 lớn nhất); mục có dist >= giá trị này không bao giờ thắng.
 _FLT_MAX = 3.4028234663852886e38
 
@@ -109,12 +124,13 @@ def _select_ivn_maxscore(
     seen: set[str] = set()
     matches: list[SizeMatch] = []
     for it in items:
-        ref = getattr(it, "ref", None)
-        if not isinstance(ref, str) or not ref:
-            raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+        ref = _validate_item_ref(it)
         if ref in seen:
             raise CatalogSelectError(f"trùng ref trong catalog: {ref!r}")
         seen.add(ref)
+        comp = getattr(it, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dùng linh kiện không phải implant (pin/phụ kiện) để chọn implant")
         d = _pos(it.diameter_mm, f"{ref}.diameter_mm")
         length = _pos(it.length_mm, f"{ref}.length_mm")
         if d > d_star and not wider:
@@ -137,13 +153,9 @@ def _select_ivn_maxscore(
     return tuple(matches)
 
 
-def _cmp_dl(a: Rankable, b: Rankable) -> int:
-    """So sánh (D tăng, L tăng) với dung sai ``_SORT_EPS_MM`` trên từng thành phần."""
-    if abs(a.diameter_mm - b.diameter_mm) > _SORT_EPS_MM:
-        return -1 if a.diameter_mm < b.diameter_mm else 1
-    if abs(a.length_mm - b.length_mm) > _SORT_EPS_MM:
-        return -1 if a.length_mm < b.length_mm else 1
-    return 0
+def _dl_sort_key(it: Rankable) -> tuple[float, float]:
+    """Khóa thứ tự yếu nghiêm ngặt (strict weak ordering, bắc cầu) theo (D tăng, L tăng)."""
+    return (float(it.diameter_mm), float(it.length_mm))
 
 
 def _select_bsr_euclid(
@@ -168,20 +180,21 @@ def _select_bsr_euclid(
     seen: set[str] = set()
     pool: list[Rankable] = []
     for it in items:
-        ref = getattr(it, "ref", None)
-        if not isinstance(ref, str) or not ref:
-            raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+        ref = _validate_item_ref(it)
         if ref in seen:
             raise CatalogSelectError(f"trùng ref trong catalog: {ref!r}")
         seen.add(ref)
+        comp = getattr(it, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dùng linh kiện không phải implant (pin/phụ kiện) để chọn implant")
         _pos(it.diameter_mm, f"{ref}.diameter_mm")
         _pos(it.length_mm, f"{ref}.length_mm")
         pool.append(it)
     if not pool:
         raise CatalogSelectError("catalog rỗng")
 
-    # Bước 1: sắp (D tăng, L tăng) - sort ổn định nên mục trùng (D, L) giữ thứ tự đầu vào.
-    pool.sort(key=cmp_to_key(_cmp_dl))
+    # Bước 1: sắp (D tăng, L tăng) theo khóa bắc cầu chặt - sort ổn định nên mục trùng (D, L) giữ thứ tự đầu vào.
+    pool.sort(key=_dl_sort_key)
     # Bước 2: duyệt tuần tự; ứng viên tốt hơn chỉ khi dist < best (nghiêm ngặt), best khởi tạo FLT_MAX.
     scored = []
     for it in pool:
@@ -382,8 +395,8 @@ def _validate_optional_ref(value: Any, name: str = "catalog_ref") -> Optional[st
     if type(value) is not str:
         raise CatalogSelectError(f"{name}: phải là str thuần khi cung cấp")
     cleaned = value.strip()
-    if not cleaned:
-        raise CatalogSelectError(f"{name}: không được là chuỗi rỗng")
+    if not cleaned or any(unicodedata.category(ch) in _FORBIDDEN_REF_UNICODE_CATS for ch in cleaned):
+        raise CatalogSelectError(f"{name}: không được là chuỗi rỗng hoặc chứa ký tự điều khiển/ẩn")
     return cleaned
 
 
@@ -537,6 +550,10 @@ class ParametricImplantSpec:
             def _get(key: str, default: Any = None) -> Any:
                 return entry.get(key, default)
 
+            if "component" in entry:
+                comp = entry["component"]
+                if comp is not None and (type(comp) is not str or comp != "implant"):
+                    raise CatalogSelectError("Không dựng mesh implant từ linh kiện không phải implant")
             if "diameter_mm" not in entry or "length_mm" not in entry:
                 raise CatalogSelectError("CatalogEntry phải có diameter_mm và length_mm")
             d = _get("diameter_mm")
@@ -561,6 +578,9 @@ class ParametricImplantSpec:
             )
         if entry is None or isinstance(entry, (bool, np.bool_, int, float, str, bytes)):
             raise CatalogSelectError(f"spec_or_entry không hợp lệ: {type(entry).__name__}")
+        comp = getattr(entry, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dựng mesh implant từ linh kiện không phải implant")
         if not hasattr(entry, "diameter_mm") or not hasattr(entry, "length_mm"):
             raise CatalogSelectError("spec_or_entry phải cung cấp diameter_mm và length_mm")
         d = getattr(entry, "diameter_mm")
