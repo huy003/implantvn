@@ -81,6 +81,7 @@ class ChairsideWindow:
         outer.addWidget(self.chrome.footer.widget)
 
         right_layout.addWidget(self.chrome.welcome.widget)
+        right_layout.addWidget(self.chrome.ortho_card.widget)
         right_layout.addWidget(viewport, 1)
 
         split.addWidget(panel)

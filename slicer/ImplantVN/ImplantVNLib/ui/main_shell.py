@@ -159,6 +159,7 @@ class ImplantVNShellView:
         self.prosthetic_panel: Any = None
         self.pdf_export_button: Any = None
         self.pdf_output_dir = Path.home() / "ImplantVN_demo_reports"
+        self.drilling_sequence_provider: Optional[Callable[[], Any]] = None
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
         self._refresh_listeners: List[Callable[[], None]] = []
@@ -626,6 +627,8 @@ class ImplantVNShellView:
             self.decision_panel.clear()
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
+        if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "refresh"):
+            self.guide_window_panel.refresh()
         if self.prosthetic_panel is not None:
             self.prosthetic_panel.refresh()
         if self.chairside is not None:
@@ -966,18 +969,65 @@ class ImplantVNShellView:
         text = f"BLOCKED: {exc}"
         return text + " | " + EXPORT_BLOCKED_DEMO_VI if self.session.demo_mode else text
 
-    def _on_export_pdf(self) -> None:
+    def open_drill_protocol(self) -> bool:
+        """Open/focus the guarded Step 7 drill protocol panel (called by StudioTopBar)."""
+        if self._loading or self._closing:
+            return False
+        if self.chairside is not None and hasattr(self.chairside, "open_drill_protocol"):
+            return bool(self.chairside.open_drill_protocol())
+        if self.session is None or self.session.demo_bundle is None:
+            self._set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
+            return False
+        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked is not False:
+            self._set_status("Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC.")
+            return False
+        self._on_select_step(7)
+        if self.session.current_step != 7:
+            return False
+        guide = self.guide_export_panel
+        if guide is not None:
+            drill_avail_fn = getattr(guide, "_drill_available", None)
+            can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
+            drill_box = getattr(guide, "drill_box", None)
+            if can_drill and drill_box is not None:
+                drill_box.collapsed = False
+                refresh_drill = getattr(guide, "_refresh_drill", None)
+                if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
+                    refresh_drill()
+            elif not can_drill:
+                self._set_status(
+                    "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
+                    "(không tự kích hoạt kit mô phỏng V2-03)."
+                )
+        return True
+
+    def _on_export_pdf(self) -> Optional[Path]:
         if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
-            return
+            self._set_status("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để xuất PDF.")
+            return None
         try:
             if self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case():
                 out = self.session.export_draft_report(self.pdf_output_dir)
                 self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {out}")
+                return out
+            actor = self._actor_id()
+            seq_provider = getattr(self, "drilling_sequence_provider", None)
+            if self.session.is_real_case() and callable(seq_provider):
+                from ..logic.real_plan import export_real_report
+
+                out = export_real_report(
+                    self.session,
+                    self.pdf_output_dir,
+                    actor,
+                    drilling_sequence=seq_provider(),
+                )
             else:
-                out = self.session.export_demo_report(self.pdf_output_dir, self._actor_id())
-                self._set_status(f"Đã xuất PDF: {out}")
+                out = self.session.export_demo_report(self.pdf_output_dir, actor)
+            self._set_status(f"Đã xuất PDF: {out}")
+            return out
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
+            return None
 
     def _on_export_xnav(self) -> None:
         if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
@@ -1163,6 +1213,8 @@ class ImplantVNShellView:
         self._drop_mesh_io()
         self._refresh_timer.stop()
         self.chairside.cancel()
+        if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "dispose"):
+            self.guide_window_panel.dispose()
         self.guide_export_panel.clear_scene()
         self.reslice_measure_panel.dispose()
         self.implant_edit_panel.dispose()
@@ -1191,8 +1243,8 @@ class ImplantVNShellView:
                 self.chairside.dispose()
             else:
                 self.chairside.cancel()
-        for name in ("guide_export_panel", "prosthetic_panel", "sinus_panel", "reslice_measure_panel", "canal_panel",
-                     "implant_edit_panel"):
+        for name in ("guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
+                     "reslice_measure_panel", "canal_panel", "implant_edit_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
                 try:
@@ -1321,11 +1373,16 @@ class ImplantVNShellView:
             self.implant_edit_panel.refresh()
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
+        if self.guide_window_panel is not None and hasattr(self.guide_window_panel, "refresh"):
+            self.guide_window_panel.refresh()
         if self.prosthetic_panel is not None:
             self.prosthetic_panel.refresh()
         if self.pdf_export_button is not None:
-            self.pdf_export_button.setText("Xuất PDF Nháp (Trải nghiệm)" if demo and self.session.is_real_case()
-                                           else "Xuất báo cáo PDF (qua cổng duyệt)")
+            self.pdf_export_button.setText(
+                "Xuất PDF Nháp (Trải nghiệm)"
+                if demo and self.session.is_real_case() and not self.session.is_clinic_case()
+                else "Xuất báo cáo PDF (qua cổng duyệt)"
+            )
         self._register_real_inputs()
         if getattr(self, "real_seed_panel", None) is not None:
             self.real_seed_panel.refresh()

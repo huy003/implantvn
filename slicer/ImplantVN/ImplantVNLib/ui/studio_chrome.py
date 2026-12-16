@@ -17,7 +17,14 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
-from ..branding import BrandConfig, DEFAULT_BRAND
+from ..branding import (
+    BrandConfig,
+    DEFAULT_BRAND,
+    IMPLANT_MODULE_DESCRIPTOR,
+    ORTHO_MODULE_DESCRIPTOR,
+)
+from ..logic import chairside_export
+from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
@@ -87,6 +94,16 @@ _PRESETS_BY_KEY: Dict[str, LayoutPreset] = {p.key: p for p in STUDIO_LAYOUT_PRES
 
 
 @dataclass(frozen=True)
+class PdfActionState:
+    """Derived CS-2 fail-closed state for the 1-click TopBar PDF export button."""
+
+    enabled: bool
+    label_vi: str
+    tooltip_vi: str
+    block_reason_vi: str = ""
+
+
+@dataclass(frozen=True)
 class ChromeState:
     """Derived pure-Python presentation state for the studio shell chrome."""
 
@@ -100,6 +117,226 @@ class ChromeState:
     active_layout: str
     show_welcome: bool
     advanced_mode: bool
+    active_app: str = "implant"
+    show_ortho_card: bool = False
+    drill_enabled: bool = True
+    drill_tooltip: str = "Mở bảng trình tự mũi khoan (Bước 7)."
+    pdf_enabled: bool = False
+    pdf_label: str = "Xuất PDF"
+    pdf_tooltip: str = "Chưa mở ca: mở ca trước khi xuất báo cáo PDF."
+    pdf_block_reason: str = ""
+
+
+def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[bool]:
+    """Inspect *slicer_module* without side effects to tell if *module_key* is registered.
+
+    Returns ``True`` if confirmed installed, ``False`` if confirmed absent, or
+    ``None`` if *slicer_module* is a minimal stub lacking module-registry APIs.
+    """
+    if slicer_module is None or not module_key:
+        return False
+    util = getattr(slicer_module, "util", None)
+    names_fn = getattr(util, "moduleNames", None)
+    if callable(names_fn):
+        try:
+            names = set(names_fn())
+            return module_key in names
+        except Exception:  # noqa: BLE001 - fall through to other registries
+            pass
+    app = getattr(slicer_module, "app", None)
+    mgr_fn = getattr(app, "moduleManager", None)
+    if callable(mgr_fn):
+        try:
+            mgr = mgr_fn()
+            mod_fn = getattr(mgr, "module", None)
+            if callable(mod_fn):
+                return mod_fn(module_key) is not None
+        except Exception:  # noqa: BLE001
+            pass
+    modules_ns = getattr(slicer_module, "modules", None)
+    if modules_ns is not None:
+        return (
+            getattr(modules_ns, module_key.lower(), None) is not None
+            or getattr(modules_ns, module_key, None) is not None
+        )
+    return None
+
+
+def try_select_slicer_module(slicer_module: Any, module_key: str) -> bool:
+    """Safely switch Slicer to *module_key* via ``slicer.util.selectModule``.
+
+    Returns ``True`` only when the module is available and ``selectModule``
+    succeeds cleanly; returns ``False`` otherwise (never raises and never closes
+    the active Implant session).
+    """
+    if slicer_module is None or not module_key:
+        return False
+    installed = is_slicer_module_installed(slicer_module, module_key)
+    if installed is False:
+        return False
+    util = getattr(slicer_module, "util", None)
+    select_fn = getattr(util, "selectModule", None)
+    if not callable(select_fn):
+        return False
+    try:
+        result = select_fn(module_key)
+    except Exception:  # noqa: BLE001 - guard against missing module or --no-main-window
+        return False
+    return result is not False
+
+
+def compute_pdf_action_state(session: Any, *, actor: Optional[str] = None) -> PdfActionState:
+    """Evaluate CS-2 fail-closed export eligibility for the TopBar 1-click PDF button.
+
+    - Unloaded case, patient consultation mode, or QC intake block -> locked.
+    - Anonymized real sample in ``demo`` mode (never ``LOCAL_CLINIC_CBCT``) ->
+      1-click draft PDF enabled once an implant pose exists.
+    - ``LOCAL_CLINIC_CBCT`` (in ANY mode), ``audit`` mode (``demo_mode=False``),
+      or phantom reports -> require real human clinician actor, Steps 1..9
+      approved (``can_export_report``), matching Step 8 decision pose, zero
+      missing Step 9 items, and passing safety checks.
+    """
+    if session is None or getattr(session, "demo_bundle", None) is None:
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Chưa mở ca: mở ca mẫu hoặc ca phòng khám trước khi xuất PDF.",
+            block_reason_vi="Chưa mở ca.",
+        )
+
+    layers = getattr(session, "layers", None)
+    layer_mode = getattr(layers, "mode", None)
+    if layer_mode is not None and layer_mode != "clinician":
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Chỉ xuất PDF trong chế độ Bác sĩ (chế độ Tư vấn chỉ đọc).",
+            block_reason_vi="Chế độ Tư vấn chỉ đọc: khóa xuất PDF.",
+        )
+
+    gate = getattr(session, "gate", None)
+    if bool(getattr(gate, "is_intake_blocked", False)):
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Hồ sơ đang bị khóa QC đầu vào: không thể xuất PDF.",
+            block_reason_vi="Hồ sơ bị khóa QC đầu vào.",
+        )
+
+    bundle = getattr(session, "demo_bundle", None)
+    is_clinic = chairside_export.is_clinic_case(session)
+    is_real_fn = getattr(session, "is_real_case", None)
+    is_real = bool(is_real_fn()) if callable(is_real_fn) else bool(getattr(bundle, "is_real", False))
+    demo_mode = bool(getattr(session, "demo_mode", False))
+    pose_fn = getattr(session, "current_real_pose", None)
+
+    if demo_mode and is_real and not is_clinic:
+        pose = pose_fn() if callable(pose_fn) else None
+        if pose is None:
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF nháp",
+                tooltip_vi="Mở Bước 7 để đặt vị trí implant trước khi xuất PDF nháp.",
+                block_reason_vi="Chưa có vị trí implant ở Bước 7.",
+            )
+        return PdfActionState(
+            enabled=True,
+            label_vi="Xuất PDF nháp",
+            tooltip_vi="Xuất báo cáo PDF nháp (Trải nghiệm · ESTIMATED) qua cổng MainShell.",
+        )
+
+    # CS-2 mandatory approval path: clinic case (demo or audit), audit mode, or phantom.
+    if is_ai_actor(actor):
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Khóa xuất PDF (CS-2): cần mã bác sĩ thật (chặn actor AI hoặc rỗng).",
+            block_reason_vi="Cần mã bác sĩ thật để xuất PDF (chặn actor AI/rỗng).",
+        )
+
+    can_export_fn = getattr(gate, "can_export_report", None)
+    if not (callable(can_export_fn) and bool(can_export_fn())):
+        return PdfActionState(
+            enabled=False,
+            label_vi="Xuất PDF",
+            tooltip_vi="Khóa xuất PDF (CS-2): cần hoàn tất và duyệt đủ Bước 1–9.",
+            block_reason_vi="Chưa duyệt đủ Bước 1–9 (CS-2): khóa xuất PDF.",
+        )
+
+    if is_real:
+        pose = pose_fn() if callable(pose_fn) else None
+        if pose is None:
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF",
+                tooltip_vi="Khóa xuất PDF (CS-2): thiếu vị trí implant ở Bước 7/8.",
+                block_reason_vi="Thiếu vị trí implant hợp lệ ở Bước 7/8.",
+            )
+        try:
+            plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
+            chairside_export.require_plan_matches_approved(session, plan)
+        except WorkflowGateError as exc:
+            msg = str(exc)
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF",
+                tooltip_vi=f"Khóa xuất PDF (CS-2): {msg}",
+                block_reason_vi=msg,
+            )
+        missing_fn = getattr(session, "real_missing", None)
+        if callable(missing_fn):
+            try:
+                missing = missing_fn(9)
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                return PdfActionState(
+                    enabled=False,
+                    label_vi="Xuất PDF",
+                    tooltip_vi="Khóa xuất PDF (CS-2): không kiểm tra được điều kiện Bước 9.",
+                    block_reason_vi=f"Không kiểm tra được điều kiện Bước 9: {exc}",
+                )
+            if missing:
+                detail = "; ".join(str(m) for m in missing)
+                return PdfActionState(
+                    enabled=False,
+                    label_vi="Xuất PDF",
+                    tooltip_vi=f"Khóa xuất PDF (CS-2): thiếu dữ liệu Bước 9 ({detail}).",
+                    block_reason_vi=f"Thiếu dữ liệu Bước 9: {detail}",
+                )
+    else:
+        hand_edited_fn = getattr(session, "plan_is_hand_edited", None)
+        if callable(hand_edited_fn) and bool(hand_edited_fn()):
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF",
+                tooltip_vi="Khóa xuất PDF: vị trí đã chỉnh tay chưa khớp PDF dựng sẵn.",
+                block_reason_vi="Vị trí implant đã chỉnh tay chưa khớp PDF dựng sẵn.",
+            )
+
+    safety_fn = getattr(session, "plan_safety_blocker", None)
+    if callable(safety_fn):
+        try:
+            blocker = safety_fn()
+        except Exception as exc:  # noqa: BLE001 - fail closed on safety error
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF",
+                tooltip_vi="Khóa xuất PDF (CS-2): lỗi kiểm tra an toàn vị trí implant.",
+                block_reason_vi=f"Lỗi kiểm tra an toàn: {exc}",
+            )
+        if blocker:
+            msg = str(blocker)
+            return PdfActionState(
+                enabled=False,
+                label_vi="Xuất PDF",
+                tooltip_vi=f"Khóa xuất PDF (CS-2): {msg}",
+                block_reason_vi=msg,
+            )
+
+    return PdfActionState(
+        enabled=True,
+        label_vi="Xuất PDF",
+        tooltip_vi="Xuất báo cáo PDF phẫu thuật (đã duyệt Bước 1–9 · kèm xác thực EKB).",
+    )
 
 
 def resolve_layout_preset(preset_key: str) -> LayoutPreset:
@@ -177,11 +414,25 @@ def compute_chrome_state(
     advanced: bool = False,
     layout_key: str = "FourUp",
     brand: BrandConfig = DEFAULT_BRAND,
+    active_app: str = "implant",
+    show_ortho_card: bool = False,
+    actor: Optional[str] = None,
 ) -> ChromeState:
     """Compute all PHI-safe strings and visibility flags for the studio chrome."""
     preset = resolve_layout_preset(layout_key)
     case_status = format_case_status(session)
     show_welcome = should_show_welcome(session)
+    pdf_state = compute_pdf_action_state(session, actor=actor)
+    layers = getattr(session, "layers", None) if session is not None else None
+    is_readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    drill_enabled = not is_readonly
+    if is_readonly:
+        drill_tooltip = "Chỉ mở Bảng khoan trong chế độ Bác sĩ (chế độ Tư vấn chỉ đọc)."
+    elif show_welcome:
+        drill_tooltip = "Mở bảng trình tự mũi khoan (chưa mở ca — bấm để xem hướng dẫn)."
+    else:
+        drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7)."
+    app_key = "ortho" if str(active_app).strip().lower() == "ortho" else "implant"
     return ChromeState(
         window_title=brand.window_title_for(case_status),
         topbar_title=brand.topbar_title,
@@ -193,6 +444,14 @@ def compute_chrome_state(
         active_layout=preset.key,
         show_welcome=show_welcome,
         advanced_mode=bool(advanced),
+        active_app=app_key,
+        show_ortho_card=bool(show_ortho_card),
+        drill_enabled=drill_enabled,
+        drill_tooltip=drill_tooltip,
+        pdf_enabled=pdf_state.enabled,
+        pdf_label=pdf_state.label_vi,
+        pdf_tooltip=pdf_state.tooltip_vi,
+        pdf_block_reason=pdf_state.block_reason_vi,
     )
 
 
@@ -274,6 +533,66 @@ QPushButton#dibixActionBtn, QPushButton#dibixModeToggle {{
 QPushButton#dibixActionBtn:hover, QPushButton#dibixModeToggle:hover {{
     background-color: #263449;
     border-color: {p['accent_hover']};
+}}
+QPushButton#dibixActionBtn:disabled {{
+    background-color: #131c2e;
+    color: #64748b;
+    border-color: #1e293b;
+}}
+QPushButton#dibixAppBtn {{
+    color: {p['text_secondary']};
+    background-color: {p['bg_input']};
+    border: 1px solid {p['border']};
+    border-radius: 4px;
+    padding: 4px 8px;
+    min-height: 26px;
+    font-weight: 600;
+    font-size: 11px;
+}}
+QPushButton#dibixAppBtn:hover {{
+    background-color: #263449;
+    border-color: {p['accent_hover']};
+    color: #ffffff;
+}}
+QPushButton#dibixAppBtn:checked {{
+    background-color: {p['accent']};
+    border: 1px solid {p['border_focus']};
+    color: #ffffff;
+}}
+QPushButton#dibixPdfBtn {{
+    color: #ffffff;
+    background-color: {p['accent_active']};
+    border: 1px solid {p['border_focus']};
+    border-radius: 4px;
+    padding: 4px 10px;
+    min-height: 26px;
+    font-weight: bold;
+    font-size: 11px;
+}}
+QPushButton#dibixPdfBtn:hover {{
+    background-color: {p['accent_hover']};
+}}
+QPushButton#dibixPdfBtn:disabled {{
+    background-color: #131c2e;
+    color: #64748b;
+    border: 1px solid #1e293b;
+}}
+QFrame#DibixOrthoCard {{
+    background-color: {p['bg_elevated']};
+    border-bottom: 1px solid {p['border_focus']};
+}}
+QLabel#dibixOrthoTitle {{
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: bold;
+}}
+QLabel#dibixOrthoDesc {{
+    color: {p['text_secondary']};
+    font-size: 12px;
+}}
+QLabel#dibixOrthoStatus {{
+    color: #fcd34d;
+    font-size: 11px;
 }}
 QPushButton#dibixModeToggle:checked {{
     background-color: #1e3a8a;
@@ -417,7 +736,7 @@ def _require_qt(qt_module: Any) -> Any:
 
 
 class StudioTopBar:
-    """Clinical top bar: brand identity, PHI-safe case badge, layouts, mode, research pill."""
+    """Clinical top bar: brand identity, Implant|Ortho switcher, PHI-safe badge, layouts, 1-click drill/PDF, mode."""
 
     def __init__(
         self,
@@ -426,6 +745,9 @@ class StudioTopBar:
         on_select_layout: Optional[Callable[[str], None]] = None,
         on_toggle_mode: Optional[Callable[[bool], None]] = None,
         on_change_case: Optional[Callable[[], None]] = None,
+        on_select_app: Optional[Callable[[str], None]] = None,
+        on_open_drill: Optional[Callable[[], None]] = None,
+        on_export_pdf: Optional[Callable[[], None]] = None,
         qt_module: Any = None,
     ) -> None:
         q = _require_qt(qt_module)
@@ -434,6 +756,9 @@ class StudioTopBar:
         self._on_select_layout = on_select_layout
         self._on_toggle_mode = on_toggle_mode
         self._on_change_case = on_change_case
+        self._on_select_app = on_select_app
+        self._on_open_drill = on_open_drill
+        self._on_export_pdf = on_export_pdf
         self._syncing = False
 
         self.widget = q.QFrame()
@@ -441,12 +766,25 @@ class StudioTopBar:
         self.widget.setFixedHeight(44)
         row = q.QHBoxLayout(self.widget)
         row.setContentsMargins(10, 4, 10, 4)
-        row.setSpacing(8)
+        row.setSpacing(6)
 
         self.brand_label = q.QLabel(brand.topbar_title)
         self.brand_label.setObjectName("dibixBrandLabel")
         self.brand_label.setToolTip(f"{brand.studio_name} — {brand.tagline} ({brand.publisher})")
         row.addWidget(self.brand_label)
+
+        self.app_buttons: Dict[str, Any] = {}
+        for desc in brand.app_descriptors:
+            app_btn = q.QPushButton(desc.display_name)
+            app_btn.setObjectName("dibixAppBtn")
+            app_btn.setCheckable(True)
+            app_btn.setChecked(desc.app_id == "implant")
+            app_btn.setToolTip(f"{desc.display_name} ({desc.module_key}) — {desc.description_vi}")
+            app_btn.clicked.connect(lambda _checked=False, aid=desc.app_id: self._handle_app_click(aid))
+            row.addWidget(app_btn)
+            self.app_buttons[desc.app_id] = app_btn
+        self.implant_app_btn = self.app_buttons["implant"]
+        self.ortho_app_btn = self.app_buttons["ortho"]
 
         self.case_status_label = q.QLabel("Chưa mở ca")
         self.case_status_label.setObjectName("dibixCaseStatus")
@@ -465,6 +803,19 @@ class StudioTopBar:
             self.layout_buttons[preset.key] = btn
 
         row.addStretch(1)
+
+        self.drill_btn = q.QPushButton("Bảng khoan")
+        self.drill_btn.setObjectName("dibixActionBtn")
+        self.drill_btn.setToolTip("Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7).")
+        self.drill_btn.clicked.connect(lambda _checked=False: self._handle_open_drill())
+        row.addWidget(self.drill_btn)
+
+        self.pdf_btn = q.QPushButton("Xuất PDF")
+        self.pdf_btn.setObjectName("dibixPdfBtn")
+        self.pdf_btn.setEnabled(False)
+        self.pdf_btn.setToolTip("Chưa mở ca: mở ca mẫu hoặc ca phòng khám trước khi xuất PDF.")
+        self.pdf_btn.clicked.connect(lambda _checked=False: self._handle_export_pdf())
+        row.addWidget(self.pdf_btn)
 
         self.mode_toggle_btn = q.QPushButton(format_mode_button_text(False))
         self.mode_toggle_btn.setObjectName("dibixModeToggle")
@@ -486,6 +837,12 @@ class StudioTopBar:
         )
         row.addWidget(self.research_badge)
 
+    def _handle_app_click(self, app_id: str) -> None:
+        if self._syncing:
+            return
+        if self._on_select_app is not None:
+            self._on_select_app(app_id)
+
     def _handle_layout_click(self, preset_key: str) -> None:
         if self._syncing:
             return
@@ -502,6 +859,14 @@ class StudioTopBar:
         if self._on_change_case is not None:
             self._on_change_case()
 
+    def _handle_open_drill(self) -> None:
+        if self._on_open_drill is not None:
+            self._on_open_drill()
+
+    def _handle_export_pdf(self) -> None:
+        if self._on_export_pdf is not None:
+            self._on_export_pdf()
+
     def apply_state(self, state: ChromeState) -> None:
         self._syncing = True
         try:
@@ -510,10 +875,76 @@ class StudioTopBar:
             self.research_badge.setText(state.research_badge)
             self.mode_toggle_btn.setChecked(state.advanced_mode)
             self.mode_toggle_btn.setText(state.mode_label)
+            for aid, btn in self.app_buttons.items():
+                btn.setChecked(aid == state.active_app)
             for key, btn in self.layout_buttons.items():
                 btn.setChecked(key == state.active_layout)
+            self.drill_btn.setEnabled(state.drill_enabled)
+            self.drill_btn.setToolTip(state.drill_tooltip)
+            self.pdf_btn.setEnabled(state.pdf_enabled)
+            self.pdf_btn.setText(state.pdf_label)
+            self.pdf_btn.setToolTip(state.pdf_tooltip)
         finally:
             self._syncing = False
+
+
+class StudioOrthoCard:
+    """PHI-safe integration-readiness card shown when CephVN is not installed in Slicer."""
+
+    def __init__(
+        self,
+        *,
+        brand: BrandConfig = DEFAULT_BRAND,
+        on_return_implant: Optional[Callable[[], None]] = None,
+        qt_module: Any = None,
+    ) -> None:
+        q = _require_qt(qt_module)
+        self.brand = brand
+        self._on_return_implant = on_return_implant
+
+        ortho_desc = brand.app_descriptors[1]
+        self.widget = q.QFrame()
+        self.widget.setObjectName("DibixOrthoCard")
+        layout = q.QVBoxLayout(self.widget)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(6)
+
+        self.title_label = q.QLabel(
+            f"{ortho_desc.display_name} ({ortho_desc.module_key}) — {ortho_desc.status_vi}"
+        )
+        self.title_label.setObjectName("dibixOrthoTitle")
+        layout.addWidget(self.title_label)
+
+        self.description_label = q.QLabel(ortho_desc.description_vi)
+        self.description_label.setObjectName("dibixOrthoDesc")
+        self.description_label.setWordWrap(True)
+        layout.addWidget(self.description_label)
+
+        self.status_label = q.QLabel(
+            f"Mô-đun {ortho_desc.module_key} chưa được cài đặt trong phiên 3D Slicer hiện tại. "
+            f"Phiên {brand.implant_module} và trạng thái ca đang mở vẫn được giữ nguyên 100%."
+        )
+        self.status_label.setObjectName("dibixOrthoStatus")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        actions = q.QHBoxLayout()
+        actions.setSpacing(8)
+        self.return_implant_btn = q.QPushButton(f"Quay lại {brand.implant_module}")
+        self.return_implant_btn.setObjectName("dibixWelcomePrimary")
+        self.return_implant_btn.clicked.connect(lambda _c=False: self._handle_return())
+        actions.addWidget(self.return_implant_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+        self.widget.setVisible(False)
+
+    def _handle_return(self) -> None:
+        if self._on_return_implant is not None:
+            self._on_return_implant()
+
+    def apply_state(self, state: ChromeState) -> None:
+        self.widget.setVisible(state.show_ortho_card)
 
 
 class StudioWelcomeBanner:
@@ -638,6 +1069,8 @@ class StudioChrome:
         self.slicer = slicer_module
         self.brand = brand
         self.active_layout_key = "FourUp"
+        self.active_app_id = "implant"
+        self._show_ortho_card = False
         self._disposed = False
 
         if hasattr(self.window, "setObjectName"):
@@ -650,12 +1083,20 @@ class StudioChrome:
             on_select_layout=self.set_layout,
             on_toggle_mode=self.set_advanced_mode,
             on_change_case=self.open_case_picker,
+            on_select_app=self.select_app,
+            on_open_drill=self.open_drill_protocol,
+            on_export_pdf=self.export_pdf,
             qt_module=qt_module,
         )
         self.welcome = StudioWelcomeBanner(
             brand=brand,
             on_open_sample=self._open_sample,
             on_open_clinic=self._open_clinic,
+            qt_module=qt_module,
+        )
+        self.ortho_card = StudioOrthoCard(
+            brand=brand,
+            on_return_implant=lambda: self.select_app("implant"),
             qt_module=qt_module,
         )
         self.footer = StudioFooter(brand=brand, qt_module=qt_module)
@@ -723,6 +1164,85 @@ class StudioChrome:
             clinic_fn()
         self.sync()
 
+    def _actor_id(self) -> Optional[str]:
+        fn = getattr(self.shell, "_actor_id", None)
+        if callable(fn):
+            try:
+                return str(fn())
+            except Exception:  # noqa: BLE001
+                return ""
+        return None
+
+    def select_app(self, app_id: str) -> str:
+        """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (CephVN).
+
+        Never closes the active Implant case or mutates ``ReviewGraph``.
+        """
+        key = str(app_id).strip().lower()
+        if key not in ("implant", "ortho"):
+            raise ValueError(f"Unknown studio app_id {app_id!r}; expected 'implant' or 'ortho'")
+        if self._disposed:
+            return self.active_app_id
+        if key == "implant":
+            if self.active_app_id == "ortho":
+                try_select_slicer_module(self.slicer, IMPLANT_MODULE_DESCRIPTOR.module_key)
+            self.active_app_id = "implant"
+            self._show_ortho_card = False
+            self.sync()
+            return "implant"
+
+        switched = try_select_slicer_module(self.slicer, ORTHO_MODULE_DESCRIPTOR.module_key)
+        self.active_app_id = "ortho"
+        self._show_ortho_card = not switched
+        self.sync()
+        return "ortho_module" if switched else "ortho_placeholder"
+
+    def open_drill_protocol(self) -> bool:
+        """1-click Bảng khoan routed through MainShell / ChairsidePanel without mutating ReviewGraph."""
+        if self._disposed:
+            return False
+        if self.active_app_id != "implant":
+            self.select_app("implant")
+        open_fn = getattr(self.shell, "open_drill_protocol", None)
+        if callable(open_fn):
+            ok = bool(open_fn())
+            self.sync()
+            return ok
+        chairside = getattr(self.shell, "chairside", None)
+        chair_fn = getattr(chairside, "open_drill_protocol", None)
+        if callable(chair_fn):
+            ok = bool(chair_fn())
+            self.sync()
+            return ok
+        set_status = getattr(self.shell, "_set_status", None)
+        if callable(set_status):
+            set_status("Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan.")
+        self.sync()
+        return False
+
+    def export_pdf(self) -> Any:
+        """1-click Xuất PDF routed through MainShell._on_export_pdf with CS-2 fail-closed guard."""
+        if self._disposed:
+            return None
+        session = getattr(self.shell, "session", None)
+        pdf_state = compute_pdf_action_state(session, actor=self._actor_id())
+        if not pdf_state.enabled:
+            set_status = getattr(self.shell, "_set_status", None)
+            if callable(set_status):
+                set_status(f"BLOCKED: {pdf_state.block_reason_vi}")
+            self.sync()
+            return None
+        export_fn = getattr(self.shell, "_on_export_pdf", None)
+        if not callable(export_fn):
+            set_status = getattr(self.shell, "_set_status", None)
+            if callable(set_status):
+                set_status("BLOCKED: Không tìm thấy cổng xuất PDF của MainShell.")
+            self.sync()
+            return None
+        result = export_fn()
+        self.sync()
+        return result
+
     def sync(self) -> ChromeState:
         session = getattr(self.shell, "session", None)
         state = compute_chrome_state(
@@ -730,6 +1250,9 @@ class StudioChrome:
             advanced=self._advanced_checked(),
             layout_key=self.active_layout_key,
             brand=self.brand,
+            active_app=self.active_app_id,
+            show_ortho_card=self._show_ortho_card,
+            actor=self._actor_id(),
         )
         if not self._disposed:
             if hasattr(self.window, "setWindowTitle"):
@@ -742,6 +1265,7 @@ class StudioChrome:
                     combo.findData("real_upper") >= 0,
                 )
             self.welcome.apply_state(state)
+            self.ortho_card.apply_state(state)
             self.footer.apply_state(state)
         return state
 
@@ -764,18 +1288,23 @@ class StudioChrome:
 __all__ = [
     "ChromeState",
     "LayoutPreset",
+    "PdfActionState",
     "STUDIO_DARK_PALETTE",
     "STUDIO_DARK_QSS",
     "STUDIO_LAYOUT_PRESETS",
     "StudioChrome",
     "StudioFooter",
+    "StudioOrthoCard",
     "StudioTopBar",
     "StudioWelcomeBanner",
     "apply_slicer_layout",
     "build_studio_qss",
     "compute_chrome_state",
+    "compute_pdf_action_state",
     "format_case_status",
     "format_mode_button_text",
+    "is_slicer_module_installed",
     "resolve_layout_preset",
     "should_show_welcome",
+    "try_select_slicer_module",
 ]

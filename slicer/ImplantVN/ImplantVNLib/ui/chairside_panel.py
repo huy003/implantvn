@@ -325,6 +325,77 @@ class ChairsidePanel:
         page = 2 if step == 2 and self.page == 2 else page_for_step(step)
         self.go(page, step)
 
+    def open_drill_protocol(self) -> bool:
+        """1-click Bảng khoan entry point: open/focus Step 7 drill protocol safely."""
+        s, shell = self.session, self.shell
+        if getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        if s is None or getattr(s, "demo_bundle", None) is None:
+            msg = "Chưa mở ca: hãy mở ca mẫu hoặc ca phòng khám trước khi xem Bảng khoan."
+            self.show_message(msg)
+            if callable(getattr(shell, "_set_status", None)):
+                shell._set_status(msg)
+            return False
+        if s.layers.mode != "clinician" or s.gate.is_intake_blocked is not False:
+            msg = "Bảng khoan chỉ khả dụng ở chế độ bác sĩ khi hồ sơ không bị khóa QC."
+            self.show_message(msg)
+            if callable(getattr(shell, "_set_status", None)):
+                shell._set_status(msg)
+            return False
+        advanced = getattr(self, "advanced", None)
+        adv_checked = getattr(advanced, "checked", False)
+        is_advanced = bool(adv_checked() if callable(adv_checked) else adv_checked)
+        if is_advanced:
+            shell._on_select_step(7)
+            if s.current_step != 7:
+                return False
+        else:
+            origin = self.page
+            self.open_tool(7)
+            if self.tool != 7 or s.current_step != 7:
+                return False
+            self.page = origin
+        guide = getattr(shell, "guide_export_panel", None)
+        if guide is None:
+            self.refresh()
+            return True
+        drill_avail_fn = getattr(guide, "_drill_available", None)
+        can_drill = bool(drill_avail_fn()) if callable(drill_avail_fn) else False
+        drill_box = getattr(guide, "drill_box", None)
+        drill_kit = getattr(guide, "drill_kit", None)
+        if not can_drill:
+            msg = (
+                "Đã mở Bước 7 · Bảng khoan: ca phòng khám / kiểm định cần bộ kit hãng đã đối chiếu "
+                "(không tự kích hoạt kit mô phỏng V2-03)."
+            )
+            self.show_message(msg)
+            if callable(getattr(shell, "_set_status", None)):
+                shell._set_status(msg)
+            self.refresh()
+            return True
+        if drill_box is not None:
+            self._quick_box = drill_box
+            drill_box.collapsed = False
+            refresh_drill = getattr(guide, "_refresh_drill", None)
+            if callable(refresh_drill) and getattr(guide, "drill_panel", None) is None:
+                refresh_drill()
+        self.refresh()
+        focus_target = drill_kit if drill_kit is not None else drill_box
+        if focus_target is not None and hasattr(focus_target, "setFocus"):
+            focus_target.setFocus()
+        try:
+            import qt
+
+            def reveal():
+                if not getattr(shell, "_closing", False) and focus_target is not None and hasattr(self, "scroll"):
+                    self.scroll.ensureWidgetVisible(focus_target)
+
+            if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
+                qt.QTimer.singleShot(0, reveal)
+        except Exception:  # noqa: BLE001 - headless environments without Qt
+            pass
+        return True
+
     def go(self, page, tool=None):
         """One guarded selection, including the two views of the same S7."""
         s, shell = self.session, self.shell

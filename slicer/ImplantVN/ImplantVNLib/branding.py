@@ -13,6 +13,22 @@ from typing import Optional, Tuple
 
 
 @dataclass(frozen=True)
+class StudioAppDescriptor:
+    """Immutable descriptor for an application module inside DIBIX Studio.
+
+    Separates user-facing brand labels from technical Slicer module keys so
+    the top bar can switch between ecosystem modules without embedding PHI.
+    """
+
+    app_id: str
+    display_name: str
+    module_key: str
+    description_vi: str
+    available_by_default: bool = False
+    status_vi: str = ""
+
+
+@dataclass(frozen=True)
 class BrandConfig:
     """Immutable branding definition for the desktop dental studio shell."""
 
@@ -53,6 +69,34 @@ class BrandConfig:
             self.ai_module,
         )
 
+    @property
+    def app_descriptors(self) -> Tuple[StudioAppDescriptor, ...]:
+        """Descriptors for the top-bar ecosystem switcher (Implant | Ortho)."""
+        return (
+            StudioAppDescriptor(
+                app_id="implant",
+                display_name=self.implant_module,
+                module_key="ImplantVN",
+                description_vi=(
+                    "Lập kế hoạch cấy ghép implant 3D, phân tích giải phẫu và máng phẫu thuật "
+                    "(nguyên mẫu nghiên cứu)."
+                ),
+                available_by_default=True,
+                status_vi="Đang hoạt động",
+            ),
+            StudioAppDescriptor(
+                app_id="ortho",
+                display_name=self.ortho_module,
+                module_key="CephVN",
+                description_vi=(
+                    "Phân tích đo sọ (Cephalometry) & lập kế hoạch chỉnh nha trong hệ sinh thái "
+                    f"{self.studio_name} (nguyên mẫu nghiên cứu)."
+                ),
+                available_by_default=False,
+                status_vi="Sẵn sàng tích hợp mô-đun CephVN",
+            ),
+        )
+
     def window_title_for(self, safe_case_label: Optional[str] = None) -> str:
         """Return a PHI-safe window title with an optional allowlisted case label."""
         if not safe_case_label or safe_case_label == "Chưa mở ca":
@@ -61,6 +105,10 @@ class BrandConfig:
 
 
 DEFAULT_BRAND = BrandConfig()
+
+IMPLANT_MODULE_DESCRIPTOR = DEFAULT_BRAND.app_descriptors[0]
+ORTHO_MODULE_DESCRIPTOR = DEFAULT_BRAND.app_descriptors[1]
+STUDIO_APP_DESCRIPTORS: Tuple[StudioAppDescriptor, ...] = DEFAULT_BRAND.app_descriptors
 
 
 def get_brand() -> BrandConfig:
@@ -71,5 +119,9 @@ def get_brand() -> BrandConfig:
 __all__ = [
     "BrandConfig",
     "DEFAULT_BRAND",
+    "IMPLANT_MODULE_DESCRIPTOR",
+    "ORTHO_MODULE_DESCRIPTOR",
+    "STUDIO_APP_DESCRIPTORS",
+    "StudioAppDescriptor",
     "get_brand",
 ]
