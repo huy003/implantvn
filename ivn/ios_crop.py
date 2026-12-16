@@ -20,6 +20,7 @@ from ivn.ios_close import CropROI, IOSCloseError
 
 FLAT_BASE_MARKER = "đáy phẳng không khả thi"
 _MAX_DEPTH_SWEEP_STEPS = 10_000
+_MIN_DEPTH_STEP_MM = 1e-6
 
 
 def _crop_pos_float(val: Any, name: str) -> float:
@@ -170,10 +171,12 @@ class CropPreset:
             lo = _crop_pos_float(self.depth_min_mm, "CropPreset.depth_min_mm")
             hi = _crop_pos_float(self.depth_max_mm, "CropPreset.depth_max_mm")
             st = _crop_pos_float(self.depth_step_mm, "CropPreset.depth_step_mm")
-            if not (0.0 < lo <= d0 <= hi) or st <= 0.0:
-                raise IOSCloseError("CropPreset: cần 0 < depth_min_mm <= depth_mm <= depth_max_mm và depth_step_mm > 0")
+            if not (0.0 < lo <= d0 <= hi) or st < _MIN_DEPTH_STEP_MM:
+                raise IOSCloseError(
+                    "CropPreset: cần 0 < depth_min_mm <= depth_mm <= depth_max_mm và depth_step_mm >= 1e-6"
+                )
             with np.errstate(over="ignore", divide="ignore"):
-                n_steps = (hi - lo) / st
+                n_steps = ((hi - lo) + 2e-9) / st
             if not math.isfinite(n_steps) or n_steps > _MAX_DEPTH_SWEEP_STEPS:
                 raise IOSCloseError("CropPreset: depth_step_mm quá nhỏ gây vượt giới hạn bước quét")
             object.__setattr__(self, "depth_min_mm", lo)
@@ -289,12 +292,16 @@ def depth_sweep(preset: CropPreset) -> list:
     lo = _crop_pos_float(preset.depth_min_mm, "depth_min_mm")
     hi = _crop_pos_float(preset.depth_max_mm, "depth_max_mm")
     st = _crop_pos_float(preset.depth_step_mm, "depth_step_mm")
-    if not (0.0 < lo <= d0 <= hi) or st <= 0.0:
-        raise IOSCloseError("depth_sweep: cần 0 < depth_min_mm <= depth_mm <= depth_max_mm và depth_step_mm > 0")
+    if not (0.0 < lo <= d0 <= hi) or st < _MIN_DEPTH_STEP_MM:
+        raise IOSCloseError(
+            "depth_sweep: cần 0 < depth_min_mm <= depth_mm <= depth_max_mm và depth_step_mm >= 1e-6"
+        )
     with np.errstate(over="ignore", divide="ignore"):
-        max_steps = (hi - lo) / st
+        max_steps = ((hi - lo) + 2e-9) / st
     if not math.isfinite(max_steps) or max_steps > _MAX_DEPTH_SWEEP_STEPS:
         raise IOSCloseError("depth_sweep: depth_step_mm quá nhỏ gây vượt giới hạn bước quét")
+    if lo == hi:
+        return [d0]
     out = [d0]
     for k in range(1, _MAX_DEPTH_SWEEP_STEPS + 2):
         added = False
@@ -328,9 +335,16 @@ def rim_up(vertices: Any, faces: Any, up_hint_lps: Sequence[float]) -> Optional[
         raise
     except (TypeError, ValueError, OverflowError):
         raise IOSCloseError("faces không hợp lệ") from None
+    if f_in.ndim != 2 or f_in.shape[1] != 3:
+        raise IOSCloseError("faces phải có shape (M, 3)")
+    if f_in.shape[0] > 0:
+        if v_in.shape[0] < 1 or int(f_in.min()) < 0 or int(f_in.max()) >= v_in.shape[0]:
+            raise IOSCloseError("chỉ số đỉnh trong faces nằm ngoài phạm vi vertices")
     hint = _crop_float_array(up_hint_lps, "up_hint_lps")
     if hint.shape != (3,):
         raise IOSCloseError("up_hint_lps cần đúng 3 số thực")
+    if f_in.shape[0] == 0:
+        return None
     v, f, _ = _weld_exact(v_in, f_in)
     loops = boundary_loops(f, v.shape[0])
     if not loops:

@@ -12,6 +12,8 @@ Không dữ liệu định danh: `case_ref` là mã giả danh; các khóa như 
 """
 from __future__ import annotations
 
+import copy
+import errno
 import hashlib
 import json
 import math
@@ -46,7 +48,7 @@ DEFAULT_CASE_KB_FILENAME = "ekb.jsonl"
 _CASE_REF = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 _CASE_DIR_ID_RE = re.compile(r"\AIVN-[A-Z0-9]+(?:-[A-Z0-9]+)*\Z")
 _CASE_KB_FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -162,34 +164,34 @@ _CLINICIAN_TITLE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _SUPP_F06_HU_GV_RE = re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]{0,3}[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\u00b7\u2022*:|~+]{1,3}[uv]\.?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SUPP_F06_D_CLASS_RE = re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]{0,4}[1-5](?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SUPP_F06_VN_GREY_RE = re.compile(
     r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
 )
 _SUPP_DICOM_TAG_RE = re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;:/_-]\s*[0-9a-f]{4}\s*\)"
+    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
     r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_:-]?[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_:-]?(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_:-]?(?:000[de]|0010)|0032[\s_:-]?1032|0038[\s_:-]?0010)(?![0-9a-f])",
+    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
+    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
     re.IGNORECASE,
 )
 _SUPP_SPACED_PHI_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"d[\W_]{1,3}o[\W_]{1,3}b"
-    r"|m[\W_]{1,3}r[\W_]{1,3}n"
-    r"|c[\W_]{1,3}c[\W_]{1,3}c[\W_]{1,3}d"
-    r"|c[\W_]{1,3}m[\W_]{1,3}n[\W_]{1,3}d"
-    r"|s[\W_]{1,3}d[\W_]{1,3}t"
-    r"|s[\W_]{1,3}s[\W_]{1,3}n"
-    r"|b[\W_]{1,3}h[\W_]{1,3}y[\W_]{1,3}t"
+    r"d[\W_]+o[\W_]+b"
+    r"|m[\W_]+r[\W_]+n"
+    r"|c[\W_]+c[\W_]+c[\W_]+d"
+    r"|c[\W_]+m[\W_]+n[\W_]+d"
+    r"|s[\W_]+d[\W_]+t"
+    r"|s[\W_]+s[\W_]+n"
+    r"|b[\W_]+h[\W_]+y[\W_]+t"
     r")(?![a-z0-9])"
 )
 _VN_SURNAMES_TC = (
@@ -197,6 +199,15 @@ _VN_SURNAMES_TC = (
 )
 _VN_MIDDLES_TC = (
     r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
+)
+_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
+_VN_SURNAMES_NO_DO_LOWER = (
+    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
+)
+_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_VN_MIDDLES_NGUYEN_LOWER = (
+    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
 )
 _SUPP_VN_NAME_TC_RE = re.compile(
     r"(?<![A-Za-z0-9])" + _VN_SURNAMES_TC + r"[\s_.-]+" + _VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
@@ -216,10 +227,13 @@ _SUPP_VN_NAME_JOINED_RE = re.compile(
     + r"[_.-]+[a-z]{1,24}(?![a-z0-9])"
 )
 _SUPP_VN_NAME_LOWER_RE = re.compile(
-    r"(?<![a-z0-9])(?:nguyen|tran|le|huynh)\s+(?:van|thi)\s+[a-z]{1,24}(?![a-z0-9])"
-    r"|(?<![a-z0-9])(?:mr|mrs|ms|miss)\.?\s+"
-    + _VN_SURNAMES_TC.lower()
-    + r"(?![a-z0-9])"
+    r"(?<![a-z0-9])(?:"
+    + _VN_SURNAMES_SAFE_LOWER + r"\s+" + _VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
+    + r"|nguyen\s+" + _VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
+    + r"|" + _VN_SURNAMES_NO_DO_LOWER + r"\s+" + _VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
+    + r"|do\s+" + _VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
+    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _VN_SURNAMES_TC.lower()
+    + r")(?![a-z0-9])"
 )
 
 
@@ -274,15 +288,71 @@ def _ensure_safe_kb_path(kb_path: Path, *, create_parent: bool) -> None:
         raise KnowledgeError("đường dẫn kho tri thức phải là file thường")
 
 
+def _read_regular_file_no_follow(
+    path: Path,
+    *,
+    missing_ok: bool,
+    symlink_err: str,
+    read_err: str,
+) -> bytes | None:
+    if _is_symlink_or_junction(path) or _has_symlink_in_chain(path):
+        raise KnowledgeError(symlink_err)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise KnowledgeError(read_err) from None
+    except OSError as exc:
+        if getattr(exc, "errno", None) == getattr(errno, "ELOOP", -1):
+            raise KnowledgeError(symlink_err) from None
+        raise KnowledgeError(read_err) from None
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise KnowledgeError(read_err)
+        st_link = os.lstat(path)
+        if stat.S_ISLNK(st_link.st_mode) or (
+            st_link.st_ino
+            and st_fd.st_ino
+            and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
+        ):
+            raise KnowledgeError(symlink_err)
+    except KnowledgeError:
+        os.close(fd)
+        raise
+    except OSError:
+        os.close(fd)
+        raise KnowledgeError(read_err) from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read()
+    except OSError:
+        raise KnowledgeError(read_err) from None
+
+
 def _fold_ascii_for_guard(text: str) -> str:
-    s = text.replace("\u0111", "d").replace("\u0110", "D")
-    nfkc = unicodedata.normalize("NFKC", s)
+    nfkc = unicodedata.normalize("NFKC", text)
     nfd = unicodedata.normalize("NFD", nfkc)
     out = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     return out.replace("\u0111", "d").replace("\u0110", "D")
 
 
+def _has_forbidden_non_ascii_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch) == "Lm":
+            return True
+    folded = _fold_ascii_for_guard(text)
+    for ch in folded:
+        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            return True
+    return False
+
+
 def _has_supplemental_phi_or_f06(text: str, *, allow_clinician_title: bool = False) -> bool:
+    if _has_forbidden_non_ascii_letter(text):
+        return True
     folded = _fold_ascii_for_guard(text)
     camel_folded = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", _CAMEL_ACRONYM_RE.sub(r"\1 \2", folded))
     fl = folded.lower()
@@ -478,7 +548,7 @@ def _scan_pii(
     raise KnowledgeError("kiểu dữ liệu không được phép trong kho tri thức")
 
 
-def _scan_event_envelope(ev: dict, *, lineno: int) -> None:
+def _scan_event_envelope(ev: dict, *, lineno: int, scan_data: bool = True) -> None:
     if type(ev) is not dict:
         raise KnowledgeError(f"kho tri thức ở dòng {lineno} phải là JSON object")
     for k in ev:
@@ -501,7 +571,8 @@ def _scan_event_envelope(ev: dict, *, lineno: int) -> None:
     data = ev.get("data")
     if type(data) is not dict:
         raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {lineno}")
-    _scan_pii(data, lineno=lineno)
+    if scan_data:
+        _scan_pii(data, lineno=lineno)
 
 
 def _strict_json_loads_line(line: str, lineno: int) -> dict:
@@ -573,45 +644,79 @@ def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tupl
     """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được; ngoài cwd/KB chỉ giữ tên file) và tính SHA-256."""
     if not isinstance(reviewers_path, (str, os.PathLike)):
         raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
+    if isinstance(reviewers_path, str) and not reviewers_path.strip():
+        raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
     p = Path(reviewers_path)
     if _is_symlink_or_junction(p) or _has_symlink_in_chain(p):
         raise KnowledgeError("từ chối đường dẫn danh sách người duyệt qua symlink")
-    try:
-        sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
-    except OSError:
-        raise KnowledgeError("không đọc được danh sách người duyệt") from None
 
     norm_p = Path(os.path.normpath(p))
+    rel_str: str | None = None
     if not p.is_absolute() and not p.drive and ".." not in norm_p.parts:
         rel_str = norm_p.as_posix()
         _check_allowlist_rel_path(rel_str)
-        return rel_str, sha256
-
-    try:
-        resolved = p.resolve()
-    except OSError:
-        resolved = p
-
-    bases: list[Path] = []
-    try:
-        bases.append(Path.cwd().resolve())
-    except OSError:
-        pass
-    try:
-        bases.append(kb_path.parent.resolve())
-    except OSError:
-        pass
-
-    for base in bases:
+    else:
         try:
-            rel_str = resolved.relative_to(base).as_posix()
-            _check_allowlist_rel_path(rel_str)
-            return rel_str, sha256
-        except ValueError:
-            continue
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        bases: list[Path] = []
+        try:
+            bases.append(Path.cwd().resolve())
+        except OSError:
+            pass
+        try:
+            bases.append(kb_path.parent.resolve())
+        except OSError:
+            pass
+        for base in bases:
+            try:
+                cand = resolved.relative_to(base).as_posix()
+                _check_allowlist_rel_path(cand)
+                rel_str = cand
+                break
+            except ValueError:
+                continue
+        if rel_str is None:
+            _check_allowlist_rel_path(resolved.name)
+            rel_str = resolved.name
 
-    _check_allowlist_rel_path(resolved.name)
-    return resolved.name, sha256
+    raw_bytes = _read_regular_file_no_follow(
+        p,
+        missing_ok=False,
+        symlink_err="từ chối đường dẫn danh sách người duyệt qua symlink",
+        read_err="không đọc được danh sách người duyệt",
+    )
+    assert raw_bytes is not None
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    return rel_str, sha256
+
+
+def _validate_reviewer_zero_echo(
+    who: object,
+    *,
+    context: str,
+    reviewers_path: Path | str | None,
+    kb_path: Path,
+) -> tuple[str, tuple[str, str] | None]:
+    if type(who) is not str or not who.strip() or who != who.strip():
+        raise KnowledgeError(f"{context} phải là tên người duyệt hợp lệ (không rỗng, không phải AI/agent)")
+    _check_clean_ekb_text(who, is_key=False, allow_clinician_title=True, max_len=128)
+    allowlist_audit: tuple[str, str] | None = (
+        _allowlist_audit_metadata(reviewers_path, kb_path)
+        if reviewers_path is not None
+        else None
+    )
+    try:
+        _validate_reviewer(who, err_cls=KnowledgeError, context=context, reviewers_path=reviewers_path)
+    except KnowledgeError as exc:
+        msg = str(exc)
+        if "AI" in msg:
+            raise KnowledgeError(f"{context} bị từ chối: AI/agent không được duyệt") from None
+        if "không có trong danh sách" in msg:
+            raise KnowledgeError(f"{context} không có trong danh sách người duyệt (config/reviewers.json)") from None
+        raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được") from None
+    return who, allowlist_audit
 
 
 def _new_clean_record_id() -> str:
@@ -633,6 +738,7 @@ class KnowledgeBase:
         if isinstance(path, str) and not path.strip():
             raise KnowledgeError("đường dẫn kho tri thức không được rỗng")
         self.path = Path(path)
+        self._verified_prefix: tuple[int, bytes, list[dict], str | None] | None = None
         _ensure_safe_kb_path(self.path, create_parent=True)
 
     @classmethod
@@ -729,12 +835,11 @@ class KnowledgeBase:
         reasons: {mục thay đổi: {"code": REASON_CODES, "text": "..."}}. Khóa đặc biệt:
         "_overall" (bắt buộc khi rejected_all), "_override" (khi chọn phương án engine đã loại).
         """
-        _validate_reviewer(reviewer, err_cls=KnowledgeError, context="reviewer", reviewers_path=reviewers_path)
-        _check_clean_ekb_text(reviewer, is_key=False, allow_clinician_title=True, max_len=128)
-        allowlist_audit: tuple[str, str] | None = (
-            _allowlist_audit_metadata(reviewers_path, self.path)
-            if reviewers_path is not None
-            else None
+        reviewer, allowlist_audit = _validate_reviewer_zero_echo(
+            reviewer,
+            context="reviewer",
+            reviewers_path=reviewers_path,
+            kb_path=self.path,
         )
         if verdict not in VERDICTS:
             raise KnowledgeError(f"verdict phải thuộc {VERDICTS}")
@@ -826,8 +931,12 @@ class KnowledgeBase:
         return {"deltas": deltas, "changed": changed, "override_of_rejected": override}
 
     def record_followup(self, record_id: str, *, by: str, date: str, outcome: dict) -> None:
-        _validate_reviewer(by, err_cls=KnowledgeError, context="kết quả theo dõi by")
-        _check_clean_ekb_text(by, is_key=False, allow_clinician_title=True, max_len=128)
+        by, _ = _validate_reviewer_zero_echo(
+            by,
+            context="kết quả theo dõi by",
+            reviewers_path=None,
+            kb_path=self.path,
+        )
         if type(date) is not str or not _DATE_RE.fullmatch(date):
             raise KnowledgeError("ngày theo dõi không hợp lệ (cần YYYY-MM-DD)")
         try:
@@ -852,18 +961,18 @@ class KnowledgeBase:
         Raise KnowledgeError nếu file bị sửa, xóa/đảo dòng, cắt cụt, JSON vỡ hoặc lỗi UTF-8.
         Lưu ý: phát hiện cắt xóa dòng cuối cần neo hash ngoài (external anchor).
         """
-        events, last_hash = self._events_verified()
+        events, last_hash = self._events_verified(use_cache=False)
         return (len(events), last_hash)
 
     # ---- nội bộ -----------------------------------------------------------
     def _events(self) -> list[dict]:
         _ensure_safe_kb_path(self.path, create_parent=False)
-        if not self.path.exists():
-            return []
-        try:
-            raw_bytes = self.path.read_bytes()
-        except OSError:
-            raise KnowledgeError("không đọc được kho tri thức") from None
+        raw_bytes = _read_regular_file_no_follow(
+            self.path,
+            missing_ok=True,
+            symlink_err="từ chối đường dẫn kho tri thức qua symlink",
+            read_err="không đọc được kho tri thức",
+        )
         if not raw_bytes:
             return []
         try:
@@ -880,10 +989,48 @@ class KnowledgeBase:
             events.append(ev)
         return events
 
-    def _events_verified(self) -> tuple[list[dict], str | None]:
-        events = self._events()
-        prev: str | None = None
-        for n, ev in enumerate(events, 1):
+    def _events_verified(self, *, use_cache: bool = True) -> tuple[list[dict], str | None]:
+        _ensure_safe_kb_path(self.path, create_parent=False)
+        raw_bytes = _read_regular_file_no_follow(
+            self.path,
+            missing_ok=True,
+            symlink_err="từ chối đường dẫn kho tri thức qua symlink",
+            read_err="không đọc được kho tri thức",
+        )
+        if not raw_bytes:
+            self._verified_prefix = None
+            return [], None
+
+        cached = self._verified_prefix if use_cache else None
+        if (
+            cached is not None
+            and len(raw_bytes) >= cached[0]
+            and hashlib.sha256(raw_bytes[: cached[0]]).digest() == cached[1]
+        ):
+            prefix_len, _prefix_digest, cached_events, prev = cached
+            tail_bytes = raw_bytes[prefix_len:]
+            if not tail_bytes:
+                return copy.deepcopy(cached_events), prev
+            events = copy.deepcopy(cached_events)
+            start_lineno = len(events) + 1
+        else:
+            tail_bytes = raw_bytes
+            events = []
+            prev = None
+            start_lineno = 1
+
+        try:
+            tail_text = tail_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise KnowledgeError("kho tri thức không phải UTF-8 hợp lệ") from None
+        if not tail_text.endswith("\n"):
+            raise KnowledgeError("kho tri thức bị cắt cụt (thiếu ký tự xuống dòng ở cuối file)")
+
+        for offset, line in enumerate(tail_text.splitlines()):
+            n = start_lineno + offset
+            if not line.strip():
+                raise KnowledgeError(f"kho tri thức có dòng trống bất thường ở dòng {n}")
+            ev = _strict_json_loads_line(line, n)
             try:
                 if type(ev) is not dict:
                     raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
@@ -914,10 +1061,18 @@ class KnowledgeBase:
                 if _hash(ev) != ev_hash:
                     raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
                 prev = ev_hash
+                events.append(ev)
             except KnowledgeError:
                 raise
             except (AttributeError, KeyError, TypeError, ValueError):
                 raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}") from None
+
+        self._verified_prefix = (
+            len(raw_bytes),
+            hashlib.sha256(raw_bytes).digest(),
+            copy.deepcopy(events),
+            prev,
+        )
         return events, prev
 
     def _records(self) -> dict[str, dict]:
@@ -945,17 +1100,35 @@ class KnowledgeBase:
               "t": datetime.now(timezone.utc).isoformat(), "data": data,
               "prev": last_hash}
         ev["hash"] = _hash(ev)
-        _scan_event_envelope(ev, lineno=ev["seq"])
+        _scan_event_envelope(ev, lineno=ev["seq"], scan_data=False)
         line = _canonical_json(ev) + "\n"
         _ensure_safe_kb_path(self.path, create_parent=False)
-        with self.path.open("a", encoding="utf-8", newline="\n") as f:
+        open_flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(os.fspath(self.path), open_flags, 0o600)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == getattr(errno, "ELOOP", -1):
+                raise KnowledgeError("từ chối ghi kho tri thức qua symlink") from None
+            raise KnowledgeError("không mở được file kho tri thức") from None
+        try:
+            f = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             try:
-                st_link = os.lstat(self.path)
                 st_fd = os.fstat(f.fileno())
+                if not stat.S_ISREG(st_fd.st_mode):
+                    raise KnowledgeError("đường dẫn kho tri thức phải là file thường")
+                st_link = os.lstat(self.path)
+            except KnowledgeError:
+                raise
             except OSError:
                 raise KnowledgeError("không kiểm tra được file kho tri thức") from None
             if stat.S_ISLNK(st_link.st_mode) or (
-                st_link.st_ino and st_fd.st_ino and st_link.st_ino != st_fd.st_ino
+                st_link.st_ino
+                and st_fd.st_ino
+                and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
             ):
                 raise KnowledgeError("từ chối ghi kho tri thức qua symlink")
             f.write(line)

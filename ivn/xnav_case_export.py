@@ -14,6 +14,7 @@ Cổng duyệt (bác sĩ, không phải AI, Bước 9 đã duyệt) do lớp g�
 """
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+from datetime import datetime as _xnav_datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -170,28 +172,112 @@ def _xnav_write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict
     return targets
 
 
+def _xnav_strict_json_float(tok: str) -> float:
+    try:
+        val = float(tok)
+    except (ValueError, OverflowError):
+        raise N.NavExportError("JSON chứa số thực tràn float64") from None
+    if not _xnav_math.isfinite(val):
+        raise N.NavExportError("JSON chứa số thực không hữu hạn (NaN/Inf)")
+    return val
+
+
+def _xnav_strict_json_int(tok: str) -> int:
+    digits = tok.lstrip("+-")
+    if len(digits) > 101:
+        raise N.NavExportError("JSON chứa số nguyên vượt giới hạn an toàn")
+    val = int(tok)
+    if abs(val) > _XNAV_QC_MAX_INT_ABS:
+        raise N.NavExportError("JSON chứa số nguyên vượt giới hạn an toàn")
+    return val
+
+
+def _xnav_read_regular_bytes_no_follow(path: Path, *, symlink_err: str, read_err: str) -> bytes:
+    if _xnav_is_symlink_or_junction(path) or _xnav_has_symlink_in_chain(path):
+        raise N.NavExportError(symlink_err)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == getattr(errno, "ELOOP", -1):
+            raise N.NavExportError(symlink_err) from None
+        raise N.NavExportError(read_err) from None
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise N.NavExportError(read_err)
+        st_link = os.lstat(path)
+        if stat.S_ISLNK(st_link.st_mode) or (
+            st_link.st_ino
+            and st_fd.st_ino
+            and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
+        ):
+            raise N.NavExportError(symlink_err)
+    except N.NavExportError:
+        os.close(fd)
+        raise
+    except OSError:
+        os.close(fd)
+        raise N.NavExportError(read_err) from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read()
+    except OSError:
+        raise N.NavExportError(read_err) from None
+
+
+def _xnav_shipped_preset_boilerplate() -> Dict[str, str]:
+    try:
+        raw = json.loads(PRESET_PATH.read_text(encoding="utf-8"))
+        if type(raw) is dict:
+            out: Dict[str, str] = {}
+            for k in ("disclaimer_vi", "dossier"):
+                if type(raw.get(k)) is str:
+                    out[k] = raw[k]
+            return out
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def load_xnav_image_position(path: "Optional[Path | str]" = None) -> Tuple[Tuple[float, float, float], Dict[str, Any]]:
     if path is not None and (not isinstance(path, (str, os.PathLike)) or (isinstance(path, str) and not path.strip())):
         raise N.NavExportError("preset XNav thiếu hoặc đường dẫn không hợp lệ")
     p = Path(path) if path is not None else PRESET_PATH
-    if _xnav_is_symlink_or_junction(p) or _xnav_has_symlink_in_chain(p):
-        raise N.NavExportError("từ chối đọc preset XNav qua symlink")
+    raw_bytes = _xnav_read_regular_bytes_no_follow(
+        p,
+        symlink_err="từ chối đọc preset XNav qua symlink",
+        read_err="preset XNav thiếu hoặc hỏng",
+    )
     try:
-        data = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_const, object_pairs_hook=_xnav_qc_no_dup)
-        if not isinstance(data, dict):
+        data = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_no_const,
+            parse_float=_xnav_strict_json_float,
+            parse_int=_xnav_strict_json_int,
+            object_pairs_hook=_xnav_qc_no_dup,
+        )
+        if type(data) is not dict:
             raise ValueError("preset phải là JSON object")
         rec = data["values"]["xnav.image_position_mm"]
-        if not isinstance(rec, dict) or not isinstance(rec.get("value"), list):
+        if type(rec) is not dict or type(rec.get("value")) is not list:
             raise ValueError("image_position_mm phải là danh sách 3 số")
         pos = N.validate_image_position(rec["value"], "preset image_position_mm")
-        if not isinstance(rec.get("source"), str) or not rec["source"].strip():
+        if type(rec.get("source")) is not str or not rec["source"].strip():
             raise ValueError("image_position_mm cần nguồn")
         if data.get("requires_doctor_confirmation") is not True:
             raise ValueError("preset phải requires_doctor_confirmation=true")
     except N.NavExportError:
         raise
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, UnicodeDecodeError):
         raise N.NavExportError("preset XNav thiếu hoặc hỏng") from None
+    shipped = _xnav_shipped_preset_boilerplate()
+    scan_data = {
+        k: v
+        for k, v in data.items()
+        if not (k in shipped and type(v) is str and v == shipped[k])
+    }
+    _xnav_assert_clean_payload(scan_data)
     meta = {
         "preset_id": data.get("preset_id"),
         "preset_source": data.get("preset_source"),
@@ -308,6 +394,26 @@ def _no_const(_tok: str) -> Any:
     raise N.NavExportError("JSON chứa hằng số không hợp lệ (NaN/Inf)")
 
 
+def _xnav_validate_research_label_text(label_text: str, *, where: str) -> None:
+    for ch in label_text:
+        if ch in ("\n", "\r"):
+            continue
+        code = ord(ch)
+        if code < 32 or code == 127:
+            raise N.NavExportError(f"{where} chứa ký tự điều khiển bị cấm (0 echo)")
+        if _xnav_unicodedata.category(ch) in _XNAV_QC_FORBIDDEN_UNICODE_CATS:
+            raise N.NavExportError(f"{where} chứa ký tự Unicode ẩn bị cấm (0 echo)")
+    if _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(label_text)):
+        raise N.NavExportError(f"{where} chứa tuyên bố lâm sàng bị cấm (0 echo)")
+    lines = [ln.strip() for ln in label_text.splitlines() if ln.strip()]
+    if N.XNAV_RESEARCH_LABEL not in lines:
+        raise N.NavExportError(f"{where} thiếu nhãn RESEARCH ONLY")
+    allowed_lines = (N.XNAV_RESEARCH_LABEL, N.RESEARCH_LABEL)
+    for s_line in lines:
+        if s_line not in allowed_lines:
+            raise N.NavExportError(f"{where} chứa nội dung bị chỉnh sửa hoặc không hợp lệ (0 echo)")
+
+
 def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
     """Đọc lại gói đã ghi (nav_plan + xnav JSON + tar + nhãn), tái tạo platform/apex/trục từ tệp trên đĩa và so với kế hoạch.
 
@@ -323,10 +429,33 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
         if _xnav_is_symlink_or_junction(fpath):
             raise N.NavExportError("từ chối đọc tệp gói XNav qua symlink")
     try:
-        nav_raw_bytes = (d / NAV_PLAN_NAME).read_bytes()
-        raw = {n: (d / n).read_bytes() for n in (XNAV_JSON_NAME, XNAV_TAR_NAME, LABEL_NAME)}
-        nav_obj = json.loads(nav_raw_bytes.decode("utf-8"), parse_constant=_no_const, object_pairs_hook=_xnav_qc_no_dup)
-        xnav = json.loads(raw[XNAV_JSON_NAME].decode("utf-8"), parse_constant=_no_const, object_pairs_hook=_xnav_qc_no_dup)
+        nav_raw_bytes = _xnav_read_regular_bytes_no_follow(
+            d / NAV_PLAN_NAME,
+            symlink_err="từ chối đọc tệp gói XNav qua symlink",
+            read_err="không đọc được gói XNav nghiên cứu",
+        )
+        raw = {
+            n: _xnav_read_regular_bytes_no_follow(
+                d / n,
+                symlink_err="từ chối đọc tệp gói XNav qua symlink",
+                read_err="không đọc được gói XNav nghiên cứu",
+            )
+            for n in (XNAV_JSON_NAME, XNAV_TAR_NAME, LABEL_NAME)
+        }
+        nav_obj = json.loads(
+            nav_raw_bytes.decode("utf-8"),
+            parse_constant=_no_const,
+            parse_float=_xnav_strict_json_float,
+            parse_int=_xnav_strict_json_int,
+            object_pairs_hook=_xnav_qc_no_dup,
+        )
+        xnav = json.loads(
+            raw[XNAV_JSON_NAME].decode("utf-8"),
+            parse_constant=_no_const,
+            parse_float=_xnav_strict_json_float,
+            parse_int=_xnav_strict_json_int,
+            object_pairs_hook=_xnav_qc_no_dup,
+        )
     except N.NavExportError:
         raise
     except (OSError, ValueError, UnicodeDecodeError, RecursionError, OverflowError):
@@ -339,13 +468,7 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
         label_text = raw[LABEL_NAME].decode("utf-8")
     except UnicodeDecodeError:
         raise N.NavExportError("RESEARCH_ONLY.txt không phải UTF-8 hợp lệ") from None
-    if N.XNAV_RESEARCH_LABEL not in label_text:
-        raise N.NavExportError("RESEARCH_ONLY.txt thiếu nhãn")
-    for line in label_text.splitlines():
-        s_line = line.strip()
-        if s_line and s_line not in (N.XNAV_RESEARCH_LABEL, N.RESEARCH_LABEL):
-            if _xnav_text_has_phi_or_f06(s_line, key_hint="label", is_key=False) is not None:
-                raise N.NavExportError("RESEARCH_ONLY.txt chứa dữ liệu PHI/F06 bị cấm (0 echo)")
+    _xnav_validate_research_label_text(label_text, where="RESEARCH_ONLY.txt")
     try:
         plan = N.read_nav_plan(d / NAV_PLAN_NAME)
     except N.NavExportError:
@@ -355,11 +478,19 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
     try:
         with tarfile.open(fileobj=io.BytesIO(raw[XNAV_TAR_NAME])) as tf:
             tar_infos = tf.getmembers()
+            if len(tar_infos) != 3:
+                raise N.NavExportError("tar phải chứa đúng 3 tệp thành viên (cấm trùng lặp hoặc tệp lạ)")
+            members: Dict[str, bytes] = {}
             for m in tar_infos:
                 if not m.isfile():
                     raise N.NavExportError("tar chứa mục không phải tệp thường (symlink/dir bị cấm)")
                 _xnav_require_clean_id(m.name, "tar_member")
-            members = {m.name: tf.extractfile(m).read() for m in tar_infos}
+                if m.name in members:
+                    raise N.NavExportError("tar chứa tên tệp thành viên trùng lặp")
+                extracted = tf.extractfile(m)
+                if extracted is None:
+                    raise N.NavExportError("tar hỏng: không trích xuất được thành viên")
+                members[m.name] = extracted.read()
     except N.NavExportError:
         raise
     except (tarfile.TarError, AttributeError, OSError):
@@ -374,13 +505,7 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
         tar_label_text = members[LABEL_NAME].decode("utf-8")
     except UnicodeDecodeError:
         raise N.NavExportError("nhãn trong tar không phải UTF-8 hợp lệ") from None
-    if N.XNAV_RESEARCH_LABEL not in tar_label_text:
-        raise N.NavExportError("tar thiếu nhãn RESEARCH ONLY")
-    for line in tar_label_text.splitlines():
-        s_line = line.strip()
-        if s_line and s_line not in (N.XNAV_RESEARCH_LABEL, N.RESEARCH_LABEL):
-            if _xnav_text_has_phi_or_f06(s_line, key_hint="label", is_key=False) is not None:
-                raise N.NavExportError("nhãn trong tar chứa dữ liệu PHI/F06 bị cấm (0 echo)")
+    _xnav_validate_research_label_text(tar_label_text, where="nhãn trong tar")
     pos = N.validate_image_position(xnav.get("image_position_mm"), "image_position_mm trong gói")
     report = N.xnav_roundtrip_report(plan, xnav, xnav.get("navident_research"), image_position=pos)
     if not report["navident_checked"]:
@@ -443,7 +568,10 @@ _XNAV_QC_ALLOWED_DICOM_KEYS = frozenset(
     }
 )
 _XNAV_QC_ISO_UTC_RE = _xnav_re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})T"
+    r"(?P<h>[0-9]{2}):(?P<mi>[0-9]{2}):(?P<s>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?:Z|\+00:00)$"
 )
 _XNAV_QC_PHI_MARKER_RE = _xnav_re.compile(
     r"(?:"
@@ -707,10 +835,42 @@ def _xnav_is_plural_matrix_key(key: str) -> bool:
     return low in _XNAV_QC_PLURAL_MATRIX_EXACT_KEYS or low.endswith(_XNAV_QC_PLURAL_MATRIX_SUFFIXES)
 
 
+def _xnav_is_strict_iso_utc(text: str) -> bool:
+    if type(text) is not str:
+        return False
+    m = _XNAV_QC_ISO_UTC_RE.fullmatch(text)
+    if m is None:
+        return False
+    try:
+        _xnav_datetime(
+            int(m.group("y")),
+            int(m.group("mo")),
+            int(m.group("d")),
+            int(m.group("h")),
+            int(m.group("mi")),
+            int(m.group("s")),
+        )
+    except ValueError:
+        return False
+    return True
+
+
 def _xnav_fold_diacritics(text: str) -> str:
-    nfd = _xnav_unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _xnav_unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    nfkc = _xnav_unicodedata.normalize("NFKC", text)
+    nfd = _xnav_unicodedata.normalize("NFD", nfkc)
+    stripped = "".join(ch for ch in nfd if _xnav_unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    return stripped.replace("\u0111", "d").replace("\u0110", "D")
+
+
+def _xnav_has_forbidden_non_ascii_letter(text: str) -> bool:
+    for ch in text:
+        if _xnav_unicodedata.category(ch) == "Lm":
+            return True
+    folded = _xnav_fold_diacritics(text)
+    for ch in folded:
+        if ord(ch) > 127 and _xnav_unicodedata.category(ch).startswith("L"):
+            return True
+    return False
 
 
 def _xnav_norm_label_text(text: str) -> str:
@@ -724,34 +884,34 @@ def _xnav_label_has_forbidden_clinical(norm_lbl: str) -> bool:
 
 
 _XNAV_SUPP_F06_HU_GV_RE = _xnav_re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]{0,3}[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\u00b7\u2022*:|~+]{1,3}[uv]\.?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
     _xnav_re.IGNORECASE,
 )
 _XNAV_SUPP_F06_D_CLASS_RE = _xnav_re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]{0,4}[1-5](?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
     _xnav_re.IGNORECASE,
 )
 _XNAV_SUPP_F06_VN_GREY_RE = _xnav_re.compile(
     r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
 )
 _XNAV_SUPP_DICOM_TAG_RE = _xnav_re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;:/_-]\s*[0-9a-f]{4}\s*\)"
+    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
     r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_:-]?[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_:-]?(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_:-]?(?:000[de]|0010)|0032[\s_:-]?1032|0038[\s_:-]?0010)(?![0-9a-f])",
+    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
+    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
     _xnav_re.IGNORECASE,
 )
 _XNAV_SUPP_SPACED_PHI_RE = _xnav_re.compile(
     r"(?<![a-z0-9])(?:"
-    r"d[\W_]{1,3}o[\W_]{1,3}b"
-    r"|m[\W_]{1,3}r[\W_]{1,3}n"
-    r"|c[\W_]{1,3}c[\W_]{1,3}c[\W_]{1,3}d"
-    r"|c[\W_]{1,3}m[\W_]{1,3}n[\W_]{1,3}d"
-    r"|s[\W_]{1,3}d[\W_]{1,3}t"
-    r"|s[\W_]{1,3}s[\W_]{1,3}n"
-    r"|b[\W_]{1,3}h[\W_]{1,3}y[\W_]{1,3}t"
+    r"d[\W_]+o[\W_]+b"
+    r"|m[\W_]+r[\W_]+n"
+    r"|c[\W_]+c[\W_]+c[\W_]+d"
+    r"|c[\W_]+m[\W_]+n[\W_]+d"
+    r"|s[\W_]+d[\W_]+t"
+    r"|s[\W_]+s[\W_]+n"
+    r"|b[\W_]+h[\W_]+y[\W_]+t"
     r")(?![a-z0-9])"
 )
 _XNAV_VN_SURNAMES_TC = (
@@ -759,6 +919,15 @@ _XNAV_VN_SURNAMES_TC = (
 )
 _XNAV_VN_MIDDLES_TC = (
     r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
+)
+_XNAV_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
+_XNAV_VN_SURNAMES_NO_DO_LOWER = (
+    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
+)
+_XNAV_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_XNAV_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_XNAV_VN_MIDDLES_NGUYEN_LOWER = (
+    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
 )
 _XNAV_SUPP_VN_NAME_TC_RE = _xnav_re.compile(
     r"(?<![A-Za-z0-9])" + _XNAV_VN_SURNAMES_TC + r"[\s_.-]+" + _XNAV_VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
@@ -778,14 +947,19 @@ _XNAV_SUPP_VN_NAME_JOINED_RE = _xnav_re.compile(
     + r"[_.-]+[a-z]{1,24}(?![a-z0-9])"
 )
 _XNAV_SUPP_VN_NAME_LOWER_RE = _xnav_re.compile(
-    r"(?<![a-z0-9])(?:nguyen|tran|le|huynh)\s+(?:van|thi)\s+[a-z]{1,24}(?![a-z0-9])"
-    r"|(?<![a-z0-9])(?:mr|mrs|ms|miss)\.?\s+"
-    + _XNAV_VN_SURNAMES_TC.lower()
-    + r"(?![a-z0-9])"
+    r"(?<![a-z0-9])(?:"
+    + _XNAV_VN_SURNAMES_SAFE_LOWER + r"\s+" + _XNAV_VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
+    + r"|nguyen\s+" + _XNAV_VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
+    + r"|" + _XNAV_VN_SURNAMES_NO_DO_LOWER + r"\s+" + _XNAV_VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
+    + r"|do\s+" + _XNAV_VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
+    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _XNAV_VN_SURNAMES_TC.lower()
+    + r")(?![a-z0-9])"
 )
 
 
 def _xnav_has_supplemental_phi_or_f06(text: str) -> Optional[str]:
+    if _xnav_has_forbidden_non_ascii_letter(text):
+        return "forbidden_non_ascii_letter"
     norm = _xnav_unicodedata.normalize("NFKC", text).translate(_XNAV_QC_DASH_MAP)
     folded = _xnav_fold_diacritics(norm)
     camel_folded = _xnav_camel_split(folded)
@@ -833,13 +1007,9 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
 
     # Technical ISO-8601 UTC timestamp allowed only under the exact key "created_utc".
     if (not is_key) and key_hint == "created_utc":
-        try:
-            validate_clean_identifier(text, field_name="created_utc", ascii_only=True, max_len=64, allow_iso_utc=True)
-        except PhiF06GuardError:
-            if not _XNAV_QC_ISO_UTC_RE.fullmatch(text):
-                return "invalid_created_utc"
-            return "invalid_created_utc"
-        return None
+        if _xnav_is_strict_iso_utc(text):
+            return None
+        return "invalid_created_utc"
 
     stripped_text = text.strip()
     if is_key:

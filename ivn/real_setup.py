@@ -250,45 +250,45 @@ def validate_catalog(data: dict) -> dict:
     return catalog
 
 
-_ISO_DATE_ONLY_RE = re.compile(r"\A(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})\Z")
+_ISO_DATE_ONLY_RE = re.compile(r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})\Z")
 _ISO_AWARE_DT_RE = re.compile(
-    r"\A(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})[T ]"
-    r"(?P<h>\d{2}):(?P<mi>\d{2})(?::(?P<s>\d{2})(?:\.(?P<frac>\d{1,9}))?)?"
-    r"(?P<tz>Z|[+-]\d{2}:\d{2})\Z"
+    r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})[T ]"
+    r"(?P<h>[0-9]{2}):(?P<mi>[0-9]{2})(?::(?P<s>[0-9]{2})(?:\.(?P<frac>[0-9]{1,9}))?)?"
+    r"(?P<tz>Z|[+-][0-9]{2}:[0-9]{2})\Z"
 )
 _SETUP_CLINICIAN_TITLE_RE = re.compile(
     r"\A(?:BS(?:CKI{1,2})?\.?|TS\.?|PGS\.?|GS\.?|ThS\.?|Dr\.?)\s+\S",
     re.IGNORECASE,
 )
 _SETUP_SUPP_F06_HU_GV_RE = re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]{0,3}[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\u00b7\u2022*:|~+]{1,3}[uv]\.?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SETUP_SUPP_F06_D_CLASS_RE = re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]{0,4}[1-5](?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SETUP_SUPP_F06_VN_GREY_RE = re.compile(
     r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
 )
 _SETUP_SUPP_DICOM_TAG_RE = re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;:/_-]\s*[0-9a-f]{4}\s*\)"
+    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
     r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_:-]?[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_:-]?(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_:-]?(?:000[de]|0010)|0032[\s_:-]?1032|0038[\s_:-]?0010)(?![0-9a-f])",
+    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
+    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
     re.IGNORECASE,
 )
 _SETUP_SUPP_SPACED_PHI_RE = re.compile(
     r"(?<![a-z0-9])(?:"
-    r"d[\W_]{1,3}o[\W_]{1,3}b"
-    r"|m[\W_]{1,3}r[\W_]{1,3}n"
-    r"|c[\W_]{1,3}c[\W_]{1,3}c[\W_]{1,3}d"
-    r"|c[\W_]{1,3}m[\W_]{1,3}n[\W_]{1,3}d"
-    r"|s[\W_]{1,3}d[\W_]{1,3}t"
-    r"|s[\W_]{1,3}s[\W_]{1,3}n"
-    r"|b[\W_]{1,3}h[\W_]{1,3}y[\W_]{1,3}t"
+    r"d[\W_]+o[\W_]+b"
+    r"|m[\W_]+r[\W_]+n"
+    r"|c[\W_]+c[\W_]+c[\W_]+d"
+    r"|c[\W_]+m[\W_]+n[\W_]+d"
+    r"|s[\W_]+d[\W_]+t"
+    r"|s[\W_]+s[\W_]+n"
+    r"|b[\W_]+h[\W_]+y[\W_]+t"
     r")(?![a-z0-9])"
 )
 _SETUP_VN_SURNAMES_TC = (
@@ -297,11 +297,28 @@ _SETUP_VN_SURNAMES_TC = (
 _SETUP_VN_MIDDLES_TC = (
     r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
 )
+_SETUP_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
+_SETUP_VN_SURNAMES_NO_DO_LOWER = (
+    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
+)
+_SETUP_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_SETUP_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
+_SETUP_VN_MIDDLES_NGUYEN_LOWER = (
+    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
+)
 _SETUP_SUPP_VN_NAME_RE = re.compile(
     r"(?<![A-Za-z0-9])" + _SETUP_VN_SURNAMES_TC + r"[\s_.-]+" + _SETUP_VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
     r"|(?<![A-Za-z0-9])" + _SETUP_VN_SURNAMES_TC.upper() + r"[\s_.-]+" + _SETUP_VN_MIDDLES_TC.upper() + r"[\s_.-]+[A-Z]{1,24}(?![A-Za-z0-9])"
     r"|(?i:(?<![a-z0-9])" + _SETUP_VN_SURNAMES_TC + r"[_.-]+" + _SETUP_VN_MIDDLES_TC + r"[_.-]+[a-z]{1,24}(?![a-z0-9]))"
-    r"|(?i:(?<![a-z0-9])(?:nguyen|tran|le|huynh)\s+(?:van|thi)\s+[a-z]{1,24}(?![a-z0-9]))"
+)
+_SETUP_SUPP_VN_NAME_LOWER_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + _SETUP_VN_SURNAMES_SAFE_LOWER + r"\s+" + _SETUP_VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
+    + r"|nguyen\s+" + _SETUP_VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
+    + r"|" + _SETUP_VN_SURNAMES_NO_DO_LOWER + r"\s+" + _SETUP_VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
+    + r"|do\s+" + _SETUP_VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
+    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _SETUP_VN_SURNAMES_TC.lower()
+    + r")(?![a-z0-9])"
 )
 
 
@@ -353,11 +370,21 @@ def _parse_iso_approved_at(at: object) -> bool:
 
 
 def _fold_setup_ascii(text: str) -> str:
-    s = text.replace("\u0111", "d").replace("\u0110", "D")
-    nfkc = unicodedata.normalize("NFKC", s)
+    nfkc = unicodedata.normalize("NFKC", text)
     nfd = unicodedata.normalize("NFD", nfkc)
     out = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     return out.replace("\u0111", "d").replace("\u0110", "D")
+
+
+def _setup_has_forbidden_non_ascii_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch) == "Lm":
+            return True
+    folded = _fold_setup_ascii(text)
+    for ch in folded:
+        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            return True
+    return False
 
 
 def _check_clean_unlock_text(text: object, *, is_key: bool, allow_clinician: bool = False) -> None:
@@ -379,6 +406,10 @@ def _check_clean_unlock_text(text: object, *, is_key: bool, allow_clinician: boo
         probe = re.sub(r"[\t\n]+", " ", text).strip()
         if not probe:
             return
+    if _setup_has_forbidden_non_ascii_letter(probe):
+        raise SetupError(
+            "Cấu hình mở khóa chứa ký tự chữ cái Unicode không hợp lệ (nghi homoglyph PHI/F06); giá trị đã bị chặn"
+        )
     try:
         validate_clean_identifier(
             probe,
@@ -406,7 +437,11 @@ def _check_clean_unlock_text(text: object, *, is_key: bool, allow_clinician: boo
             "Cấu hình mở khóa chứa dữ liệu định danh (PHI/DICOM) hoặc mật độ xương định lượng (F06); giá trị đã bị chặn"
         )
     if not (allow_clinician and _SETUP_CLINICIAN_TITLE_RE.match(folded.strip())):
-        if _SETUP_SUPP_VN_NAME_RE.search(folded) or _SETUP_SUPP_VN_NAME_RE.search(camel):
+        if (
+            _SETUP_SUPP_VN_NAME_RE.search(folded)
+            or _SETUP_SUPP_VN_NAME_RE.search(camel)
+            or _SETUP_SUPP_VN_NAME_LOWER_RE.search(fl)
+        ):
             raise SetupError(
                 "Cấu hình mở khóa chứa dữ liệu nghi là tên bệnh nhân (PHI); giá trị đã bị chặn"
             )
@@ -440,6 +475,8 @@ def _scan_unlock_phi_f06(data: dict) -> None:
                 raise SetupError("Cấu hình mở khóa chứa số không hữu hạn")
             return
         if isinstance(node, str):
+            if type(node) is not str:
+                raise SetupError("Cấu hình mở khóa chỉ nhận chuỗi str thuần")
             if depth == 1 and parent_key == "_README" and node in (tpl_readme, worksheet_readme):
                 return
             if tpl_row is not None:
@@ -479,6 +516,7 @@ def _scan_unlock_phi_f06(data: dict) -> None:
                         row_tpl = tpl_by_key[rk]
                 _walk(item, depth=depth + 1, parent_key=parent_key, tpl_row=row_tpl or tpl_row)
             return
+        raise SetupError("Cấu hình mở khóa chứa kiểu dữ liệu không phải JSON hợp lệ")
 
     _walk(data, depth=0)
 
@@ -554,6 +592,22 @@ def unlock_checks(data: dict) -> list[Check]:
             checks.append(Check(key, "Lỗi", f"Đơn vị phải là {unit}"))
         else:
             checks.append(_check_threshold(key, row))
+    air_row = rows.get("sinus.air_threshold")
+    bone_row = rows.get("sinus.bone_threshold")
+    if (
+        isinstance(air_row, dict)
+        and isinstance(bone_row, dict)
+        and _finite(air_row.get("approved_value"))
+        and _finite(bone_row.get("approved_value"))
+        and float(air_row["approved_value"]) >= float(bone_row["approved_value"])
+    ):
+        checks.append(
+            Check(
+                "sinus.threshold_order",
+                "Lỗi",
+                "sinus.air_threshold phải nhỏ hơn nghiêm ngặt sinus.bone_threshold (từ chối ngưỡng xoang đảo ngược)",
+            )
+        )
     return checks
 
 

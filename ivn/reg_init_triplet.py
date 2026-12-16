@@ -219,11 +219,14 @@ def _triplet_descriptors(
     order = np.argsort(opp, axis=1, kind="stable")
     sides = np.take_along_axis(opp, order, axis=1)
     verts = np.take_along_axis(verts, order, axis=1)
-    # chiều cao hạ từ đỉnh đối diện cạnh dài nhất = 2*Area/cạnh dài; Heron cho diện tích
-    sp_ = 0.5 * sides.sum(axis=1)
-    area = np.sqrt(np.maximum(sp_ * (sp_ - sides[:, 0]) * (sp_ - sides[:, 1]) * (sp_ - sides[:, 2]), 0.0))
-    height = 2.0 * area / np.maximum(sides[:, 2], 1e-12)
-    keep = (sides[:, 0] >= min_edge) & (sides[:, 2] <= max_edge) & (height >= _MIN_TRIPLET_HEIGHT_FRAC * sides[:, 2])
+    # chiều cao hạ từ đỉnh đối diện cạnh dài nhất / cạnh dài nhất = 2*Area_scaled (chặn tràn O(L^4) Heron)
+    s_max = sides[:, 2]
+    safe_max = np.where(s_max > 0.0, s_max, 1.0)
+    u = sides / safe_max[:, None]
+    sp_u = 0.5 * u.sum(axis=1)
+    area_u = np.sqrt(np.maximum(sp_u * (sp_u - u[:, 0]) * (sp_u - u[:, 1]) * (sp_u - u[:, 2]), 0.0))
+    height_ratio = np.where(s_max > 0.0, 2.0 * area_u, 0.0)
+    keep = (sides[:, 0] >= min_edge) & (s_max <= max_edge) & (height_ratio >= _MIN_TRIPLET_HEIGHT_FRAC)
     return verts[keep], sides[keep]
 
 
@@ -258,10 +261,13 @@ def _valid_combos(pts: np.ndarray, min_edge: float, max_edge: float) -> np.ndarr
     e = np.stack([np.linalg.norm(pts[a] - pts[b], axis=1), np.linalg.norm(pts[b] - pts[c], axis=1),
                   np.linalg.norm(pts[c] - pts[a], axis=1)], axis=1)
     srt = np.sort(e, axis=1)
-    sp_ = 0.5 * e.sum(axis=1)
-    area = np.sqrt(np.maximum(sp_ * (sp_ - e[:, 0]) * (sp_ - e[:, 1]) * (sp_ - e[:, 2]), 0.0))
-    height = 2.0 * area / np.maximum(srt[:, 2], 1e-12)
-    keep = (srt[:, 0] >= min_edge) & (srt[:, 2] <= max_edge) & (height >= _MIN_TRIPLET_HEIGHT_FRAC * srt[:, 2])
+    s_max = srt[:, 2]
+    safe_max = np.where(s_max > 0.0, s_max, 1.0)
+    u = srt / safe_max[:, None]
+    sp_u = 0.5 * u.sum(axis=1)
+    area_u = np.sqrt(np.maximum(sp_u * (sp_u - u[:, 0]) * (sp_u - u[:, 1]) * (sp_u - u[:, 2]), 0.0))
+    height_ratio = np.where(s_max > 0.0, 2.0 * area_u, 0.0)
+    keep = (srt[:, 0] >= min_edge) & (s_max <= max_edge) & (height_ratio >= _MIN_TRIPLET_HEIGHT_FRAC)
     return comb[keep]
 
 
@@ -567,8 +573,10 @@ def triplet_initial_pose(
         raise TripletInitError("normals_sign phải là +1, -1 hoặc 0")
     normals_sign = normals_sign_f
     if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
-        raise TripletInitError("seed: cần số nguyên (không nhận bool)")
+        raise TripletInitError("seed: cần số nguyên không âm (không nhận bool)")
     seed = int(seed)
+    if seed < 0:
+        raise TripletInitError("seed: cần số nguyên >= 0")
     for nm, v in (("n_keypoints", n_keypoints), ("max_matches_per_triplet", max_matches_per_triplet), ("n_score_points", n_score_points),
                   ("max_candidates", max_candidates), ("top_k", top_k)):
         if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or int(v) < 1:

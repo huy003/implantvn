@@ -1678,7 +1678,10 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
     dt_code, itemsize = _NIFTI_INT_DTYPES[datatype]
 
     pixdim = struct.unpack_from(endian + "8f", blob, 76)
-    vox_offset = int(struct.unpack_from(endian + "f", blob, 108)[0])
+    vox_offset_raw = float(struct.unpack_from(endian + "f", blob, 108)[0])
+    if not math.isfinite(vox_offset_raw):
+        raise SegmentationError(f"Invalid NIfTI vox_offset={vox_offset_raw}")
+    vox_offset = int(vox_offset_raw)
     scl_slope = float(struct.unpack_from(endian + "f", blob, 112)[0])
     scl_inter = float(struct.unpack_from(endian + "f", blob, 116)[0])
     if not (
@@ -2411,6 +2414,14 @@ def apply_island_filter(
     """
     if not isinstance(result, SegmentationResult):
         raise SegmentationError(f"Expected SegmentationResult, got {type(result).__name__}")
+    min_vol = _coerce_finite_float(min_volume_mm3, "min_volume_mm3")
+    if min_vol <= 0.0:
+        raise SegmentationError("min_volume_mm3 must be > 0")
+    if isinstance(connectivity, (bool, np.bool_)) or not isinstance(connectivity, (int, np.integer)):
+        raise SegmentationError("connectivity must be 6, 18, or 26 (not bool)")
+    conn = int(connectivity)
+    if conn not in (6, 18, 26):
+        raise SegmentationError(f"connectivity must be 6, 18, or 26, got {conn}")
     new_labels: dict[str, LabelMap] = {}
     reports: dict[str, Any] = {}
     filtered: list[str] = []
@@ -2433,7 +2444,7 @@ def apply_island_filter(
             continue
         try:
             new_lm, rep = filter_islands(
-                lm, name, structure_role="support", min_volume_mm3=min_volume_mm3, connectivity=connectivity
+                lm, name, structure_role="support", min_volume_mm3=min_vol, connectivity=conn
             )
         except (SegPostError, GeometryError) as exc:
             raise SegmentationError(f"Island filter failed for {name!r}: {exc}") from exc
@@ -2446,7 +2457,7 @@ def apply_island_filter(
     meta["island_filtered_labels"] = sorted(filtered)
     meta["warnings"] = list(meta.get("warnings", [])) + new_warnings
     meta["island_filter_reports"] = reports
-    meta["island_filter_params"] = {"min_volume_mm3": float(min_volume_mm3), "connectivity": connectivity}
+    meta["island_filter_params"] = {"min_volume_mm3": min_vol, "connectivity": conn}
     meta["voxel_counts"] = {n: int(np.count_nonzero(l.data)) for n, l in new_labels.items()}
     meta["review_status"] = REVIEW_STATUS_DRAFT_AI
     return SegmentationResult(

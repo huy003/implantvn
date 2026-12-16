@@ -156,10 +156,15 @@ def changed_fields(d: dict) -> list[str]:
     for k, v in d.items():
         if k == "graft_volume_changed" and gv_numeric_changed:
             continue
+        is_bool_key = isinstance(k, str) and k.endswith("_changed")
         if isinstance(v, _BOOL_TYPES):
+            if not is_bool_key:
+                raise ValueError(f"{k} là trường số, không nhận bool")
             if bool(v):
                 out.append(k)
         elif v is not None:
+            if is_bool_key:
+                raise ValueError(f"{k} phải là bool")
             vf = _safe_finite(v, str(k), err_cls=ValueError)
             if abs(vf) > 1e-9:
                 out.append(k)

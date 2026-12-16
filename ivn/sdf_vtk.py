@@ -17,10 +17,13 @@ Các khối xây dựng (xem docs/research/A11-08_sdf_backends.md):
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _Iterable, Mapping as _Mapping
 import math
 from typing import Any, Optional, Tuple
 
 import numpy as np
+
+_SDF_FLOAT32_MAX: float = float(np.finfo(np.float32).max)
 
 
 class SdfBackendError(RuntimeError):
@@ -63,7 +66,13 @@ def build_polydata(V: np.ndarray, F: np.ndarray):
     return poly
 
 
-def _sdf_pos_float(val: Any, name: str, *, allow_zero: bool = False) -> float:
+def _sdf_pos_float(
+    val: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    require_float32: bool = False,
+) -> float:
     if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
         raise SdfBackendError(f"{name}: cần số thực hữu hạn (không nhận bool)")
     try:
@@ -73,6 +82,11 @@ def _sdf_pos_float(val: Any, name: str, *, allow_zero: bool = False) -> float:
     if not math.isfinite(out) or out < 0.0 or (out == 0.0 and not allow_zero):
         op = ">= 0" if allow_zero else "> 0"
         raise SdfBackendError(f"{name}: phải hữu hạn và {op}")
+    if require_float32:
+        with np.errstate(over="ignore"):
+            f32 = np.float32(out)
+        if out > _SDF_FLOAT32_MAX or not bool(np.isfinite(f32)):
+            raise SdfBackendError(f"{name}: vượt phạm vi float32 hữu hạn")
     return out
 
 
@@ -85,12 +99,65 @@ def _sdf_pos_int(val: Any, name: str) -> int:
     return iv
 
 
-def _sdf_validate_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
-    if isinstance(V, (bool, np.bool_, str, bytes)) or isinstance(F, (bool, np.bool_, str, bytes)):
-        raise SdfBackendError("V/F không hợp lệ")
+def _sdf_seq_has_bool_or_bad(obj: Any, *, _depth: int = 0) -> bool:
+    if _depth > 8:
+        raise SdfBackendError("dữ liệu đầu vào SDF lồng quá sâu")
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            return True
+        if obj.dtype == object:
+            return any(_sdf_seq_has_bool_or_bad(x, _depth=_depth + 1) for x in obj.flat)
+        return False
+    if isinstance(obj, (str, bytes, bytearray, memoryview, _Mapping, set, frozenset)):
+        raise SdfBackendError("dữ liệu SDF không nhận chuỗi, dict hoặc tập hợp")
+    if isinstance(obj, _Iterable):
+        return any(_sdf_seq_has_bool_or_bad(x, _depth=_depth + 1) for x in obj)
+    return False
+
+
+def _sdf_materialize_non_array(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj
+    if isinstance(obj, (bool, np.bool_, str, bytes, bytearray, memoryview, _Mapping, set, frozenset)):
+        raise SdfBackendError("dữ liệu đầu vào SDF không hợp lệ")
+    if isinstance(obj, (list, tuple)):
+        return obj
+    if isinstance(obj, _Iterable):
+        return [
+            list(r) if (isinstance(r, _Iterable) and not isinstance(r, (str, bytes, bytearray, np.ndarray, _Mapping, set, frozenset))) else r
+            for r in obj
+        ]
+    raise SdfBackendError("dữ liệu đầu vào SDF không hợp lệ")
+
+
+def _sdf_validate_origin(origin: Any) -> np.ndarray:
+    mat = _sdf_materialize_non_array(origin)
+    if _sdf_seq_has_bool_or_bad(mat):
+        raise SdfBackendError("origin không được chứa bool")
     try:
-        v_raw = np.asarray(V)
-        f_raw = np.asarray(F)
+        org_raw = np.asarray(mat)
+        if org_raw.dtype == bool or org_raw.dtype.kind == "b":
+            raise SdfBackendError("origin không nhận bool")
+        org = np.asarray(org_raw, dtype=np.float64)
+    except SdfBackendError:
+        raise
+    except (TypeError, ValueError, OverflowError):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn") from None
+    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
+        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
+    return org
+
+
+def _sdf_validate_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
+    v_mat = _sdf_materialize_non_array(V)
+    f_mat = _sdf_materialize_non_array(F)
+    if _sdf_seq_has_bool_or_bad(v_mat) or _sdf_seq_has_bool_or_bad(f_mat):
+        raise SdfBackendError("V/F không được chứa giá trị bool")
+    try:
+        v_raw = np.asarray(v_mat)
+        f_raw = np.asarray(f_mat)
     except (TypeError, ValueError, OverflowError):
         raise SdfBackendError("V/F không hợp lệ hoặc tràn số học") from None
     if v_raw.dtype == bool or v_raw.dtype.kind == "b" or f_raw.dtype == bool or f_raw.dtype.kind == "b":
@@ -221,12 +288,10 @@ def _ipd(poly):
 def ipd_full_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, shape, w: float) -> np.ndarray:
     """|d| (float32, chặn ở w) trên TOÀN lưới bằng một ``vtkSampleFunction`` + ``vtkImplicitPolyDataDistance``."""
     s_f = _sdf_pos_float(s, "s", allow_zero=False)
-    w_f = _sdf_pos_float(w, "w", allow_zero=True)
+    w_f = _sdf_pos_float(w, "w", allow_zero=True, require_float32=True)
     sh = _sdf_validate_shape(shape)
     V_c, F_c = _sdf_validate_mesh(V, F)
-    org = np.asarray(origin, dtype=np.float64)
-    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
-        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
+    org = _sdf_validate_origin(origin)
     m = _need()
     ns, sf_cls = m[0], m[5]
     d = _sample_block(_ipd(build_polydata(V_c, F_c)), org, sh, s_f, sf_cls, ns)
@@ -239,22 +304,10 @@ def ipd_block_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: floa
     Trả ``(d, số_nút_đã_đánh_giá)``."""
     block_i = _sdf_pos_int(block, "block")
     s_f = _sdf_pos_float(s, "s", allow_zero=False)
-    w_f = _sdf_pos_float(w, "w", allow_zero=True)
+    w_f = _sdf_pos_float(w, "w", allow_zero=True, require_float32=True)
     sh = _sdf_validate_shape(shape)
     V_c, F_c = _sdf_validate_mesh(V, F)
-    if isinstance(origin, (bool, np.bool_, str, bytes)):
-        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
-    try:
-        org_raw = np.asarray(origin)
-        if org_raw.dtype == bool or org_raw.dtype.kind == "b":
-            raise SdfBackendError("origin không nhận bool")
-        org = np.asarray(org_raw, dtype=np.float64)
-    except SdfBackendError:
-        raise
-    except (TypeError, ValueError, OverflowError):
-        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn") from None
-    if org.shape != (3,) or not bool(np.all(np.isfinite(org))):
-        raise SdfBackendError("origin phải gồm 3 số thực hữu hạn")
+    org = _sdf_validate_origin(origin)
     mask_arr = np.asarray(mask)
     if mask_arr.shape != sh:
         raise SdfBackendError("mask.shape phải khớp shape")
@@ -313,6 +366,7 @@ def stencil_inside(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, s
 def modeller_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float, shape, w: float,
                       *, per_voxel: bool = False) -> np.ndarray:
     """|d| (float32, chặn ở w) bằng ``vtkImplicitModeller`` (lớp mà BSR kế thừa)."""
+    w_f = _sdf_pos_float(w, "w", allow_zero=True, require_float32=True)
     import vtkmodules.all as vtk  # noqa: PLC0415 - hiếm dùng, chỉ để benchmark
     ns = _need()[0]
     sh = tuple(int(x) for x in shape)
@@ -323,7 +377,7 @@ def modeller_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float
     mdl.SetModelBounds(float(origin[0]), float(hi[0]), float(origin[1]), float(hi[1]), float(origin[2]), float(hi[2]))
     mdl.SetAdjustBounds(0)
     mdl.CappingOff()
-    mdl.SetMaximumDistance(float(w) / float((hi - np.asarray(origin)).max()))
+    mdl.SetMaximumDistance(float(w_f) / float((hi - np.asarray(origin)).max()))
     mdl.SetOutputScalarTypeToFloat()
     if per_voxel:
         mdl.SetProcessModeToPerVoxel()
@@ -331,4 +385,4 @@ def modeller_distance(V: np.ndarray, F: np.ndarray, origin: np.ndarray, s: float
         mdl.SetProcessModeToPerCell()
     mdl.Update()
     d = ns.vtk_to_numpy(mdl.GetOutput().GetPointData().GetScalars()).reshape(sh, order="F")
-    return np.minimum(d, np.float32(w)).astype(np.float32)
+    return np.minimum(d, np.float32(w_f)).astype(np.float32)
