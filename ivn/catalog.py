@@ -633,15 +633,57 @@ _PHI_PHONE_DOMESTIC_RES = (
 )
 _PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
-_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:\s*name|\s*id)?|benh\s*nhan|ho\s*(?:va\s*)?ten|ngay\s*sinh|dia\s*chi|(?:so\s*)?dien\s*thoai|can\s*cuoc|chung\s*minh|bn|mrn|cccd|cmnd|sdt)\s*[:=]\s*\S",
-    re.IGNORECASE,
-)
+_PHI_EXTRA_DICOM_TAGS: frozenset[str] = frozenset({
+    "RequestedProcedureID",
+    "AdmissionID",
+    "IssuerOfAdmissionID",
+    "ScheduledProcedureStepID",
+    "PerformedProcedureStepID",
+    "PlacerOrderNumberImagingServiceRequest",
+    "FillerOrderNumberImagingServiceRequest",
+    "PersonName",
+    "PersonTelephoneNumbers",
+    "PersonAddress",
+    "RequestingService",
+})
+_PHI_ALL_DICOM_TAGS: frozenset[str] = _PHI_DICOM_TAGS | _PHI_EXTRA_DICOM_TAGS
 _PHI_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _PHI_DICOM_KEY_NORMS: frozenset[str] = frozenset(
     re.sub(r"[^a-z0-9]+", "_", _PHI_CAMEL_SPLIT_RE.sub("_", tag).casefold()).strip("_")
-    for tag in _PHI_DICOM_TAGS
-) | frozenset(tag.casefold() for tag in _PHI_DICOM_TAGS)
+    for tag in _PHI_ALL_DICOM_TAGS
+) | frozenset(tag.casefold() for tag in _PHI_ALL_DICOM_TAGS)
+_PHI_DICOM_MARKER_ALTS: tuple[str, ...] = tuple(
+    r"[\s_.-]*".join(
+        re.escape(part.lower())
+        for part in _PHI_CAMEL_SPLIT_RE.sub(" ", tag).split()
+    )
+    for tag in sorted(_PHI_ALL_DICOM_TAGS)
+)
+_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[\"'/])(?:"
+    r"patient(?:[\s_.-]*(?:name|id|code))?"
+    r"|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth|full[\s_.-]*name|medical[\s_.-]*record|national[\s_.-]*id"
+    r"|bn|mrn|dob|cccd|cmnd|sdt|ssn"
+    r"|" + "|".join(_PHI_DICOM_MARKER_ALTS) +
+    r")[\"']?\s*[:=]\s*\S",
+    re.IGNORECASE,
+)
+_PHI_COMPACT_VI_TOKENS: tuple[str, ...] = (
+    "patient",
+    "benhnhan",
+    "hoten",
+    "hovaten",
+    "ngaysinh",
+    "diachi",
+    "dienthoai",
+    "sodienthoai",
+    "cancuoc",
+    "chungminh",
+    "cccd",
+    "cmnd",
+)
 # Character-class path regexes avoid triggering portability static path scanners.
 _PHI_USER_PATH_RE = re.compile(
     r"(?:"
@@ -773,6 +815,8 @@ def _is_patient_key(key: str) -> bool:
     norm = re.sub(r"[^a-z0-9]+", "_", camel_split.casefold()).strip("_")
     compact = norm.replace("_", "")
     if norm in _PHI_PATIENT_KEYS or norm in _PHI_DICOM_KEY_NORMS or compact in _PHI_DICOM_KEY_NORMS:
+        return True
+    if any(tok in compact for tok in _PHI_COMPACT_VI_TOKENS):
         return True
     return any(
         tok in norm
@@ -1749,6 +1793,30 @@ def _validate_commercial_dicts(
                         f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
                         "Implant collar_height_mm + apical_dome_height_mm must be strictly less than length_mm.",
                     )
+                else:
+                    # Mirror ParametricImplantSpec float64 strictness so sub-ULP domes/collars never unlock L6
+                    # only to raise CatalogSelectError during parametric mesh construction.
+                    len_f = float(length)
+                    collar_f = float(collar_h) if collar_h is not None else 0.0
+                    dome_f = float(dome_h) if dome_h is not None else 0.0
+                    z_dome_f = len_f - dome_f
+                    body_h_f = z_dome_f - collar_f
+                    if (collar_h is not None or dome_h is not None) and (
+                        collar_f + dome_f >= len_f or not (math.isfinite(body_h_f) and body_h_f > 0.0)
+                    ):
+                        add_err(
+                            "INVALID_IMPLANT_GEOMETRY",
+                            "catalog",
+                            f"{p}.apical_dome_height_mm" if dome_h is not None else f"{p}.collar_height_mm",
+                            "Implant collar_height_mm + apical_dome_height_mm collapses body height in float64.",
+                        )
+                    elif dome_h is not None and dome_f > 0.0 and not (collar_f < z_dome_f < len_f):
+                        add_err(
+                            "INVALID_APICAL_DOME_HEIGHT",
+                            "catalog",
+                            f"{p}.apical_dome_height_mm",
+                            "Implant apical_dome_height_mm degenerates in float64 precision (length_mm - dome not in (collar, length)).",
+                        )
             if (
                 plat_diam is not None
                 and diam is not None

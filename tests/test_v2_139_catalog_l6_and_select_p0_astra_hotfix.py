@@ -529,3 +529,120 @@ def test_worktree_import_isolation_for_v2_139() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     assert Path(cat_mod.__file__).resolve().is_relative_to(repo_root)
     assert Path(sel_mod.__file__).resolve().is_relative_to(repo_root)
+
+
+# ===========================================================================
+# R2 (AUDIT-V2139): P1-1R compact/ZWSP Vietnamese + DICOM workflow PHI &
+#                   P3-1R sub-ULP float64 apical_dome_height_mm parity
+# ===========================================================================
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "họ\u200btên",
+        "ngày\u200bsinh",
+        "địa\u200bchỉ",
+        "bệnh\u200bnhân",
+        "số\u200bđiện\u200bthoại",
+        "họtên",
+        "ngàysinh",
+        "địachỉ",
+        "bệnhnhân",
+        "sốđiệnthoại",
+        "RequestedProcedureID",
+        "AdmissionID",
+    ],
+)
+def test_r2_p1_1r_compact_zwsp_vietnamese_and_dicom_workflow_phi_keys_block_l6(
+    tmp_path: Path, bad_key: str
+) -> None:
+    secret_val = "Nguyen Van A"
+    findings = scan_catalog_phi({bad_key: secret_val})
+    assert findings, f"scan_catalog_phi missed key {bad_key!r}"
+    encoded_f = json.dumps(findings, ensure_ascii=False)
+    assert bad_key not in encoded_f
+    assert secret_val not in encoded_f
+
+    cat, kit = _valid_commercial_bundle()
+    cat[bad_key] = secret_val
+    rep = _run_bundle(tmp_path, cat, kit, tag="r2_phi_key")
+    assert rep["status"] == "INVALID_DATA"
+    assert rep["clinic_unlock_allowed"] is False
+    assert rep["phi_detected"] is True
+    encoded_rep = json.dumps(rep, ensure_ascii=False)
+    assert bad_key not in encoded_rep
+    assert secret_val not in encoded_rep
+
+
+@pytest.mark.parametrize(
+    "bad_note,secrets",
+    [
+        ("họ_tên: Nguyen Van A", ("họ_tên", "Nguyen Van A")),
+        ("PatientBirthDate=19900101", ("PatientBirthDate", "19900101")),
+        ("AccessionNumber=ACC-1", ("AccessionNumber", "ACC-1")),
+        ("RequestedProcedureID=RP-99", ("RequestedProcedureID", "RP-99")),
+        ("AdmissionID=ADM-77", ("AdmissionID", "ADM-77")),
+        ("họ\u200btên: Tran Thi B", ("Tran Thi B",)),
+    ],
+)
+def test_r2_p1_1r_underscored_vn_and_dicom_tag_values_block_l6_zero_echo(
+    tmp_path: Path, bad_note: str, secrets: tuple[str, ...]
+) -> None:
+    findings = scan_catalog_phi({"source_note": bad_note})
+    assert findings, f"scan_catalog_phi missed value {bad_note!r}"
+    encoded_f = json.dumps(findings, ensure_ascii=False)
+    for secret in secrets:
+        assert secret not in encoded_f
+
+    cat, kit = _valid_commercial_bundle()
+    cat["source_note"] = bad_note
+    rep = _run_bundle(tmp_path, cat, kit, tag="r2_phi_val")
+    assert rep["status"] == "INVALID_DATA"
+    assert rep["clinic_unlock_allowed"] is False
+    assert rep["phi_detected"] is True
+    encoded_rep = json.dumps(rep, ensure_ascii=False)
+    for secret in secrets:
+        assert secret not in encoded_rep
+
+
+def test_r2_p1_1r_clean_vietnamese_dental_labels_stay_phi_free(tmp_path: Path) -> None:
+    clean_payload = {
+        "ghi_chu": "Tài liệu kỹ thuật hãng trụ implant vùng răng hàm dưới, không chứa thông tin cá nhân.",
+        "mo_ta_hinh_hoc": "Trụ thuôn ren ngoài, đường kính 4.0 mm, chiều dài 10.0 mm, bề mặt xử lý nhám.",
+        "tham_chieu_nguon": "IFU-2026-REV3; mã kiểm tra REF-4010; lô LOT-2026A",
+        "duong_kinh_mm": 4.0,
+        "chieu_dai_mm": 10.0,
+        "vi_tri_rang": "R46",
+    }
+    assert scan_catalog_phi(clean_payload) == []
+
+    cat, kit = _valid_commercial_bundle()
+    cat["source_note"] = "Tài liệu kỹ thuật hãng trụ răng hàm dưới IFU-2026 (không chứa dữ liệu bệnh nhân)."
+    rep = _run_bundle(tmp_path, cat, kit, tag="r2_clean_vn")
+    assert rep["status"] == "READY_FOR_L6"
+    assert rep["clinic_unlock_allowed"] is True
+    assert rep["phi_detected"] is False
+
+
+def test_r2_p3_1r_sub_ulp_apical_dome_height_blocked_in_l6_and_matches_from_entry(
+    tmp_path: Path,
+) -> None:
+    cat, kit = _valid_commercial_bundle()
+    cat["items"][0]["apical_dome_height_mm"] = 1e-18
+    with pytest.raises(CatalogSelectError):
+        ParametricImplantSpec.from_entry(cat["items"][0])
+
+    rep = _run_bundle(tmp_path, cat, kit, tag="r2_sub_ulp_dome")
+    assert rep["status"] == "INVALID_DATA"
+    assert rep["clinic_unlock_allowed"] is False
+    assert "INVALID_APICAL_DOME_HEIGHT" in rep["summary"]["error_codes"]
+
+    # Control: flat apex (0.0) and normal positive dome (0.5) both unlock L6 and build ParametricImplantSpec.
+    for ok_dome in (0.0, 0.5):
+        cat_ok, kit_ok = _valid_commercial_bundle()
+        cat_ok["items"][0]["apical_dome_height_mm"] = ok_dome
+        spec = ParametricImplantSpec.from_entry(cat_ok["items"][0])
+        assert spec.apical_dome_height_mm == ok_dome
+        rep_ok = _run_bundle(tmp_path, cat_ok, kit_ok, tag=f"r2_ok_dome_{ok_dome}")
+        assert rep_ok["status"] == "READY_FOR_L6"
+        assert rep_ok["clinic_unlock_allowed"] is True
