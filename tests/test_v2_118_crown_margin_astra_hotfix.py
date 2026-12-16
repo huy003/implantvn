@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+import time
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
@@ -1225,3 +1226,375 @@ def test_audit_v2118r_p1_3_combining_mark_digit_and_non_vi_onset_bypasses_blocke
             assert summary["phi_free"] is True
             encoded = json.dumps(summary, allow_nan=False, ensure_ascii=False)
             assert json.loads(encoded)["crown_id"] == clean_id
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R2 P1-1: Staggered / Remeshed & Multi-Ring Scalloped Hollow Crowns + 80..89.5 Knife-Edge
+# --------------------------------------------------------------------------------------------------
+def _r_ellipse_r2(theta: float, a: float, b: float) -> float:
+    return 1.0 / math.hypot(math.cos(theta) / a, math.sin(theta) / b)
+
+
+def _build_staggered_scalloped_hollow(
+    *,
+    n_theta: int = 48,
+    stagger: float = 0.5,
+    mode: str = "watertight_cup",
+    cone_deg: float = 0.0,
+    a: float = 2.0,
+    b: float = 4.0,
+    amp: float = 0.5,
+    wall_t: float = 0.4,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths_o = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    ths_i = ths_o + stagger * (2.0 * math.pi / float(n_theta))
+    s_vals = np.linspace(0.0, 1.0, 5)
+    z_top = 4.0
+    tan_c = math.tan(math.radians(cone_deg))
+    verts: List[List[float]] = []
+    for s in s_vals:
+        for th in ths_o:
+            zm = 0.5 + amp * math.cos(float(th)) ** 2
+            z = zm + float(s) * (z_top - zm)
+            r = _r_ellipse_r2(float(th), a, b) + (z - zm) * tan_c
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    in_base = len(verts)
+    z_in_top = z_top - 0.8 if mode == "watertight_cup" else z_top
+    for s in s_vals:
+        for th in ths_i:
+            zm = 0.5 + amp * math.cos(float(th)) ** 2
+            z = zm + float(s) * (z_in_top - zm)
+            r = max(0.3, _r_ellipse_r2(float(th), a, b) + (z - zm) * tan_c - wall_t)
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    faces: List[List[int]] = []
+    for k in range(4):
+        b0, b1 = k * n_theta, (k + 1) * n_theta
+        ib0, ib1 = in_base + k * n_theta, in_base + (k + 1) * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+            faces.append([ib0 + i, ib1 + j, ib0 + j])
+            faces.append([ib0 + i, ib1 + i, ib1 + j])
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([i, in_base + i, j])
+        faces.append([j, in_base + i, in_base + j])
+    if mode == "watertight_intaglio":
+        o_t, i_t = 4 * n_theta, in_base + 4 * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([o_t + i, o_t + j, i_t + i])
+            faces.append([o_t + j, i_t + j, i_t + i])
+    else:
+        tc_o = len(verts)
+        verts.append([0.0, 0.0, z_top])
+        tc_i = len(verts)
+        verts.append([0.0, 0.0, z_in_top])
+        o_t, i_t = 4 * n_theta, in_base + 4 * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([tc_o, o_t + i, o_t + j])
+            faces.append([tc_i, i_t + j, i_t + i])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, v[:n_theta].copy()
+
+
+def _build_two_ring_scalloped_hollow(
+    *, n_theta: int = 48, stagger_mid: float = 0.0
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    ths_m = ths + stagger_mid * (2.0 * math.pi / float(n_theta))
+    z_top, z_in_top = 4.0, 3.2
+    verts: List[List[float]] = []
+    for r, is_top, th_arr in (
+        (2.5, False, ths),
+        (2.5, True, ths),
+        (1.85, False, ths_m),
+        (1.2, False, ths),
+        (1.2, True, ths),
+    ):
+        for th in th_arr:
+            z = (z_top if r > 2.0 else z_in_top) if is_top else (0.5 + 0.5 * math.cos(float(th)) ** 2)
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    tc_o = len(verts)
+    verts.append([0.0, 0.0, z_top])
+    tc_i = len(verts)
+    verts.append([0.0, 0.0, z_in_top])
+    faces: List[List[int]] = []
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([i, j, n_theta + j])
+        faces.append([i, n_theta + j, n_theta + i])
+        faces.append([3 * n_theta + i, 4 * n_theta + j, 3 * n_theta + j])
+        faces.append([3 * n_theta + i, 4 * n_theta + i, 4 * n_theta + j])
+        faces.append([i, 2 * n_theta + i, j])
+        faces.append([j, 2 * n_theta + i, 2 * n_theta + j])
+        faces.append([2 * n_theta + i, 3 * n_theta + j, 2 * n_theta + j])
+        faces.append([2 * n_theta + i, 3 * n_theta + i, 3 * n_theta + j])
+        faces.append([tc_o, n_theta + i, n_theta + j])
+        faces.append([tc_i, 4 * n_theta + j, 4 * n_theta + i])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, v[:n_theta].copy()
+
+
+def _build_scalloped_knife_edge_cup(
+    theta_deg: float, *, dr_mm: float = 0.08, n_theta: int = 48, amp: float = 0.5
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    dz = dr_mm / math.tan(math.radians(theta_deg))
+    verts: List[List[float]] = []
+    for z_off, r, fixed_top in (
+        (0.0, 2.0, False),
+        (dz, 2.0 + dr_mm, False),
+        (4.5, 2.0 + dr_mm, True),
+        (1.0, 1.8, False),
+        (3.5, 1.6, True),
+    ):
+        for th in ths:
+            z = z_off if fixed_top else (0.5 + amp * math.cos(float(th)) ** 2 + z_off)
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    tc_out = len(verts)
+    verts.append([0.0, 0.0, 4.5])
+    tc_in = len(verts)
+    verts.append([0.0, 0.0, 3.5])
+    faces: List[List[int]] = []
+    for b0, b1 in ((0, n_theta), (n_theta, 2 * n_theta)):
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    for b0, b1 in ((0, 3 * n_theta), (3 * n_theta, 4 * n_theta)):
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b1 + j, b0 + j])
+            faces.append([b0 + i, b1 + i, b1 + j])
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([tc_out, 2 * n_theta + i, 2 * n_theta + j])
+        faces.append([tc_in, 4 * n_theta + j, 4 * n_theta + i])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, v[:n_theta].copy()
+
+
+def test_audit_v2118r2_p1_1_staggered_multiring_scalloped_hollow_and_knife_edge_89_5():
+    kw = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+
+    # (1) & (2) Staggered V2-100 watertight_intaglio & watertight_cup (0 deg scalloped ellipse)
+    for mode in ("watertight_intaglio", "watertight_cup"):
+        v_s, f_s, m_s = _build_staggered_scalloped_hollow(n_theta=48, stagger=0.5, mode=mode)
+        qc_s = _assert_origin_and_se3_match(v_s, f_s, m_s, **kw)
+        assert qc_s.status == "PASS"
+        assert qc_s.passed is True
+        assert qc_s.failure_reasons == ()
+        assert qc_s.max_emergence_angle_deg_measured < 1e-6
+        assert qc_s.max_margin_gap_mm_measured < 1e-6
+
+    # (3) Staggered clinical 20.0 deg conical scalloped watertight_cup
+    v_c, f_c, m_c = _build_staggered_scalloped_hollow(
+        n_theta=48, stagger=0.5, mode="watertight_cup", cone_deg=20.0, a=2.0, b=2.0
+    )
+    qc_c = _assert_origin_and_se3_match(v_c, f_c, m_c, **kw)
+    assert qc_c.status == "PASS"
+    assert qc_c.max_emergence_angle_deg_measured == pytest.approx(20.0, abs=1e-6)
+    assert qc_c.max_margin_gap_mm_measured < 1e-6
+
+    # (4) Tiny 0.1 mm physiological scallop (stagger=0.5, n=64) & stagger=0.25 (n=48, amp=0.5)
+    for n_th, stag, amp_v in ((64, 0.5, 0.1), (48, 0.25, 0.5)):
+        v_p, f_p, m_p = _build_staggered_scalloped_hollow(
+            n_theta=n_th, stagger=stag, mode="watertight_cup", a=2.5, b=2.5, amp=amp_v, wall_t=1.3
+        )
+        qc_p = _assert_origin_and_se3_match(v_p, f_p, m_p, **kw)
+        assert qc_p.status == "PASS"
+        assert qc_p.max_emergence_angle_deg_measured < 1e-6
+        assert qc_p.max_margin_gap_mm_measured < 1e-6
+
+    # (5) 2-ring radially subdivided scalloped bottom annulus (aligned & staggered middle ring)
+    for stag_mid in (0.0, 0.5):
+        v_2r, f_2r, m_2r = _build_two_ring_scalloped_hollow(n_theta=48, stagger_mid=stag_mid)
+        qc_2r = _assert_origin_and_se3_match(v_2r, f_2r, m_2r, **kw)
+        assert qc_2r.status == "PASS"
+        assert qc_2r.max_emergence_angle_deg_measured < 1e-6
+        assert qc_2r.max_margin_gap_mm_measured < 1e-6
+
+    # (6) Knife-edge monotonicity preserved all the way through 89.0 & 89.5 deg (dr=0.08 & dr=1.0 + scalloped)
+    for dr_val in (0.08, 1.0):
+        prev_ang = -1.0
+        for th_k in (80.0, 85.0, 88.0, 89.0, 89.5):
+            vk, fk, mk = _build_knife_edge_hollow_cup(th_k, dr_mm=dr_val, n_theta=48)
+            qck = _assert_origin_and_se3_match(vk, fk, mk, **kw)
+            assert qck.status == "FAIL"
+            assert qck.failure_reasons == ("emergence_angle_exceeds_max",)
+            assert qck.max_margin_gap_mm_measured < 1e-6
+            assert qck.max_emergence_angle_deg_measured > prev_ang
+            assert qck.max_emergence_angle_deg_measured == pytest.approx(th_k, abs=5e-3)
+            prev_ang = qck.max_emergence_angle_deg_measured
+
+    for th_sc in (80.0, 85.0, 88.0, 89.5):
+        vs, fs, ms = _build_scalloped_knife_edge_cup(th_sc, dr_mm=0.08, n_theta=48, amp=0.5)
+        qcs = _assert_origin_and_se3_match(vs, fs, ms, **kw)
+        assert qcs.status == "FAIL"
+        assert qcs.failure_reasons == ("emergence_angle_exceeds_max",)
+        assert qcs.max_margin_gap_mm_measured < 1e-6
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R2 P1-2: Bounded axis_bottom_fan Preserves Subdivided Overhangs Touching r = 0
+# --------------------------------------------------------------------------------------------------
+def _build_subdivided_axis_overhang_solid(theta_deg: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if theta_deg == 90.0:
+        poly = [(3.5, 0.5), (3.5, 4.5), (-0.3, 4.5), (-0.3, 1.5), (0.6, 1.5), (0.6, 0.5)]
+        z_mid = 1.5
+        m_zhi = 2.0
+    else:
+        z_hi = 1.0 + 0.9 / math.tan(math.radians(theta_deg))
+        poly = [(3.5, 0.5), (3.5, 4.5), (-0.3, 4.5), (-0.3, z_hi), (0.6, 1.0), (0.6, 0.5)]
+        z_mid = 1.0 + (0.6 / 0.9) * (z_hi - 1.0)
+        m_zhi = z_hi + 0.1
+    y_half = 2.0
+    n_p = len(poly)
+    verts: List[List[float]] = [[x, -y_half, z] for x, z in poly] + [[x, y_half, z] for x, z in poly]
+    vc = len(verts)
+    verts.append([0.0, 0.0, z_mid])
+    faces: List[List[int]] = []
+    for i in range(n_p):
+        j = (i + 1) % n_p
+        if i == 3:
+            a, b, c, d = 3, 4, n_p + 4, n_p + 3
+            faces.extend([[a, b, vc], [b, c, vc], [c, d, vc], [d, a, vc]])
+        else:
+            faces.append([i, j, n_p + j])
+            faces.append([i, n_p + j, n_p + i])
+    vf = len(verts)
+    verts.append([1.5, -y_half, 2.5])
+    vb = len(verts)
+    verts.append([1.5, y_half, 2.5])
+    for i in range(n_p):
+        j = (i + 1) % n_p
+        faces.append([vf, j, i])
+        faces.append([vb, n_p + i, n_p + j])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    signed_vol = float(np.sum(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]]))) / 6.0)
+    if signed_vol < 0.0:
+        f = f[:, [0, 2, 1]]
+    m = _scalloped_prism_margin(-0.3, 3.5, y_half, 0.5, m_zhi)
+    return v, f, m
+
+
+def test_audit_v2118r2_p1_2_subdivided_axis_overhangs_never_flip_to_false_pass():
+    for theta in (28.0, 35.0, 45.0, 60.0):
+        v_o, f_o, m_o = _build_subdivided_axis_overhang_solid(theta)
+        qc_o = _assert_origin_and_se3_match(
+            v_o, f_o, m_o, **_em_defaults(max_emergence_angle_deg=20.0, max_margin_gap_mm=0.10)
+        )
+        assert qc_o.status == "FAIL"
+        assert qc_o.passed is False
+        assert qc_o.failure_reasons == ("emergence_angle_exceeds_max",)
+        assert qc_o.max_emergence_angle_deg_measured == pytest.approx(theta, abs=1e-6)
+        assert qc_o.max_margin_gap_mm_measured < 1e-6
+
+    # 90.0 deg horizontal cantilever shelf subdivided at (0, 0, 1.50)
+    v90, f90, m90 = _build_subdivided_axis_overhang_solid(90.0)
+    qc90 = _assert_origin_and_se3_match(
+        v90, f90, m90, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.10)
+    )
+    assert qc90.status == "FAIL"
+    assert qc90.failure_reasons == ("emergence_angle_exceeds_max",)
+    assert qc90.max_emergence_angle_deg_measured == pytest.approx(90.0, abs=1e-6)
+    assert qc90.max_margin_gap_mm_measured < 1e-6
+
+
+# --------------------------------------------------------------------------------------------------
+# AUDIT-V2118R2 P2-1: Continuous 360-deg Slice Closes <15 deg Slot Blind Gaps & Cuts 2304-Face Time
+# --------------------------------------------------------------------------------------------------
+def _build_slotted_c_crown_with_circular_margin(
+    *, slot_deg: float = 10.0, n_arc: int = 72
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths = np.linspace(math.radians(42.0), math.radians(360.0 + 42.0 - slot_deg), n_arc)
+    r_in_top = 1.5 - 0.5 * math.tan(math.radians(60.0))
+    zr = ((0.5, 1.5), (1.0, 1.5), (1.5, r_in_top), (4.5, r_in_top))
+    r_out = 3.5
+    n_loop = 2 * n_arc
+    verts: List[List[float]] = []
+    for z, r_in in zr:
+        for th in ths:
+            verts.append([r_out * math.cos(float(th)), r_out * math.sin(float(th)), z])
+        for th in reversed(ths):
+            verts.append([r_in * math.cos(float(th)), r_in * math.sin(float(th)), z])
+    faces: List[List[int]] = []
+    for k in range(len(zr) - 1):
+        b0, b1 = k * n_loop, (k + 1) * n_loop
+        for i in range(n_loop):
+            j = (i + 1) % n_loop
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    top_b = (len(zr) - 1) * n_loop
+    for i in range(n_arc - 1):
+        o0, o1 = i, i + 1
+        i0, i1 = n_loop - 1 - i, n_loop - 2 - i
+        faces.append([o0, i1, o1])
+        faces.append([o0, i0, i1])
+        faces.append([top_b + o0, top_b + o1, top_b + i1])
+        faces.append([top_b + o0, top_b + i1, top_b + i0])
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f, _circle(1.5, 0.5, n=48)
+
+
+def test_audit_v2118r2_p2_1_narrow_slot_blind_gap_closed_and_2304_face_speed():
+    # (1) 350 deg C-crown with 10 deg slot (and 2 deg, 0.5 deg slots) + circular margin enclosing r=0
+    for slot_deg in (10.0, 2.0, 0.5):
+        v_sl, f_sl, m_sl = _build_slotted_c_crown_with_circular_margin(slot_deg=slot_deg, n_arc=72)
+        qc_sl = _assert_origin_and_se3_match(
+            v_sl, f_sl, m_sl, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=5.0)
+        )
+        assert qc_sl.status == "FAIL"
+        assert "emergence_angle_exceeds_max" in qc_sl.failure_reasons
+        assert qc_sl.max_emergence_angle_deg_measured > 59.0
+
+    # (2) 2,304-face hollow cup (n_theta=96, 5 axial strips, 960 inner faces) must finish well under 3.0s
+    n_th = 96
+    ths = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False)
+    zs_o = np.linspace(0.5, 4.5, 6)
+    zs_i = np.linspace(0.5, 3.5, 6)
+    verts_b = [[2.0 * math.cos(float(t)), 2.0 * math.sin(float(t)), float(z)] for z in zs_o for t in ths]
+    ib = len(verts_b)
+    verts_b += [[1.5 * math.cos(float(t)), 1.5 * math.sin(float(t)), float(z)] for z in zs_i for t in ths]
+    tco = len(verts_b)
+    verts_b.append([0.0, 0.0, 4.5])
+    tci = len(verts_b)
+    verts_b.append([0.0, 0.0, 3.5])
+    faces_b: List[List[int]] = []
+    for k in range(5):
+        b0, b1 = k * n_th, (k + 1) * n_th
+        i0, i1 = ib + k * n_th, ib + (k + 1) * n_th
+        for i in range(n_th):
+            j = (i + 1) % n_th
+            faces_b.append([b0 + i, b0 + j, b1 + j])
+            faces_b.append([b0 + i, b1 + j, b1 + i])
+            faces_b.append([i0 + i, i1 + j, i0 + j])
+            faces_b.append([i0 + i, i1 + i, i1 + j])
+    for i in range(n_th):
+        j = (i + 1) % n_th
+        faces_b.append([i, ib + j, j])
+        faces_b.append([i, ib + i, ib + j])
+        faces_b.append([tco, 5 * n_th + i, 5 * n_th + j])
+        faces_b.append([tci, ib + 5 * n_th + j, ib + 5 * n_th + i])
+    v_2304 = np.asarray(verts_b, dtype=np.float64)
+    f_2304 = np.asarray(faces_b, dtype=np.int64)
+    m_2304 = v_2304[:n_th].copy()
+    assert int(f_2304.shape[0]) == 2304
+
+    t0 = time.perf_counter()
+    qc_2304 = _assert_origin_and_se3_match(
+        v_2304, f_2304, m_2304, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+    )
+    elapsed_both = time.perf_counter() - t0
+    assert qc_2304.status == "PASS"
+    assert qc_2304.max_emergence_angle_deg_measured < 1e-6
+    assert qc_2304.max_margin_gap_mm_measured < 1e-6
+    assert elapsed_both < 6.0  # < 3.0s per call (origin + SE(3) combined < 6.0s; was 28.63s per call!)
