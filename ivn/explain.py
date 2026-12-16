@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
-from ivn.report_guard import allowed_values, check_text, guard
+from ivn.report_guard import (
+    allowed_values,
+    check_narrative_approval_claims,
+    check_narrative_phi,
+    check_text,
+    guard,
+)
 from ivn.schema_validate import SchemaValidationError, validate_case
 
 VALID_AUDIENCES: frozenset[str] = frozenset({"clinician", "patient"})
@@ -223,7 +229,7 @@ def _fmt_vnd(value: object, allowed: set[float]) -> str | None:
 
 def _is_safe_text_fragment(fragment: object, case_data: dict[str, Any]) -> bool:
     """Kiểm tra một đoạn chuỗi từ case JSON có an toàn khi nhúng vào văn mẫu hay không."""
-    if not isinstance(fragment, str) or not fragment.strip():
+    if type(fragment) is not str or not fragment.strip():
         return False
     if check_text(fragment, case_data):
         return False
@@ -848,7 +854,7 @@ def explain_case(
             validated_case_id=validated_case_id,
         )
 
-    if not isinstance(raw_text, str) or not raw_text.strip():
+    if type(raw_text) is not str or not raw_text.strip():
         return ExplanationResult(
             text=fallback,
             audience=validated_audience,
@@ -858,21 +864,38 @@ def explain_case(
             validated_case_id=validated_case_id,
         )
 
-    # 1. Cổng kiểm số bắt buộc qua ivn.report_guard (cả check_text và guard).
+    # 0. Cổng PHI / định danh DICOM PS3.15 chuẩn hóa (fail closed, zero-echo trước khi trích token).
+    phi_reasons = check_narrative_phi(raw_text, validated)
+    if phi_reasons:
+        return ExplanationResult(
+            text=fallback,
+            audience=validated_audience,
+            used_fallback=True,
+            unverified_numbers=tuple(_dedupe_preserve_order(phi_reasons)),
+            provider_name=effective_provider,
+            validated_case_id=validated_case_id,
+        )
+
+    # 1. Cổng kiểm số + F06 + trạng thái phê duyệt bắt buộc qua ivn.report_guard (cả check_text và guard).
     guard_bad = check_text(raw_text, validated)
     guarded_text, guard_flagged = guard(raw_text, validated, fallback=fallback)
 
     # 2. Kiểm bổ sung chống false-pass (%, FDI sai, đơn vị ngoài schema, null->0, dấu âm bịa).
     extra_bad = _extra_numeric_violations(raw_text, validated)
 
-    # 3. Cấm tuyệt đối tuyên bố mật độ xương định lượng HU / D1–D4 (tái sử dụng ivn.bone_quality).
+    # 3. Cấm tuyệt đối tuyên bố mật độ xương định lượng HU / D1–D5 (tái sử dụng ivn.bone_quality).
     has_forbidden_bone_claim = False
     try:
         reject_quantitative_density(raw_text)
     except BoneQualityError:
         has_forbidden_bone_claim = True
 
-    all_unverified = tuple(_dedupe_preserve_order(list(guard_bad) + list(guard_flagged) + extra_bad))
+    # 4. Cấm tuyệt đối tuyên bố bác sĩ đã phê duyệt / sẵn sàng phẫu thuật trên ca chưa duyệt.
+    approval_bad = check_narrative_approval_claims(raw_text, validated)
+
+    all_unverified = tuple(
+        _dedupe_preserve_order(list(guard_bad) + list(guard_flagged) + extra_bad + approval_bad)
+    )
     if all_unverified or has_forbidden_bone_claim or guarded_text != raw_text:
         final_text = fallback
         used_fallback = True

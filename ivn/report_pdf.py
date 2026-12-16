@@ -67,7 +67,21 @@ from ivn.report_data import (
     build_width_profile_chart,
     floor_str as _floor_str,
 )
-from ivn.report_guard import allowed_values as _allowed_case_values, guard as report_guard
+from ivn.phi_f06_guard import (
+    _CAMEL_SPLIT_RE as _CANONICAL_CAMEL_SPLIT_RE,
+    _DICOM_TAG_RAW_RE as _CANONICAL_DICOM_TAG_RAW_RE,
+    _DICOM_TAG_STRIPPED_RE as _CANONICAL_DICOM_TAG_STRIPPED_RE,
+    _SEP_STRIP_RE as _CANONICAL_SEP_STRIP_RE,
+    _fold_diacritics_ascii as _canonical_fold_diacritics_ascii,
+)
+from ivn.report_guard import (
+    _NARRATIVE_PHI_RAW_RE as _CANONICAL_NARRATIVE_PHI_RAW_RE,
+    _NARRATIVE_PHI_STRIPPED_RE as _CANONICAL_NARRATIVE_PHI_STRIPPED_RE,
+    allowed_values as _allowed_case_values,
+    check_narrative_approval_claims as _check_narrative_approval_claims,
+    check_narrative_phi as _check_narrative_phi,
+    guard as report_guard,
+)
 from ivn.schema_validate import (
     SchemaValidationError,
     validate_case,
@@ -647,6 +661,9 @@ def _check_prefixed_numbers(text: str, case_data: dict[str, Any]) -> list[str]:
 
 
 def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[str, bool, list[str]]:
+    phi_reasons = _check_narrative_phi(narrative_text, case_data)
+    if phi_reasons:
+        return SAFE_NARRATIVE_FALLBACK, True, phi_reasons
     safe_text, flagged = report_guard(narrative_text, case_data, fallback=SAFE_NARRATIVE_FALLBACK)
     if flagged:
         return safe_text, True, flagged
@@ -655,8 +672,11 @@ def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[st
         return SAFE_NARRATIVE_FALLBACK, True, prefixed_bad
     try:
         reject_quantitative_density(safe_text)
-    except BoneQualityError as exc:
-        return SAFE_NARRATIVE_FALLBACK, True, [str(exc)]
+    except BoneQualityError:
+        return SAFE_NARRATIVE_FALLBACK, True, ["F06_DENSITY_CLAIM_DETECTED"]
+    approval_bad = _check_narrative_approval_claims(safe_text, case_data)
+    if approval_bad:
+        return SAFE_NARRATIVE_FALLBACK, True, approval_bad
     return safe_text, False, []
 
 
@@ -749,8 +769,24 @@ def _looks_like_compact_timestamp(run: str) -> bool:
     return True
 
 
-def _phi_value_kind(text: str) -> str | None:
+def _has_dicom_identifier_tag(text: str) -> bool:
+    folded = _canonical_fold_diacritics_ascii(text)
+    camel_split = _CANONICAL_CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _CANONICAL_SEP_STRIP_RE.sub("", folded.lower())
+    return bool(
+        _CANONICAL_DICOM_TAG_RAW_RE.search(folded)
+        or _CANONICAL_DICOM_TAG_RAW_RE.search(camel_split)
+        or _CANONICAL_DICOM_TAG_STRIPPED_RE.search(stripped)
+        or _CANONICAL_NARRATIVE_PHI_RAW_RE.search(folded)
+        or _CANONICAL_NARRATIVE_PHI_RAW_RE.search(camel_split)
+        or _CANONICAL_NARRATIVE_PHI_STRIPPED_RE.search(stripped)
+    )
+
+
+def _phi_value_kind(text: str, *, check_dicom_tags: bool = False) -> str | None:
     """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
+    if check_dicom_tags and _has_dicom_identifier_tag(text):
+        return "thẻ định danh DICOM (PHI)"
     cleaned = _normalize_for_phi(text)
     # Email trước khi mask (local-part có thể là chuỗi hex).
     for m in _PHI_EMAIL_RE.finditer(cleaned):
@@ -957,6 +993,7 @@ def _scan_phi_obj(
     depth: int = 0,
     *,
     scan_non_str_leaves: bool = False,
+    check_dicom_tags: bool = False,
 ) -> None:
     """Quét đệ quy mọi chuỗi (giá trị và khóa) trong dict/list/tuple; raise ``ReportPDFError`` không echo."""
     if depth > _PHI_MAX_DEPTH:
@@ -968,7 +1005,7 @@ def _scan_phi_obj(
     if isinstance(obj, str):
         _rendered, variants = _extract_str_variants(obj, path=path)
         for candidate in variants:
-            kind = _phi_value_kind(candidate)
+            kind = _phi_value_kind(candidate, check_dicom_tags=check_dicom_tags)
             if kind is not None:
                 raise ReportPDFError(
                     f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
@@ -980,7 +1017,7 @@ def _scan_phi_obj(
             if isinstance(key, str):
                 _k_rendered, k_variants = _extract_str_variants(key, path=f"{path}.?")
                 for k_cand in k_variants:
-                    key_kind = _phi_value_kind(k_cand)
+                    key_kind = _phi_value_kind(k_cand, check_dicom_tags=check_dicom_tags)
                     if key_kind is not None:
                         break
             elif scan_non_str_leaves:
@@ -995,6 +1032,7 @@ def _scan_phi_obj(
                 f"{path}.{_safe_phi_path_key(key)}",
                 depth + 1,
                 scan_non_str_leaves=scan_non_str_leaves,
+                check_dicom_tags=check_dicom_tags,
             )
     elif isinstance(obj, (list, tuple, set, frozenset)) or (
         scan_non_str_leaves and _is_concrete_sequence(obj)
@@ -1005,6 +1043,7 @@ def _scan_phi_obj(
                 f"{path}[{idx}]",
                 depth + 1,
                 scan_non_str_leaves=scan_non_str_leaves,
+                check_dicom_tags=check_dicom_tags,
             )
     elif scan_non_str_leaves and isinstance(obj, _AbcIterable) and not isinstance(obj, (bytes, bytearray, memoryview)):
         raise ReportPDFError(
@@ -1056,8 +1095,8 @@ def _reject_phi_in_sections(sections: Any, case_id: Any) -> None:
             "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ "
             "(không nhận chuỗi, bytes hoặc iterator/generator)."
         )
-    _scan_phi_obj(case_id, "case_id", scan_non_str_leaves=True)
-    _scan_phi_obj(sections, "sections", scan_non_str_leaves=True)
+    _scan_phi_obj(case_id, "case_id", scan_non_str_leaves=True, check_dicom_tags=True)
+    _scan_phi_obj(sections, "sections", scan_non_str_leaves=True, check_dicom_tags=True)
 
 
 def _scan_f06_chart_obj(obj: Any, path: str, depth: int = 0) -> None:
