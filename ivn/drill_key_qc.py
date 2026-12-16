@@ -26,7 +26,6 @@ Coordinate convention (matching ``ivn.decision.model.ImplantPlan``, ``ivn.guide`
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from decimal import Context, Decimal, ROUND_HALF_EVEN
 from fractions import Fraction
 import math
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -34,6 +33,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from ivn.mesh_ops import MeshOpsError, mesh_topology_report
 from ivn.phi_f06_guard import (
@@ -43,6 +43,12 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
+
+# Immutable import-time bindings so monkeypatching module/class attributes cannot bypass validation.
+_ORIG_VALIDATE_CLEAN_ID = validate_clean_identifier
+_ORIG_VALIDATE_NESTED = validate_clean_nested_payload
+_ORIG_VALIDATE_DC_DICT = validate_strict_dataclass_dict
+_ORIG_VALIDATE_REASONS = validate_closed_failure_reasons
 
 __all__ = [
     "PhiF06GuardError",
@@ -77,8 +83,7 @@ _MAX_GEOM_MAG_MM = 1_000_000.0
 _MIN_AXIS_NORM = 1e-9
 _UNIT_NORM_TOL = 1e-9
 _FACE_AREA_TOL_MM2 = 1e-12
-_QUANT_3D_STEP = Decimal("1e-12")
-_DEC_CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_BOUNDARY_TOL_REL = 1e-9
 _GOLDEN_RATIO = (math.sqrt(5.0) - 1.0) * 0.5
 
 _ALLOWED_NUMPY_REAL_TYPES = (
@@ -220,13 +225,14 @@ def _dec_frac(val: float) -> Fraction:
     return Fraction(str(float(val)))
 
 
-def _quantize_3d_metric(val: float) -> float:
-    """Quantize 3D coordinate-derived metric to 1e-12 (1 pm) so SE(3) 1000 mm float64 drift (~1e-13) never flips exact boundaries."""
-    if not math.isfinite(val):
-        raise DrillKeyQCError("metric: NON_FINITE_COMPUTED_METRIC")
-    dec = _DEC_CTX.create_decimal_from_float(float(val))
-    quant = dec.quantize(_QUANT_3D_STEP, context=_DEC_CTX)
-    out = float(quant)
+def _boundary_tol(thr: float) -> float:
+    """Scale-aware ULP boundary tolerance for 3D float64 coordinate-derived metrics (SE(3) 1000 mm safe)."""
+    return _BOUNDARY_TOL_REL * max(1.0, abs(float(thr)))
+
+
+def _clean_3d_metric(val: float) -> float:
+    """Validate finiteness and normalize -0.0 -> 0.0 without artificial stair-step quantization."""
+    out = float(val)
     if not math.isfinite(out):
         raise DrillKeyQCError("metric: NON_FINITE_COMPUTED_METRIC")
     return 0.0 if out == 0.0 else out
@@ -253,13 +259,13 @@ class GuidedHandpieceStackSpec:
     drill_stop_thickness_mm: float = 0.0
 
     def __post_init__(self) -> None:
-        raw = validate_strict_dataclass_dict(
+        raw = _ORIG_VALIDATE_DC_DICT(
             self,
             _STACK_SPEC_FIELDS,
             label="stack_spec",
-            expected_type=GuidedHandpieceStackSpec,
+            expected_type=_ORIG_STACK_CLS,
         )
-        clean_id = validate_clean_identifier(
+        clean_id = _ORIG_VALIDATE_CLEAN_ID(
             raw["site_id"],
             field_name="site_id",
             ascii_only=False,
@@ -292,47 +298,56 @@ class GuidedHandpieceStackSpec:
         object.__setattr__(self, "drill_stop_thickness_mm", stop_h)
 
     def validate(self) -> None:
-        raw = validate_strict_dataclass_dict(
-            self,
-            _STACK_SPEC_FIELDS,
-            label="stack_spec",
-            expected_type=GuidedHandpieceStackSpec,
-        )
-        validate_clean_identifier(
-            raw["site_id"],
-            field_name="site_id",
-            ascii_only=False,
-            max_len=128,
-            allow_iso_utc=False,
-        )
-        _coerce_vec3(raw["platform_lps"], "platform_lps", require_plain_tuple=True)
-        _normalize_unit_vec3(raw["axis_lps"], "axis_lps", require_already_unit=True)
-        s_off = _strict_float(raw["sleeve_offset_mm"], "sleeve_offset_mm", require_plain_float=True)
-        s_h = _strict_float(raw["sleeve_height_mm"], "sleeve_height_mm", require_plain_float=True)
-        if _dec_frac(s_h) > _dec_frac(s_off):
-            raise DrillKeyQCError("sleeve_height_mm: EXCEEDS_SLEEVE_OFFSET_BELOW_PLATFORM")
-        _strict_float(
-            raw["drill_key_height_mm"], "drill_key_height_mm", allow_zero=True, require_plain_float=True
-        )
-        _strict_float(
-            raw["drill_key_outer_radius_mm"], "drill_key_outer_radius_mm", require_plain_float=True
-        )
-        _strict_float(raw["drill_total_length_mm"], "drill_total_length_mm", require_plain_float=True)
-        _strict_float(
-            raw["handpiece_head_height_mm"], "handpiece_head_height_mm", require_plain_float=True
-        )
-        _strict_float(
-            raw["handpiece_head_radius_mm"], "handpiece_head_radius_mm", require_plain_float=True
-        )
-        _strict_float(
-            raw["drill_stop_thickness_mm"],
-            "drill_stop_thickness_mm",
-            allow_zero=True,
-            require_plain_float=True,
-        )
+        _ORIG_VALIDATE_STACK_FN(self)
 
 
+_ORIG_STACK_CLS = GuidedHandpieceStackSpec
 _STACK_SPEC_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedHandpieceStackSpec))
+
+
+def _validate_stack_spec_dict(spec: object) -> Dict[str, object]:
+    raw = _ORIG_VALIDATE_DC_DICT(
+        spec,
+        _STACK_SPEC_FIELDS,
+        label="stack_spec",
+        expected_type=_ORIG_STACK_CLS,
+    )
+    _ORIG_VALIDATE_CLEAN_ID(
+        raw["site_id"],
+        field_name="site_id",
+        ascii_only=False,
+        max_len=128,
+        allow_iso_utc=False,
+    )
+    _coerce_vec3(raw["platform_lps"], "platform_lps", require_plain_tuple=True)
+    _normalize_unit_vec3(raw["axis_lps"], "axis_lps", require_already_unit=True)
+    s_off = _strict_float(raw["sleeve_offset_mm"], "sleeve_offset_mm", require_plain_float=True)
+    s_h = _strict_float(raw["sleeve_height_mm"], "sleeve_height_mm", require_plain_float=True)
+    if _dec_frac(s_h) > _dec_frac(s_off):
+        raise DrillKeyQCError("sleeve_height_mm: EXCEEDS_SLEEVE_OFFSET_BELOW_PLATFORM")
+    _strict_float(
+        raw["drill_key_height_mm"], "drill_key_height_mm", allow_zero=True, require_plain_float=True
+    )
+    _strict_float(
+        raw["drill_key_outer_radius_mm"], "drill_key_outer_radius_mm", require_plain_float=True
+    )
+    _strict_float(raw["drill_total_length_mm"], "drill_total_length_mm", require_plain_float=True)
+    _strict_float(
+        raw["handpiece_head_height_mm"], "handpiece_head_height_mm", require_plain_float=True
+    )
+    _strict_float(
+        raw["handpiece_head_radius_mm"], "handpiece_head_radius_mm", require_plain_float=True
+    )
+    _strict_float(
+        raw["drill_stop_thickness_mm"],
+        "drill_stop_thickness_mm",
+        allow_zero=True,
+        require_plain_float=True,
+    )
+    return raw
+
+
+_ORIG_VALIDATE_STACK_FN = _validate_stack_spec_dict
 
 
 @dataclass(frozen=True)
@@ -345,11 +360,11 @@ class MouthOpeningClearanceThresholds:
     max_insertion_tilt_for_key_deg: float
 
     def __post_init__(self) -> None:
-        raw = validate_strict_dataclass_dict(
+        raw = _ORIG_VALIDATE_DC_DICT(
             self,
             _THRESHOLDS_FIELDS,
             label="thresholds",
-            expected_type=MouthOpeningClearanceThresholds,
+            expected_type=_ORIG_THR_CLS,
         )
         avail = _strict_float(
             raw["available_inter_arch_opening_mm"], "available_inter_arch_opening_mm"
@@ -374,39 +389,48 @@ class MouthOpeningClearanceThresholds:
         object.__setattr__(self, "max_insertion_tilt_for_key_deg", max_tilt)
 
     def validate(self) -> None:
-        raw = validate_strict_dataclass_dict(
-            self,
-            _THRESHOLDS_FIELDS,
-            label="thresholds",
-            expected_type=MouthOpeningClearanceThresholds,
-        )
-        _strict_float(
-            raw["available_inter_arch_opening_mm"],
-            "available_inter_arch_opening_mm",
-            require_plain_float=True,
-        )
-        _strict_float(
-            raw["min_opening_margin_mm"],
-            "min_opening_margin_mm",
-            allow_zero=True,
-            require_plain_float=True,
-        )
-        _strict_float(
-            raw["min_adjacent_tooth_clearance_mm"],
-            "min_adjacent_tooth_clearance_mm",
-            allow_zero=True,
-            require_plain_float=True,
-        )
-        _strict_float(
-            raw["max_insertion_tilt_for_key_deg"],
-            "max_insertion_tilt_for_key_deg",
-            allow_zero=True,
-            max_abs=90.0,
-            require_plain_float=True,
-        )
+        _ORIG_VALIDATE_THR_FN(self)
 
 
+_ORIG_THR_CLS = MouthOpeningClearanceThresholds
 _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(MouthOpeningClearanceThresholds))
+
+
+def _validate_thresholds_dict(thr: object) -> Dict[str, object]:
+    raw = _ORIG_VALIDATE_DC_DICT(
+        thr,
+        _THRESHOLDS_FIELDS,
+        label="thresholds",
+        expected_type=_ORIG_THR_CLS,
+    )
+    _strict_float(
+        raw["available_inter_arch_opening_mm"],
+        "available_inter_arch_opening_mm",
+        require_plain_float=True,
+    )
+    _strict_float(
+        raw["min_opening_margin_mm"],
+        "min_opening_margin_mm",
+        allow_zero=True,
+        require_plain_float=True,
+    )
+    _strict_float(
+        raw["min_adjacent_tooth_clearance_mm"],
+        "min_adjacent_tooth_clearance_mm",
+        allow_zero=True,
+        require_plain_float=True,
+    )
+    _strict_float(
+        raw["max_insertion_tilt_for_key_deg"],
+        "max_insertion_tilt_for_key_deg",
+        allow_zero=True,
+        max_abs=90.0,
+        require_plain_float=True,
+    )
+    return raw
+
+
+_ORIG_VALIDATE_THR_FN = _validate_thresholds_dict
 
 
 def _compute_exact_stack_rationals(
@@ -455,214 +479,218 @@ class GuidedMouthOpeningAndKeyQC:
     phi_free: bool = True
 
     def __post_init__(self) -> None:
-        GuidedMouthOpeningAndKeyQC.validate(self)
+        _ORIG_VALIDATE_QC_FN(self)
 
     def validate(self) -> None:
         """Enforce strict dataclass ``__dict__``, PHI/F06 hygiene, closed reason codes, and exact kinematics."""
-        raw = validate_strict_dataclass_dict(
-            self,
-            _QC_FIELDS,
-            label="qc",
-            expected_type=GuidedMouthOpeningAndKeyQC,
-        )
-        clean_site = validate_clean_identifier(
-            raw["site_id"],
-            field_name="site_id",
-            ascii_only=False,
-            max_len=128,
-            allow_iso_utc=False,
-        )
+        _ORIG_VALIDATE_QC_FN(self)
 
-        spec = raw["stack_spec"]
-        thr = raw["thresholds"]
-        spec_dict = validate_strict_dataclass_dict(
-            spec,
-            _STACK_SPEC_FIELDS,
-            label="stack_spec",
-            expected_type=GuidedHandpieceStackSpec,
-        )
-        GuidedHandpieceStackSpec.validate(spec)  # type: ignore[arg-type]
-        thr_dict = validate_strict_dataclass_dict(
-            thr,
-            _THRESHOLDS_FIELDS,
-            label="thresholds",
-            expected_type=MouthOpeningClearanceThresholds,
-        )
-        MouthOpeningClearanceThresholds.validate(thr)  # type: ignore[arg-type]
+    def to_clean_dict(self) -> Dict[str, Any]:
+        """Serialize to a verified, PHI-free, ``allow_nan=False`` JSON-ready plain ``dict``."""
+        raw = _ORIG_VALIDATE_QC_FN(self)
+        payload: Dict[str, Any] = {
+            "site_id": raw["site_id"],
+            "frame": raw["frame"],
+            "engagement_height_mm": raw["engagement_height_mm"],
+            "seated_height_mm": raw["seated_height_mm"],
+            "required_entry_height_mm": raw["required_entry_height_mm"],
+            "stack_minimum_drill_length_mm": raw["stack_minimum_drill_length_mm"],
+            "opening_margin_mm": raw["opening_margin_mm"],
+            "drill_key_min_clearance_mm": raw["drill_key_min_clearance_mm"],
+            "handpiece_min_clearance_mm": raw["handpiece_min_clearance_mm"],
+            "key_insertion_tilt_deg": raw["key_insertion_tilt_deg"],
+            "adjacent_mesh_evaluated": raw["adjacent_mesh_evaluated"],
+            "mesh_topology_valid": raw["mesh_topology_valid"],
+            "passed": raw["passed"],
+            "status": raw["status"],
+            "failure_reasons": list(raw["failure_reasons"]),  # type: ignore[arg-type]
+            "evidence_tier": raw["evidence_tier"],
+            "review_mode": raw["review_mode"],
+            "requires_doctor_confirmation": raw["requires_doctor_confirmation"],
+            "phi_free": raw["phi_free"],
+        }
+        _ORIG_VALIDATE_NESTED(payload)
+        return payload
 
-        if clean_site != spec_dict["site_id"]:
-            raise DrillKeyQCError("site_id: MISMATCH_WITH_STACK_SPEC_SITE_ID")
 
-        reasons = validate_closed_failure_reasons(
-            raw["failure_reasons"],
-            ALLOWED_FAILURE_REASONS,
-            field_name="failure_reasons",
-        )
+_ORIG_QC_CLS = GuidedMouthOpeningAndKeyQC
+_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedMouthOpeningAndKeyQC))
 
-        for bfield in (
-            "adjacent_mesh_evaluated",
-            "mesh_topology_valid",
-            "passed",
-            "requires_doctor_confirmation",
-            "phi_free",
-        ):
-            if type(raw[bfield]) is not bool:
-                raise DrillKeyQCError(f"{bfield}: INVALID_BOOL_TYPE")
 
-        if raw["requires_doctor_confirmation"] is not True:
-            raise DrillKeyQCError("requires_doctor_confirmation: MUST_BE_TRUE")
-        if raw["phi_free"] is not True:
-            raise DrillKeyQCError("phi_free: MUST_BE_TRUE")
-        if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
-            raise DrillKeyQCError("frame: MUST_BE_CBCT_LPS")
-        if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
-            raise DrillKeyQCError("evidence_tier: MUST_BE_ESTIMATED")
-        if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
-            raise DrillKeyQCError("review_mode: MUST_BE_DRAFT_AI")
-        if type(raw["status"]) is not str or raw["status"] not in ("PASS", "FAIL"):
-            raise DrillKeyQCError("status: INVALID_STATUS_VALUE")
+def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
+    raw = _ORIG_VALIDATE_DC_DICT(
+        qc_obj,
+        _QC_FIELDS,
+        label="qc",
+        expected_type=_ORIG_QC_CLS,
+    )
+    clean_site = _ORIG_VALIDATE_CLEAN_ID(
+        raw["site_id"],
+        field_name="site_id",
+        ascii_only=False,
+        max_len=128,
+        allow_iso_utc=False,
+    )
 
-        f_eng, f_seat, f_req, f_stack_min, f_margin = _compute_exact_stack_rationals(
-            spec_dict, thr_dict
-        )
-        exp_eng = 0.0 if float(f_eng) == 0.0 else float(f_eng)
-        exp_seat = 0.0 if float(f_seat) == 0.0 else float(f_seat)
-        exp_req = 0.0 if float(f_req) == 0.0 else float(f_req)
-        exp_stack_min = 0.0 if float(f_stack_min) == 0.0 else float(f_stack_min)
-        exp_margin = 0.0 if float(f_margin) == 0.0 else float(f_margin)
+    spec_dict = _ORIG_VALIDATE_STACK_FN(raw["stack_spec"])
+    thr_dict = _ORIG_VALIDATE_THR_FN(raw["thresholds"])
 
-        eng = _strict_float(raw["engagement_height_mm"], "engagement_height_mm", require_plain_float=True)
-        seat = _strict_float(raw["seated_height_mm"], "seated_height_mm", require_plain_float=True)
-        req = _strict_float(raw["required_entry_height_mm"], "required_entry_height_mm", require_plain_float=True)
-        stack_min = _strict_float(
-            raw["stack_minimum_drill_length_mm"],
-            "stack_minimum_drill_length_mm",
-            require_plain_float=True,
-        )
-        margin = _strict_float(
-            raw["opening_margin_mm"],
-            "opening_margin_mm",
+    if clean_site != spec_dict["site_id"]:
+        raise DrillKeyQCError("site_id: MISMATCH_WITH_STACK_SPEC_SITE_ID")
+
+    reasons = _ORIG_VALIDATE_REASONS(
+        raw["failure_reasons"],
+        ALLOWED_FAILURE_REASONS,
+        field_name="failure_reasons",
+    )
+
+    for bfield in (
+        "adjacent_mesh_evaluated",
+        "mesh_topology_valid",
+        "passed",
+        "requires_doctor_confirmation",
+        "phi_free",
+    ):
+        if type(raw[bfield]) is not bool:
+            raise DrillKeyQCError(f"{bfield}: INVALID_BOOL_TYPE")
+
+    if raw["requires_doctor_confirmation"] is not True:
+        raise DrillKeyQCError("requires_doctor_confirmation: MUST_BE_TRUE")
+    if raw["phi_free"] is not True:
+        raise DrillKeyQCError("phi_free: MUST_BE_TRUE")
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise DrillKeyQCError("frame: MUST_BE_CBCT_LPS")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise DrillKeyQCError("evidence_tier: MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise DrillKeyQCError("review_mode: MUST_BE_DRAFT_AI")
+    if type(raw["status"]) is not str or raw["status"] not in ("PASS", "FAIL"):
+        raise DrillKeyQCError("status: INVALID_STATUS_VALUE")
+
+    f_eng, f_seat, f_req, f_stack_min, f_margin = _compute_exact_stack_rationals(
+        spec_dict, thr_dict
+    )
+    exp_eng = 0.0 if float(f_eng) == 0.0 else float(f_eng)
+    exp_seat = 0.0 if float(f_seat) == 0.0 else float(f_seat)
+    exp_req = 0.0 if float(f_req) == 0.0 else float(f_req)
+    exp_stack_min = 0.0 if float(f_stack_min) == 0.0 else float(f_stack_min)
+    exp_margin = 0.0 if float(f_margin) == 0.0 else float(f_margin)
+
+    eng = _strict_float(raw["engagement_height_mm"], "engagement_height_mm", require_plain_float=True)
+    seat = _strict_float(raw["seated_height_mm"], "seated_height_mm", require_plain_float=True)
+    req = _strict_float(raw["required_entry_height_mm"], "required_entry_height_mm", require_plain_float=True)
+    stack_min = _strict_float(
+        raw["stack_minimum_drill_length_mm"],
+        "stack_minimum_drill_length_mm",
+        require_plain_float=True,
+    )
+    margin = _strict_float(
+        raw["opening_margin_mm"],
+        "opening_margin_mm",
+        allow_zero=True,
+        allow_negative=True,
+        max_abs=4.0 * _MAX_GEOM_MAG_MM,
+        require_plain_float=True,
+    )
+
+    if (
+        eng != exp_eng
+        or seat != exp_seat
+        or req != exp_req
+        or stack_min != exp_stack_min
+        or margin != exp_margin
+    ):
+        raise DrillKeyQCError("qc: STACK_HEIGHT_OR_MARGIN_TAMPERED")
+
+    adj_eval = bool(raw["adjacent_mesh_evaluated"])
+    topo_ok = bool(raw["mesh_topology_valid"])
+    key_clr_raw = raw["drill_key_min_clearance_mm"]
+    hp_clr_raw = raw["handpiece_min_clearance_mm"]
+
+    key_clr: Optional[float] = None
+    hp_clr: Optional[float] = None
+    if not adj_eval:
+        if not topo_ok or key_clr_raw is not None or hp_clr_raw is not None:
+            raise DrillKeyQCError("qc: UNEVALUATED_MESH_FIELDS_INCONSISTENT")
+    elif not topo_ok:
+        if key_clr_raw is not None or hp_clr_raw is not None:
+            raise DrillKeyQCError("qc: INVALID_TOPOLOGY_MUST_NOT_HAVE_CLEARANCES")
+    else:
+        if key_clr_raw is None or hp_clr_raw is None:
+            raise DrillKeyQCError("qc: MISSING_ADJACENT_CLEARANCES")
+        key_clr = _strict_float(
+            key_clr_raw,
+            "drill_key_min_clearance_mm",
             allow_zero=True,
             allow_negative=True,
             max_abs=4.0 * _MAX_GEOM_MAG_MM,
             require_plain_float=True,
         )
+        hp_clr = _strict_float(
+            hp_clr_raw,
+            "handpiece_min_clearance_mm",
+            allow_zero=True,
+            allow_negative=True,
+            max_abs=4.0 * _MAX_GEOM_MAG_MM,
+            require_plain_float=True,
+        )
+        key_r = float(spec_dict["drill_key_outer_radius_mm"])  # type: ignore[arg-type]
+        key_h = float(spec_dict["drill_key_height_mm"])  # type: ignore[arg-type]
+        hp_r = float(spec_dict["handpiece_head_radius_mm"])  # type: ignore[arg-type]
+        f_dl_b = _dec_frac(spec_dict["drill_total_length_mm"])  # type: ignore[arg-type]
+        f_stop_b = _dec_frac(spec_dict["drill_stop_thickness_mm"])  # type: ignore[arg-type]
+        f_hph_b = _dec_frac(spec_dict["handpiece_head_height_mm"])  # type: ignore[arg-type]
+        hp_span = float(abs(f_dl_b - f_stop_b) + f_hph_b)
+        key_lb = -min(key_r, 0.5 * key_h) - 1e-9 if key_h > 0.0 else -1e-9
+        hp_lb = -min(hp_r, 0.5 * hp_span) - 1e-9 if hp_span > 0.0 else -1e-9
+        if key_clr < key_lb or hp_clr < hp_lb:
+            raise DrillKeyQCError("qc: CLEARANCE_BELOW_PHYSICAL_CYLINDER_BOUND")
 
-        if (
-            eng != exp_eng
-            or seat != exp_seat
-            or req != exp_req
-            or stack_min != exp_stack_min
-            or margin != exp_margin
-        ):
-            raise DrillKeyQCError("qc: STACK_HEIGHT_OR_MARGIN_TAMPERED")
+    tilt_raw = raw["key_insertion_tilt_deg"]
+    tilt_deg: Optional[float] = None
+    if tilt_raw is not None:
+        tilt_deg = _strict_float(
+            tilt_raw,
+            "key_insertion_tilt_deg",
+            allow_zero=True,
+            allow_negative=False,
+            max_abs=180.0,
+            require_plain_float=True,
+        )
 
-        adj_eval = bool(raw["adjacent_mesh_evaluated"])
-        topo_ok = bool(raw["mesh_topology_valid"])
-        key_clr_raw = raw["drill_key_min_clearance_mm"]
-        hp_clr_raw = raw["handpiece_min_clearance_mm"]
+    f_min_margin = _dec_frac(thr_dict["min_opening_margin_mm"])  # type: ignore[arg-type]
+    min_adj_mm = float(thr_dict["min_adjacent_tooth_clearance_mm"])  # type: ignore[arg-type]
+    max_tilt_deg = float(thr_dict["max_insertion_tilt_for_key_deg"])  # type: ignore[arg-type]
+    f_drill_len = _dec_frac(spec_dict["drill_total_length_mm"])  # type: ignore[arg-type]
+    adj_tol = _boundary_tol(min_adj_mm)
+    tilt_tol = _boundary_tol(max_tilt_deg)
 
-        key_clr: Optional[float] = None
-        hp_clr: Optional[float] = None
-        if not adj_eval:
-            if not topo_ok or key_clr_raw is not None or hp_clr_raw is not None:
-                raise DrillKeyQCError("qc: UNEVALUATED_MESH_FIELDS_INCONSISTENT")
-        elif not topo_ok:
-            if key_clr_raw is not None or hp_clr_raw is not None:
-                raise DrillKeyQCError("qc: INVALID_TOPOLOGY_MUST_NOT_HAVE_CLEARANCES")
-        else:
-            if key_clr_raw is None or hp_clr_raw is None:
-                raise DrillKeyQCError("qc: MISSING_ADJACENT_CLEARANCES")
-            key_clr = _strict_float(
-                key_clr_raw,
-                "drill_key_min_clearance_mm",
-                allow_zero=True,
-                allow_negative=True,
-                max_abs=4.0 * _MAX_GEOM_MAG_MM,
-                require_plain_float=True,
-            )
-            hp_clr = _strict_float(
-                hp_clr_raw,
-                "handpiece_min_clearance_mm",
-                allow_zero=True,
-                allow_negative=True,
-                max_abs=4.0 * _MAX_GEOM_MAG_MM,
-                require_plain_float=True,
-            )
-            key_r = float(spec_dict["drill_key_outer_radius_mm"])  # type: ignore[arg-type]
-            hp_r = float(spec_dict["handpiece_head_radius_mm"])  # type: ignore[arg-type]
-            if key_clr < -key_r - 1e-9 or hp_clr < -hp_r - 1e-9:
-                raise DrillKeyQCError("qc: CLEARANCE_BELOW_PHYSICAL_CYLINDER_RADIUS_BOUND")
+    exp_reasons: List[str] = []
+    if f_margin < 0:
+        exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
+    if f_margin < f_min_margin:
+        exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
+    if adj_eval and topo_ok and key_clr is not None and key_clr < min_adj_mm - adj_tol:
+        exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
+    if adj_eval and topo_ok and hp_clr is not None and hp_clr < min_adj_mm - adj_tol:
+        exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
+    if f_drill_len < f_stack_min:
+        exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
+    if tilt_deg is not None and tilt_deg > max_tilt_deg + tilt_tol:
+        exp_reasons.append("KEY_INSERTION_TILT_EXCEEDED")
+    if adj_eval and not topo_ok:
+        exp_reasons.append("MESH_TOPOLOGY_INVALID")
 
-        tilt_raw = raw["key_insertion_tilt_deg"]
-        tilt_deg: Optional[float] = None
-        if tilt_raw is not None:
-            tilt_deg = _strict_float(
-                tilt_raw,
-                "key_insertion_tilt_deg",
-                allow_zero=True,
-                allow_negative=False,
-                max_abs=180.0,
-                require_plain_float=True,
-            )
+    exp_tuple = tuple(exp_reasons)
+    exp_passed = len(exp_tuple) == 0
+    exp_status = "PASS" if exp_passed else "FAIL"
 
-        f_min_margin = _dec_frac(thr_dict["min_opening_margin_mm"])  # type: ignore[arg-type]
-        f_min_adj = _dec_frac(thr_dict["min_adjacent_tooth_clearance_mm"])  # type: ignore[arg-type]
-        f_max_tilt = _dec_frac(thr_dict["max_insertion_tilt_for_key_deg"])  # type: ignore[arg-type]
-        f_drill_len = _dec_frac(spec_dict["drill_total_length_mm"])  # type: ignore[arg-type]
-
-        exp_reasons: List[str] = []
-        if f_margin < 0:
-            exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
-        if f_margin < f_min_margin:
-            exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
-        if adj_eval and topo_ok and key_clr is not None and _dec_frac(key_clr) < f_min_adj:
-            exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
-        if adj_eval and topo_ok and hp_clr is not None and _dec_frac(hp_clr) < f_min_adj:
-            exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
-        if f_drill_len < f_stack_min:
-            exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
-        if tilt_deg is not None and _dec_frac(tilt_deg) > f_max_tilt:
-            exp_reasons.append("KEY_INSERTION_TILT_EXCEEDED")
-        if adj_eval and not topo_ok:
-            exp_reasons.append("MESH_TOPOLOGY_INVALID")
-
-        exp_tuple = tuple(exp_reasons)
-        exp_passed = len(exp_tuple) == 0
-        exp_status = "PASS" if exp_passed else "FAIL"
-
-        if reasons != exp_tuple or raw["passed"] is not exp_passed or raw["status"] != exp_status:
-            raise DrillKeyQCError("qc: VERDICT_OR_FAILURE_REASONS_TAMPERED")
-
-    def to_clean_dict(self) -> Dict[str, Any]:
-        """Serialize to a verified, PHI-free, ``allow_nan=False`` JSON-ready plain ``dict``."""
-        GuidedMouthOpeningAndKeyQC.validate(self)
-        payload: Dict[str, Any] = {
-            "site_id": self.site_id,
-            "frame": self.frame,
-            "engagement_height_mm": self.engagement_height_mm,
-            "seated_height_mm": self.seated_height_mm,
-            "required_entry_height_mm": self.required_entry_height_mm,
-            "stack_minimum_drill_length_mm": self.stack_minimum_drill_length_mm,
-            "opening_margin_mm": self.opening_margin_mm,
-            "drill_key_min_clearance_mm": self.drill_key_min_clearance_mm,
-            "handpiece_min_clearance_mm": self.handpiece_min_clearance_mm,
-            "key_insertion_tilt_deg": self.key_insertion_tilt_deg,
-            "adjacent_mesh_evaluated": self.adjacent_mesh_evaluated,
-            "mesh_topology_valid": self.mesh_topology_valid,
-            "passed": self.passed,
-            "status": self.status,
-            "failure_reasons": list(self.failure_reasons),
-            "evidence_tier": self.evidence_tier,
-            "review_mode": self.review_mode,
-            "requires_doctor_confirmation": self.requires_doctor_confirmation,
-            "phi_free": self.phi_free,
-        }
-        validate_clean_nested_payload(payload)
-        return payload
+    if reasons != exp_tuple or raw["passed"] is not exp_passed or raw["status"] != exp_status:
+        raise DrillKeyQCError("qc: VERDICT_OR_FAILURE_REASONS_TAMPERED")
+    return raw
 
 
-_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedMouthOpeningAndKeyQC))
+_ORIG_VALIDATE_QC_FN = _validate_qc_instance
 
 
 # ---------------------------------------------------------------------------
@@ -737,7 +765,7 @@ def _coerce_strict_faces_2d(faces: object) -> np.ndarray:
 
 
 def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
-    """Verify open or closed 2-manifold surface topology + outward closed-component volumes."""
+    """Verify open or closed 2-manifold surface topology + outward closed-component volumes (welding STL soups)."""
     n_v = int(len(v))
     n_f = int(len(f))
     if n_v < 3 or n_f < 1:
@@ -745,8 +773,48 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
     if int(f.min()) < 0 or int(f.max()) >= n_v:
         return False
 
+    # Recenter referenced vertices in float64 (SE(3) 1000 mm invariant) and weld coincident vertices
+    # (<= 1e-9 * max(1, scale)) so unwelded STL-soup inverted/duplicate meshes fail closed cleanly.
+    used_v, f_inv = np.unique(f, return_inverse=True)
+    pts_used = v[used_v]
+    origin = np.mean(pts_used, axis=0)
+    origin = origin + np.mean(pts_used - origin, axis=0)
+    v_w = np.ascontiguousarray(pts_used - origin[None, :], dtype=np.float64)
+    if not np.all(np.isfinite(v_w)):
+        return False
+    f_w = np.ascontiguousarray(f_inv.reshape(-1, 3), dtype=np.int64)
+    n_u = int(len(v_w))
+
+    scale = max(1.0, float(np.max(np.abs(v_w)))) if v_w.size > 0 else 1.0
+    weld_tol = 1e-9 * scale
+    if n_u > 1:
+        tree = cKDTree(v_w)
+        try:
+            pairs = tree.query_pairs(r=weld_tol, output_type="ndarray")
+        except TypeError:
+            pairs_set = tree.query_pairs(r=weld_tol)
+            pairs = (
+                np.asarray(list(pairs_set), dtype=np.int64).reshape(-1, 2)
+                if pairs_set
+                else np.empty((0, 2), dtype=np.int64)
+            )
+        if len(pairs) > 0:
+            p_rows = np.concatenate([pairs[:, 0], pairs[:, 1]])
+            p_cols = np.concatenate([pairs[:, 1], pairs[:, 0]])
+            g = csr_matrix((np.ones(len(p_rows), dtype=np.int8), (p_rows, p_cols)), shape=(n_u, n_u))
+            n_welded, v_map = connected_components(g, directed=False)
+            v_sum = np.zeros((int(n_welded), 3), dtype=np.float64)
+            np.add.at(v_sum, v_map, v_w)
+            v_cnt = np.bincount(v_map, minlength=int(n_welded)).astype(np.float64)
+            v_w = np.ascontiguousarray(v_sum / v_cnt[:, None], dtype=np.float64)
+            f_w = np.ascontiguousarray(v_map[f_w], dtype=np.int64)
+
+    # Reject duplicate vertex-triple faces (catches unwelded duplicate faces & 2-face zero-volume pancakes).
+    if len(np.unique(np.sort(f_w, axis=1), axis=0)) < n_f:
+        return False
+
     try:
-        topo = mesh_topology_report(v, f, area_tol_mm2=_FACE_AREA_TOL_MM2)
+        topo = mesh_topology_report(v_w, f_w, area_tol_mm2=_FACE_AREA_TOL_MM2)
     except MeshOpsError:
         return False
 
@@ -761,7 +829,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
         return False
 
     # Reject scale-relative collinear sliver triangles as well.
-    p0, p1, p2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    p0, p1, p2 = v_w[f_w[:, 0]], v_w[f_w[:, 1]], v_w[f_w[:, 2]]
     ab = p1 - p0
     ac = p2 - p0
     bc = p2 - p1
@@ -779,9 +847,9 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
     # Check every closed 2-manifold edge-connected component has positive outward signed volume
     # (so an inverted closed tooth shell cannot hide beside an open IOS surface patch).
     if n_f >= 4:
-        e01 = np.sort(f[:, [0, 1]], axis=1)
-        e12 = np.sort(f[:, [1, 2]], axis=1)
-        e20 = np.sort(f[:, [2, 0]], axis=1)
+        e01 = np.sort(f_w[:, [0, 1]], axis=1)
+        e12 = np.sort(f_w[:, [1, 2]], axis=1)
+        e20 = np.sort(f_w[:, [2, 0]], axis=1)
         edges_all = np.concatenate([e01, e12, e20], axis=0)
         face_ids_all = np.tile(np.arange(n_f, dtype=np.int64), 3)
         order = np.lexsort((edges_all[:, 1], edges_all[:, 0]))
@@ -811,15 +879,15 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
                 c_mask = comp_labels == cid
                 if np.any(open_face[c_mask]):
                     continue
-                cf = f[c_mask]
+                cf = f_w[c_mask]
                 if len(cf) < 4:
                     continue
                 c_vidx = np.unique(cf)
-                c_origin = np.mean(v[c_vidx], axis=0)
-                c_origin = c_origin + np.mean(v[c_vidx] - c_origin, axis=0)
-                a_c = v[cf[:, 0]] - c_origin
-                b_c = v[cf[:, 1]] - c_origin
-                c_c = v[cf[:, 2]] - c_origin
+                c_origin = np.mean(v_w[c_vidx], axis=0)
+                c_origin = c_origin + np.mean(v_w[c_vidx] - c_origin, axis=0)
+                a_c = v_w[cf[:, 0]] - c_origin
+                b_c = v_w[cf[:, 1]] - c_origin
+                c_c = v_w[cf[:, 2]] - c_origin
                 vol6 = math.fsum(np.einsum("ij,ij->i", a_c, np.cross(b_c, c_c)).tolist())
                 if not math.isfinite(vol6) or vol6 <= 0.0:
                     return False
@@ -844,10 +912,7 @@ def _point_cylinder_sdf_single(
     r_vec = q - s * u_hat
     rho = float(np.linalg.norm(r_vec))
     if s_hi <= s_lo:
-        ds = abs(s - s_lo)
-        if ds == 0.0 and rho < radius:
-            return rho - radius
-        return math.hypot(max(rho - radius, 0.0), ds)
+        return math.hypot(max(rho - radius, 0.0), abs(s - s_lo))
     d_rho = rho - radius
     d_s = max(s_lo - s, s - s_hi)
     return min(max(d_rho, d_s), 0.0) + math.hypot(max(d_rho, 0.0), max(d_s, 0.0))
@@ -864,12 +929,7 @@ def _points_cylinder_sdf_batch(
     r_vec = pts - s[:, None] * u_hat[None, :]
     rho = np.linalg.norm(r_vec, axis=1)
     if s_hi <= s_lo:
-        ds = np.abs(s - s_lo)
-        out = np.hypot(np.maximum(rho - radius, 0.0), ds)
-        mask_in = (ds == 0.0) & (rho < radius)
-        if np.any(mask_in):
-            out[mask_in] = rho[mask_in] - radius
-        return out
+        return np.hypot(np.maximum(rho - radius, 0.0), np.abs(s - s_lo))
     d_rho = rho - radius
     d_s = np.maximum(s_lo - s, s - s_hi)
     return np.minimum(np.maximum(d_rho, d_s), 0.0) + np.hypot(
@@ -1151,7 +1211,9 @@ def _exact_triangle_cylinder_signed_clearance(
     )
     if poly_mid:
         rho_m = _min_dist_origin_convex_poly_3d([pt[1] for pt in poly_mid], u_hat)
-        if s_hi <= s_lo or rho_m >= radius:
+        if s_hi <= s_lo:
+            best = min(best, max(rho_m - radius, 0.0))
+        elif rho_m >= radius:
             best = min(best, rho_m - radius)
         else:
             s_vals = [pt[2] for pt in poly_mid]
@@ -1253,7 +1315,7 @@ def _min_mesh_cylinder_signed_clearance(
         if d_tri < best:
             best = d_tri
 
-    return _quantize_3d_metric(best)
+    return _clean_3d_metric(best)
 
 
 # ---------------------------------------------------------------------------
@@ -1274,21 +1336,8 @@ def evaluate_guided_mouth_opening_and_key_qc(
     All stack dimensions and clinical thresholds must be supplied explicitly by the caller via
     :class:`GuidedHandpieceStackSpec` and :class:`MouthOpeningClearanceThresholds`.
     """
-    spec_dict = validate_strict_dataclass_dict(
-        stack_spec,
-        _STACK_SPEC_FIELDS,
-        label="stack_spec",
-        expected_type=GuidedHandpieceStackSpec,
-    )
-    GuidedHandpieceStackSpec.validate(stack_spec)
-
-    thr_dict = validate_strict_dataclass_dict(
-        thresholds,
-        _THRESHOLDS_FIELDS,
-        label="thresholds",
-        expected_type=MouthOpeningClearanceThresholds,
-    )
-    MouthOpeningClearanceThresholds.validate(thresholds)
+    spec_dict = _ORIG_VALIDATE_STACK_FN(stack_spec)
+    thr_dict = _ORIG_VALIDATE_THR_FN(thresholds)
 
     if (adjacent_teeth_vertices_lps is None) != (adjacent_teeth_faces is None):
         raise DrillKeyQCError("adjacent_teeth_mesh: VERTICES_AND_FACES_MUST_BOTH_BE_PROVIDED_OR_NONE")
@@ -1303,7 +1352,7 @@ def evaluate_guided_mouth_opening_and_key_qc(
         cross_norm = float(np.linalg.norm(np.cross(approach_hat, axis_hat)))
         dot_val = float(np.dot(approach_hat, axis_hat))
         raw_tilt = math.degrees(math.atan2(cross_norm, dot_val))
-        tilt_deg = _quantize_3d_metric(raw_tilt)
+        tilt_deg = _clean_3d_metric(raw_tilt)
 
     f_eng, f_seat, f_req, f_stack_min, f_margin = _compute_exact_stack_rationals(spec_dict, thr_dict)
     eng_mm = 0.0 if float(f_eng) == 0.0 else float(f_eng)
@@ -1364,22 +1413,24 @@ def evaluate_guided_mouth_opening_and_key_qc(
             )
 
     f_min_margin = _dec_frac(thr_dict["min_opening_margin_mm"])  # type: ignore[arg-type]
-    f_min_adj = _dec_frac(thr_dict["min_adjacent_tooth_clearance_mm"])  # type: ignore[arg-type]
-    f_max_tilt = _dec_frac(thr_dict["max_insertion_tilt_for_key_deg"])  # type: ignore[arg-type]
+    min_adj_mm = float(thr_dict["min_adjacent_tooth_clearance_mm"])  # type: ignore[arg-type]
+    max_tilt_deg = float(thr_dict["max_insertion_tilt_for_key_deg"])  # type: ignore[arg-type]
     f_drill_len = _dec_frac(spec_dict["drill_total_length_mm"])  # type: ignore[arg-type]
+    adj_tol = _boundary_tol(min_adj_mm)
+    tilt_tol = _boundary_tol(max_tilt_deg)
 
     reasons_list: List[str] = []
     if f_margin < 0:
         reasons_list.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         reasons_list.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_valid and key_clr_mm is not None and _dec_frac(key_clr_mm) < f_min_adj:
+    if adj_eval and topo_valid and key_clr_mm is not None and key_clr_mm < min_adj_mm - adj_tol:
         reasons_list.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_valid and hp_clr_mm is not None and _dec_frac(hp_clr_mm) < f_min_adj:
+    if adj_eval and topo_valid and hp_clr_mm is not None and hp_clr_mm < min_adj_mm - adj_tol:
         reasons_list.append("HANDPIECE_ADJACENT_COLLISION")
     if f_drill_len < f_stack_min:
         reasons_list.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
-    if tilt_deg is not None and _dec_frac(tilt_deg) > f_max_tilt:
+    if tilt_deg is not None and tilt_deg > max_tilt_deg + tilt_tol:
         reasons_list.append("KEY_INSERTION_TILT_EXCEEDED")
     if adj_eval and not topo_valid:
         reasons_list.append("MESH_TOPOLOGY_INVALID")
@@ -1388,7 +1439,7 @@ def evaluate_guided_mouth_opening_and_key_qc(
     passed = len(reasons_tuple) == 0
     status = "PASS" if passed else "FAIL"
 
-    return GuidedMouthOpeningAndKeyQC(
+    return _ORIG_QC_CLS(
         site_id=str(spec_dict["site_id"]),
         stack_spec=stack_spec,
         thresholds=thresholds,

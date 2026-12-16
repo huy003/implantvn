@@ -33,7 +33,18 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import pytest
+try:
+    import pytest
+except ModuleNotFoundError:  # standalone PythonSlicer 3.9.10 CLI execution without pytest
+    class _NoPytestMark:
+        def parametrize(self, *args: Any, **kwargs: Any):
+            return lambda fn: fn
+
+    class _NoPytest:
+        mark = _NoPytestMark()
+        MonkeyPatch = Any  # type: ignore[assignment]
+
+    pytest = _NoPytest()  # type: ignore[assignment]
 from scipy.spatial.transform import Rotation
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -452,9 +463,9 @@ def test_03_exact_boundary_equality_ulp_safety_and_se3_1000mm_invariance() -> No
     )
     assert ref.passed is True and ref.status == "PASS"
     assert ref.opening_margin_mm == 2.1
-    assert ref.drill_key_min_clearance_mm == 0.5
-    assert ref.handpiece_min_clearance_mm == 0.5
-    assert ref.key_insertion_tilt_deg == 15.0
+    assert ref.drill_key_min_clearance_mm == pytest.approx(0.5, abs=1e-12)
+    assert ref.handpiece_min_clearance_mm == pytest.approx(0.5, abs=1e-12)
+    assert ref.key_insertion_tilt_deg == pytest.approx(15.0, abs=1e-12)
 
     # Transform under 16 random SO(3) rotations + ||t|| = 1000 mm translations: NEVER flips!
     p0 = np.asarray(spec0.platform_lps, dtype=np.float64)
@@ -871,9 +882,9 @@ def test_08_tamper_proof_and_monkeypatch_proof_diagnostics(monkeypatch: pytest.M
     with pytest.raises((DrillKeyStepError, PhiF06GuardError)):
         guided_mouth_opening_and_key_diagnostics([forged1])
 
-    # 2. Sub-epsilon (-5e-13 mm) forged drill_key_min_clearance_mm below 0.5 threshold claiming PASS
+    # 2. Sub-threshold (-2e-9 mm beyond 1e-9 ULP tol) forged drill_key_min_clearance_mm below 0.5 claiming PASS
     forged_sub = deepcopy(qc_ok)
-    object.__setattr__(forged_sub, "drill_key_min_clearance_mm", 0.5 - 5e-13)
+    object.__setattr__(forged_sub, "drill_key_min_clearance_mm", 0.5 - 2e-9)
     with pytest.raises(DrillKeyQCError):
         forged_sub.validate()
     with pytest.raises(DrillKeyStepError):
@@ -1121,39 +1132,110 @@ def _extract_clean_posterior_tooth_roi(
     *,
     upper: bool,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Close a genuine posterior tooth crown ROI from a real full-arch IOS mesh via ivn.ios_close."""
-    import ivn.ios_close as ic
+    """Extract a clean open 2-manifold posterior crown ROI directly from a real full-arch IOS mesh."""
+    from ivn.mesh_ops import _build_edge_table, _face_labels, _pinch_vertices, mesh_topology_report
 
     up_tuple = (0.0, 0.0, -1.0) if upper else (0.0, 0.0, 1.0)
     occlusal = np.asarray(up_tuple, dtype=np.float64)
     cusp = verts_lps[int(np.argmax(verts_lps @ occlusal))]
 
-    base_preset = ic.load_preset(ic.default_preset_path())
-    p_close = replace(base_preset, check_self_intersections=False)
-    roi = ic.CropROI(
-        up_lps=up_tuple,
-        depth_mm=5.0,
-        points_lps=cusp[None, :],
-        buffer_mm=8.0,
-        lateral_buffer_mm=6.0,
+    rel = verts_lps - cusp[None, :]
+    rel_occ = rel @ occlusal
+    rel_lat = np.linalg.norm(rel - rel_occ[:, None] * occlusal[None, :], axis=1)
+    v_in_roi = (rel_occ >= -8.0) & (rel_lat <= 10.0)
+    f_cur = faces[np.all(v_in_roi[faces], axis=1)]
+    v_base = verts_lps
+
+    for _ in range(8):
+        u_idx, inv = np.unique(f_cur, return_inverse=True)
+        v_cur = np.ascontiguousarray(v_base[u_idx], dtype=np.float64)
+        f_cur = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.int64)
+        p0, p1, p2 = v_cur[f_cur[:, 0]], v_cur[f_cur[:, 1]], v_cur[f_cur[:, 2]]
+        ab, ac, bc = p1 - p0, p2 - p0, p2 - p1
+        twice_a = np.linalg.norm(np.cross(ab, ac), axis=1)
+        max_e = np.maximum(
+            np.maximum(np.linalg.norm(ab, axis=1), np.linalg.norm(ac, axis=1)),
+            np.linalg.norm(bc, axis=1),
+        )
+        deg_f = (
+            (f_cur[:, 0] == f_cur[:, 1])
+            | (f_cur[:, 1] == f_cur[:, 2])
+            | (f_cur[:, 0] == f_cur[:, 2])
+            | (twice_a <= 1e-12 * max_e * max_e)
+            | (0.5 * twice_a <= 1e-12)
+        )
+        if bool(np.any(deg_f)):
+            f_cur = f_cur[~deg_f]
+            v_base = v_cur
+            continue
+        et = _build_edge_table(f_cur, len(v_cur))
+        bad_face = np.zeros(len(f_cur), dtype=bool)
+        if bool(np.any(et.group_count > 2)):
+            for st, cnt in zip(
+                et.group_start[et.group_count > 2].tolist(),
+                et.group_count[et.group_count > 2].tolist(),
+            ):
+                bad_face[et.order[st : st + cnt] // 3] = True
+        two_m = et.group_count == 2
+        if bool(np.any(two_m)):
+            st2 = et.group_start[two_m]
+            h0, h1 = et.order[st2], et.order[st2 + 1]
+            inc = et.a[h0] == et.a[h1]
+            if bool(np.any(inc)):
+                bad_face[h0[inc] // 3] = True
+                bad_face[h1[inc] // 3] = True
+        pinch_v = _pinch_vertices(f_cur, et, len(v_cur))
+        if bool(pinch_v.any()):
+            bad_face |= pinch_v[f_cur].any(axis=1)
+        if bool(bad_face.any()):
+            f_cur = f_cur[~bad_face]
+            v_base = v_cur
+            continue
+        ncomp, comp_lab = _face_labels(et)
+        if ncomp > 1:
+            counts = np.bincount(comp_lab)
+            f_cur = f_cur[comp_lab == int(np.argmax(counts))]
+            v_base = v_cur
+            continue
+        v_base = v_cur
+        break
+
+    u_idx, inv = np.unique(f_cur, return_inverse=True)
+    roi_v = np.ascontiguousarray(v_base[u_idx], dtype=np.float64)
+    roi_f = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.int64)
+    rep = mesh_topology_report(roi_v, roi_f, area_tol_mm2=1e-12)
+    assert (
+        rep.n_index_degenerate_faces == 0
+        and rep.n_zero_area_faces == 0
+        and rep.n_nonmanifold_edges == 0
+        and rep.n_inconsistent_edges == 0
+        and rep.n_pinch_vertices == 0
+        and rep.n_nonmanifold_vertices == 0
     )
-    roi_v, roi_f, rep_close = ic.close_open_scan(verts_lps, faces, params=p_close, crop_roi=roi)
-    assert rep_close.euler_characteristic == 2 and rep_close.signed_volume_mm3 > 1.0
-    return (
-        np.ascontiguousarray(roi_v, dtype=np.float64),
-        np.ascontiguousarray(roi_f, dtype=np.int64),
-        cusp,
-        occlusal,
-    )
+    cusp_roi = roi_v[int(np.argmax(roi_v @ occlusal))]
+    return roi_v, roi_f, cusp_roi, occlusal
 
 
 def run_single_real_case_smoke(case_key: str, *, bundle_root: Path) -> Dict[str, Any]:
     """Run PASS + collision FAIL + SE(3) 1000 mm invariance + diagnostics smoke on one real bundle."""
-    from ImplantVNLib.logic.real_sample import load_real_bundle
+    from ImplantVNLib.logic.real_sample import get_real_bundle, real_bundle_dir
 
     t0 = time.perf_counter()
     upper = case_key == "real_upper"
-    bundle = load_real_bundle(bundle_root / case_key)
+    if (real_bundle_dir(case_key) / "manifest.json").is_file() and real_bundle_dir(case_key).resolve() == (
+        bundle_root / case_key
+    ).resolve():
+        bundle = get_real_bundle(case_key)
+    else:
+        prev_env = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR")
+        os.environ["IMPLANTVN_DEMO_BUNDLE_DIR"] = str(bundle_root)
+        try:
+            bundle = get_real_bundle(case_key)
+        finally:
+            if prev_env is None:
+                os.environ.pop("IMPLANTVN_DEMO_BUNDLE_DIR", None)
+            else:
+                os.environ["IMPLANTVN_DEMO_BUNDLE_DIR"] = prev_env
     ios_mesh = max(bundle.meshes, key=lambda m: len(m.faces))
     v_full = np.asarray(ios_mesh.vertices_lps, dtype=np.float64)
     f_full = np.asarray(ios_mesh.faces, dtype=np.int64)
@@ -1212,6 +1294,7 @@ def run_single_real_case_smoke(case_key: str, *, bundle_root: Path) -> Dict[str,
     # Colliding posterior placement right next to the real adjacent molar cusp -> FAIL!
     spec_col = replace(
         spec_safe,
+        site_id=f"{site_label}_col",
         platform_lps=(float(platform_collide[0]), float(platform_collide[1]), float(platform_collide[2])),
     )
     qc_col = evaluate_guided_mouth_opening_and_key_qc(
@@ -1278,6 +1361,253 @@ def test_12_real_lower_and_real_upper_guided_mouth_opening_and_drill_key_qc(case
     metrics = run_single_real_case_smoke(case_key, bundle_root=bundle_root)
     assert metrics["roi_faces"] >= 50
     assert metrics["se3_1000mm_max_err_mm"] < 1e-11
+
+
+# =============================================================================
+# 11. AUDIT-V2116 R2 Mandatory Regression Proof (P1-2, P1-3, P1-4, P2-1..P2-3)
+# =============================================================================
+
+
+def test_13_r2_p1_2_keyless_1lipschitz_disk_distance_and_16x_se3_invariance() -> None:
+    """P1-2: Keyless mode (drill_key_height_mm==0.0) uses continuous 1-Lipschitz 3D disk distance >= 0 across 16x SE(3)."""
+    spec0 = _make_stack(
+        site_id="R46",
+        platform_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        sleeve_offset_mm=10.0,
+        sleeve_height_mm=4.0,
+        drill_key_height_mm=0.0,
+        drill_key_outer_radius_mm=3.0,
+        drill_total_length_mm=20.0,
+        handpiece_head_height_mm=12.0,
+        handpiece_head_radius_mm=5.0,
+        drill_stop_thickness_mm=2.0,
+    )
+    thr = _make_thresholds(
+        available_inter_arch_opening_mm=48.0,
+        min_opening_margin_mm=2.0,
+        min_adjacent_tooth_clearance_mm=0.5,
+        max_insertion_tilt_for_key_deg=15.0,
+    )
+
+    # 1. Flat triangle on s=10.0 inside R=3.0 + second triangle at rho=2.5 (prior bug jumped -2.667 -> 0.0 in 15/16 SE(3))
+    v_flat = np.array(
+        [
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 10.0],
+            [0.0, 1.0, 10.0],
+            [2.5, 0.0, 10.0],
+            [2.8, 0.5, 10.0],
+            [2.8, -0.5, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    f_flat = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    q0 = evaluate_guided_mouth_opening_and_key_qc(
+        spec0, thresholds=thr, adjacent_teeth_vertices_lps=v_flat, adjacent_teeth_faces=f_flat
+    )
+    assert q0.drill_key_min_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert q0.passed is False and "DRILL_KEY_ADJACENT_COLLISION" in q0.failure_reasons
+
+    # 2. Positive keyless distance triangle at (3.3, 0, 10.4) -> hypot(0.3, 0.4) = 0.5 mm exact boundary PASS
+    v_out = np.array([[3.3, 0.0, 10.4], [5.3, 0.0, 10.4], [3.3, 2.0, 10.4]], dtype=np.float64)
+    f_out = np.array([[0, 1, 2]], dtype=np.int64)
+    q_out0 = evaluate_guided_mouth_opening_and_key_qc(
+        spec0, thresholds=thr, adjacent_teeth_vertices_lps=v_out, adjacent_teeth_faces=f_out
+    )
+    assert q_out0.drill_key_min_clearance_mm == pytest.approx(0.5, abs=1e-12)
+    assert q_out0.passed is True
+
+    # Verify BOTH meshes across 16x SE(3) 1000 mm poses: zero verdict flips, < 1e-11 mm drift!
+    p0 = np.asarray(spec0.platform_lps, dtype=np.float64)
+    a0 = np.asarray(spec0.axis_lps, dtype=np.float64)
+    for seed in range(16):
+        rot, t = _se3_1000mm(11620 + seed)
+        sp_t = replace(
+            spec0,
+            platform_lps=tuple((rot @ p0 + t).tolist()),  # type: ignore[arg-type]
+            axis_lps=tuple((rot @ a0).tolist()),  # type: ignore[arg-type]
+        )
+        qt = evaluate_guided_mouth_opening_and_key_qc(
+            sp_t, thresholds=thr, adjacent_teeth_vertices_lps=v_flat @ rot.T + t, adjacent_teeth_faces=f_flat
+        )
+        assert qt.passed is False and qt.failure_reasons == q0.failure_reasons
+        assert qt.drill_key_min_clearance_mm is not None and qt.drill_key_min_clearance_mm >= -1e-15
+        assert abs(qt.drill_key_min_clearance_mm - q0.drill_key_min_clearance_mm) < 1e-11
+
+        qot = evaluate_guided_mouth_opening_and_key_qc(
+            sp_t, thresholds=thr, adjacent_teeth_vertices_lps=v_out @ rot.T + t, adjacent_teeth_faces=f_out
+        )
+        assert qot.passed is True
+        assert abs(qot.drill_key_min_clearance_mm - q_out0.drill_key_min_clearance_mm) < 1e-11
+
+
+def test_14_r2_p1_3_unwelded_stl_soup_topology_welding() -> None:
+    """P1-3: Unwelded STL-soup inverted closed mesh & duplicate faces fail closed; valid unwelded soup passes."""
+    spec = _make_stack(site_id="R46")
+    thr = _make_thresholds(available_inter_arch_opening_mm=50.0, min_adjacent_tooth_clearance_mm=0.5)
+    v_box, f_box = _closed_box_mesh(6.0, 8.0, -1.0, 1.0, 9.0, 11.0)
+
+    # Build unwelded STL soup (36 distinct vertices for 12 triangles)
+    v_soup_ok = v_box[f_box].reshape(-1, 3)
+    f_soup_ok = np.arange(len(v_soup_ok), dtype=np.int64).reshape(-1, 3)
+
+    # 1. Valid unwelded STL soup outward box MUST PASS (including at SE(3) 1000 mm)
+    q_ok = evaluate_guided_mouth_opening_and_key_qc(
+        spec, thresholds=thr, adjacent_teeth_vertices_lps=v_soup_ok, adjacent_teeth_faces=f_soup_ok
+    )
+    assert q_ok.mesh_topology_valid is True and q_ok.passed is True
+
+    rot, t = _se3_1000mm(11630)
+    sp_t = replace(
+        spec,
+        platform_lps=tuple((rot @ np.asarray(spec.platform_lps) + t).tolist()),  # type: ignore[arg-type]
+        axis_lps=tuple((rot @ np.asarray(spec.axis_lps)).tolist()),  # type: ignore[arg-type]
+    )
+    q_ok_t = evaluate_guided_mouth_opening_and_key_qc(
+        sp_t, thresholds=thr, adjacent_teeth_vertices_lps=v_soup_ok @ rot.T + t, adjacent_teeth_faces=f_soup_ok
+    )
+    assert q_ok_t.mesh_topology_valid is True and q_ok_t.passed is True
+
+    # 2. Unwelded STL soup inverted box (36v/12f) MUST FAIL MESH_TOPOLOGY_INVALID
+    f_inv = f_box[:, [0, 2, 1]]
+    v_soup_inv = v_box[f_inv].reshape(-1, 3)
+    f_soup_inv = np.arange(len(v_soup_inv), dtype=np.int64).reshape(-1, 3)
+    q_inv = evaluate_guided_mouth_opening_and_key_qc(
+        spec, thresholds=thr, adjacent_teeth_vertices_lps=v_soup_inv, adjacent_teeth_faces=f_soup_inv
+    )
+    assert q_inv.mesh_topology_valid is False and q_inv.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # 3. Unwelded duplicate face (same or opposite winding) MUST FAIL MESH_TOPOLOGY_INVALID
+    v_dup = np.vstack((v_soup_ok, v_soup_ok[:3]))
+    f_dup = np.arange(len(v_dup), dtype=np.int64).reshape(-1, 3)
+    q_dup = evaluate_guided_mouth_opening_and_key_qc(
+        spec, thresholds=thr, adjacent_teeth_vertices_lps=v_dup, adjacent_teeth_faces=f_dup
+    )
+    assert q_dup.mesh_topology_valid is False and q_dup.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # 4. Unwelded 2-face zero-volume pancake (opposite winding) MUST FAIL MESH_TOPOLOGY_INVALID
+    tri = np.array([[6.0, 0.0, 9.0], [7.0, 0.0, 9.0], [6.0, 1.0, 10.0]], dtype=np.float64)
+    v_pan = np.vstack((tri, tri[[0, 2, 1]]))
+    f_pan = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    q_pan = evaluate_guided_mouth_opening_and_key_qc(
+        spec, thresholds=thr, adjacent_teeth_vertices_lps=v_pan, adjacent_teeth_faces=f_pan
+    )
+    assert q_pan.mesh_topology_valid is False and q_pan.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+
+def test_15_r2_p1_4_duplicate_site_id_exact_and_nfc_nfd_rejected() -> None:
+    """P1-4: Reject duplicate site_id (exact and NFC/NFD equivalent) in guided_mouth_opening_and_key_diagnostics."""
+    thr = _make_thresholds(available_inter_arch_opening_mm=50.0)
+    qc_nfc = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id="v\u00f9ng_46"), thresholds=thr)
+    qc_nfd = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id="vu\u0300ng_46"), thresholds=thr)
+    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+        guided_mouth_opening_and_key_diagnostics([qc_nfc, qc_nfc])
+    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+        guided_mouth_opening_and_key_diagnostics([qc_nfc, qc_nfd])
+
+
+def test_16_r2_p2_1_half_step_se3_stability_p2_2_monkeypatch_and_p2_3_tight_cylinder_lb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1 half-step SE(3) stability, P2-2 import-bound validation, and P2-3 tight cylinder lower bound."""
+    # P2-1: Half-step quantization traps (x = 3.5 + 0.5e-12 and tilt = 15.0 + 0.5e-12) NEVER flip across 16x SE(3)!
+    spec0 = _make_stack(site_id="R46", drill_key_outer_radius_mm=3.0, handpiece_head_radius_mm=5.0)
+    thr0 = _make_thresholds(
+        available_inter_arch_opening_mm=50.0,
+        min_adjacent_tooth_clearance_mm=0.5,
+        max_insertion_tilt_for_key_deg=15.0,
+    )
+    v_half, f_half = _closed_box_mesh(3.5 + 0.5e-12, 6.0, -1.0, 1.0, 9.2, 10.5)
+    rad_half = math.radians(15.0 + 0.5e-12)
+    app_half = np.array([math.sin(rad_half), 0.0, -math.cos(rad_half)], dtype=np.float64)
+    p0 = np.asarray(spec0.platform_lps, dtype=np.float64)
+    a0 = np.asarray(spec0.axis_lps, dtype=np.float64)
+    ref = evaluate_guided_mouth_opening_and_key_qc(
+        spec0,
+        thresholds=thr0,
+        adjacent_teeth_vertices_lps=v_half,
+        adjacent_teeth_faces=f_half,
+        key_approach_dir_lps=app_half,
+    )
+    assert ref.passed is True
+    for seed in range(16):
+        rot, t = _se3_1000mm(11640 + seed)
+        sp_t = replace(
+            spec0,
+            platform_lps=tuple((rot @ p0 + t).tolist()),  # type: ignore[arg-type]
+            axis_lps=tuple((rot @ a0).tolist()),  # type: ignore[arg-type]
+        )
+        qt = evaluate_guided_mouth_opening_and_key_qc(
+            sp_t,
+            thresholds=thr0,
+            adjacent_teeth_vertices_lps=v_half @ rot.T + t,
+            adjacent_teeth_faces=f_half,
+            key_approach_dir_lps=rot @ app_half,
+        )
+        assert qt.passed is True and qt.status == "PASS", f"Half-step flipped at seed {seed}"
+        assert abs(qt.drill_key_min_clearance_mm - ref.drill_key_min_clearance_mm) < 1e-11
+        assert abs(qt.key_insertion_tilt_deg - ref.key_insertion_tilt_deg) < 1e-11
+        diag = guided_mouth_opening_and_key_diagnostics([qt])
+        assert diag["overall_status"] == "PASS"
+
+    # P2-3: Tight physical cylinder lower bound (-min(R, 0.5*H) - 1e-9, and >= -1e-9 when H == 0) in BOTH layers
+    spec_short_key = _make_stack(site_id="R46", drill_key_height_mm=1.0, drill_key_outer_radius_mm=3.0)
+    v_safe, f_safe = _closed_box_mesh(7.0, 9.0, -1.0, 1.0, 9.2, 10.5)
+    qc_short = evaluate_guided_mouth_opening_and_key_qc(
+        spec_short_key, thresholds=thr0, adjacent_teeth_vertices_lps=v_safe, adjacent_teeth_faces=f_safe
+    )
+    forged_h1 = deepcopy(qc_short)
+    object.__setattr__(forged_h1, "drill_key_min_clearance_mm", -2.5)
+    object.__setattr__(forged_h1, "passed", False)
+    object.__setattr__(forged_h1, "status", "FAIL")
+    object.__setattr__(forged_h1, "failure_reasons", ("DRILL_KEY_ADJACENT_COLLISION",))
+    with pytest.raises(DrillKeyQCError):
+        forged_h1.validate()
+    with pytest.raises(DrillKeyStepError):
+        guided_mouth_opening_and_key_diagnostics([forged_h1])
+
+    spec_h0 = _make_stack(site_id="R46", drill_key_height_mm=0.0, drill_key_outer_radius_mm=3.0)
+    qc_h0 = evaluate_guided_mouth_opening_and_key_qc(
+        spec_h0, thresholds=thr0, adjacent_teeth_vertices_lps=v_safe, adjacent_teeth_faces=f_safe
+    )
+    forged_h0 = deepcopy(qc_h0)
+    object.__setattr__(forged_h0, "drill_key_min_clearance_mm", -0.01)
+    object.__setattr__(forged_h0, "passed", False)
+    object.__setattr__(forged_h0, "status", "FAIL")
+    object.__setattr__(forged_h0, "failure_reasons", ("DRILL_KEY_ADJACENT_COLLISION",))
+    with pytest.raises(DrillKeyQCError):
+        forged_h0.validate()
+    with pytest.raises(DrillKeyStepError):
+        guided_mouth_opening_and_key_diagnostics([forged_h0])
+
+    # P2-2: Monkeypatching StackSpec.validate / Thresholds.validate / QC.validate CANNOT bypass evaluate() or QC.validate()!
+    bad_spec = deepcopy(spec0)
+    object.__setattr__(bad_spec, "sleeve_height_mm", 99.0)
+    bad_axis_spec = deepcopy(spec0)
+    object.__setattr__(bad_axis_spec, "axis_lps", (10.0, 0.0, 0.0))
+    bad_r_spec = deepcopy(spec0)
+    object.__setattr__(bad_r_spec, "drill_key_outer_radius_mm", -3.0)
+    bad_thr = deepcopy(thr0)
+    object.__setattr__(bad_thr, "max_insertion_tilt_for_key_deg", 999.0)
+
+    monkeypatch.setattr(GuidedHandpieceStackSpec, "validate", lambda self: None)
+    monkeypatch.setattr(MouthOpeningClearanceThresholds, "validate", lambda self: None)
+    for sp_bad, th_bad in (
+        (bad_spec, thr0),
+        (bad_axis_spec, thr0),
+        (bad_r_spec, thr0),
+        (spec0, bad_thr),
+    ):
+        with pytest.raises(DrillKeyQCError):
+            evaluate_guided_mouth_opening_and_key_qc(sp_bad, thresholds=th_bad)
+    forged_qc = deepcopy(qc_short)
+    object.__setattr__(forged_qc, "stack_spec", bad_spec)
+    with pytest.raises(DrillKeyQCError):
+        GuidedMouthOpeningAndKeyQC.validate(forged_qc)
+    monkeypatch.setattr(GuidedMouthOpeningAndKeyQC, "validate", lambda self: None)
+    with pytest.raises(DrillKeyQCError):
+        forged_qc.to_clean_dict()
 
 
 def run_real_cases_smoke_cli() -> int:

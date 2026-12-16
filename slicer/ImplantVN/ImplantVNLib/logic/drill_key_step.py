@@ -11,6 +11,7 @@ from fractions import Fraction
 import json
 import math
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+import unicodedata
 
 from ivn.drill_key_qc import (
     ALLOWED_FAILURE_REASONS,
@@ -57,7 +58,12 @@ _ORIG_JSON_ENCODER = json.encoder.JSONEncoder(allow_nan=False, ensure_ascii=Fals
 
 _MAX_GEOM_MAG_MM = 1_000_000.0
 _UNIT_NORM_TOL = 1e-9
+_BOUNDARY_TOL_REL = 1e-9
 _MAX_QC_ITEMS = 256
+
+
+def _boundary_tol(thr: float) -> float:
+    return _BOUNDARY_TOL_REL * max(1.0, abs(float(thr)))
 
 
 def _dec_frac(val: float) -> Fraction:
@@ -282,7 +288,10 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
             allow_negative=True,
             max_abs=4.0 * _MAX_GEOM_MAG_MM,
         )
-        if key_clr < -k_r - 1e-9 or hp_clr < -hp_r - 1e-9:
+        hp_span = float(abs(f_dl - f_stop) + f_hph)
+        key_lb = -min(k_r, 0.5 * k_h) - 1e-9 if k_h > 0.0 else -1e-9
+        hp_lb = -min(hp_r, 0.5 * hp_span) - 1e-9 if hp_span > 0.0 else -1e-9
+        if key_clr < key_lb or hp_clr < hp_lb:
             raise DrillKeyStepError(f"{lbl}: CLEARANCE_BELOW_PHYSICAL_CYLINDER_BOUND")
 
     raw_tilt = qc_dict["key_insertion_tilt_deg"]
@@ -297,21 +306,21 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
         )
 
     f_min_margin = _dec_frac(min_margin_mm)
-    f_min_adj = _dec_frac(min_adj_mm)
-    f_max_tilt = _dec_frac(max_tilt_deg)
+    adj_tol = _boundary_tol(min_adj_mm)
+    tilt_tol = _boundary_tol(max_tilt_deg)
 
     exp_reasons: List[str] = []
     if f_margin < 0:
         exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_ok and key_clr is not None and _dec_frac(key_clr) < f_min_adj:
+    if adj_eval and topo_ok and key_clr is not None and key_clr < min_adj_mm - adj_tol:
         exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_ok and hp_clr is not None and _dec_frac(hp_clr) < f_min_adj:
+    if adj_eval and topo_ok and hp_clr is not None and hp_clr < min_adj_mm - adj_tol:
         exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
     if f_dl < f_stack_min:
         exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
-    if tilt_deg is not None and _dec_frac(tilt_deg) > f_max_tilt:
+    if tilt_deg is not None and tilt_deg > max_tilt_deg + tilt_tol:
         exp_reasons.append("KEY_INSERTION_TILT_EXCEEDED")
     if adj_eval and not topo_ok:
         exp_reasons.append("MESH_TOPOLOGY_INVALID")
@@ -407,8 +416,14 @@ def guided_mouth_opening_and_key_diagnostics(
         raise DrillKeyStepError("qc_results: INVALID_SEQUENCE_CONTAINER")
 
     serialized_items: List[Dict[str, Any]] = []
+    seen_site_ids_nfc: set[str] = set()
     for idx, item in enumerate(seq):
-        serialized_items.append(_independently_verify_and_serialize_qc(item, idx))
+        ser = _independently_verify_and_serialize_qc(item, idx)
+        norm_sid = unicodedata.normalize("NFC", ser["site_id"])
+        if norm_sid in seen_site_ids_nfc:
+            raise DrillKeyStepError("qc_results: DUPLICATE_SITE_ID")
+        seen_site_ids_nfc.add(norm_sid)
+        serialized_items.append(ser)
 
     n_sites = len(serialized_items)
     n_passed = sum(1 for it in serialized_items if it["passed"] is True)
