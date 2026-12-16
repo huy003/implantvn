@@ -137,7 +137,25 @@ def rotation_between(a: Sequence[float], b: Sequence[float]) -> np.ndarray:
     return np.eye(3) + s * k + (1.0 - c) * (k @ k)
 
 
-@dataclass(frozen=True)
+def _validate_implant_kind(kind: Any) -> str:
+    if isinstance(kind, bool) or not isinstance(kind, str):
+        raise PlacementEditError("Loại implant phải là chuỗi không rỗng")
+    cleaned = kind.strip()
+    if not cleaned:
+        raise PlacementEditError("Loại implant phải là chuỗi không rỗng")
+    return cleaned
+
+
+def _explicit_implant_kind(obj: Any) -> Optional[str]:
+    if isinstance(obj, EditPose):
+        return obj._implant_kind
+    raw = getattr(obj, "implant_kind", None)
+    if raw is None:
+        return None
+    return _validate_implant_kind(raw)
+
+
+@dataclass(frozen=True, init=False, eq=False)
 class EditPose:
     """Implant một răng: platform, trục (platform -> apex, đơn vị), đường kính, chiều dài (CBCT_LPS, mm)."""
 
@@ -148,18 +166,60 @@ class EditPose:
     catalog_ref: Optional[str] = None
     graft_type: str = "none"
 
-    def __post_init__(self) -> None:
-        plat = tuple(float(x) for x in self.platform_lps)
-        ax = tuple(float(x) for x in _unit(self.axis_lps))
+    def __init__(
+        self,
+        platform_lps: Sequence[float],
+        axis_lps: Sequence[float],
+        diameter_mm: float,
+        length_mm: float,
+        catalog_ref: Optional[str] = None,
+        graft_type: str = "none",
+        implant_kind: Optional[str] = None,
+    ) -> None:
+        plat = tuple(float(x) for x in platform_lps)
+        ax = tuple(float(x) for x in _unit(axis_lps))
         if len(plat) != 3 or not all(math.isfinite(x) for x in plat):
             raise PlacementEditError("Vị trí platform phải gồm 3 số hữu hạn")
-        d, ln = float(self.diameter_mm), float(self.length_mm)
+        d, ln = float(diameter_mm), float(length_mm)
         if not (math.isfinite(d) and math.isfinite(ln) and d > 0.0 and ln > 0.0):
             raise PlacementEditError("Đường kính và chiều dài phải là số hữu hạn > 0")
+        stored_kind = None if implant_kind is None else _validate_implant_kind(implant_kind)
         object.__setattr__(self, "platform_lps", plat)
         object.__setattr__(self, "axis_lps", ax)
         object.__setattr__(self, "diameter_mm", d)
         object.__setattr__(self, "length_mm", ln)
+        object.__setattr__(self, "catalog_ref", catalog_ref)
+        object.__setattr__(self, "graft_type", graft_type)
+        object.__setattr__(self, "_implant_kind", stored_kind)
+
+    @property
+    def implant_kind(self) -> str:
+        """Loại implant thật (mặc định ``"custom"`` khi caller cũ không truyền ``implant_kind``)."""
+        return "custom" if self._implant_kind is None else self._implant_kind
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, EditPose):
+            return NotImplemented
+        return (
+            self.platform_lps == other.platform_lps
+            and self.axis_lps == other.axis_lps
+            and self.diameter_mm == other.diameter_mm
+            and self.length_mm == other.length_mm
+            and self.catalog_ref == other.catalog_ref
+            and self.graft_type == other.graft_type
+            and self.implant_kind == other.implant_kind
+        )
+
+    def __hash__(self) -> int:
+        return hash((
+            self.platform_lps,
+            self.axis_lps,
+            self.diameter_mm,
+            self.length_mm,
+            self.catalog_ref,
+            self.graft_type,
+            self.implant_kind,
+        ))
 
     @property
     def apex_lps(self) -> Tuple[float, float, float]:
@@ -169,7 +229,8 @@ class EditPose:
 
     @classmethod
     def from_pose(cls, pose: Any) -> "EditPose":
-        """Từ ``ImplantPose`` / ``OptionRow`` của bundle (có platform_lps, axis_lps, diameter_mm, length_mm...)."""
+        """Từ ``ImplantPose`` / ``ImplantPlan`` / ``OptionRow`` của bundle (bảo toàn ``implant_kind`` thật)."""
+        raw_kind = pose._implant_kind if isinstance(pose, EditPose) else getattr(pose, "implant_kind", None)
         return cls(
             tuple(pose.platform_lps),
             tuple(pose.axis_lps),
@@ -177,11 +238,12 @@ class EditPose:
             float(pose.length_mm),
             getattr(pose, "catalog_ref", None),
             str(getattr(pose, "graft_type", "none")),
+            implant_kind=raw_kind,
         )
 
     def same_as(self, other: "EditPose", *, pos_tol_mm: float = _POS_TOL_MM) -> bool:
-        sk = getattr(self, "implant_kind", None)
-        ok = getattr(other, "implant_kind", None)
+        sk = _explicit_implant_kind(self)
+        ok = _explicit_implant_kind(other)
         return (
             float(np.linalg.norm(np.subtract(self.platform_lps, other.platform_lps))) <= pos_tol_mm
             and float(np.linalg.norm(np.subtract(self.axis_lps, other.axis_lps))) <= 1e-7
@@ -193,11 +255,25 @@ class EditPose:
         )
 
     def replaced(self, **changes: Any) -> "EditPose":
-        return dataclasses.replace(self, **changes)
+        kind = changes.pop("implant_kind", self._implant_kind)
+        base_vals: Dict[str, Any] = {
+            "platform_lps": self.platform_lps,
+            "axis_lps": self.axis_lps,
+            "diameter_mm": self.diameter_mm,
+            "length_mm": self.length_mm,
+            "catalog_ref": self.catalog_ref,
+            "graft_type": self.graft_type,
+        }
+        for key in changes:
+            if key not in base_vals:
+                raise TypeError(f"EditPose.replaced() got an unexpected keyword argument {key!r}")
+        base_vals.update(changes)
+        return type(self)(**base_vals, implant_kind=kind)
 
-    def to_plan(self, kind: str = "custom") -> ImplantPlan:
+    def to_plan(self, kind: Optional[str] = None) -> ImplantPlan:
+        resolved_kind = self.implant_kind if kind is None else _validate_implant_kind(kind)
         return ImplantPlan(
-            implant_kind=kind,
+            implant_kind=resolved_kind,
             diameter_mm=self.diameter_mm,
             length_mm=self.length_mm,
             platform_lps=self.platform_lps,
@@ -550,11 +626,11 @@ class EditContext:
                 return str(item.ref)
         return None
 
-    def kind_for(self, catalog_ref: Optional[str]) -> str:
+    def kind_for(self, catalog_ref: Optional[str], *, default: str = "custom") -> str:
         for item in self.catalog:
             if catalog_ref is not None and item.ref == catalog_ref:
                 return str(item.kind)
-        return "custom"
+        return default
 
 
 def _opt_float(value: Any) -> Optional[float]:
@@ -648,7 +724,7 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
     """Đo mọi metric an toàn cho ``pose``. Giá trị ``None`` = không tính được (lý do ở dict thứ hai)."""
     metrics: Dict[str, Any] = {}
     reasons: Dict[str, str] = {}
-    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref))
+    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref, default=pose.implant_kind))
 
     names: List[str] = ["in_catalog"]
     ai_canal = "mandibular_canal" in ctx.masks
@@ -867,7 +943,7 @@ def _threshold_text(cons: Any) -> str:
 def evaluate_pose(ctx: EditContext, pose: EditPose) -> SafetyReport:
     """Đo lại + so với ràng buộc của config. PASS/FAIL/UNKNOWN; không ngưỡng mặc định; fail closed."""
     metrics, reasons = measure_pose(ctx, pose)
-    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref))
+    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref, default=pose.implant_kind))
     cand = Candidate(id="ivn-edit", plan=plan, metrics=dict(metrics))
     rows: List[CheckRow] = []
     seen: set = set()
@@ -1162,15 +1238,29 @@ class PlacementEditor:
         return axis_tilt_deg(self.ai_pose.axis_lps, self.current_pose.axis_lps)
 
     def set_size(self, diameter_mm: float, length_mm: float) -> None:
-        """Đổi đường kính/chiều dài: dựng lại mô hình. Khớp catalog -> gắn ``catalog_ref``; không khớp -> None."""
+        """Đổi đường kính/chiều dài: dựng lại mô hình. Khớp catalog -> gắn ``catalog_ref`` + ``implant_kind``."""
         ref = self.ctx.catalog_ref_for(float(diameter_mm), float(length_mm))
-        self._apply(self.current_pose.replaced(diameter_mm=float(diameter_mm), length_mm=float(length_mm), catalog_ref=ref), rebuild=True)
+        kind = self.ctx.kind_for(ref) if ref is not None else "custom"
+        self._apply(
+            self.current_pose.replaced(
+                diameter_mm=float(diameter_mm),
+                length_mm=float(length_mm),
+                catalog_ref=ref,
+                implant_kind=kind,
+            ),
+            rebuild=True,
+        )
 
     def pick_catalog(self, ref: str) -> None:
         for item in self.ctx.catalog:
             if item.ref == ref:
                 self._apply(
-                    self.current_pose.replaced(diameter_mm=float(item.diameter_mm), length_mm=float(item.length_mm), catalog_ref=str(item.ref)),
+                    self.current_pose.replaced(
+                        diameter_mm=float(item.diameter_mm),
+                        length_mm=float(item.length_mm),
+                        catalog_ref=str(item.ref),
+                        implant_kind=str(item.kind),
+                    ),
                     rebuild=True,
                 )
                 return
