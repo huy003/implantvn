@@ -431,10 +431,19 @@ class GuideExportPanel:
         try:
             mesh = self._registered_mesh()
             plan = self._implant_plan()
+            est = getattr(self, "last_insertion", None)
+            closed_mesh = (
+                (est.closed_vertices_lps, est.closed_faces)
+                if est is not None
+                and getattr(est, "closed_vertices_lps", None) is not None
+                and getattr(est, "closed_faces", None) is not None
+                else None
+            )
             diag = inspect_pose_sleeve_offset(
                 mesh,
                 plan,
                 offset_override_mm=self._manual_offset_override(),
+                closed_mesh=closed_mesh,
                 strict=True,
             )
             self.last_sleeve_check = diag

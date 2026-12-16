@@ -25,6 +25,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
+import warnings
 
 import numpy as np
 import pytest
@@ -649,3 +650,281 @@ def test_v271_panel_heatmap_lifecycle_and_zero_cs2_v261_v268_gate_bypass(monkeyp
     with pytest.raises(WorkflowGateError):
         c_panel.start_package(DOCTOR)
     assert c_panel._package_plan is None
+
+
+# =============================================================================
+# 5. AUDIT-V271 R2 regressions: P1-1 (open IOS veto), P2-1 (heatmap types), P2-2 (0 RuntimeWarning)
+# =============================================================================
+
+
+def _open_flat_sheet(z_mm: float, half_xy: float = 12.0, n_grid: int = 9) -> tuple[np.ndarray, np.ndarray]:
+    """Triangulated open planar IOS patch at z = z_mm (non-closed, has boundary loop)."""
+    xs = np.linspace(-half_xy, half_xy, n_grid, dtype=np.float64)
+    ys = np.linspace(-half_xy, half_xy, n_grid, dtype=np.float64)
+    xv, yv = np.meshgrid(xs, ys, indexing="ij")
+    verts = np.column_stack([xv.ravel(), yv.ravel(), np.full(xv.size, float(z_mm), dtype=np.float64)])
+    faces = []
+    for i in range(n_grid - 1):
+        for j in range(n_grid - 1):
+            a = i * n_grid + j
+            b = (i + 1) * n_grid + j
+            c = (i + 1) * n_grid + (j + 1)
+            d = i * n_grid + (j + 1)
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _open_annular_sheet(z_mm: float, r_in: float, r_out: float, n_theta: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Open flat ring with a central scan hole of radius r_in at z = z_mm."""
+    ang = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False, dtype=np.float64)
+    inner = np.column_stack([r_in * np.cos(ang), r_in * np.sin(ang), np.full(n_theta, z_mm)])
+    outer = np.column_stack([r_out * np.cos(ang), r_out * np.sin(ang), np.full(n_theta, z_mm)])
+    verts = np.vstack([inner, outer])
+    faces = []
+    for k in range(n_theta):
+        k2 = (k + 1) % n_theta
+        faces.append([k, n_theta + k, n_theta + k2])
+        faces.append([k, n_theta + k2, k2])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _open_cup_with_top_hole(r_wall: float = 6.35, z_floor: float = 1.0, z_top: float = 16.0, n_theta: int = 24):
+    """Open cylindrical cup (missing top lid at z_top) whose side walls sit outside occlusal_radius_mm=6.2."""
+    ang = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False, dtype=np.float64)
+    center = np.array([[0.0, 0.0, z_floor]], dtype=np.float64)
+    bot_ring = np.column_stack([r_wall * np.cos(ang), r_wall * np.sin(ang), np.full(n_theta, z_floor)])
+    top_ring = np.column_stack([r_wall * np.cos(ang), r_wall * np.sin(ang), np.full(n_theta, z_top)])
+    verts = np.vstack([center, bot_ring, top_ring])
+    faces = []
+    for k in range(n_theta):
+        k2 = (k + 1) % n_theta
+        b0, b1 = 1 + k, 1 + k2
+        t0, t1 = 1 + n_theta + k, 1 + n_theta + k2
+        faces.append([0, b0, b1])
+        faces.append([b0, t0, t1])
+        faces.append([b0, t1, b1])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def test_v271_r2_p1_1_open_ios_submerged_intersecting_floating_and_closed_solid(monkeypatch):
+    plan = ImplantPlan("standard", 4.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none")
+
+    # 1. Exact AUDIT-V271 P1-1 counterexamples: flat open IOS at z=10 and z=12, offset_override_mm=0.5
+    #    (sleeve [0.5, 8.5] mm submerged 1.5 mm / 3.5 mm beneath open IOS surface -> MUST return COLLISION < 0!)
+    for z_sheet, expected_center_depth in ((10.0, -5.5), (12.0, -7.5)):
+        open_v, open_f = _open_flat_sheet(z_sheet)
+        with pytest.raises(step.MeshError):
+            step.validate_closed_mesh(open_v, open_f)
+        for strict_flag in (True, False):
+            diag = step.inspect_pose_sleeve_offset(
+                (open_v, open_f), plan, offset_override_mm=0.5, strict=strict_flag,
+            )
+            assert diag.clearance_status == "COLLISION"
+            assert diag.sleeve_clearance_mm == pytest.approx(expected_center_depth, abs=1e-9)
+            assert diag.min_signed_mm == pytest.approx(expected_center_depth, abs=1e-9)
+            assert diag.lower_bound_mm is None
+            assert diag.requires_doctor_confirmation
+            msg = step.format_sleeve_diagnostic(diag)
+            assert "WARNING" in msg and "COLLISION" in msg and "CLEAR" not in msg
+
+    # 2. Open IOS direct surface intersection & boundary touch still veto (COLLISION / CONTACT)
+    open10_v, open10_f = _open_flat_sheet(10.0)
+    cut_diag = step.inspect_pose_sleeve_offset((open10_v, open10_f), plan, offset_override_mm=6.0, strict=True)
+    assert cut_diag.clearance_status == "COLLISION"
+    assert cut_diag.sleeve_clearance_mm is not None and cut_diag.sleeve_clearance_mm < -1.0
+
+    touch_diag = step.inspect_pose_sleeve_offset((open10_v, open10_f), plan, offset_override_mm=10.0, strict=True)
+    assert touch_diag.clearance_status in ("CONTACT", "COLLISION")
+    assert touch_diag.sleeve_clearance_mm is not None and touch_diag.sleeve_clearance_mm <= 0.0
+
+    # 3a. Outer sleeve rim partially overhanging an annular scan hole (r_in=4.2 < r_sleeve) -> COLLISION!
+    partial_ring_v, partial_ring_f = _open_annular_sheet(10.0, r_in=4.2, r_out=6.0)
+    partial_hole_diag = step.inspect_pose_sleeve_offset(
+        (partial_ring_v, partial_ring_f), plan, offset_override_mm=0.5, strict=True,
+    )
+    assert partial_hole_diag.clearance_status == "COLLISION"
+    assert partial_hole_diag.sleeve_clearance_mm is not None and partial_hole_diag.sleeve_clearance_mm < 0.0
+
+    # 3b. Submerged under a wider central scan hole (r_in=6.0 > r_sleeve=5.8, inner vertices still within
+    #     occlusal_radius_mm=6.2 so tissue=10.0, no triangle & no -axis ray hit, offset < tissue) -> UNKNOWN!
+    ring_v, ring_f = _open_annular_sheet(10.0, r_in=6.0, r_out=7.5)
+    hole_diag = step.inspect_pose_sleeve_offset((ring_v, ring_f), plan, offset_override_mm=0.5, strict=True)
+    assert hole_diag.clearance_status == "UNKNOWN"
+    assert hole_diag.sleeve_clearance_mm is None
+    assert hole_diag.min_signed_mm is None and hole_diag.lower_bound_mm is None
+
+    # 4. Open cup missing top lid (offset > tissue, sleeve buried inside open cavity) -> UNKNOWN (never CLEAR!)
+    cup_v, cup_f = _open_cup_with_top_hole(r_wall=6.35, z_floor=1.0, z_top=16.0)
+    cup_diag = step.inspect_pose_sleeve_offset((cup_v, cup_f), plan, offset_override_mm=2.0, strict=True)
+    assert cup_diag.clearance_status == "UNKNOWN"
+    assert cup_diag.sleeve_clearance_mm is None
+
+    # 5. Floating above open IOS without closed_mesh -> fail-closed UNKNOWN (sleeve_offset_mm still reported);
+    #    same floating pose WITH validated closed_mesh -> CLEAR!
+    open2_v, open2_f = _open_flat_sheet(2.0)
+    float_open = step.inspect_pose_sleeve_offset((open2_v, open2_f), plan, strict=True)
+    assert float_open.clearance_status == "UNKNOWN"
+    assert float_open.sleeve_clearance_mm is None
+    assert float_open.sleeve_offset_mm == pytest.approx(2.5, abs=1e-9)
+    assert float_open.tissue_thickness_along_axis_mm == pytest.approx(2.0, abs=1e-9)
+    msg_open = step.format_sleeve_diagnostic(float_open)
+    assert msg_open.startswith("UNKNOWN · ") and "2.50 mm" in msg_open and "CLEAR" not in msg_open
+
+    closed2_v, closed2_f = _closed_box(12.0, 12.0, 4.0, center=(0.0, 0.0, -2.0))
+    float_closed = step.inspect_pose_sleeve_offset(
+        (open2_v, open2_f), plan, closed_mesh=(closed2_v, closed2_f), strict=True,
+    )
+    assert float_closed.clearance_status == "CLEAR"
+    assert float_closed.sleeve_clearance_mm is not None and float_closed.sleeve_clearance_mm > 0.2
+
+    # 6. Real-upper-style deep bone pose below a cropped ROI cap: even when closed_mesh only covers z in [13, 25],
+    #    a sleeve at [0.5, 8.5] mm below the crop cap is vetoed by oral -axis rays against open IOS at z=25!
+    open25_v, open25_f = _open_flat_sheet(25.0)
+    cropped_roi_v, cropped_roi_f = _closed_box(12.0, 12.0, 6.0, center=(0.0, 0.0, 19.0))  # z in [13, 25]
+    deep_below_cap = step.inspect_pose_sleeve_offset(
+        (open25_v, open25_f), plan, offset_override_mm=0.5, closed_mesh=(cropped_roi_v, cropped_roi_f), strict=True,
+    )
+    assert deep_below_cap.clearance_status == "COLLISION"
+    assert deep_below_cap.sleeve_clearance_mm is not None and deep_below_cap.sleeve_clearance_mm < -10.0
+
+    # Smuggling an open mesh into closed_mesh must fail closed
+    with pytest.raises(step.GuidePipelineError):
+        step.inspect_pose_sleeve_offset((open2_v, open2_f), plan, closed_mesh=(open2_v, open2_f), strict=True)
+    bad_cm = step.inspect_pose_sleeve_offset((open2_v, open2_f), plan, closed_mesh=(open2_v, open2_f), strict=False)
+    assert bad_cm.clearance_status == "UNKNOWN" and bad_cm.sleeve_clearance_mm is None
+
+    # 7. Step 7 panel _on_check_sleeve_offset (guide_export_panel.py:434): open IOS vetoes COLLISION,
+    #    fail-closes UNKNOWN before insertion closure, and certifies CLEAR once last_insertion supplies closed_mesh.
+    panel = _bare_s7_panel()
+    monkeypatch.setattr(panel_mod, "registered_ios_key", lambda m: ("ios", 1) if m is not None else None)
+    panel.ios_provider = lambda: Mock()
+    panel.insertion_mode = NS(currentIndex=0)
+    panel.insertion_box, panel.insertion_status, panel.insertion_button = Mock(), Mock(), Mock()
+    panel.undercut_heatmap_check = Mock(checked=False)
+    panel.sleeve_check_button, panel.sleeve_check_status = Mock(), Mock()
+    panel.direction.setEnabled = Mock()
+    panel.direction_spins = [Mock(value=v) for v in (0.0, 0.0, 1.0)]
+    panel.drill_box = Mock()
+    panel.session.select_step(7)
+    panel.session.draft_implant_pose = EditPose((0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+
+    panel._registered_mesh = lambda: (open10_v, open10_f)
+    panel.fields["offset"] = (NS(text="0.5"), "Offset từ platform đến đáy sleeve (mm)")
+    p_sub = panel._on_check_sleeve_offset()
+    assert p_sub is not None and p_sub.clearance_status == "COLLISION" and p_sub.sleeve_clearance_mm < 0.0
+    assert "COLLISION" in panel.sleeve_check_status.setText.call_args.args[0]
+
+    panel._registered_mesh = lambda: (open2_v, open2_f)
+    panel.fields["offset"][0].text = ""
+    panel.refresh()
+    p_open = panel._on_check_sleeve_offset()
+    assert p_open is not None and p_open.clearance_status == "UNKNOWN" and p_open.sleeve_clearance_mm is None
+
+    chk = insertion.InsertionCheck(
+        1.0, 40.0, 0.025, 0.5, True, 4, (0.0, 0.0, -1.0), "PASS", "lower", 1.0, "PASS", True, "numpy",
+    )
+    panel.last_insertion = step.InsertionEstimate(
+        chk, True, closed_vertices_lps=closed2_v, closed_faces=closed2_f,
+    )
+    p_closed = panel._on_check_sleeve_offset()
+    assert p_closed is not None and p_closed.clearance_status == "CLEAR" and p_closed.sleeve_clearance_mm > 0.2
+
+
+def test_v271_r2_p2_1_heatmap_strict_input_types_and_missing_depth_mm():
+    v, f = _closed_box(4.0, 4.0, 2.0)
+    umap_no_depth = insertion.undercut_map((v, f), (0.0, 0.0, -1.0), 0.002, backend="numpy")
+    assert umap_no_depth.depth_mm is None
+    umap_with_depth = insertion.undercut_scalar_map(
+        (v, f), (0.0, 0.0, -1.0), eps=0.002, depth_cap_mm=2.0, depth_resolution_mm=0.01,
+        depth_limit_mm=0.2, backend="numpy",
+    )
+    assert umap_with_depth.depth_mm is not None
+
+    # scalar_mode="depth_mm" with depth_mm is None MUST raise GuidePipelineError (no silent fallback)
+    with pytest.raises(step.GuidePipelineError):
+        step.build_undercut_heatmap_polydata_ras(v, f, umap_no_depth, scalar_mode="depth_mm")
+
+    for bad_mode in ("invalid", "", None, True, 0):
+        with pytest.raises(step.GuidePipelineError):
+            step.build_undercut_heatmap_polydata_ras(v, f, umap_with_depth, scalar_mode=bad_mode)  # type: ignore[arg-type]
+
+    # Strict faces validation: reject bool, float, negative, out-of-bounds, empty, wrong rank/cols
+    for bad_faces in (
+        None,
+        True,
+        "0 1 2",
+        np.ones((len(f), 3), dtype=bool),
+        f.astype(np.float64),
+        f.astype(np.float32),
+        [[True, 1, 2], [0, 2, 3]],
+        [[0, 1, 2.0], [0, 2, 3]],
+        [[0, 1, 2.5], [0, 2, 3]],
+        [[-1, 1, 2]],
+        [[0, 1, len(v)]],
+        np.empty((0, 3), dtype=np.int64),
+        np.array([0, 1, 2], dtype=np.int64),
+        np.zeros((2, 4), dtype=np.int64),
+    ):
+        with pytest.raises(step.GuidePipelineError):
+            step.build_undercut_heatmap_polydata_ras(v, bad_faces, umap_with_depth)
+
+    # Strict vertices_lps validation: reject bool, NaN, Inf, >1e150, <3 points, wrong shape
+    v_nan = v.copy()
+    v_nan[0, 0] = float("nan")
+    v_inf = v.copy()
+    v_inf[0, 1] = float("inf")
+    v_huge = v.copy()
+    v_huge[0, 2] = 1e200
+    v_list_bool = v.tolist()
+    v_list_bool[0][0] = True
+    for bad_verts in (
+        None,
+        True,
+        np.ones_like(v, dtype=bool),
+        v_list_bool,
+        v_nan,
+        v_inf,
+        v_huge,
+        v[:2],
+        v[:, :2],
+    ):
+        with pytest.raises(step.GuidePipelineError):
+            step.build_undercut_heatmap_polydata_ras(bad_verts, [[0, 1, 2]], umap_with_depth)
+
+    # Malformed scalar arrays inside UndercutMap rejected fail-closed
+    bad_inf_dep = replace_umap = insertion.UndercutMap(
+        is_undercut=umap_with_depth.is_undercut,
+        depth_mm=np.full(len(v), float("inf")),
+        direction=umap_with_depth.direction,
+        eps=umap_with_depth.eps,
+    )
+    with pytest.raises(step.GuidePipelineError):
+        step.build_undercut_heatmap_polydata_ras(v, f, replace_umap, scalar_mode="depth_mm")
+    assert bad_inf_dep is replace_umap
+
+
+def test_v271_r2_p2_2_catmull_rom_and_projection_extreme_coords_zero_runtime_warning():
+    box_v, box_f = _closed_box(5.0, 5.0, 2.0)
+    valid_ctrl = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 3.0, 0.0]], dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for mag in (1e151, 1e200, -1e200, 1e300, 1e308, -1e308):
+            pts_huge = np.array([[0.0, 0.0, 0.0], [mag, 0.0, 0.0], [0.0, mag, 0.0]], dtype=np.float64)
+            for alpha_val in (0.5, 0.0, 1.0):
+                with pytest.raises(gp.GuidePipelineError):
+                    gp.catmull_rom_closed_curve(pts_huge, alpha=alpha_val)
+            with pytest.raises(gp.GuidePipelineError):
+                gp.project_curve_to_mesh(pts_huge, box_v, box_f)
+            unit_box_v = box_v / 5.0
+            with pytest.raises(gp.GuidePipelineError):
+                gp.project_curve_to_mesh(valid_ctrl, unit_box_v * abs(mag), box_f)
+        # Degree-4 cross-product norm scale (1e140 <= 1e150 bound, overflows area2^2 without errstate)
+        with pytest.raises(gp.GuidePipelineError):
+            gp.project_curve_to_mesh(valid_ctrl, box_v * 1e140, box_f)
+        with pytest.raises(gp.GuidePipelineError):
+            gp.project_curve_to_mesh(valid_ctrl, box_v, box_f, max_distance_mm=1e200)
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == [], [str(w.message) for w in runtime_warnings]

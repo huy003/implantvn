@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import math
 from time import perf_counter
 from typing import Any, Optional
 
@@ -176,6 +177,54 @@ class SleeveOffsetDiagnostic:
     requires_doctor_confirmation: bool = True
 
 
+def _oral_ray_submersion_veto(
+    placement: Any,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> Optional[gp.SleeveModelCheck]:
+    """Veto any sleeve whose oral-side (`-axis`) cylinder intersects IOS triangles.
+
+    Uses exact continuous triangle-to-slab distance (`min_rho_clipped`, zero sampling gaps)
+    along `up = -axis` from each sleeve piece bottom up to the mesh oral bound. Call only
+    after `_surface_gap` has excluded direct surface contact/intersection (`status == 'CLEAR'`).
+    """
+    o = np.asarray(placement.bottom_center_lps, dtype=np.float64)
+    up = -np.asarray(placement.axis_lps, dtype=np.float64)
+    up_norm = float(np.linalg.norm(up))
+    if not math.isfinite(up_norm) or up_norm <= 0.0:
+        raise GuideError("Trục ống dẫn suy biến")
+    up = up / up_norm
+    s = placement.sleeve
+    scale = max(1.0, float(np.max(np.linalg.norm(vertices - o, axis=1))), float(s.total_height_mm))
+    eps = 1e-12 * scale + 32.0 * float(np.spacing(max(1.0, float(np.abs(vertices).max()))))
+    if not math.isfinite(eps):
+        raise GuideError("Tọa độ vượt miền đo")
+    t_vals = (vertices - o) @ up
+    t_max = float(t_vals.max())
+    pieces = [(0.0, float(s.height_mm), float(s.outer_diameter_mm) / 2.0)]
+    if s.lip is not None:
+        pieces.append((float(s.height_mm), float(s.total_height_mm), float(s.lip.diameter_mm) / 2.0))
+    for start, end, radius in pieces:
+        if t_max < start - eps:
+            continue
+        t_hi = max(t_max, end) + 1.0
+        rho = gp.min_rho_clipped(vertices, faces, o, up, start - eps, t_hi)
+        if math.isnan(rho) or rho < 0.0:
+            raise GuideError("Không đo được tia phía miệng tới lưới IOS")
+        if rho <= radius + eps:
+            center = ((o + np.asarray(placement.top_center_lps, dtype=np.float64)) / 2.0)[None]
+            depth = float(gp.min_unsigned_distance_to_mesh(vertices, faces, center))
+            if not math.isfinite(depth) or depth <= 0.0:
+                raise GuideError("Không đo được độ sâu ống dẫn dưới bề mặt IOS")
+            return gp.SleeveModelCheck(
+                "COLLISION",
+                -depth,
+                None,
+                "Ống dẫn chìm dưới bề mặt IOS (tia phía miệng cắt mô hình)",
+            )
+    return None
+
+
 def inspect_pose_sleeve_offset(
     mesh: Any,
     plan: Any,
@@ -187,9 +236,10 @@ def inspect_pose_sleeve_offset(
 ) -> SleeveOffsetDiagnostic:
     """Inspect ``sleeve.offset_mm`` and geometric ``sleeve_clearance_mm`` against the registered IOS.
 
-    Fail-closed on unmeasurable geometry: ``clearance_status="UNKNOWN"`` and ``sleeve_clearance_mm=None``
-    (never returns ``0.0`` or ``"CLEAR"`` when measurement fails). When ``strict=True``, raises
-    :class:`GuidePipelineError` on invalid inputs.
+    Fail-closed on unmeasurable geometry or unclosed open IOS (`ivn/guide_pipeline.py:302` invariant —
+    open IOS can only veto `COLLISION`/`CONTACT`, never certify `CLEAR`): returns
+    ``clearance_status="UNKNOWN"`` and ``sleeve_clearance_mm=None`` (never ``0.0`` or ``"CLEAR"``).
+    When ``strict=True``, raises :class:`GuidePipelineError` on invalid inputs.
     """
     try:
         if not isinstance(plan, ImplantPlan):
@@ -213,14 +263,36 @@ def inspect_pose_sleeve_offset(
             source = "manual_offset_override"
         placement = place_sleeve(plan, sleeve)
         if closed_mesh is not None:
-            mc = gp.check_sleeve_model(placement, closed_mesh[0], closed_mesh[1], original_scan=(vertices, faces))
+            if not isinstance(closed_mesh, (tuple, list)) or len(closed_mesh) != 2:
+                raise GuidePipelineError("closed_mesh phải là bộ (vertices_lps, faces)")
+            cv, cf, _ = validate_closed_mesh(closed_mesh[0], closed_mesh[1])
+            mc = gp.check_sleeve_model(placement, cv, cf, original_scan=(vertices, faces))
+            has_closed_solid = True
         else:
             try:
                 validate_closed_mesh(vertices, faces)
             except MeshError:
                 mc = gp._surface_gap(placement, vertices, faces)
+                has_closed_solid = False
             else:
                 mc = gp.check_sleeve_model(placement, vertices, faces)
+                has_closed_solid = True
+        if mc.status == "CLEAR":
+            veto = _oral_ray_submersion_veto(placement, vertices, faces)
+            if veto is not None:
+                mc = veto
+            elif not has_closed_solid:
+                if float(sleeve.offset_mm) < float(tissue):
+                    reason = (
+                        f"Đáy ống dẫn (offset {float(sleeve.offset_mm):.2f} mm) thấp hơn đỉnh mô IOS dọc trục "
+                        f"({float(tissue):.2f} mm) trên lưới IOS hở chưa đóng kín"
+                    )
+                else:
+                    reason = (
+                        "Lưới IOS hở chưa đóng kín thành khối đặc "
+                        "(chỉ có quyền phủ quyết va chạm, chưa đủ cơ sở xác nhận khe hở an toàn)"
+                    )
+                mc = gp.SleeveModelCheck("UNKNOWN", None, None, reason)
         if mc.status == "CLEAR":
             clearance_mm = mc.lower_bound_mm
         elif mc.status in ("CONTACT", "COLLISION"):
@@ -252,7 +324,7 @@ def inspect_pose_sleeve_offset(
 
 def format_sleeve_diagnostic(diag: Optional[SleeveOffsetDiagnostic]) -> str:
     """Human-readable Vietnamese diagnostic line for Step 7 UI (always tagged ESTIMATED/WARNING/UNKNOWN)."""
-    if diag is None or diag.clearance_status == "UNKNOWN" or diag.sleeve_offset_mm is None:
+    if diag is None or diag.sleeve_offset_mm is None:
         reason = "Chưa có dữ liệu" if diag is None else diag.reason
         return f"UNKNOWN · Chưa xác định khe hở ống dẫn: {reason}"
     src_note = "nhập tay" if diag.source == "manual_offset_override" else "tự động BSR"
@@ -261,6 +333,11 @@ def format_sleeve_diagnostic(diag: Optional[SleeveOffsetDiagnostic]) -> str:
         if diag.tissue_thickness_along_axis_mm is None
         else f", mô dọc trục {diag.tissue_thickness_along_axis_mm:.2f} mm"
     )
+    if diag.clearance_status == "UNKNOWN" or (diag.clearance_status == "CLEAR" and diag.sleeve_clearance_mm is None):
+        return (
+            f"UNKNOWN · Sleeve offset {diag.sleeve_offset_mm:.2f} mm ({src_note}{tissue_txt}) · "
+            f"Chưa xác định khe hở ống dẫn: {diag.reason} · Cần bác sĩ kiểm tra."
+        )
     if diag.clearance_status == "CLEAR" and diag.sleeve_clearance_mm is not None:
         return (
             f"ESTIMATED · Sleeve offset {diag.sleeve_offset_mm:.2f} mm ({src_note}{tissue_txt}, "
@@ -275,6 +352,39 @@ def format_sleeve_diagnostic(diag: Optional[SleeveOffsetDiagnostic]) -> str:
     )
 
 
+def _strict_heatmap_faces(faces: Any, n_vertices: int) -> np.ndarray:
+    """Strictly validate integer triangle indices `(M >= 1, 3)` without coercing `bool`/`float`."""
+    if faces is None or isinstance(faces, (bool, np.bool_, str, bytes, dict)):
+        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm phải là mảng nguyên (M>=1, 3)")
+    if not isinstance(faces, np.ndarray):
+        try:
+            f_obj = np.asarray(faces, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm phải là mảng nguyên (M>=1, 3)") from exc
+        if f_obj.ndim != 2 or f_obj.shape[1] != 3 or len(f_obj) < 1:
+            raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm phải là mảng nguyên (M>=1, 3)")
+        if any(isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)) for x in f_obj.flat):
+            raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm không chấp nhận phần tử bool/float")
+    try:
+        f_arr = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm phải là mảng nguyên (M>=1, 3)") from exc
+    if (
+        f_arr.dtype == object
+        or f_arr.dtype.kind not in "iu"
+        or f_arr.ndim != 2
+        or f_arr.shape[1] != 3
+        or len(f_arr) < 1
+    ):
+        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm phải là mảng nguyên (M>=1, 3)")
+    if f_arr.dtype == np.uint64 and np.any(f_arr > np.iinfo(np.int64).max):
+        raise GuidePipelineError("Chỉ số mặt lưới bản đồ vùng lẹm vượt giới hạn int64")
+    tris = np.ascontiguousarray(f_arr, dtype=np.int64)
+    if int(tris.min()) < 0 or int(tris.max()) >= n_vertices:
+        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm không hợp lệ")
+    return tris
+
+
 def build_undercut_heatmap_polydata_ras(
     vertices_lps: Any,
     faces: Any,
@@ -287,18 +397,48 @@ def build_undercut_heatmap_polydata_ras(
     Uses only ``vtkmodules`` and ``ivn.frames.lps_to_ras_points`` (importable in headless ``PythonSlicer``
     without opening Slicer GUI).
     """
-    if scalar_mode not in ("undercut_angle_deg", "depth_mm"):
+    if not isinstance(scalar_mode, str) or scalar_mode not in ("undercut_angle_deg", "depth_mm"):
         raise GuidePipelineError("scalar_mode phải là 'undercut_angle_deg' hoặc 'depth_mm'")
     if not isinstance(undercut_scalars, insertion.UndercutMap):
         raise GuidePipelineError("Cần insertion.UndercutMap để dựng bản đồ màu vùng lẹm")
-    verts = np.asarray(vertices_lps, dtype=np.float64)
-    tris = np.asarray(faces, dtype=np.int64)
-    if verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)):
-        raise GuidePipelineError("Đỉnh lưới bản đồ vùng lẹm phải là (N, 3) hữu hạn")
-    if tris.ndim != 2 or tris.shape[1] != 3 or len(tris) < 1 or int(tris.min()) < 0 or int(tris.max()) >= len(verts):
-        raise GuidePipelineError("Mặt lưới bản đồ vùng lẹm không hợp lệ")
-    if len(undercut_scalars.is_undercut) != len(verts):
+    verts = gp._strict_points_3d(vertices_lps, min_points=3, name="Đỉnh lưới bản đồ vùng lẹm")
+    tris = _strict_heatmap_faces(faces, len(verts))
+    is_u = np.asarray(undercut_scalars.is_undercut)
+    if is_u.dtype.kind != "b" or is_u.shape != (len(verts),):
         raise GuidePipelineError("Kích thước mảng vô hướng undercut không khớp số đỉnh lưới")
+    if scalar_mode == "depth_mm" and undercut_scalars.depth_mm is None:
+        raise GuidePipelineError("UndercutMap thiếu mảng depth_mm cho scalar_mode='depth_mm'")
+    if undercut_scalars.depth_mm is not None:
+        dep_chk = np.asarray(undercut_scalars.depth_mm)
+        if dep_chk.dtype == object or dep_chk.dtype.kind not in "fiu" or dep_chk.shape != (len(verts),):
+            raise GuidePipelineError("Mảng depth_mm của bản đồ vùng lẹm không hợp lệ")
+        if np.any(np.isinf(dep_chk)):
+            raise GuidePipelineError("Mảng depth_mm chứa giá trị vô cực không hợp lệ")
+    if undercut_scalars.undercut_angle_deg is not None:
+        ang_chk = np.asarray(undercut_scalars.undercut_angle_deg)
+        if ang_chk.dtype == object or ang_chk.dtype.kind not in "fiu" or ang_chk.shape != (len(verts),):
+            raise GuidePipelineError("Mảng undercut_angle_deg của bản đồ vùng lẹm không hợp lệ")
+        if np.any(np.isinf(ang_chk)):
+            raise GuidePipelineError("Mảng undercut_angle_deg chứa giá trị vô cực không hợp lệ")
+    if undercut_scalars.above_limit is not None:
+        lim_chk = np.asarray(undercut_scalars.above_limit)
+        if lim_chk.dtype.kind != "b" or lim_chk.shape != (len(verts),):
+            raise GuidePipelineError("Mảng above_limit của bản đồ vùng lẹm không hợp lệ")
+    if undercut_scalars.face_undercut_angle_deg is not None:
+        fang_chk = np.asarray(undercut_scalars.face_undercut_angle_deg)
+        if fang_chk.dtype == object or fang_chk.dtype.kind not in "fiu" or fang_chk.shape != (len(tris),):
+            raise GuidePipelineError("Mảng face_undercut_angle_deg của bản đồ vùng lẹm không hợp lệ")
+        if np.any(np.isinf(fang_chk)):
+            raise GuidePipelineError("Mảng face_undercut_angle_deg chứa giá trị vô cực không hợp lệ")
+    if undercut_scalars.depth_limit_mm is not None:
+        dlim = undercut_scalars.depth_limit_mm
+        if (
+            isinstance(dlim, (bool, np.bool_))
+            or not isinstance(dlim, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(dlim))
+            or float(dlim) < 0.0
+        ):
+            raise GuidePipelineError("depth_limit_mm của bản đồ vùng lẹm phải là số không âm hữu hạn")
 
     from vtkmodules.util import numpy_support as ns
     from vtkmodules.vtkCommonCore import vtkLookupTable, vtkPoints
@@ -357,7 +497,9 @@ def build_undercut_heatmap_polydata_ras(
         arr_fang.SetName("face_undercut_angle_deg")
         poly.GetCellData().AddArray(arr_fang)
 
-    if scalar_mode == "depth_mm" and undercut_scalars.depth_mm is not None:
+    if scalar_mode == "depth_mm":
+        if undercut_scalars.depth_mm is None:
+            raise GuidePipelineError("UndercutMap thiếu mảng depth_mm cho scalar_mode='depth_mm'")
         active_name = "undercut_depth_mm"
         vmax = float(vmax_depth)
     else:
