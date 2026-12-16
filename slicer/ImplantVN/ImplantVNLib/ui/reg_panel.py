@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable
+import sys
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -91,6 +92,14 @@ class RegistrationPanel:
         self._need_surface = True
         self._updating = False
         self._scene_observer = None
+        self._disposed = False
+        self._bite_preset = None
+        self._ext_reference_node = None
+        self._ext_bite_node = None
+        self._ext_selected_ref = None
+        self._ext_selected_bite = None
+        self._ext_node_observers = []
+        self._bite_preview_nodes = []
 
         self.widget = qt.QGroupBox("Khớp hàm IOS ↔ CBCT")
         layout = qt.QVBoxLayout(self.widget)
@@ -179,11 +188,35 @@ class RegistrationPanel:
         self._timer.timeout.connect(self._recheck_pose)
         try:
             self._preset = step.load_registration_preset()
+            self._bite_preset = step.load_bite_preset()
             self._mode.setCurrentIndex(step.MODES.index(self._preset.default_mode))
         except _QC_ERRORS as exc:
             self._preset = None
+            self._bite_preset = None
             self._show_error(exc)
-        self.widget.destroyed.connect(self.clear_scene)
+        self.widget.destroyed.connect(self.dispose)
+
+    def _make_mrml_model_selector(self) -> Any:
+        if "slicer" not in sys.modules:
+            return None
+        slicer_mod = sys.modules["slicer"]
+        scene = getattr(slicer_mod, "mrmlScene", None)
+        combo_cls = getattr(slicer_mod, "qMRMLNodeComboBox", None)
+        if scene is None or combo_cls is None:
+            return None
+        combo = combo_cls()
+        combo.nodeTypes = ["vtkMRMLModelNode"]
+        combo.noneEnabled = True
+        combo.addEnabled = False
+        combo.removeEnabled = False
+        if hasattr(combo, "editEnabled"):
+            combo.editEnabled = False
+        if hasattr(combo, "renameEnabled"):
+            combo.renameEnabled = False
+        combo.selectNodeUponCreation = False
+        combo.setMRMLScene(scene)
+        combo.connect("currentNodeChanged(vtkMRMLNode*)", self._on_external_node_changed)
+        return combo
 
     def _build_bite(self, layout: Any) -> None:
         import ctk
@@ -202,6 +235,12 @@ class RegistrationPanel:
         form.addRow("Cách kiểm tra", self._bite_mode)
         form.addRow("Hàm đối kháng / Scanbody", self._reference_mesh)
         form.addRow("Lưới cắn", self._bite_mesh)
+        self._ext_reference_node = self._make_mrml_model_selector()
+        if self._ext_reference_node is not None:
+            form.addRow("Node MRML đối kháng / Scanbody (ngoài ca)", self._ext_reference_node)
+        self._ext_bite_node = self._make_mrml_model_selector()
+        if self._ext_bite_node is not None:
+            form.addRow("Node MRML lưới cắn (ngoài ca)", self._ext_bite_node)
         self._bite_btn = qt.QPushButton("Kiểm tra khớp cắn / Scanbody")
         self._bite_btn.clicked.connect(self._check_bite)
         form.addRow(self._bite_btn)
@@ -212,32 +251,258 @@ class RegistrationPanel:
         for combo in (self._bite_mode, self._reference_mesh, self._bite_mesh):
             combo.currentIndexChanged.connect(self._reset_bite_qc)
 
+    def external_reference_node(self) -> Any:
+        combo = getattr(self, "_ext_reference_node", None)
+        if combo is not None and hasattr(combo, "currentNode"):
+            return combo.currentNode()
+        return getattr(self, "_ext_selected_ref", None)
+
+    def external_bite_node(self) -> Any:
+        combo = getattr(self, "_ext_bite_node", None)
+        if combo is not None and hasattr(combo, "currentNode"):
+            return combo.currentNode()
+        return getattr(self, "_ext_selected_bite", None)
+
+    def set_external_reference_node(self, node: Any) -> None:
+        self._ext_selected_ref = node
+        combo = getattr(self, "_ext_reference_node", None)
+        if combo is not None and hasattr(combo, "setCurrentNode"):
+            combo.setCurrentNode(node)
+        else:
+            self._on_external_node_changed()
+
+    def set_external_bite_node(self, node: Any) -> None:
+        self._ext_selected_bite = node
+        combo = getattr(self, "_ext_bite_node", None)
+        if combo is not None and hasattr(combo, "setCurrentNode"):
+            combo.setCurrentNode(node)
+        else:
+            self._on_external_node_changed()
+
+    def _clear_external_observers(self) -> None:
+        for node, tag in getattr(self, "_ext_node_observers", ()):
+            if node is not None and hasattr(node, "RemoveObserver"):
+                try:
+                    node.RemoveObserver(tag)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._ext_node_observers = []
+
+    def _sync_external_observers(self) -> None:
+        self._clear_external_observers()
+        seen_ids = set()
+        for node in (self.external_reference_node(), self.external_bite_node()):
+            if node is None or id(node) in seen_ids or not hasattr(node, "AddObserver"):
+                continue
+            seen_ids.add(id(node))
+            for attr in ("ModifiedEvent", "PolyDataModifiedEvent", "TransformModifiedEvent"):
+                ev = getattr(node, attr, None)
+                if ev is not None:
+                    tag = node.AddObserver(ev, self._on_observed_external_node_modified)
+                    self._ext_node_observers.append((node, tag))
+
+    def _on_observed_external_node_modified(self, *_args: Any) -> None:
+        if not getattr(self, "_updating", False):
+            self._reset_bite_qc()
+
+    def _on_external_node_changed(self, *_args: Any) -> None:
+        combo_ref = getattr(self, "_ext_reference_node", None)
+        if combo_ref is not None and hasattr(combo_ref, "currentNode"):
+            self._ext_selected_ref = combo_ref.currentNode()
+        combo_bt = getattr(self, "_ext_bite_node", None)
+        if combo_bt is not None and hasattr(combo_bt, "currentNode"):
+            self._ext_selected_bite = combo_bt.currentNode()
+        self._sync_external_observers()
+        self._reset_bite_qc()
+
+    def _reset_external_selectors(self) -> None:
+        self._clear_external_observers()
+        self._ext_selected_ref = None
+        self._ext_selected_bite = None
+        for combo in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None)):
+            if combo is not None and hasattr(combo, "setCurrentNode"):
+                prev = combo.blockSignals(True) if hasattr(combo, "blockSignals") else False
+                try:
+                    combo.setCurrentNode(None)
+                finally:
+                    if hasattr(combo, "blockSignals"):
+                        combo.blockSignals(prev)
+
+    def _clear_bite_preview(self) -> None:
+        nodes = list(getattr(self, "_bite_preview_nodes", ()))
+        self._bite_preview_nodes = []
+        if not nodes:
+            return
+        combos = [c for c in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None))
+                  if c is not None and hasattr(c, "blockSignals")]
+        prev_states = [c.blockSignals(True) for c in combos]
+        try:
+            for node in nodes:
+                if node is None or not hasattr(node, "GetScene") or node.GetScene() is None:
+                    continue
+                scene = node.GetScene()
+                disp = node.GetDisplayNode() if hasattr(node, "GetDisplayNode") else None
+                scene.RemoveNode(node)
+                if disp is not None and disp.GetScene() is not None:
+                    disp.GetScene().RemoveNode(disp)
+        finally:
+            for c, st in zip(combos, prev_states):
+                c.blockSignals(st)
+
+    def _show_bite_preview(
+        self,
+        qc: step.BiteScanQC,
+        *,
+        ref_mesh: Optional[step.Mesh],
+        bite_mesh: Optional[step.Mesh],
+        scanbody: bool,
+    ) -> None:
+        self._clear_bite_preview()
+        if "slicer" not in sys.modules:
+            return
+        slicer_mod = sys.modules["slicer"]
+        scene = getattr(slicer_mod, "mrmlScene", None)
+        if scene is None:
+            return
+
+        combos = [c for c in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None))
+                  if c is not None and hasattr(c, "blockSignals")]
+        prev_states = [c.blockSignals(True) for c in combos]
+        try:
+            def _spawn(mesh_lps: step.Mesh, pose_lps: np.ndarray, label: str, rgb: tuple[float, float, float]) -> None:
+                tf = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode", f"{label} · Transform")
+                tf.SetSaveWithScene(False)
+                tf.SetAttribute("ImplantVN.BitePreview", "1")
+                tf.SetAttribute("ImplantVN.Status", reg_auto.STATUS_ESTIMATED)
+                tf.SetAttribute("ImplantVN.Draft", reg_auto.REVIEW_STATUS)
+                tf.SetAttribute("ImplantVN.RequiresDoctorConfirmation", "True")
+                mrml.set_linear_transform_from_lps(tf, pose_lps)
+                mdl = mrml.model_node_from_mesh_lps(
+                    mesh_lps[0], mesh_lps[1], name=label, color_rgb=rgb, opacity=0.65
+                )
+                mdl.SetSaveWithScene(False)
+                mdl.SetAttribute("ImplantVN.BitePreview", "1")
+                mdl.SetAttribute("ImplantVN.Status", reg_auto.STATUS_ESTIMATED)
+                mdl.SetAttribute("ImplantVN.Draft", reg_auto.REVIEW_STATUS)
+                mdl.SetAttribute("ImplantVN.RequiresDoctorConfirmation", "True")
+                mdl.SetAndObserveTransformNodeID(tf.GetID())
+                self._bite_preview_nodes.extend((mdl, tf))
+
+            if scanbody and ref_mesh is not None and qc.scanbody_transform_lps is not None:
+                _spawn(ref_mesh, qc.scanbody_transform_lps, "Scanbody khớp nháp (ESTIMATED / draft)", (0.25, 0.82, 0.62))
+            elif not scanbody:
+                if ref_mesh is not None and qc.antagonist_transform_lps is not None:
+                    _spawn(
+                        ref_mesh,
+                        qc.antagonist_transform_lps,
+                        "Hàm đối khớp cắn nháp (ESTIMATED / draft)",
+                        (0.92, 0.72, 0.28),
+                    )
+                if bite_mesh is not None and qc.bite_transform_lps is not None:
+                    _spawn(bite_mesh, qc.bite_transform_lps, "Lưới bite nháp (ESTIMATED / draft)", (0.42, 0.76, 0.96))
+        finally:
+            for c, st in zip(combos, prev_states):
+                c.blockSignals(st)
+
     def _reset_bite_qc(self, *_args: Any) -> None:
+        self._clear_bite_preview()
         self.last_bite_qc = None
-        self._bite_mesh.setEnabled(self._bite_mode.currentIndex == 0)
+        is_bite = self._bite_mode.currentIndex == 0
+        self._bite_mesh.setEnabled(is_bite)
+        ext_bt = getattr(self, "_ext_bite_node", None)
+        if ext_bt is not None and hasattr(ext_bt, "setEnabled"):
+            ext_bt.setEnabled(is_bite)
         self._bite_status.setText("Chỉ kiểm tra nháp. Cần bác sĩ xác nhận.")
 
     def _check_bite(self, *_args: Any) -> None:
         self._reset_bite_qc()
+        used_external = False
         try:
             self._actor()
             if self._bundle is not self.session.demo_bundle:
                 raise reg.RegistrationError("Ca đã thay đổi")
-            qc = step.bite_scan_qc(
-                self._bundle, self._mesh_index - 1, self._reference_mesh.currentIndex - 1,
-                self._bite_mesh.currentIndex - 1, scanbody=self._bite_mode.currentIndex == 1,
-                pose=self._preview_pose, preset=self._preset,
-            )
+            is_scanbody = self._bite_mode.currentIndex == 1
+            ext_ref = self.external_reference_node()
+            ext_bite = None if is_scanbody else self.external_bite_node()
+            if ext_ref is None and ext_bite is None:
+                qc = step.bite_scan_qc(
+                    self._bundle, self._mesh_index - 1, self._reference_mesh.currentIndex - 1,
+                    self._bite_mesh.currentIndex - 1, scanbody=is_scanbody,
+                    pose=self._preview_pose, preset=self._preset,
+                )
+            else:
+                used_external = True
+                if self._bite_preset is None:
+                    self._bite_preset = step.load_bite_preset()
+                if self._mesh_index <= 0 or self._mesh_index > len(self._bundle.meshes):
+                    raise reg.RegistrationError("thiếu lưới IOS hàm chính")
+                if ext_ref is not None and ext_ref is self._model:
+                    raise reg.RegistrationError("thiếu bite/SHOT · node đối chứng trùng lưới IOS đang khớp")
+                if not is_scanbody and ext_bite is not None and ext_bite is self._model:
+                    raise reg.RegistrationError("thiếu bite/SHOT · node lưới cắn trùng lưới IOS đang khớp")
+                if not is_scanbody and ext_ref is not None and ext_ref is ext_bite:
+                    raise reg.RegistrationError("thiếu bite/SHOT · chọn các node MRML riêng biệt")
+
+                if ext_ref is not None:
+                    ref_mesh = step.extract_mrml_mesh_lps(ext_ref, role="Node MRML đối kháng / Scanbody")
+                    ref_id = ext_ref.GetID() if hasattr(ext_ref, "GetID") else str(id(ext_ref))
+                    ref_nm = ext_ref.GetName() if hasattr(ext_ref, "GetName") else "ref"
+                    ref_name = f"mrml:{ref_id}:{ref_nm}"
+                elif 0 < self._reference_mesh.currentIndex <= len(self._bundle.meshes):
+                    if self._reference_mesh.currentIndex == self._mesh_index:
+                        raise reg.RegistrationError("thiếu bite/SHOT · chọn các lưới riêng biệt")
+                    m_ref = self._bundle.meshes[self._reference_mesh.currentIndex - 1]
+                    ref_mesh = (m_ref.vertices_lps, m_ref.faces)
+                    ref_name = m_ref.name
+                else:
+                    raise reg.RegistrationError("thiếu bite/SHOT · chưa chọn node MRML đối kháng / Scanbody")
+
+                bt_mesh = None
+                bt_name = "unused_bite"
+                if not is_scanbody:
+                    if ext_bite is not None:
+                        bt_mesh = step.extract_mrml_mesh_lps(ext_bite, role="Node MRML lưới cắn")
+                        bt_id = ext_bite.GetID() if hasattr(ext_bite, "GetID") else str(id(ext_bite))
+                        bt_nm = ext_bite.GetName() if hasattr(ext_bite, "GetName") else "bite"
+                        bt_name = f"mrml:{bt_id}:{bt_nm}"
+                    elif 0 < self._bite_mesh.currentIndex <= len(self._bundle.meshes):
+                        if self._bite_mesh.currentIndex == self._mesh_index or (
+                            ext_ref is None and self._bite_mesh.currentIndex == self._reference_mesh.currentIndex
+                        ):
+                            raise reg.RegistrationError("thiếu bite/SHOT · chọn các lưới riêng biệt")
+                        m_bt = self._bundle.meshes[self._bite_mesh.currentIndex - 1]
+                        bt_mesh = (m_bt.vertices_lps, m_bt.faces)
+                        bt_name = m_bt.name
+                    else:
+                        raise reg.RegistrationError("thiếu bite/SHOT · chưa chọn node MRML lưới cắn")
+
+                qc = step.external_bite_scan_qc(
+                    self._bundle,
+                    self._mesh_index - 1,
+                    reference_mesh=ref_mesh,
+                    bite_mesh=bt_mesh,
+                    scanbody=is_scanbody,
+                    pose=self._preview_pose,
+                    preset=self._preset,
+                    bite_preset=self._bite_preset,
+                    reference_name=ref_name,
+                    bite_name=bt_name,
+                )
+                if qc.status == reg_auto.STATUS_ESTIMATED:
+                    self._show_bite_preview(qc, ref_mesh=ref_mesh, bite_mesh=bt_mesh, scanbody=is_scanbody)
         except _QC_ERRORS as exc:
             qc = step.BiteScanQC(str(exc))
         self.last_bite_qc = qc
         if qc.status == "BLOCKED":
             message = qc.reason or "thiếu số đo RMS"
+            label_status = "BLOCKED"
         elif qc.scanbody_rms_mm is not None:
             message = f"RMS Scanbody {_distance(qc.scanbody_rms_mm)}"
+            label_status = "ESTIMATED / draft" if used_external else qc.status
         else:
             message = f"RMS hàm trên {_distance(qc.upper_rms_mm)} · hàm dưới {_distance(qc.lower_rms_mm)}"
-        self._bite_status.setText(f"{qc.status} · {message} · Cần bác sĩ xác nhận")
+            label_status = "ESTIMATED / draft" if used_external else qc.status
+        self._bite_status.setText(f"{label_status} · {message} · Cần bác sĩ xác nhận")
 
     def _enabled(self) -> bool:
         return (self.session.is_real_case() and self.session.current_step == 4
@@ -267,8 +532,10 @@ class RegistrationPanel:
             if self.session.is_real_case():  # A11-14: ngưỡng đã duyệt ghi đè preset
                 try:
                     self._preset = step.load_registration_preset(approved=self.session.approved_values())
+                    self._bite_preset = step.load_bite_preset()
                 except _QC_ERRORS as exc:
                     self._preset = None
+                    self._bite_preset = None
                     self._show_error(exc)
             names = [mesh.name for mesh in bundle.meshes] if self.session.is_real_case() else []
             for combo, prompt in ((self._mesh, "Chọn lưới IOS của hàm đang khớp"),
@@ -311,6 +578,8 @@ class RegistrationPanel:
 
     def clear_scene(self, *_args: Any) -> None:
         self._timer.stop()
+        self._clear_bite_preview()
+        self._reset_external_selectors()
         self._reference_mesh.setCurrentIndex(0)
         self._bite_mesh.setCurrentIndex(0)
         self._hide_dragger()
@@ -320,8 +589,14 @@ class RegistrationPanel:
 
             slicer.mrmlScene.RemoveObserver(self._scene_observer)
             self._scene_observer = None
-        display = self._transform_node.GetDisplayNode() if self._transform_node is not None else None
-        for node in [*self._markup_nodes, self._transform_node, display]:
+        nodes_to_remove: List[Any] = []
+        for node in [*self._markup_nodes, self._transform_node]:
+            if node is not None:
+                disp = node.GetDisplayNode() if hasattr(node, "GetDisplayNode") else None
+                if disp is not None:
+                    nodes_to_remove.append(disp)
+                nodes_to_remove.append(node)
+        for node in nodes_to_remove:
             if node is not None and node.GetScene() is not None:
                 node.GetScene().RemoveNode(node)
         self._markup_nodes = []
@@ -331,6 +606,18 @@ class RegistrationPanel:
         self.last_proposal = None
         self._drop_pose()
         self._count.setText("")
+
+    def dispose(self, *_args: Any) -> None:
+        if getattr(self, "_disposed", False):
+            return
+        self._disposed = True
+        self.clear_scene()
+        for combo in (getattr(self, "_ext_reference_node", None), getattr(self, "_ext_bite_node", None)):
+            if combo is not None and hasattr(combo, "setMRMLScene"):
+                try:
+                    combo.setMRMLScene(None)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _drop_pose(self) -> None:
         self._timer.stop()

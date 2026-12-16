@@ -29,12 +29,16 @@ _MAX_SEED_SCALE_DEVIATION = 0.025
 _MAX_SEED_EDGE_DEVIATION = 0.03
 # A square six-equation fit can interpolate every sample even at a wrong pose.
 MIN_IOS_POINTS = 7
-# V2-66 P1-1: observability is judged on a Gaussian-smoothed copy of the CBCT
-# so voxel staircase noise on a sphere or cylinder cannot fake rotation
-# constraints. The rotation block of J is scaled by the RMS lever arm so the
-# singular-value ratio is dimensionless. Calibrated on voxelized Gaussian
-# (sigma=1 voxel) probes: asymmetric solids >= 0.2, discretized cylinder
-# <= 0.03, discretized sphere <= 0.01. A numerical screen, not a clinical limit.
+# V2-66 P1-1 & V2-70 AUDIT-V266 P2-2: observability is judged on a physical-spacing-adaptive
+# Gaussian-smoothed copy of the CBCT (sigma_vox = clip(1.5 / axis_spacing_mm, 1.5, 3.0) per axis).
+# Keeping 3.0 voxels up to 0.5 mm spacing (1.5 mm physical width) suppresses cubic-lattice rim
+# staircase aliasing on capped cylinders (< 0.5 * _OBS_MIN_SV_RATIO in V2-66), while capping the
+# physical blur at 1.5 mm (1.5 voxels at 1.0 mm spacing) prevents washing out interproximal grooves
+# on narrow dental segments in coarse >= 1.0 mm CT.
+# The rotation block of J is scaled by the RMS lever arm so the singular-value ratio is
+# dimensionless. A numerical screen, not a clinical limit.
+_OBS_SMOOTH_SIGMA_MM = 1.5
+_OBS_SMOOTH_SIGMA_VOX_MIN = 1.5
 _OBS_SMOOTH_SIGMA_VOX = 3.0
 _OBS_MIN_SV_RATIO = 0.08
 
@@ -239,8 +243,15 @@ class _DistanceField:
         valid = ((ijk >= 1) & (ijk <= self.shape - 2)).all(axis=1)
         q = ijk[valid]
 
+        axis_spacing_mm = np.linalg.norm(self.linear, axis=0)
+        sigma_ijk = np.clip(
+            _OBS_SMOOTH_SIGMA_MM / axis_spacing_mm,
+            _OBS_SMOOTH_SIGMA_VOX_MIN,
+            _OBS_SMOOTH_SIGMA_VOX,
+        )
+        sigma_kji = tuple(float(s) for s in sigma_ijk[::-1])
         smooth = gaussian_filter(np.asarray(self.data, dtype=np.float64),
-                                 _OBS_SMOOTH_SIGMA_VOX, mode="nearest")
+                                 sigma_kji, mode="nearest")
 
         def sample(x):
             return map_coordinates(smooth, x.T[::-1], order=1, output=np.float64)
