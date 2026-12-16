@@ -27,11 +27,14 @@ from ..logic.guide_export_step import (
     STATUS_TEXT,
     GuideOptions,
     checked_direction,
+    format_sleeve_diagnostic,
     gingival_suggestion,
+    inspect_pose_sleeve_offset,
     measure_pose_insertion,
     mesh_from_model_node,
     points_from_markups_node,
     prepare_pose,
+    publish_undercut_heatmap_node,
     registered_ios_key,
     register_guide_export_step,
     run_pose_with_options,
@@ -71,7 +74,11 @@ class GuideExportPanel:
     _disposed = False
     _insertion_job = None
     _insertion_error = None
+    _package_job = None
     _package_plan: Any = None
+    _suggestion_job = None
+    undercut_heatmap_node: Any = None
+    last_sleeve_check: Any = None
     drill_panel = None
     actor_provider: Any = None
 
@@ -109,6 +116,8 @@ class GuideExportPanel:
         self._suggestion = None
         self._suggestion_job = None
         self.last_insertion = None
+        self.undercut_heatmap_node = None
+        self.last_sleeve_check = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -196,6 +205,17 @@ class GuideExportPanel:
         self.insertion_status.setTextFormat(qt.Qt.PlainText)
         self.insertion_status.setWordWrap(True)
         directions.addRow(self.insertion_status)
+        self.undercut_heatmap_check = qt.QCheckBox("Hiển thị bản đồ màu góc lẹm 3D (NHÁP)")
+        self.undercut_heatmap_check.setChecked(True)
+        self.undercut_heatmap_check.connect("toggled(bool)", self._sync_undercut_heatmap)
+        directions.addRow(self.undercut_heatmap_check)
+        self.sleeve_check_button = qt.QPushButton("Kiểm tra sleeve offset & khe hở ống dẫn")
+        self.sleeve_check_button.clicked.connect(self._on_check_sleeve_offset)
+        directions.addRow(self.sleeve_check_button)
+        self.sleeve_check_status = qt.QLabel()
+        self.sleeve_check_status.setTextFormat(qt.Qt.PlainText)
+        self.sleeve_check_status.setWordWrap(True)
+        directions.addRow(self.sleeve_check_status)
         self._insertion_timer = qt.QTimer(self.widget)
         self._insertion_timer.setInterval(100)
         self._insertion_timer.timeout.connect(self._finish_insertion)
@@ -351,12 +371,99 @@ class GuideExportPanel:
             raise GuidePipelineError("Cần nạp ca để kiểm tra hướng lắp.")
         return checked_direction(vector, bundle.pathway, self._implant_plan().axis_lps)
 
+    def _clear_undercut_heatmap(self) -> None:
+        node, self.undercut_heatmap_node = getattr(self, "undercut_heatmap_node", None), None
+        if node is not None and hasattr(node, "GetScene") and node.GetScene() is not None:
+            node.GetScene().RemoveNode(node)
+
+    def _sync_undercut_heatmap(self, *_args: Any) -> None:
+        if self._disposed:
+            return
+        self._clear_undercut_heatmap()
+        toggle = getattr(self, "undercut_heatmap_check", None)
+        if toggle is not None and not bool(toggle.checked):
+            return
+        estimate = getattr(self, "last_insertion", None)
+        if (
+            estimate is None
+            or estimate.status != "ESTIMATED"
+            or getattr(estimate, "undercut_scalars", None) is None
+            or getattr(estimate, "closed_vertices_lps", None) is None
+            or getattr(estimate, "closed_faces", None) is None
+        ):
+            return
+        try:
+            import slicer
+        except Exception:  # noqa: BLE001
+            return
+        if getattr(slicer, "mrmlScene", None) is None:
+            return
+        try:
+            self.undercut_heatmap_node = publish_undercut_heatmap_node(
+                estimate.closed_vertices_lps,
+                estimate.closed_faces,
+                estimate.undercut_scalars,
+            )
+        except Exception:  # noqa: BLE001 - diagnostic overlay failure must never corrupt workflow state
+            self.undercut_heatmap_node = None
+
+    def _manual_offset_override(self) -> Optional[float]:
+        fields = getattr(self, "fields", None)
+        if not isinstance(fields, dict) or "offset" not in fields:
+            return None
+        text = fields["offset"][0].text.strip()
+        return None if not text else self._value("offset")
+
+    def _on_check_sleeve_offset(self) -> Any:
+        """Diagnostic-only Step 7 sleeve offset_mm & sleeve_clearance_mm check (zero CS-2 / ReviewGraph effect)."""
+        if (
+            self._disposed
+            or self._insertion_job
+            or self._preview_future
+            or getattr(self, "_package_job", None)
+            or getattr(self, "_suggestion_job", None)
+            or not self._clinician_allowed()
+        ):
+            return None
+        if hasattr(self, "_place"):
+            self._place.setPlaceModeEnabled(False)
+        self.refresh()
+        try:
+            mesh = self._registered_mesh()
+            plan = self._implant_plan()
+            est = getattr(self, "last_insertion", None)
+            closed_mesh = (
+                (est.closed_vertices_lps, est.closed_faces)
+                if est is not None
+                and getattr(est, "closed_vertices_lps", None) is not None
+                and getattr(est, "closed_faces", None) is not None
+                else None
+            )
+            diag = inspect_pose_sleeve_offset(
+                mesh,
+                plan,
+                offset_override_mm=self._manual_offset_override(),
+                closed_mesh=closed_mesh,
+                strict=True,
+            )
+            self.last_sleeve_check = diag
+            if hasattr(self, "sleeve_check_status"):
+                self.sleeve_check_status.setText(format_sleeve_diagnostic(diag))
+            return diag
+        except (DecisionError, GuideError, MeshError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+            self.last_sleeve_check = None
+            if hasattr(self, "sleeve_check_status"):
+                self.sleeve_check_status.setText(f"BLOCKED · {exc}")
+            return None
+
     def _cancel_insertion(self):
         if self._insertion_job is not None:
             self._insertion_timer.stop()
             self._insertion_job[0].cancel()
             self._insertion_job = None
+        self._clear_undercut_heatmap()
         self.last_insertion = self._insertion_error = None
+        self.last_sleeve_check = None
 
     def _reset_insertion(self):
         self._cancel_insertion()
@@ -366,13 +473,13 @@ class GuideExportPanel:
             self._direction_override()
         except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self._insertion_error = str(exc) or "Hướng lắp không hợp lệ."
+        context = getattr(self, "_context", None)
+        missing_ios = context is not None and len(context) > 3 and context[3] is None
         if hasattr(self, "insertion_status"):
             source = {0: "Hướng tự động theo mặt nhai quanh trục implant.",
                       1: "Hướng theo đường tham chiếu.",
                       2: "Hướng theo vector LPS đã nhập."}
             mode = getattr(getattr(self, "insertion_mode", None), "currentIndex", 0)
-            context = getattr(self, "_context", None)
-            missing_ios = context is not None and len(context) > 3 and context[3] is None
             if self._insertion_error:
                 text = f"BLOCKED · {self._insertion_error}"
             elif missing_ios:
@@ -380,11 +487,23 @@ class GuideExportPanel:
             else:
                 text = f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}"
             self.insertion_status.setText(text)
+        if hasattr(self, "sleeve_check_status"):
+            if missing_ios:
+                self.sleeve_check_status.setText(
+                    "Cần ghép IOS–CBCT ở Bước 4 trước khi kiểm tra sleeve offset & khe hở ống dẫn."
+                )
+            else:
+                self.sleeve_check_status.setText(
+                    "Chưa kiểm tra trực tiếp sleeve offset_mm & khe hở ống dẫn (ESTIMATED)."
+                )
 
     @staticmethod
-    def _measure_insertion(bundle, plan, mesh, max_fraction, eps):
+    def _measure_insertion(bundle, plan, mesh, max_fraction, eps, sleeve_offset_mm=None):
         teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
-        return measure_pose_insertion(mesh, plan, teeth, jaw, bundle.guide_options, max_fraction, eps)
+        return measure_pose_insertion(
+            mesh, plan, teeth, jaw, bundle.guide_options, max_fraction, eps,
+            sleeve_offset_mm=sleeve_offset_mm,
+        )
 
     def _check_insertion(self):
         if (self._disposed or self._insertion_job or self._preview_future or self._package_job
@@ -399,8 +518,9 @@ class GuideExportPanel:
             if not self._auto_mode() or self.session.current_real_pose() is None:
                 raise GuidePipelineError("Cần pose Bước 7 và IOS ghép tự động, bỏ chọn dữ liệu thủ công.")
             mesh = tuple(a.copy() for a in self._registered_mesh())
+            offset_override = self._manual_offset_override()
             future = self._executor.submit(self._measure_insertion, self._snapshot(), self._implant_plan(), mesh,
-                                           self._opt("undercut", .5), self._opt("eps", .05))
+                                           self._opt("undercut", .5), self._opt("eps", .05), offset_override)
             self._insertion_job = future, self._revision, self._export_key()
             self.insertion_status.setText("Đang đo vùng lẹm trên vùng phủ máng nháp…")
             self._insertion_timer.start()
@@ -409,6 +529,9 @@ class GuideExportPanel:
         self._input_changed()
 
     def _block_insertion(self, reason):
+        self._clear_undercut_heatmap()
+        self.last_insertion = None
+        self.last_sleeve_check = None
         self._insertion_error = reason
         self._reset()
         self.insertion_status.setText(f"BLOCKED · {reason}")
@@ -423,15 +546,42 @@ class GuideExportPanel:
             if job[1:] != (self._revision, self._export_key()):
                 return
             estimate = self.last_insertion = job[0].result()
+            self.last_sleeve_check = getattr(estimate, "sleeve_diagnostic", None)
             check = estimate.check
             vector = ", ".join(f"{c:.5f}" for c in check.direction)
+            extra = ""
+            scalars = getattr(estimate, "undercut_scalars", None)
+            if scalars is not None and scalars.undercut_angle_deg is not None:
+                ang = np.asarray(scalars.undercut_angle_deg, dtype=np.float64)
+                finite_ang = ang[np.isfinite(ang)]
+                max_ang = float(finite_ang.max()) if finite_ang.size else 0.0
+                extra = f"\nGóc lẹm đỉnh tối đa {max_ang:.1f}°"
+                if scalars.depth_mm is not None:
+                    dep = np.asarray(scalars.depth_mm, dtype=np.float64)
+                    under_dep = dep[scalars.is_undercut]
+                    if under_dep.size == 0:
+                        dep_txt = "0.000 mm"
+                    elif np.any(np.isnan(under_dep)):
+                        finite_dep = under_dep[np.isfinite(under_dep)]
+                        hi_txt = f"{float(finite_dep.max()):.3f}" if finite_dep.size else ">=cận"
+                        dep_txt = f"{hi_txt} mm (có đỉnh vượt cận quét)"
+                    else:
+                        dep_txt = f"{float(under_dep.max()):.3f} mm"
+                    extra += f" · độ sâu lẹm tối đa {dep_txt}"
+                if scalars.above_limit is not None and scalars.depth_limit_mm is not None:
+                    n_above = int(np.sum(scalars.above_limit))
+                    extra += f" ({n_above} đỉnh vượt khe {scalars.depth_limit_mm:g} mm)"
+                extra += "."
             message = (f"ESTIMATED · Vùng lẹm cần block-out {check.fraction:.3%} "
                        f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
-                       f"giới hạn {check.max_fraction:.3%}.\nLPS ({vector}) · Cần bác sĩ xác nhận.")
+                       f"giới hạn {check.max_fraction:.3%}.{extra}\nLPS ({vector}) · Cần bác sĩ xác nhận.")
+            if hasattr(self, "sleeve_check_status") and self.last_sleeve_check is not None:
+                self.sleeve_check_status.setText(format_sleeve_diagnostic(self.last_sleeve_check))
             if not check.passed:
                 self._block_insertion(message)
             else:
                 self.insertion_status.setText(message)
+                self._sync_undercut_heatmap()
         except Exception as exc:
             self._block_insertion(str(exc))
         finally:
@@ -464,6 +614,9 @@ class GuideExportPanel:
             self.direction.setCurrentNode(None)
             for spin in self.direction_spins:
                 spin.setValue(0.)
+            if hasattr(self, "undercut_heatmap_check"):
+                self.undercut_heatmap_check.setChecked(True)
+            self._clear_undercut_heatmap()
         draft = self._suggested_rim
         if draft is not None and draft.GetScene() is not None:
             if self._using_suggestion():
@@ -973,6 +1126,22 @@ class GuideExportPanel:
                 else:
                     tip = "Đo tỷ lệ vùng lẹm trên bề mặt IOS đã ghép theo hướng lắp đang chọn."
                 self.insertion_button.setToolTip(tip)
+            if hasattr(self, "sleeve_check_button"):
+                has_pose = context[2] is not None or (
+                    hasattr(self, "implant_axis") and self.implant_axis.currentNode() is not None
+                )
+                can_check_sleeve = allowed and idle and has_pose and context[3] is not None
+                self.sleeve_check_button.setEnabled(can_check_sleeve)
+                if hasattr(self.sleeve_check_button, "setToolTip"):
+                    if context[3] is None:
+                        s_tip = "Cần ghép IOS–CBCT ở Bước 4 trước khi kiểm tra sleeve offset & khe hở ống dẫn."
+                    elif not has_pose:
+                        s_tip = "Cần vị trí implant ở Bước 7 hoặc trục thủ công để kiểm tra sleeve offset."
+                    else:
+                        s_tip = "Đo trực tiếp sleeve offset_mm và khe hở ống dẫn trên IOS đã ghép (chẩn đoán NHÁP)."
+                    self.sleeve_check_button.setToolTip(s_tip)
+            if hasattr(self, "undercut_heatmap_check"):
+                self.undercut_heatmap_check.setEnabled(allowed)
             can_simulate = self._drill_available()
             self.drill_box.setEnabled(can_simulate)
             if not can_simulate or self.session.current_step != 7:

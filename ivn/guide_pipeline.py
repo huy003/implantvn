@@ -10,6 +10,7 @@ from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from ivn import guide as guide_geometry, insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
 from ivn.catalog import CatalogError, CatalogReview
@@ -32,7 +33,12 @@ from ivn.guide_window import (
     load_guide_preset,
     suggest_guide_curve,
 )
-from ivn.mesh_offset import min_unsigned_distance_to_mesh, validate_closed_mesh
+from ivn.mesh_offset import (
+    _bisect_big_triangles,
+    closest_point_on_triangles,
+    min_unsigned_distance_to_mesh,
+    validate_closed_mesh,
+)
 from ivn.mesh_qc import MeshError
 
 
@@ -352,6 +358,281 @@ def _surface_gap(placement: SleevePlacement, v: np.ndarray, f: np.ndarray) -> Sl
     if abs(upper) <= eps:
         return SleeveModelCheck("CONTACT", 0., min(lower, 0.), "Ống dẫn chạm mô hình")
     raise GuideError("Không chứng minh được cận dưới khoảng hở dương")
+
+
+_MAX_CURVE_COORD_MM = 1e150  # AUDIT-V271 P2-2: guard squared norms / means against float64 overflow
+
+
+def _strict_points_3d(points: Any, *, min_points: int, name: str) -> np.ndarray:
+    """Chuyển và kiểm nghiêm ngặt mảng điểm 3D ``(K >= min_points, 3)`` hữu hạn (từ chối ``bool``/``object``/``NaN``/``Inf``/``>1e150``)."""
+    if points is None or isinstance(points, (bool, np.bool_, str, bytes, dict)):
+        raise GuidePipelineError(f"{name} cần mảng số (N>={min_points}, 3) hữu hạn")
+    if not isinstance(points, np.ndarray):
+        try:
+            obj = np.asarray(points, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise GuidePipelineError(f"{name} cần mảng số (N>={min_points}, 3) hữu hạn") from exc
+        if any(isinstance(x, (bool, np.bool_)) for x in obj.flat):
+            raise GuidePipelineError(f"{name} không chấp nhận phần tử bool")
+    try:
+        arr = np.asarray(points)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError(f"{name} cần mảng số (N>={min_points}, 3) hữu hạn") from exc
+    if arr.dtype == object or arr.dtype.kind not in "fiu":
+        raise GuidePipelineError(f"{name} cần tọa độ số thực/nguyên")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        pts = np.ascontiguousarray(arr, dtype=np.float64)
+        if (
+            pts.ndim != 2
+            or pts.shape[1] != 3
+            or len(pts) < min_points
+            or not np.all(np.isfinite(pts))
+            or float(np.max(np.abs(pts))) > _MAX_CURVE_COORD_MM
+        ):
+            raise GuidePipelineError(f"{name} cần ít nhất {min_points} điểm LPS 3D hữu hạn")
+    return pts
+
+
+def project_curve_to_mesh(
+    points_lps: Any,
+    vertices_lps: Any,
+    faces: Any,
+    *,
+    max_distance_mm: Optional[float] = None,
+    return_distances: bool = False,
+) -> np.ndarray | Tuple[np.ndarray, np.ndarray]:
+    """Chiếu bám tập điểm đường cong ``points_lps`` lên bề mặt lưới tam giác IOS bằng khoảng cách điểm–tam giác chính xác.
+
+    - Dùng cây ``cKDTree`` trên tâm tam giác (sau chia đôi tam giác lớn bảo toàn nguyên bề mặt) + cận an toàn hình học
+      chính xác ``dist(p, T) >= ||p - c_T|| - R_T`` và ``closest_point_on_triangles`` trên toàn mặt + 3 cạnh đóng.
+    - Khử tịnh tiến 2 lượt quanh tâm truy vấn trước khi tính khoảng cách để bất biến ``SE(3)`` tới độ chính xác máy
+      kể cả ở ``||t|| >= 1000 mm``, và phá hòa tất định theo chỉ số tam giác.
+    - Fail-closed (``GuidePipelineError``) cho đầu vào rỗng, ``bool``, ``NaN``/``Inf``, lưới suy biến diện tích 0, hoặc
+      khi khoảng cách chiếu vượt ``max_distance_mm`` (nếu đặt).
+    """
+    if type(return_distances) is not bool:
+        raise GuidePipelineError("return_distances phải là bool")
+    pts = _strict_points_3d(points_lps, min_points=1, name="Đường cong cần chiếu")
+    verts = _strict_points_3d(vertices_lps, min_points=3, name="Đỉnh lưới IOS")
+    if faces is None or isinstance(faces, (bool, np.bool_, str, bytes, dict)):
+        raise GuidePipelineError("Mặt lưới IOS phải là mảng nguyên (M>=1, 3)")
+    if not isinstance(faces, np.ndarray):
+        try:
+            f_obj = np.asarray(faces, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise GuidePipelineError("Mặt lưới IOS phải là mảng nguyên (M>=1, 3)") from exc
+        if any(isinstance(x, (bool, np.bool_)) for x in f_obj.flat):
+            raise GuidePipelineError("Mặt lưới IOS không chấp nhận phần tử bool")
+    f_arr = np.asarray(faces)
+    if f_arr.dtype == object or f_arr.dtype.kind not in "iu" or f_arr.ndim != 2 or f_arr.shape[1] != 3 or len(f_arr) < 1:
+        raise GuidePipelineError("Mặt lưới IOS phải là mảng nguyên (M>=1, 3)")
+    tris = np.ascontiguousarray(f_arr, dtype=np.int64)
+    if int(tris.min()) < 0 or int(tris.max()) >= len(verts):
+        raise GuidePipelineError("Chỉ số mặt lưới IOS vượt phạm vi đỉnh")
+    max_d: Optional[float] = None
+    if max_distance_mm is not None:
+        max_d = _finite_scalar(max_distance_mm, "max_distance_mm", allow_zero=True)
+        if max_d > _MAX_CURVE_COORD_MM:
+            raise GuidePipelineError("max_distance_mm vượt ngưỡng an toàn số học")
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mu1 = pts.mean(axis=0)
+        mu = mu1 + (pts - mu1).mean(axis=0)
+        pts_c = pts - mu
+        verts_c = verts - mu
+
+        a0, b0, c0 = verts_c[tris[:, 0]], verts_c[tris[:, 1]], verts_c[tris[:, 2]]
+        area2 = np.linalg.norm(np.cross(b0 - a0, c0 - a0), axis=1)
+        if not np.all(np.isfinite(area2)) or float(area2.sum()) <= 0.0:
+            raise GuidePipelineError("Lưới IOS suy biến (tổng diện tích tam giác bằng 0)")
+
+        a, b, c = _bisect_big_triangles(a0, b0, c0)
+        cent = (a + b + c) / 3.0
+        rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+        if not np.all(np.isfinite(cent)) or not np.all(np.isfinite(rad)):
+            raise GuidePipelineError("Tọa độ tam giác lưới IOS vượt miền an toàn số học")
+        tree = cKDTree(cent)
+        nt = len(a)
+        k = min(8, nt)
+        rmax = float(rad.max())
+
+        proj_c = np.empty_like(pts_c)
+        out_d2 = np.empty(len(pts_c), dtype=np.float64)
+        step = 20000
+        for s0 in range(0, len(pts_c), step):
+            p = pts_c[s0:s0 + step]
+            m = len(p)
+            _, nn = tree.query(p, k=k)
+            nn = np.asarray(nn, dtype=np.int64).reshape(m, k)
+            best_d2 = np.full(m, np.inf, dtype=np.float64)
+            best_q = np.empty_like(p)
+            for j in range(k):
+                t_idx = nn[:, j]
+                cand_q = closest_point_on_triangles(p, a[t_idx], b[t_idx], c[t_idx])
+                diff = p - cand_q
+                d2 = np.einsum("ij,ij->i", diff, diff)
+                better = d2 < best_d2
+                if np.any(better):
+                    best_q[better] = cand_q[better]
+                    best_d2[better] = d2[better]
+            ub = np.sqrt(np.maximum(best_d2, 0.0))
+            if not np.all(np.isfinite(ub)):
+                raise GuidePipelineError("Khoảng cách chiếu đường cong vượt miền an toàn số học")
+            cand = tree.query_ball_point(p, r=ub + rmax + 1e-12, return_sorted=True)
+            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+            if int(lens.sum()) > 0:
+                qi = np.repeat(np.arange(m, dtype=np.int64), lens)
+                ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
+                keep = np.linalg.norm(p[qi] - cent[ti], axis=1) - rad[ti] <= ub[qi] + 1e-12
+                qi, ti = qi[keep], ti[keep]
+                if len(qi) > 0:
+                    cq = closest_point_on_triangles(p[qi], a[ti], b[ti], c[ti])
+                    diff = p[qi] - cq
+                    cd2 = np.einsum("ij,ij->i", diff, diff)
+                    order = np.lexsort((ti, cd2, qi))
+                    qi_s = qi[order]
+                    first = np.concatenate(([True], qi_s[1:] != qi_s[:-1]))
+                    win_idx = order[first]
+                    win_qi = qi[win_idx]
+                    win_d2 = cd2[win_idx]
+                    win_q = cq[win_idx]
+                    better = win_d2 < best_d2[win_qi]
+                    if np.any(better):
+                        upd = win_qi[better]
+                        best_d2[upd] = win_d2[better]
+                        best_q[upd] = win_q[better]
+            proj_c[s0:s0 + step] = best_q
+            out_d2[s0:s0 + step] = best_d2
+
+        proj = proj_c + mu
+        dists = np.sqrt(np.maximum(out_d2, 0.0))
+    if not np.all(np.isfinite(proj)) or not np.all(np.isfinite(dists)):
+        raise GuidePipelineError("Kết quả chiếu đường cong lên lưới không hữu hạn")
+    if max_d is not None and float(dists.max()) > max_d:
+        raise GuidePipelineError(
+            f"Đường cong lệch khỏi bề mặt IOS tối đa {float(dists.max()):.4g} mm vượt ngưỡng {max_d:.4g} mm"
+        )
+    if return_distances:
+        return proj, dists
+    return proj
+
+
+def catmull_rom_closed_curve(
+    control_points_lps: Any,
+    *,
+    samples_per_segment: int = 16,
+    alpha: float = 0.5,
+    mesh_lps: Optional[Tuple[Any, Any]] = None,
+    max_projection_distance_mm: Optional[float] = None,
+) -> np.ndarray:
+    """Nội suy đường viền đóng ``Catmull-Rom`` (``BSR CModelCurve`` ``BSP!0x140a6c110`` / ``0x140a73690`` / ``0x140b22e00``).
+
+    - Mặc định dùng tham số nút **centripetal** (``alpha = 0.5``, thuật toán tháp Barry–Goldman trong ``0x140a73690``,
+      loại bỏ hoàn toàn điểm nhọn cusp và vòng tự cắt ngay cả khi khoảng cách điểm điều khiển lệch lớn hoặc có 3 điểm
+      thẳng hàng); cũng hỗ trợ ``alpha = 0.0`` (dạng đều ``0.5 * [...]``) đến ``1.0`` (chordal).
+    - Lấy mẫu đều ``samples_per_segment`` điểm trên từng đoạn vòng đóng ``[P_i, P_{(i+1) mod N})`` (mặc định 16 mẫu/đoạn
+      khớp ``BSP!0x140b23a10``), đi chính xác qua mọi điểm điều khiển ``P_i`` tại chỉ số ``i * samples_per_segment``.
+    - Khử tịnh tiến 2 lượt quanh trọng tâm để bảo toàn bất biến ``SE(3)`` (kể cả ``||t|| = 1000 mm``) và đối xứng vòng
+      ``C_N`` (đối xứng chính xác ``C_4`` trên hình vuông 4 đỉnh).
+    - Fail-closed (``GuidePipelineError``) cho ``< 3`` điểm, bất kỳ cặp điểm điều khiển trùng nhau, ``NaN``/``Inf``/``bool``.
+    - Khi truyền ``mesh_lps=(vertices_lps, faces)``, tự động chiếu bám chính xác từng điểm mẫu lên bề mặt lưới IOS qua
+      :func:`project_curve_to_mesh`.
+    """
+    pts = _strict_points_3d(control_points_lps, min_points=3, name="Điểm điều khiển Catmull-Rom")
+    if (
+        isinstance(samples_per_segment, (bool, np.bool_))
+        or not isinstance(samples_per_segment, (int, np.integer))
+        or int(samples_per_segment) < 1
+    ):
+        raise GuidePipelineError("samples_per_segment phải là số nguyên >= 1")
+    m_samp = int(samples_per_segment)
+    a_val = _finite_scalar(alpha, "alpha", allow_zero=True)
+    if a_val < 0.0 or a_val > 1.0:
+        raise GuidePipelineError("alpha của Catmull-Rom phải nằm trong [0, 1]")
+    if mesh_lps is None and max_projection_distance_mm is not None:
+        raise GuidePipelineError("max_projection_distance_mm cần truyền kèm mesh_lps=(vertices_lps, faces)")
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mu1 = pts.mean(axis=0)
+        mu = mu1 + (pts - mu1).mean(axis=0)
+        q = pts - mu
+        if not np.all(np.isfinite(q)) or not np.all(np.isfinite(mu)):
+            raise GuidePipelineError("Tọa độ Catmull-Rom vượt miền an toàn số học")
+
+        d_nn, _ = cKDTree(q).query(q, k=2)
+        q_norms = np.linalg.norm(q, axis=1)
+        if not np.all(np.isfinite(q_norms)):
+            raise GuidePipelineError("Tọa độ Catmull-Rom vượt miền an toàn số học")
+        scale = max(1.0, float(np.max(q_norms)))
+        dup_tol = max(1e-9, 64.0 * np.finfo(np.float64).eps * scale)
+        if not math.isfinite(dup_tol) or not np.all(np.isfinite(d_nn[:, 1])) or float(np.min(d_nn[:, 1])) <= dup_tol:
+            raise GuidePipelineError("Đường cong Catmull-Rom chứa điểm điều khiển trùng nhau")
+
+        q0 = np.roll(q, 1, axis=0)
+        q1 = q
+        q2 = np.roll(q, -1, axis=0)
+        q3 = np.roll(q, -2, axis=0)
+        tau = np.arange(m_samp, dtype=np.float64) / float(m_samp)
+
+        if a_val <= 1e-12:
+            t2 = tau * tau
+            t3 = t2 * tau
+            w0 = 0.5 * (-tau + 2.0 * t2 - t3)
+            w1 = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
+            w2 = 0.5 * (tau + 4.0 * t2 - 3.0 * t3)
+            w3 = 0.5 * (-t2 + t3)
+            seg = (
+                w0[None, :, None] * q0[:, None, :]
+                + w1[None, :, None] * q1[:, None, :]
+                + w2[None, :, None] * q2[:, None, :]
+                + w3[None, :, None] * q3[:, None, :]
+            )
+        else:
+            dt01 = np.linalg.norm(q1 - q0, axis=1) ** a_val
+            dt12 = np.linalg.norm(q2 - q1, axis=1) ** a_val
+            dt23 = np.linalg.norm(q3 - q2, axis=1) ** a_val
+            t0 = np.zeros(len(q), dtype=np.float64)
+            t1 = dt01
+            t2 = t1 + dt12
+            t3 = t2 + dt23
+            u = t1[:, None] + dt12[:, None] * tau[None, :]
+
+            a1 = (
+                ((t1[:, None] - u) / dt01[:, None])[..., None] * q0[:, None, :]
+                + ((u - t0[:, None]) / dt01[:, None])[..., None] * q1[:, None, :]
+            )
+            a2 = (
+                ((t2[:, None] - u) / dt12[:, None])[..., None] * q1[:, None, :]
+                + ((u - t1[:, None]) / dt12[:, None])[..., None] * q2[:, None, :]
+            )
+            a3 = (
+                ((t3[:, None] - u) / dt23[:, None])[..., None] * q2[:, None, :]
+                + ((u - t2[:, None]) / dt23[:, None])[..., None] * q3[:, None, :]
+            )
+            dt02 = t2 - t0
+            dt13 = t3 - t1
+            b1 = (((t2[:, None] - u) / dt02[:, None])[..., None] * a1) + (
+                ((u - t0[:, None]) / dt02[:, None])[..., None] * a2
+            )
+            b2 = (((t3[:, None] - u) / dt13[:, None])[..., None] * a2) + (
+                ((u - t1[:, None]) / dt13[:, None])[..., None] * a3
+            )
+            seg = (((t2[:, None] - u) / dt12[:, None])[..., None] * b1) + (
+                ((u - t1[:, None]) / dt12[:, None])[..., None] * b2
+            )
+
+        out_grid = seg + mu
+        out_grid[:, 0, :] = pts
+        curve = out_grid.reshape(-1, 3)
+    if not np.all(np.isfinite(curve)):
+        raise GuidePipelineError("Nội suy Catmull-Rom sinh tọa độ không hữu hạn")
+    if mesh_lps is not None:
+        if not isinstance(mesh_lps, (tuple, list)) or len(mesh_lps) != 2:
+            raise GuidePipelineError("mesh_lps phải là bộ (vertices_lps, faces)")
+        curve = project_curve_to_mesh(
+            curve, mesh_lps[0], mesh_lps[1], max_distance_mm=max_projection_distance_mm
+        )
+    return curve
 
 
 def _footprint_points(points: Any) -> np.ndarray:
@@ -1315,7 +1596,11 @@ def occlusal_axis(
                     raise GuidePipelineError(
                         "Cung răng cong bán phần không đủ phân biệt mặt phẳng nhai (cần reference_up_lps)"
                     )
-            elif is_valid_curved and n_curved is not None and abs(float(n_curved @ ref)) >= _OCCLUSAL_MAX_TILT_COS:
+            elif is_valid_curved and n_curved is not None:
+                if abs(float(n_curved @ ref)) < _OCCLUSAL_MAX_TILT_COS:
+                    raise GuidePipelineError(
+                        "Pháp tuyến cung răng cong bán phần lệch quá 35° so với trục tham chiếu (reference_up_lps không khớp cung hàm)"
+                    )
                 n = n_curved
             else:
                 n = None  # Dùng tham chiếu độc lập reference_up_lps với PCA bên dưới

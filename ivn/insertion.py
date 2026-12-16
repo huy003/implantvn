@@ -47,6 +47,25 @@ class InsertionError(ValueError):
 # ------------------------------------------------------------------ input
 
 
+def _has_bool_elem(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        return obj.dtype == bool or (
+            obj.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in obj.flat)
+        )
+    try:
+        arr = np.asarray(obj, dtype=object)
+    except (TypeError, ValueError):
+        return False
+    return any(isinstance(x, (bool, np.bool_)) for x in arr.flat)
+
+
+def _two_pass_mean(pts: np.ndarray) -> np.ndarray:
+    m1 = pts.mean(axis=0)
+    return m1 + (pts - m1).mean(axis=0)
+
+
 def _mesh(mesh: Any) -> Tuple[np.ndarray, np.ndarray]:
     if hasattr(mesh, "vertices") and hasattr(mesh, "faces"):
         v, f = mesh.vertices, mesh.faces
@@ -55,11 +74,16 @@ def _mesh(mesh: Any) -> Tuple[np.ndarray, np.ndarray]:
             v, f = mesh
         except (TypeError, ValueError) as exc:
             raise InsertionError("mesh: cần (vertices, faces)") from exc
+    if _has_bool_elem(v) or _has_bool_elem(f):
+        raise InsertionError("mesh: không chấp nhận tọa độ hoặc chỉ số bool")
     try:
-        V = np.asarray(v, dtype=np.float64)
+        v_raw = np.asarray(v)
         F = np.asarray(f)
     except (TypeError, ValueError) as exc:
         raise InsertionError("mesh: không đọc được mảng") from exc
+    if v_raw.dtype == object or v_raw.dtype.kind not in "fiu":
+        raise InsertionError("vertices: cần mảng số hữu hạn")
+    V = np.asarray(v_raw, dtype=np.float64)
     if V.ndim != 2 or V.shape[1] != 3 or len(V) < 4 or not np.all(np.isfinite(V)):
         raise InsertionError("vertices: cần (N>=4, 3) số hữu hạn")
     if F.ndim != 2 or F.shape[1] != 3 or len(F) < 4 or F.dtype.kind not in "iu":
@@ -70,8 +94,13 @@ def _mesh(mesh: Any) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def _unit(x: Any, name: str) -> np.ndarray:
+    if _has_bool_elem(x):
+        raise InsertionError(f"{name}: không chấp nhận bool")
     try:
-        a = np.asarray(x, dtype=np.float64).reshape(-1)
+        raw = np.asarray(x)
+        if raw.dtype == object or raw.dtype.kind not in "fiu":
+            raise InsertionError(f"{name}: cần 3 số")
+        a = np.asarray(raw, dtype=np.float64).reshape(-1)
     except (TypeError, ValueError) as exc:
         raise InsertionError(f"{name}: cần 3 số") from exc
     if a.shape != (3,) or not np.all(np.isfinite(a)):
@@ -99,10 +128,12 @@ def _frame(r: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def _face_geom(V: np.ndarray, F: np.ndarray):
-    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
-    cr = np.cross(b - a, c - a)
+    o = _two_pass_mean(V)
+    vc = V - o
+    ac, bc, cc = vc[F[:, 0]], vc[F[:, 1]], vc[F[:, 2]]
+    cr = np.cross(bc - ac, cc - ac)
     area = 0.5 * np.linalg.norm(cr, axis=1)
-    return (a + b + c) / 3.0, area, cr
+    return ((ac + bc + cc) / 3.0) + o, area, cr
 
 
 def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
@@ -110,9 +141,10 @@ def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
     _, cnt = np.unique(ed, axis=0, return_counts=True)
     if np.any(cnt != 2):
         raise InsertionError("mesh phải kín và đa tạp (mỗi cạnh đúng 2 mặt)")
-    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    vc = V - _two_pass_mean(V)
+    a, b, c = vc[F[:, 0]], vc[F[:, 1]], vc[F[:, 2]]
     vol = float(np.einsum("ij,ij->", a, np.cross(b, c))) / 6.0
-    if not vol > 0.0:
+    if not math.isfinite(vol) or not vol > 0.0:
         raise InsertionError("mesh: thể tích có dấu <= 0 (pháp tuyến phải hướng ra ngoài)")
 
 
@@ -162,8 +194,9 @@ class _Occluder:
 
     def __init__(self, V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float, chunk_pairs: int = 6_000_000):
         self.r, self.eps = r, eps
+        self.origin = _two_pass_mean(V)
         self.u, self.v = _frame(r)
-        T = V[F]                                              # (M,3,3)
+        T = (V - self.origin)[F]                              # (M,3,3) khử tịnh tiến SE(3)
         self.tu = T @ self.u                                  # (M,3)
         self.tv = T @ self.v
         self.tz = T @ r                                       # độ cao dọc tia
@@ -179,7 +212,8 @@ class _Occluder:
 
     def _hit(self, P: np.ndarray) -> np.ndarray:
         n = len(P)
-        pu, pv, pz = P @ self.u, P @ self.v, P @ self.r
+        Pc = P - self.origin
+        pu, pv, pz = Pc @ self.u, Pc @ self.v, Pc @ self.r
         out = np.zeros(n, bool)
         step = max(1, self.chunk_pairs // max(self.M, 1))
         tol = 1e-12
@@ -253,9 +287,11 @@ class _VtkLocator:
         from vtkmodules.util import numpy_support as ns
         from vtkmodules.vtkCommonCore import vtkPoints
         from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
+        self.origin = _two_pass_mean(V)
+        vc = np.ascontiguousarray(V - self.origin, dtype=np.float64)
         poly = vtkPolyData()
         pts = vtkPoints()
-        pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(V, dtype=np.float64), deep=True))
+        pts.SetData(ns.numpy_to_vtk(vc, deep=True))
         poly.SetPoints(pts)
         conn = np.hstack([np.full((len(F), 1), 3, dtype=np.int64), np.asarray(F, dtype=np.int64)]).ravel()
         ca = vtkCellArray()
@@ -268,7 +304,7 @@ class _VtkLocator:
         loc.SetNumberOfCellsPerNode(8)
         loc.BuildLocator()
         self.loc = loc
-        self.diag = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) * 1.05 + 1.0
+        self.diag = float(np.linalg.norm(vc.max(axis=0) - vc.min(axis=0))) * 1.05 + 1.0
 
 
 class _VtkOccluder:
@@ -286,8 +322,9 @@ class _VtkOccluder:
         r, eps, L = self.r, self.eps, self.vloc.diag
         n = len(P)
         out = np.zeros(n, bool)
-        p1 = (P + eps * r).tolist()
-        p2 = (P + L * r).tolist()
+        pc_base = P - self.vloc.origin
+        p1 = (pc_base + eps * r).tolist()
+        p2 = (pc_base + L * r).tolist()
         tol = 1e-9
         from vtkmodules.vtkCommonCore import reference
         t, sub, cid = reference(0.0), reference(0), reference(0)
@@ -328,7 +365,16 @@ class UndercutMap:
     depth_mm: Optional[np.ndarray]       # (nV,) float; 0 cho đỉnh không undercut, NaN = không tính được; None nếu không yêu cầu
     direction: Tuple[float, float, float]
     eps: float
-    backend: str = "numpy"             # backend tia thực dùng: "vtk" (C++ Slicer) | "numpy"
+    backend: str = "numpy"               # backend tia thực dùng: "vtk" (C++ Slicer) | "numpy"
+    undercut_angle_deg: Optional[np.ndarray] = None       # (nV,) float64 in [0, 90]: góc lẹm từng đỉnh (0 khi không undercut)
+    signed_draft_deg: Optional[np.ndarray] = None         # (nV,) float64 in [-90, 90]: góc thoát khuôn asin(-n·d)
+    above_limit: Optional[np.ndarray] = None              # (nV,) bool (BSR SP!0x14087d8c0 p_isUndercutAboveLimitVertex)
+    excess_depth_mm: Optional[np.ndarray] = None          # (nV,) float64: độ sâu vượt ngưỡng max(depth_mm - depth_limit_mm, 0)
+    depth_limit_mm: Optional[float] = None                # ngưỡng độ sâu đối chiếu (mm), nếu được truyền
+    region_vertices: Optional[np.ndarray] = None          # (nV,) bool: đỉnh thuộc vùng răng tựa (None = toàn lưới)
+    region_faces: Optional[np.ndarray] = None             # (nF,) bool: mặt thuộc vùng răng tựa (None = toàn lưới)
+    face_is_undercut: Optional[np.ndarray] = None         # (nF,) bool: mặt có tâm bị che khuất
+    face_undercut_angle_deg: Optional[np.ndarray] = None  # (nF,) float64 in [0, 90]: góc lẹm từng mặt răng tựa
 
 
 def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
@@ -337,31 +383,166 @@ def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     for k in range(3):
         np.add.at(n, F[:, k], cr)
     nn = np.linalg.norm(n, axis=1)
-    return n / np.maximum(nn, 1e-300)[:, None]
+    out = np.full_like(V, np.nan)
+    valid = nn > 1e-15
+    out[valid] = n[valid] / nn[valid, None]
+    return out
 
 
-def undercut_map(mesh: Any, direction: Any, eps: float, *, depth_cap_mm: Optional[float] = None,
-                 depth_resolution_mm: Optional[float] = None, depth_steps: int = 64,
-                 backend: str = "auto") -> UndercutMap:
-    """Bool undercut mỗi đỉnh theo hướng lắp ``direction`` (xem quy ước ở đầu file) + độ sâu tùy chọn.
+def undercut_map(
+    mesh: Any,
+    direction: Any,
+    eps: float,
+    *,
+    depth_cap_mm: Optional[float] = None,
+    depth_resolution_mm: Optional[float] = None,
+    depth_steps: int = 64,
+    depth_limit_mm: Optional[float] = None,
+    region_faces: Any = None,
+    footprint: Any = None,
+    include_faces: bool = False,
+    backend: str = "auto",
+) -> UndercutMap:
+    """Bản đồ undercut theo đỉnh (+ mặt răng tựa tùy chọn) theo hướng lắp ``direction`` (bất biến ``SE(3)``).
 
-    ``eps`` (mm, > 0): bỏ qua va chạm gần hơn eps (tự trúng mặt kề) và là bán kính tia thăm dò.
-    ``depth_cap_mm``/``depth_resolution_mm`` (cùng có hoặc cùng không): bật độ sâu ngang tối đa/độ phân giải.
-    ``backend``: "auto" (VTK C++ nếu có, rồi NumPy), "vtk" (lỗi nếu thiếu), "numpy" (ép NumPy).
+    - ``eps`` (mm, > 0): bỏ qua tự trúng mặt kề gần hơn ``eps`` và là bán kính chùm 5 tia thăm dò.
+    - ``undercut_angle_deg`` (``(nV,)`` float64, ``[0, 90]``): góc lẹm hình học ``arcsin(max(n_v · d, 0))`` trên các
+      đỉnh bị che khuất (``0.0`` cho đỉnh không undercut hoặc nằm ngoài vùng răng tựa).
+    - ``signed_draft_deg`` (``(nV,)`` float64, ``[-90, 90]``): góc thoát khuôn có dấu ``arcsin(-n_v · d)``.
+    - ``depth_cap_mm`` / ``depth_resolution_mm`` (cùng có hoặc cùng không): đo độ sâu ngang ``depth_mm`` từng đỉnh.
+    - ``depth_limit_mm`` (cần ``depth_cap_mm >= depth_limit_mm``): xuất ``above_limit`` (``p_isUndercutAboveLimitVertex``,
+      fail-closed ``True`` cả khi đỉnh undercut vượt ``depth_cap_mm`` -> ``NaN``) và ``excess_depth_mm``.
+    - ``region_faces`` hoặc ``footprint``: giới hạn kiểm tra đúng vùng răng tựa của máng (loại nắp cắt đáy nhân tạo).
     """
+    if type(include_faces) is not bool:
+        raise InsertionError("include_faces phải là bool")
+    if isinstance(depth_steps, (bool, np.bool_)) or not isinstance(depth_steps, (int, np.integer)):
+        raise InsertionError("depth_steps phải là số nguyên >= 2")
     V, F = _mesh(mesh)
     d = _unit(direction, "direction")
     e = _pos(eps, "eps")
-    _check_closed_outward(V, F)
-    occ, used = _make_occluder(V, F, -d, e, backend)
-    under = occ.occluded(V)
-    depth = None
     if (depth_cap_mm is None) != (depth_resolution_mm is None):
         raise InsertionError("depth_cap_mm và depth_resolution_mm phải cùng có hoặc cùng không")
+    lim: Optional[float] = None
+    if depth_limit_mm is not None:
+        lim = _pos(depth_limit_mm, "depth_limit_mm", allow_zero=True)
+        if depth_cap_mm is None:
+            raise InsertionError("depth_limit_mm cần truyền kèm depth_cap_mm và depth_resolution_mm")
+    cap_val: Optional[float] = None
+    res_val: Optional[float] = None
     if depth_cap_mm is not None:
-        depth = _depth(V, F, d, occ, under, _pos(depth_cap_mm, "depth_cap_mm"),
-                       _pos(depth_resolution_mm, "depth_resolution_mm"), int(depth_steps))
-    return UndercutMap(under, depth, (float(d[0]), float(d[1]), float(d[2])), e, used)
+        cap_val = _pos(depth_cap_mm, "depth_cap_mm")
+        res_val = _pos(depth_resolution_mm, "depth_resolution_mm")
+        if int(depth_steps) < 2 or res_val > cap_val:
+            raise InsertionError("depth_steps >= 2 và depth_resolution_mm <= depth_cap_mm")
+        if lim is not None and lim > cap_val:
+            raise InsertionError("depth_limit_mm phải <= depth_cap_mm để không phân loại sót đỉnh vượt cận")
+
+    _check_closed_outward(V, F)
+    f_mask: Optional[np.ndarray] = None
+    v_mask: Optional[np.ndarray] = None
+    if region_faces is not None or footprint is not None:
+        f_mask = _mask(V, F, region_faces, footprint)
+        if not np.any(f_mask):
+            raise InsertionError("vùng phủ răng tựa rỗng")
+        v_mask = np.zeros(len(V), dtype=bool)
+        v_mask[F[f_mask]] = True
+
+    occ, used = _make_occluder(V, F, -d, e, backend)
+    if v_mask is None:
+        under = occ.occluded(V)
+    else:
+        under = np.zeros(len(V), dtype=bool)
+        v_idx = np.nonzero(v_mask)[0]
+        if v_idx.size:
+            under[v_idx] = occ.occluded(V[v_idx])
+
+    vn = _vertex_normals(V, F)
+    nd = np.clip(vn @ d, -1.0, 1.0)
+    signed_draft = np.degrees(np.arcsin(-nd))
+    raw_angle = np.degrees(np.arcsin(np.maximum(nd, 0.0)))
+    undercut_angle = np.where(under, raw_angle, 0.0)
+    if v_mask is not None:
+        signed_draft = np.where(v_mask, signed_draft, 0.0)
+
+    depth: Optional[np.ndarray] = None
+    above_limit: Optional[np.ndarray] = None
+    excess_depth: Optional[np.ndarray] = None
+    if cap_val is not None and res_val is not None:
+        depth = _depth(V, F, d, occ, under, cap_val, res_val, int(depth_steps))
+        if lim is not None:
+            above_limit = under & (np.isnan(depth) | (depth > lim))
+            excess_depth = np.where(
+                ~under,
+                0.0,
+                np.where(np.isnan(depth), np.nan, np.maximum(depth - lim, 0.0)),
+            )
+
+    face_under: Optional[np.ndarray] = None
+    face_angle: Optional[np.ndarray] = None
+    if include_faces or f_mask is not None:
+        cen, area, cr = _face_geom(V, F)
+        if not np.all(np.isfinite(area)):
+            raise InsertionError("diện tích mặt không hữu hạn")
+        sel_f = np.nonzero(f_mask)[0] if f_mask is not None else np.arange(len(F), dtype=np.int64)
+        if float(area[sel_f].sum()) <= 0.0:
+            raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được góc lẹm mặt)")
+        face_under = np.zeros(len(F), dtype=bool)
+        face_under[sel_f] = occ.occluded(cen[sel_f])
+        fn = np.full_like(cr, np.nan)
+        ok_f = area > 1e-15
+        fn[ok_f] = cr[ok_f] / (2.0 * area[ok_f, None])
+        f_nd = np.clip(fn @ d, -1.0, 1.0)
+        face_angle = np.where(face_under, np.degrees(np.arcsin(np.maximum(f_nd, 0.0))), 0.0)
+
+    return UndercutMap(
+        under,
+        depth,
+        (float(d[0]), float(d[1]), float(d[2])),
+        e,
+        used,
+        undercut_angle_deg=undercut_angle,
+        signed_draft_deg=signed_draft,
+        above_limit=above_limit,
+        excess_depth_mm=excess_depth,
+        depth_limit_mm=lim,
+        region_vertices=v_mask,
+        region_faces=f_mask,
+        face_is_undercut=face_under,
+        face_undercut_angle_deg=face_angle,
+    )
+
+
+def undercut_scalar_map(
+    mesh: Any,
+    direction: Any,
+    *,
+    eps: float,
+    depth_cap_mm: float = 2.0,
+    depth_resolution_mm: Optional[float] = None,
+    depth_steps: int = 64,
+    depth_limit_mm: Optional[float] = None,
+    region_faces: Any = None,
+    footprint: Any = None,
+    backend: str = "auto",
+) -> UndercutMap:
+    """Xuất trọn bộ trường vô hướng góc lẹm + độ sâu lẹm + cờ vượt ngưỡng trên từng đỉnh và mặt răng tựa."""
+    e = _pos(eps, "eps")
+    cap = _pos(depth_cap_mm, "depth_cap_mm")
+    res = min(max(e, 0.005), cap) if depth_resolution_mm is None else _pos(depth_resolution_mm, "depth_resolution_mm")
+    return undercut_map(
+        mesh,
+        direction,
+        e,
+        depth_cap_mm=cap,
+        depth_resolution_mm=res,
+        depth_steps=depth_steps,
+        depth_limit_mm=depth_limit_mm,
+        region_faces=region_faces,
+        footprint=footprint,
+        include_faces=True,
+        backend=backend,
+    )
 
 
 def _depth(V, F, d, occ, under, cap, res, steps) -> np.ndarray:
@@ -372,8 +553,9 @@ def _depth(V, F, d, occ, under, cap, res, steps) -> np.ndarray:
     hn = np.linalg.norm(h, axis=1)
     out = np.zeros(len(V))
     idx = np.nonzero(under)[0]
-    good = idx[hn[idx] > 1e-6]
-    out[idx[hn[idx] <= 1e-6]] = np.nan              # pháp tuyến song song d: không có hướng ngang xác định
+    is_good = np.isfinite(hn[idx]) & (hn[idx] > 1e-6)
+    good = idx[is_good]
+    out[idx[~is_good]] = np.nan              # pháp tuyến song song d hoặc suy biến: không có hướng ngang xác định
     if good.size == 0:
         return out
     hu = h[good] / hn[good][:, None]
@@ -483,8 +665,9 @@ def _footprint_mask(V: np.ndarray, F: np.ndarray, footprint: Any) -> np.ndarray:
     if not isinstance(footprint, FootprintSpec):
         raise InsertionError("footprint phải là guide_body.FootprintSpec")
     R = footprint.rotation()
-    cen = (V[F[:, 0]] + V[F[:, 1]] + V[F[:, 2]]) / 3.0
-    q = (cen - np.asarray(footprint.origin_lps)) @ R.T
+    o = np.asarray(footprint.origin_lps, dtype=np.float64)
+    cen_rel = ((V[F[:, 0]] - o) + (V[F[:, 1]] - o) + (V[F[:, 2]] - o)) / 3.0
+    q = cen_rel @ R.T
     return _point_in_polygon(q[:, :2], np.asarray(footprint.polygon_uv_mm)) & \
         (q[:, 2] >= footprint.w_min_mm) & (q[:, 2] <= footprint.w_max_mm)
 

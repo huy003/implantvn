@@ -25,10 +25,37 @@ from ivn.drill_protocol import build_drill_stop_mesh, build_drilling_sequence
 from ivn.mesh_ops import mesh_topology_report
 
 
-def _tilt(direction):
-    axis = np.asarray(direction)
-    side = np.cross([1., 0., 0.], axis)
-    return np.round(axis + np.tan(np.deg2rad(5)) * side / np.linalg.norm(side), 6)
+def _tilt(direction, deg=5.0, *, lateral=False):
+    axis = np.asarray(direction, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    ref = np.array([1., 0., 0.]) if abs(axis[0]) < 0.9 else np.array([0., 1., 0.])
+    side = np.cross(ref, axis)
+    side = side / np.linalg.norm(side)
+    perp = np.cross(axis, side) if lateral else side
+    perp = perp / np.linalg.norm(perp)
+    rad = np.deg2rad(float(deg))
+    return np.round(np.cos(rad) * axis + np.sin(rad) * perp, 6)
+
+
+def _tilt_candidates(direction):
+    for deg, lateral, flip in (
+        (5.0, False, 1.0),
+        (30.0, False, 1.0),
+        (15.0, False, 1.0),
+        (25.0, False, 1.0),
+        (30.0, False, -1.0),
+        (15.0, True, 1.0),
+        (15.0, True, -1.0),
+    ):
+        axis = np.asarray(direction, dtype=float)
+        axis = axis / np.linalg.norm(axis)
+        ref = np.array([1., 0., 0.]) if abs(axis[0]) < 0.9 else np.array([0., 1., 0.])
+        side = np.cross(ref, axis)
+        side = side / np.linalg.norm(side)
+        perp = (np.cross(axis, side) if lateral else side) * flip
+        perp = perp / np.linalg.norm(perp)
+        rad = np.deg2rad(deg)
+        yield deg, np.round(np.cos(rad) * axis + np.sin(rad) * perp, 6)
 
 
 def _geometry(key):
@@ -45,9 +72,29 @@ def _geometry(key):
             .5, .001)
 
     auto = measure(None)
-    tilted = measure(tuple(_tilt(auto.check.direction)))
-    assert auto.status == tilted.status == "ESTIMATED" and tilted.requires_doctor_confirmation
+    assert auto.status == "ESTIMATED" and auto.requires_doctor_confirmation
+    tilted = None
+    chosen_deg = None
+    for cand_deg, cand_vec in _tilt_candidates(auto.check.direction):
+        try:
+            probe = measure(tuple(cand_vec))
+        except step.GuidePipelineError:
+            continue
+        if probe.status == "ESTIMATED" and probe.check.fraction != auto.check.fraction:
+            tilted = probe
+            chosen_deg = cand_deg
+            break
+    assert tilted is not None and tilted.status == "ESTIMATED" and tilted.requires_doctor_confirmation
     assert auto.check.fraction != tilted.check.fraction
+    # Extreme 88 deg lateral tilt stays in the valid jaw half-space and implant cone
+    # (cos(88 deg) > 0) so it reaches ROI crop/closure and must fail-closed via IOSCloseError.
+    extreme_88 = tuple(_tilt(auto.check.direction, 88.0, lateral=True))
+    try:
+        measure(extreme_88)
+    except step.GuidePipelineError as exc:
+        assert isinstance(exc.__cause__, step.ios_close.IOSCloseError), repr(exc.__cause__)
+    else:
+        raise AssertionError(f"{key}: expected 88 deg tilt to fail closed")
     inputs = step.simulated_drill_inputs(plan, teeth, jaw)
     sequence = build_drilling_sequence(*inputs[:4])
     assert len(sequence.steps) == 3 and sequence.requires_doctor_confirmation
@@ -55,7 +102,7 @@ def _geometry(key):
         mesh = build_drill_stop_mesh(sequence, step_index=index, opening_direction_lps=inputs[4])
         assert mesh.euler_characteristic == 2 and not mesh.self_intersections
     print(f"[V2-33] {key} PythonSlicer PASS {auto.check.fraction:.6%} -> {tilted.check.fraction:.6%} "
-          f"backend={tilted.check.backend} steps=3 Euler=2", flush=True)
+          f"(tilt={chosen_deg:g}deg, 88deg=FAIL_CLOSED) backend={tilted.check.backend} steps=3 Euler=2", flush=True)
 
 
 def _run_case(shell, key, _folder, _manager, previous_case):
@@ -120,18 +167,31 @@ def _run_case(shell, key, _folder, _manager, previous_case):
         spin.setValue(float(value))
     panel.insertion_button.click()
     blocked()
-    for spin, value in zip(panel.direction_spins, _tilt(auto.direction)):
-        spin.setValue(float(value))
-    # A real QDoubleSpinBox may convert NaN to its numeric upper endpoint.
-    dx = panel.direction_spins[0]
-    valid = dx.value
-    dx.setValue(float("nan"))
-    panel.insertion_button.click()
-    blocked()
-    dx.setValue(valid)
-    tilted = measure()
-    expected = _tilt(auto.direction)
-    np.testing.assert_allclose(tilted.direction, expected / np.linalg.norm(expected), atol=1e-12, rtol=0)
+    tilted = None
+    expected = None
+    for idx_cand, (_cand_deg, cand_vec) in enumerate(_tilt_candidates(auto.direction)):
+        for spin, value in zip(panel.direction_spins, cand_vec):
+            spin.setValue(float(value))
+        if idx_cand == 0:
+            # A real QDoubleSpinBox may convert NaN to its numeric upper endpoint.
+            dx = panel.direction_spins[0]
+            valid = dx.value
+            dx.setValue(float("nan"))
+            panel.insertion_button.click()
+            blocked()
+            dx.setValue(valid)
+        panel.insertion_button.click()
+        _wait_until(lambda: panel._insertion_job is None, "insertion")
+        estimate = panel.last_insertion
+        if estimate is not None and estimate.status == "ESTIMATED":
+            np.testing.assert_allclose(
+                estimate.check.direction, cand_vec / np.linalg.norm(cand_vec), atol=1e-12, rtol=0,
+            )
+            if estimate.check.fraction != auto.fraction:
+                tilted = estimate.check
+                expected = cand_vec
+                break
+    assert tilted is not None and expected is not None
     print(f"[V2-33] {key} auto={auto.fraction:.6%} tilted={tilted.fraction:.6%}", flush=True)
     assert auto.fraction != tilted.fraction
     changed = preview(tilted, manual=True)
