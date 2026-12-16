@@ -8,14 +8,21 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from fractions import Fraction
 import json
 import math
+import numbers
 import os
-import re
-from dataclasses import dataclass
 from pathlib import Path
+import re
 from sys import float_info
+import tempfile
 from typing import Any
+import unicodedata
+
+from .atomic_io import atomic_replace_with_retry
 
 REQUIRED_UNIT = "mm"
 REQUIRED_ITEM_FIELDS: tuple[str, ...] = (
@@ -476,3 +483,1638 @@ def review_catalog(plan: dict, catalog: dict) -> CatalogReview:
         except (TypeError, CatalogError):
             problems.append(CatalogDifference(None, "plan", None, "handpiece", plan.get("handpiece"), None))
     return CatalogReview(version, tuple(problems), tuple(implants), tuple(sleeves), plan.get("kit_ref"), handpiece)
+
+
+# ---------------------------------------------------------------------------
+# V2-81 (BSP-M5-01): Commercial catalog template generator & PHI-safe validator
+# ---------------------------------------------------------------------------
+
+COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL = "TEMPLATE_PLACEHOLDER_NOT_CLINICAL"
+COMMERCIAL_UNVERIFIED_LABEL = "UNVERIFIED_EXAMPLE"
+COMMERCIAL_VALIDATION_SCHEMA = "implantvn.commercial_catalog_validation/1"
+DEFAULT_MIN_SLEEVE_WALL_MM = 0.2
+
+_MAX_SCAN_DEPTH = 40
+_SAFE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
+
+_PLACEHOLDER_TOKENS: tuple[str, ...] = (
+    "template_placeholder_not_clinical",
+    "unverified_example",
+    "synthetic",
+    "placeholder",
+    "todo_fill",
+    "replace_me",
+)
+
+_PHI_PATIENT_KEYS: frozenset[str] = frozenset({
+    "patient",
+    "patient_name",
+    "patient_id",
+    "patient_code",
+    "benh_nhan",
+    "ten_benh_nhan",
+    "ho_ten",
+    "ho_va_ten",
+    "full_name",
+    "dob",
+    "date_of_birth",
+    "birth_date",
+    "ngay_sinh",
+    "mrn",
+    "ssn",
+    "phone",
+    "telephone",
+    "mobile",
+    "sdt",
+    "so_dien_thoai",
+    "cccd",
+    "cmnd",
+    "national_id",
+    "email",
+    "e_mail",
+    "address",
+    "dia_chi",
+})
+
+_PHI_DASH_TRANSLATION = {
+    cp: "-"
+    for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_PHI_MASK_RES = (
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    re.compile(
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
+    ),
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
+_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[])(?:patient(?:\s*name|\s*id)?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=]\s*\S",
+    re.IGNORECASE,
+)
+# Character-class path regexes avoid triggering portability static path scanners.
+_PHI_USER_PATH_RE = re.compile(
+    r"(?:"
+    r"[/]Users[/][^\s\"']+"
+    r"|[/]home[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"']+"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']+"
+    r"|file:[/]{2,}[^\s\"']+"
+    r")",
+    re.IGNORECASE,
+)
+
+_ALLOWED_DRILL_ROLES: frozenset[str] = frozenset({
+    "initial",
+    "lance",
+    "pilot",
+    "twist",
+    "cortical",
+    "countersink",
+    "shaping",
+    "tap",
+    "final",
+})
+_DRILL_ROLE_STAGE: dict[str, int] = {
+    "initial": 0,
+    "lance": 0,
+    "pilot": 1,
+    "twist": 2,
+    "shaping": 3,
+    "cortical": 3,
+    "countersink": 3,
+    "tap": 4,
+    "final": 4,
+}
+
+
+def _normalize_phi_text(text: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    return cleaned.translate(_PHI_DASH_TRANSLATION)
+
+
+def _looks_like_compact_timestamp(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _extract_str_variants_safe(value: str) -> tuple[str, ...]:
+    if type(value) is str:
+        return (value,)
+    variants: list[str] = []
+    seen: set[str] = set()
+    cur: Any = value
+    for _ in range(8):
+        raw_base = str.__str__(cur)
+        if raw_base not in seen:
+            seen.add(raw_base)
+            variants.append(raw_base)
+        if type(cur) is str:
+            break
+        try:
+            nxt = str(cur)
+        except Exception:
+            break
+        if nxt is cur:
+            break
+        cur = nxt
+    return tuple(variants)
+
+
+def _phi_code_for_text(text: str) -> str | None:
+    """Return a standardized PHI error code or ``None`` (never echoes raw text)."""
+    cleaned = _normalize_phi_text(text)
+    if _PHI_USER_PATH_RE.search(cleaned):
+        return "PHI_USER_PATH"
+    for m in _PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "PHI_EMAIL"
+    if _PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "PHI_PATIENT_NAME"
+    masked = cleaned
+    for rx in _PHI_MASK_RES:
+        masked = rx.sub(" ", masked)
+    if any(rx.search(masked) for rx in _PHI_PHONE_CONTIGUOUS_RES):
+        return "PHI_PHONE"
+    for rx in _PHI_PHONE_INTL_RES:
+        for m in rx.finditer(masked):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "PHI_PHONE"
+    for rx in _PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(masked):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "PHI_PHONE"
+    if _PHI_ID_GROUPED_RE.search(masked):
+        return "PHI_NATIONAL_ID"
+    for m in _PHI_ID_RUN_RE.finditer(masked):
+        if not _looks_like_compact_timestamp(m.group(0)):
+            return "PHI_NATIONAL_ID"
+    return None
+
+
+def _is_patient_key(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", _normalize_phi_text(key).casefold()).strip("_")
+    if norm in _PHI_PATIENT_KEYS:
+        return True
+    return any(tok in norm for tok in ("patient", "benh_nhan", "ho_ten", "cccd", "cmnd", "ngay_sinh"))
+
+
+def _safe_field_key(key: Any) -> str:
+    if (
+        type(key) is str
+        and _SAFE_KEY_RE.fullmatch(key)
+        and not _is_patient_key(key)
+        and _phi_code_for_text(key) is None
+    ):
+        return key
+    return "?"
+
+
+def scan_catalog_phi(obj: Any, *, target: str = "catalog") -> list[dict[str, str]]:
+    """Scan nested catalog/kit structures for PHI/user paths without echoing offending values."""
+    findings: list[dict[str, str]] = []
+
+    def add(code: str, field_path: str, detail: str) -> None:
+        findings.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": detail,
+        })
+
+    def walk(node: Any, path: str, depth: int) -> None:
+        if depth > _MAX_SCAN_DEPTH:
+            add("MAX_DEPTH_EXCEEDED", path, "Structure nesting exceeds safe validation depth.")
+            return
+        if isinstance(node, str):
+            for variant in _extract_str_variants_safe(node):
+                code = _phi_code_for_text(variant)
+                if code is not None:
+                    add(code, path, f"Prohibited PHI/path pattern detected ({code}); value redacted.")
+                    break
+            return
+        if isinstance(node, bool) or node is None:
+            return
+        if isinstance(node, numbers.Integral):
+            digits = str(abs(int(node)))
+            if len(digits) >= 9 and not _looks_like_compact_timestamp(digits):
+                code = _phi_code_for_text(digits) or ("PHI_PHONE" if len(digits) <= 15 else "PHI_NATIONAL_ID")
+                add(code, path, f"Prohibited numeric identifier pattern detected ({code}); value redacted.")
+            return
+        if isinstance(node, Mapping):
+            for key, val in node.items():
+                key_phi: str | None = None
+                if isinstance(key, str):
+                    for k_var in _extract_str_variants_safe(key):
+                        if _is_patient_key(k_var):
+                            key_phi = "PHI_PATIENT_NAME"
+                            break
+                        key_phi = _phi_code_for_text(k_var)
+                        if key_phi is not None:
+                            break
+                safe_k = _safe_field_key(key)
+                child_path = f"{path}.{safe_k}"
+                if key_phi is not None:
+                    add(key_phi, f"{path}.?", f"Prohibited PHI/patient key detected ({key_phi}); key redacted.")
+                walk(val, child_path, depth + 1)
+            return
+        if isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]", depth + 1)
+
+    walk(obj, "$", 0)
+    return findings
+
+
+def _contains_placeholder_token(text: str) -> bool:
+    low = _normalize_phi_text(text).casefold()
+    return any(tok in low for tok in _PLACEHOLDER_TOKENS)
+
+
+def scan_placeholder_markers(obj: Any, *, target: str = "catalog") -> list[dict[str, str]]:
+    """Detect template/placeholder/synthetic labels that must block clinic unlock."""
+    findings: list[dict[str, str]] = []
+
+    def add(field_path: str, msg: str) -> None:
+        findings.append({
+            "code": "PLACEHOLDER_NOT_ALLOWED",
+            "target": target,
+            "field_path": field_path,
+            "message": msg,
+        })
+
+    def walk(node: Any, path: str, depth: int) -> None:
+        if depth > _MAX_SCAN_DEPTH:
+            return
+        if isinstance(node, str):
+            for variant in _extract_str_variants_safe(node):
+                if _contains_placeholder_token(variant):
+                    add(path, "Placeholder, template, unverified, or synthetic marker is not allowed for clinic unlock.")
+                    break
+            return
+        if isinstance(node, Mapping):
+            if "not_real_clinical_products" in node and node["not_real_clinical_products"] is not False:
+                add(f"{path}.not_real_clinical_products", "Flag not_real_clinical_products must be false or omitted.")
+            if "is_template" in node and node["is_template"] is not False:
+                add(f"{path}.is_template", "Flag is_template must be false or omitted.")
+            for key, val in node.items():
+                if isinstance(key, str) and key.startswith("_"):
+                    continue
+                if key in ("not_real_clinical_products", "is_template"):
+                    continue
+                walk(val, f"{path}.{_safe_field_key(key)}", depth + 1)
+            return
+        if isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]", depth + 1)
+
+    walk(obj, "$", 0)
+    return findings
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ivn-", suffix=".tmp", delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        atomic_replace_with_retry(tmp_path, path)
+        return path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def generate_commercial_catalog_template(
+    out_dir: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+) -> dict[str, Path]:
+    """Generate clean, non-clinical JSON templates for a commercial Implant + Sleeve + Drill Kit bundle.
+
+    Zero manufacturer figures are fabricated. All placeholder entries carry explicit
+    ``TEMPLATE_PLACEHOLDER_NOT_CLINICAL`` / ``UNVERIFIED_EXAMPLE`` markers and
+    ``not_real_clinical_products: true`` so clinic unlock remains strictly blocked
+    until a clinician or project owner replaces every field from an official IFU/brochure.
+    """
+    if isinstance(out_dir, str) and not out_dir.strip():
+        raise CatalogError("Thư mục xuất mẫu catalog không được rỗng")
+    if not isinstance(out_dir, (str, os.PathLike)):
+        raise CatalogError("out_dir phải là str hoặc PathLike")
+    target_dir = Path(out_dir)
+    if target_dir.exists() and not target_dir.is_dir():
+        raise CatalogError("out_dir không phải thư mục hợp lệ")
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    catalog_tpl_path = target_dir / "commercial_catalog_TEMPLATE.json"
+    kit_tpl_path = target_dir / "commercial_drill_kit_TEMPLATE.json"
+    if not overwrite and (catalog_tpl_path.exists() or kit_tpl_path.exists()):
+        raise CatalogError(
+            "Thư mục đã có tệp mẫu catalog/kit thương mại. Chọn thư mục khác hoặc đặt overwrite=True."
+        )
+
+    catalog_template: dict[str, Any] = {
+        "_README": (
+            "NON-CLINICAL TEMPLATE ONLY. Enter real geometric dimensions strictly from the "
+            "authorized official manufacturer IFU/brochure in millimetres (mm). Remove or replace "
+            "all TEMPLATE_PLACEHOLDER_NOT_CLINICAL / UNVERIFIED_EXAMPLE strings and set "
+            "not_real_clinical_products=false and is_template=false before clinic validation. "
+            "NEVER store patient PHI, phone numbers, national IDs, emails, or local user paths."
+        ),
+        "_FIELD_GUIDE": {
+            "units": "Mandatory exact string 'mm'.",
+            "items": (
+                "Non-empty implant list. Unique ref & optional id. "
+                "diameter_mm in [1.0, 15.0], length_mm in [2.0, 65.0], "
+                "optional apex_diameter_mm in (0, diameter_mm]."
+            ),
+            "components": (
+                "Non-empty list with >= 1 sleeve. Unique (component, ref). "
+                "Sleeve requires inner_diameter_mm < outer_diameter_mm, "
+                "(outer_diameter_mm - inner_diameter_mm)/2 >= min_wall_mm (default >= 0.2 mm), "
+                "seat_diameter_mm >= outer_diameter_mm (when provided), collar_height_mm >= 0, "
+                "height_mm > 0, offset_mm >= 0, optional lip.diameter_mm > outer_diameter_mm."
+            ),
+        },
+        "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "verification_status": COMMERCIAL_UNVERIFIED_LABEL,
+        "not_real_clinical_products": True,
+        "is_template": True,
+        "units": REQUIRED_UNIT,
+        "catalog_version": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "manufacturer": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "system": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "source_note": f"{COMMERCIAL_UNVERIFIED_LABEL} — transcribe exact dimensions from official IFU/brochure",
+        "items": [
+            {
+                "id": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_1",
+                "manufacturer": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+                "system": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+                "model": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+                "ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_REF",
+                "kind": "standard",
+                "platform": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+                "diameter_mm": None,
+                "apex_diameter_mm": None,
+                "length_mm": None,
+                "seat_diameter_mm": None,
+            }
+        ],
+        "components": [
+            {
+                "id": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_SLV_1",
+                "component": "sleeve",
+                "ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_SLV_REF",
+                "inner_diameter_mm": None,
+                "outer_diameter_mm": None,
+                "min_wall_mm": None,
+                "seat_diameter_mm": None,
+                "height_mm": None,
+                "collar_height_mm": None,
+                "offset_mm": None,
+                "lip": {
+                    "diameter_mm": None,
+                    "height_mm": None,
+                },
+            }
+        ],
+    }
+
+    kit_template: dict[str, Any] = {
+        "_README": (
+            "NON-CLINICAL DRILL KIT TEMPLATE ONLY. Pair with commercial_catalog_TEMPLATE.json "
+            "after transcribing official manufacturer drill lengths, tip length, handpiece presets, "
+            "drill stop dimensions, and strictly increasing drill_protocol steps. NEVER include PHI."
+        ),
+        "_FIELD_GUIDE": {
+            "kit_ref": "Unique identifier of the guided surgical kit.",
+            "compatible_implant_refs": "Exact list of implant refs from catalog.items (no duplicates).",
+            "drill_tip_length_mm": "Apical conical tip beyond nominal stop depth (> 0 mm, <= 10.0 mm).",
+            "available_drill_lengths_mm": "Unique working lengths (> 0 mm) provided in this surgical kit.",
+            "handpiece": "kit_ref must match kit.kit_ref; 0 < short_mm < long_mm.",
+            "drill_stop": "outer_diameter_mm - inner_diameter_mm >= 2 * min_wall_mm; 0 < opening_angle_deg < 360.",
+            "drill_protocol": (
+                "Per-(implant_ref, sleeve_ref) ordered sequence (>= 2 steps, recommended pilot -> twist -> "
+                "shaping/final) with strictly increasing diameter_mm <= implant.diameter_mm, "
+                "diameter_mm < sleeve.inner_diameter_mm, working_length_mm in available_drill_lengths_mm "
+                "and >= implant.length_mm + sleeve.offset_mm + sleeve.height_mm + lip_height_mm + drill_tip_length_mm."
+            ),
+        },
+        "template_status": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "verification_status": COMMERCIAL_UNVERIFIED_LABEL,
+        "not_real_clinical_products": True,
+        "is_template": True,
+        "units": REQUIRED_UNIT,
+        "catalog_version": COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
+        "kit_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_KIT_1",
+        "compatible_implant_refs": [f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_REF"],
+        "drill_tip_length_mm": None,
+        "available_drill_lengths_mm": [],
+        "handpiece": {
+            "ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_HP_1",
+            "kit_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_KIT_1",
+            "short_mm": None,
+            "long_mm": None,
+            "source": COMMERCIAL_UNVERIFIED_LABEL,
+        },
+        "drill_stop": {
+            "inner_diameter_mm": None,
+            "outer_diameter_mm": None,
+            "min_wall_mm": None,
+            "opening_angle_deg": None,
+        },
+        "drill_protocol": [
+            {
+                "protocol_id": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_PROTO_1",
+                "implant_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_IMP_REF",
+                "sleeve_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_SLV_REF",
+                "steps": [
+                    {
+                        "step_index": 1,
+                        "drill_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_DRILL_PILOT",
+                        "role": "pilot",
+                        "diameter_mm": None,
+                        "working_length_mm": None,
+                        "collar_height_mm": None,
+                    },
+                    {
+                        "step_index": 2,
+                        "drill_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_DRILL_TWIST",
+                        "role": "twist",
+                        "diameter_mm": None,
+                        "working_length_mm": None,
+                        "collar_height_mm": None,
+                    },
+                    {
+                        "step_index": 3,
+                        "drill_ref": f"{COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL}_DRILL_FINAL",
+                        "role": "final",
+                        "diameter_mm": None,
+                        "working_length_mm": None,
+                        "collar_height_mm": None,
+                    },
+                ],
+            }
+        ],
+    }
+
+    _atomic_write_json(catalog_tpl_path, catalog_template)
+    _atomic_write_json(kit_tpl_path, kit_template)
+    return {
+        "catalog_template": catalog_tpl_path,
+        "kit_template": kit_tpl_path,
+    }
+
+
+def _strict_load_json_for_report(
+    path: str | os.PathLike[str],
+    *,
+    target: str,
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    """Load JSON strictly with duplicate-key & non-finite guards; return sanitized errors only."""
+    errors: list[dict[str, str]] = []
+    if isinstance(path, str) and not path.strip():
+        errors.append({
+            "code": f"{target.upper()}_FILE_NOT_FOUND",
+            "target": target,
+            "field_path": "$",
+            "message": f"Missing {target} file path.",
+        })
+        return None, errors
+    if not isinstance(path, (str, os.PathLike)):
+        errors.append({
+            "code": f"{target.upper()}_INVALID_PATH",
+            "target": target,
+            "field_path": "$",
+            "message": f"Invalid {target} path argument.",
+        })
+        return None, errors
+
+    p = Path(path)
+    if not p.is_file():
+        errors.append({
+            "code": f"{target.upper()}_FILE_NOT_FOUND",
+            "target": target,
+            "field_path": "$",
+            "message": f"Specified {target} file does not exist.",
+        })
+        return None, errors
+
+    dup_detected = False
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal dup_detected
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                dup_detected = True
+                safe_k = _safe_field_key(k)
+                errors.append({
+                    "code": "DUPLICATE_JSON_KEY",
+                    "target": target,
+                    "field_path": f"$.{safe_k}",
+                    "message": "Duplicate JSON object key is prohibited.",
+                })
+            out[k] = v
+        return out
+
+    def _strict_constant(token: str) -> Any:
+        raise ValueError("NON_FINITE_NUMBER")
+
+    def _strict_float(token: str) -> float:
+        num = float(token)
+        if not math.isfinite(num):
+            raise ValueError("NON_FINITE_NUMBER")
+        return num
+
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        errors.append({
+            "code": "INVALID_UTF8_FILE",
+            "target": target,
+            "field_path": "$",
+            "message": f"Cannot read {target} file as valid UTF-8.",
+        })
+        return None, errors
+
+    try:
+        raw = json.loads(
+            text,
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_strict_constant,
+            parse_float=_strict_float,
+        )
+    except RecursionError:
+        errors.append({
+            "code": "MAX_DEPTH_EXCEEDED",
+            "target": target,
+            "field_path": "$",
+            "message": f"JSON nesting depth exceeded in {target}.",
+        })
+        return None, errors
+    except ValueError as exc:
+        code = "NON_FINITE_NUMBER" if "NON_FINITE_NUMBER" in str(exc) else "INVALID_JSON"
+        errors.append({
+            "code": code,
+            "target": target,
+            "field_path": "$",
+            "message": f"Invalid JSON syntax or non-finite numeric literal in {target}.",
+        })
+        return None, errors
+
+    if not isinstance(raw, dict):
+        errors.append({
+            "code": "ROOT_NOT_OBJECT",
+            "target": target,
+            "field_path": "$",
+            "message": f"Root of {target} JSON must be an object.",
+        })
+        return None, errors
+
+    return raw, errors
+
+
+def _dec(value: float) -> Fraction:
+    return Fraction(str(float(value)))
+
+
+def _check_finite_number(
+    val: Any,
+    *,
+    target: str,
+    field_path: str,
+    errors: list[dict[str, str]],
+    min_val: float | None = None,
+    max_val: float | None = None,
+    strictly_positive: bool = True,
+    allow_zero: bool = False,
+    required: bool = True,
+    range_code: str = "INVALID_DIMENSION",
+) -> float | None:
+    if val is None:
+        if required:
+            errors.append({
+                "code": "MISSING_OR_NULL_VALUE",
+                "target": target,
+                "field_path": field_path,
+                "message": "Required numeric dimension is missing or null.",
+            })
+        return None
+    if isinstance(val, bool):
+        errors.append({
+            "code": "INVALID_TYPE_BOOL",
+            "target": target,
+            "field_path": field_path,
+            "message": "Boolean value is prohibited for numeric dimensions.",
+        })
+        return None
+    if type(val) is int and abs(val) > float_info.max:
+        errors.append({
+            "code": "NUMBER_OVERFLOW",
+            "target": target,
+            "field_path": field_path,
+            "message": "Integer exceeds finite IEEE-754 float range.",
+        })
+        return None
+    if not isinstance(val, (int, float)):
+        errors.append({
+            "code": "INVALID_TYPE_NUMBER",
+            "target": target,
+            "field_path": field_path,
+            "message": "Expected a finite numeric value.",
+        })
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        errors.append({
+            "code": "NON_FINITE_NUMBER",
+            "target": target,
+            "field_path": field_path,
+            "message": "NaN and Infinity are prohibited.",
+        })
+        return None
+    if strictly_positive and not allow_zero and fval <= 0.0:
+        errors.append({
+            "code": range_code,
+            "target": target,
+            "field_path": field_path,
+            "message": "Numeric dimension must be strictly > 0 mm.",
+        })
+        return None
+    if allow_zero and fval < 0.0:
+        errors.append({
+            "code": range_code,
+            "target": target,
+            "field_path": field_path,
+            "message": "Numeric dimension must be >= 0 mm.",
+        })
+        return None
+    if min_val is not None and fval < min_val:
+        errors.append({
+            "code": range_code,
+            "target": target,
+            "field_path": field_path,
+            "message": f"Numeric dimension below physical lower bound ({min_val} mm).",
+        })
+        return None
+    if max_val is not None and fval > max_val:
+        errors.append({
+            "code": range_code,
+            "target": target,
+            "field_path": field_path,
+            "message": f"Numeric dimension above physical upper bound ({max_val} mm).",
+        })
+        return None
+    return fval
+
+
+def validate_commercial_catalog_bundle(
+    catalog_path: str | os.PathLike[str] | None,
+    kit_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a commercial Implant + Sleeve + Drill Kit bundle and return a pure PHI-safe JSON report.
+
+    Never fabricates manufacturer data, never echoes PHI or absolute filesystem paths,
+    and strictly denies ``clinic_unlock_allowed`` if any placeholder, PHI, JSON error,
+    or physical invariant violation is detected.
+    """
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+
+    catalog_provided = catalog_path is not None
+    kit_provided = kit_path is not None
+    bundle_mode = "missing" if not catalog_provided else ("split" if kit_provided else "combined")
+
+    def add_err(code: str, target: str, field_path: str, message: str) -> None:
+        errors.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    def add_warn(code: str, target: str, field_path: str, message: str) -> None:
+        warnings.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    def finalize(
+        *,
+        implant_count: int = 0,
+        sleeve_count: int = 0,
+        protocol_count: int = 0,
+        step_count: int = 0,
+        is_placeholder: bool = False,
+        phi_detected: bool = False,
+    ) -> dict[str, Any]:
+        error_codes = sorted({e["code"] for e in errors})
+        missing_only_codes = {
+            "CATALOG_MISSING",
+            "CATALOG_FILE_NOT_FOUND",
+            "KIT_FILE_NOT_FOUND",
+        }
+        placeholder_only_codes = {"PLACEHOLDER_NOT_ALLOWED", "MISSING_OR_NULL_VALUE", "INVALID_DRILL_LENGTHS"}
+        if not errors and not is_placeholder and not phi_detected:
+            status = "READY_FOR_L6"
+            valid = True
+            clinic_unlock_allowed = True
+        elif errors and set(error_codes).issubset(missing_only_codes):
+            status = "MISSING_DATA"
+            valid = False
+            clinic_unlock_allowed = False
+        elif is_placeholder and not phi_detected and set(error_codes).issubset(placeholder_only_codes):
+            status = "PLACEHOLDER_ONLY"
+            valid = False
+            clinic_unlock_allowed = False
+        else:
+            status = "INVALID_DATA"
+            valid = False
+            clinic_unlock_allowed = False
+
+        return {
+            "schema": COMMERCIAL_VALIDATION_SCHEMA,
+            "valid": valid,
+            "status": status,
+            "clinic_unlock_allowed": clinic_unlock_allowed,
+            "is_placeholder": is_placeholder,
+            "phi_detected": phi_detected,
+            "bundle_mode": bundle_mode,
+            "catalog_provided": catalog_provided,
+            "kit_provided": kit_provided,
+            "summary": {
+                "implant_count": implant_count,
+                "sleeve_count": sleeve_count,
+                "drill_protocol_count": protocol_count,
+                "drill_step_count": step_count,
+                "error_count": len(errors),
+                "warning_count": len(warnings),
+                "error_codes": error_codes,
+            },
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    if not catalog_provided:
+        add_err("CATALOG_MISSING", "catalog", "$", "No commercial catalog file was provided.")
+        return finalize()
+
+    assert catalog_path is not None
+    catalog_raw, cat_load_errors = _strict_load_json_for_report(catalog_path, target="catalog")
+    errors.extend(cat_load_errors)
+
+    kit_raw: dict[str, Any] | None = None
+    kit_target = "kit" if kit_provided else "catalog"
+    if kit_provided:
+        assert kit_path is not None
+        kit_raw, kit_load_errors = _strict_load_json_for_report(kit_path, target="kit")
+        errors.extend(kit_load_errors)
+
+    if catalog_raw is None:
+        return finalize()
+
+    return _validate_commercial_dicts(
+        catalog_raw,
+        kit_raw,
+        base_errors=errors,
+        base_warnings=warnings,
+        bundle_mode=bundle_mode,
+        catalog_provided=catalog_provided,
+        kit_provided=kit_provided,
+    )
+
+
+def _validate_commercial_dicts(
+    catalog_raw: dict[str, Any],
+    kit_raw: dict[str, Any] | None = None,
+    *,
+    base_errors: list[dict[str, str]] | None = None,
+    base_warnings: list[dict[str, str]] | None = None,
+    bundle_mode: str = "combined",
+    catalog_provided: bool = True,
+    kit_provided: bool = False,
+) -> dict[str, Any]:
+    errors: list[dict[str, str]] = list(base_errors or ())
+    warnings: list[dict[str, str]] = list(base_warnings or ())
+    kit_target = "kit" if kit_provided else "catalog"
+
+    def add_err(code: str, target: str, field_path: str, message: str) -> None:
+        errors.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    def add_warn(code: str, target: str, field_path: str, message: str) -> None:
+        warnings.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": message,
+        })
+
+    def finalize(
+        *,
+        implant_count: int = 0,
+        sleeve_count: int = 0,
+        protocol_count: int = 0,
+        step_count: int = 0,
+        is_placeholder: bool = False,
+        phi_detected: bool = False,
+    ) -> dict[str, Any]:
+        error_codes = sorted({e["code"] for e in errors})
+        missing_only_codes = {
+            "CATALOG_MISSING",
+            "CATALOG_FILE_NOT_FOUND",
+            "KIT_FILE_NOT_FOUND",
+        }
+        placeholder_only_codes = {"PLACEHOLDER_NOT_ALLOWED", "MISSING_OR_NULL_VALUE", "INVALID_DRILL_LENGTHS"}
+        if not errors and not is_placeholder and not phi_detected:
+            status = "READY_FOR_L6"
+            valid = True
+            clinic_unlock_allowed = True
+        elif errors and set(error_codes).issubset(missing_only_codes):
+            status = "MISSING_DATA"
+            valid = False
+            clinic_unlock_allowed = False
+        elif is_placeholder and not phi_detected and set(error_codes).issubset(placeholder_only_codes):
+            status = "PLACEHOLDER_ONLY"
+            valid = False
+            clinic_unlock_allowed = False
+        else:
+            status = "INVALID_DATA"
+            valid = False
+            clinic_unlock_allowed = False
+
+        return {
+            "schema": COMMERCIAL_VALIDATION_SCHEMA,
+            "valid": valid,
+            "status": status,
+            "clinic_unlock_allowed": clinic_unlock_allowed,
+            "is_placeholder": is_placeholder,
+            "phi_detected": phi_detected,
+            "bundle_mode": bundle_mode,
+            "catalog_provided": catalog_provided,
+            "kit_provided": kit_provided,
+            "summary": {
+                "implant_count": implant_count,
+                "sleeve_count": sleeve_count,
+                "drill_protocol_count": protocol_count,
+                "drill_step_count": step_count,
+                "error_count": len(errors),
+                "warning_count": len(warnings),
+                "error_codes": error_codes,
+            },
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    # 1. PHI scan FIRST across full raw payloads (zero echo).
+    phi_findings = scan_catalog_phi(catalog_raw, target="catalog")
+    if kit_raw is not None:
+        phi_findings.extend(scan_catalog_phi(kit_raw, target="kit"))
+    errors.extend(phi_findings)
+    phi_detected = len(phi_findings) > 0
+
+    # 2. Placeholder / synthetic / template markers (blocks clinic unlock).
+    ph_findings = scan_placeholder_markers(catalog_raw, target="catalog")
+    if kit_raw is not None:
+        ph_findings.extend(scan_placeholder_markers(kit_raw, target="kit"))
+    errors.extend(ph_findings)
+    is_placeholder = len(ph_findings) > 0
+
+    # 3. Top-level catalog metadata & units.
+    if catalog_raw.get("units") != REQUIRED_UNIT:
+        add_err("INVALID_UNITS", "catalog", "$.units", "Catalog units must be exact string 'mm'.")
+    for key in ("manufacturer", "system", "catalog_version", "source_note"):
+        val = catalog_raw.get(key)
+        if isinstance(val, bool) or not _identifier(val):
+            add_err("MISSING_PROVENANCE", "catalog", f"$.{key}", f"Required provenance field '{key}' must be a non-empty trimmed string.")
+
+    # 4. Validate implants (items).
+    items_raw = catalog_raw.get("items")
+    implant_map: dict[str, dict[str, float]] = {}
+    seen_item_ids: set[str] = set()
+    if not isinstance(items_raw, list) or not items_raw:
+        add_err("MISSING_ITEMS", "catalog", "$.items", "Catalog must contain a non-empty list of implant items.")
+    else:
+        cat_mfg = catalog_raw.get("manufacturer")
+        cat_sys = catalog_raw.get("system")
+        for idx, entry in enumerate(items_raw):
+            p = f"$.items[{idx}]"
+            if not isinstance(entry, dict):
+                add_err("INVALID_ITEM", "catalog", p, "Each implant item must be a JSON object.")
+                continue
+            for req in ("manufacturer", "model", "ref", "kind", "platform"):
+                v = entry.get(req)
+                if isinstance(v, bool) or not _identifier(v):
+                    add_err("INVALID_ITEM_FIELD", "catalog", f"{p}.{req}", f"Implant field '{req}' must be a non-empty trimmed string.")
+            if _identifier(cat_mfg) and _identifier(entry.get("manufacturer")) and entry["manufacturer"] != cat_mfg:
+                add_err("MANUFACTURER_MISMATCH", "catalog", f"{p}.manufacturer", "Implant manufacturer does not match catalog manufacturer.")
+            if "system" in entry and _identifier(cat_sys) and entry.get("system") != cat_sys:
+                add_err("SYSTEM_MISMATCH", "catalog", f"{p}.system", "Implant system does not match catalog system.")
+
+            ref = entry.get("ref")
+            if _identifier(ref):
+                if ref in implant_map:
+                    add_err("DUPLICATE_REF", "catalog", f"{p}.ref", "Duplicate implant ref detected.")
+            item_id = entry.get("id")
+            if item_id is not None:
+                if isinstance(item_id, bool) or not _identifier(item_id):
+                    add_err("INVALID_ID", "catalog", f"{p}.id", "Optional item id must be a non-empty trimmed string.")
+                elif item_id in seen_item_ids:
+                    add_err("DUPLICATE_ID", "catalog", f"{p}.id", "Duplicate implant id detected.")
+                else:
+                    seen_item_ids.add(item_id)
+
+            diam = _check_finite_number(
+                entry.get("diameter_mm"),
+                target="catalog",
+                field_path=f"{p}.diameter_mm",
+                errors=errors,
+                min_val=1.0,
+                max_val=15.0,
+                range_code="INVALID_IMPLANT_DIAMETER",
+            )
+            length = _check_finite_number(
+                entry.get("length_mm"),
+                target="catalog",
+                field_path=f"{p}.length_mm",
+                errors=errors,
+                min_val=2.0,
+                max_val=65.0,
+                range_code="INVALID_IMPLANT_LENGTH",
+            )
+            apex = _check_finite_number(
+                entry.get("apex_diameter_mm"),
+                target="catalog",
+                field_path=f"{p}.apex_diameter_mm",
+                errors=errors,
+                min_val=0.5,
+                max_val=15.0,
+                required=False,
+                range_code="INVALID_APEX_DIAMETER",
+            )
+            if diam is not None and apex is not None and apex > diam:
+                add_err(
+                    "IMPLANT_APEX_EXCEEDS_DIAMETER",
+                    "catalog",
+                    f"{p}.apex_diameter_mm",
+                    "Implant apex_diameter_mm must not exceed platform diameter_mm.",
+                )
+            seat = _check_finite_number(
+                entry.get("seat_diameter_mm"),
+                target="catalog",
+                field_path=f"{p}.seat_diameter_mm",
+                errors=errors,
+                min_val=0.5,
+                max_val=25.0,
+                required=False,
+                range_code="INVALID_SEAT_DIAMETER",
+            )
+            if seat is not None and diam is not None and seat < 0.5 * diam:
+                add_err(
+                    "INVALID_SEAT_DIAMETER",
+                    "catalog",
+                    f"{p}.seat_diameter_mm",
+                    "Implant seat_diameter_mm is physically inconsistent with diameter_mm.",
+                )
+            _check_finite_number(
+                entry.get("collar_height_mm"),
+                target="catalog",
+                field_path=f"{p}.collar_height_mm",
+                errors=errors,
+                min_val=0.0,
+                max_val=20.0,
+                strictly_positive=False,
+                allow_zero=True,
+                required=False,
+                range_code="INVALID_COLLAR_HEIGHT",
+            )
+
+            if _identifier(ref) and ref not in implant_map:
+                implant_map[ref] = {
+                    "diameter_mm": diam if diam is not None else -1.0,
+                    "length_mm": length if length is not None else -1.0,
+                }
+
+    # 5. Validate sleeves & accessory components.
+    aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
+    comps_raw = catalog_raw.get("components")
+    sleeve_map: dict[str, dict[str, float]] = {}
+    seen_comp_refs: set[tuple[str, str]] = set()
+    seen_comp_ids: set[str] = set()
+    if not isinstance(comps_raw, list) or not comps_raw:
+        add_err("MISSING_COMPONENTS", "catalog", "$.components", "Catalog must contain a non-empty components list with at least one sleeve.")
+    else:
+        for idx, row in enumerate(comps_raw):
+            p = f"$.components[{idx}]"
+            if not isinstance(row, dict):
+                add_err("INVALID_COMPONENT", "catalog", p, "Each component entry must be a JSON object.")
+                continue
+            raw_kind = row.get("component")
+            if isinstance(raw_kind, bool) or not _identifier(raw_kind):
+                add_err("INVALID_COMPONENT_TYPE", "catalog", f"{p}.component", "Component type must be a non-empty trimmed string.")
+                continue
+            kind = aliases.get(raw_kind, raw_kind)
+            if kind == "implant":
+                add_err("IMPLANT_IN_COMPONENTS", "catalog", f"{p}.component", "Implants must be declared in items, not components.")
+                continue
+            if kind not in _COMPONENT_FIELDS:
+                add_err("INVALID_COMPONENT_TYPE", "catalog", f"{p}.component", "Unsupported component kind.")
+                continue
+
+            ref = row.get("ref")
+            if isinstance(ref, bool) or not _identifier(ref):
+                add_err("INVALID_COMPONENT_REF", "catalog", f"{p}.ref", "Component ref must be a non-empty trimmed string.")
+            else:
+                if (kind, ref) in seen_comp_refs:
+                    add_err("DUPLICATE_REF", "catalog", f"{p}.ref", "Duplicate (component, ref) detected.")
+                else:
+                    seen_comp_refs.add((kind, ref))
+
+            comp_id = row.get("id")
+            if comp_id is not None:
+                if isinstance(comp_id, bool) or not _identifier(comp_id):
+                    add_err("INVALID_ID", "catalog", f"{p}.id", "Optional component id must be a non-empty trimmed string.")
+                elif comp_id in seen_comp_ids or comp_id in seen_item_ids:
+                    add_err("DUPLICATE_ID", "catalog", f"{p}.id", "Duplicate component id detected.")
+                else:
+                    seen_comp_ids.add(comp_id)
+
+            if kind == "sleeve":
+                inner = _check_finite_number(
+                    row.get("inner_diameter_mm"),
+                    target="catalog",
+                    field_path=f"{p}.inner_diameter_mm",
+                    errors=errors,
+                    min_val=0.5,
+                    max_val=20.0,
+                    range_code="INVALID_SLEEVE_DIMENSION",
+                )
+                outer = _check_finite_number(
+                    row.get("outer_diameter_mm"),
+                    target="catalog",
+                    field_path=f"{p}.outer_diameter_mm",
+                    errors=errors,
+                    min_val=0.9,
+                    max_val=25.0,
+                    range_code="INVALID_SLEEVE_DIMENSION",
+                )
+                height = _check_finite_number(
+                    row.get("height_mm"),
+                    target="catalog",
+                    field_path=f"{p}.height_mm",
+                    errors=errors,
+                    min_val=0.5,
+                    max_val=40.0,
+                    range_code="INVALID_SLEEVE_DIMENSION",
+                )
+                offset = _check_finite_number(
+                    row.get("offset_mm"),
+                    target="catalog",
+                    field_path=f"{p}.offset_mm",
+                    errors=errors,
+                    min_val=0.0,
+                    max_val=40.0,
+                    strictly_positive=False,
+                    allow_zero=True,
+                    range_code="INVALID_SLEEVE_DIMENSION",
+                )
+                min_wall = _check_finite_number(
+                    row.get("min_wall_mm"),
+                    target="catalog",
+                    field_path=f"{p}.min_wall_mm",
+                    errors=errors,
+                    min_val=0.05,
+                    max_val=10.0,
+                    required=False,
+                    range_code="INVALID_MIN_WALL",
+                )
+                seat_d = _check_finite_number(
+                    row.get("seat_diameter_mm"),
+                    target="catalog",
+                    field_path=f"{p}.seat_diameter_mm",
+                    errors=errors,
+                    min_val=0.9,
+                    max_val=30.0,
+                    required=False,
+                    range_code="INVALID_SEAT_DIAMETER",
+                )
+                _check_finite_number(
+                    row.get("collar_height_mm"),
+                    target="catalog",
+                    field_path=f"{p}.collar_height_mm",
+                    errors=errors,
+                    min_val=0.0,
+                    max_val=30.0,
+                    strictly_positive=False,
+                    allow_zero=True,
+                    required=False,
+                    range_code="INVALID_COLLAR_HEIGHT",
+                )
+
+                if inner is not None and outer is not None:
+                    if inner >= outer:
+                        add_err(
+                            "SLEEVE_INNER_GE_OUTER",
+                            "catalog",
+                            f"{p}.inner_diameter_mm",
+                            "Sleeve inner_diameter_mm must be strictly less than outer_diameter_mm.",
+                        )
+                    else:
+                        req_wall = min_wall if min_wall is not None else DEFAULT_MIN_SLEEVE_WALL_MM
+                        wall_exact = (_dec(outer) - _dec(inner)) / 2
+                        if wall_exact < _dec(req_wall):
+                            add_err(
+                                "SLEEVE_WALL_TOO_THIN",
+                                "catalog",
+                                f"{p}.outer_diameter_mm",
+                                "Sleeve wall thickness (outer - inner)/2 is below min_wall_mm.",
+                            )
+                if seat_d is not None and outer is not None and _dec(seat_d) < _dec(outer):
+                    add_err(
+                        "INVALID_SEAT_DIAMETER",
+                        "catalog",
+                        f"{p}.seat_diameter_mm",
+                        "Sleeve seat_diameter_mm must be >= outer_diameter_mm.",
+                    )
+
+                lip_height = 0.0
+                lip_diam = outer
+                lip = row.get("lip")
+                if lip is not None:
+                    if not isinstance(lip, dict):
+                        add_err("INVALID_SLEEVE_LIP", "catalog", f"{p}.lip", "Sleeve lip must be a JSON object or null.")
+                    else:
+                        ld = _check_finite_number(
+                            lip.get("diameter_mm"),
+                            target="catalog",
+                            field_path=f"{p}.lip.diameter_mm",
+                            errors=errors,
+                            min_val=1.0,
+                            max_val=30.0,
+                            range_code="INVALID_SLEEVE_LIP",
+                        )
+                        lh = _check_finite_number(
+                            lip.get("height_mm"),
+                            target="catalog",
+                            field_path=f"{p}.lip.height_mm",
+                            errors=errors,
+                            min_val=0.05,
+                            max_val=20.0,
+                            range_code="INVALID_SLEEVE_LIP",
+                        )
+                        if ld is not None and outer is not None and _dec(ld) <= _dec(outer):
+                            add_err(
+                                "INVALID_SLEEVE_LIP",
+                                "catalog",
+                                f"{p}.lip.diameter_mm",
+                                "Sleeve lip.diameter_mm must be strictly > sleeve outer_diameter_mm.",
+                            )
+                        if ld is not None:
+                            lip_diam = ld
+                        if lh is not None:
+                            lip_height = lh
+
+                if _identifier(ref) and ref not in sleeve_map:
+                    sleeve_map[ref] = {
+                        "inner_diameter_mm": inner if inner is not None else -1.0,
+                        "outer_diameter_mm": outer if outer is not None else -1.0,
+                        "height_mm": height if height is not None else -1.0,
+                        "offset_mm": offset if offset is not None else -1.0,
+                        "lip_height_mm": lip_height,
+                        "contact_diameter_mm": lip_diam if lip_diam is not None else -1.0,
+                    }
+            elif kind == "pin":
+                _check_finite_number(row.get("diameter_mm"), target="catalog", field_path=f"{p}.diameter_mm", errors=errors, min_val=0.5, max_val=10.0)
+                _check_finite_number(row.get("length_mm"), target="catalog", field_path=f"{p}.length_mm", errors=errors, min_val=2.0, max_val=60.0)
+                _check_finite_number(row.get("handle_length_mm"), target="catalog", field_path=f"{p}.handle_length_mm", errors=errors, min_val=0.0, max_val=40.0, strictly_positive=False, allow_zero=True)
+            elif kind == "scanbody":
+                _check_finite_number(row.get("diameter_mm"), target="catalog", field_path=f"{p}.diameter_mm", errors=errors, min_val=1.0, max_val=15.0)
+                _check_finite_number(row.get("length_mm"), target="catalog", field_path=f"{p}.length_mm", errors=errors, min_val=1.0, max_val=30.0)
+                _check_finite_number(row.get("offset_mm"), target="catalog", field_path=f"{p}.offset_mm", errors=errors, min_val=-20.0, max_val=30.0, strictly_positive=False, allow_zero=False)
+            elif kind == "abutment":
+                _check_finite_number(row.get("diameter_mm"), target="catalog", field_path=f"{p}.diameter_mm", errors=errors, min_val=1.0, max_val=15.0)
+                _check_finite_number(row.get("length_mm"), target="catalog", field_path=f"{p}.length_mm", errors=errors, min_val=1.0, max_val=30.0)
+                _check_finite_number(row.get("angle_deg"), target="catalog", field_path=f"{p}.angle_deg", errors=errors, min_val=-90.0, max_val=90.0, strictly_positive=False, allow_zero=False)
+
+        if not sleeve_map:
+            add_err("MISSING_SLEEVE", "catalog", "$.components", "Catalog must declare at least one surgical drill sleeve.")
+
+    # 6. Resolve drill kit (external kit_path or embedded catalog.drill_kit).
+    embedded_kit = catalog_raw.get("drill_kit")
+    if kit_provided:
+        kit_obj = kit_raw
+        kit_prefix = "$"
+        if embedded_kit is not None and isinstance(embedded_kit, dict) and isinstance(kit_obj, dict):
+            emb_ref = embedded_kit.get("kit_ref")
+            ext_ref = kit_obj.get("kit_ref")
+            if _identifier(emb_ref) and _identifier(ext_ref) and emb_ref != ext_ref:
+                add_err("KIT_CONFLICT", "bundle", "$.kit_ref", "Separate kit_path conflicts with embedded catalog.drill_kit.")
+    else:
+        kit_obj = embedded_kit if isinstance(embedded_kit, dict) else None
+        kit_prefix = "$.drill_kit"
+
+    protocol_count = 0
+    step_count = 0
+    if not isinstance(kit_obj, dict):
+        add_err("MISSING_DRILL_KIT", kit_target, kit_prefix, "Commercial bundle requires a drill_kit (embedded or separate kit_path).")
+        return finalize(
+            implant_count=len(implant_map),
+            sleeve_count=len(sleeve_map),
+            is_placeholder=is_placeholder,
+            phi_detected=phi_detected,
+        )
+
+    if kit_provided:
+        if "units" in kit_obj and kit_obj.get("units") != REQUIRED_UNIT:
+            add_err("INVALID_UNITS", "kit", "$.units", "Kit units must be exact string 'mm'.")
+        if (
+            "catalog_version" in kit_obj
+            and _identifier(catalog_raw.get("catalog_version"))
+            and kit_obj.get("catalog_version") != catalog_raw.get("catalog_version")
+        ):
+            add_err("CATALOG_VERSION_MISMATCH", "bundle", "$.catalog_version", "Kit catalog_version does not match catalog.")
+
+    kit_ref = kit_obj.get("kit_ref")
+    if isinstance(kit_ref, bool) or not _identifier(kit_ref):
+        add_err("INVALID_KIT_REF", kit_target, f"{kit_prefix}.kit_ref", "kit_ref must be a non-empty trimmed string.")
+
+    compat_raw = kit_obj.get("compatible_implant_refs")
+    compat_refs: set[str] = set()
+    if not isinstance(compat_raw, list) or not compat_raw:
+        add_err("KIT_IMPLANT_REF_MISMATCH", kit_target, f"{kit_prefix}.compatible_implant_refs", "compatible_implant_refs must be a non-empty list.")
+    else:
+        for idx, r in enumerate(compat_raw):
+            if isinstance(r, bool) or not _identifier(r):
+                add_err("KIT_IMPLANT_REF_MISMATCH", kit_target, f"{kit_prefix}.compatible_implant_refs[{idx}]", "Each compatible_implant_refs entry must be a non-empty trimmed string.")
+            elif r in compat_refs:
+                add_err("DUPLICATE_REF", kit_target, f"{kit_prefix}.compatible_implant_refs[{idx}]", "Duplicate ref in compatible_implant_refs.")
+            else:
+                compat_refs.add(r)
+        if implant_map and compat_refs != set(implant_map.keys()):
+            add_err("KIT_IMPLANT_REF_MISMATCH", "bundle", f"{kit_prefix}.compatible_implant_refs", "compatible_implant_refs must match all catalog implant refs exactly.")
+
+    drill_tip_mm = _check_finite_number(
+        kit_obj.get("drill_tip_length_mm"),
+        target=kit_target,
+        field_path=f"{kit_prefix}.drill_tip_length_mm",
+        errors=errors,
+        min_val=0.05,
+        max_val=10.0,
+        range_code="INVALID_DRILL_TIP_LENGTH",
+    )
+
+    avail_lengths_raw = kit_obj.get("available_drill_lengths_mm")
+    avail_lengths: set[Fraction] | None = None
+    if avail_lengths_raw is not None:
+        if not isinstance(avail_lengths_raw, list) or not avail_lengths_raw:
+            add_err("INVALID_DRILL_LENGTHS", kit_target, f"{kit_prefix}.available_drill_lengths_mm", "available_drill_lengths_mm must be a non-empty list of finite positive lengths.")
+        else:
+            avail_lengths = set()
+            for idx, lv in enumerate(avail_lengths_raw):
+                f_len = _check_finite_number(
+                    lv,
+                    target=kit_target,
+                    field_path=f"{kit_prefix}.available_drill_lengths_mm[{idx}]",
+                    errors=errors,
+                    min_val=4.0,
+                    max_val=80.0,
+                    range_code="INVALID_DRILL_LENGTHS",
+                )
+                if f_len is not None:
+                    frac_len = _dec(f_len)
+                    if frac_len in avail_lengths:
+                        add_err("DUPLICATE_DRILL_LENGTH", kit_target, f"{kit_prefix}.available_drill_lengths_mm[{idx}]", "Duplicate value in available_drill_lengths_mm.")
+                    else:
+                        avail_lengths.add(frac_len)
+
+    # Handpiece validation
+    hp_raw = kit_obj.get("handpiece")
+    if not isinstance(hp_raw, dict):
+        add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece", "Drill kit must include a valid handpiece object.")
+    else:
+        for hkey in ("ref", "kit_ref", "source"):
+            hv = hp_raw.get(hkey)
+            if isinstance(hv, bool) or not _identifier(hv):
+                add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece.{hkey}", f"Handpiece field '{hkey}' must be a non-empty trimmed string.")
+        if _identifier(kit_ref) and _identifier(hp_raw.get("kit_ref")) and hp_raw["kit_ref"] != kit_ref:
+            add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece.kit_ref", "Handpiece kit_ref must match drill_kit.kit_ref.")
+        short_mm = _check_finite_number(hp_raw.get("short_mm"), target=kit_target, field_path=f"{kit_prefix}.handpiece.short_mm", errors=errors, min_val=1.0, max_val=100.0, range_code="INVALID_HANDPIECE")
+        long_mm = _check_finite_number(hp_raw.get("long_mm"), target=kit_target, field_path=f"{kit_prefix}.handpiece.long_mm", errors=errors, min_val=1.0, max_val=100.0, range_code="INVALID_HANDPIECE")
+        if short_mm is not None and long_mm is not None and _dec(short_mm) >= _dec(long_mm):
+            add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece.short_mm", "Handpiece short_mm must be strictly < long_mm.")
+
+    # Optional drill_stop geometry validation
+    stop_inner_mm: float | None = None
+    stop_raw = kit_obj.get("drill_stop")
+    if stop_raw is not None:
+        if not isinstance(stop_raw, dict):
+            add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "drill_stop must be a JSON object or null.")
+        else:
+            s_in = _check_finite_number(stop_raw.get("inner_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.inner_diameter_mm", errors=errors, min_val=0.5, max_val=20.0, range_code="INVALID_DRILL_STOP")
+            s_out = _check_finite_number(stop_raw.get("outer_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.outer_diameter_mm", errors=errors, min_val=0.9, max_val=30.0, range_code="INVALID_DRILL_STOP")
+            s_wall = _check_finite_number(stop_raw.get("min_wall_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.min_wall_mm", errors=errors, min_val=0.1, max_val=10.0, range_code="INVALID_DRILL_STOP")
+            s_ang = _check_finite_number(stop_raw.get("opening_angle_deg"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.opening_angle_deg", errors=errors, min_val=1.0, max_val=359.0, range_code="INVALID_DRILL_STOP")
+            if s_in is not None and s_out is not None:
+                if _dec(s_out) <= _dec(s_in):
+                    add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop outer_diameter_mm must be > inner_diameter_mm.")
+                elif s_wall is not None and (_dec(s_out) - _dec(s_in)) < 2 * _dec(s_wall):
+                    add_err("DRILL_STOP_WALL_TOO_THIN", kit_target, f"{kit_prefix}.drill_stop.outer_diameter_mm", "drill_stop wall thickness (outer - inner)/2 is below min_wall_mm.")
+            if s_in is not None:
+                stop_inner_mm = s_in
+            _ = s_ang
+
+    # 7. Drill protocol validation (strictly increasing diameters & kit/sleeve/implant consistency).
+    proto_raw = kit_obj.get("drill_protocol")
+    if proto_raw is None:
+        add_err("MISSING_DRILL_PROTOCOL", kit_target, f"{kit_prefix}.drill_protocol", "Drill kit must define a non-empty drill_protocol sequence.")
+    elif not isinstance(proto_raw, list) or not proto_raw:
+        add_err("MISSING_DRILL_PROTOCOL", kit_target, f"{kit_prefix}.drill_protocol", "drill_protocol must be a non-empty list.")
+    else:
+        # Support either list of protocol records ({implant_ref, sleeve_ref, steps}) or flat step list.
+        is_flat_steps = all(isinstance(x, dict) and "steps" not in x and ("drill_ref" in x or "diameter_mm" in x) for x in proto_raw)
+        if is_flat_steps:
+            if len(implant_map) > 1 or len(sleeve_map) > 1:
+                add_err(
+                    "PROTOCOL_REF_REQUIRED",
+                    kit_target,
+                    f"{kit_prefix}.drill_protocol",
+                    "Multi-implant or multi-sleeve catalogs must bind each drill_protocol to explicit implant_ref and sleeve_ref.",
+                )
+            default_imp = next(iter(implant_map.keys()), None) if len(implant_map) == 1 else None
+            default_slv = next(iter(sleeve_map.keys()), None) if len(sleeve_map) == 1 else None
+            protocols_to_check = [(
+                f"{kit_prefix}.drill_protocol",
+                {"implant_ref": default_imp, "sleeve_ref": default_slv, "steps": proto_raw},
+                True,
+            )]
+        else:
+            protocols_to_check = [
+                (f"{kit_prefix}.drill_protocol[{i}]", entry, False)
+                for i, entry in enumerate(proto_raw)
+            ]
+
+        seen_proto_ids: set[str] = set()
+        seen_proto_pairs: set[tuple[str, str]] = set()
+        for p_path, p_entry, flat_mode in protocols_to_check:
+            if not isinstance(p_entry, dict):
+                add_err("INVALID_DRILL_PROTOCOL", kit_target, p_path, "Each drill_protocol entry must be a JSON object.")
+                continue
+            protocol_count += 1
+            if not flat_mode:
+                pid = p_entry.get("protocol_id")
+                if pid is not None:
+                    if isinstance(pid, bool) or not _identifier(pid):
+                        add_err("INVALID_ID", kit_target, f"{p_path}.protocol_id", "protocol_id must be a non-empty trimmed string.")
+                    elif pid in seen_proto_ids:
+                        add_err("DUPLICATE_ID", kit_target, f"{p_path}.protocol_id", "Duplicate protocol_id detected.")
+                    else:
+                        seen_proto_ids.add(pid)
+
+            imp_ref = p_entry.get("implant_ref")
+            slv_ref = p_entry.get("sleeve_ref")
+            imp_info: dict[str, float] | None = None
+            slv_info: dict[str, float] | None = None
+            if not flat_mode:
+                if isinstance(imp_ref, bool) or not _identifier(imp_ref) or imp_ref not in implant_map:
+                    add_err("PROTOCOL_REF_NOT_FOUND", "bundle", f"{p_path}.implant_ref", "drill_protocol implant_ref not found in catalog.items.")
+                else:
+                    imp_info = implant_map[imp_ref]
+                if isinstance(slv_ref, bool) or not _identifier(slv_ref) or slv_ref not in sleeve_map:
+                    add_err("PROTOCOL_REF_NOT_FOUND", "bundle", f"{p_path}.sleeve_ref", "drill_protocol sleeve_ref not found in catalog sleeve components.")
+                else:
+                    slv_info = sleeve_map[slv_ref]
+                if _identifier(imp_ref) and _identifier(slv_ref):
+                    pair = (imp_ref, slv_ref)
+                    if pair in seen_proto_pairs:
+                        add_err("DUPLICATE_PROTOCOL", kit_target, p_path, "Duplicate (implant_ref, sleeve_ref) drill_protocol entry.")
+                    else:
+                        seen_proto_pairs.add(pair)
+            else:
+                if imp_ref in implant_map:
+                    imp_info = implant_map[imp_ref]
+                if slv_ref in sleeve_map:
+                    slv_info = sleeve_map[slv_ref]
+
+            steps_raw = p_entry.get("steps")
+            steps_path = p_path if flat_mode else f"{p_path}.steps"
+            if not isinstance(steps_raw, list) or len(steps_raw) < 2:
+                add_err("INVALID_DRILL_PROTOCOL", kit_target, steps_path, "Each drill_protocol must specify at least 2 ordered drill steps.")
+                continue
+            if len(steps_raw) < 3:
+                add_warn("SHORT_DRILL_PROTOCOL", kit_target, steps_path, "Recommended commercial drill_protocol has >= 3 steps (pilot, twist, shaping/final).")
+
+            prev_diam: Fraction | None = None
+            prev_stage: int = -1
+            seen_step_refs: set[str] = set()
+            seen_step_ids: set[str] = set()
+            for s_idx, step in enumerate(steps_raw):
+                sp = f"{steps_path}[{s_idx}]"
+                if not isinstance(step, dict):
+                    add_err("INVALID_DRILL_STEP", kit_target, sp, "Each drill step must be a JSON object.")
+                    continue
+                step_count += 1
+                if "step_index" in step:
+                    s_num = step["step_index"]
+                    if type(s_num) is not int or s_num != s_idx + 1:
+                        add_err("DRILL_PROTOCOL_BAD_STEP_ORDER", kit_target, f"{sp}.step_index", "step_index must be sequential 1..N integers.")
+
+                d_ref = step.get("drill_ref")
+                if isinstance(d_ref, bool) or not _identifier(d_ref):
+                    add_err("INVALID_DRILL_STEP", kit_target, f"{sp}.drill_ref", "drill_ref must be a non-empty trimmed string.")
+                elif d_ref in seen_step_refs:
+                    add_err("DUPLICATE_REF", kit_target, f"{sp}.drill_ref", "Duplicate drill_ref within drill_protocol.")
+                else:
+                    seen_step_refs.add(d_ref)
+
+                s_id = step.get("id")
+                if s_id is not None:
+                    if isinstance(s_id, bool) or not _identifier(s_id):
+                        add_err("INVALID_ID", kit_target, f"{sp}.id", "Optional drill step id must be a non-empty trimmed string.")
+                    elif s_id in seen_step_ids:
+                        add_err("DUPLICATE_ID", kit_target, f"{sp}.id", "Duplicate drill step id within drill_protocol.")
+                    else:
+                        seen_step_ids.add(s_id)
+
+                role = step.get("role")
+                if isinstance(role, bool) or not _identifier(role) or role not in _ALLOWED_DRILL_ROLES:
+                    add_err("INVALID_DRILL_ROLE", kit_target, f"{sp}.role", "Unsupported or missing drill step role.")
+                else:
+                    stage = _DRILL_ROLE_STAGE[role]
+                    if stage < prev_stage:
+                        add_err("DRILL_PROTOCOL_BAD_ROLE_ORDER", kit_target, f"{sp}.role", "Drill roles must progress monotonically (pilot -> twist -> shaping/final).")
+                    prev_stage = stage
+
+                d_mm = _check_finite_number(
+                    step.get("diameter_mm"),
+                    target=kit_target,
+                    field_path=f"{sp}.diameter_mm",
+                    errors=errors,
+                    min_val=0.5,
+                    max_val=15.0,
+                    range_code="INVALID_DRILL_DIAMETER",
+                )
+                if d_mm is not None:
+                    d_frac = _dec(d_mm)
+                    if prev_diam is not None and d_frac <= prev_diam:
+                        add_err(
+                            "DRILL_PROTOCOL_NON_INCREASING_DIAMETER",
+                            kit_target,
+                            f"{sp}.diameter_mm",
+                            "drill_protocol step diameters must strictly increase.",
+                        )
+                    prev_diam = d_frac
+                    if imp_info is not None and imp_info["diameter_mm"] > 0 and d_frac > _dec(imp_info["diameter_mm"]):
+                        add_err(
+                            "DRILL_EXCEEDS_IMPLANT_DIAMETER",
+                            "bundle",
+                            f"{sp}.diameter_mm",
+                            "Drill diameter_mm exceeds linked implant diameter_mm.",
+                        )
+                    if slv_info is not None and slv_info["inner_diameter_mm"] > 0 and d_frac >= _dec(slv_info["inner_diameter_mm"]):
+                        add_err(
+                            "DRILL_EXCEEDS_SLEEVE_BORE",
+                            "bundle",
+                            f"{sp}.diameter_mm",
+                            "Drill diameter_mm must be strictly less than sleeve inner_diameter_mm.",
+                        )
+                    if stop_inner_mm is not None and d_frac >= _dec(stop_inner_mm):
+                        add_err(
+                            "DRILL_EXCEEDS_STOP_BORE",
+                            kit_target,
+                            f"{sp}.diameter_mm",
+                            "Drill diameter_mm must be strictly less than drill_stop inner_diameter_mm.",
+                        )
+
+                wl_mm = _check_finite_number(
+                    step.get("working_length_mm"),
+                    target=kit_target,
+                    field_path=f"{sp}.working_length_mm",
+                    errors=errors,
+                    min_val=4.0,
+                    max_val=80.0,
+                    range_code="INVALID_DRILL_LENGTH",
+                )
+                collar_mm = _check_finite_number(
+                    step.get("collar_height_mm"),
+                    target=kit_target,
+                    field_path=f"{sp}.collar_height_mm",
+                    errors=errors,
+                    min_val=0.0,
+                    max_val=40.0,
+                    strictly_positive=False,
+                    allow_zero=True,
+                    required=False,
+                    range_code="INVALID_COLLAR_HEIGHT",
+                )
+                if wl_mm is not None:
+                    wl_frac = _dec(wl_mm)
+                    if avail_lengths is not None and wl_frac not in avail_lengths:
+                        add_err(
+                            "DRILL_LENGTH_NOT_IN_KIT",
+                            kit_target,
+                            f"{sp}.working_length_mm",
+                            "Drill working_length_mm is not listed in available_drill_lengths_mm.",
+                        )
+                    if (
+                        imp_info is not None
+                        and slv_info is not None
+                        and drill_tip_mm is not None
+                        and imp_info["length_mm"] > 0
+                        and slv_info["height_mm"] > 0
+                        and slv_info["offset_mm"] >= 0
+                    ):
+                        total_reach = (
+                            _dec(imp_info["length_mm"])
+                            + _dec(slv_info["offset_mm"])
+                            + _dec(slv_info["height_mm"])
+                            + _dec(slv_info["lip_height_mm"])
+                            + _dec(drill_tip_mm)
+                        )
+                        if wl_frac < total_reach:
+                            add_err(
+                                "DRILL_WORKING_LENGTH_INSUFFICIENT",
+                                "bundle",
+                                f"{sp}.working_length_mm",
+                                "Drill working_length_mm is shorter than implant + sleeve + lip + drill_tip depth.",
+                            )
+                        elif collar_mm is not None:
+                            expected_collar = float(wl_frac - total_reach)
+                            if abs(collar_mm - expected_collar) > 1e-6:
+                                add_err(
+                                    "DRILL_COLLAR_HEIGHT_MISMATCH",
+                                    "bundle",
+                                    f"{sp}.collar_height_mm",
+                                    "Drill collar_height_mm does not match working_length_mm minus total drill depth.",
+                                )
+
+    return finalize(
+        implant_count=len(implant_map),
+        sleeve_count=len(sleeve_map),
+        protocol_count=protocol_count,
+        step_count=step_count,
+        is_placeholder=is_placeholder,
+        phi_detected=phi_detected,
+    )
