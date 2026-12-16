@@ -3160,3 +3160,212 @@ def test_56_r4_p3_1r2_forged_hollow_drain_cavity_invariants_rejected() -> None:
         HollowPrintReadinessQC.validate(qc_sol)
     with pytest.raises(ModelBuilderQCError):
         print_model_and_die_qc_summary(print_qc=qc_sol)
+
+
+# ---------------------------------------------------------------------------
+# V2-90 R5 Regression Tests (Closing FINAL 2 P1 from AUDIT-V290R3: P1-1R3 & P1-2R3)
+# ---------------------------------------------------------------------------
+
+
+def _r5_thick_plinth_hollow_box(
+    bore_profile: Sequence[tuple[float, float]],
+    *,
+    lx: float = 40.0,
+    ly: float = 30.0,
+    lz: float = 30.0,
+    wall: float = 2.0,
+    z_cav0: float = 20.0,
+    z_cav1: float = 28.0,
+    n_seg: int = 24,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed 1-comp hollow box with thick plinth z in [0, z_cav0] and interior cavity z in [z_cav0, z_cav1]."""
+    cx, cy = 0.5 * lx, 0.5 * ly
+    th = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+    dx, dy = np.cos(th), np.sin(th)
+    t_out = np.minimum(
+        np.where(np.abs(dx) > 1e-12, (0.5 * lx) / np.maximum(np.abs(dx), 1e-12), 1e9),
+        np.where(np.abs(dy) > 1e-12, (0.5 * ly) / np.maximum(np.abs(dy), 1e-12), 1e9),
+    )
+    t_in = np.minimum(
+        np.where(np.abs(dx) > 1e-12, (0.5 * lx - wall) / np.maximum(np.abs(dx), 1e-12), 1e9),
+        np.where(np.abs(dy) > 1e-12, (0.5 * ly - wall) / np.maximum(np.abs(dy), 1e-12), 1e9),
+    )
+    ox, oy = cx + t_out * dx, cy + t_out * dy
+    ix, iy = cx + t_in * dx, cy + t_in * dy
+    rings = (
+        [
+            np.column_stack([ox, oy, np.full(n_seg, 0.0)]),
+            np.column_stack([ox, oy, np.full(n_seg, lz)]),
+        ]
+        + [np.column_stack([cx + r * dx, cy + r * dy, np.full(n_seg, z)]) for z, r in bore_profile]
+        + [
+            np.column_stack([ix, iy, np.full(n_seg, z_cav0)]),
+            np.column_stack([ix, iy, np.full(n_seg, z_cav1)]),
+        ]
+    )
+    n_rings = len(rings)
+    v = np.vstack(rings + [np.array([[cx, cy, lz], [cx, cy, z_cav1]], dtype=np.float64)])
+    id_top, id_cceil = n_rings * n_seg, n_rings * n_seg + 1
+    faces: list[list[int]] = []
+    for i in range(n_seg):
+        j = (i + 1) % n_seg
+        faces.append([i, j, n_seg + j])
+        faces.append([i, n_seg + j, n_seg + i])
+        faces.append([n_seg + i, n_seg + j, id_top])
+    chain = [0] + list(range(2, n_rings))
+    for k in range(len(chain) - 1):
+        ra, rb = chain[k], chain[k + 1]
+        for i in range(n_seg):
+            j = (i + 1) % n_seg
+            faces.append([ra * n_seg + i, rb * n_seg + i, rb * n_seg + j])
+            faces.append([ra * n_seg + i, rb * n_seg + j, ra * n_seg + j])
+    last_r = chain[-1]
+    for i in range(n_seg):
+        j = (i + 1) % n_seg
+        faces.append([last_r * n_seg + i, id_cceil, last_r * n_seg + j])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def test_57_r5_p1_1r3_floating_cavity_pinhole_and_funnel_rejected_se3() -> None:
+    # P1-1R3(a): Floating interior-cavity DrainHoleSpec at z=3.55 / 3.5 (axis=None OR horizontal (1,0,0))
+    # inside 40x30x20 hollow box (wall=2.0) with ONLY 0.1 mm / 0.01 mm pinhole or 3.0->0.1 mm funnel -> FAIL (7/7 SE(3))
+    cases = (
+        (0.10, None, (20.0, 15.0, 3.55)),
+        (0.01, None, (20.0, 15.0, 3.55)),
+        (3.0, 0.10, (20.0, 15.0, 3.50)),
+    )
+    for hr, nr, pt in cases:
+        vm, fm = _r3_single_comp_hollow_box_with_base_hole(
+            40.0, 30.0, 20.0, wall=2.0, z_ceil=18.0, hole_r=hr, neck_r=nr, n_seg=24
+        )
+        for ax_base in (None, (1.0, 0.0, 0.0)):
+            seeds = (None, 9501, 9502, 9503, 9504, 9505, 9506) if hr == 0.10 else (None, 9507, 9508)
+            for seed in seeds:
+                if seed is None:
+                    vv, nn, p0 = vm, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+                    dh = DrainHoleSpec("DRN_1", pt, 1.5, axis_lps=ax_base)
+                else:
+                    mat = _rigid_1000mm(seed)
+                    vv = frames.apply(mat, vm)
+                    nn = tuple(float(x) for x in (mat[:3, :3] @ np.array([0.0, 0.0, 1.0])))
+                    p0 = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+                    ax_t = None if ax_base is None else tuple(float(x) for x in (mat[:3, :3] @ np.asarray(ax_base)))
+                    dh = DrainHoleSpec("DRN_1", _apply_se3_pt(mat, pt), 1.5, axis_lps=ax_t)
+                qc = evaluate_hollow_print_readiness(
+                    vv, fm,
+                    build_plate_normal_lps=nn, base_plane_point_lps=p0,
+                    min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.3,
+                    drain_holes=(dh,), min_drain_radius_mm=1.5, articulator_mounts=(),
+                    min_mount_edge_margin_mm=1.0, is_hollow=True,
+                )
+                assert qc.valid_drain_hole_count == 0
+                assert qc.suction_cup_relief_ok is False
+                assert qc.overall_status == "FAIL"
+
+
+def test_58_r5_p1_1r3_thick_plinth_pinch_rejected_and_curved_u_arch_lingual_passes_se3() -> None:
+    # 1. P1-1R3(b): 40x30x30 hollow box with 20 mm thick plinth, bore r=3.0 to z=14.1 tapering to 0.1 mm pinch at z=[17.5,20.0]
+    #    PLUS bulbous chamber inside plinth + 0.1 mm pinch -> valid_drains=0, FAIL (identity + SE(3) 1000 mm)
+    plinth_profiles = (
+        [(0.0, 3.0), (14.1, 3.0), (17.5, 0.10), (20.0, 0.10)],
+        [(0.0, 3.0), (2.0, 12.0), (14.0, 12.0), (17.5, 0.10), (20.0, 0.10)],
+    )
+    for prof in plinth_profiles:
+        v_tp, f_tp = _r5_thick_plinth_hollow_box(prof)
+        for seed in (None, 9511, 9512):
+            if seed is None:
+                vv, nn, p0 = v_tp, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+                dh = DrainHoleSpec("DRN_1", (20.0, 15.0, 0.0), 3.0)
+            else:
+                mat = _rigid_1000mm(seed)
+                vv = frames.apply(mat, v_tp)
+                nn = tuple(float(x) for x in (mat[:3, :3] @ np.array([0.0, 0.0, 1.0])))
+                p0 = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+                dh = DrainHoleSpec("DRN_1", _apply_se3_pt(mat, (20.0, 15.0, 0.0)), 3.0)
+            qc_tp = evaluate_hollow_print_readiness(
+                vv, f_tp,
+                build_plate_normal_lps=nn, base_plane_point_lps=p0,
+                min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.3,
+                drain_holes=(dh,), min_drain_radius_mm=1.5, articulator_mounts=(),
+                min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_tp.valid_drain_hole_count == 0
+            assert qc_tp.suction_cup_relief_ok is False
+            assert qc_tp.overall_status == "FAIL"
+
+    # 2. P1-1R3(c): Curved hollow U-arch (wall=2.0) with valid 4x4 mm (r=2.0) lingual drain (8 mm clear behind mouth),
+    #    where an anterior palatal arch curve passes within 1.0 mm of extended -d_bore at 8-14 mm away -> PASS (+ SE(3))
+    xs = [0.0, 2.0, 8.0, 10.0, 18.0, 24.0, 26.0, 32.0, 34.0]
+    ys = [0.0, 2.0, 8.0, 10.0, 17.0, 18.0, 19.0, 22.0, 28.0, 30.0]
+    zs = [0.0, 2.0, 4.0, 8.0, 18.0, 20.0]
+    occ = np.ones((len(xs) - 1, len(ys) - 1, len(zs) - 1), dtype=bool)
+    occ[3:5, 3:, :] = False          # open tongue bay x in [10, 24], y in [10, 30]
+    occ[4, 3:6, :] = True            # curved anterior palatal arch bulge at x in [18, 24], y in [10, 19] (1.0 mm from y=20)
+    occ[1:2, 1:8, 1:4] = False       # left arm cavity
+    occ[1:7, 1:2, 1:4] = False       # anterior bridge cavity
+    occ[6:7, 1:8, 1:4] = False       # right arm cavity (hits -d_bore at x=24 -> back_hits[0] == 14 mm)
+    occ[2, 5:7, 2] = False           # physical 4x4 mm lingual drain at x in [8, 10], y in [18, 22], z in [4, 8]
+    v_cu, f_cu = _r4_voxel_block_mesh(xs, ys, zs, occ)
+
+    for seed in (None, 9513, 9514):
+        for ax_base in ((-1.0, 0.0, 0.0), None):
+            if seed is None:
+                vv, nn, p0 = v_cu, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+                dh = DrainHoleSpec("DRN_CU", (10.0, 20.0, 6.0), 2.0, axis_lps=ax_base)
+            else:
+                mat = _rigid_1000mm(seed)
+                vv = frames.apply(mat, v_cu)
+                nn = tuple(float(x) for x in (mat[:3, :3] @ np.array([0.0, 0.0, 1.0])))
+                p0 = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+                ax_t = None if ax_base is None else tuple(float(x) for x in (mat[:3, :3] @ np.asarray(ax_base)))
+                dh = DrainHoleSpec("DRN_CU", _apply_se3_pt(mat, (10.0, 20.0, 6.0)), 2.0, axis_lps=ax_t)
+            qc_cu = evaluate_hollow_print_readiness(
+                vv, f_cu,
+                build_plate_normal_lps=nn, base_plane_point_lps=p0,
+                min_wall_thickness_mm=1.5, min_base_contact_area_mm2=500.0, max_base_planarity_tol_mm=0.1,
+                drain_holes=(dh,), min_drain_radius_mm=1.5, articulator_mounts=(),
+                min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_cu.valid_drain_hole_count == 1
+            assert qc_cu.suction_cup_relief_ok is True
+            assert qc_cu.overall_status == "PASS"
+
+
+def test_59_r5_p1_2r3_hollow_recessed_base_with_inward_skirt_lip_caught_se3() -> None:
+    # P1-2R3: 40x30x24 hollow box (wall=2.0) with 4.0 mm recessed central base (z=4.0) and a 2.0 mm-thick
+    # inward skirt lip on ONE edge (x=3..6, z=0..2; 91% open to build plate), PLUS 60%-coverage lip variant -> FAIL (plan_err=4.0)!
+    configs = (
+        ([0.0, 3.0, 6.0, 18.0, 22.0, 37.0, 40.0], (20.0, 15.0, 4.0)),
+        ([0.0, 3.0, 23.0, 26.0, 30.0, 37.0, 40.0], (28.0, 15.0, 4.0)),
+    )
+    ys = [0.0, 3.0, 13.0, 17.0, 27.0, 30.0]
+    zs = [0.0, 2.0, 4.0, 6.0, 22.0, 24.0]
+    for xs, d_pt in configs:
+        occ = np.ones((len(xs) - 1, len(ys) - 1, len(zs) - 1), dtype=bool)
+        occ[1:5, 1:4, 0:2] = False   # 4.0 mm recessed central exterior base
+        occ[1, 1:4, 0] = True        # 2.0 mm inward skirt lip on one edge
+        occ[1:5, 1:4, 3] = False     # hollow interior cavity z in [6, 22]
+        occ[3, 2, 2] = False         # physical 4x4 mm base drain through central base wall z in [4, 6]
+        v_lip, f_lip = _r4_voxel_block_mesh(xs, ys, zs, occ)
+        for seed in (None, 9521, 9522):
+            if seed is None:
+                vv, nn, p0 = v_lip, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+                dh = DrainHoleSpec("DRN_LIP", d_pt, 2.0)
+            else:
+                mat = _rigid_1000mm(seed)
+                vv = frames.apply(mat, v_lip)
+                nn = tuple(float(x) for x in (mat[:3, :3] @ np.array([0.0, 0.0, 1.0])))
+                p0 = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+                dh = DrainHoleSpec("DRN_LIP", _apply_se3_pt(mat, d_pt), 2.0)
+            qc_lip = evaluate_hollow_print_readiness(
+                vv, f_lip,
+                build_plate_normal_lps=nn, base_plane_point_lps=p0,
+                min_wall_thickness_mm=1.5, min_base_contact_area_mm2=200.0, max_base_planarity_tol_mm=0.3,
+                drain_holes=(dh,), min_drain_radius_mm=1.5, articulator_mounts=(),
+                min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_lip.base_planarity_ok is False
+            assert qc_lip.base_planarity_error_mm == pytest.approx(4.0, abs=1e-6)
+            assert qc_lip.valid_drain_hole_count == 1
+            assert qc_lip.overall_status == "FAIL"
+            assert "base_planarity" in qc_lip.failed_checks

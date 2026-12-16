@@ -2825,7 +2825,13 @@ def _drain_connects_to_cavity(
                 nb_sel = n_b[bore_wall_mask]
                 cov_n = nb_sel.T @ nb_sel
                 evals, evecs = np.linalg.eigh(cov_n)
-                if math.isfinite(float(evals[0])) and float(evals[0]) < 0.25 * max(float(evals[2]), 1e-12):
+                # P1-1R3(a): Require rank-2 bore-wall ring (evals[1] >> 0) so flat cavity floors never infer fake axes.
+                if (
+                    math.isfinite(float(evals[0]))
+                    and math.isfinite(float(evals[1]))
+                    and float(evals[1]) > 0.05 * max(float(evals[2]), 1e-12)
+                    and float(evals[0]) < 0.25 * float(evals[1])
+                ):
                     ax_inf = evecs[:, 0]
                     ax_norm = float(np.linalg.norm(ax_inf))
                     if ax_norm > 1e-9:
@@ -2839,7 +2845,9 @@ def _drain_connects_to_cavity(
                 cand_dirs.append(vec_c / nc)
 
         saw_physical_through_opening = False
-        b_verts = v_rel[np.unique(f_b)]
+        b_vidx = np.unique(f_b)
+        b_verts = v_rel[b_vidx]
+        b_rel = b_verts - d_rel[None, :]
         for d_bore in cand_dirs:
             back_hits = _ray_hits_mesh_all(d_rel, -d_bore, v_rel, f_b, n_b)
             fwd_hits = _ray_hits_mesh_all(d_rel, d_bore, v_rel, f_b, n_b)
@@ -2852,10 +2860,47 @@ def _drain_connects_to_cavity(
             if t_ceil <= min_drain_r:
                 saw_physical_through_opening = True
                 continue
+            # P1-1R3: Reject oblique rays that crash through a funnel/bore wall into the interior cavity
+            # (len(fwd_hits) >= 4 where the air gap between fwd_hits[1] and fwd_hits[2] is still enclosed cavity,
+            # unlike a valid buccal U-arch drain whose gap after fwd_hits[1] is open exterior tongue bay).
+            if len(fwd_hits) >= 4:
+                q_after = d_rel + 0.5 * (fwd_hits[1][0] + fwd_hits[2][0]) * d_bore
+                if _winding_number_point(q_after, v_rel, f_b) < 0.5 and (
+                    _point_in_closed_2d_cavity_loop(q_after, n_hat, v_rel, f_b)
+                    or _point_in_closed_2d_cavity_loop(q_after, d_bore, v_rel, f_b)
+                ):
+                    saw_physical_through_opening = True
+                    continue
+            s_bverts = b_rel @ d_bore
+            s_mesh_min = float(s_bverts.min())
+            # P1-1R3(a): Verify -d_bore actually reaches true exterior air (not trapped inside a closed cavity wall-to-wall).
+            s_ext: Optional[float] = None
+            if not back_hits:
+                s_ext = min(0.0, s_mesh_min) - 0.1
+            else:
+                t_back = back_hits[0][0]
+                for frac_b in (0.15, 0.30, 0.50, 0.75, 0.90):
+                    t_cand = frac_b * t_back
+                    if t_cand >= t_back - 1e-4:
+                        continue
+                    q_ext = d_rel - t_cand * d_bore
+                    if _winding_number_point(q_ext, v_rel, f_b) >= 0.5:
+                        continue
+                    if _point_in_closed_2d_cavity_loop(q_ext, d_bore, v_rel, f_b):
+                        continue
+                    if _point_in_closed_2d_cavity_loop(q_ext, n_hat, v_rel, f_b):
+                        continue
+                    if _angular_enclosure_rad(q_ext, d_bore, v_rel, f_b, max_radius=None) > 1.75 * math.pi:
+                        continue
+                    s_ext = -t_cand
+                    break
+            if s_ext is None:
+                continue
             # Verify point along cavity segment lies in a topologically closed 2D cavity loop (rejects exterior air & labyrinths)
-            cav_enclosed = False
+            s_cav: Optional[float] = None
             for frac in (0.50, 0.30, 0.70):
-                q_cav = d_rel + frac * t_ceil * d_bore
+                s_try = frac * t_ceil
+                q_cav = d_rel + s_try * d_bore
                 if _winding_number_point(q_cav, v_rel, f_b) >= 0.5:
                     continue
                 if len(inner_cavities) >= 1 and any(
@@ -2865,25 +2910,89 @@ def _drain_connects_to_cavity(
                 if _point_in_closed_2d_cavity_loop(q_cav, d_bore, v_rel, f_b) or _point_in_closed_2d_cavity_loop(
                     q_cav, n_hat, v_rel, f_b
                 ):
-                    cav_enclosed = True
+                    s_cav = s_try
                     break
-            if not cav_enclosed:
+            if s_cav is None:
                 continue
             saw_physical_through_opening = True
-            # P1-1R2(a): Exact continuous radial bore clearance across ENTIRE exterior-to-cavity span [s_lo, s_hi]
-            # (including s <= 0 back to exterior opening, eliminating shifted-pinhole & mid-sample diaphragm bypasses).
-            s_mesh_min = float(((b_verts - d_rel[None, :]) @ d_bore).min())
-            if not back_hits:
+            # P1-1R3(c): Locate exact physical exterior mouth s_lo along [s_ext, s_cav] (first entry into closed 2D
+            # bore/cavity loop) so curved U-arch lingual drains do NOT sweep across exterior tongue air into opposite walls,
+            # while shifted pinholes & mouth diaphragms remain 100% covered back to the exterior mouth.
+            u_b, w_b = _inplane_basis(d_bore)
+            r_tube = max(2.5 * dh.radius_mm, 4.0 * min_drain_r, 8.0)
+            r_bverts = np.hypot(b_rel @ u_b, b_rel @ w_b)
+            tube_mask = (s_bverts >= s_ext - 1e-6) & (s_bverts <= s_cav + 1e-6) & (r_bverts <= r_tube)
+            raw_levels: List[float] = [s_ext, s_cav]
+            if s_ext < 0.0 < s_cav:
+                raw_levels.append(0.0)
+            if np.any(tube_mask):
+                raw_levels.extend(float(x) for x in s_bverts[tube_mask])
+            raw_levels.sort()
+            levels: List[float] = []
+            for lv in raw_levels:
+                if not levels or lv - levels[-1] > 1e-4:
+                    levels.append(lv)
+            s_first_closed: Optional[float] = None
+            for li in range(len(levels) - 1):
+                s_mid = 0.5 * (levels[li] + levels[li + 1])
+                if _point_in_closed_2d_cavity_loop(d_rel + s_mid * d_bore, d_bore, v_rel, f_b):
+                    s_first_closed = levels[li]
+                    break
+            if s_first_closed is not None:
+                s_lo = min(0.0, s_first_closed)
+            elif not back_hits:
                 s_lo = min(0.0, s_mesh_min)
             else:
-                s_lo = min(0.0, max(s_mesh_min, -(back_hits[0][0] - dh.radius_mm)))
-            s_hi = max(
-                0.0,
-                min(
-                    t_ceil - 0.25 * min_drain_r,
-                    max(0.5 * t_ceil, min(t_ceil - 0.25 * min_drain_r, measured_min_wall_mm + 0.5)),
-                ),
-            )
+                s_lo = max(s_ext, -min(dh.radius_mm, 0.5 * back_hits[0][0]))
+
+            # P1-1R3(b): Locate exact cavity-interior upper bound s_hi top-down from t_ceil so thick-plinth pinches
+            # (e.g. 20 mm plinth tapering to 0.1 mm at z=[17.5,20.0]) are NEVER skipped, while curved/sloped cavity
+            # roofs (e.g. VTK saddle arch) naturally stop where the ceiling clears >= min_drain_r.
+            s_top_cands: List[float] = []
+            for delta in (0.02, 0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.0, 1.5, 2.0, 3.0):
+                sc = t_ceil - delta
+                if sc > s_lo + 1e-4:
+                    s_top_cands.append(sc)
+            below_ceil_s = s_bverts[(s_bverts > s_lo + 1e-4) & (s_bverts < t_ceil - 1e-6)]
+            if len(below_ceil_s) > 0:
+                s_top_cands.append(0.5 * (float(below_ceil_s.max()) + t_ceil))
+            span_sc = t_ceil - s_lo
+            if span_sc > 2e-4:
+                for k_sc in range(1, 16):
+                    s_top_cands.append(s_lo + (k_sc / 16.0) * span_sc)
+            s_top_cands.sort(reverse=True)
+            s_top_uniq: List[float] = []
+            for sc in s_top_cands:
+                if not s_top_uniq or s_top_uniq[-1] - sc > 1e-4:
+                    s_top_uniq.append(sc)
+            s_hi: Optional[float] = None
+            above_r_vals: List[float] = []
+            for sc in s_top_uniq:
+                q_hi = d_rel + sc * d_bore
+                if _winding_number_point(q_hi, v_rel, f_b) >= 0.5:
+                    continue
+                r_sc = _min_slice_radial_clearance(q_hi, d_bore, v_rel, f_b)
+                if r_sc is None or not math.isfinite(r_sc):
+                    continue
+                if r_sc >= min_drain_r - 1e-6:
+                    s_hi = sc
+                    break
+                above_r_vals.append(r_sc)
+            if s_hi is None or s_hi <= s_lo + 1e-6:
+                continue
+            # Reject if a pinched neck strictly above s_hi re-expands into a narrow upper cavity (no bypass via false chamber).
+            if len(above_r_vals) >= 2 and (t_ceil - s_hi) > 2.0 * min_drain_r:
+                # above_r_vals is ordered top-down (near t_ceil -> near s_hi); re-expansion means a higher value > 2x a lower pinch
+                pinch_reexpand = False
+                running_top_max = 0.0
+                for rv in above_r_vals:
+                    if running_top_max > 2.0 * max(rv, 1e-6) and rv < 0.5 * min_drain_r:
+                        pinch_reexpand = True
+                        break
+                    if rv > running_top_max:
+                        running_top_max = rv
+                if pinch_reexpand:
+                    continue
             r_min = _min_axial_slab_radial_clearance(d_rel, d_bore, s_lo, s_hi, v_rel, f_b)
             if r_min is not None and math.isfinite(r_min) and r_min >= min_drain_r - 1e-6:
                 return self_cid
@@ -3129,13 +3238,20 @@ def evaluate_hollow_print_readiness(
                 is_elevated_comp = comp_h_min > h_min_model + base_elev_guard
                 is_interior_cavity_ceiling = False
                 if is_elevated_comp:
-                    step_c = max(1, len(comp_global) // 64)
+                    # P1-2R3: Area-weighted majority check (>= 50% of component area must sit over a true
+                    # cavity floor + closed cavity AND exit directly through a single exterior roof above),
+                    # so a small inward skirt lip on a recessed exterior base never erases the whole base.
+                    step_c = max(1, len(comp_global) // 128)
+                    sampled_area = 0.0
+                    ceiling_area = 0.0
                     for fi_raw in comp_global[::step_c]:
                         fi = int(fi_raw)
+                        fa = float(areas[fi])
+                        sampled_area += fa
                         down_hits = _ray_hits_mesh_all(centroids[fi], -n_hat, v_rel, f_outer, n_outer)
                         if len(down_hits) >= 2 and down_hits[0][2] <= -0.5 and down_hits[1][2] > 0.0:
                             up_hits = _ray_hits_mesh_all(centroids[fi], n_hat, v_rel, f_outer, n_outer)
-                            if up_hits and up_hits[0][2] > 0.0:
+                            if len(up_hits) == 1 and up_hits[0][2] > 0.0:
                                 t_fl = down_hits[0][0]
                                 for frac in ceil_slice_fracs:
                                     q_cav = centroids[fi] - frac * t_fl * n_hat
@@ -3143,10 +3259,10 @@ def evaluate_hollow_print_readiness(
                                         _winding_number_point(q_cav, v_rel, f_outer) < 0.5
                                         and _point_in_closed_2d_cavity_loop(q_cav, n_hat, v_rel, f_outer)
                                     ):
-                                        is_interior_cavity_ceiling = True
+                                        ceiling_area += fa
                                         break
-                        if is_interior_cavity_ceiling:
-                            break
+                    if sampled_area > 0.0 and ceiling_area >= 0.5 * sampled_area:
+                        is_interior_cavity_ceiling = True
                 if is_interior_cavity_ceiling:
                     continue
                 for fi_raw in comp_global:
