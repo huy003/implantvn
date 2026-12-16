@@ -1,0 +1,22 @@
+VERDICT: PASS
+
+# AUDIT-V274R · Tái kiểm toán đối kháng độc lập `V2-74` R2 (`ed998f9`)
+
+Ngày 16/12/2026 · Nhánh `team/AUDIT-V274R` (`ed998f9`) · Kiểm toán viên: **Claude Sonnet 5.5 (High)** (khác hãng với Neon Extra). Không sửa code/test, không merge/push, không mở Slicer GUI.
+Phạm vi `git diff 86255e1..HEAD`: đúng 4 tệp (`ivn/report_data.py`, `ivn/report_pdf.py`, `test_v2_74_…_kit_gate.py`, `V2-74_DONE.md`), `0` chạm `tests/contracts/`, `git merge-tree --write-tree main HEAD` sạch (`416b7a8e`, rc=0); `ivn.__file__` trỏ đúng `AUDIT-V274R` ở `.venv` (3.14.6, numpy 2.5.5) và `PythonSlicer` (3.9.10).
+Phán quyết: **ĐỦ ĐIỀU KIỆN GHÉP (`0 P0 · 0 P1 · 2 P2`)** — cả 2 `P1` của `AUDIT-V274` đã đóng, không tìm thấy lối vượt mới.
+
+## 1. Tấn công lại 2 P1 (probe riêng, cả `matplotlib` lẫn pure-Python, `0` echo giá trị bị chặn, `0` tệp PDF/tmp khi từ chối)
+- **P1-1 ĐÓNG:** lá F06/PHI (`850 HU`, `Misch_D2`, `D1`, `0912345678`) dạng `memoryview`/`bytes`/`bytearray`/UTF-16 `bytes`/`PurePosixPath`/`Path`/`__str__` tùy biến/`__str__` TOCTOU (sạch rồi độc sau lần gọi thứ 2…8) tại `title`/`note`/`unit`/nhãn thanh/tên series/tiêu đề mục/ô bảng/`case_id` → **chặn 100%** (`~620` ca × 2 backend; PHI qua mọi vị trí kể cả không phải chart); `sections`/`notes`/`items`/`tables`/`charts` là generator/iterator/iterable phi-Sequence → **`30/30` từ chối**; generator/list lồng trong `bars`/`series`/`label` → từ chối. Cơ chế vững vì cổng quét ban đầu + vẽ lại đều gọi `_coerce_pdf_text`/`_validate_chart_text_field(check_f06=True)` (re-validate lúc vẽ, TOCTOU không lọt). Đối chứng dương: `UserList`/`deque`/`tuple` sạch cho `sections`/`notes`/`items`/`tables`/`charts` → PDF hợp lệ có `DIBIX Studio`, `0` `ImplantVN`.
+- **P1-2 ĐÓNG:** `nan`/`inf`/`-inf`/`True`/`False`/`np.bool_`/`np.nan`/`np.float32(inf)` và chuỗi `"nan"`/`"inf"`/`"False"`/`"True"`/`"NaN"`/`"-Infinity"` ở `value`/`threshold`/`display_value`/`threshold_label`/điểm độ sâu (dict & cặp) → `render_sections_pdf` từ chối `100%` trên cả 2 backend; `build_safety_margin_chart_from_items` từ chối `44/44` (`value`, `value_mm`, `threshold`, `threshold_mm`), `build_gv_profile_chart` từ chối `depths_mm`/`axis_gv`/`ring_mean_gv`/`title`/`note`; `_normalize_safety_bars`/`_normalize_depth_series` từ chối. `None` → `"UNKNOWN"` (không `0.0`/`0 mm`) trên cả 2 backend.
+- **P2-1 giữ nguyên:** `sha256[:16]` FP `0/60,000`, `sha256` đầy đủ `0/60,000`; `test_v2_69` xanh.
+
+## 2. Ghi nhận `2 P2` (không chặn ghép)
+1. **`ivn/report_pdf.py:825-826` & `ivn/report_data.py:1302-1303`:** `_is_bool_like` so tên kiểu `"bool_"` — với numpy ≥2 (`np.True_` có `type().__name__ == "bool"`) nhánh này không còn bắt `np.bool_` (vẫn bị chặn ở trường số vì `np.bool_` không phải `numbers.Real`, nên không rò). Hệ quả duy nhất: `label=np.True_` ở `render_sections_pdf` ghi chữ `True` (builder thì từ chối). Sửa: `isinstance(v, (bool, np.bool_))` hoặc so `{"bool","bool_"}`.
+2. **`_normalize_safety_bars`/`_normalize_depth_series` (`report_pdf.py:1454,1520`):** `label`/`name` không dùng `strict_display`, nên chuỗi `"nan"`/`"inf"`/`"True"`/`"False"` làm nhãn thanh được vẽ ra PDF (chỉ `display_value`/`threshold_label` bị chặn; builder `report_data` thì chặn cả nhãn). Repro: `render_sections_pdf([{'id':'s','title':'T','charts':[{'kind':'safety_margins','title':'K','bars':[{'label':'nan','value':1.0}]}]}],'IVN-1',p)` → PDF chứa `nan`. Không phải số đo sai (giá trị `NaN` đã bị chặn).
+
+## 3. Pytest đích & cổng tĩnh (`resource_guard.py`, `-q -n 1`)
+- `test_v2_74`, `test_v2_69`, `test_v2_64_dibix_pdf_and_dialog_branding`, `test_v2_65`, `test_report_pdf` → **`351 passed`**; `tests/contracts/` → **`382 passed`**. (Lưu ý: tên đúng của test v2_64 là `test_v2_64_dibix_pdf_and_dialog_branding.py`.)
+- `AST_39_OK 3 3.9.10`; `check_portability.py` → `0 violations`; `check_windows_readiness.py ivn slicer scripts` → `266 files, 0 findings`; `check_wp_gate.py --repo "$PWD" --wp V2-74 --base main` → `OK`.
+- **Đối chứng dương `real_lower`/`real_upper`** (GV profile 11 điểm từ volume thật + K10 có `None`): `.venv` matplotlib `57,450 B`/`57,704 B`, pure `8,491 B`/`8,453 B`; `PythonSlicer 3.9.10` (pure; không có matplotlib) `8,491 B`/`8,453 B` — PDF hợp lệ, có `DIBIX Studio`, `0` `ImplantVN`, `0` F06, `UNKNOWN` hiển thị.
+- **Mức kiểm chứng:** synthetic + headless `PythonSlicer` trên 2 ca mẫu (macOS ARM64, không mở GUI); chưa kiểm Slicer GUI/Windows phòng khám, chưa nghiệm thu lâm sàng.

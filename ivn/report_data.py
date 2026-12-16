@@ -17,12 +17,15 @@ Quy tắc (fail closed, khớp ``report_pdf``):
 from __future__ import annotations
 
 import math
+import numbers
 import re
+from collections.abc import Iterator as _AbcIterator, Sequence as _AbcSequence
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from ivn.bone_quality import GRAY_VALUE_LABEL, reject_quantitative_density
 from ivn.decision.constraints import check as _check_constraint
 from ivn.decision.model import Constraint, DecisionError
 
@@ -74,6 +77,53 @@ LEVEL_VIOLATION = "VI PHẠM"
 LEVEL_NOT_COMPUTABLE = "KHÔNG TÍNH ĐƯỢC"
 LEVEL_WARNING = "CẢNH BÁO"
 _LEVEL_ORDER = {LEVEL_VIOLATION: 0, LEVEL_NOT_COMPUTABLE: 1, LEVEL_WARNING: 2}
+
+CHART_KIND_SAFETY_MARGINS = "safety_margins"
+CHART_KIND_DEPTH_PROFILE = "depth_profile"
+SAFETY_CHART_TITLE = "Biểu đồ: Biên độ an toàn K10 so với ngưỡng duyệt (mm)"
+SAFETY_CHART_NOTE = (
+    "Cận dưới bảo thủ (cắt xuống); chỉ hiển thị ngưỡng do người dùng khai báo; "
+    "UNKNOWN khi không đo được."
+)
+WIDTH_PROFILE_CHART_TITLE = "Biểu đồ: Độ rộng xương sống hàm theo độ sâu (mm)"
+WIDTH_PROFILE_CHART_NOTE = (
+    "Mặt cắt bề rộng sống hàm theo độ sâu; điểm thiếu dữ liệu ghi UNKNOWN, "
+    "không thay bằng số giả định."
+)
+GV_PROFILE_CHART_TITLE = "Biểu đồ: Hồ sơ GV chưa hiệu chuẩn theo độ sâu"
+GV_PROFILE_CHART_NOTE = (
+    f"{GRAY_VALUE_LABEL} — Giá trị xám CBCT tương đối theo độ sâu, "
+    "không quy đổi sang mật độ định lượng."
+)
+
+_SAFETY_CHART_METRIC_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("clearance_canal_min_effective_mm", "Ống thần kinh (nhỏ nhất)", "canal"),
+    ("clearance_canal_effective_mm", "Ống thần kinh (thân–mask)", "canal"),
+    ("clearance_canal_path_effective_mm", "Ống thần kinh (thân–đường)", "canal"),
+    ("clearance_drill_canal_effective_mm", "Ống thần kinh (mũi khoan)", "canal"),
+    ("clearance_canal_mm", "Ống thần kinh", "canal_raw"),
+    ("clearance_sinus_effective_mm", "Xoang hàm", "sinus"),
+    ("clearance_sinus_mm", "Xoang hàm", "sinus_raw"),
+    ("clearance_root_effective_mm", "Răng kế cận", "root"),
+    ("clearance_root_mm", "Răng kế cận", "root_raw"),
+    ("clearance_tooth_effective_mm", "Răng kế cận", "root"),
+    ("clearance_tooth_mm", "Răng kế cận", "root_raw"),
+    ("min_bone_wall_effective_mm", "Vỏ xương tối thiểu", "cortical"),
+    ("min_bone_wall_mm", "Vỏ xương tối thiểu", "cortical_raw"),
+    ("clearance_cortical_effective_mm", "Vỏ xương", "cortical"),
+    ("clearance_cortical_mm", "Vỏ xương", "cortical_raw"),
+    ("pair_min_surface_distance_mm", "Implant kế cận", "pair"),
+)
+_MEASUREMENT_SAFETY_MAP: Dict[str, Tuple[str, str]] = {
+    "clearance_mandibular_canal": ("Ống thần kinh", "canal"),
+    "clearance_sinus": ("Xoang hàm", "sinus"),
+    "clearance_root": ("Răng kế cận", "root"),
+    "clearance_adjacent_tooth": ("Răng kế cận", "root"),
+    "clearance_tooth": ("Răng kế cận", "root"),
+    "min_bone_wall": ("Vỏ xương tối thiểu", "cortical"),
+    "clearance_cortical": ("Vỏ xương", "cortical"),
+    "cortical_wall": ("Vỏ xương", "cortical"),
+}
 
 # ---------------------------------------------------------------------------
 # Nguồn khai báo DUY NHẤT của giới hạn đã biết. ``when``: điều kiện áp dụng.
@@ -1241,6 +1291,517 @@ def verification_lines(case: Dict[str, Any]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Dữ liệu biểu đồ lâm sàng tiếng Việt (thuần Python, tuân thủ F06 & report_guard)
+# ---------------------------------------------------------------------------
+_FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _is_concrete_sequence(value: Any) -> bool:
+    return isinstance(value, _AbcSequence) and not isinstance(value, (str, bytes, bytearray, memoryview))
+
+
+def _chart_finite_float(value: Any) -> Optional[float]:
+    if value is None or _is_bool_like(value):
+        return None
+    if not isinstance(value, numbers.Real):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def _strict_chart_float(value: Any, *, field: str, allow_none: bool) -> Optional[float]:
+    """Chấp nhận số thực hữu hạn (và ``None`` nếu ``allow_none=True``); từ chối ``bool``/``NaN``/``±Inf``."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Trường biểu đồ '%s' không được là None" % field)
+    if _is_bool_like(value):
+        raise ValueError("Trường biểu đồ '%s' không chấp nhận giá trị bool (%r)" % (field, value))
+    if not isinstance(value, numbers.Real):
+        raise ValueError("Trường biểu đồ '%s' phải là số thực hữu hạn" % field)
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError("Trường biểu đồ '%s' chứa giá trị không hữu hạn (NaN/Inf)" % field)
+    return v
+
+
+def _strict_chart_text(value: Any, *, field: str, allow_none: bool = False) -> Optional[str]:
+    """Chuẩn hóa nhãn/văn bản biểu đồ: từ chối ``bool``, ``NaN``/``Inf`` và literal 'nan'/'inf'/'true'/'false'."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Trường văn bản biểu đồ '%s' không được là None" % field)
+    if _is_bool_like(value):
+        raise ValueError("Trường văn bản biểu đồ '%s' không chấp nhận giá trị bool" % field)
+    if isinstance(value, numbers.Real):
+        if not math.isfinite(float(value)):
+            raise ValueError("Trường văn bản biểu đồ '%s' chứa số không hữu hạn (NaN/Inf)" % field)
+        raise ValueError("Trường văn bản biểu đồ '%s' phải là chuỗi văn bản" % field)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        txt = bytes(value).decode("utf-8", errors="replace")
+        if "\x00" in txt:
+            reject_quantitative_density(txt.replace("\x00", ""), _path=field)
+    elif isinstance(value, str):
+        txt = value
+    else:
+        txt = str(value)
+    if _FORBIDDEN_DISPLAY_LITERAL_RE.search(txt):
+        raise ValueError("Trường văn bản biểu đồ '%s' chứa giá trị không hợp lệ (nan/inf/bool)" % field)
+    reject_quantitative_density(txt, _path=field)
+    return txt
+
+
+def _reject_f06_deep(obj: Any, path: str, depth: int = 0) -> None:
+    """Quét F06 đệ quy trên mọi kiểu dữ liệu biểu đồ (gồm ``memoryview``, ``Path``, custom ``__str__``)."""
+    if depth > 40:
+        raise ValueError("Dữ liệu biểu đồ tại %s lồng quá sâu" % path)
+    if isinstance(obj, _AbcIterator):
+        raise ValueError("Dữ liệu biểu đồ tại %s không chấp nhận iterator/generator" % path)
+    if obj is None or _is_bool_like(obj) or isinstance(obj, numbers.Real):
+        return
+    if isinstance(obj, str):
+        reject_quantitative_density(obj, _path=path)
+        return
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        decoded = bytes(obj).decode("utf-8", errors="replace")
+        reject_quantitative_density(decoded, _path=path)
+        if "\x00" in decoded:
+            reject_quantitative_density(decoded.replace("\x00", ""), _path=path)
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            k_str = bytes(k).decode("utf-8", errors="replace") if isinstance(k, (bytes, bytearray, memoryview)) else str(k)
+            reject_quantitative_density({k_str: ""}, _path=f"{path}.?")
+            _reject_f06_deep(v, f"{path}.{k_str}", depth + 1)
+        return
+    if _is_concrete_sequence(obj) or isinstance(obj, (set, frozenset)):
+        for idx, item in enumerate(obj):
+            _reject_f06_deep(item, f"{path}[{idx}]", depth + 1)
+        return
+    reject_quantitative_density(str(obj), _path=path)
+
+
+def _eval_threshold_status(
+    value: Optional[float],
+    threshold: Optional[float],
+    op: Optional[str],
+) -> str:
+    if value is None:
+        return "UNKNOWN"
+    if threshold is None or not op:
+        return "NO_THRESHOLD"
+    if op == ">=":
+        ok = value >= threshold
+    elif op == ">":
+        ok = value > threshold
+    elif op == "<=":
+        ok = value <= threshold
+    elif op == "<":
+        ok = value < threshold
+    elif op == "==":
+        ok = abs(value - threshold) <= 1e-9
+    elif op == "!=":
+        ok = abs(value - threshold) > 1e-9
+    else:
+        return "NO_THRESHOLD"
+    return "WITHIN_THRESHOLD" if ok else "VIOLATION"
+
+
+def _make_safety_bar(
+    *,
+    label: str,
+    metric: str,
+    value: Optional[float],
+    unit: str,
+    constraints: Optional[Sequence[Constraint]] = None,
+    threshold: Optional[float] = None,
+    threshold_op: Optional[str] = None,
+    threshold_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    val = _strict_chart_float(value, field=f"{metric}.value", allow_none=True)
+    display_val = "UNKNOWN" if val is None else ("%s %s" % (floor_str(val), unit) if unit else floor_str(val))
+
+    thr_val = _strict_chart_float(threshold, field=f"{metric}.threshold", allow_none=True)
+    thr_op = str(threshold_op).strip() if threshold_op else (">=" if thr_val is not None else None)
+    thr_label = "chưa có ngưỡng"
+    status = _eval_threshold_status(val, thr_val, thr_op)
+
+    cons_list = list(constraints or ())
+    if cons_list:
+        numeric_cons = [c for c in cons_list if _chart_finite_float(c.value) is not None]
+        if numeric_cons:
+            primary = max(numeric_cons, key=lambda c: float(c.value))  # type: ignore[arg-type]
+            thr_val = _chart_finite_float(primary.value)
+            thr_op = primary.op
+        thr_label = "; ".join(
+            "ngưỡng %s %s [%s]" % (c.op, _plain(c.value, _metric_unit(c.metric) or unit), c.id)
+            for c in cons_list
+        )
+        if val is None:
+            status = "UNKNOWN"
+        else:
+            any_fail = any(
+                _check_constraint(SimpleNamespace(metrics={metric: val}), c) is not None
+                for c in cons_list
+            )
+            status = "VIOLATION" if any_fail else "WITHIN_THRESHOLD"
+    elif thr_val is not None and thr_op:
+        tid_part = " [%s]" % threshold_id if threshold_id else ""
+        thr_label = "ngưỡng %s %s%s" % (thr_op, _plain(thr_val, unit), tid_part)
+
+    return {
+        "label": str(label),
+        "metric": str(metric),
+        "value": val,
+        "display_value": display_val,
+        "threshold": thr_val,
+        "threshold_op": thr_op,
+        "threshold_label": thr_label,
+        "status": status,
+    }
+
+
+def build_safety_margin_chart_from_items(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    title: str = SAFETY_CHART_TITLE,
+    note: str = SAFETY_CHART_NOTE,
+    unit: str = "mm",
+) -> Dict[str, Any]:
+    """Dựng dữ liệu biểu đồ thanh ngang biên độ an toàn K10 từ danh sách mục có cấu trúc.
+
+    ``None`` được biểu diễn là ``UNKNOWN`` (không thay bằng ``0``); ``bool``/``NaN``/``±Inf`` bị từ chối fail-closed.
+    """
+    if not _is_concrete_sequence(items):
+        raise ValueError("items của biểu đồ biên độ an toàn phải là danh sách/tuple hợp lệ")
+    title_str = _strict_chart_text(title, field="safety_margin_chart.title") or SAFETY_CHART_TITLE
+    note_str = _strict_chart_text(note, field="safety_margin_chart.note") or ""
+    unit_str = _strict_chart_text(unit, field="safety_margin_chart.unit") or "mm"
+    bars: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, Mapping):
+            raise ValueError("Mục biểu đồ items[%d] phải là Mapping hợp lệ" % idx)
+        _reject_f06_deep(raw, f"safety_margin_chart.items[{idx}]")
+        raw_lbl = raw.get("label")
+        label = (
+            _strict_chart_text(raw_lbl, field=f"items[{idx}].label")
+            if raw_lbl is not None
+            else ("Khoảng cách #%d" % (idx + 1))
+        )
+        assert label is not None
+        label = label.strip() or ("Khoảng cách #%d" % (idx + 1))
+        raw_metric = raw.get("metric")
+        metric = _strict_chart_text(raw_metric, field=f"items[{idx}].metric") if raw_metric is not None else label
+        assert metric is not None
+        raw_val = raw["value_mm"] if "value_mm" in raw else raw.get("value")
+        raw_thr = raw["threshold_mm"] if "threshold_mm" in raw else raw.get("threshold")
+        raw_op = raw.get("threshold_op") if "threshold_op" in raw else raw.get("op")
+        raw_tid = raw.get("threshold_id")
+        raw_unit = raw.get("unit")
+        item_unit = _strict_chart_text(raw_unit, field=f"items[{idx}].unit") if raw_unit is not None else unit_str
+        assert item_unit is not None
+        if "display_value" in raw and raw["display_value"] is not None:
+            _strict_chart_text(raw["display_value"], field=f"items[{idx}].display_value")
+        if "threshold_label" in raw and raw["threshold_label"] is not None:
+            _strict_chart_text(raw["threshold_label"], field=f"items[{idx}].threshold_label")
+        bars.append(
+            _make_safety_bar(
+                label=label,
+                metric=metric,
+                value=raw_val,
+                unit=item_unit,
+                threshold=raw_thr,
+                threshold_op=_strict_chart_text(raw_op, field=f"items[{idx}].threshold_op") if raw_op is not None else None,
+                threshold_id=_strict_chart_text(raw_tid, field=f"items[{idx}].threshold_id") if raw_tid is not None else None,
+            )
+        )
+    chart: Dict[str, Any] = {
+        "kind": CHART_KIND_SAFETY_MARGINS,
+        "title": title_str,
+        "unit": unit_str,
+        "note": note_str,
+        "bars": bars,
+    }
+    _reject_f06_deep(chart, "safety_margin_chart")
+    return chart
+
+
+def build_safety_margin_chart(
+    case: Dict[str, Any],
+    sites: Optional[List[Dict[str, Any]]] = None,
+    constraints: Optional[List[Constraint]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Dựng biểu đồ thanh ngang biên độ an toàn K10 so với ngưỡng khai báo từ ``case``.
+
+    Trả ``None`` nếu hồ sơ chưa có bất kỳ số đo/ràng buộc khoảng cách an toàn nào.
+    """
+    sites = collect_sites(case) if sites is None else sites
+    if constraints is None:
+        constraints, _ = collect_constraints(case)
+    constrained_metrics = {c.metric for c in constraints}
+    multi_site = len(sites) > 1
+    bars: List[Dict[str, Any]] = []
+    seen_families: set = set()
+
+    for s in sites:
+        metrics = s["metrics"]
+        fdi = s.get("fdi")
+        prefix = ("R%s · " % _plain(fdi)) if (multi_site and fdi is not None) else ""
+        seen_site_metrics: set = set()
+        present_eff = {
+            "canal": any(
+                m in metrics
+                for m in (
+                    "clearance_canal_min_effective_mm",
+                    "clearance_canal_effective_mm",
+                    "clearance_canal_path_effective_mm",
+                    "clearance_drill_canal_effective_mm",
+                )
+            ),
+            "sinus": "clearance_sinus_effective_mm" in metrics,
+            "root": ("clearance_root_effective_mm" in metrics) or ("clearance_tooth_effective_mm" in metrics),
+            "cortical": ("min_bone_wall_effective_mm" in metrics) or ("clearance_cortical_effective_mm" in metrics),
+        }
+        for metric_name, label_vi, family in _SAFETY_CHART_METRIC_SPECS:
+            in_metrics = metric_name in metrics
+            in_cons = metric_name in constrained_metrics
+            if not in_metrics and not in_cons:
+                continue
+            if family.endswith("_raw"):
+                base_fam = family[:-4]
+                if present_eff.get(base_fam, False) and not in_cons:
+                    continue
+                seen_families.add(base_fam)
+            else:
+                seen_families.add(family)
+            seen_site_metrics.add(metric_name)
+            bars.append(
+                _make_safety_bar(
+                    label=prefix + label_vi,
+                    metric=metric_name,
+                    value=metrics.get(metric_name) if in_metrics else None,
+                    unit="mm",
+                    constraints=_thresholds_for(metric_name, constraints),
+                )
+            )
+        # Mọi metric khoảng cách khác có trong metrics hoặc constraints nhưng ngoài danh sách chuẩn.
+        extra_names = sorted(
+            (set(metrics.keys()) | constrained_metrics) - seen_site_metrics
+        )
+        for mname in extra_names:
+            if not mname.endswith("_mm"):
+                continue
+            if not (mname.startswith("clearance_") or mname.startswith("min_bone_wall") or mname.startswith("pair_min_")):
+                continue
+            seen_site_metrics.add(mname)
+            bars.append(
+                _make_safety_bar(
+                    label=prefix + mname,
+                    metric=mname,
+                    value=metrics.get(mname) if mname in metrics else None,
+                    unit="mm",
+                    constraints=_thresholds_for(mname, constraints),
+                )
+            )
+
+    # Bổ sung từ bảng measurements nếu một cấu trúc nguy cơ chưa xuất hiện trong sites.
+    raw_meas = case.get("measurements")
+    if isinstance(raw_meas, list):
+        for m in raw_meas:
+            if not isinstance(m, dict):
+                continue
+            mtype = str(m.get("type") or "")
+            if mtype not in _MEASUREMENT_SAFETY_MAP:
+                continue
+            label_vi, family = _MEASUREMENT_SAFETY_MAP[mtype]
+            if family in seen_families:
+                continue
+            seen_families.add(family)
+            val = _strict_chart_float(m.get("value_after_budget_mm"), field=f"{mtype}.value_after_budget_mm", allow_none=True)
+            if val is None:
+                val = _strict_chart_float(m.get("value_mm"), field=f"{mtype}.value_mm", allow_none=True)
+            bars.append(
+                _make_safety_bar(
+                    label=label_vi,
+                    metric=mtype,
+                    value=val,
+                    unit=str(m.get("unit") or "mm"),
+                    constraints=_thresholds_for(mtype, constraints),
+                )
+            )
+
+    if not bars:
+        return None
+    chart: Dict[str, Any] = {
+        "kind": CHART_KIND_SAFETY_MARGINS,
+        "title": SAFETY_CHART_TITLE,
+        "unit": "mm",
+        "note": SAFETY_CHART_NOTE,
+        "bars": bars,
+    }
+    reject_quantitative_density(chart, _path="safety_margin_chart")
+    return chart
+
+
+def build_width_profile_chart(case: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Dựng dữ liệu biểu đồ độ rộng xương sống hàm theo độ sâu từ ``width_before``/``width_after_target``."""
+    raw_before = case.get("width_before")
+    raw_after = case.get("width_after_target")
+    has_before = isinstance(raw_before, list) and any(isinstance(r, dict) for r in raw_before)
+    has_after = isinstance(raw_after, list) and any(isinstance(r, dict) for r in raw_after)
+    if not has_before and not has_after:
+        return None
+
+    def _extract(rows: Any, field: str) -> List[Dict[str, Optional[float]]]:
+        pts: List[Dict[str, Optional[float]]] = []
+        if not isinstance(rows, list):
+            return pts
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                continue
+            d = _strict_chart_float(r.get("depth_mm"), field=f"{field}[{idx}].depth_mm", allow_none=True)
+            if d is None:
+                continue
+            pts.append({"depth_mm": d, "value": _strict_chart_float(r.get(field), field=f"{field}[{idx}].{field}", allow_none=True)})
+        pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
+        return pts
+
+    series: List[Dict[str, Any]] = []
+    before_pts = _extract(raw_before, "width_mm")
+    if before_pts:
+        series.append({
+            "name": "Trước ghép",
+            "style": "solid",
+            "color": "#0284C7",
+            "points": before_pts,
+        })
+    req_pts = _extract(raw_before, "required_mm")
+    if any(p["value"] is not None for p in req_pts):
+        series.append({
+            "name": "Yêu cầu",
+            "style": "dashed",
+            "color": "#D97706",
+            "points": req_pts,
+        })
+    after_pts = _extract(raw_after, "width_mm")
+    if any(p["value"] is not None for p in after_pts):
+        series.append({
+            "name": "Sau mục tiêu",
+            "style": "solid",
+            "color": "#0F766E",
+            "points": after_pts,
+        })
+
+    if not series:
+        return None
+    chart: Dict[str, Any] = {
+        "kind": CHART_KIND_DEPTH_PROFILE,
+        "profile_type": "bone_width",
+        "title": WIDTH_PROFILE_CHART_TITLE,
+        "x_label": "Độ sâu dọc trục (mm)",
+        "y_label": "Bề rộng xương (mm)",
+        "x_unit": "mm",
+        "y_unit": "mm",
+        "note": WIDTH_PROFILE_CHART_NOTE,
+        "series": series,
+    }
+    reject_quantitative_density(chart, _path="width_profile_chart")
+    return chart
+
+
+def build_gv_profile_chart(
+    profile: Any,
+    *,
+    title: str = GV_PROFILE_CHART_TITLE,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dựng dữ liệu biểu đồ hồ sơ GV chưa hiệu chuẩn theo độ sâu (tuân thủ nghiêm F06).
+
+    Chấp nhận ``ivn.bone_quality.GrayProfile`` hoặc ``Mapping`` có ``depths_mm`` và ``axis_gv``
+    (tùy chọn ``ring_mean_gv``). Từ chối fail-closed mọi ``NaN``/``±Inf``/``bool`` và mọi chuỗi
+    HU/Hounsfield/Misch/D1..D4 (kể cả ``memoryview``/``Path``/custom ``__str__``).
+    """
+    if isinstance(profile, Mapping):
+        _reject_f06_deep(profile, "gv_profile")
+        depths_raw = profile.get("depths_mm")
+        axis_raw = profile.get("axis_gv") if "axis_gv" in profile else profile.get("values")
+        ring_raw = profile.get("ring_mean_gv")
+    else:
+        depths_raw = getattr(profile, "depths_mm", None)
+        axis_raw = getattr(profile, "axis_gv", None)
+        ring_raw = getattr(profile, "ring_mean_gv", None)
+
+    if not _is_concrete_sequence(depths_raw):
+        raise ValueError("Hồ sơ GV cần dãy depths_mm hợp lệ")
+    if not _is_concrete_sequence(axis_raw):
+        raise ValueError("Hồ sơ GV cần dãy axis_gv hợp lệ")
+    if len(depths_raw) != len(axis_raw) or not depths_raw:
+        raise ValueError("Độ dài depths_mm và axis_gv phải khớp nhau và khác rỗng")
+
+    axis_pts: List[Dict[str, Optional[float]]] = []
+    for idx, (d_raw, v_raw) in enumerate(zip(depths_raw, axis_raw)):
+        d = _strict_chart_float(d_raw, field=f"depths_mm[{idx}]", allow_none=False)
+        v = _strict_chart_float(v_raw, field=f"axis_gv[{idx}]", allow_none=True)
+        axis_pts.append({"depth_mm": d, "value": v})
+    axis_pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
+
+    series: List[Dict[str, Any]] = [
+        {
+            "name": "GV chưa hiệu chuẩn (trục)",
+            "style": "solid",
+            "color": "#1D4ED8",
+            "points": axis_pts,
+        }
+    ]
+    if ring_raw is not None:
+        if not _is_concrete_sequence(ring_raw):
+            raise ValueError("ring_mean_gv phải là dãy số hợp lệ hoặc None")
+        if len(ring_raw) != len(depths_raw):
+            raise ValueError("Độ dài ring_mean_gv phải khớp depths_mm")
+        ring_pts: List[Dict[str, Optional[float]]] = []
+        for idx, (d_raw, v_raw) in enumerate(zip(depths_raw, ring_raw)):
+            d = _strict_chart_float(d_raw, field=f"depths_mm[{idx}]", allow_none=False)
+            v = _strict_chart_float(v_raw, field=f"ring_mean_gv[{idx}]", allow_none=True)
+            ring_pts.append({"depth_mm": d, "value": v})
+        ring_pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
+        if ring_pts:
+            series.append({
+                "name": "GV chưa hiệu chuẩn (vòng quanh trụ)",
+                "style": "dashed",
+                "color": "#0F766E",
+                "points": ring_pts,
+            })
+
+    final_title = _strict_chart_text(title, field="gv_profile_chart.title") or GV_PROFILE_CHART_TITLE
+    if "GV chưa hiệu chuẩn" not in final_title:
+        final_title = f"{final_title} (GV chưa hiệu chuẩn)"
+    final_note = GV_PROFILE_CHART_NOTE if note is None else (_strict_chart_text(note, field="gv_profile_chart.note") or "")
+    if "GV chưa hiệu chuẩn" not in final_note:
+        final_note = f"{GRAY_VALUE_LABEL} — {final_note}"
+
+    chart: Dict[str, Any] = {
+        "kind": CHART_KIND_DEPTH_PROFILE,
+        "profile_type": "gv_uncalibrated",
+        "title": final_title,
+        "x_label": "Độ sâu dọc trục (mm)",
+        "y_label": "GV chưa hiệu chuẩn",
+        "x_unit": "mm",
+        "y_unit": "GV",
+        "note": final_note,
+        "series": series,
+    }
+    _reject_f06_deep(chart, "gv_profile_chart")
+    return chart
+
+
+# ---------------------------------------------------------------------------
 # Dựng mục báo cáo (cùng cấu trúc dict với report_pdf)
 # ---------------------------------------------------------------------------
 def build_k14_sections(
@@ -1251,6 +1812,7 @@ def build_k14_sections(
     drill_protocol_status_code: Optional[str] = None,
     include_drill_protocol_section: bool = False,
     knowledge_base_path: Optional[Union[str, Path]] = None,
+    include_charts: bool = True,
 ) -> List[Dict[str, Any]]:
     """Ba mục K14 từ case đã validate, kèm mục/bảng trình tự khoan nháp tùy chọn (chỉ đọc)."""
     sites = collect_sites(case)
@@ -1309,13 +1871,20 @@ def build_k14_sections(
     limit_notes = ["Mức kiểm chứng: " + " ".join(verification_lines(case))]
     limit_notes += ["[%s | %s] %s" % (lim["id"], lim["ref"], lim["text"]) for lim in limits]
 
+    safety_chart = (
+        build_safety_margin_chart(case, sites=sites, constraints=constraints)
+        if include_charts
+        else None
+    )
     sections: List[Dict[str, Any]] = [
         {"id": "implant_sites", "title": "Bảng implant theo vị trí & khoảng cách an toàn",
-         "notes": [], "items": items_sites, "tables": tables_sites},
+         "notes": [], "items": items_sites, "tables": tables_sites,
+         "charts": [safety_chart] if safety_chart is not None else []},
         {"id": "safety_warnings", "title": "Cảnh báo an toàn", "notes": warn_notes,
-         "items": [], "tables": [build_warning_table(warnings)] if warnings else []},
+         "items": [], "tables": [build_warning_table(warnings)] if warnings else [],
+         "charts": []},
         {"id": "limitations", "title": "Giới hạn & mức kiểm chứng", "notes": limit_notes,
-         "items": [], "tables": []},
+         "items": [], "tables": [], "charts": []},
     ]
     if drill_section is not None:
         sections.insert(1, drill_section)
@@ -1323,11 +1892,17 @@ def build_k14_sections(
 
 
 __all__ = [
-    "ALLOWED_DRILL_BLOCKED_CODES", "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_BLOCKED_TEMPLATES",
+    "ALLOWED_DRILL_BLOCKED_CODES", "CHART_KIND_DEPTH_PROFILE", "CHART_KIND_SAFETY_MARGINS",
+    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_BLOCKED_TEMPLATES",
     "DRILL_CODE_CONFLICT", "DRILL_CODE_INVALID_KIT", "DRILL_CODE_MISSING_KIT", "DRILL_CODE_POSE_MISMATCH",
     "DRILL_CODE_SIMULATED_FORBIDDEN", "DRILL_PROTOCOL_RESEARCH_LABEL", "DRILL_STATUS_BLOCKED",
-    "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION", "LEVEL_WARNING", "UNMEASURED_TEXT",
+    "GV_PROFILE_CHART_NOTE", "GV_PROFILE_CHART_TITLE",
+    "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION", "LEVEL_WARNING",
+    "SAFETY_CHART_NOTE", "SAFETY_CHART_TITLE", "UNMEASURED_TEXT",
+    "WIDTH_PROFILE_CHART_NOTE", "WIDTH_PROFILE_CHART_TITLE",
     "applicable_limitations", "axis_tilt_deg", "build_drill_protocol_section", "build_drill_protocol_table",
-    "build_k14_sections", "build_warnings", "ceil_str", "collect_constraints", "collect_sites", "floor_str",
+    "build_gv_profile_chart", "build_k14_sections", "build_safety_margin_chart",
+    "build_safety_margin_chart_from_items", "build_warnings", "build_width_profile_chart",
+    "ceil_str", "collect_constraints", "collect_sites", "floor_str",
     "is_simulated_kit", "resolve_drill_protocol_section", "verification_lines",
 ]

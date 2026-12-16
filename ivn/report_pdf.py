@@ -45,7 +45,7 @@ import tempfile
 import textwrap
 import unicodedata
 import zlib
-from collections.abc import Sequence as _AbcSequence
+from collections.abc import Iterable as _AbcIterable, Iterator as _AbcIterator, Sequence as _AbcSequence
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -55,7 +55,17 @@ from ivn.bone_quality import (
     BoneQualityError,
     reject_quantitative_density,
 )
-from ivn.report_data import UNMEASURED_TEXT as _UNMEASURED, build_k14_sections
+from ivn.report_data import (
+    CHART_KIND_DEPTH_PROFILE,
+    CHART_KIND_SAFETY_MARGINS,
+    UNMEASURED_TEXT as _UNMEASURED,
+    build_gv_profile_chart,
+    build_k14_sections,
+    build_safety_margin_chart,
+    build_safety_margin_chart_from_items,
+    build_width_profile_chart,
+    floor_str as _floor_str,
+)
 from ivn.report_guard import allowed_values as _allowed_case_values, guard as report_guard
 from ivn.schema_validate import (
     SchemaValidationError,
@@ -247,7 +257,11 @@ def _build_width_table(title: str, rows_raw: Any) -> dict[str, Any] | None:
     }
 
 
-def _build_measurements_section(case_data: dict[str, Any]) -> dict[str, Any]:
+def _build_measurements_section(
+    case_data: dict[str, Any],
+    *,
+    include_charts: bool = True,
+) -> dict[str, Any]:
     items: list[dict[str, str]] = []
     tables: list[dict[str, Any]] = []
 
@@ -310,16 +324,23 @@ def _build_measurements_section(case_data: dict[str, Any]) -> dict[str, Any]:
     else:
         items.append({"label": "Bề rộng sống hàm sau mục tiêu", "value": UNMEASURED_TEXT})
 
+    width_chart = build_width_profile_chart(case_data) if include_charts else None
     return {
         "id": "measurements",
         "title": "2. Số đo giải phẫu & Bề rộng sống hàm",
         "notes": [],
         "items": items,
         "tables": tables,
+        "charts": [width_chart] if width_chart is not None else [],
     }
 
 
-def _build_bone_quality_section(case_data: dict[str, Any]) -> dict[str, Any]:
+def _build_bone_quality_section(
+    case_data: dict[str, Any],
+    *,
+    gray_profile: Any = None,
+    include_charts: bool = True,
+) -> dict[str, Any]:
     bq = case_data.get("bone_quality")
     if not isinstance(bq, dict):
         bq = {}
@@ -350,6 +371,17 @@ def _build_bone_quality_section(case_data: dict[str, Any]) -> dict[str, Any]:
         {"label": "Người đánh giá", "value": format_value(bq.get("evaluated_by"))},
         {"label": "Thời điểm đánh giá", "value": format_value(bq.get("evaluated_at"))},
     ]
+    charts: list[dict[str, Any]] = []
+    if include_charts and gray_profile is not None:
+        try:
+            charts.append(build_gv_profile_chart(gray_profile))
+        except BoneQualityError:
+            raise ReportPDFError(
+                "Từ chối biểu đồ hồ sơ GV chưa hiệu chuẩn: vi phạm hợp đồng F06 "
+                "(cấm HU/Hounsfield/Misch/D1–D4)."
+            ) from None
+        except (ValueError, TypeError) as exc:
+            raise ReportPDFError(f"Hồ sơ GV chưa hiệu chuẩn không hợp lệ: {exc}") from exc
     return {
         "id": "bone_quality",
         "title": "3. Đánh giá chất lượng xương định tính",
@@ -358,6 +390,7 @@ def _build_bone_quality_section(case_data: dict[str, Any]) -> dict[str, Any]:
         ],
         "items": items,
         "tables": [],
+        "charts": charts,
     }
 
 
@@ -629,12 +662,13 @@ _PHI_MASK_RES = (
     re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
     # SHA-256 (64 hex), SHA-1/MD5/dài hơn: chuỗi hex >= 32 ký tự
     re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
-    # SHA-256[:16] (real_plan.py:517) / short hash: 16..31 hex chứa chữ a-f (trừ nhãn CCCD ghép số)
+    # SHA-256[:16] (real_plan.py:517): đúng 16 ký tự hex chữ thường có ít nhất một chữ a-f
+    # (thu hẹp theo AUDIT-V264R P2-3: không nhận 17..31 ký tự, chữ hoa hay 0x -> chặn cccd079123456789a).
     re.compile(
-        r"(?<![0-9a-zA-Z])(?:0[xX])?"
-        r"(?![Cc]{3}[Dd]\d{9,12}(?![0-9a-zA-Z]))"
-        r"(?!\d{9,12}[Cc]{3}[Dd](?![0-9a-zA-Z]))"
-        r"(?=[0-9a-fA-F]{16,31}(?![0-9a-zA-Z]))[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*"
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
     ),
     # OID/DICOM UID dạng 1.2.826.0.1.3680043... hoặc nhánh UUID 2.25.<int>
     re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
@@ -782,13 +816,52 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
     return _phi_value_kind(rendered)
 
 
-def _coerce_pdf_text(value: Any, *, path: str = "sections") -> str:
+_FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _is_concrete_sequence(value: Any) -> bool:
+    return isinstance(value, _AbcSequence) and not isinstance(value, (str, bytes, bytearray, memoryview))
+
+
+def _assert_no_f06_text(text: str, *, path: str) -> None:
+    try:
+        reject_quantitative_density(text, _path=path)
+    except BoneQualityError:
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
+            "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
+        ) from None
+
+
+def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = False) -> str:
     """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` an toàn trước khi vẽ PDF."""
     if isinstance(value, str):
+        if check_f06:
+            _assert_no_f06_text(value, path=path)
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return bytes(value).decode("utf-8", errors="replace")
-    if value is None or isinstance(value, (bool, int, float, numbers.Number)):
+        rendered = bytes(value).decode("utf-8", errors="replace")
+        kind = _phi_value_kind(rendered)
+        if kind is None and "\x00" in rendered:
+            kind = _phi_value_kind(rendered.replace("\x00", ""))
+        if kind is not None:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                "giá trị đã bị chặn và không được in ra PDF."
+            )
+        if check_f06:
+            _assert_no_f06_text(rendered, path=path)
+            if "\x00" in rendered:
+                _assert_no_f06_text(rendered.replace("\x00", ""), path=path)
+        return rendered
+    if value is None or _is_bool_like(value) or isinstance(value, (int, float, numbers.Number)):
         return str(value)
     try:
         rendered = str(value)
@@ -802,6 +875,8 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections") -> str:
             f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
             "giá trị đã bị chặn và không được in ra PDF."
         )
+    if check_f06:
+        _assert_no_f06_text(rendered, path=path)
     return rendered
 
 
@@ -815,6 +890,10 @@ def _scan_phi_obj(
     """Quét đệ quy mọi chuỗi (giá trị và khóa) trong dict/list/tuple; raise ``ReportPDFError`` không echo."""
     if depth > _PHI_MAX_DEPTH:
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để quét PHI an toàn.")
+    if scan_non_str_leaves and isinstance(obj, _AbcIterator):
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa iterator/generator không thể quét PHI an toàn."
+        )
     if isinstance(obj, str):
         kind = _phi_value_kind(obj)
         if kind is not None:
@@ -841,9 +920,7 @@ def _scan_phi_obj(
                 scan_non_str_leaves=scan_non_str_leaves,
             )
     elif isinstance(obj, (list, tuple, set, frozenset)) or (
-        scan_non_str_leaves
-        and isinstance(obj, _AbcSequence)
-        and not isinstance(obj, (str, bytes, bytearray, memoryview))
+        scan_non_str_leaves and _is_concrete_sequence(obj)
     ):
         for idx, val in enumerate(obj):
             _scan_phi_obj(
@@ -852,6 +929,10 @@ def _scan_phi_obj(
                 depth + 1,
                 scan_non_str_leaves=scan_non_str_leaves,
             )
+    elif scan_non_str_leaves and isinstance(obj, _AbcIterable) and not isinstance(obj, (bytes, bytearray, memoryview)):
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa iterable phi-Sequence không thể quét PHI an toàn."
+        )
     elif scan_non_str_leaves:
         kind = _non_str_section_leaf_phi_kind(obj, path)
         if kind is not None:
@@ -871,10 +952,133 @@ def _reject_phi_values(case_data: Any) -> None:
         _scan_phi_obj(case_data, "$")
 
 
+def _normalize_sections_input(sections: Any) -> tuple[Mapping[str, Any], ...]:
+    """Xác thực ``sections`` là ``Sequence`` hữu hình (loại chuỗi/bytes/iterator) và đóng băng thành ``tuple``."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ "
+            "(không nhận chuỗi, bytes hoặc iterator/generator)."
+        )
+    frozen = tuple(sections)
+    for s_idx, sec in enumerate(frozen):
+        if not isinstance(sec, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: sections[{s_idx}] phải là dict/Mapping hợp lệ.")
+        for list_key in ("notes", "items", "tables", "charts"):
+            sub = sec.get(list_key)
+            if sub is not None and not _is_concrete_sequence(sub):
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: sections[{s_idx}].{list_key} phải là danh sách/tuple hợp lệ."
+                )
+    return frozen
+
+
 def _reject_phi_in_sections(sections: Any, case_id: Any) -> None:
     """Cổng xuất PDF (kể cả Slicer ``render_sections_pdf``): quét ``sections`` + ``case_id``."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ "
+            "(không nhận chuỗi, bytes hoặc iterator/generator)."
+        )
     _scan_phi_obj(case_id, "case_id", scan_non_str_leaves=True)
     _scan_phi_obj(sections, "sections", scan_non_str_leaves=True)
+
+
+def _scan_f06_chart_obj(obj: Any, path: str, depth: int = 0) -> None:
+    """Quét F06 đệ quy trên mọi kiểu lá biểu đồ (gồm ``memoryview``, ``Path``, custom ``__str__``)."""
+    if depth > _PHI_MAX_DEPTH:
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để kiểm định F06 an toàn.")
+    if isinstance(obj, _AbcIterator):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa iterator/generator không hợp lệ.")
+    if obj is None or _is_bool_like(obj) or isinstance(obj, numbers.Real):
+        return
+    if isinstance(obj, str):
+        _assert_no_f06_text(obj, path=path)
+        return
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        _coerce_pdf_text(obj, path=path, check_f06=True)
+        return
+    if isinstance(obj, Mapping):
+        for key, val in obj.items():
+            k_str = _coerce_pdf_text(key, path=f"{path}.?", check_f06=True)
+            try:
+                reject_quantitative_density({k_str: ""}, _path=f"{path}.?")
+            except BoneQualityError:
+                raise ReportPDFError(
+                    "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
+                    "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
+                ) from None
+            _scan_f06_chart_obj(val, f"{path}.{_safe_phi_path_key(key)}", depth + 1)
+        return
+    if isinstance(obj, (list, tuple, set, frozenset)) or _is_concrete_sequence(obj):
+        for idx, item in enumerate(obj):
+            _scan_f06_chart_obj(item, f"{path}[{idx}]", depth + 1)
+        return
+    if isinstance(obj, _AbcIterable):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa iterable phi-Sequence không hợp lệ.")
+    _coerce_pdf_text(obj, path=path, check_f06=True)
+
+
+def _validate_chart_text_field(
+    value: Any,
+    *,
+    path: str,
+    default: str = "",
+    strict_display: bool = False,
+) -> str:
+    """Xác thực trường văn bản biểu đồ: từ chối ``bool``/``NaN``/``±Inf`` và luôn kiểm PHI + F06."""
+    if value is None:
+        return default
+    if _is_bool_like(value):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} không chấp nhận giá trị bool.")
+    if isinstance(value, numbers.Real):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi văn bản hợp lệ (không nhận số/NaN/Inf).")
+    if strict_display and not isinstance(value, str):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
+    rendered = _coerce_pdf_text(value, path=path, check_f06=True)
+    if strict_display and _FORBIDDEN_DISPLAY_LITERAL_RE.search(rendered):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool).")
+    return unicodedata.normalize("NFC", rendered).strip()
+
+
+def _validate_chart_payload(chart: Mapping[str, Any], *, path: str) -> None:
+    """Kiểm định cấu trúc, kiểu số hữu hạn và trường hiển thị của biểu đồ trước khi vẽ."""
+    kind = _validate_chart_text_field(chart.get("kind"), path=f"{path}.kind").lower()
+    _validate_chart_text_field(chart.get("title"), path=f"{path}.title")
+    _validate_chart_text_field(chart.get("note"), path=f"{path}.note")
+    if "unit" in chart and chart["unit"] is not None:
+        _validate_chart_text_field(chart["unit"], path=f"{path}.unit")
+    if "x_label" in chart and chart["x_label"] is not None:
+        _validate_chart_text_field(chart["x_label"], path=f"{path}.x_label")
+    if "y_label" in chart and chart["y_label"] is not None:
+        _validate_chart_text_field(chart["y_label"], path=f"{path}.y_label")
+    if "profile_type" in chart and chart["profile_type"] is not None:
+        _validate_chart_text_field(chart["profile_type"], path=f"{path}.profile_type")
+    if kind == CHART_KIND_SAFETY_MARGINS:
+        _normalize_safety_bars(chart)
+    elif kind == CHART_KIND_DEPTH_PROFILE:
+        _normalize_depth_series(chart)
+
+
+def _reject_f06_in_charts(sections: Any) -> None:
+    """Fail closed nếu bất kỳ biểu đồ nào trong ``sections`` vi phạm F06 hoặc chứa NaN/Inf/bool."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ để kiểm định biểu đồ."
+        )
+    for s_idx, section in enumerate(sections):
+        if not isinstance(section, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: sections[{s_idx}] phải là dict/Mapping hợp lệ.")
+        charts = section.get("charts")
+        if charts is None:
+            continue
+        if not _is_concrete_sequence(charts):
+            raise ReportPDFError(f"sections[{s_idx}].charts phải là danh sách biểu đồ hợp lệ.")
+        for c_idx, chart in enumerate(charts):
+            if not isinstance(chart, Mapping):
+                raise ReportPDFError(f"sections[{s_idx}].charts[{c_idx}] phải là dict/Mapping hợp lệ.")
+            cpath = f"sections[{s_idx}].charts[{c_idx}]"
+            _scan_f06_chart_obj(chart, cpath)
+            _validate_chart_payload(chart, path=cpath)
 
 
 def build_report_sections(
@@ -887,6 +1091,8 @@ def build_report_sections(
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
     knowledge_base_path: str | Path | None = None,
+    gray_profile: Any = None,
+    include_charts: bool = True,
 ) -> list[dict[str, Any]]:
     """Xác thực ``case_data`` và dựng các mục báo cáo tiếng Việt chuẩn hóa.
 
@@ -901,6 +1107,14 @@ def build_report_sections(
         _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason")
     if isinstance(drill_protocol_status_code, str):
         _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code")
+    if gray_profile is not None:
+        if isinstance(gray_profile, Mapping):
+            _scan_phi_obj(gray_profile, "gray_profile", scan_non_str_leaves=True)
+        else:
+            for attr in ("depths_mm", "axis_gv", "ring_mean_gv"):
+                raw_attr = getattr(gray_profile, attr, None)
+                if raw_attr is not None:
+                    _scan_phi_obj(raw_attr, f"gray_profile.{attr}", scan_non_str_leaves=True)
 
     try:
         validate_case(case_data)
@@ -933,19 +1147,24 @@ def build_report_sections(
                 drill_protocol_status_code=drill_protocol_status_code,
                 include_drill_protocol_section=True,
                 knowledge_base_path=knowledge_base_path,
+                include_charts=include_charts,
             )
         except GuideError as exc:
             raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
     else:
         try:
-            k14_sections = build_k14_sections(case_data, knowledge_base_path=knowledge_base_path)
+            k14_sections = build_k14_sections(
+                case_data,
+                knowledge_base_path=knowledge_base_path,
+                include_charts=include_charts,
+            )
         except GuideError as exc:
             raise ReportPDFError(f"Hồ sơ báo cáo không nhất quán: {exc}") from exc
 
     sections: list[dict[str, Any]] = [
         _build_header_section(case_data),
-        _build_measurements_section(case_data),
-        _build_bone_quality_section(case_data),
+        _build_measurements_section(case_data, include_charts=include_charts),
+        _build_bone_quality_section(case_data, gray_profile=gray_profile, include_charts=include_charts),
         _build_implant_augmentation_section(case_data),
         _build_decision_cost_section(case_data),
         *k14_sections,
@@ -964,6 +1183,7 @@ def build_report_sections(
         })
 
     _reject_phi_in_sections(sections, case_data.get("case_id", ""))
+    _reject_f06_in_charts(sections)
     return sections
 
 
@@ -1151,6 +1371,199 @@ def _fit_line_fontsize(
     if needed_pt <= avail_pt:
         return base_fontsize
     return max(min_fontsize, round(base_fontsize * (avail_pt / needed_pt), 2))
+
+
+def _strict_pdf_chart_float(value: Any, *, path: str, allow_none: bool) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} không được là None.")
+    if _is_bool_like(value):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} không chấp nhận giá trị bool.")
+    if not isinstance(value, numbers.Real):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} phải là số thực hữu hạn.")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} chứa giá trị không hữu hạn (NaN/Inf).")
+    return val
+
+
+def _chart_num_text(val: float) -> str:
+    rounded = round(float(val), 2)
+    if rounded == 0.0:
+        rounded = 0.0
+    txt = f"{rounded:.2f}".rstrip("0").rstrip(".")
+    return "0" if txt in ("", "-0") else txt
+
+
+def _hex_to_rgb(hex_color: Any, default: tuple[float, float, float] = (0.01, 0.52, 0.78)) -> tuple[float, float, float]:
+    if not isinstance(hex_color, str):
+        return default
+    raw = hex_color.strip().lstrip("#")
+    if len(raw) != 6:
+        return default
+    try:
+        return (int(raw[0:2], 16) / 255.0, int(raw[2:4], 16) / 255.0, int(raw[4:6], 16) / 255.0)
+    except ValueError:
+        return default
+
+
+def _safety_bar_color(status: str, value: float | None) -> str:
+    if status == "VIOLATION" or (value is not None and value < 0.0):
+        return "#DC2626"
+    if status == "WITHIN_THRESHOLD":
+        return "#0F766E"
+    if status == "UNKNOWN" or value is None:
+        return "#D97706"
+    return "#0284C7"
+
+
+def _select_grounded_indices(count: int, max_labels: int = 4) -> list[int]:
+    if count <= 0:
+        return []
+    if count <= max_labels:
+        return list(range(count))
+    if max_labels <= 1:
+        return [0]
+    chosen: list[int] = []
+    for k in range(max_labels):
+        idx = int(round(k * (count - 1) / (max_labels - 1)))
+        if idx not in chosen:
+            chosen.append(idx)
+    return chosen
+
+
+def _clip_single_line(text: str, max_chars: int) -> str:
+    norm = unicodedata.normalize("NFC", text).strip()
+    if max_chars <= 3 or len(norm) <= max_chars:
+        return norm
+    return norm[: max_chars - 3].rstrip() + "..."
+
+
+def _normalize_safety_bars(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
+    unit = _validate_chart_text_field(chart.get("unit"), path="chart.unit", default="mm") or "mm"
+    raw_bars = chart.get("bars")
+    if raw_bars is None:
+        return []
+    if not _is_concrete_sequence(raw_bars):
+        raise ReportPDFError("Từ chối xuất báo cáo: chart.bars phải là danh sách/tuple hợp lệ.")
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_bars):
+        if not isinstance(raw, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.bars[{idx}] phải là dict/Mapping hợp lệ.")
+        label = _validate_chart_text_field(
+            raw.get("label"), path=f"chart.bars[{idx}].label", default=f"Mục #{idx + 1}"
+        ) or f"Mục #{idx + 1}"
+        val_raw = raw["value"] if "value" in raw else raw.get("value_mm")
+        val = _strict_pdf_chart_float(val_raw, path=f"chart.bars[{idx}].value", allow_none=True)
+        thr_raw = raw["threshold"] if "threshold" in raw else raw.get("threshold_mm")
+        thr = _strict_pdf_chart_float(thr_raw, path=f"chart.bars[{idx}].threshold", allow_none=True)
+        thr_op = _validate_chart_text_field(
+            raw.get("threshold_op"),
+            path=f"chart.bars[{idx}].threshold_op",
+            default=(">=" if thr is not None else ""),
+        )
+        raw_disp = raw.get("display_value")
+        if raw_disp is not None:
+            disp_checked = _validate_chart_text_field(
+                raw_disp, path=f"chart.bars[{idx}].display_value", strict_display=True
+            )
+            disp = disp_checked or ("UNKNOWN" if val is None else (f"{_floor_str(val)} {unit}" if unit else _floor_str(val)))
+        elif val is None:
+            disp = "UNKNOWN"
+        else:
+            f_str = _floor_str(val)
+            disp = f"{f_str} {unit}" if unit else f_str
+        raw_thr_lbl = raw.get("threshold_label")
+        if raw_thr_lbl is not None:
+            thr_lbl_checked = _validate_chart_text_field(
+                raw_thr_lbl, path=f"chart.bars[{idx}].threshold_label", strict_display=True
+            )
+            thr_lbl = thr_lbl_checked or (f"ngưỡng {thr_op or '>='} {_chart_num_text(thr)} {unit}".strip() if thr is not None else "chưa có ngưỡng")
+        elif thr is not None:
+            thr_num = _chart_num_text(thr)
+            thr_lbl = f"ngưỡng {thr_op or '>='} {thr_num} {unit}".strip()
+        else:
+            thr_lbl = "chưa có ngưỡng"
+        status = _validate_chart_text_field(raw.get("status"), path=f"chart.bars[{idx}].status").upper()
+        if status not in ("WITHIN_THRESHOLD", "VIOLATION", "NO_THRESHOLD", "UNKNOWN"):
+            if val is None:
+                status = "UNKNOWN"
+            elif thr is None:
+                status = "NO_THRESHOLD"
+            elif (thr_op in ("", ">=") and val < thr) or (thr_op == ">" and val <= thr) or (thr_op == "<=" and val > thr) or (thr_op == "<" and val >= thr):
+                status = "VIOLATION"
+            else:
+                status = "WITHIN_THRESHOLD"
+        out.append({
+            "label": label,
+            "value": val,
+            "display_value": disp,
+            "threshold": thr,
+            "threshold_label": thr_lbl,
+            "status": status,
+        })
+    return out
+
+
+def _normalize_depth_series(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_series = chart.get("series")
+    if raw_series is None:
+        return []
+    if not _is_concrete_sequence(raw_series):
+        raise ReportPDFError("Từ chối xuất báo cáo: chart.series phải là danh sách/tuple hợp lệ.")
+    palette = ("#0284C7", "#0F766E", "#D97706", "#7C3AED")
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_series):
+        if not isinstance(raw, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.series[{idx}] phải là dict/Mapping hợp lệ.")
+        name = _validate_chart_text_field(
+            raw.get("name"), path=f"chart.series[{idx}].name", default=f"Chuỗi #{idx + 1}"
+        ) or f"Chuỗi #{idx + 1}"
+        style = _validate_chart_text_field(
+            raw.get("style"), path=f"chart.series[{idx}].style", default="solid"
+        ).lower() or "solid"
+        color = _validate_chart_text_field(
+            raw.get("color"), path=f"chart.series[{idx}].color", default=palette[idx % len(palette)]
+        ) or palette[idx % len(palette)]
+        pts_raw = raw.get("points")
+        if pts_raw is None:
+            pts_raw = ()
+        elif not _is_concrete_sequence(pts_raw):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.series[{idx}].points phải là danh sách/tuple hợp lệ.")
+        pts: list[tuple[float, float | None]] = []
+        for p_idx, p in enumerate(pts_raw):
+            if isinstance(p, Mapping):
+                d_raw = p.get("depth_mm") if "depth_mm" in p else p.get("x")
+                v_raw = p.get("value") if "value" in p else p.get("y")
+            elif _is_concrete_sequence(p) and len(p) >= 2:
+                d_raw, v_raw = p[0], p[1]
+            else:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: điểm chart.series[{idx}].points[{p_idx}] không hợp lệ."
+                )
+            d = _strict_pdf_chart_float(d_raw, path=f"chart.series[{idx}].points[{p_idx}].depth_mm", allow_none=False)
+            assert d is not None
+            v = _strict_pdf_chart_float(v_raw, path=f"chart.series[{idx}].points[{p_idx}].value", allow_none=True)
+            pts.append((d, v))
+        pts.sort(key=lambda item: item[0])
+        out.append({"name": name, "style": style, "color": color, "points": pts})
+    return out
+
+
+def _split_contiguous_points(points: list[tuple[float, float | None]]) -> list[list[tuple[float, float]]]:
+    runs: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for d, v in points:
+        if v is None:
+            if cur:
+                runs.append(cur)
+                cur = []
+        else:
+            cur.append((d, v))
+    if cur:
+        runs.append(cur)
+    return runs
 
 
 class _PDFPageBuilder:
@@ -1422,6 +1835,395 @@ class _PDFPageBuilder:
             x += w
         self.y -= row_h
 
+    def draw_chart(self, chart: Mapping[str, Any]) -> None:
+        if not isinstance(chart, Mapping):
+            return
+        kind = _validate_chart_text_field(chart.get("kind"), path="chart.kind").lower()
+        if kind == CHART_KIND_SAFETY_MARGINS:
+            self._draw_safety_margins_chart(chart)
+        elif kind == CHART_KIND_DEPTH_PROFILE:
+            self._draw_depth_profile_chart(chart)
+        else:
+            title = _validate_chart_text_field(chart.get("title"), path="chart.title")
+            note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+            if title:
+                self.draw_note_box(f"{title}: {note}" if note else title)
+
+    def _draw_safety_margins_chart(self, chart: Mapping[str, Any]) -> None:
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ biên độ an toàn K10") or "Biểu đồ biên độ an toàn K10"
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+        all_bars = _normalize_safety_bars(chart)
+        if not all_bars:
+            box_h = 0.072
+            self._ensure_space(box_h + 0.010)
+            y0 = self.y - box_h
+            self.ax.add_patch(
+                self._rectangle_cls(
+                    (_MARGIN_LEFT, y0), _CONTENT_WIDTH, box_h,
+                    facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.7,
+                )
+            )
+            self.ax.text(
+                _MARGIN_LEFT + 0.010, self.y - 0.014, title,
+                fontproperties=self.font_bold, fontsize=8.3, color="#0F172A", va="center",
+            )
+            self.ax.text(
+                _MARGIN_LEFT + _CONTENT_WIDTH * 0.5, y0 + 0.024,
+                "UNKNOWN — chưa có số đo khoảng cách an toàn",
+                fontproperties=self.font_regular, fontsize=7.5, color="#92400E", va="center", ha="center",
+            )
+            self.y = y0 - 0.010
+            return
+
+        # Chia nhóm tối đa 10 thanh/khối để luôn vừa trang A4 và không tràn lề.
+        chunk_size = 10
+        for chunk_start in range(0, len(all_bars), chunk_size):
+            bars = all_bars[chunk_start : chunk_start + chunk_size]
+            note_lines = (
+                _wrap_to_em_budget(note, target_em=102.0, max_em=115.0)
+                if note and chunk_start == 0
+                else []
+            )
+            header_h = 0.024 + len(note_lines) * 0.0125
+            row_h = 0.027
+            legend_h = 0.022
+            pad_bottom = 0.008
+            box_h = header_h + len(bars) * row_h + legend_h + pad_bottom
+            self._ensure_space(box_h + 0.010)
+
+            y_top = self.y
+            y_bot = y_top - box_h
+            self.ax.add_patch(
+                self._rectangle_cls(
+                    (_MARGIN_LEFT, y_bot), _CONTENT_WIDTH, box_h,
+                    facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.7,
+                )
+            )
+            self.ax.text(
+                _MARGIN_LEFT + 0.010, y_top - 0.013, title,
+                fontproperties=self.font_bold, fontsize=8.3, color="#0F172A", va="center",
+            )
+            cur_y = y_top - 0.025
+            for nline in note_lines:
+                self.ax.text(
+                    _MARGIN_LEFT + 0.010, cur_y, nline,
+                    fontproperties=self.font_regular, fontsize=6.8, color="#475569", va="center",
+                )
+                cur_y -= 0.0125
+
+            # Tỷ lệ hình học thuần nội bộ (không in giá trị biên trục ra văn bản).
+            finite_nums = [
+                v
+                for b in bars
+                for v in (b["value"], b["threshold"])
+                if v is not None
+            ]
+            min_v = min([0.0] + finite_nums)
+            max_v = max([1.0] + [abs(v) for v in finite_nums]) * 1.15
+            span = max(max_v - min_v, 1e-6)
+
+            label_x = _MARGIN_LEFT + 0.010
+            track_x = _MARGIN_LEFT + _CONTENT_WIDTH * 0.31
+            track_w = _CONTENT_WIDTH * 0.36
+            val_x = track_x + track_w + 0.012
+
+            def _map_x(v: float) -> float:
+                frac = max(0.0, min(1.0, (v - min_v) / span))
+                return track_x + frac * track_w
+
+            zero_x = _map_x(0.0)
+            row_top = y_top - header_h - 0.003
+            for idx, bar in enumerate(bars):
+                cy = row_top - idx * row_h - row_h * 0.5
+                bar_h = 0.014
+                bar_y = cy - bar_h * 0.5
+                lbl_txt = _clip_single_line(bar["label"], 34)
+                self.ax.text(
+                    label_x, cy, lbl_txt,
+                    fontproperties=self.font_regular, fontsize=7.1, color="#1E293B", va="center",
+                )
+                # Nền rãnh thanh ngang
+                self.ax.add_patch(
+                    self._rectangle_cls(
+                        (track_x, bar_y), track_w, bar_h,
+                        facecolor="#E2E8F0", edgecolor="none",
+                    )
+                )
+                self.ax.plot(
+                    [zero_x, zero_x], [bar_y - 0.002, bar_y + bar_h + 0.002],
+                    color="#64748B", linewidth=0.6,
+                )
+
+                val = bar["value"]
+                status = bar["status"]
+                if val is None:
+                    self.ax.add_patch(
+                        self._rectangle_cls(
+                            (track_x, bar_y), track_w, bar_h,
+                            facecolor="#FEF3C7", edgecolor="#D97706", linewidth=0.7, linestyle="--",
+                        )
+                    )
+                    self.ax.text(
+                        track_x + track_w * 0.5, cy, "UNKNOWN",
+                        fontproperties=self.font_bold, fontsize=6.6, color="#92400E", va="center", ha="center",
+                    )
+                else:
+                    vx = _map_x(val)
+                    bx0 = min(zero_x, vx)
+                    bw = max(0.003, abs(vx - zero_x))
+                    self.ax.add_patch(
+                        self._rectangle_cls(
+                            (bx0, bar_y), bw, bar_h,
+                            facecolor=_safety_bar_color(status, val), edgecolor="none",
+                        )
+                    )
+
+                thr = bar["threshold"]
+                if thr is not None:
+                    tx = _map_x(thr)
+                    self.ax.plot(
+                        [tx, tx], [bar_y - 0.0035, bar_y + bar_h + 0.0035],
+                        color="#B45309", linewidth=1.25, linestyle="--",
+                    )
+
+                right_txt = (
+                    f"{bar['display_value']} ({bar['threshold_label']})"
+                    if bar["threshold_label"]
+                    else bar["display_value"]
+                )
+                right_color = "#B91C1C" if status == "VIOLATION" else ("#92400E" if val is None else "#0F172A")
+                right_lines = _wrap_to_em_budget(right_txt, target_em=32.0, max_em=44.0) or [right_txt]
+                if len(right_lines) > 2:
+                    right_lines = [right_lines[0], " ".join(right_lines[1:])]
+                right_fs = _fit_line_fontsize(right_lines, _MARGIN_RIGHT - val_x - 0.006, 6.6, min_fontsize=4.6)
+                right_fp = self.font_bold if status in ("VIOLATION", "UNKNOWN") else self.font_regular
+                if len(right_lines) == 1:
+                    self.ax.text(
+                        val_x, cy, right_lines[0],
+                        fontproperties=right_fp, fontsize=right_fs, color=right_color, va="center",
+                    )
+                else:
+                    self.ax.text(
+                        val_x, cy + 0.0052, right_lines[0],
+                        fontproperties=right_fp, fontsize=right_fs, color=right_color, va="center",
+                    )
+                    self.ax.text(
+                        val_x, cy - 0.0052, right_lines[1],
+                        fontproperties=right_fp, fontsize=right_fs, color=right_color, va="center",
+                    )
+
+            # Chú giải màu & đường ngưỡng ở đáy biểu đồ (không chứa số)
+            leg_y = y_bot + 0.011
+            leg_items = (
+                ("#0F766E", "Đạt ngưỡng khai báo", False),
+                ("#DC2626", "Vi phạm ngưỡng", False),
+                ("#0284C7", "Chưa có ngưỡng", False),
+                ("#B45309", "Đường ngưỡng duyệt", True),
+                ("#D97706", "UNKNOWN", False),
+            )
+            lx = _MARGIN_LEFT + 0.010
+            for color, ltxt, is_line in leg_items:
+                if is_line:
+                    self.ax.plot(
+                        [lx, lx + 0.012], [leg_y, leg_y],
+                        color=color, linewidth=1.2, linestyle="--",
+                    )
+                else:
+                    self.ax.add_patch(
+                        self._rectangle_cls((lx, leg_y - 0.0035), 0.010, 0.007, facecolor=color, edgecolor="none")
+                    )
+                self.ax.text(
+                    lx + 0.015, leg_y, ltxt,
+                    fontproperties=self.font_regular, fontsize=6.4, color="#334155", va="center",
+                )
+                lx += 0.025 + len(ltxt) * 0.0068
+
+            self.y = y_bot - 0.010
+
+    def _draw_depth_profile_chart(self, chart: Mapping[str, Any]) -> None:
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ theo độ sâu") or "Biểu đồ theo độ sâu"
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+        x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
+        y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+        profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
+        series_list = _normalize_depth_series(chart)
+
+        note_lines = _wrap_to_em_budget(note, target_em=102.0, max_em=115.0) if note else []
+        header_h = 0.024 + len(note_lines) * 0.0125 + 0.018
+        plot_h = 0.118
+        footer_h = 0.030
+        box_h = header_h + plot_h + footer_h
+        self._ensure_space(box_h + 0.010)
+
+        y_top = self.y
+        y_bot = y_top - box_h
+        self.ax.add_patch(
+            self._rectangle_cls(
+                (_MARGIN_LEFT, y_bot), _CONTENT_WIDTH, box_h,
+                facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.7,
+            )
+        )
+        self.ax.text(
+            _MARGIN_LEFT + 0.010, y_top - 0.013, title,
+            fontproperties=self.font_bold, fontsize=8.3, color="#0F172A", va="center",
+        )
+        cur_y = y_top - 0.025
+        for nline in note_lines:
+            self.ax.text(
+                _MARGIN_LEFT + 0.010, cur_y, nline,
+                fontproperties=self.font_regular, fontsize=6.7, color="#475569", va="center",
+            )
+            cur_y -= 0.0125
+
+        # Chú giải chuỗi (series)
+        leg_y = cur_y - 0.002
+        lx = _MARGIN_LEFT + 0.010
+        for s in series_list:
+            ls = "--" if s["style"] == "dashed" else "-"
+            self.ax.plot([lx, lx + 0.018], [leg_y, leg_y], color=s["color"], linewidth=1.4, linestyle=ls)
+            self.ax.text(
+                lx + 0.022, leg_y, s["name"],
+                fontproperties=self.font_regular, fontsize=6.7, color="#1E293B", va="center",
+            )
+            lx += 0.034 + len(s["name"]) * 0.0072
+
+        plot_x = _MARGIN_LEFT + 0.068
+        plot_w = _CONTENT_WIDTH - 0.095
+        plot_y0 = y_bot + footer_h
+        plot_y1 = plot_y0 + plot_h
+
+        self.ax.text(
+            _MARGIN_LEFT + 0.010, plot_y1 + 0.006, y_label,
+            fontproperties=self.font_bold, fontsize=6.7, color="#334155", va="bottom",
+        )
+        self.ax.add_patch(
+            self._rectangle_cls(
+                (plot_x, plot_y0), plot_w, plot_h,
+                facecolor="#FFFFFF", edgecolor="#CBD5E1", linewidth=0.6,
+            )
+        )
+
+        finite_pairs = [
+            (d, v)
+            for s in series_list
+            for d, v in s["points"]
+            if v is not None
+        ]
+        if not finite_pairs:
+            self.ax.text(
+                plot_x + plot_w * 0.5, plot_y0 + plot_h * 0.5,
+                "UNKNOWN — chưa đo được dữ liệu theo độ sâu (không thay bằng số giả định)",
+                fontproperties=self.font_bold, fontsize=7.2, color="#92400E", va="center", ha="center",
+            )
+            self.ax.text(
+                plot_x + plot_w * 0.5, y_bot + 0.010, x_label,
+                fontproperties=self.font_regular, fontsize=6.7, color="#334155", va="center", ha="center",
+            )
+            self.y = y_bot - 0.010
+            return
+
+        # Đường lưới ngang tham chiếu hình học (không in số trục giả)
+        for frac in (0.25, 0.50, 0.75):
+            gy = plot_y0 + frac * plot_h
+            self.ax.plot([plot_x, plot_x + plot_w], [gy, gy], color="#E2E8F0", linewidth=0.5)
+        self.ax.plot([plot_x, plot_x + plot_w], [plot_y0, plot_y0], color="#64748B", linewidth=0.8)
+        self.ax.plot([plot_x, plot_x], [plot_y0, plot_y1], color="#64748B", linewidth=0.8)
+
+        all_depths = sorted({d for s in series_list for d, _v in s["points"]})
+        x_min, x_max = min(all_depths), max(all_depths)
+        if abs(x_max - x_min) < 1e-9:
+            x_min -= 1.0
+            x_max += 1.0
+        vals = [v for _d, v in finite_pairs]
+        y_data_min, y_data_max = min(vals), max(vals)
+        if profile_type == "bone_width":
+            y_lo = min(0.0, y_data_min)
+            y_hi = max(y_data_max * 1.18, y_lo + 1.0)
+        else:
+            pad_y = max(10.0, (y_data_max - y_data_min) * 0.18)
+            y_lo = y_data_min - pad_y
+            y_hi = y_data_max + pad_y
+        x_span = max(x_max - x_min, 1e-6)
+        y_span = max(y_hi - y_lo, 1e-6)
+
+        def _px(d: float) -> float:
+            return plot_x + 0.02 * plot_w + ((d - x_min) / x_span) * (plot_w * 0.96)
+
+        def _py(v: float) -> float:
+            return plot_y0 + 0.08 * plot_h + ((v - y_lo) / y_span) * (plot_h * 0.82)
+
+        for s in series_list:
+            ls = "--" if s["style"] == "dashed" else "-"
+            runs = _split_contiguous_points(s["points"])
+            for run in runs:
+                xs = [_px(d) for d, _v in run]
+                ys = [_py(v) for _d, v in run]
+                if len(run) >= 2:
+                    self.ax.plot(xs, ys, color=s["color"], linewidth=1.35, linestyle=ls)
+                for px_val, py_val in zip(xs, ys):
+                    self.ax.add_patch(
+                        self._rectangle_cls(
+                            (px_val - 0.0025, py_val - 0.0020), 0.005, 0.004,
+                            facecolor=s["color"], edgecolor="none",
+                        )
+                    )
+
+        # Nhãn độ sâu thực từ dữ liệu (chỉ in số thực có trong dữ liệu đầu vào)
+        last_lbl_x = -1.0
+        for idx in _select_grounded_indices(len(all_depths), max_labels=5):
+            d = all_depths[idx]
+            dx = _px(d)
+            if dx - last_lbl_x < 0.055 and idx != len(all_depths) - 1:
+                continue
+            self.ax.plot([dx, dx], [plot_y0 - 0.003, plot_y0], color="#64748B", linewidth=0.6)
+            self.ax.text(
+                dx, plot_y0 - 0.009, _chart_num_text(d),
+                fontproperties=self.font_regular, fontsize=6.4, color="#334155", va="center", ha="center",
+            )
+            last_lbl_x = dx
+
+        # Nhãn giá trị thực tại các điểm mốc trên chuỗi chính (không bịa mốc trục)
+        primary_pts = [(d, v) for d, v in series_list[0]["points"] if v is not None] if series_list else []
+        if primary_pts:
+            key_indices = set(_select_grounded_indices(len(primary_pts), max_labels=4))
+            min_i = min(range(len(primary_pts)), key=lambda i: primary_pts[i][1])
+            max_i = max(range(len(primary_pts)), key=lambda i: primary_pts[i][1])
+            key_indices.update((min_i, max_i))
+            last_val_x = -1.0
+            for idx in sorted(key_indices):
+                d, v = primary_pts[idx]
+                vx, vy = _px(d), _py(v)
+                if vx - last_val_x < 0.065 and idx not in (min_i, max_i):
+                    continue
+                dy = 0.009 if vy < plot_y1 - 0.018 else -0.010
+                self.ax.text(
+                    vx, vy + dy, _chart_num_text(v),
+                    fontproperties=self.font_bold, fontsize=6.3, color=series_list[0]["color"],
+                    va="center", ha="center",
+                )
+                last_val_x = vx
+
+        # Nếu có chuỗi nét đứt (vd "Yêu cầu" hoặc vòng quanh trụ) thì ghi mốc giá trị cuối
+        for extra in series_list[1:]:
+            epts = [(d, v) for d, v in extra["points"] if v is not None]
+            if not epts:
+                continue
+            ed, ev = epts[-1]
+            ex, ey = _px(ed), _py(ev)
+            self.ax.text(
+                min(plot_x + plot_w - 0.004, ex + 0.004),
+                max(plot_y0 + 0.008, ey - 0.009),
+                _chart_num_text(ev),
+                fontproperties=self.font_regular, fontsize=6.2, color=extra["color"],
+                va="center", ha="right",
+            )
+
+        self.ax.text(
+            plot_x + plot_w * 0.5, y_bot + 0.009, x_label,
+            fontproperties=self.font_regular, fontsize=6.7, color="#334155", va="center", ha="center",
+        )
+        self.y = y_bot - 0.010
+
     def finalize_footers(self) -> None:
         total = len(self.figures)
         for idx, fig in enumerate(self.figures, start=1):
@@ -1653,7 +2455,9 @@ def _render_sections_pdf_pure_python(
     vector diacritic overlays for non-WinAnsi Vietnamese characters so visual rendering and
     ``/ToUnicode`` text extraction match strictly within A4 page bounds.
     """
-    _reject_phi_in_sections(sections, case_id)
+    sections_seq = _normalize_sections_input(sections)
+    _reject_phi_in_sections(sections_seq, case_id)
+    _reject_f06_in_charts(sections_seq)
     case_id = _coerce_pdf_text(case_id, path="case_id")
     page_w = 595.28
     page_h = 841.89
@@ -1670,33 +2474,318 @@ def _render_sections_pdf_pure_python(
         cap = _max_chars_for(size)
         return _wrap_with_hard_limit(norm, width=cap, hard_max=cap) or [""]
 
-    # Build paginated items; tables carry repeating header_lines across page breaks.
-    pages: list[list[tuple[str, bool, float, float]]] = []
-    cur_page: list[tuple[str, bool, float, float]] = []
+    def _fit_box_text(raw_text: str, size: float, box_w: float) -> str:
+        norm = _normalize_fallback_text(raw_text).strip()
+        cap = max(4, int(box_w // (0.60 * size)))
+        if len(norm) <= cap:
+            return norm
+        return norm[: max(1, cap - 3)].rstrip() + "..."
+
+    # Build paginated items (text entries + pure PDF vector graphics ops per page).
+    pages: list[list[tuple[str, bool, float, float, float]]] = []
+    page_gfx: list[list[str]] = []
+    cur_page: list[tuple[str, bool, float, float, float]] = []
+    cur_gfx: list[str] = []
     y = top_y
 
+    def _flush_page() -> None:
+        nonlocal cur_page, cur_gfx, y
+        pages.append(cur_page)
+        page_gfx.append(cur_gfx)
+        cur_page = []
+        cur_gfx = []
+        y = top_y
+
     def _emit_line(text: str, is_bold: bool, size: float) -> None:
-        nonlocal cur_page, y
+        nonlocal y
         step = size + 3.6 if text else size
-        if y - step < bottom_y and cur_page:
-            pages.append(cur_page)
-            cur_page = []
-            y = top_y
+        if y - step < bottom_y and (cur_page or cur_gfx):
+            _flush_page()
         if text:
-            cur_page.append((text, is_bold, size, y))
+            cur_page.append((text, is_bold, size, margin_x, y))
         y -= step
 
+    def _emit_text_at(text: str, is_bold: bool, size: float, pos_x: float, pos_y: float, max_w: float) -> None:
+        fitted = _fit_box_text(text, size, max_w)
+        if fitted:
+            cur_page.append((fitted, is_bold, size, pos_x, pos_y))
+
     def _emit_table_row(row_lines: list[tuple[str, bool, float]], header_lines: list[tuple[str, bool, float]]) -> None:
-        nonlocal cur_page, y
+        nonlocal y
         needed = sum(s + 3.6 for _t, _b, s in row_lines)
-        if y - needed < bottom_y and cur_page:
-            pages.append(cur_page)
-            cur_page = []
-            y = top_y
+        if y - needed < bottom_y and (cur_page or cur_gfx):
+            _flush_page()
             for h_text, h_bold, h_size in header_lines:
                 _emit_line(h_text, h_bold, h_size)
         for r_text, r_bold, r_size in row_lines:
             _emit_line(r_text, r_bold, r_size)
+
+    def _emit_chart(chart: Mapping[str, Any]) -> None:
+        nonlocal y
+        if not isinstance(chart, Mapping):
+            return
+        kind = _validate_chart_text_field(chart.get("kind"), path="chart.kind").lower()
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title")
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+
+        if kind == CHART_KIND_SAFETY_MARGINS:
+            all_bars = _normalize_safety_bars(chart)
+            if not all_bars:
+                box_h = 56.0
+                if y - box_h < bottom_y and (cur_page or cur_gfx):
+                    _flush_page()
+                y_bot = y - box_h
+                cur_gfx.append(
+                    f"q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.7 w "
+                    f"{margin_x:.2f} {y_bot:.2f} {usable_w:.2f} {box_h:.2f} re B Q"
+                )
+                _emit_text_at(title, True, 8.0, margin_x + 8.0, y - 14.0, usable_w - 16.0)
+                _emit_text_at(
+                    "UNKNOWN — chưa có số đo khoảng cách an toàn",
+                    True, 7.2, margin_x + 18.0, y_bot + 18.0, usable_w - 36.0,
+                )
+                y = y_bot - 10.0
+                return
+
+            chunk_size = 10
+            for chunk_start in range(0, len(all_bars), chunk_size):
+                bars = all_bars[chunk_start : chunk_start + chunk_size]
+                note_lines = _fit_lines(note, 6.8) if (note and chunk_start == 0) else []
+                header_h = 20.0 + len(note_lines) * 10.0
+                row_h = 22.0
+                legend_h = 18.0
+                box_h = header_h + len(bars) * row_h + legend_h + 6.0
+                if y - box_h < bottom_y and (cur_page or cur_gfx):
+                    _flush_page()
+                y_top = y
+                y_bot = y_top - box_h
+                cur_gfx.append(
+                    f"q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.7 w "
+                    f"{margin_x:.2f} {y_bot:.2f} {usable_w:.2f} {box_h:.2f} re B Q"
+                )
+                _emit_text_at(title, True, 8.0, margin_x + 8.0, y_top - 13.0, usable_w - 16.0)
+                ny = y_top - 23.0
+                for nln in note_lines:
+                    _emit_text_at(nln, False, 6.6, margin_x + 8.0, ny, usable_w - 16.0)
+                    ny -= 10.0
+
+                finite_nums = [v for b in bars for v in (b["value"], b["threshold"]) if v is not None]
+                min_v = min([0.0] + finite_nums)
+                max_v = max([1.0] + [abs(v) for v in finite_nums]) * 1.15
+                span = max(max_v - min_v, 1e-6)
+
+                label_x = margin_x + 8.0
+                label_w = usable_w * 0.30
+                track_x = margin_x + usable_w * 0.32
+                track_w = usable_w * 0.34
+                val_x = track_x + track_w + 8.0
+                val_w = (margin_x + usable_w - 8.0) - val_x
+
+                def _px_bar(v: float) -> float:
+                    return track_x + max(0.0, min(1.0, (v - min_v) / span)) * track_w
+
+                zero_x = _px_bar(0.0)
+                row_top = y_top - header_h - 4.0
+                for idx, bar in enumerate(bars):
+                    cy = row_top - idx * row_h - row_h * 0.5
+                    bh = 10.0
+                    by = cy - bh * 0.5
+                    _emit_text_at(bar["label"], False, 6.8, label_x, cy - 2.4, label_w)
+                    # Track nền
+                    cur_gfx.append(f"q 0.886 0.910 0.941 rg {track_x:.2f} {by:.2f} {track_w:.2f} {bh:.2f} re f Q")
+                    cur_gfx.append(
+                        f"q 0.392 0.455 0.545 RG 0.6 w {zero_x:.2f} {by - 2.0:.2f} m {zero_x:.2f} {by + bh + 2.0:.2f} l S Q"
+                    )
+                    val = bar["value"]
+                    status = bar["status"]
+                    if val is None:
+                        cur_gfx.append(
+                            f"q 0.996 0.953 0.780 rg 0.851 0.467 0.024 RG 0.7 w [2 2] 0 d "
+                            f"{track_x:.2f} {by:.2f} {track_w:.2f} {bh:.2f} re B Q"
+                        )
+                        _emit_text_at("UNKNOWN", True, 6.4, track_x + track_w * 0.34, cy - 2.2, track_w * 0.6)
+                    else:
+                        vx = _px_bar(val)
+                        bx0 = min(zero_x, vx)
+                        bw = max(2.0, abs(vx - zero_x))
+                        r, g, b_col = _hex_to_rgb(_safety_bar_color(status, val))
+                        cur_gfx.append(f"q {r:.3f} {g:.3f} {b_col:.3f} rg {bx0:.2f} {by:.2f} {bw:.2f} {bh:.2f} re f Q")
+
+                    thr = bar["threshold"]
+                    if thr is not None:
+                        tx = _px_bar(thr)
+                        cur_gfx.append(
+                            f"q 0.706 0.325 0.035 RG 1.2 w [3 2] 0 d "
+                            f"{tx:.2f} {by - 3.0:.2f} m {tx:.2f} {by + bh + 3.0:.2f} l S Q"
+                        )
+
+                    right_txt = (
+                        f"{bar['display_value']} ({bar['threshold_label']})"
+                        if bar["threshold_label"]
+                        else bar["display_value"]
+                    )
+                    right_bold = status in ("VIOLATION", "UNKNOWN")
+                    cap_one = max(8, int(val_w // (0.60 * 6.2)))
+                    norm_rt = _normalize_fallback_text(right_txt).strip()
+                    if len(norm_rt) <= cap_one:
+                        _emit_text_at(norm_rt, right_bold, 6.2, val_x, cy - 2.2, val_w)
+                    else:
+                        cap_two = max(8, int(val_w // (0.60 * 5.6)))
+                        wrapped_rt = _wrap_with_hard_limit(norm_rt, width=cap_two, hard_max=cap_two) or [norm_rt]
+                        _emit_text_at(wrapped_rt[0], right_bold, 5.6, val_x, cy + 1.6, val_w)
+                        if len(wrapped_rt) > 1:
+                            _emit_text_at(" ".join(wrapped_rt[1:]), right_bold, 5.6, val_x, cy - 5.4, val_w)
+
+                # Chú giải
+                leg_y = y_bot + 7.0
+                _emit_text_at(
+                    "Đạt ngưỡng khai báo | Vi phạm ngưỡng | Chưa có ngưỡng | Đường ngưỡng duyệt | UNKNOWN",
+                    False, 6.0, margin_x + 8.0, leg_y, usable_w - 16.0,
+                )
+                y = y_bot - 10.0
+            return
+
+        if kind == CHART_KIND_DEPTH_PROFILE:
+            x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
+            y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+            profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
+            series_list = _normalize_depth_series(chart)
+            note_lines = _fit_lines(note, 6.8) if note else []
+            header_h = 20.0 + len(note_lines) * 10.0 + 16.0
+            plot_h = 98.0
+            footer_h = 26.0
+            box_h = header_h + plot_h + footer_h
+            if y - box_h < bottom_y and (cur_page or cur_gfx):
+                _flush_page()
+
+            y_top = y
+            y_bot = y_top - box_h
+            cur_gfx.append(
+                f"q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.7 w "
+                f"{margin_x:.2f} {y_bot:.2f} {usable_w:.2f} {box_h:.2f} re B Q"
+            )
+            _emit_text_at(title, True, 8.0, margin_x + 8.0, y_top - 13.0, usable_w - 16.0)
+            ny = y_top - 23.0
+            for nln in note_lines:
+                _emit_text_at(nln, False, 6.6, margin_x + 8.0, ny, usable_w - 16.0)
+                ny -= 10.0
+
+            # Chú giải chuỗi (series)
+            leg_y = ny - 2.0
+            lx = margin_x + 8.0
+            for s in series_list:
+                r, g, b_col = _hex_to_rgb(s["color"])
+                dash = "[3 2] 0 d " if s["style"] == "dashed" else ""
+                cur_gfx.append(
+                    f"q {r:.3f} {g:.3f} {b_col:.3f} RG 1.4 w {dash}"
+                    f"{lx:.2f} {leg_y + 2.5:.2f} m {lx + 14.0:.2f} {leg_y + 2.5:.2f} l S Q"
+                )
+                seg_w = min(170.0, max(50.0, len(s["name"]) * 4.4 + 12.0))
+                _emit_text_at(s["name"], False, 6.4, lx + 17.0, leg_y, seg_w)
+                lx += 22.0 + seg_w
+
+            plot_x = margin_x + 36.0
+            plot_w = usable_w - 52.0
+            plot_y0 = y_bot + footer_h
+            plot_y1 = plot_y0 + plot_h
+            _emit_text_at(y_label, True, 6.4, margin_x + 8.0, plot_y1 + 3.0, usable_w - 16.0)
+            cur_gfx.append(
+                f"q 1.0 1.0 1.0 rg 0.796 0.835 0.882 RG 0.6 w "
+                f"{plot_x:.2f} {plot_y0:.2f} {plot_w:.2f} {plot_h:.2f} re B Q"
+            )
+
+            finite_pairs = [(d, v) for s in series_list for d, v in s["points"] if v is not None]
+            if not finite_pairs:
+                _emit_text_at(
+                    "UNKNOWN — chưa đo được dữ liệu theo độ sâu (không thay bằng số giả định)",
+                    True, 6.8, plot_x + 12.0, plot_y0 + plot_h * 0.48, plot_w - 24.0,
+                )
+                _emit_text_at(x_label, False, 6.4, plot_x + plot_w * 0.35, y_bot + 6.0, plot_w * 0.6)
+                y = y_bot - 10.0
+                return
+
+            for frac in (0.25, 0.50, 0.75):
+                gy = plot_y0 + frac * plot_h
+                cur_gfx.append(f"q 0.886 0.910 0.941 RG 0.5 w {plot_x:.2f} {gy:.2f} m {plot_x + plot_w:.2f} {gy:.2f} l S Q")
+            cur_gfx.append(
+                f"q 0.392 0.455 0.545 RG 0.8 w "
+                f"{plot_x:.2f} {plot_y0:.2f} m {plot_x + plot_w:.2f} {plot_y0:.2f} l S "
+                f"{plot_x:.2f} {plot_y0:.2f} m {plot_x:.2f} {plot_y1:.2f} l S Q"
+            )
+
+            all_depths = sorted({d for s in series_list for d, _v in s["points"]})
+            x_min, x_max = min(all_depths), max(all_depths)
+            if abs(x_max - x_min) < 1e-9:
+                x_min -= 1.0
+                x_max += 1.0
+            vals = [v for _d, v in finite_pairs]
+            y_data_min, y_data_max = min(vals), max(vals)
+            if profile_type == "bone_width":
+                y_lo = min(0.0, y_data_min)
+                y_hi = max(y_data_max * 1.18, y_lo + 1.0)
+            else:
+                pad_y = max(10.0, (y_data_max - y_data_min) * 0.18)
+                y_lo = y_data_min - pad_y
+                y_hi = y_data_max + pad_y
+            x_span = max(x_max - x_min, 1e-6)
+            y_span = max(y_hi - y_lo, 1e-6)
+
+            def _px_dp(d: float) -> float:
+                return plot_x + 10.0 + ((d - x_min) / x_span) * (plot_w - 20.0)
+
+            def _py_dp(v: float) -> float:
+                return plot_y0 + 8.0 + ((v - y_lo) / y_span) * (plot_h - 16.0)
+
+            for s in series_list:
+                r, g, b_col = _hex_to_rgb(s["color"])
+                dash = "[3 2] 0 d " if s["style"] == "dashed" else ""
+                for run in _split_contiguous_points(s["points"]):
+                    if len(run) >= 2:
+                        segs = [f"{_px_dp(run[0][0]):.2f} {_py_dp(run[0][1]):.2f} m"]
+                        for d, v in run[1:]:
+                            segs.append(f"{_px_dp(d):.2f} {_py_dp(v):.2f} l")
+                        cur_gfx.append(
+                            f"q {r:.3f} {g:.3f} {b_col:.3f} RG 1.3 w {dash}{' '.join(segs)} S Q"
+                        )
+                    for d, v in run:
+                        mx, my = _px_dp(d), _py_dp(v)
+                        cur_gfx.append(
+                            f"q {r:.3f} {g:.3f} {b_col:.3f} rg {mx - 1.8:.2f} {my - 1.8:.2f} 3.6 3.6 re f Q"
+                        )
+
+            last_dx = -100.0
+            for idx in _select_grounded_indices(len(all_depths), max_labels=5):
+                d = all_depths[idx]
+                dx = _px_dp(d)
+                if dx - last_dx < 34.0 and idx != len(all_depths) - 1:
+                    continue
+                cur_gfx.append(f"q 0.392 0.455 0.545 RG 0.6 w {dx:.2f} {plot_y0 - 3.0:.2f} m {dx:.2f} {plot_y0:.2f} l S Q")
+                _emit_text_at(_chart_num_text(d), False, 6.2, max(plot_x, dx - 10.0), plot_y0 - 10.0, 32.0)
+                last_dx = dx
+
+            primary_pts = [(d, v) for d, v in series_list[0]["points"] if v is not None] if series_list else []
+            if primary_pts:
+                key_indices = set(_select_grounded_indices(len(primary_pts), max_labels=4))
+                min_i = min(range(len(primary_pts)), key=lambda i: primary_pts[i][1])
+                max_i = max(range(len(primary_pts)), key=lambda i: primary_pts[i][1])
+                key_indices.update((min_i, max_i))
+                last_vx = -100.0
+                for idx in sorted(key_indices):
+                    d, v = primary_pts[idx]
+                    vx, vy = _px_dp(d), _py_dp(v)
+                    if vx - last_vx < 38.0 and idx not in (min_i, max_i):
+                        continue
+                    ly = vy + 5.0 if vy < plot_y1 - 14.0 else vy - 9.0
+                    _emit_text_at(_chart_num_text(v), True, 6.0, max(plot_x + 2.0, vx - 12.0), ly, 36.0)
+                    last_vx = vx
+
+            _emit_text_at(x_label, False, 6.4, plot_x + plot_w * 0.33, y_bot + 6.0, plot_w * 0.65)
+            y = y_bot - 10.0
+            return
+
+        if title or note:
+            for ln in _fit_lines(f"{title}: {note}" if (title and note) else (title or note), 7.5):
+                _emit_line(ln, False, 7.5)
 
     for text, is_bold, size in (
         (REPORT_BANNER_TITLE, True, 10.5),
@@ -1707,7 +2796,7 @@ def _render_sections_pdf_pure_python(
             _emit_line(ln, is_bold, size)
     _emit_line("", False, 6.0)
 
-    for section in sections:
+    for section in sections_seq:
         for ln in _fit_lines(_coerce_pdf_text(section["title"]), 9.5):
             _emit_line(ln, True, 9.5)
         for note in section.get("notes", ()):
@@ -1731,19 +2820,19 @@ def _render_sections_pdf_pure_python(
                     header_lines.append((ln, True, 7.2))
                 # Keep at least header + 1st row together if possible.
                 hdr_h = sum(s + 3.6 for _t, _b, s in header_lines) + (7.2 + 3.6)
-                if y - hdr_h < bottom_y and cur_page:
-                    pages.append(cur_page)
-                    cur_page = []
-                    y = top_y
+                if y - hdr_h < bottom_y and (cur_page or cur_gfx):
+                    _flush_page()
                 for h_text, h_bold, h_size in header_lines:
                     _emit_line(h_text, h_bold, h_size)
             for row in table.get("rows", ()):
                 row_lines = [(ln, False, 7.2) for ln in _fit_lines(" | ".join(_coerce_pdf_text(c) for c in row), 7.2)]
                 _emit_table_row(row_lines, header_lines)
+        for chart in section.get("charts", ()):
+            _emit_chart(chart)
         _emit_line("", False, 5.0)
 
-    if cur_page or not pages:
-        pages.append(cur_page)
+    if cur_page or cur_gfx or not pages:
+        _flush_page()
 
     total_pages = len(pages)
     for idx, page in enumerate(pages, start=1):
@@ -1751,7 +2840,7 @@ def _render_sections_pdf_pure_python(
             f"{BRAND_STUDIO_NAME} | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}",
             7.5,
         )[0]
-        page.append((footer, False, 7.5, 24.0))
+        page.append((footer, False, 7.5, margin_x, 24.0))
 
     # Font bank 0 = native WinAnsiEncoding Courier (ASCII + Ø, –, ×, ·, À, Ô, ...).
     # Font banks >= 1 = Courier with /Differences for non-WinAnsi Vietnamese base glyphs + vector marks.
@@ -1791,7 +2880,7 @@ def _render_sections_pdf_pure_python(
         return (f"V{bidx}", code, marks, is_upper, has_circ)
 
     for page in pages:
-        for text, _bold, _size, _y in page:
+        for text, _bold, _size, _x, _y in page:
             for ch in text:
                 _register_char(ch)
 
@@ -1874,13 +2963,13 @@ def _render_sections_pdf_pure_python(
 
     font_dict_str = " ".join(f"/{fn} {oid} 0 R" for fn, oid in font_resources.items())
     page_ids: list[int] = []
-    for page in pages:
-        ops: list[str] = []
-        for text, is_bold, size, pos_y in page:
+    for page, gfx_ops in zip(pages, page_gfx):
+        ops: list[str] = list(gfx_ops)
+        for text, is_bold, size, pos_x, pos_y in page:
             cell_w = 0.60 * size
             runs: list[tuple[str, float, list[int]]] = []
             diacritic_ops: list[str] = []
-            cursor_x = margin_x
+            cursor_x = pos_x
             for ch in text:
                 kind, code, marks, is_upper, has_circ = _register_char(ch)
                 fn = font_key_map[(kind, is_bold)]
@@ -2187,6 +3276,8 @@ def generate_report_pdf(
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
     knowledge_base_path: str | Path | None = None,
+    gray_profile: Any = None,
+    include_charts: bool = True,
 ) -> Path:
     """Sinh file báo cáo PDF tiếng Việt từ ``case_data`` đã validate.
 
@@ -2202,6 +3293,8 @@ def generate_report_pdf(
         drill_protocol_status_code=drill_protocol_status_code,
         include_drill_protocol=include_drill_protocol,
         knowledge_base_path=knowledge_base_path,
+        gray_profile=gray_profile,
+        include_charts=include_charts,
     )
     return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
 
@@ -2213,7 +3306,7 @@ def render_sections_pdf(
     *,
     allow_fallback: bool = False,
 ) -> Path:
-    """Vẽ các mục đã dựng (id/title/notes/items/tables) ra PDF; dùng chung với báo cáo ca thật (A11-14)."""
+    """Vẽ các mục đã dựng (id/title/notes/items/tables/charts) ra PDF; dùng chung với báo cáo ca thật (A11-14)."""
     if not isinstance(out_path, (str, Path)) or not str(out_path).strip():
         raise ReportPDFError("Đường dẫn xuất PDF (out_path) không được rỗng")
 
@@ -2221,14 +3314,16 @@ def render_sections_pdf(
     if target.exists() and target.is_dir():
         raise ReportPDFError("Đường dẫn đích là thư mục, không phải tệp PDF.")
 
-    # Cổng xuất sản xuất của Slicer: quét PHI trên sections + case_id (kể cả lá phi-str) trước khi tạo tệp tạm.
-    _reject_phi_in_sections(sections, case_id)
+    # Cổng xuất sản xuất của Slicer: chuẩn hóa sections thành tuple cố định rồi quét PHI + F06 (kể cả charts & lá phi-str) trước khi tạo tệp tạm.
+    sections_seq = _normalize_sections_input(sections)
+    _reject_phi_in_sections(sections_seq, case_id)
+    _reject_f06_in_charts(sections_seq)
     case_id = _coerce_pdf_text(case_id, path="case_id")
     try:
         matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     except ReportPDFError:
         if allow_fallback:
-            return _render_sections_pdf_pure_python(sections, case_id, target)
+            return _render_sections_pdf_pure_python(sections_seq, case_id, target)
         raise
 
     font_regular, font_bold = _resolve_bundled_dejavu_fonts()
@@ -2240,7 +3335,7 @@ def render_sections_pdf(
         rectangle_cls=Rectangle,
     )
 
-    for section in sections:
+    for section in sections_seq:
         builder.draw_section_header(_coerce_pdf_text(section["title"]))
         for note in section.get("notes", ()):
             builder.draw_note_box(_coerce_pdf_text(note))
@@ -2248,6 +3343,8 @@ def render_sections_pdf(
             builder.draw_kv_item(_coerce_pdf_text(item["label"]), _coerce_pdf_text(item["value"]))
         for table in section.get("tables", ()):
             builder.draw_table(table)
+        for chart in section.get("charts", ()):
+            builder.draw_chart(chart)
 
     builder.finalize_footers()
 
@@ -2325,6 +3422,8 @@ def generate_report_pdf_from_file(
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
     knowledge_base_path: str | Path | None = None,
+    gray_profile: Any = None,
+    include_charts: bool = True,
 ) -> Path:
     """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
     try:
@@ -2351,16 +3450,24 @@ def generate_report_pdf_from_file(
         drill_protocol_status_code=drill_protocol_status_code,
         include_drill_protocol=include_drill_protocol,
         knowledge_base_path=resolved_kb,
+        gray_profile=gray_profile,
+        include_charts=include_charts,
     )
 
 
 __all__ = [
     "AUGMENTATION_WATERMARK",
+    "CHART_KIND_DEPTH_PROFILE",
+    "CHART_KIND_SAFETY_MARGINS",
     "REPORT_DISCLAIMER",
     "SAFE_NARRATIVE_FALLBACK",
     "UNMEASURED_TEXT",
     "ReportPDFError",
+    "build_gv_profile_chart",
     "build_report_sections",
+    "build_safety_margin_chart",
+    "build_safety_margin_chart_from_items",
+    "build_width_profile_chart",
     "extract_pdf_text_lines",
     "format_value",
     "generate_report_pdf",

@@ -21,7 +21,7 @@ from ..logic.workflow_gate import WorkflowGateError
 try:
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QGroupBox")
 except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
