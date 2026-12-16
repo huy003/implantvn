@@ -460,7 +460,7 @@ def test_report_tolerance_edges_mm_and_deg():
     perp = _unit(np.cross(u, [0, 0, 1.0]))
     v = u * np.cos(np.radians(2e-6)) + perp * np.sin(np.radians(2e-6))
     rotated = copy.deepcopy(n)
-    rotated["implants"][0]["apex_mm"] = (p0 + v * im.length_mm + np.array(IP_ANISO)).tolist()
+    rotated["implants"][0]["apex_mm"] = (p0 + v * im.length_mm).tolist()
     with pytest.raises(nav.NavExportError, match="vượt dung sai"):
         nav.xnav_roundtrip_report(plan, x, rotated, image_position=IP_ANISO)
 

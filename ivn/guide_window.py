@@ -193,6 +193,21 @@ class GingivalCurve:
 
 
 def suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Draft LPS rim. Extend only as far as the supplied arch, never wrap around.
+
+    V2-66 (Sonnet P2-12): malformed numeric input is a ``GuideWindowError``, never a raw ValueError/TypeError/OverflowError.
+    """
+    try:
+        return _suggest_guide_curve(curve, insertion_direction=insertion_direction)
+    except GuideWindowError:
+        raise
+    except (ValueError, TypeError, OverflowError, FloatingPointError, FrameError, np.linalg.LinAlgError) as exc:
+        if isinstance(exc, GuideBodyError):
+            raise
+        raise GuideWindowError(f"Đầu vào đường viền nướu không hợp lệ: {exc}") from exc
+
+
+def _suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Draft LPS rim. Extend only as far as the supplied arch, never wrap around."""
     from ivn.guide_body import _validate_polygon
     from ivn.margin_line import filter_margin_pairs
@@ -441,13 +456,18 @@ def check_window_clearance(window: WindowSpec, sleeves: Sequence[Any], minimum_m
     return float(min(gaps))
 
 
+_APERTURE_Z_EPS_MM = 1e-12  # AUDIT-V242 P2-1: float64 slack on the aperture depth plane, not a clinical tolerance
+
+
 def _clip_aperture_z(tri, depth):
     """Clip straddlers before projection. A Z-range prefilter alone leaves
     the far end of an oblique triangle in both the SAT and the sections.
     """
     z = tri[:, :, 2]
-    inside = (abs(z) <= depth).all(axis=1)
-    crossing = ~inside & (z.min(axis=1) <= depth) & (z.max(axis=1) >= -depth)
+    # AUDIT-V242 P2-1: a vertex 1 ulp past the aperture is on it, not outside it.
+    slack = depth + _APERTURE_Z_EPS_MM
+    inside = (abs(z) <= slack).all(axis=1)
+    crossing = ~inside & (z.min(axis=1) <= slack) & (z.max(axis=1) >= -slack)
     pieces = []
     for polygon in tri[crossing]:
         for sign in (-1, 1):
