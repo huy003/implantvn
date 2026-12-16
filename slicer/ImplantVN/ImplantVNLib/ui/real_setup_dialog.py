@@ -1,11 +1,470 @@
 """Slicer/PythonQt dialog for inspecting and installing clinician-authored JSON."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from ivn import real_setup as setup
 from ..logic import real_unlock
 from ..logic.real_unlock_editor import RealUnlockEditor
+
+_DEMO_MARKER_TOKENS: Tuple[str, ...] = ("synthetic", "demo", "template", "placeholder")
+_DEMO_STRICT_KEYS = frozenset(
+    {
+        "catalog_kind",
+        "preset_source",
+        "manufacturer",
+        "system",
+        "catalog_version",
+        "labels",
+        "model",
+        "ref",
+        "kit_ref",
+    }
+)
+_DEMO_NOTE_KEYS = frozenset({"note", "source_note", "source"})
+_DEMO_NOTE_TOKENS: Tuple[str, ...] = ("synthetic", "demo", "placeholder")
+_WARNING_DEMO_VI = (
+    "CẢNH BÁO: BỘ DEMO / PLACEHOLDER — CHƯA MỞ KHÓA PHÒNG KHÁM (CHỈ DÙNG NGHIÊN CỨU)"
+)
+_WARNING_LOCKED_VI = (
+    "CẢNH BÁO: CHƯA MỞ KHÓA PHÒNG KHÁM — CẦN ĐỦ CATALOG HÃNG VÀ 29 NGƯỠNG DUYỆT"
+)
+
+
+@dataclass(frozen=True)
+class CatalogSpecSummary:
+    """Read-only pure-numeric technical summary of an implant/sleeve/kit catalog."""
+
+    total_implants: int
+    counts_by_kind: Tuple[Tuple[str, int], ...]
+    diameter_range_mm: Optional[Tuple[float, float]]
+    length_range_mm: Optional[Tuple[float, float]]
+    apex_diameter_range_mm: Optional[Tuple[float, float]]
+    sleeve_count: int
+    sleeve_inner_diameter_range_mm: Optional[Tuple[float, float]]
+    sleeve_outer_diameter_range_mm: Optional[Tuple[float, float]]
+    sleeve_height_range_mm: Optional[Tuple[float, float]]
+    sleeve_offset_range_mm: Optional[Tuple[float, float]]
+    sleeve_wall_range_mm: Optional[Tuple[float, float]]
+    sleeve_seat_diameter_range_mm: Optional[Tuple[float, float]]
+    sleeve_seat_shoulder_range_mm: Optional[Tuple[float, float]]
+    sleeve_lip_count: int
+    sleeve_lip_height_range_mm: Optional[Tuple[float, float]]
+    kit_count: int
+    drill_tip_length_range_mm: Optional[Tuple[float, float]]
+    drill_lengths_mm: Tuple[float, ...]
+    handpiece_range_mm: Optional[Tuple[float, float]]
+    is_demo_or_placeholder: bool
+    clinic_unlocked: bool
+    warning_badge_vi: str
+    invalid_item_count: int = 0
+
+    @property
+    def counts_by_kind_dict(self) -> Dict[str, int]:
+        return dict(self.counts_by_kind)
+
+    def format_summary_vi(self) -> str:
+        """Render pure numeric technical metrics in Vietnamese without fabricating vendor specs."""
+        lines: List[str] = []
+        if self.warning_badge_vi:
+            lines.append(self.warning_badge_vi)
+        if self.total_implants == 0:
+            lines.append("Implant: 0 trụ hợp lệ (chưa có dữ liệu kích thước).")
+        else:
+            kind_str = " · ".join(f"{kind}: {count}" for kind, count in self.counts_by_kind)
+            lines.append(f"Implant: {self.total_implants} trụ ({kind_str})")
+            diam = _fmt_range_mm(self.diameter_range_mm)
+            length = _fmt_range_mm(self.length_range_mm)
+            dim_line = f"Kích thước trụ: Ø {diam} · L {length}"
+            if self.apex_diameter_range_mm is not None:
+                dim_line += f" · Ø chóp {_fmt_range_mm(self.apex_diameter_range_mm)}"
+            lines.append(dim_line)
+
+        if self.sleeve_count == 0:
+            lines.append("Sleeve / Seat / Wall: Chưa có thông số sleeve trong catalog.")
+        else:
+            parts = [
+                f"{self.sleeve_count} ống",
+                f"ID {_fmt_range_mm(self.sleeve_inner_diameter_range_mm)}",
+                f"OD {_fmt_range_mm(self.sleeve_outer_diameter_range_mm)}",
+                f"H {_fmt_range_mm(self.sleeve_height_range_mm)}",
+                f"Offset/Seat {_fmt_range_mm(self.sleeve_offset_range_mm)}",
+                f"Wall {_fmt_range_mm(self.sleeve_wall_range_mm)}",
+            ]
+            if self.sleeve_seat_diameter_range_mm is not None:
+                parts.append(f"Seat Ø {_fmt_range_mm(self.sleeve_seat_diameter_range_mm)}")
+            if self.sleeve_seat_shoulder_range_mm is not None:
+                parts.append(f"Vai {_fmt_range_mm(self.sleeve_seat_shoulder_range_mm)}")
+            if self.sleeve_lip_count > 0:
+                parts.append(f"Lip {self.sleeve_lip_count} ({_fmt_range_mm(self.sleeve_lip_height_range_mm)})")
+            lines.append("Sleeve / Seat / Wall: " + " · ".join(parts))
+
+        if self.kit_count == 0:
+            lines.append("Kit khoan: Chưa khai báo thông số kit khoan.")
+        else:
+            kit_parts = [
+                f"{self.kit_count} bộ",
+                f"Đầu mũi {_fmt_range_mm(self.drill_tip_length_range_mm)}",
+            ]
+            if self.drill_lengths_mm:
+                lengths_txt = ", ".join(f"{val:g}" for val in self.drill_lengths_mm)
+                kit_parts.append(f"Chiều dài mũi: {lengths_txt} mm")
+            if self.handpiece_range_mm is not None:
+                kit_parts.append(f"Tay khoan {_fmt_range_mm(self.handpiece_range_mm)}")
+            lines.append("Kit khoan: " + " · ".join(kit_parts))
+
+        if self.invalid_item_count > 0:
+            lines.append(f"Mục không hợp lệ/bỏ qua: {self.invalid_item_count}")
+        return "\n".join(lines)
+
+
+def _fmt_range_mm(bounds: Optional[Tuple[float, float]]) -> str:
+    if bounds is None:
+        return "—"
+    lo, hi = bounds
+    return f"{lo:g} mm" if lo == hi else f"{lo:g}–{hi:g} mm"
+
+
+def _strict_finite_float(value: Any, *, allow_zero: bool = False) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(num):
+        return None
+    if allow_zero:
+        return num if num >= 0.0 else None
+    return num if num > 0.0 else None
+
+
+def _range_of(values: Sequence[float]) -> Optional[Tuple[float, float]]:
+    if not values:
+        return None
+    return (float(min(values)), float(max(values)))
+
+
+def _has_demo_marker(
+    value: Any,
+    _depth: int = 0,
+    _strict_key: bool = False,
+    _note_key: bool = False,
+) -> bool:
+    if _depth > 8 or value is None:
+        return False
+    if isinstance(value, str):
+        low = str.__str__(value).casefold()
+        if "synthetic" in low:
+            return True
+        if _strict_key:
+            return any(tok in low for tok in _DEMO_MARKER_TOKENS)
+        if _note_key:
+            return any(tok in low for tok in _DEMO_NOTE_TOKENS)
+        return False
+    if isinstance(value, Mapping):
+        if value.get("not_real_clinical_products", False) not in (False, None):
+            return True
+        for k, v in value.items():
+            key_str = str.__str__(k) if isinstance(k, str) else ""
+            if _has_demo_marker(
+                v,
+                _depth + 1,
+                _strict_key=(key_str in _DEMO_STRICT_KEYS),
+                _note_key=(key_str in _DEMO_NOTE_KEYS),
+            ):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(
+            _has_demo_marker(elem, _depth + 1, _strict_key=_strict_key, _note_key=_note_key)
+            for elem in value
+        )
+    return False
+
+
+def _clean_kind_token(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    tok = str.__str__(raw).strip().lower()
+    if not tok or len(tok) > 24:
+        return None
+    if not (tok[0].isascii() and tok[0].isalpha()):
+        return None
+    if not all(ch.isascii() and (ch.isalnum() or ch in ("_", "-")) for ch in tok):
+        return None
+    return tok
+
+
+def _extract_item_field(item: Any, field: str) -> Any:
+    if isinstance(item, Mapping):
+        return item.get(field)
+    return getattr(item, field, None)
+
+
+def summarize_catalog_specs(
+    catalog: Any,
+    *,
+    clinic_unlocked: Optional[bool] = None,
+) -> CatalogSpecSummary:
+    """Summarize implant/sleeve/kit numeric specs strictly read-only without fabricating data.
+
+    Accepts ``None``, a raw catalog JSON ``Mapping`` (clinic, template, or demo),
+    or a read-only ``Sequence`` of ``CatalogItem`` / dict entries. Never mutates
+    *catalog* and never relaxes clinic unlock gates.
+    """
+    if catalog is None or (isinstance(catalog, Mapping) and len(catalog) == 0):
+        return CatalogSpecSummary(
+            total_implants=0,
+            counts_by_kind=(),
+            diameter_range_mm=None,
+            length_range_mm=None,
+            apex_diameter_range_mm=None,
+            sleeve_count=0,
+            sleeve_inner_diameter_range_mm=None,
+            sleeve_outer_diameter_range_mm=None,
+            sleeve_height_range_mm=None,
+            sleeve_offset_range_mm=None,
+            sleeve_wall_range_mm=None,
+            sleeve_seat_diameter_range_mm=None,
+            sleeve_seat_shoulder_range_mm=None,
+            sleeve_lip_count=0,
+            sleeve_lip_height_range_mm=None,
+            kit_count=0,
+            drill_tip_length_range_mm=None,
+            drill_lengths_mm=(),
+            handpiece_range_mm=None,
+            is_demo_or_placeholder=True,
+            clinic_unlocked=False,
+            warning_badge_vi=_WARNING_DEMO_VI,
+            invalid_item_count=0,
+        )
+
+    is_mapping = isinstance(catalog, Mapping)
+    is_seq = isinstance(catalog, Sequence) and not isinstance(catalog, (str, bytes, bytearray))
+    if not is_mapping and not is_seq:
+        return summarize_catalog_specs(None, clinic_unlocked=False)
+
+    raw_items: Any = catalog.get("items") if is_mapping else catalog
+    items_list = list(raw_items) if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)) else []
+
+    counts: Dict[str, int] = {}
+    diameters: List[float] = []
+    lengths: List[float] = []
+    apexes: List[float] = []
+    invalid_count = 0
+    item_demo_hit = False
+
+    for entry in items_list:
+        if entry is None:
+            invalid_count += 1
+            continue
+        if isinstance(entry, Mapping):
+            if _has_demo_marker(entry):
+                item_demo_hit = True
+        else:
+            for attr in ("manufacturer", "model", "ref"):
+                if _has_demo_marker(getattr(entry, attr, None), _strict_key=True):
+                    item_demo_hit = True
+        d_val = _strict_finite_float(_extract_item_field(entry, "diameter_mm"))
+        l_val = _strict_finite_float(_extract_item_field(entry, "length_mm"))
+        if d_val is None or l_val is None:
+            invalid_count += 1
+            continue
+        raw_kind = _extract_item_field(entry, "implant_kind")
+        if raw_kind is None or (isinstance(raw_kind, str) and not str.__str__(raw_kind).strip()):
+            raw_kind = _extract_item_field(entry, "kind")
+        kind = _clean_kind_token(raw_kind) or "custom"
+        counts[kind] = counts.get(kind, 0) + 1
+        diameters.append(d_val)
+        lengths.append(l_val)
+        apex_val = _strict_finite_float(_extract_item_field(entry, "apex_diameter_mm"))
+        if apex_val is not None:
+            apexes.append(apex_val)
+
+    total_implants = sum(counts.values())
+
+    raw_components = catalog.get("components") if is_mapping else None
+    comp_list = (
+        list(raw_components)
+        if isinstance(raw_components, Sequence) and not isinstance(raw_components, (str, bytes))
+        else []
+    )
+
+    sleeve_count = 0
+    sleeve_ids: List[float] = []
+    sleeve_ods: List[float] = []
+    sleeve_heights: List[float] = []
+    sleeve_offsets: List[float] = []
+    sleeve_walls: List[float] = []
+    seat_diameters: List[float] = []
+    seat_shoulders: List[float] = []
+    lip_count = 0
+    lip_heights: List[float] = []
+
+    for comp in comp_list:
+        if not isinstance(comp, Mapping):
+            continue
+        comp_kind = comp.get("component")
+        if not isinstance(comp_kind, str):
+            continue
+        if str.__str__(comp_kind).strip().lower() not in ("sleeve", "drill_sleeve"):
+            continue
+        inner = _strict_finite_float(comp.get("inner_diameter_mm"))
+        outer = _strict_finite_float(comp.get("outer_diameter_mm"))
+        height = _strict_finite_float(comp.get("height_mm"))
+        offset = _strict_finite_float(comp.get("offset_mm"), allow_zero=True)
+        if inner is None and outer is None and height is None and offset is None:
+            invalid_count += 1
+            continue
+        if inner is not None and outer is not None and outer <= inner:
+            invalid_count += 1
+            continue
+        sleeve_count += 1
+        if inner is not None:
+            sleeve_ids.append(inner)
+        if outer is not None:
+            sleeve_ods.append(outer)
+        if height is not None:
+            sleeve_heights.append(height)
+        if offset is not None:
+            sleeve_offsets.append(offset)
+        explicit_wall = (
+            _strict_finite_float(comp.get("wall_mm"))
+            or _strict_finite_float(comp.get("wall_thickness_mm"))
+            or _strict_finite_float(comp.get("sw_tube_wall_mm"))
+        )
+        if explicit_wall is not None:
+            sleeve_walls.append(explicit_wall)
+        elif inner is not None and outer is not None and outer > inner:
+            sleeve_walls.append(round((outer - inner) / 2.0, 6))
+
+        seat_diam = _strict_finite_float(comp.get("seat_diameter_mm"))
+        seat_shoulder = _strict_finite_float(comp.get("seat_shoulder_mm"), allow_zero=True)
+        seat_obj = comp.get("seat")
+        if isinstance(seat_obj, Mapping):
+            if seat_diam is None:
+                seat_diam = _strict_finite_float(seat_obj.get("seat_diameter_mm"))
+            if seat_shoulder is None:
+                seat_shoulder = _strict_finite_float(
+                    seat_obj.get("shoulder_from_bottom_mm"), allow_zero=True
+                )
+        if seat_diam is not None:
+            seat_diameters.append(seat_diam)
+        if seat_shoulder is not None:
+            seat_shoulders.append(seat_shoulder)
+
+        lip_obj = comp.get("lip")
+        if isinstance(lip_obj, Mapping):
+            lip_h = _strict_finite_float(lip_obj.get("height_mm"))
+            lip_d = _strict_finite_float(lip_obj.get("diameter_mm"))
+            if lip_h is not None and lip_d is not None and (outer is None or lip_d > outer):
+                lip_count += 1
+                lip_heights.append(lip_h)
+
+    kits_raw: List[Mapping[str, Any]] = []
+    if is_mapping:
+        single_kit = catalog.get("drill_kit")
+        if isinstance(single_kit, Mapping):
+            kits_raw.append(single_kit)
+        multi_kits = catalog.get("drill_kits")
+        if isinstance(multi_kits, Sequence) and not isinstance(multi_kits, (str, bytes)):
+            kits_raw.extend(k for k in multi_kits if isinstance(k, Mapping))
+
+    kit_count = 0
+    tip_lengths: List[float] = []
+    drill_lengths_set = set()
+    hp_vals: List[float] = []
+    kit_demo_hit = False
+
+    for kit in kits_raw:
+        if _has_demo_marker(kit):
+            kit_demo_hit = True
+        tip = _strict_finite_float(kit.get("drill_tip_length_mm"), allow_zero=True)
+        lengths_raw = kit.get("available_drill_lengths_mm")
+        valid_lengths: List[float] = []
+        if isinstance(lengths_raw, Sequence) and not isinstance(lengths_raw, (str, bytes)):
+            for lv in lengths_raw:
+                fv = _strict_finite_float(lv)
+                if fv is not None:
+                    valid_lengths.append(fv)
+        hp = kit.get("handpiece")
+        hp_short = _strict_finite_float(hp.get("short_mm")) if isinstance(hp, Mapping) else None
+        hp_long = _strict_finite_float(hp.get("long_mm")) if isinstance(hp, Mapping) else None
+        valid_hp = hp_short is not None and hp_long is not None and hp_short < hp_long
+        if tip is None and not valid_lengths and not valid_hp:
+            continue
+        kit_count += 1
+        if tip is not None:
+            tip_lengths.append(tip)
+        for fv in valid_lengths:
+            drill_lengths_set.add(fv)
+        if valid_hp:
+            hp_vals.append(hp_short)  # type: ignore[arg-type]
+            hp_vals.append(hp_long)  # type: ignore[arg-type]
+
+    has_provenance = False
+    if is_mapping:
+        has_provenance = (
+            catalog.get("units") == "mm"
+            and all(
+                isinstance(catalog.get(k), str) and bool(str.__str__(catalog.get(k)).strip())
+                for k in ("manufacturer", "system", "source_note", "catalog_version")
+            )
+        )
+
+    is_demo_or_placeholder = (
+        total_implants == 0
+        or item_demo_hit
+        or kit_demo_hit
+        or (is_mapping and _has_demo_marker(catalog))
+        or (is_mapping and not has_provenance)
+    )
+    has_complete_clinic_spec = (
+        is_mapping
+        and not is_demo_or_placeholder
+        and has_provenance
+        and total_implants > 0
+        and sleeve_count > 0
+        and kit_count > 0
+    )
+    effective_unlocked = bool(clinic_unlocked is True and has_complete_clinic_spec)
+    if is_demo_or_placeholder:
+        warning_badge_vi = _WARNING_DEMO_VI
+    elif not effective_unlocked:
+        warning_badge_vi = _WARNING_LOCKED_VI
+    else:
+        warning_badge_vi = ""
+
+    return CatalogSpecSummary(
+        total_implants=total_implants,
+        counts_by_kind=tuple(sorted(counts.items())),
+        diameter_range_mm=_range_of(diameters),
+        length_range_mm=_range_of(lengths),
+        apex_diameter_range_mm=_range_of(apexes),
+        sleeve_count=sleeve_count,
+        sleeve_inner_diameter_range_mm=_range_of(sleeve_ids),
+        sleeve_outer_diameter_range_mm=_range_of(sleeve_ods),
+        sleeve_height_range_mm=_range_of(sleeve_heights),
+        sleeve_offset_range_mm=_range_of(sleeve_offsets),
+        sleeve_wall_range_mm=_range_of(sleeve_walls),
+        sleeve_seat_diameter_range_mm=_range_of(seat_diameters),
+        sleeve_seat_shoulder_range_mm=_range_of(seat_shoulders),
+        sleeve_lip_count=lip_count,
+        sleeve_lip_height_range_mm=_range_of(lip_heights),
+        kit_count=kit_count,
+        drill_tip_length_range_mm=_range_of(tip_lengths),
+        drill_lengths_mm=tuple(sorted(drill_lengths_set)),
+        handpiece_range_mm=_range_of(hp_vals),
+        is_demo_or_placeholder=is_demo_or_placeholder,
+        clinic_unlocked=effective_unlocked,
+        warning_badge_vi=warning_badge_vi,
+        invalid_item_count=invalid_count,
+    )
 
 
 class RealSetupDialog:
@@ -37,6 +496,23 @@ class RealSetupDialog:
             self.files[key].setTextFormat(qt.Qt.PlainText)
             row.addWidget(self.files[key], 1)
             layout.addLayout(row)
+        self.catalog_warning_badge = qt.QLabel()
+        self.catalog_warning_badge.setObjectName("ivnCatalogWarningBadge")
+        self.catalog_warning_badge.setTextFormat(qt.Qt.PlainText)
+        self.catalog_warning_badge.setWordWrap(True)
+        self.catalog_warning_badge.setStyleSheet(
+            "font-weight:bold; color:#ffffff; background:#991b1b; padding:5px 8px; border-radius:4px;"
+        )
+        layout.addWidget(self.catalog_warning_badge)
+        self.catalog_summary = qt.QLabel()
+        self.catalog_summary.setObjectName("ivnCatalogSpecSummary")
+        self.catalog_summary.setTextFormat(qt.Qt.PlainText)
+        self.catalog_summary.setWordWrap(True)
+        self.catalog_summary.setStyleSheet(
+            "font-size:11px; padding:6px; border:1px solid #cbd5e1; border-radius:4px;"
+        )
+        layout.addWidget(self.catalog_summary)
+        self.last_catalog_summary: Optional[CatalogSpecSummary] = None
         self.table = qt.QTableWidget()
         self.table.setColumnCount(3)
         self.table.setHorizontalHeaderLabels(["Mục", "Trạng thái", "Chi tiết kiểm tra"])
@@ -84,6 +560,17 @@ class RealSetupDialog:
         self.table.resizeRowsToContents()
         self.save_button.setEnabled(self.editor.can_save())
         errors = sum(row.status != "Hợp lệ" for row in rows)
+        catalog_doc = self.editor._documents.get("catalog")
+        unlocked_now = (
+            len(self.editor._documents) == 2
+            and errors == 0
+            and not self.editor.pending
+        )
+        summary = summarize_catalog_specs(catalog_doc, clinic_unlocked=unlocked_now)
+        self.last_catalog_summary = summary
+        self.catalog_warning_badge.setText(summary.warning_badge_vi)
+        self.catalog_warning_badge.setVisible(bool(summary.warning_badge_vi))
+        self.catalog_summary.setText(summary.format_summary_vi())
         self.status.setText(
             f"Còn {errors} mục thiếu hoặc lỗi. Cần đủ hai file hợp lệ để lưu." if errors else
             "Hai file hợp lệ về cấu trúc. Việc lưu không phê duyệt kế hoạch hoặc các bước của ca.")
