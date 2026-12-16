@@ -225,6 +225,12 @@ class HardwareTierResult:
             ):
                 raise PackageCheckError("Không được gán GPU_ACCELERATED khi thiếu CUDA/VRAM/RAM/Disk hoặc mã lý do sai.")
         elif self.tier == "CPU_CHAIRSIDE":
+            if self.has_cuda:
+                expected_cpu = {"VRAM_BELOW_GPU_TIER_CPU_FALLBACK"}
+            elif self.vram_gb > 0.0:
+                expected_cpu = {"CUDA_UNAVAILABLE_CPU_FALLBACK"}
+            else:
+                expected_cpu = {"CPU_CHAIRSIDE_READY"}
             if (
                 self.ram_gb is None
                 or self.ram_gb < MIN_CHAIRSIDE_RAM_GB
@@ -232,10 +238,8 @@ class HardwareTierResult:
                 or self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB
                 or not self.meets_minimum_spec
                 or self.gpu_accelerated
-                or not rc_set.issubset(_CPU_REASON_CODES)
                 or (self.has_cuda and self.vram_gb >= MIN_GPU_VRAM_GB)
-                or (self.has_cuda and "CUDA_UNAVAILABLE_CPU_FALLBACK" in rc_set)
-                or (not self.has_cuda and "VRAM_BELOW_GPU_TIER_CPU_FALLBACK" in rc_set)
+                or rc_set != expected_cpu
             ):
                 raise PackageCheckError("Cờ CPU_CHAIRSIDE mâu thuẫn với thông số RAM/Disk/GPU hoặc mã lý do.")
         else:

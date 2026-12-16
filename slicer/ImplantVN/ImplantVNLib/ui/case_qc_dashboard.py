@@ -457,6 +457,10 @@ _DASH_MAP = {
     cp: "-"
     for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_INTERPUNCT_SEP_MAP = {
+    cp: "."
+    for cp in (0x00B7, 0x2022, 0x22C5, 0x2219, 0x2027, 0x30FB, 0xFF65)
+}
 
 _FORBIDDEN_CHAR_CATEGORIES: FrozenSet[str] = frozenset(
     {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Me", "Mc"}
@@ -466,13 +470,14 @@ _STRIP_MARK_CATEGORIES: FrozenSet[str] = frozenset({"Mn", "Me", "Mc", "Cf"})
 _PHI_ACRONYM_LOW_RE = re.compile(
     r"(?<![a-z])(?:"
     r"patients?|mrn|dob|ssn|cccd|cmnd|sdt|bn"
-    r"|d[\s_.,:;|/-]*o[\s_.,:;|/-]*b"
-    r"|m[\s_.,:;|/-]*r[\s_.,:;|/-]*n"
-    r"|c[\s_.,:;|/-]*c[\s_.,:;|/-]*c[\s_.,:;|/-]*d"
-    r"|c[\s_.,:;|/-]*m[\s_.,:;|/-]*n[\s_.,:;|/-]*d"
-    r"|s[\s_.,:;|/-]*s[\s_.,:;|/-]*n"
-    r"|s[\s_.,:;|/-]*d[\s_.,:;|/-]*t"
-    r"|b[\s_.,:;|/-]*n"
+    r"|p[\s_.,:;|/=-]*a[\s_.,:;|/=-]*t[\s_.,:;|/=-]*i[\s_.,:;|/=-]*e[\s_.,:;|/=-]*n[\s_.,:;|/=-]*ts?"
+    r"|d[\s_.,:;|/=-]*o[\s_.,:;|/=-]*b"
+    r"|m[\s_.,:;|/=-]*r[\s_.,:;|/=-]*n"
+    r"|c[\s_.,:;|/=-]*c[\s_.,:;|/=-]*c[\s_.,:;|/=-]*d"
+    r"|c[\s_.,:;|/=-]*m[\s_.,:;|/=-]*n[\s_.,:;|/=-]*d"
+    r"|s[\s_.,:;|/=-]*s[\s_.,:;|/=-]*n"
+    r"|s[\s_.,:;|/=-]*d[\s_.,:;|/=-]*t"
+    r"|b[\s_.,:;|/=-]*n"
     r")(?![a-z])",
     re.IGNORECASE,
 )
@@ -501,13 +506,13 @@ _PHI_VI_CAMEL_RE = re.compile(
 )
 # Character-class path regex keeps check_portability / check_windows_readiness at 0 findings.
 _PHI_PATH_OR_URI_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:|~[/\\]|\.\.)",
+    r"(?:[/\\]|(?<![^\W\d_])(?<!_)[A-Za-z]:|file:|~[/\\]|\.\.)",
     re.IGNORECASE,
 )
 _PROSE_FS_PATH_OR_URI_RE = re.compile(
     r"(?:"
     r"\\\\"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|(?<![^\W\d_])(?<!_)[A-Za-z]:"
     r"|file:"
     r"|~[/\\]"
     r"|\.\.[/\\]"
@@ -526,66 +531,70 @@ _PHI_DATE_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[-._/](?:0?[1-9]|1[0-2])[-._/](?:19|20)\d{2}(?!\d)"),
     re.compile(r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"),
 )
-_PHI_STRIP_DIGIT_SEPS_RE = re.compile(r"[\s_,.:;|()-]+")
-_PHI_COMPACT_SEP_RE = re.compile(r"[\s_,.:;|/-]+")
+_PHI_STRIP_DIGIT_SEPS_RE = re.compile(r"[\s_,.:;|()=-]+")
+_PHI_COMPACT_SEP_RE = re.compile(r"[\s_,.:;|/=-]+")
 _PHI_NINE_PLUS_DIGITS_RE = re.compile(r"\d{9,}")
 _PHI_INTL_PHONE_RE = re.compile(r"\+\d{8,15}")
 
 # F06 quantitative bone-density patterns (complementing ivn.bone_quality.reject_quantitative_density)
 _F06_LOW_RES: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<![a-z])h[\s_.:;|/-]*u(?![a-z])", re.IGNORECASE),
-    re.compile(r"(?<![a-z])g[\s_.:;|/-]*v(?![a-z])", re.IGNORECASE),
-    re.compile(r"h[\s_.:;|/-]*u[\s_.:;|/-]*\d+|\d+[\s_.:;|/-]*h[\s_.:;|/-]*u(?![a-z])", re.IGNORECASE),
-    re.compile(r"g[\s_.:;|/-]*v[\s_.:;|/-]*\d+|\d+[\s_.:;|/-]*g[\s_.:;|/-]*v(?![a-z])", re.IGNORECASE),
+    re.compile(r"(?<![a-z])h[\s_.:;|/=-]*u(?![a-z])", re.IGNORECASE),
+    re.compile(r"(?<![a-z])g[\s_.:;|/=-]*v(?![a-z])", re.IGNORECASE),
+    re.compile(r"h[\s_.:;|/=-]*u[\s_.:;|/=-]*\d+|\d+[\s_.:;|/=-]*h[\s_.:;|/=-]*u(?![a-z])", re.IGNORECASE),
+    re.compile(r"g[\s_.:;|/=-]*v[\s_.:;|/=-]*\d+|\d+[\s_.:;|/=-]*g[\s_.:;|/=-]*v(?![a-z])", re.IGNORECASE),
     re.compile(
-        r"(?:hu|gv)[\s_.:-]+(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
+        r"(?:hu|gv)[\s_.:=-]+(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![a-z])(?:hu|gv)[\s_.:-]*(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
+        r"(?<![a-z])(?:hu|gv)[\s_.:=-]*(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
         re.IGNORECASE,
     ),
-    re.compile(r"(?<![a-z0-9])d[\s_,.:;|/-]*[1-5](?![a-z0-9])", re.IGNORECASE),
+    re.compile(r"(?<![a-z0-9])d[\s_,.:;|/=-]*[1-5](?![a-z0-9])", re.IGNORECASE),
     re.compile(r"hounsfield", re.IGNORECASE),
     re.compile(r"density", re.IGNORECASE),
-    re.compile(r"(?<![a-z])b[\s_.,:;|/-]*m[\s_.,:;|/-]*d(?![a-z])", re.IGNORECASE),
+    re.compile(r"(?<![a-z])b[\s_.,:;|/=-]*m[\s_.,:;|/=-]*d(?![a-z])", re.IGNORECASE),
     re.compile(
-        r"(?<![a-z])c[\s_.,:;|/-]*o[\s_.,:;|/-]*r[\s_.,:;|/-]*t(?:[\s_.,:;|/-]*i[\s_.,:;|/-]*c[\s_.,:;|/-]*a[\s_.,:;|/-]*l)?(?![a-z])",
+        r"(?<![a-z])c[\s_.,:;|/=-]*o[\s_.,:;|/=-]*r[\s_.,:;|/=-]*t(?:[\s_.,:;|/=-]*i[\s_.,:;|/=-]*c[\s_.,:;|/=-]*a[\s_.,:;|/=-]*l)?(?![a-z])",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![a-z])t[\s_.,:;|/-]*r[\s_.,:;|/-]*a[\s_.,:;|/-]*b[\s_.,:;|/-]*e[\s_.,:;|/-]*c(?:[\s_.,:;|/-]*u[\s_.,:;|/-]*l[\s_.,:;|/-]*a[\s_.,:;|/-]*r)?(?![a-z])",
+        r"(?<![a-z])t[\s_.,:;|/=-]*r[\s_.,:;|/=-]*a[\s_.,:;|/=-]*b[\s_.,:;|/=-]*e[\s_.,:;|/=-]*c(?:[\s_.,:;|/=-]*u[\s_.,:;|/=-]*l[\s_.,:;|/=-]*a[\s_.,:;|/=-]*r)?(?![a-z])",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![a-z])m[\s_.,:;|/-]*i[\s_.,:;|/-]*n[\s_.,:;|/-]*e[\s_.,:;|/-]*r[\s_.,:;|/-]*a[\s_.,:;|/-]*l(?![a-z])",
+        r"(?<![a-z])m[\s_.,:;|/=-]*i[\s_.,:;|/=-]*n[\s_.,:;|/=-]*e[\s_.,:;|/=-]*r[\s_.,:;|/=-]*a[\s_.,:;|/=-]*l(?![a-z])",
         re.IGNORECASE,
     ),
     re.compile(r"(?<![a-z])(?:misch|lekholm|zarb)(?![a-z])", re.IGNORECASE),
-    re.compile(r"(?<![a-z])gr[ae]y[\s_.:;|/-]*val", re.IGNORECASE),
+    re.compile(r"(?<![a-z])gr[ae]y[\s_.:;|/=-]*val", re.IGNORECASE),
     re.compile(
-        r"(?<![a-z])mat[\s_.:;|/-]*do(?:[\s_.:;|/-]*(?:xuong|dinh[\s_.:;|/-]*luong))?(?![a-z])",
+        r"(?<![a-z])(?:do|gia[\s_.:;|/=-]*tri|muc)[\s_.:;|/=-]*xam(?![a-z])",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![a-z])(?:xuong[\s_.:;|/-]*loai|loai[\s_.:;|/-]*xuong)[\s_.:;|/-]*(?:[1-5]|i{1,3}|iv|v)(?![a-z0-9])",
+        r"(?<![a-z])mat[\s_.:;|/=-]*do(?:[\s_.:;|/=-]*(?:xuong|dinh[\s_.:;|/=-]*luong))?(?![a-z])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])(?:xuong[\s_.:;|/=-]*loai|loai[\s_.:;|/=-]*xuong)[\s_.:;|/=-]*(?:[1-5]|i{1,3}|iv|v)(?![a-z0-9])",
         re.IGNORECASE,
     ),
 )
 _F06_CAMEL_RES: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<=[a-z0-9])H[\s_.:;|/-]*[Uu](?![a-z])"),
+    re.compile(r"(?<=[a-z0-9])H[\s_.:;|/=-]*[Uu](?![a-z])"),
     re.compile(r"(?<![A-Za-z])hu(?=[A-Z0-9])"),
-    re.compile(r"(?<=[a-z0-9])G[\s_.:;|/-]*[Vv](?![a-z])"),
+    re.compile(r"(?<=[a-z0-9])G[\s_.:;|/=-]*[Vv](?![a-z])"),
     re.compile(r"(?<![A-Za-z])gv(?=[A-Z0-9])"),
     re.compile(
         r"(?:HU|GV)(?:(?=[_.,:;|/=-]|$|\d)|(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score))"
     ),
-    re.compile(r"(?<=[a-z])D[\s_.:;|/-]*[1-5](?![A-Za-z0-9])"),
-    re.compile(r"(?<=[A-Z])d[\s_.:;|/-]*[1-5](?![A-Za-z0-9])"),
+    re.compile(r"(?<=[a-z])D[\s_.:;|/=-]*[1-5](?![A-Za-z0-9])"),
+    re.compile(r"(?<=[A-Z])d[\s_.:;|/=-]*[1-5](?![A-Za-z0-9])"),
     re.compile(r"(?<=[a-z0-9])(?:Misch|Lekholm|Zarb)(?![a-z])"),
 )
 _F06_COMPACT_RE = re.compile(
-    r"(?:hounsfield|density|matdoxuong|gr[ae]yval|hu\d+|\d+hu(?![a-z])|gv\d+|\d+gv(?![a-z]))",
+    r"(?:hounsfield|density|matdoxuong|doxam|giatrixam|mucxam|gr[ae]yval|hu\d+|\d+hu(?![a-z])|gv\d+|\d+gv(?![a-z]))",
     re.IGNORECASE,
 )
 _F06_D_ATTACHED_RE = re.compile(r"([A-Za-z]+)([Dd][1-5])(?=$|[\W_])")
@@ -628,13 +637,25 @@ _FORBIDDEN_SPECIAL_TOKEN_RE = re.compile(
 def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) -> Optional[str]:
     """Return a fixed non-echoing violation category if *text* trips PHI/PS3.15/F06 rules."""
     for ch in text:
+        cp = ord(ch)
+        if 0x0250 <= cp <= 0x02AF or 0x1D00 <= cp <= 0x1DBF:
+            return "homoglyph_script"
         if unicodedata.category(ch).startswith("L"):
             uname = unicodedata.name(ch, "")
-            if "CYRILLIC" in uname or "GREEK" in uname:
+            if (
+                "CYRILLIC" in uname
+                or "GREEK" in uname
+                or "SMALL CAPITAL" in uname
+            ):
                 return "homoglyph_script"
     mapped = text.translate(_CONFUSABLE_MAP).translate(_DASH_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped).translate(_DASH_MAP)
-    nfd = unicodedata.normalize("NFD", nfkc).replace("đ", "d").replace("Đ", "D")
+    nfd = (
+        unicodedata.normalize("NFD", nfkc)
+        .translate(_INTERPUNCT_SEP_MAP)
+        .replace("đ", "d")
+        .replace("Đ", "D")
+    )
     ascii_folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in _STRIP_MARK_CATEGORIES)
     ascii_low = ascii_folded.lower()
     compact_folded = _PHI_COMPACT_SEP_RE.sub("", ascii_folded)

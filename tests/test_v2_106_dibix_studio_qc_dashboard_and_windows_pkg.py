@@ -1280,3 +1280,143 @@ def test_22_r3_p2_1r_under_spec_requires_exact_deficiency_reason_set() -> None:
     assert valid_both.tier == "UNDER_SPEC"
     assert set(valid_both.reason_codes) == {"INSUFFICIENT_RAM", "INSUFFICIENT_FREE_DISK"}
 
+
+# =============================================================================
+# 19. V2-106 R4 · AUDIT-V2106R2 Closure Tests (P1-1R2, P3-1R2)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("bad_label", "secret_tokens"),
+    [
+        # Interpunct / bullet / dot-operator / '=' separated F06 & PHI + dot-spaced patient
+        ("850 H\u00b7U", ("850", "H\u00b7U")),
+        ("850 H\u2022U", ("850", "H\u2022U")),
+        ("850 H\u22c5U", ("850", "H\u22c5U")),
+        ("850 H\u2219U", ("850",)),
+        ("850 H\u2027U", ("850",)),
+        ("850 H\u30fbU", ("850",)),
+        ("850 H\uff65U", ("850",)),
+        ("850 G\u00b7V", ("850", "G\u00b7V")),
+        ("d\u00b71", ("d\u00b71",)),
+        ("H=U_850", ("850",)),
+        ("G=V_850", ("850",)),
+        ("d=2", ("d=2",)),
+        ("b=m=d", ("b=m=d",)),
+        ("C\u00b7C\u00b7C\u00b7D=12345678", ("12345678",)),
+        ("D\u00b7O\u00b7B=1990", ("1990",)),
+        ("M\u00b7R\u00b7N=12345", ("12345",)),
+        ("B\u00b7N=Nguyen", ("Nguyen",)),
+        ("C=C=C=D=12345678", ("12345678",)),
+        ("p.a.t.i.e.n.t", ("p.a.t.i.e.n.t",)),
+        # Vietnamese quantitative gray-value F06
+        ("Độ xám 850", ("850", "xám")),
+        ("Độ xám=850", ("850", "xám")),
+        ("Độ xám: 850", ("850", "xám")),
+        ("do xam: 850", ("850", "xam")),
+        ("do_xam_850", ("850", "xam")),
+        ("giá trị xám 850", ("850", "xám")),
+        ("doxam850", ("850",)),
+        ("giatrixam850", ("850",)),
+        # IPA Extensions & Phonetic Extensions / small-cap homoglyphs
+        ("\u029cU_850", ("850",)),
+        ("850 \u029c\u1d1c", ("850",)),
+        ("\u1d052", ("\u1d052",)),
+        ("\u1d05ob=123", ("123",)),
+        ("m\u0280n=88991", ("88991",)),
+        ("p\u1d00tient", ("p\u1d00tient",)),
+        ("\ua731sn=123", ("123",)),
+        # Windows drive-letter paths remain blocked
+        ("C:" + "\\U" + "sers\\clinic\\case1", ("clinic", "case1")),
+        ("C:" + "/foo", ("foo",)),
+    ],
+)
+def test_23_r4_p1_1r2_interpunct_vi_gray_ipa_and_drive_paths_blocked_zero_echo(
+    bad_label: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_lbl:
+        qcd.validate_qc_label(bad_label, field_name="case_label")
+    msg_lbl = str(exc_lbl.value)
+    for tok in secret_tokens:
+        assert tok not in msg_lbl
+
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_state:
+        qcd.build_case_qc_dashboard_state(None, case_label=bad_label)
+    for tok in secret_tokens:
+        assert tok not in str(exc_state.value)
+
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_actor:
+        qcd.build_case_qc_dashboard_state(None, actor=bad_label)
+    for tok in secret_tokens:
+        assert tok not in str(exc_actor.value)
+
+
+def test_24_r4_p1_1r2_vietnamese_colon_and_interpunct_clean_labels_preserved() -> None:
+    # 'Độ xám: 850' must trigger F06 (not accidental drive-letter path_or_uri)
+    assert qcd._detect_phi_or_f06_violation("Độ xám: 850") == "f06_quantitative_density"
+    for clean in (
+        "QUAD_1",
+        "Hàm dưới",
+        "Hàm trên",
+        "Hàm dưới: răng 46",
+        "real_lower · Hàm dưới",
+        "real_upper · Hàm trên",
+        "IMP-46",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "mand_1",
+        "GUIDED2",
+        "ID_1",
+        "CAD_2",
+        "SITE_ID_4",
+        "BAC-SI-TAI-MAY",
+        "CA-IMPLANT-01",
+        "Răng 46",
+        "Máng hướng dẫn",
+        "DIBIX-QC-01",
+        "planned1",
+    ):
+        assert qcd.validate_qc_label(clean, field_name="case_label") == clean
+        st = qcd.build_case_qc_dashboard_state(None, case_label=clean, actor=clean)
+        assert st.case_label == clean
+        assert '"phi_free": true' in qcd.dumps_case_qc_dashboard_json(st)
+
+
+def test_25_r4_p3_1r2_cpu_chairside_exact_singleton_reason_code() -> None:
+    # Mismatched or multi-reason CPU_CHAIRSIDE tuples MUST fail closed
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE", 16.0, 4.0, True, 20.0, True, False, ("CPU_CHAIRSIDE_READY",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE", 16.0, 0.0, False, 20.0, True, False, ("CUDA_UNAVAILABLE_CPU_FALLBACK",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE", 16.0, 8.0, False, 20.0, True, False, ("CPU_CHAIRSIDE_READY",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE",
+            16.0,
+            8.0,
+            False,
+            20.0,
+            True,
+            False,
+            ("CPU_CHAIRSIDE_READY", "CUDA_UNAVAILABLE_CPU_FALLBACK"),
+        )
+    # Exact matching singletons succeed cleanly
+    for vram, cuda, expected_rc in (
+        (0.0, False, ("CPU_CHAIRSIDE_READY",)),
+        (8.0, False, ("CUDA_UNAVAILABLE_CPU_FALLBACK",)),
+        (4.0, True, ("VRAM_BELOW_GPU_TIER_CPU_FALLBACK",)),
+        (0.0, True, ("VRAM_BELOW_GPU_TIER_CPU_FALLBACK",)),
+    ):
+        res = win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE", 16.0, vram, cuda, 20.0, True, False, expected_rc
+        )
+        assert res.reason_codes == expected_rc
+
