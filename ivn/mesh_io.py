@@ -1063,6 +1063,69 @@ def _recentered_signed_volume(v: np.ndarray, f: np.ndarray) -> float:
     return math.fsum(float(t) for t in terms) / 6.0
 
 
+def _edge_connected_face_components(f: np.ndarray, n_vertices: int) -> list[np.ndarray]:
+    """Return face-index arrays for undirected-edge-connected components with >= 4 faces."""
+    m = len(f)
+    if m < 4:
+        return []
+    a = f.reshape(-1)
+    b = np.roll(f, -1, axis=1).reshape(-1)
+    key = np.minimum(a, b) * np.int64(n_vertices) + np.maximum(a, b)
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    same = np.flatnonzero(ks[:-1] == ks[1:])
+    if len(same) == 0:
+        return []
+    face_of_edge = order // 3
+    parent = list(range(m))
+    rank = [0] * m
+    for rx, ry in zip(face_of_edge[same].tolist(), face_of_edge[same + 1].tolist()):
+        while parent[rx] != rx:
+            parent[rx] = parent[parent[rx]]
+            rx = parent[rx]
+        while parent[ry] != ry:
+            parent[ry] = parent[parent[ry]]
+            ry = parent[ry]
+        if rx != ry:
+            if rank[rx] < rank[ry]:
+                rx, ry = ry, rx
+            parent[ry] = rx
+            if rank[rx] == rank[ry]:
+                rank[rx] += 1
+    groups: dict[int, list[int]] = {}
+    for i in range(m):
+        r = i
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        groups.setdefault(r, []).append(i)
+    return [np.asarray(idxs, dtype=np.int64) for idxs in groups.values() if len(idxs) >= 4]
+
+
+def _check_closed_component_volumes(
+    v64: np.ndarray,
+    v32: np.ndarray,
+    f: np.ndarray,
+) -> np.ndarray:
+    """Verify float32 signed-volume sign preservation per closed edge-connected component."""
+    checked = np.zeros(len(f), dtype=bool)
+    n_vertices = len(v64)
+    for idxs in _edge_connected_face_components(f, n_vertices):
+        fc = f[idxs]
+        if not _is_closed_oriented_indexed_mesh(fc, n_vertices):
+            continue
+        vol64 = _recentered_signed_volume(v64, fc)
+        vol32 = _recentered_signed_volume(v32, fc)
+        if not (math.isfinite(vol64) and math.isfinite(vol32)):
+            raise MeshIOError("Non-finite closed-mesh signed volume during STL float32 export")
+        if (vol64 > 0.0 and vol32 <= 0.0) or (vol64 < 0.0 and vol32 >= 0.0):
+            raise MeshIOError(
+                "STL float32 quantization inverted or collapsed closed-mesh signed volume (use PLY/OBJ)"
+            )
+        checked[idxs] = True
+    return checked
+
+
 def _validate_and_quantize_stl_float32(
     v: np.ndarray,
     f: np.ndarray,
@@ -1100,26 +1163,17 @@ def _validate_and_quantize_stl_float32(
         dots = np.einsum("ij,ij->i", cross64 / ln64[:, None], cross32 / ln32[:, None])
         if not np.all(np.isfinite(dots)) or np.any(dots <= 0.0):
             raise MeshIOError("STL float32 quantization inverted triangle orientation (use PLY/OBJ or recenter)")
-        if _is_closed_oriented_indexed_mesh(f, len(v)):
-            v_chk, f_chk, v32_chk = v, f, v32
-            is_closed = True
-        else:
-            v_norm = np.where(v == 0.0, 0.0, v)
+        checked = _check_closed_component_volumes(v, v32, f)
+        rem_mask = ~checked
+        if int(np.count_nonzero(rem_mask)) >= 4:
+            f_rem = f[rem_mask]
+            ref_ids, f_local = np.unique(f_rem, return_inverse=True)
+            v_sub = v[ref_ids]
+            v_norm = np.where(v_sub == 0.0, 0.0, v_sub)
             v_u, inv = np.unique(v_norm, axis=0, return_inverse=True)
-            f_u = inv.ravel()[f]
-            is_closed = _is_closed_oriented_indexed_mesh(f_u, len(v_u))
-            v_chk = v_u
-            f_chk = f_u
-            v32_chk = v_u.astype(np.float32).astype(np.float64) if is_closed else v32
-        if is_closed:
-            vol64 = _recentered_signed_volume(v_chk, f_chk)
-            vol32 = _recentered_signed_volume(v32_chk, f_chk)
-            if not (math.isfinite(vol64) and math.isfinite(vol32)):
-                raise MeshIOError("Non-finite closed-mesh signed volume during STL float32 export")
-            if (vol64 > 0.0 and vol32 <= 0.0) or (vol64 < 0.0 and vol32 >= 0.0):
-                raise MeshIOError(
-                    "STL float32 quantization inverted or collapsed closed-mesh signed volume (use PLY/OBJ)"
-                )
+            f_u = inv.ravel()[f_local.ravel()].reshape(-1, 3)
+            v32_u = v_u.astype(np.float32).astype(np.float64)
+            _check_closed_component_volumes(v_u, v32_u, f_u)
 
     # Always compute stored STL facet normals from the quantized float32 vertices so normals match geometry.
     nrm32 = np.zeros_like(cross32)

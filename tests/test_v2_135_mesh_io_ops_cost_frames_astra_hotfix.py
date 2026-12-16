@@ -509,3 +509,189 @@ def test_r2_p2_2_mesh_ops_rejects_bool_area_tol_and_handles_1e_70_taubin_smooth(
     assert res_neg.volume_after is not None and res_neg.volume_after < 0.0
     with pytest.raises(MeshOpsError):
         taubin_smooth(v_tiny, f_in, iterations=1, lam=0.8, mu=-0.85)
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V2135R R3 Regressions: P1-1R (per-component STL float32 volume checks)
+# ---------------------------------------------------------------------------
+
+def _box_mesh(origin: tuple[float, float, float], size: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Outward-oriented closed axis-aligned box with exact signed volume = prod(size)."""
+    ox, oy, oz = origin
+    sx, sy, sz = size
+    v = np.array(
+        [
+            [ox, oy, oz],
+            [ox + sx, oy, oz],
+            [ox + sx, oy + sy, oz],
+            [ox, oy + sy, oz],
+            [ox, oy, oz + sz],
+            [ox + sx, oy, oz + sz],
+            [ox + sx, oy + sy, oz + sz],
+            [ox, oy + sy, oz + sz],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1], [0, 3, 2],  # -z
+            [4, 5, 6], [4, 6, 7],  # +z
+            [0, 1, 5], [0, 5, 4],  # -y
+            [2, 3, 7], [2, 7, 6],  # +y
+            [0, 4, 7], [0, 7, 3],  # -x
+            [1, 2, 6], [1, 6, 5],  # +x
+        ],
+        dtype=np.int64,
+    )
+    return v, f
+
+
+def _inverting_z1000_tet() -> tuple[np.ndarray, np.ndarray]:
+    """Closed outward tet at z=1000 whose normals stay same-side in float32 while signed volume flips negative."""
+    q = 2.0 ** -14
+    v = np.array(
+        [
+            [0.0, 0.0, 1000.0],
+            [10.0, 0.0, 1000.0],
+            [5.0, 10.0, 1000.0 + q],
+            [5.0, 10.0 / 3.0, 1000.0 + 0.34 * q],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1],
+            [0, 1, 3],
+            [1, 2, 3],
+            [2, 0, 3],
+        ],
+        dtype=np.int64,
+    )
+    return v, f
+
+
+def _combine_meshes(*meshes: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    verts_list: list[np.ndarray] = []
+    faces_list: list[np.ndarray] = []
+    offset = 0
+    for v, f in meshes:
+        verts_list.append(v)
+        faces_list.append(f + offset)
+        offset += len(v)
+    return np.vstack(verts_list), np.vstack(faces_list)
+
+
+def _to_unwelded_soup(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    v_soup = v[f].reshape(-1, 3).copy()
+    f_soup = np.arange(len(v_soup), dtype=np.int64).reshape(-1, 3)
+    return v_soup, f_soup
+
+
+def test_r3_p1_1r_multi_component_closed_stl_inversion_rejected(tmp_path: Path) -> None:
+    """AUDIT-V2135R P1-1R: healthy box must not mask inverting closed tet in indexed or unwelded-soup STL."""
+    v_box, f_box = _box_mesh((100.0, 100.0, 0.0), (10.0, 10.0, 10.0))
+    v_tet, f_tet = _inverting_z1000_tet()
+    assert mesh_topology_report(v_box, f_box).signed_volume == pytest.approx(1000.0, rel=1e-12)
+
+    v_idx, f_idx = _combine_meshes((v_box, f_box), (v_tet, f_tet))
+    # Confirm global signed volume stays strongly positive (~+1000.0) in both float64 and float32.
+    assert mesh_io._recentered_signed_volume(v_idx, f_idx) > 999.0
+    assert mesh_io._recentered_signed_volume(v_idx.astype(np.float32).astype(np.float64), f_idx) > 999.0
+
+    v_soup, f_soup = _to_unwelded_soup(v_idx, f_idx)
+    assert v_soup[36, 0] == 0.0
+    v_soup[36, 0] = -0.0
+
+    # Hybrid: indexed healthy box + unwelded inverting tet soup.
+    v_tet_soup, f_tet_soup = _to_unwelded_soup(v_tet, f_tet)
+    v_hyb, f_hyb = _combine_meshes((v_box, f_box), (v_tet_soup, f_tet_soup))
+
+    # Pinch-vertex shared (box corner coincides with tet vertex 0 at (0, 0, 1000), no shared edge).
+    v_box_pinch, f_box_pinch = _box_mesh((-10.0, -10.0, 990.0), (10.0, 10.0, 10.0))
+    v_pinch, f_pinch = _to_unwelded_soup(*_combine_meshes((v_box_pinch, f_box_pinch), (v_tet, f_tet)))
+
+    # Inward-oriented inverting tet (vol64 < 0 -> vol32 > 0) paired with healthy box.
+    v_rev, f_rev = _combine_meshes((v_box, f_box), (v_tet, f_tet[:, [0, 2, 1]]))
+
+    for label, verts, faces in (
+        ("indexed", v_idx, f_idx),
+        ("unwelded_soup", v_soup, f_soup),
+        ("hybrid_indexed_and_soup", v_hyb, f_hyb),
+        ("pinch_vertex_soup", v_pinch, f_pinch),
+        ("inward_tet_indexed", v_rev, f_rev),
+    ):
+        out_wm = tmp_path / f"mc_{label}_wm.stl"
+        with pytest.raises(MeshIOError):
+            write_mesh(out_wm, verts, faces, strict=True)
+        assert not out_wm.exists()
+
+        out_bin = tmp_path / f"mc_{label}_bin.stl"
+        with pytest.raises(MeshIOError):
+            write_stl_binary(out_bin, verts, faces, strict=True)
+        assert not out_bin.exists()
+
+    # strict=False archival mode and float64 PLY/OBJ remain intact.
+    assert write_mesh(tmp_path / "mc_arch_idx.stl", v_idx, f_idx, strict=False) == 16
+    assert write_mesh(tmp_path / "mc_arch_soup.stl", v_soup, f_soup, strict=False) == 16
+    for ext in (".ply", ".obj"):
+        assert write_mesh(tmp_path / f"mc_exact{ext}", v_idx, f_idx, strict=True) == 16
+
+
+def test_r3_p1_1r_mixed_closed_and_open_stl_inversion_rejected(tmp_path: Path) -> None:
+    """AUDIT-V2135R P1-1R: adding an unrelated open triangle must not bypass closed-component volume checks."""
+    v_tet, f_tet = _inverting_z1000_tet()
+    v_open = np.array([[200.0, 0.0, 0.0], [201.0, 0.0, 0.0], [200.0, 1.0, 0.0]], dtype=np.float64)
+    f_open = np.array([[0, 1, 2]], dtype=np.int64)
+    v_box, f_box = _box_mesh((100.0, 100.0, 0.0), (10.0, 10.0, 10.0))
+
+    v_mix5, f_mix5 = _combine_meshes((v_tet, f_tet), (v_open, f_open))
+    v_mix5_soup, f_mix5_soup = _to_unwelded_soup(v_mix5, f_mix5)
+    v_mix17, f_mix17 = _combine_meshes((v_box, f_box), (v_tet, f_tet), (v_open, f_open))
+    v_mix17_soup, f_mix17_soup = _to_unwelded_soup(v_mix17, f_mix17)
+
+    for label, verts, faces in (
+        ("tet_plus_open_idx", v_mix5, f_mix5),
+        ("tet_plus_open_soup", v_mix5_soup, f_mix5_soup),
+        ("box_tet_open_idx", v_mix17, f_mix17),
+        ("box_tet_open_soup", v_mix17_soup, f_mix17_soup),
+    ):
+        out_wm = tmp_path / f"mix_{label}_wm.stl"
+        with pytest.raises(MeshIOError):
+            write_mesh(out_wm, verts, faces, strict=True)
+        assert not out_wm.exists()
+
+        out_bin = tmp_path / f"mix_{label}_bin.stl"
+        with pytest.raises(MeshIOError):
+            write_stl_binary(out_bin, verts, faces, strict=True)
+        assert not out_bin.exists()
+
+    # strict=False archival mode still writes all faces cleanly.
+    assert write_mesh(tmp_path / "mix5_arch.stl", v_mix5_soup, f_mix5_soup, strict=False) == 5
+    assert write_mesh(tmp_path / "mix17_arch.stl", v_mix17_soup, f_mix17_soup, strict=False) == 17
+
+
+def test_r3_p1_1r_healthy_multi_component_and_mixed_open_stl_pass(tmp_path: Path) -> None:
+    """Healthy multi-component closed and closed+open STLs continue passing strict export."""
+    v_b1, f_b1 = _box_mesh((100.0, 100.0, 0.0), (10.0, 10.0, 10.0))
+    v_b2, f_b2 = _box_mesh((130.0, 100.0, 0.0), (10.0, 10.0, 10.0))
+    v_open = np.array([[200.0, 0.0, 0.0], [201.0, 0.0, 0.0], [200.0, 1.0, 0.0]], dtype=np.float64)
+    f_open = np.array([[0, 1, 2]], dtype=np.int64)
+
+    v_two, f_two = _combine_meshes((v_b1, f_b1), (v_b2, f_b2))
+    v_two_soup, f_two_soup = _to_unwelded_soup(v_two, f_two)
+    for label, verts, faces in (("idx", v_two, f_two), ("soup", v_two_soup, f_two_soup)):
+        out = tmp_path / f"healthy_two_{label}.stl"
+        assert write_mesh(out, verts, faces, strict=True) == 24
+        lv, lf = load_mesh(out, strict=True)
+        assert len(lf) == 24
+        rep = mesh_topology_report(lv, lf)
+        assert rep.is_closed_manifold is True
+        assert rep.signed_volume == pytest.approx(2000.0, rel=1e-5)
+
+    v_bo, f_bo = _combine_meshes((v_b1, f_b1), (v_open, f_open))
+    v_bo_soup, f_bo_soup = _to_unwelded_soup(v_bo, f_bo)
+    for label, verts, faces in (("idx", v_bo, f_bo), ("soup", v_bo_soup, f_bo_soup)):
+        out = tmp_path / f"healthy_box_open_{label}.stl"
+        assert write_mesh(out, verts, faces, strict=True) == 13
+        lv, lf = load_mesh(out, strict=True)
+        assert len(lf) == 13
