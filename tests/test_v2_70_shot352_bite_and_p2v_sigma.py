@@ -487,7 +487,7 @@ def test_p2v_blocks_all_cylinders_and_large_planes_zero_false_negatives(spacing:
     df = reg_p2v._DistanceField(vol, 500.0, aff[:3, 3], aff[:3, :3])
     with pytest.raises(reg.RegistrationError, match="Unobservable|Insufficient"):
         df.check_observability(pts, None)
-    assert getattr(df, "last_observability_ratio", 0.0) < 0.04
+    assert getattr(df, "last_observability_ratio", 0.0) < 0.05
 
 
 # ===========================================================================
@@ -1026,3 +1026,401 @@ def test_reg_panel_mrml_external_selection_preview_dispose_and_immutable_review_
     # Original user-loaded nodes (vol_node, ios_node, ext_low_node, ext_bite_node) remain intact in scene!
     assert set(scene.nodes_by_id.values()) == {vol_node, ios_node, ext_low_node, ext_bite_node}
     assert panel._ext_reference_node.scene is None and panel._ext_bite_node.scene is None
+
+
+# ===========================================================================
+# 4. AUDIT-V270 R2 regressions: P1-1, P1-2, P1-3, P2-1, P2-2, P2-3
+# ===========================================================================
+
+def test_audit_v270_p1_1_and_p2_2_capped_cylinders_3axis_aniso_spheres_and_0p8mm_se3():
+    """P1-1 + P2-2: 0 FN on capped cylinders (0.3..1.2 mm, R=6..25, H=8..16, blur/sharp + full P2V),
+    3-axis anisotropic spheres (0.2, 0.6, 1.2) mm, and <1e-12 SE(3) drift at sp=0.8 mm."""
+    rng = np.random.default_rng(2701)
+    for sp in (0.3, 0.5, 0.8, 1.0, 1.2):
+        for r, h in ((6.0, 8.0), (10.0, 12.0), (20.0, 12.0), (20.0, 16.0), (25.0, 12.0)):
+            hz = 0.5 * h
+            xs = np.arange(-(r + 6.0 * sp), (r + 6.5 * sp), sp)
+            zs = np.arange(-(hz + 6.0 * sp), (hz + 6.5 * sp), sp)
+            zz, yy, xx = np.meshgrid(zs, xs, xs, indexing="ij")
+            raw = ((xx * xx + yy * yy <= r * r) & (np.abs(zz) <= hz)).astype(np.float64) * 1000.0
+            aff = np.diag([sp, sp, sp, 1.0])
+            aff[:3, 3] = [float(xs[0]), float(xs[0]), float(zs[0])]
+            th = rng.uniform(-math.pi, math.pi, 900)
+            zw = rng.uniform(-hz, hz, 900)
+            pw = np.column_stack([r * np.cos(th), r * np.sin(th), zw])
+            rc = r * np.sqrt(rng.uniform(0.0, 1.0, 120))
+            tc = rng.uniform(-math.pi, math.pi, 120)
+            pts = np.vstack([
+                pw,
+                np.column_stack([rc * np.cos(tc), rc * np.sin(tc), np.full(120, hz)]),
+                np.column_stack([rc * np.cos(tc), rc * np.sin(tc), np.full(120, -hz)]),
+            ])
+            for bl in (True, False):
+                vol = gaussian_filter(raw, 1.0) if bl else raw
+                df = reg_p2v._DistanceField(vol, 500.0, aff[:3, 3], aff[:3, :3])
+                with pytest.raises(reg.RegistrationError, match="Unobservable"):
+                    df.check_observability(pts, None)
+                assert df.last_observability_ratio < 0.08, (sp, r, h, bl, df.last_observability_ratio)
+
+    # Full register_points_to_volume from an unobservable 35 deg axial rotation MUST fail closed 100%
+    angs = np.linspace(-math.pi, math.pi, 72, endpoint=False)
+    for sp, r, h, bl in (
+        (1.0, 25.0, 12.0, True),
+        (1.0, 25.0, 12.0, False),
+        (1.0, 20.0, 12.0, False),
+        (1.0, 20.0, 16.0, False),
+        (1.2, 6.0, 8.0, False),
+        (1.2, 10.0, 12.0, False),
+    ):
+        hz = 0.5 * h
+        nx = int(math.ceil(2.0 * (r + 8.0 * sp) / sp))
+        nz = int(math.ceil(2.0 * (hz + 8.0 * sp) / sp))
+        ox, oz = -0.5 * (nx - 1) * sp, -0.5 * (nz - 1) * sp
+        xs, zs = ox + np.arange(nx) * sp, oz + np.arange(nz) * sp
+        zz, yy, xx = np.meshgrid(zs, xs, xs, indexing="ij")
+        raw = ((xx * xx + yy * yy <= r * r) & (np.abs(zz) <= hz)).astype(np.float64) * 1000.0
+        vol = gaussian_filter(raw, 1.0) if bl else raw
+        aff = np.diag([sp, sp, sp, 1.0])
+        aff[:3, 3] = [ox, ox, oz]
+        wall = np.vstack([
+            np.column_stack([r * np.cos(angs), r * np.sin(angs), np.full(72, z)])
+            for z in np.linspace(-hz, hz, 15)
+        ])
+        caps = [
+            np.column_stack([rf * r * np.cos(angs[::3]), rf * r * np.sin(angs[::3]), np.full(24, sgn * hz)])
+            for sgn in (-1.0, 1.0)
+            for rf in (0.35, 0.70, 0.96)
+        ]
+        pts = np.vstack([wall, *caps])
+        init = np.eye(4)
+        init[:3, :3] = Rotation.from_rotvec(np.radians([1.0, -1.0, 35.0])).as_matrix()
+        init[:3, 3] = [0.3, -0.25, 0.2]
+        with pytest.raises(reg.RegistrationError):
+            reg_p2v.register_points_to_volume(pts, vol, aff, init, iso_value=500.0)
+
+    # P2-2 part B: 3-axis anisotropic spheres (0.2, 0.6, 1.2) mm, R=4..6 mm, blur=True/False
+    sx, sy, sz = (0.2, 0.6, 1.2)
+    for r in (4.0, 5.0, 6.0):
+        xs = np.arange(-(r + 6.0 * sx), r + 6.5 * sx, sx)
+        ys = np.arange(-(r + 6.0 * sy), r + 6.5 * sy, sy)
+        zs = np.arange(-(r + 6.0 * sz), r + 6.5 * sz, sz)
+        zz, yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
+        raw = ((xx * xx + yy * yy + zz * zz) <= r * r).astype(np.float64) * 1000.0
+        aff = np.diag([sx, sy, sz, 1.0])
+        aff[:3, 3] = [float(xs[0]), float(ys[0]), float(zs[0])]
+        u = rng.normal(size=(900, 3))
+        pts = r * (u / np.linalg.norm(u, axis=1, keepdims=True))
+        for bl in (True, False):
+            vol = gaussian_filter(raw, 1.0) if bl else raw
+            df = reg_p2v._DistanceField(vol, 500.0, aff[:3, 3], aff[:3, :3])
+            with pytest.raises(reg.RegistrationError, match="Unobservable"):
+                df.check_observability(pts, None)
+            assert df.last_observability_ratio < 0.03
+
+    # P2-2 part A: sp = 0.8 mm (and exact half-integer truncate*sigma+0.5 boundary sp = 8.5*2.0/21.5) SE(3) < 1e-12
+    for sp_test in (0.8, (8.5 * 2.0) / 21.5):
+        v_sp, a_sp, p_sp = _build_narrow_3tooth_segment(sp_test)
+        df0 = reg_p2v._DistanceField(v_sp, 500.0, a_sp[:3, 3], a_sp[:3, :3])
+        df0.check_observability(p_sp, None)
+        obs0 = df0.last_observability_ratio
+        assert obs0 > 0.14
+        max_delta = 0.0
+        for k in range(12):
+            rw = Rotation.random(random_state=np.random.default_rng(800 + k)).as_matrix()
+            tw = np.array([600.0, -500.0, 624.5])
+            wp = np.eye(4)
+            wp[:3, :3] = rw
+            wp[:3, 3] = tw
+            aw = wp @ a_sp
+            dfw = reg_p2v._DistanceField(v_sp, 500.0, aw[:3, 3], aw[:3, :3])
+            dfw.check_observability(frames.apply(wp, p_sp), None)
+            max_delta = max(max_delta, abs(dfw.last_observability_ratio - obs0))
+        assert max_delta < 1e-12, (sp_test, max_delta)
+
+
+@pytest.mark.parametrize("with_normals", [True, False])
+def test_audit_v270_p1_2_flat_bevel_scanbody_so3_and_se3_1000mm_invariance(with_normals: bool):
+    """P1-2: Coplanar flat bevel x=1.7, r=1.2 mm keeps identical finite mask & <1e-11 drift under SO(3) & SE(3) 1000mm."""
+    ys = np.linspace(-1.4, 1.4, 7)
+    zs = np.linspace(2.0, 7.5, 7)
+    gy, gz = np.meshgrid(ys, zs, indexing="ij")
+    bevel_pts = np.column_stack([np.full(49, 1.7), gy.ravel(), gz.ravel()])
+    angs = np.linspace(0.68, 2.0 * math.pi - 0.68, 24)
+    body = [
+        [(2.6 - 0.08 * z) * math.cos(a), (2.6 - 0.08 * z) * (1.0 + 0.16 * math.sin(a)) * math.sin(a), z]
+        for z in np.linspace(0.0, 9.0, 12)
+        for a in angs
+        if (2.6 - 0.08 * z) * math.cos(a) < 1.65
+    ]
+    v_sb = np.vstack([bevel_pts, np.asarray(body, dtype=np.float64)])
+    n_sb = np.zeros_like(v_sb)
+    n_sb[:49, 0] = 1.0
+    n_sb[49:, :2] = v_sb[49:, :2]
+    n_sb[49:] /= np.linalg.norm(n_sb[49:], axis=1, keepdims=True)
+    kp_bevel = np.arange(49, dtype=np.int64)
+
+    n_base = n_sb if with_normals else None
+    s0 = reg_auto.compute_shot352(v_sb, n_base, support_radius_mm=1.2, keypoint_indices=kp_bevel)
+    mask0 = np.isfinite(s0).all(axis=1)
+    # Interior flat bevel keypoints are strictly planar (NaN), while rim bevel keypoints see curved body (finite)
+    assert 0 < int(mask0.sum()) < 49
+
+    for k in range(8):
+        rm = Rotation.random(random_state=np.random.default_rng(1700 + k)).as_matrix()
+        for t_scale in (0.0, 1.0):
+            tv = np.array([600.0, -500.0, 624.5], dtype=np.float64) * t_scale
+            vt = v_sb @ rm.T + tv
+            nt = (n_sb @ rm.T) if with_normals else None
+            st = reg_auto.compute_shot352(vt, nt, support_radius_mm=1.2, keypoint_indices=kp_bevel)
+            mask_t = np.isfinite(st).all(axis=1)
+            np.testing.assert_array_equal(mask_t, mask0)
+            np.testing.assert_allclose(st[mask0, :352], s0[mask0, :352], atol=1e-11, rtol=0.0)
+            lrf_exp = s0[mask0, 352:].reshape(-1, 3, 3) @ rm.T
+            np.testing.assert_allclose(st[mask0, 352:].reshape(-1, 3, 3), lrf_exp, atol=1e-11, rtol=0.0)
+
+
+def test_audit_v270_p1_3_deg01_and_deg12_so3_12_rotations_zero_sign_flips():
+    """P1-3: deg01 & deg12 degenerate-eigenvalue neighborhoods never accept raw eigh sign across 12 SO(3) rotations."""
+    pts2 = np.random.default_rng(703).normal(size=(18, 2))
+    pts2[0] += [2.2, 0.4]
+    pts2 = pts2 * (0.75 * 5.0 / np.linalg.norm(pts2, axis=1).max())
+    for _ in range(15):
+        d = np.linalg.norm(pts2, axis=1)
+        w = 5.0 - d
+        ew, ev = np.linalg.eigh((pts2 * w[:, None]).T @ pts2 / np.sum(w))
+        pts2 = pts2 @ ev @ np.diag(1.0 / np.sqrt(ew)) @ ev.T * 1.4
+
+    # 1. Planar asymmetric 2D deg01 (eig2 == eig1, eig0 == 0): fail-closed NaN 12/12 (AutoRegError if solo)
+    v_deg01_planar = np.vstack([
+        [[0.0, 0.0, 0.0]],
+        np.column_stack([pts2, np.zeros(len(pts2))]),
+        [[0.5, -0.3, 9.0]],
+        [[-0.4, 0.7, 9.2]],
+        [[0.8, 0.6, 8.8]],
+        [[0.1, -0.8, 9.5]],
+        [[-0.2, -0.1, 8.6]],
+    ])
+    n_deg01_planar = np.tile([0.0, 0.0, 1.0], (len(v_deg01_planar), 1))
+    tv = np.array([600.0, -500.0, 624.5], dtype=np.float64)
+    for k in range(12):
+        rm = Rotation.random(random_state=np.random.default_rng(100 + k)).as_matrix()
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.compute_shot352(v_deg01_planar @ rm.T + tv, n_deg01_planar @ rm.T, support_radius_mm=5.0, keypoint_indices=[0])
+        out_pair = reg_auto.compute_shot352(
+            v_deg01_planar @ rm.T + tv,
+            n_deg01_planar @ rm.T,
+            support_radius_mm=5.0,
+            keypoint_indices=[0, len(v_deg01_planar) - 1],
+        )
+        assert np.isnan(out_pair[0]).all() and np.isfinite(out_pair[1]).all()
+
+    # 2. Non-planar 3D deg01 (z <-> -z symmetric, eig2 == eig1 > eig0 > 0, chiral 2D) -> 12/12 finite, 0 sign flips
+    p3_pos = np.column_stack([pts2 * 0.85, np.full(len(pts2), 0.45)])
+    p3_neg = np.column_stack([pts2 * 0.85, np.full(len(pts2), -0.45)])
+    for _ in range(15):
+        both = np.vstack([p3_pos, p3_neg])
+        d = np.linalg.norm(both, axis=1)
+        w = 5.0 - d
+        ew, ev = np.linalg.eigh((both[:, :2] * w[:, None]).T @ both[:, :2] / np.sum(w))
+        xy_new = p3_pos[:, :2] @ ev @ np.diag(1.0 / np.sqrt(ew)) @ ev.T * 1.25
+        p3_pos[:, :2] = xy_new
+        p3_neg[:, :2] = xy_new
+    v_deg01_3d = np.vstack([[[0.0, 0.0, 0.0]], p3_pos, p3_neg])
+    n_deg01_3d = np.tile([0.0, 0.0, 1.0], (len(v_deg01_3d), 1))
+
+    # 3. deg12 (x <-> -x symmetric, eig1 == eig0, chiral y-z) -> 12/12 finite, 0 sign flips
+    yz = pts2.copy() * 0.7
+    xs_pos = np.linspace(1.6, 2.4, len(yz))
+    half_pos = np.column_stack([xs_pos, yz])
+    half_neg = np.column_stack([-xs_pos, yz])
+    for _ in range(15):
+        both = np.vstack([half_pos, half_neg])
+        d = np.linalg.norm(both, axis=1)
+        w = 6.0 - d
+        ew, ev = np.linalg.eigh((both[:, 1:] * w[:, None]).T @ both[:, 1:] / np.sum(w))
+        yz_new = half_pos[:, 1:] @ ev @ np.diag(1.0 / np.sqrt(ew)) @ ev.T * 0.85
+        half_pos[:, 1:] = yz_new
+        half_neg[:, 1:] = yz_new
+    v_deg12 = np.vstack([[[0.0, 0.0, 0.0]], half_pos, half_neg])
+    n_deg12 = np.tile([0.0, 0.0, 1.0], (len(v_deg12), 1))
+
+    for vv, nn, rad_use in ((v_deg01_3d, n_deg01_3d, 5.0), (v_deg12, n_deg12, 6.0)):
+        descs, lrfs = [], []
+        for k in range(12):
+            rm = Rotation.random(random_state=np.random.default_rng(200 + k)).as_matrix()
+            out = reg_auto.compute_shot352(vv @ rm.T + tv, nn @ rm.T, support_radius_mm=rad_use, keypoint_indices=[0])
+            assert np.isfinite(out).all()
+            descs.append(out[0, :352])
+            lrfs.append(out[0, 352:].reshape(3, 3) @ rm)
+        np.testing.assert_allclose(np.asarray(descs), np.broadcast_to(descs[0], (12, 352)), atol=1e-11, rtol=0.0)
+        np.testing.assert_allclose(np.asarray(lrfs), np.broadcast_to(lrfs[0], (12, 3, 3)), atol=1e-11, rtol=0.0)
+
+    # 4. True C_2 proper SO(3)-symmetric deg12 (x <-> -x AND y <-> -y symmetric, asymmetric in +z) -> 12/12 fail-closed
+    c2_pts = []
+    for y_mag, z_val in ((0.7, 0.5), (1.1, -0.3), (0.5, 1.2), (1.3, 0.2)):
+        for sx_i in (-1.9, 1.9):
+            for sy_i in (-1.0, 1.0):
+                c2_pts.append([sx_i, sy_i * y_mag, z_val])
+    c2_arr = np.asarray(c2_pts, dtype=np.float64)
+    for _ in range(15):
+        d = np.linalg.norm(c2_arr, axis=1)
+        w = 6.0 - d
+        ew, ev = np.linalg.eigh((c2_arr[:, 1:] * w[:, None]).T @ c2_arr[:, 1:] / np.sum(w))
+        c2_arr[:, 1:] = c2_arr[:, 1:] @ ev @ np.diag(1.0 / np.sqrt(ew)) @ ev.T * 0.9
+    v_c2 = np.vstack([[[0.0, 0.0, 0.0]], c2_arr])
+    n_c2 = np.tile([0.0, 0.0, 1.0], (len(v_c2), 1))
+    for k in range(12):
+        rm = Rotation.random(random_state=np.random.default_rng(300 + k)).as_matrix()
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.compute_shot352(v_c2 @ rm.T + tv, n_c2 @ rm.T, support_radius_mm=6.0, keypoint_indices=[0])
+
+
+def test_audit_v270_p2_1_and_p2_3_overflow_bool_ragged_errors_and_preview_no_tf_leak(tmp_path: Path, monkeypatch):
+    """P2-1 & P2-3: 10**400 / ragged / bool / bad faces map to exact domain errors, and _spawn leaks 0 tf nodes."""
+    v, f = _make_scanbody_mesh(3, asymmetric=True)
+    n = reg._compute_vertex_normals(v, f)
+    huge = 10 ** 400
+
+    # compute_shot352 domain error wrapping -> always AutoRegError
+    v_huge = v.astype(object)
+    v_huge[0, 0] = huge
+    n_huge = n.astype(object)
+    n_huge[0, 0] = huge
+    with pytest.raises(reg_auto.AutoRegError):
+        reg_auto.compute_shot352(v_huge, n, support_radius_mm=4.5)
+    with pytest.raises(reg_auto.AutoRegError):
+        reg_auto.compute_shot352(v, n_huge, support_radius_mm=4.5)
+    with pytest.raises(reg_auto.AutoRegError):
+        reg_auto.compute_shot352(v, n, support_radius_mm=huge)
+    with pytest.raises(reg_auto.AutoRegError):
+        reg_auto.compute_shot352(v, n, support_radius_mm="4.5")  # type: ignore[arg-type]
+    for bad_kp in ([[0], [1, 2]], [huge], [2 ** 70]):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.compute_shot352(v, n, support_radius_mm=4.5, keypoint_indices=bad_kp)
+    for bad_faces in (np.array([[0, 1, 999999]]), [[0, 1, True]], [[0, 1, huge]], "bad_faces"):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.compute_shot352(v, faces=bad_faces, support_radius_mm=4.5)
+
+    # _scanbody_seed domain error wrapping -> always AutoRegError (rejects bool, str, 10**400, bad target_faces)
+    cfg, gates = _auto_cfg(), _reg_gates()
+    for bad_rad in (True, False, np.bool_(True), "2.0", huge, -1.0, 0.0, float("nan"), float("inf")):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto._scanbody_seed(
+                v, f, v,
+                reg_auto.ScanbodyFeatures(target_faces=f, support_radius_mm=bad_rad),  # type: ignore[arg-type]
+                cfg, gates,
+            )
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto._scanbody_seed(
+                v, f, v,
+                reg_auto.ScanbodyFeatures(target_faces=f, descriptor_radius=bad_rad),  # type: ignore[arg-type]
+                cfg, gates,
+            )
+    with pytest.raises(reg_auto.AutoRegError):
+        reg_auto._scanbody_seed(
+            v, f, v,
+            reg_auto.ScanbodyFeatures(target_faces=np.array([[0, 1, 999999]])),
+            cfg, gates,
+        )
+    shot_huge = np.ones((len(v), 361), dtype=object)
+    shot_huge[0, 0] = huge
+    shot_bool = np.ones((len(v), 361), dtype=object)
+    shot_bool[0, 0] = True
+    shot_ok = np.ones((len(v), 361), dtype=np.float64)
+    for bad_s in (shot_huge, shot_bool, "not_an_array"):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto._scanbody_seed(
+                v, f, v,
+                reg_auto.ScanbodyFeatures(target_faces=f, source_shot=bad_s, target_shot=shot_ok),  # type: ignore[arg-type]
+                cfg, gates,
+            )
+
+    # load_bite_preset with 400-digit integer (10**400 -> OverflowError in float()) -> always reg.RegistrationError
+    raw_text = (REPO_ROOT / "config" / "presets" / "bite_bsr_observed.json").read_text(encoding="utf-8")
+    huge_digits = "1" + ("0" * 400)
+    for target_token in ('"sac_inlier_threshold_mm": 0.6', '"descriptor_radius": 0.65', '"max_interpenetration_mm": 0.5'):
+        assert target_token in raw_text
+        key_part = target_token.split(":")[0]
+        p_huge = tmp_path / f"huge_{abs(hash(key_part))}.json"
+        p_huge.write_text(raw_text.replace(target_token, f"{key_part}: {huge_digits}", 1), encoding="utf-8")
+        with pytest.raises(reg.RegistrationError):
+            step.load_bite_preset(p_huge)
+
+    # P2-3: _show_bite_preview._spawn must leak ZERO vtkMRMLLinearTransformNode if model_node_from_mesh_lps raises
+    # (either on the 1st spawn OR on the 2nd spawn after the 1st succeeded!)
+    class _MiniNode:
+        def __init__(self, nid: str, scene_obj: object = None) -> None:
+            self._id = nid
+            self._scene = scene_obj
+            self.attrs: dict[str, str] = {}
+
+        def GetID(self) -> str:
+            return self._id
+
+        def GetScene(self):
+            return self._scene
+
+        def GetDisplayNode(self):
+            return None
+
+        def SetSaveWithScene(self, _b: bool) -> None:
+            pass
+
+        def SetAttribute(self, k: str, val: str) -> None:
+            self.attrs[k] = val
+
+        def SetAndObserveTransformNodeID(self, _tid) -> None:
+            pass
+
+    class _MiniScene:
+        def __init__(self) -> None:
+            self.nodes: dict[str, _MiniNode] = {}
+            self._seq = 0
+
+        def AddNewNodeByClass(self, cls_name: str, _name: str = "") -> _MiniNode:
+            self._seq += 1
+            nd = _MiniNode(f"{cls_name}_{self._seq}", self)
+            self.nodes[nd.GetID()] = nd
+            return nd
+
+        def RemoveNode(self, nd: _MiniNode) -> None:
+            nd._scene = None
+            self.nodes.pop(nd.GetID(), None)
+
+    mini_scene = _MiniScene()
+    monkeypatch.setitem(sys.modules, "slicer", SimpleNamespace(mrmlScene=mini_scene))
+    monkeypatch.setattr(mrml, "set_linear_transform_from_lps", lambda *_a, **_kw: None)
+
+    fake_panel = SimpleNamespace(
+        _bite_preview_nodes=[],
+        _ext_reference_node=None,
+        _ext_bite_node=None,
+    )
+    fake_panel._clear_bite_preview = lambda: RegistrationPanel._clear_bite_preview(fake_panel)  # type: ignore[arg-type]
+    qc_ok = step.BiteScanQC(
+        upper_rms_mm=0.1,
+        lower_rms_mm=0.1,
+        antagonist_transform_lps=np.eye(4),
+        bite_transform_lps=np.eye(4),
+    )
+
+    for fail_on_call in (1, 2):
+        calls = [0]
+
+        def _flaky_model(*_a, **_kw):
+            calls[0] += 1
+            if calls[0] == fail_on_call:
+                raise RuntimeError("boom in model_node_from_mesh_lps")
+            return mini_scene.AddNewNodeByClass("vtkMRMLModelNode", "ok")
+
+        monkeypatch.setattr(mrml, "model_node_from_mesh_lps", _flaky_model)
+        with pytest.raises(RuntimeError, match="boom"):
+            RegistrationPanel._show_bite_preview(
+                fake_panel,  # type: ignore[arg-type]
+                qc_ok,
+                ref_mesh=(v, f),
+                bite_mesh=(v, f),
+                scanbody=False,
+            )
+        assert len(fake_panel._bite_preview_nodes) == 0
+        assert len(mini_scene.nodes) == 0

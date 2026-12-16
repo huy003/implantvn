@@ -165,13 +165,25 @@ def _strict_json_dict(text: str, label: str) -> dict:
     return data
 
 
+def _positive_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn")
+    return out
+
+
 def _validate_observed_block(block: Any, spec: dict[str, type], label: str) -> dict:
     if not isinstance(block, dict) or set(block.keys()) != set(spec.keys()):
         raise reg.RegistrationError(f"{label}: thiếu hoặc thừa trường quan sát BSR")
     checked: dict = {}
     for key, expected in spec.items():
         val = block[key]
-        if isinstance(val, bool):
+        if isinstance(val, (bool, np.bool_)):
             raise reg.RegistrationError(f"{label}.{key}: không chấp nhận bool")
         if expected is str:
             if not isinstance(val, str) or not val.strip():
@@ -182,9 +194,7 @@ def _validate_observed_block(block: Any, spec: dict[str, type], label: str) -> d
                 raise reg.RegistrationError(f"{label}.{key}: cần số nguyên dương")
             checked[key] = int(val)
         else:
-            if not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
-                raise reg.RegistrationError(f"{label}.{key}: cần số thực dương hữu hạn")
-            checked[key] = float(val)
+            checked[key] = _positive_finite_float(val, f"{label}.{key}")
     return checked
 
 
@@ -221,7 +231,7 @@ def load_bite_preset(path: Optional[Path] = None) -> BitePreset:
     try:
         bite_cfg = bite.BiteConfig(**raw_bite)
         bite._validate_config(bite_cfg)
-    except (bite.BiteError, TypeError, ValueError) as exc:
+    except (bite.BiteError, TypeError, ValueError, OverflowError) as exc:
         raise reg.RegistrationError(f"BiteConfig không hợp lệ: {exc}") from exc
 
     raw_sb = ivn["scanbody"]
@@ -230,10 +240,7 @@ def load_bite_preset(path: Optional[Path] = None) -> BitePreset:
         raise reg.RegistrationError("Preset scanbody thiếu hoặc thừa trường")
     sb_vals: dict[str, float] = {}
     for k in req_sb:
-        v = raw_sb[k]
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0.0:
-            raise reg.RegistrationError(f"ivn_parameters.scanbody.{k}: cần số thực dương hữu hạn")
-        sb_vals[k] = float(v)
+        sb_vals[k] = _positive_finite_float(raw_sb[k], f"ivn_parameters.scanbody.{k}")
     if sb_vals["descriptor_radius"] > math.sqrt(2.0):
         raise reg.RegistrationError("descriptor_radius vượt giới hạn chuẩn hóa L2 sqrt(2)")
 

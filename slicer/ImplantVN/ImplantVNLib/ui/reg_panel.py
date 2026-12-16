@@ -370,36 +370,41 @@ class RegistrationPanel:
         prev_states = [c.blockSignals(True) for c in combos]
         try:
             def _spawn(mesh_lps: step.Mesh, pose_lps: np.ndarray, label: str, rgb: tuple[float, float, float]) -> None:
+                mdl = mrml.model_node_from_mesh_lps(
+                    mesh_lps[0], mesh_lps[1], name=label, color_rgb=rgb, opacity=0.65
+                )
+                self._bite_preview_nodes.append(mdl)
+                mdl.SetSaveWithScene(False)
+                mdl.SetAttribute("ImplantVN.BitePreview", "1")
+                mdl.SetAttribute("ImplantVN.Status", reg_auto.STATUS_ESTIMATED)
+                mdl.SetAttribute("ImplantVN.Draft", reg_auto.REVIEW_STATUS)
+                mdl.SetAttribute("ImplantVN.RequiresDoctorConfirmation", "True")
                 tf = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode", f"{label} · Transform")
+                self._bite_preview_nodes.append(tf)
                 tf.SetSaveWithScene(False)
                 tf.SetAttribute("ImplantVN.BitePreview", "1")
                 tf.SetAttribute("ImplantVN.Status", reg_auto.STATUS_ESTIMATED)
                 tf.SetAttribute("ImplantVN.Draft", reg_auto.REVIEW_STATUS)
                 tf.SetAttribute("ImplantVN.RequiresDoctorConfirmation", "True")
                 mrml.set_linear_transform_from_lps(tf, pose_lps)
-                mdl = mrml.model_node_from_mesh_lps(
-                    mesh_lps[0], mesh_lps[1], name=label, color_rgb=rgb, opacity=0.65
-                )
-                mdl.SetSaveWithScene(False)
-                mdl.SetAttribute("ImplantVN.BitePreview", "1")
-                mdl.SetAttribute("ImplantVN.Status", reg_auto.STATUS_ESTIMATED)
-                mdl.SetAttribute("ImplantVN.Draft", reg_auto.REVIEW_STATUS)
-                mdl.SetAttribute("ImplantVN.RequiresDoctorConfirmation", "True")
                 mdl.SetAndObserveTransformNodeID(tf.GetID())
-                self._bite_preview_nodes.extend((mdl, tf))
 
-            if scanbody and ref_mesh is not None and qc.scanbody_transform_lps is not None:
-                _spawn(ref_mesh, qc.scanbody_transform_lps, "Scanbody khớp nháp (ESTIMATED / draft)", (0.25, 0.82, 0.62))
-            elif not scanbody:
-                if ref_mesh is not None and qc.antagonist_transform_lps is not None:
-                    _spawn(
-                        ref_mesh,
-                        qc.antagonist_transform_lps,
-                        "Hàm đối khớp cắn nháp (ESTIMATED / draft)",
-                        (0.92, 0.72, 0.28),
-                    )
-                if bite_mesh is not None and qc.bite_transform_lps is not None:
-                    _spawn(bite_mesh, qc.bite_transform_lps, "Lưới bite nháp (ESTIMATED / draft)", (0.42, 0.76, 0.96))
+            try:
+                if scanbody and ref_mesh is not None and qc.scanbody_transform_lps is not None:
+                    _spawn(ref_mesh, qc.scanbody_transform_lps, "Scanbody khớp nháp (ESTIMATED / draft)", (0.25, 0.82, 0.62))
+                elif not scanbody:
+                    if ref_mesh is not None and qc.antagonist_transform_lps is not None:
+                        _spawn(
+                            ref_mesh,
+                            qc.antagonist_transform_lps,
+                            "Hàm đối khớp cắn nháp (ESTIMATED / draft)",
+                            (0.92, 0.72, 0.28),
+                        )
+                    if bite_mesh is not None and qc.bite_transform_lps is not None:
+                        _spawn(bite_mesh, qc.bite_transform_lps, "Lưới bite nháp (ESTIMATED / draft)", (0.42, 0.76, 0.96))
+            except Exception:
+                self._clear_bite_preview()
+                raise
         finally:
             for c, st in zip(combos, prev_states):
                 c.blockSignals(st)
