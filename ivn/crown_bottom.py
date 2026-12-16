@@ -2093,9 +2093,14 @@ def validate_closed_margin_loop(
     if vertex_ids is not None:
         if isinstance(vertex_ids, (str, bytes)) or _has_bool_nested(vertex_ids):
             raise CrownBottomError(f"{name}: chỉ số đỉnh vòng margin không hợp lệ")
-        vids = np.asarray(vertex_ids)
+        try:
+            vids = np.asarray(vertex_ids)
+        except (TypeError, ValueError) as exc:
+            raise CrownBottomError(f"{name}: chỉ số đỉnh vòng margin không hợp lệ") from exc
         if vids.ndim != 1 or vids.size != m or vids.dtype.kind not in "iu":
             raise CrownBottomError(f"{name}: vertex_ids phải là mảng nguyên 1 chiều khớp số điểm vòng ({m})")
+        if int(vids.min()) < 0:
+            raise CrownBottomError(f"{name}: vertex_ids không được chứa chỉ số đỉnh âm")
         if np.unique(vids).size != m:
             raise CrownBottomError(f"{name}: vòng margin đi qua đỉnh lặp (gập đôi hoặc tự cắt trên lưới)")
 
@@ -2150,6 +2155,16 @@ def validate_closed_margin_loop(
     uv_area = np.column_stack((q @ e1_a, q @ e2_a))
     if _closed_polygon_has_self_intersection_2d(uv_area):
         raise CrownBottomError(f"{name}: vòng margin khép kín tự cắt (thứ tự chéo hình nơ / figure-8)")
+
+    # Khi vòng gần phẳng (w[0] <= 0.15 * w[1]), bắt buộc kiểm thêm hình chiếu trên mặt phẳng PCA chính (v[:, 2], v[:, 1])
+    # để chặn hình nơ lệch 3D [[-2,-2,0],[2,2,0],[2,-2,z0],[-2,2,z0]] (diện tích XY tự triệt tiêu làm n_area lật ngang
+    # sang mặt bên), trong khi vẫn bảo toàn 100% đường biên yên ngựa 3D cao (w[0]/w[1] ~ 0.605 > 0.15).
+    if float(w[0]) <= 0.15 * float(w[1]):
+        uv_pca = np.column_stack((q @ v[:, 2], q @ v[:, 1]))
+        if _closed_polygon_has_self_intersection_2d(uv_pca):
+            raise CrownBottomError(
+                f"{name}: vòng margin gần phẳng tự cắt trên mặt phẳng PCA chính (thứ tự chéo hình nơ 3D)"
+            )
 
     return pts
 

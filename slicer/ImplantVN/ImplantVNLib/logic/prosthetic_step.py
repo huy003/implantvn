@@ -178,6 +178,24 @@ class MarginPreviewResult:
     frame: str = field(init=False, default="CBCT_LPS")
 
 
+def _validate_margin_control_points_input(control_points: Any, *, min_points: int = 3) -> np.ndarray:
+    """Xác thực mảng điểm điều khiển margin (chặn bool/chuỗi/None/NaN/Inf) trước khi chuyển hệ tọa độ RAS->LPS."""
+    if control_points is None or isinstance(control_points, (str, bytes)) or _cb_has_bool_nested(control_points):
+        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ (không nhận bool/chuỗi/None)")
+    try:
+        raw_arr = np.asarray(control_points)
+    except (TypeError, ValueError) as exc:
+        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ") from exc
+    if raw_arr.dtype == np.dtype(bool) or np.iscomplexobj(raw_arr) or raw_arr.dtype.kind not in "fiu":
+        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ")
+    raw_ctrl = raw_arr.astype(np.float64, copy=False)
+    if raw_ctrl.ndim != 2 or raw_ctrl.shape[1] != 3 or raw_ctrl.shape[0] < min_points or not np.all(np.isfinite(raw_ctrl)):
+        if min_points == 1:
+            raise ProstheticStepError("điểm điều khiển margin: cần (n>=1, 3) hữu hạn")
+        raise ProstheticStepError(f"Vòng xem trước margin cần >= {min_points} điểm điều khiển 3D hữu hạn")
+    return raw_ctrl
+
+
 def snap_margin_curve_geodesic(
     vertices: Any,
     faces: Any,
@@ -208,17 +226,7 @@ def snap_margin_curve_geodesic(
         or not (math.isfinite(float(steep_dihedral_deg)) and 0.0 < float(steep_dihedral_deg) < 180.0)
     ):
         raise ProstheticStepError("Ngưỡng góc nhị diện cảnh báo phải nằm trong (0, 180)")
-    if control_points is None or isinstance(control_points, (str, bytes)) or _cb_has_bool_nested(control_points):
-        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ (không nhận bool/chuỗi/None)")
-    try:
-        raw_arr = np.asarray(control_points)
-    except (TypeError, ValueError) as exc:
-        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ") from exc
-    if raw_arr.dtype == np.dtype(bool) or np.iscomplexobj(raw_arr) or raw_arr.dtype.kind not in "fiu":
-        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ")
-    raw_ctrl = raw_arr.astype(np.float64, copy=False)
-    if raw_ctrl.ndim != 2 or raw_ctrl.shape[1] != 3 or raw_ctrl.shape[0] < 3 or not np.all(np.isfinite(raw_ctrl)):
-        raise ProstheticStepError("Vòng xem trước margin cần >= 3 điểm điều khiển 3D hữu hạn")
+    raw_ctrl = _validate_margin_control_points_input(control_points, min_points=3)
     ctrl = ras_to_lps_points(raw_ctrl) if frame == "SLICER_RAS" else raw_ctrl
 
     try:
@@ -276,9 +284,9 @@ class ProstheticStepPresenter:
         self.state.margin = self.state.margin_preview = self.state.crown_bottom = self.state.crown_tibase = None
 
     def set_control_points(self, points: Any, *, frame: str = "CBCT_LPS") -> None:
-        p = np.asarray(points, dtype=np.float64)
-        if p.ndim != 2 or p.shape[1] != 3 or p.shape[0] < 1 or not np.all(np.isfinite(p)):
-            raise ProstheticStepError("điểm điều khiển margin: cần (n>=1, 3) hữu hạn")
+        if not isinstance(frame, str) or frame not in ("CBCT_LPS", "SLICER_RAS"):
+            raise ProstheticStepError(f"Hệ tọa độ không hợp lệ: {frame!r}")
+        p = _validate_margin_control_points_input(points, min_points=1)
         self.state.control_points_lps = ras_to_lps_points(p) if frame == "SLICER_RAS" else p
         self.state.margin = self.state.margin_preview = self.state.crown_bottom = None
 
@@ -325,14 +333,19 @@ class ProstheticStepPresenter:
     ) -> MarginPreviewResult:
         """Xem trước vòng margin bám trắc địa K21/V2-49 khi kéo mốc trên IOS hoặc trụ mài (NHÁP, không chạm ReviewGraph)."""
         st = self.state
+        if not isinstance(frame, str) or frame not in ("CBCT_LPS", "SLICER_RAS"):
+            raise ProstheticStepError(f"Hệ tọa độ không hợp lệ: {frame!r}")
+        if (vertices is None) != (faces is None):
+            raise ProstheticStepError("Cần truyền đủ cả vertices và faces hoặc bỏ trống cả hai để dùng prep mesh")
+        raw_ctrl = _validate_margin_control_points_input(control_points, min_points=3)
         if vertices is None or faces is None:
             if st.prep_vertices_lps is None or st.prep_faces is None:
                 raise ProstheticStepError("Chưa có bề mặt IOS/trụ mài để bám vòng margin")
             surf_v, surf_f, surf_frame = st.prep_vertices_lps, st.prep_faces, "CBCT_LPS"
-            ctrl_pts = ras_to_lps_points(control_points) if frame == "SLICER_RAS" else control_points
+            ctrl_pts = ras_to_lps_points(raw_ctrl) if frame == "SLICER_RAS" else raw_ctrl
         else:
             surf_v, surf_f, surf_frame = vertices, faces, frame
-            ctrl_pts = control_points
+            ctrl_pts = raw_ctrl
         res = snap_margin_curve_geodesic(
             surf_v,
             surf_f,

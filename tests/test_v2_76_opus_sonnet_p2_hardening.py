@@ -749,3 +749,385 @@ def test_v276_real_lower_and_real_upper_positive_and_adversarial_controls(case_k
         ps.snap_margin_curve_geodesic(ios_v, ios_f, collinear_ios, max_control_distance_mm=5.0)
     with pytest.raises(ps.ProstheticStepError):
         ps.snap_margin_curve_geodesic(ios_v, ios_f, bowtie_ios, max_control_distance_mm=5.0)
+
+
+# ===========================================================================
+# 5. AUDIT-V276 R2 Regressions — 4 P1 + 1 P2 + 2 P3 Full Adversarial Closure
+# ===========================================================================
+
+
+def _make_closed_box(
+    x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, *, flip_diag: bool = False
+) -> Tuple[np.ndarray, np.ndarray]:
+    v = np.array(
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ],
+        dtype=np.float64,
+    )
+    if not flip_diag:
+        f = np.array(
+            [
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [2, 3, 7],
+                [2, 7, 6],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+            dtype=np.int64,
+        )
+    else:
+        f = np.array(
+            [
+                [0, 3, 1],
+                [1, 3, 2],
+                [4, 5, 7],
+                [5, 6, 7],
+                [0, 1, 4],
+                [1, 5, 4],
+                [2, 3, 6],
+                [3, 7, 6],
+                [0, 4, 3],
+                [4, 7, 3],
+                [1, 2, 5],
+                [2, 6, 5],
+            ],
+            dtype=np.int64,
+        )
+    return v, f
+
+
+def _closed_slab_grid(span_half_mm: float = 3.0, sz_mm: float = 0.4, n: int = 25) -> Tuple[np.ndarray, np.ndarray]:
+    """Watertight closed thin 3D slab [-3, 3] x [-3, 3] x [0, sz_mm] (AUDIT-V276 P1-4 repro)."""
+    xs = np.linspace(-span_half_mm, span_half_mm, n, dtype=np.float64)
+    gx, gy = np.meshgrid(xs, xs, indexing="ij")
+    bot = np.column_stack((gx.ravel(), gy.ravel(), np.zeros(n * n, dtype=np.float64)))
+    top = np.column_stack((gx.ravel(), gy.ravel(), np.full(n * n, sz_mm, dtype=np.float64)))
+    verts = np.vstack((bot, top))
+    ib = np.arange(n * n, dtype=np.int64).reshape(n, n)
+    it = ib + n * n
+    faces = []
+    for i in range(n - 1):
+        for j in range(n - 1):
+            # Bottom (-Z outward) and Top (+Z outward)
+            faces.append((int(ib[i, j]), int(ib[i, j + 1]), int(ib[i + 1, j + 1])))
+            faces.append((int(ib[i, j]), int(ib[i + 1, j + 1]), int(ib[i + 1, j])))
+            faces.append((int(it[i, j]), int(it[i + 1, j]), int(it[i + 1, j + 1])))
+            faces.append((int(it[i, j]), int(it[i + 1, j + 1]), int(it[i, j + 1])))
+    # Perimeter side walls
+    for k in range(n - 1):
+        for b0, b1, t0, t1 in (
+            (ib[k, 0], ib[k + 1, 0], it[k, 0], it[k + 1, 0]),
+            (ib[n - 1, k], ib[n - 1, k + 1], it[n - 1, k], it[n - 1, k + 1]),
+            (ib[k + 1, n - 1], ib[k, n - 1], it[k + 1, n - 1], it[k, n - 1]),
+            (ib[0, k + 1], ib[0, k], it[0, k + 1], it[0, k]),
+        ):
+            faces.append((int(b0), int(b1), int(t1)))
+            faces.append((int(b0), int(t1), int(t0)))
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _elliptical_yz_sheared_segment(
+    md: float, bl: float, h: float, *, shear: float = 0.0, n: int = 4000, seed: int = 7
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    ang = rng.uniform(0.0, 2.0 * math.pi, n)
+    rad = np.sqrt(rng.uniform(0.0, 1.0, n))
+    x = rng.uniform(-md / 2.0, md / 2.0, n)
+    y = (bl / 2.0) * rad * np.cos(ang)
+    z = (h / 2.0) * rad * np.sin(ang)
+    return np.column_stack((x, y + shear * z, z))
+
+
+def _elliptical_xy_teeth_sheared_segment(
+    md: float, bl: float, h: float, *, shear: float = 0.0, n_per_tooth: int = 1500, seed: int = 7
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    parts = []
+    for cx in (-md / 3.0, 0.0, md / 3.0):
+        ang = rng.uniform(0.0, 2.0 * math.pi, n_per_tooth)
+        rad = np.sqrt(rng.uniform(0.0, 1.0, n_per_tooth))
+        x = cx + (md / 6.0) * rad * np.cos(ang)
+        y = (bl / 2.0) * rad * np.sin(ang)
+        z = rng.uniform(0.0, h, n_per_tooth)
+        parts.append(np.column_stack((x, y + shear * z, z)))
+    return np.vstack(parts)
+
+
+def test_v276_r2_p1_1_3d_so3_pitched_35deg_arches_pass_while_flat_tangent_dz_smuggling_fails() -> None:
+    """AUDIT-V276 P1-1: 35-deg pitched & Euler(17,35,45) 3D SO(3) arches pass fit_arch_curve & assign_fdi_numbers."""
+    cfg = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    aff_0 = np.diag([0.5, 0.5, 0.5, 1.0]).astype(np.float64)
+    aff_0[:3, 3] = [-32.0, -32.0, -12.0]
+    q = np.linspace(-2.0, 2.0, 11, dtype=np.float64)
+    cp = np.column_stack((22.0 * np.sin(q), -22.0 * np.cos(q), np.zeros_like(q)))
+    mask_teeth = np.zeros((70, 129, 129), dtype=bool)
+    for a_rad in 0.15 * np.arange(-11, 12, 2):
+        ii_t, jj_t = np.rint(2.0 * (22.0 * np.array([np.sin(a_rad), -np.cos(a_rad)]) + 32.0)).astype(int)
+        mask_teeth[38:43, jj_t - 2 : jj_t + 3, ii_t - 2 : ii_t + 3] = True
+
+    expected_fdi = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26]
+    base_arch = pano.fit_arch_curve(cp, config=cfg, arch_jaw="upper")
+    for euler_deg, shift in (
+        ((35.0, 0.0, 0.0), (150.0, -200.0, 300.0)),
+        ((0.0, 35.0, 0.0), (-120.0, 250.0, 400.0)),
+        ((17.0, 35.0, 45.0), (600.0, 0.0, 800.0)),
+        ((0.0, 0.0, 90.0), (300.0, -400.0, 500.0)),
+        ((0.0, 0.0, -90.0), (-250.0, 350.0, -450.0)),
+    ):
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = Rotation.from_euler("xyz", euler_deg, degrees=True).as_matrix()
+        mat[:3, 3] = shift
+        frames.assert_rigid(mat)
+        vol_pose = Volume(
+            np.zeros(mask_teeth.shape, dtype=np.int16),
+            mat @ aff_0,
+            tuple(float(v) for v in np.linalg.norm((mat @ aff_0)[:3, :3], axis=0)),
+            "v276_r2_p1_1",
+        )
+        arch_pose = pano.fit_arch_curve(
+            frames.apply(mat, cp), config=cfg, arch_jaw="upper", volume=vol_pose
+        )
+        assert pano._validate_arch_curve(arch_pose) is arch_pose
+        assert arch_pose.arc_length_mm == pytest.approx(base_arch.arc_length_mm, abs=1e-5)
+        assert arch_pose.midline_s_mm == pytest.approx(base_arch.midline_s_mm, abs=1e-5)
+        fdi_res = pano.assign_fdi_numbers(LabelMap(mask_teeth, mat @ aff_0), vol_pose, arch_pose, config=cfg)
+        assert fdi_res.status == "ok"
+        assert [d.fdi for d in fdi_res.detections] == expected_fdi
+
+    # Flat-tangent dz-smuggling (both 1.25x ramp and +-dz sawtooth) remains 100% blocked
+    x = np.linspace(-22.0, 22.0, 45, dtype=np.float64)
+    base_xy = np.column_stack((x, 0.02 * x * x - 12.0))
+    seg_xy_len = np.linalg.norm(np.diff(base_xy, axis=0), axis=1)
+    s_stretch = np.concatenate(([0.0], np.cumsum(1.25 * seg_xy_len)))
+    dz_step = np.sqrt(np.maximum(np.diff(s_stretch) ** 2 - seg_xy_len ** 2, 0.0))
+    z_ramp = np.concatenate(([0.0], np.cumsum(dz_step)))
+    z_saw = np.concatenate(([0.0], np.cumsum(dz_step * np.where(np.arange(len(dz_step)) % 2 == 0, 1.0, -1.0))))
+    for z_bad in (z_ramp, z_saw):
+        bad_arch = _arch_from_xy(base_xy, s_override=s_stretch, z_vals=z_bad)
+        with pytest.raises(pano.PanoError):
+            pano._validate_arch_curve(bad_arch)
+
+
+def test_v276_r2_p1_2_and_p3_2_sheared_elliptic_mode_a_rolled90_and_closed_xz_shear_blocked() -> None:
+    """AUDIT-V276 P1-2 & P3-2: V2-58 closed boxes pass; counter-tilted/elliptic/mode_a/90-roll/XZ-shear fail closed."""
+    # 1) Zero-shear closed multi-box fixtures (both diagonal triangulations!) pass with exact normal
+    rad60 = math.radians(60.0)
+    up60 = np.array([0.0, -math.sin(rad60), -math.cos(rad60)], dtype=np.float64)
+    bl60 = np.array([0.0, math.cos(rad60), -math.sin(rad60)], dtype=np.float64)
+    md60 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    rot60 = np.column_stack((md60, -bl60 if np.linalg.det(np.column_stack((md60, bl60, up60))) < 0 else bl60, up60))
+    for flip in (False, True):
+        vs4, fs4 = [], []
+        for idx, cx in enumerate((-11.25, -3.75, 3.75, 11.25)):
+            bv, bf = _make_closed_box(-3.5, 3.5, -3.75, 3.75, -11.0, 11.0, flip_diag=flip)
+            vs4.append(bv @ rot60.T + cx * md60)
+            fs4.append(bf + 8 * idx)
+        v4, f4 = np.vstack(vs4), np.vstack(fs4)
+        est4 = gp.occlusal_axis(v4, "upper", faces=f4, reference_up_lps=up60)
+        np.testing.assert_allclose(est4, up60, atol=1e-12)
+
+        v1, f1 = _make_closed_box(-13.5, -5.5, -3.75, 3.75, -11.0, 11.0, flip_diag=flip)
+        v2, f2 = _make_closed_box(5.5, 13.5, -3.75, 3.75, -11.0, 11.0, flip_diag=flip)
+        vg = np.vstack((v1, v2)) @ rot60.T
+        fg = np.vstack((f1, f2 + 8))
+        estg = gp.occlusal_axis(vg, "upper", faces=fg, reference_up_lps=up60)
+        np.testing.assert_allclose(estg, up60, atol=1e-12)
+
+    # 2) All AUDIT-V276 P1-2 point-cloud bypasses fail closed across tilts & 10 SE(3) 1000 mm poses
+    adversarial_clouds = [
+        _opus_sheared_tapered_segment(25.0, 10.0, 8.0, shear=0.35, seed=7),
+        _opus_sheared_tapered_segment(25.0, 10.0, 8.0, shear=0.50, seed=7) @ _rot_axis((1.0, 0.0, 0.0), -25.0).T,
+        _opus_sheared_tapered_segment(25.0, 10.0, 8.0, shear=0.80, seed=7) @ _rot_axis((1.0, 0.0, 0.0), -25.0).T,
+        _elliptical_yz_sheared_segment(25.0, 10.0, 8.0, shear=0.35, seed=7) @ _rot_axis((1.0, 0.0, 0.0), -20.0).T,
+        _elliptical_xy_teeth_sheared_segment(25.0, 10.0, 8.0, shear=0.35, seed=7) @ _rot_axis((1.0, 0.0, 0.0), -20.0).T,
+        _elliptical_yz_sheared_segment(25.0, 12.0, 8.0, shear=0.35, seed=7),
+        _elliptical_xy_teeth_sheared_segment(25.0, 12.0, 8.0, shear=0.35, seed=7),
+        _opus_sheared_tapered_segment(25.0, 7.0, 18.0, shear=0.50, seed=7),
+        _opus_sheared_tapered_segment(25.0, 7.0, 18.0, shear=0.50, seed=7) @ _rot_axis((1.0, 0.0, 0.0), -29.8).T,
+        _elliptical_yz_sheared_segment(25.0, 7.0, 18.0, shear=0.50, seed=7),
+        _opus_sheared_tapered_segment(7.0, 10.0, 25.0, shear=0.0, seed=7),  # 90-deg rolled 25x10x7
+    ]
+    poses = [np.eye(4, dtype=np.float64)] + [_se3_pose_1000mm(27800 + i) for i in range(9)]
+    pole_lo = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    for bad_pts in adversarial_clouds:
+        with pytest.raises(gp.GuidePipelineError):
+            gp.occlusal_axis(bad_pts, "lower", reference_up_lps=None)
+        for pose in poses:
+            pts_p = frames.apply(pose, bad_pts)
+            ref_p = pose[:3, :3] @ pole_lo
+            with pytest.raises(gp.GuidePipelineError):
+                gp.occlusal_axis(pts_p, "lower", reference_up_lps=ref_p, reference_is_measured=False)
+            assert (
+                gp.check_jaw_orientation(
+                    "lower", [-(ref_p)], teeth_points_lps=pts_p, reference_up_lps=ref_p
+                ).status
+                == "UNKNOWN"
+            )
+
+    # 3) P3-2: Closed-mesh XZ-shear and YZ-shear fail closed across all SE(3) 1000 mm poses
+    for dims in ((26.0, 6.0, 4.5), (15.0, 6.0, 2.5), (12.5, 5.0, 4.0)):
+        bv0, bf0 = _make_closed_box(-dims[0], dims[0], -dims[1], dims[1], -dims[2], dims[2])
+        for axis_dst in (0, 1):
+            for sh_val in (0.35, 0.50, 0.80):
+                bvs = bv0.copy()
+                bvs[:, axis_dst] += sh_val * bvs[:, 2]
+                for pose in poses[:5]:
+                    vp = frames.apply(pose, bvs)
+                    rp = pose[:3, :3] @ pole_lo
+                    with pytest.raises(gp.GuidePipelineError):
+                        gp.occlusal_axis(vp, "lower", faces=bf0, reference_up_lps=rp, reference_is_measured=False)
+
+
+def test_v276_r2_p1_3_zero_mean_zigzag_and_s_wave_blocked_with_allow_collinear_and_canal() -> None:
+    """AUDIT-V276 P1-3: Zero-mean 112.6 deg/step zig-zag & 8 mm / 1.5 mm S-waves fail closed on allow_collinear=True."""
+    aff = np.diag([0.2, 0.2, 0.2, 1.0]).astype(np.float64)
+    lm = LabelMap(np.ones((6, 20, 60), dtype=bool), aff)
+
+    # 1) Exact AUDIT-V276 P1-3 41-pt zero-mean zig-zag (112.6 deg/step, 2252 deg total turn)
+    xs = np.arange(41, dtype=np.float64) * 0.2
+    ys = np.array([0.0 if i % 2 == 0 else (0.3 if (i // 2) % 2 == 0 else -0.3) for i in range(41)], dtype=np.float64) + 1.0
+    pts_zz = np.column_stack((xs, ys, np.full(41, 0.4, dtype=np.float64)))
+    s_zz = np.linspace(0.0, 40.0 * math.hypot(0.2, 0.3), 41, dtype=np.float64)
+    arch_zz = pano.ArchCurve(
+        control_points_lps=pts_zz.copy(),
+        sample_s_mm=s_zz,
+        sample_points_lps=pts_zz,
+        sample_tangents_lps=np.tile([1.0, 0.0, 0.0], (41, 1)),
+        sample_buccal_normals_lps=np.tile([0.0, -1.0, 0.0], (41, 1)),
+        arc_length_mm=float(s_zz[-1]),
+        midline_s_mm=0.5 * float(s_zz[-1]),
+        arch_jaw="lower",
+    )
+
+    # 2) Zero-mean S-waves: 8.0 mm amplitude AND subtle 1.5 mm (< 35 deg reversal) zero-mean S-wave
+    x_sw = np.linspace(-20.0, 20.0, 81, dtype=np.float64)
+    sw_8mm = _arch_from_xy(np.column_stack((x_sw, 8.0 * np.sin(math.pi * x_sw / 20.0))))
+    sw_1p5mm = _arch_from_xy(np.column_stack((x_sw, -1.5 * np.sin(math.pi * x_sw / 20.0))))
+
+    # 3) 3D Z-zig-zag on collinear XY line
+    zs_3d = np.array([0.3 * (1 if i % 2 else 0) for i in range(41)], dtype=np.float64)
+    pts_z3 = np.column_stack((xs, np.full(41, 1.0, dtype=np.float64), zs_3d))
+    seg_z3 = np.diff(pts_z3, axis=0)
+    dir_z3 = seg_z3 / np.linalg.norm(seg_z3, axis=1, keepdims=True)
+    tan_z3 = np.vstack((dir_z3[:1], dir_z3))
+    arch_z3 = replace(
+        arch_zz,
+        control_points_lps=pts_z3.copy(),
+        sample_points_lps=pts_z3,
+        sample_tangents_lps=tan_z3,
+    )
+
+    poses = [np.eye(4, dtype=np.float64)] + [_axial_se3_pose_1000mm(27830 + i) for i in range(5)]
+    for bad_arch0 in (arch_zz, sw_8mm, sw_1p5mm, arch_z3):
+        for pose in poses:
+            bad_arch = _apply_se3_to_arch(bad_arch0, pose)
+            with pytest.raises(pano.PanoError):
+                pano._validate_arch_curve(bad_arch, allow_collinear=False)
+            with pytest.raises(pano.PanoError):
+                pano._validate_arch_curve(bad_arch, allow_collinear=True)
+        with pytest.raises(GeometryError):
+            canal_continuity_from_mask(
+                lm, bad_arch0, site_s_mm=0.25 * bad_arch0.arc_length_mm, window_mm=1.0, max_gap_mm=1.0
+            )
+
+
+def test_v276_r2_p1_4_and_p3_1_3d_skew_bowtie_and_negative_vertex_ids_blocked_across_se3() -> None:
+    """AUDIT-V276 P1-4 & P3-1: 3D skew bow-tie (z0=0..1 mm, incl. sz=0.4 mm slab) & vertex_ids < 0 fail closed."""
+    poses = [np.eye(4, dtype=np.float64)] + [_se3_pose_1000mm(27860 + i) for i in range(7)]
+
+    # 1) Direct validator rejects 3D skew bow-tie across z0 = 0.0..1.0 mm, all cyclic shifts, reversals & SE(3)
+    for z0 in (0.0, 0.20, 0.40, 0.70, 1.00):
+        skew_bt = np.array(
+            [[-2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [2.0, -2.0, z0], [-2.0, 2.0, z0]],
+            dtype=np.float64,
+        )
+        for shift in range(4):
+            for rev in (False, True):
+                cand = np.roll(skew_bt, shift, axis=0)
+                if rev:
+                    cand = cand[::-1].copy()
+                for pose in poses:
+                    with pytest.raises(cb.CrownBottomError):
+                        cb.validate_closed_margin_loop(frames.apply(pose, cand))
+
+    # 2) End-to-end snap_margin_curve_geodesic on sz=0.4 mm closed 3D slab rejects skew bow-tie & accepts simple loop
+    v_slab, f_slab = _closed_slab_grid(span_half_mm=3.0, sz_mm=0.4, n=25)
+    bt_slab = np.array([[-2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [2.0, -2.0, 0.4], [-2.0, 2.0, 0.4]], dtype=np.float64)
+    ok_slab = np.array([[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.4], [-2.0, 2.0, 0.4]], dtype=np.float64)
+    for pose in poses:
+        vs_m = frames.apply(pose, v_slab)
+        bt_m = frames.apply(pose, bt_slab)
+        ok_m = frames.apply(pose, ok_slab)
+        with pytest.raises(cb.CrownBottomError):
+            cb.snap_margin_curve_geodesic(vs_m, f_slab, bt_m)
+        with pytest.raises(ps.ProstheticStepError):
+            ps.snap_margin_curve_geodesic(
+                frames.lps_to_ras_points(vs_m), f_slab, frames.lps_to_ras_points(bt_m), frame="SLICER_RAS"
+            )
+        res_ok = cb.snap_margin_curve_geodesic(vs_m, f_slab, ok_m)
+        assert res_ok.closed is True and len(np.unique(res_ok.vertex_ids)) == len(res_ok.vertex_ids) >= 12
+
+    # 3) Tall 3D saddle (w[0]/w[1] ~ 0.605 > 0.15) remains 100% accepted across all SE(3) 1000 mm poses
+    th_sad = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False, dtype=np.float64)
+    tall_saddle = np.column_stack((1.8 * np.cos(th_sad), 1.4 * np.sin(th_sad), 2.6 * np.cos(2.0 * th_sad)))
+    for pose in poses:
+        assert cb.validate_closed_margin_loop(frames.apply(pose, tall_saddle)).shape == (24, 3)
+
+    # 4) P3-1: Negative vertex_ids rejected fail-closed
+    sq4 = np.array([[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]], dtype=np.float64)
+    for bad_vids in ([-1, -2, -3, -4], [0, 1, -1, 3], [True, False, True, False], "0123"):
+        with pytest.raises(cb.CrownBottomError):
+            cb.validate_closed_margin_loop(sq4, vertex_ids=bad_vids)
+
+
+def test_v276_r2_p2_1_presenter_preview_margin_curve_ras_rejects_bool_nan_and_bad_types() -> None:
+    """AUDIT-V276 P2-1: ProstheticStepPresenter.preview_margin_curve(..., frame='SLICER_RAS') rejects bool & bad types."""
+    v_dome, f_dome = _open_tooth_dome()
+    presenter = ps.ProstheticStepPresenter()
+    presenter.set_prep_mesh(v_dome, f_dome, frame="CBCT_LPS")
+
+    for bad_ctrl in (
+        [[True, 0.0, 0.0], [0.0, 2.0, 0.0], [-2.0, 0.0, 0.0]],
+        np.ones((4, 3), dtype=bool),
+        "bad",
+        None,
+        [[1.0, 0.0, 0.0], [0.0, float("nan"), 0.0], [-1.0, 0.0, 0.0]],
+        [[1.0, 0.0, 0.0], [0.0, float("inf"), 0.0], [-1.0, 0.0, 0.0]],
+        [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],  # < 3 points
+    ):
+        for frm in ("SLICER_RAS", "CBCT_LPS"):
+            with pytest.raises(ps.ProstheticStepError):
+                presenter.preview_margin_curve(bad_ctrl, frame=frm)
+
+    for bad_set in ([[True, 0.0, 0.0]], "bad", None, [[float("nan"), 0.0, 0.0]]):
+        for frm in ("SLICER_RAS", "CBCT_LPS"):
+            with pytest.raises(ps.ProstheticStepError):
+                presenter.set_control_points(bad_set, frame=frm)
+
+    angles = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False, dtype=np.float64)
+    r_vals = np.array([2.0, 2.2, 2.1, 1.9, 2.3, 2.0], dtype=np.float64)
+    ctrl_lps = np.column_stack((r_vals * np.cos(angles), r_vals * np.sin(angles), 3.0 - 0.12 * (r_vals ** 2) + 0.08))
+    with pytest.raises(ps.ProstheticStepError):
+        presenter.preview_margin_curve(ctrl_lps, frame="INVALID_FRAME")
+    with pytest.raises(ps.ProstheticStepError):
+        presenter.preview_margin_curve(ctrl_lps, vertices=v_dome, faces=None)
+
+    res_lps = presenter.preview_margin_curve(ctrl_lps, frame="CBCT_LPS")
+    res_ras = presenter.preview_margin_curve(frames.lps_to_ras_points(ctrl_lps), frame="SLICER_RAS")
+    np.testing.assert_array_equal(res_ras.vertex_ids, res_lps.vertex_ids)
+    np.testing.assert_allclose(res_ras.curve_points_lps, res_lps.curve_points_lps, atol=1e-10)
