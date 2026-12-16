@@ -1601,3 +1601,389 @@ def test_35_tripod_ignores_degenerate_zero_area_faces_and_unreferenced_outlier_v
     assert rep.support_polygon_area_mm2 == pytest.approx((math.sqrt(3.0) / 4.0) * 900.0, rel=1e-12)
     assert rep.min_sleeve_margin_mm == pytest.approx(30.0 / (2.0 * math.sqrt(3.0)), rel=1e-12)
 
+
+# =============================================================================
+# 9. AUDIT-V292 R2 Regression Tests (P1-1..P1-4, P2-1..P2-3, P3-1..P3-3)
+# =============================================================================
+
+
+def _regular_prism_walls(
+    n_sides: int,
+    *,
+    radius: float = 12.0,
+    height: float = 10.0,
+    undercut_sides: Tuple[int, ...] = (),
+    undercut_deg: float = 15.0,
+    single_tri_per_side: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Regular n-sided open prism around Z (insertion d=(0,0,-1))."""
+    verts: List[List[float]] = []
+    faces: List[List[int]] = []
+    shift = height * math.tan(math.radians(undercut_deg))
+    for k in range(n_sides):
+        a0 = 2.0 * math.pi * k / n_sides
+        a1 = 2.0 * math.pi * ((k + 1) % n_sides) / n_sides
+        mid_a = 0.5 * (a0 + a1) if (k + 1) < n_sides else 0.5 * (a0 + 2.0 * math.pi)
+        out_hint = np.array([math.cos(mid_a), math.sin(mid_a), 0.0], dtype=np.float64)
+        r_top = radius + (shift if k in undercut_sides else 0.0)
+        p0 = [radius * math.cos(a0), radius * math.sin(a0), 0.0]
+        p1 = [radius * math.cos(a1), radius * math.sin(a1), 0.0]
+        p2 = [r_top * math.cos(a1), r_top * math.sin(a1), height]
+        p3 = [r_top * math.cos(a0), r_top * math.sin(a0), height]
+        base = len(verts)
+        if single_tri_per_side:
+            p_top_mid = [0.5 * (p2[0] + p3[0]), 0.5 * (p2[1] + p3[1]), height]
+            verts.extend([p0, p1, p_top_mid])
+            n_vec = np.cross(np.asarray(p1) - np.asarray(p0), np.asarray(p_top_mid) - np.asarray(p0))
+            if float(np.dot(n_vec, out_hint)) >= 0.0:
+                faces.append([base, base + 1, base + 2])
+            else:
+                faces.append([base, base + 2, base + 1])
+        else:
+            verts.extend([p0, p1, p2, p3])
+            n_vec = np.cross(np.asarray(p1) - np.asarray(p0), np.asarray(p2) - np.asarray(p0))
+            if float(np.dot(n_vec, out_hint)) >= 0.0:
+                faces.append([base, base + 1, base + 2])
+                faces.append([base, base + 2, base + 3])
+            else:
+                faces.append([base, base + 2, base + 1])
+                faces.append([base, base + 3, base + 2])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_36_r2_p1_1_convex_hull_near_duplicate_seam_corner_and_box_axis_noise() -> None:
+    # Repro (a): 40x20 mm rect with one 1e-13 mm seam corner must NOT drop the corner!
+    v_seam = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, -20.0, 0.0],
+            [1e-13, 1e-14, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, -20.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    f_seam = np.array([[0, 1, 4], [2, 4, 3], [0, 4, 3]], dtype=np.int64)
+    rep_a = evaluate_guide_seating_tripod_stability(
+        v_seam,
+        f_seam,
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        sleeve_centers_lps=[[5.0, -5.0, 0.0]],
+        min_support_margin_mm=2.0,
+        min_support_polygon_area_mm2=700.0,
+        min_ap_spread_mm=18.0,
+        min_active_contact_area_mm2=700.0,
+    )
+    assert rep_a.n_hull_vertices == 4
+    assert rep_a.support_polygon_area_mm2 == pytest.approx(800.0, abs=1e-9)
+    assert rep_a.min_sleeve_margin_mm == pytest.approx(5.0, abs=1e-9)
+    assert rep_a.status == "PASS" and rep_a.passed is True
+
+    # Repro (b): Clean watertight 40x20x10 mm box under +/-5e-14 rad axis noise must NOT erase corners!
+    v_box, f_box = _closed_box_mesh(hx=20.0, hy=10.0, hz=5.0)
+    for sx in (-5e-14, 5e-14):
+        for sy in (-5e-14, 5e-14):
+            rep_b = evaluate_guide_seating_tripod_stability(
+                v_box,
+                f_box,
+                insertion_axis_lps=(sx, sy, -1.0),
+                sleeve_centers_lps=[[5.0, -5.0, 0.0]],
+                min_support_margin_mm=2.0,
+                min_support_polygon_area_mm2=700.0,
+                min_ap_spread_mm=18.0,
+                min_active_contact_area_mm2=700.0,
+            )
+            assert rep_b.n_hull_vertices == 4
+            assert rep_b.support_polygon_area_mm2 == pytest.approx(800.0, abs=1e-9)
+            assert rep_b.min_sleeve_margin_mm == pytest.approx(5.0, abs=1e-9)
+            assert rep_b.status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("label", "mesh_kwargs"),
+    [
+        ("pentagon_1tri", dict(n_sides=5, single_tri_per_side=True)),
+        ("pentagon_2tri", dict(n_sides=5, single_tri_per_side=False)),
+        ("triangle_1tri", dict(n_sides=3, single_tri_per_side=True)),
+        ("triangle_2tri", dict(n_sides=3, single_tri_per_side=False)),
+        ("cyl12_3undercut_1tri", dict(n_sides=12, undercut_sides=(0, 4, 8), undercut_deg=15.0, single_tri_per_side=True)),
+        ("cyl12_3undercut_2tri", dict(n_sides=12, undercut_sides=(0, 4, 8), undercut_deg=15.0, single_tri_per_side=False)),
+        ("cyl64_uniform", dict(n_sides=64, single_tri_per_side=True)),
+    ],
+)
+def test_37_r2_p1_2_isotropic_prisms_and_undercut_cylinder_so3_invariant(
+    label: str, mesh_kwargs: dict
+) -> None:
+    v, f = _regular_prism_walls(**mesh_kwargs)
+    axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    kw = dict(min_retention_area_fraction=0.50, max_undercut_area_fraction=0.50, max_bilateral_asymmetry=0.10)
+    ref = evaluate_insertion_retention_undercut_balance(v, f, insertion_axis_lps=axis, **kw)
+    if label == "cyl64_uniform":
+        assert ref.bilateral_asymmetry == pytest.approx(0.0, abs=1e-12)
+        assert ref.status == "PASS"
+
+    # Explicit Z-rotation angles from AUDIT-V292 + 6 random 3D SO(3) rotations at ||t|| = 1000 mm
+    for deg in (0.0, 15.0, 18.0, 30.0, 36.0, 54.0, 60.0, 75.0, 90.0):
+        rot = Rotation.from_euler("z", deg, degrees=True).as_matrix()
+        got = evaluate_insertion_retention_undercut_balance(v @ rot.T, f, insertion_axis_lps=rot @ axis, **kw)
+        assert got.status == ref.status
+        assert got.bilateral_asymmetry == pytest.approx(ref.bilateral_asymmetry, abs=1e-12)
+        assert got.undercut_bilateral_asymmetry == pytest.approx(ref.undercut_bilateral_asymmetry, abs=1e-12)
+        assert got.retention_bilateral_asymmetry == pytest.approx(ref.retention_bilateral_asymmetry, abs=1e-12)
+
+    for seed in range(6):
+        rot, t = _se3_transform(820 + seed, t_norm=1000.0)
+        got = evaluate_insertion_retention_undercut_balance(
+            v @ rot.T + t, f, insertion_axis_lps=rot @ axis, **kw
+        )
+        assert got.status == ref.status
+        assert got.bilateral_asymmetry == pytest.approx(ref.bilateral_asymmetry, abs=1e-11)
+
+
+def test_38_r2_p1_3_inverted_closed_manifold_rejected_while_open_shells_allowed() -> None:
+    # Closed 12-face 10-deg overhanging box (all 4 axial walls undercut outward -> und=1.0, ret=0.0, FAIL)
+    shift = 10.0 * math.tan(math.radians(10.0))
+    v = np.array(
+        [
+            [-10.0, -8.0, 0.0],
+            [10.0, -8.0, 0.0],
+            [10.0, 8.0, 0.0],
+            [-10.0, 8.0, 0.0],
+            [-10.0 - shift, -8.0 - shift, 10.0],
+            [10.0 + shift, -8.0 - shift, 10.0],
+            [10.0 + shift, 8.0 + shift, 10.0],
+            [-10.0 - shift, 8.0 + shift, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    f_out = np.array(
+        [
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [0, 4, 7], [0, 7, 3],
+            [1, 2, 6], [1, 6, 5],
+        ],
+        dtype=np.int64,
+    )
+    kw = dict(
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        min_retention_area_fraction=0.50,
+        max_undercut_area_fraction=0.20,
+        max_bilateral_asymmetry=0.20,
+    )
+    qc_out = evaluate_insertion_retention_undercut_balance(v, f_out, **kw)
+    assert qc_out.undercut_area_fraction == pytest.approx(1.0, abs=1e-12)
+    assert qc_out.retention_area_fraction == pytest.approx(0.0, abs=1e-12)
+    assert qc_out.status == "FAIL"
+
+    # Inverted closed manifold MUST raise InsertionError (NEVER flip to 100% retention PASS!)
+    f_inv = f_out[:, [0, 2, 1]]
+    with pytest.raises(InsertionError):
+        evaluate_insertion_retention_undercut_balance(v, f_inv, **kw)
+
+    # Inverted closed manifold + appended degenerate face MUST STILL fail closed!
+    f_inv_degen = np.vstack([f_inv, [[0, 0, 1]]])
+    with pytest.raises(InsertionError):
+        evaluate_insertion_retention_undercut_balance(v, f_inv_degen, **kw)
+
+    # Open shell (boundary edges with count == 1) continues to work normally
+    v_open, f_open = _arch_wall_mesh(left_undercut_deg=15.0, right_undercut_deg=15.0)
+    qc_open = evaluate_insertion_retention_undercut_balance(
+        v_open,
+        f_open,
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        min_retention_area_fraction=0.40,
+        max_undercut_area_fraction=0.60,
+        max_bilateral_asymmetry=0.20,
+    )
+    assert qc_open.status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("phi_payload", "secret_tokens"),
+    [
+        ("SLV-PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("SLV_PatientName=NguyenVanA", ("NguyenVanA",)),
+        ("SLV.PatientID:PT-12345", ("PT-12345",)),
+        ("SLV:PatientName=NguyenVanA", ("NguyenVanA",)),
+        ("{PatientName:NguyenVanA}", ("NguyenVanA",)),
+        ("SLV-MRN:88991", ("88991",)),
+        ("SLV_BN:TranVanB", ("TranVanB",)),
+        ("DOB: 1985-04-12", ("1985-04-12",)),
+        ("Ngày sinh: 1985-04-12", ("1985-04-12",)),
+        ("SLV-Bệnh_nhân:LeThiC", ("LeThiC",)),
+        ("SLV_Họ_tên=PhamVanD", ("PhamVanD",)),
+    ],
+)
+def test_39_r2_p1_4_and_p3_3_phi_prefix_dob_ngay_sinh_and_vietnamese_colon(
+    phi_payload: str, secret_tokens: Tuple[str, ...]
+) -> None:
+    v, f = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc1:
+        evaluate_guide_seating_tripod_stability(
+            v,
+            f,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(phi_payload,),
+        )
+    for tok in secret_tokens:
+        assert tok not in str(exc1.value)
+
+    # Tampered sleeve_id & failure_reasons into diagnostics -> rejected with 0 echo
+    rep_fail = _valid_fail_tripod()
+    object.__setattr__(rep_fail, "failure_reasons", (phi_payload,))
+    with pytest.raises(GuideWindowStepError) as exc2:
+        guide_seating_stability_diagnostics(tripod_report=rep_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc2.value)
+
+    qc_fail = _valid_fail_retention()
+    object.__setattr__(qc_fail, "failure_reasons", (phi_payload,))
+    with pytest.raises(InsertionError) as exc3:
+        RetentionUndercutBalanceQC.validate(qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc3.value)
+    with pytest.raises(GuideWindowStepError) as exc4:
+        guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc4.value)
+
+
+def test_40_r2_p3_3_vietnamese_diacritic_colon_not_false_positive_drive_letter() -> None:
+    # P3-3: Vietnamese diacritic+letter+colon ("nhân:", "bên:") must NOT trigger drive-letter path filter.
+    v, f = _equilateral_tripod()
+    rep = evaluate_guide_seating_tripod_stability(
+        v,
+        f,
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+        min_support_margin_mm=1.0,
+        min_support_polygon_area_mm2=10.0,
+        min_ap_spread_mm=5.0,
+        min_active_contact_area_mm2=10.0,
+        sleeve_ids=("vùng bên:1",),
+    )
+    diag = guide_seating_stability_diagnostics(tripod_report=rep)
+    assert diag["overall_status"] == "PASS"
+
+    qc_fail = _valid_fail_retention()
+    object.__setattr__(qc_fail, "failure_reasons", ("Ghi chú hai bên: mất cân đối.",))
+    RetentionUndercutBalanceQC.validate(qc_fail)
+    diag_r = guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    assert diag_r["overall_status"] == "FAIL"
+
+
+def test_41_r2_p2_1_p2_2_p2_3_and_p3_1_p3_2_overflow_float_max_and_count_checks() -> None:
+    # P2-1: Forged (1e200, 0.0, 0.0) axis -> domain error (NEVER raw OverflowError)
+    rep = _valid_pass_tripod()
+    object.__setattr__(rep, "insertion_axis_lps", (1e200, 0.0, 0.0))
+    with pytest.raises(HuggingError):
+        GuideTripodStabilityReport.validate(rep)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(tripod_report=rep)
+
+    qc = _valid_pass_retention()
+    object.__setattr__(qc, "insertion_axis_lps", (1e200, 0.0, 0.0))
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC.validate(qc)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(retention_qc=qc)
+
+    # P2-2: Huge finite coordinates that overflow w_area*pu*pv and w_area*(s**3) -> InsertionError (NEVER ValueError)
+    for dx, dy, edge in ((1e130, 1e84, 1e70), (1e95, 1e40, 1e50)):
+        v_big = np.array(
+            [
+                [-dx, -dy, 0.0], [-dx + edge, -dy, 0.0], [-dx + edge, -dy, edge], [-dx, -dy, edge],
+                [dx, dy, 0.0], [dx + edge, dy, 0.0], [dx + edge, dy, edge], [dx, dy, edge],
+            ],
+            dtype=np.float64,
+        )
+        f_big = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int64)
+        with pytest.raises(InsertionError):
+            evaluate_insertion_retention_undercut_balance(
+                v_big,
+                f_big,
+                insertion_axis_lps=(0.0, 0.0, -1.0),
+                min_retention_area_fraction=0.1,
+                max_undercut_area_fraction=0.5,
+                max_bilateral_asymmetry=0.5,
+            )
+
+    # P2-3: sys.float_info.max overflow attempting und_frac + ret_frac = 1.1125 > 1.0 -> rejected
+    fmax = sys.float_info.max
+    big = 1e308
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC(
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            major_arch_axis_lps=(1.0, 0.0, 0.0),
+            n_total_faces=4,
+            n_axial_wall_faces=4,
+            n_undercut_wall_faces=2,
+            n_retention_wall_faces=2,
+            axial_wall_area_mm2=fmax,
+            undercut_area_mm2=big,
+            retention_area_mm2=big,
+            undercut_area_fraction=big / fmax,
+            retention_area_fraction=big / fmax,
+            left_undercut_area_mm2=0.5 * big,
+            right_undercut_area_mm2=0.5 * big,
+            left_retention_area_mm2=0.5 * big,
+            right_retention_area_mm2=0.5 * big,
+            undercut_bilateral_asymmetry=0.0,
+            retention_bilateral_asymmetry=0.0,
+            bilateral_asymmetry=0.0,
+            min_retention_area_fraction=0.1,
+            max_undercut_area_fraction=0.9,
+            max_bilateral_asymmetry=0.5,
+            axial_wall_max_draft_deg=60.0,
+            retention_max_draft_deg=15.0,
+            retention_passed=True,
+            undercut_passed=True,
+            bilateral_symmetry_passed=True,
+            status="PASS",
+            passed=True,
+            failure_reasons=(),
+        )
+
+    # P3-2: Contradictory face counts vs areas (0 faces with >0 area, or >0 faces with 0 area)
+    qc_base = _valid_pass_retention()
+    qc_zero_u = _valid_pass_retention()
+    object.__setattr__(qc_zero_u, "n_undercut_wall_faces", 0)
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC.validate(qc_zero_u)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(retention_qc=qc_zero_u)
+
+    qc_zero_r = _valid_pass_retention()
+    object.__setattr__(qc_zero_r, "n_retention_wall_faces", 0)
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC.validate(qc_zero_r)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(retention_qc=qc_zero_r)
+
+    # Positive count with 0.0 area
+    v_box, f_box = _closed_box_mesh(20.0, 8.0, 5.0)
+    qc_pure_ret = evaluate_insertion_retention_undercut_balance(
+        v_box,
+        f_box,
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        min_retention_area_fraction=0.8,
+        max_undercut_area_fraction=0.1,
+        max_bilateral_asymmetry=0.1,
+    )
+    assert qc_pure_ret.n_undercut_wall_faces == 0 and qc_pure_ret.undercut_area_mm2 == 0.0
+    object.__setattr__(qc_pure_ret, "n_undercut_wall_faces", 2)
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC.validate(qc_pure_ret)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(retention_qc=qc_pure_ret)
+    assert qc_base.status == "PASS"
+
+

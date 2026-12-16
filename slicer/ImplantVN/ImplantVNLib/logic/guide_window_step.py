@@ -605,14 +605,20 @@ _DIAG_PHI_PHONE_DOMESTIC_RES = (
 _DIAG_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[\s;,|(\[{.:_-])"
+    r"(?:patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
+    r"\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
 _DIAG_PHI_PATH_RE = re.compile(
     r"(?:"
     r"[/\\]"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|(?<!\w)[A-Za-z]:"
     r"|file:[/]{2,}"
     r"|[~][/\\]"
     r")",
@@ -736,7 +742,7 @@ def _diag_exact_unit3(vec: Any, field_name: str) -> List[float]:
     if type(vec) is not tuple or len(vec) != 3:
         raise GuideWindowStepError(f"{field_name}: phải là tuple 3 float đơn vị")
     out = [_diag_exact_float(vec[i], f"{field_name}[{i}]") for i in range(3)]
-    norm = math.sqrt(out[0] ** 2 + out[1] ** 2 + out[2] ** 2)
+    norm = math.hypot(*out)
     if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
         raise GuideWindowStepError(f"{field_name}: phải là vector đơn vị")
     return out
@@ -749,7 +755,7 @@ def _verify_and_serialize_tripod(report: Any) -> Tuple[Dict[str, Any], List[str]
         raise GuideWindowStepError("tripod_report chứa thuộc tính lạ hoặc ghi đè phương thức")
     try:
         GuideTripodStabilityReport.validate(report)
-    except (HuggingError, ValueError, TypeError) as exc:
+    except (HuggingError, ValueError, TypeError, OverflowError) as exc:
         raise GuideWindowStepError("tripod_report không hợp lệ hoặc bị giả mạo") from exc
 
     # Independent cross-verification of governance flags, scalars, and child items vs top-level status.
@@ -950,7 +956,7 @@ def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]
         raise GuideWindowStepError("retention_qc chứa thuộc tính lạ hoặc ghi đè phương thức")
     try:
         RetentionUndercutBalanceQC.validate(qc)
-    except (InsertionError, ValueError, TypeError) as exc:
+    except (InsertionError, ValueError, TypeError, OverflowError) as exc:
         raise GuideWindowStepError("retention_qc không hợp lệ hoặc bị giả mạo") from exc
 
     if type(qc.measurement_label) is not str or qc.measurement_label != "ESTIMATED":
@@ -994,12 +1000,32 @@ def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]
     right_r = _diag_exact_float(
         qc.right_retention_area_mm2, "retention_qc.right_retention_area_mm2", allow_zero=True, allow_negative=False
     )
-    area_tol = 1e-9 * max(wall_area, 1.0)
-    if und_area + ret_area > wall_area + area_tol:
+    # P3-2: Reject contradictory face counts vs positive/zero areas.
+    if (n_und == 0) != (und_area == 0.0):
+        raise GuideWindowStepError("retention_qc: n_undercut_wall_faces và undercut_area_mm2 mâu thuẫn")
+    if (n_ret == 0) != (ret_area == 0.0):
+        raise GuideWindowStepError("retention_qc: n_retention_wall_faces và retention_area_mm2 mâu thuẫn")
+    if n_und == 0 and (left_u != 0.0 or right_u != 0.0):
+        raise GuideWindowStepError("retention_qc: n_undercut_wall_faces=0 nhưng diện tích undercut hai bên > 0")
+    if n_ret == 0 and (left_r != 0.0 or right_r != 0.0):
+        raise GuideWindowStepError("retention_qc: n_retention_wall_faces=0 nhưng diện tích lưu giữ hai bên > 0")
+
+    # P2-3: Guard float64 overflow when summing areas near float_info.max.
+    total_parts = und_area + ret_area
+    if not math.isfinite(total_parts):
+        raise GuideWindowStepError("retention_qc: tổng diện tích undercut + lưu giữ bị tràn float64")
+    if und_area > wall_area or ret_area > wall_area:
         raise GuideWindowStepError("retention_qc: diện tích thành phần vượt axial_wall_area_mm2")
-    if not math.isclose(left_u + right_u, und_area, rel_tol=1e-9, abs_tol=area_tol):
+    area_tol = 1e-9 * max(wall_area, 1.0)
+    if total_parts > wall_area and (total_parts - wall_area) > area_tol:
+        raise GuideWindowStepError("retention_qc: diện tích thành phần vượt axial_wall_area_mm2")
+    sum_lr_u = left_u + right_u
+    sum_lr_r = left_r + right_r
+    if not (math.isfinite(sum_lr_u) and math.isfinite(sum_lr_r)):
+        raise GuideWindowStepError("retention_qc: tổng diện tích hai bên bị tràn float64")
+    if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=area_tol):
         raise GuideWindowStepError("retention_qc: tổng diện tích undercut hai bên không khớp")
-    if not math.isclose(left_r + right_r, ret_area, rel_tol=1e-9, abs_tol=area_tol):
+    if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=area_tol):
         raise GuideWindowStepError("retention_qc: tổng diện tích lưu giữ hai bên không khớp")
 
     und_frac = _diag_exact_float(
@@ -1070,6 +1096,8 @@ def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]
 
     exp_und_frac = und_area / wall_area
     exp_ret_frac = ret_area / wall_area
+    if und_frac + ret_frac > 1.0 + 1e-9 or exp_und_frac + exp_ret_frac > 1.0 + 1e-9:
+        raise GuideWindowStepError("retention_qc: tổng undercut_area_fraction + retention_area_fraction vượt quá 1.0")
     exp_u_asym = abs(left_u - right_u) / max(left_u + right_u, _DIAG_BILATERAL_EPS)
     exp_r_asym = abs(left_r - right_r) / max(left_r + right_r, _DIAG_BILATERAL_EPS)
     exp_asym = max(exp_u_asym, exp_r_asym)

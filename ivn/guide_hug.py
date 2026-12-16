@@ -586,14 +586,20 @@ _TRIPOD_PHI_PHONE_DOMESTIC_RES = (
 _TRIPOD_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[\s;,|(\[{.:_-])"
+    r"(?:patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
+    r"\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
 _TRIPOD_PHI_PATH_RE = re.compile(
     r"(?:"
     r"[/\\]"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|(?<!\w)[A-Za-z]:"
     r"|file:[/]{2,}"
     r"|[~][/\\]"
     r")",
@@ -934,8 +940,20 @@ def _cross2(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
     return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
 
 
+def _tripod_safe_fsum(arr: np.ndarray, name: str) -> float:
+    if not np.all(np.isfinite(arr)):
+        raise HuggingError(f"{name}: chứa phần tử tràn số hoặc không hữu hạn")
+    try:
+        val = float(math.fsum(arr.tolist()))
+    except (OverflowError, ValueError) as exc:
+        raise HuggingError(f"{name}: tràn số khi cộng chính xác") from exc
+    if not math.isfinite(val):
+        raise HuggingError(f"{name}: tổng không hữu hạn")
+    return val
+
+
 def _convex_hull_2d(pts: np.ndarray, scale: float) -> np.ndarray:
-    """Exact 2D CCW convex hull (Andrew's monotone chain) with SE(3)-invariant collinear pruning."""
+    """Exact 2D CCW convex hull (Andrew's monotone chain) with sequential duplicate merge & collinear pruning."""
     order = np.lexsort((pts[:, 1], pts[:, 0]))
     sorted_pts = pts[order]
     dedup: List[np.ndarray] = []
@@ -962,30 +980,49 @@ def _convex_hull_2d(pts: np.ndarray, scale: float) -> np.ndarray:
     if len(verts) < 3:
         raise HuggingError("Đa giác đỡ tripod suy biến (< 3 đỉnh bao lồi)")
 
-    # Remove near-duplicate or near-collinear vertices caused by SE(3) rotation roundoff.
+    # P1-1: Sequential cyclic near-duplicate merge (keep first representative of each <= dup_tol cluster,
+    # including wrap-around between tail and head) so seam corners are NEVER dropped simultaneously.
+    merged: List[np.ndarray] = []
+    for v in verts:
+        if not merged or math.hypot(float(v[0] - merged[-1][0]), float(v[1] - merged[-1][1])) > dup_tol:
+            merged.append(v)
+    while len(merged) >= 2 and math.hypot(
+        float(merged[-1][0] - merged[0][0]), float(merged[-1][1] - merged[0][1])
+    ) <= dup_tol:
+        merged.pop()
+    verts = merged
+    if len(verts) < 3:
+        raise HuggingError("Đa giác đỡ tripod suy biến (< 3 đỉnh bao lồi sau gộp đỉnh trùng)")
+
+    # Sequential collinearity pruning: remove one near-collinear vertex at a time.
     changed = True
     max_passes = len(verts) + 2
     passes = 0
     while changed and len(verts) >= 3 and passes < max_passes:
         changed = False
         passes += 1
-        cleaned: List[np.ndarray] = []
-        n = len(verts)
-        for i in range(n):
+        i = 0
+        while i < len(verts) and len(verts) >= 3:
+            n = len(verts)
             prev_v = verts[(i - 1) % n]
             curr_v = verts[i]
             next_v = verts[(i + 1) % n]
             l1 = math.hypot(float(curr_v[0] - prev_v[0]), float(curr_v[1] - prev_v[1]))
             l2 = math.hypot(float(next_v[0] - curr_v[0]), float(next_v[1] - curr_v[1]))
-            if l1 <= dup_tol or l2 <= dup_tol:
+            if l1 <= dup_tol:
+                verts.pop(i)
+                changed = True
+                continue
+            if l2 <= dup_tol:
+                verts.pop((i + 1) % n)
                 changed = True
                 continue
             sin_turn = _cross2(prev_v, curr_v, next_v) / (l1 * l2)
             if not math.isfinite(sin_turn) or sin_turn <= _TRIPOD_COLLINEAR_SIN_TOL:
+                verts.pop(i)
                 changed = True
                 continue
-            cleaned.append(curr_v)
-        verts = cleaned
+            i += 1
 
     if len(verts) < 3:
         raise HuggingError("Đa giác đỡ tripod suy biến (các điểm tiếp xúc thẳng hàng)")
@@ -999,8 +1036,9 @@ def _hull_area_and_spans(hull: np.ndarray, scale: float) -> Tuple[float, float, 
     """Compute exact Shoelace area, SE(3)-invariant min/max caliper bounding spans, edges & lengths."""
     hc = hull - hull.mean(axis=0)
     x, y = hc[:, 0], hc[:, 1]
-    cross_terms = x * np.roll(y, -1) - np.roll(x, -1) * y
-    area = 0.5 * math.fsum(cross_terms.tolist())
+    with np.errstate(over="ignore", invalid="ignore"):
+        cross_terms = x * np.roll(y, -1) - np.roll(x, -1) * y
+    area = 0.5 * _tripod_safe_fsum(cross_terms, "support_polygon_area_mm2")
     if not math.isfinite(area) or area <= _TRIPOD_DEGEN_TOL * scale * scale:
         raise HuggingError("Diện tích đa giác đỡ tripod suy biến (<= 0)")
 
@@ -1189,7 +1227,7 @@ class GuideTripodStabilityReport:
             _tripod_float(c, f"insertion_axis_lps[{i}]", allow_zero=True, allow_negative=True, exact_float=True)
             for i, c in enumerate(self.insertion_axis_lps)
         ]
-        axis_norm = math.sqrt(axis_vals[0] ** 2 + axis_vals[1] ** 2 + axis_vals[2] ** 2)
+        axis_norm = math.hypot(*axis_vals)
         if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > 1e-6:
             raise HuggingError("insertion_axis_lps phải là vector đơn vị")
 
@@ -1343,7 +1381,7 @@ def evaluate_guide_seating_tripod_stability(
         raise HuggingError("Không có mặt tiếp xúc không suy biến (diện tích tiếp xúc = 0)")
 
     active_faces = F[non_degen]
-    active_contact_area = float(math.fsum(face_area[non_degen].tolist()))
+    active_contact_area = _tripod_safe_fsum(face_area[non_degen], "active_contact_area_mm2")
     if not math.isfinite(active_contact_area) or active_contact_area <= _TRIPOD_DEGEN_TOL:
         raise HuggingError("Tổng diện tích mặt tiếp xúc hoạt động không hữu hạn hoặc <= 0")
 
