@@ -1667,6 +1667,115 @@ def test_r2_p3_1_strict_ndarray_and_review_graph_exact_class() -> None:
         sleeve_bore_fit_diagnostics(qc_ok, review_graph=EvilReviewGraph())
 
 
+def test_r3_p1_4r_separator_vietnamese_gray_dicom_tags_spaced_phi_and_ipa_smallcaps() -> None:
+    """AUDIT-V2107R P1-4R regression: interpunct/bullet/star/eq F06, VN gray-value F06, DICOM numeric tags, spaced PHI & IPA small-caps."""
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+
+    # 1. F06 payloads must specifically trigger F06 safety policy (zero echo)
+    f06_payloads = (
+        "850 H\u00b7U",
+        "H\u2022U",
+        "H\u22c5U",
+        "H\u2219U",
+        "H\u2027U",
+        "H\u30fbU",
+        "H\uff65U",
+        "H*U_850",
+        "H=U_850",
+        "D\u00b72",
+        "D\u20222",
+        "D*2",
+        "D=2",
+        "G\u00b7V_850",
+        "\u0110\u1ed9 x\u00e1m 850",
+        "\u0110\u1ed9 x\u00e1m: 850",
+        "\u0111\u1ed9 x\u00e1m 850",
+        "m\u1ee9c x\u00e1m 850",
+        "gi\u00e1 tr\u1ecb x\u00e1m 850",
+        "do_xam",
+        "muc_xam",
+        "gia_tri_xam",
+        "d.o.x.a.m",
+        "b.m.d",
+        "c.o.r.t",
+        "BMD_120",
+    )
+    for payload in f06_payloads:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            _default_spec(sleeve_id=payload)
+        msg_s = str(exc_s.value)
+        assert "F06" in msg_s
+        assert payload not in msg_s and payload[:4] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert "F06" in msg_d
+        assert payload not in msg_d and payload[:4] not in msg_d
+
+    # 2. DICOM PS3.15 numeric tags, spaced/middotted PHI acronyms, digit runs, & IPA/Phonetic small-caps (zero echo)
+    privacy_and_unicode_payloads = (
+        "00100010",
+        "(0010,0010)",
+        "0010_0020",
+        "00401001",
+        "00380010",
+        "(0008,0050)",
+        "(0020,000D)",
+        "D O B",
+        "D\u00b7O\u00b7B",
+        "D*O*B",
+        "M R N 123",
+        "S S N 1234",
+        "B N 12345",
+        "1\u00b72\u00b73\u00b74\u00b75\u00b76\u00b77\u00b78\u00b79",
+        "1*2*3*4*5*6*7*8*9",
+        "1=2=3=4=5=6=7=8=9",
+        "\u029c\u1d1c_850",
+        "\u1d05\u1d0f\u0299_1990",
+        "\u1d052",
+        "\u0261ray_850",
+        "C:Windows",
+    )
+    for payload in privacy_and_unicode_payloads:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            _default_spec(sleeve_id=payload)
+        msg_s = str(exc_s.value)
+        assert payload not in msg_s and payload[:4] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert payload not in msg_d and payload[:4] not in msg_d
+
+    # 3. Clean Vietnamese label with colon ("Hàm dưới: răng 46") + all 15 prior clean clinical/Vietnamese labels PASS
+    clean_16 = (
+        "IMP-46",
+        "SLV-36",
+        "SLV_11",
+        "SITE-16",
+        "XNav_F1",
+        "GUIDED2",
+        "QUAD_1",
+        "ARCH-U1",
+        "ID_1",
+        "CAD_2",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_nghiem_1",
+        "adobe",
+        "H\u00e0m d\u01b0\u1edbi",
+        "H\u00e0m tr\u00ean",
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+    )
+    for cid in clean_16:
+        sp = _default_spec(sleeve_id=cid)
+        assert sp.sleeve_id == cid
+        diag = sleeve_bore_fit_diagnostics(qc_ok, case_tag=cid)
+        assert diag["case_tag"] == cid
+        assert diag["phi_free"] is True
+
+
 def test_python39_ast_and_zero_legacy_branding() -> None:
     banned = "".join(["ce", "ph", "vn"])
     for rel in (

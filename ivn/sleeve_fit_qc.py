@@ -179,6 +179,9 @@ _FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs
 _DASH_MAP: Dict[int, str] = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_DOT_SEP_MAP: Dict[int, str] = {
+    cp: "." for cp in (0x00B7, 0x2022, 0x22C5, 0x2219, 0x2027, 0x30FB, 0xFF65)
+}
 
 _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
     {
@@ -212,8 +215,23 @@ _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
 
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
-_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,*=]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
+_DICOM_TAG_SEP = r"[\s,._\-/:*=]{0,2}"
+_DICOM_NUMERIC_TAG_RE = re.compile(
+    r"(?<![0-9A-Fa-f])"
+    r"(?:"
+    r"0010" + _DICOM_TAG_SEP + r"[0-9A-Fa-f]{4}"
+    r"|0008" + _DICOM_TAG_SEP + r"(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1010|104[08]|1050|1060|1070|1080)"
+    r"|0018" + _DICOM_TAG_SEP + r"1000"
+    r"|0020" + _DICOM_TAG_SEP + r"(?:000[DdEe]|0010)"
+    r"|0032" + _DICOM_TAG_SEP + r"(?:1032|4000)"
+    r"|0038" + _DICOM_TAG_SEP + r"(?:001[014]|0300|0400)"
+    r"|0040" + _DICOM_TAG_SEP + r"(?:000[1-9]|0275|1001|1010|[Aa]123)"
+    r")"
+    r"(?![0-9A-Fa-f])",
+    re.IGNORECASE,
+)
 
 _DICOM_TAG_RAW_ALTS: Tuple[str, ...] = tuple(
     r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
@@ -262,7 +280,7 @@ _PHI_DATE_RE = re.compile(
 )
 # Character-class path regexes avoid triggering portability static path scanners.
 _PHI_PATH_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\]|\.\.)",
+    r"(?:[/\\]|(?<![^\W\d_])(?<![0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\]|\.\.)",
     re.IGNORECASE,
 )
 _PHI_UID_UUID_RE = re.compile(
@@ -285,10 +303,10 @@ _PHI_RAW_MARKER_RE = re.compile(
     r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
-    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
-    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
-    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])(?:d[\s._\-*=]?o[\s._\-*=]?b|m[\s._\-*=]?r[\s._\-*=]?n|c[\s._\-*=]?c[\s._\-*=]?c[\s._\-*=]?d|c[\s._\-*=]?m[\s._\-*=]?n[\s._\-*=]?d|s[\s._\-*=]?s[\s._\-*=]?n|s[\s._\-*=]?d[\s._\-*=]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._\-*=]?o[._\-*=]?b|m[._\-*=]?r[._\-*=]?n|c[._\-*=]?c[._\-*=]?c[._\-*=]?d|c[._\-*=]?m[._\-*=]?n[._\-*=]?d|s[._\-*=]?s[._\-*=]?n|s[._\-*=]?d[._\-*=]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[\s._\-*=]?n(?:$|[\W_0-9])"
+    r"|b[._\-*=]?n(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
 )
@@ -316,33 +334,34 @@ _F06_RAW_RE = re.compile(
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|gr[ae]y(?:[\s_.\-*=]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|(?<![^\W\d_])(?:do|muc|gia[\s_./\-*=]*tri)[\s_./\-*=]*xam(?![^\W\d_])"
     r"|density"
-    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])mat[\s_.\-*=]*do(?:[\s_.\-*=]*(?:xuong|dinh[\s_.\-*=]*luong)|(?:$|[\W_0-9]))"
     r"|cort"
     r"|trabec"
     r"|mineral"
     r"|bmd"
     r"|calibrated"
-    r"|(?<![^\W\d_])h[\s_./-]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu[\s_.-]*(?:val(?:ue)?|mean|min|max|avg|std|med|score|num|\d+)"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[\s_./-]{0,3}u\.?(?![^\W\d_])"
-    r"|h[._]u\.?(?![^\W_])"
-    r"|(?-i:(?<![A-Za-z])HU(?=[a-z_.-]|\d))"
+    r"|(?<![^\W\d_])h[\s_./\-*=]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\s_.\-*=]*(?:val(?:ue)?|mean|min|max|avg|std|med|score|num|\d+)"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_.\-*=]*h[\s_./\-*=]{0,3}u\.?(?![^\W\d_])"
+    r"|h[._*=]u\.?(?![^\W_])"
+    r"|(?-i:(?<![A-Za-z])HU(?=[a-z_.\-*=]|\d))"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
-    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.-]*\d+|(?![A-Za-z])))"
-    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.-]*\d+|(?![a-z])))"
-    r"|(?<![^\W\d_])g[\s_./-]{0,3}v(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[\s_./-]{0,3}v(?![^\W\d_])"
-    r"|g[._]v(?![^\W_])"
-    r"|gv[\s_.-]*(?:\d+|mean|min|max|avg|std|med|val)"
-    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-5](?![^\W_])"
-    r"|(?-i:(?<=[A-Z])d[1-5](?![A-Za-z0-9])|(?<=[a-z])D[1-5](?![A-Za-z0-9]))"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.\-*=]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.\-*=]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./\-*=]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_.\-*=]*g[\s_./\-*=]{0,3}v(?![^\W\d_])"
+    r"|g[._*=]v(?![^\W_])"
+    r"|gv[\s_.\-*=]*(?:\d+|mean|min|max|avg|std|med|val)"
+    r"|(?<![^\W\d_])d[\s_./\-*=]{0,4}[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])d[\s_./\-*=]{0,2}[1-5](?![A-Za-z0-9])|(?<=[a-z])D[\s_./\-*=]{0,2}[1-5](?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
 
-# Pass B: Unambiguous multi-char F06 terms on NFD-folded separator-stripped lowercase text (catches d.e.n.s.i.t.y, mật độ xương).
+# Pass B: Unambiguous multi-char F06 terms on NFD-folded separator-stripped lowercase text (catches d.e.n.s.i.t.y, mật độ xương, độ xám).
 _F06_STRIPPED_RE = re.compile(
     r"(?:"
     r"hounsfield"
@@ -350,6 +369,7 @@ _F06_STRIPPED_RE = re.compile(
     r"|lekholm"
     r"|zarb"
     r"|grayvalue|greyvalue"
+    r"|doxam|mucxam|giatrixam"
     r"|density"
     r"|matdoxuong|matdodinhluong"
     r"|cort"
@@ -372,12 +392,16 @@ def _fold_diacritics_ascii(text: str) -> str:
     nfd = unicodedata.normalize("NFD", nfkc)
     no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
-    return no_marks.translate(_DASH_MAP)
+    return no_marks.translate(_DASH_MAP).translate(_DOT_SEP_MAP)
 
 
 def _has_forbidden_unicode(text: str) -> bool:
     return any(
-        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        ord(ch) < 32
+        or ord(ch) == 127
+        or 0x0250 <= ord(ch) <= 0x02AF
+        or 0x1D00 <= ord(ch) <= 0x1DBF
+        or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
         for ch in text
     )
 
@@ -420,7 +444,7 @@ def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
     if _has_forbidden_unicode(nfkc):
         raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
 
-    nfkc_dash = nfkc.translate(_DASH_MAP)
+    nfkc_dash = nfkc.translate(_DASH_MAP).translate(_DOT_SEP_MAP)
     folded = _fold_diacritics_ascii(value)
     camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _SEP_STRIP_RE.sub("", folded.lower())
@@ -440,6 +464,8 @@ def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
         or _PHI_DATE_RE.search(folded)
         or _PHI_UID_UUID_RE.search(nfkc_dash)
         or _PHI_UID_UUID_RE.search(folded)
+        or _DICOM_NUMERIC_TAG_RE.search(nfkc_dash)
+        or _DICOM_NUMERIC_TAG_RE.search(folded)
         or _PHI_RAW_MARKER_RE.search(folded)
         or _PHI_RAW_MARKER_RE.search(camel_split)
         or _DICOM_TAG_RAW_RE.search(folded)
