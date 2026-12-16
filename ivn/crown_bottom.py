@@ -33,9 +33,10 @@ Chỉ dùng numpy + scipy; tương thích Python 3.9 / numpy 1.26.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -74,6 +75,9 @@ __all__ = [
     "closest_on_mesh",
     "build_crown_bottom",
     "crown_bottom_from_margin",
+    "MarginSnapResult",
+    "validate_closed_margin_loop",
+    "snap_margin_curve_geodesic",
 ]
 
 _PROFILES = ("bsr_rational", "dentcraft_smoothstep")
@@ -1903,3 +1907,462 @@ def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
                          include_touch=True, shared_indices=True):
         raise CrownBottomError("Self-intersection at cervical band")
     return v, f, lower, len(strip)
+
+
+# --------------------------------------------------------------------------------------------------
+# V2-76 (AUDIT-V272 P2-1): Kiểm đóng / không suy biến / không tự cắt & bám trắc địa vòng margin
+# --------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MarginSnapResult:
+    """Kết quả bám vòng điểm điều khiển margin (>= 3 mốc) bằng trắc địa nội tại ``dijkstra_ks`` (NHÁP)."""
+
+    control_points_lps: np.ndarray
+    curve_points_lps: np.ndarray
+    vertex_ids: np.ndarray
+    control_vertex_ids: np.ndarray
+    leg_geodesic_lengths_mm: Tuple[float, ...]
+    total_length_mm: float
+    geodesic_method: str
+    steep_surface_warning: bool
+    max_dihedral_deg: float
+    closed: bool = True
+    status: str = field(init=False, default="ESTIMATED")
+    label: str = field(init=False, default="RESEARCH ONLY")
+    requires_doctor_confirmation: bool = field(init=False, default=True)
+    review_status: str = field(init=False, default="draft")
+    frame: str = field(init=False, default="CBCT_LPS")
+
+
+def _has_bool_nested(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == np.dtype(object):
+            return any(_has_bool_nested(x) for x in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_nested(x) for x in obj)
+    return False
+
+
+def _positive_scalar_cb(name: str, value: Any) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise CrownBottomError(f"{name}: cần số thực hữu hạn > 0")
+    out = float(value)
+    if not math.isfinite(out) or out <= 0.0:
+        raise CrownBottomError(f"{name}: cần số thực hữu hạn > 0, nhận {value!r}")
+    return out
+
+
+def _orient2d_exact_sign(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> int:
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    cx, cy = float(c[0]), float(c[1])
+    ux, uy = bx - ax, by - ay
+    vx, vy = cx - ax, cy - ay
+    det = ux * vy - uy * vx
+    err_bound = 16.0 * np.finfo(np.float64).eps * (abs(ux * vy) + abs(uy * vx))
+    if abs(det) > err_bound:
+        return 1 if det > 0.0 else -1
+    exact = (Fraction(bx) - Fraction(ax)) * (Fraction(cy) - Fraction(ay)) - (
+        Fraction(by) - Fraction(ay)
+    ) * (Fraction(cx) - Fraction(ax))
+    if exact > 0:
+        return 1
+    if exact < 0:
+        return -1
+    return 0
+
+
+def _on_segment_exact_2d(a: np.ndarray, p: np.ndarray, b: np.ndarray) -> bool:
+    ax, ay = Fraction(float(a[0])), Fraction(float(a[1]))
+    bx, by = Fraction(float(b[0])), Fraction(float(b[1]))
+    px, py = Fraction(float(p[0])), Fraction(float(p[1]))
+    return min(ax, bx) <= px <= max(ax, bx) and min(ay, by) <= py <= max(ay, by)
+
+
+def _pt_seg_dist2_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab0 = float(b[0] - a[0])
+    ab1 = float(b[1] - a[1])
+    ap0 = float(p[0] - a[0])
+    ap1 = float(p[1] - a[1])
+    denom = ab0 * ab0 + ab1 * ab1
+    if denom <= 0.0:
+        return ap0 * ap0 + ap1 * ap1
+    t = (ap0 * ab0 + ap1 * ab1) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    dx = ap0 - t * ab0
+    dy = ap1 - t * ab1
+    return dx * dx + dy * dy
+
+
+def _segments_intersect_2d_exact(
+    p1: np.ndarray, p2: np.ndarray, p3: np.ndarray, p4: np.ndarray, touch_tol: float
+) -> bool:
+    s1 = _orient2d_exact_sign(p1, p2, p3)
+    s2 = _orient2d_exact_sign(p1, p2, p4)
+    s3 = _orient2d_exact_sign(p3, p4, p1)
+    s4 = _orient2d_exact_sign(p3, p4, p2)
+    if (s1 * s2 < 0) and (s3 * s4 < 0):
+        return True
+    if s1 == 0 and _on_segment_exact_2d(p1, p3, p2):
+        return True
+    if s2 == 0 and _on_segment_exact_2d(p1, p4, p2):
+        return True
+    if s3 == 0 and _on_segment_exact_2d(p3, p1, p4):
+        return True
+    if s4 == 0 and _on_segment_exact_2d(p3, p2, p4):
+        return True
+    tol2 = touch_tol * touch_tol
+    return (
+        _pt_seg_dist2_2d(p3, p1, p2) <= tol2
+        or _pt_seg_dist2_2d(p4, p1, p2) <= tol2
+        or _pt_seg_dist2_2d(p1, p3, p4) <= tol2
+        or _pt_seg_dist2_2d(p2, p3, p4) <= tol2
+    )
+
+
+def _closed_polygon_has_self_intersection_2d(uv: np.ndarray) -> bool:
+    """Kiểm tự cắt cạnh không kề trên đa giác khép kín 2D (bất biến SO(2), đối xứng xoay vòng & đảo chiều)."""
+    m = len(uv)
+    if m < 4:
+        return False
+    p1 = uv
+    p2 = np.roll(uv, -1, axis=0)
+    min_x = np.minimum(p1[:, 0], p2[:, 0])
+    max_x = np.maximum(p1[:, 0], p2[:, 0])
+    min_y = np.minimum(p1[:, 1], p2[:, 1])
+    max_y = np.maximum(p1[:, 1], p2[:, 1])
+    scale = max(1.0, float(np.max(np.hypot(uv[:, 0], uv[:, 1]))))
+    touch_tol = max(1e-12, 64.0 * np.finfo(np.float64).eps * scale)
+    order = np.argsort(min_x, kind="mergesort")
+    for pos_a in range(m):
+        i = int(order[pos_a])
+        hi_x = float(max_x[i]) + touch_tol
+        lo_y = float(min_y[i]) - touch_tol
+        hi_y = float(max_y[i]) + touch_tol
+        for pos_b in range(pos_a + 1, m):
+            j = int(order[pos_b])
+            if float(min_x[j]) > hi_x:
+                break
+            diff = abs(i - j)
+            if diff <= 1 or diff == m - 1:
+                continue
+            if float(max_y[j]) < lo_y or float(min_y[j]) > hi_y:
+                continue
+            if _segments_intersect_2d_exact(p1[i], p2[i], p1[j], p2[j], touch_tol):
+                return True
+    return False
+
+
+def validate_closed_margin_loop(
+    points: Any,
+    *,
+    vertex_ids: Any = None,
+    name: str = "margin",
+) -> np.ndarray:
+    """Xác minh vòng biên margin 3D khép kín hợp lệ (bất biến SE(3), đối xứng dịch vòng & đảo thứ tự).
+
+    Từ chối fail-closed (:class:`CrownBottomError`):
+    - Đầu vào ``bool`` / ``NaN`` / ``Inf`` / ``< 3`` đỉnh hoặc chỉ số đỉnh lặp (vòng gập đôi / đi chung đỉnh).
+    - Đỉnh trùng nhau trong 3D hoặc hai cạnh kề gập ngược ``>= 170°``.
+    - Cấu hình đồng tuyến / suy biến diện tích ~0 (tỉ số trị riêng PCA ``w[1]/w[2] <= 1e-4`` hoặc tỉ số đẳng chu
+      Stokes 3D ``4*pi*||A||/P^2 < 0.015``).
+    - Vòng tự cắt / thứ tự chéo hình nơ (``A-C-B-D``) trên mặt phẳng PCA chính và mặt phẳng pháp tuyến diện tích Stokes.
+    """
+    if points is None or isinstance(points, (str, bytes)) or _has_bool_nested(points):
+        raise CrownBottomError(f"{name}: tọa độ điểm vòng margin không hợp lệ (không nhận bool/chuỗi/None)")
+    try:
+        arr = np.asarray(points)
+    except (TypeError, ValueError) as exc:
+        raise CrownBottomError(f"{name}: không chuyển được thành mảng điểm 3D") from exc
+    if arr.dtype == np.dtype(bool) or np.iscomplexobj(arr) or arr.dtype.kind not in "fiu":
+        raise CrownBottomError(f"{name}: tọa độ điểm vòng margin phải là số thực hữu hạn")
+    pts = arr.astype(np.float64, copy=True)
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 3 or not np.all(np.isfinite(pts)):
+        raise CrownBottomError(f"{name}: vòng margin khép kín cần >= 3 điểm 3D hữu hạn")
+    m = int(pts.shape[0])
+
+    if vertex_ids is not None:
+        if isinstance(vertex_ids, (str, bytes)) or _has_bool_nested(vertex_ids):
+            raise CrownBottomError(f"{name}: chỉ số đỉnh vòng margin không hợp lệ")
+        try:
+            vids = np.asarray(vertex_ids)
+        except (TypeError, ValueError) as exc:
+            raise CrownBottomError(f"{name}: chỉ số đỉnh vòng margin không hợp lệ") from exc
+        if vids.ndim != 1 or vids.size != m or vids.dtype.kind not in "iu":
+            raise CrownBottomError(f"{name}: vertex_ids phải là mảng nguyên 1 chiều khớp số điểm vòng ({m})")
+        if int(vids.min()) < 0:
+            raise CrownBottomError(f"{name}: vertex_ids không được chứa chỉ số đỉnh âm")
+        if np.unique(vids).size != m:
+            raise CrownBottomError(f"{name}: vòng margin đi qua đỉnh lặp (gập đôi hoặc tự cắt trên lưới)")
+
+    # Khử trung bình hai lượt để bất biến tịnh tiến SE(3) ở ||t|| >= 1000 mm
+    q = pts - pts.mean(axis=0)
+    q = q - q.mean(axis=0)
+
+    seg_vecs = np.roll(q, -1, axis=0) - q
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+    perim = float(seg_lens.sum())
+    if not math.isfinite(perim) or perim <= 1e-6:
+        raise CrownBottomError(f"{name}: chu vi vòng margin suy biến")
+    min_seg_tol = max(1e-9, 1e-7 * (perim / float(m)))
+    if np.any(seg_lens <= min_seg_tol):
+        raise CrownBottomError(f"{name}: hai điểm liên tiếp trên vòng margin bị trùng nhau")
+
+    pair_dists, _ = cKDTree(q).query(q, k=2)
+    if float(np.min(pair_dists[:, 1])) <= min_seg_tol:
+        raise CrownBottomError(f"{name}: vòng margin có hai trạm không kề trùng tọa độ 3D (nút thắt / tự chạm)")
+
+    seg_dirs = seg_vecs / seg_lens[:, None]
+    prev_dirs = np.roll(seg_dirs, 1, axis=0)
+    if np.any(np.sum(prev_dirs * seg_dirs, axis=1) <= -0.985):
+        raise CrownBottomError(f"{name}: vòng margin có bước gập ngược hairpin >= 170°")
+
+    cov = (q.T @ q) / float(m)
+    w, v = np.linalg.eigh(cov)
+    if not np.all(np.isfinite(w)) or float(w[2]) <= 1e-18 or float(w[1]) <= 1e-4 * float(w[2]):
+        raise CrownBottomError(f"{name}: các điểm vòng margin đồng tuyến hoặc suy biến thành dải diện tích ~0")
+
+    # Diện tích vector Stokes 3D & tỉ số đẳng chu 4*pi*||A||/P^2 (bất biến SE(3), dịch vòng & đảo thứ tự).
+    # Chặn vòng gập đôi diện tích 0 và hình nơ đối xứng (hai thùy ngược dấu tự triệt tiêu A_vec = 0).
+    area_vec = 0.5 * np.cross(q, np.roll(q, -1, axis=0)).sum(axis=0)
+    area_norm = float(np.linalg.norm(area_vec))
+    q_iso = 4.0 * math.pi * area_norm / (perim * perim)
+    if not math.isfinite(q_iso) or q_iso < 0.015:
+        raise CrownBottomError(
+            f"{name}: vòng margin khép kín suy biến diện tích gần 0 hoặc chéo tự triệt tiêu (Q_iso={q_iso:.4g})"
+        )
+
+    # Chiếu trực giao lên mặt phẳng vuông góc pháp tuyến diện tích Stokes n_area = A_vec / ||A_vec||
+    # (dựng cơ sở trực chuẩn nội tại từ trục PCA v[:, 2]/v[:, 1] để bất biến SE(3) tuyệt đối).
+    # Theo định lý đường cong Jordan: nếu hình chiếu phẳng uv_area là đa giác đơn không tự cắt và có diện tích
+    # dương (||A_vec||), đường cong 3D là đồ thị đơn trị trên biên đĩa tô-pô (hỗ trợ cả đường hoàn tất yên ngựa
+    # 3D cao ở kẽ răng mà mặt chiếu bên PCA bị chồng vách má-lưỡi, đồng thời chặn 100% hình nơ bất đối xứng / sao).
+    n_area = area_vec / area_norm
+    cand_e1 = v[:, 2] - float(v[:, 2] @ n_area) * n_area
+    if float(np.linalg.norm(cand_e1)) <= 1e-6:
+        cand_e1 = v[:, 1] - float(v[:, 1] @ n_area) * n_area
+    e1_a = cand_e1 / float(np.linalg.norm(cand_e1))
+    e2_a = np.cross(n_area, e1_a)
+    uv_area = np.column_stack((q @ e1_a, q @ e2_a))
+    if _closed_polygon_has_self_intersection_2d(uv_area):
+        raise CrownBottomError(f"{name}: vòng margin khép kín tự cắt (thứ tự chéo hình nơ / figure-8)")
+
+    # Khi vòng gần phẳng (w[0] <= 0.15 * w[1]), bắt buộc kiểm thêm hình chiếu trên mặt phẳng PCA chính (v[:, 2], v[:, 1])
+    # để chặn hình nơ lệch 3D [[-2,-2,0],[2,2,0],[2,-2,z0],[-2,2,z0]] (diện tích XY tự triệt tiêu làm n_area lật ngang
+    # sang mặt bên), trong khi vẫn bảo toàn 100% đường biên yên ngựa 3D cao (w[0]/w[1] ~ 0.605 > 0.15).
+    if float(w[0]) <= 0.15 * float(w[1]):
+        uv_pca = np.column_stack((q @ v[:, 2], q @ v[:, 1]))
+        if _closed_polygon_has_self_intersection_2d(uv_pca):
+            raise CrownBottomError(
+                f"{name}: vòng margin gần phẳng tự cắt trên mặt phẳng PCA chính (thứ tự chéo hình nơ 3D)"
+            )
+
+    return pts
+
+
+def _extract_geodesic_leg(graph: Any, w: np.ndarray, src: int, dst: int) -> List[int]:
+    """Lần ngược đường trắc địa dốc nhất từ ``dst`` về ``src`` trên đồ thị cạnh theo trường V2-49 ``w``."""
+    indptr = graph.indptr
+    indices = graph.indices
+    data = graph.data
+    n = len(w)
+    cur = int(dst)
+    path_rev = [cur]
+    visited = {cur}
+    while cur != src:
+        s0, s1 = int(indptr[cur]), int(indptr[cur + 1])
+        nbs = indices[s0:s1]
+        lens = data[s0:s1]
+        w_cur = float(w[cur])
+        best_nb = -1
+        best_score = -math.inf
+        best_w = math.inf
+        for k in range(len(nbs)):
+            nb = int(nbs[k])
+            elen = float(lens[k])
+            if nb == src and w_cur <= elen + 1e-9:
+                best_nb = src
+                break
+            if nb in visited:
+                continue
+            w_nb = float(w[nb])
+            if not math.isfinite(w_nb) or w_nb >= w_cur - 1e-12:
+                continue
+            slope = (w_cur - w_nb) / max(elen, 1e-15)
+            if (
+                slope > best_score + 1e-12
+                or (
+                    abs(slope - best_score) <= 1e-12
+                    and (w_nb < best_w - 1e-12 or (abs(w_nb - best_w) <= 1e-12 and nb < best_nb))
+                )
+            ):
+                best_score = slope
+                best_w = w_nb
+                best_nb = nb
+        if best_nb < 0 or len(path_rev) >= n:
+            raise CrownBottomError("Không lần ngược được đường trắc địa K21 liên tục giữa hai mốc")
+        path_rev.append(best_nb)
+        visited.add(best_nb)
+        cur = best_nb
+    path_rev.reverse()
+    return path_rev
+
+
+def snap_margin_curve_geodesic(
+    vertices: Any,
+    faces: Any,
+    control_points: Any,
+    *,
+    max_control_distance_mm: float = 5.0,
+    roi_padding_mm: Optional[float] = None,
+    steep_dihedral_deg: float = DEFAULT_STEEP_DIHEDRAL_WARNING_DEG,
+) -> MarginSnapResult:
+    """Bám vòng điểm điều khiển margin (>= 3 mốc, ``CBCT_LPS``) lên mặt lưới bằng trắc địa nội tại ``dijkstra_ks``.
+
+    Kiểm fail-closed (:class:`CrownBottomError`) cả trên đa giác mốc đầu vào lẫn trên vòng đỉnh trắc địa
+    kết quả: từ chối mốc đồng tuyến / suy biến diện tích ~0, vòng gập đôi lặp đỉnh, hoặc thứ tự chéo hình nơ
+    tự cắt (bất biến ``SE(3)`` & đối xứng dịch vòng / đảo chiều).
+    """
+    if vertices is None or faces is None or _has_bool_nested(vertices) or _has_bool_nested(faces):
+        raise CrownBottomError("bề mặt margin: mảng đỉnh/mặt không hợp lệ (không nhận bool/None)")
+    try:
+        v_raw = np.asarray(vertices)
+        f_raw = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise CrownBottomError("bề mặt margin: mảng đỉnh/mặt không hợp lệ") from exc
+    if v_raw.dtype.kind not in "fiu" or f_raw.dtype.kind not in "iu":
+        raise CrownBottomError("bề mặt margin: kiểu dữ liệu đỉnh/mặt không hợp lệ")
+    v_all = v_raw.astype(np.float64, copy=False)
+    f_all = f_raw.astype(np.int64, copy=False)
+    if v_all.ndim != 2 or v_all.shape[1] != 3 or v_all.shape[0] < 4 or not np.all(np.isfinite(v_all)):
+        raise CrownBottomError("bề mặt margin: cần >= 4 đỉnh 3D hữu hạn")
+    if f_all.ndim != 2 or f_all.shape[1] != 3 or f_all.shape[0] < 4:
+        raise CrownBottomError("bề mặt margin: cần >= 4 mặt tam giác")
+    if int(f_all.min()) < 0 or int(f_all.max()) >= v_all.shape[0]:
+        raise CrownBottomError("bề mặt margin: chỉ số tam giác vượt ngoài phạm vi đỉnh")
+
+    max_dist = _positive_scalar_cb("max_control_distance_mm", max_control_distance_mm)
+    pad_override = (
+        _positive_scalar_cb("roi_padding_mm", roi_padding_mm) if roi_padding_mm is not None else None
+    )
+    if (
+        isinstance(steep_dihedral_deg, (bool, np.bool_, str, bytes))
+        or not isinstance(steep_dihedral_deg, (int, float, np.integer, np.floating))
+        or not (math.isfinite(float(steep_dihedral_deg)) and 0.0 < float(steep_dihedral_deg) < 180.0)
+    ):
+        raise CrownBottomError("Ngưỡng góc nhị diện cảnh báo phải nằm trong (0, 180)")
+
+    ctrl = validate_closed_margin_loop(control_points, name="điểm điều khiển margin")
+    chords = np.linalg.norm(np.roll(ctrl, -1, axis=0) - ctrl, axis=1)
+
+    pad = pad_override if pad_override is not None else max(3.0, 1.5 * float(chords.max()) + max_dist)
+    lo = ctrl.min(axis=0) - pad
+    hi = ctrl.max(axis=0) + pad
+    v_in = (
+        (v_all[:, 0] >= lo[0]) & (v_all[:, 0] <= hi[0])
+        & (v_all[:, 1] >= lo[1]) & (v_all[:, 1] <= hi[1])
+        & (v_all[:, 2] >= lo[2]) & (v_all[:, 2] <= hi[2])
+    )
+    f_mask = v_in[f_all[:, 0]] | v_in[f_all[:, 1]] | v_in[f_all[:, 2]]
+    f_cand = f_all[f_mask]
+    if f_cand.shape[0] < 4:
+        raise CrownBottomError("Không có bề mặt lưới trong vùng lân cận điểm điều khiển margin")
+
+    a, b, c = v_all[f_cand[:, 0]], v_all[f_cand[:, 1]], v_all[f_cand[:, 2]]
+    area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    f_cand = f_cand[np.isfinite(area2) & (area2 > 0.0)]
+    if f_cand.shape[0] < 4:
+        raise CrownBottomError("Vùng lân cận điểm điều khiển margin không có tam giác hợp lệ")
+
+    orig_vids = np.unique(f_cand)
+    roi_v = v_all[orig_vids]
+    roi_f = np.searchsorted(orig_vids, f_cand)
+
+    surf_dist, tri_ids, _ = closest_on_mesh(roi_v, roi_f, ctrl)
+    if float(surf_dist.max()) > max_dist:
+        raise CrownBottomError(
+            f"Điểm điều khiển margin cách mặt lưới {float(surf_dist.max()):.2f} mm > giới hạn {max_dist:.2f} mm"
+        )
+
+    ctrl_roi_vids: List[int] = []
+    for i in range(len(ctrl)):
+        tri_verts = roi_f[int(tri_ids[i])]
+        dists = np.linalg.norm(roi_v[tri_verts] - ctrl[i], axis=1)
+        ctrl_roi_vids.append(int(tri_verts[int(np.argmin(dists))]))
+    if len(set(ctrl_roi_vids)) != len(ctrl_roi_vids):
+        raise CrownBottomError("Hai điểm điều khiển margin bám vào cùng một đỉnh trên lưới")
+
+    # Kiểm hình học đa giác mốc sau khi bám đỉnh để chặn cấu hình suy biến trên mặt lưới thô
+    validate_closed_margin_loop(
+        roi_v[np.asarray(ctrl_roi_vids, dtype=np.int64)],
+        vertex_ids=np.asarray(ctrl_roi_vids, dtype=np.int64),
+        name="điểm điều khiển margin sau bám lưới",
+    )
+
+    graph, _ = _edge_graph(roi_v, roi_f)
+    loop_roi: List[int] = []
+    leg_lengths: List[float] = []
+    n_ctrl = len(ctrl_roi_vids)
+    for k in range(n_ctrl):
+        u = ctrl_roi_vids[k]
+        dst = ctrl_roi_vids[(k + 1) % n_ctrl]
+        chord = float(np.linalg.norm(roi_v[dst] - roi_v[u]))
+        w: Optional[np.ndarray] = None
+        for cut in (max(2.0 * chord + 1.0, 3.0), max(4.0 * chord + 2.0, 12.0)):
+            w_cand = geodesic_from_margin(roi_v, roi_f, [u], cutoff_mm=cut, method="dijkstra_ks")
+            if math.isfinite(float(w_cand[dst])):
+                w = w_cand
+                break
+        if w is None:
+            raise CrownBottomError("Không tìm được đường trắc địa K21 khép kín giữa các mốc trên mặt lưới")
+        leg = _extract_geodesic_leg(graph, w, u, dst)
+        loop_roi.extend(leg[:-1])
+        leg_lengths.append(float(w[dst]))
+
+    if len(loop_roi) < 3:
+        raise CrownBottomError("Vòng margin sau bám trắc địa có ít hơn 3 đỉnh")
+    roi_loop_arr = np.asarray(loop_roi, dtype=np.int64)
+    orig_loop_vids = orig_vids[roi_loop_arr]
+    orig_ctrl_vids = orig_vids[np.asarray(ctrl_roi_vids, dtype=np.int64)]
+    curve_pts = v_all[orig_loop_vids]
+    ctrl_snapped = v_all[orig_ctrl_vids]
+
+    # Cổng cốt lõi AUDIT-V272 P2-1: kiểm vòng trắc địa không lặp đỉnh, không gập đôi diện tích 0, không tự cắt
+    validate_closed_margin_loop(
+        curve_pts,
+        vertex_ids=orig_loop_vids,
+        name="vòng margin trắc địa",
+    )
+
+    total_len = float(np.linalg.norm(np.roll(curve_pts, -1, axis=0) - curve_pts, axis=1).sum())
+    if not math.isfinite(total_len) or total_len <= 0.0:
+        raise CrownBottomError("Vòng margin có chiều dài không hợp lệ")
+
+    steep = assess_steep_surface(
+        roi_v,
+        roi_f,
+        np.unique(roi_loop_arr),
+        cutoff_mm=min(1.5, max(0.5, total_len / 6.0)),
+        steep_dihedral_deg=float(steep_dihedral_deg),
+    )
+
+    return MarginSnapResult(
+        control_points_lps=ctrl_snapped,
+        curve_points_lps=curve_pts,
+        vertex_ids=orig_loop_vids,
+        control_vertex_ids=orig_ctrl_vids,
+        leg_geodesic_lengths_mm=tuple(leg_lengths),
+        total_length_mm=total_len,
+        geodesic_method="dijkstra_ks",
+        steep_surface_warning=bool(steep["steep_surface_warning"]),
+        max_dihedral_deg=float(steep["max_dihedral_deg"]),
+    )

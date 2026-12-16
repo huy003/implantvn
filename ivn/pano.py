@@ -149,6 +149,13 @@ _CURVATURE_CONST_TOL = 1e-3
 _ULP_GRID_SNAP_TOL = 1e-6
 _FOV_MAX_HALF_SLAB_CLIP_FRAC = 0.45
 _FOV_MAX_SLAB_EXCURSION_MM = 3.5
+_MAX_ARC_STEP_3D_REL_TOL = 0.05
+_MAX_ARC_TOTAL_3D_REL_TOL = 0.05
+_MIN_ARC_3D_TAN_COS = math.cos(math.radians(28.0))
+_MIN_NONCOLLINEAR_BOW_RATIO = 0.20
+_MAX_CURVED_STEP_TURN_RAD = math.radians(45.0)
+_MAX_CURVED_TOTAL_TURN_RAD = math.radians(260.0)
+_MAX_CURVED_TURN_REVERSAL_RAD = math.radians(35.0)
 _GL_NODES_16, _GL_WEIGHTS_16 = np.polynomial.legendre.leggauss(16)
 
 
@@ -610,6 +617,71 @@ def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[floa
     return volume.data, aff, spacing
 
 
+def _validate_arch_arc_length_consistency(
+    s_arr: np.ndarray,
+    pts: np.ndarray,
+    tans: np.ndarray,
+    arc_len: float,
+) -> None:
+    """Verify ``sample_s_mm`` & ``sample_tangents_lps`` match physical 3D polyline segments (SO(3)-invariant)."""
+    ds = np.diff(s_arr)
+    seg_3d = np.diff(pts, axis=0)
+    seg_3d_norms = np.linalg.norm(seg_3d, axis=1)
+    if np.any(seg_3d_norms <= _GEOM_EPS):
+        raise PanoError("arch.sample_s_mm: sample_points_lps has zero-length 3D segment")
+    tol_3d = np.maximum(1e-4, _MAX_ARC_STEP_3D_REL_TOL * ds)
+    total_3d = float(np.sum(seg_3d_norms))
+    seg_3d_dirs = seg_3d / seg_3d_norms[:, None]
+    if (
+        np.any(np.abs(ds - seg_3d_norms) > tol_3d)
+        or abs(arc_len - total_3d) > max(1e-3, _MAX_ARC_TOTAL_3D_REL_TOL * arc_len)
+        or np.any(np.sum(seg_3d_dirs * tans[:-1], axis=1) < _MIN_ARC_3D_TAN_COS)
+        or np.any(np.sum(seg_3d_dirs * tans[1:], axis=1) < _MIN_ARC_3D_TAN_COS)
+    ):
+        raise PanoError(
+            "arch.sample_s_mm / sample_tangents_lps inconsistent with 3D polyline segment lengths "
+            "(trạm độ dài cung không khớp / không đồng hướng tiếp tuyến 3D)"
+        )
+
+
+def _validate_arch_polyline_turning(
+    pts: np.ndarray,
+    seg_xy_dirs: np.ndarray,
+    *,
+    check_reversal: bool = True,
+) -> None:
+    """Enforce non-self-intersection plus per-step & total turning limits on axial/3D polylines."""
+    if _has_nonadjacent_2d_segment_intersection(pts[:, :2]):
+        raise PanoError("arch: self-intersecting axial sample polyline")
+    adj_dots = np.clip(np.sum(seg_xy_dirs[:-1] * seg_xy_dirs[1:], axis=1), -1.0, 1.0)
+    adj_cross = (
+        seg_xy_dirs[:-1, 0] * seg_xy_dirs[1:, 1]
+        - seg_xy_dirs[:-1, 1] * seg_xy_dirs[1:, 0]
+    )
+    dtheta = np.arctan2(adj_cross, adj_dots)
+    abs_dtheta = np.abs(dtheta)
+    if float(np.max(abs_dtheta)) > _MAX_CURVED_STEP_TURN_RAD:
+        raise PanoError("arch: excessive per-step axial turn angle (zig-zag or kinked polyline)")
+    if float(np.sum(abs_dtheta)) > _MAX_CURVED_TOTAL_TURN_RAD:
+        raise PanoError("arch: excessive total axial turning variation (zig-zag or folded polyline)")
+    if check_reversal:
+        cum_theta = np.concatenate(([0.0], np.cumsum(dtheta)))
+        max_reversal_rad = float(np.max(np.maximum.accumulate(cum_theta) - cum_theta))
+        if max_reversal_rad > _MAX_CURVED_TURN_REVERSAL_RAD:
+            raise PanoError("arch: axial polyline folds backward (S-fold / hairpin inflection)")
+    seg_3d = np.diff(pts, axis=0)
+    seg_3d_norms = np.linalg.norm(seg_3d, axis=1)
+    if np.all(seg_3d_norms > _GEOM_EPS):
+        seg_3d_dirs = seg_3d / seg_3d_norms[:, None]
+        dtheta_3d = np.arccos(
+            np.clip(np.sum(seg_3d_dirs[:-1] * seg_3d_dirs[1:], axis=1), -1.0, 1.0)
+        )
+        if float(np.max(dtheta_3d)) > _MAX_CURVED_STEP_TURN_RAD:
+            raise PanoError("arch: excessive per-step 3D turn angle (3D zig-zag or kinked polyline)")
+        if float(np.sum(dtheta_3d)) > _MAX_CURVED_TOTAL_TURN_RAD:
+            raise PanoError("arch: excessive total 3D turning variation (3D zig-zag or folded polyline)")
+
+
 def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> ArchCurve:
     """Strictly validate an :class:`ArchCurve` instance before sampling or projection."""
     if not isinstance(arch, ArchCurve):
@@ -685,13 +757,16 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
     u_ax = chord_xy / chord_xy_len
     if k >= 3:
         origin_ax = 0.5 * (pts[0, :2] + pts[-1, :2])
-        bow_ax = np.mean(pts[1:-1, :2] - origin_ax[None, :], axis=0)
-        bow_ax_perp = bow_ax - float(np.dot(bow_ax, u_ax)) * u_ax
+        rel_xy = pts[1:-1, :2] - origin_ax[None, :]
+        rel_perp = rel_xy - (rel_xy @ u_ax)[:, None] * u_ax
+        max_perp_len = float(np.max(np.linalg.norm(rel_perp, axis=1)))
+        bow_ax_perp = np.mean(rel_perp, axis=0)
         bow_ax_len = float(np.linalg.norm(bow_ax_perp))
     else:
+        max_perp_len = 0.0
         bow_ax_perp = np.zeros(2, dtype=np.float64)
         bow_ax_len = 0.0
-    if k < 3 or not np.isfinite(bow_ax_len) or bow_ax_len <= _GEOM_EPS:
+    if k < 3 or not np.isfinite(max_perp_len) or max_perp_len <= _GEOM_EPS:
         if not allow_collinear:
             raise PanoError("arch: collinear axial sample points")
         if not np.all(seg_xy @ u_ax > _GEOM_EPS):
@@ -702,14 +777,26 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
             raise PanoError(
                 "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
             )
+        if k >= 3:
+            _validate_arch_polyline_turning(pts, seg_xy_dirs)
+        _validate_arch_arc_length_consistency(s_arr, pts, tans, arc_len)
         return arch
+    if not np.isfinite(bow_ax_len) or bow_ax_len <= _GEOM_EPS:
+        _validate_arch_polyline_turning(pts, seg_xy_dirs)
+        raise PanoError(
+            "arch: non-collinear axial polyline has zero net anterior bow (zig-zag or S-wave oscillation)"
+        )
     a_ax = bow_ax_perp / bow_ax_len
     if float(a_ax[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
         raise PanoError(
             "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
         )
-    if _has_nonadjacent_2d_segment_intersection(pts[:, :2]):
-        raise PanoError("arch: self-intersecting axial sample polyline")
+    _validate_arch_polyline_turning(pts, seg_xy_dirs)
+    if bow_ax_len < _MIN_NONCOLLINEAR_BOW_RATIO * max_perp_len:
+        raise PanoError(
+            "arch: non-collinear axial polyline lacks consistent unidirectional anterior bow (S-wave oscillation)"
+        )
+    _validate_arch_arc_length_consistency(s_arr, pts, tans, arc_len)
     return arch
 
 
