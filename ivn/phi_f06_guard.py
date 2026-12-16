@@ -95,41 +95,56 @@ DICOM_FORBIDDEN_IDENTIFIER_TAGS: FrozenSet[str] = frozenset(
     }
 )
 
-# Forbidden Unicode general categories: control, format/bidi, line/para sep, surrogate, private, unassigned.
-_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+# Forbidden Unicode general categories: control, format/bidi, line/para sep, surrogate, private, unassigned,
+# plus enclosing (Me) and spacing combining (Mc) marks (Vietnamese uses strictly Mn combining marks).
+_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 
 # Unicode dash/minus variants normalized to ASCII '-'.
 _DASH_MAP: Dict[int, str] = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 
-# Cyrillic/Greek homoglyph map (never touches Latin / Vietnamese code points).
+# Cyrillic/Greek/IPA homoglyph map (never touches standard Latin / Vietnamese code points).
 _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
     {
+        # Cyrillic uppercase
         "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
         "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
         "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
         "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0500": "D", "\u04c0": "I",
+        # Cyrillic lowercase
         "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
-        "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k",
-        "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u0455": "s",
-        "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u0458": "j",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+        "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        # Greek uppercase
         "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
         "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
         "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
         "\u03a5": "Y", "\u03a7": "X",
-        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
-        "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
-        "\u03c7": "x",
+        # Greek lowercase
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        # IPA / Latin-extended lookalikes
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
     }
 )
 
-# Strict ISO-8601 UTC timestamp pattern (ASCII digits only; validated with real calendar datetime check).
+# Strict ISO-8601 UTC timestamp pattern (ASCII digits only, Z or +00:00, real calendar check).
 _ISO_UTC_RE = re.compile(
     r"^(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})T"
     r"(?P<h>[0-9]{2}):(?P<mi>[0-9]{2}):(?P<s>[0-9]{2})"
     r"(?:\.(?P<frac>[0-9]{1,9}))?"
-    r"(?:Z|[+-]00:00)$"
+    r"(?:Z|\+00:00)$"
+)
+# Broader ISO-like timestamp shape so malformed dates or non-UTC offsets fail closed under allow_iso_utc=True.
+_ISO_CANDIDATE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
 )
 
 # CamelCase splitter for token-level inspection.
@@ -138,8 +153,8 @@ _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 # Non-alphanumeric separator stripper for Pass B (obfuscated multi-letter markers).
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
 
-# Digit separator stripper for >= 9 digit run detection (NO upper digit cap).
-_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|]+")
+# Digit separator stripper for >= 9 digit run detection (NO upper digit cap, includes comma).
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
 
 # Build DICOM PS3.15 tag regexes mechanically from DICOM_FORBIDDEN_IDENTIFIER_TAGS (Pass A & Pass B).
@@ -212,12 +227,15 @@ _PHI_RAW_MARKER_RE = re.compile(
     r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
     r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
     r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
     r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
     r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])bn(?:$|[\W_0-9])"
-    r"|bn(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
+    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
 )
@@ -231,14 +249,15 @@ _PHI_STRIPPED_MARKER_RE = re.compile(
     r"|medicalrecord|nationalid|accessionnumber|accessionnum"
     r"|studyinstanceuid|seriesinstanceuid|studyid"
     r"|passport|bhyt"
-    r"|benhnhan|hovaten|hoten|ngaysinh|diachi"
+    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
     r"|email|phone|address"
     r")"
 )
 
 # Pass A: F06 quantitative bone density / uncalibrated CBCT HU claims (raw & NFD-folded tokens).
-# Preserves clean clinical/Vietnamese labels ("ARCH-U1", "QUAD-1", "thu_nghiem_1", "chu_vi_1",
-# "huấn_luyện_mô_hình", "huan_luyen_mo_hinh", "adobe", "3D") — never matches lowercase (?<=[a-z])hu!
+# Preserves clean clinical/Vietnamese labels ("ARCH-U1", "QUAD-1", "QUAD_1", "ID_1", "CAD_2",
+# "SITE_ID_4", "MOD_1", "END_4", "SEED_2", "BUILD_1", "GRID_3", "FIELD_1", "record", "coord",
+# "accord", "thu_nghiem_1", "chu_vi_1", "huấn_luyện_mô_hình", "adobe", "3D").
 _F06_RAW_RE = re.compile(
     r"(?:"
     r"hounsfield"
@@ -263,8 +282,8 @@ _F06_RAW_RE = re.compile(
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[\s_./-]{0,3}v(?![^\W\d_])"
     r"|g[._]v(?![^\W_])"
     r"|gv[\s_.-]*(?:\d+|mean|min|max|avg|std|med|val)"
-    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-4](?![^\W_])"
-    r"|d[._/]{0,2}[1-4](?![^\W_])"
+    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-5](?![^\W_])"
+    r"|(?<=[A-Za-z])d[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
 )
@@ -277,10 +296,12 @@ _F06_STRIPPED_RE = re.compile(
     r"|lekholm"
     r"|zarb"
     r"|grayvalue|greyvalue"
-    r"|bonedensity"
+    r"|density"
     r"|matdoxuong|matdodinhluong"
+    r"|cort"
     r"|trabec"
     r"|mineral"
+    r"|bmd"
     r"|calibrated"
     r")"
 )
@@ -312,13 +333,21 @@ def _is_strict_iso_utc(text: str) -> bool:
 
 
 def _fold_diacritics_ascii(text: str) -> str:
-    """Apply confusable mapping, NFKC, NFD combining-mark strip, đ/Đ -> d/D, and dash normalization."""
+    """Apply confusable mapping, NFKC, NFD combining-mark strip (Mn/Mc/Me), đ/Đ -> d/D, and dash normalization."""
     mapped = text.translate(_CONFUSABLE_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped)
     nfd = unicodedata.normalize("NFD", nfkc)
-    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
     return no_marks.translate(_DASH_MAP)
+
+
+def _has_non_latin_script_letter(text: str) -> bool:
+    """Detect non-Latin script letters (e.g., Greek/Cyrillic/etc. homoglyph spoofs); all ASCII & Vietnamese are LATIN."""
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
 
 
 def _has_forbidden_unicode(text: str) -> bool:
@@ -395,12 +424,16 @@ def _validate_clean_identifier_impl(
     if allow_dicom_geometry_keys and value in DICOM_GEOMETRY_ALLOWLIST_KEYS:
         return value
 
-    # Exact valid strict ISO-8601 UTC timestamp exemption when explicitly opted in.
-    if allow_iso_utc and _is_strict_iso_utc(value):
-        return value
+    # Strict ISO-8601 UTC handling when opted in: accept valid UTC (Z or +00:00), fail closed on
+    # malformed calendar dates (e.g. 2026-02-30T00:00:00Z) or non-UTC offsets (e.g. +07:00).
+    nfkc_dash = nfkc.translate(_DASH_MAP)
+    if allow_iso_utc:
+        if _is_strict_iso_utc(value):
+            return value
+        if _ISO_CANDIDATE_RE.match(value) or _ISO_CANDIDATE_RE.match(nfkc_dash):
+            raise PhiF06GuardError(f"{safe_field}: INVALID_ISO_UTC_TIMESTAMP")
 
     # Prepare Pass A (normalized raw + NFD-folded + CamelCase-split) and Pass B (case-folded separator-stripped).
-    nfkc_dash = nfkc.translate(_DASH_MAP)
     folded = _fold_diacritics_ascii(value)
     camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _SEP_STRIP_RE.sub("", folded.lower())
@@ -454,6 +487,10 @@ def _validate_clean_identifier_impl(
     if _PHI_SLASH_PATH_RE.search(nfkc_dash) or _PHI_SLASH_PATH_RE.search(folded):
         raise PhiF06GuardError(f"{safe_field}: PHI_PATH_DETECTED")
 
+    # 8. Reject any remaining non-Latin script letters (homoglyph / script-mixing defense-in-depth).
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise PhiF06GuardError(f"{safe_field}: FORBIDDEN_UNICODE_CATEGORY")
+
     return value
 
 
@@ -486,6 +523,7 @@ def validate_clean_nested_payload(
     max_depth: int = 32,
     max_nodes: int = 10_000,
     allow_dicom_geometry_keys: bool = True,
+    allow_iso_utc: bool = True,
 ) -> None:
     """Recursively validate a nested JSON-compatible payload against PHI/F06/type/DoS attacks.
 
@@ -497,7 +535,7 @@ def validate_clean_nested_payload(
         raise PhiF06GuardError("payload: MAX_DEPTH_EXCEEDED")
     if type(max_nodes) is not int or max_nodes < 1:
         raise PhiF06GuardError("payload: MAX_NODES_EXCEEDED")
-    if type(allow_dicom_geometry_keys) is not bool:
+    if type(allow_dicom_geometry_keys) is not bool or type(allow_iso_utc) is not bool:
         raise PhiF06GuardError("payload: INVALID_PAYLOAD_TYPE")
 
     stack: List[Tuple[object, int, str]] = [(obj, 0, "payload")]
@@ -529,7 +567,7 @@ def validate_clean_nested_payload(
                 field_name=path,
                 ascii_only=False,
                 max_len=128,
-                allow_iso_utc=False,
+                allow_iso_utc=allow_iso_utc,
                 allow_dicom_geometry_keys=allow_dicom_geometry_keys,
             )
             continue
@@ -575,23 +613,34 @@ def validate_strict_dataclass_dict(
     expected_fields: FrozenSet[str],
     *,
     label: str = "qc",
+    expected_type: object = None,
 ) -> Dict[str, object]:
-    """Enforce exact plain ``dict``, exact ``str`` keys, and exact expected field set on a dataclass.
+    """Enforce exact plain ``dict``, exact ``str`` keys, no descriptor shadowing, and exact field set.
 
-    Closes ``EvilStr`` ``__dict__`` key spoofing and extra/missing attribute injection with zero echo.
+    Closes ``EvilStr`` ``__dict__`` key spoofing, subclass ``@property``/descriptor field
+    shadowing, and extra/missing attribute injection with zero echo.
     """
     safe_lbl = _safe_label(label, "qc")
     if type(expected_fields) is not frozenset or not all(type(k) is str for k in expected_fields):
         raise PhiF06GuardError(f"{safe_lbl}: INVALID_DATACLASS_DICT")
+    if expected_type is not None:
+        if not isinstance(expected_type, type) or type(inst) is not expected_type:
+            raise PhiF06GuardError(f"{safe_lbl}: INVALID_DATACLASS_DICT")
     if not (dataclasses.is_dataclass(inst) and not isinstance(inst, type)):
         raise PhiF06GuardError(f"{safe_lbl}: INVALID_DATACLASS_DICT")
 
     for base in type(inst).__mro__:
         if base is object:
             break
-        desc = base.__dict__.get("__dict__")
+        cls_dict = base.__dict__
+        desc = cls_dict.get("__dict__")
         if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
             raise PhiF06GuardError(f"{safe_lbl}: INVALID_DATACLASS_DICT")
+        for fname in expected_fields:
+            if fname in cls_dict:
+                attr_obj = cls_dict[fname]
+                if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
+                    raise PhiF06GuardError(f"{safe_lbl}: INVALID_DATACLASS_DICT")
 
     try:
         raw_dict = object.__getattribute__(inst, "__dict__")

@@ -158,6 +158,15 @@ def test_02a_rejects_non_str_and_evil_str_subclasses(bad_obj: Any) -> None:
         ("SITE\ue00046", "FORBIDDEN_UNICODE_CATEGORY"),  # Private Use Co
         ("SITE\u037846", "FORBIDDEN_UNICODE_CATEGORY"),  # Unassigned Cn
         ("SITE\ud80046", "FORBIDDEN_UNICODE_CATEGORY"),  # Surrogate Cs
+        ("1\u20dd23456789", "FORBIDDEN_UNICODE_CATEGORY"),  # Enclosing mark Me
+        ("1\u090323456789", "FORBIDDEN_UNICODE_CATEGORY"),  # Spacing combining mark Mc
+        ("D\u20ddO\u20ddB=20000101", "FORBIDDEN_UNICODE_CATEGORY"),  # Me split DOB
+        ("M\u20ddR\u20ddN=8899", "FORBIDDEN_UNICODE_CATEGORY"),      # Me split MRN
+        ("H\u20ddU", "FORBIDDEN_UNICODE_CATEGORY"),                  # Me split HU
+        ("D\u20dd2", "FORBIDDEN_UNICODE_CATEGORY"),                  # Me split D2
+        ("G\u20ddV_850", "FORBIDDEN_UNICODE_CATEGORY"),              # Me split GV
+        ("SITE_\u03b146", "FORBIDDEN_UNICODE_CATEGORY"),             # Greek script mixing
+        ("IMP_\u043646", "FORBIDDEN_UNICODE_CATEGORY"),              # Cyrillic script mixing
     ],
 )
 def test_02b_rejects_whitespace_length_and_all_forbidden_unicode_categories_zero_echo(
@@ -265,8 +274,27 @@ _ADVERSARIAL_PHI_PAYLOADS: List[Tuple[str, Tuple[str, ...]]] = [
     ("file://localhost/secret.dcm", ("secret.dcm",)),
     ("\\\\server\\share\\patient.stl", ("server", "patient.stl")),
     ("sub/dir/file", ("sub/dir/file",)),
-    # Cyrillic homoglyph PHI spoof
+    # Cyrillic / Greek homoglyph PHI spoofs
     ("\u0420atientName", ("atientName",)),
+    ("pa\u03c4ient", ("pa\u03c4ient",)),
+    ("patie\u03b7t", ("patie\u03b7t",)),
+    # AUDIT-V2105 P1-2: Vietnamese Số điện thoại / Căn cước / Chứng minh (NFC & NFD)
+    ("S\u1ed1 \u0111i\u1ec7n tho\u1ea1i", ("tho\u1ea1i",)),
+    ("So\u0302\u0301 die\u0323\u0302n thoa\u0323i", ("thoa\u0323i",)),
+    ("S\u1ed1 \u0111i\u1ec7n tho\u1ea1i: 12345", ("12345",)),
+    ("So_dien_thoai=555", ("dien_thoai", "555")),
+    ("Can_cuoc_012345", ("Can_cuoc", "012345")),
+    ("Chung_minh_012345", ("Chung_minh", "012345")),
+    # AUDIT-V2105 P1-2: Dotted / underscored short PII markers
+    ("D.O.B=20000101", ("20000101",)),
+    ("D_O_B=20000101", ("20000101",)),
+    ("M.R.N=88991", ("88991",)),
+    ("M_R_N:88991", ("88991",)),
+    ("C.C.C.D=12345678", ("12345678",)),
+    ("C_M_N_D=12345678", ("12345678",)),
+    ("S.S.N=12345678", ("12345678",)),
+    ("S.D.T=0912345", ("0912345",)),
+    ("B.N=Nguyen", ("Nguyen",)),
 ]
 
 
@@ -322,6 +350,7 @@ def test_04_blocks_every_case_store_dicom_ps315_identifier_tag_raw_and_obfuscate
         "IMP-1234567890123",
         "(123) 456 7890",
         "1\u030123456789",  # combining-mark digit-run split attack
+        "1,2,3,4,5,6,7,8,9",  # comma-grouped 9-digit run (AUDIT-V2105 P1-2)
         "2026-04-12T10:30:00.123456Z",  # rejected when allow_iso_utc=False!
     ],
 )
@@ -338,16 +367,21 @@ def test_06_allow_iso_utc_accepts_only_valid_strict_utc_timestamps() -> None:
         "2026-04-12T10:30:00Z",
         "2026-04-12T10:30:00.123456Z",
         "2026-04-12T10:30:00+00:00",
-        "2026-04-12T10:30:00.5-00:00",
+        "2026-04-12T10:30:00.5+00:00",
     ):
         assert validate_clean_identifier(ok_ts, field_name="assessed_at", allow_iso_utc=True) == ok_ts
 
-    # Invalid calendar dates, non-UTC offsets, or trailing PHI MUST still fail closed.
+    # Invalid calendar dates (even WITHOUT fractional seconds!), non-UTC offsets, or trailing PHI fail closed.
     for bad_ts in (
+        "2026-02-30T00:00:00Z",
         "2026-02-30T10:30:00.123456Z",
+        "9999-99-99T99:99:99Z",
         "9999-99-99T99:99:99.123456Z",
-        "\u0662\u0660\u0662\u0666-\u0660\u0664-\u0661\u0662T\u0661\u0660:\u0663\u0660:\u0660\u0660.\u0661\u0662\u0663\u0664\u0665\u0666Z",
+        "2026-01-01T00:00:00+07:00",
         "2026-04-12T10:30:00.123456+07:00",
+        "2026-04-12T10:30:00-00:00",
+        "2026-04-12T10:30:00",
+        "\u0662\u0660\u0662\u0666-\u0660\u0664-\u0661\u0662T\u0661\u0660:\u0663\u0660:\u0660\u0660.\u0661\u0662\u0663\u0664\u0665\u0666Z",
         "2026-04-12T10:30:00Z_PatientName",
         "2026-04-12T10:30:00Z_123456789",
     ):
@@ -395,17 +429,23 @@ _ADVERSARIAL_F06_PAYLOADS: List[str] = [
     "D2",
     "D3",
     "D4",
+    "D5",
+    "D-5",
+    "D_5",
     "D.1",
     "D.2",
     "D.3",
     "D.4",
+    "D.5",
     "D__2",
     "D - 2",
     "D. 2",
     "D/2",
+    "D/5",
     "SITED2",
     "SITEd2",
-    "SITED_2",
+    "CRNd2",
+    "SITED5",
     "Misch",
     "Misch_D2",
     "SITEMISCH",
@@ -443,6 +483,14 @@ _ADVERSARIAL_F06_PAYLOADS: List[str] = [
     "SITE_CALIBRATED",
     "\u041d_U",  # Cyrillic H homoglyph
     "\u041dU_850",
+    # AUDIT-V2105 P1-3: dot-spaced F06 & Greek/Cyrillic/IPA homoglyphs
+    "d.e.n.s.i.t.y",
+    "c.o.r.t",
+    "b.m.d",
+    "H\u03bfu\u03b7sfield_850",
+    "850g\u03bd",
+    "850\u0261v",
+    "\u05012",
 ]
 
 
@@ -469,6 +517,20 @@ _CLEAN_ALLOWLIST_LABELS: List[str] = [
     "SITE_LOWER_36",
     "ARCH-U1",
     "QUAD-1",
+    # AUDIT-V2105 P1-1: all 10 clean technical IDs ending in D/d + separator + digit + record/coord/accord
+    "QUAD_1",
+    "ID_1",
+    "CAD_2",
+    "SITE_ID_4",
+    "MOD_1",
+    "END_4",
+    "SEED_2",
+    "BUILD_1",
+    "GRID_3",
+    "FIELD_1",
+    "record",
+    "coord",
+    "accord",
     "FDI-16",
     "Site-11.A",
     "3D",
@@ -514,9 +576,25 @@ def test_09_nested_payload_validation_dicom_keys_evil_subclasses_depth_and_dos()
         "note_vi": "vùng bên:1",
         "image_position_patient_mm": [12.5, -4.0, 31.25],
         "image_orientation_patient": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        "meta": {"ok": True, "count": 3, "empty": None, "tags": ("Guide-16", "thu_nghiem_1", "adobe")},
+        "meta": {
+            "ok": True,
+            "count": 3,
+            "empty": None,
+            "assessed_at": "2026-04-12T10:00:00.123456Z",
+            "tags": ("Guide-16", "thu_nghiem_1", "adobe", "QUAD_1", "SITE_ID_4"),
+        },
     }
-    validate_clean_nested_payload(clean_payload, allow_dicom_geometry_keys=True)
+    validate_clean_nested_payload(clean_payload, allow_dicom_geometry_keys=True, allow_iso_utc=True)
+
+    # P2-2: nested payload rejects invalid/non-UTC ISO timestamps when allow_iso_utc=True,
+    # and rejects fractional UTC timestamps when allow_iso_utc=False.
+    for bad_nested_ts in ("2026-02-30T00:00:00Z", "2026-01-01T00:00:00+07:00"):
+        with pytest.raises(PhiF06GuardError) as exc_nts:
+            validate_clean_nested_payload({"assessed_at": bad_nested_ts}, allow_iso_utc=True)
+        assert "INVALID_ISO_UTC_TIMESTAMP" in str(exc_nts.value)
+        assert bad_nested_ts not in str(exc_nts.value)
+    with pytest.raises(PhiF06GuardError):
+        validate_clean_nested_payload({"assessed_at": "2026-04-12T10:00:00.123456Z"}, allow_iso_utc=False)
 
     # Disabling allow_dicom_geometry_keys rejects image_position_patient_mm / image_orientation_patient.
     for dkey in ("image_position_patient_mm", "image_orientation_patient"):
@@ -638,6 +716,45 @@ def test_10_strict_dataclass_dict_blocks_evil_str_keys_and_injected_fields_zero_
         @property
         def __dict__(self):  # type: ignore[override]
             return {"status": "PASS", "score": 1.0, "reasons": ()}
+
+    # P2-1: Subclass @property or custom descriptor shadowing an expected field MUST fail closed.
+    @dataclass(frozen=True)
+    class _ShadowPropQC(_SampleQC):
+        @property
+        def status(self) -> str:  # type: ignore[override]
+            return "PatientName=Nguyen"
+
+    class _NonDataDesc:
+        def __get__(self, obj: Any, objtype: Any = None) -> str:
+            return "PatientName=Nguyen"
+
+    @dataclass(frozen=True)
+    class _ShadowNonDataQC(_SampleQC):
+        status = _NonDataDesc()  # type: ignore[assignment]
+
+    sh_prop = _ShadowPropQC.__new__(_ShadowPropQC)
+    object.__setattr__(sh_prop, "__dict__", {"status": "PASS", "score": 1.0, "reasons": ()}) if False else None
+    sh_raw = object.__getattribute__(sh_prop, "__dict__")
+    sh_raw.update({"status": "PASS", "score": 1.0, "reasons": ()})
+    with pytest.raises(PhiF06GuardError) as exc_sh1:
+        validate_strict_dataclass_dict(sh_prop, expected, label="sample_qc")
+    assert "INVALID_DATACLASS_DICT" in str(exc_sh1.value)
+    assert "Nguyen" not in str(exc_sh1.value)
+
+    sh_nd = _ShadowNonDataQC.__new__(_ShadowNonDataQC)
+    object.__getattribute__(sh_nd, "__dict__").update({"status": "PASS", "score": 1.0, "reasons": ()})
+    with pytest.raises(PhiF06GuardError) as exc_sh2:
+        validate_strict_dataclass_dict(sh_nd, expected, label="sample_qc")
+    assert "INVALID_DATACLASS_DICT" in str(exc_sh2.value)
+
+    # expected_type exact match rejects subclasses even without shadowing
+    @dataclass(frozen=True)
+    class _SubQC(_SampleQC):
+        pass
+
+    assert validate_strict_dataclass_dict(ok, expected, label="sample_qc", expected_type=_SampleQC) == d
+    with pytest.raises(PhiF06GuardError):
+        validate_strict_dataclass_dict(_SubQC("PASS", 1.0, ()), expected, label="sample_qc", expected_type=_SampleQC)
 
     for bad_inst in (None, _SampleQC, _SpoofedDictDC(), {"status": "PASS", "score": 1.5, "reasons": ()}, "PASS"):
         with pytest.raises(PhiF06GuardError):
