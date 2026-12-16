@@ -56,6 +56,7 @@ def shell(monkeypatch, tmp_path):
     guide.pose_provider = session.current_real_pose
     guide.ios_provider = lambda: model
     guide.output_dir_provider = lambda: tmp_path
+    guide.actor_provider = lambda: "BS. Minh"
     guide._preview_future = guide._preview_inputs = guide.last_preview = guide.preview_node = None
     guide._preview_timer, guide.preview_button, guide.status = Mock(), Mock(), Mock()
     guide.export_button, guide._place = Mock(), Mock()
@@ -63,10 +64,10 @@ def shell(monkeypatch, tmp_path):
     guide._registered_mesh = lambda: ()
     guide._opt = lambda _, default: default
     guide.refresh()
-    view.prosthetic_panel = ProstheticPanel(session, lambda: "", lambda: None, guide.ios_provider)
-    edit = view.implant_edit_panel = ImplantEditPanel(session, lambda: "", view._on_pose_change)
+    view.prosthetic_panel = ProstheticPanel(session, lambda: "BS. Minh", lambda: None, guide.ios_provider)
+    edit = view.implant_edit_panel = ImplantEditPanel(session, lambda: "BS. Minh", view._on_pose_change)
     edit._bundle_ref = session.demo_bundle
-    edit.editor = PlacementEditor(None, session.gate, session.current_real_pose(), actor_provider=lambda: "",
+    edit.editor = PlacementEditor(None, session.gate, session.current_real_pose(), actor_provider=lambda: "BS. Minh",
                                   step_available=session.step_available, preview_only=True,
                                   timer_factory=Mock, on_change=edit._on_editor_change)
     monkeypatch.setitem(sys.modules, "qt", NS())
