@@ -40,9 +40,14 @@ _POSIX_ROOTS = (
     "patients",
     "cases",
 )
+_APOSTROPHE_IN_PATH = (
+    r"(?<=[A-Za-z0-9\u00C0-\u1EFF])'"
+    r"(?=[A-Za-z0-9_\u00C0-\u1EFF]|[\\/][A-Za-z0-9_\u00C0-\u1EFF]|[ \t]+[A-Za-z0-9\u00C0-\u1EFF])"
+)
 _PATH_PREFIX_PAT = (
-    r"(?:file://)?(?:"
-    r"[A-Za-z]:[\\/]+"
+    r"(?:"
+    r"(?i:(?<![A-Za-z0-9])file://(?:/+[A-Za-z][:|][\\/]+|/+|[^/\s\r\n\"'<>|]+/))"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+"
     r"|\\\\+[^\\/\s\r\n\"'<>|]+[\\/]+"
     r"|(?<![A-Za-z0-9_:])//[^/\s\r\n\"'<>|]+/"
     r"|/(?:" + "|".join(_POSIX_ROOTS) + r")(?=/)"
@@ -50,10 +55,15 @@ _PATH_PREFIX_PAT = (
     r")"
 )
 _QUOTED_PATH_TOKEN_RE = re.compile(
-    r"(?:\"" + _PATH_PREFIX_PAT + r"[^\"\r\n]*\"|'" + _PATH_PREFIX_PAT + r"[^'\r\n]*')"
+    r"(?:\""
+    + _PATH_PREFIX_PAT
+    + r"[^\"\r\n]*\"|'"
+    + _PATH_PREFIX_PAT
+    + r"(?:[^'\r\n]|(?<=[A-Za-z0-9\u00C0-\u1EFF])'"
+    r"(?=[A-Za-z0-9_\u00C0-\u1EFF\\/]|[ \t]+[A-Za-z0-9\u00C0-\u1EFF][^'\r\n]*[\\/]))*')"
 )
 _PATH_TOKEN_RE = re.compile(
-    _PATH_PREFIX_PAT + r"(?:(?!:\s)[^\r\n\"'<>|;\]}])*"
+    _PATH_PREFIX_PAT + r"(?:(?!:\s)(?:[^\r\n\"'<>|;\]}]|" + _APOSTROPHE_IN_PATH + r"))*"
 )
 
 

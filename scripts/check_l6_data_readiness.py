@@ -110,7 +110,7 @@ def _safe_round(value: Any, digits: int = 6) -> Optional[float]:
     return round(fval, digits)
 
 
-def _read_strict_json(path: Path) -> Dict[str, Any]:
+def _read_strict_json(path: Path, *, allow_list: bool = False) -> Any:
     def _no_dup(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         for k, v in pairs:
@@ -134,6 +134,8 @@ def _read_strict_json(path: Path) -> Dict[str, Any]:
         parse_constant=_reject_const,
         parse_float=_finite_float,
     )
+    if allow_list and isinstance(raw, list):
+        return raw
     if not isinstance(raw, dict):
         raise ValueError("ROOT_NOT_OBJECT")
     return raw
@@ -947,8 +949,7 @@ def _load_margin_points_and_params(path: Path) -> Tuple[Any, Dict[str, Any]]:
             pts = np.asarray(z[key], dtype=np.float64)
         return pts, {}
 
-    raw_text = path.read_text(encoding="utf-8-sig")
-    parsed = json.loads(raw_text)
+    parsed = _read_strict_json(path, allow_list=True)
     if isinstance(parsed, list):
         return np.asarray(parsed, dtype=np.float64), {}
     if isinstance(parsed, dict):

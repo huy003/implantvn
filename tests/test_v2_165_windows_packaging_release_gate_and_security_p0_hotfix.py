@@ -982,3 +982,347 @@ def test_audit_p2_4_launch_implantvn_bat_version_parser_parity_and_binary_invari
     k_stable = bat_candidate_key("Slicer 5.8.1")
     assert k_old is not None and k_new is not None and k_stable is not None
     assert k_old < k_new < k_stable
+
+
+# ---------------------------------------------------------------------------
+# AUDIT_V2165R.md Round-3 Closure Suite (P0-1, P0-2, P1-1, P1-2, P2-1..P2-3)
+# ---------------------------------------------------------------------------
+def test_audit_r3_p0_1_single_line_path_plus_phi_apostrophe_and_file_uri() -> None:
+    cases = [
+        (
+            r"2026-12-16 19:00:00 INFO C:\Users\clinic\ImplantVN\loader.py Loaded PatientName: NGUYEN VAN A",
+            ("clinic", "NGUYEN", "VAN A"),
+            ("<USER_HOME>", "<REDACTED_PHI>"),
+        ),
+        (
+            "[VTK] Loaded /Users/clinic/cases/cbct.nii.gz for PatientName: NGUYEN VAN A",
+            ("clinic", "cbct.nii.gz", "NGUYEN", "VAN A"),
+            ("<USER_HOME>", "<REDACTED_PHI>"),
+        ),
+        (
+            r"Error reading C:\Clinic\scan.dcm for Bệnh nhân: Nguyễn Văn A",
+            ("Clinic", "scan.dcm", "Nguyễn", "Văn A"),
+            ("<REDACTED_PATH>", "<REDACTED_PHI>"),
+        ),
+        (
+            "Failed on /Volumes/USB/scan.dcm (Họ và tên: Trần Thị B)",
+            ("USB", "scan.dcm", "Trần", "Thị B"),
+            ("<REDACTED_PATH>", "<REDACTED_PHI>)"),
+        ),
+        (
+            "Processing /private/var/tmp/case.json - dob: 1985-04-12",
+            ("case.json", "1985-04-12"),
+            ("<REDACTED_PATH>", "<REDACTED_PHI>"),
+        ),
+        (
+            "In /Users/alice/x.py (0010,0010) Patient's Name: NGUYEN^VAN^A",
+            ("alice", "NGUYEN", "VAN^A"),
+            ("<USER_HOME>", "<REDACTED_PHI>"),
+        ),
+        (
+            r"C:\Users\Dr O'Connor\Desktop\NGUYEN_VAN_A\scan.txt",
+            ("Connor", "NGUYEN_VAN_A", "scan.txt"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"C:\Users\Doctors' Clinic\Desktop\NGUYEN_VAN_A\scan.txt",
+            ("Doctors", "Clinic", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"C:\Users\Doctors' Clinic",
+            ("Doctors", "Clinic"),
+            ("<USER_HOME>",),
+        ),
+        (
+            '{"path": "/Users/Dr O\'Connor/Clinic Data/NGUYEN_VAN_A/scan.log"}',
+            ("Connor", "Clinic Data", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            '{"dir": "/Users/Doctors\' Clinic"}',
+            ("Doctors", "Clinic"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "file://ClinicServer/Patients/NGUYEN_VAN_A/cbct.dcm",
+            ("ClinicServer", "Patients", "NGUYEN_VAN_A", "fil<"),
+            ("<REDACTED_PATH>",),
+        ),
+        (
+            "file://localhost/Users/alice/NGUYEN_VAN_A/scan.log",
+            ("alice", "NGUYEN_VAN_A", "fil<"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "file:///Users/alice/NGUYEN_VAN_A/cbct.dcm",
+            ("alice", "NGUYEN_VAN_A", "fil<"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "file:///C:/Users/Dr O'Connor/NGUYEN_VAN_A/cbct.dcm",
+            ("Connor", "NGUYEN_VAN_A", "fil<"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "Copied /Users/alice/a.txt to /Users/bob/b.txt",
+            ("alice", "bob", "a.txt", "b.txt"),
+            ("Copied <USER_HOME> to <USER_HOME>",),
+        ),
+        (
+            "Loaded /Users/clinic/loader.py — speed 10 MB/s",
+            ("clinic", "loader.py"),
+            ("Loaded <USER_HOME> — speed 10 MB/s",),
+        ),
+    ]
+    for raw, banned, required in cases:
+        out = collect_logs.sanitize_text(raw)
+        for tok in banned:
+            assert tok not in out, (tok, out, raw)
+        for req in required:
+            assert req in out, (req, out, raw)
+
+
+def test_audit_r3_p0_2_windows_utf8_bom_json_utf16_powershell_logs_and_nul_guard(
+    tmp_path: Path,
+) -> None:
+    bom_json = '\ufeff{"patient_info": {"first": "NGUYEN", "last": "VAN A"}, "address": "123 Le Loi, Q1"}'
+    formatted = collect_logs._format_json_or_text_bytes(bom_json).decode("utf-8")
+    assert "\ufeff" not in formatted
+    for leak in ("NGUYEN", "VAN A", "123 Le Loi"):
+        assert leak not in formatted
+    assert json.loads(formatted) == {
+        "patient_info": {"first": "<REDACTED_PHI>", "last": "<REDACTED_PHI>"},
+        "address": "<REDACTED_PHI>",
+    }
+
+    repo = tmp_path / "repo"
+    (repo / "logs").mkdir(parents=True)
+    log_text = "PatientName: NGUYEN VAN A\nPhone: 090-1234567\nAddress: 123 Le Loi, Q1\n"
+    (repo / "logs" / "ps_utf16le.log").write_bytes(log_text.encode("utf-16"))
+    (repo / "logs" / "ps_utf16be.log").write_bytes(b"\xfe\xff" + log_text.encode("utf-16-be"))
+    (repo / "logs" / "nobom_utf16le.log").write_bytes(log_text.encode("utf-16-le"))
+    (repo / "logs" / "utf32le.log").write_bytes(b"\xff\xfe\x00\x00" + log_text.encode("utf-32-le"))
+    (repo / "logs" / "ps_bom.json").write_bytes(bom_json.encode("utf-8"))
+    (repo / "logs" / "ps_utf16.json").write_bytes(bom_json.lstrip("\ufeff").encode("utf-16"))
+    (repo / "logs" / "binary_nul.log").write_bytes(b"\x00\x01\x02PatientName: NGUYEN VAN A\x00\xff")
+
+    ws_utf16 = tmp_path / "ws_utf16.json"
+    ws_utf16.write_bytes(
+        '{"os": "Windows-11", "patient_name": "NGUYEN VAN A", "home_address": "123 Le Loi"}'.encode("utf-16")
+    )
+    pytest_utf16 = tmp_path / "pytest_utf16.log"
+    pytest_utf16.write_bytes("FAILED C:\\Users\\Dr O'Connor\\NGUYEN_VAN_A\\test.py\n".encode("utf-16"))
+
+    res = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out",
+        workstation_report=ws_utf16,
+        pytest_log=pytest_utf16,
+    )
+    assert ("binary_nul.log", "binary_or_nul_rejected") in res["skipped"]
+
+    with zipfile.ZipFile(res["zip_path"], "r") as zf:
+        names = set(zf.namelist())
+        assert "extra/logs/binary_nul.log" not in names
+        for expected in (
+            "workstation_report.json",
+            "pytest_output.txt",
+            "extra/logs/ps_utf16le.log",
+            "extra/logs/ps_utf16be.log",
+            "extra/logs/nobom_utf16le.log",
+            "extra/logs/utf32le.log",
+            "extra/logs/ps_bom.json",
+            "extra/logs/ps_utf16.json",
+        ):
+            assert expected in names, expected
+            content = zf.read(expected).decode("utf-8")
+            assert "\x00" not in content
+            for leak in ("NGUYEN", "VAN A", "1234567", "123 Le Loi", "Connor"):
+                assert leak not in content, (expected, leak, content)
+
+
+def test_audit_r3_p1_1_dot_separated_and_suffix_phi_filenames_and_git_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert collect_logs._safe_skipped_display("/repo/logs/PATIENT.NGUYEN_VAN_A.dcm") == "<REDACTED_FILE>.dcm"
+    assert collect_logs._safe_skipped_display("/repo/logs/PATIENT.NGUYEN_VAN_A") == "<REDACTED_FILE>"
+
+    rel_no_ext = collect_logs._sanitize_rel_path_for_bundle("PATIENT.NGUYEN_VAN_A")
+    assert rel_no_ext.startswith("redacted_") and "." not in rel_no_ext and "nguyen" not in rel_no_ext.lower()
+    rel_with_ext = collect_logs._sanitize_rel_path_for_bundle("PATIENT.NGUYEN_VAN_A.log")
+    assert rel_with_ext.startswith("redacted_") and rel_with_ext.endswith(".log")
+
+    for phi_name in (
+        "PATIENT.NGUYEN_VAN_A.dcm",
+        "PATIENT.NGUYEN_VAN_A",
+        "NGUYEN_VAN_A_patient.log",
+        "BN_NGUYEN_VAN_A.log",
+        "NGUYEN_VAN_A_bn.log",
+        "patientNGUYEN.log",
+        "NGUYENPATIENT.log",
+        "nguyenPatient.log",
+    ):
+        assert collect_logs._is_phi_filename(phi_name) is True, phi_name
+
+    assert collect_logs.is_forbidden_path(Path("scan.dcm .txt"))[0] is True
+    assert collect_logs.is_forbidden_path(Path("scan.dcm."))[0] is True
+
+    repo = tmp_path / "repo"
+    (repo / "logs").mkdir(parents=True)
+    (repo / "logs" / "NGUYEN_VAN_A_patient.log").write_text("ok\n", encoding="utf-8")
+    (repo / "logs" / "BN_TRAN_THI_B.log").write_text("ok\n", encoding="utf-8")
+    (repo / "logs" / "patientPHAM_C.log").write_text("ok\n", encoding="utf-8")
+    (repo / "logs" / "PATIENT.NGUYEN_VAN_A.dcm").write_bytes(b"FAKE_DCM")
+
+    fake_status = "\n".join(
+        [
+            "A  PATIENT.NGUYEN_VAN_A",
+            "A  NGUYEN_VAN_A_patient.txt",
+            "A  BN_TRAN_THI_B.log",
+            "M  README.md",
+        ]
+    )
+
+    def fake_run_cmd(cmd, cwd, timeout=30):
+        if cmd[:2] == ["git", "rev-parse"]:
+            if "--short" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "def5678\n", "")
+            if "--abbrev-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "patient/NGUYEN_VAN_A\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "def5678901234567890\n", "")
+        if cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, fake_status + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(collect_logs, "_run_command", fake_run_cmd)
+    out_dir = tmp_path / "out"
+    assert collect_logs.main(["--repo-root", str(repo), "--out", str(out_dir)]) == 0
+    stdout = capsys.readouterr().out
+    assert "<REDACTED_FILE>.dcm" in stdout
+    for leak in ("NGUYEN_VAN_A", "nguyen_van_a", "TRAN_THI_B", "PHAM_C"):
+        assert leak not in stdout, (leak, stdout)
+
+    zips = list(out_dir.glob("*-def5678.zip"))
+    assert len(zips) == 1
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        combined = "\n".join(
+            [
+                *zf.namelist(),
+                zf.read("manifest.json").decode("utf-8"),
+                zf.read("git_commit.txt").decode("utf-8"),
+            ]
+        )
+        for leak in ("NGUYEN_VAN_A", "nguyen_van_a", "TRAN_THI_B", "PHAM_C"):
+            assert leak not in combined, (leak, combined)
+        assert "M  README.md" in zf.read("git_commit.txt").decode("utf-8")
+
+
+def test_audit_r3_p1_2_clinical_text_escaped_quotes_comma_names_vn_phones_xml_and_json_keys() -> None:
+    samples = [
+        ('{"PatientName": "NGUYEN \\"DOC\\" VAN A"}', ("NGUYEN", "DOC", "VAN A")),
+        ('Truncated: {"PatientName": "NGUYEN \\"DOC\\" VAN A"', ("NGUYEN", "DOC", "VAN A")),
+        (r'Escaped: {\"PatientName\": \"NGUYEN \\\"DOC\\\" VAN A\"}', ("NGUYEN", "DOC", "VAN A")),
+        ("PatientName: NGUYEN, VAN A", ("NGUYEN", "VAN A")),
+        ("PatientName: O'CONNOR", ("CONNOR",)),
+        ("PatientName: NGUYEN, VAN A dob: 1985-04-12", ("NGUYEN", "VAN A", "1985-04-12")),
+        (
+            "PatientName: NGUYEN VAN A dob: 1985-04-12 Phone: 090-1234567",
+            ("NGUYEN", "VAN A", "1985-04-12", "1234567"),
+        ),
+        (
+            "Call 090-1234567 or 84-901-234-567 or +84 (0)90 123 4567 or 090 - 123 - 4567",
+            ("1234567", "234-567", "123 4567", "4567"),
+        ),
+        ("Records: BN 999123 and HSBA 2026-9912", ("999123", "2026-9912")),
+        ("Address: 123 Nguyen Hue, Q1, HCMC", ("123", "Nguyen Hue", "Q1", "HCMC")),
+        ("OtherPatientNames: NGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ("(0010,0010) = NGUYEN^VAN^A", ("NGUYEN", "VAN^A")),
+        ("<PatientName>NGUYEN VAN A</PatientName>", ("NGUYEN", "VAN A")),
+        ("<Record><PatientName>NGUYEN VAN A</PatientName><Status>OK</Status></Record>", ("NGUYEN", "VAN A")),
+        (
+            '<NativeDicomModel><DicomAttribute tag="00100010" vr="PN"><Value>NGUYEN^VAN^A</Value></DicomAttribute></NativeDicomModel>',
+            ("NGUYEN", "VAN^A"),
+        ),
+    ]
+    for raw, banned in samples:
+        scrubbed = collect_logs.sanitize_text(raw)
+        for leak in banned:
+            assert leak not in scrubbed, (leak, scrubbed, raw)
+
+    sanitized_dict = collect_logs.sanitize_json_value(
+        {
+            "home_address": "123 Le Loi, Q1",
+            "mobile_phone": "090-1234567",
+            "adobe_version": "1.2.3",
+            "ip_address": "127.0.0.1",
+            "serialized_event": '{"patient_info": {"first": "NGUYEN", "last": "VAN A"}}',
+        }
+    )
+    assert sanitized_dict["home_address"] == "<REDACTED_PHI>"
+    assert sanitized_dict["mobile_phone"] == "<REDACTED_PHI>"
+    assert sanitized_dict["adobe_version"] == "1.2.3"
+    assert sanitized_dict["ip_address"] == "127.0.0.1"
+    assert "NGUYEN" not in sanitized_dict["serialized_event"]
+    assert "VAN A" not in sanitized_dict["serialized_event"]
+
+
+def test_audit_r3_p2_1_p2_2_p2_3_setup_clinic_apostrophe_symlinked_out_dir_and_strict_margin_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # P2-1: ivn_setup_clinic unquoted/quoted apostrophe & file:// URI path redaction
+    setup_errors = [
+        ivn_setup_clinic.setup.SetupError(r"Đích là thư mục C:\Users\Dr O'Connor\Clinic Data\NGUYEN_VAN_A"),
+        ivn_setup_clinic.setup.SetupError("Đích là thư mục /Users/Dr O'Connor/Clinic Data/NGUYEN_VAN_A"),
+        ivn_setup_clinic.setup.SetupError(r"Đích là thư mục C:\Users\Doctors' Clinic\NGUYEN_VAN_A"),
+        ValueError("Invalid 'C:\\Users\\Dr O'Connor\\Clinic Data\\NGUYEN_VAN_A\\cat.json': bad"),
+        ValueError("Failed file:///Users/Dr O'Connor/NGUYEN_VAN_A/cat.json: schema"),
+        ValueError("Failed file:///clinic_share/NGUYEN_VAN_A/cat.json: schema"),
+        ValueError("Failed file://ClinicServer/Patients/NGUYEN_VAN_A/cat.json: schema"),
+    ]
+    for exc in setup_errors:
+        red = ivn_setup_clinic._sanitize_error_text(exc)
+        assert "<redacted_path>" in red
+        assert "fil<redacted_path>" not in red
+        for leak in ("Connor", "Doctors", "Clinic Data", "NGUYEN_VAN_A", "clinic_share", "ClinicServer"):
+            assert leak not in red, (leak, red)
+
+    dir_as_cat = tmp_path / "Dr O'Connor" / "NGUYEN_VAN_A"
+    dir_as_cat.mkdir(parents=True)
+    assert ivn_setup_clinic.main(["--validate-catalog", str(dir_as_cat)]) == 1
+    err_setup = capsys.readouterr().err
+    assert "Connor" not in err_setup and "NGUYEN_VAN_A" not in err_setup
+
+    # P2-2: collect_logs rejects symlinked default out_dir (repo/logs -> outside_dir) fail-closed
+    repo = tmp_path / "repo_sym_out"
+    repo.mkdir()
+    outside_secret_dir = tmp_path / "SECRET_OUTSIDE_CLINIC"
+    outside_secret_dir.mkdir()
+    _symlink_or_skip(repo / "logs", outside_secret_dir)
+
+    with pytest.raises(ValueError, match="Unsafe output directory"):
+        collect_logs.build_bundle(repo_root=repo, out_dir=repo / "logs")
+    assert list(outside_secret_dir.iterdir()) == []
+
+    assert collect_logs.main(["--repo-root", str(repo)]) == 1
+    err_logs = capsys.readouterr().err
+    assert "SECRET_OUTSIDE_CLINIC" not in err_logs
+    assert list(outside_secret_dir.iterdir()) == []
+
+    # P2-3: check_l6_data_readiness._load_margin_points_and_params enforces _read_strict_json
+    for bad_payload, expected_err in (
+        ('{"points": [[0,0,0],[1,0,0],[0,1,0]], "points": [[0,0,0],[1,0,0],[0,1,0]]}', "DUPLICATE_JSON_KEY"),
+        ('{"points": [[NaN, 0, 0], [1, 0, 0], [0, 1, 0]]}', "NON_FINITE_NUMBER"),
+        ('{"points": [[Infinity, 0, 0], [1, 0, 0], [0, 1, 0]]}', "NON_FINITE_NUMBER"),
+        ("[[NaN, 0, 0], [1, 0, 0], [0, 1, 0]]", "NON_FINITE_NUMBER"),
+        ("[[1e999, 0, 0], [1, 0, 0], [0, 1, 0]]", "NON_FINITE_NUMBER"),
+    ):
+        bad_margin = tmp_path / "bad_margin.json"
+        bad_margin.write_text(bad_payload, encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_err):
+            l6._load_margin_points_and_params(bad_margin)
+
+    ok_list_margin = tmp_path / "ok_list_margin.json"
+    ok_list_margin.write_text("[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]", encoding="utf-8")
+    pts, overrides = l6._load_margin_points_and_params(ok_list_margin)
+    assert pts.shape == (3, 3) and overrides == {}

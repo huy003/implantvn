@@ -48,6 +48,12 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".log", ".json", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
 )
 
+_SAFE_TECH_EXTENSIONS: frozenset[str] = (
+    TEXT_EXTENSIONS
+    | FORBIDDEN_EXTENSIONS
+    | frozenset({".xml", ".py", ".ps1", ".bat", ".npz", ".bin", ".gz"})
+)
+
 DICOM_MAGIC_OFFSET = 128
 DICOM_MAGIC = b"DICM"
 
@@ -82,85 +88,411 @@ _POSIX_SCRUB_ROOTS = (
     "patients",
     "cases",
 )
-_PATH_CONT_PAT = r"(?:(?!:\s)[^\r\n\"'<>|;\]}])*"
-_HOME_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/]+"
+_APOSTROPHE_IN_PATH = (
+    r"(?<=[A-Za-z0-9\u00C0-\u1EFF])'"
+    r"(?=[A-Za-z0-9_\u00C0-\u1EFF]|[\\/][A-Za-z0-9_\u00C0-\u1EFF]|[ \t]+[A-Za-z0-9\u00C0-\u1EFF])"
+)
+_PAREN_IN_PATH = r"\([^()\r\n\"<>|;\]}:\\/]{1,48}\)"
+_PATH_SEG_ATOM = (
+    r"(?:[^\r\n\"'<>|;\]}:\\/()]|" + _PAREN_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
+)
+_PATH_SEG_NONSPACE_ATOM = (
+    r"(?:[^\s\r\n\"'<>|;\]}:\\/()]|" + _PAREN_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
+)
+_KNOWN_LEAF_EXT_PAT = (
+    r"(?i:[.](?:dcm|dicom|nii|gz|bz2|xz|zst|nrrd|nhdr|mha|mhd|stl|ply|obj"
+    r"|png|jpg|jpeg|bmp|tif|tiff|webp|svg|pdf"
+    r"|txt|log|json|jsonl|ndjson|md|rst|yaml|yml|toml|ini|cfg|conf|csv|tsv|xml|html|htm"
+    r"|py|pyc|pyo|pyd|ps1|psm1|bat|cmd|sh|zsh|bash|exe|msi|dll|so|dylib|app"
+    r"|npz|npy|pt|pth|onnx|h5|hdf5|pkl|pickle|parquet|sqlite|sqlite3|db"
+    r"|zip|7z|tar|rar|whl|egg|bak|tmp|old|lock|pid|out|err))"
+)
+_INTERM_SEG_ATOM = r"(?:(?!" + _KNOWN_LEAF_EXT_PAT + r"\s)" + _PATH_SEG_ATOM + r")"
+_INTERM_DIR_SEG_PAT = (
+    _PATH_SEG_NONSPACE_ATOM
+    + r"(?:"
+    + _INTERM_SEG_ATOM
+    + r"*"
+    + _PATH_SEG_NONSPACE_ATOM
+    + r")?"
+)
+_LEAF_WITH_EXT_PAT = (
+    _INTERM_SEG_ATOM
+    + r"+?"
+    + _KNOWN_LEAF_EXT_PAT
+    + r"(?:[ \t]*"
+    + _KNOWN_LEAF_EXT_PAT
+    + r")*(?=$|[\s\r\n\"'<>|;\]}),:?#])"
+)
+_LEAF_PLAIN_NO_SPACE = (
+    r"(?:[^\s\r\n\"'<>|;\]}:\\/(),?#-]|"
+    + _PAREN_IN_PATH
+    + r"|"
+    + _APOSTROPHE_IN_PATH
+    + r"|-(?!\s)|,(?!\s))"
+)
+_LEAF_PLAIN_PAT = (
+    _LEAF_PLAIN_NO_SPACE + r"(?:" + _LEAF_PLAIN_NO_SPACE + r"|[ \t]+(?!-\s)" + _LEAF_PLAIN_NO_SPACE + r")*"
+)
+_INTERM_DIRS_PAT = r"(?:" + _INTERM_DIR_SEG_PAT + r"[\\/]+)*"
+_PATH_CONT_PAT = _INTERM_DIRS_PAT + r"(?:" + _LEAF_WITH_EXT_PAT + r"|" + _LEAF_PLAIN_PAT + r")?"
+_PATH_CONT_REQ_PAT = (
+    r"(?:(?:"
+    + _INTERM_DIR_SEG_PAT
+    + r"[\\/]+)+(?:"
+    + _LEAF_WITH_EXT_PAT
+    + r"|"
+    + _LEAF_PLAIN_PAT
+    + r")?|(?:"
+    + _LEAF_WITH_EXT_PAT
+    + r"|"
+    + _LEAF_PLAIN_PAT
+    + r"))"
+)
+_QUOTED_BODY_PAT = r"(?:(?!:\s)(?!\\\")[^\"\r\n])*"
+_QUOTED_HOME_PATH_RE = re.compile(
+    r"(?i)(?<=\")(?:"
+    r"file://(?:localhost)?(?:/+(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")(?=[\\/\"])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
+    r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
+    r"|/(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")(?=[\\/])"
+    r")"
+    + _QUOTED_BODY_PAT
+)
+_QUOTED_PATH_RE = re.compile(
+    r"(?i)(?<=\")(?:"
+    r"file://(?:[\\/]+|[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+)"
+    r"|[A-Za-z]:(?:\\+|/+)"
+    r"|\\\\+[^\\/\s\r\n\"'<>|;\]}:]+(?:\\+|/+)"
+    r"|//[^/\s\r\n\"'<>|;\]}:]+/"
+    r"|/(?:"
+    + "|".join(_POSIX_SCRUB_ROOTS)
+    + r")(?=[\\/])"
+    r")"
+    + _QUOTED_BODY_PAT
+)
+_SQUOTED_BODY_PAT = (
+    r"(?:(?!:\s)(?:[^'\r\n]|(?<=[A-Za-z0-9\u00C0-\u1EFF])'(?=[A-Za-z0-9_\u00C0-\u1EFF\\/])))*'"
+)
+_SQUOTED_HOME_PATH_RE = re.compile(
+    r"(?i)'(?:"
+    r"file://(?:localhost)?(?:/+(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")(?=[\\/'])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
+    r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
+    r"|/(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")(?=[\\/])"
+    r")"
+    + _SQUOTED_BODY_PAT
+)
+_SQUOTED_PATH_RE = re.compile(
+    r"(?i)'(?:"
+    r"file://(?:[\\/]+|[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+)"
+    r"|[A-Za-z]:(?:\\+|/+)"
+    r"|\\\\+[^\\/\s\r\n\"'<>|;\]}:]+(?:\\+|/+)"
+    r"|//[^/\s\r\n\"'<>|;\]}:]+/"
+    r"|/(?:"
+    + "|".join(_POSIX_SCRUB_ROOTS)
+    + r")(?=[\\/])"
+    r")"
+    + _SQUOTED_BODY_PAT
+)
+_FILE_URI_HOME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])file://(?:localhost)?(?:"
+    r"/+(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")(?:[\\/]+"
+    + _PATH_CONT_PAT
+    + r"|[\\/]*)"
+    r"|/*[A-Za-z][:|][\\/]+"
     + "Users"
-    + r"(?![A-Za-z0-9_])(?:[\\/]"
+    + r"(?![A-Za-z0-9_])(?:[\\/]+"
+    + _PATH_CONT_PAT
+    + r"|[\\/]*)"
+    r")"
+)
+_FILE_URI_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])file://(?:"
+    r"[\\/]*[^\s\r\n\"'<>|;\]}:\\/]+(?:[:|][\\/]+|[\\/]+)"
+    + _PATH_CONT_PAT
+    + r"|[\\/]+"
+    + _PATH_CONT_REQ_PAT
+    + r")"
+)
+_HOME_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+"
+    + "Users"
+    + r"(?![A-Za-z0-9_])(?:[\\/]+"
     + _PATH_CONT_PAT
     + r")?|(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])/(?:"
     + "|".join(_POSIX_HOME_ROOTS)
-    + r")/"
-    + r"(?:(?!:\s)[^\r\n\"'<>|;\]}])+)",
+    + r")/[\\/]*(?:"
+    + _PATH_CONT_REQ_PAT
+    + r"))",
     re.IGNORECASE,
 )
 _UNC_PATH_RE = re.compile(
-    r"(?:\\\\+[^\\/\s\r\n\"'<>|;\]}]+[\\/](?:(?!:\s)[^\r\n\"'<>|;\]}])+"
-    r"|(?<![A-Za-z0-9_:])//[^/\s\r\n\"'<>|;\]}]+/(?:(?!:\s)[^\r\n\"'<>|;\]}])+)"
+    r"(?:\\\\+[^\\/\s\r\n\"'<>|;\]}:]+[\\/]+"
+    + _PATH_CONT_REQ_PAT
+    + r"|(?<![A-Za-z0-9_:])//[^/\s\r\n\"'<>|;\]}:]+/[\\/]*"
+    + _PATH_CONT_REQ_PAT
+    + r")"
 )
 _WIN_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:(?!:\s)[^\r\n\"'<>|;\]}])+",
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+" + _PATH_CONT_REQ_PAT,
 )
 _POSIX_PATIENT_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])/(?:"
     + "|".join(_POSIX_SCRUB_ROOTS)
-    + r")/(?:(?!:\s)[^\r\n\"'<>|;\]}])+",
+    + r")/[\\/]*"
+    + _PATH_CONT_REQ_PAT,
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9.-])"
 )
 _DICOM_PATIENT_TAG_RE = re.compile(
-    r"(?i)(\(\s*0010\s*,\s*[0-9a-f]{4}\s*\)[^:\[\r\n]*(?:[:]\s*|\[))([^\r\n\]]+)"
+    r"(?i)(?:"
+    r"(?P<d_hdr>\(\s*0010\s*,\s*[0-9a-f]{4}\s*\)[^:=\[\r\n]*(?:[:=]\s*|\[\s*))"
+    r"(?:\"(?P<d_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<d_sq>(?:\\.|[^'\\\r\n])*)'"
+    r"|\[(?P<d_bq>[^\]\r\n]*)\]|(?P<d_uq>[^\r\n\]]+))"
+    r"|(?P<d_vr>\(\s*0010\s*,\s*[0-9a-f]{4}\s*\)\s+[A-Z]{2}\s+)(?!\[|[:=])(?P<d_vruq>[^\r\n#]+)"
+    r"|(?P<d_pipe>\b0010\|[0-9a-f]{4}\b[\"']?\s*[:=]\s*)"
+    r"(?:\"(?P<p_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<p_sq>(?:\\.|[^'\\\r\n])*)'|(?P<p_uq>[^\r\n,;}\]]+))"
+    r")"
 )
 _PHI_KEY_CORE_PAT = (
-    r"patient(?:'s)?(?:[\s_.-]*(?:name|id|uid|code|birth[\s_.-]*date|dob|phone|tel|mobile|email|address|mrn|ssn|sex|gender|age|comments?|info|notes?))?(?:[\s_.-]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT))?"
+    r"(?:other[\s_.-]*)?patient(?:'s|s)?(?:[\s_.-]*(?:names?|ids?|uids?|codes?"
+    r"|birth[\s_.-]*(?:date|name|time)|mother[\s_.-]*birth[\s_.-]*name|dob"
+    r"|phones?|telephone(?:[\s_.-]*numbers?)?|tel|mobile|emails?|address(?:es)?"
+    r"|mrn|ssn|sex|gender|age|size|weight|comments?|info|notes?))?"
+    r"(?:[\s_.-]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT))?"
+    r"|person[\s_.-]*names?"
     r"|(?:mã[\s_.-]*|ma[\s_.-]*|tên[\s_.-]*|ten[\s_.-]*)?(?:bệnh[\s_.-]*nhân|benh[\s_.-]*nhan)"
     r"|(?:mã|ma|tên|ten)[\s_.-]*bn"
     r"|họ[\s_.-]*(?:và[\s_.-]*)?tên|ho[\s_.-]*(?:va[\s_.-]*)?ten"
-    r"|ngày[\s_.-]*sinh|ngay[\s_.-]*sinh|năm[\s_.-]*sinh|nam[\s_.-]*sinh|birth[\s_.-]*date"
-    r"|full[\s_.-]*name|(?:first|last|given|family|middle|sur)[\s_.-]*name"
+    r"|ngày[\s_.-]*sinh|ngay[\s_.-]*sinh|năm[\s_.-]*sinh|nam[\s_.-]*sinh"
+    r"|birth[\s_.-]*(?:date|name|time)"
+    r"|full[\s_.-]*name|(?:first|last|given|family|middle|sur|maiden|mother[\s_.-]*birth)[\s_.-]*name"
     r"|căn[\s_.-]*cước(?:[\s_.-]*công[\s_.-]*dân)?|can[\s_.-]*cuoc(?:[\s_.-]*cong[\s_.-]*dan)?"
     r"|(?:số[\s_.-]*)?điện[\s_.-]*thoại|(?:so[\s_.-]*)?dien[\s_.-]*thoai"
     r"|địa[\s_.-]*chỉ|dia[\s_.-]*chi"
-    r"|cccd|cmnd|mrn|ssn|dob|sđt|sdt|phone(?:[\s_.-]*number)?|tel(?:ephone)?|mobile"
+    r"|(?:(?:home|street|mailing|postal|residential|billing|current|permanent|clinic|contact)[\s_.-]*)?"
+    r"address(?:[\s_.-]*line[\s_.-]*\d*)?"
+    r"|(?:(?:mobile|cell|home|work|contact|primary|emergency)[\s_.-]*)?"
+    r"(?:phone|tel|telephone)(?:[\s_.-]*(?:number|numbers|no|num))?"
+    r"|(?:(?:contact|personal|work)[\s_.-]*)?e-?mail(?:[\s_.-]*address)?"
+    r"|cccd|cmnd|mrn|ssn|dob|sđt|sdt|mobile|hsba"
+)
+_NEXT_KV_START_PAT = (
+    r"(?:(?:"
+    + _PHI_KEY_CORE_PAT
+    + r")|(?:\\?[\"'])?[A-Za-z_\u00C0-\u1EFF][A-Za-z0-9_.\u00C0-\u1EFF-]{0,32}(?:\\?[\"'])?"
+    + r"|\(\s*0010\s*,\s*[0-9a-f]{4}\s*\))[ \t]*[:=]"
+)
+_UQ_NEXT_KEY_GUARD = r"(?![ \t]*" + _NEXT_KV_START_PAT + r")"
+_UQ_CHAR_NO_SPACE = (
+    r"(?:[^\s()\r\n,;}\]|<>\"']"
+    r"|\([^()\r\n]*\)"
+    r"|'(?=[A-Za-z0-9\u00C0-\u1EFF])"
+    r"|,"
+    + _UQ_NEXT_KEY_GUARD
+    + r")"
+)
+_UQ_VALUE_PAT = (
+    r"(?:[^\s()\r\n,;}\]|<>\"'{[]|\([^()\r\n]*\))"
+    r"(?:" + _UQ_CHAR_NO_SPACE + r"|[ \t]+" + _UQ_NEXT_KEY_GUARD + _UQ_CHAR_NO_SPACE + r")*"
 )
 _PHI_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_\u00C0-\u1EFF])"
-    r"(?P<key>(?:" + _PHI_KEY_CORE_PAT + r")[\"']?)"
-    r"(?P<sep>\s*[:=]\s*)"
-    r"(?:\"(?P<dq>[^\"\r\n]*)\"|'(?P<sq>[^'\r\n]*)'|(?P<uq>[^\s\r\n,;}'\"][^\r\n,;}'\"]*))"
+    r"(?i)(?<![A-Za-z0-9_\u00C0-\u1EFF-])"
+    r"(?P<key>(?:" + _PHI_KEY_CORE_PAT + r")(?P<kquote>\\*[\"'])?)"
+    r"(?P<sep>[ \t]*[:=][ \t]*)"
+    r"(?:(?P<vq>\\+\")(?P<edq>(?:(?!(?<!\\)(?P=vq))[^\r\n])*)(?<!\\)(?P=vq)"
+    r"|(?P<vsq>\\+')(?P<esq>(?:(?!(?<!\\)(?P=vsq))[^\r\n])*)(?<!\\)(?P=vsq)"
+    r"|\"(?P<dq>(?:\\.|[^\"\\\r\n])*)\""
+    r"|'(?P<sq>(?:\\.|[^'\\\r\n])*)'"
+    r"|\[(?P<bq>[^\"'\[\]\r\n]*)\]"
+    r"|(?P<uq>" + _UQ_VALUE_PAT + r"))"
 )
-_PHI_JSON_KEY_EXACT_RE = re.compile(r"(?i)^(?:" + _PHI_KEY_CORE_PAT + r"|email|address)$")
-_PHI_JSON_KEY_TOKEN_RE = re.compile(
-    r"(?i)(?:^|[\s_.-]|(?<=[a-z0-9])(?=[A-Z]))(?:"
-    r"patient|benh[\s_.-]*nhan|bệnh[\s_.-]*nhân|ho[\s_.-]*(?:va[\s_.-]*)?ten"
-    r"|họ[\s_.-]*(?:và[\s_.-]*)?tên|ngay[\s_.-]*sinh|ngày[\s_.-]*sinh"
-    r"|birth[\s_.-]*date|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name"
-    r"|given[\s_.-]*name|family[\s_.-]*name|surname|cccd|cmnd|mrn|ssn|dob|sđt|sdt|hsba"
-    r")(?:$|[\s_.-]|[A-Z0-9])"
+_XML_ELEMENT_RE = re.compile(
+    r"(?s)<\s*(?P<open>(?:[A-Za-z0-9_.-]+:)?(?P<tag>[A-Za-z0-9_.\u00C0-\u1EFF-]+)(?:\s[^<>]*)?)>"
+    r"(?P<body>(?:(?!</\s*(?:[A-Za-z0-9_.-]+:)?(?P=tag)\s*>).)*?)"
+    r"(?P<close></\s*(?:[A-Za-z0-9_.-]+:)?(?P=tag)\s*>)"
 )
+_PHI_JSON_KEY_EXACT_RE = re.compile(
+    r"(?i)^(?:"
+    + _PHI_KEY_CORE_PAT
+    + r"|\(?\s*0010\s*[,|]\s*[0-9a-f]{4}\s*\)?"
+    + r"|0010[0-9a-f]{4}"
+    + r")$"
+)
+_KEY_CAMEL_SPLIT_RE = re.compile(
+    r"(?<=[a-z0-9\u00E0-\u1EFF])(?=[A-Z\u00C0-\u00DE])"
+    r"|(?<=[A-Z\u00C0-\u00DE])(?=[A-Z\u00C0-\u00DE][a-z\u00E0-\u1EFF])"
+)
+_KEY_SEP_SPLIT_RE = re.compile(r"[\s_./:-]+")
+_PHI_SINGLE_TOKENS: frozenset[str] = frozenset(
+    {
+        "patient",
+        "patients",
+        "benhnhan",
+        "bệnhnhân",
+        "hovaten",
+        "họvàtên",
+        "ngaysinh",
+        "ngàysinh",
+        "namsinh",
+        "nămsinh",
+        "birthdate",
+        "birthname",
+        "fullname",
+        "firstname",
+        "lastname",
+        "givenname",
+        "familyname",
+        "middlename",
+        "surname",
+        "personname",
+        "otherpatientnames",
+        "otherpatientids",
+        "cccd",
+        "cmnd",
+        "mrn",
+        "ssn",
+        "dob",
+        "sđt",
+        "sdt",
+        "hsba",
+        "phone",
+        "phones",
+        "telephone",
+        "telephones",
+        "mobile",
+        "cellphone",
+        "email",
+        "emails",
+        "diachi",
+        "địachỉ",
+        "dienthoai",
+        "điệnthoại",
+    }
+)
+_PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("benh", "nhan"),
+        ("bệnh", "nhân"),
+        ("ho", "ten"),
+        ("họ", "tên"),
+        ("ngay", "sinh"),
+        ("ngày", "sinh"),
+        ("nam", "sinh"),
+        ("năm", "sinh"),
+        ("birth", "date"),
+        ("birth", "name"),
+        ("birth", "time"),
+        ("full", "name"),
+        ("first", "name"),
+        ("last", "name"),
+        ("given", "name"),
+        ("family", "name"),
+        ("middle", "name"),
+        ("sur", "name"),
+        ("maiden", "name"),
+        ("person", "name"),
+        ("dia", "chi"),
+        ("địa", "chỉ"),
+        ("dien", "thoai"),
+        ("điện", "thoại"),
+        ("can", "cuoc"),
+        ("căn", "cước"),
+        ("ma", "bn"),
+        ("mã", "bn"),
+        ("ten", "bn"),
+        ("tên", "bn"),
+    }
+)
+_NON_PHI_ADDRESS_PREFIXES: frozenset[str] = frozenset(
+    {
+        "ip",
+        "ipv4",
+        "ipv6",
+        "mac",
+        "memory",
+        "mem",
+        "gpu",
+        "pci",
+        "bus",
+        "url",
+        "uri",
+        "server",
+        "host",
+        "bind",
+        "listen",
+        "socket",
+        "proxy",
+        "return",
+        "func",
+        "function",
+        "base",
+        "offset",
+        "virtual",
+        "physical",
+        "hw",
+        "hardware",
+    }
+)
+_PHONE_SEP = r"(?:[ \t]*[-.])?[ \t]*"
 _PHONE_RE = re.compile(
-    r"(?<![\d.])(?:"
-    r"\+\d{8,15}"
-    r"|(?:84|0)[1-9]\d{8,9}"
-    r"|(?:\(\+\d{1,3}\)|\+\d{1,3})[\s.-]*(?:\(0?\d{1,4}\)|0?\d{1,4})[\s.-]+\d{2,4}(?:[\s.-]+\d{2,4}){1,3}"
-    r"|(?:\(0\d{1,4}\)|0[1-9]\d{0,3})[\s.-]+\d{2,4}(?:[\s.-]+\d{2,4}){1,3}"
-    r")(?!\d)(?!\.\d)"
+    r"(?<![A-Za-z0-9.])(?:"
+    r"(?:(?<!\w)\+\d{1,3}|\(\+\d{1,3}\))(?:[ \t.-]*\(0\))?(?:[ \t.-]*\(0?\d{1,4}\)|" + _PHONE_SEP + r"\d){7,13}"
+    r"|84(?:[ \t.-]*\(0\))?" + _PHONE_SEP + r"[1-9](?:" + _PHONE_SEP + r"\d){8,9}"
+    r"|\(0[1-9]\d{1,2}\)[ \t]*\d(?:" + _PHONE_SEP + r"\d){6,7}"
+    r"|0[1-9]\d(?:" + _PHONE_SEP + r"\d){7,8}"
+    r")(?![A-Za-z0-9.])"
 )
 _PREFIXED_PHI_ID_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:cccd|cmnd|mrn|ssn|hsba|patient[_-]?id|pid|bn|id)[_:-]+\d[\d-]{3,19}(?![A-Za-z0-9])"
+    r"(?i)(?<![A-Za-z0-9\u00C0-\u1EFF])(?:"
+    r"(?:cccd|cmnd|mrn|ssn|hsba|patient[ \t_-]*id|pid|mã[ \t_-]*bn|ma[ \t_-]*bn|bn)"
+    r"(?:[ \t_:#-]+|#)?\d[\d/-]{1,19}"
+    r"|id[_:-]+\d[\d-]{3,19}"
+    r")(?![A-Za-z0-9\u00C0-\u1EFF])"
 )
 _NATIONAL_ID_RE = re.compile(r"(?<![A-Za-z0-9.])\d{9,15}(?![A-Za-z0-9.])")
-_PHI_BASENAME_RE = re.compile(
-    r"(?:(?i:patient|benh[\s_.-]*nhan|bệnh[\s_.-]*nhân"
+_PHI_FILENAME_WORDS_PAT = (
+    r"patients?|benh[\s_.-]*nhan|bệnh[\s_.-]*nhân"
     r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|họ[\s_.-]*(?:và[\s_.-]*)?tên"
-    r"|ngay[\s_.-]*sinh|ngày[\s_.-]*sinh"
-    r"|cccd|cmnd|mrn|ssn|dob|hsba)"
-    r"(?:[\s_.-]+[A-Za-z0-9\u00C0-\u1EFF]|[0-9])"
-    r"|(?:Patient|BenhNhan|BệnhNhân)[A-Z0-9\u00C0-\u1EFF])"
+    r"|ngay[\s_.-]*sinh|ngày[\s_.-]*sinh|birth[\s_.-]*date"
+    r"|cccd|cmnd|mrn|ssn|dob|hsba|sđt|sdt"
 )
-_KNOWN_STRIP_EXTS: frozenset[str] = FORBIDDEN_EXTENSIONS | TEXT_EXTENSIONS | frozenset({".gz", ".npz", ".bin"})
+_PHI_BASENAME_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s_.-])(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:[\s_.-]+[A-Za-z0-9\u00C0-\u1EFF]|[0-9])"
+    r"|[A-Za-z0-9\u00C0-\u1EFF][\s_.-]+(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:$|[\s_.-])"
+    r"|(?:^|[\s_.-])(?:patient|Patient|PATIENT|benhnhan|BenhNhan|BENHNHAN"
+    r"|bệnhnhân|BệnhNhân|BỆNHNHÂN|bn|Bn|BN)[A-Z0-9\u00C0-\u1EFF][A-Za-z0-9\u00C0-\u1EFF]+"
+    r"|[a-z0-9\u00E0-\u1EFF](?:Patient|BenhNhan|BệnhNhân|HoVaTen|HọVàTên|NgaySinh|NgàySinh|BirthDate)"
+    r"|[A-Z0-9\u00C0-\u00DE]{2,}(?i:patient|benhnhan|bệnhnhân|hovaten|họvàtên|ngaysinh|ngàysinh|birthdate)"
+    r")"
+)
+_PHI_PATH_CONTAINER_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "patient",
+        "patients",
+        "bn",
+        "benh_nhan",
+        "benh-nhan",
+        "benhnhan",
+        "bệnh_nhân",
+        "bệnh-nhân",
+        "bệnh nhân",
+        "benh nhan",
+    }
+)
+_KNOWN_STRIP_EXTS: frozenset[str] = _SAFE_TECH_EXTENSIONS
 
 
 def _configure_utf8_streams() -> None:
@@ -293,13 +625,17 @@ def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, 
         if any(part.lower() == "cases" for part in parts):
             return True, "inside cases/ directory"
 
-    name_lower = path.name.lower()
-    if name_lower.endswith(".nii.gz"):
+    name_stripped = path.name.strip()
+    name_lower = name_stripped.lower()
+    if re.search(r"\.nii\s*\.gz(?=$|\s|\.)", name_lower):
         return True, "forbidden extension .nii.gz"
 
-    for suffix in path.suffixes:
-        if suffix.lower() in FORBIDDEN_EXTENSIONS:
-            return True, f"forbidden extension {suffix.lower()}"
+    for tok in name_stripped.split(".")[1:]:
+        clean_tok = tok.strip().lower()
+        if clean_tok:
+            clean_sfx = f".{clean_tok}"
+            if clean_sfx in FORBIDDEN_EXTENSIONS:
+                return True, f"forbidden extension {clean_sfx}"
 
     return False, None
 
@@ -350,18 +686,134 @@ def _check_candidate_file(
     return False, None
 
 
+def _replace_dicom_tag(match: re.Match[str]) -> str:
+    if match.group("d_hdr") is not None:
+        hdr = match.group("d_hdr")
+        if match.group("d_dq") is not None:
+            return f'{hdr}"<REDACTED_PHI>"'
+        if match.group("d_sq") is not None:
+            return f"{hdr}'<REDACTED_PHI>'"
+        if match.group("d_bq") is not None:
+            return f"{hdr}[<REDACTED_PHI>]"
+        return f"{hdr}<REDACTED_PHI>"
+    if match.group("d_vr") is not None:
+        return f"{match.group('d_vr')}<REDACTED_PHI>"
+    pipe_hdr = match.group("d_pipe") or ""
+    if match.group("p_dq") is not None:
+        return f'{pipe_hdr}"<REDACTED_PHI>"'
+    if match.group("p_sq") is not None:
+        return f"{pipe_hdr}'<REDACTED_PHI>'"
+    return f"{pipe_hdr}<REDACTED_PHI>"
+
+
 def _replace_phi_kv(match: re.Match[str]) -> str:
     prefix = f"{match.group('key')}{match.group('sep')}"
+    if match.group("edq") is not None:
+        vq = match.group("vq") or '\\"'
+        return f"{prefix}{vq}<REDACTED_PHI>{vq}"
+    if match.group("esq") is not None:
+        vsq = match.group("vsq") or "\\'"
+        return f"{prefix}{vsq}<REDACTED_PHI>{vsq}"
     if match.group("dq") is not None:
         return f'{prefix}"<REDACTED_PHI>"'
     if match.group("sq") is not None:
         return f"{prefix}'<REDACTED_PHI>'"
+    if match.group("bq") is not None:
+        if match.group("kquote"):
+            return f'{prefix}["<REDACTED_PHI>"]'
+        return f"{prefix}[<REDACTED_PHI>]"
+    if match.group("kquote") in ('"', '\\"'):
+        q = match.group("kquote")
+        return f"{prefix}{q}<REDACTED_PHI>{q}"
     return f"{prefix}<REDACTED_PHI>"
 
 
-def sanitize_text(text: str) -> str:
-    """Redact home directory paths, non-home/UNC paths, emails, phones, national IDs, and PHI markers."""
+def _replace_xml_phi(match: re.Match[str]) -> str:
+    open_part = match.group("open")
+    tag_name = match.group("tag")
+    close_part = match.group("close")
+    if _is_phi_json_key(tag_name) or re.search(r"(?i)\b0010\s*[,|]?\s*[0-9a-f]{4}\b", open_part):
+        return f"<{open_part}><REDACTED_PHI>{close_part}"
+    body = match.group("body")
+    if "<" in body:
+        scrubbed_body = _XML_ELEMENT_RE.sub(_replace_xml_phi, body)
+        return f"<{open_part}>{scrubbed_body}{close_part}"
+    return match.group(0)
+
+
+def _try_sanitize_embedded_json(text: str, *, _depth: int = 0) -> str:
+    """If *text* (or JSONL lines within *text*) contains valid JSON objects/arrays, scrub PHI keys deeply."""
+    if _depth >= 3:
+        return text
+    stripped = text.strip()
+    if stripped and (
+        (stripped[0] == "{" and stripped[-1] == "}")
+        or (stripped[0] == "[" and stripped[-1] == "]")
+    ):
+        try:
+            parsed = json.loads(stripped)
+            sanitized = _sanitize_json_value_inner(parsed, _depth=_depth + 1)
+            is_multiline = "\n" in stripped
+            dumped = json.dumps(
+                sanitized,
+                indent=2 if is_multiline else None,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            leading_ws = text[: len(text) - len(text.lstrip())]
+            trailing_ws = text[len(text.rstrip()) :]
+            return f"{leading_ws}{dumped}{trailing_ws}"
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    if "{" not in text:
+        return text
+
+    out_lines: list[str] = []
+    changed = False
+    for line in text.splitlines(keepends=True):
+        eol = ""
+        core = line
+        if core.endswith("\r\n"):
+            core, eol = core[:-2], "\r\n"
+        elif core.endswith(("\n", "\r")):
+            core, eol = core[:-1], core[-1]
+        brace_idx = core.find("{")
+        rbrace_idx = core.rfind("}")
+        if brace_idx != -1 and rbrace_idx > brace_idx:
+            candidate_json = core[brace_idx : rbrace_idx + 1]
+            try:
+                parsed_line = json.loads(candidate_json)
+                if isinstance(parsed_line, dict):
+                    sanitized_line = _sanitize_json_value_inner(parsed_line, _depth=_depth + 1)
+                    dumped_line = json.dumps(sanitized_line, ensure_ascii=False, allow_nan=False)
+                    out_lines.append(f"{core[:brace_idx]}{dumped_line}{core[rbrace_idx + 1:]}{eol}")
+                    changed = True
+                    continue
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
+        out_lines.append(line)
+    return "".join(out_lines) if changed else text
+
+
+def _sanitize_text_core(text: str) -> str:
     result = unicodedata.normalize("NFC", text)
+    if result.startswith("\ufeff"):
+        result = result.lstrip("\ufeff")
+
+    # 1. Scrub XML tags, DICOM (0010,xxxx) tags, and clinical Key: Value pairs FIRST
+    #    so greedy/unquoted path patterns on the same line never swallow PHI keys.
+    result = _XML_ELEMENT_RE.sub(_replace_xml_phi, result)
+    result = _DICOM_PATIENT_TAG_RE.sub(_replace_dicom_tag, result)
+    result = _PHI_KV_RE.sub(_replace_phi_kv, result)
+
+    # 2. Scrub quoted paths, file:// URIs, exact user home, generic user homes, UNC, and clinical paths.
+    result = _QUOTED_HOME_PATH_RE.sub("<USER_HOME>", result)
+    result = _QUOTED_PATH_RE.sub("<REDACTED_PATH>", result)
+    result = _SQUOTED_HOME_PATH_RE.sub("'<USER_HOME>'", result)
+    result = _SQUOTED_PATH_RE.sub("'<REDACTED_PATH>'", result)
+    result = _FILE_URI_HOME_RE.sub("<USER_HOME>", result)
+    result = _FILE_URI_RE.sub("<REDACTED_PATH>", result)
     try:
         try:
             home_obj = Path.home()
@@ -369,9 +821,18 @@ def sanitize_text(text: str) -> str:
             home_obj = _HOST_PATH_CLS.home()
         home = str(home_obj)
         if home and home not in ("/", "\\"):
-            for variant in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            variants = {
+                home,
+                home.replace("\\", "/"),
+                home.replace("/", "\\"),
+                home.replace("\\", "\\\\"),
+                home.replace("/", "\\\\"),
+            }
+            for variant in sorted(variants, key=len, reverse=True):
+                if not variant:
+                    continue
                 home_re = re.compile(
-                    re.escape(variant) + r"(?![A-Za-z0-9_.-])(?:[\\/]" + _PATH_CONT_PAT + r")?"
+                    re.escape(variant) + r"(?![A-Za-z0-9_.-])(?:[\\/]+" + _PATH_CONT_PAT + r")?"
                 )
                 result = home_re.sub("<USER_HOME>", result)
     except RuntimeError:
@@ -380,8 +841,8 @@ def sanitize_text(text: str) -> str:
     result = _UNC_PATH_RE.sub("<REDACTED_PATH>", result)
     result = _WIN_ABS_PATH_RE.sub("<REDACTED_PATH>", result)
     result = _POSIX_PATIENT_PATH_RE.sub("<REDACTED_PATH>", result)
-    result = _DICOM_PATIENT_TAG_RE.sub(r"\1<REDACTED_PHI>", result)
-    result = _PHI_KV_RE.sub(_replace_phi_kv, result)
+
+    # 3. Scrub standalone emails, phone numbers, prefixed clinical IDs, and national IDs.
     result = _EMAIL_RE.sub("<REDACTED_EMAIL>", result)
     result = _PHONE_RE.sub("<REDACTED_PHONE>", result)
     result = _PREFIXED_PHI_ID_RE.sub("<REDACTED_ID>", result)
@@ -389,13 +850,28 @@ def sanitize_text(text: str) -> str:
     return result
 
 
+def sanitize_text(text: str) -> str:
+    """Redact PHI KV/DICOM/XML markers, home/UNC/file-URI/clinical paths, emails, phones, and IDs."""
+    norm = unicodedata.normalize("NFC", text)
+    if norm.startswith("\ufeff"):
+        norm = norm.lstrip("\ufeff")
+    pre_json = _try_sanitize_embedded_json(norm)
+    return _sanitize_text_core(pre_json)
+
+
+def _safe_single_extension(name: str) -> str:
+    """Return a single safe lowercase technical extension if allowlisted/known, else ''."""
+    sfx = PurePosixPath(name.strip()).suffix.strip().lower()
+    return sfx if sfx in _SAFE_TECH_EXTENSIONS else ""
+
+
 def _is_phi_filename(name: str) -> bool:
-    norm = unicodedata.normalize("NFC", name)
+    norm = unicodedata.normalize("NFC", name.strip())
     stem = norm
     while True:
-        sfx = PurePosixPath(stem).suffix.lower()
+        sfx = PurePosixPath(stem).suffix.strip().lower()
         if sfx and sfx in _KNOWN_STRIP_EXTS and PurePosixPath(stem).stem:
-            stem = PurePosixPath(stem).stem
+            stem = PurePosixPath(stem).stem.strip()
         else:
             break
     return bool(
@@ -407,37 +883,63 @@ def _is_phi_filename(name: str) -> bool:
     )
 
 
+def _hash_phi_segment(seg: str, *, preserve_leaf_ext: bool = False) -> str:
+    digest = hashlib.sha256(
+        unicodedata.normalize("NFC", seg).encode("utf-8", errors="replace")
+    ).hexdigest()[:8]
+    suffix = _safe_single_extension(seg) if preserve_leaf_ext else ""
+    return f"redacted_{digest}{suffix}"
+
+
 def _sanitize_rel_path_for_bundle(rel_posix: str) -> str:
     """Scrub/hash any PHI filename or directory segment in a relative bundle/git path."""
     raw_parts = [seg for seg in rel_posix.replace("\\", "/").split("/") if seg]
     safe_parts: list[str] = []
+    redact_next_under_phi_container = False
     for idx, seg in enumerate(raw_parts):
-        if _is_phi_filename(seg):
-            digest = hashlib.sha256(
-                unicodedata.normalize("NFC", seg).encode("utf-8", errors="replace")
-            ).hexdigest()[:8]
-            is_leaf = idx == len(raw_parts) - 1
-            suffix = PurePosixPath(seg).suffix.lower() if is_leaf else ""
-            safe_parts.append(f"redacted_{digest}{suffix}")
+        is_leaf = idx == len(raw_parts) - 1
+        seg_norm_low = unicodedata.normalize("NFC", seg.strip()).lower()
+        if redact_next_under_phi_container or _is_phi_filename(seg):
+            safe_parts.append(_hash_phi_segment(seg, preserve_leaf_ext=is_leaf))
         else:
-            safe_parts.append(sanitize_text(seg))
+            safe_parts.append(_sanitize_text_core(seg))
+        redact_next_under_phi_container = seg_norm_low in _PHI_PATH_CONTAINER_SEGMENTS
     return "/".join(safe_parts) if safe_parts else "redacted"
 
 
 def _safe_skipped_display(raw_path: str) -> str:
     """Format a skipped file for console output using only its sanitized basename (never directory paths)."""
-    p = PurePath(raw_path)
-    name = p.name or "<REDACTED>"
+    cleaned = raw_path.replace("\\", "/")
+    p = PurePosixPath(cleaned)
+    name = p.name or PurePath(raw_path).name or "<REDACTED>"
+    if name.startswith("<REDACTED_FILE>"):
+        return name
     if _is_phi_filename(name):
-        return f"<REDACTED_FILE>{''.join(p.suffixes)}"
-    return sanitize_text(name)
+        return f"<REDACTED_FILE>{_safe_single_extension(name)}"
+    return _sanitize_text_core(name)
 
 
 def _is_phi_json_key(key: str) -> bool:
     norm = unicodedata.normalize("NFC", key.strip())
     if not norm:
         return False
-    return bool(_PHI_JSON_KEY_EXACT_RE.match(norm) or _PHI_JSON_KEY_TOKEN_RE.search(norm))
+    if _PHI_JSON_KEY_EXACT_RE.match(norm):
+        return True
+    camel_split = _KEY_CAMEL_SPLIT_RE.sub(" ", norm)
+    tokens = [tok.lower() for tok in _KEY_SEP_SPLIT_RE.split(camel_split) if tok]
+    if not tokens:
+        return False
+    for idx, tok in enumerate(tokens):
+        if tok in _PHI_SINGLE_TOKENS:
+            return True
+        if tok in ("address", "addresses"):
+            prev = tokens[idx - 1] if idx > 0 else ""
+            if prev not in _NON_PHI_ADDRESS_PREFIXES:
+                return True
+    for idx in range(len(tokens) - 1):
+        if (tokens[idx], tokens[idx + 1]) in _PHI_TOKEN_BIGRAMS:
+            return True
+    return False
 
 
 def _redact_phi_json_subtree(value: Any) -> Any:
@@ -446,31 +948,40 @@ def _redact_phi_json_subtree(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, dict):
-        return {sanitize_text(str(k)): _redact_phi_json_subtree(v) for k, v in value.items()}
+        return {_sanitize_text_core(str(k)): _redact_phi_json_subtree(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_phi_json_subtree(item) for item in value]
     return "<REDACTED_PHI>"
 
 
-def sanitize_json_value(value: Any) -> Any:
-    """Recursively sanitize strings, PHI keys, and non-finite floats inside parsed JSON structures."""
+def _sanitize_json_value_inner(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        return sanitize_text(value)
+        norm = unicodedata.normalize("NFC", value)
+        if norm.startswith("\ufeff"):
+            norm = norm.lstrip("\ufeff")
+        if "{" in norm and _depth < 3:
+            norm = _try_sanitize_embedded_json(norm, _depth=_depth)
+        return _sanitize_text_core(norm)
     if isinstance(value, list):
-        return [sanitize_json_value(item) for item in value]
+        return [_sanitize_json_value_inner(item, _depth=_depth) for item in value]
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
             k_str = str(k)
-            safe_k = sanitize_text(k_str)
+            safe_k = _sanitize_text_core(k_str)
             if _is_phi_json_key(k_str):
                 out[safe_k] = _redact_phi_json_subtree(v)
             else:
-                out[safe_k] = sanitize_json_value(v)
+                out[safe_k] = _sanitize_json_value_inner(v, _depth=_depth)
         return out
     return value
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Recursively sanitize strings, PHI keys, and non-finite floats inside parsed JSON structures."""
+    return _sanitize_json_value_inner(value)
 
 
 def _run_command(cmd: list[str], cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str] | None:
@@ -579,7 +1090,11 @@ def collect_git_info(repo_root: Path) -> tuple[str, str]:
     short_hash = short_proc.stdout.strip()
 
     branch_proc = _run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, timeout=10)
-    branch = sanitize_text(branch_proc.stdout.strip()) if branch_proc and branch_proc.returncode == 0 else "unknown"
+    if branch_proc and branch_proc.returncode == 0:
+        raw_branch = branch_proc.stdout.strip()
+        branch = _sanitize_rel_path_for_bundle(raw_branch) if raw_branch else "unknown"
+    else:
+        branch = "unknown"
 
     status_proc = _run_command(["git", "status", "--short"], cwd=repo_root, timeout=15)
     safe_status_lines: list[str] = []
@@ -656,17 +1171,112 @@ def _default_workstation_report_candidates(repo_root: Path) -> list[Path]:
             home_dir = _HOST_PATH_CLS.home()
         candidates.append(home_dir / "DIBIX_Studio_logs" / "workstation_report.json")
     except RuntimeError:
-        candidates.append(_HOST_PATH_CLS(tempfile.gettempdir()) / "DIBIX_Studio_logs" / "workstation_report.json")
+        tmp_dir = _HOST_PATH_CLS(tempfile.gettempdir())
+        candidates.append(tmp_dir / "DIBIX_Studio_logs" / "workstation_report.json")
+        candidates.append(tmp_dir / "workstation_report.json")
     return candidates
 
 
-def _format_json_or_text_bytes(raw: str) -> bytes:
+def _is_mostly_text_chars(text: str) -> bool:
+    if not text:
+        return True
+    if "\x00" in text:
+        return False
+    ctrl = sum(
+        1
+        for ch in text
+        if not ch.isprintable() and ch not in ("\n", "\r", "\t", "\f", "\v", "\ufeff")
+    )
+    return ctrl * 20 <= len(text)
+
+
+def _decode_text_bytes(raw_bytes: bytes) -> str | None:
+    """Decode UTF-8 / UTF-8-BOM / UTF-16LE / UTF-16BE / UTF-32 text; return None on binary/NUL data."""
+    if not raw_bytes:
+        return ""
+    text: str | None = None
+    if raw_bytes.startswith(b"\xff\xfe\x00\x00"):
+        text = raw_bytes[4:].decode("utf-32-le", errors="replace")
+    elif raw_bytes.startswith(b"\x00\x00\xfe\xff"):
+        text = raw_bytes[4:].decode("utf-32-be", errors="replace")
+    elif raw_bytes.startswith(b"\xff\xfe"):
+        text = raw_bytes[2:].decode("utf-16-le", errors="replace")
+    elif raw_bytes.startswith(b"\xfe\xff"):
+        text = raw_bytes[2:].decode("utf-16-be", errors="replace")
+    elif raw_bytes.startswith(b"\xef\xbb\xbf"):
+        text = raw_bytes[3:].decode("utf-8", errors="replace")
+    elif b"\x00" in raw_bytes:
+        n = len(raw_bytes)
+        if n >= 4 and n % 4 == 0:
+            z0 = sum(1 for b in raw_bytes[0::4] if b == 0)
+            z1 = sum(1 for b in raw_bytes[1::4] if b == 0)
+            z2 = sum(1 for b in raw_bytes[2::4] if b == 0)
+            z3 = sum(1 for b in raw_bytes[3::4] if b == 0)
+            words = n // 4
+            if z2 == words and z3 == words and z0 < words:
+                try:
+                    cand = raw_bytes.decode("utf-32-le")
+                    if _is_mostly_text_chars(cand):
+                        text = cand
+                except UnicodeDecodeError:
+                    pass
+            elif z0 == words and z1 == words and z3 < words:
+                try:
+                    cand = raw_bytes.decode("utf-32-be")
+                    if _is_mostly_text_chars(cand):
+                        text = cand
+                except UnicodeDecodeError:
+                    pass
+        if text is None and n >= 2 and n % 2 == 0:
+            even_zeros = sum(1 for b in raw_bytes[0::2] if b == 0)
+            odd_zeros = sum(1 for b in raw_bytes[1::2] if b == 0)
+            pairs = n // 2
+            has_nul_code_unit = any(
+                raw_bytes[i] == 0 and raw_bytes[i + 1] == 0 for i in range(0, n, 2)
+            )
+            if not has_nul_code_unit:
+                if odd_zeros >= max(1, pairs // 4) and odd_zeros > even_zeros * 2:
+                    try:
+                        cand = raw_bytes.decode("utf-16-le")
+                        if _is_mostly_text_chars(cand):
+                            text = cand
+                    except UnicodeDecodeError:
+                        pass
+                elif even_zeros >= max(1, pairs // 4) and even_zeros > odd_zeros * 2:
+                    try:
+                        cand = raw_bytes.decode("utf-16-be")
+                        if _is_mostly_text_chars(cand):
+                            text = cand
+                    except UnicodeDecodeError:
+                        pass
+        if text is None:
+            return None
+    else:
+        text = raw_bytes.decode("utf-8", errors="replace")
+
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    if "\x00" in text:
+        return None
+    return text
+
+
+def _read_decoded_text(path: Path) -> str | None:
     try:
-        parsed = json.loads(raw)
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    return _decode_text_bytes(raw_bytes)
+
+
+def _format_json_or_text_bytes(raw: str) -> bytes:
+    clean = raw.lstrip("\ufeff") if raw.startswith("\ufeff") else raw
+    try:
+        parsed = json.loads(clean)
         sanitized = sanitize_json_value(parsed)
         formatted = json.dumps(sanitized, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except (json.JSONDecodeError, ValueError, TypeError):
-        formatted = sanitize_text(raw)
+        formatted = sanitize_text(clean)
     return formatted.encode("utf-8")
 
 
@@ -697,12 +1307,15 @@ def _load_workstation_report(
         if skip:
             skipped.append((_safe_skipped_display(str(candidate)), reason or "forbidden"))
             continue
+        raw = _read_decoded_text(candidate)
+        if raw is None:
+            skipped.append((_safe_skipped_display(str(candidate)), "binary_or_nul_rejected"))
+            continue
         if already_handled is not None:
             try:
                 already_handled.add(candidate.resolve())
             except OSError:
                 pass
-        raw = candidate.read_text(encoding="utf-8", errors="replace")
         return _format_json_or_text_bytes(raw)
     return None
 
@@ -730,12 +1343,15 @@ def _load_optional_log(
     if skip:
         skipped.append((_safe_skipped_display(str(path)), reason or "forbidden"))
         return None
+    text = _read_decoded_text(path)
+    if text is None:
+        skipped.append((_safe_skipped_display(str(path)), "binary_or_nul_rejected"))
+        return None
     if already_handled is not None:
         try:
             already_handled.add(path.resolve())
         except OSError:
             pass
-    text = path.read_text(encoding="utf-8", errors="replace")
     return sanitize_text(text).encode("utf-8")
 
 
@@ -807,6 +1423,11 @@ def _collect_extra_files(
             skipped.append((_safe_skipped_display(str(file_path)), reason or "forbidden"))
             return
 
+        text = _read_decoded_text(file_path)
+        if text is None:
+            skipped.append((_safe_skipped_display(str(file_path)), "binary_or_nul_rejected"))
+            return
+
         already_handled.add(resolved)
         safe_rel = _sanitize_rel_path_for_bundle(archive_rel)
         arc_name = f"extra/{safe_rel}".replace("\\", "/")
@@ -823,7 +1444,6 @@ def _collect_extra_files(
                 idx += 1
         used_names.add(arc_name)
 
-        text = file_path.read_text(encoding="utf-8", errors="replace")
         if file_path.suffix.lower() == ".json":
             collected[arc_name] = _format_json_or_text_bytes(text)
         else:
@@ -960,7 +1580,15 @@ def build_bundle(
     ).encode("utf-8")
 
     if not dry_run:
+        if (
+            _has_dotdot(out_dir)
+            or _has_symlink_in_chain(out_dir)
+            or _is_reparse_or_symlink(zip_path)
+        ):
+            raise ValueError("Unsafe output directory: symlink or path traversal rejected")
         out_dir.mkdir(parents=True, exist_ok=True)
+        if _has_symlink_in_chain(out_dir) or _is_reparse_or_symlink(zip_path):
+            raise ValueError("Unsafe output directory: symlink or path traversal rejected")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             for arc_name in sorted(safe_entries.keys()):
@@ -1035,19 +1663,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_streams()
     args = parse_args(argv)
-    repo_root = args.repo_root.resolve()
+    raw_repo_root = args.repo_root
+    if not args.dry_run and args.out is None and (
+        _has_dotdot(raw_repo_root) or _has_symlink_in_chain(raw_repo_root)
+    ):
+        print("Error: unsafe output directory rejected.", file=sys.stderr)
+        return 1
+    repo_root = raw_repo_root.resolve()
     out_dir = args.out if args.out is not None else (repo_root / "logs")
 
-    result = build_bundle(
-        repo_root=repo_root,
-        out_dir=out_dir,
-        workstation_report=args.workstation_report,
-        pytest_log=args.pytest_log,
-        traceback_path=args.traceback,
-        run_pytest=args.run_pytest,
-        extra=args.extra,
-        dry_run=args.dry_run,
-    )
+    try:
+        result = build_bundle(
+            repo_root=repo_root,
+            out_dir=out_dir,
+            workstation_report=args.workstation_report,
+            pytest_log=args.pytest_log,
+            traceback_path=args.traceback,
+            run_pytest=args.run_pytest,
+            extra=args.extra,
+            dry_run=args.dry_run,
+        )
+    except ValueError:
+        print("Error: unsafe output directory rejected.", file=sys.stderr)
+        return 1
 
     if args.dry_run:
         print(f"[DRY RUN] Target archive: {result['zip_path'].name}")
