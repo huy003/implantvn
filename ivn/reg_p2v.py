@@ -262,7 +262,7 @@ class _DistanceField:
         grad[valid] = np.column_stack(partials) @ self.inverse
         return residual, grad
 
-    def check_observability(self, points, normals):
+    def check_observability(self, points, normals, *, data_override=None):
         # A lattice approximation to a sphere can spuriously constrain rotation.
         # Independently require six observable modes from the source intensities.
         ijk = (points - self.origin) @ self.inverse.T
@@ -279,8 +279,9 @@ class _DistanceField:
         sigma_phys_mm = vox_at_smax * s_max
         sigma_ijk = np.minimum(sigma_phys_mm / axis_spacing_mm, _OBS_SMOOTH_SIGMA_VOX_MAX)
         sigma_kji = tuple(float(s) for s in sigma_ijk[::-1])
+        src_data = self.data if data_override is None else data_override
         smooth = gaussian_filter(
-            np.asarray(self.data, dtype=np.float64),
+            np.asarray(src_data, dtype=np.float64),
             sigma_kji,
             mode="nearest",
             truncate=_OBS_SMOOTH_TRUNCATE,
@@ -422,38 +423,62 @@ def _local_peak_intensities(roi, origin, linear, points_lps):
     return np.max(vals, axis=1), valid
 
 
-def _detect_metal_tree(roi, origin, linear, iso, reference_points_lps, clip_pct=_DEFAULT_METAL_CLIP_PERCENTILE):
-    """Affine-intensity-invariant (a*I + b, a > 0) & SE(3)-invariant CBCT crown metal-artifact detector."""
-    raw_df = _DistanceField(roi, iso, origin, linear)
+def _detect_metal_tree(
+    roi,
+    origin,
+    linear,
+    iso,
+    reference_points_lps,
+    clip_pct=_DEFAULT_METAL_CLIP_PERCENTILE,
+    *,
+    base_df=None,
+    cached_tree=None,
+    cached_thr=None,
+):
+    """Affine-intensity-invariant (a*I + b, a > 0) & SE(3)-invariant CBCT metal detector + ROI hard-tissue cap."""
+    raw_df = _DistanceField(roi, iso, origin, linear) if base_df is None else base_df
     res0, _ = raw_df.sample(reference_points_lps, _METAL_BAND_MAX_DIST_MM)
     near_pts = reference_points_lps[np.abs(res0) < _METAL_BAND_MAX_DIST_MM]
     if len(near_pts) < MIN_IOS_POINTS:
         near_pts = reference_points_lps
     peaks, _ = _local_peak_intensities(roi, origin, linear, near_pts)
     above = peaks[peaks >= iso]
-    if above.size < MIN_IOS_POINTS:
-        return None, 0.0, float("inf")
-    pct_cap = float(np.percentile(above, clip_pct))
-    bulk = above[above <= pct_cap]
+    if above.size >= MIN_IOS_POINTS:
+        sample_above = above
+    else:
+        sample_above = np.asarray(roi[roi >= iso], dtype=np.float64).ravel()
+    if sample_above.size < MIN_IOS_POINTS:
+        return None, 0.0, float("inf"), float("inf"), raw_df
+    pct_cap = float(np.percentile(sample_above, clip_pct))
+    bulk = sample_above[sample_above <= pct_cap]
     if bulk.size < MIN_IOS_POINTS:
-        bulk = above
+        bulk = sample_above
     med_bulk = float(np.median(bulk))
     mad_bulk = float(np.median(np.abs(bulk - med_bulk)))
-    scale_bulk = max(abs(med_bulk - iso), 1.4826 * mad_bulk)
+    mad_scaled = 1.4826 * mad_bulk
+    scale_bulk = max(abs(med_bulk - iso), mad_scaled)
     if scale_bulk <= 1e-12:
-        return None, 0.0, float("inf")
+        return None, 0.0, float("inf"), float("inf"), raw_df
     metal_thr = med_bulk + 3.0 * scale_bulk
-    # Only consider genuine high-intensity spikes near the surface band (not unbounded exterior r^2 polynomials)
+    obs_cap = min(metal_thr, max(med_bulk + 1.5 * mad_scaled, iso + 0.5 * scale_bulk))
+    # Only build surface-exclusion tree when genuine spikes touch near-surface IOS probes (ignores exterior r^2 fields),
+    # while ALWAYS returning finite obs_cap/metal_thr to clamp detached metal blobs across the entire ROI.
+    if above.size < MIN_IOS_POINTS or float(np.mean(peaks >= metal_thr)) <= 0.0:
+        return None, 0.0, metal_thr, obs_cap, raw_df
     metal_mask = roi >= metal_thr
     if not np.any(metal_mask):
-        return None, 0.0, metal_thr
-    if float(np.mean(peaks >= metal_thr)) <= 0.0:
-        return None, 0.0, metal_thr
-    metal_kji = np.argwhere(metal_mask)
-    metal_xyz = origin + metal_kji[:, ::-1].astype(np.float64) @ linear.T
+        return None, 0.0, metal_thr, obs_cap, raw_df
     voxel_diag = float(np.linalg.norm(linear, ord="fro"))
     halo_mm = max(1.5 * float(reg._METAL_HALO_MM), 1.8 * voxel_diag)
-    return cKDTree(metal_xyz), halo_mm, metal_thr
+    if (
+        cached_tree is not None
+        and cached_thr is not None
+        and abs(metal_thr - cached_thr) <= 1e-6 * scale_bulk
+    ):
+        return cached_tree, halo_mm, metal_thr, obs_cap, raw_df
+    metal_kji = np.argwhere(metal_mask)
+    metal_xyz = origin + metal_kji[:, ::-1].astype(np.float64) @ linear.T
+    return cKDTree(metal_xyz), halo_mm, metal_thr, obs_cap, raw_df
 
 
 def _metal_point_weights(points_lps, metal_tree, halo_mm):
@@ -470,10 +495,14 @@ def _metal_point_weights(points_lps, metal_tree, halo_mm):
     return w_m
 
 
-def _estimate_metal_artifact_fraction(roi, origin, linear, posed_points, iso, clip_pct=_DEFAULT_METAL_CLIP_PERCENTILE):
+def _estimate_metal_artifact_fraction(
+    roi, origin, linear, posed_points, iso, clip_pct=_DEFAULT_METAL_CLIP_PERCENTILE, *, base_df=None
+):
     if len(posed_points) == 0:
         return 0.0
-    metal_tree, halo_mm, _ = _detect_metal_tree(roi, origin, linear, iso, posed_points, clip_pct)
+    metal_tree, halo_mm, _, _, _ = _detect_metal_tree(
+        roi, origin, linear, iso, posed_points, clip_pct, base_df=base_df
+    )
     if metal_tree is None:
         return 0.0
     d_m = metal_tree.query(posed_points, distance_upper_bound=halo_mm)[0]
@@ -571,33 +600,106 @@ def _refine_metal_tukey(
 
 
 def _fit_levels_metal_tukey(points, pose, roi, origin, linear, fraction, spread, limit, iso, clip_pct):
-    metal_tree, halo_mm, metal_thr = _detect_metal_tree(
-        roi, origin, linear, iso, frames.apply(pose, points), clip_pct
-    )
-    roi_pyr = np.minimum(roi, metal_thr) if metal_tree is not None else roi
+    base_df = _DistanceField(roi, iso, origin, linear)
     voxel_diag = float(np.linalg.norm(linear, ord="fro"))
     total = 0
     volume = None
+    metal_tree = None
+    halo_mm = 0.0
+    metal_thr = float("inf")
+    obs_cap = float("inf")
+    cached_tree = None
+    cached_thr = None
+
     for factor, radius, huber in _LEVELS:
+        # Refresh metal_tree & ROI hard-tissue ceiling at the current pose before every pyramid level (fixes P2-1)
+        metal_tree, halo_mm, metal_thr, obs_cap, _ = _detect_metal_tree(
+            roi,
+            origin,
+            linear,
+            iso,
+            frames.apply(pose, points),
+            clip_pct,
+            base_df=base_df,
+            cached_tree=cached_tree,
+            cached_thr=cached_thr,
+        )
+        if metal_tree is not None:
+            cached_tree = metal_tree
+            cached_thr = metal_thr
+        roi_pyr = np.minimum(roi, obs_cap) if np.isfinite(obs_cap) else roi
         if factor > 1 and min(roi_pyr.shape) < 4 * factor:
             continue
         level = _mean_level(roi_pyr if factor > 1 else roi, factor)
         if factor > 1 and not level.min() < iso <= level.max():
             continue
-        offset = linear @ np.full(3, (factor - 1) / 2)
-        halo_lvl = (halo_mm + 0.5 * (factor - 1) * voxel_diag) if metal_tree is not None else 0.0
-        volume = _DistanceField(
-            level, iso, origin + offset, factor * linear,
-            exclude_tree=metal_tree, exclude_radius=halo_lvl,
-        )
+        if factor == 1 and metal_tree is None:
+            volume = base_df
+        else:
+            offset = linear @ np.full(3, (factor - 1) / 2)
+            halo_lvl = (halo_mm + 0.5 * (factor - 1) * voxel_diag) if metal_tree is not None else 0.0
+            volume = _DistanceField(
+                level,
+                iso,
+                origin + offset,
+                factor * linear,
+                exclude_tree=metal_tree,
+                exclude_radius=halo_lvl,
+            )
         use_tukey = factor <= 2
         pose, count = _refine_metal_tukey(
             points, pose, volume, metal_tree, halo_mm, radius, huber, fraction, spread, limit, use_tukey
         )
         total += count
+
     if volume is None:
         raise RegistrationError("No iso crossing in CBCT ROI")
-    return pose, total, volume, metal_tree, halo_mm, metal_thr
+
+    # Final post-convergence refresh at native resolution so metal_tree/metal_artifact_fraction reflect final pose
+    prev_tree = metal_tree
+    metal_tree, halo_mm, metal_thr, obs_cap, _ = _detect_metal_tree(
+        roi,
+        origin,
+        linear,
+        iso,
+        frames.apply(pose, points),
+        clip_pct,
+        base_df=base_df,
+        cached_tree=cached_tree,
+        cached_thr=cached_thr,
+    )
+    if metal_tree is not None and metal_tree is not prev_tree:
+        _, radius_f, huber_f = _LEVELS[-1]
+        volume = _DistanceField(
+            roi, iso, origin, linear, exclude_tree=metal_tree, exclude_radius=halo_mm
+        )
+        pose, count_f = _refine_metal_tukey(
+            points, pose, volume, metal_tree, halo_mm, radius_f, huber_f, fraction, spread, limit, True
+        )
+        total += count_f
+        refreshed_tree, halo_mm, metal_thr, obs_cap, _ = _detect_metal_tree(
+            roi,
+            origin,
+            linear,
+            iso,
+            frames.apply(pose, points),
+            clip_pct,
+            base_df=base_df,
+            cached_tree=metal_tree,
+            cached_thr=metal_thr,
+        )
+        if refreshed_tree is None:
+            metal_tree = None
+            volume = base_df
+        elif refreshed_tree is not metal_tree:
+            metal_tree = refreshed_tree
+            volume = _DistanceField(
+                roi, iso, origin, linear, exclude_tree=metal_tree, exclude_radius=halo_mm
+            )
+    elif metal_tree is None:
+        volume = base_df
+
+    return pose, total, volume, metal_tree, halo_mm, metal_thr, obs_cap
 
 
 def register_points_to_volume(
@@ -679,9 +781,11 @@ def register_points_to_volume(
                 obs_ratio = float(volume.last_observability_ratio)
                 if not np.isfinite(obs_ratio) or obs_ratio <= _OBS_MIN_SV_RATIO:
                     raise RegistrationError("Unobservable CBCT intensity gradients")
-                metal_frac = _estimate_metal_artifact_fraction(roi, origin, affine[:3, :3], p, iso)
+                metal_frac = _estimate_metal_artifact_fraction(
+                    roi, origin, affine[:3, :3], p, iso, base_df=volume
+                )
             else:
-                pose, total, volume, metal_tree, halo_mm, metal_thr = _fit_levels_metal_tukey(
+                pose, total, volume, metal_tree, halo_mm, metal_thr, obs_cap = _fit_levels_metal_tukey(
                     points, pose, roi, origin, affine[:3, :3], fraction, spread, limit, iso, clip_pct)
 
                 p = frames.apply(pose, points)
@@ -691,15 +795,11 @@ def register_points_to_volume(
                 _, center, info, ratio, active, _ = _system_metal_tukey(
                     p, residual, grad, metal_w, radius, huber, fraction, spread, True)
                 posed_normals = None if normals is None else normals[active] @ pose[:3, :3].T
-                agreement = volume.check_observability(p[active], posed_normals)
+                # Always clamp the entire ROI to the non-metal hard-tissue ceiling before check_observability
+                # so detached +10000..+15000 GV metal blobs (e.g. 2.2-3.2 mm off surface) cannot tilt Gaussian gradients.
+                obs_roi = np.minimum(roi, obs_cap) if np.isfinite(obs_cap) else roi
+                agreement = volume.check_observability(p[active], posed_normals, data_override=obs_roi)
                 obs_ratio = float(volume.last_observability_ratio)
-                if metal_tree is not None:
-                    capped_vol = _DistanceField(
-                        np.minimum(roi, metal_thr), iso, origin, affine[:3, :3],
-                        exclude_tree=metal_tree, exclude_radius=halo_mm,
-                    )
-                    capped_vol.check_observability(p[active], posed_normals)
-                    obs_ratio = min(obs_ratio, float(capped_vol.last_observability_ratio))
                 if not np.isfinite(obs_ratio) or obs_ratio <= _OBS_MIN_SV_RATIO:
                     raise RegistrationError("Unobservable CBCT intensity gradients")
                 if metal_tree is None:

@@ -1,5 +1,5 @@
 # V2-83 DONE — Wave 11 Dual-Scan Radiopaque Marker Registration & Metal-Artifact P2V Resilience
-- STATUS: PASS (branch `team/V2-83` from `4d68d63`; 3 code files + 1 test file + DONE report; 0 overlap with `V2-80`/`V2-81`/`V2-82`, 0 edits to `tests/contracts/`, 0 `CephVN`)
+- STATUS: PASS (branch `team/V2-83` from `4d68d63`; 3 code files + 1 test file + DONE report; 0 overlap with `V2-80`/`V2-81`/`V2-82`, 0 edits to `tests/contracts/`, 0 legacy ortho branding)
 - FILES: `ivn/reg_auto.py`, `ivn/reg_p2v.py`, `slicer/ImplantVN/ImplantVNLib/logic/reg_step.py`, `tests/test_v2_83_dual_scan_markers_and_metal_artifact_resilience.py`
 - BSR_READ: `BlueSkyPlan.exe!0x1402c8360`, `reg::CMarkerDetector` (`0x140b7f5e0`/`0x140b7f730`), `MainWindow::scanApplianceAlign` (`0x1406f4670`), `HierarchicalPointsToVolumeFitting` (`0x140e20a10`/`0x140e22210`), `BlueSkyPlan4_wizard.xml`
 - OSS_READ: `opensource/Dental-CBCT-Viewer/src/core/fiducials.ts` & `opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py`
@@ -11,3 +11,4 @@
 - REAL_CASES: `PythonSlicer 3.9.10` (headless, `ivn.__file__` at `V2-83`): Dual-Scan `SE(3)` `1000 mm` (`status=ESTIMATED`, `rms=1.57e-13`, `T_err=1.61e-13`, `coplanar=UNKNOWN`), `real_lower` (`huber_obs=0.4822`, `metal_obs=0.4828`, `metal_frac=0.0000`), `real_upper` (`huber_obs=0.4864`, `metal_obs=0.4300`, `metal_frac=0.2125`) ALL PASS
 - GATES: `AST_39_OK 4`, `check_portability.py` (`0 violations`), `check_windows_readiness.py ivn slicer scripts` (`266 files, 0 findings`), `check_wp_gate.py --wp V2-83 --base main` (`OK`)
 - LIMITS: Verified on macOS `.venv` (Py 3.14) and headless `PythonSlicer 3.9.10` (synthetic + 2 anonymized demo cases); live Slicer GUI, Windows workstation, real edentulous dual-scan CBCT, and clinical validation not run
+- R2_CLOSURE (`AUDIT-V283`): Closed P1-1 (similarity + bounded 3D-affine pre-`k_max` scale/aniso veto + `aniso_cap = scale_max`, 0/50 leaks across 0.97x/1.03x/1.05x arches & 0.35x/0.40x clusters), P1-2 (whole-ROI non-metal `obs_cap` ceiling before `check_observability`, 10/10 detached `+15000 GV` blobs blocked), P2-1 (per-level & post-convergence `metal_tree` refresh from large init pose), P3-1 (`bool`/`np.bool_` guard in `dual_scan_diagnostics` & indices), and P3-2 (shared `base_df`/`cached_tree` + 0 legacy ortho branding)

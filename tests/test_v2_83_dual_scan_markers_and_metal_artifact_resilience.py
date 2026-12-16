@@ -693,6 +693,203 @@ def test_real_cases_preserve_estimated_autoreg_and_p2v_obs_ratio_plus_metal_diag
     )
     assert p2v_metal.status == "ESTIMATED" and p2v_metal.requires_doctor_confirmation is True
     assert p2v_metal.robust_weight_mode == "metal_tukey"
-    assert p2v_metal.observability_ratio is not None and p2v_metal.observability_ratio > reg_p2v._OBS_MIN_SV_RATIO
+    assert p2v_metal.observability_ratio is not None and p2v_metal.observability_ratio > 0.40
     diag_met = step.p2v_diagnostics(p2v_metal)
     assert json.dumps(diag_met, allow_nan=False)
+
+
+# ===========================================================================
+# 5. V2-83 R2 Adversarial Audit Regressions (AUDIT-V283: P1-1, P1-2, P2-1, P3-1)
+# ===========================================================================
+
+
+def test_r2_p1_1_dual_scan_50_random_arches_and_small_clusters_block_all_scale_and_aniso_distortions():
+    """AUDIT-V283 P1-1: 50 random 40-50 mm arches (seed=4242, SE(3) 1000 mm) + 0.35x/0.40x*CATALOG[:6]
+    must reject 100% (0 escapes) of 0.97x/1.03x/1.05x uniform and 1.03x/1.05x anisotropic stretches,
+    never leaking a false k=4 wrong-marker subset, while keeping 50/50 1.000x positive controls ESTIMATED."""
+    preset = step.load_registration_preset()
+    catalog6 = _make_edentulous_denture_markers(6)
+    t_base = (600.0, -500.0, math.sqrt(1000.0 ** 2 - 600.0 ** 2 - 500.0 ** 2))
+    truth_base = _rigid_pose((41.0, -28.0, 93.0), t_base)
+
+    # 1) Exact AUDIT-V283 small-cluster & full-arch repros: 0.35*CATALOG[:6], 0.40*CATALOG[:6], 1.0*CATALOG[:6]
+    distortions = (
+        np.array([0.97, 0.97, 0.97]),
+        np.array([1.03, 1.03, 1.03]),
+        np.array([1.05, 1.05, 1.05]),
+        np.array([1.03, 1.0 / 1.03, 1.0]),
+        np.array([1.05, 1.0 / 1.05, 1.0]),
+        np.array([1.03, 1.0, 1.0]),
+        np.array([1.0, 1.0, 1.03]),
+    )
+    rng_cl = np.random.default_rng(28301)
+    for mult in (0.35, 0.40, 1.0):
+        dent_cl = mult * catalog6
+        for svec in distortions:
+            cbct_cl = frames.apply(truth_base, dent_cl * svec)[rng_cl.permutation(len(dent_cl))]
+            for prop_bad in (
+                reg_auto.register_dual_scan_markers(cbct_cl, dent_cl),
+                step.propose_dual_scan_registration(cbct_cl, dent_cl, preset=preset),
+            ):
+                assert prop_bad.status == reg_auto.STATUS_UNKNOWN
+                assert prop_bad.transform_denture_to_cbct is None
+                assert "dual_scan_scale_mismatch" in prop_bad.reasons
+
+    # 2) 50 random 40-50 mm edentulous arches (seed=4242) under SE(3) ||t|| = 1000 mm + random permutations
+    rng = np.random.default_rng(4242)
+    accepted_arches = 0
+    while accepted_arches < 50:
+        n = int(rng.integers(5, 10))
+        rx = float(rng.uniform(20.0, 25.0))
+        ry = float(rng.uniform(18.0, 24.0))
+        angles = np.sort(rng.uniform(-0.82 * math.pi, 0.82 * math.pi, size=n)) + rng.normal(0.0, 0.05, size=n)
+        radii_j = rng.uniform(0.88, 1.12, size=n)
+        zs = rng.uniform(-7.0, 7.0, size=n)
+        dent = np.column_stack([rx * radii_j * np.cos(angles), ry * radii_j * np.sin(angles), zs])
+        dmat = np.linalg.norm(dent[:, None, :] - dent[None, :, :], axis=2) + np.eye(n) * 999.0
+        if float(np.min(dmat)) < 2.5:
+            continue
+        _, sv, _ = np.linalg.svd(dent - np.mean(dent, axis=0), full_matrices=False)
+        if float(sv[1] / sv[0]) < 0.25 or float(sv[2] / sv[0]) < 0.08:
+            continue
+
+        rot = Rotation.random(random_state=rng).as_matrix()
+        tr_dir = rng.normal(size=3)
+        tr_vec = 1000.0 * tr_dir / float(np.linalg.norm(tr_dir))
+        truth = np.eye(4, dtype=np.float64)
+        truth[:3, :3] = rot
+        truth[:3, 3] = tr_vec
+        perm = rng.permutation(n)
+
+        # Positive control at 1.000x
+        cbct_true = frames.apply(truth, dent)[perm]
+        prop_ok = step.propose_dual_scan_registration(cbct_true, dent, preset=preset)
+        assert prop_ok.status == reg_auto.STATUS_ESTIMATED, (accepted_arches, prop_ok.reasons)
+        assert prop_ok.rms_mm is not None and prop_ok.rms_mm < 1e-10
+        assert math.isclose(float(np.linalg.det(prop_ok.transform_denture_to_cbct[:3, :3])), 1.0, abs_tol=1e-12)
+        np.testing.assert_allclose(prop_ok.transform_denture_to_cbct, truth, atol=1e-10, rtol=0.0)
+
+        # Uniform 1.03x / 0.97x / 1.05x + anisotropic 1.03x / 1.05x -> 0/50 escapes!
+        for svec in (
+            np.array([1.03, 1.03, 1.03]),
+            np.array([0.97, 0.97, 0.97]),
+            np.array([1.05, 1.05, 1.05]),
+            np.array([1.03, 1.0 / 1.03, 1.0]),
+            np.array([1.05, 1.0 / 1.05, 1.0]),
+        ):
+            cbct_distorted = frames.apply(truth, dent * svec)[perm]
+            prop_s1 = reg_auto.register_dual_scan_markers(cbct_distorted, dent)
+            prop_s2 = step.propose_dual_scan_registration(cbct_distorted, dent, preset=preset)
+            assert prop_s1.status == reg_auto.STATUS_UNKNOWN and prop_s1.transform_denture_to_cbct is None
+            assert prop_s2.status == reg_auto.STATUS_UNKNOWN and prop_s2.transform_denture_to_cbct is None
+            assert "dual_scan_scale_mismatch" in prop_s1.reasons
+            assert "dual_scan_scale_mismatch" in prop_s2.reasons
+
+        accepted_arches += 1
+
+
+@pytest.mark.parametrize(
+    "shape_kind,sp_tuple",
+    [
+        ("sphere", (1.0, 1.0, 1.0)),
+        ("sphere", (0.5, 0.5, 0.5)),
+        ("sphere", (0.2, 0.6, 1.2)),
+        ("capped_cylinder", (1.0, 1.0, 1.0)),
+        ("capped_cylinder", (1.2, 1.2, 1.2)),
+    ],
+)
+@pytest.mark.parametrize("blob_offset_mm", [2.2, 3.2])
+def test_r2_p1_2_metal_tukey_blocks_degenerate_spheres_and_cylinders_with_detached_15000gv_blobs(
+    shape_kind: str, sp_tuple: tuple[float, float, float], blob_offset_mm: float
+):
+    """AUDIT-V283 P1-2: Detached +15000 GV metal blobs 2.2-3.2 mm off pure spheres (1.0/0.5/(0.2,0.6,1.2))
+    and capped cylinders (1.0/1.2 mm) must NEVER spoof Gaussian gradients in check_observability."""
+    rng = np.random.default_rng(4283)
+    sx, sy, sz = sp_tuple
+    xs = np.arange(-18.0, 18.5, sx)
+    ys = np.arange(-18.0, 18.5, sy)
+    zs = np.arange(-18.0, 18.5, sz)
+    zz, yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
+    aff = np.diag([sx, sy, sz, 1.0])
+    aff[:3, 3] = [float(xs[0]), float(ys[0]), float(zs[0])]
+
+    if shape_kind == "sphere":
+        r = 9.0
+        vol = ((xx * xx + yy * yy + zz * zz) <= r * r).astype(np.float64) * 1000.0
+        u = rng.normal(size=(900, 3))
+        pts = r * (u / np.linalg.norm(u, axis=1, keepdims=True))
+        init = _rigid_pose((35.0, -25.0, 40.0), (0.0, 0.0, 0.0))
+    else:
+        r, hz = 8.0, 6.0
+        vol = ((xx * xx + yy * yy <= r * r) & (np.abs(zz) <= hz)).astype(np.float64) * 1000.0
+        th = rng.uniform(-math.pi, math.pi, 750)
+        zw = rng.uniform(-hz, hz, 750)
+        rc = r * np.sqrt(rng.uniform(0.0, 1.0, 100))
+        tc = rng.uniform(-math.pi, math.pi, 100)
+        pts = np.vstack([
+            np.column_stack([r * np.cos(th), r * np.sin(th), zw]),
+            np.column_stack([rc * np.cos(tc), rc * np.sin(tc), np.full(100, hz)]),
+            np.column_stack([rc * np.cos(tc), rc * np.sin(tc), np.full(100, -hz)]),
+        ])
+        init = _rigid_pose((0.0, 0.0, 40.0), (0.0, 0.0, 0.0))
+
+    # Detached +15000 GV blobs outside _ENAMEL_PROBE_RADIUS_MM = 1.5 mm (r_blob = 1.2 mm at r + 2.2..3.2 mm)
+    for bx, by, bz in ((r + blob_offset_mm, 0.0, 1.2), (0.0, r + blob_offset_mm, -1.2)):
+        vol = np.where((xx - bx) ** 2 + (yy - by) ** 2 + (zz - bz) ** 2 <= 1.2 ** 2, 15000.0, vol)
+
+    with pytest.raises(reg.RegistrationError, match=r"Unobservable|without convergence"):
+        reg_p2v.register_points_to_volume(
+            pts, vol, aff, init, iso_value=500.0, robust_weight_mode="metal_tukey"
+        )
+
+
+def test_r2_p2_1_metal_tukey_refreshes_metal_tree_from_large_initial_pose_offset():
+    """AUDIT-V283 P2-1: When init_pose starts shifted far enough away from the +6800 GV metal crown that
+    initial metal_tree is None, pyramid convergence must refresh metal_tree and report final metal fraction."""
+    prob = _build_metal_streak_cbct_problem(seed=183, metal_share=0.15)
+    truth = prob["truth"]
+    kw_ref = {k: v for k, v in prob.items() if k != "truth"}
+    res_ref = reg_p2v.register_points_to_volume(**kw_ref, robust_weight_mode="metal_tukey")
+
+    # Shift posed IOS points -6.5 mm along local arch X (away from rightmost +X metal crown) + 9 deg rotation
+    local_shift = _rigid_pose((8.0, -7.0, 9.0), (-6.5, 2.2, -1.8))
+    init_far = local_shift @ truth
+    posed_init = frames.apply(init_far, prob["points_ios_mm"])
+    roi_init, orig_init = reg_p2v._roi(prob["volume_cbct"], prob["affine_lps_mm"], posed_init, 0.1)
+    tree_at_init, _, _, _, _ = reg_p2v._detect_metal_tree(
+        roi_init, orig_init, prob["affine_lps_mm"][:3, :3], prob["iso_value"], posed_init
+    )
+    assert tree_at_init is None, "Precondition: initial shifted pose must miss the metal crown entirely"
+
+    kw_far = dict(kw_ref, init_T_lps_from_ios=init_far)
+    res_far = reg_p2v.register_points_to_volume(**kw_far, robust_weight_mode="metal_tukey")
+    assert res_far.heldout_tre_mm is not None and res_far.heldout_tre_mm < 0.05
+    assert 0.08 <= res_far.metal_artifact_fraction <= 0.28
+    assert res_far.metal_artifact_fraction == pytest.approx(res_ref.metal_artifact_fraction, abs=1e-3)
+    np.testing.assert_allclose(res_far.T_lps_from_ios, res_ref.T_lps_from_ios, atol=1e-4, rtol=0.0)
+
+
+def test_r2_p3_1_dual_scan_diagnostics_rejects_bool_and_non_numeric_rms_and_max_error():
+    """AUDIT-V283 P3-1: dual_scan_diagnostics must explicitly reject bool/np.bool_ for rms_mm and max_error_mm."""
+    dent = _make_edentulous_denture_markers(6)
+    prop = reg_auto.register_dual_scan_markers(dent, dent)
+    assert prop.status == reg_auto.STATUS_ESTIMATED
+
+    for field_name in ("rms_mm", "max_error_mm"):
+        for bad_val in (True, False, np.bool_(True), np.bool_(False), "0.05", -1e-6, float("nan"), float("inf")):
+            corrupted = reg_auto.DualScanMarkerProposal(**{**prop.__dict__, field_name: bad_val})
+            with pytest.raises(reg.RegistrationError):
+                step.dual_scan_diagnostics(corrupted)
+
+    for idx_field in ("matched_cbct_indices", "matched_denture_indices"):
+        corrupted_idx = reg_auto.DualScanMarkerProposal(**{**prop.__dict__, idx_field: (True, 1, 2, 3, 4, 5)})
+        with pytest.raises(reg.RegistrationError):
+            step.dual_scan_diagnostics(corrupted_idx)
+
+    # np.bool_ inside metrics dict must serialize cleanly as JSON boolean under allow_nan=False
+    prop_npbool = reg_auto.DualScanMarkerProposal(
+        **{**prop.__dict__, "metrics": {**prop.metrics, "flag_ok": np.bool_(True)}}
+    )
+    diag = step.dual_scan_diagnostics(prop_npbool)
+    assert diag["metrics"]["flag_ok"] is True
+    assert json.dumps(diag, allow_nan=False)

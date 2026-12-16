@@ -657,7 +657,7 @@ def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.nda
 def _checked_observability_ratio(value: Optional[float]) -> Optional[float]:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
     out = float(value)
     if not math.isfinite(out) or out < 0.0:
@@ -1145,17 +1145,29 @@ def dual_scan_diagnostics(proposal: reg_auto.DualScanMarkerProposal) -> dict[str
     if proposal.frame != "CBCT_LPS":
         raise reg.RegistrationError(f"Hệ tọa độ Dual-Scan phải là CBCT_LPS, nhận {proposal.frame!r}")
 
-    rms_val = None if proposal.rms_mm is None else float(proposal.rms_mm)
-    max_val = None if proposal.max_error_mm is None else float(proposal.max_error_mm)
-    if rms_val is not None and (not math.isfinite(rms_val) or rms_val < 0.0):
-        raise reg.RegistrationError("rms_mm không hữu hạn hoặc âm")
-    if max_val is not None and (not math.isfinite(max_val) or max_val < 0.0):
-        raise reg.RegistrationError("max_error_mm không hữu hạn hoặc âm")
+    def _checked_nonneg_metric(raw: Any, field_name: str) -> Optional[float]:
+        if raw is None:
+            return None
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.integer, np.floating)):
+            raise reg.RegistrationError(f"{field_name}: cần số thực hữu hạn >= 0")
+        fval = float(raw)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise reg.RegistrationError(f"{field_name} không hữu hạn hoặc âm")
+        return fval
+
+    rms_val = _checked_nonneg_metric(proposal.rms_mm, "rms_mm")
+    max_val = _checked_nonneg_metric(proposal.max_error_mm, "max_error_mm")
+    if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in proposal.matched_cbct_indices):
+        raise reg.RegistrationError("matched_cbct_indices chứa kiểu không phải số nguyên")
+    if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in proposal.matched_denture_indices):
+        raise reg.RegistrationError("matched_denture_indices chứa kiểu không phải số nguyên")
 
     clean_metrics: dict[str, Any] = {}
     for key, val in proposal.metrics.items():
-        if val is None or isinstance(val, bool):
-            clean_metrics[str(key)] = val
+        if val is None:
+            clean_metrics[str(key)] = None
+        elif isinstance(val, (bool, np.bool_)):
+            clean_metrics[str(key)] = bool(val)
         elif isinstance(val, (int, np.integer)):
             clean_metrics[str(key)] = int(val)
         elif isinstance(val, (float, np.floating)):
