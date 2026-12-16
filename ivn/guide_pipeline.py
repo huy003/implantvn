@@ -896,6 +896,7 @@ def _build_annulus_footprint(
 
 _IMPLANT_OCCLUSAL_MAX_CONE_COS = math.cos(math.radians(45.0))
 _OCCLUSAL_MAX_TILT_COS = math.cos(math.radians(35.0))
+_OCCLUSAL_MIN_REL_SEP = 0.15                                 # V2-66 #64: tách trị riêng tương đối tối thiểu |w[k*]-w[j]|/max(w[k*],w[j]) (bất biến theo chiều dài cung w[2])
 _ARCH_MAX_TILT_COS = math.cos(math.radians(14.0))           # Toàn cung không có reference_up_lps (CBCT_LPS chuẩn <= 14°)
 _CURVED_ARCH_MAX_TILT_COS = math.cos(math.radians(22.0))    # Cung cong bán phần không có reference_up_lps (<= 22°)
 _PLANAR_MAX_TILT_COS = math.cos(math.radians(40.0))         # Vỏ/mặt phẳng mỏng w0 <= 1e-3*w1 (không mơ hồ tráo trục 3D; giữ tương thích mặt nghiêng 3-4-5 = 36.87°)
@@ -1330,7 +1331,21 @@ def occlusal_axis(
             if float(dots[k_star]) < _OCCLUSAL_MAX_TILT_COS or float(dots[k_star] - dots[k_second]) < 0.05:
                 raise GuidePipelineError("Pháp tuyến cung hàm mơ hồ hoặc lệch quá 35° so với trục tham chiếu (PCA không tin cậy)")
             sep = min(abs(float(w[k_star] - w[j])) for j in range(3) if j != k_star)
-            if sep <= eps_sep:
+            # V2-66 (Opus55 #64): the default pole (0, 0, +-1) is not an independent
+            # measurement. A nearly degenerate eigenvalue pair (isotropic or square
+            # prism, e.g. 25x8x8 mm) makes any in-plane rotation of v[:, k_star]
+            # equally valid, so the PCA axis is arbitrary even with a reference.
+            # Measure the gap relative to max(w[k_star], w[j]) (not w[2]) so long
+            # real hemi-arches with large w[2] are not falsely rejected while
+            # degenerate pairs (w0 ~= w1) fail closed regardless of length.
+            pair_rel_sep = min(
+                (abs(float(w[k_star] - w[j])) / max(float(w[k_star]), float(w[j])))
+                if max(float(w[k_star]), float(w[j])) > 0.0
+                else 0.0
+                for j in range(3)
+                if j != k_star
+            )
+            if sep <= eps_sep or pair_rel_sep <= _OCCLUSAL_MIN_REL_SEP:
                 raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
             if reference_up_lps is None:
                 # Không có tham chiếu độc lập trên đoạn thẳng 3D bán phần:

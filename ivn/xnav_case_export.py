@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import numpy as np
 
 from . import nav_export as N
+from . import frames
 
 PRESET_PATH = Path(__file__).resolve().parents[1] / "config" / "presets" / "nav_export_research.json"
 NAV_PLAN_NAME = "nav_plan_RESEARCH_ONLY.json"
@@ -35,14 +36,20 @@ IMAGE_GEOMETRY_LABEL = "ESTIMATED - hình học ảnh suy từ affine của bund
 def load_xnav_image_position(path: "Optional[Path | str]" = None) -> Tuple[Tuple[float, float, float], Dict[str, Any]]:
     p = Path(path) if path is not None else PRESET_PATH
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_const, object_pairs_hook=N._no_dup)
+        if not isinstance(data, dict):
+            raise ValueError("preset phải là JSON object")
         rec = data["values"]["xnav.image_position_mm"]
-        pos = N.validate_image_position(tuple(float(v) for v in rec["value"]), "preset image_position_mm")
+        if not isinstance(rec, dict) or not isinstance(rec.get("value"), list):
+            raise ValueError("image_position_mm phải là danh sách 3 số")
+        pos = N.validate_image_position(rec["value"], "preset image_position_mm")
         if not rec.get("source"):
             raise ValueError("image_position_mm cần nguồn")
         if data.get("requires_doctor_confirmation") is not True:
             raise ValueError("preset phải requires_doctor_confirmation=true")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except N.NavExportError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise N.NavExportError(f"preset XNav thiếu/hỏng ({p.name}): {exc}") from exc
     return pos, {"preset_id": data.get("preset_id"), "preset_source": data.get("preset_source"),
                  "requires_doctor_confirmation": True, "assumption": rec["source"]}
@@ -69,21 +76,43 @@ def export_xnav_research(
 ) -> Dict[str, Path]:
     """Ghi ``nav_plan``/``xnav`` JSON + tar + nhãn vào ``dest_dir``; trả {tên: đường dẫn}. Không chứa tên/ID bệnh nhân."""
     pos, preset_meta = load_xnav_image_position(preset_path)
-    plat = np.asarray(platform_lps, dtype=float)
-    ax = np.asarray(axis_lps, dtype=float)
+    try:
+        return _export_xnav_research(
+            dest_dir, pos, preset_meta, case_id=case_id, site_fdi=site_fdi, volume=volume, implant_id=implant_id,
+            platform_lps=platform_lps, axis_lps=axis_lps, diameter_mm=diameter_mm, length_mm=length_mm,
+            catalog_ref=catalog_ref, image_affine_lps=image_affine_lps)
+    except N.NavExportError:
+        raise
+    except (frames.FrameError, OverflowError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        raise N.NavExportError(f"xuất XNav nghiên cứu thất bại: {exc}") from exc
+
+
+def _export_xnav_research(
+    dest_dir: "Path | str", pos: Tuple[float, float, float], preset_meta: Dict[str, Any], *, case_id: str,
+    site_fdi: int, volume: Any, implant_id: str, platform_lps: Sequence[float], axis_lps: Sequence[float],
+    diameter_mm: float, length_mm: float, catalog_ref: Optional[str], image_affine_lps: Optional[Any],
+) -> Dict[str, Path]:
+    plat = N._float_array(platform_lps, "platform_lps")
+    ax = N._float_array(axis_lps, "axis_lps")
+    diameter = N._num(diameter_mm, "diameter_mm", positive=True)
+    length = N._num(length_mm, "length_mm", positive=True)
     if plat.shape != (3,) or ax.shape != (3,) or not (np.all(np.isfinite(plat)) and np.all(np.isfinite(ax))):
         raise N.NavExportError("platform_lps/axis_lps cần đúng 3 số hữu hạn")
     n = float(np.linalg.norm(ax))
     if not np.isfinite(n) or n <= 1e-12:
         raise N.NavExportError("axis_lps không hợp lệ")
-    apex = plat + (ax / n) * float(length_mm)
-    im = N.make_implant(id=str(implant_id), fdi=int(site_fdi), platform_lps=tuple(plat), apex_lps=tuple(apex),
-                        diameter_mm=float(diameter_mm), length_mm=float(length_mm), model=catalog_ref)
-    arr = np.asarray(volume)
-    aff = None if image_affine_lps is None else np.asarray(image_affine_lps, dtype=float)
+    apex = plat + (ax / n) * length
+    im = N.make_implant(id=str(implant_id), fdi=N.validate_fdi(site_fdi), platform_lps=tuple(plat), apex_lps=tuple(apex),
+                        diameter_mm=diameter, length_mm=length, model=catalog_ref)
+    try:
+        arr = np.asarray(volume)
+    except (TypeError, ValueError) as exc:
+        raise N.NavExportError(f"volume không hợp lệ: {exc}") from exc
+    vol_sha = N.volume_sha256(arr)
+    aff = None if image_affine_lps is None else N._float_array(image_affine_lps, "image_affine_lps")
     geometry = None if aff is None else _image_geometry(aff, arr.shape, plat, apex)
     img = N.make_image(
-        volume_sha256=N.volume_sha256(arr), shape_ijk=tuple(int(v) for v in arr.shape[::-1]),
+        volume_sha256=vol_sha, shape_ijk=tuple(int(v) for v in arr.shape[::-1]),
         spacing_mm=None if geometry is None else tuple(geometry["spacing_ijk_mm"]),
     )
     plan = N.make_plan(img, [im], source="ivn.xnav_case_export (draft_ai, not approved)")
@@ -126,11 +155,13 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
     try:
         plan = N.read_nav_plan(d / NAV_PLAN_NAME)
         raw = {n: (d / n).read_bytes() for n in (XNAV_JSON_NAME, XNAV_TAR_NAME, LABEL_NAME)}
-        xnav = json.loads(raw[XNAV_JSON_NAME].decode("utf-8"), parse_constant=_no_const)
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        xnav = json.loads(raw[XNAV_JSON_NAME].decode("utf-8"), parse_constant=_no_const, object_pairs_hook=N._no_dup)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError, OverflowError) as exc:
         if isinstance(exc, N.NavExportError):
             raise
         raise N.NavExportError(f"không đọc được gói XNav nghiên cứu: {exc}") from exc
+    if not isinstance(xnav, dict):
+        raise N.NavExportError("xnav JSON phải là object")
     if N.XNAV_RESEARCH_LABEL not in raw[LABEL_NAME].decode("utf-8", "replace"):
         raise N.NavExportError("RESEARCH_ONLY.txt thiếu nhãn")
     try:

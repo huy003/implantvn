@@ -300,14 +300,25 @@ def _preview_config(volume: Volume, points: np.ndarray, slab_mm: float) -> PanoC
     extent = volume.affine[2, :3] * (np.array(volume.data.shape[::-1]) - 1)
     origin = volume.affine[2, 3]
     z = float(np.median(points[:, 2]))
+    vol_z_min = float(origin + np.minimum(extent, 0).sum())
+    vol_z_max = float(origin + np.maximum(extent, 0).sum())
+    # V2-66 (Opus55 #63): render_panoramic (PN-4) reads any window containing 0 as
+    # arch-relative and adds the arch height. Express the 48 mm world window
+    # [max(z-24, vol_min), min(z+24, vol_max)] directly relative to z so that
+    # the interpretation is identical at every arch height.
+    z_min_rel = max(-24.0, vol_z_min - z)
+    z_max_rel = min(24.0, vol_z_max - z)
+    if not (np.isfinite(z_min_rel) and np.isfinite(z_max_rel)
+            and z_min_rel <= 0.0 <= z_max_rel and z_min_rel < z_max_rel):
+        raise PanoStepError("Cung nằm ngoài phạm vi Z của thể tích CBCT.")
     # Display pitch and unused, mandatory FDI fields follow scripts/slicer_smoke.py.
     # No tooth mask enters the preview, so none of the FDI thresholds are applied.
     return PanoConfig(
         min_control_points=3, curve_samples=256,
         pixel_spacing_s_mm=0.4, pixel_spacing_z_mm=0.4,
         slab_thickness_mm=slab_mm, slab_step_mm=0.5,
-        z_min_mm=max(z - 24, origin + np.minimum(extent, 0).sum()),
-        z_max_mm=min(z + 24, origin + np.maximum(extent, 0).sum()),
+        z_min_mm=z_min_rel,
+        z_max_mm=z_max_rel,
         projection_mode="mip", min_tooth_voxels=25, min_confidence_threshold=0.60,
         missing_gap_ratio_threshold=1.55, midline_tolerance_mm=2.0, max_arch_offset_mm=8.0,
     )

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import pdist
 from scipy.spatial.transform import Rotation
@@ -29,6 +29,14 @@ _MAX_SEED_SCALE_DEVIATION = 0.025
 _MAX_SEED_EDGE_DEVIATION = 0.03
 # A square six-equation fit can interpolate every sample even at a wrong pose.
 MIN_IOS_POINTS = 7
+# V2-66 P1-1: observability is judged on a Gaussian-smoothed copy of the CBCT
+# so voxel staircase noise on a sphere or cylinder cannot fake rotation
+# constraints. The rotation block of J is scaled by the RMS lever arm so the
+# singular-value ratio is dimensionless. Calibrated on voxelized Gaussian
+# (sigma=1 voxel) probes: asymmetric solids >= 0.2, discretized cylinder
+# <= 0.03, discretized sphere <= 0.01. A numerical screen, not a clinical limit.
+_OBS_SMOOTH_SIGMA_VOX = 3.0
+_OBS_MIN_SV_RATIO = 0.08
 
 
 @dataclass(frozen=True)
@@ -231,20 +239,29 @@ class _DistanceField:
         valid = ((ijk >= 1) & (ijk <= self.shape - 2)).all(axis=1)
         q = ijk[valid]
 
+        smooth = gaussian_filter(np.asarray(self.data, dtype=np.float64),
+                                 _OBS_SMOOTH_SIGMA_VOX, mode="nearest")
+
         def sample(x):
-            return map_coordinates(self.data, x.T[::-1], order=1, output=np.float64)
+            return map_coordinates(smooth, x.T[::-1], order=1, output=np.float64)
 
         indices = np.column_stack([sample(q + axis) - sample(q - axis) for axis in np.eye(3)])
         grad = indices @ self.inverse
         length = np.linalg.norm(grad, axis=1)
-        keep = length > 0
+        scale = length.max() if len(length) else 0.
+        keep = length > 1e-9 * scale if scale > 0 else length > 0
         if keep.sum() < MIN_IOS_POINTS:
             raise RegistrationError("Insufficient CBCT gradients")
         g = grad[keep] / length[keep, None]
         p = points[valid][keep]
-        j = np.column_stack((np.cross(p - p.mean(0), g), g))
+        arm = p - p.mean(0)
+        lever = float(np.sqrt(np.mean(np.einsum("ij,ij->i", arm, arm))))
+        if not np.isfinite(lever) or lever <= 0:
+            raise RegistrationError("Unobservable CBCT intensity gradients")
+        j = np.column_stack((np.cross(arm, g) / lever, g))
         sv = np.linalg.svd(j, compute_uv=False)
-        if sv[-1] <= 1e-6 * sv[0]:
+        self.last_observability_ratio = float(sv[-1] / sv[0]) if sv[0] > 0 else 0.
+        if not sv[0] > 0 or sv[-1] <= _OBS_MIN_SV_RATIO * sv[0]:
             raise RegistrationError("Unobservable CBCT intensity gradients")
         if normals is None:
             return None

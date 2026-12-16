@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,25 +58,13 @@ _AI_EXACT_TOKENS = frozenset({
     "none",
     "null",
     "nan",
+    "automated",
 })
-_AI_PREFIXES = (
-    "agent",
-    "subagent",
-    "claude",
-    "gemini",
-    "gpt",
-    "chatgpt",
-    "openai",
-    "anthropic",
-    "llm",
-    "bot",
-    "system",
-    "auto",
+_AI_MODEL_VERSIONED = re.compile(
+    r"(?:%s)\d\w*" % "|".join(sorted(_AI_EXACT_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
 )
-_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
-_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_TOKEN_SPLIT_RE = re.compile(r"[\s_\-./:,;()\[\]{}]+")
-_AI_NUM_TOKEN_RE = re.compile(r"\Aai\d+\Z")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_TRAILING_DIGITS_RE = re.compile(r"\d+\Z")
 
 
 class DecisionError(Exception):
@@ -102,28 +91,46 @@ def _to_py_number(x: object, label: str = "giá trị") -> int | float:
     return x  # type: ignore[return-value]
 
 
+def _iter_actor_tokens(text: str):
+    """Tách từ Unicode + CamelCase (giữ nguyên cả từ gốc để chặn kiểu xen kẽ chữ hoa/thường như CoDeX)."""
+    for word in _WORD_RE.findall(text):
+        yield word
+        start = 0
+        for i in range(1, len(word)):
+            if word[i].isupper() and (
+                word[i - 1].islower()
+                or word[i - 1].isdigit()
+                or (word[i - 1].isupper() and word[i + 1 : i + 2].islower())
+            ):
+                yield word[start:i]
+                start = i
+        if start:
+            yield word[start:]
+
+
 def _is_ai(who: object) -> bool:
-    """Lớp chặn thứ hai chống AI/agent/rỗng làm người duyệt, tránh báo nhầm tên Việt."""
+    """Lớp chặn thứ hai chống AI/agent/rỗng làm người duyệt, tránh báo nhầm tên Việt.
+
+    AUDIT-V244R P2-1: chuẩn hóa đồng bộ với ``ivn.review.is_ai_actor`` và ``workflow_gate.is_ai_actor``
+    (NFKC, bỏ ký tự định dạng ẩn ``Cf``, gập chữ I có chấm, giữ nguyên từ gốc cho kiểu xen kẽ chữ
+    hoa/thường ``CoDeX``/``CLaUdE``, tách CamelCase Unicode ``BácSĩCodex2``, hậu tố phiên bản ``codex7b``).
+    """
     if not isinstance(who, str):
         return True
-    w = who.strip()
-    if not w:
-        return True
-    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", _CAMEL_ACRONYM_RE.sub(r"\1 \2", w))
-    wl = spaced.lower()
-    if wl in {"none", "null", "nan"}:
-        return True
-    tokens = [t for t in _TOKEN_SPLIT_RE.split(wl) if t]
-    if not tokens:
-        return True
-    for tok in tokens:
-        if tok in _AI_EXACT_TOKENS:
+    cleaned = "".join(ch for ch in unicodedata.normalize("NFKC", who) if unicodedata.category(ch) != "Cf")
+    identified = False
+    for raw in _iter_actor_tokens(cleaned):
+        identified = True
+        tok = raw.casefold().replace("i\u0307", "i")
+        stem = _TRAILING_DIGITS_RE.sub("", tok)
+        if (
+            tok in _AI_EXACT_TOKENS
+            or (bool(stem) and stem in _AI_EXACT_TOKENS)
+            or _AI_MODEL_VERSIONED.fullmatch(tok) is not None
+            or tok.startswith(("agent", "subagent"))
+        ):
             return True
-        if any(tok.startswith(prefix) for prefix in _AI_PREFIXES):
-            return True
-        if _AI_NUM_TOKEN_RE.match(tok):
-            return True
-    return False
+    return not identified
 
 
 def _load_reviewers(path: Path | str | None = None) -> frozenset[str]:
