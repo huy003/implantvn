@@ -1459,6 +1459,7 @@ def _measure_context_contact(
     interior_min_clr: float | None = None
     solid_containment = False
     has_open_transverse = False
+    has_open_inside_crown = False
 
     def _record_interior(val: float) -> None:
         nonlocal interior_min_clr
@@ -1523,14 +1524,17 @@ def _measure_context_contact(
                 )
                 if np.any(t_v_in):
                     cand_blocks.append(target_local[t_v_in])
-                if len(target_f) <= 4096:
-                    t_c_in = np.all(
-                        (accel.centroids > crown_accel.bbox_min - 1e-9)
-                        & (accel.centroids < crown_accel.bbox_max + 1e-9),
-                        axis=1,
-                    )
-                    if np.any(t_c_in):
-                        cand_blocks.append(accel.centroids[t_c_in])
+                t_c_in = np.all(
+                    (accel.centroids > crown_accel.bbox_min - 1e-9)
+                    & (accel.centroids < crown_accel.bbox_max + 1e-9),
+                    axis=1,
+                )
+                if np.any(t_c_in):
+                    c_in_pts = accel.centroids[t_c_in]
+                    if len(c_in_pts) > 16384:
+                        step_c = max(1, len(c_in_pts) // 16384)
+                        c_in_pts = c_in_pts[::step_c]
+                    cand_blocks.append(c_in_pts)
                 # Always include 1 representative vertex per target connected component for exact containment.
                 comp_reps = _mesh_component_representatives(target_f, len(target_local))
                 rep_pts = target_local[np.asarray(comp_reps, dtype=np.int64)] if comp_reps else np.empty((0, 3))
@@ -1543,9 +1547,21 @@ def _measure_context_contact(
                     if np.any(inside_rev):
                         in_idx = np.flatnonzero(inside_rev)
                         rev_deepest = float(np.min(sd_rev[in_idx]))
-                        # Complete/disjoint component containment (P1-9): preserve inside witness independently
-                        # of projected crown points whenever a closed target component sits strictly inside crown.
-                        if target_closed and len(rep_pts) > 0:
+                        if not target_closed and rev_deepest < -_ZERO_DIST_EPS:
+                            try:
+                                bnb_open_d, _, _ = _max_penetration_bnb(
+                                    accel, crown_accel, initial_depth=max(0.0, -rev_deepest)
+                                )
+                            except CrownError as exc:
+                                raise CrownEvalError(str(exc)) from exc
+                            rev_deepest = min(rev_deepest, -float(bnb_open_d))
+                            has_open_inside_crown = True
+                            _record_interior(rev_deepest)
+                            if not has_open_transverse:
+                                solid_containment = True
+                        # Complete/disjoint component containment (P1-9 & P1-1): preserve inside witness independently
+                        # of projected crown points whenever a closed or open target component sits inside crown.
+                        if len(rep_pts) > 0:
                             rep_in_slice = inside_rev[-len(rep_pts) :]
                             if bool(np.any(rep_in_slice)) and (not hit_face_set):
                                 solid_containment = True
@@ -1867,29 +1883,32 @@ def _measure_context_contact(
                             )
                         face_band[fi] = max(float(face_band[fi]), ref_band)
 
-    # Open-target transverse crossing decision (P1-8):
-    # - At zero tolerance (penetration_tol_mm == 0): any strict transverse intersection is a proven FAIL.
+    # Open-target transverse crossing & reverse interior containment decision (P1-8 & P1-1):
+    # - At zero tolerance (penetration_tol_mm == 0): any strict transverse intersection or interior point is FAIL.
     # - At positive tolerance (penetration_tol_mm > 0): proven depth < -tol -> FAIL; otherwise open-surface
     #   signed extent cannot be bounded -> return UNKNOWN cleanly.
-    if has_open_transverse:
+    if has_open_transverse or has_open_inside_crown:
         cur_min_chk = arr_min if interior_min_clr is None else min(arr_min, interior_min_clr)
         cur_pen_chk = max(0.0, float(np.sum(face_pen)))
-        if penetration_tol_mm > 0.0 and not (cur_min_chk < -penetration_tol_mm - 1e-9 and cur_pen_chk > 0.0):
+        if penetration_tol_mm > 0.0 and cur_min_chk >= -penetration_tol_mm - 1e-9:
             return None, None, None, None, None, "UNKNOWN", None, False
-        if cur_min_chk >= -_ZERO_DIST_EPS:
-            # Strict transverse intersection verified at zero tolerance; record explicit negative witness.
-            _record_interior(-1e-6)
-        if cur_pen_chk <= 0.0 and transverse_segs_by_face:
-            fi_t = min(transverse_segs_by_face.keys())
-            s0_t, s1_t = transverse_segs_by_face[fi_t][0]
-            w_t = 0.5 * (s0_t + s1_t)
-            d_t = interior_min_clr if (interior_min_clr is not None and interior_min_clr < 0.0) else -1e-6
-            face_pen[fi_t] = max(
-                float(face_pen[fi_t]),
-                _star_split_pen_area(
-                    cv0[fi_t], cv1[fi_t], cv2[fi_t], signed_ro[crown_faces[fi_t]], w_t, d_t, -penetration_tol_mm
-                ),
-            )
+        if has_open_transverse:
+            if cur_min_chk >= -_ZERO_DIST_EPS:
+                # Strict transverse intersection verified at zero tolerance; record explicit negative witness.
+                _record_interior(-1e-6)
+            if cur_pen_chk <= 0.0 and transverse_segs_by_face:
+                fi_t = min(transverse_segs_by_face.keys())
+                s0_t, s1_t = transverse_segs_by_face[fi_t][0]
+                w_t = 0.5 * (s0_t + s1_t)
+                d_t = interior_min_clr if (interior_min_clr is not None and interior_min_clr < 0.0) else -1e-6
+                face_pen[fi_t] = max(
+                    float(face_pen[fi_t]),
+                    _star_split_pen_area(
+                        cv0[fi_t], cv1[fi_t], cv2[fi_t], signed_ro[crown_faces[fi_t]], w_t, d_t, -penetration_tol_mm
+                    ),
+                )
+        elif max(0.0, float(np.sum(face_pen))) <= 0.0:
+            solid_containment = True
 
     if interior_min_clr is not None and interior_min_clr < arr_min - 1e-12:
         min_clearance = _clean_zero(interior_min_clr)
@@ -1897,6 +1916,8 @@ def _measure_context_contact(
     else:
         min_clearance = _clean_zero(arr_min)
         report_interior_min = None
+    if solid_containment and report_interior_min is None:
+        solid_containment = False
 
     pen_area = _clean_zero(max(0.0, float(np.sum(face_pen))))
     if min_clearance >= -penetration_tol_mm:

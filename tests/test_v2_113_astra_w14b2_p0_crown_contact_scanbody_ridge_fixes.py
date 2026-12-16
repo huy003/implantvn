@@ -682,3 +682,455 @@ def test_14_p3_3_test_v2_102_uses_portable_implantvnlib_imports() -> None:
     assert "from ImplantVNLib.logic.guide_window_step import" in src
     assert "from ImplantVNLib.logic.prosthetic_step import" in src
     assert "from ImplantVNLib.logic.real_plan import" in src
+
+
+# =============================================================================
+# 8. AUDIT-V2113 Regression Closures (1 P0 · 2 P1 · 2 P2 · 1 P3)
+# =============================================================================
+
+
+def _make_audit_v2113_repro_a_tall_wall_lateral_window() -> Tuple[np.ndarray, np.ndarray]:
+    """Exact AUDIT-V2113 P0-1 Repro A: closed genus-0 solid (v=92, f=180, vol=944.5 mm3).
+
+    Block [-5,5]^2 x [0,10] with pocket [0.8,3.0] x [-1.5,1.5] x [0.5,8.0] opening straight
+    out +X through a 3.0 x 1.0 mm lateral window [3.0,5.0] x [-1.5,1.5] x [3.5,4.5], where
+    the x=0.8 pocket wall is a single unsubdivided 2-triangle quad spanning z in [0.5, 8.0].
+    """
+    xs = [-5.0, 0.8, 3.0, 5.0]
+    ys = [-5.0, -1.5, 1.5, 5.0]
+    zs = [0.0, 0.5, 3.5, 4.5, 8.0, 10.0]
+    nx, ny, nz = len(xs) - 1, len(ys) - 1, len(zs) - 1
+    occ = np.zeros((nx, ny, nz), dtype=bool)
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                cx = 0.5 * (xs[i] + xs[i + 1])
+                cy = 0.5 * (ys[j] + ys[j + 1])
+                cz = 0.5 * (zs[k] + zs[k + 1])
+                in_pocket = 0.8 < cx < 3.0 and -1.5 < cy < 1.5 and 0.5 < cz < 8.0
+                in_window = 3.0 < cx < 5.0 and -1.5 < cy < 1.5 and 3.5 < cz < 4.5
+                occ[i, j, k] = not (in_pocket or in_window)
+
+    vmap = {}
+    verts = []
+    faces = []
+
+    def gv(xv: float, yv: float, zv: float) -> int:
+        key = (xv, yv, zv)
+        if key not in vmap:
+            vmap[key] = len(verts)
+            verts.append([xv, yv, zv])
+        return vmap[key]
+
+    def add_quad(a: int, b: int, c: int, d: int) -> None:
+        faces.append((a, b, c))
+        faces.append((a, c, d))
+
+    for i in range(nx + 1):
+        for j in range(ny):
+            for k in range(nz):
+                sa = bool(occ[i - 1, j, k]) if i > 0 else False
+                sb = bool(occ[i, j, k]) if i < nx else False
+                if i == 1 and j == 1 and k in (1, 2, 3):
+                    if k == 1:
+                        add_quad(
+                            gv(0.8, -1.5, 0.5),
+                            gv(0.8, 1.5, 0.5),
+                            gv(0.8, 1.5, 8.0),
+                            gv(0.8, -1.5, 8.0),
+                        )
+                    continue
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k + 1]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                        gv(xs[i], ys[j + 1], zs[k + 1]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                    )
+
+    for i in range(nx):
+        for j in range(ny + 1):
+            for k in range(nz):
+                sa = bool(occ[i, j - 1, k]) if j > 0 else False
+                sb = bool(occ[i, j, k]) if j < ny else False
+                if i == 1 and j in (1, 2) and k in (1, 2, 3):
+                    if k == 1:
+                        yv = ys[j]
+                        p00, p03 = gv(0.8, yv, 0.5), gv(0.8, yv, 8.0)
+                        q0 = gv(3.0, yv, 0.5)
+                        q1 = gv(3.0, yv, 3.5)
+                        q2 = gv(3.0, yv, 4.5)
+                        q3 = gv(3.0, yv, 8.0)
+                        if j == 1:
+                            faces.extend([(p00, q1, q0), (p00, q2, q1), (p00, p03, q2), (p03, q3, q2)])
+                        else:
+                            faces.extend([(p00, q0, q1), (p00, q1, q2), (p00, q2, p03), (p03, q2, q3)])
+                    continue
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                        gv(xs[i + 1], ys[j], zs[k + 1]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k + 1]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                    )
+
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz + 1):
+                sa = bool(occ[i, j, k - 1]) if k > 0 else False
+                sb = bool(occ[i, j, k]) if k < nz else False
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j + 1], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                        gv(xs[i + 1], ys[j + 1], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                    )
+
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_audit_v2113_repro_b_zbent_lateral_slot(
+    *, z_port_lo: float = 1.0, z_port_hi: float = 2.5, with_cervical_socket: bool = False
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact AUDIT-V2113 P0-1 Repro B: 3D Z-bent L-shaped lateral slot (v=98, f=192, vol=950.2 mm3)."""
+    xs = sorted({-5.0, -3.5, -1.5, 0.8, 2.0, 3.0, 5.0} if with_cervical_socket else {-5.0, 0.8, 2.0, 3.0, 5.0})
+    ys = [-5.0, -1.5, 1.5, 5.0]
+    zs = sorted({0.0, z_port_lo, z_port_hi, 6.0, 8.0, 10.0} if with_cervical_socket else {0.0, z_port_lo, z_port_hi, 8.0, 10.0})
+    nx, ny, nz = len(xs) - 1, len(ys) - 1, len(zs) - 1
+    occ = np.zeros((nx, ny, nz), dtype=bool)
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                cx = 0.5 * (xs[i] + xs[i + 1])
+                cy = 0.5 * (ys[j] + ys[j + 1])
+                cz = 0.5 * (zs[k] + zs[k + 1])
+                in_port = 2.0 < cx < 5.0 and -1.5 < cy < 1.5 and z_port_lo < cz < z_port_hi
+                in_chimney = 0.8 < cx < 3.0 and -1.5 < cy < 1.5 and z_port_hi < cz < 8.0
+                in_sock = with_cervical_socket and (-3.5 < cx < -1.5 and -1.5 < cy < 1.5 and 0.0 < cz < 6.0)
+                occ[i, j, k] = not (in_port or in_chimney or in_sock)
+
+    vmap = {}
+    verts = []
+    faces = []
+
+    def gv(xv: float, yv: float, zv: float) -> int:
+        key = (xv, yv, zv)
+        if key not in vmap:
+            vmap[key] = len(verts)
+            verts.append([xv, yv, zv])
+        return vmap[key]
+
+    def add_quad(a: int, b: int, c: int, d: int) -> None:
+        faces.append((a, b, c))
+        faces.append((a, c, d))
+
+    for i in range(nx + 1):
+        for j in range(ny):
+            for k in range(nz):
+                sa = bool(occ[i - 1, j, k]) if i > 0 else False
+                sb = bool(occ[i, j, k]) if i < nx else False
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k + 1]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                        gv(xs[i], ys[j + 1], zs[k + 1]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                    )
+    for i in range(nx):
+        for j in range(ny + 1):
+            for k in range(nz):
+                sa = bool(occ[i, j - 1, k]) if j > 0 else False
+                sb = bool(occ[i, j, k]) if j < ny else False
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                        gv(xs[i + 1], ys[j], zs[k + 1]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k + 1]),
+                        gv(xs[i], ys[j], zs[k + 1]),
+                    )
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz + 1):
+                sa = bool(occ[i, j, k - 1]) if k > 0 else False
+                sb = bool(occ[i, j, k]) if k < nz else False
+                if sa and not sb:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                        gv(xs[i + 1], ys[j + 1], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                    )
+                elif sb and not sa:
+                    add_quad(
+                        gv(xs[i], ys[j], zs[k]),
+                        gv(xs[i], ys[j + 1], zs[k]),
+                        gv(xs[i + 1], ys[j + 1], zs[k]),
+                        gv(xs[i + 1], ys[j], zs[k]),
+                    )
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0, 2])
+def test_15_audit_v2113_p0_1_repro_a_and_repro_b_lateral_window_and_3d_zbent_slot_fail(
+    pose_seed: int | None,
+) -> None:
+    from ivn.mesh_ops import mesh_topology_report
+
+    va, fa = _make_audit_v2113_repro_a_tall_wall_lateral_window()
+    rep_a = mesh_topology_report(va, fa)
+    assert va.shape == (92, 3) and fa.shape == (180, 3)
+    assert rep_a.is_closed_manifold and rep_a.euler_characteristic == 2
+    assert rep_a.signed_volume == pytest.approx(944.5, abs=1e-9)
+
+    vb, fb = _make_audit_v2113_repro_b_zbent_lateral_slot()
+    rep_b = mesh_topology_report(vb, fb)
+    assert vb.shape == (98, 3) and fb.shape == (192, 3)
+    assert rep_b.is_closed_manifold and rep_b.euler_characteristic == 2
+    assert rep_b.signed_volume == pytest.approx(950.2, abs=1e-9)
+
+    # Also verify hybrid crown having BOTH a true cervical socket AND a 3D Z-bent lateral slot,
+    # plus a basal Z-bent lateral slot entering flush at z=0.0.
+    vc, fc = _make_audit_v2113_repro_b_zbent_lateral_slot(with_cervical_socket=True)
+    vd, fd = _make_audit_v2113_repro_b_zbent_lateral_slot(z_port_lo=0.0, z_port_hi=1.0)
+
+    for v0, f0 in ((va, fa), (vb, fb), (vc, fc), (vd, fd)):
+        if pose_seed is None:
+            vm, plat, ax = v0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+        else:
+            rot, trans = random_se3_1000mm(pose_seed)
+            vm = transform_mesh((v0, f0), rot, trans)[0]
+            plat = tuple(trans.tolist())
+            ax = tuple((rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)).tolist())
+
+        qc = evaluate_screw_channel_emergence(
+            (vm, f0),
+            implant_platform_lps=plat,
+            implant_axis_lps=ax,
+            crown_occlusal_axis_lps=ax,
+            channel_radius_mm=1.0,
+            max_angulation_deg=20.0,
+            min_wall_thickness_mm=0.5,
+        )
+        assert qc.outer_radial_clearance_mm == pytest.approx(0.8, abs=1e-7)
+        assert qc.min_wall_thickness_mm == pytest.approx(-0.2, abs=1e-7)
+        assert qc.lateral_wall_perforation is True
+        assert qc.status == "FAIL"
+        assert prosthetic_contact_and_channel_qc(None, qc)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("pose_seed", [None, 0, 2])
+def test_16_audit_v2113_p1_1_open_antagonist_buried_inside_closed_crown_fails(
+    pose_seed: int | None,
+) -> None:
+    crown = make_box((-1.0, -1.0, -1.0), (1.0, 1.0, 0.0))
+    bv, bf = make_box((-0.95, -0.95, -0.6), (0.95, 0.95, -0.05))
+    b_open = (bv, bf[:-2])
+    if pose_seed is not None:
+        rot, trans = random_se3_1000mm(pose_seed)
+        crown = transform_mesh(crown, rot, trans)
+        b_open = transform_mesh(b_open, rot, trans)
+
+    # tol=0.0 and tol=0.2 (< 0.40 mm proven interior depth): solid_containment=True, FAIL.
+    for tol in (0.0, 0.2):
+        cmap = compute_prosthetic_contact_map(
+            crown,
+            antagonist_mesh=b_open,
+            occlusal_contact_band_mm=(0.0, 0.15),
+            interproximal_contact_band_mm=(0.0, 0.15),
+            penetration_tol_mm=tol,
+        )
+        assert cmap.occlusal_solid_containment is True
+        assert cmap.min_occlusal_clearance_mm == pytest.approx(-0.4, abs=1e-6)
+        assert cmap.occlusal_interior_min_clearance_mm == pytest.approx(-0.4, abs=1e-6)
+        assert cmap.occlusal_status == "FAIL"
+        assert cmap.status == "FAIL"
+        assert prosthetic_contact_and_channel_qc(cmap, None)["status"] == "FAIL"
+
+    # tol=0.5 (> 0.40 mm shell depth on open mesh): unenclosed depth unbounded -> UNKNOWN.
+    cmap_unk = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=b_open,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.5,
+    )
+    assert cmap_unk.occlusal_status == "UNKNOWN"
+    assert cmap_unk.status == "UNKNOWN"
+    assert prosthetic_contact_and_channel_qc(cmap_unk, None)["status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "spaced_tag",
+    [
+        "(0010, 0010)",
+        "(0040, 1001)",
+        "(0038, 0010)",
+        "0010, 0020",
+        "0040, 1001",
+        "0010  0010",
+        "(0010 , 0020)",
+    ],
+)
+def test_17_audit_v2113_p1_2_spaced_dicom_ps315_tags_blocked_zero_echo_all_gates(
+    spaced_tag: str,
+) -> None:
+    with pytest.raises(PhiF06GuardError) as exc_g:
+        validate_clean_identifier(spaced_tag, field_name="test_id")
+    assert spaced_tag not in str(exc_g.value)
+    assert "0010" not in str(exc_g.value) and "1001" not in str(exc_g.value)
+
+    fid = np.array([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 0.0, 20.0]])
+    with pytest.raises(NavExportError) as exc_nav:
+        verify_nav_fiducial_lever_arm_tre(
+            fid,
+            implant_platform_lps=(5.0, 5.0, 0.0),
+            implant_apex_lps=(5.0, 5.0, 10.0),
+            fle_rms_mm=0.25,
+            max_allowed_apex_tre_mm=1.0,
+            min_principal_radius_mm=1.0,
+            implant_id=spaced_tag,
+        )
+    assert spaced_tag not in str(exc_nav.value)
+
+    with pytest.raises(ResliceMeasureError) as exc_res:
+        ridge_and_anterior_loop_diagnostics(site_id=spaced_tag)
+    assert spaced_tag not in str(exc_res.value)
+
+    with pytest.raises(MultiImplantError) as exc_mi:
+        ImplantParallelismInput(spaced_tag, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0)
+    assert spaced_tag not in str(exc_mi.value)
+
+    rep_ok = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("IMP-46", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    object.__setattr__(rep_ok.implants[0], "implant_id", spaced_tag)
+    with pytest.raises(ValueError) as exc_rp:
+        multi_implant_parallelism_summary(rep_ok)
+    assert spaced_tag not in str(exc_rp.value)
+
+    v_tri, f_tri = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc_gh:
+        evaluate_guide_seating_tripod_stability(
+            v_tri,
+            f_tri,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(spaced_tag,),
+        )
+    assert spaced_tag not in str(exc_gh.value)
+
+    t_mut = _valid_pass_tripod()
+    object.__setattr__(t_mut.sleeve_margins[0], "sleeve_id", spaced_tag)
+    with pytest.raises(GuideWindowStepError) as exc_gw:
+        guide_seating_stability_diagnostics(tripod_report=t_mut)
+    assert spaced_tag not in str(exc_gw.value)
+
+    # 64-hex SHA256 digest containing "00100010" substring remains boundary-safe and accepted.
+    sha64 = "a" * 8 + "00100010" + "f" * 48
+    assert validate_clean_identifier(sha64, field_name="sha256") == sha64
+
+
+@pytest.mark.parametrize("asymmetry", [0.65, 0.75, 0.85])
+@pytest.mark.parametrize("kink_deg", [105.0, 120.0, 135.0])
+def test_18_audit_v2113_p2_1_steep_reentrant_v_bevel_neg_h_signed_fails(
+    asymmetry: float, kink_deg: float
+) -> None:
+    v_sc, f_sc = _make_stepped_360_collar_v_bevel_scanbody(
+        asymmetry=asymmetry, kink_deg=kink_deg
+    )
+    for seed in (None, 0, 30):
+        vm = v_sc if seed is None else transform_mesh((v_sc, f_sc), *random_se3_1000mm(seed))[0]
+        qc = evaluate_scanbody_mesh_geometry_qc(
+            vm,
+            f_sc,
+            expected_post_radius_mm=3.0,
+            radius_tol_mm=0.10,
+            min_post_height_mm=6.0,
+            min_flat_facet_area_mm2=4.0,
+            flat_planarity_tol_mm=0.02,
+        )
+        assert qc.status == "FAIL", f"Leaked steep V-bevel asym={asymmetry}, kink={kink_deg}, seed={seed}"
+
+
+def test_19_audit_v2113_p2_2_symmetric_rbh_vs_dome_contradiction_rejected() -> None:
+    vol, roi = _make_synthetic_sinus_case()
+    seg = segment_sinus_roi(vol, roi, bone_threshold=500.0, air_threshold=-500.0)
+    origin = (0.0, 0.0, 0.0)
+    axis_z = (0.0, 0.0, 1.0)
+    cert_rbh = ResidualBoneHeightResult(
+        6.0, 5.0, 1.0, 0.5, origin, (0.0, 0.0, 6.0), origin, axis_z,
+        provenance={"rbh_status": "CERTIFIED", "rbh_lower_bound_certified": True},
+        rbh_lower_bound_mm=5.0,
+        rbh_lower_bound_after_budget_mm=4.0,
+    )
+    for dome_disp in (12.0, 6.0):
+        unk_dome = SinusLiftDomeResult(
+            analytic_volume_mm3=10.0, planned_volume_mm3=10.0, planned_volume_cm3=0.01,
+            discretization_uncertainty_mm3=0.1, elevation_height_mm=4.0, lift_radius_mm=3.5,
+            error_budget_mm=0.5, approach="crestal",
+            rbh_lower_bound_mm=None, rbh_after_budget_mm=None, rbh_display_mm=dome_disp,
+            rbh_status="UNKNOWN", graft_mask=seg.bone_mask,
+        )
+        with pytest.raises(SinusError):
+            sinus_readiness_metrics(vol, segmentation=seg, rbh_result=cert_rbh, dome_result=unk_dome)
+
+
+def test_20_audit_v2113_p3_1_clean_vietnamese_colon_accepted_drive_letter_blocked() -> None:
+    for vn_label in ("Hàm dưới: răng 46", "Hàm trên: vùng 16", "Ghi chú: ca 36"):
+        assert validate_clean_identifier(vn_label, field_name="site_id") == vn_label
+        diag = ridge_and_anterior_loop_diagnostics(site_id=vn_label)
+        assert diag["site_id"] == vn_label
+        assert diag["phi_free"] is True
+
+    for drive_probe in ("C" + ":", "D" + ":data", "dir=" + "C" + ":"):
+        with pytest.raises(PhiF06GuardError):
+            validate_clean_identifier(drive_probe, field_name="site_id")
+        with pytest.raises(ResliceMeasureError) as exc_rm:
+            ridge_and_anterior_loop_diagnostics(site_id=drive_probe)
+        assert drive_probe not in str(exc_rm.value)

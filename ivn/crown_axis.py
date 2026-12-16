@@ -1148,20 +1148,25 @@ def _classify_inner_cavity_walls(
     unit_normals: np.ndarray,
     u_occ: np.ndarray,
     is_closed: bool,
+    *,
+    occ_cap_mask: np.ndarray | None = None,
+    cerv_cap_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Separate true inner intaglio cavity faces (walls & roofs) from outer exterior crown walls.
+    """Separate true bottom-opening cervical intaglio cavity faces from outer exterior crown walls.
 
-    An open single-shell crown never drops faces into inner_wall_ids. On a closed crown,
-    from ``q = c_f + eps * n_f``:
-      - Downward-facing intaglio ceiling/fillet faces (``n_f . u_occ <= -1e-2``): classified as
-        inner cavity iff ``occ_hits(+u_occ) >= 2`` AND ``enclosed_360`` (all 24 horizontal azimuth
-        rays hit >= 1 surface), without requiring ``n_hits(+n_f) >= 2`` (since ``+n_f`` exits out
-        the open cervical socket).
-      - Lateral/vertical wall faces (``n_f . u_occ > -1e-2``): classified as inner cavity iff
-        ``occ_hits(+u_occ) >= 2`` AND ``enclosed_360`` AND ``n_hits(+n_f) >= 2``.
-
-    Uses exact conservative 2D XY-AABB grid, 1D W-slab bins, 3D ray-AABB slab filter, and
-    batched 24-ray BLAS Möller-Trumbore (bit-identical to brute-force, >50x faster on SDF meshes).
+    An open single-shell crown never drops faces into ``inner_wall_ids``. On a closed oriented
+    2-manifold crown, combines:
+      1. 3D non-basal manifold cavity topology: groups ``wall_ids`` across mesh edges above the
+         cervical base plane ``W <= w_base + basal_tol``. A component can only be an internal
+         intaglio socket if its 3D boundary ``dC`` is non-empty, disjoint from the occlusal exit
+         cap, and opens strictly through ``cerv_cap_mask`` / the cervical base ``W approx w_base``
+         (rejecting 3D Z-bent lateral recesses and floating voids).
+      2. Per-face local enclosure from ``q = c_f + eps * n_f``: ``occ_hits(+u_occ) >= 2``,
+         ``n_hits(+n_f) >= 2`` (when ``n_f . u_occ >= 0`` or above basal rim), and exact Simulation-
+         of-Simplicity 2D section-contour winding nesting across both the centroid and every critical
+         mesh W-event interval midpoint inside ``(w_min[fi], w_max[fi])`` (eliminating tall-triangle
+         window straddling), with 3D component propagation so any unenclosed face marks its entire
+         non-cervical connected component as exterior.
     """
     if not is_closed or len(wall_ids) == 0:
         return wall_ids, np.empty((0,), dtype=np.int64)
@@ -1260,10 +1265,84 @@ def _classify_inner_cavity_walls(
             blk_w_min[bi] = float(np.min(w_min[seg]))
             blk_w_max[bi] = float(np.max(w_max[seg]))
 
-    inner_list: list[int] = []
-    outer_list: list[int] = []
+    # 3D non-basal manifold face-component topology & critical mesh W-events.
+    cerv_mask = (
+        _cervical_entry_cap_mask(p, faces, unit_normals, u_occ)
+        if cerv_cap_mask is None
+        else cerv_cap_mask
+    )
+    used_v = np.unique(faces)
+    w_used = w_coords[used_v]
+    w_base = float(np.min(w_used))
+    w_top = float(np.max(w_used))
+    w_true_span = max(w_top - w_base, 1e-6)
+    basal_tol = max(1e-4, 1e-5 * w_true_span)
+
+    w_sorted = np.sort(w_used)
+    if len(w_sorted) > 1:
+        keep_ev = np.empty(len(w_sorted), dtype=bool)
+        keep_ev[0] = True
+        keep_ev[1:] = np.diff(w_sorted) > 1e-6
+        w_events = w_sorted[keep_ev]
+    else:
+        w_events = w_sorted
+
+    in_wall = np.zeros(n_tris, dtype=bool)
+    in_wall[wall_ids] = True
+
+    he_f = np.repeat(np.arange(n_tris, dtype=np.int64), 3)
+    he_a = faces.ravel()
+    he_b = np.roll(faces, -1, axis=1).ravel()
+    e_lo = np.minimum(he_a, he_b)
+    e_hi = np.maximum(he_a, he_b)
+    e_ord = np.lexsort((e_hi, e_lo))
+    s_lo = e_lo[e_ord]
+    s_hi = e_hi[e_ord]
+    s_f = he_f[e_ord]
+    pair_idx = np.flatnonzero((s_lo[:-1] == s_lo[1:]) & (s_hi[:-1] == s_hi[1:]))
+    ea_f = s_f[pair_idx]
+    eb_f = s_f[pair_idx + 1]
+    e_w_max = np.maximum(w_coords[s_lo[pair_idx]], w_coords[s_hi[pair_idx]])
+
+    nc_adj: dict[int, list[int]] = {}
+    has_bnd_edge = np.zeros(n_tris, dtype=bool)
+    has_non_cerv_bnd = np.zeros(n_tris, dtype=bool)
+
+    for fa_i, fb_i, ew in zip(ea_f.tolist(), eb_f.tolist(), e_w_max.tolist()):
+        wa = bool(in_wall[fa_i])
+        wb = bool(in_wall[fb_i])
+        if wa and wb and ew > w_base + basal_tol:
+            nc_adj.setdefault(fa_i, []).append(fb_i)
+            nc_adj.setdefault(fb_i, []).append(fa_i)
+        else:
+            if wa:
+                has_bnd_edge[fa_i] = True
+                occ_nb = occ_cap_mask is not None and bool(occ_cap_mask[fb_i])
+                cerv_ok = (not occ_nb) and (bool(cerv_mask[fb_i]) or ew <= w_base + basal_tol)
+                if not cerv_ok:
+                    has_non_cerv_bnd[fa_i] = True
+            if wb:
+                has_bnd_edge[fb_i] = True
+                occ_nb = occ_cap_mask is not None and bool(occ_cap_mask[fa_i])
+                cerv_ok = (not occ_nb) and (bool(cerv_mask[fa_i]) or ew <= w_base + basal_tol)
+                if not cerv_ok:
+                    has_non_cerv_bnd[fb_i] = True
+
+    def _slab_at_w(w_q: float) -> np.ndarray:
+        if w_q < w_lo or w_q > w_hi:
+            return np.empty((0,), dtype=np.int64)
+        if w_bins is not None:
+            iw_q = min(b_w - 1, max(0, int((w_q - w_lo) / w_span * b_w)))
+            wc_q = w_bins[iw_q]
+            if len(wc_q) == 0:
+                return np.empty((0,), dtype=np.int64)
+            return wc_q[(w_min[wc_q] <= w_q + 1e-9) & (w_max[wc_q] >= w_q - 1e-9)]
+        return np.flatnonzero((w_min <= w_q + 1e-9) & (w_max >= w_q - 1e-9))
+
+    n_v_total = len(p)
     eps = 1e-4
-    for fi in wall_ids.tolist():
+
+    def _is_face_locally_enclosed(fi: int, comp_len: int) -> bool:
         c_f = centroids[fi]
         n_f = unit_normals[fi]
         n_dot_occ = float(np.dot(n_f, u_occ))
@@ -1274,15 +1353,13 @@ def _classify_inner_cavity_walls(
 
         # 1. Required for all inner cavity faces: +u_occ ray hits >= 2 distinct surfaces (XY-AABB prefiltered).
         if qu < u_lo or qu > u_hi or qv < v_lo or qv > v_hi:
-            outer_list.append(fi)
-            continue
+            return False
         if xy_bins is not None:
             ix = min(g_xy - 1, max(0, int((qu - u_lo) / u_span * g_xy)))
             iy = min(g_xy - 1, max(0, int((qv - v_lo) / v_span * g_xy)))
             cand = xy_bins[ix * g_xy + iy]
             if len(cand) == 0:
-                outer_list.append(fi)
-                continue
+                return False
             occ_sub = (
                 (u_min[cand] <= qu + pad)
                 & (u_max[cand] >= qu - pad)
@@ -1300,8 +1377,7 @@ def _classify_inner_cavity_walls(
                 & (w_max >= qw + 1e-5 - pad)
             )
         if len(occ_idx) < 2:
-            outer_list.append(fi)
-            continue
+            return False
         if (
             _count_vertical_occ_hits(
                 qu,
@@ -1322,33 +1398,19 @@ def _classify_inner_cavity_walls(
             )
             < 2
         ):
-            outer_list.append(fi)
-            continue
-
-        def _slab_at_w(w_q: float) -> np.ndarray:
-            if w_q < w_lo or w_q > w_hi:
-                return np.empty((0,), dtype=np.int64)
-            if w_bins is not None:
-                iw_q = min(b_w - 1, max(0, int((w_q - w_lo) / w_span * b_w)))
-                wc_q = w_bins[iw_q]
-                if len(wc_q) == 0:
-                    return np.empty((0,), dtype=np.int64)
-                return wc_q[(w_min[wc_q] <= w_q + 1e-9) & (w_max[wc_q] >= w_q - 1e-9)]
-            return np.flatnonzero((w_min <= w_q + 1e-9) & (w_max >= w_q - 1e-9))
+            return False
 
         slab_idx: np.ndarray | None = None
 
-        # 2. Fast 1-ray filter FIRST for lateral/vertical faces (n_f . u_occ > -1e-2):
-        #    require n_hits(+n_f) >= 2 (eliminates exterior overhanging crown faces before 2D slicing).
-        if n_dot_occ > -1e-2:
+        # 2. Fast 1-ray filter for lateral/vertical faces (avoiding downward escape right at basal rim):
+        if n_dot_occ >= 0.0 or (n_dot_occ > -1e-2 and qw > w_base + 0.05 * w_true_span):
             du = float(np.dot(n_f, e1_fb))
             dv = float(np.dot(n_f, e2_fb))
             dw = n_dot_occ
             if abs(dw) <= 1e-9:
                 slab_idx = _slab_at_w(qw)
                 if len(slab_idx) == 0:
-                    outer_list.append(fi)
-                    continue
+                    return False
                 n_sub = _ray_aabb_mask(
                     (qu, qv, qw),
                     (du, dv, dw),
@@ -1414,21 +1476,16 @@ def _classify_inner_cavity_walls(
                 )
                 n_idx = np.flatnonzero(n_mask)
             if len(n_idx) < 2:
-                outer_list.append(fi)
-                continue
+                return False
             if _count_distinct_ray_hits(q, n_f, p0[n_idx], p1[n_idx], p2[n_idx], min_t=1e-5) < 2:
-                outer_list.append(fi)
-                continue
+                return False
 
-        # 3. Required for all inner cavity faces: exact topological 2D section-contour enclosure
-        #    (points in the unbounded exterior complement — including bent exterior slots — stay outer).
+        # 3. Exact topological 2D section-contour enclosure at centroid height.
         if slab_idx is None:
             slab_idx = _slab_at_w(qw)
             if len(slab_idx) == 0:
-                outer_list.append(fi)
-                continue
+                return False
 
-        n_v_total = len(p)
         if not _is_enclosed_in_2d_section_contours(
             qu,
             qv,
@@ -1442,50 +1499,132 @@ def _classify_inner_cavity_walls(
             w_coords,
             n_v_total,
         ):
-            outer_list.append(fi)
-            continue
+            return False
 
-        # On tall lateral/vertical faces spanning > 0.5 mm axially, also verify lower & upper
-        # interior slices so a face spanning a connectivity change (closed above, open slot below)
-        # is conservatively retained as an outer wall.
-        if n_dot_occ > -1e-2 and (float(w_max[fi] - w_min[fi]) > 0.5):
+        # 4. Critical mesh W-event interval midpoints strictly inside (w_min[fi], w_max[fi])
+        #    so no lateral window of any height can ever be straddled by a tall candidate face.
+        f_w_span = float(w_max[fi] - w_min[fi])
+        if n_dot_occ > -1e-2 and ((comp_len <= 512 and f_w_span > 1e-5) or f_w_span > 0.45):
             tv = (p0[fi], p1[fi], p2[fi])
             tw = (float(w0_a[fi]), float(w1_a[fi]), float(w2_a[fi]))
             ord_v = sorted((0, 1, 2), key=lambda idx: tw[idx])
             v_lo_pt, v_md_pt, v_hi_pt = tv[ord_v[0]], tv[ord_v[1]], tv[ord_v[2]]
-            tall_ok = True
-            for q_alt in (
-                0.80 * v_lo_pt + 0.10 * v_md_pt + 0.10 * v_hi_pt + eps * n_f,
-                0.10 * v_lo_pt + 0.10 * v_md_pt + 0.80 * v_hi_pt + eps * n_f,
-            ):
-                au_q = float(np.dot(q_alt, e1_fb))
-                av_q = float(np.dot(q_alt, e2_fb))
-                aw_q = float(np.dot(q_alt, u_occ))
-                s_alt = _slab_at_w(aw_q)
-                if not _is_enclosed_in_2d_section_contours(
-                    au_q,
-                    av_q,
-                    aw_q,
-                    s_alt,
-                    f0,
-                    f1,
-                    f2,
-                    u_coords,
-                    v_coords,
-                    w_coords,
-                    n_v_total,
-                ):
-                    tall_ok = False
-                    break
-            if not tall_ok:
-                outer_list.append(fi)
-                continue
+            w_a, w_b, w_c = tw[ord_v[0]], tw[ord_v[1]], tw[ord_v[2]]
+            if w_c - w_a > 1e-6:
+                i_ev0 = int(np.searchsorted(w_events, w_a + 1e-6, side="right"))
+                i_ev1 = int(np.searchsorted(w_events, w_c - 1e-6, side="left"))
+                int_evs = w_events[i_ev0:i_ev1]
+                if len(int_evs) > 31:
+                    sel = np.linspace(0, len(int_evs) - 1, 15, dtype=np.int64)
+                    int_evs = int_evs[np.unique(sel)]
+                cuts = [w_a, *int_evs.tolist(), w_c]
+                for ev_lo, ev_hi in zip(cuts[:-1], cuts[1:]):
+                    gap_ev = ev_hi - ev_lo
+                    if gap_ev <= 1e-7:
+                        continue
+                    w_mid = 0.5 * (ev_lo + ev_hi)
+                    t_ac = (w_mid - w_a) / (w_c - w_a)
+                    pt_1 = v_lo_pt + t_ac * (v_hi_pt - v_lo_pt)
+                    if w_mid <= w_b:
+                        pt_2 = (
+                            v_lo_pt + ((w_mid - w_a) / (w_b - w_a)) * (v_md_pt - v_lo_pt)
+                            if (w_b - w_a) > 1e-12
+                            else v_md_pt
+                        )
+                    else:
+                        pt_2 = (
+                            v_md_pt + ((w_mid - w_b) / (w_c - w_b)) * (v_hi_pt - v_md_pt)
+                            if (w_c - w_b) > 1e-12
+                            else v_md_pt
+                        )
+                    eps_loc = min(eps, 0.25 * gap_ev)
+                    q_alt = 0.5 * (pt_1 + pt_2) + eps_loc * n_f
+                    au_q = float(np.dot(q_alt, e1_fb))
+                    av_q = float(np.dot(q_alt, e2_fb))
+                    aw_q = float(np.dot(q_alt, u_occ))
+                    s_alt = _slab_at_w(aw_q)
+                    if not _is_enclosed_in_2d_section_contours(
+                        au_q,
+                        av_q,
+                        aw_q,
+                        s_alt,
+                        f0,
+                        f1,
+                        f2,
+                        u_coords,
+                        v_coords,
+                        w_coords,
+                        n_v_total,
+                    ):
+                        return False
+                if len(int_evs) == 0 and f_w_span > 0.45:
+                    for q_alt in (
+                        0.80 * v_lo_pt + 0.10 * v_md_pt + 0.10 * v_hi_pt + eps * n_f,
+                        0.10 * v_lo_pt + 0.10 * v_md_pt + 0.80 * v_hi_pt + eps * n_f,
+                    ):
+                        au_q = float(np.dot(q_alt, e1_fb))
+                        av_q = float(np.dot(q_alt, e2_fb))
+                        aw_q = float(np.dot(q_alt, u_occ))
+                        s_alt = _slab_at_w(aw_q)
+                        if not _is_enclosed_in_2d_section_contours(
+                            au_q,
+                            av_q,
+                            aw_q,
+                            s_alt,
+                            f0,
+                            f1,
+                            f2,
+                            u_coords,
+                            v_coords,
+                            w_coords,
+                            n_v_total,
+                        ):
+                            return False
+        return True
 
-        inner_list.append(fi)
+    visited_wall = np.zeros(n_tris, dtype=bool)
+    is_inner_face = np.zeros(n_tris, dtype=bool)
 
-    if not outer_list:
+    for seed_fi in wall_ids.tolist():
+        if visited_wall[seed_fi]:
+            continue
+        comp: list[int] = [seed_fi]
+        visited_wall[seed_fi] = True
+        head = 0
+        comp_has_bnd = False
+        comp_has_non_cerv = False
+        while head < len(comp):
+            cur = comp[head]
+            head += 1
+            if has_bnd_edge[cur]:
+                comp_has_bnd = True
+            if has_non_cerv_bnd[cur]:
+                comp_has_non_cerv = True
+            for nb in nc_adj.get(cur, ()):
+                if not visited_wall[nb]:
+                    visited_wall[nb] = True
+                    comp.append(nb)
+
+        # Must open strictly through cervical base (non-empty dC, zero non-cervical/occlusal boundary edges).
+        if (not comp_has_bnd) or comp_has_non_cerv:
+            continue
+
+        comp_len = len(comp)
+        comp_ok = True
+        for fi in comp:
+            if not _is_face_locally_enclosed(fi, comp_len):
+                comp_ok = False
+                break
+        if comp_ok:
+            for fi in comp:
+                is_inner_face[fi] = True
+
+    outer_mask_w = ~is_inner_face[wall_ids]
+    if bool(np.all(outer_mask_w)):
         return wall_ids, np.empty((0,), dtype=np.int64)
-    return np.asarray(outer_list, dtype=np.int64), np.asarray(inner_list, dtype=np.int64)
+    if not bool(np.any(outer_mask_w)):
+        return wall_ids, np.empty((0,), dtype=np.int64)
+    return wall_ids[outer_mask_w], wall_ids[~outer_mask_w]
 
 
 @dataclass(frozen=True)
@@ -1608,7 +1747,18 @@ def evaluate_screw_channel_emergence(
         wall_ids = np.flatnonzero(wall_mask)
 
         outer_wall_ids, inner_wall_ids = _classify_inner_cavity_walls(
-            wall_ids, p, crown_f, p0, p1, p2, centroids, unit_normals, u_occ, is_closed
+            wall_ids,
+            p,
+            crown_f,
+            p0,
+            p1,
+            p2,
+            centroids,
+            unit_normals,
+            u_occ,
+            is_closed,
+            occ_cap_mask=occ_cap_mask,
+            cerv_cap_mask=cerv_cap_mask,
         )
         c0, c1, c2 = _clip_triangles_forward_halfspace(
             p0[outer_wall_ids], p1[outer_wall_ids], p2[outer_wall_ids], u_imp

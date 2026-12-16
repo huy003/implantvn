@@ -401,7 +401,7 @@ _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
 _DIAG_PHI_PATH_RE = re.compile(
     r"(?:"
     r"[/\\]"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|(?<!\w)[A-Za-z]:"
     r"|file:[/]{2,}"
     r"|~[/\\]"
     r"|\\\\"

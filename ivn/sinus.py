@@ -2826,20 +2826,24 @@ def sinus_readiness_metrics(
                 rbh_lb = dome_lb
             rbh_disp = dome_disp
         else:
-            # Both rbh_result and dome_result supplied: reject contradictory simultaneous measurements.
+            # Both rbh_result and dome_result supplied: reject contradictory simultaneous measurements symmetrically.
+            if abs(rbh_disp - dome_disp) > 1e-6:
+                raise SinusError(
+                    "rbh_result and dome_result report contradictory RBH display measurements — fail closed"
+                )
+            if rbh_stat != raw_dome_stat:
+                raise SinusError(
+                    f"rbh_result ({rbh_stat}) contradicts dome_result ({raw_dome_stat}) — fail closed"
+                )
             if (
                 rbh_stat == RBH_STATUS_CERTIFIED
                 and raw_dome_stat == RBH_STATUS_CERTIFIED
                 and rbh_lb is not None
                 and dome_lb is not None
-                and (abs(rbh_lb - dome_lb) > 1e-6 or abs(rbh_disp - dome_disp) > 1e-6)
+                and abs(rbh_lb - dome_lb) > 1e-6
             ):
                 raise SinusError(
                     "rbh_result and dome_result report contradictory certified RBH measurements — fail closed"
-                )
-            if rbh_stat == RBH_STATUS_UNKNOWN and raw_dome_stat == RBH_STATUS_CERTIFIED:
-                raise SinusError(
-                    "rbh_result (UNKNOWN) contradicts dome_result (CERTIFIED) — fail closed"
                 )
 
     ridge_vol: float | None = None
