@@ -29,7 +29,7 @@ import numpy as np
 from ivn.decision.constraints import filter_feasible
 from ivn.decision.engine import ORDERING_RULE as _ENGINE_ORDERING_RULE
 from ivn.decision.engine import DecisionResult, decide, verify_decision_provenance
-from ivn.decision.model import Candidate, Constraint, DecisionConfig, DecisionError, ImplantPlan, Objective, _is_ai, _json_safe_value
+from ivn.decision.model import Candidate, Constraint, DecisionConfig, DecisionError, ImplantPlan, Objective, _is_ai
 from ivn.decision.pareto import non_dominated_sort, objective_vector
 from ivn.review import ALLOWED as _REVIEW_STATES
 from ivn.review import ReviewError, ReviewGraph, is_ai_actor
@@ -60,6 +60,19 @@ _NO_CONFIG_MIN_NERVE_CLEARANCE_MM: float = 2.0
 _DECISION_PROPOSAL_KINDS: frozenset[str] = frozenset({"decision_proposal", "implant_plan", "plan"})
 _DECISION_APPROVED_KINDS: frozenset[str] = frozenset({"decision_approved", "implant_plan", "plan"})
 _VALID_DECISION_ARTIFACT_KINDS: frozenset[str] = _DECISION_PROPOSAL_KINDS | _DECISION_APPROVED_KINDS
+_UPSTREAM_PREREQ_KINDS: frozenset[str] = frozenset({
+    "segmentation",
+    "seg",
+    "mask",
+    "measurement",
+    "intake",
+    "registration",
+    "prosthetic",
+    "clinician_form",
+    "fdi_site",
+    "pano",
+    "bite",
+})
 _CAMEL_TOKEN_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _NON_ALNUM_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -149,19 +162,20 @@ def _deep_json_safe(value: object, label: str = "dữ liệu") -> Any:
         return out
     if isinstance(value, (list, tuple)):
         return [_deep_json_safe(item, label) for item in value]
-    converted = _json_safe_value(value)
-    if converted is None:
-        return None
-    if isinstance(converted, bool):
-        return converted
-    if isinstance(converted, int):
-        return converted
-    if isinstance(converted, float):
-        if not math.isfinite(converted):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        try:
+            fv = float(value)
+        except (OverflowError, TypeError, ValueError):
             return None
-        return 0.0 if converted == 0.0 else converted
-    if isinstance(converted, str):
-        return converted
+        if not math.isfinite(fv):
+            return None
+        return 0.0 if fv == 0.0 else fv
+    if isinstance(value, str):
+        return value
     raise OptionsError(f"{label}: giá trị không tuần tự hóa được sang JSON: {value!r}")
 
 
@@ -270,6 +284,7 @@ def _validate_version_pairs(pairs: object, label: str) -> None:
 def _compute_bundle_safety_context(
     items: Sequence[tuple[Mapping[str, Any], tuple[str, ...]]],
     config: DecisionConfig | None = None,
+    constraints: Sequence[Constraint] | None = None,
 ) -> tuple[set[str], bool, bool, bool]:
     """Tổng hợp khóa an toàn bắt buộc và xác định cấu trúc hàm đối diện/chưa phân đoạn trên toàn tập phương án."""
     all_safety_keys: set[str] = set()
@@ -299,14 +314,18 @@ def _compute_bundle_safety_context(
                 if _has_root_token(k):
                     any_root_present = True
 
+    active_constraints: list[Constraint] = []
     if isinstance(config, DecisionConfig):
-        for c in config.constraints:
-            if _has_sinus_token(c.metric):
-                any_sinus_present = True
-            if _has_nerve_token(c.metric):
-                any_canal_present = True
-            if _has_root_token(c.metric):
-                any_root_present = True
+        active_constraints.extend(config.constraints)
+    if constraints:
+        active_constraints.extend(constraints)
+    for c in active_constraints:
+        if _has_sinus_token(c.metric):
+            any_sinus_present = True
+        if _has_nerve_token(c.metric):
+            any_canal_present = True
+        if _has_root_token(c.metric):
+            any_root_present = True
 
     return (
         all_safety_keys,
@@ -385,9 +404,17 @@ def _verify_feasible_safety_metrics(
         isinstance(k, str)
         and "min_bone_wall" in k.lower()
         and _is_strict_finite_real(v)
+        and float(v) > 0.0
         for k, v in metrics.items()
     )
-    rbh_unknown_review = "RBH-UNKNOWN" in str(config_version).upper()
+    has_finite_containment = any(
+        isinstance(k, str)
+        and "bone_containment" in k.lower()
+        and _is_strict_finite_real(v)
+        and float(v) > 0.0
+        for k, v in metrics.items()
+    )
+    rbh_unknown_review = "RBH-UNKNOWN" in str(config_version).upper() and has_finite_wall and has_finite_containment
 
     measured_safety_count = 0
     for k, v in metrics.items():
@@ -924,6 +951,7 @@ class OptionPresentationBundle:
     _graph_event_prefix_len: int = field(default=-1, repr=False, compare=False)
     _graph_event_prefix_digest: str = field(default="", repr=False, compare=False)
     _downstream_decision_versions: tuple[tuple[str, int], ...] = field(default=(), repr=False, compare=False)
+    _full_payload_digest: str = field(default="", repr=False, compare=False)
     _provenance_seal: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1026,6 +1054,10 @@ class OptionPresentationBundle:
             self._graph_event_prefix_digest != "" and not _is_ascii_hex_64(self._graph_event_prefix_digest)
         ):
             raise OptionsError("OptionPresentationBundle._graph_event_prefix_digest không hợp lệ")
+        if type(self._full_payload_digest) is not str or (
+            self._full_payload_digest != "" and not _is_ascii_hex_64(self._full_payload_digest)
+        ):
+            raise OptionsError("OptionPresentationBundle._full_payload_digest không hợp lệ")
         if not isinstance(self._decision_provenance_ok, bool):
             raise OptionsError("OptionPresentationBundle._decision_provenance_ok phải là bool")
         if not _is_strict_int(self._decision_decided_ns) or self._decision_decided_ns < 0:
@@ -1062,7 +1094,6 @@ def _make_presented_option(
     review_status: str,
     clinician_edited: bool,
 ) -> PresentedOption:
-    cand_dict = cand.to_dict()
     raw_corrupt = _detect_corrupt_safety_keys(cand.metrics)
     return PresentedOption(
         candidate_id=cand.id,
@@ -1070,8 +1101,8 @@ def _make_presented_option(
         front_index=front_index,
         dominated_by=dominated_by,
         rejection_reasons=rejection_reasons,
-        plan=cand_dict["plan"],
-        metrics=cand_dict["metrics"],
+        plan=cand.plan.to_dict(),
+        metrics=cand.metrics,
         review_status=review_status,
         clinician_edited=clinician_edited,
         corrupt_safety_keys=raw_corrupt,
@@ -1113,35 +1144,54 @@ def _config_digest(config: DecisionConfig) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _verify_config_safety_coverage(
+def _verify_constraints_safety_coverage(
     metrics_list: Sequence[Mapping[str, Any]],
-    config: DecisionConfig,
+    constraints: Sequence[Constraint],
+    config_version: str,
 ) -> None:
-    """Chặn thay thế DecisionConfig bị làm yếu (vd xóa C-IAN hoặc hạ ngưỡng thần kinh < 2.0 mm)."""
-    if not isinstance(config, DecisionConfig):
-        raise OptionsError("config phải là DecisionConfig hợp lệ")
-    if len(config.constraints) == 0:
+    """Chặn ràng buộc an toàn giải phẫu bị xóa, ngược chiều (<=), không dương, hoặc lạm dụng nhãn RBH-UNKNOWN."""
+    if not constraints:
         raise OptionsError("DecisionConfig không có ràng buộc cứng nào (constraints rỗng) — fail closed")
 
     any_nerve_metric = False
     any_sinus_metric = False
+    any_rbh_key = False
+    any_finite_rbh = False
     for m in metrics_list:
         if not isinstance(m, Mapping):
             continue
         for k, v in m.items():
-            if not isinstance(k, str) or v is None:
+            if not isinstance(k, str):
                 continue
             kl = k.lower()
+            if kl in _KNOWN_RBH_KEYS:
+                any_rbh_key = True
+                if v is not None and _is_strict_finite_real(v):
+                    any_finite_rbh = True
+            if v is None:
+                continue
             if kl in _KNOWN_NERVE_CLEARANCE_KEYS:
                 any_nerve_metric = True
             if kl in _KNOWN_SINUS_OR_RBH_KEYS:
                 any_sinus_metric = True
 
     has_nerve_lb = False
-    for c in config.constraints:
+    has_sinus_or_rbh_lb = False
+    has_wall_lb = False
+    has_containment_lb = False
+    sinus_dist_keys = _PRIMARY_SINUS_CLEARANCE_KEYS | _EFFECTIVE_SINUS_CLEARANCE_KEYS
+    for c in constraints:
         cml = c.metric.lower()
-        if cml in _KNOWN_NERVE_CLEARANCE_KEYS and c.op in (">=", ">"):
-            if not _is_strict_finite_real(c.value) or float(c.value) <= 0.0:
+        if cml in _KNOWN_NERVE_CLEARANCE_KEYS:
+            if c.op not in (">=", ">"):
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc thần kinh {c.id!r} sai chiều an toàn ({c.op!r}) — fail closed"
+                )
+            if (
+                not _is_strict_finite_real(c.value)
+                or (c.op == ">=" and float(c.value) <= 0.0)
+                or (c.op == ">" and float(c.value) < 0.0)
+            ):
                 raise OptionsError(
                     f"DecisionConfig có ràng buộc thần kinh {c.id!r} không dương ({c.value!r}) — fail closed"
                 )
@@ -1150,25 +1200,75 @@ def _verify_config_safety_coverage(
                     f"DecisionConfig hạ ngưỡng thần kinh {c.id!r}={c.value!r} < {_NO_CONFIG_MIN_NERVE_CLEARANCE_MM} mm — fail closed"
                 )
             has_nerve_lb = True
+        elif cml in sinus_dist_keys:
+            if c.op not in (">=", ">"):
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc khoảng cách xoang {c.id!r} sai chiều an toàn ({c.op!r}) — fail closed"
+                )
+            if not _is_strict_finite_real(c.value) or float(c.value) < 0.0:
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc khoảng cách xoang {c.id!r} âm/không hợp lệ ({c.value!r}) — fail closed"
+                )
+            has_sinus_or_rbh_lb = True
+        elif cml in _KNOWN_RBH_KEYS:
+            if c.op not in (">=", ">"):
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc RBH {c.id!r} sai chiều an toàn ({c.op!r}) — fail closed"
+                )
+            if (
+                not _is_strict_finite_real(c.value)
+                or (c.op == ">=" and float(c.value) <= 0.0)
+                or (c.op == ">" and float(c.value) < 0.0)
+            ):
+                raise OptionsError(
+                    f"DecisionConfig có ràng buộc RBH {c.id!r} không dương ({c.value!r}) — fail closed"
+                )
+            has_sinus_or_rbh_lb = True
+        elif "min_bone_wall" in cml:
+            if (
+                c.op in (">=", ">")
+                and _is_strict_finite_real(c.value)
+                and ((c.op == ">=" and float(c.value) > 0.0) or (c.op == ">" and float(c.value) >= 0.0))
+            ):
+                has_wall_lb = True
+        elif "bone_containment" in cml:
+            if (
+                c.op in (">=", ">")
+                and _is_strict_finite_real(c.value)
+                and ((c.op == ">=" and float(c.value) > 0.0) or (c.op == ">" and float(c.value) >= 0.0))
+            ):
+                has_containment_lb = True
 
     if any_nerve_metric and not has_nerve_lb:
         raise OptionsError(
             "DecisionConfig thiếu ràng buộc cứng chặn dưới cho khoảng cách an toàn ống thần kinh (vd C-IAN) — fail closed"
         )
 
-    rbh_unknown = "RBH-UNKNOWN" in str(config.version).upper()
-    has_sinus_or_rbh = any(
-        c.metric.lower() in _KNOWN_SINUS_OR_RBH_KEYS
-        for c in config.constraints
+    rbh_unknown_valid = (
+        "RBH-UNKNOWN" in str(config_version).upper()
+        and any_rbh_key
+        and not any_finite_rbh
+        and has_wall_lb
+        and has_containment_lb
     )
-    if not any_nerve_metric and any_sinus_metric and not rbh_unknown and not has_sinus_or_rbh:
+    if not any_nerve_metric and any_sinus_metric and not rbh_unknown_valid and not has_sinus_or_rbh_lb:
         raise OptionsError(
-            "DecisionConfig thiếu ràng buộc cứng cho xoang hàm / chiều cao xương còn lại (RBH) — fail closed"
+            "DecisionConfig thiếu ràng buộc cứng chặn dưới cho xoang hàm / chiều cao xương còn lại (RBH) — fail closed"
         )
-    if not has_nerve_lb and not has_sinus_or_rbh and not rbh_unknown:
+    if not has_nerve_lb and not has_sinus_or_rbh_lb and not rbh_unknown_valid:
         raise OptionsError(
             "DecisionConfig không chứa bất kỳ ràng buộc an toàn giải phẫu chính nào (thần kinh / xoang hàm / RBH) — fail closed"
         )
+
+
+def _verify_config_safety_coverage(
+    metrics_list: Sequence[Mapping[str, Any]],
+    config: DecisionConfig,
+) -> None:
+    """Chặn thay thế DecisionConfig bị làm yếu (vd xóa C-IAN hoặc hạ ngưỡng thần kinh < 2.0 mm)."""
+    if not isinstance(config, DecisionConfig):
+        raise OptionsError("config phải là DecisionConfig hợp lệ")
+    _verify_constraints_safety_coverage(metrics_list, config.constraints, config.version)
 
 
 def _is_valid_presentation_artifact(review_graph: ReviewGraph, aid: str) -> bool:
@@ -1186,13 +1286,60 @@ def _is_valid_presentation_artifact(review_graph: ReviewGraph, aid: str) -> bool
     if has_formal_decision and art.kind not in ("decision_proposal", "decision_approved"):
         return False
     try:
+        upstream_ids = review_graph.upstream(aid)
         downstream_ids = review_graph.downstream(aid)
     except (ReviewError, KeyError):
         return False
-    return not any(
+    if any(
         d in review_graph.a and review_graph.a[d].kind == "decision_proposal"
         for d in downstream_ids
+    ):
+        return False
+    has_prereq_in_graph = any(
+        a.kind in _UPSTREAM_PREREQ_KINDS for a in review_graph.a.values()
     )
+    if has_prereq_in_graph and not any(
+        u in review_graph.a and review_graph.a[u].kind in _UPSTREAM_PREREQ_KINDS
+        for u in upstream_ids
+    ):
+        return False
+    formal_approved = [
+        k for k, a in review_graph.a.items()
+        if a.kind == "decision_approved" or k == "approved_plan"
+    ]
+    if formal_approved:
+        try:
+            on_formal_chain = any(
+                aid == ap or aid in review_graph.upstream(ap)
+                for ap in formal_approved
+            )
+        except (ReviewError, KeyError):
+            return False
+        if not on_formal_chain:
+            return False
+    return True
+
+
+def _verify_no_unapproved_sibling_proposals(review_graph: ReviewGraph, aid: str) -> None:
+    """Chặn dùng một artifact decision_proposal tách rời khi vẫn còn decision_proposal khác chưa duyệt trong đồ thị."""
+    try:
+        related = {aid} | review_graph.upstream(aid) | review_graph.downstream(aid)
+    except (ReviewError, KeyError) as exc:
+        raise OptionsError(f"Đồ thị ReviewGraph bị hỏng khi kiểm tra nhánh phương án của {aid!r}: {exc}") from exc
+    unapproved_siblings = sorted(
+        other_id
+        for other_id, other_art in review_graph.a.items()
+        if other_art.kind == "decision_proposal"
+        and other_id not in related
+        and (
+            other_art.state != "approved"
+            or (hasattr(review_graph, "has_valid_human_approval") and not review_graph.has_valid_human_approval(other_id))
+        )
+    )
+    if unapproved_siblings:
+        raise OptionsError(
+            f"Artifact {aid!r} bị từ chối: đồ thị vẫn còn bước phương án độc lập chưa được bác sĩ duyệt: {unapproved_siblings}"
+        )
 
 
 def _compute_reviewed_payload_digest(
@@ -1201,21 +1348,17 @@ def _compute_reviewed_payload_digest(
     ordering_rule: str,
     config_version: str,
     bound_config_digest: str,
-    include_cost_metrics: bool,
 ) -> str:
-    cost_only_keys = frozenset({"estimated_cost_vnd", "total_vnd", "cost_items", "items"})
     items: list[dict[str, Any]] = []
     for opt in options:
-        metrics_raw = _deep_json_safe(opt.metrics, f"{opt.candidate_id}.metrics")
-        if not include_cost_metrics and isinstance(metrics_raw, dict):
-            metrics_raw = {k: v for k, v in metrics_raw.items() if k not in cost_only_keys}
         items.append({
             "candidate_id": opt.candidate_id,
             "section": opt.section,
             "front_index": opt.front_index,
             "dominated_by": list(opt.dominated_by),
+            "rejection_reasons": list(opt.rejection_reasons),
             "plan": _deep_json_safe(opt.plan, f"{opt.candidate_id}.plan"),
-            "metrics": metrics_raw,
+            "metrics": _deep_json_safe(opt.metrics, f"{opt.candidate_id}.metrics"),
         })
     doc = {
         "ordering_rule": ordering_rule,
@@ -1283,6 +1426,7 @@ def _compute_bundle_provenance_seal(
     graph_event_prefix_digest: str,
     graph_nonce: str,
     graph_anchors: list[list[Any]],
+    full_payload_digest: str,
 ) -> str:
     def _opt_doc(opt: PresentedOption) -> dict[str, Any]:
         return {
@@ -1321,6 +1465,7 @@ def _compute_bundle_provenance_seal(
         "graph_event_prefix_digest": graph_event_prefix_digest,
         "graph_nonce": graph_nonce,
         "graph_anchors": graph_anchors,
+        "full_payload_digest": full_payload_digest,
     }
     raw = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hmac.new(_BUNDLE_HMAC_KEY, raw.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -1487,6 +1632,31 @@ def build_option_presentation(
         )
         clin_order = tuple(result.presented)
         clin_no_feasible = bool(result.no_feasible)
+        clin_full_digest = _compute_reviewed_payload_digest(
+            options=pareto_opts + dominated_opts + tuple(sorted(rejected_opts, key=lambda o: o.candidate_id)),
+            ordering_rule=ordering_rule,
+            config_version=result.config_version,
+            bound_config_digest=bound_cfg_digest,
+        )
+        if (
+            is_valid_decision_art
+            and prov_ok
+            and not clin_no_feasible
+            and decision_seal_ref
+            and decision_decided_ns > 0
+            and review_status not in ("approved", "rejected", "superseded")
+        ):
+            bind_chain_fn = getattr(review_graph, "bind_chain_decision", None)
+            if callable(bind_chain_fn):
+                bind_chain_fn(
+                    artifact_id,
+                    decision_kinds=_VALID_DECISION_ARTIFACT_KINDS,
+                    payload_digest=clin_full_digest,
+                    approved_scope=None,
+                    decision_seal=decision_seal_ref,
+                    decided_ns=decision_decided_ns,
+                    mode="clinician",
+                )
         clin_seal = _compute_bundle_provenance_seal(
             ordering_rule=ordering_rule,
             disclaimer=NO_BEST_DISCLAIMER,
@@ -1510,6 +1680,7 @@ def build_option_presentation(
             graph_event_prefix_digest=graph_prefix_digest,
             graph_nonce=graph_nonce,
             graph_anchors=graph_anchors,
+            full_payload_digest=clin_full_digest,
         )
         return OptionPresentationBundle(
             ordering_rule=ordering_rule,
@@ -1532,6 +1703,7 @@ def build_option_presentation(
             _graph_event_prefix_len=graph_prefix_len,
             _graph_event_prefix_digest=graph_prefix_digest,
             _downstream_decision_versions=downstream_decision_versions,
+            _full_payload_digest=clin_full_digest,
             _provenance_seal=clin_seal,
         )
 
@@ -1541,6 +1713,7 @@ def build_option_presentation(
             f"Artifact {artifact_id!r} (kind={review_graph.a[artifact_id].kind!r}) không phải bước phương án/kế hoạch "
             "hợp lệ để trình bày cho bệnh nhân"
         )
+    _verify_no_unapproved_sibling_proposals(review_graph, artifact_id)
     _verify_human_approval(review_graph, artifact_id)
 
     if result.no_feasible:
@@ -1571,6 +1744,11 @@ def build_option_presentation(
         allowed_ids = feasible_ids
 
     bound_cons_objs = _parse_bound_constraints(bound_constraints_raw)
+    _verify_constraints_safety_coverage(
+        [c.metrics for c in candidates],
+        bound_cons_objs,
+        result.config_version,
+    )
 
     # Bảo vệ chống tái sử dụng DecisionResult cũ trên ứng viên bị xóa/hỏng số đo an toàn:
     # xác minh trực tiếp trên raw metrics TRƯỚC khi _deep_json_safe đổi NaN/Inf thành None.
@@ -1582,6 +1760,7 @@ def build_option_presentation(
     ) = _compute_bundle_safety_context(
         [(c.metrics, _detect_corrupt_safety_keys(c.metrics)) for c in candidates],
         config=config,
+        constraints=bound_cons_objs,
     )
     for cid in result.presented:
         if cid in allowed_ids:
@@ -1629,27 +1808,42 @@ def build_option_presentation(
         for front_idx, front in enumerate(result.fronts[1:], start=1)
         for cid in front
     )
-    pat_payload_digest = _compute_reviewed_payload_digest(
-        options=all_pareto_opts + all_dominated_opts,
-        ordering_rule=ordering_rule,
-        config_version=result.config_version,
-        bound_config_digest=bound_cfg_digest,
-        include_cost_metrics=False,
+    all_rejected_opts = tuple(
+        _make_presented_option(
+            cand_map[cid],
+            section="rejected",
+            front_index=None,
+            dominated_by=(),
+            rejection_reasons=tuple(reasons),
+            review_status=review_status,
+            clinician_edited=clinician_edited,
+        )
+        for cid, reasons in sorted(result.rejected.items())
     )
-    bind_seal_fn = getattr(review_graph, "bind_decision_seal", None)
-    if callable(bind_seal_fn) and decision_seal_ref and not bind_seal_fn(artifact_id, source_version, decision_seal_ref):
-        raise OptionsError(
-            f"DecisionResult đã được gắn cho phiên bản khác của {artifact_id!r} — không được tái sử dụng sau khi đổi phiên bản"
-        )
-    bind_payload_fn = getattr(review_graph, "bind_reviewed_payload", None)
-    if callable(bind_payload_fn) and not bind_payload_fn(artifact_id, source_version, pat_payload_digest, scope="patient"):
-        raise OptionsError(
-            f"Nội dung phương án/kế hoạch không khớp với bản đã duyệt cho ({artifact_id!r}, v{source_version}) — cần tạo phiên bản mới và duyệt lại"
-        )
-
     pareto_opts = tuple(opt for opt in all_pareto_opts if opt.candidate_id in allowed_ids)
     dominated_opts = tuple(opt for opt in all_dominated_opts if opt.candidate_id in allowed_ids)
     presented_order = tuple(cid for cid in result.presented if cid in allowed_ids)
+
+    pat_full_digest = _compute_reviewed_payload_digest(
+        options=all_pareto_opts + all_dominated_opts + all_rejected_opts,
+        ordering_rule=ordering_rule,
+        config_version=result.config_version,
+        bound_config_digest=bound_cfg_digest,
+    )
+    bind_chain_fn = getattr(review_graph, "bind_chain_decision", None)
+    if callable(bind_chain_fn) and not bind_chain_fn(
+        artifact_id,
+        decision_kinds=_VALID_DECISION_ARTIFACT_KINDS,
+        payload_digest=pat_full_digest,
+        approved_scope=presented_order,
+        decision_seal=decision_seal_ref,
+        decided_ns=decision_decided_ns,
+        mode="patient",
+    ):
+        raise OptionsError(
+            f"Nội dung hoặc phạm vi phương án không khớp với bản đã duyệt cho ({artifact_id!r}, v{source_version}) — cần tạo phiên bản mới và duyệt lại"
+        )
+
     pat_seal = _compute_bundle_provenance_seal(
         ordering_rule=ordering_rule,
         disclaimer=NO_BEST_DISCLAIMER,
@@ -1673,6 +1867,7 @@ def build_option_presentation(
         graph_event_prefix_digest=graph_prefix_digest,
         graph_nonce=graph_nonce,
         graph_anchors=graph_anchors,
+        full_payload_digest=pat_full_digest,
     )
 
     return OptionPresentationBundle(
@@ -1696,6 +1891,7 @@ def build_option_presentation(
         _graph_event_prefix_len=graph_prefix_len,
         _graph_event_prefix_digest=graph_prefix_digest,
         _downstream_decision_versions=downstream_decision_versions,
+        _full_payload_digest=pat_full_digest,
         _provenance_seal=pat_seal,
     )
 
@@ -1796,13 +1992,16 @@ def export_approved_options_for_cost(
         raise OptionsError("Bundle._provenance_seal không phải mã hex ASCII hợp lệ")
     if bundle._bound_config_digest != "" and not _is_ascii_hex_64(bundle._bound_config_digest):
         raise OptionsError("Bundle._bound_config_digest không phải mã hex ASCII hợp lệ")
+    if bundle._full_payload_digest != "" and not _is_ascii_hex_64(bundle._full_payload_digest):
+        raise OptionsError("Bundle._full_payload_digest không phải mã hex ASCII hợp lệ")
 
     _verify_human_approval(review_graph, artifact_id)
     target_art = review_graph.a[artifact_id]
-    if target_art.kind not in _VALID_DECISION_ARTIFACT_KINDS:
+    if not _is_valid_presentation_artifact(review_graph, artifact_id):
         raise OptionsError(
             f"Artifact đích {artifact_id!r} (kind={target_art.kind!r}) không phải bước phê duyệt kế hoạch/phương án hợp lệ để xuất chi phí"
         )
+    _verify_no_unapproved_sibling_proposals(review_graph, artifact_id)
     downstream_decision_aids = sorted(
         d
         for d in review_graph.downstream(artifact_id)
@@ -1858,6 +2057,7 @@ def export_approved_options_for_cost(
         raise OptionsError(
             f"Artifact nguồn {src_aid!r} (kind={src_art.kind!r}) không phải bước phương án/kế hoạch hợp lệ để xuất duyệt"
         )
+    _verify_no_unapproved_sibling_proposals(review_graph, src_aid)
     cur_ver = src_art.version
     if cur_ver != bundle.source_artifact_version:
         raise OptionsError(
@@ -1903,6 +2103,7 @@ def export_approved_options_for_cost(
                 "DecisionConfig truyền vào export không khớp nội dung ràng buộc DecisionConfig lúc quyết định/dựng bundle — chặn xuất"
             )
 
+    bound_cons_objs = _parse_bound_constraints(bundle._bound_constraints) if bundle._bound_constraints else ()
     (
         all_safety_keys,
         allow_unseg_sinus,
@@ -1911,10 +2112,10 @@ def export_approved_options_for_cost(
     ) = _compute_bundle_safety_context(
         [(o.metrics, o.corrupt_safety_keys) for o in all_bundle_opts],
         config=config,
+        constraints=bound_cons_objs,
     )
 
     artifact_edited = _is_clinician_edited(review_graph, artifact_id) or _is_clinician_edited(review_graph, src_aid)
-    bound_cons_objs = _parse_bound_constraints(bundle._bound_constraints) if bundle._bound_constraints else ()
     exported: list[dict[str, Any]] = []
     for opt in feasible_options:
         if opt.review_status in ("rejected", "superseded"):
@@ -1984,11 +2185,17 @@ def export_approved_options_for_cost(
         not bundle._decision_provenance_ok
         or not _is_ascii_hex_64(bundle._bound_config_digest)
         or not _is_ascii_hex_64(bundle._decision_seal_ref)
+        or not _is_ascii_hex_64(bundle._full_payload_digest)
         or not bound_cons_objs
     ):
         raise OptionsError(
             "Bundle thiếu bằng chứng ràng buộc/kế hoạch hợp lệ tại thời điểm chạy Decision Engine — chặn xuất"
         )
+    _verify_constraints_safety_coverage(
+        [o.metrics for o in all_bundle_opts],
+        bound_cons_objs,
+        bundle.config_version,
+    )
 
     export_chain = target_upstream | {artifact_id, src_aid} | expected_upstream
     hist_fn = getattr(review_graph, "history_digest", None)
@@ -2052,29 +2259,37 @@ def export_approved_options_for_cost(
         graph_event_prefix_digest=bundle._graph_event_prefix_digest,
         graph_nonce=str(getattr(review_graph, "_graph_nonce", "")),
         graph_anchors=expected_anchors,
+        full_payload_digest=bundle._full_payload_digest,
     )
     if not hmac.compare_digest(bundle._provenance_seal, expected_seal):
         raise OptionsError(
             "Bundle không khớp dấu niêm phong nội dung/phiên bản đã duyệt trên ReviewGraph "
             "(phát hiện sửa phiên bản hoặc dữ liệu cũ chưa duyệt lại) — chặn xuất"
         )
-
-    bind_seal_fn = getattr(review_graph, "bind_decision_seal", None)
-    if callable(bind_seal_fn) and not bind_seal_fn(src_aid, src_art.version, bundle._decision_seal_ref):
-        raise OptionsError(
-            f"DecisionResult đã được gắn cho phiên bản khác của {src_aid!r} — không được xuất lại ở phiên bản mới"
+    if bundle.mode == "clinician":
+        recomputed_full = _compute_reviewed_payload_digest(
+            options=bundle.pareto_options + bundle.dominated_options + tuple(sorted(bundle.rejected_options, key=lambda o: o.candidate_id)),
+            ordering_rule=bundle.ordering_rule,
+            config_version=bundle.config_version,
+            bound_config_digest=bundle._bound_config_digest,
         )
-    export_payload_digest = _compute_reviewed_payload_digest(
-        options=feasible_options,
-        ordering_rule=bundle.ordering_rule,
-        config_version=bundle.config_version,
-        bound_config_digest=bundle._bound_config_digest,
-        include_cost_metrics=True,
-    )
-    bind_payload_fn = getattr(review_graph, "bind_reviewed_payload", None)
-    if callable(bind_payload_fn) and not bind_payload_fn(artifact_id, target_art.version, export_payload_digest, scope="export"):
+        if not hmac.compare_digest(recomputed_full, bundle._full_payload_digest):
+            raise OptionsError(
+                "Nội dung phương án trong bundle không khớp băm gốc đã niêm phong — chặn xuất"
+            )
+
+    bind_chain_fn = getattr(review_graph, "bind_chain_decision", None)
+    if callable(bind_chain_fn) and not bind_chain_fn(
+        artifact_id,
+        decision_kinds=_VALID_DECISION_ARTIFACT_KINDS,
+        payload_digest=bundle._full_payload_digest,
+        approved_scope=bundle.presented_order,
+        decision_seal=bundle._decision_seal_ref,
+        decided_ns=bundle._decision_decided_ns,
+        mode="export",
+    ):
         raise OptionsError(
-            f"Nội dung phương án xuất không khớp bản đã phê duyệt cho ({artifact_id!r}, v{target_art.version}) — chặn xuất"
+            f"Nội dung hoặc phạm vi phương án xuất không khớp bản đã phê duyệt cho ({artifact_id!r}, v{target_art.version}) — chặn xuất"
         )
 
     return exported

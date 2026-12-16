@@ -172,9 +172,8 @@ def is_ai_actor(by: object) -> bool:
     if _has_control_chars(by) or _has_non_latin_script_letter(by):
         return True
     cleaned = _strip_invisible(by)
-    compact_non_ws = "".join(ch for ch in cleaned if not ch.isspace())
-    if len(compact_non_ws) < 2 or not any(ch.isalpha() for ch in cleaned):
-        return True  # rỗng, chỉ có chữ số/dấu câu, hoặc 1 ký tự không xác định được bác sĩ
+    if sum(1 for ch in cleaned if ch.isalpha()) < 2:
+        return True  # rỗng, chỉ có chữ số/dấu câu, hoặc < 2 chữ cái không xác định được bác sĩ
     tokens = actor_tokens(by)
     if not tokens:
         return True  # rỗng hoặc chỉ có dấu câu/ký tự ẩn: không phải mã bác sĩ
@@ -240,10 +239,9 @@ class ReviewGraph:
         self._events: list[dict] = []
         self._log_entries: list[dict] = _AuditLogList(self)
         self._artifact_specs: dict[str, tuple[str, tuple[str, ...]]] = {}
-        self._reviewed_payload_digests: dict[tuple[str, int], str] = {}
-        self._export_payload_digests: dict[tuple[str, int], str] = {}
+        self._chain_bindings: dict[tuple[tuple[str, int], ...], dict] = {}
+        self._retired_decision_seals: set[str] = set()
         self._version_bump_ns: dict[str, int] = {}
-        self._bound_decision_seals: dict[str, tuple[str, int]] = {}
         self._graph_nonce: str = os.urandom(16).hex()
 
     def __deepcopy__(self, memo: dict) -> "ReviewGraph":
@@ -254,10 +252,9 @@ class ReviewGraph:
         clone._events = copy.deepcopy(self._events, memo)
         clone._log_entries = _AuditLogList(clone, copy.deepcopy(list(self._log_entries), memo))
         clone._artifact_specs = copy.deepcopy(self._artifact_specs, memo)
-        clone._reviewed_payload_digests = copy.deepcopy(self._reviewed_payload_digests, memo)
-        clone._export_payload_digests = copy.deepcopy(self._export_payload_digests, memo)
+        clone._chain_bindings = copy.deepcopy(self._chain_bindings, memo)
+        clone._retired_decision_seals = copy.deepcopy(self._retired_decision_seals, memo)
         clone._version_bump_ns = copy.deepcopy(self._version_bump_ns, memo)
-        clone._bound_decision_seals = copy.deepcopy(self._bound_decision_seals, memo)
         clone._graph_nonce = os.urandom(16).hex()
         return clone
 
@@ -488,8 +485,17 @@ class ReviewGraph:
         old_state = art.state
         self._record_event("transition", aid, art.version, old_state, new, note, by, log_note=log_note)
         art.state = new
-        if new in ("edited_by_clinician", "rejected"):
+        if new == "approved":
+            self._lock_chain_bindings_on_approval(aid)
+        elif new in ("edited_by_clinician", "rejected"):
             self._invalidate_payload_bindings(aid)
+
+    def _lock_chain_bindings_on_approval(self, aid: str) -> None:
+        now_ns = time.perf_counter_ns()
+        for rec in self._chain_bindings.values():
+            if aid in rec.get("decision_aids", ()) and not rec.get("locked", False):
+                rec["locked"] = True
+                rec["locked_at_ns"] = now_ns
 
     def _invalidate_payload_bindings(self, aid: str) -> None:
         affected = {aid}
@@ -498,11 +504,13 @@ class ReviewGraph:
                 affected |= self.downstream(aid)
             except (ReviewError, KeyError):
                 pass
-        for target_id in affected:
-            if target_id in self.a:
-                key = (target_id, self.a[target_id].version)
-                self._reviewed_payload_digests.pop(key, None)
-                self._export_payload_digests.pop(key, None)
+        for ck in list(self._chain_bindings.keys()):
+            ck_aids = {nid for nid, _ in ck}
+            if ck_aids & affected:
+                rec = self._chain_bindings.pop(ck)
+                seals = rec.get("seals")
+                if isinstance(seals, set):
+                    self._retired_decision_seals.update(seals)
 
     def new_version(self, aid: str, *, by: str, state: str = "edited_by_clinician") -> list[str]:
         """Artifact đổi nội dung -> version+1, mọi downstream thành superseded. Trả danh sách bị ảnh hưởng."""
@@ -683,30 +691,116 @@ class ReviewGraph:
                 latest = ns
         return latest
 
-    def bind_decision_seal(self, aid: str, version: int, seal: str) -> bool:
-        """Gắn dấu niêm phong DecisionResult vào (aid, version); chặn tái sử dụng kết quả cũ ở phiên bản mới."""
-        if not self._logs_match_events() or aid not in self.a or self.a[aid].version != version:
-            return False
-        if type(seal) is not str or not seal:
-            return False
-        existing = self._bound_decision_seals.get(seal)
-        if existing is not None:
-            return existing[1] == version
-        self._bound_decision_seals[seal] = (aid, version)
-        return True
+    def decision_chain_key(
+        self,
+        aid: str,
+        decision_kinds: frozenset[str],
+    ) -> tuple[tuple[tuple[str, int], ...], frozenset[str]] | None:
+        """Tính khóa chuỗi phiên bản chuẩn hóa chung cho mọi bước quyết định liên kết (vd implant_candidates <-> approved_plan)."""
+        if not self._logs_match_events() or aid not in self.a:
+            return None
+        try:
+            up = self.upstream(aid)
+            down = self.downstream(aid)
+            decision_nodes = {aid}
+            for nid in up | down:
+                if nid in self.a and (self.a[nid].kind in decision_kinds or nid == "approved_plan"):
+                    decision_nodes.add(nid)
+            chain_nodes = set(decision_nodes)
+            for dnid in list(decision_nodes):
+                chain_nodes |= self.upstream(dnid)
+        except (ReviewError, KeyError):
+            return None
+        chain_key = tuple(sorted((nid, self.a[nid].version) for nid in chain_nodes))
+        return chain_key, frozenset(decision_nodes)
 
-    def bind_reviewed_payload(self, aid: str, version: int, digest: str, *, scope: str = "patient") -> bool:
-        """Gắn băm nội dung phương án/số đo/cấu hình vào phiên bản đã duyệt; trả False nếu mâu thuẫn bản đã gắn."""
-        if not self._logs_match_events() or aid not in self.a or self.a[aid].version != version:
+    def bind_chain_decision(
+        self,
+        aid: str,
+        *,
+        decision_kinds: frozenset[str],
+        payload_digest: str,
+        approved_scope: tuple[str, ...] | None,
+        decision_seal: str,
+        decided_ns: int,
+        mode: str,
+    ) -> bool:
+        """Gắn duy nhất một cặp (nội dung đầy đủ, phạm vi phương án đã duyệt, dấu niêm phong) cho toàn chuỗi quyết định."""
+        if type(payload_digest) is not str or not payload_digest:
             return False
-        if type(digest) is not str or not digest:
+        if type(decision_seal) is not str or not decision_seal:
             return False
-        store = self._export_payload_digests if scope == "export" else self._reviewed_payload_digests
-        key = (aid, version)
-        existing = store.get(key)
-        if existing is not None:
-            return existing == digest
-        store[key] = digest
+        if isinstance(decided_ns, bool) or not isinstance(decided_ns, int) or decided_ns <= 0:
+            return False
+        if mode not in ("clinician", "patient", "export"):
+            return False
+        key_info = self.decision_chain_key(aid, decision_kinds)
+        if key_info is None:
+            return False
+        chain_key, decision_aids = key_info
+
+        if decision_seal in self._retired_decision_seals:
+            return False
+        for other_ck, other_rec in self._chain_bindings.items():
+            if other_ck != chain_key and decision_seal in other_rec.get("seals", ()):
+                return False
+
+        existing = self._chain_bindings.get(chain_key)
+        if mode == "clinician":
+            if existing is None:
+                self._chain_bindings[chain_key] = {
+                    "full_payload_digest": payload_digest,
+                    "approved_scope": None,
+                    "locked": False,
+                    "locked_at_ns": 0,
+                    "pre_approval": True,
+                    "decision_aids": set(decision_aids),
+                    "seals": {decision_seal},
+                }
+                return True
+            if existing.get("locked", False):
+                return False
+            if existing["full_payload_digest"] != payload_digest:
+                old_seals = existing.get("seals")
+                if isinstance(old_seals, set):
+                    self._retired_decision_seals.update(old_seals)
+                existing["full_payload_digest"] = payload_digest
+                existing["seals"] = {decision_seal}
+            else:
+                existing["seals"].add(decision_seal)
+            existing["decision_aids"].update(decision_aids)
+            return True
+
+        # mode in ("patient", "export")
+        if approved_scope is None or not isinstance(approved_scope, tuple) or not approved_scope:
+            return False
+        if existing is None:
+            self._chain_bindings[chain_key] = {
+                "full_payload_digest": payload_digest,
+                "approved_scope": approved_scope,
+                "locked": True,
+                "locked_at_ns": time.perf_counter_ns(),
+                "pre_approval": False,
+                "decision_aids": set(decision_aids),
+                "seals": {decision_seal},
+            }
+            return True
+
+        if existing["full_payload_digest"] != payload_digest:
+            return False
+        if existing.get("pre_approval", False) and existing.get("locked", False):
+            locked_at_ns = existing.get("locked_at_ns", 0)
+            if decided_ns > locked_at_ns or decision_seal not in existing.get("seals", ()):
+                return False
+        bound_scope = existing.get("approved_scope")
+        if bound_scope is not None and bound_scope != approved_scope:
+            return False
+        existing["approved_scope"] = approved_scope
+        existing["locked"] = True
+        if not existing.get("locked_at_ns"):
+            existing["locked_at_ns"] = time.perf_counter_ns()
+        existing["decision_aids"].update(decision_aids)
+        existing["seals"].add(decision_seal)
         return True
 
     def has_valid_human_approval(self, aid: str) -> bool:

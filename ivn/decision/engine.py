@@ -188,7 +188,7 @@ def decide(cands: Iterable[Candidate], config: DecisionConfig) -> DecisionResult
     try:
         res._bound_config_digest = hashlib.sha256(_dec_dumps(config.to_dict())).hexdigest()
         res._bound_constraints = tuple(dict(vars(c)) for c in config.constraints)
-        res._bound_candidates_digest = hashlib.sha256(_dec_dumps([{"id": c.id, "plan": c.plan.to_dict(), "metrics": dict(c.metrics)} for c in sorted(cands, key=lambda x: x.id)])).hexdigest()
+        res._bound_candidates_digest = hashlib.sha256(_dec_dumps([{"id": c.id, "plan": c.plan.to_dict(), "metrics": dict(c.metrics)} for c in sorted(candidates, key=lambda x: x.id)])).hexdigest()
         res._bound_decided_ns = time.perf_counter_ns()
         res._decision_seal = _dec_seal(res)
     except (TypeError, ValueError):

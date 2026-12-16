@@ -19,7 +19,7 @@ import unicodedata
 
 import pytest
 
-from ivn.decision import Candidate, DecisionConfig, DecisionResult, ImplantPlan, decide
+from ivn.decision import Candidate, Constraint, DecisionConfig, DecisionResult, ImplantPlan, decide
 from ivn.options import (
     OptionPresentationBundle,
     OptionsError,
@@ -2049,3 +2049,400 @@ def test_r5_p2_5_unknown_ordering_rule_rejected_and_tie_check_unconditional() ->
             build_option_presentation(rr, xs, g, mode=mode)
         with pytest.raises(OptionsError):
             build_option_presentation(rr, xs, g, mode=mode, config=cfg)
+
+
+# ---------------------------------------------------------------------------
+# R6 Regression Tests closing ALL 8 AUDIT_V2138R4.md findings (3 P0, 2 P1, 3 P2)
+# ---------------------------------------------------------------------------
+def test_r6_p0_1_unified_chain_binding_blocks_cross_gate_post_approval_and_scope_swaps() -> None:
+    cfg = _cfg()
+    a = _cand("A", 10, 1, 5, extra={"min_bone_wall_mm": 2.0})
+    b = _cand("B", 12, 2, 6, extra={"min_bone_wall_mm": 2.0})
+    x = replace(a, plan=replace(a.plan, platform_lps=(12.0, 0.0, 0.0)))
+
+    # 1a) Cross-gate & cross-artifact plan swap on an already-bound approved graph (patient -> export / approved_plan).
+    g1 = _chain()
+    _approve(g1, *g1.a)
+    r = decide([a], cfg)
+    b_pat = build_option_presentation(r, [a], g1, mode="patient", config=cfg)
+    assert b_pat.pareto_options[0].review_status == "approved"
+    rx = decide([x], cfg)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(
+            build_option_presentation(rx, [x], g1, mode="clinician", config=cfg),
+            g1,
+            config=cfg,
+        )
+    with pytest.raises(OptionsError):
+        build_option_presentation(rx, [x], g1, mode="patient", artifact_id="approved_plan", config=cfg)
+    # Same plan on export / approved_plan continues to succeed cleanly.
+    assert export_approved_options_for_cost(b_pat, g1, config=cfg)[0]["approved"] is True
+    assert build_option_presentation(r, [a], g1, mode="patient", artifact_id="approved_plan", config=cfg).pareto_options[0].review_status == "approved"
+
+    # 1b) Reversed call order: export [0, 0, 0] first, then patient build for shifted [12, 0, 0] MUST fail closed.
+    g1_rev = _chain()
+    _approve(g1_rev, *g1_rev.a)
+    r_rev = decide([a], cfg)
+    row_a = export_approved_options_for_cost(
+        build_option_presentation(r_rev, [a], g1_rev, mode="clinician", config=cfg),
+        g1_rev,
+        config=cfg,
+    )[0]
+    assert row_a["approved"] is True and row_a["plan"]["platform_lps"] == [0.0, 0.0, 0.0]
+    with pytest.raises(OptionsError):
+        build_option_presentation(rx, [x], g1_rev, mode="patient", config=cfg)
+
+    # 2) Post-approval plan swap after pre-approval clinician inspection MUST fail both patient & export.
+    g2 = _chain()
+    r2 = decide([a], cfg)
+    build_option_presentation(r2, [a], g2, mode="clinician", config=cfg)
+    _approve(g2, *g2.a)
+    rx_post = decide([x], cfg)
+    with pytest.raises(OptionsError):
+        build_option_presentation(rx_post, [x], g2, mode="patient", config=cfg)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(
+            build_option_presentation(rx_post, [x], g2, mode="clinician", config=cfg),
+            g2,
+            config=cfg,
+        )
+    # Even post-approval re-decide on same candidate [a] fails because pre-approval clinician seal was locked.
+    r_post_same = decide([a], cfg)
+    with pytest.raises(OptionsError):
+        build_option_presentation(r_post_same, [a], g2, mode="patient", config=cfg)
+    # Original pre-approval decision r2 still succeeds at both gates.
+    pat_ok = build_option_presentation(r2, [a], g2, mode="patient", config=cfg)
+    assert export_approved_options_for_cost(pat_ok, g2, config=cfg)[0]["approved"] is True
+
+    # 3) Conflicting approved_option_ids scopes ("A",) vs ("B",) vs ["A", "B"] on same v1 approval MUST fail closed.
+    g3 = _chain()
+    _approve(g3, *g3.a)
+    rab = decide([a, b], cfg)
+    pat_a = build_option_presentation(rab, [a, b], g3, mode="patient", approved_option_ids=("A",), config=cfg)
+    assert pat_a.presented_order == ("A",)
+    assert [row["id"] for row in export_approved_options_for_cost(pat_a, g3, config=cfg)] == ["A"]
+    with pytest.raises(OptionsError):
+        build_option_presentation(rab, [a, b], g3, mode="patient", approved_option_ids=("B",), config=cfg)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(
+            build_option_presentation(rab, [a, b], g3, mode="clinician", config=cfg),
+            g3,
+            config=cfg,
+        )
+
+    # 4) Single-pass generator input to decide() preserves exact candidate provenance (engine.py:191).
+    g_gen = _chain()
+    _approve(g_gen, *g_gen.a)
+    r_gen = decide((c for c in (a, b)), cfg)
+    pat_gen = build_option_presentation(r_gen, [a, b], g_gen, mode="patient", config=cfg)
+    assert pat_gen.presented_order == ("A", "B")
+    assert [row["id"] for row in export_approved_options_for_cost(pat_gen, g_gen, config=cfg)] == ["A", "B"]
+
+
+def test_r6_p0_2_unconditional_constraint_coverage_vacuous_sinus_and_strict_rbh_unknown() -> None:
+    cfg = _cfg()
+    cat_only = replace(cfg, constraints=(cfg.constraints[1],))
+
+    # 1a) Omitting config MUST still run anatomical constraint coverage on _bound_constraints.
+    g1 = _chain()
+    _approve(g1, *g1.a)
+    x = _cand("A", 10, 1, 5, extra={"clearance_canal_mm": 2.1, "clearance_canal_effective_mm": 0.05})
+    del x.metrics["clearance_ian_mm"]
+    rr = decide([x], cat_only)
+    with pytest.raises(OptionsError):
+        build_option_presentation(rr, [x], g1, mode="patient")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(build_option_presentation(rr, [x], g1, mode="clinician"), g1)
+
+    # 1b) Negative or wrong-direction (<=) nerve constraints MUST fail closed even with config=None.
+    neg_nerve_cfg = replace(
+        cfg,
+        constraints=(
+            Constraint("C-CANAL-CLR", "clearance_canal_effective_mm", ">=", -1.0, source="synth"),
+            cfg.constraints[1],
+        ),
+    )
+    wrong_dir_nerve_cfg = replace(
+        cfg,
+        constraints=(
+            Constraint("C-IAN", "clearance_ian_mm", "<=", 100.0, source="synth"),
+            cfg.constraints[1],
+        ),
+    )
+    a_std = _cand("A", 10, 1, 5, extra={"clearance_canal_mm": 2.1, "clearance_canal_effective_mm": 0.05})
+    for bad_cfg, cand_obj in ((neg_nerve_cfg, x), (wrong_dir_nerve_cfg, a_std)):
+        g_bad = _chain()
+        _approve(g_bad, *g_bad.a)
+        r_bad = decide([cand_obj], bad_cfg)
+        for cfg_arg in (None, bad_cfg):
+            with pytest.raises(OptionsError):
+                build_option_presentation(r_bad, [cand_obj], g_bad, mode="patient", config=cfg_arg)
+            with pytest.raises(OptionsError):
+                export_approved_options_for_cost(
+                    build_option_presentation(r_bad, [cand_obj], g_bad, mode="clinician"),
+                    g_bad,
+                    config=cfg_arg,
+                )
+
+    # 2) Upper-jaw candidate with dropped/vacuous sinus constraints (<= 999.0, cat_only, or fake RBH-UNKNOWN version) MUST fail closed.
+    s = _cand("S", 10, 1, 5, extra={"clearance_sinus_mm": 0.01, "residual_bone_height_mm": 0.2})
+    del s.metrics["clearance_ian_mm"]
+    vacuous_sinus = replace(
+        cfg,
+        constraints=(
+            replace(cfg.constraints[0], id="C-SINUS", metric="clearance_sinus_mm", op="<=", value=999.0),
+            cfg.constraints[1],
+        ),
+    )
+    neg_sinus = replace(
+        cfg,
+        constraints=(
+            replace(cfg.constraints[0], id="C-SINUS", metric="clearance_sinus_mm", op=">=", value=-0.5),
+            cfg.constraints[1],
+        ),
+    )
+    fake_rbh_unknown = replace(cfg, version="SYNTH-RBH-UNKNOWN-1", constraints=(cfg.constraints[1],))
+    for bad_sinus_cfg in (cat_only, vacuous_sinus, neg_sinus, fake_rbh_unknown):
+        g_s = _chain()
+        _approve(g_s, *g_s.a)
+        rs = decide([s], bad_sinus_cfg)
+        for cfg_arg in (None, bad_sinus_cfg):
+            with pytest.raises(OptionsError):
+                build_option_presentation(rs, [s], g_s, mode="patient", config=cfg_arg)
+            with pytest.raises(OptionsError):
+                export_approved_options_for_cost(
+                    build_option_presentation(rs, [s], g_s, mode="clinician"),
+                    g_s,
+                    config=cfg_arg,
+                )
+
+    # Positive control: genuine RBH-UNKNOWN review config (residual_bone_height_mm=None + positive wall & containment lower bounds) passes.
+    g_rbh_ok = _chain()
+    _approve(g_rbh_ok, *g_rbh_ok.a)
+    s_rbh_none = _cand(
+        "S-OK",
+        10,
+        1,
+        5,
+        extra={
+            "clearance_sinus_mm": 1.2,
+            "residual_bone_height_mm": None,
+            "min_bone_wall_effective_mm": 0.8,
+            "bone_containment_ratio": 0.98,
+        },
+    )
+    del s_rbh_none.metrics["clearance_ian_mm"]
+    valid_rbh_cfg = DecisionConfig(
+        version="SYNTH-R16-REVIEW-RBH-UNKNOWN",
+        approved_by=REVIEWER,
+        constraints=(
+            Constraint("C-WALL", "min_bone_wall_effective_mm", ">=", 0.25, source="synth"),
+            Constraint("C-CONT", "bone_containment_ratio", ">=", 0.95, source="synth"),
+            Constraint("C-CAT", "in_catalog", "==", True, source="synth"),
+        ),
+        objectives=cfg.objectives,
+    )
+    r_rbh_ok = decide([s_rbh_none], valid_rbh_cfg)
+    pat_rbh = build_option_presentation(r_rbh_ok, [s_rbh_none], g_rbh_ok, mode="patient")
+    assert export_approved_options_for_cost(pat_rbh, g_rbh_ok)[0]["approved"] is True
+
+
+def test_r6_p0_3_disconnected_side_proposal_cannot_bypass_unapproved_decision_chain() -> None:
+    cfg = _cfg()
+    a = _cand("A", 10, 1, 5, extra={"min_bone_wall_mm": 2.0})
+    r = decide([a], cfg)
+
+    # 1) Full chain in draft_ai + disconnected approved side_proposal MUST fail closed.
+    g = _chain()
+    g.add(Artifact("side_proposal", "decision_proposal"))
+    _approve(g, "side_proposal")
+    assert (g.a["anatomy_canal"].state, g.a["implant_candidates"].state, g.a["approved_plan"].state) == (
+        "draft_ai",
+        "draft_ai",
+        "draft_ai",
+    )
+    with pytest.raises(OptionsError):
+        build_option_presentation(r, [a], g, mode="patient", artifact_id="side_proposal", config=cfg)
+    b_side_clin = build_option_presentation(r, [a], g, mode="clinician", artifact_id="side_proposal", config=cfg)
+    assert all(opt.review_status != "approved" for opt in b_side_clin.pareto_options)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_side_clin, g, artifact_id="side_proposal", config=cfg)
+
+    # 2) Graph without approved_plan: anatomy_canal -> implant_candidates stays draft_ai while side_proposal is approved.
+    g_no_ap = ReviewGraph()
+    g_no_ap.add(Artifact("anatomy_canal", "segmentation"))
+    g_no_ap.add(Artifact("implant_candidates", "decision_proposal", depends_on=["anatomy_canal"]))
+    g_no_ap.add(Artifact("side_proposal", "decision_proposal"))
+    _approve(g_no_ap, "side_proposal")
+    with pytest.raises(OptionsError):
+        build_option_presentation(r, [a], g_no_ap, mode="patient", artifact_id="side_proposal", config=cfg)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(
+            build_option_presentation(r, [a], g_no_ap, mode="clinician", artifact_id="side_proposal", config=cfg),
+            g_no_ap,
+            artifact_id="side_proposal",
+            config=cfg,
+        )
+
+    # 3) Even if side_proposal depends on approved anatomy_canal, an unapproved sibling implant_candidates MUST still block it.
+    g_sib = ReviewGraph()
+    g_sib.add(Artifact("anatomy_canal", "segmentation"))
+    g_sib.add(Artifact("implant_candidates", "decision_proposal", depends_on=["anatomy_canal"]))
+    g_sib.add(Artifact("side_proposal", "decision_proposal", depends_on=["anatomy_canal"]))
+    _approve(g_sib, "anatomy_canal", "side_proposal")
+    with pytest.raises(OptionsError):
+        build_option_presentation(r, [a], g_sib, mode="patient", artifact_id="side_proposal", config=cfg)
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(
+            build_option_presentation(r, [a], g_sib, mode="clinician", artifact_id="side_proposal", config=cfg),
+            g_sib,
+            artifact_id="side_proposal",
+            config=cfg,
+        )
+
+
+def test_r6_p1_1_camel_underscored_inequality_and_parenthesized_f06_claims_blocked_across_all_paths() -> None:
+    bad_texts = (
+        "boneDensityClass: 2",
+        "boneQualityGrade=3",
+        "chatLuongXuongLoai: 2",
+        "matDoXuong=850",
+        "mật_độ_xương: 850",
+        "mật-độ-xương: 850",
+        "boneDensity >= 850",
+        "Giá trị xám >= 850",
+        "GV(850)",
+        "boneDensity(850)",
+    )
+    for text in bad_texts:
+        for mut in (
+            lambda c, v=text: c["options"][0]["metrics"].__setitem__("label", v),
+            lambda c, v=text: c["options"][0].__setitem__("note", v),
+            lambda c, v=text: c["bone_quality"].__setitem__("note", v),
+            lambda c, v=text: c["volume"].__setitem__("gray_values", v),
+            lambda c, v=text: c["decision"].__setitem__("rejected", {"opt-99": [v]}),
+        ):
+            d = make_valid_approved_case()
+            mut(d)
+            with pytest.raises(SchemaValidationError) as exc_info:
+                validate_case(d)
+            assert text not in str(exc_info.value)
+
+
+def test_r6_p1_2_single_dot_phone_semicolon_dicom_and_zero_echo_for_nonstr_status_and_jsonschema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ivn.schema_validate as sv
+
+    # 1) Single-dot E.164 phones & semicolon DICOM hex tags blocked with 0 echo across keys and values.
+    for tok in ("+65.123456", "0008;0020", "0018;1000", "0020;0010", "DICOM;0008;0020"):
+        d_key = make_valid_approved_case()
+        d_key["options"][0]["metrics"][tok] = "SYNTH"
+        with pytest.raises(SchemaValidationError) as exc_k:
+            validate_case(d_key)
+        assert tok not in str(exc_k.value)
+
+        for mut in (
+            lambda c, v=tok: c["source"].__setitem__("cbct", v),
+            lambda c, v=tok: c["volume"].__setitem__("sorted_by", v),
+            lambda c, v=tok: c["options"][0].__setitem__("note", v),
+            lambda c, v=tok: c["decision"].__setitem__("rejected", {"opt-99": [v]}),
+        ):
+            d_val = make_valid_approved_case()
+            mut(d_val)
+            with pytest.raises(SchemaValidationError) as exc_v:
+                validate_case(d_val)
+            assert tok not in str(exc_v.value)
+
+    # 2) Zero raw echo on non-str const/enum, invalid review_status, and Draft202012Validator type/not errors.
+    secret = "SYNTH_SECRET_ECHO"
+    for mut in (
+        lambda c: c.__setitem__("coordinate_frame", [secret]),
+        lambda c: c.__setitem__("site_fdi", [secret]),
+        lambda c: c.__setitem__("review_status", secret),
+        lambda c: c["options"][0].__setitem__("review_status", secret),
+        lambda c: c["cost"].__setitem__("review_status", secret),
+        lambda c: c["artifacts"][0].__setitem__("state", secret),
+    ):
+        d_sec = make_valid_approved_case()
+        mut(d_sec)
+        with pytest.raises(SchemaValidationError) as exc_s:
+            validate_case(d_sec)
+        assert secret not in str(exc_s.value)
+
+    class _TypeNotEchoValidator:
+        def __init__(self, schema: Any) -> None:
+            self.schema = schema
+
+        def iter_errors(self, data: Any) -> list[Any]:
+            return [
+                type("E", (), {"absolute_path": ["coordinate_frame"], "validator": "type", "message": f"[{secret!r}] is not of type 'string'"})(),
+                type("E", (), {"absolute_path": ["site_fdi"], "validator": "not", "message": f"[{secret!r}] should not be valid"})(),
+            ]
+
+    monkeypatch.setattr(sv, "Draft202012Validator", _TypeNotEchoValidator)
+    d_js = make_valid_approved_case()
+    with pytest.raises(SchemaValidationError) as exc_js:
+        validate_case(d_js)
+    assert secret not in str(exc_js.value)
+
+
+def test_r6_p2_1_p2_2_p2_3_nested_under_review_catalog_parity_1letter_actors_and_implant_sites_d1_d4() -> None:
+    fields = ("approved", "catalog_version", "currency", "components", "total_vnd", "has_uncertain_components")
+
+    # P2-1(a): draft case/decision with cost.review_status="under_review", approved=None MUST NOT allow nested approved=True.
+    d1 = make_valid_approved_case()
+    p = {k: deepcopy(d1["cost"][k]) for k in fields}
+    p["id"] = "opt-1"
+    d1["review_status"] = "draft_ai"
+    d1["decision"]["review_status"] = "draft_ai"
+    d1["clinician_approval"] = {"status": "draft_ai", "approved_by": None, "approved_at": None}
+    d1["cost"].update(review_status="under_review", approved=None, option_id=None, options=[deepcopy(p)])
+    d1["options"][0]["cost_summary"] = deepcopy(p)
+    with pytest.raises(SchemaValidationError):
+        validate_case(d1)
+
+    # P2-1(b): Deleting cost.catalog_version while nested record diverges from price_catalog_version MUST fail closed.
+    d2 = make_valid_approved_case()
+    p_div = {k: deepcopy(d2["cost"][k]) for k in fields}
+    p_div["id"] = "opt-1"
+    p_div["catalog_version"] = "DIFFERENT-CATALOG-999"
+    del d2["cost"]["catalog_version"]
+    d2["cost"]["options"] = [deepcopy(p_div)]
+    d2["options"][0]["cost_summary"] = deepcopy(p_div)
+    with pytest.raises(SchemaValidationError):
+        validate_case(d2)
+
+    # P2-2: Single-letter + punctuation/digit actors rejected across is_ai_actor, ReviewGraph, and validate_case.
+    for bad_actor in ("X.", ".X", "A-", "1A"):
+        assert is_ai_actor(bad_actor) is True
+        g = _chain()
+        with pytest.raises(ReviewError):
+            _approve(g, *g.a, by=bad_actor)
+        assert g.can_render("approved_plan") is False
+        d_act = make_valid_approved_case()
+        d_act["clinician_approval"]["approved_by"] = bad_actor
+        with pytest.raises(SchemaValidationError):
+            validate_case(d_act)
+    for good_actor in ("BS. Ái", "Mai", "dr.claudette"):
+        assert is_ai_actor(good_actor) is False
+
+    # P2-3: Valid candidate IDs "d1".."d4" pass at $.implant_sites[*].option_id when referencing options[*].id; unreferenced rejected.
+    for cid in ("d1", "d2", "d3", "d4"):
+        d_site = make_valid_approved_case()
+        d_site["options"][0]["id"] = cid
+        d_site["cost"]["option_id"] = cid
+        d_site["decision"].update(
+            selected_option_id=cid,
+            presented=[cid],
+            fronts=[[cid]],
+            dominated_by={cid: []},
+        )
+        d_site["implant_sites"] = [{"fdi": 46, "option_id": cid, "plan": deepcopy(d_site["options"][0]["plan"])}]
+        validate_case(d_site)
+
+        # Unreferenced "d1".."d4" at implant_sites[*].option_id MUST fail closed!
+        d_unref = make_valid_approved_case()
+        d_unref["implant_sites"] = [{"fdi": 46, "option_id": cid, "plan": deepcopy(d_unref["options"][0]["plan"])}]
+        with pytest.raises(SchemaValidationError):
+            validate_case(d_unref)
