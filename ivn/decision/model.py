@@ -12,6 +12,7 @@ import json
 import math
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,15 +68,35 @@ _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _TRAILING_DIGITS_RE = re.compile(r"\d+\Z")
 
 
+_FORBIDDEN_DISPLAY_METRICS = frozenset({
+    "residual_bone_height_display_mm",
+    "residual_bone_height_display_uncertified_mm",
+    "rbh_display_mm",
+    "rbh_display_uncertified_mm",
+})
+
+
+def _is_uncertified_display_metric(metric: str) -> bool:
+    """K11h: chặn mọi metric hiển thị / chưa chứng nhận (không phân biệt hoa thường)."""
+    cleaned = "".join(
+        ch for ch in unicodedata.normalize("NFKC", metric) if unicodedata.category(ch) != "Cf"
+    )
+    low = cleaned.strip().lower().replace("i\u0307", "i").replace("\u0131", "i")
+    return "uncertified" in low or low in _FORBIDDEN_DISPLAY_METRICS
+
+
 class DecisionError(Exception):
     pass
 
 
 def _finite_number(x: object, label: str = "giá trị") -> float:
-    """Chuyển x sang Python float hữu hạn; từ chối bool, không phải số, NaN và ±Inf."""
+    """Chuyển x sang Python float hữu hạn; từ chối bool, không phải số, tràn float, NaN và ±Inf."""
     if isinstance(x, _BOOL_TYPES) or not isinstance(x, _REAL_NUM_TYPES):
         raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool/kiểu khác)")
-    val = float(x)
+    try:
+        val = float(x)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DecisionError(f"{label}: giá trị tràn miền float64 (OverflowError)") from exc
     if not math.isfinite(val):
         raise DecisionError(f"{label}: {x!r} không hữu hạn (NaN/Inf)")
     return val
@@ -195,7 +216,10 @@ def _json_safe_value(v: object) -> object:
     if isinstance(v, np.integer):
         return int(v)
     if isinstance(v, (float, np.floating)):
-        fv = float(v)
+        try:
+            fv = float(v)
+        except OverflowError:
+            return None
         return None if not math.isfinite(fv) else fv
     if isinstance(v, dict):
         return {k: _json_safe_value(val) for k, val in v.items()}
@@ -344,7 +368,7 @@ class Constraint:
         if self.op not in OPS:
             raise DecisionError(f"ràng buộc {self.id}: toán tử {self.op!r} không hỗ trợ")
         # K11h: a display / uncertified number must never gate a decision (fail closed).
-        if "uncertified" in self.metric or self.metric == "residual_bone_height_display_mm":
+        if _is_uncertified_display_metric(self.metric):
             raise DecisionError(
                 f"ràng buộc {self.id}: metric {self.metric!r} là số hiển thị CHƯA chứng nhận, "
                 "không được dùng làm cổng an toàn"
@@ -382,6 +406,12 @@ class Objective:
     def __post_init__(self):
         if not isinstance(self.metric, str) or not self.metric.strip():
             raise DecisionError("mục tiêu thiếu metric")
+        # K11h: uncertified / display-only metrics must never rank or optimize candidates.
+        if _is_uncertified_display_metric(self.metric):
+            raise DecisionError(
+                f"mục tiêu {self.metric!r} là số hiển thị CHƯA chứng nhận, "
+                "không được dùng để xếp hạng phương án"
+            )
         if self.sense not in SENSES:
             raise DecisionError(f"mục tiêu {self.metric}: sense phải là min/max")
 
@@ -401,12 +431,38 @@ class DecisionConfig:
             err_cls=DecisionError,
             context="config ràng buộc/mục tiêu approved_by",
         )
-        if not self.objectives:
+        if isinstance(self.constraints, (str, bytes, bytearray, Mapping)) or not hasattr(
+            self.constraints, "__iter__"
+        ):
+            raise DecisionError("config constraints phải là dãy các Constraint")
+        if isinstance(self.objectives, (str, bytes, bytearray, Mapping)) or not hasattr(
+            self.objectives, "__iter__"
+        ):
+            raise DecisionError("config objectives phải là dãy các Objective")
+        try:
+            cons_tuple = tuple(self.constraints)
+            objs_tuple = tuple(self.objectives)
+        except TypeError as exc:
+            raise DecisionError(f"config constraints/objectives không hợp lệ: {exc}") from exc
+        object.__setattr__(self, "constraints", cons_tuple)
+        object.__setattr__(self, "objectives", objs_tuple)
+
+        for c in cons_tuple:
+            if not isinstance(c, Constraint):
+                raise DecisionError(
+                    f"mọi phần tử trong constraints phải là Constraint, nhận {type(c).__name__}"
+                )
+        for o in objs_tuple:
+            if not isinstance(o, Objective):
+                raise DecisionError(
+                    f"mọi phần tử trong objectives phải là Objective, nhận {type(o).__name__}"
+                )
+        if not objs_tuple:
             raise DecisionError("cần ít nhất một mục tiêu")
-        ms = [o.metric for o in self.objectives]
+        ms = [o.metric for o in objs_tuple]
         if len(set(ms)) != len(ms):
             raise DecisionError("mục tiêu bị trùng metric")
-        ids = [c.id for c in self.constraints]
+        ids = [c.id for c in cons_tuple]
         if len(set(ids)) != len(ids):
             raise DecisionError("id ràng buộc bị trùng")
 

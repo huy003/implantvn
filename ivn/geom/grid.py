@@ -6,7 +6,10 @@ Mọi mask giải phẫu trong ImplantVN phải mang theo ma trận affine 4x4 (
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+import itertools
+import math
 
 import numpy as np
 
@@ -31,12 +34,56 @@ def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
     - Sau chuẩn hóa cột, ma trận hướng ``R`` trực chuẩn (``R.T @ R ≈ I``, ``atol=1e-3``)
       và thuận tay phải (``det(R) > 0.999``).
     """
+    if affine is None or isinstance(
+        affine, (bool, np.bool_, str, bytes, bytearray, Mapping)
+    ):
+        raise GeometryError(f"{name}: affine phải là ma trận số thực 4x4 (không nhận bool/chuỗi)")
     if np.iscomplexobj(affine):
         raise GeometryError(f"{name}: affine không được chứa số phức")
-    try:
-        arr = np.array(affine, dtype=np.float64, copy=True)
-    except (TypeError, ValueError) as exc:
-        raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+    if isinstance(affine, np.ndarray):
+        if affine.dtype == np.dtype(bool) or affine.dtype.kind == "b":
+            raise GeometryError(f"{name}: affine không được có dtype bool")
+        if affine.dtype.kind in ("c", "U", "S", "V", "M", "m"):
+            raise GeometryError(f"{name}: affine có dtype không hợp lệ ({affine.dtype})")
+        if affine.shape != (4, 4):
+            raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {affine.shape}")
+        if affine.dtype == np.dtype(object):
+            for item in affine.flat:
+                if isinstance(item, (bool, np.bool_)) or np.iscomplexobj(item):
+                    raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
+        try:
+            arr = np.array(affine, dtype=np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+    else:
+        try:
+            raw_rows = list(itertools.islice(affine, 5))  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
+        if len(raw_rows) != 4:
+            raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {len(raw_rows)} hàng")
+        parsed_rows: list[list[object]] = []
+        for r_idx, row in enumerate(raw_rows):
+            if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping)):
+                raise GeometryError(f"{name}[{r_idx}]: hàng affine không hợp lệ")
+            if isinstance(row, np.ndarray) and (row.dtype == np.dtype(bool) or row.dtype.kind == "b"):
+                raise GeometryError(f"{name}[{r_idx}]: affine không được chứa hàng dtype bool")
+            try:
+                cols = list(itertools.islice(row, 5))
+            except TypeError as exc:
+                raise GeometryError(f"{name}[{r_idx}]: hàng affine không hợp lệ: {exc}") from exc
+            if len(cols) != 4:
+                raise GeometryError(
+                    f"{name}: affine phải có shape (4, 4), hàng {r_idx} có {len(cols)} cột"
+                )
+            for cell in cols:
+                if isinstance(cell, (bool, np.bool_)) or np.iscomplexobj(cell):
+                    raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
+            parsed_rows.append(cols)
+        try:
+            arr = np.array(parsed_rows, dtype=np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise GeometryError(f"{name}: không thể chuyển thành ma trận float64 4x4: {exc}") from exc
 
     if arr.shape != (4, 4):
         raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {arr.shape}")
@@ -85,15 +132,23 @@ def assert_affine_matches(
 
     Chặn mọi lệch lưới: tịnh tiến (kể cả 0.5 voxel), xoay, lật trục, hay đổi spacing.
     """
-    if not np.isfinite(atol) or atol < 0.0:
+    if isinstance(atol, (bool, np.bool_)) or not isinstance(
+        atol, (int, float, np.integer, np.floating)
+    ):
+        raise GeometryError(f"{name}: atol phải là số thực không âm (không nhận bool), nhận {atol!r}")
+    try:
+        atol_f = float(atol)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GeometryError(f"{name}: atol không hợp lệ") from exc
+    if not math.isfinite(atol_f) or atol_f < 0.0:
         raise GeometryError(f"{name}: atol không hợp lệ ({atol})")
     src = validate_voxel_affine(affine, name=f"{name}.affine")
     tgt = validate_voxel_affine(target_affine, name="target_affine")
     max_diff = float(np.max(np.abs(src - tgt)))
-    if max_diff > atol:
+    if max_diff > atol_f:
         raise GeometryError(
             f"{name}: affine lưới không khớp volume "
-            f"(max_abs_diff={max_diff:.6g}, atol={atol:.6g})"
+            f"(max_abs_diff={max_diff:.6g}, atol={atol_f:.6g})"
         )
 
 

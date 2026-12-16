@@ -3,10 +3,55 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pydicom
 from pydicom.dataset import Dataset
+
+
+def _is_macos_root_alias(parent: Path) -> bool:
+    """Allow traversal of macOS system root symlinks (/var, /tmp, /etc -> /private/*) only."""
+    return sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc")
+
+
+def _assert_safe_dicom_output_target(target: Path) -> None:
+    """Fail closed if *target* or any user parent directory is a symbolic link or non-regular file."""
+    try:
+        if target.is_symlink():
+            raise ValueError("Đường dẫn ghi DICOM không được là symlink")
+        for parent in target.parents:
+            if parent == Path(".") or parent == Path(".."):
+                continue
+            if not _is_macos_root_alias(parent) and parent.is_symlink():
+                raise ValueError("Thư mục cha của đường dẫn ghi DICOM không được là symlink")
+        if not target.is_absolute():
+            anchored = Path.cwd() / target
+            if anchored.is_symlink():
+                raise ValueError("Đường dẫn ghi DICOM không được là symlink")
+            for parent in anchored.parents:
+                if not _is_macos_root_alias(parent) and parent.is_symlink():
+                    raise ValueError("Thư mục cha của đường dẫn ghi DICOM không được là symlink")
+        if target.exists() and not target.is_file():
+            raise ValueError("Đường dẫn ghi DICOM không phải tệp thường")
+        if not target.parent.exists() or not target.parent.is_dir():
+            raise ValueError("Thư mục đích ghi DICOM không tồn tại")
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"Đường dẫn ghi DICOM không hợp lệ hoặc không truy cập được: {exc}") from exc
+
+
+def _normalize_dicom_output_path(path: str | os.PathLike[str]) -> Path:
+    if path is None or isinstance(path, bool) or not isinstance(path, (str, os.PathLike)):
+        raise ValueError("path phải là chuỗi hoặc PathLike hợp lệ")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("path không được rỗng")
+    target = Path(raw)
+    _assert_safe_dicom_output_target(target)
+    return target
 
 
 def _dcmwrite_format_kwargs() -> dict[str, bool]:
@@ -20,9 +65,16 @@ def _dcmwrite_format_kwargs() -> dict[str, bool]:
 
 
 def write_dicom(path: str | os.PathLike[str], ds: Dataset) -> None:
-    """Write *ds* as a standard Part-10 DICOM file to *path*."""
-    target = Path(path)
-    pydicom.dcmwrite(target, ds, **_dcmwrite_format_kwargs())
+    """Write *ds* atomically as a standard Part-10 DICOM file to *path*, rejecting symlinks."""
+    target = _normalize_dicom_output_path(path)
+    if not isinstance(ds, Dataset):
+        raise ValueError("ds phải là pydicom.dataset.Dataset")
+    fmt_kwargs = _dcmwrite_format_kwargs()
+    with TemporaryDirectory(prefix=".ivn-dcm-", dir=target.parent) as tmp_dir:
+        staged = Path(tmp_dir) / "staged.dcm"
+        pydicom.dcmwrite(staged, ds, **fmt_kwargs)
+        _assert_safe_dicom_output_target(target)
+        os.replace(staged, target)
 
 
 def write_multiframe_ct(
@@ -35,7 +87,7 @@ def write_multiframe_ct(
     slice_thickness: float = 0.4,
     rescale_slope=1.0,
     rescale_intercept=0.0,
-    rescale_type: str | None = "HU",
+    rescale_type: str | None = "US",
     per_frame_rescale: bool = False,
     photometric: str = "MONOCHROME2",
     bits_stored: int = 16,
@@ -56,6 +108,14 @@ def write_multiframe_ct(
     from pydicom.sequence import Sequence
     from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
+    target = _normalize_dicom_output_path(path)
+    if not isinstance(synthetic, bool):
+        raise ValueError("synthetic phải là bool")
+    if not isinstance(per_frame_rescale, bool):
+        raise ValueError("per_frame_rescale phải là bool")
+    if rescale_type is not None and (not isinstance(rescale_type, str) or not rescale_type.strip()):
+        raise ValueError("rescale_type phải là chuỗi không rỗng hoặc None")
+
     arr = np.asarray(frames)
     if arr.ndim != 3 or arr.dtype.kind not in "iu" or arr.dtype.itemsize != 2:
         raise ValueError("frames phải là mảng int16/uint16 [n, rows, cols]")
@@ -71,7 +131,7 @@ def write_multiframe_ct(
     ds.file_meta = meta
     ds.SOPClassUID, ds.SOPInstanceUID = sop_class, meta.MediaStorageSOPInstanceUID
     ds.Modality = "CT"
-    ds.PatientName = "SYNTHETIC^PHANTOM"
+    ds.PatientName = "SYNTHETIC^PHANTOM" if synthetic else ""
     ds.PatientID = "IVN-SYNTH-001" if synthetic else "NOT-SYNTH"
     ds.StudyInstanceUID = generate_uid()
     sid = series_uid or generate_uid()
@@ -115,5 +175,5 @@ def write_multiframe_ct(
         per.append(pf)
     ds.PerFrameFunctionalGroupsSequence = Sequence(per)
     ds.PixelData = np.ascontiguousarray(arr).tobytes()
-    write_dicom(path, ds)
+    write_dicom(target, ds)
     return str(sid)

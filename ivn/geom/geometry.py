@@ -12,6 +12,7 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from dataclasses import dataclass
 
@@ -46,6 +47,33 @@ class Implant:
         return v / np.linalg.norm(v)
 
 
+def _validate_int_vec3(value: object, name: str) -> tuple[int, int, int]:
+    """Kiểm tra bộ 3 số nguyên thuần (int/np.integer, từ chối bool/float/chuỗi)."""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GeometryError(f"{name}: phải gồm 3 số nguyên (không nhận bool/float), nhận {type(value).__name__}")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool) or value.dtype.kind == "b":
+            raise GeometryError(f"{name}: không chấp nhận mảng bool")
+        if value.shape != (3,):
+            raise GeometryError(f"{name}: cần shape (3,), nhận {value.shape}")
+        seq = value.tolist()
+    else:
+        try:
+            seq = list(value)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise GeometryError(f"{name}: phải gồm 3 số nguyên, nhận {type(value).__name__}") from exc
+        if len(seq) != 3:
+            raise GeometryError(f"{name}: phải gồm đúng 3 số nguyên, nhận {len(seq)}")
+    out: list[int] = []
+    for idx, item in enumerate(seq):
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise GeometryError(
+                f"{name}[{idx}]: phải là số nguyên (không nhận bool/float), nhận {item!r}"
+            )
+        out.append(int(item))
+    return (out[0], out[1], out[2])
+
+
 def _validate_cropped_meta(
     data: np.ndarray,
     offset_kji: tuple[int, int, int],
@@ -55,12 +83,10 @@ def _validate_cropped_meta(
 ) -> tuple[tuple[int, int, int], tuple[int, int, int], np.ndarray]:
     if not isinstance(data, np.ndarray) or data.ndim != 3:
         raise GeometryError(f"{class_name}.data: phải là numpy.ndarray 3D [k, j, i]")
-    if len(full_shape) != 3 or any(int(d) <= 0 for d in full_shape):
-        raise GeometryError(f"{class_name}.full_shape: phải gồm 3 chiều > 0, nhận {full_shape}")
-    if len(offset_kji) != 3:
-        raise GeometryError(f"{class_name}.offset_kji: phải gồm 3 chỉ số (k, j, i)")
-    shape_t = (int(full_shape[0]), int(full_shape[1]), int(full_shape[2]))
-    off_t = (int(offset_kji[0]), int(offset_kji[1]), int(offset_kji[2]))
+    shape_t = _validate_int_vec3(full_shape, f"{class_name}.full_shape")
+    if any(d <= 0 for d in shape_t):
+        raise GeometryError(f"{class_name}.full_shape: phải gồm 3 chiều > 0, nhận {shape_t}")
+    off_t = _validate_int_vec3(offset_kji, f"{class_name}.offset_kji")
     for ax in range(3):
         if off_t[ax] < 0 or off_t[ax] + int(data.shape[ax]) > shape_t[ax]:
             raise GeometryError(
@@ -374,11 +400,14 @@ class CroppedOccupancy:
         return arr
 
     def __ge__(self, other):
-        if isinstance(other, (int, float, np.number)):
-            val = float(other)
+        if not isinstance(other, (bool, np.bool_)) and isinstance(other, (int, float, np.number)):
+            try:
+                val = float(other)
+            except OverflowError:
+                val = math.copysign(math.inf, -1.0 if other < 0 else 1.0)
             if self.base_mask is None and val > 0.0:
                 return CroppedMask(
-                    data=(self.data >= other),
+                    data=(self.data >= val),
                     offset_kji=self.offset_kji,
                     full_shape=self.full_shape,
                     affine=self.affine,
@@ -386,16 +415,19 @@ class CroppedOccupancy:
             if self.base_mask is not None and 0.0 < val <= 1.0:
                 out = self.base_mask.data.copy()
                 if self.data.size > 0:
-                    out[self.bbox_slices] |= self.data >= other
+                    out[self.bbox_slices] |= self.data >= val
                 return out
         return self.to_dense() >= other
 
     def __gt__(self, other):
-        if isinstance(other, (int, float, np.number)):
-            val = float(other)
+        if not isinstance(other, (bool, np.bool_)) and isinstance(other, (int, float, np.number)):
+            try:
+                val = float(other)
+            except OverflowError:
+                val = math.copysign(math.inf, -1.0 if other < 0 else 1.0)
             if self.base_mask is None and val >= 0.0:
                 return CroppedMask(
-                    data=(self.data > other),
+                    data=(self.data > val),
                     offset_kji=self.offset_kji,
                     full_shape=self.full_shape,
                     affine=self.affine,
@@ -403,7 +435,7 @@ class CroppedOccupancy:
             if self.base_mask is not None and 0.0 <= val < 1.0:
                 out = self.base_mask.data.copy()
                 if self.data.size > 0:
-                    out[self.bbox_slices] |= self.data > other
+                    out[self.bbox_slices] |= self.data > val
                 return out
         return self.to_dense() > other
 
@@ -445,6 +477,7 @@ def _unpack_mask(
     - Nếu ``mask`` là ``np.ndarray`` trần không kèm ``mask_affine``: từ chối ngay bằng
       ``GeometryError`` (fail-closed, không có đường dự phòng).
     """
+    _validate_volume_grid(vol, "vol")
     if isinstance(mask, LabelMap):
         if mask_affine is not None:
             assert_affine_matches(mask_affine, mask.affine, f"{name} (mask_affine vs LabelMap)")
@@ -612,7 +645,10 @@ def _validate_finite_float(value: object, name: str) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise GeometryError(f"{name}: không chấp nhận giá trị bool ({value!r})")
     if isinstance(value, (int, float, np.integer, np.floating)):
-        out = float(value)
+        try:
+            out = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise GeometryError(f"{name}: giá trị tràn miền float64") from exc
     else:
         raise GeometryError(f"{name}: cần số thực hữu hạn, nhận {type(value).__name__}")
     if not math.isfinite(out):
@@ -661,6 +697,38 @@ def _validate_vec3(value: object, name: str) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def _validate_spacing_vec3(spacing: object, name: str = "spacing") -> tuple[float, float, float]:
+    """Kiểm tra bộ 3 spacing (sx, sy, sz) dương hữu hạn (> 1e-6 mm, không bool/complex/tràn float)."""
+    vec = _validate_vec3(spacing, name)
+    sx, sy, sz = float(vec[0]), float(vec[1]), float(vec[2])
+    if sx <= 1e-6 or sy <= 1e-6 or sz <= 1e-6:
+        raise GeometryError(f"{name}: mọi thành phần spacing phải > 1e-6 mm, nhận {(sx, sy, sz)}")
+    return (sx, sy, sz)
+
+
+def _validate_volume_grid(
+    vol: Volume,
+    name: str = "vol",
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """Xác thực Volume: data 3D dương, affine trực chuẩn thuận tay phải, vol.spacing khớp ||affine[:3, j]||_2."""
+    if not isinstance(vol, Volume):
+        raise GeometryError(f"{name}: cần Volume, nhận {type(vol).__name__}")
+    if (
+        not isinstance(vol.data, np.ndarray)
+        or vol.data.ndim != 3
+        or any(int(d) <= 0 for d in vol.data.shape)
+    ):
+        raise GeometryError(f"{name}.data: phải là numpy.ndarray 3D có mọi chiều > 0")
+    aff = validate_voxel_affine(vol.affine, name=f"{name}.affine")
+    sp = _validate_spacing_vec3(vol.spacing, name=f"{name}.spacing")
+    aff_norms = np.linalg.norm(aff[:3, :3], axis=0)
+    if not np.allclose(sp, aff_norms, rtol=1e-3, atol=1e-5):
+        raise GeometryError(
+            f"{name}.spacing {sp} không khớp độ dài cột {name}.affine {aff_norms.tolist()}"
+        )
+    return aff, sp
 
 
 def _validate_implant(imp: Implant) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
@@ -728,7 +796,7 @@ def _edt_3d_low_mem(
     rồi tính từng lát z theo đúng thứ tự cộng ``(dk^2 + dj^2) + di^2``, giảm đỉnh bộ nhớ ~2.4×
     xuống ~20 B/voxel với kết quả trùng tuyệt đối từng bit (``max_abs_diff == 0.0``).
     """
-    sx, sy, sz = spacing
+    sx, sy, sz = _validate_spacing_vec3(spacing, "spacing")
     ft = ndimage.distance_transform_edt(
         ~struct_sub,
         sampling=(sz, sy, sx),
@@ -800,14 +868,21 @@ def _orthonormal(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def implant_surface_points(imp: Implant, step_mm: float = 0.1) -> np.ndarray:
     """Điểm mẫu trên bề mặt khối trụ bao (envelope) của implant: thân + đáy + mặt trên."""
-    e, a, r = np.array(imp.entry_lps), np.array(imp.apex_lps), imp.diameter_mm / 2
-    u, w = _orthonormal(imp.axis)
-    n_ang = max(24, int(2 * np.pi * r / step_mm))
+    e, a, axis, length, diameter = _validate_implant(imp)
+    step = _validate_positive_float(step_mm, "step_mm")
+    r = diameter / 2.0
+    u, w = _orthonormal(axis)
+    try:
+        n_ang = max(24, int(2.0 * np.pi * r / step))
+        n_len = max(2, int(length / step) + 1)
+        n_rad = max(2, int(r / step) + 1)
+    except OverflowError as exc:
+        raise GeometryError("implant_surface_points: mật độ lấy mẫu tràn giới hạn số nguyên") from exc
     ang = np.linspace(0, 2 * np.pi, n_ang, endpoint=False)
     ring = np.cos(ang)[:, None] * u + np.sin(ang)[:, None] * w
-    ts = np.linspace(0, 1, max(2, int(imp.length_mm / step_mm) + 1))
+    ts = np.linspace(0, 1, n_len)
     side = (e + ts[:, None, None] * (a - e)) + r * ring[None]
-    radii = np.linspace(0, r, max(2, int(r / step_mm) + 1))
+    radii = np.linspace(0, r, n_rad)
     disk = radii[:, None, None] * ring[None]
     caps = np.concatenate([(a + disk).reshape(-1, 3), (e + disk).reshape(-1, 3)])
     return np.concatenate([side.reshape(-1, 3), caps])
@@ -830,10 +905,15 @@ def implant_surface_sampling_bound_mm(imp: Implant, step_mm: float = _DEFAULT_SU
     step = _validate_positive_float(step_mm, "step_mm")
     _, _, _, length, diameter = _validate_implant(imp)
     r = diameter / 2.0
-    n_ang = max(24, int(2 * np.pi * r / step))
+    try:
+        n_ang = max(24, int(2 * np.pi * r / step))
+        n_len = max(2, int(length / step) + 1)
+        n_rad = max(2, int(r / step) + 1)
+    except OverflowError as exc:
+        raise GeometryError("implant_surface_sampling_bound_mm: mật độ lấy mẫu tràn giới hạn") from exc
     arc = 2.0 * np.pi * r / n_ang
-    a_len = length / (max(2, int(length / step) + 1) - 1)
-    a_rad = r / (max(2, int(r / step) + 1) - 1)
+    a_len = length / (n_len - 1)
+    a_rad = r / (n_rad - 1)
     side = 0.5 * math.hypot(a_len, arc)
     cap = 0.5 * math.hypot(a_rad, arc)
     return float(max(side, cap))
@@ -848,10 +928,13 @@ def mask_discretization_bound_mm(spacing: tuple[float, float, float]) -> float:
     2. Nội suy tam tuyến tính EDT: ``E`` (EDT tại tâm voxel) là 1-Lipschitz nên
        ``P(p) = sum w_i E(v_i) <= d_tâm(p) + sum w_i |p - v_i|`` và
        ``sum w_i |p - v_i| <= sqrt(sum w_i |p - v_i|^2) = sqrt(sum_a t_a (1 - t_a) s_a^2) <= rho``
-       (Jensen; ``t_a(1-t_a) <= 1/4``). Vậy ``d_tâm(p) >= P(p) - rho``.
+       (Jensen; ``t_a(1 - t_a) <= 1/4``). Vậy ``d_tâm(p) >= P(p) - rho``.
     """
-    sx, sy, sz = spacing
-    return float(math.sqrt(sx * sx + sy * sy + sz * sz))
+    sx, sy, sz = _validate_spacing_vec3(spacing, "spacing")
+    diag = math.sqrt(sx * sx + sy * sy + sz * sz)
+    if not math.isfinite(diag):
+        raise GeometryError("spacing: đường chéo voxel không hữu hạn")
+    return float(diag)
 
 
 def conservative_clearance_bound_mm(
@@ -886,7 +969,7 @@ def _slice_separable_edt_on_bbox(
     ``min_{k'} ( ((k - k')*sz)^2 + EDT_2D(slice k')^2 )``.
     Không bao giờ cấp phát mảng 3D toàn volume (chỉ cấp phát từng lát 2D, ~6 MiB trên 600³).
     """
-    sx, sy, sz = spacing
+    sx, sy, sz = _validate_spacing_vec3(spacing, "spacing")
     nk = struct_mask.shape[0]
     qk_end, qj_end, qi_end = q_k1 + 1, q_j1 + 1, q_i1 + 1
 
@@ -977,7 +1060,7 @@ def _edt_distances_at_points(
        Tầng 2 dùng đồng nhất thức tách biến chính xác ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 +
        EDT_2D(slice k')(j,i)^2]`` trực tiếp trên ``Q`` (chỉ cấp phát lát 2D, ~4–6 MiB trên 600³).
     """
-    sx, sy, sz = spacing
+    sx, sy, sz = _validate_spacing_vec3(spacing, "spacing")
     nk, nj, ni = struct_mask.shape
     cell_diag = math.sqrt(sx * sx + sy * sy + sz * sz)
 
@@ -1135,6 +1218,8 @@ def clearance_to_structure(
       diện), Tầng 2 tính ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 + EDT_2D(slice k')(j,i)^2]``
       chính xác trên ``Q`` với bộ đệm chỉ 2D (~4–6 MiB ngay cả trên CBCT 600³).
     """
+    _, sp = _validate_volume_grid(vol, "vol")
+    _validate_implant(imp)
     budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
     inward = _validate_non_negative_float(inward_p95_mm, "inward_p95_mm")
     if not isinstance(structure_name, str) or not structure_name.strip():
@@ -1150,7 +1235,7 @@ def clearance_to_structure(
     ijk = vol.lps_to_index(pts)
     nk, nj, ni = vol.data.shape
     shape = np.array([ni, nj, nk])
-    if np.any(ijk < 0) or np.any(ijk > shape - 1):
+    if not np.all(np.isfinite(ijk)) or np.any(ijk < 0) or np.any(ijk > shape - 1):
         raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
 
     q_k0 = max(0, int(np.floor(ijk[:, 2].min())))
@@ -1161,14 +1246,14 @@ def clearance_to_structure(
     q_i1 = min(ni - 1, int(np.ceil(ijk[:, 0].max())))
 
     d = _edt_distances_at_points(
-        struct_mask, ijk, vol.spacing, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
+        struct_mask, ijk, sp, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
     )
 
     surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
     interior_hit = _structure_inside_implant(imp, struct_mask, vol)
     collision = bool(surface_hit or interior_hit)
-    half_voxel = 0.5 * max(vol.spacing)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
-    bound = conservative_clearance_bound_mm(imp, vol.spacing, _DEFAULT_SURFACE_STEP_MM)
+    half_voxel = 0.5 * max(sp)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
+    bound = conservative_clearance_bound_mm(imp, sp, _DEFAULT_SURFACE_STEP_MM)
     measured = 0.0 if collision else max(0.0, float(d.min() - bound))
     k = int(np.argmin(d))
     return {
@@ -1265,28 +1350,51 @@ def width_profile(
     ``axis_in_bone=False`` (không bao giờ trả 0.0); khi điểm trục nằm ngoài FOV hoặc đường đo
     trong xương chạm biên ``±max_half_mm`` hay biên FOV thì raise ``GeometryError``.
     """
+    _validate_volume_grid(vol, "vol")
     bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
-    bl = np.asarray(bl_dir_lps, float)
-    bl = bl - np.dot(bl, imp.axis) * imp.axis   # chiếu về mặt phẳng trực giao trục
+    entry, _apex, axis, _length, _diameter = _validate_implant(imp)
+    step = _validate_positive_float(step_mm, "step_mm")
+    max_half = _validate_positive_float(max_half_mm, "max_half_mm")
+    ratio = max_half / step
+    if not math.isfinite(ratio):
+        raise GeometryError("max_half_mm / step_mm không hữu hạn")
+    try:
+        n_half = int(math.floor(ratio + 1e-9))
+    except OverflowError as exc:
+        raise GeometryError("max_half_mm / step_mm tràn giới hạn số nguyên") from exc
+    if n_half < 1:
+        raise GeometryError(f"max_half_mm ({max_half}) phải >= step_mm ({step})")
+
+    bl_raw = _validate_vec3(bl_dir_lps, "bl_dir_lps")
+    bl = bl_raw - float(np.dot(bl_raw, axis)) * axis   # chiếu về mặt phẳng trực giao trục
     norm_bl = float(np.linalg.norm(bl))
     if not np.isfinite(norm_bl) or norm_bl <= 1e-9:
         raise GeometryError("bl_dir_lps không hợp lệ hoặc song song trục implant")
     bl /= norm_bl
 
+    if depths_mm is None or isinstance(depths_mm, (str, bytes)):
+        raise GeometryError(f"depths_mm: cần dãy độ sâu số thực, nhận {type(depths_mm).__name__}")
+    try:
+        dep_values = [_validate_finite_float(dep, "depths_mm") for dep in depths_mm]
+    except TypeError as exc:
+        raise GeometryError(
+            f"depths_mm: cần iterable các độ sâu số thực, nhận {type(depths_mm).__name__}"
+        ) from exc
+
     nk, nj, ni = bone_mask.shape
     max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
-    ts = np.arange(-max_half_mm, max_half_mm + step_mm / 2, step_mm)
-    mid = len(ts) // 2
+    ts = np.arange(-n_half, n_half + 1, dtype=np.float64) * step
+    mid = n_half
     out: list[dict] = []
-    for dep in depths_mm:
-        c = np.array(imp.entry_lps) + dep * imp.axis
+    for dep_f in dep_values:
+        c = entry + dep_f * axis
         c_ijk = vol.lps_to_index(c[None, :])[0]
         if (
             not np.all(np.isfinite(c_ijk))
             or np.any(c_ijk < -_FOV_INDEX_EPS)
             or np.any(c_ijk > max_idx + _FOV_INDEX_EPS)
         ):
-            raise GeometryError(f"Điểm trục tại độ sâu {dep} mm nằm ngoài FOV")
+            raise GeometryError(f"Điểm trục tại độ sâu {dep_f} mm nằm ngoài FOV")
         pts = c + ts[:, None] * bl
         ijk = vol.lps_to_index(pts)
         kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
@@ -1300,7 +1408,7 @@ def width_profile(
         )
         vals = _sample_mask_order0_cropped(bone_mask, kc, jc, ic, inb)
         if not vals[mid]:
-            out.append({"depth_mm": dep, "width_mm": None, "axis_in_bone": False})
+            out.append({"depth_mm": dep_f, "width_mm": None, "axis_in_bone": False})
             continue
         lo = mid
         while lo > 0 and vals[lo - 1]:
@@ -1310,7 +1418,7 @@ def width_profile(
             hi += 1
         if lo == 0 or hi == len(vals) - 1 or not bool(inb[lo - 1]) or not bool(inb[hi + 1]):
             raise GeometryError("Đường đo chạm biên — tăng max_half_mm hoặc kiểm tra mask")
-        out.append({"depth_mm": dep, "width_mm": round((hi - lo + 1) * step_mm, 3), "axis_in_bone": True})
+        out.append({"depth_mm": dep_f, "width_mm": round((hi - lo + 1) * step, 3), "axis_in_bone": True})
     return out
 
 
@@ -1333,8 +1441,7 @@ def bone_wall_profile(
     cho toàn bộ trường số đo và ``protrusion``; điểm trục ngoài FOV, mask rỗng, tia chạm
     biên ``±max_half_mm`` hoặc biên FOV trong xương → ``GeometryError``.
     """
-    if not isinstance(vol, Volume):
-        raise GeometryError(f"vol: cần Volume, nhận {type(vol).__name__}")
+    _validate_volume_grid(vol, "vol")
     bone_mask = _unpack_mask(bone, vol, "bone", require_bool=True)
     if not bool(bone_mask.any()):
         raise GeometryError("bone: mask rỗng — không thể đo thành xương")
@@ -1342,7 +1449,13 @@ def bone_wall_profile(
     entry, _apex, axis, _length, diameter = _validate_implant(imp)
     step = _validate_positive_float(step_mm, "step_mm")
     max_half = _validate_positive_float(max_half_mm, "max_half_mm")
-    n_half = int(math.floor(max_half / step + 1e-9))
+    ratio = max_half / step
+    if not math.isfinite(ratio):
+        raise GeometryError("max_half_mm / step_mm không hữu hạn")
+    try:
+        n_half = int(math.floor(ratio + 1e-9))
+    except OverflowError as exc:
+        raise GeometryError("max_half_mm / step_mm tràn giới hạn số nguyên") from exc
     if n_half < 1:
         raise GeometryError(f"max_half_mm ({max_half}) phải >= step_mm ({step})")
 
@@ -1493,8 +1606,7 @@ def _trace_axial_bone_height(
     discretization uncertainty, and LPS coordinates; display rounding belongs
     strictly to UI/PDF formatting layers.
     """
-    if not isinstance(vol, Volume):
-        raise GeometryError(f"vol: cần Volume, nhận {type(vol).__name__}")
+    aff, sp = _validate_volume_grid(vol, "vol")
     if not isinstance(structure_name, str) or not structure_name.strip():
         raise GeometryError("structure_name: phải là chuỗi không rỗng")
     struct_name = structure_name.strip()
@@ -1524,7 +1636,6 @@ def _trace_axial_bone_height(
     if not bool(struct_mask.any()):
         raise GeometryError(f"{struct_name}: mask rỗng — không thể đo chiều cao xương")
 
-    aff = validate_voxel_affine(vol.affine, name="vol.affine")
     origin = _validate_vec3(origin_lps, "origin_lps")
     axis_raw = _validate_vec3(axis_unit, "axis_unit")
     axis_norm = float(np.linalg.norm(axis_raw))
@@ -1739,7 +1850,7 @@ def _trace_axial_bone_height(
                 and float(ts[peak_idx]) >= t_mid - 1e-9
                 and (
                     float(ts[end_bone_idx]) - float(ts[start_idx + 1 + int(exit_hits[-1])])
-                    <= float(max(vol.spacing))
+                    <= float(max(sp))
                 )
             ):
                 struct_contact_t = float(ts[start_idx + 1 + int(exit_hits[-1])])
@@ -1759,7 +1870,7 @@ def _trace_axial_bone_height(
 
     crest_pt = origin + t_crest * axis
     end_pt = origin + t_end * axis
-    discretization_mm = float(0.5 * max(vol.spacing))
+    discretization_mm = float(0.5 * max(sp))
     height_after_budget_mm = float(height_mm - budget)
 
     return _AxialBoneTraceResult(
@@ -1896,11 +2007,32 @@ def width_deficit(profile: list[dict], implant_diameter_mm: float, min_wall_mm: 
     Đây là thiếu hụt hình học so với một phương án, không phải chỉ định ghép.
     Fail closed: nếu ``width_mm`` là ``None`` thì ``deficit_mm`` là ``None``.
     """
-    req = implant_diameter_mm + 2 * min_wall_mm
+    diam = _validate_positive_float(implant_diameter_mm, "implant_diameter_mm")
+    wall = _validate_non_negative_float(min_wall_mm, "min_wall_mm")
+    req = diam + 2.0 * wall
+    if not math.isfinite(req):
+        raise GeometryError("required_mm vượt miền số thực hữu hạn")
+    if profile is None or isinstance(profile, (str, bytes, bytearray, Mapping)):
+        raise GeometryError(f"profile: cần dãy các bản ghi độ sâu, nhận {type(profile).__name__}")
+    try:
+        rows = list(profile)
+    except TypeError as exc:
+        raise GeometryError(f"profile: cần iterable các bản ghi độ sâu, nhận {type(profile).__name__}") from exc
+
     out = []
-    for p in profile:
+    for idx, p in enumerate(rows):
+        if not isinstance(p, Mapping) or "width_mm" not in p:
+            raise GeometryError(f"profile[{idx}]: phải là dict chứa khóa 'width_mm'")
+        if "depth_mm" in p and p["depth_mm"] is not None:
+            _validate_finite_float(p["depth_mm"], f"profile[{idx}].depth_mm")
+        axis_in_bone = p.get("axis_in_bone")
+        if "axis_in_bone" in p and axis_in_bone is not None and not isinstance(axis_in_bone, (bool, np.bool_)):
+            raise GeometryError(f"profile[{idx}].axis_in_bone: phải là bool hoặc None")
         w = p["width_mm"]
-        deficit = None if (w is None or p.get("axis_in_bone") is False) else round(max(0.0, req - w), 3)
+        w_val: float | None = None
+        if w is not None:
+            w_val = _validate_non_negative_float(w, f"profile[{idx}].width_mm")
+        deficit = None if (w_val is None or axis_in_bone is False) else round(max(0.0, req - w_val), 3)
         out.append({**p, "required_mm": req, "deficit_mm": deficit})
     return out
 
@@ -1916,17 +2048,41 @@ def rasterize_occupancy(
     Trả ``CroppedOccupancy`` chỉ cấp phát mảng ``float32`` trên hộp bao ``bbox_lps`` (không bao giờ
     cấp phát mảng ``float32`` toàn volume — an toàn trên máy 16 GB với CBCT 600³).
     """
-    validate_voxel_affine(vol.affine, name="volume.affine")
-    if not isinstance(supersample, (int, np.integer)) or isinstance(supersample, bool) or int(supersample) < 1:
-        raise GeometryError(f"supersample phải là số nguyên >= 1, nhận {supersample!r}")
+    A, _ = _validate_volume_grid(vol, "vol")
+    if (
+        isinstance(supersample, (bool, np.bool_))
+        or not isinstance(supersample, (int, np.integer))
+        or int(supersample) < 1
+        or int(supersample) > 256
+    ):
+        raise GeometryError(f"supersample phải là số nguyên trong [1, 256], nhận {supersample!r}")
     ss = int(supersample)
 
+    if bbox_lps is None or isinstance(bbox_lps, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GeometryError("bbox_lps: phải gồm 2 điểm 3D (min_lps, max_lps)")
+    if isinstance(bbox_lps, np.ndarray) and (
+        bbox_lps.dtype == np.dtype(bool) or bbox_lps.dtype.kind == "b"
+    ):
+        raise GeometryError("bbox_lps: không chấp nhận mảng bool")
+    try:
+        bbox_seq = list(bbox_lps)
+    except TypeError as exc:
+        raise GeometryError("bbox_lps: phải gồm 2 điểm 3D (min_lps, max_lps)") from exc
+    if len(bbox_seq) != 2:
+        raise GeometryError(f"bbox_lps: phải gồm đúng 2 điểm 3D, nhận {len(bbox_seq)}")
+    p0 = _validate_vec3(bbox_seq[0], "bbox_lps[0]")
+    p1 = _validate_vec3(bbox_seq[1], "bbox_lps[1]")
+    x0, y0, z0 = float(p0[0]), float(p0[1]), float(p0[2])
+    x1, y1, z1 = float(p1[0]), float(p1[1]), float(p1[2])
+
     shape = vol.data.shape
-    (x0, y0, z0), (x1, y1, z1) = bbox_lps
-    corners = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], float)
-    if not np.all(np.isfinite(corners)):
-        raise GeometryError("bbox_lps chứa giá trị không hữu hạn (NaN/Inf)")
+    corners = np.array(
+        [[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)],
+        dtype=np.float64,
+    )
     ijk = vol.lps_to_index(corners)
+    if not np.all(np.isfinite(ijk)):
+        raise GeometryError("bbox_lps chứa giá trị không hữu hạn (NaN/Inf)")
     lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
     hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(shape)[::-1])
     if np.any(hi <= lo):
@@ -1940,7 +2096,6 @@ def rasterize_occupancy(
     block = np.zeros((dk, dj, di), dtype=np.float32)
     offs = (np.arange(ss, dtype=np.float64) + 0.5) / ss - 0.5
     denom = float(ss ** 3)
-    A = vol.affine
 
     slab_k = max(1, min(dk, _OCC_SLAB_VOXELS // max(1, dj * di)))
     j_vals = np.arange(lo_j, hi_j, dtype=np.float64)
@@ -1979,7 +2134,7 @@ def _build_aug_result(
     edge_count: int,
     removed_count: int,
 ) -> tuple[CroppedMask, dict]:
-    sx, sy, sz = vol.spacing
+    _, (sx, sy, sz) = _validate_volume_grid(vol, "vol")
     vv = sx * sy * sz
     mm3 = float(frac_sum) * vv
     unc = 0.5 * float(edge_count) * vv
@@ -2244,6 +2399,7 @@ def planned_augmentation(
     ``roi``: tùy chọn, ``LabelMap`` bool (hoặc ``ndarray`` bool kèm ``roi_affine``).
     Trả về ``(CroppedMask, dict)`` không cấp phát mảng toàn volume (an toàn trên CBCT 600³).
     """
+    _validate_volume_grid(vol, "vol")
     curr_mask = _unpack_mask(
         current_bone, vol, "current_bone", mask_affine=current_affine, require_bool=True
     )

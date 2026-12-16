@@ -6,6 +6,7 @@ front trước, trong cùng front xếp theo số phương án mà nó trội h�
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from .constraints import filter_feasible
@@ -41,23 +42,34 @@ class DecisionResult:
                 "dominated_by": self.dominated_by, "presented": self.presented}
 
 
-def decide(cands: list[Candidate], config: DecisionConfig) -> DecisionResult:
+def decide(cands: Iterable[Candidate], config: DecisionConfig) -> DecisionResult:
     if not isinstance(config, DecisionConfig):
         raise DecisionError("config phải là DecisionConfig hợp lệ")
-    ids = [c.id for c in cands]
+    if isinstance(cands, (str, bytes, bytearray, Mapping)) or not hasattr(cands, "__iter__"):
+        raise DecisionError("cands phải là dãy các Candidate")
+    try:
+        candidates = tuple(cands)
+    except TypeError as exc:
+        raise DecisionError(f"cands phải là dãy các Candidate: {exc}") from exc
+    for c in candidates:
+        if not isinstance(c, Candidate):
+            raise DecisionError(
+                f"mọi phần tử trong cands phải là Candidate, nhận {type(c).__name__}"
+            )
+    ids = [c.id for c in candidates]
     if len(set(ids)) != len(ids):
         raise DecisionError("id phương án bị trùng")
     # K10: metric an toàn opt-in (ống/mũi khoan/cặp implant) đã có trong ứng viên thì BẮT BUỘC có
     # Constraint do người dùng cấp; nếu không, số đo chỉ để hiển thị và ứng viên vẫn "đạt" (fail-open).
     from ivn.safety_link import OPTIONAL_SAFETY_METRIC_NAMES, SafetyLinkError, require_constraints_for
 
-    present = sorted({k for c in cands for k in c.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES})
+    present = sorted({k for c in candidates for k in c.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES})
     if present:
         try:
             require_constraints_for(present, config.constraints)
         except SafetyLinkError as e:
             raise DecisionError(str(e)) from e
-    feasible, rejected = filter_feasible(cands, config.constraints)
+    feasible, rejected = filter_feasible(candidates, config.constraints)
 
     vectors = {}
     for c in feasible:

@@ -26,7 +26,10 @@ def _missing(v: object) -> bool:
     if v is None:
         return True
     if not isinstance(v, _BOOL_TYPES) and isinstance(v, _REAL_NUM_TYPES):
-        return not math.isfinite(float(v))
+        try:
+            return not math.isfinite(float(v))
+        except (TypeError, ValueError, OverflowError):
+            return True
     return False
 
 
@@ -81,9 +84,10 @@ def violations(c: Candidate, constraints) -> list[str]:
 
 def filter_feasible(cands, constraints) -> tuple[list[Candidate], dict[str, list[str]]]:
     """Tách (đạt, {id: lý do loại}). Giữ thứ tự đầu vào."""
+    cons = tuple(constraints)
     ok, rejected = [], {}
     for c in cands:
-        v = violations(c, constraints)
+        v = violations(c, cons)
         if v:
             rejected[c.id] = v
         else:
