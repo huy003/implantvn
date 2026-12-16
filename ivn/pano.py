@@ -617,6 +617,17 @@ def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[floa
     return volume.data, aff, spacing
 
 
+def _validate_arch_uniform_s(s_arr: np.ndarray, arc_len: float) -> None:
+    """Verify ``sample_s_mm`` stations are uniformly spaced along ``[0, arc_len]``."""
+    if not np.allclose(
+        s_arr,
+        np.linspace(0.0, arc_len, len(s_arr)),
+        rtol=0.0,
+        atol=math.ulp(float(arc_len)),
+    ):
+        raise PanoError("arch.sample_s_mm: cần các trạm cách đều theo độ dài cung")
+
+
 def _validate_arch_arc_length_consistency(
     s_arr: np.ndarray,
     pts: np.ndarray,
@@ -682,7 +693,12 @@ def _validate_arch_polyline_turning(
             raise PanoError("arch: excessive total 3D turning variation (3D zig-zag or folded polyline)")
 
 
-def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> ArchCurve:
+def _validate_arch_curve(
+    arch: object,
+    *,
+    allow_collinear: bool = False,
+    require_uniform_s: bool = False,
+) -> ArchCurve:
     """Strictly validate an :class:`ArchCurve` instance before sampling or projection."""
     if not isinstance(arch, ArchCurve):
         raise PanoError(f"arch: expected ArchCurve, got {type(arch).__name__}")
@@ -779,6 +795,8 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
             )
         if k >= 3:
             _validate_arch_polyline_turning(pts, seg_xy_dirs)
+        if require_uniform_s:
+            _validate_arch_uniform_s(s_arr, arc_len)
         _validate_arch_arc_length_consistency(s_arr, pts, tans, arc_len)
         return arch
     if not np.isfinite(bow_ax_len) or bow_ax_len <= _GEOM_EPS:
@@ -796,6 +814,8 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
         raise PanoError(
             "arch: non-collinear axial polyline lacks consistent unidirectional anterior bow (S-wave oscillation)"
         )
+    if require_uniform_s:
+        _validate_arch_uniform_s(s_arr, arc_len)
     _validate_arch_arc_length_consistency(s_arr, pts, tans, arc_len)
     return arch
 
