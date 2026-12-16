@@ -3,15 +3,286 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any
+from typing import Any, Dict, Optional, Tuple
 
 from ..logic.chairside_flow import (
     PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,
 )
 from ..logic.workflow_gate import STEPS
 from .guide_export_panel import PREVIEW_LABEL
+
+_READINESS_PATHWAYS: Dict[str, str] = {
+    "mandible": "Hàm dưới",
+    "maxilla": "Hàm trên",
+    "both": "Hai hàm",
+}
+
+
+@dataclass(frozen=True)
+class CaseReadinessSummary:
+    """Strictly PHI-safe, read-only summary of CBCT/IOS intake & workflow readiness.
+
+    Every string is assembled exclusively from closed allowlists and pure
+    integer counts / voxel dimensions — never echoing paths, case IDs, mesh
+    names, DICOM tags, or raw error strings, and never mutating ``ReviewGraph``.
+    """
+
+    case_loaded: bool
+    mode: str
+    mode_label_vi: str
+    pathway_label_vi: str
+    cbct_ready: bool
+    cbct_status_vi: str
+    ios_ready: bool
+    ios_mesh_count: int
+    ios_status_vi: str
+    segmentation_state: str
+    segmentation_status_vi: str
+    registration_state: str
+    registration_status_vi: str
+    intake_blocked: bool
+    readonly: bool
+    suggested_action_id: str
+    suggested_action_label_vi: str
+    next_hint_vi: str
+
+    def format_card_text(self) -> str:
+        """Render a compact multi-line PHI-safe Vietnamese readiness card."""
+        lines = [
+            f"Chế độ: {self.mode_label_vi} · {self.pathway_label_vi}",
+            f"CBCT: {self.cbct_status_vi}",
+            f"IOS: {self.ios_status_vi}",
+            f"Phân đoạn: {self.segmentation_status_vi}",
+            f"Ghép tự động: {self.registration_status_vi}",
+            f"Tiếp theo: {self.next_hint_vi}",
+        ]
+        return "\n".join(lines)
+
+
+def _positive_grid_shape(bundle: Any) -> Optional[Tuple[int, int, int]]:
+    """Extract a 3D positive integer grid shape without reading string metadata."""
+    vol = getattr(bundle, "volume_data", None)
+    shape = getattr(vol, "shape", None)
+    if shape is not None and len(shape) == 3:
+        dims = tuple(shape)
+        if all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in dims):
+            return (int(dims[0]), int(dims[1]), int(dims[2]))
+    meta = getattr(bundle, "meta", None)
+    if isinstance(meta, dict):
+        dims_kji = meta.get("dims_kji")
+        if isinstance(dims_kji, (list, tuple)) and len(dims_kji) == 3:
+            if all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in dims_kji):
+                return (int(dims_kji[0]), int(dims_kji[1]), int(dims_kji[2]))
+    return None
+
+
+def _is_ios_aligned(reg_panel: Any, ios_aligned: Optional[bool]) -> bool:
+    if ios_aligned is not None:
+        return bool(ios_aligned)
+    if reg_panel is None:
+        return False
+    model = getattr(reg_panel, "_model", None)
+    if model is None:
+        return False
+    get_parent = getattr(model, "GetParentTransformNode", None)
+    if callable(get_parent):
+        try:
+            return get_parent() is not None
+        except Exception:  # noqa: BLE001 - guard against disposed MRML node
+            return False
+    return False
+
+
+def build_case_readiness_summary(
+    session: Any,
+    *,
+    reg_panel: Any = None,
+    seg_running: bool = False,
+    ios_aligned: Optional[bool] = None,
+) -> CaseReadinessSummary:
+    """Compute a strictly PHI-safe ``CaseReadinessSummary`` without mutating state."""
+    layers = getattr(session, "layers", None) if session is not None else None
+    readonly = layers is not None and getattr(layers, "mode", None) != "clinician"
+
+    gate = getattr(session, "gate", None) if session is not None else None
+    intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", False) is not False)
+
+    bundle = getattr(session, "demo_bundle", None) if session is not None else None
+    if session is None or bundle is None:
+        return CaseReadinessSummary(
+            case_loaded=False,
+            mode="empty",
+            mode_label_vi="Chưa mở ca",
+            pathway_label_vi="Chưa xác định",
+            cbct_ready=False,
+            cbct_status_vi="Chưa nạp CBCT (DICOM/NRRD)",
+            ios_ready=False,
+            ios_mesh_count=0,
+            ios_status_vi="Chưa có lưới IOS (STL/PLY)",
+            segmentation_state="not_loaded",
+            segmentation_status_vi="Chưa mở ca",
+            registration_state="not_loaded",
+            registration_status_vi="Chưa mở ca",
+            intake_blocked=intake_blocked,
+            readonly=readonly,
+            suggested_action_id="readonly" if readonly else "open_case",
+            suggested_action_label_vi="Chỉ xem (Tư vấn)" if readonly else "Mở ca mẫu / DICOM + IOS",
+            next_hint_vi=(
+                "Chế độ Tư vấn chỉ đọc: chuyển về chế độ Bác sĩ để mở ca."
+                if readonly
+                else "Chọn ca mẫu hoặc mở thư mục DICOM + IOS để bắt đầu."
+            ),
+        )
+
+    is_clinic_fn = getattr(session, "is_clinic_case", None)
+    is_clinic = (
+        bool(is_clinic_fn())
+        if callable(is_clinic_fn)
+        else bool(
+            getattr(bundle, "data_kind", None) == "LOCAL_CLINIC_CBCT"
+            or getattr(bundle, "is_clinic", False)
+        )
+    )
+    is_real_fn = getattr(session, "is_real_case", None)
+    is_real = bool(is_real_fn()) if callable(is_real_fn) else bool(getattr(bundle, "is_real", False))
+    demo_mode = bool(getattr(session, "demo_mode", getattr(session, "workflow_mode", "audit") == "demo"))
+
+    if is_clinic:
+        mode = "clinic"
+        mode_label_vi = "Phòng khám (clinic · Trải nghiệm)" if demo_mode else "Phòng khám (clinic · Kiểm định)"
+    elif demo_mode:
+        mode = "demo"
+        mode_label_vi = "Trải nghiệm (demo · chỉ nghiên cứu)"
+    else:
+        mode = "audit"
+        mode_label_vi = "Kiểm định chặt (audit)"
+
+    raw_pathway = getattr(bundle, "pathway", None)
+    pathway_label_vi = _READINESS_PATHWAYS.get(raw_pathway, "Chưa xác định") if isinstance(raw_pathway, str) else "Chưa xác định"
+
+    vol = getattr(bundle, "volume_data", None)
+    dims = _positive_grid_shape(bundle)
+    cbct_ready = vol is not None or dims is not None
+    if cbct_ready and dims is not None:
+        cbct_status_vi = f"Sẵn sàng (DICOM/NRRD · {dims[0]}×{dims[1]}×{dims[2]})"
+    elif cbct_ready:
+        cbct_status_vi = "Sẵn sàng (DICOM/NRRD)"
+    else:
+        cbct_status_vi = "Thiếu dữ liệu CBCT (DICOM/NRRD)"
+
+    meshes = getattr(bundle, "meshes", None)
+    ios_mesh_count = len(meshes) if isinstance(meshes, (list, tuple)) else 0
+    ios_ready = ios_mesh_count > 0
+    ios_status_vi = (
+        f"Sẵn sàng (STL/PLY · {ios_mesh_count} lưới)"
+        if ios_ready
+        else "Chưa có lưới IOS (STL/PLY)"
+    )
+
+    masks = getattr(bundle, "masks", None)
+    mask_count = sum(1 for v in masks.values() if v is not None) if isinstance(masks, dict) else 0
+    if not is_real:
+        seg_state = "not_applicable"
+        seg_status_vi = "Không cần phân đoạn (ca phantom)"
+    elif seg_running:
+        seg_state = "running"
+        seg_status_vi = "Đang phân đoạn CBCT tại máy…"
+    elif mask_count > 0:
+        seg_state = "ready"
+        seg_status_vi = f"Đã có {mask_count} lớp (nháp AI · chưa duyệt)"
+    else:
+        seg_state = "missing"
+        seg_status_vi = "Chưa có phân đoạn CBCT (cần DentalSegmentator)"
+
+    step4_approved = False
+    if gate is not None and callable(getattr(gate, "step_status", None)):
+        try:
+            step4_approved = getattr(gate.step_status(4), "state", None) == "approved"
+        except Exception:  # noqa: BLE001
+            step4_approved = False
+
+    if not is_real:
+        reg_state = "not_applicable"
+        reg_status_vi = "Không áp dụng (ca phantom)"
+    elif step4_approved:
+        reg_state = "approved"
+        reg_status_vi = "Đã duyệt khớp IOS–CBCT (Bước 4)"
+    elif _is_ios_aligned(reg_panel, ios_aligned):
+        reg_state = "aligned_draft"
+        reg_status_vi = "Khớp tự động tạm (ESTIMATED · chưa duyệt)"
+    elif not ios_ready:
+        reg_state = "missing_ios"
+        reg_status_vi = "Thiếu lưới IOS để ghép CBCT"
+    else:
+        reg_state = "pending"
+        reg_status_vi = "Chưa ghép IOS–CBCT (mở Bước 4)"
+
+    if readonly:
+        action_id = "readonly"
+        action_label = "Chỉ xem (Tư vấn)"
+        next_hint = "Chế độ Tư vấn chỉ đọc: chuyển sang chế độ Bác sĩ để thao tác."
+    elif intake_blocked:
+        action_id = "check_intake"
+        action_label = "Kiểm tra QC đầu vào"
+        next_hint = "Hồ sơ đang bị khóa QC đầu vào: kiểm tra lại CBCT/IOS trước khi tiếp tục."
+    elif seg_state == "running":
+        action_id = "wait_segmentation"
+        action_label = "Đang phân đoạn CBCT…"
+        next_hint = "Chờ DentalSegmentator hoàn tất phân đoạn tại máy."
+    elif seg_state == "missing":
+        action_id = "run_segmentation"
+        action_label = "Chạy phân đoạn CBCT"
+        next_hint = "Chạy phân đoạn CBCT tại máy (DentalSegmentator) trước khi đặt trụ."
+    elif not demo_mode:
+        next_unapproved: Optional[int] = None
+        if gate is not None and callable(getattr(gate, "step_status", None)):
+            try:
+                for step_spec in STEPS:
+                    if getattr(gate.step_status(step_spec.index), "state", None) != "approved":
+                        next_unapproved = step_spec.index
+                        break
+            except Exception:  # noqa: BLE001
+                next_unapproved = 1
+        if next_unapproved is not None:
+            action_id = "review_step"
+            action_label = f"Rà soát Bước {next_unapproved}"
+            next_hint = f"Kiểm định chặt: rà soát và tự duyệt Bước {next_unapproved} (không tự duyệt)."
+        else:
+            action_id = "export_ready"
+            action_label = "Kiểm tra xuất báo cáo"
+            next_hint = "Đã duyệt Bước 1–9: đối chiếu kit khoan và xuất báo cáo."
+    elif is_real and reg_state == "pending":
+        action_id = "review_registration"
+        action_label = "Kiểm tra khớp IOS–CBCT"
+        next_hint = "Mở Bước 4 để ghép tự động hoặc xác nhận khớp IOS–CBCT."
+    else:
+        action_id = "place_implant"
+        action_label = "Đặt implant (Bước 2/4)"
+        next_hint = "Dữ liệu cơ bản sẵn sàng: chuyển sang đặt implant và kiểm tra an toàn."
+
+    return CaseReadinessSummary(
+        case_loaded=True,
+        mode=mode,
+        mode_label_vi=mode_label_vi,
+        pathway_label_vi=pathway_label_vi,
+        cbct_ready=cbct_ready,
+        cbct_status_vi=cbct_status_vi,
+        ios_ready=ios_ready,
+        ios_mesh_count=ios_mesh_count,
+        ios_status_vi=ios_status_vi,
+        segmentation_state=seg_state,
+        segmentation_status_vi=seg_status_vi,
+        registration_state=reg_state,
+        registration_status_vi=reg_status_vi,
+        intake_blocked=intake_blocked,
+        readonly=readonly,
+        suggested_action_id=action_id,
+        suggested_action_label_vi=action_label,
+        next_hint_vi=next_hint,
+    )
 
 
 def _label(layout, name):
@@ -136,6 +407,17 @@ class ChairsidePanel:
         self.open_clinic_button = _button(shell._case_picker.layout(), "OpenClinicCase",
                                           "Mở ca DICOM + IOS mới...", shell.open_clinic_case)
         self.segment = _button(self.intake_layout, "Segment", "Chạy lại phân đoạn", self._segment)
+        self.readiness_card = _label(self.intake_layout, "ReadinessCard")
+        self.readiness_card.setStyleSheet(
+            "font-size: 11px; padding: 4px 6px; border: 1px solid #334155; border-radius: 4px;"
+        )
+        self.readiness_action_btn = _button(
+            self.intake_layout,
+            "ReadinessAction",
+            "Mở ca mẫu / DICOM + IOS",
+            self.trigger_readiness_action,
+        )
+        self.readiness_action_btn.setStyleSheet("font-size: 11px; padding: 3px 6px;")
         self.implant, self.implant_layout = _section(body)
         edit = shell.implant_edit_panel
         edit.diameter_spin.setAccessibleName("Đường kính")
@@ -271,6 +553,58 @@ class ChairsidePanel:
         target = self._session_target(action)
         if target is not None:
             target.click()
+
+    def trigger_session_action(self, action: str) -> bool:
+        """Invoke guarded undo/redo/save action; returns ``True`` only when executed."""
+        if action not in ("undo", "redo", "save"):
+            return False
+        target = self._session_target(action)
+        if target is None:
+            return False
+        target.click()
+        return True
+
+    def case_readiness_summary(self) -> CaseReadinessSummary:
+        """Return a strictly PHI-safe readiness summary without mutating ``ReviewGraph``."""
+        shell = getattr(self, "shell", None)
+        reg_panel = getattr(shell, "reg_panel", None) if shell is not None else None
+        return build_case_readiness_summary(
+            getattr(self, "session", None),
+            reg_panel=reg_panel,
+            seg_running=bool(getattr(self, "_seg_job", None)),
+        )
+
+    def trigger_readiness_action(self) -> bool:
+        """Navigate to the suggested next step safely (never auto-approves or mutates ReviewGraph)."""
+        summary = self.case_readiness_summary()
+        shell = getattr(self, "shell", None)
+        if summary.readonly or getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        aid = summary.suggested_action_id
+        if aid == "open_case":
+            self._change_case()
+            return True
+        if aid == "run_segmentation":
+            self._segment()
+            return True
+        if aid == "review_registration":
+            self.open_tool(4)
+            return True
+        if aid == "place_implant":
+            self.go(2)
+            return True
+        if aid == "review_step":
+            state = page_state(self.session, self.page)
+            target_step = state.next_step or 1
+            self.open_tool(target_step)
+            return True
+        if aid == "export_ready":
+            self.go(4)
+            return True
+        if aid == "check_intake":
+            self.go(1)
+            return True
+        return False
 
     def _close_quick(self):
         self.quick_toggle.setChecked(False)
@@ -730,6 +1064,20 @@ class ChairsidePanel:
             button.setVisible(i in PAGE_STEPS[self.page - 1] or (i == 2 and self.page == 2))
         self.segment.setVisible((s.demo_mode or s.is_clinic_case()) and s.is_real_case()
                                 and not s.demo_bundle.masks and not self._seg_job)
+        readiness_card = getattr(self, "readiness_card", None)
+        readiness_btn = getattr(self, "readiness_action_btn", None)
+        if readiness_card is not None or readiness_btn is not None:
+            readiness = self.case_readiness_summary()
+            if readiness_card is not None:
+                readiness_card.setText(readiness.format_card_text())
+            if readiness_btn is not None:
+                readiness_btn.setText(readiness.suggested_action_label_vi)
+                readiness_btn.setToolTip(readiness.next_hint_vi)
+                can_act = (
+                    not readiness.readonly
+                    and readiness.suggested_action_id not in ("readonly", "wait_segmentation")
+                )
+                readiness_btn.setEnabled(can_act)
         self.review.setVisible(loaded and not s.demo_mode and self.page != 3)
         status = s.gate.step_status(step)
         if not s.demo_mode:

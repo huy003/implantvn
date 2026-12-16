@@ -7,12 +7,13 @@ widgets are constructed only when a Qt module is available or injected.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import weakref
 
 try:
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QWidget") and hasattr(qt, "QFrame")
 except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
@@ -96,6 +97,174 @@ _PRESETS_BY_KEY: Dict[str, LayoutPreset] = {p.key: p for p in STUDIO_LAYOUT_PRES
 
 
 @dataclass(frozen=True)
+class StudioShortcutSpec:
+    """BlueSkyPlan-style clinical keyboard shortcut binding for DIBIX Studio."""
+
+    key_seq: str
+    action_id: str
+    label_vi: str
+    category: str
+    tooltip_vi: str
+
+
+STUDIO_SHORTCUTS: Tuple[StudioShortcutSpec, ...] = (
+    StudioShortcutSpec(
+        key_seq="Ctrl+1",
+        action_id="layout_fourup",
+        label_vi="Bố cục 4-ô MPR+3D",
+        category="layout",
+        tooltip_vi="Chuyển nhanh sang bố cục 4 khung 3D + 3 lát cắt MPR (FourUp).",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+2",
+        action_id="layout_oneup3d",
+        label_vi="Bố cục 3D lớn",
+        category="layout",
+        tooltip_vi="Phóng lớn khung 3D toàn màn hình (OneUp3D).",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+3",
+        action_id="layout_conventional",
+        label_vi="Bố cục 3D + MPR ngang",
+        category="layout",
+        tooltip_vi="Chuyển sang bố cục 3D trên và 3 lát MPR ngang phía dưới (Conventional).",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+Z",
+        action_id="undo",
+        label_vi="Hoàn tác",
+        category="session",
+        tooltip_vi="Hoàn tác thao tác CAD gần nhất (qua cổng phiên hiện có).",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+Y",
+        action_id="redo",
+        label_vi="Làm lại",
+        category="session",
+        tooltip_vi="Làm lại thao tác CAD vừa hoàn tác (qua cổng phiên hiện có).",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+S",
+        action_id="save_session",
+        label_vi="Lưu phiên (.ivnsess.json)",
+        category="session",
+        tooltip_vi="Lưu trạng thái phiên ca (.ivnsess.json) qua cổng an toàn hiện có.",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+D",
+        action_id="open_drill",
+        label_vi="Mở nhanh Bảng khoan",
+        category="clinical",
+        tooltip_vi="Mở bảng trình tự mũi khoan & cữ 3D (Bước 7) qua cổng StudioChrome.",
+    ),
+    StudioShortcutSpec(
+        key_seq="Ctrl+P",
+        action_id="export_pdf",
+        label_vi="Xuất báo cáo PDF",
+        category="clinical",
+        tooltip_vi="Xuất báo cáo PDF qua cổng CS-2 fail-closed (StudioChrome.export_pdf).",
+    ),
+)
+
+_SHORTCUTS_BY_KEY: Dict[str, StudioShortcutSpec] = {s.key_seq: s for s in STUDIO_SHORTCUTS}
+_SHORTCUTS_BY_ACTION: Dict[str, StudioShortcutSpec] = {s.action_id: s for s in STUDIO_SHORTCUTS}
+_LAYOUT_SHORTCUT_BY_PRESET: Dict[str, str] = {
+    "FourUp": "Ctrl+1",
+    "OneUp3D": "Ctrl+2",
+    "Conventional": "Ctrl+3",
+}
+_PRESET_BY_SHORTCUT_ACTION: Dict[str, str] = {
+    "layout_fourup": "FourUp",
+    "layout_oneup3d": "OneUp3D",
+    "layout_conventional": "Conventional",
+}
+
+
+def normalize_shortcut_sequence(key_seq: Any) -> str:
+    """Normalize a key sequence string (e.g. ``'ctrl + p'`` -> ``'Ctrl+P'``).
+
+    Non-strings, empty strings, or malformed tokens return ``""``. Uses
+    ``str.__str__`` to prevent ``str``-subclass override spoofing.
+    """
+    if not isinstance(key_seq, str):
+        return ""
+    raw = str.__str__(key_seq).strip()
+    if not raw or len(raw) > 32:
+        return ""
+    parts = [part.strip() for part in raw.split("+")]
+    if not parts or any(not part for part in parts):
+        return ""
+    normalized: List[str] = []
+    for idx, part in enumerate(parts):
+        low = part.lower()
+        if idx < len(parts) - 1:
+            if low in ("ctrl", "control"):
+                normalized.append("Ctrl")
+            elif low == "shift":
+                normalized.append("Shift")
+            elif low == "alt":
+                normalized.append("Alt")
+            elif low in ("meta", "cmd", "command"):
+                normalized.append("Meta")
+            else:
+                normalized.append(part)
+        else:
+            if len(part) == 1 and part.isascii() and part.isalnum():
+                normalized.append(part.upper())
+            else:
+                normalized.append(part)
+    return "+".join(normalized)
+
+
+def resolve_shortcut(key_seq: Any) -> Optional[StudioShortcutSpec]:
+    """Resolve *key_seq* to a registered ``StudioShortcutSpec`` or ``None``."""
+    canonical = normalize_shortcut_sequence(key_seq)
+    if not canonical:
+        return None
+    return _SHORTCUTS_BY_KEY.get(canonical)
+
+
+def dispatch_shortcut(target: Any, key_seq: Any) -> bool:
+    """Dispatch a normalized shortcut sequence to a ``StudioChrome`` or handler mapping."""
+    if target is None:
+        return False
+    method = getattr(target, "dispatch_shortcut", None)
+    if callable(method):
+        return bool(method(key_seq))
+    if isinstance(target, Mapping):
+        spec = resolve_shortcut(key_seq)
+        if spec is None:
+            return False
+        handler = target.get(spec.action_id)
+        if not callable(handler):
+            handler = target.get(spec.key_seq)
+        if not callable(handler):
+            return False
+        result = handler()
+        return bool(result) if isinstance(result, bool) else (result is not None)
+    return False
+
+
+def format_shortcut_hud_hint(shortcuts: Sequence[StudioShortcutSpec] = STUDIO_SHORTCUTS) -> str:
+    """Return a compact, PHI-safe clinical shortcut summary for the HUD tooltip."""
+    keys = {spec.key_seq for spec in shortcuts}
+    parts: List[str] = []
+    if {"Ctrl+1", "Ctrl+2", "Ctrl+3"}.issubset(keys):
+        parts.append("Ctrl+1/2/3 Bố cục")
+    if {"Ctrl+Z", "Ctrl+Y"}.issubset(keys):
+        parts.append("Ctrl+Z/Y Hoàn tác")
+    if "Ctrl+S" in keys:
+        parts.append("Ctrl+S Lưu phiên")
+    if "Ctrl+D" in keys:
+        parts.append("Ctrl+D Bảng khoan")
+    if "Ctrl+P" in keys:
+        parts.append("Ctrl+P PDF (CS-2)")
+    if not parts:
+        parts = [f"{spec.key_seq} {spec.label_vi}" for spec in shortcuts]
+    return "Phím tắt: " + " · ".join(parts)
+
+
+@dataclass(frozen=True)
 class PdfActionState:
     """Derived CS-2 fail-closed state for the 1-click TopBar PDF export button."""
 
@@ -127,6 +296,8 @@ class ChromeState:
     pdf_label: str = "Xuất PDF"
     pdf_tooltip: str = "Chưa mở ca: mở ca trước khi xuất báo cáo PDF."
     pdf_block_reason: str = ""
+    hud_status: str = ""
+    shortcut_hint: str = ""
 
 
 def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[bool]:
@@ -524,6 +695,58 @@ def should_show_welcome(session: Any) -> bool:
     return session is None or getattr(session, "demo_bundle", None) is None
 
 
+def format_hud_status(
+    session: Any,
+    *,
+    layout_key: str = "FourUp",
+    pdf_state: Optional[PdfActionState] = None,
+) -> str:
+    """Build a strictly PHI-safe clinical HUD status bar summary.
+
+    Uses only allowlisted Vietnamese status tokens and step/approval counts;
+    never echoes case IDs, paths, filenames, or DICOM tags, and never mutates
+    ``ReviewGraph``.
+    """
+    _ = resolve_layout_preset(layout_key)
+    if session is None or getattr(session, "demo_bundle", None) is None:
+        return "HUD: Chưa mở ca · PDF: Khóa (CS-2) · Ctrl+1/2/3 Bố cục"
+
+    layers = getattr(session, "layers", None)
+    readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    raw_step = getattr(session, "current_step", 1)
+    step = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and 1 <= raw_step <= 9 else 1
+
+    if readonly:
+        return f"HUD: Tư vấn chỉ đọc · Bước {step}/9 · PDF: Khóa"
+
+    is_clinic = chairside_export.is_clinic_case(session)
+    demo_mode = bool(getattr(session, "demo_mode", False))
+    if is_clinic:
+        mode_tag = "Phòng khám · Trải nghiệm" if demo_mode else "Phòng khám · Kiểm định"
+    else:
+        mode_tag = "Trải nghiệm (Demo)" if demo_mode else "Kiểm định chặt"
+
+    gate = getattr(session, "gate", None)
+    approved_segment = ""
+    if gate is not None and callable(getattr(gate, "step_status", None)):
+        try:
+            approved_count = sum(
+                1 for idx in range(1, 10) if getattr(gate.step_status(idx), "state", None) == "approved"
+            )
+            approved_segment = f" · Duyệt {approved_count}/9"
+        except Exception:  # noqa: BLE001 - pure read-only HUD must never fail
+            approved_segment = ""
+
+    if pdf_state is None:
+        pdf_tag = "PDF: Khóa (CS-2)"
+    elif pdf_state.enabled:
+        pdf_tag = "PDF: Nháp sẵn sàng" if "nháp" in pdf_state.label_vi.lower() else "PDF: Sẵn sàng"
+    else:
+        pdf_tag = "PDF: Khóa (CS-2)"
+
+    return f"HUD: {mode_tag} · Bước {step}/9{approved_segment} · {pdf_tag}"
+
+
 def compute_chrome_state(
     session: Any,
     *,
@@ -552,10 +775,12 @@ def compute_chrome_state(
     if is_readonly:
         drill_tooltip = "Chỉ mở Bảng khoan trong chế độ Bác sĩ (chế độ Tư vấn chỉ đọc)."
     elif show_welcome:
-        drill_tooltip = "Mở bảng trình tự mũi khoan (chưa mở ca — bấm để xem hướng dẫn)."
+        drill_tooltip = "Mở bảng trình tự mũi khoan (Ctrl+D — chưa mở ca, bấm để xem hướng dẫn)."
     else:
-        drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7)."
+        drill_tooltip = "Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7 · Ctrl+D)."
     app_key = "ortho" if str(active_app).strip().lower() == "ortho" else "implant"
+    hud_status = format_hud_status(session, layout_key=preset.key, pdf_state=pdf_state)
+    shortcut_hint = format_shortcut_hud_hint()
     return ChromeState(
         window_title=brand.window_title_for(case_status),
         topbar_title=brand.topbar_title,
@@ -575,6 +800,8 @@ def compute_chrome_state(
         pdf_label=pdf_state.label_vi,
         pdf_tooltip=pdf_state.tooltip_vi,
         pdf_block_reason=pdf_state.block_reason_vi,
+        hud_status=hud_status,
+        shortcut_hint=shortcut_hint,
     )
 
 
@@ -774,6 +1001,15 @@ QLabel#dibixFooterLeft, QLabel#dibixFooterRight {{
     color: {p['text_muted']};
     font-size: 11px;
 }}
+QLabel#dibixFooterHud {{
+    color: {p['text_secondary']};
+    background-color: {p['bg_elevated']};
+    border: 1px solid {p['border']};
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 8px;
+}}
 QSplitter::handle {{
     background-color: {p['border']};
     width: 3px;
@@ -853,7 +1089,7 @@ STUDIO_DARK_QSS = build_studio_qss(DEFAULT_BRAND)
 
 def _require_qt(qt_module: Any) -> Any:
     mod = qt if qt_module is None else qt_module
-    if mod is None:
+    if mod is None or not hasattr(mod, "QFrame"):
         raise RuntimeError("Qt is required to instantiate StudioChrome widgets.")
     return mod
 
@@ -920,7 +1156,9 @@ class StudioTopBar:
             btn = q.QPushButton(preset.label_vi)
             btn.setObjectName("dibixLayoutBtn")
             btn.setCheckable(True)
-            btn.setToolTip(preset.tooltip_vi)
+            shortcut_key = _LAYOUT_SHORTCUT_BY_PRESET.get(preset.key, "")
+            tip = f"{preset.tooltip_vi} ({shortcut_key})" if shortcut_key else preset.tooltip_vi
+            btn.setToolTip(tip)
             btn.clicked.connect(lambda _checked=False, k=preset.key: self._handle_layout_click(k))
             row.addWidget(btn)
             self.layout_buttons[preset.key] = btn
@@ -929,7 +1167,7 @@ class StudioTopBar:
 
         self.drill_btn = q.QPushButton("Bảng khoan")
         self.drill_btn.setObjectName("dibixActionBtn")
-        self.drill_btn.setToolTip("Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7).")
+        self.drill_btn.setToolTip("Mở nhanh trình tự mũi khoan & cữ 3D (Bước 7 · Ctrl+D).")
         self.drill_btn.clicked.connect(lambda _checked=False: self._handle_open_drill())
         row.addWidget(self.drill_btn)
 
@@ -1147,13 +1385,13 @@ class StudioWelcomeBanner:
 
 
 class StudioFooter:
-    """Thin studio footer showing brand identity, active layout, and ESTIMATED notice."""
+    """Thin studio footer showing brand identity, live clinical HUD status, active layout, and ESTIMATED notice."""
 
     def __init__(self, *, brand: BrandConfig = DEFAULT_BRAND, qt_module: Any = None) -> None:
         q = _require_qt(qt_module)
         self.widget = q.QFrame()
         self.widget.setObjectName("DibixStudioFooter")
-        self.widget.setFixedHeight(24)
+        self.widget.setFixedHeight(26)
         row = q.QHBoxLayout(self.widget)
         row.setContentsMargins(10, 2, 10, 2)
         row.setSpacing(8)
@@ -1164,12 +1402,22 @@ class StudioFooter:
 
         row.addStretch(1)
 
+        self.hud_label = q.QLabel("")
+        self.hud_label.setObjectName("dibixFooterHud")
+        self.hud_label.setToolTip(format_shortcut_hud_hint())
+        row.addWidget(self.hud_label)
+
+        row.addStretch(1)
+
         self.right_label = q.QLabel("")
         self.right_label.setObjectName("dibixFooterRight")
         row.addWidget(self.right_label)
 
     def apply_state(self, state: ChromeState) -> None:
         self.left_label.setText(state.footer_left)
+        self.hud_label.setText(state.hud_status)
+        if state.shortcut_hint:
+            self.hud_label.setToolTip(state.shortcut_hint)
         self.right_label.setText(state.footer_right)
 
 
@@ -1195,6 +1443,8 @@ class StudioChrome:
         self.active_app_id = "implant"
         self._show_ortho_card = False
         self._disposed = False
+        self._qt = _require_qt(qt_module)
+        self._shortcuts: List[Tuple[Any, Callable[..., None], str]] = []
 
         if hasattr(self.window, "setObjectName"):
             self.window.setObjectName("DibixStudioWindow")
@@ -1239,6 +1489,138 @@ class StudioChrome:
                 self._advanced_btn_connected = advanced_btn
             except Exception:  # noqa: BLE001 - mock objects without full Qt signal API
                 pass
+        self._install_shortcuts(self._qt)
+
+    def _install_shortcuts(self, qt_module: Any) -> None:
+        """Bind clinical ``QShortcut`` entries safely when Qt provides ``QShortcut``."""
+        shortcut_cls = getattr(qt_module, "QShortcut", None)
+        if shortcut_cls is None or self.window is None:
+            return
+        key_seq_cls = getattr(qt_module, "QKeySequence", None)
+        qt_ns = getattr(qt_module, "Qt", None)
+        win_ctx = getattr(qt_ns, "WindowShortcut", None) if qt_ns is not None else None
+        chrome_ref = weakref.ref(self)
+        for spec in STUDIO_SHORTCUTS:
+            try:
+                seq = key_seq_cls(spec.key_seq) if key_seq_cls is not None else spec.key_seq
+                sc = shortcut_cls(seq, self.window)
+                if win_ctx is not None and hasattr(sc, "setContext"):
+                    sc.setContext(win_ctx)
+
+                def _make_cb(canonical_key: str) -> Callable[..., None]:
+                    def _on_activated(*_args: Any) -> None:
+                        ctrl = chrome_ref()
+                        if ctrl is not None and not ctrl._disposed:
+                            ctrl.dispatch_shortcut(canonical_key)
+
+                    return _on_activated
+
+                cb = _make_cb(spec.key_seq)
+                sc.activated.connect(cb)
+                self._shortcuts.append((sc, cb, spec.key_seq))
+            except Exception:  # noqa: BLE001 - non-QWidget test stub or headless environment
+                continue
+
+    def active_shortcuts(self) -> Tuple[StudioShortcutSpec, ...]:
+        """Return registered clinical shortcuts (empty after ``dispose()``)."""
+        return () if self._disposed else STUDIO_SHORTCUTS
+
+    def _trigger_session_action(self, action: str) -> bool:
+        """Route Undo/Redo/Save strictly through existing guarded Chairside/SessionPanel gates."""
+        if self._disposed or action not in ("undo", "redo", "save"):
+            return False
+        shell = self.shell
+        if shell is None or getattr(shell, "_loading", False) or getattr(shell, "_closing", False):
+            return False
+        session = getattr(shell, "session", None)
+        if session is None or getattr(session, "demo_bundle", None) is None:
+            return False
+        layers = getattr(session, "layers", None)
+        if layers is None or getattr(layers, "mode", None) != "clinician":
+            return False
+        gate = getattr(session, "gate", None)
+        if gate is None or getattr(gate, "is_intake_blocked", True) is not False:
+            return False
+
+        chairside = getattr(shell, "chairside", None)
+        if chairside is not None:
+            trigger_fn = getattr(chairside, "trigger_session_action", None)
+            if callable(trigger_fn):
+                ok = bool(trigger_fn(action))
+                if ok:
+                    self.sync()
+                return ok
+            target_fn = getattr(chairside, "_session_target", None)
+            action_fn = getattr(chairside, "_session_action", None)
+            if callable(target_fn) and callable(action_fn):
+                if target_fn(action) is None:
+                    return False
+                action_fn(action)
+                self.sync()
+                return True
+
+        panel = getattr(shell, "session_panel", None)
+        if panel is None:
+            return False
+        target: Any = None
+        if action == "undo":
+            edit = getattr(shell, "implant_edit_panel", None)
+            editor = getattr(edit, "editor", None) if edit is not None else None
+            if editor is not None and (getattr(editor, "preview_only", False) or getattr(editor, "pending", False)):
+                target = getattr(edit, "undo_btn", None)
+            else:
+                buttons = getattr(panel, "_buttons", None)
+                target = buttons.get("undo") if isinstance(buttons, Mapping) else None
+        elif action == "save" and chairside_export.is_clinic_case(session):
+            clinic_save = getattr(panel, "_clinic_save", None)
+            is_hidden = getattr(clinic_save, "isHidden", None)
+            if clinic_save is not None and not (callable(is_hidden) and is_hidden()):
+                target = clinic_save
+        else:
+            buttons = getattr(panel, "_buttons", None)
+            target = buttons.get(action) if isinstance(buttons, Mapping) else None
+        if target is None:
+            return False
+        enabled_attr = getattr(target, "enabled", None)
+        if enabled_attr is not None:
+            is_enabled = bool(enabled_attr() if callable(enabled_attr) else enabled_attr)
+        else:
+            is_enabled_fn = getattr(target, "isEnabled", None)
+            is_enabled = bool(is_enabled_fn()) if callable(is_enabled_fn) else False
+        click_fn = getattr(target, "click", None)
+        if not is_enabled or not callable(click_fn):
+            return False
+        click_fn()
+        self.sync()
+        return True
+
+    def dispatch_shortcut(self, key_seq: str) -> bool:
+        """Execute a registered BlueSkyPlan-style clinical shortcut without bypassing any gate.
+
+        - ``Ctrl+1/2/3`` -> ``set_layout("FourUp" / "OneUp3D" / "Conventional")``
+        - ``Ctrl+Z/Y/S`` -> guarded Undo / Redo / Save session callback
+        - ``Ctrl+D`` -> ``open_drill_protocol()``
+        - ``Ctrl+P`` -> ``export_pdf()`` (CS-2 fail-closed; returns ``False`` and writes 0 PDF when blocked)
+        """
+        if self._disposed:
+            return False
+        spec = resolve_shortcut(key_seq)
+        if spec is None:
+            return False
+        preset_key = _PRESET_BY_SHORTCUT_ACTION.get(spec.action_id)
+        if preset_key is not None:
+            return bool(self.set_layout(preset_key))
+        if spec.action_id == "undo":
+            return self._trigger_session_action("undo")
+        if spec.action_id == "redo":
+            return self._trigger_session_action("redo")
+        if spec.action_id == "save_session":
+            return self._trigger_session_action("save")
+        if spec.action_id == "open_drill":
+            return bool(self.open_drill_protocol())
+        if spec.action_id == "export_pdf":
+            return self.export_pdf() is not None
+        return False
 
     def _advanced_checked(self) -> bool:
         chairside = getattr(self.shell, "chairside", None)
@@ -1253,6 +1635,8 @@ class StudioChrome:
             self.sync()
 
     def set_layout(self, preset_key: str) -> bool:
+        if self._disposed:
+            return False
         preset = resolve_layout_preset(preset_key)
         applied = apply_slicer_layout(self.layout_manager, preset.key, self.slicer)
         if applied:
@@ -1261,6 +1645,8 @@ class StudioChrome:
         return applied
 
     def set_advanced_mode(self, enabled: bool) -> None:
+        if self._disposed:
+            return
         chairside = getattr(self.shell, "chairside", None)
         advanced_btn = getattr(chairside, "advanced", None)
         if advanced_btn is not None and hasattr(advanced_btn, "setChecked"):
@@ -1269,6 +1655,8 @@ class StudioChrome:
         self.sync()
 
     def open_case_picker(self) -> None:
+        if self._disposed:
+            return
         chairside = getattr(self.shell, "chairside", None)
         change_fn = getattr(chairside, "_change_case", None)
         if callable(change_fn):
@@ -1276,12 +1664,16 @@ class StudioChrome:
         self.sync()
 
     def _open_sample(self, case_key: str) -> None:
+        if self._disposed:
+            return
         open_fn = getattr(self.shell, "open_case", None)
         if callable(open_fn):
             open_fn(case_key)
         self.sync()
 
     def _open_clinic(self) -> None:
+        if self._disposed:
+            return
         clinic_fn = getattr(self.shell, "open_clinic_case", None)
         if callable(clinic_fn):
             clinic_fn()
@@ -1402,6 +1794,31 @@ class StudioChrome:
 
     def dispose(self) -> None:
         self._disposed = True
+        shortcuts = list(self._shortcuts)
+        self._shortcuts.clear()
+        for sc, cb, _key_seq in shortcuts:
+            if hasattr(sc, "setEnabled"):
+                try:
+                    sc.setEnabled(False)
+                except Exception:  # noqa: BLE001 - guard against disposed QShortcut
+                    pass
+            activated = getattr(sc, "activated", None)
+            disconnect_sc = getattr(activated, "disconnect", None)
+            if callable(disconnect_sc):
+                try:
+                    disconnect_sc(cb)
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(sc, "setParent"):
+                try:
+                    sc.setParent(None)
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(sc, "deleteLater"):
+                try:
+                    sc.deleteLater()
+                except Exception:  # noqa: BLE001
+                    pass
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
@@ -1423,19 +1840,26 @@ __all__ = [
     "STUDIO_DARK_PALETTE",
     "STUDIO_DARK_QSS",
     "STUDIO_LAYOUT_PRESETS",
+    "STUDIO_SHORTCUTS",
     "StudioChrome",
     "StudioFooter",
     "StudioOrthoCard",
+    "StudioShortcutSpec",
     "StudioTopBar",
     "StudioWelcomeBanner",
     "apply_slicer_layout",
     "build_studio_qss",
     "compute_chrome_state",
     "compute_pdf_action_state",
+    "dispatch_shortcut",
     "format_case_status",
+    "format_hud_status",
     "format_mode_button_text",
+    "format_shortcut_hud_hint",
     "is_slicer_module_installed",
+    "normalize_shortcut_sequence",
     "resolve_layout_preset",
+    "resolve_shortcut",
     "should_show_welcome",
     "try_select_slicer_module",
 ]

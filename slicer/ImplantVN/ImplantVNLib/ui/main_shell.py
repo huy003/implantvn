@@ -14,7 +14,7 @@ try:
     import ctk  # type: ignore
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QWidget") and hasattr(ctk, "ctkCollapsibleButton")
 except ImportError:
     ctk = None  # type: ignore
     qt = None  # type: ignore
@@ -26,6 +26,7 @@ from ..logic.real_sample import REAL_CASE_KEYS, REAL_COMBO_LABELS, real_samples_
 from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import DEMO_MODE_BADGE_VI, EXPORT_BLOCKED_DEMO_VI, ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
+from .chairside_panel import CaseReadinessSummary, build_case_readiness_summary
 from .implant_edit import ImplantEditPanel
 from .guide_window_panel import GuideWindowPanel
 from .ios_close_panel import IOSClosePanel
@@ -128,7 +129,22 @@ class ImplantVNShellView:
         self._demo_texts: Dict[int, Any] = {}
         self._syncing_step_buttons = False
         self.root_widget: Any = None
-        self.decision_panel = DecisionPanelPlaceholder()
+        if _HAS_QT:
+            self.decision_panel = DecisionPanelPlaceholder()
+        else:
+            try:
+                self.decision_panel = DecisionPanelPlaceholder()
+            except AttributeError:
+                # Headless PythonSlicer ships a stub ``qt`` module lacking QWidget.
+                panel = object.__new__(DecisionPanelPlaceholder)
+                panel.context = None
+                panel.read_only = False
+                panel.presenter = None
+                panel.panel_widget = None
+                panel.widget = None
+                panel._info_label = None
+                panel._status_label = None
+                self.decision_panel = panel
         self._step_buttons: Dict[int, Any] = {}
         self._step_stack: Any = None
         self._mode_combo: Any = None
@@ -775,6 +791,21 @@ class ImplantVNShellView:
             return
         self.select_demo_case(key)
         self._on_load_demo()
+
+    def case_readiness_summary(self) -> CaseReadinessSummary:
+        """Return a strictly PHI-safe DICOM/IOS & workflow readiness snapshot (read-only)."""
+        chair = getattr(self, "chairside", None)
+        if chair is not None and callable(getattr(chair, "case_readiness_summary", None)):
+            return chair.case_readiness_summary()
+        return build_case_readiness_summary(
+            getattr(self, "session", None),
+            reg_panel=getattr(self, "reg_panel", None),
+            seg_running=False,
+        )
+
+    def readiness_card_text(self) -> str:
+        """Return compact multi-line PHI-safe text for the quick case readiness card."""
+        return self.case_readiness_summary().format_card_text()
 
     def request_refresh(self) -> None:
         """Gộp nhiều yêu cầu làm mới trong cùng một lượt sự kiện thành MỘT lần ``refresh()``."""
