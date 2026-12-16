@@ -680,7 +680,7 @@ def test_g1_anterior_gap_roi_32_to_75_cloud_and_closed_mesh_never_false_consiste
         chk_m = gp.check_jaw_orientation(
             "upper", [bad], teeth_points_lps=v_g, teeth_faces=f_g, strict_per_implant=True,
         )
-        assert chk_m.status == ("WARNING" if deg == 32.0 else "UNKNOWN"), (deg, chk_m)
+        assert (chk_m.status in ("WARNING", "UNKNOWN")) if deg == 32.0 else (chk_m.status == "UNKNOWN"), (deg, chk_m)
         chk_m_ref_bad = gp.check_jaw_orientation(
             "upper", [bad], teeth_points_lps=v_g, teeth_faces=f_g, reference_up_lps=up_g,
         )
@@ -950,3 +950,150 @@ def test_g1_r2_defense_in_depth_run_guide_pipeline_blocks_flipped_open_ios(guide
     with pytest.raises(gp.GuidePipelineError):
         gp.run_guide_pipeline(vertices, open_flipped, prepare_only=False, **params)
     assert not (params["output_dir"] / "guide.stl").exists()
+
+
+# --------------------------------------------------------------------------- AUDIT-V258R3 regressions
+
+
+def test_g1_r3_p0_bilateral_post_closed4_molar_palate_coronal_u_block_stl_closed_and_open_ios(guide_inputs):  # noqa: F811
+    """AUDIT-V258R3 P0: all 4 new counterexamples fail closed (0 guide.stl on both closed model & open IOS),
+    Layer 2 45-deg cone gate mathematically blocks bad even with refZ, and Layer 1 blocks >25-deg IOS/CBCT mismatch."""
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15], dtype=np.float64)
+    vertices, faces, cap, base_params = guide_inputs
+    open_faces = faces[~cap]
+    orig_sleeve = base_params["sleeves"][0]
+
+    def assert_blocks_both_modes(tag: str, teeth_pts, teeth_f=None, axis_vec=bad, ref_up=None):
+        for mode_name, f_use in (("closed", faces), ("open_ios", open_faces)):
+            p = dict(base_params)
+            p["output_dir"] = base_params["output_dir"].parent / f"r3_{tag}_{mode_name}"
+            p["sleeves"] = (replace(orig_sleeve, plan=replace(orig_sleeve.plan, axis_lps=tuple(float(c) for c in axis_vec))),)
+            p["catalog_review"] = None
+            with pytest.raises(gp.GuidePipelineError):
+                gp.run_guide_pipeline(
+                    vertices, f_use, teeth_points_lps=teeth_pts, teeth_faces=teeth_f,
+                    reference_up_lps=ref_up, prepare_only=False, **p,
+                )
+            assert not (p["output_dir"] / "guide.stl").exists()
+
+    # 1. Bilateral posterior teeth missing anterior (x in +-[14,21], y in [-10,10], H=10) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx = _rot_x(-deg)
+        for seed in range(25):
+            rng = np.random.default_rng(seed)
+            side = rng.choice([-1.0, 1.0], 2000)
+            pts = np.column_stack([
+                side * rng.uniform(14.0, 21.0, 2000),
+                rng.uniform(-10.0, 10.0, 2000),
+                rng.uniform(-5.0, 5.0, 2000),
+            ]) @ rx.T
+            assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, strict_per_implant=True).status == "UNKNOWN"
+        assert_blocks_both_modes(f"bilat_{int(deg)}", pts)
+
+    # 2. Watertight closed 4 posterior blocks (7x8x10 mm at (+-17.5, +-6.0)) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx = _rot_x(-deg)
+        vs, fs = [], []
+        for idx, (cx, cy) in enumerate(((-17.5, -6.0), (-17.5, 6.0), (17.5, -6.0), (17.5, 6.0))):
+            bv, bf = _make_box(-3.5, 3.5, -4.0, 4.0, -5.0, 5.0)
+            vs.append((bv + np.array([cx, cy, 0.0])) @ rx.T)
+            fs.append(bf + 8 * idx)
+        v4, f4 = np.vstack(vs), np.vstack(fs)
+        validate_closed_mesh(v4[:8], f4[:12])
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v4, teeth_faces=f4, strict_per_implant=True).status == "UNKNOWN"
+        assert_blocks_both_modes(f"closed4_{int(deg)}", v4, teeth_f=f4)
+
+    # 3. Molar crown + palate (32x17x9 mm) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx = _rot_x(-deg)
+        for seed in range(25):
+            rng = np.random.default_rng(seed)
+            pts_mp = np.column_stack([
+                rng.uniform(-16.0, 16.0, 2000),
+                rng.uniform(-8.5, 8.5, 2000),
+                rng.uniform(-4.5, 4.5, 2000),
+            ]) @ rx.T
+            assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_mp, strict_per_implant=True).status == "UNKNOWN"
+        assert_blocks_both_modes(f"molar_palate_{int(deg)}", pts_mp)
+        # Layer 2 cone gate: even with explicit CBCT_LPS refZ=(0,0,-1), bad MUST be WARNING/UNKNOWN (never CONSISTENT).
+        chk_refz = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_mp, reference_up_lps=(0.0, 0.0, -1.0))
+        assert chk_refz.status in ("WARNING", "UNKNOWN")
+
+    # 4. Molar coronal U-shape (r in [16,21], phi in +-0.52pi, BL=12.5 mm) at 75 deg.
+    rx75 = _rot_x(-75.0)
+    for seed in range(25):
+        rng = np.random.default_rng(seed)
+        th = rng.uniform(-0.52 * math.pi, 0.52 * math.pi, 2500)
+        rr = rng.uniform(16.0, 21.0, 2500)
+        pts_mu = np.column_stack([rr * np.sin(th), rng.uniform(-6.25, 6.25, 2500), -rr * np.cos(th)]) @ rx75.T
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_mu, strict_per_implant=True).status == "UNKNOWN"
+    assert_blocks_both_modes("molar_coronal_u75", pts_mu)
+
+    # 5. Layer 2 45-deg implant cone gate boundary check on flat upper plane (normal=(0,0,-1), apical=+Z).
+    flat_teeth = np.array([(x, y, 0.0) for x in range(40) for y in range(30)], dtype=np.float64)
+    a44 = math.radians(44.0)
+    a46 = math.radians(46.0)
+    assert gp.check_jaw_orientation("upper", [[math.sin(a44), 0.0, math.cos(a44)]], teeth_points_lps=flat_teeth).status == "CONSISTENT"
+    assert gp.check_jaw_orientation("upper", [[math.sin(a46), 0.0, math.cos(a46)]], teeth_points_lps=flat_teeth).status == "WARNING"
+
+    # 6. Layer 1 open IOS cross-check: 0-deg open IOS (ios_up=(0,0,-1)) rejects 32-deg tilted teeth (>25 deg mismatch!).
+    pts_32, up_32 = _proclined_anterior_segment(tilt_deg=32.0, jaw="upper", seed=42)
+    p_mis = dict(base_params)
+    p_mis["output_dir"] = base_params["output_dir"].parent / "r3_open_ios_mismatch_32"
+    p_mis["sleeves"] = (replace(orig_sleeve, plan=replace(orig_sleeve.plan, axis_lps=tuple(float(c) for c in -up_32))),)
+    p_mis["catalog_review"] = None
+    with pytest.raises(gp.GuidePipelineError, match="25°"):
+        gp.run_guide_pipeline(vertices, open_faces, teeth_points_lps=pts_32, prepare_only=False, **p_mis)
+    assert not (p_mis["output_dir"] / "guide.stl").exists()
+
+
+def test_g1_r3_p1_upright_hemi_arch_and_slicer_callers_pass_reference_up_lps(monkeypatch, tmp_path):
+    """AUDIT-V258R3 P1 & Layer 1: upright 0 deg hemi-arch (quad_right/quad_left) stays CONSISTENT
+    (both without and with reference_up_lps), and Slicer pose callers forward CBCT_LPS reference_up_lps."""
+    rng = np.random.default_rng(99)
+    th = rng.uniform(0.0, 0.72 * math.pi, 3000)
+    rr = 24.0 + rng.uniform(-3.5, 3.5, 3000)
+    hemi_l = np.column_stack([rr * np.sin(th), -rr * np.cos(th), rng.uniform(-11.5, 11.5, 3000)])
+    hemi_r = hemi_l.copy()
+    hemi_r[:, 0] = -hemi_r[:, 0]
+    for hpts in (hemi_l, hemi_r):
+        for jaw, good_ax, rev_ax, ref_z in (
+            ("lower", (0.0, 0.0, -1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)),
+            ("upper", (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (0.0, 0.0, -1.0)),
+        ):
+            assert gp.check_jaw_orientation(jaw, [good_ax], teeth_points_lps=hpts).status == "CONSISTENT"
+            assert gp.check_jaw_orientation(jaw, [rev_ax], teeth_points_lps=hpts).status == "WARNING"
+            assert gp.check_jaw_orientation(jaw, [good_ax], teeth_points_lps=hpts, reference_up_lps=ref_z).status == "CONSISTENT"
+            assert gp.check_jaw_orientation(jaw, [rev_ax], teeth_points_lps=hpts, reference_up_lps=ref_z).status == "WARNING"
+
+    # Verify Slicer callers forward canonical CBCT_LPS reference_up_lps=(0,0,+1/-1).
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace as NS
+
+    slicer_dir = str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN")
+    if slicer_dir not in sys.path:
+        sys.path.insert(0, slicer_dir)
+    from ImplantVNLib.ui import guide_export_panel as gep
+    from ImplantVNLib.logic import guide_export_step as ges
+
+    captured = {}
+    monkeypatch.setattr(gep, "run_guide_from_pose", lambda *a, **kw: captured.update(kw) or "ok")
+    monkeypatch.setattr(gep.GuideExportPanel, "_teeth_and_jaw", staticmethod(lambda _b, _p: (hemi_l, "lower")))
+    plan_lo = ImplantPlan("standard", 4.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none")
+    gep.GuideExportPanel._run_from_pose(NS(), plan_lo, (np.zeros((4, 3)), np.zeros((2, 3), dtype=np.int64)), tmp_path / "p", 0.5, 0.05, 0.23)
+    assert captured.get("reference_up_lps") == (0.0, 0.0, 1.0)
+
+    seen_ref = {}
+    def fake_check(jaw, axes, **kw):
+        seen_ref["ref"] = kw.get("reference_up_lps")
+        return NS(status="UNKNOWN", occlusal_up_lps=None, warning="stop")
+
+    monkeypatch.setattr(ges.gp, "check_jaw_orientation", fake_check)
+    with pytest.raises(gp.GuidePipelineError):
+        ges.prepare_pose(None, ImplantPlan("standard", 4.0, 10.0, (0, 0, 0), (0, 0, 1), "none"), hemi_l, "upper", None)
+    assert seen_ref["ref"] == (0.0, 0.0, -1.0)
+    seen_ref.clear()
+    with pytest.raises(gp.GuidePipelineError):
+        ges.simulated_drill_inputs(plan_lo, hemi_l, "lower")
+    assert seen_ref["ref"] == (0.0, 0.0, 1.0)

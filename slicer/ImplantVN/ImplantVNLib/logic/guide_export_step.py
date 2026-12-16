@@ -64,11 +64,16 @@ class GuideOptions:
         return inputs
 
 
-def prepare_pose(mesh, plan, teeth, jaw, preset, *, preview=False, direction=None):
+def prepare_pose(mesh, plan, teeth, jaw, preset, *, preview=False, direction=None, reference_up_lps=None):
     """Use the same jaw, axis and strict ROI checks as run_guide_from_pose."""
     if plan.catalog_ref is not None:
         raise GuidePipelineError("Cần đối chiếu catalog, sleeve và kit đã lưu.")
-    check = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth)
+    ref_up = (
+        reference_up_lps
+        if reference_up_lps is not None
+        else {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(jaw)
+    )
+    check = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth, reference_up_lps=ref_up)
     if check.status != "CONSISTENT" or check.occlusal_up_lps is None:
         raise GuidePipelineError(check.warning or "UNKNOWN — Thiếu hướng hàm")
     up = check.occlusal_up_lps
@@ -171,11 +176,16 @@ def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps):
     return InsertionEstimate(check)
 
 
-def simulated_drill_inputs(plan, teeth, jaw):
+def simulated_drill_inputs(plan, teeth, jaw, *, reference_up_lps=None):
     """V2-03 fixture used in bench_v2_29_drill_protocol. Never change the guide's plan or sleeve."""
     if plan.catalog_ref is not None or (plan.diameter_mm, plan.length_mm) != (4., 10.):
         raise GuidePipelineError("Kit mô phỏng chỉ dành cho trụ ngoài catalog Ø4 × 10 mm.")
-    orientation = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth)
+    ref_up = (
+        reference_up_lps
+        if reference_up_lps is not None
+        else {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(jaw)
+    )
+    orientation = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth, reference_up_lps=ref_up)
     if orientation.status != "CONSISTENT" or orientation.occlusal_up_lps is None:
         raise GuidePipelineError(orientation.warning or "Thiếu hướng hàm")
     opening = np.subtract(plan.platform_lps, np.mean(teeth, axis=0))
@@ -226,14 +236,23 @@ def gingival_suggestion(mesh, closed, points, fdi, jaw, margins):
     return curve, ring
 
 
-def run_pose_with_options(mesh, plan, teeth, settings, output_dir, preset_path, publish, options):
+def run_pose_with_options(
+    mesh, plan, teeth, settings, output_dir, preset_path, publish, options, *, reference_up_lps=None,
+):
     """The pose shortcut fixes its own footprint. Supply V2-08 at the common CAD entry instead."""
     start = perf_counter()
     preset = load_guide_preset(preset_path)
     prm = gp.default_arch_site_params()
+    ref_up = (
+        reference_up_lps
+        if reference_up_lps is not None
+        else {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(settings.jaw)
+    )
     sleeve = gp.sleeve_input_for_pose(plan.platform_lps, plan.axis_lps, plan.diameter_mm,
                                       plan.length_mm, mesh[0], prm, preset_path)
-    closed = prepare_pose(mesh, plan, teeth, settings.jaw, preset, direction=options.insertion_direction)
+    closed = prepare_pose(
+        mesh, plan, teeth, settings.jaw, preset, direction=options.insertion_direction, reference_up_lps=ref_up,
+    )
     direction, rim = _pose_footprint(closed, options)
     site = closed.site
     inputs = options.postprocess(settings.spacing_mm, preset, direction_applied=True)
@@ -251,7 +270,7 @@ def run_pose_with_options(mesh, plan, teeth, settings, output_dir, preset_path, 
         sleeves=(sleeve,), settings=settings, output_dir=output_dir,
         insertion_direction=direction, footprint_extension_mm=closed.extension_mm,
         prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth,
-        extra_timings_s={"research_prepare": perf_counter() - start},
+        reference_up_lps=ref_up, extra_timings_s={"research_prepare": perf_counter() - start},
         guide_preset_path=preset_path, prepare_only=not publish, **inputs)
 
 
