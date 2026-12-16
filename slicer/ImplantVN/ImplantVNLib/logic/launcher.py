@@ -105,7 +105,7 @@ class SafeParser(argparse.ArgumentParser):
 
 
 def parse_args(argv=None):
-    parser = SafeParser(prog="ImplantVN Chairside", allow_abbrev=False)
+    parser = SafeParser(prog="DIBIX Studio Chairside", allow_abbrev=False)
     parser.add_argument("--case", choices=CASES)
     parser.add_argument("--mode", choices=MODES, default="demo")
     parser.add_argument("--bundle-dir", type=Path)

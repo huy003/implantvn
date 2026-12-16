@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -25,6 +27,29 @@ from .demo_case import MeshData, _find_repo_root
 from .pano_step import PanoStepError, _validate_fdi_choice
 
 _PATHWAYS = {"lower": "mandible", "upper": "maxilla"}
+_CANCEL_GRACE_SECONDS = 1.5
+_TMP_CLEANUP_RETRIES = 3
+_TMP_CLEANUP_DELAY_SECONDS = 0.2
+
+
+def _cleanup_dir_with_retry(
+    path: Path,
+    *,
+    max_attempts: int = _TMP_CLEANUP_RETRIES,
+    delay_seconds: float = _TMP_CLEANUP_DELAY_SECONDS,
+) -> None:
+    """Remove temporary workspace retrying transient Windows file locks."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay_seconds)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class ClinicImportError(rs.RealSampleError):
@@ -200,8 +225,11 @@ def _run_segmentator(key, seg_home, cancel_requested):
         extra_popen["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     else:
         extra_popen["start_new_session"] = True
-    with TemporaryDirectory() as tmp:
-        stop = Path(tmp) / "cancel"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ivn_seg_parent_"))
+    try:
+        seg_tmp = tmp_dir / "seg_tmp"
+        seg_tmp.mkdir(parents=True, exist_ok=True)
+        stop = tmp_dir / "cancel"
         cmd = [str(python), "-m", __name__, key, str(seg_home), str(stop)]
         try:
             child = subprocess.Popen(
@@ -209,6 +237,9 @@ def _run_segmentator(key, seg_home, cancel_requested):
                 env={
                     **os.environ,
                     "PYTHONPATH": os.pathsep.join(paths),
+                    "TMP": str(seg_tmp),
+                    "TEMP": str(seg_tmp),
+                    "TMPDIR": str(seg_tmp),
                     "IVN_IN_ISOLATED_PGROUP": "1",
                     "PYTHONUTF8": "1",
                 },
@@ -229,7 +260,7 @@ def _run_segmentator(key, seg_home, cancel_requested):
                             # Let the runner clean up temporary volumes and refuse publication.
                             stop.touch()
                             cancel_started = time.monotonic()
-                        elif cancel_started is not None and (time.monotonic() - cancel_started) >= 0.8:
+                        elif cancel_started is not None and (time.monotonic() - cancel_started) >= _CANCEL_GRACE_SECONDS:
                             terminate_process_tree(proc)
                             break
                     try:
@@ -243,6 +274,8 @@ def _run_segmentator(key, seg_home, cancel_requested):
         check_cancelled(cancel_requested)
         if proc.returncode:
             raise ClinicImportError(f"DentalSegmentator dừng với mã thoát {proc.returncode}. {diagnostic.result()}")
+    finally:
+        _cleanup_dir_with_retry(tmp_dir)
 
 
 def segment_clinic_case(bundle: rs.RealSampleBundle, *, seg_home: Path, cancel_requested=None):

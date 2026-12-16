@@ -473,6 +473,23 @@ def parse_args(argv: Optional[Sequence[str]] = None):
     return parser.parse_args(argv)
 
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+
+
+def _ensure_utf8_mode() -> Optional[int]:
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, "_IVN_UTF8_REEXEC": "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     report = run_smoke_bundle(
@@ -492,6 +509,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     try:
+        reexec_code = _ensure_utf8_mode()
+        if reexec_code is not None:
+            raise SystemExit(reexec_code)
         raise SystemExit(main())
     except SystemExit:
         raise

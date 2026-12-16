@@ -86,20 +86,41 @@ def _steps(quick, slicer):
             yield _run(name, command, env, markers)
 
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+
+
+def _ensure_utf8_mode():
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, "_IVN_UTF8_REEXEC": "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
 def main(argv=None):
     parser = launcher.SafeParser(prog="run_release_gate", description=__doc__, allow_abbrev=False)
     parser.add_argument("--quick", action="store_true", help="Run the three static checks")
     parser.add_argument("--slicer", action="store_true", help="Run the core Slicer checks sequentially")
+    parser.add_argument("--json", action="store_true", help="Emit standard JSON output (default format)")
     args = parser.parse_args(argv)
     results = []
     for step in _steps(args.quick or not args.slicer, args.slicer):
         results.append(step)
         if step["status"] != "passed":
             break
-    ok = results[-1]["status"] == "passed"
+    ok = bool(results) and results[-1]["status"] == "passed"
     print(json.dumps({"ok": ok, "steps": results}, ensure_ascii=False))
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
+    reexec_code = _ensure_utf8_mode()
+    if reexec_code is not None:
+        raise SystemExit(reexec_code)
     raise SystemExit(main())

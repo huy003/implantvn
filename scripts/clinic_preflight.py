@@ -166,6 +166,33 @@ def _drain_stream(stream, bucket, *, head_bytes=16384, tail_bytes=65536, marker_
             pass
 
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+
+
+def _resolve_taskkill_exe():
+    """Prefer canonical System32\\taskkill.exe on Windows; fall back to 'taskkill' when absent."""
+    default_root = "C:" + os.sep + "Windows" if os.sep == "\\" else "C:" + "\\" + "Windows"
+    system_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip() or default_root
+    candidate = os.path.join(system_root, "System32", "taskkill.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "taskkill"
+
+
+def _ensure_utf8_mode():
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, "_IVN_UTF8_REEXEC": "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
 def _kill_process_tree(proc):
     """Terminate Slicer launcher and any child SlicerApp-real process tree cleanly."""
     pid = getattr(proc, "pid", None)
@@ -174,7 +201,7 @@ def _kill_process_tree(proc):
         if valid_pid:
             try:
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    [_resolve_taskkill_exe(), "/T", "/F", "/PID", str(pid)],
                     env={**os.environ, "PYTHONUTF8": "1"},
                     shell=False,
                     stdout=subprocess.DEVNULL,
@@ -348,7 +375,7 @@ def main(argv=None):
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         status_label = "OK" if report["ok"] else ("BLOCKED (timeout)" if report["slicer_timed_out"] else "BLOCKED")
-        print("ImplantVN Chairside", report["platform"], status_label)
+        print("DIBIX Studio Chairside", report["platform"], status_label)
         print("Slicer", report["slicer_version"] or "unavailable", "| UTF-8", report["utf8_ok"],
               "| Free GiB", report["disk_free_gib"])
         print("DentalSegmentator", report["dental_segmentator"], "| Local predictor", report["local_predictor"])
@@ -378,4 +405,7 @@ if __name__ == "__main__":
         else:
             slicer.util.exit(0)
     else:
+        reexec_code = _ensure_utf8_mode()
+        if reexec_code is not None:
+            raise SystemExit(reexec_code)
         raise SystemExit(main())

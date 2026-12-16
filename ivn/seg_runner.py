@@ -166,13 +166,13 @@ _ALLOWED_OS_ROOT_SYMLINKS: dict[str, dict[str, str]] = {
     "linux": {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib", "/lib64": "usr/lib64"},
 }
 _QUOTED_ABS_PATH_RE = re.compile(
-    r"""(['"])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/)[^'"\r\n]+?\1"""
+    r"""(?:"(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/)[^"\r\n]+"|'(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/)[^'\r\n]+')"""
 )
 _UNQUOTED_ABS_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))(?:(?!:\s)[^\r\n'"<>|,;)\]}])+"""
+    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))(?:(?!:\s)[^\r\n'"<>|;\]}])+"""
 )
 _UNQUOTED_REL_WIN_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:\.{1,3}|[A-Za-z0-9_.-]+)\\(?:(?!:\s)[^\r\n'"<>|,;)\]}])+"""
+    r"""(?<![A-Za-z0-9_])(?:\.{1,3}|[A-Za-z0-9_.-]+)\\(?:(?!:\s)[^\r\n'"<>|;\]}])+"""
 )
 _PYTHON_STEM_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
 
@@ -801,6 +801,16 @@ def _list_posix_descendants(root_pid: int) -> list[int]:
     return order
 
 
+def _resolve_taskkill_exe() -> str:
+    """Prefer canonical %SystemRoot%\\System32\\taskkill.exe on Windows; fallback to 'taskkill'."""
+    default_root = "C:" + os.sep + "Windows" if os.sep == "\\" else "C:" + "\\" + "Windows"
+    system_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip() or default_root
+    candidate = os.path.join(system_root, "System32", "taskkill.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "taskkill"
+
+
 def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float = 0.5) -> None:
     """Terminate *proc* and every child/grandchild process cleanly without orphans."""
     pid = getattr(proc, "pid", None)
@@ -809,7 +819,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float 
         if valid_pid:
             try:
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    [_resolve_taskkill_exe(), "/T", "/F", "/PID", str(pid)],
                     env={**os.environ, "PYTHONUTF8": "1"},
                     shell=False,
                     stdout=subprocess.DEVNULL,
