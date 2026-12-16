@@ -60,6 +60,12 @@ _MAX_SITE_ID_LEN = 128
 _UNIT_TOL = 1e-6
 _DEGEN_AREA_TOL = 1e-12
 _EPS_GEOM = 1e-12
+# Scale-aware ULP boundary consistency tolerance: 1e-9 * max(1.0, abs(thr)).
+_BOUNDARY_REL_TOL = 1e-9
+
+
+def _boundary_tol(thr: float) -> float:
+    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -837,13 +843,13 @@ class InterArchRestorativeSpaceQC:
                 )
 
             exp_reasons: List[str] = []
-            if min_v < 0.0:
+            if min_v < -_boundary_tol(0.0):
                 exp_reasons.append("OPPOSING_CONTACT_INTERFERENCE")
-            if min_v < min_req:
+            if min_v < min_req - _boundary_tol(min_req):
                 exp_reasons.append("RESTORATIVE_SPACE_INSUFFICIENT")
-            if min_v > max_req:
+            if min_v > max_req + _boundary_tol(max_req):
                 exp_reasons.append("RESTORATIVE_SPACE_EXCESSIVE")
-            if tilt_v > max_tilt_req:
+            if tilt_v > max_tilt_req + _boundary_tol(max_tilt_req):
                 exp_reasons.append("OPPOSING_PLANE_TILT_EXCEEDED")
             exp_reasons_t = tuple(exp_reasons)
             exp_passed = len(exp_reasons_t) == 0
@@ -1583,13 +1589,13 @@ def evaluate_inter_arch_restorative_space_qc(
         tilt_deg = 90.0
 
     reasons: List[str] = []
-    if global_h_min < 0.0:
+    if global_h_min < -_boundary_tol(0.0):
         reasons.append("OPPOSING_CONTACT_INTERFERENCE")
-    if global_h_min < site_spec.min_restorative_space_mm:
+    if global_h_min < site_spec.min_restorative_space_mm - _boundary_tol(site_spec.min_restorative_space_mm):
         reasons.append("RESTORATIVE_SPACE_INSUFFICIENT")
-    if global_h_min > site_spec.max_restorative_space_mm:
+    if global_h_min > site_spec.max_restorative_space_mm + _boundary_tol(site_spec.max_restorative_space_mm):
         reasons.append("RESTORATIVE_SPACE_EXCESSIVE")
-    if tilt_deg > site_spec.max_opposing_plane_tilt_deg:
+    if tilt_deg > site_spec.max_opposing_plane_tilt_deg + _boundary_tol(site_spec.max_opposing_plane_tilt_deg):
         reasons.append("OPPOSING_PLANE_TILT_EXCEEDED")
 
     passed = len(reasons) == 0

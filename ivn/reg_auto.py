@@ -1946,115 +1946,28 @@ def _estimate_anisotropic_scales_mutual(
     max_dist_mm: float,
     max_trust_rms_mm: float,
 ) -> Optional[Tuple[float, ...]]:
-    """Estimate principal 3D anisotropic scale factors on mutually consistent inliers."""
+    """Estimate all 3 principal anisotropic stretch factors on mutually consistent inliers (no 1.0 fabrication)."""
     if len(pts_final) < reg._SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < reg._SURFACE_SCALE_MIN_INLIERS:
         return None
-    p_cur = pts_final.copy()
-    n_cur = normals_final.copy()
 
-    c0 = np.mean(p_cur, axis=0)
-    _, sv_p, vt_p = np.linalg.svd(p_cur - c0[None, :], full_matrices=False)
-    if len(sv_p) < 3:
-        return None
-    stds = sv_p / math.sqrt(float(len(p_cur)))
-    well_idx = [k for k in range(3) if float(stds[k]) >= reg._ANISO_MIN_AXIS_STD_MM]
-    if not well_idx:
-        return None
-    v_basis = vt_p.T.copy()
-
-    a_acc = np.eye(3, dtype=np.float64)
-    for it in range(reg._ANISO_SCALE_ITERS):
+    def _mutual_inliers(pw: np.ndarray, nw: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         valid, idx, n_match = _mutual_scale_inliers(
-            p_cur, n_cur, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+            pw, nw, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
         )
-        n_valid = int(valid.sum())
-        if n_valid < reg._SURFACE_SCALE_MIN_INLIERS:
+        if int(valid.sum()) < reg._SURFACE_SCALE_MIN_INLIERS:
             return None
-        p_in = p_cur[valid]
-        q_in = dst_pts[idx[valid]]
-        n_in = n_match[valid]
-        if it == 0 and reg._landmark_spread_ratio(p_in) < min_spread_ratio:
-            return None
+        return pw[valid], dst_pts[idx[valid]], n_match[valid]
 
-        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
-        rhs_c = rhs - float(np.median(rhs))
-        weights = reg._compute_irls_weights(rhs_c, use_tukey=(it >= 1))
-        w_sum = float(np.sum(weights))
-        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < reg._SURFACE_SCALE_MIN_INLIERS:
-            return None
-
-        centroid = np.sum(q_in * weights[:, None], axis=0) / w_sum
-        dq_loc = (q_in - centroid[None, :]) @ v_basis
-        n_loc = n_in @ v_basis
-        cols = [n_loc[:, a] * dq_loc[:, b] for a in range(3) for b in range(3)]
-        cols.extend([n_loc[:, 0], n_loc[:, 1], n_loc[:, 2], np.ones(n_valid, dtype=np.float64)])
-        a_mat = np.column_stack(cols)
-
-        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
-        aw = a_mat * sqrt_w[:, None]
-        bw = rhs * sqrt_w
-        col_norms = np.linalg.norm(aw, axis=0)
-        if np.any(col_norms <= 1e-12):
-            return None
-        sv_a = np.linalg.svd(aw / col_norms[None, :], compute_uv=False)
-        if len(sv_a) < 13 or sv_a[-1] <= 1e-12 or float(sv_a[0] / sv_a[-1]) > reg._ANISO_SCALE_MAX_COND:
-            return None
-
-        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
-        if rank < 13 or not np.all(np.isfinite(sol)):
-            return None
-
-        e_loc = sol[:9].reshape(3, 3)
-        t_loc = sol[9:12]
-        e_norm = float(np.linalg.norm(e_loc))
-        if e_norm > reg._ANISO_SCALE_MAX_STEP_NORM or float(np.linalg.norm(t_loc)) > 2.0 * max_dist_mm:
-            return None
-
-        inv_m_loc = np.eye(3, dtype=np.float64) - e_loc
-        if float(np.linalg.det(inv_m_loc)) <= reg._ANISO_SCALE_MIN_DET:
-            return None
-        m_step_loc = np.linalg.inv(inv_m_loc)
-        t_step_loc = m_step_loc @ t_loc
-
-        m_step_world = v_basis @ m_step_loc @ v_basis.T
-        t_step_world = v_basis @ t_step_loc
-        p_cur = (p_cur - centroid[None, :]) @ m_step_world.T + centroid[None, :] + t_step_world[None, :]
-        inv_m_world_t = np.linalg.inv(m_step_world).T
-        n_cur = n_cur @ inv_m_world_t.T
-        n_cur = n_cur / np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
-        a_acc = m_step_loc @ a_acc
-        if e_norm < reg._SURFACE_SCALE_CONV_TOL:
-            break
-
-    valid_e, idx_e, n_em = _mutual_scale_inliers(
-        p_cur, n_cur, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+    return reg._solve_anisotropic_scales_core(
+        pts_final.copy(),
+        normals_final.copy(),
+        dst_pts,
+        tree,
+        _mutual_inliers,
+        min_spread_ratio=min_spread_ratio,
+        max_dist_mm=max_dist_mm,
+        max_trust_rms_mm=max_trust_rms_mm,
     )
-    if int(valid_e.sum()) < reg._SURFACE_SCALE_MIN_INLIERS:
-        return None
-    if reg._landmark_spread_ratio(p_cur[valid_e]) < min_spread_ratio:
-        return None
-    plane_res = np.einsum("ij,ij->i", dst_pts[idx_e[valid_e]] - p_cur[valid_e], n_em[valid_e])
-    plane_res_c = plane_res - float(np.median(plane_res))
-    w_end = reg._compute_irls_weights(plane_res_c, use_tukey=True)
-    w_end_sum = float(np.sum(w_end))
-    if w_end_sum <= 1e-12:
-        return None
-    post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
-    if not math.isfinite(post_plane_rms) or post_plane_rms > max_trust_rms_mm:
-        return None
-
-    _, sv_a, vt_a = np.linalg.svd(a_acc)
-    s_polar = vt_a.T @ np.diag(sv_a) @ vt_a
-    s_eff = s_polar.copy()
-    well_set = set(well_idx)
-    for i in range(3):
-        for j in range(3):
-            if i not in well_set and j not in well_set:
-                s_eff[i, j] = 1.0 if i == j else 0.0
-    eigs = np.linalg.eigvalsh(s_eff)
-    if eigs.size == 0 or not np.all(np.isfinite(eigs)) or np.any(eigs <= 0.0):
-        return None
-    return tuple(float(val) for val in eigs)
 
 
 def _estimate_auto_surface_scale(
@@ -2251,21 +2164,45 @@ def _estimate_auto_surface_scale(
         max_dist_mm=max_dist_mm,
         max_trust_rms_mm=max_trust_rms,
     )
-    if aniso_scales is not None:
-        info["anisotropic_scale_min"] = float(min(aniso_scales))
-        info["anisotropic_scale_max"] = float(max(aniso_scales))
+    if aniso_scales is None and max_dist_mm < reg._SURFACE_SCALE_MAX_DIST_MM:
+        aniso_scales = _estimate_anisotropic_scales_mutual(
+            pts_final,
+            normals_final,
+            dst_pts,
+            dst_normals,
+            tree,
+            normal_sign,
+            min_spread_ratio=min_spread,
+            max_dist_mm=reg._SURFACE_SCALE_MAX_DIST_MM,
+            max_trust_rms_mm=max_trust_rms,
+        )
 
-    if not iso_ok and aniso_scales is None:
-        info["scale_reason"] = iso_failed_reason or "insufficient_evidence"
+    if aniso_scales is None:
+        # Fail closed whenever 3D anisotropic scale cannot be certified:
+        # only report an explicit scale_deviation violation if isotropic scale already exceeds the gate.
+        if iso_ok:
+            iso_only_dev = float(max(s_acc, 1.0 / s_acc) - 1.0)
+            if iso_only_dev > float(gates.max_scale_deviation):
+                info["scale_observable"] = True
+                info["estimated_scale"] = float(s_acc)
+                info["scale_deviation"] = iso_only_dev
+                info["scale_reason"] = None
+                return info
+        info["scale_observable"] = False
+        info["scale_reason"] = (
+            (iso_failed_reason if not iso_ok else None) or "anisotropic_scale_unobservable"
+        )
         return info
 
+    info["anisotropic_scale_min"] = float(min(aniso_scales))
+    info["anisotropic_scale_max"] = float(max(aniso_scales))
+
     est_scale: Optional[float] = float(s_acc) if iso_ok else None
-    if aniso_scales is not None:
-        worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
-        aniso_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
-        iso_dev = (max(est_scale, 1.0 / est_scale) - 1.0) if est_scale is not None else -1.0
-        if aniso_dev > iso_dev:
-            est_scale = float(worst_aniso)
+    worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
+    aniso_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
+    iso_dev = (max(est_scale, 1.0 / est_scale) - 1.0) if est_scale is not None else -1.0
+    if aniso_dev > iso_dev:
+        est_scale = float(worst_aniso)
 
     assert est_scale is not None and est_scale > 0.0
     info["scale_observable"] = True

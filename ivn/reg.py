@@ -28,7 +28,7 @@ Quy ước bắt buộc (AGENTS.md, ENVIRONMENT.md & I008):
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import math
 
@@ -37,6 +37,7 @@ from scipy.ndimage import binary_dilation, gaussian_filter
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
+from ivn.frames import FrameError
 from ivn.frames import apply as apply_transform
 from ivn.frames import assert_rigid
 from ivn.geom.dicom_io import Volume
@@ -208,9 +209,14 @@ _SURFACE_SCALE_LM_CONSISTENCY_DEV = 0.20
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
 _ANISO_SCALE_ITERS = 6
 _ANISO_SCALE_MAX_COND = 80.0
+_ANISO_SCHUR_MAX_COND = 60.0
+_ANISO_SCHUR_S6_MIN_OBS = 0.025
+_ANISO_SCHUR_S3_MIN_OBS = 0.020
+_ANISO_MIN_OBSERVABLE_STD_MM = 0.15
 _ANISO_SCALE_MAX_STEP_NORM = 0.60
 _ANISO_SCALE_MIN_DET = 0.20
 _ANISO_MIN_AXIS_STD_MM = 4.0
+_SUPPLIED_SE3_FRO_TOL = 1e-9
 _CHIRALITY_LM_DEGENERATE_RATIO = 1e-6
 _CHIRALITY_TRIGGER_RMS_MM = 0.20
 _CHIRALITY_TRIGGER_P95_MM = 0.40
@@ -290,6 +296,47 @@ def _validate_config(config: RegistrationConfig) -> None:
         raise RegistrationError(f"config.max_scale_deviation phải >= 0, nhận {max_scale}")
     if min_teeth < 1:
         raise RegistrationError(f"config.min_reference_teeth phải >= 1, nhận {min_teeth}")
+
+
+def _validate_supplied_pose(value: object, name: str) -> np.ndarray:
+    """Validate an externally supplied 4x4 SE(3) pose fail-closed (consistent with reg_p2v._rigid)."""
+    if _is_bool(value) or np.ma.isMaskedArray(value):
+        raise RegistrationError(f"{name} không được có kiểu bool hoặc masked")
+    if not isinstance(value, np.ndarray):
+        try:
+            raw_obj = np.asarray(value, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise RegistrationError(f"{name} không phải ma trận 4x4 hợp lệ: {exc}") from exc
+        if any(_is_bool(x) for x in raw_obj.flat):
+            raise RegistrationError(f"{name} không được chứa phần tử bool")
+    raw = np.asarray(value)
+    if raw.dtype == bool or raw.dtype.kind not in "iuf":
+        raise RegistrationError(f"{name} phải là ma trận số thực 4x4, nhận dtype={raw.dtype}")
+    try:
+        mat = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RegistrationError(f"{name} không chuyển được sang float64: {exc}") from exc
+    if mat.shape != (4, 4) or not np.all(np.isfinite(mat)):
+        raise RegistrationError(f"{name} phải là ma trận 4x4 hữu hạn")
+    if not np.array_equal(mat[3], [0.0, 0.0, 0.0, 1.0]):
+        raise RegistrationError(f"{name} phải có hàng cuối chính xác [0, 0, 0, 1]")
+    rot = mat[:3, :3]
+    with np.errstate(over="ignore", invalid="ignore"):
+        fro_err = float(np.linalg.norm(rot.T @ rot - np.eye(3, dtype=np.float64), ord="fro"))
+        det_r = float(np.linalg.det(rot))
+    if (
+        not math.isfinite(fro_err)
+        or fro_err > _SUPPLIED_SE3_FRO_TOL
+        or not math.isfinite(det_r)
+        or det_r <= 0.0
+        or abs(det_r - 1.0) > _SUPPLIED_SE3_FRO_TOL
+    ):
+        raise RegistrationError(f"{name} không phải phép biến đổi cứng SE(3) (có scale/shear hoặc phản chiếu)")
+    try:
+        assert_rigid(mat, tol=_SUPPLIED_SE3_FRO_TOL, name=name)
+    except FrameError as exc:
+        raise RegistrationError(str(exc)) from exc
+    return mat.copy()
 
 
 def _validate_points(arr: object, name: str, *, min_count: int = 1) -> np.ndarray:
@@ -1891,6 +1938,319 @@ def _estimate_surface_scale(
     return float(s_acc)
 
 
+def _canonical_pca_basis(dp: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Build an intrinsic SE(3)-covariant right-handed PCA basis (stds, v_basis) without sign flips."""
+    if len(dp) < 3:
+        return None
+    _, sv_p, vt_p = np.linalg.svd(dp, full_matrices=False)
+    if len(sv_p) < 3 or not np.all(np.isfinite(sv_p)):
+        return None
+    stds = sv_p / math.sqrt(float(len(dp)))
+    if float(stds[2]) < _ANISO_MIN_OBSERVABLE_STD_MM:
+        return None
+    v0 = vt_p[0].copy()
+    v1 = vt_p[1].copy()
+    for vec, sd in ((v0, float(stds[0])), (v1, float(stds[1]))):
+        proj = dp @ vec
+        m3 = float(np.sum(proj ** 3))
+        scale3 = max((sd ** 3) * float(len(dp)), 1e-30)
+        if abs(m3) > 1e-9 * scale3:
+            if m3 < 0.0:
+                vec *= -1.0
+        else:
+            k_max = int(np.argmax(np.abs(proj)))
+            if float(proj[k_max]) < 0.0:
+                vec *= -1.0
+    v2 = np.cross(v0, v1)
+    n2 = float(np.linalg.norm(v2))
+    if not math.isfinite(n2) or n2 <= 1e-12:
+        return None
+    v2 /= n2
+    v_basis = np.column_stack((v0, v1, v2))
+    return stds, v_basis
+
+
+def _target_median_nn_spacing(dst_pts: np.ndarray, tree: cKDTree) -> float:
+    """Estimate median nearest-neighbor sampling spacing on target surface point cloud."""
+    if len(dst_pts) < 4:
+        return 0.5
+    step_s = max(1, len(dst_pts) // 2000)
+    d2, _ = tree.query(dst_pts[::step_s], k=2)
+    h = float(np.median(d2[:, 1]))
+    return h if (math.isfinite(h) and h > 0.0) else 0.5
+
+
+def _solve_anisotropic_scales_core(
+    p_init: np.ndarray,
+    n_init: np.ndarray,
+    dst_pts: np.ndarray,
+    tree: cKDTree,
+    inlier_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray] | None],
+    *,
+    min_spread_ratio: float,
+    max_dist_mm: float,
+    max_trust_rms_mm: float,
+) -> tuple[float, ...] | None:
+    """Estimate all 3 principal stretch factors via Schur-projected 13-DoF -> 10-DoF -> 9-DoF cascade.
+
+    - Never fabricates ``1.0`` for a thin axis: truly planar/collinear or sphere/cylinder clouds
+      whose 3-axis stretch is unobservable against rigid + constant normal-offset nuisance fail closed
+      by returning ``None``.
+    - Filters KKT open-boundary tangential rim snapping (``dtan <= max(1.10 * h_dst, 0.20)``) and
+      uses early Tukey biweight IRLS so cervical bone-margin steps cannot bias thin-axis Z scale.
+    - Verifies both overall post-fit plane RMS and thin-axis occlusal/cusp normal residuals.
+    """
+    c0 = np.mean(p_init, axis=0)
+    dp0 = p_init - c0[None, :]
+    pca_out = _canonical_pca_basis(dp0)
+    if pca_out is None:
+        return None
+    _, v_basis = pca_out
+
+    h_dst = _target_median_nn_spacing(dst_pts, tree)
+    tan_limit = max(1.10 * h_dst, 0.20)
+
+    def _filtered_inliers(pw: np.ndarray, nw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        raw_in = inlier_fn(pw, nw)
+        if raw_in is None:
+            return None
+        p_i, q_i, n_i = raw_in
+        if len(p_i) < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+        diff = q_i - p_i
+        dn = np.einsum("ij,ij->i", diff, n_i)
+        dtan = np.linalg.norm(diff - dn[:, None] * n_i, axis=1)
+        interior = dtan <= tan_limit
+        if int(np.sum(interior)) >= _SURFACE_SCALE_MIN_INLIERS:
+            p_i = p_i[interior]
+            q_i = q_i[interior]
+            n_i = n_i[interior]
+        return p_i, q_i, n_i
+
+    inl0 = _filtered_inliers(p_init, n_init)
+    if inl0 is None:
+        return None
+    p0, q0, n0 = inl0
+    if _landmark_spread_ratio(p0 - c0[None, :]) < min_spread_ratio:
+        return None
+
+    # Mandatory 3-axis scale observability check orthogonal to [rot_3, trans_3, normal_offset_1]
+    # so pure spheres, planes, and open cylinders fail closed (None) across all cascade stages.
+    q0_rel = q0 - c0[None, :]
+    dq0 = (q0_rel - np.mean(q0_rel, axis=0, keepdims=True)) @ v_basis
+    nl0 = n0 @ v_basis
+    rot0 = np.cross(dq0, nl0)
+    an7_0 = np.column_stack((rot0, nl0, np.ones(len(p0), dtype=np.float64)))
+    as3_0 = np.column_stack((nl0[:, 0] * dq0[:, 0], nl0[:, 1] * dq0[:, 1], nl0[:, 2] * dq0[:, 2]))
+    cns0 = np.linalg.norm(as3_0, axis=0)
+    if np.any(cns0 <= 1e-12):
+        return None
+    us3_0 = as3_0 / cns0[None, :]
+    cnn0 = np.linalg.norm(an7_0, axis=0)
+    kn0 = cnn0 > 1e-12
+    if not np.any(kn0):
+        return None
+    uq0, svn0, _ = np.linalg.svd(an7_0[:, kn0] / cnn0[None, kn0], full_matrices=False)
+    if len(svn0) == 0 or svn0[0] <= 1e-12:
+        return None
+    qn7_0 = uq0[:, svn0 > 1e-3 * svn0[0]]
+    sv_obs3_7 = np.linalg.svd(us3_0 - qn7_0 @ (qn7_0.T @ us3_0), compute_uv=False)
+    if len(sv_obs3_7) < 3 or float(sv_obs3_7[-1]) < _ANISO_SCHUR_S3_MIN_OBS:
+        return None
+
+    def _run_stage(mode: str, basis_mat: np.ndarray, use_offset_col: bool) -> tuple[float, ...] | None:
+        p_w = p_init.copy()
+        n_w = n_init.copy()
+        a_acc = np.eye(3, dtype=np.float64)
+        for it in range(_ANISO_SCALE_ITERS):
+            inl = _filtered_inliers(p_w, n_w)
+            if inl is None:
+                return None
+            p_in, q_in, n_in = inl
+            if it == 0 and _landmark_spread_ratio(p_in - c0[None, :]) < min_spread_ratio:
+                return None
+
+            rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+            med_rhs = float(np.median(rhs))
+            rhs_c = rhs - med_rhs
+            abs_r = np.abs(rhs_c)
+            sigma = max(1.4826 * float(np.median(abs_r)), 0.03)
+            u_t = abs_r / (3.5 * sigma if it >= 1 else 4.685 * sigma)
+            w_t = np.where(u_t < 1.0, (1.0 - u_t ** 2) ** 2, 0.0)
+            if int(np.sum(w_t > 1e-6)) >= max(_SURFACE_SCALE_MIN_INLIERS, int(0.35 * len(rhs_c))):
+                weights = w_t
+            else:
+                weights = _compute_irls_weights(rhs_c, use_tukey=(it >= 1))
+            w_sum = float(np.sum(weights))
+            if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < _SURFACE_SCALE_MIN_INLIERS:
+                return None
+
+            q_rel = q_in - c0[None, :]
+            c_rel = np.sum(q_rel * weights[:, None], axis=0) / w_sum
+            centroid = c0 + c_rel
+            dq_loc = (q_rel - c_rel[None, :]) @ basis_mat
+            n_loc = n_in @ basis_mat
+            sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+
+            rot_c = np.cross(dq_loc, n_loc)
+            if use_offset_col:
+                a_n = np.column_stack((rot_c, n_loc, np.ones(len(p_in), dtype=np.float64)))
+                rhs_fit = rhs
+            else:
+                a_n = np.column_stack((rot_c, n_loc))
+                rhs_fit = rhs_c
+
+            if mode == "s6":
+                a_s = np.column_stack(
+                    (
+                        n_loc[:, 0] * dq_loc[:, 0],
+                        n_loc[:, 1] * dq_loc[:, 1],
+                        n_loc[:, 2] * dq_loc[:, 2],
+                        n_loc[:, 0] * dq_loc[:, 1] + n_loc[:, 1] * dq_loc[:, 0],
+                        n_loc[:, 0] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 0],
+                        n_loc[:, 1] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 1],
+                    )
+                )
+                min_obs = _ANISO_SCHUR_S6_MIN_OBS
+            else:
+                a_s = np.column_stack(
+                    (
+                        n_loc[:, 0] * dq_loc[:, 0],
+                        n_loc[:, 1] * dq_loc[:, 1],
+                        n_loc[:, 2] * dq_loc[:, 2],
+                    )
+                )
+                min_obs = _ANISO_SCHUR_S3_MIN_OBS
+
+            aws = a_s * sqrt_w[:, None]
+            awn = a_n * sqrt_w[:, None]
+            bw = rhs_fit * sqrt_w
+
+            cns = np.linalg.norm(aws, axis=0)
+            if np.any(cns <= 1e-12):
+                return None
+            us = aws / cns[None, :]
+
+            cnn = np.linalg.norm(awn, axis=0)
+            keep_n = cnn > 1e-12
+            if not np.any(keep_n):
+                return None
+            un = awn[:, keep_n] / cnn[None, keep_n]
+            u_q, sv_n, vt_n = np.linalg.svd(un, full_matrices=False)
+            if len(sv_n) == 0 or sv_n[0] <= 1e-12:
+                return None
+            r_keep = sv_n > 1e-3 * sv_n[0]
+            q_n = u_q[:, r_keep]
+
+            us_proj = us - q_n @ (q_n.T @ us)
+            sv_s = np.linalg.svd(us_proj, compute_uv=False)
+            if (
+                len(sv_s) < us.shape[1]
+                or sv_s[-1] < min_obs
+                or float(sv_s[0] / sv_s[-1]) > _ANISO_SCHUR_MAX_COND
+            ):
+                return None
+
+            b_proj = bw - q_n @ (q_n.T @ bw)
+            sol_s_norm, _, rank_s, _ = np.linalg.lstsq(us_proj, b_proj, rcond=1e-6)
+            if rank_s < us.shape[1] or not np.all(np.isfinite(sol_s_norm)):
+                return None
+            sol_s = sol_s_norm / cns
+
+            res_n = bw - aws @ sol_s
+            sol_n_keep = (vt_n[r_keep].T @ ((u_q[:, r_keep].T @ res_n) / sv_n[r_keep])) / cnn[keep_n]
+            sol_n = np.zeros(a_n.shape[1], dtype=np.float64)
+            sol_n[keep_n] = sol_n_keep
+            if not np.all(np.isfinite(sol_n)):
+                return None
+
+            wx, wy, wz = float(sol_n[0]), float(sol_n[1]), float(sol_n[2])
+            t_loc = sol_n[3:6]
+            e_skew = np.array([[0.0, -wz, wy], [wz, 0.0, -wx], [-wy, wx, 0.0]], dtype=np.float64)
+            if mode == "s6":
+                s00, s11, s22, s01, s02, s12 = (float(x) for x in sol_s)
+                e_sym = np.array([[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]], dtype=np.float64)
+            else:
+                s00, s11, s22 = (float(x) for x in sol_s)
+                e_sym = np.diag([s00, s11, s22])
+            e_loc = e_sym + e_skew
+            e_norm = float(np.linalg.norm(e_loc))
+            if e_norm > _ANISO_SCALE_MAX_STEP_NORM or float(np.linalg.norm(t_loc)) > 2.0 * max_dist_mm:
+                return None
+
+            inv_m_loc = np.eye(3, dtype=np.float64) - e_loc
+            if float(np.linalg.det(inv_m_loc)) <= _ANISO_SCALE_MIN_DET:
+                return None
+            m_step_loc = np.linalg.inv(inv_m_loc)
+            t_step_loc = m_step_loc @ t_loc
+
+            m_step_world = basis_mat @ m_step_loc @ basis_mat.T
+            t_step_world = basis_mat @ t_step_loc
+            p_w = (p_w - centroid[None, :]) @ m_step_world.T + centroid[None, :] + t_step_world[None, :]
+            inv_mw_t = np.linalg.inv(m_step_world).T
+            n_w = n_w @ inv_mw_t.T
+            n_w /= np.maximum(np.linalg.norm(n_w, axis=1, keepdims=True), 1e-12)
+            a_acc = m_step_loc @ a_acc
+            if e_norm < _SURFACE_SCALE_CONV_TOL:
+                break
+
+        inl_end = _filtered_inliers(p_w, n_w)
+        if inl_end is None:
+            return None
+        p_e, q_e, n_e = inl_end
+        if _landmark_spread_ratio(p_e - c0[None, :]) < min_spread_ratio:
+            return None
+        plane_res = np.einsum("ij,ij->i", q_e - p_e, n_e)
+        plane_res_c = plane_res - float(np.median(plane_res))
+        w_end = _compute_irls_weights(plane_res_c, use_tukey=True)
+        w_end_sum = float(np.sum(w_end))
+        if w_end_sum <= 1e-12:
+            return None
+        post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
+        if not math.isfinite(post_plane_rms) or post_plane_rms > max_trust_rms_mm:
+            return None
+
+        # Direct 3D thin-axis cusp/occlusal surface residual verification:
+        n_e_loc = n_e @ basis_mat
+        cusp_mask = np.abs(n_e_loc[:, 2]) >= 0.5
+        if int(np.sum(cusp_mask)) >= 12:
+            w_cusp = w_end[cusp_mask]
+            w_cusp_sum = float(np.sum(w_cusp))
+            if w_cusp_sum <= 1e-12:
+                return None
+            cusp_rms = float(math.sqrt(float(np.sum(w_cusp * (plane_res_c[cusp_mask] ** 2)) / w_cusp_sum)))
+            if not math.isfinite(cusp_rms) or cusp_rms > 1.25 * max_trust_rms_mm:
+                return None
+
+        sv_a = np.linalg.svd(a_acc, compute_uv=False)
+        if sv_a.size != 3 or not np.all(np.isfinite(sv_a)) or np.any(sv_a <= 0.0):
+            return None
+        return tuple(sorted(float(v) for v in sv_a))
+
+    # Stage 1: 13-DoF Schur-projected full 6-DoF symmetric stretch + 7-DoF rigid/offset nuisance.
+    res_s6 = _run_stage("s6", v_basis, True)
+    if res_s6 is not None:
+        return res_s6
+
+    # Stage 2: 10-DoF Schur-projected 3-axis stretch (checked in both canonical PCA and 45-deg rotated XY PCA).
+    cs45 = math.sqrt(0.5)
+    r45 = np.array([[cs45, -cs45, 0.0], [cs45, cs45, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    v_basis_45 = v_basis @ r45
+    cands_10 = [
+        r for r in (_run_stage("s3", v_basis, True), _run_stage("s3", v_basis_45, True)) if r is not None
+    ]
+    if cands_10:
+        return max(cands_10, key=lambda tup: max(max(s, 1.0 / s) - 1.0 for s in tup))
+
+    # Stage 3: 9-DoF rigid + 3-axis stretch (only reachable after passing sv_obs3_7 non-sphere check).
+    cands_9 = [
+        r for r in (_run_stage("s3", v_basis, False), _run_stage("s3", v_basis_45, False)) if r is not None
+    ]
+    if cands_9:
+        return max(cands_9, key=lambda tup: max(max(s, 1.0 / s) - 1.0 for s in tup))
+    return None
+
+
 def _estimate_surface_anisotropic_scales(
     pts_final: np.ndarray,
     normals_final: np.ndarray,
@@ -1901,138 +2261,38 @@ def _estimate_surface_anisotropic_scales(
     *,
     min_spread_ratio: float,
 ) -> tuple[float, ...] | None:
-    """Ước lượng các hệ số co giãn chính (``d_cbct / d_ios``) theo 3D affine point-to-plane.
-
-    Khớp ma trận biến dạng tuyến tính 3x3 + tịnh tiến + độ dày mặt đẳng trị ``normal_offset``
-    (13 bậc tự do) trong khung PCA của bề mặt đã căn chỉnh, hồi quy trên tọa độ mục tiêu ``q``
-    để triệt tiêu sai lệch suy giảm (errors-in-variables attenuation) khi bề mặt IOS có nhiễu.
-    Chỉ trích giá trị kỳ dị của ``A[:, well_idx]`` (bất biến xoay trái ``R @ A``) dọc các trục
-    PCA có độ trải ``std_k >= _ANISO_MIN_AXIS_STD_MM`` để bắt co giãn dị hướng triệt tiêu vết
-    (vd ``(1.03, 0.97, 1.0)`` hoặc kéo cắt xoay 45°) mà không bị nhạy sai lệch voxel trục mỏng.
-    """
+    """Ước lượng đủ 3 hệ số co giãn chính (``d_cbct / d_ios``) không bịa ``1.0`` cho trục mỏng."""
     if len(pts_final) < _SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < _SURFACE_SCALE_MIN_INLIERS:
         return None
 
     if len(pts_final) > _ICP_MAX_WORKING_PTS:
         step = max(1, len(pts_final) // _ICP_MAX_WORKING_PTS)
-        p_cur = pts_final[::step].copy()
-        n_cur = normals_final[::step].copy()
+        p_init = pts_final[::step].copy()
+        n_init = normals_final[::step].copy()
     else:
-        p_cur = pts_final.copy()
-        n_cur = normals_final.copy()
+        p_init = pts_final.copy()
+        n_init = normals_final.copy()
 
-    c0 = np.mean(p_cur, axis=0)
-    _, sv_p, vt_p = np.linalg.svd(p_cur - c0[None, :], full_matrices=False)
-    if len(sv_p) < 3:
-        return None
-    stds = sv_p / math.sqrt(float(len(p_cur)))
-    well_idx = [k for k in range(3) if float(stds[k]) >= _ANISO_MIN_AXIS_STD_MM]
-    if not well_idx:
-        return None
-    v_basis = vt_p.T.copy()
-
-    a_acc = np.eye(3, dtype=np.float64)
-    for it in range(_ANISO_SCALE_ITERS):
-        dists, idx = tree.query(p_cur, k=1)
-        q_match = dst_pts[idx]
-        n_match = normal_sign * dst_normals[idx]
-        cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+    def _one_way_inliers(pw: np.ndarray, nw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        dists, idx = tree.query(pw, k=1)
+        q_m = dst_pts[idx]
+        n_m = normal_sign * dst_normals[idx]
+        cos_ang = np.einsum("ij,ij->i", nw, n_m)
         valid = (dists < _SURFACE_SCALE_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
-        n_valid = int(np.sum(valid))
-        if n_valid < _SURFACE_SCALE_MIN_INLIERS:
+        if int(np.sum(valid)) < _SURFACE_SCALE_MIN_INLIERS:
             return None
+        return pw[valid], q_m[valid], n_m[valid]
 
-        p_in = p_cur[valid]
-        q_in = q_match[valid]
-        n_in = n_match[valid]
-        if it == 0 and _landmark_spread_ratio(p_in) < min_spread_ratio:
-            return None
-
-        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
-        rhs_centered = rhs - float(np.median(rhs))
-        weights = _compute_irls_weights(rhs_centered, use_tukey=(it >= 1))
-        w_sum = float(np.sum(weights))
-        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < _SURFACE_SCALE_MIN_INLIERS:
-            return None
-
-        centroid = np.sum(q_in * weights[:, None], axis=0) / w_sum
-        dq_loc = (q_in - centroid[None, :]) @ v_basis
-        n_loc = n_in @ v_basis
-
-        cols = [n_loc[:, a] * dq_loc[:, b] for a in range(3) for b in range(3)]
-        cols.extend([n_loc[:, 0], n_loc[:, 1], n_loc[:, 2], np.ones(n_valid, dtype=np.float64)])
-        a_mat = np.column_stack(cols)
-
-        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
-        aw = a_mat * sqrt_w[:, None]
-        bw = rhs * sqrt_w
-
-        col_norms = np.linalg.norm(aw, axis=0)
-        if np.any(col_norms <= 1e-12):
-            return None
-        sv_a = np.linalg.svd(aw / col_norms[None, :], compute_uv=False)
-        if len(sv_a) < 13 or sv_a[-1] <= 1e-12 or float(sv_a[0] / sv_a[-1]) > _ANISO_SCALE_MAX_COND:
-            return None
-
-        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
-        if rank < 13 or not np.all(np.isfinite(sol)):
-            return None
-
-        e_loc = sol[:9].reshape(3, 3)
-        t_loc = sol[9:12]
-        e_norm = float(np.linalg.norm(e_loc))
-        if e_norm > _ANISO_SCALE_MAX_STEP_NORM:
-            return None
-        if float(np.linalg.norm(t_loc)) > 2.0 * _SURFACE_SCALE_MAX_DIST_MM:
-            return None
-
-        inv_m_loc = np.eye(3, dtype=np.float64) - e_loc
-        if float(np.linalg.det(inv_m_loc)) <= _ANISO_SCALE_MIN_DET:
-            return None
-        m_step_loc = np.linalg.inv(inv_m_loc)
-        t_step_loc = m_step_loc @ t_loc
-
-        m_step_world = v_basis @ m_step_loc @ v_basis.T
-        t_step_world = v_basis @ t_step_loc
-        p_cur = (p_cur - centroid[None, :]) @ m_step_world.T + centroid[None, :] + t_step_world[None, :]
-        inv_m_world_t = np.linalg.inv(m_step_world).T
-        n_cur = n_cur @ inv_m_world_t.T
-        n_cur = n_cur / np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
-        a_acc = m_step_loc @ a_acc
-        if e_norm < _SURFACE_SCALE_CONV_TOL:
-            break
-
-    dists_end, idx_end = tree.query(p_cur, k=1)
-    n_end_match = normal_sign * dst_normals[idx_end]
-    cos_end = np.einsum("ij,ij->i", n_cur, n_end_match)
-    valid_end = (dists_end < _SURFACE_SCALE_MAX_DIST_MM) & (cos_end >= _MIN_NORMAL_AGREEMENT)
-    if int(np.sum(valid_end)) < _SURFACE_SCALE_MIN_INLIERS:
-        return None
-    plane_res = np.einsum("ij,ij->i", dst_pts[idx_end[valid_end]] - p_cur[valid_end], n_end_match[valid_end])
-    plane_res_c = plane_res - float(np.median(plane_res))
-    w_end = _compute_irls_weights(plane_res_c, use_tukey=True)
-    w_end_sum = float(np.sum(w_end))
-    if w_end_sum <= 1e-12:
-        return None
-    post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
-    if not math.isfinite(post_plane_rms) or post_plane_rms > _SURFACE_SCALE_TRUST_MAX_RMS_MM:
-        return None
-
-    # Tensor co giãn đối xứng phân cực S = (A^T A)^{1/2} (bất biến xoay trái R @ A):
-    # chỉ che khối con mỏng-x-mỏng (i, j đều ngoài well_idx), giữ nguyên toàn bộ phần tử
-    # đường chéo lẫn trượt cắt ngoài đường chéo (shear) chạm vào well_idx.
-    _, sv_a, vt_a = np.linalg.svd(a_acc)
-    s_polar = vt_a.T @ np.diag(sv_a) @ vt_a
-    s_eff = s_polar.copy()
-    well_set = set(well_idx)
-    for i in range(3):
-        for j in range(3):
-            if i not in well_set and j not in well_set:
-                s_eff[i, j] = 1.0 if i == j else 0.0
-    eigs = np.linalg.eigvalsh(s_eff)
-    if eigs.size == 0 or not np.all(np.isfinite(eigs)) or np.any(eigs <= 0.0):
-        return None
-    return tuple(float(v) for v in eigs)
+    return _solve_anisotropic_scales_core(
+        p_init,
+        n_init,
+        dst_pts,
+        tree,
+        _one_way_inliers,
+        min_spread_ratio=min_spread_ratio,
+        max_dist_mm=_SURFACE_SCALE_MAX_DIST_MM,
+        max_trust_rms_mm=_SURFACE_SCALE_TRUST_MAX_RMS_MM,
+    )
 
 
 def _effective_icp_rms(fitness: float, rms_mm: float | None) -> float:
@@ -2371,13 +2631,19 @@ def register_ios_to_cbct(
     _validate_config(config)
     if initial_transform_ios_to_cbct is not None and fixed_transform_ios_to_cbct is not None:
         raise RegistrationError("Chỉ được truyền một tư thế khởi tạo hoặc tư thế cố định")
-    supplied_pose = (fixed_transform_ios_to_cbct if fixed_transform_ios_to_cbct is not None
-                     else initial_transform_ios_to_cbct)
-    if supplied_pose is not None:
-        supplied_pose = np.asarray(supplied_pose, dtype=np.float64)
-        if not np.all(np.isfinite(supplied_pose)):
-            raise RegistrationError("Tư thế đăng ký chứa NaN hoặc Inf")
-        assert_rigid(supplied_pose, tol=1e-9, name="supplied_registration_transform")
+    supplied_pose_raw = (
+        fixed_transform_ios_to_cbct
+        if fixed_transform_ios_to_cbct is not None
+        else initial_transform_ios_to_cbct
+    )
+    supplied_pose: np.ndarray | None = None
+    if supplied_pose_raw is not None:
+        pose_name = (
+            "fixed_transform_ios_to_cbct"
+            if fixed_transform_ios_to_cbct is not None
+            else "initial_transform_ios_to_cbct"
+        )
+        supplied_pose = _validate_supplied_pose(supplied_pose_raw, pose_name)
 
     metal_thresh: float | None = None
     if metal_gray_threshold is not None:
@@ -2690,6 +2956,7 @@ def register_ios_to_cbct(
     aniso_scale_min: float | None = None
     aniso_scale_max: float | None = None
     aniso_scale_dev: float | None = None
+    aniso_scale_observable = False
     icp_fit_clean = (
         icp_converged
         and icp_tree is not None
@@ -2724,6 +2991,7 @@ def register_ios_to_cbct(
                 estimated_scale = surface_scale if dev_sf >= dev_lm else lm_scale
         isotropic_scale = estimated_scale
 
+    if icp_tree is not None:
         aniso_scales = _estimate_surface_anisotropic_scales(
             ios_pts_final,
             ios_normals_final,
@@ -2734,6 +3002,7 @@ def register_ios_to_cbct(
             min_spread_ratio=float(config.min_landmark_spread_ratio),
         )
         if aniso_scales is not None:
+            aniso_scale_observable = True
             aniso_scale_min = float(min(aniso_scales))
             aniso_scale_max = float(max(aniso_scales))
             worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
@@ -2776,6 +3045,7 @@ def register_ios_to_cbct(
         "chirality_surface_refl_rms_mm": chirality_refl_rms_mm,
         "chirality_surface_proper_eff_rms_mm": chirality_proper_eff_rms_mm,
         "isotropic_scale": isotropic_scale,
+        "anisotropic_scale_observable": aniso_scale_observable,
         "anisotropic_scale_min": aniso_scale_min,
         "anisotropic_scale_max": aniso_scale_max,
         "anisotropic_scale_deviation": aniso_scale_dev,
@@ -2796,6 +3066,8 @@ def register_ios_to_cbct(
         target_coverage_ratio=target_coverage_ratio,
         extra_metrics=extra_gate_metrics,
     )
+    if not aniso_scale_observable and "scale_deviation" not in gate.failed_gates:
+        gate = GateReport(False, (*gate.failed_gates, "scale_deviation"), gate.metrics)
     if fixed_transform_ios_to_cbct is not None:
         gate = GateReport(False, (*gate.failed_gates, FIXED_POSE_REQUIRES_STABILITY), gate.metrics)
 
