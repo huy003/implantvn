@@ -605,13 +605,13 @@ _DIAG_PHI_PHONE_DOMESTIC_RES = (
 _DIAG_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[{.:_-])"
+    r"(?:^|[\W_])"
     r"(?:patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
     r"|ng[aà]y[\s_-]*sinh"
     r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"\s*[:=](?:\s*\S|\s*$)",
+    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -630,11 +630,13 @@ _DIAG_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _DIAG_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"\bhounsfield\b"
-    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*hu(?![A-Za-z0-9_])"
-    r"|\bmisch\s*d[1-4]\b"
-    r"|\blekholm\s*(?:&|and)?\s*zarb\b"
-    r"|\bgray_values\b"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
     r")",
     re.IGNORECASE,
 )
@@ -708,6 +710,11 @@ def _diag_plain_str(value: Any, field_name: str, *, check_path_tokens: bool = Tr
         raise GuideWindowStepError(f"{field_name}: chứa literal bị cấm (nan/inf/bool)")
     if _DIAG_F06_DENSITY_RE.search(norm):
         raise GuideWindowStepError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except BoneQualityError:
+        raise GuideWindowStepError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
     return value
 
 
@@ -1023,9 +1030,11 @@ def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]
     sum_lr_r = left_r + right_r
     if not (math.isfinite(sum_lr_u) and math.isfinite(sum_lr_r)):
         raise GuideWindowStepError("retention_qc: tổng diện tích hai bên bị tràn float64")
-    if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=area_tol):
+    und_tol = max(1e-9, 1e-6 * und_area)
+    ret_tol = max(1e-9, 1e-6 * ret_area)
+    if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=und_tol):
         raise GuideWindowStepError("retention_qc: tổng diện tích undercut hai bên không khớp")
-    if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=area_tol):
+    if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=ret_tol):
         raise GuideWindowStepError("retention_qc: tổng diện tích lưu giữ hai bên không khớp")
 
     und_frac = _diag_exact_float(

@@ -1987,3 +1987,260 @@ def test_41_r2_p2_1_p2_2_p2_3_and_p3_1_p3_2_overflow_float_max_and_count_checks(
     assert qc_base.status == "PASS"
 
 
+# =============================================================================
+# 10. AUDIT-V292R R3 Regression Tests (P1-1R, P2-1R, P2-2R, P3-1R, P3-2R)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("phi_payload", "secret_tokens"),
+    [
+        ('{"PatientName": "NguyenVanA"}', ("NguyenVanA",)),
+        ('"PatientName:NguyenVanA"', ("NguyenVanA",)),
+        ("'PatientName:NguyenVanA'", ("NguyenVanA",)),
+        ("<PatientName:NguyenVanA>", ("NguyenVanA",)),
+        ('"DOB: 1985-04-12"', ("1985-04-12",)),
+        ("SLV#DOB:1985-04-12", ("1985-04-12",)),
+        ("SLV#PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("SLV+PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("SLV=PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("SLV&PatientName=NguyenVanA", ("NguyenVanA",)),
+        ("SLV?MRN=88991", ("88991",)),
+    ],
+)
+def test_42_r3_p1_1r_blocks_all_11_quoted_and_punctuation_phi_payloads_zero_echo(
+    phi_payload: str, secret_tokens: Tuple[str, ...]
+) -> None:
+    v, f = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc1:
+        evaluate_guide_seating_tripod_stability(
+            v,
+            f,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(phi_payload,),
+        )
+    for tok in secret_tokens:
+        assert tok not in str(exc1.value)
+
+    rep_fail = _valid_fail_tripod()
+    object.__setattr__(rep_fail, "failure_reasons", (phi_payload,))
+    with pytest.raises(GuideWindowStepError) as exc2:
+        guide_seating_stability_diagnostics(tripod_report=rep_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc2.value)
+
+    qc_fail = _valid_fail_retention()
+    object.__setattr__(qc_fail, "failure_reasons", (phi_payload,))
+    with pytest.raises(InsertionError) as exc3:
+        RetentionUndercutBalanceQC.validate(qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc3.value)
+    with pytest.raises(GuideWindowStepError) as exc4:
+        guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc4.value)
+
+
+def test_43_r3_p2_1r_guards_scalar_max_r_cubed_overflow_cleanly() -> None:
+    # Exact AUDIT-V292R 4-wall symmetric mesh: 2 walls at x=+-1e60 (edge=1e50) & 2 walls at y=+-7e102 (edge=1.0)
+    # where s==0 on the y-walls keeps m3_terms finite while max_r=7e102 would overflow Python scalar max_r**3.
+    verts: List[List[float]] = []
+    faces: List[List[int]] = []
+
+    def _add_wall(x0: float, y0: float, dx: float, dy: float, h: float) -> None:
+        b = len(verts)
+        hz = 0.5 * h
+        verts.extend([
+            [x0, y0, -hz],
+            [x0 + dx, y0 + dy, -hz],
+            [x0 + dx, y0 + dy, hz],
+            [x0, y0, hz],
+        ])
+        faces.append([b, b + 1, b + 2])
+        faces.append([b, b + 2, b + 3])
+
+    _add_wall(-1e60, -0.5e50, 0.0, 1e50, 1e50)
+    _add_wall(1e60, -0.5e50, 0.0, 1e50, 1e50)
+    _add_wall(-0.5, -7e102, 1.0, 0.0, 1.0)
+    _add_wall(-0.5, 7e102, 1.0, 0.0, 1.0)
+
+    with pytest.raises(InsertionError):
+        evaluate_insertion_retention_undercut_balance(
+            np.asarray(verts, dtype=np.float64),
+            np.asarray(faces, dtype=np.int64),
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            min_retention_area_fraction=0.1,
+            max_undercut_area_fraction=0.5,
+            max_bilateral_asymmetry=0.5,
+        )
+
+
+@pytest.mark.parametrize(
+    ("f06_payload", "secret_tokens"),
+    [
+        ("SLV_850HU", ("850HU",)),
+        ("SLV_Hounsfield", ("Hounsfield",)),
+        ("Misch_D2", ("Misch",)),
+        ("Misch-D2", ("Misch",)),
+        ("Lekholm-Zarb", ("Lekholm", "Zarb")),
+        ("gray-values", ("gray-values",)),
+    ],
+)
+def test_44_r3_p2_2r_blocks_all_6_underscore_hyphen_f06_density_labels_zero_echo(
+    f06_payload: str, secret_tokens: Tuple[str, ...]
+) -> None:
+    v, f = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc1:
+        evaluate_guide_seating_tripod_stability(
+            v,
+            f,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(f06_payload,),
+        )
+    for tok in secret_tokens:
+        assert tok not in str(exc1.value)
+
+    rep_fail = _valid_fail_tripod()
+    object.__setattr__(rep_fail, "failure_reasons", (f06_payload,))
+    with pytest.raises(GuideWindowStepError) as exc2:
+        guide_seating_stability_diagnostics(tripod_report=rep_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc2.value)
+
+    qc_fail = _valid_fail_retention()
+    object.__setattr__(qc_fail, "failure_reasons", (f06_payload,))
+    with pytest.raises(InsertionError) as exc3:
+        RetentionUndercutBalanceQC.validate(qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc3.value)
+    with pytest.raises(GuideWindowStepError) as exc4:
+        guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc4.value)
+
+
+def test_45_r3_p3_1r_asymmetric_isotropic_cov_no_left_right_swap_across_atan2_cut() -> None:
+    # Build C_1 asymmetric 12-wall cylinder: 3 symmetric undercut walls at 0, 120, 240 deg (equal areas)
+    # and 9 vertical retention walls where one 120-deg sector is taller than the other two (still isotropic cov?
+    # Use opposing weights so C_2 cov is isotropic while left_r/right_r differ across the 3 tied m=3 axes).
+    # Construct 12 equal-width vertical walls + 3 symmetric 15-deg undercut walls at 0, 120, 240 deg,
+    # with walls at 30, 60, 210, 240+30=270 adjusted symmetrically in antipodal pairs (preserving cov isotropy
+    # and zero m=1 centroid while breaking C_3 symmetry of retention across the 3 m=3 axes).
+    n = 12
+    radius = 12.0
+    undercut_sides = {0, 4, 8}
+    # Antipodal pairs (1, 7) at 30/210 deg get height 14, pairs (2, 8) -> keep 8=undercut, so give (1,7)=13, (5,11)=10, (3,9)=10, (2,6)=10?
+    # Wait: (1, 7) and (5, 11) and (3, 9) form 3 antipodal pairs at 60-deg intervals -> equal sum gives isotropic cov!
+    # Give side 1=14, side 7=14 (antipodal pair at 30/210), side 5=14, side 11=14? No: to break C_3 while keeping cov isotropic
+    # and m=1=0, give sides (1, 2, 7) vs (5, 6, 11) different heights on a 12-gon:
+    # Wait: for ANY antipodal pair (k, k+6), m=1 vanishes; for 3 pairs separated by 60 deg (e.g. +h on (1,5,9)??):
+    # Actually simplest C_1 isotropic-cov: 3 symmetric undercut walls at 0, 120, 240 deg + 3 symmetric retention walls
+    # at 60, 180, 300 deg + 3 symmetric retention walls at 20, 140, 260 deg with DIFFERENT heights? No, C_3 is symmetric.
+    # For C_1 with exact isotropic cov + zero m=1: put 3 undercut walls at 0, 120, 240 deg (r=12, h=10),
+    # 5 retention walls at 36*k + 15 deg (r=12, h=10, C_5 -> isotropic cov & zero m=1!) -> total cov = C_3 + C_5 = isotropic,
+    # total m=1 = 0 + 0 = 0, undercut m=3 != 0, and retention has NO C_3 symmetry -> asymmetric across the 3 m=3 axes!
+    verts: List[List[float]] = []
+    faces: List[List[int]] = []
+
+    def _add_sector_wall(angle_rad: float, *, r: float, half_w: float, h: float, tilt_deg: float) -> None:
+        ca, sa = math.cos(angle_rad), math.sin(angle_rad)
+        tx, ty = -sa, ca
+        sh = h * math.tan(math.radians(tilt_deg))
+        p0 = [r * ca - half_w * tx, r * sa - half_w * ty, 0.0]
+        p1 = [r * ca + half_w * tx, r * sa + half_w * ty, 0.0]
+        p2 = [(r + sh) * ca + half_w * tx, (r + sh) * sa + half_w * ty, h]
+        p3 = [(r + sh) * ca - half_w * tx, (r + sh) * sa - half_w * ty, h]
+        b = len(verts)
+        verts.extend([p0, p1, p2, p3])
+        faces.append([b, b + 1, b + 2])
+        faces.append([b, b + 2, b + 3])
+
+    for k in range(3):
+        _add_sector_wall(math.radians(120.0 * k), r=radius, half_w=2.0, h=10.0, tilt_deg=15.0)
+    for k in range(5):
+        _add_sector_wall(math.radians(72.0 * k + 17.0), r=radius, half_w=2.0, h=10.0, tilt_deg=0.0)
+
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    kw = dict(min_retention_area_fraction=0.3, max_undercut_area_fraction=0.5, max_bilateral_asymmetry=0.5)
+    ref = evaluate_insertion_retention_undercut_balance(v, f, insertion_axis_lps=axis, **kw)
+
+    # Sweep dense Z angles crossing atan2 +/-pi branch cuts (including 180/3 +- eps) + 3D SO(3)
+    for deg in (0.0, 15.0, 59.9, 60.0, 60.1, 119.9, 120.0, 120.1, 179.9, 180.0, 180.1, 240.0, 300.0):
+        rot = Rotation.from_euler("z", deg, degrees=True).as_matrix()
+        got = evaluate_insertion_retention_undercut_balance(v @ rot.T, f, insertion_axis_lps=rot @ axis, **kw)
+        assert got.bilateral_asymmetry == pytest.approx(ref.bilateral_asymmetry, abs=1e-11)
+        assert got.left_retention_area_mm2 == pytest.approx(ref.left_retention_area_mm2, abs=1e-9)
+        assert got.right_retention_area_mm2 == pytest.approx(ref.right_retention_area_mm2, abs=1e-9)
+        assert got.left_undercut_area_mm2 == pytest.approx(ref.left_undercut_area_mm2, abs=1e-9)
+        assert got.right_undercut_area_mm2 == pytest.approx(ref.right_undercut_area_mm2, abs=1e-9)
+        # major_arch_axis_lps rotates strictly covariantly with R (no 120-deg jump!)
+        exp_axis = rot @ np.asarray(ref.major_arch_axis_lps, dtype=np.float64)
+        np.testing.assert_allclose(got.major_arch_axis_lps, exp_axis, atol=1e-9)
+
+
+def test_46_r3_p3_2r_rejects_forged_zero_left_right_when_wall_area_huge() -> None:
+    # P3-2R: wall_area=1e12, und_area=1000.0, forged left_u=right_u=0.0 MUST be rejected!
+    wall_a = 1e12
+    und_a = 1000.0
+    ret_a = wall_a - und_a
+    with pytest.raises(InsertionError):
+        RetentionUndercutBalanceQC(
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            major_arch_axis_lps=(1.0, 0.0, 0.0),
+            n_total_faces=10,
+            n_axial_wall_faces=10,
+            n_undercut_wall_faces=2,
+            n_retention_wall_faces=8,
+            axial_wall_area_mm2=wall_a,
+            undercut_area_mm2=und_a,
+            retention_area_mm2=ret_a,
+            undercut_area_fraction=und_a / wall_a,
+            retention_area_fraction=ret_a / wall_a,
+            left_undercut_area_mm2=0.0,
+            right_undercut_area_mm2=0.0,
+            left_retention_area_mm2=0.5 * ret_a,
+            right_retention_area_mm2=0.5 * ret_a,
+            undercut_bilateral_asymmetry=0.0,
+            retention_bilateral_asymmetry=0.0,
+            bilateral_asymmetry=0.0,
+            min_retention_area_fraction=0.1,
+            max_undercut_area_fraction=0.5,
+            max_bilateral_asymmetry=0.2,
+            axial_wall_max_draft_deg=60.0,
+            retention_max_draft_deg=15.0,
+            retention_passed=True,
+            undercut_passed=True,
+            bilateral_symmetry_passed=True,
+            status="PASS",
+            passed=True,
+            failure_reasons=(),
+        )
+
+    # Also test bypassed dataclass into guide_seating_stability_diagnostics
+    qc_valid = _valid_pass_retention()
+    object.__setattr__(qc_valid, "axial_wall_area_mm2", wall_a)
+    object.__setattr__(qc_valid, "undercut_area_mm2", und_a)
+    object.__setattr__(qc_valid, "retention_area_mm2", ret_a)
+    object.__setattr__(qc_valid, "undercut_area_fraction", und_a / wall_a)
+    object.__setattr__(qc_valid, "retention_area_fraction", ret_a / wall_a)
+    object.__setattr__(qc_valid, "left_undercut_area_mm2", 0.0)
+    object.__setattr__(qc_valid, "right_undercut_area_mm2", 0.0)
+    object.__setattr__(qc_valid, "left_retention_area_mm2", 0.5 * ret_a)
+    object.__setattr__(qc_valid, "right_retention_area_mm2", 0.5 * ret_a)
+    with pytest.raises(GuideWindowStepError):
+        guide_seating_stability_diagnostics(retention_qc=qc_valid)
+
+
+

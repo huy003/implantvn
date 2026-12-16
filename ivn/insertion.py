@@ -848,13 +848,13 @@ _RET_PHI_PHONE_DOMESTIC_RES = (
 _RET_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _RET_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _RET_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[{.:_-])"
+    r"(?:^|[\W_])"
     r"(?:patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
     r"|ng[aà]y[\s_-]*sinh"
     r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"\s*[:=](?:\s*\S|\s*$)",
+    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -873,11 +873,13 @@ _RET_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _RET_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"\bhounsfield\b"
-    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*hu(?![A-Za-z0-9_])"
-    r"|\bmisch\s*d[1-4]\b"
-    r"|\blekholm\s*(?:&|and)?\s*zarb\b"
-    r"|\bgray_values\b"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
     r")",
     re.IGNORECASE,
 )
@@ -951,6 +953,11 @@ def _ret_validate_reason_str(value: Any, field_name: str) -> str:
         raise InsertionError(f"{field_name}: chứa literal bị cấm (nan/inf/bool)")
     if _RET_F06_DENSITY_RE.search(norm):
         raise InsertionError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except BoneQualityError:
+        raise InsertionError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
     return value
 
 
@@ -1280,9 +1287,11 @@ class RetentionUndercutBalanceQC:
         sum_lr_r = left_r + right_r
         if not (math.isfinite(sum_lr_u) and math.isfinite(sum_lr_r)):
             raise InsertionError("Tổng diện tích hai bên bị tràn float64")
-        if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=area_tol):
+        und_tol = max(1e-9, 1e-6 * und_area)
+        ret_tol = max(1e-9, 1e-6 * ret_area)
+        if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=und_tol):
             raise InsertionError("left_undercut_area_mm2 + right_undercut_area_mm2 không khớp undercut_area_mm2")
-        if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=area_tol):
+        if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=ret_tol):
             raise InsertionError("left_retention_area_mm2 + right_retention_area_mm2 không khớp retention_area_mm2")
 
         und_frac = _ret_float(
@@ -1626,11 +1635,45 @@ def evaluate_insertion_retention_undercut_balance(
             neg_r = pos_r = 0.5 * retention_area
             neg_w = pos_w = 0.5 * axial_wall_area
         else:
+            # P3-1R: SO(2)-invariant canonical tie-break across symmetric candidate axes
+            # (prevents left_r/right_r swaps or 120-deg axis jumps across atan2 +/-pi branch cuts).
+            tie_tol_sym = 1e-9 * max(axial_wall_area, 1.0)
             best_ev = None
             best_key = None
             for cand_axis in sym_axes:
                 ev = _eval_split(cand_axis)
-                key = (round(ev[10], 12), round(ev[8], 12), round(ev[9], 12))
+                ce_l, s_l, nu_l, pu_l, nr_l, pr_l, nw_l, pw_l, u_a_l, r_a_l, a_max_l = ev
+                flip_l = False
+                if abs(pu_l - nu_l) > tie_tol_sym:
+                    flip_l = nu_l > pu_l
+                elif abs(pr_l - nr_l) > tie_tol_sym:
+                    flip_l = nr_l > pr_l
+                elif abs(pw_l - nw_l) > tie_tol_sym:
+                    flip_l = nw_l > pw_l
+                if flip_l:
+                    l_u_c, r_u_c = pu_l, nu_l
+                    l_r_c, r_r_c = pr_l, nr_l
+                    l_w_c, r_w_c = pw_l, nw_l
+                    s_c = -s_l
+                else:
+                    l_u_c, r_u_c = nu_l, pu_l
+                    l_r_c, r_r_c = nr_l, pr_l
+                    l_w_c, r_w_c = nw_l, pw_l
+                    s_c = s_l
+                w_asym_c = abs(r_w_c - l_w_c) / max(axial_wall_area, _RETENTION_BILATERAL_EPS)
+                r_signed_c = (r_r_c - l_r_c) / max(retention_area, _RETENTION_BILATERAL_EPS)
+                w_signed_c = (r_w_c - l_w_c) / max(axial_wall_area, _RETENTION_BILATERAL_EPS)
+                sn_c = s_c / max_r
+                m3_norm_c = _ret_safe_fsum((w_area / axial_wall_area) * (sn_c ** 3), "sym_m3_norm")
+                key = (
+                    round(a_max_l, 12),
+                    round(u_a_l, 12),
+                    round(r_a_l, 12),
+                    round(w_asym_c, 12),
+                    round(r_signed_c, 12),
+                    round(w_signed_c, 12),
+                    round(m3_norm_c, 12),
+                )
                 if best_key is None or key > best_key:
                     best_key = key
                     best_ev = ev
@@ -1648,12 +1691,19 @@ def evaluate_insertion_retention_undercut_balance(
         elif abs(pos_w - neg_w) > tie_tol:
             flip = neg_w > pos_w
         else:
+            # P2-1R: Guard Python scalar max_r**3 and float64 overflow in 3rd-moment scale.
+            if max_r > 1e100:
+                raise InsertionError("Tọa độ mặt thành trục vượt ngưỡng hữu hạn cho mô-men bậc 3")
             with np.errstate(over="ignore", invalid="ignore"):
                 m3_terms = w_area * (s ** 3)
             m3 = _ret_safe_fsum(m3_terms, "pca_third_moment")
-            with np.errstate(over="ignore", invalid="ignore"):
+            try:
                 m3_scale = 1e-9 * axial_wall_area * (max_r ** 3)
-            if math.isfinite(m3_scale) and abs(m3) > m3_scale:
+            except OverflowError as exc:
+                raise InsertionError("Mô-men bậc 3 của mặt thành trục bị tràn float64") from exc
+            if not math.isfinite(m3_scale):
+                raise InsertionError("Mô-men bậc 3 của mặt thành trục bị tràn float64")
+            if abs(m3) > m3_scale:
                 flip = m3 < 0.0
 
     if flip:

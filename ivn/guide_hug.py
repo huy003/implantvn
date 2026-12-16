@@ -586,13 +586,13 @@ _TRIPOD_PHI_PHONE_DOMESTIC_RES = (
 _TRIPOD_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[{.:_-])"
+    r"(?:^|[\W_])"
     r"(?:patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
     r"|ng[aà]y[\s_-]*sinh"
     r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"\s*[:=](?:\s*\S|\s*$)",
+    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -611,11 +611,13 @@ _TRIPOD_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _TRIPOD_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"\bhounsfield\b"
-    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*hu(?![A-Za-z0-9_])"
-    r"|\bmisch\s*d[1-4]\b"
-    r"|\blekholm\s*(?:&|and)?\s*zarb\b"
-    r"|\bgray_values\b"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
     r")",
     re.IGNORECASE,
 )
@@ -689,6 +691,11 @@ def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRI
         raise HuggingError(f"{name}: chứa literal bị cấm (nan/inf/bool)")
     if _TRIPOD_F06_DENSITY_RE.search(norm_lit):
         raise HuggingError(f"{name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    try:
+        reject_quantitative_density(value, _path=name)
+    except BoneQualityError:
+        raise HuggingError(f"{name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
     return value
 
 
