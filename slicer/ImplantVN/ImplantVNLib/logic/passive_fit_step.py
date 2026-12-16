@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ivn import passive_fit_qc as _pqc
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density as _reject_quant_density
-from ivn.review import ReviewGraph as _ReviewGraph
+from ivn.review import Artifact as _Artifact, ReviewGraph as _ReviewGraph
 
 # Bind immutable module-load-time references to defeat class/module monkeypatching.
 _ORIG_QC_CLS = _pqc.MultiUnitPassiveFitQC
@@ -23,12 +23,20 @@ _ORIG_VALIDATE_QC = _pqc._ORIG_VALIDATE_QC
 _ORIG_VALIDATE_SITE = _pqc._ORIG_VALIDATE_SITE
 _ORIG_VALIDATE_THR = _pqc._ORIG_VALIDATE_THR
 _ORIG_EVALUATE_QC = _pqc._ORIG_EVALUATE_QC
-_ORIG_CLEAN_LABEL = _pqc._strict_clean_label
-_ORIG_ANGLE_RAD = _pqc._angle_rad
+_ORIG_COMPUTE_CORE = _pqc._ORIG_COMPUTE_CORE
+_ORIG_SOLVE_MINIMAX = _pqc._ORIG_SOLVE_MINIMAX
+_ORIG_VERIFY_KKT = _pqc._ORIG_VERIFY_KKT
+_ORIG_OPTIMIZE_MUA = _pqc._ORIG_OPTIMIZE_MUA
+_ORIG_CLEAN_LABEL = _pqc._ORIG_STRICT_CLEAN_LABEL
+_ORIG_MAX_PAIRWISE_DEG = _pqc._ORIG_MAX_PAIRWISE_DEG
+_ORIG_ANGLE_RAD = _pqc._ORIG_ANGLE_RAD_FN
 _ORIG_QC_FIELDS = _pqc._PASSIVE_FIT_QC_FIELDS
 _ORIG_SITE_FIELDS = _pqc._SITE_SPEC_FIELDS
 _ORIG_THR_FIELDS = _pqc._THRESHOLDS_FIELDS
 _ORIG_REVIEW_GRAPH_CLS = _ReviewGraph
+_ORIG_ARTIFACT_CLS = _Artifact
+_ORIG_RG_FIELDS = frozenset({"a", "log"})
+_ORIG_ART_FIELDS = frozenset({"id", "kind", "version", "state", "depends_on"})
 _ORIG_REJECT_DENSITY = _reject_quant_density
 _ORIG_JSON_DUMPS = json.dumps
 _STRICT_JSON_ENCODER = json.JSONEncoder(allow_nan=False, ensure_ascii=False)
@@ -38,13 +46,42 @@ class PassiveFitStepError(ValueError):
     """Fail-closed validation or tamper/monkeypatch rejection error in chairside passive-fit step."""
 
 
+def _assert_no_class_descriptors(cls: type, expected_fields: frozenset) -> None:
+    """Fail closed if any descriptor/property shadows data fields or __getattribute__ on *cls* MRO."""
+    if cls.__getattribute__ is not object.__getattribute__:
+        raise PassiveFitStepError(f"{cls.__name__}: __getattribute__ bị ghi đè — từ chối fail-closed")
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        base_dict = base.__dict__
+        for fname in expected_fields:
+            if fname in base_dict:
+                attr = base_dict[fname]
+                if hasattr(attr, "__get__") or hasattr(attr, "__set__") or hasattr(attr, "__delete__"):
+                    raise PassiveFitStepError(
+                        f"{cls.__name__}: phát hiện descriptor/property giả mạo trên trường dữ liệu"
+                    )
+
+
 def _assert_not_monkeypatched() -> None:
-    """Fail closed if any validator, evaluator, or JSON serializer was monkeypatched."""
+    """Fail closed if any validator, evaluator, internal core helper, class descriptor, or JSON serializer was monkeypatched."""
     if (
         getattr(_pqc, "MultiUnitPassiveFitQC", None) is not _ORIG_QC_CLS
         or getattr(_pqc, "MultiUnitSiteSpec", None) is not _ORIG_SITE_CLS
         or getattr(_pqc, "PassiveFitThresholds", None) is not _ORIG_THR_CLS
         or getattr(_pqc, "evaluate_multi_unit_passive_fit_qc", None) is not _ORIG_EVALUATE_QC
+        or getattr(_pqc, "_compute_passive_fit_core", None) is not _ORIG_COMPUTE_CORE
+        or getattr(_pqc, "_solve_spherical_minimax_cone", None) is not _ORIG_SOLVE_MINIMAX
+        or getattr(_pqc, "_verify_minimax_cone_kkt", None) is not _ORIG_VERIFY_KKT
+        or getattr(_pqc, "_optimize_mua_and_draw_path", None) is not _ORIG_OPTIMIZE_MUA
+        or getattr(_pqc, "_strict_clean_label", None) is not _ORIG_CLEAN_LABEL
+        or getattr(_pqc, "_max_pairwise_deg", None) is not _ORIG_MAX_PAIRWISE_DEG
+        or getattr(_pqc, "_angle_rad", None) is not _ORIG_ANGLE_RAD
+        or getattr(_pqc, "_ORIG_COMPUTE_CORE", None) is not _ORIG_COMPUTE_CORE
+        or getattr(_pqc, "_ORIG_VALIDATE_QC", None) is not _ORIG_VALIDATE_QC
+        or getattr(_pqc, "_ORIG_VALIDATE_SITE", None) is not _ORIG_VALIDATE_SITE
+        or getattr(_pqc, "_ORIG_VALIDATE_THR", None) is not _ORIG_VALIDATE_THR
+        or getattr(_pqc, "_ORIG_EVALUATE_QC", None) is not _ORIG_EVALUATE_QC
         or getattr(_ORIG_QC_CLS, "validate", None) is not _ORIG_VALIDATE_QC
         or getattr(_ORIG_SITE_CLS, "validate", None) is not _ORIG_VALIDATE_SITE
         or getattr(_ORIG_THR_CLS, "validate", None) is not _ORIG_VALIDATE_THR
@@ -53,11 +90,15 @@ def _assert_not_monkeypatched() -> None:
         raise PassiveFitStepError(
             "Phát hiện monkeypatch trên thành phần kiểm định passive-fit hoặc JSON — từ chối fail-closed"
         )
+    _assert_no_class_descriptors(_ORIG_QC_CLS, _ORIG_QC_FIELDS)
+    _assert_no_class_descriptors(_ORIG_SITE_CLS, _ORIG_SITE_FIELDS)
+    _assert_no_class_descriptors(_ORIG_THR_CLS, _ORIG_THR_FIELDS)
 
 
-def _verify_exact_dict_keys(obj: Any, cls: type, expected_fields: frozenset) -> None:
+def _verify_exact_dict_keys(obj: Any, cls: type, expected_fields: frozenset) -> Dict[str, Any]:
     if type(obj) is not cls:
         raise PassiveFitStepError(f"Yêu cầu đúng kiểu {cls.__name__} (từ chối lớp con / giả mạo)")
+    _assert_no_class_descriptors(cls, expected_fields)
     inst_dict = object.__getattribute__(obj, "__dict__")
     if (
         type(inst_dict) is not dict
@@ -66,21 +107,39 @@ def _verify_exact_dict_keys(obj: Any, cls: type, expected_fields: frozenset) -> 
         or set(inst_dict.keys()) != expected_fields
     ):
         raise PassiveFitStepError(f"{cls.__name__}: __dict__ bị giả mạo hoặc chứa khóa không hợp lệ")
+    return inst_dict
 
 
 def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[str, int]], int]:
+    _assert_no_class_descriptors(_ORIG_REVIEW_GRAPH_CLS, _ORIG_RG_FIELDS)
+    _assert_no_class_descriptors(_ORIG_ARTIFACT_CLS, _ORIG_ART_FIELDS)
     rg_dict = object.__getattribute__(review_graph, "__dict__")
-    if type(rg_dict) is not dict or "a" not in rg_dict or "log" not in rg_dict:
-        raise PassiveFitStepError("review_graph không có cấu trúc ReviewGraph hợp lệ")
-    art_map = review_graph.a
-    log_list = review_graph.log
+    if (
+        type(rg_dict) is not dict
+        or not all(type(k) is str for k in rg_dict.keys())
+        or set(rg_dict.keys()) != _ORIG_RG_FIELDS
+    ):
+        raise PassiveFitStepError("review_graph không có cấu trúc ReviewGraph hợp lệ hoặc chứa khóa EvilStr")
+    art_map = rg_dict["a"]
+    log_list = rg_dict["log"]
     if type(art_map) is not dict or type(log_list) is not list:
         raise PassiveFitStepError("review_graph.a / review_graph.log không hợp lệ")
     snap_a: Dict[str, Tuple[str, int]] = {}
     for k, art in art_map.items():
         if type(k) is not str:
             raise PassiveFitStepError("review_graph chứa mã artifact không phải str thuần")
-        snap_a[k] = (art.state, art.version)
+        if type(art) is not _ORIG_ARTIFACT_CLS:
+            raise PassiveFitStepError("review_graph chứa phần tử không phải Artifact thuần")
+        art_dict = object.__getattribute__(art, "__dict__")
+        if (
+            type(art_dict) is not dict
+            or not all(type(ak) is str for ak in art_dict.keys())
+            or set(art_dict.keys()) != _ORIG_ART_FIELDS
+            or type(art_dict["state"]) is not str
+            or type(art_dict["version"]) is not int
+        ):
+            raise PassiveFitStepError("review_graph chứa Artifact có __dict__ bị giả mạo")
+        snap_a[k] = (art_dict["state"], art_dict["version"])
     return snap_a, len(log_list)
 
 
@@ -161,47 +220,47 @@ def multi_unit_passive_fit_diagnostics(
             "case_tag không hợp lệ hoặc vi phạm cổng an toàn PHI/DICOM/F06; không lặp lại giá trị"
         ) from None
 
-    _verify_exact_dict_keys(qc_result, _ORIG_QC_CLS, _ORIG_QC_FIELDS)
-    _verify_exact_dict_keys(qc_result.thresholds, _ORIG_THR_CLS, _ORIG_THR_FIELDS)
-    if type(qc_result.sites) is not tuple:
+    qc_dict = _verify_exact_dict_keys(qc_result, _ORIG_QC_CLS, _ORIG_QC_FIELDS)
+    thr_dict = _verify_exact_dict_keys(qc_dict["thresholds"], _ORIG_THR_CLS, _ORIG_THR_FIELDS)
+    sites_raw = qc_dict["sites"]
+    if type(sites_raw) is not tuple:
         raise PassiveFitStepError("qc_result.sites phải là tuple")
-    for site in qc_result.sites:
-        _verify_exact_dict_keys(site, _ORIG_SITE_CLS, _ORIG_SITE_FIELDS)
+    site_dicts = [_verify_exact_dict_keys(site, _ORIG_SITE_CLS, _ORIG_SITE_FIELDS) for site in sites_raw]
 
     try:
-        _ORIG_CLEAN_LABEL(qc_result.case_tag, "qc_result.case_tag")
+        _ORIG_CLEAN_LABEL(qc_dict["case_tag"], "qc_result.case_tag")
         _ORIG_VALIDATE_QC(qc_result)
     except Exception:
         raise PassiveFitStepError(
             "qc_result không qua được kiểm định cấu trúc / đại số / PHI-F06; không lặp lại giá trị"
         ) from None
 
-    # Rebuild fresh unaliased specs & thresholds and recompute independently via _ORIG_EVALUATE_QC.
+    # Rebuild fresh unaliased specs & thresholds from verified __dict__ slots and recompute independently.
     try:
         fresh_thr = _ORIG_THR_CLS(
-            max_pairwise_divergence_deg=qc_result.thresholds.max_pairwise_divergence_deg,
-            max_draw_path_deviation_deg=qc_result.thresholds.max_draw_path_deviation_deg,
-            min_passive_fit_margin_deg=qc_result.thresholds.min_passive_fit_margin_deg,
-            max_abutment_correction_deg=qc_result.thresholds.max_abutment_correction_deg,
-            min_platform_spacing_mm=qc_result.thresholds.min_platform_spacing_mm,
+            max_pairwise_divergence_deg=thr_dict["max_pairwise_divergence_deg"],
+            max_draw_path_deviation_deg=thr_dict["max_draw_path_deviation_deg"],
+            min_passive_fit_margin_deg=thr_dict["min_passive_fit_margin_deg"],
+            max_abutment_correction_deg=thr_dict["max_abutment_correction_deg"],
+            min_platform_spacing_mm=thr_dict["min_platform_spacing_mm"],
         )
         fresh_sites = tuple(
             _ORIG_SITE_CLS(
-                site_id=s.site_id,
-                platform_lps=s.platform_lps,
-                implant_axis_lps=s.implant_axis_lps,
-                abutment_angle_deg=s.abutment_angle_deg,
-                abutment_rotation_dir_lps=s.abutment_rotation_dir_lps,
-                screw_channel_radius_mm=s.screw_channel_radius_mm,
-                allowed_mua_angles_deg=s.allowed_mua_angles_deg,
+                site_id=sd["site_id"],
+                platform_lps=sd["platform_lps"],
+                implant_axis_lps=sd["implant_axis_lps"],
+                abutment_angle_deg=sd["abutment_angle_deg"],
+                abutment_rotation_dir_lps=sd["abutment_rotation_dir_lps"],
+                screw_channel_radius_mm=sd["screw_channel_radius_mm"],
+                allowed_mua_angles_deg=sd["allowed_mua_angles_deg"],
             )
-            for s in qc_result.sites
+            for sd in site_dicts
         )
         expected = _ORIG_EVALUATE_QC(
             fresh_sites,
             thresholds=fresh_thr,
-            optimize_mua_angles=qc_result.optimize_mua_angles,
-            case_tag=qc_result.case_tag,
+            optimize_mua_angles=qc_dict["optimize_mua_angles"],
+            case_tag=qc_dict["case_tag"],
         )
     except Exception:
         raise PassiveFitStepError(

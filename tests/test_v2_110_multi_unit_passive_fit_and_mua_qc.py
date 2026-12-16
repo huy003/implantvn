@@ -43,6 +43,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1319,3 +1320,310 @@ def test_19_real_lower_and_real_upper_cbct_lps_frames_passive_fit_smoke(
     assert abs(qc_se3.max_corrected_divergence_deg - qc_mua.max_corrected_divergence_deg) < 1e-11  # type: ignore[operator]
     assert abs(qc_se3.max_draw_path_deviation_deg - qc_mua.max_draw_path_deviation_deg) < 1e-11  # type: ignore[operator]
     assert abs(qc_se3.min_platform_spacing_mm - qc_mua.min_platform_spacing_mm) < 1e-11  # type: ignore[operator]
+
+
+# =============================================================================
+# 8. AUDIT-V2110 R2 Regression Suite (All 6 Findings: P1-1..P1-4, P2-1, P2-2)
+# =============================================================================
+
+
+def test_20_r2_p1_1_mua_global_optima_symmetric_3site_noncoplanar_and_so3_invariance() -> None:
+    """AUDIT-V2110 P1-1: global MUA optima on 2-site symmetric, 3-site non-coplanar, & SO(3) 90 deg Z-rot."""
+    thr_tight = _default_test_thresholds(
+        max_pairwise_divergence_deg=10.0,
+        max_draw_path_deviation_deg=5.0,
+        min_passive_fit_margin_deg=0.0,
+        max_abutment_correction_deg=30.0,
+        min_platform_spacing_mm=3.0,
+    )
+    # (a) Standard 2-implant divergences with (0, 17, 30) MUAs achieve exact 0.0 deg parallelism & minimal sum_mua.
+    expected_pairs = [
+        (14.0, (17.0, 17.0)),
+        (16.0, (17.0, 17.0)),
+        (18.0, (17.0, 17.0)),
+        (28.0, (17.0, 17.0)),
+        (30.0, (0.0, 30.0)),
+        (46.0, (17.0, 30.0)),
+        (48.0, (30.0, 30.0)),
+    ]
+    for div_deg, exp_mua in expected_pairs:
+        half = 0.5 * div_deg
+        sites = [
+            MultiUnitSiteSpec("IMP-1", (0.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), half, 180.0)),
+            MultiUnitSiteSpec("IMP-2", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), half, 0.0)),
+        ]
+        qc = evaluate_multi_unit_passive_fit_qc(sites, thresholds=thr_tight, optimize_mua_angles=True)
+        assert qc.status == PASSIVE_FIT_STATUS_PASS
+        assert qc.max_draw_path_deviation_deg == pytest.approx(0.0, abs=1e-11)
+        assert qc.max_corrected_divergence_deg == pytest.approx(0.0, abs=1e-11)
+        assert qc.selected_mua_angles_deg == exp_mua
+        # Exact permutation invariance (site_id canonical tie-break) + SE(3) 1000 mm invariance.
+        qc_rev = evaluate_multi_unit_passive_fit_qc(list(reversed(sites)), thresholds=thr_tight, optimize_mua_angles=True)
+        assert dict(zip(qc_rev.site_ids, qc_rev.selected_mua_angles_deg)) == dict(zip(qc.site_ids, qc.selected_mua_angles_deg))
+        assert _angle_deg(qc_rev.optimal_draw_path_lps, qc.optimal_draw_path_lps) < 1e-11  # type: ignore[arg-type]
+
+    # (b) 3-site non-coplanar global optimum (< 3.0 deg PASS vs prior 5.86 deg FAIL).
+    sites_3nc = [
+        MultiUnitSiteSpec("N0", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), allowed_mua_angles_deg=(0.0,)),
+        MultiUnitSiteSpec("N1", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 35.0, 0.0)),
+        MultiUnitSiteSpec("N2", (0.0, 10.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 35.0, 90.0)),
+    ]
+    qc_3nc = evaluate_multi_unit_passive_fit_qc(sites_3nc, thresholds=thr_tight, optimize_mua_angles=True)
+    assert qc_3nc.status == PASSIVE_FIT_STATUS_PASS
+    assert qc_3nc.max_draw_path_deviation_deg is not None and qc_3nc.max_draw_path_deviation_deg < 3.0
+    assert qc_3nc.max_draw_path_deviation_deg == pytest.approx(2.96302, abs=1e-4)
+
+    # (c) Exact SO(3) invariance on collinear center site with forced 30 deg MUA (both opt=True and opt=False).
+    thr_so3 = _default_test_thresholds(
+        max_pairwise_divergence_deg=40.0,
+        max_draw_path_deviation_deg=20.0,
+        min_passive_fit_margin_deg=0.0,
+        max_abutment_correction_deg=30.0,
+        min_platform_spacing_mm=3.0,
+    )
+    rz90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    for opt_flag in (True, False):
+        if opt_flag:
+            s_so3 = [
+                MultiUnitSiteSpec("S1", (-10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 180.0), allowed_mua_angles_deg=(0.0,)),
+                MultiUnitSiteSpec("S2", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 0.0), allowed_mua_angles_deg=(0.0,)),
+                MultiUnitSiteSpec("S3", (0.0, 10.0, 0.0), (0.0, 0.0, 1.0), allowed_mua_angles_deg=(30.0,)),
+            ]
+        else:
+            s_so3 = [
+                MultiUnitSiteSpec("S1", (-10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 180.0), abutment_angle_deg=0.0),
+                MultiUnitSiteSpec("S2", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 0.0), abutment_angle_deg=0.0),
+                MultiUnitSiteSpec("S3", (0.0, 10.0, 0.0), (0.0, 0.0, 1.0), abutment_angle_deg=30.0, abutment_rotation_dir_lps=None),
+            ]
+        q_id = evaluate_multi_unit_passive_fit_qc(s_so3, thresholds=thr_so3, optimize_mua_angles=opt_flag)
+        q_r90 = evaluate_multi_unit_passive_fit_qc(
+            _transform_sites(s_so3, rz90, np.zeros(3)), thresholds=thr_so3, optimize_mua_angles=opt_flag
+        )
+        assert q_id.status == PASSIVE_FIT_STATUS_PASS
+        assert q_r90.status == PASSIVE_FIT_STATUS_PASS
+        assert q_id.max_draw_path_deviation_deg == pytest.approx(18.70104, abs=1e-4)
+        assert abs(q_id.max_draw_path_deviation_deg - q_r90.max_draw_path_deviation_deg) < 1e-11  # type: ignore[operator]
+        for sd in range(1200, 1206):
+            rot, trans, _ = _rigid_se3_1000mm(sd)
+            q_se3 = evaluate_multi_unit_passive_fit_qc(
+                _transform_sites(s_so3, rot, trans), thresholds=thr_so3, optimize_mua_angles=opt_flag
+            )
+            assert q_se3.status == PASSIVE_FIT_STATUS_PASS
+            assert abs(q_se3.max_draw_path_deviation_deg - q_id.max_draw_path_deviation_deg) < 1e-11  # type: ignore[operator]
+
+
+def test_21_r2_p1_2_phi_homoglyphs_dob_vietnamese_gray_and_bmd_blocked_zero_echo() -> None:
+    """AUDIT-V2110 P1-2: all 10 leaked PHI/homoglyph/F06 payloads blocked with 0 echo; clean allowlist PASS."""
+    thr = _default_test_thresholds()
+    clean_sites = [
+        MultiUnitSiteSpec("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    clean_qc = evaluate_multi_unit_passive_fit_qc(clean_sites, thresholds=thr)
+
+    r2_blocked_payloads = [
+        "D.O.B",
+        "pa\u03c4ient",
+        "H\u03bfu\u03b7sfield_850",
+        "\u043dU_850",
+        "P\u0430tientName",
+        "p\u0251tient",
+        "D\u041eB_2000",
+        "Độ xám: 850",
+        "b.m.d",
+        "BMD_850",
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "P\u20ddatientName",
+        "H\u20ddU_850",
+        "1\u20dd23456789",
+        "P\u0903atientName",
+        "P\u2028atientName",
+        "P\u2029atientName",
+        "850 H\u00b7U",
+        "HUvalue850",
+        "D5",
+    ]
+    for bad in r2_blocked_payloads:
+        with pytest.raises(PassiveFitQCError) as e_site:
+            MultiUnitSiteSpec(bad, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        assert bad not in str(e_site.value)
+        with pytest.raises(PassiveFitQCError) as e_eval:
+            evaluate_multi_unit_passive_fit_qc(clean_sites, thresholds=thr, case_tag=bad)
+        assert bad not in str(e_eval.value)
+        with pytest.raises(PassiveFitStepError) as e_step:
+            multi_unit_passive_fit_diagnostics(clean_qc, case_tag=bad)
+        assert bad not in str(e_step.value)
+
+    for clean in ("QUAD_1", "ID_1", "CAD_2", "IMP-46", "huấn_luyện_mô_hình", "thu_nghiem_1", "mặt_đỏ", "chu_vi_1", "adobe", "mand_1", "GUIDED2", "BND-1"):
+        s_ok = [MultiUnitSiteSpec(clean, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)), MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0))]
+        q_ok = evaluate_multi_unit_passive_fit_qc(s_ok, thresholds=thr, case_tag=clean)
+        d_ok = multi_unit_passive_fit_diagnostics(q_ok, case_tag=clean)
+        assert d_ok["status"] == "PASS" and d_ok["phi_free"] is True
+
+
+def test_22_r2_p1_3_property_shadowing_internal_monkeypatch_and_review_graph_evil_keys_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2110 P1-3: setter @property shadowing, _compute_passive_fit_core patch, & ReviewGraph EvilStr keys blocked."""
+    thr = _default_test_thresholds()
+    s_fail = [
+        MultiUnitSiteSpec("F1", (0.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 40.0, 180.0), allowed_mua_angles_deg=(0.0,)),
+        MultiUnitSiteSpec("F2", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 40.0, 0.0), allowed_mua_angles_deg=(0.0,)),
+    ]
+    qc_fail = evaluate_multi_unit_passive_fit_qc(s_fail, thresholds=thr, optimize_mua_angles=True)
+    assert qc_fail.status == PASSIVE_FIT_STATUS_FAIL
+
+    def _mk_setter_prop(field_name: str, fake_val: Any) -> property:
+        return property(
+            lambda self: fake_val,
+            lambda self, v: object.__getattribute__(self, "__dict__").__setitem__(field_name, v),
+        )
+
+    # (a) Setter @property descriptor shadowing on PassiveFitThresholds & MultiUnitSiteSpec & MultiUnitPassiveFitQC.
+    with monkeypatch.context() as mp:
+        mp.setattr(PassiveFitThresholds, "max_pairwise_divergence_deg", _mk_setter_prop("max_pairwise_divergence_deg", 179.0), raising=False)
+        mp.setattr(PassiveFitThresholds, "max_draw_path_deviation_deg", _mk_setter_prop("max_draw_path_deviation_deg", 89.0), raising=False)
+        with pytest.raises(PassiveFitQCError):
+            evaluate_multi_unit_passive_fit_qc(s_fail, thresholds=thr, optimize_mua_angles=True)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_fail)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MultiUnitSiteSpec, "implant_axis_lps", _mk_setter_prop("implant_axis_lps", (0.0, 0.0, 1.0)), raising=False)
+        with pytest.raises(PassiveFitQCError):
+            evaluate_multi_unit_passive_fit_qc(s_fail, thresholds=thr, optimize_mua_angles=True)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_fail)
+
+    # (b) Monkeypatching internal _compute_passive_fit_core or _solve_spherical_minimax_cone.
+    orig_core = pqc_mod._compute_passive_fit_core
+
+    def _fake_core(clean_sites: Any, *, thresholds: Any, optimize_mua_angles: bool) -> dict:
+        res = orig_core(clean_sites, thresholds=thresholds, optimize_mua_angles=optimize_mua_angles)
+        res["status"] = "PASS"
+        res["passed"] = True
+        res["failure_reasons"] = ()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pqc_mod, "_compute_passive_fit_core", _fake_core)
+        # evaluate_multi_unit_passive_fit_qc itself uses pinned _ORIG_COMPUTE_CORE -> still FAIL!
+        qc_still_fail = evaluate_multi_unit_passive_fit_qc(s_fail, thresholds=thr, optimize_mua_angles=True)
+        assert qc_still_fail.status == PASSIVE_FIT_STATUS_FAIL
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_fail)
+
+    # (c) ReviewGraph.__dict__ & Artifact.__dict__ EvilStr key rejection.
+    rg_extra = WorkflowGate(pathway="mandible").graph
+    rg_extra.__dict__[_BenignSubStr("extra_evil")] = 1
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_extra)
+
+    rg_evil_a = WorkflowGate(pathway="mandible").graph
+    a_val = rg_evil_a.__dict__.pop("a")
+    rg_evil_a.__dict__[_BenignSubStr("a")] = a_val
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_evil_a)
+
+    rg_evil_art = WorkflowGate(pathway="mandible").graph
+    first_art = next(iter(rg_evil_art.a.values()))
+    st_val = first_art.__dict__.pop("state")
+    first_art.__dict__[_BenignSubStr("state")] = st_val
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_evil_art)
+
+
+def test_23_r2_p1_4_complexity_bounded_n8_k12_and_max_cap_n64_k32() -> None:
+    """AUDIT-V2110 P1-4: bounded runtime for N=8,K=12 (<2s) and full advertised caps N=64,K=32 (<5s)."""
+    thr = _default_test_thresholds(max_abutment_correction_deg=80.0, min_platform_spacing_mm=1.0)
+    for n_sites, k_angles, max_sec in ((8, 12, 2.0), (64, 32, 5.0)):
+        ang = tuple(float(i * 2.0) for i in range(k_angles))
+        sites = [
+            MultiUnitSiteSpec(
+                f"SITE-{i}",
+                (float(i * 5.0), 0.0, 0.0),
+                _cone_axis_deg((0.0, 0.0, 1.0), 10.0 + (i % 5) * 4.0, float(i) * 360.0 / float(n_sites)),
+                allowed_mua_angles_deg=ang,
+            )
+            for i in range(n_sites)
+        ]
+        t0 = time.perf_counter()
+        qc = evaluate_multi_unit_passive_fit_qc(sites, thresholds=thr, optimize_mua_angles=True)
+        dt = time.perf_counter() - t0
+        assert dt < max_sec, f"N={n_sites}, K={k_angles} took {dt:.3f}s >= {max_sec}s"
+        qc.validate()
+        diag = multi_unit_passive_fit_diagnostics(qc)
+        assert diag["n_sites"] == n_sites
+
+
+def test_24_r2_p2_1_exact_threshold_boundary_se3_1000mm_stability_and_real_violation_fail() -> None:
+    """AUDIT-V2110 P2-1: exact thresholds stay PASS across 20/20 SE(3) 1000 mm poses; 1e-4 violations FAIL."""
+    sites_b = [
+        MultiUnitSiteSpec("B1", (0.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 180.0)),
+        MultiUnitSiteSpec("B2", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 15.0, 0.0)),
+    ]
+    thr_b = PassiveFitThresholds(
+        max_pairwise_divergence_deg=30.0,
+        max_draw_path_deviation_deg=15.0,
+        min_passive_fit_margin_deg=0.0,
+        max_abutment_correction_deg=30.0,
+        min_platform_spacing_mm=10.0,
+    )
+    qc0 = evaluate_multi_unit_passive_fit_qc(sites_b, thresholds=thr_b, optimize_mua_angles=False)
+    assert qc0.status == PASSIVE_FIT_STATUS_PASS
+    for sd in range(1300, 1320):
+        rot, trans, _ = _rigid_se3_1000mm(sd)
+        qcr = evaluate_multi_unit_passive_fit_qc(
+            _transform_sites(sites_b, rot, trans), thresholds=thr_b, optimize_mua_angles=False
+        )
+        assert qcr.status == PASSIVE_FIT_STATUS_PASS
+        assert qcr.failure_reasons == ()
+
+    # Real 1e-4 violation MUST still FAIL cleanly.
+    thr_fail = replace(thr_b, min_platform_spacing_mm=10.0001)
+    assert evaluate_multi_unit_passive_fit_qc(sites_b, thresholds=thr_fail, optimize_mua_angles=False).status == PASSIVE_FIT_STATUS_FAIL
+    thr_fail_ang = replace(thr_b, max_draw_path_deviation_deg=14.9999)
+    assert evaluate_multi_unit_passive_fit_qc(sites_b, thresholds=thr_fail_ang, optimize_mua_angles=False).status == PASSIVE_FIT_STATUS_FAIL
+
+
+def test_25_r2_p2_2_forged_corrected_axes_azimuth_and_clustered_89_9995_cap() -> None:
+    """AUDIT-V2110 P2-2: validate() rejects forged wrong-azimuth corrected_axes_lps & solves 89.9995 deg clustered cap."""
+    # (a) Forged opposite-azimuth corrected_axes_lps on non-support site rejected by BOTH validate() & diagnostics().
+    s_clk = [
+        MultiUnitSiteSpec("C0", (-10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 20.0, 180.0), abutment_angle_deg=0.0),
+        MultiUnitSiteSpec("C1", (10.0, 0.0, 0.0), _cone_axis_deg((0.0, 0.0, 1.0), 20.0, 0.0), abutment_angle_deg=0.0),
+        MultiUnitSiteSpec("C2", (0.0, 10.0, 0.0), (0.0, 0.0, 1.0), abutment_angle_deg=10.0, abutment_rotation_dir_lps=(1.0, 0.0, 0.0)),
+    ]
+    thr_clk = _default_test_thresholds(max_pairwise_divergence_deg=50.0, max_draw_path_deviation_deg=25.0)
+    qc_clk = evaluate_multi_unit_passive_fit_qc(s_clk, thresholds=thr_clk, optimize_mua_angles=False)
+    forged = deepcopy(qc_clk)
+    object.__setattr__(
+        forged,
+        "corrected_axes_lps",
+        (qc_clk.corrected_axes_lps[0], qc_clk.corrected_axes_lps[1], _cone_axis_deg((0.0, 0.0, 1.0), 10.0, 180.0)),
+    )
+    with pytest.raises(PassiveFitQCError):
+        forged.validate()
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(forged)
+
+    # (b) Clustered < 90 deg near-hemisphere cap (89.9995 deg) solves via pole-free 3D normal circumcenter.
+    eps = math.radians(0.0005)
+    d_ang = math.radians(0.001)
+    ce, se = math.cos(eps), math.sin(eps)
+    s_cl = [
+        MultiUnitSiteSpec("CL0", (0.0, 0.0, 0.0), (ce, 0.0, se)),
+        MultiUnitSiteSpec("CL1", (10.0, 0.0, 0.0), (-ce * math.cos(d_ang), ce * math.sin(d_ang), se)),
+        MultiUnitSiteSpec("CL2", (20.0, 0.0, 0.0), (-ce * math.cos(d_ang), -ce * math.sin(d_ang), se)),
+    ]
+    thr_wide = PassiveFitThresholds(179.9999, 89.9999, 0.0, 30.0, 3.0)
+    qc_cl = evaluate_multi_unit_passive_fit_qc(s_cl, thresholds=thr_wide, optimize_mua_angles=False)
+    assert qc_cl.status == PASSIVE_FIT_STATUS_PASS
+    assert qc_cl.max_draw_path_deviation_deg == pytest.approx(89.9995, abs=1e-11)
+    rot, trans, _ = _rigid_se3_1000mm(1401)
+    qc_cl_se3 = evaluate_multi_unit_passive_fit_qc(
+        _transform_sites(s_cl, rot, trans), thresholds=thr_wide, optimize_mua_angles=False
+    )
+    # Rotating a 0.001 deg-wide clustered triplet in float64 has condition number ~1/1.7e-5 (~1e-10 deg).
+    assert qc_cl_se3.max_draw_path_deviation_deg == pytest.approx(89.9995, abs=1e-9)

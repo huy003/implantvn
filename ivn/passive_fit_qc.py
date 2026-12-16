@@ -93,7 +93,8 @@ _REAL_SCALAR_TYPES = frozenset(
     }
 )
 
-_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Me", "Mc"})
+_VIET_COMBINING_MARKS = frozenset({0x0300, 0x0301, 0x0302, 0x0303, 0x0306, 0x0309, 0x031B, 0x0323})
 _DASH_MAP = {
     cp: "-"
     for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
@@ -189,9 +190,9 @@ _PHI_MARKER_RE = re.compile(
     r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan"
     r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])(?:dob|bn|mrn|cccd|cmnd|sdt|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
-    r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
-    r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)\d"
+    r"|(?<![^\W\d_])(?:d[\s_./-]*o[\s_./-]*b|bn|mrn|cccd|cmnd|sdt|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])(?:d[\s_./-]*o[\s_./-]*b|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
+    r"|(?:d[\s_./-]*o[\s_./-]*b|mrn|cccd|cmnd|sdt|ssn)\d"
     r")",
     re.IGNORECASE,
 )
@@ -242,6 +243,11 @@ _F06_MAIN_RE = re.compile(
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
+    r"|do[\s_./-]*xam"
+    r"|(?<![^\W\d_])xam[\s_./:-]*\d"
+    r"|bone[\s_./-]*mineral[\s_./-]*density"
+    r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d(?![^\W\d_])"
+    r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d[\s_./:-]*\d"
     r"|misch"
     r"|lekholm"
     r"|zarb"
@@ -283,8 +289,23 @@ def _camel_split(text: str) -> str:
 
 def _fold_diacritics(text: str) -> str:
     nfd = unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Me", "Mc"))
     return stripped.replace("đ", "d").replace("Đ", "D")
+
+
+def _is_latin_or_viet_letter(ch: str) -> bool:
+    """Allow strictly ASCII Latin and Vietnamese Latin letters (blocking Greek/Cyrillic/IPA homoglyphs)."""
+    if not ch.isalpha():
+        return False
+    if ch.isascii():
+        return True
+    nfd = unicodedata.normalize("NFD", ch)
+    if not nfd:
+        return False
+    base = nfd[0]
+    if not ((base.isascii() and base.isalpha()) or base in ("đ", "Đ")):
+        return False
+    return all(unicodedata.category(m) == "Mn" and ord(m) in _VIET_COMBINING_MARKS for m in nfd[1:])
 
 
 def _detect_phi_or_f06(text: str) -> Optional[str]:
@@ -301,6 +322,9 @@ def _detect_phi_or_f06(text: str) -> Optional[str]:
         for ch in norm
     ):
         return "control_or_invisible_char"
+
+    if any(ch.isalpha() and not _is_latin_or_viet_letter(ch) for ch in norm):
+        return "non_latin_or_confusable_script"
 
     split_norm = _camel_split(norm)
     folded = _fold_diacritics(norm)
@@ -354,7 +378,7 @@ def _detect_phi_or_f06(text: str) -> Optional[str]:
 
 
 def _is_allowed_id_char(ch: str) -> bool:
-    return ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
+    return _is_latin_or_viet_letter(ch) or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
 
 
 def _strict_clean_label(value: Any, name: str, *, max_len: int = _MAX_ID_LEN) -> str:
@@ -507,9 +531,27 @@ def _unit3_tuple(raw: Any, name: str, *, exact_tuple_float: bool = False) -> Tup
     return u
 
 
+def _assert_no_class_descriptors(cls: type, expected_fields: frozenset) -> None:
+    """Fail closed if any descriptor/property shadows data fields or __getattribute__ on *cls* MRO."""
+    if cls.__getattribute__ is not object.__getattribute__:
+        raise PassiveFitQCError(f"{cls.__name__}: __getattribute__ bị ghi đè — từ chối fail-closed")
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        base_dict = base.__dict__
+        for fname in expected_fields:
+            if fname in base_dict:
+                attr = base_dict[fname]
+                if hasattr(attr, "__get__") or hasattr(attr, "__set__") or hasattr(attr, "__delete__"):
+                    raise PassiveFitQCError(
+                        f"{cls.__name__}: phát hiện descriptor/property giả mạo trên trường dữ liệu"
+                    )
+
+
 def _verify_exact_inst_dict(obj: Any, cls: type, expected_fields: frozenset) -> None:
     if type(obj) is not cls:
         raise PassiveFitQCError(f"{cls.__name__}: không chấp nhận lớp con hoặc kiểu khác")
+    _assert_no_class_descriptors(cls, expected_fields)
     inst_dict = object.__getattribute__(obj, "__dict__")
     if (
         type(inst_dict) is not dict
@@ -534,7 +576,82 @@ def _angle_rad(u: np.ndarray, v: np.ndarray) -> float:
     return ang
 
 
-def _tilt_axis_toward_target(u: np.ndarray, target: np.ndarray, theta_rad: float) -> np.ndarray:
+def _canonical_intrinsic_frame(
+    units: np.ndarray,
+    primary_axis: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct an SO(3)-covariant & canonical-order-invariant orthonormal frame ``(e0, e1, e2)``."""
+    e0 = primary_axis / float(np.linalg.norm(primary_axis))
+    best_perp: Optional[np.ndarray] = None
+    best_norm = 0.0
+    for idx in range(int(units.shape[0])):
+        ui = units[idx]
+        p = ui - float(np.dot(ui, e0)) * e0
+        pn = float(np.linalg.norm(p))
+        if math.isfinite(pn) and pn > 1e-12 and pn > best_norm + 1e-9:
+            best_norm = pn
+            best_perp = p / pn
+    if best_perp is None:
+        # Degenerate all-collinear parallel cluster: rotationally symmetric fallback.
+        min_idx = int(np.argmin(np.abs(e0)))
+        ref = np.zeros(3, dtype=np.float64)
+        ref[min_idx] = 1.0
+        p = ref - float(np.dot(ref, e0)) * e0
+        best_perp = p / float(np.linalg.norm(p))
+    e1 = best_perp
+    e2_raw = np.cross(e0, e1)
+    e2 = e2_raw / float(np.linalg.norm(e2_raw))
+    return e0, e1, e2
+
+
+def _intrinsic_collinear_tangent(u: np.ndarray, context_units: Optional[np.ndarray]) -> np.ndarray:
+    """SO(3)-covariant tangent perpendicular to *u* derived strictly from canonical *context_units*."""
+    if context_units is not None and int(context_units.shape[0]) >= 2:
+        n_ctx = int(context_units.shape[0])
+        # 1. Prefer normal to the widest non-collinear pair plane (maximizes perpendicular separation on S^2).
+        best_cross: Optional[np.ndarray] = None
+        best_cn = 0.0
+        for i in range(n_ctx):
+            ui = context_units[i]
+            for j in range(i + 1, n_ctx):
+                cr = np.cross(ui, context_units[j])
+                cr_p = cr - float(np.dot(cr, u)) * u
+                cn = float(np.linalg.norm(cr_p))
+                if math.isfinite(cn) and cn > 1e-12 and cn > best_cn + 1e-9:
+                    best_cn = cn
+                    best_cross = cr_p / cn
+        if best_cross is not None:
+            return best_cross
+        # 2. All pairs collinear with u (coplanar great circle): use first non-collinear companion projection.
+        best_proj: Optional[np.ndarray] = None
+        best_pn = 0.0
+        for i in range(n_ctx):
+            p = context_units[i] - float(np.dot(context_units[i], u)) * u
+            pn = float(np.linalg.norm(p))
+            if math.isfinite(pn) and pn > 1e-12 and pn > best_pn + 1e-9:
+                best_pn = pn
+                best_proj = p / pn
+        if best_proj is not None:
+            return best_proj
+
+    # Strictly all-parallel degenerate cluster (rotationally symmetric around u).
+    min_idx = int(np.argmin(np.abs(u)))
+    ref = np.zeros(3, dtype=np.float64)
+    ref[min_idx] = 1.0
+    tangent = ref - float(np.dot(ref, u)) * u
+    t_norm = float(np.linalg.norm(tangent))
+    if not math.isfinite(t_norm) or t_norm <= 0.0:
+        raise PassiveFitQCError("Không thể dựng phương tiếp tuyến cho Multi-Unit Abutment")
+    return tangent / t_norm
+
+
+def _tilt_axis_toward_target(
+    u: np.ndarray,
+    target: np.ndarray,
+    theta_rad: float,
+    *,
+    context_units: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Rotate unit vector *u* strictly toward *target* along their great circle by *theta_rad*."""
     if theta_rad == 0.0:
         return u.copy()
@@ -543,15 +660,9 @@ def _tilt_axis_toward_target(u: np.ndarray, target: np.ndarray, theta_rad: float
     tangent = diff - float(np.dot(diff, u)) * u
     t_norm = float(np.linalg.norm(tangent))
     if not math.isfinite(t_norm) or t_norm <= 1e-15:
-        # target is collinear with u (+u): pick a deterministic unit orthogonal tangent.
-        min_idx = int(np.argmin(np.abs(u)))
-        ref = np.zeros(3, dtype=np.float64)
-        ref[min_idx] = 1.0
-        tangent = ref - float(np.dot(ref, u)) * u
-        t_norm = float(np.linalg.norm(tangent))
-        if not math.isfinite(t_norm) or t_norm <= 0.0:
-            raise PassiveFitQCError("Không thể dựng phương tiếp tuyến cho Multi-Unit Abutment")
-    t_hat = tangent / t_norm
+        t_hat = _intrinsic_collinear_tangent(u, context_units)
+    else:
+        t_hat = tangent / t_norm
     out = math.cos(theta_rad) * u + math.sin(theta_rad) * t_hat
     out_sq = float(np.dot(out, out))
     if not math.isfinite(out_sq) or out_sq <= 0.0:
@@ -586,10 +697,65 @@ def _solve_spherical_minimax_cone(
 ) -> Tuple[np.ndarray, float, Tuple[int, ...]]:
     """Exact deterministic SO(3)-invariant minimum enclosing spherical cap on S^2.
 
-    Enumerates exact 1-point, 2-point midpoints, and 3-point stereographic + equal-chord
-    Newton spherical circumcenters on S^2, certifies KKT primal-dual optimality, and averages
-    any machine-epsilon-tied minimal-support KKT centers for exact permutation symmetry.
+    Uses exact active-set support expansion for ``N > 10`` (with full primal-dual KKT certification
+    over all ``N`` axes and exact ``C(N, 3)`` fallback), enumerating exact 1-, 2-, and 3-point
+    stereographic + pole-free 3D plane-normal + equal-chord Newton spherical circumcenters.
     """
+    n_vec = int(units.shape[0])
+    if n_vec < 2 or units.shape != (n_vec, 3) or not np.all(np.isfinite(units)):
+        raise PassiveFitQCError("Danh sách trục đơn vị không hợp lệ cho bài toán nón minimax")
+
+    if all(np.array_equal(units[i], units[0]) for i in range(1, n_vec)):
+        return units[0].copy(), 0.0, (0,)
+
+    # Fast exact active-set LP-type support expansion for N > 10 (O(N) vs C(N, 3), KKT-certified).
+    if n_vec > 10:
+        dots_all = units @ units.T
+        np.fill_diagonal(dots_all, 2.0)
+        flat_min = int(np.argmin(dots_all))
+        i0, j0 = divmod(flat_min, n_vec)
+        if i0 > j0:
+            i0, j0 = j0, i0
+        active: List[int] = [i0, j0]
+        seen_sets: Set[Tuple[int, ...]] = set()
+        for _ in range(min(n_vec, 20)):
+            key_act = tuple(sorted(active))
+            if key_act in seen_sets:
+                break
+            seen_sets.add(key_act)
+            try:
+                sub_ax, sub_alpha, sub_sup = _solve_spherical_minimax_cone_exact(units[list(key_act)])
+            except PassiveFitQCError:
+                raise
+            minus_n = np.linalg.norm(units - sub_ax[None, :], axis=1)
+            plus_n = np.linalg.norm(units + sub_ax[None, :], axis=1)
+            ang_all = 2.0 * np.arctan2(minus_n, plus_n)
+            k_far = int(np.argmax(ang_all))
+            max_ang = float(ang_all[k_far])
+            if math.isfinite(max_ang) and max_ang < 0.5 * math.pi and max_ang <= sub_alpha + 1e-13:
+                glob_sup = tuple(sorted(key_act[s_i] for s_i in sub_sup))
+                try:
+                    _verify_minimax_cone_kkt(units, sub_ax, max_ang, glob_sup)
+                    return sub_ax, max_ang, glob_sup
+                except PassiveFitQCError:
+                    break
+            if k_far in key_act:
+                break
+            if len(key_act) >= 9:
+                keep = [key_act[s_i] for s_i in sub_sup]
+                if k_far not in keep:
+                    keep.append(k_far)
+                active = sorted(set(keep))
+            else:
+                active = sorted(set(key_act) | {k_far})
+
+    return _solve_spherical_minimax_cone_exact(units)
+
+
+def _solve_spherical_minimax_cone_exact(
+    units: np.ndarray,
+) -> Tuple[np.ndarray, float, Tuple[int, ...]]:
+    """Exact exhaustive 1/2/3-point stereographic + pole-free 3D normal + Newton solver on S^2."""
     n_vec = int(units.shape[0])
     if n_vec < 2 or units.shape != (n_vec, 3) or not np.all(np.isfinite(units)):
         raise PassiveFitQCError("Danh sách trục đơn vị không hợp lệ cho bài toán nón minimax")
@@ -624,159 +790,191 @@ def _solve_spherical_minimax_cone(
             s_mean = ua + ub + uc
             m_len = np.linalg.norm(s_mean, axis=1)
             ok_m = np.isfinite(m_len) & (m_len > _HEMISPHERE_COS_TOL)
-            if not np.any(ok_m):
-                continue
-            pos = np.flatnonzero(ok_m)
-            ua_m, ub_m, uc_m = ua[pos], ub[pos], uc[pos]
-            m_v = s_mean[pos] / m_len[pos, None]
+            used_stereo = np.zeros(len(batch), dtype=bool)
+            if np.any(ok_m):
+                pos = np.flatnonzero(ok_m)
+                ua_m, ub_m, uc_m = ua[pos], ub[pos], uc[pos]
+                m_v = s_mean[pos] / m_len[pos, None]
 
-            min_col = np.argmin(np.abs(m_v), axis=1)
-            ref = np.zeros_like(m_v)
-            ref[np.arange(len(m_v)), min_col] = 1.0
-            e1_raw = ref - np.einsum("ij,ij->i", ref, m_v)[:, None] * m_v
-            e1 = e1_raw / np.linalg.norm(e1_raw, axis=1)[:, None]
-            e2_raw = np.cross(m_v, e1)
-            e2 = e2_raw / np.linalg.norm(e2_raw, axis=1)[:, None]
+                min_col = np.argmin(np.abs(m_v), axis=1)
+                ref = np.zeros_like(m_v)
+                ref[np.arange(len(m_v)), min_col] = 1.0
+                e1_raw = ref - np.einsum("ij,ij->i", ref, m_v)[:, None] * m_v
+                e1 = e1_raw / np.linalg.norm(e1_raw, axis=1)[:, None]
+                e2_raw = np.cross(m_v, e1)
+                e2 = e2_raw / np.linalg.norm(e2_raw, axis=1)[:, None]
 
-            den_a = 1.0 + np.einsum("ij,ij->i", ua_m, m_v)
-            den_b = 1.0 + np.einsum("ij,ij->i", ub_m, m_v)
-            den_c = 1.0 + np.einsum("ij,ij->i", uc_m, m_v)
-            ok_den = (
-                np.isfinite(den_a)
-                & np.isfinite(den_b)
-                & np.isfinite(den_c)
-                & (den_a > _HEMISPHERE_COS_TOL)
-                & (den_b > _HEMISPHERE_COS_TOL)
-                & (den_c > _HEMISPHERE_COS_TOL)
-            )
-            if not np.any(ok_den):
-                continue
-            d_idx = np.flatnonzero(ok_den)
-            pos = pos[d_idx]
-            ua_m, ub_m, uc_m = ua_m[d_idx], ub_m[d_idx], uc_m[d_idx]
-            m_v, e1, e2 = m_v[d_idx], e1[d_idx], e2[d_idx]
-            den_a, den_b, den_c = den_a[d_idx], den_b[d_idx], den_c[d_idx]
+                den_a = 1.0 + np.einsum("ij,ij->i", ua_m, m_v)
+                den_b = 1.0 + np.einsum("ij,ij->i", ub_m, m_v)
+                den_c = 1.0 + np.einsum("ij,ij->i", uc_m, m_v)
+                ok_den = (
+                    np.isfinite(den_a)
+                    & np.isfinite(den_b)
+                    & np.isfinite(den_c)
+                    & (den_a > _HEMISPHERE_COS_TOL)
+                    & (den_b > _HEMISPHERE_COS_TOL)
+                    & (den_c > _HEMISPHERE_COS_TOL)
+                )
+                if np.any(ok_den):
+                    d_idx = np.flatnonzero(ok_den)
+                    pos = pos[d_idx]
+                    ua_m, ub_m, uc_m = ua_m[d_idx], ub_m[d_idx], uc_m[d_idx]
+                    m_v, e1, e2 = m_v[d_idx], e1[d_idx], e2[d_idx]
+                    den_a, den_b, den_c = den_a[d_idx], den_b[d_idx], den_c[d_idx]
 
-            da = ua_m - m_v
-            db = ub_m - m_v
-            dc = uc_m - m_v
-            xa = np.einsum("ij,ij->i", da, e1) / den_a
-            ya = np.einsum("ij,ij->i", da, e2) / den_a
-            xb = np.einsum("ij,ij->i", db, e1) / den_b
-            yb = np.einsum("ij,ij->i", db, e2) / den_b
-            xc = np.einsum("ij,ij->i", dc, e1) / den_c
-            yc = np.einsum("ij,ij->i", dc, e2) / den_c
+                    da = ua_m - m_v
+                    db = ub_m - m_v
+                    dc = uc_m - m_v
+                    xa = np.einsum("ij,ij->i", da, e1) / den_a
+                    ya = np.einsum("ij,ij->i", da, e2) / den_a
+                    xb = np.einsum("ij,ij->i", db, e1) / den_b
+                    yb = np.einsum("ij,ij->i", db, e2) / den_b
+                    xc = np.einsum("ij,ij->i", dc, e1) / den_c
+                    yc = np.einsum("ij,ij->i", dc, e2) / den_c
 
-            ax_2d = xb - xa
-            ay_2d = yb - ya
-            bx_2d = xc - xa
-            by_2d = yc - ya
-            a2 = ax_2d * ax_2d + ay_2d * ay_2d
-            b2 = bx_2d * bx_2d + by_2d * by_2d
-            det = 2.0 * (ax_2d * by_2d - ay_2d * bx_2d)
-            tri_scale = np.sqrt(a2 * b2)
-            ok_tri = (
-                np.isfinite(det)
-                & np.isfinite(tri_scale)
-                & (tri_scale > 0.0)
-                & (np.abs(det) > 1e-12 * tri_scale)
-            )
-            if not np.any(ok_tri):
-                continue
-            t_idx = np.flatnonzero(ok_tri)
-            pos = pos[t_idx]
-            ua_v, ub_v, uc_v = ua_m[t_idx], ub_m[t_idx], uc_m[t_idx]
-            m_v, e1, e2 = m_v[t_idx], e1[t_idx], e2[t_idx]
-            xa_v, ya_v = xa[t_idx], ya[t_idx]
-            ax_v, ay_v = ax_2d[t_idx], ay_2d[t_idx]
-            bx_v, by_v = bx_2d[t_idx], by_2d[t_idx]
-            a2_v, b2_v, det_v = a2[t_idx], b2[t_idx], det[t_idx]
+                    ax_2d = xb - xa
+                    ay_2d = yb - ya
+                    bx_2d = xc - xa
+                    by_2d = yc - ya
+                    a2 = ax_2d * ax_2d + ay_2d * ay_2d
+                    b2 = bx_2d * bx_2d + by_2d * by_2d
+                    det = 2.0 * (ax_2d * by_2d - ay_2d * bx_2d)
+                    tri_scale = np.sqrt(a2 * b2)
+                    ok_tri = (
+                        np.isfinite(det)
+                        & np.isfinite(tri_scale)
+                        & (tri_scale > 0.0)
+                        & (np.abs(det) > 1e-12 * tri_scale)
+                    )
+                    if np.any(ok_tri):
+                        t_idx = np.flatnonzero(ok_tri)
+                        pos = pos[t_idx]
+                        ua_v, ub_v, uc_v = ua_m[t_idx], ub_m[t_idx], uc_m[t_idx]
+                        m_v, e1, e2 = m_v[t_idx], e1[t_idx], e2[t_idx]
+                        xa_v, ya_v = xa[t_idx], ya[t_idx]
+                        ax_v, ay_v = ax_2d[t_idx], ay_2d[t_idx]
+                        bx_v, by_v = bx_2d[t_idx], by_2d[t_idx]
+                        a2_v, b2_v, det_v = a2[t_idx], b2[t_idx], det[t_idx]
 
-            ux = (a2_v * by_v - b2_v * ay_v) / det_v
-            uy = (b2_v * ax_v - a2_v * bx_v) / det_v
-            cx = xa_v + ux
-            cy = ya_v + uy
-            r2_circ = ux * ux + uy * uy
-            q = (cx * cx + cy * cy) - r2_circ
-            one_plus_q = 1.0 + q
-            one_minus_q = 1.0 - q
-            c_raw = (2.0 * cx)[:, None] * e1 + (2.0 * cy)[:, None] * e2 + one_minus_q[:, None] * m_v
-            c_len = np.linalg.norm(c_raw, axis=1)
-            ok_cap = (
-                np.isfinite(c_len)
-                & np.isfinite(one_plus_q)
-                & (c_len > 0.0)
-                & (one_plus_q > _HEMISPHERE_COS_TOL * c_len)
-            )
-            if not np.any(ok_cap):
-                continue
-            v_idx = np.flatnonzero(ok_cap)
-            pos = pos[v_idx]
-            ua_v, ub_v, uc_v = ua_v[v_idx], ub_v[v_idx], uc_v[v_idx]
-            m_v = m_v[v_idx]
-            c_cur = c_raw[v_idx] / c_len[v_idx, None]
+                        ux = (a2_v * by_v - b2_v * ay_v) / det_v
+                        uy = (b2_v * ax_v - a2_v * bx_v) / det_v
+                        cx = xa_v + ux
+                        cy = ya_v + uy
+                        r2_circ = ux * ux + uy * uy
+                        q = (cx * cx + cy * cy) - r2_circ
+                        one_plus_q = 1.0 + q
+                        one_minus_q = 1.0 - q
+                        c_raw = (2.0 * cx)[:, None] * e1 + (2.0 * cy)[:, None] * e2 + one_minus_q[:, None] * m_v
+                        c_len = np.linalg.norm(c_raw, axis=1)
+                        ok_cap = (
+                            np.isfinite(c_len)
+                            & np.isfinite(one_plus_q)
+                            & (c_len > 0.0)
+                            & (one_plus_q > _HEMISPHERE_COS_TOL * c_len)
+                        )
+                        if np.any(ok_cap):
+                            v_idx = np.flatnonzero(ok_cap)
+                            pos = pos[v_idx]
+                            ua_v, ub_v, uc_v = ua_v[v_idx], ub_v[v_idx], uc_v[v_idx]
+                            m_v = m_v[v_idx]
+                            c_cur = c_raw[v_idx] / c_len[v_idx, None]
 
-            for _ in range(2):
-                da_c = ua_v - c_cur
-                db_c = ub_v - c_cur
-                dc_c = uc_v - c_cur
-                la = np.linalg.norm(da_c, axis=1)
-                lb = np.linalg.norm(db_c, axis=1)
-                lc = np.linalg.norm(dc_c, axis=1)
-                r1 = lb - la
-                r2 = lc - la
-                err0 = np.maximum(np.abs(r1), np.abs(r2))
-                active = np.isfinite(err0) & (err0 > 1e-16) & (la > 0.0) & (lb > 0.0) & (lc > 0.0)
-                if not np.any(active):
-                    break
-                ai = np.flatnonzero(active)
-                c_a = c_cur[ai]
-                wa = da_c[ai] / la[ai, None]
-                wb = db_c[ai] / lb[ai, None]
-                wc = dc_c[ai] / lc[ai, None]
-                min_c = np.argmin(np.abs(c_a), axis=1)
-                ref_c = np.zeros_like(c_a)
-                ref_c[np.arange(len(c_a)), min_c] = 1.0
-                t1_r = ref_c - np.einsum("ij,ij->i", ref_c, c_a)[:, None] * c_a
-                t1 = t1_r / np.linalg.norm(t1_r, axis=1)[:, None]
-                t2_r = np.cross(c_a, t1)
-                t2 = t2_r / np.linalg.norm(t2_r, axis=1)[:, None]
-                g1 = wb - wa
-                g2 = wc - wa
-                j11 = np.einsum("ij,ij->i", g1, t1)
-                j12 = np.einsum("ij,ij->i", g1, t2)
-                j21 = np.einsum("ij,ij->i", g2, t1)
-                j22 = np.einsum("ij,ij->i", g2, t2)
-                jdet = j11 * j22 - j12 * j21
-                ok_j = np.isfinite(jdet) & (np.abs(jdet) > 1e-12)
-                if not np.any(ok_j):
-                    break
-                ji = np.flatnonzero(ok_j)
-                sub_ai = ai[ji]
-                a1 = (j22[ji] * r1[sub_ai] - j12[ji] * r2[sub_ai]) / jdet[ji]
-                a2_step = (-j21[ji] * r1[sub_ai] + j11[ji] * r2[sub_ai]) / jdet[ji]
-                c_try_raw = c_a[ji] + a1[:, None] * t1[ji] + a2_step[:, None] * t2[ji]
-                c_try_len = np.linalg.norm(c_try_raw, axis=1)
-                ok_try = np.isfinite(c_try_len) & (c_try_len > 0.0)
-                if not np.any(ok_try):
-                    break
-                ti = np.flatnonzero(ok_try)
-                sub_idx = sub_ai[ti]
-                c_try = c_try_raw[ti] / c_try_len[ti, None]
-                la_n = np.linalg.norm(ua_v[sub_idx] - c_try, axis=1)
-                lb_n = np.linalg.norm(ub_v[sub_idx] - c_try, axis=1)
-                lc_n = np.linalg.norm(uc_v[sub_idx] - c_try, axis=1)
-                err_n = np.maximum(np.abs(lb_n - la_n), np.abs(lc_n - la_n))
-                dot_m = np.einsum("ij,ij->i", c_try, m_v[sub_idx])
-                improve = np.all(np.isfinite(c_try), axis=1) & (dot_m > 0.0) & (err_n < err0[sub_idx])
-                if np.any(improve):
-                    c_cur[sub_idx[improve]] = c_try[improve]
+                            for _ in range(2):
+                                da_c = ua_v - c_cur
+                                db_c = ub_v - c_cur
+                                dc_c = uc_v - c_cur
+                                la = np.linalg.norm(da_c, axis=1)
+                                lb = np.linalg.norm(db_c, axis=1)
+                                lc = np.linalg.norm(dc_c, axis=1)
+                                r1 = lb - la
+                                r2 = lc - la
+                                err0 = np.maximum(np.abs(r1), np.abs(r2))
+                                active = np.isfinite(err0) & (err0 > 1e-16) & (la > 0.0) & (lb > 0.0) & (lc > 0.0)
+                                if not np.any(active):
+                                    break
+                                ai = np.flatnonzero(active)
+                                c_a = c_cur[ai]
+                                wa = da_c[ai] / la[ai, None]
+                                wb = db_c[ai] / lb[ai, None]
+                                wc = dc_c[ai] / lc[ai, None]
+                                min_c = np.argmin(np.abs(c_a), axis=1)
+                                ref_c = np.zeros_like(c_a)
+                                ref_c[np.arange(len(c_a)), min_c] = 1.0
+                                t1_r = ref_c - np.einsum("ij,ij->i", ref_c, c_a)[:, None] * c_a
+                                t1 = t1_r / np.linalg.norm(t1_r, axis=1)[:, None]
+                                t2_r = np.cross(c_a, t1)
+                                t2 = t2_r / np.linalg.norm(t2_r, axis=1)[:, None]
+                                g1 = wb - wa
+                                g2 = wc - wa
+                                j11 = np.einsum("ij,ij->i", g1, t1)
+                                j12 = np.einsum("ij,ij->i", g1, t2)
+                                j21 = np.einsum("ij,ij->i", g2, t1)
+                                j22 = np.einsum("ij,ij->i", g2, t2)
+                                jdet = j11 * j22 - j12 * j21
+                                ok_j = np.isfinite(jdet) & (np.abs(jdet) > 1e-12)
+                                if not np.any(ok_j):
+                                    break
+                                ji = np.flatnonzero(ok_j)
+                                sub_ai = ai[ji]
+                                a1 = (j22[ji] * r1[sub_ai] - j12[ji] * r2[sub_ai]) / jdet[ji]
+                                a2_step = (-j21[ji] * r1[sub_ai] + j11[ji] * r2[sub_ai]) / jdet[ji]
+                                c_try_raw = c_a[ji] + a1[:, None] * t1[ji] + a2_step[:, None] * t2[ji]
+                                c_try_len = np.linalg.norm(c_try_raw, axis=1)
+                                ok_try = np.isfinite(c_try_len) & (c_try_len > 0.0)
+                                if not np.any(ok_try):
+                                    break
+                                ti = np.flatnonzero(ok_try)
+                                sub_idx = sub_ai[ti]
+                                c_try = c_try_raw[ti] / c_try_len[ti, None]
+                                la_n = np.linalg.norm(ua_v[sub_idx] - c_try, axis=1)
+                                lb_n = np.linalg.norm(ub_v[sub_idx] - c_try, axis=1)
+                                lc_n = np.linalg.norm(uc_v[sub_idx] - c_try, axis=1)
+                                err_n = np.maximum(np.abs(lb_n - la_n), np.abs(lc_n - la_n))
+                                dot_m = np.einsum("ij,ij->i", c_try, m_v[sub_idx])
+                                improve = np.all(np.isfinite(c_try), axis=1) & (dot_m > 0.0) & (err_n < err0[sub_idx])
+                                if np.any(improve):
+                                    c_cur[sub_idx[improve]] = c_try[improve]
 
-            for local_k, orig_pos in enumerate(pos.tolist()):
-                ax = c_cur[local_k]
-                if np.all(np.isfinite(ax)):
-                    cand_axes.append(ax)
-                    cand_supports.append(batch[orig_pos])
+                            for local_k, orig_pos in enumerate(pos.tolist()):
+                                ax = c_cur[local_k]
+                                if np.all(np.isfinite(ax)):
+                                    cand_axes.append(ax)
+                                    cand_supports.append(batch[orig_pos])
+                                    used_stereo[orig_pos] = True
+
+            # P2-2(b): Pole-free exact 3D plane-normal circumcenter (ub - ua) x (uc - ua) fallback
+            # rescues clustered near-hemisphere triplets (e.g. 89.9995 deg) where stereographic den_a < 1e-9.
+            rem_idx = np.flatnonzero(~used_stereo)
+            if len(rem_idx) > 0:
+                ua_r, ub_r, uc_r = ua[rem_idx], ub[rem_idx], uc[rem_idx]
+                cross_n = np.cross(ub_r - ua_r, uc_r - ua_r)
+                cn_len = np.linalg.norm(cross_n, axis=1)
+                ok_cn = np.isfinite(cn_len) & (cn_len > 1e-24)
+                if np.any(ok_cn):
+                    ci = np.flatnonzero(ok_cn)
+                    rem_ok = rem_idx[ci]
+                    c_dir = cross_n[ci] / cn_len[ci, None]
+                    dot_a = np.einsum("ij,ij->i", c_dir, ua_r[ci])
+                    dot_b = np.einsum("ij,ij->i", c_dir, ub_r[ci])
+                    dot_c = np.einsum("ij,ij->i", c_dir, uc_r[ci])
+                    sign_flip = np.where(dot_a < 0.0, -1.0, 1.0)
+                    c_dir = c_dir * sign_flip[:, None]
+                    dot_a = dot_a * sign_flip
+                    dot_b = dot_b * sign_flip
+                    dot_c = dot_c * sign_flip
+                    ok_hemi = (
+                        np.isfinite(dot_a)
+                        & np.isfinite(dot_b)
+                        & np.isfinite(dot_c)
+                        & (dot_a > _HEMISPHERE_COS_TOL)
+                        & (dot_b > _HEMISPHERE_COS_TOL)
+                        & (dot_c > _HEMISPHERE_COS_TOL)
+                    )
+                    for local_k in np.flatnonzero(ok_hemi).tolist():
+                        ax = c_dir[local_k]
+                        if np.all(np.isfinite(ax)):
+                            cand_axes.append(ax)
+                            cand_supports.append(batch[int(rem_ok[local_k])])
 
     if not cand_axes:
         raise PassiveFitQCError(
@@ -957,13 +1155,13 @@ def _evaluate_draw_candidate(
     angle_choices_deg: Sequence[Tuple[float, ...]],
     seed_draw: np.ndarray,
 ) -> Optional[Tuple[float, float, float, np.ndarray, Tuple[float, ...], np.ndarray, Tuple[int, ...]]]:
-    """Run alternating exact spherical minimax fixed-point from *seed_draw*."""
+    """Run alternating exact spherical minimax fixed-point from *seed_draw* (expects canonical site order)."""
     n = int(raw_units.shape[0])
     cur_draw = seed_draw.copy()
     seen_angles: Set[Tuple[float, ...]] = set()
     best: Optional[Tuple[float, float, float, np.ndarray, Tuple[float, ...], np.ndarray, Tuple[int, ...]]] = None
 
-    for _ in range(8):
+    for _ in range(12):
         chosen_deg: List[float] = []
         corr_list: List[np.ndarray] = []
         for i in range(n):
@@ -977,7 +1175,9 @@ def _evaluate_draw_candidate(
                     best_th = th
                     best_res = res
             chosen_deg.append(best_th)
-            corr_list.append(_tilt_axis_toward_target(raw_units[i], cur_draw, math.radians(best_th)))
+            corr_list.append(
+                _tilt_axis_toward_target(raw_units[i], cur_draw, math.radians(best_th), context_units=raw_units)
+            )
 
         chosen_tup = tuple(chosen_deg)
         corr_units = np.asarray(corr_list, dtype=np.float64)
@@ -995,13 +1195,19 @@ def _evaluate_draw_candidate(
                 abs(cap_half_rad - best[0]) <= 1e-12
                 and (
                     cand_tuple[1] < best[1] - 1e-12
-                    or (abs(cand_tuple[1] - best[1]) <= 1e-12 and sum_mua < best[2] - 1e-12)
+                    or (
+                        abs(cand_tuple[1] - best[1]) <= 1e-12
+                        and (
+                            sum_mua < best[2] - 1e-12
+                            or (abs(sum_mua - best[2]) <= 1e-12 and chosen_tup < best[4])
+                        )
+                    )
                 )
             )
         ):
             best = cand_tuple
 
-        if chosen_tup in seen_angles:
+        if chosen_tup in seen_angles and _angle_rad(cap_axis, cur_draw) <= 1e-12:
             break
         seen_angles.add(chosen_tup)
         cur_draw = cap_axis
@@ -1009,87 +1215,266 @@ def _evaluate_draw_candidate(
     return best
 
 
+def _score_draw_axes_vectorized(
+    cand_axes: np.ndarray,
+    raw_units: np.ndarray,
+    angle_arrays_deg: Sequence[np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fast O(|D|*N*K) vectorized evaluation of f(d) = max_i min_{a in A_i} |angle(u_i, d) - a|."""
+    minus_n = np.linalg.norm(cand_axes[:, None, :] - raw_units[None, :, :], axis=2)
+    plus_n = np.linalg.norm(cand_axes[:, None, :] + raw_units[None, :, :], axis=2)
+    ang_deg = np.degrees(2.0 * np.arctan2(minus_n, plus_n))  # (M, N)
+    m_cnt, n_sites = ang_deg.shape
+    max_res = np.zeros(m_cnt, dtype=np.float64)
+    sum_mua = np.zeros(m_cnt, dtype=np.float64)
+    for i in range(n_sites):
+        a_arr = angle_arrays_deg[i]
+        diffs = np.abs(ang_deg[:, i : i + 1] - a_arr[None, :])  # (M, K_i)
+        best_idx = np.argmin(diffs, axis=1)
+        res_i = diffs[np.arange(m_cnt), best_idx]
+        max_res = np.maximum(max_res, res_i)
+        sum_mua += a_arr[best_idx]
+    return max_res, sum_mua
+
+
+def _refine_seed_on_sphere(
+    seed: np.ndarray,
+    raw_units: np.ndarray,
+    angle_arrays_deg: Sequence[np.ndarray],
+    e1_ref: np.ndarray,
+    e2_ref: np.ndarray,
+) -> np.ndarray:
+    """SO(3)-covariant polar pattern refinement minimizing max_i min_{a in A_i} |angle(u_i, d) - a| on S^2."""
+    cur = seed / float(np.linalg.norm(seed))
+    cur_res, cur_sum = _score_draw_axes_vectorized(cur[None, :], raw_units, angle_arrays_deg)
+    best_r = float(cur_res[0])
+    best_s = float(cur_sum[0])
+    n_az = 8
+    az_cos = np.cos(np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False))
+    az_sin = np.sin(np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False))
+
+    step_deg = 4.0
+    for _ in range(18):
+        # Project intrinsic SO(3)-covariant reference basis onto cur^perp
+        t1 = e1_ref - float(np.dot(e1_ref, cur)) * cur
+        n1 = float(np.linalg.norm(t1))
+        if n1 <= 1e-6:
+            t1 = e2_ref - float(np.dot(e2_ref, cur)) * cur
+            n1 = float(np.linalg.norm(t1))
+        if n1 <= 1e-12:
+            break
+        t1 = t1 / n1
+        t2 = np.cross(cur, t1)
+        t2 = t2 / float(np.linalg.norm(t2))
+
+        st_rad = math.radians(step_deg)
+        cs, sn = math.cos(st_rad), math.sin(st_rad)
+        dirs = az_cos[:, None] * t1[None, :] + az_sin[:, None] * t2[None, :]
+        probes = cs * cur[None, :] + sn * dirs
+        probes = probes / np.linalg.norm(probes, axis=1, keepdims=True)
+        p_res, p_sum = _score_draw_axes_vectorized(probes, raw_units, angle_arrays_deg)
+
+        improved = False
+        best_k = -1
+        for k in range(n_az):
+            rk, sk = float(p_res[k]), float(p_sum[k])
+            if rk < best_r - 1e-12 or (abs(rk - best_r) <= 1e-12 and sk < best_s - 1e-12):
+                best_r = rk
+                best_s = sk
+                best_k = k
+                improved = True
+        if improved and best_k >= 0:
+            cur = probes[best_k]
+        else:
+            step_deg *= 0.45
+            if step_deg < 1e-5:
+                break
+    return cur
+
+
+def _select_angle_samples(choices: Tuple[float, ...], cap: int = 5) -> Tuple[float, ...]:
+    if len(choices) <= cap:
+        return choices
+    idxs = sorted({int(round(k * (len(choices) - 1) / float(cap - 1))) for k in range(cap)})
+    return tuple(choices[idx] for idx in idxs)
+
+
 def _optimize_mua_and_draw_path(
     raw_units: np.ndarray,
     angle_choices_deg: Sequence[Tuple[float, ...]],
     uncorr_draw: np.ndarray,
 ) -> Tuple[np.ndarray, float, Tuple[float, ...], np.ndarray, Tuple[int, ...]]:
-    """Exact SO(3)-invariant & site-permutation-invariant MUA + spherical minimax draw-path solver."""
-    base_sol = _evaluate_draw_candidate(raw_units, angle_choices_deg, uncorr_draw)
-    if base_sol is None:
-        raise PassiveFitQCError("Không tồn tại cấu hình bù góc MUA nằm trong bán cầu mở")
-
+    """Exact fast SO(3)-invariant & canonical-order-invariant MUA + spherical minimax draw-path solver."""
     n = int(raw_units.shape[0])
-    # Generate symmetric in-plane geodesic offset seeds sin(phi_j)*u_i + sin(phi_i)*u_j
-    # (100% commutative under i <-> j and 100% SO(3)-covariant) for heterogeneous MUA catalogs.
-    extra_sols: List[Tuple[float, float, float, float, np.ndarray, Tuple[float, ...], np.ndarray, Tuple[int, ...]]] = []
+    uncorr_half_rad = max(_angle_rad(raw_units[i], uncorr_draw) for i in range(n))
+    # Already-parallel micro-cone (< 1e-6 rad) with straight 0 deg MUA available: keep exact straight solution
+    # (never place angulated MUAs to chase sub-nanoradian spherical curvature contraction).
+    if uncorr_half_rad < 1e-6 and all(
+        any(abs(a) <= 1e-12 for a in choices) for choices in angle_choices_deg
+    ):
+        cap_ax, cap_half, cap_sup = _solve_spherical_minimax_cone(raw_units)
+        return cap_ax, cap_half, tuple(0.0 for _ in range(n)), raw_units.copy(), cap_sup
+
+    angle_arrays_deg = [np.asarray(ch, dtype=np.float64) for ch in angle_choices_deg]
+    e0, e1, e2 = _canonical_intrinsic_frame(raw_units, uncorr_draw)
+
+    # 1. Build bounded SO(3)-covariant & canonical-order-invariant candidate seed pool.
+    analytic_seeds: List[np.ndarray] = [uncorr_draw.copy()]
     for i in range(n):
+        analytic_seeds.append(raw_units[i].copy())
+
+    # Select up to 12 representative sites (highest angular spread + canonical order) for analytic pair seeds.
+    if n <= 12:
+        pair_site_idx = list(range(n))
+    else:
+        raw_devs = np.asarray([_angle_rad(raw_units[i], uncorr_draw) for i in range(n)], dtype=np.float64)
+        top_idx = sorted(range(n), key=lambda i: (-round(float(raw_devs[i]), 9), i))[:12]
+        pair_site_idx = sorted(top_idx)
+
+    for a_pos in range(len(pair_site_idx)):
+        i = pair_site_idx[a_pos]
         ui = raw_units[i]
-        for j in range(i + 1, n):
+        ch_i = _select_angle_samples(angle_choices_deg[i], cap=4)
+        for b_pos in range(a_pos + 1, len(pair_site_idx)):
+            j = pair_site_idx[b_pos]
             uj = raw_units[j]
             delta = _angle_rad(ui, uj)
-            if delta <= 1e-12:
+            if delta <= 1e-12 or abs(math.sin(delta)) <= 1e-12:
                 continue
-            sin_d = math.sin(delta)
-            if abs(sin_d) <= 1e-12:
-                continue
-            for th_i_deg in angle_choices_deg[i]:
+            ch_j = _select_angle_samples(angle_choices_deg[j], cap=4)
+            # In-plane geodesic offset seeds + exact 3D spherical circle-circle intersection seeds.
+            cos_d = float(np.dot(ui, uj))
+            sin_d2 = max(0.0, 1.0 - cos_d * cos_d)
+            cr_ij = np.cross(ui, uj) if sin_d2 > 1e-24 else None
+            for th_i_deg in ch_i:
                 th_i = math.radians(th_i_deg)
-                for th_j_deg in angle_choices_deg[j]:
+                ci = math.cos(th_i)
+                for th_j_deg in ch_j:
                     th_j = math.radians(th_j_deg)
+                    cj = math.cos(th_j)
                     phi_i = 0.5 * (delta + th_i - th_j)
                     phi_j = 0.5 * (delta + th_j - th_i)
-                    # Commutative addition in IEEE-754 ensures bit-identical seed under (i, j) swap.
-                    w_i = math.sin(phi_j)
-                    w_j = math.sin(phi_i)
-                    seed_raw = (w_i * ui + w_j * uj) if i < j else (w_j * uj + w_i * ui)
+                    seed_raw = math.sin(phi_j) * ui + math.sin(phi_i) * uj
                     sn = float(np.linalg.norm(seed_raw))
-                    if not math.isfinite(sn) or sn <= _HEMISPHERE_COS_TOL:
-                        continue
-                    seed = seed_raw / sn
-                    if float(np.dot(seed, uncorr_draw)) <= _HEMISPHERE_COS_TOL:
-                        continue
-                    sol = _evaluate_draw_candidate(raw_units, angle_choices_deg, seed)
-                    if sol is not None:
-                        dist_uncorr = _angle_rad(sol[3], uncorr_draw)
-                        extra_sols.append(
-                            (sol[0], sol[1], sol[2], dist_uncorr, sol[3], sol[4], sol[5], sol[6])
-                        )
+                    if math.isfinite(sn) and sn > _HEMISPHERE_COS_TOL:
+                        sd = seed_raw / sn
+                        if float(np.dot(sd, uncorr_draw)) > _HEMISPHERE_COS_TOL:
+                            analytic_seeds.append(sd)
+                    # Exact 3D intersection of spherical circles angle(u_i, d) == th_i & angle(u_j, d) == th_j:
+                    if cr_ij is not None and sin_d2 > 1e-18 and abs(th_i - th_j) < delta - 1e-12 < th_i + th_j:
+                        p_c = (ci - cos_d * cj) / sin_d2
+                        q_c = (cj - cos_d * ci) / sin_d2
+                        inplane = p_c * ui + q_c * uj
+                        rem_sq = 1.0 - float(np.dot(inplane, inplane))
+                        if rem_sq > 1e-18:
+                            r_scale = math.sqrt(rem_sq / sin_d2)
+                            for sgn in (1.0, -1.0):
+                                sd_cc = inplane + (sgn * r_scale) * cr_ij
+                                sn_cc = float(np.linalg.norm(sd_cc))
+                                if math.isfinite(sn_cc) and sn_cc > _HEMISPHERE_COS_TOL:
+                                    sd_cc = sd_cc / sn_cc
+                                    if float(np.dot(sd_cc, uncorr_draw)) > _HEMISPHERE_COS_TOL:
+                                        analytic_seeds.append(sd_cc)
 
-    best_half, best_pair, best_sum, best_axis, best_angles, best_corr, best_sup = base_sol
-    if extra_sols:
-        # Sort candidates by (half_rad, pair_rad, sum_mua, dist_to_uncorr) and accept ONLY when
-        # the global optimum has a unique draw axis (rejecting symmetry-breaking non-unique ties).
-        extra_sols.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-        top = extra_sols[0]
-        improves_base = (
-            top[0] < best_half - 1e-11
-            or (
-                abs(top[0] - best_half) <= 1e-11
-                and (
-                    top[1] < best_pair - 1e-11
-                    or (abs(top[1] - best_pair) <= 1e-11 and top[2] < best_sum - 1e-11)
-                )
-            )
+    # Intrinsic SO(3)-covariant spherical polar lattice around uncorr_draw (captures 3-site & out-of-plane optima).
+    lattice_seeds: List[np.ndarray] = []
+    uncorr_half_deg = math.degrees(uncorr_half_rad)
+    max_ring_deg = min(80.0, max(35.0, uncorr_half_deg + 25.0))
+    for r_deg in np.linspace(2.0, max_ring_deg, 10):
+        rr = math.radians(float(r_deg))
+        cr, sr = math.cos(rr), math.sin(rr)
+        for az_k in range(16):
+            az = 2.0 * math.pi * float(az_k) / 16.0
+            sd = cr * e0 + sr * (math.cos(az) * e1 + math.sin(az) * e2)
+            lattice_seeds.append(sd / float(np.linalg.norm(sd)))
+
+    # 2. Vectorized O(|D|*N*K) screening (milliseconds even at N=64, K=32).
+    n_analytic = len(analytic_seeds)
+    seed_arr = np.asarray(analytic_seeds + lattice_seeds, dtype=np.float64)
+    scr_res, scr_sum = _score_draw_axes_vectorized(seed_arr, raw_units, angle_arrays_deg)
+    scr_dist = np.asarray([_angle_rad(seed_arr[k], uncorr_draw) for k in range(len(seed_arr))], dtype=np.float64)
+
+    order = sorted(
+        range(len(seed_arr)),
+        key=lambda k: (
+            round(float(scr_res[k]), 9),
+            round(float(scr_sum[k]), 9),
+            round(float(scr_dist[k]), 9),
+            0 if k < n_analytic else 1,
+            k,
+        ),
+    )
+
+    # Keep uncorr_draw + top exact analytic & lattice seeds (preserving all near-tied symmetric twins).
+    shortlist: List[Tuple[np.ndarray, bool]] = [(uncorr_draw.copy(), True)]
+    best_scr = float(scr_res[order[0]])
+    for k in order:
+        cand = seed_arr[k]
+        is_tie_twin = float(scr_res[k]) <= best_scr + 1e-4
+        if len(shortlist) >= 10 and not is_tie_twin:
+            break
+        if len(shortlist) >= 16:
+            break
+        if all(_angle_rad(cand, prev[0]) > 1e-4 for prev in shortlist):
+            shortlist.append((cand, k < n_analytic))
+
+    # 3. Evaluate exact analytic seeds FIRST, then polar-refined seeds (<= 16 KKT solves total).
+    eval_seeds: List[np.ndarray] = [uncorr_draw.copy()]
+    for sd, is_analytic in shortlist:
+        if is_analytic and all(_angle_rad(sd, prev) > 1e-6 for prev in eval_seeds):
+            eval_seeds.append(sd)
+    for sd, is_analytic in shortlist:
+        if not is_analytic and all(_angle_rad(sd, prev) > 1e-6 for prev in eval_seeds):
+            eval_seeds.append(sd)
+        ref_sd = _refine_seed_on_sphere(sd, raw_units, angle_arrays_deg, e1, e2)
+        if all(_angle_rad(ref_sd, prev) > 1e-6 for prev in eval_seeds):
+            eval_seeds.append(ref_sd)
+        if len(eval_seeds) >= 18:
+            break
+
+    all_sols: List[Tuple[float, float, float, float, Tuple[float, ...], Tuple[float, float], np.ndarray, np.ndarray, Tuple[int, ...]]] = []
+    for sd in eval_seeds:
+        sol = _evaluate_draw_candidate(raw_units, angle_choices_deg, sd)
+        if sol is None:
+            continue
+        cap_half, pair_rad, sum_mua, cap_axis, chosen_tup, corr_units, cap_sup = sol
+        dist_u = _angle_rad(cap_axis, uncorr_draw)
+        frame_tie = (-round(float(np.dot(cap_axis, e1)), 7), -round(float(np.dot(cap_axis, e2)), 7))
+        all_sols.append(
+            (cap_half, pair_rad, sum_mua, dist_u, chosen_tup, frame_tie, cap_axis, corr_units, cap_sup)
         )
-        if improves_base:
-            tied_top = [
-                s
-                for s in extra_sols
-                if abs(s[0] - top[0]) <= 1e-10
-                and abs(s[1] - top[1]) <= 1e-10
-                and abs(s[2] - top[2]) <= 1e-10
-                and abs(s[3] - top[3]) <= 1e-10
-            ]
-            # Verify all tied optimal candidates converge to the same unique draw axis on S^2.
-            if all(_angle_rad(s[4], top[4]) <= 1e-8 for s in tied_top):
-                best_half = top[0]
-                best_axis = top[4]
-                best_angles = top[5]
-                best_corr = top[6]
-                best_sup = top[7]
 
-    return best_axis, best_half, best_angles, best_corr, best_sup
+    if not all_sols:
+        raise PassiveFitQCError("Không tồn tại cấu hình bù góc MUA nằm trong bán cầu mở")
+
+    # Deterministic SO(3)-invariant & canonical-site_id-order global optimum selection (1e-13 rad tie bucket).
+    def _is_better(cand_s: Tuple[Any, ...], cur_s: Tuple[Any, ...]) -> bool:
+        if cand_s[0] < cur_s[0] - 1e-13:
+            return True
+        if abs(cand_s[0] - cur_s[0]) > 1e-13:
+            return False
+        if cand_s[1] < cur_s[1] - 1e-13:
+            return True
+        if abs(cand_s[1] - cur_s[1]) > 1e-13:
+            return False
+        if cand_s[2] < cur_s[2] - 1e-12:
+            return True
+        if abs(cand_s[2] - cur_s[2]) > 1e-12:
+            return False
+        if cand_s[3] < cur_s[3] - 1e-10:
+            return True
+        if abs(cand_s[3] - cur_s[3]) > 1e-10:
+            return False
+        if cand_s[4] != cur_s[4]:
+            return cand_s[4] < cur_s[4]
+        return cand_s[5] < cur_s[5]
+
+    best_sol = all_sols[0]
+    for s_item in all_sols[1:]:
+        if _is_better(s_item, best_sol):
+            best_sol = s_item
+
+    return best_sol[6], best_sol[0], best_sol[4], best_sol[7], best_sol[8]
 
 
 @dataclass(frozen=True)
@@ -1107,6 +1492,7 @@ class MultiUnitSiteSpec:
     def __post_init__(self) -> None:
         if type(self) is not MultiUnitSiteSpec:
             raise PassiveFitQCError("MultiUnitSiteSpec: không chấp nhận lớp con")
+        _assert_no_class_descriptors(MultiUnitSiteSpec, _SITE_SPEC_FIELDS)
         clean_id = _strict_clean_label(self.site_id, "site_id")
         plat = _point3_tuple(self.platform_lps, "platform_lps")
         axis = _unit3_tuple(self.implant_axis_lps, "implant_axis_lps")
@@ -1206,6 +1592,7 @@ class PassiveFitThresholds:
     def __post_init__(self) -> None:
         if type(self) is not PassiveFitThresholds:
             raise PassiveFitQCError("PassiveFitThresholds: không chấp nhận lớp con")
+        _assert_no_class_descriptors(PassiveFitThresholds, _THRESHOLDS_FIELDS)
         max_pair = _strict_real(self.max_pairwise_divergence_deg, "max_pairwise_divergence_deg")
         max_draw = _strict_real(self.max_draw_path_deviation_deg, "max_draw_path_deviation_deg")
         min_margin = _strict_real(self.min_passive_fit_margin_deg, "min_passive_fit_margin_deg")
@@ -1416,24 +1803,24 @@ class MultiUnitPassiveFitQC:
         corr_units = np.asarray(corr_tuples, dtype=np.float64)
         opt_arr = np.asarray(opt_draw, dtype=np.float64)
 
-        exp_uncorr_axis, _, _ = _solve_spherical_minimax_cone(raw_units)
-        if _angle_rad(np.asarray(uncorr_draw, dtype=np.float64), exp_uncorr_axis) > 1e-8:
+        exp_uncorr_axis, _, _ = _ORIG_SOLVE_MINIMAX(raw_units)
+        if _ORIG_ANGLE_RAD_FN(np.asarray(uncorr_draw, dtype=np.float64), exp_uncorr_axis) > 1e-8:
             raise PassiveFitQCError("uncorrected_draw_path_lps không khớp tâm nón minimax của implant_axis_lps")
 
-        exp_max_uncorr = _max_pairwise_deg(raw_units)
+        exp_max_uncorr = _ORIG_MAX_PAIRWISE_DEG(raw_units)
         if not math.isclose(max_uncorr, exp_max_uncorr, rel_tol=0.0, abs_tol=1e-9):
             raise PassiveFitQCError("max_uncorrected_divergence_deg không khớp hình học implant_axis_lps")
 
-        exp_max_corr = _max_pairwise_deg(corr_units)
+        exp_max_corr = _ORIG_MAX_PAIRWISE_DEG(corr_units)
         if not math.isclose(max_corr, exp_max_corr, rel_tol=0.0, abs_tol=1e-9):
             raise PassiveFitQCError("max_corrected_divergence_deg không khớp hình học corrected_axes_lps")
 
         # Verify each corrected axis has exact angle selected_mua_angles_deg[i] from raw implant_axis_lps.
         for i in range(self.n_sites):
-            tilt_meas = math.degrees(_angle_rad(raw_units[i], corr_units[i]))
+            tilt_meas = math.degrees(_ORIG_ANGLE_RAD_FN(raw_units[i], corr_units[i]))
             if not math.isclose(tilt_meas, sel_angles[i], rel_tol=0.0, abs_tol=1e-7):
                 raise PassiveFitQCError(f"corrected_axes_lps[{i}] không khớp góc bù selected_mua_angles_deg[{i}]")
-            exp_dev_i = math.degrees(_angle_rad(corr_units[i], opt_arr))
+            exp_dev_i = math.degrees(_ORIG_ANGLE_RAD_FN(corr_units[i], opt_arr))
             if not math.isclose(per_devs[i], exp_dev_i, rel_tol=0.0, abs_tol=1e-9):
                 raise PassiveFitQCError(f"per_site_draw_deviation_deg[{i}] không khớp góc lệch tới optimal_draw_path_lps")
 
@@ -1450,19 +1837,23 @@ class MultiUnitPassiveFitQC:
             raise PassiveFitQCError("passive_fit_margin_deg không khớp max_draw_path_deviation_deg - measured")
 
         # Certify KKT optimality of optimal_draw_path_lps on corrected_axes_lps.
-        _verify_minimax_cone_kkt(corr_units, opt_arr, math.radians(exp_max_draw_dev), self.support_indices)
+        _ORIG_VERIFY_KKT(corr_units, opt_arr, math.radians(exp_max_draw_dev), self.support_indices)
 
-        # Certify full MUA optimization consistency so forged suboptimal MUA selections cannot pass.
-        recomputed = _compute_passive_fit_core(
+        # Certify full MUA optimization & corrected-axis azimuth consistency (P2-2(a) + P1-3).
+        recomputed = _ORIG_COMPUTE_CORE(
             self.sites,
             thresholds=self.thresholds,
             optimize_mua_angles=self.optimize_mua_angles,
         )
         if (
-            _angle_rad(opt_arr, recomputed["opt_draw_arr"]) > 1e-8
+            _ORIG_ANGLE_RAD_FN(opt_arr, recomputed["opt_draw_arr"]) > 1e-8
             or not all(
                 math.isclose(a, b, rel_tol=0.0, abs_tol=1e-9)
                 for a, b in zip(sel_angles, recomputed["selected_mua_angles_deg"])
+            )
+            or not all(
+                _ORIG_ANGLE_RAD_FN(corr_units[i], np.asarray(recomputed["corrected_axes_lps"][i], dtype=np.float64)) <= 1e-8
+                for i in range(self.n_sites)
             )
             or not math.isclose(min_space, recomputed["min_platform_spacing_mm"], rel_tol=0.0, abs_tol=1e-9)
             or self.failure_reasons != recomputed["failure_reasons"]
@@ -1505,56 +1896,61 @@ def _compute_passive_fit_core(
             if dist < min_spacing:
                 min_spacing = dist
 
-    max_uncorr_deg = _max_pairwise_deg(raw_units)
-    uncorr_draw_arr, _, _ = _solve_spherical_minimax_cone(raw_units)
+    # Canonical site_id ordering guarantees exact permutation invariance AND SO(3) invariance.
+    canon_order = sorted(range(n), key=lambda i: clean_sites[i].site_id)
+    canon_sites = tuple(clean_sites[i] for i in canon_order)
+    canon_raw_units = np.asarray([s.implant_axis_lps for s in canon_sites], dtype=np.float64)
+
+    max_uncorr_deg = _max_pairwise_deg(canon_raw_units)
+    uncorr_draw_arr, _, _ = _solve_spherical_minimax_cone(canon_raw_units)
 
     max_mua_thr = thresholds.max_abutment_correction_deg
     if optimize_mua_angles:
         perm_choices: List[Tuple[float, ...]] = []
         has_valid_mua_catalog = True
-        for site in clean_sites:
+        for site in canon_sites:
             valid_angles = tuple(a for a in site.allowed_mua_angles_deg if a <= max_mua_thr + 1e-12)
             if not valid_angles:
                 has_valid_mua_catalog = False
                 perm_choices.append((site.allowed_mua_angles_deg[0],))
             else:
                 perm_choices.append(valid_angles)
-        opt_draw_arr, _, sel_angles, corr_units, sup_indices = _optimize_mua_and_draw_path(
-            raw_units, perm_choices, uncorr_draw_arr
+        opt_draw_arr, _, canon_sel_angles, canon_corr_units, canon_sup = _optimize_mua_and_draw_path(
+            canon_raw_units, perm_choices, uncorr_draw_arr
         )
     else:
-        has_valid_mua_catalog = all(s.abutment_angle_deg <= max_mua_thr + 1e-12 for s in clean_sites)
-        sel_angles = tuple(s.abutment_angle_deg for s in clean_sites)
-        if all(s.abutment_angle_deg == 0.0 or s.abutment_rotation_dir_lps is not None for s in clean_sites):
+        has_valid_mua_catalog = all(s.abutment_angle_deg <= max_mua_thr + 1e-12 for s in canon_sites)
+        canon_sel_angles = tuple(s.abutment_angle_deg for s in canon_sites)
+        if all(s.abutment_angle_deg == 0.0 or s.abutment_rotation_dir_lps is not None for s in canon_sites):
             corr_list: List[np.ndarray] = []
-            for i, site in enumerate(clean_sites):
+            for i, site in enumerate(canon_sites):
                 if site.abutment_angle_deg == 0.0:
-                    corr_list.append(raw_units[i].copy())
+                    corr_list.append(canon_raw_units[i].copy())
                 else:
                     assert site.abutment_rotation_dir_lps is not None
                     corr_list.append(
                         _tilt_axis_along_dir(
-                            raw_units[i],
+                            canon_raw_units[i],
                             np.asarray(site.abutment_rotation_dir_lps, dtype=np.float64),
                             math.radians(site.abutment_angle_deg),
                         )
                     )
-            corr_units = np.asarray(corr_list, dtype=np.float64)
-            opt_draw_arr, _, sup_indices = _solve_spherical_minimax_cone(corr_units)
+            canon_corr_units = np.asarray(corr_list, dtype=np.float64)
+            opt_draw_arr, _, canon_sup = _solve_spherical_minimax_cone(canon_corr_units)
         else:
-            # Mix of fixed 3D rotated sites and free-azimuth fixed-angle MUAs.
+            # Mix of fixed 3D rotated sites and free-azimuth fixed-angle MUAs (SO(3)-covariant fallback).
             cur_draw = uncorr_draw_arr.copy()
-            sup_indices = (0, 1)
-            corr_units = raw_units.copy()
-            for _ in range(6):
+            canon_sup = (0, 1)
+            canon_corr_units = canon_raw_units.copy()
+            for _ in range(8):
                 c_list: List[np.ndarray] = []
-                for i, site in enumerate(clean_sites):
+                for i, site in enumerate(canon_sites):
                     if site.abutment_angle_deg == 0.0:
-                        c_list.append(raw_units[i].copy())
+                        c_list.append(canon_raw_units[i].copy())
                     elif site.abutment_rotation_dir_lps is not None:
                         c_list.append(
                             _tilt_axis_along_dir(
-                                raw_units[i],
+                                canon_raw_units[i],
                                 np.asarray(site.abutment_rotation_dir_lps, dtype=np.float64),
                                 math.radians(site.abutment_angle_deg),
                             )
@@ -1562,29 +1958,47 @@ def _compute_passive_fit_core(
                     else:
                         c_list.append(
                             _tilt_axis_toward_target(
-                                raw_units[i], cur_draw, math.radians(site.abutment_angle_deg)
+                                canon_raw_units[i],
+                                cur_draw,
+                                math.radians(site.abutment_angle_deg),
+                                context_units=canon_raw_units,
                             )
                         )
-                corr_units = np.asarray(c_list, dtype=np.float64)
-                next_draw, _, sup_indices = _solve_spherical_minimax_cone(corr_units)
+                canon_corr_units = np.asarray(c_list, dtype=np.float64)
+                next_draw, _, canon_sup = _solve_spherical_minimax_cone(canon_corr_units)
                 if _angle_rad(next_draw, cur_draw) <= 1e-13:
                     cur_draw = next_draw
                     break
                 cur_draw = next_draw
             opt_draw_arr = cur_draw
 
+    # Map canonical site_id order results back to caller's original site index order.
+    inv_map = [0] * n
+    for c_idx, orig_idx in enumerate(canon_order):
+        inv_map[orig_idx] = c_idx
+    sel_angles = tuple(canon_sel_angles[inv_map[i]] for i in range(n))
+    corr_units = np.asarray([canon_corr_units[inv_map[i]] for i in range(n)], dtype=np.float64)
+    sup_indices = tuple(sorted(canon_order[c_idx] for c_idx in canon_sup))
+
     per_devs = tuple(math.degrees(_angle_rad(corr_units[i], opt_draw_arr)) for i in range(n))
     max_draw_dev_deg = max(per_devs)
     max_corr_deg = _max_pairwise_deg(corr_units)
     margin_deg = thresholds.max_draw_path_deviation_deg - max_draw_dev_deg
 
-    draw_exceeded = (max_draw_dev_deg > thresholds.max_draw_path_deviation_deg) or (
-        margin_deg < thresholds.min_passive_fit_margin_deg
+    # P2-1: Scale-aware machine-ULP boundary guard (keeps exact boundaries SE(3) 1000mm-invariant
+    # while still failing 1e-9 deg & 1e-4 mm real violations).
+    tol_draw = 1e-12 * max(1.0, abs(thresholds.max_draw_path_deviation_deg))
+    tol_margin = 1e-12 * max(1.0, abs(thresholds.min_passive_fit_margin_deg))
+    tol_pair = 1e-12 * max(1.0, abs(thresholds.max_pairwise_divergence_deg))
+    tol_space = 1e-11 * max(1.0, abs(thresholds.min_platform_spacing_mm))
+
+    draw_exceeded = (max_draw_dev_deg > thresholds.max_draw_path_deviation_deg + tol_draw) or (
+        margin_deg < thresholds.min_passive_fit_margin_deg - tol_margin
     )
-    pair_exceeded = max_corr_deg > thresholds.max_pairwise_divergence_deg
+    pair_exceeded = max_corr_deg > thresholds.max_pairwise_divergence_deg + tol_pair
     no_valid_mua = (not has_valid_mua_catalog) or (optimize_mua_angles and (draw_exceeded or pair_exceeded))
     coincident = min_spacing <= COINCIDENT_PLATFORM_TOL_MM
-    spacing_below = min_spacing < thresholds.min_platform_spacing_mm
+    spacing_below = min_spacing < thresholds.min_platform_spacing_mm - tol_space
 
     reasons: List[str] = []
     if draw_exceeded:
@@ -1639,7 +2053,10 @@ def evaluate_multi_unit_passive_fit_qc(
     sites are provided, and raises :class:`PassiveFitQCError` on invalid types, subclasses,
     duplicate site IDs, hemisphere-exceeding antipodal axes, or any PHI / DICOM PS3.15 / F06 token.
     """
-    clean_tag = _strict_clean_label(case_tag, "case_tag")
+    clean_tag = _ORIG_STRICT_CLEAN_LABEL(case_tag, "case_tag")
+    _assert_no_class_descriptors(MultiUnitSiteSpec, _SITE_SPEC_FIELDS)
+    _assert_no_class_descriptors(PassiveFitThresholds, _THRESHOLDS_FIELDS)
+    _assert_no_class_descriptors(MultiUnitPassiveFitQC, _PASSIVE_FIT_QC_FIELDS)
     _ORIG_VALIDATE_THR(thresholds)
     if type(optimize_mua_angles) is not bool:
         raise PassiveFitQCError("optimize_mua_angles phải là kiểu bool thuần")
@@ -1684,7 +2101,7 @@ def evaluate_multi_unit_passive_fit_qc(
             failure_reasons=(FAIL_REASON_INSUFFICIENT_SITES,),
         )
 
-    core = _compute_passive_fit_core(
+    core = _ORIG_COMPUTE_CORE(
         clean_sites,
         thresholds=thresholds,
         optimize_mua_angles=optimize_mua_angles,
@@ -1717,6 +2134,13 @@ _ORIG_VALIDATE_SITE = MultiUnitSiteSpec.validate
 _ORIG_VALIDATE_THR = PassiveFitThresholds.validate
 _ORIG_VALIDATE_QC = MultiUnitPassiveFitQC.validate
 _ORIG_EVALUATE_QC = evaluate_multi_unit_passive_fit_qc
+_ORIG_COMPUTE_CORE = _compute_passive_fit_core
+_ORIG_SOLVE_MINIMAX = _solve_spherical_minimax_cone
+_ORIG_VERIFY_KKT = _verify_minimax_cone_kkt
+_ORIG_OPTIMIZE_MUA = _optimize_mua_and_draw_path
+_ORIG_STRICT_CLEAN_LABEL = _strict_clean_label
+_ORIG_MAX_PAIRWISE_DEG = _max_pairwise_deg
+_ORIG_ANGLE_RAD_FN = _angle_rad
 
 __all__ = [
     "CHANNEL_RADIUS_MAX_MM",
