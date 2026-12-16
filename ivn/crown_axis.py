@@ -315,8 +315,8 @@ def estimate_crown_axis(
 # ---------------------------------------------------------------------------
 
 _OCCLUSAL_EXIT_COS = math.cos(math.radians(45.0))
-_OCCLUSAL_CAP_NORMAL_COS = math.cos(math.radians(35.0))
-_OCCLUSAL_CAP_DIHEDRAL_COS = math.cos(math.radians(25.0))
+_OCCLUSAL_CAP_NORMAL_COS = _OCCLUSAL_EXIT_COS
+_CAVITY_AZIMUTH_RAYS = 24
 _RAY_EDGE_TOL = 1e-9
 _RAY_MIN_T = 1e-9
 _RAY_DET_REL_TOL = 1e-12
@@ -610,10 +610,10 @@ def _occlusal_cap_face_mask(
     seed_faces: np.ndarray,
     u_occ: np.ndarray,
 ) -> np.ndarray:
-    """Smooth-dihedral region growing from ``seed_faces`` over the occlusal exit cap only.
+    """Region growing from ``seed_faces`` across edge-connected occlusal faces (``n . u_occ >= cos(45 deg)``).
 
-    Stops at any sharp bevel/shoulder crease (>= 25 deg dihedral) or steep wall
-    (``n . u_occ < cos(35 deg)``), so >= 45 deg sloped walls are never silently skipped.
+    Stops at the lateral wall rim (``n . u_occ < cos(45 deg)``), while cleanly traversing
+    anatomical occlusal cusps and central fossa grooves (e.g. +-20 deg / 40 deg dihedral).
     """
     n_faces = len(faces)
     mask = np.zeros(n_faces, dtype=bool)
@@ -634,17 +634,13 @@ def _occlusal_cap_face_mask(
     while head < len(queue):
         cur = queue[head]
         head += 1
-        n_cur = unit_normals[cur]
         i0, i1, i2 = int(faces[cur, 0]), int(faces[cur, 1]), int(faces[cur, 2])
         for a, b in ((i0, i1), (i1, i2), (i2, i0)):
             key = (a, b) if a < b else (b, a)
             for nb in edge_to_faces.get(key, ()):
                 if mask[nb]:
                     continue
-                if (
-                    float(np.dot(unit_normals[nb], u_occ)) >= _OCCLUSAL_CAP_NORMAL_COS
-                    and float(np.dot(unit_normals[nb], n_cur)) >= _OCCLUSAL_CAP_DIHEDRAL_COS
-                ):
+                if float(np.dot(unit_normals[nb], u_occ)) >= _OCCLUSAL_CAP_NORMAL_COS:
                     mask[nb] = True
                     queue.append(nb)
     return mask
@@ -660,18 +656,18 @@ def _cervical_entry_cap_mask(
     u_imp: np.ndarray,
     u_occ: np.ndarray,
 ) -> np.ndarray:
-    """Exclude ONLY flat horizontal cervical entry bases / cavity roofs pierced by the channel.
+    """Exclude ONLY flat horizontal cervical bases / flat cavity roofs (``n . u_occ <= -0.999``).
 
-    Never excludes sloped cervical emergence / beveled walls (e.g. 55 deg flared neck).
+    Never excludes sloped cervical emergence / beveled walls (30..89 deg flare).
     """
     n_faces = len(faces)
     mask = np.zeros(n_faces, dtype=bool)
     n_dot_occ = unit_normals @ u_occ
 
-    # 1. Faces coplanar with any downward-facing triangle hit by the channel ray (e.g. flat base or cavity ceiling).
+    # 1. Faces coplanar with a strictly flat horizontal downward-facing entry hit (flat base or flat cavity roof).
     for hf, ht in zip(hit_faces.tolist(), hit_t.tolist()):
         n_hit = unit_normals[hf]
-        if float(np.dot(n_hit, u_occ)) <= -0.5:
+        if float(np.dot(n_hit, u_occ)) <= -0.999:
             hit_pt = float(ht) * u_imp
             same_normal = (unit_normals @ n_hit) > 0.999
             in_plane = np.abs((centroids - hit_pt[None, :]) @ n_hit) <= 1e-4
@@ -701,16 +697,25 @@ def _classify_inner_cavity_walls(
     """Separate true inner intaglio cavity faces from outer exterior crown walls on closed crowns.
 
     An open single-shell crown never drops faces into inner_wall_ids. On a closed crown,
-    a wall face is an inner cavity wall iff BOTH:
-      1. Shooting along its outward normal ``+n_T`` from just outside the face hits >= 2 distinct
-         surfaces (crosses the cavity and exits the opposite wall), AND
-      2. Shooting coronally along ``+u_occ`` hits >= 2 distinct surfaces (enclosed below the
-         occlusal hood, ruling out open outer vertical grooves and outer flared necks).
+    a wall face is an inner intaglio cavity wall iff ALL THREE hold from ``q = c_f + eps * n_f``:
+      1. Shooting along ``+n_f`` hits >= 2 distinct surfaces (crosses cavity and exits opposite wall),
+      2. Shooting coronally along ``+u_occ`` hits >= 2 distinct surfaces (enclosed under occlusal hood), AND
+      3. All 24 evenly spaced horizontal azimuth rays perpendicular to ``u_occ`` hit >= 1 surface
+         (360-deg horizontal enclosure — escapes to infinity out any exterior buccal groove beneath an overhang).
     """
     if not is_closed or len(wall_ids) == 0:
         return wall_ids, np.empty((0,), dtype=np.int64)
 
-    # Fast exact necessary screen: an outer convex face has no vertex in front of +n_T.
+    # Canonical fallback horizontal basis if a wall face has near-zero horizontal normal component.
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(u_occ[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e1_fb = ref - float(np.dot(ref, u_occ)) * u_occ
+    e1_fb /= float(np.linalg.norm(e1_fb))
+    e2_fb = np.cross(u_occ, e1_fb)
+
+    angles = np.linspace(0.0, 2.0 * math.pi, _CAVITY_AZIMUTH_RAYS, endpoint=False)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+
     inner_list: list[int] = []
     outer_list: list[int] = []
     used_v = p[np.unique(faces)]
@@ -727,8 +732,23 @@ def _classify_inner_cavity_walls(
         if n_hits >= 2:
             occ_hits = _count_distinct_ray_hits(q, u_occ, p0, p1, p2, min_t=1e-5)
             if occ_hits >= 2:
-                inner_list.append(fi)
-                continue
+                # Build SO(3)-equivariant horizontal frame per face from n_f perpendicular to u_occ.
+                n_h = n_f - float(np.dot(n_f, u_occ)) * u_occ
+                n_h_len = float(np.linalg.norm(n_h))
+                if n_h_len > 1e-9:
+                    e1 = n_h / n_h_len
+                    e2 = np.cross(u_occ, e1)
+                else:
+                    e1, e2 = e1_fb, e2_fb
+                enclosed_360 = True
+                for ca, sa in zip(cos_a.tolist(), sin_a.tolist()):
+                    d_az = ca * e1 + sa * e2
+                    if _count_distinct_ray_hits(q, d_az, p0, p1, p2, min_t=1e-5) < 1:
+                        enclosed_360 = False
+                        break
+                if enclosed_360:
+                    inner_list.append(fi)
+                    continue
         outer_list.append(fi)
 
     if not outer_list:
@@ -876,9 +896,22 @@ def evaluate_screw_channel_emergence(
             outer_vset = set(np.unique(outer_faces).tolist())
             inner_unique_v = np.unique(inner_faces)
             non_shared_v = np.array([vi for vi in inner_unique_v.tolist() if vi not in outer_vset], dtype=np.int64)
-            sample_blocks = [centroids[inner_wall_ids]]
+            non_shared_face_mask = np.array(
+                [
+                    (int(tri[0]) not in outer_vset)
+                    and (int(tri[1]) not in outer_vset)
+                    and (int(tri[2]) not in outer_vset)
+                    for tri in inner_faces
+                ],
+                dtype=bool,
+            )
+            sample_blocks = []
             if len(non_shared_v) > 0:
                 sample_blocks.append(p[non_shared_v])
+                if np.any(non_shared_face_mask):
+                    sample_blocks.append(centroids[inner_wall_ids[non_shared_face_mask]])
+            else:
+                sample_blocks.append(centroids[inner_wall_ids])
             inner_samples = np.vstack(sample_blocks)
             inner_samples = inner_samples[(inner_samples @ u_imp) >= 0.0]
             if len(inner_samples) > 0:

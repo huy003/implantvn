@@ -787,6 +787,12 @@ def _qc_verify_contact_context(
     arr_min = float(np.min(signed_arr))
     if abs(min_clr - arr_min) > 1e-9:
         raise ProstheticStepError(f"contact_map.{name}: min_clearance mâu thuẫn mảng khoảng cách")
+    if bool(np.all(signed_arr >= -pen_tol)) and pen_area > 0.0:
+        raise ProstheticStepError(f"contact_map.{name}: pen_area > 0 nhưng mọi đỉnh >= -penetration_tol_mm")
+    if bool(np.all(signed_arr < -pen_tol)) and pen_area <= 0.0:
+        raise ProstheticStepError(f"contact_map.{name}: pen_area == 0 nhưng mọi đỉnh < -penetration_tol_mm")
+    if (min_clr < -pen_tol - 1e-9) and pen_area <= 0.0:
+        raise ProstheticStepError(f"contact_map.{name}: có đỉnh xuyên sâu < -penetration_tol_mm nhưng pen_area == 0")
     lo, hi = band
     expected_pass = (min_clr >= -pen_tol) and (pen_area == 0.0) and (lo <= min_clr <= hi)
     expected_status = "PASS" if expected_pass else "FAIL"
@@ -927,11 +933,11 @@ def prosthetic_contact_and_channel_qc(
         if ang_deg < 0.0 or ang_deg > 180.0 or outer_clr < 0.0:
             raise ProstheticStepError("channel_qc: góc lệch hoặc khoảng cách ngoài không hợp lệ")
 
-        # Cross-field consistency checks (P1-1: never allow forged/contradictory PASS).
+        # Cross-field consistency checks (P1-1 & P2-1: block forged PASS and contradictory FAIL structs).
         if ang_ok != (ang_deg <= max_ang):
             raise ProstheticStepError("channel_qc: angulation_ok mâu thuẫn angulation_deg <= max_angulation_deg")
-        if (outer_clr <= ch_rad) and (not lat_perf):
-            raise ProstheticStepError("channel_qc: outer_radial_clearance_mm <= channel_radius_mm nhưng lateral_wall_perforation=False")
+        if lat_perf != (outer_clr <= ch_rad):
+            raise ProstheticStepError("channel_qc: lateral_wall_perforation mâu thuẫn outer_radial_clearance_mm <= channel_radius_mm")
         if min_wall > (outer_clr - ch_rad) + 1e-9:
             raise ProstheticStepError("channel_qc: min_wall_thickness_mm vượt outer_radial_clearance_mm - channel_radius_mm")
         if lat_perf and min_wall > 0.0:
@@ -941,6 +947,10 @@ def prosthetic_contact_and_channel_qc(
         expected_wall_ok = (not lat_perf) and (min_wall >= req_wall)
         if wall_ok != expected_wall_ok:
             raise ProstheticStepError("channel_qc: wall_thickness_ok mâu thuẫn độ dày thành/thủng thành bên")
+        if buccal_off is None and zone == "facial_incisal_risk":
+            raise ProstheticStepError("channel_qc: không thể gắn facial_incisal_risk khi buccal_exit_offset_mm=None")
+        if buccal_off is not None and zone == "UNKNOWN":
+            raise ProstheticStepError("channel_qc: không thể gắn UNKNOWN khi đã có buccal_exit_offset_mm")
         if (ang_deg >= 90.0 or lat_perf) and zone == "occlusal_cingulum":
             raise ProstheticStepError("channel_qc: không thể phân loại occlusal_cingulum khi góc >= 90° hoặc thủng thành bên")
         expected_ch_status = (

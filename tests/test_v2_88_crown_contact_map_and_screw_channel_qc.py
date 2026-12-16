@@ -1619,3 +1619,412 @@ def test_39_p2_2_inverted_tibase_antagonist_rejected_and_orphan_crown_vertex_ign
     # Must also pass strict cross-field readout validation
     out = prosthetic_contact_and_channel_qc(contact_map=res)
     assert out["status"] == "PASS"
+
+
+# ===========================================================================
+# 5. R3 Regression Closures for AUDIT-V288R (P0-1 A/B, P0-2, P1-1 A/B, P2-1)
+# ===========================================================================
+
+
+def _make_oval_flared_frustum() -> tuple[np.ndarray, np.ndarray]:
+    """Closed oval-neck frustum: [-1.5,1.5]x[-5,5] at z=0 -> [-9,9]x[-7,7] at z=4..10."""
+    v = np.array(
+        [
+            [-1.5, -5.0, 0.0],
+            [1.5, -5.0, 0.0],
+            [1.5, 5.0, 0.0],
+            [-1.5, 5.0, 0.0],
+            [-9.0, -7.0, 4.0],
+            [9.0, -7.0, 4.0],
+            [9.0, 7.0, 4.0],
+            [-9.0, 7.0, 4.0],
+            [-9.0, -7.0, 10.0],
+            [9.0, -7.0, 10.0],
+            [9.0, 7.0, 10.0],
+            [-9.0, 7.0, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    faces = [
+        # Bottom z=0 (-z)
+        [0, 2, 1],
+        [0, 3, 2],
+        # Top z=10 (+z)
+        [8, 9, 10],
+        [8, 10, 11],
+    ]
+    for k in range(4):
+        kn = (k + 1) % 4
+        # Flared neck z=0 -> z=4
+        faces.append([k, kn, 4 + kn])
+        faces.append([k, 4 + kn, 4 + k])
+        # Vertical body z=4 -> z=10
+        faces.append([4 + k, 4 + kn, 8 + kn])
+        faces.append([4 + k, 8 + kn, 8 + k])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def _make_grooved_overhang_crown() -> tuple[np.ndarray, np.ndarray]:
+    """Watertight crown [-7,5]x[-5,5]x[0,10] with exterior groove (5,-1.2)->(0.8,0)->(5,1.2) on z=[0,8] under overhang z=[8,10]."""
+    # 7-vertex CCW outer contour with groove notch on +x side:
+    # 0:(-7,-5), 1:(5,-5), 2:(5,-1.2), 3:(0.8,0), 4:(5,1.2), 5:(5,5), 6:(-7,5)
+    ring_g = np.array(
+        [
+            [-7.0, -5.0],
+            [5.0, -5.0],
+            [5.0, -1.2],
+            [0.8, 0.0],
+            [5.0, 1.2],
+            [5.0, 5.0],
+            [-7.0, 5.0],
+        ],
+        dtype=np.float64,
+    )
+    # 6-vertex CCW overhang contour on z=[8,10] (bridges straight across +x from (5,-1.2) to (5,1.2)):
+    # indices 14..19 at z=8 (shared boundary vertices except notch apex), 20..25 at z=10
+    v_z0 = np.column_stack([ring_g, np.full(7, 0.0)])      # 0..6
+    v_z8 = np.column_stack([ring_g, np.full(7, 8.0)])      # 7..13 (vertex 10 is groove ceiling apex (0.8,0,8))
+    # Overhang ring at z=10 uses same 6 outer XY corners (skip groove apex index 3):
+    outer_idx = [0, 1, 2, 4, 5, 6]
+    v_z10 = np.column_stack([ring_g[outer_idx], np.full(6, 10.0)])  # 14..19
+    v = np.vstack([v_z0, v_z8, v_z10])
+
+    faces = []
+    # 1. Bottom cap z=0 (-z): fan from (-7,-5)? No, groove apex 3 is reflex; triangulate convexly:
+    # Left rectangle (-7,-5)-(0.8,0)-(-7,5), lower-right (0.8,0)-(5,-5)-(5,-1.2), upper-right (0.8,0)-(5,1.2)-(5,5)
+    # All triangles below are CCW in XY -> reverse for -z normal:
+    bot_tris_ccw = [
+        (0, 1, 3),
+        (1, 2, 3),
+        (3, 4, 5),
+        (3, 5, 6),
+        (0, 3, 6),
+    ]
+    for a, b, c in bot_tris_ccw:
+        faces.append([a, c, b])
+
+    # 2. Lower lateral walls z=0 -> z=8 (7 quads, outward)
+    for k in range(7):
+        kn = (k + 1) % 7
+        faces.append([k, kn, 7 + kn])
+        faces.append([k, 7 + kn, 7 + k])
+
+    # 3. Horizontal groove ceiling overhang face at z=8 (-z normal, covering triangle (2, 3, 4) -> (9, 10, 11)):
+    # In XY, (5,-1.2)->(5,1.2)->(0.8,0) is CCW (+z), so (9, 10, 11) is CW (-z)!
+    faces.append([9, 10, 11])
+
+    # 4. Upper lateral walls z=8 -> z=10 (6 outer edges: 7->8, 8->9, 9->11, 11->12, 12->13, 13->7)
+    z8_outer = [7, 8, 9, 11, 12, 13]
+    z10_outer = [14, 15, 16, 17, 18, 19]
+    for k in range(6):
+        kn = (k + 1) % 6
+        a, b = z8_outer[k], z8_outer[kn]
+        c, d = z10_outer[kn], z10_outer[k]
+        faces.append([a, b, c])
+        faces.append([a, c, d])
+
+    # 5. Top cap z=10 (+z, CCW fan from 14)
+    for k in range(1, 5):
+        faces.append([14, 14 + k, 14 + k + 1])
+
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def _make_sloped_occlusal_box(tilt_deg: float = 40.0) -> tuple[np.ndarray, np.ndarray]:
+    """Solid [-5,5]^2 crown with top occlusal plane tilted by ``tilt_deg`` around y (z = 10 + x*tan(tilt))."""
+    dz = 5.0 * math.tan(math.radians(tilt_deg))
+    v = np.array(
+        [
+            [-5.0, -5.0, 0.0],
+            [5.0, -5.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [-5.0, 5.0, 0.0],
+            [-5.0, -5.0, 10.0 - dz],
+            [5.0, -5.0, 10.0 + dz],
+            [5.0, 5.0, 10.0 + dz],
+            [-5.0, 5.0, 10.0 - dz],
+        ],
+        dtype=np.float64,
+    )
+    _, f = make_box((-5.0, -5.0, 0.0), (5.0, 5.0, 10.0))
+    return v, f
+
+
+def _make_molar_central_fossa_box(cusp_deg: float = 20.0) -> tuple[np.ndarray, np.ndarray]:
+    """Solid [-5,5]^2 molar with V-shaped central fossa (x=0 valley, +-cusp_deg slopes -> 2*cusp_deg dihedral)."""
+    dz = 5.0 * math.tan(math.radians(cusp_deg))
+    # Bottom ring: 0..3 at z=0, plus valley bottom midpoints not needed on flat bottom.
+    # Top has 6 vertices: left x=-5 (z=10+dz), valley x=0 (z=10), right x=+5 (z=10+dz) at y=-5 and y=+5.
+    v = np.array(
+        [
+            [-5.0, -5.0, 0.0],   # 0
+            [0.0, -5.0, 0.0],    # 1
+            [5.0, -5.0, 0.0],    # 2
+            [5.0, 5.0, 0.0],     # 3
+            [0.0, 5.0, 0.0],     # 4
+            [-5.0, 5.0, 0.0],    # 5
+            [-5.0, -5.0, 10.0 + dz],  # 6
+            [0.0, -5.0, 10.0],        # 7
+            [5.0, -5.0, 10.0 + dz],   # 8
+            [5.0, 5.0, 10.0 + dz],    # 9
+            [0.0, 5.0, 10.0],         # 10
+            [-5.0, 5.0, 10.0 + dz],   # 11
+        ],
+        dtype=np.float64,
+    )
+    faces = [
+        # Bottom (-z)
+        [0, 4, 1],
+        [0, 5, 4],
+        [1, 3, 2],
+        [1, 4, 3],
+        # Top left slope (+z tilted +x, cos(20 deg))
+        [6, 7, 10],
+        [6, 10, 11],
+        # Top right slope (+z tilted -x, cos(20 deg))
+        [7, 8, 9],
+        [7, 9, 10],
+    ]
+    for k in range(6):
+        kn = (k + 1) % 6
+        faces.append([k, kn, 6 + kn])
+        faces.append([k, 6 + kn, 6 + k])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def _make_knife_edge_hollow_crown(r_outer: float = 4.5, r_inner: float = 2.5, sides: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Hollow cylinder whose inner cavity meets the outer wall at a shared knife-edge cervical margin ring."""
+    ang = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(ang), np.sin(ang)
+    # 0..N-1: shared knife-edge cervical margin ring at r=2.7, z=0
+    # N..2N-1: outer shoulder ring at r=r_outer, z=2.0
+    # 2N..3N-1: outer top ring at r=r_outer, z=8.0
+    # 3N..4N-1: inner shoulder ring at r=r_inner, z=2.0 (steep inward bevel from r=2.7 -> 2.5)
+    # 4N..5N-1: inner roof ring at r=r_inner, z=6.0
+    r_margin = np.column_stack([2.7 * ca, 2.7 * sa, np.zeros(sides)])
+    r_oshoulder = np.column_stack([r_outer * ca, r_outer * sa, np.full(sides, 2.0)])
+    r_otop = np.column_stack([r_outer * ca, r_outer * sa, np.full(sides, 8.0)])
+    r_ishoulder = np.column_stack([r_inner * ca, r_inner * sa, np.full(sides, 2.0)])
+    r_iroof = np.column_stack([r_inner * ca, r_inner * sa, np.full(sides, 6.0)])
+    top_c = np.array([[0.0, 0.0, 8.0]])
+    cav_c = np.array([[0.0, 0.0, 6.0]])
+    v = np.vstack([r_margin, r_oshoulder, r_otop, r_ishoulder, r_iroof, top_c, cav_c])
+    itop, icav = 5 * sides, 5 * sides + 1
+    faces = []
+    for k in range(sides):
+        kn = (k + 1) % sides
+        # Outer flare (margin -> outer shoulder)
+        faces.append([k, kn, sides + kn])
+        faces.append([k, sides + kn, sides + k])
+        # Outer body (outer shoulder -> outer top)
+        faces.append([sides + k, sides + kn, 2 * sides + kn])
+        faces.append([sides + k, 2 * sides + kn, 2 * sides + k])
+        # Outer top cap (+z)
+        faces.append([itop, 2 * sides + k, 2 * sides + kn])
+        # Inner knife-edge wall sharing margin vertices (margin -> inner shoulder, inward)
+        faces.append([k, 3 * sides + kn, kn])
+        faces.append([k, 3 * sides + k, 3 * sides + kn])
+        # Inner cavity vertical wall (inner shoulder -> inner roof, inward)
+        faces.append([3 * sides + k, 4 * sides + kn, 3 * sides + kn])
+        faces.append([3 * sides + k, 4 * sides + k, 4 * sides + kn])
+        # Inner cavity roof (-z)
+        faces.append([icav, 4 * sides + kn, 4 * sides + k])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+@pytest.mark.parametrize("sides", [4, 8, 64])
+def test_40a_r3_p0_1_flared_cone_offset_ray_piercing_sloped_wall_fails(sides: int) -> None:
+    # Exact AUDIT-V288R P0-1 Repro A: 54.5 deg flared cone r_neck=1.4 -> r_body=7.0, z=[0,4,10], ray at x=3.0 outside neck
+    cone = _make_flared_neck_crown(r_neck=1.4, r_body=7.0, z_neck=0.0, z_flare_top=4.0, z_top=10.0, sides=sides)
+    qc = evaluate_screw_channel_emergence(
+        cone,
+        implant_platform_lps=(3.0, 0.0, -2.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=25.0,
+        min_wall_thickness_mm=0.8,
+    )
+    assert qc.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc.min_wall_thickness_mm == pytest.approx(-1.2, abs=1e-12)
+    assert qc.lateral_wall_perforation is True
+    assert qc.status == "FAIL"
+
+
+def test_40b_r3_p0_1_oval_flared_frustum_tilted_and_offset_rays_fail() -> None:
+    # Exact AUDIT-V288R P0-1 Repro B: oval neck [-1.5,1.5]x[-5,5] at z=0 -> [-9,9]x[-7,7] at z=4..10
+    frustum = _make_oval_flared_frustum()
+    ang22 = math.radians(22.0)
+    qc_tilt = evaluate_screw_channel_emergence(
+        frustum,
+        implant_platform_lps=(0.0, 0.0, -4.5),
+        implant_axis_lps=(math.sin(ang22), 0.0, math.cos(ang22)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=30.0,
+        min_wall_thickness_mm=1.0,
+    )
+    assert qc_tilt.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_tilt.min_wall_thickness_mm == pytest.approx(-1.2, abs=1e-12)
+    assert qc_tilt.lateral_wall_perforation is True
+    assert qc_tilt.status == "FAIL"
+
+    qc_off = evaluate_screw_channel_emergence(
+        frustum,
+        implant_platform_lps=(2.5, 0.0, -2.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=30.0,
+        min_wall_thickness_mm=1.0,
+    )
+    assert qc_off.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_off.min_wall_thickness_mm == pytest.approx(-1.2, abs=1e-12)
+    assert qc_off.lateral_wall_perforation is True
+    assert qc_off.status == "FAIL"
+
+
+def test_41_r3_p0_2_exterior_groove_under_overhang_retained_and_se3_invariant() -> None:
+    # Exact AUDIT-V288R P0-2 repro: exterior buccal groove under overhang z=[8,10], tilted 15 deg
+    crown = _make_grooved_overhang_crown()
+    ang15 = math.radians(15.0)
+    plat = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    u_imp = np.array([-math.sin(ang15), 0.0, math.cos(ang15)], dtype=np.float64)
+    u_occ = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    buccal = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+    qc = evaluate_screw_channel_emergence(
+        crown,
+        implant_platform_lps=plat,
+        implant_axis_lps=u_imp,
+        crown_occlusal_axis_lps=u_occ,
+        channel_radius_mm=1.2,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=buccal,
+    )
+    expected_clr = 0.8 / math.cos(ang15)  # 0.8282209...
+    assert qc.outer_radial_clearance_mm == pytest.approx(expected_clr, abs=1e-6)
+    assert qc.min_wall_thickness_mm == pytest.approx(expected_clr - 1.2, abs=1e-6)
+    assert qc.lateral_wall_perforation is True
+    assert qc.status == "FAIL"
+
+    # Verify SE(3) 1000mm invariance on grooved overhang crown (360-deg azimuth rays are SO(3)-equivariant)
+    rot, trans = random_se3_1000mm(303)
+    qc_moved = evaluate_screw_channel_emergence(
+        transform_mesh(crown, rot, trans),
+        implant_platform_lps=rot @ plat + trans,
+        implant_axis_lps=rot @ u_imp,
+        crown_occlusal_axis_lps=rot @ u_occ,
+        channel_radius_mm=1.2,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=rot @ buccal,
+    )
+    assert qc_moved.outer_radial_clearance_mm == pytest.approx(qc.outer_radial_clearance_mm, abs=1e-9)
+    assert qc_moved.min_wall_thickness_mm == pytest.approx(qc.min_wall_thickness_mm, abs=1e-9)
+    assert qc_moved.lateral_wall_perforation is True
+    assert qc_moved.status == "FAIL"
+
+
+def test_42_r3_p1_1_40deg_occlusal_cusp_and_molar_central_fossa_pass() -> None:
+    # Exact AUDIT-V288R P1-1 Repro A: 40 deg sloped occlusal cusp -> true min_wall=3.8 mm, PASS
+    cusp_crown = _make_sloped_occlusal_box(tilt_deg=40.0)
+    qc_a = evaluate_screw_channel_emergence(
+        cusp_crown,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_a.outer_radial_clearance_mm == pytest.approx(5.0, abs=1e-12)
+    assert qc_a.min_wall_thickness_mm == pytest.approx(3.8, abs=1e-12)
+    assert qc_a.lateral_wall_perforation is False
+    assert qc_a.emergence_zone == "occlusal_cingulum"
+    assert qc_a.status == "PASS"
+
+    # Exact AUDIT-V288R P1-1 Repro B: +-20 deg molar central fossa (40 deg dihedral), exit at x=-0.2 -> min_wall=3.6, PASS
+    molar = _make_molar_central_fossa_box(cusp_deg=20.0)
+    qc_b = evaluate_screw_channel_emergence(
+        molar,
+        implant_platform_lps=(-0.2, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_b.outer_radial_clearance_mm == pytest.approx(4.8, abs=1e-12)
+    assert qc_b.min_wall_thickness_mm == pytest.approx(3.6, abs=1e-12)
+    assert qc_b.lateral_wall_perforation is False
+    assert qc_b.emergence_zone == "occlusal_cingulum"
+    assert qc_b.status == "PASS"
+
+
+def test_43_r3_p2_1_contradictory_fail_structs_blocked_and_knife_edge_hollow_wall_preserved() -> None:
+    # (a) Contradictory forged FAIL contact_map structs rejected
+    cm_pass = _sample_pass_contact_map()
+    all_pos = np.full(cm_pass.n_crown_vertices, 0.1, dtype=np.float64)
+    all_neg = np.full(cm_pass.n_crown_vertices, -0.5, dtype=np.float64)
+    for forged_cm in (
+        replace(
+            cm_pass,
+            status="FAIL",
+            occlusal_status="FAIL",
+            min_occlusal_clearance_mm=0.1,
+            occlusal_penetration_area_mm2=10.0,
+            occlusal_signed_distances_mm=all_pos,
+            occlusal_unsigned_distances_mm=np.abs(all_pos),
+        ),
+        replace(
+            cm_pass,
+            status="FAIL",
+            occlusal_status="FAIL",
+            min_occlusal_clearance_mm=-0.5,
+            occlusal_penetration_area_mm2=0.0,
+            occlusal_signed_distances_mm=all_neg,
+            occlusal_unsigned_distances_mm=np.abs(all_neg),
+        ),
+    ):
+        with pytest.raises(ProstheticStepError):
+            prosthetic_contact_and_channel_qc(contact_map=forged_cm)
+
+    # (b) Contradictory forged FAIL channel_qc structs rejected
+    ch_pass = _sample_pass_channel_qc()
+    for forged_ch in (
+        replace(ch_pass, status="FAIL", buccal_exit_offset_mm=None, emergence_zone="facial_incisal_risk"),
+        replace(
+            ch_pass,
+            status="FAIL",
+            outer_radial_clearance_mm=10.0,
+            channel_radius_mm=1.2,
+            min_wall_thickness_mm=-0.5,
+            lateral_wall_perforation=True,
+            wall_thickness_ok=False,
+            emergence_zone="non_occlusal_lateral_or_cervical",
+        ),
+    ):
+        with pytest.raises(ProstheticStepError):
+            prosthetic_contact_and_channel_qc(channel_qc=forged_ch)
+
+    # (c) Knife-edge hollow crown sharing margin vertices does not collapse min_wall to ~0.1 mm
+    knife = _make_knife_edge_hollow_crown(r_outer=4.5, r_inner=2.5, sides=32)
+    qc_knife = evaluate_screw_channel_emergence(
+        knife,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+    )
+    # Exact perpendicular distance from inner shoulder (r=2.5, z=2.0) to 32-gon outer flare (r=2.7->4.5, z=0->2)
+    # is ~1.4826 mm (shared knife-edge margin triangles would collapse centroid distance to < 0.5 mm!).
+    assert qc_knife.min_wall_thickness_mm > 1.45
+    assert qc_knife.min_wall_thickness_mm < 1.50
+    assert qc_knife.lateral_wall_perforation is False
+    assert qc_knife.status == "PASS"
