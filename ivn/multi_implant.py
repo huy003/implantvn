@@ -84,8 +84,11 @@ SIZE_MAX_MM = 1e3    # <= 1e3 mm
 COORD_MAX_MM = 1e5   # |tọa độ| <= 1e5 mm (100 m, lớn hơn mọi FOV CBCT)
 _MIN_NORM = 1e-9     # |max-abs thành phần trục| tối thiểu trước khi chuẩn hóa
 _GJK_MAX_ITER = 256
-_GJK_EXACT_ERR_MM = 1e-9   # dừng "chính xác" khi cận sai số gap/|v| <= giá trị này
-_GJK_STALL_ERR_MM = 1e-6   # đình trệ do nhiễu: chấp nhận nếu cận sai số <= giá trị này, ngược lại trả cận dưới
+_GJK_EXACT_ERR_MM = 1e-13  # dừng "chính xác" khi cận sai số gap/|v| <= giá trị này (trả cận dưới bảo thủ)
+_GJK_STALL_ERR_MM = 1e-12  # đình trệ do nhiễu: chỉ chấp nhận "exact" nếu cận sai số <= 1e-12 mm
+_BOUNDARY_ULP_TOL_MM = 1e-12   # dung sai ULP float64 cho bất biến biên SE(3) 1000 mm (nhỏ hơn 10x mức 1e-11 mm)
+_BOUNDARY_ULP_TOL_DEG = 1e-11  # dung sai ULP góc cho bất biến biên SE(3) 1000 mm
+_VALID_PAIR_VIOLATIONS = frozenset({VIOLATION_OVERLAP, VIOLATION_TOO_CLOSE, VIOLATION_ANGLE_EXCEEDED})
 _EPA_MAX_ITER = 150
 _EPA_TOL_MM = 1e-7
 _EPA_TIME_BUDGET_S = 0.5
@@ -378,22 +381,49 @@ def _capsule_lower_bound(a: ImplantSolid, b: ImplantSolid) -> float:
     return _seg_seg_dist(zero, ua * a.length_mm, rel, rel + ub * b.length_mm) - max(ra0, ra1) - max(rb0, rb1)
 
 
+def _support_frustum_local(
+    c0: np.ndarray, u: np.ndarray, length: float, r0: float, r1: float, d: np.ndarray
+) -> np.ndarray:
+    c1 = c0 + u * length
+    dn = float(np.linalg.norm(d))
+    dp = d - float(np.dot(d, u)) * u
+    npp = float(np.linalg.norm(dp))
+    if dn == 0.0 or npp <= 1e-14 * dn:
+        return c1 if float(np.dot(d, u)) > 0.0 else c0
+    q = dp / npp
+    p0 = c0 + r0 * q
+    p1 = c1 + r1 * q
+    return p0 if float(np.dot(p0, d)) >= float(np.dot(p1, d)) else p1
+
+
 def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool, str, str]:
     """Trả (khoảng cách, bên_trong, exactness, ghi chú). Không bao giờ raise vì không hội tụ.
 
-    ``exact``: sai số <= ~1e-9..1e-6 mm. ``conservative_lower_bound``: GJK đình trệ; giá trị trả về là cận
-    dưới chứng minh được (mọi điểm x của hiệu Minkowski thoả x.v >= |v|^2 - gap nên |x| >= (|v|^2-gap)/|v|),
-    lấy max với cận capsule; khoảng cách thật >= giá trị này, nên kiểm too_close trên nó là bảo thủ.
+    Dời hệ tọa độ về ``a.platform_lps`` trước khi gọi hàm support để triệt tiêu nhiễu làm tròn SE(3) 1000 mm.
+    Luôn trả cận dưới chứng minh được ``max((|v|^2 - gap)/|v|, capsule_lb, 0) <= d_true`` nên không bao giờ
+    ước lượng quá cao khoảng cách thật gây false-pass.
     """
+    ca0, ua, ra0, ra1 = a._arrays()
+    cb0, ub, rb0, rb1 = b._arrays()
+    zero3 = np.zeros(3, dtype=np.float64)
+    rel_b0 = cb0 - ca0
+    la, lb_len = a.length_mm, b.length_mm
 
     def sup(d: np.ndarray) -> np.ndarray:
-        return a.support(d) - b.support(-d)
+        return (
+            _support_frustum_local(zero3, ua, la, ra0, ra1, d)
+            - _support_frustum_local(rel_b0, ub, lb_len, rb0, rb1, -d)
+        )
+
+    def proven_lb(vv: float, gap: float) -> float:
+        g_pos = max(gap, 0.0)
+        gjk_lb = (vv - g_pos) / math.sqrt(vv) if vv > 0.0 else 0.0
+        return max(gjk_lb, _capsule_lower_bound(a, b), 0.0)
 
     def lower_bound(vv: float, gap: float, why: str) -> Tuple[float, bool, str, str]:
-        lb = max((vv - gap) / math.sqrt(vv) if vv > 0.0 else 0.0, _capsule_lower_bound(a, b), 0.0)
-        return lb, False, LOWER_BOUND, "GJK %s; trả cận dưới chứng minh được" % why
+        return proven_lb(vv, gap), False, LOWER_BOUND, "GJK %s; trả cận dưới chứng minh được" % why
 
-    d0 = a.centroid_hint() - b.centroid_hint()
+    d0 = (0.5 * la * ua) - (rel_b0 + 0.5 * lb_len * ub)
     if float(np.linalg.norm(d0)) < 1e-12:
         d0 = np.array([1.0, 0.0, 0.0])
     simplex: List[np.ndarray] = [sup(d0)]
@@ -409,11 +439,11 @@ def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool, str, str]:
         gap = vv + float(np.dot(w, -v))
         nv = math.sqrt(vv)
         if gap / nv <= _GJK_EXACT_ERR_MM:
-            return nv, False, EXACT, ""
-        stalled = vv >= prev_vv * (1.0 - 1e-15) or any(float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex)
+            return proven_lb(vv, gap), False, EXACT, ""
+        stalled = vv >= prev_vv or any(float(np.dot(w - s_, w - s_)) <= 1e-30 for s_ in simplex)
         if stalled:
             if gap / nv <= _GJK_STALL_ERR_MM:
-                return nv, False, EXACT, ""
+                return proven_lb(vv, gap), False, EXACT, ""
             return lower_bound(vv, gap, "đình trệ (gap/|v|=%.2e mm)" % (gap / nv))
         prev_vv = vv
         simplex.append(w)
@@ -449,8 +479,16 @@ def _penetration_depth(a: ImplantSolid, b: ImplantSolid) -> Tuple[Optional[float
     except Exception as exc:  # pragma: no cover - scipy bắt buộc theo requirements
         return None, "không có scipy: %s" % exc
 
+    ca0, ua, ra0, ra1 = a._arrays()
+    cb0, ub, rb0, rb1 = b._arrays()
+    zero3 = np.zeros(3, dtype=np.float64)
+    rel_b0 = cb0 - ca0
+
     def h(d: np.ndarray) -> np.ndarray:
-        return a.support(d) - b.support(-d)
+        return (
+            _support_frustum_local(zero3, ua, a.length_mm, ra0, ra1, d)
+            - _support_frustum_local(rel_b0, ub, b.length_mm, rb0, rb1, -d)
+        )
 
     pts = [h(d / np.linalg.norm(d)) for d in _SEED_DIRS]
     t_end = time.perf_counter() + _EPA_TIME_BUDGET_S
@@ -563,6 +601,8 @@ def inter_axis_angle_deg(a: ImplantSolid, b: ImplantSolid, *, undirected: bool =
 
     Trục có hướng platform->apex; ``undirected=True`` coi u và -u như nhau (kết quả [0,90]).
     """
+    if type(undirected) is not bool:
+        raise MultiImplantError("undirected phải là bool thuần")
     a = _require_solid(a, "a")
     b = _require_solid(b, "b")
     u1 = np.asarray(a.axis_lps, dtype=np.float64)
@@ -590,6 +630,46 @@ class PairCheckResult:
     exactness: str = EXACT
     exactness_note: str = ""
 
+    def __post_init__(self) -> None:
+        if type(self) is not PairCheckResult:
+            raise MultiImplantError("Không chấp nhận lớp con của PairCheckResult")
+        if type(self.id_a) is not str or not self.id_a.strip() or type(self.id_b) is not str or not self.id_b.strip():
+            raise MultiImplantError("PairCheckResult: id_a và id_b phải là chuỗi không rỗng")
+        if self.id_a == self.id_b:
+            raise MultiImplantError("PairCheckResult: id_a không được trùng id_b")
+        dist = _num(self.surface_distance_mm, "surface_distance_mm")
+        if dist < 0.0:
+            raise MultiImplantError("PairCheckResult: surface_distance_mm không được âm")
+        if type(self.overlap) is not bool:
+            raise MultiImplantError("PairCheckResult: overlap phải là bool thuần")
+        if self.penetration_depth_mm is not None:
+            pen = _num(self.penetration_depth_mm, "penetration_depth_mm")
+            if pen < 0.0:
+                raise MultiImplantError("PairCheckResult: penetration_depth_mm không được âm")
+        ang = _num(self.axis_angle_deg, "axis_angle_deg")
+        if not (0.0 <= ang <= 180.0 + 1e-9):
+            raise MultiImplantError("PairCheckResult: axis_angle_deg phải nằm trong [0, 180]")
+        if type(self.violations) is not tuple:
+            raise MultiImplantError("PairCheckResult: violations phải là tuple")
+        if any(type(v) is not str or v not in _VALID_PAIR_VIOLATIONS for v in self.violations):
+            raise MultiImplantError("PairCheckResult: violations chứa mã không hợp lệ")
+        if len(set(self.violations)) != len(self.violations):
+            raise MultiImplantError("PairCheckResult: violations không được trùng lặp")
+        if type(self.passed) is not bool:
+            raise MultiImplantError("PairCheckResult: passed phải là bool thuần")
+        if self.passed is not (len(self.violations) == 0):
+            raise MultiImplantError("PairCheckResult: passed mâu thuẫn với violations")
+        if self.overlap:
+            if dist != 0.0 or VIOLATION_OVERLAP not in self.violations:
+                raise MultiImplantError("PairCheckResult: overlap=True yêu cầu surface_distance_mm=0.0 và mã 'overlap'")
+        else:
+            if VIOLATION_OVERLAP in self.violations or self.penetration_depth_mm is not None:
+                raise MultiImplantError("PairCheckResult: overlap=False mâu thuẫn với violations hoặc penetration_depth_mm")
+        if type(self.exactness) is not str or self.exactness not in (EXACT, LOWER_BOUND):
+            raise MultiImplantError("PairCheckResult: exactness không hợp lệ")
+        if type(self.exactness_note) is not str:
+            raise MultiImplantError("PairCheckResult: exactness_note phải là str")
+
 
 def _threshold(value: Any, name: str) -> float:
     v = _num(value, name)  # bool/None/NaN/Inf -> raise
@@ -610,6 +690,8 @@ def check_implant_pairs(
     Vi phạm: ``overlap`` (chạm/chồng lấn), ``too_close`` (khoảng cách bề mặt < ngưỡng), ``angle_exceeded``
     (góc trục > ngưỡng). Một cặp có thể mang nhiều mã. ``passed`` = không có vi phạm nào.
     """
+    if type(undirected_axes) is not bool:
+        raise MultiImplantError("undirected_axes phải là bool thuần")
     min_d = _threshold(min_surface_distance_mm, "min_surface_distance_mm")
     max_a = _threshold(max_axis_angle_deg, "max_axis_angle_deg")
     if isinstance(implants, (str, bytes)) or not hasattr(implants, "__len__") or not hasattr(implants, "__getitem__"):
@@ -626,9 +708,12 @@ def check_implant_pairs(
             viol: List[str] = []
             if sd.overlap:
                 viol.append(VIOLATION_OVERLAP)
-            if sd.distance_mm < min_d:
+            if sd.overlap:
+                if min_d > 0.0:
+                    viol.append(VIOLATION_TOO_CLOSE)
+            elif sd.distance_mm < min_d - _BOUNDARY_ULP_TOL_MM:
                 viol.append(VIOLATION_TOO_CLOSE)
-            if ang > max_a:
+            if ang > max_a + _BOUNDARY_ULP_TOL_DEG:
                 viol.append(VIOLATION_ANGLE_EXCEEDED)
             out.append(
                 PairCheckResult(
@@ -665,6 +750,31 @@ class GuidePair:
     center_distance_mm: float
     sleeve: SurfaceDistanceResult
     violations: Tuple[str, ...]
+    implant_sleeve: Optional[SurfaceDistanceResult] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not GuidePair:
+            raise MultiImplantError("Không chấp nhận lớp con của GuidePair")
+        if type(self.implant) is not PairCheckResult:
+            raise MultiImplantError("GuidePair: implant phải là PairCheckResult thuần")
+        PairCheckResult.__post_init__(self.implant)
+        if _num(self.platform_distance_mm, "platform_distance_mm") < 0.0:
+            raise MultiImplantError("GuidePair: platform_distance_mm không được âm")
+        if _num(self.center_distance_mm, "center_distance_mm") < 0.0:
+            raise MultiImplantError("GuidePair: center_distance_mm không được âm")
+        if type(self.sleeve) is not SurfaceDistanceResult:
+            raise MultiImplantError("GuidePair: sleeve phải là SurfaceDistanceResult thuần")
+        if self.implant_sleeve is not None and type(self.implant_sleeve) is not SurfaceDistanceResult:
+            raise MultiImplantError("GuidePair: implant_sleeve phải là SurfaceDistanceResult thuần hoặc None")
+        if type(self.violations) is not tuple or any(type(v) is not str or not v.strip() for v in self.violations):
+            raise MultiImplantError("GuidePair: violations phải là tuple chuỗi không rỗng")
+        for r in self.implant.violations:
+            if r not in self.violations:
+                raise MultiImplantError("GuidePair: thiếu mã vi phạm của implant trong violations")
+        if self.sleeve.overlap and "sleeve_collision" not in self.violations:
+            raise MultiImplantError("GuidePair: sleeve chồng lấn nhưng thiếu mã 'sleeve_collision'")
+        if self.implant_sleeve is not None and self.implant_sleeve.overlap and "implant_sleeve_collision" not in self.violations:
+            raise MultiImplantError("GuidePair: implant-sleeve chồng lấn nhưng thiếu mã 'implant_sleeve_collision'")
 
 
 @dataclass(frozen=True)
@@ -681,6 +791,46 @@ class CommonPathCheck:
     site_adjacent_clearances_mm: Tuple[float, ...] = ()
     status: str = field(default="ESTIMATED", init=False)
     requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    def __post_init__(self) -> None:
+        if type(self) is not CommonPathCheck:
+            raise MultiImplantError("Không chấp nhận lớp con của CommonPathCheck")
+        if type(self.jaw) is not str or self.jaw not in ("upper", "lower"):
+            raise MultiImplantError("CommonPathCheck: jaw phải là 'upper' hoặc 'lower'")
+        ax = _vec3_raw(self.insertion_axis_lps, "insertion_axis_lps")
+        ax_n = float(np.linalg.norm(ax))
+        if not math.isfinite(ax_n) or abs(ax_n - 1.0) > 1e-6:
+            raise MultiImplantError("CommonPathCheck: insertion_axis_lps phải là vector đơn vị")
+        if type(self.deviations_deg) is not tuple or any(_num(d, "deviations_deg") < 0.0 for d in self.deviations_deg):
+            raise MultiImplantError("CommonPathCheck: deviations_deg không hợp lệ")
+        if type(self.pairs) is not tuple or not self.pairs:
+            raise MultiImplantError("CommonPathCheck: pairs phải là tuple GuidePair không rỗng")
+        if type(self.violations) is not tuple or any(type(v) is not str or not v.strip() for v in self.violations):
+            raise MultiImplantError("CommonPathCheck: violations phải là tuple chuỗi không rỗng")
+        if type(self.adjacent_clearances_mm) is not tuple or any(
+            _num(d, "adjacent_clearances_mm") < 0.0 for d in self.adjacent_clearances_mm
+        ):
+            raise MultiImplantError("CommonPathCheck: adjacent_clearances_mm không hợp lệ")
+        if type(self.site_adjacent_clearances_mm) is not tuple or any(
+            _num(d, "site_adjacent_clearances_mm") < 0.0 for d in self.site_adjacent_clearances_mm
+        ):
+            raise MultiImplantError("CommonPathCheck: site_adjacent_clearances_mm không hợp lệ")
+        vset = set(self.violations)
+        for p in self.pairs:
+            if type(p) is not GuidePair:
+                raise MultiImplantError("CommonPathCheck: phần tử pairs phải là GuidePair thuần")
+            GuidePair.__post_init__(p)
+            for reason in p.violations:
+                key = f"R{p.implant.id_a}/R{p.implant.id_b}:{reason}"
+                if key not in vset:
+                    raise MultiImplantError("CommonPathCheck: thiếu mã vi phạm cặp trong violations tổng")
+        if (
+            any(d == 0.0 for d in self.adjacent_clearances_mm)
+            or any(d == 0.0 for d in self.site_adjacent_clearances_mm)
+        ) and not self.violations:
+            raise MultiImplantError("CommonPathCheck: có va chạm lưới răng lân cận (clearance=0) nhưng violations rỗng")
+        if any(d >= 90.0 for d in self.deviations_deg) and not self.violations:
+            raise MultiImplantError("CommonPathCheck: có góc lệch >= 90 độ nhưng violations rỗng")
 
     @property
     def compatible(self) -> bool:
@@ -702,6 +852,9 @@ class CommonPathCheck:
     def min_clearance_mm(self) -> float:
         candidates = [p.implant.surface_distance_mm for p in self.pairs]
         candidates.extend(p.sleeve.distance_mm for p in self.pairs)
+        candidates.extend(
+            p.implant_sleeve.distance_mm for p in self.pairs if p.implant_sleeve is not None
+        )
         candidates.extend(self.adjacent_clearances_mm)
         return min(candidates)
 
@@ -792,7 +945,7 @@ def _sleeve_solids(site: ImplantSite) -> List[ImplantSolid]:
 
 def _validate_adjacent_meshes(
     adjacent_meshes: Any,
-) -> List[Tuple[np.ndarray, np.ndarray, bool]]:
+) -> List[Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]]:
     """Validate an arbitrary sequence (N >= 0) of adjacent tooth meshes fail-closed."""
     if (
         adjacent_meshes is None
@@ -802,7 +955,7 @@ def _validate_adjacent_meshes(
     ):
         raise MultiImplantError("adjacent_meshes phải là dãy các lưới (vertices_lps, faces)")
 
-    validated: List[Tuple[np.ndarray, np.ndarray, bool]] = []
+    validated: List[Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]] = []
     for idx in range(len(adjacent_meshes)):
         mesh = adjacent_meshes[idx]
         if (
@@ -879,17 +1032,48 @@ def _validate_adjacent_meshes(
             u_unique, u_counts = np.unique(ukey, return_counts=True)
             if bool(np.any(u_counts > 2)):
                 raise MultiImplantError(f"adjacent_meshes[{idx}]: cạnh non-manifold (>2 mặt)")
-            is_closed = bool(u_unique.shape[0] * 2 == d_edges.shape[0])
-            if is_closed:
-                vc = v - v.mean(axis=0)
-                vol = float(
-                    np.einsum("ij,ij->", vc[f[:, 0]], np.cross(vc[f[:, 1]], vc[f[:, 2]])) / 6.0
-                )
-                if not math.isfinite(vol) or vol <= 0.0:
-                    raise MultiImplantError(
-                        f"adjacent_meshes[{idx}]: lưới kín có thể tích có dấu <= 0"
+            # Split into undirected-edge-connected components so closed tooth components always run
+            # inside-solid containment checks even if an unrelated open triangle shares the same mesh.
+            nf = int(f.shape[0])
+            order = np.argsort(ukey, kind="mergesort")
+            uk_sorted = ukey[order]
+            same_edge = np.flatnonzero(uk_sorted[:-1] == uk_sorted[1:])
+            parent = list(range(nf))
+
+            def _find(node: int) -> int:
+                while parent[node] != node:
+                    parent[node] = parent[parent[node]]
+                    node = parent[node]
+                return node
+
+            for pos in same_edge.tolist():
+                fa = int(order[pos]) % nf
+                fb = int(order[pos + 1]) % nf
+                ra, rb = _find(fa), _find(fb)
+                if ra != rb:
+                    parent[rb] = ra
+
+            comp_map: Dict[int, List[int]] = {}
+            for fi in range(nf):
+                comp_map.setdefault(_find(fi), []).append(fi)
+
+            closed_components: List[np.ndarray] = []
+            for comp_faces in comp_map.values():
+                fc = f[comp_faces]
+                dc = np.concatenate([fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]], axis=0)
+                ukc = np.minimum(dc[:, 0], dc[:, 1]) * nv + np.maximum(dc[:, 0], dc[:, 1])
+                if np.unique(ukc).shape[0] * 2 == dc.shape[0]:
+                    used_c = np.unique(fc)
+                    vc = v - v[used_c].mean(axis=0)
+                    vol = float(
+                        np.einsum("ij,ij->", vc[fc[:, 0]], np.cross(vc[fc[:, 1]], vc[fc[:, 2]])) / 6.0
                     )
-        validated.append((v, f, is_closed))
+                    if not math.isfinite(vol) or vol <= 0.0:
+                        raise MultiImplantError(
+                            f"adjacent_meshes[{idx}]: lưới kín có thể tích có dấu <= 0"
+                        )
+                    closed_components.append(fc)
+        validated.append((v, f, tuple(closed_components)))
     return validated
 
 
@@ -998,7 +1182,7 @@ def _solid_mesh_distance_mm(
     solid: ImplantSolid,
     v: np.ndarray,
     f: np.ndarray,
-    is_closed: bool,
+    closed_components: Any,
 ) -> SurfaceDistanceResult:
     """Exact SE(3)-invariant clearance between ``solid`` and an adjacent triangle mesh."""
     c0, u, r0, r1 = solid._arrays()
@@ -1066,24 +1250,29 @@ def _solid_mesh_distance_mm(
                 if d_gjk < best:
                     best = d_gjk
 
-        if is_closed:
-            # Generalized 4*pi solid-angle winding test around centered platform 0:
-            a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-            na = np.linalg.norm(a, axis=1)
-            nb = np.linalg.norm(b, axis=1)
-            nc = np.linalg.norm(c, axis=1)
-            if bool(np.any((na <= CONTACT_TOL_MM) | (nb <= CONTACT_TOL_MM) | (nc <= CONTACT_TOL_MM))):
-                return SurfaceDistanceResult(0.0, True, None, "chạm đỉnh lưới răng lân cận")
-            num = np.einsum("ij,ij->i", a, np.cross(b, c))
-            den = (
-                na * nb * nc
-                + np.einsum("ij,ij->i", a, b) * nc
-                + np.einsum("ij,ij->i", b, c) * na
-                + np.einsum("ij,ij->i", c, a) * nb
-            )
-            omega = float(np.sum(2.0 * np.arctan2(num, den))) / (4.0 * math.pi)
-            if abs(omega) > 0.5:
-                return SurfaceDistanceResult(0.0, True, None, "nằm trong lưới răng lân cận kín")
+        comps: Tuple[np.ndarray, ...] = (
+            (f,) if closed_components is True else (() if closed_components is False else tuple(closed_components))
+        )
+        for fc in comps:
+            # Generalized 4*pi solid-angle winding test per closed component at platform (0) and midpoint (0.5*L*u):
+            for shift_pt in (np.zeros(3, dtype=np.float64), 0.5 * L * u):
+                tri_c = w[fc] - shift_pt
+                a, b, c = tri_c[:, 0], tri_c[:, 1], tri_c[:, 2]
+                na = np.linalg.norm(a, axis=1)
+                nb = np.linalg.norm(b, axis=1)
+                nc = np.linalg.norm(c, axis=1)
+                if bool(np.any((na <= CONTACT_TOL_MM) | (nb <= CONTACT_TOL_MM) | (nc <= CONTACT_TOL_MM))):
+                    return SurfaceDistanceResult(0.0, True, None, "chạm đỉnh lưới răng lân cận")
+                num = np.einsum("ij,ij->i", a, np.cross(b, c))
+                den = (
+                    na * nb * nc
+                    + np.einsum("ij,ij->i", a, b) * nc
+                    + np.einsum("ij,ij->i", b, c) * na
+                    + np.einsum("ij,ij->i", c, a) * nb
+                )
+                omega = float(np.sum(2.0 * np.arctan2(num, den))) / (4.0 * math.pi)
+                if abs(omega) > 0.5:
+                    return SurfaceDistanceResult(0.0, True, None, "nằm trong lưới răng lân cận kín")
 
     if not math.isfinite(best):
         raise MultiImplantError("khoảng cách tới lưới răng lân cận không hữu hạn")
@@ -1156,13 +1345,30 @@ def check_common_insertion_path(
         sleeve = _worst_sleeve_contact(
             [implant_surface_distance_mm(x, y) for x, y in product(sleeves[i], sleeves[j])]
         )
+        cross_imp_sleeve = _worst_sleeve_contact(
+            [implant_surface_distance_mm(solids[i], y) for y in sleeves[j]]
+            + [implant_surface_distance_mm(solids[j], x) for x in sleeves[i]]
+        )
         reasons = list(pair.violations)
         if sleeve.overlap:
             reasons.append("sleeve_collision")
-        elif sleeve.distance_mm < sleeve_gap:
+        elif sleeve.distance_mm < sleeve_gap - _BOUNDARY_ULP_TOL_MM:
             reasons.append("sleeve_clearance")
+        if cross_imp_sleeve.overlap:
+            reasons.append("implant_sleeve_collision")
+        elif cross_imp_sleeve.distance_mm < sleeve_gap - _BOUNDARY_ULP_TOL_MM:
+            reasons.append("implant_sleeve_clearance")
         violations.extend(f"R{pair.id_a}/R{pair.id_b}:{reason}" for reason in reasons)
-        pairs.append(GuidePair(pair, float(np.linalg.norm(pa - pb)), center, sleeve, tuple(reasons)))
+        pairs.append(
+            GuidePair(
+                pair,
+                float(np.linalg.norm(pa - pb)),
+                center,
+                sleeve,
+                tuple(reasons),
+                implant_sleeve=cross_imp_sleeve,
+            )
+        )
 
     adj_clearances: List[float] = []
     site_adj_clearances: List[float] = []
@@ -1958,6 +2164,8 @@ class ImplantParallelismInput:
     axis_lps: Tuple[float, float, float]
     platform_diameter_mm: float
     site_fdi: Optional[int] = None
+    length_mm: Optional[float] = None
+    apex_diameter_mm: Optional[float] = None
 
     def __post_init__(self) -> None:
         if type(self) is not ImplantParallelismInput:
@@ -1976,11 +2184,19 @@ class ImplantParallelismInput:
             except Exception as exc:  # noqa: BLE001
                 raise MultiImplantError("site_fdi không hợp lệ") from exc
             fdi_val = fdi_int
+        len_val: Optional[float] = None if self.length_mm is None else _par_size_mm(self.length_mm, "length_mm")
+        apex_val: Optional[float] = (
+            None if self.apex_diameter_mm is None else _par_size_mm(self.apex_diameter_mm, "apex_diameter_mm")
+        )
+        if apex_val is not None and len_val is None:
+            raise MultiImplantError("apex_diameter_mm yêu cầu cung cấp kèm length_mm")
         object.__setattr__(self, "implant_id", clean_id)
         object.__setattr__(self, "platform_lps", p)
         object.__setattr__(self, "axis_lps", u)
         object.__setattr__(self, "platform_diameter_mm", diam)
         object.__setattr__(self, "site_fdi", fdi_val)
+        object.__setattr__(self, "length_mm", len_val)
+        object.__setattr__(self, "apex_diameter_mm", apex_val)
 
     @classmethod
     def from_solid(
@@ -1997,6 +2213,8 @@ class ImplantParallelismInput:
             axis_lps=solid.axis_lps,
             platform_diameter_mm=solid.platform_diameter_mm,
             site_fdi=site_fdi,
+            length_mm=solid.length_mm,
+            apex_diameter_mm=solid.apex_diameter_mm,
         )
 
     @classmethod
@@ -2015,7 +2233,32 @@ class ImplantParallelismInput:
             axis_lps=plan.axis_lps,
             platform_diameter_mm=plan.diameter_mm,
             site_fdi=site_fdi,
+            length_mm=plan.length_mm,
+            apex_diameter_mm=plan.diameter_mm,
         )
+
+
+def _par_pair_body_overlap(a: ImplantParallelismInput, b: ImplantParallelismInput) -> bool:
+    """Return True when both inputs carry 3D length and their full implant frustum bodies collide."""
+    if a.length_mm is None or b.length_mm is None:
+        return False
+    sa = ImplantSolid(
+        a.implant_id,
+        a.platform_lps,
+        a.axis_lps,
+        a.length_mm,
+        a.platform_diameter_mm,
+        a.apex_diameter_mm if a.apex_diameter_mm is not None else a.platform_diameter_mm,
+    )
+    sb = ImplantSolid(
+        b.implant_id,
+        b.platform_lps,
+        b.axis_lps,
+        b.length_mm,
+        b.platform_diameter_mm,
+        b.apex_diameter_mm if b.apex_diameter_mm is not None else b.platform_diameter_mm,
+    )
+    return implant_surface_distance_mm(sa, sb).overlap
 
 
 @dataclass(frozen=True)
@@ -2060,8 +2303,7 @@ class ImplantPairParallelismItem:
             raise MultiImplantError("vertical_step_passed phải là bool")
         if type(self.passed) is not bool:
             raise MultiImplantError("passed phải là bool")
-        expected_collision = edge_d < 0.0
-        if self.collision is not expected_collision:
+        if edge_d < -_BOUNDARY_ULP_TOL_MM and not self.collision:
             raise MultiImplantError("collision mâu thuẫn với platform_edge_clearance_mm")
         if self.collision and self.spacing_status != PAIR_SPACING_STATUS_COLLISION:
             raise MultiImplantError("collision=True bắt buộc spacing_status='COLLISION'")
@@ -2148,6 +2390,12 @@ class MultiImplantParallelismReport:
                     _arch_index(imp.site_fdi, "FDI")
                 except Exception as exc:  # noqa: BLE001
                     raise MultiImplantError(f"implants[{idx}].site_fdi không hợp lệ") from exc
+            if imp.length_mm is not None:
+                _par_size_mm(imp.length_mm, f"implants[{idx}].length_mm")
+            if imp.apex_diameter_mm is not None:
+                if imp.length_mm is None:
+                    raise MultiImplantError(f"implants[{idx}].apex_diameter_mm yêu cầu kèm length_mm")
+                _par_size_mm(imp.apex_diameter_mm, f"implants[{idx}].apex_diameter_mm")
 
         if type(self.implant_ids) is not tuple or self.implant_ids != tuple(i.implant_id for i in self.implants):
             raise MultiImplantError("implant_ids không khớp danh sách implants")
@@ -2237,9 +2485,9 @@ class MultiImplantParallelismReport:
 
         _verify_minimax_cone_kkt(units, draw_arr, math.radians(exp_max_half), self.support_indices)
 
-        if exp_max_half <= t_straight:
+        if exp_max_half <= t_straight + _BOUNDARY_ULP_TOL_DEG:
             exp_angle_status = PARALLELISM_STATUS_PASS_STRAIGHT
-        elif exp_max_half <= t_angled:
+        elif exp_max_half <= t_angled + _BOUNDARY_ULP_TOL_DEG:
             exp_angle_status = PARALLELISM_STATUS_PASS_ANGLED_TIBASE
         else:
             exp_angle_status = PARALLELISM_STATUS_FAIL
@@ -2275,10 +2523,12 @@ class MultiImplantParallelismReport:
                     or not math.isclose(p.vertical_step_mm, exp_vstep, rel_tol=0.0, abs_tol=1e-9)
                 ):
                     raise MultiImplantError(f"pairs[{pair_idx - 1}] sai lệch số đo so với hình học implants")
-                if exp_edge_clear < 0.0:
+                exp_body_col = _par_pair_body_overlap(self.implants[i], self.implants[j])
+                exp_p_col = (exp_edge_clear < -_BOUNDARY_ULP_TOL_MM) or exp_body_col
+                if exp_p_col:
                     exp_p_sp = PAIR_SPACING_STATUS_COLLISION
                     exp_failure_reasons.append(f"COLLISION[{exp_id_a},{exp_id_b}]")
-                elif exp_edge_clear < t_edge:
+                elif exp_edge_clear < t_edge - _BOUNDARY_ULP_TOL_MM:
                     exp_p_sp = PAIR_SPACING_STATUS_TOO_CLOSE
                     exp_failure_reasons.append(f"TOO_CLOSE[{exp_id_a},{exp_id_b}]")
                 else:
@@ -2287,10 +2537,13 @@ class MultiImplantParallelismReport:
                     raise MultiImplantError(
                         f"pairs[{pair_idx - 1}].spacing_status mâu thuẫn với min_inter_implant_edge_mm"
                     )
-                exp_p_col = exp_edge_clear < 0.0
                 if p.collision is not exp_p_col:
                     raise MultiImplantError(f"pairs[{pair_idx - 1}].collision mâu thuẫn với khoảng hở thực tế")
-                exp_p_vs = True if self.max_vertical_step_mm is None else (exp_vstep <= self.max_vertical_step_mm)
+                exp_p_vs = (
+                    True
+                    if self.max_vertical_step_mm is None
+                    else (exp_vstep <= self.max_vertical_step_mm + _BOUNDARY_ULP_TOL_MM)
+                )
                 if p.vertical_step_passed is not exp_p_vs:
                     raise MultiImplantError(
                         f"pairs[{pair_idx - 1}].vertical_step_passed mâu thuẫn với max_vertical_step_mm"
@@ -2416,12 +2669,24 @@ def evaluate_multi_implant_parallelism_and_crestal_spacing(
             except Exception as exc:  # noqa: BLE001
                 raise MultiImplantError(f"implants[{idx}].site_fdi không hợp lệ") from exc
             fdi_val = item.site_fdi
+        len_val: Optional[float] = (
+            None if item.length_mm is None else _par_size_mm(item.length_mm, f"implants[{idx}].length_mm")
+        )
+        apex_val: Optional[float] = (
+            None
+            if item.apex_diameter_mm is None
+            else _par_size_mm(item.apex_diameter_mm, f"implants[{idx}].apex_diameter_mm")
+        )
+        if apex_val is not None and len_val is None:
+            raise MultiImplantError(f"implants[{idx}].apex_diameter_mm yêu cầu kèm length_mm")
         clean_item = object.__new__(ImplantParallelismInput)
         object.__setattr__(clean_item, "implant_id", cid)
         object.__setattr__(clean_item, "platform_lps", plat)
         object.__setattr__(clean_item, "axis_lps", ax)
         object.__setattr__(clean_item, "platform_diameter_mm", diam)
         object.__setattr__(clean_item, "site_fdi", fdi_val)
+        object.__setattr__(clean_item, "length_mm", len_val)
+        object.__setattr__(clean_item, "apex_diameter_mm", apex_val)
         validated_inputs.append(clean_item)
 
     n = len(validated_inputs)
@@ -2446,9 +2711,9 @@ def evaluate_multi_implant_parallelism_and_crestal_spacing(
         raise MultiImplantError("max_half_angle_deg không hữu hạn hoặc >= 90 độ")
 
     # Guard math.isfinite BEFORE every if/elif/else so NaN can never fall into PASS.
-    if max_half_angle_deg <= t_straight:
+    if max_half_angle_deg <= t_straight + _BOUNDARY_ULP_TOL_DEG:
         angle_status = PARALLELISM_STATUS_PASS_STRAIGHT
-    elif max_half_angle_deg <= t_angled:
+    elif max_half_angle_deg <= t_angled + _BOUNDARY_ULP_TOL_DEG:
         angle_status = PARALLELISM_STATUS_PASS_ANGLED_TIBASE
     else:
         angle_status = PARALLELISM_STATUS_FAIL
@@ -2473,11 +2738,12 @@ def evaluate_multi_implant_parallelism_and_crestal_spacing(
             if not math.isfinite(v_step) or v_step < 0.0:
                 raise MultiImplantError("Chênh lệch chiều đứng platform không hữu hạn")
 
-            if edge_clear < 0.0:
+            body_col = _par_pair_body_overlap(validated_inputs[i], validated_inputs[j])
+            if edge_clear < -_BOUNDARY_ULP_TOL_MM or body_col:
                 p_collision = True
                 p_spacing_status = PAIR_SPACING_STATUS_COLLISION
                 failure_reasons.append(f"COLLISION[{id_a},{id_b}]")
-            elif edge_clear < t_edge:
+            elif edge_clear < t_edge - _BOUNDARY_ULP_TOL_MM:
                 p_collision = False
                 p_spacing_status = PAIR_SPACING_STATUS_TOO_CLOSE
                 failure_reasons.append(f"TOO_CLOSE[{id_a},{id_b}]")
@@ -2488,7 +2754,7 @@ def evaluate_multi_implant_parallelism_and_crestal_spacing(
             if t_vstep is None:
                 p_vstep_ok = True
             else:
-                p_vstep_ok = v_step <= t_vstep
+                p_vstep_ok = v_step <= t_vstep + _BOUNDARY_ULP_TOL_MM
                 if not p_vstep_ok:
                     failure_reasons.append(f"VERTICAL_STEP_EXCEEDED[{id_a},{id_b}]")
 
@@ -2524,7 +2790,7 @@ def evaluate_multi_implant_parallelism_and_crestal_spacing(
     has_collision = any(p.collision for p in pair_items)
     if has_collision:
         spacing_status = PAIR_SPACING_STATUS_COLLISION
-    elif min_edge_clear < t_edge:
+    elif min_edge_clear < t_edge - _BOUNDARY_ULP_TOL_MM:
         spacing_status = PAIR_SPACING_STATUS_TOO_CLOSE
     else:
         spacing_status = PAIR_SPACING_STATUS_PASS
