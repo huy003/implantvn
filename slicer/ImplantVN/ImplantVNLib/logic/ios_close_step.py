@@ -112,8 +112,13 @@ from ivn.mesh_qc import (
 _QC_MAX_ABS_VAL: float = 1e100
 _QC_MAX_PART_ID_LEN: int = 128
 _QC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+_QC_DEC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
 _QC_PRINT_FIELDS = frozenset(f.name for f in _dc_fields(GuidePrintabilityMeshQC))
 _QC_DEC_FIELDS = frozenset(f.name for f in _dc_fields(DecimationDeviationQC))
+_QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_QC_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
 
 _QC_PHI_PATH_RE = _re.compile(r"(?:[/\\]|(?<!\w)[A-Za-z]:|[~])", _re.IGNORECASE)
 _QC_PHI_EMAIL_RE = _re.compile(
@@ -122,19 +127,40 @@ _QC_PHI_EMAIL_RE = _re.compile(
 _QC_MAX_EXTRA_SAMPLES: int = 12_000
 _QC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
-    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
-    r"|other[\s_.\-]*patient(?:[\s_.\-]*names?)?"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth|comments?|address|telephone))?"
+    r"|other[\s_.\-]*patient(?:[\s_.\-]*(?:names?|ids?))?"
     r"|accession[\s_.\-]*number|accessionnumber"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*id|requestedprocedureid"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*description|requestedproceduredescription"
+    r"|scheduled[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|scheduledprocedurestepid"
+    r"|performed[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|performedprocedurestepid"
+    r"|admission[\s_.\-]*id|admissionid"
+    r"|service[\s_.\-]*episode[\s_.\-]*id|serviceepisodeid"
     r"|study[\s_.\-]*id|studyid"
+    r"|study[\s_.\-]*instance[\s_.\-]*uid|studyinstanceuid"
+    r"|series[\s_.\-]*instance[\s_.\-]*uid|seriesinstanceuid"
+    r"|sop[\s_.\-]*instance[\s_.\-]*uid|sopinstanceuid"
+    r"|frame[\s_.\-]*of[\s_.\-]*reference[\s_.\-]*uid|frameofreferenceuid"
+    r"|institution[\s_.\-]*name|institutionname"
+    r"|referring[\s_.\-]*physician|referringphysician"
+    r"|performing[\s_.\-]*physician|performingphysician"
+    r"|operators?[\s_.\-]*name|operatorsname"
     r"|birth[\s_.\-]*date"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
     r"|ho[\s_.\-]*va[\s_.\-]*ten"
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
-    r"|hounsfield|misch|lekholm|zarb"
+    r"|mat[\s_./\-]*do[\s_./\-]*xuong"
+    r"|hounsfield|misch|lekholm|zarb|density"
     r")",
     _re.IGNORECASE,
+)
+_QC_DICOM_TAG_RE = _re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
 )
 _QC_PHI_PREFIXED_CODE_RE = _re.compile(
     r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s\"'\]\)]|$)"
@@ -146,17 +172,20 @@ _QC_PHI_SEP_UNIT_RE = _re.compile(
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
     r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
 _QC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
-    r"|[A-Z]{2,}d[\s_.\-]*[1-4](?:$|[\W_])"
-    r"|(?<=[a-z])D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
+    r"|(?<=[a-z])D[1-4](?:$|[\W_])"
     r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
     r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
     r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[1-4](?:$|[\W_])"
 )
 _QC_FORBIDDEN_TOKENS = frozenset(
     {
@@ -187,42 +216,59 @@ class MeshPrintQCError(Exception):
     """Fail-closed validation error for SLA printability & decimation fidelity QC summaries."""
 
 
+def _qc_fold_diacritics(text: str) -> str:
+    import unicodedata as _ud
+
+    nfd = _ud.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if _ud.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
 def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
-    """Independent zero-echo strict ASCII PHI/F06/PII guard on part_id."""
+    """Independent zero-echo PHI/DICOM/F06/PII guard on part_id."""
+    import unicodedata as _ud
+
     if value is None:
         return None
     if type(value) is not str:
-        raise MeshPrintQCError(f"{name}: chỉ chấp nhận chuỗi ASCII str thuần hoặc None")
+        raise MeshPrintQCError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
     if not value or not value.strip() or len(value) > _QC_MAX_PART_ID_LEN:
         raise MeshPrintQCError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
-    if any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
-        raise MeshPrintQCError(f"{name}: chỉ chấp nhận ký tự ASCII in được; không lặp lại giá trị")
-    if _QC_PHI_PATH_RE.search(value):
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or _ud.category(ch) in _QC_FORBIDDEN_UNICODE_CATS
+        for ch in value
+    ):
+        raise MeshPrintQCError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
+    norm = _ud.normalize("NFKC", value).translate(_QC_DASH_MAP)
+    folded = _qc_fold_diacritics(norm)
+    if _QC_PHI_PATH_RE.search(norm):
         raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
-    for m in _QC_PHI_EMAIL_RE.finditer(value):
+    for m in _QC_PHI_EMAIL_RE.finditer(norm):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
-    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";]+", "", value)
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", norm)
     if _re.search(r"\d{9,}", compact_digits):
         raise MeshPrintQCError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
-    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
-    stripped_sep = _re.sub(r"[\s_.\-]+", "", value)
+    stripped_sep = _re.sub(r"[\s_.\-]+", "", folded)
     if (
-        _QC_PHI_SUBSTR_RE.search(value)
+        _QC_DICOM_TAG_RE.search(norm)
+        or _QC_PHI_SUBSTR_RE.search(norm)
+        or _QC_PHI_SUBSTR_RE.search(folded)
         or _QC_PHI_SUBSTR_RE.search(camel)
         or _QC_PHI_SUBSTR_RE.search(stripped_sep)
-        or _QC_PHI_PREFIXED_CODE_RE.search(value)
-        or _QC_PHI_SEP_UNIT_RE.search(value)
+        or _QC_PHI_PREFIXED_CODE_RE.search(folded)
+        or _QC_PHI_SEP_UNIT_RE.search(folded)
         or _QC_PHI_SEP_UNIT_RE.search(camel)
         or _QC_PHI_SEP_UNIT_RE.search(alnum)
-        or _QC_F06_D_GRADE_RE.search(value)
+        or _QC_F06_D_GRADE_RE.search(folded)
         or _QC_F06_D_GRADE_RE.search(camel)
     ):
-        raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI hoặc mật độ xương F06; không lặp lại giá trị")
+        raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
     if tokens & _QC_FORBIDDEN_TOKENS:
         raise MeshPrintQCError(f"{name}: từ chối mã nghi là PHI/F06 hoặc literal bị cấm; không lặp lại giá trị")
@@ -372,6 +418,9 @@ def _verify_and_serialize_printability(qc: Any) -> Dict[str, Any]:
     max_si_t = _qc_exact_int(inst_dict["max_self_intersections"], "printability_qc.max_self_intersections", min_value=0)
     max_nm_t = _qc_exact_int(inst_dict["max_non_manifold_edges"], "printability_qc.max_non_manifold_edges", min_value=0)
     max_bnd_t = _qc_exact_int(inst_dict["max_boundary_edges"], "printability_qc.max_boundary_edges", min_value=0)
+    edge_ulp = _qc_exact_float(inst_dict["edge_length_ulp_tol_mm"], "printability_qc.edge_length_ulp_tol_mm", allow_zero=True)
+    if edge_ulp > min(1e-7, 1e-3 * min_edge_t):
+        raise MeshPrintQCError("printability_qc: edge_length_ulp_tol_mm vượt giới hạn ULP hợp lệ")
 
     exp_reasons: List[str] = []
     if n_bnd > max_bnd_t:
@@ -384,7 +433,7 @@ def _verify_and_serialize_printability(qc: Any) -> Dict[str, Any]:
         exp_reasons.append("INCONSISTENT_WINDING")
     if chk_si and n_si is not None and n_si > max_si_t:
         exp_reasons.append("SELF_INTERSECTIONS_EXCEEDED")
-    if min_edge_m < min_edge_t:
+    if min_edge_m + edge_ulp < min_edge_t:
         exp_reasons.append("MIN_EDGE_LENGTH_BELOW_THRESHOLD")
     if max_ar_m > max_ar_t:
         exp_reasons.append("MAX_ASPECT_RATIO_EXCEEDED")
@@ -442,6 +491,7 @@ def _verify_and_serialize_printability(qc: Any) -> Dict[str, Any]:
             "max_non_manifold_edges": max_nm_t,
             "max_boundary_edges": max_bnd_t,
         },
+        "edge_length_ulp_tol_mm": edge_ulp,
         "failure_reasons": exp_reasons,
     }
 
@@ -547,11 +597,35 @@ def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
             raise MeshPrintQCError("decimation_qc: volume_drift_pct phải là None")
         v_drift = None
 
+    def _qc_val_comp_eulers(raw_ce: Any, name: str, n_comp_val: int, nf_val: int, tot_euler: int, closed_flag: bool):
+        if type(raw_ce) is not tuple or len(raw_ce) != n_comp_val:
+            raise MeshPrintQCError(f"decimation_qc: {name} phải là tuple có độ dài == n_components")
+        vals = [
+            _qc_exact_int(c, f"decimation_qc.{name}[{i}]", min_value=-3 * nf_val, max_value=4 * nf_val)
+            for i, c in enumerate(raw_ce)
+        ]
+        if vals != sorted(vals):
+            raise MeshPrintQCError(f"decimation_qc: {name} phải được sắp xếp tăng dần")
+        if closed_flag:
+            if sum(vals) != tot_euler:
+                raise MeshPrintQCError(f"decimation_qc: tổng {name} không khớp euler tổng")
+            if any(c > 2 or (c % 2 != 0) for c in vals):
+                raise MeshPrintQCError(f"decimation_qc: {name} vi phạm tính chẵn <= 2 của mặt kín định hướng")
+        return vals
+
+    o_comp_eulers = _qc_val_comp_eulers(
+        inst_dict["orig_component_eulers"], "orig_component_eulers", o_comp, o_nf, o_euler, o_closed
+    )
+    d_comp_eulers = _qc_val_comp_eulers(
+        inst_dict["dec_component_eulers"], "dec_component_eulers", d_comp, d_nf, d_euler, d_closed
+    )
+
     topo_pres = _qc_exact_bool(inst_dict["topology_preserved"], "decimation_qc.topology_preserved")
     req_topo = _qc_exact_bool(inst_dict["require_topology_preservation"], "decimation_qc.require_topology_preservation")
     exp_topo = (
         o_euler == d_euler
         and o_comp == d_comp
+        and o_comp_eulers == d_comp_eulers
         and o_bnd == d_bnd
         and o_nme == d_nme
         and o_nmv == d_nmv
@@ -564,9 +638,27 @@ def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
     max_r_t = _qc_exact_float(inst_dict["max_rms_mm"], "decimation_qc.max_rms_mm")
     max_v_t = _qc_exact_float(inst_dict["max_volume_drift_pct"], "decimation_qc.max_volume_drift_pct")
 
+    h_ver = _qc_exact_bool(inst_dict["hausdorff_verified"], "decimation_qc.hausdorff_verified")
+    raw_hub = inst_dict["hausdorff_upper_bound_mm"]
+    if raw_hub is None:
+        h_ub: Optional[float] = None
+    else:
+        h_ub = _qc_exact_float(raw_hub, "decimation_qc.hausdorff_upper_bound_mm", allow_zero=True)
+        if h_ub + 1e-9 < haus:
+            raise MeshPrintQCError("decimation_qc: hausdorff_upper_bound_mm < hausdorff_mm")
+    if not h_ver:
+        if haus > max_h_t:
+            raise MeshPrintQCError("decimation_qc: hausdorff_verified=False mâu thuẫn với haus > max_hausdorff_mm")
+        if h_ub is None or h_ub <= max_h_t:
+            raise MeshPrintQCError("decimation_qc: hausdorff_verified=False yêu cầu hausdorff_upper_bound_mm > max_hausdorff_mm")
+    elif haus <= max_h_t and h_ub is not None and h_ub > max_h_t + 1e-12:
+        raise MeshPrintQCError("decimation_qc: hausdorff_verified=True mâu thuẫn với hausdorff_upper_bound_mm > max_hausdorff_mm")
+
     exp_reasons: List[str] = []
     if haus > max_h_t:
         exp_reasons.append("HAUSDORFF_EXCEEDED")
+    elif not h_ver:
+        exp_reasons.append("HAUSDORFF_UPPER_BOUND_UNVERIFIED")
     if rms > max_r_t:
         exp_reasons.append("RMS_EXCEEDED")
     has_bad_sign = (
@@ -590,10 +682,15 @@ def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
     if list(raw_reasons) != exp_reasons:
         raise MeshPrintQCError("decimation_qc: failure_reasons mâu thuẫn với các chỉ số đo")
     exp_passed = len(exp_reasons) == 0
-    exp_status = "PASS" if exp_passed else "FAIL"
+    if exp_passed:
+        exp_status = "PASS"
+    elif exp_reasons == ["HAUSDORFF_UPPER_BOUND_UNVERIFIED"]:
+        exp_status = "UNKNOWN"
+    else:
+        exp_status = "FAIL"
     status = inst_dict["status"]
     passed = _qc_exact_bool(inst_dict["passed"], "decimation_qc.passed")
-    if type(status) is not str or status not in _QC_ALLOWED_STATUSES or status != exp_status or passed is not exp_passed:
+    if type(status) is not str or status not in _QC_DEC_ALLOWED_STATUSES or status != exp_status or passed is not exp_passed:
         raise MeshPrintQCError("decimation_qc: status/passed mâu thuẫn với failure_reasons")
 
     return {
@@ -607,6 +704,8 @@ def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
         "forward_hausdorff_mm": fwd_h,
         "backward_hausdorff_mm": bwd_h,
         "hausdorff_mm": haus,
+        "hausdorff_verified": h_ver,
+        "hausdorff_upper_bound_mm": h_ub,
         "forward_rms_mm": fwd_r,
         "backward_rms_mm": bwd_r,
         "rms_mm": rms,
@@ -617,6 +716,8 @@ def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
         "volume_drift_pct": v_drift,
         "orig_euler": o_euler,
         "dec_euler": d_euler,
+        "orig_component_eulers": o_comp_eulers,
+        "dec_component_eulers": d_comp_eulers,
         "orig_n_components": o_comp,
         "dec_n_components": d_comp,
         "orig_n_boundary_edges": o_bnd,
@@ -682,6 +783,8 @@ def print_and_decimation_qc_summary(
         blocking_reasons.append("NO_QC_INPUTS_PROVIDED")
     elif print_payload["status"] == "FAIL" or dec_payload["status"] == "FAIL":
         overall_status = "FAIL"
+    elif dec_payload["status"] == "UNKNOWN":
+        overall_status = "UNKNOWN"
     else:
         overall_status = "PASS"
 

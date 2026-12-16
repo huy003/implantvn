@@ -480,6 +480,8 @@ def summarize_mesh_qc(
 
 import math as _math
 import re as _re
+import sys as _sys
+import unicodedata as _unicodedata
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass as _dataclass, fields as _dc_fields
 from typing import Any as _Any, List as _List, Optional as _Optional, Tuple as _Tuple
@@ -487,6 +489,10 @@ from typing import Any as _Any, List as _List, Optional as _Optional, Tuple as _
 _PQC_MAX_ABS_COORD: float = 1e100
 _PQC_MAX_PART_ID_LEN: int = 128
 _PQC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+_PQC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_PQC_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
 
 PRINTABILITY_FAILURE_REASONS = frozenset(
     {
@@ -544,19 +550,40 @@ _PQC_PHI_EMAIL_RE = _re.compile(
 )
 _PQC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
-    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
-    r"|other[\s_.\-]*patient(?:[\s_.\-]*names?)?"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth|comments?|address|telephone))?"
+    r"|other[\s_.\-]*patient(?:[\s_.\-]*(?:names?|ids?))?"
     r"|accession[\s_.\-]*number|accessionnumber"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*id|requestedprocedureid"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*description|requestedproceduredescription"
+    r"|scheduled[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|scheduledprocedurestepid"
+    r"|performed[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|performedprocedurestepid"
+    r"|admission[\s_.\-]*id|admissionid"
+    r"|service[\s_.\-]*episode[\s_.\-]*id|serviceepisodeid"
     r"|study[\s_.\-]*id|studyid"
+    r"|study[\s_.\-]*instance[\s_.\-]*uid|studyinstanceuid"
+    r"|series[\s_.\-]*instance[\s_.\-]*uid|seriesinstanceuid"
+    r"|sop[\s_.\-]*instance[\s_.\-]*uid|sopinstanceuid"
+    r"|frame[\s_.\-]*of[\s_.\-]*reference[\s_.\-]*uid|frameofreferenceuid"
+    r"|institution[\s_.\-]*name|institutionname"
+    r"|referring[\s_.\-]*physician|referringphysician"
+    r"|performing[\s_.\-]*physician|performingphysician"
+    r"|operators?[\s_.\-]*name|operatorsname"
     r"|birth[\s_.\-]*date"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
     r"|ho[\s_.\-]*va[\s_.\-]*ten"
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
-    r"|hounsfield|misch|lekholm|zarb"
+    r"|mat[\s_./\-]*do[\s_./\-]*xuong"
+    r"|hounsfield|misch|lekholm|zarb|density"
     r")",
     _re.IGNORECASE,
+)
+_PQC_DICOM_TAG_RE = _re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
 )
 _PQC_PHI_PREFIXED_CODE_RE = _re.compile(
     r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s\"'\]\)]|$)"
@@ -568,17 +595,20 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
     r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
 _PQC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
-    r"|[A-Z]{2,}d[\s_.\-]*[1-4](?:$|[\W_])"
-    r"|(?<=[a-z])D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
+    r"|(?<=[a-z])D[1-4](?:$|[\W_])"
     r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
     r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
     r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[1-4](?:$|[\W_])"
 )
 _PQC_FORBIDDEN_TOKENS = frozenset(
     {
@@ -605,42 +635,55 @@ _PQC_FORBIDDEN_TOKENS = frozenset(
 )
 
 
+def _pqc_fold_diacritics(text: str) -> str:
+    nfd = _unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if _unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
-    """Zero-echo strict ASCII PHI/F06/PII guard for optional part identifier."""
+    """Zero-echo PHI/DICOM/F06/PII guard for optional part identifier."""
     if value is None:
         return None
     if type(value) is not str:
-        raise MeshError(f"{name}: chỉ chấp nhận chuỗi ASCII str thuần hoặc None")
+        raise MeshError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
     if not value or not value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
         raise MeshError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
-    if any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
-        raise MeshError(f"{name}: chỉ chấp nhận ký tự ASCII in được; không lặp lại giá trị")
-    if _PQC_PHI_PATH_RE.search(value):
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or _unicodedata.category(ch) in _PQC_FORBIDDEN_UNICODE_CATS
+        for ch in value
+    ):
+        raise MeshError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
+    norm = _unicodedata.normalize("NFKC", value).translate(_PQC_DASH_MAP)
+    folded = _pqc_fold_diacritics(norm)
+    if _PQC_PHI_PATH_RE.search(norm):
         raise MeshError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
-    for m in _PQC_PHI_EMAIL_RE.finditer(value):
+    for m in _PQC_PHI_EMAIL_RE.finditer(norm):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             raise MeshError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
-    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";]+", "", value)
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", norm)
     if _re.search(r"\d{9,}", compact_digits):
         raise MeshError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
-    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
-    stripped_sep = _re.sub(r"[\s_.\-]+", "", value)
+    stripped_sep = _re.sub(r"[\s_.\-]+", "", folded)
     if (
-        _PQC_PHI_SUBSTR_RE.search(value)
+        _PQC_DICOM_TAG_RE.search(norm)
+        or _PQC_PHI_SUBSTR_RE.search(norm)
+        or _PQC_PHI_SUBSTR_RE.search(folded)
         or _PQC_PHI_SUBSTR_RE.search(camel)
         or _PQC_PHI_SUBSTR_RE.search(stripped_sep)
-        or _PQC_PHI_PREFIXED_CODE_RE.search(value)
-        or _PQC_PHI_SEP_UNIT_RE.search(value)
+        or _PQC_PHI_PREFIXED_CODE_RE.search(folded)
+        or _PQC_PHI_SEP_UNIT_RE.search(folded)
         or _PQC_PHI_SEP_UNIT_RE.search(camel)
         or _PQC_PHI_SEP_UNIT_RE.search(alnum)
-        or _PQC_F06_D_GRADE_RE.search(value)
+        or _PQC_F06_D_GRADE_RE.search(folded)
         or _PQC_F06_D_GRADE_RE.search(camel)
     ):
-        raise MeshError(f"{name}: từ chối nhãn nghi là PHI hoặc mật độ xương F06; không lặp lại giá trị")
+        raise MeshError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
     if tokens & _PQC_FORBIDDEN_TOKENS:
         raise MeshError(f"{name}: từ chối mã nghi là PHI/F06 hoặc literal bị cấm; không lặp lại giá trị")
@@ -1003,6 +1046,78 @@ def _pqc_count_nested_shell_pairs(
     return n_nested
 
 
+def _pqc_max_edge_ulp_tol(min_edge_thr: float) -> float:
+    return min(1e-7, 1e-3 * min_edge_thr)
+
+
+def _pqc_count_inter_shell_contacts(
+    v_rel: np.ndarray,
+    f_used: np.ndarray,
+    comp_labels: np.ndarray,
+    n_components: int,
+    contact_tol: float,
+) -> int:
+    """Detect exact geometric point-to-face / edge-to-edge contacts between distinct components."""
+    if n_components < 2:
+        return 0
+    from ivn.mesh_offset import _point_tri_dist2
+
+    comp_faces: _List[np.ndarray] = []
+    comp_verts: _List[np.ndarray] = []
+    comp_lo: _List[np.ndarray] = []
+    comp_hi: _List[np.ndarray] = []
+    for cid in range(n_components):
+        fc = f_used[comp_labels == cid]
+        if len(fc) == 0:
+            continue
+        vc_idx = np.unique(fc)
+        vc = v_rel[vc_idx]
+        comp_faces.append(fc)
+        comp_verts.append(vc)
+        comp_lo.append(vc.min(axis=0))
+        comp_hi.append(vc.max(axis=0))
+    m = len(comp_faces)
+    if m < 2:
+        return 0
+
+    tol2 = contact_tol * contact_tol
+    contacts = 0
+    for i in range(m):
+        for j in range(i + 1, m):
+            if bool(np.any(comp_hi[i] + contact_tol < comp_lo[j]) or np.any(comp_hi[j] + contact_tol < comp_lo[i])):
+                continue
+            ov_lo = np.maximum(comp_lo[i], comp_lo[j]) - contact_tol
+            ov_hi = np.minimum(comp_hi[i], comp_hi[j]) + contact_tol
+            found_pair = False
+            for vi_pts, fj_idx in ((comp_verts[i], comp_faces[j]), (comp_verts[j], comp_faces[i])):
+                in_v = np.all((vi_pts >= ov_lo) & (vi_pts <= ov_hi), axis=1)
+                if not bool(np.any(in_v)):
+                    continue
+                pts = vi_pts[in_v]
+                ta, tb, tc = v_rel[fj_idx[:, 0]], v_rel[fj_idx[:, 1]], v_rel[fj_idx[:, 2]]
+                t_lo = np.minimum(np.minimum(ta, tb), tc)
+                t_hi = np.maximum(np.maximum(ta, tb), tc)
+                in_t = np.all((t_hi >= ov_lo) & (t_lo <= ov_hi), axis=1)
+                if not bool(np.any(in_t)):
+                    continue
+                ta, tb, tc = ta[in_t], tb[in_t], tc[in_t]
+                t_lo, t_hi = t_lo[in_t], t_hi[in_t]
+                cand = np.all(
+                    (pts[:, None, :] >= t_lo[None, :, :] - contact_tol)
+                    & (pts[:, None, :] <= t_hi[None, :, :] + contact_tol),
+                    axis=2,
+                )
+                if bool(np.any(cand)):
+                    qi, ti = np.nonzero(cand)
+                    d2 = _point_tri_dist2(pts[qi], ta[ti], tb[ti], tc[ti])
+                    if bool(np.any(d2 <= tol2)):
+                        found_pair = True
+                        break
+            if found_pair:
+                contacts += 1
+    return contacts
+
+
 def _pqc_expected_reasons(
     *,
     n_boundary_edges: int,
@@ -1022,6 +1137,7 @@ def _pqc_expected_reasons(
     n_nested_shell_pairs: int,
     volume_mm3: _Optional[float],
     min_wall_volume_mm3: float,
+    edge_length_ulp_tol_mm: float = 0.0,
 ) -> _Tuple[str, ...]:
     reasons: _List[str] = []
     if n_boundary_edges > max_boundary_edges:
@@ -1034,7 +1150,7 @@ def _pqc_expected_reasons(
         reasons.append("INCONSISTENT_WINDING")
     if check_self_intersections and n_self_intersections is not None and n_self_intersections > max_self_intersections:
         reasons.append("SELF_INTERSECTIONS_EXCEEDED")
-    if min_edge_length_mm_measured < min_edge_length_mm:
+    if min_edge_length_mm_measured + edge_length_ulp_tol_mm < min_edge_length_mm:
         reasons.append("MIN_EDGE_LENGTH_BELOW_THRESHOLD")
     if max_aspect_ratio_measured > max_aspect_ratio:
         reasons.append("MAX_ASPECT_RATIO_EXCEEDED")
@@ -1084,6 +1200,7 @@ class GuidePrintabilityMeshQC:
     status: str
     passed: bool
     failure_reasons: _Tuple[str, ...]
+    edge_length_ulp_tol_mm: float = 0.0
 
     def __post_init__(self) -> None:
         GuidePrintabilityMeshQC.validate(self)
@@ -1181,6 +1298,9 @@ class GuidePrintabilityMeshQC:
         max_si_thr = _pqc_int_scalar(self.max_self_intersections, "max_self_intersections", min_value=0, exact_int=True)
         max_nm_thr = _pqc_int_scalar(self.max_non_manifold_edges, "max_non_manifold_edges", min_value=0, exact_int=True)
         max_bnd_thr = _pqc_int_scalar(self.max_boundary_edges, "max_boundary_edges", min_value=0, exact_int=True)
+        edge_ulp = _pqc_real_scalar(self.edge_length_ulp_tol_mm, "edge_length_ulp_tol_mm", allow_zero=True, exact_float=True)
+        if edge_ulp > _pqc_max_edge_ulp_tol(min_edge_thr):
+            raise MeshError("GuidePrintabilityMeshQC: edge_length_ulp_tol_mm vượt giới hạn ULP hợp lệ")
 
         exp_reasons = _pqc_expected_reasons(
             n_boundary_edges=n_bnd,
@@ -1200,6 +1320,7 @@ class GuidePrintabilityMeshQC:
             n_nested_shell_pairs=n_nest,
             volume_mm3=vol,
             min_wall_volume_mm3=min_vol_thr,
+            edge_length_ulp_tol_mm=edge_ulp,
         )
         exp_passed = len(exp_reasons) == 0
         exp_status = "PASS" if exp_passed else "FAIL"
@@ -1269,6 +1390,54 @@ def evaluate_guide_printability_mesh_qc(
     v_rel = v_used_raw - centroid
     if not np.all(np.isfinite(v_rel)):
         raise MeshError("tọa độ sau dịch tâm không hữu hạn")
+
+    max_coord = max(1.0, float(np.max(np.abs(v_used_raw))))
+    coord_ulp_tol = float(64.0 * _sys.float_info.epsilon * max_coord)
+    weld_tol = min(coord_ulp_tol, 1e-8)
+    edge_ulp_tol = min(coord_ulp_tol, _pqc_max_edge_ulp_tol(min_edge_thr))
+
+    # Canonicalize coincident vertex coordinates (exact / within coordinate ULP tolerance)
+    # BEFORE topological pinch/edge verification so unwelded pinch vertices cannot evade QC.
+    from scipy.spatial import cKDTree
+
+    v_norm_zero = np.where(v_rel == 0.0, 0.0, v_rel)
+    weld_pairs = cKDTree(v_norm_zero).query_pairs(r=weld_tol, output_type="ndarray")
+    if len(weld_pairs) > 0:
+        parent = np.arange(n_referenced, dtype=np.int64)
+
+        def _pqc_find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = int(parent[x])
+            return x
+
+        for a_i, b_i in weld_pairs.tolist():
+            ra, rb = _pqc_find(a_i), _pqc_find(b_i)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+        roots = np.array([_pqc_find(i) for i in range(n_referenced)], dtype=np.int64)
+        uniq_roots, inv_roots = np.unique(roots, return_inverse=True)
+        f_welded = inv_roots[f_used].astype(np.int64, copy=False)
+        if bool(
+            np.any(
+                (f_welded[:, 0] == f_welded[:, 1])
+                | (f_welded[:, 1] == f_welded[:, 2])
+                | (f_welded[:, 0] == f_welded[:, 2])
+            )
+        ):
+            raise MeshError("lưới chứa tam giác suy biến sau khi hợp nhất đỉnh trùng tọa độ")
+        v_welded = np.zeros((len(uniq_roots), 3), dtype=np.float64)
+        counts = np.bincount(inv_roots, minlength=len(uniq_roots)).astype(np.float64)
+        np.add.at(v_welded, inv_roots, v_rel)
+        v_welded /= counts[:, None]
+        v_rel = v_welded
+        f_used = f_welded
+        n_referenced = int(len(v_welded))
+        if n_referenced < 3:
+            raise MeshError("lưới cần ít nhất 3 đỉnh phân biệt sau hợp nhất tọa độ trùng")
 
     from ivn.mesh_ops import _CROSS_ROUNDOFF, _build_edge_table, _face_labels, _pinch_vertices
 
@@ -1402,6 +1571,12 @@ def evaluate_guide_printability_mesh_qc(
             min_value=0,
             max_value=n_faces * (n_faces - 1) // 2,
         )
+        if n_self_intersections == 0 and int(n_components) >= 2:
+            n_contacts = _pqc_count_inter_shell_contacts(
+                v_rel, f_used, comp_labels, int(n_components), weld_tol
+            )
+            if n_contacts > 0:
+                n_self_intersections = min(n_contacts, n_faces * (n_faces - 1) // 2)
     else:
         n_self_intersections = None
 
@@ -1423,6 +1598,7 @@ def evaluate_guide_printability_mesh_qc(
         n_nested_shell_pairs=n_nested_shell_pairs,
         volume_mm3=volume_mm3,
         min_wall_volume_mm3=min_vol_thr,
+        edge_length_ulp_tol_mm=edge_ulp_tol,
     )
     passed = len(reasons) == 0
     return GuidePrintabilityMeshQC(
@@ -1457,4 +1633,5 @@ def evaluate_guide_printability_mesh_qc(
         status="PASS" if passed else "FAIL",
         passed=passed,
         failure_reasons=reasons,
+        edge_length_ulp_tol_mm=edge_ulp_tol,
     )

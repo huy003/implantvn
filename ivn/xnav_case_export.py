@@ -274,11 +274,23 @@ _XNAV_QC_PHI_PHONE_RE = _xnav_re.compile(
 _XNAV_QC_PHI_SSN_RE = _xnav_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _XNAV_QC_DICOM_PS315_TOKENS = (
     "accessionnumber",
+    "admissionid",
+    "admittingdiagnoses",
+    "requestedprocedureid",
+    "requestedproceduredescription",
+    "scheduledprocedurestepid",
+    "performedprocedurestepid",
+    "issuerofadmissionid",
+    "serviceepisodeid",
     "studyid",
     "studydate",
     "studytime",
+    "studyinstanceuid",
     "seriesdate",
     "seriestime",
+    "seriesinstanceuid",
+    "sopinstanceuid",
+    "frameofreferenceuid",
     "acquisitiondate",
     "acquisitiontime",
     "contentdate",
@@ -293,13 +305,38 @@ _XNAV_QC_DICOM_PS315_TOKENS = (
     "nameofphysiciansreadingstudy",
     "operatorsname",
     "reviewername",
+    "verifyingobserver",
+    "personname",
     "stationname",
     "deviceserial",
     "medicalrecord",
+    "otherpatientnames",
+    "otherpatientids",
+    "issuerofpatientid",
+    "patientcomments",
+    "patientbirthname",
+    "patientmotherbirthname",
+    "currentpatientlocation",
+    "patientinstitutionresidence",
+    "visitcomments",
     "ethnicgroup",
     "occupation",
     "militaryrank",
     "branchofservice",
+)
+_XNAV_QC_DICOM_TAG_KEY_RE = _xnav_re.compile(r"^[0-9a-fA-F]{8}$")
+_XNAV_QC_DICOM_TAG_TEXT_RE = _xnav_re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
+)
+_XNAV_QC_DICOM_VRS = frozenset(
+    {
+        "AE", "AS", "AT", "CS", "DA", "DS", "DT", "FL", "FD", "IS", "LO", "LT",
+        "OB", "OD", "OF", "OL", "OV", "OW", "PN", "SH", "SL", "SQ", "SS", "ST",
+        "SV", "TM", "UC", "UI", "UL", "UN", "UR", "US", "UT", "UV",
+    }
 )
 _XNAV_QC_F06_RE = _xnav_re.compile(
     r"(?:"
@@ -309,7 +346,9 @@ _XNAV_QC_F06_RE = _xnav_re.compile(
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
     r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
+    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
     r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
@@ -321,6 +360,18 @@ _XNAV_QC_F06_RE = _xnav_re.compile(
     r")",
     _xnav_re.IGNORECASE,
 )
+_XNAV_QC_ALLOWED_RESEARCH_LABELS = frozenset(
+    {
+        "RESEARCH ONLY",
+        "NOT FOR CLINICAL USE",
+        "RESEARCH ONLY - NOT FOR CLINICAL USE",
+        "NOT FOR CLINICAL USE - RESEARCH ONLY",
+        "RESEARCH ONLY - NOT FOR SURGICAL USE",
+        "RESEARCH ONLY - NOT FOR CLINICAL OR SURGICAL USE",
+        "RESEARCH ONLY - NOT FOR CLINICAL USE - NOT A VALIDATED XNAV/XGUIDE/MININAVIDENT FILE",
+        "RESEARCH ONLY - NOT FOR CLINICAL USE - NOT A VALIDATED NAVIDENT FILE",
+    }
+)
 _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE = _xnav_re.compile(
     r"research[\s_.-]+only|not[\s_.-]+for[\s_.-]+clinical[\s_.-]+use",
     _xnav_re.IGNORECASE,
@@ -329,14 +380,22 @@ _XNAV_QC_NESTED_LABEL_SAFE_RE = _xnav_re.compile(
     r"research[\s_.-]+only|not[\s_.-]+for[\s_.-]+clinical[\s_.-]+use|\bestimated\b",
     _xnav_re.IGNORECASE,
 )
+_XNAV_QC_NEGATED_RESEARCH_RE = _xnav_re.compile(
+    r"\bnot[\s_.-]+research[\s_.-]+only\b",
+    _xnav_re.IGNORECASE,
+)
 _XNAV_QC_NEGATED_CLINICAL_RE = _xnav_re.compile(
-    r"\bnot[\s_.-]+(?:for[\s_.-]+)?clinical[\s_.-]+use\b",
+    r"\bnot[\s_.-]+(?:for[\s_.-]+)?(?:clinical|surg\w*)(?:[\s_.-]+or[\s_.-]+(?:clinical|surg\w*))?[\s_.-]+use\b"
+    r"|\bnot[\s_.-]+a[\s_.-]+validated\b"
+    r"|\bnot[\s_.-]+(?:approved|cleared|certified)\b"
+    r"|\bunapproved\b",
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
-    r"(?:approved|cleared|certified|validated)[\s_.-]+(?:for[\s_.-]+)?clinical"
-    r"|clinical[\s_.-]+(?:surgery|use|cleared|approved|ready)"
-    r"|for[\s_.-]+clinical[\s_.-]+use",
+    r"(?:approved|cleared|certified|validated|intended|ready)[\s_.-]+(?:for[\s_.-]+)?(?:clinical|surg\w*|patient|diagnostic|therapeutic)"
+    r"|(?:clinical|surg\w*)[\s_.-]+(?:surgery|use|cleared|approved|ready|navigation|guidance)"
+    r"|for[\s_.-]+(?:clinical|surg\w*)(?:[\s_.-]+use)?"
+    r"|\b(?:approved|cleared|certified)\b",
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_NEGATED_APPROVAL_STATUS_RE = _xnav_re.compile(
@@ -344,11 +403,23 @@ _XNAV_QC_NEGATED_APPROVAL_STATUS_RE = _xnav_re.compile(
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_BAD_APPROVAL_STATUS_RE = _xnav_re.compile(
-    r"\b(?:approved|cleared|certified)\b",
+    r"\b(?:approved|cleared|certified)\b"
+    r"|\bfor[\s_.-]+(?:clinical|surg\w*)\b",
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_APPROVAL_BOOL_KEYS = frozenset(
-    {"approved", "is_approved", "clinical_approved", "clinically_approved"}
+    {
+        "approved",
+        "is_approved",
+        "clinical_approved",
+        "clinically_approved",
+        "surgical_approved",
+        "surgically_approved",
+        "cleared",
+        "is_cleared",
+        "certified",
+        "is_certified",
+    }
 )
 _XNAV_QC_APPROVAL_STR_KEYS = frozenset({"approval", "approval_status", "approval_state"})
 _XNAV_QC_GOVERNANCE_TEXT_KEY_TOKENS = ("label", "disclaimer", "note", "notice", "warning", "banner")
@@ -362,6 +433,10 @@ _XNAV_QC_SCHEMA_REASONS = frozenset(
         "missing_implant_length",
         "missing_implant_diameter",
         "missing_implant_transform",
+        "native_nav_plan_invalid",
+        "invalid_coordinate_frame_or_unit",
+        "implant_geometry_frame_inconsistent",
+        "implant_tooth_number_mismatch",
     }
 )
 _XNAV_QC_GEOM_REASONS = frozenset(
@@ -483,19 +558,45 @@ def _xnav_camel_split(text: str) -> str:
     return _xnav_re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
 
 
+def _xnav_canon_key(key: str) -> str:
+    return _xnav_re.sub(r"[\s.-]+", "_", _xnav_camel_split(key)).lower().strip("_")
+
+
 def _xnav_is_numeric_key(key: str) -> bool:
     low = key.lower()
-    return low in _XNAV_QC_NUMERIC_EXACT_KEYS or low.endswith(_XNAV_QC_NUMERIC_SUFFIXES)
+    canon = _xnav_canon_key(key)
+    return (
+        low in _XNAV_QC_NUMERIC_EXACT_KEYS
+        or canon in _XNAV_QC_NUMERIC_EXACT_KEYS
+        or low.endswith(_XNAV_QC_NUMERIC_SUFFIXES)
+        or canon.endswith(_XNAV_QC_NUMERIC_SUFFIXES)
+    )
 
 
 def _xnav_is_matrix_key(key: str) -> bool:
     low = key.lower()
-    return low in _XNAV_QC_MATRIX_EXACT_KEYS or low.endswith(_XNAV_QC_MATRIX_SUFFIXES)
+    canon = _xnav_canon_key(key)
+    return (
+        low in _XNAV_QC_MATRIX_EXACT_KEYS
+        or canon in _XNAV_QC_MATRIX_EXACT_KEYS
+        or low.endswith(_XNAV_QC_MATRIX_SUFFIXES)
+        or canon.endswith(_XNAV_QC_MATRIX_SUFFIXES)
+    )
 
 
 def _xnav_is_plural_matrix_key(key: str) -> bool:
     low = key.lower()
-    return low in _XNAV_QC_PLURAL_MATRIX_EXACT_KEYS or low.endswith(_XNAV_QC_PLURAL_MATRIX_SUFFIXES)
+    canon = _xnav_canon_key(key)
+    return (
+        low in _XNAV_QC_PLURAL_MATRIX_EXACT_KEYS
+        or canon in _XNAV_QC_PLURAL_MATRIX_EXACT_KEYS
+        or low.endswith(_XNAV_QC_PLURAL_MATRIX_SUFFIXES)
+        or canon.endswith(_XNAV_QC_PLURAL_MATRIX_SUFFIXES)
+    )
+
+
+def _xnav_is_pb_matrix_dict(obj: Any) -> bool:
+    return type(obj) is dict and {"row", "col", "data"}.issubset(obj.keys())
 
 
 def _xnav_fold_diacritics(text: str) -> str:
@@ -509,8 +610,23 @@ def _xnav_norm_label_text(text: str) -> str:
     return " ".join(nfkc.split())
 
 
+def _xnav_norm_allowlist_label(text: str) -> str:
+    norm = _xnav_norm_label_text(text)
+    norm = _xnav_re.sub(r"\s*-\s*", " - ", norm)
+    return norm.upper()
+
+
+def _xnav_norm_status_text(text: str) -> str:
+    nfkc = _xnav_unicodedata.normalize("NFKC", text).translate(_XNAV_QC_DASH_MAP)
+    split = _xnav_camel_split(nfkc)
+    return " ".join(_xnav_re.sub(r"[_./-]+", " ", split).split())
+
+
 def _xnav_label_has_forbidden_clinical(norm_lbl: str) -> bool:
-    cleaned = _XNAV_QC_NEGATED_CLINICAL_RE.sub(" ", norm_lbl)
+    status_norm = _xnav_norm_status_text(norm_lbl)
+    if _XNAV_QC_NEGATED_RESEARCH_RE.search(status_norm):
+        return True
+    cleaned = _XNAV_QC_NEGATED_CLINICAL_RE.sub(" ", status_norm)
     return _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE.search(cleaned) is not None
 
 
@@ -542,6 +658,10 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
     alnum_folded = _xnav_re.sub(r"[\s_./-]+", "", folded).lower()
     if any(tok in alnum_folded for tok in _XNAV_QC_DICOM_PS315_TOKENS):
         return "dicom_ps315_identifier"
+    if is_key and _XNAV_QC_DICOM_TAG_KEY_RE.fullmatch(norm.strip()):
+        return "dicom_hex_tag_key"
+    if _XNAV_QC_DICOM_TAG_TEXT_RE.search(norm):
+        return "dicom_hex_tag"
     for cand in (norm, split_norm, folded, split_folded):
         if _XNAV_QC_PHI_MARKER_RE.search(cand):
             return "patient_phi_marker"
@@ -649,8 +769,8 @@ def _xnav_qc_no_dup(pairs: Any) -> Dict[str, Any]:
 
 
 def _xnav_extract_matrix(raw: Any, name: str) -> np.ndarray:
-    """Parse a 4x4, 3x4 affine, or 3x3 rotation matrix from ``{row, col, data}``, 2D list/tuple, or flat 16/12/9."""
-    if type(raw) is dict and set(raw.keys()) == {"row", "col", "data"}:
+    """Parse a 4x4, 3x4 affine, or 3x3 rotation matrix from ``{row, col, data, ...}``, 2D list/tuple, or flat 16/12/9."""
+    if _xnav_is_pb_matrix_dict(raw):
         row, col, data = raw["row"], raw["col"], raw["data"]
         if type(row) is not int or type(col) is not int or (row, col) not in ((4, 4), (3, 4), (3, 3)):
             raise N.NavExportError(f"{name}: transform row/col must be exact int (4,4), (3,4), or (3,3)")
@@ -1044,6 +1164,7 @@ def verify_xnav_case_export_integrity(
     approval_values: _XNavList[Any] = []
     approval_governance_bad = False
     nested_clinical_label_bad = False
+    pb_frame_unit_bad = False
     node_count = 0
     max_depth_seen = 0
     phi_findings = 0
@@ -1060,7 +1181,7 @@ def verify_xnav_case_export_integrity(
         numeric_ctx: bool = False,
         matrix_already_recorded: bool = False,
     ) -> None:
-        nonlocal node_count, max_depth_seen, phi_findings, approval_governance_bad, nested_clinical_label_bad
+        nonlocal node_count, max_depth_seen, phi_findings, approval_governance_bad, nested_clinical_label_bad, pb_frame_unit_bad
         if depth > _XNAV_QC_MAX_DEPTH:
             raise N.NavExportError(f"export_payload recursion depth exceeds {_XNAV_QC_MAX_DEPTH}")
         if depth > max_depth_seen:
@@ -1088,8 +1209,8 @@ def verify_xnav_case_export_integrity(
             if numeric_ctx:
                 raise N.NavExportError(f"string forbidden in numeric field at depth {depth} (0 echo)")
             if key_hint is not None:
-                kh_low = key_hint.lower()
-                if kh_low != "label" and any(tok in kh_low for tok in _XNAV_QC_GOVERNANCE_TEXT_KEY_TOKENS):
+                kh_canon = _xnav_canon_key(key_hint)
+                if kh_canon != "label" and any(tok in kh_canon for tok in _XNAV_QC_GOVERNANCE_TEXT_KEY_TOKENS):
                     if _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(node)):
                         nested_clinical_label_bad = True
             kind = _xnav_text_has_phi_or_f06(node, key_hint=key_hint, is_key=False)
@@ -1106,10 +1227,8 @@ def verify_xnav_case_export_integrity(
                 raise N.NavExportError(f"circular reference detected at depth {depth}")
             active_ids.add(oid)
             try:
-                is_pb_mat = set(node.keys()) == {"row", "col", "data"}
-                if is_pb_mat and not matrix_already_recorded:
-                    _record_matrices(depth, node, allow_list=False)
-                for k, v in node.items():
+                # Validate keys & detect DICOM JSON elements BEFORE matrix extraction (zero-echo privacy first).
+                for k in node.keys():
                     if type(k) is not str:
                         raise N.NavExportError(f"dict keys must be exact plain str at depth {depth} (0 echo)")
                     k_kind = _xnav_text_has_phi_or_f06(k, is_key=True)
@@ -1119,26 +1238,55 @@ def verify_xnav_case_export_integrity(
                             raise N.NavExportError(
                                 f"export_payload rejected: forbidden PHI or F06 key detected ({k_kind}, 0 echo)"
                             )
-                    kl = k.lower()
-                    if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(
+                is_dicom_json = (
+                    "vr" in node
+                    and type(node["vr"]) is str
+                    and node["vr"].upper() in _XNAV_QC_DICOM_VRS
+                    and any(dk in node for dk in ("Value", "InlineBinary", "BulkDataURI"))
+                ) or bool({"Alphabetic", "Ideographic", "Phonetic"} & set(node.keys()))
+                if is_dicom_json:
+                    phi_findings += 1
+                    if require_phi_free:
+                        raise N.NavExportError(
+                            "export_payload rejected: forbidden DICOM JSON element detected (dicom_json_element, 0 echo)"
+                        )
+                is_pb_mat = _xnav_is_pb_matrix_dict(node)
+                if is_pb_mat:
+                    if not matrix_already_recorded:
+                        _record_matrices(depth, node, allow_list=False)
+                    for uk in ("unit", "units"):
+                        if uk in node and node[uk] is not None:
+                            if type(node[uk]) is not str or node[uk] != "mm":
+                                pb_frame_unit_bad = True
+                    if "handedness" in node and node["handedness"] is not None:
+                        if type(node["handedness"]) is not str or node["handedness"] != "right":
+                            pb_frame_unit_bad = True
+                    if "coordinate_system" in node and node["coordinate_system"] is not None:
+                        if type(node["coordinate_system"]) is not str or node["coordinate_system"] not in ("CBCT_LPS", "LPS"):
+                            pb_frame_unit_bad = True
+                for k, v in node.items():
+                    kc = _xnav_canon_key(k)
+                    if kc in _XNAV_QC_APPROVAL_STR_KEYS or kc.endswith(
                         ("_approval", "_approval_status", "_approval_state")
                     ):
-                        if kl == "approval":
+                        if kc == "approval":
                             approval_values.append(v)
                         if not (type(v) is str and v == "not_approved"):
                             approval_governance_bad = True
-                    elif kl in _XNAV_QC_APPROVAL_BOOL_KEYS:
+                    elif kc in _XNAV_QC_APPROVAL_BOOL_KEYS or kc.endswith(
+                        ("_approved", "_cleared", "_certified")
+                    ):
                         if v is not False and v is not None and not (type(v) is str and v == "not_approved"):
                             approval_governance_bad = True
-                    elif kl == "requires_doctor_confirmation":
+                    elif kc == "requires_doctor_confirmation":
                         if v is not True:
                             approval_governance_bad = True
-                    elif "status" in kl or kl.endswith("_state"):
+                    elif "status" in kc or kc.endswith("_state"):
                         if type(v) is str:
-                            sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
+                            sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_status_text(v))
                             if _XNAV_QC_BAD_APPROVAL_STATUS_RE.search(sv_clean):
                                 approval_governance_bad = True
-                    if kl == "label":
+                    if kc == "label":
                         if type(v) is not str or not v.strip():
                             nested_clinical_label_bad = True
                         else:
@@ -1150,7 +1298,7 @@ def verify_xnav_case_export_integrity(
                     child_numeric = numeric_ctx or _xnav_is_numeric_key(k)
                     child_mat_recorded = False
                     if _xnav_is_matrix_key(k):
-                        if v is None and kl in _XNAV_QC_NULLABLE_MATRIX_KEYS:
+                        if v is None and kc in _XNAV_QC_NULLABLE_MATRIX_KEYS:
                             child_mat_recorded = True
                         else:
                             _record_matrices(depth + 1, v, allow_list=_xnav_is_plural_matrix_key(k))
@@ -1196,7 +1344,7 @@ def verify_xnav_case_export_integrity(
 
     # Verify strict allow_nan=False JSON serializability after cycle/type check.
     try:
-        json.dumps(payload, allow_nan=False)
+        payload_json = json.dumps(payload, allow_nan=False)
     except (TypeError, ValueError, OverflowError, RecursionError):
         raise N.NavExportError("export_payload is not allow_nan=False JSON serializable") from None
 
@@ -1210,8 +1358,10 @@ def verify_xnav_case_export_integrity(
         reasons.append("missing_required_label")
     else:
         lbl_norm = _xnav_norm_label_text(top_label)
+        lbl_allow = _xnav_norm_allowlist_label(top_label)
         if (
-            not _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE.search(lbl_norm)
+            lbl_allow not in _XNAV_QC_ALLOWED_RESEARCH_LABELS
+            or not _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE.search(lbl_norm)
             or _xnav_label_has_forbidden_clinical(lbl_norm)
             or nested_clinical_label_bad
         ):
@@ -1229,6 +1379,34 @@ def verify_xnav_case_export_integrity(
     if (not has_primary_approval) or (not all_approvals_safe):
         schema_ok = False
         reasons.append("approval_must_be_not_approved")
+
+    # Enforce declared coordinate frame, units, and handedness whenever present (explicit or native).
+    frame_unit_bad = pb_frame_unit_bad
+    if "unit" in payload and payload["unit"] is not None:
+        if type(payload["unit"]) is not str or payload["unit"] != "mm":
+            frame_unit_bad = True
+    if "coordinate_system" in payload and payload["coordinate_system"] is not None:
+        if type(payload["coordinate_system"]) is not str or payload["coordinate_system"] not in ("CBCT_LPS", "LPS"):
+            frame_unit_bad = True
+    if "handedness" in payload and payload["handedness"] is not None:
+        if type(payload["handedness"]) is not str or payload["handedness"] != "right":
+            frame_unit_bad = True
+    if frame_unit_bad:
+        schema_ok = False
+        if "invalid_coordinate_frame_or_unit" not in reasons:
+            reasons.append("invalid_coordinate_frame_or_unit")
+
+    # Dispatch native nav_export schema payloads through N.loads after privacy scan (0-echo sanitized).
+    is_native_nav_plan = (payload.get("schema") == N.SCHEMA_NAME) or (
+        {"schema_version", "coordinate_system", "unit", "handedness", "image", "provenance"} <= set(payload.keys())
+    )
+    if is_native_nav_plan:
+        try:
+            N.loads(payload_json)
+        except N.NavExportError:
+            schema_ok = False
+            if "native_nav_plan_invalid" not in reasons:
+                reasons.append("native_nav_plan_invalid")
 
     not_pop = payload.get("not_populated")
     diam_explicitly_unpopulated = (
@@ -1260,25 +1438,38 @@ def verify_xnav_case_export_integrity(
     lengths: _XNavList[float] = []
     diameters: _XNavList[float] = []
     for idx, imp in enumerate(implants_list):
+        imp_fdi: Optional[int] = None
+        imp_univ: Optional[int] = None
         if "fdi" in imp and imp["fdi"] is not None:
             if type(imp["fdi"]) is not int or imp["fdi"] not in _XNAV_QC_PERMANENT_FDI:
                 raise N.NavExportError(f"implants[{idx}].fdi: invalid ISO 3950 permanent FDI code")
+            imp_fdi = imp["fdi"]
         if "identifier" in imp and imp["identifier"] is not None:
             if type(imp["identifier"]) is not int or not (1 <= imp["identifier"] <= 32):
                 raise N.NavExportError(f"implants[{idx}].identifier: invalid Universal tooth number (1..32)")
+            imp_univ = imp["identifier"]
+        if imp_fdi is not None and imp_univ is not None:
+            if N.fdi_to_universal(imp_fdi) != imp_univ:
+                schema_ok = False
+                if "implant_tooth_number_mismatch" not in reasons:
+                    reasons.append("implant_tooth_number_mismatch")
 
         has_len_mm = "length_mm" in imp and imp["length_mm"] is not None
         has_len = "length" in imp and imp["length"] is not None
+        imp_len: Optional[float] = None
         if has_len_mm and has_len:
             l1 = _xnav_payload_num(imp["length_mm"], f"implants[{idx}].length_mm", positive=True)
             l2 = _xnav_payload_num(imp["length"], f"implants[{idx}].length", positive=True)
             if abs(l1 - l2) > 1e-9:
                 raise N.NavExportError(f"implants[{idx}]: conflicting length_mm and length values")
+            imp_len = l1
             lengths.append(l1)
         elif has_len_mm:
-            lengths.append(_xnav_payload_num(imp["length_mm"], f"implants[{idx}].length_mm", positive=True))
+            imp_len = _xnav_payload_num(imp["length_mm"], f"implants[{idx}].length_mm", positive=True)
+            lengths.append(imp_len)
         elif has_len:
-            lengths.append(_xnav_payload_num(imp["length"], f"implants[{idx}].length", positive=True))
+            imp_len = _xnav_payload_num(imp["length"], f"implants[{idx}].length", positive=True)
+            lengths.append(imp_len)
         else:
             schema_ok = False
             if "missing_implant_length" not in reasons:
@@ -1300,6 +1491,57 @@ def verify_xnav_case_export_integrity(
             if "missing_implant_diameter" not in reasons:
                 reasons.append("missing_implant_diameter")
 
+        # Enforce declared endpoint / axis / matrix_4x4 geometric consistency whenever present.
+        geom_frame_bad = False
+        imp_m4: Optional[np.ndarray] = None
+        if "matrix_4x4" in imp and imp["matrix_4x4"] is not None:
+            imp_m4 = _xnav_extract_matrix(imp["matrix_4x4"], f"implants[{idx}].matrix_4x4")
+            if imp_m4.shape != (4, 4):
+                geom_frame_bad = True
+                imp_m4 = None
+
+        def _parse_vec3_opt(field_key: str) -> Optional[np.ndarray]:
+            nonlocal geom_frame_bad
+            if field_key not in imp or imp[field_key] is None:
+                return None
+            raw_v = imp[field_key]
+            if type(raw_v) not in (list, tuple) or len(raw_v) != 3:
+                geom_frame_bad = True
+                return None
+            arr = np.array([_xnav_payload_num(c, f"implants[{idx}].{field_key}") for c in raw_v], dtype=np.float64)
+            return arr
+
+        plat_vec = _parse_vec3_opt("platform_lps")
+        apex_vec = _parse_vec3_opt("apex_lps")
+        axis_vec = _parse_vec3_opt("axis_lps")
+        if axis_vec is not None:
+            ax_norm = float(np.linalg.norm(axis_vec))
+            if not _xnav_math.isfinite(ax_norm) or abs(ax_norm - 1.0) > 1e-6:
+                geom_frame_bad = True
+                axis_vec = None
+        if plat_vec is not None and apex_vec is not None:
+            delta_pa = apex_vec - plat_vec
+            dist_pa = float(np.linalg.norm(delta_pa))
+            if not _xnav_math.isfinite(dist_pa) or dist_pa <= 1e-9:
+                geom_frame_bad = True
+            else:
+                if imp_len is not None and abs(dist_pa - imp_len) > 1e-4:
+                    geom_frame_bad = True
+                if axis_vec is not None:
+                    if float(np.max(np.abs(delta_pa / dist_pa - axis_vec))) > 1e-4:
+                        geom_frame_bad = True
+                    if imp_len is not None and float(np.max(np.abs((plat_vec + imp_len * axis_vec) - apex_vec))) > 1e-4:
+                        geom_frame_bad = True
+        if imp_m4 is not None:
+            if plat_vec is not None and float(np.max(np.abs(imp_m4[:3, 3] - plat_vec))) > 1e-4:
+                geom_frame_bad = True
+            if axis_vec is not None and float(np.max(np.abs(imp_m4[:3, 2] - axis_vec))) > 1e-4:
+                geom_frame_bad = True
+        if geom_frame_bad:
+            schema_ok = False
+            if "implant_geometry_frame_inconsistent" not in reasons:
+                reasons.append("implant_geometry_frame_inconsistent")
+
         has_imp_tf = False
         for k, v in imp.items():
             if v is None:
@@ -1312,7 +1554,7 @@ def verify_xnav_case_export_integrity(
                 else:
                     has_imp_tf = True
                     break
-            elif type(v) is dict and set(v.keys()) == {"row", "col", "data"}:
+            elif _xnav_is_pb_matrix_dict(v):
                 has_imp_tf = True
                 break
             elif _xnav_looks_like_rigid_2d_matrix(v):

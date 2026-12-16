@@ -154,11 +154,23 @@ _FDI_SUM_PHI_PHONE_RE = _fdi_re.compile(
 _FDI_SUM_PHI_SSN_RE = _fdi_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _FDI_SUM_DICOM_PS315_TOKENS = (
     "accessionnumber",
+    "admissionid",
+    "admittingdiagnoses",
+    "requestedprocedureid",
+    "requestedproceduredescription",
+    "scheduledprocedurestepid",
+    "performedprocedurestepid",
+    "issuerofadmissionid",
+    "serviceepisodeid",
     "studyid",
     "studydate",
     "studytime",
+    "studyinstanceuid",
     "seriesdate",
     "seriestime",
+    "seriesinstanceuid",
+    "sopinstanceuid",
+    "frameofreferenceuid",
     "acquisitiondate",
     "acquisitiontime",
     "contentdate",
@@ -173,13 +185,30 @@ _FDI_SUM_DICOM_PS315_TOKENS = (
     "nameofphysiciansreadingstudy",
     "operatorsname",
     "reviewername",
+    "verifyingobserver",
+    "personname",
     "stationname",
     "deviceserial",
     "medicalrecord",
+    "otherpatientnames",
+    "otherpatientids",
+    "issuerofpatientid",
+    "patientcomments",
+    "patientbirthname",
+    "patientmotherbirthname",
+    "currentpatientlocation",
+    "patientinstitutionresidence",
+    "visitcomments",
     "ethnicgroup",
     "occupation",
     "militaryrank",
     "branchofservice",
+)
+_FDI_SUM_DICOM_TAG_RE = _fdi_re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0050|0054|0070|0400)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
 )
 _FDI_SUM_F06_RE = _fdi_re.compile(
     r"(?:"
@@ -189,7 +218,9 @@ _FDI_SUM_F06_RE = _fdi_re.compile(
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
     r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
+    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
     r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
@@ -211,6 +242,10 @@ _FDI_SUM_XNAV_SCHEMA_REASONS = frozenset(
         "missing_implant_length",
         "missing_implant_diameter",
         "missing_implant_transform",
+        "native_nav_plan_invalid",
+        "invalid_coordinate_frame_or_unit",
+        "implant_geometry_frame_inconsistent",
+        "implant_tooth_number_mismatch",
     }
 )
 _FDI_SUM_XNAV_ALLOWED_REASONS = _FDI_SUM_XNAV_SCHEMA_REASONS | frozenset(
@@ -264,7 +299,7 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
     folded = _fdi_sum_fold_diacritics(norm)
     split_folded = _fdi_sum_camel_split(folded)
     alnum_folded = _fdi_re.sub(r"[\s_./-]+", "", folded).lower()
-    if any(tok in alnum_folded for tok in _FDI_SUM_DICOM_PS315_TOKENS):
+    if any(tok in alnum_folded for tok in _FDI_SUM_DICOM_PS315_TOKENS) or _FDI_SUM_DICOM_TAG_RE.search(norm):
         raise FdiNavIntegrityError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _FDI_SUM_PHI_MARKER_RE.search(cand):
@@ -477,10 +512,19 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
             raise FdiNavIntegrityError("arch_qc.max_bilateral_pair_fdi invalid")
         max_bilat_pair = [arch_qc.max_bilateral_pair_fdi[0], arch_qc.max_bilateral_pair_fdi[1]]
 
+    import sys as _sys
+
+    ulp_tol = _fdi_sum_exact_float(
+        arch_qc.coord_ulp_tol_mm, "arch_qc.coord_ulp_tol_mm", allow_negative=False, allow_zero=True
+    )
+    max_mid = max(1.0, abs(midline[0]), abs(midline[1]), abs(midline[2]))
+    if ulp_tol > max(1e-10, 256.0 * _sys.float_info.epsilon * max_mid):
+        raise FdiNavIntegrityError("arch_qc.coord_ulp_tol_mm exceeds safe coordinate-scale ULP bound")
+
     exp_side_ok = len(side_v) == 0
     exp_mono_ok = len(mono_v) == 0
-    exp_space_ok = (meas_space is None) or (meas_space >= req_space)
-    exp_sym_ok = (meas_asym is None) or (meas_asym <= req_asym)
+    exp_space_ok = (meas_space is None) or (meas_space + ulp_tol >= req_space)
+    exp_sym_ok = (meas_asym is None) or (meas_asym <= req_asym + ulp_tol)
     exp_passed = exp_side_ok and exp_mono_ok and exp_space_ok and exp_sym_ok
     exp_status = "PASS" if exp_passed else "FAIL"
 
@@ -537,6 +581,7 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
                 "min_adjacent_spacing_mm": req_space,
                 "max_bilateral_asymmetry_mm": req_asym,
             },
+            "coord_ulp_tol_mm": ulp_tol,
             "checks": {
                 "quadrant_side_passed": exp_side_ok,
                 "monotonic_order_passed": exp_mono_ok,
