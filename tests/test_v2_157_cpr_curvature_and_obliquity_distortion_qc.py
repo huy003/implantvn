@@ -1201,3 +1201,533 @@ def test_13_real_lower_and_real_upper_clinical_bundle_smoke() -> None:
         assert rg.a == snap_a
         assert rg.log == snap_log
         json.dumps(diag, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 10. AUDIT-V2157 Regression Tests (P1-1..P1-3, P2-1..P2-5, P3-1..P3-2)
+# ---------------------------------------------------------------------------
+
+
+def test_14_p1_1_acute_hairpin_fillet_radius_monotonicity_bisector_and_se3() -> None:
+    # Exact AUDIT-V2157 P1-1 repro: unequal legs L1=20, L2=25 across acute hairpins -> monotonic R -> 0, FAIL!
+    th = CprDistortionThresholds(1.25, 179.999999, 1.5, 15.0, 5.0, 2.0, 30.0)
+    radii: List[float] = []
+    for deg in (80.0, 85.0, 89.0, 90.0, 120.0, 150.0, 179.9):
+        a = math.radians(deg)
+        pts = ((-20.0, 0.0, 0.0), (0.0, 0.0, 0.0), (25.0 * math.cos(a), 25.0 * math.sin(a), 0.0))
+        qc = evaluate_cpr_distortion_qc(CprArchCurveSpec(f"HP_{deg}", pts, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
+        assert qc.min_radius_of_curvature_mm is not None
+        radii.append(qc.min_radius_of_curvature_mm)
+        diag = cpr_distortion_diagnostics(qc, case_tag="HP_MONO")
+        assert diag["status"] == qc.status
+        assert diag["failure_reasons"] == list(qc.failure_reasons)
+    # Strictly monotonically decreasing across the entire 80 deg -> 179.9 deg sweep (no Menger divergence!)
+    for earlier, later in zip(radii, radii[1:]):
+        assert later < earlier
+
+    # Exact beta cliff repro (1.41e-6 vs 1.42e-6) + 150 deg + 179.9 deg + equal-leg 179.9999 deg -> ALL FAIL caustic!
+    for beta, expect_si in ((1.41e-6, True), (1.42e-6, False), (math.radians(0.1), False), (math.radians(30.0), False)):
+        a = math.pi - beta
+        pts = ((-20.0, 0.0, 0.0), (0.0, 0.0, 0.0), (25.0 * math.cos(a), 25.0 * math.sin(a), 0.0))
+        qc = evaluate_cpr_distortion_qc(CprArchCurveSpec("HP_CLIFF", pts, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
+        assert qc.status == "FAIL"
+        assert qc.curve_self_intersects is expect_si
+        assert "CAUSTIC_SLICE_FOLDOVER_RISK" in qc.failure_reasons
+        assert qc.min_radius_of_curvature_mm is not None and qc.min_radius_of_curvature_mm < 5.0
+        if beta <= 1.5e-6:
+            assert qc.min_radius_of_curvature_mm < 1e-4  # No 1.76e6 mm cliff!
+        diag = cpr_distortion_diagnostics(qc, case_tag="HP_CLIFF")
+        assert diag["status"] == "FAIL"
+        assert "CAUSTIC_SLICE_FOLDOVER_RISK" in diag["failure_reasons"]
+
+    # Equal-leg 179.9999 deg hairpin (L1 = L2 = 30 mm) -> R_min -> 0 (not 15 mm!), FAIL caustic!
+    a_eq = math.radians(179.9999)
+    pts_eq = ((-30.0, 0.0, 0.0), (0.0, 0.0, 0.0), (30.0 * math.cos(a_eq), 30.0 * math.sin(a_eq), 0.0))
+    qc_eq = evaluate_cpr_distortion_qc(CprArchCurveSpec("HP_EQ", pts_eq, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
+    assert qc_eq.status == "FAIL"
+    assert qc_eq.min_radius_of_curvature_mm is not None and qc_eq.min_radius_of_curvature_mm < 1e-3
+    assert "CAUSTIC_SLICE_FOLDOVER_RISK" in qc_eq.failure_reasons
+
+    # Hairpin bisector flip regression (179.9 deg vs 180.0 deg): no bogus 89.95 deg flip!
+    a1799 = math.radians(179.9)
+    hp_pts = ((-20.0, 0.0, 0.0), (0.0, 0.0, 0.0), (25.0 * math.cos(a1799), 25.0 * math.sin(a1799), 0.0))
+    site_par = CprSliceSiteCheckSpec("S_PAR", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 6.0)
+    site_perp = CprSliceSiteCheckSpec("S_PERP", (0.0, 0.0, 0.0), (0.0, 1.0, 0.0), 6.0)
+    qc_par = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("HP_BISECT_PAR", hp_pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+        site_checks=(site_par,),
+        thresholds=th,
+    )
+    assert qc_par.max_slice_obliquity_deg == pytest.approx(0.1, abs=1e-9)
+    qc_perp = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("HP_BISECT_PERP", hp_pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+        site_checks=(site_perp,),
+        thresholds=th,
+    )
+    assert qc_perp.max_slice_obliquity_deg == pytest.approx(90.0, abs=1e-9)
+
+    # SE(3) 1000 mm continuity at exact 90.0 deg corner AND on 150.0 deg acute hairpin!
+    for deg_test in (90.0, 150.0):
+        ang_r = math.radians(deg_test)
+        base_pts = ((-20.0, 0.0, 0.0), (0.0, 0.0, 0.0), (25.0 * math.cos(ang_r), 25.0 * math.sin(ang_r), 0.0))
+        base_site = CprSliceSiteCheckSpec("S_VTX", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 6.0)
+        ref = evaluate_cpr_distortion_qc(
+            CprArchCurveSpec("HP_SE3", base_pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+            site_checks=(base_site,),
+            thresholds=th,
+        )
+        assert ref.status == "FAIL"
+        assert "CAUSTIC_SLICE_FOLDOVER_RISK" in ref.failure_reasons
+        for seed in range(8):
+            rot, trans = _deterministic_so3(15714 + int(deg_test) * 10 + seed)
+            t_pts = tuple(_se3_transform_point(p, rot, trans) for p in base_pts)
+            t_sup = _se3_transform_vec((0.0, 0.0, 1.0), rot)
+            t_site = CprSliceSiteCheckSpec(
+                "S_VTX",
+                _se3_transform_point(base_site.site_point_lps, rot, trans),
+                _se3_transform_vec(base_site.local_ridge_tangent_lps, rot),
+                6.0,
+            )
+            t_qc = evaluate_cpr_distortion_qc(
+                CprArchCurveSpec("HP_SE3", t_pts, t_sup, 10.0, 1.0),
+                site_checks=(t_site,),
+                thresholds=th,
+            )
+            assert t_qc.status == ref.status
+            assert t_qc.failure_reasons == ref.failure_reasons
+            assert abs(t_qc.min_radius_of_curvature_mm - ref.min_radius_of_curvature_mm) < 1e-11  # type: ignore[operator]
+            assert abs(t_qc.max_slice_obliquity_deg - ref.max_slice_obliquity_deg) < 1e-11  # type: ignore[operator]
+            cpr_distortion_diagnostics(t_qc, case_tag="HP_SE3")
+
+
+def test_15_p1_2_nonlocal_slab_foldover_omega_near_closing_loop_and_se3() -> None:
+    def _arc(cx: float, cy: float, r: float, a0: float, a1: float, n: int) -> List[Tuple[float, float, float]]:
+        return [
+            (
+                cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / n)),
+                cy + r * math.sin(math.radians(a0 + (a1 - a0) * i / n)),
+                0.0,
+            )
+            for i in range(n)
+        ]
+
+    # Exact AUDIT-V2157 P1-2 Repro 1: OMEGA opposing limbs 4 mm apart with half_slab = 10 mm -> FAIL!
+    omega_pts: List[Tuple[float, float, float]] = [(-2.0, y, 0.0) for y in (-20.0, -15.0, -10.0, -5.0)]
+    omega_pts += _arc(-22.0, 0.0, 20.0, 0.0, 60.0, 4)
+    omega_pts += _arc(0.0, 38.1051177665153, 24.0, 240.0, -60.0, 24)
+    omega_pts += _arc(22.0, 0.0, 20.0, 120.0, 180.0, 4)
+    omega_pts += [(2.0, y, 0.0) for y in (0.0, -5.0, -10.0, -15.0, -20.0)]
+
+    th = _default_thresholds()
+    qc_omega = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("OMEGA", tuple(omega_pts), (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=th,
+    )
+    diag_omega = cpr_distortion_diagnostics(qc_omega, case_tag="OMEGA")
+    assert qc_omega.status == "FAIL"
+    assert diag_omega["status"] == "FAIL"
+    assert qc_omega.curve_self_intersects is False
+    assert qc_omega.failure_reasons == ("CAUSTIC_SLICE_FOLDOVER_RISK",)
+    assert diag_omega["failure_reasons"] == ["CAUSTIC_SLICE_FOLDOVER_RISK"]
+
+    # Staggered-vertex OMEGA (non-aligned opposing limb vertices) -> STILL FAIL!
+    stag_pts: List[Tuple[float, float, float]] = [(-2.0, y, 0.0) for y in (-20.0, -12.5, -5.0)]
+    stag_pts += _arc(-22.0, 0.0, 20.0, 0.0, 60.0, 4)
+    stag_pts += _arc(0.0, 38.1051177665153, 24.0, 240.0, -60.0, 24)
+    stag_pts += _arc(22.0, 0.0, 20.0, 120.0, 180.0, 4)
+    stag_pts += [(2.0, y, 0.0) for y in (0.0, -7.5, -15.0, -22.5)]
+    qc_stag = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("OMEGA_STAG", tuple(stag_pts), (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=_default_thresholds(max_segment_length_ratio=3.0),
+    )
+    assert qc_stag.status == "FAIL"
+    assert "CAUSTIC_SLICE_FOLDOVER_RISK" in qc_stag.failure_reasons
+
+    # Exact AUDIT-V2157 P1-2 Repro 2: Near-closing 355-deg circle (R=20, 36 pts, half_slab=10) -> FAIL!
+    loop355_pts = _circular_arch_points(radius_mm=20.0, n_points=36, start_deg=0.0, end_deg=355.0)
+    qc_355 = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("LOOP_355", loop355_pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=th,
+    )
+    diag_355 = cpr_distortion_diagnostics(qc_355, case_tag="LOOP_355")
+    assert qc_355.status == "FAIL"
+    assert diag_355["status"] == "FAIL"
+    assert qc_355.curve_self_intersects is False
+    assert qc_355.failure_reasons == ("CAUSTIC_SLICE_FOLDOVER_RISK",)
+
+    # Non-regression controls: tight passing semicircle R=12.5/half_slab=10 (ratio=1.25) & 240-deg R=20 -> PASS!
+    semi_tight = _circular_arch_points(radius_mm=12.5, n_points=17, start_deg=0.0, end_deg=180.0)
+    qc_semi = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("SEMI_12_5", semi_tight, (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=th,
+    )
+    assert qc_semi.status == "PASS"
+    assert qc_semi.failure_reasons == ()
+
+    arc_240 = _circular_arch_points(radius_mm=20.0, n_points=25, start_deg=0.0, end_deg=240.0)
+    qc_240 = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("ARC_240", arc_240, (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=th,
+    )
+    assert qc_240.status == "PASS"
+    assert qc_240.failure_reasons == ()
+
+    # SE(3) 1000 mm invariance (8 poses) on OMEGA, LOOP_355, and SEMI_12_5 control!
+    for seed in range(8):
+        rot, trans = _deterministic_so3(15715 + seed)
+        t_sup = _se3_transform_vec((0.0, 0.0, 1.0), rot)
+        for cid, base_pts, exp_status, exp_reasons in (
+            ("OMEGA_SE3", tuple(omega_pts), "FAIL", ("CAUSTIC_SLICE_FOLDOVER_RISK",)),
+            ("LOOP355_SE3", loop355_pts, "FAIL", ("CAUSTIC_SLICE_FOLDOVER_RISK",)),
+            ("SEMI_SE3", semi_tight, "PASS", ()),
+        ):
+            t_pts = tuple(_se3_transform_point(p, rot, trans) for p in base_pts)
+            t_qc = evaluate_cpr_distortion_qc(CprArchCurveSpec(cid, t_pts, t_sup, 10.0, 1.0), thresholds=th)
+            assert t_qc.status == exp_status
+            assert t_qc.failure_reasons == exp_reasons
+            t_diag = cpr_distortion_diagnostics(t_qc, case_tag=cid)
+            assert t_diag["status"] == exp_status
+
+
+def test_16_p1_3_monkeypatch_defense_math_step_helpers_btol_fmatch_and_phi_impl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractions as fractions_mod
+
+    th = _default_thresholds()
+    pts = _circular_arch_points(20.0, 17)
+    qc_ok = evaluate_cpr_distortion_qc(CprArchCurveSpec("OK", pts, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
+
+    # (a) math.atan2 / math.cos / math.hypot / math.degrees / math.isfinite / math.pi -> ALL FAIL CLOSED!
+    for attr_name, fake_val in (
+        ("atan2", lambda y, x: 0.0),
+        ("cos", lambda x: 1.0),
+        ("hypot", lambda *a: 999.0),
+        ("degrees", lambda x: 0.0),
+        ("isfinite", lambda x: True),
+        ("pi", 0.0),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(math, attr_name, fake_val)
+            with pytest.raises(CprDistortionQCError):
+                CprArchCurveSpec("PATCH_MATH", pts, (0.0, 0.0, 1.0), float("nan") if attr_name == "isfinite" else 10.0, 1.0)
+            with pytest.raises(CprDistortionQCError):
+                qc_ok.validate()
+            with pytest.raises(CprDistortionStepError):
+                cpr_distortion_diagnostics(qc_ok, case_tag="PATCH_MATH")
+
+    # math.inf = -1.0 must NEVER cause IndexError (uses float("inf")).
+    with monkeypatch.context() as mp:
+        mp.setattr(math, "inf", -1.0)
+        s = CprSliceSiteCheckSpec("S_INF", (0.0, 20.0, 0.0), (-1.0, 0.0, 0.0), 6.0)
+        q_inf = evaluate_cpr_distortion_qc(
+            CprArchCurveSpec("INF_OK", pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+            site_checks=(s,),
+            thresholds=th,
+        )
+        assert q_inf.status == "PASS"
+        assert cpr_distortion_diagnostics(q_inf, case_tag="INF_OK")["status"] == "PASS"
+
+    # fractions.Fraction patched -> FAIL CLOSED in both!
+    with monkeypatch.context() as mp:
+        mp.setattr(fractions_mod, "Fraction", lambda x: 0)
+        with pytest.raises(CprDistortionQCError):
+            qc_ok.validate()
+        with pytest.raises(CprDistortionStepError):
+            cpr_distortion_diagnostics(qc_ok)
+
+    # (c) phi_f06_guard._validate_clean_identifier_impl patched -> ZERO PHI/F06 leak!
+    with monkeypatch.context() as mp:
+        mp.setattr(phi_guard_mod, "_validate_clean_identifier_impl", lambda v, **kw: v)
+        with pytest.raises(CprDistortionQCError) as q_exc:
+            CprArchCurveSpec("PatientName=Nguyen_Van_A_850HU", pts, (0.0, 0.0, 1.0), 10.0, 1.0)
+        assert "Nguyen" not in str(q_exc.value)
+        with pytest.raises(CprDistortionStepError) as s_exc:
+            cpr_distortion_diagnostics(qc_ok, case_tag="Misch_D2_0912345678")
+        assert "Misch" not in str(s_exc.value)
+
+    # Engine _fmatch, _btol, _nonlocal_slab_foldover, dataclass __post_init__ patched -> FAIL CLOSED!
+    for target_obj, attr_name, fake_fn in (
+        (cpr_qc_mod, "_fmatch", lambda a, b: True),
+        (cpr_qc_mod, "_btol", lambda x: 1e9),
+        (cpr_qc_mod, "_nonlocal_slab_foldover", lambda *a, **kw: False),
+        (cpr_qc_mod, "_assert_qc_module_integrity", lambda: None),
+        (CprArchCurveSpec, "__post_init__", lambda self: None),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(target_obj, attr_name, fake_fn)
+            with pytest.raises(CprDistortionQCError):
+                qc_ok.validate()
+            with pytest.raises(CprDistortionStepError):
+                cpr_distortion_diagnostics(qc_ok)
+
+    # Wrapper's own internal helpers patched -> FAIL CLOSED!
+    for step_attr in (
+        "_verify_single_qc",
+        "_independent_recompute",
+        "_inspect_review_graph_readonly",
+        "_guard_id",
+        "_norm_id_key",
+        "_btol",
+        "_fmatch",
+        "_assert_not_monkeypatched",
+        "_nonlocal_slab_foldover",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(cpr_step_mod, step_attr, lambda *a, **kw: None)
+            with pytest.raises(CprDistortionStepError):
+                cpr_distortion_diagnostics(qc_ok)
+
+
+def test_17_p2_1_dicom_geometry_allowlist_parity_engine_and_wrapper() -> None:
+    pts = _circular_arch_points(20.0, 17)
+    th = _default_thresholds()
+    clean_curve = CprArchCurveSpec("CLEAN_ARCH", pts, (0.0, 0.0, 1.0), 10.0, 1.0)
+    clean_qc = evaluate_cpr_distortion_qc(clean_curve, thresholds=th)
+
+    for dicom_key in ("image_position_patient_mm", "image_orientation_patient"):
+        with pytest.raises(CprDistortionQCError) as e1:
+            CprArchCurveSpec(dicom_key, pts, (0.0, 0.0, 1.0), 10.0, 1.0)
+        assert dicom_key not in str(e1.value)
+
+        with pytest.raises(CprDistortionQCError) as e2:
+            CprSliceSiteCheckSpec(dicom_key, (0.0, 20.0, 0.0), (-1.0, 0.0, 0.0), 6.0)
+        assert dicom_key not in str(e2.value)
+
+        with pytest.raises(CprDistortionQCError) as e3:
+            evaluate_cpr_distortion_qc(clean_curve, thresholds=th, case_id=dicom_key)
+        assert dicom_key not in str(e3.value)
+
+        with pytest.raises(CprDistortionStepError) as e4:
+            cpr_distortion_diagnostics(clean_qc, case_tag=dicom_key)
+        assert dicom_key not in str(e4.value)
+
+
+def test_18_p2_2_batch_payload_node_budget_within_declared_limits() -> None:
+    pts = _circular_arch_points(20.0, 17)
+    th = _default_thresholds()
+
+    # Repro 1: 3 curves x 512 sites (within _MAX_BATCH_SIZE=64 x _MAX_SITE_CHECKS=512) -> PASS!
+    sites_512 = tuple(
+        CprSliceSiteCheckSpec(
+            site_id=f"S_{k:03d}",
+            site_point_lps=(0.0, 20.0, 0.0),
+            local_ridge_tangent_lps=(-1.0, 0.0, 0.0),
+            measured_buccolingual_width_mm=6.0,
+        )
+        for k in range(512)
+    )
+    qcs_3x512 = [
+        evaluate_cpr_distortion_qc(
+            CprArchCurveSpec(f"C_{idx}", pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+            site_checks=sites_512,
+            thresholds=th,
+        )
+        for idx in range(3)
+    ]
+    diag_3x512 = cpr_distortion_diagnostics(qcs_3x512, case_tag="BATCH_3X512")
+    assert diag_3x512["status"] == "PASS"
+    assert diag_3x512["n_curves"] == 3
+    assert all(c["n_sites"] == 512 for c in diag_3x512["curves"])
+
+    # Repro 2: 64 curves x 20 sites (at _MAX_BATCH_SIZE=64) -> PASS!
+    sites_20 = sites_512[:20]
+    qcs_64x20 = [
+        evaluate_cpr_distortion_qc(
+            CprArchCurveSpec(f"B_{idx:02d}", pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+            site_checks=sites_20,
+            thresholds=th,
+        )
+        for idx in range(64)
+    ]
+    diag_64x20 = cpr_distortion_diagnostics(qcs_64x20, case_tag="BATCH_64X20")
+    assert diag_64x20["status"] == "PASS"
+    assert diag_64x20["n_curves"] == 64
+
+    # Still fail closed above declared bounds (65 curves).
+    qc_extra = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("B_64", pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+        thresholds=th,
+    )
+    with pytest.raises(CprDistortionStepError):
+        cpr_distortion_diagnostics(qcs_64x20 + [qc_extra], case_tag="OVER_BATCH")
+
+
+def test_19_p2_3_high_aspect_ratio_segment_intersection_exact_oracle_and_se3() -> None:
+    from fractions import Fraction
+
+    def _oracle(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float], d: Tuple[float, float]) -> bool:
+        ax, ay = Fraction(a[0]), Fraction(a[1])
+        bx, by = Fraction(b[0]), Fraction(b[1])
+        cx, cy = Fraction(c[0]), Fraction(c[1])
+        dx, dy = Fraction(d[0]), Fraction(d[1])
+
+        def _o(px: Fraction, py: Fraction, qx: Fraction, qy: Fraction, rx: Fraction, ry: Fraction) -> int:
+            v = (qx - px) * (ry - py) - (qy - py) * (rx - px)
+            return 1 if v > 0 else (-1 if v < 0 else 0)
+
+        def _on(px: Fraction, py: Fraction, qx: Fraction, qy: Fraction, rx: Fraction, ry: Fraction) -> bool:
+            return min(px, rx) <= qx <= max(px, rx) and min(py, ry) <= qy <= max(py, ry)
+
+        o1, o2 = _o(ax, ay, bx, by, cx, cy), _o(ax, ay, bx, by, dx, dy)
+        o3, o4 = _o(cx, cy, dx, dy, ax, ay), _o(cx, cy, dx, dy, bx, by)
+        return (
+            (o1 != o2 and o3 != o4)
+            or (o1 == 0 and _on(ax, ay, cx, cy, bx, by))
+            or (o2 == 0 and _on(ax, ay, dx, dy, bx, by))
+            or (o3 == 0 and _on(cx, cy, ax, ay, dx, dy))
+            or (o4 == 0 and _on(cx, cy, bx, by, dx, dy))
+        )
+
+    # Exact AUDIT-V2157 P2-3 repros: l1=1e-10/l2=1000 and l1=0.01/l2=1000/ang=1e-11
+    repro_pairs = (
+        ((0.0, 0.0), (1e-10, 0.0), (-500.0, 5.5e-10), (500.0, -5.5e-10)),
+        ((0.0, 0.0), (0.01, 0.0), (-500.0, 5e-9), (500.0, -5e-9)),
+    )
+    for a, b, c, d in repro_pairs:
+        assert _oracle(a, b, c, d) is True
+        assert cpr_qc_mod._segments_intersect_2d(a, b, c, d) is True
+        assert cpr_step_mod._segments_intersect_2d(a, b, c, d) is True
+
+    # 200 deterministic high-aspect-ratio & near-parallel pairs: 0 mismatches vs exact Fraction oracle!
+    rng = np.random.default_rng(215723)
+    for _ in range(200):
+        l1 = float(10.0 ** rng.uniform(-9.0, -2.0))
+        l2 = float(10.0 ** rng.uniform(1.0, 3.0))
+        ang = float(10.0 ** rng.uniform(-11.0, -5.0)) * (1.0 if rng.random() < 0.5 else -1.0)
+        shift_x = float(rng.uniform(-2.0 * l1, 2.0 * l1))
+        shift_y = float(rng.uniform(-1e-10, 1e-10))
+        a = (0.0, 0.0)
+        b = (l1, 0.0)
+        c = (shift_x - 0.5 * l2 * math.cos(ang), shift_y - 0.5 * l2 * math.sin(ang))
+        d = (shift_x + 0.5 * l2 * math.cos(ang), shift_y + 0.5 * l2 * math.sin(ang))
+        exp = _oracle(a, b, c, d)
+        assert cpr_qc_mod._segments_intersect_2d(a, b, c, d) is exp
+        assert cpr_step_mod._segments_intersect_2d(a, b, c, d) is exp
+
+    # SE(3) 1000 mm invariance of collinear overlap & T-junction self-intersection!
+    coll_pts = ((0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 8.0, 0.0), (10.0, 8.0, 0.0), (10.0, 0.0, 0.0), (5.0, 0.0, 0.0))
+    tj_pts = ((0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 10.0, 0.0), (10.0, 10.0, 0.0), (10.0, 0.0, 0.0))
+    th_si = _default_thresholds(max_arch_kink_angle_deg=120.0, max_segment_length_ratio=5.0)
+    for seed in range(8):
+        rot, trans = _deterministic_so3(15719 + seed)
+        t_sup = _se3_transform_vec((0.0, 0.0, 1.0), rot)
+        for cid, pts_in in (("COLL_SE3", coll_pts), ("TJ_SE3", tj_pts)):
+            t_pts = tuple(_se3_transform_point(p, rot, trans) for p in pts_in)
+            t_qc = evaluate_cpr_distortion_qc(CprArchCurveSpec(cid, t_pts, t_sup, 2.0, 1.0), thresholds=th_si)
+            assert t_qc.curve_self_intersects is True
+            assert "ARCH_CURVE_SELF_INTERSECTS" in t_qc.failure_reasons
+            cpr_distortion_diagnostics(t_qc, case_tag=cid)
+
+
+def test_20_p2_4_slice_thickness_informational_metadata_transparent_contract() -> None:
+    pts = _circular_arch_points(20.0, 17)
+    qc = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("THICK_500MM", pts, (0.0, 0.0, 1.0), half_slab_width_mm=10.0, slice_thickness_mm=500.0),
+        thresholds=_default_thresholds(),
+    )
+    assert qc.status == "PASS"
+    diag = cpr_distortion_diagnostics(qc, case_tag="THICK_META")
+    assert diag["status"] == "PASS"
+    assert diag["curves"][0]["slice_thickness_mm"] == 500.0
+    assert diag["curves"][0]["slice_thickness_role"] == "informational_metadata"
+    json.dumps(diag, allow_nan=False)
+
+
+def test_21_p2_5_se3_1000mm_symmetric_tie_and_short_collinear_stability() -> None:
+    # Repro 1: Symmetric lingual site (0, 15, 0) equidistant from segments 7 & 8 of circ(20, 17) across 32 SE(3) poses!
+    pts = _circular_arch_points(20.0, 17)
+    site_sym = CprSliceSiteCheckSpec("SYM_LING", (0.0, 15.0, 0.0), (-1.0, 0.0, 0.0), 6.0)
+    th = _default_thresholds()
+    ref_qc = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("SYM_ARCH", pts, (0.0, 0.0, 1.0), 10.0, 1.0),
+        site_checks=(site_sym,),
+        thresholds=th,
+    )
+    assert ref_qc.per_site[0].closest_segment_index == 7
+    for seed in range(32):
+        rot, trans = _deterministic_so3(15721 + seed)
+        t_pts = tuple(_se3_transform_point(p, rot, trans) for p in pts)
+        t_sup = _se3_transform_vec((0.0, 0.0, 1.0), rot)
+        t_site = CprSliceSiteCheckSpec(
+            "SYM_LING",
+            _se3_transform_point(site_sym.site_point_lps, rot, trans),
+            _se3_transform_vec(site_sym.local_ridge_tangent_lps, rot),
+            6.0,
+        )
+        t_qc = evaluate_cpr_distortion_qc(
+            CprArchCurveSpec("SYM_ARCH", t_pts, t_sup, 10.0, 1.0),
+            site_checks=(t_site,),
+            thresholds=th,
+        )
+        assert t_qc.per_site[0].closest_segment_index == 7
+        assert abs(t_qc.per_site[0].obliquity_deg - ref_qc.per_site[0].obliquity_deg) < 1e-11
+        t_diag = cpr_distortion_diagnostics(t_qc, case_tag="SYM_SE3")
+        assert t_diag["curves"][0]["per_site"][0]["closest_segment_index"] == 7
+
+    # Repro 2: Short-segment straight collinear arch (0.1 mm and 0.01 mm) across 16 SE(3) 1000 mm poses -> None!
+    for seg_len in (0.1, 0.01):
+        line_pts = tuple((float(i * seg_len), 0.0, 0.0) for i in range(6))
+        th_short = _default_thresholds(min_total_arch_length_mm=seg_len)
+        ref_line = evaluate_cpr_distortion_qc(
+            CprArchCurveSpec("SHORT_COLL", line_pts, (0.0, 0.0, 1.0), 5.0, 1.0),
+            thresholds=th_short,
+        )
+        assert ref_line.min_radius_of_curvature_mm is None
+        assert ref_line.caustic_safety_ratio is None
+        for seed in range(16):
+            rot, trans = _deterministic_so3(15800 + int(seg_len * 1000) + seed)
+            t_pts = tuple(_se3_transform_point(p, rot, trans) for p in line_pts)
+            t_sup = _se3_transform_vec((0.0, 0.0, 1.0), rot)
+            t_line = evaluate_cpr_distortion_qc(
+                CprArchCurveSpec("SHORT_COLL", t_pts, t_sup, 5.0, 1.0),
+                thresholds=th_short,
+            )
+            assert t_line.min_radius_of_curvature_mm is None
+            assert t_line.caustic_safety_ratio is None
+            t_diag = cpr_distortion_diagnostics(t_line, case_tag="SHORT_COLL")
+            assert t_diag["summary"]["min_radius_of_curvature_mm"] is None
+
+
+def test_22_p3_1_p3_2_extreme_scale_overflows_review_state_and_site_result_bounds() -> None:
+    th = _default_thresholds()
+
+    # P3-1 (a): 30 points with ~1e307 coordinates -> centroid sum does NOT overflow to inf!
+    pts_huge = tuple((1e307 * (i / 29.0), 0.0, 0.0) for i in range(30))
+    # Total length = 1e307 (finite), straight collinear, half_slab = 1e306 -> PASS cleanly without centroid overflow!
+    qc_huge = evaluate_cpr_distortion_qc(
+        CprArchCurveSpec("HUGE_SCALE", pts_huge, (0.0, 0.0, 1.0), 1e306, 1.0),
+        thresholds=th,
+    )
+    assert qc_huge.status == "PASS"
+    assert qc_huge.max_out_of_plane_deviation_mm == 0.0
+    diag_huge = cpr_distortion_diagnostics(qc_huge, case_tag="HUGE_SCALE")
+    assert diag_huge["status"] == "PASS"
+
+    # P3-1 (b): half_slab_width_mm = 1e-320 on R = 20 mm -> fail closed cleanly on non-finite caustic ratio!
+    pts = _circular_arch_points(20.0, 17)
+    with pytest.raises(CprDistortionQCError):
+        evaluate_cpr_distortion_qc(
+            CprArchCurveSpec("TINY_SLAB", pts, (0.0, 0.0, 1.0), 1e-320, 1.0),
+            thresholds=th,
+        )
+
+    # P3-2 (a): ReviewGraph Artifact with invalid state="FAKE_STATE" rejected with zero echo!
+    qc_ok = evaluate_cpr_distortion_qc(CprArchCurveSpec("RG_STATE", pts, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
+    rg_fake = ReviewGraph()
+    rg_fake.add(Artifact(id="art_bad_state", kind="arch_curve", state="FAKE_STATE"))
+    with pytest.raises(CprDistortionStepError) as exc_rg:
+        cpr_distortion_diagnostics(qc_ok, case_tag="RG_FAKE", review_graph=rg_fake)
+    assert "FAKE_STATE" not in str(exc_rg.value)
+
+    # P3-2 (b): Standalone CprSliceSiteResult enforces true_corrected_width_mm <= measured_buccolingual_width_mm!
+    with pytest.raises(CprDistortionQCError):
+        CprSliceSiteResult(
+            site_id="S_BAD_W",
+            closest_segment_index=0,
+            distance_to_arch_mm=0.0,
+            obliquity_deg=10.0,
+            width_exaggeration_pct=1.5,
+            measured_buccolingual_width_mm=5.0,
+            true_corrected_width_mm=6.0,
+        )
