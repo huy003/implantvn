@@ -1,0 +1,615 @@
+"""V2-156 (BSP-M6-12): Chairside 3D Slicer logic wrapper for Surgical Guide
+STL Print-Export Package Integrity, PHI-Free Embossed Tag Legibility & Sleeve-BOM Manifest QC.
+
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+- Strictly read-only, tamper-proof, monkeypatch-proof, PHI-free, ``allow_nan=False`` JSON.
+- Explicitly sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
+  ``requires_doctor_confirmation=True``, ``printer_calibration_verified=False``,
+  ``phi_free=True``, and ``not_for_clinical_use=True``.
+- NEVER mutates ``review_graph``.
+- Reuses canonical zero-echo guards directly from ``ivn.phi_f06_guard`` bound at module load
+  (zero duplicated regexes) and independently recomputes verdict + ``manifest_sha256``.
+"""
+from __future__ import annotations
+
+from dataclasses import fields as _dc_fields
+import hashlib
+import json
+import math
+import re
+import unicodedata
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+
+from ivn.guide_export_package_qc import (
+    EmbossedGuideLabelSpec,
+    GUIDE_EXPORT_FAILURE_REASON_SET,
+    GuideExportPackageQC,
+    GuideExportPackageThresholds,
+    GuideSleeveBomEntry,
+    SleeveBoreMatchResult,
+)
+from ivn.phi_f06_guard import (
+    PhiF06GuardError,
+    validate_clean_identifier,
+    validate_clean_nested_payload,
+    validate_closed_failure_reasons,
+    validate_strict_dataclass_dict,
+)
+from ivn.review import ReviewGraph
+
+__all__ = [
+    "GuideExportPackageStepError",
+    "guide_export_package_diagnostics",
+]
+
+# Bind canonical guards and schema invariants at module load so post-import
+# monkeypatching on ivn.phi_f06_guard or ivn.guide_export_package_qc cannot weaken checks.
+_validate_clean_identifier = validate_clean_identifier
+_validate_clean_nested_payload = validate_clean_nested_payload
+_validate_closed_failure_reasons = validate_closed_failure_reasons
+_validate_strict_dataclass_dict = validate_strict_dataclass_dict
+_ALLOWED_REASONS: FrozenSet[str] = frozenset(GUIDE_EXPORT_FAILURE_REASON_SET)
+
+_LABEL_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(EmbossedGuideLabelSpec))
+_BOM_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideSleeveBomEntry))
+_THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideExportPackageThresholds))
+_SLEEVE_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(SleeveBoreMatchResult))
+_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideExportPackageQC))
+
+_MAX_VERTICES = 2_000_000
+_MAX_FACES = 4_000_000
+_MAX_BOM_SLEEVES = 512
+_MAX_THRESHOLD_MAG = 1e12
+_BOUNDARY_REL_EPS = 1e-9
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class GuideExportPackageStepError(ValueError):
+    """Fail-closed zero-echo error raised by chairside export-package diagnostics."""
+
+
+def _btol(thr: float) -> float:
+    return _BOUNDARY_REL_EPS * max(1.0, abs(thr))
+
+
+def _guard_id(value: object, field_name: str) -> str:
+    try:
+        return _validate_clean_identifier(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+
+def _normalize_dedup_key(text: str) -> str:
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFC", text)).casefold()
+
+
+def _req_float(val: object, label: str) -> float:
+    if type(val) is not float or not math.isfinite(val):
+        raise GuideExportPackageStepError(f"{label}: INVALID_FLOAT")
+    return val
+
+
+def _req_int(val: object, label: str) -> int:
+    if type(val) is not int:
+        raise GuideExportPackageStepError(f"{label}: INVALID_INT")
+    return val
+
+
+def _req_bool(val: object, label: str) -> bool:
+    if type(val) is not bool:
+        raise GuideExportPackageStepError(f"{label}: INVALID_BOOL")
+    return val
+
+
+def _req_vec3(val: object, label: str) -> Tuple[float, float, float]:
+    if type(val) is not tuple or len(val) != 3:
+        raise GuideExportPackageStepError(f"{label}: INVALID_VEC3")
+    return (
+        _req_float(val[0], f"{label}[0]"),
+        _req_float(val[1], f"{label}[1]"),
+        _req_float(val[2], f"{label}[2]"),
+    )
+
+
+def _req_hex64(val: object, label: str) -> str:
+    if type(val) is not str or _HEX64_RE.fullmatch(val) is None:
+        raise GuideExportPackageStepError(f"{label}: INVALID_SHA256_HEX")
+    return val
+
+
+def _check_axis_nonzero(en: Tuple[float, float, float], ex: Tuple[float, float, float], label: str) -> None:
+    dx = ex[0] - en[0]
+    dy = ex[1] - en[1]
+    dz = ex[2] - en[2]
+    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        raise GuideExportPackageStepError(f"{label}: NON_FINITE_AXIS_DELTA")
+    scale = max(abs(dx), abs(dy), abs(dz))
+    if not math.isfinite(scale) or scale == 0.0:
+        raise GuideExportPackageStepError(f"{label}: ZERO_LENGTH_AXIS")
+    n_sc = math.hypot(dx / scale, dy / scale, dz / scale)
+    if not math.isfinite(n_sc) or n_sc == 0.0 or not math.isfinite(scale * n_sc):
+        raise GuideExportPackageStepError(f"{label}: INVALID_AXIS_NORM")
+
+
+def _independent_verdict(
+    *,
+    is_wt: bool,
+    n_si: int,
+    f32_ok: bool,
+    vol: float,
+    ext: float,
+    n_bom: int,
+    per_dicts: List[Dict[str, Any]],
+    label_dict: Dict[str, Any],
+    th_dict: Dict[str, Any],
+) -> Tuple[Tuple[str, ...], bool, str]:
+    reasons: List[str] = []
+    if (not is_wt) or n_si > 0:
+        reasons.append("MESH_TOPOLOGY_INVALID")
+    if not f32_ok:
+        reasons.append("STL_FLOAT32_QUANTIZATION_DEGRADATION")
+
+    min_v = th_dict["min_mesh_volume_mm3"]
+    max_v = th_dict["max_mesh_volume_mm3"]
+    if vol < min_v - _btol(min_v) or vol > max_v + _btol(max_v):
+        reasons.append("MESH_VOLUME_OUT_OF_RANGE")
+
+    max_ext_thr = th_dict["max_bbox_extent_mm"]
+    if ext > max_ext_thr + _btol(max_ext_thr):
+        reasons.append("BOUNDING_BOX_EXCEEDED")
+
+    if n_bom < th_dict["min_bom_sleeve_count"]:
+        reasons.append("INSUFFICIENT_BOM_SLEEVES")
+
+    if any(not row["bore_open_and_unobstructed"] for row in per_dicts):
+        reasons.append("SLEEVE_BORE_MISSING_OR_OBSTRUCTED")
+
+    max_br_thr = th_dict["max_bore_radius_error_mm"]
+    if any(
+        row["bore_open_and_unobstructed"]
+        and row["bore_radius_error_mm"] is not None
+        and row["bore_radius_error_mm"] > max_br_thr + _btol(max_br_thr)
+        for row in per_dicts
+    ):
+        reasons.append("SLEEVE_BORE_RADIUS_MISMATCH")
+
+    min_ch = th_dict["min_emboss_char_height_mm"]
+    if label_dict["character_height_mm"] < min_ch - _btol(min_ch):
+        reasons.append("EMBOSS_CHARACTER_TOO_SMALL")
+
+    min_rd = th_dict["min_emboss_relief_depth_mm"]
+    max_rd = th_dict["max_emboss_relief_depth_mm"]
+    rd = label_dict["relief_depth_mm"]
+    if rd < min_rd - _btol(min_rd) or rd > max_rd + _btol(max_rd):
+        reasons.append("EMBOSS_RELIEF_DEPTH_OUT_OF_RANGE")
+
+    min_sw = th_dict["min_emboss_stroke_width_mm"]
+    if label_dict["stroke_width_mm"] < min_sw - _btol(min_sw):
+        reasons.append("EMBOSS_STROKE_TOO_THIN")
+
+    rt = tuple(reasons)
+    passed = len(rt) == 0
+    return rt, passed, ("PASS" if passed else "FAIL")
+
+
+def _independent_manifest_sha256(core: Dict[str, Any]) -> str:
+    encoded = json.dumps(
+        core,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def guide_export_package_diagnostics(
+    qc_result: GuideExportPackageQC,
+    *,
+    case_tag: str = "case",
+    review_graph: Optional[ReviewGraph] = None,
+) -> Dict[str, Any]:
+    """Produce a read-only, tamper-proof, PHI-free JSON diagnostics payload for 3D Slicer.
+
+    - Strictly validates exact dataclass ``__dict__`` snapshots (blocks subclasses, ``EvilDict``,
+      ``EvilStr`` keys, descriptor shadowing, and post-import monkeypatching).
+    - Independently recomputes status, failure reasons, and ``manifest_sha256`` from raw fields.
+    - NEVER mutates ``review_graph`` and NEVER claims printer calibration or clinical approval.
+    """
+    clean_case_tag = _guard_id(case_tag, "case_tag")
+
+    if review_graph is not None and not isinstance(review_graph, ReviewGraph):
+        raise GuideExportPackageStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+
+    try:
+        raw_qc = _validate_strict_dataclass_dict(
+            qc_result,
+            _QC_FIELDS,
+            label="qc_result",
+            expected_type=GuideExportPackageQC,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+    case_id = _guard_id(raw_qc["case_id"], "case_id")
+
+    # 1. Validate EmbossedGuideLabelSpec strictly from plain __dict__
+    try:
+        raw_lbl = _validate_strict_dataclass_dict(
+            raw_qc["embossed_label"],
+            _LABEL_FIELDS,
+            label="embossed_label",
+            expected_type=EmbossedGuideLabelSpec,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+    lbl_text = _guard_id(raw_lbl["label_text"], "embossed_label.label_text")
+    lbl_ch = _req_float(raw_lbl["character_height_mm"], "embossed_label.character_height_mm")
+    lbl_rd = _req_float(raw_lbl["relief_depth_mm"], "embossed_label.relief_depth_mm")
+    lbl_sw = _req_float(raw_lbl["stroke_width_mm"], "embossed_label.stroke_width_mm")
+    if lbl_ch <= 0.0 or lbl_rd <= 0.0 or lbl_sw <= 0.0 or max(lbl_ch, lbl_rd, lbl_sw) > _MAX_THRESHOLD_MAG:
+        raise GuideExportPackageStepError("embossed_label: OUT_OF_RANGE")
+    lbl_clean: Dict[str, Any] = {
+        "label_text": lbl_text,
+        "character_height_mm": lbl_ch,
+        "relief_depth_mm": lbl_rd,
+        "stroke_width_mm": lbl_sw,
+    }
+
+    # 2. Validate GuideExportPackageThresholds strictly from plain __dict__
+    try:
+        raw_th = _validate_strict_dataclass_dict(
+            raw_qc["thresholds"],
+            _THRESHOLDS_FIELDS,
+            label="thresholds",
+            expected_type=GuideExportPackageThresholds,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+    min_v = _req_float(raw_th["min_mesh_volume_mm3"], "thresholds.min_mesh_volume_mm3")
+    max_v = _req_float(raw_th["max_mesh_volume_mm3"], "thresholds.max_mesh_volume_mm3")
+    max_ext_thr = _req_float(raw_th["max_bbox_extent_mm"], "thresholds.max_bbox_extent_mm")
+    min_ch_thr = _req_float(raw_th["min_emboss_char_height_mm"], "thresholds.min_emboss_char_height_mm")
+    min_rd_thr = _req_float(raw_th["min_emboss_relief_depth_mm"], "thresholds.min_emboss_relief_depth_mm")
+    max_rd_thr = _req_float(raw_th["max_emboss_relief_depth_mm"], "thresholds.max_emboss_relief_depth_mm")
+    min_sw_thr = _req_float(raw_th["min_emboss_stroke_width_mm"], "thresholds.min_emboss_stroke_width_mm")
+    max_br_thr = _req_float(raw_th["max_bore_radius_error_mm"], "thresholds.max_bore_radius_error_mm")
+    min_bom_cnt = _req_int(raw_th["min_bom_sleeve_count"], "thresholds.min_bom_sleeve_count")
+    if (
+        min_v <= 0.0
+        or max_v < min_v
+        or max_ext_thr <= 0.0
+        or min_ch_thr <= 0.0
+        or min_rd_thr <= 0.0
+        or max_rd_thr < min_rd_thr
+        or min_sw_thr <= 0.0
+        or max_br_thr < 0.0
+        or not (0 <= min_bom_cnt <= _MAX_BOM_SLEEVES)
+        or max(min_v, max_v, max_ext_thr, min_ch_thr, min_rd_thr, max_rd_thr, min_sw_thr, max_br_thr) > _MAX_THRESHOLD_MAG
+    ):
+        raise GuideExportPackageStepError("thresholds: OUT_OF_RANGE")
+    th_clean: Dict[str, Any] = {
+        "min_mesh_volume_mm3": min_v,
+        "max_mesh_volume_mm3": max_v,
+        "max_bbox_extent_mm": max_ext_thr,
+        "min_emboss_char_height_mm": min_ch_thr,
+        "min_emboss_relief_depth_mm": min_rd_thr,
+        "max_emboss_relief_depth_mm": max_rd_thr,
+        "min_emboss_stroke_width_mm": min_sw_thr,
+        "max_bore_radius_error_mm": max_br_thr,
+        "min_bom_sleeve_count": min_bom_cnt,
+    }
+
+    # 3. Validate sleeve_bom tuple + NFC/NFD/NFKC deduplication
+    raw_bom = raw_qc["sleeve_bom"]
+    if type(raw_bom) is not tuple or len(raw_bom) > _MAX_BOM_SLEEVES:
+        raise GuideExportPackageStepError("sleeve_bom: INVALID_TUPLE")
+    bom_clean: List[Dict[str, Any]] = []
+    seen_sids: set = set()
+    for idx, entry in enumerate(raw_bom):
+        try:
+            bd = _validate_strict_dataclass_dict(
+                entry,
+                _BOM_FIELDS,
+                label=f"sleeve_bom[{idx}]",
+                expected_type=GuideSleeveBomEntry,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideExportPackageStepError(str(exc)) from None
+        sid = _guard_id(bd["site_id"], f"sleeve_bom[{idx}].site_id")
+        dk = _normalize_dedup_key(sid)
+        if dk in seen_sids:
+            raise GuideExportPackageStepError("sleeve_bom: DUPLICATE_SITE_ID")
+        seen_sids.add(dk)
+        cref = _guard_id(bd["catalog_ref"], f"sleeve_bom[{idx}].catalog_ref")
+        en = _req_vec3(bd["entry_lps"], f"sleeve_bom[{idx}].entry_lps")
+        ex = _req_vec3(bd["exit_lps"], f"sleeve_bom[{idx}].exit_lps")
+        _check_axis_nonzero(en, ex, f"sleeve_bom[{idx}].axis")
+        rad = _req_float(bd["expected_bore_radius_mm"], f"sleeve_bom[{idx}].expected_bore_radius_mm")
+        ht = _req_float(bd["sleeve_height_mm"], f"sleeve_bom[{idx}].sleeve_height_mm")
+        if rad <= 0.0 or ht <= 0.0 or max(rad, ht) > _MAX_THRESHOLD_MAG:
+            raise GuideExportPackageStepError(f"sleeve_bom[{idx}]: OUT_OF_RANGE")
+        bom_clean.append(
+            {
+                "site_id": sid,
+                "catalog_ref": cref,
+                "entry_lps": [en[0], en[1], en[2]],
+                "exit_lps": [ex[0], ex[1], ex[2]],
+                "expected_bore_radius_mm": rad,
+                "sleeve_height_mm": ht,
+            }
+        )
+
+    # 4. Validate per_sleeve measurements and cross-check BOM alignment
+    raw_per = raw_qc["per_sleeve"]
+    if type(raw_per) is not tuple or len(raw_per) != len(bom_clean):
+        raise GuideExportPackageStepError("per_sleeve: LENGTH_MISMATCH")
+    per_clean: List[Dict[str, Any]] = []
+    for idx, (bm, pm) in enumerate(zip(bom_clean, raw_per)):
+        try:
+            pd = _validate_strict_dataclass_dict(
+                pm,
+                _SLEEVE_MEAS_FIELDS,
+                label=f"per_sleeve[{idx}]",
+                expected_type=SleeveBoreMatchResult,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideExportPackageStepError(str(exc)) from None
+        sid = _guard_id(pd["site_id"], f"per_sleeve[{idx}].site_id")
+        cref = _guard_id(pd["catalog_ref"], f"per_sleeve[{idx}].catalog_ref")
+        exp_r = _req_float(pd["expected_bore_radius_mm"], f"per_sleeve[{idx}].expected_bore_radius_mm")
+        if sid != bm["site_id"] or cref != bm["catalog_ref"] or exp_r != bm["expected_bore_radius_mm"]:
+            raise GuideExportPackageStepError(f"per_sleeve[{idx}]: BOM_MISMATCH")
+        is_open = _req_bool(pd["bore_open_and_unobstructed"], f"per_sleeve[{idx}].bore_open_and_unobstructed")
+        in_tol = _req_bool(pd["bore_radius_within_tolerance"], f"per_sleeve[{idx}].bore_radius_within_tolerance")
+        n_samp = _req_int(pd["n_bore_wall_samples"], f"per_sleeve[{idx}].n_bore_wall_samples")
+        if n_samp < 0 or n_samp > _MAX_FACES:
+            raise GuideExportPackageStepError(f"per_sleeve[{idx}].n_bore_wall_samples: OUT_OF_RANGE")
+
+        r_min = pd["measured_bore_min_radius_mm"]
+        r_max = pd["measured_bore_max_radius_mm"]
+        r_med = pd["measured_bore_median_radius_mm"]
+        r_err = pd["bore_radius_error_mm"]
+
+        if not is_open:
+            if r_min is not None or r_max is not None or r_med is not None or r_err is not None or in_tol or n_samp != 0:
+                raise GuideExportPackageStepError(f"per_sleeve[{idx}]: OBSTRUCTED_INCONSISTENT")
+            per_clean.append(
+                {
+                    "site_id": sid,
+                    "catalog_ref": cref,
+                    "expected_bore_radius_mm": exp_r,
+                    "measured_bore_min_radius_mm": None,
+                    "measured_bore_max_radius_mm": None,
+                    "measured_bore_median_radius_mm": None,
+                    "bore_radius_error_mm": None,
+                    "bore_open_and_unobstructed": False,
+                    "bore_radius_within_tolerance": False,
+                    "n_bore_wall_samples": 0,
+                }
+            )
+        else:
+            r_min_f = _req_float(r_min, f"per_sleeve[{idx}].measured_bore_min_radius_mm")
+            r_max_f = _req_float(r_max, f"per_sleeve[{idx}].measured_bore_max_radius_mm")
+            r_med_f = _req_float(r_med, f"per_sleeve[{idx}].measured_bore_median_radius_mm")
+            r_err_f = _req_float(r_err, f"per_sleeve[{idx}].bore_radius_error_mm")
+            if r_min_f <= 0.0 or r_max_f < r_min_f - 1e-12 or not (r_min_f - 1e-12 <= r_med_f <= r_max_f + 1e-12):
+                raise GuideExportPackageStepError(f"per_sleeve[{idx}]: INCONSISTENT_RADIUS_BOUNDS")
+            exp_err = max(abs(r_min_f - exp_r), abs(r_max_f - exp_r))
+            if abs(r_err_f - exp_err) > 1e-9 * max(1.0, exp_r, r_max_f) or n_samp < 3:
+                raise GuideExportPackageStepError(f"per_sleeve[{idx}]: BORE_RADIUS_ERROR_MISMATCH")
+            exp_in_tol = r_err_f <= max_br_thr + _btol(max_br_thr)
+            if in_tol is not exp_in_tol:
+                raise GuideExportPackageStepError(f"per_sleeve[{idx}]: TOLERANCE_FLAG_MISMATCH")
+            per_clean.append(
+                {
+                    "site_id": sid,
+                    "catalog_ref": cref,
+                    "expected_bore_radius_mm": exp_r,
+                    "measured_bore_min_radius_mm": r_min_f,
+                    "measured_bore_max_radius_mm": r_max_f,
+                    "measured_bore_median_radius_mm": r_med_f,
+                    "bore_radius_error_mm": r_err_f,
+                    "bore_open_and_unobstructed": True,
+                    "bore_radius_within_tolerance": in_tol,
+                    "n_bore_wall_samples": n_samp,
+                }
+            )
+
+    # 5. Validate counts, topology, float32 flags, metrics, verdict, safety labels, and SHA-256 digests
+    n_v_raw = _req_int(raw_qc["n_vertices_raw"], "n_vertices_raw")
+    n_v_weld = _req_int(raw_qc["n_vertices_welded"], "n_vertices_welded")
+    n_f = _req_int(raw_qc["n_faces"], "n_faces")
+    if n_v_raw < 4 or n_v_raw > _MAX_VERTICES or n_v_weld < 1 or n_v_weld > n_v_raw or n_f < 4 or n_f > _MAX_FACES:
+        raise GuideExportPackageStepError("mesh_counts: OUT_OF_RANGE")
+
+    is_wt = _req_bool(raw_qc["is_watertight_manifold"], "is_watertight_manifold")
+    n_si = _req_int(raw_qc["n_self_intersections"], "n_self_intersections")
+    if n_si < 0 or n_si > _MAX_FACES * _MAX_FACES:
+        raise GuideExportPackageStepError("n_self_intersections: OUT_OF_RANGE")
+
+    f32_col = _req_int(raw_qc["stl_float32_collapsed_faces"], "stl_float32_collapsed_faces")
+    f32_flp = _req_int(raw_qc["stl_float32_normal_flips"], "stl_float32_normal_flips")
+    f32_vfl = _req_bool(raw_qc["stl_float32_volume_sign_flipped"], "stl_float32_volume_sign_flipped")
+    f32_ok = _req_bool(raw_qc["stl_float32_safe"], "stl_float32_safe")
+    if f32_col < 0 or f32_col > n_f or f32_flp < 0 or f32_flp > n_f:
+        raise GuideExportPackageStepError("stl_float32_counts: OUT_OF_RANGE")
+    if f32_ok is not ((f32_col == 0) and (f32_flp == 0) and (not f32_vfl)):
+        raise GuideExportPackageStepError("stl_float32_safe: MISMATCH_COUNTS")
+
+    vol = _req_float(raw_qc["mesh_volume_mm3"], "mesh_volume_mm3")
+    ext = _req_float(raw_qc["max_extent_mm"], "max_extent_mm")
+    if ext < 0.0 or (is_wt and vol <= 0.0):
+        raise GuideExportPackageStepError("mesh_metrics: INVALID_VOLUME_OR_EXTENT")
+
+    n_bom = _req_int(raw_qc["n_bom_sleeves"], "n_bom_sleeves")
+    n_open = _req_int(raw_qc["n_open_matched_sleeves"], "n_open_matched_sleeves")
+    if n_bom != len(bom_clean):
+        raise GuideExportPackageStepError("n_bom_sleeves: MISMATCH")
+    exp_open = sum(1 for row in per_clean if row["bore_open_and_unobstructed"] and row["bore_radius_within_tolerance"])
+    if n_open != exp_open:
+        raise GuideExportPackageStepError("n_open_matched_sleeves: MISMATCH")
+
+    open_errs = [row["bore_radius_error_mm"] for row in per_clean if row["bore_open_and_unobstructed"]]
+    exp_max_err = float(max(open_errs)) if open_errs else None
+    act_max_err = raw_qc["max_bore_radius_error_mm"]
+    if exp_max_err is None:
+        if act_max_err is not None:
+            raise GuideExportPackageStepError("max_bore_radius_error_mm: MUST_BE_NONE")
+    else:
+        act_max_err_f = _req_float(act_max_err, "max_bore_radius_error_mm")
+        if abs(act_max_err_f - exp_max_err) > 1e-12 * max(1.0, exp_max_err):
+            raise GuideExportPackageStepError("max_bore_radius_error_mm: MISMATCH")
+
+    mesh_sha = _req_hex64(raw_qc["mesh_sha256"], "mesh_sha256")
+    manifest_sha = _req_hex64(raw_qc["manifest_sha256"], "manifest_sha256")
+
+    status = raw_qc["status"]
+    passed = _req_bool(raw_qc["passed"], "passed")
+    if type(status) is not str or status not in ("PASS", "FAIL"):
+        raise GuideExportPackageStepError("status: INVALID_STATUS")
+    try:
+        reasons = _validate_closed_failure_reasons(
+            raw_qc["failure_reasons"],
+            _ALLOWED_REASONS,
+            field_name="failure_reasons",
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+    exp_reasons, exp_passed, exp_status = _independent_verdict(
+        is_wt=is_wt,
+        n_si=n_si,
+        f32_ok=f32_ok,
+        vol=vol,
+        ext=ext,
+        n_bom=n_bom,
+        per_dicts=per_clean,
+        label_dict=lbl_clean,
+        th_dict=th_clean,
+    )
+    if reasons != exp_reasons or passed is not exp_passed or status != exp_status:
+        raise GuideExportPackageStepError("verdict: STATUS_OR_REASONS_MISMATCH_RECOMPUTED")
+
+    if (
+        type(raw_qc["evidence_tier"]) is not str
+        or raw_qc["evidence_tier"] != "ESTIMATED"
+        or type(raw_qc["review_mode"]) is not str
+        or raw_qc["review_mode"] != "draft_ai"
+        or raw_qc["requires_doctor_confirmation"] is not True
+        or raw_qc["printer_calibration_verified"] is not False
+        or raw_qc["phi_free"] is not True
+        or raw_qc["not_for_clinical_use"] is not True
+    ):
+        raise GuideExportPackageStepError("safety_labels: TAMPERED")
+
+    # Independently recompute manifest_sha256 (immune to post-import monkeypatching on core module!)
+    manifest_core: Dict[str, Any] = {
+        "schema": "implantvn.guide_export_package_qc.v1",
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "case_id": case_id,
+        "embossed_label": lbl_clean,
+        "sleeve_bom": bom_clean,
+        "thresholds": th_clean,
+        "per_sleeve": per_clean,
+        "n_vertices_raw": n_v_raw,
+        "n_vertices_welded": n_v_weld,
+        "n_faces": n_f,
+        "is_watertight_manifold": is_wt,
+        "n_self_intersections": n_si,
+        "stl_float32_collapsed_faces": f32_col,
+        "stl_float32_normal_flips": f32_flp,
+        "stl_float32_volume_sign_flipped": f32_vfl,
+        "stl_float32_safe": f32_ok,
+        "mesh_volume_mm3": vol,
+        "max_extent_mm": ext,
+        "n_bom_sleeves": n_bom,
+        "n_open_matched_sleeves": n_open,
+        "max_bore_radius_error_mm": exp_max_err,
+        "mesh_sha256": mesh_sha,
+        "status": status,
+        "passed": passed,
+        "failure_reasons": list(reasons),
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "printer_calibration_verified": False,
+        "phi_free": True,
+        "not_for_clinical_use": True,
+    }
+    if manifest_sha != _independent_manifest_sha256(manifest_core):
+        raise GuideExportPackageStepError("manifest_sha256: DIGEST_MISMATCH_RECOMPUTED")
+
+    payload: Dict[str, Any] = {
+        "diagnostics_kind": "guide_export_package_and_bom_qc",
+        "case_tag": clean_case_tag,
+        "case_id": case_id,
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "status": status,
+        "passed": passed,
+        "failure_reasons": list(reasons),
+        "mesh_sha256": mesh_sha,
+        "manifest_sha256": manifest_sha,
+        "topology": {
+            "n_vertices_raw": n_v_raw,
+            "n_vertices_welded": n_v_weld,
+            "n_faces": n_f,
+            "is_watertight_manifold": is_wt,
+            "n_self_intersections": n_si,
+        },
+        "stl_float32": {
+            "collapsed_faces": f32_col,
+            "normal_flips": f32_flp,
+            "volume_sign_flipped": f32_vfl,
+            "safe": f32_ok,
+        },
+        "metrics": {
+            "mesh_volume_mm3": vol,
+            "max_extent_mm": ext,
+            "n_bom_sleeves": n_bom,
+            "n_open_matched_sleeves": n_open,
+            "max_bore_radius_error_mm": exp_max_err,
+        },
+        "embossed_label": lbl_clean,
+        "thresholds": th_clean,
+        "sleeve_bom": bom_clean,
+        "per_sleeve": per_clean,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "printer_calibration_verified": False,
+        "phi_free": True,
+        "not_for_clinical_use": True,
+        "review_graph_attached": review_graph is not None,
+        "review_graph_mutated": False,
+    }
+
+    # Run canonical nested payload guard over all non-digest fields (digests already strict 64-hex verified)
+    check_payload = dict(payload)
+    check_payload["mesh_sha256"] = "sha256_verified"
+    check_payload["manifest_sha256"] = "sha256_verified"
+    try:
+        _validate_clean_nested_payload(
+            check_payload,
+            allow_dicom_geometry_keys=False,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideExportPackageStepError(str(exc)) from None
+
+    try:
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise GuideExportPackageStepError("payload: JSON_SERIALIZATION_FAILED") from None
+
+    return payload
