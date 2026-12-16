@@ -1878,6 +1878,112 @@ def test_r6_p2_2_bone_quality_huge_and_invalid_dimensions_raise_domain_error(
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R5 (R7) — P0-1: Own trailing/preceding label binding before subject inheritance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        # Exact 12-row reproduction table from docs/audit/AUDIT_V2128R5.md:33-63
+        (True, "The implant is 4 mm in diameter and 10 mm in length."),
+        (False, "The implant is 10 mm in diameter and 4 mm in length."),
+        (False, "The implant is 4 mm in diameter with a canal clearance of 10 mm."),
+        (False, "The implant is 4 mm in diameter with 10 mm of canal clearance."),
+        (True, "The implant is 4 mm in diameter with 4.65 mm of canal clearance."),
+        (True, "The implant is 4 mm in diameter with a canal clearance of 4.65 mm."),
+        (False, "The implant is 4 mm in diameter and 10 mm from the sinus floor."),
+        (False, "The implant is 4 mm in diameter with 10 mm clearance to the adjacent root."),
+        (False, "The implant is 4 mm in diameter and 10 mm in length, 4 mm from the canal."),
+        (False, "The implant is 4 mm in diameter and 4 mm in overall length."),
+        (False, "The implant is 10 mm in length with 4 mm of canal clearance."),
+        (False, "Trụ implant 4 mm đường kính và 10 mm cách ống thần kinh."),
+        # Generalized positive controls (EN + VI, overall/total length, value-first clearances & metrics)
+        (True, "The implant is 4 mm in diameter and 10 mm in overall length."),
+        (True, "The implant is 4 mm in diameter and 10 mm in length overall."),
+        (True, "The implant is 4 mm in diameter at the platform and 10 mm in neck-to-apex length."),
+        (True, "The implant is 4 mm in outer diameter and 10 mm in total length."),
+        (True, "The implant is 4 mm in diameter and 10 mm in length, 4.65 mm from the canal."),
+        (True, "The implant is 4 mm in diameter with 4.65 mm of clearance to the mandibular canal."),
+        (True, "The implant is 4 mm in diameter with 4.65 mm from the IAN."),
+        (True, "The implant is 4 mm in diameter with 3.65 mm of canal clearance after error budget."),
+        (True, "The implant is 4 mm in diameter with 4.65 mm of canal clearance (after error budget 3.65 mm)."),
+        (True, "The implant is 4 mm in diameter with 4.1 mm of ridge width and 1.5 mm of buccal wall."),
+        (True, "The implant is 4 mm in diameter with 0.28 mm of TRE."),
+        (True, "The implant is 4.65 mm from the canal and 10 mm in length."),
+        (True, "Trụ implant 4 mm đường kính và 4.65 mm cách ống thần kinh."),
+        (True, "Trụ implant 4 mm đường kính ngoài và 10 mm tổng chiều dài."),
+        (True, "Trụ implant 4 mm đường kính, 10 mm chiều dài, 4.65 mm khoảng cách tới ống thần kinh."),
+        # Generalized adversarial rejections (unmeasured sinus/root, IAN, budget, ridge/wall/TRE, VI, multi-clause)
+        (False, "The implant is 4 mm in diameter and 4 mm in total length."),
+        (False, "The implant is 4 mm in diameter and 4 mm in length overall."),
+        (False, "The implant is 4 mm in diameter and 4 mm in neck-to-apex length."),
+        (False, "The implant is 4 mm in diameter and 4 mm in planned length."),
+        (False, "The implant is 10 mm in outer diameter and 4 mm in overall length."),
+        (False, "The implant is 4 mm in diameter with 10 mm of IAN clearance."),
+        (False, "The implant is 4 mm in diameter with 10 mm from the IAN."),
+        (False, "The implant is 4 mm in diameter with 10 mm off the canal."),
+        (False, "The implant is 4 mm in diameter with 10 mm short of the sinus floor."),
+        (False, "The implant is 4 mm in diameter with 10 mm above the mandibular canal."),
+        (False, "The implant is 4 mm in diameter with 10 mm below the sinus floor."),
+        (False, "The implant is 4 mm in diameter with 10 mm of residual bone height."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm from the canal and the sinus floor."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of canal clearance after error budget."),
+        (False, "The implant is 4 mm in diameter with 3.65 mm of sinus clearance after error budget."),
+        (False, "The implant is 4 mm in diameter with 4.65 mm of canal clearance (after error budget 4.65 mm)."),
+        (False, "The implant is 4 mm in diameter with 10 mm of ridge width."),
+        (False, "The implant is 4 mm in diameter with 4 mm of buccal wall."),
+        (False, "The implant is 4 mm in diameter with 4 mm of TRE."),
+        (False, "The implant is 4 mm in diameter with 10 mm of clearance."),
+        (False, "The implant is 4.65 mm from the canal and sinus clearance is 10 mm."),
+        (False, "Implant diameter is 4.65 mm of canal clearance."),
+        (False, "Canal clearance is 4.65 mm from the sinus floor."),
+        (False, "Trụ implant 4 mm đường kính và 10 mm tới đáy xoang."),
+        (False, "Trụ implant 4 mm đường kính và 10 mm tới xoang."),
+        (False, "Trụ implant 4 mm đường kính và 10 mm cách chân răng kế cận."),
+        (False, "Trụ implant 4 mm đường kính ngoài và 4 mm tổng chiều dài."),
+    ],
+)
+def test_r7_p0_1_trailing_dimension_and_anatomical_distance_binding(expected: bool, text: str) -> None:
+    case_a = make_valid_approved_case()
+    want = (True, True, True) if expected else (False, False, False)
+    assert (rg.check_text(text, case_a) == []) is expected
+    assert _accepted(case_a, text) == want
+
+
+def test_r7_p0_1_dual_anatomy_value_first_sinus_control() -> None:
+    dual_case = copy.deepcopy(make_valid_approved_case())
+    dual_case["measurements"].append(
+        {
+            "id": "m-sinus-r7",
+            "type": "clearance_sinus",
+            "review_status": "approved",
+            "unit": "mm",
+            "value_mm": 8.2,
+            "error_budget_mm": 0.5,
+            "value_after_budget_mm": 7.7,
+            "discretization_mm": 0.2,
+            "collision": False,
+            "interior_overlap": False,
+            "contact_within_discretization": False,
+            "closest_implant_point_lps": [0.0, 0.0, -11.0],
+        }
+    )
+    assert _accepted(
+        dual_case, "The implant is 4 mm in diameter and 8.2 mm from the sinus floor."
+    ) == (True, True, True)
+    assert _accepted(
+        dual_case, "The implant is 4 mm in diameter and 10 mm from the sinus floor."
+    ) == (False, False, False)
+    assert _accepted(
+        dual_case, "The implant is 4 mm in diameter and 4.65 mm from the sinus floor."
+    ) == (False, False, False)
+    assert _accepted(
+        dual_case, "The implant is 4 mm in diameter with 8.2 mm from the canal and the sinus floor."
+    ) == (False, False, False)
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 
