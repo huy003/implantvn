@@ -1332,9 +1332,11 @@ _NAV_PHI_DASH_MAP = {
 }
 _NAV_PHI_PATIENT_MARKER_RE = re.compile(
     r"(?<![A-Za-z])(?:"
-    r"(?:patient(?:[\s_.-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|"
-    r"mrn|cccd|cmnd|s[dđ]t|dob|birth[\s_.-]*date|ssn)(?![A-Za-z])"
-    r"|bn\s*[:=](?:\s*\S|\s*$)"
+    r"(?:patient(?:[\s_.-]*[a-z]{1,32})*|b[eệ]nh[\s_.-]*nh[aâ]n|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n|"
+    r"ng[aà]y[\s_.-]*sinh|full[\s_.-]*name|(?:first|last|given|family|sur)[\s_.-]*name|"
+    r"phone[\s_.-]*num(?:ber)?|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*date|"
+    r"mrn|cccd|cmnd|s[dđ]t|dob|ssn)(?![A-Za-z])"
+    r"|(?:bn|name|phone|tel|address|email)\s*['\"]?\s*[:=](?:\s*\S|\s*$)"
     r")",
     re.IGNORECASE,
 )
@@ -1360,12 +1362,29 @@ _NAV_PHI_PHONE_RE = re.compile(
     r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
     r")(?!\d)(?!\.\d)"
 )
+_NAV_PHI_UNAMBIGUOUS_SUBSTR_RE = re.compile(
+    r"(?:patient[\s_.-]*(?:name|names|id|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|ssn|comment)"
+    r"|other[\s_.-]*patient[\s_.-]*names?|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth"
+    r"|(?:full|first|last|given|family|sur)[\s_.-]*name"
+    r"|accession[\s_.-]*number|study[\s_.-]*id"
+    r"|cccd|cmnd"
+    r"|(?:dob|mrn|ssn)(?:\s*['\"]?\s*[:=]|\s*\d)"
+    r"|(?:name|phone|tel|address|email)\s*['\"]?\s*[:=]"
+    r"|b[eệ]nh[\s_.-]*nh[aâ]n|ng[aà]y[\s_.-]*sinh|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n)",
+    re.IGNORECASE,
+)
+_NAV_PHI_ID_SEP_STRIP_RE = re.compile(r"[\s._:|;-]+")
 _NAV_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{2}[\s-]\d{4}(?!\d)(?!\.\d)")
-_NAV_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_NAV_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_NAV_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s_.-]\d{3}[\s_.-]\d{3}(?:[\s_.-]\d{3})*(?!\d)(?!\.\d)")
+_NAV_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\.\d)")
 _NAV_PHI_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|true|false)(?![A-Za-z0-9_])", re.IGNORECASE)
 _NAV_F06_DENSITY_RE = re.compile(
-    r"(?:hounsfield|misch|lekholm|zarb|(?<![A-Za-z])hu(?![A-Za-z])|(?<![A-Za-z0-9])d[\s_-]?[1-5](?![A-Za-z0-9]))",
+    r"(?:hounsfield|misch|lekholm|zarb"
+    r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
+    r"|h[\s_.-]*u[\s_.-]*\d"
+    r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
+    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9])"
+    r"|(?<![0-9])d[\s_.-]*[1-4](?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _NAV_TRE_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
@@ -1413,9 +1432,11 @@ def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", implant_id)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in _NAV_TRE_FORBIDDEN_UNICODE_CATS)
     cleaned = cleaned.translate(_NAV_PHI_DASH_MAP)
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", cleaned)
+    camel_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel_split)
 
-    for candidate in (implant_id, cleaned):
-        if _NAV_PHI_PATIENT_MARKER_RE.search(candidate):
+    for candidate in (implant_id, cleaned, camel_split):
+        if _NAV_PHI_PATIENT_MARKER_RE.search(candidate) or _NAV_PHI_UNAMBIGUOUS_SUBSTR_RE.search(candidate):
             raise _fail("implant_id bị từ chối: phát hiện nhãn định danh bệnh nhân (0 PHI echo)")
         if _NAV_PHI_PATH_RE.search(candidate):
             raise _fail("implant_id bị từ chối: phát hiện ký tự/đường dẫn tệp hoặc URI (0 PHI echo)")
@@ -1427,10 +1448,12 @@ def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 8 <= digits <= 15:
                 raise _fail("implant_id bị từ chối: phát hiện chuỗi giống số điện thoại (0 PHI echo)")
+        stripped_id = _NAV_PHI_ID_SEP_STRIP_RE.sub("", candidate)
         if (
             _NAV_PHI_SSN_RE.search(candidate)
             or _NAV_PHI_ID_GROUPED_RE.search(candidate)
             or _NAV_PHI_ID_RUN_RE.search(candidate)
+            or re.search(r"\d{9,}", stripped_id)
         ):
             raise _fail("implant_id bị từ chối: phát hiện chuỗi số định danh/SSN bị cấm (0 PHI echo)")
         if _NAV_PHI_FORBIDDEN_LIT_RE.search(candidate):

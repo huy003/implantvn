@@ -471,6 +471,8 @@ def check_window_clearance(window: WindowSpec, sleeves: Sequence[Any], minimum_m
 
 
 _APERTURE_Z_EPS_MM = 1e-8  # V2-80 (AUDIT-V242 P2-1): SE(3) 1000 mm float64 slack covering +-1e-14..+-1e-9 mm
+_APERTURE_XY_EPS_MM = 1e-9  # V2-98 (XA-W11W13 M): SE(3) 1000 mm float64 XY slack at tolerance=0
+_APERTURE_MIN_AREA2 = 1e-24  # ||(p1-p0) x (p2-p0)||^2 > 1e-24 (drops degenerate zero-area triangles)
 
 
 def _clip_aperture_z(tri, depth):
@@ -526,9 +528,13 @@ def _clip_aperture_z(tri, depth):
             for i in range(2, len(polygon)):
                 p0, p1, p2 = polygon[0], polygon[i - 1], polygon[i]
                 area2 = np.cross(p1 - p0, p2 - p0)
-                if float(np.dot(area2, area2)) > 0.0:
+                if float(np.dot(area2, area2)) > _APERTURE_MIN_AREA2:
                     pieces.append((p0, p1, p2))
-        return np.concatenate((tri_f[inside], np.asarray(pieces, dtype=np.float64).reshape(-1, 3, 3)))
+        in_tri = tri_f[inside]
+        if len(in_tri) > 0:
+            in_cr = np.cross(in_tri[:, 1] - in_tri[:, 0], in_tri[:, 2] - in_tri[:, 0])
+            in_tri = in_tri[np.einsum("ij,ij->i", in_cr, in_cr) > _APERTURE_MIN_AREA2]
+        return np.concatenate((in_tri, np.asarray(pieces, dtype=np.float64).reshape(-1, 3, 3)))
 
 
 def _opening_profile(vertices, faces, window, tolerance):
@@ -582,15 +588,16 @@ def _opening_profile(vertices, faces, window, tolerance):
         if np.any(inner <= 0):
             raise GuideWindowError("Không phân giải được mép cửa sổ")
         tri = q[faces]
-        near = (tri[:, :, :2].min(axis=1) <= half[:2] + tol).all(axis=1)
-        near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tol).all(axis=1)
+        near = (tri[:, :, :2].min(axis=1) <= half[:2] + tol + _APERTURE_XY_EPS_MM).all(axis=1)
+        near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tol - _APERTURE_XY_EPS_MM).all(axis=1)
         tri = _clip_aperture_z(tri[near], float(half[2]))
         xy = tri[:, :, :2]
-        overlap = (xy.min(axis=1) < inner).all(axis=1) & (xy.max(axis=1) > -inner).all(axis=1)
+        inner_sat = np.maximum(inner - _APERTURE_XY_EPS_MM, 0.0)
+        overlap = (xy.min(axis=1) < inner_sat).all(axis=1) & (xy.max(axis=1) > -inner_sat).all(axis=1)
         for i in range(3):
             edge = xy[:, i] - xy[:, i-1]
             normal = np.column_stack((-edge[:, 1], edge[:, 0]))
-            radius = abs(normal) @ inner
+            radius = abs(normal) @ inner_sat
             dots = np.einsum("ijk,ik->ij", xy, normal)
             overlap &= (radius == 0) | ((dots.min(axis=1) < radius) & (dots.max(axis=1) > -radius))
         if overlap.any():
@@ -610,7 +617,7 @@ def _opening_profile(vertices, faces, window, tolerance):
                 if not len(side):
                     raise GuideWindowError("Thiếu mép cửa sổ trên STL")
                 tip = side[np.argmin(side[:, axis] * sign)]
-                if abs(tip[axis] * sign - half[axis]) > tol or abs(tip[2]) > half[2] + tol + _APERTURE_Z_EPS_MM:
+                if abs(tip[axis] * sign - half[axis]) > tol + _APERTURE_XY_EPS_MM or abs(tip[2]) > half[2] + tol + _APERTURE_Z_EPS_MM:
                     raise GuideWindowError("Mép cửa sổ STL sai vị trí hoặc vượt cận lưới")
                 sides.append(tip)
             return np.array(sides)
@@ -633,7 +640,7 @@ def _opening_profile(vertices, faces, window, tolerance):
             distance = np.max(abs(q[:, :2] - half[:2] * [sx, sy]), axis=1)
             distance[abs(q[:, 2]) > half[2] + _APERTURE_Z_EPS_MM] = np.inf
             k = int(np.argmin(distance))
-            if distance[k] > tol:
+            if distance[k] > tol + _APERTURE_XY_EPS_MM:
                 raise GuideWindowError("Không xác định được bốn góc cửa sổ trên STL")
             corners.append(vertices[k].tolist())
         return dict(width_mm=float(horizontal[1, 0] - horizontal[0, 0]),
