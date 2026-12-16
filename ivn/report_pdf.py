@@ -41,6 +41,7 @@ import math
 import numbers
 import os
 import re
+import sys
 import tempfile
 import textwrap
 import unicodedata
@@ -172,7 +173,7 @@ def format_value(value: Any, unit: str = "") -> str:
     """Định dạng giá trị an toàn cho báo cáo; ``None`` luôn trả ``'không đo được'``."""
     if value is None:
         return UNMEASURED_TEXT
-    if isinstance(value, bool):
+    if _is_bool_like(value):
         return "Có" if value else "Không"
     if isinstance(value, (int, float)):
         return _format_number(value, unit)
@@ -780,13 +781,29 @@ def _safe_phi_path_key(key: Any) -> str:
     return "?"
 
 
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    cls = type(value)
+    if cls.__name__ == "bool_":
+        return True
+    if cls.__name__ == "bool" and (cls.__module__ == "numpy" or cls.__module__.startswith("numpy.")):
+        return True
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None:
+        np_bool = getattr(np_mod, "bool_", None)
+        if isinstance(np_bool, type) and isinstance(value, np_bool):
+            return True
+    return False
+
+
 def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
     """Quét PHI trên lá phi-``str`` tại cổng ``sections`` trực tiếp (AUDIT-V264R P2-2).
 
     Miễn trừ ``None``, ``bool`` và ``float`` số đo bình thường; kiểm số nguyên ``>= 9`` chữ số
     trông giống SĐT/CCCD, ``bytes``/``bytearray``/``memoryview`` (UTF-8) và object custom ``__str__``.
     """
-    if obj is None or isinstance(obj, bool) or type(obj).__name__ == "bool_":
+    if obj is None or _is_bool_like(obj):
         return None
     if isinstance(obj, numbers.Integral):
         ival = int(obj)
@@ -820,10 +837,6 @@ _FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-
-
-def _is_bool_like(value: Any) -> bool:
-    return isinstance(value, bool) or type(value).__name__ == "bool_"
 
 
 def _is_concrete_sequence(value: Any) -> bool:
@@ -1032,25 +1045,28 @@ def _validate_chart_text_field(
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} không chấp nhận giá trị bool.")
     if isinstance(value, numbers.Real):
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi văn bản hợp lệ (không nhận số/NaN/Inf).")
-    if strict_display and not isinstance(value, str):
-        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
     rendered = _coerce_pdf_text(value, path=path, check_f06=True)
-    if strict_display and _FORBIDDEN_DISPLAY_LITERAL_RE.search(rendered):
-        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool).")
+    if strict_display:
+        if not isinstance(value, str):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
+        if _FORBIDDEN_DISPLAY_LITERAL_RE.search(rendered) or _FORBIDDEN_DISPLAY_LITERAL_RE.search(
+            unicodedata.normalize("NFKC", rendered)
+        ):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool).")
     return unicodedata.normalize("NFC", rendered).strip()
 
 
 def _validate_chart_payload(chart: Mapping[str, Any], *, path: str) -> None:
     """Kiểm định cấu trúc, kiểu số hữu hạn và trường hiển thị của biểu đồ trước khi vẽ."""
     kind = _validate_chart_text_field(chart.get("kind"), path=f"{path}.kind").lower()
-    _validate_chart_text_field(chart.get("title"), path=f"{path}.title")
-    _validate_chart_text_field(chart.get("note"), path=f"{path}.note")
+    _validate_chart_text_field(chart.get("title"), path=f"{path}.title", strict_display=True)
+    _validate_chart_text_field(chart.get("note"), path=f"{path}.note", strict_display=True)
     if "unit" in chart and chart["unit"] is not None:
-        _validate_chart_text_field(chart["unit"], path=f"{path}.unit")
+        _validate_chart_text_field(chart["unit"], path=f"{path}.unit", strict_display=True)
     if "x_label" in chart and chart["x_label"] is not None:
-        _validate_chart_text_field(chart["x_label"], path=f"{path}.x_label")
+        _validate_chart_text_field(chart["x_label"], path=f"{path}.x_label", strict_display=True)
     if "y_label" in chart and chart["y_label"] is not None:
-        _validate_chart_text_field(chart["y_label"], path=f"{path}.y_label")
+        _validate_chart_text_field(chart["y_label"], path=f"{path}.y_label", strict_display=True)
     if "profile_type" in chart and chart["profile_type"] is not None:
         _validate_chart_text_field(chart["profile_type"], path=f"{path}.profile_type")
     if kind == CHART_KIND_SAFETY_MARGINS:
@@ -1441,7 +1457,7 @@ def _clip_single_line(text: str, max_chars: int) -> str:
 
 
 def _normalize_safety_bars(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
-    unit = _validate_chart_text_field(chart.get("unit"), path="chart.unit", default="mm") or "mm"
+    unit = _validate_chart_text_field(chart.get("unit"), path="chart.unit", default="mm", strict_display=True) or "mm"
     raw_bars = chart.get("bars")
     if raw_bars is None:
         return []
@@ -1452,7 +1468,10 @@ def _normalize_safety_bars(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(raw, Mapping):
             raise ReportPDFError(f"Từ chối xuất báo cáo: chart.bars[{idx}] phải là dict/Mapping hợp lệ.")
         label = _validate_chart_text_field(
-            raw.get("label"), path=f"chart.bars[{idx}].label", default=f"Mục #{idx + 1}"
+            raw.get("label"),
+            path=f"chart.bars[{idx}].label",
+            default=f"Mục #{idx + 1}",
+            strict_display=True,
         ) or f"Mục #{idx + 1}"
         val_raw = raw["value"] if "value" in raw else raw.get("value_mm")
         val = _strict_pdf_chart_float(val_raw, path=f"chart.bars[{idx}].value", allow_none=True)
@@ -1518,7 +1537,10 @@ def _normalize_depth_series(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(raw, Mapping):
             raise ReportPDFError(f"Từ chối xuất báo cáo: chart.series[{idx}] phải là dict/Mapping hợp lệ.")
         name = _validate_chart_text_field(
-            raw.get("name"), path=f"chart.series[{idx}].name", default=f"Chuỗi #{idx + 1}"
+            raw.get("name"),
+            path=f"chart.series[{idx}].name",
+            default=f"Chuỗi #{idx + 1}",
+            strict_display=True,
         ) or f"Chuỗi #{idx + 1}"
         style = _validate_chart_text_field(
             raw.get("style"), path=f"chart.series[{idx}].style", default="solid"
@@ -1844,14 +1866,19 @@ class _PDFPageBuilder:
         elif kind == CHART_KIND_DEPTH_PROFILE:
             self._draw_depth_profile_chart(chart)
         else:
-            title = _validate_chart_text_field(chart.get("title"), path="chart.title")
-            note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+            title = _validate_chart_text_field(chart.get("title"), path="chart.title", strict_display=True)
+            note = _validate_chart_text_field(chart.get("note"), path="chart.note", strict_display=True)
             if title:
                 self.draw_note_box(f"{title}: {note}" if note else title)
 
     def _draw_safety_margins_chart(self, chart: Mapping[str, Any]) -> None:
-        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ biên độ an toàn K10") or "Biểu đồ biên độ an toàn K10"
-        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+        title = (
+            _validate_chart_text_field(
+                chart.get("title"), path="chart.title", default="Biểu đồ biên độ an toàn K10", strict_display=True
+            )
+            or "Biểu đồ biên độ an toàn K10"
+        )
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note", strict_display=True)
         all_bars = _normalize_safety_bars(chart)
         if not all_bars:
             box_h = 0.072
@@ -2041,10 +2068,25 @@ class _PDFPageBuilder:
             self.y = y_bot - 0.010
 
     def _draw_depth_profile_chart(self, chart: Mapping[str, Any]) -> None:
-        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ theo độ sâu") or "Biểu đồ theo độ sâu"
-        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
-        x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
-        y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+        title = (
+            _validate_chart_text_field(
+                chart.get("title"), path="chart.title", default="Biểu đồ theo độ sâu", strict_display=True
+            )
+            or "Biểu đồ theo độ sâu"
+        )
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note", strict_display=True)
+        x_label = (
+            _validate_chart_text_field(
+                chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)", strict_display=True
+            )
+            or "Độ sâu dọc trục (mm)"
+        )
+        y_label = (
+            _validate_chart_text_field(
+                chart.get("y_label"), path="chart.y_label", default="Giá trị", strict_display=True
+            )
+            or "Giá trị"
+        )
         profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
         series_list = _normalize_depth_series(chart)
 
@@ -2525,8 +2567,8 @@ def _render_sections_pdf_pure_python(
         if not isinstance(chart, Mapping):
             return
         kind = _validate_chart_text_field(chart.get("kind"), path="chart.kind").lower()
-        title = _validate_chart_text_field(chart.get("title"), path="chart.title")
-        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title", strict_display=True)
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note", strict_display=True)
 
         if kind == CHART_KIND_SAFETY_MARGINS:
             all_bars = _normalize_safety_bars(chart)
@@ -2646,8 +2688,18 @@ def _render_sections_pdf_pure_python(
             return
 
         if kind == CHART_KIND_DEPTH_PROFILE:
-            x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
-            y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+            x_label = (
+                _validate_chart_text_field(
+                    chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)", strict_display=True
+                )
+                or "Độ sâu dọc trục (mm)"
+            )
+            y_label = (
+                _validate_chart_text_field(
+                    chart.get("y_label"), path="chart.y_label", default="Giá trị", strict_display=True
+                )
+                or "Giá trị"
+            )
             profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
             series_list = _normalize_depth_series(chart)
             note_lines = _fit_lines(note, 6.8) if note else []
