@@ -6,6 +6,7 @@ Zero geometry, decision, or cost calculations are implemented here.
 from __future__ import annotations
 
 import html
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -231,8 +232,32 @@ def _draft_drill_protocol_section(
     return resolve_drill_protocol_section(demo_plan, sleeve, kit, review, site_fdi=fdi)
 
 
+_IMPLANT_DIM_RE = re.compile(r"\bD\d+(?:\.\d+)?\s*[×x]\s*L\d+(?:\.\d+)?\s*mm\b")
+
+
+def _strip_implant_dims(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _IMPLANT_DIM_RE.sub("", obj)
+    if isinstance(obj, dict):
+        return {k: _strip_implant_dims(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_strip_implant_dims(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_strip_implant_dims(v) for v in obj)
+    return obj
+
+
 def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
     from ivn.report_pdf import _coerce_pdf_text, _reject_phi_in_sections, render_sections_pdf
+
+    try:
+        reject_quantitative_density(
+            _strip_implant_dims({"case_id": case_id, "sections": sections}),
+            _path="draft_pdf",
+        )
+    except BoneQualityError as exc:
+        raise WorkflowGateError(f"Vi phạm F06 trong nội dung PDF nháp: {exc}") from None
 
     try:
         import qt
@@ -339,6 +364,7 @@ class ShellSession:
         self.site_fdi = site_fdi
         self.case_dir = Path(case_dir) if case_dir is not None else None
         self.gate = WorkflowGate(pathway=pathway)
+        self.gate.set_preview_mode(self.demo_mode)
         self.layers = LayerManager(
             safety_margin_mm=safety_margin_mm,
             approved_by=safety_margin_approved_by,
@@ -376,6 +402,7 @@ class ShellSession:
         if self.workflow_mode != mode and self.guide_export_step is not None:
             self.guide_export_step.reset()
         self.workflow_mode = mode
+        self.gate.set_preview_mode(self.demo_mode)
         if not self.demo_mode:
             self.draft_implant_pose = None
         if mode == "audit" and not self.step_available_strict(self.current_step):
@@ -420,7 +447,11 @@ class ShellSession:
 
     def close_case(self) -> None:
         """Detach the closed scene without replacing the session bound to the UI."""
+        if self.guide_export_step is not None:
+            self.guide_export_step.reset()
         self.drop_plan_edit()
+        if self.registration_panel is not None:
+            self.registration_panel.clear_scene()
         self.clear_decision()
         self.layers.set_mode("clinician", gate=self.gate)
         self.layers.clear_safety_margin()
@@ -430,6 +461,8 @@ class ShellSession:
         self._approved = self.case_dir = None
         self.case_id = ""
         self.gate = WorkflowGate()
+        self.gate.set_preview_mode(self.demo_mode)
+        self.gate.set_read_only_mode(False)
         self.current_step = 1
 
     def plan_is_hand_edited(self) -> bool:
@@ -506,6 +539,8 @@ class ShellSession:
         self.case_id = bundle.case_id
         self.site_fdi = bundle.site_fdi
         self.gate = WorkflowGate(pathway=bundle.pathway)
+        self.gate.set_preview_mode(self.demo_mode)
+        self.gate.set_read_only_mode(self.layers.mode != "clinician")
         self.current_step = 1
         self.demo_bundle = bundle
         self.demo_scene = scene
@@ -608,6 +643,8 @@ class ShellSession:
             self.gate.record_placement_edit("implant_candidates", actor, note="Đặt lại mốc L8")
         self.clear_decision()
         self.drop_plan_edit()
+        if self.guide_export_step is not None:
+            self.guide_export_step.reset()
         self.real_seed = ImplantPose(p.diameter_mm, p.length_mm, p.platform_lps, p.axis_lps, None, "none")
         self.draft_implant_pose = None
         return self.real_seed
@@ -676,6 +713,8 @@ class ShellSession:
 
     def step_available(self, step_idx: int) -> bool:
         """Chế độ Trải nghiệm: mở xem mọi bước 1–9 (không duyệt). Chế độ kiểm định: như ``step_available_strict``."""
+        if self.gate.is_intake_blocked:
+            return False
         if step_idx > 1 and self.needs_clinic_segmentation():
             return False
         if self.demo_mode:
@@ -826,6 +865,10 @@ class ShellSession:
         """Chép PDF demo ra *dest_dir*; chỉ khi cổng Bước 9 cho phép và actor là bác sĩ."""
         if self.demo_bundle is None:
             raise WorkflowGateError("Chưa nạp ca demo")
+        if self.layers.mode != "clinician":
+            raise WorkflowGateError("Chế độ tư vấn bệnh nhân chỉ cho phép xem: không xuất báo cáo")
+        if self.gate.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không xuất báo cáo")
         if self.is_real_case():
             from .real_plan import export_real_report
 
@@ -860,6 +903,10 @@ class ShellSession:
         drill_protocol_inputs: Optional[Sequence[Any]] = None,
     ) -> Path:
         """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
+        if self.layers.mode != "clinician":
+            raise WorkflowGateError("Chế độ tư vấn bệnh nhân chỉ cho phép xem: không xuất PDF nháp")
+        if self.gate.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không xuất PDF nháp")
         if not self.demo_mode or not self.is_real_case() or self.is_clinic_case():
             raise WorkflowGateError(
                 "PDF nháp chỉ dành cho ca mẫu thật ở chế độ Trải nghiệm (không dùng cho ca phòng khám)"
@@ -910,6 +957,10 @@ class ShellSession:
         """G02/G05: xuất gói XNav NGHIÊN CỨU (RESEARCH ONLY) của implant đã chọn; cùng cổng duyệt như xuất PDF."""
         if self.demo_bundle is None:
             raise WorkflowGateError("Chưa nạp ca demo")
+        if self.layers.mode != "clinician":
+            raise WorkflowGateError("Chế độ tư vấn bệnh nhân chỉ cho phép xem: không xuất XNav nghiên cứu")
+        if self.gate.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không xuất XNav nghiên cứu")
         if self.is_real_case():
             from .real_plan import export_real_xnav
 
@@ -957,6 +1008,7 @@ class ShellSession:
             if fault:
                 raise LayerError("Không thể chuyển sang chế độ Tư vấn Bệnh nhân: " + fault)
         self.layers.set_mode(mode, gate=self.gate)
+        self.gate.set_read_only_mode(self.layers.mode != "clinician")
         return self.layers.get_effective_layers(self.gate)
 
     def effective_layers(self) -> Dict[str, LayerState]:
@@ -1010,6 +1062,7 @@ class ShellSession:
                 raise CostError("Không thể trình bày chi phí cho bệnh nhân: " + fault)
         if not self.gate.can_enter_patient_mode():
             raise CostError("Chưa duyệt toàn chuỗi điều trị — không thể trình bày chi phí cho bệnh nhân")
-        if catalog_raw is not None and today is not None:
-            load_price_catalog(catalog_raw, today)
+        if catalog_raw is not None:
+            effective_today = today if today is not None else datetime.now(timezone.utc).date().isoformat()
+            load_price_catalog(catalog_raw, effective_today)
         return present_options(priced_options, budget_vnd)

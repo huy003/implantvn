@@ -22,6 +22,15 @@ _AI_GATE_TOKENS = _AI_EXACT_TOKENS | {"automated"}
 _AI_GATE_VERSIONED = re.compile(
     r"(?:%s)\d\w*" % "|".join(sorted(_AI_GATE_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
 )
+_AI_DOTTED_RE = re.compile(
+    r"(?<![^\W_])(?:a\s*\.\s*i|l\s*\.\s*l\s*\.\s*m)\.?(?![^\W_])",
+    re.IGNORECASE,
+)
+_AI_REASONING_RE = re.compile(
+    r"(?<![^\W_])o[134](?:[-_.]?(?:preview|mini|pro))(?![^\W_])",
+    re.IGNORECASE,
+)
+_AI_MULTI_CHAR_TOKENS = frozenset(t for t in _AI_GATE_TOKENS if len(t) >= 4)
 
 CLINICAL_DISCLAIMER_VI = "NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 
@@ -55,17 +64,32 @@ def is_ai_actor(actor: Optional[str]) -> bool:
         return True
     name = "".join(ch for ch in unicodedata.normalize("NFKC", actor)
                    if unicodedata.category(ch) != "Cf")
+    if _AI_DOTTED_RE.search(name) is not None or _AI_REASONING_RE.search(name) is not None:
+        return True
     identified = False
     for token in _actor_tokens(name):
         identified = True
-        # Dotted capital I folds to two code points. Keep Vietnamese accents.
+        # Dotted capital I folds to two code points. Keep Vietnamese accents on short tokens ("Ái").
         folded = token.casefold().replace("i\u0307", "i")
         stem = re.sub(r"\d+$", "", folded)
+        # Strip combining diacritics only on longer (>=4-char) multi-letter tokens so spoofs like
+        # "c\u0301laude" are caught without colliding with Vietnamese names like "Ái" / "Hải".
+        stripped = "".join(
+            ch for ch in unicodedata.normalize("NFD", folded)
+            if unicodedata.category(ch) != "Mn"
+        )
+        stripped_stem = re.sub(r"\d+$", "", stripped)
         if (
             folded in _AI_GATE_TOKENS
             or (stem and stem in _AI_GATE_TOKENS)
             or _AI_GATE_VERSIONED.fullmatch(folded) is not None
             or folded.startswith(("agent", "subagent"))
+            or (len(stripped) >= 4 and (
+                stripped in _AI_MULTI_CHAR_TOKENS
+                or (len(stripped_stem) >= 4 and stripped_stem in _AI_MULTI_CHAR_TOKENS)
+                or _AI_GATE_VERSIONED.fullmatch(stripped) is not None
+                or stripped.startswith(("agent", "subagent"))
+            ))
         ):
             return True
     return not identified
@@ -239,10 +263,20 @@ class WorkflowGate:
         self.pathway = pathway
         self.graph: ReviewGraph = graph if graph is not None else build_review_graph(pathway)
         self._intake_block_reasons: List[str] = []
+        self._read_only_mode: bool = False
+        self._preview_mode: bool = False
 
     def set_intake_blocked(self, reasons: Sequence[str]) -> None:
         """Fail-closed lock on Step 1..9 when DICOM PHI, integrity, or mesh QC fails."""
-        self._intake_block_reasons = [str(r) for r in reasons if str(r).strip()]
+        if isinstance(reasons, (str, bytes)) or not isinstance(reasons, Sequence):
+            raise WorkflowGateError("Lý do khóa QC đầu vào phải là danh sách chuỗi")
+        if len(reasons) == 0:
+            self._intake_block_reasons = []
+            return
+        cleaned = [str(r).strip() for r in reasons if isinstance(r, str) and r.strip()]
+        if not cleaned:
+            raise WorkflowGateError("Cần ít nhất một lý do không rỗng để khóa QC đầu vào (BLOCKED)")
+        self._intake_block_reasons = cleaned
 
     def clear_intake_blocked(self) -> None:
         self._intake_block_reasons = []
@@ -250,6 +284,30 @@ class WorkflowGate:
     @property
     def is_intake_blocked(self) -> bool:
         return len(self._intake_block_reasons) > 0
+
+    def set_read_only_mode(self, enabled: bool) -> None:
+        """Toggle read-only patient consultation lock on ReviewGraph mutations."""
+        self._read_only_mode = bool(enabled)
+
+    @property
+    def is_read_only(self) -> bool:
+        return self._read_only_mode
+
+    def set_preview_mode(self, enabled: bool) -> None:
+        """Toggle preview-only (demo) lock against unintended ReviewGraph mutations."""
+        self._preview_mode = bool(enabled)
+
+    @property
+    def is_preview_mode(self) -> bool:
+        return self._preview_mode
+
+    def _require_mutable(self, action: str, *, allow_preview: bool = False) -> None:
+        if self.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        if self._read_only_mode:
+            raise WorkflowGateError(f"Chế độ tư vấn bệnh nhân chỉ cho phép xem: không được {action}")
+        if not allow_preview and self._preview_mode:
+            raise WorkflowGateError(f"Chế độ Trải nghiệm (demo) không được thay đổi ReviewGraph ({action})")
 
     def step_spec(self, step_idx: int) -> StepSpec:
         if not 1 <= step_idx <= len(STEPS):
@@ -402,8 +460,7 @@ class WorkflowGate:
     def begin_review(self, artifact_id: str, actor: str, note: str = "") -> None:
         """Transition *artifact_id* to ``under_review`` by a human clinician."""
         clinician = assert_human_clinician(actor, action="bắt đầu rà soát")
-        if self.is_intake_blocked:
-            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        self._require_mutable("bắt đầu rà soát", allow_preview=True)
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         self.graph.transition(artifact_id, "under_review", by=clinician, note=note)
@@ -445,8 +502,7 @@ class WorkflowGate:
         any artifact state or audit log entry (CS-6).
         """
         clinician = assert_human_clinician(actor, action="duyệt bước")
-        if self.is_intake_blocked:
-            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        self._require_mutable("duyệt bước", allow_preview=True)
 
         if isinstance(artifact_or_step, int) and not isinstance(artifact_or_step, bool):
             missing = self._missing_step_artifacts(artifact_or_step)
@@ -489,6 +545,7 @@ class WorkflowGate:
     def reject_step(self, artifact_id: str, actor: str, note: str = "") -> None:
         """Reject *artifact_id* as a human clinician."""
         clinician = assert_human_clinician(actor, action="từ chối")
+        self._require_mutable("từ chối")
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         self.graph.transition(artifact_id, "rejected", by=clinician, note=note)
@@ -509,6 +566,7 @@ class WorkflowGate:
         downstream and returns the affected downstream artifact IDs.
         """
         clinician = assert_human_clinician(actor, action="chỉnh sửa")
+        self._require_mutable("chỉnh sửa")
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         art = self.graph.a[artifact_id]
@@ -542,8 +600,7 @@ class WorkflowGate:
         rồi được đưa về nháp (xem ``_redraft_superseded_downstream``). Trả danh sách downstream bị ảnh hưởng.
         """
         clinician = assert_human_clinician(actor, action="chỉnh sửa")
-        if self.is_intake_blocked:
-            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        self._require_mutable("chỉnh sửa", allow_preview=True)
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         hit = self.graph.new_version(artifact_id, by=clinician, state="edited_by_clinician")
@@ -559,8 +616,7 @@ class WorkflowGate:
     ) -> List[str]:
         """Bác sĩ khôi phục đề xuất AI gốc: version mới ``draft_ai`` (huy hiệu [AI tạo]), cần rà soát lại."""
         clinician = assert_human_clinician(actor, action="khôi phục đề xuất AI")
-        if self.is_intake_blocked:
-            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        self._require_mutable("khôi phục đề xuất AI", allow_preview=True)
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         hit = self.graph.new_version(artifact_id, by=clinician, state="draft_ai")
@@ -570,6 +626,7 @@ class WorkflowGate:
 
     def mark_ai_regenerated(self, artifact_id: str) -> List[str]:
         """Create a new ``draft_ai`` version after AI recomputation."""
+        self._require_mutable("tạo lại bản nháp AI")
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         return self.graph.new_version(artifact_id, by="system", state="draft_ai")

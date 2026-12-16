@@ -444,6 +444,8 @@ def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
                                      step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
             if not rows or any(row["min_wall_mm"] is None for row in rows):
                 return {}
+            if not _implant_inside_volume_fov(vol, implant):
+                return {}
             points = implant_surface_points(implant, step_mm=_SURFACE_STEP_MM)
             ijk = vol.lps_to_index(points)
             if not np.all((ijk >= 0) & (ijk <= np.array(vol.data.shape[::-1]) - 1)):
@@ -616,9 +618,32 @@ class EditContext:
             return cls(vol, {}, None, (), str(bundle.pathway), None, None, None)
         bone_key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
         masks: Dict[str, LabelMap] = {}
-        for src, dst in ((bone_key, "bone"), ("mandibular_canal", "mandibular_canal")):
-            if src in bundle.masks and np.asarray(bundle.masks[src]).any():
-                masks[dst] = LabelMap(np.asarray(bundle.masks[src], dtype=bool), affine)
+        for src, dst in (
+            (bone_key, "bone"),
+            ("mandibular_canal", "mandibular_canal"),
+            ("adjacent_roots", "adjacent_roots"),
+            ("maxillary_sinus", "maxillary_sinus"),
+        ):
+            raw = bundle.masks.get(src)
+            if raw is None:
+                continue
+            arr = np.asarray(getattr(raw, "data", raw), dtype=bool)
+            if arr.any():
+                m_aff = getattr(raw, "affine_ijk_to_lps", getattr(raw, "affine", affine))
+                masks[dst] = LabelMap(arr, np.asarray(m_aff, dtype=float))
+        bl_raw = (getattr(bundle, "measurement_params", None) or {}).get("bl_dir_lps")
+        if bl_raw is None:
+            bl_raw = (getattr(bundle, "meta", None) or {}).get("bl_dir_lps")
+        bl_dir: Optional[Vec3] = None
+        if bl_raw is not None:
+            try:
+                raw_bl_arr = np.asarray(bl_raw)
+                if raw_bl_arr.shape == (3,) and raw_bl_arr.dtype != np.dtype(bool):
+                    vec_bl = np.asarray(raw_bl_arr, dtype=float)
+                    if np.all(np.isfinite(vec_bl)) and float(np.linalg.norm(vec_bl)) > 1e-9:
+                        bl_dir = (float(vec_bl[0]), float(vec_bl[1]), float(vec_bl[2]))
+            except (TypeError, ValueError):
+                bl_dir = None
         budget = wall = None
         constraints: Tuple[Any, ...] = ()
         if approved is not None:
@@ -628,7 +653,7 @@ class EditContext:
             wall = approved.get("measurement.min_wall_mm")
             constraints = constraints_from_approved(approved, str(bundle.pathway))
         ctx = cls(volume=vol, masks=masks, graft_bone=None, constraints=constraints, pathway=str(bundle.pathway),
-                  error_budget_mm=budget, min_wall_mm=wall, bl_dir_lps=None, catalog=tuple(catalog))
+                  error_budget_mm=budget, min_wall_mm=wall, bl_dir_lps=bl_dir, catalog=tuple(catalog))
         if budget is None or wall is None:
             ctx.notes.append("ca thật: error_budget_mm/min_wall_mm chưa được bác sĩ duyệt -> số an toàn UNKNOWN")
         if not constraints:
@@ -670,6 +695,40 @@ def _perp_dummy(axis: Sequence[float]) -> Tuple[float, float, float]:
     return (float(u[0]), float(u[1]), float(u[2]))
 
 
+def _implant_inside_volume_fov(vol: Volume, imp: Implant, *, tol_ijk: float = 1e-9) -> bool:
+    """Exact SE(3)-invariant analytic cylinder-in-voxel-center-box FOV containment check."""
+    aff = np.asarray(vol.affine, dtype=np.float64)
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        return False
+    try:
+        inv_linear = np.linalg.inv(aff[:3, :3])
+    except np.linalg.LinAlgError:
+        return False
+    if not np.all(np.isfinite(inv_linear)):
+        return False
+    origin = aff[:3, 3]
+    p0 = np.asarray(imp.entry_lps, dtype=np.float64)
+    p1 = np.asarray(imp.apex_lps, dtype=np.float64)
+    axis = np.asarray(imp.axis, dtype=np.float64)
+    radius = 0.5 * float(imp.diameter_mm)
+    center_ijk = inv_linear @ (0.5 * (p0 + p1) - origin)
+    half_axis_ijk = inv_linear @ (0.5 * (p1 - p0))
+    nk, nj, ni = vol.data.shape
+    hi = (float(ni - 1), float(nj - 1), float(nk - 1))
+    for d in range(3):
+        m_d = inv_linear[d]
+        m_perp = m_d - float(np.dot(m_d, axis)) * axis
+        rho_d = radius * float(np.linalg.norm(m_perp))
+        ext = abs(float(half_axis_ijk[d])) + rho_d
+        lo_d = float(center_ijk[d]) - ext
+        hi_d = float(center_ijk[d]) + ext
+        if not (math.isfinite(lo_d) and math.isfinite(hi_d)):
+            return False
+        if lo_d < -tol_ijk or hi_d > hi[d] + tol_ijk:
+            return False
+    return True
+
+
 def _walls_and_containment(
     ctx: EditContext, pose: EditPose, metrics: Dict[str, Any], reasons: Dict[str, str]
 ) -> None:
@@ -684,6 +743,10 @@ def _walls_and_containment(
         return
     imp = Implant(entry_lps=pose.platform_lps, apex_lps=pose.apex_lps, diameter_mm=pose.diameter_mm, catalog_ref=pose.catalog_ref)
     vol = ctx.volume
+    if not _implant_inside_volume_fov(vol, imp):
+        for k in keys:
+            reasons[k] = "implant nằm (một phần) ngoài phạm vi ảnh CBCT"
+        return
     try:
         surf = implant_surface_points(imp, step_mm=_SURFACE_STEP_MM)
         ijk = vol.lps_to_index(surf)
@@ -693,10 +756,11 @@ def _walls_and_containment(
         return
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=float)
-    if not bool(np.all(ijk >= 0.0) and np.all(ijk <= shape_ijk - 1.0)):
+    if not bool(np.all(ijk >= -1e-9) and np.all(ijk <= shape_ijk - 1.0 + 1e-9)):
         for k in keys:
             reasons[k] = "implant nằm (một phần) ngoài phạm vi ảnh CBCT"
         return
+    ijk = np.clip(ijk, 0.0, shape_ijk - 1.0)
     try:
         metrics["bone_containment_ratio"] = float(surface_containment_ratio(bone, vol, imp, ijk_pts=ijk))
     except GeometryError as exc:
@@ -726,13 +790,13 @@ def _walls_and_containment(
             reasons[k] = "không đo được thành xương: %s" % exc
         return
     radius = 0.5 * pose.diameter_mm
-    buccal = float(round(min(float(r["buccal_bone_mm"]) for r in rows) - radius, 3) + 0.0)
-    lingual = float(round(min(float(r["lingual_bone_mm"]) for r in rows) - radius, 3) + 0.0)
+    buccal = float(min(float(r["buccal_bone_mm"]) for r in rows) - radius)
+    lingual = float(min(float(r["lingual_bone_mm"]) for r in rows) - radius)
     wall = float(min(buccal, lingual))
     metrics["buccal_wall_mm"] = buccal
     metrics["lingual_wall_mm"] = lingual
     metrics["min_bone_wall_mm"] = wall
-    metrics["min_bone_wall_effective_mm"] = float(round(wall - ctx.error_budget_mm, 6) + 0.0)
+    metrics["min_bone_wall_effective_mm"] = float(wall - ctx.error_budget_mm)
 
 
 def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict[str, str]]:
@@ -944,10 +1008,47 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
                 "chỉnh lại implant ở Bước 7 hoặc ống thần kinh ở Bước 3" % (": " + failed if failed else ""))
     if report.metrics.get("collision_canal") is True:
         return "Implant giao với ống thần kinh (va chạm): không duyệt, không xuất báo cáo"
+    if report.metrics.get("collision_root") is True:
+        return "Implant giao với chân răng kề (va chạm): không duyệt, không xuất báo cáo"
+    if report.metrics.get("collision_sinus") is True:
+        return "Implant giao với xoang hàm trên (va chạm): không duyệt, không xuất báo cáo"
     missing = [r for r in report.rows if r.gating and r.key in _CANAL_KEYS and r.status == UNKNOWN]
     if missing:
         why = getattr(ctx, "clinician_canal_error", None) or missing[0].reason_vi or "không tính được"
         return ("Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why)
+
+    def _is_fov_reason(msg: Any) -> bool:
+        return isinstance(msg, str) and (
+            "ngoài phạm vi ảnh CBCT" in msg
+            or "ngoài phạm vi ảnh" in msg
+            or "ngoài FOV" in msg
+        )
+
+    if any(_is_fov_reason(v) for v in report.reasons.values()) or any(
+        _is_fov_reason(r.reason_vi) for r in report.rows if r.status == UNKNOWN
+    ):
+        return "Implant nằm (một phần) ngoài phạm vi ảnh CBCT (out-of-FOV): không duyệt, không xuất báo cáo"
+    missing_containment = [
+        r for r in report.rows if r.gating and r.key == "bone_containment_ratio" and r.status == UNKNOWN
+    ]
+    if missing_containment:
+        why = missing_containment[0].reason_vi or "không tính được"
+        return "Thiếu số đo tỷ lệ chứa trong xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+    ctx_masks = getattr(ctx, "masks", None) or {}
+    if "adjacent_roots" in ctx_masks:
+        missing_root = [
+            r for r in report.rows if r.gating and r.key == "clearance_root_effective_mm" and r.status == UNKNOWN
+        ]
+        if missing_root:
+            why = missing_root[0].reason_vi or "không tính được"
+            return "Thiếu số đo chân răng kề bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+    if "maxillary_sinus" in ctx_masks:
+        missing_sinus = [
+            r for r in report.rows if r.gating and r.key == "clearance_sinus_effective_mm" and r.status == UNKNOWN
+        ]
+        if missing_sinus:
+            why = missing_sinus[0].reason_vi or "không tính được"
+            return "Thiếu số đo xoang hàm trên bắt buộc (%s): không duyệt, không xuất báo cáo" % why
     return None
 
 
@@ -1195,6 +1296,10 @@ class PlacementEditor:
 
     def edit_blocker(self) -> Optional[str]:
         """Lý do KHÔNG được chỉnh (None = được). Fail closed: cần bác sĩ có mã và Bước 7 đã mở khóa."""
+        if getattr(self.gate, "is_intake_blocked", False) is True:
+            return "Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không được chỉnh implant"
+        if getattr(self.gate, "is_read_only", False) is True:
+            return "Chế độ tư vấn bệnh nhân chỉ cho phép xem: không được chỉnh implant"
         if not self._step_available(STEP_INDEX):
             return "Bước 7 đang khóa: duyệt các bước trước (1-6) rồi mới chỉnh implant"
         if self.preview_only:
@@ -1734,15 +1839,22 @@ def build_editor_for_session(
             model = refs.implant_nodes.get(bundle.selected_option_id)
             if model is not None:
                 scene = scene_factory(model, refs.axis_node, initial_pose)
+    def _can_edit_step(idx: int) -> bool:
+        if getattr(getattr(session, "layers", None), "mode", "clinician") != "clinician":
+            return False
+        gate = getattr(session, "gate", None)
+        if gate is not None and getattr(gate, "is_intake_blocked", False) is True:
+            return False
+        if not preview and bool(getattr(session, "demo_mode", False)):
+            return False
+        return bool(session.step_available(idx))
+
     return PlacementEditor(
         ctx,
         session.gate,
         initial_pose,
         actor_provider=actor_provider,
-        step_available=(
-            (lambda idx: session.layers.mode == "clinician" and session.step_available(idx))
-            if real else session.step_available
-        ),
+        step_available=_can_edit_step,
         scene=scene,
         timer_factory=timer_factory,
         delay_ms=delay_ms,

@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dc_fields
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, map_coordinates
@@ -16,6 +16,12 @@ from scipy.spatial.transform import Rotation
 from ivn import bite, frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_p2v, reg_stability
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
+from ivn.phi_f06_guard import (
+    PhiF06GuardError,
+    validate_clean_identifier,
+    validate_clean_nested_payload,
+    validate_strict_dataclass_dict,
+)
 
 from .demo_case import _find_repo_root
 
@@ -601,6 +607,20 @@ def bite_scan_qc(bundle: Any, primary: int, reference: int, bite_index: int, *,
         return BiteScanQC(f"Dữ liệu bite/SHOT không hợp lệ · {exc}")
 
 
+def _reject_bool_input(value: Any, label: str) -> None:
+    if isinstance(value, (bool, np.bool_)):
+        raise reg.RegistrationError(f"{label}: không chấp nhận kiểu bool")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool):
+            raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
+        if value.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in value.flat):
+            raise reg.RegistrationError(f"{label}: không chấp nhận giá trị bool")
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for item in value:
+            _reject_bool_input(item, label)
+
+
 def manual_transform(
     base_pose: np.ndarray,
     translation_mm: Sequence[float],
@@ -608,8 +628,15 @@ def manual_transform(
     pivot_lps: Sequence[float],
 ) -> np.ndarray:
     """Xoay quanh mốc đích (LPS cố định, lần lượt X/Y/Z), rồi dịch trong CBCT_LPS."""
+    _reject_bool_input(base_pose, "base_pose")
+    _reject_bool_input(translation_mm, "translation_mm")
+    _reject_bool_input(rotation_deg, "rotation_deg")
+    _reject_bool_input(pivot_lps, "pivot_lps")
     base = _checked_pose(base_pose)
-    values = np.asarray([translation_mm, rotation_deg, pivot_lps], dtype=np.float64)
+    try:
+        values = np.asarray([translation_mm, rotation_deg, pivot_lps], dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise reg.RegistrationError("Dịch, xoay và tâm xoay phải là 3-vector hữu hạn") from exc
     if values.shape != (3, 3) or not np.all(np.isfinite(values)):
         raise reg.RegistrationError("Dịch, xoay và tâm xoay phải là 3-vector hữu hạn")
     translation, angles, pivot = values
@@ -659,44 +686,103 @@ def _checked_observability_ratio(value: Optional[float]) -> Optional[float]:
         return None
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        raise reg.RegistrationError("observability_ratio: vượt phạm vi float64") from None
     if not math.isfinite(out) or out < 0.0:
         raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
     return out
 
 
+def _checked_diag_real(
+    value: Any,
+    field_name: str,
+    *,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+    allow_none: bool = False,
+) -> Optional[float]:
+    if value is None:
+        if allow_none:
+            return None
+        raise reg.RegistrationError(f"{field_name}: thiếu giá trị số hữu hạn")
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise reg.RegistrationError(f"{field_name}: cần số thực hữu hạn (từ chối bool/kiểu khác)")
+    try:
+        fval = float(value)
+    except OverflowError:
+        raise reg.RegistrationError(f"{field_name}: vượt phạm vi float64") from None
+    if not math.isfinite(fval):
+        raise reg.RegistrationError(f"{field_name}: không hữu hạn")
+    if lo is not None and fval < lo:
+        raise reg.RegistrationError(f"{field_name}: nhỏ hơn giới hạn tối thiểu {lo}")
+    if hi is not None and fval > hi:
+        raise reg.RegistrationError(f"{field_name}: vượt quá giới hạn tối đa {hi}")
+    return fval
+
+
 def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
     """Chẩn đoán P2V thuần số hữu hạn (0 PHI, 0 NaN/Inf), ghi nhận khoảng cách trên ngưỡng observability & nhiễu kim loại."""
-    obs_ratio = _checked_observability_ratio(getattr(result, "observability_ratio", None))
+    if type(result) is not reg_p2v.PointToVolumeResult:
+        raise reg.RegistrationError("Kết quả P2V không hợp lệ: cần đúng kiểu PointToVolumeResult")
+    init_fields = frozenset(f.name for f in dc_fields(reg_p2v.PointToVolumeResult) if f.init)
+    all_fields = frozenset(f.name for f in dc_fields(reg_p2v.PointToVolumeResult))
+    try:
+        raw_dict = object.__getattribute__(result, "__dict__")
+    except AttributeError:
+        raise reg.RegistrationError("Kết quả P2V không hợp lệ: thiếu __dict__") from None
+    if type(raw_dict) is not dict or not all(type(k) is str for k in raw_dict.keys()):
+        raise reg.RegistrationError("Kết quả P2V không hợp lệ: __dict__ bị giả mạo")
+    raw_keys = frozenset(raw_dict.keys())
+    if not (init_fields <= raw_keys <= all_fields):
+        raise reg.RegistrationError("Kết quả P2V không hợp lệ: tập thuộc tính bị thay đổi")
+    try:
+        validate_strict_dataclass_dict(
+            result,
+            raw_keys,
+            label="p2v_result",
+            expected_type=reg_p2v.PointToVolumeResult,
+        )
+    except PhiF06GuardError as exc:
+        raise reg.RegistrationError(f"Kết quả P2V không hợp lệ: {exc}") from None
+
+    if type(result.status) is not str or result.status != "ESTIMATED":
+        raise reg.RegistrationError("Trạng thái P2V bắt buộc là 'ESTIMATED'")
+    if type(result.frame) is not str or result.frame != "CBCT_LPS":
+        raise reg.RegistrationError("Hệ tọa độ P2V bắt buộc là 'CBCT_LPS'")
+    if result.requires_doctor_confirmation is not True:
+        raise reg.RegistrationError("P2V bắt buộc giữ requires_doctor_confirmation=True")
+    try:
+        _checked_pose(result.T_lps_from_ios)
+    except (frames.FrameError, TypeError, ValueError) as exc:
+        raise reg.RegistrationError(f"T_lps_from_ios không phải biến đổi cứng SE(3): {exc}") from None
+
+    obs_ratio = _checked_observability_ratio(result.observability_ratio)
     threshold = float(reg_p2v._OBS_MIN_SV_RATIO)
     margin = None if obs_ratio is None else float(obs_ratio - threshold)
     headroom_ratio = None if obs_ratio is None else float(obs_ratio / threshold)
-    raw_metal = getattr(result, "metal_artifact_fraction", 0.0)
-    if isinstance(raw_metal, (bool, np.bool_)) or not isinstance(raw_metal, (int, float, np.integer, np.floating)):
-        raise reg.RegistrationError("metal_artifact_fraction: cần số thực hữu hạn trong [0, 1]")
-    metal_frac = float(raw_metal)
-    if not math.isfinite(metal_frac) or not (0.0 <= metal_frac <= 1.0):
-        raise reg.RegistrationError("metal_artifact_fraction: cần số thực hữu hạn trong [0, 1]")
-    weight_mode = getattr(result, "robust_weight_mode", "huber")
+    metal_frac = _checked_diag_real(result.metal_artifact_fraction, "metal_artifact_fraction", lo=0.0, hi=1.0)
+    weight_mode = result.robust_weight_mode
     if type(weight_mode) is not str or weight_mode not in reg_p2v._VALID_ROBUST_WEIGHT_MODES:
         raise reg.RegistrationError("robust_weight_mode không hợp lệ")
-    rms_mm = float(result.rms_mm)
-    inlier_fraction = float(result.inlier_fraction)
-    spread_ratio = float(result.spread_ratio)
-    if not all(math.isfinite(x) for x in (rms_mm, inlier_fraction, spread_ratio)):
-        raise reg.RegistrationError("Kết quả P2V chứa giá trị không hữu hạn")
-    tre = None if result.heldout_tre_mm is None else float(result.heldout_tre_mm)
-    if tre is not None and not math.isfinite(tre):
-        raise reg.RegistrationError("heldout_tre_mm không hữu hạn")
-    normal_agree = (
-        None if result.normal_agreement_fraction is None else float(result.normal_agreement_fraction)
+    rms_mm = _checked_diag_real(result.rms_mm, "rms_mm", lo=0.0)
+    inlier_fraction = _checked_diag_real(result.inlier_fraction, "inlier_fraction", lo=0.0, hi=1.0)
+    spread_ratio = _checked_diag_real(result.spread_ratio, "spread_ratio", lo=0.0)
+    raw_iter = result.iterations
+    if isinstance(raw_iter, (bool, np.bool_)) or not isinstance(raw_iter, (int, np.integer)):
+        raise reg.RegistrationError("iterations: cần số nguyên không âm")
+    iterations = int(raw_iter)
+    if iterations < 0:
+        raise reg.RegistrationError("iterations: không được âm")
+    tre = _checked_diag_real(result.heldout_tre_mm, "heldout_tre_mm", lo=0.0, allow_none=True)
+    normal_agree = _checked_diag_real(
+        result.normal_agreement_fraction, "normal_agreement_fraction", lo=0.0, hi=1.0, allow_none=True
     )
-    if normal_agree is not None and not math.isfinite(normal_agree):
-        raise reg.RegistrationError("normal_agreement_fraction không hữu hạn")
-    return {
-        "status": str(result.status),
-        "frame": str(result.frame),
-        "requires_doctor_confirmation": bool(result.requires_doctor_confirmation),
+    payload: dict[str, Any] = {
+        "status": "ESTIMATED",
+        "frame": "CBCT_LPS",
+        "requires_doctor_confirmation": True,
         "observability_ratio": obs_ratio,
         "observability_threshold": threshold,
         "observability_margin": margin,
@@ -706,10 +792,16 @@ def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
         "rms_mm": rms_mm,
         "inlier_fraction": inlier_fraction,
         "spread_ratio": spread_ratio,
-        "iterations": int(result.iterations),
+        "iterations": iterations,
         "normal_agreement_fraction": normal_agree,
         "heldout_tre_mm": tre,
     }
+    try:
+        validate_clean_nested_payload(payload)
+        json.dumps(payload, allow_nan=False)
+    except (PhiF06GuardError, TypeError, ValueError) as exc:
+        raise reg.RegistrationError(f"Chẩn đoán P2V vi phạm an toàn PHI/F06/JSON: {exc}") from None
+    return payload
 
 
 @dataclass(frozen=True)
@@ -879,7 +971,18 @@ def volume_from_bundle(bundle: Any) -> RegistrationVolume:
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
     if data is None or affine.shape != (4, 4):
         raise reg.RegistrationError("Thiếu volume CBCT hoặc affine IJK→LPS")
-    vol = RegistrationVolume(data, affine, tuple(np.linalg.norm(affine[:3, :3], axis=0)), "")
+    meta = getattr(bundle, "meta", None)
+    if isinstance(meta, Mapping) and "frame" in meta and meta["frame"] is not None:
+        frame_val = meta["frame"]
+        if type(frame_val) is not str or frame_val != "CBCT_LPS":
+            raise reg.RegistrationError(f"Hệ tọa độ CBCT phải là 'CBCT_LPS', nhận {frame_val!r}")
+    vol = RegistrationVolume(
+        data,
+        affine,
+        tuple(np.linalg.norm(affine[:3, :3], axis=0)),
+        "",
+        provenance={"frame": "CBCT_LPS"},
+    )
     reg._validate_volume(vol)
     masks = getattr(bundle, "masks", None) or {}
 
@@ -1058,7 +1161,10 @@ def teeth_target_from_bundle(
         raise reg.RegistrationError("Preset thiếu mục auto (đề xuất tự động)")
     if not isinstance(exposed_crowns_only, bool):
         raise reg.RegistrationError("exposed_crowns_only: cần bool")
-    jaw = "lower" if bundle.pathway == "mandible" else "upper"
+    pathway = getattr(bundle, "pathway", None)
+    if type(pathway) is not str or pathway not in ("mandible", "maxilla"):
+        raise reg.RegistrationError(f"pathway không hợp lệ hoặc mơ hồ cho bề mặt răng: {pathway!r}")
+    jaw = "lower" if pathway == "mandible" else "upper"
     masks = getattr(bundle, "masks", None)
     mask = masks.get(f"{jaw}_teeth") if masks else None
     if mask is None:
@@ -1086,11 +1192,14 @@ def teeth_target_from_bundle(
             except GeometryError as exc:
                 raise reg.RegistrationError(str(exc)) from exc
         cand = np.asarray(getattr(bone_layer, "data", bone_layer))
-        if cand.shape == arr.shape:
-            aff_checked = reg_auto._aff(affine)
-            max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
-            bone_arr = cand.astype(bool)
-            bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
+        if cand.shape != arr.shape:
+            raise reg.RegistrationError(
+                f"Mask xương {bone_key!r} có kích thước {cand.shape} không khớp mask răng {arr.shape}"
+            )
+        aff_checked = reg_auto._aff(affine)
+        max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
+        bone_arr = cand.astype(bool)
+        bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
     return reg_auto.teeth_surface_from_mask(
         arr, affine, bone_mask=bone_arr, bone_clearance_mm=bone_clearance_mm, **preset.auto["surface"]
     )
@@ -1142,60 +1251,126 @@ def auto_mesh_index(bundle: Any) -> int:
 
 def dual_scan_diagnostics(proposal: reg_auto.DualScanMarkerProposal) -> dict[str, Any]:
     """Chẩn đoán Dual-Scan thuần số hữu hạn (0 PHI, 0 NaN/Inf, an toàn JSON allow_nan=False)."""
-    if not isinstance(proposal, reg_auto.DualScanMarkerProposal):
-        raise reg.RegistrationError("proposal: cần DualScanMarkerProposal")
-    if proposal.status not in (reg_auto.STATUS_ESTIMATED, reg_auto.STATUS_UNKNOWN):
-        raise reg.RegistrationError(f"Trạng thái Dual-Scan không hợp lệ: {proposal.status!r}")
-    if proposal.review_status != reg_auto.REVIEW_STATUS or proposal.requires_doctor_confirmation is not True:
+    expected_fields = frozenset(f.name for f in dc_fields(reg_auto.DualScanMarkerProposal))
+    try:
+        validate_strict_dataclass_dict(
+            proposal,
+            expected_fields,
+            label="dual_scan_proposal",
+            expected_type=reg_auto.DualScanMarkerProposal,
+        )
+    except PhiF06GuardError as exc:
+        raise reg.RegistrationError(f"proposal không hợp lệ: {exc}") from None
+
+    if type(proposal.status) is not str or proposal.status not in (reg_auto.STATUS_ESTIMATED, reg_auto.STATUS_UNKNOWN):
+        raise reg.RegistrationError("Trạng thái Dual-Scan không hợp lệ")
+    if (
+        type(proposal.review_status) is not str
+        or proposal.review_status != reg_auto.REVIEW_STATUS
+        or proposal.requires_doctor_confirmation is not True
+    ):
         raise reg.RegistrationError("Đề xuất Dual-Scan phải giữ nhãn draft_ai và requires_doctor_confirmation=True")
-    if proposal.frame != "CBCT_LPS":
-        raise reg.RegistrationError(f"Hệ tọa độ Dual-Scan phải là CBCT_LPS, nhận {proposal.frame!r}")
+    if type(proposal.frame) is not str or proposal.frame != "CBCT_LPS":
+        raise reg.RegistrationError("Hệ tọa độ Dual-Scan phải là CBCT_LPS")
 
-    def _checked_nonneg_metric(raw: Any, field_name: str) -> Optional[float]:
-        if raw is None:
-            return None
-        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.integer, np.floating)):
-            raise reg.RegistrationError(f"{field_name}: cần số thực hữu hạn >= 0")
-        fval = float(raw)
-        if not math.isfinite(fval) or fval < 0.0:
-            raise reg.RegistrationError(f"{field_name} không hữu hạn hoặc âm")
-        return fval
+    try:
+        clean_method = validate_clean_identifier(proposal.method, field_name="method", ascii_only=True)
+    except PhiF06GuardError as exc:
+        raise reg.RegistrationError(f"method không hợp lệ: {exc}") from None
 
-    rms_val = _checked_nonneg_metric(proposal.rms_mm, "rms_mm")
-    max_val = _checked_nonneg_metric(proposal.max_error_mm, "max_error_mm")
-    if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in proposal.matched_cbct_indices):
-        raise reg.RegistrationError("matched_cbct_indices chứa kiểu không phải số nguyên")
-    if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in proposal.matched_denture_indices):
-        raise reg.RegistrationError("matched_denture_indices chứa kiểu không phải số nguyên")
+    if type(proposal.reasons) is not tuple:
+        raise reg.RegistrationError("reasons phải là tuple chuỗi mã lý do")
+    clean_reasons: list[str] = []
+    for idx_r, raw_reason in enumerate(proposal.reasons):
+        try:
+            clean_reasons.append(
+                validate_clean_identifier(raw_reason, field_name=f"reasons[{idx_r}]", ascii_only=True)
+            )
+        except PhiF06GuardError as exc:
+            raise reg.RegistrationError(f"reasons không hợp lệ: {exc}") from None
 
+    rms_val = _checked_diag_real(proposal.rms_mm, "rms_mm", lo=0.0, allow_none=True)
+    max_val = _checked_diag_real(proposal.max_error_mm, "max_error_mm", lo=0.0, allow_none=True)
+    if rms_val is not None and max_val is not None and rms_val > max_val + 1e-9:
+        raise reg.RegistrationError("rms_mm không thể lớn hơn max_error_mm")
+
+    def _checked_index_tuple(raw_seq: Any, label: str) -> list[int]:
+        if type(raw_seq) is not tuple:
+            raise reg.RegistrationError(f"{label} phải là tuple chỉ số nguyên không âm")
+        out_idx: list[int] = []
+        seen_idx: set[int] = set()
+        for item in raw_seq:
+            if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+                raise reg.RegistrationError(f"{label} chứa kiểu không phải số nguyên")
+            iv = int(item)
+            if iv < 0 or iv in seen_idx:
+                raise reg.RegistrationError(f"{label} chứa chỉ số âm hoặc trùng lặp")
+            seen_idx.add(iv)
+            out_idx.append(iv)
+        return out_idx
+
+    cbct_idx = _checked_index_tuple(proposal.matched_cbct_indices, "matched_cbct_indices")
+    denture_idx = _checked_index_tuple(proposal.matched_denture_indices, "matched_denture_indices")
+    if len(cbct_idx) != len(denture_idx):
+        raise reg.RegistrationError("matched_cbct_indices và matched_denture_indices phải cùng độ dài")
+
+    if proposal.status == reg_auto.STATUS_ESTIMATED:
+        if proposal.transform_denture_to_cbct is None:
+            raise reg.RegistrationError("ESTIMATED bắt buộc có transform_denture_to_cbct hợp lệ")
+        try:
+            _checked_pose(proposal.transform_denture_to_cbct)
+        except (frames.FrameError, TypeError, ValueError) as exc:
+            raise reg.RegistrationError(f"transform_denture_to_cbct không phải biến đổi cứng SE(3): {exc}") from None
+        if len(cbct_idx) < 3 or rms_val is None or max_val is None:
+            raise reg.RegistrationError("ESTIMATED bắt buộc có >= 3 cặp hạt và rms_mm/max_error_mm hữu hạn")
+    elif proposal.transform_denture_to_cbct is not None:
+        raise reg.RegistrationError("UNKNOWN không được mang transform_denture_to_cbct hoạt động")
+
+    if type(proposal.metrics) is not dict:
+        raise reg.RegistrationError("metrics phải là dict thuần")
     clean_metrics: dict[str, Any] = {}
     for key, val in proposal.metrics.items():
+        try:
+            clean_key = validate_clean_identifier(key, field_name="metric_key", ascii_only=True)
+        except PhiF06GuardError as exc:
+            raise reg.RegistrationError(f"Khóa chỉ số Dual-Scan không hợp lệ: {exc}") from None
         if val is None:
-            clean_metrics[str(key)] = None
+            clean_metrics[clean_key] = None
         elif isinstance(val, (bool, np.bool_)):
-            clean_metrics[str(key)] = bool(val)
+            clean_metrics[clean_key] = bool(val)
         elif isinstance(val, (int, np.integer)):
-            clean_metrics[str(key)] = int(val)
+            clean_metrics[clean_key] = int(val)
         elif isinstance(val, (float, np.floating)):
-            fval = float(val)
+            try:
+                fval = float(val)
+            except OverflowError:
+                raise reg.RegistrationError(f"Chỉ số Dual-Scan {clean_key!r} vượt phạm vi float64") from None
             if not math.isfinite(fval):
-                raise reg.RegistrationError(f"Chỉ số Dual-Scan {key!r} không hữu hạn")
-            clean_metrics[str(key)] = fval
+                raise reg.RegistrationError(f"Chỉ số Dual-Scan {clean_key!r} không hữu hạn")
+            clean_metrics[clean_key] = fval
+        else:
+            raise reg.RegistrationError(f"Chỉ số Dual-Scan {clean_key!r} chứa kiểu không được phép")
 
-    return {
-        "status": str(proposal.status),
-        "review_status": str(proposal.review_status),
-        "frame": str(proposal.frame),
-        "method": str(proposal.method),
+    payload: dict[str, Any] = {
+        "status": proposal.status,
+        "review_status": proposal.review_status,
+        "frame": proposal.frame,
+        "method": clean_method,
         "requires_doctor_confirmation": True,
-        "n_matched": int(len(proposal.matched_cbct_indices)),
-        "matched_cbct_indices": [int(i) for i in proposal.matched_cbct_indices],
-        "matched_denture_indices": [int(i) for i in proposal.matched_denture_indices],
+        "n_matched": int(len(cbct_idx)),
+        "matched_cbct_indices": cbct_idx,
+        "matched_denture_indices": denture_idx,
         "rms_mm": rms_val,
         "max_error_mm": max_val,
-        "reasons": [str(r) for r in proposal.reasons],
+        "reasons": clean_reasons,
         "metrics": clean_metrics,
     }
+    try:
+        validate_clean_nested_payload(payload)
+        json.dumps(payload, allow_nan=False)
+    except (PhiF06GuardError, TypeError, ValueError) as exc:
+        raise reg.RegistrationError(f"Chẩn đoán Dual-Scan vi phạm an toàn PHI/F06/JSON: {exc}") from None
+    return payload
 
 
 def propose_dual_scan_registration(
