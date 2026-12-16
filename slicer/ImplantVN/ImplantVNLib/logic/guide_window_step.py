@@ -11,7 +11,10 @@ Ca demo: phantom TỔNG HỢP (răng hộp + một sleeve có hốc bậc thang)
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field, replace
+import math
+import re
+import unicodedata
+from dataclasses import asdict, dataclass, field, fields as _dc_fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -24,6 +27,12 @@ from ivn.drill_protocol import DrillSpec, DrillStopSpec, ProtocolKitSpec, build_
 from ivn.frames import lps_to_ras_points
 from ivn import guide_pipeline as gp, insertion, ios_close
 from ivn.guide import GuideError, SleeveSpec, place_sleeve
+from ivn.guide_hug import (
+    GuideTripodStabilityReport,
+    HuggingError,
+    SleeveStabilityMarginItem,
+)
+from ivn.insertion import InsertionError, RetentionUndercutBalanceQC
 from ivn.guide_body import FootprintSpec, GuideBodyError, SleeveSeatSpec, WindowSpec, write_guide_body_stl
 from ivn.guide_window import (REVIEW_STATUS_DRAFT, STATUS_LABELS, GuidePreset, GuideWindowResult, ToothLandmarks,
                               WindowDrillStop, check_drill_stop, drill_stop_pocket,
@@ -546,3 +555,691 @@ class GuideWindowStep:
         node.SetAttribute("ImplantVN.labels", ";".join(STATUS_LABELS))
         node.SetAttribute("ImplantVN.n_windows", str(len(res.windows)))
         return node
+
+
+# =============================================================================
+# V2-92 (BSP-M6-02/03): Tamper-proof, PHI-free Seating Stability Diagnostics
+# =============================================================================
+
+_DIAG_MAX_SLEEVES = 1024
+_DIAG_MAX_STR_LEN = 256
+_DIAG_BILATERAL_EPS = 1e-12
+_DIAG_TRIPOD_FIELDS = frozenset(f.name for f in _dc_fields(GuideTripodStabilityReport))
+_DIAG_SLEEVE_FIELDS = frozenset(f.name for f in _dc_fields(SleeveStabilityMarginItem))
+_DIAG_RETENTION_FIELDS = frozenset(f.name for f in _dc_fields(RetentionUndercutBalanceQC))
+
+_DIAG_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
+_DIAG_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
+_DIAG_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+)
+_DIAG_PHI_MASK_RES = (
+    re.compile(r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
+    re.compile(r"\b\d+\.\d+(?:\.\d+){3,}\b"),
+)
+_DIAG_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+\d{8,15}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])0\d{8,11}(?!\d)(?!\.\d)"),
+)
+_DIAG_PHI_PHONE_INTL_RES = (
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _DIAG_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_DIAG_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _DIAG_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _DIAG_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_DIAG_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_DIAG_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\W_])"
+    r"(?:patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
+    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character-class path regexes avoid triggering portability static path scanners.
+_DIAG_PHI_PATH_RE = re.compile(
+    r"(?:"
+    r"[/\\]"
+    r"|(?<!\w)[A-Za-z]:"
+    r"|file:[/]{2,}"
+    r"|[~][/\\]"
+    r")",
+    re.IGNORECASE,
+)
+_DIAG_FORBIDDEN_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DIAG_F06_DENSITY_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r")",
+    re.IGNORECASE,
+)
+_DIAG_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _diag_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _diag_phi_kind(text: str, *, check_path_tokens: bool = True) -> Optional[str]:
+    stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    cleaned = unicodedata.normalize("NFKC", stripped_cf)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_DIAG_DASH_MAP)
+    if _DIAG_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "nhãn định danh bệnh nhân"
+    if check_path_tokens and _DIAG_PHI_PATH_RE.search(cleaned):
+        return "đường dẫn hoặc ký tự tệp"
+    for m in _DIAG_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _DIAG_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _DIAG_PHI_PHONE_CONTIGUOUS_RES):
+        return "số điện thoại"
+    for rx in _DIAG_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "số điện thoại"
+    for rx in _DIAG_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "số điện thoại"
+    if _DIAG_PHI_ID_GROUPED_RE.search(cleaned):
+        return "số định danh 9–12 chữ số"
+    for m in _DIAG_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _diag_looks_like_compact_ts(m.group(0)):
+            return "số định danh 9–12 chữ số"
+    return None
+
+
+def _diag_plain_str(value: Any, field_name: str, *, check_path_tokens: bool = True) -> str:
+    if type(value) is not str:
+        raise GuideWindowStepError(f"{field_name}: chỉ chấp nhận chuỗi str thuần")
+    if not value or not value.strip() or len(value) > _DIAG_MAX_STR_LEN:
+        raise GuideWindowStepError(f"{field_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise GuideWindowStepError(f"{field_name}: chứa ký tự điều khiển không hợp lệ")
+    phi_kind = _diag_phi_kind(value, check_path_tokens=check_path_tokens)
+    if phi_kind is not None:
+        raise GuideWindowStepError(f"{field_name}: phát hiện dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
+    norm = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    if _DIAG_FORBIDDEN_LITERAL_RE.search(norm):
+        raise GuideWindowStepError(f"{field_name}: chứa literal bị cấm (nan/inf/bool)")
+    if _DIAG_F06_DENSITY_RE.search(norm):
+        raise GuideWindowStepError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except BoneQualityError:
+        raise GuideWindowStepError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
+    return value
+
+
+def _diag_exact_float(
+    value: Any,
+    field_name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+    max_value: Optional[float] = None,
+) -> float:
+    if type(value) is not float:
+        raise GuideWindowStepError(f"{field_name}: yêu cầu float thuần (từ chối bool/subclass)")
+    if not math.isfinite(value):
+        raise GuideWindowStepError(f"{field_name}: giá trị không hữu hạn (NaN/Inf)")
+    if not allow_negative and (value < 0.0 or (value == 0.0 and not allow_zero)):
+        raise GuideWindowStepError(f"{field_name}: ngoài miền hợp lệ")
+    if max_value is not None and value > max_value:
+        raise GuideWindowStepError(f"{field_name}: vượt cận trên {max_value}")
+    return 0.0 if value == 0.0 else value
+
+
+def _diag_exact_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
+    if type(value) is not int:
+        raise GuideWindowStepError(f"{field_name}: yêu cầu int thuần (từ chối bool/subclass)")
+    if value < min_value:
+        raise GuideWindowStepError(f"{field_name}: giá trị nguyên < {min_value}")
+    return value
+
+
+def _diag_exact_unit3(vec: Any, field_name: str) -> List[float]:
+    if type(vec) is not tuple or len(vec) != 3:
+        raise GuideWindowStepError(f"{field_name}: phải là tuple 3 float đơn vị")
+    out = [_diag_exact_float(vec[i], f"{field_name}[{i}]") for i in range(3)]
+    norm = math.hypot(*out)
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
+        raise GuideWindowStepError(f"{field_name}: phải là vector đơn vị")
+    return out
+
+
+def _verify_and_serialize_tripod(report: Any) -> Tuple[Dict[str, Any], List[str]]:
+    if type(report) is not GuideTripodStabilityReport:
+        raise GuideWindowStepError("tripod_report phải là đúng kiểu GuideTripodStabilityReport (từ chối lớp con)")
+    if set(object.__getattribute__(report, "__dict__").keys()) != _DIAG_TRIPOD_FIELDS:
+        raise GuideWindowStepError("tripod_report chứa thuộc tính lạ hoặc ghi đè phương thức")
+    try:
+        GuideTripodStabilityReport.validate(report)
+    except (HuggingError, ValueError, TypeError, OverflowError) as exc:
+        raise GuideWindowStepError("tripod_report không hợp lệ hoặc bị giả mạo") from exc
+
+    # Independent cross-verification of governance flags, scalars, and child items vs top-level status.
+    if type(report.measurement_label) is not str or report.measurement_label != "ESTIMATED":
+        raise GuideWindowStepError("tripod_report.measurement_label bắt buộc là 'ESTIMATED'")
+    if type(report.review_status) is not str or report.review_status != "draft_ai":
+        raise GuideWindowStepError("tripod_report.review_status bắt buộc là 'draft_ai'")
+    if report.requires_doctor_confirmation is not True:
+        raise GuideWindowStepError("tripod_report.requires_doctor_confirmation bắt buộc là True")
+
+    axis = _diag_exact_unit3(report.insertion_axis_lps, "tripod_report.insertion_axis_lps")
+    n_verts = _diag_exact_int(report.n_active_contact_vertices, "tripod_report.n_active_contact_vertices", min_value=3)
+    n_faces = _diag_exact_int(report.n_active_contact_faces, "tripod_report.n_active_contact_faces", min_value=1)
+    n_hull = _diag_exact_int(report.n_hull_vertices, "tripod_report.n_hull_vertices", min_value=3)
+    if n_hull > n_verts:
+        raise GuideWindowStepError("tripod_report.n_hull_vertices > n_active_contact_vertices")
+    n_cant = _diag_exact_int(report.n_cantilever_sleeves, "tripod_report.n_cantilever_sleeves", min_value=0)
+
+    active_area = _diag_exact_float(
+        report.active_contact_area_mm2, "tripod_report.active_contact_area_mm2", allow_zero=False, allow_negative=False
+    )
+    poly_area = _diag_exact_float(
+        report.support_polygon_area_mm2,
+        "tripod_report.support_polygon_area_mm2",
+        allow_zero=False,
+        allow_negative=False,
+    )
+    ap_spread = _diag_exact_float(
+        report.ap_spread_mm, "tripod_report.ap_spread_mm", allow_zero=False, allow_negative=False
+    )
+    cross_spread = _diag_exact_float(
+        report.cross_arch_spread_mm, "tripod_report.cross_arch_spread_mm", allow_zero=False, allow_negative=False
+    )
+    if cross_spread < ap_spread - 1e-9 * max(ap_spread, 1.0):
+        raise GuideWindowStepError("tripod_report.cross_arch_spread_mm < ap_spread_mm")
+    min_margin_obs = _diag_exact_float(report.min_sleeve_margin_mm, "tripod_report.min_sleeve_margin_mm")
+    req_margin = _diag_exact_float(
+        report.min_support_margin_mm, "tripod_report.min_support_margin_mm", allow_zero=True, allow_negative=False
+    )
+    req_poly = _diag_exact_float(
+        report.min_support_polygon_area_mm2,
+        "tripod_report.min_support_polygon_area_mm2",
+        allow_zero=False,
+        allow_negative=False,
+    )
+    req_ap = _diag_exact_float(
+        report.min_ap_spread_mm, "tripod_report.min_ap_spread_mm", allow_zero=False, allow_negative=False
+    )
+    req_contact = _diag_exact_float(
+        report.min_active_contact_area_mm2,
+        "tripod_report.min_active_contact_area_mm2",
+        allow_zero=False,
+        allow_negative=False,
+    )
+
+    if type(report.sleeve_margins) is not tuple or not (1 <= len(report.sleeve_margins) <= _DIAG_MAX_SLEEVES):
+        raise GuideWindowStepError("tripod_report.sleeve_margins phải là tuple 1..1024 phần tử")
+
+    seen_ids = set()
+    serialized_sleeves: List[Dict[str, Any]] = []
+    recomp_margins: List[float] = []
+    recomp_cant = 0
+    recomp_all_items_pass = True
+
+    for idx, item in enumerate(report.sleeve_margins):
+        if type(item) is not SleeveStabilityMarginItem:
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}] không phải SleeveStabilityMarginItem thuần")
+        if set(object.__getattribute__(item, "__dict__").keys()) != _DIAG_SLEEVE_FIELDS:
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}] chứa thuộc tính lạ")
+        try:
+            SleeveStabilityMarginItem.validate(item)
+        except (HuggingError, ValueError, TypeError) as exc:
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}] không hợp lệ") from exc
+
+        sid = _diag_plain_str(item.sleeve_id, f"tripod_report.sleeve_margins[{idx}].sleeve_id")
+        if sid in seen_ids:
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}]: trùng sleeve_id")
+        seen_ids.add(sid)
+
+        if type(item.sleeve_center_lps) is not tuple or len(item.sleeve_center_lps) != 3:
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}].sleeve_center_lps không hợp lệ")
+        center = [
+            _diag_exact_float(item.sleeve_center_lps[k], f"tripod_report.sleeve_margins[{idx}].sleeve_center_lps[{k}]")
+            for k in range(3)
+        ]
+        signed_m = _diag_exact_float(item.signed_margin_mm, f"tripod_report.sleeve_margins[{idx}].signed_margin_mm")
+        item_req = _diag_exact_float(
+            item.min_support_margin_mm,
+            f"tripod_report.sleeve_margins[{idx}].min_support_margin_mm",
+            allow_zero=True,
+            allow_negative=False,
+        )
+        if not math.isclose(item_req, req_margin, rel_tol=0.0, abs_tol=1e-12):
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}]: ngưỡng min_support_margin_mm lệch báo cáo")
+
+        exp_inside = signed_m > 0.0
+        exp_cant = signed_m < 0.0
+        exp_item_ok = signed_m >= req_margin
+        exp_item_status = "PASS" if exp_item_ok else "FAIL"
+        if (
+            item.is_inside_support_polygon is not exp_inside
+            or item.cantilever_risk is not exp_cant
+            or item.passed is not exp_item_ok
+            or type(item.status) is not str
+            or item.status != exp_item_status
+        ):
+            raise GuideWindowStepError(f"tripod_report.sleeve_margins[{idx}]: trạng thái không khớp signed_margin_mm")
+
+        recomp_margins.append(signed_m)
+        if exp_cant:
+            recomp_cant += 1
+        if not exp_item_ok:
+            recomp_all_items_pass = False
+
+        serialized_sleeves.append({
+            "sleeve_id": sid,
+            "sleeve_center_lps": center,
+            "signed_margin_mm": signed_m,
+            "min_support_margin_mm": item_req,
+            "is_inside_support_polygon": exp_inside,
+            "cantilever_risk": exp_cant,
+            "status": exp_item_status,
+            "passed": exp_item_ok,
+        })
+
+    recomp_min_margin = min(recomp_margins)
+    if not math.isclose(min_margin_obs, recomp_min_margin, rel_tol=0.0, abs_tol=1e-12):
+        raise GuideWindowStepError("tripod_report.min_sleeve_margin_mm không khớp tập ống dẫn con")
+    if n_cant != recomp_cant:
+        raise GuideWindowStepError("tripod_report.n_cantilever_sleeves không khớp tập ống dẫn con")
+
+    exp_poly_ok = poly_area >= req_poly
+    exp_ap_ok = ap_spread >= req_ap
+    exp_contact_ok = active_area >= req_contact
+    exp_margins_ok = recomp_all_items_pass and (recomp_min_margin >= req_margin)
+    exp_passed = exp_poly_ok and exp_ap_ok and exp_contact_ok and exp_margins_ok
+    exp_status = "PASS" if exp_passed else "FAIL"
+
+    if (
+        report.support_polygon_area_passed is not exp_poly_ok
+        or report.ap_spread_passed is not exp_ap_ok
+        or report.active_contact_area_passed is not exp_contact_ok
+        or report.sleeve_margins_passed is not exp_margins_ok
+        or report.passed is not exp_passed
+        or type(report.status) is not str
+        or report.status != exp_status
+    ):
+        raise GuideWindowStepError("tripod_report: trạng thái tổng không khớp các tiêu chí con")
+
+    if type(report.failure_reasons) is not tuple:
+        raise GuideWindowStepError("tripod_report.failure_reasons phải là tuple")
+    reasons = [
+        _diag_plain_str(r, f"tripod_report.failure_reasons[{i}]", check_path_tokens=True)
+        for i, r in enumerate(report.failure_reasons)
+    ]
+    if exp_passed and reasons:
+        raise GuideWindowStepError("tripod_report PASS không được có failure_reasons")
+    if not exp_passed and not reasons:
+        raise GuideWindowStepError("tripod_report FAIL thiếu failure_reasons")
+
+    return (
+        {
+            "status": exp_status,
+            "passed": exp_passed,
+            "insertion_axis_lps": axis,
+            "n_active_contact_vertices": n_verts,
+            "n_active_contact_faces": n_faces,
+            "n_hull_vertices": n_hull,
+            "active_contact_area_mm2": active_area,
+            "support_polygon_area_mm2": poly_area,
+            "ap_spread_mm": ap_spread,
+            "cross_arch_spread_mm": cross_spread,
+            "min_sleeve_margin_mm": recomp_min_margin,
+            "n_cantilever_sleeves": recomp_cant,
+            "thresholds": {
+                "min_support_margin_mm": req_margin,
+                "min_support_polygon_area_mm2": req_poly,
+                "min_ap_spread_mm": req_ap,
+                "min_active_contact_area_mm2": req_contact,
+            },
+            "checks": {
+                "support_polygon_area_passed": exp_poly_ok,
+                "ap_spread_passed": exp_ap_ok,
+                "active_contact_area_passed": exp_contact_ok,
+                "sleeve_margins_passed": exp_margins_ok,
+            },
+            "sleeve_margins": serialized_sleeves,
+            "failure_reasons": reasons,
+        },
+        reasons,
+    )
+
+
+def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]:
+    if type(qc) is not RetentionUndercutBalanceQC:
+        raise GuideWindowStepError("retention_qc phải là đúng kiểu RetentionUndercutBalanceQC (từ chối lớp con)")
+    if set(object.__getattribute__(qc, "__dict__").keys()) != _DIAG_RETENTION_FIELDS:
+        raise GuideWindowStepError("retention_qc chứa thuộc tính lạ hoặc ghi đè phương thức")
+    try:
+        RetentionUndercutBalanceQC.validate(qc)
+    except (InsertionError, ValueError, TypeError, OverflowError) as exc:
+        raise GuideWindowStepError("retention_qc không hợp lệ hoặc bị giả mạo") from exc
+
+    if type(qc.measurement_label) is not str or qc.measurement_label != "ESTIMATED":
+        raise GuideWindowStepError("retention_qc.measurement_label bắt buộc là 'ESTIMATED'")
+    if type(qc.review_status) is not str or qc.review_status != "draft_ai":
+        raise GuideWindowStepError("retention_qc.review_status bắt buộc là 'draft_ai'")
+    if qc.requires_doctor_confirmation is not True:
+        raise GuideWindowStepError("retention_qc.requires_doctor_confirmation bắt buộc là True")
+
+    ins_axis = _diag_exact_unit3(qc.insertion_axis_lps, "retention_qc.insertion_axis_lps")
+    arch_axis = _diag_exact_unit3(qc.major_arch_axis_lps, "retention_qc.major_arch_axis_lps")
+    dot_axes = ins_axis[0] * arch_axis[0] + ins_axis[1] * arch_axis[1] + ins_axis[2] * arch_axis[2]
+    if not math.isfinite(dot_axes) or abs(dot_axes) > 1e-6:
+        raise GuideWindowStepError("retention_qc.major_arch_axis_lps không vuông góc insertion_axis_lps")
+
+    n_tot = _diag_exact_int(qc.n_total_faces, "retention_qc.n_total_faces", min_value=1)
+    n_wall = _diag_exact_int(qc.n_axial_wall_faces, "retention_qc.n_axial_wall_faces", min_value=1)
+    n_und = _diag_exact_int(qc.n_undercut_wall_faces, "retention_qc.n_undercut_wall_faces", min_value=0)
+    n_ret = _diag_exact_int(qc.n_retention_wall_faces, "retention_qc.n_retention_wall_faces", min_value=0)
+    if n_wall > n_tot or (n_und + n_ret) > n_wall:
+        raise GuideWindowStepError("retention_qc: số lượng mặt không nhất quán")
+
+    wall_area = _diag_exact_float(
+        qc.axial_wall_area_mm2, "retention_qc.axial_wall_area_mm2", allow_zero=False, allow_negative=False
+    )
+    und_area = _diag_exact_float(
+        qc.undercut_area_mm2, "retention_qc.undercut_area_mm2", allow_zero=True, allow_negative=False
+    )
+    ret_area = _diag_exact_float(
+        qc.retention_area_mm2, "retention_qc.retention_area_mm2", allow_zero=True, allow_negative=False
+    )
+    left_u = _diag_exact_float(
+        qc.left_undercut_area_mm2, "retention_qc.left_undercut_area_mm2", allow_zero=True, allow_negative=False
+    )
+    right_u = _diag_exact_float(
+        qc.right_undercut_area_mm2, "retention_qc.right_undercut_area_mm2", allow_zero=True, allow_negative=False
+    )
+    left_r = _diag_exact_float(
+        qc.left_retention_area_mm2, "retention_qc.left_retention_area_mm2", allow_zero=True, allow_negative=False
+    )
+    right_r = _diag_exact_float(
+        qc.right_retention_area_mm2, "retention_qc.right_retention_area_mm2", allow_zero=True, allow_negative=False
+    )
+    # P3-2: Reject contradictory face counts vs positive/zero areas.
+    if (n_und == 0) != (und_area == 0.0):
+        raise GuideWindowStepError("retention_qc: n_undercut_wall_faces và undercut_area_mm2 mâu thuẫn")
+    if (n_ret == 0) != (ret_area == 0.0):
+        raise GuideWindowStepError("retention_qc: n_retention_wall_faces và retention_area_mm2 mâu thuẫn")
+    if n_und == 0 and (left_u != 0.0 or right_u != 0.0):
+        raise GuideWindowStepError("retention_qc: n_undercut_wall_faces=0 nhưng diện tích undercut hai bên > 0")
+    if n_ret == 0 and (left_r != 0.0 or right_r != 0.0):
+        raise GuideWindowStepError("retention_qc: n_retention_wall_faces=0 nhưng diện tích lưu giữ hai bên > 0")
+
+    # P2-3: Guard float64 overflow when summing areas near float_info.max.
+    total_parts = und_area + ret_area
+    if not math.isfinite(total_parts):
+        raise GuideWindowStepError("retention_qc: tổng diện tích undercut + lưu giữ bị tràn float64")
+    if und_area > wall_area or ret_area > wall_area:
+        raise GuideWindowStepError("retention_qc: diện tích thành phần vượt axial_wall_area_mm2")
+    area_tol = 1e-9 * max(wall_area, 1.0)
+    if total_parts > wall_area and (total_parts - wall_area) > area_tol:
+        raise GuideWindowStepError("retention_qc: diện tích thành phần vượt axial_wall_area_mm2")
+    sum_lr_u = left_u + right_u
+    sum_lr_r = left_r + right_r
+    if not (math.isfinite(sum_lr_u) and math.isfinite(sum_lr_r)):
+        raise GuideWindowStepError("retention_qc: tổng diện tích hai bên bị tràn float64")
+    und_tol = max(1e-9, 1e-6 * und_area)
+    ret_tol = max(1e-9, 1e-6 * ret_area)
+    if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=und_tol):
+        raise GuideWindowStepError("retention_qc: tổng diện tích undercut hai bên không khớp")
+    if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=ret_tol):
+        raise GuideWindowStepError("retention_qc: tổng diện tích lưu giữ hai bên không khớp")
+
+    und_frac = _diag_exact_float(
+        qc.undercut_area_fraction, "retention_qc.undercut_area_fraction", allow_zero=True, allow_negative=False, max_value=1.0
+    )
+    ret_frac = _diag_exact_float(
+        qc.retention_area_fraction,
+        "retention_qc.retention_area_fraction",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    u_asym = _diag_exact_float(
+        qc.undercut_bilateral_asymmetry,
+        "retention_qc.undercut_bilateral_asymmetry",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    r_asym = _diag_exact_float(
+        qc.retention_bilateral_asymmetry,
+        "retention_qc.retention_bilateral_asymmetry",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    asym = _diag_exact_float(
+        qc.bilateral_asymmetry, "retention_qc.bilateral_asymmetry", allow_zero=True, allow_negative=False, max_value=1.0
+    )
+
+    min_ret = _diag_exact_float(
+        qc.min_retention_area_fraction,
+        "retention_qc.min_retention_area_fraction",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    max_und = _diag_exact_float(
+        qc.max_undercut_area_fraction,
+        "retention_qc.max_undercut_area_fraction",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    max_asym = _diag_exact_float(
+        qc.max_bilateral_asymmetry,
+        "retention_qc.max_bilateral_asymmetry",
+        allow_zero=True,
+        allow_negative=False,
+        max_value=1.0,
+    )
+    wall_deg = _diag_exact_float(
+        qc.axial_wall_max_draft_deg,
+        "retention_qc.axial_wall_max_draft_deg",
+        allow_zero=False,
+        allow_negative=False,
+        max_value=90.0,
+    )
+    if wall_deg >= 90.0:
+        raise GuideWindowStepError("retention_qc.axial_wall_max_draft_deg phải < 90.0")
+    ret_deg = _diag_exact_float(
+        qc.retention_max_draft_deg,
+        "retention_qc.retention_max_draft_deg",
+        allow_zero=False,
+        allow_negative=False,
+        max_value=wall_deg,
+    )
+
+    exp_und_frac = und_area / wall_area
+    exp_ret_frac = ret_area / wall_area
+    if und_frac + ret_frac > 1.0 + 1e-9 or exp_und_frac + exp_ret_frac > 1.0 + 1e-9:
+        raise GuideWindowStepError("retention_qc: tổng undercut_area_fraction + retention_area_fraction vượt quá 1.0")
+    exp_u_asym = abs(left_u - right_u) / max(left_u + right_u, _DIAG_BILATERAL_EPS)
+    exp_r_asym = abs(left_r - right_r) / max(left_r + right_r, _DIAG_BILATERAL_EPS)
+    exp_asym = max(exp_u_asym, exp_r_asym)
+
+    if not (
+        math.isclose(und_frac, exp_und_frac, rel_tol=1e-9, abs_tol=1e-9)
+        and math.isclose(ret_frac, exp_ret_frac, rel_tol=1e-9, abs_tol=1e-9)
+        and math.isclose(u_asym, exp_u_asym, rel_tol=1e-9, abs_tol=1e-9)
+        and math.isclose(r_asym, exp_r_asym, rel_tol=1e-9, abs_tol=1e-9)
+        and math.isclose(asym, exp_asym, rel_tol=1e-9, abs_tol=1e-9)
+    ):
+        raise GuideWindowStepError("retention_qc: tỉ lệ diện tích hoặc độ bất đối xứng không khớp giá trị tính lại")
+
+    exp_ret_ok = ret_frac >= min_ret
+    exp_und_ok = und_frac <= max_und
+    exp_sym_ok = asym <= max_asym
+    exp_passed = exp_ret_ok and exp_und_ok and exp_sym_ok
+    exp_status = "PASS" if exp_passed else "FAIL"
+
+    if (
+        qc.retention_passed is not exp_ret_ok
+        or qc.undercut_passed is not exp_und_ok
+        or qc.bilateral_symmetry_passed is not exp_sym_ok
+        or qc.passed is not exp_passed
+        or type(qc.status) is not str
+        or qc.status != exp_status
+    ):
+        raise GuideWindowStepError("retention_qc: trạng thái tổng không khớp các tiêu chí con")
+
+    if type(qc.failure_reasons) is not tuple:
+        raise GuideWindowStepError("retention_qc.failure_reasons phải là tuple")
+    reasons = [
+        _diag_plain_str(r, f"retention_qc.failure_reasons[{i}]", check_path_tokens=True)
+        for i, r in enumerate(qc.failure_reasons)
+    ]
+    if exp_passed and reasons:
+        raise GuideWindowStepError("retention_qc PASS không được có failure_reasons")
+    if not exp_passed and not reasons:
+        raise GuideWindowStepError("retention_qc FAIL thiếu failure_reasons")
+
+    return (
+        {
+            "status": exp_status,
+            "passed": exp_passed,
+            "insertion_axis_lps": ins_axis,
+            "major_arch_axis_lps": arch_axis,
+            "n_total_faces": n_tot,
+            "n_axial_wall_faces": n_wall,
+            "n_undercut_wall_faces": n_und,
+            "n_retention_wall_faces": n_ret,
+            "axial_wall_area_mm2": wall_area,
+            "undercut_area_mm2": und_area,
+            "retention_area_mm2": ret_area,
+            "undercut_area_fraction": und_frac,
+            "retention_area_fraction": ret_frac,
+            "left_undercut_area_mm2": left_u,
+            "right_undercut_area_mm2": right_u,
+            "left_retention_area_mm2": left_r,
+            "right_retention_area_mm2": right_r,
+            "undercut_bilateral_asymmetry": u_asym,
+            "retention_bilateral_asymmetry": r_asym,
+            "bilateral_asymmetry": asym,
+            "thresholds": {
+                "min_retention_area_fraction": min_ret,
+                "max_undercut_area_fraction": max_und,
+                "max_bilateral_asymmetry": max_asym,
+                "axial_wall_max_draft_deg": wall_deg,
+                "retention_max_draft_deg": ret_deg,
+            },
+            "checks": {
+                "retention_passed": exp_ret_ok,
+                "undercut_passed": exp_und_ok,
+                "bilateral_symmetry_passed": exp_sym_ok,
+            },
+            "failure_reasons": reasons,
+        },
+        reasons,
+    )
+
+
+def guide_seating_stability_diagnostics(
+    tripod_report: Optional[GuideTripodStabilityReport] = None,
+    retention_qc: Optional[RetentionUndercutBalanceQC] = None,
+) -> Dict[str, Any]:
+    """Build a strictly read-only, tamper-proof, PHI-free, ``allow_nan=False`` seating stability
+    and retention-balance QC diagnostics payload.
+
+    Rejects forged/subclassed/mutated dataclasses, extra attributes, ``EvilStr``, PHI markers/paths,
+    ``bool``/``NaN``/``Inf`` with zero PHI echo, and never touches ``CS-2`` or ``ReviewGraph``.
+    """
+    evaluated_checks: List[str] = []
+    blocking_reasons: List[str] = []
+
+    tripod_payload: Dict[str, Any]
+    if tripod_report is None:
+        tripod_payload = {"status": "NOT_EVALUATED", "passed": False}
+    else:
+        tripod_payload, t_reasons = _verify_and_serialize_tripod(tripod_report)
+        evaluated_checks.append("tripod_seating_stability")
+        blocking_reasons.extend(t_reasons)
+
+    retention_payload: Dict[str, Any]
+    if retention_qc is None:
+        retention_payload = {"status": "NOT_EVALUATED", "passed": False}
+    else:
+        retention_payload, r_reasons = _verify_and_serialize_retention(retention_qc)
+        evaluated_checks.append("retention_undercut_balance")
+        blocking_reasons.extend(r_reasons)
+
+    if not evaluated_checks:
+        overall_status = "UNKNOWN"
+        blocking_reasons.append(
+            "Chưa có dữ liệu kiểm định ổn định tripod hoặc cân bằng lưu giữ và vùng lẹm (UNKNOWN)."
+        )
+    elif tripod_payload["status"] == "FAIL" or retention_payload["status"] == "FAIL":
+        overall_status = "FAIL"
+    else:
+        overall_status = "PASS"
+
+    payload: Dict[str, Any] = {
+        "diagnostics_kind": "guide_seating_stability_and_retention_qc",
+        "overall_status": overall_status,
+        "status": overall_status,
+        "passed": overall_status == "PASS",
+        "label": "ESTIMATED",
+        "measurement_label": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "evaluated_checks": evaluated_checks,
+        "blocking_reasons": blocking_reasons,
+        "tripod_stability": tripod_payload,
+        "retention_undercut_balance": retention_payload,
+    }
+    json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    return payload

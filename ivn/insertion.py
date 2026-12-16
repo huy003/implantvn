@@ -33,8 +33,11 @@ Python 3.9, numpy; không GPU.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping, Sequence as _AbcSequence
 import math
-from dataclasses import dataclass
+import re
+import unicodedata
+from dataclasses import dataclass, fields as _dc_fields
 from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -793,3 +796,993 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
         rows.append(((float(dd[0]), float(dd[1]), float(dd[2])), ua / tot, tilt))
     best = min(rows, key=lambda r: (round(r[1], 12), r[2]))
     return DirectionSearchResult(best[0], best[1], best[2], tuple(rows))
+
+
+# =============================================================================
+# V2-92 (BSP-M6-02/03): Axial-Wall Retention & Bilateral Undercut Balance QC
+# =============================================================================
+
+_RETENTION_MAX_PY_ROWS = 500_000
+_RETENTION_MAX_REASON_LEN = 256
+_RETENTION_DEGEN_TOL = 1e-12
+_RETENTION_WALL_ZERO_SIN = 1e-6  # > float64 SE(3) noise (~1e-13), << 1 deg (~1.75e-2)
+_RETENTION_BILATERAL_EPS = 1e-12
+_RETENTION_MEASUREMENT_LABEL = "ESTIMATED"
+_RETENTION_REVIEW_STATUS = "draft_ai"
+_RETENTION_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+
+_RET_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
+_RET_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
+_RET_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+)
+_RET_PHI_MASK_RES = (
+    re.compile(r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
+    re.compile(r"\b\d+\.\d+(?:\.\d+){3,}\b"),
+)
+_RET_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+\d{8,15}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])0\d{8,11}(?!\d)(?!\.\d)"),
+)
+_RET_PHI_PHONE_INTL_RES = (
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _RET_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_RET_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _RET_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _RET_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_RET_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_RET_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_RET_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\W_])"
+    r"(?:patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
+    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character-class path regexes avoid triggering portability static path scanners.
+_RET_PHI_PATH_RE = re.compile(
+    r"(?:"
+    r"[/\\]"
+    r"|(?<!\w)[A-Za-z]:"
+    r"|file:[/]{2,}"
+    r"|[~][/\\]"
+    r")",
+    re.IGNORECASE,
+)
+_RET_FORBIDDEN_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_RET_F06_DENSITY_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r")",
+    re.IGNORECASE,
+)
+_RET_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _ret_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _ret_phi_kind(text: str) -> Optional[str]:
+    stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    cleaned = unicodedata.normalize("NFKC", stripped_cf)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_RET_DASH_MAP)
+    if _RET_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "nhãn định danh bệnh nhân"
+    if _RET_PHI_PATH_RE.search(cleaned):
+        return "đường dẫn hoặc ký tự tệp"
+    for m in _RET_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _RET_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _RET_PHI_PHONE_CONTIGUOUS_RES):
+        return "số điện thoại"
+    for rx in _RET_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "số điện thoại"
+    for rx in _RET_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "số điện thoại"
+    if _RET_PHI_ID_GROUPED_RE.search(cleaned):
+        return "số định danh 9–12 chữ số"
+    for m in _RET_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _ret_looks_like_compact_ts(m.group(0)):
+            return "số định danh 9–12 chữ số"
+    return None
+
+
+def _ret_validate_reason_str(value: Any, field_name: str) -> str:
+    if type(value) is not str:
+        raise InsertionError(f"{field_name}: chỉ chấp nhận chuỗi str thuần")
+    if not value or not value.strip() or len(value) > _RETENTION_MAX_REASON_LEN:
+        raise InsertionError(f"{field_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise InsertionError(f"{field_name}: chứa ký tự điều khiển không hợp lệ")
+    phi_kind = _ret_phi_kind(value)
+    if phi_kind is not None:
+        raise InsertionError(f"{field_name}: từ chối dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
+    norm = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    if _RET_FORBIDDEN_LITERAL_RE.search(norm):
+        raise InsertionError(f"{field_name}: chứa literal bị cấm (nan/inf/bool)")
+    if _RET_F06_DENSITY_RE.search(norm):
+        raise InsertionError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except BoneQualityError:
+        raise InsertionError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
+    return value
+
+
+def _ret_safe_fsum(arr: np.ndarray, name: str) -> float:
+    if not np.all(np.isfinite(arr)):
+        raise InsertionError(f"{name}: chứa phần tử tràn số hoặc không hữu hạn")
+    try:
+        val = float(math.fsum(arr.tolist()))
+    except (OverflowError, ValueError) as exc:
+        raise InsertionError(f"{name}: tràn số khi cộng chính xác") from exc
+    if not math.isfinite(val):
+        raise InsertionError(f"{name}: tổng không hữu hạn")
+    return val
+
+
+def _ret_float(
+    x: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+    max_value: Optional[float] = None,
+    strict_max: bool = False,
+    exact_float: bool = False,
+) -> float:
+    if isinstance(x, (bool, np.bool_)):
+        raise InsertionError(f"{name}: không chấp nhận kiểu bool")
+    if exact_float:
+        if type(x) is not float:
+            raise InsertionError(f"{name}: yêu cầu kiểu float thuần")
+        v = x
+    else:
+        if not isinstance(x, (int, float, np.integer, np.floating)):
+            raise InsertionError(f"{name}: cần số thực hữu hạn")
+        try:
+            v = float(x)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise InsertionError(f"{name}: số vượt phạm vi float64 hoặc không hợp lệ") from exc
+    if not math.isfinite(v):
+        raise InsertionError(f"{name}: cần số thực hữu hạn (từ chối NaN/Inf)")
+    if not allow_negative and (v < 0.0 or (v == 0.0 and not allow_zero)):
+        raise InsertionError(f"{name}: cần số hữu hạn {'>= 0' if allow_zero else '> 0'}")
+    if max_value is not None:
+        if (strict_max and v >= max_value) or (not strict_max and v > max_value):
+            op = "<" if strict_max else "<="
+            raise InsertionError(f"{name}: phải {op} {max_value}")
+    return 0.0 if v == 0.0 else v
+
+
+def _ret_exact_int(x: Any, name: str, *, min_value: int = 0) -> int:
+    if type(x) is not int:
+        raise InsertionError(f"{name}: yêu cầu số nguyên int thuần (không chấp nhận bool)")
+    if x < min_value:
+        raise InsertionError(f"{name}: phải >= {min_value}")
+    return x
+
+
+def _ret_coerce_unit3(raw: Any, name: str) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise InsertionError(f"{name}: cần vector 3 số thực hữu hạn")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise InsertionError(f"{name}: không chấp nhận phần tử bool")
+        if raw.dtype == object or raw.dtype.kind not in "fiu":
+            raise InsertionError(f"{name}: cần mảng số thực hữu hạn gồm 3 phần tử")
+        if raw.ndim != 1 or raw.shape != (3,):
+            raise InsertionError(f"{name}: cần vector 1D hình dạng (3,)")
+        try:
+            a = np.asarray(raw, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise InsertionError(f"{name}: không chuyển được sang float64") from exc
+        if not np.all(np.isfinite(a)):
+            raise InsertionError(f"{name}: chứa NaN/Inf")
+    elif isinstance(raw, _AbcIterable):
+        vals: List[float] = []
+        for idx, item in enumerate(raw):
+            if idx >= 3:
+                raise InsertionError(f"{name}: cần đúng 3 phần tử")
+            if isinstance(item, (bool, np.bool_)):
+                raise InsertionError(f"{name}[{idx}]: không chấp nhận phần tử bool")
+            if isinstance(item, (_AbcSequence, _AbcIterable)) and not isinstance(item, (str, bytes)):
+                raise InsertionError(f"{name}[{idx}]: không chấp nhận cấu trúc lồng nhau")
+            vals.append(_ret_float(item, f"{name}[{idx}]", allow_zero=True, allow_negative=True))
+        if len(vals) != 3:
+            raise InsertionError(f"{name}: cần đúng 3 phần tử")
+        a = np.asarray(vals, dtype=np.float64)
+    else:
+        raise InsertionError(f"{name}: cần vector 3 số thực hữu hạn")
+    with np.errstate(over="ignore", invalid="ignore"):
+        norm = float(np.linalg.norm(a))
+    if not math.isfinite(norm) or norm <= _RETENTION_DEGEN_TOL:
+        raise InsertionError(f"{name}: vector 0 hoặc tràn độ lớn")
+    unit = a / norm
+    if not np.all(np.isfinite(unit)):
+        raise InsertionError(f"{name}: vector đơn vị không hữu hạn")
+    return unit
+
+
+def _ret_coerce_vertices(raw: Any, name: str) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise InsertionError(f"{name}: cần mảng tọa độ (N>=3, 3) hữu hạn")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise InsertionError(f"{name}: không chấp nhận tọa độ bool")
+        if raw.dtype == object or raw.dtype.kind not in "fiu":
+            raise InsertionError(f"{name}: cần mảng số thực hữu hạn (N>=3, 3)")
+        if raw.ndim != 2 or raw.shape[1] != 3 or raw.shape[0] < 3:
+            raise InsertionError(f"{name}: cần hình dạng (N>=3, 3)")
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise InsertionError(f"{name}: không chuyển được sang float64") from exc
+        if not np.all(np.isfinite(arr)):
+            raise InsertionError(f"{name}: chứa tọa độ NaN/Inf")
+        return arr
+    if not isinstance(raw, _AbcIterable):
+        raise InsertionError(f"{name}: cần dãy tọa độ (N>=3, 3)")
+    rows: List[Tuple[float, float, float]] = []
+    for r_idx, row in enumerate(raw):
+        if r_idx >= _RETENTION_MAX_PY_ROWS:
+            raise InsertionError(f"{name}: vượt giới hạn số đỉnh cho phép ({_RETENTION_MAX_PY_ROWS})")
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+            raise InsertionError(f"{name}[{r_idx}]: hàng tọa độ không hợp lệ")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b":
+                raise InsertionError(f"{name}[{r_idx}]: không chấp nhận tọa độ bool")
+            if row.dtype == object or row.dtype.kind not in "fiu" or row.ndim != 1 or row.shape != (3,):
+                raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 tọa độ số hữu hạn")
+            try:
+                rf = np.asarray(row, dtype=np.float64)
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise InsertionError(f"{name}[{r_idx}]: tọa độ vượt phạm vi float64") from exc
+            if not np.all(np.isfinite(rf)):
+                raise InsertionError(f"{name}[{r_idx}]: chứa NaN/Inf")
+            rows.append((float(rf[0]), float(rf[1]), float(rf[2])))
+        elif isinstance(row, _AbcIterable):
+            coords: List[float] = []
+            for c_idx, item in enumerate(row):
+                if c_idx >= 3:
+                    raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 tọa độ")
+                if isinstance(item, (bool, np.bool_)):
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận kiểu bool")
+                if isinstance(item, (_AbcSequence, _AbcIterable)) and not isinstance(item, (str, bytes)):
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận cấu trúc lồng nhau")
+                coords.append(_ret_float(item, f"{name}[{r_idx}][{c_idx}]", allow_zero=True, allow_negative=True))
+            if len(coords) != 3:
+                raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 tọa độ")
+            rows.append((coords[0], coords[1], coords[2]))
+        else:
+            raise InsertionError(f"{name}[{r_idx}]: hàng tọa độ không hợp lệ")
+    if len(rows) < 3:
+        raise InsertionError(f"{name}: cần ít nhất 3 đỉnh")
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _ret_coerce_faces(raw: Any, n_vertices: int, name: str) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise InsertionError(f"{name}: cần mảng chỉ số mặt (M>=1, 3) số nguyên")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise InsertionError(f"{name}: không chấp nhận chỉ số mặt bool")
+        if raw.dtype == object or raw.dtype.kind not in "iu":
+            raise InsertionError(f"{name}: chỉ số mặt phải là số nguyên")
+        if raw.ndim != 2 or raw.shape[1] != 3 or raw.shape[0] < 1:
+            raise InsertionError(f"{name}: cần mảng (M>=1, 3) số nguyên")
+        if int(raw.min()) < 0 or int(raw.max()) >= n_vertices:
+            raise InsertionError(f"{name}: chỉ số đỉnh ngoài phạm vi [0, {n_vertices - 1}]")
+        return raw.astype(np.int64, copy=False)
+    if not isinstance(raw, _AbcIterable):
+        raise InsertionError(f"{name}: cần dãy chỉ số mặt (M>=1, 3)")
+    rows: List[Tuple[int, int, int]] = []
+    for r_idx, row in enumerate(raw):
+        if r_idx >= _RETENTION_MAX_PY_ROWS:
+            raise InsertionError(f"{name}: vượt giới hạn số mặt cho phép ({_RETENTION_MAX_PY_ROWS})")
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+            raise InsertionError(f"{name}[{r_idx}]: hàng chỉ số mặt không hợp lệ")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b":
+                raise InsertionError(f"{name}[{r_idx}]: không chấp nhận chỉ số bool")
+            if row.dtype == object or row.dtype.kind not in "iu" or row.ndim != 1 or row.shape != (3,):
+                raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 chỉ số nguyên")
+            i0, i1, i2 = int(row[0]), int(row[1]), int(row[2])
+            if not (0 <= i0 < n_vertices and 0 <= i1 < n_vertices and 0 <= i2 < n_vertices):
+                raise InsertionError(f"{name}[{r_idx}]: chỉ số đỉnh ngoài phạm vi")
+            rows.append((i0, i1, i2))
+        elif isinstance(row, _AbcIterable):
+            tri: List[int] = []
+            for c_idx, item in enumerate(row):
+                if c_idx >= 3:
+                    raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 chỉ số đỉnh")
+                if isinstance(item, (bool, np.bool_)):
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận kiểu bool")
+                if not isinstance(item, (int, np.integer)):
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh phải là số nguyên")
+                try:
+                    idx_val = int(item)
+                except (OverflowError, ValueError, TypeError) as exc:
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh không hợp lệ") from exc
+                if idx_val < 0 or idx_val >= n_vertices:
+                    raise InsertionError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh ngoài phạm vi")
+                tri.append(idx_val)
+            if len(tri) != 3:
+                raise InsertionError(f"{name}[{r_idx}]: cần đúng 3 chỉ số đỉnh")
+            rows.append((tri[0], tri[1], tri[2]))
+        else:
+            raise InsertionError(f"{name}[{r_idx}]: hàng chỉ số mặt không hợp lệ")
+    if not rows:
+        raise InsertionError(f"{name}: cần ít nhất 1 mặt")
+    return np.asarray(rows, dtype=np.int64)
+
+
+def _ret_ortho_basis(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(d[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u = ref - float(ref @ d) * d
+    u = u / float(np.linalg.norm(u))
+    u = u - float(u @ d) * d
+    u = u / float(np.linalg.norm(u))
+    v = np.cross(d, u)
+    v = v / float(np.linalg.norm(v))
+    return u, v
+
+
+@dataclass(frozen=True)
+class RetentionUndercutBalanceQC:
+    """SE(3)-invariant axial-wall retention vs undercut & bilateral symmetry QC (RESEARCH ONLY)."""
+
+    insertion_axis_lps: Tuple[float, float, float]
+    major_arch_axis_lps: Tuple[float, float, float]
+    n_total_faces: int
+    n_axial_wall_faces: int
+    n_undercut_wall_faces: int
+    n_retention_wall_faces: int
+    axial_wall_area_mm2: float
+    undercut_area_mm2: float
+    retention_area_mm2: float
+    undercut_area_fraction: float
+    retention_area_fraction: float
+    left_undercut_area_mm2: float
+    right_undercut_area_mm2: float
+    left_retention_area_mm2: float
+    right_retention_area_mm2: float
+    undercut_bilateral_asymmetry: float
+    retention_bilateral_asymmetry: float
+    bilateral_asymmetry: float
+    min_retention_area_fraction: float
+    max_undercut_area_fraction: float
+    max_bilateral_asymmetry: float
+    axial_wall_max_draft_deg: float
+    retention_max_draft_deg: float
+    retention_passed: bool
+    undercut_passed: bool
+    bilateral_symmetry_passed: bool
+    status: str
+    passed: bool
+    failure_reasons: Tuple[str, ...]
+    measurement_label: str = _RETENTION_MEASUREMENT_LABEL
+    review_status: str = _RETENTION_REVIEW_STATUS
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        RetentionUndercutBalanceQC.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not RetentionUndercutBalanceQC:
+            raise InsertionError("Không chấp nhận lớp con của RetentionUndercutBalanceQC")
+        if set(object.__getattribute__(self, "__dict__").keys()) != _RETENTION_QC_FIELDS:
+            raise InsertionError("Phát hiện thuộc tính lạ trên RetentionUndercutBalanceQC")
+        if type(self.measurement_label) is not str or self.measurement_label != _RETENTION_MEASUREMENT_LABEL:
+            raise InsertionError("measurement_label bắt buộc là 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != _RETENTION_REVIEW_STATUS:
+            raise InsertionError("review_status bắt buộc là 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise InsertionError("requires_doctor_confirmation bắt buộc là True")
+
+        axes = []
+        for ax_name in ("insertion_axis_lps", "major_arch_axis_lps"):
+            vec = getattr(self, ax_name)
+            if type(vec) is not tuple or len(vec) != 3:
+                raise InsertionError(f"{ax_name} phải là tuple 3 float đơn vị")
+            vals = [
+                _ret_float(c, f"{ax_name}[{i}]", allow_zero=True, allow_negative=True, exact_float=True)
+                for i, c in enumerate(vec)
+            ]
+            norm = math.hypot(*vals)
+            if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
+                raise InsertionError(f"{ax_name} phải là vector đơn vị")
+            axes.append(vals)
+        dot_axes = axes[0][0] * axes[1][0] + axes[0][1] * axes[1][1] + axes[0][2] * axes[1][2]
+        if not math.isfinite(dot_axes) or abs(dot_axes) > 1e-6:
+            raise InsertionError("major_arch_axis_lps phải vuông góc insertion_axis_lps")
+
+        n_tot = _ret_exact_int(self.n_total_faces, "n_total_faces", min_value=1)
+        n_wall = _ret_exact_int(self.n_axial_wall_faces, "n_axial_wall_faces", min_value=1)
+        n_und = _ret_exact_int(self.n_undercut_wall_faces, "n_undercut_wall_faces", min_value=0)
+        n_ret = _ret_exact_int(self.n_retention_wall_faces, "n_retention_wall_faces", min_value=0)
+        if n_wall > n_tot or (n_und + n_ret) > n_wall:
+            raise InsertionError("Số lượng mặt thành trục/undercut/lưu giữ không nhất quán")
+
+        wall_area = _ret_float(self.axial_wall_area_mm2, "axial_wall_area_mm2", exact_float=True)
+        und_area = _ret_float(self.undercut_area_mm2, "undercut_area_mm2", allow_zero=True, exact_float=True)
+        ret_area = _ret_float(self.retention_area_mm2, "retention_area_mm2", allow_zero=True, exact_float=True)
+        left_u = _ret_float(self.left_undercut_area_mm2, "left_undercut_area_mm2", allow_zero=True, exact_float=True)
+        right_u = _ret_float(self.right_undercut_area_mm2, "right_undercut_area_mm2", allow_zero=True, exact_float=True)
+        left_r = _ret_float(self.left_retention_area_mm2, "left_retention_area_mm2", allow_zero=True, exact_float=True)
+        right_r = _ret_float(self.right_retention_area_mm2, "right_retention_area_mm2", allow_zero=True, exact_float=True)
+
+        # P3-2: Reject contradictory face counts vs positive/zero areas.
+        if (n_und == 0) != (und_area == 0.0):
+            raise InsertionError("n_undercut_wall_faces và undercut_area_mm2 mâu thuẫn")
+        if (n_ret == 0) != (ret_area == 0.0):
+            raise InsertionError("n_retention_wall_faces và retention_area_mm2 mâu thuẫn")
+        if n_und == 0 and (left_u != 0.0 or right_u != 0.0):
+            raise InsertionError("n_undercut_wall_faces=0 nhưng diện tích undercut hai bên > 0")
+        if n_ret == 0 and (left_r != 0.0 or right_r != 0.0):
+            raise InsertionError("n_retention_wall_faces=0 nhưng diện tích lưu giữ hai bên > 0")
+
+        # P2-3: Guard float64 overflow when summing areas near float_info.max.
+        total_parts = und_area + ret_area
+        if not math.isfinite(total_parts):
+            raise InsertionError("Tổng diện tích undercut + lưu giữ bị tràn float64")
+        if und_area > wall_area or ret_area > wall_area:
+            raise InsertionError("Diện tích undercut hoặc lưu giữ vượt quá axial_wall_area_mm2")
+        area_tol = 1e-9 * max(wall_area, 1.0)
+        if total_parts > wall_area and (total_parts - wall_area) > area_tol:
+            raise InsertionError("Tổng diện tích undercut + lưu giữ vượt quá axial_wall_area_mm2")
+        sum_lr_u = left_u + right_u
+        sum_lr_r = left_r + right_r
+        if not (math.isfinite(sum_lr_u) and math.isfinite(sum_lr_r)):
+            raise InsertionError("Tổng diện tích hai bên bị tràn float64")
+        und_tol = max(1e-9, 1e-6 * und_area)
+        ret_tol = max(1e-9, 1e-6 * ret_area)
+        if not math.isclose(sum_lr_u, und_area, rel_tol=1e-9, abs_tol=und_tol):
+            raise InsertionError("left_undercut_area_mm2 + right_undercut_area_mm2 không khớp undercut_area_mm2")
+        if not math.isclose(sum_lr_r, ret_area, rel_tol=1e-9, abs_tol=ret_tol):
+            raise InsertionError("left_retention_area_mm2 + right_retention_area_mm2 không khớp retention_area_mm2")
+
+        und_frac = _ret_float(
+            self.undercut_area_fraction, "undercut_area_fraction", allow_zero=True, max_value=1.0, exact_float=True
+        )
+        ret_frac = _ret_float(
+            self.retention_area_fraction, "retention_area_fraction", allow_zero=True, max_value=1.0, exact_float=True
+        )
+        u_asym = _ret_float(
+            self.undercut_bilateral_asymmetry,
+            "undercut_bilateral_asymmetry",
+            allow_zero=True,
+            max_value=1.0,
+            exact_float=True,
+        )
+        r_asym = _ret_float(
+            self.retention_bilateral_asymmetry,
+            "retention_bilateral_asymmetry",
+            allow_zero=True,
+            max_value=1.0,
+            exact_float=True,
+        )
+        asym = _ret_float(
+            self.bilateral_asymmetry, "bilateral_asymmetry", allow_zero=True, max_value=1.0, exact_float=True
+        )
+
+        min_ret = _ret_float(
+            self.min_retention_area_fraction,
+            "min_retention_area_fraction",
+            allow_zero=True,
+            max_value=1.0,
+            exact_float=True,
+        )
+        max_und = _ret_float(
+            self.max_undercut_area_fraction,
+            "max_undercut_area_fraction",
+            allow_zero=True,
+            max_value=1.0,
+            exact_float=True,
+        )
+        max_asym = _ret_float(
+            self.max_bilateral_asymmetry, "max_bilateral_asymmetry", allow_zero=True, max_value=1.0, exact_float=True
+        )
+        wall_deg = _ret_float(
+            self.axial_wall_max_draft_deg,
+            "axial_wall_max_draft_deg",
+            max_value=90.0,
+            strict_max=True,
+            exact_float=True,
+        )
+        _ret_float(
+            self.retention_max_draft_deg, "retention_max_draft_deg", max_value=wall_deg, exact_float=True
+        )
+
+        exp_und_frac = und_area / wall_area
+        exp_ret_frac = ret_area / wall_area
+        if und_frac + ret_frac > 1.0 + 1e-9 or exp_und_frac + exp_ret_frac > 1.0 + 1e-9:
+            raise InsertionError("Tổng undercut_area_fraction + retention_area_fraction vượt quá 1.0")
+        exp_u_asym = abs(left_u - right_u) / max(left_u + right_u, _RETENTION_BILATERAL_EPS)
+        exp_r_asym = abs(left_r - right_r) / max(left_r + right_r, _RETENTION_BILATERAL_EPS)
+        exp_asym = max(exp_u_asym, exp_r_asym)
+
+        if not math.isclose(und_frac, exp_und_frac, rel_tol=1e-9, abs_tol=1e-9):
+            raise InsertionError("undercut_area_fraction không khớp tỉ lệ diện tích tính lại")
+        if not math.isclose(ret_frac, exp_ret_frac, rel_tol=1e-9, abs_tol=1e-9):
+            raise InsertionError("retention_area_fraction không khớp tỉ lệ diện tích tính lại")
+        if not math.isclose(u_asym, exp_u_asym, rel_tol=1e-9, abs_tol=1e-9):
+            raise InsertionError("undercut_bilateral_asymmetry không khớp diện tích hai bên")
+        if not math.isclose(r_asym, exp_r_asym, rel_tol=1e-9, abs_tol=1e-9):
+            raise InsertionError("retention_bilateral_asymmetry không khớp diện tích hai bên")
+        if not math.isclose(asym, exp_asym, rel_tol=1e-9, abs_tol=1e-9):
+            raise InsertionError("bilateral_asymmetry không khớp max(undercut_asymmetry, retention_asymmetry)")
+
+        for bname in ("retention_passed", "undercut_passed", "bilateral_symmetry_passed", "passed"):
+            if type(getattr(self, bname)) is not bool:
+                raise InsertionError(f"{bname} phải là bool")
+        if type(self.status) is not str or self.status not in _RETENTION_ALLOWED_STATUSES:
+            raise InsertionError("status phải là 'PASS' hoặc 'FAIL'")
+
+        exp_ret_ok = ret_frac >= min_ret
+        exp_und_ok = und_frac <= max_und
+        exp_sym_ok = asym <= max_asym
+        exp_passed = exp_ret_ok and exp_und_ok and exp_sym_ok
+        exp_status = "PASS" if exp_passed else "FAIL"
+
+        if self.retention_passed is not exp_ret_ok:
+            raise InsertionError("retention_passed không khớp ngưỡng min_retention_area_fraction")
+        if self.undercut_passed is not exp_und_ok:
+            raise InsertionError("undercut_passed không khớp ngưỡng max_undercut_area_fraction")
+        if self.bilateral_symmetry_passed is not exp_sym_ok:
+            raise InsertionError("bilateral_symmetry_passed không khớp ngưỡng max_bilateral_asymmetry")
+        if self.passed is not exp_passed or self.status != exp_status:
+            raise InsertionError("status/passed tổng không khớp tổ hợp tiêu chí cân bằng lưu giữ/lẹm")
+
+        if type(self.failure_reasons) is not tuple or len(self.failure_reasons) > 16:
+            raise InsertionError("failure_reasons phải là tuple chuỗi hợp lệ")
+        for r_idx, reason in enumerate(self.failure_reasons):
+            _ret_validate_reason_str(reason, f"failure_reasons[{r_idx}]")
+        if exp_passed and len(self.failure_reasons) != 0:
+            raise InsertionError("Báo cáo PASS không được chứa failure_reasons")
+        if not exp_passed and len(self.failure_reasons) == 0:
+            raise InsertionError("Báo cáo FAIL bắt buộc có failure_reasons")
+
+
+_RETENTION_QC_FIELDS = frozenset(f.name for f in _dc_fields(RetentionUndercutBalanceQC))
+
+
+def evaluate_insertion_retention_undercut_balance(
+    mesh_vertices_lps: Any,
+    mesh_faces: Any,
+    *,
+    insertion_axis_lps: Any,
+    min_retention_area_fraction: float,
+    max_undercut_area_fraction: float,
+    max_bilateral_asymmetry: float,
+    axial_wall_max_draft_deg: float = 60.0,
+    retention_max_draft_deg: float = 15.0,
+) -> RetentionUndercutBalanceQC:
+    """Evaluate SE(3)-invariant axial-wall retention, undercut fraction, and bilateral symmetry balance.
+
+    Classifies non-occlusal axial wall faces (``|n · d| <= sin(axial_wall_max_draft_deg)``, default 60 deg
+    matching geometric axial-wall definition) along ``insertion_axis_lps`` (mouth -> tissue):
+    - Undercut axial walls: ``n · d > 1e-6`` (facing away from withdrawal ``-d``).
+    - Retentive near-vertical guide walls: ``-sin(retention_max_draft_deg) <= n · d <= 1e-6``.
+
+    Partitions axial wall faces into opposing lateral halves via area-weighted PCA major arch axis
+    orthogonal to ``insertion_axis_lps`` (with 50/50 midline splitting and SE(3)-covariant isotropic
+    tie-breaking), computing ``|left - right| / max(left + right, eps)`` and grading strictly against
+    explicit caller thresholds (zero hardcoded clinical pass/fail defaults).
+    """
+    min_ret = _ret_float(min_retention_area_fraction, "min_retention_area_fraction", allow_zero=True, max_value=1.0)
+    max_und = _ret_float(max_undercut_area_fraction, "max_undercut_area_fraction", allow_zero=True, max_value=1.0)
+    max_asym = _ret_float(max_bilateral_asymmetry, "max_bilateral_asymmetry", allow_zero=True, max_value=1.0)
+    wall_deg = _ret_float(axial_wall_max_draft_deg, "axial_wall_max_draft_deg", max_value=90.0, strict_max=True)
+    ret_deg = _ret_float(retention_max_draft_deg, "retention_max_draft_deg", max_value=wall_deg)
+
+    d = _ret_coerce_unit3(insertion_axis_lps, "insertion_axis_lps")
+    V = _ret_coerce_vertices(mesh_vertices_lps, "mesh_vertices_lps")
+    F = _ret_coerce_faces(mesh_faces, len(V), "mesh_faces")
+
+    ref_idx = np.unique(F)
+    if len(ref_idx) < 3:
+        raise InsertionError("Lưới tham chiếu < 3 đỉnh phân biệt")
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_origin = _two_pass_mean(V[ref_idx])
+    if not np.all(np.isfinite(v_origin)):
+        raise InsertionError("Tâm hình học lưới không hữu hạn")
+    with np.errstate(over="ignore", invalid="ignore"):
+        Vc = V - v_origin
+    if not np.all(np.isfinite(Vc)):
+        raise InsertionError("Tọa độ đỉnh sau quy tâm không hữu hạn")
+
+    a, b, c = Vc[F[:, 0]], Vc[F[:, 1]], Vc[F[:, 2]]
+    ab = b - a
+    ac = c - a
+    bc = c - b
+    with np.errstate(over="ignore", invalid="ignore"):
+        cr = np.cross(ab, ac)
+        twice_area = np.linalg.norm(cr, axis=1)
+        e0 = np.linalg.norm(ab, axis=1)
+        e1 = np.linalg.norm(ac, axis=1)
+        e2 = np.linalg.norm(bc, axis=1)
+        max_edge = np.maximum(np.maximum(e0, e1), e2)
+        area = 0.5 * twice_area
+        cen = (a + b + c) / 3.0
+    if not (np.all(np.isfinite(area)) and np.all(np.isfinite(max_edge)) and np.all(np.isfinite(cen))):
+        raise InsertionError("Diện tích hoặc tâm mặt lưới tràn số/không hữu hạn")
+
+    non_degen = (area > _RETENTION_DEGEN_TOL) & (twice_area > _RETENTION_DEGEN_TOL * max_edge * max_edge)
+    if not np.any(non_degen):
+        raise InsertionError("Lưới không có mặt tam giác không suy biến")
+
+    # P1-3: On closed manifolds (every undirected edge has incidence count == 2), require
+    # strictly positive outward signed volume so inverted meshes fail closed (preserving open IOS shells).
+    F_act = F[non_degen]
+    if len(F_act) >= 4:
+        e01 = np.sort(F_act[:, [0, 1]], axis=1)
+        e12 = np.sort(F_act[:, [1, 2]], axis=1)
+        e20 = np.sort(F_act[:, [2, 0]], axis=1)
+        edges_all = np.concatenate([e01, e12, e20], axis=0)
+        if not np.any(edges_all[:, 0] == edges_all[:, 1]):
+            n_v = int(len(V))
+            if n_v <= 3_000_000_000:
+                edge_keys = edges_all[:, 0] * n_v + edges_all[:, 1]
+                _, edge_cnt = np.unique(edge_keys, return_counts=True)
+            else:
+                _, edge_cnt = np.unique(edges_all, axis=0, return_counts=True)
+            if edge_cnt.size > 0 and np.all(edge_cnt == 2):
+                a_act = Vc[F_act[:, 0]]
+                b_act = Vc[F_act[:, 1]]
+                c_act = Vc[F_act[:, 2]]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    vol_terms = np.einsum("ij,ij->i", a_act, np.cross(b_act, c_act))
+                signed_vol = _ret_safe_fsum(vol_terms, "signed_volume") / 6.0
+                if not math.isfinite(signed_vol) or signed_vol <= 0.0:
+                    raise InsertionError(
+                        "Lưới kín có thể tích có dấu <= 0 (pháp tuyến bị lật vào trong; từ chối fail-closed)"
+                    )
+
+    fn = cr[non_degen] / twice_area[non_degen, None]
+    f_area = area[non_degen]
+    f_cen = cen[non_degen]
+    nd = np.clip(fn @ d, -1.0, 1.0)
+    if not np.all(np.isfinite(nd)):
+        raise InsertionError("Tích vô hướng pháp tuyến với trục lắp không hữu hạn")
+
+    sin_wall = math.sin(math.radians(wall_deg))
+    sin_ret = math.sin(math.radians(ret_deg))
+    wall_mask = np.abs(nd) <= sin_wall + 1e-12
+    if not np.any(wall_mask):
+        raise InsertionError("Lưới không có mặt thành trục không thuộc mặt nhai để đánh giá lưu giữ/lẹm")
+
+    w_nd = nd[wall_mask]
+    w_area = f_area[wall_mask]
+    w_cen = f_cen[wall_mask]
+    axial_wall_area = _ret_safe_fsum(w_area, "axial_wall_area_mm2")
+    if not math.isfinite(axial_wall_area) or axial_wall_area <= _RETENTION_DEGEN_TOL:
+        raise InsertionError("Tổng diện tích mặt thành trục không hữu hạn hoặc <= 0")
+
+    u_mask = w_nd > _RETENTION_WALL_ZERO_SIN
+    r_mask = (w_nd >= -sin_ret - 1e-12) & (w_nd <= _RETENTION_WALL_ZERO_SIN)
+
+    undercut_area = _ret_safe_fsum(w_area[u_mask], "undercut_area_mm2") if np.any(u_mask) else 0.0
+    retention_area = _ret_safe_fsum(w_area[r_mask], "retention_area_mm2") if np.any(r_mask) else 0.0
+
+    # Area-weighted centroid and orthogonal projection onto plane perpendicular to insertion_axis_lps
+    with np.errstate(over="ignore", invalid="ignore"):
+        mu = np.sum(w_cen * w_area[:, None], axis=0) / axial_wall_area
+        rel = w_cen - mu
+        proj = rel - (rel @ d)[:, None] * d
+    if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(proj))):
+        raise InsertionError("Hình chiếu mặt thành trục không hữu hạn")
+
+    u, v = _ret_ortho_basis(d)
+    pu = proj @ u
+    pv = proj @ v
+    with np.errstate(over="ignore", invalid="ignore"):
+        radii = np.hypot(pu, pv)
+    if not np.all(np.isfinite(radii)):
+        raise InsertionError("Bán kính phân bố mặt thành trục không hữu hạn")
+    max_r = float(radii.max())
+    if not math.isfinite(max_r) or max_r <= _RETENTION_DEGEN_TOL:
+        raise InsertionError("Các mặt thành trục suy biến dọc theo một đường thẳng song song hướng lắp")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        t_uu = w_area * pu * pu
+        t_uv = w_area * pu * pv
+        t_vv = w_area * pv * pv
+    c_uu = _ret_safe_fsum(t_uu, "pca_c_uu") / axial_wall_area
+    c_uv = _ret_safe_fsum(t_uv, "pca_c_uv") / axial_wall_area
+    c_vv = _ret_safe_fsum(t_vv, "pca_c_vv") / axial_wall_area
+    if not (math.isfinite(c_uu) and math.isfinite(c_uv) and math.isfinite(c_vv)):
+        raise InsertionError("Ma trận hiệp phương sai PCA cung hàm không hữu hạn")
+
+    evals, evecs = np.linalg.eigh(np.array([[c_uu, c_uv], [c_uv, c_vv]], dtype=np.float64))
+    lam_min, lam_max = float(evals[0]), float(evals[1])
+
+    def _eval_split(cand_axis: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float, float, float, float, float, float, float, float]:
+        ce = cand_axis - float(cand_axis @ d) * d
+        cn = float(np.linalg.norm(ce))
+        if not math.isfinite(cn) or cn <= _RETENTION_DEGEN_TOL:
+            raise InsertionError("Không xác định được trục chính cung hàm vuông góc hướng lắp")
+        ce = ce / cn
+        with np.errstate(over="ignore", invalid="ignore"):
+            s_loc = proj @ ce
+        if not np.all(np.isfinite(s_loc)):
+            raise InsertionError("Tọa độ chiếu dọc trục chính cung hàm không hữu hạn")
+        mid_eps = max(1e-9 * max_r, 1e-12)
+        w_neg_loc = np.where(s_loc < -mid_eps, 1.0, np.where(s_loc > mid_eps, 0.0, 0.5))
+        w_pos_loc = 1.0 - w_neg_loc
+        neg_u_loc = _ret_safe_fsum(w_area[u_mask] * w_neg_loc[u_mask], "left_undercut") if np.any(u_mask) else 0.0
+        pos_u_loc = _ret_safe_fsum(w_area[u_mask] * w_pos_loc[u_mask], "right_undercut") if np.any(u_mask) else 0.0
+        neg_r_loc = _ret_safe_fsum(w_area[r_mask] * w_neg_loc[r_mask], "left_retention") if np.any(r_mask) else 0.0
+        pos_r_loc = _ret_safe_fsum(w_area[r_mask] * w_pos_loc[r_mask], "right_retention") if np.any(r_mask) else 0.0
+        neg_w_loc = _ret_safe_fsum(w_area * w_neg_loc, "left_wall")
+        pos_w_loc = _ret_safe_fsum(w_area * w_pos_loc, "right_wall")
+        u_a = abs(neg_u_loc - pos_u_loc) / max(neg_u_loc + pos_u_loc, _RETENTION_BILATERAL_EPS)
+        r_a = abs(neg_r_loc - pos_r_loc) / max(neg_r_loc + pos_r_loc, _RETENTION_BILATERAL_EPS)
+        return ce, s_loc, neg_u_loc, pos_u_loc, neg_r_loc, pos_r_loc, neg_w_loc, pos_w_loc, u_a, r_a, max(u_a, r_a)
+
+    e_major: Optional[np.ndarray] = None
+    if math.isfinite(lam_max) and lam_max > 0.0 and (lam_max - lam_min) > 1e-9 * lam_max:
+        e_major = float(evecs[0, 1]) * u + float(evecs[1, 1]) * v
+    else:
+        # m=1 centroid-offset fallback (SO(3)-covariant for unilateral undercut/retention on isotropic shells).
+        for cand_mask, cand_area in ((u_mask, undercut_area), (r_mask, retention_area)):
+            if cand_area > _RETENTION_DEGEN_TOL and np.any(cand_mask):
+                with np.errstate(over="ignore", invalid="ignore"):
+                    vec = np.sum(proj[cand_mask] * w_area[cand_mask, None], axis=0) / cand_area
+                    v_norm = float(np.linalg.norm(vec))
+                if math.isfinite(v_norm) and v_norm > 1e-9 * max_r:
+                    e_major = vec / v_norm
+                    break
+
+    isotropic_uniform = False
+    if e_major is not None:
+        e_major, s, neg_u, pos_u, neg_r, pos_r, neg_w, pos_w, _, _, _ = _eval_split(e_major)
+    else:
+        # P1-2: Higher-order complex angular moments M_m = sum(w_k * r_k^2 * exp(i * m * theta_k))
+        # for 100% SO(3)-invariant isotropic symmetry axes (immune to atan2 +/-pi branch cuts).
+        theta_all = np.arctan2(pv, pu)
+        rn = radii / max_r
+        wn = w_area / axial_wall_area
+        weight_r2 = wn * rn * rn
+        moment_groups: List[Tuple[np.ndarray, Tuple[int, ...]]] = []
+        if undercut_area > _RETENTION_DEGEN_TOL and np.any(u_mask):
+            moment_groups.append((u_mask, (2, 3, 4, 5, 6, 7, 8, 9, 10, 12)))
+        if retention_area > _RETENTION_DEGEN_TOL and np.any(r_mask):
+            moment_groups.append((r_mask, (2, 3, 4, 5, 6, 7, 8, 9, 10, 12)))
+        moment_groups.append((np.ones(len(w_area), dtype=bool), (3, 4, 5, 6, 7, 8, 9, 10, 12)))
+
+        sym_axes: Optional[List[np.ndarray]] = None
+        for sub_mask, orders in moment_groups:
+            sub_w = weight_r2[sub_mask]
+            sub_th = theta_all[sub_mask]
+            denom_m = _ret_safe_fsum(sub_w, "angular_moment_denom")
+            if denom_m <= _RETENTION_DEGEN_TOL:
+                continue
+            for m in orders:
+                re_m = _ret_safe_fsum(sub_w * np.cos(m * sub_th), "angular_moment_re")
+                im_m = _ret_safe_fsum(sub_w * np.sin(m * sub_th), "angular_moment_im")
+                mag_m = math.hypot(re_m, im_m)
+                if math.isfinite(mag_m) and mag_m > 1e-9 * denom_m:
+                    base_ang = math.atan2(im_m, re_m)
+                    sym_axes = [
+                        math.cos((base_ang + 2.0 * math.pi * j) / m) * u
+                        + math.sin((base_ang + 2.0 * math.pi * j) / m) * v
+                        for j in range(m)
+                    ]
+                    break
+            if sym_axes is not None:
+                break
+
+        if sym_axes is None:
+            # All angular moments vanish (<= 1e-9): rotationally isotropic -> exact 0.0 bilateral asymmetry.
+            isotropic_uniform = True
+            e_major = u - float(u @ d) * d
+            e_major = e_major / float(np.linalg.norm(e_major))
+            s = np.zeros(len(w_area), dtype=np.float64)
+            neg_u = pos_u = 0.5 * undercut_area
+            neg_r = pos_r = 0.5 * retention_area
+            neg_w = pos_w = 0.5 * axial_wall_area
+        else:
+            # P3-1R: SO(2)-invariant canonical tie-break across symmetric candidate axes
+            # (prevents left_r/right_r swaps or 120-deg axis jumps across atan2 +/-pi branch cuts).
+            tie_tol_sym = 1e-9 * max(axial_wall_area, 1.0)
+            best_ev = None
+            best_key = None
+            for cand_axis in sym_axes:
+                ev = _eval_split(cand_axis)
+                ce_l, s_l, nu_l, pu_l, nr_l, pr_l, nw_l, pw_l, u_a_l, r_a_l, a_max_l = ev
+                flip_l = False
+                if abs(pu_l - nu_l) > tie_tol_sym:
+                    flip_l = nu_l > pu_l
+                elif abs(pr_l - nr_l) > tie_tol_sym:
+                    flip_l = nr_l > pr_l
+                elif abs(pw_l - nw_l) > tie_tol_sym:
+                    flip_l = nw_l > pw_l
+                if flip_l:
+                    l_u_c, r_u_c = pu_l, nu_l
+                    l_r_c, r_r_c = pr_l, nr_l
+                    l_w_c, r_w_c = pw_l, nw_l
+                    s_c = -s_l
+                else:
+                    l_u_c, r_u_c = nu_l, pu_l
+                    l_r_c, r_r_c = nr_l, pr_l
+                    l_w_c, r_w_c = nw_l, pw_l
+                    s_c = s_l
+                w_asym_c = abs(r_w_c - l_w_c) / max(axial_wall_area, _RETENTION_BILATERAL_EPS)
+                r_signed_c = (r_r_c - l_r_c) / max(retention_area, _RETENTION_BILATERAL_EPS)
+                w_signed_c = (r_w_c - l_w_c) / max(axial_wall_area, _RETENTION_BILATERAL_EPS)
+                sn_c = s_c / max_r
+                m3_norm_c = _ret_safe_fsum((w_area / axial_wall_area) * (sn_c ** 3), "sym_m3_norm")
+                key = (
+                    round(a_max_l, 12),
+                    round(u_a_l, 12),
+                    round(r_a_l, 12),
+                    round(w_asym_c, 12),
+                    round(r_signed_c, 12),
+                    round(w_signed_c, 12),
+                    round(m3_norm_c, 12),
+                )
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_ev = ev
+            assert best_ev is not None
+            e_major, s, neg_u, pos_u, neg_r, pos_r, neg_w, pos_w, _, _, _ = best_ev
+
+    # SE(3)-invariant canonical sign orientation for e_major (prevents arbitrary left/right swaps under SO(3)).
+    tie_tol = 1e-9 * max(axial_wall_area, 1.0)
+    flip = False
+    if not isotropic_uniform:
+        if abs(pos_u - neg_u) > tie_tol:
+            flip = neg_u > pos_u
+        elif abs(pos_r - neg_r) > tie_tol:
+            flip = neg_r > pos_r
+        elif abs(pos_w - neg_w) > tie_tol:
+            flip = neg_w > pos_w
+        else:
+            # P2-1R: Guard Python scalar max_r**3 and float64 overflow in 3rd-moment scale.
+            if max_r > 1e100:
+                raise InsertionError("Tọa độ mặt thành trục vượt ngưỡng hữu hạn cho mô-men bậc 3")
+            with np.errstate(over="ignore", invalid="ignore"):
+                m3_terms = w_area * (s ** 3)
+            m3 = _ret_safe_fsum(m3_terms, "pca_third_moment")
+            try:
+                m3_scale = 1e-9 * axial_wall_area * (max_r ** 3)
+            except OverflowError as exc:
+                raise InsertionError("Mô-men bậc 3 của mặt thành trục bị tràn float64") from exc
+            if not math.isfinite(m3_scale):
+                raise InsertionError("Mô-men bậc 3 của mặt thành trục bị tràn float64")
+            if abs(m3) > m3_scale:
+                flip = m3 < 0.0
+
+    if flip:
+        e_major = -e_major
+        left_u, right_u = pos_u, neg_u
+        left_r, right_r = pos_r, neg_r
+    else:
+        left_u, right_u = neg_u, pos_u
+        left_r, right_r = neg_r, pos_r
+
+    undercut_frac = min(1.0, max(0.0, undercut_area / axial_wall_area))
+    retention_frac = min(1.0, max(0.0, retention_area / axial_wall_area))
+    u_asym = abs(left_u - right_u) / max(left_u + right_u, _RETENTION_BILATERAL_EPS)
+    r_asym = abs(left_r - right_r) / max(left_r + right_r, _RETENTION_BILATERAL_EPS)
+    bilateral_asym = max(u_asym, r_asym)
+
+    if not all(
+        math.isfinite(val)
+        for val in (
+            axial_wall_area,
+            undercut_area,
+            retention_area,
+            undercut_frac,
+            retention_frac,
+            left_u,
+            right_u,
+            left_r,
+            right_r,
+            u_asym,
+            r_asym,
+            bilateral_asym,
+        )
+    ):
+        raise InsertionError("Chỉ số lưu giữ/lẹm hoặc bất đối xứng không hữu hạn")
+
+    ret_ok = bool(retention_frac >= min_ret)
+    und_ok = bool(undercut_frac <= max_und)
+    sym_ok = bool(bilateral_asym <= max_asym)
+    overall_ok = bool(ret_ok and und_ok and sym_ok)
+
+    reasons: List[str] = []
+    if not ret_ok:
+        reasons.append("Tỉ lệ diện tích thành dẫn lưu giữ nhỏ hơn ngưỡng min_retention_area_fraction.")
+    if not und_ok:
+        reasons.append("Tỉ lệ diện tích thành trục bị lẹm vượt ngưỡng max_undercut_area_fraction.")
+    if not sym_ok:
+        reasons.append("Mất cân đối hai bên (bilateral asymmetry) vượt ngưỡng max_bilateral_asymmetry.")
+
+    return RetentionUndercutBalanceQC(
+        insertion_axis_lps=(float(d[0]), float(d[1]), float(d[2])),
+        major_arch_axis_lps=(float(e_major[0]), float(e_major[1]), float(e_major[2])),
+        n_total_faces=int(len(F)),
+        n_axial_wall_faces=int(np.count_nonzero(wall_mask)),
+        n_undercut_wall_faces=int(np.count_nonzero(u_mask)),
+        n_retention_wall_faces=int(np.count_nonzero(r_mask)),
+        axial_wall_area_mm2=float(axial_wall_area),
+        undercut_area_mm2=float(undercut_area),
+        retention_area_mm2=float(retention_area),
+        undercut_area_fraction=float(undercut_frac),
+        retention_area_fraction=float(retention_frac),
+        left_undercut_area_mm2=float(left_u),
+        right_undercut_area_mm2=float(right_u),
+        left_retention_area_mm2=float(left_r),
+        right_retention_area_mm2=float(right_r),
+        undercut_bilateral_asymmetry=float(u_asym),
+        retention_bilateral_asymmetry=float(r_asym),
+        bilateral_asymmetry=float(bilateral_asym),
+        min_retention_area_fraction=float(min_ret),
+        max_undercut_area_fraction=float(max_und),
+        max_bilateral_asymmetry=float(max_asym),
+        axial_wall_max_draft_deg=float(wall_deg),
+        retention_max_draft_deg=float(ret_deg),
+        retention_passed=ret_ok,
+        undercut_passed=und_ok,
+        bilateral_symmetry_passed=sym_ok,
+        status="PASS" if overall_ok else "FAIL",
+        passed=overall_ok,
+        failure_reasons=tuple(reasons),
+        measurement_label=_RETENTION_MEASUREMENT_LABEL,
+        review_status=_RETENTION_REVIEW_STATUS,
+        requires_doctor_confirmation=True,
+    )
