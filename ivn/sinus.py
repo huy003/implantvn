@@ -588,13 +588,35 @@ def _select_sinus_air_component(
             col_id = ix_c * ny_c + iy_c
             n_cols_xy = nx_c * ny_c
 
+            z0_pad = min(1.5 * max_sp, 0.25 * roi_z_span)
+            z1_pad = min(1.5 * max_sp, 0.25 * roi_z_span)
+            z0_touch_set = {
+                int(lbl_val)
+                for lbl_val in np.unique(labeled[z_coord <= (float(z0) + z0_pad)])
+                if int(lbl_val) in cand_set
+            }
+            z1_touch_set = {
+                int(lbl_val)
+                for lbl_val in np.unique(labeled[z_coord >= (float(z1) - z1_pad)])
+                if int(lbl_val) in cand_set
+            }
+            air_stats: dict[int, tuple[int, float, float, float, bool]] = {}
+            for lbl in pool:
+                az = z_coord[labeled == lbl]
+                air_stats[lbl] = (
+                    int(counts[lbl - 1]),
+                    float(az.min()),
+                    float(az.mean()),
+                    float(az.max()),
+                    lbl in z1_touch_set,
+                )
+
             alveolar_bone = bone_sub
             b_labeled, n_b_comp = ndimage.label(
                 bone_sub, structure=ndimage.generate_binary_structure(3, 1)
             )
             if n_b_comp > 1:
                 in_pool_air = np.isin(labeled, pool)
-                max_all_air_z = float(z_coord[in_pool_air].max()) if bool(in_pool_air.any()) else -np.inf
                 b_stats: list[tuple[int, int, float, float]] = []
                 for b_id in range(1, int(n_b_comp) + 1):
                     b_m = b_labeled == b_id
@@ -604,20 +626,44 @@ def _select_sinus_air_component(
                     bz = z_coord[b_m]
                     b_stats.append((b_id, b_cnt, float(bz.min()), float(bz.max())))
                 drop_b_ids: list[int] = []
-                for b_id, b_cnt, bz_min, bz_max in b_stats:
-                    is_bottom_cap = (bz_min <= float(z0) + 2.5 * max_sp) and (
-                        bz_max <= float(z0) + 0.35 * roi_z_span
+                min_bone1_thick = max(min_sp, 1.0) - 1e-6
+                for b_id, _b_cnt, bz_min, bz_max in b_stats:
+                    is_bottom_cap = (bz_min <= float(z0) + 0.25 * roi_z_span) and (
+                        bz_max <= float(z0) + 0.40 * roi_z_span
                     )
                     if not is_bottom_cap:
                         continue
-                    has_alv_above = any(
-                        (oid != b_id)
-                        and (ocnt >= b_cnt)
-                        and (oz_min > bz_max + max_sp)
-                        and (oz_min <= float(z0) + 0.65 * roi_z_span)
-                        and (max_all_air_z > oz_max + z_eps)
-                        for oid, ocnt, oz_min, oz_max in b_stats
+                    b_m = b_labeled == b_id
+                    col_b_min_pos = np.full(n_cols_xy, np.inf, dtype=np.float64)
+                    np.minimum.at(col_b_min_pos, col_id[b_m], z_coord[b_m])
+                    col_b_min = np.where(np.isfinite(col_b_min_pos), col_b_min_pos, -np.inf)
+                    air_below_b_cnt = int(
+                        np.count_nonzero(in_pool_air & (z_coord < (col_b_min[col_id] - z_eps)))
                     )
+                    no_air_below_cap = (air_below_b_cnt < min_noise_voxels) and not any(
+                        amax <= bz_min + z_eps for _, _, _, amax, _ in air_stats.values()
+                    )
+                    if not no_air_below_cap:
+                        continue
+                    has_alv_above = False
+                    for oid, _ocnt, oz_min, oz_max in b_stats:
+                        if oid == b_id:
+                            continue
+                        if not (oz_min > bz_max + min_sp and oz_min <= float(z0) + 0.68 * roi_z_span):
+                            continue
+                        if (oz_max - oz_min + min_sp) < min_bone1_thick:
+                            continue
+                        max_air_below_b1 = max(
+                            [acnt for acnt, _, amean, _, _ in air_stats.values() if amean < oz_min],
+                            default=0,
+                        )
+                        if any(
+                            (amax > oz_max + z_eps and amean > oz_min)
+                            and (touches_z1 or acnt >= 0.50 * max_air_below_b1)
+                            for acnt, _, amean, amax, touches_z1 in air_stats.values()
+                        ):
+                            has_alv_above = True
+                            break
                     if has_alv_above:
                         drop_b_ids.append(b_id)
                 if drop_b_ids:
@@ -627,7 +673,9 @@ def _select_sinus_air_component(
             del b_labeled
 
             # Columnar inferior-cap stripping in physical (X, Y, Z) so lower-jaw / occlusal
-            # bone touching z0 is excluded even when bridged in 3D (n_b_comp == 1) to maxilla.
+            # bone near z0 (including thin atrophic maxillary sinus-lift floors < 4 mm and
+            # 3D occlusal bridges n_b_comp == 1) is stripped consistently without touching
+            # genuine maxillary floors that have oral air beneath them.
             nz_c = max(4, int(math.floor(roi_z_span / min_sp)) + 2)
             iz_c = np.clip(
                 np.floor((z_coord - float(z0)) / min_sp + 1e-9).astype(np.int64),
@@ -641,42 +689,56 @@ def _select_sinus_air_component(
             a_grid = np.zeros((n_cols_xy, nz_c), dtype=bool)
             a_grid[col_id[in_pool_air_c], iz_c[in_pool_air_c]] = True
 
-            k_start_lim = min(nz_c, max(2, int(math.ceil(2.5 * max_sp / min_sp)) + 1))
-            k_cap_lim = min(nz_c, max(k_start_lim + 1, int(math.floor(0.35 * nz_c))))
-            k_alv_lim = min(nz_c, max(k_cap_lim + 1, int(math.floor(0.65 * nz_c))))
-            k_mid_lim = min(nz_c, max(k_alv_lim, int(math.floor(0.75 * nz_c))))
+            k_start_lim = min(nz_c, max(2, int(math.floor(0.25 * roi_z_span / min_sp)) + 1))
+            k_cap_lim = min(nz_c, max(k_start_lim + 1, int(math.floor(0.40 * roi_z_span / min_sp)) + 1))
+            k_alv_lim = min(nz_c, max(k_cap_lim + 1, int(math.floor(0.68 * roi_z_span / min_sp)) + 1))
+            min_alv_bins = max(1, int(math.ceil(max(min_sp, 1.0) / min_sp - 1e-9)))
+
+            iz_idx = np.arange(nz_c, dtype=np.int64)[None, :]
+            has_any_b = b_grid.any(axis=1)
+            k_b1_first = np.where(has_any_b, np.argmax(b_grid, axis=1), nz_c)
+            no_air_below_col = ~((a_grid & (iz_idx < k_b1_first[:, None])).any(axis=1))
 
             seen_bone = np.maximum.accumulate(b_grid, axis=1)
             after_b1_gap = seen_bone & (~b_grid)
-            has_low_gap = b_grid[:, :k_start_lim].any(axis=1) & after_b1_gap[:, :k_cap_lim].any(axis=1)
+            has_low_gap = (
+                (k_b1_first < k_start_lim)
+                & no_air_below_col
+                & after_b1_gap[:, :k_cap_lim].any(axis=1)
+            )
             k_gap1 = np.argmax(after_b1_gap, axis=1)
 
-            iz_idx = np.arange(nz_c, dtype=np.int64)[None, :]
-            t_cap = np.sum(b_grid & (iz_idx < k_gap1[:, None]), axis=1)
             b_above_gap = b_grid & (iz_idx > k_gap1[:, None])
-            has_alv_start = b_above_gap[:, :k_alv_lim].any(axis=1)
-            b2_mid = b_above_gap & (iz_idx < k_mid_lim)
-            t_alv = np.sum(b2_mid, axis=1)
             k_alv_first = np.where(b_above_gap.any(axis=1), np.argmax(b_above_gap, axis=1), nz_c)
-            k_alv_top = np.where(
-                b2_mid.any(axis=1),
-                (nz_c - 1) - np.argmax(b2_mid[:, ::-1], axis=1),
-                nz_c,
-            )
-            has_sup_air_col = (a_grid & (iz_idx > k_alv_top[:, None])).any(axis=1)
+            has_alv_start = (k_alv_first < k_alv_lim) & (k_alv_first > k_gap1)
+            after_b2_gap = (iz_idx > k_alv_first[:, None]) & (~b_grid)
+            k_gap2 = np.where(after_b2_gap.any(axis=1), np.argmax(after_b2_gap, axis=1), nz_c)
+            t_alv_bins = np.maximum(0, k_gap2 - k_alv_first)
+            has_sup_air_col = (a_grid & (iz_idx >= k_gap2[:, None])).any(axis=1)
             col_has_cap = (
                 has_low_gap
                 & has_alv_start
-                & (t_alv >= t_cap)
-                & (k_alv_first > k_gap1)
+                & (t_alv_bins >= min_alv_bins)
                 & has_sup_air_col
             )
             if bool(col_has_cap.any()):
-                cap_vox = alveolar_bone & col_has_cap[col_id] & (iz_c < k_gap1[col_id])
-                if bool(cap_vox.any()):
-                    cand_alv = alveolar_bone & (~cap_vox)
-                    if bool(cand_alv.any()):
-                        alveolar_bone = cand_alv
+                z_alv_ref = float(z0) + float(np.median(k_alv_first[col_has_cap])) * min_sp
+                z_alv_top_ref = float(z0) + float(np.median(k_gap2[col_has_cap])) * min_sp
+                max_air_below_c = max(
+                    [acnt for acnt, _, amean, _, _ in air_stats.values() if amean < z_alv_ref],
+                    default=0,
+                )
+                has_valid_sup_sinus = any(
+                    (amax > z_alv_top_ref - min_sp and amean > z_alv_ref)
+                    and (touches_z1 or acnt >= 0.50 * max_air_below_c)
+                    for acnt, _, amean, amax, touches_z1 in air_stats.values()
+                )
+                if has_valid_sup_sinus:
+                    cap_vox = alveolar_bone & col_has_cap[col_id] & (iz_c < k_gap1[col_id])
+                    if bool(cap_vox.any()):
+                        cand_alv = alveolar_bone & (~cap_vox)
+                        if bool(cand_alv.any()):
+                            alveolar_bone = cand_alv
 
             min_bone_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
             np.minimum.at(min_bone_z, col_id[alveolar_bone], z_coord[alveolar_bone])
@@ -695,12 +757,6 @@ def _select_sinus_air_component(
                 and int(sup_counts[lbl]) >= 0.05 * int(counts[lbl - 1])
             ]
             if sup_pool:
-                z0_pad = min(1.5 * max_sp, 0.25 * roi_z_span)
-                z0_touch_set = {
-                    int(lbl_val)
-                    for lbl_val in np.unique(labeled[z_coord <= (float(z0) + z0_pad)])
-                    if int(lbl_val) in cand_set
-                }
                 floored_pool = [
                     lbl
                     for lbl in sup_pool
@@ -711,15 +767,18 @@ def _select_sinus_air_component(
                     sup_pool = floored_pool
                 if len(sup_pool) > 1:
                     # Exclude supra-roof/ethmoid air cells sitting above a second bone roof
-                    # that itself lies above a non-z0-leaking bone-supported antral cavity floor.
+                    # that itself lies above a valid antral anchor (`mean_z >= z0 + 0.32 * span`),
+                    # while NEVER discarding an upper cavity >= 1.8x larger than the lower tier.
                     max_sup_cnt = max(int(counts[lbl - 1]) for lbl in sup_pool)
+                    min_anchor_mean_z = float(z0) + 0.32 * roi_z_span
                     anchor_pool = [
                         lbl
                         for lbl in sup_pool
                         if (lbl not in z0_touch_set)
                         and int(counts[lbl - 1]) >= 0.10 * max_sup_cnt
+                        and air_stats[lbl][2] >= min_anchor_mean_z
                     ]
-                    if len(anchor_pool) > 1:
+                    if anchor_pool:
                         in_sup = np.isin(labeled, anchor_pool)
                         min_sup_air_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
                         np.minimum.at(min_sup_air_z, col_id[in_sup], z_coord[in_sup])
@@ -736,13 +795,23 @@ def _select_sinus_air_component(
                             above_roof = z_coord > (min_roof_dil[col_id] + z_eps)
                             roof_labeled = np.where(above_roof, labeled, 0)
                             roof_counts = np.bincount(roof_labeled.ravel(), minlength=n_comp + 1)
-                            first_tier_pool = [
+                            lower_tier = [
                                 lbl
                                 for lbl in sup_pool
                                 if int(roof_counts[lbl]) < 0.50 * int(counts[lbl - 1])
                             ]
-                            if first_tier_pool:
-                                sup_pool = first_tier_pool
+                            if lower_tier:
+                                max_lower_tier_count = max(
+                                    int(counts[lbl - 1]) for lbl in lower_tier
+                                )
+                                first_tier_pool = [
+                                    lbl
+                                    for lbl in sup_pool
+                                    if int(roof_counts[lbl]) < 0.50 * int(counts[lbl - 1])
+                                    or int(counts[lbl - 1]) >= 1.8 * max_lower_tier_count
+                                ]
+                                if first_tier_pool:
+                                    sup_pool = first_tier_pool
                 pool = sup_pool
             else:
                 bone_mean_z = float(z_coord[alveolar_bone].mean())

@@ -888,73 +888,51 @@ def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float]
     h_img, w_img = int(image.shape[0]), int(image.shape[1])
     max_dim = max(h_img, w_img, 1)
 
-    # PN-6: Clip far off-image int32 endpoints in exact float64 before integer scanline generation
-    # so float32 mantissa exhaustion (e.g. at +-2e9) can never shift the scanline.
+    # PN-6 (AUDIT-V256R2): Single unified exact arbitrary-precision Python integer scanline
+    # across near and far int32 endpoints (zero float64/float32 rounding or int64 overflow),
+    # using Liang-Barsky strictly as an O(1) off-image fast reject for far rays.
     if max(abs(x), abs(y), abs(u), abs(v)) > 4 * max_dim:
-        clipped = _clip_line_liang_barsky(
-            float(x), float(y), float(u), float(v),
-            0.0, float(w_img - 1), 0.0, float(h_img - 1),
-        )
-        if clipped is None:
-            return None
-        cx0, cy0, cx1, cy1, _c0, c1_clipped = clipped
-        # Snap near-integer border hits (e.g. horizontal ray perturbed by 1 px at -2e9 -> 59.99999995 -> 60.0),
-        # while keeping fractional non-integer border intersections (e.g. 27.666667 on slope 3/7) exact in float64!
-        if abs(cx0 - round(cx0)) <= 1e-4:
-            cx0 = float(round(cx0))
-        if abs(cy0 - round(cy0)) <= 1e-4:
-            cy0 = float(round(cy0))
-        if abs(cx1 - round(cx1)) <= 1e-4:
-            cx1 = float(round(cx1))
-        if abs(cy1 - round(cy1)) <= 1e-4:
-            cy1 = float(round(cy1))
-
-        a_f, b_f, size = (cx0, cx1, w_img) if along_x else (cy0, cy1, h_img)
-        if a_f < b_f:
-            start_i = max(int(math.ceil(a_f - 1e-12)), 0)
-            stop_i = min(int(math.floor(b_f + 1e-12)) + (1 if c1_clipped else 0), size)
-            major = np.arange(start_i, stop_i, dtype=np.int64) if start_i < stop_i else np.empty(0, dtype=np.int64)
-        elif a_f > b_f:
-            start_i = min(int(math.floor(a_f + 1e-12)), size - 1)
-            stop_i = max(int(math.ceil(b_f - 1e-12)) - (1 if c1_clipped else 0), -1)
-            major = np.arange(start_i, stop_i, -1, dtype=np.int64) if start_i > stop_i else np.empty(0, dtype=np.int64)
-        else:
-            a_i = int(round(a_f))
-            major = (
-                np.array([a_i], dtype=np.int64)
-                if (c1_clipped and abs(a_f - a_i) <= 1e-4 and 0 <= a_i < size)
-                else np.empty(0, dtype=np.int64)
+        if (
+            _clip_line_liang_barsky(
+                float(x), float(y), float(u), float(v),
+                -1.0, float(w_img), -1.0, float(h_img),
             )
-        if not len(major):
+            is None
+        ):
             return None
-        sx, sy, su, sv = cx0, cy0, cx1, cy1
-        if abs(su - sx) > 1e-12 or abs(sv - sy) > 1e-12:
-            if sv < sy:
-                sx, sy, su, sv = su, sv, sx, sy
-            offset, span = (sx, su - sx) if along_x else (sy, sv - sy)
-            base, rise = (sy, sv - sy) if along_x else (sx, su - sx)
-            delta = (major.astype(np.float64) - offset) * (rise / span)
-            eps_dir = np.where(delta >= 0.0, 1e-11, -1e-11)
-            minor = np.trunc(base + delta + eps_dir).astype(np.int64)
-        else:
-            minor = np.full_like(major, int(round(cy0 if along_x else cx0)))
-    else:
-        a, b, size = (x, u, w_img) if along_x else (y, v, h_img)
-        if a < b:
-            major = np.arange(max(a, 0), min(b, size), dtype=np.int64)
-        else:
-            major = np.arange(min(a, size - 1), max(b, -1), -1, dtype=np.int64)
-        if not len(major):
-            return None
-        if v < y:
-            x, y, u, v = u, v, x, y
-        offset, span = (x, u - x) if along_x else (y, v - y)
-        base, rise = (y, v - y) if along_x else (x, u - x)
-        minor = base + ((major - offset).astype(np.float64) * float(rise) / float(span)).astype(np.int64)
 
-    i, j = (major, minor) if along_x else (minor, major)
-    valid = (i >= 0) & (i < w_img) & (j >= 0) & (j < h_img)
-    i, j = i[valid], j[valid]
+    a, b, size = (x, u, w_img) if along_x else (y, v, h_img)
+    if a < b:
+        lo, hi = max(a, 0), min(b, size)
+        major = np.arange(lo, hi, dtype=np.int64) if lo < hi else np.empty(0, dtype=np.int64)
+    else:
+        hi, lo = min(a, size - 1), max(b, -1)
+        major = np.arange(hi, lo, -1, dtype=np.int64) if hi > lo else np.empty(0, dtype=np.int64)
+    if not len(major):
+        return None
+    if v < y:
+        x, y, u, v = u, v, x, y
+    offset, span = (int(x), int(u - x)) if along_x else (int(y), int(v - y))
+    base, rise = (int(y), int(v - y)) if along_x else (int(x), int(u - x))
+    abs_span = abs(span)
+    other_size = h_img if along_x else w_img
+    keep_maj: list[int] = []
+    keep_min: list[int] = []
+    for m in major.tolist():
+        num = (int(m) - offset) * rise
+        if ((num < 0) ^ (span < 0)) and num != 0:
+            q = -(abs(num) // abs_span)
+        else:
+            q = abs(num) // abs_span
+        val = base + q
+        if 0 <= val < other_size:
+            keep_maj.append(int(m))
+            keep_min.append(int(val))
+    if not keep_maj:
+        return None
+    maj_arr = np.asarray(keep_maj, dtype=np.int64)
+    min_arr = np.asarray(keep_min, dtype=np.int64)
+    i, j = (maj_arr, min_arr) if along_x else (min_arr, maj_arr)
     samples = image[j, i]
     good = samples > (527 if along_x else 749)
     if not good.any():
@@ -2115,47 +2093,39 @@ def render_panoramic(
         return ok.reshape(len(h_vals), n_cols)
 
     cfg_mid = 0.5 * (cfg.z_min_mm + cfg.z_max_mm)
-    vol_z_mid = 0.5 * (vol_z_min + vol_z_max)
+    rel_in_fov_mask = _sheet_in_fov_mask(raw_z_coords)
+    rel_in_fov_frac = float(np.mean(rel_in_fov_mask))
+    world_in_fov_mask = _sheet_in_fov_mask(raw_z_coords - arch_z_ref)
+    world_in_fov_frac = float(np.mean(world_in_fov_mask))
+
     is_dedicated_world_window = (
         abs(arch_z_ref) > 1e-3
         and abs(cfg_mid - arch_z_ref) <= 1e-3
-        and abs(cfg_mid - vol_z_mid) <= 1e-3
-        and cfg.z_min_mm >= vol_z_min - 1e-3
-        and cfg.z_max_mm <= vol_z_max + 1e-3
+        and abs(cfg.z_min_mm + cfg.z_max_mm) > 1e-3
+        and world_in_fov_frac > rel_in_fov_frac + 0.05
     )
 
-    rel_in_fov_mask = _sheet_in_fov_mask(raw_z_coords)
-    rel_in_fov_frac = float(np.mean(rel_in_fov_mask))
-
-    if (
-        cfg.z_min_mm <= 0.0 <= cfg.z_max_mm
-        and not is_dedicated_world_window
-        and rel_in_fov_frac >= (1.0 - _FOV_MAX_HALF_SLAB_CLIP_FRAC + 0.10)
-    ):
+    if cfg.z_min_mm <= 0.0 <= cfg.z_max_mm and not is_dedicated_world_window:
         h_coords = raw_z_coords
         z_coords = arch_z_ref + h_coords
         z_window_mode = "arch_relative"
         center_in_fov = rel_in_fov_mask
-    elif (
-        cfg.z_min_mm <= arch_z_ref <= cfg.z_max_mm
-        and cfg.z_max_mm >= vol_z_min
-        and cfg.z_min_mm <= vol_z_max
+    elif is_dedicated_world_window or (
+        not (cfg.z_min_mm <= 0.0 <= cfg.z_max_mm)
+        and cfg.z_min_mm <= arch_z_ref <= cfg.z_max_mm
+        and world_in_fov_frac >= 0.50
     ):
         z_coords = raw_z_coords
         h_coords = raw_z_coords - arch_z_ref
         z_window_mode = "world_lps"
-        center_in_fov = _sheet_in_fov_mask(h_coords)
+        center_in_fov = world_in_fov_mask
     else:
-        if cfg.z_min_mm <= 0.0 <= cfg.z_max_mm:
-            h_coords = raw_z_coords
-            center_in_fov = rel_in_fov_mask
-        else:
-            h_coords = raw_z_coords - cfg_mid
-            center_in_fov = _sheet_in_fov_mask(h_coords)
+        h_coords = raw_z_coords - cfg_mid
+        center_in_fov = _sheet_in_fov_mask(h_coords)
         z_coords = arch_z_ref + h_coords
         z_window_mode = "arch_relative"
 
-    if float(np.mean(center_in_fov)) < (1.0 - _FOV_MAX_HALF_SLAB_CLIP_FRAC + 0.10):
+    if float(np.mean(center_in_fov)) < 0.50:
         _check_points_in_volume_fov(
             np.vstack([arch_3d + float(h_coords[0]) * bb_3d, arch_3d + float(h_coords[-1]) * bb_3d]),
             inv_aff,

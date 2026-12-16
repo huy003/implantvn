@@ -507,14 +507,15 @@ def test_pn3_pn4_bishop_frame_cross_sections_z_translation_and_fov_clipping() ->
 
 def test_pn5_pn6_pn7_coronal_so3_compare_liang_barsky_int32_and_ulp_column_quantization() -> None:
     """PN-5 (P1), PN-6 (P2), PN-7 (P2): Coronal-vs-axial SO(3) invariance, float64 int32 ray clip, and +-1 ULP grid stability."""
-    # PN-6: Collinear far off-image int32 endpoint (-2e9, 59) matches on-image (0, 60) with 0.0 px shift:
+    # PN-6: Collinear & +-1-px perturbed far off-image int32 endpoints (-2e9) match exact BSR EXE!140d4e2d0 near scanlines:
     img = np.zeros((120, 120), dtype=np.int16)
     for x_i in range(10, 110):
         img[60, x_i] = 600 + (x_i % 10) * 60
     m_on = pano.scan_arch_median(img, (100, 60), (0, 60))
-    m_far = pano.scan_arch_median(img, (100, 60), (-2_000_000_000, 59))
     assert m_on == (57.0, 60.0)
-    assert m_far == m_on
+    assert pano.scan_arch_median(img, (100, 60), (-2_000_000_000, 60)) == m_on
+    assert pano.scan_arch_median(img, (100, 60), (-2_000_000_000, 61)) == pano.scan_arch_median(img, (100, 60), (-100, 61)) == m_on
+    assert pano.scan_arch_median(img, (100, 60), (-2_000_000_000, 59)) == pano.scan_arch_median(img, (100, 60), (-100, 59))
 
     # PN-5: compare_arch_control & _mask_seed_lps on identical physical CBCT_LPS volume in Axial vs Coronal slice order:
     aff_ax = np.array(
@@ -1028,3 +1029,71 @@ def test_audit_v256r_p1_p2_pn1_pn2_pn4_pn6() -> None:
     assert pano.scan_arch_median(img6, (100, 31), (-40, -29)) == pano.scan_arch_median(
         img6, (100, 31), (-1_399_999_900, -599_999_969)
     )
+
+
+def test_audit_v256r2_s2b_atrophic_offset_mandible_and_pn4_pn6() -> None:
+    """AUDIT-V256R2 P0/P1/P2: Atrophic 2mm floor vs 4mm mandible, offset mandible bz_min=2mm, symmetric vol[-15,25] z=5 & tighter-Z vol[-15,22] z=13 +1000Z, steep negative slope -1/5 far ray."""
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    z_ax = (0.0, 0.0, 1.0)
+
+    # 1. P0 S-2b (a): Atrophic 2.0 mm maxillary floor vs thicker 4.0 mm mandible (both disconnected and 3D-bridged)
+    da = np.full((56, 48, 48), 100, np.int16)
+    da[2:10, 6:42, 6:42], da[10:20, 6:42, 6:42], da[20:24, 6:42, 6:42], da[24:, 6:42, 6:42] = 850, -900, 850, -950
+    for bridged in (False, True):
+        da_w = da.copy()
+        if bridged:
+            da_w[10:20, 6:9, 6:9] = 850
+        ga = sinus.segment_sinus_roi(_audit_vol(da_w, aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 24.0)), bone_threshold=500.0, air_threshold=-500.0)
+        assert float(np.nonzero(ga.air_mask)[0].mean() * 0.5) == pytest.approx(18.0, abs=0.25)
+        assert ga.provenance["truncated_sinus"] is True
+        ga_19 = sinus.segment_sinus_roi(_audit_vol(da_w[:40], aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 19.0)), bone_threshold=500.0, air_threshold=-500.0)
+        assert float(np.nonzero(ga_19.air_mask)[0].mean() * 0.5) == pytest.approx(15.5, abs=0.25)
+        assert ga_19.provenance["truncated_sinus"] is True
+        ra = sinus.residual_bone_height(
+            LabelMap(ga.bone_mask, aff), LabelMap(ga.air_mask, aff), _audit_vol(da_w, aff),
+            site_lps=(12.0, 12.0, 9.5), axis_lps=z_ax, error_budget_mm=0.5,
+        )
+        assert ra.provenance["truncated_sinus"] is True
+        assert ra.rbh_mm == pytest.approx(2.0, abs=0.3)
+
+    # 1. P0 S-2b (b): Offset mandible 2.0 mm above z0 (bz_min=2.0 > 1.25) with 3.5 mm maxillary floor (disconnected & bridged)
+    db = np.full((56, 48, 48), 100, np.int16)
+    db[4:8, 6:42, 6:42], db[8:20, 6:42, 6:42], db[20:27, 6:42, 6:42], db[27:, 6:42, 6:42] = 850, -900, 850, -950
+    for bridged in (False, True):
+        db_w = db.copy()
+        if bridged:
+            db_w[8:20, 6:9, 6:9] = 850
+        gb = sinus.segment_sinus_roi(_audit_vol(db_w, aff), ((4.0, 4.0, 0.0), (19.0, 19.0, 24.0)), bone_threshold=500.0, air_threshold=-500.0)
+        assert float(np.nonzero(gb.air_mask)[0].mean() * 0.5) == pytest.approx(18.75, abs=0.25)
+        assert gb.provenance["truncated_sinus"] is True
+        gb_19 = sinus.segment_sinus_roi(_audit_vol(db_w[:40], aff), ((4.0, 4.0, 0.0), (19.0, 19.0, 19.0)), bone_threshold=500.0, air_threshold=-500.0)
+        assert float(np.nonzero(gb_19.air_mask)[0].mean() * 0.5) == pytest.approx(16.25, abs=0.25)
+        assert gb_19.provenance["truncated_sinus"] is True
+
+    # 2. P1 PN-4: Symmetric 81-slice vol Z in [-15, 25] at arch_z=5 AND tighter-Z 75-slice vol Z in [-15, 22] at arch_z=13 under +1000 Z
+    cfg4 = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    aff4 = aff.copy()
+    aff4[:3, 3] = [-32.0, -32.0, -15.0]
+    aff4_s = aff4.copy()
+    aff4_s[2, 3] += 1000.0
+    q = np.linspace(-2.0, 2.0, 11)
+    d81 = np.broadcast_to((0.5 * np.arange(81, dtype=np.float32) - 15.0)[:, None, None], (81, 129, 129)).copy()
+    c5 = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), np.full_like(q, 5.0)]
+    im0 = pano.render_panoramic(_audit_vol(d81, aff4), pano.fit_arch_curve(c5, config=cfg4, volume=_audit_vol(d81, aff4)), config=cfg4)
+    im1 = pano.render_panoramic(_audit_vol(d81, aff4_s), pano.fit_arch_curve(c5 + [0.0, 0.0, 1000.0], config=cfg4, volume=_audit_vol(d81, aff4_s)), config=cfg4)
+    assert im0.provenance["z_window_mode"] == im1.provenance["z_window_mode"] == "arch_relative"
+    assert float(np.max(np.abs(im0.image - im1.image))) == 0.0
+
+    d75 = d81[:75]
+    c13 = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), np.full_like(q, 13.0)]
+    im13_0 = pano.render_panoramic(_audit_vol(d75, aff4), pano.fit_arch_curve(c13, config=cfg4, volume=_audit_vol(d75, aff4)), config=cfg4)
+    im13_1 = pano.render_panoramic(_audit_vol(d75, aff4_s), pano.fit_arch_curve(c13 + [0.0, 0.0, 1000.0], config=cfg4, volume=_audit_vol(d75, aff4_s)), config=cfg4)
+    assert im13_0.provenance["z_window_mode"] == im13_1.provenance["z_window_mode"] == "arch_relative"
+    assert float(np.max(np.abs(im13_0.image - im13_1.image))) == 0.0
+
+    # 3. P2 PN-6: Steep negative slope -1/5 from (60, 10) to (38, 120) vs (60 - 2e8, 10 + 1e9)
+    img_neg = np.zeros((120, 120), dtype=np.int16)
+    for yv in range(10, 120):
+        img_neg[yv, 60 + int((yv - 10) * (-22.0) / 110.0)] = 1600 if ((yv - 10) % 5 == 0 and yv > 10) else 900
+    assert pano.scan_arch_median(img_neg, (60, 10), (38, 120)) == (49.0, 65.0)
+    assert pano.scan_arch_median(img_neg, (60, 10), (60 - 200_000_000, 10 + 1_000_000_000)) == (49.0, 65.0)
