@@ -79,7 +79,10 @@ class ProstheticStepError(RuntimeError):
 def _positive(name_vi: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_, str, bytes)) or value is None:
         raise ProstheticStepError(f"{name_vi}: cần số > 0 (bắt buộc, không có mặc định)")
-    x = float(value)
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ProstheticStepError(f"{name_vi}: cần số > 0 (bắt buộc, không có mặc định), nhận {value!r}") from exc
     if not math.isfinite(x) or x <= 0.0:
         raise ProstheticStepError(f"{name_vi}: cần số > 0 (bắt buộc, không có mặc định), nhận {value!r}")
     return x
@@ -665,7 +668,12 @@ def draft_print_model(vertices_lps, faces, wall_mm, *, smooth_iterations=1, deci
 
 _ALLOWED_CONTACT_STATUSES = ("PASS", "FAIL", "UNKNOWN")
 _ALLOWED_CHANNEL_STATUSES = ("PASS", "FAIL")
-_ALLOWED_EMERGENCE_ZONES = ("occlusal_cingulum", "facial_incisal_risk", "UNKNOWN")
+_ALLOWED_EMERGENCE_ZONES = (
+    "occlusal_cingulum",
+    "facial_incisal_risk",
+    "non_occlusal_lateral_or_cervical",
+    "UNKNOWN",
+)
 
 
 def _qc_strict_token(value: Any, allowed: Tuple[str, ...], field_name: str) -> str:
@@ -693,7 +701,10 @@ def _qc_strict_float(value: Any, field_name: str, *, allow_none: bool = False) -
             raise ProstheticStepError(f"{field_name}: không chấp nhận bool")
     if not isinstance(value, (int, float, np.integer, np.floating)):
         raise ProstheticStepError(f"{field_name}: cần số thực hữu hạn")
-    out = float(value)
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ProstheticStepError(f"{field_name}: cần số thực hữu hạn (tràn số/không hợp lệ)") from exc
     if not math.isfinite(out):
         raise ProstheticStepError(f"{field_name}: phải hữu hạn (từ chối NaN/Inf)")
     return 0.0 if out == 0.0 else out
@@ -736,13 +747,53 @@ def _qc_strict_vec3(value: Any, field_name: str) -> List[float]:
     return coords
 
 
-def _qc_validate_distance_array(arr: Any, field_name: str, expected_len: int) -> None:
+def _qc_validate_distance_array(
+    arr: Any, field_name: str, expected_len: int, *, require_nonneg: bool = False
+) -> Optional[np.ndarray]:
     if arr is None:
-        return
+        return None
     if not isinstance(arr, np.ndarray) or arr.dtype == np.dtype(bool) or arr.dtype.kind not in "fiu":
         raise ProstheticStepError(f"{field_name}: mảng khoảng cách không hợp lệ")
     if arr.ndim != 1 or len(arr) != expected_len or not np.all(np.isfinite(arr)):
         raise ProstheticStepError(f"{field_name}: mảng khoảng cách không khớp số đỉnh hoặc chứa NaN/Inf")
+    vals = arr.astype(np.float64, copy=False)
+    if require_nonneg and bool(np.any(vals < 0.0)):
+        raise ProstheticStepError(f"{field_name}: mảng khoảng cách không dấu không được âm")
+    return vals
+
+
+def _qc_verify_contact_context(
+    name: str,
+    ctx_status: str,
+    min_clr: Optional[float],
+    pen_area: Optional[float],
+    contact_area: Optional[float],
+    signed_arr: Optional[np.ndarray],
+    unsigned_arr: Optional[np.ndarray],
+    band: List[float],
+    pen_tol: float,
+) -> None:
+    fields = (min_clr, pen_area, contact_area, signed_arr, unsigned_arr)
+    if ctx_status == "UNKNOWN":
+        if any(f is not None for f in fields):
+            raise ProstheticStepError(f"contact_map.{name}: trạng thái UNKNOWN nhưng có số đo khác None")
+        return
+    if any(f is None for f in fields):
+        raise ProstheticStepError(f"contact_map.{name}: trạng thái {ctx_status} nhưng thiếu số đo/mảng khoảng cách")
+    assert min_clr is not None and pen_area is not None and contact_area is not None
+    assert signed_arr is not None and unsigned_arr is not None
+    if not np.allclose(unsigned_arr, np.abs(signed_arr), atol=1e-9, rtol=1e-9):
+        raise ProstheticStepError(f"contact_map.{name}: mảng không dấu mâu thuẫn |mảng có dấu|")
+    arr_min = float(np.min(signed_arr))
+    if abs(min_clr - arr_min) > 1e-9:
+        raise ProstheticStepError(f"contact_map.{name}: min_clearance mâu thuẫn mảng khoảng cách")
+    lo, hi = band
+    expected_pass = (min_clr >= -pen_tol) and (pen_area == 0.0) and (lo <= min_clr <= hi)
+    expected_status = "PASS" if expected_pass else "FAIL"
+    if ctx_status != expected_status:
+        raise ProstheticStepError(
+            f"contact_map.{name}: trạng thái {ctx_status!r} mâu thuẫn số đo (kỳ vọng {expected_status!r})"
+        )
 
 
 def prosthetic_contact_and_channel_qc(
@@ -752,16 +803,17 @@ def prosthetic_contact_and_channel_qc(
     """Tạo tóm tắt QC tiếp xúc phục hình + kênh vít không PHI (``ESTIMATED`` / ``draft_ai``).
 
     - Thuần hàm đọc: KHÔNG bao giờ thay đổi ``ReviewGraph`` hay tự duyệt bước.
-    - Từ chối nghiêm ngặt (fail-closed -> :class:`ProstheticStepError`) với ``bool``/``np.bool_`` trong
-      trường số, ``NaN``/``Inf``, ``str`` subclass (``EvilStr``), hoặc đối tượng sai kiểu.
+    - Yêu cầu đúng kiểu runtime (``type(x) is ...``) và kiểm chéo toàn diện mọi cờ/số đo con
+      (fail-closed -> :class:`ProstheticStepError`) với ``bool``/``np.bool_`` trong trường số,
+      ``NaN``/``Inf``, ``str`` subclass (``EvilStr``), hoặc struct giả mạo/mâu thuẫn.
     - Đảm bảo JSON hợp lệ với ``allow_nan=False`` và luôn gắn ``requires_doctor_confirmation=True``.
     """
     contact_payload: Optional[Dict[str, Any]] = None
     channel_payload: Optional[Dict[str, Any]] = None
 
     if contact_map is not None:
-        if not isinstance(contact_map, ProstheticContactMap):
-            raise ProstheticStepError("contact_map phải là ProstheticContactMap hoặc None")
+        if type(contact_map) is not ProstheticContactMap:
+            raise ProstheticStepError("contact_map phải có đúng kiểu runtime ProstheticContactMap hoặc None")
         _qc_strict_token(contact_map.frame, ("CBCT_LPS",), "contact_map.frame")
         c_status = _qc_strict_token(contact_map.status, _ALLOWED_CONTACT_STATUSES, "contact_map.status")
         occ_status = _qc_strict_token(contact_map.occlusal_status, _ALLOWED_CONTACT_STATUSES, "contact_map.occlusal_status")
@@ -773,15 +825,12 @@ def prosthetic_contact_and_channel_qc(
         if n_verts < 3 or n_faces < 1:
             raise ProstheticStepError("contact_map: số đỉnh/mặt mão không hợp lệ")
 
-        for attr_name in (
-            "occlusal_signed_distances_mm",
-            "occlusal_unsigned_distances_mm",
-            "mesial_signed_distances_mm",
-            "mesial_unsigned_distances_mm",
-            "distal_signed_distances_mm",
-            "distal_unsigned_distances_mm",
-        ):
-            _qc_validate_distance_array(getattr(contact_map, attr_name), f"contact_map.{attr_name}", n_verts)
+        occ_sd = _qc_validate_distance_array(contact_map.occlusal_signed_distances_mm, "contact_map.occlusal_signed_distances_mm", n_verts)
+        occ_ud = _qc_validate_distance_array(contact_map.occlusal_unsigned_distances_mm, "contact_map.occlusal_unsigned_distances_mm", n_verts, require_nonneg=True)
+        mes_sd = _qc_validate_distance_array(contact_map.mesial_signed_distances_mm, "contact_map.mesial_signed_distances_mm", n_verts)
+        mes_ud = _qc_validate_distance_array(contact_map.mesial_unsigned_distances_mm, "contact_map.mesial_unsigned_distances_mm", n_verts, require_nonneg=True)
+        dis_sd = _qc_validate_distance_array(contact_map.distal_signed_distances_mm, "contact_map.distal_signed_distances_mm", n_verts)
+        dis_ud = _qc_validate_distance_array(contact_map.distal_unsigned_distances_mm, "contact_map.distal_unsigned_distances_mm", n_verts, require_nonneg=True)
 
         pen_tol = _qc_strict_float(contact_map.penetration_tol_mm, "contact_map.penetration_tol_mm")
         assert pen_tol is not None
@@ -811,6 +860,17 @@ def prosthetic_contact_and_channel_qc(
         ):
             if area_val is not None and area_val < 0.0:
                 raise ProstheticStepError(f"contact_map.{area_name}: diện tích phải >= 0")
+
+        _qc_verify_contact_context("occlusal", occ_status, min_occ, occ_pen_area, occ_contact_area, occ_sd, occ_ud, occ_band, pen_tol)
+        _qc_verify_contact_context("mesial", mes_status, min_mes, mes_pen_area, mes_contact_area, mes_sd, mes_ud, prox_band, pen_tol)
+        _qc_verify_contact_context("distal", dis_status, min_dis, dis_pen_area, dis_contact_area, dis_sd, dis_ud, prox_band, pen_tol)
+
+        evaluated_ctx = [st for st in (occ_status, mes_status, dis_status) if st != "UNKNOWN"]
+        expected_c_status = "UNKNOWN" if not evaluated_ctx else ("FAIL" if "FAIL" in evaluated_ctx else "PASS")
+        if c_status != expected_c_status:
+            raise ProstheticStepError(
+                f"contact_map.status={c_status!r} mâu thuẫn các ngữ cảnh con (kỳ vọng {expected_c_status!r})"
+            )
 
         omitted: List[str] = []
         if occ_status == "UNKNOWN":
@@ -843,8 +903,8 @@ def prosthetic_contact_and_channel_qc(
         }
 
     if channel_qc is not None:
-        if not isinstance(channel_qc, ScrewChannelEmergenceQC):
-            raise ProstheticStepError("channel_qc phải là ScrewChannelEmergenceQC hoặc None")
+        if type(channel_qc) is not ScrewChannelEmergenceQC:
+            raise ProstheticStepError("channel_qc phải có đúng kiểu runtime ScrewChannelEmergenceQC hoặc None")
         _qc_strict_token(channel_qc.frame, ("CBCT_LPS",), "channel_qc.frame")
         ch_status = _qc_strict_token(channel_qc.status, _ALLOWED_CHANNEL_STATUSES, "channel_qc.status")
         zone = _qc_strict_token(channel_qc.emergence_zone, _ALLOWED_EMERGENCE_ZONES, "channel_qc.emergence_zone")
@@ -866,6 +926,32 @@ def prosthetic_contact_and_channel_qc(
             raise ProstheticStepError("channel_qc: ngưỡng/khoảng cách kênh vít ngoài miền hợp lệ")
         if ang_deg < 0.0 or ang_deg > 180.0 or outer_clr < 0.0:
             raise ProstheticStepError("channel_qc: góc lệch hoặc khoảng cách ngoài không hợp lệ")
+
+        # Cross-field consistency checks (P1-1: never allow forged/contradictory PASS).
+        if ang_ok != (ang_deg <= max_ang):
+            raise ProstheticStepError("channel_qc: angulation_ok mâu thuẫn angulation_deg <= max_angulation_deg")
+        if (outer_clr <= ch_rad) and (not lat_perf):
+            raise ProstheticStepError("channel_qc: outer_radial_clearance_mm <= channel_radius_mm nhưng lateral_wall_perforation=False")
+        if min_wall > (outer_clr - ch_rad) + 1e-9:
+            raise ProstheticStepError("channel_qc: min_wall_thickness_mm vượt outer_radial_clearance_mm - channel_radius_mm")
+        if lat_perf and min_wall > 0.0:
+            raise ProstheticStepError("channel_qc: lateral_wall_perforation=True nhưng min_wall_thickness_mm > 0")
+        if (not lat_perf) and (min_wall <= 0.0):
+            raise ProstheticStepError("channel_qc: min_wall_thickness_mm <= 0 nhưng lateral_wall_perforation=False")
+        expected_wall_ok = (not lat_perf) and (min_wall >= req_wall)
+        if wall_ok != expected_wall_ok:
+            raise ProstheticStepError("channel_qc: wall_thickness_ok mâu thuẫn độ dày thành/thủng thành bên")
+        if (ang_deg >= 90.0 or lat_perf) and zone == "occlusal_cingulum":
+            raise ProstheticStepError("channel_qc: không thể phân loại occlusal_cingulum khi góc >= 90° hoặc thủng thành bên")
+        expected_ch_status = (
+            "PASS"
+            if (ang_ok and wall_ok and (not lat_perf) and (ang_deg < 90.0) and zone == "occlusal_cingulum")
+            else "FAIL"
+        )
+        if ch_status != expected_ch_status:
+            raise ProstheticStepError(
+                f"channel_qc.status={ch_status!r} mâu thuẫn các cờ/số đo kênh vít (kỳ vọng {expected_ch_status!r})"
+            )
 
         channel_payload = {
             "status": ch_status,

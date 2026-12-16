@@ -39,7 +39,7 @@ for _p in (str(REPO_ROOT), str(SLICER_EXT)):
         sys.path.insert(0, _p)
 
 import ivn  # noqa: E402
-from ivn.crown import CrownError  # noqa: E402
+from ivn.crown import CrownError, VirtualCrownSpec, generate_virtual_crown  # noqa: E402
 from ivn.crown_axis import (  # noqa: E402
     CrownAxisError,
     ScrewChannelEmergenceQC,
@@ -1271,3 +1271,351 @@ def test_32_contact_map_subdivided_crown_interior_vertex_penetration_in_equal_wi
     assert res.min_occlusal_clearance_mm == pytest.approx(-0.2, abs=1e-12)
     assert res.occlusal_penetration_area_mm2 == pytest.approx(4.0, abs=1e-12)
     assert res.status == "FAIL"
+
+
+# ===========================================================================
+# 4. R2 Regression Closures for AUDIT-V288 (P0-1, P0-2, P1-1..P1-3, P2-1..P2-2)
+# ===========================================================================
+
+
+def _make_flared_neck_crown(
+    r_neck: float = 1.4,
+    r_body: float = 5.0,
+    z_neck: float = 0.0,
+    z_flare_top: float = 2.5,
+    z_top: float = 8.0,
+    sides: int = 64,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed crown with 55-deg flared cervical neck (r=1.4 -> 5.0) + vertical body + flat caps."""
+    ang = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(ang), np.sin(ang)
+    ring0 = np.column_stack([r_neck * ca, r_neck * sa, np.full(sides, z_neck)])
+    ring1 = np.column_stack([r_body * ca, r_body * sa, np.full(sides, z_flare_top)])
+    ring2 = np.column_stack([r_body * ca, r_body * sa, np.full(sides, z_top)])
+    bot_c = np.array([[0.0, 0.0, z_neck]])
+    top_c = np.array([[0.0, 0.0, z_top]])
+    v = np.vstack([ring0, ring1, ring2, bot_c, top_c])
+    ib, it = 3 * sides, 3 * sides + 1
+    faces = []
+    for k in range(sides):
+        kn = (k + 1) % sides
+        # Flat bottom disk (-z)
+        faces.append([ib, kn, k])
+        # Flared 55-deg cervical neck (outward & downward)
+        faces.append([k, kn, sides + kn])
+        faces.append([k, sides + kn, sides + k])
+        # Vertical body wall
+        faces.append([sides + k, sides + kn, 2 * sides + kn])
+        faces.append([sides + k, 2 * sides + kn, 2 * sides + k])
+        # Flat top cap (+z)
+        faces.append([it, 2 * sides + k, 2 * sides + kn])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def test_33_p0_1_subcrestal_solid_open_virtual_and_hollow_lateral_perforation_fail() -> None:
+    # (a) Exact AUDIT-V288 P0-1 repro: subcrestal solid box [-5,5]^2 x [4,12] tilted 38 deg -> +y wall exit
+    box_sub = make_box((-5.0, -5.0, 4.0), (5.0, 5.0, 12.0))
+    ang38 = math.radians(38.0)
+    qc_solid = evaluate_screw_channel_emergence(
+        box_sub,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, math.sin(ang38), math.cos(ang38)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=45.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_solid.exit_point_lps == pytest.approx((0.0, 5.0, 5.0 / math.tan(ang38)), abs=1e-10)
+    assert qc_solid.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_solid.min_wall_thickness_mm == pytest.approx(-1.2, abs=1e-12)
+    assert qc_solid.lateral_wall_perforation is True
+    assert qc_solid.emergence_zone == "non_occlusal_lateral_or_cervical"
+    assert qc_solid.status == "FAIL"
+
+    # (b) Bottomless open single-shell box tilted 38 deg -> MUST also FAIL with outer_clr=0
+    v_open, f_open = box_sub
+    open_box = (v_open, f_open[2:])  # drop bottom faces [0,2,1],[0,3,2]
+    qc_open = evaluate_screw_channel_emergence(
+        open_box,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, math.sin(ang38), math.cos(ang38)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=45.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_open.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_open.lateral_wall_perforation is True
+    assert qc_open.status == "FAIL"
+
+    # (c) generate_virtual_crown(46, (0,0,8), (0,0,-1), 8,8,8) tilted 40 deg -> lateral perforation FAIL
+    vcrown = generate_virtual_crown(
+        VirtualCrownSpec(site_fdi=46, center_lps=(0.0, 0.0, 8.0), axis_lps=(0.0, 0.0, -1.0),
+                         buccolingual_mm=8.0, mesiodistal_mm=8.0, height_mm=8.0)
+    )
+    ang40 = math.radians(40.0)
+    qc_vc = evaluate_screw_channel_emergence(
+        vcrown,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, math.sin(ang40), math.cos(ang40)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=45.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_vc.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_vc.lateral_wall_perforation is True
+    assert qc_vc.status == "FAIL"
+
+    # (d) Subcrestal hollow box o=5, i=1.5, z=[4,12] tilted 42 deg -> lateral perforation FAIL
+    hollow_sub = make_hollow_box(outer_half_xy=5.0, inner_half_xy=1.5, z0=4.0, z_cavity_top=10.0, z_outer_top=12.0)
+    ang42 = math.radians(42.0)
+    qc_h = evaluate_screw_channel_emergence(
+        hollow_sub,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, math.sin(ang42), math.cos(ang42)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=45.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_h.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_h.lateral_wall_perforation is True
+    assert qc_h.status == "FAIL"
+
+    # (e) Subcrestal solid box tilted 20 deg (ray still exits TOP z=12, but cylinder edge hits +y wall!)
+    ang20 = math.radians(20.0)
+    qc_20 = evaluate_screw_channel_emergence(
+        box_sub,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, math.sin(ang20), math.cos(ang20)),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=45.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    expected_clr = abs(5.0 * math.cos(ang20) - 12.0 * math.sin(ang20))
+    assert qc_20.outer_radial_clearance_mm == pytest.approx(expected_clr, abs=1e-12)
+    assert qc_20.min_wall_thickness_mm == pytest.approx(expected_clr - 1.2, abs=1e-12)
+    assert qc_20.lateral_wall_perforation is True
+    assert qc_20.status == "FAIL"
+
+
+def test_34_p0_2_sloped_55deg_cervical_neck_perforation_detected() -> None:
+    sides = 64
+    flared = _make_flared_neck_crown(r_neck=1.4, r_body=5.0, z_neck=0.0, z_flare_top=2.5, z_top=8.0, sides=sides)
+    expected_neck_r = 1.4 * math.cos(math.pi / sides)
+    qc = evaluate_screw_channel_emergence(
+        flared,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.5,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=0.5,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc.outer_radial_clearance_mm == pytest.approx(expected_neck_r, abs=1e-12)
+    assert qc.min_wall_thickness_mm <= -0.10
+    assert qc.lateral_wall_perforation is True
+    assert qc.wall_thickness_ok is False
+    assert qc.emergence_zone != "occlusal_cingulum"
+    assert qc.status == "FAIL"
+
+
+def test_35_p1_1_logic_qc_rejects_subclasses_and_contradictory_forged_structs() -> None:
+    cm = _sample_pass_contact_map()
+    ch = _sample_pass_channel_qc()
+
+    # Exact runtime type required (subclasses rejected)
+    class FakeContactMap(ProstheticContactMap):
+        pass
+
+    class FakeChannelQC(ScrewChannelEmergenceQC):
+        pass
+
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(contact_map=FakeContactMap(**cm.__dict__))
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(channel_qc=FakeChannelQC(**ch.__dict__))
+
+    # Forged contact_map contradictions
+    for forged_cm in (
+        replace(cm, status="PASS", occlusal_status="FAIL"),
+        replace(cm, min_occlusal_clearance_mm=-5.0, occlusal_penetration_area_mm2=25.0, status="PASS", occlusal_status="PASS"),
+        replace(cm, occlusal_unsigned_distances_mm=np.full(cm.n_crown_vertices, -2.0)),
+        replace(cm, occlusal_signed_distances_mm=np.full(cm.n_crown_vertices, -0.5)),
+        replace(cm, mesial_status="UNKNOWN", min_mesial_clearance_mm=0.1),
+        replace(cm, occlusal_status="PASS", occlusal_penetration_area_mm2=1.0),
+    ):
+        with pytest.raises(ProstheticStepError):
+            prosthetic_contact_and_channel_qc(contact_map=forged_cm)
+
+    # Forged channel_qc contradictions
+    for forged_ch in (
+        replace(ch, status="PASS", lateral_wall_perforation=True),
+        replace(ch, status="PASS", angulation_ok=False),
+        replace(ch, status="PASS", wall_thickness_ok=False),
+        replace(ch, status="PASS", emergence_zone="facial_incisal_risk"),
+        replace(ch, status="PASS", angulation_deg=85.0, max_angulation_deg=20.0, angulation_ok=True),
+        replace(ch, status="PASS", min_wall_thickness_mm=-2.0, required_min_wall_thickness_mm=1.0, wall_thickness_ok=True),
+        replace(ch, status="PASS", outer_radial_clearance_mm=1.0, channel_radius_mm=1.2, lateral_wall_perforation=False),
+        replace(ch, status="PASS", angulation_deg=180.0, max_angulation_deg=180.0, angulation_ok=True),
+        replace(ch, status="FAIL", angulation_ok=True, wall_thickness_ok=True, lateral_wall_perforation=False, emergence_zone="occlusal_cingulum"),
+    ):
+        with pytest.raises(ProstheticStepError):
+            prosthetic_contact_and_channel_qc(channel_qc=forged_ch)
+
+
+def test_36_p1_2_clip_triangles_forward_halfspace_no_extrapolation_near_zero() -> None:
+    # Exact AUDIT-V288 P1-2 repro: bottom vertices perturbed by -0.999999e-12 / -1.000001e-12 around z=0
+    v, f = make_box((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    v = v.copy()
+    v[0, 2] = -0.999999e-12
+    v[1, 2] = -1.000001e-12
+    v[2, 2] = -0.999999e-12
+    v[3, 2] = -1.000001e-12
+    qc = evaluate_screw_channel_emergence(
+        (v, f),
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.2,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+    )
+    assert qc.outer_radial_clearance_mm == pytest.approx(4.0, abs=1e-10)
+    assert qc.min_wall_thickness_mm == pytest.approx(2.8, abs=1e-10)
+    assert qc.status == "PASS"
+
+
+def test_37_p1_3_reversed_180deg_and_90deg_mesial_never_occlusal_or_pass() -> None:
+    box = make_box((-5.0, -5.0, 0.0), (5.0, 5.0, 10.0))
+    # 180 deg reversed cervical exit (both with buccal_dir and with buccal_dir=None)
+    for bdir in ((1.0, 0.0, 0.0), None):
+        qc_180 = evaluate_screw_channel_emergence(
+            box,
+            implant_platform_lps=(0.0, 0.0, 5.0),
+            implant_axis_lps=(0.0, 0.0, -1.0),
+            crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+            channel_radius_mm=1.0,
+            max_angulation_deg=180.0,
+            min_wall_thickness_mm=0.5,
+            buccal_dir_lps=bdir,
+        )
+        assert qc_180.angulation_deg == pytest.approx(180.0, abs=1e-12)
+        assert qc_180.lateral_wall_perforation is True
+        assert qc_180.emergence_zone == "non_occlusal_lateral_or_cervical"
+        assert qc_180.status == "FAIL"
+        summary_180 = prosthetic_contact_and_channel_qc(channel_qc=qc_180)
+        assert summary_180["status"] == "FAIL"
+
+    # 90 deg mesial lateral perforation
+    qc_90 = evaluate_screw_channel_emergence(
+        box,
+        implant_platform_lps=(0.0, 0.0, 5.0),
+        implant_axis_lps=(0.0, 1.0, 0.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=120.0,
+        min_wall_thickness_mm=0.5,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc_90.angulation_deg == pytest.approx(90.0, abs=1e-12)
+    assert qc_90.lateral_wall_perforation is True
+    assert qc_90.emergence_zone == "non_occlusal_lateral_or_cervical"
+    assert qc_90.status == "FAIL"
+
+
+def test_38_p2_1_huge_int_10_pow_400_raises_domain_errors_not_overflow_or_type() -> None:
+    huge = 10 ** 400
+    box = make_box((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    with pytest.raises(CrownEvalError):
+        compute_prosthetic_contact_map(
+            box,
+            occlusal_contact_band_mm=(0.0, huge),
+            interproximal_contact_band_mm=(0.0, 0.2),
+        )
+    with pytest.raises(CrownEvalError):
+        compute_prosthetic_contact_map(
+            box,
+            occlusal_contact_band_mm=(0.0, 0.2),
+            interproximal_contact_band_mm=(0.0, 0.2),
+            penetration_tol_mm=huge,
+        )
+    with pytest.raises(CrownAxisError):
+        evaluate_screw_channel_emergence(
+            box,
+            implant_platform_lps=(0.0, 0.0, 0.0),
+            implant_axis_lps=(0.0, 0.0, 1.0),
+            crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+            channel_radius_mm=huge,
+            max_angulation_deg=20.0,
+            min_wall_thickness_mm=1.0,
+        )
+    cm = _sample_pass_contact_map()
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(contact_map=replace(cm, penetration_tol_mm=huge))
+
+
+def test_39_p2_2_inverted_tibase_antagonist_rejected_and_orphan_crown_vertex_ignored() -> None:
+    # (a) Inverted closed CrownTiBaseResult (volume < 0) rejected as crown or antagonist
+    v, f = make_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0))
+    tb_inverted = CrownTiBaseResult(
+        vertices_lps=v,
+        faces=f[:, ::-1],
+        backend="sdf",
+        iso_method="marching_tets",
+        spacing_mm=0.2,
+        n_components=1,
+        closed=True,
+        euler=2,
+        volume_mm3=-8.0,
+        crown_volume_mm3=-8.0,
+        removed_by_channel_mm3=0.0,
+        chimney={},
+        ops=(),
+        verification={},
+        warnings=(),
+        timings_s={},
+    )
+    valid_crown = make_box((0.0, 0.0, 2.5), (2.0, 2.0, 4.5))
+    with pytest.raises(CrownEvalError):
+        compute_prosthetic_contact_map(
+            valid_crown,
+            antagonist_mesh=tb_inverted,
+            occlusal_contact_band_mm=(0.0, 1.0),
+            interproximal_contact_band_mm=(0.0, 1.0),
+        )
+    with pytest.raises(CrownEvalError):
+        compute_prosthetic_contact_map(
+            tb_inverted,
+            antagonist_mesh=valid_crown,
+            occlusal_contact_band_mm=(0.0, 1.0),
+            interproximal_contact_band_mm=(0.0, 1.0),
+        )
+
+    # (b) Unreferenced orphan vertex inside antagonist must NOT corrupt min_occlusal_clearance_mm
+    v_crown, f_crown = make_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0))
+    # Append an orphan vertex at (1.0, 1.0, 3.0) deep inside antagonist [0,2]^2 x [2.5, 4.5]
+    v_with_orphan = np.vstack([v_crown, [[1.0, 1.0, 3.0]]])
+    antag = make_box((-1.0, -1.0, 2.5), (3.0, 3.0, 4.5))
+    res = compute_prosthetic_contact_map(
+        (v_with_orphan, f_crown),
+        antagonist_mesh=antag,
+        occlusal_contact_band_mm=(0.0, 1.0),
+        interproximal_contact_band_mm=(0.0, 1.0),
+    )
+    assert res.n_crown_vertices == 8
+    assert res.occlusal_signed_distances_mm is not None and len(res.occlusal_signed_distances_mm) == 8
+    assert res.min_occlusal_clearance_mm == pytest.approx(0.5, abs=1e-12)
+    assert res.occlusal_penetration_area_mm2 == pytest.approx(0.0, abs=1e-12)
+    assert res.status == "PASS"
+    # Must also pass strict cross-field readout validation
+    out = prosthetic_contact_and_channel_qc(contact_map=res)
+    assert out["status"] == "PASS"

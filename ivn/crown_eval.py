@@ -107,9 +107,15 @@ def check_generated_crown(size_xyz_mm, center_lps, reference_center_lps) -> Crow
 
 
 def _number(value, name):
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not np.isfinite(value):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise CrownEvalError(f"{name} must be a finite real number")
-    return float(value)
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownEvalError(f"{name} must be a finite real number") from exc
+    if not math.isfinite(out):
+        raise CrownEvalError(f"{name} must be a finite real number")
+    return out
 
 
 @dataclass(frozen=True)
@@ -666,8 +672,11 @@ def _validate_contact_map_mesh(mesh, role: str) -> tuple[np.ndarray, np.ndarray,
         raise CrownEvalError(f"{role} vertices must have finite numeric shape (N>=3, 3)")
     if f_arr.dtype == object or f_arr.dtype.kind not in "iu" or f_arr.ndim != 2 or f_arr.shape[1] != 3 or f_arr.shape[0] < 1:
         raise CrownEvalError(f"{role} faces must have integer shape (M>=1, 3)")
-    v = np.ascontiguousarray(v_arr, dtype=np.float64)
-    f = np.ascontiguousarray(f_arr, dtype=np.int64)
+    try:
+        v = np.ascontiguousarray(v_arr, dtype=np.float64)
+        f = np.ascontiguousarray(f_arr, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownEvalError(f"Invalid {role} mesh numeric values") from exc
     if not np.all(np.isfinite(v)):
         raise CrownEvalError(f"{role} vertices must be finite")
     if int(f.min()) < 0 or int(f.max()) >= len(v):
@@ -679,7 +688,7 @@ def _validate_contact_map_mesh(mesh, role: str) -> tuple[np.ndarray, np.ndarray,
         raise CrownEvalError(f"Invalid {role} surface: {exc}") from exc
     if not qc["ok"] or report.n_nonmanifold_vertices > 0 or not report.is_oriented:
         raise CrownEvalError(f"Invalid {role} surface topology or orientation")
-    if report.is_watertight and not is_tibase:
+    if report.is_watertight:
         if len(f) < 4:
             raise CrownEvalError(f"{role} closed mesh has fewer than 4 faces")
         e01 = f[:, [0, 1]]
@@ -970,8 +979,12 @@ def compute_prosthetic_contact_map(
     if pen_tol < 0.0:
         raise CrownEvalError(f"penetration_tol_mm must be >= 0, got {pen_tol!r}")
 
-    crown_v, crown_f, _ = _validate_contact_map_mesh(crown_mesh, "crown")
-    # Shift all meshes by the crown vertex mean (SE(3)-equivariant) to eliminate
+    crown_v_all, crown_f_all, _ = _validate_contact_map_mesh(crown_mesh, "crown")
+    # Measure strictly on vertices actually referenced by crown faces (ignore unreferenced orphan vertices).
+    used_v, inv_f = np.unique(crown_f_all, return_inverse=True)
+    crown_v = np.ascontiguousarray(crown_v_all[used_v], dtype=np.float64)
+    crown_f = np.ascontiguousarray(inv_f.reshape(-1, 3), dtype=np.int64)
+    # Shift all meshes by the referenced crown vertex mean (SE(3)-equivariant) to eliminate
     # catastrophic cancellation at large world translations (e.g. ||t|| = 1000 mm).
     origin = crown_v.mean(axis=0)
     crown_local = np.ascontiguousarray(crown_v - origin, dtype=np.float64)

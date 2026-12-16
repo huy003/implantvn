@@ -55,9 +55,12 @@ class CrownAxisError(CrownError, ValueError):
 
 
 def _finite_pos(value: object, name: str, *, upper: float | None = None, upper_open: bool = True) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise CrownAxisError(f"{name}: phải là số thực, nhận {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownAxisError(f"{name}: phải là số hữu hạn > 0, nhận {value!r}") from exc
     if not math.isfinite(v) or v <= 0.0:
         raise CrownAxisError(f"{name}: phải là số hữu hạn > 0, nhận {value!r}")
     if upper is not None and (v >= upper if upper_open else v > upper):
@@ -311,7 +314,9 @@ def estimate_crown_axis(
 # V2-88 (BSP-M7): Deterministic SE(3)-invariant screw-channel emergence QC
 # ---------------------------------------------------------------------------
 
-_LATERAL_COS_CUTOFF = math.cos(math.radians(45.0))
+_OCCLUSAL_EXIT_COS = math.cos(math.radians(45.0))
+_OCCLUSAL_CAP_NORMAL_COS = math.cos(math.radians(35.0))
+_OCCLUSAL_CAP_DIHEDRAL_COS = math.cos(math.radians(25.0))
 _RAY_EDGE_TOL = 1e-9
 _RAY_MIN_T = 1e-9
 _RAY_DET_REL_TOL = 1e-12
@@ -351,7 +356,10 @@ def _strict_pos_real(
             raise CrownAxisError(f"{name}: bool is not allowed")
     if not isinstance(value, (int, float, np.integer, np.floating)):
         raise CrownAxisError(f"{name}: must be a finite real number > 0, got {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownAxisError(f"{name}: must be finite > 0, got {value!r}") from exc
     if not math.isfinite(v) or v <= 0.0:
         raise CrownAxisError(f"{name}: must be finite > 0, got {value!r}")
     if upper is not None and (v >= upper if upper_open else v > upper):
@@ -366,11 +374,14 @@ def _strict_vec3(value: object, name: str) -> np.ndarray:
         raise CrownAxisError(f"{name}: must have length 3, got {len(value)}")
     try:
         raw = np.asarray(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CrownAxisError(f"{name}: invalid numeric vector") from exc
     if raw.dtype == object or raw.dtype.kind not in "fiu" or raw.ndim != 1 or raw.shape[0] != 3:
         raise CrownAxisError(f"{name}: must have numeric shape (3,), got shape={raw.shape}, dtype={raw.dtype}")
-    arr = np.ascontiguousarray(raw, dtype=np.float64)
+    try:
+        arr = np.ascontiguousarray(raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownAxisError(f"{name}: invalid numeric vector") from exc
     if not np.all(np.isfinite(arr)):
         raise CrownAxisError(f"{name}: must be finite")
     return arr
@@ -410,8 +421,11 @@ def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, 
         raise CrownAxisError("crown_mesh: vertices must have numeric shape (N>=3, 3)")
     if f_arr.dtype == object or f_arr.dtype.kind not in "iu" or f_arr.ndim != 2 or f_arr.shape[1] != 3 or f_arr.shape[0] < 1:
         raise CrownAxisError("crown_mesh: faces must have integer shape (M>=1, 3)")
-    v = np.ascontiguousarray(v_arr, dtype=np.float64)
-    f = np.ascontiguousarray(f_arr, dtype=np.int64)
+    try:
+        v = np.ascontiguousarray(v_arr, dtype=np.float64)
+        f = np.ascontiguousarray(f_arr, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownAxisError("crown_mesh: invalid numeric values") from exc
     if not np.all(np.isfinite(v)):
         raise CrownAxisError("crown_mesh: vertices contain NaN/Inf")
     if int(f.min()) < 0 or int(f.max()) >= len(v):
@@ -423,7 +437,7 @@ def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, 
         raise CrownAxisError(f"crown_mesh: invalid surface: {exc}") from exc
     if not qc["ok"] or report.n_nonmanifold_vertices > 0 or not report.is_oriented:
         raise CrownAxisError("crown_mesh: degenerate, non-manifold, or unoriented mesh")
-    if report.is_watertight and not is_tibase:
+    if report.is_watertight:
         if len(f) < 4:
             raise CrownAxisError("crown_mesh: closed mesh must have >= 4 faces")
         origin = v[int(f[0, 0])]
@@ -476,17 +490,16 @@ def _moller_trumbore_origin_ray(
 def _clip_triangles_forward_halfspace(
     v0: np.ndarray, v1: np.ndarray, v2: np.ndarray, axis_dir: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact Sutherland-Hodgman clip of triangles against ``x . axis_dir >= 0``."""
+    """Exact Sutherland-Hodgman clip of triangles against ``x . axis_dir >= 0.0`` (clamped in [0, 1])."""
     if len(v0) == 0:
         empty = np.empty((0, 3), dtype=np.float64)
         return empty, empty, empty
     h0 = v0 @ axis_dir
     h1 = v1 @ axis_dir
     h2 = v2 @ axis_dir
-    eps = -1e-12
-    in0 = h0 >= eps
-    in1 = h1 >= eps
-    in2 = h2 >= eps
+    in0 = h0 >= 0.0
+    in1 = h1 >= 0.0
+    in2 = h2 >= 0.0
     n_in = in0.astype(np.int8) + in1.astype(np.int8) + in2.astype(np.int8)
 
     out_a: list[np.ndarray] = []
@@ -498,6 +511,13 @@ def _clip_triangles_forward_halfspace(
         out_a.append(v0[all_in])
         out_b.append(v1[all_in])
         out_c.append(v2[all_in])
+
+    def _lerp_zero(pa: np.ndarray, pb: np.ndarray, ha: float, hb: float) -> np.ndarray:
+        denom = ha - hb
+        if denom <= 0.0:
+            return pa.copy()
+        alpha = min(max(ha / denom, 0.0), 1.0)
+        return pa + alpha * (pb - pa)
 
     one_in = np.flatnonzero(n_in == 1)
     if len(one_in):
@@ -511,11 +531,9 @@ def _clip_triangles_forward_halfspace(
             pos = ins.index(True)
             ia, ib, ic = pos, (pos + 1) % 3, (pos + 2) % 3
             ha, hb, hc = hs[ia], hs[ib], hs[ic]
-            pab = pts[ia] + (ha / (ha - hb)) * (pts[ib] - pts[ia])
-            pac = pts[ia] + (ha / (ha - hc)) * (pts[ic] - pts[ia])
             a_list[idx_out] = pts[ia]
-            b_list[idx_out] = pab
-            c_list[idx_out] = pac
+            b_list[idx_out] = _lerp_zero(pts[ia], pts[ib], ha, hb)
+            c_list[idx_out] = _lerp_zero(pts[ia], pts[ic], ha, hc)
         out_a.append(a_list)
         out_b.append(b_list)
         out_c.append(c_list)
@@ -532,8 +550,8 @@ def _clip_triangles_forward_halfspace(
             out_pos = ins.index(False)
             ia, ib, ic = (out_pos + 1) % 3, (out_pos + 2) % 3, out_pos
             ha, hb, hc = hs[ia], hs[ib], hs[ic]
-            pac = pts[ia] + (ha / (ha - hc)) * (pts[ic] - pts[ia])
-            pbc = pts[ib] + (hb / (hb - hc)) * (pts[ic] - pts[ib])
+            pac = _lerp_zero(pts[ia], pts[ic], ha, hc)
+            pbc = _lerp_zero(pts[ib], pts[ic], hb, hc)
             a_list[2 * idx_out] = pts[ia]
             b_list[2 * idx_out] = pts[ib]
             c_list[2 * idx_out] = pbc
@@ -563,32 +581,159 @@ def _min_axis_perp_distance_to_tris(
     return float(np.sqrt(max(0.0, float(np.min(d2)))))
 
 
-def _has_axis_cavity(
-    accel: _MeshQueryAccel,
-    axis_dir: np.ndarray,
+def _count_distinct_ray_hits(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    p0: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    min_t: float = 1e-5,
+) -> int:
+    """Count distinct forward intersection distances along ``origin + t * direction``."""
+    _, hit_t = _moller_trumbore_origin_ray(p0 - origin[None, :], p1 - origin[None, :], p2 - origin[None, :], direction)
+    fwd = np.sort(hit_t[hit_t > min_t])
+    if len(fwd) == 0:
+        return 0
+    count = 1
+    prev = float(fwd[0])
+    for val in fwd[1:]:
+        fval = float(val)
+        if fval - prev > 1e-5:
+            count += 1
+            prev = fval
+    return count
+
+
+def _occlusal_cap_face_mask(
+    faces: np.ndarray,
+    unit_normals: np.ndarray,
+    seed_faces: np.ndarray,
+    u_occ: np.ndarray,
+) -> np.ndarray:
+    """Smooth-dihedral region growing from ``seed_faces`` over the occlusal exit cap only.
+
+    Stops at any sharp bevel/shoulder crease (>= 25 deg dihedral) or steep wall
+    (``n . u_occ < cos(35 deg)``), so >= 45 deg sloped walls are never silently skipped.
+    """
+    n_faces = len(faces)
+    mask = np.zeros(n_faces, dtype=bool)
+    edge_to_faces: dict[tuple[int, int], list[int]] = {}
+    for fi in range(n_faces):
+        i0, i1, i2 = int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2])
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            key = (a, b) if a < b else (b, a)
+            edge_to_faces.setdefault(key, []).append(fi)
+
+    queue: list[int] = []
+    for sf in seed_faces.tolist():
+        if float(np.dot(unit_normals[sf], u_occ)) >= _OCCLUSAL_CAP_NORMAL_COS and not mask[sf]:
+            mask[sf] = True
+            queue.append(sf)
+
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        n_cur = unit_normals[cur]
+        i0, i1, i2 = int(faces[cur, 0]), int(faces[cur, 1]), int(faces[cur, 2])
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            key = (a, b) if a < b else (b, a)
+            for nb in edge_to_faces.get(key, ()):
+                if mask[nb]:
+                    continue
+                if (
+                    float(np.dot(unit_normals[nb], u_occ)) >= _OCCLUSAL_CAP_NORMAL_COS
+                    and float(np.dot(unit_normals[nb], n_cur)) >= _OCCLUSAL_CAP_DIHEDRAL_COS
+                ):
+                    mask[nb] = True
+                    queue.append(nb)
+    return mask
+
+
+def _cervical_entry_cap_mask(
+    p: np.ndarray,
+    faces: np.ndarray,
+    centroids: np.ndarray,
+    unit_normals: np.ndarray,
+    hit_faces: np.ndarray,
     hit_t: np.ndarray,
-    s_min_lat: float,
-    t_exit: float,
-) -> bool:
-    """Detect whether the channel axis passes through an inner crown cavity before exiting."""
-    uniq_t = []
-    for val in np.sort(hit_t):
-        if not uniq_t or abs(float(val) - uniq_t[-1]) > 1e-6:
-            uniq_t.append(float(val))
-    probes_s: list[float] = []
-    lo = max(0.0, s_min_lat)
-    if uniq_t and uniq_t[0] > lo + 1e-5:
-        probes_s.append(0.5 * (lo + uniq_t[0]))
-    for a, b in zip(uniq_t[:-1], uniq_t[1:]):
-        if b - a > 1e-5:
-            probes_s.append(0.5 * (a + b))
-    if not probes_s and t_exit > lo + 1e-5:
-        probes_s.append(0.5 * (lo + t_exit))
-    if not probes_s:
-        return False
-    probe_pts = np.asarray(probes_s, dtype=np.float64)[:, None] * axis_dir[None, :]
-    wn = accel.winding_numbers(probe_pts)
-    return bool(np.any(wn < 0.5))
+    u_imp: np.ndarray,
+    u_occ: np.ndarray,
+) -> np.ndarray:
+    """Exclude ONLY flat horizontal cervical entry bases / cavity roofs pierced by the channel.
+
+    Never excludes sloped cervical emergence / beveled walls (e.g. 55 deg flared neck).
+    """
+    n_faces = len(faces)
+    mask = np.zeros(n_faces, dtype=bool)
+    n_dot_occ = unit_normals @ u_occ
+
+    # 1. Faces coplanar with any downward-facing triangle hit by the channel ray (e.g. flat base or cavity ceiling).
+    for hf, ht in zip(hit_faces.tolist(), hit_t.tolist()):
+        n_hit = unit_normals[hf]
+        if float(np.dot(n_hit, u_occ)) <= -0.5:
+            hit_pt = float(ht) * u_imp
+            same_normal = (unit_normals @ n_hit) > 0.999
+            in_plane = np.abs((centroids - hit_pt[None, :]) @ n_hit) <= 1e-4
+            mask |= same_normal & in_plane
+
+    # 2. Purely flat horizontal bottom ring lying on the minimum cervical plane along u_occ.
+    v_occ = p @ u_occ
+    z_min = float(np.min(v_occ[np.unique(faces)]))
+    face_v_occ = v_occ[faces]
+    flat_bottom = (n_dot_occ <= -0.999) & np.all((face_v_occ - z_min) <= 1e-4, axis=1)
+    mask |= flat_bottom
+    return mask
+
+
+def _classify_inner_cavity_walls(
+    wall_ids: np.ndarray,
+    p: np.ndarray,
+    faces: np.ndarray,
+    p0: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    centroids: np.ndarray,
+    unit_normals: np.ndarray,
+    u_occ: np.ndarray,
+    is_closed: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Separate true inner intaglio cavity faces from outer exterior crown walls on closed crowns.
+
+    An open single-shell crown never drops faces into inner_wall_ids. On a closed crown,
+    a wall face is an inner cavity wall iff BOTH:
+      1. Shooting along its outward normal ``+n_T`` from just outside the face hits >= 2 distinct
+         surfaces (crosses the cavity and exits the opposite wall), AND
+      2. Shooting coronally along ``+u_occ`` hits >= 2 distinct surfaces (enclosed below the
+         occlusal hood, ruling out open outer vertical grooves and outer flared necks).
+    """
+    if not is_closed or len(wall_ids) == 0:
+        return wall_ids, np.empty((0,), dtype=np.int64)
+
+    # Fast exact necessary screen: an outer convex face has no vertex in front of +n_T.
+    inner_list: list[int] = []
+    outer_list: list[int] = []
+    used_v = p[np.unique(faces)]
+    eps = 1e-4
+    for fi in wall_ids.tolist():
+        c_f = centroids[fi]
+        n_f = unit_normals[fi]
+        max_ahead = float(np.max((used_v - c_f[None, :]) @ n_f))
+        if max_ahead <= 1e-4:
+            outer_list.append(fi)
+            continue
+        q = c_f + eps * n_f
+        n_hits = _count_distinct_ray_hits(q, n_f, p0, p1, p2, min_t=1e-5)
+        if n_hits >= 2:
+            occ_hits = _count_distinct_ray_hits(q, u_occ, p0, p1, p2, min_t=1e-5)
+            if occ_hits >= 2:
+                inner_list.append(fi)
+                continue
+        outer_list.append(fi)
+
+    if not outer_list:
+        return wall_ids, np.empty((0,), dtype=np.int64)
+    return np.asarray(outer_list, dtype=np.int64), np.asarray(inner_list, dtype=np.int64)
 
 
 @dataclass(frozen=True)
@@ -686,79 +831,71 @@ def evaluate_screw_channel_emergence(
     dot_axes = float(np.clip(np.dot(u_imp, u_occ), -1.0, 1.0))
     angulation_deg = _clean_zero(math.degrees(math.atan2(cross_norm, dot_axes)))
 
-    # Classify lateral wall triangles (excluding occlusal/cervical caps relative to u_occ).
-    n_dot_occ = unit_normals @ u_occ
-    lateral_mask = np.abs(n_dot_occ) < _LATERAL_COS_CUTOFF
-    if not np.any(lateral_mask):
-        # Fallback for unusual polyhedra without near-vertical lateral facets.
-        n_perp_norm = np.linalg.norm(unit_normals - (unit_normals @ u_imp)[:, None] * u_imp[None, :], axis=1)
-        lateral_mask = n_perp_norm > 1e-6
-        if not np.any(lateral_mask):
-            raise CrownAxisError("crown_mesh: no lateral wall facets available for radial thickness QC")
+    # Direct non-occlusal / lateral / cervical ray-exit detection (P0-1 & P1-3):
+    # if the channel axis does not travel coronally (dot(u_imp, u_occ) <= 0, e.g. 90 deg or 180 deg)
+    # OR the coronal exit triangle itself is a lateral/cervical wall (dot(exit_normal, u_occ) < cos(45 deg)),
+    # the channel axis directly perforates a non-occlusal wall -> outer_radial_clearance_mm = 0.0, FAIL.
+    exit_seed_faces = np.unique(hit_faces[exit_tie])
+    exit_faces_occlusal = float(np.dot(exit_normal, u_occ)) >= _OCCLUSAL_EXIT_COS
+    ray_exits_non_occlusal = bool((dot_axes <= 0.0) or (not exit_faces_occlusal))
 
-    lateral_ids = np.flatnonzero(lateral_mask)
-    c_lat = centroids[lateral_ids]
-    n_lat = unit_normals[lateral_ids]
-    c_perp = c_lat - (c_lat @ u_imp)[:, None] * u_imp[None, :]
-    n_perp = n_lat - (n_lat @ u_imp)[:, None] * u_imp[None, :]
-    radial_sign = np.einsum("ij,ij->i", c_perp, n_perp)
-
-    accel_full = _MeshQueryAccel(p, crown_f) if is_closed else None
-    lat_verts_proj = np.concatenate((p0[lateral_ids] @ u_imp, p1[lateral_ids] @ u_imp, p2[lateral_ids] @ u_imp))
-    s_min_lat = float(np.min(lat_verts_proj))
-
-    has_cavity = False
-    if is_closed and accel_full is not None:
-        has_cavity = _has_axis_cavity(accel_full, u_imp, hit_t, s_min_lat, t_exit)
-    elif np.any(radial_sign < -1e-9) and np.any(radial_sign > 1e-9):
-        has_cavity = True
-
-    if has_cavity and np.any(radial_sign > 1e-9):
-        outer_lat_ids = lateral_ids[radial_sign > 1e-9]
-        inner_lat_ids = lateral_ids[radial_sign < -1e-9]
-    else:
-        outer_lat_ids = lateral_ids
-        inner_lat_ids = np.empty((0,), dtype=np.int64)
-
-    # Check if the coronal ray directly exits through an outer lateral wall (immediate perforation).
-    exit_hits_outer_lat = bool(np.any(np.isin(hit_faces[exit_tie], outer_lat_ids)))
-    if exit_hits_outer_lat:
+    if ray_exits_non_occlusal:
         outer_radial_clearance_mm = 0.0
+        min_wall_mm = _clean_zero(-r_ch)
+        lateral_perforation = True
     else:
+        # Exclude ONLY the smooth occlusal exit cap (dihedral < 25 deg from exit face)
+        # and flat cervical entry bases / cavity roofs; retain all lateral & >= 45 deg sloped walls (P0-2).
+        occ_cap_mask = _occlusal_cap_face_mask(crown_f, unit_normals, exit_seed_faces, u_occ)
+        cerv_cap_mask = _cervical_entry_cap_mask(
+            p, crown_f, centroids, unit_normals, hit_faces, hit_t, u_imp, u_occ
+        )
+        wall_mask = ~(occ_cap_mask | cerv_cap_mask)
+        if not np.any(wall_mask):
+            wall_mask = ~occ_cap_mask
+            if not np.any(wall_mask):
+                raise CrownAxisError("crown_mesh: no wall facets available for radial thickness QC")
+        wall_ids = np.flatnonzero(wall_mask)
+
+        outer_wall_ids, inner_wall_ids = _classify_inner_cavity_walls(
+            wall_ids, p, crown_f, p0, p1, p2, centroids, unit_normals, u_occ, is_closed
+        )
         c0, c1, c2 = _clip_triangles_forward_halfspace(
-            p0[outer_lat_ids], p1[outer_lat_ids], p2[outer_lat_ids], u_imp
+            p0[outer_wall_ids], p1[outer_wall_ids], p2[outer_wall_ids], u_imp
         )
         if len(c0) == 0:
-            raise CrownAxisError("crown_mesh: no coronal lateral wall intersects forward half-space")
+            raise CrownAxisError("crown_mesh: no coronal outer wall intersects forward half-space")
         outer_radial_clearance_mm = _clean_zero(_min_axis_perp_distance_to_tris(c0, c1, c2, u_imp))
+        wall_from_channel = _clean_zero(outer_radial_clearance_mm - r_ch)
+        min_wall_mm = wall_from_channel
 
-    wall_from_channel = _clean_zero(outer_radial_clearance_mm - r_ch)
-    min_wall_mm = wall_from_channel
-    if len(inner_lat_ids) > 0:
-        outer_faces = crown_f[outer_lat_ids]
-        inner_faces = crown_f[inner_lat_ids]
-        outer_accel = _MeshQueryAccel(p, outer_faces)
-        outer_vset = set(np.unique(outer_faces).tolist())
-        inner_unique_v = np.unique(inner_faces)
-        non_shared_v = np.array([vi for vi in inner_unique_v.tolist() if vi not in outer_vset], dtype=np.int64)
-        sample_blocks = [centroids[inner_lat_ids]]
-        if len(non_shared_v) > 0:
-            sample_blocks.append(p[non_shared_v])
-        inner_samples = np.vstack(sample_blocks)
-        inner_samples = inner_samples[(inner_samples @ u_imp) >= -1e-9]
-        if len(inner_samples) > 0:
-            inner_dists, _ = outer_accel.closest_points(inner_samples)
-            hollow_wall_mm = _clean_zero(float(np.min(inner_dists)))
-            min_wall_mm = _clean_zero(min(wall_from_channel, hollow_wall_mm))
+        if len(inner_wall_ids) > 0:
+            outer_faces = crown_f[outer_wall_ids]
+            inner_faces = crown_f[inner_wall_ids]
+            outer_accel = _MeshQueryAccel(p, outer_faces)
+            outer_vset = set(np.unique(outer_faces).tolist())
+            inner_unique_v = np.unique(inner_faces)
+            non_shared_v = np.array([vi for vi in inner_unique_v.tolist() if vi not in outer_vset], dtype=np.int64)
+            sample_blocks = [centroids[inner_wall_ids]]
+            if len(non_shared_v) > 0:
+                sample_blocks.append(p[non_shared_v])
+            inner_samples = np.vstack(sample_blocks)
+            inner_samples = inner_samples[(inner_samples @ u_imp) >= 0.0]
+            if len(inner_samples) > 0:
+                inner_dists, _ = outer_accel.closest_points(inner_samples)
+                hollow_wall_mm = _clean_zero(float(np.min(inner_dists)))
+                min_wall_mm = _clean_zero(min(wall_from_channel, hollow_wall_mm))
 
-    lateral_perforation = bool(exit_hits_outer_lat or outer_radial_clearance_mm <= r_ch)
+        lateral_perforation = bool(outer_radial_clearance_mm <= r_ch)
+
     angulation_ok = bool(angulation_deg <= max_ang)
     wall_ok = bool((not lateral_perforation) and (min_wall_mm >= req_wall))
+    non_occlusal_failure = bool(ray_exits_non_occlusal or lateral_perforation)
 
     buccal_offset_mm: float | None = None
     if b_hat is not None:
         buccal_offset_mm = _clean_zero(float(np.dot(exit_local - crown_centroid_local, b_hat)))
-        proj_b = (p - crown_centroid_local[None, :]) @ b_hat
+        proj_b = (p[np.unique(crown_f)] - crown_centroid_local[None, :]) @ b_hat
         buccal_extent_mm = float(np.max(proj_b))
         sin_buccal = float(np.dot(u_imp, b_hat))
         exits_facial_wall = (buccal_offset_mm > 0.0) and (
@@ -773,15 +910,23 @@ def evaluate_screw_channel_emergence(
         excess_facial_tilt = (sin_buccal > 1e-6) and (angulation_deg > max_ang)
         if exits_facial_wall or thin_facial_rim or past_facial_mid or excess_facial_tilt:
             emergence_zone = "facial_incisal_risk"
+        elif non_occlusal_failure:
+            emergence_zone = "non_occlusal_lateral_or_cervical"
         else:
             emergence_zone = "occlusal_cingulum"
     else:
-        if (not lateral_perforation) and angulation_ok and float(np.dot(exit_normal, u_occ)) >= _LATERAL_COS_CUTOFF:
+        if non_occlusal_failure:
+            emergence_zone = "non_occlusal_lateral_or_cervical"
+        elif angulation_ok:
             emergence_zone = "occlusal_cingulum"
         else:
             emergence_zone = "UNKNOWN"
 
-    status = "PASS" if (angulation_ok and wall_ok and emergence_zone != "facial_incisal_risk") else "FAIL"
+    status = (
+        "PASS"
+        if (angulation_ok and wall_ok and (not non_occlusal_failure) and emergence_zone == "occlusal_cingulum")
+        else "FAIL"
+    )
 
     return ScrewChannelEmergenceQC(
         exit_point_lps=(_clean_zero(exit_lps[0]), _clean_zero(exit_lps[1]), _clean_zero(exit_lps[2])),
