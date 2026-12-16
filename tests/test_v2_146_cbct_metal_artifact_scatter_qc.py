@@ -1629,3 +1629,211 @@ def test_25_r4_p2_1r2_smooth_overlap_continuity_across_peak_tol_with_sub_eps_end
     assert ovs_fwd[0] == pytest.approx(1.0, abs=1e-12)
     assert ovs_fwd[1] == pytest.approx(0.917716, abs=1e-4)
     assert all(ovs_fwd[i] >= ovs_fwd[i + 1] and ovs_fwd[i + 1] > 0.85 for i in range(len(ovs_fwd) - 1))
+
+
+# =============================================================================
+# 17. R5 Regression Tests — Close AUDIT-V2146R3 (P1-1R3 convexity Case A gate)
+# =============================================================================
+
+
+def _assert_cyl_tangent_pose_parity(
+    src: MetalSourceSpec,
+    ax: CbctScanAxisSpec,
+    tgt: ArtifactTargetCorridorSpec,
+    thr: MetalArtifactThresholds,
+    expected_status: str,
+    expected_reasons: Tuple[str, ...],
+    expected_ov: float,
+    ov_tol: float,
+    seeds: range,
+    t_norm: float,
+    case_id: str,
+) -> None:
+    poses = [(np.eye(3), np.zeros(3))] + [_random_se3(sd, t_norm=t_norm) for sd in seeds]
+    for rot, trans in poses:
+        ax_r = CbctScanAxisSpec(
+            _se3_pt(rot, trans, ax.scan_origin_lps),
+            _se3_vec(rot, ax.superior_axis_lps),
+            ax.cone_beam_half_angle_deg,
+        )
+        src_r = MetalSourceSpec(
+            src.source_id,
+            _se3_pt(rot, trans, src.center_lps),
+            src.radius_mm,
+            src.axial_half_height_mm,
+            src.material_kind,
+        )
+        tgt_r = ArtifactTargetCorridorSpec(
+            tgt.target_id,
+            tgt.target_kind,
+            _se3_pt(rot, trans, tgt.start_lps),
+            _se3_pt(rot, trans, tgt.end_lps),
+            tgt.radius_mm,
+        )
+        qc = evaluate_metal_artifact_qc([src_r], scan_axis=ax_r, targets=[tgt_r], thresholds=thr, case_id=case_id)
+        assert qc.status == expected_status
+        assert qc.passed is (expected_status == "PASS")
+        assert qc.failure_reasons == expected_reasons
+        assert qc.max_corridor_scatter_overlap_fraction == pytest.approx(expected_ov, abs=ov_tol)
+        diag = metal_artifact_diagnostics([qc], case_tag="r5_cyl_tan")
+        assert diag["status"] == expected_status
+        assert diag["blocking_reasons"] == list(expected_reasons)
+        assert diag["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(expected_ov, abs=ov_tol)
+        assert diag["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(
+            qc.max_corridor_scatter_overlap_fraction, abs=1e-12
+        )
+
+
+def test_26_r5_p1_1r3_repro_a_cyl_tangent_r23_8deg_identity_and_se3_zero_flips() -> None:
+    """AUDIT-V2146R3 P1-1R3 Repro A: r=2.3 mm, 8.0 deg tangent corridor must return ov=0.300202 FAIL with 0/128 flips."""
+    src = MetalSourceSpec("M_CYL_23", (0.0, 0.0, 0.0), 2.3, 2.0)
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 8.0)
+    tgt = ArtifactTargetCorridorSpec("T_CYL_FP8", "guide_seating_zone", (-20.0, 2.3, 2.05), (20.0, 2.3, 4.7), 0.0)
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)
+
+    _assert_cyl_tangent_pose_parity(
+        src,
+        ax,
+        tgt,
+        thr,
+        expected_status="FAIL",
+        expected_reasons=("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",),
+        expected_ov=0.300202001667,
+        ov_tol=1e-11,
+        seeds=range(1, 129),
+        t_norm=0.0,
+        case_id="MAR_R5_A_ROT",
+    )
+    _assert_cyl_tangent_pose_parity(
+        src,
+        ax,
+        tgt,
+        thr,
+        expected_status="FAIL",
+        expected_reasons=("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",),
+        expected_ov=0.300202001667,
+        ov_tol=1e-11,
+        seeds=range(1, 129),
+        t_norm=1000.0,
+        case_id="MAR_R5_A_SE3",
+    )
+
+    # planned_implant must preserve both PLANNED_IMPLANT_IN_SCATTER_SLAB and CORRIDOR_SCATTER_OVERLAP_EXCEEDED.
+    tgt_imp = ArtifactTargetCorridorSpec("T_CYL_FP8_IMP", "planned_implant", (-20.0, 2.3, 2.05), (20.0, 2.3, 4.7), 0.0)
+    _assert_cyl_tangent_pose_parity(
+        src,
+        ax,
+        tgt_imp,
+        thr,
+        expected_status="FAIL",
+        expected_reasons=("PLANNED_IMPLANT_IN_SCATTER_SLAB", "CORRIDOR_SCATTER_OVERLAP_EXCEEDED"),
+        expected_ov=0.300202001667,
+        ov_tol=1e-11,
+        seeds=range(1, 17),
+        t_norm=1000.0,
+        case_id="MAR_R5_A_IMP",
+    )
+
+    # Non-midpoint zeta=0-split variant (t_mid=0.6): 60-digit exact ov = 0.4552394259900745 (never 0.400000).
+    src_7e = MetalSourceSpec("M7E", (0.0, 0.0, 0.0), 2.3, 2.0)
+    tgt_7e = ArtifactTargetCorridorSpec("T7E", "planned_implant", (-24.0, 2.3, -2.0), (16.0, 2.3, 8.0), 0.0)
+    qc_7e = evaluate_metal_artifact_qc([src_7e], scan_axis=ax, targets=[tgt_7e], thresholds=thr, case_id="MAR_R5_7E")
+    diag_7e = metal_artifact_diagnostics([qc_7e], case_tag="r5_7e")
+    assert qc_7e.status == "FAIL" and diag_7e["status"] == "FAIL"
+    assert qc_7e.failure_reasons == ("PLANNED_IMPLANT_IN_SCATTER_SLAB", "CORRIDOR_SCATTER_OVERLAP_EXCEEDED")
+    assert qc_7e.max_corridor_scatter_overlap_fraction == pytest.approx(0.4552394259900745, abs=1e-11)
+    assert diag_7e["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(
+        qc_7e.max_corridor_scatter_overlap_fraction, abs=1e-12
+    )
+
+    # All 10 standard 0.1 mm clinical crown radii where L^2 * r^2 < (L * r)^2 at L = 40 mm must never collapse to 0.0.
+    for r_mm in (1.4, 1.7, 2.3, 2.8, 3.3, 3.4, 4.1, 4.3, 4.6, 5.6):
+        s_r = MetalSourceSpec(f"M_R_{int(round(r_mm * 10))}", (0.0, 0.0, 0.0), r_mm, 2.0)
+        t_r = ArtifactTargetCorridorSpec(f"T_R_{int(round(r_mm * 10))}", "guide_seating_zone", (-20.0, r_mm, 2.05), (20.0, r_mm, 4.7), 0.0)
+        qc_r = evaluate_metal_artifact_qc([s_r], scan_axis=ax, targets=[t_r], thresholds=thr, case_id="MAR_R5_RADII")
+        diag_r = metal_artifact_diagnostics([qc_r], case_tag="r5_radii")
+        assert qc_r.status == "FAIL" and diag_r["status"] == "FAIL"
+        assert qc_r.max_corridor_scatter_overlap_fraction > 0.25
+        assert diag_r["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(
+            qc_r.max_corridor_scatter_overlap_fraction, abs=1e-12
+        )
+
+
+def test_27_r5_p1_1r3_repro_b_integer_r40_8deg_and_15deg_zero_flips() -> None:
+    """AUDIT-V2146R3 P1-1R3 Repro B: integer r=4.0 mm at 8.0 deg & 15.0 deg must stay FAIL with 0/128 flips."""
+    src = MetalSourceSpec("M_CYL_40", (0.0, 0.0, 0.0), 4.0, 2.0)
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)
+
+    ax8 = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 8.0)
+    tgt8 = ArtifactTargetCorridorSpec("T_CYL_FP8_INT4", "guide_seating_zone", (-20.0, 4.0, 2.05), (20.0, 4.0, 4.5), 0.0)
+    for t_norm, cid in ((0.0, "MAR_R5_B8_ROT"), (1000.0, "MAR_R5_B8_SE3")):
+        _assert_cyl_tangent_pose_parity(
+            src,
+            ax8,
+            tgt8,
+            thr,
+            expected_status="FAIL",
+            expected_reasons=("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",),
+            expected_ov=0.287994054191,
+            ov_tol=1e-11,
+            seeds=range(1, 129),
+            t_norm=t_norm,
+            case_id=cid,
+        )
+
+    ax15 = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 15.0)
+    tgt15 = ArtifactTargetCorridorSpec("T_CYL_FP15", "guide_seating_zone", (-20.0, 4.0, 2.1), (20.0, 4.0, 6.8), 0.0)
+    for t_norm, cid in ((0.0, "MAR_R5_B15_ROT"), (1000.0, "MAR_R5_B15_SE3")):
+        _assert_cyl_tangent_pose_parity(
+            src,
+            ax15,
+            tgt15,
+            thr,
+            expected_status="FAIL",
+            expected_reasons=("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",),
+            expected_ov=0.287090775118,
+            ov_tol=1e-11,
+            seeds=range(1, 129),
+            t_norm=t_norm,
+            case_id=cid,
+        )
+
+
+def test_28_r5_p1_1r3_repro_c_horizontal_r40_8deg_pass_and_interior_chord_parity() -> None:
+    """AUDIT-V2146R3 P1-1R3 Repro C: horizontal r=4.0 mm at 8.0 deg must stay ov=0.481465 PASS with 0/128 flips."""
+    src = MetalSourceSpec("M_CYL_40", (0.0, 0.0, 0.0), 4.0, 2.0)
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 8.0)
+    tgt = ArtifactTargetCorridorSpec("T_CYL_FF8", "guide_seating_zone", (-20.0, 4.0, 3.0), (20.0, 4.0, 3.0), 0.0)
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.60, 0, 50.0)
+
+    for t_norm, cid in ((0.0, "MAR_R5_C_ROT"), (1000.0, "MAR_R5_C_SE3")):
+        _assert_cyl_tangent_pose_parity(
+            src,
+            ax,
+            tgt,
+            thr,
+            expected_status="PASS",
+            expected_reasons=(),
+            expected_ov=0.481464938347,
+            ov_tol=1e-11,
+            seeds=range(1, 129),
+            t_norm=t_norm,
+            case_id=cid,
+        )
+
+    # Strictly interior core-cylinder chord (rho_0 <= r and rho_1 <= r) still resolves exactly via linear Case A.
+    src_in = MetalSourceSpec("M_CYL_23", (0.0, 0.0, 0.0), 2.3, 2.0)
+    tgt_in = ArtifactTargetCorridorSpec("T_CYL_IN", "guide_seating_zone", (-1.0, 1.0, -3.0), (1.0, 1.0, 5.0), 0.0)
+    _assert_cyl_tangent_pose_parity(
+        src_in,
+        ax,
+        tgt_in,
+        thr,
+        expected_status="PASS",
+        expected_reasons=(),
+        expected_ov=0.5,
+        ov_tol=1e-11,
+        seeds=range(1, 17),
+        t_norm=1000.0,
+        case_id="MAR_R5_IN",
+    )

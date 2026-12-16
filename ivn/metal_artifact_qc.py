@@ -1061,14 +1061,20 @@ def _target_scatter_slab_analysis(
         alpha = sigma * dz
         beta = sigma * z0
 
-        rho_mid = math.hypot(
-            p0[0] + t_mid * vp[0],
-            p0[1] + t_mid * vp[1],
-            p0[2] + t_mid * vp[2],
+        rho_0 = math.hypot(
+            p0[0] + t0 * vp[0],
+            p0[1] + t0 * vp[1],
+            p0[2] + t0 * vp[2],
+        )
+        rho_1 = math.hypot(
+            p0[0] + t1 * vp[0],
+            p0[1] + t1 * vp[1],
+            p0[2] + t1 * vp[2],
         )
 
-        # Case A: linear region (zero cone angle or inside core cylinder rho <= src_radius).
-        if slope_k == 0.0 or rho_mid <= src_radius:
+        # Case A: linear region (zero cone angle or strictly inside core cylinder on all of [t0, t1]).
+        # By convexity of rho(s) = ||p0 + s * vp||, rho(s) <= src_radius on [t0, t1] iff both endpoints satisfy it.
+        if slope_k == 0.0 or (rho_0 <= src_radius and rho_1 <= src_radius):
             delta = beta - h_tot
             if g0 <= 0.0 and g1 <= 0.0:
                 intervals.append((t0, t1))
