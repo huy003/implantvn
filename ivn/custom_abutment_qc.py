@@ -90,6 +90,7 @@ _CLIP_TOL_MM = 1e-11
 _COVERAGE_COMPLETE_TOL = 1e-4
 _BOUNDARY_REL_TOL = 1e-9
 _REVERIFY_REL_TOL = 1e-9
+_CORONAL_MIN_ABS_NZ = 1e-5
 _SULCUS_WALL_MAX_ABS_NZ = 0.85
 
 _INT_SCALAR_TYPES: FrozenSet[type] = frozenset(
@@ -332,6 +333,58 @@ def _safe_fsum(values: Iterable[float], label: str) -> float:
     return total
 
 
+def _point_to_seg_dist_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    ex = bx - ax
+    ey = by - ay
+    len2 = ex * ex + ey * ey
+    if len2 <= 1e-24:
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * ex + (py - ay) * ey) / len2
+    if t <= 0.0:
+        return math.hypot(px - ax, py - ay)
+    if t >= 1.0:
+        return math.hypot(px - bx, py - by)
+    return math.hypot(px - (ax + t * ex), py - (ay + t * ey))
+
+
+def _segments_intersect_or_touch_2d(
+    p1x: float,
+    p1y: float,
+    p2x: float,
+    p2y: float,
+    q1x: float,
+    q1y: float,
+    q2x: float,
+    q2y: float,
+    tol: float = 1e-10,
+) -> bool:
+    """Exact SE(3)-invariant 2D closed segment-segment intersection or near-touch test."""
+    px = p2x - p1x
+    py = p2y - p1y
+    qx = q2x - q1x
+    qy = q2y - q1y
+    lp = math.hypot(px, py)
+    lq = math.hypot(qx, qy)
+    if lp <= 1e-15 or lq <= 1e-15:
+        return True
+    dq1 = (px * (q1y - p1y) - py * (q1x - p1x)) / lp
+    dq2 = (px * (q2y - p1y) - py * (q2x - p1x)) / lp
+    dp1 = (qx * (p1y - q1y) - qy * (p1x - q1x)) / lq
+    dp2 = (qx * (p2y - q1y) - qy * (p2x - q1x)) / lq
+    if ((dq1 > 0.0 and dq2 < 0.0) or (dq1 < 0.0 and dq2 > 0.0)) and (
+        (dp1 > 0.0 and dp2 < 0.0) or (dp1 < 0.0 and dp2 > 0.0)
+    ):
+        return True
+    if (
+        _point_to_seg_dist_2d(q1x, q1y, p1x, p1y, p2x, p2y) <= tol
+        or _point_to_seg_dist_2d(q2x, q2y, p1x, p1y, p2x, p2y) <= tol
+        or _point_to_seg_dist_2d(p1x, p1y, q1x, q1y, q2x, q2y) <= tol
+        or _point_to_seg_dist_2d(p2x, p2y, q1x, q1y, q2x, q2y) <= tol
+    ):
+        return True
+    return False
+
+
 def _margin_curve_metrics_local(
     plat: Tuple[float, float, float],
     w_hat: Tuple[float, float, float],
@@ -343,6 +396,8 @@ def _margin_curve_metrics_local(
 
     Returns ``(perimeter_mm, max_flare_deg, local_pts_uvz_or_None, non_degen_segments)``.
     Every ``non_degen_segments`` entry is ``(idx_a, idx_b, seg_length_3d)``.
+    Enforces ``z >= 0`` (no apical sub-platform margin), strictly off-axis non-crossing segments,
+    simple non-self-intersecting 2D loop, and nonzero winding (``|winding| == 1``) around the implant axis.
     """
     if len(margin_curve_lps) == 0:
         perim = 2.0 * math.pi * platform_radius_mm
@@ -362,6 +417,11 @@ def _margin_curve_metrics_local(
 
     uvz = np.column_stack((u_c, v_c, z_c))
     k = int(uvz.shape[0])
+
+    # Reject any sub-platform (apical z < 0) margin vertex cleanly (allowing 1e-9 SE(3) ULP noise at z == 0).
+    for idx_v in range(k):
+        if float(uvz[idx_v, 2]) < -1e-9:
+            raise CustomAbutmentError("margin_curve_lps: SUB_PLATFORM_Z_NEGATIVE")
 
     # Build closed loop segments, skipping any duplicate closing vertex (P[-1] == P[0]) cleanly.
     segs: List[Tuple[int, int, float]] = []
@@ -386,22 +446,25 @@ def _margin_curve_metrics_local(
     if perim <= 1e-9:
         raise CustomAbutmentError("margin_curve_lps: ZERO_PERIMETER")
 
-    # Verify curve stays off the implant axis (r > 1e-9) and compute exact continuous max flare angle.
-    # For any straight segment with z(t) > 0, r(t) is convex and z(t) is affine, so
-    # (r(t) - platform_radius_mm) / z(t) achieves its exact global maximum at segment endpoints
-    # (plus any z(t) == 0 crossing checked explicitly below).
+    # Verify every 2D segment is non-vertical, stays strictly off the implant axis (min dist > 1e-9),
+    # forms a simple non-self-intersecting 2D loop enclosing (0, 0) with |winding| == 1,
+    # and compute exact continuous max emergence flare angle.
     max_flare_deg = 0.0
 
     def _eval_flare_at(u_val: float, v_val: float, z_val: float) -> float:
         r_val = math.hypot(u_val, v_val)
         if not math.isfinite(r_val) or r_val <= 1e-9:
             raise CustomAbutmentError("margin_curve_lps: VERTEX_ON_ABUTMENT_AXIS")
+        z_eff = 0.0 if z_val < 0.0 else z_val
         dr = r_val - platform_radius_mm
-        if dr <= 0.0 and z_val >= 0.0:
+        if dr <= 0.0:
             return 0.0
-        ang = math.degrees(math.atan2(dr, z_val))
+        ang = math.degrees(math.atan2(dr, z_eff))
         return max(0.0, ang)
 
+    m_segs = len(segs)
+    seg_2d: List[Tuple[float, float, float, float, float, float, float, float]] = []
+    angle_terms: List[float] = []
     for i, j, _slen in segs:
         ua, va, za = float(uvz[i, 0]), float(uvz[i, 1]), float(uvz[i, 2])
         ub, vb, zb = float(uvz[j, 0]), float(uvz[j, 1]), float(uvz[j, 2])
@@ -411,15 +474,66 @@ def _margin_curve_metrics_local(
             max_flare_deg = fa
         if fb > max_flare_deg:
             max_flare_deg = fb
-        # Check z(t) == 0 crossing strictly inside segment (if curve crosses platform plane).
-        if (za < 0.0 and zb > 0.0) or (za > 0.0 and zb < 0.0):
-            t0 = -za / (zb - za)
-            u0 = ua + t0 * (ub - ua)
-            v0 = va + t0 * (vb - va)
-            r0 = math.hypot(u0, v0)
-            if r0 > 1e-9 and r0 > platform_radius_mm:
-                if 90.0 > max_flare_deg:
-                    max_flare_deg = 90.0
+
+        eu = ub - ua
+        ev = vb - va
+        len2_2d = eu * eu + ev * ev
+        if not math.isfinite(len2_2d) or len2_2d <= 1e-18:
+            raise CustomAbutmentError("margin_curve_lps: VERTICAL_OR_DEGENERATE_2D_SEGMENT")
+        t_cl = -(ua * eu + va * ev) / len2_2d
+        if t_cl < 0.0:
+            t_cl = 0.0
+        elif t_cl > 1.0:
+            t_cl = 1.0
+        if math.hypot(ua + t_cl * eu, va + t_cl * ev) <= 1e-9:
+            raise CustomAbutmentError("margin_curve_lps: SEGMENT_CROSSES_ABUTMENT_AXIS")
+
+        seg_2d.append(
+            (
+                ua,
+                va,
+                ub,
+                vb,
+                ua if ua <= ub else ub,
+                ub if ua <= ub else ua,
+                va if va <= vb else vb,
+                vb if va <= vb else va,
+            )
+        )
+        angle_terms.append(math.atan2(ua * vb - va * ub, ua * ub + va * vb))
+
+    # Reject 180-deg collinear fold-backs on adjacent cyclic segments.
+    for s_idx in range(m_segs):
+        ua, va, ub, vb, _u0, _u1, _v0, _v1 = seg_2d[s_idx]
+        ub2, vb2, uc, vc, _u2, _u3, _v2, _v3 = seg_2d[(s_idx + 1) % m_segs]
+        e1x, e1y = ub - ua, vb - va
+        e2x, e2y = uc - ub2, vc - vb2
+        l1 = math.hypot(e1x, e1y)
+        l2 = math.hypot(e2x, e2y)
+        if ((e1x * e2x + e1y * e2y) / (l1 * l2)) <= -1.0 + 1e-12:
+            raise CustomAbutmentError("margin_curve_lps: SELF_INTERSECTING_2D_LOOP")
+
+    # Sweep-line exact 2D non-adjacent segment intersection / self-touch check.
+    order_u = sorted(range(m_segs), key=lambda idx: seg_2d[idx][4])
+    for pos_a in range(m_segs):
+        idx_a = order_u[pos_a]
+        p1x, p1y, p2x, p2y, _u0a, u1a, v0a, v1a = seg_2d[idx_a]
+        for pos_b in range(pos_a + 1, m_segs):
+            idx_b = order_u[pos_b]
+            q1x, q1y, q2x, q2y, u0b, _u1b, v0b, v1b = seg_2d[idx_b]
+            if u0b > u1a + 1e-10:
+                break
+            if v1a < v0b - 1e-10 or v1b < v0a - 1e-10:
+                continue
+            if (idx_a + 1) % m_segs == idx_b or (idx_b + 1) % m_segs == idx_a:
+                continue
+            if _segments_intersect_or_touch_2d(p1x, p1y, p2x, p2y, q1x, q1y, q2x, q2y):
+                raise CustomAbutmentError("margin_curve_lps: SELF_INTERSECTING_2D_LOOP")
+
+    total_wind_rad = _safe_fsum(angle_terms, "margin_winding_rad")
+    wind_turns = round(total_wind_rad / (2.0 * math.pi))
+    if abs(total_wind_rad - wind_turns * 2.0 * math.pi) > 1e-6 or abs(wind_turns) != 1:
+        raise CustomAbutmentError("margin_curve_lps: MUST_ENCLOSE_ABUTMENT_AXIS")
 
     return _clean_zero(perim), _clean_zero(max_flare_deg), uvz, segs
 
@@ -1370,6 +1484,14 @@ def _segment_circle_roots(px: float, py: float, qx: float, qy: float, radius: fl
     return roots
 
 
+def _clamp_z(val: float, z_lo: float, z_hi: float) -> float:
+    if val < z_lo:
+        return z_lo
+    if val > z_hi:
+        return z_hi
+    return val
+
+
 def _prepare_coronal_surface_triangles(
     u_all: np.ndarray,
     v_all: np.ndarray,
@@ -1377,12 +1499,14 @@ def _prepare_coronal_surface_triangles(
     f_arr: np.ndarray,
     is_closed_face: np.ndarray,
     r_max_bound: float,
-) -> List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float]]:
+) -> List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]]:
     """Build coronal gingival surface triangle table for continuous elevation evaluation.
 
-    Each tuple is ``(x0, y0, z0, x1, y1, z1, x2, y2, z2, h0, gu, gv)`` with CCW 2D vertices
-    and exact planar elevation ``z(u, v) = h0 + gu * u + gv * v``.
-    On closed gingival components, downward-facing apical back faces (``n_z <= 1e-12``) are culled.
+    Each tuple is ``(x0, y0, z0, x1, y1, z1, x2, y2, z2, h0, gu, gv, z_lo, z_hi)`` with CCW 2D vertices,
+    planar elevation ``z(u, v) = clamp(h0 + gu * u + gv * v, z_lo, z_hi)``, and near-vertical walls
+    (``|n_z| / |n| < 1e-5``) rejected so plane-gradient extrapolation cannot overshoot.
+    On closed gingival components, downward-facing apical back faces and near-vertical walls
+    (``n_z / |n| < 1e-5``) are culled.
     """
     u_tri = u_all[f_arr]
     v_tri = v_all[f_arr]
@@ -1395,7 +1519,7 @@ def _prepare_coronal_surface_triangles(
     )
     cand_ids = np.flatnonzero(cand_mask)
 
-    tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float]] = []
+    tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]] = []
     for fi in cand_ids.tolist():
         i0, i1, i2 = int(f_arr[fi, 0]), int(f_arr[fi, 1]), int(f_arr[fi, 2])
         x0, y0, z0 = float(u_all[i0]), float(v_all[i0]), float(z_all[i0])
@@ -1405,16 +1529,22 @@ def _prepare_coronal_surface_triangles(
         du1, dv1, dz1 = x1 - x0, y1 - y0, z1 - z0
         du2, dv2, dz2 = x2 - x0, y2 - y0, z2 - z0
         det2 = du1 * dv2 - dv1 * du2
-        if abs(det2) <= 1e-10:
+        if abs(det2) <= 1e-12:
             continue
 
-        # Signed z-component of unnormalized triangle normal equals det2!
+        # Signed z-component of unnormalized triangle normal equals det2.
+        nx = dv1 * dz2 - dz1 * dv2
+        ny = dz1 * du2 - du1 * dz2
+        nz = det2
+        nlen = math.hypot(nx, ny, nz)
+        if nlen <= 1e-15:
+            continue
+        nz_unit = nz / nlen
         if bool(is_closed_face[fi]):
-            nx = dv1 * dz2 - dz1 * dv2
-            ny = dz1 * du2 - du1 * dz2
-            nz = det2
-            nlen = math.hypot(nx, ny, nz)
-            if nlen <= 1e-15 or (nz / nlen) <= 1e-12:
+            if nz_unit < _CORONAL_MIN_ABS_NZ:
+                continue
+        else:
+            if abs(nz_unit) < _CORONAL_MIN_ABS_NZ:
                 continue
 
         if det2 < 0.0:
@@ -1429,18 +1559,22 @@ def _prepare_coronal_surface_triangles(
         h0 = z0 - gu * x0 - gv * y0
         if not (math.isfinite(gu) and math.isfinite(gv) and math.isfinite(h0)):
             continue
-        tris.append((x0, y0, z0, x1, y1, z1, x2, y2, z2, h0, gu, gv))
+        z_lo = min(z0, z1, z2)
+        z_hi = max(z0, z1, z2)
+        tris.append((x0, y0, z0, x1, y1, z1, x2, y2, z2, h0, gu, gv, z_lo, z_hi))
     return tris
 
 
 def _evaluate_polyline_margin_elevation(
     uvz: np.ndarray,
     segs: List[Tuple[int, int, float]],
-    coronal_tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float]],
+    coronal_tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]],
     total_perimeter: float,
 ) -> Tuple[float, float, float, float]:
     """Exact continuous segment-to-surface elevation evaluation with 1D coronal upper envelope.
 
+    Every triangle plane evaluation is strictly clamped to ``[min(z0, z1, z2), max(z0, z1, z2)]``
+    so edge-tolerance clipping can never extrapolate above or below the triangle vertices.
     Returns ``(coverage_fraction, max_subgingival_depth, max_supragingival_exposure, mean_signed_depth)``.
     """
     covered_len = 0.0
@@ -1464,8 +1598,8 @@ def _evaluate_polyline_margin_elevation(
         su_min, su_max = (ax, bx) if ax <= bx else (bx, ax)
         sv_min, sv_max = (ay, by) if ay <= by else (by, ay)
 
-        # Collect (t0, t1, a_lin, b_lin) where z_T(t) = a_lin + b_lin * t along segment.
-        pieces: List[Tuple[float, float, float, float]] = []
+        # Collect (t0, t1, a_lin, b_lin, z_lo, z_hi) where z_T(t) = clamp(a_lin + b_lin * t, z_lo, z_hi).
+        pieces: List[Tuple[float, float, float, float, float, float]] = []
         point_hits: List[Tuple[float, float]] = []
         du = bx - ax
         dv = by - ay
@@ -1479,32 +1613,59 @@ def _evaluate_polyline_margin_elevation(
                 or tri_v_min[ti] > sv_max + 1e-9
             ):
                 continue
-            x0, y0, _z0, x1, y1, _z1, x2, y2, _z2, h0, gu, gv = coronal_tris[ti]
+            x0, y0, z0, x1, y1, _z1, x2, y2, _z2, _h0, gu, gv, z_lo, z_hi = coronal_tris[ti]
             clipped = _clip_segment_to_ccw_tri_2d(ax, ay, bx, by, x0, y0, x1, y1, x2, y2)
             if clipped is None:
                 continue
             t0, t1 = clipped
-            a_lin = h0 + gu * ax + gv * ay
+            a_lin = z0 + gu * (ax - x0) + gv * (ay - y0)
             b_lin = gu * du + gv * dv
             if t1 - t0 <= 1e-12:
                 tm = 0.5 * (t0 + t1)
-                point_hits.append((tm, a_lin + b_lin * tm))
+                point_hits.append((tm, _clamp_z(a_lin + b_lin * tm, z_lo, z_hi)))
             else:
-                pieces.append((t0, t1, a_lin, b_lin))
+                zt0 = a_lin + b_lin * t0
+                zt1 = a_lin + b_lin * t1
+                if z_lo <= zt0 <= z_hi and z_lo <= zt1 <= z_hi:
+                    pieces.append((t0, t1, a_lin, b_lin, z_lo, z_hi))
+                elif zt0 >= z_hi and zt1 >= z_hi:
+                    pieces.append((t0, t1, z_hi, 0.0, z_lo, z_hi))
+                elif zt0 <= z_lo and zt1 <= z_lo:
+                    pieces.append((t0, t1, z_lo, 0.0, z_lo, z_hi))
+                else:
+                    t_cuts = [t0, t1]
+                    if abs(b_lin) > 1e-18:
+                        for zbnd in (z_lo, z_hi):
+                            tc = (zbnd - a_lin) / b_lin
+                            if t0 + 1e-14 < tc < t1 - 1e-14:
+                                t_cuts.append(tc)
+                    t_cuts.sort()
+                    for ci in range(len(t_cuts) - 1):
+                        ca, cb = t_cuts[ci], t_cuts[ci + 1]
+                        if cb - ca <= 1e-13:
+                            continue
+                        cm = 0.5 * (ca + cb)
+                        zm = a_lin + b_lin * cm
+                        if zm >= z_hi:
+                            pieces.append((ca, cb, z_hi, 0.0, z_lo, z_hi))
+                        elif zm <= z_lo:
+                            pieces.append((ca, cb, z_lo, 0.0, z_lo, z_hi))
+                        else:
+                            pieces.append((ca, cb, a_lin, b_lin, z_lo, z_hi))
 
         if not pieces:
             continue
 
         # Collect exact breakpoints (endpoints + pairwise line intersections on overlapping intervals).
         raw_bps: List[float] = []
-        for t0, t1, _al, _bl in pieces:
+        for t0, t1, _al, _bl, _zlo, _zhi in pieces:
             raw_bps.append(t0)
             raw_bps.append(t1)
         m_p = len(pieces)
         for i in range(m_p):
-            t0i, t1i, ai, bi = pieces[i]
+            t0i, t1i, ai, bi, _zli, _zhi = pieces[i]
             for j in range(i + 1, m_p):
-                t0j, t1j, aj, bj = pieces[j]
+                t0j, t1j, aj, bj, _zlj, _zhj = pieces[j]
                 lo = t0i if t0i >= t0j else t0j
                 hi = t1i if t1i <= t1j else t1j
                 if hi - lo <= 1e-12:
@@ -1531,20 +1692,26 @@ def _evaluate_polyline_margin_elevation(
             best_z = -math.inf
             best_a = 0.0
             best_b = 0.0
+            best_zlo = 0.0
+            best_zhi = 0.0
             found = False
-            for t0, t1, a_lin, b_lin in pieces:
+            for t0, t1, a_lin, b_lin, z_lo, z_hi in pieces:
                 if t0 <= tm + 1e-13 and tm <= t1 + 1e-13:
-                    zm_tri = a_lin + b_lin * tm
+                    zm_tri = _clamp_z(a_lin + b_lin * tm, z_lo, z_hi)
                     if (not found) or (zm_tri > best_z):
                         found = True
                         best_z = zm_tri
                         best_a = a_lin
                         best_b = b_lin
+                        best_zlo = z_lo
+                        best_zhi = z_hi
             if not found:
                 continue
 
-            da = (best_a + best_b * ta) - (az + dz_m * ta)
-            db_val = (best_a + best_b * tb) - (az + dz_m * tb)
+            za_tri = _clamp_z(best_a + best_b * ta, best_zlo, best_zhi)
+            zb_tri = _clamp_z(best_a + best_b * tb, best_zlo, best_zhi)
+            da = za_tri - (az + dz_m * ta)
+            db_val = zb_tri - (az + dz_m * tb)
             sub_loc = max(0.0, da, db_val)
             sup_loc = max(0.0, -da, -db_val)
             if sub_loc > max_sub:
@@ -1557,10 +1724,12 @@ def _evaluate_polyline_margin_elevation(
 
         # Include exact point-contact peaks that lie strictly above/within covered domain.
         for tp, zp in point_hits:
-            if any(t0 <= tp + 1e-11 and tp <= t1 + 1e-11 for t0, t1, _a, _b in pieces):
+            if any(t0 <= tp + 1e-11 and tp <= t1 + 1e-11 for t0, t1, _a, _b, _zl, _zh in pieces):
                 # Only update if it sits above the upper envelope at tp
                 env_z = max(
-                    (a_lin + b_lin * tp) for t0, t1, a_lin, b_lin in pieces if t0 <= tp + 1e-11 and tp <= t1 + 1e-11
+                    _clamp_z(a_lin + b_lin * tp, z_lo, z_hi)
+                    for t0, t1, a_lin, b_lin, z_lo, z_hi in pieces
+                    if t0 <= tp + 1e-11 and tp <= t1 + 1e-11
                 )
                 if zp > env_z:
                     d_pt = zp - (az + dz_m * tp)
@@ -1591,18 +1760,18 @@ def _norm_angle_2pi(ang: float) -> float:
 def _evaluate_circular_cuff_margin_elevation(
     radius: float,
     cuff_z: float,
-    coronal_tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float]],
+    coronal_tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]],
 ) -> Tuple[float, float, float, float]:
-    """Exact continuous circle-to-surface elevation evaluation with exact trigonometric extrema & integral."""
+    """Exact continuous circle-to-surface elevation evaluation with clamped plane evaluation & exact integral."""
     two_pi = 2.0 * math.pi
     if not coronal_tris:
         return 0.0, 0.0, 0.0, 0.0
 
-    # Each arc entry is (a0, a1, h0, c_cos, c_sin) on [0, 2*pi] with a0 < a1 and z(phi) = h0 + c_cos cos + c_sin sin.
-    arcs: List[Tuple[float, float, float, float, float]] = []
+    # Each arc entry is (a0, a1, h0, c_cos, c_sin, z_lo, z_hi) on [0, 2*pi] with a0 < a1.
+    arcs: List[Tuple[float, float, float, float, float, float, float]] = []
     extra_bps: List[float] = []
 
-    for x0, y0, _z0, x1, y1, _z1, x2, y2, _z2, h0, gu, gv in coronal_tris:
+    for x0, y0, _z0, x1, y1, _z1, x2, y2, _z2, h0, gu, gv, z_lo, z_hi in coronal_tris:
         # Quick 2D AABB reject against [-radius, radius]^2
         if (
             max(x0, x1, x2) < -radius - 1e-9
@@ -1663,16 +1832,22 @@ def _evaluate_circular_cuff_margin_elevation(
         if not tri_intervals:
             continue
 
-        # Add exact interior gradient extrema angles phi_g and phi_g + pi as breakpoints.
+        # Add exact interior gradient extrema angles and [z_lo, z_hi] clamp crossings as breakpoints.
         g_amp = math.hypot(c_cos, c_sin)
         ext_angles: List[float] = []
         if g_amp > 1e-15:
             phi_g = _norm_angle_2pi(math.atan2(c_sin, c_cos))
             ext_angles.append(phi_g)
             ext_angles.append(_norm_angle_2pi(phi_g + math.pi))
+            for zbnd in (z_lo, z_hi):
+                rhs_b = (zbnd - h0) / g_amp
+                if -1.0 <= rhs_b <= 1.0:
+                    d_ang = math.acos(max(-1.0, min(1.0, rhs_b)))
+                    ext_angles.append(_norm_angle_2pi(phi_g + d_ang))
+                    ext_angles.append(_norm_angle_2pi(phi_g - d_ang))
 
         for a0, a1 in tri_intervals:
-            arcs.append((a0, a1, h0, c_cos, c_sin))
+            arcs.append((a0, a1, h0, c_cos, c_sin, z_lo, z_hi))
             for pe in ext_angles:
                 if a0 + 1e-11 < pe < a1 - 1e-11:
                     extra_bps.append(pe)
@@ -1682,15 +1857,15 @@ def _evaluate_circular_cuff_margin_elevation(
 
     # Collect all breakpoints: arc endpoints, interior extrema, and pairwise exact curve crossings.
     raw_bps: List[float] = list(extra_bps)
-    for a0, a1, _h0, _cc, _cs in arcs:
+    for a0, a1, _h0, _cc, _cs, _zl, _zh in arcs:
         raw_bps.append(a0)
         raw_bps.append(a1)
 
     m_arcs = len(arcs)
     for i in range(m_arcs):
-        a0i, a1i, h0i, cci, csi = arcs[i]
+        a0i, a1i, h0i, cci, csi, _zli, _zhi = arcs[i]
         for j in range(i + 1, m_arcs):
-            a0j, a1j, h0j, ccj, csj = arcs[j]
+            a0j, a1j, h0j, ccj, csj, _zlj, _zhj = arcs[j]
             lo = a0i if a0i >= a0j else a0j
             hi = a1i if a1i <= a1j else a1j
             if hi - lo <= 1e-11:
@@ -1734,21 +1909,27 @@ def _evaluate_circular_cuff_margin_elevation(
         best_h0 = 0.0
         best_cc = 0.0
         best_cs = 0.0
+        best_zlo = 0.0
+        best_zhi = 0.0
         found = False
-        for a0, a1, h0, cc, cs in arcs:
+        for a0, a1, h0, cc, cs, z_lo, z_hi in arcs:
             if a0 <= pmid + 1e-12 and pmid <= a1 + 1e-12:
-                zm = h0 + cc * cm + cs * sm
+                zm = _clamp_z(h0 + cc * cm + cs * sm, z_lo, z_hi)
                 if (not found) or (zm > best_z):
                     found = True
                     best_z = zm
                     best_h0 = h0
                     best_cc = cc
                     best_cs = cs
+                    best_zlo = z_lo
+                    best_zhi = z_hi
         if not found:
             continue
 
-        da = (best_h0 + best_cc * math.cos(pa) + best_cs * math.sin(pa)) - cuff_z
-        db = (best_h0 + best_cc * math.cos(pb) + best_cs * math.sin(pb)) - cuff_z
+        za = _clamp_z(best_h0 + best_cc * math.cos(pa) + best_cs * math.sin(pa), best_zlo, best_zhi)
+        zb = _clamp_z(best_h0 + best_cc * math.cos(pb) + best_cs * math.sin(pb), best_zlo, best_zhi)
+        da = za - cuff_z
+        db = zb - cuff_z
         sub_loc = max(0.0, da, db)
         sup_loc = max(0.0, -da, -db)
         if sub_loc > max_sub:
@@ -1756,13 +1937,26 @@ def _evaluate_circular_cuff_margin_elevation(
         if sup_loc > max_sup:
             max_sup = sup_loc
 
-        # Exact analytical integral of (h0 - cuff_z + cc cos phi + cs sin phi) over [pa, pb].
+        # Exact analytical integral over [pa, pb], respecting [best_zlo, best_zhi] clamping.
         covered_rad += dphi
-        integral_depth += (
-            (best_h0 - cuff_z) * dphi
-            + best_cc * (math.sin(pb) - math.sin(pa))
-            - best_cs * (math.cos(pb) - math.cos(pa))
-        )
+        raw_mid = best_h0 + best_cc * cm + best_cs * sm
+        if raw_mid >= best_zhi:
+            int_piece = (best_zhi - cuff_z) * dphi
+        elif raw_mid <= best_zlo:
+            int_piece = (best_zlo - cuff_z) * dphi
+        else:
+            int_piece = (
+                (best_h0 - cuff_z) * dphi
+                + best_cc * (math.sin(pb) - math.sin(pa))
+                - best_cs * (math.cos(pb) - math.cos(pa))
+            )
+            lo_int = min(da, db) * dphi
+            hi_int = max(da, db) * dphi
+            if int_piece < lo_int:
+                int_piece = lo_int
+            elif int_piece > hi_int:
+                int_piece = hi_int
+        integral_depth += int_piece
 
     cov_frac = min(1.0, max(0.0, covered_rad / two_pi))
     if covered_rad <= 1e-12:
@@ -1837,11 +2031,63 @@ def _closest_point_to_origin_on_seg3(
     return (p_a[0] + t * du, p_a[1] + t * dv, p_a[2] + t * (p_b[2] - p_a[2]))
 
 
+def _collect_axial_origin_zs(
+    poly: List[Tuple[float, float, float]],
+    p0: Tuple[float, float, float],
+    nx: float,
+    ny: float,
+    nz: float,
+    nlen: float,
+) -> List[float]:
+    """Return axial height(s) ``z`` where the 3D convex polygon ``poly`` intersects the axis ``(0, 0)``."""
+    axial_zs: List[float] = []
+    n_p = len(poly)
+    if n_p == 0:
+        return axial_zs
+
+    for k in range(n_p):
+        pa = poly[k]
+        if math.hypot(pa[0], pa[1]) <= 1e-11:
+            axial_zs.append(pa[2])
+        if n_p >= 2:
+            pb = poly[(k + 1) % n_p]
+            q = _closest_point_to_origin_on_seg3(pa, pb)
+            if math.hypot(q[0], q[1]) <= 1e-11:
+                axial_zs.append(q[2])
+
+    if n_p >= 3 and abs(nz) > 1e-12 * nlen:
+        sgn_2d = 1.0 if nz > 0.0 else -1.0
+        in_2d = True
+        has_nondegen = False
+        for k in range(n_p):
+            pa = poly[k]
+            pb = poly[(k + 1) % n_p]
+            ex = pb[0] - pa[0]
+            ey = pb[1] - pa[1]
+            elen = math.hypot(ex, ey)
+            if elen <= 1e-15:
+                continue
+            has_nondegen = True
+            s_dist = sgn_2d * (pa[0] * pb[1] - pa[1] * pb[0]) / elen
+            if s_dist < -1e-11:
+                in_2d = False
+                break
+        if in_2d and has_nondegen:
+            z_0 = p0[2] + (nx * p0[0] + ny * p0[1]) / nz
+            if math.isfinite(z_0):
+                z_lo_p = min(pt[2] for pt in poly)
+                z_hi_p = max(pt[2] for pt in poly)
+                axial_zs.append(_clamp_z(z_0, z_lo_p, z_hi_p))
+
+    return axial_zs
+
+
 def _evaluate_soft_tissue_blanching(
     u_all: np.ndarray,
     v_all: np.ndarray,
     z_all: np.ndarray,
     f_arr: np.ndarray,
+    is_closed_face: np.ndarray,
     platform_radius_mm: float,
     gingival_cuff_height_mm: float,
     margin_uvz: Optional[np.ndarray],
@@ -1851,8 +2097,10 @@ def _evaluate_soft_tissue_blanching(
 
     Evaluates exact continuous radial intrusion ``r_emerg(z, theta) - r`` for every lateral gingival
     sulcus/mucosal wall triangle (``|n . w_hat| < 0.85``) clipped into the emergence height envelope
-    ``0 <= z <= z_margin(theta)``. Horizontal crest top surfaces (``|n . w_hat| >= 0.85``) are excluded
-    so exposed margins on continuous crest sheets never trigger spurious radial compression.
+    ``0 <= z <= z_margin(theta)``, including strictly interior axial ``(0, 0)`` tissue obstructions.
+    On watertight closed components, downward-facing apical/periosteal back-faces (``n_z / |n| < -1e-6``)
+    and outward-facing exterior cast walls (``n_u * u + n_v * v >= 0`` away from the emergence axis)
+    are culled cleanly so closed cast undersides never trigger phantom blanching.
     """
     if margin_uvz is None:
         r_m_max = platform_radius_mm
@@ -1896,6 +2144,74 @@ def _evaluate_soft_tissue_blanching(
 
     max_blanch = 0.0
 
+    def _eval_axial_blanch_at_z(z_0: float) -> None:
+        nonlocal max_blanch
+        if z_0 < -1e-11 or z_0 > z_m_max + 1e-10:
+            return
+        z_cl = 0.0 if z_0 < 0.0 else z_0
+        if margin_uvz is None:
+            if z_cl <= gingival_cuff_height_mm + 1e-10:
+                if platform_radius_mm > max_blanch:
+                    max_blanch = platform_radius_mm
+            return
+        for ua, va, za, ub, vb, zb, eu, ev, _sgn in sectors:
+            dz_m = zb - za
+            z_hi_s = za if za >= zb else zb
+            z_lo_s = zb if za >= zb else za
+            if z_hi_s <= 1e-12 or z_hi_s < z_cl - 1e-10:
+                continue
+            lam_lo = 0.0
+            lam_hi = 1.0
+            if z_lo_s < z_cl:
+                if abs(dz_m) <= 1e-15:
+                    continue
+                lam_cut = (z_cl - za) / dz_m
+                lam_cut = 0.0 if lam_cut < 0.0 else (1.0 if lam_cut > 1.0 else lam_cut)
+                if dz_m > 0.0:
+                    lam_lo = lam_cut
+                else:
+                    lam_hi = lam_cut
+            if lam_hi < lam_lo - 1e-12:
+                continue
+            if lam_lo > lam_hi:
+                lam_lo = lam_hi = 0.5 * (lam_lo + lam_hi)
+
+            cand_lams = [lam_lo, lam_hi]
+            if abs(dz_m) > 1e-15 and lam_hi - lam_lo > 1e-12:
+                c0 = ua * ua + va * va
+                c1 = 2.0 * (ua * eu + va * ev)
+                c2 = eu * eu + ev * ev
+                p0_c = c1 * za - 2.0 * c0 * dz_m
+                p1_c = 2.0 * c2 * za - c1 * dz_m
+                k_c = 2.0 * platform_radius_mm * dz_m
+                k2 = k_c * k_c
+                q2 = p1_c * p1_c - k2 * c2
+                q1 = 2.0 * p0_c * p1_c - k2 * c1
+                q0 = p0_c * p0_c - k2 * c0
+                q_scale = max(1.0, abs(q1), abs(q0))
+                if abs(q2) <= 1e-14 * q_scale:
+                    if abs(q1) > 1e-18:
+                        rt = -q0 / q1
+                        if lam_lo < rt < lam_hi:
+                            cand_lams.append(rt)
+                else:
+                    disc = q1 * q1 - 4.0 * q2 * q0
+                    if disc >= 0.0:
+                        sd = math.sqrt(disc)
+                        for rt in ((-q1 - sd) / (2.0 * q2), (-q1 + sd) / (2.0 * q2)):
+                            if lam_lo < rt < lam_hi:
+                                cand_lams.append(rt)
+
+            for lam in cand_lams:
+                z_m = za + lam * dz_m
+                if z_m <= 1e-12 or z_cl > z_m + 1e-10:
+                    continue
+                r_m = math.hypot(ua + lam * eu, va + lam * ev)
+                frac = min(1.0, max(0.0, z_cl / z_m))
+                r_emerg = platform_radius_mm + frac * (r_m - platform_radius_mm)
+                if r_emerg > max_blanch:
+                    max_blanch = r_emerg
+
     for fi in cand_ids.tolist():
         i0, i1, i2 = int(f_arr[fi, 0]), int(f_arr[fi, 1]), int(f_arr[fi, 2])
         p0 = (float(u_all[i0]), float(v_all[i0]), float(z_all[i0]))
@@ -1909,7 +2225,17 @@ def _evaluate_soft_tissue_blanching(
         ny = e1z * e2x - e1x * e2z
         nz = e1x * e2y - e1y * e2x
         nlen = math.hypot(nx, ny, nz)
-        if nlen <= 1e-15 or abs(nz) / nlen >= _SULCUS_WALL_MAX_ABS_NZ:
+        if nlen <= 1e-15:
+            continue
+        nx_u = nx / nlen
+        ny_u = ny / nlen
+        nz_u = nz / nlen
+        if abs(nz_u) >= _SULCUS_WALL_MAX_ABS_NZ:
+            continue
+
+        is_closed = bool(is_closed_face[fi])
+        if is_closed and nz_u < -1e-6:
+            # Closed downward-facing apical/periosteal back-face cannot be an intruding lateral sulcus wall.
             continue
 
         # Exact Sutherland-Hodgman clip of triangle against vertical emergence band 0 <= z <= z_m_max.
@@ -1919,6 +2245,36 @@ def _evaluate_soft_tissue_blanching(
         poly = _clip_poly3_halfspace(poly, lambda pt: z_m_max - pt[2])
         if not poly:
             continue
+
+        if is_closed:
+            # Cull closed exterior cast walls pointing radially away from the emergence axis (n_u*u + n_v*v >= 0),
+            # keeping only the inward-facing half (n_u*u + n_v*v <= 0) for sloped closed faces straddling the axis.
+            if not any((nx_u * pt[0] + ny_u * pt[1]) < -1e-9 for pt in poly):
+                continue
+            poly = _clip_poly3_halfspace(
+                poly, lambda pt, _nx=nx_u, _ny=ny_u: -(_nx * pt[0] + _ny * pt[1])
+            )
+            if not poly:
+                continue
+
+        # Catch strictly interior (and boundary/vertical) axial (0, 0) tissue obstructions!
+        axial_zs = _collect_axial_origin_zs(poly, p0, nx, ny, nz, nlen)
+        if axial_zs:
+            z_ax_lo = min(axial_zs)
+            z_ax_hi = max(axial_zs)
+            _eval_axial_blanch_at_z(z_ax_lo)
+            if z_ax_hi - z_ax_lo > 1e-12:
+                _eval_axial_blanch_at_z(z_ax_hi)
+                if margin_uvz is not None:
+                    for ua, va, za, ub, vb, zb, _eu, _ev, _sgn in sectors:
+                        if z_ax_lo - 1e-10 <= za <= z_ax_hi + 1e-10 and za > 1e-12:
+                            r_a = math.hypot(ua, va)
+                            if r_a > max_blanch:
+                                max_blanch = r_a
+                        if z_ax_lo - 1e-10 <= zb <= z_ax_hi + 1e-10 and zb > 1e-12:
+                            r_b = math.hypot(ub, vb)
+                            if r_b > max_blanch:
+                                max_blanch = r_b
 
         if margin_uvz is None:
             # Analytical circular cuff of constant radius R_p for z in [0, gingival_cuff_height_mm].
@@ -2183,7 +2539,7 @@ def evaluate_custom_abutment_qc(
         )
 
     max_blanch = _evaluate_soft_tissue_blanching(
-        u_all, v_all, z_all, f_w, p_rad, cuff_h, margin_uvz, margin_segs
+        u_all, v_all, z_all, f_w, is_closed_face, p_rad, cuff_h, margin_uvz, margin_segs
     )
 
     status, passed, reasons = _compute_expected_verdict(

@@ -42,11 +42,12 @@ __all__ = [
 ]
 
 # Bind canonical guards and schema sets at import time so post-import monkeypatching
-# on ivn.phi_f06_guard or ivn.custom_abutment_qc cannot weaken verification.
+# on ivn.phi_f06_guard, ivn.custom_abutment_qc, or json cannot weaken verification.
 _validate_clean_identifier = validate_clean_identifier
 _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
+_JSON_DUMPS = json.dumps
 
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(CUSTOM_ABUTMENT_FAILURE_REASON_SET)
 _ALLOWED_INDEXING: FrozenSet[str] = frozenset(INDEXING_GEOMETRIES)
@@ -166,6 +167,57 @@ def _build_frame(w_hat: Tuple[float, float, float]) -> Tuple[np.ndarray, np.ndar
     return u_hat, v_hat, w
 
 
+def _pt_to_seg_dist_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    ex = bx - ax
+    ey = by - ay
+    len2 = ex * ex + ey * ey
+    if len2 <= 1e-24:
+        return math.hypot(px - ax, py - ay)
+    t = ((px - ax) * ex + (py - ay) * ey) / len2
+    if t <= 0.0:
+        return math.hypot(px - ax, py - ay)
+    if t >= 1.0:
+        return math.hypot(px - bx, py - by)
+    return math.hypot(px - (ax + t * ex), py - (ay + t * ey))
+
+
+def _segs_intersect_or_touch_2d(
+    p1x: float,
+    p1y: float,
+    p2x: float,
+    p2y: float,
+    q1x: float,
+    q1y: float,
+    q2x: float,
+    q2y: float,
+    tol: float = 1e-10,
+) -> bool:
+    px = p2x - p1x
+    py = p2y - p1y
+    qx = q2x - q1x
+    qy = q2y - q1y
+    lp = math.hypot(px, py)
+    lq = math.hypot(qx, qy)
+    if lp <= 1e-15 or lq <= 1e-15:
+        return True
+    dq1 = (px * (q1y - p1y) - py * (q1x - p1x)) / lp
+    dq2 = (px * (q2y - p1y) - py * (q2x - p1x)) / lp
+    dp1 = (qx * (p1y - q1y) - qy * (p1x - q1x)) / lq
+    dp2 = (qx * (p2y - q1y) - qy * (p2x - q1x)) / lq
+    if ((dq1 > 0.0 and dq2 < 0.0) or (dq1 < 0.0 and dq2 > 0.0)) and (
+        (dp1 > 0.0 and dp2 < 0.0) or (dp1 < 0.0 and dp2 > 0.0)
+    ):
+        return True
+    if (
+        _pt_to_seg_dist_2d(q1x, q1y, p1x, p1y, p2x, p2y) <= tol
+        or _pt_to_seg_dist_2d(q2x, q2y, p1x, p1y, p2x, p2y) <= tol
+        or _pt_to_seg_dist_2d(p1x, p1y, q1x, q1y, q2x, q2y) <= tol
+        or _pt_to_seg_dist_2d(p2x, p2y, q1x, q1y, q2x, q2y) <= tol
+    ):
+        return True
+    return False
+
+
 def _independent_spec_curve_metrics(
     plat: Tuple[float, float, float],
     w_hat: Tuple[float, float, float],
@@ -188,6 +240,10 @@ def _independent_spec_curve_metrics(
         raise CustomAbutmentStepError("margin_curve_lps: NON_FINITE_PROJECTION")
 
     k = len(curve)
+    for idx_v in range(k):
+        if float(z_c[idx_v]) < -1e-9:
+            raise CustomAbutmentStepError("margin_curve_lps: SUB_PLATFORM_Z_NEGATIVE")
+
     segs: List[Tuple[int, int, float]] = []
     lens: List[float] = []
     for i in range(k):
@@ -211,22 +267,79 @@ def _independent_spec_curve_metrics(
         r_v = math.hypot(u_v, v_v)
         if not math.isfinite(r_v) or r_v <= 1e-9:
             raise CustomAbutmentStepError("margin_curve_lps: VERTEX_ON_AXIS")
+        z_eff = 0.0 if z_v < 0.0 else z_v
         dr = r_v - p_rad
-        if dr <= 0.0 and z_v >= 0.0:
+        if dr <= 0.0:
             return 0.0
-        return max(0.0, math.degrees(math.atan2(dr, z_v)))
+        return max(0.0, math.degrees(math.atan2(dr, z_eff)))
 
+    m_segs = len(segs)
+    seg_2d: List[Tuple[float, float, float, float, float, float, float, float]] = []
+    angle_terms: List[float] = []
     for ia, ib, _sl in segs:
         ua, va, za = float(u_c[ia]), float(v_c[ia]), float(z_c[ia])
         ub, vb, zb = float(u_c[ib]), float(v_c[ib]), float(z_c[ib])
         for fl in (_flare_at(ua, va, za), _flare_at(ub, vb, zb)):
             if fl > max_flare:
                 max_flare = fl
-        if (za < 0.0 and zb > 0.0) or (za > 0.0 and zb < 0.0):
-            t0 = -za / (zb - za)
-            r0 = math.hypot(ua + t0 * (ub - ua), va + t0 * (vb - va))
-            if r0 > 1e-9 and r0 > p_rad and 90.0 > max_flare:
-                max_flare = 90.0
+        eu = ub - ua
+        ev = vb - va
+        len2_2d = eu * eu + ev * ev
+        if not math.isfinite(len2_2d) or len2_2d <= 1e-18:
+            raise CustomAbutmentStepError("margin_curve_lps: VERTICAL_OR_DEGENERATE_2D_SEGMENT")
+        t_cl = -(ua * eu + va * ev) / len2_2d
+        if t_cl < 0.0:
+            t_cl = 0.0
+        elif t_cl > 1.0:
+            t_cl = 1.0
+        if math.hypot(ua + t_cl * eu, va + t_cl * ev) <= 1e-9:
+            raise CustomAbutmentStepError("margin_curve_lps: SEGMENT_CROSSES_ABUTMENT_AXIS")
+        seg_2d.append(
+            (
+                ua,
+                va,
+                ub,
+                vb,
+                ua if ua <= ub else ub,
+                ub if ua <= ub else ua,
+                va if va <= vb else vb,
+                vb if va <= vb else va,
+            )
+        )
+        angle_terms.append(math.atan2(ua * vb - va * ub, ua * ub + va * vb))
+
+    for s_idx in range(m_segs):
+        ua, va, ub, vb, _u0, _u1, _v0, _v1 = seg_2d[s_idx]
+        ub2, vb2, uc, vc, _u2, _u3, _v2, _v3 = seg_2d[(s_idx + 1) % m_segs]
+        e1x, e1y = ub - ua, vb - va
+        e2x, e2y = uc - ub2, vc - vb2
+        l1 = math.hypot(e1x, e1y)
+        l2 = math.hypot(e2x, e2y)
+        if ((e1x * e2x + e1y * e2y) / (l1 * l2)) <= -1.0 + 1e-12:
+            raise CustomAbutmentStepError("margin_curve_lps: SELF_INTERSECTING_2D_LOOP")
+
+    order_u = sorted(range(m_segs), key=lambda idx: seg_2d[idx][4])
+    for pos_a in range(m_segs):
+        idx_a = order_u[pos_a]
+        p1x, p1y, p2x, p2y, _u0a, u1a, v0a, v1a = seg_2d[idx_a]
+        for pos_b in range(pos_a + 1, m_segs):
+            idx_b = order_u[pos_b]
+            q1x, q1y, q2x, q2y, u0b, _u1b, v0b, v1b = seg_2d[idx_b]
+            if u0b > u1a + 1e-10:
+                break
+            if v1a < v0b - 1e-10 or v1b < v0a - 1e-10:
+                continue
+            if (idx_a + 1) % m_segs == idx_b or (idx_b + 1) % m_segs == idx_a:
+                continue
+            if _segs_intersect_or_touch_2d(p1x, p1y, p2x, p2y, q1x, q1y, q2x, q2y):
+                raise CustomAbutmentStepError("margin_curve_lps: SELF_INTERSECTING_2D_LOOP")
+
+    total_wind_rad = math.fsum(angle_terms)
+    if not math.isfinite(total_wind_rad):
+        raise CustomAbutmentStepError("margin_curve_lps: NON_FINITE_WINDING")
+    wind_turns = round(total_wind_rad / (2.0 * math.pi))
+    if abs(total_wind_rad - wind_turns * 2.0 * math.pi) > 1e-6 or abs(wind_turns) != 1:
+        raise CustomAbutmentStepError("margin_curve_lps: MUST_ENCLOSE_ABUTMENT_AXIS")
 
     return _clean_zero(perim), _clean_zero(max_flare)
 
@@ -609,7 +722,7 @@ def custom_abutment_diagnostics(
     """
     clean_tag = _guard_id(case_tag, "case_tag")
 
-    if review_graph is not None and not isinstance(review_graph, ReviewGraph):
+    if review_graph is not None and type(review_graph) is not ReviewGraph:
         raise CustomAbutmentStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
 
     if type(qc_results) not in (list, tuple):
@@ -714,7 +827,7 @@ def custom_abutment_diagnostics(
         raise CustomAbutmentStepError(str(exc)) from None
 
     try:
-        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        _JSON_DUMPS(payload, allow_nan=False, ensure_ascii=False)
     except (TypeError, ValueError):
         raise CustomAbutmentStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
