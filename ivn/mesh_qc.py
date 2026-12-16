@@ -545,7 +545,9 @@ _PQC_PHI_EMAIL_RE = _re.compile(
 _PQC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
     r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
-    r"|other[\s_.\-]*patient"
+    r"|other[\s_.\-]*patient(?:[\s_.\-]*names?)?"
+    r"|accession[\s_.\-]*number|accessionnumber"
+    r"|study[\s_.\-]*id|studyid"
     r"|birth[\s_.\-]*date"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
@@ -565,9 +567,19 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
-    r"|(?:HU|GV)(?=\d|[:=]|$)"
+    r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
+    r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
-_PQC_F06_D_GRADE_RE = _re.compile(r"(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_])", _re.IGNORECASE)
+_PQC_F06_D_GRADE_RE = _re.compile(
+    r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
+    r"|[A-Z]{2,}d[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|(?<=[a-z])D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[\s_.\-]*[1-4](?:$|[\W_])"
+)
 _PQC_FORBIDDEN_TOKENS = frozenset(
     {
         "patient",
@@ -616,9 +628,11 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
+    stripped_sep = _re.sub(r"[\s_.\-]+", "", value)
     if (
         _PQC_PHI_SUBSTR_RE.search(value)
         or _PQC_PHI_SUBSTR_RE.search(camel)
+        or _PQC_PHI_SUBSTR_RE.search(stripped_sep)
         or _PQC_PHI_PREFIXED_CODE_RE.search(value)
         or _PQC_PHI_SEP_UNIT_RE.search(value)
         or _PQC_PHI_SEP_UNIT_RE.search(camel)
@@ -962,14 +976,16 @@ def _pqc_count_nested_shell_pairs(
         return 0
     centers: _List[np.ndarray] = []
     radii: _List[float] = []
-    all_f_cents: _List[np.ndarray] = []
+    all_probe_pts: _List[np.ndarray] = []
     for fc in closed_comp_faces:
         pts_c = v_used[np.unique(fc)]
         cent = _pqc_two_pass_centroid(pts_c)
         rad = float(np.max(np.linalg.norm(pts_c - cent, axis=1)))
         centers.append(cent)
         radii.append(rad)
-        all_f_cents.append((v_used[fc[:, 0]] + v_used[fc[:, 1]] + v_used[fc[:, 2]]) / 3.0)
+        f_cents = (v_used[fc[:, 0]] + v_used[fc[:, 1]] + v_used[fc[:, 2]]) / 3.0
+        # P3-1R: test BOTH component vertices AND face centroids so poking apices are never misclassified as nested
+        all_probe_pts.append(np.vstack((pts_c, f_cents)))
 
     n_nested = 0
     for i in range(m):
@@ -978,9 +994,9 @@ def _pqc_count_nested_shell_pairs(
             if dist_ij > radii[i] + radii[j] + 1e-9:
                 continue
             nested = _pqc_all_centroids_strictly_inside(
-                all_f_cents[i], v_used, closed_comp_faces[j], centers[j], radii[j]
+                all_probe_pts[i], v_used, closed_comp_faces[j], centers[j], radii[j]
             ) or _pqc_all_centroids_strictly_inside(
-                all_f_cents[j], v_used, closed_comp_faces[i], centers[i], radii[i]
+                all_probe_pts[j], v_used, closed_comp_faces[i], centers[i], radii[i]
             )
             if nested:
                 n_nested += 1

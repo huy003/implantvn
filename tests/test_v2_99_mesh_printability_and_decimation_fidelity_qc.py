@@ -1657,3 +1657,140 @@ def test_41_r2_p3_2_decimation_impossible_inv_vol_cancelling_zero_vol_and_bounds
     s_zero = print_and_decimation_qc_summary(decimation_qc=qc_zero)
     assert s_zero["overall_status"] == "FAIL"
     assert "ORIENTATION_OR_VOLUME_SIGN_INVALID" in s_zero["blocking_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V299R R3 Regression Tests (P1-1R, P1-2R, P2-1R, P3-1R)
+# ---------------------------------------------------------------------------
+
+
+def test_42_r3_p1_1r_threshold_independent_strict_qc_monotonicity() -> None:
+    """AUDIT-V299R P1-1R: measured hausdorff/rms & sample counts are 100% invariant to max_hausdorff_mm."""
+    v1, f1 = _box_mesh(20.0, 20.0, 10.0)
+    v2, f2 = _subdivide_box_opposite_diagonals(20.0, 20.0, 10.0)
+    v2[9, 2] += 0.5  # +0.5 mm top tent peak
+
+    qc_loose = evaluate_decimation_geometric_fidelity(
+        v1, f1, v2, f2, max_hausdorff_mm=50.0, max_rms_mm=0.10, max_volume_drift_pct=50.0
+    )
+    qc_tight = evaluate_decimation_geometric_fidelity(
+        v1, f1, v2, f2, max_hausdorff_mm=1.0, max_rms_mm=0.10, max_volume_drift_pct=50.0
+    )
+    qc_ultra = evaluate_decimation_geometric_fidelity(
+        v1, f1, v2, f2, max_hausdorff_mm=0.1, max_rms_mm=0.10, max_volume_drift_pct=50.0
+    )
+
+    assert qc_loose.n_orig_samples == qc_tight.n_orig_samples == qc_ultra.n_orig_samples
+    assert qc_loose.n_dec_samples == qc_tight.n_dec_samples == qc_ultra.n_dec_samples
+    assert qc_loose.hausdorff_mm == qc_tight.hausdorff_mm == qc_ultra.hausdorff_mm
+    assert qc_loose.forward_hausdorff_mm == qc_tight.forward_hausdorff_mm == qc_ultra.forward_hausdorff_mm
+    assert qc_loose.backward_hausdorff_mm == qc_tight.backward_hausdorff_mm == qc_ultra.backward_hausdorff_mm
+    assert qc_loose.rms_mm == qc_tight.rms_mm == qc_ultra.rms_mm
+    # Strict monotonicity: tightening threshold can NEVER flip FAIL -> PASS
+    assert qc_loose.passed or (not qc_tight.passed)
+    assert qc_tight.passed or (not qc_ultra.passed)
+    assert qc_ultra.status == "FAIL" and "HAUSDORFF_EXCEEDED" in qc_ultra.failure_reasons
+
+
+def test_43_r3_p1_2r_sibling_dicom_obfuscated_and_prefixed_f06_zero_echo() -> None:
+    """AUDIT-V299R P1-2R: all 10 sibling DICOM/obfuscated/F06 bypasses blocked with 0 echo; clean IDs pass."""
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    bypasses = (
+        ("AccessionNumber-TEST", "Accession"),
+        ("StudyID-SYN", "StudyID"),
+        ("SITE-Pa.tientName-SYN", "Pa.tientName"),
+        ("SITEHU_850", "SITEHU"),
+        ("SITEhu_850", "SITEhu"),
+        ("SITEhu850", "SITEhu850"),
+        ("SITEGV_850", "SITEGV"),
+        ("SITEgv_850", "SITEgv"),
+        ("SITEd2", "SITEd2"),
+        ("SITED2", "SITED2"),
+    )
+    for payload, secret in bypasses:
+        with pytest.raises(MeshError) as mq_exc:
+            evaluate_guide_printability_mesh_qc(
+                v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=payload
+            )
+        assert payload not in str(mq_exc.value) and secret not in str(mq_exc.value)
+        with pytest.raises(MeshPrintQCError) as ui_exc:
+            print_and_decimation_qc_summary(part_id=payload)
+        assert payload not in str(ui_exc.value) and secret not in str(ui_exc.value)
+
+    for clean_id in (
+        "guide_lower_36",
+        "IMP-46",
+        "tooth_16",
+        "SITE_LOWER_36",
+        "huan_luyen_mo_hinh",
+        "MandibleHull_v2",
+        "GUIDED2",
+    ):
+        qc = evaluate_guide_printability_mesh_qc(
+            v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=clean_id
+        )
+        assert qc.part_id == clean_id
+        summary = print_and_decimation_qc_summary(qc, part_id=clean_id)
+        assert summary["part_id"] == clean_id and summary["phi_free"] is True
+
+
+def test_44_r3_p2_1r_float64_clip_before_int64_cast_no_warning_no_wrap() -> None:
+    """AUDIT-V299R P2-1R: extreme scales (1e25 box, 1e-18 step) emit 0 RuntimeWarnings and never wrap int64."""
+    import warnings
+
+    from ivn.mesh_decimate import _dqc_prepare_mesh, _dqc_surface_samples
+
+    v_slab, f_slab = _box_mesh(100.0, 100.0, 0.2, origin=(0.0, 0.0, 0.0))
+    prep = _dqc_prepare_mesh(v_slab, f_slab, "slab")
+    v_rel = prep["v_used"] - prep["v_used"].mean(axis=0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        s_tiny = _dqc_surface_samples(v_rel, prep["f_used"], prep["ue"], target_step_mm=1e-18)
+    assert len(caught) == 0, [str(w.message) for w in caught]
+    # Must saturate cleanly to max budget (~10k+ samples), NEVER wrap to INT64_MIN -> k=3 (~122 samples)
+    assert len(s_tiny) > 5_000
+
+    # Also test extreme 1e25 box scale end-to-end with 0 RuntimeWarnings
+    v_big = v_slab * 1e23  # span 1e25
+    with warnings.catch_warnings(record=True) as caught2:
+        warnings.simplefilter("always", RuntimeWarning)
+        qc_big = evaluate_decimation_geometric_fidelity(
+            v_big, f_slab, v_big, f_slab, max_hausdorff_mm=1e20, max_rms_mm=1e20, max_volume_drift_pct=1.0
+        )
+    assert len(caught2) == 0, [str(w.message) for w in caught2]
+    assert qc_big.status == "PASS"
+    assert qc_big.hausdorff_mm <= 1e-14 * 1e25
+
+
+def test_45_r3_p3_1r_poking_tetrahedron_not_misclassified_as_nested() -> None:
+    """AUDIT-V299R P3-1R: tetrahedron with all 4 centroids inside [-5,5]^3 but apex at z=8 has n_nested=0."""
+    v_cube, f_cube = _box_mesh(10.0, 10.0, 10.0, origin=(-5.0, -5.0, -5.0))
+    # Base triangle at z=-3 inside cube, apex poking out at z=+8:
+    # Centroids of the 3 side faces have z = (-3 - 3 + 8)/3 = +0.667 (all strictly inside [-5,5]^3!)
+    v_tet = np.array(
+        [
+            [-2.0, -2.0, -3.0],
+            [2.0, -2.0, -3.0],
+            [0.0, 2.0, -3.0],
+            [0.0, 0.0, 8.0],
+        ],
+        dtype=np.float64,
+    )
+    f_tet = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    vm, fm = _merge_meshes(v_cube, f_cube, v_tet, f_tet)
+
+    for seed in (101, 202, 303):
+        rot, t = _se3_transform(seed, t_norm=1000.0)
+        qc = evaluate_guide_printability_mesh_qc(
+            vm @ rot.T + t,
+            fm,
+            min_edge_length_mm=0.5,
+            max_aspect_ratio=10.0,
+            min_wall_volume_mm3=10.0,
+            check_self_intersections=True,
+        )
+        assert qc.n_nested_shell_pairs == 0
+        assert qc.n_self_intersections is not None and qc.n_self_intersections > 0
+        assert qc.status == "FAIL"
+        assert "SELF_INTERSECTIONS_EXCEEDED" in qc.failure_reasons
+        assert "NESTED_SHELL_DETECTED" not in qc.failure_reasons

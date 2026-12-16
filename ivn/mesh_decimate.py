@@ -550,15 +550,24 @@ def _dqc_surface_samples(
         )
         coarse_ids = np.flatnonzero(l_max > target_step_mm * (1.0 + 1e-9))
         if 0 < len(coarse_ids) <= 15_000:
-            k_arr = np.ceil(l_max[coarse_ids] / target_step_mm - 1e-9).astype(np.int64)
-            k_arr = np.clip(k_arr, 3, _DQC_MAX_SUBDIV_ORDER)
+            max_ord_f = float(_DQC_MAX_SUBDIV_ORDER)
+            with np.errstate(over="ignore", invalid="ignore"):
+                ratio = l_max[coarse_ids] / float(target_step_mm)
+            if bool(np.any(np.isnan(ratio))):
+                raise MeshDecimateError("tỉ lệ chia lưới bề mặt không hợp lệ (NaN)")
+            k_f = np.ceil(np.minimum(ratio, max_ord_f) - 1e-9)
+            k_arr = np.clip(k_f, 3.0, max_ord_f).astype(np.int64)
             pts_per = (k_arr + 1) * (k_arr + 2) // 2 - 3
             tot_extra = int(pts_per.sum())
             if tot_extra > _DQC_MAX_EXTRA_SAMPLES:
                 scale = math.sqrt(float(tot_extra) / float(_DQC_MAX_EXTRA_SAMPLES))
-                h_eff = target_step_mm * scale
-                k_arr = np.ceil(l_max[coarse_ids] / h_eff - 1e-9).astype(np.int64)
-                k_arr = np.clip(k_arr, 2, _DQC_MAX_SUBDIV_ORDER)
+                h_eff = float(target_step_mm) * scale
+                with np.errstate(over="ignore", invalid="ignore"):
+                    ratio_eff = l_max[coarse_ids] / h_eff
+                if bool(np.any(np.isnan(ratio_eff))):
+                    raise MeshDecimateError("tỉ lệ chia lưới bề mặt sau co giãn không hợp lệ (NaN)")
+                k_eff_f = np.ceil(np.minimum(ratio_eff, max_ord_f) - 1e-9)
+                k_arr = np.clip(k_eff_f, 2.0, max_ord_f).astype(np.int64)
                 while True:
                     pts_per = np.where(k_arr >= 3, (k_arr + 1) * (k_arr + 2) // 2 - 3, 0)
                     if int(pts_per.sum()) <= _DQC_MAX_EXTRA_SAMPLES:
@@ -1006,8 +1015,8 @@ def evaluate_decimation_geometric_fidelity(
 ) -> DecimationDeviationQC:
     """Evaluate exact bidirectional surface-to-surface decimation fidelity & topology preservation.
 
-    Samples vertices + face centroids + unique edge midpoints (+ adaptive barycentric lattice on
-    coarse triangles exceeding ``max_hausdorff_mm``) on BOTH surfaces and evaluates exact closest
+    Samples vertices + face centroids + unique edge midpoints (+ threshold-independent intrinsic
+    adaptive barycentric lattice on coarse triangles) on BOTH surfaces and evaluates exact closest
     point-to-triangle distance via radius-stratified cKDTree + ivn.mesh_offset._point_tri_dist2 in
     a shared two-pass centroid-shifted frame (SE(3) 1000 mm invariant < 1e-11). Zero hardcoded defaults.
     """
@@ -1028,8 +1037,17 @@ def evaluate_decimation_geometric_fidelity(
     if not (np.all(np.isfinite(ov_rel)) and np.all(np.isfinite(dv_rel))):
         raise MeshDecimateError("tọa độ sau dịch tâm chung không hữu hạn")
 
-    orig_samples = _dqc_surface_samples(ov_rel, orig["f_used"], orig["ue"], target_step_mm=max_h_thr)
-    dec_samples = _dqc_surface_samples(dv_rel, dec["f_used"], dec["ue"], target_step_mm=max_h_thr)
+    # Intrinsic SE(3)-invariant sampling step derived solely from each mesh's Euclidean diameter
+    # (100% independent of caller thresholds max_hausdorff_mm / max_rms_mm -> strict QC monotonicity)
+    c_dec = _dqc_wrap_mesh_error(_pqc_two_pass_centroid, dec["v_used"])
+    dv_own = dec["v_used"] - c_dec
+    r_max_orig = float(np.max(np.linalg.norm(ov_rel, axis=1)))
+    r_max_dec = float(np.max(np.linalg.norm(dv_own, axis=1)))
+    step_orig = (2.0 * r_max_orig) / 50.0 if math.isfinite(r_max_orig) and r_max_orig > 0.0 else None
+    step_dec = (2.0 * r_max_dec) / 50.0 if math.isfinite(r_max_dec) and r_max_dec > 0.0 else None
+
+    orig_samples = _dqc_surface_samples(ov_rel, orig["f_used"], orig["ue"], target_step_mm=step_orig)
+    dec_samples = _dqc_surface_samples(dv_rel, dec["f_used"], dec["ue"], target_step_mm=step_dec)
 
     try:
         d_fwd = _dqc_exact_unsigned_distances(dv_rel, dec["f_used"], orig_samples)

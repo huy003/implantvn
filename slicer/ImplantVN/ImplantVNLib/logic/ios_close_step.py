@@ -123,7 +123,9 @@ _QC_MAX_EXTRA_SAMPLES: int = 12_000
 _QC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
     r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
-    r"|other[\s_.\-]*patient"
+    r"|other[\s_.\-]*patient(?:[\s_.\-]*names?)?"
+    r"|accession[\s_.\-]*number|accessionnumber"
+    r"|study[\s_.\-]*id|studyid"
     r"|birth[\s_.\-]*date"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
@@ -143,9 +145,19 @@ _QC_PHI_SEP_UNIT_RE = _re.compile(
     r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
-    r"|(?:HU|GV)(?=\d|[:=]|$)"
+    r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
+    r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
-_QC_F06_D_GRADE_RE = _re.compile(r"(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_])", _re.IGNORECASE)
+_QC_F06_D_GRADE_RE = _re.compile(
+    r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
+    r"|[A-Z]{2,}d[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|(?<=[a-z])D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[\s_.\-]*[1-4](?:$|[\W_])"
+)
 _QC_FORBIDDEN_TOKENS = frozenset(
     {
         "patient",
@@ -198,9 +210,11 @@ def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
+    stripped_sep = _re.sub(r"[\s_.\-]+", "", value)
     if (
         _QC_PHI_SUBSTR_RE.search(value)
         or _QC_PHI_SUBSTR_RE.search(camel)
+        or _QC_PHI_SUBSTR_RE.search(stripped_sep)
         or _QC_PHI_PREFIXED_CODE_RE.search(value)
         or _QC_PHI_SEP_UNIT_RE.search(value)
         or _QC_PHI_SEP_UNIT_RE.search(camel)
