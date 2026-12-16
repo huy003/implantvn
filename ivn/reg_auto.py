@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import combinations, islice
 from typing import Any, Dict, List, Optional, Tuple
@@ -100,8 +100,22 @@ class AutoRegProposal:
 # Bề mặt răng từ nhãn phân đoạn (thuần NumPy/SciPy; ở Slicer dùng flying edges nếu cần lưới)
 # ---------------------------------------------------------------------------
 
+def _materialize_iterators(obj: Any) -> Any:
+    """Hiện thực hóa một lượt mọi Iterator/generator đơn lẻ hoặc lồng nhau để không tiêu thụ phá hủy khi dùng lại."""
+    if isinstance(obj, (np.ndarray, str, bytes, bytearray)) or not isinstance(obj, Iterable):
+        return obj
+    if isinstance(obj, Mapping):
+        return obj
+    if isinstance(obj, Iterator):
+        return [_materialize_iterators(x) for x in obj]
+    items = list(obj)
+    if any(isinstance(x, Iterable) and not isinstance(x, (np.ndarray, str, bytes, bytearray, Mapping)) for x in items):
+        return [_materialize_iterators(x) for x in items]
+    return obj
+
+
 def _contains_bool(obj: Any) -> bool:
-    """Đệ quy phát hiện phần tử kiểu bool trong mọi Iterable (list, tuple, deque, UserList, ndarray...)."""
+    """Đệ quy phát hiện phần tử kiểu bool trong mọi Iterable (list, tuple, deque, UserList, generator, ndarray...)."""
     if isinstance(obj, (bool, np.bool_)):
         return True
     if isinstance(obj, np.ndarray):
@@ -112,6 +126,8 @@ def _contains_bool(obj: Any) -> bool:
         return False
     if isinstance(obj, (str, bytes, bytearray)):
         return False
+    if isinstance(obj, Mapping):
+        return any(_contains_bool(k) or _contains_bool(v) for k, v in obj.items())
     if isinstance(obj, Iterable):
         return any(_contains_bool(x) for x in obj)
     return False
@@ -228,6 +244,108 @@ def _extract_iso_crossings(
     return np.vstack(coords_list), np.vstack(grad_list)
 
 
+def _filter_exposed_crown_mask(
+    kji_sel: np.ndarray,
+    pts_int_sel: np.ndarray,
+    bone_mask: np.ndarray,
+    gram: np.ndarray,
+    bone_clearance_mm: float,
+) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+    """Lọc điểm bề mặt thân răng lộ ngoài xương ổ trong hệ metric nội tại ``gram = A^T A`` (bất biến tuyệt đối SE(3)).
+
+    Chỉ giữ các điểm giao bề mặt răng không chạm vùng giãn nở vật lý ``bone_clearance_mm`` của ``bone_mask`` và kiểm
+    tra bảo toàn chu vi cung hàm để không làm co mẫu số độ phủ toàn cung (cổng ``V2-57 R-1``).
+    """
+    n_full = len(kji_sel)
+    if not bone_mask.any() or n_full < 100:
+        return None, {
+            "n_full_points": int(n_full),
+            "exposed_crown_filtered": False,
+            "exposed_crown_reason": "empty_bone_mask",
+        }
+    gram_inv = np.linalg.inv(gram)
+    r_eff = float(bone_clearance_mm) * (1.0 + 1e-6)
+    rad_ijk = np.maximum(np.ceil(r_eff * np.sqrt(np.maximum(np.diag(gram_inv), 0.0))).astype(int), 1)
+    ri, rj, rk = int(rad_ijk[0]), int(rad_ijk[1]), int(rad_ijk[2])
+    pad_kji = np.array([rk + 2, rj + 2, ri + 2], dtype=int)
+    lo_b = np.maximum(np.floor(kji_sel.min(axis=0)).astype(int) - pad_kji, 0)
+    hi_b = np.minimum(np.ceil(kji_sel.max(axis=0)).astype(int) + pad_kji + 1, np.array(bone_mask.shape, dtype=int))
+    b_sub = bone_mask[lo_b[0]:hi_b[0], lo_b[1]:hi_b[1], lo_b[2]:hi_b[2]]
+    if not b_sub.any():
+        return None, {
+            "n_full_points": int(n_full),
+            "exposed_crown_filtered": False,
+            "exposed_crown_reason": "no_bone_near_teeth",
+        }
+    dk, dj, di = np.ogrid[-rk:rk + 1, -rj:rj + 1, -ri:ri + 1]
+    d_mm2 = (
+        gram[0, 0] * (di * di)
+        + gram[1, 1] * (dj * dj)
+        + gram[2, 2] * (dk * dk)
+        + 2.0 * gram[0, 1] * (di * dj)
+        + 2.0 * gram[0, 2] * (di * dk)
+        + 2.0 * gram[1, 2] * (dj * dk)
+    )
+    struct_kji = d_mm2 <= (r_eff * r_eff)
+    b_dil = ndimage.binary_dilation(b_sub, structure=struct_kji)
+    kji_local = kji_sel - lo_b.astype(np.float64)
+    occ = ndimage.map_coordinates(b_dil.astype(np.float32), kji_local.T, order=1, mode="nearest")
+    keep = occ <= 0.1
+    n_keep = int(keep.sum())
+    min_pts = max(100, int(0.10 * n_full))
+    if n_keep < min_pts:
+        return None, {
+            "n_full_points": int(n_full),
+            "exposed_crown_filtered": False,
+            "exposed_crown_reason": "insufficient_exposed_points",
+            "n_exposed_candidate": n_keep,
+        }
+    if n_keep == n_full:
+        return None, {
+            "n_full_points": int(n_full),
+            "exposed_crown_filtered": False,
+            "exposed_crown_reason": "all_points_exposed",
+        }
+
+    # Bảo toàn 100% chu vi cung hàm (bất biến SE(3)): kiểm độ phủ ô dọc trục chính cung hàm và mặt phẳng ngang trực giao
+    # vector chân răng -> thân răng để mặt nạ xương lỗi che nửa hàm không bao giờ làm co mẫu số R-1.
+    c_int, vt_int = _canonical_pca_frame(pts_int_sel)
+    s_arch = (pts_int_sel - c_int) @ vt_int[0]
+    arch_bins = np.floor((s_arch - float(s_arch.min())) / 6.0 + 0.137921).astype(np.int64)
+    arch_axis_ret = float(len(np.unique(arch_bins[keep]))) / float(max(len(np.unique(arch_bins)), 1))
+
+    u_occ = pts_int_sel[keep].mean(axis=0) - pts_int_sel[~keep].mean(axis=0)
+    u_norm = float(np.linalg.norm(u_occ))
+    if u_norm > 1e-6:
+        e_occ = u_occ / u_norm
+        v_ref = vt_int[int(np.argmin(np.abs(vt_int @ e_occ)))]
+        b1 = v_ref - float(np.dot(v_ref, e_occ)) * e_occ
+        b1 /= max(float(np.linalg.norm(b1)), 1e-30)
+        b2 = np.cross(e_occ, b1)
+        b2 /= max(float(np.linalg.norm(b2)), 1e-30)
+        basis_2d = np.stack((b1, b2))
+    else:
+        basis_2d = vt_int[:2]
+    uv = (pts_int_sel - c_int) @ basis_2d.T
+    uv_bins = np.floor((uv - uv.min(axis=0)) / 6.0 + 0.137921).astype(np.int64)
+    footprint_ret = float(len(np.unique(uv_bins[keep], axis=0))) / float(max(len(np.unique(uv_bins, axis=0)), 1))
+    if arch_axis_ret < 0.75 or footprint_ret < 0.65:
+        return None, {
+            "n_full_points": int(n_full),
+            "exposed_crown_filtered": False,
+            "exposed_crown_reason": "arch_perimeter_truncated",
+            "arch_axis_retention": arch_axis_ret,
+            "arch_footprint_retention": footprint_ret,
+        }
+    return keep, {
+        "n_full_points": int(n_full),
+        "exposed_crown_filtered": True,
+        "bone_clearance_mm": float(bone_clearance_mm),
+        "arch_axis_retention": arch_axis_ret,
+        "arch_footprint_retention": footprint_ret,
+    }
+
+
 def teeth_surface_from_mask(
     mask: np.ndarray,
     affine_lps: np.ndarray,
@@ -235,6 +353,8 @@ def teeth_surface_from_mask(
     min_component_fraction: float,
     smooth_sigma_vox: float,
     cell_mm: float,
+    bone_mask: Optional[np.ndarray] = None,
+    bone_clearance_mm: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Điểm + pháp tuyến ngoài của bề mặt mặt nạ răng (dưới voxel), trong ``CBCT_LPS`` (mm).
 
@@ -242,7 +362,8 @@ def teeth_surface_from_mask(
     thông có thể tích >= ``min_component_fraction`` * thành phần lớn nhất (loại đảo phân đoạn nhiễu). Làm mượt đẳng
     hướng theo đơn vị mm vật lý (quy đổi từ ``smooth_sigma_vox * min_spacing``), trích mặt đẳng trị 0,5 trực tiếp
     trên cạnh cắt 3 trục (bảo toàn mặt nhai trên bản mỏng 1 lát), và lấy mẫu ``cell_mm`` trong hệ metric nội tại
-    (bất biến ``SE(3)``).
+    (bất biến ``SE(3)``). Khi truyền ``bone_mask`` + ``bone_clearance_mm``, loại bỏ phần bề mặt chân răng chìm trong
+    xương ổ mà vẫn giữ trọn vẹn chu vi cung hàm và bất biến ``SE(3)`` tuyệt đối.
     """
     m = np.asarray(mask)
     if m.ndim != 3 or m.dtype != bool:
@@ -253,6 +374,27 @@ def teeth_surface_from_mask(
                   ("cell_mm", cell_mm)):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0:
             raise AutoRegError(f"{nm}: cần số hữu hạn > 0")
+    b_arr: Optional[np.ndarray] = None
+    if bone_mask is not None:
+        b_arr = np.asarray(bone_mask)
+        if b_arr.ndim != 3 or b_arr.dtype != bool or b_arr.shape != m.shape:
+            raise AutoRegError("bone_mask phải là mảng bool 3D [k, j, i] cùng shape với mask")
+        if (
+            bone_clearance_mm is None
+            or isinstance(bone_clearance_mm, bool)
+            or not isinstance(bone_clearance_mm, (int, float))
+            or not math.isfinite(float(bone_clearance_mm))
+            or float(bone_clearance_mm) <= 0.0
+        ):
+            raise AutoRegError("bone_clearance_mm: cần số hữu hạn > 0 khi truyền bone_mask")
+    elif bone_clearance_mm is not None:
+        if (
+            isinstance(bone_clearance_mm, bool)
+            or not isinstance(bone_clearance_mm, (int, float))
+            or not math.isfinite(float(bone_clearance_mm))
+            or float(bone_clearance_mm) <= 0.0
+        ):
+            raise AutoRegError("bone_clearance_mm: cần số hữu hạn > 0")
     aff = _aff(affine_lps)
     lin = aff[:3, :3]
     try:
@@ -291,7 +433,8 @@ def teeth_surface_from_mask(
         raise AutoRegError("Không trích xuất được điểm bề mặt hợp lệ từ mặt nạ răng")
     kji_loc, g_w, norm = kji_loc[ok], g_w[ok], norm[ok]
     n_out = -g_w / norm[:, None]
-    ijk = (kji_loc + origin_kji)[:, ::-1].astype(np.float64)
+    kji_world = (kji_loc + origin_kji).astype(np.float64)
+    ijk = kji_world[:, ::-1]
     pts = ijk @ lin.T + aff[:3, 3]
     # Lấy mẫu ô theo hệ metric nội tại Cholesky(A^T A) -> bất biến tuyệt đối dưới SE(3).
     gram = lin.T @ lin
@@ -312,9 +455,26 @@ def teeth_surface_from_mask(
     cell_key = np.hstack((cell, n_bucket))
     _, first = np.unique(cell_key, axis=0, return_index=True)
     first.sort()
-    info = {"n_edge_voxels": int(len(kji_loc)), "n_points": int(len(first)), "components_kept": int(len(keep_ids)),
-            "components_dropped": dropped, "voxels_kept": int(sub.sum()), "sigma_mm": float(sigma_mm)}
-    return pts[first], n_out[first], info
+    pts_sel = pts[first]
+    nrm_sel = n_out[first]
+    info: Dict[str, Any] = {
+        "n_edge_voxels": int(len(kji_loc)),
+        "n_points": int(len(pts_sel)),
+        "components_kept": int(len(keep_ids)),
+        "components_dropped": dropped,
+        "voxels_kept": int(sub.sum()),
+        "sigma_mm": float(sigma_mm),
+    }
+    if b_arr is not None:
+        keep_exp, exp_info = _filter_exposed_crown_mask(
+            kji_world[first], pts_int[first], b_arr, gram, float(bone_clearance_mm)
+        )
+        info.update(exp_info)
+        if keep_exp is not None:
+            pts_sel = pts_sel[keep_exp]
+            nrm_sel = nrm_sel[keep_exp]
+            info["n_points"] = int(len(pts_sel))
+    return pts_sel, nrm_sel, info
 
 
 # ---------------------------------------------------------------------------
@@ -353,10 +513,19 @@ def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray, np.
     Các điểm thiếu hướng (||n|| <= 1e-9) được đặt pháp tuyến [0, 0, 0] và KHÔNG bị xóa khỏi mẫu số QC
     để tránh phóng đại độ phủ ``target_coverage``.
     """
+    if isinstance(pts, (str, bytes, bytearray, Mapping, set, frozenset)) or isinstance(
+        nrm, (str, bytes, bytearray, Mapping, set, frozenset)
+    ):
+        raise AutoRegError(f"{name}: cần điểm/pháp tuyến dạng mảng số thực (N>=100, 3)")
+    pts = _materialize_iterators(pts)
+    nrm = _materialize_iterators(nrm)
     if _contains_bool(pts) or _contains_bool(nrm):
         raise AutoRegError(f"{name}: không được chứa phần tử kiểu bool")
-    p = np.asarray(pts, dtype=np.float64)
-    n = np.asarray(nrm, dtype=np.float64)
+    try:
+        p = np.asarray(pts, dtype=np.float64)
+        n = np.asarray(nrm, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise AutoRegError(f"{name}: cần điểm/pháp tuyến số thực (N>=100, 3) cùng shape") from exc
     if p.ndim != 2 or p.shape[1] != 3 or n.shape != p.shape or len(p) < 100:
         raise AutoRegError(f"{name}: cần điểm/pháp tuyến (N>=100, 3) cùng shape")
     if not (np.all(np.isfinite(p)) and np.all(np.isfinite(n))):
@@ -370,19 +539,6 @@ def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray, np.
     return p, n_unit, ok
 
 
-def _orient_axis_invariant(q: np.ndarray, axis: np.ndarray, r2: np.ndarray) -> np.ndarray:
-    """Khử dấu một trục đơn vị theo tiêu chí bất biến SE(3), tỉ lệ và hoán vị thứ tự điểm."""
-    ax = np.asarray(axis, dtype=np.float64)
-    an = float(np.linalg.norm(ax))
-    if an > 0.0:
-        ax = ax / an
-    proj = q @ ax
-    abs_cube = float(np.sum(np.abs(proj) ** 3))
-    m3 = float(np.sum(proj ** 3))
-    if abs_cube > 0.0 and abs(m3) > 1e-10 * abs_cube:
-        return -ax if m3 < 0.0 else ax
-    r2_abs = float(np.sum(r2 * np.abs(proj)))
-    r2_proj = float(np.sum(r2 * proj))
 def _orient_axis_invariant_status(q: np.ndarray, axis: np.ndarray, r2: np.ndarray) -> Tuple[np.ndarray, bool]:
     """Khử dấu trục đơn vị theo tiêu chí bất biến SE(3)/tỉ lệ/hoán vị; trả ``(axis, uniquely_oriented)``."""
     ax = np.asarray(axis, dtype=np.float64)

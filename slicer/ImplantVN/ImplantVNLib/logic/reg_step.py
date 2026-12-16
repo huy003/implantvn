@@ -618,17 +618,57 @@ def register_reg_step(session: Any) -> None:
 
 # --- A11-16: đề xuất đăng ký IOS -> CBCT tự động (không landmark) -------------------------------------
 
-def teeth_target_from_bundle(bundle: Any, preset: RegistrationPreset) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Điểm + pháp tuyến bề mặt răng của đúng hàm từ phân đoạn AI (``seg.npz``, nhãn ``draft_ai``)."""
+def teeth_target_from_bundle(
+    bundle: Any,
+    preset: RegistrationPreset,
+    exposed_crowns_only: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Điểm + pháp tuyến bề mặt răng của đúng hàm từ phân đoạn AI (``seg.npz``, nhãn ``draft_ai``).
+
+    Mặc định ``exposed_crowns_only=False`` giữ nguyên toàn bộ răng + chân răng cho ``occlusal_axis`` và dựng máng.
+    Khi ``exposed_crowns_only=True`` (dùng cho ``propose_auto_registration``), loại phần bề mặt chân răng chìm trong
+    xương ổ cùng hàm (``mandible`` / ``maxilla_skull``) một cách bất biến ``SE(3)`` và bảo toàn chu vi toàn cung.
+    """
     if not preset.auto:
         raise reg.RegistrationError("Preset thiếu mục auto (đề xuất tự động)")
+    if not isinstance(exposed_crowns_only, bool):
+        raise reg.RegistrationError("exposed_crowns_only: cần bool")
     jaw = "lower" if bundle.pathway == "mandible" else "upper"
-    mask = bundle.masks.get(f"{jaw}_teeth") if getattr(bundle, "masks", None) else None
+    masks = getattr(bundle, "masks", None)
+    mask = masks.get(f"{jaw}_teeth") if masks else None
     if mask is None:
         raise reg.RegistrationError("Chưa có phân đoạn răng của hàm này (chạy DentalSegmentator ở Bước 3)")
-    arr = np.asarray(getattr(mask, "data", mask))
+    arr = np.asarray(getattr(mask, "data", mask)).astype(bool)
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
-    return reg_auto.teeth_surface_from_mask(arr.astype(bool), affine, **preset.auto["surface"])
+    mask_aff = getattr(mask, "affine", getattr(mask, "affine_ijk_to_lps", None))
+    if mask_aff is not None:
+        try:
+            assert_affine_matches(np.asarray(mask_aff, dtype=np.float64), affine, f"{jaw}_teeth")
+        except GeometryError as exc:
+            raise reg.RegistrationError(str(exc)) from exc
+    if not exposed_crowns_only:
+        return reg_auto.teeth_surface_from_mask(arr, affine, **preset.auto["surface"])
+
+    bone_key = "mandible" if jaw == "lower" else "maxilla_skull"
+    bone_layer = masks.get(bone_key) if masks else None
+    bone_arr: Optional[np.ndarray] = None
+    bone_clearance_mm: Optional[float] = None
+    if bone_layer is not None:
+        bone_aff = getattr(bone_layer, "affine", getattr(bone_layer, "affine_ijk_to_lps", None))
+        if bone_aff is not None:
+            try:
+                assert_affine_matches(np.asarray(bone_aff, dtype=np.float64), affine, bone_key)
+            except GeometryError as exc:
+                raise reg.RegistrationError(str(exc)) from exc
+        cand = np.asarray(getattr(bone_layer, "data", bone_layer))
+        if cand.shape == arr.shape:
+            aff_checked = reg_auto._aff(affine)
+            max_sp = float(np.linalg.norm(aff_checked[:3, :3], axis=0).max())
+            bone_arr = cand.astype(bool)
+            bone_clearance_mm = max(float(preset.surface_match_radius_mm), 2.0 * max_sp)
+    return reg_auto.teeth_surface_from_mask(
+        arr, affine, bone_mask=bone_arr, bone_clearance_mm=bone_clearance_mm, **preset.auto["surface"]
+    )
 
 
 def propose_auto_registration(
@@ -639,7 +679,7 @@ def propose_auto_registration(
     import time
 
     t0 = time.perf_counter()
-    pts, nrm, info = teeth_target_from_bundle(bundle, preset)
+    pts, nrm, info = teeth_target_from_bundle(bundle, preset, True)
     t_surface = time.perf_counter() - t0
     mesh = bundle.meshes[mesh_index]
     ios = np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces)
