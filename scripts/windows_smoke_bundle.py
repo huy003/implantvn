@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -153,7 +154,11 @@ def _sanitize_preflight_payload(raw: Any) -> Dict[str, Any]:
     plat = data.get("platform")
     out["platform"] = plat if plat in _PLATFORMS else "Other"
     free = data.get("disk_free_gib")
-    out["disk_free_gib"] = round(float(free), 1) if isinstance(free, (int, float)) and not isinstance(free, bool) else None
+    out["disk_free_gib"] = (
+        round(float(free), 1)
+        if isinstance(free, (int, float)) and not isinstance(free, bool) and math.isfinite(float(free))
+        else None
+    )
     raw_bundles = data.get("bundles") if isinstance(data.get("bundles"), dict) else {}
     out["bundles"] = {
         key: raw_bundles.get(key) if raw_bundles.get(key) in _BUNDLE_STATES else "unknown"

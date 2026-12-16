@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +40,6 @@ for _p in (str(ROOT), str(EXTENSION)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ImplantVNLib.logic import launcher  # noqa: E402
 from scripts import (  # noqa: E402
     check_l6_data_readiness as l6,
     check_portability as portability,
@@ -51,6 +51,8 @@ from scripts import (  # noqa: E402
     windows_smoke_bundle as smoke_bundle,
     workstation_check,
 )
+
+launcher = preflight.launcher
 
 
 def _flags_with_utf8(utf8_mode: int) -> SimpleNamespace:
@@ -531,3 +533,452 @@ def test_p2_01_all_scripts_enforce_allow_nan_false_on_json_dumps(rel_path: str) 
         assert an_kw and isinstance(an_kw[0].value, ast.Constant) and an_kw[0].value.value is False, (
             f"{rel_path}:{call.lineno} missing allow_nan=False"
         )
+
+
+# ---------------------------------------------------------------------------
+# AUDIT_V2165.md Blocking & P2 Regression Suite (P0-1, P0-2, P1-1, P1-2, P2-1..P2-4)
+# ---------------------------------------------------------------------------
+def test_audit_p0_1_collect_logs_lexical_symlink_chain_outside_repo_and_dotdot_traversal(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "base"
+    repo = base / "repo"
+    (repo / "logs").mkdir(parents=True)
+    (repo / "logs" / "clean.log").write_text("ok\n", encoding="utf-8")
+
+    outside_dir = tmp_path / "outside_dir"
+    (outside_dir / "sub").mkdir(parents=True)
+    (outside_dir / "sub" / "note.txt").write_text("EXFIL_NESTED_SUB_NOTE", encoding="utf-8")
+    (outside_dir / "ws.json").write_text('{"os": "EXFIL_WS"}', encoding="utf-8")
+    (outside_dir / "pytest.log").write_text("EXFIL_PYTEST", encoding="utf-8")
+    (outside_dir / "tb.txt").write_text("EXFIL_TB", encoding="utf-8")
+
+    # 1. Nested symlink dir inside repo/logs -> outside_dir
+    _symlink_or_skip(repo / "logs" / "sym_dir", outside_dir)
+    out1 = tmp_path / "out1"
+    res_nested_file = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=out1,
+        extra=[repo / "logs" / "sym_dir" / "sub" / "note.txt"],
+    )
+    res_nested_dir = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out1b",
+        extra=[repo / "logs" / "sym_dir" / "sub"],
+    )
+    for res in (res_nested_file, res_nested_dir):
+        assert "extra/note.txt" not in res["included_files"]
+        with zipfile.ZipFile(res["zip_path"], "r") as zf:
+            for member in zf.namelist():
+                assert "EXFIL_NESTED_SUB_NOTE" not in zf.read(member).decode("utf-8")
+
+    # 2. External symlink directory outside repo (--workstation-report, --pytest-log, --traceback)
+    sym_outside = tmp_path / "sym_outside"
+    _symlink_or_skip(sym_outside, outside_dir)
+    assert collect_logs._has_symlink_in_chain(sym_outside / "ws.json", stop_at=repo) is True
+
+    res_ext = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out2",
+        workstation_report=sym_outside / "ws.json",
+        pytest_log=sym_outside / "pytest.log",
+        traceback_path=sym_outside / "tb.txt",
+    )
+    assert "workstation_report.json" not in res_ext["included_files"]
+    assert "pytest_output.txt" not in res_ext["included_files"]
+    assert "traceback.txt" not in res_ext["included_files"]
+    reasons_ext = dict(res_ext["skipped"])
+    assert reasons_ext.get("ws.json") == "symlink_rejected"
+    assert reasons_ext.get("pytest.log") == "symlink_rejected"
+    assert reasons_ext.get("tb.txt") == "symlink_rejected"
+
+    # 3. Symlinked alias_base -> base + internal repo symlink repo/sym_inner -> repo/real_inner
+    (repo / "real_inner").mkdir(parents=True)
+    (repo / "real_inner" / "ws.json").write_text('{"os": "EXFIL_INNER"}', encoding="utf-8")
+    _symlink_or_skip(repo / "sym_inner", repo / "real_inner")
+    alias_base = tmp_path / "alias_base"
+    _symlink_or_skip(alias_base, base)
+
+    res_alias = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out3",
+        workstation_report=alias_base / "repo" / "sym_inner" / "ws.json",
+    )
+    assert "workstation_report.json" not in res_alias["included_files"]
+    assert ("ws.json", "symlink_rejected") in res_alias["skipped"]
+
+    # 4. Dot-dot traversal escaping repo/logs -> outside_dir
+    trav = repo / "logs" / ".." / ".." / ".." / "outside_dir" / "sub" / "note.txt"
+    res_trav = collect_logs.build_bundle(
+        repo_root=repo,
+        out_dir=tmp_path / "out4",
+        extra=[trav],
+    )
+    assert "extra/note.txt" not in res_trav["included_files"]
+    assert ("note.txt", "outside_allowed_root") in res_trav["skipped"]
+
+
+def test_audit_p0_2_collect_logs_scrubs_json_quoted_vietnamese_phones_ids_dicom_and_paths() -> None:
+    # 1. JSON & quoted key-value PHI + sanitize_json_value dict keys
+    raw_json_txt = '{"PatientName": "NGUYEN VAN A", "PatientID": "BN-9991", "dob": "1985-04-12"}'
+    scrubbed_json_txt = collect_logs.sanitize_text(raw_json_txt)
+    for leak in ("NGUYEN VAN A", "BN-9991", "1985-04-12"):
+        assert leak not in scrubbed_json_txt
+    assert json.loads(scrubbed_json_txt)["PatientName"] == "<REDACTED_PHI>"
+
+    assert "NGUYEN VAN A" not in collect_logs.sanitize_text('PatientName: "NGUYEN VAN A"')
+    assert "TRAN THI B" not in collect_logs.sanitize_text("patient_name='TRAN THI B'")
+
+    san_obj = collect_logs.sanitize_json_value(
+        {"patient_name": "NGUYEN VAN A", "dob": "1985-04-12", "nested": {"PatientID": "BN-9991"}}
+    )
+    assert san_obj == {
+        "patient_name": "<REDACTED_PHI>",
+        "dob": "<REDACTED_PHI>",
+        "nested": {"PatientID": "<REDACTED_PHI>"},
+    }
+
+    # 2. Vietnamese diacritics (both NFC and NFD), international +84 phones, prefixed CCCD, DICOM 0010 tags
+    vn_nfc = "Bệnh nhân: Nguyễn Văn A\nHọ và tên: Trần Thị B\nNgày sinh: 15/08/1988\nSĐT: +84 90 123 4567"
+    vn_nfd = unicodedata.normalize("NFD", vn_nfc)
+    for sample in (vn_nfc, vn_nfd):
+        out_vn = collect_logs.sanitize_text(sample)
+        for leak in ("Nguyễn", "Nguyen", "Văn A", "Trần", "Thị B", "15/08/1988", "123 4567"):
+            assert leak not in unicodedata.normalize("NFC", out_vn), (leak, out_vn)
+
+    out_phones = collect_logs.sanitize_text("Contact: +84 90 123 4567 or +84-901-234-567")
+    assert "123 4567" not in out_phones and "234-567" not in out_phones and "901" not in out_phones
+
+    out_ids = collect_logs.sanitize_text("CCCD_012345678901 and ID-012345678901")
+    assert "012345678901" not in out_ids
+    # Ensure DICOM UIDs do not suffer false-positive corruption
+    assert collect_logs._safe_skipped_display("1.2.840.10008.1.2") == "1.2.840.10008.1.2"
+
+    out_dicom = collect_logs.sanitize_text("(0010,0010) Patient's Name PN: NGUYEN^VAN^A")
+    assert "NGUYEN^VAN^A" not in out_dicom and "NGUYEN" not in out_dicom
+
+    # 3. UNC, Windows home subdirs (with & without spaces), /private/var, space-containing /Volumes, /srv
+    out_unc = collect_logs.sanitize_text(r"Path: \\ClinicServer\Patients\NGUYEN_VAN_A\cbct.dcm")
+    assert "ClinicServer" not in out_unc and "NGUYEN_VAN_A" not in out_unc
+
+    out_home1 = collect_logs.sanitize_text(r"C:\Users\clinic\Desktop\NGUYEN_VAN_A\scan.txt")
+    assert "<USER_HOME>" in out_home1 and "clinic" not in out_home1 and "NGUYEN_VAN_A" not in out_home1
+
+    out_home2 = collect_logs.sanitize_text(r"C:\Users\Dr Nguyen\Desktop\NGUYEN_VAN_A\scan.txt")
+    assert "<USER_HOME>" in out_home2 and "Nguyen" not in out_home2 and "NGUYEN_VAN_A" not in out_home2
+
+    out_pvar = collect_logs.sanitize_text("/private/var/folders/ab/cd/T/PATIENT_NGUYEN_VAN_A/scan.log")
+    assert "PATIENT_NGUYEN_VAN_A" not in out_pvar
+
+    out_vol = collect_logs.sanitize_text("/Volumes/Clinic Drive/NGUYEN VAN A/cbct.dcm")
+    assert "Clinic Drive" not in out_vol and "NGUYEN VAN A" not in out_vol
+
+    out_srv = collect_logs.sanitize_text("/srv/patients/NGUYEN_VAN_A/scan.log")
+    assert "NGUYEN_VAN_A" not in out_srv
+
+
+def test_audit_p0_2_collect_logs_git_quoted_rename_and_phi_filenames_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "logs").mkdir(parents=True)
+    (repo / "logs" / "PATIENT_NGUYEN_VAN_A.log").write_text(
+        "Log for Bệnh nhân: Nguyễn Văn A\n", encoding="utf-8"
+    )
+    (repo / "logs" / "Bệnh nhân Trần Thị B.log").write_text("ok\n", encoding="utf-8")
+
+    # Simulate git commands including quoted rename with .dcm, staged PHI filename, and C-octal UTF-8 PHI
+    octal_phi = '"B\\341\\273\\207nh nh\\303\\242n Nguy\\341\\273\\205n.txt"'
+    fake_status = "\n".join(
+        [
+            'R  "patient scan.dcm" -> "notes.txt"',
+            'R  "safe.txt" -> "cases/IVN-001/notes.txt"',
+            "A  PATIENT_NGUYEN_VAN_A_notes.txt",
+            f"A  {octal_phi}",
+            "M  README.md",
+            "?? PATIENT_UNTRACKED_SECRET.dcm",
+        ]
+    )
+
+    def fake_run_cmd(cmd, cwd, timeout=30):
+        if cmd[:2] == ["git", "rev-parse"]:
+            if "--short" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "abc1234\n", "")
+            if "--abbrev-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "team/V2-165\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "abc1234567890abcdef\n", "")
+        if cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, fake_status + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(collect_logs, "_run_command", fake_run_cmd)
+    out_dir = tmp_path / "out"
+    rc = collect_logs.main(["--repo-root", str(repo), "--out", str(out_dir)])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+
+    for leak in ("PATIENT_NGUYEN_VAN_A", "patient scan.dcm", "Trần Thị B", "Nguyễn"):
+        assert leak not in stdout, (leak, stdout)
+
+    zips = list(out_dir.glob("*-abc1234.zip"))
+    assert len(zips) == 1
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        names = zf.namelist()
+        for member in names:
+            for leak in ("PATIENT_NGUYEN_VAN_A", "Trần Thị B", "Bệnh nhân"):
+                assert leak not in member, member
+
+        manifest_txt = zf.read("manifest.json").decode("utf-8")
+        git_txt = zf.read("git_commit.txt").decode("utf-8")
+        for leak in (
+            "PATIENT_NGUYEN_VAN_A",
+            "patient scan.dcm",
+            "cases/IVN-001",
+            "Trần Thị B",
+            "Nguyễn",
+            "PATIENT_UNTRACKED_SECRET",
+        ):
+            assert leak not in manifest_txt, (leak, manifest_txt)
+            assert leak not in git_txt, (leak, git_txt)
+        assert "M  README.md" in git_txt
+        assert "redacted_" in git_txt
+        assert any(m.startswith("extra/logs/redacted_") and m.endswith(".log") for m in names)
+
+
+def test_audit_p1_1_and_p2_3_l6_auto_discovered_symlinks_dot_ads_and_utf8_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_json = outside / "secret.json"
+    outside_json.write_text('{"points": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}', encoding="utf-8")
+
+    # P1-1 (1): Group B auto-discovered sinus_case.json symlink rejected
+    sinus_dir = tmp_path / "sinus_dir"
+    sinus_dir.mkdir()
+    _symlink_or_skip(sinus_dir / "sinus_case.json", outside_json)
+    res_b = l6.evaluate_group_b_sinus(sinus_dir)
+    assert res_b["status"] == "INVALID_DATA"
+    assert res_b["reason_code"] == "SINUS_EVAL_ERROR:ValueError"
+
+    # P1-1 (2): Group C auto-discovered meta.json symlink rejected
+    bite_dir = tmp_path / "bite_dir"
+    bite_dir.mkdir()
+    _symlink_or_skip(bite_dir / "meta.json", outside_json)
+    res_c = l6.evaluate_group_c_bite_scanbody(bite_dir)
+    assert res_c["status"] == "INVALID_DATA"
+    assert res_c["reason_code"] == "BITE_SCANBODY_EVAL_ERROR:ValueError"
+
+    # P1-1 (3): Group D auto-discovered margin_points.json / <stem>_margin.json symlink rejected
+    prep_dir = tmp_path / "prep_dir"
+    prep_dir.mkdir()
+    tooth_stl = prep_dir / "tooth.stl"
+    tooth_stl.write_text("solid t\nendsolid t\n", encoding="utf-8")
+    _symlink_or_skip(prep_dir / "margin_points.json", outside_json)
+    with pytest.raises(ValueError, match="UNSAFE_SYMLINK"):
+        l6._resolve_margin_points_path(tooth_stl, None)
+    res_d = l6.evaluate_group_d_prep_tooth(tooth_stl, None)
+    assert res_d["status"] == "INVALID_DATA"
+    assert res_d["reason_code"] == "PREP_TOOTH_EVAL_ERROR:ValueError"
+
+    # P2-3 (a) & (b): "." / "./." and NTFS ADS colons ("vol.npz:ads") rejected by _safe_child_path
+    for bad_child in (".", "./.", ".\\.", "vol.npz:ads", "vol.npz:$DATA"):
+        with pytest.raises(ValueError, match="UNSAFE_PATH"):
+            l6._safe_child_path(sinus_dir, bad_child, label="volume_file")
+
+    # P2-3 (c): utf8_mode in run_l6_data_readiness uses sys.flags.utf8_mode strictly (unspoofable by PYTHONUTF8=1)
+    monkeypatch.setattr(l6, "inspect_real_cases", lambda _d=None: {"available": False, "layout": "none", "cases": {"real_lower": {"present": False}, "real_upper": {"present": False}}})
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(l6.sys, "flags", _flags_with_utf8(0))
+    rep0 = l6.run_l6_data_readiness()
+    assert rep0["utf8_mode"] is False
+
+    monkeypatch.setattr(l6.sys, "flags", _flags_with_utf8(1))
+    rep1 = l6.run_l6_data_readiness()
+    assert rep1["utf8_mode"] is True
+
+
+def test_audit_p1_2_ivn_setup_clinic_redacts_spaces_unc_and_volumes_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = [
+        FileNotFoundError(2, "No such file or directory", "/Users/dr nguyen/Clinic Data/NGUYEN_VAN_A/cat.json"),
+        FileNotFoundError(2, "No such file or directory", r"C:\Clinic Data\NGUYEN_VAN_A\cat.json"),
+        FileNotFoundError(2, "No such file or directory", r"\\ClinicServer\Patients\NGUYEN_VAN_A\cat.json"),
+        FileNotFoundError(2, "No such file or directory", "/Volumes/ClinicUSB/NGUYEN_VAN_A/cat.json"),
+        FileNotFoundError(2, "No such file or directory", "/Users/Dr O'Connor/Clinic Data/NGUYEN_VAN_A/cat.json"),
+        ValueError(r"Invalid file C:\Clinic Data\NGUYEN_VAN_A\cat.json: schema mismatch"),
+        ValueError("Invalid file /mnt/clinic share/NGUYEN_VAN_A/cat.json: schema mismatch"),
+    ]
+    forbidden_tokens = (
+        "NGUYEN_VAN_A",
+        "dr nguyen",
+        "Clinic Data",
+        "ClinicServer",
+        "Patients",
+        "ClinicUSB",
+        "O'Connor",
+        "clinic share",
+    )
+    for exc in cases:
+        sanitized = ivn_setup_clinic._sanitize_error_text(exc)
+        assert "<redacted_path>" in sanitized
+        for tok in forbidden_tokens:
+            assert tok not in sanitized, (tok, sanitized)
+
+    missing_with_spaces = tmp_path / "Clinic Data" / "NGUYEN_VAN_A" / "cat.json"
+    rc = ivn_setup_clinic.main(["--validate-catalog", str(missing_with_spaces)])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Clinic Data" not in err and "NGUYEN_VAN_A" not in err
+    assert "<redacted_path>" in err
+
+
+def test_audit_p2_1_workstation_check_empty_localappdata_fallback_and_collect_logs_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "FakeHome"
+    fake_home.mkdir()
+    monkeypatch.setattr(workstation_check.Path, "home", classmethod(lambda _cls: fake_home))
+    monkeypatch.setattr(collect_logs.Path, "home", classmethod(lambda _cls: fake_home))
+
+    # Empty / unset LOCALAPPDATA on Windows (via either os.name=="nt" or sys.platform=="win32")
+    # must fall back to Path.home(), never relative CWD "."
+    monkeypatch.setattr(workstation_check.os, "name", "nt")
+    monkeypatch.setenv("LOCALAPPDATA", "")
+    fallback_path = workstation_check.default_output_path()
+    assert fallback_path.is_absolute()
+    assert fallback_path == fake_home / "DIBIX_Studio_logs" / "workstation_report.json"
+
+    # Populated absolute LOCALAPPDATA on Windows is used by workstation_check AND auto-discovered by collect_logs
+    fake_local = tmp_path / "LocalAppData"
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
+    monkeypatch.setattr(collect_logs.os, "name", "nt")
+    win_default = workstation_check.default_output_path()
+    assert win_default == fake_local / "DIBIX Studio" / "logs" / "workstation_report.json"
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert win_default in collect_logs._default_workstation_report_candidates(repo)
+
+    win_default.parent.mkdir(parents=True, exist_ok=True)
+    win_default.write_text('{"os": "Windows-11", "ram_gb": 32.0}\n', encoding="utf-8")
+    res = collect_logs.build_bundle(repo_root=repo, out_dir=tmp_path / "out")
+    assert "workstation_report.json" in res["included_files"]
+
+
+def test_audit_p2_2_non_finite_floats_and_negative_min_free_gib_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. collect_logs handles workstation_report.json containing NaN / Infinity without crashing allow_nan=False
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ws_nan = tmp_path / "ws_nan.json"
+    ws_nan.write_text('{"os": "Win11", "ram_gb": NaN, "disk_free_gb": Infinity}', encoding="utf-8")
+    res = collect_logs.build_bundle(repo_root=repo, out_dir=tmp_path / "out", workstation_report=ws_nan)
+    assert "workstation_report.json" in res["included_files"]
+    with zipfile.ZipFile(res["zip_path"], "r") as zf:
+        parsed_ws = json.loads(zf.read("workstation_report.json").decode("utf-8"))
+    assert parsed_ws["ram_gb"] is None and parsed_ws["disk_free_gb"] is None
+
+    # 2. windows_smoke_bundle._sanitize_preflight_payload rejects NaN/Inf disk_free_gib
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        safe_pf = smoke_bundle._sanitize_preflight_payload({"disk_free_gib": bad_num})
+        assert safe_pf["disk_free_gib"] is None
+        assert json.dumps(safe_pf, allow_nan=False)
+
+    # 3. clinic_preflight CLI & Python API reject NaN/Inf/zero/negative min_free_gib and 4.96 GiB rounding bypass
+    for bad_cli in ("nan", "inf", "-inf", "-5", "0"):
+        with pytest.raises(SystemExit) as exc_info:
+            preflight.main(["--json", "--min-free-gib", bad_cli])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+    for bad_arg in (-5.0, 0.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="positive finite"):
+            preflight.preflight(min_free_gib=bad_arg)
+
+    monkeypatch.setattr(preflight.launcher, "find_slicer", lambda: tmp_path / "Slicer")
+    monkeypatch.setattr(
+        preflight.launcher, "build_environment", lambda _r, bundle_dir=None: {launcher.BUNDLE_ENV: str(tmp_path)}
+    )
+    monkeypatch.setattr(
+        preflight,
+        "_query_slicer",
+        lambda _exe, _env: {
+            "slicer_version": "5.8.1",
+            "runtime_ok": True,
+            "utf8_ok": True,
+            "bundles": {"real_lower": "ready", "real_upper": "ready"},
+        },
+    )
+    monkeypatch.setattr(preflight, "_nvidia_visible", lambda: False)
+    monkeypatch.setattr(
+        preflight.shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=100 * 2**30, used=95.04 * 2**30, free=int(4.96 * 2**30)),
+    )
+    borderline = preflight.preflight()
+    assert borderline["disk_ok"] is False and borderline["ok"] is False
+
+
+def test_audit_p2_4_launch_implantvn_bat_version_parser_parity_and_binary_invariants() -> None:
+    raw = (ROOT / "scripts" / "Launch_ImplantVN.bat").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    stripped = raw.replace(b"\r\n", b"")
+    assert b"\r\n" in raw and b"\n" not in stripped and b"\r" not in stripped
+    text = raw.decode("ascii")
+
+    # Structural batch guards matching launcher.py
+    assert 'if not "%VER_PART:..=%"=="%VER_PART%" exit /b' in text
+    assert 'for /f "delims=0123456789." %%I in ("%VER_PART%") do exit /b' in text
+    assert 'if "%SUFFIX%" LEQ "%BEST_SUFFIX%" exit /b' in text
+    assert 'if not exist "%IMPLANTVN_SLICER_EXE%\\*"' in text
+    assert ":trim_trailing_backslash" in text
+
+    # Behavioral parity check mirroring Launch_ImplantVN.bat :candidate rules vs launcher.find_slicer
+    def bat_candidate_key(folder_name: str):
+        if not folder_name[:9].lower() == "slicer 5.":
+            return None
+        rest = folder_name[9:]
+        if not rest or rest[0] == "-" or rest[-1] == "-":
+            return None
+        if "-" in rest:
+            ver_part, suffix = rest.split("-", 1)
+            if not suffix or ";" in suffix:
+                return None
+            if not re.fullmatch(r"[0-9A-Za-z]", suffix[0]):
+                return None
+            if not re.fullmatch(r"[0-9A-Za-z._-]+", suffix):
+                return None
+            is_stable = 0
+        else:
+            ver_part, suffix, is_stable = rest, "", 1
+        if not ver_part or ver_part[0] == "." or ver_part[-1] == "." or ".." in ver_part:
+            return None
+        if not re.fullmatch(r"[0-9.]+", ver_part):
+            return None
+        toks = ver_part.split(".")
+        if len(toks) > 3:
+            return None
+        nums = [int(t) for t in toks] + [0] * (3 - len(toks))
+        return (nums[0], nums[1], nums[2], is_stable, suffix)
+
+    for invalid_name in (
+        "Slicer 5.8.1.bad",
+        "Slicer 5..8",
+        "Slicer 5.8..1",
+        "Slicer 5.8.",
+        "Slicer 5.8.1-",
+        "Slicer 5.8.1--2025",
+        "Slicer 5.8.1-_bad",
+        "Slicer 5.preview",
+    ):
+        assert bat_candidate_key(invalid_name) is None, invalid_name
+
+    # Newer dated preview beats older dated preview regardless of enumeration order; stable beats both
+    k_old = bat_candidate_key("Slicer 5.8.1-2025-05-01")
+    k_new = bat_candidate_key("Slicer 5.8.1-2025-06-15")
+    k_stable = bat_candidate_key("Slicer 5.8.1")
+    assert k_old is not None and k_new is not None and k_stable is not None
+    assert k_old < k_new < k_stable

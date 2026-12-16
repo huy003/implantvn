@@ -377,6 +377,14 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
         }
 
     p = Path(sinus_case_path)
+    if _is_reparse_or_symlink(p):
+        return {
+            "group": "B",
+            "feature_ids": list(meta["feature_ids"]),
+            "status": "INVALID_DATA",
+            "reason_code": "SINUS_EVAL_ERROR:ValueError",
+            "metrics": {},
+        }
     if not p.exists():
         return {
             "group": "B",
@@ -387,21 +395,12 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
         }
 
     try:
-        import numpy as np
-
-        from ImplantVNLib.logic import sinus_step
-        from ivn.decision.model import _validate_reviewer
-        from ivn.geom.dicom_io import Volume
-        from ivn.geom.grid import LabelMap
-        from ivn.sinus import residual_bone_height, segment_sinus_roi
-        from ivn.sinus_lift import SinusLiftPlanSpec, simulate_sinus_lift
-
         if p.is_dir():
-            manifest_path = p / "sinus_case.json"
             base_dir = p
+            manifest_path = _safe_child_path(base_dir, "sinus_case.json", label="sinus_manifest")
         elif p.suffix.lower() == ".json":
-            manifest_path = p
             base_dir = p.parent
+            manifest_path = _safe_child_path(base_dir, p.name, label="sinus_manifest")
         else:
             return {
                 "group": "B",
@@ -433,6 +432,15 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
                 "reason_code": "SINUS_VOLUME_NOT_FOUND",
                 "metrics": {},
             }
+
+        import numpy as np
+
+        from ImplantVNLib.logic import sinus_step
+        from ivn.decision.model import _validate_reviewer
+        from ivn.geom.dicom_io import Volume
+        from ivn.geom.grid import LabelMap
+        from ivn.sinus import residual_bone_height, segment_sinus_roi
+        from ivn.sinus_lift import SinusLiftPlanSpec, simulate_sinus_lift
 
         with np.load(str(vol_path), allow_pickle=False) as z:
             data_key = "data" if "data" in z else "volume"
@@ -618,11 +626,14 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_IS_JUNCTION = getattr(os.path, "isjunction", None)
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
     try:
         if path.is_symlink():
+            return True
+        if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
             return True
         st = path.lstat()
         attrs = getattr(st, "st_file_attributes", 0)
@@ -630,25 +641,30 @@ def _is_reparse_or_symlink(path: Path) -> bool:
             return True
         if getattr(st, "st_reparse_tag", 0):
             return True
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return True
     return False
 
 
 def _safe_child_path(base_dir: Path, rel_name: str, *, label: str) -> Path:
-    """Resolve *rel_name* strictly inside *base_dir*, blocking traversal, absolute paths, and symlinks."""
+    """Resolve *rel_name* strictly inside *base_dir*, blocking traversal, absolute paths, ADS, and symlinks."""
     if not isinstance(rel_name, str) or not rel_name.strip() or rel_name != rel_name.strip():
         raise ValueError(f"UNSAFE_PATH:{label}")
-    if "\x00" in rel_name or rel_name.startswith(("/", "\\")):
+    if "\x00" in rel_name or ":" in rel_name or rel_name.startswith(("/", "\\")):
         raise ValueError(f"UNSAFE_PATH:{label}")
-    rel_path = Path(rel_name)
+    raw_tokens = rel_name.replace("\\", "/").split("/")
+    if ".." in raw_tokens:
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    norm_tokens = [tok for tok in raw_tokens if tok not in ("", ".")]
+    if not norm_tokens:
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    rel_path = Path(*norm_tokens)
     if rel_path.is_absolute() or rel_path.drive or rel_path.anchor or ".." in rel_path.parts:
         raise ValueError(f"UNSAFE_PATH:{label}")
-    # Also reject Windows-style drive prefixes ("C:foo") or backslash traversal on POSIX hosts.
-    if len(rel_name) >= 2 and rel_name[1] == ":" and rel_name[0].isalpha():
-        raise ValueError(f"UNSAFE_PATH:{label}")
-    if ".." in rel_name.replace("\\", "/").split("/"):
-        raise ValueError(f"UNSAFE_PATH:{label}")
+    if _is_reparse_or_symlink(base_dir):
+        raise ValueError(f"UNSAFE_SYMLINK:{label}")
     base_resolved = base_dir.resolve()
     cur = base_resolved
     for part in rel_path.parts:
@@ -656,7 +672,7 @@ def _safe_child_path(base_dir: Path, rel_name: str, *, label: str) -> Path:
         if _is_reparse_or_symlink(cur):
             raise ValueError(f"UNSAFE_SYMLINK:{label}")
     resolved = cur.resolve()
-    if resolved != base_resolved and base_resolved not in resolved.parents:
+    if base_resolved not in resolved.parents:
         raise ValueError(f"PATH_TRAVERSAL:{label}")
     return resolved
 
@@ -668,9 +684,7 @@ def _find_mesh_in_dir(folder: Path, stem: str, explicit_name: Optional[str] = No
         cand = _safe_child_path(folder, explicit_name, label="explicit_mesh")
         return cand if cand.is_file() else None
     for ext in (".stl", ".ply", ".obj", ".npz"):
-        cand = folder / f"{stem}{ext}"
-        if _is_reparse_or_symlink(cand):
-            raise ValueError(f"UNSAFE_SYMLINK:{stem}{ext}")
+        cand = _safe_child_path(folder, f"{stem}{ext}", label=f"{stem}{ext}")
         if cand.is_file():
             return cand
     return None
@@ -705,6 +719,14 @@ def evaluate_group_c_bite_scanbody(bite_dir: Optional[Path]) -> Dict[str, Any]:
         }
 
     folder = Path(bite_dir)
+    if _is_reparse_or_symlink(folder):
+        return {
+            "group": "C",
+            "feature_ids": list(meta["feature_ids"]),
+            "status": "INVALID_DATA",
+            "reason_code": "BITE_SCANBODY_EVAL_ERROR:ValueError",
+            "metrics": {},
+        }
     if not folder.is_dir():
         return {
             "group": "C",
@@ -715,15 +737,8 @@ def evaluate_group_c_bite_scanbody(bite_dir: Optional[Path]) -> Dict[str, Any]:
         }
 
     try:
-        import numpy as np
-        from scipy.spatial.transform import Rotation
-
-        from ImplantVNLib.logic import reg_step
-        from ImplantVNLib.logic.demo_case import MeshData
-        from ivn import frames, reg, reg_auto
-
         cfg: Dict[str, Any] = {}
-        meta_path = folder / "meta.json"
+        meta_path = _safe_child_path(folder, "meta.json", label="bite_meta")
         if meta_path.is_file():
             cfg = _read_strict_json(meta_path)
 
@@ -740,6 +755,13 @@ def evaluate_group_c_bite_scanbody(bite_dir: Optional[Path]) -> Dict[str, Any]:
                 "reason_code": "BITE_OR_SCANBODY_MESHES_INCOMPLETE",
                 "metrics": {},
             }
+
+        import numpy as np
+        from scipy.spatial.transform import Rotation
+
+        from ImplantVNLib.logic import reg_step
+        from ImplantVNLib.logic.demo_case import MeshData
+        from ivn import frames, reg, reg_auto
 
         prim_v, prim_f = _load_mesh_any(primary_path)
         pathway = str(cfg.get("pathway", "mandible"))
@@ -893,13 +915,22 @@ def evaluate_group_c_bite_scanbody(bite_dir: Optional[Path]) -> Dict[str, Any]:
 
 
 def _resolve_margin_points_path(prep_mesh_path: Path, explicit: Optional[Path]) -> Optional[Path]:
+    if _is_reparse_or_symlink(prep_mesh_path):
+        raise ValueError("UNSAFE_SYMLINK:prep_tooth_mesh")
+    base_dir = prep_mesh_path.parent
+    if _is_reparse_or_symlink(base_dir):
+        raise ValueError("UNSAFE_SYMLINK:prep_tooth_dir")
     if explicit is not None:
-        return Path(explicit) if Path(explicit).is_file() else None
-    for cand in (
-        prep_mesh_path.with_name(f"{prep_mesh_path.stem}_margin.json"),
-        prep_mesh_path.parent / "margin_points.json",
-        prep_mesh_path.with_name(f"{prep_mesh_path.stem}_margin.npz"),
+        exp_path = Path(explicit)
+        if _is_reparse_or_symlink(exp_path) or _is_reparse_or_symlink(exp_path.parent):
+            raise ValueError("UNSAFE_SYMLINK:margin_points")
+        return exp_path if exp_path.is_file() else None
+    for rel_name in (
+        f"{prep_mesh_path.stem}_margin.json",
+        "margin_points.json",
+        f"{prep_mesh_path.stem}_margin.npz",
     ):
+        cand = _safe_child_path(base_dir, rel_name, label=rel_name)
         if cand.is_file():
             return cand
     return None
@@ -949,6 +980,14 @@ def evaluate_group_d_prep_tooth(
         }
 
     mp = Path(prep_mesh_path)
+    if _is_reparse_or_symlink(mp) or _is_reparse_or_symlink(mp.parent):
+        return {
+            "group": "D",
+            "feature_ids": list(meta["feature_ids"]),
+            "status": "INVALID_DATA",
+            "reason_code": "PREP_TOOTH_EVAL_ERROR:ValueError",
+            "metrics": {},
+        }
     if not mp.is_file():
         return {
             "group": "D",
@@ -958,17 +997,17 @@ def evaluate_group_d_prep_tooth(
             "metrics": {},
         }
 
-    resolved_margin = _resolve_margin_points_path(mp, margin_points_path)
-    if resolved_margin is None:
-        return {
-            "group": "D",
-            "feature_ids": list(meta["feature_ids"]),
-            "status": "MISSING_DATA",
-            "reason_code": "MARGIN_POINTS_NOT_FOUND",
-            "metrics": {},
-        }
-
     try:
+        resolved_margin = _resolve_margin_points_path(mp, margin_points_path)
+        if resolved_margin is None:
+            return {
+                "group": "D",
+                "feature_ids": list(meta["feature_ids"]),
+                "status": "MISSING_DATA",
+                "reason_code": "MARGIN_POINTS_NOT_FOUND",
+                "metrics": {},
+            }
+
         import numpy as np
 
         from ivn.crown_bottom import (
@@ -1127,7 +1166,7 @@ def run_l6_data_readiness(
         "schema": SCHEMA_VERSION,
         "research_only": True,
         "python_version": _safe_python_version(),
-        "utf8_mode": bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get("PYTHONUTF8") == "1",
+        "utf8_mode": bool(getattr(sys.flags, "utf8_mode", 0)),
         "current_l6": BASELINE_L6_COUNT,
         "total_features": TOTAL_BSP_FEATURES,
         "current_l6_ratio": f"{BASELINE_L6_COUNT}/{TOTAL_BSP_FEATURES}",

@@ -102,6 +102,7 @@ if "%~2"=="" goto invalid_args
 set "SAFE_CHECK=%~2"
 call :validate_safe_path
 if errorlevel 1 goto invalid_args
+call :trim_trailing_backslash
 set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
 shift
 shift
@@ -112,6 +113,7 @@ set "SAFE_CHECK=%SAFE_CHECK:~13%"
 if not defined SAFE_CHECK goto invalid_args
 call :validate_safe_path
 if errorlevel 1 goto invalid_args
+call :trim_trailing_backslash
 set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
 shift
 goto parse_args
@@ -124,14 +126,16 @@ if defined ARG_SMOKE set "SAFE_ARGS=%SAFE_ARGS% --headless-smoke"
 set "EXE="
 if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:"=%"
 if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
-if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" set "EXE=%IMPLANTVN_SLICER_EXE%"
-if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" set "EXE=%SLICER_EXE%"
+if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" if not exist "%IMPLANTVN_SLICER_EXE%\*" set "EXE=%IMPLANTVN_SLICER_EXE%"
+if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" if not exist "%SLICER_EXE%\*" set "EXE=%SLICER_EXE%"
 if defined EXE goto prepare_launch
 set "BEST_MINOR=-1"
 set "BEST_PATCH=-1"
+set "BEST_BUILD=-1"
 set "BEST_STABLE=-1"
+set "BEST_SUFFIX="
 for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*" "%ProgramW6432%\slicer.org\Slicer 5.*" "%ProgramW6432%\Slicer 5.*") do (
-    if exist "%%~fD\Slicer.exe" call :candidate "%%~fD"
+    if exist "%%~fD\Slicer.exe" if not exist "%%~fD\Slicer.exe\*" call :candidate "%%~fD"
 )
 if defined EXE goto prepare_launch
 echo [DIBIX Studio] Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
@@ -139,28 +143,87 @@ if not defined ARG_SMOKE pause
 exit /b 1
 
 :candidate
+set "CAND_NAME=%~nx1"
+if /i not "%CAND_NAME:~0,9%"=="Slicer 5." exit /b
+set "CAND_REST=%CAND_NAME:~9%"
+if not defined CAND_REST exit /b
+if "%CAND_REST:~0,1%"=="-" exit /b
+if "%CAND_REST:~-1%"=="-" exit /b
+set "VER_PART=%CAND_REST%"
+set "SUFFIX="
+set "IS_STABLE=1"
+for /f "tokens=1,* delims=-" %%A in ("%CAND_REST%") do (
+    set "VER_PART=%%A"
+    if not "%%B"=="" (
+        set "SUFFIX=%%B"
+        set "IS_STABLE=0"
+    )
+)
+if not "%IS_STABLE%"=="0" goto check_ver_part
+if not "%VER_PART%-%SUFFIX%"=="%CAND_REST%" exit /b
+if not "%SUFFIX:;=%"=="%SUFFIX%" exit /b
+for /f "delims=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" %%I in ("%SUFFIX:~0,1%") do exit /b
+for /f "delims=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-" %%I in ("%SUFFIX%") do exit /b
+
+:check_ver_part
+if not defined VER_PART exit /b
+if "%VER_PART:~0,1%"=="." exit /b
+if "%VER_PART:~-1%"=="." exit /b
+if not "%VER_PART:..=%"=="%VER_PART%" exit /b
+if not "%VER_PART:;=%"=="%VER_PART%" exit /b
+for /f "delims=0123456789." %%I in ("%VER_PART%") do exit /b
 set "MINOR="
 set "PATCH=0"
-set "IS_STABLE=1"
-set "VER_CORE=%~nx1"
-for /f "tokens=1,* delims=-" %%A in ("%~nx1") do (
-    set "VER_CORE=%%A"
-    if not "%%B"=="" set "IS_STABLE=0"
-)
-for /f "tokens=2,3 delims=." %%M in ("%VER_CORE%") do (
+set "BUILD=0"
+set "EXTRA_VER="
+for /f "tokens=1,2,3,* delims=." %%M in ("%VER_PART%") do (
     set "MINOR=%%M"
     if not "%%N"=="" set "PATCH=%%N"
+    if not "%%O"=="" set "BUILD=%%O"
+    if not "%%P"=="" set "EXTRA_VER=%%P"
 )
 if not defined MINOR exit /b
-for /f "delims=0123456789" %%I in ("%MINOR%%PATCH%") do exit /b
+if defined EXTRA_VER exit /b
+set "NUM_RAW=%MINOR%"
+call :strip_leading_zeros
+set "MINOR=%NUM_RAW%"
+set "NUM_RAW=%PATCH%"
+call :strip_leading_zeros
+set "PATCH=%NUM_RAW%"
+set "NUM_RAW=%BUILD%"
+call :strip_leading_zeros
+set "BUILD=%NUM_RAW%"
 if %MINOR% LSS %BEST_MINOR% exit /b
-if %MINOR% EQU %BEST_MINOR% if %PATCH% LSS %BEST_PATCH% exit /b
-if %MINOR% EQU %BEST_MINOR% if %PATCH% EQU %BEST_PATCH% if %IS_STABLE% LEQ %BEST_STABLE% exit /b
+if %MINOR% GTR %BEST_MINOR% goto accept_candidate
+if %PATCH% LSS %BEST_PATCH% exit /b
+if %PATCH% GTR %BEST_PATCH% goto accept_candidate
+if %BUILD% LSS %BEST_BUILD% exit /b
+if %BUILD% GTR %BEST_BUILD% goto accept_candidate
+if %IS_STABLE% LSS %BEST_STABLE% exit /b
+if %IS_STABLE% GTR %BEST_STABLE% goto accept_candidate
+if %IS_STABLE% EQU 1 exit /b
+if "%SUFFIX%" LEQ "%BEST_SUFFIX%" exit /b
+
+:accept_candidate
 set "BEST_MINOR=%MINOR%"
 set "BEST_PATCH=%PATCH%"
+set "BEST_BUILD=%BUILD%"
 set "BEST_STABLE=%IS_STABLE%"
+set "BEST_SUFFIX=%SUFFIX%"
 set "EXE=%~1\Slicer.exe"
 exit /b
+
+:strip_leading_zeros
+if "%NUM_RAW:~1%"=="" exit /b 0
+if not "%NUM_RAW:~0,1%"=="0" exit /b 0
+set "NUM_RAW=%NUM_RAW:~1%"
+goto strip_leading_zeros
+
+:trim_trailing_backslash
+if not "%SAFE_CHECK:~-1%"=="\" exit /b 0
+if "%SAFE_CHECK:~-2%"==":\" exit /b 0
+set "SAFE_CHECK=%SAFE_CHECK:~0,-1%"
+goto trim_trailing_backslash
 
 :validate_safe_token
 if not defined SAFE_CHECK exit /b 1

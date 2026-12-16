@@ -1,7 +1,9 @@
 """Read-only Chairside checks. Only fixed status fields leave the Slicer process."""
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -335,15 +337,33 @@ def _nvidia_visible():
         return None
 
 
+def _validate_min_free_gib(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("min_free_gib must be a positive finite number")
+    threshold = float(value)
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError("min_free_gib must be a positive finite number")
+    return threshold
+
+
+def _parse_min_free_gib_arg(raw: str) -> float:
+    try:
+        return _validate_min_free_gib(float(raw))
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("min-free-gib must be a positive finite number") from exc
+
+
 def preflight(bundle_dir=None, *, min_free_gib=MIN_DISK_FREE_GIB):
+    threshold = _validate_min_free_gib(min_free_gib)
     system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Other")
-    exe, folder, free, data = None, None, None, {}
+    exe, folder, free, free_raw, data = None, None, None, None, {}
     probe_status = "not_found"
     try:
         exe = launcher.find_slicer()
         env = launcher.build_environment(ROOT, bundle_dir=bundle_dir)
         folder = env.get(launcher.BUNDLE_ENV)
-        free = round(shutil.disk_usage(folder or ROOT).free / 2**30, 1)
+        free_raw = shutil.disk_usage(folder or ROOT).free / 2**30
+        free = round(free_raw, 1)
         if exe:
             data = _query_slicer(exe, env)
             probe_status = "ok"
@@ -354,14 +374,14 @@ def preflight(bundle_dir=None, *, min_free_gib=MIN_DISK_FREE_GIB):
     report = _safe_fields(data)
     version = report["slicer_version"]
     supported = bool(version and tuple(map(int, version.split("."))) >= (5, 8))
-    disk_ok = free is not None and free >= float(min_free_gib)
+    disk_ok = free_raw is not None and math.isfinite(free_raw) and free_raw >= threshold
     ok = supported and report["runtime_ok"] and report["utf8_ok"] and disk_ok
     if not folder:
         report["bundles"] = dict.fromkeys(launcher.CASES, "missing")
     if probe_status not in _PROBE_STATUSES:
         probe_status = "error"
     report.update(platform=system, slicer_found=bool(exe), disk_free_gib=free,
-                  disk_ok=disk_ok, min_disk_free_gib=float(min_free_gib),
+                  disk_ok=disk_ok, min_disk_free_gib=threshold,
                   bundle_dir_found=bool(folder), ok=ok, nvidia_visible=_nvidia_visible(),
                   probe_status=probe_status, slicer_timed_out=(probe_status == "timeout"),
                   offline_ready=ok and all(state == "ready" for state in report["bundles"].values()))
@@ -372,7 +392,7 @@ def main(argv=None):
     parser = launcher.SafeParser(prog="clinic_preflight.py")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--bundle-dir", type=Path)
-    parser.add_argument("--min-free-gib", type=float, default=MIN_DISK_FREE_GIB)
+    parser.add_argument("--min-free-gib", type=_parse_min_free_gib_arg, default=MIN_DISK_FREE_GIB)
     args = parser.parse_args(argv)
     if args.min_free_gib != MIN_DISK_FREE_GIB:
         report = preflight(args.bundle_dir, min_free_gib=args.min_free_gib)

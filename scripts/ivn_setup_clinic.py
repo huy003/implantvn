@@ -15,7 +15,46 @@ if __name__ == "__main__":
 from ivn import real_setup as setup
 
 _UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
-_PATH_TOKEN_RE = re.compile(r"(?:[A-Za-z]:[\\/][^\s\"']+|/(?:Users|home|var|tmp|private|Applications|opt)/[^\s\"']+)")
+_POSIX_ROOTS = (
+    "Users",
+    "home",
+    "var",
+    "tmp",
+    "private",
+    "Applications",
+    "opt",
+    "Volumes",
+    "mnt",
+    "media",
+    "srv",
+    "data",
+    "etc",
+    "root",
+    "run",
+    "nfs",
+    "net",
+    "share",
+    "shares",
+    "storage",
+    "clinic",
+    "patients",
+    "cases",
+)
+_PATH_PREFIX_PAT = (
+    r"(?:file://)?(?:"
+    r"[A-Za-z]:[\\/]+"
+    r"|\\\\+[^\\/\s\r\n\"'<>|]+[\\/]+"
+    r"|(?<![A-Za-z0-9_:])//[^/\s\r\n\"'<>|]+/"
+    r"|/(?:" + "|".join(_POSIX_ROOTS) + r")(?=/)"
+    r"|(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])/[A-Za-z0-9_.\u00C0-\u1EFF-]+(?=/)"
+    r")"
+)
+_QUOTED_PATH_TOKEN_RE = re.compile(
+    r"(?:\"" + _PATH_PREFIX_PAT + r"[^\"\r\n]*\"|'" + _PATH_PREFIX_PAT + r"[^'\r\n]*')"
+)
+_PATH_TOKEN_RE = re.compile(
+    _PATH_PREFIX_PAT + r"(?:(?!:\s)[^\r\n\"'<>|;\]}])*"
+)
 
 
 def _configure_utf8_streams() -> None:
@@ -44,7 +83,19 @@ def _ensure_utf8_mode() -> Optional[int]:
 
 
 def _sanitize_error_text(exc: BaseException) -> str:
-    return _PATH_TOKEN_RE.sub("<redacted_path>", str(exc))
+    text = str(exc)
+    if isinstance(exc, OSError):
+        for raw_fn in (getattr(exc, "filename", None), getattr(exc, "filename2", None)):
+            if isinstance(raw_fn, (str, os.PathLike)):
+                fn_str = os.fspath(raw_fn)
+                if isinstance(fn_str, str) and fn_str:
+                    text = text.replace(repr(fn_str), "'<redacted_path>'")
+                    text = text.replace(fn_str, "<redacted_path>")
+    text = _QUOTED_PATH_TOKEN_RE.sub(
+        lambda m: f"{m.group(0)[0]}<redacted_path>{m.group(0)[0]}",
+        text,
+    )
+    return _PATH_TOKEN_RE.sub("<redacted_path>", text)
 
 
 def main(argv=None) -> int:

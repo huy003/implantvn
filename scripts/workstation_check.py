@@ -3,7 +3,7 @@
 Cách 1 (có Python):        python scripts/workstation_check.py
 Cách 2 (dùng Python của Slicer, không cần cài Python):
   "C:\\Users\\<user>\\AppData\\Local\\slicer.org\\Slicer 5.x.x\\Slicer.exe" --no-main-window --python-script scripts\\workstation_check.py
-Kết quả: workstation_report.json cạnh script — gửi file đó cho Technical Lead.
+Kết quả: workstation_report.json trong thư mục logs của người dùng (hoặc đường dẫn --out) — gửi file đó cho Technical Lead.
 """
 from __future__ import annotations
 
@@ -15,10 +15,27 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, Sequence
 
 _UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+_HOST_PATH_CLS = type(Path())
+
+
+def _safe_host_path(raw: str) -> Path:
+    if sys.platform != "win32" and PurePosixPath(raw).is_absolute():
+        return _HOST_PATH_CLS(raw)
+    try:
+        return Path(raw)
+    except (NotImplementedError, OSError):
+        return _HOST_PATH_CLS(raw)
+
+
+def _safe_home_path() -> Path:
+    try:
+        return Path.home()
+    except (NotImplementedError, OSError):
+        return _HOST_PATH_CLS.home()
 
 
 def _configure_utf8_streams() -> None:
@@ -114,15 +131,16 @@ def slicer_info():
 
 def default_output_path() -> Path:
     """Choose a user-writable default report path (never inside read-only Program Files/scripts)."""
-    base_dir = Path(os.environ.get("LOCALAPPDATA") or "") if os.name == "nt" else Path("")
-    if os.name == "nt" and str(base_dir).strip():
-        candidate = base_dir / "DIBIX Studio" / "logs" / "workstation_report.json"
-    else:
-        try:
-            candidate = Path.home() / "DIBIX_Studio_logs" / "workstation_report.json"
-        except RuntimeError:
-            candidate = Path(tempfile.gettempdir()) / "DIBIX_Studio_logs" / "workstation_report.json"
-    return candidate
+    is_win = os.name == "nt" or sys.platform == "win32"
+    raw_local = (os.environ.get("LOCALAPPDATA") or "").strip() if is_win else ""
+    if is_win and raw_local and (
+        PureWindowsPath(raw_local).is_absolute() or PurePosixPath(raw_local).is_absolute()
+    ):
+        return _safe_host_path(raw_local) / "DIBIX Studio" / "logs" / "workstation_report.json"
+    try:
+        return _safe_home_path() / "DIBIX_Studio_logs" / "workstation_report.json"
+    except RuntimeError:
+        return _safe_host_path(tempfile.gettempdir()) / "DIBIX_Studio_logs" / "workstation_report.json"
 
 
 def collect_report(anchor_path: Optional[Path] = None) -> dict[str, Any]:
