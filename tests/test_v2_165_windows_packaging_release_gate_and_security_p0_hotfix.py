@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -1326,3 +1327,392 @@ def test_audit_r3_p2_1_p2_2_p2_3_setup_clinic_apostrophe_symlinked_out_dir_and_s
     ok_list_margin.write_text("[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]", encoding="utf-8")
     pts, overrides = l6._load_margin_points_and_params(ok_list_margin)
     assert pts.shape == (3, 3) and overrides == {}
+
+
+# ---------------------------------------------------------------------------
+# AUDIT_V2165R2.md Round-4 Closure Suite (P0-1, P0-2, P1-1, P1-2, P1-3, P2-3)
+# ---------------------------------------------------------------------------
+def test_audit_r4_p0_1_apfs_firmlink_single_quoted_escaped_apostrophe_and_special_paths() -> None:
+    cases = [
+        (
+            "/System/Volumes/Data/Users/alice/My Clinic/NGUYEN_VAN_A/scan.dcm",
+            ("alice", "My Clinic", "NGUYEN_VAN_A", "scan.dcm"),
+            ("<USER_HOME>",),
+        ),
+        (
+            'File "/System/Volumes/Data/Users/alice/My Clinic/NGUYEN_VAN_A/run.py", line 10',
+            ("alice", "My Clinic", "NGUYEN_VAN_A", "run.py"),
+            ('File "<USER_HOME>", line 10',),
+        ),
+        (
+            "Error: '/System/Volumes/Data/Users/alice/My Clinic/NGUYEN_VAN_A/run.py'",
+            ("alice", "My Clinic", "NGUYEN_VAN_A", "run.py"),
+            ("Error: '<USER_HOME>'",),
+        ),
+        (
+            "file:///System/Volumes/Data/Users/alice/NGUYEN_VAN_A/scan.dcm",
+            ("alice", "NGUYEN_VAN_A", "scan.dcm"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "file://localhost/System/Volumes/Data/Users/alice/NGUYEN_VAN_A/scan.dcm",
+            ("alice", "NGUYEN_VAN_A", "scan.dcm"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "/System/Volumes/Data/Volumes/ClinicUSB/NGUYEN_VAN_A/scan.dcm",
+            ("ClinicUSB", "NGUYEN_VAN_A", "scan.dcm"),
+            ("<REDACTED_PATH>",),
+        ),
+        (
+            "/Applications/ImplantVN/NGUYEN_VAN_A/scan.log",
+            ("ImplantVN", "NGUYEN_VAN_A", "scan.log"),
+            ("<REDACTED_PATH>",),
+        ),
+        (
+            "/Library/Application Support/ImplantVN/NGUYEN_VAN_A/scan.log",
+            ("Application Support", "ImplantVN", "NGUYEN_VAN_A"),
+            ("<REDACTED_PATH>",),
+        ),
+        (
+            "FileNotFoundError: [Errno 2] No such file or directory: '/Users/Dr O\\'Connor/NGUYEN_VAN_A/scan.dcm'",
+            ("Connor", "NGUYEN_VAN_A", "scan.dcm"),
+            ("'<USER_HOME>'",),
+        ),
+        (
+            "Err 'C:\\Users\\Doctors' Clinic\\NGUYEN_VAN_A\\scan.log'",
+            ("Doctors", "Clinic", "NGUYEN_VAN_A", "scan.log"),
+            ("Err '<USER_HOME>'",),
+        ),
+        (
+            "Invalid 'C:\\Users\\Doctors' Clinic': bad",
+            ("Doctors", "Clinic"),
+            ("Invalid '<USER_HOME>': bad",),
+        ),
+        (
+            "Err 'C:\\Users\\alice\\a.txt' and 'C:\\Users\\bob\\b.txt'",
+            ("alice", "bob", "a.txt", "b.txt"),
+            ("Err '<USER_HOME>' and '<USER_HOME>'",),
+        ),
+        (
+            'Error "/Users/alice/Case: 2026/NGUYEN_VAN_A/scan.dcm" failed',
+            ("alice", "2026", "NGUYEN_VAN_A"),
+            ('Error "<USER_HOME>" failed',),
+        ),
+        (
+            r"C:\Users\alice\Cases [2026]\NGUYEN_VAN_A\scan.dcm",
+            ("alice", "2026", "NGUYEN_VAN_A", "scan.dcm"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"C:\Users\alice\Cases {A1B2-C3D4}\NGUYEN_VAN_A\scan.dcm",
+            ("alice", "A1B2", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"C:\Users\alice\backup.old 2026\NGUYEN_VAN_A\scan.log",
+            ("alice", "2026", "NGUYEN_VAN_A", "scan.log"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "/Users/alice/Slicer 5.8.app 2026/NGUYEN_VAN_A/scan.log",
+            ("alice", "2026", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "/Users/alice/NGUYEN, VAN A",
+            ("alice", "NGUYEN", "VAN A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"C:\Users\alice\Case 1 - NGUYEN VAN A",
+            ("alice", "NGUYEN", "VAN A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "/Users/alice/Case #42 NGUYEN VAN A",
+            ("alice", "NGUYEN", "VAN A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"open /Users/alice/My\ Clinic/NGUYEN_VAN_A/scan.dcm",
+            ("alice", "Clinic", "NGUYEN_VAN_A"),
+            ("open <USER_HOME>",),
+        ),
+        (
+            "~/My Clinic/NGUYEN_VAN_A/scan.dcm",
+            ("My Clinic", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            r"%USERPROFILE%\My Clinic\NGUYEN_VAN_A\scan.dcm",
+            ("My Clinic", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "$HOME/My Clinic/NGUYEN_VAN_A/scan.dcm",
+            ("My Clinic", "NGUYEN_VAN_A"),
+            ("<USER_HOME>",),
+        ),
+        (
+            "Path /Users/alice/backup.old 2026/a.txt to /Users/bob/b.txt",
+            ("alice", "2026", "bob"),
+            ("Path <USER_HOME> to <USER_HOME>",),
+        ),
+        (
+            "Files /Users/alice/a.txt, /Users/bob/b.txt",
+            ("alice", "bob"),
+            ("Files <USER_HOME>, <USER_HOME>",),
+        ),
+    ]
+    for raw, banned, required in cases:
+        out = collect_logs.sanitize_text(raw)
+        for tok in banned:
+            assert tok not in out, (tok, out, raw)
+        for req in required:
+            assert req in out, (req, out, raw)
+
+
+def test_audit_r4_p0_2_linear_time_xml_redos_guard_and_bounded_file_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. >= 200 KB Python traceback + >= 200 KB Slicer/VTK log MUST sanitize in < 0.5s (linear O(N))
+    tb_200kb = ('  File "/Users/alice/app.py", line 10, in <module>\n    x = <class \'dict\'>\n') * 3000
+    assert len(tb_200kb) > 200_000
+    t0 = time.perf_counter()
+    out_tb = collect_logs.sanitize_text(tb_200kb)
+    dt_tb = time.perf_counter() - t0
+    assert dt_tb < 0.5, f"Python traceback ReDoS regression: {dt_tb:.3f}s"
+    assert "alice" not in out_tb and "<USER_HOME>" in out_tb
+
+    vtk_200kb = (
+        "[INFO] 2026-12-16 <vtkmodules.vtkCommonDataModel.vtkPolyData at 0x7f8a5678> "
+        "in <module> via <lambda>\n"
+    ) * 2200 + "</dummy>\n"
+    assert len(vtk_200kb) > 200_000
+    t0 = time.perf_counter()
+    out_vtk = collect_logs.sanitize_text(vtk_200kb)
+    dt_vtk = time.perf_counter() - t0
+    assert dt_vtk < 0.5, f"VTK log ReDoS regression: {dt_vtk:.3f}s"
+    assert "<vtkmodules." in out_vtk
+
+    resan_100kb = ("<USER_HOME> <REDACTED_PHI> <module> <lambda>\n") * 2500 + "</dummy>\n"
+    t0 = time.perf_counter()
+    collect_logs.sanitize_text(resan_100kb)
+    dt_resan = time.perf_counter() - t0
+    assert dt_resan < 0.5, f"Re-sanitization ReDoS regression: {dt_resan:.3f}s"
+
+    # 2. Bounded file reading in _read_decoded_text + build_bundle (UTF-8, UTF-16LE-BOM, binary, 1-line)
+    repo = tmp_path / "repo"
+    (repo / "logs").mkdir(parents=True)
+    big_utf8 = repo / "logs" / "big_utf8.log"
+    big_utf8.write_text(
+        "INFO Bệnh nhân: Nguyễn Văn A path=/Users/alice/scan.dcm\n" * 400,
+        encoding="utf-8",
+    )
+    big_utf16 = repo / "logs" / "big_utf16.log"
+    big_utf16.write_bytes(
+        ("INFO PatientName: NGUYEN VAN A\n" * 300).encode("utf-16")
+    )
+    big_bin = repo / "logs" / "big_binary.log"
+    big_bin.write_bytes(b"\x01\x02\x03\x04" * 4000)
+    big_single = repo / "logs" / "big_single_line.log"
+    big_single.write_text("PatientName: " + ("NGUYEN_VAN_A_" * 800), encoding="utf-8")
+
+    monkeypatch.setattr(collect_logs, "MAX_LOG_FILE_BYTES", 4096)
+    res = collect_logs.build_bundle(repo_root=repo, out_dir=tmp_path / "out")
+    assert ("big_binary.log", "binary_or_nul_rejected") in res["skipped"]
+    with zipfile.ZipFile(res["zip_path"], "r") as zf:
+        names = set(zf.namelist())
+        assert "extra/logs/big_binary.log" not in names
+        for member in (
+            "extra/logs/big_utf8.log",
+            "extra/logs/big_utf16.log",
+            "extra/logs/big_single_line.log",
+        ):
+            assert member in names, member
+            raw_member = zf.read(member)
+            assert len(raw_member) <= 6000, (member, len(raw_member))
+            txt = raw_member.decode("utf-8")
+            assert txt.startswith("[truncated:"), (member, txt[:80])
+            for leak in ("NGUYEN", "Nguyễn", "Văn A", "VAN A", "alice"):
+                assert leak not in txt, (member, leak)
+
+
+def test_audit_r4_p1_1_rejects_non_nul_binary_utf16_control_garbage_and_invalid_utf8_cp1252(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "logs").mkdir(parents=True)
+    (repo / "logs" / "bin_nonul.log").write_bytes(bytes(range(1, 256)) * 4)
+    (repo / "logs" / "ascii_ctrl.log").write_bytes(b"\x01\x02\x03\x04" * 50)
+    (repo / "logs" / "utf16_garbage.log").write_bytes(b"\xff\xfe" + b"\x01\x00\x02\x00\x03\x00" * 50)
+    (repo / "logs" / "utf32_garbage.log").write_bytes(b"\xff\xfe\x00\x00" + b"\x01\x00\x00\x00" * 50)
+    (repo / "logs" / "utf8bom_ctrl.log").write_bytes(b"\xef\xbb\xbf" + b"\x01\x02\x03" * 50)
+    (repo / "logs" / "cp1252_phi.log").write_bytes("B\xeanh nh\xe2n: Nguy\xean Van A\n".encode("latin1"))
+    (repo / "logs" / "utf8bom_cp1252_phi.log").write_bytes(
+        b"\xef\xbb\xbf" + "B\xeanh nh\xe2n: Nguy\xean Van A\n".encode("latin1")
+    )
+    (repo / "logs" / "utf8_fffd_corrupt.log").write_bytes(
+        "B\ufffdnh nh\ufffdn: Nguy\ufffdn Van A\n".encode("utf-8")
+    )
+    (repo / "logs" / "valid_vn.log").write_text("Bệnh nhân: Nguyễn Văn A\nStatus: OK\n", encoding="utf-8")
+
+    res = collect_logs.build_bundle(repo_root=repo, out_dir=tmp_path / "out")
+    skipped_map = dict(res["skipped"])
+    rejected_files = (
+        "bin_nonul.log",
+        "ascii_ctrl.log",
+        "utf16_garbage.log",
+        "utf32_garbage.log",
+        "utf8bom_ctrl.log",
+        "cp1252_phi.log",
+        "utf8bom_cp1252_phi.log",
+        "utf8_fffd_corrupt.log",
+    )
+    for fname in rejected_files:
+        assert skipped_map.get(fname) == "binary_or_nul_rejected", (fname, skipped_map)
+
+    with zipfile.ZipFile(res["zip_path"], "r") as zf:
+        names = set(zf.namelist())
+        for fname in rejected_files:
+            assert f"extra/logs/{fname}" not in names
+        assert "extra/logs/valid_vn.log" in names
+        valid_txt = zf.read("extra/logs/valid_vn.log").decode("utf-8")
+        assert "Nguyễn" not in valid_txt and "Văn A" not in valid_txt and "Status: OK" in valid_txt
+        for member in names:
+            body = zf.read(member).decode("utf-8")
+            assert "Van A" not in body and "Nguy" not in body
+
+
+def test_audit_r4_p1_2_and_p2_3_unparen_dicom_lists_multi_json_pydict_type_ann_unicode_yaml_xml() -> None:
+    samples = [
+        # P1-2: Unparenthesized DICOM tags
+        ("0010,0010: NGUYEN^VAN^A", ("NGUYEN", "VAN^A")),
+        ('DICOM 0010,0010 = "NGUYEN^VAN^A"', ("NGUYEN", "VAN^A")),
+        ("00100010: NGUYEN^VAN^A", ("NGUYEN", "VAN^A")),
+        (r"Loaded C:\Clinic\scan.dcm 0010,0010: NGUYEN^VAN^A", ("Clinic", "scan.dcm", "NGUYEN", "VAN^A")),
+        ("0010,0010 PN NGUYEN^VAN^A", ("NGUYEN", "VAN^A")),
+        ("0010,0010: NGUYEN, VAN A", ("NGUYEN", "VAN A")),
+        # P1-2: Bracketed quoted lists, Python dict repr, multi-JSON lines, type-annotated vars
+        ('PatientName: ["NGUYEN", "VAN A"]', ("NGUYEN", "VAN A")),
+        ("OtherPatientNames: ['NGUYEN VAN A', 'TRAN THI B']", ("NGUYEN", "TRAN")),
+        ("{'patient_info': {'first': 'NGUYEN', 'last': 'VAN A'}}", ("NGUYEN", "VAN A")),
+        ('INFO {"patient_info": {"first": "NGUYEN"}} {"status": "ok"}', ("NGUYEN",)),
+        ("INFO {'patient_info': {'first': 'NGUYEN'}} {'status': 'ok'}", ("NGUYEN",)),
+        ('patient_name: str = "NGUYEN VAN A"', ("NGUYEN", "VAN A")),
+        ("patient_name: str | None = 'NGUYEN VAN A'", ("NGUYEN", "VAN A")),
+        ('patient_names: list[str] = ["NGUYEN", "VAN A"]', ("NGUYEN", "VAN A")),
+        ("PatientName: NGUYEN VAN A, status = ok", ("NGUYEN", "VAN A")),
+        # P1-2: Unicode NBSP, curly apostrophe, en/em-dash, fullwidth, Cyrillic/Greek homoglyphs, ZWSP
+        ("PatientName:\u00a0NGUYEN\u00a0VAN\u00a0A", ("NGUYEN", "VAN")),
+        ("Patient\u2019s Name: NGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ("Phone 090\u2013123\u20134567", ("090", "123", "4567")),
+        ("Phone 090\u2014123\u20144567", ("090", "123", "4567")),
+        ("PatientName\uff1aNGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ("P\u0430tientName: NGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ("P\u03b1tientName: NGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ('{"P\u0430tientName": "NGUYEN VAN A", "status": "ok"}', ("NGUYEN", "VAN A")),
+        ("<P\u0430tientName>NGUYEN VAN A</P\u0430tientName>", ("NGUYEN", "VAN A")),
+        ("Patient\u200bName: NGUYEN VAN A", ("NGUYEN", "VAN A")),
+        ("Call 090\u200b123\u200b4567", ("090", "123", "4567")),
+        # P2-3: Secondary clinical markers, DICOM VR #value, multi-line YAML, case-mismatch XML, 'O'CONNOR'
+        ("ReferringPhysicianName: Dr. Nguyen Van B", ("Nguyen", "Van B")),
+        ("InstitutionName: Dental Clinic HCMC", ("Dental Clinic", "HCMC")),
+        ("(0010,0020) LO #12345", ("12345",)),
+        ("PatientName:\n  NGUYEN VAN A\nStatus: OK\n", ("NGUYEN", "VAN A")),
+        ("OtherPatientNames:\n  - NGUYEN VAN A\n  - TRAN THI B\nStatus: OK\n", ("NGUYEN", "TRAN")),
+        ("patient_info:\n  first: NGUYEN\n  last: VAN A\nstatus: ok\n", ("NGUYEN", "VAN A")),
+        ("<PatientName>NGUYEN VAN A</patientname>", ("NGUYEN", "VAN A")),
+        ("PatientName: 'O'CONNOR'", ("CONNOR",)),
+    ]
+    for raw, banned in samples:
+        scrubbed = collect_logs.sanitize_text(raw)
+        for leak in banned:
+            assert leak not in scrubbed, (leak, scrubbed, raw)
+
+    # Confirm non-PHI siblings stay intact
+    assert '"status": "ok"' in collect_logs.sanitize_text(
+        'INFO {"patient_info": {"first": "NGUYEN"}} {"status": "ok"}'
+    )
+    assert "status = ok" in collect_logs.sanitize_text("PatientName: NGUYEN VAN A, status = ok")
+    assert "Status: OK" in collect_logs.sanitize_text("PatientName:\n  NGUYEN VAN A\nStatus: OK\n")
+
+
+def test_audit_r4_p1_3_multilevel_phi_container_windows_safe_zip_members_and_extended_phi_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for phi_name in (
+        "FullName_NGUYEN_VAN_A.log",
+        "Address_123_Le_Loi.log",
+        "Phone_NGUYEN.log",
+        "0010_0010_NGUYEN.log",
+        "Email_NGUYEN.log",
+        "DiaChi_123_Le_Loi.log",
+        "DienThoai_0901234567.log",
+    ):
+        assert collect_logs._is_phi_filename(phi_name) is True, phi_name
+    assert collect_logs._is_phi_filename("ip_address.log") is False
+    assert collect_logs._safe_skipped_display("/repo/logs/FullName_NGUYEN_VAN_A.dcm") == "<REDACTED_FILE>.dcm"
+    assert collect_logs._safe_skipped_display("/repo/logs/0010_0010_NGUYEN.dcm") == "<REDACTED_FILE>.dcm"
+
+    # Direct cross-platform check (including Windows where ':' cannot be created on NTFS)
+    san_colon = collect_logs._sanitize_rel_path_for_bundle("logs/Address:NGUYEN/app.log")
+    assert "NGUYEN" not in san_colon and not any(ch in san_colon for ch in '<>:"|?*'), san_colon
+    assert san_colon.endswith("/app.log")
+    san_deep = collect_logs._sanitize_rel_path_for_bundle("logs/patient/2026/NGUYEN_VAN_A/app.log")
+    assert "NGUYEN" not in san_deep and "2026" not in san_deep and san_deep.endswith(".log")
+
+    repo = tmp_path / "repo"
+    (repo / "logs" / "patient" / "2026" / "NGUYEN_VAN_A").mkdir(parents=True)
+    (repo / "logs" / "patient" / "2026" / "NGUYEN_VAN_A" / "app.log").write_text("ok\n", encoding="utf-8")
+    (repo / "logs" / "patient" / "2026" / "01" / "TRAN_THI_B" / "sub").mkdir(parents=True)
+    (repo / "logs" / "patient" / "2026" / "01" / "TRAN_THI_B" / "sub" / "app.log").write_text(
+        "ok\n", encoding="utf-8"
+    )
+    if os.name != "nt":
+        (repo / "logs" / "Address:NGUYEN").mkdir(parents=True)
+        (repo / "logs" / "Address:NGUYEN" / "app.log").write_text("ok\n", encoding="utf-8")
+    for fname in (
+        "FullName_NGUYEN_VAN_A.log",
+        "Address_123_Le_Loi.log",
+        "Phone_NGUYEN.log",
+        "0010_0010_NGUYEN.log",
+        "ip_address.log",
+    ):
+        (repo / "logs" / fname).write_text("ok\n", encoding="utf-8")
+
+    def fake_run_cmd(cmd, cwd, timeout=30):
+        if cmd[:2] == ["git", "rev-parse"]:
+            if "--short" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "abc9876\n", "")
+            if "--abbrev-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "patient/2026/NGUYEN_VAN_A\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "abc9876543210abcdef\n", "")
+        if cmd[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd, 0, "A  patient/2026/NGUYEN_VAN_A/notes.txt\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(collect_logs, "_run_command", fake_run_cmd)
+    out_dir = tmp_path / "out"
+    assert collect_logs.main(["--repo-root", str(repo), "--out", str(out_dir)]) == 0
+    stdout = capsys.readouterr().out
+
+    zips = list(out_dir.glob("*-abc9876.zip"))
+    assert len(zips) == 1
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        names = zf.namelist()
+        assert "extra/logs/ip_address.log" in names
+        for member in names:
+            for bad_ch in '<>:"|?*':
+                assert bad_ch not in member, (bad_ch, member)
+        combined = "\n".join(
+            [
+                stdout,
+                *names,
+                zf.read("manifest.json").decode("utf-8"),
+                zf.read("git_commit.txt").decode("utf-8"),
+            ]
+        )
+        for leak in ("NGUYEN_VAN_A", "NGUYEN", "TRAN_THI_B", "Le_Loi", "Address:"):
+            assert leak not in combined, (leak, combined)

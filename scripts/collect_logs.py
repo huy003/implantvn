@@ -8,6 +8,7 @@ rejects any file with DICOM ``DICM`` magic bytes at offset 128-131.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+from bisect import bisect_left
 from datetime import datetime, timezone
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -56,6 +58,87 @@ _SAFE_TECH_EXTENSIONS: frozenset[str] = (
 
 DICOM_MAGIC_OFFSET = 128
 DICOM_MAGIC = b"DICM"
+MAX_LOG_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB bounded read per diagnostic log file
+
+_ZERO_WIDTH_STRIP_TABLE: dict[int, None] = {
+    cp: None
+    for cp in (
+        0x00AD,
+        0x200B,
+        0x200C,
+        0x200D,
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2060,
+        0x2061,
+        0x2062,
+        0x2063,
+        0x2064,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+        0xFEFF,
+    )
+}
+
+# Strictly 1-to-1 character translation mirror (Cyrillic/Greek/IPA homoglyphs aligned with
+# ivn/phi_f06_guard.py, fullwidth ASCII, Unicode horizontal spaces, curly quotes, and dashes).
+_SCRUB_NORM_TABLE: dict[int, int] = {
+    **{
+        # Cyrillic uppercase
+        0x0410: ord("A"), 0x0412: ord("B"), 0x0421: ord("C"), 0x0415: ord("E"),
+        0x041D: ord("H"), 0x0406: ord("I"), 0x0419: ord("I"), 0x041A: ord("K"),
+        0x041C: ord("M"), 0x041E: ord("O"), 0x0420: ord("P"), 0x0405: ord("S"),
+        0x0422: ord("T"), 0x0423: ord("Y"), 0x0425: ord("X"), 0x0408: ord("J"),
+        0x0500: ord("D"), 0x04C0: ord("I"),
+        # Cyrillic lowercase
+        0x0430: ord("a"), 0x0432: ord("b"), 0x0441: ord("c"), 0x0435: ord("e"),
+        0x043D: ord("h"), 0x04BB: ord("h"), 0x0456: ord("i"), 0x0439: ord("i"),
+        0x043A: ord("k"), 0x043C: ord("m"), 0x043E: ord("o"), 0x0440: ord("p"),
+        0x0455: ord("s"), 0x0442: ord("t"), 0x0443: ord("y"), 0x0445: ord("x"),
+        0x0458: ord("j"), 0x0501: ord("d"), 0x04CF: ord("l"), 0x0454: ord("e"),
+        # Greek uppercase
+        0x0391: ord("A"), 0x0392: ord("B"), 0x0395: ord("E"), 0x0396: ord("Z"),
+        0x0397: ord("H"), 0x0399: ord("I"), 0x039A: ord("K"), 0x039C: ord("M"),
+        0x039D: ord("N"), 0x039F: ord("O"), 0x03A1: ord("P"), 0x03A4: ord("T"),
+        0x03A5: ord("Y"), 0x03A7: ord("X"),
+        # Greek lowercase
+        0x03B1: ord("a"), 0x03B2: ord("b"), 0x03B5: ord("e"), 0x03B7: ord("n"),
+        0x03B9: ord("i"), 0x03BA: ord("k"), 0x03BD: ord("v"), 0x03BF: ord("o"),
+        0x03C1: ord("p"), 0x03C4: ord("t"), 0x03C5: ord("u"), 0x03C7: ord("x"),
+        # IPA / Latin-extended lookalikes
+        0x0261: ord("g"), 0x0260: ord("g"), 0x0131: ord("i"), 0x026A: ord("I"),
+        0x0280: ord("R"), 0x0299: ord("B"), 0x029C: ord("H"), 0x0251: ord("a"),
+        0x025B: ord("e"), 0x027E: ord("r"), 0x028B: ord("v"), 0x028C: ord("v"),
+    },
+    # Fullwidth ASCII U+FF01..U+FF5E -> ASCII 0x21..0x7E
+    **{0xFF01 + offset: 0x21 + offset for offset in range(0x5E)},
+    # Unicode horizontal spaces -> ASCII space
+    **{
+        cp: ord(" ")
+        for cp in (
+            0x00A0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+            0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x202F, 0x205F, 0x3000,
+        )
+    },
+    # Curly single/double quotes -> ASCII quotes
+    **{cp: ord("'") for cp in (0x2018, 0x2019, 0x201A, 0x201B, 0x02BC, 0x2032)},
+    **{cp: ord('"') for cp in (0x201C, 0x201D, 0x201E, 0x201F, 0x2033)},
+    # Unicode hyphens/en-dash/minus -> ASCII '-' (em-dash U+2014 kept distinct for path boundaries)
+    **{
+        cp: ord("-")
+        for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+    },
+}
+_PHONE_NORM_TABLE: dict[int, int] = {**_SCRUB_NORM_TABLE, 0x2014: ord("-")}
+_WINDOWS_ILLEGAL_ZIP_CHAR_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_HOME_RE_CACHE: dict[str, tuple[re.Pattern[str], ...]] = {}
 
 _UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -66,7 +149,17 @@ _ALLOWED_OS_ROOT_SYMLINKS: dict[str, dict[str, str]] = {
 }
 
 _POSIX_HOME_ROOTS = ("Users", "home")
+_APFS_DATA_SEGMENTS = ("System", "Volumes", "Data")
+_APFS_DATA_PREFIX_PAT = r"(?:/" + "/".join(_APFS_DATA_SEGMENTS) + r")?"
+_APFS_URI_PREFIX_PAT = r"(?:" + "/+".join(_APFS_DATA_SEGMENTS) + r"/+)?"
+_ENV_HOME_ROOT_PAT = (
+    r"%(?:USERPROFILE|HOMEPATH|LOCALAPPDATA|APPDATA|TEMP|TMP)%"
+    r"|\$(?:HOME|\{HOME\})"
+)
 _POSIX_SCRUB_ROOTS = (
+    "System",
+    "Applications",
+    "Library",
     "private",
     "var",
     "tmp",
@@ -93,11 +186,14 @@ _APOSTROPHE_IN_PATH = (
     r"(?=[A-Za-z0-9_\u00C0-\u1EFF]|[\\/][A-Za-z0-9_\u00C0-\u1EFF]|[ \t]+[A-Za-z0-9\u00C0-\u1EFF])"
 )
 _PAREN_IN_PATH = r"\([^()\r\n\"<>|;\]}:\\/]{1,48}\)"
+_BRACKET_IN_PATH = r"\[[^\[\]\r\n\"<>|;}:\\/]{1,48}\]"
+_BRACE_IN_PATH = r"\{[^{}\r\n\"<>|;\]:\\/]{1,48}\}"
+_GROUPED_IN_PATH = r"(?:" + _PAREN_IN_PATH + r"|" + _BRACKET_IN_PATH + r"|" + _BRACE_IN_PATH + r")"
 _PATH_SEG_ATOM = (
-    r"(?:[^\r\n\"'<>|;\]}:\\/()]|" + _PAREN_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
+    r"(?:[^\r\n\"'<>|;\[\]{}():\\/]|\\ |" + _GROUPED_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
 )
 _PATH_SEG_NONSPACE_ATOM = (
-    r"(?:[^\s\r\n\"'<>|;\]}:\\/()]|" + _PAREN_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
+    r"(?:[^\s\r\n\"'<>|;\[\]{}():\\/]|\\ |" + _GROUPED_IN_PATH + r"|" + _APOSTROPHE_IN_PATH + r")"
 )
 _KNOWN_LEAF_EXT_PAT = (
     r"(?i:[.](?:dcm|dicom|nii|gz|bz2|xz|zst|nrrd|nhdr|mha|mhd|stl|ply|obj"
@@ -107,7 +203,20 @@ _KNOWN_LEAF_EXT_PAT = (
     r"|npz|npy|pt|pth|onnx|h5|hdf5|pkl|pickle|parquet|sqlite|sqlite3|db"
     r"|zip|7z|tar|rar|whl|egg|bak|tmp|old|lock|pid|out|err))"
 )
-_INTERM_SEG_ATOM = r"(?:(?!" + _KNOWN_LEAF_EXT_PAT + r"\s)" + _PATH_SEG_ATOM + r")"
+_DIR_CONT_AFTER_EXT = (
+    r"(?!(?:to|in|at|on|for|from|and|or|with|of|as|by|into|via|vs)[ \t])"
+    r"[A-Za-z0-9_\u00C0-\u1EFF(\[{][A-Za-z0-9_\u00C0-\u1EFF._()\[\]{}-]{0,24}"
+    r"(?:[ \t]+[A-Za-z0-9_\u00C0-\u1EFF(\[{][A-Za-z0-9_\u00C0-\u1EFF._()\[\]{}-]{0,24})?[\\/]"
+)
+_INTERM_SEG_ATOM = (
+    r"(?:(?!"
+    + _KNOWN_LEAF_EXT_PAT
+    + r"(?:$|[\r\n,;:]|[ \t]+(?!"
+    + _DIR_CONT_AFTER_EXT
+    + r")))"
+    + _PATH_SEG_ATOM
+    + r")"
+)
 _INTERM_DIR_SEG_PAT = (
     _PATH_SEG_NONSPACE_ATOM
     + r"(?:"
@@ -125,14 +234,21 @@ _LEAF_WITH_EXT_PAT = (
     + r")*(?=$|[\s\r\n\"'<>|;\]}),:?#])"
 )
 _LEAF_PLAIN_NO_SPACE = (
-    r"(?:[^\s\r\n\"'<>|;\]}:\\/(),?#-]|"
-    + _PAREN_IN_PATH
+    r"(?:[^\s\r\n\"'<>|;\[\]{}():\\/,?#-]|\\ |"
+    + _GROUPED_IN_PATH
     + r"|"
     + _APOSTROPHE_IN_PATH
-    + r"|-(?!\s)|,(?!\s))"
+    + r"|#(?=[A-Za-z0-9_\u00C0-\u1EFF])"
+    + r"|-(?![ \t]*(?:$|[\r\n\"'<>|;\]}):\\/]|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[:=]))"
+    + r"|,(?![ \t]*(?:$|[\r\n\"'<>|;\]}):\\/]|line[ \t]+\d+|[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[:=])))"
 )
 _LEAF_PLAIN_PAT = (
-    _LEAF_PLAIN_NO_SPACE + r"(?:" + _LEAF_PLAIN_NO_SPACE + r"|[ \t]+(?!-\s)" + _LEAF_PLAIN_NO_SPACE + r")*"
+    _LEAF_PLAIN_NO_SPACE
+    + r"(?:"
+    + _LEAF_PLAIN_NO_SPACE
+    + r"|[ \t]+(?:-[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*[ \t]*[:=]|[\r\n\"'<>|;\]}):\\/]))?"
+    + _LEAF_PLAIN_NO_SPACE
+    + r")*"
 )
 _INTERM_DIRS_PAT = r"(?:" + _INTERM_DIR_SEG_PAT + r"[\\/]+)*"
 _PATH_CONT_PAT = _INTERM_DIRS_PAT + r"(?:" + _LEAF_WITH_EXT_PAT + r"|" + _LEAF_PLAIN_PAT + r")?"
@@ -149,16 +265,24 @@ _PATH_CONT_REQ_PAT = (
     + _LEAF_PLAIN_PAT
     + r"))"
 )
-_QUOTED_BODY_PAT = r"(?:(?!:\s)(?!\\\")[^\"\r\n])*"
+_QUOTED_BODY_PAT = r"(?:[^\"\\\r\n]|\\[^\"\r\n])*"
 _QUOTED_HOME_PATH_RE = re.compile(
     r"(?i)(?<=\")(?:"
-    r"file://(?:localhost)?(?:/+(?:"
+    r"file://(?:localhost)?(?:/+"
+    + _APFS_URI_PREFIX_PAT
+    + r"(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/\"])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
     r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
-    r"|/(?:"
+    r"|"
+    + _APFS_DATA_PREFIX_PAT
+    + r"/(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/])"
+    r"|[~][\\/]"
+    r"|(?:"
+    + _ENV_HOME_ROOT_PAT
+    + r")[\\/]"
     r")"
     + _QUOTED_BODY_PAT
 )
@@ -174,18 +298,36 @@ _QUOTED_PATH_RE = re.compile(
     r")"
     + _QUOTED_BODY_PAT
 )
+_SQUOTED_APOS_AFTER = (
+    r"(?=[A-Za-z0-9_\u00C0-\u1EFF\\/]"
+    r"|[ \t]+[A-Za-z0-9\u00C0-\u1EFF](?:[^'\\/\r\n]*[\\/][^'\r\n]*'"
+    r"|[^'\r\n\\/:]*'(?=$|[\s\r\n,.;:)\]}])))"
+)
 _SQUOTED_BODY_PAT = (
-    r"(?:(?!:\s)(?:[^'\r\n]|(?<=[A-Za-z0-9\u00C0-\u1EFF])'(?=[A-Za-z0-9_\u00C0-\u1EFF\\/])))*'"
+    r"(?:[^'\\\r\n]"
+    r"|\\\\"
+    r"|\\[^'\\\r\n]"
+    r"|(?<=[A-Za-z0-9\u00C0-\u1EFF])\\?'"
+    + _SQUOTED_APOS_AFTER
+    + r")*\\?'"
 )
 _SQUOTED_HOME_PATH_RE = re.compile(
     r"(?i)'(?:"
-    r"file://(?:localhost)?(?:/+(?:"
+    r"file://(?:localhost)?(?:/+"
+    + _APFS_URI_PREFIX_PAT
+    + r"(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/'])|/*[A-Za-z][:|](?:\\+|/+)Users(?![A-Za-z0-9_]))"
     r"|[A-Za-z]:(?:\\+|/+)Users(?![A-Za-z0-9_])"
-    r"|/(?:"
+    r"|"
+    + _APFS_DATA_PREFIX_PAT
+    + r"/(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?=[\\/])"
+    r"|[~][\\/]"
+    r"|(?:"
+    + _ENV_HOME_ROOT_PAT
+    + r")[\\/]"
     r")"
     + _SQUOTED_BODY_PAT
 )
@@ -203,7 +345,9 @@ _SQUOTED_PATH_RE = re.compile(
 )
 _FILE_URI_HOME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])file://(?:localhost)?(?:"
-    r"/+(?:"
+    r"/+"
+    + _APFS_URI_PREFIX_PAT
+    + r"(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")(?:[\\/]+"
     + _PATH_CONT_PAT
@@ -228,11 +372,19 @@ _HOME_PATH_RE = re.compile(
     + "Users"
     + r"(?![A-Za-z0-9_])(?:[\\/]+"
     + _PATH_CONT_PAT
-    + r")?|(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])/(?:"
+    + r")?|(?<![A-Za-z0-9_.\u00C0-\u1EFF:/])"
+    + _APFS_DATA_PREFIX_PAT
+    + r"/(?:"
     + "|".join(_POSIX_HOME_ROOTS)
     + r")/[\\/]*(?:"
     + _PATH_CONT_REQ_PAT
-    + r"))",
+    + r")|(?<![A-Za-z0-9_.\u00C0-\u1EFF:/~])[~][\\/]+"
+    + _PATH_CONT_REQ_PAT
+    + r"|(?<![A-Za-z0-9_])(?:"
+    + _ENV_HOME_ROOT_PAT
+    + r")[\\/]+"
+    + _PATH_CONT_REQ_PAT
+    + r")",
     re.IGNORECASE,
 )
 _UNC_PATH_RE = re.compile(
@@ -255,22 +407,37 @@ _POSIX_PATIENT_PATH_RE = re.compile(
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9.-])"
 )
+_SQ_VAL_BODY = r"(?:[^'\\\r\n]|\\[^\r\n]|(?<=[A-Za-z0-9\u00C0-\u1EFF])'(?=[A-Za-z0-9\u00C0-\u1EFF]))*"
 _DICOM_PATIENT_TAG_RE = re.compile(
     r"(?i)(?:"
-    r"(?P<d_hdr>\(\s*0010\s*,\s*[0-9a-f]{4}\s*\)[^:=\[\r\n]*(?:[:=]\s*|\[\s*))"
-    r"(?:\"(?P<d_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<d_sq>(?:\\.|[^'\\\r\n])*)'"
+    r"(?P<d_hdr>\([ \t]*0010[ \t]*,[ \t]*[0-9a-f]{4}[ \t]*\)[^:=\[\r\n]*(?:[:=][ \t]*|\[[ \t]*))"
+    r"(?:\"(?P<d_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<d_sq>" + _SQ_VAL_BODY + r")'"
     r"|\[(?P<d_bq>[^\]\r\n]*)\]|(?P<d_uq>[^\r\n\]]+))"
-    r"|(?P<d_vr>\(\s*0010\s*,\s*[0-9a-f]{4}\s*\)\s+[A-Z]{2}\s+)(?!\[|[:=])(?P<d_vruq>[^\r\n#]+)"
-    r"|(?P<d_pipe>\b0010\|[0-9a-f]{4}\b[\"']?\s*[:=]\s*)"
-    r"(?:\"(?P<p_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<p_sq>(?:\\.|[^'\\\r\n])*)'|(?P<p_uq>[^\r\n,;}\]]+))"
+    r"|(?P<d_vr>(?:\([ \t]*0010[ \t]*,[ \t]*[0-9a-f]{4}[ \t]*\)"
+    r"|(?<![0-9A-Za-z])0010(?:[ \t]*[,|][ \t]*)?[0-9a-f]{4}(?![0-9A-Za-z]))"
+    r"[ \t]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT|TM|DS|IS)[ \t]+)(?!\[|[:=])"
+    r"(?P<d_vruq>(?:[^\r\n#]|#(?!\s*\d+\s*,))+)"
+    r"|(?P<d_pipe>(?<![0-9A-Za-z])0010(?:[ \t]*[,|][ \t]*)?[0-9a-f]{4}(?![0-9A-Za-z])"
+    r"(?:[ \t]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT|TM|DS|IS))?[\"']?[ \t]*[:=][ \t]*)"
+    r"(?:\"(?P<p_dq>(?:\\.|[^\"\\\r\n])*)\"|'(?P<p_sq>" + _SQ_VAL_BODY + r")'"
+    r"|\[(?P<p_bq>[^\[\]\r\n]*)\]"
+    r"|(?P<p_uq>(?:[^\r\n,;}\]]|,(?![ \t]*(?:$|[\r\n\"'}\]|]|[A-Za-z0-9_.-]+[ \t]*[:=])))+))"
     r")"
 )
 _PHI_KEY_CORE_PAT = (
     r"(?:other[\s_.-]*)?patient(?:'s|s)?(?:[\s_.-]*(?:names?|ids?|uids?|codes?"
     r"|birth[\s_.-]*(?:date|name|time)|mother[\s_.-]*birth[\s_.-]*name|dob"
     r"|phones?|telephone(?:[\s_.-]*numbers?)?|tel|mobile|emails?|address(?:es)?"
-    r"|mrn|ssn|sex|gender|age|size|weight|comments?|info|notes?))?"
+    r"|mrn|ssn|sex|gender|age|size|weight|comments?|info|notes?|institution[\s_.-]*residence))?"
     r"(?:[\s_.-]+(?:PN|LO|DA|SH|CS|AS|LT|ST|UT))?"
+    r"|(?:referring|performing|requesting)[\s_.-]*physician"
+    r"(?:[\s_.-]*(?:names?|address(?:es)?|telephone(?:[\s_.-]*numbers?)?))?"
+    r"|physicians?[\s_.-]*of[\s_.-]*record"
+    r"|name[\s_.-]*of[\s_.-]*physicians?[\s_.-]*reading[\s_.-]*study"
+    r"|operators?[\s_.-]*name|reviewer[\s_.-]*name"
+    r"|institution(?:al)?[\s_.-]*(?:department[\s_.-]*)?(?:name|address)"
+    r"|issuer[\s_.-]*of[\s_.-]*patient[\s_.-]*id|medical[\s_.-]*record[\s_.-]*locator"
+    r"|current[\s_.-]*patient[\s_.-]*location|accession[\s_.-]*number"
     r"|person[\s_.-]*names?"
     r"|(?:mã[\s_.-]*|ma[\s_.-]*|tên[\s_.-]*|ten[\s_.-]*)?(?:bệnh[\s_.-]*nhân|benh[\s_.-]*nhan)"
     r"|(?:mã|ma|tên|ten)[\s_.-]*bn"
@@ -292,7 +459,8 @@ _NEXT_KV_START_PAT = (
     r"(?:(?:"
     + _PHI_KEY_CORE_PAT
     + r")|(?:\\?[\"'])?[A-Za-z_\u00C0-\u1EFF][A-Za-z0-9_.\u00C0-\u1EFF-]{0,32}(?:\\?[\"'])?"
-    + r"|\(\s*0010\s*,\s*[0-9a-f]{4}\s*\))[ \t]*[:=]"
+    + r"|\([ \t]*0010[ \t]*,[ \t]*[0-9a-f]{4}[ \t]*\)"
+    + r"|0010(?:[ \t]*[,|][ \t]*)?[0-9a-f]{4})[ \t]*[:=]"
 )
 _UQ_NEXT_KEY_GUARD = r"(?![ \t]*" + _NEXT_KV_START_PAT + r")"
 _UQ_CHAR_NO_SPACE = (
@@ -307,21 +475,67 @@ _UQ_VALUE_PAT = (
     r"(?:[^\s()\r\n,;}\]|<>\"'{[]|\([^()\r\n]*\))"
     r"(?:" + _UQ_CHAR_NO_SPACE + r"|[ \t]+" + _UQ_NEXT_KEY_GUARD + _UQ_CHAR_NO_SPACE + r")*"
 )
+_SIMPLE_TYPE_PAT = r"[A-Za-z_][A-Za-z0-9_.]*(?:\[[A-Za-z0-9_.\[\]|, \t'\"]{1,48}\])?"
+_TYPE_ANN_SEP_PAT = (
+    r":[ \t]*"
+    + _SIMPLE_TYPE_PAT
+    + r"(?:[ \t]*\|[ \t]*"
+    + _SIMPLE_TYPE_PAT
+    + r"){0,4}[ \t]*=[ \t]*"
+)
 _PHI_KV_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_\u00C0-\u1EFF-])"
     r"(?P<key>(?:" + _PHI_KEY_CORE_PAT + r")(?P<kquote>\\*[\"'])?)"
-    r"(?P<sep>[ \t]*[:=][ \t]*)"
+    r"(?P<sep>" + _TYPE_ANN_SEP_PAT + r"|[ \t]*[:=][ \t]*)"
     r"(?:(?P<vq>\\+\")(?P<edq>(?:(?!(?<!\\)(?P=vq))[^\r\n])*)(?<!\\)(?P=vq)"
     r"|(?P<vsq>\\+')(?P<esq>(?:(?!(?<!\\)(?P=vsq))[^\r\n])*)(?<!\\)(?P=vsq)"
     r"|\"(?P<dq>(?:\\.|[^\"\\\r\n])*)\""
-    r"|'(?P<sq>(?:\\.|[^'\\\r\n])*)'"
-    r"|\[(?P<bq>[^\"'\[\]\r\n]*)\]"
+    r"|\"(?P<dq_eol>(?:\\.|[^\"\\\r\n])+)(?=$|[\r\n])"
+    r"|'(?P<sq>" + _SQ_VAL_BODY + r")'"
+    r"|\[(?P<bq>(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*)\]"
+    r"|\{(?P<brq>(?:[^{}\r\n]|\{[^{}\r\n]*\})*)\}"
     r"|(?P<uq>" + _UQ_VALUE_PAT + r"))"
 )
-_XML_ELEMENT_RE = re.compile(
-    r"(?s)<\s*(?P<open>(?:[A-Za-z0-9_.-]+:)?(?P<tag>[A-Za-z0-9_.\u00C0-\u1EFF-]+)(?:\s[^<>]*)?)>"
-    r"(?P<body>(?:(?!</\s*(?:[A-Za-z0-9_.-]+:)?(?P=tag)\s*>).)*?)"
-    r"(?P<close></\s*(?:[A-Za-z0-9_.-]+:)?(?P=tag)\s*>)"
+_XML_OPEN_TAG_RE = re.compile(
+    r"<\s*(?P<open>(?:[A-Za-z0-9_.-]+:)?(?P<tag>[A-Za-z0-9_.\u00C0-\u1EFF-]+)(?:\s[^<>]{0,512})?)>"
+)
+_XML_CLOSE_TAG_RE = re.compile(
+    r"</\s*(?:[A-Za-z0-9_.-]+:)?(?P<tag>[A-Za-z0-9_.\u00C0-\u1EFF-]+)\s*>"
+)
+_XML_DICOM_ATTR_RE = re.compile(r"(?i)\b0010\s*[,|]?\s*[0-9a-f]{4}\b")
+_XML_KEY_ATTR_RE = re.compile(r"(?i)\b(?:keyword|name|key|field)\s*=\s*[\"']([^\"']{1,64})[\"']")
+_YAML_PHI_HEADER_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:-[ \t]+)?(?P<key>[^:\r\n]+?)[ \t]*:[ \t]*(?:[|>][+-]?\d*)?[ \t]*$"
+)
+_YAML_SUB_KV_RE = re.compile(
+    r"^(?P<prefix>[ \t]*(?:-[ \t]+)?[^:\r\n]+?[ \t]*:[ \t]*)(?P<val>\S.*)$"
+)
+_YAML_LIST_ITEM_RE = re.compile(r"^(?P<prefix>[ \t]*-[ \t]+)(?P<val>\S.*)$")
+_YAML_COLON_EOL_RE = re.compile(r":[ \t]*(?:[|>][+-]?\d*)?[ \t]*(?:\r?\n|\r)")
+_PHI_KV_STEMS: tuple[str, ...] = (
+    "patient", "physician", "institution", "operator", "reviewer", "accession",
+    "medical", "person", "bệnh", "benh", "bn", "tên", "ten", "sinh", "birth",
+    "name", "cước", "cuoc", "thoại", "thoai", "chỉ", "chi", "address", "phone",
+    "tel", "mail", "cccd", "cmnd", "mrn", "ssn", "dob", "sđt", "sdt", "mobile",
+    "hsba",
+)
+_PREFIXED_ID_STEMS: tuple[str, ...] = (
+    "cccd", "cmnd", "mrn", "ssn", "hsba", "patient", "pid", "bn", "id",
+)
+_HOME_FAST_NEEDLES: tuple[str, ...] = (
+    "/" + "users",
+    "\\" + "users",
+    "/" + "home/",
+    "\\" + "home",
+    "/" + "home\\",
+    "~" + "/",
+    "~" + "\\",
+    "%",
+    "$home",
+    "${home}",
+)
+_POSIX_SCRUB_NEEDLES: tuple[str, ...] = tuple(
+    "/" + root.lower() + "/" for root in _POSIX_SCRUB_ROOTS
 )
 _PHI_JSON_KEY_EXACT_RE = re.compile(
     r"(?i)^(?:"
@@ -379,6 +593,19 @@ _PHI_SINGLE_TOKENS: frozenset[str] = frozenset(
         "địachỉ",
         "dienthoai",
         "điệnthoại",
+        "referringphysician",
+        "referringphysicianname",
+        "performingphysician",
+        "performingphysicianname",
+        "requestingphysician",
+        "institutionname",
+        "institutionaddress",
+        "institutionaldepartmentname",
+        "operatorname",
+        "operatorsname",
+        "reviewername",
+        "accessionnumber",
+        "medicalrecordlocator",
     }
 )
 _PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
@@ -413,6 +640,17 @@ _PHI_TOKEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
         ("mã", "bn"),
         ("ten", "bn"),
         ("tên", "bn"),
+        ("referring", "physician"),
+        ("performing", "physician"),
+        ("requesting", "physician"),
+        ("institution", "name"),
+        ("institution", "address"),
+        ("department", "name"),
+        ("operator", "name"),
+        ("operators", "name"),
+        ("reviewer", "name"),
+        ("accession", "number"),
+        ("medical", "record"),
     }
 )
 _NON_PHI_ADDRESS_PREFIXES: frozenset[str] = frozenset(
@@ -466,16 +704,25 @@ _PHI_FILENAME_WORDS_PAT = (
     r"patients?|benh[\s_.-]*nhan|bệnh[\s_.-]*nhân"
     r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|họ[\s_.-]*(?:và[\s_.-]*)?tên"
     r"|ngay[\s_.-]*sinh|ngày[\s_.-]*sinh|birth[\s_.-]*date"
+    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|person[\s_.-]*name"
+    r"|address(?:es)?|dia[\s_.-]*chi|địa[\s_.-]*chỉ"
+    r"|phones?|telephone|dien[\s_.-]*thoai|điện[\s_.-]*thoại"
+    r"|e-?mails?"
+    r"|0010[\s_.:-]?[0-9a-f]{4}"
     r"|cccd|cmnd|mrn|ssn|dob|hsba|sđt|sdt"
 )
 _PHI_BASENAME_RE = re.compile(
     r"(?:"
-    r"(?:^|[\s_.-])(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:[\s_.-]+[A-Za-z0-9\u00C0-\u1EFF]|[0-9])"
-    r"|[A-Za-z0-9\u00C0-\u1EFF][\s_.-]+(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:$|[\s_.-])"
-    r"|(?:^|[\s_.-])(?:patient|Patient|PATIENT|benhnhan|BenhNhan|BENHNHAN"
-    r"|bệnhnhân|BệnhNhân|BỆNHNHÂN|bn|Bn|BN)[A-Z0-9\u00C0-\u1EFF][A-Za-z0-9\u00C0-\u1EFF]+"
-    r"|[a-z0-9\u00E0-\u1EFF](?:Patient|BenhNhan|BệnhNhân|HoVaTen|HọVàTên|NgaySinh|NgàySinh|BirthDate)"
-    r"|[A-Z0-9\u00C0-\u00DE]{2,}(?i:patient|benhnhan|bệnhnhân|hovaten|họvàtên|ngaysinh|ngàysinh|birthdate)"
+    r"(?:^|[\s_.:-])(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:[\s_.:-]+[A-Za-z0-9\u00C0-\u1EFF]|[0-9])"
+    r"|[A-Za-z0-9\u00C0-\u1EFF][\s_.:-]+(?i:" + _PHI_FILENAME_WORDS_PAT + r"|bn)(?:$|[\s_.:-])"
+    r"|(?:^|[\s_.:-])(?:patient|Patient|PATIENT|benhnhan|BenhNhan|BENHNHAN"
+    r"|bệnhnhân|BệnhNhân|BỆNHNHÂN|bn|Bn|BN|fullname|FullName|FULLNAME"
+    r"|address|Address|ADDRESS|phone|Phone|PHONE|email|Email|EMAIL"
+    r"|diachi|DiaChi|DIACHI|dienthoai|DienThoai|DIENTHOAI)[A-Z0-9\u00C0-\u1EFF][A-Za-z0-9\u00C0-\u1EFF]+"
+    r"|[a-z0-9\u00E0-\u1EFF](?:Patient|BenhNhan|BệnhNhân|HoVaTen|HọVàTên|NgaySinh|NgàySinh|BirthDate"
+    r"|FullName|Address|Phone|Email|DiaChi|DienThoai)"
+    r"|[A-Z0-9\u00C0-\u00DE]{2,}(?i:patient|benhnhan|bệnhnhân|hovaten|họvàtên|ngaysinh|ngàysinh|birthdate"
+    r"|fullname|address|phone|email|diachi|dienthoai)"
     r")"
 )
 _PHI_PATH_CONTAINER_SEGMENTS: frozenset[str] = frozenset(
@@ -686,9 +933,47 @@ def _check_candidate_file(
     return False, None
 
 
-def _replace_dicom_tag(match: re.Match[str]) -> str:
+def _normalize_for_match(text: str) -> str:
+    """Apply NFC, strip invisible zero-width/bidi format chars, and 1-to-1 homoglyph/fullwidth fold."""
+    norm = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
+    return norm if norm.isascii() else norm.translate(_SCRUB_NORM_TABLE)
+
+
+def _sub_via_mirror(
+    pattern: re.Pattern[str],
+    repl: Any,
+    text: str,
+    *,
+    table: dict[int, int] = _SCRUB_NORM_TABLE,
+) -> str:
+    """Run regex replacement via a strictly 1-to-1 normalized mirror so original non-PHI chars survive."""
+    if not text or text.isascii():
+        return pattern.sub(repl, text)
+    mirror = text.translate(table)
+    if mirror == text:
+        return pattern.sub(repl, text)
+    parts: list[str] = []
+    last = 0
+    for m in pattern.finditer(mirror):
+        start, end = m.span()
+        parts.append(text[last:start])
+        if callable(repl):
+            parts.append(repl(m, text))
+        else:
+            parts.append(repl)
+        last = end
+    if last == 0:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _replace_dicom_tag(match: re.Match[str], src: str | None = None) -> str:
+    def _grp(name: str) -> str:
+        return src[match.start(name) : match.end(name)] if src is not None else match.group(name)
+
     if match.group("d_hdr") is not None:
-        hdr = match.group("d_hdr")
+        hdr = _grp("d_hdr")
         if match.group("d_dq") is not None:
             return f'{hdr}"<REDACTED_PHI>"'
         if match.group("d_sq") is not None:
@@ -697,17 +982,31 @@ def _replace_dicom_tag(match: re.Match[str]) -> str:
             return f"{hdr}[<REDACTED_PHI>]"
         return f"{hdr}<REDACTED_PHI>"
     if match.group("d_vr") is not None:
-        return f"{match.group('d_vr')}<REDACTED_PHI>"
-    pipe_hdr = match.group("d_pipe") or ""
+        return f"{_grp('d_vr')}<REDACTED_PHI>"
+    pipe_hdr = _grp("d_pipe") if match.group("d_pipe") is not None else ""
     if match.group("p_dq") is not None:
         return f'{pipe_hdr}"<REDACTED_PHI>"'
     if match.group("p_sq") is not None:
         return f"{pipe_hdr}'<REDACTED_PHI>'"
+    if match.group("p_bq") is not None:
+        return f"{pipe_hdr}[<REDACTED_PHI>]"
     return f"{pipe_hdr}<REDACTED_PHI>"
 
 
-def _replace_phi_kv(match: re.Match[str]) -> str:
-    prefix = f"{match.group('key')}{match.group('sep')}"
+_ALREADY_REDACTED_DICT_RE = re.compile(
+    r"^\s*(?:[\"'][A-Za-z0-9_.-]+[\"']\s*:\s*"
+    r"(?:[\"']<REDACTED_PHI>[\"']|null|true|false|None|True|False)\s*,?\s*)+$"
+)
+_ALREADY_REDACTED_LIST_RE = re.compile(
+    r"^\s*(?:(?:[\"']<REDACTED_PHI>[\"']|<REDACTED_PHI>|null|true|false|None|True|False)\s*,?\s*)+$"
+)
+
+
+def _replace_phi_kv(match: re.Match[str], src: str | None = None) -> str:
+    if src is not None:
+        prefix = src[match.start("key") : match.end("sep")]
+    else:
+        prefix = f"{match.group('key')}{match.group('sep')}"
     if match.group("edq") is not None:
         vq = match.group("vq") or '\\"'
         return f"{prefix}{vq}<REDACTED_PHI>{vq}"
@@ -716,33 +1015,161 @@ def _replace_phi_kv(match: re.Match[str]) -> str:
         return f"{prefix}{vsq}<REDACTED_PHI>{vsq}"
     if match.group("dq") is not None:
         return f'{prefix}"<REDACTED_PHI>"'
+    if match.group("dq_eol") is not None:
+        return f'{prefix}"<REDACTED_PHI>"'
     if match.group("sq") is not None:
         return f"{prefix}'<REDACTED_PHI>'"
     if match.group("bq") is not None:
-        if match.group("kquote"):
+        if _ALREADY_REDACTED_LIST_RE.match(match.group("bq")):
+            return src[match.start() : match.end()] if src is not None else match.group(0)
+        if match.group("kquote") or '"' in match.group("bq"):
             return f'{prefix}["<REDACTED_PHI>"]'
         return f"{prefix}[<REDACTED_PHI>]"
+    if match.group("brq") is not None:
+        if _ALREADY_REDACTED_DICT_RE.match(match.group("brq")):
+            return src[match.start() : match.end()] if src is not None else match.group(0)
+        if match.group("kquote") == '"':
+            return f'{prefix}{{"<REDACTED_PHI>": "<REDACTED_PHI>"}}'
+        return f"{prefix}{{<REDACTED_PHI>}}"
     if match.group("kquote") in ('"', '\\"'):
         q = match.group("kquote")
         return f"{prefix}{q}<REDACTED_PHI>{q}"
     return f"{prefix}<REDACTED_PHI>"
 
 
-def _replace_xml_phi(match: re.Match[str]) -> str:
-    open_part = match.group("open")
-    tag_name = match.group("tag")
-    close_part = match.group("close")
-    if _is_phi_json_key(tag_name) or re.search(r"(?i)\b0010\s*[,|]?\s*[0-9a-f]{4}\b", open_part):
-        return f"<{open_part}><REDACTED_PHI>{close_part}"
-    body = match.group("body")
-    if "<" in body:
-        scrubbed_body = _XML_ELEMENT_RE.sub(_replace_xml_phi, body)
-        return f"<{open_part}>{scrubbed_body}{close_part}"
-    return match.group(0)
+def _scrub_xml_phi(text: str) -> str:
+    """Linear-time O(N) XML/HTML PHI element scrubber (case-insensitive close tag match)."""
+    if "</" not in text:
+        return text
+    mirror = text if text.isascii() else text.translate(_SCRUB_NORM_TABLE)
+    close_starts: dict[str, list[int]] = {}
+    close_ends: dict[str, list[int]] = {}
+    for cm in _XML_CLOSE_TAG_RE.finditer(mirror):
+        tkey = cm.group("tag").lower()
+        close_starts.setdefault(tkey, []).append(cm.start())
+        close_ends.setdefault(tkey, []).append(cm.end())
+    if not close_starts:
+        return text
+
+    parts: list[str] = []
+    pos = 0
+    changed = False
+    for om in _XML_OPEN_TAG_RE.finditer(mirror):
+        if om.start() < pos:
+            continue
+        open_part = om.group("open")
+        if open_part.rstrip().endswith("/"):
+            continue
+        tkey = om.group("tag").lower()
+        starts = close_starts.get(tkey)
+        if not starts:
+            continue
+        is_phi_tag = _is_phi_json_key(tkey) or bool(_XML_DICOM_ATTR_RE.search(open_part))
+        if not is_phi_tag:
+            for attr_m in _XML_KEY_ATTR_RE.finditer(open_part):
+                if _is_phi_json_key(attr_m.group(1)):
+                    is_phi_tag = True
+                    break
+        if not is_phi_tag:
+            continue
+        idx = bisect_left(starts, om.end())
+        if idx >= len(starts):
+            continue
+        c_start = starts[idx]
+        c_end = close_ends[tkey][idx]
+        parts.append(text[pos : om.end()])
+        parts.append("<REDACTED_PHI>")
+        parts.append(text[c_start:c_end])
+        pos = c_end
+        changed = True
+    if not changed:
+        return text
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _scrub_yaml_multiline_phi(text: str) -> str:
+    """Linear-time O(N) scrubber for indented multi-line YAML scalars/lists/maps under PHI keys."""
+    if "\n" not in text and "\r" not in text:
+        return text
+    mirror_all = text if text.isascii() else text.translate(_SCRUB_NORM_TABLE)
+    if ":" not in mirror_all or _YAML_COLON_EOL_RE.search(mirror_all) is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    active_indent: int | None = None
+    for line in lines:
+        eol = ""
+        core = line
+        if core.endswith("\r\n"):
+            core, eol = core[:-2], "\r\n"
+        elif core.endswith(("\n", "\r")):
+            core, eol = core[:-1], core[-1]
+
+        if active_indent is not None:
+            stripped = core.strip()
+            if not stripped:
+                out.append(line)
+                continue
+            lead_len = len(core) - len(core.lstrip(" \t"))
+            is_seq_at_base = lead_len == active_indent and stripped.startswith("- ")
+            if lead_len > active_indent or is_seq_at_base:
+                mirror_core = core if core.isascii() else core.translate(_SCRUB_NORM_TABLE)
+                m_kv = _YAML_SUB_KV_RE.match(mirror_core)
+                if m_kv is not None:
+                    prefix = core[: m_kv.end("prefix")]
+                    out.append(f"{prefix}<REDACTED_PHI>{eol}")
+                    changed = True
+                    continue
+                m_li = _YAML_LIST_ITEM_RE.match(mirror_core)
+                if m_li is not None:
+                    prefix = core[: m_li.end("prefix")]
+                    out.append(f"{prefix}<REDACTED_PHI>{eol}")
+                    changed = True
+                    continue
+                out.append(f"{core[:lead_len]}<REDACTED_PHI>{eol}")
+                changed = True
+                continue
+            active_indent = None
+
+        mirror_core = core if core.isascii() else core.translate(_SCRUB_NORM_TABLE)
+        m_hdr = _YAML_PHI_HEADER_RE.match(mirror_core)
+        if m_hdr is not None:
+            key_candidate = m_hdr.group("key").strip(" \"'")
+            if _is_phi_json_key(key_candidate):
+                active_indent = len(m_hdr.group("indent"))
+        out.append(line)
+    return "".join(out) if changed else text
+
+
+def _match_single_line_braces(core: str) -> dict[int, int]:
+    """Return opening '{' -> matching closing '}' indices on a single line in one O(L) pass."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(core):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}":
+            if stack:
+                pairs[stack.pop()] = idx
+        elif stack and ch in ('"', "'"):
+            in_quote = ch
+    return pairs
 
 
 def _try_sanitize_embedded_json(text: str, *, _depth: int = 0) -> str:
-    """If *text* (or JSONL lines within *text*) contains valid JSON objects/arrays, scrub PHI keys deeply."""
+    """Scrub PHI keys deeply in full JSON, multi-JSON log lines, and Python dict reprs."""
     if _depth >= 3:
         return text
     stripped = text.strip()
@@ -764,11 +1191,21 @@ def _try_sanitize_embedded_json(text: str, *, _depth: int = 0) -> str:
             trailing_ws = text[len(text.rstrip()) :]
             return f"{leading_ws}{dumped}{trailing_ws}"
         except (json.JSONDecodeError, ValueError, TypeError):
-            pass
+            if stripped[0] == "{" and "'" in stripped and len(stripped) <= 256 * 1024:
+                try:
+                    py_parsed = ast.literal_eval(stripped)
+                    if isinstance(py_parsed, dict):
+                        sanitized_py = _sanitize_json_value_inner(py_parsed, _depth=_depth + 1)
+                        leading_ws = text[: len(text) - len(text.lstrip())]
+                        trailing_ws = text[len(text.rstrip()) :]
+                        return f"{leading_ws}{repr(sanitized_py)}{trailing_ws}"
+                except (SyntaxError, ValueError, TypeError, RecursionError):
+                    pass
 
-    if "{" not in text:
+    if "{" not in text or "}" not in text:
         return text
 
+    decoder = json.JSONDecoder()
     out_lines: list[str] = []
     changed = False
     for line in text.splitlines(keepends=True):
@@ -778,42 +1215,141 @@ def _try_sanitize_embedded_json(text: str, *, _depth: int = 0) -> str:
             core, eol = core[:-2], "\r\n"
         elif core.endswith(("\n", "\r")):
             core, eol = core[:-1], core[-1]
-        brace_idx = core.find("{")
-        rbrace_idx = core.rfind("}")
-        if brace_idx != -1 and rbrace_idx > brace_idx:
-            candidate_json = core[brace_idx : rbrace_idx + 1]
+        if "{" not in core or "}" not in core:
+            out_lines.append(line)
+            continue
+
+        pairs = _match_single_line_braces(core)
+        line_parts: list[str] = []
+        scan_pos = 0
+        line_changed = False
+        failed_attempts = 0
+        while scan_pos < len(core):
+            brace_idx = core.find("{", scan_pos)
+            if brace_idx == -1:
+                break
+            if failed_attempts >= 256:
+                break
+            parsed_line: Any = None
+            end_idx = -1
             try:
-                parsed_line = json.loads(candidate_json)
-                if isinstance(parsed_line, dict):
-                    sanitized_line = _sanitize_json_value_inner(parsed_line, _depth=_depth + 1)
-                    dumped_line = json.dumps(sanitized_line, ensure_ascii=False, allow_nan=False)
-                    out_lines.append(f"{core[:brace_idx]}{dumped_line}{core[rbrace_idx + 1:]}{eol}")
-                    changed = True
+                parsed_line, end_idx = decoder.raw_decode(core, brace_idx)
+            except (json.JSONDecodeError, ValueError):
+                parsed_line = None
+            if isinstance(parsed_line, dict) and end_idx > brace_idx:
+                sanitized_line = _sanitize_json_value_inner(parsed_line, _depth=_depth + 1)
+                dumped_line = json.dumps(sanitized_line, ensure_ascii=False, allow_nan=False)
+                line_parts.append(core[scan_pos:brace_idx])
+                line_parts.append(dumped_line)
+                scan_pos = end_idx
+                line_changed = True
+                continue
+            close_idx = pairs.get(brace_idx)
+            if (
+                close_idx is not None
+                and close_idx > brace_idx
+                and (close_idx - brace_idx) <= 65536
+                and "'" in core[brace_idx : close_idx + 1]
+            ):
+                snippet = core[brace_idx : close_idx + 1]
+                try:
+                    py_obj = ast.literal_eval(snippet)
+                except (SyntaxError, ValueError, TypeError, RecursionError):
+                    py_obj = None
+                if isinstance(py_obj, dict):
+                    sanitized_py = _sanitize_json_value_inner(py_obj, _depth=_depth + 1)
+                    line_parts.append(core[scan_pos:brace_idx])
+                    line_parts.append(repr(sanitized_py))
+                    scan_pos = close_idx + 1
+                    line_changed = True
                     continue
-            except (json.JSONDecodeError, ValueError, TypeError):
-                pass
-        out_lines.append(line)
+            failed_attempts += 1
+            scan_pos = brace_idx + 1
+
+        if line_changed:
+            line_parts.append(core[scan_pos:])
+            out_lines.append(f"{''.join(line_parts)}{eol}")
+            changed = True
+        else:
+            out_lines.append(line)
+    return "".join(out_lines) if changed else text
+
+
+def _get_home_path_regexes(home: str) -> tuple[re.Pattern[str], ...]:
+    cached = _HOME_RE_CACHE.get(home)
+    if cached is not None:
+        return cached
+    variants = {
+        home,
+        home.replace("\\", "/"),
+        home.replace("/", "\\"),
+        home.replace("\\", "\\\\"),
+        home.replace("/", "\\\\"),
+    }
+    compiled = tuple(
+        re.compile(re.escape(variant) + r"(?![A-Za-z0-9_.-])(?:[\\/]+" + _PATH_CONT_PAT + r")?")
+        for variant in sorted(variants, key=len, reverse=True)
+        if variant
+    )
+    if len(_HOME_RE_CACHE) > 32:
+        _HOME_RE_CACHE.clear()
+    _HOME_RE_CACHE[home] = compiled
+    return compiled
+
+
+def _scrub_phi_kv_fast(text: str) -> str:
+    """Run _PHI_KV_RE with sound O(N) C-level substring guards so 1 MB logs stay < 0.1s."""
+    mirror = text if text.isascii() else text.translate(_SCRUB_NORM_TABLE)
+    if ":" not in mirror and "=" not in mirror:
+        return text
+    low = mirror.lower()
+    if not any(stem in low for stem in _PHI_KV_STEMS):
+        return text
+    if len(text) <= 16384:
+        return _sub_via_mirror(_PHI_KV_RE, _replace_phi_kv, text)
+    # Line-local prefilter on large files: _PHI_KV_RE never spans newlines.
+    out_lines: list[str] = []
+    changed = False
+    for line in text.splitlines(keepends=True):
+        m_line = line if line.isascii() else line.translate(_SCRUB_NORM_TABLE)
+        if (":" in m_line or "=" in m_line) and any(stem in m_line.lower() for stem in _PHI_KV_STEMS):
+            scrubbed = _sub_via_mirror(_PHI_KV_RE, _replace_phi_kv, line)
+            if scrubbed != line:
+                changed = True
+            out_lines.append(scrubbed)
+        else:
+            out_lines.append(line)
     return "".join(out_lines) if changed else text
 
 
 def _sanitize_text_core(text: str) -> str:
-    result = unicodedata.normalize("NFC", text)
-    if result.startswith("\ufeff"):
-        result = result.lstrip("\ufeff")
+    result = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
+    if not result:
+        return result
 
-    # 1. Scrub XML tags, DICOM (0010,xxxx) tags, and clinical Key: Value pairs FIRST
+    # 1. Scrub XML tags, DICOM (0010,xxxx) tags, clinical KV pairs, and multi-line YAML FIRST
     #    so greedy/unquoted path patterns on the same line never swallow PHI keys.
-    result = _XML_ELEMENT_RE.sub(_replace_xml_phi, result)
-    result = _DICOM_PATIENT_TAG_RE.sub(_replace_dicom_tag, result)
-    result = _PHI_KV_RE.sub(_replace_phi_kv, result)
+    result = _scrub_xml_phi(result)
+    mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+    if "0010" in mirror:
+        result = _sub_via_mirror(_DICOM_PATIENT_TAG_RE, _replace_dicom_tag, result)
+    result = _scrub_phi_kv_fast(result)
+    result = _scrub_yaml_multiline_phi(result)
 
     # 2. Scrub quoted paths, file:// URIs, exact user home, generic user homes, UNC, and clinical paths.
-    result = _QUOTED_HOME_PATH_RE.sub("<USER_HOME>", result)
-    result = _QUOTED_PATH_RE.sub("<REDACTED_PATH>", result)
-    result = _SQUOTED_HOME_PATH_RE.sub("'<USER_HOME>'", result)
-    result = _SQUOTED_PATH_RE.sub("'<REDACTED_PATH>'", result)
-    result = _FILE_URI_HOME_RE.sub("<USER_HOME>", result)
-    result = _FILE_URI_RE.sub("<REDACTED_PATH>", result)
+    mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+    if '"' in mirror:
+        result = _sub_via_mirror(_QUOTED_HOME_PATH_RE, "<USER_HOME>", result)
+        result = _sub_via_mirror(_QUOTED_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+    if "'" in mirror:
+        result = _sub_via_mirror(_SQUOTED_HOME_PATH_RE, "'<USER_HOME>'", result)
+        result = _sub_via_mirror(_SQUOTED_PATH_RE, "'<REDACTED_PATH>'", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+    if "://" in mirror:
+        result = _sub_via_mirror(_FILE_URI_HOME_RE, "<USER_HOME>", result)
+        result = _sub_via_mirror(_FILE_URI_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
     try:
         try:
             home_obj = Path.home()
@@ -821,40 +1357,51 @@ def _sanitize_text_core(text: str) -> str:
             home_obj = _HOST_PATH_CLS.home()
         home = str(home_obj)
         if home and home not in ("/", "\\"):
-            variants = {
-                home,
-                home.replace("\\", "/"),
-                home.replace("/", "\\"),
-                home.replace("\\", "\\\\"),
-                home.replace("/", "\\\\"),
-            }
-            for variant in sorted(variants, key=len, reverse=True):
-                if not variant:
-                    continue
-                home_re = re.compile(
-                    re.escape(variant) + r"(?![A-Za-z0-9_.-])(?:[\\/]+" + _PATH_CONT_PAT + r")?"
-                )
-                result = home_re.sub("<USER_HOME>", result)
+            home_slash = home.replace("\\", "/")
+            home_bslash = home.replace("/", "\\")
+            home_dbl_bslash = home_bslash.replace("\\", "\\\\")
+            if (
+                home in mirror
+                or home_slash in mirror
+                or home_bslash in mirror
+                or home_dbl_bslash in mirror
+            ):
+                for home_re in _get_home_path_regexes(home):
+                    result = _sub_via_mirror(home_re, "<USER_HOME>", result)
+                mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
     except RuntimeError:
         pass
-    result = _HOME_PATH_RE.sub("<USER_HOME>", result)
-    result = _UNC_PATH_RE.sub("<REDACTED_PATH>", result)
-    result = _WIN_ABS_PATH_RE.sub("<REDACTED_PATH>", result)
-    result = _POSIX_PATIENT_PATH_RE.sub("<REDACTED_PATH>", result)
+    low_mirror = mirror.lower()
+    if any(tok in low_mirror for tok in _HOME_FAST_NEEDLES):
+        result = _sub_via_mirror(_HOME_PATH_RE, "<USER_HOME>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
+    if "\\\\" in mirror or "//" in mirror:
+        result = _sub_via_mirror(_UNC_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
+    if ":" in mirror and ("\\" in mirror or "/" in mirror):
+        result = _sub_via_mirror(_WIN_ABS_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
+    if "/" in low_mirror and any(tok in low_mirror for tok in _POSIX_SCRUB_NEEDLES):
+        result = _sub_via_mirror(_POSIX_PATIENT_PATH_RE, "<REDACTED_PATH>", result)
+        mirror = result if result.isascii() else result.translate(_SCRUB_NORM_TABLE)
+        low_mirror = mirror.lower()
 
     # 3. Scrub standalone emails, phone numbers, prefixed clinical IDs, and national IDs.
-    result = _EMAIL_RE.sub("<REDACTED_EMAIL>", result)
-    result = _PHONE_RE.sub("<REDACTED_PHONE>", result)
-    result = _PREFIXED_PHI_ID_RE.sub("<REDACTED_ID>", result)
-    result = _NATIONAL_ID_RE.sub("<REDACTED_ID>", result)
+    if "@" in mirror:
+        result = _sub_via_mirror(_EMAIL_RE, "<REDACTED_EMAIL>", result)
+    result = _sub_via_mirror(_PHONE_RE, "<REDACTED_PHONE>", result, table=_PHONE_NORM_TABLE)
+    if any(tok in low_mirror for tok in _PREFIXED_ID_STEMS):
+        result = _sub_via_mirror(_PREFIXED_PHI_ID_RE, "<REDACTED_ID>", result, table=_PHONE_NORM_TABLE)
+    result = _sub_via_mirror(_NATIONAL_ID_RE, "<REDACTED_ID>", result)
     return result
 
 
 def sanitize_text(text: str) -> str:
-    """Redact PHI KV/DICOM/XML markers, home/UNC/file-URI/clinical paths, emails, phones, and IDs."""
-    norm = unicodedata.normalize("NFC", text)
-    if norm.startswith("\ufeff"):
-        norm = norm.lstrip("\ufeff")
+    """Redact PHI KV/DICOM/XML/YAML markers, home/UNC/file-URI/clinical paths, emails, phones, and IDs."""
+    norm = unicodedata.normalize("NFC", text).translate(_ZERO_WIDTH_STRIP_TABLE)
     pre_json = _try_sanitize_embedded_json(norm)
     return _sanitize_text_core(pre_json)
 
@@ -866,7 +1413,7 @@ def _safe_single_extension(name: str) -> str:
 
 
 def _is_phi_filename(name: str) -> bool:
-    norm = unicodedata.normalize("NFC", name.strip())
+    norm = _normalize_for_match(name.strip())
     stem = norm
     while True:
         sfx = PurePosixPath(stem).suffix.strip().lower()
@@ -874,13 +1421,20 @@ def _is_phi_filename(name: str) -> bool:
             stem = PurePosixPath(stem).stem.strip()
         else:
             break
-    return bool(
-        _PHI_BASENAME_RE.search(stem)
-        or _EMAIL_RE.search(norm)
+    if (
+        _EMAIL_RE.search(norm)
         or _PHONE_RE.search(stem)
         or _PREFIXED_PHI_ID_RE.search(stem)
         or _NATIONAL_ID_RE.search(stem)
-    )
+    ):
+        return True
+    if not _PHI_BASENAME_RE.search(stem):
+        return False
+    # Avoid false positives on purely technical filenames like ip_address.log or mac_address.txt.
+    tokens = [tok.lower() for tok in _KEY_SEP_SPLIT_RE.split(_KEY_CAMEL_SPLIT_RE.sub(" ", stem)) if tok]
+    if len(tokens) == 2 and tokens[1] in ("address", "addresses") and tokens[0] in _NON_PHI_ADDRESS_PREFIXES:
+        return False
+    return True
 
 
 def _hash_phi_segment(seg: str, *, preserve_leaf_ext: bool = False) -> str:
@@ -892,18 +1446,28 @@ def _hash_phi_segment(seg: str, *, preserve_leaf_ext: bool = False) -> str:
 
 
 def _sanitize_rel_path_for_bundle(rel_posix: str) -> str:
-    """Scrub/hash any PHI filename or directory segment in a relative bundle/git path."""
+    """Scrub/hash any PHI filename, PHI container descendant, or Windows-illegal zip segment."""
     raw_parts = [seg for seg in rel_posix.replace("\\", "/").split("/") if seg]
     safe_parts: list[str] = []
-    redact_next_under_phi_container = False
+    in_phi_container = False
     for idx, seg in enumerate(raw_parts):
         is_leaf = idx == len(raw_parts) - 1
-        seg_norm_low = unicodedata.normalize("NFC", seg.strip()).lower()
-        if redact_next_under_phi_container or _is_phi_filename(seg):
+        seg_nfc = unicodedata.normalize("NFC", seg)
+        seg_match_low = _normalize_for_match(seg.strip()).lower()
+        if in_phi_container or _is_phi_filename(seg):
             safe_parts.append(_hash_phi_segment(seg, preserve_leaf_ext=is_leaf))
         else:
-            safe_parts.append(_sanitize_text_core(seg))
-        redact_next_under_phi_container = seg_norm_low in _PHI_PATH_CONTAINER_SEGMENTS
+            sanitized = _sanitize_text_core(seg)
+            if (
+                sanitized != seg_nfc
+                or _WINDOWS_ILLEGAL_ZIP_CHAR_RE.search(sanitized)
+                or seg_match_low != seg_nfc.strip().lower()
+            ):
+                safe_parts.append(_hash_phi_segment(seg, preserve_leaf_ext=is_leaf))
+            else:
+                safe_parts.append(sanitized)
+        if seg_match_low in _PHI_PATH_CONTAINER_SEGMENTS:
+            in_phi_container = True
     return "/".join(safe_parts) if safe_parts else "redacted"
 
 
@@ -920,7 +1484,7 @@ def _safe_skipped_display(raw_path: str) -> str:
 
 
 def _is_phi_json_key(key: str) -> bool:
-    norm = unicodedata.normalize("NFC", key.strip())
+    norm = _normalize_for_match(key.strip())
     if not norm:
         return False
     if _PHI_JSON_KEY_EXACT_RE.match(norm):
@@ -951,6 +1515,10 @@ def _redact_phi_json_subtree(value: Any) -> Any:
         return {_sanitize_text_core(str(k)): _redact_phi_json_subtree(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_phi_json_subtree(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_phi_json_subtree(item) for item in value)
+    if isinstance(value, set):
+        return {"<REDACTED_PHI>"} if value else set()
     return "<REDACTED_PHI>"
 
 
@@ -958,14 +1526,16 @@ def _sanitize_json_value_inner(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        norm = unicodedata.normalize("NFC", value)
-        if norm.startswith("\ufeff"):
-            norm = norm.lstrip("\ufeff")
+        norm = unicodedata.normalize("NFC", value).translate(_ZERO_WIDTH_STRIP_TABLE)
         if "{" in norm and _depth < 3:
             norm = _try_sanitize_embedded_json(norm, _depth=_depth)
         return _sanitize_text_core(norm)
     if isinstance(value, list):
         return [_sanitize_json_value_inner(item, _depth=_depth) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_json_value_inner(item, _depth=_depth) for item in value)
+    if isinstance(value, set):
+        return {_sanitize_json_value_inner(item, _depth=_depth) for item in value}
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
@@ -1180,7 +1750,7 @@ def _default_workstation_report_candidates(repo_root: Path) -> list[Path]:
 def _is_mostly_text_chars(text: str) -> bool:
     if not text:
         return True
-    if "\x00" in text:
+    if "\x00" in text or "\ufffd" in text:
         return False
     ctrl = sum(
         1
@@ -1190,83 +1760,188 @@ def _is_mostly_text_chars(text: str) -> bool:
     return ctrl * 20 <= len(text)
 
 
-def _decode_text_bytes(raw_bytes: bytes) -> str | None:
-    """Decode UTF-8 / UTF-8-BOM / UTF-16LE / UTF-16BE / UTF-32 text; return None on binary/NUL data."""
-    if not raw_bytes:
-        return ""
-    text: str | None = None
+def _detect_bom_encoding(raw_bytes: bytes) -> tuple[str | None, int, int]:
+    """Return (encoding, bom_len, unit_bytes) if a known Unicode BOM is present."""
     if raw_bytes.startswith(b"\xff\xfe\x00\x00"):
-        text = raw_bytes[4:].decode("utf-32-le", errors="replace")
-    elif raw_bytes.startswith(b"\x00\x00\xfe\xff"):
-        text = raw_bytes[4:].decode("utf-32-be", errors="replace")
-    elif raw_bytes.startswith(b"\xff\xfe"):
-        text = raw_bytes[2:].decode("utf-16-le", errors="replace")
-    elif raw_bytes.startswith(b"\xfe\xff"):
-        text = raw_bytes[2:].decode("utf-16-be", errors="replace")
-    elif raw_bytes.startswith(b"\xef\xbb\xbf"):
-        text = raw_bytes[3:].decode("utf-8", errors="replace")
-    elif b"\x00" in raw_bytes:
-        n = len(raw_bytes)
-        if n >= 4 and n % 4 == 0:
-            z0 = sum(1 for b in raw_bytes[0::4] if b == 0)
-            z1 = sum(1 for b in raw_bytes[1::4] if b == 0)
-            z2 = sum(1 for b in raw_bytes[2::4] if b == 0)
-            z3 = sum(1 for b in raw_bytes[3::4] if b == 0)
-            words = n // 4
-            if z2 == words and z3 == words and z0 < words:
-                try:
-                    cand = raw_bytes.decode("utf-32-le")
-                    if _is_mostly_text_chars(cand):
-                        text = cand
-                except UnicodeDecodeError:
-                    pass
-            elif z0 == words and z1 == words and z3 < words:
-                try:
-                    cand = raw_bytes.decode("utf-32-be")
-                    if _is_mostly_text_chars(cand):
-                        text = cand
-                except UnicodeDecodeError:
-                    pass
-        if text is None and n >= 2 and n % 2 == 0:
+        return "utf-32-le", 4, 4
+    if raw_bytes.startswith(b"\x00\x00\xfe\xff"):
+        return "utf-32-be", 4, 4
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return "utf-16-le", 2, 2
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return "utf-16-be", 2, 2
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return "utf-8", 3, 1
+    return None, 0, 1
+
+
+def _detect_bomless_wide_encoding(raw_bytes: bytes) -> tuple[str | None, int]:
+    """Detect BOM-less UTF-32/UTF-16 encoding from NUL-byte distribution."""
+    n = len(raw_bytes)
+    if n >= 4 and n % 4 == 0:
+        words = n // 4
+        z0 = sum(1 for b in raw_bytes[0::4] if b == 0)
+        z1 = sum(1 for b in raw_bytes[1::4] if b == 0)
+        z2 = sum(1 for b in raw_bytes[2::4] if b == 0)
+        z3 = sum(1 for b in raw_bytes[3::4] if b == 0)
+        if z2 == words and z3 == words and z0 < words:
+            return "utf-32-le", 4
+        if z0 == words and z1 == words and z3 < words:
+            return "utf-32-be", 4
+    if n >= 2 and n % 2 == 0:
+        pairs = n // 2
+        has_nul_code_unit = any(
+            raw_bytes[i] == 0 and raw_bytes[i + 1] == 0 for i in range(0, n, 2)
+        )
+        if not has_nul_code_unit:
             even_zeros = sum(1 for b in raw_bytes[0::2] if b == 0)
             odd_zeros = sum(1 for b in raw_bytes[1::2] if b == 0)
-            pairs = n // 2
-            has_nul_code_unit = any(
-                raw_bytes[i] == 0 and raw_bytes[i + 1] == 0 for i in range(0, n, 2)
-            )
-            if not has_nul_code_unit:
-                if odd_zeros >= max(1, pairs // 4) and odd_zeros > even_zeros * 2:
-                    try:
-                        cand = raw_bytes.decode("utf-16-le")
-                        if _is_mostly_text_chars(cand):
-                            text = cand
-                    except UnicodeDecodeError:
-                        pass
-                elif even_zeros >= max(1, pairs // 4) and even_zeros > odd_zeros * 2:
-                    try:
-                        cand = raw_bytes.decode("utf-16-be")
-                        if _is_mostly_text_chars(cand):
-                            text = cand
-                    except UnicodeDecodeError:
-                        pass
-        if text is None:
+            if odd_zeros >= max(1, pairs // 4) and odd_zeros > even_zeros * 2:
+                return "utf-16-le", 2
+            if even_zeros >= max(1, pairs // 4) and even_zeros > odd_zeros * 2:
+                return "utf-16-be", 2
+    return None, 1
+
+
+def _decode_text_bytes(raw_bytes: bytes, *, encoding_hint: str | None = None) -> str | None:
+    """Strictly decode UTF-8/UTF-16/UTF-32 text and enforce text-char ratio; fail closed to None."""
+    if not raw_bytes:
+        return ""
+    bom_enc, bom_len, _ = _detect_bom_encoding(raw_bytes)
+    if bom_enc is not None:
+        try:
+            text = raw_bytes[bom_len:].decode(bom_enc)
+        except UnicodeDecodeError:
+            return None
+    elif encoding_hint is not None:
+        try:
+            text = raw_bytes.decode(encoding_hint)
+        except UnicodeDecodeError:
+            return None
+    elif b"\x00" in raw_bytes:
+        wide_enc, _ = _detect_bomless_wide_encoding(raw_bytes)
+        if wide_enc is None:
+            return None
+        try:
+            text = raw_bytes.decode(wide_enc)
+        except UnicodeDecodeError:
             return None
     else:
-        text = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     if text.startswith("\ufeff"):
         text = text.lstrip("\ufeff")
-    if "\x00" in text:
+    if not _is_mostly_text_chars(text):
         return None
     return text
 
 
-def _read_decoded_text(path: Path) -> str | None:
+def _trim_incomplete_end(chunk: bytes, encoding: str, unit: int) -> bytes:
+    """Trim trailing incomplete multi-byte code unit/sequence at an arbitrary slice boundary."""
+    if unit > 1:
+        rem = len(chunk) % unit
+        if rem:
+            chunk = chunk[:-rem]
+        if encoding in ("utf-16-le", "utf-16-be") and len(chunk) >= 2:
+            last_unit = int.from_bytes(
+                chunk[-2:], "little" if encoding == "utf-16-le" else "big"
+            )
+            if 0xD800 <= last_unit <= 0xDBFF:
+                chunk = chunk[:-2]
+        return chunk
+    n = len(chunk)
+    for trim in range(1, min(4, n) + 1):
+        lead = chunk[n - trim]
+        if (
+            (0xC2 <= lead <= 0xDF and trim == 1)
+            or (0xE0 <= lead <= 0xEF and trim <= 2)
+            or (0xF0 <= lead <= 0xF4 and trim <= 3)
+        ) and all((b & 0xC0) == 0x80 for b in chunk[n - trim + 1 :]):
+            return chunk[: n - trim]
+    return chunk
+
+
+def _trim_incomplete_start(chunk: bytes, encoding: str) -> bytes:
+    """Skip leading partial UTF-8 continuation bytes or dangling UTF-16 low surrogate."""
+    if encoding == "utf-8":
+        idx = 0
+        limit = min(4, len(chunk))
+        while idx < limit and (chunk[idx] & 0xC0) == 0x80:
+            idx += 1
+        return chunk[idx:]
+    if encoding in ("utf-16-le", "utf-16-be") and len(chunk) >= 2:
+        first_unit = int.from_bytes(
+            chunk[:2], "little" if encoding == "utf-16-le" else "big"
+        )
+        if 0xDC00 <= first_unit <= 0xDFFF:
+            return chunk[2:]
+    return chunk
+
+
+def _read_decoded_text(path: Path, *, max_bytes: int | None = None) -> str | None:
+    cap = MAX_LOG_FILE_BYTES if max_bytes is None else max(256, int(max_bytes))
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as fh:
+            try:
+                st_size = os.fstat(fh.fileno()).st_size
+            except OSError:
+                st_size = -1
+            if 0 <= st_size <= cap:
+                raw_bytes = fh.read(cap + 1)
+                if len(raw_bytes) <= cap:
+                    return _decode_text_bytes(raw_bytes)
+                probe = raw_bytes[: min(4096, cap)]
+                st_size = max(st_size, len(raw_bytes))
+            else:
+                probe = fh.read(min(4096, cap))
+            if not probe:
+                return ""
+            bom_enc, bom_len, unit = _detect_bom_encoding(probe)
+            if bom_enc is not None:
+                enc = bom_enc
+                probe_body = _trim_incomplete_end(probe[bom_len:], enc, unit)
+                if _decode_text_bytes(probe_body, encoding_hint=enc) is None:
+                    return None
+            elif b"\x00" in probe:
+                aligned_probe = probe[: len(probe) - (len(probe) % 4)] if len(probe) >= 4 else probe
+                wide_enc, unit = _detect_bomless_wide_encoding(aligned_probe)
+                if wide_enc is None:
+                    return None
+                enc = wide_enc
+                probe_body = _trim_incomplete_end(aligned_probe, enc, unit)
+                if _decode_text_bytes(probe_body, encoding_hint=enc) is None:
+                    return None
+            else:
+                enc = "utf-8"
+                unit = 1
+                probe_body = _trim_incomplete_end(probe, enc, unit)
+                if _decode_text_bytes(probe_body, encoding_hint=enc) is None:
+                    return None
+
+            if st_size > cap:
+                raw_start = max(bom_len, st_size - cap)
+                offset_from_bom = raw_start - bom_len
+                if unit > 1 and offset_from_bom % unit:
+                    raw_start += unit - (offset_from_bom % unit)
+                fh.seek(raw_start)
+                tail_bytes = fh.read(cap)
+            else:
+                tail_bytes = probe[bom_len:]
+            if unit > 1 and len(tail_bytes) % unit:
+                tail_bytes = tail_bytes[: len(tail_bytes) - (len(tail_bytes) % unit)]
+            tail_bytes = _trim_incomplete_start(tail_bytes, enc)
+            tail_text = _decode_text_bytes(tail_bytes, encoding_hint=enc)
+            if tail_text is None:
+                return None
+            if "\n" in tail_text:
+                tail_text = tail_text.split("\n", 1)[1]
+                return f"[truncated: retained tail within {cap} byte cap]\n{tail_text}"
+            return f"[truncated: single line exceeded {cap} byte cap]\n"
     except OSError:
         return None
-    return _decode_text_bytes(raw_bytes)
 
 
 def _format_json_or_text_bytes(raw: str) -> bytes:
