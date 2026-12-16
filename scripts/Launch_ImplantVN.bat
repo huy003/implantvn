@@ -10,18 +10,116 @@ set "PYTHONOPTIMIZE="
 set "PYTHONSTARTUP="
 set "IMPLANTVN_NO_AUTOLOAD=1"
 for %%D in ("%~dp0..") do set "IMPLANTVN_ROOT=%%~fD"
+set "ARG_CASE="
+set "ARG_MODE="
+set "ARG_SMOKE="
+set "ARG_BUNDLE_DIR="
+
+:parse_args
+if "%~1"=="" goto args_done
+if "%~1"=="--" goto arg_skip
+if "%~1"=="--help" goto show_help
+if "%~1"=="-h" goto show_help
+if "%~1"=="--headless-smoke" goto arg_smoke
+if "%~1"=="--case" goto arg_case
+if "%~1"=="--case=real_lower" goto arg_case_lower
+if "%~1"=="--case=real_upper" goto arg_case_upper
+if "%~1"=="--mode" goto arg_mode
+if "%~1"=="--mode=demo" goto arg_mode_demo
+if "%~1"=="--mode=audit" goto arg_mode_audit
+if "%~1"=="--bundle-dir" goto arg_bundle_dir
+goto invalid_args
+
+:arg_skip
+shift
+goto parse_args
+
+:arg_smoke
+set "ARG_SMOKE=1"
+shift
+goto parse_args
+
+:arg_case_lower
+set "ARG_CASE=real_lower"
+shift
+goto parse_args
+
+:arg_case_upper
+set "ARG_CASE=real_upper"
+shift
+goto parse_args
+
+:arg_case
+if "%~2"=="real_lower" goto set_case_lower
+if "%~2"=="real_upper" goto set_case_upper
+goto invalid_args
+
+:set_case_lower
+set "ARG_CASE=real_lower"
+shift
+shift
+goto parse_args
+
+:set_case_upper
+set "ARG_CASE=real_upper"
+shift
+shift
+goto parse_args
+
+:arg_mode_demo
+set "ARG_MODE=demo"
+shift
+goto parse_args
+
+:arg_mode_audit
+set "ARG_MODE=audit"
+shift
+goto parse_args
+
+:arg_mode
+if "%~2"=="demo" goto set_mode_demo
+if "%~2"=="audit" goto set_mode_audit
+goto invalid_args
+
+:set_mode_demo
+set "ARG_MODE=demo"
+shift
+shift
+goto parse_args
+
+:set_mode_audit
+set "ARG_MODE=audit"
+shift
+shift
+goto parse_args
+
+:arg_bundle_dir
+if "%~2"=="" goto invalid_args
+set "SAFE_CHECK=%~2"
+call :validate_safe_path
+if errorlevel 1 goto invalid_args
+set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
+shift
+shift
+goto parse_args
+
+:args_done
+set "SAFE_ARGS="
+if defined ARG_CASE set "SAFE_ARGS=%SAFE_ARGS% --case %ARG_CASE%"
+if defined ARG_MODE set "SAFE_ARGS=%SAFE_ARGS% --mode %ARG_MODE%"
+if defined ARG_SMOKE set "SAFE_ARGS=%SAFE_ARGS% --headless-smoke"
 set "EXE="
 if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:"=%"
 if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
 if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" set "EXE=%IMPLANTVN_SLICER_EXE%"
 if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" set "EXE=%SLICER_EXE%"
-if defined EXE goto launch
+if defined EXE goto prepare_launch
 set "BEST_MINOR=-1"
 set "BEST_PATCH=-1"
 for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*") do (
     if exist "%%~fD\Slicer.exe" call :candidate "%%~fD"
 )
-if defined EXE goto launch
+if defined EXE goto prepare_launch
 echo [DIBIX Studio] Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
 pause
 exit /b 1
@@ -42,8 +140,57 @@ set "BEST_PATCH=%PATCH%"
 set "EXE=%~1\Slicer.exe"
 exit /b
 
+:validate_safe_path
+if not defined SAFE_CHECK exit /b 1
+setlocal EnableDelayedExpansion
+set "CLEAN=!SAFE_CHECK!"
+set "CLEAN=!CLEAN:&=!"
+set "CLEAN=!CLEAN:|=!"
+set "CLEAN=!CLEAN:^=!"
+set "CLEAN=!CLEAN:<=!"
+set "CLEAN=!CLEAN:>=!"
+set "CLEAN=!CLEAN:%%=!"
+set "CLEAN=!CLEAN:(=!"
+set "CLEAN=!CLEAN:)=!"
+set "CLEAN=!CLEAN:;=!"
+set "CLEAN=!CLEAN:'=!"
+if not "!CLEAN!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+set "Q_TEST=!SAFE_CHECK!"
+if defined Q_TEST set Q_TEST=!Q_TEST:"=!
+if not "!Q_TEST!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+endlocal
+set "NO_BANG=%SAFE_CHECK:!=%"
+if not "%NO_BANG%"=="%SAFE_CHECK%" exit /b 1
+if "%SAFE_CHECK:~0,1%"=="-" exit /b 1
+exit /b 0
+
+:show_help
+echo [DIBIX Studio] Supported options: --case real_lower^|real_upper --mode demo^|audit --bundle-dir ^<dir^> --headless-smoke --help
+exit /b 0
+
+:invalid_args
+set "EXIT_CODE=2"
+echo [DIBIX Studio] Invalid launcher options (exit code %EXIT_CODE%). Use --help to view supported arguments.
+echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bundle.py to diagnose workstation readiness.
+exit /b %EXIT_CODE%
+
+:prepare_launch
+if defined ARG_BUNDLE_DIR goto launch_with_bundle
+
 :launch
-"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %* >nul 2>nul
+"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% >nul 2>nul
+goto after_launch
+
+:launch_with_bundle
+"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %SAFE_ARGS% --bundle-dir "%ARG_BUNDLE_DIR%" >nul 2>nul
+
+:after_launch
 set "EXIT_CODE=%ERRORLEVEL%"
 if "%EXIT_CODE%"=="0" exit /b 0
 echo [DIBIX Studio] Chairside launch failed (exit code %EXIT_CODE%).

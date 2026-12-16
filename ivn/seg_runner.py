@@ -174,6 +174,37 @@ _UNQUOTED_ABS_PATH_RE = re.compile(
 _UNQUOTED_REL_WIN_PATH_RE = re.compile(
     r"""(?<![A-Za-z0-9_])(?:\.{1,3}|[A-Za-z0-9_.-]+)\\(?:(?!:\s)[^\r\n'"<>|;\]}])+"""
 )
+_SINGLE_DIAGNOSTIC_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"CUDA out of memory"
+    r"|torch\.cuda\.OutOfMemoryError"
+    r"|OutOfMemoryError"
+    r"|out of memory"
+    r"|OOM"
+    r"|CUDA error"
+    r"|RuntimeError"
+    r"|PermissionError"
+    r"|MemoryError"
+    r"|FileNotFoundError"
+    r"|OSError"
+    r"|ImportError"
+    r"|ModuleNotFoundError"
+    r"|TimeoutExpired"
+    r"|TimeoutError"
+    r"|ValueError"
+    r"|SegmentationError"
+    r"|SegmentationCancelled"
+    r"|permission denied"
+    r"|access denied"
+    r"|retry later"
+    r"|exit code [+-]?\d{1,10}"
+    r"|return ?code(?:\s*=|\s+)[+-]?\d{1,10}"
+    r"|errno \d{1,6}"
+    r"|WinError \d{1,6}"
+    r")$",
+    re.IGNORECASE,
+)
+_MAX_PRESERVED_DIAGNOSTIC_SUFFIXES: int = 8
 _PYTHON_STEM_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
 
 
@@ -307,6 +338,30 @@ def _truncate_text(text: str | None, limit: int = 400) -> str:
     return stripped[:limit] + "... [truncated]"
 
 
+def _redact_unquoted_path_match(match: re.Match[str]) -> str:
+    """Replace an unquoted path span while preserving fixed allowlisted trailing error tokens.
+
+    Scans strictly right-to-left on commas in O(N) time (ReDoS-safe) and only
+    preserves tokens matching the closed technical allowlist ``_SINGLE_DIAGNOSTIC_TOKEN_RE``,
+    guaranteeing zero username/path/PHI leakage.
+    """
+    head = match.group(0)
+    preserved: list[str] = []
+    while len(preserved) < _MAX_PRESERVED_DIAGNOSTIC_SUFFIXES:
+        comma_idx = head.rfind(",")
+        if comma_idx <= 0:
+            break
+        tail = head[comma_idx + 1 :].strip()
+        if not tail or len(tail) > 64 or not _SINGLE_DIAGNOSTIC_TOKEN_RE.fullmatch(tail):
+            break
+        preserved.append(", " + tail)
+        head = head[:comma_idx]
+    if not preserved:
+        return "<redacted_path>"
+    preserved.reverse()
+    return "<redacted_path>" + "".join(preserved)
+
+
 def sanitize_diagnostic_text(
     text: str | None,
     *,
@@ -320,8 +375,8 @@ def sanitize_diagnostic_text(
     redacted_lines: list[str] = []
     for line in lines:
         cleaned = _QUOTED_ABS_PATH_RE.sub("<redacted_path>", line)
-        cleaned = _UNQUOTED_ABS_PATH_RE.sub("<redacted_path>", cleaned)
-        cleaned = _UNQUOTED_REL_WIN_PATH_RE.sub("<redacted_path>", cleaned)
+        cleaned = _UNQUOTED_ABS_PATH_RE.sub(_redact_unquoted_path_match, cleaned)
+        cleaned = _UNQUOTED_REL_WIN_PATH_RE.sub(_redact_unquoted_path_match, cleaned)
         redacted_lines.append(cleaned)
     joined = "\n".join(redacted_lines).strip()
     if len(joined) <= limit:
