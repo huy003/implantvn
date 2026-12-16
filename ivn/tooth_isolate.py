@@ -407,7 +407,7 @@ _MAX_MARGIN_LOOP_VERTICES: int = 1024
 _MAX_DIE_MESH_LIST_ROWS: int = 500_000
 _MAX_DIE_FINITE_MAGNITUDE: float = 1e50
 _DIE_UNDERCUT_NORMAL_TOL: float = 1e-6
-_DIE_BASE_NORMAL_COS_MIN: float = 0.98
+_DIE_BASE_NORMAL_COS_MIN: float = 0.999
 _DIE_MARGIN_PLANE_EPS_MM: float = 1e-5
 _DIE_AREA_EPS_MM2: float = 1e-12
 _DIE_EDGE_EPS_MM: float = 1e-9
@@ -705,6 +705,41 @@ def _segments_intersect_2d(
     return False
 
 
+def _points_in_loop_2d(pts_2d: np.ndarray, loop_2d: np.ndarray, tol: float) -> np.ndarray:
+    """Exact SO(2)/SE(3)-invariant 2D winding-number point-in-simple-loop test (boundary counts as inside)."""
+    p = np.asarray(pts_2d, dtype=np.float64)
+    n_pts = len(p)
+    out = np.zeros(n_pts, dtype=bool)
+    if n_pts == 0 or len(loop_2d) < 3:
+        return out
+    seg_a = loop_2d
+    seg_b = np.roll(loop_2d, -1, axis=0)
+    seg_ab = seg_b - seg_a
+    seg_ab2 = np.sum(seg_ab * seg_ab, axis=1)
+    tol2 = float(tol) * float(tol)
+    chunk = 512
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for s0 in range(0, n_pts, chunk):
+            s1 = min(s0 + chunk, n_pts)
+            q = p[s0:s1]  # (B, 2)
+            aq = q[:, None, :] - seg_a[None, :, :]
+            t_seg = np.clip(
+                np.sum(aq * seg_ab[None, :, :], axis=2) / np.where(seg_ab2 > 0.0, seg_ab2, 1.0)[None, :],
+                0.0,
+                1.0,
+            )
+            closest = seg_a[None, :, :] + t_seg[:, :, None] * seg_ab[None, :, :]
+            d2 = np.sum((q[:, None, :] - closest) ** 2, axis=2)
+            on_bdry = np.min(d2, axis=1) <= tol2
+            ua = seg_a[None, :, :] - q[:, None, :]
+            ub = seg_b[None, :, :] - q[:, None, :]
+            cross2 = ua[:, :, 0] * ub[:, :, 1] - ua[:, :, 1] * ub[:, :, 0]
+            dot2 = ua[:, :, 0] * ub[:, :, 0] + ua[:, :, 1] * ub[:, :, 1]
+            wind = np.sum(np.arctan2(cross2, dot2), axis=1)
+            out[s0:s1] = on_bdry | (np.abs(wind) > math.pi)
+    return out
+
+
 def _validate_simple_2d_loop(pts_2d: np.ndarray) -> None:
     """Reject zero-length projected edges, collinear collapse, 180-deg foldbacks, and self-intersections."""
     k = len(pts_2d)
@@ -964,18 +999,26 @@ def evaluate_isolated_die_insertion_qc(
     if not np.all(np.isfinite(loop_h)):
         raise ToothIsolationError("Non-finite margin loop heights")
 
-    # P1-3(a): Verify margin_loop_lps is geometrically proximate to the die mesh (reject disjoint loops)
+    # P1-3(a) + P2-2R: SE(3)-invariant proximity & 2D encirclement check (rejects disjoint/non-encircling loops)
     die_2d = np.column_stack((v_rel @ u_ax, v_rel @ v_ax))
     die_h_vert = v_rel @ a_hat
-    die_diag = float(np.linalg.norm(v_rel.max(axis=0) - v_rel.min(axis=0)))
-    die_span_xy = max(float(np.ptp(die_2d[:, 0])), float(np.ptp(die_2d[:, 1])), 1e-6)
+    v_cent = v_rel.mean(axis=0)
+    die_diam_3d = 2.0 * float(np.linalg.norm(v_rel - v_cent[None, :], axis=1).max())
+    die_cent_2d = die_2d.mean(axis=0)
+    die_diam_2d = max(2.0 * float(np.linalg.norm(die_2d - die_cent_2d[None, :], axis=1).max()), 1e-6)
     d_loop_to_die = unsigned_distance_to_mesh(v_rel, f, loop_rel)
+    encircle_tol = 1e-6 * die_diam_2d
+    cent_inside = bool(_points_in_loop_2d(die_cent_2d[None, :], loop_2d, encircle_tol)[0])
+    die_inside_frac = float(np.count_nonzero(_points_in_loop_2d(die_2d, loop_2d, encircle_tol))) / float(len(die_2d))
     if (
         not np.all(np.isfinite(d_loop_to_die))
-        or float(d_loop_to_die.max()) > 0.5 * die_diag
-        or float(np.median(d_loop_to_die)) > 0.35 * die_span_xy
+        or not math.isfinite(die_diam_3d)
+        or die_diam_3d <= 0.0
+        or float(d_loop_to_die.max()) > 0.5 * die_diam_3d
+        or float(np.median(d_loop_to_die)) > 0.35 * die_diam_2d
         or float(loop_h.min()) > float(die_h_vert.max()) + 1e-6
         or float(loop_h.max()) < float(die_h_vert.min()) - 1e-6
+        or ((not cent_inside) and die_inside_frac < 0.25)
     ):
         raise ToothIsolationError("margin_loop_lps is disjoint from or does not encircle the die mesh")
 
@@ -1015,14 +1058,25 @@ def evaluate_isolated_die_insertion_qc(
     if not (np.all(np.isfinite(normals)) and np.all(np.isfinite(h_cent)) and np.all(np.isfinite(ndot))):
         raise ToothIsolationError("Die face geometry computation produced non-finite values")
 
-    # P1-3(b): Interpolate local 3D margin curve height h_margin(q) along nearest segment(s) of loop_2d
+    # P1-3(b) + P1-4R(b): Exact best-fit-plane + residual interpolation h_margin(q) = z_plane(q) + res_nearest_seg(q)
+    w_vert = 0.5 * (edge_lens_3d + np.roll(edge_lens_3d, 1))
+    w_sum = float(w_vert.sum())
+    if not math.isfinite(w_sum) or w_sum <= 0.0:
+        raise ToothIsolationError("Invalid margin vertex weights")
+    sw = np.sqrt(w_vert / w_sum)
+    a_mat = np.column_stack((loop_2d[:, 0], loop_2d[:, 1], np.ones(len(loop_2d), dtype=np.float64)))
+    beta, _, _, _ = np.linalg.lstsq(a_mat * sw[:, None], loop_h * sw, rcond=None)
+    if not np.all(np.isfinite(beta)):
+        raise ToothIsolationError("Margin best-fit plane produced non-finite coefficients")
+    loop_res = loop_h - (loop_2d @ beta[:2] + beta[2])
+
     seg_a = loop_2d
     seg_b = np.roll(loop_2d, -1, axis=0)
     seg_ab = seg_b - seg_a
     seg_ab2 = np.sum(seg_ab * seg_ab, axis=1)
-    seg_ha = loop_h
-    seg_hb = np.roll(loop_h, -1)
-    h_margin_at_face = np.empty(len(f), dtype=np.float64)
+    seg_ra = loop_res
+    seg_rb = np.roll(loop_res, -1)
+    res_at_face = np.empty(len(f), dtype=np.float64)
     chunk_f = 1024
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for s0 in range(0, len(f), chunk_f):
@@ -1038,15 +1092,27 @@ def evaluate_isolated_die_insertion_qc(
             d2 = np.sum((q[:, None, :] - closest) ** 2, axis=2)  # (B, K)
             d2_min = np.min(d2, axis=1, keepdims=True)
             tied = d2 <= d2_min + 1e-11 * np.maximum(d2_min, 1.0)
-            h_interp = (1.0 - t_seg) * seg_ha[None, :] + t_seg * seg_hb[None, :]
-            h_margin_at_face[s0:s1] = np.sum(np.where(tied, h_interp, 0.0), axis=1) / np.sum(tied, axis=1)
+            r_interp = (1.0 - t_seg) * seg_ra[None, :] + t_seg * seg_rb[None, :]
+            res_at_face[s0:s1] = np.sum(np.where(tied, r_interp, 0.0), axis=1) / np.sum(tied, axis=1)
+    h_margin_at_face = (cent_2d @ beta[:2] + beta[2]) + res_at_face
 
     if not np.all(np.isfinite(h_margin_at_face)):
         raise ToothIsolationError("Margin curve height interpolation produced non-finite values")
 
-    # P1-3(c): Connected-component flat/near-flat apical base exclusion (handles 0.01-deg tilt & float32 STL at 1000mm)
+    # P1-3(c) + P1-4R(a): Bounded flat apical base exclusion (handles 0.01-deg tilt & float32 STL at 1000mm
+    # without ever climbing into supra-margin saucer/inverted-flange overhangs)
     h_min_die = float(h_vert.min())
-    down_idx = np.flatnonzero(ndot <= -_DIE_BASE_NORMAL_COS_MIN)
+    h_max_die = float(h_vert.max())
+    die_height = h_max_die - h_min_die
+    if not math.isfinite(die_height) or die_height <= 0.0:
+        raise ToothIsolationError("Degenerate zero-height die mesh along draw_axis_lps")
+    face_h_max = np.max(h_vert[f], axis=1)
+    base_band_tol = max(0.01, 0.002 * die_height)
+    down_idx = np.flatnonzero(
+        (ndot <= -_DIE_BASE_NORMAL_COS_MIN)
+        & (face_h_max <= h_min_die + base_band_tol)
+        & (h_cent <= h_margin_at_face + 0.005)
+    )
     flat_apical_base = np.zeros(len(f), dtype=bool)
     if len(down_idx) > 0:
         down_faces = f[down_idx]

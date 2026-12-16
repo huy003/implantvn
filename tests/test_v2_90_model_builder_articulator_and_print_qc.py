@@ -2115,3 +2115,509 @@ def test_42_r2_p3_1_evil_str_failed_checks_and_p3_2_pinch_vertex_cw_loops() -> N
     loops = pm._trace_2d_boundary_loops(bedges, pts)
     assert len(loops) == 2
     assert sorted(len(lp) for lp in loops) == [4, 4]
+
+
+# ---------------------------------------------------------------------------
+# R3 Regression Tests — Close 100% of AUDIT-V290R (P1-1R..P1-4R, P2-1R..P2-2R, P3-1R)
+# ---------------------------------------------------------------------------
+
+
+def _r3_extrude_polygon_prism(
+    poly_2d: np.ndarray,
+    z0: float,
+    z1: float,
+    *,
+    invert: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build closed outward prism from simple CCW 2D polygon (supports concave polygons via ear clipping)."""
+    pts = np.asarray(poly_2d, dtype=np.float64)
+    k = len(pts)
+    idxs = list(range(k))
+    tris_2d: List[Tuple[int, int, int]] = []
+
+    def _cross2(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+        return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+    def _pt_in_tri(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+        return (_cross2(a, b, p) >= -1e-12) and (_cross2(b, c, p) >= -1e-12) and (_cross2(c, a, p) >= -1e-12)
+
+    guard = 0
+    while len(idxs) > 3 and guard < 10_000:
+        guard += 1
+        clipped = False
+        m = len(idxs)
+        for i in range(m):
+            ia, ib, ic = idxs[(i - 1) % m], idxs[i], idxs[(i + 1) % m]
+            a, b, c = pts[ia], pts[ib], pts[ic]
+            if _cross2(a, b, c) <= 1e-12:
+                continue
+            if any(j not in (ia, ib, ic) and _pt_in_tri(pts[j], a, b, c) for j in idxs):
+                continue
+            tris_2d.append((ia, ib, ic))
+            idxs.pop(i)
+            clipped = True
+            break
+        if not clipped:
+            raise AssertionError("Ear clipping failed on test polygon")
+    tris_2d.append((idxs[0], idxs[1], idxs[2]))
+
+    v_bot = np.column_stack([pts, np.full(k, z0, dtype=np.float64)])
+    v_top = np.column_stack([pts, np.full(k, z1, dtype=np.float64)])
+    v = np.vstack([v_bot, v_top])
+    faces: List[List[int]] = []
+    for a_i, b_i, c_i in tris_2d:
+        faces.append([a_i, c_i, b_i])
+        faces.append([k + a_i, k + b_i, k + c_i])
+    for i in range(k):
+        j = (i + 1) % k
+        faces.append([i, j, k + j])
+        faces.append([i, k + j, k + i])
+    f = np.asarray(faces, dtype=np.int64)
+    if invert:
+        f = f[:, [0, 2, 1]]
+    return v, f
+
+
+def _r3_single_comp_hollow_box_with_base_hole(
+    wx: float = 40.0,
+    wy: float = 30.0,
+    h: float = 20.0,
+    wall: float = 2.0,
+    z_ceil: Optional[float] = None,
+    hole_r: float = 2.5,
+    neck_r: Optional[float] = None,
+    n_seg: int = 32,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact 1-component closed manifold hollow box with circular/funnel physical base drain."""
+    if z_ceil is None:
+        z_ceil = h - wall
+    if neck_r is None:
+        neck_r = hole_r
+    cx, cy = wx * 0.5, wy * 0.5
+    th = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+    cos_t = np.cos(th)
+    sin_t = np.sin(th)
+
+    def _rect_ray(rx: float, ry: float) -> np.ndarray:
+        tx = np.where(np.abs(cos_t) > 1e-12, rx / np.maximum(np.abs(cos_t), 1e-12), np.inf)
+        ty = np.where(np.abs(sin_t) > 1e-12, ry / np.maximum(np.abs(sin_t), 1e-12), np.inf)
+        t = np.minimum(tx, ty)
+        return np.column_stack([cx + t * cos_t, cy + t * sin_t])
+
+    out_xy = _rect_ray(wx * 0.5, wy * 0.5)
+    in_xy = _rect_ray(wx * 0.5 - wall, wy * 0.5 - wall)
+    hole_xy = np.column_stack([cx + hole_r * cos_t, cy + hole_r * sin_t])
+    neck_xy = np.column_stack([cx + neck_r * cos_t, cy + neck_r * sin_t])
+
+    r0 = np.column_stack([hole_xy, np.zeros(n_seg)])
+    r1 = np.column_stack([out_xy, np.zeros(n_seg)])
+    r2 = np.column_stack([out_xy, np.full(n_seg, h)])
+    r3 = np.column_stack([neck_xy, np.full(n_seg, wall)])
+    r4 = np.column_stack([in_xy, np.full(n_seg, wall)])
+    r5 = np.column_stack([in_xy, np.full(n_seg, z_ceil)])
+    c_top = np.array([[cx, cy, h]], dtype=np.float64)
+    c_ceil = np.array([[cx, cy, z_ceil]], dtype=np.float64)
+    v = np.vstack([r0, r1, r2, r3, r4, r5, c_top, c_ceil])
+    id_ctop = 6 * n_seg
+    id_cceil = 6 * n_seg + 1
+
+    faces: List[List[int]] = []
+
+    def _quad(a: int, b: int, c: int, d: int) -> None:
+        faces.append([a, b, c])
+        faces.append([a, c, d])
+
+    for i in range(n_seg):
+        j = (i + 1) % n_seg
+        _quad(0 * n_seg + i, 0 * n_seg + j, 1 * n_seg + j, 1 * n_seg + i)
+        _quad(1 * n_seg + i, 1 * n_seg + j, 2 * n_seg + j, 2 * n_seg + i)
+        faces.append([2 * n_seg + i, 2 * n_seg + j, id_ctop])
+        _quad(0 * n_seg + i, 3 * n_seg + i, 3 * n_seg + j, 0 * n_seg + j)
+        _quad(3 * n_seg + i, 4 * n_seg + i, 4 * n_seg + j, 3 * n_seg + j)
+        _quad(4 * n_seg + i, 5 * n_seg + i, 5 * n_seg + j, 4 * n_seg + j)
+        faces.append([5 * n_seg + i, id_cceil, 5 * n_seg + j])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def test_43_r3_p1_1r_one_comp_wall_thickness_and_solid_c_shape() -> None:
+    # 1. Solid 8.5-deg drafted 40x30x20 frustum (is_hollow=False) must PASS (no convex-corner false FAIL)
+    dx = 20.0 * math.tan(math.radians(8.5))
+    v_fr = np.array(
+        [
+            [0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [0.0, 30.0, 0.0],
+            [dx, dx, 20.0], [40.0 - dx, dx, 20.0], [40.0 - dx, 30.0 - dx, 20.0], [dx, 30.0 - dx, 20.0],
+        ],
+        dtype=np.float64,
+    )
+    _, f_fr = _box_mesh(0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    qc_fr = evaluate_hollow_print_readiness(
+        v_fr, f_fr,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=2.0, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(), min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=False,
+    )
+    assert qc_fr.overall_status == "PASS"
+    assert qc_fr.measured_min_wall_thickness_mm >= 19.0
+
+    # 2. Solid 60-deg pitched roof (0.1 mm ridge strip, is_hollow=False) must PASS (no ridge false FAIL)
+    z_pk = 5.0 + 19.95 * math.tan(math.radians(60.0))
+    poly_xz = np.array([[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [20.05, z_pk], [19.95, z_pk], [0.0, 5.0]], dtype=np.float64)
+    v_rf_tmp, f_rf = _r3_extrude_polygon_prism(poly_xz, 0.0, 30.0)
+    v_rf = np.column_stack([v_rf_tmp[:, 0], 30.0 - v_rf_tmp[:, 2], v_rf_tmp[:, 1]])
+    qc_rf = evaluate_hollow_print_readiness(
+        v_rf, f_rf,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=2.0, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(), min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=False,
+    )
+    assert qc_rf.overall_status == "PASS"
+    assert qc_rf.measured_min_wall_thickness_mm >= 20.0
+
+    # 3. Solid genus-0 C-shaped overhanging block claiming is_hollow=True must FAIL CLOSED (PrintModelError)
+    c_xz = np.array(
+        [[0.0, 0.0], [40.0, 0.0], [40.0, 4.0], [8.0, 4.0], [8.0, 16.0], [40.0, 16.0], [40.0, 20.0], [0.0, 20.0]],
+        dtype=np.float64,
+    )
+    v_c_tmp, f_c = _r3_extrude_polygon_prism(c_xz, 0.0, 30.0)
+    v_c = np.column_stack([v_c_tmp[:, 0], 30.0 - v_c_tmp[:, 2], v_c_tmp[:, 1]])
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(
+            v_c, f_c,
+            build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+            min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+            drain_holes=(DrainHoleSpec("DRN1", (25.0, 15.0, 0.0), 2.0),),
+            min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+        )
+
+    # 4. 1-component hollow box with a 0.30 mm roof dimple directly over the cavity ceiling still catches FAIL
+    v_dim, f_dim = _r3_single_comp_hollow_box_with_base_hole(40.0, 30.0, 20.0, wall=2.0, z_ceil=18.0, hole_r=2.5, n_seg=32)
+    # Push outer top center vertex down from z=20.0 to z=18.30 (0.30 mm above cavity ceiling at z=18.0)
+    v_dim[6 * 32, 2] = 18.30
+    qc_dim = evaluate_hollow_print_readiness(
+        v_dim, f_dim,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (20.0, 15.0, 0.0), 2.5),),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert qc_dim.wall_thickness_ok is False
+    assert qc_dim.measured_min_wall_thickness_mm == pytest.approx(0.30, abs=0.02)
+    assert qc_dim.overall_status == "FAIL"
+
+
+def test_44_r3_p1_2r_one_comp_cavity_ceiling_excluded_from_base_planarity() -> None:
+    # Clean 1-component flat-base hollow box (z=8 ceiling directly above base drain, H=20) -> plan_err == 0.0 PASS
+    v_hb, f_hb = _r3_single_comp_hollow_box_with_base_hole(40.0, 30.0, 20.0, wall=2.0, z_ceil=8.0, hole_r=2.5, n_seg=32)
+    ref = evaluate_hollow_print_readiness(
+        v_hb, f_hb,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (20.0, 15.0, 0.0), 2.5),),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert ref.overall_status == "PASS"
+    assert ref.base_planarity_error_mm < 1e-12
+    assert ref.base_planarity_ok is True
+    assert ref.valid_drain_hole_count == 1
+    assert ref.cavity_count == 1 and ref.vented_cavity_count == 1
+
+    # Verify SE(3) 1000 mm invariance on the 1-comp flat-base z=8 hollow box
+    mat = _rigid_1000mm(9301)
+    v_t = frames.apply(mat, v_hb)
+    n_t = mat[:3, :3] @ np.array([0.0, 0.0, 1.0])
+    p0_t = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+    d_t = DrainHoleSpec("DRN1", _apply_se3_pt(mat, (20.0, 15.0, 0.0)), 2.5)
+    got = evaluate_hollow_print_readiness(
+        v_t, f_hb,
+        build_plate_normal_lps=n_t, base_plane_point_lps=p0_t,
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(d_t,), min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert got.overall_status == "PASS"
+    assert got.base_planarity_error_mm < 1e-10
+    assert got.measured_min_wall_thickness_mm == pytest.approx(ref.measured_min_wall_thickness_mm, abs=1e-9)
+
+
+def test_45_r3_p1_3r_u_arch_se3_invariance_blind_slot_and_pinhole() -> None:
+    # 1. Hollow U-arch lingual drain (6 mm anterior bay): PASS across identity + 6/6 SE(3) 1000 mm rotations
+    u_outer = np.array([[0, 0], [40, 0], [40, 30], [23, 30], [23, 12], [17, 12], [17, 30], [0, 30]], dtype=np.float64)
+    u_inner = np.array([[2, 2], [38, 2], [38, 28], [25, 28], [25, 10], [15, 10], [15, 28], [2, 28]], dtype=np.float64)
+    vo_u, fo_u = _r3_extrude_polygon_prism(u_outer, 0.0, 20.0, invert=False)
+    vi_u, fi_u = _r3_extrude_polygon_prism(u_inner, 2.0, 18.0, invert=True)
+    v_u = np.vstack([vo_u, vi_u])
+    f_u = np.vstack([fo_u, fi_u + len(vo_u)])
+    for pt_local, ax_local in (
+        ((20.0, 12.0, 4.0), (0.0, -1.0, 0.0)),
+        ((17.0, 20.0, 4.0), (-1.0, 0.0, 0.0)),
+    ):
+        for seed in (0, 9311, 9312, 9313, 9314, 9315, 9316):
+            if seed == 0:
+                mat = np.eye(4, dtype=np.float64)
+            else:
+                mat = _rigid_1000mm(seed)
+            v_t = frames.apply(mat, v_u)
+            n_t = mat[:3, :3] @ np.array([0.0, 0.0, 1.0])
+            p0_t = _apply_se3_pt(mat, (0.0, 0.0, 0.0))
+            dc_t = _apply_se3_pt(mat, pt_local)
+            ax_t = tuple(float(c) for c in (mat[:3, :3] @ np.asarray(ax_local, dtype=np.float64)))
+            qc_u = evaluate_hollow_print_readiness(
+                v_t, f_u,
+                build_plate_normal_lps=n_t, base_plane_point_lps=p0_t,
+                min_wall_thickness_mm=1.5, min_base_contact_area_mm2=400.0, max_base_planarity_tol_mm=0.1,
+                drain_holes=(DrainHoleSpec("DRN1", dc_t, 2.0, axis_lps=ax_t),),
+                min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_u.overall_status == "PASS"
+            assert qc_u.valid_drain_hole_count == 1
+
+    # 2. 1.5 mm 2-wall blind slot in 3.0 mm base (4 mm & 6 mm wide): FAIL consistently at 0/30/45/60/90 deg
+    for slot_half in (2.0, 3.0):
+        slot_xz = np.array(
+            [[0, 0], [20 - slot_half, 0], [20 - slot_half, 1.5], [20 + slot_half, 1.5], [20 + slot_half, 0], [40, 0], [40, 20], [0, 20]],
+            dtype=np.float64,
+        )
+        vo_s_tmp, fo_s = _r3_extrude_polygon_prism(slot_xz, 0.0, 30.0)
+        vo_s = np.column_stack([vo_s_tmp[:, 0], 30.0 - vo_s_tmp[:, 2], vo_s_tmp[:, 1]])
+        vi_s, fi_s = _box_mesh(3.0, 37.0, 3.0, 27.0, 3.0, 17.0, invert=True)
+        v_sl = np.vstack([vo_s, vi_s])
+        f_sl = np.vstack([fo_s, fi_s + len(vo_s)])
+        for ang_deg in (0, 30, 45, 60, 90):
+            rad = math.radians(ang_deg)
+            rz = np.array(
+                [[math.cos(rad), -math.sin(rad), 0.0], [math.sin(rad), math.cos(rad), 0.0], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            v_r = v_sl @ rz.T
+            dc_r = tuple(float(c) for c in (rz @ np.array([20.0, 15.0, 1.5])))
+            qc_sl = evaluate_hollow_print_readiness(
+                v_r, f_sl,
+                build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+                min_wall_thickness_mm=1.0, min_base_contact_area_mm2=600.0, max_base_planarity_tol_mm=2.0,
+                drain_holes=(DrainHoleSpec("DRN1", dc_r, 2.0),),
+                min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_sl.valid_drain_hole_count == 0
+            assert qc_sl.suction_cup_relief_ok is False
+            assert qc_sl.overall_status == "FAIL"
+
+    # 3. 0.1 mm physical pinhole & 3.0->0.1 mm funnel pinhole with forged radius_mm=3.0 -> valid_drains=0 FAIL
+    for hr, nr in ((0.1, 0.1), (3.0, 0.1)):
+        v_pin, f_pin = _r3_single_comp_hollow_box_with_base_hole(40.0, 30.0, 20.0, wall=2.0, z_ceil=18.0, hole_r=hr, neck_r=nr, n_seg=32)
+        for dz, axis_opt in ((0.0, None), (0.05, None), (-0.05, (0.0, 0.0, 1.0)), (0.0, (0.2, 0.0, 0.9797958971132712))):
+            qc_pin = evaluate_hollow_print_readiness(
+                v_pin, f_pin,
+                build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+                min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+                drain_holes=(DrainHoleSpec("DRN1", (20.0, 15.0, dz), 3.0, axis_lps=axis_opt),),
+                min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+            )
+            assert qc_pin.valid_drain_hole_count == 0
+            assert qc_pin.suction_cup_relief_ok is False
+            assert qc_pin.overall_status == "FAIL"
+
+
+def test_46_r3_p1_4r_saucer_overhang_and_tilted_planar_margin() -> None:
+    # 1. 81.5-deg inverted-flange / saucer die (ndot = -0.989): supra-margin overhang NEVER erased -> FAIL
+    n_s = 36
+    th = np.linspace(0.0, 2.0 * math.pi, n_s, endpoint=False)
+    radii = [3.0, 7.0, 7.0, 4.0]
+    zs = [0.0, 0.6, 5.0, 8.0]
+    v_sau = np.vstack(
+        [np.column_stack([r * np.cos(th), r * np.sin(th), np.full(n_s, z)]) for r, z in zip(radii, zs)]
+        + [np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 8.0]])]
+    )
+    c_bot, c_top = 4 * n_s, 4 * n_s + 1
+    f_sau_list: List[List[int]] = []
+    for i in range(n_s):
+        j = (i + 1) % n_s
+        f_sau_list.append([c_bot, j, i])
+        for rk in range(3):
+            a, b = rk * n_s + i, rk * n_s + j
+            c, d = (rk + 1) * n_s + j, (rk + 1) * n_s + i
+            f_sau_list.append([a, b, c])
+            f_sau_list.append([a, c, d])
+        f_sau_list.append([3 * n_s + i, 3 * n_s + j, c_top])
+    f_sau = np.asarray(f_sau_list, dtype=np.int64)
+    m_sau = np.column_stack([3.0 * np.cos(th), 3.0 * np.sin(th), np.zeros(n_s)])
+    qc_sau = evaluate_isolated_die_insertion_qc(
+        v_sau, f_sau, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=m_sau,
+        max_undercut_area_fraction=0.01, max_margin_turn_deg=25.0,
+    )
+    assert qc_sau.undercut_face_count == 2 * n_s
+    assert qc_sau.undercut_ok is False
+    assert qc_sau.overall_status == "FAIL"
+
+    # 2. 20-deg tilted planar margin: plane-parallel ditched root collar 0.20 mm below plane -> 0% PASS (+ SE(3))
+    tilt = math.tan(math.radians(20.0))
+    m_tilt = np.column_stack([5.0 * np.cos(th), 5.0 * np.sin(th), 5.0 * np.cos(th) * tilt])
+    v_td = np.vstack(
+        [
+            np.column_stack([4.2 * np.cos(th), 4.2 * np.sin(th), np.full(n_s, -4.0)]),
+            np.column_stack([4.2 * np.cos(th), 4.2 * np.sin(th), 4.2 * np.cos(th) * tilt - 0.20]),
+            np.column_stack([5.0 * np.cos(th), 5.0 * np.sin(th), 5.0 * np.cos(th) * tilt]),
+            np.column_stack([3.0 * np.cos(th), 3.0 * np.sin(th), 3.0 * np.cos(th) * tilt + 5.0]),
+            np.array([[0.0, 0.0, -4.0], [0.0, 0.0, 5.0]]),
+        ]
+    )
+    qc_td = evaluate_isolated_die_insertion_qc(
+        v_td, f_sau, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=m_tilt,
+        max_undercut_area_fraction=0.01, max_margin_turn_deg=25.0,
+    )
+    assert qc_td.undercut_face_count == 0
+    assert qc_td.undercut_area_fraction == 0.0
+    assert qc_td.overall_status == "PASS"
+
+    mat = _rigid_1000mm(9341)
+    qc_td_se3 = evaluate_isolated_die_insertion_qc(
+        frames.apply(mat, v_td), f_sau,
+        draw_axis_lps=mat[:3, :3] @ np.array([0.0, 0.0, 1.0]),
+        margin_loop_lps=frames.apply(mat, m_tilt),
+        max_undercut_area_fraction=0.01, max_margin_turn_deg=25.0,
+    )
+    assert qc_td_se3.undercut_face_count == 0
+    assert qc_td_se3.overall_status == "PASS"
+
+    # 3. 20-deg tilted planar margin: confined supra-margin undercut pocket above plane -> 100% caught FAIL (+ SE(3))
+    v_tp = np.vstack(
+        [
+            np.column_stack([4.2 * np.cos(th), 4.2 * np.sin(th), np.full(n_s, -4.0)]),
+            np.column_stack([5.0 * np.cos(th), 5.0 * np.sin(th), 5.0 * np.cos(th) * tilt]),
+            np.column_stack([4.2 * np.cos(th), 4.2 * np.sin(th), 4.2 * np.cos(th) * tilt + 0.15]),
+            np.column_stack([4.8 * np.cos(th), 4.8 * np.sin(th), 4.8 * np.cos(th) * tilt + 1.20]),
+            np.column_stack([3.0 * np.cos(th), 3.0 * np.sin(th), 3.0 * np.cos(th) * tilt + 5.0]),
+            np.array([[0.0, 0.0, -4.0], [0.0, 0.0, 5.0]]),
+        ]
+    )
+    cb2, ct2 = 5 * n_s, 5 * n_s + 1
+    f_tp_list: List[List[int]] = []
+    for i in range(n_s):
+        j = (i + 1) % n_s
+        f_tp_list.append([cb2, j, i])
+        for rk in range(4):
+            a, b = rk * n_s + i, rk * n_s + j
+            c, d = (rk + 1) * n_s + j, (rk + 1) * n_s + i
+            f_tp_list.append([a, b, c])
+            f_tp_list.append([a, c, d])
+        f_tp_list.append([4 * n_s + i, 4 * n_s + j, ct2])
+    f_tp = np.asarray(f_tp_list, dtype=np.int64)
+    qc_tp = evaluate_isolated_die_insertion_qc(
+        v_tp, f_tp, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=m_tilt,
+        max_undercut_area_fraction=0.01, max_margin_turn_deg=25.0,
+    )
+    assert qc_tp.undercut_face_count == 2 * n_s
+    assert qc_tp.undercut_ok is False
+    assert qc_tp.overall_status == "FAIL"
+
+    qc_tp_se3 = evaluate_isolated_die_insertion_qc(
+        frames.apply(mat, v_tp), f_tp,
+        draw_axis_lps=mat[:3, :3] @ np.array([0.0, 0.0, 1.0]),
+        margin_loop_lps=frames.apply(mat, m_tilt),
+        max_undercut_area_fraction=0.01, max_margin_turn_deg=25.0,
+    )
+    assert qc_tp_se3.undercut_face_count == qc_tp.undercut_face_count
+    assert qc_tp_se3.undercut_area_fraction == pytest.approx(qc_tp.undercut_area_fraction, abs=1e-12)
+
+
+def test_47_r3_p2_1r_multi_cavity_drain_connectivity_and_tamper() -> None:
+    vo, fo = _box_mesh(0.0, 40.0, 0.0, 30.0, 0.0, 20.0, invert=False)
+    via, fia = _box_mesh(2.0, 18.0, 2.0, 28.0, 2.0, 18.0, invert=True)
+    vib, fib = _box_mesh(22.0, 38.0, 2.0, 28.0, 2.0, 18.0, invert=True)
+    v_2c = np.vstack([vo, via, vib])
+    f_2c = np.vstack([fo, fia + len(vo), fib + len(vo) + len(via)])
+
+    # 1. Only cavity 1 vented -> FAIL
+    qc_1 = evaluate_hollow_print_readiness(
+        v_2c, f_2c,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (10.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert qc_1.cavity_count == 2 and qc_1.vented_cavity_count == 1
+    assert qc_1.suction_cup_relief_ok is False and qc_1.overall_status == "FAIL"
+
+    # 2. Two drains BOTH into cavity 1 (cavity 2 still sealed!) -> FAIL
+    qc_same = evaluate_hollow_print_readiness(
+        v_2c, f_2c,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (8.0, 15.0, 0.0), 2.0), DrainHoleSpec("DRN2", (13.0, 15.0, 0.0), 2.0)),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert qc_same.valid_drain_hole_count == 2 and qc_same.cavity_count == 2 and qc_same.vented_cavity_count == 1
+    assert qc_same.suction_cup_relief_ok is False and qc_same.overall_status == "FAIL"
+    summ_same = print_model_and_die_qc_summary(print_qc=qc_same, lab_code="LAB_2CAV")
+    assert summ_same["overall_status"] == "FAIL"
+    assert summ_same["print_readiness"]["cavity_count"] == 2
+    assert summ_same["print_readiness"]["vented_cavity_count"] == 1
+
+    # 3. Both cavities vented -> PASS
+    qc_both = evaluate_hollow_print_readiness(
+        v_2c, f_2c,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (10.0, 15.0, 0.0), 2.0), DrainHoleSpec("DRN2", (30.0, 15.0, 0.0), 2.0)),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert qc_both.cavity_count == 2 and qc_both.vented_cavity_count == 2
+    assert qc_both.suction_cup_relief_ok is True and qc_both.overall_status == "PASS"
+
+    # 4. Thin 0.4 mm septum wall between two cavities is caught by wall thickness QC
+    via_t, fia_t = _box_mesh(2.0, 19.8, 2.0, 28.0, 2.0, 18.0, invert=True)
+    vib_t, fib_t = _box_mesh(20.2, 38.0, 2.0, 28.0, 2.0, 18.0, invert=True)
+    v_sep = np.vstack([vo, via_t, vib_t])
+    f_sep = np.vstack([fo, fia_t + len(vo), fib_t + len(vo) + len(via_t)])
+    qc_sep = evaluate_hollow_print_readiness(
+        v_sep, f_sep,
+        build_plate_normal_lps=(0.0, 0.0, 1.0), base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5, min_base_contact_area_mm2=800.0, max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("DRN1", (10.0, 15.0, 0.0), 2.0), DrainHoleSpec("DRN2", (30.0, 15.0, 0.0), 2.0)),
+        min_drain_radius_mm=1.5, articulator_mounts=(), min_mount_edge_margin_mm=1.0, is_hollow=True,
+    )
+    assert qc_sep.wall_thickness_ok is False
+    assert qc_sep.measured_min_wall_thickness_mm == pytest.approx(0.4, abs=1e-6)
+
+    # 5. Tampering vented_cavity_count > valid_drain_hole_count rejected by validate() & summary()
+    object.__setattr__(qc_1, "vented_cavity_count", 2)
+    object.__setattr__(qc_1, "suction_cup_relief_ok", True)
+    object.__setattr__(qc_1, "failed_checks", ())
+    object.__setattr__(qc_1, "overall_status", "PASS")
+    with pytest.raises(PrintModelError):
+        HollowPrintReadinessQC.validate(qc_1)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=qc_1)
+
+
+def test_48_r3_p2_2r_die_2d_encirclement_and_se3_proximity() -> None:
+    v_die, f_die = _frustum_die_mesh(r_base=5.0, r_top=3.5, z_base=0.0, z_top=8.0, n_seg=32)
+    th = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+    for cx_bad in (7.0, 4.5):
+        m_bad = np.column_stack([cx_bad + 1.0 * np.cos(th), 1.0 * np.sin(th), np.zeros(24)])
+        with pytest.raises(ToothIsolationError):
+            evaluate_isolated_die_insertion_qc(
+                v_die, f_die, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=m_bad,
+                max_undercut_area_fraction=0.05, max_margin_turn_deg=25.0,
+            )
+        mat = _rigid_1000mm(9381)
+        with pytest.raises(ToothIsolationError):
+            evaluate_isolated_die_insertion_qc(
+                frames.apply(mat, v_die), f_die,
+                draw_axis_lps=mat[:3, :3] @ np.array([0.0, 0.0, 1.0]),
+                margin_loop_lps=frames.apply(mat, m_bad),
+                max_undercut_area_fraction=0.05, max_margin_turn_deg=25.0,
+            )
+
+
+@pytest.mark.parametrize("bad_token", ["20000101DOB", "1234SDT", "999SSN", "DOB20000101", "SDT091", "SSN99"])
+def test_49_r3_p3_1r_trailing_dob_sdt_ssn_blocked_zero_echo(bad_token: str) -> None:
+    with pytest.raises(ModelBuilderQCError) as e_lab:
+        print_model_and_die_qc_summary(lab_code=bad_token)
+    assert bad_token not in str(e_lab.value)
+
+    with pytest.raises(PrintModelError) as e_mnt:
+        ArticulatorMountSpec(bad_token, (0.0, 0.0, 0.0), 2.0)
+    assert bad_token not in str(e_mnt.value)
+
+    with pytest.raises(PrintModelError) as e_drn:
+        DrainHoleSpec(bad_token, (0.0, 0.0, 0.0), 2.0)
+    assert bad_token not in str(e_drn.value)

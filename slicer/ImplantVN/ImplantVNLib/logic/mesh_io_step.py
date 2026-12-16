@@ -87,7 +87,7 @@ _LAB_CODE_PHI_UNANCHORED_RE = re.compile(
     re.ASCII,
 )
 _LAB_CODE_PHI_DELIMITED_RE = re.compile(
-    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN)(?:$|[_-])",
+    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-])",
     re.ASCII,
 )
 _LAB_CODE_FORBIDDEN_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
@@ -1405,6 +1405,16 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
         raise ModelBuilderQCError("Số lỗ thoát chạm khớp cắn không khớp dữ liệu con.")
     if print_qc.valid_drain_hole_count > re_eligible_drains:
         raise ModelBuilderQCError("Số lỗ thoát hợp lệ vượt quá số lỗ thoát đạt bán kính và không va chạm.")
+    if (
+        type(print_qc.cavity_count) is not int
+        or type(print_qc.vented_cavity_count) is not int
+        or print_qc.cavity_count < 0
+        or print_qc.vented_cavity_count < 0
+        or print_qc.vented_cavity_count > print_qc.cavity_count
+        or print_qc.vented_cavity_count > print_qc.valid_drain_hole_count
+        or (print_qc.is_hollow and print_qc.cavity_count < 1)
+    ):
+        raise ModelBuilderQCError("Số khoang rỗng hoặc số khoang có lỗ thoát không nhất quán.")
 
     if len(mount_items) > 0:
         if print_qc.base_face_count == 0 and print_qc.mount_all_on_base is True:
@@ -1423,7 +1433,11 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
         and (print_qc.base_contact_area_mm2 >= print_qc.min_base_contact_area_mm2),
         "wall_thickness": print_qc.measured_min_wall_thickness_mm >= print_qc.min_wall_thickness_mm,
         "suction_cup_relief": (
-            (print_qc.valid_drain_hole_count >= 1 and re_dm_overlaps == 0)
+            (
+                print_qc.valid_drain_hole_count >= 1
+                and print_qc.vented_cavity_count == print_qc.cavity_count
+                and re_dm_overlaps == 0
+            )
             if print_qc.is_hollow
             else (re_dm_overlaps == 0)
         ),
@@ -1467,6 +1481,8 @@ def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
         "min_wall_thickness_mm": float(print_qc.min_wall_thickness_mm),
         "drain_hole_count": len(drain_items),
         "valid_drain_hole_count": int(print_qc.valid_drain_hole_count),
+        "cavity_count": int(print_qc.cavity_count),
+        "vented_cavity_count": int(print_qc.vented_cavity_count),
         "min_drain_radius_mm": float(print_qc.min_drain_radius_mm),
         "drain_mount_overlap_count": int(re_dm_overlaps),
         "articulator_mount_count": len(mount_items),

@@ -701,14 +701,14 @@ _PHI_ID_UNANCHORED_RE = re.compile(
     re.ASCII,
 )
 _PHI_ID_DELIMITED_RE = re.compile(
-    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN)(?:$|[_-])",
+    r"(?:^|[_-])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-]|[0-9])|(?:^|[_-]|[0-9])(?:HU|BN|DOB|SDT|SSN)(?:$|[_-])",
     re.ASCII,
 )
 _FORBIDDEN_ID_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
 
 _BASE_CONTACT_COS_MIN: float = 0.995
 _BASE_PATCH_COS_MIN: float = 0.75
-_OPPOSING_WALL_DOT_MAX: float = -1e-6
+_OPPOSING_WALL_DOT_MAX: float = -0.55
 _CAVITY_OPPOSING_DOT_MAX: float = -0.5
 _RAY_HIT_EPS_MM: float = 1e-6
 _AREA_EPS_MM2: float = 1e-12
@@ -731,6 +731,8 @@ _HOLLOW_PRINT_QC_FIELDS = frozenset(
         "measured_min_wall_thickness_mm",
         "drain_hole_count",
         "valid_drain_hole_count",
+        "cavity_count",
+        "vented_cavity_count",
         "drain_mount_overlap_count",
         "articulator_mount_count",
         "mount_overlap_pair_count",
@@ -1095,6 +1097,8 @@ class HollowPrintReadinessQC:
     measured_min_wall_thickness_mm: float
     drain_hole_count: int
     valid_drain_hole_count: int
+    cavity_count: int
+    vented_cavity_count: int
     drain_mount_overlap_count: int
     articulator_mount_count: int
     mount_overlap_pair_count: int
@@ -1150,6 +1154,8 @@ class HollowPrintReadinessQC:
             "base_face_count",
             "drain_hole_count",
             "valid_drain_hole_count",
+            "cavity_count",
+            "vented_cavity_count",
             "drain_mount_overlap_count",
             "articulator_mount_count",
             "mount_overlap_pair_count",
@@ -1256,6 +1262,12 @@ class HollowPrintReadinessQC:
             raise PrintModelError("drain_mount_overlap_count disagrees with drain_holes/articulator_mounts")
         if self.valid_drain_hole_count > eligible_drains:
             raise PrintModelError("valid_drain_hole_count exceeds geometrically eligible drains")
+        if self.vented_cavity_count > self.cavity_count:
+            raise PrintModelError("vented_cavity_count exceeds cavity_count")
+        if self.is_hollow and self.cavity_count < 1:
+            raise PrintModelError("cavity_count must be >= 1 when is_hollow is True")
+        if self.vented_cavity_count > self.valid_drain_hole_count:
+            raise PrintModelError("vented_cavity_count exceeds valid_drain_hole_count")
 
         if self.articulator_mount_count == 0:
             if self.min_mount_edge_margin_measured_mm is not None or self.mount_all_on_base is not True:
@@ -1286,7 +1298,11 @@ class HollowPrintReadinessQC:
         )
         exp_wall_ok = self.measured_min_wall_thickness_mm >= self.min_wall_thickness_mm
         exp_suction_ok = (
-            (self.valid_drain_hole_count >= 1 and self.drain_mount_overlap_count == 0)
+            (
+                self.valid_drain_hole_count >= 1
+                and self.vented_cavity_count == self.cavity_count
+                and self.drain_mount_overlap_count == 0
+            )
             if self.is_hollow
             else (self.drain_mount_overlap_count == 0)
         )
@@ -1819,13 +1835,24 @@ def _single_component_min_wall_thickness(
 
             skip_r = rskip[ray_local]
             is_face_ray = skip_r >= 0
-            tri_orig = orig_id_o[tri_ord]
             tri_v = f_o[tri_ord]
+            src_v = faces[np.where(is_face_ray, skip_r, 0)]
+            s0 = src_v[:, 0]
+            s1 = src_v[:, 1]
+            s2 = src_v[:, 2]
+            t0 = tri_v[:, 0]
+            t1 = tri_v[:, 1]
+            t2 = tri_v[:, 2]
+            shares_face_v = (
+                (t0 == s0) | (t0 == s1) | (t0 == s2)
+                | (t1 == s0) | (t1 == s1) | (t1 == s2)
+                | (t2 == s0) | (t2 == s1) | (t2 == s2)
+            )
             v_id = -skip_r - 1
             not_self = np.where(
                 is_face_ray,
-                tri_orig != skip_r,
-                (tri_v[:, 0] != v_id) & (tri_v[:, 1] != v_id) & (tri_v[:, 2] != v_id),
+                ~shares_face_v,
+                (t0 != v_id) & (t1 != v_id) & (t2 != v_id),
             )
             if not np.any(not_self):
                 continue
@@ -1906,6 +1933,141 @@ def _single_component_min_wall_thickness(
     return global_min_t
 
 
+def _slice_segments_2d(
+    pt: np.ndarray,
+    axis_hat: np.ndarray,
+    v_rel: np.ndarray,
+    sub_faces: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact marching-squares plane slice (X - pt) . axis_hat == 0 projected to orthonormal 2D plane."""
+    if len(sub_faces) == 0:
+        empty = np.empty((0, 2), dtype=np.float64)
+        return empty, empty
+    d = (v_rel - pt[None, :]) @ axis_hat
+    s = d >= 0.0
+    sf = s[sub_faces]
+    s_sum = sf.sum(axis=1)
+    cross_mask = (s_sum == 1) | (s_sum == 2)
+    if not np.any(cross_mask):
+        empty = np.empty((0, 2), dtype=np.float64)
+        return empty, empty
+    cf = sub_faces[cross_mask]
+    cs = sf[cross_mask]
+    lone_is_true = s_sum[cross_mask] == 1
+    is_lone = cs == lone_is_true[:, None]
+    lone_col = np.argmax(is_lone, axis=1)
+    col_a = (lone_col + 1) % 3
+    col_b = (lone_col + 2) % 3
+    rows = np.arange(len(cf), dtype=np.int64)
+    i_lone = cf[rows, lone_col]
+    i_a = cf[rows, col_a]
+    i_b = cf[rows, col_b]
+    d_lone = d[i_lone]
+    d_a = d[i_a]
+    d_b = d[i_b]
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ta = d_lone / (d_lone - d_a)
+        tb = d_lone / (d_lone - d_b)
+        p1 = v_rel[i_lone] + ta[:, None] * (v_rel[i_a] - v_rel[i_lone]) - pt[None, :]
+        p2 = v_rel[i_lone] + tb[:, None] * (v_rel[i_b] - v_rel[i_lone]) - pt[None, :]
+    u, w = _inplane_basis(axis_hat)
+    a2 = np.column_stack((p1 @ u, p1 @ w))
+    b2 = np.column_stack((p2 @ u, p2 @ w))
+    valid = np.all(np.isfinite(a2), axis=1) & np.all(np.isfinite(b2), axis=1)
+    return a2[valid], b2[valid]
+
+
+def _angular_enclosure_rad(
+    pt: np.ndarray,
+    axis_hat: np.ndarray,
+    v_rel: np.ndarray,
+    sub_faces: np.ndarray,
+    *,
+    max_radius: Optional[float] = None,
+) -> float:
+    """Exact SO(2)/SE(3)-invariant azimuthal angular enclosure (in [0, 2*pi]) around pt in plane perp to axis_hat."""
+    a2, b2 = _slice_segments_2d(pt, axis_hat, v_rel, sub_faces)
+    if len(a2) == 0:
+        return 0.0
+    if max_radius is not None:
+        r2 = float(max_radius) * float(max_radius)
+        d2 = b2 - a2
+        qa = np.sum(d2 * d2, axis=1)
+        qb = np.sum(a2 * d2, axis=1)
+        qc = np.sum(a2 * a2, axis=1) - r2
+        disc = qb * qb - qa * qc
+        keep = (qa > 1e-24) & (disc > 0.0)
+        if not np.any(keep):
+            return 0.0
+        a2 = a2[keep]
+        d2 = d2[keep]
+        qa = qa[keep]
+        qb = qb[keep]
+        sqrt_d = np.sqrt(disc[keep])
+        t0 = np.maximum(0.0, (-qb - sqrt_d) / qa)
+        t1 = np.minimum(1.0, (-qb + sqrt_d) / qa)
+        seg_ok = t1 > t0 + 1e-12
+        if not np.any(seg_ok):
+            return 0.0
+        a_clip = a2[seg_ok] + t0[seg_ok, None] * d2[seg_ok]
+        b_clip = a2[seg_ok] + t1[seg_ok, None] * d2[seg_ok]
+        a2, b2 = a_clip, b_clip
+
+    ra = np.hypot(a2[:, 0], a2[:, 1])
+    rb = np.hypot(b2[:, 0], b2[:, 1])
+    cross2 = a2[:, 0] * b2[:, 1] - a2[:, 1] * b2[:, 0]
+    dot2 = a2[:, 0] * b2[:, 0] + a2[:, 1] * b2[:, 1]
+    dth = np.arctan2(cross2, dot2)
+    valid = (ra > 1e-12) & (rb > 1e-12) & (np.abs(dth) > 1e-12)
+    if not np.any(valid):
+        return 0.0
+    a2 = a2[valid]
+    dth = dth[valid]
+    th_a = np.arctan2(a2[:, 1], a2[:, 0])
+    two_pi = 2.0 * math.pi
+    intervals: List[Tuple[float, float]] = []
+    for i in range(len(th_a)):
+        t_start = float(th_a[i])
+        t_end = t_start + float(dth[i])
+        lo = t_start if t_start <= t_end else t_end
+        hi = t_end if t_start <= t_end else t_start
+        shift = math.floor(lo / two_pi) * two_pi
+        lo -= shift
+        hi -= shift
+        if hi <= two_pi:
+            intervals.append((lo, hi))
+        else:
+            intervals.append((lo, two_pi))
+            intervals.append((0.0, min(two_pi, hi - two_pi)))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    total = 0.0
+    cur_lo, cur_hi = intervals[0]
+    for lo, hi in intervals[1:]:
+        if lo <= cur_hi + 1e-7:
+            if hi > cur_hi:
+                cur_hi = hi
+        else:
+            total += cur_hi - cur_lo
+            cur_lo, cur_hi = lo, hi
+    total += cur_hi - cur_lo
+    return min(two_pi, total)
+
+
+def _min_slice_radial_clearance(
+    pt: np.ndarray,
+    axis_hat: np.ndarray,
+    v_rel: np.ndarray,
+    sub_faces: np.ndarray,
+) -> Optional[float]:
+    """Exact minimum 2D radial clearance from pt to mesh cross-section in plane perp to axis_hat."""
+    a2, b2 = _slice_segments_2d(pt, axis_hat, v_rel, sub_faces)
+    if len(a2) == 0:
+        return None
+    return _point_to_segments_2d(np.zeros(2, dtype=np.float64), a2, b2)
+
+
 def _single_component_has_hollow_cavity(
     v_rel: np.ndarray,
     faces: np.ndarray,
@@ -1916,7 +2078,8 @@ def _single_component_has_hollow_cavity(
     model_height: float,
     planarity_tol: float,
 ) -> bool:
-    """Verify a 1-component closed mesh actually encloses an interior hollow cavity (not a solid block)."""
+    """Verify a 1-component closed mesh actually encloses a 360-deg laterally enclosed interior hollow cavity."""
+    del h_vert
     centroids = (v_rel[faces[:, 0]] + v_rel[faces[:, 1]] + v_rel[faces[:, 2]]) * (1.0 / 3.0)
     h_cent = centroids @ n_hat
     down_align = -(face_normals @ n_hat)
@@ -1927,7 +2090,7 @@ def _single_component_has_hollow_cavity(
     if len(cand_idx) == 0:
         return False
     # Check deterministic subset (or all if small) for outward rays hitting an opposing cavity floor across air
-    step = max(1, len(cand_idx) // 64)
+    step = max(1, len(cand_idx) // 128)
     for fi in cand_idx[::step]:
         c_pt = centroids[fi]
         nf = face_normals[fi]
@@ -1935,12 +2098,18 @@ def _single_component_has_hollow_cavity(
         out_hits = _ray_hits_mesh_all(c_pt, nf, v_rel, faces, face_normals)
         if not out_hits:
             continue
-        _, hit_fi, hit_dot = out_hits[0]
+        t_floor, hit_fi, hit_dot = out_hits[0]
         if hit_fi != int(fi) and hit_dot <= _CAVITY_OPPOSING_DOT_MAX:
             # Verify there is solid roof above this ceiling face (inward ray -nf exits outer roof)
             in_hits = _ray_hits_mesh_all(c_pt, -nf, v_rel, faces, face_normals)
             if in_hits and in_hits[0][2] > 0.0:
-                return True
+                # P1-1R(b): Verify cavity midpoint is in air and 360-deg laterally enclosed (rejects solid C-shape)
+                q_cav = c_pt + 0.5 * t_floor * nf
+                if (
+                    _winding_number_point(q_cav, v_rel, faces) < 0.5
+                    and _angular_enclosure_rad(q_cav, n_hat, v_rel, faces) >= 2.0 * math.pi - 1e-3
+                ):
+                    return True
     return False
 
 
@@ -1950,18 +2119,23 @@ def _is_blind_pocket_recess(
     radius_mm: float,
     v_rel: np.ndarray,
     outer_faces: np.ndarray,
-    outer_normals: np.ndarray,
+    n_hat: np.ndarray,
+    h_min_model: float,
+    planarity_tol: float,
 ) -> bool:
-    """Detect if p_out sits on the recessed ceiling of a blind pocket surrounded by pocket sidewalls."""
-    del radius_mm
+    """SE(3)-invariant distance-capped angular check detecting blind-pocket/slot recesses without U-arch false fails."""
     probe = p_out + 0.05 * n_out
-    u1, u2 = _inplane_basis(n_out)
-    enclosed = 0
-    for ldir in (u1, -u1, u2, -u2):
-        hits = _ray_hits_mesh_all(probe, ldir, v_rel, outer_faces, outer_normals)
-        if hits:
-            enclosed += 1
-    return enclosed >= 3
+    if _angular_enclosure_rad(probe, n_out, v_rel, outer_faces, max_radius=2.0 * radius_mm) > math.pi:
+        return True
+    # Recessed downward-facing base slot strictly above the build-plate plane traps resin against build plate
+    if (
+        float(n_out @ (-n_hat)) >= _BASE_PATCH_COS_MIN
+        and float(p_out @ n_hat) > h_min_model + 0.05
+    ):
+        base_r_cap = max(3.0 * radius_mm, radius_mm + 4.0)
+        if _angular_enclosure_rad(probe, n_out, v_rel, outer_faces, max_radius=base_r_cap) > math.pi:
+            return True
+    return False
 
 
 def _drain_connects_to_cavity(
@@ -1972,59 +2146,71 @@ def _drain_connects_to_cavity(
     n_all: np.ndarray,
     f_outer: np.ndarray,
     n_outer: np.ndarray,
-    f_inner: Optional[np.ndarray],
-    n_inner: Optional[np.ndarray],
+    inner_cavities: List[Tuple[np.ndarray, np.ndarray]],
     n_hat: np.ndarray,
+    h_min_model: float,
     planarity_tol: float,
-) -> bool:
-    """Verify exact 3D geometric drain connectivity bridging exterior <-> hollow cavity without resin blockage."""
+    min_drain_r: float,
+    min_wall: float,
+    measured_min_wall_mm: float,
+) -> Optional[int]:
+    """Verify exact 3D geometric drain connectivity bridging exterior <-> hollow cavity; return connected cavity id."""
     anchor_tol = max(planarity_tol, 0.25)
 
-    if f_inner is not None and n_inner is not None:
-        # Topology A: nested multi-component hollow shell (outer shell + enclosed inverted inner cavity)
+    if len(inner_cavities) >= 1:
+        # Topology A: nested multi-component hollow shell (outer shell + one or more enclosed inverted inner cavities)
         dist_out, p_out, n_out = _closest_surface_point(d_rel, v_rel, f_outer, n_outer)
         if dist_out > anchor_tol:
-            return False
-        # Reject floating points strictly inside cavity air
-        if abs(_winding_number_point(d_rel, v_rel, f_inner)) > 0.5 and dist_out > 1e-4:
-            return False
-        # Must have unobstructed exterior access & not sit inside a recessed blind pocket
-        if _ray_hits_mesh_all(p_out + 0.05 * n_out, n_out, v_rel, f_outer, n_outer):
-            return False
-        if _is_blind_pocket_recess(p_out, n_out, dh.radius_mm, v_rel, f_outer, n_outer):
-            return False
+            return None
+        # Reject floating points strictly inside any cavity air
+        if dist_out > 1e-4:
+            for f_c, _ in inner_cavities:
+                if abs(_winding_number_point(d_rel, v_rel, f_c)) > 0.5:
+                    return None
+        # Must have unobstructed immediate exterior access & not sit inside a recessed blind pocket/slot
+        out_obs = _ray_hits_mesh_all(p_out + 0.05 * n_out, n_out, v_rel, f_outer, n_outer)
+        if out_obs and out_obs[0][0] <= 2.0 * dh.radius_mm:
+            return None
+        if _is_blind_pocket_recess(p_out, n_out, dh.radius_mm, v_rel, f_outer, n_hat, h_min_model, planarity_tol):
+            return None
 
         if dh.axis_lps is not None:
             d_bore = np.asarray(dh.axis_lps, dtype=np.float64)
             align = float(d_bore @ (-n_out))
             if abs(align) < 0.1:
-                return False
+                return None
             if align < 0.0:
                 d_bore = -d_bore
         else:
             d_bore = -n_out
 
-        # Trace inward from p_out through solid wall -> must pierce f_inner before hitting f_outer again
+        # Trace inward from p_out through solid wall -> find nearest pierced inner cavity before hitting f_outer again
         start = p_out + 1e-5 * d_bore
-        inner_hits = _ray_hits_mesh_all(start, d_bore, v_rel, f_inner, n_inner)
-        if not inner_hits:
-            return False
-        t_in = inner_hits[0][0]
+        best_cid: Optional[int] = None
+        best_t_in = math.inf
+        for cid, (f_c, n_c) in enumerate(inner_cavities):
+            c_hits = _ray_hits_mesh_all(start, d_bore, v_rel, f_c, n_c)
+            if c_hits and c_hits[0][0] < best_t_in:
+                best_t_in = c_hits[0][0]
+                best_cid = cid
+        if best_cid is None or not math.isfinite(best_t_in):
+            return None
         outer_hits = _ray_hits_mesh_all(start, d_bore, v_rel, f_outer, n_outer)
-        if outer_hits and outer_hits[0][0] <= t_in + 1e-6:
-            return False
-        if dh.depth_mm is not None and dh.depth_mm < t_in - 1e-6:
-            return False
-        # Verify mid-wall point is in solid resin and point just past t_in enters the hollow cavity
-        mid_pt = start + 0.5 * t_in * d_bore
-        past_pt = start + (t_in + min(0.05, 0.25 * t_in)) * d_bore
+        if outer_hits and outer_hits[0][0] <= best_t_in + 1e-6:
+            return None
+        if dh.depth_mm is not None and dh.depth_mm < best_t_in - 1e-6:
+            return None
+        # Verify mid-wall point is in solid resin and point just past best_t_in enters cavity best_cid
+        mid_pt = start + 0.5 * best_t_in * d_bore
+        past_pt = start + (best_t_in + min(0.05, 0.25 * best_t_in)) * d_bore
         if _winding_number_point(mid_pt, v_rel, f_outer) <= 0.5:
-            return False
-        if abs(_winding_number_point(mid_pt, v_rel, f_inner)) > 0.5:
-            return False
-        if abs(_winding_number_point(past_pt, v_rel, f_inner)) <= 0.5:
-            return False
-        return True
+            return None
+        for f_c, _ in inner_cavities:
+            if abs(_winding_number_point(mid_pt, v_rel, f_c)) > 0.5:
+                return None
+        if abs(_winding_number_point(past_pt, v_rel, inner_cavities[best_cid][0])) <= 0.5:
+            return None
+        return best_cid
 
     # Topology B: 1-component hollow shell with physical drain opening (e.g., hollow_print_model)
     in_solid = _winding_number_point(d_rel, v_rel, f_all) > 0.5
@@ -2050,25 +2236,50 @@ def _drain_connects_to_cavity(
         # Unobstructed exterior behind (-d_bore) & direct unobstructed line-of-sight into cavity (2 hits: ceiling + outer roof)
         if (not back_hits) and len(fwd_hits) == 2 and fwd_hits[0][2] < 0.0 and fwd_hits[1][2] > 0.0:
             t_ceil = fwd_hits[0][0]
-            mid_cav = d_rel + 0.5 * t_ceil * d_bore
-            u1, u2 = _inplane_basis(d_bore)
-            enclosed_sides = sum(
-                1 for ldir in (u1, -u1, u2, -u2) if _ray_hits_mesh_all(mid_cav, ldir, v_rel, f_all, n_all)
-            )
-            if enclosed_sides >= 3:
-                return True
+            if t_ceil > min_drain_r:
+                mid_cav = d_rel + 0.5 * t_ceil * d_bore
+                # P1-1R(b) + P1-3R(b): Exact 360-deg cavity enclosure + true physical bore clearance >= min_drain_r
+                if _angular_enclosure_rad(mid_cav, d_bore, v_rel, f_all) >= 2.0 * math.pi - 1e-3:
+                    s_end = max(min(t_ceil - 0.25 * min_drain_r, 0.75 * t_ceil), 0.5 * t_ceil)
+                    s_wall_hi = min(s_end, max(2.0 * measured_min_wall_mm, 2.0 * min_wall, 1.0))
+                    s_samples = np.unique(
+                        np.concatenate(
+                            [
+                                np.linspace(0.0, s_wall_hi, 17),
+                                np.linspace(0.0, s_end, 33),
+                            ]
+                        )
+                    )
+                    r_min = math.inf
+                    saw_slice = False
+                    for s_val in s_samples:
+                        r_s = _min_slice_radial_clearance(d_rel + float(s_val) * d_bore, d_bore, v_rel, f_all)
+                        if r_s is not None:
+                            saw_slice = True
+                            if r_s < r_min:
+                                r_min = r_s
+                    if saw_slice and math.isfinite(r_min) and r_min >= min_drain_r - 1e-6:
+                        return 0
+            # Physical through-opening at d_rel failed depth, 360-deg cavity enclosure, or bore clearance:
+            # fail closed immediately (do NOT fall through to planned-wall Sub-case B2 by snapping to the pinhole rim).
+            return None
 
     # Sub-case B2: Planned drain anchored directly on an uncut exterior wall of a 1-component hollow shell
     if dist_mesh <= anchor_tol:
-        if _ray_hits_mesh_all(p_surf + 0.05 * n_surf, n_surf, v_rel, f_all, n_all):
-            return False
-        if _is_blind_pocket_recess(p_surf, n_surf, dh.radius_mm, v_rel, f_all, n_all):
-            return False
+        # Ensure d_rel actually lies over solid uncut wall (not centered inside a narrow physical pinhole)
+        wall_check = _ray_hits_mesh_all(d_rel + 0.15 * n_surf, -n_surf, v_rel, f_all, n_all)
+        if (not wall_check) or wall_check[0][0] > anchor_tol + 0.15 + 1e-6 or wall_check[0][2] >= 0.0:
+            return None
+        out_obs = _ray_hits_mesh_all(p_surf + 0.05 * n_surf, n_surf, v_rel, f_all, n_all)
+        if out_obs and out_obs[0][0] <= 2.0 * dh.radius_mm:
+            return None
+        if _is_blind_pocket_recess(p_surf, n_surf, dh.radius_mm, v_rel, f_all, n_hat, h_min_model, planarity_tol):
+            return None
         if dh.axis_lps is not None:
             d_bore = np.asarray(dh.axis_lps, dtype=np.float64)
             align = float(d_bore @ (-n_surf))
             if abs(align) < 0.1:
-                return False
+                return None
             if align < 0.0:
                 d_bore = -d_bore
         else:
@@ -2078,11 +2289,17 @@ def _drain_connects_to_cavity(
         # Must exit wall into cavity (t_0, dot > 0), then cross cavity to far wall (t_1, dot < 0), then exit exterior (t_2)
         if len(fwd_hits) >= 3 and fwd_hits[0][2] > 0.0 and fwd_hits[1][2] < 0.0:
             t_wall = fwd_hits[0][0]
+            t_far = fwd_hits[1][0]
             if dh.depth_mm is not None and dh.depth_mm < t_wall - 1e-6:
-                return False
-            return True
+                return None
+            q_cav = start + 0.5 * (t_wall + t_far) * d_bore
+            if (
+                _winding_number_point(q_cav, v_rel, f_all) < 0.5
+                and _angular_enclosure_rad(q_cav, n_hat, v_rel, f_all) >= 2.0 * math.pi - 1e-3
+            ):
+                return 0
 
-    return False
+    return None
 
 
 def evaluate_hollow_print_readiness(
@@ -2188,15 +2405,15 @@ def evaluate_hollow_print_readiness(
     n_outer = face_normals[outer_idx]
 
     f_inner: Optional[np.ndarray] = None
-    n_inner: Optional[np.ndarray] = None
+    inner_cavities: List[Tuple[np.ndarray, np.ndarray]] = []
     if len(inner_comp_faces) >= 1:
-        for sub_in in inner_comp_faces:
+        for sub_in, comp_fi in zip(inner_comp_faces, inner_comp_idx):
             rep_pt = v_rel[int(sub_in[0, 0])]
             if _winding_number_point(rep_pt, v_rel, f_outer) <= 0.5:
                 raise PrintModelError("Inner cavity component is not strictly enclosed inside the outer shell")
+            inner_cavities.append((sub_in, face_normals[comp_fi]))
         inner_idx = np.concatenate(inner_comp_idx)
         f_inner = f[inner_idx]
-        n_inner = face_normals[inner_idx]
 
     # 1. Flat base planarity & build-plate contact area (mm^2)
     h_vert = v_rel @ n_hat
@@ -2220,7 +2437,7 @@ def evaluate_hollow_print_readiness(
     face_cent_h = centroids @ n_hat
     down_align = -(face_normals @ n_hat)
 
-    # P2-1: Identify ALL exterior base faces in the lower zone (including stepped & steeply warped bases >= 0.75)
+    # P2-1 + P1-2R: Identify ALL exterior base faces in the lower zone while excluding interior cavity ceilings
     if f_inner is not None:
         outer_mask = np.zeros(len(f), dtype=bool)
         outer_mask[outer_idx] = True
@@ -2231,13 +2448,51 @@ def evaluate_hollow_print_readiness(
         raw_cand = np.flatnonzero(
             (down_align >= _BASE_PATCH_COS_MIN) & (face_cent_h <= h_min_model + 0.5 * model_height + 1e-9)
         )
-        # Keep only exterior downward faces with unobstructed view down to the build plate (excludes cavity ceiling)
         kept: List[int] = []
-        for fi in raw_cand:
-            if float(face_cent_h[fi]) <= h_min_model + 1e-3 or not _ray_hits_mesh_all(
-                centroids[fi], -n_hat, v_rel, f, face_normals
-            ):
-                kept.append(int(fi))
+        if len(raw_cand) > 0:
+            # Partition raw_cand into vertex-connected patches so domed warped bases stay attached to h_min_model,
+            # while disconnected elevated interior cavity ceilings above a drain opening are excluded when 360-deg enclosed.
+            cand_faces = f[raw_cand]
+            v_to_c: Dict[int, List[int]] = {}
+            for li in range(len(cand_faces)):
+                for vi in (int(cand_faces[li, 0]), int(cand_faces[li, 1]), int(cand_faces[li, 2])):
+                    v_to_c.setdefault(vi, []).append(li)
+            visited_c = np.zeros(len(cand_faces), dtype=bool)
+            base_elev_guard = max(planarity_tol, 0.25)
+            for start_c in range(len(cand_faces)):
+                if visited_c[start_c]:
+                    continue
+                stack_c = [start_c]
+                visited_c[start_c] = True
+                comp_local: List[int] = []
+                while stack_c:
+                    cur_c = stack_c.pop()
+                    comp_local.append(cur_c)
+                    for vi in (int(cand_faces[cur_c, 0]), int(cand_faces[cur_c, 1]), int(cand_faces[cur_c, 2])):
+                        for nb_c in v_to_c[vi]:
+                            if not visited_c[nb_c]:
+                                visited_c[nb_c] = True
+                                stack_c.append(nb_c)
+                comp_global = raw_cand[np.asarray(comp_local, dtype=np.int64)]
+                comp_h_min = float(face_h[comp_global].min())
+                is_elevated_comp = comp_h_min > h_min_model + base_elev_guard
+                for fi_raw in comp_global:
+                    fi = int(fi_raw)
+                    fh = float(face_cent_h[fi])
+                    if fh <= h_min_model + 1e-3:
+                        kept.append(fi)
+                        continue
+                    if _ray_hits_mesh_all(centroids[fi], -n_hat, v_rel, f, face_normals):
+                        continue
+                    if is_elevated_comp:
+                        delta = min(0.5, 0.5 * (fh - h_min_model))
+                        q_below = centroids[fi] - delta * n_hat
+                        if (
+                            _winding_number_point(q_below, v_rel, f) < 0.5
+                            and _angular_enclosure_rad(q_below, n_hat, v_rel, f) >= 2.0 * math.pi - 1e-3
+                        ):
+                            continue
+                    kept.append(fi)
         base_cand = np.asarray(kept, dtype=np.int64)
     base_patch_idx = base_cand
 
@@ -2266,13 +2521,20 @@ def evaluate_hollow_print_readiness(
     base_planarity_ok = (base_face_count > 0) and (base_planarity_error_mm <= planarity_tol)
     base_contact_area_ok = (base_face_count > 0) and (base_contact_area_mm2 >= min_area)
 
-    # 2. P1-1(c): Exact non-blind-spot wall thickness
+    # 2. P1-1(c) + P1-1R(a): Exact non-blind-spot wall thickness (including inter-cavity septa if >= 2 cavities)
     if f_inner is not None:
         out_pts = _surface_sample_points(v_rel, f_outer)
         in_pts = _surface_sample_points(v_rel, f_inner)
         d_out_in = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, f_inner, out_pts))
         d_in_out = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, f_outer, in_pts))
         measured_min_wall_mm = min(d_out_in, d_in_out)
+        if len(inner_cavities) >= 2:
+            cav_pts = [_surface_sample_points(v_rel, fc) for fc, _ in inner_cavities]
+            for ca in range(len(inner_cavities)):
+                for cb in range(ca + 1, len(inner_cavities)):
+                    d_ab = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, inner_cavities[cb][0], cav_pts[ca]))
+                    d_ba = float(mesh_offset.min_unsigned_distance_to_mesh(v_rel, inner_cavities[ca][0], cav_pts[cb]))
+                    measured_min_wall_mm = min(measured_min_wall_mm, d_ab, d_ba)
     else:
         measured_min_wall_mm = _single_component_min_wall_thickness(v_rel, f, face_normals, cross)
     if not math.isfinite(measured_min_wall_mm) or measured_min_wall_mm <= 0.0:
@@ -2341,8 +2603,10 @@ def evaluate_hollow_print_readiness(
         )
     )
 
-    # 4. P1-2: True geometric suction-cup relief / drain-vent connectivity check
+    # 4. P1-2 + P1-3R + P2-1R: True geometric per-cavity suction-cup relief / drain-vent connectivity check
+    cavity_count = (len(inner_cavities) if len(inner_cavities) >= 1 else 1) if is_hollow else len(inner_cavities)
     valid_drains = 0
+    vented_cavity_ids: set[int] = set()
     drain_mount_overlaps = 0
     for dh in drains:
         d_rel = np.asarray(dh.center_lps, dtype=np.float64) - p0
@@ -2356,23 +2620,38 @@ def evaluate_hollow_print_readiness(
                 intersects_mount = True
         max_vent_h = min(h_max_model + 1e-9, max(min_wall + 2.0 * dh.radius_mm, 0.5 * model_height))
         near_base_height = (h_d >= -planarity_tol - 1e-9) and (h_d <= max_vent_h)
-        geom_connected = (
+        connected_cid = (
             _drain_connects_to_cavity(
-                dh, d_rel, v_rel, f, face_normals, f_outer, n_outer, f_inner, n_inner, n_hat, planarity_tol
+                dh,
+                d_rel,
+                v_rel,
+                f,
+                face_normals,
+                f_outer,
+                n_outer,
+                inner_cavities,
+                n_hat,
+                h_min_model,
+                planarity_tol,
+                min_drain_r,
+                min_wall,
+                measured_min_wall_mm,
             )
             if is_hollow
-            else False
+            else None
         )
         if (
             (not intersects_mount)
             and (dh.radius_mm >= min_drain_r)
             and near_base_height
-            and geom_connected
+            and (connected_cid is not None)
         ):
             valid_drains += 1
+            vented_cavity_ids.add(connected_cid)
 
+    vented_cavity_count = len(vented_cavity_ids)
     suction_cup_relief_ok = (
-        (valid_drains >= 1 and drain_mount_overlaps == 0)
+        (valid_drains >= 1 and vented_cavity_count == cavity_count and drain_mount_overlaps == 0)
         if is_hollow
         else (drain_mount_overlaps == 0)
     )
@@ -2406,6 +2685,8 @@ def evaluate_hollow_print_readiness(
         measured_min_wall_thickness_mm=measured_min_wall_mm,
         drain_hole_count=len(drains),
         valid_drain_hole_count=valid_drains,
+        cavity_count=cavity_count,
+        vented_cavity_count=vented_cavity_count,
         drain_mount_overlap_count=drain_mount_overlaps,
         articulator_mount_count=len(mounts),
         mount_overlap_pair_count=mount_overlap_pairs,
