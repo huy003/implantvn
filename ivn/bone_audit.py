@@ -250,7 +250,9 @@ MAX_ENVELOPE_ANGLES = 720
 MIN_ENVELOPE_DEPTHS = 1
 MAX_ENVELOPE_DEPTHS = 256
 MAX_ENVELOPE_PROBE_STEPS = 10_000
+MAX_ENVELOPE_TOTAL_SAMPLES = 2_000_000
 _EXPOSED_WALL_EPS_MM = 1e-9
+_WALL_BOUNDARY_TOL_MM = 1e-11
 
 
 def _strict_audit_real(value: Any, name: str, *, allow_zero: bool = False) -> float:
@@ -438,9 +440,13 @@ class PeriImplantBoneEnvelope:
 def evaluate_peri_implant_bone_envelope(
     implant_pose_lps: Any,
     *,
-    diameter_mm: float,
-    apical_diameter_mm: float,
-    length_mm: float,
+    diameter_mm: float | None = None,
+    apical_diameter_mm: float | None = None,
+    length_mm: float | None = None,
+    spec: Any = None,
+    collar_height_mm: float | None = None,
+    platform_diameter_mm: float | None = None,
+    apical_dome_height_mm: float | None = None,
     bone_mask: Any,
     bone_affine: Any,
     min_wall_thickness_mm: float,
@@ -454,20 +460,103 @@ def evaluate_peri_implant_bone_envelope(
 
     Implant local frame ``implant_pose_lps`` has platform origin at ``(0, 0, 0)``,
     platform->apex axis along ``+Z``, and orthogonal radial sectors ``+X``/``-X``/``+Y``/``-Y``.
-    Sampling uses continuous trilinear iso-0.5 crossing along outward radial rays so
-    results are deterministic and SE(3)-invariant (including ``||t|| = 1000 mm``).
+    When ``spec`` (:class:`ivn.catalog_select.ParametricImplantSpec`) or flared collar / apical
+    dome parameters are provided, uses the exact depth-varying outer radius ``radius_at_depth(z)``.
+    Radial stepping is automatically clamped to ``<= 0.5 * min_voxel_spacing_mm`` so sub-0.25 mm
+    high-resolution CBCT fenestrations cannot be stepped over, and total ray samples are capped
+    at :data:`MAX_ENVELOPE_TOTAL_SAMPLES` to prevent OOM allocation.
 
     Zero hardcoded clinical thresholds: ``min_wall_thickness_mm`` and ``max_probe_mm`` are
     mandatory caller inputs. Fails closed to ``status = "UNKNOWN"`` with
     ``requires_doctor_confirmation = True`` whenever ``mask_certified=False``, any ray
     exits the CBCT FOV before terminating outside bone, or ``bone_mask`` is empty.
     """
+    from .catalog_select import CatalogSelectError, ParametricImplantSpec
+
     pose = _validate_rigid_pose_lps(implant_pose_lps, name="implant_pose_lps")
-    d_cor = _strict_audit_real(diameter_mm, "diameter_mm", allow_zero=False)
-    d_api = _strict_audit_real(apical_diameter_mm, "apical_diameter_mm", allow_zero=False)
-    if d_api > d_cor:
-        raise BoneAuditError(f"apical_diameter_mm ({d_api}) must be <= diameter_mm ({d_cor})")
-    length = _strict_audit_real(length_mm, "length_mm", allow_zero=False)
+
+    resolved_spec: ParametricImplantSpec | None = None
+    if spec is not None:
+        if type(spec) is not ParametricImplantSpec:
+            raise BoneAuditError(f"spec must be exact ParametricImplantSpec, got {type(spec).__name__}")
+        try:
+            resolved_spec = ParametricImplantSpec(
+                diameter_mm=spec.diameter_mm,
+                apical_diameter_mm=spec.apical_diameter_mm,
+                length_mm=spec.length_mm,
+                collar_height_mm=spec.collar_height_mm,
+                platform_diameter_mm=spec.platform_diameter_mm,
+                apical_dome_height_mm=spec.apical_dome_height_mm,
+                catalog_ref=spec.catalog_ref,
+            )
+        except CatalogSelectError as exc:
+            raise BoneAuditError(f"invalid spec: {exc}") from exc
+        d_cor = float(resolved_spec.diameter_mm)
+        d_api = float(resolved_spec.apical_diameter_mm)
+        length = float(resolved_spec.length_mm)
+        if diameter_mm is not None:
+            d_chk = _strict_audit_real(diameter_mm, "diameter_mm", allow_zero=False)
+            if not math.isclose(d_chk, d_cor, rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("diameter_mm disagrees with spec.diameter_mm")
+        if apical_diameter_mm is not None:
+            da_chk = _strict_audit_real(apical_diameter_mm, "apical_diameter_mm", allow_zero=False)
+            if not math.isclose(da_chk, d_api, rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("apical_diameter_mm disagrees with spec.apical_diameter_mm")
+        if length_mm is not None:
+            l_chk = _strict_audit_real(length_mm, "length_mm", allow_zero=False)
+            if not math.isclose(l_chk, length, rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("length_mm disagrees with spec.length_mm")
+        if collar_height_mm is not None:
+            c_chk = _strict_audit_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+            if not math.isclose(c_chk, float(resolved_spec.collar_height_mm), rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("collar_height_mm disagrees with spec.collar_height_mm")
+        if platform_diameter_mm is not None:
+            p_chk = _strict_audit_real(platform_diameter_mm, "platform_diameter_mm", allow_zero=False)
+            spec_plat = (
+                float(resolved_spec.platform_diameter_mm)
+                if resolved_spec.platform_diameter_mm is not None
+                else d_cor
+            )
+            if not math.isclose(p_chk, spec_plat, rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("platform_diameter_mm disagrees with spec.platform_diameter_mm")
+        if apical_dome_height_mm is not None:
+            ad_chk = _strict_audit_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+            if not math.isclose(ad_chk, float(resolved_spec.apical_dome_height_mm), rel_tol=1e-9, abs_tol=1e-9):
+                raise BoneAuditError("apical_dome_height_mm disagrees with spec.apical_dome_height_mm")
+    else:
+        d_cor = _strict_audit_real(diameter_mm, "diameter_mm", allow_zero=False)
+        d_api = _strict_audit_real(apical_diameter_mm, "apical_diameter_mm", allow_zero=False)
+        if d_api > d_cor:
+            raise BoneAuditError(f"apical_diameter_mm ({d_api}) must be <= diameter_mm ({d_cor})")
+        length = _strict_audit_real(length_mm, "length_mm", allow_zero=False)
+        collar_h = (
+            0.0
+            if collar_height_mm is None
+            else _strict_audit_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+        )
+        dome_h = (
+            0.0
+            if apical_dome_height_mm is None
+            else _strict_audit_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+        )
+        plat_d = (
+            None
+            if platform_diameter_mm is None
+            else _strict_audit_real(platform_diameter_mm, "platform_diameter_mm", allow_zero=False)
+        )
+        if collar_h > 0.0 or plat_d is not None or dome_h > 0.0:
+            try:
+                resolved_spec = ParametricImplantSpec(
+                    diameter_mm=d_cor,
+                    apical_diameter_mm=d_api,
+                    length_mm=length,
+                    collar_height_mm=collar_h,
+                    platform_diameter_mm=plat_d,
+                    apical_dome_height_mm=dome_h,
+                )
+            except CatalogSelectError as exc:
+                raise BoneAuditError(f"invalid collar/platform/dome geometry: {exc}") from exc
+
     min_wall_req = _strict_audit_real(min_wall_thickness_mm, "min_wall_thickness_mm", allow_zero=False)
     max_probe = _strict_audit_real(max_probe_mm, "max_probe_mm", allow_zero=False)
     if max_probe < min_wall_req:
@@ -488,16 +577,40 @@ def evaluate_peri_implant_bone_envelope(
         raise BoneAuditError(
             f"max_probe_mm / step_mm ({step_ratio}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
         )
-    n_full = int(math.floor(step_ratio + 1e-9))
-    if n_full > MAX_ENVELOPE_PROBE_STEPS:
-        raise BoneAuditError(
-            f"probe step count ({n_full}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
-        )
     if type(mask_certified) is not bool:
         raise BoneAuditError(f"mask_certified must be bool, got {type(mask_certified).__name__}")
 
     mask_arr, affine = _validate_bone_mask_and_affine(bone_mask, bone_affine)
+    col_spacings = np.linalg.norm(affine[:3, :3], axis=0)
+    min_vox_spacing = float(np.min(col_spacings))
+    if not math.isfinite(min_vox_spacing) or min_vox_spacing <= 0.0:
+        raise BoneAuditError("bone_affine has non-positive voxel spacing")
+
+    # Clamp radial step <= 0.5 * min_voxel_spacing_mm so thin high-res CBCT fenestrations cannot be skipped.
+    eff_step = min(step, 0.5 * min_vox_spacing)
+    if eff_step > max_probe:
+        eff_step = max_probe
+    eff_ratio = max_probe / eff_step
+    if not math.isfinite(eff_ratio) or eff_ratio > float(MAX_ENVELOPE_PROBE_STEPS):
+        raise BoneAuditError(
+            f"effective max_probe_mm / step_mm ({eff_ratio}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
+    n_full = int(math.floor(eff_ratio + 1e-9))
+    if n_full > MAX_ENVELOPE_PROBE_STEPS:
+        raise BoneAuditError(
+            f"probe step count ({n_full}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
+    s_list = [k * eff_step for k in range(n_full + 1)]
+    if max_probe - s_list[-1] > 1e-9:
+        s_list.append(max_probe)
+    s_vals = np.asarray(s_list, dtype=np.float64)
+    n_steps = len(s_vals)
     total_rays = n_dep * n_ang
+    total_samples = total_rays * n_steps
+    if total_samples > MAX_ENVELOPE_TOTAL_SAMPLES:
+        raise BoneAuditError(
+            f"total ray samples ({n_dep}x{n_ang}x{n_steps}={total_samples}) exceeds cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
+        )
     angle_sector_ids = tuple(_sector_index_for_angle(i, n_ang) for i in range(n_ang))
 
     if not bool(mask_arr.any()):
@@ -534,7 +647,7 @@ def evaluate_peri_implant_bone_envelope(
             max_probe_mm=max_probe,
             n_angles=n_ang,
             n_depths=n_dep,
-            step_mm=step,
+            step_mm=eff_step,
             total_rays=total_rays,
             fov_truncated_rays=0,
             probe_saturated_rays=0,
@@ -546,17 +659,17 @@ def evaluate_peri_implant_bone_envelope(
 
     # Axial depths centered in n_dep equal bands along [0, length_mm] to avoid exact platform/apex face ambiguity.
     depths = ((np.arange(n_dep, dtype=np.float64) + 0.5) / float(n_dep)) * length
-    radii = 0.5 * d_cor + 0.5 * (d_api - d_cor) * (depths / length)
+    if resolved_spec is not None:
+        radii = np.asarray(
+            [resolved_spec.radius_at_depth(float(z)) for z in depths],
+            dtype=np.float64,
+        )
+    else:
+        radii = 0.5 * d_cor + 0.5 * (d_api - d_cor) * (depths / length)
 
     angles = (2.0 * math.pi / float(n_ang)) * np.arange(n_ang, dtype=np.float64)
     cos_a = np.cos(angles)
     sin_a = np.sin(angles)
-
-    s_list = [k * step for k in range(n_full + 1)]
-    if max_probe - s_list[-1] > 1e-9:
-        s_list.append(max_probe)
-    s_vals = np.asarray(s_list, dtype=np.float64)
-    n_steps = len(s_vals)
 
     # Local ray coordinates shape: (n_dep, n_ang, n_steps, 3)
     radial_dist = radii[:, None, None] + s_vals[None, None, :]
@@ -642,6 +755,7 @@ def evaluate_peri_implant_bone_envelope(
             else:
                 coronal_open = False
 
+    wall_tol = _WALL_BOUNDARY_TOL_MM * max(1.0, min_wall_req)
     sector_audits: list[PeriImplantSectorAudit] = []
     for sec_idx, sec_name in enumerate(SECTOR_NAMES):
         ang_cols = [i for i, s in enumerate(angle_sector_ids) if s == sec_idx]
@@ -671,7 +785,7 @@ def evaluate_peri_implant_bone_envelope(
             deh_f = float(np.count_nonzero(sec_deh) / ray_count)
             fen_f = float(np.count_nonzero(sec_fen) / ray_count)
             df_f = float(np.count_nonzero(sec_deh | sec_fen) / ray_count)
-            below_f = float(np.count_nonzero((sec_walls < min_wall_req) | sec_deh | sec_fen) / ray_count)
+            below_f = float(np.count_nonzero((sec_walls < min_wall_req - wall_tol) | sec_deh | sec_fen) / ray_count)
             sector_audits.append(
                 PeriImplantSectorAudit(
                     sector=sec_name,
@@ -710,13 +824,15 @@ def evaluate_peri_implant_bone_envelope(
         overall_deh = float(np.count_nonzero(dehiscence) / total_rays)
         overall_fen = float(np.count_nonzero(fenestration) / total_rays)
         overall_df = float(np.count_nonzero(dehiscence | fenestration) / total_rays)
-        overall_below = float(np.count_nonzero((walls < min_wall_req) | dehiscence | fenestration) / total_rays)
+        overall_below = float(
+            np.count_nonzero((walls < min_wall_req - wall_tol) | dehiscence | fenestration) / total_rays
+        )
 
     if unknown_reasons_list:
         status = "UNKNOWN"
     elif (
         overall_min is not None
-        and overall_min >= min_wall_req
+        and overall_min >= min_wall_req - wall_tol
         and overall_df == 0.0
         and overall_below == 0.0
     ):
@@ -737,7 +853,7 @@ def evaluate_peri_implant_bone_envelope(
         max_probe_mm=max_probe,
         n_angles=n_ang,
         n_depths=n_dep,
-        step_mm=step,
+        step_mm=eff_step,
         total_rays=total_rays,
         fov_truncated_rays=n_trunc_total,
         probe_saturated_rays=n_sat_total,

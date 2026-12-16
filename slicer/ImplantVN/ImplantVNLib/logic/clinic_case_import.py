@@ -163,11 +163,26 @@ def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
     token = uuid4().hex
     key = f"clinic_{jaw}_{token}"
     dest = rs.real_bundle_dir(key)
+    cal_prov_meta = vol.provenance.get("calibration_provenance")
+    meta_intensity_unit = vol.provenance["intensity_unit"]
+    if (
+        isinstance(cal_prov_meta, dict)
+        and cal_prov_meta.get("intensity_unit") == bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+        and (
+            bool(cal_prov_meta.get("is_cbct_device"))
+            or cal_prov_meta.get("reason_code") in (
+                "NON_ASCII_MANUFACTURER_UNVERIFIED",
+                "NON_CT_MODALITY",
+            )
+            or meta_intensity_unit == "HU"
+        )
+    ):
+        meta_intensity_unit = bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
     meta = {
         "jaw": jaw, "requested_fdi": requested, "frame": "CBCT_LPS",
         "dims_kji": list(vol.data.shape), "spacing_mm": list(vol.spacing),
         "gray_min": float(vol.data.min()), "gray_max": float(vol.data.max()),
-        "intensity_unit": vol.provenance["intensity_unit"], "source_kind": vol.provenance["source_kind"],
+        "intensity_unit": meta_intensity_unit, "source_kind": vol.provenance["source_kind"],
         "warnings": vol.provenance.get("warnings", []),
         "meshes": [{"name": mesh.name, "n_vertices": len(mesh.vertices_lps),
                     "n_faces": len(mesh.faces), "qc_ok": True, **frame}],
@@ -318,6 +333,10 @@ def dicom_geometry_qc_summary(
 
     was_reordered = _summary_strict_bool(qc.was_reordered, "was_reordered")
     was_reversed = _summary_strict_bool(qc.was_reversed, "was_reversed")
+    expected_reordered = qc.slice_order != tuple(range(n_slices))
+    expected_reversed = qc.slice_order == tuple(range(n_slices - 1, -1, -1))
+    if was_reordered is not expected_reordered or was_reversed is not expected_reversed:
+        raise ClinicImportError("Cờ was_reordered/was_reversed của DicomGeometryQC mâu thuẫn với slice_order.")
     rescale_present_all = _summary_strict_bool(qc.rescale_present_all_slices, "rescale_present_all_slices")
     if _summary_strict_bool(qc.right_handed_lps, "right_handed_lps") is not True:
         raise ClinicImportError("Cờ thuận tay phải LPS không hợp lệ.")
@@ -379,10 +398,12 @@ def dicom_geometry_qc_summary(
         )
         cal_is_cbct = _summary_strict_bool(calibration.is_cbct_device, "calibration.is_cbct_device")
         cal_phantom = _summary_strict_bool(calibration.phantom_calibrated, "calibration.phantom_calibrated")
-        _summary_strict_float(calibration.rescale_slope, "calibration.rescale_slope", strictly_positive=True)
-        _summary_strict_float(calibration.rescale_intercept, "calibration.rescale_intercept")
+        cal_slope = _summary_strict_float(
+            calibration.rescale_slope, "calibration.rescale_slope", strictly_positive=True
+        )
+        cal_icpt = _summary_strict_float(calibration.rescale_intercept, "calibration.rescale_intercept")
 
-        # Cross-validate calibration against DicomGeometryQC (reject modality/vendor/rescale_type conflict)
+        # Cross-validate calibration against DicomGeometryQC (reject modality/vendor/rescale_type/provenance conflict)
         if cal_modality != qc_modality:
             raise ClinicImportError(
                 "Vi phạm F06: modality của calibration xung đột với DicomGeometryQC."
@@ -395,6 +416,52 @@ def dicom_geometry_qc_summary(
             raise ClinicImportError(
                 "Vi phạm F06: rescale_type của calibration xung đột với DicomGeometryQC."
             )
+
+        # Unverified non-ASCII manufacturer cannot be upgraded to HU_calibrated_CT
+        if qc_reason == "NON_ASCII_MANUFACTURER_UNVERIFIED":
+            if (
+                cal_unit != bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED
+                or cal_allows_misch
+                or not cal_req_disc
+                or cal_reason != "NON_ASCII_MANUFACTURER_UNVERIFIED"
+            ):
+                raise ClinicImportError(
+                    "Vi phạm F06: không được nâng cấp nhà sản xuất non-ASCII chưa xác minh sang HU_calibrated_CT."
+                )
+
+        # Without explicit phantom calibration, calibration MUST NOT contradict DicomGeometryQC's F06 classification
+        if not cal_phantom:
+            if (
+                cal_unit != qc_unit
+                or cal_allows_misch != qc_allows_misch
+                or cal_req_disc != qc_req_disc
+                or cal_reason != qc_reason
+            ):
+                raise ClinicImportError(
+                    "Vi phạm F06: calibration không có hiệu chuẩn phantom mâu thuẫn với phân loại F06 của DicomGeometryQC."
+                )
+
+        # Cross-verify rescale slope/intercept consistency when non-default or non-phantom HU claim
+        cal_has_explicit_rescale = (
+            not math.isclose(cal_slope, 1.0, rel_tol=0.0, abs_tol=1e-9)
+            or not math.isclose(cal_icpt, 0.0, rel_tol=0.0, abs_tol=1e-9)
+        )
+        slope_tol = 1e-6 * max(1.0, abs(slope_min), abs(slope_max))
+        icpt_tol = 1e-6 * max(1.0, abs(icpt_min), abs(icpt_max))
+        if cal_has_explicit_rescale or (cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT and not cal_phantom):
+            if not (slope_min - slope_tol <= cal_slope <= slope_max + slope_tol):
+                raise ClinicImportError(
+                    "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                )
+            if not (icpt_min - icpt_tol <= cal_icpt <= icpt_max + icpt_tol):
+                raise ClinicImportError(
+                    "Vi phạm F06: rescale_intercept của calibration xung đột với DicomGeometryQC."
+                )
+        elif cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
+            if not (slope_min - slope_tol <= cal_slope <= slope_max + slope_tol):
+                raise ClinicImportError(
+                    "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                )
 
         if cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
             if (

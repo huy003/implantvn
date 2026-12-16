@@ -952,31 +952,36 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     )
 
     from ivn.bone_quality import (
+        INTENSITY_UNIT_GV_UNCALIBRATED,
         _is_cbct_modality_text,
         classify_intensity_calibration,
         detect_cbct_vendor_family,
     )
 
-    mfr_parts: list[str] = []
-    seen_mfr: set[str] = set()
+    slice_mfr_pairs: list[tuple[str | None, str | None]] = []
     slice_cal_mods: list[str | None] = []
     for _, ds in dss:
-        for tag in ("Manufacturer", "ManufacturerModelName"):
-            if tag in ds:
-                raw_v = ds[tag].value
-                parsed_v = _qc_strict_opt_str(raw_v, f"load_series.{tag}")
-                if parsed_v:
-                    for tok in parsed_v.split():
-                        if tok not in seen_mfr:
-                            seen_mfr.add(tok)
-                            mfr_parts.append(tok)
+        raw_mfr = (
+            _qc_strict_opt_str(ds["Manufacturer"].value, "load_series.Manufacturer")
+            if "Manufacturer" in ds
+            else None
+        )
+        raw_mdl = (
+            _qc_strict_opt_str(ds["ManufacturerModelName"].value, "load_series.ManufacturerModelName")
+            if "ManufacturerModelName" in ds
+            else None
+        )
+        slice_mfr_pairs.append((
+            raw_mfr.strip() if (raw_mfr is not None and raw_mfr.strip()) else None,
+            raw_mdl.strip() if (raw_mdl is not None and raw_mdl.strip()) else None,
+        ))
         if "Modality" in ds:
             mod_v = _qc_strict_opt_str(ds["Modality"].value, "load_series.Modality")
             slice_cal_mods.append(mod_v.strip() if (mod_v is not None and mod_v.strip()) else None)
         else:
             slice_cal_mods.append(None)
 
-    mfr_joined = " ".join(mfr_parts) if mfr_parts else None
+    mfr_joined = _canonical_vendor_text(slice_mfr_pairs)
     present_cal_mods = [m for m in slice_cal_mods if m is not None]
     if any(_is_cbct_modality_text(m) for m in present_cal_mods):
         cal_modality = "CBCT"
@@ -998,6 +1003,16 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
         rescale_intercept=float(min(icpts)),
     )
     vendor_family = detect_cbct_vendor_family(mfr_joined)
+    if (
+        cal_prov.is_cbct_device
+        or cal_prov.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED"
+        or (cal_prov.reason_code == "NON_CT_MODALITY" and unit == "HU")
+    ):
+        unit = INTENSITY_UNIT_GV_UNCALIBRATED
+        basis = (
+            f"CBCT/thiết bị chưa xác minh hiệu chuẩn ({cal_prov.vendor_family}, "
+            f"{cal_prov.reason_code}); giá trị xám chưa hiệu chuẩn HU"
+        )
 
     return Volume(
         data=data,
@@ -1142,21 +1157,38 @@ def _qc_strict_opt_str(value: Any, name: str, *, allow_multi: bool = True) -> st
     if type(value) is str:
         return value
     if allow_multi and isinstance(value, (MultiValue, list, tuple)):
-        seen: set[str] = set()
-        uniq: list[str] = []
+        parts: list[str] = []
         for idx, elem in enumerate(value):
             if type(elem) is not str:
                 raise DicomError(
                     f"{name}[{idx}]: phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(elem).__name__}"
                 )
             tok = elem.strip()
-            if tok and tok not in seen:
-                seen.add(tok)
-                uniq.append(tok)
-        return " ".join(uniq)
+            if tok:
+                parts.append(tok)
+        return " ".join(parts)
     raise DicomError(
         f"{name}: phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(value).__name__}"
     )
+
+
+def _canonical_vendor_text(
+    slice_mfr_pairs: Sequence[tuple[str | None, str | None]],
+) -> str | None:
+    """Combine deduplicated whole Manufacturer/ManufacturerModelName phrases without splitting tokens.
+
+    Preserves repeated vendor prefixes across tags (e.g. ``Manufacturer="CS Imaging"`` +
+    ``ManufacturerModelName="CS 8100"`` -> ``"CS Imaging CS 8100"``) so Carestream model
+    classification is identical between ``load_series`` and ``inspect_dicom_geometry_and_calibration``.
+    """
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for mfr_i, mdl_i in slice_mfr_pairs:
+        for text_part in (mfr_i, mdl_i):
+            if text_part and text_part not in seen:
+                seen.add(text_part)
+                phrases.append(text_part)
+    return " ".join(phrases) if phrases else None
 
 
 def _qc_strict_affine4x4(
@@ -1353,6 +1385,21 @@ def extract_dicom_slice_headers(headers_or_slices: Any) -> list[dict[str, Any]]:
         if isinstance(item, pydicom.Dataset):
             if "PerFrameFunctionalGroupsSequence" in item:
                 raise DicomError(f"slice[{idx}]: không trộn lẫn file multi-frame trong chuỗi nhiều file")
+            if "NumberOfFrames" in item:
+                try:
+                    nf_raw = item["NumberOfFrames"].value
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DicomError(f"slice[{idx}].NumberOfFrames không đọc được giá trị hợp lệ") from exc
+                if not _is_empty_optional_ds_value(nf_raw):
+                    nf_f = _qc_strict_float(nf_raw, f"slice[{idx}].NumberOfFrames", strictly_positive=True)
+                    try:
+                        nf_int = int(nf_f)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise DicomError(f"slice[{idx}].NumberOfFrames không hợp lệ: {nf_raw!r}") from exc
+                    if nf_int != nf_f or nf_int > 1:
+                        raise DicomError(
+                            f"slice[{idx}]: phát hiện multi-frame (NumberOfFrames={nf_raw!r}) trong chuỗi nhiều file"
+                        )
             for kw in _QC_HEADER_KEYS:
                 if kw in item:
                     raw_val = item[kw].value
@@ -1363,10 +1410,36 @@ def extract_dicom_slice_headers(headers_or_slices: Any) -> list[dict[str, Any]]:
                     else:
                         hdr[kw] = raw_val
         elif isinstance(item, Mapping):
+            if "PerFrameFunctionalGroupsSequence" in item and item["PerFrameFunctionalGroupsSequence"] is not None:
+                raise DicomError(f"slice[{idx}]: không trộn lẫn multi-frame trong chuỗi nhiều lát cắt")
+            if "NumberOfFrames" in item and not _is_empty_optional_ds_value(item["NumberOfFrames"]):
+                nf_raw = item["NumberOfFrames"]
+                nf_f = _qc_strict_float(nf_raw, f"slice[{idx}].NumberOfFrames", strictly_positive=True)
+                try:
+                    nf_int = int(nf_f)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DicomError(f"slice[{idx}].NumberOfFrames không hợp lệ: {nf_raw!r}") from exc
+                if nf_int != nf_f or nf_int > 1:
+                    raise DicomError(
+                        f"slice[{idx}]: phát hiện multi-frame (NumberOfFrames={nf_raw!r}) trong chuỗi nhiều lát cắt"
+                    )
             for kw in _QC_HEADER_KEYS:
                 if kw in item:
                     hdr[kw] = item[kw]
         elif item is not None and not isinstance(item, (str, bytes, bytearray, bool, np.bool_, int, float)):
+            if getattr(item, "PerFrameFunctionalGroupsSequence", None) is not None:
+                raise DicomError(f"slice[{idx}]: không trộn lẫn multi-frame trong chuỗi nhiều lát cắt")
+            nf_attr = getattr(item, "NumberOfFrames", None)
+            if not _is_empty_optional_ds_value(nf_attr):
+                nf_f = _qc_strict_float(nf_attr, f"slice[{idx}].NumberOfFrames", strictly_positive=True)
+                try:
+                    nf_int = int(nf_f)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DicomError(f"slice[{idx}].NumberOfFrames không hợp lệ: {nf_attr!r}") from exc
+                if nf_int != nf_f or nf_int > 1:
+                    raise DicomError(
+                        f"slice[{idx}]: phát hiện multi-frame (NumberOfFrames={nf_attr!r}) trong chuỗi nhiều lát cắt"
+                    )
             found_any = False
             for kw in _QC_HEADER_KEYS:
                 if hasattr(item, kw):
@@ -1464,6 +1537,13 @@ def validate_dicom_geometry_qc(qc: DicomGeometryQC) -> dict[str, Any]:
         raise DicomError("right_handed_lps bắt buộc phải True")
     if qc.requires_doctor_confirmation is not True:
         raise DicomError("requires_doctor_confirmation bắt buộc phải True")
+
+    expected_reordered = qc.slice_order != tuple(range(n_sl))
+    expected_reversed = qc.slice_order == tuple(range(n_sl - 1, -1, -1))
+    if qc.was_reordered is not expected_reordered:
+        raise DicomError("was_reordered mâu thuẫn với slice_order thực tế")
+    if qc.was_reversed is not expected_reversed:
+        raise DicomError("was_reversed mâu thuẫn với slice_order thực tế")
 
     mod = _qc_strict_opt_str(qc.modality, "modality", allow_multi=False)
     if mod is None or mod not in ALLOWED_CALIBRATION_MODALITIES:
@@ -1875,15 +1955,8 @@ def inspect_dicom_geometry_and_calibration(
         effective_rt = None
 
     # Deduplicated, canonically ordered Manufacturer + ManufacturerModelName across all slices
-    mfr_tokens: list[str] = []
-    seen_mfr_tokens: set[str] = set()
-    for orig_idx in slice_order:
-        mfr_i, mdl_i = slice_mfr_pairs[orig_idx]
-        for text_part in (mfr_i, mdl_i):
-            if text_part and text_part not in seen_mfr_tokens:
-                seen_mfr_tokens.add(text_part)
-                mfr_tokens.append(text_part)
-    effective_mfr = " ".join(mfr_tokens) if mfr_tokens else None
+    ordered_mfr_pairs = [slice_mfr_pairs[orig_idx] for orig_idx in slice_order]
+    effective_mfr = _canonical_vendor_text(ordered_mfr_pairs)
     try:
         cal = classify_intensity_calibration(
             modality=effective_modality,

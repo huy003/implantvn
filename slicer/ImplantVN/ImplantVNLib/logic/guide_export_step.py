@@ -1,7 +1,7 @@
 """Step 7 adapter for research guide export, importable outside Slicer."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields as dc_fields, replace
 import json
 import math
 from time import perf_counter
@@ -20,6 +20,9 @@ from ivn.guide import (
     GuideError,
     SleevePlacement,
     SleeveSpec,
+    _CLEARANCE_TOL_MM,
+    _seg_seg_dist_rel,
+    _validate_pin_runtime,
     evaluate_fixation_pin_clearances,
     place_sleeve,
 )
@@ -867,7 +870,7 @@ def register_guide_export_step(session: Any) -> GuideExportStep:
     return step
 
 
-_PIN_TARGET_KINDS = ("implant", "pin", "sleeve", "canal", "bone_engagement")
+_PIN_TARGET_KINDS = ("implant", "pin", "sleeve", "canal", "root", "bone_engagement")
 _PIN_ITEM_STATUSES = ("PASS", "BELOW_THRESHOLD", "COLLISION", "INSUFFICIENT_BONE", "UNKNOWN")
 _PIN_OVERALL_STATUSES = ("PASS", "FAIL", "COLLISION", "UNKNOWN")
 _DIAG_CLEARANCE_TOL_MM = 1e-12
@@ -922,10 +925,12 @@ def evaluate_guide_fixation_pins(
     implants: Sequence[ImplantPlan] = (),
     sleeves: Sequence[Any] = (),
     canal_polylines: Sequence[Any] = (),
+    root_targets: Sequence[Any] = (),
     min_pin_to_implant_mm: float,
     min_pin_to_pin_mm: float,
     min_pin_to_canal_mm: float,
     min_pin_to_sleeve_mm: float,
+    min_pin_to_root_clearance_mm: Optional[float] = None,
     min_bone_engagement_mm: Optional[float] = None,
     bone_mask: Any = None,
     bone_affine: Any = None,
@@ -962,10 +967,12 @@ def evaluate_guide_fixation_pins(
             implants=implants,
             sleeves=tuple(resolved_sleeves),
             canal_polylines=canal_polylines,
+            root_targets=root_targets,
             min_pin_to_implant_mm=min_pin_to_implant_mm,
             min_pin_to_pin_mm=min_pin_to_pin_mm,
             min_pin_to_canal_mm=min_pin_to_canal_mm,
             min_pin_to_sleeve_mm=min_pin_to_sleeve_mm,
+            min_pin_to_root_clearance_mm=min_pin_to_root_clearance_mm,
             min_bone_engagement_mm=min_bone_engagement_mm,
             bone_mask=bone_mask,
             bone_affine=bone_affine,
@@ -986,6 +993,9 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
     """
     if type(report) is not FixationPinClearanceReport:
         raise GuidePipelineError("report phải là đúng kiểu FixationPinClearanceReport")
+    expected_rep_keys = {f.name for f in dc_fields(FixationPinClearanceReport) if f.init}
+    if set(object.__getattribute__(report, "__dict__").keys()) != expected_rep_keys:
+        raise GuidePipelineError("report chứa thuộc tính lạ hoặc bị ghi đè phương thức")
 
     frame = _strict_diag_str(report.frame, "report.frame", allowed=("CBCT_LPS",))
     prov = _strict_diag_str(report.provenance_status, "report.provenance_status", allowed=("ESTIMATED",))
@@ -1001,16 +1011,42 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
 
     if type(report.pins) is not tuple or not report.pins:
         raise GuidePipelineError("report.pins phải là tuple không rỗng")
+    expected_pin_keys = {f.name for f in dc_fields(FixationPinSpec)}
     pin_index_map: dict[str, int] = {}
+    parsed_pins_diag: list[tuple[str, np.ndarray, np.ndarray, float, float]] = []
     for idx, pin in enumerate(report.pins):
         if type(pin) is not FixationPinSpec:
             raise GuidePipelineError(f"report.pins[{idx}] phải là đúng kiểu FixationPinSpec")
+        if set(object.__getattribute__(pin, "__dict__").keys()) != expected_pin_keys:
+            raise GuidePipelineError(f"report.pins[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
         pid = _strict_diag_id(pin.pin_id, f"report.pins[{idx}].pin_id", forbid_slashes=True)
         if pid in pin_index_map:
             raise GuidePipelineError("report.pins chứa pin_id trùng lặp")
         if pin.catalog_ref is not None:
             _strict_diag_id(pin.catalog_ref, f"report.pins[{idx}].catalog_ref")
+        try:
+            parsed_pins_diag.append(_validate_pin_runtime(pin, idx))
+        except GuideError as exc:
+            raise GuidePipelineError(f"report.pins[{idx}] hình học không hợp lệ: {exc}") from exc
         pin_index_map[pid] = idx
+
+    expected_pin_pairs: dict[frozenset[str], tuple[float, float]] = {}
+    for i in range(len(parsed_pins_diag)):
+        pid_a, a_entry, a_axis, a_rad, a_len = parsed_pins_diag[i]
+        a_vec = a_len * a_axis
+        for j in range(i + 1, len(parsed_pins_diag)):
+            pid_b, b_entry, b_axis, b_rad, b_len = parsed_pins_diag[j]
+            b_vec = b_len * b_axis
+            try:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    r_vec = a_entry - b_entry
+                c_dist = _seg_seg_dist_rel(r_vec, a_vec, b_vec)
+            except GuideError as exc:
+                raise GuidePipelineError(f"Không tính lại được khoảng cách cặp chốt: {exc}") from exc
+            clr_val = c_dist - a_rad - b_rad
+            if -_CLEARANCE_TOL_MM <= clr_val < 0.0:
+                clr_val = 0.0
+            expected_pin_pairs[frozenset((pid_a, pid_b))] = (float(c_dist), float(clr_val))
 
     if type(report.items) is not tuple:
         raise GuidePipelineError("report.items phải là đúng kiểu tuple")
@@ -1024,6 +1060,9 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
         "min_pin_to_pin_mm": _strict_diag_float(report.min_pin_to_pin_mm, "min_pin_to_pin_mm", non_negative=True),
         "min_pin_to_canal_mm": _strict_diag_float(report.min_pin_to_canal_mm, "min_pin_to_canal_mm", non_negative=True),
         "min_pin_to_sleeve_mm": _strict_diag_float(report.min_pin_to_sleeve_mm, "min_pin_to_sleeve_mm", non_negative=True),
+        "min_pin_to_root_clearance_mm": _strict_diag_float(
+            report.min_pin_to_root_clearance_mm, "min_pin_to_root_clearance_mm", allow_none=True, non_negative=True,
+        ),
         "min_bone_engagement_mm": _strict_diag_float(
             report.min_bone_engagement_mm, "min_bone_engagement_mm", allow_none=True, non_negative=True,
         ),
@@ -1033,9 +1072,12 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
         "pin": thresholds_mm["min_pin_to_pin_mm"],
         "sleeve": thresholds_mm["min_pin_to_sleeve_mm"],
         "canal": thresholds_mm["min_pin_to_canal_mm"],
+        "root": thresholds_mm["min_pin_to_root_clearance_mm"],
         "bone_engagement": thresholds_mm["min_bone_engagement_mm"],
     }
 
+    expected_item_keys = {f.name for f in dc_fields(FixationPinClearanceItem)}
+    seen_pin_pairs: set[frozenset[str]] = set()
     counts_by_kind = {k: 0 for k in _PIN_TARGET_KINDS}
     counts_by_status = {s: 0 for s in _PIN_ITEM_STATUSES}
     clearances_by_kind: dict[str, list[Optional[float]]] = {k: [] for k in _PIN_TARGET_KINDS}
@@ -1043,6 +1085,8 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
     for idx, it in enumerate(report.items):
         if type(it) is not FixationPinClearanceItem:
             raise GuidePipelineError(f"report.items[{idx}] phải là đúng kiểu FixationPinClearanceItem")
+        if set(object.__getattribute__(it, "__dict__").keys()) != expected_item_keys:
+            raise GuidePipelineError(f"report.items[{idx}] chứa thuộc tính lạ hoặc bị ghi đè")
         pid = _strict_diag_id(it.pin_id, f"report.items[{idx}].pin_id", forbid_slashes=True)
         if pid not in pin_index_map:
             raise GuidePipelineError(f"report.items[{idx}].pin_id không thuộc danh sách chốt")
@@ -1071,6 +1115,21 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
         )
         if kind == "bone_engagement" and cdist is not None:
             raise GuidePipelineError(f"report.items[{idx}]: bone_engagement không được mang centerline_distance_mm")
+        if kind == "pin":
+            pair_key = frozenset((pid, tid))
+            if pair_key in seen_pin_pairs or pair_key not in expected_pin_pairs:
+                raise GuidePipelineError(f"report.items[{idx}]: cặp chốt trùng lặp hoặc không hợp lệ")
+            seen_pin_pairs.add(pair_key)
+            exp_cdist, exp_clr = expected_pin_pairs[pair_key]
+            if (
+                clr is None
+                or cdist is None
+                or abs(cdist - exp_cdist) > 1e-6 * max(1.0, abs(exp_cdist))
+                or abs(clr - exp_clr) > 1e-6 * max(1.0, abs(exp_clr))
+            ):
+                raise GuidePipelineError(
+                    f"report.items[{idx}]: khoảng cách cặp chốt không khớp hình học thực của report.pins"
+                )
 
         # Kiểm chéo nghiêm ngặt status, passed và margin_mm theo (target_kind, clearance_mm, threshold_mm).
         if clr is None:
@@ -1123,11 +1182,15 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
             "status": item_status,
         })
 
+    if seen_pin_pairs != set(expected_pin_pairs.keys()):
+        raise GuidePipelineError("report.items thiếu kiểm tra khoảng cách cặp chốt so với report.pins")
+
     min_clearances_mm = {
         "implant": _strict_diag_float(report.min_implant_clearance_mm, "min_implant_clearance_mm", allow_none=True),
         "pin": _strict_diag_float(report.min_pin_clearance_mm, "min_pin_clearance_mm", allow_none=True),
         "sleeve": _strict_diag_float(report.min_sleeve_clearance_mm, "min_sleeve_clearance_mm", allow_none=True),
         "canal": _strict_diag_float(report.min_canal_clearance_mm, "min_canal_clearance_mm", allow_none=True),
+        "root": _strict_diag_float(report.min_root_clearance_mm, "min_root_clearance_mm", allow_none=True),
         "bone_engagement": _strict_diag_float(
             report.min_measured_bone_engagement_mm,
             "min_measured_bone_engagement_mm",
@@ -1147,8 +1210,9 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
                 raise GuidePipelineError(f"min_{kind}_clearance_mm không khớp giá trị nhỏ nhất của items")
 
     expected_collision = counts_by_status["COLLISION"] > 0
-    expected_unknown = counts_by_status["UNKNOWN"] > 0
-    expected_passed = (not expected_unknown) and (counts_by_status["PASS"] == len(diag_items))
+    no_evaluated_items = len(diag_items) == 0
+    expected_unknown = no_evaluated_items or (counts_by_status["UNKNOWN"] > 0)
+    expected_passed = (not no_evaluated_items) and (not expected_unknown) and (counts_by_status["PASS"] == len(diag_items))
     expected_overall = (
         "COLLISION" if expected_collision else ("UNKNOWN" if expected_unknown else ("PASS" if expected_passed else "FAIL"))
     )

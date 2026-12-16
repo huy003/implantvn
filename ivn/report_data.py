@@ -28,7 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from ivn.bone_quality import GRAY_VALUE_LABEL, reject_quantitative_density
+from ivn.bone_quality import BoneQualityError, GRAY_VALUE_LABEL, reject_quantitative_density
 from ivn.decision.constraints import check as _check_constraint
 from ivn.decision.model import Constraint, DecisionError
 
@@ -1861,9 +1861,21 @@ _KIN_PHI_PHONE_DOMESTIC_RES = (
 _KIN_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _KIN_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _KIN_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[\W_])"
+    r"(?:other[\s_-]*patient[\s_-]*ids?|"
+    r"patient(?:[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))?|"
+    r"benh[\s_-]*nhan|ho[\s_-]*(?:va[\s_-]*)?ten|"
+    r"ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|"
+    r"dob|bn|mrn|cccd|cmnd|sdt)[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
+_KIN_PHI_DICOM_PATIENT_TOKEN_RE = re.compile(
+    r"(?:other[\s_-]*patient[\s_-]*ids?|"
+    r"patient[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))"
+    r"(?=$|[\W_0-9])",
+    re.IGNORECASE,
+)
+_KIN_PHI_DIGIT_RUN_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s_.-]?\d){8,}(?!\d)")
 # Character-class path regexes avoid triggering portability static path scanners.
 _KIN_PHI_USER_PATH_RE = re.compile(
     r"(?:"
@@ -1940,7 +1952,9 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_KIN_PHI_DASH_MAP)
-    if _KIN_PHI_PATIENT_MARKER_RE.search(cleaned):
+    folded = unicodedata.normalize("NFD", cleaned).replace("đ", "d").replace("Đ", "D")
+    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
+    if _KIN_PHI_PATIENT_MARKER_RE.search(folded) or _KIN_PHI_DICOM_PATIENT_TOKEN_RE.search(folded):
         return "nhãn định danh bệnh nhân"
     if _KIN_PHI_USER_PATH_RE.search(cleaned):
         return "đường dẫn người dùng"
@@ -1971,6 +1985,10 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     for m in _KIN_PHI_ID_RUN_RE.finditer(cleaned):
         if not _kin_looks_like_compact_ts(m.group(0)):
             return "số định danh 9–12 chữ số (CCCD/CMND)"
+    for m in _KIN_PHI_DIGIT_RUN_SEP_RE.finditer(cleaned):
+        digits_only = "".join(ch for ch in m.group(0) if ch.isdigit())
+        if len(digits_only) >= 9 and not _kin_looks_like_compact_ts(digits_only):
+            return "số định danh/điện thoại (>=9 chữ số)"
     return None
 
 
@@ -2019,8 +2037,14 @@ def _extract_plain_str_strict(value: Any, *, field: str) -> str:
             raise ValueError(
                 f"Từ chối trường '{field}': phát hiện dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị"
             )
-        reject_quantitative_density(cand, _path=field)
+        try:
+            reject_quantitative_density(cand, _path=field)
+        except BoneQualityError:
+            raise BoneQualityError(
+                f"Từ chối trường '{field}': phát hiện chỉ số mật độ định lượng bị cấm (F06); không lặp lại giá trị"
+            ) from None
         norm_cand = unicodedata.normalize("NFKC", cand)
+        norm_cand = "".join(ch for ch in norm_cand if unicodedata.category(ch) != "Cf")
         if _FORBIDDEN_DISPLAY_LITERAL_RE.search(norm_cand):
             raise ValueError(f"Trường '{field}' chứa literal bị cấm (nan/inf/bool)")
 
@@ -2115,7 +2139,12 @@ def _coerce_kinematics_entry(raw: Any, idx: int) -> Tuple[Any, str]:
         plain_map: Dict[str, Any] = {}
         for k, v in raw.items():
             clean_k = _extract_plain_str_strict(k, field=f"kinematics_list[{idx}].key")
-            reject_quantitative_density({clean_k: ""}, _path=f"kinematics_list[{idx}].?")
+            try:
+                reject_quantitative_density({clean_k: ""}, _path=f"kinematics_list[{idx}].?")
+            except BoneQualityError:
+                raise BoneQualityError(
+                    f"Từ chối khóa tại kinematics_list[{idx}]: phát hiện khóa mật độ định lượng bị cấm (F06); không lặp lại giá trị"
+                ) from None
             if type(k) is not str:
                 raise ValueError(f"kinematics_list[{idx}] chỉ chấp nhận khóa kiểu str thuần")
             if clean_k in plain_map:
