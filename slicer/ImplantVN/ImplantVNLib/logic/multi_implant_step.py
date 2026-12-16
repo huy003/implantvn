@@ -2,20 +2,30 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as _dc_fields, replace
+from fractions import Fraction
+import json
 import math
+import re
 from threading import Event
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import unicodedata
 
 import numpy as np
 
 from ivn import frames, planner, real_setup, safety_link
-from ivn.bridge import BridgeCollisionSettings, BridgeDesign, BridgeSupport
+from ivn.bone_quality import reject_quantitative_density
+from ivn.bridge import (
+    BridgeCollisionSettings,
+    BridgeConnectorBiomechanics,
+    BridgeDesign,
+    BridgeSupport,
+)
 from ivn.canal import CanalPath
 from ivn.catalog import HandpiecePreset, review_catalog
 from ivn.crown import CollisionSettings, VirtualCrownSpec, generate_virtual_crown
 from ivn.crown_eval import CrownEvalConfig
-from ivn.crown_tibase import load_crown_tibase_params
+from ivn.crown_tibase import TiBaseSeatingQC, load_crown_tibase_params
 from ivn.decision.model import DecisionError
 from ivn.fdi_assign import _ARCH_FDI
 from ivn.geom.grid import GeometryError, LabelMap
@@ -452,3 +462,598 @@ def describe(result):
                      f"nướu {mm(b.gingival_gap_mm)} · đối {mm(b.occlusal_gap_mm)}")
         lines.extend(f"R{c.sites[0]}–R{c.sites[1]} · {c.area_mm2:.2f} mm²" for c in b.connectors)
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# V2-91 (BSP-M7-04/05): Tamper-proof, PHI-free Bridge & Ti-Base Biomechanics Summary
+# ---------------------------------------------------------------------------
+
+_SUM_MAX_ITEMS = 1024
+_SUM_BRIDGE_FIELDS = frozenset(f.name for f in _dc_fields(BridgeConnectorBiomechanics))
+_SUM_TIBASE_FIELDS = frozenset(f.name for f in _dc_fields(TiBaseSeatingQC))
+_SUM_DISCLAIMER = "ESTIMATED · RESEARCH ONLY — cần bác sĩ kiểm tra và xác nhận lâm sàng."
+
+_SUM_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_SUM_PHI_MASK_RES = (
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    re.compile(
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
+    ),
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_SUM_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_SUM_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
+_SUM_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_SUM_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _SUM_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_SUM_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _SUM_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _SUM_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_SUM_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_SUM_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_SUM_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob"
+    r"|bn|mrn|cccd|cmnd|s[dđ]t"
+    r")\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character classes prevent false positives in static portability path scanners.
+_SUM_PHI_USER_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r")",
+    re.IGNORECASE,
+)
+_SUM_PHI_PATH_TOKEN_RE = re.compile(
+    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    re.IGNORECASE,
+)
+_SUM_FORBIDDEN_LITERAL_RE = re.compile(
+    r"\b(?:nan|inf|infinity|true|false|none|null)\b",
+    re.IGNORECASE,
+)
+_SUM_PHI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _sum_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _sum_phi_kind(text: str) -> Optional[str]:
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_SUM_PHI_DASH_MAP)
+    if _SUM_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "patient_marker"
+    if _SUM_PHI_USER_PATH_RE.search(cleaned):
+        return "user_path"
+    if _SUM_PHI_PATH_TOKEN_RE.search(cleaned):
+        return "path_token"
+    for m in _SUM_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _SUM_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _SUM_PHI_PHONE_CONTIGUOUS_RES):
+        return "phone"
+    for rx in _SUM_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "phone"
+    for rx in _SUM_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "phone"
+    if _SUM_PHI_ID_GROUPED_RE.search(cleaned):
+        return "national_id"
+    for m in _SUM_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _sum_looks_like_compact_ts(m.group(0)):
+            return "national_id"
+    return None
+
+
+def _sum_validate_plain_id(value: Any, field_name: str) -> str:
+    if type(value) is not str:
+        raise ValueError(f"{field_name} must be an exact plain str")
+    if not value.strip() or len(value) > 128:
+        raise ValueError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} contains disallowed control characters")
+    phi_kind = _sum_phi_kind(value)
+    if phi_kind is not None:
+        raise ValueError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
+    norm = unicodedata.normalize("NFKC", value)
+    if _SUM_FORBIDDEN_LITERAL_RE.search(norm):
+        raise ValueError(f"{field_name} contains forbidden literal token")
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except Exception as exc:
+        raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    return value
+
+
+def _sum_require_finite_float(
+    val: Any,
+    label: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> float:
+    if type(val) is not float or not math.isfinite(val):
+        raise ValueError(f"{label} must be a finite float")
+    if not allow_negative and val < 0.0:
+        raise ValueError(f"{label} must be non-negative")
+    if not allow_zero and val == 0.0:
+        raise ValueError(f"{label} must be strictly positive")
+    return val
+
+
+def _sum_unpack_qc_items(raw: Any, expected_cls: type, label: str) -> List[Any]:
+    if raw is None:
+        return []
+    if type(raw) is expected_cls:
+        return [raw]
+    if type(raw) in (list, tuple):
+        if len(raw) == 0:
+            raise ValueError(f"{label} must not be an empty sequence (pass None if omitted)")
+        if len(raw) > _SUM_MAX_ITEMS:
+            raise ValueError(f"{label} exceeds maximum item bound ({_SUM_MAX_ITEMS})")
+        items: List[Any] = []
+        for idx, elem in enumerate(raw):
+            if type(elem) is not expected_cls:
+                raise ValueError(f"{label}[{idx}] must be an exact {expected_cls.__name__}")
+            items.append(elem)
+        return items
+    raise ValueError(f"{label} must be None, an exact {expected_cls.__name__}, or a list/tuple thereof")
+
+
+def _sum_verify_and_serialize_bridge(item: Any, idx: int) -> Dict[str, Any]:
+    if type(item) is not BridgeConnectorBiomechanics:
+        raise ValueError(f"bridge_qc[{idx}] must be an exact BridgeConnectorBiomechanics")
+    raw_dict = object.__getattribute__(item, "__dict__")
+    if set(raw_dict.keys()) != _SUM_BRIDGE_FIELDS:
+        raise ValueError(f"bridge_qc[{idx}] contains unexpected or shadowed attributes")
+    # Non-polymorphic validation call (immune to instance-shadowed validate).
+    BridgeConnectorBiomechanics.validate(item)
+
+    get = object.__getattribute__
+    span_len = _sum_require_finite_float(get(item, "span_length_mm"), "span_length_mm", allow_zero=False, allow_negative=False)
+    n_st = get(item, "n_stations")
+    bn_idx = get(item, "bottleneck_station_index")
+    if type(n_st) is not int or not (1 <= n_st <= _SUM_MAX_ITEMS):
+        raise ValueError(f"bridge_qc[{idx}].n_stations invalid")
+    if type(bn_idx) is not int or not (0 <= bn_idx < n_st):
+        raise ValueError(f"bridge_qc[{idx}].bottleneck_station_index invalid")
+    bn_frac = _sum_require_finite_float(get(item, "bottleneck_station_fraction"), "bottleneck_station_fraction", allow_zero=False, allow_negative=False)
+    if not math.isclose(bn_frac, float(bn_idx + 1) / float(n_st + 1), rel_tol=1e-12, abs_tol=1e-12):
+        raise ValueError(f"bridge_qc[{idx}].bottleneck_station_fraction mismatch")
+
+    centroid = get(item, "bottleneck_centroid_lps")
+    if type(centroid) is not tuple or len(centroid) != 3:
+        raise ValueError(f"bridge_qc[{idx}].bottleneck_centroid_lps invalid")
+    centroid_out = [_sum_require_finite_float(c, f"bridge_qc[{idx}].centroid") for c in centroid]
+
+    min_area = _sum_require_finite_float(get(item, "min_area_mm2"), "min_area_mm2", allow_zero=False, allow_negative=False)
+    min_i = _sum_require_finite_float(get(item, "min_second_moment_mm4"), "min_second_moment_mm4", allow_zero=False, allow_negative=False)
+    min_z = _sum_require_finite_float(get(item, "min_section_modulus_mm3"), "min_section_modulus_mm3", allow_zero=False, allow_negative=False)
+    min_h = _sum_require_finite_float(get(item, "min_occluso_gingival_height_mm"), "min_occluso_gingival_height_mm", allow_zero=False, allow_negative=False)
+    min_w = _sum_require_finite_float(get(item, "min_bucco_lingual_width_mm"), "min_bucco_lingual_width_mm", allow_zero=False, allow_negative=False)
+
+    bn_area = _sum_require_finite_float(get(item, "bottleneck_area_mm2"), "bottleneck_area_mm2", allow_zero=False, allow_negative=False)
+    bn_i = _sum_require_finite_float(get(item, "bottleneck_second_moment_mm4"), "bottleneck_second_moment_mm4", allow_zero=False, allow_negative=False)
+    bn_z = _sum_require_finite_float(get(item, "bottleneck_section_modulus_mm3"), "bottleneck_section_modulus_mm3", allow_zero=False, allow_negative=False)
+    bn_h = _sum_require_finite_float(get(item, "bottleneck_height_mm"), "bottleneck_height_mm", allow_zero=False, allow_negative=False)
+    bn_w = _sum_require_finite_float(get(item, "bottleneck_width_mm"), "bottleneck_width_mm", allow_zero=False, allow_negative=False)
+
+    req_area = _sum_require_finite_float(get(item, "required_connector_area_mm2"), "required_connector_area_mm2", allow_zero=False, allow_negative=False)
+    req_z = _sum_require_finite_float(get(item, "required_section_modulus_mm3"), "required_section_modulus_mm3", allow_zero=False, allow_negative=False)
+    req_h = _sum_require_finite_float(get(item, "required_occluso_gingival_height_mm"), "required_occluso_gingival_height_mm", allow_zero=False, allow_negative=False)
+    concavity = _sum_require_finite_float(get(item, "pontic_basal_concavity_mm"), "pontic_basal_concavity_mm", allow_zero=True, allow_negative=False)
+
+    if (
+        min_area > bn_area + 1e-12
+        or min_i > bn_i + 1e-12
+        or min_z > bn_z + 1e-12
+        or min_h > bn_h + 1e-12
+        or min_w > bn_w + 1e-12
+    ):
+        raise ValueError(f"bridge_qc[{idx}] global minima inconsistent with bottleneck station")
+    if n_st == 1 and not (
+        math.isclose(min_area, bn_area, rel_tol=1e-12, abs_tol=1e-12)
+        and math.isclose(min_i, bn_i, rel_tol=1e-12, abs_tol=1e-12)
+        and math.isclose(min_z, bn_z, rel_tol=1e-12, abs_tol=1e-12)
+        and math.isclose(min_h, bn_h, rel_tol=1e-12, abs_tol=1e-12)
+        and math.isclose(min_w, bn_w, rel_tol=1e-12, abs_tol=1e-12)
+    ):
+        raise ValueError(f"bridge_qc[{idx}] single-station minima inconsistent with bottleneck station")
+    f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
+    f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
+    if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+        raise ValueError(f"bridge_qc[{idx}] bottleneck area exceeds height * width bounding box")
+    f_zh = f_bn_z * f_bn_h
+    if (
+        f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
+        or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+    ):
+        raise ValueError(f"bridge_qc[{idx}] section modulus violates physical I_occ/height bounds")
+
+    f_g_ratio = min(Fraction(min_area) / Fraction(req_area), Fraction(min_z) / Fraction(req_z), Fraction(min_h) / Fraction(req_h))
+    f_bn_ratio = min(f_bn_a / Fraction(req_area), f_bn_z / Fraction(req_z), f_bn_h / Fraction(req_h))
+    if f_bn_ratio > f_g_ratio * Fraction(1_000_000_000_010, 1_000_000_000_000) + Fraction(1, 10**12):
+        raise ValueError(f"bridge_qc[{idx}] bottleneck ratio inconsistent with global minima")
+    if f_g_ratio < 1 and f_bn_ratio >= 1:
+        raise ValueError(f"bridge_qc[{idx}] failing global minima inconsistent with passing bottleneck")
+
+    # Independently cross-verify all pass/fail flags, statuses, and violations.
+    exp_a_ok = bool(min_area >= req_area)
+    exp_z_ok = bool(min_z >= req_z)
+    exp_h_ok = bool(min_h >= req_h)
+    if (
+        get(item, "connector_area_ok") is not exp_a_ok
+        or get(item, "section_modulus_ok") is not exp_z_ok
+        or get(item, "occluso_gingival_height_ok") is not exp_h_ok
+    ):
+        raise ValueError(f"bridge_qc[{idx}] connector check flags tampered")
+
+    exp_conn_status = "PASS" if (exp_a_ok and exp_z_ok and exp_h_ok) else "FAIL"
+    conn_status = get(item, "connector_status")
+    if type(conn_status) is not str or conn_status != exp_conn_status:
+        raise ValueError(f"bridge_qc[{idx}].connector_status tampered")
+
+    p_checked = get(item, "pontic_gingiva_checked")
+    p_rl = get(item, "pontic_ridge_lap_overhang")
+    if type(p_checked) is not bool or type(p_rl) is not bool:
+        raise ValueError(f"bridge_qc[{idx}] pontic boolean flags invalid")
+    if p_rl and concavity <= 1e-6:
+        raise ValueError(f"bridge_qc[{idx}] ridge_lap_overhang inconsistent with zero basal concavity")
+
+    exp_violations: List[str] = []
+    if not exp_a_ok:
+        exp_violations.append("connector_area_below_min")
+    if not exp_z_ok:
+        exp_violations.append("section_modulus_below_min")
+    if not exp_h_ok:
+        exp_violations.append("occluso_gingival_height_below_min")
+
+    p_clear = get(item, "pontic_min_basal_clearance_mm")
+    p_comp = get(item, "pontic_max_compression_mm")
+    p_limit = get(item, "max_pontic_compression_mm")
+    if not p_checked:
+        if p_clear is not None or p_comp is not None or p_limit is not None or p_rl is not False:
+            raise ValueError(f"bridge_qc[{idx}] pontic fields tampered while unchecked")
+        exp_p_status = "NOT_EVALUATED"
+    else:
+        p_clear = _sum_require_finite_float(p_clear, "pontic_min_basal_clearance_mm")
+        p_comp = _sum_require_finite_float(p_comp, "pontic_max_compression_mm", allow_zero=True, allow_negative=False)
+        p_limit = _sum_require_finite_float(p_limit, "max_pontic_compression_mm", allow_zero=True, allow_negative=False)
+        if not math.isclose(p_comp, max(0.0, -p_clear), rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError(f"bridge_qc[{idx}] pontic compression inconsistent with clearance")
+        if p_comp > p_limit:
+            exp_violations.append("pontic_compression_exceeds_limit")
+        if p_rl:
+            exp_violations.append("pontic_ridge_lap_overhang")
+        exp_p_status = "PASS" if (p_comp <= p_limit and not p_rl) else "FAIL"
+
+    p_status = get(item, "pontic_status")
+    if type(p_status) is not str or p_status != exp_p_status:
+        raise ValueError(f"bridge_qc[{idx}].pontic_status tampered")
+
+    exp_overall = "PASS" if (exp_conn_status == "PASS" and exp_p_status in ("PASS", "NOT_EVALUATED")) else "FAIL"
+    overall = get(item, "overall_status")
+    if type(overall) is not str or overall != exp_overall:
+        raise ValueError(f"bridge_qc[{idx}].overall_status tampered")
+
+    violations = get(item, "violations")
+    if type(violations) is not tuple or any(type(v) is not str for v in violations) or violations != tuple(exp_violations):
+        raise ValueError(f"bridge_qc[{idx}].violations tampered")
+
+    if (
+        type(get(item, "frame")) is not str
+        or get(item, "frame") != "CBCT_LPS"
+        or type(get(item, "status")) is not str
+        or get(item, "status") != "ESTIMATED"
+        or type(get(item, "review_status")) is not str
+        or get(item, "review_status") != "draft_ai"
+        or get(item, "requires_doctor_confirmation") is not True
+    ):
+        raise ValueError(f"bridge_qc[{idx}] metadata tampered")
+
+    raw_bid = get(item, "bridge_id")
+    clean_bid = _sum_validate_plain_id(raw_bid, f"bridge_qc[{idx}].bridge_id") if raw_bid is not None else f"bridge_{idx + 1}"
+
+    return {
+        "bridge_id": clean_bid,
+        "span_length_mm": span_len,
+        "n_stations": n_st,
+        "min_area_mm2": min_area,
+        "min_second_moment_mm4": min_i,
+        "min_section_modulus_mm3": min_z,
+        "min_occluso_gingival_height_mm": min_h,
+        "min_bucco_lingual_width_mm": min_w,
+        "bottleneck_station_index": bn_idx,
+        "bottleneck_station_fraction": bn_frac,
+        "bottleneck_centroid_lps": centroid_out,
+        "bottleneck_area_mm2": bn_area,
+        "bottleneck_second_moment_mm4": bn_i,
+        "bottleneck_section_modulus_mm3": bn_z,
+        "bottleneck_height_mm": bn_h,
+        "bottleneck_width_mm": bn_w,
+        "required_connector_area_mm2": req_area,
+        "required_section_modulus_mm3": req_z,
+        "required_occluso_gingival_height_mm": req_h,
+        "connector_area_ok": exp_a_ok,
+        "section_modulus_ok": exp_z_ok,
+        "occluso_gingival_height_ok": exp_h_ok,
+        "connector_status": exp_conn_status,
+        "pontic_gingiva_checked": p_checked,
+        "pontic_min_basal_clearance_mm": p_clear,
+        "pontic_max_compression_mm": p_comp,
+        "max_pontic_compression_mm": p_limit,
+        "pontic_basal_concavity_mm": concavity,
+        "pontic_ridge_lap_overhang": p_rl,
+        "pontic_status": exp_p_status,
+        "overall_status": exp_overall,
+        "violations": list(exp_violations),
+        "frame": "CBCT_LPS",
+        "status": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+    }
+
+
+def _sum_verify_and_serialize_tibase(item: Any, idx: int) -> Dict[str, Any]:
+    if type(item) is not TiBaseSeatingQC:
+        raise ValueError(f"tibase_qc[{idx}] must be an exact TiBaseSeatingQC")
+    raw_dict = object.__getattribute__(item, "__dict__")
+    if set(raw_dict.keys()) != _SUM_TIBASE_FIELDS:
+        raise ValueError(f"tibase_qc[{idx}] contains unexpected or shadowed attributes")
+    # Non-polymorphic validation call (immune to instance-shadowed validate).
+    TiBaseSeatingQC.validate(item)
+
+    get = object.__getattribute__
+    ch_rad = _sum_require_finite_float(get(item, "chimney_radius_mm"), "chimney_radius_mm", allow_zero=False, allow_negative=False)
+    ch_h = _sum_require_finite_float(get(item, "chimney_height_mm"), "chimney_height_mm", allow_zero=False, allow_negative=False)
+    min_r = _sum_require_finite_float(get(item, "min_radial_distance_mm"), "min_radial_distance_mm")
+    min_rad_wall = _sum_require_finite_float(get(item, "min_radial_wall_mm_measured"), "min_radial_wall_mm_measured")
+    min_occ_cap = _sum_require_finite_float(get(item, "min_occlusal_cap_mm_measured"), "min_occlusal_cap_mm_measured")
+    seat_gap = _sum_require_finite_float(get(item, "axial_seating_gap_mm"), "axial_seating_gap_mm", allow_zero=True, allow_negative=False)
+    rad_interf = _sum_require_finite_float(get(item, "socket_radial_interference_mm"), "socket_radial_interference_mm", allow_zero=True, allow_negative=False)
+    req_rad = _sum_require_finite_float(get(item, "required_radial_wall_mm"), "required_radial_wall_mm", allow_zero=True, allow_negative=False)
+    req_occ = _sum_require_finite_float(get(item, "required_occlusal_cap_mm"), "required_occlusal_cap_mm", allow_zero=True, allow_negative=False)
+
+    f_diff = Fraction(min_r) - Fraction(ch_rad)
+    f_wall = Fraction(min_rad_wall)
+    f_req = Fraction(req_rad)
+    f_tol = max(Fraction(1, 10**12) * max(abs(f_wall), abs(f_diff)), Fraction(1, 10**12))
+    if abs(f_wall - f_diff) > f_tol:
+        raise ValueError(f"tibase_qc[{idx}] radial wall arithmetic tampered")
+    if (f_diff < 0) != (min_rad_wall < 0.0):
+        raise ValueError(f"tibase_qc[{idx}] radial wall sign tampered")
+    if (f_diff >= f_req) != (f_wall >= f_req):
+        raise ValueError(f"tibase_qc[{idx}] radial wall threshold verdict tampered")
+
+    occ_cov = get(item, "occlusal_disk_covered")
+    if type(occ_cov) is not bool:
+        raise ValueError(f"tibase_qc[{idx}].occlusal_disk_covered invalid")
+
+    exp_seat_gap = bool(seat_gap > 1e-6)
+    exp_rad_interf = bool(rad_interf > 1e-6)
+    exp_seated = bool((not exp_seat_gap) and (not exp_rad_interf))
+    exp_rad_perf = bool(min_rad_wall < 0.0)
+    exp_occ_perf = bool((min_occ_cap < 0.0) or (not occ_cov))
+    exp_perf = bool(exp_rad_perf or exp_occ_perf)
+    exp_rad_ok = bool((not exp_rad_perf) and (min_rad_wall >= req_rad))
+    exp_occ_ok = bool((not exp_occ_perf) and (min_occ_cap >= req_occ))
+
+    if seat_gap > ch_h and not exp_perf:
+        raise ValueError(f"tibase_qc[{idx}] seating gap exceeds chimney height without perforation")
+
+    if (
+        get(item, "axial_seated") is not exp_seated
+        or get(item, "chimney_perforated") is not exp_perf
+        or get(item, "radial_wall_ok") is not exp_rad_ok
+        or get(item, "occlusal_cap_ok") is not exp_occ_ok
+    ):
+        raise ValueError(f"tibase_qc[{idx}] boolean flags tampered")
+
+    exp_violations: List[str] = []
+    if exp_seat_gap:
+        exp_violations.append("axial_seating_gap")
+    if exp_rad_interf:
+        exp_violations.append("socket_radial_interference")
+    if exp_rad_perf:
+        exp_violations.append("chimney_radial_perforation")
+    elif not exp_rad_ok:
+        exp_violations.append("radial_wall_below_min")
+    if exp_occ_perf:
+        exp_violations.append("chimney_occlusal_perforation")
+    elif not exp_occ_ok:
+        exp_violations.append("occlusal_cap_below_min")
+
+    exp_overall = "PASS" if (exp_seated and not exp_perf and exp_rad_ok and exp_occ_ok) else "FAIL"
+    overall = get(item, "overall_status")
+    if type(overall) is not str or overall != exp_overall:
+        raise ValueError(f"tibase_qc[{idx}].overall_status tampered")
+
+    violations = get(item, "violations")
+    if type(violations) is not tuple or any(type(v) is not str for v in violations) or violations != tuple(exp_violations):
+        raise ValueError(f"tibase_qc[{idx}].violations tampered")
+
+    if (
+        type(get(item, "frame")) is not str
+        or get(item, "frame") != "CBCT_LPS"
+        or type(get(item, "status")) is not str
+        or get(item, "status") != "ESTIMATED"
+        or type(get(item, "review_status")) is not str
+        or get(item, "review_status") != "draft_ai"
+        or get(item, "requires_doctor_confirmation") is not True
+    ):
+        raise ValueError(f"tibase_qc[{idx}] metadata tampered")
+
+    raw_cid = get(item, "crown_id")
+    clean_cid = _sum_validate_plain_id(raw_cid, f"tibase_qc[{idx}].crown_id") if raw_cid is not None else f"tibase_{idx + 1}"
+
+    return {
+        "crown_id": clean_cid,
+        "chimney_radius_mm": ch_rad,
+        "chimney_height_mm": ch_h,
+        "min_radial_distance_mm": min_r,
+        "min_radial_wall_mm_measured": min_rad_wall,
+        "min_occlusal_cap_mm_measured": min_occ_cap,
+        "axial_seating_gap_mm": seat_gap,
+        "socket_radial_interference_mm": rad_interf,
+        "required_radial_wall_mm": req_rad,
+        "required_occlusal_cap_mm": req_occ,
+        "axial_seated": exp_seated,
+        "occlusal_disk_covered": occ_cov,
+        "chimney_perforated": exp_perf,
+        "radial_wall_ok": exp_rad_ok,
+        "occlusal_cap_ok": exp_occ_ok,
+        "overall_status": exp_overall,
+        "violations": list(exp_violations),
+        "frame": "CBCT_LPS",
+        "status": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+    }
+
+
+def bridge_and_tibase_biomechanics_summary(
+    bridge_qc: Any = None,
+    tibase_qc: Any = None,
+) -> Dict[str, Any]:
+    """Tamper-proof, PHI-free, ``allow_nan=False`` biomechanics QC summary (ESTIMATED / draft_ai).
+
+    Independently cross-verifies exact runtime types, attributes, finite numeric bounds, child
+    items vs top-level status/aggregates, and PHI/path hygiene without touching ``ReviewGraph``.
+    """
+    bridge_raw = _sum_unpack_qc_items(bridge_qc, BridgeConnectorBiomechanics, "bridge_qc")
+    tibase_raw = _sum_unpack_qc_items(tibase_qc, TiBaseSeatingQC, "tibase_qc")
+
+    bridge_items = [_sum_verify_and_serialize_bridge(item, idx) for idx, item in enumerate(bridge_raw)]
+    tibase_items = [_sum_verify_and_serialize_tibase(item, idx) for idx, item in enumerate(tibase_raw)]
+
+    if not bridge_items:
+        bridge_status = "NOT_EVALUATED"
+    elif any(item["overall_status"] != "PASS" for item in bridge_items):
+        bridge_status = "FAIL"
+    else:
+        bridge_status = "PASS"
+
+    if not tibase_items:
+        tibase_status = "NOT_EVALUATED"
+    elif any(item["overall_status"] != "PASS" for item in tibase_items):
+        tibase_status = "FAIL"
+    else:
+        tibase_status = "PASS"
+
+    blocking_reasons: List[str] = []
+    all_violations: List[str] = []
+    for item in bridge_items:
+        bid = item["bridge_id"]
+        for v in item["violations"]:
+            tag = f"bridge:{bid}:{v}"
+            all_violations.append(tag)
+            blocking_reasons.append(f"Cầu {bid}: vi phạm kiểm định cơ sinh học ({v}).")
+    for item in tibase_items:
+        cid = item["crown_id"]
+        for v in item["violations"]:
+            tag = f"tibase:{cid}:{v}"
+            all_violations.append(tag)
+            blocking_reasons.append(f"Mão Ti-base {cid}: vi phạm độ khít/thành ống khói ({v}).")
+
+    if not bridge_items and not tibase_items:
+        overall_status = "UNKNOWN"
+        blocking_reasons.append(
+            "Chưa có kết quả kiểm định cơ sinh học cầu răng hoặc Ti-base (UNKNOWN)."
+        )
+    elif bridge_status == "FAIL" or tibase_status == "FAIL":
+        overall_status = "FAIL"
+    else:
+        overall_status = "PASS"
+
+    payload: Dict[str, Any] = {
+        "summary_kind": "bridge_and_tibase_biomechanics_qc",
+        "overall_status": overall_status,
+        "bridge_status": bridge_status,
+        "tibase_status": tibase_status,
+        "bridge_count": len(bridge_items),
+        "tibase_count": len(tibase_items),
+        "bridge_items": bridge_items,
+        "tibase_items": tibase_items,
+        "bridge": bridge_items[0] if len(bridge_items) == 1 else None,
+        "tibase": tibase_items[0] if len(tibase_items) == 1 else None,
+        "min_connector_area_mm2": min((x["min_area_mm2"] for x in bridge_items), default=None),
+        "min_section_modulus_mm3": min((x["min_section_modulus_mm3"] for x in bridge_items), default=None),
+        "min_occluso_gingival_height_mm": min((x["min_occluso_gingival_height_mm"] for x in bridge_items), default=None),
+        "max_pontic_compression_mm": max(
+            (x["pontic_max_compression_mm"] for x in bridge_items if x["pontic_max_compression_mm"] is not None),
+            default=None,
+        ),
+        "min_tibase_radial_wall_mm": min((x["min_radial_wall_mm_measured"] for x in tibase_items), default=None),
+        "min_tibase_occlusal_cap_mm": min((x["min_occlusal_cap_mm_measured"] for x in tibase_items), default=None),
+        "any_chimney_perforated": any(x["chimney_perforated"] for x in tibase_items),
+        "any_ridge_lap_overhang": any(x["pontic_ridge_lap_overhang"] for x in bridge_items),
+        "blocking_reasons": blocking_reasons,
+        "violations": all_violations,
+        "frame": "CBCT_LPS",
+        "status": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "disclaimer": _SUM_DISCLAIMER,
+    }
+    json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    return payload

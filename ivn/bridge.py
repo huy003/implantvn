@@ -6,12 +6,18 @@ Union uses a single local grid as in crown_tibase, avoiding a remesh per join.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, field, replace
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from fractions import Fraction
+import math
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import unicodedata
 
 import numpy as np
 
 from ivn import frames
+from ivn.bone_quality import reject_quantitative_density
 from ivn.crown import (
     CollisionSettings, CrownError, VirtualCrownSpec, _overlaps, _surface_distance_mm,
     _unit_direction, _validate_vec3, generate_virtual_crown, resolve_collisions_bsr,
@@ -436,3 +442,1421 @@ def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
         raise BridgeError("Bridge margin exceeds limit")
     return BridgeResult(v, f, connectors, gingival, occlusal, proximal, seal.max_gap_mm, wall,
                         report.n_components, report.euler_characteristic, qc["self_intersections"])
+
+
+# ---------------------------------------------------------------------------
+# V2-91 (BSP-M7-04/05): Bridge Connector Biomechanics & Pontic Saddle Relief QC
+# ---------------------------------------------------------------------------
+
+_V291_MAX_STATIONS = 1024
+_V291_MAX_ITER_ROWS = 500_000
+_V291_BASAL_GRID_SAMPLES = 17
+_V291_CONCAVITY_EPS_MM = 1e-6
+_V291_MAX_GEOM_MAG_MM = 1e12
+
+_V291_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_V291_PHI_MASK_RES = (
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    re.compile(
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
+    ),
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_V291_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_V291_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
+_V291_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_V291_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _V291_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_V291_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _V291_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _V291_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_V291_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_V291_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_V291_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"patient(?:[\s_-]*(?:name|id))?"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
+    r"|ng[aà]y[\s_-]*sinh"
+    r"|dob"
+    r"|bn|mrn|cccd|cmnd|s[dđ]t"
+    r")\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character classes prevent false positives in static portability path scanners.
+_V291_PHI_USER_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r")",
+    re.IGNORECASE,
+)
+_V291_PHI_PATH_TOKEN_RE = re.compile(
+    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    re.IGNORECASE,
+)
+_V291_FORBIDDEN_LITERAL_RE = re.compile(
+    r"\b(?:nan|inf|infinity|true|false|none|null)\b",
+    re.IGNORECASE,
+)
+_V291_PHI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _v291_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _v291_phi_kind(text: str) -> Optional[str]:
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_V291_PHI_DASH_MAP)
+    if _V291_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "patient_marker"
+    if _V291_PHI_USER_PATH_RE.search(cleaned):
+        return "user_path"
+    if _V291_PHI_PATH_TOKEN_RE.search(cleaned):
+        return "path_token"
+    for m in _V291_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _V291_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _V291_PHI_PHONE_CONTIGUOUS_RES):
+        return "phone"
+    for rx in _V291_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "phone"
+    for rx in _V291_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "phone"
+    if _V291_PHI_ID_GROUPED_RE.search(cleaned):
+        return "national_id"
+    for m in _V291_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _v291_looks_like_compact_ts(m.group(0)):
+            return "national_id"
+    return None
+
+
+def _v291_validate_clean_id(value: Any, field_name: str) -> str:
+    if type(value) is not str:
+        raise BridgeError(f"{field_name} must be an exact plain str")
+    if not value.strip() or len(value) > 128:
+        raise BridgeError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise BridgeError(f"{field_name} contains disallowed control characters")
+    phi_kind = _v291_phi_kind(value)
+    if phi_kind is not None:
+        raise BridgeError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
+    norm = unicodedata.normalize("NFKC", value)
+    if _V291_FORBIDDEN_LITERAL_RE.search(norm):
+        raise BridgeError(f"{field_name} contains forbidden literal token")
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except Exception as exc:
+        raise BridgeError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    return value
+
+
+def _v291_strict_real(
+    value: Any,
+    label: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise BridgeError(f"{label} must be a finite real number, not bool")
+    if isinstance(value, (complex, np.complexfloating, str, bytes, bytearray)):
+        raise BridgeError(f"{label} must be a finite real number")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise BridgeError(f"{label} must be a finite real number")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BridgeError(f"{label} is out of finite float range") from exc
+    if not math.isfinite(out):
+        raise BridgeError(f"{label} must be finite")
+    if not allow_negative and out < 0.0:
+        raise BridgeError(f"{label} must be non-negative")
+    if not allow_zero and out == 0.0:
+        raise BridgeError(f"{label} must be strictly positive")
+    return out
+
+
+def _v291_strict_int(value: Any, label: str, *, min_value: int, max_value: int) -> int:
+    if type(value) is not int:
+        raise BridgeError(f"{label} must be an exact int")
+    if value < min_value or value > max_value:
+        raise BridgeError(f"{label} must be in [{min_value}, {max_value}]")
+    return value
+
+
+def _v291_validate_vec3(raw: Any, label: str) -> np.ndarray:
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)):
+        raise BridgeError(f"{label} must be a 3-element finite real vector")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype.kind == "b" or np.iscomplexobj(raw):
+            raise BridgeError(f"{label} must not contain bool or complex values")
+        if raw.ndim != 1 or raw.shape != (3,):
+            raise BridgeError(f"{label} must have shape (3,)")
+        if raw.dtype.kind == "O":
+            vals = [_v291_strict_real(raw[i], f"{label}[{i}]", allow_zero=True, allow_negative=True) for i in range(3)]
+            return np.array(vals, dtype=np.float64)
+        if raw.dtype.kind not in ("f", "i", "u"):
+            raise BridgeError(f"{label} must have real numeric dtype")
+        arr = np.asarray(raw, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise BridgeError(f"{label} must contain finite numbers")
+        return arr.copy()
+    if not isinstance(raw, _AbcIterable):
+        raise BridgeError(f"{label} must be a 3-element iterable")
+    vals: List[float] = []
+    for item in raw:
+        if len(vals) >= 3:
+            raise BridgeError(f"{label} must have exactly 3 elements")
+        vals.append(_v291_strict_real(item, f"{label}[{len(vals)}]", allow_zero=True, allow_negative=True))
+    if len(vals) != 3:
+        raise BridgeError(f"{label} must have exactly 3 elements")
+    return np.array(vals, dtype=np.float64)
+
+
+def _v291_validate_mesh_arrays(
+    raw_v: Any,
+    raw_f: Any,
+    label: str,
+    *,
+    min_verts: int = 4,
+    min_faces: int = 4,
+    require_closed_outward: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    for arr_raw, sub in ((raw_v, "vertices"), (raw_f, "faces")):
+        if arr_raw is None or isinstance(
+            arr_raw, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)
+        ):
+            raise BridgeError(f"{label} {sub} must be a 2D numeric array or sequence of triples")
+
+    if isinstance(raw_v, np.ndarray):
+        if raw_v.dtype.kind == "b" or np.iscomplexobj(raw_v):
+            raise BridgeError(f"{label} vertices must not contain bool or complex values")
+        if raw_v.ndim != 2 or raw_v.shape[1] != 3 or raw_v.shape[0] < min_verts:
+            raise BridgeError(f"{label} vertices must have shape (N >= {min_verts}, 3)")
+        if raw_v.dtype.kind == "O":
+            if raw_v.shape[0] > _V291_MAX_ITER_ROWS:
+                raise BridgeError(f"{label} object vertex array exceeds bound")
+            rows_v = [
+                [
+                    _v291_strict_real(raw_v[i, j], f"{label}.vertices[{i},{j}]", allow_zero=True, allow_negative=True)
+                    for j in range(3)
+                ]
+                for i in range(raw_v.shape[0])
+            ]
+            verts = np.asarray(rows_v, dtype=np.float64)
+        elif raw_v.dtype.kind in ("f", "i", "u"):
+            verts = np.asarray(raw_v, dtype=np.float64)
+            if not np.all(np.isfinite(verts)):
+                raise BridgeError(f"{label} vertices must be finite")
+            verts = verts.copy()
+        else:
+            raise BridgeError(f"{label} vertices have unsupported dtype")
+    else:
+        if not isinstance(raw_v, _AbcIterable):
+            raise BridgeError(f"{label} vertices must be iterable")
+        rows_v_list: List[np.ndarray] = []
+        for idx, row in enumerate(raw_v):
+            if idx >= _V291_MAX_ITER_ROWS:
+                raise BridgeError(f"{label} vertices iterable exceeds safety bound")
+            rows_v_list.append(_v291_validate_vec3(row, f"{label}.vertices[{idx}]"))
+        if len(rows_v_list) < min_verts:
+            raise BridgeError(f"{label} requires at least {min_verts} vertices")
+        verts = np.vstack(rows_v_list).astype(np.float64, copy=False)
+
+    n_verts = int(verts.shape[0])
+
+    def _strict_face_idx(x: Any, where: str) -> int:
+        if isinstance(x, (bool, np.bool_)):
+            raise BridgeError(f"{where} must be an integer index, not bool")
+        if not isinstance(x, (int, np.integer)):
+            raise BridgeError(f"{where} must be an integer vertex index")
+        try:
+            iv = int(x)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise BridgeError(f"{where} invalid integer index") from exc
+        if iv < 0 or iv >= n_verts:
+            raise BridgeError(f"{where} vertex index out of range")
+        return iv
+
+    if isinstance(raw_f, np.ndarray):
+        if raw_f.dtype.kind == "b" or np.iscomplexobj(raw_f):
+            raise BridgeError(f"{label} faces must not contain bool or complex values")
+        if raw_f.ndim != 2 or raw_f.shape[1] != 3 or raw_f.shape[0] < min_faces:
+            raise BridgeError(f"{label} faces must have shape (M >= {min_faces}, 3)")
+        if raw_f.dtype.kind == "O":
+            if raw_f.shape[0] > _V291_MAX_ITER_ROWS * 2:
+                raise BridgeError(f"{label} object face array exceeds bound")
+            rows_f = [
+                [_strict_face_idx(raw_f[i, j], f"{label}.faces[{i},{j}]") for j in range(3)]
+                for i in range(raw_f.shape[0])
+            ]
+            faces = np.asarray(rows_f, dtype=np.int64)
+        elif raw_f.dtype.kind in ("i", "u"):
+            if int(raw_f.min()) < 0 or int(raw_f.max()) >= n_verts:
+                raise BridgeError(f"{label} face indices out of range")
+            faces = np.asarray(raw_f, dtype=np.int64).copy()
+        else:
+            raise BridgeError(f"{label} faces must have integer dtype")
+    else:
+        if not isinstance(raw_f, _AbcIterable):
+            raise BridgeError(f"{label} faces must be iterable")
+        rows_f_list: List[Tuple[int, int, int]] = []
+        for idx, row in enumerate(raw_f):
+            if idx >= _V291_MAX_ITER_ROWS * 2:
+                raise BridgeError(f"{label} faces iterable exceeds safety bound")
+            if row is None or isinstance(
+                row, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)
+            ):
+                raise BridgeError(f"{label}.faces[{idx}] must be a 3-index triple")
+            if isinstance(row, np.ndarray):
+                if row.dtype.kind == "b" or np.iscomplexobj(row) or row.ndim != 1 or row.shape != (3,):
+                    raise BridgeError(f"{label}.faces[{idx}] must have 3 integer indices")
+                triple = tuple(_strict_face_idx(row[j], f"{label}.faces[{idx},{j}]") for j in range(3))
+            elif isinstance(row, _AbcIterable):
+                items_f: List[int] = []
+                for elem in row:
+                    if len(items_f) >= 3:
+                        raise BridgeError(f"{label}.faces[{idx}] must have exactly 3 indices")
+                    items_f.append(_strict_face_idx(elem, f"{label}.faces[{idx},{len(items_f)}]"))
+                if len(items_f) != 3:
+                    raise BridgeError(f"{label}.faces[{idx}] must have exactly 3 indices")
+                triple = (items_f[0], items_f[1], items_f[2])
+            else:
+                raise BridgeError(f"{label}.faces[{idx}] must be iterable")
+            rows_f_list.append(triple)
+        if len(rows_f_list) < min_faces:
+            raise BridgeError(f"{label} requires at least {min_faces} faces")
+        faces = np.asarray(rows_f_list, dtype=np.int64)
+
+    if np.any((faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 0] == faces[:, 2])):
+        raise BridgeError(f"{label} contains index-degenerate triangles")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = verts[faces[:, 1]] - verts[faces[:, 0]]
+        e2 = verts[faces[:, 2]] - verts[faces[:, 0]]
+        cross = np.cross(e1, e2)
+        if not (np.all(np.isfinite(e1)) and np.all(np.isfinite(e2)) and np.all(np.isfinite(cross))):
+            raise BridgeError(f"{label} triangle geometry overflows finite float64 range")
+        area2 = np.linalg.norm(cross, axis=1)
+        if not np.all(np.isfinite(area2)) or float(np.max(area2)) <= 1e-18:
+            raise BridgeError(f"{label} has degenerate zero-area geometry")
+
+    if require_closed_outward:
+        try:
+            v_centered = verts - np.mean(verts, axis=0, keepdims=True)
+            if not np.all(np.isfinite(v_centered)):
+                raise BridgeError(f"{label} centered coordinates overflow")
+            report = mesh_topology_report(v_centered, faces)
+        except BridgeError:
+            raise
+        except Exception as exc:
+            raise BridgeError(f"{label} failed topology validation") from exc
+        if (
+            not report.is_closed_manifold
+            or report.n_index_degenerate_faces != 0
+            or report.signed_volume is None
+            or not math.isfinite(report.signed_volume)
+            or report.signed_volume <= 0.0
+        ):
+            raise BridgeError(f"{label} must be a closed outward-oriented manifold mesh with positive volume")
+    return verts, faces
+
+
+def _v291_point_in_loop_2d(u_p: np.ndarray, v_p: np.ndarray, u_q: np.ndarray, v_q: np.ndarray, pt_u: float, pt_v: float) -> bool:
+    au = u_p - pt_u
+    av = v_p - pt_v
+    bu = u_q - pt_u
+    bv = v_q - pt_v
+    crosses = (av > 0.0) != (bv > 0.0)
+    det = au * bv - bu * av
+    return bool(np.count_nonzero(crosses & (det * (bv - av) > 0.0)) % 2 == 1)
+
+
+def _v291_loop_signed_area_centroid(
+    u_p: np.ndarray,
+    v_p: np.ndarray,
+    u_q: np.ndarray,
+    v_q: np.ndarray,
+) -> Tuple[float, float, float]:
+    u0 = float(np.mean(u_p))
+    v0 = float(np.mean(v_p))
+    au = u_p - u0
+    av = v_p - v0
+    bu = u_q - u0
+    bv = v_q - v0
+    with np.errstate(over="ignore", invalid="ignore"):
+        c = au * bv - bu * av
+        area_signed = 0.5 * float(np.sum(c))
+        if not math.isfinite(area_signed) or abs(area_signed) <= 1e-15:
+            return area_signed, u0, v0
+        mu = float(np.sum((au + bu) * c)) / 6.0
+        mv = float(np.sum((av + bv) * c)) / 6.0
+        cu = u0 + mu / area_signed
+        cv = v0 + mv / area_signed
+    return area_signed, cu, cv
+
+
+def _v291_slice_bridge_plane(
+    local_v: np.ndarray,
+    faces: np.ndarray,
+    station_x: float,
+) -> Dict[str, Any]:
+    """Exact half-open mesh-plane slice at x = station_x in local (e_x, e_y=occlusal, e_z=BL) frame."""
+    x_tri = local_v[faces, 0]
+    lo = x_tri.min(axis=1)
+    hi = x_tri.max(axis=1)
+    active = faces[(lo < station_x) & (hi >= station_x)]
+    if active.shape[0] < 3:
+        raise BridgeError("Empty or insufficient bridge cross-section at station")
+
+    before = local_v[active, 0] < station_x
+    after = np.roll(before, -1, axis=1)
+    n_verts = int(local_v.shape[0])
+
+    def _cross(mask: np.ndarray, reverse: bool) -> Tuple[np.ndarray, np.ndarray]:
+        i, j = np.nonzero(mask)
+        low, high = active[i, j], active[i, (j + 1) % 3]
+        if reverse:
+            low, high = high, low
+        a = local_v[low]
+        b = local_v[high]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            denom = b[:, 0] - a[:, 0]
+            if np.any(denom <= 0.0) or not np.all(np.isfinite(denom)):
+                raise BridgeError("Degenerate cross-section edge crossing")
+            t = (station_x - a[:, 0]) / denom
+            pts_yz = a[:, 1:] + t[:, None] * (b[:, 1:] - a[:, 1:])
+        if not np.all(np.isfinite(pts_yz)):
+            raise BridgeError("Non-finite cross-section intersection point")
+        keys = low.astype(np.int64) * n_verts + high.astype(np.int64)
+        return pts_yz, keys
+
+    p_yz, start_keys = _cross(before & ~after, False)
+    q_yz, end_keys = _cross(~before & after, True)
+    if len(p_yz) < 3 or len(p_yz) != len(q_yz):
+        raise BridgeError("Open or empty bridge cross-section")
+
+    edges: Dict[int, int] = {}
+    for idx_e, k in enumerate(start_keys.tolist()):
+        if k in edges:
+            raise BridgeError("Non-manifold branched bridge cross-section")
+        edges[k] = idx_e
+    if set(edges.keys()) != set(end_keys.tolist()):
+        raise BridgeError("Open or non-closed bridge cross-section")
+
+    loops: List[List[int]] = []
+    max_steps = len(edges) + 1
+    steps = 0
+    while edges:
+        steps += 1
+        if steps > max_steps:
+            raise BridgeError("Cross-section loop traversal bound exceeded")
+        key = next(iter(edges))
+        start_key = key
+        loop: List[int] = []
+        while key in edges:
+            e_idx = edges.pop(key)
+            loop.append(e_idx)
+            key = int(end_keys[e_idx])
+        if key != start_key or len(loop) < 3:
+            raise BridgeError("Open or degenerate bridge cross-section loop")
+        loops.append(loop)
+
+    # Local 2D right-handed coordinates in slice plane: u = z_local (bucco-lingual), v = y_local (occlusal).
+    loop_records: List[Dict[str, Any]] = []
+    for ids in loops:
+        idx_arr = np.asarray(ids, dtype=np.int64)
+        u_p = p_yz[idx_arr, 1]
+        v_p = p_yz[idx_arr, 0]
+        u_q = q_yz[idx_arr, 1]
+        v_q = q_yz[idx_arr, 0]
+        area_s, cu, cv = _v291_loop_signed_area_centroid(u_p, v_p, u_q, v_q)
+        if not (math.isfinite(area_s) and math.isfinite(cu) and math.isfinite(cv)):
+            raise BridgeError("Non-finite cross-section loop geometry")
+        if abs(area_s) <= 1e-12:
+            # Skip zero-area tangent-vertex grazing loops when valid structural loops exist.
+            continue
+        loop_records.append({
+            "u_p": u_p,
+            "v_p": v_p,
+            "u_q": u_q,
+            "v_q": v_q,
+            "area_signed": area_s,
+            "centroid_u": cu,
+            "centroid_v": cv,
+        })
+
+    outer_loops = [rec for rec in loop_records if rec["area_signed"] > 0.0]
+    hole_loops = [rec for rec in loop_records if rec["area_signed"] < 0.0]
+    if not outer_loops:
+        raise BridgeError("Cross-section has no positively oriented outer loop")
+
+    if len(outer_loops) == 1:
+        active_outer = outer_loops[0]
+    else:
+        enclosing = [
+            rec for rec in outer_loops
+            if _v291_point_in_loop_2d(rec["u_p"], rec["v_p"], rec["u_q"], rec["v_q"], 0.0, 0.0)
+        ]
+        if len(enclosing) == 1:
+            active_outer = enclosing[0]
+        elif len(enclosing) > 1:
+            enclosing.sort(key=lambda r: r["area_signed"])
+            if math.isclose(enclosing[0]["area_signed"], enclosing[1]["area_signed"], rel_tol=1e-9, abs_tol=1e-9):
+                raise BridgeError("Ambiguous nested outer cross-section loops around span axis")
+            active_outer = enclosing[0]
+        else:
+            dists = sorted(
+                ((math.hypot(rec["centroid_u"], rec["centroid_v"]), idx_r, rec) for idx_r, rec in enumerate(outer_loops)),
+                key=lambda item: item[0],
+            )
+            if math.isclose(dists[0][0], dists[1][0], rel_tol=1e-9, abs_tol=1e-9):
+                raise BridgeError("Ambiguous multi-loop bridge cross-section")
+            active_outer = dists[0][2]
+
+    enclosed_holes = [
+        rec for rec in hole_loops
+        if _v291_point_in_loop_2d(
+            active_outer["u_p"],
+            active_outer["v_p"],
+            active_outer["u_q"],
+            active_outer["v_q"],
+            float(rec["u_p"][0]),
+            float(rec["v_p"][0]),
+        )
+    ]
+
+    active_rings = [active_outer, *enclosed_holes]
+    u_all_p = np.concatenate([r["u_p"] for r in active_rings])
+    v_all_p = np.concatenate([r["v_p"] for r in active_rings])
+    u_all_q = np.concatenate([r["u_q"] for r in active_rings])
+    v_all_q = np.concatenate([r["v_q"] for r in active_rings])
+
+    net_area, net_cu, net_cv = _v291_loop_signed_area_centroid(u_all_p, v_all_p, u_all_q, v_all_q)
+    if not (math.isfinite(net_area) and math.isfinite(net_cu) and math.isfinite(net_cv)) or net_area <= 0.0:
+        raise BridgeError("Invalid or non-positive cross-section area")
+
+    # Exact Green's theorem second moment of area I_occ = integral((v - v_c)^2 dA) about centroidal axis.
+    with np.errstate(over="ignore", invalid="ignore"):
+        du_p = u_all_p - net_cu
+        dv_p = v_all_p - net_cv
+        du_q = u_all_q - net_cu
+        dv_q = v_all_q - net_cv
+        cross_c = du_p * dv_q - du_q * dv_p
+        i_occ = float(np.sum((dv_p * dv_p + dv_p * dv_q + dv_q * dv_q) * cross_c)) / 12.0
+
+    outer_u = active_outer["u_p"]
+    outer_v = active_outer["v_p"]
+    h_mm = float(np.max(outer_v) - np.min(outer_v))
+    w_mm = float(np.max(outer_u) - np.min(outer_u))
+    y_max = float(np.max(np.abs(outer_v - net_cv)))
+    if (
+        not (math.isfinite(i_occ) and math.isfinite(h_mm) and math.isfinite(w_mm) and math.isfinite(y_max))
+        or i_occ <= 0.0
+        or h_mm <= 0.0
+        or w_mm <= 0.0
+        or y_max <= 0.0
+    ):
+        raise BridgeError("Invalid or overflowed cross-section mechanical properties")
+
+    z_occ = i_occ / y_max
+    if not math.isfinite(z_occ) or z_occ <= 0.0:
+        raise BridgeError("Invalid or overflowed cross-section elastic modulus")
+
+    return {
+        "station_x": float(station_x),
+        "area_mm2": float(net_area),
+        "second_moment_mm4": float(i_occ),
+        "section_modulus_mm3": float(z_occ),
+        "height_mm": float(h_mm),
+        "width_mm": float(w_mm),
+        "centroid_y": float(net_cv),
+        "centroid_z": float(net_cu),
+        "outer_u_p": active_outer["u_p"],
+        "outer_v_p": active_outer["v_p"],
+        "outer_u_q": active_outer["u_q"],
+        "outer_v_q": active_outer["v_q"],
+    }
+
+
+def _v291_basal_profile_samples(slice_info: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+    """Return sorted (u, v_low(u)) along the gingival-most lower profile of the active outer loop."""
+    u_p = slice_info["outer_u_p"]
+    v_p = slice_info["outer_v_p"]
+    u_q = slice_info["outer_u_q"]
+    v_q = slice_info["outer_v_q"]
+    u_min = float(np.min(u_p))
+    u_max = float(np.max(u_p))
+    grid_u = np.linspace(u_min, u_max, _V291_BASAL_GRID_SAMPLES + 2)
+    cand_u = np.concatenate([grid_u, u_p])
+    cand_u.sort()
+    # Deduplicate close u values deterministically
+    unique_u: List[float] = [float(cand_u[0])]
+    for val in cand_u[1:]:
+        fv = float(val)
+        if fv - unique_u[-1] > 1e-9:
+            unique_u.append(fv)
+    u_samples = np.asarray(unique_u, dtype=np.float64)
+
+    seg_u_lo = np.minimum(u_p, u_q)
+    seg_u_hi = np.maximum(u_p, u_q)
+    seg_du = u_q - u_p
+    seg_v_min = np.minimum(v_p, v_q)
+
+    v_low = np.empty_like(u_samples)
+    tol = 1e-10 * max(1.0, u_max - u_min)
+    for k, u_val in enumerate(u_samples):
+        hit = (seg_u_lo - tol <= u_val) & (u_val <= seg_u_hi + tol)
+        if not np.any(hit):
+            # Fallback to nearest vertex u (only possible under extreme FP noise)
+            near = int(np.argmin(np.abs(u_p - u_val)))
+            v_low[k] = float(v_p[near])
+            continue
+        du_h = seg_du[hit]
+        vp_h = v_p[hit]
+        vq_h = v_q[hit]
+        up_h = u_p[hit]
+        non_vert = np.abs(du_h) > 1e-12
+        vals = np.where(
+            non_vert,
+            vp_h + np.clip((u_val - up_h) / np.where(non_vert, du_h, 1.0), 0.0, 1.0) * (vq_h - vp_h),
+            seg_v_min[hit],
+        )
+        v_low[k] = float(np.min(vals))
+    return u_samples, v_low
+
+
+def _v291_basal_lower_hull_concavity(
+    u_samples: np.ndarray,
+    v_low: np.ndarray,
+) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Exact perpendicular concavity & supporting chord height from 2D lower convex hull.
+
+    Returns ``(max_concavity_mm, chord_v (K,), perp_concavity (K,))``.
+    On any flat or convex basal contour (rectangular, circular, ovate, bullet), every sample
+    lies on the lower convex hull so ``max_concavity_mm == 0.0``. On a horizontal OR tilted
+    concave ridge-lap saddle, interior arch samples rise strictly above the supporting chord
+    joining the buccal and lingual basal rim contacts.
+    """
+    n = int(len(u_samples))
+    chord_v = v_low.copy()
+    perp_conc = np.zeros(n, dtype=np.float64)
+    if n < 3:
+        return 0.0, chord_v, perp_conc
+
+    # Monotone chain lower convex hull over sorted u_samples.
+    hull: List[int] = []
+    for idx in range(n):
+        while len(hull) >= 2:
+            i_a, i_b = hull[-2], hull[-1]
+            cross = (
+                (float(u_samples[i_b]) - float(u_samples[i_a])) * (float(v_low[idx]) - float(v_low[i_a]))
+                - (float(v_low[i_b]) - float(v_low[i_a])) * (float(u_samples[idx]) - float(u_samples[i_a]))
+            )
+            if cross <= 1e-12:
+                hull.pop()
+            else:
+                break
+        hull.append(idx)
+
+    max_conc = 0.0
+    for seg_i in range(len(hull) - 1):
+        i_l = hull[seg_i]
+        i_r = hull[seg_i + 1]
+        if i_r - i_l <= 1:
+            continue
+        ul, vl = float(u_samples[i_l]), float(v_low[i_l])
+        ur, vr = float(u_samples[i_r]), float(v_low[i_r])
+        du = ur - ul
+        dv = vr - vl
+        chord_len = math.hypot(du, dv)
+        if not math.isfinite(chord_len) or chord_len <= 1e-12 or abs(du) <= 1e-12:
+            continue
+        for j in range(i_l + 1, i_r):
+            uj = float(u_samples[j])
+            vj = float(v_low[j])
+            vc = vl + ((uj - ul) / du) * dv
+            chord_v[j] = vc
+            d_vert = vj - vc
+            if d_vert > 0.0:
+                d_perp = d_vert * (du / chord_len)
+                if math.isfinite(d_perp):
+                    perp_conc[j] = d_perp
+                    if d_perp > max_conc:
+                        max_conc = d_perp
+    return float(max_conc), chord_v, perp_conc
+
+
+def _v291_vertical_ray_mesh_y(
+    query_xz: np.ndarray,
+    mesh_local_v: np.ndarray,
+    mesh_faces: np.ndarray,
+    *,
+    mode: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Grid-accelerated exact vertical line-triangle intersection along occlusal e_y.
+
+    Evaluates ALL query_xz (K, 2) without truncation, returning (y_out (K,), hit_mask (K,))
+    with mode='max' (top crest) or mode='min' (bottom basal).
+    """
+    n_q = int(query_xz.shape[0])
+    y_out = np.full(n_q, -np.inf if mode == "max" else np.inf, dtype=np.float64)
+    hit_mask = np.zeros(n_q, dtype=bool)
+    if n_q == 0 or mesh_faces.shape[0] == 0:
+        return y_out, hit_mask
+
+    q_min = query_xz.min(axis=0)
+    q_max = query_xz.max(axis=0)
+
+    t0 = mesh_local_v[mesh_faces[:, 0]]
+    t1 = mesh_local_v[mesh_faces[:, 1]]
+    t2 = mesh_local_v[mesh_faces[:, 2]]
+
+    tri_x_min = np.minimum(np.minimum(t0[:, 0], t1[:, 0]), t2[:, 0])
+    tri_x_max = np.maximum(np.maximum(t0[:, 0], t1[:, 0]), t2[:, 0])
+    tri_z_min = np.minimum(np.minimum(t0[:, 2], t1[:, 2]), t2[:, 2])
+    tri_z_max = np.maximum(np.maximum(t0[:, 2], t1[:, 2]), t2[:, 2])
+
+    eps_bb = 1e-9
+    keep = (
+        (tri_x_max >= q_min[0] - eps_bb)
+        & (tri_x_min <= q_max[0] + eps_bb)
+        & (tri_z_max >= q_min[1] - eps_bb)
+        & (tri_z_min <= q_max[1] + eps_bb)
+    )
+    if not np.any(keep):
+        return y_out, hit_mask
+
+    t0 = t0[keep]
+    t1 = t1[keep]
+    t2 = t2[keep]
+    tri_x_min = tri_x_min[keep]
+    tri_x_max = tri_x_max[keep]
+    tri_z_min = tri_z_min[keep]
+    tri_z_max = tri_z_max[keep]
+
+    e01_x = t1[:, 0] - t0[:, 0]
+    e01_z = t1[:, 2] - t0[:, 2]
+    e02_x = t2[:, 0] - t0[:, 0]
+    e02_z = t2[:, 2] - t0[:, 2]
+    det = e01_x * e02_z - e01_z * e02_x
+    non_vert = np.abs(det) > 1e-14
+    if not np.any(non_vert):
+        return y_out, hit_mask
+
+    t0 = t0[non_vert]
+    t1 = t1[non_vert]
+    t2 = t2[non_vert]
+    tri_x_min = tri_x_min[non_vert]
+    tri_x_max = tri_x_max[non_vert]
+    tri_z_min = tri_z_min[non_vert]
+    tri_z_max = tri_z_max[non_vert]
+    e01_x = e01_x[non_vert]
+    e01_z = e01_z[non_vert]
+    e02_x = e02_x[non_vert]
+    e02_z = e02_z[non_vert]
+    inv_det = 1.0 / det[non_vert]
+    y0 = t0[:, 1]
+    dy1 = t1[:, 1] - y0
+    dy2 = t2[:, 1] - y0
+    t0_x = t0[:, 0]
+    t0_z = t0[:, 2]
+
+    n_tri = int(t0.shape[0])
+    bary_tol = 1e-9
+
+    def _eval_batch(q_idx_arr: np.ndarray, t_idx_arr: np.ndarray) -> None:
+        if q_idx_arr.size == 0 or t_idx_arr.size == 0:
+            return
+        tx0 = t0_x[t_idx_arr]
+        tz0 = t0_z[t_idx_arr]
+        e1x = e01_x[t_idx_arr]
+        e1z = e01_z[t_idx_arr]
+        e2x = e02_x[t_idx_arr]
+        e2z = e02_z[t_idx_arr]
+        idv = inv_det[t_idx_arr]
+        ty0 = y0[t_idx_arr]
+        tdy1 = dy1[t_idx_arr]
+        tdy2 = dy2[t_idx_arr]
+
+        # Chunk queries to keep temporary arrays small and cache-friendly.
+        chunk_q = max(1, min(1024, 262144 // max(1, t_idx_arr.size)))
+        for s_q in range(0, q_idx_arr.size, chunk_q):
+            sub_q = q_idx_arr[s_q:s_q + chunk_q]
+            qx = query_xz[sub_q, 0][:, None]
+            qz = query_xz[sub_q, 1][:, None]
+            dx = qx - tx0[None, :]
+            dz = qz - tz0[None, :]
+            w1 = (dx * e2z[None, :] - dz * e2x[None, :]) * idv[None, :]
+            w2 = (e1x[None, :] * dz - e1z[None, :] * dx) * idv[None, :]
+            w0 = 1.0 - w1 - w2
+            inside = (w0 >= -bary_tol) & (w1 >= -bary_tol) & (w2 >= -bary_tol)
+            if not np.any(inside):
+                continue
+            row_has = np.any(inside, axis=1)
+            hit_rows = np.flatnonzero(row_has)
+            ins_sub = inside[hit_rows]
+            w1_sub = w1[hit_rows]
+            w2_sub = w2[hit_rows]
+            y_mat = ty0[None, :] + w1_sub * tdy1[None, :] + w2_sub * tdy2[None, :]
+            if not np.all(np.isfinite(y_mat[ins_sub])):
+                raise BridgeError("Non-finite vertical ray intersection with surface")
+            if mode == "max":
+                y_masked = np.where(ins_sub, y_mat, -np.inf)
+                best_y = np.max(y_masked, axis=1)
+                target_idx = sub_q[hit_rows]
+                y_out[target_idx] = np.maximum(y_out[target_idx], best_y)
+                hit_mask[target_idx] = True
+            else:
+                y_masked = np.where(ins_sub, y_mat, np.inf)
+                best_y = np.min(y_masked, axis=1)
+                target_idx = sub_q[hit_rows]
+                y_out[target_idx] = np.minimum(y_out[target_idx], best_y)
+                hit_mask[target_idx] = True
+
+    # Small triangle count: direct vectorized batching is fastest.
+    if n_tri <= 64 or n_q <= 16:
+        _eval_batch(np.arange(n_q, dtype=np.int64), np.arange(n_tri, dtype=np.int64))
+        return y_out, hit_mask
+
+    # 2D uniform spatial grid in (x, z) over the query bounding box.
+    grid_n = 32
+    span_x = float(q_max[0] - q_min[0])
+    span_z = float(q_max[1] - q_min[1])
+    inv_dx = float(grid_n) / max(span_x, 1e-9)
+    inv_dz = float(grid_n) / max(span_z, 1e-9)
+
+    max_cell = float(grid_n - 1)
+    q_ix = np.clip(np.floor((query_xz[:, 0] - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    q_iz = np.clip(np.floor((query_xz[:, 1] - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
+    q_cell = q_ix * grid_n + q_iz
+
+    order_q = np.argsort(q_cell, kind="mergesort")
+    sorted_cells = q_cell[order_q]
+    unique_cells, start_idx = np.unique(sorted_cells, return_index=True)
+    end_idx = np.append(start_idx[1:], n_q)
+
+    t_ix0 = np.clip(np.floor((tri_x_min - eps_bb - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    t_ix1 = np.clip(np.floor((tri_x_max + eps_bb - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    t_iz0 = np.clip(np.floor((tri_z_min - eps_bb - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
+    t_iz1 = np.clip(np.floor((tri_z_max + eps_bb - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
+
+    for c_idx, cell_id in enumerate(unique_cells.tolist()):
+        cx = cell_id // grid_n
+        cz = cell_id % grid_n
+        t_mask = (t_ix0 <= cx) & (cx <= t_ix1) & (t_iz0 <= cz) & (cz <= t_iz1)
+        if not np.any(t_mask):
+            continue
+        q_in_cell = order_q[int(start_idx[c_idx]):int(end_idx[c_idx])]
+        _eval_batch(q_in_cell, np.flatnonzero(t_mask))
+
+    return y_out, hit_mask
+
+
+@dataclass(frozen=True)
+class BridgeConnectorBiomechanics:
+    """SE(3)-invariant bridge connector cross-section mechanics & pontic saddle QC (ESTIMATED)."""
+
+    span_length_mm: float
+    n_stations: int
+    min_area_mm2: float
+    min_second_moment_mm4: float
+    min_section_modulus_mm3: float
+    min_occluso_gingival_height_mm: float
+    min_bucco_lingual_width_mm: float
+    bottleneck_station_index: int
+    bottleneck_station_fraction: float
+    bottleneck_centroid_lps: Tuple[float, float, float]
+    bottleneck_area_mm2: float
+    bottleneck_second_moment_mm4: float
+    bottleneck_section_modulus_mm3: float
+    bottleneck_height_mm: float
+    bottleneck_width_mm: float
+    required_connector_area_mm2: float
+    required_section_modulus_mm3: float
+    required_occluso_gingival_height_mm: float
+    connector_area_ok: bool
+    section_modulus_ok: bool
+    occluso_gingival_height_ok: bool
+    connector_status: str
+    pontic_gingiva_checked: bool
+    pontic_min_basal_clearance_mm: Optional[float]
+    pontic_max_compression_mm: Optional[float]
+    max_pontic_compression_mm: Optional[float]
+    pontic_basal_concavity_mm: float
+    pontic_ridge_lap_overhang: bool
+    pontic_status: str
+    overall_status: str
+    violations: Tuple[str, ...]
+    bridge_id: Optional[str] = None
+    frame: str = "CBCT_LPS"
+    status: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        BridgeConnectorBiomechanics.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not BridgeConnectorBiomechanics:
+            raise BridgeError("Subclasses of BridgeConnectorBiomechanics are not allowed")
+        for fname in (
+            "span_length_mm",
+            "min_area_mm2",
+            "min_second_moment_mm4",
+            "min_section_modulus_mm3",
+            "min_occluso_gingival_height_mm",
+            "min_bucco_lingual_width_mm",
+            "bottleneck_area_mm2",
+            "bottleneck_second_moment_mm4",
+            "bottleneck_section_modulus_mm3",
+            "bottleneck_height_mm",
+            "bottleneck_width_mm",
+            "required_connector_area_mm2",
+            "required_section_modulus_mm3",
+            "required_occluso_gingival_height_mm",
+        ):
+            val = object.__getattribute__(self, fname)
+            if type(val) is not float or not math.isfinite(val) or val <= 0.0:
+                raise BridgeError(f"{fname} must be a positive finite float")
+
+        conc = object.__getattribute__(self, "pontic_basal_concavity_mm")
+        if type(conc) is not float or not math.isfinite(conc) or conc < 0.0:
+            raise BridgeError("pontic_basal_concavity_mm must be a non-negative finite float")
+
+        n_st = object.__getattribute__(self, "n_stations")
+        idx_bn = object.__getattribute__(self, "bottleneck_station_index")
+        frac_bn = object.__getattribute__(self, "bottleneck_station_fraction")
+        if type(n_st) is not int or not (1 <= n_st <= _V291_MAX_STATIONS):
+            raise BridgeError("n_stations out of valid range")
+        if type(idx_bn) is not int or not (0 <= idx_bn < n_st):
+            raise BridgeError("bottleneck_station_index out of valid range")
+        expected_frac = float(idx_bn + 1) / float(n_st + 1)
+        if type(frac_bn) is not float or not math.isfinite(frac_bn) or not math.isclose(
+            frac_bn, expected_frac, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise BridgeError("bottleneck_station_fraction inconsistent with station index")
+
+        centroid = object.__getattribute__(self, "bottleneck_centroid_lps")
+        if type(centroid) is not tuple or len(centroid) != 3:
+            raise BridgeError("bottleneck_centroid_lps must be a 3-tuple of finite floats")
+        for c_val in centroid:
+            if type(c_val) is not float or not math.isfinite(c_val):
+                raise BridgeError("bottleneck_centroid_lps entries must be finite floats")
+
+        # Global minima cannot exceed bottleneck station values.
+        min_area = object.__getattribute__(self, "min_area_mm2")
+        min_i = object.__getattribute__(self, "min_second_moment_mm4")
+        min_z = object.__getattribute__(self, "min_section_modulus_mm3")
+        min_h = object.__getattribute__(self, "min_occluso_gingival_height_mm")
+        min_w = object.__getattribute__(self, "min_bucco_lingual_width_mm")
+        bn_area = object.__getattribute__(self, "bottleneck_area_mm2")
+        bn_i = object.__getattribute__(self, "bottleneck_second_moment_mm4")
+        bn_z = object.__getattribute__(self, "bottleneck_section_modulus_mm3")
+        bn_h = object.__getattribute__(self, "bottleneck_height_mm")
+        bn_w = object.__getattribute__(self, "bottleneck_width_mm")
+        if (
+            min_area > bn_area + 1e-12
+            or min_i > bn_i + 1e-12
+            or min_z > bn_z + 1e-12
+            or min_h > bn_h + 1e-12
+            or min_w > bn_w + 1e-12
+        ):
+            raise BridgeError("Global minima exceed bottleneck station values")
+        if n_st == 1 and not (
+            math.isclose(min_area, bn_area, rel_tol=1e-12, abs_tol=1e-12)
+            and math.isclose(min_i, bn_i, rel_tol=1e-12, abs_tol=1e-12)
+            and math.isclose(min_z, bn_z, rel_tol=1e-12, abs_tol=1e-12)
+            and math.isclose(min_h, bn_h, rel_tol=1e-12, abs_tol=1e-12)
+            and math.isclose(min_w, bn_w, rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            raise BridgeError("Single-station minima must match bottleneck station")
+        # Overflow-safe exact rational physical bounds:
+        # 1) Cross-section area <= bounding box h * w
+        # 2) h/2 <= max(|y - y_c|) <= h  <=>  I <= Z * h <= 2 * I
+        f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
+        f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
+        if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+            raise BridgeError("Bottleneck cross-section area exceeds height * width bounding box")
+        f_zh = f_bn_z * f_bn_h
+        if (
+            f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
+            or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+        ):
+            raise BridgeError("Bottleneck section modulus violates physical bounds relative to I_occ and height")
+
+        for bname in (
+            "connector_area_ok",
+            "section_modulus_ok",
+            "occluso_gingival_height_ok",
+            "pontic_gingiva_checked",
+            "pontic_ridge_lap_overhang",
+            "requires_doctor_confirmation",
+        ):
+            if type(object.__getattribute__(self, bname)) is not bool:
+                raise BridgeError(f"{bname} must be an exact bool")
+
+        req_a = object.__getattribute__(self, "required_connector_area_mm2")
+        req_z = object.__getattribute__(self, "required_section_modulus_mm3")
+        req_h = object.__getattribute__(self, "required_occluso_gingival_height_mm")
+        # Exact identity: min_k min(A_k/A_req, Z_k/Z_req, h_k/h_req) == min(min_A/A_req, min_Z/Z_req, min_h/h_req).
+        # Prevents forged structs with failing global minima and a passing bottleneck station.
+        f_g_ratio = min(Fraction(min_area) / Fraction(req_a), Fraction(min_z) / Fraction(req_z), Fraction(min_h) / Fraction(req_h))
+        f_bn_ratio = min(f_bn_a / Fraction(req_a), f_bn_z / Fraction(req_z), f_bn_h / Fraction(req_h))
+        if f_bn_ratio > f_g_ratio * Fraction(1_000_000_000_010, 1_000_000_000_000) + Fraction(1, 10**12):
+            raise BridgeError("Bottleneck normalized safety ratio inconsistent with global minima")
+        if f_g_ratio < 1 and f_bn_ratio >= 1:
+            raise BridgeError("Failing global minima cannot have a passing bottleneck station")
+
+        exp_a_ok = min_area >= req_a
+        exp_z_ok = min_z >= req_z
+        exp_h_ok = min_h >= req_h
+        if (
+            object.__getattribute__(self, "connector_area_ok") is not exp_a_ok
+            or object.__getattribute__(self, "section_modulus_ok") is not exp_z_ok
+            or object.__getattribute__(self, "occluso_gingival_height_ok") is not exp_h_ok
+        ):
+            raise BridgeError("Connector pass/fail flags inconsistent with measured minima and thresholds")
+
+        exp_conn_status = "PASS" if (exp_a_ok and exp_z_ok and exp_h_ok) else "FAIL"
+        conn_status = object.__getattribute__(self, "connector_status")
+        if type(conn_status) is not str or conn_status != exp_conn_status:
+            raise BridgeError("connector_status inconsistent with connector checks")
+
+        checked = object.__getattribute__(self, "pontic_gingiva_checked")
+        p_clear = object.__getattribute__(self, "pontic_min_basal_clearance_mm")
+        p_comp = object.__getattribute__(self, "pontic_max_compression_mm")
+        p_limit = object.__getattribute__(self, "max_pontic_compression_mm")
+        p_rl = object.__getattribute__(self, "pontic_ridge_lap_overhang")
+        p_status = object.__getattribute__(self, "pontic_status")
+
+        if p_rl and conc <= _V291_CONCAVITY_EPS_MM:
+            raise BridgeError("pontic_ridge_lap_overhang cannot be True when pontic_basal_concavity_mm is zero")
+
+        exp_violations: List[str] = []
+        if not exp_a_ok:
+            exp_violations.append("connector_area_below_min")
+        if not exp_z_ok:
+            exp_violations.append("section_modulus_below_min")
+        if not exp_h_ok:
+            exp_violations.append("occluso_gingival_height_below_min")
+
+        if not checked:
+            if p_clear is not None or p_comp is not None or p_limit is not None or p_rl is not False:
+                raise BridgeError("Pontic gingiva fields must be None/False when pontic_gingiva_checked is False")
+            exp_p_status = "NOT_EVALUATED"
+        else:
+            if (
+                type(p_clear) is not float
+                or not math.isfinite(p_clear)
+                or type(p_comp) is not float
+                or not math.isfinite(p_comp)
+                or p_comp < 0.0
+                or type(p_limit) is not float
+                or not math.isfinite(p_limit)
+                or p_limit < 0.0
+            ):
+                raise BridgeError("Invalid pontic gingiva clearance/compression values")
+            if not math.isclose(p_comp, max(0.0, -p_clear), rel_tol=1e-12, abs_tol=1e-12):
+                raise BridgeError("pontic_max_compression_mm inconsistent with pontic_min_basal_clearance_mm")
+            if p_comp > p_limit:
+                exp_violations.append("pontic_compression_exceeds_limit")
+            if p_rl:
+                exp_violations.append("pontic_ridge_lap_overhang")
+            exp_p_status = "PASS" if (p_comp <= p_limit and not p_rl) else "FAIL"
+
+        if type(p_status) is not str or p_status != exp_p_status:
+            raise BridgeError("pontic_status inconsistent with pontic checks")
+
+        exp_overall = "PASS" if (exp_conn_status == "PASS" and exp_p_status in ("PASS", "NOT_EVALUATED")) else "FAIL"
+        overall = object.__getattribute__(self, "overall_status")
+        if type(overall) is not str or overall != exp_overall:
+            raise BridgeError("overall_status inconsistent with child statuses")
+
+        violations = object.__getattribute__(self, "violations")
+        if type(violations) is not tuple or any(type(v) is not str for v in violations):
+            raise BridgeError("violations must be a tuple of plain str")
+        if violations != tuple(exp_violations):
+            raise BridgeError("violations tuple inconsistent with failed checks")
+
+        bid = object.__getattribute__(self, "bridge_id")
+        if bid is not None:
+            _v291_validate_clean_id(bid, "bridge_id")
+
+        if (
+            type(object.__getattribute__(self, "frame")) is not str
+            or object.__getattribute__(self, "frame") != "CBCT_LPS"
+            or type(object.__getattribute__(self, "status")) is not str
+            or object.__getattribute__(self, "status") != "ESTIMATED"
+            or type(object.__getattribute__(self, "review_status")) is not str
+            or object.__getattribute__(self, "review_status") != "draft_ai"
+            or object.__getattribute__(self, "requires_doctor_confirmation") is not True
+        ):
+            raise BridgeError("Invalid clinical metadata on BridgeConnectorBiomechanics")
+
+
+def evaluate_bridge_connector_and_pontic_qc(
+    bridge_vertices_lps: Any,
+    bridge_faces: Any,
+    *,
+    span_start_lps: Any,
+    span_end_lps: Any,
+    occlusal_axis_lps: Any,
+    min_connector_area_mm2: float,
+    min_section_modulus_mm3: float,
+    min_occluso_gingival_height_mm: float,
+    gingiva_vertices_lps: Any = None,
+    gingiva_faces: Any = None,
+    max_pontic_compression_mm: Optional[float] = None,
+    n_stations: int = 21,
+    bridge_id: Optional[str] = None,
+) -> BridgeConnectorBiomechanics:
+    """Deterministic SE(3)-1000mm invariant bridge connector mechanics & pontic saddle QC.
+
+    Slices the closed bridge mesh at ``n_stations`` strictly interior planes orthogonal to the
+    span axis ``span_start_lps -> span_end_lps`` and computes exact Green's-theorem cross-section
+    area ``A``, centroid, occlusal second moment of area ``I_occ = integral((y - y_c)^2 dA)``,
+    elastic bending section modulus ``Z_occ = I_occ / max(|y - y_c|)``, occluso-gingival height
+    ``h_mm``, and bucco-lingual width ``w_mm``. All clinical limits must be provided explicitly.
+    """
+    req_area = _v291_strict_real(min_connector_area_mm2, "min_connector_area_mm2")
+    req_modulus = _v291_strict_real(min_section_modulus_mm3, "min_section_modulus_mm3")
+    req_height = _v291_strict_real(min_occluso_gingival_height_mm, "min_occluso_gingival_height_mm")
+    n_st = _v291_strict_int(n_stations, "n_stations", min_value=1, max_value=_V291_MAX_STATIONS)
+    clean_bid = _v291_validate_clean_id(bridge_id, "bridge_id") if bridge_id is not None else None
+
+    gingiva_args = (gingiva_vertices_lps, gingiva_faces, max_pontic_compression_mm)
+    n_gingiva_present = sum(1 for item in gingiva_args if item is not None)
+    if n_gingiva_present not in (0, 3):
+        raise BridgeError(
+            "gingiva_vertices_lps, gingiva_faces, and max_pontic_compression_mm must either all be provided or all be None"
+        )
+    max_comp_limit: Optional[float] = None
+    if n_gingiva_present == 3:
+        max_comp_limit = _v291_strict_real(
+            max_pontic_compression_mm, "max_pontic_compression_mm", allow_zero=True, allow_negative=False
+        )
+
+    span_start = _v291_validate_vec3(span_start_lps, "span_start_lps")
+    span_end = _v291_validate_vec3(span_end_lps, "span_end_lps")
+    occ_raw = _v291_validate_vec3(occlusal_axis_lps, "occlusal_axis_lps")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        span_vec = span_end - span_start
+        if not np.all(np.isfinite(span_vec)):
+            raise BridgeError("Span vector overflow")
+        span_len = float(np.linalg.norm(span_vec))
+        if not math.isfinite(span_len) or span_len <= 1e-6 or span_len > _V291_MAX_GEOM_MAG_MM:
+            raise BridgeError("span_start_lps and span_end_lps must be distinct bounded finite points")
+        e_x = span_vec / span_len
+
+        occ_norm = float(np.linalg.norm(occ_raw))
+        if not math.isfinite(occ_norm) or occ_norm <= 1e-9 or occ_norm > _V291_MAX_GEOM_MAG_MM:
+            raise BridgeError("occlusal_axis_lps must be a non-zero bounded finite vector")
+        occ_unit = occ_raw / occ_norm
+
+        proj_occ = occ_unit - float(np.dot(occ_unit, e_x)) * e_x
+        sin_ang = float(np.linalg.norm(proj_occ))
+        if not math.isfinite(sin_ang) or sin_ang < 1e-3:
+            raise BridgeError("occlusal_axis_lps is collinear with the bridge span axis")
+        e_y = proj_occ / sin_ang
+        e_z = np.cross(e_x, e_y)
+        ez_norm = float(np.linalg.norm(e_z))
+        if not math.isfinite(ez_norm) or ez_norm <= 1e-9:
+            raise BridgeError("Degenerate bridge coordinate frame")
+        e_z = e_z / ez_norm
+
+    basis = np.column_stack((e_x, e_y, e_z))
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3] = basis
+    pose[:3, 3] = span_start
+    frames.assert_rigid(pose)
+
+    bv, bf = _v291_validate_mesh_arrays(
+        bridge_vertices_lps, bridge_faces, "bridge", min_verts=4, min_faces=4, require_closed_outward=True
+    )
+    # Subtract origin BEFORE rotating for exact SE(3) invariance at >=1000 mm translations.
+    with np.errstate(over="ignore", invalid="ignore"):
+        rel_b = bv - span_start[None, :]
+        local_b = rel_b @ basis
+    if not np.all(np.isfinite(local_b)) or float(np.max(np.abs(local_b))) > _V291_MAX_GEOM_MAG_MM:
+        raise BridgeError("Bridge coordinates overflow local rigid frame")
+
+    stations = np.linspace(0.0, span_len, n_st + 2, dtype=np.float64)[1:-1]
+    slices: List[Dict[str, Any]] = [_v291_slice_bridge_plane(local_b, bf, float(x_s)) for x_s in stations]
+
+    min_area = min(s["area_mm2"] for s in slices)
+    min_i = min(s["second_moment_mm4"] for s in slices)
+    min_z = min(s["section_modulus_mm3"] for s in slices)
+    min_h = min(s["height_mm"] for s in slices)
+    min_w = min(s["width_mm"] for s in slices)
+
+    # Identify bottleneck station with 1e-12 relative tie-break so uniform prisms remain
+    # deterministic under SE(3) 1000 mm floating-point noise (never jumping stations).
+    ratios = [
+        min(s["area_mm2"] / req_area, s["section_modulus_mm3"] / req_modulus, s["height_mm"] / req_height)
+        for s in slices
+    ]
+    min_ratio = min(ratios)
+    tied_ratio = [i for i, r in enumerate(ratios) if r <= min_ratio * (1.0 + 1e-12) + 1e-15]
+    # Never let a passing station tie a failing one.
+    if min_ratio < 1.0:
+        failing_tied = [i for i in tied_ratio if ratios[i] < 1.0]
+        if failing_tied:
+            tied_ratio = failing_tied
+    min_a_tied = min(slices[i]["area_mm2"] for i in tied_ratio)
+    tied_area = [i for i in tied_ratio if slices[i]["area_mm2"] <= min_a_tied * (1.0 + 1e-12) + 1e-15]
+    min_z_tied = min(slices[i]["section_modulus_mm3"] for i in tied_area)
+    tied_z = [i for i in tied_area if slices[i]["section_modulus_mm3"] <= min_z_tied * (1.0 + 1e-12) + 1e-15]
+    bn_idx = tied_z[0]
+    bn = slices[bn_idx]
+    bn_frac = float(bn_idx + 1) / float(n_st + 1)
+    bn_local = np.array([bn["station_x"], bn["centroid_y"], bn["centroid_z"]], dtype=np.float64)
+    bn_lps_arr = span_start + basis @ bn_local
+    if not np.all(np.isfinite(bn_lps_arr)):
+        raise BridgeError("Non-finite bottleneck centroid in LPS frame")
+    bn_centroid_lps = (float(bn_lps_arr[0]), float(bn_lps_arr[1]), float(bn_lps_arr[2]))
+
+    # Exact lower-convex-hull chord concavity along bucco-lingual axis across stations
+    # (detects both horizontal AND tilted concave ridge-lap saddles on sloped ridges).
+    station_basal: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    max_concavity = 0.0
+    for s in slices:
+        u_samp, v_low = _v291_basal_profile_samples(s)
+        st_conc, chord_v, perp_conc = _v291_basal_lower_hull_concavity(u_samp, v_low)
+        station_basal.append((s["station_x"], u_samp, v_low, chord_v, perp_conc))
+        if math.isfinite(st_conc) and st_conc > max_concavity:
+            max_concavity = st_conc
+
+    pontic_checked = n_gingiva_present == 3
+    pontic_min_clearance: Optional[float] = None
+    pontic_max_comp: Optional[float] = None
+    ridge_lap_overhang = False
+
+    if pontic_checked:
+        assert max_comp_limit is not None
+        gv, gf = _v291_validate_mesh_arrays(
+            gingiva_vertices_lps, gingiva_faces, "gingiva", min_verts=3, min_faces=1, require_closed_outward=False
+        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            local_g = (gv - span_start[None, :]) @ basis
+        if not np.all(np.isfinite(local_g)) or float(np.max(np.abs(local_g))) > _V291_MAX_GEOM_MAG_MM:
+            raise BridgeError("Gingiva coordinates overflow local rigid frame")
+
+        # Direction 1a: station basal samples -> gingiva top surface along e_y
+        q1_list: List[np.ndarray] = []
+        v1_list: List[np.ndarray] = []
+        station_offsets: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        cursor = 0
+        for x_s, u_samp, v_low, chord_v, perp_conc in station_basal:
+            k = len(u_samp)
+            q_xz = np.column_stack((np.full(k, x_s, dtype=np.float64), u_samp))
+            q1_list.append(q_xz)
+            v1_list.append(v_low)
+            station_offsets.append((cursor, cursor + k, u_samp, v_low, chord_v, perp_conc))
+            cursor += k
+
+        q1_all = np.vstack(q1_list)
+        v1_all = np.concatenate(v1_list)
+        g_top_y, g_hit = _v291_vertical_ray_mesh_y(q1_all, local_g, gf, mode="max")
+
+        clearances: List[float] = []
+        if np.any(g_hit):
+            clr1 = v1_all[g_hit] - g_top_y[g_hit]
+            if not np.all(np.isfinite(clr1)):
+                raise BridgeError("Non-finite pontic basal clearance")
+            clearances.append(float(np.min(clr1)))
+
+        # Direction 1b (P1-3): ALL bridge vertices & downward-facing face centroids strictly inside
+        # (eps_x, span_len - eps_x) -> gingiva top surface along -e_y (catches protrusions between
+        # stations while keeping exact end-cap vertices invariant under SE(3) 1000 mm FP rounding).
+        eps_x = 1e-6 * span_len
+        b_v_in_span = (local_b[:, 0] > eps_x) & (local_b[:, 0] < span_len - eps_x)
+        b_fn = np.cross(local_b[bf[:, 1]] - local_b[bf[:, 0]], local_b[bf[:, 2]] - local_b[bf[:, 0]])
+        b_down_faces = b_fn[:, 1] < -1e-12
+        b_cand_parts: List[np.ndarray] = []
+        if np.any(b_v_in_span):
+            b_cand_parts.append(local_b[b_v_in_span])
+        if np.any(b_down_faces):
+            df_idx = np.flatnonzero(b_down_faces)
+            b_down_c = (local_b[bf[df_idx, 0]] + local_b[bf[df_idx, 1]] + local_b[bf[df_idx, 2]]) / 3.0
+            c_in_span = (b_down_c[:, 0] > eps_x) & (b_down_c[:, 0] < span_len - eps_x)
+            if np.any(c_in_span):
+                b_cand_parts.append(b_down_c[c_in_span])
+        if b_cand_parts:
+            b_pts_span = np.vstack(b_cand_parts)
+            g_top_bv, g_hit_bv = _v291_vertical_ray_mesh_y(b_pts_span[:, [0, 2]], local_g, gf, mode="max")
+            if np.any(g_hit_bv):
+                clr1b = b_pts_span[g_hit_bv, 1] - g_top_bv[g_hit_bv]
+                if not np.all(np.isfinite(clr1b)):
+                    raise BridgeError("Non-finite bridge-vertex to gingiva clearance")
+                clearances.append(float(np.min(clr1b)))
+
+        # Check geometric ridge-lap overhang (P2-3): concave basal arch (horizontal OR tilted)
+        # whose supporting buccal-lingual rim chord drops below the underlying gingival surface
+        # (i.e., gingival ridge rises into the concave saddle recess above the rim chord).
+        for start_i, end_i, u_samp, _v_low, chord_v, perp_conc in station_offsets:
+            if len(u_samp) < 3:
+                continue
+            sub_y = g_top_y[start_i:end_i]
+            sub_hit = g_hit[start_i:end_i]
+            for j in range(1, len(u_samp) - 1):
+                if not bool(sub_hit[j]):
+                    continue
+                if float(perp_conc[j]) > _V291_CONCAVITY_EPS_MM and float(chord_v[j]) < float(sub_y[j]) - _V291_CONCAVITY_EPS_MM:
+                    ridge_lap_overhang = True
+                    break
+            if ridge_lap_overhang:
+                break
+
+        # Direction 2 (P1-3): ALL gingiva vertices & centroids inside bridge (x, z) footprint ->
+        # bridge basal surface (NO global-y truncation / argpartition blindness!).
+        b_z_min = float(np.min(local_b[:, 2]))
+        b_z_max = float(np.max(local_b[:, 2]))
+        g_centroids = (local_g[gf[:, 0]] + local_g[gf[:, 1]] + local_g[gf[:, 2]]) / 3.0
+        g_pts = np.vstack((local_g, g_centroids))
+        in_fp = (
+            (g_pts[:, 0] > eps_x)
+            & (g_pts[:, 0] < span_len - eps_x)
+            & (g_pts[:, 2] >= b_z_min - 1e-9)
+            & (g_pts[:, 2] <= b_z_max + 1e-9)
+        )
+        if np.any(in_fp):
+            cand_g = g_pts[in_fp]
+            b_bot_y, b_hit = _v291_vertical_ray_mesh_y(cand_g[:, [0, 2]], local_b, bf, mode="min")
+            if np.any(b_hit):
+                clr2 = b_bot_y[b_hit] - cand_g[b_hit, 1]
+                if not np.all(np.isfinite(clr2)):
+                    raise BridgeError("Non-finite gingiva-to-pontic clearance")
+                clearances.append(float(np.min(clr2)))
+
+        if not clearances:
+            raise BridgeError("Gingiva mesh does not underlie the bridge span along occlusal_axis_lps")
+
+        pontic_min_clearance = float(min(clearances))
+        if not math.isfinite(pontic_min_clearance):
+            raise BridgeError("Non-finite pontic clearance")
+        pontic_max_comp = max(0.0, -pontic_min_clearance)
+
+    # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.
+    for val in (min_area, min_i, min_z, min_h, min_w, max_concavity):
+        if not math.isfinite(val):
+            raise BridgeError("Non-finite bridge biomechanics metric")
+
+    area_ok = bool(min_area >= req_area)
+    modulus_ok = bool(min_z >= req_modulus)
+    height_ok = bool(min_h >= req_height)
+    connector_status = "PASS" if (area_ok and modulus_ok and height_ok) else "FAIL"
+
+    violations: List[str] = []
+    if not area_ok:
+        violations.append("connector_area_below_min")
+    if not modulus_ok:
+        violations.append("section_modulus_below_min")
+    if not height_ok:
+        violations.append("occluso_gingival_height_below_min")
+
+    if not pontic_checked:
+        pontic_status = "NOT_EVALUATED"
+    else:
+        assert pontic_max_comp is not None and max_comp_limit is not None
+        if not (math.isfinite(pontic_max_comp) and math.isfinite(max_comp_limit)):
+            raise BridgeError("Non-finite pontic compression metric")
+        comp_ok = bool(pontic_max_comp <= max_comp_limit)
+        if not comp_ok:
+            violations.append("pontic_compression_exceeds_limit")
+        if ridge_lap_overhang:
+            violations.append("pontic_ridge_lap_overhang")
+        pontic_status = "PASS" if (comp_ok and not ridge_lap_overhang) else "FAIL"
+
+    overall_status = "PASS" if (connector_status == "PASS" and pontic_status in ("PASS", "NOT_EVALUATED")) else "FAIL"
+
+    return BridgeConnectorBiomechanics(
+        span_length_mm=float(span_len),
+        n_stations=int(n_st),
+        min_area_mm2=float(min_area),
+        min_second_moment_mm4=float(min_i),
+        min_section_modulus_mm3=float(min_z),
+        min_occluso_gingival_height_mm=float(min_h),
+        min_bucco_lingual_width_mm=float(min_w),
+        bottleneck_station_index=int(bn_idx),
+        bottleneck_station_fraction=float(bn_frac),
+        bottleneck_centroid_lps=bn_centroid_lps,
+        bottleneck_area_mm2=float(bn["area_mm2"]),
+        bottleneck_second_moment_mm4=float(bn["second_moment_mm4"]),
+        bottleneck_section_modulus_mm3=float(bn["section_modulus_mm3"]),
+        bottleneck_height_mm=float(bn["height_mm"]),
+        bottleneck_width_mm=float(bn["width_mm"]),
+        required_connector_area_mm2=float(req_area),
+        required_section_modulus_mm3=float(req_modulus),
+        required_occluso_gingival_height_mm=float(req_height),
+        connector_area_ok=area_ok,
+        section_modulus_ok=modulus_ok,
+        occluso_gingival_height_ok=height_ok,
+        connector_status=connector_status,
+        pontic_gingiva_checked=pontic_checked,
+        pontic_min_basal_clearance_mm=pontic_min_clearance,
+        pontic_max_compression_mm=pontic_max_comp,
+        max_pontic_compression_mm=max_comp_limit,
+        pontic_basal_concavity_mm=float(max_concavity),
+        pontic_ridge_lap_overhang=bool(ridge_lap_overhang),
+        pontic_status=pontic_status,
+        overall_status=overall_status,
+        violations=tuple(violations),
+        bridge_id=clean_bid,
+    )
