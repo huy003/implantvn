@@ -781,3 +781,462 @@ def test_r2_p1_4_p2_2_session_state_roundtrip_and_mutated_artifact_rejected() ->
     bad_art.version = -5
     with pytest.raises(ReviewError):
         g.add(bad_art)
+
+
+# ---------------------------------------------------------------------------
+# R3 Regression Tests closing ALL 7 AUDIT_V2138R.md findings (1 P0, 3 P1, 3 P2)
+# ---------------------------------------------------------------------------
+def test_r3_p0_1_clinician_export_safety_keys_null_collisions_and_ancestor_upstream_binding_closed() -> None:
+    cfg = _cfg()
+    g = _chain()
+    _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
+
+    # Repro 1: clinician -> export MUST enforce required_safety_keys parity across all bundle options.
+    c_a = _cand("A", 10, 1, 5, clr=3.0, extra={"min_bone_wall_mm": 2.0})
+    c_b = _cand("B", 12, 2, 6, clr=3.5, extra={"min_bone_wall_mm": 2.0})
+    res_ab = decide([c_a, c_b], cfg)
+    mut_a = deepcopy(c_a)
+    del mut_a.metrics["clearance_ian_mm"]
+    with pytest.raises(OptionsError):
+        build_option_presentation(res_ab, [mut_a, c_b], g, mode="patient")
+    b_clin_ab = build_option_presentation(res_ab, [mut_a, c_b], g, mode="clinician")
+    with pytest.raises(OptionsError, match="clearance_ian_mm"):
+        export_approved_options_for_cost(b_clin_ab, g)
+
+    # Also blocked when the sibling holding clearance_ian_mm is in rejected_options.
+    c_rej = _cand("R", 8, 1, 4, clr=1.0, extra={"min_bone_wall_mm": 2.0})
+    res_ar = decide([c_a, c_rej], cfg)
+    b_clin_ar = build_option_presentation(res_ar, [mut_a, c_rej], g, mode="clinician")
+    with pytest.raises(OptionsError, match="clearance_ian_mm"):
+        export_approved_options_for_cost(b_clin_ar, g)
+
+    # Repro 2: unmeasured hard collision / overlap / violation_count=None MUST fail closed.
+    r_base = decide([_cand("A", 10, 1, 5, clr=3.0)], cfg)
+    for null_flag in (
+        {"collision_ian": None},
+        {"collision_canal": None},  # even while clearance_ian_mm=3.0 is finite!
+        {"clearance_sinus_mm": 4.0, "collision_canal": None},
+        {"clearance_sinus_mm": 4.0, "collision_sinus": None},
+        {"collision_nerve": None},
+        {"collision_drill": None},
+        {"collision_drill_canal": None},
+        {"collision_canal_path": None},
+        {"pair_overlap": None},
+        {"violation_count": None},
+        {"pair_violation_count": None},
+    ):
+        c_null = _cand("A", 10, 1, 5, clr=3.0, extra=null_flag)
+        with pytest.raises(OptionsError):
+            build_option_presentation(r_base, [c_null], g, mode="patient")
+        b_clin_null = build_option_presentation(r_base, [c_null], g, mode="clinician")
+        with pytest.raises(OptionsError):
+            export_approved_options_for_cost(b_clin_null, g)
+
+    # Repro 3a: ancestor artifact (anatomy_canal) bundle MUST NEVER export on approved_plan (v1 or re-approved v2).
+    res_single = decide([c_a], cfg)
+    b_anat_v1 = build_option_presentation(res_single, [c_a], g, artifact_id="anatomy_canal", mode="patient")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_anat_v1, g, artifact_id="approved_plan")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_anat_v1, g, artifact_id="implant_candidates")
+
+    g_v2 = _chain()
+    _approve(g_v2, "anatomy_canal", "implant_candidates", "approved_plan")
+    b_anat_stale = build_option_presentation(res_single, [c_a], g_v2, artifact_id="anatomy_canal", mode="patient")
+    g_v2.new_version("implant_candidates", by=REVIEWER)
+    g_v2.new_version("approved_plan", by=REVIEWER)
+    _approve(g_v2, "implant_candidates", "approved_plan")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_anat_stale, g_v2, artifact_id="approved_plan")
+
+    # Repro 3b: forged OptionPresentationBundle with upstream_versions=() MUST fail export when graph has upstream.
+    forged_no_up = OptionPresentationBundle(
+        ordering_rule="front_then_dominance_count_then_id",
+        disclaimer="No best option",
+        config_version=cfg.version,
+        no_feasible=False,
+        pareto_options=(
+            PresentedOption(
+                candidate_id="A",
+                section="pareto",
+                front_index=0,
+                dominated_by=(),
+                rejection_reasons=(),
+                plan={"diameter_mm": 4.0, "length_mm": 10.0},
+                metrics={"clearance_ian_mm": 3.0, "in_catalog": True},
+                review_status="approved",
+                clinician_edited=False,
+            ),
+        ),
+        dominated_options=(),
+        rejected_options=(),
+        presented_order=("A",),
+        mode="patient",
+        source_artifact_id="approved_plan",
+        source_artifact_version=2,
+        upstream_versions=(),
+    )
+    with pytest.raises(OptionsError, match="upstream"):
+        export_approved_options_for_cost(forged_no_up, g_v2, artifact_id="approved_plan")
+
+
+def test_r3_p1_1_all_f06_quantitative_claims_blocked_and_clean_controls_pass() -> None:
+    f06_narrative_claims = [
+        "HUraw",
+        "meanHU",
+        "huMean",
+        "850 H=U",
+        "850 H:U",
+        "D=2",
+        "Độ xám: 850",
+        "độ xám 850",
+        "gray value: 850",
+        "gray value 850",
+        "mật độ là 850",
+        "bone class 2",
+        "xương loại 2",
+        "Q&B",
+    ]
+    for claim in f06_narrative_claims:
+        for setter in (
+            lambda d, v=claim: d["options"][0].__setitem__("note", v),
+            lambda d, v=claim: d["bone_quality"].__setitem__("note", v),
+            lambda d, v=claim: d["decision"].__setitem__("rejected", {"opt-99": [v]}),
+            lambda d, v=claim: d["augmentation"].__setitem__("note", v),
+            lambda d, v=claim: d["clinician_approval"].__setitem__("note", v),
+            lambda d, v=claim: d["measurements"][0].__setitem__("note", v),
+        ):
+            case = make_valid_approved_case()
+            setter(case)
+            with pytest.raises(SchemaValidationError):
+                validate_case(case)
+
+    f06_gv_claims = [
+        "uncalibrated HU ~ 340",
+        "uncalibrated HU is 340",
+        "HUraw",
+        "meanHU",
+        "850 H=U",
+        "850 H:U",
+        "D=2",
+        "Độ xám: 850",
+        "uncalibrated gray value: 850",
+        "uncalibrated xương loại 2",
+        "bone class 2",
+        "Q&B",
+    ]
+    for gv_claim in f06_gv_claims:
+        case = make_valid_approved_case()
+        case["volume"]["gray_values"] = gv_claim
+        with pytest.raises(SchemaValidationError):
+            validate_case(case)
+
+    # Clean positive controls: SHA-256 hashes (containing d2/00100010/0123456789), EN/VN disclaimers, VN clinical prose.
+    clean = make_valid_approved_case()
+    tricky_sha = "d2" + "00100010" + "0123456789" + ("a1b2c3f4" * 5) + "ef01"
+    assert len(tricky_sha) == 64
+    clean["source"]["manifest_sha256"] = tricky_sha
+    clean["notes"] = (
+        f"Chủ động điều chỉnh hướng đặt trụ 3D, dự phòng 2 mm, BS. Ái đã kiểm tra; last_hash={tricky_sha}"
+    )
+    for valid_gv in (
+        "rescaled stored values; CBCT gray value ≠ calibrated HU",
+        "GV chưa hiệu chuẩn · UNVERIFIED / ESTIMATED · cần bác sĩ duyệt",
+        "Giá trị độ xám CBCT chưa hiệu chuẩn, không phải HU",
+    ):
+        clean["volume"]["gray_values"] = valid_gv
+        validate_case(clean)
+
+
+def test_r3_p1_2_all_phi_dicom_bypasses_exempt_paths_and_four_zero_echo_leaks_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ivn.schema_validate as sv
+
+    bad_phi_keys = [
+        "AdmissionID",
+        "(0010,0010)",
+        "(0010,0020)",
+        "00100010",
+        "00100020",
+        "(0008,0050)",
+        "00080050",
+        "dob.str",
+        "mrn.code",
+        "patient/name",
+        "patient:id",
+        "first_name",
+        "last_name",
+        "surname",
+        "can_cuoc",
+        "chung_minh",
+        "acce\u03c3\u03c3ion_number",
+        "addre\u03c3\u03c3",
+        "ngay_\u03c3inh",
+    ]
+    for bad_k in bad_phi_keys:
+        d = make_valid_approved_case()
+        d["options"][0]["metrics"][bad_k] = "SYNTH_VAL"
+        with pytest.raises(SchemaValidationError) as exc_info:
+            validate_case(d)
+        msg = str(exc_info.value)
+        assert bad_k not in msg
+
+    bad_phi_values = [
+        ("AdmissionID: ADM-999", "ADM-999"),
+        ("(0010,0010) Nguyen Van A", "Nguyen Van A"),
+        ("00100010 Nguyen Van A", "Nguyen Van A"),
+        ("InstitutionName: Benh vien ABC", "Benh vien ABC"),
+        ("ReferringPhysicianName: Dr. Smith", "Dr. Smith"),
+        ("FirstName: Nguyen, LastName: An", "Nguyen"),
+        ("Address: 123 Le Loi", "123 Le Loi"),
+        ("Phone: 1234-5678", "1234-5678"),
+        ("CanCuoc: ABC12345", "ABC12345"),
+        ("Passport: B1234567", "B1234567"),
+        ("StudyDate: 20260101", "20260101"),
+        ("a@b.c", "a@b.c"),
+        ("+65123456", "+65123456"),
+    ]
+    for bad_val, secret_token in bad_phi_values:
+        d = make_valid_approved_case()
+        d["options"][0]["note"] = bad_val
+        with pytest.raises(SchemaValidationError) as exc_info:
+            validate_case(d)
+        assert secret_token not in str(exc_info.value)
+
+    # Narrowed path exemptions: source.cbct & volume.sorted_by MUST NOT pass arbitrary PHI/emails/phones.
+    phi_payload = "PatientName: Nguyen Van A patient@clinic.vn 0912345678"
+    for mut in (
+        lambda c: c["source"].__setitem__("cbct", phi_payload),
+        lambda c: c["source"].__setitem__("cbct", "a@b.c"),
+        lambda c: c["source"].__setitem__("cbct", "+65123456"),
+        lambda c: c["volume"].__setitem__("sorted_by", phi_payload),
+        lambda c: c["volume"].__setitem__("sorted_by", "ImagePositionPatient · a@b.c"),
+        lambda c: c["volume"].__setitem__("sorted_by", "ImagePositionPatient · +65123456"),
+    ):
+        d = make_valid_approved_case()
+        mut(d)
+        with pytest.raises(SchemaValidationError) as exc_info:
+            validate_case(d)
+        msg = str(exc_info.value)
+        for forbidden in ("Nguyen Van A", "patient@clinic.vn", "0912345678", "a@b.c", "+65123456"):
+            assert forbidden not in msg
+
+    # Zero-echo leak 1: PHI key + PHI value inside options[0].metrics.
+    d1 = make_valid_approved_case()
+    d1["options"][0]["metrics"]["patient_name_vi"] = "PatientName: Nguyen Van A, 0912345678"
+    with pytest.raises(SchemaValidationError) as exc1:
+        validate_case(d1)
+    for tok in ("patient_name_vi", "Nguyen Van A", "0912345678"):
+        assert tok not in str(exc1.value)
+
+    # Zero-echo leak 2: combined PHI + F06 claim in notes / gray_values.
+    for note_mut in (
+        lambda c: c["options"][0].__setitem__("note", "PatientName: Nguyen Van A, patient@clinic.vn, 340 HU"),
+        lambda c: c["measurements"][0].__setitem__("note", "PatientName: Nguyen Van A, patient@clinic.vn, 340 HU"),
+        lambda c: c["augmentation"].__setitem__("note", "PatientName: Nguyen Van A, patient@clinic.vn, D2"),
+        lambda c: c["bone_quality"].__setitem__("note", "PatientName: Nguyen Van A, patient@clinic.vn, 340 HU"),
+        lambda c: c["clinician_approval"].__setitem__("note", "PatientName: Nguyen Van A, patient@clinic.vn, 340 HU"),
+        lambda c: c["volume"].__setitem__("gray_values", "PatientName: Nguyen Van A, calibrated 340 HU"),
+    ):
+        d2 = make_valid_approved_case()
+        note_mut(d2)
+        with pytest.raises(SchemaValidationError) as exc2:
+            validate_case(d2)
+        for tok in ("Nguyen Van A", "patient@clinic.vn"):
+            assert tok not in str(exc2.value)
+
+    # Zero-echo leaks 3 & 4 (even if Draft202012Validator is present and would echo property names!):
+    class _EchoingValidator:
+        def __init__(self, schema: Any) -> None:
+            self.schema = schema
+
+        def iter_errors(self, data: Any) -> list[Any]:
+            return [type("E", (), {"absolute_path": [], "message": f"Additional properties: {list(data.keys())!r}"})()]
+
+    monkeypatch.setattr(sv, "Draft202012Validator", _EchoingValidator)
+
+    d3 = make_valid_approved_case()
+    d3["options"][0]["metrics"]["patient_name_hu"] = "SYNTH_VAL"
+    with pytest.raises(SchemaValidationError) as exc3:
+        validate_case(d3)
+    assert "patient_name_hu" not in str(exc3.value)
+
+    d4 = make_valid_approved_case()
+    d4["PatientName"] = "Nguyen Van A"
+    with pytest.raises(SchemaValidationError) as exc4:
+        validate_case(d4)
+    assert "PatientName" not in str(exc4.value)
+    assert "Nguyen Van A" not in str(exc4.value)
+
+
+def test_r3_p1_3_canonical_r16_unsegmented_root_none_and_sinus_lift_crestal_supported() -> None:
+    g = _chain()
+    _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
+
+    r16_cfg = DecisionConfig.from_dict({
+        "version": "SYNTH-R16-DEC-1",
+        "approved_by": REVIEWER,
+        "constraints": [
+            {"id": "C-RBH", "metric": "residual_bone_height_mm", "op": ">", "value": 0.0, "source": "synth-r16"},
+            {"id": "C-WALL", "metric": "min_bone_wall_effective_mm", "op": ">=", "value": 0.25, "source": "synth-r16"},
+            {"id": "C-CONT", "metric": "bone_containment_ratio", "op": ">=", "value": 0.95, "source": "synth-r16"},
+            {"id": "C-CAT", "metric": "in_catalog", "op": "==", "value": True, "source": "synth-r16"},
+        ],
+        "objectives": [
+            {"metric": "estimated_cost_vnd", "sense": "min"},
+            {"metric": "intervention_level", "sense": "min"},
+        ],
+    })
+
+    for lift_graft in ("sinus_lift_lateral", "sinus_lift_crestal", "sinus_lift_closed"):
+        r16_lift = Candidate(
+            id=f"SYNTH-3.5x8.5__p0000__{lift_graft}_0",
+            plan=_plan(d=3.5, length=8.5, p=(0.0, 0.0, 5.3), ax=(0.0, 0.0, 1.0), graft=lift_graft, gv=180.0),
+            metrics={
+                "clearance_canal_mm": None,
+                "clearance_canal_effective_mm": None,
+                "collision_canal": None,
+                "clearance_sinus_mm": 0.0,
+                "clearance_sinus_effective_mm": -0.2,
+                "collision_sinus": True,
+                "residual_bone_height_mm": 4.8,
+                "clearance_root_mm": None,
+                "clearance_root_effective_mm": None,
+                "collision_root": None,
+                "min_bone_wall_mm": 1.6,
+                "min_bone_wall_effective_mm": 1.4,
+                "bone_containment_ratio": 1.0,
+                "intervention_level": 2,
+                "estimated_cost_vnd": 25_000_000,
+                "in_catalog": True,
+            },
+        )
+        r16_short = Candidate(
+            id="SYNTH-4.0x3.5__p0000__none",
+            plan=_plan(kind="short", d=4.0, length=3.5, p=(0.0, 0.0, 5.3), ax=(0.0, 0.0, 1.0), graft="none", gv=None),
+            metrics={
+                "clearance_canal_mm": None,
+                "clearance_canal_effective_mm": None,
+                "collision_canal": None,
+                "clearance_sinus_mm": 0.9,
+                "clearance_sinus_effective_mm": 0.7,
+                "collision_sinus": False,
+                "residual_bone_height_mm": 4.8,
+                "clearance_root_mm": None,
+                "clearance_root_effective_mm": None,
+                "collision_root": None,
+                "min_bone_wall_mm": 1.4,
+                "min_bone_wall_effective_mm": 1.2,
+                "bone_containment_ratio": 1.0,
+                "intervention_level": 0,
+                "estimated_cost_vnd": 17_800_000,
+                "in_catalog": True,
+            },
+        )
+        res = decide([r16_short, r16_lift], r16_cfg)
+        b_pat = build_option_presentation(res, [r16_short, r16_lift], g, mode="patient")
+        b_clin = build_option_presentation(res, [r16_short, r16_lift], g, mode="clinician")
+        exp = export_approved_options_for_cost(b_pat, g)
+        assert exp == export_approved_options_for_cost(b_clin, g)
+        assert len(exp) == 2
+
+        # If sibling has finite clearance_root_mm (adjacent_roots WAS segmented), None on sibling MUST fail closed!
+        seg_short = deepcopy(r16_short)
+        seg_short.metrics["clearance_root_mm"] = 2.1
+        seg_short.metrics["clearance_root_effective_mm"] = 1.9
+        seg_short.metrics["collision_root"] = False
+        res_mixed = decide([seg_short, r16_lift], r16_cfg)
+        with pytest.raises(OptionsError, match="root"):
+            build_option_presentation(res_mixed, [seg_short, r16_lift], g, mode="patient")
+        b_clin_mixed = build_option_presentation(res_mixed, [seg_short, r16_lift], g, mode="clinician")
+        with pytest.raises(OptionsError, match="root"):
+            export_approved_options_for_cost(b_clin_mixed, g)
+
+
+def test_r3_p2_1_p2_2_p2_3_empty_plan_dup_objectives_empty_options_and_non_latest_log_tamper() -> None:
+    cfg = _cfg()
+    g = _chain()
+    _approve(g, "anatomy_canal", "implant_candidates", "approved_plan")
+
+    # P2-1(a): Directly constructed PresentedOption(..., plan={}) MUST fail export even with config=None.
+    empty_plan_bundle = OptionPresentationBundle(
+        ordering_rule="front_then_dominance_count_then_id",
+        disclaimer="No best option",
+        config_version=cfg.version,
+        no_feasible=False,
+        pareto_options=(
+            PresentedOption(
+                candidate_id="A",
+                section="pareto",
+                front_index=0,
+                dominated_by=(),
+                rejection_reasons=(),
+                plan={},
+                metrics={"clearance_ian_mm": 3.0, "in_catalog": True},
+                review_status="approved",
+                clinician_edited=False,
+            ),
+        ),
+        dominated_options=(),
+        rejected_options=(),
+        presented_order=("A",),
+        mode="patient",
+        source_artifact_id="implant_candidates",
+        source_artifact_version=1,
+        upstream_versions=(("anatomy_canal", 1),),
+    )
+    with pytest.raises(OptionsError, match="diameter_mm"):
+        export_approved_options_for_cost(empty_plan_bundle, g)
+
+    # P2-1(b): Duplicate objective metrics in DecisionResult MUST fail closed.
+    cand_a = _cand("A", 10, 1, 5, clr=3.0)
+    dup_obj_res = DecisionResult(
+        engine_version="de-0.1",
+        config_version=cfg.version,
+        rejected={},
+        fronts=[["A"]],
+        dominated_by={"A": []},
+        presented=["A"],
+        objectives=[
+            {"metric": "cost_mvnd", "sense": "min"},
+            {"metric": "cost_mvnd", "sense": "max"},
+        ],
+    )
+    for mode in ("clinician", "patient"):
+        with pytest.raises(OptionsError, match="trùng lặp"):
+            build_option_presentation(dup_obj_res, [cand_a], g, mode=mode)
+
+    # P2-2: options=[] with selected_option_id / cost.option_id, and decision=None with approved option MUST fail.
+    d_sel_empty = make_valid_approved_case()
+    d_sel_empty["review_status"] = "draft_ai"
+    d_sel_empty["clinician_approval"] = {"status": "draft_ai", "approved_by": None, "approved_at": None}
+    d_sel_empty["options"] = []
+    d_sel_empty["cost"]["option_id"] = None
+    with pytest.raises(SchemaValidationError, match="selected_option_id"):
+        validate_case(d_sel_empty)
+
+    d_cost_empty = make_valid_approved_case()
+    d_cost_empty["review_status"] = "draft_ai"
+    d_cost_empty["clinician_approval"] = {"status": "draft_ai", "approved_by": None, "approved_at": None}
+    d_cost_empty["options"] = []
+    d_cost_empty["decision"] = None
+    with pytest.raises(SchemaValidationError, match="cost.option_id"):
+        validate_case(d_cost_empty)
+
+    d_dec_none = make_valid_approved_case()
+    d_dec_none["decision"] = None
+    with pytest.raises(SchemaValidationError):
+        validate_case(d_dec_none)
+
+    # P2-3: Non-latest log entry tampering (g.log[0]["by"] = "TAMPERED") MUST fail closed against _events.
+    res_a = decide([cand_a], cfg)
+    b_ok = build_option_presentation(res_a, [cand_a], g, mode="patient")
+    g.log[0]["by"] = "TAMPERED"
+    assert g.has_valid_human_approval("anatomy_canal") is False
+    assert g.has_valid_human_approval("approved_plan") is False
+    assert g.can_render("approved_plan") is False
+    with pytest.raises(OptionsError):
+        build_option_presentation(res_a, [cand_a], g, mode="patient")
+    with pytest.raises(OptionsError):
+        export_approved_options_for_cost(b_ok, g)

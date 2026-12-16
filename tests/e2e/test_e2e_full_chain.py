@@ -1979,9 +1979,16 @@ def _run_full_chain_pipeline(
     )
 
     # Draft PDF MUST fail closed before export.
+    draft_case = {
+        **case_data,
+        "review_status": "draft_ai",
+        "clinician_approval": {**case_data["clinician_approval"], "status": "draft_ai"},
+        "cost": {**case_data["cost"], "review_status": "draft_ai", "approved": False},
+        "options": [{**opt, "review_status": "draft_ai", "approved": False} for opt in case_data["options"]],
+    }
     draft_json_path = case_dir / "exports" / f"draft_r{fdi_detected}.json"
     draft_json_path.write_text(
-        json.dumps({**case_data, "review_status": "draft_ai"}, ensure_ascii=False, indent=2),
+        json.dumps(draft_case, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     blocked_pdf = case_dir / "exports" / f"blocked_r{fdi_detected}.pdf"

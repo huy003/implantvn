@@ -278,8 +278,40 @@ class ReviewGraph:
                     changed = True
         return out
 
+    def _logs_match_events(self) -> bool:
+        """Xác minh toàn bộ nhật ký log khớp 1-1 với _events trên mọi mục (kể cả các mục không phải cuối cùng)."""
+        if (
+            not isinstance(self.log, list)
+            or not isinstance(self._events, list)
+            or not self.log
+            or len(self._events) != len(self.log)
+        ):
+            return False
+        for log_entry, ev_entry in zip(self.log, self._events):
+            if not isinstance(log_entry, dict) or not isinstance(ev_entry, dict):
+                return False
+            if (
+                log_entry.get("artifact") != ev_entry.get("artifact")
+                or log_entry.get("from") != ev_entry.get("from")
+                or log_entry.get("to") != ev_entry.get("to")
+                or log_entry.get("by") != ev_entry.get("by")
+            ):
+                return False
+            ev_note = ev_entry.get("note")
+            log_note = log_entry.get("note")
+            if not isinstance(ev_note, str) or not isinstance(log_note, str):
+                return False
+            expected_note = (
+                f"clinician_note: {ev_note}"
+                if ev_entry.get("op") == "transition" and _RESERVED_NOTE_RE.fullmatch(ev_note)
+                else ev_note
+            )
+            if log_note != expected_note:
+                return False
+        return True
+
     def has_valid_human_approval(self, aid: str) -> bool:
-        """True chỉ khi artifact đang 'approved' và có bằng chứng chuyển trạng thái duyệt khớp phiên bản trong log & _events."""
+        """True chỉ khi artifact đang 'approved' và toàn bộ nhật ký log khớp _events với bước duyệt hợp lệ của bác sĩ."""
         if aid not in self.a:
             return False
         art = self.a[aid]
@@ -287,12 +319,7 @@ class ReviewGraph:
             return False
         if isinstance(art.version, bool) or not isinstance(art.version, int) or art.version < 1:
             return False
-        if (
-            not isinstance(self.log, list)
-            or not isinstance(self._events, list)
-            or not self.log
-            or len(self._events) != len(self.log)
-        ):
+        if not self._logs_match_events():
             return False
 
         latest_log: dict | None = None
@@ -348,7 +375,7 @@ class ReviewGraph:
         art = self.a[aid]
         if art.state == "edited_by_clinician":
             return True
-        if self._events and len(self._events) == len(self.log):
+        if self._logs_match_events():
             return any(
                 ev.get("artifact") == aid
                 and ev.get("version") == art.version

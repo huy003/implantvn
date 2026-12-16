@@ -1096,7 +1096,13 @@ def _export_and_verify_case_pdf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Path:
     """Validate case.json, check fail-closed draft & report_guard, generate PDF, and verify grounding."""
-    draft_case = {**case_data, "review_status": "draft_ai"}
+    draft_case = {
+        **case_data,
+        "review_status": "draft_ai",
+        "clinician_approval": {**case_data["clinician_approval"], "status": "draft_ai"},
+        "cost": {**case_data["cost"], "review_status": "draft_ai", "approved": False},
+        "options": [{**opt, "review_status": "draft_ai", "approved": False} for opt in case_data["options"]],
+    }
     draft_json_path = case_dir / "exports" / f"draft_{case_json_filename}"
     draft_json_path.write_text(
         json.dumps(draft_case, ensure_ascii=False, indent=2), encoding="utf-8"
