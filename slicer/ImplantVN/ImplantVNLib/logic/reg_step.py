@@ -654,6 +654,53 @@ def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.nda
     return _checked_pose(result.transform)
 
 
+def _checked_observability_ratio(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
+    return out
+
+
+def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
+    """Chẩn đoán P2V thuần số hữu hạn (0 PHI, 0 NaN/Inf), ghi nhận khoảng cách trên ngưỡng observability."""
+    obs_ratio = _checked_observability_ratio(getattr(result, "observability_ratio", None))
+    threshold = float(reg_p2v._OBS_MIN_SV_RATIO)
+    margin = None if obs_ratio is None else float(obs_ratio - threshold)
+    headroom_ratio = None if obs_ratio is None else float(obs_ratio / threshold)
+    rms_mm = float(result.rms_mm)
+    inlier_fraction = float(result.inlier_fraction)
+    spread_ratio = float(result.spread_ratio)
+    if not all(math.isfinite(x) for x in (rms_mm, inlier_fraction, spread_ratio)):
+        raise reg.RegistrationError("Kết quả P2V chứa giá trị không hữu hạn")
+    tre = None if result.heldout_tre_mm is None else float(result.heldout_tre_mm)
+    if tre is not None and not math.isfinite(tre):
+        raise reg.RegistrationError("heldout_tre_mm không hữu hạn")
+    normal_agree = (
+        None if result.normal_agreement_fraction is None else float(result.normal_agreement_fraction)
+    )
+    if normal_agree is not None and not math.isfinite(normal_agree):
+        raise reg.RegistrationError("normal_agreement_fraction không hữu hạn")
+    return {
+        "status": str(result.status),
+        "frame": str(result.frame),
+        "requires_doctor_confirmation": bool(result.requires_doctor_confirmation),
+        "observability_ratio": obs_ratio,
+        "observability_threshold": threshold,
+        "observability_margin": margin,
+        "observability_headroom_ratio": headroom_ratio,
+        "rms_mm": rms_mm,
+        "inlier_fraction": inlier_fraction,
+        "spread_ratio": spread_ratio,
+        "iterations": int(result.iterations),
+        "normal_agreement_fraction": normal_agree,
+        "heldout_tre_mm": tre,
+    }
+
+
 @dataclass(frozen=True)
 class RegistrationQC:
     registration: reg.RegistrationResult
@@ -666,6 +713,7 @@ class RegistrationQC:
     preset_source: str
     requires_doctor_confirmation: bool = True
     estimated: bool = False
+    observability_ratio: Optional[float] = None
 
     @property
     def heldout_tre_mm(self) -> Optional[float]:
@@ -693,8 +741,10 @@ class AutoSurface:
 def _auto_pose_qc(
     ios_mesh: Mesh, target: AutoSurface, pose: np.ndarray, preset: RegistrationPreset,
     eval_ios: Optional[np.ndarray], eval_cbct: Optional[np.ndarray], tooth_count: Optional[int],
+    *, observability_ratio: Optional[float] = None,
 ) -> RegistrationQC:
     pose = _checked_pose(pose)
+    obs_ratio = _checked_observability_ratio(observability_ratio)
     vertices, _ = reg._validate_mesh(*ios_mesh, "ios")
     surface = reg_metrics.surface_distance_stats(vertices, pose, target.points,
                                                  match_radius_mm=preset.surface_match_radius_mm)
@@ -715,7 +765,7 @@ def _auto_pose_qc(
         icp_fitness=None, landmark_drift_mm=None, estimated_scale=None, det_rotation=det, gate=gate,
     )
     return RegistrationQC(result, None, surface, None, gate.failed_gates, "auto", True,
-                          preset.preset_source, estimated=True)
+                          preset.preset_source, estimated=True, observability_ratio=obs_ratio)
 
 
 def evaluate_registration(
@@ -733,15 +783,20 @@ def evaluate_registration(
     fixed_pose: Optional[np.ndarray] = None,
     user_edited: bool = False,
     landmark_volume: Optional[Volume] = None,
+    observability_ratio: Optional[float] = None,
 ) -> RegistrationQC:
     """Run the selected registration or recompute all QC at the exact manual pose."""
+    obs_ratio = _checked_observability_ratio(observability_ratio)
     mode = preset.default_mode if mode is None else mode
     if mode not in MODES:
         raise reg.RegistrationError(f"Chế độ đăng ký không hợp lệ: {mode}")
     if isinstance(cbct_mesh, AutoSurface):
         if fixed_pose is None or len(fit_ios) or len(fit_cbct):
             raise reg.RegistrationError("Xem trước tự động cần tư thế cố định và không có mốc khớp")
-        return _auto_pose_qc(ios_mesh, cbct_mesh, fixed_pose, preset, eval_ios, eval_cbct, reference_tooth_count)
+        return _auto_pose_qc(
+            ios_mesh, cbct_mesh, fixed_pose, preset, eval_ios, eval_cbct, reference_tooth_count,
+            observability_ratio=obs_ratio,
+        )
     fit_ios, fit_cbct = fit_landmark_pairs(fit_ios, fit_cbct, preset.registration)
     eval_ios, eval_cbct = heldout_pairs(fit_ios, fit_cbct, eval_ios, eval_cbct)
     if ios_mesh is None or cbct_mesh is None:
@@ -804,7 +859,8 @@ def evaluate_registration(
     if failed and _rejections(result.enamel_support):
         failed.append(_rejections(result.enamel_support))
     return RegistrationQC(result, fit_rms, surface, stability, tuple(failed), actual_mode,
-                          user_edited or fixed_pose is not None, preset.preset_source)
+                          user_edited or fixed_pose is not None, preset.preset_source,
+                          observability_ratio=obs_ratio)
 
 
 def volume_from_bundle(bundle: Any) -> RegistrationVolume:
@@ -950,12 +1006,14 @@ def refine_p2v(
     reg_auto._validate_cfg(config)
     rng = np.random.default_rng(config.seed)
     sample = points[rng.permutation(len(points))[:config.final_ios_points]]
-    return reg_p2v.register_points_to_volume(
+    result = reg_p2v.register_points_to_volume(
         sample, volume.data, volume.affine, seed, iso_value=iso,
         heldout_ios_mm=eval_ios, heldout_lps_mm=eval_cbct,
         min_spread_ratio=preset.registration.min_landmark_spread_ratio,
         min_inlier_fraction=preset.registration.min_icp_fitness,
     )
+    _checked_observability_ratio(result.observability_ratio)
+    return result
 
 
 def register_reg_step(session: Any) -> None:

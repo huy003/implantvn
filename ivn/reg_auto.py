@@ -244,6 +244,16 @@ def _extract_iso_crossings(
     return np.vstack(coords_list), np.vstack(grad_list)
 
 
+_CROWN_ARCH_AXIS_MIN_RET = 0.85
+_CROWN_ARCH_MINOR_AXIS_MIN_RET = 0.85
+_CROWN_FOOTPRINT_MIN_RET = 0.85
+_CROWN_PCA_FOOTPRINT_MIN_RET = 0.88
+_CROWN_PCA_PROX_RADIUS_MM = 4.0
+_CROWN_PCA_PROX_MIN_RET = 0.90
+_CROWN_PCA_EXTENT_MIN_RET = 0.90
+_CROWN_PCA_MAX_CENTROID_SHIFT = 0.18
+
+
 def _filter_exposed_crown_mask(
     kji_sel: np.ndarray,
     pts_int_sel: np.ndarray,
@@ -307,12 +317,18 @@ def _filter_exposed_crown_mask(
             "exposed_crown_reason": "all_points_exposed",
         }
 
-    # Bảo toàn 100% chu vi cung hàm (bất biến SE(3)): kiểm độ phủ ô dọc trục chính cung hàm và mặt phẳng ngang trực giao
-    # vector chân răng -> thân răng để mặt nạ xương lỗi che nửa hàm không bao giờ làm co mẫu số R-1.
+    # Bảo toàn chu vi/hình học cung hàm đa lớp (bất biến tuyệt đối SE(3), hệ metric nội tại Cholesky):
+    # kiểm cả hai trục chính cung hàm, cả footprint trực giao e_occ lẫn mặt phẳng PCA nội tại vt_int[:2]
+    # (kháng lệch hướng e_occ khi mặt nạ xương xấu ăn cục bộ ~20% cung), độ phủ lân cận 2D và độ ổn định
+    # bán kính/tâm cung để không bao giờ làm co mẫu số độ phủ R-1.
     c_int, vt_int = _canonical_pca_frame(pts_int_sel)
     s_arch = (pts_int_sel - c_int) @ vt_int[0]
     arch_bins = np.floor((s_arch - float(s_arch.min())) / 6.0 + 0.137921).astype(np.int64)
     arch_axis_ret = float(len(np.unique(arch_bins[keep]))) / float(max(len(np.unique(arch_bins)), 1))
+
+    s_minor = (pts_int_sel - c_int) @ vt_int[1]
+    minor_bins = np.floor((s_minor - float(s_minor.min())) / 6.0 + 0.137921).astype(np.int64)
+    arch_minor_axis_ret = float(len(np.unique(minor_bins[keep]))) / float(max(len(np.unique(minor_bins)), 1))
 
     u_occ = pts_int_sel[keep].mean(axis=0) - pts_int_sel[~keep].mean(axis=0)
     u_norm = float(np.linalg.norm(u_occ))
@@ -329,20 +345,52 @@ def _filter_exposed_crown_mask(
     uv = (pts_int_sel - c_int) @ basis_2d.T
     uv_bins = np.floor((uv - uv.min(axis=0)) / 6.0 + 0.137921).astype(np.int64)
     footprint_ret = float(len(np.unique(uv_bins[keep], axis=0))) / float(max(len(np.unique(uv_bins, axis=0)), 1))
-    if arch_axis_ret < 0.75 or footprint_ret < 0.65:
+
+    uv_pca = (pts_int_sel - c_int) @ vt_int[:2].T
+    pca_bins = np.floor((uv_pca - uv_pca.min(axis=0)) / 6.0 + 0.137921).astype(np.int64)
+    pca_footprint_ret = float(len(np.unique(pca_bins[keep], axis=0))) / float(max(len(np.unique(pca_bins, axis=0)), 1))
+    d_pca_2d = cKDTree(uv_pca[keep]).query(uv_pca, k=1)[0]
+    pca_proximity_ret = float((d_pca_2d <= _CROWN_PCA_PROX_RADIUS_MM).mean())
+    uv_mean_all = uv_pca.mean(axis=0)
+    uv_mean_keep = uv_pca[keep].mean(axis=0)
+    r_pca_all = float(np.sqrt(np.mean(np.sum((uv_pca - uv_mean_all) ** 2, axis=1))))
+    if r_pca_all > 1e-9:
+        r_pca_keep = float(np.sqrt(np.mean(np.sum((uv_pca[keep] - uv_mean_keep) ** 2, axis=1))))
+        pca_extent_ret = r_pca_keep / r_pca_all
+        pca_centroid_shift = float(np.linalg.norm(uv_mean_keep - uv_mean_all)) / r_pca_all
+    else:
+        pca_extent_ret = 0.0
+        pca_centroid_shift = 1.0
+
+    retention_diag: Dict[str, Any] = {
+        "arch_axis_retention": arch_axis_ret,
+        "arch_minor_axis_retention": arch_minor_axis_ret,
+        "arch_footprint_retention": footprint_ret,
+        "arch_pca_footprint_retention": pca_footprint_ret,
+        "arch_pca_proximity_retention": pca_proximity_ret,
+        "arch_pca_extent_retention": pca_extent_ret,
+        "arch_pca_centroid_shift": pca_centroid_shift,
+    }
+    if (
+        arch_axis_ret < _CROWN_ARCH_AXIS_MIN_RET
+        or arch_minor_axis_ret < _CROWN_ARCH_MINOR_AXIS_MIN_RET
+        or footprint_ret < _CROWN_FOOTPRINT_MIN_RET
+        or pca_footprint_ret < _CROWN_PCA_FOOTPRINT_MIN_RET
+        or pca_proximity_ret < _CROWN_PCA_PROX_MIN_RET
+        or pca_extent_ret < _CROWN_PCA_EXTENT_MIN_RET
+        or pca_centroid_shift > _CROWN_PCA_MAX_CENTROID_SHIFT
+    ):
         return None, {
             "n_full_points": int(n_full),
             "exposed_crown_filtered": False,
             "exposed_crown_reason": "arch_perimeter_truncated",
-            "arch_axis_retention": arch_axis_ret,
-            "arch_footprint_retention": footprint_ret,
+            **retention_diag,
         }
     return keep, {
         "n_full_points": int(n_full),
         "exposed_crown_filtered": True,
         "bone_clearance_mm": float(bone_clearance_mm),
-        "arch_axis_retention": arch_axis_ret,
-        "arch_footprint_retention": footprint_ret,
+        **retention_diag,
     }
 
 

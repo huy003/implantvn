@@ -60,6 +60,7 @@ class PointToVolumeResult:
     spread_ratio: float
     iterations: int
     normal_agreement_fraction: float | None
+    observability_ratio: float | None = None
     status: str = field(default="ESTIMATED", init=False)
     frame: str = field(default="CBCT_LPS", init=False)
     requires_doctor_confirmation: bool = field(default=True, init=False)
@@ -68,6 +69,18 @@ class PointToVolumeResult:
     def transform_ios_to_cbct(self):
         """Same transform name as reg.RegistrationResult."""
         return self.T_lps_from_ios
+
+    @property
+    def observability_threshold(self) -> float:
+        """Numerical observability screen threshold (not a clinical limit)."""
+        return float(_OBS_MIN_SV_RATIO)
+
+    @property
+    def observability_margin(self) -> float | None:
+        """Signed headroom above _OBS_MIN_SV_RATIO when observability_ratio is recorded."""
+        if self.observability_ratio is None:
+            return None
+        return float(self.observability_ratio - _OBS_MIN_SV_RATIO)
 
 
 def _array(value, name):
@@ -423,6 +436,9 @@ def register_points_to_volume(
             _, center, info, ratio, active = _system(p, residual, grad, radius, huber, fraction, spread)
             posed_normals = None if normals is None else normals[active] @ pose[:3, :3].T
             agreement = volume.check_observability(p[active], posed_normals)
+            obs_ratio = float(volume.last_observability_ratio)
+            if not np.isfinite(obs_ratio) or obs_ratio <= _OBS_MIN_SV_RATIO:
+                raise RegistrationError("Unobservable CBCT intensity gradients")
             tre = None
             if heldout is not None:
                 src, dst = heldout
@@ -432,6 +448,7 @@ def register_points_to_volume(
                 inlier_fraction=float(active.mean()), heldout_tre_mm=tre,
                 information_matrix=info, center_lps_mm=center, spread_ratio=ratio,
                 iterations=total, normal_agreement_fraction=agreement,
+                observability_ratio=obs_ratio,
             )
     except (GeometryError, frames.FrameError, ValueError, TypeError, FloatingPointError,
             OverflowError, np.linalg.LinAlgError) as exc:

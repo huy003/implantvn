@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, List, Optional
 
 try:
@@ -40,7 +41,9 @@ _OK_STYLE = "background-color: #1e3a8a; color: #ffffff; padding: 4px;"
 _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
+_MARGIN_DEBOUNCE_MS = 120
 _MARGIN_NODE_EVENTS = (
+    "PointStartInteractionEvent",
     "PointModifiedEvent",
     "PointEndInteractionEvent",
     "PointAddedEvent",
@@ -67,7 +70,11 @@ class ProstheticPanel:
     """Widget phục hình; ``presenter`` giữ trạng thái, panel chỉ đọc node MRML, gọi presenter và hiển thị nhãn."""
 
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
-                 ios_provider: Optional[Callable[[], Any]] = None) -> None:
+                 ios_provider: Optional[Callable[[], Any]] = None, *,
+                 margin_debounce_ms: int = _MARGIN_DEBOUNCE_MS,
+                 margin_timer_factory: Optional[Callable[[], Any]] = None) -> None:
+        if isinstance(margin_debounce_ms, bool) or not isinstance(margin_debounce_ms, int) or margin_debounce_ms < 0:
+            raise ProstheticStepError("margin_debounce_ms phải là số nguyên >= 0")
         self.session = session
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
@@ -80,6 +87,12 @@ class ProstheticPanel:
         self._margin_preview_node: Any = None
         self._margin_last_pts_key: Any = None
         self._updating_margin_preview: bool = False
+        self._margin_debounce_ms: int = int(margin_debounce_ms)
+        self._margin_timer_factory: Optional[Callable[[], Any]] = margin_timer_factory
+        self._margin_timer: Any = None
+        self._margin_timer_gen: int = 0
+        self._margin_pending_sync: bool = False
+        self._margin_dragging: bool = False
         self._tibase_node: Any = None
         self._tibase_auto: bool = False
         self._draft_nodes = {}
@@ -105,6 +118,8 @@ class ProstheticPanel:
         self._nodes: List[Any] = []
         if _HAS_QT:
             self._build()
+            if self._margin_timer_factory is None and hasattr(qt, "QTimer"):
+                self._margin_timer_factory = lambda: qt.QTimer(self.widget) if self.widget is not None else qt.QTimer()
 
     # --- dựng UI ---
     def _node_combo(self, label: str, node_class: Any, grid: Any, row: int) -> None:
@@ -406,6 +421,42 @@ class ProstheticPanel:
             return extract_mesh_from_model_node(prep_node)
         return self._registered_mesh()
 
+    def _stop_margin_timer(self) -> None:
+        self._margin_timer_gen += 1
+        self._margin_pending_sync = False
+        timer, self._margin_timer = self._margin_timer, None
+        if timer is not None:
+            try:
+                timer.stop()
+            finally:
+                delete_later = getattr(timer, "deleteLater", None)
+                if callable(delete_later):
+                    delete_later()
+
+    def _schedule_margin_sync(self) -> None:
+        self._stop_margin_timer()
+        self._margin_pending_sync = True
+        factory = self._margin_timer_factory
+        if factory is None:
+            self._on_margin_timer_timeout(self._margin_timer_gen)
+            return
+        generation = self._margin_timer_gen
+        timer = self._margin_timer = factory()
+        timer.setSingleShot(True)
+        timer.timeout.connect(partial(self._on_margin_timer_timeout, generation))
+        timer.start(self._margin_debounce_ms)
+
+    def _on_margin_timer_timeout(self, generation: int) -> None:
+        if generation != self._margin_timer_gen or not self._margin_pending_sync:
+            return
+        self._stop_margin_timer()
+        if self._margin_dragging or self._margin_control_node is None:
+            return
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
+            self._drop_margin_preview()
+            return
+        self._run_margin_sync()
+
     def _watch_margin(self, node: Any) -> None:
         self._unwatch_margin()
         self._margin_control_node = node
@@ -416,9 +467,12 @@ class ProstheticPanel:
             event = getattr(node, attr, None)
             if event is not None and event not in seen:
                 seen.append(event)
-                self._margin_observers.append((node, node.AddObserver(event, self._on_margin_control_changed)))
+                cb = partial(self._on_margin_node_event, attr)
+                self._margin_observers.append((node, node.AddObserver(event, cb)))
 
     def _unwatch_margin(self) -> None:
+        self._margin_dragging = False
+        self._stop_margin_timer()
         for node, tag in self._margin_observers:
             node.RemoveObserver(tag)
         self._margin_observers.clear()
@@ -495,27 +549,63 @@ class ProstheticPanel:
         self._show(summary, _WARN_STYLE if res.steep_surface_warning else _OK_STYLE)
         return res
 
-    def _on_margin_control_changed(self, *_args: Any) -> None:
+    def _run_margin_sync(self, *, force: bool = False) -> Optional[MarginPreviewResult]:
         if self._updating_margin_preview:
-            return
-        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
-            self._drop_margin_preview()
-            return
+            return self.last_margin_preview
         self._updating_margin_preview = True
         try:
-            self._sync_margin_preview()
+            return self._sync_margin_preview(force=force)
         except ProstheticStepError as exc:
             self._remove_margin_preview_node()
             self.last_margin_preview = None
             self._margin_last_pts_key = None
             self._show(f"Lỗi xem trước margin (fail closed): {exc}", _ERR_STYLE)
+            return None
         except Exception as exc:  # noqa: BLE001
             self._remove_margin_preview_node()
             self.last_margin_preview = None
             self._margin_last_pts_key = None
             self._show(f"Lỗi không mong đợi khi xem trước margin: {type(exc).__name__}: {exc}", _ERR_STYLE)
+            return None
         finally:
             self._updating_margin_preview = False
+
+    def flush_margin_preview(self, *, force: bool = False) -> Optional[MarginPreviewResult]:
+        """Cập nhật vòng margin đồng bộ ngay lập tức (dùng cho headless/unit-test hoặc chốt sau kéo)."""
+        self._margin_dragging = False
+        self._stop_margin_timer()
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
+            self._drop_margin_preview()
+            return None
+        return self._run_margin_sync(force=force)
+
+    def _on_margin_node_event(self, event_name: str, *_args: Any) -> None:
+        if self._updating_margin_preview:
+            return
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
+            self._drop_margin_preview()
+            return
+        if event_name == "PointStartInteractionEvent":
+            self._margin_dragging = True
+            self._stop_margin_timer()
+            if self.margin_preview_label is not None:
+                self.margin_preview_label.setText("Đang kéo mốc margin… thả chuột để tính lại vòng K21.")
+            return
+        if event_name == "PointEndInteractionEvent":
+            self._margin_dragging = False
+            self._stop_margin_timer()
+            self._run_margin_sync()
+            return
+        if self._margin_dragging:
+            self._margin_pending_sync = True
+            return
+        if self._margin_timer_factory is not None:
+            self._schedule_margin_sync()
+            return
+        self._run_margin_sync()
+
+    def _on_margin_control_changed(self, *_args: Any) -> None:
+        self._on_margin_node_event("PointModifiedEvent", *_args)
 
     def _on_margin_preview(self) -> None:
         self.refresh()
@@ -697,6 +787,9 @@ class ProstheticPanel:
                 or self._print_future is not None
                 or self._margin_observers
                 or self._margin_preview_node is not None
+                or self._margin_timer is not None
+                or self._margin_pending_sync
+                or self._margin_dragging
                 or (self._ios_observers and not keep_auto_tibase_watch)
             )
         ):
