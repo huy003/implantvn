@@ -1689,7 +1689,15 @@ class StudioChrome:
         return None
 
     def _drilling_sequence_provider(self) -> Any:
-        return getattr(self.shell, "drilling_sequence_provider", None)
+        provider = getattr(self.shell, "drilling_sequence_provider", _UNSET)
+        if provider is not _UNSET:
+            return provider
+        session = getattr(self.shell, "session", None)
+        if session is None:
+            return None
+        from .main_shell import build_verified_drilling_sequence_for_session
+
+        return lambda: build_verified_drilling_sequence_for_session(session)
 
     def select_app(self, app_id: str) -> str:
         """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (DIBIXOrtho).

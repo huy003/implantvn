@@ -324,6 +324,15 @@ class ResliceMeasurePanel:
         self._mpr_key = None
 
     def _place_ruler(self, kind: str) -> None:
+        sess = getattr(self.step, "session", None)
+        layers = getattr(sess, "layers", None)
+        gate = getattr(sess, "gate", None)
+        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", None) is not False:
+            label = self._ruler_labels.get(kind)
+            if label is not None and hasattr(label, "setText"):
+                label.setText("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để đặt thước đo.")
+            return
+
         import slicer  # type: ignore
 
         label = self._ruler_labels[kind]

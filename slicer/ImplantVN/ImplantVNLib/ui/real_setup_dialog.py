@@ -548,7 +548,7 @@ class RealSetupDialog:
         for key, label in self.files.items():
             source, target = self.editor.sources[key], self.editor.targets[key]
             label.setText(source.name + ("  ·  Chưa lưu" if key in self.editor.pending else ""))
-            label.setToolTip(f"Nguồn {source}\nĐích {target}")
+            label.setToolTip(f"Nguồn: {source.name}\nĐích cấu hình cục bộ: {target.name}")
         rows = self.editor.checks()
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
@@ -597,9 +597,9 @@ class RealSetupDialog:
     def _save(self) -> None:
         import qt
 
-        destinations = "\n".join(str(self.editor.targets[k]) for k in sorted(self.editor.pending))
+        destinations = "\n".join(f"- {self.editor.targets[k].name}" for k in sorted(self.editor.pending))
         answer = qt.QMessageBox.question(
-            self.widget, "Xác nhận lưu", "Ghi cấu hình đã kiểm tra và thay thế file nếu có?\n" + destinations,
+            self.widget, "Xác nhận lưu", "Ghi cấu hình đã kiểm tra vào thư mục cấu hình cục bộ và thay thế tệp nếu có?\n" + destinations,
             qt.QMessageBox.Yes | qt.QMessageBox.No, qt.QMessageBox.No)
         if answer != qt.QMessageBox.Yes:
             return

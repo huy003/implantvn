@@ -196,10 +196,18 @@ class GuideWindowPanel:
         guide = self.guide_provider()
         if guide is None:
             return None
-        session = guide.session
-        if session.demo_bundle is None or session.layers.mode != "clinician" or session.gate.is_intake_blocked:
+        session = getattr(guide, "session", None)
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        if (
+            session is None
+            or getattr(session, "demo_bundle", None) is None
+            or getattr(layers, "mode", None) != "clinician"
+            or getattr(gate, "is_intake_blocked", None) is not False
+        ):
             raise GuideWindowStepError("Nạp ca và mở chế độ bác sĩ trước khi chỉnh máng")
         if not session.is_real_case():
+            self._require_window_gate(guide, None)
             return None
         if session.current_real_pose() is None:
             raise GuideWindowStepError("Đặt implant ở Bước 7 trước khi tạo cửa sổ")
@@ -333,15 +341,19 @@ class GuideWindowPanel:
         session = getattr(guide, "session", None)
         if session is None:
             return None
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", None) is not False:
+            return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi dựng/xuất máng."
         is_real = getattr(session, "is_real_case", None)
         if not (callable(is_real) and is_real()):
+            if chairside_export.approval_required(session):
+                can_export = getattr(gate, "can_export_report", None)
+                if not (callable(can_export) and can_export()):
+                    return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
             return None
         if not chairside_export.approval_required(session):
             return None
-        layers = getattr(session, "layers", None)
-        gate = getattr(session, "gate", None)
-        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", True):
-            return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi dựng/xuất máng."
         clinic_approved = getattr(guide, "_clinic_preview_approved", None)
         if callable(clinic_approved) and not clinic_approved():
             return "Ca phòng khám chưa duyệt Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."

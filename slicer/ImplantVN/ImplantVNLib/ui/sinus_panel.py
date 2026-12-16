@@ -440,5 +440,14 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
         mask = masks.get("bone")
         return None if mask is None else LabelMap(mask.data, mask.affine_ijk_to_lps)
 
+    def _is_active() -> bool:
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        return (
+            session.current_step == 3
+            and getattr(layers, "mode", None) == "clinician"
+            and getattr(gate, "is_intake_blocked", None) is False
+        )
+
     return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
-                              is_active=lambda: session.current_step == 3)
+                              is_active=_is_active)

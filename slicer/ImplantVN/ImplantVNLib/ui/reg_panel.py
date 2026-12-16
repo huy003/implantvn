@@ -772,7 +772,8 @@ class RegistrationPanel:
         s = self.session
         if (self._history_provider is None or self._auto_pose is None or self._preview_pose is None
                 or not s.demo_mode or s.is_clinic_case() or not self._enabled()
-                or self._bundle is not s.demo_bundle or s.gate.is_intake_blocked):
+                or self._bundle is not s.demo_bundle
+                or getattr(s.gate, "is_intake_blocked", None) is not False):
             return
         adapter = self._history_provider()
         if (adapter is None or adapter.suppressed or adapter.panel._bound is None

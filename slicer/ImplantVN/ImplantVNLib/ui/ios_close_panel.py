@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional
 try:
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QGroupBox")
 except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
@@ -15,6 +15,7 @@ from ..logic.ios_close_step import LABEL_VI, close_bundle_meshes, report_lines
 
 BUTTON_TEXT = "Đóng lưới IOS hở (ESTIMATED)"
 _STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
+_MISSING = object()
 
 
 class IOSClosePanel:
@@ -44,8 +45,30 @@ class IOSClosePanel:
         lay.addWidget(self.report_text)
         self.widget = box
 
+    def _block_reason(self) -> Optional[str]:
+        """Fail closed when clinician mode, QC intake gate, or Step 4 access is not satisfied."""
+        sess = self.session
+        if sess is None:
+            return "BLOCKED: Thiếu phiên làm việc để đóng lưới IOS."
+        layers = getattr(sess, "layers", _MISSING)
+        if layers is not _MISSING and getattr(layers, "mode", None) != "clinician":
+            return "BLOCKED: Chế độ tư vấn chỉ đọc — không đóng hoặc sửa lưới IOS."
+        gate = getattr(sess, "gate", _MISSING)
+        if gate is not _MISSING and getattr(gate, "is_intake_blocked", None) is not False:
+            return "BLOCKED: Hồ sơ đang bị khóa QC đầu vào — không đóng hoặc sửa lưới IOS."
+        step_avail = getattr(sess, "step_available", None)
+        if callable(step_avail) and not step_avail(4):
+            return "BLOCKED: Bước 4 chưa mở — chưa được phép đóng lưới IOS."
+        return None
+
     def on_close_clicked(self) -> str:
         """Chạy đóng lưới trên ca đang nạp; trả chữ báo cáo (cũng hiện trong panel). Không bao giờ duyệt bước."""
+        reason = self._block_reason()
+        if reason is not None:
+            if self.report_text is not None:
+                self.report_text.setPlainText(reason)
+            self.refresh()
+            return reason
         bundle = getattr(self.session, "demo_bundle", None)
         if bundle is None or not getattr(bundle, "meshes", None):
             text = "Chưa có ca/lưới IOS nào được nạp."
@@ -58,4 +81,11 @@ class IOSClosePanel:
         return text
 
     def refresh(self) -> None:
-        pass
+        if self.button is None:
+            return
+        reason = self._block_reason()
+        bundle = getattr(self.session, "demo_bundle", None)
+        has_meshes = bundle is not None and bool(getattr(bundle, "meshes", None))
+        self.button.setEnabled(reason is None and has_meshes)
+        if hasattr(self.button, "setToolTip"):
+            self.button.setToolTip(reason or "")

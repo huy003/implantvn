@@ -606,15 +606,16 @@ class DecisionPanelPresenter:
                 )
                 return
 
-        # 2. Pseudonymous case_id & valid FDI site
+        # 2. Pseudonymous case_id & valid FDI site (P0-04: zero-echo redaction — never echo raw PHI)
         if not isinstance(ctx.case_id, str) or not _CASE_ID_RE.match(ctx.case_id):
             self._fail_block(
                 "E4",
-                f"case_id phải khớp ^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$ (không PII), nhận {ctx.case_id!r}",
+                "case_id phải khớp ^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$ "
+                "(không PII; giá trị gốc đã được ẩn để bảo vệ PHI).",
             )
             return
         if not _is_int_like(ctx.site_fdi) or int(ctx.site_fdi) not in _VALID_SITE_FDI:
-            self._fail_block("E4", f"site_fdi không hợp lệ: {ctx.site_fdi!r}")
+            self._fail_block("E4", "site_fdi không hợp lệ (giá trị gốc đã được ẩn).")
             return
 
         # 3. Config & PlanTolerance validation (E5)
@@ -652,7 +653,8 @@ class DecisionPanelPresenter:
         if matched is None or matched.get("proposal") is None:
             self._fail_block(
                 "E4",
-                f"Không tìm thấy proposal_record_id={ctx.proposal_record_id!r} trong kho tri thức.",
+                "Không tìm thấy proposal_record_id hợp lệ trong kho tri thức "
+                "(giá trị gốc đã được ẩn để bảo vệ PHI).",
             )
             return
 

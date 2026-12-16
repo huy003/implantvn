@@ -1,12 +1,36 @@
 """Compact Slicer navigation. A page selection is local to this view."""
 from __future__ import annotations
 
+import logging
 import os
+import re
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any, Dict, Optional, Tuple
+
+_LOGGER = logging.getLogger(__name__)
+# Character-class path scrubbers (zero hardcoded host path literals; replaces raw local paths with basename).
+_UI_HOST_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"'\n]+"
+    r"|(?<!\w)[A-Za-z]:[\\/][^\s\"'\n]+"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"'\n]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_ui_status_text(text: str) -> str:
+    """Strip raw local host filesystem paths from mirrored UI status text, preserving only basename."""
+    def _to_basename(match: Any) -> str:
+        raw = match.group(0).rstrip(".,;:)]")
+        suffix = match.group(0)[len(raw):]
+        parts = [p for p in re.split(r"[/\\]+", raw) if p]
+        return (parts[-1] if parts else "<path>") + suffix
+
+    return _UI_HOST_PATH_RE.sub(_to_basename, text)
 
 from ..logic.chairside_flow import (
     PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,
@@ -108,7 +132,7 @@ def build_case_readiness_summary(
     readonly = layers is not None and getattr(layers, "mode", None) != "clinician"
 
     gate = getattr(session, "gate", None) if session is not None else None
-    intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", False) is not False)
+    intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", None) is not False)
 
     bundle = getattr(session, "demo_bundle", None) if session is not None else None
     if session is None or bundle is None:
@@ -642,7 +666,8 @@ class ChairsidePanel:
         s = self.session
         editor = self.shell.implant_edit_panel.editor
         if (editor is None or not editor.preview_only or s.layers.mode != "clinician" or not s.demo_mode
-                or not s.step_available(5) or s.current_step != 7 or s.gate.is_intake_blocked):
+                or not s.step_available(5) or s.current_step != 7
+                or getattr(s.gate, "is_intake_blocked", None) is not False):
             return
         try:
             editor.flush()
@@ -726,8 +751,11 @@ class ChairsidePanel:
 
             if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
                 qt.QTimer.singleShot(0, reveal)
-        except Exception:  # noqa: BLE001 - headless environments without Qt
-            pass
+        except (ImportError, RuntimeError, AttributeError) as exc:
+            _LOGGER.debug(
+                "ChairsidePanel.open_drill_protocol: QTimer reveal skipped (%s)",
+                type(exc).__name__,
+            )
         return True
 
     def go(self, page, tool=None):
@@ -919,8 +947,12 @@ class ChairsidePanel:
         if app is not None and cb is not None and hasattr(app, "aboutToQuit"):
             try:
                 app.aboutToQuit.disconnect(cb)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOGGER.warning(
+                    "ChairsidePanel.dispose: disconnect aboutToQuit failed (%s)",
+                    type(exc).__name__,
+                )
+                self._last_dispose_error = type(exc).__name__
 
     def cancel(self, *, wait_seconds: float = 0.0):
         thread = getattr(self, "_seg_thread", None)
@@ -988,7 +1020,7 @@ class ChairsidePanel:
             version = s.gate.graph.a["implant_candidates"].version
             lines.append(f"Trụ v{version} · STL nghiên cứu, metadata và PDF " + ("nháp" if s.demo_mode else "qua kiểm định"))
         if guide.status.text:
-            lines.append(str(guide.status.text))
+            lines.append(_sanitize_ui_status_text(str(guide.status.text)))
         return "\n".join(lines)
 
     def refresh(self):
@@ -1099,7 +1131,11 @@ class ChairsidePanel:
         self.quick_window.setEnabled(can_open and s.step_available(7))
         self.quick_print.setEnabled(can_open and s.is_real_case() and s.step_available(6))
         self.cancel_btn.setVisible(busy)
-        self.primary.setEnabled(not busy and not s.gate.is_intake_blocked and not s.needs_clinic_segmentation())
+        self.primary.setEnabled(
+            not busy
+            and getattr(s.gate, "is_intake_blocked", None) is False
+            and not s.needs_clinic_segmentation()
+        )
         self.primary.setVisible(loaded)
         title = ("Đặt implant", "Tạo máng", "Xem trước và kiểm tra", "Xuất gói nháp")[self.page - 1]
         if not s.demo_mode:
