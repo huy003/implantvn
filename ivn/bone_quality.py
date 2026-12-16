@@ -11,11 +11,13 @@ Nguyên tắc an toàn lâm sàng:
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from types import MappingProxyType
 
 import numpy as np
@@ -644,3 +646,387 @@ def to_dict(assessment: BoneQualityAssessment) -> dict[str, object]:
 def to_json(assessment: BoneQualityAssessment) -> str:
     """Xuất JSON UTF-8 với ensure_ascii=False sau khi qua toàn bộ kiểm tra F06."""
     return json.dumps(to_dict(assessment), ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# F06 intensity calibration provenance & calibrated-HU / Misch guard (V2-86)
+# ---------------------------------------------------------------------------
+
+INTENSITY_UNIT_HU_CALIBRATED_CT = "HU_calibrated_CT"
+INTENSITY_UNIT_GV_UNCALIBRATED = "GV_uncalibrated"
+VALID_CALIBRATION_INTENSITY_UNITS: frozenset[str] = frozenset({
+    INTENSITY_UNIT_HU_CALIBRATED_CT,
+    INTENSITY_UNIT_GV_UNCALIBRATED,
+})
+
+CBCT_VENDOR_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "planmeca": ("planmeca", "promax", "viso"),
+    "carestream": ("carestream", "kodak", "cs 8100", "cs 9300", "cs 9600", "cs8100", "cs9300", "cs9600"),
+    "newtom": ("newtom", "qr s.r.l", "qr srl", "cefla"),
+    "morita": ("morita", "accuitomo", "veraview"),
+    "vatech": ("vatech", "pax-i", "paxi", "green ct", "green x"),
+    "icat": ("i-cat", "icat", "imaging sciences", "kavo", "dexis", "gendex"),
+    "cbct_other": (
+        "cbct",
+        "cone beam",
+        "cone-beam",
+        "conebeam",
+        "dental",
+        "sirona",
+        "dentsply",
+        "galileos",
+        "orthophos",
+        "acteon",
+        "instrumentarium",
+        "soredex",
+        "myray",
+        "owandy",
+        "rayscan",
+        "prexion",
+        "largev",
+        "woodpecker",
+        "eighteeth",
+    ),
+})
+
+ALLOWED_CALIBRATION_MODALITIES: frozenset[str] = frozenset({
+    "CT",
+    "CBCT",
+    "DX",
+    "PX",
+    "CR",
+    "MR",
+    "OT",
+    "PT",
+    "SC",
+    "US",
+    "XA",
+    "IO",
+    "RF",
+    "NM",
+    "MG",
+    "RG",
+    "UNKNOWN",
+    "OTHER_NON_CT",
+})
+ALLOWED_RESCALE_TYPES: frozenset[str] = frozenset({"HU", "US", "OD", "OTHER"})
+ALLOWED_VENDOR_FAMILIES: frozenset[str] = frozenset(CBCT_VENDOR_ALIASES.keys()) | frozenset({"unknown"})
+ALLOWED_CALIBRATION_REASON_CODES: frozenset[str] = frozenset({
+    "CT_HU_TAG_CONFIRMED",
+    "CT_PHANTOM_CALIBRATED",
+    "NON_CT_MODALITY",
+    "CBCT_VENDOR_UNCALIBRATED",
+    "MISSING_OR_NON_HU_RESCALE_TYPE",
+})
+
+
+def _require_exact_str(value: object, field_name: str, *, allow_none: bool = False) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise BoneQualityError(f"{field_name} phải là chuỗi str thuần, nhận None")
+    if type(value) is not str:
+        raise BoneQualityError(
+            f"{field_name} phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(value).__name__}"
+        )
+    return value
+
+
+def _require_exact_bool(value: object, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise BoneQualityError(
+            f"{field_name} phải là bool thuần, nhận {type(value).__name__}"
+        )
+    return value
+
+
+def _require_finite_nonbool_float(
+    value: object,
+    field_name: str,
+    *,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise BoneQualityError(f"{field_name} không được là bool/np.bool_")
+    if not isinstance(value, (int, float, Decimal, np.integer, np.floating)):
+        raise BoneQualityError(
+            f"{field_name} phải là số thực hữu hạn, nhận {type(value).__name__}"
+        )
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError(f"{field_name} không chuyển được sang float hợp lệ") from exc
+    if not math.isfinite(out):
+        raise BoneQualityError(f"{field_name} chứa giá trị không hữu hạn (NaN/Inf)")
+    if strictly_positive and out <= 0.0:
+        raise BoneQualityError(f"{field_name} phải > 0, nhận {out}")
+    return out
+
+
+def detect_cbct_vendor_family(
+    manufacturer: str | None,
+    model_name: str | None = None,
+) -> str:
+    """Ánh xạ nhà sản xuất/model sang nhóm hãng CBCT chuẩn hóa (chỉ enum, không rò PHI)."""
+    mfr = _require_exact_str(manufacturer, "manufacturer", allow_none=True)
+    mdl = _require_exact_str(model_name, "model_name", allow_none=True)
+    parts = [p for p in (mfr, mdl) if p and p.strip()]
+    if not parts:
+        return "unknown"
+    norm = _normalize_text(" ".join(parts)).lower()
+    for family, tokens in CBCT_VENDOR_ALIASES.items():
+        if any(tok in norm for tok in tokens):
+            return family
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class CalibrationProvenance:
+    """Nguồn gốc hiệu chuẩn cường độ ảnh (F06): tách rạch ròi HU CT hiệu chuẩn và GV CBCT."""
+
+    intensity_unit: str
+    allows_misch_hu_classification: bool
+    requires_cbct_gv_disclaimer: bool
+    modality: str
+    rescale_type: str | None
+    phantom_calibrated: bool
+    vendor_family: str
+    is_cbct_device: bool
+    rescale_slope: float
+    rescale_intercept: float
+    reason_code: str
+    disclaimer_label: str
+
+    def __post_init__(self) -> None:
+        unit = _require_exact_str(self.intensity_unit, "intensity_unit")
+        if unit not in VALID_CALIBRATION_INTENSITY_UNITS:
+            raise BoneQualityError(f"intensity_unit không hợp lệ: {unit!r}")
+        allows_misch = _require_exact_bool(
+            self.allows_misch_hu_classification, "allows_misch_hu_classification"
+        )
+        req_disc = _require_exact_bool(
+            self.requires_cbct_gv_disclaimer, "requires_cbct_gv_disclaimer"
+        )
+        mod = _require_exact_str(self.modality, "modality")
+        if mod not in ALLOWED_CALIBRATION_MODALITIES:
+            raise BoneQualityError(f"modality không thuộc danh mục chuẩn: {mod!r}")
+        rt = _require_exact_str(self.rescale_type, "rescale_type", allow_none=True)
+        if rt is not None and rt not in ALLOWED_RESCALE_TYPES:
+            raise BoneQualityError(f"rescale_type không thuộc danh mục chuẩn: {rt!r}")
+        pcal = _require_exact_bool(self.phantom_calibrated, "phantom_calibrated")
+        vfam = _require_exact_str(self.vendor_family, "vendor_family")
+        if vfam not in ALLOWED_VENDOR_FAMILIES:
+            raise BoneQualityError(f"vendor_family không thuộc danh mục chuẩn: {vfam!r}")
+        is_cbct = _require_exact_bool(self.is_cbct_device, "is_cbct_device")
+        slope = _require_finite_nonbool_float(
+            self.rescale_slope, "rescale_slope", strictly_positive=True
+        )
+        intercept = _require_finite_nonbool_float(
+            self.rescale_intercept, "rescale_intercept", strictly_positive=False
+        )
+        reason = _require_exact_str(self.reason_code, "reason_code")
+        if reason not in ALLOWED_CALIBRATION_REASON_CODES:
+            raise BoneQualityError(f"reason_code không thuộc danh mục chuẩn: {reason!r}")
+        disc = _require_exact_str(self.disclaimer_label, "disclaimer_label")
+
+        if unit == INTENSITY_UNIT_GV_UNCALIBRATED:
+            if allows_misch or not req_disc:
+                raise BoneQualityError(
+                    "Bất biến F06 bị vi phạm: GV_uncalibrated bắt buộc cấm Misch HU và bật cảnh báo CBCT"
+                )
+            if disc != GRAY_VALUE_LABEL:
+                raise BoneQualityError(
+                    "Bất biến F06 bị vi phạm: GV_uncalibrated bắt buộc gắn nhãn cảnh báo chuẩn"
+                )
+        else:
+            if is_cbct or mod != "CT" or not allows_misch or req_disc:
+                raise BoneQualityError(
+                    "Bất biến F06 bị vi phạm: HU_calibrated_CT chỉ hợp lệ cho CT không phải CBCT"
+                )
+            if not (rt == "HU" or pcal):
+                raise BoneQualityError(
+                    "Bất biến F06 bị vi phạm: HU_calibrated_CT cần RescaleType=HU hoặc phantom_calibrated=True"
+                )
+            if disc != "":
+                raise BoneQualityError(
+                    "disclaimer_label phải rỗng đối với CT đã xác nhận hiệu chuẩn HU"
+                )
+
+        object.__setattr__(self, "rescale_slope", slope)
+        object.__setattr__(self, "rescale_intercept", intercept)
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "intensity_unit": self.intensity_unit,
+            "allows_misch_hu_classification": self.allows_misch_hu_classification,
+            "requires_cbct_gv_disclaimer": self.requires_cbct_gv_disclaimer,
+            "modality": self.modality,
+            "rescale_type": self.rescale_type,
+            "phantom_calibrated": self.phantom_calibrated,
+            "vendor_family": self.vendor_family,
+            "is_cbct_device": self.is_cbct_device,
+            "rescale_slope": float(self.rescale_slope),
+            "rescale_intercept": float(self.rescale_intercept),
+            "reason_code": self.reason_code,
+            "disclaimer_label": self.disclaimer_label,
+        }
+        json.dumps(payload, allow_nan=False)
+        return payload
+
+
+def classify_intensity_calibration(
+    modality: str,
+    rescale_type: str | None = None,
+    phantom_calibrated: bool = False,
+    manufacturer: str | None = None,
+    rescale_slope: float = 1.0,
+    rescale_intercept: float = 0.0,
+) -> CalibrationProvenance:
+    """Phân loại hiệu chuẩn cường độ ảnh theo luật F06 (fail closed về GV_uncalibrated).
+
+    Chỉ gắn ``intensity_unit="HU_calibrated_CT"`` khi ``modality`` là đúng ``"CT"``
+    (không phải CBCT / cone-beam / hãng CBCT nha khoa) VÀ ``rescale_type`` xác nhận ``"HU"``
+    (hoặc ``phantom_calibrated=True`` với ``rescale_slope > 0`` hữu hạn, không phải bool).
+    Mọi trường hợp khác tự động khóa an toàn về ``"GV_uncalibrated"`` với
+    ``allows_misch_hu_classification=False`` và ``requires_cbct_gv_disclaimer=True``.
+    """
+    raw_mod = _require_exact_str(modality, "modality", allow_none=False)
+    raw_rt = _require_exact_str(rescale_type, "rescale_type", allow_none=True)
+    pcal = _require_exact_bool(phantom_calibrated, "phantom_calibrated")
+    raw_mfr = _require_exact_str(manufacturer, "manufacturer", allow_none=True)
+    slope = _require_finite_nonbool_float(
+        rescale_slope, "rescale_slope", strictly_positive=True
+    )
+    intercept = _require_finite_nonbool_float(
+        rescale_intercept, "rescale_intercept", strictly_positive=False
+    )
+
+    assert raw_mod is not None
+    mod_stripped = raw_mod.strip()
+    is_exact_ct = mod_stripped.isascii() and mod_stripped.upper() == "CT"
+    if is_exact_ct:
+        modality_enum = "CT"
+    else:
+        mod_norm = _normalize_text(mod_stripped).upper()
+        if not mod_norm:
+            modality_enum = "UNKNOWN"
+        elif any(tok in mod_norm for tok in ("CBCT", "CONE BEAM", "CONE-BEAM", "CONEBEAM")):
+            modality_enum = "CBCT"
+        elif mod_stripped.isascii() and mod_stripped.upper() in ALLOWED_CALIBRATION_MODALITIES:
+            modality_enum = mod_stripped.upper()
+        else:
+            modality_enum = "OTHER_NON_CT"
+
+    if raw_rt is None or not raw_rt.strip():
+        rt_enum: str | None = None
+        is_exact_hu = False
+    else:
+        rt_stripped = raw_rt.strip()
+        is_exact_hu = rt_stripped.isascii() and rt_stripped.upper() == "HU"
+        if rt_stripped.isascii() and rt_stripped.upper() in ("HU", "US", "OD"):
+            rt_enum = rt_stripped.upper()
+        else:
+            rt_enum = "OTHER"
+
+    vendor_family = detect_cbct_vendor_family(raw_mfr)
+    is_cbct_vendor = vendor_family != "unknown"
+    is_cbct_device = (modality_enum == "CBCT") or is_cbct_vendor
+
+    if not is_exact_ct:
+        return CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_GV_UNCALIBRATED,
+            allows_misch_hu_classification=False,
+            requires_cbct_gv_disclaimer=True,
+            modality=modality_enum,
+            rescale_type=rt_enum,
+            phantom_calibrated=pcal,
+            vendor_family=vendor_family,
+            is_cbct_device=is_cbct_device,
+            rescale_slope=slope,
+            rescale_intercept=intercept,
+            reason_code="NON_CT_MODALITY",
+            disclaimer_label=GRAY_VALUE_LABEL,
+        )
+
+    if is_cbct_vendor:
+        return CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_GV_UNCALIBRATED,
+            allows_misch_hu_classification=False,
+            requires_cbct_gv_disclaimer=True,
+            modality=modality_enum,
+            rescale_type=rt_enum,
+            phantom_calibrated=pcal,
+            vendor_family=vendor_family,
+            is_cbct_device=True,
+            rescale_slope=slope,
+            rescale_intercept=intercept,
+            reason_code="CBCT_VENDOR_UNCALIBRATED",
+            disclaimer_label=GRAY_VALUE_LABEL,
+        )
+
+    if is_exact_hu:
+        return CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_HU_CALIBRATED_CT,
+            allows_misch_hu_classification=True,
+            requires_cbct_gv_disclaimer=False,
+            modality=modality_enum,
+            rescale_type=rt_enum,
+            phantom_calibrated=pcal,
+            vendor_family=vendor_family,
+            is_cbct_device=False,
+            rescale_slope=slope,
+            rescale_intercept=intercept,
+            reason_code="CT_HU_TAG_CONFIRMED",
+            disclaimer_label="",
+        )
+
+    if pcal:
+        return CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_HU_CALIBRATED_CT,
+            allows_misch_hu_classification=True,
+            requires_cbct_gv_disclaimer=False,
+            modality=modality_enum,
+            rescale_type=rt_enum,
+            phantom_calibrated=True,
+            vendor_family=vendor_family,
+            is_cbct_device=False,
+            rescale_slope=slope,
+            rescale_intercept=intercept,
+            reason_code="CT_PHANTOM_CALIBRATED",
+            disclaimer_label="",
+        )
+
+    return CalibrationProvenance(
+        intensity_unit=INTENSITY_UNIT_GV_UNCALIBRATED,
+        allows_misch_hu_classification=False,
+        requires_cbct_gv_disclaimer=True,
+        modality=modality_enum,
+        rescale_type=rt_enum,
+        phantom_calibrated=False,
+        vendor_family=vendor_family,
+        is_cbct_device=False,
+        rescale_slope=slope,
+        rescale_intercept=intercept,
+        reason_code="MISSING_OR_NON_HU_RESCALE_TYPE",
+        disclaimer_label=GRAY_VALUE_LABEL,
+    )
+
+
+def guard_hu_calibration_claim(provenance: CalibrationProvenance) -> None:
+    """Chặn phát hành HU hiệu chuẩn / Misch D1–D4 khi không phải CT hiệu chuẩn (F06)."""
+    if not isinstance(provenance, CalibrationProvenance):
+        raise BoneQualityError(
+            "Thiếu CalibrationProvenance hợp lệ: cấm phát hành phân loại HU / Misch D1–D4"
+        )
+    if (
+        type(provenance.intensity_unit) is not str
+        or provenance.intensity_unit != INTENSITY_UNIT_HU_CALIBRATED_CT
+        or provenance.allows_misch_hu_classification is not True
+        or provenance.requires_cbct_gv_disclaimer is not False
+        or provenance.is_cbct_device is not False
+        or provenance.modality != "CT"
+    ):
+        raise BoneQualityError(
+            "Vi phạm F06: không được phát hành mật độ HU hiệu chuẩn hoặc phân loại Misch D1–D4 "
+            f"cho ảnh chưa hiệu chuẩn ({provenance.intensity_unit}, reason={provenance.reason_code})"
+        )
