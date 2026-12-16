@@ -37,6 +37,8 @@ from __future__ import annotations
 
 from collections import UserList, deque
 from copy import deepcopy
+from dataclasses import replace
+import itertools
 import json
 import math
 import os
@@ -1777,3 +1779,829 @@ def test_18_all_9_failure_codes_diagnostics_roundtrip_and_bundle_roi_builder_pro
         assert qc_m.mesh_topology_valid is True and qc_m.status == "PASS"
         assert gbr_tenting_diagnostics(qc_m, case_tag=ck)["status"] == "PASS"
 
+
+# =============================================================================
+# 11. AUDIT-V2147 Regression Suite (P0-1, P1-1..P1-7, P2-1..P2-3, SE(3) 1000 mm)
+# =============================================================================
+
+
+def _join_meshes(
+    a: Tuple[np.ndarray, np.ndarray],
+    b: Tuple[np.ndarray, np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray]:
+    return np.vstack((a[0], b[0])), np.vstack((a[1], b[1] + len(a[0])))
+
+
+def _audit_pair(
+    length: float = 7.5,
+    xs: Tuple[float, ...] = (-3.5, 3.5),
+    z: float = 0.0,
+    y: float = 3.0,
+    head_r: float = 1.5,
+) -> Tuple[TentingScrewSpec, ...]:
+    return tuple(
+        TentingScrewSpec(f"S{i + 1}", (x, y, z), (0.0, -1.0, 0.0), length, 0.75, head_r, min(y, length / 2.0))
+        for i, x in enumerate(xs)
+    )
+
+
+def _transform_scene_se3(
+    seed: int,
+    screws: Sequence[TentingScrewSpec],
+    bone: Tuple[np.ndarray, np.ndarray],
+    defect_targets: Sequence[DefectCoverageTargetSpec] = (),
+    obstacles: Sequence[GbrObstaclePolylineSpec] = (),
+    t_norm: float = 1000.0,
+) -> Tuple[
+    Tuple[TentingScrewSpec, ...],
+    Tuple[np.ndarray, np.ndarray],
+    Tuple[DefectCoverageTargetSpec, ...],
+    Tuple[GbrObstaclePolylineSpec, ...],
+]:
+    from ivn.frames import assert_rigid
+
+    rot, trans = _random_se3(seed, t_norm=t_norm)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = trans
+    assert_rigid(mat)
+    bone_t = (bone[0] @ rot.T + trans, bone[1])
+    screws_t = tuple(
+        TentingScrewSpec(
+            s.screw_id,
+            _se3_pt(rot, trans, s.head_center_lps),
+            _se3_vec(rot, s.axis_head_to_tip_lps),
+            s.total_length_mm,
+            s.shaft_radius_mm,
+            s.head_radius_mm,
+            s.target_tenting_standoff_mm,
+        )
+        for s in screws
+    )
+    targets_t = tuple(
+        DefectCoverageTargetSpec(d.target_id, _se3_pt(rot, trans, d.defect_point_lps), d.required_graft_thickness_mm)
+        for d in defect_targets
+    )
+    obs_t = tuple(
+        GbrObstaclePolylineSpec(
+            o.obstacle_id,
+            o.obstacle_kind,
+            tuple(_se3_pt(rot, trans, p) for p in o.points_lps),
+            o.safety_radius_mm,
+        )
+        for o in obstacles
+    )
+    return screws_t, bone_t, targets_t, obs_t
+
+
+def test_19_p0_surface_contact_on_face_and_edge_fail_closed_se3() -> None:
+    """P0-1 regression: screw axis lying on bone face or edge must yield 0 interior purchase and FAIL in all SE(3) poses."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    thr = _base_thresholds()
+
+    for screws_surf in (_audit_pair(z=6.0), _audit_pair(xs=(12.0, -12.0), z=6.0)):
+        qc0 = evaluate_gbr_tenting_qc(
+            screws_surf, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr
+        )
+        assert qc0.status == "FAIL" and qc0.passed is False
+        assert qc0.min_intraosseous_purchase_mm == 0.0
+        for row in qc0.per_screw:
+            assert row.intraosseous_purchase_mm == 0.0
+            assert row.measured_standoff_mm is None
+        assert "INSUFFICIENT_SCREW_PURCHASE" in qc0.failure_reasons
+        assert "TENTING_HEIGHT_OUT_OF_RANGE" in qc0.failure_reasons
+        d0 = gbr_tenting_diagnostics(qc0, case_tag="p0_surface")
+        assert d0["status"] == "FAIL"
+        json.dumps(d0, allow_nan=False)
+
+        for seed in (1, 2, 3, 7, 11, 19, 23, 31):
+            sc_t, b_t, _, _ = _transform_scene_se3(seed, screws_surf, box)
+            qt = evaluate_gbr_tenting_qc(sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], thresholds=thr)
+            assert qt.status == "FAIL" and qt.passed is False
+            assert qt.min_intraosseous_purchase_mm == 0.0
+            assert qt.failure_reasons == qc0.failure_reasons
+
+
+def test_20_p1_1_fabricated_bone_evidence_and_impossible_topology_rejected() -> None:
+    """P1-1 regression: fabricated bone purchase/occlusion/topology counts fail closed in both QC and diagnostics."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    thr = _base_thresholds()
+
+    # Repro 1: over-long screw (8 mm purchase, 1.5 mm protrusion -> FAIL), forged to 9.5 mm purchase & 0 protrusion PASS.
+    q_ov = evaluate_gbr_tenting_qc(_audit_pair(12.5), bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+    assert q_ov.status == "FAIL" and q_ov.failure_reasons == ("APICAL_CORTEX_OVERPENETRATION",)
+    forged_rows = tuple(
+        replace(m, intraosseous_purchase_mm=9.5, apical_overpenetration_mm=0.0) for m in q_ov.per_screw
+    )
+    with pytest.raises(GbrTentingQCError):
+        replace(
+            q_ov,
+            per_screw=forged_rows,
+            min_intraosseous_purchase_mm=9.5,
+            max_apical_overpenetration_mm=0.0,
+            passed=True,
+            status="PASS",
+            failure_reasons=(),
+        )
+
+    # Repro 2: lingual-occluded defect target forged to occluded_by_bone=False, thickness=12, margin=10, PASS.
+    q_occ = evaluate_gbr_tenting_qc(
+        _audit_pair(),
+        bone_vertices_lps=box[0],
+        bone_faces=box[1],
+        defect_targets=(DefectCoverageTargetSpec("DT1", (0.0, -9.0, 0.0), 2.0),),
+        thresholds=thr,
+    )
+    assert q_occ.status == "FAIL" and q_occ.per_defect_target[0].occluded_by_bone is True
+    forged_dt = (
+        replace(
+            q_occ.per_defect_target[0],
+            occluded_by_bone=False,
+            achieved_graft_thickness_mm=12.0,
+            thickness_margin_mm=10.0,
+            covered=True,
+        ),
+    )
+    with pytest.raises(GbrTentingQCError):
+        replace(
+            q_occ,
+            per_defect_target=forged_dt,
+            min_defect_graft_thickness_mm=12.0,
+            min_defect_thickness_margin_mm=10.0,
+            all_defects_covered=True,
+            passed=True,
+            status="PASS",
+            failure_reasons=(),
+        )
+
+    # Unverifiable fabricated SHA-256 rejected fail-closed.
+    q_ok = evaluate_gbr_tenting_qc(_audit_pair(), bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+    with pytest.raises(GbrTentingQCError):
+        replace(q_ok, bone_mesh_sha256="a" * 64)
+
+    # Explicit source geometry verification on gbr_tenting_diagnostics: matching PASS vs mismatched FAIL.
+    d_explicit = gbr_tenting_diagnostics(q_ok, bone_vertices_lps=box[0], bone_faces=box[1])
+    assert d_explicit["status"] == "PASS" and d_explicit["bone_mesh_sha256"] == q_ok.bone_mesh_sha256
+    box_other = _closed_box_mesh(-12.0, 12.0, -7.0, 0.0, -6.0, 6.0)
+    with pytest.raises(GbrTentingStepError):
+        gbr_tenting_diagnostics(q_ok, bone_vertices_lps=box_other[0], bone_faces=box_other[1])
+    with pytest.raises(GbrTentingStepError):
+        gbr_tenting_diagnostics(q_ok, bone_vertices_lps=box[0])
+
+    # Even when GbrTentingQC.validate is monkeypatched to a no-op, gbr_tenting_diagnostics STILL rejects all forgeries!
+    orig_validate = GbrTentingQC.validate
+    try:
+        GbrTentingQC.validate = lambda self: None  # type: ignore[assignment]
+        f_pur = replace(
+            q_ov,
+            per_screw=forged_rows,
+            min_intraosseous_purchase_mm=9.5,
+            max_apical_overpenetration_mm=0.0,
+            passed=True,
+            status="PASS",
+            failure_reasons=(),
+        )
+        with pytest.raises(GbrTentingStepError):
+            gbr_tenting_diagnostics(f_pur)
+        with pytest.raises(GbrTentingStepError):
+            gbr_tenting_diagnostics(replace(f_pur, n_bone_vertices=3, n_bone_faces=1))
+        f_occ = replace(
+            q_occ,
+            per_defect_target=forged_dt,
+            min_defect_graft_thickness_mm=12.0,
+            min_defect_thickness_margin_mm=10.0,
+            all_defects_covered=True,
+            passed=True,
+            status="PASS",
+            failure_reasons=(),
+        )
+        with pytest.raises(GbrTentingStepError):
+            gbr_tenting_diagnostics(f_occ)
+        with pytest.raises(GbrTentingStepError):
+            gbr_tenting_diagnostics(replace(q_ok, bone_mesh_sha256="b" * 64))
+    finally:
+        GbrTentingQC.validate = orig_validate  # type: ignore[assignment]
+
+
+def test_21_p1_2_nested_outward_shells_rejected_and_inward_cavity_semantics_se3() -> None:
+    """P1-2 regression: nested outward shells are rejected as MESH_TOPOLOGY_INVALID; inward cavity shells carve exact voids."""
+    outer = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    inner = _closed_box_mesh(-9.0, 9.0, -7.0, -1.0, -4.0, 4.0)
+    thr = _base_thresholds()
+    screws = _audit_pair(9.0)
+
+    # Inconsistent nested outward-in-outward shells -> MESH_TOPOLOGY_INVALID (identity + SE(3) 1000 mm).
+    nested_out = _join_meshes(outer, inner)
+    q_bad = evaluate_gbr_tenting_qc(screws, bone_vertices_lps=nested_out[0], bone_faces=nested_out[1], thresholds=thr)
+    assert q_bad.mesh_topology_valid is False and q_bad.status == "FAIL"
+    assert q_bad.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+    assert gbr_tenting_diagnostics(q_bad)["failure_reasons"] == ["MESH_TOPOLOGY_INVALID"]
+
+    sc_t, b_t, _, _ = _transform_scene_se3(21, screws, nested_out)
+    q_bad_t = evaluate_gbr_tenting_qc(sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], thresholds=thr)
+    assert q_bad_t.mesh_topology_valid is False and q_bad_t.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # Properly oriented inward cavity (inner faces reversed -> depth 1 negative signed volume):
+    # traverses 1.0 mm buccal wall [3, 4] then enters cavity [4, 9] -> purchase=1.0, ovp=5.0, FAIL!
+    nested_cav = _join_meshes(outer, (inner[0], inner[1][:, ::-1]))
+    q_cav = evaluate_gbr_tenting_qc(screws, bone_vertices_lps=nested_cav[0], bone_faces=nested_cav[1], thresholds=thr)
+    assert q_cav.mesh_topology_valid is True and q_cav.status == "FAIL"
+    assert q_cav.min_intraosseous_purchase_mm == pytest.approx(1.0, abs=1e-12)
+    assert q_cav.max_apical_overpenetration_mm == pytest.approx(5.0, abs=1e-12)
+    assert "INSUFFICIENT_SCREW_PURCHASE" in q_cav.failure_reasons
+    assert "APICAL_CORTEX_OVERPENETRATION" in q_cav.failure_reasons
+
+    for seed in (22, 23, 24, 25):
+        sc_c, b_c, _, _ = _transform_scene_se3(seed, screws, nested_cav)
+        q_ct = evaluate_gbr_tenting_qc(sc_c, bone_vertices_lps=b_c[0], bone_faces=b_c[1], thresholds=thr)
+        assert q_ct.mesh_topology_valid is True and q_ct.status == "FAIL"
+        assert abs(q_ct.min_intraosseous_purchase_mm - 1.0) < 1e-11  # type: ignore[operator]
+        assert abs(q_ct.max_apical_overpenetration_mm - 5.0) < 1e-11  # type: ignore[operator]
+
+
+def test_22_p1_3_internal_void_gap_conservation_separate_from_apical_protrusion_se3() -> None:
+    """P1-3 regression: internal voids between bone shells are tracked separately and NOT charged to apical over-penetration."""
+    two_blocks = _join_meshes(
+        _closed_box_mesh(-12.0, 12.0, -2.0, 0.0, -6.0, 6.0),
+        _closed_box_mesh(-12.0, 12.0, -8.0, -3.0, -6.0, 6.0),
+    )
+    thr = _base_thresholds()
+
+    # Screw L=9: standoff 3, bone [3,5] + [6,9] -> purchase 5, internal void gap 1, apical protrusion 0 -> PASS!
+    screws_ok = _audit_pair(9.0)
+    q_ok = evaluate_gbr_tenting_qc(screws_ok, bone_vertices_lps=two_blocks[0], bone_faces=two_blocks[1], thresholds=thr)
+    assert q_ok.status == "PASS" and q_ok.passed is True and q_ok.failure_reasons == ()
+    for row in q_ok.per_screw:
+        assert row.measured_standoff_mm == pytest.approx(3.0, abs=1e-12)
+        assert row.intraosseous_purchase_mm == pytest.approx(5.0, abs=1e-12)
+        assert row.internal_void_gap_mm == pytest.approx(1.0, abs=1e-12)
+        assert row.apical_overpenetration_mm == pytest.approx(0.0, abs=1e-12)
+    diag_ok = gbr_tenting_diagnostics(q_ok, case_tag="p1_3_void")
+    assert diag_ok["status"] == "PASS"
+    assert diag_ok["per_screw"][0]["internal_void_gap_mm"] == pytest.approx(1.0, abs=1e-12)
+
+    # Screw L=12: standoff 3, bone [3,5] + [6,11] -> purchase 7, internal void gap 1, distal protrusion 1 -> FAIL!
+    q_ov = evaluate_gbr_tenting_qc(
+        _audit_pair(12.0), bone_vertices_lps=two_blocks[0], bone_faces=two_blocks[1], thresholds=thr
+    )
+    assert q_ov.status == "FAIL" and q_ov.failure_reasons == ("APICAL_CORTEX_OVERPENETRATION",)
+    assert q_ov.per_screw[0].intraosseous_purchase_mm == pytest.approx(7.0, abs=1e-12)
+    assert q_ov.per_screw[0].internal_void_gap_mm == pytest.approx(1.0, abs=1e-12)
+    assert q_ov.per_screw[0].apical_overpenetration_mm == pytest.approx(1.0, abs=1e-12)
+
+    for seed in (30, 31, 32, 33):
+        sc_t, b_t, _, _ = _transform_scene_se3(seed, screws_ok, two_blocks)
+        qt = evaluate_gbr_tenting_qc(sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], thresholds=thr)
+        assert qt.status == "PASS"
+        assert abs(qt.per_screw[0].intraosseous_purchase_mm - 5.0) < 1e-11
+        assert abs(qt.per_screw[0].internal_void_gap_mm - 1.0) < 1e-11
+        assert abs(qt.per_screw[0].apical_overpenetration_mm - 0.0) < 1e-11
+
+
+def test_23_p1_4_cylinder_polyline_long_segment_and_se3_cancellation_free() -> None:
+    """P1-4 regression: orthogonal cylinder-to-segment distance prevents cancellation at +-9e7 and eliminates SE(3) drift at +-90."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    screws = _audit_pair()
+
+    # Extreme long segment inside coordinate limit: exact clearance = 0.74 - 0.75 - 0.05 = -0.06 -> FAIL!
+    obs_long = GbrObstaclePolylineSpec("OBS_LONG", "ian_canal", ((-9e7, -1.0, 0.74), (9e7, -1.0, 0.74)), 0.05)
+    obs_mid = GbrObstaclePolylineSpec(
+        "OBS_MID", "ian_canal", ((-9e7, -1.0, 0.74), (0.0, -1.0, 0.74), (9e7, -1.0, 0.74)), 0.05
+    )
+    thr_long = _base_thresholds(min_obstacle_clearance_mm=0.1)
+    q_long = evaluate_gbr_tenting_qc(
+        screws, bone_vertices_lps=box[0], bone_faces=box[1], obstacles=(obs_long,), thresholds=thr_long
+    )
+    q_mid = evaluate_gbr_tenting_qc(
+        screws, bone_vertices_lps=box[0], bone_faces=box[1], obstacles=(obs_mid,), thresholds=thr_long
+    )
+    assert q_long.status == "FAIL" and q_long.failure_reasons == ("OBSTACLE_CLEARANCE_VIOLATION",)
+    assert q_long.min_obstacle_clearance_mm == pytest.approx(-0.06, abs=1e-9)
+    assert abs(q_long.min_obstacle_clearance_mm - q_mid.min_obstacle_clearance_mm) < 1e-9  # type: ignore[operator]
+    assert gbr_tenting_diagnostics(q_long)["status"] == "FAIL"
+
+    # Ordinary-scale +-90 mm control across seed 9 and multiple SE(3) 1000 mm poses: exact -2.0 with drift < 1e-11!
+    obs_90 = GbrObstaclePolylineSpec("OBS_90", "ian_canal", ((-90.0, -1.0, 0.0), (90.0, -1.0, 0.0)), 1.25)
+    q90_0 = evaluate_gbr_tenting_qc(
+        screws, bone_vertices_lps=box[0], bone_faces=box[1], obstacles=(obs_90,), thresholds=_base_thresholds()
+    )
+    assert q90_0.min_obstacle_clearance_mm == pytest.approx(-2.0, abs=1e-12)
+    for seed in (9, 10, 14, 15, 41, 42):
+        sc_t, b_t, _, ob_t = _transform_scene_se3(seed, screws, box, obstacles=(obs_90,))
+        q90_t = evaluate_gbr_tenting_qc(
+            sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], obstacles=ob_t, thresholds=_base_thresholds()
+        )
+        assert abs(q90_t.min_obstacle_clearance_mm - (-2.0)) < 1e-11  # type: ignore[operator]
+
+
+def test_24_p1_5_oblique_inter_screw_clearance_id_invariant_and_certified_se3() -> None:
+    """P1-5 regression: oblique cylinder pair clearance is ID-invariant, order-invariant, certified, and SE(3)-invariant."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    thr = _base_thresholds(min_inter_screw_clearance_mm=0.005)
+
+    # (a) Non-colliding heads (head_radius=0.75) -> exact +0.04 and PASS for every screw ID and pair order!
+    a_pass = TentingScrewSpec("A", (0.0, 3.0, 0.0), (0.0, -1.0, 0.0), 7.5, 0.75, 0.75, 3.0)
+    b_pass = TentingScrewSpec(
+        "B",
+        (0.34140995157241805, 1.5975644077192455, 1.493371366229666),
+        (0.6, -0.8, 0.0),
+        7.5,
+        0.75,
+        0.75,
+        2.0,
+    )
+    for sid in ("A", "C", "Z_LAST", "0_FIRST"):
+        ax = replace(a_pass, screw_id=sid)
+        for pair_ord in ((ax, b_pass), (b_pass, ax)):
+            q = evaluate_gbr_tenting_qc(pair_ord, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+            assert q.status == "PASS" and q.passed is True
+            assert q.min_inter_screw_clearance_mm == pytest.approx(0.04, abs=1e-11)
+            assert q.min_inter_screw_head_clearance_mm == pytest.approx(0.04, abs=1e-11)
+
+    for seed in (51, 52, 53, 54):
+        sc_t, b_t, _, _ = _transform_scene_se3(seed, (replace(a_pass, screw_id="C"), b_pass), box)
+        qt = evaluate_gbr_tenting_qc(sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], thresholds=thr)
+        assert qt.status == "PASS"
+        assert abs(qt.min_inter_screw_clearance_mm - 0.04) < 1e-11  # type: ignore[operator]
+
+    # (b) Exact audit snippet (head_radius=1.0): shaft clearance stays +0.04 for BOTH "A" and "C" (never flips sign!),
+    # while P2-3 head-envelope check honestly catches B's 1.0 mm head disk piercing A's 0.75 mm shaft (-0.217 mm) for BOTH!
+    a_h1 = replace(a_pass, head_radius_mm=1.0)
+    b_h1 = replace(b_pass, head_radius_mm=1.0)
+    qa = evaluate_gbr_tenting_qc((a_h1, b_h1), bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+    qc = evaluate_gbr_tenting_qc(
+        (replace(a_h1, screw_id="C"), b_h1), bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr
+    )
+    assert qa.min_inter_screw_clearance_mm == pytest.approx(0.04, abs=1e-11)
+    assert qc.min_inter_screw_clearance_mm == pytest.approx(0.04, abs=1e-11)
+    assert abs(qa.min_inter_screw_clearance_mm - qc.min_inter_screw_clearance_mm) < 1e-14  # type: ignore[operator]
+    assert qa.min_inter_screw_head_clearance_mm is not None and qa.min_inter_screw_head_clearance_mm < -0.20
+    assert qa.status == qc.status == "FAIL" and qa.failure_reasons == qc.failure_reasons
+
+
+def test_25_p1_6_convex_canopy_elevation_monotonicity_under_added_supports_se3() -> None:
+    """P1-6 regression: adding a lower tenting support can NEVER reduce the upper convex dome canopy height."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    thr = _base_thresholds()
+    s_base = _audit_pair(8.0, xs=(-4.0, 4.0), y=4.0)
+    dt = (DefectCoverageTargetSpec("DT1", (0.0, 0.0, 0.8), 3.0),)
+
+    q0 = evaluate_gbr_tenting_qc(s_base, bone_vertices_lps=box[0], bone_faces=box[1], defect_targets=dt, thresholds=thr)
+    assert q0.status == "PASS" and q0.min_defect_graft_thickness_mm == pytest.approx(4.0, abs=1e-12)
+
+    # Adding a lower screw outside (z=0.5) OR beyond target (z=1.0, putting target inside center triangle) preserves 4.0 mm!
+    for z_low in (0.5, 1.0):
+        s_plus = s_base + (TentingScrewSpec("S3", (0.0, 2.0, z_low), (0.0, -1.0, 0.0), 6.0, 0.75, 1.5, 2.0),)
+        qp = evaluate_gbr_tenting_qc(
+            s_plus, bone_vertices_lps=box[0], bone_faces=box[1], defect_targets=dt, thresholds=thr
+        )
+        assert qp.status == "PASS"
+        assert qp.min_defect_graft_thickness_mm == pytest.approx(4.0, abs=1e-12)
+        assert gbr_tenting_diagnostics(qp)["status"] == "PASS"
+
+    # Adding a higher screw (y=4.4) monotonically increases canopy height to 4.4 mm!
+    s_hi = s_base + (TentingScrewSpec("S3_HI", (0.0, 4.4, 0.5), (0.0, -1.0, 0.0), 8.4, 0.75, 1.5, 4.4),)
+    q_hi = evaluate_gbr_tenting_qc(s_hi, bone_vertices_lps=box[0], bone_faces=box[1], defect_targets=dt, thresholds=thr)
+    assert q_hi.status == "PASS" and q_hi.min_defect_graft_thickness_mm == pytest.approx(4.4, abs=1e-12)
+
+    s_p16 = s_base + (TentingScrewSpec("S3", (0.0, 2.0, 0.5), (0.0, -1.0, 0.0), 6.0, 0.75, 1.5, 2.0),)
+    for seed in (61, 62, 63, 64):
+        sc_t, b_t, dt_t, _ = _transform_scene_se3(seed, s_p16, box, defect_targets=dt)
+        qt = evaluate_gbr_tenting_qc(sc_t, bone_vertices_lps=b_t[0], bone_faces=b_t[1], defect_targets=dt_t, thresholds=thr)
+        assert qt.status == "PASS"
+        assert abs(qt.min_defect_graft_thickness_mm - 4.0) < 1e-11  # type: ignore[operator]
+
+
+def test_26_p2_1_gabriel_sphere_robust_predicate_and_square_invariance_se3() -> None:
+    """P2-1 regression: exact Thales inner-product Gabriel predicate retains 8 mm edge at z=4+1e-9 and excludes right angles."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+    thr = _base_thresholds(max_inter_screw_span_mm=7.0)
+    base = _audit_pair(xs=(-4.0, 4.0))
+
+    s_out = base + (TentingScrewSpec("S3", (0.0, 3.0, 4.000000001), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),)
+    q_out = evaluate_gbr_tenting_qc(s_out, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+    assert q_out.max_inter_screw_span_mm == pytest.approx(8.0, abs=1e-12)
+    assert q_out.status == "FAIL" and q_out.failure_reasons == ("MEMBRANE_SPAN_UNSUPPORTED",)
+
+    s_on = base + (TentingScrewSpec("S3", (0.0, 3.0, 4.0), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),)
+    q_on = evaluate_gbr_tenting_qc(s_on, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr)
+    assert q_on.max_inter_screw_span_mm == pytest.approx(math.sqrt(32.0), abs=1e-12)
+    assert q_on.status == "PASS"
+
+    for seed in (71, 72, 73, 74):
+        sc_o, b_o, _, _ = _transform_scene_se3(seed, s_out, box)
+        q_ot = evaluate_gbr_tenting_qc(sc_o, bone_vertices_lps=b_o[0], bone_faces=b_o[1], thresholds=thr)
+        assert abs(q_ot.max_inter_screw_span_mm - 8.0) < 1e-11 and q_ot.status == "FAIL"  # type: ignore[operator]
+        sc_n, b_n, _, _ = _transform_scene_se3(seed, s_on, box)
+        q_nt = evaluate_gbr_tenting_qc(sc_n, bone_vertices_lps=b_n[0], bone_faces=b_n[1], thresholds=thr)
+        assert abs(q_nt.max_inter_screw_span_mm - math.sqrt(32.0)) < 1e-11 and q_nt.status == "PASS"  # type: ignore[operator]
+
+    # All 24 permutations of a 6 mm square retain exact span 6.0 (diagonals excluded) even under SE(3) 1000 mm!
+    sq = (
+        TentingScrewSpec("Q1", (-3.0, 3.0, -3.0), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),
+        TentingScrewSpec("Q2", (3.0, 3.0, -3.0), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),
+        TentingScrewSpec("Q3", (3.0, 3.0, 3.0), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),
+        TentingScrewSpec("Q4", (-3.0, 3.0, 3.0), (0.0, -1.0, 0.0), 7.5, 0.75, 1.5, 3.0),
+    )
+    thr_sq = _base_thresholds(max_inter_screw_span_mm=6.5)
+    for perm in itertools.permutations(sq):
+        q_sq = evaluate_gbr_tenting_qc(perm, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr_sq)
+        assert q_sq.max_inter_screw_span_mm == pytest.approx(6.0, abs=1e-12) and q_sq.status == "PASS"
+    sc_sq, b_sq, _, _ = _transform_scene_se3(79, sq, box)
+    q_sq_t = evaluate_gbr_tenting_qc(sc_sq, bone_vertices_lps=b_sq[0], bone_faces=b_sq[1], thresholds=thr_sq)
+    assert abs(q_sq_t.max_inter_screw_span_mm - 6.0) < 1e-11 and q_sq_t.status == "PASS"  # type: ignore[operator]
+
+
+def test_27_p2_2_endpoint_snapping_and_small_positive_purchase_minimum_se3() -> None:
+    """P2-2 regression: 5e-9 distal protrusion is not snapped away, and 0 purchase fails even for tiny positive minima."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+
+    # (a) 11 + 5e-9 exceeds max_apical_overpenetration_mm=0.0 (+1e-9 tol) -> FAIL!
+    thr_zero_ovp = _base_thresholds(max_apical_overpenetration_mm=0.0)
+    s_5nm = _audit_pair(11.0 + 5e-9)
+    q_5nm = evaluate_gbr_tenting_qc(s_5nm, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=thr_zero_ovp)
+    assert q_5nm.status == "FAIL" and q_5nm.failure_reasons == ("APICAL_CORTEX_OVERPENETRATION",)
+    assert q_5nm.min_intraosseous_purchase_mm == pytest.approx(8.0, abs=1e-11)
+    assert q_5nm.max_apical_overpenetration_mm == pytest.approx(5e-9, abs=1e-11)
+    assert gbr_tenting_diagnostics(q_5nm)["status"] == "FAIL"
+
+    # Flush tip (L=11.0, ovp=0.0) passes across identity + SE(3) 1000 mm, while 11+5e-9 fails across SE(3) 1000 mm!
+    s_flush = _audit_pair(11.0)
+    for seed in (81, 82, 83, 84):
+        sc_5, b_5, _, _ = _transform_scene_se3(seed, s_5nm, box)
+        q_5t = evaluate_gbr_tenting_qc(sc_5, bone_vertices_lps=b_5[0], bone_faces=b_5[1], thresholds=thr_zero_ovp)
+        assert q_5t.status == "FAIL" and "APICAL_CORTEX_OVERPENETRATION" in q_5t.failure_reasons
+        sc_f, b_f, _, _ = _transform_scene_se3(seed, s_flush, box)
+        q_ft = evaluate_gbr_tenting_qc(sc_f, bone_vertices_lps=b_f[0], bone_faces=b_f[1], thresholds=thr_zero_ovp)
+        assert q_ft.status == "PASS" and q_ft.max_apical_overpenetration_mm <= 1e-11  # type: ignore[operator]
+
+    # (b) Screw stopping 1 mm short of bone (purchase == 0.0) MUST fail even when min_intraosseous_purchase_mm == 1e-10!
+    q_tiny = evaluate_gbr_tenting_qc(
+        _audit_pair(2.0),
+        bone_vertices_lps=box[0],
+        bone_faces=box[1],
+        thresholds=_base_thresholds(min_intraosseous_purchase_mm=1e-10),
+    )
+    assert q_tiny.status == "FAIL" and q_tiny.min_intraosseous_purchase_mm == 0.0
+    assert "INSUFFICIENT_SCREW_PURCHASE" in q_tiny.failure_reasons
+    assert gbr_tenting_diagnostics(q_tiny)["status"] == "FAIL"
+
+
+def test_28_p2_3_head_disk_envelope_collision_and_scope_labeling_se3() -> None:
+    """P2-3 regression: coplanar head overlap and obstacle-cutting-head-disk fail closed with explicit shaft/head scope labels."""
+    box = _closed_box_mesh(-12.0, 12.0, -8.0, 0.0, -6.0, 6.0)
+
+    # (a) Coplanar head disks (radius 2.5 at x=+-2 -> 1.0 mm overlap) while shaft clearance is +2.5 mm.
+    s_ov_head = _audit_pair(xs=(-2.0, 2.0), head_r=2.5)
+    q_hh = evaluate_gbr_tenting_qc(s_ov_head, bone_vertices_lps=box[0], bone_faces=box[1], thresholds=_base_thresholds())
+    assert q_hh.min_inter_screw_clearance_mm == pytest.approx(2.5, abs=1e-12)
+    assert q_hh.min_inter_screw_head_clearance_mm == pytest.approx(-1.0, abs=1e-12)
+    assert q_hh.status == "FAIL" and q_hh.failure_reasons == ("INTER_SCREW_COLLISION_OR_CROWDING",)
+    d_hh = gbr_tenting_diagnostics(q_hh, case_tag="p2_3_head_overlap")
+    assert d_hh["status"] == "FAIL"
+    assert d_hh["clearance_scope"]["min_inter_screw_clearance_mm"] == "shaft_only"
+    assert d_hh["clearance_scope"]["min_inter_screw_head_clearance_mm"] == "head_disk_and_shaft"
+    assert d_hh["metrics"]["min_inter_screw_head_clearance_mm"] == pytest.approx(-1.0, abs=1e-12)
+
+    # (b) Obstacle line cutting first head disk while shaft clearance is +0.45 mm (> 0.40 mm threshold).
+    obs_head = GbrObstaclePolylineSpec("OBS_HEAD", "ian_canal", ((-2.2, 3.0, -1.0), (-2.2, 3.0, 1.0)), 0.1)
+    q_ho = evaluate_gbr_tenting_qc(
+        _audit_pair(),
+        bone_vertices_lps=box[0],
+        bone_faces=box[1],
+        obstacles=(obs_head,),
+        thresholds=_base_thresholds(min_obstacle_clearance_mm=0.4),
+    )
+    assert q_ho.min_obstacle_clearance_mm == pytest.approx(0.45, abs=1e-12)
+    assert q_ho.min_head_obstacle_clearance_mm == pytest.approx(-0.30, abs=1e-12)
+    assert q_ho.status == "FAIL" and q_ho.failure_reasons == ("OBSTACLE_CLEARANCE_VIOLATION",)
+    d_ho = gbr_tenting_diagnostics(q_ho, case_tag="p2_3_head_obs")
+    assert d_ho["status"] == "FAIL"
+    assert d_ho["clearance_scope"]["min_obstacle_clearance_mm"] == "shaft_only"
+    assert d_ho["clearance_scope"]["min_head_obstacle_clearance_mm"] == "head_disk"
+
+    for seed in (91, 92, 93, 94):
+        sc_a, b_a, _, _ = _transform_scene_se3(seed, s_ov_head, box)
+        q_hht = evaluate_gbr_tenting_qc(sc_a, bone_vertices_lps=b_a[0], bone_faces=b_a[1], thresholds=_base_thresholds())
+        assert abs(q_hht.min_inter_screw_head_clearance_mm - (-1.0)) < 1e-11  # type: ignore[operator]
+        sc_b, b_b, _, ob_b = _transform_scene_se3(seed, _audit_pair(), box, obstacles=(obs_head,))
+        q_hot = evaluate_gbr_tenting_qc(
+            sc_b,
+            bone_vertices_lps=b_b[0],
+            bone_faces=b_b[1],
+            obstacles=ob_b,
+            thresholds=_base_thresholds(min_obstacle_clearance_mm=0.4),
+        )
+        assert abs(q_hot.min_head_obstacle_clearance_mm - (-0.30)) < 1e-11  # type: ignore[operator]
+
+
+def _extract_segmented_obstacle_polyline(
+    mask_kji: np.ndarray,
+    affine_lps: np.ndarray,
+    center_lps: np.ndarray,
+    radius_mm: float,
+    obstacle_id: str,
+    obstacle_kind: str,
+    safety_radius_mm: float,
+    n_bins: int = 5,
+) -> Optional[GbrObstaclePolylineSpec]:
+    """Extract a genuine anatomical obstacle centerline polyline directly from a segmented CBCT mask."""
+    inv_a = np.linalg.inv(affine_lps)
+    c_ijk = (inv_a @ np.r_[center_lps, 1.0])[:3]
+    vox_sz = np.linalg.norm(affine_lps[:3, :3], axis=0)
+    rad_ijk = np.ceil(radius_mm / vox_sz).astype(int) + 2
+    shp = np.array(mask_kji.shape)
+    lo_i = max(0, int(np.floor(c_ijk[0])) - int(rad_ijk[0]))
+    hi_i = min(int(shp[2]), int(np.ceil(c_ijk[0])) + int(rad_ijk[0]) + 1)
+    lo_j = max(0, int(np.floor(c_ijk[1])) - int(rad_ijk[1]))
+    hi_j = min(int(shp[1]), int(np.ceil(c_ijk[1])) + int(rad_ijk[1]) + 1)
+    lo_k = max(0, int(np.floor(c_ijk[2])) - int(rad_ijk[2]))
+    hi_k = min(int(shp[0]), int(np.ceil(c_ijk[2])) + int(rad_ijk[2]) + 1)
+    sub = np.asarray(mask_kji[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i], dtype=bool)
+    sk, sj, si = np.nonzero(sub)
+    if len(sk) < 20:
+        return None
+    ijk = np.column_stack((si + lo_i, sj + lo_j, sk + lo_k)).astype(np.float64)
+    pts = (affine_lps[:3, :3] @ ijk.T).T + affine_lps[:3, 3]
+    pts = pts[np.linalg.norm(pts - center_lps, axis=1) <= radius_mm]
+    if len(pts) < 20:
+        return None
+    mean_p = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - mean_p, full_matrices=False)
+    axis = vt[0]
+    proj = (pts - mean_p) @ axis
+    edges = np.linspace(float(proj.min()), float(proj.max()), n_bins + 1)
+    poly: List[Tuple[float, float, float]] = []
+    for bi in range(n_bins):
+        sel = (proj >= edges[bi]) & (proj <= edges[bi + 1])
+        if int(np.count_nonzero(sel)) >= 3:
+            pt = np.median(pts[sel], axis=0)
+            if not poly or float(np.linalg.norm(pt - np.asarray(poly[-1]))) > 0.5:
+                poly.append((float(pt[0]), float(pt[1]), float(pt[2])))
+    if len(poly) < 2:
+        return None
+    return GbrObstaclePolylineSpec(obstacle_id, obstacle_kind, tuple(poly), safety_radius_mm)
+
+
+@pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
+def test_29_p1_7_real_lower_and_real_upper_segmented_mask_roi_and_real_obstacles(
+    case_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-7 regression: exercise genuine segmented mandible/maxilla_skull ROI meshes + real mask obstacles (zero block swap)."""
+    bundle_root = _find_demo_bundles_dir()
+    if bundle_root is None:
+        pytest.skip("real_lower/real_upper demo bundles not available in sandbox environment")
+
+    monkeypatch.setenv("IMPLANTVN_DEMO_BUNDLE_DIR", str(bundle_root))
+    from ImplantVNLib.logic.real_sample import RealSampleError, get_real_bundle
+    from ivn.mesh_offset import iso_surface
+
+    try:
+        bundle = get_real_bundle(case_key)
+    except (RealSampleError, OSError) as exc:
+        pytest.skip(f"get_real_bundle({case_key}) unavailable in current environment: {exc}")
+
+    aff = np.asarray(bundle.volume_affine_lps, dtype=np.float64)
+    inv_aff = np.linalg.inv(aff)
+    bone_key = "mandible" if case_key == "real_lower" else "maxilla_skull"
+    teeth_key = "lower_teeth" if case_key == "real_lower" else "upper_teeth"
+    bone_mask = np.asarray(bundle.masks[bone_key], dtype=bool)
+    mask_xyz = bone_mask.T
+
+    # (A) Audit paired control: evaluate test_17's exact phantom screws directly on the closed segmented mask ROI!
+    _, _, surf_orig, t_hat_ph, b_hat_ph, thick_arr, obs_ph = _build_real_alveolar_ridge_roi_from_bundle(
+        bundle, case_key
+    )
+    ridge_w = float(thick_arr[0])
+    ph_st = 2.60
+    ph_len = ph_st + min(4.50, ridge_w - 1.20)
+    ph_inward = tuple(float(-c) for c in b_hat_ph)
+    ph_screws = (
+        TentingScrewSpec(
+            f"TS_{case_key}_1",
+            tuple(float(c) for c in (surf_orig - 3.6 * t_hat_ph + ph_st * b_hat_ph)),
+            ph_inward,
+            ph_len,
+            0.70,
+            1.50,
+            ph_st,
+        ),
+        TentingScrewSpec(
+            f"TS_{case_key}_2",
+            tuple(float(c) for c in (surf_orig + 3.6 * t_hat_ph + ph_st * b_hat_ph)),
+            ph_inward,
+            ph_len,
+            0.70,
+            1.50,
+            ph_st,
+        ),
+    )
+    ctrl_pts = [
+        np.asarray(s.head_center_lps) + d * np.asarray(s.axis_head_to_tip_lps)
+        for s in ph_screws
+        for d in (0.0, s.total_length_mm)
+    ]
+    ctrl_ijk = np.array([(inv_aff @ np.r_[p, 1.0])[:3] for p in ctrl_pts])
+    c_lo = np.maximum(0, np.floor(ctrl_ijk.min(axis=0)).astype(int) - 3)
+    c_hi = np.minimum(np.array(mask_xyz.shape), np.ceil(ctrl_ijk.max(axis=0)).astype(int) + 4)
+    ctrl_roi = mask_xyz[c_lo[0] : c_hi[0], c_lo[1] : c_hi[1], c_lo[2] : c_hi[2]]
+    m_ctrl = iso_surface(0.5 - np.pad(ctrl_roi.astype(float), 1), 1.0, c_lo - 1, method="marching_tets")
+    v_ctrl = m_ctrl.vertices @ aff[:3, :3].T + aff[:3, 3]
+    f_ctrl = m_ctrl.faces if np.linalg.det(aff[:3, :3]) > 0.0 else m_ctrl.faces[:, ::-1]
+    assert len(f_ctrl) > 5000
+    thr_ctrl = GbrTentingThresholds(2, 3.50, 0.20, 1.80, 4.20, 1.00, 2.00, 10.00)
+    qc_ctrl = evaluate_gbr_tenting_qc(
+        ph_screws,
+        bone_vertices_lps=v_ctrl,
+        bone_faces=f_ctrl,
+        defect_targets=(DefectCoverageTargetSpec(f"DEH_{case_key}", tuple(float(c) for c in surf_orig), 2.00),),
+        obstacles=obs_ph,
+        thresholds=thr_ctrl,
+        case_id=f"GBR_{case_key}_PAIRED",
+    )
+    assert qc_ctrl.mesh_topology_valid is True and qc_ctrl.status == "FAIL"
+    assert "INSUFFICIENT_SCREW_PURCHASE" in qc_ctrl.failure_reasons
+    assert "TENTING_HEIGHT_OUT_OF_RANGE" in qc_ctrl.failure_reasons
+    assert gbr_tenting_diagnostics(qc_ctrl, case_tag=f"paired_{case_key}")["status"] == "FAIL"
+
+    # (B) Genuine segmented bone ROI + real segmented canal/tooth obstacles + surface-conformal GBR plan + SE(3) 1000 mm!
+    bk, bj, bi = np.nonzero(bone_mask)
+    step = max(1, len(bk) // 12000)
+    bpts = (aff[:3, :3] @ np.column_stack((bi[::step], bj[::step], bk[::step])).astype(np.float64).T).T + aff[:3, 3]
+    med = np.median(bpts, axis=0)
+    occ_sign = 1.0 if case_key == "real_lower" else -1.0
+    occ_axis = np.array([0.0, 0.0, occ_sign], dtype=np.float64)
+
+    tk, tj, ti = np.nonzero(np.asarray(bundle.masks[teeth_key], dtype=bool))
+    tstep = max(1, len(tk) // 6000)
+    tpts = (aff[:3, :3] @ np.column_stack((ti[::tstep], tj[::tstep], tk[::tstep])).astype(np.float64).T).T + aff[:3, 3]
+    t_med = np.median(tpts, axis=0)
+    post_t = tpts[tpts[:, 0] < t_med[0] - 8.0]
+    t_anchor = np.median(post_t if len(post_t) >= 20 else tpts, axis=0)
+    seed_pt = t_anchor - 8.0 * occ_axis
+    local_b = bpts[np.linalg.norm(bpts - seed_pt, axis=1) <= 15.0]
+    anchor = np.median(local_b, axis=0) + np.array([0.0, 0.0, 0.07])
+    cxy = local_b[:, :2] - local_b[:, :2].mean(axis=0)
+    _, _, vt = np.linalg.svd(cxy, full_matrices=False)
+    t_hat = np.array([float(vt[0, 0]), float(vt[0, 1]), 0.0], dtype=np.float64)
+    t_hat /= np.linalg.norm(t_hat)
+    b_hat = np.cross(occ_axis, t_hat)
+    b_hat /= np.linalg.norm(b_hat)
+    if float(np.dot(anchor - med, b_hat)) < 0.0:
+        b_hat = -b_hat
+        t_hat = -t_hat
+
+    corners = [
+        anchor + st * t_hat + sb * b_hat + sz * occ_axis
+        for st in (-5.0, 5.0)
+        for sb in (-9.0, 9.0)
+        for sz in (-2.2, 2.2)
+    ]
+    cijk = np.array([(inv_aff @ np.r_[p, 1.0])[:3] for p in corners])
+    lo = np.maximum(0, np.floor(cijk.min(axis=0)).astype(int) - 2)
+    hi = np.minimum(np.array(mask_xyz.shape), np.ceil(cijk.max(axis=0)).astype(int) + 3)
+    stride = 2 if float(np.linalg.norm(aff[:3, 0])) < 0.25 else 1
+    roi = mask_xyz[lo[0] : hi[0] : stride, lo[1] : hi[1] : stride, lo[2] : hi[2] : stride]
+    m_real = iso_surface(0.5 - np.pad(roi.astype(float), 1), float(stride), lo - stride, method="marching_tets")
+    v_real = m_real.vertices @ aff[:3, :3].T + aff[:3, 3]
+    f_real = m_real.faces if np.linalg.det(aff[:3, :3]) > 0.0 else m_real.faces[:, ::-1]
+    assert len(f_real) > 10_000
+
+    rec = gbr_mod._REGISTER_BONE_MESH(v_real, f_real)
+    assert rec.topo_valid is True
+
+    inward = -b_hat
+    standoff_mm = 2.60
+    screws_real: List[TentingScrewSpec] = []
+    screws_real_over: List[TentingScrewSpec] = []
+    for idx_s, s_off in enumerate((-3.2, 3.2), start=1):
+        probe_o = anchor + s_off * t_hat + 12.0 * b_hat
+        iv, _ = gbr_mod._continuous_intraosseous_intervals(
+            probe_o - rec.bone_centroid,
+            inward,
+            26.0,
+            rec.tri_a,
+            rec.tri_b,
+            rec.tri_c,
+            rec.tri_normals,
+            rec.tri_norm_len,
+            rec.tri_center,
+            rec.tri_rad,
+            rec.mesh_scale,
+        )
+        assert len(iv) >= 1
+        entry_t = iv[0][0]
+        last_a, last_b = iv[-1]
+        head_pt = probe_o + (entry_t - standoff_mm) * inward
+        tip_t = 0.5 * (last_a + last_b)
+        length_ok = float(tip_t - (entry_t - standoff_mm))
+        length_over = float((last_b + 1.80) - (entry_t - standoff_mm))
+        sc = TentingScrewSpec(
+            f"MASK_{case_key}_{idx_s}",
+            (float(head_pt[0]), float(head_pt[1]), float(head_pt[2])),
+            (float(inward[0]), float(inward[1]), float(inward[2])),
+            length_ok,
+            0.70,
+            1.50,
+            standoff_mm,
+        )
+        screws_real.append(sc)
+        screws_real_over.append(replace(sc, total_length_mm=length_over) if idx_s == 2 else sc)
+
+    probe_mid = anchor + 12.0 * b_hat
+    iv_mid, _ = gbr_mod._continuous_intraosseous_intervals(
+        probe_mid - rec.bone_centroid,
+        inward,
+        26.0,
+        rec.tri_a,
+        rec.tri_b,
+        rec.tri_c,
+        rec.tri_normals,
+        rec.tri_norm_len,
+        rec.tri_center,
+        rec.tri_rad,
+        rec.mesh_scale,
+    )
+    assert len(iv_mid) >= 1
+    deh_pt = probe_mid + iv_mid[0][0] * inward
+    targets_real = (
+        DefectCoverageTargetSpec(f"DEH_MASK_{case_key}", (float(deh_pt[0]), float(deh_pt[1]), float(deh_pt[2])), 1.50),
+    )
+
+    real_obstacles: List[GbrObstaclePolylineSpec] = []
+    if case_key == "real_lower" and "mandibular_canal" in bundle.masks:
+        o_ian = _extract_segmented_obstacle_polyline(
+            bundle.masks["mandibular_canal"], aff, anchor, 18.0, "REAL_IAN_CANAL", "ian_canal", 1.0
+        )
+        assert o_ian is not None
+        real_obstacles.append(o_ian)
+    o_root = _extract_segmented_obstacle_polyline(
+        bundle.masks[teeth_key], aff, anchor + 9.0 * t_hat, 10.0, f"REAL_{teeth_key.upper()}", "tooth_root", 0.5
+    )
+    assert o_root is not None
+    real_obstacles.append(o_root)
+
+    thr_real = GbrTentingThresholds(2, 3.0, 0.2, 1.8, 4.2, 0.5, 2.0, 10.0)
+    qc_real = evaluate_gbr_tenting_qc(
+        screws_real,
+        bone_vertices_lps=v_real,
+        bone_faces=f_real,
+        defect_targets=targets_real,
+        obstacles=real_obstacles,
+        thresholds=thr_real,
+        case_id=f"GBR_MASK_{case_key}",
+    )
+    assert qc_real.mesh_topology_valid is True
+    assert qc_real.min_intraosseous_purchase_mm is not None and qc_real.min_intraosseous_purchase_mm >= 3.0
+    assert qc_real.max_apical_overpenetration_mm == pytest.approx(0.0, abs=1e-9)
+    assert qc_real.all_defects_covered is True
+    if case_key == "real_lower":
+        # Genuine segmented mandibular canal passes directly through this apical corridor -> honest obstacle violation!
+        assert qc_real.status == "FAIL" and qc_real.failure_reasons == ("OBSTACLE_CLEARANCE_VIOLATION",)
+    else:
+        assert qc_real.status == "PASS" and qc_real.failure_reasons == ()
+
+    # Over-long screw extending +1.80 mm past the real segmented lingual/palatal wall -> APICAL_CORTEX_OVERPENETRATION!
+    qc_real_over = evaluate_gbr_tenting_qc(
+        screws_real_over,
+        bone_vertices_lps=v_real,
+        bone_faces=f_real,
+        defect_targets=targets_real,
+        obstacles=real_obstacles,
+        thresholds=thr_real,
+        case_id=f"GBR_MASK_{case_key}",
+    )
+    assert qc_real_over.status == "FAIL" and "APICAL_CORTEX_OVERPENETRATION" in qc_real_over.failure_reasons
+    assert qc_real_over.max_apical_overpenetration_mm == pytest.approx(1.80, abs=1e-9)
+
+    # Full SE(3) 1000 mm invariance (< 1e-11) on the high-res real segmented mask surface & genuine mask obstacles!
+    sc_t, b_t, dt_t, ob_t = _transform_scene_se3(
+        1477 if case_key == "real_lower" else 1478,
+        screws_real,
+        (v_real, f_real),
+        defect_targets=targets_real,
+        obstacles=real_obstacles,
+    )
+    qc_real_se3 = evaluate_gbr_tenting_qc(
+        sc_t,
+        bone_vertices_lps=b_t[0],
+        bone_faces=b_t[1],
+        defect_targets=dt_t,
+        obstacles=ob_t,
+        thresholds=thr_real,
+        case_id=f"GBR_MASK_{case_key}",
+    )
+    assert qc_real_se3.status == qc_real.status and qc_real_se3.failure_reasons == qc_real.failure_reasons
+    assert abs(qc_real_se3.min_intraosseous_purchase_mm - qc_real.min_intraosseous_purchase_mm) < 1e-11  # type: ignore[operator]
+    assert abs(qc_real_se3.min_obstacle_clearance_mm - qc_real.min_obstacle_clearance_mm) < 1e-11  # type: ignore[operator]
+    assert abs(qc_real_se3.min_head_obstacle_clearance_mm - qc_real.min_head_obstacle_clearance_mm) < 1e-11  # type: ignore[operator]
+    assert abs(qc_real_se3.min_defect_graft_thickness_mm - qc_real.min_defect_graft_thickness_mm) < 1e-11  # type: ignore[operator]
+
+    rg = ReviewGraph()
+    rg.add(Artifact(f"{case_key}_real_mask_gbr", "plan"))
+    snap = deepcopy((rg.a, rg.log))
+    d_real = gbr_tenting_diagnostics(qc_real, case_tag=f"mask_{case_key}", review_graph=rg)
+    assert d_real["status"] == qc_real.status and d_real["phi_free"] is True
+    assert (rg.a, rg.log) == snap
+    json.dumps(d_real, allow_nan=False)

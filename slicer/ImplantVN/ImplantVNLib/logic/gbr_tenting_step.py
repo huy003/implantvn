@@ -36,6 +36,11 @@ from ivn.gbr_tenting_qc import (
     GbrTentingThresholds as _THR_CLS,
     TentingScrewMeasurement as _SCREW_MEAS_CLS,
     TentingScrewSpec as _SCREW_SPEC_CLS,
+    _LOOKUP_BONE_RECORD as _lookup_bone_record_fn,
+    _REGISTER_BONE_MESH as _register_bone_mesh_fn,
+    _coerce_mesh_faces as _coerce_bone_faces_fn,
+    _coerce_mesh_vertices as _coerce_bone_vertices_fn,
+    _compute_bone_dependent_evidence as _bone_evidence_fn,
     _compute_screw_obstacle_and_dome_independent as _indep_geom_fn,
 )
 from ivn.phi_f06_guard import (
@@ -63,6 +68,12 @@ _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _INDEP_GEOM = _indep_geom_fn
+_LOOKUP_BONE_RECORD = _lookup_bone_record_fn
+_REGISTER_BONE_MESH = _register_bone_mesh_fn
+_COERCE_BONE_VERTICES = _coerce_bone_vertices_fn
+_COERCE_BONE_FACES = _coerce_bone_faces_fn
+_BONE_EVIDENCE = _bone_evidence_fn
+_HEX_LOWER_CHARS: FrozenSet[str] = frozenset("0123456789abcdef")
 
 _ALLOWED_OBSTACLE_KINDS: FrozenSet[str] = frozenset(_GBR_OBSTACLE_KINDS)
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(_GBR_FAILURE_REASONS)
@@ -103,8 +114,21 @@ def _btol(thr: float) -> float:
     return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
 
 
+def _lbtol(thr: float) -> float:
+    bt = _btol(thr)
+    if thr > 0.0:
+        return min(bt, 0.5 * thr)
+    return bt
+
+
 def _fmatch(actual: float, expected: float) -> bool:
     return abs(actual - expected) <= _REVERIFY_REL_TOL * max(1.0, abs(expected))
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    if type(value) is not str or len(value) != 64:
+        return False
+    return all(ch in _HEX_LOWER_CHARS for ch in value)
 
 
 def _guard_id(value: object, field_name: str) -> str:
@@ -214,7 +238,9 @@ def _recompute_expected_verdict(
     min_st: Optional[float],
     max_st: Optional[float],
     min_obs: Optional[float],
+    min_head_obs: Optional[float],
     min_isc: Optional[float],
+    min_isc_head: Optional[float],
     max_span: Optional[float],
     all_cov: bool,
     th: Dict[str, Any],
@@ -228,7 +254,8 @@ def _recompute_expected_verdict(
 
     if n_screws >= 1:
         assert min_pur is not None and max_ovp is not None
-        if min_pur < th["min_intraosseous_purchase_mm"] - _btol(th["min_intraosseous_purchase_mm"]):
+        min_pur_thr = th["min_intraosseous_purchase_mm"]
+        if min_pur <= 0.0 or min_pur < min_pur_thr - _lbtol(min_pur_thr):
             reasons.append("INSUFFICIENT_SCREW_PURCHASE")
         if max_ovp > th["max_apical_overpenetration_mm"] + _btol(th["max_apical_overpenetration_mm"]):
             reasons.append("APICAL_CORTEX_OVERPENETRATION")
@@ -236,19 +263,22 @@ def _recompute_expected_verdict(
             any_missing_standoff
             or min_st is None
             or max_st is None
-            or min_st < th["min_tenting_dome_height_mm"] - _btol(th["min_tenting_dome_height_mm"])
+            or min_st < th["min_tenting_dome_height_mm"] - _lbtol(th["min_tenting_dome_height_mm"])
             or max_st > th["max_tenting_dome_height_mm"] + _btol(th["max_tenting_dome_height_mm"])
         ):
             reasons.append("TENTING_HEIGHT_OUT_OF_RANGE")
 
     if n_screws >= 1 and n_obstacles >= 1:
-        assert min_obs is not None
-        if min_obs < th["min_obstacle_clearance_mm"] - _btol(th["min_obstacle_clearance_mm"]):
+        assert min_obs is not None and min_head_obs is not None
+        obs_thr = th["min_obstacle_clearance_mm"]
+        obs_tol = _lbtol(obs_thr)
+        if min_obs < obs_thr - obs_tol or min_head_obs < obs_thr - obs_tol:
             reasons.append("OBSTACLE_CLEARANCE_VIOLATION")
 
     if n_screws >= 2:
-        assert min_isc is not None and max_span is not None
-        if min_isc < th["min_inter_screw_clearance_mm"] - _btol(th["min_inter_screw_clearance_mm"]):
+        assert min_isc is not None and min_isc_head is not None and max_span is not None
+        isc_thr = th["min_inter_screw_clearance_mm"]
+        if min_isc < isc_thr - _lbtol(isc_thr) or min_isc_head < -_btol(0.0):
             reasons.append("INTER_SCREW_COLLISION_OR_CROWDING")
         if max_span > th["max_inter_screw_span_mm"] + _btol(th["max_inter_screw_span_mm"]):
             reasons.append("MEMBRANE_SPAN_UNSUPPORTED")
@@ -265,6 +295,8 @@ def gbr_tenting_diagnostics(
     *,
     case_tag: str = "case",
     review_graph: Optional[Any] = None,
+    bone_vertices_lps: Optional[Any] = None,
+    bone_faces: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Build a strictly read-only, tamper-proof, monkeypatch-proof, PHI-free JSON summary.
 
@@ -465,10 +497,35 @@ def gbr_tenting_diagnostics(
         )
     _check_unique_unicode(obstacle_ids, "obstacles")
 
-    # 3. Verify governance flags, counts, and status markers.
+    # 3. Verify governance flags, counts, trusted bone geometry binding, and status markers.
     topo_ok = _req_bool(raw_qc["mesh_topology_valid"], "mesh_topology_valid")
     n_bv = _req_int(raw_qc["n_bone_vertices"], "n_bone_vertices", min_value=3, max_value=_MAX_VERTICES)
     n_bf = _req_int(raw_qc["n_bone_faces"], "n_bone_faces", min_value=1, max_value=_MAX_FACES)
+    # Closed 2-manifold in R^3 requires at least 4 vertices and 4 faces.
+    if topo_ok and (n_bv < 4 or n_bf < 4):
+        raise GbrTentingStepError("mesh_topology_valid: IMPOSSIBLE_CLOSED_MANIFOLD_COUNTS")
+
+    bone_sha = raw_qc["bone_mesh_sha256"]
+    if not _is_valid_sha256_hex(bone_sha):
+        raise GbrTentingStepError("bone_mesh_sha256: INVALID_SHA256_HEX")
+    if (bone_vertices_lps is None) != (bone_faces is None):
+        raise GbrTentingStepError("bone_geometry: BOTH_VERTICES_AND_FACES_REQUIRED")
+    if bone_vertices_lps is not None and bone_faces is not None:
+        try:
+            v_src = _COERCE_BONE_VERTICES(bone_vertices_lps, "bone_vertices_lps")
+            f_src = _COERCE_BONE_FACES(bone_faces, len(v_src), "bone_faces")
+            bone_rec = _REGISTER_BONE_MESH(v_src, f_src)
+        except (_QC_ERROR_CLS, ValueError, TypeError, OverflowError):
+            raise GbrTentingStepError("bone_geometry: INVALID_SOURCE_MESH") from None
+        if bone_rec.sha256 != bone_sha:
+            raise GbrTentingStepError("bone_geometry: SHA256_MISMATCH")
+    else:
+        bone_rec = _LOOKUP_BONE_RECORD(bone_sha)
+        if bone_rec is None:
+            raise GbrTentingStepError("bone_geometry: UNVERIFIABLE_SOURCE_GEOMETRY")
+    if n_bv != bone_rec.n_vertices or n_bf != bone_rec.n_faces or topo_ok is not bone_rec.topo_valid:
+        raise GbrTentingStepError("bone_geometry: TOPOLOGY_OR_COUNTS_MISMATCH_TRUSTED_GEOMETRY")
+
     n_sc = _req_int(raw_qc["n_screws"], "n_screws", min_value=0, max_value=_MAX_SCREWS)
     n_dt = _req_int(raw_qc["n_defect_targets"], "n_defect_targets", min_value=0, max_value=_MAX_TARGETS)
     n_ob = _req_int(raw_qc["n_obstacles"], "n_obstacles", min_value=0, max_value=_MAX_OBSTACLES)
@@ -505,7 +562,9 @@ def gbr_tenting_diagnostics(
         "min_tenting_standoff_mm",
         "max_tenting_standoff_mm",
         "min_obstacle_clearance_mm",
+        "min_head_obstacle_clearance_mm",
         "min_inter_screw_clearance_mm",
+        "min_inter_screw_head_clearance_mm",
         "max_inter_screw_span_mm",
         "min_defect_graft_thickness_mm",
         "min_defect_thickness_margin_mm",
@@ -536,7 +595,9 @@ def gbr_tenting_diagnostics(
             min_st=None,
             max_st=None,
             min_obs=None,
+            min_head_obs=None,
             min_isc=None,
+            min_isc_head=None,
             max_span=None,
             all_cov=False,
             th=th_clean,
@@ -548,6 +609,8 @@ def gbr_tenting_diagnostics(
             raise GbrTentingStepError("telemetry: LENGTH_MISMATCH")
 
         indep = _INDEP_GEOM(raw_screws, raw_targets, raw_obstacles)
+        bone_ev = _BONE_EVIDENCE(bone_rec, raw_screws, raw_targets, indep)
+
         exp_dome_ax = indep["dome_axis_lps"]
         if exp_dome_ax is None:
             if raw_qc["dome_axis_lps"] is not None:
@@ -564,8 +627,14 @@ def gbr_tenting_diagnostics(
         standoffs: List[float] = []
         any_missing_standoff = False
 
-        for idx, (sc_dict, s_meas, exp_obs_min) in enumerate(
-            zip(screws_out, raw_per_sc, indep["per_screw_min_obs"])
+        for idx, (sc_dict, s_meas, exp_obs_min, exp_head_obs_min, exp_bone) in enumerate(
+            zip(
+                screws_out,
+                raw_per_sc,
+                indep["per_screw_min_obs"],
+                indep["per_screw_min_head_obs"],
+                bone_ev["per_screw_bone"],
+            )
         ):
             try:
                 smd = _VALIDATE_STRICT_DC(
@@ -582,6 +651,12 @@ def gbr_tenting_diagnostics(
                 allow_negative=False,
                 allow_zero=True,
             )
+            gap = _req_float(
+                smd["internal_void_gap_mm"],
+                f"per_screw[{idx}].internal_void_gap_mm",
+                allow_negative=False,
+                allow_zero=True,
+            )
             ovp = _req_float(
                 smd["apical_overpenetration_mm"],
                 f"per_screw[{idx}].apical_overpenetration_mm",
@@ -593,8 +668,24 @@ def gbr_tenting_diagnostics(
             tlen = sc_dict["total_length_mm"]
             t_st = sc_dict["target_tenting_standoff_mm"]
 
-            if pur > tlen + 1e-11 or ovp > tlen + 1e-11:
+            if pur > tlen + 1e-11 or gap > tlen + 1e-11 or ovp > tlen + 1e-11:
                 raise GbrTentingStepError(f"per_screw[{idx}]: EXCEEDS_TOTAL_LENGTH")
+
+            if not _fmatch(pur, exp_bone["intraosseous_purchase_mm"]):
+                raise GbrTentingStepError(f"per_screw[{idx}]: PURCHASE_MISMATCH_RECOMPUTED")
+            if not _fmatch(gap, exp_bone["internal_void_gap_mm"]):
+                raise GbrTentingStepError(f"per_screw[{idx}]: INTERNAL_VOID_GAP_MISMATCH_RECOMPUTED")
+            if not _fmatch(ovp, exp_bone["apical_overpenetration_mm"]):
+                raise GbrTentingStepError(f"per_screw[{idx}]: OVERPENETRATION_MISMATCH_RECOMPUTED")
+
+            exp_st = exp_bone["measured_standoff_mm"]
+            exp_st_err = exp_bone["standoff_error_mm"]
+            if exp_st is None:
+                if st_raw is not None or st_err_raw is not None:
+                    raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_MISMATCH_RECOMPUTED")
+            else:
+                if st_raw is None or st_err_raw is None:
+                    raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_MISMATCH_RECOMPUTED")
 
             if pur > 0.0:
                 if st_raw is None or st_err_raw is None:
@@ -603,7 +694,10 @@ def gbr_tenting_diagnostics(
                 st_err_f = _req_float(
                     st_err_raw, f"per_screw[{idx}].standoff_error_mm", allow_negative=False, allow_zero=True
                 )
-                if st_f >= tlen + 1e-11 or not _fmatch(st_f + pur + ovp, tlen):
+                assert exp_st is not None and exp_st_err is not None
+                if not _fmatch(st_f, exp_st) or not _fmatch(st_err_f, exp_st_err):
+                    raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_MISMATCH_RECOMPUTED")
+                if st_f >= tlen + 1e-11 or not _fmatch(st_f + pur + gap + ovp, tlen):
                     raise GbrTentingStepError(f"per_screw[{idx}]: SHAFT_LENGTH_CONSERVATION_VIOLATED")
                 if not _fmatch(st_err_f, abs(st_f - t_st)):
                     raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_ERROR_MISMATCH")
@@ -611,8 +705,8 @@ def gbr_tenting_diagnostics(
                 st_out: Optional[float] = st_f
                 st_err_out: Optional[float] = st_err_f
             else:
-                if ovp != 0.0:
-                    raise GbrTentingStepError(f"per_screw[{idx}]: OVERPENETRATION_WITHOUT_PURCHASE")
+                if ovp != 0.0 or gap != 0.0:
+                    raise GbrTentingStepError(f"per_screw[{idx}]: OVERPENETRATION_OR_GAP_WITHOUT_PURCHASE")
                 if st_raw is None:
                     if st_err_raw is not None:
                         raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_ERROR_MUST_BE_NONE")
@@ -626,6 +720,9 @@ def gbr_tenting_diagnostics(
                     st_err_f = _req_float(
                         st_err_raw, f"per_screw[{idx}].standoff_error_mm", allow_negative=False, allow_zero=True
                     )
+                    assert exp_st is not None and exp_st_err is not None
+                    if not _fmatch(st_f, exp_st) or not _fmatch(st_err_f, exp_st_err):
+                        raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_MISMATCH_RECOMPUTED")
                     if st_f < tlen - 1e-9 or not _fmatch(st_err_f, abs(st_f - t_st)):
                         raise GbrTentingStepError(f"per_screw[{idx}]: INVALID_NON_PURCHASE_STANDOFF")
                     standoffs.append(st_f)
@@ -633,17 +730,28 @@ def gbr_tenting_diagnostics(
                     st_err_out = st_err_f
 
             obs_raw = smd["min_obstacle_clearance_mm"]
+            head_obs_raw = smd["min_head_obstacle_clearance_mm"]
             if exp_obs_min is None:
-                if obs_raw is not None:
+                if obs_raw is not None or head_obs_raw is not None:
                     raise GbrTentingStepError(f"per_screw[{idx}]: OBSTACLE_CLEARANCE_MUST_BE_NONE")
                 obs_out: Optional[float] = None
+                head_obs_out: Optional[float] = None
             else:
                 obs_f = _req_float(
                     obs_raw, f"per_screw[{idx}].min_obstacle_clearance_mm", allow_negative=True, allow_zero=True
                 )
+                head_obs_f = _req_float(
+                    head_obs_raw,
+                    f"per_screw[{idx}].min_head_obstacle_clearance_mm",
+                    allow_negative=True,
+                    allow_zero=True,
+                )
                 if not _fmatch(obs_f, exp_obs_min):
                     raise GbrTentingStepError(f"per_screw[{idx}]: OBSTACLE_CLEARANCE_MISMATCH_RECOMPUTED")
+                if not _fmatch(head_obs_f, exp_head_obs_min):
+                    raise GbrTentingStepError(f"per_screw[{idx}]: HEAD_OBSTACLE_CLEARANCE_MISMATCH_RECOMPUTED")
                 obs_out = obs_f
+                head_obs_out = head_obs_f
 
             purchases.append(pur)
             overpens.append(ovp)
@@ -653,16 +761,18 @@ def gbr_tenting_diagnostics(
                     "intraosseous_purchase_mm": pur,
                     "measured_standoff_mm": st_out,
                     "standoff_error_mm": st_err_out,
+                    "internal_void_gap_mm": gap,
                     "apical_overpenetration_mm": ovp,
                     "min_obstacle_clearance_mm": obs_out,
+                    "min_head_obstacle_clearance_mm": head_obs_out,
                 }
             )
 
         ach_thicknesses: List[float] = []
         ach_margins: List[float] = []
         exp_all_cov = True
-        for idx, (dt_obj, dt_meas, (exp_in_fp, exp_canopy_th)) in enumerate(
-            zip(raw_targets, raw_per_dt, indep["dome_targets"])
+        for idx, (dt_obj, dt_meas, (exp_in_fp, exp_canopy_th), exp_occ) in enumerate(
+            zip(raw_targets, raw_per_dt, indep["dome_targets"], bone_ev["per_target_occluded"])
         ):
             try:
                 dmd = _VALIDATE_STRICT_DC(
@@ -686,6 +796,8 @@ def gbr_tenting_diagnostics(
             cov = _req_bool(dmd["covered"], f"per_defect_target[{idx}].covered")
             if in_fp is not exp_in_fp:
                 raise GbrTentingStepError(f"per_defect_target[{idx}]: FOOTPRINT_MISMATCH_RECOMPUTED")
+            if occ is not exp_occ:
+                raise GbrTentingStepError(f"per_defect_target[{idx}]: BONE_OCCLUSION_MISMATCH_RECOMPUTED")
 
             ach_raw = dmd["achieved_graft_thickness_mm"]
             mar_raw = dmd["thickness_margin_mm"]
@@ -711,7 +823,7 @@ def gbr_tenting_diagnostics(
                 )
                 if not _fmatch(ach_f, exp_canopy_th) or not _fmatch(mar_f, ach_f - req_t):
                     raise GbrTentingStepError(f"per_defect_target[{idx}]: GRAFT_THICKNESS_MISMATCH_RECOMPUTED")
-                exp_cov = ach_f >= req_t - _btol(req_t)
+                exp_cov = ach_f > 0.0 and ach_f >= req_t - _lbtol(req_t)
                 if cov is not exp_cov:
                     raise GbrTentingStepError(f"per_defect_target[{idx}]: COVERED_MISMATCH_RECOMPUTED")
                 if not cov:
@@ -742,7 +854,9 @@ def gbr_tenting_diagnostics(
             "min_tenting_standoff_mm": min(standoffs) if standoffs else None,
             "max_tenting_standoff_mm": max(standoffs) if standoffs else None,
             "min_obstacle_clearance_mm": indep["min_obstacle_clearance_mm"],
+            "min_head_obstacle_clearance_mm": indep["min_head_obstacle_clearance_mm"],
             "min_inter_screw_clearance_mm": indep["min_inter_screw_clearance_mm"],
+            "min_inter_screw_head_clearance_mm": indep["min_inter_screw_head_clearance_mm"],
             "max_inter_screw_span_mm": indep["max_inter_screw_span_mm"],
             "min_defect_graft_thickness_mm": (
                 min(ach_thicknesses) if (n_dt > 0 and len(ach_thicknesses) == n_dt) else None
@@ -783,7 +897,9 @@ def gbr_tenting_diagnostics(
             min_st=exp_summary["min_tenting_standoff_mm"],
             max_st=exp_summary["max_tenting_standoff_mm"],
             min_obs=exp_summary["min_obstacle_clearance_mm"],
+            min_head_obs=exp_summary["min_head_obstacle_clearance_mm"],
             min_isc=exp_summary["min_inter_screw_clearance_mm"],
+            min_isc_head=exp_summary["min_inter_screw_head_clearance_mm"],
             max_span=exp_summary["max_inter_screw_span_mm"],
             all_cov=exp_all_cov,
             th=th_clean,
@@ -801,6 +917,7 @@ def gbr_tenting_diagnostics(
         "passed": passed,
         "failure_reasons": list(reasons),
         "mesh_topology_valid": topo_ok,
+        "bone_mesh_sha256": bone_sha,
         "n_bone_vertices": n_bv,
         "n_bone_faces": n_bf,
         "n_screws": n_sc,
@@ -808,6 +925,12 @@ def gbr_tenting_diagnostics(
         "n_obstacles": n_ob,
         "dome_axis_lps": dome_axis_out,
         "all_defects_covered": all_cov,
+        "clearance_scope": {
+            "min_obstacle_clearance_mm": "shaft_only",
+            "min_inter_screw_clearance_mm": "shaft_only",
+            "min_head_obstacle_clearance_mm": "head_disk",
+            "min_inter_screw_head_clearance_mm": "head_disk_and_shaft",
+        },
         "thresholds": th_clean,
         "metrics": metrics_out,
         "screws": screws_out,
@@ -824,12 +947,12 @@ def gbr_tenting_diagnostics(
         "review_graph_mutated": False,
     }
 
-    # Note: failure_reasons is already verified against the closed canonical frozenset
-    # _ALLOWED_REASONS via _VALIDATE_CLOSED_REASONS (note "APICAL_CORTEX_OVERPENETRATION"
-    # contains the anatomical substring "CORT", which is valid in the closed failure enum
-    # while F06 free-text scanning blocks "cort" in arbitrary user strings).
+    # Note: failure_reasons is verified against the closed canonical frozenset _ALLOWED_REASONS
+    # and bone_mesh_sha256 is verified as an exact 64-char lowercase hex SHA-256 digest before
+    # running free-text PHI/F06 scanning on the rest of the payload.
     payload_for_free_text_scan = dict(payload)
     payload_for_free_text_scan["failure_reasons"] = []
+    payload_for_free_text_scan["bone_mesh_sha256"] = "sha256_verified"
 
     try:
         _VALIDATE_CLEAN_PAYLOAD(
