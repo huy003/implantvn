@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import math
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
@@ -22,6 +22,17 @@ from ivn.guide import (
 )
 from ivn.mesh_ops import MeshOpsError, mesh_topology_report
 from ivn.mesh_selfint import self_intersections
+
+
+class DrillProtocolError(GuideError, ValueError):
+    """Fail-closed error for guided drill-stack kinematics and protocol checks."""
+
+
+_VALID_FDI_TEETH = frozenset(
+    list(range(11, 19)) + list(range(21, 29)) + list(range(31, 39)) + list(range(41, 49))
+)
+_KINEMATICS_ALLOWED_SAFETY_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
+_KINEMATICS_VEC_TOL_MM = 1e-6
 
 
 @dataclass(frozen=True)
@@ -299,4 +310,487 @@ def build_drill_stop_mesh(sequence: DrillingSequence, *, step_index: int,
     return DrillStopMesh(
         vertices, triangles, qc.n_components, qc.euler_characteristic, hits,
         chord_wall_mm=float(chord_wall_mm),
+    )
+
+
+def _is_bool_value(value: object) -> bool:
+    return isinstance(value, (bool, np.bool_)) or type(value).__name__ == "bool_"
+
+
+def _strict_kinematics_real(
+    value: object,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+) -> float:
+    """Validate a finite non-boolean real scalar; fail closed with DrillProtocolError."""
+    if _is_bool_value(value) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise DrillProtocolError(f"{name}: phải là số thực hữu hạn (không chấp nhận bool/None/chuỗi)")
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DrillProtocolError(f"{name}: không thể chuyển sang số thực hữu hạn") from exc
+    if not math.isfinite(v):
+        raise DrillProtocolError(f"{name}: giá trị không hữu hạn (NaN/Inf)")
+    if not allow_negative:
+        if allow_zero and v < 0.0:
+            raise DrillProtocolError(f"{name}: phải >= 0 (nhận {v})")
+        if not allow_zero and v <= 0.0:
+            raise DrillProtocolError(f"{name}: phải > 0 (nhận {v})")
+    if v == 0.0:
+        v = 0.0
+    return v
+
+
+def _strict_implant_id(value: Optional[object]) -> Optional[str]:
+    """Validate optional implant identifier; normalize benign str subclasses to plain str."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise DrillProtocolError("implant_id phải là chuỗi không rỗng hoặc None")
+    if type(value) is not str:
+        base = str.__str__(value)
+        cur: Any = value
+        for _ in range(8):
+            try:
+                nxt = str(cur)
+            except Exception as exc:
+                raise DrillProtocolError("implant_id chứa lớp con chuỗi không thể chuỗi hóa an toàn") from exc
+            if str.__str__(nxt) != base:
+                raise DrillProtocolError("implant_id chứa lớp con chuỗi không nhất quán")
+            if type(nxt) is str or nxt is cur:
+                break
+            cur = nxt
+        else:
+            raise DrillProtocolError("implant_id chứa lớp con chuỗi lồng quá sâu")
+        plain = base
+    else:
+        plain = value
+    if not plain.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in plain):
+        raise DrillProtocolError("implant_id không được rỗng hoặc chứa ký tự điều khiển")
+    return plain
+
+
+def _strict_site_fdi(value: Optional[object]) -> Optional[int]:
+    if value is None:
+        return None
+    if _is_bool_value(value) or not isinstance(value, (int, np.integer)):
+        raise DrillProtocolError("site_fdi phải là số nguyên FDI hợp lệ hoặc None")
+    fdi = int(value)
+    if fdi not in _VALID_FDI_TEETH:
+        raise DrillProtocolError(f"site_fdi không nằm trong hệ răng vĩnh viễn FDI: {fdi}")
+    return fdi
+
+
+def _validate_rigid_pose_lps(pose_lps: object) -> np.ndarray:
+    """Validate a 4x4 finite SE(3) rigid matrix in CBCT_LPS (rejects bool/reflection/scale/shear)."""
+    if isinstance(pose_lps, np.ndarray):
+        if pose_lps.dtype == np.bool_ or pose_lps.dtype.kind not in "fiu":
+            raise DrillProtocolError("implant_pose_lps phải là ma trận số thực 4x4")
+        if pose_lps.shape != (4, 4):
+            raise DrillProtocolError("implant_pose_lps phải có kích thước 4x4")
+        mat = np.asarray(pose_lps, dtype=np.float64)
+    else:
+        if not isinstance(pose_lps, (list, tuple)) or len(pose_lps) != 4:
+            raise DrillProtocolError("implant_pose_lps phải là ma trận 4x4")
+        rows = []
+        for r_idx, row in enumerate(pose_lps):
+            if not isinstance(row, (list, tuple, np.ndarray)) or len(row) != 4:
+                raise DrillProtocolError(f"implant_pose_lps[{r_idx}] phải có đúng 4 phần tử")
+            rows.append(
+                [
+                    _strict_kinematics_real(
+                        val,
+                        f"implant_pose_lps[{r_idx}][{c_idx}]",
+                        allow_zero=True,
+                        allow_negative=True,
+                    )
+                    for c_idx, val in enumerate(row)
+                ]
+            )
+        mat = np.asarray(rows, dtype=np.float64)
+    if not np.all(np.isfinite(mat)):
+        raise DrillProtocolError("implant_pose_lps chứa giá trị không hữu hạn")
+    try:
+        frames.assert_rigid(mat, name="implant_pose_lps")
+    except frames.FrameError as exc:
+        raise DrillProtocolError(f"implant_pose_lps không phải biến đổi rigid SE(3): {exc}") from exc
+    if not np.allclose(mat[3], (0.0, 0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
+        raise DrillProtocolError("implant_pose_lps: hàng cuối phải là [0, 0, 0, 1]")
+    return mat
+
+
+def _validate_vec3_tuple(vec: object, name: str) -> Tuple[float, float, float]:
+    if not isinstance(vec, tuple) or len(vec) != 3:
+        raise DrillProtocolError(f"{name}: phải là bộ 3 số thực hữu hạn")
+    return (
+        _strict_kinematics_real(vec[0], f"{name}[0]", allow_zero=True, allow_negative=True),
+        _strict_kinematics_real(vec[1], f"{name}[1]", allow_zero=True, allow_negative=True),
+        _strict_kinematics_real(vec[2], f"{name}[2]", allow_zero=True, allow_negative=True),
+    )
+
+
+@dataclass(frozen=True)
+class GuidedStackKinematics:
+    """Analytical guided drill-stack kinematics & worst-case sleeve-play deviation (CBCT_LPS, mm).
+
+    Research-only kinematics verification: never auto-approves clinical plans and
+    never embeds default clinical clearance thresholds or fabricated vendor specs.
+    """
+
+    implant_length_mm: float
+    sleeve_offset_mm: float
+    sleeve_guide_length_mm: float
+    stop_collar_mm: float
+    drill_active_length_mm: float
+    radial_clearance_mm: float
+    required_critical_clearance_mm: float
+    stack_tolerance_mm: float
+    measured_critical_clearance_mm: Optional[float]
+    crest_to_sleeve_bottom_mm: Optional[float]
+    required_guided_depth_mm: float
+    stack_delta_mm: float
+    free_drilling_distance_mm: float
+    max_angular_play_rad: float
+    max_angular_play_deg: float
+    apical_lateral_deviation_mm: float
+    effective_worst_case_clearance_mm: Optional[float]
+    safety_status: str
+    implant_id: Optional[str] = None
+    site_fdi: Optional[int] = None
+    pose_verified: bool = False
+    apex_lps: Optional[Tuple[float, float, float]] = None
+    sleeve_top_lps: Optional[Tuple[float, float, float]] = None
+    sleeve_bottom_lps: Optional[Tuple[float, float, float]] = None
+    apex_deviation_vector_lps: Optional[Tuple[float, float, float]] = None
+    status: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Recheck all analytical kinematics invariants and draft-review flags (fail closed)."""
+        if self.requires_doctor_confirmation is not True:
+            raise DrillProtocolError("requires_doctor_confirmation bắt buộc là True")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise DrillProtocolError("review_status của kết quả động học phải là 'draft_ai'")
+        if type(self.status) is not str or self.status != "ESTIMATED":
+            raise DrillProtocolError("status của kết quả động học phải là 'ESTIMATED'")
+        if type(self.safety_status) is not str or self.safety_status not in _KINEMATICS_ALLOWED_SAFETY_STATUSES:
+            raise DrillProtocolError("safety_status phải thuộc {'PASS', 'FAIL', 'UNKNOWN'}")
+        if type(self.pose_verified) is not bool:
+            raise DrillProtocolError("pose_verified phải là bool")
+
+        _strict_implant_id(self.implant_id)
+        _strict_site_fdi(self.site_fdi)
+
+        expected = _compute_guided_stack_kinematics_scalars(
+            implant_length_mm=self.implant_length_mm,
+            sleeve_offset_mm=self.sleeve_offset_mm,
+            sleeve_guide_length_mm=self.sleeve_guide_length_mm,
+            stop_collar_mm=self.stop_collar_mm,
+            drill_active_length_mm=self.drill_active_length_mm,
+            radial_clearance_mm=self.radial_clearance_mm,
+            required_critical_clearance_mm=self.required_critical_clearance_mm,
+            measured_critical_clearance_mm=self.measured_critical_clearance_mm,
+            crest_to_sleeve_bottom_mm=self.crest_to_sleeve_bottom_mm,
+            stack_tolerance_mm=self.stack_tolerance_mm,
+        )
+        for field_name in (
+            "required_guided_depth_mm",
+            "stack_delta_mm",
+            "free_drilling_distance_mm",
+            "max_angular_play_rad",
+            "max_angular_play_deg",
+            "apical_lateral_deviation_mm",
+        ):
+            actual = _strict_kinematics_real(
+                getattr(self, field_name),
+                field_name,
+                allow_zero=True,
+                allow_negative=(field_name == "stack_delta_mm"),
+            )
+            if not math.isclose(actual, expected[field_name], rel_tol=1e-12, abs_tol=1e-12):
+                raise DrillProtocolError(f"Trường {field_name} không khớp giá trị động học giải tích")
+
+        exp_eff = expected["effective_worst_case_clearance_mm"]
+        if exp_eff is None:
+            if self.effective_worst_case_clearance_mm is not None:
+                raise DrillProtocolError("effective_worst_case_clearance_mm phải là None khi chưa đo khoảng cách")
+        else:
+            actual_eff = _strict_kinematics_real(
+                self.effective_worst_case_clearance_mm,
+                "effective_worst_case_clearance_mm",
+                allow_zero=True,
+                allow_negative=True,
+            )
+            if not math.isclose(actual_eff, exp_eff, rel_tol=1e-12, abs_tol=1e-12):
+                raise DrillProtocolError("effective_worst_case_clearance_mm không khớp giá trị tính lại")
+
+        if self.safety_status != expected["safety_status"]:
+            raise DrillProtocolError("safety_status không khớp kết quả đối chiếu biên độ an toàn")
+
+        pose_fields = (
+            self.apex_lps,
+            self.sleeve_top_lps,
+            self.sleeve_bottom_lps,
+            self.apex_deviation_vector_lps,
+        )
+        if self.pose_verified:
+            apex = np.asarray(_validate_vec3_tuple(self.apex_lps, "apex_lps"), dtype=np.float64)
+            s_top = np.asarray(_validate_vec3_tuple(self.sleeve_top_lps, "sleeve_top_lps"), dtype=np.float64)
+            s_bot = np.asarray(_validate_vec3_tuple(self.sleeve_bottom_lps, "sleeve_bottom_lps"), dtype=np.float64)
+            dev_v = np.asarray(
+                _validate_vec3_tuple(self.apex_deviation_vector_lps, "apex_deviation_vector_lps"),
+                dtype=np.float64,
+            )
+            dev_norm = float(np.linalg.norm(dev_v))
+            if not math.isclose(dev_norm, self.apical_lateral_deviation_mm, rel_tol=1e-9, abs_tol=_KINEMATICS_VEC_TOL_MM):
+                raise DrillProtocolError("Độ dài apex_deviation_vector_lps không khớp apical_lateral_deviation_mm")
+            free_dist = float(np.linalg.norm(apex - s_bot))
+            if not math.isclose(free_dist, self.free_drilling_distance_mm, rel_tol=1e-9, abs_tol=_KINEMATICS_VEC_TOL_MM):
+                raise DrillProtocolError("Khoảng cách apex_lps - sleeve_bottom_lps không khớp free_drilling_distance_mm")
+            guide_len = float(np.linalg.norm(s_top - s_bot))
+            if not math.isclose(guide_len, self.sleeve_guide_length_mm, rel_tol=1e-9, abs_tol=_KINEMATICS_VEC_TOL_MM):
+                raise DrillProtocolError("Khoảng cách sleeve_top_lps - sleeve_bottom_lps không khớp sleeve_guide_length_mm")
+            axis_unit = (s_bot - s_top) / guide_len
+            if abs(float(np.dot(dev_v, axis_unit))) > _KINEMATICS_VEC_TOL_MM * max(1.0, self.apical_lateral_deviation_mm):
+                raise DrillProtocolError("apex_deviation_vector_lps phải vuông góc trục implant")
+            if float(np.dot(apex - s_bot, axis_unit)) <= 0.0:
+                raise DrillProtocolError("Hướng apex_lps - sleeve_bottom_lps không cùng chiều trục implant")
+        elif any(v is not None for v in pose_fields):
+            raise DrillProtocolError("Vector pose LPS chỉ hợp lệ khi pose_verified=True")
+
+
+def _compute_guided_stack_kinematics_scalars(
+    *,
+    implant_length_mm: float,
+    sleeve_offset_mm: float,
+    sleeve_guide_length_mm: float,
+    stop_collar_mm: float,
+    drill_active_length_mm: float,
+    radial_clearance_mm: float,
+    required_critical_clearance_mm: float,
+    measured_critical_clearance_mm: Optional[float],
+    crest_to_sleeve_bottom_mm: Optional[float],
+    stack_tolerance_mm: float,
+) -> dict:
+    imp_len = _strict_kinematics_real(implant_length_mm, "implant_length_mm")
+    s_off = _strict_kinematics_real(sleeve_offset_mm, "sleeve_offset_mm")
+    s_guide = _strict_kinematics_real(sleeve_guide_length_mm, "sleeve_guide_length_mm")
+    collar = _strict_kinematics_real(stop_collar_mm, "stop_collar_mm", allow_zero=True)
+    drill_len = _strict_kinematics_real(drill_active_length_mm, "drill_active_length_mm")
+    rad_clear = _strict_kinematics_real(radial_clearance_mm, "radial_clearance_mm", allow_zero=True)
+    req_clear = _strict_kinematics_real(
+        required_critical_clearance_mm, "required_critical_clearance_mm", allow_zero=True
+    )
+    stack_tol = _strict_kinematics_real(stack_tolerance_mm, "stack_tolerance_mm")
+
+    meas_clear: Optional[float] = None
+    if measured_critical_clearance_mm is not None:
+        meas_clear = _strict_kinematics_real(
+            measured_critical_clearance_mm,
+            "measured_critical_clearance_mm",
+            allow_zero=True,
+            allow_negative=True,
+        )
+
+    crest_gap: Optional[float] = None
+    if crest_to_sleeve_bottom_mm is not None:
+        crest_gap = _strict_kinematics_real(
+            crest_to_sleeve_bottom_mm,
+            "crest_to_sleeve_bottom_mm",
+            allow_zero=True,
+            allow_negative=True,
+        )
+        if crest_gap < 0.0:
+            raise DrillProtocolError(
+                "Va chạm giữa đáy ống dẫn (sleeve) và mào xương sống hàm (crest_to_sleeve_bottom_mm < 0)"
+            )
+
+    s_off_f = _dec_frac(s_off)
+    s_guide_f = _dec_frac(s_guide)
+    if s_guide_f > s_off_f:
+        raise DrillProtocolError(
+            "Chiều dài dẫn hướng ống (sleeve_guide_length_mm) vượt quá sleeve_offset_mm (va chạm qua bệ implant)"
+        )
+
+    imp_len_f = _dec_frac(imp_len)
+    collar_f = _dec_frac(collar)
+    drill_len_f = _dec_frac(drill_len)
+    stack_tol_f = _dec_frac(stack_tol)
+
+    req_depth_f = imp_len_f + s_off_f + collar_f
+    stack_delta_f = drill_len_f - req_depth_f
+    free_dist_f = s_off_f - s_guide_f + imp_len_f
+
+    try:
+        req_depth = float(req_depth_f)
+        stack_delta = float(stack_delta_f)
+        free_dist = float(free_dist_f)
+    except OverflowError as exc:
+        raise DrillProtocolError("Độ sâu khoan có hướng dẫn vượt phạm vi số thực hữu hạn") from exc
+
+    if not (math.isfinite(req_depth) and math.isfinite(stack_delta) and math.isfinite(free_dist)):
+        raise DrillProtocolError("Kết quả độ sâu ngăn khoan không hữu hạn")
+
+    if drill_len_f < req_depth_f - stack_tol_f:
+        raise DrillProtocolError(
+            "Mũi khoan ngắn hơn độ sâu yêu cầu vượt quá dung sai (under-drilling / unreachable depth)"
+        )
+    if abs(stack_delta_f) > stack_tol_f:
+        raise DrillProtocolError(
+            "Sai lệch chiều dài ngăn khoan vượt quá stack_tolerance_mm"
+        )
+
+    ratio = (2.0 * rad_clear) / s_guide
+    if not math.isfinite(ratio):
+        raise DrillProtocolError("Tỉ số rơ đường kính trên chiều dài dẫn hướng không hữu hạn")
+    max_play_rad = math.atan(ratio)
+    max_play_deg = math.degrees(max_play_rad)
+    apical_dev = rad_clear + free_dist * math.tan(max_play_rad)
+    if not (math.isfinite(max_play_rad) and math.isfinite(max_play_deg) and math.isfinite(apical_dev)):
+        raise DrillProtocolError("Góc rơ hoặc độ lệch ngang đỉnh mũi khoan không hữu hạn")
+
+    if meas_clear is None:
+        eff_clear: Optional[float] = None
+        safety_status = "UNKNOWN"
+    else:
+        eff_clear = meas_clear - apical_dev
+        if not math.isfinite(eff_clear):
+            raise DrillProtocolError("Khoảng cách an toàn hiệu dụng xấu nhất không hữu hạn")
+        safety_status = "PASS" if eff_clear >= req_clear else "FAIL"
+
+    return {
+        "implant_length_mm": imp_len,
+        "sleeve_offset_mm": s_off,
+        "sleeve_guide_length_mm": s_guide,
+        "stop_collar_mm": collar,
+        "drill_active_length_mm": drill_len,
+        "radial_clearance_mm": rad_clear,
+        "required_critical_clearance_mm": req_clear,
+        "stack_tolerance_mm": stack_tol,
+        "measured_critical_clearance_mm": meas_clear,
+        "crest_to_sleeve_bottom_mm": crest_gap,
+        "required_guided_depth_mm": req_depth,
+        "stack_delta_mm": 0.0 if stack_delta == 0.0 else stack_delta,
+        "free_drilling_distance_mm": free_dist,
+        "max_angular_play_rad": 0.0 if max_play_rad == 0.0 else max_play_rad,
+        "max_angular_play_deg": 0.0 if max_play_deg == 0.0 else max_play_deg,
+        "apical_lateral_deviation_mm": 0.0 if apical_dev == 0.0 else apical_dev,
+        "effective_worst_case_clearance_mm": eff_clear,
+        "safety_status": safety_status,
+    }
+
+
+def verify_guided_stack_kinematics(
+    *,
+    implant_length_mm: float,
+    sleeve_offset_mm: float,
+    sleeve_guide_length_mm: float,
+    stop_collar_mm: float,
+    drill_active_length_mm: float,
+    radial_clearance_mm: float,
+    required_critical_clearance_mm: float,
+    stack_tolerance_mm: float,
+    measured_critical_clearance_mm: Optional[float] = None,
+    crest_to_sleeve_bottom_mm: Optional[float] = None,
+    implant_pose_lps: Optional[Any] = None,
+    implant_id: Optional[str] = None,
+    site_fdi: Optional[int] = None,
+) -> GuidedStackKinematics:
+    """Verify guided drill-stack depth kinematics, sleeve-play angular tilt, and worst-case apical deviation.
+
+    All mechanical and clinical margin dimensions are mandatory (zero hardcoded
+    clinical thresholds or fabricated vendor catalog numbers). Fails closed with
+    :class:`DrillProtocolError` on invalid dimensions, under-/over-drilling beyond
+    ``stack_tolerance_mm``, sleeve-platform or sleeve-crest collisions, or
+    non-rigid/reflection ``implant_pose_lps``.
+    """
+    clean_id = _strict_implant_id(implant_id)
+    clean_fdi = _strict_site_fdi(site_fdi)
+    scalars = _compute_guided_stack_kinematics_scalars(
+        implant_length_mm=implant_length_mm,
+        sleeve_offset_mm=sleeve_offset_mm,
+        sleeve_guide_length_mm=sleeve_guide_length_mm,
+        stop_collar_mm=stop_collar_mm,
+        drill_active_length_mm=drill_active_length_mm,
+        radial_clearance_mm=radial_clearance_mm,
+        required_critical_clearance_mm=required_critical_clearance_mm,
+        measured_critical_clearance_mm=measured_critical_clearance_mm,
+        crest_to_sleeve_bottom_mm=crest_to_sleeve_bottom_mm,
+        stack_tolerance_mm=stack_tolerance_mm,
+    )
+
+    pose_verified = False
+    apex_lps: Optional[Tuple[float, float, float]] = None
+    sleeve_top_lps: Optional[Tuple[float, float, float]] = None
+    sleeve_bottom_lps: Optional[Tuple[float, float, float]] = None
+    apex_dev_vec_lps: Optional[Tuple[float, float, float]] = None
+
+    if implant_pose_lps is not None:
+        mat = _validate_rigid_pose_lps(implant_pose_lps)
+        origin = mat[:3, 3]
+        rot = mat[:3, :3]
+        e_z = rot[:, 2]
+        z_norm = float(np.linalg.norm(e_z))
+        if not math.isfinite(z_norm) or z_norm <= 0.0:
+            raise DrillProtocolError("Trục Z của implant_pose_lps suy biến")
+        e_z = e_z / z_norm
+        e_x = rot[:, 0] - float(np.dot(rot[:, 0], e_z)) * e_z
+        x_norm = float(np.linalg.norm(e_x))
+        if not math.isfinite(x_norm) or x_norm <= 0.0:
+            raise DrillProtocolError("Trục X của implant_pose_lps suy biến")
+        e_x = e_x / x_norm
+
+        imp_len = scalars["implant_length_mm"]
+        s_off = scalars["sleeve_offset_mm"]
+        s_bot_off = s_off - scalars["sleeve_guide_length_mm"]
+        apical_dev = scalars["apical_lateral_deviation_mm"]
+
+        apex_arr = origin + imp_len * e_z
+        top_arr = origin - s_off * e_z
+        bot_arr = origin - s_bot_off * e_z
+        dev_arr = apical_dev * e_x
+        if not all(np.all(np.isfinite(arr)) for arr in (apex_arr, top_arr, bot_arr, dev_arr)):
+            raise DrillProtocolError("Tọa độ động học trong CBCT_LPS không hữu hạn")
+
+        pose_verified = True
+        apex_lps = (float(apex_arr[0]), float(apex_arr[1]), float(apex_arr[2]))
+        sleeve_top_lps = (float(top_arr[0]), float(top_arr[1]), float(top_arr[2]))
+        sleeve_bottom_lps = (float(bot_arr[0]), float(bot_arr[1]), float(bot_arr[2]))
+        apex_dev_vec_lps = (float(dev_arr[0]), float(dev_arr[1]), float(dev_arr[2]))
+
+    return GuidedStackKinematics(
+        implant_length_mm=scalars["implant_length_mm"],
+        sleeve_offset_mm=scalars["sleeve_offset_mm"],
+        sleeve_guide_length_mm=scalars["sleeve_guide_length_mm"],
+        stop_collar_mm=scalars["stop_collar_mm"],
+        drill_active_length_mm=scalars["drill_active_length_mm"],
+        radial_clearance_mm=scalars["radial_clearance_mm"],
+        required_critical_clearance_mm=scalars["required_critical_clearance_mm"],
+        stack_tolerance_mm=scalars["stack_tolerance_mm"],
+        measured_critical_clearance_mm=scalars["measured_critical_clearance_mm"],
+        crest_to_sleeve_bottom_mm=scalars["crest_to_sleeve_bottom_mm"],
+        required_guided_depth_mm=scalars["required_guided_depth_mm"],
+        stack_delta_mm=scalars["stack_delta_mm"],
+        free_drilling_distance_mm=scalars["free_drilling_distance_mm"],
+        max_angular_play_rad=scalars["max_angular_play_rad"],
+        max_angular_play_deg=scalars["max_angular_play_deg"],
+        apical_lateral_deviation_mm=scalars["apical_lateral_deviation_mm"],
+        effective_worst_case_clearance_mm=scalars["effective_worst_case_clearance_mm"],
+        safety_status=scalars["safety_status"],
+        implant_id=clean_id,
+        site_fdi=clean_fdi,
+        pose_verified=pose_verified,
+        apex_lps=apex_lps,
+        sleeve_top_lps=sleeve_top_lps,
+        sleeve_bottom_lps=sleeve_bottom_lps,
+        apex_deviation_vector_lps=apex_dev_vec_lps,
+        status="ESTIMATED",
+        review_status="draft_ai",
+        requires_doctor_confirmation=True,
     )
