@@ -1,9 +1,13 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "PYTHONPATH="
 set "PYTHONHOME="
+set "PYTHONNOUSERSITE="
 set "VIRTUAL_ENV="
+set "PYTHONOPTIMIZE="
+set "PYTHONSTARTUP="
 set "IMPLANTVN_NO_AUTOLOAD=1"
 for %%D in ("%~dp0..") do set "IMPLANTVN_ROOT=%%~fD"
 set "EXE="
@@ -18,7 +22,7 @@ for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*
     if exist "%%~fD\Slicer.exe" call :candidate "%%~fD"
 )
 if defined EXE goto launch
-echo Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
+echo [DIBIX Studio] Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
 pause
 exit /b 1
 
@@ -39,8 +43,12 @@ set "EXE=%~1\Slicer.exe"
 exit /b
 
 :launch
-"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %* >nul 2>&1
-if not errorlevel 1 exit /b 0
-echo Chairside launch failed. Run clinic_preflight.py and check the local demo bundles.
+"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %* >nul 2>nul
+set "EXIT_CODE=%ERRORLEVEL%"
+if "%EXIT_CODE%"=="0" exit /b 0
+echo [DIBIX Studio] Chairside launch failed (exit code %EXIT_CODE%).
+if "%EXIT_CODE%"=="2" echo [DIBIX Studio] Invalid launcher options. Use --help to view supported arguments.
+echo [DIBIX Studio] Summary (PHI-safe, no local paths printed): UTF-8=1, Slicer=detected.
+echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bundle.py to diagnose workstation readiness.
 pause
-exit /b 1
+exit /b %EXIT_CODE%
