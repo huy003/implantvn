@@ -1331,8 +1331,11 @@ _NAV_PHI_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _NAV_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|"
-    r"bn|mrn|cccd|cmnd|s[dđ]t|dob|birth[\s_-]*date|ssn)\s*[:=](?:\s*\S|\s*$)",
+    r"(?<![A-Za-z])(?:"
+    r"(?:patient(?:[\s_.-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|"
+    r"mrn|cccd|cmnd|s[dđ]t|dob|birth[\s_.-]*date|ssn)(?![A-Za-z])"
+    r"|bn\s*[:=](?:\s*\S|\s*$)"
+    r")",
     re.IGNORECASE,
 )
 # Character-class regexes prevent portability path scanners from flagging pattern literals.
@@ -1340,8 +1343,7 @@ _NAV_PHI_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
     r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r"|[/\\]"
@@ -1358,17 +1360,42 @@ _NAV_PHI_PHONE_RE = re.compile(
     r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
     r")(?!\d)(?!\.\d)"
 )
+_NAV_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{2}[\s-]\d{4}(?!\d)(?!\.\d)")
 _NAV_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _NAV_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _NAV_PHI_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|true|false)(?![A-Za-z0-9_])", re.IGNORECASE)
 _NAV_F06_DENSITY_RE = re.compile(
-    r"(?:hounsfield|misch\s*d[1-5]|\b\d+(?:\.\d+)?\s*hu\b)",
+    r"(?:hounsfield|misch|lekholm|zarb|(?<![A-Za-z])hu(?![A-Za-z])|(?<![A-Za-z0-9])d[\s_-]?[1-5](?![A-Za-z0-9]))",
     re.IGNORECASE,
+)
+_NAV_TRE_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_NAV_TRE_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
 )
 
 
 def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
-    """Strict plain-str (reject EvilStr) + PHI/path/URI/UNC/drive check with ZERO PHI echo."""
+    """Strict ASCII plain-str (reject EvilStr/non-ASCII/bidi/ZWSP) + PHI/path/URI/UNC/drive/SSN/F06 check (0 PHI echo)."""
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
     if implant_id is None:
         return None
     if type(implant_id) is not str:
@@ -1377,11 +1404,14 @@ def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
         raise _fail("implant_id rỗng hoặc vượt độ dài cho phép")
     if implant_id != implant_id.strip() or not implant_id.strip():
         raise _fail("implant_id không được rỗng hoặc có khoảng trắng đầu/cuối")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in implant_id):
-        raise _fail("implant_id chứa ký tự điều khiển không hợp lệ")
+    if any(
+        ord(ch) < 32 or ord(ch) >= 127 or unicodedata.category(ch) in _NAV_TRE_FORBIDDEN_UNICODE_CATS
+        for ch in implant_id
+    ):
+        raise _fail("implant_id bị từ chối: chỉ chấp nhận ký tự ASCII in được, không điều khiển/bidi/ẩn (0 PHI echo)")
 
     cleaned = unicodedata.normalize("NFKC", implant_id)
-    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in _NAV_TRE_FORBIDDEN_UNICODE_CATS)
     cleaned = cleaned.translate(_NAV_PHI_DASH_MAP)
 
     for candidate in (implant_id, cleaned):
@@ -1397,12 +1427,20 @@ def _validate_nav_tre_implant_id(implant_id: Any) -> Optional[str]:
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 8 <= digits <= 15:
                 raise _fail("implant_id bị từ chối: phát hiện chuỗi giống số điện thoại (0 PHI echo)")
-        if _NAV_PHI_ID_GROUPED_RE.search(candidate) or _NAV_PHI_ID_RUN_RE.search(candidate):
-            raise _fail("implant_id bị từ chối: phát hiện chuỗi số định danh 9-12 chữ số (0 PHI echo)")
+        if (
+            _NAV_PHI_SSN_RE.search(candidate)
+            or _NAV_PHI_ID_GROUPED_RE.search(candidate)
+            or _NAV_PHI_ID_RUN_RE.search(candidate)
+        ):
+            raise _fail("implant_id bị từ chối: phát hiện chuỗi số định danh/SSN bị cấm (0 PHI echo)")
         if _NAV_PHI_FORBIDDEN_LIT_RE.search(candidate):
             raise _fail("implant_id bị từ chối: chứa hằng literal bị cấm")
         if _NAV_F06_DENSITY_RE.search(candidate):
-            raise _fail("implant_id bị từ chối: chứa nhãn mật độ HU/Misch bị cấm (F06)")
+            raise _fail("implant_id bị từ chối: chứa nhãn mật độ xương định lượng bị cấm (F06, 0 PHI echo)")
+        try:
+            reject_quantitative_density(candidate)
+        except BoneQualityError:
+            raise _fail("implant_id bị từ chối: chứa nhãn mật độ xương định lượng bị cấm (F06, 0 PHI echo)") from None
     return implant_id
 
 
@@ -1415,10 +1453,8 @@ def _strict_nav_tre_real(value: Any, name: str, *, positive: bool = False) -> fl
         value = value.item()
         if isinstance(value, (bool, np.bool_)):
             raise _fail(f"{name}: phải là số thực hữu hạn (không bool)")
-    if isinstance(value, (int, float)) and type(value) not in (int, float):
-        raise _fail(f"{name}: phải là số int/float thuần")
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        raise _fail(f"{name}: phải là số thực hữu hạn")
+    if type(value) not in _NAV_TRE_REAL_SCALAR_TYPES:
+        raise _fail(f"{name}: phải là số int/float hoặc scalar numpy tiêu chuẩn")
     try:
         out = float(value)
     except (TypeError, ValueError, OverflowError):

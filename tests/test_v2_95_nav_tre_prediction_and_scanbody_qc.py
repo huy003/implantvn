@@ -1472,3 +1472,455 @@ def test_31_fitzpatrick_exact_boundary_pass_vs_fail() -> None:
     )
     assert fail_below.status == "FAIL"
     assert fail_below.passed is False
+
+
+# ===========================================================================
+# 6. R2 Audit Closure Regression Tests (P1-1..P1-4, P2-1..P2-4, P3-1, P3-2)
+# ===========================================================================
+
+
+def _make_kinked_v_bevel_mesh(
+    radius: float = 2.1,
+    height: float = 9.0,
+    cut_x: float = 1.65,
+    kink_deg: float = 12.0,
+    *,
+    concave: bool = True,
+    n_seg: int = 64,
+    n_z: int = 6,
+    closed: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a cylinder with a V-shaped kinked bevel (two flat half-planes meeting at kink_deg)."""
+    half_w = math.sqrt(radius * radius - cut_x * cut_x)
+    theta_cut = math.acos(cut_x / radius)
+    arc_angles = np.linspace(theta_cut, 2.0 * math.pi - theta_cut, max(16, n_seg - 8))
+    arc_xy = np.column_stack((radius * np.cos(arc_angles), radius * np.sin(arc_angles)))
+
+    # Subdivided V-profile across [-half_w, +half_w] with crease at y = 0
+    slope = math.tan(math.radians(0.5 * kink_deg))
+    n_half = 5
+    ys_neg = np.linspace(-half_w, 0.0, n_half + 1)[1:]
+    ys_pos = np.linspace(0.0, half_w, n_half + 1)[1:-1]
+    v_ys = np.concatenate((ys_neg, ys_pos))
+    sign = -1.0 if concave else 1.0
+    v_xs = cut_x + sign * (half_w - np.abs(v_ys)) * slope
+    v_xy = np.column_stack((v_xs, v_ys))
+    ring_xy = np.vstack((arc_xy, v_xy))
+
+    m = len(ring_xy)
+    zs = np.linspace(0.0, height, n_z)
+    verts = [[float(ring_xy[ip, 0]), float(ring_xy[ip, 1]), float(z)] for z in zs for ip in range(m)]
+    faces: list[list[int]] = []
+    for iz in range(n_z - 1):
+        r0, r1 = iz * m, (iz + 1) * m
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([r0 + ip, r0 + ip2, r1 + ip2])
+            faces.append([r0 + ip, r1 + ip2, r1 + ip])
+    if closed:
+        c_bot_xy = np.mean(ring_xy, axis=0)
+        c_bot = len(verts)
+        verts.append([float(c_bot_xy[0]), float(c_bot_xy[1]), 0.0])
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([c_bot, ip2, ip])
+        top_off = (n_z - 1) * m
+        c_top = len(verts)
+        verts.append([float(c_bot_xy[0]), float(c_bot_xy[1]), float(height)])
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([c_top, top_off + ip, top_off + ip2])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_oval_or_skipped_cylinder(
+    rx: float,
+    ry: float,
+    height: float,
+    *,
+    n_seg: int = 48,
+    n_z: int = 5,
+    skip_idx: Optional[int] = None,
+    closed: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    angles = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+    if skip_idx is not None:
+        angles = np.delete(angles, skip_idx)
+    ring_xy = np.column_stack((rx * np.cos(angles), ry * np.sin(angles)))
+    m = len(ring_xy)
+    zs = np.linspace(0.0, height, n_z)
+    verts = [[float(ring_xy[ip, 0]), float(ring_xy[ip, 1]), float(z)] for z in zs for ip in range(m)]
+    faces: list[list[int]] = []
+    for iz in range(n_z - 1):
+        r0, r1 = iz * m, (iz + 1) * m
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([r0 + ip, r0 + ip2, r1 + ip2])
+            faces.append([r0 + ip, r1 + ip2, r1 + ip])
+    if closed:
+        c_bot = len(verts)
+        verts.append([0.0, 0.0, 0.0])
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([c_bot, ip2, ip])
+        top_off = (n_z - 1) * m
+        c_top = len(verts)
+        verts.append([0.0, 0.0, float(height)])
+        for ip in range(m):
+            ip2 = (ip + 1) % m
+            faces.append([c_top, top_off + ip, top_off + ip2])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_32_p1_1_reject_duplicate_and_tiled_fiducials() -> None:
+    """P1-1: Reject exact/near-coincident duplicate fiducials and tiled 3-pt clips fail-closed."""
+    clip_3 = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 4.0, 0.0]], dtype=np.float64)
+    plat = np.array([5.0, 2.0, -5.0], dtype=np.float64)
+    apex = np.array([5.0, 2.0, -18.0], dtype=np.float64)
+
+    # Un-tiled 3-pt clip fails max_allowed_tre_mm=0.70
+    base_pred = predict_fitzpatrick_target_registration_error(
+        clip_3, (plat, apex), fle_rms_mm=0.4, max_allowed_tre_mm=0.70, min_principal_radius_mm=1.0
+    )
+    assert base_pred.status == "FAIL"
+    assert base_pred.target_tre_mm[1] > 0.70
+
+    # Tiling 5x MUST raise StabilityError / NavExportError (never deflate TRE to PASS)
+    tiled_5x = np.tile(clip_3, (5, 1))
+    with pytest.raises(StabilityError):
+        predict_fitzpatrick_target_registration_error(
+            tiled_5x, (plat, apex), fle_rms_mm=0.4, max_allowed_tre_mm=0.70, min_principal_radius_mm=1.0
+        )
+    with pytest.raises(NavExportError):
+        verify_nav_fiducial_lever_arm_tre(
+            tiled_5x, plat, apex, fle_rms_mm=0.4, max_allowed_apex_tre_mm=0.70, min_principal_radius_mm=1.0
+        )
+
+    # 3 unique + 1 exact duplicate or near-coincident duplicate within tol
+    dup_exact = np.vstack((clip_3, clip_3[0:1]))
+    dup_near_rel = np.vstack((clip_3, clip_3[0:1] + np.array([[5e-4, 0.0, 0.0]])))
+    dup_near_abs = np.vstack((clip_3, clip_3[0:1] + np.array([[5e-7, 0.0, 0.0]])))
+    for bad_fid, min_r in ((dup_exact, 1.0), (dup_near_rel, 1.0), (dup_near_abs, 1e-4)):
+        with pytest.raises(StabilityError):
+            predict_fitzpatrick_target_registration_error(
+                bad_fid, (plat, apex), fle_rms_mm=0.4, max_allowed_tre_mm=2.0, min_principal_radius_mm=min_r
+            )
+        with pytest.raises(NavExportError):
+            verify_nav_fiducial_lever_arm_tre(
+                bad_fid, plat, apex, fle_rms_mm=0.4, max_allowed_apex_tre_mm=2.0, min_principal_radius_mm=min_r
+            )
+
+
+def test_33_p1_2_reject_inverted_open_bottom_scanbody_and_outward_normal() -> None:
+    """P1-2: Open-bottom scanbody with inverted normals fails closed (never PASS with 180-deg flipped normal)."""
+    v_open, f_open = _make_cylinder_mesh(2.1, 9.0, n_seg=64, n_z=6, bevel_x_cut=1.65, closed=False)
+    kw = dict(
+        expected_post_radius_mm=2.1,
+        radius_tol_mm=0.05,
+        min_post_height_mm=7.5,
+        min_flat_facet_area_mm2=15.0,
+        flat_planarity_tol_mm=0.02,
+    )
+    qc_ok = evaluate_scanbody_mesh_geometry_qc(v_open, f_open, **kw)
+    assert qc_ok.status == "PASS"
+    assert qc_ok.is_watertight is False
+    assert qc_ok.flat_facet_normal_lps is not None
+    assert qc_ok.flat_facet_normal_lps[0] > 0.9999
+
+    # Flipping winding on open-bottom shell MUST fail closed with BiteError
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v_open, f_open[:, [0, 2, 1]], **kw)
+
+    # Also verified under SE(3) 1000 mm transform
+    rng = np.random.default_rng(3395)
+    t_mat = _random_se3(rng, trans_mm=1000.0)
+    v_t = _apply_se3_pts(t_mat, v_open)
+    qc_t = evaluate_scanbody_mesh_geometry_qc(v_t, f_open, **kw)
+    assert qc_t.status == "PASS"
+    assert qc_t.flat_facet_normal_lps is not None
+    exp_n = t_mat[:3, :3] @ np.array([1.0, 0.0, 0.0])
+    assert float(np.dot(qc_t.flat_facet_normal_lps, exp_n)) > 0.9999
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v_t, f_open[:, [0, 2, 1]], **kw)
+
+
+def test_34_p1_3_reject_pure_polygon_skipped_oval_and_kinked_v_bevel() -> None:
+    """P1-3: Reject n_seg=12..15 pure cylinders, skipped ring vertex, 2%-oval cylinders, and 12-deg kinked V-bevels."""
+    kw_pure = dict(
+        expected_post_radius_mm=2.0,
+        radius_tol_mm=0.10,
+        min_post_height_mm=6.0,
+        min_flat_facet_area_mm2=4.0,
+        flat_planarity_tol_mm=0.02,
+    )
+    # (a1) n_seg in {12, 13, 14, 15} pure cylinders (closed & open) -> MUST FAIL
+    for n_seg in (12, 13, 14, 15):
+        for closed in (True, False):
+            v, f = _make_cylinder_mesh(2.0, 8.5, n_seg=n_seg, n_z=5, bevel_x_cut=None, closed=closed)
+            qc = evaluate_scanbody_mesh_geometry_qc(v, f, **kw_pure)
+            assert qc.status == "FAIL", f"n_seg={n_seg}, closed={closed} falsely passed"
+            assert qc.passed is False
+            assert "flat_bevel_not_detected" in qc.reasons
+
+    # (a2) 48-seg pure cylinder with 1 skipped ring vertex -> MUST FAIL
+    for closed in (True, False):
+        v_skip, f_skip = _make_oval_or_skipped_cylinder(2.0, 2.0, 8.5, n_seg=48, skip_idx=5, closed=closed)
+        qc_skip = evaluate_scanbody_mesh_geometry_qc(v_skip, f_skip, **kw_pure)
+        assert qc_skip.status == "FAIL", f"skipped ring vertex closed={closed} falsely passed"
+        assert qc_skip.passed is False
+        assert "flat_bevel_not_detected" in qc_skip.reasons
+
+    # (a3) 2%-oval pure cylinders (both symmetric +/-2% and single-axis -2%) -> MUST FAIL
+    for rx, ry in ((2.0, 1.96), (2.04, 1.96)):
+        for closed in (True, False):
+            v_ov, f_ov = _make_oval_or_skipped_cylinder(rx, ry, 8.5, n_seg=64, closed=closed)
+            qc_ov = evaluate_scanbody_mesh_geometry_qc(v_ov, f_ov, **kw_pure)
+            assert qc_ov.status == "FAIL", f"2%-oval ({rx},{ry}) closed={closed} falsely passed"
+            assert qc_ov.passed is False
+            assert "flat_bevel_not_detected" in qc_ov.reasons
+
+    # (b) 12-deg kinked non-planar V-bevel (concave & convex, closed & open) -> MUST FAIL
+    kw_v = dict(
+        expected_post_radius_mm=2.1,
+        radius_tol_mm=0.05,
+        min_post_height_mm=7.5,
+        min_flat_facet_area_mm2=10.0,
+        flat_planarity_tol_mm=0.02,
+    )
+    for concave in (True, False):
+        for closed in (True, False):
+            v_kink, f_kink = _make_kinked_v_bevel_mesh(2.1, 9.0, 1.65, kink_deg=12.0, concave=concave, closed=closed)
+            qc_kink = evaluate_scanbody_mesh_geometry_qc(v_kink, f_kink, **kw_v)
+            assert qc_kink.status == "FAIL", f"12-deg V-bevel concave={concave}, closed={closed} falsely passed"
+            assert qc_kink.passed is False
+            assert "flat_bevel_planarity_exceeded" in qc_kink.reasons
+            assert qc_kink.flat_facet_planarity_rms_mm is not None
+            assert qc_kink.flat_facet_planarity_rms_mm > 0.02
+
+
+def test_35_p1_4_reject_prefixed_phi_bidi_zwsp_drive_ssn_and_f06_zero_echo() -> None:
+    """P1-4: Reject delimiter-prefixed PHI, bidi/ZWSP/non-ASCII, bare drive/SSN, and all F06 density strings (0 echo)."""
+    fid = [[0.0, 0.0, 0.0], [15.0, 0.0, 0.0], [0.0, 15.0, 0.0]]
+    plat = [3.0, 3.0, 0.0]
+    apex = [3.0, 3.0, -10.0]
+
+    # Valid technical ASCII IDs still PASS
+    for ok_id in ("IMP-46", "FDI-36", "BLT_4.1x10", "Site-11.A"):
+        res = verify_nav_fiducial_lever_arm_tre(
+            fid, plat, apex, fle_rms_mm=0.3, max_allowed_apex_tre_mm=1.5, min_principal_radius_mm=1.0, implant_id=ok_id
+        )
+        assert res["status"] == "PASS"
+        assert res["phi_free"] is True
+        assert res["implant_id"] == ok_id
+
+    r2_payloads = [
+        ("IMP-PatientName:NguyenVanA", "NguyenVanA"),
+        ("FDI46_PatientID:12345", "12345"),
+        ("{PatientName:NguyenVanA}", "NguyenVanA"),
+        ("#MRN:88991", "88991"),
+        ("ID.PatientName=Nguyen", "Nguyen"),
+        ("IMP-DOB:1985-04-12", "1985-04-12"),
+        ("C:Patients_Nguyen.dcm", "Nguyen"),
+        ("123-45-6789", "123-45-6789"),
+        ("IMP\u202e64", "\u202e"),
+        ("IMP\u200b46", "\u200b"),
+        ("IMP\u206646", "\u2066"),
+        ("IMP\ufeff46", "\ufeff"),
+        ("IMP-Bệnh nhân:TranB", "TranB"),
+        ("IMP-Misch-D2", "Misch"),
+        ("IMP_Misch_D3", "Misch"),
+        ("IMP-HU:850", "850"),
+        ("IMP-HU=850", "850"),
+        ("bone_850HU", "850HU"),
+        ("Lekholm-Zarb-Type2", "Lekholm"),
+        ("IMP-D1", "D1"),
+        ("IMP-Hounsfield-700", "700"),
+    ]
+    for payload, secret in r2_payloads:
+        with pytest.raises(NavExportError) as exc_info:
+            verify_nav_fiducial_lever_arm_tre(
+                fid, plat, apex, fle_rms_mm=0.3, max_allowed_apex_tre_mm=1.5, min_principal_radius_mm=1.0, implant_id=payload
+            )
+        msg = str(exc_info.value)
+        assert payload not in msg, f"Payload leaked: {msg!r}"
+        assert secret not in msg, f"Secret token leaked: {msg!r}"
+
+
+def test_36_p2_1_accept_standard_numpy_scalars_across_all_three_apis() -> None:
+    """P2-1: Accept standard np.float64/np.float32/np.integer scalars and tuple(np_arr) while still rejecting Evil subclasses."""
+    fid_arr = np.array([[0.0, 0.0, 0.0], [14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [4.0, 4.0, 10.0]], dtype=np.float64)
+    plat_arr = np.array([3.0, 3.0, 0.0], dtype=np.float64)
+    apex_arr = np.array([3.0, 3.0, -10.0], dtype=np.float64)
+
+    # Tuples of np.float64 rows + np.float64/np.float32/np.int64 kwargs
+    fid_tuples = [tuple(row) for row in fid_arr]
+    tgt_tuples = [tuple(plat_arr), tuple(apex_arr)]
+    pred_np = predict_fitzpatrick_target_registration_error(
+        fid_tuples,
+        tgt_tuples,
+        fle_rms_mm=np.float64(0.35),  # type: ignore[arg-type]
+        max_allowed_tre_mm=np.float32(1.5),  # type: ignore[arg-type]
+        min_principal_radius_mm=np.int64(1),  # type: ignore[arg-type]
+    )
+    assert pred_np.status == "PASS"
+
+    nav_np = verify_nav_fiducial_lever_arm_tre(
+        tuple(fid_arr),
+        tuple(plat_arr),
+        tuple(apex_arr),
+        fle_rms_mm=np.float64(0.35),  # type: ignore[arg-type]
+        max_allowed_apex_tre_mm=np.float64(1.5),  # type: ignore[arg-type]
+        min_principal_radius_mm=np.float32(1.0),  # type: ignore[arg-type]
+        implant_id="IMP-46",
+    )
+    assert nav_np["status"] == "PASS"
+
+    sb_v, sb_f = _make_cylinder_mesh(2.0, 8.5, n_seg=48, n_z=5, bevel_x_cut=1.55, closed=True)
+    sb_qc = evaluate_scanbody_mesh_geometry_qc(
+        [tuple(row) for row in sb_v],
+        [tuple(row) for row in sb_f],
+        expected_post_radius_mm=np.float64(2.0),  # type: ignore[arg-type]
+        radius_tol_mm=np.float32(0.05),  # type: ignore[arg-type]
+        min_post_height_mm=np.int64(7),  # type: ignore[arg-type]
+        min_flat_facet_area_mm2=np.float64(12.0),  # type: ignore[arg-type]
+        flat_planarity_tol_mm=np.float64(0.02),  # type: ignore[arg-type]
+    )
+    assert sb_qc.status == "PASS"
+
+    # Subclasses of float/np.float64 and bool/np.bool_ are STILL rejected
+    class _EvilNPFloat(np.float64):
+        pass
+
+    for evil_val in (_EvilFloat(0.35), _EvilNPFloat(0.35), True, np.bool_(True)):
+        with pytest.raises(StabilityError):
+            predict_fitzpatrick_target_registration_error(
+                fid_arr, (plat_arr,), fle_rms_mm=evil_val, max_allowed_tre_mm=1.5, min_principal_radius_mm=1.0  # type: ignore[arg-type]
+            )
+        with pytest.raises(NavExportError):
+            verify_nav_fiducial_lever_arm_tre(
+                fid_arr, plat_arr, apex_arr, fle_rms_mm=evil_val, max_allowed_apex_tre_mm=1.5, min_principal_radius_mm=1.0  # type: ignore[arg-type]
+            )
+        with pytest.raises(BiteError):
+            evaluate_scanbody_mesh_geometry_qc(
+                sb_v,
+                sb_f,
+                expected_post_radius_mm=evil_val,  # type: ignore[arg-type]
+                radius_tol_mm=0.05,
+                min_post_height_mm=7.0,
+                min_flat_facet_area_mm2=12.0,
+                flat_planarity_tol_mm=0.02,
+            )
+
+
+def test_37_p2_2_p2_3_p2_4_scanbody_overflow_orphan_multicomponent_and_forged_qc() -> None:
+    """P2-2/P2-3/P2-4: Reject 10**400 faces, orphan vertices, multi-component/inverted shells, and forged PASS fields."""
+    v, f = _make_cylinder_mesh(2.0, 8.5, n_seg=48, n_z=5, bevel_x_cut=1.55, closed=True)
+    kw = dict(
+        expected_post_radius_mm=2.0,
+        radius_tol_mm=0.05,
+        min_post_height_mm=7.0,
+        min_flat_facet_area_mm2=12.0,
+        flat_planarity_tol_mm=0.02,
+    )
+
+    # P2-2: 10**400 in faces (list AND object ndarray) raises BiteError (never raw OverflowError)
+    f_huge_list = f.tolist()
+    f_huge_list[0][0] = 10**400
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v, f_huge_list, **kw)
+    f_huge_obj = np.empty(f.shape, dtype=object)
+    for i in range(len(f)):
+        for j in range(3):
+            f_huge_obj[i, j] = int(f[i, j])
+    f_huge_obj[0, 1] = 10**400
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v, f_huge_obj, **kw)
+
+    # P2-3(a): Orphan unreferenced vertices at +/-500 mm -> BiteError
+    v_orphan = np.vstack((v, [[500.0, 0.0, 0.0], [-500.0, 0.0, 0.0]]))
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v_orphan, f, **kw)
+
+    # P2-3(b): Closed scanbody + small inverted closed tetrahedron (net signed_volume > 0) -> BiteError
+    tet_v = np.array(
+        [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0], [10.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    tet_f_out = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    tet_f_inv = tet_f_out[:, [0, 2, 1]]
+    v_mc = np.vstack((v, tet_v))
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v_mc, np.vstack((f, tet_f_inv + len(v))), **kw)
+    with pytest.raises(BiteError):
+        evaluate_scanbody_mesh_geometry_qc(v_mc, np.vstack((f, tet_f_out + len(v))), **kw)
+
+    # P2-4: Forged PASS ScanbodyGeometryQC with missing/end-cap/excessive-rms fields rejected
+    qc_pass = evaluate_scanbody_mesh_geometry_qc(v, f, **kw)
+    assert qc_pass.status == "PASS"
+    assert qc_pass.post_axis_lps is not None
+    neg_axis = (-qc_pass.post_axis_lps[0], -qc_pass.post_axis_lps[1], -qc_pass.post_axis_lps[2])
+    for overrides in (
+        {"post_center_lps": None},
+        {"flat_facet_normal_lps": None},
+        {"flat_facet_normal_lps": qc_pass.post_axis_lps},
+        {"flat_facet_normal_lps": neg_axis},
+        {"cylindrical_radial_rms_mm": None},
+        {"cylindrical_radial_rms_mm": 999.0},
+        {"cylindrical_radial_rms_mm": 0.06},
+    ):
+        with pytest.raises(BiteError):
+            dataclasses.replace(qc_pass, **overrides)
+
+
+def test_38_p3_1_p3_2_fitzpatrick_validate_and_hypot_overflow() -> None:
+    """P3-1/P3-2: Reject reflection axes, impossible radii, forged PASS > max_allowed; avoid r0*r0 overflow at 1e154."""
+    fid = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], dtype=np.float64)
+    tgt = np.array([[5.0, 5.0, 15.0]], dtype=np.float64)
+    probe = predict_fitzpatrick_target_registration_error(
+        fid, tgt, fle_rms_mm=0.4, max_allowed_tre_mm=10.0, min_principal_radius_mm=1.0
+    )
+    exact_tre = probe.max_tre_mm
+    pred_eq = predict_fitzpatrick_target_registration_error(
+        fid, tgt, fle_rms_mm=0.4, max_allowed_tre_mm=exact_tre, min_principal_radius_mm=1.0
+    )
+    assert pred_eq.status == "PASS"
+
+    # P3-1(a): Reflection principal_axes_lps (det = -1) rejected
+    ax = pred_eq.principal_axes_lps
+    refl_axes = (ax[0], ax[1], (-ax[2][0], -ax[2][1], -ax[2][2]))
+    with pytest.raises(StabilityError):
+        dataclasses.replace(pred_eq, principal_axes_lps=refl_axes)
+
+    # P3-1(b): Impossible principal_radii_mm violating f_max^2 <= f_mid^2 + f_min^2 rejected
+    with pytest.raises(StabilityError):
+        dataclasses.replace(pred_eq, principal_radii_mm=(1.0, 1.0, 100.0))
+
+    # P3-1(c): Forged PASS with max_tre_mm = max_allowed * (1 + 5e-10) > max_allowed rejected
+    forged_max = exact_tre * (1.0 + 5e-10)
+    with pytest.raises(StabilityError):
+        dataclasses.replace(pred_eq, max_tre_mm=forged_max, lever_arm_ratio=forged_max / 0.4)
+
+    # P3-2: Extreme d_k/f_k > 1e154 avoids r0*r0 overflow via math.hypot and matches analytic TRE
+    r_tiny = 1.0e-55
+    fid_tiny = np.array(
+        [
+            [r_tiny, 0.0, 0.0],
+            [-0.5 * r_tiny, 0.5 * math.sqrt(3.0) * r_tiny, 0.0],
+            [-0.5 * r_tiny, -0.5 * math.sqrt(3.0) * r_tiny, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    a_huge = 1.0e100
+    fle_tiny = 1.0e-166
+    pred_ext = predict_fitzpatrick_target_registration_error(
+        fid_tiny,
+        [[a_huge, 0.0, 0.0]],
+        fle_rms_mm=fle_tiny,
+        max_allowed_tre_mm=1.0,
+        min_principal_radius_mm=1.0e-60,
+    )
+    # Analytic: for in-plane offset a along equilateral triangle, TRE = (fle/sqrt(3)) * sqrt(1 + (a/R)^2) ~ (fle/sqrt(3)) * (a/R)
+    exp_ext_tre = (fle_tiny / math.sqrt(3.0)) * (a_huge / r_tiny)
+    assert pred_ext.status == "PASS"
+    assert math.isfinite(pred_ext.max_tre_mm)
+    assert math.isclose(pred_ext.max_tre_mm, exp_ext_tre, rel_tol=1e-12)

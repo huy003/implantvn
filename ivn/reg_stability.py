@@ -472,10 +472,37 @@ def check_registration_stability(
 _FITZPATRICK_MAX_COORD_MM = 1.0e100
 _FITZPATRICK_MAX_POINTS = 200_000
 _FITZPATRICK_STATUS_VALUES = frozenset({"PASS", "FAIL"})
+_FITZPATRICK_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+_FITZPATRICK_SQRT_3 = math.sqrt(3.0)
 
 
-def _strict_fitzpatrick_pos_float(value: Any, name: str) -> float:
-    """Validate strictly positive finite float (reject bool/np.bool_/EvilFloat/ndarray/Overflow)."""
+def _strict_fitzpatrick_pos_float(
+    value: Any,
+    name: str,
+    *,
+    max_val: Optional[float] = _FITZPATRICK_MAX_COORD_MM,
+) -> float:
+    """Validate strictly positive finite float (accept standard numpy scalars; reject bool/EvilFloat/Overflow)."""
     if isinstance(value, (bool, np.bool_)) or value is None:
         raise StabilityError(f"{name} must be a finite positive real number (not bool)")
     if isinstance(value, np.ndarray):
@@ -484,21 +511,21 @@ def _strict_fitzpatrick_pos_float(value: Any, name: str) -> float:
         value = value.item()
         if isinstance(value, (bool, np.bool_)):
             raise StabilityError(f"{name} must be a finite positive real number (not bool)")
-    if isinstance(value, (int, float)) and type(value) not in (int, float):
-        raise StabilityError(f"{name} must be a plain int/float or numpy numeric scalar")
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        raise StabilityError(f"{name} must be a finite positive real number")
+    if type(value) not in _FITZPATRICK_REAL_SCALAR_TYPES:
+        raise StabilityError(f"{name} must be a plain int/float or standard numpy numeric scalar")
     try:
         out = float(value)
     except (TypeError, ValueError, OverflowError):
         raise StabilityError(f"{name} overflow or invalid float") from None
-    if type(out) is not float or not math.isfinite(out) or out <= 0.0 or out > _FITZPATRICK_MAX_COORD_MM:
+    if type(out) is not float or not math.isfinite(out) or out <= 0.0:
         raise StabilityError(f"{name} must be finite, > 0, and within float64 numeric range")
+    if max_val is not None and out > max_val:
+        raise StabilityError(f"{name} exceeds float64 coordinate range")
     return out
 
 
 def _strict_fitzpatrick_real(value: Any, name: str) -> float:
-    """Validate finite real coordinate (reject bool/np.bool_/EvilFloat/Overflow/>1e100)."""
+    """Validate finite real coordinate (accept standard numpy scalars; reject bool/EvilFloat/Overflow/>1e100)."""
     if isinstance(value, (bool, np.bool_)) or value is None:
         raise StabilityError(f"{name} must not contain bool or None values")
     if isinstance(value, np.ndarray):
@@ -507,10 +534,8 @@ def _strict_fitzpatrick_real(value: Any, name: str) -> float:
         value = value.item()
         if isinstance(value, (bool, np.bool_)):
             raise StabilityError(f"{name} must not contain bool values")
-    if isinstance(value, (int, float)) and type(value) not in (int, float):
-        raise StabilityError(f"{name} must contain plain int/float or numpy numeric scalars")
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        raise StabilityError(f"{name} must contain finite real numbers only")
+    if type(value) not in _FITZPATRICK_REAL_SCALAR_TYPES:
+        raise StabilityError(f"{name} must contain plain int/float or standard numpy numeric scalars")
     try:
         out = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -664,6 +689,9 @@ class FiducialTREPrediction:
         )
         if float(np.max(np.abs(axes_arr @ axes_arr.T - np.eye(3)))) > 1e-6:
             raise StabilityError("principal_axes_lps must be orthonormal")
+        det_axes = float(np.linalg.det(axes_arr))
+        if not math.isfinite(det_axes) or det_axes <= 0.999:
+            raise StabilityError("principal_axes_lps must be right-handed (det > 0.999)")
 
         fle = _strict_fitzpatrick_pos_float(self.fle_rms_mm, "fle_rms_mm")
         max_allowed = _strict_fitzpatrick_pos_float(self.max_allowed_tre_mm, "max_allowed_tre_mm")
@@ -677,8 +705,11 @@ class FiducialTREPrediction:
         )
         if min(radii) < min_r:
             raise StabilityError("principal_radii_mm below min_principal_radius_mm")
-        if radii[0] > radii[1] + 1e-9 * max(1.0, radii[1]) or radii[1] > radii[2] + 1e-9 * max(1.0, radii[2]):
+        if radii[0] > radii[1] * (1.0 + 1e-9) or radii[1] > radii[2] * (1.0 + 1e-9):
             raise StabilityError("principal_radii_mm must be sorted non-decreasing")
+        # Triangle inequality of squared principal radii: f_2^2 <= f_0^2 + f_1^2 (hypot avoids overflow/underflow).
+        if radii[2] > math.hypot(radii[0], radii[1]) * (1.0 + 1e-9):
+            raise StabilityError("principal_radii_mm violates squared-radius triangle inequality (f_max^2 <= f_mid^2 + f_min^2)")
 
         expected_fre = fle * math.sqrt(1.0 - 2.0 / float(self.n_fiducials))
         actual_fre = _strict_fitzpatrick_pos_float(self.rms_fre_mm, "rms_fre_mm")
@@ -699,9 +730,11 @@ class FiducialTREPrediction:
         exp_ratio = exp_max / fle
         actual_max = _strict_fitzpatrick_pos_float(self.max_tre_mm, "max_tre_mm")
         actual_mean = _strict_fitzpatrick_pos_float(self.mean_tre_mm, "mean_tre_mm")
-        actual_ratio = _strict_fitzpatrick_pos_float(self.lever_arm_ratio, "lever_arm_ratio")
+        actual_ratio = _strict_fitzpatrick_pos_float(self.lever_arm_ratio, "lever_arm_ratio", max_val=None)
         if not math.isclose(actual_max, exp_max, rel_tol=1e-9, abs_tol=1e-12):
             raise StabilityError("max_tre_mm does not match max(target_tre_mm)")
+        if (actual_max <= max_allowed) != (exp_max <= max_allowed):
+            raise StabilityError("max_tre_mm crosses max_allowed_tre_mm boundary relative to max(target_tre_mm)")
         if not math.isclose(actual_mean, exp_mean, rel_tol=1e-9, abs_tol=1e-12):
             raise StabilityError("mean_tre_mm does not match mean(target_tre_mm)")
         if not math.isclose(actual_ratio, exp_ratio, rel_tol=1e-9, abs_tol=1e-12):
@@ -709,9 +742,11 @@ class FiducialTREPrediction:
 
         all_ok = (
             math.isfinite(exp_max)
+            and math.isfinite(actual_max)
             and math.isfinite(max_allowed)
             and all(math.isfinite(t) and t <= max_allowed for t in tres)
             and exp_max <= max_allowed
+            and actual_max <= max_allowed
         )
         expected_status = "PASS" if all_ok else "FAIL"
         if self.status != expected_status or self.passed is not all_ok:
@@ -775,8 +810,23 @@ def predict_fitzpatrick_target_registration_error(
         if not math.isfinite(max_abs) or max_abs <= 0.0:
             raise StabilityError("fiducials_lps are coincident (zero spread)")
 
+        # Reject duplicate or near-coincident fiducials (prevents artificial TRE deflation via point tiling).
+        xc_scaled = xc / max_abs
+        max_r = float(np.max(np.linalg.norm(xc_scaled, axis=1))) * max_abs
+        if not math.isfinite(max_r) or max_r <= 0.0:
+            raise StabilityError("fiducials_lps are coincident (zero radius)")
+        xc_unit = xc / max_r
+        dup_tol = max(1e-3 * min_r, min(1e-6, 1e-3 * max_r))
+        nn_dists, _ = cKDTree(xc_unit).query(xc_unit, k=2)
+        min_pair_dist = float(np.min(nn_dists[:, 1])) * max_r
+        if not math.isfinite(min_pair_dist) or min_pair_dist <= dup_tol:
+            raise StabilityError(
+                f"Duplicate or near-coincident fiducials detected: "
+                f"min pairwise distance {min_pair_dist:.6g} mm <= {dup_tol:.6g} mm"
+            )
+
         try:
-            _, s_scaled, vt = np.linalg.svd(xc / max_abs, full_matrices=False)
+            _, s_scaled, vt = np.linalg.svd(xc_scaled, full_matrices=False)
         except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
             raise StabilityError(f"SVD failed on fiducials_lps: {exc}") from exc
 
@@ -828,9 +878,9 @@ def predict_fitzpatrick_target_registration_error(
         if not (math.isfinite(r0) and math.isfinite(r1) and math.isfinite(r2)):
             raise StabilityError("Target lever-arm ratio overflowed float64")
         try:
-            radial_sum = r0 * r0 + r1 * r1 + r2 * r2
-            factor = 1.0 + radial_sum / 3.0
-            tre_i = base_scale * math.sqrt(factor)
+            r_norm = math.hypot(r0, r1, r2)
+            factor_sqrt = math.hypot(1.0, r_norm / _FITZPATRICK_SQRT_3)
+            tre_i = base_scale * factor_sqrt
         except (OverflowError, ValueError) as exc:
             raise StabilityError(f"TRE computation overflowed: {exc}") from exc
         if not math.isfinite(tre_i) or tre_i <= 0.0 or tre_i > _FITZPATRICK_MAX_COORD_MM:
@@ -841,13 +891,13 @@ def predict_fitzpatrick_target_registration_error(
     max_tre = max(target_tres)
     mean_tre = math.fsum(target_tres) / float(len(target_tres))
     lever_arm = max_tre / fle
-    for val_name, val in (
-        ("rms_fre_mm", rms_fre),
-        ("max_tre_mm", max_tre),
-        ("mean_tre_mm", mean_tre),
-        ("lever_arm_ratio", lever_arm),
+    for val_name, val, cap in (
+        ("rms_fre_mm", rms_fre, _FITZPATRICK_MAX_COORD_MM),
+        ("max_tre_mm", max_tre, _FITZPATRICK_MAX_COORD_MM),
+        ("mean_tre_mm", mean_tre, _FITZPATRICK_MAX_COORD_MM),
+        ("lever_arm_ratio", lever_arm, None),
     ):
-        if not math.isfinite(val) or val <= 0.0 or val > _FITZPATRICK_MAX_COORD_MM:
+        if not math.isfinite(val) or val <= 0.0 or (cap is not None and val > cap):
             raise StabilityError(f"{val_name} overflowed or non-finite")
 
     all_within = (
