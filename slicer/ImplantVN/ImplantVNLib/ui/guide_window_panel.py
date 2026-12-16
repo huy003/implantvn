@@ -170,7 +170,7 @@ class GuideWindowPanel:
         self.info_text.setMinimumHeight(110)
         lay.addWidget(self.info_text)
         self.widget = box
-        box.connect("destroyed(QObject*)", self._unwatch)
+        box.connect("destroyed(QObject*)", self.dispose)
         self.refresh()
 
     # --- hành động (gọi được cả khi không có Qt: trả thông điệp) ---------
@@ -499,9 +499,74 @@ class GuideWindowPanel:
             self._temp = None
         self._unwatch()
         if self.export_btn is not None:
-            self.export_btn.setEnabled(False)
+            try:
+                self.export_btn.setEnabled(False)
+            except (RuntimeError, ValueError, TypeError):
+                pass
         if self.widget is not None and self._job is None and getattr(self, "_timer", None) is not None:
-            self._timer.stop()
+            try:
+                self._timer.stop()
+            except (RuntimeError, ValueError, TypeError):
+                pass
+
+    def dispose(self, *_args: Any) -> None:
+        """Idempotently stop timer/worker, clean `.ivn-windows-*` staging, and detach all observers."""
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:  # noqa: BLE001 - guard against disposed Qt timer
+                pass
+        job, self._job = getattr(self, "_job", None), None
+        extra_future = getattr(self, "_future", None)
+        if hasattr(self, "_future"):
+            self._future = None
+        temp, self._temp = getattr(self, "_temp", None), None
+        for fut in (job, extra_future):
+            if fut is None:
+                continue
+            try:
+                cancelled = bool(fut.cancel())
+            except Exception:  # noqa: BLE001
+                cancelled = False
+            if temp is not None:
+                is_done = False
+                done_fn = getattr(fut, "done", None)
+                if callable(done_fn):
+                    try:
+                        is_done = bool(done_fn())
+                    except Exception:  # noqa: BLE001
+                        is_done = False
+                if cancelled or is_done:
+                    try:
+                        temp.cleanup()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    temp = None
+                elif callable(getattr(fut, "add_done_callback", None)):
+                    folder = temp
+                    temp = None
+                    try:
+                        fut.add_done_callback(lambda _done, d=folder: d.cleanup())
+                    except Exception:  # noqa: BLE001
+                        try:
+                            folder.cleanup()
+                        except Exception:  # noqa: BLE001
+                            pass
+        if temp is not None:
+            try:
+                temp.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+        self._discard_preview()
+        if self.step is not None:
+            try:
+                self.step.invalidate()
+            except Exception:  # noqa: BLE001
+                pass
+        self._build_plan = None
+        self._target = None
+        self._temp = None
 
     def _clear(self):
         self._discard_preview()
