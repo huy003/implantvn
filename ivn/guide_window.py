@@ -470,34 +470,62 @@ def check_window_clearance(window: WindowSpec, sleeves: Sequence[Any], minimum_m
     return float(min(gaps))
 
 
-_APERTURE_Z_EPS_MM = 1e-12  # AUDIT-V242 P2-1: float64 slack on the aperture depth plane, not a clinical tolerance
+_APERTURE_Z_EPS_MM = 1e-8  # V2-80 (AUDIT-V242 P2-1): SE(3) 1000 mm float64 slack covering +-1e-14..+-1e-9 mm
 
 
 def _clip_aperture_z(tri, depth):
     """Clip straddlers before projection. A Z-range prefilter alone leaves
     the far end of an oblique triangle in both the SAT and the sections.
     """
-    with np.errstate(over="ignore", invalid="ignore"):
-        z = tri[:, :, 2]
-        # AUDIT-V242 P2-1: a vertex 1 ulp past the aperture is on it, not outside it.
-        slack = depth + _APERTURE_Z_EPS_MM
-        inside = (abs(z) <= slack).all(axis=1)
+    if (
+        tri is None
+        or isinstance(tri, (bool, np.bool_, str, bytes))
+        or isinstance(depth, (bool, np.bool_, str, bytes))
+    ):
+        raise GuideWindowError("_clip_aperture_z: cần mảng tam giác (M, 3, 3) và độ sâu hữu hạn >= 0")
+    arr = np.asarray(tri)
+    if arr.dtype == np.dtype(bool) or np.iscomplexobj(arr) or arr.dtype.kind not in "fiu":
+        raise GuideWindowError("_clip_aperture_z: tam giác phải có kiểu số thực")
+    if arr.ndim != 3 or arr.shape[1:] != (3, 3):
+        raise GuideWindowError(f"_clip_aperture_z: cần shape (M, 3, 3), nhận {arr.shape}")
+    try:
+        d_val = float(depth)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GuideWindowError("_clip_aperture_z: depth không hợp lệ") from exc
+    if not math.isfinite(d_val) or d_val < 0.0:
+        raise GuideWindowError("_clip_aperture_z: depth phải hữu hạn và >= 0")
+    tri_f = np.ascontiguousarray(arr, dtype=np.float64)
+    if not np.all(np.isfinite(tri_f)):
+        raise GuideWindowError("_clip_aperture_z: tọa độ tam giác chứa NaN/Inf")
+    if len(tri_f) == 0:
+        return np.empty((0, 3, 3), dtype=np.float64)
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        z = tri_f[:, :, 2]
+        # AUDIT-V242 P2-1 / V2-80: clip both `inside` and `crossing` against the same
+        # `slack = depth + _APERTURE_Z_EPS_MM` plane so vertices within +-1e-14..+-1e-9 mm
+        # never flip decision across SE(3) ||t|| = 1000 mm transforms (~1e-13..3e-12 mm roundoff).
+        slack = d_val + _APERTURE_Z_EPS_MM
+        inside = (np.abs(z) <= slack).all(axis=1)
         crossing = ~inside & (z.min(axis=1) <= slack) & (z.max(axis=1) >= -slack)
         pieces = []
-        for polygon in tri[crossing]:
-            for sign in (-1, 1):
+        for polygon in tri_f[crossing]:
+            for sign in (-1.0, 1.0):
                 clipped = []
                 for i, end in enumerate(polygon):
                     start = polygon[i - 1]
-                    a, b = sign * start[2] - depth, sign * end[2] - depth
-                    if (a > 0) != (b > 0):
-                        clipped.append(start + (a / (a - b)) * (end - start))
-                    if b <= 0:
+                    a = sign * float(start[2]) - slack
+                    b = sign * float(end[2]) - slack
+                    if (a > 0.0) != (b > 0.0):
+                        denom = a - b
+                        t_clip = min(max(a / denom, 0.0), 1.0) if denom != 0.0 else 0.5
+                        clipped.append(start + t_clip * (end - start))
+                    if b <= 0.0:
                         clipped.append(end)
                 polygon = clipped
             for i in range(2, len(polygon)):
                 pieces.append((polygon[0], polygon[i - 1], polygon[i]))
-        return np.concatenate((tri[inside], np.asarray(pieces).reshape(-1, 3, 3)))
+        return np.concatenate((tri_f[inside], np.asarray(pieces, dtype=np.float64).reshape(-1, 3, 3)))
 
 
 def _opening_profile(vertices, faces, window, tolerance):
@@ -507,69 +535,103 @@ def _opening_profile(vertices, faces, window, tolerance):
     separating axis theorem. This catches slivers and bridges between sections.
     The section endpoints below come from intersections with STL edges.
     """
-    q = window.local(vertices)
-    half = window.half_mm
-    inner = half[:2] - tolerance
-    if np.any(inner <= 0):
-        raise GuideWindowError("Không phân giải được mép cửa sổ")
-    tri = q[faces]
-    near = (tri[:, :, :2].min(axis=1) <= half[:2] + tolerance).all(axis=1)
-    near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tolerance).all(axis=1)
-    tri = _clip_aperture_z(tri[near], half[2])
-    xy = tri[:, :, :2]
-    overlap = (xy.min(axis=1) < inner).all(axis=1) & (xy.max(axis=1) > -inner).all(axis=1)
-    for i in range(3):
-        edge = xy[:, i] - xy[:, i-1]
-        normal = np.column_stack((-edge[:, 1], edge[:, 0]))
-        radius = abs(normal) @ inner
-        dots = np.einsum("ijk,ik->ij", xy, normal)
-        overlap &= (radius == 0) | ((dots.min(axis=1) < radius) & (dots.max(axis=1) > -radius))
-    if overlap.any():
-        raise GuideWindowError("Cửa sổ bị bít hoặc không xuyên hết thân máng")
+    if not isinstance(window, WindowSpec):
+        raise GuideWindowError("_opening_profile: cần WindowSpec")
+    tol = _pos(tolerance, "tolerance") if tolerance != 0 else 0.0
+    v_arr = np.asarray(vertices)
+    f_arr = np.asarray(faces)
+    if (
+        v_arr.dtype == np.dtype(bool)
+        or np.iscomplexobj(v_arr)
+        or v_arr.dtype.kind not in "fiu"
+        or v_arr.ndim != 2
+        or v_arr.shape[1] != 3
+        or len(v_arr) == 0
+    ):
+        raise GuideWindowError("_opening_profile: vertices không hợp lệ")
+    if (
+        f_arr.dtype == np.dtype(bool)
+        or np.iscomplexobj(f_arr)
+        or f_arr.dtype.kind not in "iu"
+        or f_arr.ndim != 2
+        or f_arr.shape[1] != 3
+        or len(f_arr) == 0
+    ):
+        raise GuideWindowError("_opening_profile: faces không hợp lệ")
+    vertices = np.ascontiguousarray(v_arr, dtype=np.float64)
+    faces = np.ascontiguousarray(f_arr, dtype=np.int64)
+    if not np.all(np.isfinite(vertices)) or int(faces.min()) < 0 or int(faces.max()) >= len(vertices):
+        raise GuideWindowError("_opening_profile: tọa độ hoặc chỉ số mặt không hợp lệ")
 
-    a, b = tri.reshape(-1, 3), np.roll(tri, 1, axis=1).reshape(-1, 3)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        q = window.local(vertices)
+        if not np.all(np.isfinite(q)):
+            raise GuideWindowError("_opening_profile: tọa độ cục bộ cửa sổ tràn số")
+        half = window.half_mm
+        inner = half[:2] - tol
+        if np.any(inner <= 0):
+            raise GuideWindowError("Không phân giải được mép cửa sổ")
+        tri = q[faces]
+        near = (tri[:, :, :2].min(axis=1) <= half[:2] + tol).all(axis=1)
+        near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tol).all(axis=1)
+        tri = _clip_aperture_z(tri[near], float(half[2]))
+        xy = tri[:, :, :2]
+        overlap = (xy.min(axis=1) < inner).all(axis=1) & (xy.max(axis=1) > -inner).all(axis=1)
+        for i in range(3):
+            edge = xy[:, i] - xy[:, i-1]
+            normal = np.column_stack((-edge[:, 1], edge[:, 0]))
+            radius = abs(normal) @ inner
+            dots = np.einsum("ijk,ik->ij", xy, normal)
+            overlap &= (radius == 0) | ((dots.min(axis=1) < radius) & (dots.max(axis=1) > -radius))
+        if overlap.any():
+            raise GuideWindowError("Cửa sổ bị bít hoặc không xuyên hết thân máng")
 
-    def section(axis, position):
-        j = 1 - axis
-        use = (a[:, j] <= position) & (b[:, j] >= position) & (a[:, j] != b[:, j])
-        use |= (a[:, j] >= position) & (b[:, j] <= position) & (a[:, j] != b[:, j])
-        start, delta = a[use], b[use] - a[use]
-        points = start + ((position - start[:, j]) / delta[:, j])[:, None] * delta
-        sides = []
+        a, b = tri.reshape(-1, 3), np.roll(tri, 1, axis=1).reshape(-1, 3)
+
+        def section(axis, position):
+            j = 1 - axis
+            use = (a[:, j] <= position) & (b[:, j] >= position) & (a[:, j] != b[:, j])
+            use |= (a[:, j] >= position) & (b[:, j] <= position) & (a[:, j] != b[:, j])
+            start, delta = a[use], b[use] - a[use]
+            points = start + ((position - start[:, j]) / delta[:, j])[:, None] * delta
+            sides = []
+            for sign in (-1, 1):
+                side = points[points[:, axis] * sign > 0]
+                if not len(side):
+                    raise GuideWindowError("Thiếu mép cửa sổ trên STL")
+                tip = side[np.argmin(side[:, axis] * sign)]
+                if abs(tip[axis] * sign - half[axis]) > tol or abs(tip[2]) > half[2] + tol + _APERTURE_Z_EPS_MM:
+                    raise GuideWindowError("Mép cửa sổ STL sai vị trí hoặc vượt cận lưới")
+                sides.append(tip)
+            return np.array(sides)
+
+        horizontal, vertical = section(0, 0.), section(1, 0.)
+        # Measure the width axis using the midpoints between the two height edges.
+        left, right = (section(1, sign * inner[0] / 2).mean(axis=0) for sign in (-1, 1))
         for sign in (-1, 1):
-            side = points[points[:, axis] * sign > 0]
-            if not len(side):
-                raise GuideWindowError("Thiếu mép cửa sổ trên STL")
-            tip = side[np.argmin(side[:, axis] * sign)]
-            if abs(tip[axis] * sign - half[axis]) > tolerance or abs(tip[2]) > half[2] + tolerance:
-                raise GuideWindowError("Mép cửa sổ STL sai vị trí hoặc vượt cận lưới")
-            sides.append(tip)
-        return np.array(sides)
-
-    horizontal, vertical = section(0, 0.), section(1, 0.)
-    # Measure the width axis using the midpoints between the two height edges.
-    left, right = (section(1, sign * inner[0] / 2).mean(axis=0) for sign in (-1, 1))
-    for sign in (-1, 1):
-        section(0, sign * inner[1] / 2)
-    frame = window.matrix_lps
-    x_direction = frame[:3, :2] @ (right - left)[:2]
-    center = np.array([horizontal[:, 0].mean(), vertical[:, 1].mean(),
-                       np.concatenate((horizontal, vertical))[:, 2].mean()])
-    # Nearest actual STL corner vertices, counterclockwise in the aperture plane.
-    corners = []
-    for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-        distance = np.max(abs(q[:, :2] - half[:2] * [sx, sy]), axis=1)
-        distance[abs(q[:, 2]) > half[2]] = np.inf
-        k = int(np.argmin(distance))
-        if distance[k] > tolerance:
-            raise GuideWindowError("Không xác định được bốn góc cửa sổ trên STL")
-        corners.append(vertices[k].tolist())
-    return dict(width_mm=float(horizontal[1, 0] - horizontal[0, 0]),
-                height_mm=float(vertical[1, 1] - vertical[0, 1]),
-                center_lps=(frame[:3, :3] @ center + frame[:3, 3]).tolist(),
-                corners_lps=corners, x_axis_lps=(x_direction / np.linalg.norm(x_direction)).tolist(),
-                azimuth_deg=math.degrees(math.atan2(x_direction[1], x_direction[0])),
-                source="STL", through=True)
+            section(0, sign * inner[1] / 2)
+        frame = window.matrix_lps
+        x_direction = frame[:3, :2] @ (right - left)[:2]
+        x_norm = float(np.linalg.norm(x_direction))
+        if not math.isfinite(x_norm) or x_norm <= 1e-12:
+            raise GuideWindowError("Hướng trục X cửa sổ trên STL suy biến")
+        center = np.array([horizontal[:, 0].mean(), vertical[:, 1].mean(),
+                           np.concatenate((horizontal, vertical))[:, 2].mean()])
+        # Nearest actual STL corner vertices, counterclockwise in the aperture plane.
+        corners = []
+        for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            distance = np.max(abs(q[:, :2] - half[:2] * [sx, sy]), axis=1)
+            distance[abs(q[:, 2]) > half[2] + _APERTURE_Z_EPS_MM] = np.inf
+            k = int(np.argmin(distance))
+            if distance[k] > tol:
+                raise GuideWindowError("Không xác định được bốn góc cửa sổ trên STL")
+            corners.append(vertices[k].tolist())
+        return dict(width_mm=float(horizontal[1, 0] - horizontal[0, 0]),
+                    height_mm=float(vertical[1, 1] - vertical[0, 1]),
+                    center_lps=(frame[:3, :3] @ center + frame[:3, 3]).tolist(),
+                    corners_lps=corners, x_axis_lps=(x_direction / x_norm).tolist(),
+                    azimuth_deg=math.degrees(math.atan2(x_direction[1], x_direction[0])),
+                    source="STL", through=True)
 
 
 @dataclass(frozen=True)
@@ -634,37 +696,47 @@ def drill_stop_pocket(request: WindowDrillStop, gap_mm: float, spacing_mm: float
 
 def check_drill_stop(request, body, sleeves, vertices, faces):
     """Recheck the kit and the entire radial envelope on the preview or rounded STL."""
-    tube, seat, info = drill_stop_pocket(request, body.params["bore_gap_mm"], body.params["spacing_mm"])
-    if tuple(sleeves) != (tube,) or body.params["seats"] != [asdict(seat)]:
-        raise GuideWindowError("Hốc drill-stop không khớp sleeve hoặc pose")
-    expected = body.params["n_windows"] + 1
-    if body.checks["genus"] != expected:
-        raise GuideWindowError(f"Máng có cữ cần {expected} lỗ xuyên, đo được {body.checks['genus']}")
-    axis, origin = -np.asarray(tube.axis_lps), np.asarray(tube.bottom_center_lps)
-    shoulder = request.sequence.sleeve.height_mm
-    top = tube.sleeve.height_mm
-    # Exact triangle minimum over the collar span, including the shoulder.
-    rho = min_rho_clipped(vertices, faces, origin, axis, shoulder, top)
-    gap = rho - request.sequence.kit.drill_stop.outer_diameter_mm / 2
-    if not math.isfinite(gap) or gap <= 0 or rho > seat.seat_diameter_mm / 2 + body.checks["tolerance_mm"]:
-        raise GuideWindowError(f"Cữ chạm thành hoặc không đo được hốc drill-stop (khe {gap:.6g} mm)")
-    tolerance = body.checks["tolerance_mm"]
-    channel = min_rho_clipped(vertices, faces, origin, axis, 0., shoulder)
-    if not math.isfinite(channel) or channel <= max(s.drill_diameter_mm for s in request.sequence.steps) / 2:
-        raise GuideWindowError("Kênh drill-stop bị hẹp hoặc chạm mũi")
-    # Verify that the seat has a bearing surface at the requested height.
-    local = vertices - origin
-    h = local @ axis
-    r = np.linalg.norm(local - h[:, None] * axis, axis=1)
-    bearing = ((r > max(seat.channel_diameter_mm, request.sequence.kit.drill_stop.inner_diameter_mm) / 2 + tolerance)
-               & (r < request.sequence.kit.drill_stop.outer_diameter_mm / 2 - tolerance)
-               & (abs(h - shoulder) <= tolerance))
-    if not np.any(bearing):
-        raise GuideWindowError("Không đo được vai tựa drill-stop đúng chiều cao")
-    thickness = _pos(body.checks["min_thickness_mm"], "Thành đo được")
-    if thickness < request.sequence.kit.drill_stop.min_wall_mm:
-        raise GuideWindowError("Thành máng có cữ mỏng hơn ngưỡng kit")
-    return dict(info, radial_clearance_mm=gap, shoulder_measured_mm=float(h[bearing].max()))
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        tube, seat, info = drill_stop_pocket(request, body.params["bore_gap_mm"], body.params["spacing_mm"])
+        if tuple(sleeves) != (tube,) or body.params["seats"] != [asdict(seat)]:
+            raise GuideWindowError("Hốc drill-stop không khớp sleeve hoặc pose")
+        expected = body.params["n_windows"] + 1
+        if body.checks["genus"] != expected:
+            raise GuideWindowError(f"Máng có cữ cần {expected} lỗ xuyên, đo được {body.checks['genus']}")
+        raw_axis = -np.asarray(tube.axis_lps, dtype=np.float64)
+        ax_norm = float(np.linalg.norm(raw_axis))
+        if not math.isfinite(ax_norm) or ax_norm <= 1e-12:
+            raise GuideWindowError("Trục ống drill-stop không hợp lệ")
+        axis = raw_axis / ax_norm
+        origin = np.asarray(tube.bottom_center_lps, dtype=np.float64)
+        v_arr = np.ascontiguousarray(np.asarray(vertices, dtype=np.float64))
+        f_arr = np.ascontiguousarray(np.asarray(faces, dtype=np.int64))
+        if not np.all(np.isfinite(v_arr)) or not np.all(np.isfinite(origin)):
+            raise GuideWindowError("Tọa độ kiểm tra drill-stop không hữu hạn")
+        shoulder = request.sequence.sleeve.height_mm
+        top = tube.sleeve.height_mm
+        # Exact triangle minimum over the collar span, including the shoulder.
+        rho = min_rho_clipped(v_arr, f_arr, origin, axis, shoulder, top)
+        gap = rho - request.sequence.kit.drill_stop.outer_diameter_mm / 2
+        if not math.isfinite(gap) or gap <= 0 or rho > seat.seat_diameter_mm / 2 + body.checks["tolerance_mm"]:
+            raise GuideWindowError(f"Cữ chạm thành hoặc không đo được hốc drill-stop (khe {gap:.6g} mm)")
+        tolerance = body.checks["tolerance_mm"]
+        channel = min_rho_clipped(v_arr, f_arr, origin, axis, 0., shoulder)
+        if not math.isfinite(channel) or channel <= max(s.drill_diameter_mm for s in request.sequence.steps) / 2:
+            raise GuideWindowError("Kênh drill-stop bị hẹp hoặc chạm mũi")
+        # Verify that the seat has a bearing surface at the requested height.
+        local = v_arr - origin
+        h = local @ axis
+        r = np.linalg.norm(local - h[:, None] * axis, axis=1)
+        bearing = ((r > max(seat.channel_diameter_mm, request.sequence.kit.drill_stop.inner_diameter_mm) / 2 + tolerance)
+                   & (r < request.sequence.kit.drill_stop.outer_diameter_mm / 2 - tolerance)
+                   & (abs(h - shoulder) <= tolerance + _APERTURE_Z_EPS_MM))
+        if not np.any(bearing):
+            raise GuideWindowError("Không đo được vai tựa drill-stop đúng chiều cao")
+        thickness = _pos(body.checks["min_thickness_mm"], "Thành đo được")
+        if thickness < request.sequence.kit.drill_stop.min_wall_mm:
+            raise GuideWindowError("Thành máng có cữ mỏng hơn ngưỡng kit")
+        return dict(info, radial_clearance_mm=gap, shoulder_measured_mm=float(h[bearing].max()))
 
 
 def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[WindowSpec],
