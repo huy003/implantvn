@@ -272,15 +272,45 @@ _XNAV_QC_PHI_PHONE_RE = _xnav_re.compile(
     r")(?!\d)(?!\.\d)"
 )
 _XNAV_QC_PHI_SSN_RE = _xnav_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
+_XNAV_QC_DICOM_PS315_TOKENS = (
+    "accessionnumber",
+    "studyid",
+    "studydate",
+    "studytime",
+    "seriesdate",
+    "seriestime",
+    "acquisitiondate",
+    "acquisitiontime",
+    "contentdate",
+    "contenttime",
+    "institutionname",
+    "institutionaddress",
+    "institutionaldepartmentname",
+    "referringphysician",
+    "performingphysician",
+    "requestingphysician",
+    "physiciansofrecord",
+    "nameofphysiciansreadingstudy",
+    "operatorsname",
+    "reviewername",
+    "stationname",
+    "deviceserial",
+    "medicalrecord",
+    "ethnicgroup",
+    "occupation",
+    "militaryrank",
+    "branchofservice",
+)
 _XNAV_QC_F06_RE = _xnav_re.compile(
     r"(?:"
     r"hounsfield"
     r"|density"
+    r"|mat[\s_./-]*do[\s_./-]*xuong"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
     r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
@@ -309,10 +339,19 @@ _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
     r"|for[\s_.-]+clinical[\s_.-]+use",
     _xnav_re.IGNORECASE,
 )
+_XNAV_QC_NEGATED_APPROVAL_STATUS_RE = _xnav_re.compile(
+    r"\b(?:not[\s_.-]+(?:approved|cleared|certified)|unapproved)\b",
+    _xnav_re.IGNORECASE,
+)
+_XNAV_QC_BAD_APPROVAL_STATUS_RE = _xnav_re.compile(
+    r"\b(?:approved|cleared|certified)\b",
+    _xnav_re.IGNORECASE,
+)
 _XNAV_QC_APPROVAL_BOOL_KEYS = frozenset(
     {"approved", "is_approved", "clinical_approved", "clinically_approved"}
 )
-_XNAV_QC_APPROVAL_STR_KEYS = frozenset({"approval", "approval_status"})
+_XNAV_QC_APPROVAL_STR_KEYS = frozenset({"approval", "approval_status", "approval_state"})
+_XNAV_QC_GOVERNANCE_TEXT_KEY_TOKENS = ("label", "disclaimer", "note", "notice", "warning", "banner")
 _XNAV_QC_SCHEMA_REASONS = frozenset(
     {
         "missing_required_label",
@@ -500,9 +539,14 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
     split_norm = _xnav_camel_split(norm)
     folded = _xnav_fold_diacritics(norm)
     split_folded = _xnav_camel_split(folded)
+    alnum_folded = _xnav_re.sub(r"[\s_./-]+", "", folded).lower()
+    if any(tok in alnum_folded for tok in _XNAV_QC_DICOM_PS315_TOKENS):
+        return "dicom_ps315_identifier"
     for cand in (norm, split_norm, folded, split_folded):
         if _XNAV_QC_PHI_MARKER_RE.search(cand):
             return "patient_phi_marker"
+        if _XNAV_QC_F06_RE.search(cand):
+            return "f06_quantitative_density"
     for cand in (norm, split_norm):
         if _XNAV_QC_PHI_PATH_RE.search(cand):
             return "file_path_or_uri"
@@ -519,8 +563,6 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
         compact = _xnav_re.sub(r"[_\-./():;| ]+", "", cand)
         if _xnav_re.search(r"\d{9,}", compact):
             return "long_digit_identifier"
-        if _XNAV_QC_F06_RE.search(cand):
-            return "f06_quantitative_density"
     try:
         if is_key:
             reject_quantitative_density({text: ""}, _path="field")
@@ -1045,6 +1087,11 @@ def verify_xnav_case_export_integrity(
         if t is str:
             if numeric_ctx:
                 raise N.NavExportError(f"string forbidden in numeric field at depth {depth} (0 echo)")
+            if key_hint is not None:
+                kh_low = key_hint.lower()
+                if kh_low != "label" and any(tok in kh_low for tok in _XNAV_QC_GOVERNANCE_TEXT_KEY_TOKENS):
+                    if _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(node)):
+                        nested_clinical_label_bad = True
             kind = _xnav_text_has_phi_or_f06(node, key_hint=key_hint, is_key=False)
             if kind is not None:
                 phi_findings += 1
@@ -1073,7 +1120,9 @@ def verify_xnav_case_export_integrity(
                                 f"export_payload rejected: forbidden PHI or F06 key detected ({k_kind}, 0 echo)"
                             )
                     kl = k.lower()
-                    if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(("_approval", "_approval_status")):
+                    if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(
+                        ("_approval", "_approval_status", "_approval_state")
+                    ):
                         if kl == "approval":
                             approval_values.append(v)
                         if not (type(v) is str and v == "not_approved"):
@@ -1081,6 +1130,14 @@ def verify_xnav_case_export_integrity(
                     elif kl in _XNAV_QC_APPROVAL_BOOL_KEYS:
                         if v is not False and v is not None and not (type(v) is str and v == "not_approved"):
                             approval_governance_bad = True
+                    elif kl == "requires_doctor_confirmation":
+                        if v is not True:
+                            approval_governance_bad = True
+                    elif "status" in kl or kl.endswith("_state"):
+                        if type(v) is str:
+                            sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
+                            if _XNAV_QC_BAD_APPROVAL_STATUS_RE.search(sv_clean):
+                                approval_governance_bad = True
                     if kl == "label":
                         if type(v) is not str or not v.strip():
                             nested_clinical_label_bad = True

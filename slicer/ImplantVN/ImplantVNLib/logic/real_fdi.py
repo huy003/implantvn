@@ -152,15 +152,45 @@ _FDI_SUM_PHI_PHONE_RE = _fdi_re.compile(
     r")(?!\d)(?!\.\d)"
 )
 _FDI_SUM_PHI_SSN_RE = _fdi_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
+_FDI_SUM_DICOM_PS315_TOKENS = (
+    "accessionnumber",
+    "studyid",
+    "studydate",
+    "studytime",
+    "seriesdate",
+    "seriestime",
+    "acquisitiondate",
+    "acquisitiontime",
+    "contentdate",
+    "contenttime",
+    "institutionname",
+    "institutionaddress",
+    "institutionaldepartmentname",
+    "referringphysician",
+    "performingphysician",
+    "requestingphysician",
+    "physiciansofrecord",
+    "nameofphysiciansreadingstudy",
+    "operatorsname",
+    "reviewername",
+    "stationname",
+    "deviceserial",
+    "medicalrecord",
+    "ethnicgroup",
+    "occupation",
+    "militaryrank",
+    "branchofservice",
+)
 _FDI_SUM_F06_RE = _fdi_re.compile(
     r"(?:"
     r"hounsfield"
     r"|density"
+    r"|mat[\s_./-]*do[\s_./-]*xuong"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
     r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
@@ -233,9 +263,14 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
     split_norm = _fdi_sum_camel_split(norm)
     folded = _fdi_sum_fold_diacritics(norm)
     split_folded = _fdi_sum_camel_split(folded)
+    alnum_folded = _fdi_re.sub(r"[\s_./-]+", "", folded).lower()
+    if any(tok in alnum_folded for tok in _FDI_SUM_DICOM_PS315_TOKENS):
+        raise FdiNavIntegrityError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _FDI_SUM_PHI_MARKER_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected patient PHI/PII marker detected (0 echo)")
+        if _FDI_SUM_F06_RE.search(cand):
+            raise FdiNavIntegrityError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
     for cand in (norm, split_norm):
         if _FDI_SUM_PHI_PATH_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected file path or URI detected (0 echo)")
@@ -254,8 +289,6 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
             raise FdiNavIntegrityError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _FDI_SUM_FORBIDDEN_LIT_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: forbidden boolean/NaN/Inf literal detected (0 echo)")
-        if _FDI_SUM_F06_RE.search(cand):
-            raise FdiNavIntegrityError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
     try:
         reject_quantitative_density(value, _path=field_name)
     except BoneQualityError:

@@ -584,15 +584,45 @@ _ARCH_PHI_PHONE_RE = _arch_re.compile(
     r")(?!\d)(?!\.\d)"
 )
 _ARCH_PHI_SSN_RE = _arch_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
+_ARCH_DICOM_PS315_TOKENS = (
+    "accessionnumber",
+    "studyid",
+    "studydate",
+    "studytime",
+    "seriesdate",
+    "seriestime",
+    "acquisitiondate",
+    "acquisitiontime",
+    "contentdate",
+    "contenttime",
+    "institutionname",
+    "institutionaddress",
+    "institutionaldepartmentname",
+    "referringphysician",
+    "performingphysician",
+    "requestingphysician",
+    "physiciansofrecord",
+    "nameofphysiciansreadingstudy",
+    "operatorsname",
+    "reviewername",
+    "stationname",
+    "deviceserial",
+    "medicalrecord",
+    "ethnicgroup",
+    "occupation",
+    "militaryrank",
+    "branchofservice",
+)
 _ARCH_F06_RE = _arch_re.compile(
     r"(?:"
     r"hounsfield"
     r"|density"
+    r"|mat[\s_./-]*do[\s_./-]*xuong"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
     r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
@@ -631,9 +661,14 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
     split_norm = _arch_camel_split(norm)
     folded = _arch_fold_diacritics(norm)
     split_folded = _arch_camel_split(folded)
+    alnum_folded = _arch_re.sub(r"[\s_./-]+", "", folded).lower()
+    if any(tok in alnum_folded for tok in _ARCH_DICOM_PS315_TOKENS):
+        raise FdiAssignError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _ARCH_PHI_MARKER_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
+        if _ARCH_F06_RE.search(cand):
+            raise FdiAssignError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
     for cand in (norm, split_norm):
         if _ARCH_PHI_PATH_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected file path or URI detected (0 echo)")
@@ -650,8 +685,6 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
         compact = _arch_re.sub(r"[_\-./():;| ]+", "", cand)
         if _arch_re.search(r"\d{9,}", compact):
             raise FdiAssignError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
-        if _ARCH_F06_RE.search(cand):
-            raise FdiAssignError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
     try:
         reject_quantitative_density(value, _path=field_name)
     except BoneQualityError:

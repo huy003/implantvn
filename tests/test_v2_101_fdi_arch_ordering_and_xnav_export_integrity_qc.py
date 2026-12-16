@@ -2211,3 +2211,149 @@ def test_45_r3_p3_1_label_whitespace_collapsed_not_double_space_clinical_use_pas
     ):
         qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"label": ok_lbl}), **kw)
         assert qc.status == "PASS" and qc.schema_passed is True, ok_lbl
+
+
+# ---------------------------------------------------------------------------
+# Section H: AUDIT-V2101R2 R4 Regression Suite (P1-1, P2-1, P2-2)
+# ---------------------------------------------------------------------------
+
+def test_46_r4_p1_1_all_dicom_ps315_forbidden_identifier_tags_blocked_zero_echo() -> None:
+    from ivn.case_store import _FORBIDDEN_IDENTIFIER_TAGS
+    from ivn.fdi_assign import _arch_check_clean_str
+
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+        require_phi_free=True,
+    )
+    # Every single tag in ivn.case_store._FORBIDDEN_IDENTIFIER_TAGS plus separator/suffix variants.
+    probes = sorted(_FORBIDDEN_IDENTIFIER_TAGS) + [
+        "AccessionNumber-TEST",
+        "StudyID-SYN",
+        "StudyDate=20260101",
+        "InstitutionName=ClinicA",
+        "ReferringPhysicianName=DrX",
+        "Performing_Physician_Name",
+        "Operators-Name",
+        "Series_Date",
+        "Acquisition_Date",
+        "Content_Date",
+        "Patient_Address",
+        "Patient_Telephone_Numbers",
+    ]
+    for tag in probes:
+        for payload in (
+            _make_valid_xnav_dict(extra={"nested": {"val": tag}}),
+            _make_valid_xnav_dict(extra={"nested": {tag: "VAL123"}}),
+        ):
+            with pytest.raises(NavExportError) as exc_x:
+                verify_xnav_case_export_integrity(payload, **kw)
+            assert tag not in str(exc_x.value)
+            assert exc_x.value.__cause__ is None
+
+        with pytest.raises(FdiNavIntegrityError) as exc_s:
+            fdi_and_xnav_integrity_summary(case_tag=tag)
+        assert tag not in str(exc_s.value)
+        assert exc_s.value.__cause__ is None
+
+        with pytest.raises(FdiAssignError) as exc_a:
+            _arch_check_clean_str(tag, "probe")
+        assert tag not in str(exc_a.value)
+        assert exc_a.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "f06_str",
+    [
+        "Hòunsfield 850",
+        "bône_dénsity_850",
+        "mật độ xương 850",
+        "mật độ xương",
+        "mat do xuong",
+        "D/2",
+    ],
+)
+def test_47_r4_p2_1_diacritic_folded_f06_and_d_slash_2_blocked_clean_vn_preserved(f06_str: str) -> None:
+    from ivn.fdi_assign import _arch_check_clean_str
+
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+        require_phi_free=True,
+    )
+    for payload in (
+        _make_valid_xnav_dict(extra={"nested": {"val": f06_str}}),
+        _make_valid_xnav_dict(extra={"nested": {f06_str: "clean"}}),
+    ):
+        with pytest.raises(NavExportError) as exc_x:
+            verify_xnav_case_export_integrity(payload, **kw)
+        assert f06_str not in str(exc_x.value)
+        assert exc_x.value.__cause__ is None
+
+    with pytest.raises(FdiNavIntegrityError) as exc_s:
+        fdi_and_xnav_integrity_summary(case_tag=f06_str)
+    assert f06_str not in str(exc_s.value)
+    assert exc_s.value.__cause__ is None
+
+    with pytest.raises(FdiAssignError) as exc_a:
+        _arch_check_clean_str(f06_str, "probe")
+    assert f06_str not in str(exc_a.value)
+    assert exc_a.value.__cause__ is None
+
+    # Clean Vietnamese & technical tags MUST continue passing across all 3 modules!
+    for clean_ok in ("huấn_luyện_mô_hình", "thu_nghiem_1", "chu_vi_1", "IMP-46"):
+        qc_ok = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"note": clean_ok}), **kw)
+        assert qc_ok.status == "PASS" and qc_ok.phi_free is True
+        s_ok = fdi_and_xnav_integrity_summary(xnav_qc=qc_ok, case_tag=clean_ok)
+        assert s_ok["overall_status"] == "PASS" and s_ok["phi_free"] is True
+        assert _arch_check_clean_str(clean_ok, "probe") == clean_ok
+
+
+def test_48_r4_p2_2_sibling_clinical_governance_keys_rejected() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    for bad_approval in (
+        {"review_status": "approved"},
+        {"status": "cleared"},
+        {"approval_state": "approved"},
+        {"provenance": {"review_status": "approved"}},
+        {"requires_doctor_confirmation": False},
+        {"provenance": {"requires_doctor_confirmation": False}},
+    ):
+        qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=bad_approval), **kw)
+        assert qc.status == "FAIL" and qc.schema_passed is False, bad_approval
+        assert "approval_must_be_not_approved" in qc.failure_reasons
+
+    for bad_clinical_text in (
+        {"provenance": {"clinical_label": "CLINICAL USE ONLY"}},
+        {"provenance": {"disclaimer": "APPROVED FOR CLINICAL SURGERY"}},
+        {"note": "APPROVED FOR CLINICAL SURGERY"},
+        {"notice": "CLINICAL USE ONLY"},
+        {"warning": "FOR CLINICAL USE"},
+        {"banner": "CLEARED CLINICAL USE"},
+        {"notes": ["APPROVED FOR CLINICAL SURGERY"]},
+    ):
+        qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=bad_clinical_text), **kw)
+        assert qc.status == "FAIL" and qc.schema_passed is False, bad_clinical_text
+        assert "invalid_clinical_label" in qc.failure_reasons
+
+    # Clean sibling governance values MUST PASS!
+    qc_clean = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(
+            extra={
+                "review_status": "draft_ai",
+                "requires_doctor_confirmation": True,
+                "provenance": {"disclaimer": "RESEARCH ONLY - NOT FOR CLINICAL USE"},
+            }
+        ),
+        **kw,
+    )
+    assert qc_clean.status == "PASS" and qc_clean.schema_passed is True
