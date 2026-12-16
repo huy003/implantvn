@@ -356,32 +356,40 @@ class CrestalPlatformSpec:
         CrestalPlatformSpec.validate(self)
 
     def validate(self) -> None:
-        _check_dataclass_dict(self, _PLATFORM_SPEC_FIELDS, label="platform_spec", expected_type=CrestalPlatformSpec)
-        _check_clean_id(self.site_id, "site_id")
-        if type(self.platform_center_lps) is not tuple or len(self.platform_center_lps) != 3:
-            raise CrestalDepthQCError("platform_center_lps must be a 3-tuple of exact floats")
-        for idx in range(3):
-            _strict_exact_float(self.platform_center_lps[idx], f"platform_center_lps[{idx}]")
-        _assert_scaled_unit_vec3(self.axis_coronal_to_apical_lps, "axis_coronal_to_apical_lps")
-        _strict_exact_float(
-            self.platform_radius_mm,
-            "platform_radius_mm",
-            allow_negative=False,
-            allow_zero=False,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        if type(self.implant_type) is not str or self.implant_type not in VALID_IMPLANT_TYPES:
-            raise CrestalDepthQCError("implant_type must be exact str in {'bone_level', 'tissue_level'}")
-        _strict_exact_float(
-            self.collar_polished_height_mm,
-            "collar_polished_height_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
+        _validate_platform_spec_obj(self)
 
 
 _PLATFORM_SPEC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(CrestalPlatformSpec))
+
+
+def _validate_platform_spec_obj(spec: Any) -> Dict[str, Any]:
+    """Module-private monkeypatch-proof validator for :class:`CrestalPlatformSpec`."""
+    raw = _check_dataclass_dict(spec, _PLATFORM_SPEC_FIELDS, label="platform_spec", expected_type=CrestalPlatformSpec)
+    _check_clean_id(raw["site_id"], "site_id")
+    plat = raw["platform_center_lps"]
+    if type(plat) is not tuple or len(plat) != 3:
+        raise CrestalDepthQCError("platform_center_lps must be a 3-tuple of exact floats")
+    for idx in range(3):
+        _strict_exact_float(plat[idx], f"platform_center_lps[{idx}]")
+    _assert_scaled_unit_vec3(raw["axis_coronal_to_apical_lps"], "axis_coronal_to_apical_lps")
+    _strict_exact_float(
+        raw["platform_radius_mm"],
+        "platform_radius_mm",
+        allow_negative=False,
+        allow_zero=False,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    imp_type = raw["implant_type"]
+    if type(imp_type) is not str or imp_type not in VALID_IMPLANT_TYPES:
+        raise CrestalDepthQCError("implant_type must be exact str in {'bone_level', 'tissue_level'}")
+    _strict_exact_float(
+        raw["collar_polished_height_mm"],
+        "collar_polished_height_mm",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    return raw
 
 
 @dataclass(frozen=True)
@@ -451,54 +459,60 @@ class CrestalDepthThresholds:
         CrestalDepthThresholds.validate(self)
 
     def validate(self) -> None:
-        _check_dataclass_dict(self, _THRESHOLDS_FIELDS, label="thresholds", expected_type=CrestalDepthThresholds)
-        min_d = _strict_exact_float(
-            self.min_subcrestal_depth_mm,
-            "min_subcrestal_depth_mm",
-            allow_negative=True,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        max_d = _strict_exact_float(
-            self.max_subcrestal_depth_mm,
-            "max_subcrestal_depth_mm",
-            allow_negative=True,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        if max_d < min_d:
-            raise CrestalDepthQCError("max_subcrestal_depth_mm < min_subcrestal_depth_mm")
-        _strict_exact_float(
-            self.max_crestal_exposure_mm,
-            "max_crestal_exposure_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        _strict_exact_float(
-            self.max_circumferential_slope_delta_mm,
-            "max_circumferential_slope_delta_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        _strict_exact_float(
-            self.min_supracrestal_soft_tissue_mm,
-            "min_supracrestal_soft_tissue_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
-        _strict_exact_float(
-            self.max_bone_profiler_overhang_mm,
-            "max_bone_profiler_overhang_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_RADIUS_MM,
-        )
+        _validate_thresholds_obj(self)
 
 
 _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(CrestalDepthThresholds))
+
+
+def _validate_thresholds_obj(thr: Any) -> Dict[str, Any]:
+    """Module-private monkeypatch-proof validator for :class:`CrestalDepthThresholds`."""
+    raw = _check_dataclass_dict(thr, _THRESHOLDS_FIELDS, label="thresholds", expected_type=CrestalDepthThresholds)
+    min_d = _strict_exact_float(
+        raw["min_subcrestal_depth_mm"],
+        "min_subcrestal_depth_mm",
+        allow_negative=True,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    max_d = _strict_exact_float(
+        raw["max_subcrestal_depth_mm"],
+        "max_subcrestal_depth_mm",
+        allow_negative=True,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    if max_d < min_d:
+        raise CrestalDepthQCError("max_subcrestal_depth_mm < min_subcrestal_depth_mm")
+    _strict_exact_float(
+        raw["max_crestal_exposure_mm"],
+        "max_crestal_exposure_mm",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    _strict_exact_float(
+        raw["max_circumferential_slope_delta_mm"],
+        "max_circumferential_slope_delta_mm",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    _strict_exact_float(
+        raw["min_supracrestal_soft_tissue_mm"],
+        "min_supracrestal_soft_tissue_mm",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    _strict_exact_float(
+        raw["max_bone_profiler_overhang_mm"],
+        "max_bone_profiler_overhang_mm",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_RADIUS_MM,
+    )
+    return raw
 
 
 def _evaluate_clinical_reasons(
@@ -612,13 +626,7 @@ class CrestalPlatformDepthQC:
             max_abs=_MAX_RADIUS_MM,
         )
 
-        _check_dataclass_dict(
-            self.thresholds,
-            _THRESHOLDS_FIELDS,
-            label="thresholds",
-            expected_type=CrestalDepthThresholds,
-        )
-        CrestalDepthThresholds.validate(self.thresholds)
+        _validate_thresholds_obj(self.thresholds)
 
         n_crest = _strict_exact_int(self.n_crest_triangles_hit, "n_crest_triangles_hit", min_value=0)
         cov = _strict_exact_float(
@@ -1026,7 +1034,7 @@ def _segment_circle_roots_stable(
     # Closest point on infinite line to origin: t_s = -(P . u) along unit direction u.
     s_mid = -(px * ux + py * uy)
     d_perp = abs(px * uy - py * ux)
-    tol_r = 1e-12 * max(1.0, radius)
+    tol_r = min(1e-12 * max(1.0, radius), 1e-6 * radius)
     if d_perp > radius + tol_r:
         return []
     if d_perp >= radius:
@@ -1039,7 +1047,7 @@ def _segment_circle_roots_stable(
     for t in (t1, t2):
         if -1e-12 <= t <= 1.0 + 1e-12:
             tc = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-            if not any(abs(tc - r) <= 1e-12 for r in roots):
+            if not any(abs(tc - r) <= 1e-14 for r in roots):
                 roots.append(tc)
     roots.sort()
     return roots
@@ -1170,7 +1178,21 @@ def _merge_arc_union_rad(intervals: List[Tuple[float, float]]) -> float:
     return total
 
 
-def _intersect_triangle_with_circle_exact(
+# Arc record for 1D exact upper-envelope resolution over [0, 2*pi):
+# (a, b, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v)
+_ArcPiece = Tuple[
+    float, float, int,
+    float, float, float,
+    float, float, float,
+    float, float, float,
+    float, float, float,
+]
+# Vertical/ultra-steep hit record: (angle_0_2pi, h_lo, h_hi, tri_id)
+_VertHit = Tuple[float, float, float, int]
+
+
+def _extract_triangle_circle_pieces(
+    tri_id: int,
     u0: float,
     v0: float,
     h0: float,
@@ -1181,11 +1203,12 @@ def _intersect_triangle_with_circle_exact(
     v2: float,
     h2: float,
     radius: float,
-) -> Optional[Tuple[float, float, List[Tuple[float, float]], float, float]]:
-    """Exact continuous intersection of 3D triangle with circular perimeter cylinder ``u^2 + v^2 == radius^2``.
+) -> Tuple[List[_ArcPiece], List[_VertHit]]:
+    """Extract exact continuous circle-perimeter arc pieces and/or near-vertical hits on ``r == radius``.
 
-    Returns ``(h_min, h_max, arc_intervals_0_2pi, total_arc_rad, integral_h_dtheta)`` or ``None``
-    when the triangle does not intersect the perimeter circle (rejecting single-point exterior grazing).
+    Closes BOTH the tiny-radius ``inner_margin`` underflow (strictly relative ``radius * (1 - 1e-9)``)
+    and the near-vertical wall dead zone between Case 1 (``cos_tilt <= 1e-9``) and Case 2
+    (``dtheta`` down to ``1e-14``, plus exact edge-hit fallback when steep crossings merge).
     """
     du1, dv1, dh1 = u1 - u0, v1 - v0, h1 - h0
     du2, dv2, dh2 = u2 - u0, v2 - v0, h2 - h0
@@ -1194,16 +1217,16 @@ def _intersect_triangle_with_circle_exact(
     det2 = du1 * dv2 - dv1 * du2
     n_len = math.hypot(nx, ny, det2)
     if not math.isfinite(n_len) or n_len <= 2.0 * _DEGEN_AREA_TOL:
-        return None
+        return [], []
 
     cos_tilt = abs(det2) / n_len
-    inner_margin = radius - 1e-9 * max(1.0, radius)
+    inner_margin = radius * (1.0 - 1e-9)
     # By strict convexity of the disk D_radius, any triangle with a non-degenerate arc or interior
     # chord crossing S^1_radius MUST contain a point strictly inside r < radius. Rejecting triangles
     # with min_dist >= inner_margin eliminates SE(3) 1000 mm tangent-grazing sqrt(delta/R) artifacts
-    # uniformly for all radii.
+    # uniformly for all radii (including ultra-tiny radii 0 < radius <= 1e-9).
     if _tri_min_dist_origin(u0, v0, u1, v1, u2, v2, det2) >= inner_margin:
-        return None
+        return [], []
 
     verts = ((u0, v0, h0), (u1, v1, h1), (u2, v2, h2))
     edges = ((verts[0], verts[1]), (verts[1], verts[2]), (verts[2], verts[0]))
@@ -1217,30 +1240,49 @@ def _intersect_triangle_with_circle_exact(
             ih = ah if t == 0.0 else (bh if t == 1.0 else ah + t * (bh - ah))
             edge_hits.append((math.atan2(iy, ix), ih))
 
+    def _pack_vertical_hits(hits: List[Tuple[float, float]]) -> List[_VertHit]:
+        if not hits:
+            return []
+        hs = sorted((ang % _TWO_PI, hv) for ang, hv in hits)
+        grouped: List[_VertHit] = []
+        ang_g_tol = 1e-9
+        cur_ang, cur_lo, cur_hi = hs[0][0], hs[0][1], hs[0][1]
+        for ang, hv in hs[1:]:
+            if abs(ang - cur_ang) <= ang_g_tol:
+                if hv < cur_lo:
+                    cur_lo = hv
+                if hv > cur_hi:
+                    cur_hi = hv
+            else:
+                grouped.append((cur_ang, cur_lo, cur_hi, tri_id))
+                cur_ang, cur_lo, cur_hi = ang, hv, hv
+        grouped.append((cur_ang, cur_lo, cur_hi, tri_id))
+        if len(grouped) >= 2 and abs((grouped[0][0] + _TWO_PI) - grouped[-1][0]) <= ang_g_tol:
+            g0 = grouped[0]
+            gl = grouped[-1]
+            grouped[0] = (g0[0], min(g0[1], gl[1]), max(g0[2], gl[2]), tri_id)
+            grouped.pop()
+        return grouped
+
     # Case 1: Pure or near-vertical triangle (no division by det2).
     if cos_tilt <= 1e-9 or abs(det2) <= 1e-12 * max(1.0, du1 * du1 + dv1 * dv1, du2 * du2 + dv2 * dv2):
-        # Include any vertex lying right on the perimeter circle (e.g. vertical edge on cylinder).
-        tol_r = 1e-9 * max(1.0, radius)
+        tol_r = 1e-9 * radius
         for vx, vy, vh in verts:
             if abs(math.hypot(vx, vy) - radius) <= tol_r:
                 edge_hits.append((math.atan2(vy, vx), vh))
-        if not edge_hits:
-            return None
-        hs = [h for _, h in edge_hits]
-        return min(hs), max(hs), [], 0.0, 0.0
+        return [], _pack_vertical_hits(edge_hits)
 
     # Case 2: Non-vertical triangle — exact affine h(u, v) = g_u * u + g_v * v + h_const.
     inv_det2 = 1.0 / det2
     g_u = (dh1 * dv2 - dh2 * dv1) * inv_det2
     g_v = (du1 * dh2 - du2 * dh1) * inv_det2
-    g_norm = math.hypot(g_u, g_v)
 
     # Group/deduplicate edge-circle intersection angles on [-pi, pi) (keeping min/max h if coincident).
     edge_hits.sort(key=lambda item: item[0])
     unique_ang: List[float] = []
     unique_h_lo: List[float] = []
     unique_h_hi: List[float] = []
-    ang_tol = 1e-11
+    ang_tol = 1e-13
     for ang, hv in edge_hits:
         if unique_ang and abs(ang - unique_ang[-1]) <= ang_tol:
             if hv < unique_h_lo[-1]:
@@ -1266,82 +1308,375 @@ def _intersect_triangle_with_circle_exact(
         if _point_in_tri_2d(radius, 0.0, u0, v0, u1, v1, u2, v2, det2, tol=1e-10) and _point_in_tri_2d(
             -radius, 0.0, u0, v0, u1, v1, u2, v2, det2, tol=1e-10
         ):
-            h_ctr = _h_bary_clamped(0.0, 0.0, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2)
-            if g_norm > 1e-15:
-                inv_g = radius / g_norm
-                h_neg = _h_bary_clamped(
-                    -g_u * inv_g, -g_v * inv_g, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2
-                )
-                h_pos = _h_bary_clamped(
-                    g_u * inv_g, g_v * inv_g, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2
-                )
-                tri_h_min = min(h_neg, h_pos)
-                tri_h_max = max(h_neg, h_pos)
-            else:
-                tri_h_min = h_ctr
-                tri_h_max = h_ctr
-            return tri_h_min, tri_h_max, [(0.0, _TWO_PI)], _TWO_PI, _TWO_PI * h_ctr
-        return None
+            return [
+                (0.0, _TWO_PI, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v)
+            ], []
+        return [], []
 
     # Subcase 2b: Partition S^1_R into m open arcs and test each arc midpoint in T_2D.
     m = len(unique_ang)
-    theta_pos = math.atan2(g_v, g_u) if g_norm > 1e-15 else 0.0
-    theta_neg = math.atan2(-g_v, -g_u) if g_norm > 1e-15 else 0.0
-
-    cand_h: List[float] = []
-    arc_intervals: List[Tuple[float, float]] = []
-    total_arc = 0.0
-    total_int_h = 0.0
+    pieces: List[_ArcPiece] = []
+    tiny_steep_hits: List[Tuple[float, float]] = []
 
     for k in range(m):
         ta = unique_ang[k]
         nxt = (k + 1) % m
         tb = unique_ang[nxt] if nxt > 0 else unique_ang[0] + _TWO_PI
         dtheta = tb - ta
-        if dtheta <= 1e-9:
-            continue
-
         t_mid = 0.5 * (ta + tb)
         mx = radius * math.cos(t_mid)
         my = radius * math.sin(t_mid)
         if not _point_in_tri_2d(mx, my, u0, v0, u1, v1, u2, v2, det2, tol=1e-10):
             continue
 
-        # Accepted continuous arc [ta, tb] inside T_2D!
-        h_a_lo, h_a_hi = unique_h_lo[k], unique_h_hi[k]
-        h_b_lo, h_b_hi = unique_h_lo[nxt], unique_h_hi[nxt]
-        arc_hs = [h_a_lo, h_a_hi, h_b_lo, h_b_hi]
+        if dtheta <= 1e-14:
+            tiny_steep_hits.append((ta, unique_h_lo[k]))
+            tiny_steep_hits.append((ta, unique_h_hi[k]))
+            tiny_steep_hits.append((tb, unique_h_lo[nxt]))
+            tiny_steep_hits.append((tb, unique_h_hi[nxt]))
+            continue
 
-        if g_norm > 1e-15:
-            for phi in (theta_pos, theta_neg):
-                rel_phi = (phi - ta) % _TWO_PI
-                if 1e-12 < rel_phi < dtheta - 1e-12:
-                    ex = radius * math.cos(phi)
-                    ey = radius * math.sin(phi)
-                    arc_hs.append(_h_bary_clamped(ex, ey, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2))
+        for sa, sb in _split_arc_to_0_2pi(ta, tb):
+            if sb - sa > 1e-14:
+                pieces.append((sa, sb, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v))
 
-        arc_min = min(arc_hs)
-        arc_max = max(arc_hs)
-        cand_h.append(arc_min)
-        cand_h.append(arc_max)
+    if pieces:
+        return pieces, []
 
-        # Cancellation-free exact arc integral of affine h(theta) over [ta, tb].
-        h_mid = _h_bary_clamped(mx, my, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2)
-        half_dt = 0.5 * dtheta
-        one_minus_sinc = 1.0 - _sinc(half_dt)
-        arc_mean = h_mid - one_minus_sinc * (g_u * mx + g_v * my)
-        if arc_mean < arc_min:
-            arc_mean = arc_min
-        elif arc_mean > arc_max:
-            arc_mean = arc_max
+    # Near-vertical fallback: if crossings merged within ang_tol (distinct h span) or fell below 1e-14 rad,
+    # never drop a real steep-wall crossing!
+    if tiny_steep_hits:
+        return [], _pack_vertical_hits(tiny_steep_hits)
+    for k in range(m):
+        if unique_h_hi[k] - unique_h_lo[k] > 1e-15:
+            tiny_steep_hits.append((unique_ang[k], unique_h_lo[k]))
+            tiny_steep_hits.append((unique_ang[k], unique_h_hi[k]))
+    if tiny_steep_hits:
+        return [], _pack_vertical_hits(tiny_steep_hits)
+    return [], []
 
-        arc_intervals.extend(_split_arc_to_0_2pi(ta, tb))
-        total_arc += dtheta
-        total_int_h += dtheta * arc_mean
 
-    if not cand_h:
-        return None
-    return min(cand_h), max(cand_h), arc_intervals, total_arc, total_int_h
+def _resolve_crest_upper_envelope(
+    pieces: List[_ArcPiece],
+    vert_hits: List[_VertHit],
+    radius: float,
+) -> Tuple[int, float, float, float, float]:
+    """Exact 1D upper-envelope ``h_crest(theta) = max_i h_i(theta)`` over ``S^1_R = [0, 2*pi)``.
+
+    Resolves multi-layer occlusion (e.g., intact alveolar crest over lingual undercut / basal flare or
+    sinus roof) without double-counting overlapping azimuths in ``mean_subcrestal_depth_mm``.
+    Returns ``(n_crest_triangles_hit, coverage_fraction, min_h, mean_h, max_h)``.
+    """
+    hit_tri_ids: set[int] = set()
+    global_h_min = float("inf")
+    global_h_max = float("-inf")
+    env_total_arc = 0.0
+    env_total_h_int = 0.0
+
+    # Sort arcs by start angle so pairwise overlap search is O(N) on single-layer rims.
+    sorted_pieces = sorted(pieces, key=lambda item: (item[0], item[1]))
+    n_p = len(sorted_pieces)
+
+    if n_p > 0:
+        events: List[float] = []
+        for p in sorted_pieces:
+            events.append(p[0])
+            events.append(p[1])
+
+        # Exact pairwise intersection angles where h_p(theta) == h_q(theta) on overlapping arcs.
+        for i in range(n_p):
+            p = sorted_pieces[i]
+            pa, pb = p[0], p[1]
+            gu_p, gv_p = p[13], p[14]
+            for j in range(i + 1, n_p):
+                q = sorted_pieces[j]
+                qa, qb = q[0], q[1]
+                if qa >= pb - 1e-14:
+                    break
+                lo = pa if pa > qa else qa
+                hi = pb if pb < qb else qb
+                if hi - lo <= 1e-14:
+                    continue
+                tm = 0.5 * (lo + hi)
+                mx = radius * math.cos(tm)
+                my = radius * math.sin(tm)
+                hp_m = _h_bary_clamped(mx, my, p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12])
+                hq_m = _h_bary_clamped(mx, my, q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12])
+                cp = hp_m - (gu_p * mx + gv_p * my)
+                cq = hq_m - (q[13] * mx + q[14] * my)
+                dA = (gu_p - q[13]) * radius
+                dB = (gv_p - q[14]) * radius
+                dC = cp - cq
+                mag = math.hypot(dA, dB)
+                if mag > 1e-15 and abs(dC) <= mag * (1.0 + 1e-12):
+                    ratio = -dC / mag
+                    if ratio < -1.0:
+                        ratio = -1.0
+                    elif ratio > 1.0:
+                        ratio = 1.0
+                    phi = math.atan2(dB, dA)
+                    alpha = math.acos(ratio)
+                    for r_ang in ((phi + alpha) % _TWO_PI, (phi - alpha) % _TWO_PI):
+                        if lo + 1e-14 < r_ang < hi - 1e-14:
+                            events.append(r_ang)
+
+        events.sort()
+        uniq_ev: List[float] = [events[0]]
+        for ev in events[1:]:
+            if ev - uniq_ev[-1] > 1e-15:
+                uniq_ev.append(ev)
+
+        # Sweep disjoint elementary intervals [e_k, e_{k+1}] and integrate the unique upper winner.
+        active_start = 0
+        for k in range(len(uniq_ev) - 1):
+            ea = uniq_ev[k]
+            eb = uniq_ev[k + 1]
+            dtheta = eb - ea
+            if dtheta <= 1e-14:
+                continue
+            t_mid = 0.5 * (ea + eb)
+            mx = radius * math.cos(t_mid)
+            my = radius * math.sin(t_mid)
+
+            while active_start < n_p and sorted_pieces[active_start][1] < ea:
+                active_start += 1
+
+            best_p: Optional[_ArcPiece] = None
+            best_h_mid = float("-inf")
+            for idx in range(active_start, n_p):
+                p = sorted_pieces[idx]
+                if p[0] > t_mid:
+                    break
+                if p[1] < t_mid:
+                    continue
+                hp_mid = _h_bary_clamped(mx, my, p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12])
+                if hp_mid > best_h_mid:
+                    best_h_mid = hp_mid
+                    best_p = p
+
+            if best_p is None:
+                continue
+
+            ax = radius * math.cos(ea)
+            ay = radius * math.sin(ea)
+            bx = radius * math.cos(eb)
+            by = radius * math.sin(eb)
+            ha = _h_bary_clamped(
+                ax, ay, best_p[3], best_p[4], best_p[5], best_p[6], best_p[7], best_p[8],
+                best_p[9], best_p[10], best_p[11], best_p[12],
+            )
+            hb = _h_bary_clamped(
+                bx, by, best_p[3], best_p[4], best_p[5], best_p[6], best_p[7], best_p[8],
+                best_p[9], best_p[10], best_p[11], best_p[12],
+            )
+            sub_hs = [ha, hb, best_h_mid]
+            gu_b, gv_b = best_p[13], best_p[14]
+            g_norm = math.hypot(gu_b, gv_b)
+            if g_norm > 1e-15:
+                for phi_ex in (math.atan2(gv_b, gu_b) % _TWO_PI, math.atan2(-gv_b, -gu_b) % _TWO_PI):
+                    if ea + 1e-14 < phi_ex < eb - 1e-14:
+                        ex = radius * math.cos(phi_ex)
+                        ey = radius * math.sin(phi_ex)
+                        sub_hs.append(
+                            _h_bary_clamped(
+                                ex, ey, best_p[3], best_p[4], best_p[5], best_p[6], best_p[7], best_p[8],
+                                best_p[9], best_p[10], best_p[11], best_p[12],
+                            )
+                        )
+
+            sub_min = min(sub_hs)
+            sub_max = max(sub_hs)
+            if sub_min < global_h_min:
+                global_h_min = sub_min
+            if sub_max > global_h_max:
+                global_h_max = sub_max
+
+            one_minus_sinc = 1.0 - _sinc(0.5 * dtheta)
+            arc_mean = best_h_mid - one_minus_sinc * (gu_b * mx + gv_b * my)
+            if arc_mean < sub_min:
+                arc_mean = sub_min
+            elif arc_mean > sub_max:
+                arc_mean = sub_max
+
+            env_total_arc += dtheta
+            env_total_h_int += dtheta * arc_mean
+            hit_tri_ids.add(best_p[2])
+
+    # Include unoccluded vertical / ultra-steep wall hits (discarding any buried beneath an upper roof,
+    # checking both sides (ang - eps, ang + eps) mod 2*pi for full SE(3) invariance across the 0/2*pi seam).
+    def _roof_height_at(theta_q: float) -> Optional[float]:
+        qx = radius * math.cos(theta_q)
+        qy = radius * math.sin(theta_q)
+        best_h: Optional[float] = None
+        for p in sorted_pieces:
+            if p[0] > theta_q:
+                break
+            if p[1] >= theta_q:
+                hp = _h_bary_clamped(qx, qy, p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12])
+                if best_h is None or hp > best_h:
+                    best_h = hp
+        return best_h
+
+    fallback_vert_hs: List[float] = []
+    for ang, h_lo, h_hi, tid in vert_hits:
+        occluded = False
+        if n_p > 0:
+            h_minus = _roof_height_at((ang - 1e-9) % _TWO_PI)
+            h_plus = _roof_height_at((ang + 1e-9) % _TWO_PI)
+            if (
+                h_minus is not None
+                and h_plus is not None
+                and h_minus > h_hi + 1e-9
+                and h_plus > h_hi + 1e-9
+            ):
+                occluded = True
+        if occluded:
+            continue
+        hit_tri_ids.add(tid)
+        if h_lo < global_h_min:
+            global_h_min = h_lo
+        if h_hi > global_h_max:
+            global_h_max = h_hi
+        fallback_vert_hs.append(0.5 * (h_lo + h_hi))
+
+    n_hit = len(hit_tri_ids)
+    if n_hit == 0:
+        return 0, 0.0, 0.0, 0.0, 0.0
+
+    cov_frac = min(1.0, max(0.0, env_total_arc / _TWO_PI))
+    if env_total_arc > 0.0:
+        mean_h = env_total_h_int / env_total_arc
+    elif fallback_vert_hs:
+        mean_h = sum(fallback_vert_hs) / float(len(fallback_vert_hs))
+    else:
+        mean_h = global_h_min
+    if mean_h < global_h_min:
+        mean_h = global_h_min
+    elif mean_h > global_h_max:
+        mean_h = global_h_max
+    return n_hit, cov_frac, global_h_min, mean_h, global_h_max
+
+
+def _poly_area_2d(poly: Sequence[Tuple[float, float]]) -> float:
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    x0, y0 = poly[0]
+    for i in range(1, n - 1):
+        x1, y1 = poly[i]
+        x2, y2 = poly[i + 1]
+        acc += (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    return 0.5 * abs(acc)
+
+
+def _clip_poly_halfplane(
+    poly: Sequence[Tuple[float, float]],
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    *,
+    keep_left: bool,
+    eps_len: float = 1e-14,
+) -> List[Tuple[float, float]]:
+    """Exact Sutherland-Hodgman clip of a 2D convex polygon against directed line ``A -> B``."""
+    n = len(poly)
+    if n < 3:
+        return []
+    dx = bx - ax
+    dy = by - ay
+    elen = math.hypot(dx, dy)
+    if elen <= eps_len:
+        return list(poly)
+    inv_l = 1.0 / elen
+    sign = 1.0 if keep_left else -1.0
+
+    out: List[Tuple[float, float]] = []
+    px, py = poly[-1]
+    sp = sign * ((dx * (py - ay) - dy * (px - ax)) * inv_l)
+    in_p = sp >= -eps_len
+
+    for cx, cy in poly:
+        sc = sign * ((dx * (cy - ay) - dy * (cx - ax)) * inv_l)
+        in_c = sc >= -eps_len
+        if in_c:
+            if not in_p:
+                denom = sp - sc
+                t = 0.0 if abs(denom) <= 1e-30 else max(0.0, min(1.0, sp / denom))
+                ix = px + t * (cx - px)
+                iy = py + t * (cy - py)
+                if not out or math.hypot(ix - out[-1][0], iy - out[-1][1]) > eps_len:
+                    out.append((ix, iy))
+            if not out or math.hypot(cx - out[-1][0], cy - out[-1][1]) > eps_len:
+                out.append((cx, cy))
+        elif in_p:
+            denom = sp - sc
+            t = 0.0 if abs(denom) <= 1e-30 else max(0.0, min(1.0, sp / denom))
+            ix = px + t * (cx - px)
+            iy = py + t * (cy - py)
+            if not out or math.hypot(ix - out[-1][0], iy - out[-1][1]) > eps_len:
+                out.append((ix, iy))
+        px, py, sp, in_p = cx, cy, sc, in_c
+
+    if len(out) >= 2 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) <= eps_len:
+        out.pop()
+    return out
+
+
+def _intersect_convex_with_ccw_tri(
+    poly: Sequence[Tuple[float, float]],
+    t0: Tuple[float, float],
+    t1: Tuple[float, float],
+    t2: Tuple[float, float],
+    eps_len: float = 1e-14,
+) -> List[Tuple[float, float]]:
+    cur: List[Tuple[float, float]] = list(poly)
+    for (ax, ay), (bx, by) in ((t0, t1), (t1, t2), (t2, t0)):
+        cur = _clip_poly_halfplane(cur, ax, ay, bx, by, keep_left=True, eps_len=eps_len)
+        if len(cur) < 3:
+            return []
+    return cur
+
+
+def _subtract_ccw_tri_from_convex(
+    poly: Sequence[Tuple[float, float]],
+    t0: Tuple[float, float],
+    t1: Tuple[float, float],
+    t2: Tuple[float, float],
+    area_eps: float,
+    eps_len: float = 1e-14,
+) -> List[List[Tuple[float, float]]]:
+    """Exact disjoint convex partition of ``poly \\ T`` (at most 3 convex pieces)."""
+    rem: List[Tuple[float, float]] = list(poly)
+    out: List[List[Tuple[float, float]]] = []
+    for (ax, ay), (bx, by) in ((t0, t1), (t1, t2), (t2, t0)):
+        if len(rem) < 3:
+            break
+        outside = _clip_poly_halfplane(rem, ax, ay, bx, by, keep_left=False, eps_len=eps_len)
+        if len(outside) >= 3 and _poly_area_2d(outside) > area_eps:
+            out.append(outside)
+        rem = _clip_poly_halfplane(rem, ax, ay, bx, by, keep_left=True, eps_len=eps_len)
+    return out
+
+
+def _clip_poly_to_square(
+    poly: Sequence[Tuple[float, float]],
+    half: float,
+    eps_len: float = 1e-14,
+) -> List[Tuple[float, float]]:
+    cur: List[Tuple[float, float]] = list(poly)
+    box_edges = (
+        ((-half, -half), (half, -half)),
+        ((half, -half), (half, half)),
+        ((half, half), (-half, half)),
+        ((-half, half), (-half, -half)),
+    )
+    for (ax, ay), (bx, by) in box_edges:
+        cur = _clip_poly_halfplane(cur, ax, ay, bx, by, keep_left=True, eps_len=eps_len)
+        if len(cur) < 3:
+            return []
+    return cur
 
 
 def _min_height_triangle_in_disk_exact(
@@ -1358,7 +1693,8 @@ def _min_height_triangle_in_disk_exact(
 ) -> Optional[float]:
     """Exact continuous minimum axial height ``h`` of 3D triangle over closed platform disk ``u^2 + v^2 <= radius^2``.
 
-    Rejects exterior single-point tangent grazing consistently across ``SE(3) 1000 mm`` poses.
+    Rejects exterior single-point tangent grazing consistently across ``SE(3) 1000 mm`` poses and
+    preserves strictly positive ``inner_margin`` for all ``radius > 0``.
     """
     du1, dv1, dh1 = u1 - u0, v1 - v0, h1 - h0
     du2, dv2, dh2 = u2 - u0, v2 - v0, h2 - h0
@@ -1369,12 +1705,12 @@ def _min_height_triangle_in_disk_exact(
     if not math.isfinite(n_len) or n_len <= 2.0 * _DEGEN_AREA_TOL:
         return None
 
-    inner_margin = radius - 1e-9 * max(1.0, radius)
+    inner_margin = radius * (1.0 - 1e-9)
     if _tri_min_dist_origin(u0, v0, u1, v1, u2, v2, det2) >= inner_margin:
         return None
 
     r2 = radius * radius
-    tol_r2 = r2 + 1e-12 * max(1.0, r2)
+    tol_r2 = r2 * (1.0 + 1e-12)
     verts = ((u0, v0, h0), (u1, v1, h1), (u2, v2, h2))
     edges = ((verts[0], verts[1]), (verts[1], verts[2]), (verts[2], verts[0]))
 
@@ -1409,6 +1745,146 @@ def _min_height_triangle_in_disk_exact(
     return min(cand_h)
 
 
+def _evaluate_mucosa_upper_envelope_min(
+    nonvert_tris: List[Tuple[float, float, float, float, float, float, float, float, float, float, float]],
+    vert_hits: List[Tuple[float, float, float, float, float, float, float, float, float, float]],
+    radius: float,
+) -> Tuple[int, Optional[float]]:
+    """Exact 2D upper-envelope minimum oral mucosa height over ``D_R`` (eliminating occluded sub-layers).
+
+    Each item in ``nonvert_tris`` is ``(u0, v0, h0, u1, v1, h1, u2, v2, h2, det2, tri_min)`` with
+    vertices already oriented CCW in ``(u, v)`` (``det2 > 0``).
+    """
+    n_nv = len(nonvert_tris)
+    area_eps = 1e-15 * (radius * radius)
+    eps_len = min(1e-14, 1e-6 * radius)
+    box_half = radius * (1.0 + 1e-6)
+
+    # Precompute 2D AABBs clipped to the platform disk bounding box.
+    aabbs: List[Tuple[float, float, float, float]] = []
+    for t in nonvert_tris:
+        u_lo = max(-box_half, min(t[0], t[3], t[6]))
+        u_hi = min(box_half, max(t[0], t[3], t[6]))
+        v_lo = max(-box_half, min(t[1], t[4], t[7]))
+        v_hi = min(box_half, max(t[1], t[4], t[7]))
+        aabbs.append((u_lo, u_hi, v_lo, v_hi))
+
+    occluders: List[List[int]] = [[] for _ in range(n_nv)]
+    for i in range(n_nv):
+        ti = nonvert_tris[i]
+        ai = aabbs[i]
+        poly_i = ((ti[0], ti[1]), (ti[3], ti[4]), (ti[6], ti[7]))
+        inv_di = 1.0 / ti[9]
+        for j in range(i + 1, n_nv):
+            aj = aabbs[j]
+            if ai[1] < aj[0] or aj[1] < ai[0] or ai[3] < aj[2] or aj[3] < ai[2]:
+                continue
+            tj = nonvert_tris[j]
+            ov = _intersect_convex_with_ccw_tri(
+                poly_i, (tj[0], tj[1]), (tj[3], tj[4]), (tj[6], tj[7]), eps_len=eps_len
+            )
+            if len(ov) < 3 or _poly_area_2d(ov) <= area_eps:
+                continue
+            ov_box = _clip_poly_to_square(ov, box_half, eps_len=eps_len)
+            if len(ov_box) < 3 or _poly_area_2d(ov_box) <= area_eps:
+                continue
+            qu = sum(pt[0] for pt in ov_box) / float(len(ov_box))
+            qv = sum(pt[1] for pt in ov_box) / float(len(ov_box))
+            hi_q = _h_bary_clamped(qu, qv, ti[0], ti[1], ti[2], ti[3], ti[4], ti[5], ti[6], ti[7], ti[8], inv_di)
+            hj_q = _h_bary_clamped(qu, qv, tj[0], tj[1], tj[2], tj[3], tj[4], tj[5], tj[6], tj[7], tj[8], 1.0 / tj[9])
+            if hj_q > hi_q + 1e-11:
+                occluders[i].append(j)
+            elif hi_q > hj_q + 1e-11:
+                occluders[j].append(i)
+
+    n_hit = 0
+    min_h = float("inf")
+    for i, ti in enumerate(nonvert_tris):
+        if not occluders[i]:
+            n_hit += 1
+            if ti[10] < min_h:
+                min_h = ti[10]
+            continue
+
+        vis_polys: List[List[Tuple[float, float]]] = [
+            _clip_poly_to_square(((ti[0], ti[1]), (ti[3], ti[4]), (ti[6], ti[7])), box_half, eps_len=eps_len)
+        ]
+        vis_polys = [p for p in vis_polys if len(p) >= 3 and _poly_area_2d(p) > area_eps]
+        for j in occluders[i]:
+            if not vis_polys:
+                break
+            tj = nonvert_tris[j]
+            t0, t1, t2 = (tj[0], tj[1]), (tj[3], tj[4]), (tj[6], tj[7])
+            next_polys: List[List[Tuple[float, float]]] = []
+            for vp in vis_polys:
+                next_polys.extend(_subtract_ccw_tri_from_convex(vp, t0, t1, t2, area_eps, eps_len=eps_len))
+            vis_polys = next_polys
+
+        if not vis_polys:
+            continue
+
+        inv_di = 1.0 / ti[9]
+        tri_vis_min = float("inf")
+        tri_any_vis = False
+        for vp in vis_polys:
+            p0 = vp[0]
+            h_p0 = _h_bary_clamped(p0[0], p0[1], ti[0], ti[1], ti[2], ti[3], ti[4], ti[5], ti[6], ti[7], ti[8], inv_di)
+            for m in range(1, len(vp) - 1):
+                p1, p2 = vp[m], vp[m + 1]
+                h_p1 = _h_bary_clamped(p1[0], p1[1], ti[0], ti[1], ti[2], ti[3], ti[4], ti[5], ti[6], ti[7], ti[8], inv_di)
+                h_p2 = _h_bary_clamped(p2[0], p2[1], ti[0], ti[1], ti[2], ti[3], ti[4], ti[5], ti[6], ti[7], ti[8], inv_di)
+                sub_min = _min_height_triangle_in_disk_exact(
+                    p0[0], p0[1], h_p0, p1[0], p1[1], h_p1, p2[0], p2[1], h_p2, radius
+                )
+                if sub_min is not None:
+                    tri_any_vis = True
+                    if sub_min < tri_vis_min:
+                        tri_vis_min = sub_min
+        if tri_any_vis:
+            n_hit += 1
+            if tri_vis_min < min_h:
+                min_h = tri_vis_min
+
+    # Include unoccluded open vertical mucosa walls.
+    for u0, v0, h0, u1, v1, h1, u2, v2, h2, v_min in vert_hits:
+        v_max = max(h0, h1, h2)
+        # Check if the centroid of the vertical wall's disk intersection is strictly buried below an upper layer.
+        r2 = radius * radius
+        pts_in: List[Tuple[float, float]] = []
+        for ux, vx in ((u0, v0), (u1, v1), (u2, v2)):
+            if ux * ux + vx * vx <= r2 * (1.0 + 1e-12):
+                pts_in.append((ux, vx))
+        for (ax, ay), (bx, by) in (((u0, v0), (u1, v1)), ((u1, v1), (u2, v2)), ((u2, v2), (u0, v0))):
+            for t in _segment_circle_roots_stable(ax, ay, bx, by, radius):
+                pts_in.append((ax + t * (bx - ax), ay + t * (by - ay)))
+        occluded_v = False
+        if pts_in and n_nv > 0:
+            all_covered = True
+            for px, py in pts_in:
+                covered_pt = False
+                for tj in nonvert_tris:
+                    if _point_in_tri_2d(px, py, tj[0], tj[1], tj[3], tj[4], tj[6], tj[7], tj[9], tol=1e-10):
+                        hj = _h_bary_clamped(
+                            px, py, tj[0], tj[1], tj[2], tj[3], tj[4], tj[5], tj[6], tj[7], tj[8], 1.0 / tj[9]
+                        )
+                        if hj > v_max + 1e-9:
+                            covered_pt = True
+                            break
+                if not covered_pt:
+                    all_covered = False
+                    break
+            occluded_v = all_covered
+        if occluded_v:
+            continue
+        n_hit += 1
+        if v_min < min_h:
+            min_h = v_min
+
+    if n_hit == 0:
+        return 0, None
+    return n_hit, (0.0 if min_h == 0.0 else float(min_h))
+
+
 # ---------------------------------------------------------------------------
 # Public Evaluator
 # ---------------------------------------------------------------------------
@@ -1432,11 +1908,11 @@ def evaluate_crestal_platform_depth_qc(
     """
     if type(platform_spec) is not CrestalPlatformSpec:
         raise CrestalDepthQCError("platform_spec must be exact CrestalPlatformSpec")
-    CrestalPlatformSpec.validate(platform_spec)
+    raw_spec = _validate_platform_spec_obj(platform_spec)
 
     if type(thresholds) is not CrestalDepthThresholds:
         raise CrestalDepthQCError("thresholds must be exact CrestalDepthThresholds")
-    CrestalDepthThresholds.validate(thresholds)
+    _validate_thresholds_obj(thresholds)
 
     clean_case_id = _check_clean_id(case_id, "case_id")
 
@@ -1454,12 +1930,18 @@ def evaluate_crestal_platform_depth_qc(
     if mucosa_provided:
         Vm, Fm, m_closed = _validate_and_weld_mesh(mucosa_vertices_lps, mucosa_faces, "mucosa")
 
-    plat_arr = np.array(platform_spec.platform_center_lps, dtype=np.float64)
-    a_hat = np.array(platform_spec.axis_coronal_to_apical_lps, dtype=np.float64)
+    plat_center: Tuple[float, float, float] = raw_spec["platform_center_lps"]
+    axis_unit: Tuple[float, float, float] = raw_spec["axis_coronal_to_apical_lps"]
+    radius = float(raw_spec["platform_radius_mm"])
+    spec_site_id: str = raw_spec["site_id"]
+    spec_implant_type: str = raw_spec["implant_type"]
+    spec_collar_h: float = float(raw_spec["collar_polished_height_mm"])
+
+    plat_arr = np.array(plat_center, dtype=np.float64)
+    a_hat = np.array(axis_unit, dtype=np.float64)
     # Coronal unit vector (pointing from platform up toward oral cavity / mucosa / bone crest above platform).
     c_hat = -a_hat
     u_hat, v_hat, c_hat = _build_orthonormal_frame(c_hat)
-    radius = float(platform_spec.platform_radius_mm)
 
     # Recenter bone crest vertices at platform_center_lps FIRST in float64 for SE(3) 1000 mm invariance!
     with np.errstate(over="ignore", invalid="ignore"):
@@ -1481,13 +1963,8 @@ def evaluate_crestal_platform_depth_qc(
     )
     b_cand_indices = np.flatnonzero(b_cand_mask)
 
-    n_crest_hit = 0
-    global_h_min = float("inf")
-    global_h_max = float("-inf")
-    all_arc_intervals: List[Tuple[float, float]] = []
-    total_arc_rad = 0.0
-    total_h_arc_int = 0.0
-    fallback_vert_hs: List[float] = []
+    crest_pieces: List[_ArcPiece] = []
+    crest_vert_hits: List[_VertHit] = []
 
     for fi in b_cand_indices.tolist():
         i0, i1, i2 = int(Fb[fi, 0]), int(Fb[fi, 1]), int(Fb[fi, 2])
@@ -1509,32 +1986,28 @@ def evaluate_crestal_platform_depth_qc(
             if (nz / n_len) <= 1e-12:
                 continue
 
-        hit = _intersect_triangle_with_circle_exact(u0, v0, h0, u1, v1, h1, u2, v2, h2, radius)
-        if hit is None:
-            continue
-        tri_h_min, tri_h_max, tri_arcs, tri_arc_len, tri_h_int = hit
-        n_crest_hit += 1
-        if tri_h_min < global_h_min:
-            global_h_min = tri_h_min
-        if tri_h_max > global_h_max:
-            global_h_max = tri_h_max
-        if tri_arc_len > 0.0:
-            all_arc_intervals.extend(tri_arcs)
-            total_arc_rad += tri_arc_len
-            total_h_arc_int += tri_h_int
-        else:
-            fallback_vert_hs.append(0.5 * (tri_h_min + tri_h_max))
+        tri_pieces, tri_vhits = _extract_triangle_circle_pieces(
+            fi, u0, v0, h0, u1, v1, h1, u2, v2, h2, radius
+        )
+        if tri_pieces:
+            crest_pieces.extend(tri_pieces)
+        if tri_vhits:
+            crest_vert_hits.extend(tri_vhits)
+
+    n_crest_hit, cov_frac, global_h_min, mean_h, global_h_max = _resolve_crest_upper_envelope(
+        crest_pieces, crest_vert_hits, radius
+    )
 
     # Fail-closed UNKNOWN when bone_crest mesh does not cover/intersect the platform perimeter!
     if n_crest_hit == 0:
         return CrestalPlatformDepthQC(
             case_id=clean_case_id,
-            site_id=platform_spec.site_id,
-            implant_type=platform_spec.implant_type,
-            collar_polished_height_mm=platform_spec.collar_polished_height_mm,
-            platform_center_lps=platform_spec.platform_center_lps,
-            axis_coronal_to_apical_lps=platform_spec.axis_coronal_to_apical_lps,
-            platform_radius_mm=platform_spec.platform_radius_mm,
+            site_id=spec_site_id,
+            implant_type=spec_implant_type,
+            collar_polished_height_mm=spec_collar_h,
+            platform_center_lps=plat_center,
+            axis_coronal_to_apical_lps=axis_unit,
+            platform_radius_mm=radius,
             thresholds=thresholds,
             n_crest_triangles_hit=0,
             perimeter_coverage_fraction=0.0,
@@ -1551,19 +2024,6 @@ def evaluate_crestal_platform_depth_qc(
             passed=False,
             failure_reasons=("NO_CRESTAL_SURFACE_COVERAGE",),
         )
-
-    union_arc_rad = _merge_arc_union_rad(all_arc_intervals)
-    cov_frac = min(1.0, max(0.0, union_arc_rad / _TWO_PI))
-    if total_arc_rad > 0.0:
-        mean_h = total_h_arc_int / total_arc_rad
-    elif fallback_vert_hs:
-        mean_h = sum(fallback_vert_hs) / float(len(fallback_vert_hs))
-    else:
-        mean_h = global_h_min
-    if mean_h < global_h_min:
-        mean_h = global_h_min
-    elif mean_h > global_h_max:
-        mean_h = global_h_max
 
     min_depth = 0.0 if global_h_min == 0.0 else float(global_h_min)
     mean_depth = 0.0 if mean_h == 0.0 else float(mean_h)
@@ -1594,36 +2054,43 @@ def evaluate_crestal_platform_depth_qc(
         )
         m_cand_indices = np.flatnonzero(m_cand_mask)
 
-        min_m_h = float("inf")
+        muc_nonvert: List[Tuple[float, float, float, float, float, float, float, float, float, float, float]] = []
+        muc_vert: List[Tuple[float, float, float, float, float, float, float, float, float, float]] = []
         for fi in m_cand_indices.tolist():
             i0, i1, i2 = int(Fm[fi, 0]), int(Fm[fi, 1]), int(Fm[fi, 2])
             u0, v0, h0 = float(um[i0]), float(vm[i0]), float(hm[i0])
             u1, v1, h1 = float(um[i1]), float(vm[i1]), float(hm[i1])
             u2, v2, h2 = float(um[i2]), float(vm[i2]), float(hm[i2])
 
-            # On closed opposing mucosa volumes, keep faces facing the platform (n . c_hat < 0),
-            # culling the outer back-faces facing away from the platform (n . c_hat >= 0).
-            if bool(m_closed[fi]):
-                du1, dv1, dh1 = u1 - u0, v1 - v0, h1 - h0
-                du2, dv2, dh2 = u2 - u0, v2 - v0, h2 - h0
-                nx = dv1 * dh2 - dh1 * dv2
-                ny = dh1 * du2 - du1 * dh2
-                nz = du1 * dv2 - dv1 * du2
-                n_len = math.hypot(nx, ny, nz)
-                if not math.isfinite(n_len) or n_len <= 2.0 * _DEGEN_AREA_TOL:
-                    raise CrestalDepthQCError("degenerate triangle normal on mucosa")
-                if (nz / n_len) >= -1e-12:
-                    continue
+            du1, dv1, dh1 = u1 - u0, v1 - v0, h1 - h0
+            du2, dv2, dh2 = u2 - u0, v2 - v0, h2 - h0
+            nx = dv1 * dh2 - dh1 * dv2
+            ny = dh1 * du2 - du1 * dh2
+            nz = du1 * dv2 - dv1 * du2
+            n_len = math.hypot(nx, ny, nz)
+            if not math.isfinite(n_len) or n_len <= 2.0 * _DEGEN_AREA_TOL:
+                raise CrestalDepthQCError("degenerate triangle normal on mucosa")
+
+            # On closed gingival/IOS mucosa volumes (solid alveolar ridge models or soft-tissue slabs),
+            # select coronal/oral-facing faces (n . c_hat > 0), culling apical model bases and
+            # periosteal bone-facing undersides (n . c_hat <= 0).
+            if bool(m_closed[fi]) and (nz / n_len) <= 1e-12:
+                continue
 
             tri_min = _min_height_triangle_in_disk_exact(u0, v0, h0, u1, v1, h1, u2, v2, h2, radius)
             if tri_min is None:
                 continue
-            n_mucosa_hit += 1
-            if tri_min < min_m_h:
-                min_m_h = tri_min
 
-        if n_mucosa_hit > 0:
-            soft_tissue_h = 0.0 if min_m_h == 0.0 else float(min_m_h)
+            cos_tilt = abs(nz) / n_len
+            if cos_tilt > 1e-9 and abs(nz) > 1e-12 * max(1.0, du1 * du1 + dv1 * dv1, du2 * du2 + dv2 * dv2):
+                if nz > 0.0:
+                    muc_nonvert.append((u0, v0, h0, u1, v1, h1, u2, v2, h2, nz, tri_min))
+                else:
+                    muc_nonvert.append((u0, v0, h0, u2, v2, h2, u1, v1, h1, -nz, tri_min))
+            else:
+                muc_vert.append((u0, v0, h0, u1, v1, h1, u2, v2, h2, tri_min))
+
+        n_mucosa_hit, soft_tissue_h = _evaluate_mucosa_upper_envelope_min(muc_nonvert, muc_vert, radius)
 
     status, passed, reasons = _evaluate_clinical_reasons(
         min_depth=min_depth,
@@ -1638,12 +2105,12 @@ def evaluate_crestal_platform_depth_qc(
 
     return CrestalPlatformDepthQC(
         case_id=clean_case_id,
-        site_id=platform_spec.site_id,
-        implant_type=platform_spec.implant_type,
-        collar_polished_height_mm=platform_spec.collar_polished_height_mm,
-        platform_center_lps=platform_spec.platform_center_lps,
-        axis_coronal_to_apical_lps=platform_spec.axis_coronal_to_apical_lps,
-        platform_radius_mm=platform_spec.platform_radius_mm,
+        site_id=spec_site_id,
+        implant_type=spec_implant_type,
+        collar_polished_height_mm=spec_collar_h,
+        platform_center_lps=plat_center,
+        axis_coronal_to_apical_lps=axis_unit,
+        platform_radius_mm=radius,
         thresholds=thresholds,
         n_crest_triangles_hit=n_crest_hit,
         perimeter_coverage_fraction=float(cov_frac),

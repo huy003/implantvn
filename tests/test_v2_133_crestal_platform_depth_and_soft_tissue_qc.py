@@ -515,12 +515,19 @@ def test_05_supracrestal_soft_tissue_mucosa_pass_fail_dimple_closed_and_maxillar
     assert qc_dimp.supracrestal_soft_tissue_height_mm == pytest.approx(1.45, abs=1e-12)
     assert qc_dimp.failure_reasons == ("SUPRACRESTAL_TISSUE_INSUFFICIENT",)
 
-    # 4. Closed opposing mucosa block z in [3.2, 6.2] -> ignores upper back-face z=6.2, measures exact 3.2 mm!
-    v_mbox, f_mbox = _make_closed_box(-8.0, 8.0, -8.0, 8.0, 3.2, 6.2)
+    # 4. Closed anatomical gingival slab z in [1.0, 3.2] & closed solid IOS arch z in [-15.0, 3.5]:
+    # ignores periosteal underside z=1.0 / apical model base z=-15.0, measures exact oral mucosa 3.2 / 3.5 mm!
+    v_mbox, f_mbox = _make_closed_box(-8.0, 8.0, -8.0, 8.0, 1.0, 3.2)
     qc_mbox = evaluate_crestal_platform_depth_qc(
         spec, v_bone, f_bone, thresholds=thr, mucosa_vertices_lps=v_mbox, mucosa_faces=f_mbox
     )
     assert qc_mbox.status == "PASS" and qc_mbox.supracrestal_soft_tissue_height_mm == pytest.approx(3.2, abs=1e-12)
+
+    v_mios, f_mios = _make_closed_box(-8.0, 8.0, -8.0, 8.0, -15.0, 3.5)
+    qc_mios = evaluate_crestal_platform_depth_qc(
+        spec, v_bone, f_bone, thresholds=thr, mucosa_vertices_lps=v_mios, mucosa_faces=f_mios
+    )
+    assert qc_mios.status == "PASS" and qc_mios.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
 
     # 5. Maxillary orientation (axis_coronal_to_apical = +Z -> coronal = -Z):
     # Maxillary closed bone z in [0.0, 15.0], platform at z=+1.0 (1.0 mm subcrestal!), mucosa at z=-2.5 (3.5 mm coronal!)
@@ -1464,4 +1471,180 @@ def test_15_vertical_near_vertical_walls_tiny_radius_tangent_and_evil_subtypes(
     object.__setattr__(forged_qc_thr, "thresholds", forged_thr)
     with pytest.raises(CrestalDepthStepError):
         crestal_platform_depth_diagnostics([forged_qc_thr])
+
+
+# ---------------------------------------------------------------------------
+# Section I: AUDIT-V2133 R2 Mandatory Regression Proof (P1-1..P1-4, P2-1, P3-1)
+# ---------------------------------------------------------------------------
+
+def _make_c_shaped_closed_ridge(z_top: float, z_bot: float = -12.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Watertight genus-0 positive-volume C-shaped ridge with intact top crest + lingual undercut basal flare."""
+    poly_xz = [
+        (-5.0, z_bot),
+        (5.0, z_bot),
+        (5.0, z_top),
+        (-5.0, z_top),
+        (-5.0, z_top - 0.8),
+        (1.0, z_top - 3.5),
+        (-5.0, z_top - 6.0),
+    ]
+    n = len(poly_xz)
+    y0, y1 = -8.0, 8.0
+    verts = [[x, y0, z] for x, z in poly_xz] + [[x, y1, z] for x, z in poly_xz]
+    faces: List[List[int]] = []
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, n + i, n + j])
+        faces.append([i, n + j, j])
+    for a, b, c in ((2, 3, 4), (2, 4, 5), (1, 2, 5), (0, 1, 5), (0, 5, 6)):
+        faces.append([a, b, c])
+        faces.append([n + a, n + c, n + b])
+    return np.array(verts, dtype=np.float64), np.array(faces, dtype=np.int64)
+
+
+def test_16_audit_v2133_r2_closures(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = _default_spec(platform_radius_mm=2.0)
+    thr = _default_thresholds(min_supracrestal_soft_tissue_mm=3.0)
+    v_b1, f_b1 = _make_flat_or_sloped_plane(1.0)
+
+    # P1-1: Watertight solid IOS arch [-15, +3.5], gingival slab [+1.0, +3.5], C-shaped closed mucosa,
+    # maxillary closed gingival slab [-2.5, 0.0], and closed solid mucosa with 0.10 mm dimple -> exact oral height!
+    v_ios, f_ios = _make_closed_box(-8.0, 8.0, -8.0, 8.0, -15.0, 3.5)
+    qc_ios = evaluate_crestal_platform_depth_qc(spec, v_b1, f_b1, thresholds=thr, mucosa_vertices_lps=v_ios, mucosa_faces=f_ios)
+    assert qc_ios.status == "PASS" and qc_ios.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
+
+    v_slab, f_slab = _make_closed_box(-8.0, 8.0, -8.0, 8.0, 1.0, 3.5)
+    qc_slab = evaluate_crestal_platform_depth_qc(spec, v_b1, f_b1, thresholds=thr, mucosa_vertices_lps=v_slab, mucosa_faces=f_slab)
+    assert qc_slab.status == "PASS" and qc_slab.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
+
+    v_cmuc, f_cmuc = _make_c_shaped_closed_ridge(z_top=3.5, z_bot=-12.0)
+    qc_cmuc = evaluate_crestal_platform_depth_qc(spec, v_b1, f_b1, thresholds=thr, mucosa_vertices_lps=v_cmuc, mucosa_faces=f_cmuc)
+    assert qc_cmuc.status == "PASS" and qc_cmuc.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
+
+    spec_max = _default_spec(site_id="IMP-16", platform_center_lps=(0.0, 0.0, 1.0), axis_coronal_to_apical_lps=(0.0, 0.0, 1.0))
+    v_max_b, f_max_b = _make_closed_box(-8.0, 8.0, -8.0, 8.0, 0.0, 15.0)
+    v_max_mslab, f_max_mslab = _make_closed_box(-8.0, 8.0, -8.0, 8.0, -2.5, 0.0)
+    qc_max_m = evaluate_crestal_platform_depth_qc(
+        spec_max, v_max_b, f_max_b, thresholds=thr, mucosa_vertices_lps=v_max_mslab, mucosa_faces=f_max_mslab
+    )
+    assert qc_max_m.status == "PASS" and qc_max_m.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
+
+    # P1-2: Exact 1D upper-envelope occlusion on C-shaped closed mandible, stacked closed boxes,
+    # and overlapping open sheets (360°@1.0 + 180°@2.0 -> exact mean 1.500000, NOT 1.333333!), plus SE(3) 1000 mm!
+    v_cbone, f_cbone = _make_c_shaped_closed_ridge(z_top=1.0, z_bot=-12.0)
+    qc_cb = evaluate_crestal_platform_depth_qc(spec, v_cbone, f_cbone, thresholds=thr, mucosa_vertices_lps=v_cmuc, mucosa_faces=f_cmuc)
+    assert qc_cb.status == "PASS" and qc_cb.passed is True
+    assert qc_cb.min_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_cb.mean_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_cb.max_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_cb.max_crestal_exposure_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_cb.supracrestal_soft_tissue_height_mm == pytest.approx(3.5, abs=1e-12)
+
+    rot = _random_so3(16133)
+    t_shift = np.array([580.0, -640.0, 503.9841267341661], dtype=np.float64)
+    spec_se3 = dataclasses.replace(
+        spec,
+        platform_center_lps=tuple(float(x) for x in t_shift),
+        axis_coronal_to_apical_lps=tuple(float(x) for x in (rot @ np.array(spec.axis_coronal_to_apical_lps))),
+    )
+    qc_cb_se3 = evaluate_crestal_platform_depth_qc(
+        spec_se3, (rot @ v_cbone.T).T + t_shift, f_cbone, thresholds=thr, mucosa_vertices_lps=(rot @ v_cmuc.T).T + t_shift, mucosa_faces=f_cmuc
+    )
+    assert qc_cb_se3.status == "PASS"
+    assert abs(qc_cb_se3.min_subcrestal_depth_mm - 1.0) < 1e-11
+    assert abs(qc_cb_se3.mean_subcrestal_depth_mm - 1.0) < 1e-11
+    assert abs(qc_cb_se3.supracrestal_soft_tissue_height_mm - 3.5) < 1e-11
+
+    v_lo, f_lo = _make_closed_box(-8.0, 8.0, -8.0, 8.0, -15.0, -5.0)
+    v_hi, f_hi = _make_closed_box(-8.0, 8.0, -8.0, 8.0, -1.0, 1.0)
+    qc_stack = evaluate_crestal_platform_depth_qc(
+        spec, np.vstack([v_lo, v_hi]), np.vstack([f_lo, f_hi + len(v_lo)]), thresholds=thr
+    )
+    assert qc_stack.status == "PASS" and qc_stack.min_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_stack.mean_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+
+    v_p1, f_p1 = _make_flat_or_sloped_plane(1.0, half_extent=8.0)
+    v_p2, f_p2 = _make_flat_or_sloped_plane(2.0, half_extent=4.0, cx=4.0)
+    qc_ov = evaluate_crestal_platform_depth_qc(
+        spec,
+        np.vstack([v_p1, v_p2]),
+        np.vstack([f_p1, f_p2 + len(v_p1)]),
+        thresholds=_default_thresholds(max_bone_profiler_overhang_mm=3.0),
+    )
+    assert qc_ov.status == "PASS" and qc_ov.perimeter_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+    assert qc_ov.min_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_ov.max_subcrestal_depth_mm == pytest.approx(2.0, abs=1e-12)
+    assert qc_ov.mean_subcrestal_depth_mm == pytest.approx(1.5, abs=1e-12)
+
+    # Partial upper roof over lower exposed buccal shelf -> exposed shelf still caught accurately!
+    v_m_lo, f_m_lo = _make_flat_or_sloped_plane(1.4, half_extent=8.0)
+    v_m_hi, f_m_hi = _make_flat_or_sloped_plane(4.0, half_extent=4.0, cx=4.0)
+    qc_m_part = evaluate_crestal_platform_depth_qc(
+        spec,
+        v_b1,
+        f_b1,
+        thresholds=thr,
+        mucosa_vertices_lps=np.vstack([v_m_lo, v_m_hi]),
+        mucosa_faces=np.vstack([f_m_lo, f_m_hi + len(v_m_lo)]),
+    )
+    assert qc_m_part.status == "FAIL" and qc_m_part.supracrestal_soft_tissue_height_mm == pytest.approx(1.4, abs=1e-12)
+
+    # P1-3: Zero dead zone across near-vertical wall steepnesses (including dv=1.2e-9..2.5e-9 & micro-step)!
+    for dv in (0.0, 1e-13, 1e-11, 1e-10, 1.2e-9, 1.5e-9, 1.8e-9, 2.5e-9, 1e-8, 1e-6):
+        v_w, f_w = _make_wall_quad(10.0, 0.0, dv, -0.8, 0.2)
+        qc_w = evaluate_crestal_platform_depth_qc(spec, v_w, f_w, thresholds=thr)
+        assert qc_w.status == "FAIL" and qc_w.n_crest_triangles_hit > 0, f"dead zone at dv={dv}"
+        assert qc_w.min_subcrestal_depth_mm == pytest.approx(-0.8, abs=1e-9)
+        assert qc_w.max_subcrestal_depth_mm == pytest.approx(0.2, abs=1e-9)
+    v_micro, f_micro = _make_wall_quad(10.0, 0.0, 1e-11, -0.805, -0.800)
+    qc_micro = evaluate_crestal_platform_depth_qc(spec, v_micro, f_micro, thresholds=thr)
+    assert qc_micro.status == "FAIL" and qc_micro.min_subcrestal_depth_mm == pytest.approx(-0.805, abs=1e-9)
+
+    # P1-4: Canonical NFC/NFD & compatibility NFKC fullwidth duplicate site_id rejected (0 echo)!
+    sid_nfc = unicodedata.normalize("NFC", "hồ_1")
+    sid_nfd = unicodedata.normalize("NFD", "hồ_1")
+    qc_nfc = evaluate_crestal_platform_depth_qc(_default_spec(site_id=sid_nfc), v_b1, f_b1, thresholds=thr)
+    qc_nfd = evaluate_crestal_platform_depth_qc(_default_spec(site_id=sid_nfd), v_b1, f_b1, thresholds=thr)
+    with pytest.raises(CrestalDepthStepError) as exc_dup1:
+        crestal_platform_depth_diagnostics([qc_nfc, qc_nfd])
+    assert sid_nfc not in str(exc_dup1.value) and sid_nfd not in str(exc_dup1.value)
+
+    qc_ascii = evaluate_crestal_platform_depth_qc(_default_spec(site_id="IMP-46"), v_b1, f_b1, thresholds=thr)
+    qc_fw = evaluate_crestal_platform_depth_qc(_default_spec(site_id="ＩＭＰ－４６"), v_b1, f_b1, thresholds=thr)
+    with pytest.raises(CrestalDepthStepError) as exc_dup2:
+        crestal_platform_depth_diagnostics([qc_ascii, qc_fw])
+    assert "IMP-46" not in str(exc_dup2.value) and "ＩＭＰ－４６" not in str(exc_dup2.value)
+
+    # P2-1: Monkeypatching CrestalDepthThresholds.validate & CrestalPlatformSpec.validate STILL fails closed!
+    monkeypatch.setattr(CrestalDepthThresholds, "validate", lambda self: None)
+    monkeypatch.setattr(CrestalPlatformSpec, "validate", lambda self: None)
+    bad_thr = copy.copy(thr)
+    object.__setattr__(bad_thr, "min_subcrestal_depth_mm", 99.0)
+    object.__setattr__(bad_thr, "max_subcrestal_depth_mm", 1.0)
+    with pytest.raises(CrestalDepthQCError):
+        evaluate_crestal_platform_depth_qc(spec, v_b1, f_b1, thresholds=bad_thr)
+    bad_spec = copy.copy(spec)
+    object.__setattr__(bad_spec, "site_id", "PatientName:NguyenVanA")
+    with pytest.raises(CrestalDepthQCError):
+        evaluate_crestal_platform_depth_qc(bad_spec, v_b1, f_b1, thresholds=thr)
+    forged_qc_bt = copy.copy(qc_ascii)
+    object.__setattr__(forged_qc_bt, "thresholds", bad_thr)
+    with pytest.raises(CrestalDepthQCError):
+        CrestalPlatformDepthQC.validate(forged_qc_bt)
+
+    # P3-1: Ultra-tiny positive radii (5e-10, 1e-10) preserve positive inner_margin & return exact PASS!
+    v_m36, f_m36 = _make_flat_or_sloped_plane(3.6)
+    for tiny_r in (5e-10, 1e-10):
+        qc_tr = evaluate_crestal_platform_depth_qc(
+            _default_spec(platform_radius_mm=tiny_r),
+            v_b1,
+            f_b1,
+            thresholds=thr,
+            mucosa_vertices_lps=v_m36,
+            mucosa_faces=f_m36,
+        )
+        assert qc_tr.status == "PASS" and qc_tr.n_crest_triangles_hit > 0
+        assert qc_tr.min_subcrestal_depth_mm == pytest.approx(1.0, abs=1e-12)
+        assert qc_tr.supracrestal_soft_tissue_height_mm == pytest.approx(3.6, abs=1e-12)
+
 

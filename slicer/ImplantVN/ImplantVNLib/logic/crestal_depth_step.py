@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import unicodedata
 from dataclasses import fields as _dc_fields
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -471,10 +472,10 @@ def crestal_platform_depth_diagnostics(
 
     for idx, qc in enumerate(qc_results):
         row, reasons = _verify_and_serialize_site_qc(qc, idx)
-        sid = row["site_id"]
-        if sid in seen_site_ids:
+        sid_key = unicodedata.normalize("NFKC", row["site_id"])
+        if sid_key in seen_site_ids:
             raise CrestalDepthStepError(f"duplicate site_id at qc_results[{idx}] (0 echo)")
-        seen_site_ids.add(sid)
+        seen_site_ids.add(sid_key)
         site_rows.append(row)
 
         if row["status"] == "PASS":
