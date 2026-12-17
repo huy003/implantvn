@@ -617,15 +617,22 @@ def _summary_strict_real(value: Any, name: str) -> float:
     return fv
 
 
-def _summary_strict_clean_str(value: Any, name: str) -> str:
+def _summary_strict_clean_str(value: Any, name: str, *, enforce_id_chars: bool = True) -> str:
     """Enforce exact plain ``str`` (reject EvilStr), control-char/PHI/path/F06 free, 0 PHI echo."""
+    import unicodedata
+
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
-    from ivn.multi_implant import _par_phi_or_path_kind
+    from ivn.multi_implant import (
+        _PAR_F06_DENSITY_RE,
+        _PAR_PHI_DASH_MAP,
+        _par_is_allowed_id_char,
+        _par_phi_or_path_kind,
+    )
 
     if type(value) is not str:
         raise ValueError(f"Trường '{name}' phải là chuỗi str thuần (từ chối lớp con/EvilStr)")
-    if not value.strip() or value != value.strip():
-        raise ValueError(f"Trường '{name}' không được rỗng hoặc có khoảng trắng đầu/cuối")
+    if not value.strip() or value != value.strip() or len(value) > 256:
+        raise ValueError(f"Trường '{name}' không được rỗng, có khoảng trắng đầu/cuối hoặc vượt độ dài")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f"Trường '{name}' chứa ký tự điều khiển không hợp lệ")
     phi_kind = _par_phi_or_path_kind(value)
@@ -633,12 +640,22 @@ def _summary_strict_clean_str(value: Any, name: str) -> str:
         raise ValueError(
             f"Từ chối trường '{name}': phát hiện dữ liệu nghi là PHI hoặc đường dẫn ({phi_kind}); không lặp lại giá trị"
         )
+    norm_f06 = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm_f06 = "".join(ch for ch in norm_f06 if unicodedata.category(ch) != "Cf").translate(_PAR_PHI_DASH_MAP)
+    if _PAR_F06_DENSITY_RE.search(norm_f06):
+        raise ValueError(
+            f"Từ chối trường '{name}': chứa thuật ngữ mật độ định lượng bị cấm theo F06; không lặp lại giá trị"
+        )
     try:
         reject_quantitative_density(value, _path=name)
     except BoneQualityError:
         raise ValueError(
             f"Từ chối trường '{name}': chứa thuật ngữ mật độ định lượng bị cấm theo F06; không lặp lại giá trị"
         ) from None
+    if any(unicodedata.category(ch) == "Cf" for ch in value):
+        raise ValueError(f"Từ chối trường '{name}': chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
+    if enforce_id_chars and not all(_par_is_allowed_id_char(ch) for ch in value):
+        raise ValueError(f"Từ chối trường '{name}': chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
     return value
 
 
@@ -772,7 +789,7 @@ def multi_implant_parallelism_summary(report: Any) -> Dict[str, Any]:
     if type(report.failure_reasons) is not tuple:
         raise ValueError("report.failure_reasons phải là tuple chuỗi")
     for r_idx, reason in enumerate(report.failure_reasons):
-        _summary_strict_clean_str(reason, f"failure_reasons[{r_idx}]")
+        _summary_strict_clean_str(reason, f"failure_reasons[{r_idx}]", enforce_id_chars=False)
 
     # 4. Validate every child ImplantPairParallelismItem strictly.
     expected_pair_count = n * (n - 1) // 2

@@ -7,6 +7,7 @@ corrupt, non-finite, or out-of-bounds mesh files.
 """
 from __future__ import annotations
 
+import math
 import os
 import struct
 import sys
@@ -57,6 +58,15 @@ _PLY_STRUCT_CODE: dict[str, str] = {
     "u4": "I",
     "f4": "f",
     "f8": "d",
+}
+
+_PLY_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "i1": (-128, 127),
+    "u1": (0, 255),
+    "i2": (-32768, 32767),
+    "u2": (0, 65535),
+    "i4": (-2147483648, 2147483647),
+    "u4": (0, 4294967295),
 }
 
 _OBJ_IGNORED_KEYWORDS = frozenset(
@@ -225,16 +235,42 @@ def _normalize_output_path(
     return resolved
 
 
+def _reject_nested_bools(obj: Any, name: str, *, _depth: int = 0) -> None:
+    """Reject bool / np.bool_ anywhere in nested Python sequences or object ndarrays."""
+    if _depth > 16:
+        raise MeshIOError(f"Mesh {name} nesting depth exceeds safe limit")
+    if isinstance(obj, (bool, np.bool_)):
+        raise MeshIOError(f"Mesh {name} must not contain boolean values")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            raise MeshIOError(f"Mesh {name} must not have boolean dtype")
+        if obj.dtype == object:
+            for item in obj.ravel():
+                _reject_nested_bools(item, name, _depth=_depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _reject_nested_bools(item, name, _depth=_depth + 1)
+    elif hasattr(obj, "__iter__") and not isinstance(obj, (str, bytes, bytearray)):
+        for item in obj:
+            _reject_nested_bools(item, name, _depth=_depth + 1)
+
+
 def _finalize_mesh(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Validate and standardize returned arrays to (float64[N,3], int64[M,3])."""
+    _reject_nested_bools(vertices, "vertices")
+    _reject_nested_bools(faces, "faces")
     raw_v = np.asarray(vertices)
     if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
         raise MeshIOError(f"Mesh vertices must be numeric (non-bool), got dtype={raw_v.dtype}")
     raw_f = np.asarray(faces)
     if raw_f.dtype == bool or raw_f.dtype.kind not in "iu":
         raise MeshIOError(f"Mesh faces must be integer (non-bool), got dtype={raw_f.dtype}")
-    v = np.ascontiguousarray(raw_v, dtype=np.float64)
-    f = np.ascontiguousarray(raw_f, dtype=np.int64)
+    try:
+        v = np.ascontiguousarray(raw_v, dtype=np.float64)
+        f = np.ascontiguousarray(raw_f, dtype=np.int64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MeshIOError(f"Unable to convert mesh arrays safely: {exc}") from exc
     if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
         raise MeshIOError(f"Mesh must have at least 1 vertex with shape (N, 3), got {v.shape}")
     if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
@@ -247,6 +283,17 @@ def _finalize_mesh(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray,
             f"min={int(f.min())}, max={int(f.max())}"
         )
     return v, f
+
+
+def _parse_ply_int(token: str, code: str, context: str) -> int:
+    try:
+        ival = int(token)
+    except ValueError as exc:
+        raise MeshIOError(f"Invalid integer {token!r} in {context}") from exc
+    lo, hi = _PLY_INT_BOUNDS[code]
+    if ival < lo or ival > hi:
+        raise MeshIOError(f"PLY integer {ival} out of range [{lo}, {hi}] for type {code!r} in {context}")
+    return ival
 
 
 def _parse_finite_float(token: str, context: str) -> float:
@@ -672,10 +719,7 @@ def _parse_ply_ascii(
                     tok = tokens[tok_idx]
                     tok_idx += 1
                     if prop["is_int"]:
-                        try:
-                            ival = int(tok)
-                        except ValueError as exc:
-                            raise MeshIOError(f"Invalid integer {tok!r} in PLY {name!r}") from exc
+                        ival = _parse_ply_int(tok, prop["code"], f"PLY {name!r}")
                         if name == "vertex" and prop["name"] in ("x", "y", "z"):
                             verts[row_idx, ("x", "y", "z").index(prop["name"])] = float(ival)
                     else:
@@ -685,20 +729,14 @@ def _parse_ply_ascii(
                 else:
                     if tok_idx >= len(tokens):
                         raise MeshIOError(f"Missing list count in ASCII PLY {name!r} row {row_idx}")
-                    try:
-                        n_items = int(tokens[tok_idx])
-                    except ValueError as exc:
-                        raise MeshIOError(f"Invalid PLY list count {tokens[tok_idx]!r}") from exc
+                    n_items = _parse_ply_int(tokens[tok_idx], prop["count_code"], f"PLY {name!r} list count")
                     tok_idx += 1
                     if n_items < 0 or tok_idx + n_items > len(tokens):
                         raise MeshIOError(f"Truncated PLY list in {name!r} row {row_idx}")
                     raw_items = tokens[tok_idx : tok_idx + n_items]
                     tok_idx += n_items
                     if name == "face" and prop["name"] == face_prop_name:
-                        try:
-                            face_indices = [int(t) for t in raw_items]
-                        except ValueError as exc:
-                            raise MeshIOError(f"Invalid face index in PLY: {raw_items!r}") from exc
+                        face_indices = [_parse_ply_int(t, prop["item_code"], f"PLY {name!r} face") for t in raw_items]
                         if len(face_indices) < 3:
                             raise MeshIOError(f"Face must have at least 3 vertices, got {len(face_indices)}")
                         if len(face_indices) == 3:
@@ -708,11 +746,8 @@ def _parse_ply_ascii(
                         else:
                             pending_polygons.append(face_indices)
                     elif prop["item_is_int"]:
-                        try:
-                            for t in raw_items:
-                                int(t)
-                        except ValueError as exc:
-                            raise MeshIOError(f"Invalid integer list item in PLY {name!r}") from exc
+                        for t in raw_items:
+                            _parse_ply_int(t, prop["item_code"], f"PLY {name!r} list")
                     else:
                         for t in raw_items:
                             _parse_finite_float(t, f"PLY {name!r} list")
@@ -897,11 +932,12 @@ def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
         logical_lines: list[str] = []
         buffer = ""
         for line in raw_lines:
-            stripped = line.rstrip()
+            no_comment = line.split("#", 1)[0] if "#" in line else line
+            stripped = no_comment.rstrip()
             if stripped.endswith("\\"):
                 buffer += stripped[:-1] + " "
             else:
-                logical_lines.append(buffer + line)
+                logical_lines.append(buffer + no_comment)
                 buffer = ""
         if buffer:
             logical_lines.append(buffer)
@@ -988,6 +1024,216 @@ def _check_indexed_faces(v, f, strict):
         warnings.warn(message + " retained for mesh QC", RuntimeWarning, stacklevel=3)
 
 
+def _is_closed_oriented_indexed_mesh(f: np.ndarray, n_vertices: int) -> bool:
+    """Return True iff every undirected edge is shared by exactly 2 oppositely oriented half-edges."""
+    if len(f) < 4:
+        return False
+    a = f.reshape(-1)
+    b = np.roll(f, -1, axis=1).reshape(-1)
+    if np.any(a == b):
+        return False
+    key = np.minimum(a, b) * np.int64(n_vertices) + np.maximum(a, b)
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    if len(ks) % 2 != 0:
+        return False
+    # Exact count == 2 for every edge: pairs (2k, 2k+1) equal, and consecutive pairs distinct.
+    if not np.all(ks[0::2] == ks[1::2]):
+        return False
+    if len(ks) > 2 and np.any(ks[1:-1:2] == ks[2::2]):
+        return False
+    # Consistently oriented iff paired half-edges run in opposite directions (a[h0] != a[h1]).
+    h0 = order[0::2]
+    h1 = order[1::2]
+    return bool(np.all(a[h0] != a[h1]))
+
+
+def _recentered_signed_volume(v: np.ndarray, f: np.ndarray) -> float:
+    """Compensated float64 signed volume recentered at vertex mean (cancels 1000 mm origin drift)."""
+    ref_v = v[np.unique(f)]
+    c0 = ref_v.mean(axis=0, dtype=np.float64)
+    c = c0 + (ref_v - c0).mean(axis=0, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        p0 = v[f[:, 0]] - c
+        p1 = v[f[:, 1]] - c
+        p2 = v[f[:, 2]] - c
+        terms = np.einsum("ij,ij->i", p0, np.cross(p1, p2))
+    if not np.all(np.isfinite(terms)):
+        return float("nan")
+    return math.fsum(float(t) for t in terms) / 6.0
+
+
+def _edge_connected_face_components(f: np.ndarray, n_vertices: int) -> list[np.ndarray]:
+    """Return face-index arrays for undirected-edge-connected components with >= 4 faces."""
+    m = len(f)
+    if m < 4:
+        return []
+    a = f.reshape(-1)
+    b = np.roll(f, -1, axis=1).reshape(-1)
+    key = np.minimum(a, b) * np.int64(n_vertices) + np.maximum(a, b)
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    same = np.flatnonzero(ks[:-1] == ks[1:])
+    if len(same) == 0:
+        return []
+    face_of_edge = order // 3
+    parent = list(range(m))
+    rank = [0] * m
+    for rx, ry in zip(face_of_edge[same].tolist(), face_of_edge[same + 1].tolist()):
+        while parent[rx] != rx:
+            parent[rx] = parent[parent[rx]]
+            rx = parent[rx]
+        while parent[ry] != ry:
+            parent[ry] = parent[parent[ry]]
+            ry = parent[ry]
+        if rx != ry:
+            if rank[rx] < rank[ry]:
+                rx, ry = ry, rx
+            parent[ry] = rx
+            if rank[rx] == rank[ry]:
+                rank[rx] += 1
+    groups: dict[int, list[int]] = {}
+    for i in range(m):
+        r = i
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        groups.setdefault(r, []).append(i)
+    return [np.asarray(idxs, dtype=np.int64) for idxs in groups.values() if len(idxs) >= 4]
+
+
+def _check_closed_component_volumes(
+    v64: np.ndarray,
+    v32: np.ndarray,
+    f: np.ndarray,
+) -> np.ndarray:
+    """Verify float32 signed-volume sign preservation per closed edge-connected component."""
+    checked = np.zeros(len(f), dtype=bool)
+    n_vertices = len(v64)
+    for idxs in _edge_connected_face_components(f, n_vertices):
+        fc = f[idxs]
+        if not _is_closed_oriented_indexed_mesh(fc, n_vertices):
+            continue
+        vol64 = _recentered_signed_volume(v64, fc)
+        vol32 = _recentered_signed_volume(v32, fc)
+        if not (math.isfinite(vol64) and math.isfinite(vol32)):
+            raise MeshIOError("Non-finite closed-mesh signed volume during STL float32 export")
+        if (vol64 > 0.0 and vol32 <= 0.0) or (vol64 < 0.0 and vol32 >= 0.0):
+            raise MeshIOError(
+                "STL float32 quantization inverted or collapsed closed-mesh signed volume (use PLY/OBJ)"
+            )
+        checked[idxs] = True
+    return checked
+
+
+def _welded_topology_counts(f_w: np.ndarray, n_verts: int) -> tuple[int, int, int, int, int]:
+    """Return ``(n_collapsed_faces, n_unique_faces, n_edges, n_nonmanifold_edges, n_inconsistent_edges)``."""
+    if len(f_w) == 0:
+        return 0, 0, 0, 0, 0
+    collapsed = (f_w[:, 0] == f_w[:, 1]) | (f_w[:, 1] == f_w[:, 2]) | (f_w[:, 0] == f_w[:, 2])
+    n_collapsed = int(np.count_nonzero(collapsed))
+    n_unique_faces = int(len(np.unique(np.sort(f_w, axis=1), axis=0)))
+    fv = f_w[~collapsed]
+    if len(fv) == 0:
+        return n_collapsed, n_unique_faces, 0, 0, 0
+    a = fv.reshape(-1)
+    b = np.roll(fv, -1, axis=1).reshape(-1)
+    key = np.minimum(a, b) * np.int64(max(1, n_verts)) + np.maximum(a, b)
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    new = np.ones(len(ks), dtype=bool)
+    new[1:] = ks[1:] != ks[:-1]
+    starts = np.flatnonzero(new)
+    counts = np.diff(np.append(starts, len(ks)))
+    n_edges = int(len(starts))
+    n_nm = int(np.count_nonzero(counts > 2))
+    two = starts[counts == 2]
+    n_inc = int(np.count_nonzero(a[order[two]] == a[order[two + 1]])) if len(two) > 0 else 0
+    return n_collapsed, n_unique_faces, n_edges, n_nm, n_inc
+
+
+def _validate_and_quantize_stl_float32(
+    v: np.ndarray,
+    f: np.ndarray,
+    *,
+    strict: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate float32 STL quantization and return ``(tri_f32, nrm_f32)`` matching quantized vertices."""
+    if float(np.abs(v).max()) > 3.0e38:
+        raise MeshIOError("coordinates exceed float32 range")
+    v32_f32 = v.astype(np.float32)
+    if not np.all(np.isfinite(v32_f32)):
+        raise MeshIOError("coordinates overflowed float32 range")
+    v32 = v32_f32.astype(np.float64)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        a64, b64, c64 = v[f].transpose(1, 0, 2)
+        cross64 = np.cross(b64 - a64, c64 - a64)
+        ln64 = np.linalg.norm(cross64, axis=1)
+        a32, b32, c32 = v32[f].transpose(1, 0, 2)
+        cross32 = np.cross(b32 - a32, c32 - a32)
+        ln32 = np.linalg.norm(cross32, axis=1)
+    if not (np.isfinite(cross64).all() and np.isfinite(ln64).all() and np.isfinite(cross32).all() and np.isfinite(ln32).all()):
+        raise MeshIOError("Non-finite triangle area during STL float32 conversion")
+
+    n_deg32 = int(np.count_nonzero(ln32 == 0.0))
+    if n_deg32 == len(f):
+        raise MeshIOError(f"{len(f)} degenerate faces among {len(f)} triangles after float32 conversion")
+
+    if strict:
+        n_deg64 = int(np.count_nonzero(ln64 == 0.0))
+        if n_deg64 > 0:
+            raise MeshIOError(f"{n_deg64} degenerate faces among {len(f)} triangles")
+        if n_deg32 > 0:
+            raise MeshIOError(f"{n_deg32} degenerate faces among {len(f)} triangles after float32 conversion")
+        dots = np.einsum("ij,ij->i", cross64 / ln64[:, None], cross32 / ln32[:, None])
+        if not np.all(np.isfinite(dots)) or np.any(dots <= 0.0):
+            raise MeshIOError("STL float32 quantization inverted triangle orientation (use PLY/OBJ or recenter)")
+
+        ref_ids, f_ref_flat = np.unique(f, return_inverse=True)
+        f_ref = f_ref_flat.reshape(-1, 3)
+        v64_sub = np.where(v[ref_ids] == 0.0, 0.0, v[ref_ids])
+        v64_u, inv64 = np.unique(v64_sub, axis=0, return_inverse=True)
+        f64_w = inv64.ravel()[f_ref.ravel()].reshape(-1, 3)
+
+        v32_sub = np.where(v32_f32[ref_ids] == 0.0, np.float32(0.0), v32_f32[ref_ids])
+        v32_u, inv32 = np.unique(v32_sub, axis=0, return_inverse=True)
+        f32_w = inv32.ravel()[f_ref.ravel()].reshape(-1, 3)
+
+        c_ref, uf_ref, _ne_ref, nm_ref, inc_ref = _welded_topology_counts(f_ref, len(ref_ids))
+        c64, uf64, ne64, nm64, inc64 = _welded_topology_counts(f64_w, len(v64_u))
+        c32, uf32, ne32, nm32, inc32 = _welded_topology_counts(f32_w, len(v32_u))
+
+        if len(v32_u) != len(v64_u):
+            raise MeshIOError(
+                "STL float32 quantization merged distinct vertices and altered welded topology (use PLY/OBJ)"
+            )
+        if c32 > 0 or c64 > 0 or c_ref > 0:
+            raise MeshIOError(
+                "STL float32 quantization produced collapsed faces in welded topology (use PLY/OBJ)"
+            )
+        if uf32 < uf64 or uf32 < uf_ref:
+            raise MeshIOError(
+                "STL float32 quantization introduced coincident faces in welded topology (use PLY/OBJ)"
+            )
+        if ne32 != ne64 or nm32 > nm64 or nm32 > nm_ref or inc32 > inc64 or inc32 > inc_ref:
+            raise MeshIOError(
+                "STL float32 quantization introduced non-manifold or inconsistent welded edges (use PLY/OBJ)"
+            )
+
+        checked = _check_closed_component_volumes(v, v32, f)
+        if int(np.count_nonzero(~checked)) >= 4:
+            # Keep float32 coordinates strictly index-aligned with float64-sorted v64_u / f64_w
+            # (v32_u from np.unique(v32_sub) can be permuted relative to v64_u when distinct float64 x-coords tie in float32).
+            _check_closed_component_volumes(v64_u, v64_u.astype(np.float32).astype(np.float64), f64_w)
+
+    # Always compute stored STL facet normals from the quantized float32 vertices so normals match geometry.
+    nrm32 = np.zeros_like(cross32)
+    ok32 = ln32 > 0.0
+    nrm32[ok32] = cross32[ok32] / ln32[ok32, None]
+    return v32_f32[f].astype("<f4", copy=False), nrm32.astype("<f4")
+
+
 def write_mesh(
     path: str | os.PathLike[str] | PurePath,
     vertices: np.ndarray,
@@ -1018,20 +1264,7 @@ def write_mesh(
         v, f = _finalize_mesh(vertices, faces)
         _check_indexed_faces(v, f, strict)
         if ext == ".stl":
-            if float(np.abs(v).max()) > 3.0e38:
-                raise MeshIOError("coordinates exceed float32 range")
-            v32 = v.astype(np.float32).astype(np.float64)
-            if strict:
-                _check_indexed_faces(v32, f, True)
-            else:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    a32, b32, c32 = v32[f].transpose(1, 0, 2)
-                    cross32 = np.cross(b32 - a32, c32 - a32)
-                if not np.isfinite(cross32).all():
-                    raise MeshIOError("Non-finite triangle area after float32 conversion")
-                if int(np.count_nonzero(~cross32.any(axis=1))) == len(f):
-                    raise MeshIOError(f"{len(f)} degenerate faces among {len(f)} triangles after float32 conversion")
-            return write_stl_binary(dest, v, f, note=note)
+            return write_stl_binary(dest, v, f, note=note, strict=strict)
         if ext == ".obj":
             with TemporaryDirectory(prefix=".ivn-mesh-", dir=dest.parent) as tmp_dir:
                 staged = Path(tmp_dir) / f"staged{ext}"
@@ -1121,52 +1354,38 @@ def write_stl_binary(
     faces: np.ndarray,
     *,
     note: str = "",
+    strict: bool = True,
 ) -> int:
     """Write a binary STL (little-endian, float32, units as given: expected mm).
 
     The 80-byte header always starts with :data:`STL_RESEARCH_LABEL` (ASCII), so a
     research mesh can never be mistaken for a cleared clinical guide; ``note`` is
     appended (truncated to fit). The header never starts with ``solid`` so readers
-    do not confuse it with ASCII STL. Facet normals are the unit geometric normals
-    (zero vector for degenerate triangles). Fails closed with :class:`MeshIOError`
-    on bad shapes, non-finite values, out-of-range indices, float32 overflow, or an
-    existing non-file path. Returns the number of triangles written.
+    do not confuse it with ASCII STL. Facet normals are unit geometric normals of
+    the quantized float32 triangles (zero vector for degenerate triangles when
+    ``strict=False``). Fails closed with :class:`MeshIOError` on bad shapes,
+    bool/non-finite values, out-of-range indices, float32 overflow, collapsed or
+    orientation-inverted float32 triangles (when ``strict=True``), or an existing
+    non-file path. Returns the number of triangles written.
     """
-    raw_v = np.asarray(vertices)
-    if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
-        raise MeshIOError(f"vertices must be numeric (non-bool), got dtype={raw_v.dtype}")
-    v = np.asarray(raw_v, dtype=np.float64)
-    f = np.asarray(faces)
-    if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
-        raise MeshIOError(f"vertices must have shape (N, 3) with N >= 1, got {v.shape}")
-    if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
-        raise MeshIOError(f"faces must have shape (M, 3) with M >= 1, got {f.shape}")
-    if f.dtype == bool or not np.issubdtype(f.dtype, np.integer):
-        raise MeshIOError("faces must be an integer array")
-    if not np.all(np.isfinite(v)):
-        raise MeshIOError("vertices contain NaN or infinite coordinates")
-    if int(f.min()) < 0 or int(f.max()) >= len(v):
-        raise MeshIOError(f"face vertex index out of bounds [0, {len(v) - 1}]")
-    if float(np.abs(v).max()) > 3.0e38:
-        raise MeshIOError("coordinates exceed float32 range")
+    if not isinstance(strict, bool):
+        raise MeshIOError("strict must be a boolean")
+    v, f = _finalize_mesh(vertices, faces)
     if not isinstance(note, str):
         raise MeshIOError("note must be a string")
+    if "\n" in note or "\r" in note:
+        raise MeshIOError("note must be single-line ASCII")
     try:
         header = (STL_RESEARCH_LABEL + (" | " + note if note else "")).encode("ascii")
     except UnicodeEncodeError as exc:
         raise MeshIOError("note must be ASCII") from exc
     header = header[:80].ljust(80, b" ")
 
+    tri_f32, nrm_f32 = _validate_and_quantize_stl_float32(v, f, strict=strict)
     target = _normalize_output_path(path, require_supported_ext=False)
-    tri = v[f.astype(np.int64)]  # (M, 3, 3)
-    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    ln = np.linalg.norm(nrm, axis=1)
-    ok = ln > 0.0
-    nrm[ok] /= ln[ok, None]
-    nrm[~ok] = 0.0
     rec = np.zeros(len(f), dtype=_STL_BINARY_DTYPE)
-    rec["normal"] = nrm.astype("<f4")
-    rec["vertices"] = tri.astype("<f4")
+    rec["normal"] = nrm_f32
+    rec["vertices"] = tri_f32
     try:
         with TemporaryDirectory(prefix=".ivn-stl-", dir=target.parent) as tmp_dir:
             staged = Path(tmp_dir) / "staged.stl"

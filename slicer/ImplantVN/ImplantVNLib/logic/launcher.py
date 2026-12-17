@@ -39,15 +39,35 @@ def find_slicer(env: Optional[Mapping[str, str]] = None, *, platform=None, home=
                 return path
     if platform == "win32":
         installs = []
-        for key in ("LOCALAPPDATA", "ProgramFiles"):
+        seen_folders = set()
+        candidate_roots = []
+        for key, subdirs in (
+            ("LOCALAPPDATA", ("slicer.org",)),
+            ("ProgramFiles", ("slicer.org", "")),
+            ("ProgramW6432", ("slicer.org", "")),
+        ):
             base = env.get(key) or env.get(key.upper())
             if not base:
                 continue
-            folder = Path(base) / "slicer.org" if key == "LOCALAPPDATA" else Path(base)
+            for sub in subdirs:
+                folder = Path(base) / sub if sub else Path(base)
+                folder_key = str(folder)
+                if folder_key in seen_folders:
+                    continue
+                seen_folders.add(folder_key)
+                candidate_roots.append(folder)
+        for folder in candidate_roots:
             for path in folder.glob("Slicer 5.*/Slicer.exe"):
-                version = re.fullmatch(r"Slicer (5(?:\.\d+)+)", path.parent.name, re.IGNORECASE)
-                if version and usable(path):
-                    installs.append((tuple(map(int, version[1].split("."))), path))
+                match = re.fullmatch(
+                    r"Slicer (5(?:\.\d+)+)(?:-([0-9A-Za-z][0-9A-Za-z._-]*))?",
+                    path.parent.name,
+                    re.IGNORECASE,
+                )
+                if match and usable(path):
+                    ver_tuple = tuple(map(int, match[1].split(".")))
+                    suffix = match[2] or ""
+                    # Prefer stable releases (no suffix) over dated/preview builds at the same version.
+                    installs.append(((ver_tuple, 1 if not suffix else 0, suffix), path))
         if installs:
             return max(installs, key=lambda item: item[0])[1]
     return None

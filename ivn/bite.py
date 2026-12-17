@@ -2954,6 +2954,8 @@ _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS = math.sin(math.radians(6.0))
 _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG = 32.0
 _SCANBODY_BEVEL_CROSS_EDGE_COS = math.cos(math.radians(35.0))
 _SCANBODY_BEVEL_MIN_RECESS_FRAC = 0.03
+_SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG = 4.0
+_SCANBODY_BEVEL_SMOOTH_BND_MIN_DEG = 12.0
 _SCANBODY_MAX_CYL_RMS_FRAC = 0.08
 _SCANBODY_MAX_CYL_RMS_FLOOR_MM = 0.05
 _SCANBODY_STATUS_VALUES = frozenset({"PASS", "FAIL"})
@@ -3614,146 +3616,215 @@ def _scanbody_evaluate_axis_candidate(
 
     e1, e2 = _scanbody_orthonormal_basis(axis)
 
-    # Accumulate area weights onto unique lateral vertices (zero chord-sagitta bias on cylinders)
     lat_faces = faces[lat_idx]
     lat_areas = face_areas[lat_idx]
-    vert_w = np.zeros(len(vertices_c), dtype=np.float64)
-    third_a = lat_areas / 3.0
-    np.add.at(vert_w, lat_faces[:, 0], third_a)
-    np.add.at(vert_w, lat_faces[:, 1], third_a)
-    np.add.at(vert_w, lat_faces[:, 2], third_a)
-    u_lat_verts = np.flatnonzero(vert_w > 0.0)
-    if len(u_lat_verts) < 6:
-        return None
-
-    v_lat = vertices_c[u_lat_verts]
-    v_2d = np.column_stack((v_lat @ e1, v_lat @ e2))
-    circ = _scanbody_fit_circle_irls(v_2d, vert_w[u_lat_verts])
-    if circ is None:
-        return None
-    c2d, radius = circ
-    if not math.isfinite(radius) or radius <= 1e-6:
-        return None
-
-    # Evaluate true cylindrical-wall inliers using both radial distance and radial normal alignment
     fc_lat = face_centroids_c[lat_idx]
     fc_2d = np.column_stack((fc_lat @ e1, fc_lat @ e2))
-    rel_fc = fc_2d - c2d[None, :]
-    r_fc = np.linalg.norm(rel_fc, axis=1)
-    ok_r = r_fc > 1e-9
-    if int(np.sum(ok_r)) < 6:
-        return None
-
-    r_hat = np.zeros_like(rel_fc)
-    r_hat[ok_r] = rel_fc[ok_r] / r_fc[ok_r, None]
     fn_lat = face_normals[lat_idx]
     fn_2d = np.column_stack((fn_lat @ e1, fn_lat @ e2))
     fn_2d_norm = np.linalg.norm(fn_2d, axis=1)
     ok_n = fn_2d_norm > 1e-9
-    signed_radial_align = np.zeros(len(lat_idx), dtype=np.float64)
-    both_ok = ok_r & ok_n
-    signed_radial_align[both_ok] = np.einsum(
-        "ij,ij->i", fn_2d[both_ok] / fn_2d_norm[both_ok, None], r_hat[both_ok]
-    )
-
-    rad_tol = max(0.05 * radius, 0.05)
-    # Every vertex of a true cylindrical-wall triangle must also lie near the cylinder radius
-    # (excludes end-cap fan triangles whose center vertex lies on the axis when testing orthogonal axes).
     all_v_2d = np.column_stack((vertices_c @ e1, vertices_c @ e2))
-    all_v_r = np.linalg.norm(all_v_2d - c2d[None, :], axis=1)
-    lat_f_vr = all_v_r[lat_faces]
-    verts_on_cyl = np.all(np.abs(lat_f_vr - radius) <= rad_tol, axis=1)
 
-    geom_cyl = both_ok & verts_on_cyl & (np.abs(r_fc - radius) <= rad_tol)
-    cyl_sub = geom_cyl & (signed_radial_align >= _SCANBODY_RADIAL_NORMAL_COS)
-    cyl_inward = geom_cyl & (signed_radial_align <= -_SCANBODY_RADIAL_NORMAL_COS)
+    def _fit_circle_for_face_subset(sub_face_idx: np.ndarray) -> tuple[np.ndarray, float] | None:
+        if len(sub_face_idx) < 6:
+            return None
+        vw = np.zeros(len(vertices_c), dtype=np.float64)
+        sf = faces[sub_face_idx]
+        ta = face_areas[sub_face_idx] / 3.0
+        np.add.at(vw, sf[:, 0], ta)
+        np.add.at(vw, sf[:, 1], ta)
+        np.add.at(vw, sf[:, 2], ta)
+        uv = np.flatnonzero(vw > 0.0)
+        if len(uv) < 6:
+            return None
+        circ_sub = _scanbody_fit_circle_irls(all_v_2d[uv], vw[uv])
+        if circ_sub is None:
+            return None
+        c_s, r_s = circ_sub
+        if not (np.all(np.isfinite(c_s)) and math.isfinite(r_s) and r_s > 1e-6):
+            return None
+        return c_s, float(r_s)
 
-    outward_area = float(np.sum(face_areas[lat_idx[cyl_sub]])) if np.any(cyl_sub) else 0.0
-    inward_area = float(np.sum(face_areas[lat_idx[cyl_inward]])) if np.any(cyl_inward) else 0.0
-    if int(np.sum(cyl_inward)) >= 6 and inward_area >= 0.15 * total_area and inward_area > outward_area:
-        inward_idx = lat_idx[cyl_inward]
-        inward_axis_dots = face_normals[inward_idx] @ axis
-        inward_ortho_rms = float(np.sqrt(np.average(inward_axis_dots ** 2, weights=face_areas[inward_idx])))
-        inward_angles = np.arctan2(rel_fc[cyl_inward, 1], rel_fc[cyl_inward, 0])
-        inward_n_angles = np.arctan2(fn_2d[cyl_inward, 1], fn_2d[cyl_inward, 0])
-        if (
-            math.isfinite(inward_ortho_rms)
-            and inward_ortho_rms <= _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS
-            and _scanbody_max_azimuth_gap_deg(inward_angles) < 180.0
-            and _scanbody_second_largest_gap_deg(inward_n_angles) <= _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG
+    # Separate outward lateral faces from internal coaxial bores (e.g. hollow screw channels)
+    # so an internal bore never biases the outer cylindrical post circle fit.
+    lat_area_tot = float(np.sum(lat_areas))
+    if not math.isfinite(lat_area_tot) or lat_area_tot <= 0.0:
+        return None
+    c2d_0 = np.sum(lat_areas[:, None] * fc_2d, axis=0) / lat_area_tot
+    rel_0 = fc_2d - c2d_0[None, :]
+    r_0 = np.linalg.norm(rel_0, axis=1)
+    ok_0 = (r_0 > 1e-9) & ok_n
+    sra_0 = np.zeros(len(lat_idx), dtype=np.float64)
+    if np.any(ok_0):
+        sra_0[ok_0] = np.einsum(
+            "ij,ij->i", fn_2d[ok_0] / fn_2d_norm[ok_0, None], rel_0[ok_0] / r_0[ok_0, None]
+        )
+    out_lat_mask = sra_0 >= 0.3
+
+    circle_hyps: list[tuple[np.ndarray, float]] = []
+
+    def _add_hyp(hyp: tuple[np.ndarray, float] | None) -> None:
+        if hyp is None:
+            return
+        ch, rh = hyp
+        for prev_c, prev_r in circle_hyps:
+            if float(np.linalg.norm(ch - prev_c)) <= 1e-4 * max(rh, 1.0) and abs(rh - prev_r) <= 1e-4 * max(rh, 1.0):
+                return
+        circle_hyps.append((ch, rh))
+
+    if int(np.sum(out_lat_mask)) >= 6:
+        _add_hyp(_fit_circle_for_face_subset(lat_idx[out_lat_mask]))
+        # Also test outer radial band in case a scanbody has a stepped lower collar + wider upper post
+        r_out = r_0[out_lat_mask]
+        w_out = lat_areas[out_lat_mask]
+        ord_ro = np.argsort(r_out, kind="stable")
+        sr_out = r_out[ord_ro]
+        sw_out = w_out[ord_ro]
+        cdf_out = np.cumsum(sw_out) / float(np.sum(sw_out))
+        r75 = float(sr_out[min(int(np.searchsorted(cdf_out, 0.75)), len(sr_out) - 1)])
+        outer_band = out_lat_mask & (r_0 >= 0.85 * r75)
+        if int(np.sum(outer_band)) >= 6 and int(np.sum(outer_band)) < int(np.sum(out_lat_mask)):
+            _add_hyp(_fit_circle_for_face_subset(lat_idx[outer_band]))
+    _add_hyp(_fit_circle_for_face_subset(lat_idx))
+
+    if not circle_hyps:
+        return None
+
+    best_outward: dict[str, Any] | None = None
+    found_inverted_open = False
+
+    for c2d_h, radius_h in circle_hyps:
+        c2d = c2d_h
+        radius = radius_h
+
+        # Evaluate true cylindrical-wall inliers using both radial distance and radial normal alignment
+        rel_fc = fc_2d - c2d[None, :]
+        r_fc = np.linalg.norm(rel_fc, axis=1)
+        ok_r = r_fc > 1e-9
+        if int(np.sum(ok_r)) < 6:
+            continue
+
+        r_hat = np.zeros_like(rel_fc)
+        r_hat[ok_r] = rel_fc[ok_r] / r_fc[ok_r, None]
+        signed_radial_align = np.zeros(len(lat_idx), dtype=np.float64)
+        both_ok = ok_r & ok_n
+        signed_radial_align[both_ok] = np.einsum(
+            "ij,ij->i", fn_2d[both_ok] / fn_2d_norm[both_ok, None], r_hat[both_ok]
+        )
+
+        rad_tol = max(0.05 * radius, 0.05)
+        # Every vertex of a true cylindrical-wall triangle must also lie near the cylinder radius
+        # (excludes end-cap fan triangles whose center vertex lies on the axis when testing orthogonal axes).
+        all_v_r = np.linalg.norm(all_v_2d - c2d[None, :], axis=1)
+        lat_f_vr = all_v_r[lat_faces]
+        verts_on_cyl = np.all(np.abs(lat_f_vr - radius) <= rad_tol, axis=1)
+
+        geom_cyl = both_ok & verts_on_cyl & (np.abs(r_fc - radius) <= rad_tol)
+        cyl_sub = geom_cyl & (signed_radial_align >= _SCANBODY_RADIAL_NORMAL_COS)
+        cyl_inward = geom_cyl & (signed_radial_align <= -_SCANBODY_RADIAL_NORMAL_COS)
+
+        outward_area = float(np.sum(face_areas[lat_idx[cyl_sub]])) if np.any(cyl_sub) else 0.0
+        inward_area = float(np.sum(face_areas[lat_idx[cyl_inward]])) if np.any(cyl_inward) else 0.0
+        if int(np.sum(cyl_inward)) >= 6 and inward_area >= 0.15 * total_area and inward_area > outward_area:
+            inward_idx = lat_idx[cyl_inward]
+            inward_axis_dots = face_normals[inward_idx] @ axis
+            inward_ortho_rms = float(np.sqrt(np.average(inward_axis_dots ** 2, weights=face_areas[inward_idx])))
+            inward_angles = np.arctan2(rel_fc[cyl_inward, 1], rel_fc[cyl_inward, 0])
+            inward_n_angles = np.arctan2(fn_2d[cyl_inward, 1], fn_2d[cyl_inward, 0])
+            if (
+                math.isfinite(inward_ortho_rms)
+                and inward_ortho_rms <= _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS
+                and _scanbody_max_azimuth_gap_deg(inward_angles) < 180.0
+                and _scanbody_second_largest_gap_deg(inward_n_angles) <= _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG
+            ):
+                found_inverted_open = True
+                continue
+
+        if int(np.sum(cyl_sub)) < 6:
+            continue
+
+        cyl_faces_idx = lat_idx[cyl_sub]
+        cyl_area = float(np.sum(face_areas[cyl_faces_idx]))
+        if cyl_area < 0.15 * total_area:
+            continue
+        # Reject spheres/ellipsoids whose equatorial belt normals tilt monotonically along the axis
+        axis_dots_cyl = face_normals[cyl_faces_idx] @ axis
+        axis_ortho_rms = float(np.sqrt(np.average(axis_dots_cyl ** 2, weights=face_areas[cyl_faces_idx])))
+        if not math.isfinite(axis_ortho_rms) or axis_ortho_rms > _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS:
+            continue
+
+        # Require > 180 deg circular azimuthal span AND smooth cylindrical normal sampling
+        # (SO(2)-invariant 2nd-largest normal gap <= 32 deg rejects boxes, hexagons, octagons).
+        angles = np.arctan2(rel_fc[cyl_sub, 1], rel_fc[cyl_sub, 0])
+        max_gap_deg = _scanbody_max_azimuth_gap_deg(angles)
+        if max_gap_deg >= 180.0:
+            continue
+        cyl_n_angles = np.arctan2(fn_2d[cyl_sub, 1], fn_2d[cyl_sub, 0])
+        if _scanbody_second_largest_gap_deg(cyl_n_angles) > _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG:
+            continue
+
+        # Re-fit circle strictly on vertices of verified cylindrical-wall faces for exact radius
+        cyl_v_w = np.zeros(len(vertices_c), dtype=np.float64)
+        cyl_f_arr = faces[cyl_faces_idx]
+        cyl_third = face_areas[cyl_faces_idx] / 3.0
+        np.add.at(cyl_v_w, cyl_f_arr[:, 0], cyl_third)
+        np.add.at(cyl_v_w, cyl_f_arr[:, 1], cyl_third)
+        np.add.at(cyl_v_w, cyl_f_arr[:, 2], cyl_third)
+        u_cyl_v = np.flatnonzero(cyl_v_w > 0.0)
+        if len(u_cyl_v) >= 6:
+            vc_2d = np.column_stack((vertices_c[u_cyl_v] @ e1, vertices_c[u_cyl_v] @ e2))
+            refined = _scanbody_fit_circle_irls(vc_2d, cyl_v_w[u_cyl_v])
+            if refined is not None:
+                c2d, radius = refined
+
+        vc_all = vertices_c[u_cyl_v]
+        vc_2d_fin = np.column_stack((vc_all @ e1, vc_all @ e2))
+        r_verts = np.linalg.norm(vc_2d_fin - c2d[None, :], axis=1)
+        cyl_rms = float(np.sqrt(np.average((r_verts - radius) ** 2, weights=cyl_v_w[u_cyl_v])))
+        # Reject square/triangular prisms whose vertices match a circle but whose face centroids sag deeply
+        fc_rel_fin = fc_2d[cyl_sub] - c2d[None, :]
+        r_fc_fin = np.linalg.norm(fc_rel_fin, axis=1)
+        fc_rms = float(np.sqrt(np.average((r_fc_fin - radius) ** 2, weights=face_areas[cyl_faces_idx])))
+        if not (math.isfinite(cyl_rms) and math.isfinite(fc_rms)) or fc_rms > 0.08 * radius + 0.05:
+            continue
+
+        axial_proj = vc_all @ axis
+        z_min = float(np.min(axial_proj))
+        z_max = float(np.max(axial_proj))
+        height = z_max - z_min
+        if not math.isfinite(height) or height <= 1e-6:
+            continue
+        z_mid = 0.5 * (z_min + z_max)
+        center_c = float(c2d[0]) * e1 + float(c2d[1]) * e2 + z_mid * axis
+
+        cand_dict = {
+            "axis": axis,
+            "e1": e1,
+            "e2": e2,
+            "c2d": c2d,
+            "center_c": center_c,
+            "radius": float(radius),
+            "height": float(height),
+            "cyl_rms": float(cyl_rms),
+            "cyl_area": float(cyl_area),
+            "max_gap_deg": float(max_gap_deg),
+            "cyl_faces_idx": cyl_faces_idx,
+        }
+        if best_outward is None or (
+            cand_dict["cyl_area"],
+            -cand_dict["cyl_rms"] / max(cand_dict["radius"], 1e-9),
+        ) > (
+            best_outward["cyl_area"],
+            -best_outward["cyl_rms"] / max(best_outward["radius"], 1e-9),
         ):
-            return {"inverted_open_shell": True}
+            best_outward = cand_dict
 
-    if int(np.sum(cyl_sub)) < 6:
-        return None
-
-    cyl_faces_idx = lat_idx[cyl_sub]
-    cyl_area = float(np.sum(face_areas[cyl_faces_idx]))
-    if cyl_area < 0.15 * total_area:
-        return None
-    # Reject spheres/ellipsoids whose equatorial belt normals tilt monotonically along the axis
-    axis_dots_cyl = face_normals[cyl_faces_idx] @ axis
-    axis_ortho_rms = float(np.sqrt(np.average(axis_dots_cyl ** 2, weights=face_areas[cyl_faces_idx])))
-    if not math.isfinite(axis_ortho_rms) or axis_ortho_rms > _SCANBODY_CYL_AXIS_ORTHO_MAX_RMS:
-        return None
-
-    # Require > 180 deg circular azimuthal span AND smooth cylindrical normal sampling
-    # (SO(2)-invariant 2nd-largest normal gap <= 32 deg rejects boxes, hexagons, octagons).
-    angles = np.arctan2(rel_fc[cyl_sub, 1], rel_fc[cyl_sub, 0])
-    max_gap_deg = _scanbody_max_azimuth_gap_deg(angles)
-    if max_gap_deg >= 180.0:
-        return None
-    cyl_n_angles = np.arctan2(fn_2d[cyl_sub, 1], fn_2d[cyl_sub, 0])
-    if _scanbody_second_largest_gap_deg(cyl_n_angles) > _SCANBODY_CYL_MAX_SECOND_NORMAL_GAP_DEG:
-        return None
-
-    # Re-fit circle strictly on vertices of verified cylindrical-wall faces for exact radius
-    cyl_v_w = np.zeros(len(vertices_c), dtype=np.float64)
-    cyl_f_arr = faces[cyl_faces_idx]
-    cyl_third = face_areas[cyl_faces_idx] / 3.0
-    np.add.at(cyl_v_w, cyl_f_arr[:, 0], cyl_third)
-    np.add.at(cyl_v_w, cyl_f_arr[:, 1], cyl_third)
-    np.add.at(cyl_v_w, cyl_f_arr[:, 2], cyl_third)
-    u_cyl_v = np.flatnonzero(cyl_v_w > 0.0)
-    if len(u_cyl_v) >= 6:
-        vc_2d = np.column_stack((vertices_c[u_cyl_v] @ e1, vertices_c[u_cyl_v] @ e2))
-        refined = _scanbody_fit_circle_irls(vc_2d, cyl_v_w[u_cyl_v])
-        if refined is not None:
-            c2d, radius = refined
-
-    vc_all = vertices_c[u_cyl_v]
-    vc_2d_fin = np.column_stack((vc_all @ e1, vc_all @ e2))
-    r_verts = np.linalg.norm(vc_2d_fin - c2d[None, :], axis=1)
-    cyl_rms = float(np.sqrt(np.average((r_verts - radius) ** 2, weights=cyl_v_w[u_cyl_v])))
-    # Reject square/triangular prisms whose vertices match a circle but whose face centroids sag deeply
-    fc_rel_fin = fc_2d[cyl_sub] - c2d[None, :]
-    r_fc_fin = np.linalg.norm(fc_rel_fin, axis=1)
-    fc_rms = float(np.sqrt(np.average((r_fc_fin - radius) ** 2, weights=face_areas[cyl_faces_idx])))
-    if not (math.isfinite(cyl_rms) and math.isfinite(fc_rms)) or fc_rms > 0.08 * radius + 0.05:
-        return None
-
-    axial_proj = vc_all @ axis
-    z_min = float(np.min(axial_proj))
-    z_max = float(np.max(axial_proj))
-    height = z_max - z_min
-    if not math.isfinite(height) or height <= 1e-6:
-        return None
-    z_mid = 0.5 * (z_min + z_max)
-    center_c = float(c2d[0]) * e1 + float(c2d[1]) * e2 + z_mid * axis
-
-    return {
-        "axis": axis,
-        "e1": e1,
-        "e2": e2,
-        "c2d": c2d,
-        "center_c": center_c,
-        "radius": float(radius),
-        "height": float(height),
-        "cyl_rms": float(cyl_rms),
-        "cyl_area": float(cyl_area),
-        "max_gap_deg": float(max_gap_deg),
-        "cyl_faces_idx": cyl_faces_idx,
-    }
+    if best_outward is not None:
+        return best_outward
+    if found_inverted_open:
+        return {"inverted_open_shell": True}
+    return None
 
 
 def evaluate_scanbody_mesh_geometry_qc(
@@ -4010,11 +4081,13 @@ def evaluate_scanbody_mesh_geometry_qc(
         h_signed[ok_ra] = np.einsum("ij,ij->i", rel_all[ok_ra], fn_2d_unit)
         rad_align_all[ok_ra] = np.einsum("ij,ij->i", fn_2d_unit, rel_all[ok_ra] / r_all[ok_ra, None])
 
-    lat_ra_mask = (abs_dot_axis <= _SCANBODY_LAT_SIN) & ok_ra
-    if np.any(lat_ra_mask):
-        lat_area_sum = float(np.sum(face_areas[lat_ra_mask]))
+    outer_lat_ra_mask = (abs_dot_axis <= _SCANBODY_LAT_SIN) & ok_ra & (r_all >= est_r - max(0.10 * est_r, 0.10))
+    if np.any(outer_lat_ra_mask):
+        lat_area_sum = float(np.sum(face_areas[outer_lat_ra_mask]))
         if lat_area_sum > 0.0:
-            lat_align_mean = float(np.sum(face_areas[lat_ra_mask] * rad_align_all[lat_ra_mask]) / lat_area_sum)
+            lat_align_mean = float(
+                np.sum(face_areas[outer_lat_ra_mask] * rad_align_all[outer_lat_ra_mask]) / lat_area_sum
+            )
             if not math.isfinite(lat_align_mean) or lat_align_mean <= 0.0:
                 raise BiteError("Scanbody mesh lateral normals point inward (inverted orientation)")
 
@@ -4031,12 +4104,20 @@ def evaluate_scanbody_mesh_geometry_qc(
     else:
         h_cyl = est_r
 
-    recess_tol = max(_SCANBODY_BEVEL_MIN_RECESS_FRAC * est_r, 2.0 * p_tol)
+    # Decouple recess threshold from flat_planarity_tol_mm so loosening p_tol is strictly monotonic.
+    recess_tol = _SCANBODY_BEVEL_MIN_RECESS_FRAC * est_r
     recess_limit = min(est_r, h_cyl) - recess_tol
     axis_pt_c = float(c2d[0]) * e1 + float(c2d[1]) * e2
+    all_v_2d_post = np.column_stack((v_c @ e1, v_c @ e2))
+    all_v_r_post = np.linalg.norm(all_v_2d_post - c2d[None, :], axis=1)
+    cyl_step_rad = 2.0 * math.acos(min(max(h_cyl / max(est_r, 1e-12), 0.0), 1.0))
+    cyl_step_deg = math.degrees(cyl_step_rad)
+    skip_chord_min_d = est_r * math.cos(min(1.5 * cyl_step_rad, math.pi / 3.0)) - 0.02 * est_r
 
     # Collect the ENTIRE contiguous recessed lateral or oblique non-cap bevel region and fit ONE single plane
-    # per contiguous region (never splitting a kinked V-bevel into isolated half-facets).
+    # per contiguous region (never splitting a kinked V-bevel into isolated half-facets). When a recessed
+    # component wraps around a full filleted stepped collar (mean_align < cos(25 deg)), extract its strictly
+    # planar coplanar facets (edge_dot >= cos(2 deg)) so real commercial remeshed scanbodies recover their flat.
     is_oblique_face = non_cap_mask & (abs_dot_axis > _SCANBODY_LAT_SIN)
     is_recessed_lat_face = (
         non_cap_mask
@@ -4054,41 +4135,164 @@ def evaluate_scanbody_mesh_geometry_qc(
         edge_keep_bevel = np.empty((0,), dtype=bool)
     bevel_comps = _scanbody_connected_components(len(f), bevel_region_mask, fa, fb, edge_keep_bevel)
 
+    def _eval_bevel_comp(comp: np.ndarray) -> tuple[np.ndarray, float, float] | None:
+        fit = _scanbody_fit_plane_cluster(comp, v_c, f, face_normals, face_areas)
+        if fit is None:
+            return None
+        p_c, n_u, a_u, rms_u = fit
+        # Enforce strict non-cap orientation and outward normal relative to post_center.
+        if abs(float(np.dot(n_u, axis))) >= _SCANBODY_CAP_COS:
+            return None
+        if float(np.dot(n_u, p_c - center_c)) <= 0.0:
+            return None
+        mean_align = float(np.sum(face_areas[comp] * (face_normals[comp] @ n_u)) / a_u)
+        if not math.isfinite(mean_align) or mean_align < _SCANBODY_OFFCYL_MEAN_COS:
+            return None
+        if abs(float(np.dot(n_u, axis))) <= _SCANBODY_LAT_SIN:
+            n_perp = n_u - float(np.dot(n_u, axis)) * axis
+            n_perp_nrm = float(np.linalg.norm(n_perp))
+            if n_perp_nrm <= 1e-9:
+                return None
+            d_plane = float(np.dot(p_c - axis_pt_c, n_perp / n_perp_nrm))
+            if not math.isfinite(d_plane) or d_plane <= 0.0 or d_plane >= recess_limit:
+                return None
+            # Reject coarse skipped-vertex cylinder chords whose vertices all sit on the outer cylinder rim.
+            u_verts_c = np.unique(f[comp].ravel())
+            vr_c = all_v_r_post[u_verts_c]
+            if not bool(np.any(vr_c < recess_limit)) and d_plane >= skip_chord_min_d:
+                return None
+            # Reject smoothly curved oval cylinder walls: a lateral bevel without a sharp
+            # lateral boundary crease (e.g. a filleted remeshed flat) must still have tightly
+            # concentrated normals (n_rms <= 4 deg) AND genuine chord radial rise across the flat.
+            comp_ang_deg = np.degrees(np.arccos(np.clip(face_normals[comp] @ n_u, -1.0, 1.0)))
+            n_rms_deg = float(np.sqrt(np.average(comp_ang_deg ** 2, weights=face_areas[comp])))
+            if not math.isfinite(n_rms_deg):
+                return None
+            if len(fa) > 0:
+                in_c = np.zeros(len(f), dtype=bool)
+                in_c[comp] = True
+                bnd_e = in_c[fa] ^ in_c[fb]
+                if bool(np.any(bnd_e)):
+                    nb_faces = np.where(in_c[fa], fb, fa)[bnd_e]
+                    lat_bnd_mask = non_cap_mask[nb_faces]
+                    if bool(np.any(lat_bnd_mask)):
+                        lat_bnd_dots = edge_dot[bnd_e][lat_bnd_mask]
+                        lat_bnd_deg = np.degrees(np.arccos(np.clip(lat_bnd_dots, -1.0, 1.0)))
+                        bnd_p90_deg = float(np.percentile(lat_bnd_deg, 90.0))
+                        smooth_lim = max(_SCANBODY_BEVEL_SMOOTH_BND_MIN_DEG, 1.5 * cyl_step_deg)
+                        if bnd_p90_deg < smooth_lim:
+                            vr_span = float(np.max(vr_c) - np.min(vr_c))
+                            min_chord_span = 0.40 * max(est_r - d_plane, recess_tol)
+                            if n_rms_deg > _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG or vr_span < min_chord_span:
+                                return None
+        return n_u, a_u, rms_u
+
     bevel_candidates: list[tuple[np.ndarray, float, float]] = []
     for comp in bevel_comps:
         fit = _scanbody_fit_plane_cluster(comp, v_c, f, face_normals, face_areas)
         if fit is None:
             continue
-        p_c, n_u, a_u, rms_u = fit
-        # Enforce strict non-cap orientation and outward normal relative to post_center.
-        if abs(float(np.dot(n_u, axis))) >= _SCANBODY_CAP_COS:
-            continue
-        if float(np.dot(n_u, p_c - center_c)) <= 0.0:
-            continue
+        _, n_u, a_u, _ = fit
         mean_align = float(np.sum(face_areas[comp] * (face_normals[comp] @ n_u)) / a_u)
-        if not math.isfinite(mean_align) or mean_align < _SCANBODY_OFFCYL_MEAN_COS:
-            continue
-        if abs(float(np.dot(n_u, axis))) <= _SCANBODY_LAT_SIN:
-            n_perp = n_u - float(np.dot(n_u, axis)) * axis
-            n_perp_nrm = float(np.linalg.norm(n_perp))
-            if n_perp_nrm <= 1e-9:
-                continue
-            d_plane = float(np.dot(p_c - axis_pt_c, n_perp / n_perp_nrm))
-            if not math.isfinite(d_plane) or d_plane <= 0.0 or d_plane >= recess_limit:
-                continue
-        bevel_candidates.append((n_u, a_u, rms_u))
+        if math.isfinite(mean_align) and mean_align >= _SCANBODY_OFFCYL_MEAN_COS:
+            cand_res = _eval_bevel_comp(comp)
+            if cand_res is not None:
+                bevel_candidates.append(cand_res)
+        elif len(fa) > 0:
+            # Restrict <=2 deg sub-facet splitting strictly to coaxial wrap-around collar regions
+            # (azimuthal span > 180 deg around post axis, e.g. commercial filleted scanbodies);
+            # never split localized kinked V-bevel / wedge recesses (span <= 180 deg).
+            comp_r_ok = r_all[comp] > 1e-9
+            if int(np.sum(comp_r_ok)) >= 3:
+                comp_rel = rel_all[comp][comp_r_ok]
+                comp_angles = np.arctan2(comp_rel[:, 1], comp_rel[:, 0])
+                comp_az_span_deg = 360.0 - _scanbody_max_azimuth_gap_deg(comp_angles)
+            else:
+                comp_az_span_deg = 0.0
+            if comp_az_span_deg > 180.0:
+                comp_mask = np.zeros(len(f), dtype=bool)
+                comp_mask[comp] = True
+                for is_lat_sub, sub_mask in (
+                    (True, comp_mask & is_recessed_lat_face),
+                    (False, comp_mask & is_oblique_face),
+                ):
+                    if not bool(np.any(sub_mask)):
+                        continue
+                    sub_comps = _scanbody_connected_components(
+                        len(f), sub_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
+                    )
+                    if is_lat_sub and len(sub_comps) > 1:
+                        # Reject any recessed-lateral sub-facet sharing a sharp crease (edge_dot < cos(2 deg))
+                        # with another large coplanar recessed-lateral sub-facet (e.g., stepped-collar V-bevel).
+                        sub_id = np.full(len(f), -1, dtype=np.int64)
+                        sub_planar_area = np.zeros(len(sub_comps), dtype=np.float64)
+                        for s_idx, sc in enumerate(sub_comps):
+                            sub_id[sc] = s_idx
+                            s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
+                            if s_fit is None:
+                                continue
+                            _, sn_u, sa_u, _ = s_fit
+                            s_ma = float(np.sum(face_areas[sc] * (face_normals[sc] @ sn_u)) / sa_u)
+                            if not math.isfinite(s_ma) or s_ma < _SCANBODY_OFFCYL_MEAN_COS:
+                                continue
+                            s_ang = np.degrees(np.arccos(np.clip(face_normals[sc] @ sn_u, -1.0, 1.0)))
+                            s_nrms = float(np.sqrt(np.average(s_ang ** 2, weights=face_areas[sc])))
+                            if math.isfinite(s_nrms) and s_nrms <= _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG:
+                                sub_planar_area[s_idx] = sa_u
+                        sharp_e = (sub_id[fa] >= 0) & (sub_id[fb] >= 0) & (sub_id[fa] != sub_id[fb]) & (
+                            edge_dot < _SCANBODY_FLAT_EDGE_COS
+                        )
+                        adj_subs: list[set[int]] = [set() for _ in range(len(sub_comps))]
+                        for ei in np.flatnonzero(sharp_e):
+                            ia = int(sub_id[fa[ei]])
+                            ib = int(sub_id[fb[ei]])
+                            adj_subs[ia].add(ib)
+                            adj_subs[ib].add(ia)
+                        for s_idx, sub_comp in enumerate(sub_comps):
+                            cand_res = _eval_bevel_comp(sub_comp)
+                            if cand_res is None:
+                                continue
+                            _, a_cand, _ = cand_res
+                            nb_thresh = 0.25 * a_cand
+                            if any(sub_planar_area[nb] >= nb_thresh for nb in adj_subs[s_idx]):
+                                continue
+                            bevel_candidates.append(cand_res)
+                    else:
+                        for sub_comp in sub_comps:
+                            cand_res = _eval_bevel_comp(sub_comp)
+                            if cand_res is not None:
+                                bevel_candidates.append(cand_res)
 
-    # Select winning bevel candidate deterministically (prefer largest passing; else largest overall).
+    # Select winning bevel candidate deterministically (prefer largest passing; else largest overall),
+    # and fail closed on ambiguous multi-flat ties (prevents SE(3) normal branch flips).
     passing_bevels = [
         c for c in bevel_candidates if math.isfinite(c[1]) and c[1] >= min_a and math.isfinite(c[2]) and c[2] <= p_tol
     ]
     chosen_bevel: tuple[np.ndarray, float, float] | None = None
     if passing_bevels:
         passing_bevels.sort(key=lambda c: (-c[1], c[2]))
-        chosen_bevel = passing_bevels[0]
+        n_top, a_top, _ = passing_bevels[0]
+        ambiguous_tie = any(
+            math.isfinite(c[1])
+            and math.isfinite(c[2])
+            and c[2] <= p_tol
+            and float(np.dot(n_top, c[0])) < _SCANBODY_FLAT_CONE_COS
+            and c[1] >= 0.70 * a_top
+            for c in bevel_candidates
+        )
+        if not ambiguous_tie:
+            chosen_bevel = passing_bevels[0]
     elif bevel_candidates:
         bevel_candidates.sort(key=lambda c: (-c[1], c[2]))
-        chosen_bevel = bevel_candidates[0]
+        n_top, a_top, _ = bevel_candidates[0]
+        ambiguous_tie = any(
+            math.isfinite(c[1])
+            and float(np.dot(n_top, c[0])) < _SCANBODY_FLAT_CONE_COS
+            and c[1] >= 0.70 * a_top
+            for c in bevel_candidates[1:]
+        )
+        if not ambiguous_tie:
+            chosen_bevel = bevel_candidates[0]
 
     if chosen_bevel is None:
         flat_normal: tuple[float, float, float] | None = None

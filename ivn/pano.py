@@ -4493,7 +4493,7 @@ class RidgeDepthWidthMeasurement:
             raise PanoError("has_bone must be bool")
         if self.meets_min_width is not None and type(self.meets_min_width) is not bool:
             raise PanoError("meets_min_width must be bool or None")
-        if not math.isclose(width, buc + ling, rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(width, buc + ling, rel_tol=1e-12, abs_tol=1e-12):
             raise PanoError("width_mm must equal buccal_extent_mm + lingual_extent_mm")
         if not self.has_bone and (width != 0.0 or buc != 0.0 or ling != 0.0):
             raise PanoError("width/extents must be 0.0 when has_bone is False")
@@ -4601,6 +4601,17 @@ class RidgeCrossSectionProfile:
             seen_depths.add(d_key)
             if item.buccal_extent_mm > hw + _RIDGE_VEC_TOL or item.lingual_extent_mm > hw + _RIDGE_VEC_TOL:
                 raise PanoError(f"depth_widths[{idx}]: buccal/lingual extent exceeds half_width_mm")
+            if (
+                (not self.fov_truncated)
+                and item.has_bone
+                and (
+                    item.buccal_extent_mm >= hw - _RIDGE_VEC_TOL
+                    or item.lingual_extent_mm >= hw - _RIDGE_VEC_TOL
+                )
+            ):
+                raise PanoError(
+                    f"depth_widths[{idx}]: buccal/lingual extent reaches half_width_mm while fov_truncated=False"
+                )
 
         uncertain = (not self.mask_certified) or self.fov_truncated or self.bone_empty_at_station
         if self.bone_empty_at_station:
@@ -4652,6 +4663,10 @@ class RidgeCrossSectionProfile:
             or abs(v_apical) > hh + _RIDGE_VEC_TOL
         ):
             raise PanoError("crest_lps/apical_lps inconsistent with cross-section centerline or height")
+        if (not self.fov_truncated) and (
+            abs(v_crest) >= hh - _RIDGE_VEC_TOL or abs(v_apical) >= hh - _RIDGE_VEC_TOL
+        ):
+            raise PanoError("crest_lps/apical_lps reaches half_height_mm window boundary while fov_truncated=False")
 
         for idx, item in enumerate(self.depth_widths):
             if float(item.depth_below_crest_mm) > height + _RIDGE_VEC_TOL and (
@@ -4665,7 +4680,7 @@ class RidgeCrossSectionProfile:
                 )
 
         expected_min_w = min(item.width_mm for item in self.depth_widths)
-        if not math.isclose(min_w, expected_min_w, rel_tol=1e-9, abs_tol=1e-9):
+        if min_w != expected_min_w:
             raise PanoError("min_width_mm does not match minimum of depth_widths")
 
         if uncertain:
@@ -4684,7 +4699,8 @@ class RidgeCrossSectionProfile:
         else:
             all_widths_ok = True
             for idx, item in enumerate(self.depth_widths):
-                exp_meets = bool(item.width_mm >= req_w)
+                eff_w = min(float(item.width_mm), float(item.buccal_extent_mm) + float(item.lingual_extent_mm))
+                exp_meets = bool(eff_w >= req_w)
                 if item.meets_min_width is not exp_meets:
                     raise PanoError(f"depth_widths[{idx}].meets_min_width disagrees with width_mm vs min_required_width_mm")
                 if not exp_meets:
@@ -4751,9 +4767,14 @@ def _bone_samples_touch_fov(
     return False
 
 
+_RIDGE_MAX_CORONAL_FALLBACK_GAP_MM = 2.5
+_RIDGE_MAX_EFF_1D_SAMPLES = 250_000
+
+
 def _select_centerline_bone_run(
     center_bone: np.ndarray,
     c_v: int,
+    v_coords: np.ndarray | None = None,
 ) -> tuple[int, int] | None:
     """Select the target-jaw contiguous bone run ``(r0, r1)`` anchored to ``c_v`` (``v = 0``).
 
@@ -4761,8 +4782,10 @@ def _select_centerline_bone_run(
     2. Otherwise, prefer the nearest apical run ``r_start > c_v`` (moving in ``-e_occlusal``
        from an occlusal arch curve toward the target jaw) so opposing-jaw bone across the
        interocclusal air gap at ``+e_occlusal`` (``r < c_v``) is never selected.
-    3. Only if no bone exists at or apical to ``c_v``, return the nearest coronal run
-       (largest ``r_end < c_v``).
+    3. Only if no bone exists at or apical to ``c_v``, allow a tightly bounded local
+       coronal fallback (``v_coords[r_end] <= 2.5 mm``) so a slightly apical arch curve
+       still anchors to the target jaw, while opposing-jaw bone across an interocclusal
+       gap (e.g. >= 3–5 mm) is NEVER selected.
     """
     idx = np.flatnonzero(center_bone)
     if idx.size == 0:
@@ -4775,7 +4798,12 @@ def _select_centerline_bone_run(
     apical_runs = [run for run in runs if run[0] > c_v]
     if apical_runs:
         return apical_runs[0]
-    return runs[-1]
+    cand = runs[-1]
+    if v_coords is not None:
+        coronal_gap_mm = float(v_coords[cand[1]])
+        if not math.isfinite(coronal_gap_mm) or coronal_gap_mm > _RIDGE_MAX_CORONAL_FALLBACK_GAP_MM + 1e-6:
+            return None
+    return cand
 
 
 def _bisect_iso_1d(
@@ -5018,11 +5046,6 @@ def measure_arch_cross_section_ridge_profile(
     if float(np.dot(e_buccal, n_buc_ref)) < -1e-9:
         e_buccal = -e_buccal
 
-    u_coords = np.linspace(-hw_mm, hw_mm, n_u, dtype=np.float64)
-    u_coords[n_half_u] = 0.0
-    v_coords = np.linspace(hh_mm, -hh_mm, n_v, dtype=np.float64)
-    v_coords[n_half_v] = 0.0
-
     lin = mask_aff[:3, :3]
     origin = mask_aff[:3, 3]
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
@@ -5032,38 +5055,57 @@ def measure_arch_cross_section_ridge_profile(
     if not (np.all(np.isfinite(c_ijk)) and np.all(np.isfinite(du_ijk)) and np.all(np.isfinite(dv_ijk))):
         raise PanoError("measure_arch_cross_section_ridge_profile: non-finite voxel mapping")
 
+    # Clamp internal 1D sampling step to <= 0.5 voxel along the oblique direction so sub-step_mm
+    # anisotropic 1-voxel air gaps or cortical fenestrations can never be stepped over.
+    du_vox_norm = float(np.linalg.norm(du_ijk))
+    dv_vox_norm = float(np.linalg.norm(dv_ijk))
+    if not (math.isfinite(du_vox_norm) and math.isfinite(dv_vox_norm)) or du_vox_norm <= 0.0 or dv_vox_norm <= 0.0:
+        raise PanoError("measure_arch_cross_section_ridge_profile: degenerate voxel step along slice axis")
+    eff_step_u = min(sp_mm, 0.5 / du_vox_norm)
+    eff_step_v = min(sp_mm, 0.5 / dv_vox_norm)
+    eff_ratio_u = hw_mm / eff_step_u
+    eff_ratio_v = hh_mm / eff_step_v
+    if (
+        not (math.isfinite(eff_ratio_u) and math.isfinite(eff_ratio_v))
+        or eff_ratio_u > float(_RIDGE_MAX_EFF_1D_SAMPLES // 2)
+        or eff_ratio_v > float(_RIDGE_MAX_EFF_1D_SAMPLES // 2)
+    ):
+        raise PanoError("measure_arch_cross_section_ridge_profile: voxel-clamped 1D sampling exceeds safe bound")
+    n_half_u_eff = max(n_half_u, int(math.ceil(eff_ratio_u - 1e-9)))
+    n_half_v_eff = max(n_half_v, int(math.ceil(eff_ratio_v - 1e-9)))
+    n_u_eff = 2 * n_half_u_eff + 1
+    n_v_eff = 2 * n_half_v_eff + 1
+
+    u_coords = np.linspace(-hw_mm, hw_mm, n_u_eff, dtype=np.float64)
+    u_coords[n_half_u_eff] = 0.0
+    v_coords = np.linspace(hh_mm, -hh_mm, n_v_eff, dtype=np.float64)
+    v_coords[n_half_v_eff] = 0.0
+
     nk, nj, ni = int(mask_arr.shape[0]), int(mask_arr.shape[1]), int(mask_arr.shape[2])
     shape_kji = (nk, nj, ni)
     with np.errstate(over="ignore", invalid="ignore"):
-        pts_ijk = (
-            c_ijk[None, None, :]
-            + u_coords[None, :, None] * du_ijk[None, None, :]
-            + v_coords[:, None, None] * dv_ijk[None, None, :]
-        )
-    if not np.all(np.isfinite(pts_ijk)):
-        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite slice coordinates")
+        center_pts_ijk = c_ijk[None, :] + v_coords[:, None] * dv_ijk[None, :]
+    if not np.all(np.isfinite(center_pts_ijk)):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite centerline coordinates")
 
-    i_g = pts_ijk[:, :, 0]
-    j_g = pts_ijk[:, :, 1]
-    k_g = pts_ijk[:, :, 2]
-    in_fov = (
-        (i_g >= -_FOV_INDEX_EPS)
-        & (i_g <= float(ni - 1) + _FOV_INDEX_EPS)
-        & (j_g >= -_FOV_INDEX_EPS)
-        & (j_g <= float(nj - 1) + _FOV_INDEX_EPS)
-        & (k_g >= -_FOV_INDEX_EPS)
-        & (k_g <= float(nk - 1) + _FOV_INDEX_EPS)
+    ci_g = center_pts_ijk[:, 0]
+    cj_g = center_pts_ijk[:, 1]
+    ck_g = center_pts_ijk[:, 2]
+    center_in_fov = (
+        (ci_g >= -_FOV_INDEX_EPS)
+        & (ci_g <= float(ni - 1) + _FOV_INDEX_EPS)
+        & (cj_g >= -_FOV_INDEX_EPS)
+        & (cj_g <= float(nj - 1) + _FOV_INDEX_EPS)
+        & (ck_g >= -_FOV_INDEX_EPS)
+        & (ck_g <= float(nk - 1) + _FOV_INDEX_EPS)
     )
-    raw_vals = _trilinear_sample(mask_arr, k_g, j_g, i_g)
-    vals = np.where(in_fov, raw_vals, 0.0)
-    is_bone = in_fov & (vals >= _RIDGE_ISO_LEVEL - _RIDGE_ISO_EPS)
+    center_raw_vals = _trilinear_sample(mask_arr, ck_g, cj_g, ci_g)
+    center_vals = np.where(center_in_fov, center_raw_vals, 0.0)
+    center_bone = center_in_fov & (center_vals >= _RIDGE_ISO_LEVEL - _RIDGE_ISO_EPS)
 
-    c0 = n_half_u
-    c_v = n_half_v
-    center_vals = vals[:, c0]
-    center_in_fov = in_fov[:, c0]
-    center_bone = is_bone[:, c0]
-    selected_run = _select_centerline_bone_run(center_bone, c_v)
+    c0 = n_half_u_eff
+    c_v = n_half_v_eff
+    selected_run = _select_centerline_bone_run(center_bone, c_v, v_coords)
 
     center_tuple = (float(center_lps[0]), float(center_lps[1]), float(center_lps[2]))
     tan_tuple = (float(t_hat[0]), float(t_hat[1]), float(t_hat[2]))
@@ -5113,15 +5155,15 @@ def measure_arch_cross_section_ridge_profile(
         )
 
     r0, r1 = selected_run
-    fov_truncated = (r0 == 0) or (r1 == n_v - 1)
-    selected_center_bone = np.zeros(n_v, dtype=bool)
+    fov_truncated = (r0 == 0) or (r1 == n_v_eff - 1)
+    selected_center_bone = np.zeros(n_v_eff, dtype=bool)
     selected_center_bone[r0 : r1 + 1] = True
     if _bone_samples_touch_fov(
         selected_center_bone,
         center_in_fov,
-        i_g[:, c0],
-        j_g[:, c0],
-        k_g[:, c0],
+        ci_g,
+        cj_g,
+        ck_g,
         shape_kji,
     ):
         fov_truncated = True
@@ -5138,7 +5180,7 @@ def measure_arch_cross_section_ridge_profile(
     else:
         v_crest = float(v_coords[r0])
 
-    if r1 + 1 < n_v and bool(center_in_fov[r1 + 1]) and float(center_vals[r1 + 1]) < _RIDGE_ISO_LEVEL:
+    if r1 + 1 < n_v_eff and bool(center_in_fov[r1 + 1]) and float(center_vals[r1 + 1]) < _RIDGE_ISO_LEVEL:
         v_apical = _bisect_iso_1d(
             mask_arr,
             c_ijk,
@@ -5152,8 +5194,11 @@ def measure_arch_cross_section_ridge_profile(
 
     crest_ijk = c_ijk + v_crest * dv_ijk
     apical_ijk = c_ijk + v_apical * dv_ijk
-    if _endpoint_touches_cbct_face(mask_arr, crest_ijk, dv_ijk) or _endpoint_touches_cbct_face(
-        mask_arr, apical_ijk, -dv_ijk
+    if (
+        abs(v_crest) >= hh_mm - _RIDGE_VEC_TOL
+        or abs(v_apical) >= hh_mm - _RIDGE_VEC_TOL
+        or _endpoint_touches_cbct_face(mask_arr, crest_ijk, dv_ijk)
+        or _endpoint_touches_cbct_face(mask_arr, apical_ijk, -dv_ijk)
     ):
         fov_truncated = True
 
@@ -5222,20 +5267,20 @@ def measure_arch_cross_section_ridge_profile(
             continue
 
         c_b = c0
-        while c_b + 1 < n_u and bool(line_bone[c_b + 1]):
+        while c_b + 1 < n_u_eff and bool(line_bone[c_b + 1]):
             c_b += 1
         c_l = c0
         while c_l - 1 >= 0 and bool(line_bone[c_l - 1]):
             c_l -= 1
 
-        if c_l == 0 or c_b == n_u - 1:
+        if c_l == 0 or c_b == n_u_eff - 1:
             fov_truncated = True
-        selected_line_bone = np.zeros(n_u, dtype=bool)
+        selected_line_bone = np.zeros(n_u_eff, dtype=bool)
         selected_line_bone[c_l : c_b + 1] = True
         if _bone_samples_touch_fov(selected_line_bone, line_in_fov, li, lj, lk, shape_kji):
             fov_truncated = True
 
-        if c_b + 1 < n_u and bool(line_in_fov[c_b + 1]) and float(line_vals[c_b + 1]) < _RIDGE_ISO_LEVEL:
+        if c_b + 1 < n_u_eff and bool(line_in_fov[c_b + 1]) and float(line_vals[c_b + 1]) < _RIDGE_ISO_LEVEL:
             u_b = _bisect_iso_1d(
                 mask_arr,
                 line_base_ijk,
@@ -5261,13 +5306,16 @@ def measure_arch_cross_section_ridge_profile(
 
         buccal_ijk = line_base_ijk + u_b * du_ijk
         lingual_ijk = line_base_ijk + u_l * du_ijk
-        if _endpoint_touches_cbct_face(mask_arr, buccal_ijk, du_ijk) or _endpoint_touches_cbct_face(
-            mask_arr, lingual_ijk, -du_ijk
+        buc_ext = max(0.0, u_b)
+        ling_ext = max(0.0, -u_l)
+        if (
+            buc_ext >= hw_mm - _RIDGE_VEC_TOL
+            or ling_ext >= hw_mm - _RIDGE_VEC_TOL
+            or _endpoint_touches_cbct_face(mask_arr, buccal_ijk, du_ijk)
+            or _endpoint_touches_cbct_face(mask_arr, lingual_ijk, -du_ijk)
         ):
             fov_truncated = True
 
-        buc_ext = max(0.0, u_b)
-        ling_ext = max(0.0, -u_l)
         width_val = buc_ext + ling_ext
         if not (math.isfinite(buc_ext) and math.isfinite(ling_ext) and math.isfinite(width_val)):
             raise PanoError("measure_arch_cross_section_ridge_profile: non-finite width measurement")

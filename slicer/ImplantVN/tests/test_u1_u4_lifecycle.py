@@ -24,6 +24,8 @@ from ImplantVNLib.ui.main_shell import ImplantVNShellView
 from ImplantVNLib.ui.prosthetic_panel import ProstheticPanel
 from ivn import guide_pipeline, mesh_io
 from ivn.crown_tibase import cylinder_mesh
+from ivn.guide_body import GuideBodyResult, _mesh_sha256
+from ivn.guide_window import GuideWindowResult
 from tests.test_guide_pipeline import guide_inputs
 
 
@@ -54,6 +56,7 @@ def shell(monkeypatch, tmp_path):
     guide.pose_provider = session.current_real_pose
     guide.ios_provider = lambda: model
     guide.output_dir_provider = lambda: tmp_path
+    guide.actor_provider = lambda: "BS. Minh"
     guide._preview_future = guide._preview_inputs = guide.last_preview = guide.preview_node = None
     guide._preview_timer, guide.preview_button, guide.status = Mock(), Mock(), Mock()
     guide.export_button, guide._place = Mock(), Mock()
@@ -61,10 +64,10 @@ def shell(monkeypatch, tmp_path):
     guide._registered_mesh = lambda: ()
     guide._opt = lambda _, default: default
     guide.refresh()
-    view.prosthetic_panel = ProstheticPanel(session, lambda: "", lambda: None, guide.ios_provider)
-    edit = view.implant_edit_panel = ImplantEditPanel(session, lambda: "", view._on_pose_change)
+    view.prosthetic_panel = ProstheticPanel(session, lambda: "BS. Minh", lambda: None, guide.ios_provider)
+    edit = view.implant_edit_panel = ImplantEditPanel(session, lambda: "BS. Minh", view._on_pose_change)
     edit._bundle_ref = session.demo_bundle
-    edit.editor = PlacementEditor(None, session.gate, session.current_real_pose(), actor_provider=lambda: "",
+    edit.editor = PlacementEditor(None, session.gate, session.current_real_pose(), actor_provider=lambda: "BS. Minh",
                                   step_available=session.step_available, preview_only=True,
                                   timer_factory=Mock, on_change=edit._on_editor_change)
     monkeypatch.setitem(sys.modules, "qt", NS())
@@ -147,8 +150,37 @@ def test_draft_crown_and_presenter_invalidated(shell, change):
 def test_atomic_preview_first_write_and_rollback(tmp_path, monkeypatch, failure):
     mesh = cylinder_mesh(2, 4, (0, 0, 0), (0, 0, 1), sides=12)
     panel = object.__new__(GuideExportPanel)
-    body = NS(vertices=mesh[0], faces=mesh[1])
-    panel._run_from_pose = Mock(return_value=guide_pipeline.PreparedGuide(NS(body=body), {}))
+    verts = np.ascontiguousarray(mesh[0], dtype=np.float64)
+    faces = np.ascontiguousarray(mesh[1], dtype=np.int64)
+    verts.setflags(write=False)
+    faces.setflags(write=False)
+    msha = _mesh_sha256(verts, faces)
+    body = GuideBodyResult(
+        vertices=verts,
+        faces=faces,
+        label=mesh_io.STL_RESEARCH_LABEL,
+        params={},
+        grid_shape=(1, 1, 1),
+        n_vertices_iso=len(verts),
+        n_faces_iso=len(faces),
+        checks={"mesh_sha256": msha},
+    )
+    gw = GuideWindowResult(body=body, windows=(), seats=(), provenance={})
+    meta = {
+        "label": mesh_io.STL_RESEARCH_LABEL,
+        "approval_implied": False,
+        "review_status": "draft",
+        "requires_doctor_confirmation": True,
+        "status": "ESTIMATED",
+        "mesh_sha256": msha,
+        "prepared_digest": "0" * 64,
+        "timings_s": {},
+    }
+    panel._run_from_pose = Mock(
+        return_value=guide_pipeline.PreparedGuide(
+            gw, meta, recheck=lambda: {}, _verify_submitted=lambda _g, _m: None,
+        )
+    )
     out = tmp_path / "draft"
     writes = []
     write, write_text, rename = mesh_io.write_stl_binary, Path.write_text, Path.rename

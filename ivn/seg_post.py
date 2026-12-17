@@ -157,6 +157,13 @@ def _array_spacing_kji(lm: LabelMap) -> Tuple[float, float, float]:
     return (sz, sy, sx)  # trục mảng 0=k, 1=j, 2=i
 
 
+def _array_metric_kji(lm: LabelMap) -> np.ndarray:
+    """Ma trận metric đối xứng G = A_kji^T A_kji theo thứ tự trục mảng [k, j, i]."""
+    a_kji = lm.affine[:3, [2, 1, 0]]
+    g = a_kji.T @ a_kji
+    return 0.5 * (g + g.T)
+
+
 def _structure(connectivity: object) -> np.ndarray:
     if isinstance(connectivity, bool) or connectivity not in _CONNECTIVITY_RANK:
         raise SegPostError(f"connectivity: chỉ nhận 6, 18 hoặc 26, nhận {connectivity!r}")
@@ -545,13 +552,46 @@ class MorphReport:
         return d
 
 
-def _ellipsoid_structure(radius_mm: float, spacing_kji: Sequence[float]) -> Tuple[np.ndarray, Tuple[int, int, int]]:
-    """Phần tử cấu trúc: voxel có tâm cách tâm <= radius_mm (khoảng cách Euclid vật lý)."""
-    rv = tuple(int(math.floor(radius_mm / s + 1e-9)) for s in spacing_kji)
-    axes = [np.arange(-r, r + 1, dtype=np.float64) * s for r, s in zip(rv, spacing_kji)]
-    kk, jj, ii = np.meshgrid(*axes, indexing="ij")
-    st = (kk * kk + jj * jj + ii * ii) <= radius_mm * radius_mm * (1.0 + 1e-9)
-    return st, rv  # type: ignore[return-value]
+def _ellipsoid_structure(
+    radius_mm: float,
+    spacing_kji: Sequence[float],
+    *,
+    metric_kji: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Tuple[int, int, int]]:
+    """Phần tử cấu trúc: voxel có tâm cách tâm <= radius_mm (khoảng cách Euclid vật lý).
+
+    Khi truyền ``metric_kji`` (G = A_kji^T A_kji), giữ đầy đủ hạng tử chéo của lưới affine
+    và dùng biên tìm kiếm bảo thủ ``r * sqrt((G^-1)_aa)``.
+    """
+    if metric_kji is None:
+        sp = np.asarray(spacing_kji, dtype=np.float64)
+        g = np.diag(sp * sp)
+    else:
+        g = np.asarray(metric_kji, dtype=np.float64)
+        g = 0.5 * (g + g.T)
+    g_inv = np.linalg.inv(g)
+    rv = [
+        int(math.floor(radius_mm * math.sqrt(max(0.0, float(g_inv[a, a])) * (1.0 + 1e-9)) + 1e-9))
+        for a in range(3)
+    ]
+    kk, jj, ii = np.meshgrid(
+        *(np.arange(-r, r + 1, dtype=np.float64) / radius_mm for r in rv),
+        indexing="ij",
+    )
+    d2 = (
+        g[0, 0] * (kk * kk)
+        + g[1, 1] * (jj * jj)
+        + g[2, 2] * (ii * ii)
+        + 2.0 * (g[0, 1] * (kk * jj) + g[0, 2] * (kk * ii) + g[1, 2] * (jj * ii))
+    )
+    st = d2 <= (1.0 + 1e-9)
+    for ax in range(3):
+        while rv[ax] > 0 and not st.take(0, axis=ax).any():
+            sl = [slice(None)] * 3
+            sl[ax] = slice(1, -1)
+            st = st[tuple(sl)]
+            rv[ax] -= 1
+    return st, (rv[0], rv[1], rv[2])
 
 
 def morph(
@@ -580,7 +620,7 @@ def morph(
         )
     r_mm = _positive_finite(radius_mm, "radius_mm")
     sp = _array_spacing_kji(lm)
-    st, rv = _ellipsoid_structure(r_mm, sp)
+    st, rv = _ellipsoid_structure(r_mm, sp, metric_kji=_array_metric_kji(lm))
     warns = []
     if not st.any() or st.sum() == 1:
         warns.append(f"{name}: radius_mm={r_mm} nhỏ hơn mọi spacing {tuple(round(s,4) for s in sp)}; phép toán không đổi gì.")
@@ -715,10 +755,18 @@ def mask_qc_report(
     for nm, lm in items[1:]:
         if lm.shape != ref.shape or float(np.max(np.abs(lm.affine - ref.affine))) > 1e-5:
             raise SegPostError(f"masks[{nm!r}]: khác shape/affine với {items[0][0]!r} (lệch lưới)")
+    exp_items = None
     if expectations is not None:
         if not isinstance(expectations, Mapping):
-            raise SegPostError("expectations: phải là Mapping[str, LabelExpectation]")
-        for k, v in expectations.items():
+            raise SegPostError("expectations: phải là Mapping[str, LabelExpectation] không rỗng hoặc None")
+        exp_items = list(expectations.items())
+        if not exp_items:
+            raise SegPostError(
+                "expectations: mapping rỗng không hợp lệ (0 tiêu chí QC); "
+                "truyền None nếu chỉ đo không đánh giá"
+            )
+        for k, v in exp_items:
+            _require_label(k)
             if not isinstance(v, LabelExpectation):
                 raise SegPostError(f"expectations[{k!r}]: phải là LabelExpectation")
 
@@ -753,24 +801,34 @@ def mask_qc_report(
             warns.append(f"Chồng lấn {na} / {nb}: {ov} voxel ({ov * vv:.3f} mm³).")
 
     unchecked = []
-    if expectations is not None:
-        for k in expectations:
+    checks_run = 0
+    if exp_items is not None:
+        exp_map = dict(exp_items)
+        for k, _ in exp_items:
             if k not in stats:
                 warns.append(f"Thiếu nhãn kỳ vọng {k!r} trong masks.")
+                checks_run += 1
         for nm, st in stats.items():
-            ex = expectations.get(nm)
+            ex = exp_map.get(nm)
             if ex is None:
                 unchecked.append(nm)
                 continue
             if ex.volume_mm3_range is not None:
+                checks_run += 1
                 lo_v, hi_v = ex.volume_mm3_range
                 if not (lo_v <= st.volume_mm3 <= hi_v):
                     warns.append(f"{nm}: thể tích {st.volume_mm3:.3f} mm³ ngoài khoảng kỳ vọng [{lo_v}, {hi_v}].")
-            if ex.max_components is not None and st.components > ex.max_components:
-                warns.append(f"{nm}: {st.components} thành phần > tối đa kỳ vọng {ex.max_components}.")
-            if ex.may_touch_fov is False and st.touches_fov_faces:
-                warns.append(f"{nm}: chạm biên FOV ({', '.join(st.touches_fov_faces)}) trong khi không được phép (có thể bị cắt cụt).")
-    evaluated = expectations is not None
+            if ex.max_components is not None:
+                checks_run += 1
+                if st.components > ex.max_components:
+                    warns.append(f"{nm}: {st.components} thành phần > tối đa kỳ vọng {ex.max_components}.")
+            if ex.may_touch_fov is not None:
+                checks_run += 1
+                if ex.may_touch_fov is False and st.touches_fov_faces:
+                    warns.append(f"{nm}: chạm biên FOV ({', '.join(st.touches_fov_faces)}) trong khi không được phép (có thể bị cắt cụt).")
+        if checks_run == 0:
+            raise SegPostError("expectations: không có tiêu chí QC nào được thực thi")
+    evaluated = exp_items is not None and checks_run > 0
     passed = (len(warns) == 0) if evaluated else None
     return MaskQCReport(
         dict(stats), tuple(overlaps), tuple(warns), tuple(unchecked) if evaluated else tuple(stats),

@@ -545,9 +545,18 @@ _MAX_TRIPOD_PY_ROWS = 500_000
 _MAX_TRIPOD_ID_LEN = 128
 _TRIPOD_DEGEN_TOL = 1e-12
 _TRIPOD_COLLINEAR_SIN_TOL = 1e-11
+_TRIPOD_COPLANAR_SIN_TOL = 1e-3
+_TRIPOD_COPLANAR_DIST_ABS_MM = 1e-3
+_TRIPOD_COPLANAR_DIST_REL = 1e-5
+_TRIPOD_GRID_MAX_AXIS = 1024
+_TRIPOD_DENSE_CELL_LIMIT = 32
+_TRIPOD_LARGE_SPAN_LIMIT = 64
 _TRIPOD_MEASUREMENT_LABEL = "ESTIMATED"
 _TRIPOD_REVIEW_STATUS = "draft_ai"
 _TRIPOD_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN = "SUPPORT_POLYGON_AREA_BELOW_MIN"
+TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN = "AP_SPREAD_BELOW_MIN"
+TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN = "ACTIVE_CONTACT_AREA_BELOW_MIN"
 
 _TRIPOD_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
 _TRIPOD_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
@@ -584,15 +593,28 @@ _TRIPOD_PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _TRIPOD_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _TRIPOD_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
+_TRIPOD_PHI_CAMEL_RE = re.compile(
+    r"(?<=[a-z])(?:"
+    r"Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID"
+    r"|MRN|DOB|CCCD|CMND|SDT|SĐT|SSN|Mrn|Dob|Ssn"
+    r")"
+    r"|(?<=[A-Za-z])(?:Patient(?:Name|Names|ID|IDs|BirthDate|BirthTime|Dob|Age|Sex|Address|Phone|Tel|Uid)?|BirthDate|BirthTime|DateOfBirth)"
+)
 _TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\W_])"
-    r"(?:patient(?:[\s_-]*(?:name|id))?"
-    r"|b[eệ]nh[\s_-]*nh[aâ]n"
-    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
-    r"|ng[aà]y[\s_-]*sinh"
-    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    r"(?:"
+    r"patient"
+    r"|birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*id|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ]"
+    r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
+    r"|(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)\d"
+    r")",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -611,13 +633,21 @@ _TRIPOD_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _TRIPOD_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
-    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
-    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
-    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y[\s_-]*values?"
+    r"|(?<![^\W\d_])h[-_./]?u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[-_./]?u\.?(?![^\W\d_])"
+    r"|hu[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])g[-_./]?v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[-_./]?v(?![^\W\d_])"
+    r"|gv[\s_.-]*(?:calibrated|\d+)"
+    r"|(?<![^\W\d_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|d_*[1-4](?![^\W_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Za-z])(?:H[._]U|G[._]V)(?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
@@ -626,25 +656,12 @@ _TRIPOD_DASH_MAP = {
 }
 
 
-def _tripod_looks_like_compact_ts(run: str) -> bool:
-    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
-        return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
-        return False
-    return True
-
-
 def _tripod_phi_kind(text: str) -> Optional[str]:
     stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     cleaned = unicodedata.normalize("NFKC", stripped_cf)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_TRIPOD_DASH_MAP)
-    if _TRIPOD_PHI_PATIENT_MARKER_RE.search(cleaned):
+    if _TRIPOD_PHI_CAMEL_RE.search(cleaned) or _TRIPOD_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "nhãn định danh bệnh nhân"
     if _TRIPOD_PHI_PATH_RE.search(cleaned):
         return "đường dẫn hoặc ký tự tệp"
@@ -669,24 +686,36 @@ def _tripod_phi_kind(text: str) -> Optional[str]:
             if 9 <= digits <= 15:
                 return "số điện thoại"
     if _TRIPOD_PHI_ID_GROUPED_RE.search(cleaned):
-        return "số định danh 9–12 chữ số"
-    for m in _TRIPOD_PHI_ID_RUN_RE.finditer(cleaned):
-        if not _tripod_looks_like_compact_ts(m.group(0)):
-            return "số định danh 9–12 chữ số"
+        return "số định danh >= 9 chữ số"
+    if _TRIPOD_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số"
+    if re.search(r"\d{9,}", re.sub(r"[\s_.:;|-]+", "", cleaned)):
+        return "số định danh >= 9 chữ số"
     return None
 
 
-def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRIPOD_ID_LEN) -> str:
+def _tripod_is_allowed_id_char(ch: str) -> bool:
+    return ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
+
+
+def _tripod_validate_plain_str(
+    value: Any,
+    name: str,
+    *,
+    max_len: int = _MAX_TRIPOD_ID_LEN,
+    enforce_id_chars: bool = True,
+) -> str:
     if type(value) is not str:
         raise HuggingError(f"{name}: chỉ chấp nhận chuỗi str thuần")
-    if not value or not value.strip() or len(value) > max_len:
-        raise HuggingError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if not value or not value.strip() or value != value.strip() or len(value) > max_len:
+        raise HuggingError(f"{name}: chuỗi rỗng, có khoảng trắng đầu/cuối hoặc vượt độ dài cho phép")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise HuggingError(f"{name}: chứa ký tự điều khiển không hợp lệ")
     phi_kind = _tripod_phi_kind(value)
     if phi_kind is not None:
         raise HuggingError(f"{name}: từ chối dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
     norm_lit = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm_lit = "".join(ch for ch in norm_lit if unicodedata.category(ch) != "Cf").translate(_TRIPOD_DASH_MAP)
     if _TRIPOD_FORBIDDEN_LITERAL_RE.search(norm_lit):
         raise HuggingError(f"{name}: chứa literal bị cấm (nan/inf/bool)")
     if _TRIPOD_F06_DENSITY_RE.search(norm_lit):
@@ -696,6 +725,10 @@ def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRI
         reject_quantitative_density(value, _path=name)
     except BoneQualityError:
         raise HuggingError(f"{name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
+    if any(unicodedata.category(ch) == "Cf" for ch in value):
+        raise HuggingError(f"{name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
+    if enforce_id_chars and not all(_tripod_is_allowed_id_char(ch) for ch in value):
+        raise HuggingError(f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
     return value
 
 
@@ -1314,14 +1347,526 @@ class GuideTripodStabilityReport:
         if type(self.failure_reasons) is not tuple or len(self.failure_reasons) > _MAX_TRIPOD_SLEEVES + 8:
             raise HuggingError("failure_reasons phải là tuple chuỗi hợp lệ")
         for r_idx, reason in enumerate(self.failure_reasons):
-            _tripod_validate_plain_str(reason, f"failure_reasons[{r_idx}]", max_len=_MAX_TRIPOD_ID_LEN * 2)
-        if exp_passed and len(self.failure_reasons) != 0:
-            raise HuggingError("Báo cáo PASS không được chứa failure_reasons")
-        if not exp_passed and len(self.failure_reasons) == 0:
-            raise HuggingError("Báo cáo FAIL bắt buộc có failure_reasons")
+            _tripod_validate_plain_str(
+                reason, f"failure_reasons[{r_idx}]", max_len=_MAX_TRIPOD_ID_LEN * 2, enforce_id_chars=False
+            )
+        exp_reasons: List[str] = []
+        if not exp_poly_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN)
+        if not exp_ap_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN)
+        if not exp_contact_ok:
+            exp_reasons.append(TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN)
+        for item in self.sleeve_margins:
+            if not item.passed:
+                if item.cantilever_risk:
+                    exp_reasons.append(f"CANTILEVER_SLEEVE[{item.sleeve_id}]")
+                else:
+                    exp_reasons.append(f"SLEEVE_MARGIN_BELOW_MIN[{item.sleeve_id}]")
+        if self.failure_reasons != tuple(exp_reasons):
+            raise HuggingError("failure_reasons không khớp danh mục mã lý do kỹ thuật từ kết quả kiểm định tripod")
 
 
 _TRIPOD_REPORT_FIELDS = frozenset(f.name for f in _dc_fields(GuideTripodStabilityReport))
+
+
+def _tripod_tri2d_has_interior_overlap(
+    t1: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    t2: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    tol: float,
+) -> bool:
+    """Exact 2D SAT check: True iff two CCW triangles have strictly positive 2D overlap area."""
+    for a, b in ((t1, t2), (t2, t1)):
+        for k in range(3):
+            ax, ay = a[k]
+            bx, by = a[(k + 1) % 3]
+            ex = bx - ax
+            ey = by - ay
+            elen = math.hypot(ex, ey)
+            if elen <= 1e-15:
+                return False
+            ctol = tol * elen
+            if (
+                ex * (b[0][1] - ay) - ey * (b[0][0] - ax) <= ctol
+                and ex * (b[1][1] - ay) - ey * (b[1][0] - ax) <= ctol
+                and ex * (b[2][1] - ay) - ey * (b[2][0] - ax) <= ctol
+            ):
+                return False
+    return True
+
+
+def _tripod_tri2d_contains_all(
+    outer: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    inner: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    tol: float,
+) -> bool:
+    """True iff CCW triangle outer encloses all 3 vertices of inner within perpendicular tol."""
+    for k in range(3):
+        ax, ay = outer[k]
+        bx, by = outer[(k + 1) % 3]
+        ex = bx - ax
+        ey = by - ay
+        elen = math.hypot(ex, ey)
+        if elen <= 1e-15:
+            return False
+        ctol = tol * elen
+        if (
+            ex * (inner[0][1] - ay) - ey * (inner[0][0] - ax) < -ctol
+            or ex * (inner[1][1] - ay) - ey * (inner[1][0] - ax) < -ctol
+            or ex * (inner[2][1] - ay) - ey * (inner[2][0] - ax) < -ctol
+        ):
+            return False
+    return True
+
+
+def _tripod_dedup_contact_faces(
+    Vc: np.ndarray,
+    active_faces: np.ndarray,
+    face_cr: np.ndarray,
+    twice_area: np.ndarray,
+    face_area: np.ndarray,
+) -> Tuple[np.ndarray, float]:
+    """Deduplicate repeated/flipped/re-indexed, STL-quantized & overlapping coplanar contact triangles.
+
+    Computes the exact non-overlapping geometric 3D contact area (mm^2) across all active
+    contact faces in bounded O(M log M) time with full SE(3) invariance:
+    1. Exact unordered vertex-triple deduplication (eliminates repeated/permuted/flipped index faces).
+    2. Vectorized exact sorted 3D vertex-triple deduplication (collapses fresh-vertex exact/flipped
+       duplicates and unindexed STL soups in O(M log M) C-speed NumPy).
+    3. Anisotropic 3D spatial grid + vectorized coplanarity pre-filter + exact 2D coplanar overlap
+       subtraction (eliminates binary-STL float32 quantization duplicates, sub-micron stacked/tilted
+       sheets, opposite-diagonal/subdivided overlays, and partial overlaps without O(k^2) chaining).
+    """
+    # 1. Exact unordered vertex-triple deduplication preserving first-seen order.
+    m0 = int(len(active_faces))
+    if m0 > 1:
+        sorted_tri = np.ascontiguousarray(np.sort(active_faces, axis=1), dtype=np.int64)
+        tri_view = sorted_tri.view(np.dtype((np.void, sorted_tri.dtype.itemsize * 3))).ravel()
+        order0 = np.argsort(tri_view, kind="mergesort")
+        s_view0 = tri_view[order0]
+        keep_diff0 = np.empty(m0, dtype=bool)
+        keep_diff0[0] = True
+        keep_diff0[1:] = s_view0[1:] != s_view0[:-1]
+        first_idx0 = np.sort(order0[keep_diff0])
+        if len(first_idx0) < m0:
+            active_faces = active_faces[first_idx0]
+            face_cr = face_cr[first_idx0]
+            twice_area = twice_area[first_idx0]
+            face_area = face_area[first_idx0]
+
+    m1 = int(len(active_faces))
+    if m1 == 1:
+        return active_faces, _tripod_safe_fsum(face_area, "active_contact_area_mm2")
+
+    # 2. Vectorized exact sorted 3D vertex-triple deduplication (canonicalizes fresh-vertex & flipped copies).
+    v3_raw = np.ascontiguousarray(Vc[active_faces], dtype=np.float64)
+    sv = v3_raw.copy()
+    sv += 0.0  # canonicalize -0.0 -> +0.0 before raw byte-view comparison
+
+    def _lex_gt(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return (a[:, 0] > b[:, 0]) | (
+            (a[:, 0] == b[:, 0]) & ((a[:, 1] > b[:, 1]) | ((a[:, 1] == b[:, 1]) & (a[:, 2] > b[:, 2])))
+        )
+
+    for ia, ib in ((0, 1), (1, 2), (0, 1)):
+        sw = _lex_gt(sv[:, ia, :], sv[:, ib, :])
+        if np.any(sw):
+            tmp = sv[sw, ia, :].copy()
+            sv[sw, ia, :] = sv[sw, ib, :]
+            sv[sw, ib, :] = tmp
+
+    sv_flat = np.ascontiguousarray(sv.reshape(m1, 9), dtype=np.float64)
+    v_view = sv_flat.view(np.dtype((np.void, sv_flat.dtype.itemsize * 9))).ravel()
+    order_v = np.argsort(v_view, kind="mergesort")
+    sv_sorted = v_view[order_v]
+    keep_diff_v = np.empty(m1, dtype=bool)
+    keep_diff_v[0] = True
+    keep_diff_v[1:] = sv_sorted[1:] != sv_sorted[:-1]
+    first_idx_v = np.sort(order_v[keep_diff_v])
+    if len(first_idx_v) < m1:
+        active_faces = active_faces[first_idx_v]
+        face_cr = face_cr[first_idx_v]
+        twice_area = twice_area[first_idx_v]
+        face_area = face_area[first_idx_v]
+        v3 = v3_raw[first_idx_v]
+    else:
+        v3 = v3_raw
+
+    m = int(len(active_faces))
+    if m == 1:
+        return active_faces, _tripod_safe_fsum(face_area, "active_contact_area_mm2")
+
+    v_used = np.unique(active_faces)
+    with np.errstate(over="ignore", invalid="ignore"):
+        rad3 = np.linalg.norm(Vc[v_used], axis=1)
+        fn = face_cr / twice_area[:, None]
+    if not (np.all(np.isfinite(rad3)) and np.all(np.isfinite(fn))):
+        raise HuggingError("Pháp tuyến hoặc bán kính mặt tiếp xúc không hữu hạn")
+    scale = float(rad3.max())
+    if not math.isfinite(scale) or scale <= _TRIPOD_DEGEN_TOL:
+        raise HuggingError("Tọa độ mặt tiếp xúc suy biến")
+
+    # SE(3)-covariant PCA alignment so anisotropic meshes (e.g. rotated narrow ribbons) keep tight
+    # 3D AABBs and O(M log M) cell occupancy under arbitrary 3D rotations.
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_normed = Vc[v_used] / scale
+        cov3 = (v_normed.T @ v_normed) / float(len(v_normed))
+    if np.all(np.isfinite(cov3)):
+        _, r_pca = np.linalg.eigh(cov3)
+        if float(np.linalg.det(r_pca)) < 0.0:
+            r_pca[:, 0] = -r_pca[:, 0]
+        with np.errstate(over="ignore", invalid="ignore"):
+            v3 = v3 @ r_pca
+            fn = fn @ r_pca
+        if not (np.all(np.isfinite(v3)) and np.all(np.isfinite(fn))):
+            raise HuggingError("Tọa độ PCA mặt tiếp xúc không hữu hạn")
+
+    # SE(3)-invariant coplanar tolerances covering binary-STL float32 quantization and sub-micron
+    # stacked/tilted duplicates while preserving distinct parallel sheets (>= 0.05 mm) & curved shells.
+    plane_dist_tol = min(
+        max(_TRIPOD_COPLANAR_DIST_ABS_MM, _TRIPOD_COPLANAR_DIST_REL * scale),
+        1e-3 * scale,
+    )
+    sin_tol2 = _TRIPOD_COPLANAR_SIN_TOL * _TRIPOD_COPLANAR_SIN_TOL
+    tol_2d = 1e-11 * max(scale, 1.0)
+    pad3 = 0.5 * plane_dist_tol + 1e-12 * max(scale, 1.0)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        bb_min = v3.min(axis=1) - pad3
+        bb_max = v3.max(axis=1) + pad3
+    if not (np.all(np.isfinite(bb_min)) and np.all(np.isfinite(bb_max))):
+        raise HuggingError("Hộp bao 3D mặt tiếp xúc không hữu hạn")
+
+    # 3. Anisotropic bounded 3D spatial grid (conservative broad-phase, zero int64 overflow).
+    g0 = bb_min.min(axis=0)
+    g1 = bb_max.max(axis=0)
+    span = np.maximum(g1 - g0, 1e-9)
+    med_ext = np.median(bb_max - bb_min, axis=0)
+    cell_sz = np.maximum(1.5 * med_ext, 4.0 * plane_dist_tol)
+    with np.errstate(over="ignore", invalid="ignore"):
+        ratio_ng = np.nan_to_num(span / np.maximum(cell_sz, 1e-12), nan=1.0, posinf=float(_TRIPOD_GRID_MAX_AXIS))
+        ng = np.clip(np.rint(ratio_ng), 1, _TRIPOD_GRID_MAX_AXIS).astype(np.int64)
+        inv_c = ng.astype(np.float64) / span
+        c0 = np.clip(np.floor((bb_min - g0) * inv_c).astype(np.int64), 0, ng - 1)
+        c1 = np.clip(np.floor((bb_max - g0) * inv_c).astype(np.int64), 0, ng - 1)
+    nx, ny = int(ng[0]), int(ng[1])
+    dx_f = c1[:, 0] - c0[:, 0] + 1
+    dy_f = c1[:, 1] - c0[:, 1] + 1
+    dz_f = c1[:, 2] - c0[:, 2] + 1
+    n_span = dx_f * dy_f * dz_f
+
+    large_ids = np.flatnonzero(n_span > _TRIPOD_LARGE_SPAN_LIMIT)
+    single_ids = np.flatnonzero(n_span == 1)
+    multi_ids = np.flatnonzero((n_span > 1) & (n_span <= _TRIPOD_LARGE_SPAN_LIMIT))
+
+    key_parts: List[np.ndarray] = []
+    fid_parts: List[np.ndarray] = []
+    if single_ids.size:
+        key_parts.append((c0[single_ids, 2] * ny + c0[single_ids, 1]) * nx + c0[single_ids, 0])
+        fid_parts.append(single_ids)
+    if multi_ids.size:
+        dx_m = dx_f[multi_ids]
+        dy_m = dy_f[multi_ids]
+        cnt_m = n_span[multi_ids]
+        tot_rep = int(cnt_m.sum())
+        rep_idx = np.repeat(np.arange(len(multi_ids), dtype=np.int64), cnt_m)
+        starts_rep = np.cumsum(cnt_m) - cnt_m
+        local_k = np.arange(tot_rep, dtype=np.int64) - np.repeat(starts_rep, cnt_m)
+        dx_r = dx_m[rep_idx]
+        dy_r = dy_m[rep_idx]
+        ox = local_k % dx_r
+        rem = local_k // dx_r
+        oy = rem % dy_r
+        oz = rem // dy_r
+        base_fids = multi_ids[rep_idx]
+        cx = c0[base_fids, 0] + ox
+        cy = c0[base_fids, 1] + oy
+        cz = c0[base_fids, 2] + oz
+        key_parts.append((cz * ny + cy) * nx + cx)
+        fid_parts.append(base_fids)
+
+    cand_prev: Dict[int, List[int]] = {}
+    face_dense_cells: Dict[int, List[int]] = {}
+    dense_kept_fids: List[np.ndarray] = []
+    dense_kept_lo: List[np.ndarray] = []
+    dense_kept_hi: List[np.ndarray] = []
+    dense_n_kept: List[int] = []
+    dense_face_bounds: List[Dict[int, Tuple[float, float]]] = []
+
+    if key_parts:
+        all_keys = np.concatenate(key_parts) if len(key_parts) > 1 else key_parts[0]
+        all_fids = np.concatenate(fid_parts) if len(fid_parts) > 1 else fid_parts[0]
+        # Lexsort by (cell_key, fid) so each cell run is strictly ascending in face index.
+        order_c = np.lexsort((all_fids, all_keys))
+        s_keys = all_keys[order_c]
+        s_fids = all_fids[order_c]
+        c_diff = np.empty(len(s_keys), dtype=bool)
+        c_diff[0] = True
+        c_diff[1:] = s_keys[1:] != s_keys[:-1]
+        r_starts = np.flatnonzero(c_diff)
+        r_counts = np.diff(np.append(r_starts, len(s_keys)))
+
+        # Vectorized pair generation + coplanarity pre-filter for normal cells (2 <= count <= 32).
+        max_chunk_pairs = 500_000
+        for k_sz in range(2, _TRIPOD_DENSE_CELL_LIMIT + 1):
+            st_k = r_starts[r_counts == k_sz]
+            if not st_k.size:
+                continue
+            iu, iv = np.triu_indices(k_sz, k=1)
+            pairs_per_run = int(len(iu))
+            runs_per_chunk = max(1, max_chunk_pairs // max(1, pairs_per_run))
+            offsets_k = np.arange(k_sz, dtype=np.int64)
+            for c_off in range(0, len(st_k), runs_per_chunk):
+                st_sl = st_k[c_off : c_off + runs_per_chunk]
+                mat = s_fids[st_sl[:, None] + offsets_k[None, :]]
+                ja = mat[:, iu].ravel()
+                ib = mat[:, iv].ravel()
+                # 1) 3D AABB overlap
+                aabb_ok = (
+                    (bb_max[ja, 0] >= bb_min[ib, 0])
+                    & (bb_max[ib, 0] >= bb_min[ja, 0])
+                    & (bb_max[ja, 1] >= bb_min[ib, 1])
+                    & (bb_max[ib, 1] >= bb_min[ja, 1])
+                    & (bb_max[ja, 2] >= bb_min[ib, 2])
+                    & (bb_max[ib, 2] >= bb_min[ja, 2])
+                )
+                if not np.any(aabb_ok):
+                    continue
+                ja = ja[aabb_ok]
+                ib = ib[aabb_ok]
+                # 2) Parallel normals (sign-invariant via cross product magnitude)
+                fna = fn[ja]
+                fnb = fn[ib]
+                cr_n = np.cross(fna, fnb)
+                sin2 = cr_n[:, 0] * cr_n[:, 0] + cr_n[:, 1] * cr_n[:, 1] + cr_n[:, 2] * cr_n[:, 2]
+                n_ok = sin2 <= sin_tol2
+                if not np.any(n_ok):
+                    continue
+                ja = ja[n_ok]
+                ib = ib[n_ok]
+                fna = fna[n_ok]
+                fnb = fnb[n_ok]
+                # 3) Mutual 3D plane distance <= plane_dist_tol
+                d_ab = np.abs(np.einsum("ijk,ik->ij", v3[ja] - v3[ib, 0:1, :], fnb)).max(axis=1)
+                p_ok = d_ab <= plane_dist_tol
+                if not np.any(p_ok):
+                    continue
+                ja = ja[p_ok]
+                ib = ib[p_ok]
+                fna = fna[p_ok]
+                d_ba = np.abs(np.einsum("ijk,ik->ij", v3[ib] - v3[ja, 0:1, :], fna)).max(axis=1)
+                p2_ok = d_ba <= plane_dist_tol
+                if not np.any(p2_ok):
+                    continue
+                for j_val, i_val in zip(ja[p2_ok].tolist(), ib[p2_ok].tolist()):
+                    cand_prev.setdefault(i_val, []).append(j_val)
+
+        # Register dense cells (count > 32) with SE(3)-covariant 1D PCA sweep buffers.
+        dense_runs = np.flatnonzero(r_counts > _TRIPOD_DENSE_CELL_LIMIT)
+        for rid in dense_runs.tolist():
+            st = int(r_starts[rid])
+            cnt = int(r_counts[rid])
+            dc_fids = s_fids[st : st + cnt]
+            cen_dc = v3[dc_fids].mean(axis=1)
+            rel_dc = (cen_dc - cen_dc.mean(axis=0)) / scale
+            cov_dc = rel_dc.T @ rel_dc
+            _, evecs_dc = np.linalg.eigh(cov_dc)
+            u_dc = evecs_dc[:, 2]
+            un = float(np.linalg.norm(u_dc))
+            u_dc = (u_dc / un) if (math.isfinite(un) and un > 1e-12) else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            proj_dc = np.einsum("ijk,k->ij", v3[dc_fids], u_dc)
+            lo_dc = proj_dc.min(axis=1) - pad3
+            hi_dc = proj_dc.max(axis=1) + pad3
+            dc_id = len(dense_kept_fids)
+            dense_kept_fids.append(np.empty(cnt, dtype=np.int64))
+            dense_kept_lo.append(np.empty(cnt, dtype=np.float64))
+            dense_kept_hi.append(np.empty(cnt, dtype=np.float64))
+            dense_n_kept.append(0)
+            bmap: Dict[int, Tuple[float, float]] = {}
+            for fid_v, lo_v, hi_v in zip(dc_fids.tolist(), lo_dc.tolist(), hi_dc.tolist()):
+                bmap[fid_v] = (lo_v, hi_v)
+                face_dense_cells.setdefault(fid_v, []).append(dc_id)
+            dense_face_bounds.append(bmap)
+
+    # Pre-filter all large_ids (spanning > _TRIPOD_LARGE_SPAN_LIMIT cells) against all faces in vectorized NumPy
+    # so the incremental loop never scans large faces per small face.
+    if large_ids.size:
+        all_idx = np.arange(m, dtype=np.int64)
+        for lf in large_ids.tolist():
+            b0i = bb_min[lf]
+            b1i = bb_max[lf]
+            a_ok = (
+                (bb_max[:, 0] >= b0i[0])
+                & (bb_min[:, 0] <= b1i[0])
+                & (bb_max[:, 1] >= b0i[1])
+                & (bb_min[:, 1] <= b1i[1])
+                & (bb_max[:, 2] >= b0i[2])
+                & (bb_min[:, 2] <= b1i[2])
+            )
+            a_ok[lf] = False
+            if not np.any(a_ok):
+                continue
+            c1_arr = all_idx[a_ok]
+            ni = fn[lf]
+            fn_c = fn[c1_arr]
+            cr_c = np.cross(fn_c, ni[None, :])
+            n_ok = (cr_c[:, 0] * cr_c[:, 0] + cr_c[:, 1] * cr_c[:, 1] + cr_c[:, 2] * cr_c[:, 2]) <= sin_tol2
+            if not np.any(n_ok):
+                continue
+            c2_arr = c1_arr[n_ok]
+            fn_c = fn_c[n_ok]
+            v3i = v3[lf]
+            d1 = np.abs(np.einsum("ijk,k->ij", v3[c2_arr] - v3i[0], ni)).max(axis=1)
+            p1_ok = d1 <= plane_dist_tol
+            if not np.any(p1_ok):
+                continue
+            c3_arr = c2_arr[p1_ok]
+            fn_c = fn_c[p1_ok]
+            d2 = np.abs(np.einsum("ijk,ik->ij", v3i[None, :, :] - v3[c3_arr, 0:1, :], fn_c)).max(axis=1)
+            for other in c3_arr[d2 <= plane_dist_tol].tolist():
+                if other < lf:
+                    cand_prev.setdefault(lf, []).append(other)
+                else:
+                    cand_prev.setdefault(other, []).append(lf)
+
+    if not cand_prev and not face_dense_cells:
+        return active_faces, _tripod_safe_fsum(face_area, "active_contact_area_mm2")
+
+    from ivn.insertion import _covered_area_in_convex_tri, _poly2d_area
+
+    def _filter_coplanar_vec(cand_arr: np.ndarray, fi: int) -> List[int]:
+        if not cand_arr.size:
+            return []
+        b0i = bb_min[fi]
+        b1i = bb_max[fi]
+        a_ok = (
+            (bb_max[cand_arr, 0] >= b0i[0])
+            & (bb_min[cand_arr, 0] <= b1i[0])
+            & (bb_max[cand_arr, 1] >= b0i[1])
+            & (bb_min[cand_arr, 1] <= b1i[1])
+            & (bb_max[cand_arr, 2] >= b0i[2])
+            & (bb_min[cand_arr, 2] <= b1i[2])
+        )
+        if not np.any(a_ok):
+            return []
+        c1_arr = cand_arr[a_ok]
+        ni = fn[fi]
+        fn_c = fn[c1_arr]
+        cr_c = np.cross(fn_c, ni[None, :])
+        n_ok = (cr_c[:, 0] * cr_c[:, 0] + cr_c[:, 1] * cr_c[:, 1] + cr_c[:, 2] * cr_c[:, 2]) <= sin_tol2
+        if not np.any(n_ok):
+            return []
+        c2_arr = c1_arr[n_ok]
+        fn_c = fn_c[n_ok]
+        v3i = v3[fi]
+        d1 = np.abs(np.einsum("ijk,k->ij", v3[c2_arr] - v3i[0], ni)).max(axis=1)
+        p1_ok = d1 <= plane_dist_tol
+        if not np.any(p1_ok):
+            return []
+        c3_arr = c2_arr[p1_ok]
+        fn_c = fn_c[p1_ok]
+        d2 = np.abs(np.einsum("ijk,ik->ij", v3i[None, :, :] - v3[c3_arr, 0:1, :], fn_c)).max(axis=1)
+        return c3_arr[d2 <= plane_dist_tol].tolist()
+
+    # Only iterate faces that have coplanar predecessors or belong to a dense cell; all other faces
+    # are provably non-overlapping and kept in O(1) vectorized time.
+    kept_mask = np.ones(m, dtype=bool)
+    eff_areas = face_area.copy()
+    interesting = sorted(set(cand_prev.keys()) | set(face_dense_cells.keys()))
+
+    for fi in interesting:
+        cp_list = cand_prev.get(fi)
+        dc_list = face_dense_cells.get(fi)
+        copl_j: List[int] = []
+        seen_j: set = set()
+        if cp_list is not None:
+            for j in cp_list:
+                if kept_mask[j] and j not in seen_j:
+                    seen_j.add(j)
+                    copl_j.append(j)
+        if dc_list is not None:
+            for dc_id in dc_list:
+                nk = dense_n_kept[dc_id]
+                if nk == 0:
+                    continue
+                lo_i, hi_i = dense_face_bounds[dc_id][fi]
+                if nk <= 32:
+                    sub_cands = dense_kept_fids[dc_id][:nk]
+                else:
+                    hit_1d = (dense_kept_hi[dc_id][:nk] >= lo_i) & (dense_kept_lo[dc_id][:nk] <= hi_i)
+                    if not np.any(hit_1d):
+                        continue
+                    sub_cands = dense_kept_fids[dc_id][:nk][hit_1d]
+                for j in _filter_coplanar_vec(sub_cands, fi):
+                    if j not in seen_j:
+                        seen_j.add(j)
+                        copl_j.append(j)
+
+        area_i = float(face_area[fi])
+        if not copl_j:
+            inc_area = area_i
+        else:
+            ni = fn[fi]
+            v3i = v3[fi]
+            ui, vi = _tripod_ortho_basis(ni)
+            t_raw = (
+                (float(v3i[0] @ ui), float(v3i[0] @ vi)),
+                (float(v3i[1] @ ui), float(v3i[1] @ vi)),
+                (float(v3i[2] @ ui), float(v3i[2] @ vi)),
+            )
+            a2_raw = _poly2d_area(t_raw)
+            tri_i = (t_raw[0], t_raw[2], t_raw[1]) if a2_raw < 0.0 else t_raw
+            area2_i = abs(a2_raw)
+            if area2_i <= 0.0:
+                inc_area = area_i
+            else:
+                fully_dup = False
+                overlap_polys: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+                for j in copl_j:
+                    v3j = v3[j]
+                    tj_raw = (
+                        (float(v3j[0] @ ui), float(v3j[0] @ vi)),
+                        (float(v3j[1] @ ui), float(v3j[1] @ vi)),
+                        (float(v3j[2] @ ui), float(v3j[2] @ vi)),
+                    )
+                    tri_j = (tj_raw[0], tj_raw[2], tj_raw[1]) if _poly2d_area(tj_raw) < 0.0 else tj_raw
+                    if not _tripod_tri2d_has_interior_overlap(tri_i, tri_j, tol_2d):
+                        continue
+                    if _tripod_tri2d_contains_all(tri_j, tri_i, tol_2d):
+                        fully_dup = True
+                        break
+                    overlap_polys.append(tri_j)
+                if fully_dup:
+                    kept_mask[fi] = False
+                    continue
+                if not overlap_polys:
+                    inc_area = area_i
+                else:
+                    cov2 = _covered_area_in_convex_tri(tri_i, overlap_polys, tol_2d)
+                    rem_frac = 1.0 - cov2 / area2_i
+                    if rem_frac <= 1e-11:
+                        kept_mask[fi] = False
+                        continue
+                    inc_area = min(area_i, max(0.0, rem_frac * area_i))
+                    if inc_area <= _TRIPOD_DEGEN_TOL:
+                        kept_mask[fi] = False
+                        continue
+
+        eff_areas[fi] = inc_area
+        if dc_list is not None:
+            for dc_id in dc_list:
+                nk = dense_n_kept[dc_id]
+                lo_i, hi_i = dense_face_bounds[dc_id][fi]
+                dense_kept_fids[dc_id][nk] = fi
+                dense_kept_lo[dc_id][nk] = lo_i
+                dense_kept_hi[dc_id][nk] = hi_i
+                dense_n_kept[dc_id] = nk + 1
+
+    if not np.any(kept_mask):
+        raise HuggingError("Không có mặt tiếp xúc không trùng lặp hợp lệ (diện tích tiếp xúc = 0)")
+    effective_faces = active_faces[kept_mask]
+    total_area = _tripod_safe_fsum(eff_areas[kept_mask], "active_contact_area_mm2")
+    return effective_faces, total_area
 
 
 def evaluate_guide_seating_tripod_stability(
@@ -1387,8 +1932,9 @@ def evaluate_guide_seating_tripod_stability(
     if not np.any(non_degen):
         raise HuggingError("Không có mặt tiếp xúc không suy biến (diện tích tiếp xúc = 0)")
 
-    active_faces = F[non_degen]
-    active_contact_area = _tripod_safe_fsum(face_area[non_degen], "active_contact_area_mm2")
+    active_faces, active_contact_area = _tripod_dedup_contact_faces(
+        Vc, F[non_degen], cr[non_degen], twice_area[non_degen], face_area[non_degen]
+    )
     if not math.isfinite(active_contact_area) or active_contact_area <= _TRIPOD_DEGEN_TOL:
         raise HuggingError("Tổng diện tích mặt tiếp xúc hoạt động không hữu hạn hoặc <= 0")
 
@@ -1458,21 +2004,17 @@ def evaluate_guide_seating_tripod_stability(
 
     reasons: List[str] = []
     if not poly_ok:
-        reasons.append("Diện tích đa giác đỡ tripod nhỏ hơn ngưỡng min_support_polygon_area_mm2.")
+        reasons.append(TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN)
     if not ap_ok:
-        reasons.append("Bề rộng phân bố AP của vùng đỡ nhỏ hơn ngưỡng min_ap_spread_mm.")
+        reasons.append(TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN)
     if not contact_ok:
-        reasons.append("Diện tích tiếp xúc hoạt động của máng nhỏ hơn ngưỡng min_active_contact_area_mm2.")
+        reasons.append(TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN)
     for item in items_tuple:
         if not item.passed:
             if item.cantilever_risk:
-                reasons.append(
-                    f"Ống dẫn {item.sleeve_id} nằm ngoài đa giác đỡ (nguy cơ bập bênh đòn bẩy cantilever)."
-                )
+                reasons.append(f"CANTILEVER_SLEEVE[{item.sleeve_id}]")
             else:
-                reasons.append(
-                    f"Ống dẫn {item.sleeve_id} có biên độ đỡ nhỏ hơn ngưỡng min_support_margin_mm."
-                )
+                reasons.append(f"SLEEVE_MARGIN_BELOW_MIN[{item.sleeve_id}]")
 
     return GuideTripodStabilityReport(
         insertion_axis_lps=(float(d[0]), float(d[1]), float(d[2])),

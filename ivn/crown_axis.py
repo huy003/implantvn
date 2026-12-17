@@ -39,7 +39,12 @@ from typing import Any
 
 import numpy as np
 
-from .crown import CrownError, _MeshQueryAccel
+from .crown import (
+    CrownError,
+    _MeshQueryAccel,
+    _closest_points_segments_pairs,
+    _extract_unique_edges,
+)
 from .crown_tibase import CrownTiBaseResult
 from .geom.grid import LabelMap
 from .mesh_offset import _point_tri_closest
@@ -672,16 +677,49 @@ def _cervical_entry_cap_mask(
     unit_normals: np.ndarray,
     u_occ: np.ndarray,
 ) -> np.ndarray:
-    """Exclude ONLY the flat horizontal cervical bottom ring at ``z == z_min`` (``n . u_occ <= -0.999``).
+    """Exclude ONLY the flat horizontal cervical bottom ring at ``z == z_min`` (and tiny
+    edge-connected marching-tets rim ripples with ``n . u_occ <= -0.99`` within 1% of height).
 
     Never excludes exterior horizontal overhangs at ``z > z_min`` or sloped cervical emergence walls.
     All intaglio cavity roofs (flat, sloped, or filleted) are classified in ``_classify_inner_cavity_walls``.
     """
     n_dot_occ = unit_normals @ u_occ
     v_occ = p @ u_occ
-    z_min = float(np.min(v_occ[np.unique(faces)]))
+    used_occ = v_occ[np.unique(faces)]
+    z_min = float(np.min(used_occ))
+    z_span = max(float(np.max(used_occ)) - z_min, 1e-6)
     face_v_occ = v_occ[faces]
-    return (n_dot_occ <= -0.999) & np.all((face_v_occ - z_min) <= 1e-4, axis=1)
+    seed_mask = (n_dot_occ <= -0.999) & np.all((face_v_occ - z_min) <= 1e-4, axis=1)
+    if not np.any(seed_mask):
+        return seed_mask
+
+    ripple_tol = max(1e-4, 0.01 * z_span)
+    cand_mask = (~seed_mask) & (n_dot_occ <= -0.99) & np.all((face_v_occ - z_min) <= ripple_tol, axis=1)
+    if not np.any(cand_mask):
+        return seed_mask
+
+    mask = seed_mask.copy()
+    relevant = np.flatnonzero(seed_mask | cand_mask)
+    edge_to_faces: dict[tuple[int, int], list[int]] = {}
+    for fi in relevant.tolist():
+        i0, i1, i2 = int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2])
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            key = (a, b) if a < b else (b, a)
+            edge_to_faces.setdefault(key, []).append(fi)
+
+    queue = np.flatnonzero(seed_mask).tolist()
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        i0, i1, i2 = int(faces[cur, 0]), int(faces[cur, 1]), int(faces[cur, 2])
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            key = (a, b) if a < b else (b, a)
+            for nb in edge_to_faces.get(key, ()):
+                if not mask[nb] and cand_mask[nb]:
+                    mask[nb] = True
+                    queue.append(nb)
+    return mask
 
 
 def _ray_aabb_mask(
@@ -719,6 +757,321 @@ def _ray_aabb_mask(
                 t_near = np.maximum(t_near, t2)
                 t_far = np.minimum(t_far, t1)
     return t_near <= t_far
+
+
+_ENCLOSURE_PLANE_TOL = 1e-12
+_ENCLOSURE_GAP_TOL = 1e-6
+_EDGE_PAIR_BATCH_TARGET = 262_144
+
+
+def _is_enclosed_360_continuous(
+    fi: int,
+    qu: float,
+    qv: float,
+    qw: float,
+    slab_idx: np.ndarray,
+    u0_a: np.ndarray,
+    u1_a: np.ndarray,
+    u2_a: np.ndarray,
+    v0_a: np.ndarray,
+    v1_a: np.ndarray,
+    v2_a: np.ndarray,
+    w0_a: np.ndarray,
+    w1_a: np.ndarray,
+    w2_a: np.ndarray,
+) -> bool:
+    """Exact continuous 2D angular-interval 360-deg horizontal enclosure test on plane ``W == qw``.
+
+    Slices every W-slab triangle (excluding ``fi`` itself and coplanar horizontal triangles)
+    with the plane ``W == qw`` to obtain exact 2D line segments in ``(U, V)``, projects each
+    non-degenerate segment not passing within ``1e-9`` of ``q_uv`` onto its angular interval(s)
+    on ``S^1 = [-pi, pi)``, and returns True iff the merged union covers all of ``[-pi, pi)``
+    with zero angular gap ``> 1e-6 rad`` (100% SO(3)-invariant; eliminates discrete-ray blind spots).
+    """
+    if len(slab_idx) == 0:
+        return False
+    s_idx = slab_idx[slab_idx != fi]
+    if len(s_idx) == 0:
+        return False
+
+    d0 = w0_a[s_idx] - qw
+    d1 = w1_a[s_idx] - qw
+    d2 = w2_a[s_idx] - qw
+
+    tol = _ENCLOSURE_PLANE_TOL
+    s0 = np.where(d0 > tol, 1, np.where(d0 < -tol, -1, 0))
+    s1 = np.where(d1 > tol, 1, np.where(d1 < -tol, -1, 0))
+    s2 = np.where(d2 > tol, 1, np.where(d2 < -tol, -1, 0))
+
+    au_parts: list[np.ndarray] = []
+    av_parts: list[np.ndarray] = []
+    bu_parts: list[np.ndarray] = []
+    bv_parts: list[np.ndarray] = []
+
+    # Case A: strict crossing (no vertex on plane, 1 lone vertex opposite 2 others).
+    strict = (s0 != 0) & (s1 != 0) & (s2 != 0) & ((s0 != s1) | (s0 != s2))
+    if np.any(strict):
+        si = s_idx[strict]
+        d0s, d1s, d2s = d0[strict], d1[strict], d2[strict]
+        s0s, s1s, s2s = s0[strict], s1[strict], s2[strict]
+        u0s, u1s, u2s = u0_a[si], u1_a[si], u2_a[si]
+        v0s, v1s, v2s = v0_a[si], v1_a[si], v2_a[si]
+
+        lone0 = (s0s != s1s) & (s0s != s2s)
+        lone1 = (s1s != s0s) & (s1s != s2s)
+        dl = np.where(lone0, d0s, np.where(lone1, d1s, d2s))
+        do1 = np.where(lone0, d1s, np.where(lone1, d0s, d0s))
+        do2 = np.where(lone0, d2s, np.where(lone1, d2s, d1s))
+        ul = np.where(lone0, u0s, np.where(lone1, u1s, u2s))
+        vl = np.where(lone0, v0s, np.where(lone1, v1s, v2s))
+        uo1 = np.where(lone0, u1s, np.where(lone1, u0s, u0s))
+        vo1 = np.where(lone0, v1s, np.where(lone1, v0s, v0s))
+        uo2 = np.where(lone0, u2s, np.where(lone1, u2s, u1s))
+        vo2 = np.where(lone0, v2s, np.where(lone1, v2s, v1s))
+
+        t1 = dl / (dl - do1)
+        t2 = dl / (dl - do2)
+        au_parts.append(ul + t1 * (uo1 - ul))
+        av_parts.append(vl + t1 * (vo1 - vl))
+        bu_parts.append(ul + t2 * (uo2 - ul))
+        bv_parts.append(vl + t2 * (vo2 - vl))
+
+    # Case B/C: 1 or 2 vertices on plane (|d| <= tol); coplanar (all 3 == 0) skipped.
+    has_zero = (s0 == 0) | (s1 == 0) | (s2 == 0)
+    if np.any(has_zero):
+        for sz, sa, sb, uz_a, vz_a, ua_a, va_a, ub_a, vb_a, da, db in (
+            (s0, s1, s2, u0_a, v0_a, u1_a, v1_a, u2_a, v2_a, d1, d2),
+            (s1, s2, s0, u1_a, v1_a, u2_a, v2_a, u0_a, v0_a, d2, d0),
+            (s2, s0, s1, u2_a, v2_a, u0_a, v0_a, u1_a, v1_a, d0, d1),
+        ):
+            m_b = (sz == 0) & ((sa * sb) < 0)
+            if np.any(m_b):
+                si = s_idx[m_b]
+                t_ab = da[m_b] / (da[m_b] - db[m_b])
+                au_parts.append(uz_a[si])
+                av_parts.append(vz_a[si])
+                bu_parts.append(ua_a[si] + t_ab * (ub_a[si] - ua_a[si]))
+                bv_parts.append(va_a[si] + t_ab * (vb_a[si] - va_a[si]))
+
+        for sa, sb, sc, ua_a, va_a, ub_a, vb_a in (
+            (s0, s1, s2, u0_a, v0_a, u1_a, v1_a),
+            (s1, s2, s0, u1_a, v1_a, u2_a, v2_a),
+            (s2, s0, s1, u2_a, v2_a, u0_a, v0_a),
+        ):
+            m_c = (sa == 0) & (sb == 0) & (sc != 0)
+            if np.any(m_c):
+                si = s_idx[m_c]
+                au_parts.append(ua_a[si])
+                av_parts.append(va_a[si])
+                bu_parts.append(ub_a[si])
+                bv_parts.append(vb_a[si])
+
+    if not au_parts:
+        return False
+
+    au = (au_parts[0] if len(au_parts) == 1 else np.concatenate(au_parts)) - qu
+    av = (av_parts[0] if len(av_parts) == 1 else np.concatenate(av_parts)) - qv
+    bu = (bu_parts[0] if len(bu_parts) == 1 else np.concatenate(bu_parts)) - qu
+    bv = (bv_parts[0] if len(bv_parts) == 1 else np.concatenate(bv_parts)) - qv
+
+    du = bu - au
+    dv = bv - av
+    dd = du * du + dv * dv
+    la2 = au * au + av * av
+    lb2 = bu * bu + bv * bv
+    cross = au * bv - av * bu
+
+    safe_dd = np.where(dd > 1e-24, dd, 1.0)
+    s_proj = np.clip(-(au * du + av * dv) / safe_dd, 0.0, 1.0)
+    px = au + s_proj * du
+    py = av + s_proj * dv
+    dist2 = px * px + py * py
+
+    valid = (
+        (dd > 1e-24)
+        & (dist2 > 1e-18)
+        & ((cross * cross) > (1e-24 * np.maximum(la2 * lb2, 1e-36)))
+    )
+    if not np.any(valid):
+        return False
+
+    au_v = au[valid]
+    av_v = av[valid]
+    bu_v = bu[valid]
+    bv_v = bv[valid]
+    cr_v = cross[valid]
+
+    th_a = np.arctan2(av_v, au_v)
+    th_b = np.arctan2(bv_v, bu_v)
+    lo = np.where(cr_v > 0.0, th_a, th_b)
+    hi = np.where(cr_v > 0.0, th_b, th_a)
+
+    wrap = lo > hi
+    if np.any(wrap):
+        nw = ~wrap
+        lo_w = lo[wrap]
+        hi_w = hi[wrap]
+        pi_arr = np.full(len(lo_w), math.pi, dtype=np.float64)
+        starts = np.concatenate((lo[nw], lo_w, -pi_arr))
+        ends = np.concatenate((hi[nw], pi_arr, hi_w))
+    else:
+        starts = lo
+        ends = hi
+
+    order = np.argsort(starts, kind="quicksort")
+    starts_s = starts[order]
+    ends_s = ends[order]
+    if float(starts_s[0]) > -math.pi + _ENCLOSURE_GAP_TOL:
+        return False
+    running_max = np.maximum.accumulate(ends_s)
+    if float(running_max[-1]) < math.pi - _ENCLOSURE_GAP_TOL:
+        return False
+    if (float(starts_s[0]) - float(running_max[-1]) + 2.0 * math.pi) > _ENCLOSURE_GAP_TOL:
+        return False
+    if len(starts_s) > 1 and bool(np.any(starts_s[1:] > running_max[:-1] + _ENCLOSURE_GAP_TOL)):
+        return False
+    return True
+
+
+def _extract_forward_non_shared_edges(
+    p: np.ndarray,
+    faces: np.ndarray,
+    shared_vset: set[int],
+    u_imp: np.ndarray,
+    v_dists: dict[int, float],
+    ub_d: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract unique non-shared edges clipped to ``x . u_imp >= 0``, pruned by exact Stewart bound."""
+    edges = _extract_unique_edges(faces, len(p))
+    if len(edges) == 0:
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty
+
+    if shared_vset:
+        keep_ns = np.array(
+            [(int(e[0]) not in shared_vset) and (int(e[1]) not in shared_vset) for e in edges],
+            dtype=bool,
+        )
+        edges = edges[keep_ns]
+        if len(edges) == 0:
+            empty = np.empty((0, 3), dtype=np.float64)
+            return empty, empty, empty
+
+    ia = edges[:, 0]
+    ib = edges[:, 1]
+    pa = p[ia]
+    pb = p[ib]
+    ha = pa @ u_imp
+    hb = pb @ u_imp
+
+    both_neg = (ha < -1e-9) & (hb < -1e-9)
+    if np.all(both_neg):
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty
+
+    keep_fwd = ~both_neg
+    ia = ia[keep_fwd]
+    ib = ib[keep_fwd]
+    pa = pa[keep_fwd].copy()
+    pb = pb[keep_fwd].copy()
+    ha = ha[keep_fwd]
+    hb = hb[keep_fwd]
+
+    clipped_pts: list[np.ndarray] = []
+    cross_a = (ha < 0.0) & (hb >= 0.0)
+    if np.any(cross_a):
+        denom = hb[cross_a] - ha[cross_a]
+        alpha = np.where(denom > 0.0, np.clip(-ha[cross_a] / denom, 0.0, 1.0), 0.0)
+        new_a = pa[cross_a] + alpha[:, None] * (pb[cross_a] - pa[cross_a])
+        pa[cross_a] = new_a
+        clipped_pts.append(new_a)
+    cross_b = (hb < 0.0) & (ha >= 0.0)
+    if np.any(cross_b):
+        denom = ha[cross_b] - hb[cross_b]
+        alpha = np.where(denom > 0.0, np.clip(-hb[cross_b] / denom, 0.0, 1.0), 0.0)
+        new_b = pb[cross_b] + alpha[:, None] * (pa[cross_b] - pb[cross_b])
+        pb[cross_b] = new_b
+        clipped_pts.append(new_b)
+
+    # Exact Stewart's theorem pruning: for any y in opposite surface and x on [a, b],
+    # ||x - y||^2 >= min(d(a), d(b))^2 - 0.25 * ||b - a||^2.
+    unclipped = (~cross_a) & (~cross_b)
+    if math.isfinite(ub_d) and v_dists:
+        ub2 = ub_d * ub_d
+        slack2 = 1e-9 * max(ub2, 1.0)
+        edge_len2 = np.einsum("ij,ij->i", pb - pa, pb - pa)
+        keep_stewart = np.ones(len(pa), dtype=bool)
+        for idx in np.flatnonzero(unclipped).tolist():
+            da = v_dists.get(int(ia[idx]))
+            db = v_dists.get(int(ib[idx]))
+            if da is not None and db is not None:
+                d_min = da if da < db else db
+                if (d_min * d_min - 0.25 * float(edge_len2[idx])) > ub2 + slack2:
+                    keep_stewart[idx] = False
+        pa = pa[keep_stewart]
+        pb = pb[keep_stewart]
+
+    c_pts = np.vstack(clipped_pts) if clipped_pts else np.empty((0, 3), dtype=np.float64)
+    return pa, pb, c_pts
+
+
+def _min_non_shared_edge_clearance(
+    p: np.ndarray,
+    inner_faces: np.ndarray,
+    outer_faces: np.ndarray,
+    shared_vset: set[int],
+    u_imp: np.ndarray,
+    inner_v_dists: dict[int, float],
+    outer_v_dists: dict[int, float],
+    outer_accel: _MeshQueryAccel,
+    inner_accel: _MeshQueryAccel,
+    ub_d: float,
+) -> float:
+    """Exact minimum edge-to-edge clearance between non-shared forward edges of inner & outer walls."""
+    best_d = float(ub_d)
+    ap, aq, in_clip = _extract_forward_non_shared_edges(p, inner_faces, shared_vset, u_imp, inner_v_dists, best_d)
+    bp, bq, out_clip = _extract_forward_non_shared_edges(p, outer_faces, shared_vset, u_imp, outer_v_dists, best_d)
+
+    if len(in_clip) > 0:
+        d_ic, _ = outer_accel.closest_points(in_clip)
+        best_d = min(best_d, float(np.min(d_ic)))
+    if len(out_clip) > 0:
+        d_oc, _ = inner_accel.closest_points(out_clip)
+        best_d = min(best_d, float(np.min(d_oc)))
+
+    n_a = len(ap)
+    n_b = len(bp)
+    if n_a == 0 or n_b == 0 or best_d <= 0.0:
+        return best_d
+
+    best_d2 = best_d * best_d
+    a_min = np.minimum(ap, aq)
+    a_max = np.maximum(ap, aq)
+    b_min = np.minimum(bp, bq)
+    b_max = np.maximum(bp, bq)
+
+    chunk_size = max(1, _EDGE_PAIR_BATCH_TARGET // max(n_b, 1))
+    for start in range(0, n_a, chunk_size):
+        end = min(n_a, start + chunk_size)
+        cmn = a_min[start:end]
+        cmx = a_max[start:end]
+        dx = np.maximum(0.0, np.maximum(cmn[:, None, 0] - b_max[None, :, 0], b_min[None, :, 0] - cmx[:, None, 0]))
+        dy = np.maximum(0.0, np.maximum(cmn[:, None, 1] - b_max[None, :, 1], b_min[None, :, 1] - cmx[:, None, 1]))
+        dz = np.maximum(0.0, np.maximum(cmn[:, None, 2] - b_max[None, :, 2], b_min[None, :, 2] - cmx[:, None, 2]))
+        aabb_d2 = dx * dx + dy * dy + dz * dz
+
+        slack = 1e-12 + 1e-12 * best_d2
+        ia, ib = np.nonzero(aabb_d2 <= best_d2 + slack)
+        if len(ia) == 0:
+            continue
+        ga = start + ia
+        _, _, d2 = _closest_points_segments_pairs(ap[ga], aq[ga], bp[ib], bq[ib])
+        local_d2 = float(np.min(d2))
+        if local_d2 < best_d2:
+            best_d2 = max(0.0, local_d2)
+            if best_d2 <= 0.0:
+                return 0.0
+    return math.sqrt(max(0.0, best_d2))
 
 
 def _all_rays_hit_batched(
@@ -855,10 +1208,9 @@ def _classify_inner_cavity_walls(
     w_min = np.minimum(np.minimum(w0_a, w1_a), w2_a)
     w_max = np.maximum(np.maximum(w0_a, w1_a), w2_a)
 
-    # Precompute triangle edge geometry once for batched 24-ray Möller-Trumbore.
+    # Precompute vertical-ray scale tolerance once.
     te1_all = p1 - p0
     te2_all = p2 - p0
-    c_det_all = _cross3(te2_all, te1_all)
     scale_tol_all = _RAY_DET_REL_TOL * np.maximum(
         np.linalg.norm(te1_all, axis=1) * np.linalg.norm(te2_all, axis=1), 1e-30
     )
@@ -926,10 +1278,6 @@ def _classify_inner_cavity_walls(
             blk_w_min[bi] = float(np.min(w_min[seg]))
             blk_w_max[bi] = float(np.max(w_max[seg]))
 
-    angles = np.linspace(0.0, 2.0 * math.pi, _CAVITY_AZIMUTH_RAYS, endpoint=False)
-    cos_a = np.cos(angles)[:, None]
-    sin_a = np.sin(angles)[:, None]
-
     inner_list: list[int] = []
     outer_list: list[int] = []
     eps = 1e-4
@@ -995,7 +1343,7 @@ def _classify_inner_cavity_walls(
             outer_list.append(fi)
             continue
 
-        # 2. Required for all inner cavity faces: 360-deg horizontal enclosure (batched 24-ray W-slab).
+        # 2. Required for all inner cavity faces: exact continuous 360-deg horizontal enclosure on W == qw.
         if qw < w_lo or qw > w_hi:
             outer_list.append(fi)
             continue
@@ -1005,32 +1353,28 @@ def _classify_inner_cavity_walls(
             if len(wcand) == 0:
                 outer_list.append(fi)
                 continue
-            slab_idx = wcand[(w_min[wcand] <= qw + pad) & (w_max[wcand] >= qw - pad)]
+            slab_idx = wcand[(w_min[wcand] <= qw + 1e-9) & (w_max[wcand] >= qw - 1e-9)]
         else:
-            slab_idx = np.flatnonzero((w_min <= qw + pad) & (w_max >= qw - pad))
+            slab_idx = np.flatnonzero((w_min <= qw + 1e-9) & (w_max >= qw - 1e-9))
         if len(slab_idx) == 0:
             outer_list.append(fi)
             continue
 
-        # SO(3)-equivariant horizontal frame per face from n_f perpendicular to u_occ.
-        n_h = n_f - n_dot_occ * u_occ
-        n_h_len = float(np.linalg.norm(n_h))
-        if n_h_len > 1e-9:
-            e1 = n_h / n_h_len
-            e2 = np.cross(u_occ, e1)
-        else:
-            e1, e2 = e1_fb, e2_fb
-
-        az_dirs = cos_a * e1[None, :] + sin_a * e2[None, :]
-        if not _all_rays_hit_batched(
-            q,
-            az_dirs,
-            p0[slab_idx],
-            te1_all[slab_idx],
-            te2_all[slab_idx],
-            c_det_all[slab_idx],
-            scale_tol_all[slab_idx],
-            min_t=1e-5,
+        if not _is_enclosed_360_continuous(
+            fi,
+            qu,
+            qv,
+            qw,
+            slab_idx,
+            u0_a,
+            u1_a,
+            u2_a,
+            v0_a,
+            v1_a,
+            v2_a,
+            w0_a,
+            w1_a,
+            w2_a,
         ):
             outer_list.append(fi)
             continue
@@ -1257,31 +1601,92 @@ def evaluate_screw_channel_emergence(
             outer_faces = crown_f[outer_wall_ids]
             inner_faces = crown_f[inner_wall_ids]
             outer_accel = _MeshQueryAccel(p, outer_faces)
-            outer_vset = set(np.unique(outer_faces).tolist())
+            inner_accel = _MeshQueryAccel(p, inner_faces)
+
+            outer_unique_v = np.unique(outer_faces)
             inner_unique_v = np.unique(inner_faces)
-            non_shared_v = np.array([vi for vi in inner_unique_v.tolist() if vi not in outer_vset], dtype=np.int64)
-            non_shared_face_mask = np.array(
-                [
-                    (int(tri[0]) not in outer_vset)
-                    and (int(tri[1]) not in outer_vset)
-                    and (int(tri[2]) not in outer_vset)
-                    for tri in inner_faces
-                ],
-                dtype=bool,
+            outer_vset = set(outer_unique_v.tolist())
+            inner_vset = set(inner_unique_v.tolist())
+            shared_vset = outer_vset & inner_vset
+
+            def _eval_wall_side(
+                src_face_ids: np.ndarray,
+                src_faces: np.ndarray,
+                src_unique_v: np.ndarray,
+                other_vset: set[int],
+                dst_accel: _MeshQueryAccel,
+            ) -> tuple[float, dict[int, float]]:
+                non_shared_v = np.array([vi for vi in src_unique_v.tolist() if vi not in other_vset], dtype=np.int64)
+                v_dists: dict[int, float] = {}
+                min_d = math.inf
+                if len(non_shared_v) > 0:
+                    pts_v = p[non_shared_v]
+                    fwd_v = (pts_v @ u_imp) >= -1e-9
+                    if np.any(fwd_v):
+                        fwd_ids = non_shared_v[fwd_v]
+                        d_v, _ = dst_accel.closest_points(pts_v[fwd_v])
+                        min_d = min(min_d, float(np.min(d_v)))
+                        for vi, dv in zip(fwd_ids.tolist(), d_v.tolist()):
+                            v_dists[vi] = dv
+                    if len(non_shared_v) <= 512:
+                        ns_face_mask = np.array(
+                            [
+                                (int(tri[0]) not in other_vset)
+                                and (int(tri[1]) not in other_vset)
+                                and (int(tri[2]) not in other_vset)
+                                for tri in src_faces
+                            ],
+                            dtype=bool,
+                        )
+                        if np.any(ns_face_mask):
+                            ns_f = src_faces[ns_face_mask]
+                            extra_pts = np.vstack(
+                                (
+                                    centroids[src_face_ids[ns_face_mask]],
+                                    0.5 * (p[ns_f[:, 0]] + p[ns_f[:, 1]]),
+                                    0.5 * (p[ns_f[:, 1]] + p[ns_f[:, 2]]),
+                                    0.5 * (p[ns_f[:, 2]] + p[ns_f[:, 0]]),
+                                )
+                            )
+                            extra_pts = extra_pts[(extra_pts @ u_imp) >= -1e-9]
+                            if len(extra_pts) > 0:
+                                d_ex, _ = dst_accel.closest_points(extra_pts)
+                                min_d = min(min_d, float(np.min(d_ex)))
+                else:
+                    c_pts = centroids[src_face_ids]
+                    c_pts = c_pts[(c_pts @ u_imp) >= -1e-9]
+                    if len(c_pts) > 0:
+                        d_c, _ = dst_accel.closest_points(c_pts)
+                        min_d = min(min_d, float(np.min(d_c)))
+                return min_d, v_dists
+
+            d_in_out, inner_v_dists = _eval_wall_side(
+                inner_wall_ids, inner_faces, inner_unique_v, outer_vset, outer_accel
             )
-            sample_blocks = []
-            if len(non_shared_v) > 0:
-                sample_blocks.append(p[non_shared_v])
-                if len(non_shared_v) <= 512 and np.any(non_shared_face_mask):
-                    sample_blocks.append(centroids[inner_wall_ids[non_shared_face_mask]])
-            else:
-                sample_blocks.append(centroids[inner_wall_ids])
-            inner_samples = np.vstack(sample_blocks)
-            inner_samples = inner_samples[(inner_samples @ u_imp) >= 0.0]
-            if len(inner_samples) > 0:
-                inner_dists, _ = outer_accel.closest_points(inner_samples)
-                hollow_wall_mm = _clean_zero(float(np.min(inner_dists)))
-                min_wall_mm = _clean_zero(min(wall_from_channel, hollow_wall_mm))
+            d_out_in, outer_v_dists = _eval_wall_side(
+                outer_wall_ids, outer_faces, outer_unique_v, inner_vset, inner_accel
+            )
+            hollow_wall_mm = min(d_in_out, d_out_in)
+
+            ub_edge = min(wall_from_channel, hollow_wall_mm) if math.isfinite(hollow_wall_mm) else wall_from_channel
+            if math.isfinite(ub_edge) and ub_edge > 0.0:
+                edge_clear_mm = _min_non_shared_edge_clearance(
+                    p,
+                    inner_faces,
+                    outer_faces,
+                    shared_vset,
+                    u_imp,
+                    inner_v_dists,
+                    outer_v_dists,
+                    outer_accel,
+                    inner_accel,
+                    ub_edge,
+                )
+                if math.isfinite(edge_clear_mm):
+                    hollow_wall_mm = min(hollow_wall_mm, edge_clear_mm)
+
+            if math.isfinite(hollow_wall_mm):
+                min_wall_mm = _clean_zero(min(wall_from_channel, _clean_zero(hollow_wall_mm)))
 
         lateral_perforation = bool(outer_radial_clearance_mm <= r_ch)
 

@@ -6,11 +6,15 @@ Union uses a single local grid as in crown_tibase, avoiding a remesh per join.
 """
 from __future__ import annotations
 
+from bisect import bisect_left as _bisect_left
+from collections import deque as _deque
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, field, replace
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import math
 import re
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
@@ -547,12 +551,66 @@ def _v291_looks_like_compact_ts(run: str) -> bool:
     return True
 
 
+_V291_PHI_COMPACT_RE = re.compile(
+    r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+    r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
+    r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
+    r"referringphysician|performingphysician|institutionname|medicalrecord|"
+    r"requestedprocedureid|admissionid|"
+    r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
+    r"sodienthoai|dienthoai|diachi|bhyt|"
+    r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
+    re.ASCII,
+)
+_V291_PHI_DATE_RE = re.compile(
+    r"(?<!\d)(?:(?:19|20)\d{2}[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:19|20)\d{2})(?!\d)",
+    re.ASCII,
+)
+_V291_DICOM_TAG_RE = re.compile(
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    re.IGNORECASE | re.ASCII,
+)
+_V291_F06_COMPACT_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"density[0-9]+|"
+    r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
+    r"(?:hu|gv)[0-9]+|[0-9]+(?:hu|gv)(?![a-z]))",
+    re.ASCII,
+)
+_V291_F06_FOLDED_RE = re.compile(
+    r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])"
+    r"|(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _v291_fold_ascii(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfkc = nfkc.translate(_V291_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", nfkc)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
 def _v291_phi_kind(text: str) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_V291_PHI_DASH_MAP)
     if _V291_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "patient_marker"
+    ascii_folded = _v291_fold_ascii(text)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _V291_PHI_COMPACT_RE.search(compact):
+        return "patient_marker"
+    if _V291_DICOM_TAG_RE.search(ascii_folded):
+        return "patient_marker"
+    if _V291_PHI_DATE_RE.search(ascii_folded):
+        return "birth_date"
+    if re.search(r"\d{9,}", compact):
+        return "national_id"
     if _V291_PHI_USER_PATH_RE.search(cleaned):
         return "user_path"
     if _V291_PHI_PATH_TOKEN_RE.search(cleaned):
@@ -592,16 +650,22 @@ def _v291_validate_clean_id(value: Any, field_name: str) -> str:
         raise BridgeError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise BridgeError(f"{field_name} contains disallowed control characters")
+    if any(ch in value for ch in ('"', "'", "=")):
+        raise BridgeError(f"{field_name} contains disallowed delimiter characters")
     phi_kind = _v291_phi_kind(value)
     if phi_kind is not None:
         raise BridgeError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
     norm = unicodedata.normalize("NFKC", value)
     if _V291_FORBIDDEN_LITERAL_RE.search(norm):
         raise BridgeError(f"{field_name} contains forbidden literal token")
+    ascii_folded = _v291_fold_ascii(value)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _V291_F06_COMPACT_RE.search(compact) or _V291_F06_FOLDED_RE.search(ascii_folded):
+        raise BridgeError(f"{field_name} rejected: disallowed quantitative bone density label")
     try:
         reject_quantitative_density(value, _path=field_name)
-    except Exception as exc:
-        raise BridgeError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    except Exception:
+        raise BridgeError(f"{field_name} rejected: disallowed quantitative bone density label") from None
     return value
 
 
@@ -855,12 +919,15 @@ def _v291_slice_bridge_plane(
     local_v: np.ndarray,
     faces: np.ndarray,
     station_x: float,
+    *,
+    face_comp_ids: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Exact half-open mesh-plane slice at x = station_x in local (e_x, e_y=occlusal, e_z=BL) frame."""
     x_tri = local_v[faces, 0]
     lo = x_tri.min(axis=1)
     hi = x_tri.max(axis=1)
-    active = faces[(lo < station_x) & (hi >= station_x)]
+    active_idx = np.flatnonzero((lo < station_x) & (hi >= station_x))
+    active = faces[active_idx]
     if active.shape[0] < 3:
         raise BridgeError("Empty or insufficient bridge cross-section at station")
 
@@ -868,7 +935,7 @@ def _v291_slice_bridge_plane(
     after = np.roll(before, -1, axis=1)
     n_verts = int(local_v.shape[0])
 
-    def _cross(mask: np.ndarray, reverse: bool) -> Tuple[np.ndarray, np.ndarray]:
+    def _cross(mask: np.ndarray, reverse: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         i, j = np.nonzero(mask)
         low, high = active[i, j], active[i, (j + 1) % 3]
         if reverse:
@@ -884,10 +951,10 @@ def _v291_slice_bridge_plane(
         if not np.all(np.isfinite(pts_yz)):
             raise BridgeError("Non-finite cross-section intersection point")
         keys = low.astype(np.int64) * n_verts + high.astype(np.int64)
-        return pts_yz, keys
+        return pts_yz, keys, active_idx[i]
 
-    p_yz, start_keys = _cross(before & ~after, False)
-    q_yz, end_keys = _cross(~before & after, True)
+    p_yz, start_keys, face_ids_p = _cross(before & ~after, False)
+    q_yz, end_keys, _ = _cross(~before & after, True)
     if len(p_yz) < 3 or len(p_yz) != len(q_yz):
         raise BridgeError("Open or empty bridge cross-section")
 
@@ -931,6 +998,7 @@ def _v291_slice_bridge_plane(
         if abs(area_s) <= 1e-12:
             # Skip zero-area tangent-vertex grazing loops when valid structural loops exist.
             continue
+        comp_id_val = int(face_comp_ids[face_ids_p[idx_arr[0]]]) if face_comp_ids is not None else 0
         loop_records.append({
             "u_p": u_p,
             "v_p": v_p,
@@ -939,6 +1007,7 @@ def _v291_slice_bridge_plane(
             "area_signed": area_s,
             "centroid_u": cu,
             "centroid_v": cv,
+            "comp_id": comp_id_val,
         })
 
     outer_loops = [rec for rec in loop_records if rec["area_signed"] > 0.0]
@@ -1031,7 +1100,858 @@ def _v291_slice_bridge_plane(
         "outer_v_p": active_outer["v_p"],
         "outer_u_q": active_outer["u_q"],
         "outer_v_q": active_outer["v_q"],
+        "comp_id": active_outer["comp_id"],
     }
+
+
+def _v291_connected_bridge_component(
+    bv: np.ndarray,
+    local_b: np.ndarray,
+    bf: np.ndarray,
+    span_len: float,
+) -> np.ndarray:
+    """Validate every connected shell and return the single connected load-path component spanning [0, span_len]."""
+    n_verts = int(bv.shape[0])
+    n_faces = int(bf.shape[0])
+    v_to_faces: List[List[int]] = [[] for _ in range(n_verts)]
+    for f_idx in range(n_faces):
+        i0, i1, i2 = int(bf[f_idx, 0]), int(bf[f_idx, 1]), int(bf[f_idx, 2])
+        v_to_faces[i0].append(f_idx)
+        v_to_faces[i1].append(f_idx)
+        v_to_faces[i2].append(f_idx)
+
+    face_comp_ids = np.full(n_faces, -1, dtype=np.int64)
+    comp_face_lists: List[List[int]] = []
+    for f_seed in range(n_faces):
+        if face_comp_ids[f_seed] != -1:
+            continue
+        cid = len(comp_face_lists)
+        face_comp_ids[f_seed] = cid
+        comp_list: List[int] = [f_seed]
+        q = _deque([f_seed])
+        while q:
+            cur = q.popleft()
+            for vi in (int(bf[cur, 0]), int(bf[cur, 1]), int(bf[cur, 2])):
+                for nb in v_to_faces[vi]:
+                    if face_comp_ids[nb] == -1:
+                        face_comp_ids[nb] = cid
+                        comp_list.append(nb)
+                        q.append(nb)
+        comp_face_lists.append(comp_list)
+
+    eps_end = max(1e-6 * span_len, 1e-6)
+    spanning_cids: List[int] = []
+    comp_face_arrays: List[np.ndarray] = []
+    for cid, flist in enumerate(comp_face_lists):
+        f_sub = bf[np.asarray(flist, dtype=np.int64)]
+        comp_face_arrays.append(f_sub)
+        used_v, inv_idx = np.unique(f_sub.ravel(), return_inverse=True)
+        # Validate every individual shell when multiple shells are present.
+        if len(comp_face_lists) > 1:
+            v_sub = bv[used_v]
+            f_remapped = inv_idx.reshape(-1, 3)
+            v_sub_c = v_sub - np.mean(v_sub, axis=0, keepdims=True)
+            rep_c = mesh_topology_report(v_sub_c, f_remapped)
+            if (
+                not rep_c.is_closed_manifold
+                or rep_c.n_index_degenerate_faces != 0
+                or rep_c.signed_volume is None
+                or not math.isfinite(rep_c.signed_volume)
+                or rep_c.signed_volume <= 0.0
+            ):
+                raise BridgeError("Every bridge mesh component must be a closed outward manifold with positive volume")
+        xs_c = local_b[used_v, 0]
+        if float(np.min(xs_c)) <= eps_end and float(np.max(xs_c)) >= span_len - eps_end:
+            spanning_cids.append(cid)
+
+    if not spanning_cids:
+        raise BridgeError("Bridge mesh has no connected load path spanning from span_start_lps to span_end_lps")
+
+    if len(comp_face_lists) == 1:
+        return bf
+
+    # Multiple valid closed shells: ensure the active cross-section around the span axis at BOTH
+    # endpoints belongs to the SAME connected spanning component (never jumping across a gap).
+    x_s0 = min(1e-4 * span_len, 0.05 * span_len)
+    x_s1 = span_len - x_s0
+    sl0 = _v291_slice_bridge_plane(local_b, bf, x_s0, face_comp_ids=face_comp_ids)
+    sl1 = _v291_slice_bridge_plane(local_b, bf, x_s1, face_comp_ids=face_comp_ids)
+    c_start = int(sl0["comp_id"])
+    c_end = int(sl1["comp_id"])
+    if c_start != c_end or c_start not in spanning_cids:
+        raise BridgeError("Bridge connector load path is disconnected between span endpoints")
+    return comp_face_arrays[c_start]
+
+
+def _v291_extract_x_edges(
+    local_b: np.ndarray,
+    bf_conn: np.ndarray,
+    span_len: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Deduplicate undirected edges of bf_conn with non-zero span-x extent, oriented x0 < x1."""
+    raw_e = np.vstack((bf_conn[:, [0, 1]], bf_conn[:, [1, 2]], bf_conn[:, [2, 0]]))
+    lo_v = np.minimum(raw_e[:, 0], raw_e[:, 1])
+    hi_v = np.maximum(raw_e[:, 0], raw_e[:, 1])
+    n_v = int(local_b.shape[0])
+    keys = lo_v.astype(np.int64) * n_v + hi_v.astype(np.int64)
+    _, uniq_idx = np.unique(keys, return_index=True)
+    u = lo_v[uniq_idx]
+    v = hi_v[uniq_idx]
+    xu = local_b[u, 0]
+    xv = local_b[v, 0]
+    swap = xu > xv
+    u_ord = np.where(swap, v, u)
+    v_ord = np.where(swap, u, v)
+    x0 = local_b[u_ord, 0]
+    x1 = local_b[v_ord, 0]
+    dx = x1 - x0
+    keep = dx > 1e-12 * span_len
+    u_ord = u_ord[keep]
+    v_ord = v_ord[keep]
+    x0 = x0[keep]
+    x1 = x1[keep]
+    dx = dx[keep]
+    y0 = local_b[u_ord, 1]
+    y1 = local_b[v_ord, 1]
+    z0 = local_b[u_ord, 2]
+    z1 = local_b[v_ord, 2]
+    sy = (y1 - y0) / dx
+    sz = (z1 - z0) / dx
+    return x0, x1, y0, sy, z0, sz
+
+
+def _v291_extract_x_slabs(
+    local_b: np.ndarray,
+    bf_conn: np.ndarray,
+    span_len: float,
+) -> Tuple[
+    np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+]:
+    """Decompose triangles of bf_conn into affine cross-section slabs (P(x)->Q(x)) on (x_lo, x_hi].
+
+    Each slab stores pre-centered (u=z-u_ref, v=y-v_ref) edge parameterizations matching the exact
+    right-handed orientation of _v291_slice_bridge_plane, enabling O(F log F) additive Green's-theorem
+    cross-section Area A(x), second moment I_occ(x), section modulus Z_occ(x), and bounding-box sweep.
+    """
+    conn_verts = np.unique(bf_conn.ravel())
+    u_ref = float(np.mean(local_b[conn_verts, 2]))
+    v_ref = float(np.mean(local_b[conn_verts, 1]))
+    xs = local_b[:, 0]
+    us = local_b[:, 2] - u_ref
+    vs = local_b[:, 1] - v_ref
+
+    x_tri = xs[bf_conn]
+    order = np.argsort(x_tri, axis=1, kind="mergesort")
+    rows = np.arange(bf_conn.shape[0], dtype=np.int64)
+    ia = order[:, 0]
+    ib = order[:, 1]
+    ic = order[:, 2]
+    is_even = ib == ((ia + 1) % 3)
+
+    va = bf_conn[rows, ia]
+    vb = bf_conn[rows, ib]
+    vc = bf_conn[rows, ic]
+    xa = xs[va]
+    xb = xs[vb]
+    xc = xs[vc]
+
+    tol_x = 1e-12 * span_len
+    m1 = (xb - xa > tol_x) & (xb > 0.0) & (xa < span_len)
+    m2 = (xc - xb > tol_x) & (xc > 0.0) & (xb < span_len)
+
+    p0_1 = va[m1]
+    p1_1 = np.where(is_even[m1], vb[m1], vc[m1])
+    q0_1 = va[m1]
+    q1_1 = np.where(is_even[m1], vc[m1], vb[m1])
+
+    p0_2 = np.where(is_even[m2], vb[m2], va[m2])
+    p1_2 = vc[m2]
+    q0_2 = np.where(is_even[m2], va[m2], vb[m2])
+    q1_2 = vc[m2]
+
+    s_xlo = np.concatenate((xa[m1], xb[m2]))
+    s_xhi = np.concatenate((xb[m1], xc[m2]))
+    p0 = np.concatenate((p0_1, p0_2))
+    p1 = np.concatenate((p1_1, p1_2))
+    q0 = np.concatenate((q0_1, q0_2))
+    q1 = np.concatenate((q1_1, q1_2))
+
+    xp0 = xs[p0]
+    dxp = xs[p1] - xp0
+    up0 = us[p0]
+    vp0 = vs[p0]
+    sup = (us[p1] - up0) / dxp
+    svp = (vs[p1] - vp0) / dxp
+
+    xq0 = xs[q0]
+    dxq = xs[q1] - xq0
+    uq0 = us[q0]
+    vq0 = vs[q0]
+    suq = (us[q1] - uq0) / dxq
+    svq = (vs[q1] - vq0) / dxq
+
+    return s_xlo, s_xhi, xp0, up0, vp0, sup, svp, xq0, uq0, vq0, suq, svq
+
+
+def _v291_select_critical_vertex_planes(
+    uniq_vx: List[float],
+    cluster_hi: List[float],
+    local_b: np.ndarray,
+    bf_conn: np.ndarray,
+    span_len: float,
+    req_area: float,
+    req_modulus: float,
+    req_height: float,
+) -> Tuple[List[float], bool]:
+    """Exact O(F log F) additive Green's-theorem cross-section sweep across ALL interior vertex planes.
+
+    Evaluates exact cross-section Area A(x), centroidal second moment I_occ(x), elastic section
+    modulus Z_occ(x), height h(x), width w(x), and variance r2(x) at left/right one-sided limits
+    of every vertex-plane cluster and at every inter-ring bay midpoint (catching constant-bbox &
+    constant-r2 concave pinches, step discontinuities, and mid-bay twisted hyperboloid waists).
+    Rejects empty air-gap intervals immediately and fails closed if >512 critical planes exist.
+    """
+    m_pts = len(uniq_vx)
+    if m_pts <= 256:
+        return list(uniq_vx), False
+
+    (
+        s_xlo, s_xhi,
+        xp0, up0, vp0, sup, svp,
+        xq0, uq0, vq0, suq, svq,
+    ) = _v291_extract_x_slabs(local_b, bf_conn, span_len)
+    n_s = int(s_xlo.shape[0])
+    if n_s < 3:
+        raise BridgeError("Insufficient span-crossing triangles along bridge connector")
+
+    enter_order = np.argsort(s_xlo, kind="mergesort").tolist()
+    exit_order = np.argsort(s_xhi, kind="mergesort").tolist()
+    xlo_l = s_xlo.tolist()
+    xhi_l = s_xhi.tolist()
+    slabs_l = list(
+        zip(
+            xp0.tolist(), up0.tolist(), vp0.tolist(), sup.tolist(), svp.tolist(),
+            xq0.tolist(), uq0.tolist(), vq0.tolist(), suq.tolist(), svq.tolist(),
+        )
+    )
+
+    active: Dict[int, Tuple[float, float, float, float, float, float, float, float, float, float]] = {}
+    p_en = 0
+    p_ex = 0
+    work_ops = 0
+    work_limit = 8_000_000
+
+    def _eval_at(x_eval: float) -> Tuple[float, float, float, float, float, float]:
+        nonlocal p_en, p_ex, work_ops
+        while p_en < n_s and xlo_l[enter_order[p_en]] < x_eval:
+            sid = enter_order[p_en]
+            if xhi_l[sid] > x_eval:
+                active[sid] = slabs_l[sid]
+            p_en += 1
+        while p_ex < n_s and xhi_l[exit_order[p_ex]] <= x_eval:
+            active.pop(exit_order[p_ex], None)
+            p_ex += 1
+        n_act = len(active)
+        if n_act < 3:
+            raise BridgeError("Empty cross-section gap detected during bridge exact area sweep")
+        work_ops += n_act
+        if work_ops > work_limit:
+            raise BridgeError("Bridge mesh exceeds exact cross-section sweep budget")
+
+        u_min = math.inf
+        u_max = -math.inf
+        v_min = math.inf
+        v_max = -math.inf
+        sum_2a = 0.0
+        sum_6mv = 0.0
+        sum_12iv0 = 0.0
+        sum_u = 0.0
+        sum_v = 0.0
+        sum_u2 = 0.0
+        sum_v2 = 0.0
+
+        for sxp0, sup0, svp0, ssup, ssvp, sxq0, suq0, svq0, ssuq, ssvq in active.values():
+            dxp_v = x_eval - sxp0
+            up_v = sup0 + ssup * dxp_v
+            vp_v = svp0 + ssvp * dxp_v
+            dxq_v = x_eval - sxq0
+            uq_v = suq0 + ssuq * dxq_v
+            vq_v = svq0 + ssvq * dxq_v
+
+            if up_v < u_min:
+                u_min = up_v
+            if up_v > u_max:
+                u_max = up_v
+            if uq_v < u_min:
+                u_min = uq_v
+            if uq_v > u_max:
+                u_max = uq_v
+            if vp_v < v_min:
+                v_min = vp_v
+            if vp_v > v_max:
+                v_max = vp_v
+            if vq_v < v_min:
+                v_min = vq_v
+            if vq_v > v_max:
+                v_max = vq_v
+
+            cross_v = up_v * vq_v - uq_v * vp_v
+            sum_2a += cross_v
+            sum_6mv += (vp_v + vq_v) * cross_v
+            sum_12iv0 += (vp_v * vp_v + vp_v * vq_v + vq_v * vq_v) * cross_v
+            sum_u += up_v
+            sum_v += vp_v
+            sum_u2 += up_v * up_v
+            sum_v2 += vp_v * vp_v
+
+        if not (math.isfinite(sum_2a) and math.isfinite(sum_6mv) and math.isfinite(sum_12iv0)):
+            raise BridgeError("Non-finite cross-section moment during bridge sweep")
+
+        area_v = 0.5 * sum_2a
+        h_v = max(0.0, v_max - v_min)
+        w_v = max(0.0, u_max - u_min)
+        if area_v > 1e-12:
+            vc = (sum_6mv / 6.0) / area_v
+            i_v = max(0.0, (sum_12iv0 / 12.0) - area_v * vc * vc)
+            y_ext = max(abs(v_max - vc), abs(v_min - vc))
+            z_v = (i_v / y_ext) if y_ext > 1e-12 else 0.0
+        else:
+            area_v = max(0.0, area_v)
+            i_v = 0.0
+            z_v = 0.0
+
+        inv_n = 1.0 / float(n_act)
+        mean_u = sum_u * inv_n
+        mean_v = sum_v * inv_n
+        r2_v = max(0.0, (sum_u2 * inv_n - mean_u * mean_u) + (sum_v2 * inv_n - mean_v * mean_v))
+        return area_v, i_v, z_v, h_v, w_v, r2_v
+
+    a_exact = np.empty(m_pts, dtype=np.float64)
+    i_exact = np.empty(m_pts, dtype=np.float64)
+    z_exact = np.empty(m_pts, dtype=np.float64)
+    h_env = np.empty(m_pts, dtype=np.float64)
+    w_env = np.empty(m_pts, dtype=np.float64)
+    r2_env = np.empty(m_pts, dtype=np.float64)
+    crit: set = {0, m_pts - 1}
+
+    def _bay_has_dip(
+        m_a: Tuple[float, float, float, float, float, float],
+        m_m: Tuple[float, float, float, float, float, float],
+        m_b: Tuple[float, float, float, float, float, float],
+    ) -> bool:
+        aa, _, za, ha, _, _ = m_a
+        am, _, zm, hm, _, _ = m_m
+        ab, _, zb, hb, _, _ = m_b
+        a_end = min(aa, ab)
+        a_qmin = min(a_end, am)
+        a2 = 2.0 * (aa + ab - 2.0 * am)
+        if a2 > 1e-12 * max(1.0, aa, ab):
+            t_s = (3.0 * aa + ab - 4.0 * am) / (2.0 * a2)
+            if 0.0 < t_s < 1.0:
+                a_cand = aa + t_s * (4.0 * am - 3.0 * aa - ab) + t_s * t_s * a2
+                if a_cand < a_qmin:
+                    a_qmin = a_cand
+        if a_qmin < a_end - 1e-7 * max(1.0, aa, ab):
+            return True
+        if zm < min(za, zb) - 1e-7 * max(1.0, za, zb):
+            return True
+        if hm < min(ha, hb) - 1e-7 * max(1.0, ha, hb):
+            return True
+        return False
+
+    gap0 = uniq_vx[0]
+    if gap0 > 4e-12 * span_len:
+        m_prev_r = _eval_at(min(1e-7 * span_len, 0.25 * gap0))
+    else:
+        m_prev_r = _eval_at(0.5 * gap0)
+
+    for k in range(m_pts):
+        prev_hi = 0.0 if k == 0 else cluster_hi[k - 1]
+        lo_k = uniq_vx[k]
+        hi_k = cluster_hi[k]
+        next_lo = span_len if k == m_pts - 1 else uniq_vx[k + 1]
+        gap_l = lo_k - prev_hi
+        gap_r = next_lo - hi_k
+
+        if gap_l > 4e-12 * span_len:
+            d_l = min(1e-7 * span_len, 0.25 * gap_l)
+            m_mid = _eval_at(0.5 * (prev_hi + lo_k))
+            m_l = _eval_at(lo_k - d_l)
+        else:
+            m_mid = _eval_at(0.5 * (prev_hi + lo_k))
+            m_l = m_mid
+
+        if _bay_has_dip(m_prev_r, m_mid, m_l):
+            crit.add(k)
+            if k > 0:
+                crit.add(k - 1)
+
+        if gap_r > 4e-12 * span_len:
+            d_r = min(1e-7 * span_len, 0.25 * gap_r)
+            m_r = _eval_at(hi_k + d_r)
+        else:
+            m_r = _eval_at(0.5 * (hi_k + next_lo))
+
+        al, il, zl, hl, wl, r2l = m_l
+        ar, ir, zr, hr, wr, r2r = m_r
+        a_k = min(al, ar)
+        i_k = min(il, ir)
+        z_k = min(zl, zr)
+        h_k = min(hl, hr)
+        w_k = min(wl, wr)
+        r2_k = min(r2l, r2r)
+
+        a_exact[k] = a_k
+        i_exact[k] = i_k
+        z_exact[k] = z_k
+        h_env[k] = h_k
+        w_env[k] = w_k
+        r2_env[k] = r2_k
+
+        # Retain any step discontinuity across cluster k or degenerate/threshold-violating cross-section.
+        if (
+            abs(ar - al) > 1e-6 * max(1.0, al, ar)
+            or abs(zr - zl) > 1e-6 * max(1.0, zl, zr)
+            or abs(hr - hl) > 1e-6 * max(1.0, hl, hr)
+            or abs(wr - wl) > 1e-6 * max(1.0, wl, wr)
+            or a_k <= 1e-12
+            or a_k < req_area
+            or z_k < req_modulus
+            or h_k < req_height
+        ):
+            crit.add(k)
+
+        m_prev_r = m_r
+
+    # Check final trailing interval (cluster_hi[-1], span_len).
+    gap_end = span_len - cluster_hi[-1]
+    if gap_end > 4e-12 * span_len:
+        d_end = min(1e-7 * span_len, 0.25 * gap_end)
+        m_mid_end = _eval_at(0.5 * (cluster_hi[-1] + span_len))
+        m_l_end = _eval_at(span_len - d_end)
+        if _bay_has_dip(m_prev_r, m_mid_end, m_l_end):
+            crit.add(m_pts - 1)
+    else:
+        _eval_at(0.5 * (cluster_hi[-1] + span_len))
+
+    # 1. All local minima AND genuine sharp slope kinks of exact A, I, Z, h, w, and variance r2.
+    for arr in (a_exact, i_exact, z_exact, h_env, w_env, r2_env):
+        for k in range(1, m_pts - 1):
+            v_l = float(arr[k - 1])
+            v_c = float(arr[k])
+            v_r = float(arr[k + 1])
+            tol_v = 1e-9 * max(1.0, abs(v_c))
+            if v_c <= v_l + tol_v and v_c <= v_r + tol_v and (v_c < v_l - tol_v or v_c < v_r - tol_v):
+                crit.add(k)
+                continue
+            dx_l = uniq_vx[k] - uniq_vx[k - 1]
+            dx_r = uniq_vx[k + 1] - uniq_vx[k]
+            if dx_l > 1e-12 * span_len and dx_r > 1e-12 * span_len:
+                sl_l = (v_c - v_l) / dx_l
+                sl_r = (v_r - v_c) / dx_r
+                if abs(sl_r - sl_l) > 0.05 * max(1.0, abs(sl_l), abs(sl_r)):
+                    crit.add(k)
+
+    # 2. Global narrowest planes by exact A, Z, h, w (top-48) and I, r2 (top-32).
+    k_top_primary = min(48, m_pts)
+    for arr in (a_exact, z_exact, h_env, w_env):
+        top_idx = np.argpartition(arr, k_top_primary - 1)[:k_top_primary]
+        crit.update(int(i) for i in top_idx.tolist())
+    k_top_aux = min(32, m_pts)
+    for arr in (i_exact, r2_env):
+        top_idx = np.argpartition(arr, k_top_aux - 1)[:k_top_aux]
+        crit.update(int(i) for i in top_idx.tolist())
+
+    # 3. 64 spatially uniform x-coordinate anchors (NOT index-uniform!).
+    for x_anc in np.linspace(0.0, span_len, 66, dtype=np.float64)[1:-1].tolist():
+        pos = _bisect_left(uniq_vx, x_anc)
+        if pos < m_pts:
+            crit.add(pos)
+        if pos > 0:
+            crit.add(pos - 1)
+
+    if len(crit) <= 512:
+        return [uniq_vx[i] for i in sorted(crit)], False
+
+    # Prioritize the 512 most threatening critical planes by exact structural margin; caller fails closed if PASS!
+    r2_med = max(1e-12, float(np.median(r2_env)))
+    ranked = sorted(
+        crit,
+        key=lambda i: (
+            min(
+                float(a_exact[i]) / req_area,
+                float(z_exact[i]) / req_modulus,
+                float(h_env[i]) / req_height,
+                float(r2_env[i]) / r2_med,
+            ),
+            i,
+        ),
+    )[:512]
+    return [uniq_vx[i] for i in sorted(ranked)], True
+
+
+def _v291_upper_envelope_kinks(
+    lines: List[Tuple[float, float]],
+    xa: float,
+    xb: float,
+    span_len: float,
+) -> List[float]:
+    """Exact O(K log K) convex-hull breakpoints of max_i (m_i * x + c_i) strictly inside (xa, xb)."""
+    if len(lines) < 2:
+        return []
+    # Sort by slope ascending; for duplicate slopes keep only the largest intercept c.
+    lines_sorted = sorted(lines, key=lambda mc: (mc[0], -mc[1]))
+    dedup: List[Tuple[float, float]] = []
+    for m, c in lines_sorted:
+        if dedup and abs(m - dedup[-1][0]) <= 1e-13:
+            if c > dedup[-1][1]:
+                dedup[-1] = (m, c)
+        else:
+            dedup.append((m, c))
+    if len(dedup) < 2:
+        return []
+
+    hull: List[Tuple[float, float]] = []
+    for m, c in dedup:
+        while len(hull) >= 2:
+            m1, c1 = hull[-2]
+            m2, c2 = hull[-1]
+            # Intersect (m1,c1)-(m2,c2) vs (m2,c2)-(m,c): pop (m2,c2) if x12 >= x23.
+            if (c1 - c2) * (m - m2) >= (c2 - c) * (m2 - m1):
+                hull.pop()
+            else:
+                break
+        hull.append((m, c))
+
+    eps_int = 1e-9 * span_len
+    kinks: List[float] = []
+    for i in range(len(hull) - 1):
+        m1, c1 = hull[i]
+        m2, c2 = hull[i + 1]
+        dm = m2 - m1
+        if abs(dm) <= 1e-15:
+            continue
+        x_int = (c1 - c2) / dm
+        if math.isfinite(x_int) and xa + eps_int < x_int < xb - eps_int:
+            kinks.append(float(x_int))
+    return kinks
+
+
+def _v291_interval_y_kinks(
+    edge_data: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    xa: float,
+    xb: float,
+    span_len: float,
+    *,
+    max_kinks: int = 32,
+) -> List[float]:
+    """Exact interior y-envelope crossing planes y_i(x)=y_j(x) on unchanged-topology interval (xa, xb)."""
+    x0, x1, y0, sy, _z0, _sz = edge_data
+    eps_ov = 1e-9 * span_len
+    mask = (x0 <= xa + eps_ov) & (x1 >= xb - eps_ov)
+    idx = np.flatnonzero(mask)
+    if idx.size < 2:
+        return []
+    m_arr = sy[idx]
+    c_arr = y0[idx] - m_arr * x0[idx]
+    up_lines = [(float(m_arr[i]), float(c_arr[i])) for i in range(idx.size)]
+    dn_lines = [(-m, -c) for m, c in up_lines]
+    kinks = _v291_upper_envelope_kinks(up_lines, xa, xb, span_len)
+    kinks.extend(_v291_upper_envelope_kinks(dn_lines, xa, xb, span_len))
+    if not kinks:
+        return []
+    kinks.sort()
+    dedup_k: List[float] = [kinks[0]]
+    for kv in kinks[1:]:
+        if kv - dedup_k[-1] > 1e-9 * span_len:
+            dedup_k.append(kv)
+    if len(dedup_k) > max_kinks:
+        # Rank by exact piecewise-linear h_env(x) = max(m*x+c) - min(m*x+c) so minimum-height kinks are ALWAYS kept!
+        xk_arr = np.asarray(dedup_k, dtype=np.float64)
+        ys_eval = m_arr[:, None] * xk_arr[None, :] + c_arr[:, None]
+        h_vals = np.max(ys_eval, axis=0) - np.min(ys_eval, axis=0)
+        best_idx = sorted(int(i) for i in np.argpartition(h_vals, max_kinks - 1)[:max_kinks].tolist())
+        dedup_k = [dedup_k[i] for i in best_idx]
+    return dedup_k
+
+
+def _v291_clip_poly_2d_halfplane(
+    poly: List[Tuple[float, float]],
+    ax: float,
+    az: float,
+    bx: float,
+    bz: float,
+) -> List[Tuple[float, float]]:
+    """Sutherland-Hodgman clip of 2-D polygon in (x, z) to left half-plane of directed edge A -> B."""
+    if not poly:
+        return []
+    dx = bx - ax
+    dz = bz - az
+    out: List[Tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        p0x, p0z = poly[i]
+        p1x, p1z = poly[(i + 1) % n]
+        s0 = dx * (p0z - az) - dz * (p0x - ax)
+        s1 = dx * (p1z - az) - dz * (p1x - ax)
+        in0 = s0 >= -1e-11
+        in1 = s1 >= -1e-11
+        if in0 and in1:
+            out.append((p1x, p1z))
+        elif in0 and not in1:
+            denom = s0 - s1
+            if abs(denom) > 1e-24:
+                t = max(0.0, min(1.0, s0 / denom))
+                out.append((p0x + t * (p1x - p0x), p0z + t * (p1z - p0z)))
+        elif not in0 and in1:
+            denom = s0 - s1
+            if abs(denom) > 1e-24:
+                t = max(0.0, min(1.0, s0 / denom))
+                out.append((p0x + t * (p1x - p0x), p0z + t * (p1z - p0z)))
+            out.append((p1x, p1z))
+    return out
+
+
+def _v291_clip_poly_x_strip(
+    poly: List[Tuple[float, float]],
+    x_lo: float,
+    x_hi: float,
+) -> List[Tuple[float, float]]:
+    """Clip 2-D (x, z) polygon to vertical strip x_lo <= x <= x_hi."""
+    def _clip_x(pts: List[Tuple[float, float]], bound: float, keep_ge: bool) -> List[Tuple[float, float]]:
+        if not pts:
+            return []
+        res: List[Tuple[float, float]] = []
+        n = len(pts)
+        for i in range(n):
+            p0x, p0z = pts[i]
+            p1x, p1z = pts[(i + 1) % n]
+            in0 = (p0x >= bound - 1e-11) if keep_ge else (p0x <= bound + 1e-11)
+            in1 = (p1x >= bound - 1e-11) if keep_ge else (p1x <= bound + 1e-11)
+            if in0 and in1:
+                res.append((p1x, p1z))
+            elif in0 and not in1:
+                denom = p1x - p0x
+                if abs(denom) > 1e-24:
+                    t = max(0.0, min(1.0, (bound - p0x) / denom))
+                    res.append((bound, p0z + t * (p1z - p0z)))
+            elif not in0 and in1:
+                denom = p1x - p0x
+                if abs(denom) > 1e-24:
+                    t = max(0.0, min(1.0, (bound - p0x) / denom))
+                    res.append((bound, p0z + t * (p1z - p0z)))
+                res.append((p1x, p1z))
+        return res
+
+    return _clip_x(_clip_x(poly, x_lo, True), x_hi, False)
+
+
+def _v291_exact_xz_triangle_pair_min_clearance(
+    local_b: np.ndarray,
+    bf: np.ndarray,
+    local_g: np.ndarray,
+    gf: np.ndarray,
+    eps_x: float,
+    span_len: float,
+    init_min_clr: float,
+) -> float:
+    """Exact continuous minimum (y_bridge - y_gingiva) over ALL overlapping (T_b, T_g) pairs in XZ.
+
+    Because y_b(x, z) - y_g(x, z) is affine on every convex intersection polygon T_b ∩ T_g ∩ [eps_x, span_len-eps_x],
+    its exact global minimum is attained at a polygon vertex (including triangle-triangle edge crossings).
+    """
+    best_clr = float(init_min_clr)
+    b0 = local_b[bf[:, 0]]
+    b1 = local_b[bf[:, 1]]
+    b2 = local_b[bf[:, 2]]
+    b_fn = np.cross(b1 - b0, b2 - b0)
+    be1x = b1[:, 0] - b0[:, 0]
+    be1z = b1[:, 2] - b0[:, 2]
+    be2x = b2[:, 0] - b0[:, 0]
+    be2z = b2[:, 2] - b0[:, 2]
+    b_det = be1x * be2z - be1z * be2x
+    bx_min = np.minimum(np.minimum(b0[:, 0], b1[:, 0]), b2[:, 0])
+    bx_max = np.maximum(np.maximum(b0[:, 0], b1[:, 0]), b2[:, 0])
+    b_keep = (b_fn[:, 1] < -1e-12) & (np.abs(b_det) > 1e-14) & (bx_max > eps_x) & (bx_min < span_len - eps_x)
+    if not np.any(b_keep):
+        return best_clr
+
+    b0, b1, b2 = b0[b_keep], b1[b_keep], b2[b_keep]
+    be1x, be1z, be2x, be2z = be1x[b_keep], be1z[b_keep], be2x[b_keep], be2z[b_keep]
+    b_inv_det = 1.0 / b_det[b_keep]
+    bx_min = np.maximum(bx_min[b_keep], eps_x)
+    bx_max = np.minimum(bx_max[b_keep], span_len - eps_x)
+    bz_min = np.minimum(np.minimum(b0[:, 2], b1[:, 2]), b2[:, 2])
+    bz_max = np.maximum(np.maximum(b0[:, 2], b1[:, 2]), b2[:, 2])
+    by_min = np.minimum(np.minimum(b0[:, 1], b1[:, 1]), b2[:, 1])
+
+    dom_x0 = float(np.min(bx_min))
+    dom_x1 = float(np.max(bx_max))
+    dom_z0 = float(np.min(bz_min))
+    dom_z1 = float(np.max(bz_max))
+
+    g0 = local_g[gf[:, 0]]
+    g1 = local_g[gf[:, 1]]
+    g2 = local_g[gf[:, 2]]
+    ge1x = g1[:, 0] - g0[:, 0]
+    ge1z = g1[:, 2] - g0[:, 2]
+    ge2x = g2[:, 0] - g0[:, 0]
+    ge2z = g2[:, 2] - g0[:, 2]
+    g_det = ge1x * ge2z - ge1z * ge2x
+    gx_min = np.minimum(np.minimum(g0[:, 0], g1[:, 0]), g2[:, 0])
+    gx_max = np.maximum(np.maximum(g0[:, 0], g1[:, 0]), g2[:, 0])
+    gz_min = np.minimum(np.minimum(g0[:, 2], g1[:, 2]), g2[:, 2])
+    gz_max = np.maximum(np.maximum(g0[:, 2], g1[:, 2]), g2[:, 2])
+    g_keep = (
+        (np.abs(g_det) > 1e-14)
+        & (gx_max >= dom_x0 - 1e-9)
+        & (gx_min <= dom_x1 + 1e-9)
+        & (gz_max >= dom_z0 - 1e-9)
+        & (gz_min <= dom_z1 + 1e-9)
+    )
+    if not np.any(g_keep):
+        return best_clr
+
+    g0, g1, g2 = g0[g_keep], g1[g_keep], g2[g_keep]
+    g_det = g_det[g_keep]
+    # Orient every gingiva triangle CCW in (x, z) so left half-plane is interior.
+    neg_g = g_det < 0.0
+    if np.any(neg_g):
+        g1_sw = g1.copy()
+        g2_sw = g2.copy()
+        g1_sw[neg_g] = g2[neg_g]
+        g2_sw[neg_g] = g1[neg_g]
+        g1, g2 = g1_sw, g2_sw
+        g_det = np.abs(g_det)
+    ge1x = g1[:, 0] - g0[:, 0]
+    ge1z = g1[:, 2] - g0[:, 2]
+    ge2x = g2[:, 0] - g0[:, 0]
+    ge2z = g2[:, 2] - g0[:, 2]
+    g_inv_det = 1.0 / g_det
+    gx_min, gx_max = gx_min[g_keep], gx_max[g_keep]
+    gz_min, gz_max = gz_min[g_keep], gz_max[g_keep]
+    gy_max = np.maximum(np.maximum(g0[:, 1], g1[:, 1]), g2[:, 1])
+
+    # Pre-clip each bridge downward triangle once to [eps_x, span_len - eps_x].
+    nb = int(b0.shape[0])
+    ng = int(g0.shape[0])
+    b_polys: List[List[Tuple[float, float]]] = []
+    for ib in range(nb):
+        raw_p = [
+            (float(b0[ib, 0]), float(b0[ib, 2])),
+            (float(b1[ib, 0]), float(b1[ib, 2])),
+            (float(b2[ib, 0]), float(b2[ib, 2])),
+        ]
+        b_polys.append(_v291_clip_poly_x_strip(raw_p, eps_x, span_len - eps_x))
+
+    # 2-D spatial grid for fast candidate pair generation (clip before int64 cast!).
+    grid_n = 32
+    max_cell = float(grid_n - 1)
+    inv_dx = float(grid_n) / max(dom_x1 - dom_x0, 1e-9)
+    inv_dz = float(grid_n) / max(dom_z1 - dom_z0, 1e-9)
+    eps_bb = 1e-9
+
+    b_ix0 = np.clip(np.floor((bx_min - eps_bb - dom_x0) * inv_dx), 0.0, max_cell).astype(np.int64)
+    b_ix1 = np.clip(np.floor((bx_max + eps_bb - dom_x0) * inv_dx), 0.0, max_cell).astype(np.int64)
+    b_iz0 = np.clip(np.floor((bz_min - eps_bb - dom_z0) * inv_dz), 0.0, max_cell).astype(np.int64)
+    b_iz1 = np.clip(np.floor((bz_max + eps_bb - dom_z0) * inv_dz), 0.0, max_cell).astype(np.int64)
+
+    g_ix0 = np.clip(np.floor((gx_min - eps_bb - dom_x0) * inv_dx), 0.0, max_cell).astype(np.int64)
+    g_ix1 = np.clip(np.floor((gx_max + eps_bb - dom_x0) * inv_dx), 0.0, max_cell).astype(np.int64)
+    g_iz0 = np.clip(np.floor((gz_min - eps_bb - dom_z0) * inv_dz), 0.0, max_cell).astype(np.int64)
+    g_iz1 = np.clip(np.floor((gz_max + eps_bb - dom_z0) * inv_dz), 0.0, max_cell).astype(np.int64)
+
+    cells_b: Dict[int, List[int]] = {}
+    for ib in range(nb):
+        if not b_polys[ib]:
+            continue
+        for cx in range(int(b_ix0[ib]), int(b_ix1[ib]) + 1):
+            base_c = cx * grid_n
+            for cz in range(int(b_iz0[ib]), int(b_iz1[ib]) + 1):
+                cells_b.setdefault(base_c + cz, []).append(ib)
+
+    cells_g: Dict[int, List[int]] = {}
+    for ig in range(ng):
+        for cx in range(int(g_ix0[ig]), int(g_ix1[ig]) + 1):
+            base_c = cx * grid_n
+            for cz in range(int(g_iz0[ig]), int(g_iz1[ig]) + 1):
+                cid = base_c + cz
+                if cid in cells_b:
+                    cells_g.setdefault(cid, []).append(ig)
+
+    b0_x, b0_y, b0_z = b0[:, 0], b0[:, 1], b0[:, 2]
+    bdy1, bdy2 = b1[:, 1] - b0_y, b2[:, 1] - b0_y
+    g0_x, g0_y, g0_z = g0[:, 0], g0[:, 1], g0[:, 2]
+    g1_x, g1_z = g1[:, 0], g1[:, 2]
+    g2_x, g2_z = g2[:, 0], g2[:, 2]
+    gdy1, gdy2 = g1[:, 1] - g0_y, g2[:, 1] - g0_y
+
+    for cid, g_list in cells_g.items():
+        cx = cid // grid_n
+        cz = cid % grid_n
+        b_list = cells_b[cid]
+        for ib in b_list:
+            b_poly = b_polys[ib]
+            bix0_i, biz0_i = int(b_ix0[ib]), int(b_iz0[ib])
+            bx0_i, bx1_i = float(bx_min[ib]), float(bx_max[ib])
+            bz0_i, bz1_i = float(bz_min[ib]), float(bz_max[ib])
+            bymin_i = float(by_min[ib])
+            b0x_i, b0y_i, b0z_i = float(b0_x[ib]), float(b0_y[ib]), float(b0_z[ib])
+            be1x_i, be1z_i = float(be1x[ib]), float(be1z[ib])
+            be2x_i, be2z_i = float(be2x[ib]), float(be2z[ib])
+            binv_i = float(b_inv_det[ib])
+            bdy1_i, bdy2_i = float(bdy1[ib]), float(bdy2[ib])
+            for ig in g_list:
+                # Canonical pair cell check: visit every overlapping (ib, ig) pair exactly once.
+                if max(bix0_i, int(g_ix0[ig])) != cx or max(biz0_i, int(g_iz0[ig])) != cz:
+                    continue
+                if bymin_i - float(gy_max[ig]) >= best_clr - 1e-12:
+                    continue
+                if (
+                    bx1_i < float(gx_min[ig]) - 1e-11
+                    or float(gx_max[ig]) < bx0_i - 1e-11
+                    or bz1_i < float(gz_min[ig]) - 1e-11
+                    or float(gz_max[ig]) < bz0_i - 1e-11
+                ):
+                    continue
+                g0x_i, g0z_i = float(g0_x[ig]), float(g0_z[ig])
+                g1x_i, g1z_i = float(g1_x[ig]), float(g1_z[ig])
+                g2x_i, g2z_i = float(g2_x[ig]), float(g2_z[ig])
+                poly = _v291_clip_poly_2d_halfplane(b_poly, g0x_i, g0z_i, g1x_i, g1z_i)
+                if not poly:
+                    continue
+                poly = _v291_clip_poly_2d_halfplane(poly, g1x_i, g1z_i, g2x_i, g2z_i)
+                if not poly:
+                    continue
+                poly = _v291_clip_poly_2d_halfplane(poly, g2x_i, g2z_i, g0x_i, g0z_i)
+                if not poly:
+                    continue
+                g0y_i = float(g0_y[ig])
+                ge1x_i, ge1z_i = float(ge1x[ig]), float(ge1z[ig])
+                ge2x_i, ge2z_i = float(ge2x[ig]), float(ge2z[ig])
+                ginv_i = float(g_inv_det[ig])
+                gdy1_i, gdy2_i = float(gdy1[ig]), float(gdy2[ig])
+                for px, pz in poly:
+                    dbx = px - b0x_i
+                    dbz = pz - b0z_i
+                    wb1 = (dbx * be2z_i - dbz * be2x_i) * binv_i
+                    wb2 = (be1x_i * dbz - be1z_i * dbx) * binv_i
+                    yb = b0y_i + wb1 * bdy1_i + wb2 * bdy2_i
+
+                    dgx = px - g0x_i
+                    dgz = pz - g0z_i
+                    wg1 = (dgx * ge2z_i - dgz * ge2x_i) * ginv_i
+                    wg2 = (ge1x_i * dgz - ge1z_i * dgx) * ginv_i
+                    yg = g0y_i + wg1 * gdy1_i + wg2 * gdy2_i
+
+                    clr = yb - yg
+                    if not math.isfinite(clr):
+                        raise BridgeError("Non-finite triangle-pair overlap clearance")
+                    if clr < best_clr:
+                        best_clr = clr
+    return best_clr
 
 
 def _v291_basal_profile_samples(slice_info: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
@@ -1386,10 +2306,9 @@ class BridgeConnectorBiomechanics:
             raise BridgeError("n_stations out of valid range")
         if type(idx_bn) is not int or not (0 <= idx_bn < n_st):
             raise BridgeError("bottleneck_station_index out of valid range")
-        expected_frac = float(idx_bn + 1) / float(n_st + 1)
-        if type(frac_bn) is not float or not math.isfinite(frac_bn) or not math.isclose(
-            frac_bn, expected_frac, rel_tol=1e-12, abs_tol=1e-12
-        ):
+        if type(frac_bn) is not float or not math.isfinite(frac_bn) or not (0.0 < frac_bn < 1.0):
+            raise BridgeError("bottleneck_station_fraction must lie strictly in (0, 1)")
+        if abs(frac_bn * float(n_st + 1) - float(idx_bn + 1)) > 1.0 + 1e-9:
             raise BridgeError("bottleneck_station_fraction inconsistent with station index")
 
         centroid = object.__getattribute__(self, "bottleneck_centroid_lps")
@@ -1428,15 +2347,23 @@ class BridgeConnectorBiomechanics:
             raise BridgeError("Single-station minima must match bottleneck station")
         # Overflow-safe exact rational physical bounds:
         # 1) Cross-section area <= bounding box h * w
-        # 2) h/2 <= max(|y - y_c|) <= h  <=>  I <= Z * h <= 2 * I
+        # 2) Centroidal variance bound: I <= A * h^2 / 4 (Popoviciu)
+        # 3) Containing rectangle centroidal upper bound: I <= w * h^3 / 12
+        # 4) h/2 <= max(|y - y_c|) <= h  <=>  I <= Z * h <= 2 * I
         f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
         f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
-        if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+        tol_up = Fraction(1_000_000_001, 1_000_000_000)
+        tol_abs = Fraction(1, 10**12)
+        if f_bn_a > f_bn_h * f_bn_w * tol_up + tol_abs:
             raise BridgeError("Bottleneck cross-section area exceeds height * width bounding box")
+        if f_bn_i > (f_bn_a * f_bn_h * f_bn_h / 4) * tol_up + tol_abs:
+            raise BridgeError("Bottleneck second moment exceeds physical centroidal variance bound A*h^2/4")
+        if f_bn_i > (f_bn_w * f_bn_h * f_bn_h * f_bn_h / 12) * tol_up + tol_abs:
+            raise BridgeError("Bottleneck second moment exceeds containing-rectangle bound w*h^3/12")
         f_zh = f_bn_z * f_bn_h
         if (
-            f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
-            or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+            f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - tol_abs
+            or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + tol_abs
         ):
             raise BridgeError("Bottleneck section modulus violates physical bounds relative to I_occ and height")
 
@@ -1596,30 +2523,50 @@ def evaluate_bridge_connector_and_pontic_qc(
     span_end = _v291_validate_vec3(span_end_lps, "span_end_lps")
     occ_raw = _v291_validate_vec3(occlusal_axis_lps, "occlusal_axis_lps")
 
-    with np.errstate(over="ignore", invalid="ignore"):
-        span_vec = span_end - span_start
-        if not np.all(np.isfinite(span_vec)):
-            raise BridgeError("Span vector overflow")
-        span_len = float(np.linalg.norm(span_vec))
+    # Construct local orthonormal frame in extended precision (Decimal 50) to minimize
+    # internal basis-orthonormalization drift under SE(3) >= 1000 mm rigid transforms.
+    with localcontext() as ctx:
+        ctx.prec = 50
+        d_s0 = [Decimal(float(x)) for x in span_start]
+        d_s1 = [Decimal(float(x)) for x in span_end]
+        d_occ = [Decimal(float(x)) for x in occ_raw]
+        d_sv = [d_s1[k] - d_s0[k] for k in range(3)]
+        d_sl_sq = sum(c * c for c in d_sv)
+        if d_sl_sq <= Decimal(0):
+            raise BridgeError("span_start_lps and span_end_lps must be distinct bounded finite points")
+        d_sl = d_sl_sq.sqrt()
+        span_len = float(d_sl)
         if not math.isfinite(span_len) or span_len <= 1e-6 or span_len > _V291_MAX_GEOM_MAG_MM:
             raise BridgeError("span_start_lps and span_end_lps must be distinct bounded finite points")
-        e_x = span_vec / span_len
+        d_ex = [c / d_sl for c in d_sv]
 
-        occ_norm = float(np.linalg.norm(occ_raw))
+        d_on_sq = sum(c * c for c in d_occ)
+        if d_on_sq <= Decimal(0):
+            raise BridgeError("occlusal_axis_lps must be a non-zero bounded finite vector")
+        d_on = d_on_sq.sqrt()
+        occ_norm = float(d_on)
         if not math.isfinite(occ_norm) or occ_norm <= 1e-9 or occ_norm > _V291_MAX_GEOM_MAG_MM:
             raise BridgeError("occlusal_axis_lps must be a non-zero bounded finite vector")
-        occ_unit = occ_raw / occ_norm
-
-        proj_occ = occ_unit - float(np.dot(occ_unit, e_x)) * e_x
-        sin_ang = float(np.linalg.norm(proj_occ))
+        d_ou = [c / d_on for c in d_occ]
+        d_dot = sum(d_ou[k] * d_ex[k] for k in range(3))
+        d_proj = [d_ou[k] - d_dot * d_ex[k] for k in range(3)]
+        d_sin = sum(c * c for c in d_proj).sqrt()
+        sin_ang = float(d_sin)
         if not math.isfinite(sin_ang) or sin_ang < 1e-3:
             raise BridgeError("occlusal_axis_lps is collinear with the bridge span axis")
-        e_y = proj_occ / sin_ang
-        e_z = np.cross(e_x, e_y)
-        ez_norm = float(np.linalg.norm(e_z))
-        if not math.isfinite(ez_norm) or ez_norm <= 1e-9:
+        d_ey = [c / d_sin for c in d_proj]
+        d_ez_raw = [
+            d_ex[1] * d_ey[2] - d_ex[2] * d_ey[1],
+            d_ex[2] * d_ey[0] - d_ex[0] * d_ey[2],
+            d_ex[0] * d_ey[1] - d_ex[1] * d_ey[0],
+        ]
+        d_ezn = sum(c * c for c in d_ez_raw).sqrt()
+        if float(d_ezn) <= 1e-9:
             raise BridgeError("Degenerate bridge coordinate frame")
-        e_z = e_z / ez_norm
+        d_ez = [c / d_ezn for c in d_ez_raw]
+        e_x = np.array([float(c) for c in d_ex], dtype=np.float64)
+        e_y = np.array([float(c) for c in d_ey], dtype=np.float64)
+        e_z = np.array([float(c) for c in d_ez], dtype=np.float64)
 
     basis = np.column_stack((e_x, e_y, e_z))
     pose = np.eye(4, dtype=np.float64)
@@ -1637,35 +2584,222 @@ def evaluate_bridge_connector_and_pontic_qc(
     if not np.all(np.isfinite(local_b)) or float(np.max(np.abs(local_b))) > _V291_MAX_GEOM_MAG_MM:
         raise BridgeError("Bridge coordinates overflow local rigid frame")
 
+    # P1-03: Validate every connected shell and track the single connected load path spanning [0, span_len].
+    bf_conn = _v291_connected_bridge_component(bv, local_b, bf, span_len)
+
     stations = np.linspace(0.0, span_len, n_st + 2, dtype=np.float64)[1:-1]
-    slices: List[Dict[str, Any]] = [_v291_slice_bridge_plane(local_b, bf, float(x_s)) for x_s in stations]
+    nominal_slices: List[Dict[str, Any]] = [_v291_slice_bridge_plane(local_b, bf_conn, float(x_s)) for x_s in stations]
 
-    min_area = min(s["area_mm2"] for s in slices)
-    min_i = min(s["second_moment_mm4"] for s in slices)
-    min_z = min(s["section_modulus_mm3"] for s in slices)
-    min_h = min(s["height_mm"] for s in slices)
-    min_w = min(s["width_mm"] for s in slices)
+    # P1-02 + AUDIT-V2103 P1-1/P1-2:
+    # 1) Exact O(E log E) active-edge Y/Z envelope sweep across ALL unique interior vertex planes
+    #    (never blindly index-subsampling away sharp necks on dense meshes!).
+    # 2) Exact O(K log K) y-envelope crossing planes y_i(x)=y_j(x) on every non-prismatic
+    #    unchanged-topology interval (catching piecewise-linear convex h(x) kinks to 1e-15!)
+    #    + exact quadratic A(t) minimizer + 1-D golden-section refinement for h(x) & Z(x).
+    eps_x = 1e-6 * span_len
+    conn_verts = np.unique(bf_conn.ravel())
+    vx_in = np.sort(local_b[conn_verts, 0])
+    vx_in = vx_in[(vx_in > eps_x) & (vx_in < span_len - eps_x)]
+    all_uniq_vx: List[float] = []
+    all_cluster_hi: List[float] = []
+    for xv in vx_in.tolist():
+        if not all_uniq_vx or xv - all_uniq_vx[-1] > 1e-9 * span_len:
+            all_uniq_vx.append(float(xv))
+            all_cluster_hi.append(float(xv))
+        else:
+            all_cluster_hi[-1] = float(xv)
 
-    # Identify bottleneck station with 1e-12 relative tie-break so uniform prisms remain
-    # deterministic under SE(3) 1000 mm floating-point noise (never jumping stations).
+    edge_data = _v291_extract_x_edges(local_b, bf_conn, span_len)
+    uniq_vx, vx_budget_exceeded = _v291_select_critical_vertex_planes(
+        all_uniq_vx, all_cluster_hi, local_b, bf_conn, span_len, req_area, req_modulus, req_height,
+    )
+
+    breakpoints = [0.0, *uniq_vx, span_len]
+    extra_slices: List[Dict[str, Any]] = []
+    cache_xs: List[float] = sorted(float(s["station_x"]) for s in nominal_slices)
+    cache_map: Dict[float, Dict[str, Any]] = {float(s["station_x"]): s for s in nominal_slices}
+
+    def _slice_cached(x_val: float) -> Dict[str, Any]:
+        tol_c = 1e-11 * span_len
+        pos = _bisect_left(cache_xs, x_val)
+        if pos < len(cache_xs) and abs(cache_xs[pos] - x_val) <= tol_c:
+            return cache_map[cache_xs[pos]]
+        if pos > 0 and abs(cache_xs[pos - 1] - x_val) <= tol_c:
+            return cache_map[cache_xs[pos - 1]]
+        sl = _v291_slice_bridge_plane(local_b, bf_conn, x_val)
+        cache_xs.insert(pos, x_val)
+        cache_map[x_val] = sl
+        extra_slices.append(sl)
+        return sl
+
+    for idx_v, x_v in enumerate(uniq_vx):
+        prev_x = breakpoints[idx_v]
+        next_x = breakpoints[idx_v + 2]
+        d_l = min(1e-7 * span_len, 0.01 * (x_v - prev_x))
+        d_r = min(1e-7 * span_len, 0.01 * (next_x - x_v))
+        _slice_cached(x_v)
+        if d_l > 1e-12 * span_len:
+            _slice_cached(x_v - d_l)
+        if d_r > 1e-12 * span_len:
+            _slice_cached(x_v + d_r)
+
+    non_prismatic_intervals: List[Tuple[float, float, float, List[float]]] = []
+    for i_bp in range(len(breakpoints) - 1):
+        xa = breakpoints[i_bp]
+        xb = breakpoints[i_bp + 1]
+        dx_int = xb - xa
+        if dx_int <= 2e-9 * span_len:
+            continue
+        delta_ep = min(1e-7 * span_len, 0.01 * dx_int)
+        x_l = xa + delta_ep
+        x_r = xb - delta_ep
+        x_m = 0.5 * (xa + xb)
+        s_m = _slice_cached(x_m)
+        s_l = _slice_cached(x_l)
+        s_r = _slice_cached(x_r)
+
+        # Exact quadratic minimizer for A(t) on linear-vertex interval.
+        a_l, a_m, a_r = s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]
+        a2 = 2.0 * (a_l + a_r - 2.0 * a_m)
+        if a2 > 1e-12 * max(1.0, a_l, a_r):
+            t_star = (3.0 * a_l + a_r - 4.0 * a_m) / (2.0 * a2)
+            if 0.01 < t_star < 0.99:
+                _slice_cached(x_l + t_star * (x_r - x_l))
+
+        is_prismatic = (
+            max(abs(a_l - a_m), abs(a_r - a_m), abs(a_l - a_r)) <= 1e-9 * max(1.0, a_m)
+            and max(abs(s_l["height_mm"] - s_m["height_mm"]), abs(s_r["height_mm"] - s_m["height_mm"]), abs(s_l["height_mm"] - s_r["height_mm"])) <= 1e-9 * max(1.0, s_m["height_mm"])
+            and max(abs(s_l["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_r["section_modulus_mm3"] - s_m["section_modulus_mm3"]), abs(s_l["section_modulus_mm3"] - s_r["section_modulus_mm3"])) <= 1e-9 * max(1.0, s_m["section_modulus_mm3"])
+        )
+        if not is_prismatic:
+            # P1-2: Exact O(K log K) y-envelope crossing planes y_i(x)=y_j(x) on (xa, xb).
+            y_kinks = _v291_interval_y_kinks(edge_data, xa, xb, span_len, max_kinks=32)
+            for xk_i in y_kinks:
+                _slice_cached(xk_i)
+            prio = min(
+                min(s_l["area_mm2"], s_m["area_mm2"], s_r["area_mm2"]) / req_area,
+                min(s_l["section_modulus_mm3"], s_m["section_modulus_mm3"], s_r["section_modulus_mm3"]) / req_modulus,
+                min(s_l["height_mm"], s_m["height_mm"], s_r["height_mm"]) / req_height,
+            )
+            non_prismatic_intervals.append((prio, x_l, x_r, y_kinks))
+
+    # 1-D Golden-section refinement for Z(x) (and h(x) on subsampled dense meshes) across
+    # prioritized non-prismatic sub-brackets (on exact single-topology intervals, h(x) is
+    # strictly linear between consecutive y_kinks so its global minimum is already exact!).
+    if non_prismatic_intervals:
+        vx_was_subsampled = len(uniq_vx) < len(all_uniq_vx)
+        refine_metrics = ("height_mm", "section_modulus_mm3") if vx_was_subsampled else ("section_modulus_mm3",)
+        sub_brackets: List[Tuple[float, float, float, str]] = []
+        for _prio, xl_i, xr_i, y_kinks in non_prismatic_intervals:
+            sub_pts = [xl_i, *y_kinks, xr_i]
+            for j_s in range(len(sub_pts) - 1):
+                a_s = sub_pts[j_s]
+                b_s = sub_pts[j_s + 1]
+                if b_s - a_s <= 1e-6 * span_len:
+                    continue
+                sa_s = _slice_cached(a_s)
+                sb_s = _slice_cached(b_s)
+                for m_key in refine_metrics:
+                    denom_m = req_height if m_key == "height_mm" else req_modulus
+                    p_sub = min(sa_s[m_key], sb_s[m_key]) / denom_m
+                    sub_brackets.append((p_sub, a_s, b_s, m_key))
+        sub_brackets.sort(key=lambda item: item[0])
+        inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)
+        inv_phi2 = 1.0 - inv_phi
+        refine_budget = 256
+        refine_used = 0
+        for _p_sub, a_g, b_g, metric_key in sub_brackets:
+            if refine_used >= refine_budget:
+                break
+            c_g = a_g + inv_phi2 * (b_g - a_g)
+            d_g = a_g + inv_phi * (b_g - a_g)
+            fc = _slice_cached(c_g)[metric_key]
+            fd = _slice_cached(d_g)[metric_key]
+            refine_used += 2
+            for _it in range(20):
+                if b_g - a_g <= 1e-6 * span_len or refine_used >= refine_budget:
+                    break
+                if fc <= fd:
+                    b_g = d_g
+                    d_g = c_g
+                    fd = fc
+                    c_g = a_g + inv_phi2 * (b_g - a_g)
+                    fc = _slice_cached(c_g)[metric_key]
+                else:
+                    a_g = c_g
+                    c_g = d_g
+                    fc = fd
+                    d_g = a_g + inv_phi * (b_g - a_g)
+                    fd = _slice_cached(d_g)[metric_key]
+                refine_used += 1
+
+    all_slices = nominal_slices + extra_slices
+
+    raw_min_h = min(s["height_mm"] for s in all_slices)
+    raw_min_w = min(s["width_mm"] for s in all_slices)
+
+    # P2-08: Consistent scale-aware input-coordinate ULP roundoff policy (strictly bounded by
+    # float64 representation noise at coord_scale — never relaxing clinical thresholds!).
+    coord_scale = max(
+        1.0,
+        float(np.max(np.abs(bv))),
+        float(np.max(np.abs(span_start))),
+        float(np.max(np.abs(span_end))),
+    )
+    eps_f64 = sys.float_info.epsilon
+    eps_h = 16.0 * eps_f64 * coord_scale
+    eps_a = 32.0 * eps_f64 * coord_scale * max(1.0, raw_min_h + raw_min_w)
+    eps_z = 64.0 * eps_f64 * coord_scale * max(1.0, raw_min_h * (raw_min_h + raw_min_w))
+
+    def _snap_slice_metrics(sl: Dict[str, Any]) -> Tuple[float, float, float, float, float]:
+        a_v = float(sl["area_mm2"])
+        i_v = float(sl["second_moment_mm4"])
+        z_v = float(sl["section_modulus_mm3"])
+        h_v = float(sl["height_mm"])
+        w_v = float(sl["width_mm"])
+        if 0.0 < req_area - a_v <= eps_a:
+            a_v = req_area
+        if 0.0 < req_modulus - z_v <= eps_z:
+            z_v = req_modulus
+        if 0.0 < req_height - h_v <= eps_h:
+            h_v = req_height
+        return a_v, i_v, z_v, h_v, w_v
+
+    snapped_metrics = [_snap_slice_metrics(s) for s in all_slices]
+    min_area = min(m[0] for m in snapped_metrics)
+    min_i = min(m[1] for m in snapped_metrics)
+    min_z = min(m[2] for m in snapped_metrics)
+    min_h = min(m[3] for m in snapped_metrics)
+    min_w = min(m[4] for m in snapped_metrics)
+
+    # Identify bottleneck slice with scale-aware tie-break (preferring nominal stations on ties
+    # so uniform prisms and nominal-station bottlenecks remain deterministic under SE(3) 1000 mm).
+    tie_rel = max(1e-12, 32.0 * eps_f64 * coord_scale / max(1.0, span_len))
     ratios = [
-        min(s["area_mm2"] / req_area, s["section_modulus_mm3"] / req_modulus, s["height_mm"] / req_height)
-        for s in slices
+        min(m[0] / req_area, m[2] / req_modulus, m[3] / req_height)
+        for m in snapped_metrics
     ]
     min_ratio = min(ratios)
-    tied_ratio = [i for i, r in enumerate(ratios) if r <= min_ratio * (1.0 + 1e-12) + 1e-15]
+    tied_ratio = [i for i, r in enumerate(ratios) if r <= min_ratio * (1.0 + tie_rel) + 1e-15]
     # Never let a passing station tie a failing one.
     if min_ratio < 1.0:
         failing_tied = [i for i in tied_ratio if ratios[i] < 1.0]
         if failing_tied:
             tied_ratio = failing_tied
-    min_a_tied = min(slices[i]["area_mm2"] for i in tied_ratio)
-    tied_area = [i for i in tied_ratio if slices[i]["area_mm2"] <= min_a_tied * (1.0 + 1e-12) + 1e-15]
-    min_z_tied = min(slices[i]["section_modulus_mm3"] for i in tied_area)
-    tied_z = [i for i in tied_area if slices[i]["section_modulus_mm3"] <= min_z_tied * (1.0 + 1e-12) + 1e-15]
-    bn_idx = tied_z[0]
-    bn = slices[bn_idx]
-    bn_frac = float(bn_idx + 1) / float(n_st + 1)
+    min_a_tied = min(snapped_metrics[i][0] for i in tied_ratio)
+    tied_area = [i for i in tied_ratio if snapped_metrics[i][0] <= min_a_tied * (1.0 + tie_rel) + 1e-15]
+    min_z_tied = min(snapped_metrics[i][2] for i in tied_area)
+    tied_z = [i for i in tied_area if snapped_metrics[i][2] <= min_z_tied * (1.0 + tie_rel) + 1e-15]
+    bn_sel = tied_z[0]
+    bn = all_slices[bn_sel]
+    bn_area_v, bn_i_v, bn_z_v, bn_h_v, bn_w_v = snapped_metrics[bn_sel]
+    if bn_sel < n_st:
+        bn_idx = bn_sel
+        bn_frac = float(bn_idx + 1) / float(n_st + 1)
+    else:
+        bn_frac = float(bn["station_x"]) / float(span_len)
+        bn_frac = min(1.0 - 1e-12, max(1e-12, bn_frac))
+        bn_idx = min(n_st - 1, max(0, int(round(bn_frac * float(n_st + 1) - 1.0))))
     bn_local = np.array([bn["station_x"], bn["centroid_y"], bn["centroid_z"]], dtype=np.float64)
     bn_lps_arr = span_start + basis @ bn_local
     if not np.all(np.isfinite(bn_lps_arr)):
@@ -1676,7 +2810,7 @@ def evaluate_bridge_connector_and_pontic_qc(
     # (detects both horizontal AND tilted concave ridge-lap saddles on sloped ridges).
     station_basal: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     max_concavity = 0.0
-    for s in slices:
+    for s in nominal_slices:
         u_samp, v_low = _v291_basal_profile_samples(s)
         st_conc, chord_v, perp_conc = _v291_basal_lower_hull_concavity(u_samp, v_low)
         station_basal.append((s["station_x"], u_samp, v_low, chord_v, perp_conc))
@@ -1722,19 +2856,18 @@ def evaluate_bridge_connector_and_pontic_qc(
                 raise BridgeError("Non-finite pontic basal clearance")
             clearances.append(float(np.min(clr1)))
 
-        # Direction 1b (P1-3): ALL bridge vertices & downward-facing face centroids strictly inside
-        # (eps_x, span_len - eps_x) -> gingiva top surface along -e_y (catches protrusions between
-        # stations while keeping exact end-cap vertices invariant under SE(3) 1000 mm FP rounding).
-        eps_x = 1e-6 * span_len
-        b_v_in_span = (local_b[:, 0] > eps_x) & (local_b[:, 0] < span_len - eps_x)
-        b_fn = np.cross(local_b[bf[:, 1]] - local_b[bf[:, 0]], local_b[bf[:, 2]] - local_b[bf[:, 0]])
+        # Direction 1b (P1-3): ALL active bridge vertices & downward-facing face centroids strictly
+        # inside (eps_x, span_len - eps_x) -> gingiva top surface along -e_y.
+        b_v_in_span = np.zeros(local_b.shape[0], dtype=bool)
+        b_v_in_span[conn_verts] = (local_b[conn_verts, 0] > eps_x) & (local_b[conn_verts, 0] < span_len - eps_x)
+        b_fn = np.cross(local_b[bf_conn[:, 1]] - local_b[bf_conn[:, 0]], local_b[bf_conn[:, 2]] - local_b[bf_conn[:, 0]])
         b_down_faces = b_fn[:, 1] < -1e-12
         b_cand_parts: List[np.ndarray] = []
         if np.any(b_v_in_span):
             b_cand_parts.append(local_b[b_v_in_span])
         if np.any(b_down_faces):
             df_idx = np.flatnonzero(b_down_faces)
-            b_down_c = (local_b[bf[df_idx, 0]] + local_b[bf[df_idx, 1]] + local_b[bf[df_idx, 2]]) / 3.0
+            b_down_c = (local_b[bf_conn[df_idx, 0]] + local_b[bf_conn[df_idx, 1]] + local_b[bf_conn[df_idx, 2]]) / 3.0
             c_in_span = (b_down_c[:, 0] > eps_x) & (b_down_c[:, 0] < span_len - eps_x)
             if np.any(c_in_span):
                 b_cand_parts.append(b_down_c[c_in_span])
@@ -1748,8 +2881,7 @@ def evaluate_bridge_connector_and_pontic_qc(
                 clearances.append(float(np.min(clr1b)))
 
         # Check geometric ridge-lap overhang (P2-3): concave basal arch (horizontal OR tilted)
-        # whose supporting buccal-lingual rim chord drops below the underlying gingival surface
-        # (i.e., gingival ridge rises into the concave saddle recess above the rim chord).
+        # whose supporting buccal-lingual rim chord drops below the underlying gingival surface.
         for start_i, end_i, u_samp, _v_low, chord_v, perp_conc in station_offsets:
             if len(u_samp) < 3:
                 continue
@@ -1764,10 +2896,9 @@ def evaluate_bridge_connector_and_pontic_qc(
             if ridge_lap_overhang:
                 break
 
-        # Direction 2 (P1-3): ALL gingiva vertices & centroids inside bridge (x, z) footprint ->
-        # bridge basal surface (NO global-y truncation / argpartition blindness!).
-        b_z_min = float(np.min(local_b[:, 2]))
-        b_z_max = float(np.max(local_b[:, 2]))
+        # Direction 2: ALL gingiva vertices & centroids inside bridge (x, z) footprint -> bridge basal surface.
+        b_z_min = float(np.min(local_b[conn_verts, 2]))
+        b_z_max = float(np.max(local_b[conn_verts, 2]))
         g_centroids = (local_g[gf[:, 0]] + local_g[gf[:, 1]] + local_g[gf[:, 2]]) / 3.0
         g_pts = np.vstack((local_g, g_centroids))
         in_fp = (
@@ -1778,12 +2909,21 @@ def evaluate_bridge_connector_and_pontic_qc(
         )
         if np.any(in_fp):
             cand_g = g_pts[in_fp]
-            b_bot_y, b_hit = _v291_vertical_ray_mesh_y(cand_g[:, [0, 2]], local_b, bf, mode="min")
+            b_bot_y, b_hit = _v291_vertical_ray_mesh_y(cand_g[:, [0, 2]], local_b, bf_conn, mode="min")
             if np.any(b_hit):
                 clr2 = b_bot_y[b_hit] - cand_g[b_hit, 1]
                 if not np.all(np.isfinite(clr2)):
                     raise BridgeError("Non-finite gingiva-to-pontic clearance")
                 clearances.append(float(np.min(clr2)))
+
+        # Direction 3 (P1-01): Exact continuous XZ triangle-pair overlap clearance (catches ridges
+        # whose vertices & centroids fall outside the beam footprint and strictly between stations!).
+        init_clr = min(clearances) if clearances else math.inf
+        exact_pair_clr = _v291_exact_xz_triangle_pair_min_clearance(
+            local_b, bf_conn, local_g, gf, eps_x, span_len, init_clr,
+        )
+        if math.isfinite(exact_pair_clr):
+            clearances.append(exact_pair_clr)
 
         if not clearances:
             raise BridgeError("Gingiva mesh does not underlie the bridge span along occlusal_axis_lps")
@@ -1792,6 +2932,11 @@ def evaluate_bridge_connector_and_pontic_qc(
         if not math.isfinite(pontic_min_clearance):
             raise BridgeError("Non-finite pontic clearance")
         pontic_max_comp = max(0.0, -pontic_min_clearance)
+        g_scale = max(coord_scale, float(np.max(np.abs(gv))))
+        eps_comp = 16.0 * eps_f64 * g_scale
+        if 0.0 < pontic_max_comp - max_comp_limit <= eps_comp:
+            pontic_max_comp = float(max_comp_limit)
+            pontic_min_clearance = -float(max_comp_limit)
 
     # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.
     for val in (min_area, min_i, min_z, min_h, min_w, max_concavity):
@@ -1802,6 +2947,8 @@ def evaluate_bridge_connector_and_pontic_qc(
     modulus_ok = bool(min_z >= req_modulus)
     height_ok = bool(min_h >= req_height)
     connector_status = "PASS" if (area_ok and modulus_ok and height_ok) else "FAIL"
+    if vx_budget_exceeded and connector_status == "PASS":
+        raise BridgeError("Bridge mesh exceeds exact critical vertex-plane budget; cannot certify PASS")
 
     violations: List[str] = []
     if not area_ok:
@@ -1837,11 +2984,11 @@ def evaluate_bridge_connector_and_pontic_qc(
         bottleneck_station_index=int(bn_idx),
         bottleneck_station_fraction=float(bn_frac),
         bottleneck_centroid_lps=bn_centroid_lps,
-        bottleneck_area_mm2=float(bn["area_mm2"]),
-        bottleneck_second_moment_mm4=float(bn["second_moment_mm4"]),
-        bottleneck_section_modulus_mm3=float(bn["section_modulus_mm3"]),
-        bottleneck_height_mm=float(bn["height_mm"]),
-        bottleneck_width_mm=float(bn["width_mm"]),
+        bottleneck_area_mm2=float(bn_area_v),
+        bottleneck_second_moment_mm4=float(bn_i_v),
+        bottleneck_section_modulus_mm3=float(bn_z_v),
+        bottleneck_height_mm=float(bn_h_v),
+        bottleneck_width_mm=float(bn_w_v),
         required_connector_area_mm2=float(req_area),
         required_section_modulus_mm3=float(req_modulus),
         required_occluso_gingival_height_mm=float(req_height),
