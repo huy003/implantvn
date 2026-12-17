@@ -50,12 +50,15 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS, _AuditLogList as _REVIEW_LOG_TYPE
 
-# V2-138 owns the audit log in _log_entries. Bind the actual container
-# type once so a user-supplied list subclass cannot execute code via len().
-_REVIEW_LOG_TYPE = type(_REVIEW_GRAPH_CLS().log)
-_REVIEW_LOG_FIELD = "log" if _REVIEW_LOG_TYPE is list else "_log_entries"
+# V2-138 stores eight fields. The public log property is never instance data.
+_GRAPH_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+_GRAPH_DICT = vars(_REVIEW_GRAPH_CLS)["__dict__"]
+_GRAPH_LOG = vars(_REVIEW_GRAPH_CLS)["log"]
 
 __all__ = [
     "GbrTentingStepError",
@@ -216,18 +219,37 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
-    try:
-        artifacts = object.__getattribute__(review_graph, "a")
-        log_entries = object.__getattribute__(review_graph, _REVIEW_LOG_FIELD)
-    except AttributeError:
-        raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_STATE") from None
-    if type(artifacts) is not dict or type(log_entries) is not _REVIEW_LOG_TYPE:
+    # Inspect class namespaces without resolving descriptors on the instance.
+    for base in _REVIEW_GRAPH_CLS.__mro__:
+        if base is object:
+            break
+        namespace = vars(base)
+        if "__getattribute__" in namespace or not _GRAPH_FIELDS.isdisjoint(namespace):
+            raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
+        if base is _REVIEW_GRAPH_CLS:
+            if namespace.get("__dict__") is not _GRAPH_DICT or namespace.get("log") is not _GRAPH_LOG:
+                raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
+        elif "__dict__" in namespace or "log" in namespace:
+            raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
+
+    # Even a lookup by a literal can invoke a stored str subclass's __eq__.
+    state = _GRAPH_DICT.__get__(review_graph)
+    if type(state) is not dict or any(type(k) is not str for k in state) or state.keys() != _GRAPH_FIELDS:
+        raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_STATE")
+    artifacts = state["a"]
+    log_entries = state["_log_entries"]
+    if (
+        type(artifacts) is not dict or any(type(k) is not str for k in artifacts)
+        or type(state["_events"]) is not list
+        or type(log_entries) is not _REVIEW_LOG_TYPE
+        or getattr(log_entries, "_owner", None) is not review_graph
+    ):
         raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_CONTAINERS")
     return {
         "attached": True,
         "mutated": False,
         "n_artifacts": int(len(artifacts)),
-        "n_log_entries": int(len(log_entries)),
+        "n_log_entries": list.__len__(log_entries),
     }
 
 

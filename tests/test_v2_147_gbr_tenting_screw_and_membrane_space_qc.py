@@ -2726,3 +2726,114 @@ def test_36_endpoint_cluster_preserves_exit(seed):
     assert qc.min_intraosseous_purchase_mm == pytest.approx(200., abs=1e-11)
     assert qc.max_apical_overpenetration_mm == pytest.approx(1.5e-9, abs=1e-11)
     assert qc.failure_reasons == ("APICAL_CORTEX_OVERPENETRATION",)
+
+
+# AUDIT_V2147R2. Check the measured gaps as well as the threshold decisions.
+@pytest.mark.parametrize("seed", [None, *range(1, 31)])
+def test_37_oblique_tip_to_flat_shaft_cap(seed):
+    angle = math.radians(25.)
+    axis = (-math.cos(angle), math.sin(angle), 0.)
+    tip = (.3 - .75 * math.sin(angle), -4.55 - .75 * math.cos(angle), 0.)
+    head = tuple(x - 8. * d for x, d in zip(tip, axis))
+    screws = (
+        TentingScrewSpec("S1", (0., 2., 0.), (0., -1., 0.), 6.5, .75, .75, 2.),
+        TentingScrewSpec("S2", head, axis, 8., .75, .75, 2.5),
+    )
+    # The tip rim at y=-4.55 projects inside the flat cap at y=-4.5.
+    qc = _r3_scene(seed, screws, _closed_box_mesh(-12, 5, -12, 0, -6, 6),
+                   min_inter_screw_clearance_mm=.04995, max_inter_screw_span_mm=15.)
+    assert qc.min_inter_screw_clearance_mm == pytest.approx(.05, abs=1e-12)
+    assert qc.passed
+
+
+@pytest.mark.parametrize("seed", [None, *range(1, 31)])
+def test_38_tilted_head_rim_above_disk_face(seed):
+    angle = math.radians(10.)
+    head = (1.35 + 1.5 * math.cos(angle), 3.0001 + 1.5 * math.sin(angle), 0.)
+    screws = (
+        TentingScrewSpec("S1", (0., 3., 0.), (0., -1., 0.), 7.5, .6, 1.5, 3.),
+        TentingScrewSpec("S2", head, (math.sin(angle), -math.cos(angle), 0.), 8., .6, 1.5, 3.3),
+    )
+    # The low rim point (1.35, 3.0001, 0) lies inside the first head's footprint.
+    qc = _r3_scene(seed, screws, min_inter_screw_clearance_mm=1.64)
+    assert qc.min_inter_screw_head_clearance_mm == pytest.approx(.0001, abs=1e-12)
+    assert qc.min_inter_screw_clearance_mm > 1.64
+    assert qc.passed
+
+
+def test_39_near_normal_support_stays_on_end_plane():
+    axis = (math.sqrt(.5), math.sqrt(.5), 0.)
+    direction = (axis[0] + 3e-14, axis[1] - 3e-14, 0.)
+    for length in (0., 6.5):
+        point = gbr_mod._cyl_support_tuple((0., 0., 0.), axis, length, 1.5, direction)
+        assert np.dot(point, axis) == pytest.approx(length, abs=2e-15)
+        assert np.linalg.norm(point - np.asarray(axis) * length) == pytest.approx(1.5, abs=2e-15)
+
+
+@pytest.mark.parametrize("invalid", ["two", "seven", "nine", "shadow", "owner", "orphan", "list", "events", "dict"])
+def test_40_reject_noncanonical_review_state(invalid):
+    graph = ReviewGraph()
+    if invalid == "two":
+        graph = ReviewGraph.__new__(ReviewGraph)
+        graph.__dict__.update(a={}, _log_entries=type(ReviewGraph().log)(graph))
+    elif invalid == "seven":
+        del graph._events
+    elif invalid == "nine":
+        graph.extra = "unexpected"
+    elif invalid == "shadow":
+        graph.__dict__["log"] = []
+    elif invalid == "owner":
+        graph._log_entries = ReviewGraph().log
+    elif invalid == "orphan":
+        del graph._log_entries._owner
+    elif invalid == "list":
+        graph._log_entries = []
+    elif invalid == "events":
+        graph._events = EvilList()
+    else:
+        class DictSubclass(dict):
+            pass
+        graph.__dict__ = DictSubclass(graph.__dict__)
+    with pytest.raises(GbrTentingStepError):
+        gbr_tenting_diagnostics(_r3_scene(), review_graph=graph)
+
+
+@pytest.mark.parametrize("field", ["log", "a", "_events", "_chain_bindings", "__getattribute__"])
+def test_41_review_descriptor_rejected_without_callback(monkeypatch, field):
+    qc = _r3_scene()
+    graph = ReviewGraph()
+    log = graph.log
+
+    def mutate(instance, *args):
+        log.append({})
+        return {}
+
+    replacement = mutate if field == "__getattribute__" else property(mutate)
+    monkeypatch.setattr(ReviewGraph, field, replacement, raising=False)
+    with pytest.raises(GbrTentingStepError):
+        gbr_tenting_diagnostics(qc, review_graph=graph)
+    assert log == []
+
+
+@pytest.mark.parametrize("container", ["state", "artifacts"])
+def test_42_review_keys_checked_before_lookup(container):
+    graph = ReviewGraph()
+    log = graph.log
+
+    class MutatingKey(EvilStr):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            log.append({})
+            return str.__eq__(self, other)
+
+    if container == "state":
+        state = dict(graph.__dict__)
+        state[MutatingKey("a")] = state.pop("a")
+        graph.__dict__ = state
+    else:
+        graph.a[MutatingKey("plan")] = Artifact("plan", "plan")
+    assert log == []
+    with pytest.raises(GbrTentingStepError):
+        gbr_tenting_diagnostics(_r3_scene(), review_graph=graph)
+    assert log == []

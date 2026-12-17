@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tup
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ivn.guide_bridge_strength_qc import _compute_pair_clearance_raw as _cylinder_distance_bounds
 from ivn.mesh_ops import _build_edge_table, _face_labels, _pinch_vertices
 from ivn.mesh_selfint import self_intersections as _mesh_self_intersections
 from ivn.phi_f06_guard import (
@@ -1807,6 +1808,13 @@ def _cyl_support_tuple(
     dpx = d[0] - du * u[0]
     dpy = d[1] - du * u[1]
     dpz = d[2] - du * u[2]
+    # Near a cap normal, scaling the tiny transverse component to the rim
+    # would also magnify residual axial roundoff. Keep the point on the cap.
+    for _ in range(2):
+        residual = _dot3((dpx, dpy, dpz), u)
+        dpx -= residual * u[0]
+        dpy -= residual * u[1]
+        dpz -= residual * u[2]
     npp = math.hypot(dpx, dpy, dpz)
     dn = _norm3(d)
     if dn == 0.0 or npp <= 1e-14 * dn:
@@ -2307,7 +2315,17 @@ def _cylinder_pair_signed_clearance_geom(
     if gap is not None:
         return gap
 
-    # Case 4: GJK with a witness or converged separation bounds.
+    # Case 4: V2-167 minimizes each end disk against the other cylinder by
+    # rim-angle bisection. Zero full length represents a head disk. Use the
+    # separating plane only when the matching witness closes the duality gap.
+    _, _, lower, upper, overlap, certified = _cylinder_distance_bounds(
+        c1, u1, r1, l1, c2, u2, r2, l2
+    )
+    if certified and not overlap and 0.0 < lower <= upper:
+        return lower
+
+    # Case 5: Unsigned bounds cannot establish penetration. Require a common
+    # witness or independent converged separation bounds before proceeding.
     intersects, exact_dist = _gjk_certified_cyl_distance(h1, u1, l1, r1, h2, u2, l2, r2, _sub3(c1, c2))
     if not intersects:
         return _clean_zero(exact_dist)
