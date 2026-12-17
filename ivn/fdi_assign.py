@@ -115,21 +115,24 @@ class FdiAssignResult:
 
 
 def _fin(x: object, name: str) -> float:
-    if isinstance(x, bool) or not isinstance(x, (int, float, np.integer, np.floating)):
-        raise FdiAssignError("%s must be a real number, got %r" % (name, x))
-    v = float(x)
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
+        raise FdiAssignError("%s must be a real number (not bool)" % name)
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        raise FdiAssignError("%s overflows float64" % name) from None
     if not math.isfinite(v):
         raise FdiAssignError("%s must be finite" % name)
     return v
 
 
 def _arch_index(number: int, system: str) -> int:
-    if isinstance(number, (int, np.integer)) and not isinstance(number, bool):
+    if isinstance(number, (int, np.integer)) and not isinstance(number, (bool, np.bool_)):
         if system == "FDI" and number in _ARCH_FDI:
-            return _ARCH_FDI.index(number)
+            return _ARCH_FDI.index(int(number))
         if system == "Universal" and 1 <= number <= 32:
             return int(number) - 1
-    raise FdiAssignError(f"Invalid permanent tooth number {number!r} in {system!r}")
+    raise FdiAssignError(f"Invalid permanent tooth number in {system!r}")
 
 
 def tooth_neighbors(number: int, *, system: str) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -397,6 +400,41 @@ def assign_fdi_mincost(
         raise FdiAssignError("invalid input: %s" % e) from e
 
 
+def _coerce_class_probs(raw: object, idx: int, prob_sum_tol: float) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
+        raise FdiAssignError("instances[%d].class_probs must be a 1D sequence of 32 real values" % idx)
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b" or raw.ndim != 1 or raw.shape != (32,):
+            raise FdiAssignError("instances[%d].class_probs must be 32 finite real values (not bool)" % idx)
+        if raw.dtype == object:
+            vals = [_fin(v, "instances[%d].class_probs[%d]" % (idx, k)) for k, v in enumerate(raw)]
+            probs = np.asarray(vals, dtype=np.float64)
+        elif raw.dtype.kind in "iuf":
+            probs = np.asarray(raw, dtype=np.float64)
+        else:
+            raise FdiAssignError("instances[%d].class_probs must be 32 finite real values" % idx)
+    else:
+        try:
+            it = iter(raw)  # type: ignore[arg-type]
+        except TypeError:
+            raise FdiAssignError("instances[%d].class_probs must be a 1D sequence of 32 real values" % idx) from None
+        vals = []
+        for k, elem in enumerate(it):
+            if k >= 32:
+                raise FdiAssignError("instances[%d].class_probs must have exact length 32" % idx)
+            vals.append(_fin(elem, "instances[%d].class_probs[%d]" % (idx, k)))
+        if len(vals) != 32:
+            raise FdiAssignError("instances[%d].class_probs must have exact length 32" % idx)
+        probs = np.asarray(vals, dtype=np.float64)
+    if probs.shape != (32,) or not bool(np.all(np.isfinite(probs))):
+        raise FdiAssignError("instances[%d].class_probs must be 32 finite values" % idx)
+    if bool(np.any(probs < 0.0)) or bool(np.any(probs > 1.0)) or float(math.fsum(probs.tolist())) > 1.0 + prob_sum_tol:
+        raise FdiAssignError(
+            "instances[%d].class_probs must lie in [0,1] with sum <= 1 + prob_sum_tol" % idx
+        )
+    return probs
+
+
 def _assign_impl(
     instances: Sequence[ToothInstance],
     *,
@@ -406,7 +444,8 @@ def _assign_impl(
     """Gan FDI toan cuc, chiu mat rang/rang thua/nhan nhieu; mo ho -> ``None``.
 
     Quy uoc goc phan tu theo ``ivn.pano``: ``s < midline`` = ben PHAI benh nhan
-    (Q1 ham tren, Q4 ham duoi), ``s >= midline`` = ben trai (Q2, Q3).
+    (Q1 ham tren, Q4 ham duoi), ``s > midline`` = ben trai (Q2, Q3),
+    ``s == midline`` (hoac ``|s - midline| < midline_tolerance_mm``) = ``midline_ambiguous``.
     Ket qua khong phu thuoc thu tu danh sach dau vao.
     """
     cfg = _validate_config(config)
@@ -424,19 +463,16 @@ def _assign_impl(
             raise FdiAssignError("instances[%d].jaw must be 'upper' or 'lower'" % i)
         probs = None
         if ins.class_probs is not None:
-            probs = np.asarray(ins.class_probs, dtype=np.float64)
-            if probs.shape != (32,) or not np.all(np.isfinite(probs)):
-                raise FdiAssignError("instances[%d].class_probs must be 32 finite values" % i)
-            if np.any(probs < 0) or np.any(probs > 1) or float(probs.sum()) > 1.0 + cfg.prob_sum_tol:
-                raise FdiAssignError(
-                    "instances[%d].class_probs must lie in [0,1] with sum <= 1 + prob_sum_tol" % i)
+            probs = _coerce_class_probs(ins.class_probs, i, cfg.prob_sum_tol)
         parsed.append((s, ins.jaw, probs))
 
     out = {}  # index -> InstanceAssignment
     quads = {1: [], 2: [], 3: [], 4: []}
     for i, (s, jaw, probs) in enumerate(parsed):
         d = abs(s - mid)
-        if d < cfg.midline_tolerance_mm:
+        if not math.isfinite(d):
+            raise FdiAssignError("instances[%d].s_mm distance from midline overflowed float64" % i)
+        if s == mid or d <= 0.0 or d < cfg.midline_tolerance_mm:
             out[i] = InstanceAssignment(i, None, None, 0.0, False, ("midline_ambiguous",))
             continue
         right = s < mid
@@ -545,10 +581,36 @@ _ARCH_REAL_SCALAR_TYPES = frozenset(
         np.float64,
     }
 )
-_ARCH_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_ARCH_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _ARCH_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_QC_PARTICIPLE_RE = _arch_re.compile(
+    r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)([1-5])(?=$|[\W_])"
+)
+
+
+def _qc_label_probe(text: str) -> str:
+    """Split only known participle suffixes for scanning, retaining every other token."""
+    return _QC_PARTICIPLE_RE.sub(r"\1_\2", text)
+
+
+def _qc_has_disallowed_label_char(text: str) -> bool:
+    """Check original characters before compatibility folding can hide their width."""
+    return not text.isascii() and any(
+        0x0250 <= ord(ch) <= 0x02AF
+        or 0x1D00 <= ord(ch) <= 0x1DBF
+        or "SMALL CAPITAL" in _arch_unicodedata.name(ch, "")
+        or _arch_unicodedata.east_asian_width(ch) == "F"
+        or _arch_unicodedata.category(ch) in {"So", "Sk"}
+        for ch in text if not ch.isascii()
+    )
+
+
+_ARCH_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 _ARCH_PHI_MARKER_RE = _arch_re.compile(
     r"(?:"
     r"patient"
@@ -586,11 +648,23 @@ _ARCH_PHI_PHONE_RE = _arch_re.compile(
 _ARCH_PHI_SSN_RE = _arch_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _ARCH_DICOM_PS315_TOKENS = (
     "accessionnumber",
+    "admissionid",
+    "admittingdiagnoses",
+    "requestedprocedureid",
+    "requestedproceduredescription",
+    "scheduledprocedurestepid",
+    "performedprocedurestepid",
+    "issuerofadmissionid",
+    "serviceepisodeid",
     "studyid",
     "studydate",
     "studytime",
+    "studyinstanceuid",
     "seriesdate",
     "seriestime",
+    "seriesinstanceuid",
+    "sopinstanceuid",
+    "frameofreferenceuid",
     "acquisitiondate",
     "acquisitiontime",
     "contentdate",
@@ -605,29 +679,52 @@ _ARCH_DICOM_PS315_TOKENS = (
     "nameofphysiciansreadingstudy",
     "operatorsname",
     "reviewername",
+    "verifyingobserver",
+    "personname",
     "stationname",
     "deviceserial",
     "medicalrecord",
+    "otherpatientnames",
+    "otherpatientids",
+    "issuerofpatientid",
+    "patientcomments",
+    "patientbirthname",
+    "patientmotherbirthname",
+    "currentpatientlocation",
+    "patientinstitutionresidence",
+    "visitcomments",
     "ethnicgroup",
     "occupation",
     "militaryrank",
     "branchofservice",
+)
+_ARCH_DICOM_TAG_RE = _arch_re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
 )
 _ARCH_F06_RE = _arch_re.compile(
     r"(?:"
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
+    r"|cort|trabec|mineral|bmd"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![^\W\d_])"
-    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
+    r"|\d+[\s_.-]*h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
+    r"|(?-i:(?<![a-z]))(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)"
+    r"|(?:hu|gv)[\s_.-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.-]*\d+"
     r"|(?<![^\W_])d[\s_./-]*[1-4](?![^\W_])"
     r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
+    r"|\d+[\s_.-]*g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
@@ -640,36 +737,51 @@ def _arch_camel_split(text: str) -> str:
 
 
 def _arch_fold_diacritics(text: str) -> str:
-    nfd = _arch_unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if _arch_unicodedata.category(ch) != "Mn")
-    return stripped.replace("đ", "d").replace("Đ", "D")
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
+
+    return _fold_diacritics_ascii(text.translate(_ARCH_MIDDOT_MAP))
 
 
 def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.phi_f06_guard import (
+        PhiF06GuardError,
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+        validate_clean_identifier,
+    )
 
     if type(value) is not str:
         raise FdiAssignError(f"{field_name}: must be exact plain str")
     if not value or not value.strip() or value != value.strip() or len(value) > _ARCH_REASON_MAX_LEN:
         raise FdiAssignError(f"{field_name}: empty, untrimmed, or exceeds max length")
+    nfkc_raw = _arch_unicodedata.normalize("NFKC", value)
     if any(
-        ord(ch) < 32 or ord(ch) == 127 or _arch_unicodedata.category(ch) in _ARCH_FORBIDDEN_UNICODE_CATS
-        for ch in value
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (value, nfkc_raw)
     ):
         raise FdiAssignError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
-    norm = _arch_unicodedata.normalize("NFKC", value).translate(_ARCH_DASH_MAP)
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise FdiAssignError(f"{field_name}: forbidden non-Latin or homoglyph character (0 echo)")
+    dot_norm = value.translate(_ARCH_MIDDOT_MAP)
+    try:
+        probe = _qc_label_probe(dot_norm)
+        validate_clean_identifier(probe, field_name=field_name, max_len=len(probe))
+    except PhiF06GuardError:
+        raise FdiAssignError(f"{field_name}: rejected by canonical PHI/DICOM/F06 guard (0 echo)") from None
+    norm = _arch_unicodedata.normalize("NFKC", dot_norm).translate(_ARCH_DASH_MAP)
     split_norm = _arch_camel_split(norm)
     folded = _arch_fold_diacritics(norm)
     split_folded = _arch_camel_split(folded)
     alnum_folded = _arch_re.sub(r"[\s_./-]+", "", folded).lower()
-    if any(tok in alnum_folded for tok in _ARCH_DICOM_PS315_TOKENS):
+    if any(tok in alnum_folded for tok in _ARCH_DICOM_PS315_TOKENS) or _ARCH_DICOM_TAG_RE.search(folded):
         raise FdiAssignError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
     for cand in (norm, split_norm, folded, split_folded):
         if _ARCH_PHI_MARKER_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
-        if _ARCH_F06_RE.search(cand):
+        if _ARCH_F06_RE.search(_qc_label_probe(cand)):
             raise FdiAssignError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
-    for cand in (norm, split_norm):
+    for cand in (norm, split_norm, folded):
         if _ARCH_PHI_PATH_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _ARCH_PHI_EMAIL_RE.finditer(cand):
@@ -844,6 +956,14 @@ def _arch_expected_bilateral_pairs(ordered_fdis: Tuple[int, ...], jaw: str) -> T
     return tuple(pairs)
 
 
+def _arch_max_allowed_ulp_tol(midline_lps: Tuple[float, float, float]) -> float:
+    """Upper bound on coordinate-scale ULP tolerance allowed for SE(3) 1000 mm consistency."""
+    import sys as _sys
+
+    max_mid = max(1.0, abs(midline_lps[0]), abs(midline_lps[1]), abs(midline_lps[2]))
+    return max(1e-10, 256.0 * _sys.float_info.epsilon * max_mid)
+
+
 @dataclass(frozen=True)
 class ArchFdiConsistencyQC:
     """Self-verifying ``SE(3)``-invariant FDI arch-order anatomical consistency QC (``draft_ai``)."""
@@ -875,6 +995,7 @@ class ArchFdiConsistencyQC:
     measurement_label: str = "ESTIMATED"
     review_status: str = "draft_ai"
     requires_doctor_confirmation: bool = True
+    coord_ulp_tol_mm: float = 0.0
 
     def __post_init__(self) -> None:
         ArchFdiConsistencyQC.validate(self)
@@ -1033,10 +1154,16 @@ class ArchFdiConsistencyQC:
             ):
                 raise FdiAssignError("max_bilateral_pair_fdi must be a matched contralateral pair in ordered_fdis")
 
+        ulp_tol = _arch_strict_exact_float(
+            self.coord_ulp_tol_mm, "coord_ulp_tol_mm", allow_negative=False, allow_zero=True
+        )
+        if ulp_tol > _arch_max_allowed_ulp_tol(self.midline_lps):
+            raise FdiAssignError("coord_ulp_tol_mm exceeds safe coordinate-scale ULP bound")
+
         exp_side_ok = len(self.quadrant_side_violations) == 0
         exp_mono_ok = len(self.monotonic_order_violations) == 0
-        exp_space_ok = (meas_space is None) or (math.isfinite(meas_space) and meas_space >= req_space)
-        exp_sym_ok = (meas_asym is None) or (math.isfinite(meas_asym) and meas_asym <= req_asym)
+        exp_space_ok = (meas_space is None) or (math.isfinite(meas_space) and meas_space + ulp_tol >= req_space)
+        exp_sym_ok = (meas_asym is None) or (math.isfinite(meas_asym) and meas_asym <= req_asym + ulp_tol)
         exp_passed = exp_side_ok and exp_mono_ok and exp_space_ok and exp_sym_ok
         exp_status = "PASS" if exp_passed else "FAIL"
 
@@ -1157,21 +1284,36 @@ def evaluate_arch_fdi_anatomical_ordering(
             raise FdiAssignError(f"fdi_positions_lps[{code}]: non-finite arch frame projection")
         local_coords[code] = (r_val, a_val, z_val)
 
+    # Coordinate-scale ULP roundoff bound (handles SE(3) 1000 mm projection/subtraction roundoff).
+    import sys as _sys
+
+    max_coord = max(
+        1.0,
+        max(abs(c) for c in mid),
+        max(abs(c) for p in pos_map.values() for c in p),
+    )
+    ulp_tol = min(
+        float(64.0 * _sys.float_info.epsilon * max_coord),
+        _arch_max_allowed_ulp_tol(mid),
+    )
+
     # 1. Left/right quadrant sign verification relative to sagittal midline (r = 0).
+    # Treat unresolved within-ULP midline projections as ambiguous/violating so SE(3) cannot flip FAIL -> PASS.
     side_violations: _ArchList[int] = []
     for code in ordered_fdis:
         quad = code // 10
         expected_sign = 1.0 if quad in _ARCH_RIGHT_QUADRANTS else -1.0
-        if expected_sign * local_coords[code][0] <= 0.0:
+        if expected_sign * local_coords[code][0] <= ulp_tol:
             side_violations.append(code)
 
     # 2. Exact decoupled per-quadrant mesial-to-distal progression (slot 1 -> 8).
     # Within each quadrant independently (signed lateral r_s = expected_sign * r, anterior a = (p - mid) . ant_hat):
     # - Anterior sextant pairs (slot_j <= 3: central -> lateral -> canine) must progress strictly laterally
-    #   and non-anteriorly (da <= 1e-6 and dr > 1e-6), blocking reversed/swapped incisors & canines.
+    #   and non-anteriorly (da <= order_eps and dr > order_eps), blocking reversed/swapped incisors & canines.
     # - Posterior pairs (slot_j >= 4: premolars & molars) must progress strictly posteriorly
-    #   (da < -1e-6) OR remain flat while progressing laterally (abs(da) <= 1e-6 and dr > 1e-6),
+    #   (da < -order_eps) OR remain flat while progressing laterally (abs(da) <= order_eps and dr > order_eps),
     #   allowing anatomically valid inward-tapering 3rd molars.
+    order_eps = max(1e-6, ulp_tol)
     mono_violations: _ArchList[Tuple[int, int]] = []
     quad_pair = (1, 2) if jaw == "upper" else (4, 3)
     for quad in quad_pair:
@@ -1187,9 +1329,9 @@ def evaluate_arch_fdi_anatomical_ordering(
                 raise FdiAssignError(f"arch ordering delta overflow for FDI pair ({c_i}, {c_j})")
             slot_j = c_j % 10
             if slot_j <= 3:
-                pair_ok = (da <= 1e-6) and (dr > 1e-6)
+                pair_ok = (da <= order_eps) and (dr > order_eps)
             else:
-                pair_ok = (da < -1e-6) or (abs(da) <= 1e-6 and dr > 1e-6)
+                pair_ok = (da < -order_eps) or (abs(da) <= order_eps and dr > order_eps)
             if not pair_ok:
                 mono_violations.append((c_i, c_j))
 
@@ -1229,8 +1371,8 @@ def evaluate_arch_fdi_anatomical_ordering(
 
     side_ok = len(side_violations) == 0
     mono_ok = len(mono_violations) == 0
-    space_ok = (min_space_meas is None) or (math.isfinite(min_space_meas) and min_space_meas >= req_space)
-    sym_ok = (max_asym_meas is None) or (math.isfinite(max_asym_meas) and max_asym_meas <= req_asym)
+    space_ok = (min_space_meas is None) or (math.isfinite(min_space_meas) and min_space_meas + ulp_tol >= req_space)
+    sym_ok = (max_asym_meas is None) or (math.isfinite(max_asym_meas) and max_asym_meas <= req_asym + ulp_tol)
 
     reasons: _ArchList[str] = []
     if not side_ok:
@@ -1268,6 +1410,7 @@ def evaluate_arch_fdi_anatomical_ordering(
         passed=passed,
         status="PASS" if passed else "FAIL",
         failure_reasons=tuple(reasons),
+        coord_ulp_tol_mm=ulp_tol,
     )
 
 

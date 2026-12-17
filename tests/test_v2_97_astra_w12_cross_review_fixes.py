@@ -481,8 +481,8 @@ def test_p1_5_dicom_geometry_qc_summary_blocks_contradictory_calibration() -> No
     assert qc.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
     assert qc.calibration_reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED"
 
-    # Attempt 1: caller injects unrelated classify_intensity_calibration("CT", "HU") -> MUST reject!
-    forged_hu = classify_intensity_calibration("CT", "HU")
+    # Attempt 1: caller injects unrelated verified-CT classify_intensity_calibration("CT", "HU", manufacturer="SIEMENS") -> MUST reject!
+    forged_hu = classify_intensity_calibration("CT", "HU", manufacturer="SIEMENS")
     assert forged_hu.intensity_unit == INTENSITY_UNIT_HU_CALIBRATED_CT
     with pytest.raises(ClinicImportError, match="F06"):
         dicom_geometry_qc_summary(qc, calibration=forged_hu)

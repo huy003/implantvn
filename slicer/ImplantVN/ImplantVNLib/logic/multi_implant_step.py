@@ -15,6 +15,14 @@ import numpy as np
 
 from ivn import frames, planner, real_setup, safety_link
 from ivn.bone_quality import reject_quantitative_density
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    PhiF06GuardError as _PhiF06GuardError,
+    _CONFUSABLE_MAP as _GUARD_CONFUSABLE_MAP,
+    _FORBIDDEN_UNICODE_CATS as _GUARD_FORBIDDEN_CATS,
+    _has_non_latin_script_letter as _guard_has_non_latin_letter,
+    validate_clean_identifier as _guard_validate_clean_identifier,
+)
 from ivn.bridge import (
     BridgeCollisionSettings,
     BridgeConnectorBiomechanics,
@@ -517,7 +525,7 @@ _SUM_PHI_PHONE_DOMESTIC_RES = (
 _SUM_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _SUM_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _SUM_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)(?:"
+    r"(?:^|[^\w]|_)(?:"
     r"patient(?:[\s_-]*(?:name|id))?"
     r"|b[eệ]nh[\s_-]*nh[aâ]n"
     r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
@@ -531,17 +539,17 @@ _SUM_PHI_PATIENT_MARKER_RE = re.compile(
 _SUM_PHI_USER_PATH_RE = re.compile(
     r"(?:"
     r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
-    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|(?<!\w)~[/\\][^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<!\w)[A-Za-z]:(?=$|[\s\"'])"
     r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
     r"|file:[/]{2,}[^\s\"']*"
     r")",
     re.IGNORECASE,
 )
 _SUM_PHI_PATH_TOKEN_RE = re.compile(
-    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    r"(?:[/\\]|(?<!\w)[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _SUM_FORBIDDEN_LITERAL_RE = re.compile(
@@ -550,6 +558,57 @@ _SUM_FORBIDDEN_LITERAL_RE = re.compile(
 )
 _SUM_PHI_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+_SUM_PHI_COLON_SLASH_MAP: Dict[int, str] = {
+    0x02D0: ":",
+    0x02F8: ":",
+    0x0589: ":",
+    0x05C3: ":",
+    0x1365: ":",
+    0x1366: ":",
+    0x1804: ":",
+    0x205A: ":",
+    0x205D: ":",
+    0x2236: ":",
+    0x2982: ":",
+    0x2AF6: ":",
+    0xA789: ":",
+    0xFE13: ":",
+    0xFE55: ":",
+    0xFF1A: ":",
+    0x2044: "/",
+    0x2215: "/",
+    0x29F8: "/",
+    0x2216: "\\",
+    0x29F5: "\\",
+    0x29F9: "\\",
+}
+_SUM_CONFUSABLE_MAP: Dict[int, int] = {
+    **_GUARD_CONFUSABLE_MAP,
+    **str.maketrans(
+        {
+            "\u019f": "O",
+            "\u0250": "a",
+            "\u0262": "G",
+            "\u0274": "N",
+            "\u028f": "Y",
+            "\u1d00": "A",
+            "\u1d04": "C",
+            "\u1d05": "D",
+            "\u1d07": "E",
+            "\u1d0a": "J",
+            "\u1d0b": "K",
+            "\u1d0c": "L",
+            "\u1d0d": "M",
+            "\u1d0f": "O",
+            "\u1d18": "P",
+            "\u1d1b": "T",
+            "\u1d1c": "U",
+            "\u1d20": "V",
+            "\u1d21": "W",
+            "\u1d22": "Z",
+        }
+    ),
 }
 
 
@@ -566,14 +625,20 @@ def _sum_looks_like_compact_ts(run: str) -> bool:
     return True
 
 
+_SUM_EXTRA_DICOM_ALTS = "|".join(re.escape(t.lower()) for t in sorted(_GUARD_DICOM_TAGS))
 _SUM_PHI_COMPACT_RE = re.compile(
-    r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+    r"(?:"
+    + _SUM_EXTRA_DICOM_ALTS
+    + r"|patient|mrn|dob|birthdate|birthtime|dateofbirth|"
+    r"fullname|firstname|lastname|givenname|familyname|surname|nationalid|passport|"
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
-    r"requestedprocedureid|admissionid|"
+    r"operatorsname|operatorname|deviceserialnumber|"
+    r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+    r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
-    r"sodienthoai|dienthoai|diachi|bhyt|"
+    r"sodienthoai|dienthoai|diachi|cancuoc|chungminh|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
     re.ASCII,
 )
@@ -583,12 +648,16 @@ _SUM_PHI_DATE_RE = re.compile(
     re.ASCII,
 )
 _SUM_DICOM_TAG_RE = re.compile(
-    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040|0042)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
     re.IGNORECASE | re.ASCII,
 )
 _SUM_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
+    r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|"
+    r"matdodinhluong|donvihu|giatrihu|chisohu|"
     r"density[0-9]+|"
+    r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
     r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
@@ -597,23 +666,38 @@ _SUM_F06_COMPACT_RE = re.compile(
 )
 _SUM_F06_FOLDED_RE = re.compile(
     r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])"
+    r"|(?:^|[^A-Za-z0-9])xam[-_.\s]*[0-9]+"
     r"|(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
 )
 
 
+def _sum_fold_unicode_digits(text: str) -> str:
+    out: List[str] = []
+    for ch in text:
+        if not ch.isascii() and unicodedata.category(ch) == "Nd":
+            out.append(str(unicodedata.decimal(ch)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _sum_fold_ascii(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
-    nfkc = nfkc.translate(_SUM_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
+    mapped = text.translate(_SUM_CONFUSABLE_MAP).translate(_SUM_PHI_COLON_SLASH_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mc", "Me"))
+    nfkc = _sum_fold_unicode_digits(nfkc)
+    nfkc = nfkc.translate(_SUM_PHI_DASH_MAP).translate(_SUM_PHI_COLON_SLASH_MAP).replace("đ", "d").replace("Đ", "D")
     nfd = unicodedata.normalize("NFD", nfkc)
-    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")).replace("đ", "d").replace("Đ", "D")
 
 
 def _sum_phi_kind(text: str) -> Optional[str]:
-    cleaned = unicodedata.normalize("NFKC", text)
+    mapped = text.translate(_SUM_CONFUSABLE_MAP).translate(_SUM_PHI_COLON_SLASH_MAP)
+    cleaned = unicodedata.normalize("NFKC", mapped)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-    cleaned = cleaned.translate(_SUM_PHI_DASH_MAP)
+    cleaned = _sum_fold_unicode_digits(cleaned)
+    cleaned = cleaned.translate(_SUM_PHI_DASH_MAP).translate(_SUM_PHI_COLON_SLASH_MAP)
     if _SUM_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "patient_marker"
     ascii_folded = _sum_fold_ascii(text)
@@ -630,10 +714,8 @@ def _sum_phi_kind(text: str) -> Optional[str]:
         return "user_path"
     if _SUM_PHI_PATH_TOKEN_RE.search(cleaned):
         return "path_token"
-    for m in _SUM_PHI_EMAIL_RE.finditer(cleaned):
-        dom = m.group("dom")
-        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
-            return "email"
+    if _SUM_PHI_EMAIL_RE.search(cleaned) or _SUM_PHI_EMAIL_RE.search(ascii_folded):
+        return "email"
     for rx in _SUM_PHI_MASK_RES:
         cleaned = rx.sub(" ", cleaned)
     if any(rx.search(cleaned) for rx in _SUM_PHI_PHONE_CONTIGUOUS_RES):
@@ -663,14 +745,16 @@ def _sum_validate_plain_id(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} must be an exact plain str")
     if not value.strip() or len(value) > 128:
         raise ValueError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError(f"{field_name} contains disallowed control characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _GUARD_FORBIDDEN_CATS for ch in value):
+        raise ValueError(f"{field_name} contains disallowed control or format characters")
     if any(ch in value for ch in ('"', "'", "=")):
         raise ValueError(f"{field_name} contains disallowed delimiter characters")
     phi_kind = _sum_phi_kind(value)
     if phi_kind is not None:
         raise ValueError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
-    norm = unicodedata.normalize("NFKC", value)
+    norm = unicodedata.normalize("NFKC", value.translate(_SUM_CONFUSABLE_MAP))
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _GUARD_FORBIDDEN_CATS for ch in norm):
+        raise ValueError(f"{field_name} contains disallowed control or format characters")
     if _SUM_FORBIDDEN_LITERAL_RE.search(norm):
         raise ValueError(f"{field_name} contains forbidden literal token")
     ascii_folded = _sum_fold_ascii(value)
@@ -679,8 +763,39 @@ def _sum_validate_plain_id(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label")
     try:
         reject_quantitative_density(value, _path=field_name)
+        reject_quantitative_density(ascii_folded, _path=field_name)
     except Exception:
         raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label") from None
+    raw_nfkc = unicodedata.normalize("NFKC", value)
+    raw_nfd = unicodedata.normalize("NFD", raw_nfkc)
+    raw_folded = "".join(
+        ch for ch in raw_nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")
+    ).replace("đ", "d").replace("Đ", "D")
+    if (
+        _guard_has_non_latin_letter(value)
+        or _guard_has_non_latin_letter(raw_nfkc)
+        or any(unicodedata.category(ch).startswith("L") and not ch.isascii() for ch in raw_folded)
+    ):
+        raise ValueError(f"{field_name} rejected: disallowed non-ASCII Unicode letter or homoglyph")
+    if any(unicodedata.category(ch) == "Nd" and not ch.isascii() for ch in value) or any(
+        unicodedata.category(ch).startswith("N") and not ch.isascii() for ch in raw_nfkc
+    ):
+        raise ValueError(f"{field_name} rejected: disallowed non-ASCII Unicode digit or numeric character")
+    if any(ord(ch) in _SUM_PHI_COLON_SLASH_MAP for ch in value) or any(
+        ord(ch) in _SUM_PHI_COLON_SLASH_MAP for ch in raw_nfkc
+    ):
+        raise ValueError(f"{field_name} rejected: disallowed Unicode delimiter homoglyph")
+    try:
+        _guard_validate_clean_identifier(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise ValueError(f"{field_name} rejected: suspected PHI, path, or disallowed label") from None
     return value
 
 

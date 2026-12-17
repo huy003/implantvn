@@ -1,0 +1,30 @@
+VERDICT: PASS
+Audited Commit SHA: 3f4e0f3c
+P0: 0 | P1: 0 | P2: 0 | P3: 1
+
+**Ready to merge.** Commit `3f4e0f3c` (`team/V2-144` R3) cleanly closes all 3 `AUDIT_V2144R` findings (1 P1 + 2 P2) across both Python 3.14.6 and headless PythonSlicer 3.9.10 with zero edits to `tests/contracts/`, `ivn/phi_f06_guard.py`, or `ivn/review.py`, and zero regressions in 360° rim, buccal wall, papilla, or SE(3) geometry controls.
+
+## Closure Verification of `AUDIT_V2144R` Findings
+
+| Prior Finding | Status | Independent Verification (Python 3.14.6 & Headless PythonSlicer 3.9.10) |
+|---|---|---|
+| **P1** Overfit local F06/DICOM guard (`ivn/papilla_platform_qc.py:171-203`, `slicer/ImplantVN/ImplantVNLib/logic/papilla_platform_step.py:40,144-156`) | **Closed** (1 P3 residual) | Generalized `_LOCAL_COMPOUND_MARKER` + `_LOCAL_ID_MARKER` with immutable def-time `.search`/`unicodedata.normalize` bindings reject all required HU/DICOM vectors (`jawhu_850`, `jawhu`, `jawhu=850`, `cresthu_850`, `ridgehu_850`, `archhu_850`, `toothhu_850`, `maxillahu_850`, `mandiblehu_850`, `0x0002\|0x0003`, `0x3006,0x0024`, `(0002,0003)`, `(3006,0024)`, `0002,0003`, `3006,0024`, `sitehu_850`, `d1bone`..`d5bone`, plus `JAWHU_850`/`JawHu_850`/`jawHU_850`/`jaw_hu_850`) with zero echo across `case_tag`, `case_id`, `site_id`, `tooth_id`, and `pair_contacts_lps` keys, even when `_LOCAL_COMPOUND_MARKER`, `_LOCAL_ID_MARKER`, `_has_local_id_marker`, and `unicodedata.normalize` are monkeypatched. All 11 clean Vietnamese/clinical controls (`khu_1`, `thu_2`, `phu_1`, `nhu_1`, `Răng-46`, `Vị-trí-11`, `Hàm-dưới-ca-01`, `Ca-cấy-ghép-36`, `BS-Ái-01`, `ARCH-U1`, `exam_123`) pass across all 5 boundaries. |
+| **P2-1** `#134` `ReviewGraph` nonce & container consistency (`slicer/ImplantVN/ImplantVNLib/logic/papilla_platform_step.py:216-389`) | **Closed** | Empty, populated (`add`/`transition`), and `copy.deepcopy` `ReviewGraph` instances pass read-only with zero mutation (`_slotnames(cls)` pre-populated before pinning `MappingProxyType` namespaces; non-builtin MRO only, Py3.9.10 `list.__getattribute__`-safe). Non-hex/uppercase/whitespace/`EvilStr` `_graph_nonce`, desynced `list.__len__(logs) != list.__len__(events)`, non-`dict` or `EvilStr`-keyed log/event entries, `g.a` key != `Artifact.id`, malformed `_artifact_specs`/`_version_bump_ns`/`_retired_decision_seals`/`_chain_bindings`/`logs.__dict__`, and class mutations on `ReviewGraph`/`Artifact`/`_AuditLogList` are all rejected with 0 untrusted callbacks. |
+| **P2-2** Mutable `hmac`/`os` provenance globals (`ivn/papilla_platform_qc.py:72,83-85,707-732,2270-2280`) | **Closed** | Private import-time bindings (`_HMAC_NEW`, `_HMAC_COMPARE_DIGEST`, `_SHA256`, `_OS_GETPID`, `_PROVENANCE_PAYLOAD`, `_report_seal`, `_verify_provenance`) defeat simultaneous monkeypatching of `hmac.compare_digest`, `hmac.new`, `os.getpid`, `hashlib.sha256`, and `PapillaPlatformQC.validate`: forged `object.__new__` reports are rejected while legitimate reports continue to pass. |
+
+## Remaining Findings
+
+1. **P3 (non-blocking) — TitleCase glued HU compound edge case in `_LOCAL_COMPOUND_MARKER`.**
+   - Location: `ivn/papilla_platform_qc.py:172-174`.
+   - Detail: Because `_LOCAL_COMPOUND_MARKER` matches lowercase-only `[a-z]{2,}(?:hu|gv)` under `(?-i:...)`, TitleCase glued compounds with lowercase `hu` (e.g., `Jawhu_850`, `Cresthu_850`, `Maxillahu_850`) pass both canonical `ivn.phi_f06_guard` and `_has_local_id_marker` (`phi_free=True`), whereas lowercase (`jawhu_850`), uppercase (`JAWHU_850`), CamelCase (`JawHu_850`, `jawHU_850`), and separated (`jaw_hu_850`) variants are all rejected.
+   - Optional follow-up: Allow an initial capital in the prefix (`(?:[A-Z][a-z]+|[a-z]{2,})`) while preserving clean Vietnamese exclusions, or address centrally in `ivn.phi_f06_guard`.
+
+## Verification Record
+
+- **Worktree & scope**: `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V2144` (HEAD `beeb6608`, audited R3 commit `3f4e0f3c`; `AUDIT_V2144.md` & `AUDIT_V2144R.md` preserved). `git diff --name-only main..3f4e0f3c` shows 4 files (`ivn/papilla_platform_qc.py`, `slicer/ImplantVN/ImplantVNLib/logic/papilla_platform_step.py`, `tests/test_v2_144_papilla_and_crestal_platform_qc.py`, `outputs/agent_mailbox/to_claude/V2-144_DONE.md`) with **0 edits** to `tests/contracts/`, `ivn/phi_f06_guard.py`, or `ivn/review.py`, and **0 geometry changes** in `567f49e2..3f4e0f3c`.
+- **Runtime env**: `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1`, `IMPLANTVN_DEMO_BUNDLE_DIR` and `IVN_EXTERNAL_SAMPLES_DIR` -> `/Users/dinhphuhuy/Desktop/implant/implantvn/outputs/demo_bundles`; both runtimes resolved `ivn`, `ivn.papilla_platform_qc`, and `papilla_platform_step` inside `AUDIT-V2144`.
+- **`.venv` Python 3.14.6**: `pytest -q -n 1 --tb=short -p no:cacheprovider tests/test_v2_144_papilla_and_crestal_platform_qc.py` -> **174 passed in 14.76s** (0 skips).
+- **Headless `PythonSlicer` 3.9.10** (cached Py3.9 pytest 8.4.2 on `PYTHONPATH`, zero installs): `pytest -q -o addopts="" --tb=short -p no:cacheprovider tests/test_v2_144_papilla_and_crestal_platform_qc.py` -> **174 passed in 33.00s** (0 skips).
+- **Adversarial & regression probes (both runtimes)**: P1 required bad tokens + monkeypatch immutability + 11 VN controls across all 5 boundaries PASS; P2-1 `#134 ReviewGraph` 0-callback rejection + deepcopy + Py3.9 safety PASS; P2-2 provenance forgery under monkeypatched `hmac`/`os`/`hashlib`/`.validate()` rejected; geometry spot checks (120° rim gap -> `UNKNOWN`/`NO_CRESTAL_BONE_OVERLAP`, missing/6 mm inter-implant contact -> `UNKNOWN`/`FAIL`, SE(3) 1000 mm transform max drift `7.11e-15 mm < 1e-11 mm`) PASS.
+- **Static & WP gates**: Python 3.9 AST parse OK on all 3 changed `.py` files; `check_portability.py ivn slicer scripts` (0 violations); `check_windows_readiness.py ivn slicer scripts` (330 files, 0 findings); `check_wp_gate.py --wp V2-144 --base main` (OK); `git diff --check main..3f4e0f3c` clean.
+- **Verification tier**: Synthetic analytical probes and local macOS headless demo IOS smoke only — no Slicer GUI, Windows workstation, segmented CBCT bone, or clinical validation.
