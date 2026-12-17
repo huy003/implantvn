@@ -431,11 +431,12 @@ from dataclasses import fields as _dqc_dc_fields
 from typing import List as _DqcList, Tuple as _DqcTuple
 
 _DQC_MAX_ABS_VAL: float = 1e100
-_DQC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+_DQC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
 
 DECIMATION_QC_FAILURE_REASONS = frozenset(
     {
         "HAUSDORFF_EXCEEDED",
+        "HAUSDORFF_UPPER_BOUND_UNVERIFIED",
         "RMS_EXCEEDED",
         "VOLUME_DRIFT_EXCEEDED",
         "VOLUME_DRIFT_UNVERIFIABLE",
@@ -572,6 +573,31 @@ def _dqc_prepare_mesh(raw_v: Any, raw_f: Any, label: str):
     euler = int(n_ref - n_edges + n_faces)
     is_closed = (n_boundary == 0) and (n_nm_edges == 0) and (n_nm_verts == 0) and (n_incons == 0)
 
+    # Sorted per-component Euler characteristics (detects handle swaps like (-2, 2) -> (0, 0) with identical total Euler)
+    if n_comp == 1:
+        component_eulers: _DqcTuple[int, ...] = (euler,)
+    elif is_closed:
+        edge_first_half = et.order[et.group_start]
+        edge_comp = comp_labels[edge_first_half // 3]
+        e_counts = np.bincount(edge_comp, minlength=n_comp)
+        comp_eulers_list: _DqcList[int] = []
+        for cid in range(n_comp):
+            fc = f_used[comp_labels == cid]
+            vc_cnt = int(len(np.unique(fc)))
+            comp_eulers_list.append(vc_cnt - int(e_counts[cid]) + int(len(fc)))
+        component_eulers = tuple(sorted(comp_eulers_list))
+    else:
+        comp_eulers_list = []
+        for cid in range(n_comp):
+            fc = f_used[comp_labels == cid]
+            vc_cnt = int(len(np.unique(fc)))
+            e_all = np.vstack((fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]))
+            e_min = np.minimum(e_all[:, 0], e_all[:, 1])
+            e_max = np.maximum(e_all[:, 0], e_all[:, 1])
+            ec_cnt = int(len(np.unique(e_min * (n_ref + 1) + e_max)))
+            comp_eulers_list.append(vc_cnt - ec_cnt + int(len(fc)))
+        component_eulers = tuple(sorted(comp_eulers_list))
+
     n_inv_comp = 0
     volume_mm3: Optional[float] = None
     if is_closed:
@@ -594,6 +620,7 @@ def _dqc_prepare_mesh(raw_v: Any, raw_f: Any, label: str):
         "ue": ue,
         "n_faces": n_faces,
         "euler": euler,
+        "component_eulers": component_eulers,
         "n_components": int(n_comp),
         "n_boundary_edges": n_boundary,
         "n_non_manifold_edges": n_nm_edges,
@@ -690,6 +717,317 @@ def _dqc_surface_samples(
     return samples
 
 
+class _DqcTargetSurface:
+    """Reusable radius-stratified exact point-to-triangle distance query structure."""
+
+    def __init__(self, v: np.ndarray, f: np.ndarray, *, knn: int = 8) -> None:
+        from scipy.spatial import cKDTree
+
+        self.a = v[f[:, 0]]
+        self.b = v[f[:, 1]]
+        self.c = v[f[:, 2]]
+        self.nt = int(len(self.a))
+        if self.nt == 0:
+            raise MeshDecimateError("lưới rỗng khi khởi tạo bộ tìm khoảng cách")
+        self.knn = int(knn)
+        self.cent = (self.a + self.b + self.c) / 3.0
+        self.rad = np.max(
+            np.stack(
+                [
+                    np.linalg.norm(self.a - self.cent, axis=1),
+                    np.linalg.norm(self.b - self.cent, axis=1),
+                    np.linalg.norm(self.c - self.cent, axis=1),
+                ],
+                axis=0,
+            ),
+            axis=0,
+        )
+        self.tri_lo = np.minimum(np.minimum(self.a, self.b), self.c)
+        self.tri_hi = np.maximum(np.maximum(self.a, self.b), self.c)
+        self.local_span = float(max(np.max(self.tri_hi - self.tri_lo), 1.0))
+        self.mesh_span = float(max(np.max(self.tri_hi.max(axis=0) - self.tri_lo.min(axis=0)), 1.0))
+        self.pad_eps = 1e-12 * max(1.0, self.mesh_span)
+        self.zero_tol2 = (1e-14 * self.local_span) ** 2
+
+        self.global_tree = None
+        self.buckets: _DqcList[Any] = []
+        if self.nt > 64:
+            self.global_tree = cKDTree(self.cent)
+            pos_rad = self.rad[self.rad > 0.0]
+            r_base = max(float(np.median(pos_rad)) if len(pos_rad) else 1e-6, 1e-12)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.maximum(self.rad / r_base, 1.0)
+                b_idx = np.floor(np.log2(ratio)).astype(np.int64)
+            b_idx = np.clip(b_idx, 0, 12)
+            for bid in sorted(np.unique(b_idx).tolist(), reverse=True):
+                ids = np.flatnonzero(b_idx == bid)
+                b_cent = self.cent[ids]
+                b_rad = self.rad[ids]
+                b_lo = self.tri_lo[ids]
+                b_hi = self.tri_hi[ids]
+                b_rmax = float(b_rad.max())
+                b_tree = cKDTree(b_cent) if len(ids) > 512 else None
+                self.buckets.append((ids, b_cent, b_rad, b_lo, b_hi, b_rmax, b_tree))
+
+    def distances(self, points: np.ndarray) -> np.ndarray:
+        """100% vectorized exact point-to-triangle unsigned distance (zero Python per-pair loops)."""
+        from ivn.mesh_offset import _point_tri_dist2
+
+        n_pts = int(len(points))
+        if n_pts == 0:
+            raise MeshDecimateError("tập mẫu rỗng khi tính khoảng cách")
+        a, b, c, nt = self.a, self.b, self.c, self.nt
+
+        if nt <= 64 and n_pts * nt <= 200_000:
+            qi = np.repeat(np.arange(n_pts, dtype=np.int64), nt)
+            ti = np.tile(np.arange(nt, dtype=np.int64), n_pts)
+            d2 = _point_tri_dist2(points[qi], a[ti], b[ti], c[ti]).reshape(n_pts, nt)
+            return np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+
+        if self.global_tree is None:
+            from scipy.spatial import cKDTree
+
+            self.global_tree = cKDTree(self.cent)
+            self.buckets = [
+                (
+                    np.arange(nt, dtype=np.int64),
+                    self.cent,
+                    self.rad,
+                    self.tri_lo,
+                    self.tri_hi,
+                    float(self.rad.max()),
+                    None,
+                )
+            ]
+
+        k_glob = min(self.knn, nt)
+        pad_eps = self.pad_eps
+        zero_tol2 = self.zero_tol2
+        out_d = np.empty(n_pts, dtype=np.float64)
+        step = 10_000
+
+        for s0 in range(0, n_pts, step):
+            p = points[s0 : s0 + step]
+            m_p = int(len(p))
+            best2 = np.full(m_p, np.inf, dtype=np.float64)
+
+            _, nn = self.global_tree.query(p, k=k_glob)
+            nn = np.asarray(nn, dtype=np.int64).reshape(m_p, k_glob)
+            for j in range(k_glob):
+                t = nn[:, j]
+                best2 = np.minimum(best2, _point_tri_dist2(p, a[t], b[t], c[t]))
+
+            active = np.flatnonzero(best2 > zero_tol2)
+            if len(active) > 0:
+                for ids, _b_cent, _b_rad, b_lo, b_hi, _b_rmax, b_tree in self.buckets:
+                    if b_tree is not None and len(ids) == nt:
+                        continue
+                    pa = p[active]
+                    if b_tree is None:
+                        ub_a = np.sqrt(best2[active])
+                        sub_step = 2048
+                        for a0 in range(0, len(active), sub_step):
+                            pa_s = pa[a0 : a0 + sub_step]
+                            act_s = active[a0 : a0 + sub_step]
+                            pad = ub_a[a0 : a0 + sub_step, None, None] + pad_eps
+                            in_box = np.all(
+                                (pa_s[:, None, :] >= b_lo[None, :, :] - pad)
+                                & (pa_s[:, None, :] <= b_hi[None, :, :] + pad),
+                                axis=2,
+                            )
+                            if bool(np.any(in_box)):
+                                qi_loc, loc_j = np.nonzero(in_box)
+                                ti = ids[loc_j]
+                                d2 = _point_tri_dist2(pa_s[qi_loc], a[ti], b[ti], c[ti])
+                                np.minimum.at(best2, act_s[qi_loc], d2)
+                    else:
+                        k_b = min(self.knn, len(ids))
+                        _, b_nn = b_tree.query(pa, k=k_b)
+                        b_nn = np.asarray(b_nn, dtype=np.int64).reshape(len(active), k_b)
+                        b_best = best2[active]
+                        for j in range(k_b):
+                            t = ids[b_nn[:, j]]
+                            b_best = np.minimum(b_best, _point_tri_dist2(pa, a[t], b[t], c[t]))
+                        best2[active] = b_best
+                    active = np.flatnonzero(best2 > zero_tol2)
+                    if len(active) == 0:
+                        break
+
+            for ids, _b_cent, _b_rad, b_lo, b_hi, b_rmax, b_tree in self.buckets:
+                if b_tree is None:
+                    continue
+                active = np.flatnonzero(best2 > zero_tol2)
+                if len(active) == 0:
+                    break
+                pa = p[active]
+                ub = np.sqrt(best2[active])
+                cand = b_tree.query_ball_point(pa, r=ub + b_rmax + pad_eps, return_sorted=False)
+                lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(active))
+                if int(lens.sum()) == 0:
+                    continue
+                qi_loc = np.repeat(np.arange(len(active), dtype=np.int64), lens)
+                loc_j = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand if len(x)])
+                pad_q = ub[qi_loc, None] + pad_eps
+                keep = np.all(
+                    (pa[qi_loc] >= b_lo[loc_j] - pad_q) & (pa[qi_loc] <= b_hi[loc_j] + pad_q),
+                    axis=1,
+                )
+                if not bool(np.any(keep)):
+                    continue
+                qi_loc = qi_loc[keep]
+                ti = ids[loc_j[keep]]
+                chunk_lim = 500_000
+                for c0 in range(0, len(qi_loc), chunk_lim):
+                    qc = qi_loc[c0 : c0 + chunk_lim]
+                    tc = ti[c0 : c0 + chunk_lim]
+                    d2 = _point_tri_dist2(pa[qc], a[tc], b[tc], c[tc])
+                    np.minimum.at(best2, active[qc], d2)
+
+            out_d[s0 : s0 + step] = np.sqrt(np.maximum(best2, 0.0))
+        return out_d
+
+    def distances_with_nearest(self, points: np.ndarray) -> _DqcTuple[np.ndarray, np.ndarray]:
+        from ivn.mesh_offset import _point_tri_dist2
+
+        n_pts = int(len(points))
+        if n_pts == 0:
+            raise MeshDecimateError("tập mẫu rỗng khi tính khoảng cách")
+        a, b, c, nt = self.a, self.b, self.c, self.nt
+
+        if nt <= 64 and n_pts * nt <= 200_000:
+            qi = np.repeat(np.arange(n_pts, dtype=np.int64), nt)
+            ti = np.tile(np.arange(nt, dtype=np.int64), n_pts)
+            d2 = _point_tri_dist2(points[qi], a[ti], b[ti], c[ti]).reshape(n_pts, nt)
+            best_tid = np.argmin(d2, axis=1).astype(np.int64, copy=False)
+            best_d2 = d2[np.arange(n_pts, dtype=np.int64), best_tid]
+            return np.sqrt(np.maximum(best_d2, 0.0)), best_tid
+
+        if self.global_tree is None:
+            from scipy.spatial import cKDTree
+
+            self.global_tree = cKDTree(self.cent)
+            self.buckets = [
+                (
+                    np.arange(nt, dtype=np.int64),
+                    self.cent,
+                    self.rad,
+                    self.tri_lo,
+                    self.tri_hi,
+                    float(self.rad.max()),
+                    None,
+                )
+            ]
+
+        k_glob = min(self.knn, nt)
+        pad_eps = self.pad_eps
+        zero_tol2 = self.zero_tol2
+        out_d = np.empty(n_pts, dtype=np.float64)
+        out_tid = np.empty(n_pts, dtype=np.int64)
+        step = 10_000
+
+        for s0 in range(0, n_pts, step):
+            p = points[s0 : s0 + step]
+            m_p = int(len(p))
+            best2 = np.full(m_p, np.inf, dtype=np.float64)
+            best_tid = np.zeros(m_p, dtype=np.int64)
+
+            _, nn = self.global_tree.query(p, k=k_glob)
+            nn = np.asarray(nn, dtype=np.int64).reshape(m_p, k_glob)
+            for j in range(k_glob):
+                t = nn[:, j]
+                cand_d2 = _point_tri_dist2(p, a[t], b[t], c[t])
+                imp = cand_d2 < best2
+                if bool(np.any(imp)):
+                    best2[imp] = cand_d2[imp]
+                    best_tid[imp] = t[imp]
+
+            active = np.flatnonzero(best2 > zero_tol2)
+            if len(active) > 0:
+                for ids, _b_cent, _b_rad, b_lo, b_hi, _b_rmax, b_tree in self.buckets:
+                    if b_tree is not None and len(ids) == nt:
+                        continue
+                    pa = p[active]
+                    if b_tree is None:
+                        ub_a = np.sqrt(best2[active])
+                        pad = ub_a[:, None, None] + pad_eps
+                        in_box = np.all(
+                            (pa[:, None, :] >= b_lo[None, :, :] - pad)
+                            & (pa[:, None, :] <= b_hi[None, :, :] + pad),
+                            axis=2,
+                        )
+                        if bool(np.any(in_box)):
+                            qi_loc, loc_j = np.nonzero(in_box)
+                            ti = ids[loc_j]
+                            d2 = _point_tri_dist2(pa[qi_loc], a[ti], b[ti], c[ti])
+                            imp = d2 < best2[active[qi_loc]]
+                            if bool(np.any(imp)):
+                                for q_i, t_i, v2 in zip(
+                                    active[qi_loc[imp]].tolist(), ti[imp].tolist(), d2[imp].tolist()
+                                ):
+                                    if v2 < best2[q_i]:
+                                        best2[q_i] = v2
+                                        best_tid[q_i] = t_i
+                    else:
+                        k_b = min(self.knn, len(ids))
+                        _, b_nn = b_tree.query(pa, k=k_b)
+                        b_nn = np.asarray(b_nn, dtype=np.int64).reshape(len(active), k_b)
+                        b_best = best2[active]
+                        b_tid = best_tid[active]
+                        for j in range(k_b):
+                            t = ids[b_nn[:, j]]
+                            cand_d2 = _point_tri_dist2(pa, a[t], b[t], c[t])
+                            imp = cand_d2 < b_best
+                            if bool(np.any(imp)):
+                                b_best[imp] = cand_d2[imp]
+                                b_tid[imp] = t[imp]
+                        best2[active] = b_best
+                        best_tid[active] = b_tid
+                    active = np.flatnonzero(best2 > zero_tol2)
+                    if len(active) == 0:
+                        break
+
+            for ids, _b_cent, _b_rad, b_lo, b_hi, b_rmax, b_tree in self.buckets:
+                if b_tree is None:
+                    continue
+                active = np.flatnonzero(best2 > zero_tol2)
+                if len(active) == 0:
+                    break
+                pa = p[active]
+                ub = np.sqrt(best2[active])
+                cand = b_tree.query_ball_point(pa, r=ub + b_rmax + pad_eps, return_sorted=False)
+                lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(active))
+                if int(lens.sum()) == 0:
+                    continue
+                qi_loc = np.repeat(np.arange(len(active), dtype=np.int64), lens)
+                loc_j = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand if len(x)])
+                pad_q = ub[qi_loc, None] + pad_eps
+                keep = np.all(
+                    (pa[qi_loc] >= b_lo[loc_j] - pad_q) & (pa[qi_loc] <= b_hi[loc_j] + pad_q),
+                    axis=1,
+                )
+                if not bool(np.any(keep)):
+                    continue
+                qi_loc = qi_loc[keep]
+                ti = ids[loc_j[keep]]
+                chunk_lim = 500_000
+                for c0 in range(0, len(qi_loc), chunk_lim):
+                    qc = qi_loc[c0 : c0 + chunk_lim]
+                    tc = ti[c0 : c0 + chunk_lim]
+                    d2 = _point_tri_dist2(pa[qc], a[tc], b[tc], c[tc])
+                    imp = d2 < best2[active[qc]]
+                    if bool(np.any(imp)):
+                        for q_i, t_i, v2 in zip(
+                            active[qc[imp]].tolist(), tc[imp].tolist(), d2[imp].tolist()
+                        ):
+                            if v2 < best2[q_i]:
+                                best2[q_i] = v2
+                                best_tid[q_i] = t_i
+
+            out_d[s0 : s0 + step] = np.sqrt(np.maximum(best2, 0.0))
+            out_tid[s0 : s0 + step] = best_tid
+        return out_d, out_tid
+
+
 def _dqc_exact_unsigned_distances(v: np.ndarray, f: np.ndarray, points: np.ndarray, *, knn: int = 8) -> np.ndarray:
     """Exact point-to-triangle unsigned distance using radius-stratified cKDTree buckets.
 
@@ -697,148 +1035,218 @@ def _dqc_exact_unsigned_distances(v: np.ndarray, f: np.ndarray, points: np.ndarr
     stratifying triangles by circumradius prevents a few large flat-cap triangles from inflating
     the KDTree ball-search radius across tens of thousands of fine dental triangles.
     """
-    from scipy.spatial import cKDTree
+    return _DqcTargetSurface(v, f, knn=knn).distances(points)
 
+
+_DQC_BNB_MAX_SPLITS: int = 24_000
+_DQC_BNB_REFINE_SPLITS: int = 4_096
+_DQC_BNB_BATCH_SIZE: int = 256
+
+
+def _dqc_bnb_hausdorff_direction(
+    src_v: np.ndarray,
+    src_f: np.ndarray,
+    target: _DqcTargetSurface,
+    *,
+    init_lb: float,
+    max_hausdorff_mm: float,
+    init_face_cent_d: Optional[np.ndarray] = None,
+    max_splits: int = _DQC_BNB_MAX_SPLITS,
+    refine_splits_budget: int = _DQC_BNB_REFINE_SPLITS,
+    batch_size: int = _DQC_BNB_BATCH_SIZE,
+) -> _DqcTuple[float, float, bool]:
+    """Exact branch-and-bound longest-edge triangle bisection certifying ``sup_{x in src} d(x, target)``.
+
+    Uses two exact mathematical upper bounds on every triangle ``T = (a, b, c)``:
+    1. 1-Lipschitz ball bound centered at ``p_ball`` (whichever of centroid or longest-edge midpoint
+       minimizes covering radius ``r <= L_max / sqrt(3)``): ``d(p_ball, target) + r``.
+    2. Single-triangle convexity bound: for the nearest target triangle ``Q`` to ``p_ball``,
+       since ``x -> d(x, Q)`` is convex, ``sup_{x in T} d(x, target) <= max(d(a,Q), d(b,Q), d(c,Q))``.
+
+    Longest-edge bisection halves aspect ratios on skinny/coarse triangles and converges exponentially
+    faster than 1-to-4 splitting while remaining 100% deterministic under SE(3) 1000 mm transforms.
+    """
     from ivn.mesh_offset import _point_tri_dist2
 
-    a = v[f[:, 0]]
-    b = v[f[:, 1]]
-    c = v[f[:, 2]]
-    cent = (a + b + c) / 3.0
-    rad = np.max(
-        np.stack(
-            [
-                np.linalg.norm(a - cent, axis=1),
-                np.linalg.norm(b - cent, axis=1),
-                np.linalg.norm(c - cent, axis=1),
-            ],
+    ta = src_v[src_f[:, 0]]
+    tb = src_v[src_f[:, 1]]
+    tc = src_v[src_f[:, 2]]
+    ub_scale = max(1.0, float(target.mesh_span), float(max_hausdorff_mm))
+
+    def _ball_center_and_longest_edge(a_arr: np.ndarray, b_arr: np.ndarray, c_arr: np.ndarray):
+        l01 = np.linalg.norm(b_arr - a_arr, axis=1)
+        l12 = np.linalg.norm(c_arr - b_arr, axis=1)
+        l20 = np.linalg.norm(a_arr - c_arr, axis=1)
+        # Deterministic SE(3)-invariant longest-edge selection (first edge within 1e-9*max of longest)
+        lmax = np.maximum(np.maximum(l01, l12), l20)
+        tol = 1e-9 * np.maximum(lmax, 1e-30)
+        use01 = l01 >= lmax - tol
+        use12 = (~use01) & (l12 >= lmax - tol)
+
+        m01 = 0.5 * (a_arr + b_arr)
+        m12 = 0.5 * (b_arr + c_arr)
+        m20 = 0.5 * (c_arr + a_arr)
+        m_long = np.where(use01[:, None], m01, np.where(use12[:, None], m12, m20))
+        opp = np.where(use01[:, None], c_arr, np.where(use12[:, None], a_arr, b_arr))
+        r_mid = np.maximum(0.5 * lmax, np.linalg.norm(opp - m_long, axis=1))
+
+        cent = (a_arr + b_arr + c_arr) / 3.0
+        r_cent = np.max(
+            np.stack(
+                [
+                    np.linalg.norm(a_arr - cent, axis=1),
+                    np.linalg.norm(b_arr - cent, axis=1),
+                    np.linalg.norm(c_arr - cent, axis=1),
+                ],
+                axis=0,
+            ),
             axis=0,
-        ),
-        axis=0,
-    )
-    tri_lo = np.minimum(np.minimum(a, b), c)
-    tri_hi = np.maximum(np.maximum(a, b), c)
-    nt = len(a)
-    n_pts = len(points)
-    if nt == 0 or n_pts == 0:
-        raise MeshDecimateError("lưới hoặc tập mẫu rỗng khi tính khoảng cách")
+        )
+        pick_mid = r_mid + 1e-12 * ub_scale < r_cent
+        p_ball = np.where(pick_mid[:, None], m_long, cent)
+        r_ball = np.where(pick_mid, r_mid, r_cent)
+        return p_ball, r_ball, use01, use12, m_long
 
-    # Small mesh fast-path: exact vectorized evaluation
-    if nt <= 64 and n_pts * nt <= 200_000:
-        qi = np.repeat(np.arange(n_pts, dtype=np.int64), nt)
-        ti = np.tile(np.arange(nt, dtype=np.int64), n_pts)
-        d2 = _point_tri_dist2(points[qi], a[ti], b[ti], c[ti]).reshape(n_pts, nt)
-        return np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+    def _eval_batch(a_arr: np.ndarray, b_arr: np.ndarray, c_arr: np.ndarray, cur_cutoff: float):
+        p_ball, r_ball, _u01, _u12, _ml = _ball_center_and_longest_edge(a_arr, b_arr, c_arr)
+        d_b = target.distances(p_ball)
+        ub = d_b + r_ball
+        need_conv = np.flatnonzero(ub > cur_cutoff)
+        if len(need_conv) > 0:
+            _d_sub, tids = target.distances_with_nearest(p_ball[need_conv])
+            qa, qb, qc = target.a[tids], target.b[tids], target.c[tids]
+            da2 = _point_tri_dist2(a_arr[need_conv], qa, qb, qc)
+            db2 = _point_tri_dist2(b_arr[need_conv], qa, qb, qc)
+            dc2 = _point_tri_dist2(c_arr[need_conv], qa, qb, qc)
+            ub_conv = np.sqrt(np.maximum(np.maximum(np.maximum(da2, db2), dc2), 0.0))
+            ub[need_conv] = np.minimum(ub[need_conv], ub_conv)
+        return d_b, ub
 
-    # Build global centroid KDTree for fast initial upper bound ub(p)
-    global_tree = cKDTree(cent)
-    k_glob = min(int(knn), nt)
+    lb = float(init_lb)
+    cutoff0 = max_hausdorff_mm if lb <= max_hausdorff_mm else (lb + max(1e-4, 1e-3 * lb))
+    if init_face_cent_d is not None and len(init_face_cent_d) == len(ta):
+        # Fast Pass 0: reuse exact face-centroid distances already computed in the sample pass!
+        cent0 = (ta + tb + tc) / 3.0
+        r_cent0 = np.max(
+            np.stack(
+                [
+                    np.linalg.norm(ta - cent0, axis=1),
+                    np.linalg.norm(tb - cent0, axis=1),
+                    np.linalg.norm(tc - cent0, axis=1),
+                ],
+                axis=0,
+            ),
+            axis=0,
+        )
+        ub0 = init_face_cent_d + r_cent0
+        d0 = init_face_cent_d
+        uncert0 = np.flatnonzero(ub0 > cutoff0)
+        if len(uncert0) > 0:
+            d_sub, ub_sub = _eval_batch(ta[uncert0], tb[uncert0], tc[uncert0], cutoff0)
+            lb = max(lb, float(np.max(d_sub)))
+            ub0 = ub0.copy()
+            ub0[uncert0] = np.minimum(ub0[uncert0], ub_sub)
+    else:
+        d0, ub0 = _eval_batch(ta, tb, tc, cutoff0)
+    lb = max(lb, float(np.max(d0)))
+    max_pruned_ub = float(np.max(ub0)) if len(ub0) else 0.0
 
-    # Stratify triangles into power-of-2 radius buckets (largest first to tighten ub on flat caps!)
-    pos_rad = rad[rad > 0.0]
-    r_base = max(float(np.median(pos_rad)) if len(pos_rad) else 1e-6, 1e-12)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.maximum(rad / r_base, 1.0)
-        b_idx = np.floor(np.log2(ratio)).astype(np.int64)
-    b_idx = np.clip(b_idx, 0, 12)
-    buckets = []
-    for bid in sorted(np.unique(b_idx).tolist(), reverse=True):
-        ids = np.flatnonzero(b_idx == bid)
-        b_cent = cent[ids]
-        b_rad = rad[ids]
-        b_lo = tri_lo[ids]
-        b_hi = tri_hi[ids]
-        b_rmax = float(b_rad.max())
-        b_tree = cKDTree(b_cent) if len(ids) > 128 else None
-        buckets.append((ids, b_cent, b_rad, b_lo, b_hi, b_rmax, b_tree))
+    cutoff = max_hausdorff_mm if lb <= max_hausdorff_mm else (lb + max(1e-4, 1e-3 * lb))
+    keep0 = np.flatnonzero(ub0 > cutoff)
+    if len(keep0) == 0:
+        if lb > max_hausdorff_mm:
+            return lb, max(lb, max_pruned_ub), True
+        return lb, min(max_hausdorff_mm, max(lb, max_pruned_ub)), True
 
-    local_span = float(max(np.max(tri_hi - tri_lo), 1.0))
-    mesh_span = float(max(np.max(tri_hi.max(axis=0) - tri_lo.min(axis=0)), 1.0))
-    pad_eps = 1e-12 * max(1.0, mesh_span)
-    zero_tol2 = (1e-14 * local_span) ** 2
+    heap: _DqcList[Any] = []
+    seq = 0
+    pruned_mask = ub0 <= cutoff
+    max_pruned_ub = float(np.max(ub0[pruned_mask])) if bool(np.any(pruned_mask)) else lb
+    for i in keep0.tolist():
+        u_val = float(ub0[i])
+        heapq.heappush(heap, (-round(u_val / ub_scale, 7), seq, u_val, ta[i], tb[i], tc[i]))
+        seq += 1
 
-    out = np.empty(n_pts, dtype=np.float64)
-    step = 10_000
-    for s0 in range(0, n_pts, step):
-        p = points[s0 : s0 + step]
-        m_p = len(p)
-        best2 = np.full(m_p, np.inf, dtype=np.float64)
+    splits_done = 0
+    refine_done = 0
+    while heap and splits_done < max_splits:
+        in_fail_refine = lb > max_hausdorff_mm
+        cur_cut = (lb + max(1e-4, 1e-3 * lb)) if in_fail_refine else max_hausdorff_mm
+        if heap[0][2] <= cur_cut:
+            max_pruned_ub = max(max_pruned_ub, float(heap[0][2]))
+            heap.clear()
+            break
+        if in_fail_refine and refine_done >= refine_splits_budget:
+            break
 
-        # Pass 1a: fast global kNN (immediately achieves ~0 on unchanged surface samples!)
-        _, nn = global_tree.query(p, k=k_glob)
-        nn = np.asarray(nn, dtype=np.int64).reshape(m_p, k_glob)
-        for j in range(k_glob):
-            t = nn[:, j]
-            best2 = np.minimum(best2, _point_tri_dist2(p, a[t], b[t], c[t]))
-
-        # Pass 1b: tighten ub on coarse buckets FIRST (including <=128 big flat-cap buckets!)
-        active = np.flatnonzero(best2 > zero_tol2)
-        if len(active) > 0:
-            for ids, b_cent, b_rad, b_lo, b_hi, _b_rmax, b_tree in buckets:
-                if b_tree is not None and len(ids) == nt:
-                    continue
-                pa = p[active]
-                if b_tree is None:
-                    # Direct AABB-pruned check against <= 128 large triangles (e.g. flat caps!)
-                    ub_a = np.sqrt(best2[active])
-                    pad = ub_a[:, None, None] + pad_eps
-                    in_box = np.all(
-                        (pa[:, None, :] >= b_lo[None, :, :] - pad)
-                        & (pa[:, None, :] <= b_hi[None, :, :] + pad),
-                        axis=2,
-                    )
-                    if bool(np.any(in_box)):
-                        qi_loc, loc_j = np.nonzero(in_box)
-                        ti = ids[loc_j]
-                        d2 = _point_tri_dist2(pa[qi_loc], a[ti], b[ti], c[ti])
-                        np.minimum.at(best2, active[qi_loc], d2)
-                else:
-                    k_b = min(int(knn), len(ids))
-                    _, b_nn = b_tree.query(pa, k=k_b)
-                    b_nn = np.asarray(b_nn, dtype=np.int64).reshape(len(active), k_b)
-                    b_best = best2[active]
-                    for j in range(k_b):
-                        t = ids[b_nn[:, j]]
-                        b_best = np.minimum(b_best, _point_tri_dist2(pa, a[t], b[t], c[t]))
-                    best2[active] = b_best
-                active = np.flatnonzero(best2 > zero_tol2)
-                if len(active) == 0:
-                    break
-
-        # Pass 2: exact ball-search verification ONLY for remaining active points on indexed buckets
-        for ids, b_cent, b_rad, b_lo, b_hi, b_rmax, b_tree in buckets:
-            if b_tree is None:
-                continue  # Already exhaustively checked in Pass 1b!
-            active = np.flatnonzero(best2 > zero_tol2)
-            if len(active) == 0:
+        popped_a: _DqcList[np.ndarray] = []
+        popped_b: _DqcList[np.ndarray] = []
+        popped_c: _DqcList[np.ndarray] = []
+        lim = min(batch_size, max_splits - splits_done)
+        if in_fail_refine:
+            lim = min(lim, refine_splits_budget - refine_done)
+        while heap and len(popped_a) < lim:
+            if heap[0][2] <= cur_cut:
+                max_pruned_ub = max(max_pruned_ub, float(heap[0][2]))
+                heap.clear()
                 break
-            pa = p[active]
-            ub = np.sqrt(best2[active])
-            cand = b_tree.query_ball_point(pa, r=ub + b_rmax + pad_eps, return_sorted=False)
-            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(active))
-            tot = int(lens.sum())
-            if tot == 0:
-                continue
-            qi_loc = np.repeat(np.arange(len(active), dtype=np.int64), lens)
-            loc_j = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand if len(x)])
-            # Exact AABB + sphere prefilter before _point_tri_dist2
-            pad_q = ub[qi_loc, None] + pad_eps
-            keep = np.all(
-                (pa[qi_loc] >= b_lo[loc_j] - pad_q) & (pa[qi_loc] <= b_hi[loc_j] + pad_q),
-                axis=1,
-            )
-            if not bool(np.any(keep)):
-                continue
-            qi_loc = qi_loc[keep]
-            ti = ids[loc_j[keep]]
-            chunk_lim = 500_000
-            for c0 in range(0, len(qi_loc), chunk_lim):
-                qc = qi_loc[c0 : c0 + chunk_lim]
-                tc = ti[c0 : c0 + chunk_lim]
-                d2 = _point_tri_dist2(pa[qc], a[tc], b[tc], c[tc])
-                np.minimum.at(best2, active[qc], d2)
-        out[s0 : s0 + step] = np.sqrt(np.maximum(best2, 0.0))
-    return out
+            _, _, _, pa, pb, pc = heapq.heappop(heap)
+            popped_a.append(pa)
+            popped_b.append(pb)
+            popped_c.append(pc)
+        if not popped_a:
+            break
+
+        k_pop = len(popped_a)
+        splits_done += k_pop
+        if in_fail_refine:
+            refine_done += k_pop
+
+        a_p = np.asarray(popped_a, dtype=np.float64)
+        b_p = np.asarray(popped_b, dtype=np.float64)
+        c_p = np.asarray(popped_c, dtype=np.float64)
+        _pb, _rb, use01, use12, m_long = _ball_center_and_longest_edge(a_p, b_p, c_p)
+
+        # Evaluate exact distance at longest-edge midpoints (immediate boundary/edge witness!)
+        d_mids = target.distances(m_long)
+        lb = max(lb, float(np.max(d_mids)))
+
+        # Longest-edge bisection: 1 parent -> 2 children
+        c1_a = np.where(use01[:, None], a_p, np.where(use12[:, None], a_p, a_p))
+        c1_b = np.where(use01[:, None], m_long, np.where(use12[:, None], b_p, b_p))
+        c1_c = np.where(use01[:, None], c_p, np.where(use12[:, None], m_long, m_long))
+
+        c2_a = np.where(use01[:, None], m_long, np.where(use12[:, None], a_p, m_long))
+        c2_b = np.where(use01[:, None], b_p, np.where(use12[:, None], m_long, b_p))
+        c2_c = np.where(use01[:, None], c_p, np.where(use12[:, None], c_p, c_p))
+
+        ch_a = np.vstack((c1_a, c2_a))
+        ch_b = np.vstack((c1_b, c2_b))
+        ch_c = np.vstack((c1_c, c2_c))
+
+        next_cut = (lb + max(1e-4, 1e-3 * lb)) if (lb > max_hausdorff_mm) else max_hausdorff_mm
+        d_ch, ub_ch = _eval_batch(ch_a, ch_b, ch_c, next_cut)
+        lb = max(lb, float(np.max(d_ch)))
+
+        next_cut = (lb + max(1e-4, 1e-3 * lb)) if (lb > max_hausdorff_mm) else max_hausdorff_mm
+        pruned_ch = ub_ch <= next_cut
+        if bool(np.any(pruned_ch)):
+            max_pruned_ub = max(max_pruned_ub, float(np.max(ub_ch[pruned_ch])))
+        keep_ch = np.flatnonzero(~pruned_ch)
+        for i in keep_ch.tolist():
+            u_val = float(ub_ch[i])
+            heapq.heappush(heap, (-round(u_val / ub_scale, 7), seq, u_val, ch_a[i], ch_b[i], ch_c[i]))
+            seq += 1
+
+    if lb > max_hausdorff_mm:
+        top_rem = max((item[2] for item in heap), default=lb)
+        return lb, max(lb, float(top_rem)), True
+    if not heap:
+        return lb, min(max_hausdorff_mm, max(lb, max_pruned_ub)), True
+    top_ub = max(float(item[2]) for item in heap)
+    if top_ub <= max_hausdorff_mm:
+        return lb, min(max_hausdorff_mm, max(lb, top_ub, max_pruned_ub)), True
+    return lb, max(lb, top_ub), False
 
 
 def _dqc_expected_reasons(
@@ -855,10 +1263,13 @@ def _dqc_expected_reasons(
     max_volume_drift_pct: float,
     topology_preserved: bool,
     require_topology_preservation: bool,
+    hausdorff_verified: bool = True,
 ) -> _DqcTuple[str, ...]:
     reasons: _DqcList[str] = []
     if hausdorff_mm > max_hausdorff_mm:
         reasons.append("HAUSDORFF_EXCEEDED")
+    elif not hausdorff_verified:
+        reasons.append("HAUSDORFF_UPPER_BOUND_UNVERIFIED")
     if rms_mm > max_rms_mm:
         reasons.append("RMS_EXCEEDED")
     has_bad_sign = (
@@ -880,7 +1291,13 @@ def _dqc_expected_reasons(
 
 @dataclass(frozen=True)
 class DecimationDeviationQC:
-    """Self-verifying bidirectional surface-to-surface decimation fidelity & topology QC report."""
+    """Self-verifying bidirectional decimation fidelity & per-shell topology QC report.
+
+    ``hausdorff_mm`` is certified against ``max_hausdorff_mm`` via exact branch-and-bound
+    triangle subdivision (returning fail-closed ``UNKNOWN`` when budget exhausts before
+    certifying upper bound). ``rms_mm`` is the deterministic sampled surface RMS on the
+    intrinsic surface sample set (distinct from a continuous surface integral).
+    """
 
     orig_n_faces: int
     dec_n_faces: int
@@ -920,6 +1337,10 @@ class DecimationDeviationQC:
     status: str
     passed: bool
     failure_reasons: _DqcTuple[str, ...]
+    orig_component_eulers: _DqcTuple[int, ...] = ()
+    dec_component_eulers: _DqcTuple[int, ...] = ()
+    hausdorff_verified: bool = True
+    hausdorff_upper_bound_mm: Optional[float] = None
 
     def __post_init__(self) -> None:
         DecimationDeviationQC.validate(self)
@@ -1036,11 +1457,36 @@ class DecimationDeviationQC:
                 raise MeshDecimateError("DecimationDeviationQC: volume_drift_pct phải là None khi không tính được thể tích kín")
             v_drift = None
 
+        # Validate sorted per-component Euler characteristics (blocks handle swaps like (-2, 2) -> (0, 0)).
+        def _val_comp_eulers(raw_ce: Any, name: str, n_comp_val: int, nf_val: int, tot_euler: int, closed_flag: bool):
+            if type(raw_ce) is not tuple or len(raw_ce) != n_comp_val:
+                raise MeshDecimateError(f"DecimationDeviationQC: {name} phải là tuple có độ dài == n_components")
+            vals = tuple(
+                _dqc_int_scalar(c, f"{name}[{i}]", min_value=-3 * nf_val, max_value=4 * nf_val, exact_int=True)
+                for i, c in enumerate(raw_ce)
+            )
+            if list(vals) != sorted(vals):
+                raise MeshDecimateError(f"DecimationDeviationQC: {name} phải được sắp xếp tăng dần")
+            if closed_flag:
+                if sum(vals) != tot_euler:
+                    raise MeshDecimateError(f"DecimationDeviationQC: tổng {name} không khớp euler tổng")
+                if any(c > 2 or (c % 2 != 0) for c in vals):
+                    raise MeshDecimateError(f"DecimationDeviationQC: {name} vi phạm tính chẵn <= 2 của mặt kín định hướng")
+            return vals
+
+        o_comp_eulers = _val_comp_eulers(
+            self.orig_component_eulers, "orig_component_eulers", o_comp, orig_nf, o_euler, o_closed
+        )
+        d_comp_eulers = _val_comp_eulers(
+            self.dec_component_eulers, "dec_component_eulers", d_comp, dec_nf, d_euler, d_closed
+        )
+
         topo_pres = _dqc_bool_scalar(self.topology_preserved, "topology_preserved", exact_bool=True)
         req_topo = _dqc_bool_scalar(self.require_topology_preservation, "require_topology_preservation", exact_bool=True)
         exp_topo = (
             o_euler == d_euler
             and o_comp == d_comp
+            and o_comp_eulers == d_comp_eulers
             and o_bnd == d_bnd
             and o_nme == d_nme
             and o_nmv == d_nmv
@@ -1052,6 +1498,21 @@ class DecimationDeviationQC:
         max_h_thr = _dqc_real_scalar(self.max_hausdorff_mm, "max_hausdorff_mm", exact_float=True)
         max_r_thr = _dqc_real_scalar(self.max_rms_mm, "max_rms_mm", exact_float=True)
         max_v_thr = _dqc_real_scalar(self.max_volume_drift_pct, "max_volume_drift_pct", exact_float=True)
+
+        h_ver = _dqc_bool_scalar(self.hausdorff_verified, "hausdorff_verified", exact_bool=True)
+        if self.hausdorff_upper_bound_mm is None:
+            h_ub: Optional[float] = None
+        else:
+            h_ub = _dqc_real_scalar(self.hausdorff_upper_bound_mm, "hausdorff_upper_bound_mm", allow_zero=True, exact_float=True)
+            if h_ub + 1e-9 < haus:
+                raise MeshDecimateError("DecimationDeviationQC: hausdorff_upper_bound_mm nhỏ hơn hausdorff_mm đo được")
+        if not h_ver:
+            if haus > max_h_thr:
+                raise MeshDecimateError("DecimationDeviationQC: khi hausdorff_mm > max_hausdorff_mm thì FAIL đã được xác nhận")
+            if h_ub is None or h_ub <= max_h_thr:
+                raise MeshDecimateError("DecimationDeviationQC: hausdorff_verified=False yêu cầu hausdorff_upper_bound_mm > max_hausdorff_mm")
+        elif haus <= max_h_thr and h_ub is not None and h_ub > max_h_thr + 1e-12:
+            raise MeshDecimateError("DecimationDeviationQC: hausdorff_verified=True mâu thuẫn với hausdorff_upper_bound_mm > max_hausdorff_mm")
 
         exp_reasons = _dqc_expected_reasons(
             hausdorff_mm=haus,
@@ -1066,9 +1527,15 @@ class DecimationDeviationQC:
             max_volume_drift_pct=max_v_thr,
             topology_preserved=topo_pres,
             require_topology_preservation=req_topo,
+            hausdorff_verified=h_ver,
         )
         exp_passed = len(exp_reasons) == 0
-        exp_status = "PASS" if exp_passed else "FAIL"
+        if exp_passed:
+            exp_status = "PASS"
+        elif exp_reasons == ("HAUSDORFF_UPPER_BOUND_UNVERIFIED",):
+            exp_status = "UNKNOWN"
+        else:
+            exp_status = "FAIL"
 
         if type(self.failure_reasons) is not tuple:
             raise MeshDecimateError("DecimationDeviationQC: failure_reasons phải là tuple")
@@ -1134,8 +1601,10 @@ def evaluate_decimation_geometric_fidelity(
     dec_samples = _dqc_surface_samples(dv_rel, dec["f_used"], dec["ue"], target_step_mm=step_dec)
 
     try:
-        d_fwd = _dqc_exact_unsigned_distances(dv_rel, dec["f_used"], orig_samples)
-        d_bwd = _dqc_exact_unsigned_distances(ov_rel, orig["f_used"], dec_samples)
+        dec_surf = _DqcTargetSurface(dv_rel, dec["f_used"])
+        orig_surf = _DqcTargetSurface(ov_rel, orig["f_used"])
+        d_fwd = dec_surf.distances(orig_samples)
+        d_bwd = orig_surf.distances(dec_samples)
     except MeshDecimateError:
         raise
     except Exception as exc:
@@ -1147,17 +1616,50 @@ def evaluate_decimation_geometric_fidelity(
     with np.errstate(over="ignore", invalid="ignore"):
         d_fwd_sq = d_fwd * d_fwd
         d_bwd_sq = d_bwd * d_bwd
-        fwd_h = float(np.max(d_fwd))
-        bwd_h = float(np.max(d_bwd))
-        haus = max(fwd_h, bwd_h)
+        fwd_lb0 = float(np.max(d_fwd))
+        bwd_lb0 = float(np.max(d_bwd))
+        # Sampled surface RMS on the intrinsic sample set (distinct from continuous surface integral)
         fwd_rms = math.sqrt(_dqc_wrap_mesh_error(_pqc_safe_fsum, d_fwd_sq, "forward_rms_mm") / len(d_fwd))
         bwd_rms = math.sqrt(_dqc_wrap_mesh_error(_pqc_safe_fsum, d_bwd_sq, "backward_rms_mm") / len(d_bwd))
         rms = math.hypot(fwd_rms, bwd_rms) / math.sqrt(2.0)
 
+    # Exact bidirectional branch-and-bound triangle subdivision certifying continuous Hausdorff <= max_hausdorff_mm
+    n_ov = int(len(ov_rel))
+    n_of = int(len(orig["f_used"]))
+    n_dv = int(len(dv_rel))
+    n_df = int(len(dec["f_used"]))
+    try:
+        fwd_h, fwd_ub, fwd_ver = _dqc_bnb_hausdorff_direction(
+            ov_rel,
+            orig["f_used"],
+            dec_surf,
+            init_lb=fwd_lb0,
+            max_hausdorff_mm=max_h_thr,
+            init_face_cent_d=d_fwd[n_ov : n_ov + n_of],
+        )
+        bwd_h, bwd_ub, bwd_ver = _dqc_bnb_hausdorff_direction(
+            dv_rel,
+            dec["f_used"],
+            orig_surf,
+            init_lb=bwd_lb0,
+            max_hausdorff_mm=max_h_thr,
+            init_face_cent_d=d_bwd[n_dv : n_dv + n_df],
+        )
+    except MeshDecimateError:
+        raise
+    except Exception as exc:
+        raise MeshDecimateError(f"lỗi chứng nhận cận trên Hausdorff nhánh-cận: {exc}") from exc
+
+    haus = max(fwd_h, bwd_h)
+    haus_ub = max(fwd_ub, bwd_ub, haus)
+    haus_verified = True if haus > max_h_thr else (fwd_ver and bwd_ver)
+
     if not (
         math.isfinite(haus)
+        and math.isfinite(haus_ub)
         and math.isfinite(rms)
         and haus <= _DQC_MAX_ABS_VAL
+        and haus_ub <= _DQC_MAX_ABS_VAL
         and rms <= _DQC_MAX_ABS_VAL
     ):
         raise MeshDecimateError("chỉ số lệch Hausdorff/RMS vượt giới hạn số học")
@@ -1175,6 +1677,7 @@ def evaluate_decimation_geometric_fidelity(
     topo_preserved = (
         orig["euler"] == dec["euler"]
         and orig["n_components"] == dec["n_components"]
+        and orig["component_eulers"] == dec["component_eulers"]
         and orig["n_boundary_edges"] == dec["n_boundary_edges"]
         and orig["n_non_manifold_edges"] == dec["n_non_manifold_edges"]
         and orig["n_non_manifold_vertices"] == dec["n_non_manifold_vertices"]
@@ -1194,8 +1697,15 @@ def evaluate_decimation_geometric_fidelity(
         max_volume_drift_pct=max_v_thr,
         topology_preserved=topo_preserved,
         require_topology_preservation=req_topo,
+        hausdorff_verified=haus_verified,
     )
     passed = len(reasons) == 0
+    if passed:
+        qc_status = "PASS"
+    elif reasons == ("HAUSDORFF_UPPER_BOUND_UNVERIFIED",):
+        qc_status = "UNKNOWN"
+    else:
+        qc_status = "FAIL"
     return DecimationDeviationQC(
         orig_n_faces=orig["n_faces"],
         dec_n_faces=dec["n_faces"],
@@ -1232,9 +1742,13 @@ def evaluate_decimation_geometric_fidelity(
         max_hausdorff_mm=max_h_thr,
         max_rms_mm=max_r_thr,
         max_volume_drift_pct=max_v_thr,
-        status="PASS" if passed else "FAIL",
+        status=qc_status,
         passed=passed,
         failure_reasons=reasons,
+        orig_component_eulers=orig["component_eulers"],
+        dec_component_eulers=dec["component_eulers"],
+        hausdorff_verified=haus_verified,
+        hausdorff_upper_bound_mm=0.0 if haus_ub == 0.0 else float(haus_ub),
     )
 
 
