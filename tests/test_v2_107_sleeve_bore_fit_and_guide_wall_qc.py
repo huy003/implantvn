@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import unicodedata
 import warnings
 
 import numpy as np
@@ -346,12 +347,14 @@ def _real_bundle_smoke(case_name: str) -> None:
     gate = WorkflowGate()
     snap_before = (
         {k: (v.state, v.version) for k, v in gate.graph.a.items()},
-        copy.deepcopy(gate.graph.log),
+        copy.deepcopy(list(gate.graph.log)),
+        gate.graph.events(),
     )
     diag = sleeve_bore_fit_diagnostics([qc_pass, qc_slot], case_tag=case_name, review_graph=gate.graph)
     snap_after = (
         {k: (v.state, v.version) for k, v in gate.graph.a.items()},
-        copy.deepcopy(gate.graph.log),
+        copy.deepcopy(list(gate.graph.log)),
+        gate.graph.events(),
     )
     assert snap_after == snap_before
     assert diag["overall_status"] == "FAIL"
@@ -382,6 +385,33 @@ if __name__ == "__main__":
         d_ok = sleeve_bore_fit_diagnostics(qc_ok, case_tag="huấn_luyện_mô_hình")
         assert d_ok["overall_status"] == "PASS"
         assert json.loads(json.dumps(d_ok, allow_nan=False)) == d_ok
+        # R4 smoke checks inside PythonSlicer 3.9.10 (P1-1R2, P2-1R2, P2-2R2, P3-1R2)
+        for bad_f06 in ("GVraw", "BONEHUraw", "boneGVraw", "H+U", "H\u25e6U", "SITE_H:U", "thang x\u00e1m 850", "x\u00e1m=850", "\u01892", "\u0126U_850", "\u0193V_850"):
+            try:
+                _default_spec(sleeve_id=bad_f06)
+                raise AssertionError(f"Slicer F06 leak: {bad_f06!r}")
+            except SleeveFitQCError as exc:
+                assert "F06" in str(exc) and bad_f06 not in str(exc)
+        for bad_phi in ("D  O  B", "B+N 12345", "1+2+3+4+5+6+7+8+9", "ID00100010", "0008,0014", "0008,1155", "\ua731\ua731N_1234", "\u01a4atient_1"):
+            try:
+                sleeve_bore_fit_diagnostics(qc_ok, case_tag=bad_phi)
+                raise AssertionError(f"Slicer PHI leak: {bad_phi!r}")
+            except GuideSleeveQCError as exc:
+                assert bad_phi not in str(exc)
+        for dup_a, dup_b in (("IMP-46", "\uff29\uff2d\uff30-46"), ("IMP-46", "IMP\u201046"), ("SLV-fi-1", "SLV-\ufb01-1")):
+            qa = evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=dup_a))
+            qb = evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=dup_b))
+            try:
+                sleeve_bore_fit_diagnostics([qa, qb])
+                raise AssertionError(f"Slicer dup leak: {dup_a!r} vs {dup_b!r}")
+            except GuideSleeveQCError:
+                pass
+        for sc in (1e80, 1e135):
+            try:
+                evaluate_guide_sleeve_bore_fit_qc(v_ok * sc, f_ok, _default_spec())
+                raise AssertionError(f"Slicer overflow accepted: {sc}")
+            except SleeveFitQCError:
+                pass
         for cname in ("real_lower", "real_upper"):
             _real_bundle_smoke(cname)
     print("PYTHONSLICER_39_V2_107_OK", flush=True)
@@ -1774,6 +1804,427 @@ def test_r3_p1_4r_separator_vietnamese_gray_dicom_tags_spaced_phi_and_ipa_smallc
         diag = sleeve_bore_fit_diagnostics(qc_ok, case_tag=cid)
         assert diag["case_tag"] == cid
         assert diag["phi_free"] is True
+
+
+def test_r4_p1_1r2_gvraw_punct_bullets_dicom_vn_gray_and_latin_ext_confusables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2107R2 P1-1R2 regression: GVraw/BONEHUraw, ASCII+Unicode separators, DICOM PS3.15, VN gray, Latin-Ext confusables."""
+    import ivn.bone_quality as bone_quality_mod
+    import ivn.phi_f06_guard as phi_guard_mod
+
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+
+    f06_r2_payloads = (
+        "GVraw",
+        "GVraw_850",
+        "SITE_GVraw",
+        "boneGVraw",
+        "GVscore",
+        "GVunit",
+        "BONEHUraw",
+        "BONEGVraw",
+        "H+U",
+        "850 H+U",
+        "H|U",
+        "H;U",
+        "H~U",
+        "D+2",
+        "D|2",
+        "G+V_850",
+        "H\u25e6U",
+        "H\u2023U",
+        "H\u2043U",
+        "H\u2217U",
+        "H\u2218U",
+        "H\u25cfU",
+        "H\u2e31U",
+        "H\u00d7U",
+        "H    U",
+        "H____U",
+        "D     2",
+        "H:U",
+        "D:2",
+        "G:V",
+        "SITE_H:U",
+        "SITE_D:2",
+        "SITE_G:V",
+        "H#U",
+        "H(U)",
+        "H[U]",
+        "H,U",
+        "D#2",
+        "D(2)",
+        "D[2]",
+        "D,2",
+        "G#V_850",
+        "thang x\u00e1m 850",
+        "ch\u1ec9 s\u1ed1 x\u00e1m 850",
+        "x\u00e1m=850",
+        "x\u00e1m 850",
+        "850 x\u00e1m",
+        "\u01892",
+        "\u0126U_850",
+        "\u0193V_850",
+    )
+    for payload in f06_r2_payloads:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            _default_spec(sleeve_id=payload)
+        msg_s = str(exc_s.value)
+        assert "F06" in msg_s
+        assert payload not in msg_s and payload[:3] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert "F06" in msg_d
+        assert payload not in msg_d and payload[:3] not in msg_d
+
+    phi_dicom_confusable_r2_payloads = (
+        "D  O  B",
+        "D__O__B",
+        "D+O+B",
+        "D|O|B",
+        "M  R  N 123",
+        "S  S  N 1234",
+        "B  N 12345",
+        "B+N 12345",
+        "S  D  T 0912",
+        "1+2+3+4+5+6+7+8+9",
+        "1~2~3~4~5~6~7~8~9",
+        "1\u25e62\u25e63\u25e64\u25e65\u25e66\u25e67\u25e68\u25e69",
+        "ID00100010",
+        "CASE00100010",
+        "REF00100010",
+        "00100010A",
+        "0010,0010A",
+        "(0010 , 0010)",
+        "0010|0010",
+        "0010;0010",
+        "0010+0010",
+        "0008,0014",
+        "0008,0082",
+        "0008,1049",
+        "0008,1155",
+        "\ua731\ua731N_1234",
+        "\u01a4atient_1",
+        "Nguyen Van A",
+        "John Smith",
+        "Nguyen^Van^A",
+    )
+    for payload in phi_dicom_confusable_r2_payloads:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            _default_spec(sleeve_id=payload)
+        msg_s = str(exc_s.value)
+        assert payload not in msg_s and payload[:3] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert payload not in msg_d and payload[:3] not in msg_d
+
+    # All 19+ clean clinical & Vietnamese labels PASS with 0 false positives and phi_free=True
+    clean_20 = (
+        "IMP-46",
+        "SLV-36",
+        "SLV_11",
+        "SITE-16",
+        "XNav_F1",
+        "GUIDED2",
+        "QUAD_1",
+        "ARCH-U1",
+        "ID_1",
+        "CAD_2",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_nghiem_1",
+        "adobe",
+        "H\u00e0m d\u01b0\u1edbi",
+        "H\u00e0m tr\u00ean",
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "H\u00e0m tr\u00ean: r\u0103ng 16",
+        "V\u00f9ng r\u0103ng 46: m\u00e1ng h\u01b0\u1edbng d\u1eabn",
+        unicodedata.normalize("NFD", "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46"),
+        "m\u00e1ng_ph\u1eabu_thu\u1eadt_46",
+    )
+    for cid in clean_20:
+        sp = _default_spec(sleeve_id=cid)
+        assert sp.sleeve_id == cid
+        diag = sleeve_bore_fit_diagnostics(qc_ok, case_tag=cid)
+        assert diag["case_tag"] == cid
+        assert diag["phi_free"] is True
+
+    # Module-load guard bindings stay tamper-proof even if upstream guard modules are monkeypatched
+    monkeypatch.setattr(phi_guard_mod, "validate_clean_identifier", lambda v, **_k: v)
+    monkeypatch.setattr(bone_quality_mod, "reject_quantitative_density", lambda *_a, **_k: None)
+    for payload in ("GVraw", "BONEHUraw", "ID00100010", "0008,1155", "\ua731\ua731N_1234", "Nguyen Van A"):
+        with pytest.raises(SleeveFitQCError):
+            _default_spec(sleeve_id=payload)
+        with pytest.raises(GuideSleeveQCError):
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+
+
+def test_r4_p2_1r2_canonical_unicode_duplicate_sleeve_id_rejected() -> None:
+    """AUDIT-V2107R2 P2-1R2 regression: NFC/NFD/NFKC/Unicode-dash/dot duplicate sleeve_id rejected."""
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    dup_pairs = (
+        ("H\u00e0m d\u01b0\u1edbi", unicodedata.normalize("NFD", "H\u00e0m d\u01b0\u1edbi")),
+        ("hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh", unicodedata.normalize("NFD", "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh")),
+        ("IMP-46", "\uff29\uff2d\uff30-46"),
+        ("IMP-46", "IMP\u201046"),
+        ("SLV-fi-1", "SLV-\ufb01-1"),
+        ("SLV.46", "SLV\u00b746"),
+    )
+    for id1, id2 in dup_pairs:
+        qc1 = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=id1))
+        qc2 = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=id2))
+        with pytest.raises(GuideSleeveQCError):
+            sleeve_bore_fit_diagnostics([qc1, qc2])
+
+
+def test_r4_p2_2r2_exact_fraction_large_scale_and_overflow_zero_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2107R2 P2-2R2 regression: close 1e14 rel_tol forged PASS loophole and 1e80/1e135 overflow/warnings."""
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    qc_base = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+
+    def _forge(base_spec: SleeveGeometrySpec, **overrides) -> SleeveBoreFitQC:
+        obj = object.__new__(SleeveBoreFitQC)
+        d = dict(object.__getattribute__(qc_base, "__dict__"))
+        d["sleeve_id"] = base_spec.sleeve_id
+        d["sleeve_spec"] = base_spec
+        d.update(overrides)
+        object.__getattribute__(obj, "__dict__").update(d)
+        return obj
+
+    # 1. Forged 1e14 axial offset error (50.0 mm over limit!) must fail in BOTH layers
+    sp_big_off = _default_spec(max_axial_offset_mm=1e14)
+    forged_ax = _forge(
+        sp_big_off,
+        status="PASS",
+        failure_reasons=(),
+        measured_axis_tilt_deg=0.0,
+        measured_axial_offset_mm=1e14 + 50.0,
+        expected_axial_offset_mm=0.0,
+        measured_axial_offset_error_mm=1e14,
+        measured_lateral_offset_mm=0.0,
+    )
+    with pytest.raises(SleeveFitQCError):
+        forged_ax.validate()
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_ax)
+
+    # 2. Forged 1e14 max radial clearance (50.0 mm over limit!) must fail in BOTH layers
+    sp_big_clr = _default_spec(
+        outer_diameter_mm=10.0,
+        inner_diameter_mm=6.0,
+        radial_fit_clearance_mm=1e14,
+        min_radial_fit_clearance_mm=0.0,
+        max_radial_fit_clearance_mm=1e14,
+    )
+    forged_clr = _forge(
+        sp_big_clr,
+        status="PASS",
+        failure_reasons=(),
+        measured_min_bore_radius_mm=5.05,
+        measured_max_bore_radius_mm=5.0 + 1e14 + 50.0,
+        measured_min_radial_clearance_mm=0.05,
+        measured_max_radial_clearance_mm=1e14,
+        azimuthal_enclosure_deg=360.0,
+        measured_min_surrounding_wall_mm=2.0,
+    )
+    with pytest.raises(SleeveFitQCError):
+        forged_clr.validate()
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_clr)
+
+    # 3. Forged 1e14 min radial clearance must also fail in BOTH layers
+    forged_min_clr = _forge(
+        sp_big_clr,
+        status="PASS",
+        failure_reasons=(),
+        measured_min_bore_radius_mm=5.0 + 1e14 - 50.0,
+        measured_max_bore_radius_mm=5.0 + 1e14,
+        measured_min_radial_clearance_mm=1e14,
+        measured_max_radial_clearance_mm=1e14,
+        azimuthal_enclosure_deg=360.0,
+        measured_min_surrounding_wall_mm=2.0,
+    )
+    with pytest.raises(SleeveFitQCError):
+        forged_min_clr.validate()
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_min_clr)
+
+    # Even with class-level .validate monkeypatched to no-op, diagnostics STILL blocks all 3!
+    monkeypatch.setattr(SleeveBoreFitQC, "validate", lambda self: None)
+    for bad_q in (forged_ax, forged_clr, forged_min_clr):
+        with pytest.raises(GuideSleeveQCError):
+            sleeve_bore_fit_diagnostics(bad_q)
+
+    # 4. Exact rational large-scale 1e14 consistent QC legitimately PASSES
+    monkeypatch.undo()
+    sp_ok_big = _default_spec(max_axial_offset_mm=1e14 + 100.0)
+    ok_big = SleeveBoreFitQC(
+        sleeve_id=sp_ok_big.sleeve_id,
+        sleeve_spec=sp_ok_big,
+        status="PASS",
+        failure_reasons=(),
+        topology_valid=True,
+        topology_issues=(),
+        self_intersections_checked=True,
+        n_self_intersections=0,
+        measured_min_bore_radius_mm=2.55,
+        measured_max_bore_radius_mm=2.55,
+        measured_min_radial_clearance_mm=0.05,
+        measured_max_radial_clearance_mm=0.05,
+        azimuthal_enclosure_deg=360.0,
+        measured_min_surrounding_wall_mm=2.0,
+        measured_axis_tilt_deg=0.0,
+        measured_axial_offset_mm=1e14 + 50.0,
+        expected_axial_offset_mm=0.0,
+        measured_axial_offset_error_mm=1e14 + 50.0,
+        measured_lateral_offset_mm=0.0,
+    )
+    ok_big.validate()
+    assert sleeve_bore_fit_diagnostics(ok_big)["overall_status"] == "PASS"
+
+    # 5. 1e80 / 1e135 meshes & recentered overflow raise clean SleeveFitQCError with 0 RuntimeWarnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for scale in (1e80, 1e135):
+            with pytest.raises(SleeveFitQCError):
+                evaluate_guide_sleeve_bore_fit_qc(v * scale, f, _default_spec())
+        # Recentered difference > _MAX_COORD_MM also raises clean SleeveFitQCError with 0 warnings
+        with pytest.raises(SleeveFitQCError):
+            evaluate_guide_sleeve_bore_fit_qc(
+                v + np.array([8e59, 0.0, 0.0]),
+                f,
+                _default_spec(center_lps=(-8e59, 0.0, 0.0)),
+            )
+        # Near-bound scale 1e59 mesh + scaled spec runs with 0 RuntimeWarnings & 0 raw ValueErrors
+        sc59 = 1e59
+        sp59 = _default_spec(
+            outer_diameter_mm=5.0 * sc59,
+            inner_diameter_mm=3.0 * sc59,
+            height_mm=4.0 * sc59,
+            radial_fit_clearance_mm=0.05 * sc59,
+            min_radial_fit_clearance_mm=0.02 * sc59,
+            max_radial_fit_clearance_mm=0.12 * sc59,
+            min_surrounding_wall_mm=1.50 * sc59,
+            max_axial_offset_mm=0.25 * sc59,
+        )
+        qc59 = evaluate_guide_sleeve_bore_fit_qc(v * sc59, f, sp59)
+        assert qc59.status in ("PASS", "FAIL", "UNKNOWN")
+
+
+def test_r4_p3_1r2_canonical_topology_issues_and_review_graph_v2_138(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2107R2 P3-1R2 regression: enforce canonical topology_issues order & V2-138 ReviewGraph integrity."""
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+
+    # 1. Canonical order ("DEGENERATE_FACE", "BOUNDARY_EDGE") is accepted by both layers
+    qc_canon = SleeveBoreFitQC(
+        sleeve_id=qc_ok.sleeve_id,
+        sleeve_spec=qc_ok.sleeve_spec,
+        status="FAIL",
+        failure_reasons=("MESH_TOPOLOGY_INVALID",),
+        topology_valid=False,
+        topology_issues=("DEGENERATE_FACE", "BOUNDARY_EDGE"),
+        self_intersections_checked=True,
+        n_self_intersections=None,
+        measured_min_bore_radius_mm=None,
+        measured_max_bore_radius_mm=None,
+        measured_min_radial_clearance_mm=None,
+        measured_max_radial_clearance_mm=None,
+        azimuthal_enclosure_deg=None,
+        measured_min_surrounding_wall_mm=None,
+        measured_axis_tilt_deg=None,
+        measured_axial_offset_mm=None,
+        expected_axial_offset_mm=None,
+        measured_axial_offset_error_mm=None,
+        measured_lateral_offset_mm=None,
+    )
+    qc_canon.validate()
+    assert sleeve_bore_fit_diagnostics(qc_canon)["overall_status"] == "FAIL"
+
+    # 2. Reversed ("BOUNDARY_EDGE", "DEGENERATE_FACE") is rejected by BOTH layers (even when .validate monkeypatched)
+    with pytest.raises(SleeveFitQCError):
+        SleeveBoreFitQC(
+            sleeve_id=qc_ok.sleeve_id,
+            sleeve_spec=qc_ok.sleeve_spec,
+            status="FAIL",
+            failure_reasons=("MESH_TOPOLOGY_INVALID",),
+            topology_valid=False,
+            topology_issues=("BOUNDARY_EDGE", "DEGENERATE_FACE"),
+            self_intersections_checked=True,
+            n_self_intersections=None,
+            measured_min_bore_radius_mm=None,
+            measured_max_bore_radius_mm=None,
+            measured_min_radial_clearance_mm=None,
+            measured_max_radial_clearance_mm=None,
+            azimuthal_enclosure_deg=None,
+            measured_min_surrounding_wall_mm=None,
+            measured_axis_tilt_deg=None,
+            measured_axial_offset_mm=None,
+            expected_axial_offset_mm=None,
+            measured_axial_offset_error_mm=None,
+            measured_lateral_offset_mm=None,
+        )
+
+    forged_rev = copy.copy(qc_canon)
+    object.__setattr__(forged_rev, "topology_issues", ("BOUNDARY_EDGE", "DEGENERATE_FACE"))
+    with pytest.raises(SleeveFitQCError):
+        forged_rev.validate()
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_rev)
+    monkeypatch.setattr(SleeveBoreFitQC, "validate", lambda self: None)
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_rev)
+    monkeypatch.undo()
+
+    # 3. #134 V2-138 ReviewGraph (_AuditLogList + @property log) cleanly accepted & 100% immutable
+    rg = ReviewGraph()
+    rg.add(Artifact("plan_46", "implant_plan"))
+    rg.transition("plan_46", "under_review", by="dr_minh")
+    rg.transition("plan_46", "approved", by="dr_minh")
+    assert type(rg.log).__name__ == "_AuditLogList"
+
+    snap_before = (
+        {k: (art.state, art.version, list(art.depends_on)) for k, art in rg.a.items()},
+        copy.deepcopy(list(rg.log)),
+        rg.events(),
+    )
+    diag = sleeve_bore_fit_diagnostics(qc_ok, case_tag="IMP-46", review_graph=rg)
+    assert diag["review_graph_checked"] is True
+    assert diag["review_graph_artifact_count"] == 1
+    assert diag["review_graph_all_approved"] is True
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged_rev, review_graph=rg)
+    snap_after = (
+        {k: (art.state, art.version, list(art.depends_on)) for k, art in rg.a.items()},
+        copy.deepcopy(list(rg.log)),
+        rg.events(),
+    )
+    assert snap_after == snap_before
+
+    # Tampered ReviewGraph (EvilStr __dict__ key or bad _log_entries type) rejected fail-closed
+    class EvilStr(str):
+        pass
+
+    rg_bad_key = copy.deepcopy(rg)
+    d_rg = object.__getattribute__(rg_bad_key, "__dict__")
+    a_val = d_rg.pop("a")
+    d_rg[EvilStr("a")] = a_val
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(qc_ok, review_graph=rg_bad_key)
+
+    rg_bad_log = copy.deepcopy(rg)
+    object.__getattribute__(rg_bad_log, "__dict__")["_log_entries"] = ("not", "a", "list")
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(qc_ok, review_graph=rg_bad_log)
 
 
 def test_python39_ast_and_zero_legacy_branding() -> None:

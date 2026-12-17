@@ -22,6 +22,7 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 import re
 import unicodedata
@@ -35,6 +36,11 @@ from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.mesh_offset import closest_point_on_triangles
 from ivn.mesh_ops import MeshOpsError, _build_edge_table, _face_labels, _pinch_vertices
 from ivn.mesh_selfint import TriangleBVH, self_intersections
+from ivn.phi_f06_guard import (
+    PhiF06GuardError,
+    validate_clean_identifier as _CANONICAL_CLEAN_ID,
+    validate_strict_dataclass_dict as _CANONICAL_STRICT_DC_DICT,
+)
 
 __all__ = [
     "SleeveFitQCError",
@@ -79,13 +85,20 @@ _CANONICAL_TOPOLOGY_ISSUES: Tuple[str, ...] = (
 ALLOWED_TOPOLOGY_ISSUES = frozenset(_CANONICAL_TOPOLOGY_ISSUES)
 
 # Numerical limits & tolerances (algorithmic/floating-point bounds, never clinical cutoffs).
+# Bound coordinates to <= 1e60 mm so recentered (p1 - p0)^4 cross-norm and scale^3 volume/winding
+# products stay strictly inside float64 range (max ~1.79e308) with zero RuntimeWarning overflow.
 _MAX_VERTICES = 2_000_000
 _MAX_FACES = 4_000_000
-_MAX_COORD_MM = 1e140
+_MAX_COORD_MM = 1e60
 _METRIC_TOL_MM = 1e-11
+_EXACT_METRIC_ABS_TOL_Q = Fraction(1, 10**12)
 _ANGLE_TOL_DEG = 1e-11
 _ENCLOSURE_TOL_DEG = 1e-9
 _AXIS_UNIT_TOL = 1e-6
+
+# Module-load bindings so runtime monkeypatching cannot weaken F06/PHI/Unicode checks.
+_REJECT_QUANT_DENSITY = reject_quantitative_density
+_UNICODE_NORMALIZE = unicodedata.normalize
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -180,61 +193,107 @@ _DASH_MAP: Dict[int, str] = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _DOT_SEP_MAP: Dict[int, str] = {
-    cp: "." for cp in (0x00B7, 0x2022, 0x22C5, 0x2219, 0x2027, 0x30FB, 0xFF65)
+    cp: "."
+    for cp in (
+        0x00B7,
+        0x00D7,
+        0x0387,
+        0x2022,
+        0x2023,
+        0x2024,
+        0x2027,
+        0x2043,
+        0x2217,
+        0x2218,
+        0x2219,
+        0x22C5,
+        0x25AA,
+        0x25AB,
+        0x25CB,
+        0x25CF,
+        0x25E6,
+        0x2981,
+        0x2E31,
+        0x30FB,
+        0xFE52,
+        0xFF65,
+    )
 }
 
 _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
     {
+        # Extended Latin stroke / hook / small-cap lookalikes (never touches Vietnamese Đ/đ or diacritics)
+        "\u0126": "H", "\u0127": "h",
+        "\u0130": "I", "\u0131": "i", "\u0141": "L", "\u0142": "l",
+        "\u00d8": "O", "\u00f8": "o", "\u017f": "s",
+        "\u0189": "D", "\u018a": "D", "\u018b": "D", "\u018c": "d",
+        "\u0193": "G", "\u0194": "G", "\u01a4": "P", "\u01a5": "p",
+        "\u01b2": "V", "\u01e4": "G", "\u01e5": "g", "\u01e6": "G", "\u01e7": "g",
+        "\u021e": "H", "\u021f": "h", "\u0244": "U", "\u0245": "V",
+        "\u0256": "d", "\u0257": "d", "\u0263": "g", "\u0266": "h",
+        "\u0289": "u", "\u028a": "u",
+        "\u2c67": "H", "\u2c68": "h", "\u2c71": "v", "\u2c74": "v",
+        "\ua726": "H", "\ua727": "h", "\ua731": "S", "\ua75e": "V", "\ua75f": "v",
+        "\ua779": "D", "\ua77a": "d", "\ua77e": "G", "\ua77f": "g",
+        "\ua7a0": "G", "\ua7a1": "g", "\ua7aa": "H", "\ua7ac": "G", "\ua7ae": "I",
+        "\ua7f5": "H", "\ua7f6": "h", "\ua7f8": "H",
         # Cyrillic uppercase
-        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
-        "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
-        "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
-        "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0401": "E", "\u0405": "S", "\u0406": "I", "\u0407": "I", "\u0408": "J",
+        "\u0410": "A", "\u0412": "B", "\u0413": "G", "\u0421": "C", "\u0415": "E",
+        "\u041d": "H", "\u04ba": "H", "\u0419": "I", "\u041a": "K",
+        "\u041c": "M", "\u041e": "O", "\u0420": "P",
+        "\u0422": "T", "\u0423": "Y", "\u0425": "X",
         "\u0500": "D", "\u04c0": "I",
         # Cyrillic lowercase
-        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
-        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u0430": "a", "\u0432": "b", "\u0433": "g", "\u0441": "c", "\u0435": "e",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0457": "i", "\u0439": "i",
         "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
         "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
-        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e", "\u0451": "e",
         # Greek uppercase
-        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0391": "A", "\u0392": "B", "\u0393": "G", "\u0394": "D", "\u0395": "E", "\u0396": "Z",
         "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
         "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
         "\u03a5": "Y", "\u03a7": "X",
         # Greek lowercase
-        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b1": "a", "\u03b2": "b", "\u03b3": "g", "\u03b4": "d", "\u03b5": "e", "\u03b7": "n",
         "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
-        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-        # IPA / Latin-extended lookalikes
-        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u03c1": "p", "\u03c2": "s", "\u03c3": "s", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        # IPA / Phonetic small-cap lookalikes
+        "\u0261": "g", "\u0260": "g", "\u026a": "I",
         "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
         "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+        "\u0262": "G", "\u0274": "N", "\u029f": "L",
+        "\u1d00": "A", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+        "\u1d0a": "J", "\u1d0b": "K", "\u1d0d": "M", "\u1d0f": "O",
+        "\u1d18": "P", "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V",
+        "\u1d21": "W", "\u028f": "Y", "\u1d22": "Z",
     }
 )
 
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
-_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,*=]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\W_]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
-_DICOM_TAG_SEP = r"[\s,._\-/:*=]{0,2}"
+_DICOM_TAG_SEP = r"[\s,._\-/:*=+|;~#()\[\]]*"
 _DICOM_NUMERIC_TAG_RE = re.compile(
-    r"(?<![0-9A-Fa-f])"
+    r"(?<!\d)"
     r"(?:"
     r"0010" + _DICOM_TAG_SEP + r"[0-9A-Fa-f]{4}"
-    r"|0008" + _DICOM_TAG_SEP + r"(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1010|104[08]|1050|1060|1070|1080)"
-    r"|0018" + _DICOM_TAG_SEP + r"1000"
-    r"|0020" + _DICOM_TAG_SEP + r"(?:000[DdEe]|0010)"
-    r"|0032" + _DICOM_TAG_SEP + r"(?:1032|4000)"
-    r"|0038" + _DICOM_TAG_SEP + r"(?:001[014]|0300|0400)"
-    r"|0040" + _DICOM_TAG_SEP + r"(?:000[1-9]|0275|1001|1010|[Aa]123)"
+    r"|0008" + _DICOM_TAG_SEP + r"(?:001[2-58]|002[0-5Aa]|003[0-5]|005[01]|008[0-2]|009[0246CcDd]|0201|1010|103[0Ee]|104[0189]|105[02]|106[02]|107[02]|108[04]|111[01]|1120|1140|1155|1195|2111|3010|4000)"
+    r"|0012" + _DICOM_TAG_SEP + r"00(?:10|2[01]|3[01]|4[02]|5[01]|6[0234]|7[12]|8[1-5])"
+    r"|0018" + _DICOM_TAG_SEP + r"(?:100[024578]|1030|4000|700[Aa]|9424)"
+    r"|0020" + _DICOM_TAG_SEP + r"(?:000[DdEe]|0010|0052|0200|4000|9158|916[14])"
+    r"|0032" + _DICOM_TAG_SEP + r"(?:0012|102[01]|103[23]|1060|1070|4000)"
+    r"|0038" + _DICOM_TAG_SEP + r"(?:001[014Ee]|002[01]|0040|0050|0300|0400|0500|4000)"
+    r"|0040" + _DICOM_TAG_SEP + r"(?:000[1-9Bb]|001[0-2]|0020|024[1-5]|025[0-4]|0275|0280|0555|100[145]|1010|110[1-3]|200[189]|201[067]|2400|4023|403[5-7]|[Aa]12[0-4]|[Aa]17[12]|[Aa]730|[Dd][Bb]0[CcDd])"
     r")"
-    r"(?![0-9A-Fa-f])",
+    r"(?!\d)",
     re.IGNORECASE,
 )
 
 _DICOM_TAG_RAW_ALTS: Tuple[str, ...] = tuple(
-    r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
+    r"[\W_]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
     for tag in sorted(_DICOM_FORBIDDEN_IDENTIFIER_TAGS)
 )
 _DICOM_TAG_RAW_RE = re.compile(r"(?:" + "|".join(_DICOM_TAG_RAW_ALTS) + r")", re.IGNORECASE)
@@ -289,24 +348,24 @@ _PHI_UID_UUID_RE = re.compile(
     r"|(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d))"
 )
 
-# Pass A: Normalized raw / CamelCase-split PHI markers (covers SITEDOB2000, SITEMRN88991, SITECCCD079090, SITEBN12345, D.O.B).
+# Pass A: Normalized raw / CamelCase-split PHI markers (covers SITEDOB2000, SITEMRN88991, SITECCCD079090, SITEBN12345, D  O  B, D+O+B, B+N 12345).
 _PHI_RAW_MARKER_RE = re.compile(
     r"(?:"
     r"patient"
-    r"|birth[\s_.-]*date|birth[\s_.-]*time|date[\s_.-]*of[\s_.-]*birth"
-    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name"
-    r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
-    r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
-    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
-    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|birth[\W_]*date|birth[\W_]*time|date[\W_]*of[\W_]*birth"
+    r"|full[\W_]*name|first[\W_]*name|last[\W_]*name|given[\W_]*name|family[\W_]*name|sur[\W_]*name"
+    r"|medical[\W_]*record|national[\W_]*id|accession[\W_]*num(?:ber)?"
+    r"|study[\W_]*instance[\W_]*uid|series[\W_]*instance[\W_]*uid|study[\W_]*id"
+    r"|benh[\W_]*nhan|ten[\W_]*benh[\W_]*nhan|ho[\W_]*(?:va[\W_]*)?ten|ngay[\W_]*sinh|dia[\W_]*chi"
+    r"|(?:so[\W_]*)?dien[\W_]*thoai|can[\W_]*cuoc|chung[\W_]*minh"
     r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
     r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])(?:d[\s._\-*=]?o[\s._\-*=]?b|m[\s._\-*=]?r[\s._\-*=]?n|c[\s._\-*=]?c[\s._\-*=]?c[\s._\-*=]?d|c[\s._\-*=]?m[\s._\-*=]?n[\s._\-*=]?d|s[\s._\-*=]?s[\s._\-*=]?n|s[\s._\-*=]?d[\s._\-*=]?t)(?:$|[\W_0-9])"
-    r"|(?:d[._\-*=]?o[._\-*=]?b|m[._\-*=]?r[._\-*=]?n|c[._\-*=]?c[._\-*=]?c[._\-*=]?d|c[._\-*=]?m[._\-*=]?n[._\-*=]?d|s[._\-*=]?s[._\-*=]?n|s[._\-*=]?d[._\-*=]?t)(?:[\"']?\s*[:=|#?&]|\d)"
-    r"|(?<![^\W\d_])b[\s._\-*=]?n(?:$|[\W_0-9])"
-    r"|b[._\-*=]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])(?:d[\W_]*o[\W_]*b|m[\W_]*r[\W_]*n|c[\W_]*c[\W_]*c[\W_]*d|c[\W_]*m[\W_]*n[\W_]*d|s[\W_]*s[\W_]*n|s[\W_]*d[\W_]*t|b[\W_]*h[\W_]*y[\W_]*t)(?:$|[\W_0-9])"
+    r"|(?:d[\W_]*o[\W_]*b|m[\W_]*r[\W_]*n|c[\W_]*c[\W_]*c[\W_]*d|c[\W_]*m[\W_]*n[\W_]*d|s[\W_]*s[\W_]*n|s[\W_]*d[\W_]*t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[\W_]*n(?:$|[\W_0-9])"
+    r"|bn(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
 )
@@ -327,41 +386,45 @@ _PHI_STRIPPED_MARKER_RE = re.compile(
 
 # Pass A: F06 quantitative bone density / uncalibrated CBCT HU claims (raw & NFD-folded tokens).
 # Preserves clean clinical/Vietnamese labels ("IMP-46", "SLV-36", "GUIDED2", "QUAD_1", "ID_1",
-# "CAD_2", "thu_nghiem_1", "chu_vi_1", "huấn_luyện_mô_hình", "adobe", "Hàm dưới", "Hàm trên").
+# "CAD_2", "thu_nghiem_1", "chu_vi_1", "huấn_luyện_mô_hình", "adobe", "Hàm dưới", "Hàm trên",
+# "Hàm dưới: răng 46", "Hàm trên: răng 16", "Vùng răng 46: máng hướng dẫn").
 _F06_RAW_RE = re.compile(
     r"(?:"
     r"hounsfield"
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|gr[ae]y(?:[\s_.\-*=]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
-    r"|(?<![^\W\d_])(?:do|muc|gia[\s_./\-*=]*tri)[\s_./\-*=]*xam(?![^\W\d_])"
+    r"|gr[ae]y(?:[\W_]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|(?<![^\W\d_])(?:do|muc|thang|gia[\W_]*tri|chi[\W_]*so)[\W_]*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])xam[\W_]*[-+]?\d+"
+    r"|(?<![^\W\d_])[-+]?\d+(?:\.\d+)?[\W_]*xam(?![^\W\d_])"
     r"|density"
-    r"|(?<![^\W\d_])mat[\s_.\-*=]*do(?:[\s_.\-*=]*(?:xuong|dinh[\s_.\-*=]*luong)|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])mat[\W_]*do(?:[\W_]*(?:xuong|dinh[\W_]*luong)|(?:$|[\W_0-9]))"
     r"|cort"
     r"|trabec"
     r"|mineral"
     r"|bmd"
     r"|calibrated"
-    r"|(?<![^\W\d_])h[\s_./\-*=]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu[\s_.\-*=]*(?:val(?:ue)?|mean|min|max|avg|std|med|score|num|\d+)"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_.\-*=]*h[\s_./\-*=]{0,3}u\.?(?![^\W\d_])"
-    r"|h[._*=]u\.?(?![^\W_])"
-    r"|(?-i:(?<![A-Za-z])HU(?=[a-z_.\-*=]|\d))"
+    r"|(?<![^\W\d_])h[\W_]*u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\W_]*(?:val(?:ue)?s?|mean|min|max|avg|std|med|score|scores|unit|units|raw|num|cal|level|scale|index|\d+)"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\W_]*h[\W_]*u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])g[\W_]*v\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])gv[\W_]*(?:val(?:ue)?s?|mean|min|max|avg|std|med|score|scores|unit|units|raw|num|cal|level|scale|index|\d+)"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\W_]*g[\W_]*v\.?(?![^\W\d_])"
+    r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z\d\W_]))"
+    r"|(?-i:(?<=[a-z])(?:HU|GV))"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
-    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.\-*=]*\d+|(?![A-Za-z])))"
-    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.\-*=]*\d+|(?![a-z])))"
-    r"|(?<![^\W\d_])g[\s_./\-*=]{0,3}v(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_.\-*=]*g[\s_./\-*=]{0,3}v(?![^\W\d_])"
-    r"|g[._*=]v(?![^\W_])"
-    r"|gv[\s_.\-*=]*(?:\d+|mean|min|max|avg|std|med|val)"
-    r"|(?<![^\W\d_])d[\s_./\-*=]{0,4}[1-5](?![^\W_])"
-    r"|(?-i:(?<=[A-Z])d[\s_./\-*=]{0,2}[1-5](?![A-Za-z0-9])|(?<=[a-z])D[\s_./\-*=]{0,2}[1-5](?![A-Za-z0-9]))"
+    r"|(?-i:(?<=[A-Z])(?:HU|GV)(?:raw|val(?:ue)?s?|mean|min|max|avg|average|std|med|median|score|scores|unit|units|level|levels|scale|index|idx|cal|calibrated|map|num|data|est|\d))"
+    r"|(?<![^\W\d_])(?:bone|cbct|voxel|roi|cortical|trabecular|site)(?:hu|gv)(?=[a-z\d\W_]|$)"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\W_]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\W_]*\d+|(?![a-z])))"
+    r"|(?<![^\W_])d[\W_]*[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])d[\W_]*[1-5](?![A-Za-z0-9])|(?<=[a-z])D[\W_]*[1-5](?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
 
-# Pass B: Unambiguous multi-char F06 terms on NFD-folded separator-stripped lowercase text (catches d.e.n.s.i.t.y, mật độ xương, độ xám).
+# Pass B: Unambiguous multi-char F06 terms on NFD-folded separator-stripped lowercase text (catches d.e.n.s.i.t.y, mật độ xương, độ xám, thang/chỉ số xám).
 _F06_STRIPPED_RE = re.compile(
     r"(?:"
     r"hounsfield"
@@ -369,7 +432,7 @@ _F06_STRIPPED_RE = re.compile(
     r"|lekholm"
     r"|zarb"
     r"|grayvalue|greyvalue"
-    r"|doxam|mucxam|giatrixam"
+    r"|doxam|mucxam|thangxam|giatrixam|chisoxam"
     r"|density"
     r"|matdoxuong|matdodinhluong"
     r"|cort"
@@ -385,31 +448,82 @@ _FORBIDDEN_LITERAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Preserve legitimate dental/CAD words ending in 'd' followed by a single-digit index (e.g. GUIDED2)
+# when delegating to canonical ivn.phi_f06_guard while keeping camelCase SITEd2/siteD2/guideD2 blocked.
+_CLEAN_D_WORDS: FrozenSet[str] = frozenset(
+    {
+        "id", "uid", "fid", "cid", "mid", "pid", "rid", "sid", "tid", "bid", "oid", "vid", "wid",
+        "cad", "quad", "mand", "grid", "mod", "std", "med", "rad", "end", "bed", "rod", "pod",
+        "pad", "lid", "head", "band", "hand", "land", "load", "lead", "read", "seed", "feed",
+        "field", "build", "guided", "drilled", "planned", "verified", "aligned", "merged",
+        "closed", "fixed", "fitted", "loaded", "saved", "milled", "printed", "seated", "placed",
+        "scanned", "trimmed", "cropped", "clipped", "rotated", "shifted", "scaled", "indexed",
+        "ordered", "sorted", "paired", "linked", "mapped", "locked", "signed", "staged",
+        "tested", "checked", "audited", "blocked", "passed", "failed", "nested", "marked",
+    }
+)
+_CLEAN_D_ATTACHED_RE = re.compile(r"(?<![A-Za-z])([A-Za-z]+)([Dd])([1-5])(?![A-Za-z0-9])")
+
+
+def _rewrite_clean_d_words_for_guard(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        prefix, d_ch, digit = m.group(1), m.group(2), m.group(3)
+        # Never rewrite mixed-case transitions like guideD2 or GUIDEd2 (true F06 D-class suffixes).
+        if prefix[-1].islower() != d_ch.islower():
+            return m.group(0)
+        stem_d = (prefix + d_ch).lower()
+        if stem_d in _CLEAN_D_WORDS:
+            return f"{prefix}{d_ch}_{digit}"
+        return m.group(0)
+
+    return _CLEAN_D_ATTACHED_RE.sub(_repl, text)
+
 
 def _fold_diacritics_ascii(text: str) -> str:
     mapped = text.translate(_CONFUSABLE_MAP)
-    nfkc = unicodedata.normalize("NFKC", mapped)
-    nfd = unicodedata.normalize("NFD", nfkc)
+    nfkc = _UNICODE_NORMALIZE("NFKC", mapped)
+    nfd = _UNICODE_NORMALIZE("NFD", nfkc)
     no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
     return no_marks.translate(_DASH_MAP).translate(_DOT_SEP_MAP)
 
 
 def _has_forbidden_unicode(text: str) -> bool:
-    return any(
-        ord(ch) < 32
-        or ord(ch) == 127
-        or 0x0250 <= ord(ch) <= 0x02AF
-        or 0x1D00 <= ord(ch) <= 0x1DBF
-        or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
-        for ch in text
-    )
+    for ch in text:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        if (
+            cp < 32
+            or cp == 127
+            or 0x0250 <= cp <= 0x02AF
+            or 0x1D00 <= cp <= 0x1DBF
+            or 0x2C60 <= cp <= 0x2C7F
+            or 0xA720 <= cp <= 0xA7FF
+            or 0xAB30 <= cp <= 0xAB6F
+            or cat == "Lm"
+            or cat in _FORBIDDEN_UNICODE_CATS
+        ):
+            return True
+    return False
 
 
 def _has_non_latin_script_letter(text: str) -> bool:
     for ch in text:
-        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+        cat = unicodedata.category(ch)
+        if cat == "Lm" or ch == "\u017f":
             return True
+        if cat.startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    nfd = _UNICODE_NORMALIZE("NFD", _UNICODE_NORMALIZE("NFKC", text))
+    for ch in nfd:
+        cat = unicodedata.category(ch)
+        if cat == "Lm":
+            return True
+        if cat.startswith("L"):
+            if ch in ("\u0110", "\u0111"):
+                continue
+            if ord(ch) > 127:
+                return True
     return False
 
 
@@ -440,7 +554,7 @@ def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
         raise SleeveFitQCError("Identifier violates technical format constraints")
     if _has_forbidden_unicode(value):
         raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
-    nfkc = unicodedata.normalize("NFKC", value)
+    nfkc = _UNICODE_NORMALIZE("NFKC", value)
     if _has_forbidden_unicode(nfkc):
         raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
 
@@ -451,6 +565,23 @@ def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
 
     if _FORBIDDEN_LITERAL_RE.fullmatch(folded):
         raise SleeveFitQCError("Identifier contains forbidden literal token")
+
+    # Check F06 BEFORE drive-letter path regexes so H:U / D:2 / G:V / SITE_H:U trigger F06 safety policy.
+    if (
+        _F06_RAW_RE.search(nfkc_dash)
+        or _F06_RAW_RE.search(folded)
+        or _F06_RAW_RE.search(camel_split)
+        or _F06_STRIPPED_RE.search(stripped)
+    ):
+        raise SleeveFitQCError("Identifier rejected by F06 safety policy")
+
+    try:
+        _REJECT_QUANT_DENSITY(value, _path="identifier")
+        _REJECT_QUANT_DENSITY(nfkc_dash, _path="identifier")
+        _REJECT_QUANT_DENSITY(folded, _path="identifier")
+    except BoneQualityError:
+        raise SleeveFitQCError("Identifier rejected by F06 safety policy") from None
+
     if (
         _PHI_PATH_RE.search(nfkc_dash)
         or _PHI_PATH_RE.search(folded)
@@ -480,20 +611,17 @@ def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
     ):
         raise SleeveFitQCError("Identifier rejected by numeric privacy policy")
 
-    if (
-        _F06_RAW_RE.search(nfkc_dash)
-        or _F06_RAW_RE.search(folded)
-        or _F06_RAW_RE.search(camel_split)
-        or _F06_STRIPPED_RE.search(stripped)
-    ):
-        raise SleeveFitQCError("Identifier rejected by F06 safety policy")
-
+    # Delegate alongside canonical ivn.phi_f06_guard (catches person names, DICOM PN '^', etc.) with zero echo.
     try:
-        reject_quantitative_density(value, _path="identifier")
-        reject_quantitative_density(nfkc_dash, _path="identifier")
-        reject_quantitative_density(folded, _path="identifier")
-    except BoneQualityError:
-        raise SleeveFitQCError("Identifier rejected by F06 safety policy") from None
+        _CANONICAL_CLEAN_ID(
+            _rewrite_clean_d_words_for_guard(value),
+            field_name="identifier",
+            max_len=max_len + 16,
+        )
+    except PhiF06GuardError as exc:
+        if "F06" in str(exc):
+            raise SleeveFitQCError("Identifier rejected by F06 safety policy") from None
+        raise SleeveFitQCError("Identifier rejected by privacy safety policy") from None
 
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
         raise SleeveFitQCError("Identifier contains forbidden non-Latin script characters")
@@ -742,9 +870,20 @@ def _check_plain_vec3_tuple(val: object, name: str) -> Tuple[float, float, float
     return val
 
 
+def _matches_exact_rational(actual: float, expected_q: Fraction) -> bool:
+    """Compare float metric against exact rational value without large-scale rel_tol loopholes."""
+    if actual == float(expected_q):
+        return True
+    return abs(Fraction(actual) - expected_q) <= _EXACT_METRIC_ABS_TOL_Q
+
+
 def _validate_sleeve_spec_struct(spec: object) -> None:
     if type(spec) is not SleeveGeometrySpec:
         raise SleeveFitQCError("Expected exact SleeveGeometrySpec instance")
+    try:
+        _CANONICAL_STRICT_DC_DICT(spec, _SPEC_FIELD_NAMES, label="sleeve_spec", expected_type=SleeveGeometrySpec)
+    except PhiF06GuardError:
+        raise SleeveFitQCError("Tampered or invalid SleeveGeometrySpec instance dictionary") from None
     inst_dict = object.__getattribute__(spec, "__dict__")
     if (
         type(inst_dict) is not dict
@@ -912,6 +1051,10 @@ def _check_opt_float(val: object, name: str, *, allow_negative: bool = False) ->
 def _validate_sleeve_qc_struct(qc: object) -> None:
     if type(qc) is not SleeveBoreFitQC:
         raise SleeveFitQCError("Subclasses of SleeveBoreFitQC are not permitted")
+    try:
+        _CANONICAL_STRICT_DC_DICT(qc, _QC_FIELD_NAMES, label="qc", expected_type=SleeveBoreFitQC)
+    except PhiF06GuardError:
+        raise SleeveFitQCError("Tampered or invalid SleeveBoreFitQC instance dictionary") from None
     inst_dict = object.__getattribute__(qc, "__dict__")
     if (
         type(inst_dict) is not dict
@@ -963,6 +1106,8 @@ def _validate_sleeve_qc_struct(qc: object) -> None:
         raise SleeveFitQCError("Invalid topology_issues entry")
     if len(set(topo_issues)) != len(topo_issues):
         raise SleeveFitQCError("Duplicate entries in topology_issues")
+    if tuple(c for c in _CANONICAL_TOPOLOGY_ISSUES if c in topo_issues) != topo_issues:
+        raise SleeveFitQCError("topology_issues must be in canonical order")
     if topo_ok != (len(topo_issues) == 0):
         raise SleeveFitQCError("topology_valid inconsistent with topology_issues")
     if type(si_checked) is not bool:
@@ -1018,16 +1163,16 @@ def _validate_sleeve_qc_struct(qc: object) -> None:
         ):
             raise SleeveFitQCError("Measured geometry fields must be None when mesh topology is invalid")
     else:
-        r_outer = spec.outer_diameter_mm / 2.0
+        r_outer_q = Fraction(spec.outer_diameter_mm) / 2
         if (min_r is None) != (min_clr is None):
             raise SleeveFitQCError("measured_min_bore_radius_mm and measured_min_radial_clearance_mm presence mismatch")
         if min_r is not None and min_clr is not None:
-            if not math.isclose(min_clr, min_r - r_outer, rel_tol=1e-12, abs_tol=1e-12):
+            if not _matches_exact_rational(min_clr, Fraction(min_r) - r_outer_q):
                 raise SleeveFitQCError("measured_min_radial_clearance_mm inconsistent with measured_min_bore_radius_mm")
         if (max_r is None) != (max_clr is None):
             raise SleeveFitQCError("measured_max_bore_radius_mm and measured_max_radial_clearance_mm presence mismatch")
         if max_r is not None and max_clr is not None:
-            if not math.isclose(max_clr, max_r - r_outer, rel_tol=1e-12, abs_tol=1e-12):
+            if not _matches_exact_rational(max_clr, Fraction(max_r) - r_outer_q):
                 raise SleeveFitQCError("measured_max_radial_clearance_mm inconsistent with measured_max_bore_radius_mm")
             if min_r is None or max_r < min_r - _METRIC_TOL_MM:
                 raise SleeveFitQCError("measured_max_bore_radius_mm must be >= measured_min_bore_radius_mm")
@@ -1042,7 +1187,7 @@ def _validate_sleeve_qc_struct(qc: object) -> None:
             raise SleeveFitQCError("Axial offset fields must all be present or all None")
         if present_count == 4:
             assert ax_off is not None and exp_off is not None and off_err is not None
-            if not math.isclose(off_err, abs(ax_off - exp_off), rel_tol=1e-12, abs_tol=1e-12):
+            if not _matches_exact_rational(off_err, abs(Fraction(ax_off) - Fraction(exp_off))):
                 raise SleeveFitQCError("measured_axial_offset_error_mm inconsistent with measured/expected axial offset")
 
     exp_reasons, exp_status = _expected_reasons_and_status(
@@ -1077,14 +1222,17 @@ def _check_mesh_topology_gate(
 
     issues: List[str] = []
 
-    # 1. Degenerate faces (repeated indices or zero area)
+    # 1. Degenerate faces (repeated indices or zero area); guard scale^2/scale^4 overflow cleanly.
     idx_deg = (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 0] == faces[:, 2])
     p0 = v_rel[faces[:, 0]]
     p1 = v_rel[faces[:, 1]]
     p2 = v_rel[faces[:, 2]]
-    cross = np.cross(p1 - p0, p2 - p0)
-    areas = 0.5 * np.linalg.norm(cross, axis=1)
-    if bool(np.any(idx_deg)) or not bool(np.all(np.isfinite(areas))) or bool(np.any(areas <= 1e-12)):
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        cross = np.cross(p1 - p0, p2 - p0)
+        areas = 0.5 * np.linalg.norm(cross, axis=1)
+    if not bool(np.all(np.isfinite(cross))) or not bool(np.all(np.isfinite(areas))):
+        raise SleeveFitQCError("Mesh triangle geometry overflowed float64 range")
+    if bool(np.any(idx_deg)) or bool(np.any(areas <= 1e-12)):
         issues.append("DEGENERATE_FACE")
 
     valid_faces = faces[~idx_deg]
@@ -1141,13 +1289,25 @@ def _check_mesh_topology_gate(
             continue
         u_idx = np.unique(fc)
         pts = v_rel[u_idx]
-        c0 = pts.mean(axis=0)
-        resid = (pts - c0).mean(axis=0)
-        c_comp = c0 + resid if bool(np.all(np.isfinite(resid))) else c0
-        a_c = v_rel[fc[:, 0]] - c_comp
-        b_c = v_rel[fc[:, 1]] - c_comp
-        d_c = v_rel[fc[:, 2]] - c_comp
-        vol = math.fsum(np.einsum("ij,ij->i", a_c, np.cross(b_c, d_c)).tolist()) / 6.0
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            c0 = pts.mean(axis=0)
+            resid = (pts - c0).mean(axis=0)
+            c_comp = c0 + resid if bool(np.all(np.isfinite(resid))) else c0
+            a_c = v_rel[fc[:, 0]] - c_comp
+            b_c = v_rel[fc[:, 1]] - c_comp
+            d_c = v_rel[fc[:, 2]] - c_comp
+            comp_scale = float(np.max(np.abs(pts - c_comp))) if pts.size else 1.0
+            if not math.isfinite(comp_scale):
+                raise SleeveFitQCError("Mesh component scale overflowed float64 range")
+            if comp_scale > 1.0:
+                inv_sc = 1.0 / comp_scale
+                a_c = a_c * inv_sc
+                b_c = b_c * inv_sc
+                d_c = d_c * inv_sc
+            vol_terms = np.einsum("ij,ij->i", a_c, np.cross(b_c, d_c))
+        if not bool(np.all(np.isfinite(vol_terms))):
+            raise SleeveFitQCError("Mesh component signed volume overflowed float64 range")
+        vol = math.fsum(vol_terms.tolist()) / 6.0
         if not math.isfinite(vol) or vol <= 0.0:
             any_non_pos_vol = True
             break
@@ -1375,20 +1535,24 @@ def _winding_numbers_points(points: np.ndarray, v: np.ndarray, f: np.ndarray, bu
     step = max(1, budget // max(1, f.shape[0]))
     for s0 in range(0, points.shape[0], step):
         p = points[s0 : s0 + step]
-        aa = a[None] - p[:, None]
-        bb = b[None] - p[:, None]
-        cc = c[None] - p[:, None]
-        la = np.linalg.norm(aa, axis=2)
-        lb = np.linalg.norm(bb, axis=2)
-        lc = np.linalg.norm(cc, axis=2)
-        num = np.einsum("pfi,pfi->pf", aa, np.cross(bb, cc))
-        den = (
-            la * lb * lc
-            + np.einsum("pfi,pfi->pf", aa, bb) * lc
-            + np.einsum("pfi,pfi->pf", bb, cc) * la
-            + np.einsum("pfi,pfi->pf", cc, aa) * lb
-        )
-        out[s0 : s0 + step] = np.arctan2(num, den).sum(axis=1) / (2.0 * math.pi)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            aa = a[None] - p[:, None]
+            bb = b[None] - p[:, None]
+            cc = c[None] - p[:, None]
+            la = np.linalg.norm(aa, axis=2)
+            lb = np.linalg.norm(bb, axis=2)
+            lc = np.linalg.norm(cc, axis=2)
+            num = np.einsum("pfi,pfi->pf", aa, np.cross(bb, cc))
+            den = (
+                la * lb * lc
+                + np.einsum("pfi,pfi->pf", aa, bb) * lc
+                + np.einsum("pfi,pfi->pf", bb, cc) * la
+                + np.einsum("pfi,pfi->pf", cc, aa) * lb
+            )
+            wn_chunk = np.arctan2(num, den).sum(axis=1) / (2.0 * math.pi)
+        if not bool(np.all(np.isfinite(wn_chunk))):
+            raise SleeveFitQCError("Mesh winding number evaluation overflowed float64 range")
+        out[s0 : s0 + step] = wn_chunk
     return out
 
 
@@ -2453,9 +2617,10 @@ def evaluate_guide_sleeve_bore_fit_qc(
 
     # Recenter all coordinates around sleeve_spec.center_lps in double precision (SE(3) 1000 mm invariant)
     center_arr = np.asarray(sleeve_spec.center_lps, dtype=np.float64)
-    v_rel = np.ascontiguousarray(vertices - center_arr, dtype=np.float64)
-    if not bool(np.all(np.isfinite(v_rel))):
-        raise SleeveFitQCError("Recentered mesh coordinates overflowed float64")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        v_rel = np.ascontiguousarray(vertices - center_arr, dtype=np.float64)
+    if not bool(np.all(np.isfinite(v_rel))) or float(np.max(np.abs(v_rel))) > _MAX_COORD_MM:
+        raise SleeveFitQCError("Recentered mesh coordinates exceed safe float64 range")
 
     # Stage 1: Full mesh topology & orientation gate
     topo_valid, topo_issues, n_si = _check_mesh_topology_gate(
