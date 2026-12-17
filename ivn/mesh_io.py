@@ -1126,6 +1126,32 @@ def _check_closed_component_volumes(
     return checked
 
 
+def _welded_topology_counts(f_w: np.ndarray, n_verts: int) -> tuple[int, int, int, int, int]:
+    """Return ``(n_collapsed_faces, n_unique_faces, n_edges, n_nonmanifold_edges, n_inconsistent_edges)``."""
+    if len(f_w) == 0:
+        return 0, 0, 0, 0, 0
+    collapsed = (f_w[:, 0] == f_w[:, 1]) | (f_w[:, 1] == f_w[:, 2]) | (f_w[:, 0] == f_w[:, 2])
+    n_collapsed = int(np.count_nonzero(collapsed))
+    n_unique_faces = int(len(np.unique(np.sort(f_w, axis=1), axis=0)))
+    fv = f_w[~collapsed]
+    if len(fv) == 0:
+        return n_collapsed, n_unique_faces, 0, 0, 0
+    a = fv.reshape(-1)
+    b = np.roll(fv, -1, axis=1).reshape(-1)
+    key = np.minimum(a, b) * np.int64(max(1, n_verts)) + np.maximum(a, b)
+    order = np.argsort(key, kind="mergesort")
+    ks = key[order]
+    new = np.ones(len(ks), dtype=bool)
+    new[1:] = ks[1:] != ks[:-1]
+    starts = np.flatnonzero(new)
+    counts = np.diff(np.append(starts, len(ks)))
+    n_edges = int(len(starts))
+    n_nm = int(np.count_nonzero(counts > 2))
+    two = starts[counts == 2]
+    n_inc = int(np.count_nonzero(a[order[two]] == a[order[two + 1]])) if len(two) > 0 else 0
+    return n_collapsed, n_unique_faces, n_edges, n_nm, n_inc
+
+
 def _validate_and_quantize_stl_float32(
     v: np.ndarray,
     f: np.ndarray,
@@ -1163,17 +1189,43 @@ def _validate_and_quantize_stl_float32(
         dots = np.einsum("ij,ij->i", cross64 / ln64[:, None], cross32 / ln32[:, None])
         if not np.all(np.isfinite(dots)) or np.any(dots <= 0.0):
             raise MeshIOError("STL float32 quantization inverted triangle orientation (use PLY/OBJ or recenter)")
+
+        ref_ids, f_ref_flat = np.unique(f, return_inverse=True)
+        f_ref = f_ref_flat.reshape(-1, 3)
+        v64_sub = np.where(v[ref_ids] == 0.0, 0.0, v[ref_ids])
+        v64_u, inv64 = np.unique(v64_sub, axis=0, return_inverse=True)
+        f64_w = inv64.ravel()[f_ref.ravel()].reshape(-1, 3)
+
+        v32_sub = np.where(v32_f32[ref_ids] == 0.0, np.float32(0.0), v32_f32[ref_ids])
+        v32_u, inv32 = np.unique(v32_sub, axis=0, return_inverse=True)
+        f32_w = inv32.ravel()[f_ref.ravel()].reshape(-1, 3)
+
+        c_ref, uf_ref, _ne_ref, nm_ref, inc_ref = _welded_topology_counts(f_ref, len(ref_ids))
+        c64, uf64, ne64, nm64, inc64 = _welded_topology_counts(f64_w, len(v64_u))
+        c32, uf32, ne32, nm32, inc32 = _welded_topology_counts(f32_w, len(v32_u))
+
+        if len(v32_u) != len(v64_u):
+            raise MeshIOError(
+                "STL float32 quantization merged distinct vertices and altered welded topology (use PLY/OBJ)"
+            )
+        if c32 > 0 or c64 > 0 or c_ref > 0:
+            raise MeshIOError(
+                "STL float32 quantization produced collapsed faces in welded topology (use PLY/OBJ)"
+            )
+        if uf32 < uf64 or uf32 < uf_ref:
+            raise MeshIOError(
+                "STL float32 quantization introduced coincident faces in welded topology (use PLY/OBJ)"
+            )
+        if ne32 != ne64 or nm32 > nm64 or nm32 > nm_ref or inc32 > inc64 or inc32 > inc_ref:
+            raise MeshIOError(
+                "STL float32 quantization introduced non-manifold or inconsistent welded edges (use PLY/OBJ)"
+            )
+
         checked = _check_closed_component_volumes(v, v32, f)
-        rem_mask = ~checked
-        if int(np.count_nonzero(rem_mask)) >= 4:
-            f_rem = f[rem_mask]
-            ref_ids, f_local = np.unique(f_rem, return_inverse=True)
-            v_sub = v[ref_ids]
-            v_norm = np.where(v_sub == 0.0, 0.0, v_sub)
-            v_u, inv = np.unique(v_norm, axis=0, return_inverse=True)
-            f_u = inv.ravel()[f_local.ravel()].reshape(-1, 3)
-            v32_u = v_u.astype(np.float32).astype(np.float64)
-            _check_closed_component_volumes(v_u, v32_u, f_u)
+        if int(np.count_nonzero(~checked)) >= 4:
+            # Keep float32 coordinates strictly index-aligned with float64-sorted v64_u / f64_w
+            # (v32_u from np.unique(v32_sub) can be permuted relative to v64_u when distinct float64 x-coords tie in float32).
+            _check_closed_component_volumes(v64_u, v64_u.astype(np.float32).astype(np.float64), f64_w)
 
     # Always compute stored STL facet normals from the quantized float32 vertices so normals match geometry.
     nrm32 = np.zeros_like(cross32)

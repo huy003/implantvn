@@ -55,6 +55,7 @@ __all__ = [
     "DrillKeyQCError",
     "ALLOWED_FAILURE_REASONS",
     "FAILURE_REASON_ORDER",
+    "ALLOWED_ADJACENT_MESH_SCOPES",
     "GuidedHandpieceStackSpec",
     "MouthOpeningClearanceThresholds",
     "GuidedMouthOpeningAndKeyQC",
@@ -77,6 +78,16 @@ FAILURE_REASON_ORDER: Tuple[str, ...] = (
 )
 
 ALLOWED_FAILURE_REASONS: FrozenSet[str] = frozenset(FAILURE_REASON_ORDER)
+
+ALLOWED_ADJACENT_MESH_SCOPES: FrozenSet[str] = frozenset(
+    {
+        "not_evaluated",
+        "invalid_topology",
+        "closed_solid",
+        "open_surface_only",
+        "mixed_closed_and_open",
+    }
+)
 
 # Numerical / overflow safety bounds (NOT clinical thresholds).
 _MAX_GEOM_MAG_MM = 1_000_000.0
@@ -477,6 +488,9 @@ class GuidedMouthOpeningAndKeyQC:
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
     phi_free: bool = True
+    drill_key_solid_overlap: bool = False
+    handpiece_solid_overlap: bool = False
+    adjacent_mesh_scope: str = "not_evaluated"
 
     def __post_init__(self) -> None:
         _ORIG_VALIDATE_QC_FN(self)
@@ -498,6 +512,9 @@ class GuidedMouthOpeningAndKeyQC:
             "opening_margin_mm": raw["opening_margin_mm"],
             "drill_key_min_clearance_mm": raw["drill_key_min_clearance_mm"],
             "handpiece_min_clearance_mm": raw["handpiece_min_clearance_mm"],
+            "drill_key_solid_overlap": raw["drill_key_solid_overlap"],
+            "handpiece_solid_overlap": raw["handpiece_solid_overlap"],
+            "adjacent_mesh_scope": raw["adjacent_mesh_scope"],
             "key_insertion_tilt_deg": raw["key_insertion_tilt_deg"],
             "adjacent_mesh_evaluated": raw["adjacent_mesh_evaluated"],
             "mesh_topology_valid": raw["mesh_topology_valid"],
@@ -547,12 +564,18 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
     for bfield in (
         "adjacent_mesh_evaluated",
         "mesh_topology_valid",
+        "drill_key_solid_overlap",
+        "handpiece_solid_overlap",
         "passed",
         "requires_doctor_confirmation",
         "phi_free",
     ):
         if type(raw[bfield]) is not bool:
             raise DrillKeyQCError(f"{bfield}: INVALID_BOOL_TYPE")
+
+    mesh_scope = raw["adjacent_mesh_scope"]
+    if type(mesh_scope) is not str or mesh_scope not in ALLOWED_ADJACENT_MESH_SCOPES:
+        raise DrillKeyQCError("adjacent_mesh_scope: INVALID_MESH_SCOPE")
 
     if raw["requires_doctor_confirmation"] is not True:
         raise DrillKeyQCError("requires_doctor_confirmation: MUST_BE_TRUE")
@@ -604,18 +627,35 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
 
     adj_eval = bool(raw["adjacent_mesh_evaluated"])
     topo_ok = bool(raw["mesh_topology_valid"])
+    key_ov = bool(raw["drill_key_solid_overlap"])
+    hp_ov = bool(raw["handpiece_solid_overlap"])
     key_clr_raw = raw["drill_key_min_clearance_mm"]
     hp_clr_raw = raw["handpiece_min_clearance_mm"]
 
     key_clr: Optional[float] = None
     hp_clr: Optional[float] = None
     if not adj_eval:
-        if not topo_ok or key_clr_raw is not None or hp_clr_raw is not None:
+        if (
+            not topo_ok
+            or key_clr_raw is not None
+            or hp_clr_raw is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "not_evaluated"
+        ):
             raise DrillKeyQCError("qc: UNEVALUATED_MESH_FIELDS_INCONSISTENT")
     elif not topo_ok:
-        if key_clr_raw is not None or hp_clr_raw is not None:
+        if (
+            key_clr_raw is not None
+            or hp_clr_raw is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "invalid_topology"
+        ):
             raise DrillKeyQCError("qc: INVALID_TOPOLOGY_MUST_NOT_HAVE_CLEARANCES")
     else:
+        if mesh_scope not in ("closed_solid", "open_surface_only", "mixed_closed_and_open"):
+            raise DrillKeyQCError("qc: EVALUATED_MESH_SCOPE_INCONSISTENT")
         if key_clr_raw is None or hp_clr_raw is None:
             raise DrillKeyQCError("qc: MISSING_ADJACENT_CLEARANCES")
         key_clr = _strict_float(
@@ -645,6 +685,13 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
         hp_lb = -min(hp_r, 0.5 * hp_span) - 1e-9 if hp_span > 0.0 else -1e-9
         if key_clr < key_lb or hp_clr < hp_lb:
             raise DrillKeyQCError("qc: CLEARANCE_BELOW_PHYSICAL_CYLINDER_BOUND")
+        if (key_clr < -1e-9 and not key_ov) or (key_clr > 1e-9 and key_ov):
+            raise DrillKeyQCError("qc: DRILL_KEY_SOLID_OVERLAP_WITNESS_INCONSISTENT")
+        if (hp_clr < -1e-9 and not hp_ov) or (hp_clr > 1e-9 and hp_ov):
+            raise DrillKeyQCError("qc: HANDPIECE_SOLID_OVERLAP_WITNESS_INCONSISTENT")
+        if mesh_scope == "open_surface_only":
+            if (key_clr >= 0.0 and key_ov) or (hp_clr >= 0.0 and hp_ov):
+                raise DrillKeyQCError("qc: OPEN_SURFACE_CANNOT_CLAIM_ENCLOSED_SOLID_OVERLAP")
 
     tilt_raw = raw["key_insertion_tilt_deg"]
     tilt_deg: Optional[float] = None
@@ -670,9 +717,9 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
         exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_ok and key_clr is not None and key_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and key_clr is not None and (key_ov or key_clr < min_adj_mm - adj_tol):
         exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_ok and hp_clr is not None and hp_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and hp_clr is not None and (hp_ov or hp_clr < min_adj_mm - adj_tol):
         exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
     if f_drill_len < f_stack_min:
         exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
@@ -764,24 +811,29 @@ def _coerce_strict_faces_2d(faces: object) -> np.ndarray:
     raise DrillKeyQCError("adjacent_teeth_faces: INVALID_FACE_CONTAINER")
 
 
-def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
-    """Verify open or closed 2-manifold surface topology + outward closed-component volumes (welding STL soups)."""
+def _analyze_adjacent_mesh_topology(
+    v: np.ndarray,
+    f: np.ndarray,
+) -> Tuple[bool, np.ndarray, np.ndarray, List[np.ndarray], bool]:
+    """Verify open/closed 2-manifold topology and extract welded outward closed components + open-surface flag."""
+    empty_v = np.empty((0, 3), dtype=np.float64)
+    zero3 = np.zeros(3, dtype=np.float64)
     n_v = int(len(v))
     n_f = int(len(f))
     if n_v < 3 or n_f < 1:
-        return False
+        return False, empty_v, zero3, [], False
     if int(f.min()) < 0 or int(f.max()) >= n_v:
-        return False
+        return False, empty_v, zero3, [], False
 
     # Recenter referenced vertices in float64 (SE(3) 1000 mm invariant) and weld coincident vertices
-    # (<= 1e-9 * max(1, scale)) so unwelded STL-soup inverted/duplicate meshes fail closed cleanly.
+    # (<= 1e-9 * max(1, scale)) so unwelded STL-soup inverted/duplicate/closed meshes are resolved cleanly.
     used_v, f_inv = np.unique(f, return_inverse=True)
     pts_used = v[used_v]
     origin = np.mean(pts_used, axis=0)
     origin = origin + np.mean(pts_used - origin, axis=0)
     v_w = np.ascontiguousarray(pts_used - origin[None, :], dtype=np.float64)
     if not np.all(np.isfinite(v_w)):
-        return False
+        return False, empty_v, zero3, [], False
     f_w = np.ascontiguousarray(f_inv.reshape(-1, 3), dtype=np.int64)
     n_u = int(len(v_w))
 
@@ -811,12 +863,12 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
 
     # Reject duplicate vertex-triple faces (catches unwelded duplicate faces & 2-face zero-volume pancakes).
     if len(np.unique(np.sort(f_w, axis=1), axis=0)) < n_f:
-        return False
+        return False, empty_v, zero3, [], False
 
     try:
         topo = mesh_topology_report(v_w, f_w, area_tol_mm2=_FACE_AREA_TOL_MM2)
     except MeshOpsError:
-        return False
+        return False, empty_v, zero3, [], False
 
     if (
         topo.n_index_degenerate_faces > 0
@@ -826,7 +878,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
         or topo.n_pinch_vertices > 0
         or topo.n_nonmanifold_vertices > 0
     ):
-        return False
+        return False, empty_v, zero3, [], False
 
     # Reject scale-relative collinear sliver triangles as well.
     p0, p1, p2 = v_w[f_w[:, 0]], v_w[f_w[:, 1]], v_w[f_w[:, 2]]
@@ -840,12 +892,14 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
             np.linalg.norm(bc, axis=1),
         )
     if not (np.all(np.isfinite(twice_area)) and np.all(np.isfinite(max_edge))):
-        return False
+        return False, empty_v, zero3, [], False
     if np.any(twice_area <= 1e-12 * max_edge * max_edge):
-        return False
+        return False, empty_v, zero3, [], False
 
-    # Check every closed 2-manifold edge-connected component has positive outward signed volume
+    # Extract every closed 2-manifold edge-connected component and verify positive outward signed volume
     # (so an inverted closed tooth shell cannot hide beside an open IOS surface patch).
+    closed_components: List[np.ndarray] = []
+    has_open_surfaces = n_f < 4
     if n_f >= 4:
         e01 = np.sort(f_w[:, [0, 1]], axis=1)
         e12 = np.sort(f_w[:, [1, 2]], axis=1)
@@ -866,6 +920,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
         open_face = np.zeros(n_f, dtype=bool)
         for st, cnt in zip(run_starts[run_counts != 2].tolist(), run_counts[run_counts != 2].tolist()):
             open_face[sorted_fids[st : st + cnt]] = True
+        has_open_surfaces = bool(np.any(open_face))
 
         cnt2_starts = run_starts[run_counts == 2]
         if len(cnt2_starts) > 0:
@@ -878,9 +933,11 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
             for cid in range(int(n_comp)):
                 c_mask = comp_labels == cid
                 if np.any(open_face[c_mask]):
+                    has_open_surfaces = True
                     continue
                 cf = f_w[c_mask]
                 if len(cf) < 4:
+                    has_open_surfaces = True
                     continue
                 c_vidx = np.unique(cf)
                 c_origin = np.mean(v_w[c_vidx], axis=0)
@@ -890,9 +947,17 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
                 c_c = v_w[cf[:, 2]] - c_origin
                 vol6 = math.fsum(np.einsum("ij,ij->i", a_c, np.cross(b_c, c_c)).tolist())
                 if not math.isfinite(vol6) or vol6 <= 0.0:
-                    return False
+                    return False, empty_v, zero3, [], False
+                closed_components.append(np.ascontiguousarray(cf, dtype=np.int64))
+        else:
+            has_open_surfaces = True
 
-    return True
+    return True, v_w, origin, closed_components, has_open_surfaces
+
+
+def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
+    """Verify open or closed 2-manifold surface topology + outward closed-component volumes (welding STL soups)."""
+    return _analyze_adjacent_mesh_topology(v, f)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1278,6 +1343,599 @@ def _exact_triangle_cylinder_signed_clearance(
     return best
 
 
+def _point_strictly_inside_closed_component_3d(
+    p_w: np.ndarray,
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+) -> bool:
+    """Exact SO(3)-invariant Van Oosterom-Strackee solid-angle containment test for an outward closed component."""
+    ra = v_w[comp_faces[:, 0]] - p_w[None, :]
+    rb = v_w[comp_faces[:, 1]] - p_w[None, :]
+    rc = v_w[comp_faces[:, 2]] - p_w[None, :]
+    with np.errstate(over="ignore", invalid="ignore"):
+        la = np.linalg.norm(ra, axis=1)
+        lb = np.linalg.norm(rb, axis=1)
+        lc = np.linalg.norm(rc, axis=1)
+        if float(np.min(np.minimum(np.minimum(la, lb), lc))) <= 1e-12:
+            return False
+        det = np.einsum("ij,ij->i", ra, np.cross(rb, rc))
+        denom = (
+            la * lb * lc
+            + np.einsum("ij,ij->i", ra, rb) * lc
+            + np.einsum("ij,ij->i", rb, rc) * la
+            + np.einsum("ij,ij->i", rc, ra) * lb
+        )
+        omega = 2.0 * np.arctan2(det, denom)
+    if not np.all(np.isfinite(omega)):
+        return False
+    winding = math.fsum(omega.tolist()) / (4.0 * math.pi)
+    return math.isfinite(winding) and winding > 0.5
+
+
+def _point_near_component_boundary_3d(
+    p_w: np.ndarray,
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+    tol: float,
+) -> bool:
+    """Return True iff point ``p_w`` lies within Euclidean distance ``tol`` of any triangle in ``comp_faces``."""
+    a = v_w[comp_faces[:, 0]]
+    b = v_w[comp_faces[:, 1]]
+    c = v_w[comp_faces[:, 2]]
+    bmin = np.minimum(np.minimum(a, b), c) - tol
+    bmax = np.maximum(np.maximum(a, b), c) + tol
+    cand = np.flatnonzero(np.all((p_w[None, :] >= bmin) & (p_w[None, :] <= bmax), axis=1))
+    tol2 = tol * tol
+    for fi in cand.tolist():
+        q = _closest_point_on_triangle_3d(p_w, a[fi], b[fi], c[fi])
+        d = q - p_w
+        if float(np.dot(d, d)) <= tol2:
+            return True
+    return False
+
+
+def _build_plane_basis_3d(u_hat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Build deterministic right-handed orthonormal basis ``(e1, e2)`` perpendicular to ``u_hat`` (``e1 x e2 = u_hat``)."""
+    ax0, ax1, ax2 = abs(float(u_hat[0])), abs(float(u_hat[1])), abs(float(u_hat[2]))
+    if ax0 <= ax1 and ax0 <= ax2:
+        helper = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    elif ax1 <= ax2:
+        helper = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        helper = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e1 = np.cross(helper, u_hat)
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(u_hat, e1)
+    e2 = e2 / float(np.linalg.norm(e2))
+    return e1, e2
+
+
+def _extract_symbolic_section_segments_2d(
+    va: np.ndarray,
+    vb: np.ndarray,
+    vc: np.ndarray,
+    sa: np.ndarray,
+    sb: np.ndarray,
+    sc: np.ndarray,
+    p_center: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    s_0: float,
+    eps_s: float,
+    scale: float,
+    *,
+    above_strict: bool,
+) -> np.ndarray:
+    """Extract exact CCW closed 1-cycle 2D boundary segments of limiting plane section ``s = s_0 ± 0^+``.
+
+    Using symbolic perturbation ``above = (s > s_0 + eps_s)`` for ``s_0 + 0^+`` and
+    ``above = (s >= s_0 - eps_s)`` for ``s_0 - 0^+``, every crossing triangle of an outward closed
+    2-manifold contributes exactly one directed edge ``p_(above->below) -> p_(below->above)`` with
+    the solid interior strictly on its left. Shared straddling edges use canonical ``lo -> hi``
+    interpolation so endpoints match bit-for-bit across adjacent faces, yielding a closed 1-cycle
+    even across horizontal creases, coplanar faces, and non-convex cavities.
+    """
+    if above_strict:
+        ab_a = sa > s_0 + eps_s
+        ab_b = sb > s_0 + eps_s
+        ab_c = sc > s_0 + eps_s
+    else:
+        ab_a = sa >= s_0 - eps_s
+        ab_b = sb >= s_0 - eps_s
+        ab_c = sc >= s_0 - eps_s
+
+    cross_mask = ~((ab_a == ab_b) & (ab_b == ab_c))
+    cross_idx = np.flatnonzero(cross_mask)
+    if len(cross_idx) == 0:
+        return np.empty((0, 4), dtype=np.float64)
+
+    min_seg_len = 1e-14 * scale
+    segs: List[Tuple[float, float, float, float]] = []
+    for k in cross_idx.tolist():
+        verts_k = (va[k], vb[k], vc[k])
+        svals_k = (float(sa[k]), float(sb[k]), float(sc[k]))
+        ab_k = (bool(ab_a[k]), bool(ab_b[k]), bool(ab_c[k]))
+        p_start: Optional[np.ndarray] = None
+        p_end: Optional[np.ndarray] = None
+        for e_idx in range(3):
+            nxt = (e_idx + 1) % 3
+            if ab_k[e_idx] == ab_k[nxt]:
+                continue
+            vi, si = verts_k[e_idx], svals_k[e_idx]
+            vj, sj = verts_k[nxt], svals_k[nxt]
+            if abs(si - s_0) <= eps_s:
+                pt = vi
+            elif abs(sj - s_0) <= eps_s:
+                pt = vj
+            elif si < sj:
+                t = (s_0 - si) / (sj - si)
+                pt = vi + t * (vj - vi)
+            else:
+                t = (s_0 - sj) / (si - sj)
+                pt = vj + t * (vi - vj)
+            if ab_k[e_idx]:
+                p_start = pt
+            else:
+                p_end = pt
+        if p_start is None or p_end is None:
+            continue
+        ds = p_start - p_center
+        de = p_end - p_center
+        x0 = float(np.dot(ds, e1))
+        y0 = float(np.dot(ds, e2))
+        x1 = float(np.dot(de, e1))
+        y1 = float(np.dot(de, e2))
+        if math.hypot(x1 - x0, y1 - y0) > min_seg_len:
+            segs.append((x0, y0, x1, y1))
+
+    if not segs:
+        return np.empty((0, 4), dtype=np.float64)
+    return np.asarray(segs, dtype=np.float64)
+
+
+def _winding_number_2d(qx: float, qy: float, segs: np.ndarray) -> float:
+    """Exact 2D winding number of a closed directed 1-cycle ``segs`` around ``(qx, qy)``."""
+    dx0 = segs[:, 0] - qx
+    dy0 = segs[:, 1] - qy
+    dx1 = segs[:, 2] - qx
+    dy1 = segs[:, 3] - qy
+    cross = dx0 * dy1 - dy0 * dx1
+    dot = dx0 * dx1 + dy0 * dy1
+    angles = np.arctan2(cross, dot)
+    return math.fsum(angles.tolist()) / (2.0 * math.pi)
+
+
+def _clip_segment_to_open_disk_2d(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    r_eff: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Numerically stable clip of directed segment ``(x0, y0) -> (x1, y1)`` to open disk ``r < r_eff``."""
+    dx = x1 - x0
+    dy = y1 - y0
+    a = dx * dx + dy * dy
+    if a <= 1e-28:
+        return None
+    t_closest = -(x0 * dx + y0 * dy) / a
+    px = x0 + t_closest * dx
+    py = y0 + t_closest * dy
+    rem = r_eff * r_eff - (px * px + py * py)
+    if rem <= 0.0:
+        return None
+    half_dt = math.sqrt(rem / a)
+    t0 = max(0.0, t_closest - half_dt)
+    t1 = min(1.0, t_closest + half_dt)
+    if t1 <= t0 + 1e-14:
+        return None
+    return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+
+
+def _disk_interior_penetrates_closed_component_3d(
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+    u_hat: np.ndarray,
+    s_0: float,
+    radius: float,
+) -> bool:
+    """Exact SO(3)-invariant test whether open disk ``{s = s_0, rho < radius}`` intersects closed solid interior.
+
+    Handles keyless disks (``drill_key_height_mm == 0.0``) and ultra-thin slabs (``<= 1e-9 mm``)
+    across arbitrary polyhedra including horizontal creases, acute ridges, coplanar caps, and cavities:
+    1. Broad-phase axial span cull (rejects solids wholly above/below or merely resting on ``s = s_0``).
+    2. Exact 3D Van Oosterom-Strackee solid-angle containment of disk center ``s_0 * u_hat``.
+    3. Exact symbolic limiting 2D plane sections ``P_+ = lim_{d->0+} (Omega ∩ {s = s_0 + d})`` and
+       ``P_- = lim_{d->0+} (Omega ∩ {s = s_0 - d})``; a point ``q`` in ``{s = s_0}`` lies in
+       ``int(Omega)`` iff it lies strictly inside ``int(P_+) ∩ int(P_-)`` (eliminating all exterior
+       tangencies and one-sided coplanar touches).
+    4. Fast O(M) clipped-edge inward-normal witness pass, followed by complete exact 2D vertical-slab
+       arrangement decomposition of ``(∂P_+ ∪ ∂P_-) ∩ D(0, r_eff)`` with exact 2D winding + 3D
+       Van Oosterom-Strackee solid-angle certification.
+    """
+    c_vidx = np.unique(comp_faces)
+    cv = v_w[c_vidx]
+    s_cv = cv @ u_hat
+    scale = max(1.0, radius)
+    eps_s = 1e-10 * scale
+    eps_r = min(1e-10 * scale, 1e-4 * radius)
+    r_eff = radius - eps_r
+    if r_eff <= 0.0:
+        return False
+    if float(np.max(s_cv)) <= s_0 + eps_s or float(np.min(s_cv)) >= s_0 - eps_s:
+        return False
+
+    p_center = s_0 * u_hat
+    if not np.any(p_center < np.min(cv, axis=0) - 1e-9) and not np.any(
+        p_center > np.max(cv, axis=0) + 1e-9
+    ):
+        if not _point_near_component_boundary_3d(p_center, v_w, comp_faces, 1e-11):
+            if _point_strictly_inside_closed_component_3d(p_center, v_w, comp_faces):
+                return True
+
+    a = v_w[comp_faces[:, 0]]
+    b = v_w[comp_faces[:, 1]]
+    c = v_w[comp_faces[:, 2]]
+    sa = a @ u_hat
+    sb = b @ u_hat
+    sc = c @ u_hat
+    smin = np.minimum(np.minimum(sa, sb), sc)
+    smax = np.maximum(np.maximum(sa, sb), sc)
+
+    band_idx = np.flatnonzero((smin <= s_0 + eps_s) & (smax >= s_0 - eps_s))
+    if len(band_idx) == 0:
+        return False
+
+    ba, bb, bc = a[band_idx], b[band_idx], c[band_idx]
+    bsa, bsb, bsc = sa[band_idx], sb[band_idx], sc[band_idx]
+    e1, e2 = _build_plane_basis_3d(u_hat)
+
+    segs_pos = _extract_symbolic_section_segments_2d(
+        ba, bb, bc, bsa, bsb, bsc, p_center, e1, e2, s_0, eps_s, scale, above_strict=True
+    )
+    if len(segs_pos) == 0:
+        return False
+    segs_neg = _extract_symbolic_section_segments_2d(
+        ba, bb, bc, bsa, bsb, bsc, p_center, e1, e2, s_0, eps_s, scale, above_strict=False
+    )
+    if len(segs_neg) == 0:
+        return False
+
+    r_eff2 = r_eff * r_eff
+    slab_tol = 1e-12 * scale
+    bnd_tol = 1e-11
+
+    def _classify_disk_point_3d(qx: float, qy: float) -> int:
+        """Classify 2D disk point ``(qx, qy)``: +1 certified interior, -1 certified exterior, 0 uncertified."""
+        p_q = p_center + qx * e1 + qy * e2
+        if _point_near_component_boundary_3d(p_q, v_w, comp_faces, bnd_tol):
+            return 0
+        if _point_strictly_inside_closed_component_3d(p_q, v_w, comp_faces):
+            return 1
+        return -1
+
+    def _confirm_disk_point_inside(qx: float, qy: float) -> bool:
+        if qx * qx + qy * qy >= r_eff2:
+            return False
+        if _winding_number_2d(qx, qy, segs_pos) <= 0.5:
+            return False
+        if _winding_number_2d(qx, qy, segs_neg) <= 0.5:
+            return False
+        return _classify_disk_point_3d(qx, qy) == 1
+
+    # Project all vertices within the plane slab |s - s_0| <= eps_s once so both the enclosed-disk
+    # witness generator and the vertical-slab arrangement avoid isolated surface contacts.
+    on_plane_v = cv[np.abs(s_cv - s_0) <= eps_s]
+    obs_xy: Optional[np.ndarray] = None
+    obs_x_in: List[float] = []
+    obs_y_in: List[float] = []
+    if len(on_plane_v) > 0:
+        dv_on = on_plane_v - p_center[None, :]
+        vx_on = dv_on @ e1
+        vy_on = dv_on @ e2
+        r2_on = vx_on * vx_on + vy_on * vy_on
+        in_v = r2_on < r_eff2
+        if np.any(in_v):
+            obs_x_in = vx_on[in_v].tolist()
+            obs_y_in = vy_on[in_v].tolist()
+        obs_lim = r_eff + 1e-6 * scale
+        near_v = r2_on <= obs_lim * obs_lim
+        if np.any(near_v):
+            obs_xy = np.column_stack((vx_on[near_v], vy_on[near_v]))
+
+    clipped_in: List[Tuple[float, float, float, float]] = []
+    for seg_arr in (segs_pos, segs_neg):
+        for row in seg_arr.tolist():
+            cl = _clip_segment_to_open_disk_2d(row[0], row[1], row[2], row[3], r_eff)
+            if cl is not None:
+                clipped_in.append(cl)
+
+    if not clipped_in:
+        # No boundary edge of P_+ or P_- enters D(0, r_eff): if either limiting section excludes D,
+        # D lies strictly outside int(Omega) (preserving rim & resting-face exterior tangencies).
+        if _winding_number_2d(0.0, 0.0, segs_pos) <= 0.5 or _winding_number_2d(0.0, 0.0, segs_neg) <= 0.5:
+            return False
+
+        # Both limiting sections wholly enclose D(0, r_eff): systematically generate interior witness
+        # points strictly away from ALL projected on-plane vertices via largest Cartesian X/Y gaps
+        # and polar (radial x angular) gaps, ranked by exact 2D clearance to contacts and disk rim.
+        cand_pts: List[Tuple[float, float]] = [
+            (0.0, 0.0),
+            (0.5 * r_eff, 0.0),
+            (-0.5 * r_eff, 0.0),
+            (0.0, 0.5 * r_eff),
+            (0.0, -0.5 * r_eff),
+        ]
+        inner_lim = 0.9 * r_eff
+
+        def _top_axis_gaps(coords: List[float], max_keep: int) -> List[Tuple[float, float]]:
+            vals = [-r_eff, r_eff] + coords
+            vals.sort()
+            uniq: List[float] = []
+            for v_val in vals:
+                if v_val < -r_eff or v_val > r_eff:
+                    continue
+                if not uniq or v_val - uniq[-1] > slab_tol:
+                    uniq.append(v_val)
+            gaps: List[Tuple[float, float]] = []
+            for idx_g in range(len(uniq) - 1):
+                ca = max(uniq[idx_g], -inner_lim)
+                cb = min(uniq[idx_g + 1], inner_lim)
+                w_g = cb - ca
+                if w_g > slab_tol:
+                    mid_g = 0.5 * (ca + cb)
+                    span_perp = math.sqrt(max(0.0, r_eff2 - mid_g * mid_g))
+                    if span_perp > slab_tol:
+                        score_g = min(0.5 * w_g, 0.5 * span_perp)
+                        gaps.append((score_g, mid_g))
+            gaps.sort(key=lambda item: item[0], reverse=True)
+            return gaps[:max_keep]
+
+        x_gaps = _top_axis_gaps(obs_x_in, 8)
+        y_gaps = _top_axis_gaps(obs_y_in, 8)
+        for _, xm_g in x_gaps:
+            y_lim_g = math.sqrt(max(0.0, r_eff2 - xm_g * xm_g))
+            cand_pts.append((xm_g, 0.0))
+            cand_pts.append((xm_g, 0.35 * y_lim_g))
+            cand_pts.append((xm_g, -0.35 * y_lim_g))
+        for _, ym_g in y_gaps:
+            x_lim_g = math.sqrt(max(0.0, r_eff2 - ym_g * ym_g))
+            cand_pts.append((0.0, ym_g))
+            cand_pts.append((0.35 * x_lim_g, ym_g))
+            cand_pts.append((-0.35 * x_lim_g, ym_g))
+        for _, xm_g in x_gaps[:4]:
+            for _, ym_g in y_gaps[:4]:
+                if xm_g * xm_g + ym_g * ym_g < r_eff2:
+                    cand_pts.append((xm_g, ym_g))
+
+        # Polar (radial annulus x angular gap) witnesses immune to any axis-aligned contact grid.
+        rad_vals: List[float] = [0.0, r_eff]
+        ang_vals: List[float] = []
+        if obs_xy is not None:
+            for ox, oy in obs_xy.tolist():
+                rr = math.hypot(ox, oy)
+                if rr < r_eff:
+                    rad_vals.append(rr)
+                if rr > slab_tol:
+                    ang_vals.append(math.atan2(oy, ox))
+        rad_vals.sort()
+        r_uniq: List[float] = []
+        for rv in rad_vals:
+            if not r_uniq or rv - r_uniq[-1] > slab_tol:
+                r_uniq.append(rv)
+        r_gaps = sorted(
+            (
+                (r_uniq[k + 1] - r_uniq[k], 0.5 * (r_uniq[k] + r_uniq[k + 1]))
+                for k in range(len(r_uniq) - 1)
+                if r_uniq[k + 1] - r_uniq[k] > slab_tol
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )[:4]
+        if ang_vals:
+            ang_vals.sort()
+            a_uniq: List[float] = []
+            for av in ang_vals:
+                if not a_uniq or av - a_uniq[-1] > 1e-12:
+                    a_uniq.append(av)
+            two_pi = 2.0 * math.pi
+            a_gaps: List[Tuple[float, float]] = []
+            n_au = len(a_uniq)
+            for k in range(n_au):
+                ta = a_uniq[k]
+                tb = a_uniq[k + 1] if k + 1 < n_au else a_uniq[0] + two_pi
+                if tb - ta > 1e-12:
+                    a_gaps.append((tb - ta, 0.5 * (ta + tb)))
+            a_gaps.sort(key=lambda item: item[0], reverse=True)
+            th_cands = [th for _, th in a_gaps[:4]]
+            if len(th_cands) < 4 and th_cands:
+                base_th = th_cands[0]
+                th_cands.extend([base_th + 0.5 * math.pi, base_th + math.pi, base_th + 1.5 * math.pi])
+        else:
+            th_cands = [0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi]
+        for _, rm in r_gaps:
+            if 0.0 < rm < r_eff:
+                for th in th_cands[:4]:
+                    cand_pts.append((rm * math.cos(th), rm * math.sin(th)))
+
+        # Rank all interior candidates by exact 2D clearance from on-plane contacts and disk rim.
+        valid_cands = [(qx, qy) for qx, qy in cand_pts if qx * qx + qy * qy < r_eff2]
+        if valid_cands:
+            c_arr = np.asarray(valid_cands, dtype=np.float64)
+            rim_clr = r_eff - np.hypot(c_arr[:, 0], c_arr[:, 1])
+            if obs_xy is not None and len(obs_xy) > 0:
+                dx_m = c_arr[:, 0:1] - obs_xy[None, :, 0]
+                dy_m = c_arr[:, 1:2] - obs_xy[None, :, 1]
+                obs_clr = np.min(np.hypot(dx_m, dy_m), axis=1)
+                tot_clr = np.minimum(rim_clr, obs_clr)
+            else:
+                tot_clr = rim_clr
+            order_c = np.argsort(-tot_clr, kind="mergesort")
+            certified_exterior = False
+            n_ext_cert = 0
+            for ci in order_c.tolist():
+                qx, qy = valid_cands[ci]
+                verdict = _classify_disk_point_3d(qx, qy)
+                if verdict > 0:
+                    return True
+                if verdict < 0:
+                    certified_exterior = True
+                    n_ext_cert += 1
+                    if n_ext_cert >= 8:
+                        break
+            if certified_exterior:
+                return False
+        # Fail closed: both limiting sections wholly enclose D(0, r_eff) and no interior point
+        # could be certified exterior away from the solid boundary.
+        return True
+
+    # Fast O(M) clipped-edge inward-normal witness pass (immediately certifies almost all penetrations,
+    # including acute horizontal creases where edges meet at a single vertex inside the disk).
+    for cx0, cy0, cx1, cy1 in clipped_in:
+        dx = cx1 - cx0
+        dy = cy1 - cy0
+        seg_l = math.hypot(dx, dy)
+        if seg_l <= slab_tol:
+            continue
+        mx = 0.5 * (cx0 + cx1)
+        my = 0.5 * (cy0 + cy1)
+        gap = r_eff - math.hypot(mx, my)
+        if gap <= slab_tol:
+            continue
+        nx = -dy / seg_l
+        ny = dx / seg_l
+        for frac in (0.5, 1e-2, 1e-4, 1e-6):
+            step = frac * gap
+            if _confirm_disk_point_inside(mx + step * nx, my + step * ny):
+                return True
+
+    # Complete exact 2D vertical-slab arrangement decomposition of (∂P_+ ∪ ∂P_-) ∩ D(0, r_eff):
+    # guarantees zero false negatives even for crossing thin strips or ultra-narrow acute regions.
+    arr_in = np.asarray(clipped_in, dtype=np.float64)
+    n_in = len(arr_in)
+    seg_xmin = np.minimum(arr_in[:, 0], arr_in[:, 2])
+    seg_xmax = np.maximum(arr_in[:, 0], arr_in[:, 2])
+    seg_ymin = np.minimum(arr_in[:, 1], arr_in[:, 3])
+    seg_ymax = np.maximum(arr_in[:, 1], arr_in[:, 3])
+    seg_dx = arr_in[:, 2] - arr_in[:, 0]
+    seg_dy = arr_in[:, 3] - arr_in[:, 1]
+
+    x_crit: List[float] = [-r_eff, r_eff]
+    x_crit.extend(arr_in[:, 0].tolist())
+    x_crit.extend(arr_in[:, 2].tolist())
+
+    # Include on-plane vertices strictly inside D(0, r_eff) so no slab midpoint hits an isolated vertex.
+    if obs_x_in:
+        x_crit.extend(obs_x_in)
+
+    # Sweep-line pairwise proper segment intersections inside D(0, r_eff).
+    ord_x = np.argsort(seg_xmin, kind="mergesort")
+    x0_l = arr_in[:, 0].tolist()
+    y0_l = arr_in[:, 1].tolist()
+    dx_l = seg_dx.tolist()
+    dy_l = seg_dy.tolist()
+    xmin_l = seg_xmin.tolist()
+    xmax_l = seg_xmax.tolist()
+    ymin_l = seg_ymin.tolist()
+    ymax_l = seg_ymax.tolist()
+    det_tol = 1e-24 * scale * scale
+    ord_l = ord_x.tolist()
+    for pos_i in range(n_in):
+        i = ord_l[pos_i]
+        ixmax = xmax_l[i]
+        iymin = ymin_l[i]
+        iymax = ymax_l[i]
+        ax0, ay0 = x0_l[i], y0_l[i]
+        dax, day = dx_l[i], dy_l[i]
+        for pos_j in range(pos_i + 1, n_in):
+            j = ord_l[pos_j]
+            if xmin_l[j] > ixmax:
+                break
+            if ymax_l[j] < iymin or ymin_l[j] > iymax:
+                continue
+            dbx, dby = dx_l[j], dy_l[j]
+            denom = dax * dby - day * dbx
+            if abs(denom) <= det_tol:
+                continue
+            rx = x0_l[j] - ax0
+            ry = y0_l[j] - ay0
+            t_a = (rx * dby - ry * dbx) / denom
+            t_b = (rx * day - ry * dax) / denom
+            if 0.0 < t_a < 1.0 and 0.0 < t_b < 1.0:
+                ix = ax0 + t_a * dax
+                iy = ay0 + t_a * day
+                if ix * ix + iy * iy < r_eff2:
+                    x_crit.append(ix)
+
+    x_crit.sort()
+    x_uniq: List[float] = []
+    for xv in x_crit:
+        if xv < -r_eff or xv > r_eff:
+            continue
+        if not x_uniq or xv - x_uniq[-1] > slab_tol:
+            x_uniq.append(xv)
+
+    for k in range(len(x_uniq) - 1):
+        xa = x_uniq[k]
+        xb = x_uniq[k + 1]
+        if xb - xa <= slab_tol:
+            continue
+        xm = 0.5 * (xa + xb)
+        y_lim_sq = r_eff2 - xm * xm
+        if y_lim_sq <= 0.0:
+            continue
+        y_lim = math.sqrt(y_lim_sq)
+        if y_lim <= slab_tol:
+            continue
+        ys: List[float] = [-y_lim, y_lim]
+        act = np.flatnonzero((seg_xmin < xm) & (seg_xmax > xm))
+        if len(act) > 0:
+            y_cross = arr_in[act, 1] + ((xm - arr_in[act, 0]) / seg_dx[act]) * seg_dy[act]
+            in_y = (y_cross > -y_lim) & (y_cross < y_lim)
+            if np.any(in_y):
+                ys.extend(y_cross[in_y].tolist())
+        ys.sort()
+        y_uniq: List[float] = []
+        for yv in ys:
+            if not y_uniq or yv - y_uniq[-1] > slab_tol:
+                y_uniq.append(yv)
+        for j in range(len(y_uniq) - 1):
+            ya = y_uniq[j]
+            yb = y_uniq[j + 1]
+            if yb - ya <= slab_tol:
+                continue
+            ym = 0.5 * (ya + yb)
+            if xm * xm + ym * ym >= r_eff2:
+                continue
+            if _winding_number_2d(xm, ym, segs_pos) <= 0.5 or _winding_number_2d(xm, ym, segs_neg) <= 0.5:
+                continue
+            verdict = _classify_disk_point_3d(xm, ym)
+            if verdict > 0:
+                return True
+            if verdict == 0:
+                # Midpoint landed near an isolated boundary contact or crease: probe offset points
+                # inside the same open cell and fail closed if a macroscopic enclosed cell cannot be certified exterior.
+                cell_ext = False
+                for px_c, py_c in (
+                    (xm, ya + 0.25 * (yb - ya)),
+                    (xm, ya + 0.75 * (yb - ya)),
+                    (xa + 0.25 * (xb - xa), ym),
+                    (xa + 0.75 * (xb - xa), ym),
+                ):
+                    if px_c * px_c + py_c * py_c >= r_eff2:
+                        continue
+                    v_sub = _classify_disk_point_3d(px_c, py_c)
+                    if v_sub > 0:
+                        return True
+                    if v_sub < 0:
+                        cell_ext = True
+                        break
+                if not cell_ext and min(xb - xa, yb - ya) > 1e-9 * scale:
+                    return True
+
+    return False
+
+
 def _min_mesh_cylinder_signed_clearance(
     rel_verts: np.ndarray,
     faces: np.ndarray,
@@ -1286,8 +1944,10 @@ def _min_mesh_cylinder_signed_clearance(
     s_lo: float,
     s_hi: float,
     radius: float,
-) -> float:
-    """Exact minimum signed clearance over all triangles using 1-Lipschitz SO(3)-invariant broad-phase pruning."""
+    welded_rel_verts: Optional[np.ndarray] = None,
+    closed_components: Optional[List[np.ndarray]] = None,
+) -> Tuple[float, bool]:
+    """Exact minimum signed clearance & solid-interior overlap witness (boundary + closed-component containment)."""
     used_v = np.unique(faces)
     sdf_v = _points_cylinder_sdf_batch(rel_verts[used_v], u_hat, s_lo, s_hi, radius)
     best = float(np.min(sdf_v))
@@ -1332,7 +1992,44 @@ def _min_mesh_cylinder_signed_clearance(
         if d_tri < best:
             best = d_tri
 
-    return _clean_3d_metric(best)
+    solid_overlap = best < -1e-12
+    # Test solid interior containment on every outward closed component:
+    # - For keyless disks (s_hi <= s_lo) and ultra-thin slabs (s_hi - s_lo <= 1e-9 mm), test exact
+    #   disk-interior penetration (center containment + plane-slice intersection + crease probes) so
+    #   rim-tangent enclosed, bisecting, and piercing tooth solids ALWAYS flag solid_overlap=True.
+    # - For finite-height cylinders (s_hi - s_lo > 1e-9 mm), test center containment whenever
+    #   best > deepest_inside + 1e-12 (guarded against evaluating solid angle on the component boundary).
+    if welded_rel_verts is not None and closed_components:
+        cyl_half_h = max(0.0, 0.5 * (s_hi - s_lo))
+        deepest_inside = -min(radius, cyl_half_h) if s_hi > s_lo else 0.0
+        s_mid = 0.5 * (s_lo + s_hi)
+        if (s_hi - s_lo) <= 1e-9:
+            for cf in closed_components:
+                if _disk_interior_penetrates_closed_component_3d(
+                    welded_rel_verts, cf, u_hat, s_mid, radius
+                ):
+                    solid_overlap = True
+                    if deepest_inside < best:
+                        best = deepest_inside
+                    break
+        elif best > deepest_inside + 1e-12:
+            p_center_rel = s_mid * u_hat
+            for cf in closed_components:
+                # Broad-phase AABB containment check in platform-relative coordinates before exact solid angle.
+                cv = welded_rel_verts[np.unique(cf)]
+                if np.any(p_center_rel < np.min(cv, axis=0) - 1e-9) or np.any(
+                    p_center_rel > np.max(cv, axis=0) + 1e-9
+                ):
+                    continue
+                if _point_near_component_boundary_3d(p_center_rel, welded_rel_verts, cf, 1e-12):
+                    continue
+                if _point_strictly_inside_closed_component_3d(p_center_rel, welded_rel_verts, cf):
+                    solid_overlap = True
+                    if deepest_inside < best:
+                        best = deepest_inside
+                    break
+
+    return _clean_3d_metric(best), solid_overlap
 
 
 # ---------------------------------------------------------------------------
@@ -1382,12 +2079,26 @@ def evaluate_guided_mouth_opening_and_key_qc(
     topo_valid = True
     key_clr_mm: Optional[float] = None
     hp_clr_mm: Optional[float] = None
+    key_solid_overlap = False
+    hp_solid_overlap = False
+    mesh_scope = "not_evaluated"
 
     if adj_eval:
         v_arr = _coerce_strict_vertices_2d(adjacent_teeth_vertices_lps)
         f_arr = _coerce_strict_faces_2d(adjacent_teeth_faces)
-        topo_valid = _check_adjacent_mesh_topology(v_arr, f_arr)
-        if topo_valid:
+        topo_valid, v_w, weld_origin, closed_comps, has_open_surf = _analyze_adjacent_mesh_topology(
+            v_arr, f_arr
+        )
+        if not topo_valid:
+            mesh_scope = "invalid_topology"
+        else:
+            if closed_comps and has_open_surf:
+                mesh_scope = "mixed_closed_and_open"
+            elif closed_comps:
+                mesh_scope = "closed_solid"
+            else:
+                mesh_scope = "open_surface_only"
+
             platform = np.asarray(spec_dict["platform_lps"], dtype=np.float64)
             axis_apical = np.asarray(spec_dict["axis_lps"], dtype=np.float64)
             u_coronal = -axis_apical
@@ -1395,7 +2106,9 @@ def evaluate_guided_mouth_opening_and_key_qc(
             # Subtract platform BEFORE any inner product so ||t|| = 1000 mm cancels exactly.
             with np.errstate(over="ignore", invalid="ignore"):
                 rel_v = np.ascontiguousarray(v_arr - platform[None, :], dtype=np.float64)
-            if not np.all(np.isfinite(rel_v)):
+                origin_rel = weld_origin - platform
+                welded_rel_v = np.ascontiguousarray(v_w + origin_rel[None, :], dtype=np.float64)
+            if not (np.all(np.isfinite(rel_v)) and np.all(np.isfinite(welded_rel_v))):
                 raise DrillKeyQCError("adjacent_teeth_vertices_lps: RELATIVE_COORDINATE_OVERFLOW")
 
             s_off = float(spec_dict["sleeve_offset_mm"])  # type: ignore[arg-type]
@@ -1412,21 +2125,25 @@ def evaluate_guided_mouth_opening_and_key_qc(
             )
             hp_s_hi = req_mm
 
-            key_clr_mm = _min_mesh_cylinder_signed_clearance(
+            key_clr_mm, key_solid_overlap = _min_mesh_cylinder_signed_clearance(
                 rel_v,
                 f_arr,
                 u_coronal,
                 s_lo=key_s_lo,
                 s_hi=key_s_hi,
                 radius=k_r,
+                welded_rel_verts=welded_rel_v,
+                closed_components=closed_comps,
             )
-            hp_clr_mm = _min_mesh_cylinder_signed_clearance(
+            hp_clr_mm, hp_solid_overlap = _min_mesh_cylinder_signed_clearance(
                 rel_v,
                 f_arr,
                 u_coronal,
                 s_lo=hp_s_lo,
                 s_hi=hp_s_hi,
                 radius=hp_r,
+                welded_rel_verts=welded_rel_v,
+                closed_components=closed_comps,
             )
 
     f_min_margin = _dec_frac(thr_dict["min_opening_margin_mm"])  # type: ignore[arg-type]
@@ -1441,9 +2158,19 @@ def evaluate_guided_mouth_opening_and_key_qc(
         reasons_list.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         reasons_list.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_valid and key_clr_mm is not None and key_clr_mm < min_adj_mm - adj_tol:
+    if (
+        adj_eval
+        and topo_valid
+        and key_clr_mm is not None
+        and (key_solid_overlap or key_clr_mm < min_adj_mm - adj_tol)
+    ):
         reasons_list.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_valid and hp_clr_mm is not None and hp_clr_mm < min_adj_mm - adj_tol:
+    if (
+        adj_eval
+        and topo_valid
+        and hp_clr_mm is not None
+        and (hp_solid_overlap or hp_clr_mm < min_adj_mm - adj_tol)
+    ):
         reasons_list.append("HANDPIECE_ADJACENT_COLLISION")
     if f_drill_len < f_stack_min:
         reasons_list.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
@@ -1478,4 +2205,7 @@ def evaluate_guided_mouth_opening_and_key_qc(
         review_mode="draft_ai",
         requires_doctor_confirmation=True,
         phi_free=True,
+        drill_key_solid_overlap=key_solid_overlap,
+        handpiece_solid_overlap=hp_solid_overlap,
+        adjacent_mesh_scope=mesh_scope,
     )

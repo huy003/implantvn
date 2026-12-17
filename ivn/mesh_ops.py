@@ -509,16 +509,24 @@ def _signed_volume(V: np.ndarray, F: np.ndarray) -> float:
             return 0.0
         if scale > 1e90 or scale < 1e-90:
             vs = ref_v / scale
-            c = vs.mean(axis=0, dtype=np.float64)
+            c0 = vs.mean(axis=0, dtype=np.float64)
+            c = c0 + (vs - c0).mean(axis=0, dtype=np.float64)
             p0 = (V[F[:, 0]] / scale) - c
             p1 = (V[F[:, 1]] / scale) - c
             p2 = (V[F[:, 2]] / scale) - c
-            vol_u = float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() / 6.0)
+            terms = np.einsum("ij,ij->i", p0, np.cross(p1, p2))
+            if not np.all(np.isfinite(terms)):
+                raise MeshOpsError("Thể tích có dấu tràn giới hạn float64 (không hữu hạn)")
+            vol_u = math.fsum(float(t) for t in terms) / 6.0
             vol = vol_u * (scale ** 3)
         else:
-            c = ref_v.mean(axis=0, dtype=np.float64)  # dời gốc về tâm để giảm sai số số học
+            c0 = ref_v.mean(axis=0, dtype=np.float64)
+            c = c0 + (ref_v - c0).mean(axis=0, dtype=np.float64)  # dời gốc bù 2 bước giảm sai số 1000 mm
             p0, p1, p2 = V[F[:, 0]] - c, V[F[:, 1]] - c, V[F[:, 2]] - c
-            vol = float(np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() / 6.0)
+            terms = np.einsum("ij,ij->i", p0, np.cross(p1, p2))
+            if not np.all(np.isfinite(terms)):
+                raise MeshOpsError("Thể tích có dấu tràn giới hạn float64 (không hữu hạn)")
+            vol = math.fsum(float(t) for t in terms) / 6.0
     if not math.isfinite(vol):
         raise MeshOpsError("Thể tích có dấu tràn giới hạn float64 (không hữu hạn)")
     return vol
@@ -897,6 +905,7 @@ def taubin_smooth(
 
     rep0 = _quick_volume_area(v, f)
     vb = rep0[0]
+    closed_comps = _closed_oriented_components(v, f)
     nrm0, nondeg0 = _unit_face_normals(v, f)
 
     x = v.copy()
@@ -915,6 +924,14 @@ def taubin_smooth(
             raise MeshOpsError("Làm mịn làm sập tam giác thành suy biến (diện tích = 0)")
         if np.any(nondeg0 & (np.einsum("ij,ij->i", nrm0, nrm_cur) <= 0.0)):
             raise MeshOpsError("Làm mịn làm đảo chiều/gấp ngược tam giác (foldover)")
+        for fc_comp, vol0_comp in closed_comps:
+            v_comp = _signed_volume(x, fc_comp)
+            if (
+                not math.isfinite(v_comp)
+                or (vol0_comp > 0.0 and v_comp <= 0.0)
+                or (vol0_comp < 0.0 and v_comp >= 0.0)
+            ):
+                raise MeshOpsError("Làm mịn làm đảo chiều hoặc sập thể tích thành phần mesh kín")
         if vb is not None and vb != 0.0:
             v_cur = _signed_volume(x, f)
             if not math.isfinite(v_cur) or (vb > 0.0 and v_cur <= 0.0) or (vb < 0.0 and v_cur >= 0.0):
@@ -953,6 +970,32 @@ def taubin_smooth(
         area_after=float(rep1[1]),
         relative_area_change=float(rel_area),
     )
+
+
+def _closed_oriented_components(v: np.ndarray, f: np.ndarray) -> List[Tuple[np.ndarray, float]]:
+    """Trích mọi thành phần liên thông theo cạnh kín, định hướng nhất quán và thể tích có dấu ban đầu."""
+    idx_deg = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+    fv = f[~idx_deg]
+    if len(fv) < 4:
+        return []
+    nv = len(v)
+    et = _build_edge_table(fv, nv)
+    n_comp, labels = _face_labels(et)
+    sizes = np.bincount(labels, minlength=n_comp)
+    out: List[Tuple[np.ndarray, float]] = []
+    for cid in np.flatnonzero(sizes >= 4).tolist():
+        fc = fv[labels == int(cid)]
+        et_c = _build_edge_table(fc, nv)
+        if np.any(et_c.group_count != 2):
+            continue
+        h1 = et_c.order[et_c.group_start]
+        h2 = et_c.order[et_c.group_start + 1]
+        if np.any(et_c.a[h1] == et_c.a[h2]):
+            continue
+        vol0 = _signed_volume(v, fc)
+        if vol0 != 0.0:
+            out.append((fc, vol0))
+    return out
 
 
 def _quick_volume_area(v: np.ndarray, f: np.ndarray) -> Tuple[Optional[float], float]:

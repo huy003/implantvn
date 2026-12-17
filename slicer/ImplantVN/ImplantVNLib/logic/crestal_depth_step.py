@@ -36,6 +36,18 @@ _MAX_SITES = 64
 _MAX_COORD_MM = 1.0e100
 _MAX_RADIUS_MM = 1.0e6
 _UNIT_TOL = 1e-6
+_MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC = 1e-4
+_COVERAGE_FLOOR_ROUNDOFF_EPS = 1e-11
+_EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC = (
+    _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + _COVERAGE_FLOOR_ROUNDOFF_EPS
+)
+
+
+def _mirror_effective_coverage_floor(coverage_uncertainty_fraction: float) -> float:
+    return _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + max(
+        _COVERAGE_FLOOR_ROUNDOFF_EPS,
+        coverage_uncertainty_fraction,
+    )
 
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(
     {
@@ -50,6 +62,7 @@ _ALLOWED_REASONS: FrozenSet[str] = frozenset(
     }
 )
 _ALLOWED_IMPLANT_TYPES: FrozenSet[str] = frozenset({"bone_level", "tissue_level"})
+_ORIG_UNICODE_NORMALIZE = unicodedata.normalize
 
 
 def _mirror_ulp_tol(threshold: float) -> float:
@@ -115,6 +128,8 @@ def _mirror_evaluate_reasons(
     exposure: float,
     slope_delta: float,
     overhang: float,
+    perimeter_coverage_fraction: float,
+    perimeter_coverage_uncertainty_fraction: float = 0.0,
     mucosa_evaluated: bool,
     soft_tissue_height: Optional[float],
     min_sub_thr: float,
@@ -140,6 +155,11 @@ def _mirror_evaluate_reasons(
             reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
         elif soft_tissue_height < min_st_thr - _mirror_ulp_tol(min_st_thr):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
+    if (
+        perimeter_coverage_fraction <= _mirror_effective_coverage_floor(perimeter_coverage_uncertainty_fraction)
+        and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
+    ):
+        reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
 
     if not reasons:
         return "PASS", True, []
@@ -285,6 +305,15 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     )
     if cov > 1.0:
         raise CrestalDepthStepError(f"{prefix}.perimeter_coverage_fraction > 1.0")
+    cov_unc = _exact_float(
+        raw_qc["perimeter_coverage_uncertainty_fraction"],
+        f"{prefix}.perimeter_coverage_uncertainty_fraction",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=1.0,
+    )
+    if cov_unc > 1.0:
+        raise CrestalDepthStepError(f"{prefix}.perimeter_coverage_uncertainty_fraction > 1.0")
 
     mucosa_eval = raw_qc["mucosa_evaluated"]
     if type(mucosa_eval) is not bool:
@@ -319,6 +348,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     if n_crest == 0:
         if (
             cov != 0.0
+            or cov_unc != 0.0
             or raw_qc["min_subcrestal_depth_mm"] is not None
             or raw_qc["mean_subcrestal_depth_mm"] is not None
             or raw_qc["max_subcrestal_depth_mm"] is not None
@@ -342,8 +372,19 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         min_d = mean_d = max_d = exp_m = slope_m = over_m = st_h = None
     else:
         min_d = _exact_float(raw_qc["min_subcrestal_depth_mm"], f"{prefix}.min_subcrestal_depth_mm")
-        mean_d = _exact_float(raw_qc["mean_subcrestal_depth_mm"], f"{prefix}.mean_subcrestal_depth_mm")
         max_d = _exact_float(raw_qc["max_subcrestal_depth_mm"], f"{prefix}.max_subcrestal_depth_mm")
+        if cov <= _mirror_effective_coverage_floor(cov_unc):
+            if raw_qc["mean_subcrestal_depth_mm"] is not None:
+                raise CrestalDepthStepError(
+                    f"{prefix}: mean_subcrestal_depth_mm must be None when arc coverage is at or below effective uncertainty floor"
+                )
+            mean_d = None
+            if min_d > max_d:
+                raise CrestalDepthStepError(f"{prefix}: subcrestal depth order violation")
+        else:
+            mean_d = _exact_float(raw_qc["mean_subcrestal_depth_mm"], f"{prefix}.mean_subcrestal_depth_mm")
+            if min_d > mean_d or mean_d > max_d:
+                raise CrestalDepthStepError(f"{prefix}: subcrestal depth order violation")
         exp_m = _exact_float(
             raw_qc["max_crestal_exposure_mm"], f"{prefix}.max_crestal_exposure_mm", allow_negative=False
         )
@@ -355,8 +396,6 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         over_m = _exact_float(
             raw_qc["bone_profiler_overhang_mm"], f"{prefix}.bone_profiler_overhang_mm", allow_negative=False
         )
-        if min_d > mean_d or mean_d > max_d:
-            raise CrestalDepthStepError(f"{prefix}: subcrestal depth order violation")
         if abs(exp_m - max(0.0, -min_d)) > 1e-12 * max(1.0, abs(min_d)):
             raise CrestalDepthStepError(f"{prefix}: max_crestal_exposure_mm algebra mismatch")
         if abs(slope_m - (max_d - min_d)) > 1e-12 * max(1.0, abs(min_d), abs(max_d)):
@@ -385,6 +424,8 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
             exposure=exp_m,
             slope_delta=slope_m,
             overhang=over_m,
+            perimeter_coverage_fraction=cov,
+            perimeter_coverage_uncertainty_fraction=cov_unc,
             mucosa_evaluated=mucosa_eval,
             soft_tissue_height=st_h,
             min_sub_thr=min_sub_thr,
@@ -409,6 +450,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         "platform_radius_mm": rad,
         "n_crest_triangles_hit": n_crest,
         "perimeter_coverage_fraction": cov,
+        "perimeter_coverage_uncertainty_fraction": cov_unc,
         "min_subcrestal_depth_mm": min_d,
         "mean_subcrestal_depth_mm": mean_d,
         "max_subcrestal_depth_mm": max_d,
@@ -458,6 +500,7 @@ def crestal_platform_depth_diagnostics(
 
     site_rows: List[Dict[str, Any]] = []
     seen_site_ids: Set[str] = set()
+    canonical_case_id: Optional[str] = None
     blocking_reasons: List[str] = []
     n_passed = 0
     n_failed = 0
@@ -472,7 +515,14 @@ def crestal_platform_depth_diagnostics(
 
     for idx, qc in enumerate(qc_results):
         row, reasons = _verify_and_serialize_site_qc(qc, idx)
-        sid_key = unicodedata.normalize("NFKC", row["site_id"])
+        row_case_id = row["case_id"]
+        if canonical_case_id is None:
+            canonical_case_id = row_case_id
+        elif row_case_id != canonical_case_id or _ORIG_UNICODE_NORMALIZE("NFKC", row_case_id) != _ORIG_UNICODE_NORMALIZE(
+            "NFKC", canonical_case_id
+        ):
+            raise CrestalDepthStepError(f"mixed case_id across qc_results at index {idx} (0 echo)")
+        sid_key = _ORIG_UNICODE_NORMALIZE("NFKC", row["site_id"])
         if sid_key in seen_site_ids:
             raise CrestalDepthStepError(f"duplicate site_id at qc_results[{idx}] (0 echo)")
         seen_site_ids.add(sid_key)
@@ -521,6 +571,7 @@ def crestal_platform_depth_diagnostics(
     payload: Dict[str, Any] = {
         "diagnostics_kind": "crestal_platform_depth_qc",
         "case_tag": clean_tag,
+        "case_id": canonical_case_id,
         "overall_status": overall_status,
         "status": overall_status,
         "passed": overall_status == "PASS",
