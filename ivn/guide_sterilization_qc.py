@@ -18,14 +18,14 @@ Key mathematical & governance invariants:
   independently recomputes EVERY thermal & dimensional metric and failure reason from persisted
   specs, rejecting forged ``PASS``, ``EvilStr``/``EvilFloat``/``EvilInt``, subclasses, class
   ``@property`` shadowing, and extra ``__dict__`` attributes.
-- Canonical :mod:`ivn.phi_f06_guard` plus local checks for glued density labels.
+- Canonical :mod:`ivn.phi_f06_guard` plus local checks for numeric DICOM tags and glued density labels.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, fields as _dc_fields
 import math
 import re
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, Final, FrozenSet, List, Optional, Tuple
 import unicodedata
 
 import numpy as np
@@ -130,9 +130,29 @@ def _clean_zero(value: float) -> float:
     return 0.0 if value == 0.0 else value
 
 
-def _has_glued_density_label(value: str) -> bool:
-    folded = unicodedata.normalize("NFKC", value).casefold()
-    return re.search(r"sitehu|d[1-5]bone", folded) is not None
+# Each DICOM group and element can carry its own hex prefix.
+_STERILIZATION_ID_MARKER: Final = re.compile(
+    r"\((?:0x)?[0-9a-f]{4},(?:0x)?[0-9a-f]{4}\)"
+    r"|(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}"
+)
+_STERILIZATION_COMPOUND_MARKER: Final = re.compile(
+    r"sitehu|d[1-5]bone"
+    r"|(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+)
+
+
+def _identifier_violation(
+    value: str, *, _normalize=unicodedata.normalize,
+    _dicom=_STERILIZATION_ID_MARKER.search, _density=_STERILIZATION_COMPOUND_MARKER.search,
+) -> Optional[str]:
+    """Bind both searches at import for ingress and independent diagnostics."""
+    folded = _normalize("NFKC", value).casefold()
+    if _dicom("".join(folded.split())):
+        return "PHI_MARKER_DETECTED"
+    # Keep word boundaries intact for Vietnamese labels such as khu_1 and thu_2.
+    if _density(folded):
+        return "F06_DENSITY_CLAIM_DETECTED"
+    return None
 
 
 def _check_clean_id(value: Any, field_name: str) -> str:
@@ -146,8 +166,9 @@ def _check_clean_id(value: Any, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise GuideSterilizationQCError(str(exc)) from None
-    if _has_glued_density_label(clean):
-        raise GuideSterilizationQCError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+    violation = _identifier_violation(clean)
+    if violation:
+        raise GuideSterilizationQCError(f"{field_name}: {violation}")
     return clean
 
 
@@ -800,8 +821,6 @@ def _compute_metrics_and_verdict(
     n_pts = len(pts)
     max_arch_span_mm = 0.0
     max_arch_drift_mm = 0.0
-    max_arch_thr = float(raw_thr["max_arch_span_drift_mm"])
-    arch_exceeded = False
     if n_pts >= 2:
         norms = [math.hypot(*p) for p in pts]
         for i in range(n_pts - 1):
@@ -825,11 +844,6 @@ def _compute_metrics_and_verdict(
                 elif d_z < d_xy and d_z <= noise:
                     d_z = 0.0
                 drift_ij = math.hypot(d_xy * strain_xy, d_z * strain_z)
-                # A zero budget rejects every resolved nonzero drift. For
-                # equality under rotation, cap slack at the existing tolerance.
-                slack = min(_ulp_tol(max_arch_thr), noise * max(strain_xy, strain_z)) if max_arch_thr else 0.0
-                if drift_ij > max_arch_thr + slack:
-                    arch_exceeded = True
                 if not (math.isfinite(span_ij) and math.isfinite(drift_ij)):
                     raise GuideSterilizationQCError("arch span thermal drift overflowed float64")
                 if span_ij > max_arch_span_mm:
@@ -860,13 +874,17 @@ def _compute_metrics_and_verdict(
     if float(raw_cycle["peak_temp_c"]) > max_cert_t + _ulp_tol(max_cert_t):
         reasons.append("STERILIZATION_TEMP_EXCEEDED")
     max_cert_exp = float(raw_resin["max_certified_exposure_min"])
-    if float(raw_cycle["exposure_min"]) > max_cert_exp + _ulp_tol(max_cert_exp):
+    exposure_slack = _ulp_tol(max_cert_exp) if max_cert_exp > 0.0 else 0.0
+    if float(raw_cycle["exposure_min"]) > max_cert_exp + exposure_slack:
         reasons.append("STERILIZATION_EXPOSURE_EXCEEDED")
     if n_cycles > int(raw_resin["max_certified_cycles"]):
         reasons.append("STERILIZATION_CYCLES_EXCEEDED")
     if float(raw_geom["min_guide_wall_thickness_mm"]) < req_min_wall - _ulp_tol(req_min_wall):
         reasons.append("GUIDE_WALL_TOO_THIN_FOR_STERILIZATION")
-    if arch_exceeded:
+    # Positive budgets have the same tolerance in every pose. Zero rejects any resolved drift.
+    max_arch_thr = float(raw_thr["max_arch_span_drift_mm"])
+    arch_slack = _ulp_tol(max_arch_thr) if max_arch_thr > 0.0 else 0.0
+    if max_arch_drift_mm > max_arch_thr + arch_slack:
         reasons.append("ARCH_SPAN_WARPAGE_EXCEEDED")
     max_bore_thr = float(raw_thr["max_sleeve_bore_drift_mm"])
     if sleeve_bore_drift_mm > max_bore_thr + _ulp_tol(max_bore_thr):
