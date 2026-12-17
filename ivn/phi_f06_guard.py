@@ -24,7 +24,9 @@ __all__ = [
     "PhiF06GuardError",
     "DICOM_GEOMETRY_ALLOWLIST_KEYS",
     "DICOM_FORBIDDEN_IDENTIFIER_TAGS",
+    "has_dicom_numeric_tag",
     "validate_clean_identifier",
+    "validate_pseudonymous_id",
     "validate_clean_nested_payload",
     "validate_strict_dataclass_dict",
     "validate_closed_failure_reasons",
@@ -220,10 +222,15 @@ _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
         "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
         "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
         "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-        # IPA / Latin-extended lookalikes
+        # IPA / Latin-extended & Latin Small Capitals lookalikes
         "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
         "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
         "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+        "\u1d00": "A", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+        "\u0262": "G", "\u1d0a": "J", "\u1d0b": "K", "\u029f": "L",
+        "\u1d0d": "M", "\u0274": "N", "\u1d0f": "O", "\u1d18": "P",
+        "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V", "\u1d21": "W",
+        "\u028f": "Y", "\u1d22": "Z",
     }
 )
 
@@ -263,6 +270,177 @@ _DICOM_TAG_STRIPPED_RE = re.compile(
 _DICOM_HEX_TAG_RE = re.compile(
     r"(?<![A-Fa-f0-9])[\(\[]?\s*(?:0[xX])?(?:0008|0010|0012|0018|0020|0032|0038|0040)"
     r"[\s,._:;-]*(?:0[xX])?[0-9A-Fa-f]{4}\s*[\)\]]?(?![A-Fa-f0-9])"
+)
+
+# Numeric DICOM identifier tags: DCMTK (0010,0010), SimpleITK 0010|0010, dotted 0010.0020, compact 00100010, etc.
+_PHI_DICOM_NUMERIC_TAG_RE = re.compile(
+    r"[\(\[]\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_|\-\s]\s*[0-9a-f]{4}\s*[\)\]]"
+    r"|(?<![0-9])00(?:08|10|12|16|20|32|38|40)\s*[,|;:/]\s*[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9])0010[\s_.,;:/|\-]+[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9a-f])0010[0-9a-f]{4}(?![0-9a-f])"
+    r"|(?<![0-9])(?:0008[\s_.,;:/|\-]+(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
+    r"|0020[\s_.,;:/|\-]+(?:000[de]|0010)|0032[\s_.,;:/|\-]+1032|0038[\s_.,;:/|\-]+0010)(?![0-9a-f])"
+    r"|(?<![0-9a-f])(?:0008(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
+    r"|0020(?:000[de]|0010)|00321032|00380010)(?![0-9a-f])",
+    re.IGNORECASE,
+)
+
+# Reject ANY DICOM Person Name (VR=PN) '^' component separator across identifiers and notes
+# (e.g., Nguyen^Van^A, Smith^John, ^John, John^, A^B, N^V^A).
+_PHI_DICOM_PN_CARET_RE = re.compile(r"\^")
+
+# Multi-space / punctuation-padded short PHI acronyms (e.g., "D    O    B", "C    C    C    D").
+_PHI_SPACED_SHORT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"d[\W_]+o[\W_]+b"
+    r"|m[\W_]+r[\W_]+n"
+    r"|c[\W_]+c[\W_]+c[\W_]+d"
+    r"|c[\W_]+m[\W_]+n[\W_]+d"
+    r"|s[\W_]+d[\W_]+t"
+    r"|s[\W_]+s[\W_]+n"
+    r"|b[\W_]+h[\W_]+y[\W_]+t"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+# Strict pseudonymous ASCII identifier patterns (no spaces, no DICOM PN '^', no SimpleITK '|').
+_PSEUDONYMOUS_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_PSEUDONYMOUS_ID_NO_DOT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+
+# Clinician title prefix allowed ONLY in explicit reviewer/clinician actor fields.
+_CLINICIAN_TITLE_PREFIX_RE = re.compile(
+    r"\A(?:(?:BS(?:CKI{1,2})?\.?|TS\.?|PGS\.?|GS\.?|ThS\.?|Dr\.?)\s+)+\S",
+    re.IGNORECASE,
+)
+
+# Centralized Vietnamese & English person-name vocabularies (ASCII-folded lowercase).
+_VN_SURNAMES: FrozenSet[str] = frozenset(
+    {
+        "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo", "dang",
+        "bui", "do", "ho", "ngo", "duong", "ly", "truong", "dinh", "luu", "trinh",
+        "mai", "cao", "dao", "doan", "ta", "tang", "chu", "lam", "phung", "vuong",
+        "luong", "ton", "chau", "ha", "thai", "kieu", "quach", "nghiem",
+    }
+)
+# Unambiguous multi-char Vietnamese surnames (never English technical words; caught even with novel middle syllables).
+_VN_UNAMBIGUOUS_SURNAMES: FrozenSet[str] = frozenset(
+    {
+        "nguyen", "tran", "pham", "hoang", "huynh", "bui", "ngo", "truong", "trinh",
+        "phung", "vuong", "chau", "kieu", "quach", "nghiem",
+    }
+)
+_VN_UNAMBIGUOUS_TECH_PAIRS: FrozenSet[Tuple[str, str]] = frozenset(
+    {
+        ("nguyen", "nhan"),
+        ("nguyen", "ban"),
+        ("nguyen", "khoi"),
+        ("nguyen", "tac"),
+        ("tran", "xoang"),
+        ("pham", "vi"),
+        ("truong", "hop"),
+        ("vuong", "goc"),
+        ("kieu", "du"),
+        ("kieu", "hinh"),
+        ("nghiem", "ngat"),
+    }
+)
+_VN_MIDDLES: FrozenSet[str] = frozenset(
+    {
+        "van", "thi", "minh", "hoang", "duc", "ngoc", "thanh", "quoc", "phu", "huu",
+        "gia", "bao", "khanh", "anh", "tuan", "hai", "xuan", "thu", "thuy", "hong",
+        "quang", "dinh", "bich", "phuong", "lan", "kim", "tan", "nhat", "trong", "trung",
+        "tien", "thai", "cong", "viet", "nam", "son", "long", "linh", "my", "huyen",
+        "huong", "trang", "tam", "thao", "yen", "ngan", "nhu", "chau", "manh", "tai",
+        "hieu", "khoa", "duy", "phuc", "hung", "dung", "cuong", "thang", "dat", "huy",
+        "kiet", "an", "binh", "chi", "hoa", "mai", "nga", "nhi", "oanh", "quyen",
+        "trinh", "tuyet", "uyen", "vy",
+        "quynh", "nhung", "khue", "hoai", "nguyet", "suong", "vinh", "thinh", "khang",
+        "hiep", "hao", "giang", "diep", "phuoc", "tue", "hue", "loan", "khiem", "nghi",
+    }
+)
+# Accented Vietnamese technical words whose exact token diacritics prove they are NOT the homographic surname/middle/given.
+_VN_NON_SURNAME_ACCENTED: FrozenSet[str] = frozenset(
+    {
+        "đường", "độ", "đồ", "đo", "phân", "phản", "phần", "tràn", "trận",
+        "đỉnh", "mài", "lệ", "nguyên", "trường", "trình", "vuông", "kiểu",
+        "vỏ", "đảo", "tầng", "hạ",
+    }
+)
+_VN_NON_MIDDLE_ACCENTED: FrozenSet[str] = frozenset({"đỉnh"})
+_VN_NON_GIVEN_ACCENTED: FrozenSet[str] = frozenset({"tệp"})
+_VN_TECH_SPACE_TRIPLE_EXEMPT: FrozenSet[Tuple[str, str, str]] = frozenset(
+    {
+        ("luu", "thanh", "tep"),
+        ("luu", "thanh", "file"),
+    }
+)
+_EN_FIRST_NAMES: FrozenSet[str] = frozenset(
+    {
+        "john", "jane", "james", "robert", "michael", "william", "david", "richard",
+        "joseph", "thomas", "charles", "daniel", "matthew", "anthony", "mary", "patricia",
+        "jennifer", "linda", "elizabeth", "barbara", "susan", "jessica", "sarah", "karen",
+        "alice", "bob", "charlie", "emily", "emma", "olivia", "liam", "noah", "peter",
+        "paul", "george", "kevin", "brian", "edward", "ronald", "steven", "andrew",
+        "joshua", "stephen", "larry", "scott", "eric", "frank", "anna", "maria", "laura",
+        "lisa", "nancy", "betty", "helen", "sandra", "donna", "carol", "ruth", "sharon",
+        "michelle", "rachel", "hannah", "grace", "chloe", "sophia",
+    }
+)
+_EN_LAST_NAMES: FrozenSet[str] = frozenset(
+    {
+        "smith", "johnson", "williams", "brown", "jones", "garcia", "miller", "davis",
+        "rodriguez", "martinez", "hernandez", "lopez", "gonzalez", "wilson", "anderson",
+        "thomas", "taylor", "moore", "jackson", "martin", "lee", "perez", "thompson",
+        "white", "harris", "sanchez", "clark", "ramirez", "lewis", "robinson", "walker",
+        "young", "allen", "king", "wright", "scott", "torres", "nguyen", "hill", "flores",
+        "green", "adams", "nelson", "baker", "hall", "rivera", "campbell", "mitchell",
+        "carter", "roberts", "doe", "roe", "cooper", "parker", "evans", "edwards",
+        "collins", "stewart", "morris", "murphy", "cook", "rogers", "morgan", "peterson",
+        "bailey", "reed", "kelly", "howard", "ward", "cox", "diaz", "richardson", "wood",
+        "watson", "brooks", "bennett", "james", "reyes", "cruz", "hughes", "price",
+        "myers", "foster", "sanders", "ross", "morales", "powell", "sullivan", "russell",
+        "ortiz", "jenkins", "gutierrez", "perry", "butler", "barnes", "fisher",
+    }
+)
+_ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
+_UNICODE_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_NFC_CHUNK_RE = re.compile(r"[^\W\d_]+|[\W\d_]+", re.UNICODE)
+_NAME_GAP_RE = re.compile(r"\A[\s^_.,;|\-]+\Z")
+_UNAMBIGUOUS_NAME_GAP_RE = re.compile(r"\A(?:[\s^_.,;|\-]+|\d*[_.,;|\-][\d_.,;|\-]*)\Z")
+# Use the same folded vocabulary whether either syllable boundary is omitted.
+# Anchor short surnames at token start (alpha spans already strip digit prefixes like "01")
+# and only allow >=5-char unambiguous surnames mid-word (zero English dictionary collisions).
+_VN_LONG_UNAMBIGUOUS_SURNAMES: FrozenSet[str] = frozenset(
+    s for s in (_VN_UNAMBIGUOUS_SURNAMES | {"duong"}) if len(s) >= 5
+)
+_VN_MIDDLE_PATTERN = "(?:" + "|".join(sorted(_VN_MIDDLES)) + ")"
+_VN_JOINED_PREFIX = (
+    r"(?:\A(?:" + "|".join(sorted(_VN_SURNAMES)) + ")|(?:"
+    + "|".join(sorted(_VN_LONG_UNAMBIGUOUS_SURNAMES)) + "))" + _VN_MIDDLE_PATTERN
+)
+_PHI_GLUED_VN_NAME_RE = re.compile(_VN_JOINED_PREFIX + "[a-z]")
+_VN_JOINED_SURNAME_MIDDLE_RE = re.compile(_VN_JOINED_PREFIX + r"\Z")
+_VN_UNAMBIGUOUS_GLUED_SM_RE = re.compile(
+    r"(?:\A(?:" + "|".join(sorted(_VN_UNAMBIGUOUS_SURNAMES)) + ")|(?:"
+    + "|".join(sorted(_VN_LONG_UNAMBIGUOUS_SURNAMES - {"duong"})) + "))" + _VN_MIDDLE_PATTERN + r"\Z"
+)
+_VN_JOINED_MIDDLE_GIVEN_RE = re.compile(_VN_MIDDLE_PATTERN + "[a-z]")
+# Single Vietnamese syllables and common English technical words whose folded spelling
+# happens to decompose into <short_surname><short_middle> (e.g. "đoạn" = do+an, "domain" = do+mai+n).
+_VN_JOINED_NON_NAME_WORDS: FrozenSet[str] = frozenset(
+    {
+        "chuan", "chuyen", "doan", "doanh", "hoan", "hoang", "hoanh",
+        "domain", "domains", "domainal",
+        "lean", "leaner", "leaning", "leanly", "leanness", "leant",
+        "levy", "hangar", "transonic",
+    }
+)
+# Valid single folded Vietnamese syllable (no doubled vowel) to avoid false positives on
+# space-separated prose like "phân giải", "độ chính xác", "tỉ lệ chiều cao", "lý thuyết".
+_VN_SINGLE_SYLLABLE_RE = re.compile(
+    r"\A(?:ngh|ng|nh|ch|tr|th|ph|kh|gh|gi|qu|[bcdfghklmnpqrstvwxz])?"
+    r"(?!.*([aeiouy])\1)[aeiouy]{1,3}"
+    r"(?:ng|nh|ch|[cmnpt])?\Z"
 )
 
 # Email (including short 1-char TLDs like a@b.c).
@@ -409,6 +587,20 @@ _F06_STRIPPED_RE = re.compile(
     r")"
 )
 
+# Supplemental F06 obfuscations (math dot / asterisk / multi-space HU/GV/D-class & Vietnamese grey-value).
+_F06_SUPP_HU_GV_RE = re.compile(
+    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_F06_SUPP_D_CLASS_RE = re.compile(
+    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_F06_SUPP_VN_GREY_RE = re.compile(
+    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
+)
+
 
 def _safe_label(name: object, default: str) -> str:
     if type(name) is str and name.strip() and len(name) <= 128:
@@ -446,10 +638,188 @@ def _fold_diacritics_ascii(text: str) -> str:
 
 
 def _has_non_latin_script_letter(text: str) -> bool:
-    """Detect non-Latin script letters (e.g., Greek/Cyrillic/etc. homoglyph spoofs); all ASCII & Vietnamese are LATIN."""
+    """Detect non-Latin script letters, modifier letters (Lm), or post-fold non-ASCII letters (homoglyph spoofs)."""
     for ch in text:
-        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+        cat = unicodedata.category(ch)
+        if cat == "Lm":
             return True
+        if cat.startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    folded = _fold_diacritics_ascii(text)
+    for ch in folded:
+        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            return True
+    return False
+
+
+def has_dicom_numeric_tag(text: str) -> bool:
+    """Return True if ``text`` contains a numeric DICOM PHI tag (e.g. ``(0010,0010)``, ``0010|0010``, ``0010.0020``)."""
+    if type(text) is not str:
+        return False
+    folded = _fold_diacritics_ascii(text).lower()
+    return _PHI_DICOM_NUMERIC_TAG_RE.search(folded) is not None
+
+
+def _folded_alpha_spans_with_orig(
+    original: str, *, split_camel: bool = False
+) -> Tuple[str, List[Tuple[str, int, int, str, bool]]]:
+    """Fold ``original`` chunk-by-chunk so every ASCII alpha span carries its exact NFC original token
+    and whether it came from a CamelCase split (never eligible for Vietnamese space-phrase exemption).
+    """
+    nfc = unicodedata.normalize("NFC", original)
+    parts: List[str] = []
+    spans: List[Tuple[str, int, int, str, bool]] = []
+    pos = 0
+    for m in _NFC_CHUNK_RE.finditer(nfc):
+        chunk = m.group(0)
+        fchunk = _fold_diacritics_ascii(chunk)
+        was_camel = False
+        if split_camel:
+            cchunk = _CAMEL_SPLIT_RE.sub(" ", fchunk)
+            was_camel = cchunk != fchunk
+            fchunk = cchunk
+        parts.append(fchunk)
+        orig_cf = chunk.casefold() if (_UNICODE_WORD_TOKEN_RE.fullmatch(chunk) and not was_camel) else ""
+        alpha_matches = list(_ALPHA_TOKEN_RE.finditer(fchunk))
+        for am in alpha_matches:
+            tok_orig = orig_cf if len(alpha_matches) == 1 else ""
+            spans.append((am.group(0), pos + am.start(), pos + am.end(), tok_orig, was_camel))
+        pos += len(fchunk)
+    return "".join(parts), spans
+
+
+def _is_exact_vn_technical_span(
+    l0: str,
+    l1: str,
+    l2: str,
+    orig0: str,
+    orig1: str,
+    orig2: str,
+) -> bool:
+    """Scope accented Vietnamese technical-word exemptions strictly to the matched token span itself."""
+    if (l0, l1, l2) in _VN_TECH_SPACE_TRIPLE_EXEMPT:
+        return True
+    if l0 == "duong" and orig0 == "đường" and l1 not in ("van", "thi"):
+        return True
+    if l0 != "duong" and orig0 in _VN_NON_SURNAME_ACCENTED:
+        return True
+    if l1 == "dinh" and orig1 in _VN_NON_MIDDLE_ACCENTED:
+        return True
+    if l2 == "tep" and orig2 in _VN_NON_GIVEN_ACCENTED:
+        return True
+    return False
+
+
+def _has_person_name_match(
+    original: str,
+    folded: str,
+    camel_folded: str,
+    *,
+    allow_clinician_title: bool = False,
+) -> bool:
+    """Detect Vietnamese & English person names across TitleCase, UPPERCASE, lowercase, and DICOM/punctuated forms."""
+    if allow_clinician_title and _CLINICIAN_TITLE_PREFIX_RE.match(folded.strip()):
+        return False
+
+    variants = [_folded_alpha_spans_with_orig(original, split_camel=False)]
+    if camel_folded != folded:
+        variants.append(_folded_alpha_spans_with_orig(original, split_camel=True))
+
+    for text_variant, spans in variants:
+        for w_tok, _st, _en, _orig, _c in spans:
+            lw = w_tok.lower()
+            if lw in _VN_JOINED_NON_NAME_WORDS:
+                continue
+            if _PHI_GLUED_VN_NAME_RE.search(lw) or _VN_UNAMBIGUOUS_GLUED_SM_RE.search(lw):
+                return True
+        n = len(spans)
+        if n < 2:
+            continue
+
+        # 1. 3-token Vietnamese names: <surname> <middle> <given> (all cases, digit-prefixed & sep-joined).
+        for idx in range(n - 2):
+            w0, s0, e0, orig0, c0 = spans[idx]
+            w1, s1, e1, orig1, c1 = spans[idx + 1]
+            w2, s2, _e2, orig2, c2 = spans[idx + 2]
+            gap0 = text_variant[e0:s1]
+            gap1 = text_variant[e1:s2]
+            l0, l1, l2 = w0.lower(), w1.lower(), w2.lower()
+            is_unambiguous = l0 in _VN_UNAMBIGUOUS_SURNAMES
+            gap_re = _UNAMBIGUOUS_NAME_GAP_RE if is_unambiguous else _NAME_GAP_RE
+            if not (gap_re.match(gap0) and gap_re.match(gap1)):
+                continue
+            if l0 not in _VN_SURNAMES or len(l2) > 24:
+                continue
+            is_known_middle = l1 in _VN_MIDDLES
+            is_unambiguous_triple = (
+                is_unambiguous
+                and (l0, l1) not in _VN_UNAMBIGUOUS_TECH_PAIRS
+                and 1 <= len(l1) <= 8
+                and 1 <= len(l2) <= 8
+            )
+            if not (is_known_middle or is_unambiguous_triple):
+                continue
+            any_camel = c0 or c1 or c2
+            pure_space = (not any_camel) and gap0.isspace() and gap1.isspace()
+            all_cap_name = (not any_camel) and (w0[0].isupper() and w1[0].isupper() and w2[0].isupper())
+            if pure_space and not all_cap_name:
+                if _is_exact_vn_technical_span(l0, l1, l2, orig0, orig1, orig2):
+                    continue
+            return True
+
+        # 2. 2-token honorifics, unambiguous Vietnamese surname+name pairs, and English / comma person names.
+        for idx in range(n - 1):
+            w0, s0, e0, orig0, c0 = spans[idx]
+            w1, s1, _e1, orig1, c1 = spans[idx + 1]
+            gap0 = text_variant[e0:s1]
+            l0, l1 = w0.lower(), w1.lower()
+            if _UNAMBIGUOUS_NAME_GAP_RE.fullmatch(gap0):
+                pure_space = not (c0 or c1) and gap0.isspace()
+                if l0 not in _VN_JOINED_NON_NAME_WORDS and _VN_JOINED_SURNAME_MIDDLE_RE.search(l0):
+                    return True
+                if l0 in _VN_SURNAMES and _VN_JOINED_MIDDLE_GIVEN_RE.match(l1):
+                    if (pure_space or (not (c0 or c1) and l0 != "duong")) and orig0 in _VN_NON_SURNAME_ACCENTED:
+                        pass
+                    elif (
+                        pure_space
+                        and _VN_SINGLE_SYLLABLE_RE.fullmatch(l1)
+                        and (l0 not in _VN_UNAMBIGUOUS_SURNAMES or (l0, l1) in _VN_UNAMBIGUOUS_TECH_PAIRS)
+                    ):
+                        pass
+                    else:
+                        return True
+            is_unambiguous = l0 in _VN_UNAMBIGUOUS_SURNAMES
+            gap_re = _UNAMBIGUOUS_NAME_GAP_RE if is_unambiguous else _NAME_GAP_RE
+            if not gap_re.match(gap0):
+                continue
+            if l0 in ("mr", "mrs", "miss") and (
+                "." in gap0 or l1 in _VN_SURNAMES or l1 in _EN_LAST_NAMES or l1 in _EN_FIRST_NAMES
+            ):
+                return True
+            if l0 == "ms":
+                if "." in gap0 and not (s0 > 0 and text_variant[s0 - 1].isdigit()):
+                    return True
+                if l1 in _VN_SURNAMES or l1 in _EN_LAST_NAMES:
+                    return True
+            if l0 in _EN_FIRST_NAMES and l1 in _EN_LAST_NAMES:
+                return True
+            if ("," in gap0 or "^" in gap0) and (
+                (l0 in _EN_LAST_NAMES and l1 in _EN_FIRST_NAMES)
+                or (l0 in _VN_SURNAMES and (l1 in _VN_MIDDLES or len(l1) == 1))
+            ):
+                return True
+            if (
+                is_unambiguous
+                and (l0, l1) not in _VN_UNAMBIGUOUS_TECH_PAIRS
+                and (l1 in _VN_MIDDLES or len(l1) == 1)
+            ):
+                any_camel = c0 or c1
+                pure_space = (not any_camel) and gap0.isspace()
+                all_cap_pair = (not any_camel) and (w0[0].isupper() and w1[0].isupper())
+                if pure_space and not all_cap_pair and orig0 in _VN_NON_SURNAME_ACCENTED:
+                    continue
+                return True
+
     return False
 
 
@@ -499,9 +869,15 @@ def _validate_clean_identifier_impl(
     max_len: int,
     allow_iso_utc: bool,
     allow_dicom_geometry_keys: bool,
+    allow_clinician_title: bool = False,
 ) -> str:
     safe_field = _safe_label(field_name, "id")
-    if type(ascii_only) is not bool or type(allow_iso_utc) is not bool or type(allow_dicom_geometry_keys) is not bool:
+    if (
+        type(ascii_only) is not bool
+        or type(allow_iso_utc) is not bool
+        or type(allow_dicom_geometry_keys) is not bool
+        or type(allow_clinician_title) is not bool
+    ):
         raise PhiF06GuardError(f"{safe_field}: INVALID_IDENTIFIER_TYPE")
     if type(max_len) is not int or max_len < 1:
         raise PhiF06GuardError(f"{safe_field}: INVALID_IDENTIFIER_LENGTH")
@@ -539,9 +915,10 @@ def _validate_clean_identifier_impl(
     # Prepare Pass A (normalized raw + NFD-folded + CamelCase-split) and Pass B (case-folded separator-stripped).
     folded = _fold_diacritics_ascii(value)
     camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
-    stripped = _SEP_STRIP_RE.sub("", folded.lower())
+    folded_lower = folded.lower()
+    stripped = _SEP_STRIP_RE.sub("", folded_lower)
 
-    # 1. PHI & DICOM PS3.15 identifier tags (Pass A + Pass B + 8-hex-digit DICOM tags).
+    # 1. PHI & DICOM PS3.15 identifier tags (Pass A + Pass B + 8-hex-digit/numeric DICOM tags, DICOM PN '^', spaced PHI & person names).
     if (
         _PHI_RAW_MARKER_RE.search(folded)
         or _PHI_RAW_MARKER_RE.search(camel_split)
@@ -551,6 +928,11 @@ def _validate_clean_identifier_impl(
         or _DICOM_HEX_TAG_RE.search(folded)
         or _PHI_STRIPPED_MARKER_RE.search(stripped)
         or _DICOM_TAG_STRIPPED_RE.search(stripped)
+        or _PHI_DICOM_NUMERIC_TAG_RE.search(folded_lower)
+        or _PHI_DICOM_PN_CARET_RE.search(folded)
+        or _PHI_DICOM_PN_CARET_RE.search(camel_split)
+        or _PHI_SPACED_SHORT_RE.search(folded_lower)
+        or _has_person_name_match(value, folded, camel_split, allow_clinician_title=allow_clinician_title)
     ):
         raise PhiF06GuardError(f"{safe_field}: PHI_MARKER_DETECTED")
 
@@ -583,6 +965,10 @@ def _validate_clean_identifier_impl(
         or _F06_RAW_RE.search(folded)
         or _F06_RAW_RE.search(camel_split)
         or _F06_STRIPPED_RE.search(stripped)
+        or _F06_SUPP_HU_GV_RE.search(folded)
+        or _F06_SUPP_HU_GV_RE.search(camel_split)
+        or _F06_SUPP_D_CLASS_RE.search(folded)
+        or _F06_SUPP_VN_GREY_RE.search(folded_lower)
     ):
         raise PhiF06GuardError(f"{safe_field}: F06_DENSITY_CLAIM_DETECTED")
 
@@ -592,7 +978,7 @@ def _validate_clean_identifier_impl(
     if _PHI_SLASH_PATH_RE.search(nfkc_dash) or _PHI_SLASH_PATH_RE.search(folded):
         raise PhiF06GuardError(f"{safe_field}: PHI_PATH_DETECTED")
 
-    # 8. Reject any remaining non-Latin script letters (homoglyph / script-mixing defense-in-depth).
+    # 8. Reject any remaining non-Latin script letters, Lm modifier letters, or unmapped non-ASCII letters.
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
         raise PhiF06GuardError(f"{safe_field}: FORBIDDEN_UNICODE_CATEGORY")
 
@@ -606,6 +992,7 @@ def validate_clean_identifier(
     ascii_only: bool = False,
     max_len: int = 128,
     allow_iso_utc: bool = False,
+    allow_clinician_title: bool = False,
 ) -> str:
     """Validate a plain ``str`` identifier against PHI, DICOM, path, digit-run, and F06 leaks.
 
@@ -619,6 +1006,36 @@ def validate_clean_identifier(
         max_len=max_len,
         allow_iso_utc=allow_iso_utc,
         allow_dicom_geometry_keys=True,
+        allow_clinician_title=allow_clinician_title,
+    )
+
+
+def validate_pseudonymous_id(
+    value: object,
+    *,
+    field_name: str = "id",
+    max_len: int = 128,
+    allow_dot: bool = True,
+) -> str:
+    """Restrict an identifier to strict pseudonymous ASCII tokens and run full zero-echo PHI/DICOM/F06 checks."""
+    safe_field = _safe_label(field_name, "id")
+    if type(max_len) is not int or max_len < 1 or type(allow_dot) is not bool:
+        raise PhiF06GuardError(f"{safe_field}: INVALID_IDENTIFIER_TYPE")
+    if type(value) is not str:
+        raise PhiF06GuardError(f"{safe_field}: INVALID_IDENTIFIER_TYPE")
+    if len(value) > max_len:
+        raise PhiF06GuardError(f"{safe_field}: INVALID_IDENTIFIER_LENGTH")
+    pattern = _PSEUDONYMOUS_ID_RE if allow_dot else _PSEUDONYMOUS_ID_NO_DOT_RE
+    if pattern.fullmatch(value) is None:
+        raise PhiF06GuardError(f"{safe_field}: INVALID_PSEUDONYMOUS_ID")
+    return _validate_clean_identifier_impl(
+        value,
+        field_name=safe_field,
+        ascii_only=True,
+        max_len=max_len,
+        allow_iso_utc=False,
+        allow_dicom_geometry_keys=False,
+        allow_clinician_title=False,
     )
 
 

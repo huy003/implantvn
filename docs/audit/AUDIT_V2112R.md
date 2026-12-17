@@ -1,0 +1,21 @@
+VERDICT: FAIL
+
+# AUDIT-V2112R — Independent Re-Audit of `V2-112 R2` (`team/AUDIT-V2112`)
+- **Audited commit SHA:** `cd294e1` | **Main base SHA:** `bcc5efe` (merge-base `c82dd61`)
+- **Severity Counts (New Findings):** `0 P0 · 1 P1 · 0 P2 · 1 P3`
+- **All 6 Original `AUDIT-V2112` Findings VERIFIED CLOSED (Dual-Runtime `.venv 3.14.6` + `PythonSlicer 3.9.10`, imports strictly inside `AUDIT-V2112`):**
+  - `P1-1`: Full-depth `CSK 4.8(10)`, stacked `CSK 4.8->5.8->6.8`, opening `CSK 12.0(10)`, near-full-depth `CSK 4.8(5.0+1ULP / 5.01 / 9.99)`, stacked shallow, interleaved re-stacked CSK, and partial-depth non-CS overprep `4.8(4.0)`/`4.8(5.0)` -> ALL FAIL; valid terminal `2.0->2.8->3.5->CSK 4.2(2.5)` and mid `2.0->2.8->CSK 3.8(3.0)->3.5(10)` -> PASS.
+  - `P1-2`: `2.0->2.8->CSK 3.8(1.0)`, `[CSK 3.8(1.0)]`, `2.0->2.8->FINAL 3.8(0.5)` -> ALL FAIL (`FINAL_DIAMETER_OUT_OF_RANGE`).
+  - `P2-1`: `2.0(10)->CSK 2.5(2)->3.5(10)` reports exact `33/49 = 0.6735`; mid-CSK `step_annular_areas_mm2` all `>= 0.0` (`+3.4636 mm^2` on step 3).
+  - `P2-2` & `P3-1`: `EvilStr` keys in `ReviewGraph.__dict__`/`rg.a`/`Artifact.__dict__` (and `Artifact.state`) rejected with 0 echo; duplicate `site_id` `[qc_46, qc_46]` rejected.
+  - `P3-2` & Gates PASS: `pytest -q -n 1 --tb=short -rs tests/test_v2_112_guided_osteotomy_sequence_qc.py` -> `80 passed in 2.51s` (0 skipped, 0 failed); `PythonSlicer 3.9.10` `real_lower` `(450,550,550)` & `real_upper` `(262,394,394)` PASS (`vol=113.41`, `ReviewGraph` immutable); exact 4 NEW V2-112 files (`0` `re` imports, canonical `ivn.phi_f06_guard` reuse, `0` edits to existing files/`tests/contracts/`, `0 legacy ortho branding`), clean `git merge-tree --write-tree main HEAD` (`1a59b4e1`), `AST_39_OK 3`, `check_portability` (`0 violations`), `check_windows_readiness` (`270 files, 0 findings`), `check_wp_gate --wp V2-112 --base main` (`OK`).
+
+## New Blocking P1 Finding (Reproduced on BOTH `.venv 3.14.6` & `PythonSlicer 3.9.10`)
+- **P1-1 (`ivn/drill_sequence_qc.py:575-611`, `drill_sequence_qc_step.py:501-534`) — Shallow non-countersink intermediate steps bypass `DIAMETER_STEP_JUMP_EXCEEDED`, allow unpiloted bone plunges, and under-report `max_diameter_step_jump_mm_measured` / `max_area_removal_ratio_measured`:**
+  - Repro 1 (1-bit flip of `test_05` #3, `planned_d=4.0, planned_l=10.0, max_jump=1.0`): `2.0(10)->3.0(2.0, is_countersink=True)->3.6(10)` returns **`FAIL ('DIAMETER_STEP_JUMP_EXCEEDED',)`** (`max_jump=1.6`, `max_ratio=0.6914`), while flipping ONLY `is_countersink=False` on the identical 3D osteotomy (`vol=101.7876 mm^3`, `step_annular_areas_mm2[2]=7.0372 mm^2` = `69.14%` of `(pi/4)*3.6^2`) turns it into **`PASS`** (`max_jump=1.0`, `max_ratio=0.5556` — self-contradicting `step_annular_areas_mm2[2]`).
+  - Repro 2 (6x jump bypass): `1.0(10)->1.5(0.1)->2.0(0.1)->2.5(0.1)->3.0(0.1)->3.5(0.1)->4.0(10)` (`max_jump=0.5`) returns **`PASS`** (`max_jump=0.5`, `max_ratio=0.5556`) despite a `3.0 mm` (6x limit) jump (`93.75%` area removal, `ann_last=11.781 mm^2`) across `[0.1, 10.0]`.
+  - Repro 3 (unpiloted plunge & P2-1 flip): `2.0(1.0)->2.8(1.0)->3.6(10.0)` (`max_jump=0.8`) returns **`PASS`** despite plunging `3.6 mm` into `9.0 mm` of unpiloted bone; `2.0(10)->2.5(2.0, is_countersink=False)->3.5(10)` (`max_jump=1.5`) reports `max_ratio=0.4898` vs actual `[2,10]` body ratio `33/49=0.6735`.
+  - Fix (in BOTH `ivn/drill_sequence_qc.py` & `drill_sequence_qc_step.py`): Inside the stepped-slab loop (before updating `slab_max_d[s_idx]`), for each cut slab (`z_hi <= dep_f and d_sq_f > slab_max_d_sq[s_idx]`): if `prev_d = slab_max_d[s_idx] > 0`, track `slab_jump = d_f - prev_d` (failing `jump_ok` if `> max_jump_thresh_f`) and `slab_ratio = (d_sq_f - slab_max_d_sq[s_idx]) / d_sq_f`; if `prev_d == 0` and `i > 0` and `d_f > first_pilot_d_f` (wider drill plunging deeper than pilot, while preserving single-step `i==0` and staged same-diameter pilot `2.0(6)->2.0(10)`), enforce `d_f <= max_jump_thresh_f` and track ratio `1`.
+
+## New Non-Blocking P3 Finding
+- **P3-1 (`drill_sequence_qc_step.py:787-795`) — Unicode NFC vs NFD visually identical Vietnamese `site_id` bypasses duplicate `site_id` rejection:** `[NFC("răng_46"), NFD("ra\u0306ng_46")]` returns `PASS` with `site_count=2` and doubled cumulative volume/energy on both runtimes; normalize `unicodedata.normalize("NFC", sid)` as the `seen_site_ids` key.

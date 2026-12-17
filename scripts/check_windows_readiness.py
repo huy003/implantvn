@@ -9,7 +9,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -184,10 +187,40 @@ def scan_file(path: Path, display_root: Path | None = None) -> list[portability.
     return sorted(findings, key=lambda f: (f.line, f.rule))
 
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+
+
+def _configure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Windows cp1252 consoles never crash."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _ensure_utf8_mode() -> int | None:
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, _UTF8_REEXEC_ENV: "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
 def main(argv=None) -> int:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*", type=Path, help="Python files or directories (default: ivn slicer scripts)")
     parser.add_argument("--json", action="store_true", help="Print a machine-readable report")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 when any Windows-readiness finding is reported")
     args = parser.parse_args(argv)
     targets = args.targets or [ROOT / subdir for subdir in DEFAULT_TARGETS]
     for target in targets:
@@ -199,14 +232,20 @@ def main(argv=None) -> int:
     findings = [item for path in files for item in scan_file(path, ROOT)]
     counts = Counter(item.rule for item in findings)
     if args.json:
-        report = {"files": len(files), "counts": counts, "findings": [asdict(f) for f in findings]}
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        report = {"files": len(files), "counts": dict(counts), "findings": [asdict(f) for f in findings]}
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         for finding in findings:
             print(finding.format())
-        print(f"Windows readiness: {len(files)} files, {len(findings)} findings (advisory)")
+        mode_label = "strict" if args.strict else "advisory"
+        print(f"Windows readiness: {len(files)} files, {len(findings)} findings ({mode_label})")
+    if args.strict:
+        return int(bool(findings))
     return int(bool(counts["SCAN_ERROR"]))
 
 
 if __name__ == "__main__":
+    _reexec = _ensure_utf8_mode()
+    if _reexec is not None:
+        raise SystemExit(_reexec)
     raise SystemExit(main())

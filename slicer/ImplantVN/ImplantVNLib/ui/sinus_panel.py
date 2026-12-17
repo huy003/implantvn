@@ -15,6 +15,12 @@ from ivn.sinus_lift import SinusLiftPlanSpec
 from ..logic import sinus_step
 
 
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
+
+
 class SinusPanel:
     def __init__(
         self,
@@ -163,11 +169,18 @@ class SinusPanel:
         return self._get_implant() if self._get_implant is not None else None
 
     def _toggle_draft(self, *_args: Any) -> None:
-        self._invalidate()
+        active = self._active is True
         direction = self._points.get("direction")
+        if not active:
+            if direction is not None and direction.GetScene() is not None:
+                direction.SetDisplayVisibility(False)
+                self._stop_placement(direction)
+            return
+        self._invalidate()
         if direction is not None and direction.GetScene() is not None:
-            direction.SetDisplayVisibility(not self._draft_collapsed())
-            if self._draft_collapsed():
+            show_draft = not self._draft_collapsed()
+            direction.SetDisplayVisibility(show_draft)
+            if not show_draft:
                 self._stop_placement(direction)
 
     def _draft_collapsed(self) -> bool:
@@ -234,6 +247,8 @@ class SinusPanel:
         self._site_button.setEnabled(False)
         self._lift.setEnabled(False)
         self._graft.setEnabled(False)
+        if hasattr(self._draft, "setEnabled"):
+            self._draft.setEnabled(False)
 
     def _clear_points(self) -> None:
         for node in self._points.values():
@@ -252,7 +267,7 @@ class SinusPanel:
             tuple(implant.platform_lps), tuple(implant.axis_lps), implant.diameter_mm, implant.length_mm,
         )
         volume_changed = volume != self._volume
-        active = volume is not None and self._is_active()
+        active = volume is not None and self._is_active() is True
         if volume_changed or (self._active and not active):
             self._detach()
             self._invalidate()
@@ -284,6 +299,8 @@ class SinusPanel:
         self._site_button.setEnabled(active)
         self._lift.setEnabled(active and implant is not None)
         self._graft.setEnabled(active and implant is not None)
+        if hasattr(self._draft, "setEnabled"):
+            self._draft.setEnabled(active)
         if volume is None:
             self._status.setText("Nạp ảnh CBCT để chọn vùng xoang.")
 
@@ -375,7 +392,7 @@ class SinusPanel:
             self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
             self._invalidate()
-            self._status.setText(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}")
+            self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
 
     def run_graft(self) -> None:
         self.refresh()
@@ -395,7 +412,7 @@ class SinusPanel:
             self._status.setText("\n".join(result.display_lines()))
         except (SinusError, FrameError, GeometryError, GraftRegionError, RuntimeError, ValueError, ArithmeticError) as exc:
             self._invalidate()
-            self._status.setText(f"Ghép sống hàm BLOCKED • {exc}")
+            self._status.setText(_sanitize_status(f"Ghép sống hàm BLOCKED • {exc}"))
 
 
 def attach_sinus_panel(
@@ -440,5 +457,16 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
         mask = masks.get("bone")
         return None if mask is None else LabelMap(mask.data, mask.affine_ijk_to_lps)
 
+    def _is_active() -> bool:
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        step_avail = getattr(session, "step_available", None)
+        return (
+            session.current_step == 3
+            and getattr(layers, "mode", None) == "clinician"
+            and getattr(gate, "is_intake_blocked", None) is False
+            and (not callable(step_avail) or step_avail(3) is True)
+        )
+
     return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
-                              is_active=lambda: session.current_step == 3)
+                              is_active=_is_active)

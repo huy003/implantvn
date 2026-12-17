@@ -37,6 +37,19 @@ def resolve_backend(backend: str = "auto") -> str:
     return "numpy"
 
 
+def _exact_nondegenerate(t) -> bool:
+    from fractions import Fraction
+
+    a, b, c = [[Fraction(float(x)) for x in row] for row in t]
+    e1 = [b[k] - a[k] for k in range(3)]
+    e2 = [c[k] - a[k] for k in range(3)]
+    return bool(
+        (e1[1] * e2[2] - e1[2] * e2[1])
+        or (e1[2] * e2[0] - e1[0] * e2[2])
+        or (e1[0] * e2[1] - e1[1] * e2[0])
+    )
+
+
 def _triangles(v, f, *, allow_degenerate=False):
     from ivn.mesh_ops import MeshOpsError, _check_mesh
     try:
@@ -44,9 +57,19 @@ def _triangles(v, f, *, allow_degenerate=False):
     except MeshOpsError as exc:
         raise ValueError(str(exc)) from exc
     tri = v[f]
-    normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    if not np.isfinite(normals).all() or (not allow_degenerate and np.any((normals == 0).all(axis=1))):
-        raise ValueError("tam giác suy biến hoặc pháp tuyến không hữu hạn")
+    if not allow_degenerate and len(tri):
+        eps64 = float(np.finfo(np.float64).eps)
+        tiny64 = float(np.finfo(np.float64).tiny)
+        with np.errstate(over="ignore", invalid="ignore"):
+            e1 = tri[:, 1] - tri[:, 0]
+            e2 = tri[:, 2] - tri[:, 0]
+            normals = np.cross(e1, e2)
+            em = np.abs(e1).max(axis=1) * np.abs(e2).max(axis=1)
+            bnd = 16.0 * eps64 * em + 16.0 * tiny64
+            unc = ~np.isfinite(normals).all(axis=1) | ~np.isfinite(bnd) | (np.abs(normals).max(axis=1) <= bnd)
+        for idx in np.flatnonzero(unc).tolist():
+            if not _exact_nondegenerate(tri[idx]):
+                raise ValueError("tam giác suy biến hoặc pháp tuyến không hữu hạn")
     return v, f, tri
 
 
@@ -78,7 +101,10 @@ def _exact_hit(tri, origin, direction, tmin, tmax):
     u, v = det(h, g, d) / denom, det(e, h, d) / denom
     t = -det(e, g, h) / denom
     if u >= 0 and v >= 0 and u + v <= 1 and tmin <= t <= tmax:
-        return float(t)
+        try:
+            return float(t)
+        except OverflowError:
+            return float(np.inf if t > 0 else -np.inf)
     return None
 
 
@@ -88,13 +114,15 @@ class _BoundsTree:
     def __init__(self, tri):
         self._tri = tri
         lo, hi = self._tri.min(axis=1), self._tri.max(axis=1)
-        centres = (lo + hi) * 0.5
+        centres = 0.5 * lo + 0.5 * hi
 
         def build(ids):
             bounds = (lo[ids].min(axis=0), hi[ids].max(axis=0))
             if len(ids) <= 16:
                 return bounds, ids, ()
-            axis = np.ptp(centres[ids], axis=0).argmax()
+            c_sub = centres[ids]
+            span = 0.5 * c_sub.max(axis=0) - 0.5 * c_sub.min(axis=0)
+            axis = span.argmax()
             mid = len(ids) // 2
             ids = ids[np.argpartition(centres[ids, axis], mid)]
             return bounds, None, (build(ids[:mid]), build(ids[mid:]))
@@ -147,16 +175,28 @@ class TriangleBVH(_BoundsTree):
 
         def slab(lo, hi):
             near, far = tmin, tmax
-            for k in range(3):
-                if d[k] == 0:
-                    if not lo[k] <= o[k] <= hi[k]:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                for k in range(3):
+                    if d[k] == 0:
+                        if not lo[k] <= o[k] <= hi[k]:
+                            return False
+                        continue
+                    dl = lo[k] - o[k]
+                    dh = hi[k] - o[k]
+                    dk = d[k]
+                    if not (np.isfinite(dl) and np.isfinite(dh)):
+                        dl = 0.5 * lo[k] - 0.5 * o[k]
+                        dh = 0.5 * hi[k] - 0.5 * o[k]
+                        dk = 0.5 * dk
+                        if dk == 0.0:
+                            continue
+                    a, b = dl / dk, dh / dk
+                    if np.isnan(a) or np.isnan(b):
+                        continue
+                    near = max(near, np.nextafter(min(a, b), -np.inf))
+                    far = min(far, np.nextafter(max(a, b), np.inf))
+                    if near > far:
                         return False
-                    continue
-                a, b = (lo[k] - o[k]) / d[k], (hi[k] - o[k]) / d[k]
-                near = max(near, np.nextafter(min(a, b), -np.inf))
-                far = min(far, np.nextafter(max(a, b), np.inf))
-                if near > far:
-                    return False
             return True
 
         leaves = list(self._candidates(slab))
@@ -167,24 +207,42 @@ class TriangleBVH(_BoundsTree):
         # identically in the ray frame, even when an edge reverses winding.
         z = np.abs(d).argmax()
         x, y = (z + 1) % 3, (z + 2) % 3
-        p = self._tri[ids] - o
-        # Keep the common d[z] factor to avoid rounding d[x]/d[z] on oblique rays.
-        u = p[:, :, x] * d[z] - p[:, :, z] * d[x]
-        v = p[:, :, y] * d[z] - p[:, :, z] * d[y]
-        w = u[:, [1, 2, 0]] * v[:, [2, 0, 1]] - v[:, [1, 2, 0]] * u[:, [2, 0, 1]]
-        det = w.sum(axis=1)
-        num = np.einsum("ij,ij->i", w, p[:, :, z])
-        denom = det * d[z]
-        # Roundoff only selects a slower arithmetic path. It never admits a hit.
-        extent = np.abs(p).max(axis=(1, 2))
-        bound = 64 * np.finfo(float).eps * (extent * d[z]) ** 2
-        uncertain = (np.abs(w).min(axis=1) <= bound) | (np.abs(det) <= bound)
-        uncertain |= np.abs(num) <= bound * extent
-        if mode == "segment":
-            uncertain |= np.abs(num - denom) <= bound * (extent + abs(d[z]))
-        keep = ~uncertain & ((w >= 0).all(axis=1) | (w <= 0).all(axis=1))
-        t = np.divide(num, denom, out=np.zeros_like(num), where=keep)
-        keep &= (t >= tmin) & (t <= tmax)
+        eps64 = float(np.finfo(np.float64).eps)
+        tiny64 = float(np.finfo(np.float64).tiny)
+        sub_floor = 16.0 * tiny64
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            p = self._tri[ids] - o
+            # Keep the common d[z] factor to avoid rounding d[x]/d[z] on oblique rays.
+            u = p[:, :, x] * d[z] - p[:, :, z] * d[x]
+            v = p[:, :, y] * d[z] - p[:, :, z] * d[y]
+            w = u[:, [1, 2, 0]] * v[:, [2, 0, 1]] - v[:, [1, 2, 0]] * u[:, [2, 0, 1]]
+            det = w.sum(axis=1)
+            num = np.einsum("ij,ij->i", w, p[:, :, z])
+            denom = det * d[z]
+            # Roundoff only selects a slower arithmetic path. It never admits a hit.
+            extent = np.abs(p).max(axis=(1, 2))
+            bound = 64.0 * eps64 * (extent * d[z]) ** 2 + sub_floor
+            uncertain = (
+                (np.abs(w).min(axis=1) <= bound)
+                | (np.abs(det) <= bound)
+                | (np.abs(denom) <= bound * abs(d[z]) + sub_floor)
+                | ~np.isfinite(w).all(axis=1)
+                | ~np.isfinite(det)
+                | ~np.isfinite(num)
+                | ~np.isfinite(denom)
+                | ~np.isfinite(bound)
+            )
+            uncertain |= np.abs(num) <= bound * extent + sub_floor
+            if mode == "segment":
+                uncertain |= np.abs(num - denom) <= bound * (extent + abs(d[z])) + sub_floor
+            keep = ~uncertain & ((w >= 0).all(axis=1) | (w <= 0).all(axis=1))
+            t = np.divide(num, denom, out=np.zeros_like(num), where=keep)
+            bad_t = keep & ~np.isfinite(t)
+            if bad_t.any():
+                uncertain |= bad_t
+                keep[bad_t] = False
+                t[bad_t] = 0.0
+            keep &= (t >= tmin) & (t <= tmax)
         for i in np.flatnonzero(uncertain):
             exact = _exact_hit(self._tri[ids[i]], o, d, tmin, tmax)
             if exact is not None:
@@ -224,11 +282,15 @@ def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray], pad: float = 
     h = float(max(np.median(ext) * 2.0, 1e-6))
     # A few giant faces among tiny ones can force quadratic subdivision
     # in the grid. Use unsplit bounds when even one face exceeds the budget.
-    if np.max(ext) / h > max(128, np.sqrt(n)):
+    if np.max(ext) / h > max(128, np.sqrt(n)) or pad > 0.25 * h:
         return _BoundsTree(tri)._pairs(query, pad)
     ptri, owner = _pieces(tri, np.arange(n, dtype=np.int64), h)
-    lo = ptri.min(axis=1)
-    hi = ptri.max(axis=1)
+    coord_scale = float(np.max(np.abs(ptri))) if len(ptri) else 1.0
+    grid_pad = max(float(pad), 4.0 * float(np.finfo(np.float64).eps) * max(coord_scale, 1.0))
+    if grid_pad > 0.25 * h:
+        return _BoundsTree(tri)._pairs(query, pad)
+    lo = ptri.min(axis=1) - grid_pad
+    hi = ptri.max(axis=1) + grid_pad
     org = lo.min(axis=0)
     i0 = np.floor((lo - org) / h).astype(np.int64)
     i1 = np.floor((hi - org) / h).astype(np.int64)
@@ -332,74 +394,313 @@ def _candidate_pairs_vtk(v: np.ndarray, f: np.ndarray, query: Optional[np.ndarra
     return np.stack([key // n, key % n], axis=1)
 
 
-def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Möller: trả (cắt, đồng phẳng) cho từng cặp (m,3,3)."""
-    a0, a1, a2 = t1[:, 0], t1[:, 1], t1[:, 2]
-    b0, b1, b2 = t2[:, 0], t2[:, 1], t2[:, 2]
-    n1 = np.cross(a1 - a0, a2 - a0)
-    n2 = np.cross(b1 - b0, b2 - b0)
-    l1 = np.linalg.norm(n1, axis=1)
-    l2 = np.linalg.norm(n2, axis=1)
-    ok = (l1 > 0) & (l2 > 0)
-    l1 = np.where(ok, l1, 1.0)
-    l2 = np.where(ok, l2, 1.0)
-    d2 = np.einsum("mj,mkj->mk", n1, t2 - a0[:, None, :]) / l1[:, None]   # t2 tới mặt phẳng t1
-    d1 = np.einsum("mj,mkj->mk", n2, t1 - b0[:, None, :]) / l2[:, None]
-    d2 = np.where(np.abs(d2) <= eps, 0.0, d2)
-    d1 = np.where(np.abs(d1) <= eps, 0.0, d1)
-    sep = ((d2 > 0).all(1) | (d2 < 0).all(1) | (d1 > 0).all(1) | (d1 < 0).all(1))
-    cop = (d2 == 0).all(1) | (d1 == 0).all(1)
-    D = np.cross(n1, n2)
-    ax = np.abs(D).argmax(axis=1)
-    r = np.arange(len(t1))
+def _exact_tri_tri_pair(t1: np.ndarray, t2: np.ndarray) -> Tuple[bool, bool]:
+    """Exact rational triangle-triangle predicate (transverse_hit, coplanar) on binary float64 inputs."""
+    from fractions import Fraction
 
-    def interval(t, d):
-        # chiếu lên ax; cạnh cắt mặt phẳng (tọa độ giao tuyến)
-        p = t[r[:, None], np.arange(3)[None, :], ax[:, None]]
+    a0 = (Fraction(float(t1[0, 0])), Fraction(float(t1[0, 1])), Fraction(float(t1[0, 2])))
+    a1 = (Fraction(float(t1[1, 0])), Fraction(float(t1[1, 1])), Fraction(float(t1[1, 2])))
+    a2 = (Fraction(float(t1[2, 0])), Fraction(float(t1[2, 1])), Fraction(float(t1[2, 2])))
+    b0 = (Fraction(float(t2[0, 0])), Fraction(float(t2[0, 1])), Fraction(float(t2[0, 2])))
+    b1 = (Fraction(float(t2[1, 0])), Fraction(float(t2[1, 1])), Fraction(float(t2[1, 2])))
+    b2 = (Fraction(float(t2[2, 0])), Fraction(float(t2[2, 1])), Fraction(float(t2[2, 2])))
+
+    def sub(p, q):
+        return (p[0] - q[0], p[1] - q[1], p[2] - q[2])
+
+    def cross(u, v):
+        return (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+
+    def dot(u, v):
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    n1 = cross(sub(a1, a0), sub(a2, a0))
+    if not (n1[0] or n1[1] or n1[2]):
+        return False, False
+    n2 = cross(sub(b1, b0), sub(b2, b0))
+    if not (n2[0] or n2[1] or n2[2]):
+        return False, False
+
+    o2 = (dot(n1, sub(b0, a0)), dot(n1, sub(b1, a0)), dot(n1, sub(b2, a0)))
+    if (o2[0] > 0 and o2[1] > 0 and o2[2] > 0) or (o2[0] < 0 and o2[1] < 0 and o2[2] < 0):
+        return False, False
+    if o2[0] == 0 and o2[1] == 0 and o2[2] == 0:
+        return False, True
+
+    o1 = (dot(n2, sub(a0, b0)), dot(n2, sub(a1, b0)), dot(n2, sub(a2, b0)))
+    if (o1[0] > 0 and o1[1] > 0 and o1[2] > 0) or (o1[0] < 0 and o1[1] < 0 and o1[2] < 0):
+        return False, False
+    if o1[0] == 0 and o1[1] == 0 and o1[2] == 0:
+        return False, True
+
+    if (o2[0] >= 0 and o2[1] >= 0 and o2[2] >= 0) or (o2[0] <= 0 and o2[1] <= 0 and o2[2] <= 0):
+        if (o2[0] == 0) + (o2[1] == 0) + (o2[2] == 0) == 1:
+            return False, False
+    if (o1[0] >= 0 and o1[1] >= 0 and o1[2] >= 0) or (o1[0] <= 0 and o1[1] <= 0 and o1[2] <= 0):
+        if (o1[0] == 0) + (o1[1] == 0) + (o1[2] == 0) == 1:
+            return False, False
+
+    D = cross(n1, n2)
+    ax = 0
+    best_d = abs(D[0])
+    if abs(D[1]) > best_d:
+        ax, best_d = 1, abs(D[1])
+    if abs(D[2]) > best_d:
+        ax = 2
+
+    def exact_interval(pts, o):
         vals = []
         for i in range(3):
+            if o[i] == 0:
+                vals.append(pts[i][ax])
             j = (i + 1) % 3
-            den = d[:, i] - d[:, j]
-            cross = (d[:, i] * d[:, j] < 0) | (d[:, i] == 0)
-            tt = np.where(den != 0, d[:, i] / np.where(den == 0, 1.0, den), 0.0)
-            pt = p[:, i] + (p[:, j] - p[:, i]) * tt
-            vals.append(np.where(cross, pt, np.nan))
-        v = np.stack(vals, axis=1)
-        return np.nanmin(np.where(np.isnan(v), np.inf, v), axis=1), np.nanmax(np.where(np.isnan(v), -np.inf, v), axis=1)
+            if (o[i] > 0 and o[j] < 0) or (o[i] < 0 and o[j] > 0):
+                oi, oj = o[i], o[j]
+                pi, pj = pts[i][ax], pts[j][ax]
+                vals.append(pi + (pj - pi) * oi / (oi - oj))
+        return min(vals), max(vals)
 
-    lo1, hi1 = interval(t1, d1)
-    lo2, hi2 = interval(t2, d2)
-    hit = (~sep) & (~cop) & ok & (np.maximum(lo1, lo2) < np.minimum(hi1, hi2) - eps)
-    # hai tam giác gần đồng phẳng (làm tròn float32 trên mặt phẳng lưới) cho giao tuyến D = n1 x n2 suy biến: khoảng chiếu rác có thể trùng nhau dù hai hộp bao rời hẳn.
-    # Hộp bao không giao (đệm eps) thì KHÔNG thể cắt nhau: loại các "trúng" giả đó (không bao giờ loại cắt thật).
-    bl1, bh1 = t1.min(axis=1), t1.max(axis=1)
-    bl2, bh2 = t2.min(axis=1), t2.max(axis=1)
-    hit &= (bl1 <= bh2 + eps).all(axis=1) & (bl2 <= bh1 + eps).all(axis=1)
-    return hit, cop & ~sep & ok
+    lo1, hi1 = exact_interval((a0, a1, a2), o1)
+    lo2, hi2 = exact_interval((b0, b1, b2), o2)
+    return (lo1 if lo1 > lo2 else lo2) < (hi1 if hi1 < hi2 else hi2), False
 
 
-def _coplanar_overlap(a, b):
-    """Strict positive-area overlap via six separating axes in the dominant projection."""
-    from ivn.mesh_ops import _CROSS_ROUNDOFF
+def _exact_coplanar_overlap_pair(t1: np.ndarray, t2: np.ndarray) -> bool:
+    """Exact rational positive-area 2D overlap test for genuinely coplanar non-degenerate triangles."""
+    from fractions import Fraction
 
-    normal = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
-    drop = np.abs(normal).argmax(axis=1)
-    axes = (drop[:, None, None] + np.array([1, 2])) % 3
-    a = np.take_along_axis(a, axes, axis=2)
-    b = np.take_along_axis(b, axes, axis=2)
-    overlap = np.ones(len(a), bool)
-    for tri, other in ((a, b), (b, a)):
+    a = tuple((Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2]))) for r in t1)
+    b = tuple((Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2]))) for r in t2)
+    u = (a[1][0] - a[0][0], a[1][1] - a[0][1], a[1][2] - a[0][2])
+    v = (a[2][0] - a[0][0], a[2][1] - a[0][1], a[2][2] - a[0][2])
+    n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    if not (n[0] or n[1] or n[2]):
+        return False
+    drop = 0
+    best = abs(n[0])
+    if abs(n[1]) > best:
+        drop, best = 1, abs(n[1])
+    if abs(n[2]) > best:
+        drop = 2
+    ax0, ax1 = (drop + 1) % 3, (drop + 2) % 3
+    a2 = tuple((p[ax0], p[ax1]) for p in a)
+    b2 = tuple((p[ax0], p[ax1]) for p in b)
+
+    def orient2d(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    for tri, other in ((a2, b2), (b2, a2)):
+        area2 = orient2d(tri[0], tri[1], tri[2])
+        if area2 == 0:
+            return False
+        sgn = 1 if area2 > 0 else -1
         for i in range(3):
-            start = tri[:, i]
-            edge = tri[:, (i + 1) % 3] - start
-            delta = other - start[:, None, :]
-            side = edge[:, None, 0] * delta[:, :, 1] - edge[:, None, 1] * delta[:, :, 0]
-            tip = tri[:, (i + 2) % 3] - start
-            sign = np.sign(edge[:, 0] * tip[:, 1] - edge[:, 1] * tip[:, 0])
-            # A vertex on the supporting line can move a few ulps to either
-            # side under rotation. Scale the determinant error per vertex.
-            tol = _CROSS_ROUNDOFF * np.linalg.norm(edge, axis=1)[:, None] * np.linalg.norm(delta, axis=2)
-            overlap &= (side * sign[:, None] > tol).any(axis=1)
+            p, q = tri[i], tri[(i + 1) % 3]
+            if not any(orient2d(p, q, w) * sgn > 0 for w in other):
+                return False
+    return True
+
+
+def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Filtered Möller predicate with exact rational orient3d/interval fallback: trả (cắt, đồng phẳng)."""
+    _ = eps  # eps pads broad-phase AABBs only; narrow-phase predicates resolve exact binary geometry.
+    m = len(t1)
+    if m == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
+    hit = np.zeros(m, dtype=bool)
+    cop = np.zeros(m, dtype=bool)
+    with np.errstate(over="ignore", invalid="ignore"):
+        a0, a1, a2 = t1[:, 0], t1[:, 1], t1[:, 2]
+        b0, b1, b2 = t2[:, 0], t2[:, 1], t2[:, 2]
+        u1, v1 = a1 - a0, a2 - a0
+        u2, v2 = b1 - b0, b2 - b0
+        n1 = np.cross(u1, v1)
+        n2 = np.cross(u2, v2)
+        um1, vm1 = np.abs(u1).max(axis=1), np.abs(v1).max(axis=1)
+        um2, vm2 = np.abs(u2).max(axis=1), np.abs(v2).max(axis=1)
+        n1_max = np.abs(n1).max(axis=1)
+        n2_max = np.abs(n2).max(axis=1)
+        n1_bnd = 16.0 * eps64 * um1 * vm1 + 16.0 * tiny64
+        n2_bnd = 16.0 * eps64 * um2 * vm2 + 16.0 * tiny64
+        degen_certain = (um1 == 0.0) | (vm1 == 0.0) | (um2 == 0.0) | (vm2 == 0.0)
+        normal_unc = (~degen_certain) & (
+            (n1_max <= n1_bnd) | (n2_max <= n2_bnd)
+            | ~np.isfinite(n1_max) | ~np.isfinite(n2_max)
+            | ~np.isfinite(n1_bnd) | ~np.isfinite(n2_bnd)
+        )
+
+        w2 = t2 - a0[:, None, :]
+        w1 = t1 - b0[:, None, :]
+        o2 = np.einsum("mj,mkj->mk", n1, w2)
+        o1 = np.einsum("mj,mkj->mk", n2, w1)
+        eq2 = (t2[:, :, None, :] == t1[:, None, :, :]).all(axis=3).any(axis=2)
+        eq1 = (t1[:, :, None, :] == t2[:, None, :, :]).all(axis=3).any(axis=2)
+        wm2 = np.abs(w2).max(axis=2)
+        wm1 = np.abs(w1).max(axis=2)
+        ob2 = 64.0 * eps64 * (um1 * vm1)[:, None] * wm2 + 16.0 * tiny64 * np.maximum(wm2, 1.0)
+        ob1 = 64.0 * eps64 * (um2 * vm2)[:, None] * wm1 + 16.0 * tiny64 * np.maximum(wm1, 1.0)
+        o2 = np.where(eq2, 0.0, o2)
+        o1 = np.where(eq1, 0.0, o1)
+        unc2 = (~eq2) & ((np.abs(o2) <= ob2) | ~np.isfinite(o2) | ~np.isfinite(ob2))
+        unc1 = (~eq1) & ((np.abs(o1) <= ob1) | ~np.isfinite(o1) | ~np.isfinite(ob1))
+        s2 = np.where(eq2 | unc2, 0, np.where(o2 > ob2, 1, np.where(o2 < -ob2, -1, 0)))
+        s1 = np.where(eq1 | unc1, 0, np.where(o1 > ob1, 1, np.where(o1 < -ob1, -1, 0)))
+
+        all_same_axis = (
+            (t1 == a0[:, None, :]).all(axis=1) & (t2 == a0[:, None, :]).all(axis=1)
+        ).any(axis=1)
+        cop_certain = (~degen_certain) & (~normal_unc) & (
+            all_same_axis | eq2.all(axis=1) | eq1.all(axis=1)
+        )
+        cop[cop_certain] = True
+
+        sep2 = (s2 > 0).all(axis=1) | (s2 < 0).all(axis=1)
+        sep1 = (s1 > 0).all(axis=1) | (s1 < 0).all(axis=1)
+        certain2 = ~unc2.any(axis=1)
+        certain1 = ~unc1.any(axis=1)
+        one2 = certain2 & ((s2 >= 0).all(axis=1) | (s2 <= 0).all(axis=1)) & ((s2 == 0).sum(axis=1) == 1)
+        one1 = certain1 & ((s1 >= 0).all(axis=1) | (s1 <= 0).all(axis=1)) & ((s1 == 0).sum(axis=1) == 1)
+        resolved = degen_certain | cop_certain | ((~normal_unc) & (sep2 | sep1 | one2 | one1))
+
+        rem = ~resolved
+        need_exact = rem & (normal_unc | ~certain2 | ~certain1)
+        cand_idx = np.flatnonzero(rem & ~need_exact)
+        if cand_idx.size:
+            tc1, tc2 = t1[cand_idx], t2[cand_idx]
+            bl1, bh1 = tc1.min(axis=1), tc1.max(axis=1)
+            bl2, bh2 = tc2.min(axis=1), tc2.max(axis=1)
+            aabb_ok = (bl1 <= bh2).all(axis=1) & (bl2 <= bh1).all(axis=1)
+            sub = cand_idx[aabb_ok]
+            if sub.size:
+                D = np.cross(n1[sub], n2[sub])
+                ax = np.abs(D).argmax(axis=1)
+                d_max = np.abs(D[np.arange(len(sub)), ax])
+                d_bnd = 128.0 * eps64 * (um1[sub] * vm1[sub]) * (um2[sub] * vm2[sub]) + 16.0 * tiny64
+                d_unc = (d_max <= d_bnd) | ~np.isfinite(d_max) | ~np.isfinite(d_bnd)
+                if d_unc.any():
+                    need_exact[sub[d_unc]] = True
+                ok_d = ~d_unc
+                if ok_d.any():
+                    ss = sub[ok_d]
+                    ax_s = ax[ok_d]
+                    rr = np.arange(len(ss))
+
+                    def interval_bounds(t_arr, o_arr, ob_arr, s_arr):
+                        p = t_arr[rr[:, None], np.arange(3)[None, :], ax_s[:, None]]
+                        lo_min_list, lo_max_list, hi_min_list, hi_max_list = [], [], [], []
+                        for i in range(3):
+                            j = (i + 1) % 3
+                            on_plane = s_arr[:, i] == 0
+                            cross = (s_arr[:, i] * s_arr[:, j]) < 0
+                            oi, oj = o_arr[:, i], o_arr[:, j]
+                            obi, obj = ob_arr[:, i], ob_arr[:, j]
+                            den = np.where(cross, oi - oj, 1.0)
+                            den_min = np.where(cross, (np.abs(oi) - obi) + (np.abs(oj) - obj), 1.0)
+                            safe_den = cross & (den_min > 0.0) & np.isfinite(den) & np.isfinite(den_min)
+                            tt = np.where(safe_den, oi / np.where(safe_den, den, 1.0), 0.0)
+                            dt = np.where(safe_den, (obi + obj) / np.where(safe_den, den_min, 1.0) + 4.0 * eps64, 0.0)
+                            pi, pj = p[:, i], p[:, j]
+                            pt_c = pi + (pj - pi) * tt
+                            err_c = np.where(safe_den, np.abs(pj - pi) * dt + 8.0 * eps64 * (np.abs(pi) + np.abs(pj)), np.inf)
+
+                            lo_min_list.append(np.where(on_plane, pi, np.inf))
+                            lo_max_list.append(np.where(on_plane, pi, np.inf))
+                            hi_min_list.append(np.where(on_plane, pi, -np.inf))
+                            hi_max_list.append(np.where(on_plane, pi, -np.inf))
+
+                            lo_min_list.append(np.where(cross, pt_c - err_c, np.inf))
+                            lo_max_list.append(np.where(cross, pt_c + err_c, np.inf))
+                            hi_min_list.append(np.where(cross, pt_c - err_c, -np.inf))
+                            hi_max_list.append(np.where(cross, pt_c + err_c, -np.inf))
+
+                        return (
+                            np.min(np.stack(lo_min_list, axis=1), axis=1),
+                            np.min(np.stack(lo_max_list, axis=1), axis=1),
+                            np.max(np.stack(hi_min_list, axis=1), axis=1),
+                            np.max(np.stack(hi_max_list, axis=1), axis=1),
+                        )
+
+                    lo1_min, lo1_max, hi1_min, hi1_max = interval_bounds(t1[ss], o1[ss], ob1[ss], s1[ss])
+                    lo2_min, lo2_max, hi2_min, hi2_max = interval_bounds(t2[ss], o2[ss], ob2[ss], s2[ss])
+                    finite_ok = (
+                        np.isfinite(lo1_min) & np.isfinite(lo1_max) & np.isfinite(hi1_min) & np.isfinite(hi1_max)
+                        & np.isfinite(lo2_min) & np.isfinite(lo2_max) & np.isfinite(hi2_min) & np.isfinite(hi2_max)
+                    )
+                    def_hit = finite_ok & (np.maximum(lo1_max, lo2_max) < np.minimum(hi1_min, hi2_min))
+                    def_miss = finite_ok & (np.maximum(lo1_min, lo2_min) >= np.minimum(hi1_max, hi2_max))
+                    int_unc = ~(def_hit | def_miss)
+                    hit[ss[def_hit]] = True
+                    if int_unc.any():
+                        need_exact[ss[int_unc]] = True
+
+    for idx in np.flatnonzero(need_exact).tolist():
+        h_ex, c_ex = _exact_tri_tri_pair(t1[idx], t2[idx])
+        hit[idx] = h_ex
+        cop[idx] = c_ex
+
+    return hit, cop
+
+
+def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Strict positive-area overlap via filtered six separating axes with exact rational fallback."""
+    m = len(a)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = a[:, 1] - a[:, 0]
+        v = a[:, 2] - a[:, 0]
+        normal = np.cross(u, v)
+        um = np.abs(u).max(axis=1)
+        vm = np.abs(v).max(axis=1)
+        drop = np.abs(normal).argmax(axis=1)
+        n_max = np.abs(normal[np.arange(m), drop])
+        n_bnd = 16.0 * eps64 * um * vm + 16.0 * tiny64
+        proj_unc = (n_max <= n_bnd) | ~np.isfinite(n_max) | ~np.isfinite(n_bnd)
+        axes = (drop[:, None, None] + np.array([1, 2])) % 3
+        a2 = np.take_along_axis(a, axes, axis=2)
+        b2 = np.take_along_axis(b, axes, axis=2)
+        def_sep = np.zeros(m, dtype=bool)
+        unc = proj_unc.copy()
+        for tri, other in ((a2, b2), (b2, a2)):
+            e01 = tri[:, 1] - tri[:, 0]
+            e02 = tri[:, 2] - tri[:, 0]
+            area2 = e01[:, 0] * e02[:, 1] - e01[:, 1] * e02[:, 0]
+            area_bnd = 16.0 * eps64 * np.abs(e01).max(axis=1) * np.abs(e02).max(axis=1) + 16.0 * tiny64
+            tri_unc = (np.abs(area2) <= area_bnd) | ~np.isfinite(area2) | ~np.isfinite(area_bnd)
+            unc |= tri_unc
+            sgn = np.where(tri_unc, 0.0, np.where(area2 > area_bnd, 1.0, np.where(area2 < -area_bnd, -1.0, 0.0)))
+            valid = (~proj_unc) & (~tri_unc) & (sgn != 0.0)
+            for i in range(3):
+                start = tri[:, i]
+                end = tri[:, (i + 1) % 3]
+                edge = end - start
+                delta = other - start[:, None, :]
+                on_end = (other == start[:, None, :]).all(axis=2) | (other == end[:, None, :]).all(axis=2)
+                side = edge[:, None, 0] * delta[:, :, 1] - edge[:, None, 1] * delta[:, :, 0]
+                side = np.where(on_end, 0.0, side)
+                em = np.abs(edge).max(axis=1)[:, None]
+                dm = np.abs(delta).max(axis=2)
+                tol = 16.0 * eps64 * em * dm + 16.0 * tiny64
+                val = side * sgn[:, None]
+                finite_v = np.isfinite(val) & np.isfinite(tol)
+                def_in = (~on_end) & finite_v & (val > tol)
+                def_out = on_end | (finite_v & (val < -tol))
+                edge_sep = valid & def_out.all(axis=1)
+                edge_not_sep = valid & def_in.any(axis=1)
+                def_sep |= edge_sep
+                unc |= (~edge_sep) & (~edge_not_sep)
+        overlap = ~def_sep
+        need_exact = unc & (~def_sep)
+    for idx in np.flatnonzero(need_exact).tolist():
+        overlap[idx] = _exact_coplanar_overlap_pair(a[idx], b[idx])
     return overlap
 
 

@@ -395,6 +395,7 @@ class PeriImplantSectorAudit:
     fenestration_fraction: float | None
     dehiscence_fenestration_fraction: float | None
     below_min_wall_fraction: float | None
+    probe_saturated_rays: int | None = None
 
 
 @dataclass(frozen=True)
@@ -435,6 +436,300 @@ class PeriImplantBoneEnvelope:
     @property
     def sectors_by_name(self) -> dict[str, PeriImplantSectorAudit]:
         return {item.sector: item for item in self.sectors}
+
+
+def validate_envelope_sample_budget(
+    *,
+    max_probe_mm: float,
+    step_mm: float,
+    n_angles: int,
+    n_depths: int,
+) -> tuple[int, int]:
+    """Validate step count and total ray-sample budget (including final partial interval)."""
+    ratio = max_probe_mm / step_mm
+    if not math.isfinite(ratio) or ratio > float(MAX_ENVELOPE_PROBE_STEPS):
+        raise BoneAuditError(
+            f"effective max_probe_mm / step_mm ({ratio}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
+    n_full = int(math.floor(ratio + 1e-9))
+    if n_full > MAX_ENVELOPE_PROBE_STEPS:
+        raise BoneAuditError(
+            f"probe step count ({n_full}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
+    n_steps = n_full + 1
+    if max_probe_mm - (float(n_full) * step_mm) > 1e-9:
+        n_steps += 1
+    total_samples = int(n_depths) * int(n_angles) * n_steps
+    if total_samples > MAX_ENVELOPE_TOTAL_SAMPLES:
+        raise BoneAuditError(
+            f"total ray samples ({n_depths}x{n_angles}x{n_steps}={total_samples}) exceeds cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
+        )
+    return n_steps, total_samples
+
+
+def _eval_trilinear_point(mask_arr: np.ndarray, p0: float, p1: float, p2: float) -> float:
+    nk, nj, ni = mask_arr.shape
+    ic = min(max(p0, 0.0), float(ni - 1))
+    jc = min(max(p1, 0.0), float(nj - 1))
+    kc = min(max(p2, 0.0), float(nk - 1))
+    i0 = int(math.floor(ic))
+    j0 = int(math.floor(jc))
+    k0 = int(math.floor(kc))
+    i1 = i0 + 1 if i0 + 1 < ni else i0
+    j1 = j0 + 1 if j0 + 1 < nj else j0
+    k1 = k0 + 1 if k0 + 1 < nk else k0
+    u = ic - i0
+    v = jc - j0
+    w = kc - k0
+    ou, ov, ow = 1.0 - u, 1.0 - v, 1.0 - w
+    c000 = 1.0 if mask_arr[k0, j0, i0] else 0.0
+    c100 = 1.0 if mask_arr[k0, j0, i1] else 0.0
+    c010 = 1.0 if mask_arr[k0, j1, i0] else 0.0
+    c110 = 1.0 if mask_arr[k0, j1, i1] else 0.0
+    c001 = 1.0 if mask_arr[k1, j0, i0] else 0.0
+    c101 = 1.0 if mask_arr[k1, j0, i1] else 0.0
+    c011 = 1.0 if mask_arr[k1, j1, i0] else 0.0
+    c111 = 1.0 if mask_arr[k1, j1, i1] else 0.0
+    c00 = c000 * ou + c100 * u
+    c10 = c010 * ou + c110 * u
+    c01 = c001 * ou + c101 * u
+    c11 = c011 * ou + c111 * u
+    return (c00 * ov + c10 * v) * ow + (c01 * ov + c11 * v) * w
+
+
+def _trace_ray_trilinear_exact(
+    mask_arr: np.ndarray,
+    o_ijk: np.ndarray,
+    d_ijk: np.ndarray,
+    max_probe: float,
+    work_budget: int,
+) -> tuple[bool, float, bool, int]:
+    """Exact grid-plane-split cubic trilinear iso-0.5 first-crossing along ray ``o_ijk + s * d_ijk``.
+
+    Returns ``(fov_truncated, wall_mm, probe_saturated, work_units_used)``.
+    Guarantees zero missed sub-voxel defects by isolating every interior polynomial extremum
+    in each integer voxel cell traversed along ``[0, min(max_probe, s_oob)]``.
+    """
+    nk, nj, ni = mask_arr.shape
+    o0, o1, o2 = float(o_ijk[0]), float(o_ijk[1]), float(o_ijk[2])
+    d0, d1, d2 = float(d_ijk[0]), float(d_ijk[1]), float(d_ijk[2])
+    hi0, hi1, hi2 = float(ni - 1), float(nj - 1), float(nk - 1)
+    eps = _FOV_INDEX_EPS
+
+    if not (
+        math.isfinite(o0) and math.isfinite(o1) and math.isfinite(o2)
+        and math.isfinite(d0) and math.isfinite(d1) and math.isfinite(d2)
+    ):
+        return True, math.nan, False, 1
+
+    if (
+        o0 < -eps or o0 > hi0 + eps
+        or o1 < -eps or o1 > hi1 + eps
+        or o2 < -eps or o2 > hi2 + eps
+    ):
+        return True, math.nan, False, 1
+
+    # Check start point s = 0 first (matches discrete first_exit == 0 behavior).
+    if _eval_trilinear_point(mask_arr, o0, o1, o2) < 0.5:
+        return False, 0.0, False, 1
+
+    # Exact ray exit from valid trilinear FOV box [-eps, hi + eps].
+    s_oob = max_probe + 1.0
+    for oc, dc, hic in ((o0, d0, hi0), (o1, d1, hi1), (o2, d2, hi2)):
+        if dc > 1e-15:
+            t_ex = (hic + eps - oc) / dc
+            if t_ex < s_oob:
+                s_oob = t_ex
+        elif dc < -1e-15:
+            t_ex = (-eps - oc) / dc
+            if t_ex < s_oob:
+                s_oob = t_ex
+
+    hits_oob = s_oob < max_probe
+    s_end = max(0.0, min(max_probe, s_oob))
+    if s_end <= 1e-15:
+        if hits_oob:
+            return True, math.nan, False, 1
+        return False, max_probe, True, 1
+
+    # Collect all integer voxel grid-plane crossings inside (0, s_end).
+    knots: list[float] = [0.0, s_end]
+    est_crossings = 1
+    for oc, dc in ((o0, d0), (o1, d1), (o2, d2)):
+        if abs(dc) <= 1e-15:
+            continue
+        c_end = oc + s_end * dc
+        lo_c, hi_c = (oc, c_end) if oc <= c_end else (c_end, oc)
+        m_min = int(math.ceil(lo_c))
+        m_max = int(math.floor(hi_c))
+        if m_max >= m_min:
+            n_cr = (m_max - m_min) + 1
+            est_crossings += n_cr
+            if est_crossings > work_budget:
+                raise BoneAuditError(
+                    f"exact ray cell-traversal work budget exceeded cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
+                )
+            inv_dc = 1.0 / dc
+            for m in range(m_min, m_max + 1):
+                s_val = (float(m) - oc) * inv_dc
+                if 0.0 < s_val < s_end:
+                    knots.append(s_val)
+
+    knots.sort()
+    work_used = max(1, len(knots) - 1)
+    if work_used > work_budget:
+        raise BoneAuditError(
+            f"exact ray cell-traversal work budget exceeded cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
+        )
+
+    sat_tol = 1e-12 * max(1.0, max_probe)
+    for idx in range(len(knots) - 1):
+        s_a = knots[idx]
+        s_b = knots[idx + 1]
+        ds = s_b - s_a
+        if ds <= 1e-15:
+            continue
+        s_mid = 0.5 * (s_a + s_b)
+        pm0 = min(max(o0 + s_mid * d0, 0.0), hi0)
+        pm1 = min(max(o1 + s_mid * d1, 0.0), hi1)
+        pm2 = min(max(o2 + s_mid * d2, 0.0), hi2)
+
+        i0 = min(int(math.floor(pm0)), ni - 2) if ni >= 2 else 0
+        j0 = min(int(math.floor(pm1)), nj - 2) if nj >= 2 else 0
+        k0 = min(int(math.floor(pm2)), nk - 2) if nk >= 2 else 0
+        i1 = i0 + 1 if ni >= 2 else 0
+        j1 = j0 + 1 if nj >= 2 else 0
+        k1 = k0 + 1 if nk >= 2 else 0
+
+        b000 = bool(mask_arr[k0, j0, i0])
+        b100 = bool(mask_arr[k0, j0, i1])
+        b010 = bool(mask_arr[k0, j1, i0])
+        b110 = bool(mask_arr[k0, j1, i1])
+        b001 = bool(mask_arr[k1, j0, i0])
+        b101 = bool(mask_arr[k1, j0, i1])
+        b011 = bool(mask_arr[k1, j1, i0])
+        b111 = bool(mask_arr[k1, j1, i1])
+
+        # Fast path: completely inside solid bone cell (f(t) == 1.0 everywhere).
+        if b000 and b100 and b010 and b110 and b001 and b101 and b011 and b111:
+            continue
+        # Fast path: completely outside bone cell (f(t) == 0.0 everywhere).
+        if not (b000 or b100 or b010 or b110 or b001 or b101 or b011 or b111):
+            if s_a >= max_probe - sat_tol:
+                return False, max_probe, True, work_used
+            return False, float(s_a), False, work_used
+
+        c000 = 1.0 if b000 else 0.0
+        c100 = 1.0 if b100 else 0.0
+        c010 = 1.0 if b010 else 0.0
+        c110 = 1.0 if b110 else 0.0
+        c001 = 1.0 if b001 else 0.0
+        c101 = 1.0 if b101 else 0.0
+        c011 = 1.0 if b011 else 0.0
+        c111 = 1.0 if b111 else 0.0
+
+        a000 = c000
+        a100 = c100 - c000
+        a010 = c010 - c000
+        a001 = c001 - c000
+        a110 = c110 - c100 - c010 + c000
+        a101 = c101 - c100 - c001 + c000
+        a011 = c011 - c010 - c001 + c000
+        a111 = c111 - c110 - c101 - c011 + c100 + c010 + c001 - c000
+
+        u0 = min(max((o0 + s_a * d0) - float(i0), 0.0), 1.0) if i1 > i0 else 0.0
+        v0 = min(max((o1 + s_a * d1) - float(j0), 0.0), 1.0) if j1 > j0 else 0.0
+        w0 = min(max((o2 + s_a * d2) - float(k0), 0.0), 1.0) if k1 > k0 else 0.0
+        al = d0 if i1 > i0 else 0.0
+        be = d1 if j1 > j0 else 0.0
+        ga = d2 if k1 > k0 else 0.0
+
+        p_c0 = (
+            a000
+            + a100 * u0 + a010 * v0 + a001 * w0
+            + a110 * u0 * v0 + a101 * u0 * w0 + a011 * v0 * w0
+            + a111 * u0 * v0 * w0
+        )
+        p_c1 = (
+            a100 * al + a010 * be + a001 * ga
+            + a110 * (u0 * be + v0 * al)
+            + a101 * (u0 * ga + w0 * al)
+            + a011 * (v0 * ga + w0 * be)
+            + a111 * (u0 * v0 * ga + u0 * w0 * be + v0 * w0 * al)
+        )
+        p_c2 = (
+            a110 * al * be + a101 * al * ga + a011 * be * ga
+            + a111 * (u0 * be * ga + v0 * al * ga + w0 * al * be)
+        )
+        p_c3 = a111 * al * be * ga
+
+        if p_c0 < 0.5:
+            if s_a >= max_probe - sat_tol:
+                return False, max_probe, True, work_used
+            return False, float(s_a), False, work_used
+
+        # Critical points of P'(t) = 3*p_c3*t^2 + 2*p_c2*t + p_c1 = 0 inside (0, ds).
+        qa = 3.0 * p_c3
+        qb = 2.0 * p_c2
+        qc = p_c1
+        crit: list[float] = []
+        scale_q = max(1.0, abs(qb), abs(qc))
+        if abs(qa) > 1e-15 * scale_q:
+            disc = qb * qb - 4.0 * qa * qc
+            if disc >= 0.0:
+                sqrt_d = math.sqrt(disc)
+                if qb >= 0.0:
+                    q_tmp = -0.5 * (qb + sqrt_d)
+                else:
+                    q_tmp = -0.5 * (qb - sqrt_d)
+                if abs(q_tmp) > 1e-30:
+                    r1 = q_tmp / qa
+                    r2 = qc / q_tmp
+                else:
+                    r1 = -0.5 * qb / qa
+                    r2 = r1
+                for r in (r1, r2):
+                    if 0.0 < r < ds:
+                        crit.append(r)
+        elif abs(qb) > 1e-15 * max(1.0, abs(qc)):
+            r = -qc / qb
+            if 0.0 < r < ds:
+                crit.append(r)
+
+        if len(crit) == 2 and crit[0] > crit[1]:
+            crit[0], crit[1] = crit[1], crit[0]
+
+        sub_ts = [0.0] + crit + [ds]
+        t_prev = 0.0
+        v_prev = p_c0
+        for t_curr in sub_ts[1:]:
+            v_curr = ((p_c3 * t_curr + p_c2) * t_curr + p_c1) * t_curr + p_c0
+            if v_curr < 0.5:
+                if abs(p_c2) <= 1e-14 and abs(p_c3) <= 1e-14:
+                    denom = v_prev - v_curr
+                    frac = 0.0 if denom <= 0.0 else max(0.0, min(1.0, (v_prev - 0.5) / denom))
+                    t_star = t_prev + frac * (t_curr - t_prev)
+                else:
+                    lo_t = t_prev
+                    hi_t = t_curr
+                    for _ in range(54):
+                        mid_t = 0.5 * (lo_t + hi_t)
+                        v_mid = ((p_c3 * mid_t + p_c2) * mid_t + p_c1) * mid_t + p_c0
+                        if v_mid < 0.5:
+                            hi_t = mid_t
+                        else:
+                            lo_t = mid_t
+                    t_star = 0.5 * (lo_t + hi_t)
+                s_hit = s_a + t_star
+                if s_hit >= max_probe - sat_tol:
+                    return False, max_probe, True, work_used
+                return False, float(max(0.0, s_hit)), False, work_used
+            t_prev = t_curr
+            v_prev = v_curr
+
+    if hits_oob:
+        return True, math.nan, False, work_used
+    return False, max_probe, True, work_used
 
 
 def evaluate_peri_implant_bone_envelope(
@@ -590,28 +885,60 @@ def evaluate_peri_implant_bone_envelope(
     eff_step = min(step, 0.5 * min_vox_spacing)
     if eff_step > max_probe:
         eff_step = max_probe
-    eff_ratio = max_probe / eff_step
-    if not math.isfinite(eff_ratio) or eff_ratio > float(MAX_ENVELOPE_PROBE_STEPS):
-        raise BoneAuditError(
-            f"effective max_probe_mm / step_mm ({eff_ratio}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
-        )
-    n_full = int(math.floor(eff_ratio + 1e-9))
-    if n_full > MAX_ENVELOPE_PROBE_STEPS:
-        raise BoneAuditError(
-            f"probe step count ({n_full}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
-        )
-    s_list = [k * eff_step for k in range(n_full + 1)]
-    if max_probe - s_list[-1] > 1e-9:
-        s_list.append(max_probe)
-    s_vals = np.asarray(s_list, dtype=np.float64)
-    n_steps = len(s_vals)
-    total_rays = n_dep * n_ang
-    total_samples = total_rays * n_steps
-    if total_samples > MAX_ENVELOPE_TOTAL_SAMPLES:
-        raise BoneAuditError(
-            f"total ray samples ({n_dep}x{n_ang}x{n_steps}={total_samples}) exceeds cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
-        )
+    validate_envelope_sample_budget(
+        max_probe_mm=max_probe,
+        step_mm=eff_step,
+        n_angles=n_ang,
+        n_depths=n_dep,
+    )
     angle_sector_ids = tuple(_sector_index_for_angle(i, n_ang) for i in range(n_ang))
+
+    # Build axial depths: uniform band centers plus mandatory interior/boundary coverage for any
+    # nonempty profile segment (collar, body, apical dome) left uncovered by coarse n_depths.
+    depths_list: list[float] = [((float(i) + 0.5) / float(n_dep)) * length for i in range(n_dep)]
+    if resolved_spec is not None:
+        hc = float(resolved_spec.collar_height_mm)
+        hd = 0.0 if resolved_spec.apical_dome_height_mm is None else float(resolved_spec.apical_dome_height_mm)
+        z_dome = length - hd
+        extra_depths: list[float] = []
+        if hc > 1e-9:
+            if not any(z <= 0.5 * hc + 1e-9 for z in depths_list):
+                extra_depths.extend((0.0, 0.5 * hc, hc))
+            spec_plat = (
+                float(resolved_spec.platform_diameter_mm)
+                if resolved_spec.platform_diameter_mm is not None
+                else d_cor
+            )
+            if (spec_plat < d_cor - 1e-9 or d_api < d_cor - 1e-9) and not any(
+                abs(z - hc) <= 1e-9 for z in depths_list
+            ):
+                extra_depths.append(hc)
+        if z_dome - hc > 1e-9:
+            if not any(hc + 1e-9 < z < z_dome - 1e-9 for z in depths_list):
+                extra_depths.extend((hc, 0.5 * (hc + z_dome), z_dome))
+        if hd > 1e-9:
+            if not any(z_dome + 1e-9 < z < length - 1e-9 for z in depths_list):
+                extra_depths.extend((z_dome, 0.5 * (z_dome + length), length))
+        if extra_depths:
+            merged = sorted(depths_list + extra_depths)
+            dedup: list[float] = []
+            for z in merged:
+                if not dedup or (z - dedup[-1]) > 1e-9:
+                    dedup.append(z)
+            depths_list = dedup
+    actual_n_dep = len(depths_list)
+    if actual_n_dep > MAX_ENVELOPE_DEPTHS:
+        raise BoneAuditError(
+            f"effective n_depths ({actual_n_dep}) exceeds cap {MAX_ENVELOPE_DEPTHS}"
+        )
+    if actual_n_dep != n_dep:
+        validate_envelope_sample_budget(
+            max_probe_mm=max_probe,
+            step_mm=eff_step,
+            n_angles=n_ang,
+            n_depths=actual_n_dep,
+        )
+    total_rays = actual_n_dep * n_ang
 
     if not bool(mask_arr.any()):
         reasons: list[str] = ["bone_mask_empty"]
@@ -619,7 +946,7 @@ def evaluate_peri_implant_bone_envelope(
             reasons.append("mask_not_certified")
         empty_sectors = []
         for sec_idx, sec_name in enumerate(SECTOR_NAMES):
-            sec_ray_count = n_dep * sum(1 for s in angle_sector_ids if s == sec_idx)
+            sec_ray_count = actual_n_dep * sum(1 for s in angle_sector_ids if s == sec_idx)
             empty_sectors.append(
                 PeriImplantSectorAudit(
                     sector=sec_name,
@@ -632,6 +959,7 @@ def evaluate_peri_implant_bone_envelope(
                     fenestration_fraction=None,
                     dehiscence_fenestration_fraction=None,
                     below_min_wall_fraction=None,
+                    probe_saturated_rays=0,
                 )
             )
         return PeriImplantBoneEnvelope(
@@ -646,7 +974,7 @@ def evaluate_peri_implant_bone_envelope(
             min_wall_thickness_mm=min_wall_req,
             max_probe_mm=max_probe,
             n_angles=n_ang,
-            n_depths=n_dep,
+            n_depths=actual_n_dep,
             step_mm=eff_step,
             total_rays=total_rays,
             fov_truncated_rays=0,
@@ -657,8 +985,7 @@ def evaluate_peri_implant_bone_envelope(
             unknown_reasons=tuple(reasons),
         )
 
-    # Axial depths centered in n_dep equal bands along [0, length_mm] to avoid exact platform/apex face ambiguity.
-    depths = ((np.arange(n_dep, dtype=np.float64) + 0.5) / float(n_dep)) * length
+    depths = np.asarray(depths_list, dtype=np.float64)
     if resolved_spec is not None:
         radii = np.asarray(
             [resolved_spec.radius_at_depth(float(z)) for z in depths],
@@ -671,77 +998,56 @@ def evaluate_peri_implant_bone_envelope(
     cos_a = np.cos(angles)
     sin_a = np.sin(angles)
 
-    # Local ray coordinates shape: (n_dep, n_ang, n_steps, 3)
-    radial_dist = radii[:, None, None] + s_vals[None, None, :]
-    px = radial_dist * cos_a[None, :, None]
-    py = radial_dist * sin_a[None, :, None]
-    pz = np.broadcast_to(depths[:, None, None], (n_dep, n_ang, n_steps))
-    pts_local = np.stack([px, py, pz], axis=-1).reshape(-1, 3)
-
     # Relative transform local -> voxel ijk eliminates large world translations (SE(3) invariance at ||t|| = 1000 mm).
     linear = affine[:3, :3]
     a_local_to_ijk = np.linalg.solve(linear, pose[:3, :3])
     o_local_to_ijk = np.linalg.solve(linear, pose[:3, 3] - affine[:3, 3])
-    ijk = pts_local @ a_local_to_ijk.T + o_local_to_ijk
 
-    nk, nj, ni = mask_arr.shape
-    ic, jc, kc = ijk[:, 0], ijk[:, 1], ijk[:, 2]
-    inb_flat = (
-        np.isfinite(ic)
-        & np.isfinite(jc)
-        & np.isfinite(kc)
-        & (ic >= -_FOV_INDEX_EPS)
-        & (ic <= float(ni - 1) + _FOV_INDEX_EPS)
-        & (jc >= -_FOV_INDEX_EPS)
-        & (jc <= float(nj - 1) + _FOV_INDEX_EPS)
-        & (kc >= -_FOV_INDEX_EPS)
-        & (kc <= float(nk - 1) + _FOV_INDEX_EPS)
-    )
-    vals_flat = np.zeros(len(ijk), dtype=np.float64)
-    if np.any(inb_flat):
-        vals_flat[inb_flat] = _sample_mask_trilinear(mask_arr, ijk[inb_flat])
+    # Precompute per-angle radial ray direction in voxel ijk coordinates (shape: n_ang x 3)
+    dirs_local = np.stack([cos_a, sin_a, np.zeros(n_ang, dtype=np.float64)], axis=-1)
+    dirs_ijk = dirs_local @ a_local_to_ijk.T  # (n_ang, 3)
 
-    inb = inb_flat.reshape(n_dep, n_ang, n_steps)
-    vals = vals_flat.reshape(n_dep, n_ang, n_steps)
+    # Precompute ray start points on implant surface in voxel ijk coordinates (shape: actual_n_dep x n_ang x 3)
+    ox_local = radii[:, None] * cos_a[None, :]
+    oy_local = radii[:, None] * sin_a[None, :]
+    oz_local = np.broadcast_to(depths[:, None], (actual_n_dep, n_ang))
+    starts_local = np.stack([ox_local, oy_local, oz_local], axis=-1)
+    starts_ijk = starts_local @ a_local_to_ijk.T + o_local_to_ijk
 
-    walls = np.full((n_dep, n_ang), np.nan, dtype=np.float64)
-    truncated = np.zeros((n_dep, n_ang), dtype=bool)
-    saturated = np.zeros((n_dep, n_ang), dtype=bool)
+    walls = np.full((actual_n_dep, n_ang), np.nan, dtype=np.float64)
+    truncated = np.zeros((actual_n_dep, n_ang), dtype=bool)
+    saturated = np.zeros((actual_n_dep, n_ang), dtype=bool)
 
-    for d_idx in range(n_dep):
+    remaining_work_budget = MAX_ENVELOPE_TOTAL_SAMPLES
+    for d_idx in range(actual_n_dep):
         for a_idx in range(n_ang):
-            ray_inb = inb[d_idx, a_idx]
-            ray_val = vals[d_idx, a_idx]
-            oob_indices = np.flatnonzero(~ray_inb)
-            exit_indices = np.flatnonzero(ray_inb & (ray_val < 0.5))
-            first_oob = int(oob_indices[0]) if oob_indices.size else n_steps
-            first_exit = int(exit_indices[0]) if exit_indices.size else n_steps
-
-            if first_oob < first_exit:
+            is_trunc, wall_mm, is_sat, used_work = _trace_ray_trilinear_exact(
+                mask_arr,
+                starts_ijk[d_idx, a_idx],
+                dirs_ijk[a_idx],
+                max_probe,
+                remaining_work_budget,
+            )
+            remaining_work_budget -= used_work
+            if remaining_work_budget < 0:
+                raise BoneAuditError(
+                    f"exact ray cell-traversal work budget exceeded cap {MAX_ENVELOPE_TOTAL_SAMPLES}"
+                )
+            if is_trunc:
                 truncated[d_idx, a_idx] = True
-            elif first_exit < n_steps:
-                if first_exit == 0:
-                    walls[d_idx, a_idx] = 0.0
-                else:
-                    f_prev = float(ray_val[first_exit - 1])
-                    f_curr = float(ray_val[first_exit])
-                    denom = f_prev - f_curr
-                    frac = 0.0 if denom <= 0.0 else max(0.0, min(1.0, (f_prev - 0.5) / denom))
-                    walls[d_idx, a_idx] = float(
-                        s_vals[first_exit - 1] + frac * (s_vals[first_exit] - s_vals[first_exit - 1])
-                    )
             else:
-                walls[d_idx, a_idx] = max_probe
-                saturated[d_idx, a_idx] = True
+                walls[d_idx, a_idx] = wall_mm
+                if is_sat:
+                    saturated[d_idx, a_idx] = True
 
     # Classify coronal dehiscence vs mid/apical fenestration per azimuth (when azimuth is not FOV-truncated).
     # Sync exposure threshold with min_wall_req so any dehiscence/fenestration always violates min_wall_req.
     exposed_eps = min(_EXPOSED_WALL_EPS_MM, min_wall_req)
-    dehiscence = np.zeros((n_dep, n_ang), dtype=bool)
-    fenestration = np.zeros((n_dep, n_ang), dtype=bool)
+    dehiscence = np.zeros((actual_n_dep, n_ang), dtype=bool)
+    fenestration = np.zeros((actual_n_dep, n_ang), dtype=bool)
     for a_idx in range(n_ang):
         coronal_open = True
-        for d_idx in range(n_dep):
+        for d_idx in range(actual_n_dep):
             if truncated[d_idx, a_idx]:
                 coronal_open = False
                 continue
@@ -761,10 +1067,12 @@ def evaluate_peri_implant_bone_envelope(
         ang_cols = [i for i, s in enumerate(angle_sector_ids) if s == sec_idx]
         sec_trunc = truncated[:, ang_cols]
         sec_walls = walls[:, ang_cols]
+        sec_sat = saturated[:, ang_cols]
         sec_deh = dehiscence[:, ang_cols]
         sec_fen = fenestration[:, ang_cols]
         ray_count = int(sec_trunc.size)
         n_trunc = int(np.count_nonzero(sec_trunc))
+        n_sat_sec = int(np.count_nonzero(sec_sat))
         n_valid = ray_count - n_trunc
         if n_trunc > 0:
             sector_audits.append(
@@ -779,6 +1087,7 @@ def evaluate_peri_implant_bone_envelope(
                     fenestration_fraction=None,
                     dehiscence_fenestration_fraction=None,
                     below_min_wall_fraction=None,
+                    probe_saturated_rays=n_sat_sec,
                 )
             )
         else:
@@ -798,6 +1107,7 @@ def evaluate_peri_implant_bone_envelope(
                     fenestration_fraction=fen_f,
                     dehiscence_fenestration_fraction=df_f,
                     below_min_wall_fraction=below_f,
+                    probe_saturated_rays=n_sat_sec,
                 )
             )
 
@@ -852,7 +1162,7 @@ def evaluate_peri_implant_bone_envelope(
         min_wall_thickness_mm=min_wall_req,
         max_probe_mm=max_probe,
         n_angles=n_ang,
-        n_depths=n_dep,
+        n_depths=actual_n_dep,
         step_mm=eff_step,
         total_rays=total_rays,
         fov_truncated_rays=n_trunc_total,

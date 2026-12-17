@@ -59,8 +59,9 @@ def test_unknown_when_exceeding_limit():
 
 def test_panel_without_qt_runs_logic():
     V, F = hemisphere()
-    panel = IOSClosePanel(SimpleNamespace(demo_bundle=_bundle(MeshData("ios", V, F))))
+    clinician_ok = dict(layers=SimpleNamespace(mode="clinician"), gate=SimpleNamespace(is_intake_blocked=False))
+    panel = IOSClosePanel(SimpleNamespace(demo_bundle=_bundle(MeshData("ios", V, F)), **clinician_ok))
     assert "ESTIMATED" in BUTTON_TEXT
     txt = panel.on_close_clicked()
     assert "ESTIMATED" in txt and "ios" in txt
-    assert "Chưa có ca" in IOSClosePanel(SimpleNamespace(demo_bundle=None)).on_close_clicked()
+    assert "Chưa có ca" in IOSClosePanel(SimpleNamespace(demo_bundle=None, **clinician_ok)).on_close_clicked()

@@ -566,12 +566,66 @@ def _sum_looks_like_compact_ts(run: str) -> bool:
     return True
 
 
+_SUM_PHI_COMPACT_RE = re.compile(
+    r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+    r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
+    r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
+    r"referringphysician|performingphysician|institutionname|medicalrecord|"
+    r"requestedprocedureid|admissionid|"
+    r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
+    r"sodienthoai|dienthoai|diachi|bhyt|"
+    r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
+    re.ASCII,
+)
+_SUM_PHI_DATE_RE = re.compile(
+    r"(?<!\d)(?:(?:19|20)\d{2}[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:19|20)\d{2})(?!\d)",
+    re.ASCII,
+)
+_SUM_DICOM_TAG_RE = re.compile(
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    re.IGNORECASE | re.ASCII,
+)
+_SUM_F06_COMPACT_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"density[0-9]+|"
+    r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
+    r"(?:hu|gv)[0-9]+|[0-9]+(?:hu|gv)(?![a-z]))",
+    re.ASCII,
+)
+_SUM_F06_FOLDED_RE = re.compile(
+    r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])"
+    r"|(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _sum_fold_ascii(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfkc = nfkc.translate(_SUM_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", nfkc)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
 def _sum_phi_kind(text: str) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_SUM_PHI_DASH_MAP)
     if _SUM_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "patient_marker"
+    ascii_folded = _sum_fold_ascii(text)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _SUM_PHI_COMPACT_RE.search(compact):
+        return "patient_marker"
+    if _SUM_DICOM_TAG_RE.search(ascii_folded):
+        return "patient_marker"
+    if _SUM_PHI_DATE_RE.search(ascii_folded):
+        return "birth_date"
+    if re.search(r"\d{9,}", compact):
+        return "national_id"
     if _SUM_PHI_USER_PATH_RE.search(cleaned):
         return "user_path"
     if _SUM_PHI_PATH_TOKEN_RE.search(cleaned):
@@ -611,16 +665,22 @@ def _sum_validate_plain_id(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError(f"{field_name} contains disallowed control characters")
+    if any(ch in value for ch in ('"', "'", "=")):
+        raise ValueError(f"{field_name} contains disallowed delimiter characters")
     phi_kind = _sum_phi_kind(value)
     if phi_kind is not None:
         raise ValueError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
     norm = unicodedata.normalize("NFKC", value)
     if _SUM_FORBIDDEN_LITERAL_RE.search(norm):
         raise ValueError(f"{field_name} contains forbidden literal token")
+    ascii_folded = _sum_fold_ascii(value)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _SUM_F06_COMPACT_RE.search(compact) or _SUM_F06_FOLDED_RE.search(ascii_folded):
+        raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label")
     try:
         reject_quantitative_density(value, _path=field_name)
-    except Exception as exc:
-        raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    except Exception:
+        raise ValueError(f"{field_name} rejected: disallowed quantitative bone density label") from None
     return value
 
 
@@ -677,7 +737,7 @@ def _sum_verify_and_serialize_bridge(item: Any, idx: int) -> Dict[str, Any]:
     if type(bn_idx) is not int or not (0 <= bn_idx < n_st):
         raise ValueError(f"bridge_qc[{idx}].bottleneck_station_index invalid")
     bn_frac = _sum_require_finite_float(get(item, "bottleneck_station_fraction"), "bottleneck_station_fraction", allow_zero=False, allow_negative=False)
-    if not math.isclose(bn_frac, float(bn_idx + 1) / float(n_st + 1), rel_tol=1e-12, abs_tol=1e-12):
+    if not (0.0 < bn_frac < 1.0) or abs(bn_frac * float(n_st + 1) - float(bn_idx + 1)) > 1.0 + 1e-9:
         raise ValueError(f"bridge_qc[{idx}].bottleneck_station_fraction mismatch")
 
     centroid = get(item, "bottleneck_centroid_lps")
@@ -720,12 +780,18 @@ def _sum_verify_and_serialize_bridge(item: Any, idx: int) -> Dict[str, Any]:
         raise ValueError(f"bridge_qc[{idx}] single-station minima inconsistent with bottleneck station")
     f_bn_a, f_bn_i, f_bn_z = Fraction(bn_area), Fraction(bn_i), Fraction(bn_z)
     f_bn_h, f_bn_w = Fraction(bn_h), Fraction(bn_w)
-    if f_bn_a > f_bn_h * f_bn_w * Fraction(1_000_000_001, 1_000_000_000) + Fraction(1, 10**12):
+    tol_up = Fraction(1_000_000_001, 1_000_000_000)
+    tol_abs = Fraction(1, 10**12)
+    if f_bn_a > f_bn_h * f_bn_w * tol_up + tol_abs:
         raise ValueError(f"bridge_qc[{idx}] bottleneck area exceeds height * width bounding box")
+    if f_bn_i > (f_bn_a * f_bn_h * f_bn_h / 4) * tol_up + tol_abs:
+        raise ValueError(f"bridge_qc[{idx}] bottleneck second moment exceeds centroidal variance bound A*h^2/4")
+    if f_bn_i > (f_bn_w * f_bn_h * f_bn_h * f_bn_h / 12) * tol_up + tol_abs:
+        raise ValueError(f"bridge_qc[{idx}] bottleneck second moment exceeds containing-rectangle bound w*h^3/12")
     f_zh = f_bn_z * f_bn_h
     if (
-        f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - Fraction(1, 10**12)
-        or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + Fraction(1, 10**12)
+        f_zh < f_bn_i * Fraction(999_999_999, 1_000_000_000) - tol_abs
+        or f_zh > f_bn_i * Fraction(2_000_000_002, 1_000_000_000) + tol_abs
     ):
         raise ValueError(f"bridge_qc[{idx}] section modulus violates physical I_occ/height bounds")
 
