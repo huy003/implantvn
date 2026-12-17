@@ -20,6 +20,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import numpy as np
 
+import ivn.review as _review
 from ivn.phi_f06_guard import (
     DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
@@ -63,6 +64,13 @@ _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(Zygoma
 _MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(ZygomaticImplantMeasurement))
 _PAIR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(ZygomaticPairMeasurement))
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(ZygomaticAnchorageQC))
+
+# Bind the installed schema once. V2-138 moved log behind a property and
+# added audit state. Never infer a schema from the caller's graph.
+_GRAPH_FIELDS = frozenset(vars(ReviewGraph()))
+_GRAPH_LOG_FIELD = "_log_entries" if "_log_entries" in _GRAPH_FIELDS else "log"
+_GRAPH_LOG_DESCRIPTOR = vars(ReviewGraph).get("log")
+_GRAPH_LOG_TYPES = (list, getattr(_review, "_AuditLogList", list))
 
 _MAX_IMPLANTS = 32
 _MAX_COORD_MM = 1e6
@@ -161,6 +169,8 @@ def _validate_review_graph_strict(review_graph: object) -> None:
     """Strictly verify ReviewGraph runtime type & __dict__ key hygiene without mutating it."""
     if type(review_graph) is not ReviewGraph:
         raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    if vars(ReviewGraph).get("log") is not _GRAPH_LOG_DESCRIPTOR:
+        raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
     for base in type(review_graph).__mro__:
         if base is object:
             break
@@ -168,7 +178,7 @@ def _validate_review_graph_strict(review_graph: object) -> None:
         desc = cls_d.get("__dict__")
         if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
             raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
-        for fname in ("a", "log"):
+        for fname in _GRAPH_FIELDS:
             if fname in cls_d:
                 attr_obj = cls_d[fname]
                 if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
@@ -181,9 +191,9 @@ def _validate_review_graph_strict(review_graph: object) -> None:
         raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_DICT")
     if not all(type(k) is str for k in rg_dict.keys()):
         raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_DICT_KEYS")
-    if set(rg_dict.keys()) != {"a", "log"}:
+    if rg_dict.keys() != _GRAPH_FIELDS:
         raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_DICT_FIELDS")
-    if type(rg_dict["a"]) is not dict or type(rg_dict["log"]) is not list:
+    if type(rg_dict["a"]) is not dict or type(rg_dict[_GRAPH_LOG_FIELD]) not in _GRAPH_LOG_TYPES:
         raise ZygomaticAnchorageStepError("review_graph: INVALID_REVIEW_GRAPH_STATE")
 
 
@@ -435,6 +445,8 @@ def _frustum_pair_mirror(
     best_p1 = cur_p1.copy()
     best_p2 = cur_p2.copy()
     best_dist = float(np.linalg.norm(v))
+    # Each unit direction yields a global lower bound, even if later iterates stall.
+    best_lb = 0.0
     prev_vv = float("inf")
     for _ in range(_GJK_MAX_ITER):
         vv = float(np.dot(v, v))
@@ -446,12 +458,10 @@ def _frustum_pair_mirror(
             best_p1 = cur_p1.copy()
             best_p2 = cur_p2.copy()
         d_dir = v / nv
-        lb_gjk = dual_lb(d_dir)
-        if lb_gjk <= nv + 1e-12 and (nv - lb_gjk) <= _GJK_EXACT_ERR_MM:
-            out_d = min(best_dist, nv)
-            if out_d <= _CONTACT_TOL_MM:
-                return 0.0, True
-            return _clean_zero(out_d), False
+        best_lb = max(best_lb, dual_lb(d_dir))
+        if (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM
+                and best_dist - best_lb <= _GJK_EXACT_ERR_MM):
+            return _clean_zero(best_dist), False
         w, pa, pb = sup(-v)
         if vv >= prev_vv * (1.0 - 1e-15) or any(float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex):
             break
@@ -528,12 +538,10 @@ def _frustum_pair_mirror(
         if dist < best_dist:
             best_dist = dist
         d_dir = diff / dist
-        lb = dual_lb(d_dir)
-        if lb <= dist + 1e-12 and (dist - lb) <= _GJK_EXACT_ERR_MM:
-            out_d = min(best_dist, dist)
-            if out_d <= _CONTACT_TOL_MM:
-                return 0.0, True
-            return _clean_zero(out_d), False
+        best_lb = max(best_lb, dual_lb(d_dir))
+        if (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM
+                and best_dist - best_lb <= _GJK_EXACT_ERR_MM):
+            return _clean_zero(best_dist), False
 
         x_ap = _project_frustum_mirror(y, u1, L1, r10, r11)
         y_ap = rel + _project_frustum_mirror(x_ap - rel, u2, L2, r20, r21)
@@ -632,9 +640,27 @@ def _frustum_pair_mirror(
         prev_r = r_ap
         x, y = nxt_x, nxt_y
 
-    if best_dist <= _CONTACT_TOL_MM:
+    # For skew cylinders the common normal can certify a side-to-side gap
+    # even when the closest witnesses differ by very little.
+    if cr_n2 > 0.0:
+        normal = cr_axes / math.sqrt(cr_n2)
+        best_lb = max(best_lb, dual_lb(normal), dual_lb(-normal))
+
+    # At rim contact the witness difference can lose its direction. Test both
+    # cap normals on each frustum and project the opposite support onto it.
+    for sign in (-1.0, 1.0):
+        d1, d2 = sign * u1, sign * u2
+        best_lb = max(best_lb, dual_lb(d1), dual_lb(d2))
+        qb = rel + _frustum_support_mirror(d1, u2, L2, r20, r21)
+        qa = _frustum_support_mirror(-d2, u1, L1, r10, r11)
+        on_a = _project_frustum_mirror(qb, u1, L1, r10, r11)
+        on_b = rel + _project_frustum_mirror(qa - rel, u2, L2, r20, r21)
+        best_dist = min(best_dist, float(np.linalg.norm(qb - on_a)), float(np.linalg.norm(qa - on_b)))
+
+    # A stalled upper bound alone cannot certify a positive clearance.
+    if best_dist <= _CONTACT_TOL_MM or not (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM):
         return 0.0, True
-    return _clean_zero(best_dist), False
+    return min(best_lb, best_dist), False
 
 
 def _pair_clearance_mirror(a_d: Dict[str, Any], b_d: Dict[str, Any]) -> Tuple[float, bool]:

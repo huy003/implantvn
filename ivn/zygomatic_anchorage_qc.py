@@ -2109,7 +2109,7 @@ def _frustum_pair_distance(
     r20: float,
     r21: float,
 ) -> Tuple[float, bool]:
-    """Exact SE(3)-invariant distance (< 1e-12 mm) between two circular frustums."""
+    """Frustum distance with conservative clearance on stalled convergence."""
     rel = p2 - p1
 
     # Fast exact closed-form check for parallel / antiparallel frustums
@@ -2174,6 +2174,8 @@ def _frustum_pair_distance(
     best_p1 = cur_p1.copy()
     best_p2 = cur_p2.copy()
     best_dist = float(np.linalg.norm(v))
+    # Each unit direction yields a global lower bound, even if later iterates stall.
+    best_lb = 0.0
     prev_vv = float("inf")
 
     for _ in range(_GJK_MAX_ITER):
@@ -2186,12 +2188,10 @@ def _frustum_pair_distance(
             best_p1 = cur_p1.copy()
             best_p2 = cur_p2.copy()
         d_dir = v / nv
-        lb_gjk = dual_lb(d_dir)
-        if lb_gjk <= nv + 1e-12 and (nv - lb_gjk) <= _GJK_EXACT_ERR_MM:
-            out_d = min(best_dist, nv)
-            if out_d <= _CONTACT_TOL_MM:
-                return 0.0, True
-            return _clean_zero(out_d), False
+        best_lb = max(best_lb, dual_lb(d_dir))
+        if (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM
+                and best_dist - best_lb <= _GJK_EXACT_ERR_MM):
+            return _clean_zero(best_dist), False
         w, pa, pb = sup_pair(-v)
         stalled = vv >= prev_vv * (1.0 - 1e-15) or any(
             float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex
@@ -2273,12 +2273,10 @@ def _frustum_pair_distance(
         if dist < best_dist:
             best_dist = dist
         d_dir = diff / dist
-        lb = dual_lb(d_dir)
-        if lb <= dist + 1e-12 and (dist - lb) <= _GJK_EXACT_ERR_MM:
-            out_d = min(best_dist, dist)
-            if out_d <= _CONTACT_TOL_MM:
-                return 0.0, True
-            return _clean_zero(out_d), False
+        best_lb = max(best_lb, dual_lb(d_dir))
+        if (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM
+                and best_dist - best_lb <= _GJK_EXACT_ERR_MM):
+            return _clean_zero(best_dist), False
 
         # Candidate 1: Plain AP step T(x) = P1(P2(x)) (guaranteed non-expansive because L_g = 1)
         x_ap = _project_point_onto_frustum(y, u1, L1, r10, r11)
@@ -2381,16 +2379,34 @@ def _frustum_pair_distance(
         prev_r = r_ap
         x, y = nxt_x, nxt_y
 
-    if best_dist <= _CONTACT_TOL_MM:
+    # For skew cylinders the common normal can certify a side-to-side gap
+    # even when the closest witnesses differ by very little.
+    if cr_n2 > 0.0:
+        normal = cr_axes / math.sqrt(cr_n2)
+        best_lb = max(best_lb, dual_lb(normal), dual_lb(-normal))
+
+    # At rim contact the witness difference can lose its direction. Test both
+    # cap normals on each frustum and project the opposite support onto it.
+    for sign in (-1.0, 1.0):
+        d1, d2 = sign * u1, sign * u2
+        best_lb = max(best_lb, dual_lb(d1), dual_lb(d2))
+        qb = rel + _frustum_support_local(d1, u2, L2, r20, r21)
+        qa = _frustum_support_local(-d2, u1, L1, r10, r11)
+        on_a = _project_point_onto_frustum(qb, u1, L1, r10, r11)
+        on_b = rel + _project_point_onto_frustum(qa - rel, u2, L2, r20, r21)
+        best_dist = min(best_dist, float(np.linalg.norm(qb - on_a)), float(np.linalg.norm(qa - on_b)))
+
+    # A stalled upper bound alone cannot certify a positive clearance.
+    if best_dist <= _CONTACT_TOL_MM or not (_CONTACT_TOL_MM < best_lb <= best_dist + _CONTACT_TOL_MM):
         return 0.0, True
-    return _clean_zero(best_dist), False
+    return min(best_lb, best_dist), False
 
 
 def _implant_pair_clearance_from_dicts(
     a_d: Dict[str, Any],
     b_d: Dict[str, Any],
 ) -> Tuple[float, bool]:
-    """Exact pairwise clearance between two full implants (body U drill-tip)."""
+    """Pairwise clearance between two full implants (body U drill-tip)."""
     pa = np.asarray(a_d["platform_lps"], dtype=np.float64)
     ua = np.asarray(_safe_unit_vec3(a_d["axis_coronal_to_apical_lps"], "axis_a"), dtype=np.float64)
     La = float(a_d["length_mm"])

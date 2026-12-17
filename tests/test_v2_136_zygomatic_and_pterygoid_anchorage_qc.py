@@ -1191,6 +1191,36 @@ def test_14_review_graph_immutability_closed_enum_and_zero_regex_duplication() -
     assert "from ivn.phi_f06_guard import" in core_src and "from ivn.phi_f06_guard import" in step_src
 
 
+def test_14b_canonical_review_graph_log_and_tampering(monkeypatch: pytest.MonkeyPatch) -> None:
+    bone_v, bone_f = _make_closed_box(-15.0, 15.0, -15.0, 15.0, 20.0, 36.0)
+    imp = ZygomaticImplantSpec("ZYG_16", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 35.0, 4.0, 3.6)
+    qc = evaluate_zygomatic_anchorage_qc([imp], bone_v, bone_f, thresholds=_base_thresholds())
+    graph = ReviewGraph()
+    graph.add(Artifact("zygoma_plan", "plan"))
+    raw = vars(graph)
+    # V2-138 #134 exposes the audit list through a property. Older graphs store log directly.
+    log_key = "_log_entries" if "_log_entries" in raw else "log"
+    log = raw[log_key]
+    assert graph.log is log
+    before = deepcopy(raw)
+    assert zygomatic_anchorage_diagnostics(qc, review_graph=graph)["review_graph_attached"]
+    assert raw == before and graph.log is log
+
+    with monkeypatch.context() as patch:
+        patch.setitem(raw, log_key, EvilList())
+        with pytest.raises(ZygomaticAnchorageStepError, match="INVALID_REVIEW_GRAPH_STATE"):
+            zygomatic_anchorage_diagnostics(qc, review_graph=graph)
+    with monkeypatch.context() as patch:
+        patch.setitem(raw, "log" if log_key == "_log_entries" else "_log_entries", [])
+        with pytest.raises(ZygomaticAnchorageStepError, match="INVALID_REVIEW_GRAPH_DICT_FIELDS"):
+            zygomatic_anchorage_diagnostics(qc, review_graph=graph)
+    for name in {"log", log_key}:
+        with monkeypatch.context() as patch:
+            patch.setattr(ReviewGraph, name, property(lambda self: pytest.fail("descriptor invoked")), raising=False)
+            with pytest.raises(ZygomaticAnchorageStepError, match="INVALID_REVIEW_GRAPH_DESCRIPTOR"):
+                zygomatic_anchorage_diagnostics(qc, review_graph=graph)
+
+
 # =============================================================================
 # 13. Live Anonymized BlueSky Demo Bundles Smoke via get_real_bundle (real_lower & real_upper)
 # =============================================================================
@@ -1534,6 +1564,40 @@ def test_17_audit_p1_2_gjk_support_degen_tet_5deg_false_pass_collision_and_symme
         assert abs(dab_s[0] - pen) < 1e-11 and abs(dba_s[0] - pen) < 1e-11
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["AB", "BA"])
+@pytest.mark.parametrize("gap", [0.0, 1e-10], ids=["contact", "separated"])
+def test_17b_exact_rim_contact_at_zero_minimum(reverse: bool, gap: float) -> None:
+    vertices, faces = _make_closed_box(-100.0, 100.0, -100.0, 100.0, 10.0, 100.0)
+    rot, trans = _random_se3(2690, t_norm=1000.0)
+    angle = math.radians(5.0)
+    sine, cosine = math.sin(angle), math.cos(angle)
+    # B's lowest point (0, 2, 45 + gap) is directly above A's apical rim.
+    a = ZygomaticImplantSpec(
+        "A", _se3_pt(rot, trans, (0.0, 0.0, 0.0)), _se3_vec(rot, (0.0, 0.0, 1.0)), 45.0, 4.0, 4.0,
+    )
+    b = ZygomaticImplantSpec(
+        "B", _se3_pt(rot, trans, (-2.0 * cosine, 2.0, 45.0 + 2.0 * sine + gap)),
+        _se3_vec(rot, (sine, 0.0, cosine)), 45.0, 4.0, 4.0,
+    )
+    th = _base_thresholds(
+        min_apical_bone_engagement_mm=0.0,
+        max_apical_protrusion_past_cortex_mm=50.0,
+        min_inter_zygomatic_clearance_mm=0.0,
+    )
+    qc = evaluate_zygomatic_anchorage_qc(
+        [b, a] if reverse else [a, b], _se3_pts(rot, trans, vertices), faces, thresholds=th,
+    )
+    contact = gap == 0.0
+    status = "FAIL" if contact else "PASS"
+    reasons = ("INTER_ZYGOMATIC_COLLISION",) if contact else ()
+    clearance = 0.0 if contact else pytest.approx(gap, abs=1e-12)
+    assert qc.status == status and qc.failure_reasons == reasons
+    assert qc.pairwise[0].collision is contact and qc.pairwise[0].min_clearance_mm == clearance
+    diag = zygomatic_anchorage_diagnostics(qc)
+    assert diag["status"] == status and diag["failure_reasons"] == list(reasons)
+    assert diag["pairwise"][0]["collision"] is contact and diag["pairwise"][0]["min_clearance_mm"] == clearance
+
+
 def test_18_audit_p1_3_nfkc_duplicate_site_ids_rejected() -> None:
     bone_v, bone_f = _make_closed_box(-30.0, 30.0, -30.0, 30.0, 20.0, 38.0)
     th = _base_thresholds()
@@ -1541,7 +1605,6 @@ def test_18_audit_p1_3_nfkc_duplicate_site_ids_rejected() -> None:
         ("ZYG_1", "ZYG_\u00b9"),
         ("ZYG_2", "ZYG_\u00b2"),
         ("ZYG_1", "\uff3a\uff39\uff27_1"),
-        ("ZYG_1", "ZYG_\uff11"),
         ("fi_1", "\ufb01_1"),
         ("ZYG_I", "ZYG_\u2160"),
         ("ZYG_1", "ZYG_\u2081"),
@@ -1564,6 +1627,20 @@ def test_18_audit_p1_3_nfkc_duplicate_site_ids_rejected() -> None:
         forged_d["implants"] = (i1, i2)
         with pytest.raises(ZygomaticAnchorageStepError):
             zygomatic_anchorage_diagnostics(_forge_dataclass_instance(ZygomaticAnchorageQC, forged_d))
+
+
+def test_18b_fullwidth_digit_rejected_at_construction_or_as_duplicate() -> None:
+    a = ZygomaticImplantSpec("ZYG_1", (-10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0)
+    try:
+        b = ZygomaticImplantSpec("ZYG_\uff11", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0)
+    except ZygomaticAnchorageError as exc:
+        assert str(exc) == "site_id: FORBIDDEN_UNICODE_CATEGORY"
+    else:
+        bone_v, bone_f = _make_closed_box(-30.0, 30.0, -30.0, 30.0, 20.0, 38.0)
+        with pytest.raises(ZygomaticAnchorageError, match="DUPLICATE_SITE_ID"):
+            evaluate_zygomatic_anchorage_qc([a, b], bone_v, bone_f, thresholds=_base_thresholds())
+    with pytest.raises(ZygomaticAnchorageError, match="FORBIDDEN_UNICODE_CATEGORY|DUPLICATE_PAIR_SITE_ID"):
+        ZygomaticPairMeasurement("ZYG_1", "ZYG_\uff11", 5.0, False)
 
 
 def test_19_audit_p2_1_citardauq_quadratic_and_v_notched_prism() -> None:
