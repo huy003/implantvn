@@ -1897,6 +1897,320 @@ def _stability(
             "max_rotation_dev_deg": max_rot}
 
 
+_AUTO_SCALE_TIGHT_DIST_MM = 1.5
+_AUTO_SCALE_MIN_OBS = 0.05
+_AUTO_SCALE_ITERS = 6
+_AUTO_SCALE_MAX_TRUST_RMS_MM = 0.50
+
+
+def _mutual_scale_inliers(
+    p_cur: np.ndarray,
+    n_cur: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    max_dist_mm: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Select mutually consistent forward/reverse normal-aligned inlier correspondences."""
+    dists, idx = tree.query(p_cur, k=1)
+    n_match = normal_sign * dst_normals[idx]
+    cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+    fwd = (dists < max_dist_mm) & (cos_ang >= reg._MIN_NORMAL_AGREEMENT)
+    vidx = np.flatnonzero(fwd)
+    valid = np.zeros(len(p_cur), dtype=bool)
+    if len(vidx) < reg._SURFACE_SCALE_MIN_INLIERS:
+        return valid, idx, n_match
+    src_tree = cKDTree(p_cur)
+    back_dists, back_idx = src_tree.query(dst_pts[idx[vidx]], k=1)
+    back_cos = np.einsum("ij,ij->i", n_cur[back_idx], n_match[vidx])
+    jump = np.linalg.norm(p_cur[back_idx] - p_cur[vidx], axis=1)
+    ok_mutual = (
+        (back_dists < max_dist_mm)
+        & (back_cos >= reg._MIN_NORMAL_AGREEMENT)
+        & (jump <= np.maximum(2.0 * dists[vidx], 1.0))
+    )
+    valid[vidx[ok_mutual]] = True
+    return valid, idx, n_match
+
+
+def _estimate_anisotropic_scales_mutual(
+    pts_final: np.ndarray,
+    normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    *,
+    min_spread_ratio: float,
+    max_dist_mm: float,
+    max_trust_rms_mm: float,
+) -> Optional[Tuple[float, ...]]:
+    """Estimate all 3 principal anisotropic stretch/shear factors on mutually consistent inliers (full 6-DoF Schur, no 1.0 fabrication)."""
+    if len(pts_final) < reg._SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < reg._SURFACE_SCALE_MIN_INLIERS:
+        return None
+
+    def _mutual_inliers(pw: np.ndarray, nw: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        valid, idx, n_match = _mutual_scale_inliers(
+            pw, nw, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+        )
+        if int(valid.sum()) < reg._SURFACE_SCALE_MIN_INLIERS:
+            return None
+        return pw[valid], dst_pts[idx[valid]], n_match[valid]
+
+    return reg._solve_anisotropic_scales_core(
+        pts_final.copy(),
+        normals_final.copy(),
+        dst_pts,
+        tree,
+        _mutual_inliers,
+        min_spread_ratio=min_spread_ratio,
+        max_dist_mm=max_dist_mm,
+        max_trust_rms_mm=max_trust_rms_mm,
+    )
+
+
+def _estimate_auto_surface_scale(
+    pts_final: np.ndarray,
+    normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    *,
+    gates: RegistrationConfig,
+) -> Dict[str, Any]:
+    """Estimate isotropic & anisotropic scale (d_cbct / d_ios) and observability without modifying pose."""
+    info: Dict[str, Any] = {
+        "scale_observable": False,
+        "scale_observability": 0.0,
+        "scale_condition_number": None,
+        "scale_inliers": 0,
+        "scale_spread_ratio": 0.0,
+        "scale_post_plane_rms_mm": None,
+        "isotropic_scale": None,
+        "anisotropic_scale_min": None,
+        "anisotropic_scale_max": None,
+        "estimated_scale": None,
+        "scale_deviation": None,
+        "scale_reason": None,
+    }
+    min_spread = float(gates.min_landmark_spread_ratio)
+    max_trust_rms = max(
+        reg._SURFACE_SCALE_TRUST_MAX_RMS_MM,
+        min(float(gates.max_surface_rms_mm), _AUTO_SCALE_MAX_TRUST_RMS_MM),
+    )
+    if len(pts_final) < reg._SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < reg._SURFACE_SCALE_MIN_INLIERS:
+        info["scale_reason"] = "insufficient_points"
+        return info
+
+    max_dist_mm = _AUTO_SCALE_TIGHT_DIST_MM
+    v0, _, _ = _mutual_scale_inliers(
+        pts_final, normals_final, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+    )
+    if int(v0.sum()) < reg._SURFACE_SCALE_MIN_INLIERS:
+        max_dist_mm = reg._SURFACE_SCALE_MAX_DIST_MM
+
+    p_cur = pts_final.copy()
+    n_cur = normals_final.copy()
+    s_acc = 1.0
+    last_obs = 0.0
+    last_cond: Optional[float] = None
+    iso_failed_reason: Optional[str] = None
+
+    for it in range(_AUTO_SCALE_ITERS):
+        valid, idx, n_match = _mutual_scale_inliers(
+            p_cur, n_cur, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+        )
+        n_valid = int(valid.sum())
+        if n_valid < reg._SURFACE_SCALE_MIN_INLIERS:
+            info["scale_inliers"] = n_valid
+            iso_failed_reason = "insufficient_mutual_inliers"
+            break
+        p_in = p_cur[valid]
+        q_in = dst_pts[idx[valid]]
+        n_in = n_match[valid]
+        spread = reg._landmark_spread_ratio(p_in)
+        if it == 0 and spread < min_spread:
+            info["scale_inliers"] = n_valid
+            info["scale_spread_ratio"] = float(spread)
+            iso_failed_reason = "insufficient_spatial_spread"
+            break
+
+        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+        rhs_c = rhs - float(np.median(rhs))
+        weights = reg._compute_irls_weights(rhs_c, use_tukey=(it >= 1))
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < reg._SURFACE_SCALE_MIN_INLIERS:
+            info["scale_inliers"] = n_valid
+            iso_failed_reason = "insufficient_inlier_weight"
+            break
+
+        centroid = np.sum(p_in * weights[:, None], axis=0) / w_sum
+        dp = p_in - centroid[None, :]
+        # Build the 8-DoF Jacobian in the intrinsic right-handed PCA frame for strict SE(3) invariance.
+        _, _, vt_dp = np.linalg.svd(dp, full_matrices=False)
+        v_basis = vt_dp.T.copy()
+        if float(np.linalg.det(v_basis)) < 0.0:
+            v_basis[:, -1] = -v_basis[:, -1]
+        dp_loc = dp @ v_basis
+        n_loc = n_in @ v_basis
+
+        a_mat = np.hstack(
+            (
+                np.cross(dp_loc, n_loc),
+                n_loc,
+                np.einsum("ij,ij->i", dp_loc, n_loc)[:, None],
+                np.ones((n_valid, 1), dtype=np.float64),
+            )
+        )
+        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+        aw = a_mat * sqrt_w[:, None]
+        bw = rhs * sqrt_w
+        col_norms = np.linalg.norm(aw, axis=0)
+        if np.any(col_norms <= 1e-12):
+            info["scale_inliers"] = n_valid
+            info["scale_spread_ratio"] = float(spread)
+            iso_failed_reason = "degenerate_jacobian"
+            break
+        u_norm = aw / col_norms[None, :]
+        sv = np.linalg.svd(u_norm, compute_uv=False)
+        if len(sv) < 8 or sv[-1] <= 1e-12:
+            info["scale_inliers"] = n_valid
+            info["scale_spread_ratio"] = float(spread)
+            iso_failed_reason = "rank_deficient_jacobian"
+            break
+        cond = float(sv[0] / sv[-1])
+        q_oth, _ = np.linalg.qr(u_norm[:, [0, 1, 2, 3, 4, 5, 7]])
+        c_scale = u_norm[:, 6]
+        obs = float(np.linalg.norm(c_scale - q_oth @ (q_oth.T @ c_scale)))
+        last_obs = obs
+        last_cond = cond
+        if cond > reg._SURFACE_SCALE_MAX_COND or obs < _AUTO_SCALE_MIN_OBS:
+            info["scale_inliers"] = n_valid
+            info["scale_spread_ratio"] = float(spread)
+            info["scale_condition_number"] = cond
+            info["scale_observability"] = obs
+            iso_failed_reason = "ill_conditioned_scale"
+            break
+
+        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+        if rank < 8 or not np.all(np.isfinite(sol)):
+            iso_failed_reason = "lstsq_failed"
+            break
+        omega_loc = sol[:3]
+        dt_loc = sol[3:6]
+        if (
+            float(np.linalg.norm(omega_loc)) > reg._ICP_MAX_ROT_STEP_RAD
+            or float(np.linalg.norm(dt_loc)) > 2.0 * max_dist_mm
+        ):
+            iso_failed_reason = "unstable_step"
+            break
+        ds = float(np.clip(sol[6], -reg._SURFACE_SCALE_MAX_STEP, reg._SURFACE_SCALE_MAX_STEP))
+        s_step = 1.0 + ds
+        if s_step <= 0.1:
+            iso_failed_reason = "invalid_scale_step"
+            break
+        omega = v_basis @ omega_loc
+        dt = v_basis @ dt_loc
+        r_delta = Rotation.from_rotvec(omega).as_matrix()
+        p_cur = (s_step * ((p_cur - centroid[None, :]) @ r_delta.T)) + centroid[None, :] + dt[None, :]
+        n_cur = n_cur @ r_delta.T
+        s_acc *= s_step
+        if abs(ds) < reg._SURFACE_SCALE_CONV_TOL:
+            break
+
+    iso_ok = False
+    if iso_failed_reason is None and math.isfinite(s_acc) and s_acc > 0.0:
+        valid_e, idx_e, n_em = _mutual_scale_inliers(
+            p_cur, n_cur, dst_pts, dst_normals, tree, normal_sign, max_dist_mm
+        )
+        n_end = int(valid_e.sum())
+        if n_end < reg._SURFACE_SCALE_MIN_INLIERS:
+            info["scale_inliers"] = n_end
+            iso_failed_reason = "insufficient_post_inliers"
+        else:
+            spread_end = reg._landmark_spread_ratio(p_cur[valid_e])
+            info["scale_inliers"] = n_end
+            info["scale_spread_ratio"] = float(spread_end)
+            info["scale_observability"] = float(last_obs)
+            info["scale_condition_number"] = last_cond
+            if spread_end < min_spread:
+                iso_failed_reason = "insufficient_post_spread"
+            else:
+                plane_res = np.einsum("ij,ij->i", dst_pts[idx_e[valid_e]] - p_cur[valid_e], n_em[valid_e])
+                plane_res_c = plane_res - float(np.median(plane_res))
+                w_end = reg._compute_irls_weights(plane_res_c, use_tukey=True)
+                w_end_sum = float(np.sum(w_end))
+                if w_end_sum <= 1e-12:
+                    iso_failed_reason = "degenerate_post_weights"
+                else:
+                    post_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
+                    info["scale_post_plane_rms_mm"] = post_rms
+                    if math.isfinite(post_rms) and post_rms <= max_trust_rms:
+                        iso_ok = True
+                        info["isotropic_scale"] = float(s_acc)
+                    else:
+                        iso_failed_reason = "high_post_fit_residual"
+
+    aniso_scales = _estimate_anisotropic_scales_mutual(
+        pts_final,
+        normals_final,
+        dst_pts,
+        dst_normals,
+        tree,
+        normal_sign,
+        min_spread_ratio=min_spread,
+        max_dist_mm=max_dist_mm,
+        max_trust_rms_mm=max_trust_rms,
+    )
+    if aniso_scales is None and max_dist_mm < reg._SURFACE_SCALE_MAX_DIST_MM:
+        aniso_scales = _estimate_anisotropic_scales_mutual(
+            pts_final,
+            normals_final,
+            dst_pts,
+            dst_normals,
+            tree,
+            normal_sign,
+            min_spread_ratio=min_spread,
+            max_dist_mm=reg._SURFACE_SCALE_MAX_DIST_MM,
+            max_trust_rms_mm=max_trust_rms,
+        )
+
+    if aniso_scales is None:
+        # Fail closed whenever 3D anisotropic scale cannot be certified:
+        # only report an explicit scale_deviation violation if isotropic scale already exceeds the gate.
+        if iso_ok:
+            iso_only_dev = float(max(s_acc, 1.0 / s_acc) - 1.0)
+            if iso_only_dev > float(gates.max_scale_deviation):
+                info["scale_observable"] = True
+                info["estimated_scale"] = float(s_acc)
+                info["scale_deviation"] = iso_only_dev
+                info["scale_reason"] = None
+                return info
+        info["scale_observable"] = False
+        info["scale_reason"] = (
+            (iso_failed_reason if not iso_ok else None) or "anisotropic_scale_unobservable"
+        )
+        return info
+
+    info["anisotropic_scale_min"] = float(min(aniso_scales))
+    info["anisotropic_scale_max"] = float(max(aniso_scales))
+
+    est_scale: Optional[float] = float(s_acc) if iso_ok else None
+    worst_aniso, aniso_dev = reg._worst_anisotropic_scale(aniso_scales)
+    iso_dev = (max(est_scale, 1.0 / est_scale) - 1.0) if est_scale is not None else -1.0
+    if aniso_dev > iso_dev + reg._ANISO_RECIPROCAL_TIE_TOL:
+        est_scale = float(worst_aniso)
+
+    assert est_scale is not None and est_scale > 0.0
+    info["scale_observable"] = True
+    info["estimated_scale"] = float(est_scale)
+    info["scale_deviation"] = float(max(est_scale, 1.0 / est_scale) - 1.0)
+    info["scale_reason"] = None
+    return info
+
+
 # ---------------------------------------------------------------------------
 # Hàm chính
 # ---------------------------------------------------------------------------
@@ -2393,6 +2707,31 @@ def propose_ios_to_cbct(
         reasons.append("icp_khong_hoi_tu")
 
     t1 = time.perf_counter()
+    scale_info = _estimate_auto_surface_scale(
+        _apply(t_best, ios_f_p),
+        ios_f_n @ t_best[:3, :3].T,
+        dst_p,
+        dst_n,
+        tree,
+        sign_best,
+        gates=gates,
+    )
+    secs["scale_check"] = time.perf_counter() - t1
+    if (
+        not scale_info["scale_observable"]
+        or scale_info["estimated_scale"] is None
+        or scale_info["scale_deviation"] is None
+    ):
+        reasons.append(
+            "scale_unobservable: %s" % (scale_info.get("scale_reason") or "insufficient_evidence")
+        )
+    elif scale_info["scale_deviation"] > float(gates.max_scale_deviation):
+        reasons.append(
+            "scale_deviation %.4f > %.4f (scale=%.5f)"
+            % (scale_info["scale_deviation"], float(gates.max_scale_deviation), scale_info["estimated_scale"])
+        )
+
+    t1 = time.perf_counter()
     stab = _stability(t_best, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign_best, stability)
     secs["stability"] = time.perf_counter() - t1
     if stab["max_translation_dev_mm"] > stability.max_dispersion_translation_mm:
@@ -2405,6 +2744,7 @@ def propose_ios_to_cbct(
         reasons.append("on_dinh: ICP nhieu loan khong hoi tu %d/%d" % (stab["n_converged"], stab["n_starts"]))
 
     metrics = dict(m_best)
+    metrics.update(scale_info)
     metrics.update({
         "icp_normal_sign": sign_best, "chosen_branch": best_src, "second_energy_ratio": ratio2,
         "second_separation_deg": None if second is None else second[2],

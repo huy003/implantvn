@@ -168,5 +168,6 @@ def test_cache_metadata_fails_closed_before_legacy_or_bound_load(tmp_path, bad_m
     (tmp_path / "seg_meta.json").write_text(json.dumps(bad_meta), encoding="utf-8")
     hashes["seg_meta.json"] = _sha256(tmp_path / "seg_meta.json")
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(RealSampleError, match="model_version"):
+    expected_match = "model_version" if isinstance(bad_meta, dict) else "JSON object"
+    with pytest.raises(RealSampleError, match=expected_match):
         seg.load_segmentation(tmp_path)
