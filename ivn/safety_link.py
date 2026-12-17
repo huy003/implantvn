@@ -137,12 +137,28 @@ class CanalSafetyConfig:
 
     @classmethod
     def from_mask(
-        cls, path: CanalPath, mask: LabelMap, arch: ArchCurve, *,
-        site_s_mm: float, window_mm: float, max_gap_mm: float, drill: Optional[DrillSafetyConfig] = None,
+        cls,
+        path: CanalPath,
+        mask: LabelMap,
+        arch: ArchCurve,
+        *,
+        site_s_mm: float,
+        window_mm: float,
+        max_gap_mm: float,
+        drill: Optional[DrillSafetyConfig] = None,
+        corridor_mm: Optional[float] = None,
     ) -> CanalSafetyConfig:
-        """Lấy mẫu mask gốc một lần cho các phương án cùng vị trí, kể cả khi path đã làm trơn."""
+        """Lấy mẫu mask gốc một lần cho các phương án cùng vị trí, gắn chặt hành lang ``path`` đã chọn."""
+        if not isinstance(path, CanalPath):
+            raise SafetyLinkError("CanalSafetyConfig.path: cần ivn.canal.CanalPath")
         continuity = canal_continuity_from_mask(
-            mask, arch, site_s_mm=site_s_mm, window_mm=window_mm, max_gap_mm=max_gap_mm,
+            mask,
+            arch,
+            site_s_mm=site_s_mm,
+            window_mm=window_mm,
+            max_gap_mm=max_gap_mm,
+            path=path,
+            corridor_mm=corridor_mm,
         )
         return cls(path, drill, continuity)
 

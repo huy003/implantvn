@@ -41,6 +41,11 @@ from ivn.geom.geometry import (
 from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
 from ivn.mesh_io import MeshIOError, load_mesh
 from ivn.mesh_qc import MeshError, check_mesh, check_units
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    PhiF06GuardError as _PhiF06GuardError,
+    validate_clean_identifier as _guard_validate_clean_identifier,
+)
 
 _MAX_PAIRS_PER_CHUNK: int = 250_000
 _MAX_GRID_ENTRIES: int = 1_000_000
@@ -1155,7 +1160,6 @@ def _check_augmentation_id(value: object) -> None:
     import re
     import unicodedata
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
-    from ivn.phi_f06_guard import DICOM_FORBIDDEN_IDENTIFIER_TAGS
 
     if value is None:
         return
@@ -1187,9 +1191,10 @@ def _check_augmentation_id(value: object) -> None:
             value,
             re.IGNORECASE | re.ASCII,
         )
-        or any(tag.lower() in compact for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS)
+        or any(tag.lower() in compact for tag in _GUARD_DICOM_TAGS)
         or re.search(
-            r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+            r"(?:patient|mrn|dob|birthdate|birthtime|dateofbirth|"
+            r"fullname|firstname|lastname|givenname|familyname|surname|nationalid|passport|"
             r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
             r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
             r"referringphysician|performingphysician|institutionname|medicalrecord|"
@@ -1197,12 +1202,12 @@ def _check_augmentation_id(value: object) -> None:
             r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
             r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
             r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
-            r"sodienthoai|dienthoai|diachi|bhyt|"
+            r"sodienthoai|dienthoai|diachi|cancuoc|chungminh|bhyt|"
             r"cccd|cmnd|sdt|ssn|phone|email|address|"
             r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
             r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
             r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|"
-            r"matdodinhluong|donvihu|giatrihu|chisohu|xam[0-9]+|"
+            r"matdodinhluong|donvihu|giatrihu|chisohu|"
             r"density[0-9]+|"
             r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])|"
             r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
@@ -1227,13 +1232,25 @@ def _check_augmentation_id(value: object) -> None:
             re.ASCII,
         )
         or re.search(
-            r"(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
+            r"(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])"
+            r"|(?:^|[^A-Za-z0-9])xam[-_.\s]*[0-9]+",
             value,
             re.IGNORECASE | re.ASCII,
         )
         or re.search(r"bn\d+", compact, re.ASCII)
     ):
         raise GraftRegionError("Invalid technical identifier")
+    try:
+        _guard_validate_clean_identifier(
+            value,
+            field_name="identifier",
+            ascii_only=True,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise GraftRegionError("Invalid technical identifier") from None
     try:
         reject_quantitative_density(value)
     except BoneQualityError:

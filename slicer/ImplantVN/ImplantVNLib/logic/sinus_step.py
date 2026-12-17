@@ -18,6 +18,11 @@ from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 from ivn.graft_region import (
     GraftRegionError, PlatformSupport, RidgeProbe, platform_support, ridge_review_note,
 )
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    PhiF06GuardError as _PhiF06GuardError,
+    validate_clean_identifier as _guard_validate_clean_identifier,
+)
 
 from . import mrml_bridge
 
@@ -661,19 +666,19 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
     """Return only validated scalar draft data. No scene or review state is consulted."""
     import re
     from ivn.graft_region import ParticulateGraftEstimate, _check_augmentation_id
-    from ivn.phi_f06_guard import DICOM_FORBIDDEN_IDENTIFIER_TAGS
     from ivn.sinus_lift import SinusLiftError, SinusMembraneTentingQC
 
     if graft_estimate is None and tenting_qc is None:
         raise SinusAugmentationQCError("Missing augmentation data")
 
     _sinus_blocked_compact_re = re.compile(
-        r"(?:operatorsname|operatorname|deviceserialnumber|"
+        r"(?:fullname|firstname|lastname|givenname|familyname|surname|nationalid|passport|"
+        r"operatorsname|operatorname|deviceserialnumber|"
         r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
         r"procedurestepid|scheduledprocedurestep|performedprocedurestep|"
         r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
         r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|"
-        r"cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|xam[0-9]+|"
+        r"cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
         r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z]))",
         re.ASCII,
     )
@@ -681,9 +686,20 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
     def _check_summary_id(val: object) -> None:
         _check_augmentation_id(val)
         if val is not None:
+            try:
+                _guard_validate_clean_identifier(
+                    val,
+                    field_name="identifier",
+                    ascii_only=True,
+                    max_len=64,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _PhiF06GuardError:
+                raise SinusAugmentationQCError("Invalid technical identifier") from None
             compact = re.sub(r"[^A-Za-z0-9]+", "", str(val)).lower()
             if _sinus_blocked_compact_re.search(compact) or any(
-                tag.lower() in compact for tag in DICOM_FORBIDDEN_IDENTIFIER_TAGS
+                tag.lower() in compact for tag in _GUARD_DICOM_TAGS
             ):
                 raise SinusAugmentationQCError("Invalid technical identifier")
 

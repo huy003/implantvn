@@ -54,9 +54,11 @@ import numpy as np
 from ivn.bone_quality import reject_quantitative_density
 from ivn.phi_f06_guard import (
     DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    PhiF06GuardError as _PhiF06GuardError,
     _CONFUSABLE_MAP as _GUARD_CONFUSABLE_MAP,
     _FORBIDDEN_UNICODE_CATS as _GUARD_FORBIDDEN_CATS,
     _has_non_latin_script_letter as _guard_has_non_latin_letter,
+    validate_clean_identifier as _guard_validate_clean_identifier,
 )
 from ivn.frames import FrameError, assert_rigid
 from ivn.mesh_offset import (
@@ -2043,7 +2045,8 @@ _TB_EXTRA_DICOM_ALTS = "|".join(re.escape(t.lower()) for t in sorted(_GUARD_DICO
 _TB_PHI_COMPACT_RE = re.compile(
     r"(?:"
     + _TB_EXTRA_DICOM_ALTS
-    + r"|patient|mrn|dob|birthdate|dateofbirth|"
+    + r"|patient|mrn|dob|birthdate|birthtime|dateofbirth|"
+    r"fullname|firstname|lastname|givenname|familyname|surname|nationalid|passport|"
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
@@ -2051,7 +2054,7 @@ _TB_PHI_COMPACT_RE = re.compile(
     r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
     r"procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid|"
     r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
-    r"sodienthoai|dienthoai|diachi|bhyt|"
+    r"sodienthoai|dienthoai|diachi|cancuoc|chungminh|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
     re.ASCII,
 )
@@ -2068,7 +2071,7 @@ _TB_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
     r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
     r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam|"
-    r"matdodinhluong|donvihu|giatrihu|chisohu|xam[0-9]+|"
+    r"matdodinhluong|donvihu|giatrihu|chisohu|"
     r"density[0-9]+|"
     r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])|"
     r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
@@ -2079,6 +2082,7 @@ _TB_F06_COMPACT_RE = re.compile(
 )
 _TB_F06_FOLDED_RE = re.compile(
     r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])"
+    r"|(?:^|[^A-Za-z0-9])xam[-_.\s]*[0-9]+"
     r"|(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
 )
@@ -2126,10 +2130,8 @@ def _tb_phi_kind(text: str) -> Optional[str]:
         return "user_path"
     if _TB_PHI_PATH_TOKEN_RE.search(cleaned):
         return "path_token"
-    for m in _TB_PHI_EMAIL_RE.finditer(cleaned):
-        dom = m.group("dom")
-        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
-            return "email"
+    if _TB_PHI_EMAIL_RE.search(cleaned) or _TB_PHI_EMAIL_RE.search(ascii_folded):
+        return "email"
     for rx in _TB_PHI_MASK_RES:
         cleaned = rx.sub(" ", cleaned)
     if any(rx.search(cleaned) for rx in _TB_PHI_PHONE_CONTIGUOUS_RES):
@@ -2199,6 +2201,17 @@ def _tb_validate_clean_id(value: Any, field_name: str) -> str:
         ord(ch) in _TB_PHI_COLON_SLASH_MAP for ch in raw_nfkc
     ):
         raise CrownTiBaseError(f"{field_name} rejected: disallowed Unicode delimiter homoglyph")
+    try:
+        _guard_validate_clean_identifier(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise CrownTiBaseError(f"{field_name} rejected: suspected PHI, path, or disallowed label") from None
     return value
 
 

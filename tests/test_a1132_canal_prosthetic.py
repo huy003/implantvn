@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from ivn.canal import canal_continuity_from_mask, centerline_from_mask
+from ivn.canal import CanalPath, canal_continuity_from_mask, centerline_from_mask
 from ivn.decision import Constraint
 from ivn.decision.adapter import AdapterMeasurementConfig, build_candidate
 from ivn.decision.constraints import filter_feasible
@@ -59,19 +59,22 @@ def test_raw_mask_gap_and_sides_oblique(angle):
 
 def test_mask_gap_blocks_even_smooth_path_drill_and_finite_mask_but_not_pairs():
     mask, arch = _stations()
+    # Smooth canal path aligned with the _stations() mask axis (x in [50..60], y=21, z=5, r=1)
+    smooth_path = CanalPath(np.array([[50.0, 21.0, 5.0], [60.0, 21.0, 5.0]], dtype=np.float64), radii_mm=1.0)
+    plan = _plan(platform=(51.0, 21.0, -9.0))
     canal = CanalSafetyConfig.from_mask(
-        _straight_canal(), mask, arch, site_s_mm=1, window_mm=0.25, max_gap_mm=1.49,
+        smooth_path, mask, arch, site_s_mm=1, window_mm=0.25, max_gap_mm=1.49,
         drill=DrillSafetyConfig(SLEEVE, DrillKitSpec(drill_tip_length_mm=3)),
     )
-    pairs = PairSafetyConfig((_solid("other", (10, 0, 0)),), 7, 20)
+    pairs = PairSafetyConfig((_solid("other", (61.0, 21.0, -9.0)),), 7, 20)
     cfg = SafetyLinkConfig(canal, pairs)
-    result = measure_safety(_plan(), cfg, error_budget_mm=0.2, mask_canal_supplied=True, mask_canal_effective_mm=4)
+    result = measure_safety(plan, cfg, error_budget_mm=0.2, mask_canal_supplied=True, mask_canal_effective_mm=4)
     for key in SafetyLinkConfig(canal).enabled_metric_names():
         assert result.metrics[key] is None and "canal_gap" in result.reasons[key]
     assert result.metrics["pair_min_surface_distance_mm"] == pytest.approx(6)
     # Ngoài cửa sổ, vẫn giữ cận dưới thân và mũi khoan như trước.
     outside = replace(canal, canal_continuity=replace(canal.canal_continuity, window_mm=0.24))
-    measured = measure_safety(_plan(), SafetyLinkConfig(outside), error_budget_mm=0.2)
+    measured = measure_safety(plan, SafetyLinkConfig(outside), error_budget_mm=0.2)
     assert measured.metrics["clearance_canal_path_effective_mm"] == pytest.approx(0.8)
     assert measured.metrics["clearance_canal_min_effective_mm"] == pytest.approx(-2.2)
 

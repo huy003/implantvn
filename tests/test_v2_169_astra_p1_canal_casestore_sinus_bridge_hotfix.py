@@ -1604,3 +1604,362 @@ def test_audit_r3_all_134_vietnamese_letters_and_clean_labels_preserved_nfc_nfd(
             assert sm["overall_status"] == "PASS" and sm["phi_free"] is True
             assert sm["bridge"]["bridge_id"] == vi_id
             assert sm["tibase"]["crown_id"] == vi_id
+
+
+# ===========================================================================
+# 7. AUDIT-V2169R2 R4 Closures (P1-1 CanalSafetyConfig path, P1-2 Unified Guard, P2-1 DICOM Free Text)
+# ===========================================================================
+
+
+def test_audit_r4_p1_1_canal_safety_config_from_mask_forwards_selected_path_blocks_detour_gap() -> None:
+    """AUDIT-V2169R2 P1-1: CanalSafetyConfig.from_mask forwards path so a 5 mm off-axis detour cannot mask a 5 mm gap."""
+    from ivn.decision.model import ImplantPlan
+    from ivn.safety_link import CanalSafetyConfig, SafetyLinkConfig, SafetyLinkError, measure_safety
+
+    arch = _straight_lower_arch()
+    cpath = CanalPath(np.array([[2.0, 3.0, 3.0], [18.0, 3.0, 3.0]], dtype=np.float64), radii_mm=2.0)
+    kw = dict(site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.0)
+    plan = ImplantPlan("standard", 3.0, 8.0, (10.0, 3.0, 17.0), (0.0, 0.0, -1.0), "none")
+
+    def _clearance(cfg: CanalSafetyConfig) -> Any:
+        return measure_safety(plan, SafetyLinkConfig(canal=cfg), error_budget_mm=0.0)
+
+    # 1. Intact control: both direct path=P and CanalSafetyConfig.from_mask pass with analytic 2.5 mm clearance
+    # (platform z=17, length=8 -> apex z=9; canal z=3, r_canal=2.0, r_implant=1.5 -> 9 - 3 - 2.0 - 1.5 = 2.5 mm).
+    m = np.zeros((20, 20, 41), dtype=bool)
+    m[3, 3, 2:19] = True
+    lm_intact = LabelMap(m.copy(), np.eye(4, dtype=np.float64))
+    direct_intact = canal_continuity_from_mask(lm_intact, arch, path=cpath, **kw)
+    linked_intact = CanalSafetyConfig.from_mask(cpath, lm_intact, arch, **kw)
+    assert linked_intact.canal_continuity == direct_intact
+    assert direct_intact.require_continuous() == 0.0
+    ms_direct_intact = _clearance(CanalSafetyConfig(cpath, None, direct_intact))
+    ms_linked_intact = _clearance(linked_intact)
+    assert ms_direct_intact.metrics["clearance_canal_min_effective_mm"] == pytest.approx(2.5, abs=1e-9)
+    assert ms_linked_intact.metrics["clearance_canal_min_effective_mm"] == pytest.approx(2.5, abs=1e-9)
+
+    # 2. 5 mm gap without detour: both direct and linked block with None
+    m[3, 3, 8:13] = False
+    lm_gap = LabelMap(m.copy(), np.eye(4, dtype=np.float64))
+    direct_gap = canal_continuity_from_mask(lm_gap, arch, path=cpath, **kw)
+    linked_gap = CanalSafetyConfig.from_mask(cpath, lm_gap, arch, **kw)
+    assert linked_gap.canal_continuity == direct_gap
+    with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+        direct_gap.require_continuous()
+    with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+        linked_gap.canal_continuity.require_continuous()  # type: ignore[union-attr]
+    ms_gap = _clearance(linked_gap)
+    assert ms_gap.metrics["clearance_canal_min_effective_mm"] is None
+    assert "canal_gap" in ms_gap.reasons["clearance_canal_min_effective_mm"]
+
+    # 3. Exact AUDIT-V2169R2 P1-1 repro: connected parallel segment 5 mm off-axis (z=8, outside r=2+2=4 mm)
+    # MUST NOT hide the 5 mm gap in either direct path=P OR CanalSafetyConfig.from_mask -> measure_safety!
+    m[3:9, 3, [2, 18]] = True
+    m[8, 3, 2:19] = True
+    lm_detour = LabelMap(m.copy(), np.eye(4, dtype=np.float64))
+    direct_detour = canal_continuity_from_mask(lm_detour, arch, path=cpath, **kw)
+    linked_detour = CanalSafetyConfig.from_mask(cpath, lm_detour, arch, **kw)
+    assert linked_detour.canal_continuity == direct_detour
+    with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+        direct_detour.require_continuous()
+    with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+        linked_detour.canal_continuity.require_continuous()  # type: ignore[union-attr]
+    ms_direct_detour = _clearance(CanalSafetyConfig(cpath, None, direct_detour))
+    ms_linked_detour = _clearance(linked_detour)
+    for ms in (ms_direct_detour, ms_linked_detour):
+        assert ms.metrics["clearance_canal_path_mm"] is None
+        assert ms.metrics["clearance_canal_path_effective_mm"] is None
+        assert ms.metrics["collision_canal_path"] is None
+        assert ms.metrics["clearance_canal_min_effective_mm"] is None
+        assert "canal_gap" in ms.reasons["clearance_canal_min_effective_mm"]
+
+    # 4. SE(3) 1000 mm invariance on the P1-1 detour repro
+    rot = Rotation.from_euler("z", 37.3, degrees=True).as_matrix()
+    shift = np.array([1000.0, -1000.0, 1000.0], dtype=np.float64)
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3], pose[:3, 3] = rot, shift
+    arch_xf = ArchCurve(
+        control_points_lps=(arch.control_points_lps @ rot.T) + shift,
+        sample_s_mm=arch.sample_s_mm.copy(),
+        sample_points_lps=(arch.sample_points_lps @ rot.T) + shift,
+        sample_tangents_lps=arch.sample_tangents_lps @ rot.T,
+        sample_buccal_normals_lps=arch.sample_buccal_normals_lps @ rot.T,
+        arc_length_mm=arch.arc_length_mm,
+        midline_s_mm=arch.midline_s_mm,
+        arch_jaw=arch.arch_jaw,
+    )
+    cpath_xf = CanalPath((cpath.points @ rot.T) + shift, radii_mm=2.0)
+    plan_xf = ImplantPlan(
+        "standard",
+        3.0,
+        8.0,
+        tuple((np.array([10.0, 3.0, 17.0]) @ rot.T + shift).tolist()),
+        tuple((np.array([0.0, 0.0, -1.0]) @ rot.T).tolist()),
+        "none",
+    )
+    linked_detour_xf = CanalSafetyConfig.from_mask(cpath_xf, LabelMap(m.copy(), pose), arch_xf, **kw)
+    assert linked_detour_xf.canal_continuity.sides == linked_detour.canal_continuity.sides  # type: ignore[union-attr]
+    ms_detour_xf = measure_safety(plan_xf, SafetyLinkConfig(canal=linked_detour_xf), error_budget_mm=0.0)
+    assert ms_detour_xf.metrics["clearance_canal_min_effective_mm"] is None
+    assert "canal_gap" in ms_detour_xf.reasons["clearance_canal_min_effective_mm"]
+
+    # 5. Off-axis path completely unsupported by intact mask fails closed (canal_terminal), bad path type -> SafetyLinkError
+    off_path = CanalPath(np.array([[2.0, 3.0, 15.0], [18.0, 3.0, 15.0]], dtype=np.float64), radii_mm=2.0)
+    linked_off = CanalSafetyConfig.from_mask(off_path, lm_intact, arch, **kw)
+    ms_off = _clearance(linked_off)
+    assert ms_off.metrics["clearance_canal_min_effective_mm"] is None
+    assert "canal_terminal" in ms_off.reasons["clearance_canal_min_effective_mm"]
+    with pytest.raises(SafetyLinkError):
+        CanalSafetyConfig.from_mask("not-a-path", lm_intact, arch, **kw)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret_tokens"),
+    [
+        # AUDIT-V2169R2 P1-2: exact repro probes that previously disagreed across canonical vs serializers
+        ("FullName: DEMO-Q7", ("FullName", "DEMO-Q7")),
+        ("FullName-DEMO-Q7", ("FullName", "DEMO-Q7")),
+        ("Passport-TEST42", ("Passport", "TEST42")),
+        ("BN-TEST42", ("TEST42",)),
+        ("demo@example.org", ("demo@example.org", "example.org")),
+        ("demo@123.vn", ("demo@123.vn", "123.vn")),
+        ("demo@exam\ufe0fple.org", ("demo@exam", "ple.org")),
+        # Prior small-cap, non-ASCII digit, ratio, variation-selector, PS3.15 & F06 probes unified on canonical + serializers
+        ("P\u1d00tientName-Q7", ("\u1d00", "tientName", "Q7")),
+        ("xam_\u0668\u0665\u0660", ("\u0668", "xam_")),
+        ("C\u2236secret", ("\u2236", "secret")),
+        ("IMP\ufe0f-46", ("\ufe0f",)),
+        ("IMP-\u1d18-Q9", ("\u1d18", "Q9")),
+        ("IMP-\u0664\u0666", ("\u0664",)),
+        ("D\u2777_site", ("\u2777", "_site")),
+        ("IMP\u223646", ("\u2236",)),
+        ("ScheduledProcedureStepID-Q7", ("ScheduledProcedureStepID", "Q7")),
+        ("PerformedProcedureStepID-Q7", ("PerformedProcedureStepID", "Q7")),
+        ("xam_850", ("xam_850", "850")),
+        ("trung_binh_xam_850", ("trung_binh_xam_850", "850")),
+        ("gia_tri_anh_xam_850", ("gia_tri_anh_xam_850", "850")),
+        ("grayscale_850", ("grayscale_850", "850")),
+    ],
+)
+def test_audit_r4_p1_2_unified_identifier_guard_blocks_all_8_entry_points_zero_echo(
+    bad_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    """AUDIT-V2169R2 P1-2: canonical guard and all 7 bridge/Ti-base/graft/sinus serializers block identically (0 echo)."""
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+    c_clean = verify_tibase_axial_seating_and_chimney_clearance(
+        cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+        chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+        crown_id="IMP-46",
+    )
+    g_clean = estimate_particulate_graft_volume_and_mass(
+        cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id="IMP-46",
+    )
+
+    with pytest.raises(PhiF06GuardError) as e_can:
+        validate_clean_identifier(bad_id, field_name="id")
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=bad_id,
+        )
+    with pytest.raises(CrownTiBaseError) as ec:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+            crown_id=bad_id,
+        )
+    b_mut = replace(b_clean)
+    object.__setattr__(b_mut, "bridge_id", bad_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+
+    c_mut = replace(c_clean)
+    object.__setattr__(c_mut, "crown_id", bad_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as esc:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=c_mut)
+
+    with pytest.raises(GraftRegionError) as eg:
+        estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=bad_id,
+        )
+    with pytest.raises(SinusAugmentationQCError) as ess:
+        sinus_augmentation_qc_summary(g_clean, site_id=bad_id)
+
+    g_mut = replace(g_clean)
+    object.__setattr__(g_mut, "defect_id", bad_id)
+    with pytest.raises(SinusAugmentationQCError) as esg:
+        sinus_augmentation_qc_summary(g_mut, site_id="IMP-46")
+
+    for exc_info in (e_can, eb, ec, esb, esc, eg, ess, esg):
+        msg = str(exc_info.value)
+        rep = repr(exc_info.value)
+        assert bad_id not in msg and bad_id not in rep
+        for tok in secret_tokens:
+            assert tok not in msg and tok not in rep
+
+
+def test_audit_r4_p1_2_positive_controls_preserved_across_canonical_and_serializers() -> None:
+    """AUDIT-V2169R2 P1-2 positive controls: all 134 Vietnamese letters, clean colons, độ_nghiêng_30, exam_123 pass."""
+    from ivn.phi_f06_guard import validate_clean_identifier
+
+    bv, bf = _box_mesh((0.0, 0.0, -2.0), (10.0, 4.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    vi_lower = (
+        "àáảãạăằắẳẵặâầấẩẫậ"
+        "èéẻẽẹêềếểễệ"
+        "ìíỉĩị"
+        "òóỏõọôồốổỗộơờớởỡợ"
+        "ùúủũụưừứửữự"
+        "ỳýỷỹỵ"
+        "đ"
+    )
+    vi_134 = vi_lower + vi_lower.upper()
+    assert len(vi_134) == 134
+    labels = [f"vị_trí_{vi_134[i : i + 20]}" for i in range(0, len(vi_134), 20)] + [
+        "Hàm dưới: răng 46",
+        "Vị trí: răng 36",
+        "độ_nghiêng_30",
+        "huấn_luyện_mô_hình",
+        "exam_123",
+    ]
+    for raw_label in labels:
+        for form in ("NFC", "NFD"):
+            val = unicodedata.normalize(form, raw_label)
+            assert validate_clean_identifier(val, field_name="label") == val
+            rb = evaluate_bridge_connector_and_pontic_qc(
+                bv, bf, span_start_lps=(0, 2, 0), span_end_lps=(10, 2, 0), occlusal_axis_lps=(0, 1, 0),
+                min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+                bridge_id=val,
+            )
+            rc = verify_tibase_axial_seating_and_chimney_clearance(
+                cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+                chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=2.0, min_occlusal_cap_mm=3.0,
+                crown_id=val,
+            )
+            sm = bridge_and_tibase_biomechanics_summary(bridge_qc=rb, tibase_qc=rc)
+            assert sm["overall_status"] == "PASS" and sm["phi_free"] is True
+            assert sm["bridge"]["bridge_id"] == val and sm["tibase"]["crown_id"] == val
+
+    for ascii_id in ("IMP-46", "SITE-16", "EXAM-123"):
+        g = estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=ascii_id,
+        )
+        out = sinus_augmentation_qc_summary(g, site_id=ascii_id)
+        assert out["overall_status"] == "PASS" and out["phi_free"] is True and out["site_id"] == ascii_id
+
+
+def test_audit_r4_p2_1_dicom_free_text_and_sr_textvalue_caught_after_pydicom_roundtrip_zero_echo(
+    tmp_path: Path,
+) -> None:
+    """AUDIT-V2169R2 P2-1: PatientName: DEMO-Q7 in SR TextValue, CT StudyDescription, or SeriesDescription is caught (0 echo)."""
+    cid = "IVN-Q7"
+    token = "PatientName: DEMO-Q7"
+
+    def _roundtrip(ds: Dataset) -> tuple[Dataset, list[dict[str, str]]]:
+        if pydicom.__version__.startswith("2."):
+            ds.is_implicit_VR = False
+            ds.is_little_endian = True
+        raw = _serialize_dicom(ds)
+        obj = pydicom.dcmread(io.BytesIO(raw), defer_size=cs._DICOM_DEFER_SIZE)
+        findings: list[dict[str, str]] = []
+        for part in (obj.file_meta, obj):
+            cs._scan_dataset(part, "file_0001", cid, findings)
+        return obj, findings
+
+    # 1. Exact AUDIT-V2169R2 P2-1 five-case matrix (BytesIO round-trip + on-disk scan_dicom_identifiers)
+    expected_tags_by_key = {
+        "clean": [],
+        "PersonName": ["PersonName"],
+        "EncapsulatedDocument": ["EncapsulatedDocument"],
+        "TextValue": ["TextValue"],
+        "StudyDescription": ["StudyDescription"],
+    }
+    for key, exp_tags in expected_tags_by_key.items():
+        ds = _make_base_dicom_dataset()
+        ds.PatientIdentityRemoved = "YES"
+        ds.DeidentificationMethod = "TEST"
+        if key == "StudyDescription":
+            ds.StudyDescription = token
+        elif key == "EncapsulatedDocument":
+            ds.EncapsulatedDocument = token.encode("utf-8") + bytes(70_000)
+        elif key in ("TextValue", "PersonName"):
+            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.11"
+            item = Dataset()
+            item.ValueType = "TEXT" if key == "TextValue" else "PNAME"
+            setattr(item, key, token)
+            ds.ContentSequence = [item]
+
+        obj, findings = _roundtrip(ds)
+        assert cs._has_deid_evidence(obj) is True
+        assert token not in repr(findings) and "DEMO-Q7" not in repr(findings)
+        if key == "TextValue":
+            assert obj.ContentSequence[0].TextValue == token
+        if key == "StudyDescription":
+            assert obj.StudyDescription == token
+        assert [f["tag"] for f in findings] == exp_tags
+
+        # Also verify full on-disk round-trip via scan_dicom_identifiers(..., require_deid_evidence=True)
+        sub = tmp_path / f"p21_{key}"
+        sub.mkdir()
+        (sub / "slice_0001.dcm").write_bytes(_serialize_dicom(ds))
+        disk_findings = scan_dicom_identifiers(sub, cid, require_deid_evidence=True)
+        assert [f["tag"] for f in disk_findings] == exp_tags
+        assert token not in repr(disk_findings) and "DEMO-Q7" not in repr(disk_findings)
+
+    # 2. Nested 2-level SR ContentSequence[].ContentSequence[].TextValue
+    ds_nested = _make_base_dicom_dataset()
+    ds_nested.PatientIdentityRemoved = "YES"
+    ds_nested.DeidentificationMethod = "PS3.15 Basic Profile"
+    ds_nested.SOPClassUID = ds_nested.file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.11"
+    inner = Dataset()
+    inner.ValueType = "TEXT"
+    inner.TextValue = "FullName: DEMO-Q7"
+    outer = Dataset()
+    outer.ValueType = "CONTAINER"
+    outer.ContentSequence = [inner]
+    ds_nested.ContentSequence = [outer]
+    _, f_nested = _roundtrip(ds_nested)
+    assert [f["tag"] for f in f_nested] == ["TextValue"]
+    assert "DEMO-Q7" not in repr(f_nested) and "FullName" not in repr(f_nested)
+
+    # 3. Free-text explicit PHI in SeriesDescription & DeidentificationMethod flagged (0 echo),
+    # while clean phantom disclaimer & technical SeriesDescription pass cleanly.
+    for bad_desc in (
+        "PatientName: DEMO-Q7",
+        "SYNTHETIC PHANTOM - NOT PATIENT DATA; Passport-TEST42",
+        "CBCT demo@exam\ufe0fple.org",
+        "CBCT Nguyen Van A",
+    ):
+        ds_sd = _make_base_dicom_dataset()
+        ds_sd.SpecificCharacterSet = "ISO_IR 192"
+        ds_sd.PatientIdentityRemoved = "YES"
+        ds_sd.DeidentificationMethod = "TEST"
+        ds_sd.SeriesDescription = bad_desc
+        _, f_sd = _roundtrip(ds_sd)
+        assert [f["tag"] for f in f_sd] == ["SeriesDescription"]
+        assert "DEMO-Q7" not in repr(f_sd) and "TEST42" not in repr(f_sd) and "Nguyen" not in repr(f_sd)
+
+    ds_bad_deid = _make_base_dicom_dataset()
+    ds_bad_deid.PatientIdentityRemoved = "YES"
+    ds_bad_deid.DeidentificationMethod = token
+    _, f_deid = _roundtrip(ds_bad_deid)
+    assert [f["tag"] for f in f_deid] == ["DeidentificationMethod"]
+    assert token not in repr(f_deid) and "DEMO-Q7" not in repr(f_deid)
+
+    for clean_desc in ("SYNTHETIC PHANTOM - NOT PATIENT DATA", "CBCT Mandible 0.3mm"):
+        ds_ok = _make_base_dicom_dataset()
+        ds_ok.PatientIdentityRemoved = "YES"
+        ds_ok.DeidentificationMethod = "PS3.15 Basic Profile"
+        ds_ok.SeriesDescription = clean_desc
+        _, f_ok = _roundtrip(ds_ok)
+        assert f_ok == []

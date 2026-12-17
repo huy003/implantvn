@@ -26,6 +26,7 @@ from pathlib import Path
 import pydicom
 
 from ivn.catalog import CatalogError, CatalogReview, review_catalog
+from ivn.phi_f06_guard import has_explicit_phi_text as _guard_has_explicit_phi_text
 
 SOURCE_KINDS = ("cbct_dicom", "pano", "ios_upper", "ios_lower", "bite")
 PANO_SOURCES = ("radiograph", "cbct_reconstruction")
@@ -183,6 +184,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0008, 0x009C): "Z",      # ConsultingPhysicianName
     (0x0008, 0x009D): "X",      # ConsultingPhysicianIdentificationSequence
     (0x0008, 0x1010): "X/Z/D",  # StationName
+    (0x0008, 0x1030): "X",      # StudyDescription
     (0x0008, 0x1040): "X",      # InstitutionalDepartmentName
     (0x0008, 0x1041): "X",      # InstitutionalDepartmentTypeCodeSequence
     (0x0008, 0x1048): "X",      # PhysiciansOfRecord
@@ -195,6 +197,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0008, 0x1072): "X/D",    # OperatorIdentificationSequence
     (0x0008, 0x1080): "X",      # AdmittingDiagnosesDescription
     (0x0008, 0x1084): "X",      # AdmittingDiagnosesCodeSequence
+    (0x0008, 0x2111): "X",      # DerivationDescription
     (0x0008, 0x4000): "X",      # IdentifyingComments
     # Group 0010 — Patient Identification & Demographics
     (0x0010, 0x0021): "X",      # IssuerOfPatientID
@@ -247,6 +250,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0018, 0x1007): "X",      # CassetteID
     (0x0018, 0x1008): "X",      # GantryID
     (0x0018, 0x100A): "X",      # UDISequence
+    (0x0018, 0x1030): "X",      # ProtocolName
     (0x0018, 0x4000): "X",      # AcquisitionComments
     (0x0018, 0xA003): "X",      # ContributionDescription
     # Group 0020 — StudyID / ImageComments
@@ -257,6 +261,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0032, 0x1021): "X",      # ScheduledStudyLocationAETitle
     (0x0032, 0x1032): "X",      # RequestingPhysician
     (0x0032, 0x1033): "X",      # RequestingService
+    (0x0032, 0x1060): "X",      # RequestedProcedureDescription
     (0x0032, 0x4000): "X",      # StudyComments
     (0x0038, 0x0010): "X",      # AdmissionID
     (0x0038, 0x0011): "X",      # IssuerOfAdmissionID
@@ -288,7 +293,9 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0040, 0x0253): "X",      # PerformedProcedureStepID
     (0x0040, 0x0254): "X",      # PerformedProcedureStepDescription
     (0x0040, 0x0275): "X",      # RequestAttributesSequence
+    (0x0040, 0x0280): "X",      # CommentsOnThePerformedProcedureStep
     (0x0040, 0x1001): "X",      # RequestedProcedureID
+    (0x0040, 0x1002): "X",      # ReasonForTheRequestedProcedure
     (0x0040, 0x1004): "X",      # PatientTransportArrangements
     (0x0040, 0x1005): "X",      # RequestedProcedureLocation
     (0x0040, 0x1010): "X",      # NamesOfIntendedRecipientsOfResults
@@ -297,6 +304,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0040, 0x1102): "X",      # PersonAddress
     (0x0040, 0x1103): "X",      # PersonTelephoneNumbers
     (0x0040, 0x1104): "X",      # PersonTelecomInformation
+    (0x0040, 0x1400): "X",      # RequestedProcedureComments
     (0x0040, 0x2004): "X",      # IssueDateOfImagingServiceRequest
     (0x0040, 0x2005): "X",      # IssueTimeOfImagingServiceRequest
     (0x0040, 0x2008): "X",      # OrderEnteredBy
@@ -327,6 +335,7 @@ _PS315_NUMERIC_TAG_ACTIONS: dict[tuple[int, int], str] = {
     (0x0040, 0xA088): "Z",      # VerifyingObserverIdentificationCodeSequence
     (0x0040, 0xA123): "D",      # PersonName
     (0x0040, 0xA124): "U",      # UID
+    (0x0040, 0xA160): "D",      # TextValue (SR ContentSequence free-text narrative)
     (0x0040, 0xA171): "U",      # ObservationUID
     (0x0040, 0xA172): "U",      # ReferencedObservationUIDTrial
     (0x0040, 0xA352): "X",      # VerbalSourceTrial
@@ -366,6 +375,8 @@ _OPAQUE_CONTAINER_TAGS: dict[tuple[int, int], str] = {
     (0x0088, 0x0200): "IconImageSequence",
 }
 _OPAQUE_BINARY_VRS = frozenset({"OB", "OW", "OB or OW", "OF", "OD", "OL", "OV", "UN"})
+_FREE_TEXT_VRS = frozenset({"LO", "LT", "SH", "ST", "UC", "UT", "AE"})
+_SYNTHETIC_SERIES_DISCLAIMER_RE = re.compile(r"\bnot\s+patient\s+data\b", re.IGNORECASE)
 _OPAQUE_PAYLOAD_SUBTAGS: dict[tuple[int, int], str] = {
     (0x0042, 0x0011): "EncapsulatedDocument",
     (0x0400, 0x0115): "CertificateOfSigner",
@@ -1221,6 +1232,34 @@ def _is_non_empty_opaque_payload(elem: pydicom.DataElement) -> bool:
     return _is_non_empty_dicom_value(elem)
 
 
+def _dicom_free_text_has_phi(elem: pydicom.DataElement, tag_pair: tuple[int, int]) -> bool:
+    """Scan non-PS3.15-listed DICOM free-text VRs (e.g. SeriesDescription, DeidentificationMethod) for explicit PHI."""
+    val = elem.value
+    if val is None:
+        return False
+    if isinstance(val, (str, bytes, bytearray, memoryview)):
+        raw_items = [val]
+    elif hasattr(val, "__iter__"):
+        raw_items = list(val)
+    else:
+        raw_items = [val]
+    for item in raw_items:
+        if item is None:
+            continue
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            text = bytes(item).decode("utf-8", errors="replace")
+        else:
+            text = str(item)
+        if not text.strip():
+            continue
+        if tag_pair == (0x0008, 0x103E):
+            # Allow the exact negated synthetic phantom disclaimer without masking appended PHI.
+            text = _SYNTHETIC_SERIES_DISCLAIMER_RE.sub(" ", text)
+        if _guard_has_explicit_phi_text(text):
+            return True
+    return False
+
+
 def _scan_dataset(
     ds: pydicom.Dataset,
     file_label: str,
@@ -1253,19 +1292,20 @@ def _scan_dataset(
             raw_len = getattr(raw_entry, "length", 1)
             raw_vr = getattr(raw_entry, "VR", None)
             if raw_len != 0:
+                kw_deferred = pydicom.datadict.keyword_for_tag(tag) or ""
                 if (
                     ps315_action is not None
                     or raw_vr == "PN"
                     or tag_pair in _CASE_ID_MATCH_NUMERIC
                 ) and opaque_container_name is None and opaque_subtag_name is None:
-                    tag_label = _CASE_ID_MATCH_NUMERIC.get(tag_pair) or f"({tag.group:04X},{tag.element:04X})"
+                    tag_label = _CASE_ID_MATCH_NUMERIC.get(tag_pair) or kw_deferred or f"({tag.group:04X},{tag.element:04X})"
                     findings.append({
                         "file": file_label,
                         "tag": tag_label,
                         "reason": f"Chứa thẻ định danh DICOM PS3.15 ({tag}) cần gỡ bỏ trước khi sử dụng",
                     })
                 else:
-                    tag_label = opaque_container_name or opaque_subtag_name or f"({tag.group:04X},{tag.element:04X})"
+                    tag_label = opaque_container_name or opaque_subtag_name or kw_deferred or f"({tag.group:04X},{tag.element:04X})"
                     findings.append({
                         "file": file_label,
                         "tag": tag_label,
@@ -1335,6 +1375,18 @@ def _scan_dataset(
                     "reason": (
                         f"Chứa payload nhị phân DICOM mờ ({tag_label}, "
                         f"({tag.group:04X},{tag.element:04X}), VR={elem.VR}) cần rà soát trước khi sử dụng"
+                    ),
+                })
+        elif elem.VR in _FREE_TEXT_VRS:
+            if _dicom_free_text_has_phi(elem, tag_pair):
+                tag_label = kw or f"({tag.group:04X},{tag.element:04X})"
+                findings.append({
+                    "file": file_label,
+                    "tag": tag_label,
+                    "reason": (
+                        f"Trường văn bản tự do DICOM ({tag_label}, "
+                        f"({tag.group:04X},{tag.element:04X}), VR={elem.VR}) "
+                        f"có dấu hiệu chứa thông tin định danh cần rà soát trước khi sử dụng"
                     ),
                 })
 
