@@ -1136,3 +1136,223 @@ def test_13_real_lower_and_real_upper_fixation_pin_qc_via_get_real_bundle(
     assert diag["status"] == "PASS" and diag["phi_free"] is True and diag["review_graph_mutated"] is False
     assert (rg.a, rg.log) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# R2 — independent audit counterexamples, with analytic dimensions in mm.
+def _audit_qc(pins, mesh=None, implants=(), vitals=(), **limits):
+    if mesh is None:
+        mesh = _make_closed_box(-30, 30, 0, 10, -14, 2)
+    thresholds = dict(min_pin_count=1, min_pin_spread_span_mm=0.0, min_bone_engagement_mm=0.0,
+                      min_inter_pin_clearance_mm=0.0, min_implant_clearance_mm=0.0)
+    thresholds.update(limits)
+    return evaluate_fixation_pin_qc(
+        pins, bone_vertices_lps=mesh[0], bone_faces=mesh[1], thresholds=_base_thresholds(**thresholds),
+        planned_implants=implants, vital_structures=vitals,
+    )
+
+
+def _audit_pin(name="P", z=-2.0, depth=8.0, radius=1.0):
+    return FixationPinSpec(name, (0.0, -2.0, z), (0.0, 1.0, 0.0), radius, 2.0, depth)
+
+
+def test_14_runtime_review_graph_schema_log_identity_and_backing(monkeypatch):
+    qc = _audit_qc([_audit_pin()])
+    rg = ReviewGraph()
+    rg.add(Artifact("volume", "volume"))
+    before = deepcopy((rg.a, list(rg.log), rg._events))
+    log = rg.log
+    assert fixation_pin_diagnostics(qc, review_graph=rg)["status"] == "PASS"
+    assert rg.log is log and (rg.a, list(log), rg._events) == before
+    for attr, value in (("_events", EvilList()), ("_log_entries", []), ("a", {EvilStr("a"): 1}),
+                        ("extra", None)):
+        with monkeypatch.context() as mp:
+            mp.setitem(rg.__dict__, attr, value)
+            with pytest.raises(FixationPinStepError):
+                fixation_pin_diagnostics(qc, review_graph=rg)
+    for name in tuple(rg.__dict__):
+        with monkeypatch.context() as mp:
+            mp.delitem(rg.__dict__, name)
+            with pytest.raises(FixationPinStepError):
+                fixation_pin_diagnostics(qc, review_graph=rg)
+    for name in ("log", "_log_entries", "a", "_events", None):
+        with monkeypatch.context() as mp:
+            if name is None:
+                mp.delattr(ReviewGraph, "log")
+            else:
+                mp.setattr(ReviewGraph, name, property(lambda self: pytest.fail("descriptor read")), raising=False)
+            with pytest.raises(FixationPinStepError):
+                fixation_pin_diagnostics(qc, review_graph=rg)
+
+
+def _concave_bone():
+    # Extrude a connected U-profile. At z=-2 the ray crosses [0,5] and [15,17].
+    yz = [(0, -14), (17, -14), (17, 2), (15, 2), (15, -9), (5, -9), (5, 2), (0, 2)]
+    vertices = [(x, y, z) for x in (-20, 20) for y, z in yz]
+    cap = [(0, 1, 4), (0, 4, 5), (1, 2, 3), (1, 3, 4), (0, 5, 6), (0, 6, 7)]
+    faces = [(c, b, a) for a, b, c in cap] + [(a + 8, b + 8, c + 8) for a, b, c in cap]
+    for i in range(8):
+        j = (i + 1) % 8
+        faces.extend(((i, j, j + 8), (i, j + 8, i + 8)))
+    return np.array(vertices, dtype=float), np.array(faces)
+
+
+@pytest.mark.parametrize("depth", [14.9, 15.0, 15.1, 18.0])
+def test_15_first_exit_is_monotone_across_second_wall(depth):
+    mesh = _concave_bone()
+    qc = _audit_qc([_audit_pin(depth=depth)], mesh)
+    assert qc.failure_reasons == ("LINGUAL_CORTEX_OVERPENETRATION",)
+    assert qc.min_bone_engagement_mm == pytest.approx(5.0)
+    assert qc.max_lingual_protrusion_mm == pytest.approx(depth - 5.0)
+    assert fixation_pin_diagnostics(qc)["per_pin"][0]["bone_entry_t_mm"] == pytest.approx(2.0)
+    skipped = FixationPinSpec("A", (0, -2, -2), (0, 1, 0), 1, 17, 1)
+    qc = _audit_qc([skipped], mesh)
+    assert qc.min_bone_engagement_mm == 0.0 and qc.max_lingual_protrusion_mm == pytest.approx(11.0)
+
+
+def test_16_buried_sleeve_and_convergent_cortical_anchors():
+    qc = _audit_qc([FixationPinSpec("A", (0, 2, -4), (0, 1, 0), 1, 0, 6)])
+    assert not qc.passed and not qc.per_pin[0].has_bone_entry
+    assert qc.per_pin[0].bone_entry_t_mm is None and qc.min_bone_engagement_mm == 0.0
+    pins = [FixationPinSpec("A", (15, -20, -2), (-16, 20, 0), 0.75, 0, 33),
+            FixationPinSpec("B", (-15, -20, -8), (16, 20, 0), 0.75, 0, 33)]
+    qc = _audit_qc(pins, min_pin_spread_span_mm=20.0)
+    assert qc.failure_reasons == ("PIN_SPREAD_SPAN_INSUFFICIENT",)
+    assert qc.pin_spread_span_mm == pytest.approx(math.sqrt(40))
+    diag = fixation_pin_diagnostics(qc)
+    assert diag["pairwise"][0]["entry_span_mm"] == pytest.approx(math.sqrt(40))
+    assert diag["per_pin"][0]["bone_entry_t_mm"] == pytest.approx(math.hypot(16, 20))
+
+
+@pytest.mark.parametrize(("z", "radius", "engagement"), [
+    (2.0, 0.75, 0.0), (1.99, 1.0, 0.0), (1.01, 1.0, 0.0), (1.01, 0.98, 8.0),
+    (1.0, 1.0, 8.0), (1.0000001, 1.0, 0.0),
+])
+def test_17_lateral_clearance_and_grazing_in_twenty_poses(z, radius, engagement):
+    vertices, faces = _make_closed_box(-20, 20, 0, 10, -10, 2)
+    for seed in range(1, 21):
+        r, t = _random_se3(seed, 3000.0)
+        p = FixationPinSpec("P", _se3_pt(r, t, (0, -2, z)), _se3_vec(r, (0, 1, 0)), radius, 2, 8)
+        qc = _audit_qc([p], (_se3_pts(r, t, vertices), faces))
+        assert qc.min_bone_engagement_mm == pytest.approx(engagement, abs=1e-11)
+        assert qc.passed is (engagement > 0.0)
+        if seed == 1:
+            assert fixation_pin_diagnostics(qc)["status"] == qc.status
+
+
+def test_18_skive_required_and_provenance_independent_of_validate(monkeypatch):
+    qc = _audit_qc([_audit_pin()])
+    for angle in (None, float("nan"), 91.0, -1.0, 0):
+        with pytest.raises(FixationPinError):
+            FixationPinMeasurement(**{**vars(qc.per_pin[0]), "entry_skive_angle_deg": angle})
+    miss = _audit_qc([_audit_pin(z=50.0)])
+    assert "ENTRY_SKIVE_ANGLE_EXCEEDED" in miss.failure_reasons
+    other = _audit_qc([_audit_pin()], _make_closed_box(-31, 31, 0, 10, -14, 2))
+    assert other.bone_mesh_digest != qc.bone_mesh_digest
+    assert other._provenance_seal != qc._provenance_seal
+    changed = FixationPinThresholds(**{**vars(qc.thresholds), "min_bone_engagement_mm": 1.0})
+    for changes in (
+        {"pins": miss.pins}, {"case_id": "B"}, {"thresholds": changed},
+        {"bone_mesh_digest": other.bone_mesh_digest}, {"_provenance_seal": ""},
+        {"per_pin": (FixationPinMeasurement(**{**vars(qc.per_pin[0]), "bone_entry_t_mm": 1.0}),)},
+        {"per_pin": (FixationPinMeasurement(**{**vars(qc.per_pin[0]), "bone_engagement_mm": 7.0}),),
+         "min_bone_engagement_mm": 7.0},
+    ):
+        forged = deepcopy(qc)
+        vars(forged).update(changes)
+        with pytest.raises(FixationPinError, match="INVALID_PROVENANCE"):
+            forged.validate()
+        with monkeypatch.context() as mp:
+            mp.setattr(FixationPinQC, "validate", lambda self: None)
+            with pytest.raises(FixationPinStepError, match="INVALID_PROVENANCE"):
+                fixation_pin_diagnostics(forged)
+    with monkeypatch.context() as mp:
+        mp.setattr(FixationPinQC, "validate", lambda self: None)
+        mp.setitem(vars(qc.per_pin[0]), "entry_skive_angle_deg", None)
+        with pytest.raises(FixationPinStepError):
+            fixation_pin_diagnostics(qc)
+
+
+@pytest.mark.parametrize("theta", [1e-6, 1e-4, 1e-2, 0.1, 0.7, math.pi / 2])
+@pytest.mark.parametrize("gap", [-1e-6, -1e-7, 0.0, 1e-7])
+def test_19_midshaft_skew_contacts_and_separation(theta, gap):
+    mesh = _make_closed_box(-20, 20, 0, 20, -20, 20)
+    u = np.array([0.0, math.cos(theta), math.sin(theta)])
+    start = np.array([2.0 + gap, 10.0, 0.0]) - 4 * u
+    p = _audit_pin(z=0.0, depth=18.0)
+    imp = PlannedImplantObstacleSpec("I", tuple(start), tuple(start + 12 * u), 1.0, 1.0)
+    qc = _audit_qc([p], mesh, [imp])
+    assert qc.per_pin[0].implant_collision is (gap <= 0.0)
+    assert qc.min_implant_clearance_mm == pytest.approx(max(0.0, gap), abs=1e-12)
+    assert qc.passed is (gap > 0.0)
+    assert fixation_pin_diagnostics(qc)["status"] == qc.status
+    second = FixationPinSpec("Q", tuple(start), tuple(u), 1, 0, 12)
+    pair = _audit_qc([p, second], mesh)
+    assert pair.pairwise[0].collision is (gap <= 0.0)
+    assert fixation_pin_diagnostics(pair)["pairwise"][0]["collision"] is (gap <= 0.0)
+
+
+@pytest.mark.parametrize(("a", "b"), [
+    ("PIN_1", "pin_1"), ("Chốt_1", "chốt_1"), ("PIN-1", "PIN‐1"), ("PIN-1", "PIN–1"),
+    ("PIN-1", "PIN−1"), ("PIN_1", "ＰＩＮ_１"), ("PIN_1", "PIN_¹"), ("fix_1", "ﬁx_1"),
+    ("pin_g1", "pin_ɡ1"), ("PİN_1", "pin_1"),
+])
+def test_20_duplicate_keys_with_strict_guard(a, b):
+    from ImplantVNLib.logic.fixation_pin_step import _norm_key
+
+    assert pin_mod._norm_id_key(a) == pin_mod._norm_id_key(b) == _norm_key(a) == _norm_key(b)
+    if "１" in b:
+        with pytest.raises(FixationPinError):
+            _audit_pin(b)
+    with pytest.raises(FixationPinError):
+        _audit_qc([_audit_pin(a), _audit_pin(b)])
+    with pytest.raises(FixationPinError):
+        FixationPinPairMeasurement(a, b, 1.0, False, 5.0)
+
+
+def test_21_sliver_and_zero_arc_fail_closed(monkeypatch):
+    v, f = _make_closed_box(-30, 30, 0, 10, -14, 2)
+    v = np.vstack((v, (0, 0, -14 + 1e-5)))
+    f = np.vstack((np.delete(f, 4, axis=0), [[0, 1, 8], [1, 5, 8], [5, 0, 8]]))
+    for seed in range(1, 21):
+        r, t = _random_se3(seed, 5000.0)
+        qc = _audit_qc([_audit_pin()], (_se3_pts(r, t, v), f))
+        assert qc.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+    for end in (0.0, 1e-9):
+        with pytest.raises(FixationPinError, match="DEGENERATE_POLYLINE"):
+            VitalPolylineObstacleSpec("V", "ian_canal", ((0, 0, 0), (0, 0, 0), (0, 0, end)), 1.5)
+    vital = VitalPolylineObstacleSpec("V", "ian_canal", ((0, 0, 0), (0, 0, 0), (0, 0, 2e-9)), 1.5)
+    qc = _audit_qc([_audit_pin()], vitals=[vital])
+    monkeypatch.setitem(vars(vital), "points_lps", ((0.0, 0.0, 0.0),) * 3)
+    monkeypatch.setattr(FixationPinQC, "validate", lambda self: None)
+    with pytest.raises(FixationPinStepError, match="DEGENERATE_POLYLINE"):
+        fixation_pin_diagnostics(qc)
+
+
+def test_22_localized_lateral_breach_between_entry_and_tip():
+    # The top face dips to z=0.5 only at the middle of the engaged segment.
+    v, f = _make_closed_box(-20, 20, 0, 10, -10, 2)
+    v = np.vstack((v, (0, 4, 0.5)))
+    f = np.vstack((np.delete(f, [2, 3], axis=0), [[4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8]]))
+    for radius, expected in ((0.49, 8.0), (0.51, 0.0)):
+        qc = _audit_qc([_audit_pin(z=0.0, radius=radius)], (v, f))
+        assert qc.min_bone_engagement_mm == pytest.approx(expected)
+        assert qc.passed is (expected > 0.0)
+
+
+def test_23_duplicate_obstacles_and_diagnostic_mirror(monkeypatch):
+    def implant(name):
+        return PlannedImplantObstacleSpec(name, (15, 0, 0), (15, 8, 0), 1, 1)
+
+    def vital(name):
+        return VitalPolylineObstacleSpec(name, "ian_canal", ((15, 0, 0), (15, 8, 0)), 1)
+
+    for field, make, key in (("implants", implant, "site_id"), ("vitals", vital, "structure_id")):
+        with pytest.raises(FixationPinError, match="DUPLICATE"):
+            _audit_qc([_audit_pin()], **{field: [make("ABC-1"), make("abc–1")]})
+        other = make("XYZ-1")
+        qc = _audit_qc([_audit_pin()], **{field: [make("ABC-1"), other]})
+        with monkeypatch.context() as mp:
+            mp.setattr(FixationPinQC, "validate", lambda self: None)
+            mp.setitem(vars(other), key, "abc–1")
+            with pytest.raises(FixationPinStepError, match="DUPLICATE"):
+                fixation_pin_diagnostics(qc)
