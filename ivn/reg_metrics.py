@@ -13,6 +13,11 @@ from typing import Optional
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ivn.frames import FrameError
+from ivn.reg import RegistrationError
+from ivn.reg_p2v import _array as _p2v_array
+from ivn.reg_p2v import _rigid as _p2v_rigid
+
 
 class SurfaceMetricsError(Exception):
     pass
@@ -41,17 +46,28 @@ def surface_distance_stats(
     Điểm có khoảng cách > ``match_radius_mm`` (BẮT BUỘC) không tính vào mean/RMS/max/min nhưng giảm
     ``matched_fraction``; vì vậy một điểm lạc xa không thể làm RMS đẹp hơn mà không lộ ra ở tỉ lệ khớp.
     """
-    s = np.asarray(src_pts, dtype=np.float64)
-    d = np.asarray(dst_pts, dtype=np.float64)
-    t = np.asarray(transform, dtype=np.float64)
-    if s.ndim != 2 or s.shape[1] != 3 or len(s) == 0 or not np.all(np.isfinite(s)):
+    try:
+        s = _p2v_array(src_pts, "src_pts")
+    except (RegistrationError, TypeError, ValueError) as exc:
+        raise SurfaceMetricsError(f"src_pts: cần (N>=1, 3) hữu hạn: {exc}") from exc
+    if s.ndim != 2 or s.shape[1] != 3 or len(s) == 0:
         raise SurfaceMetricsError("src_pts: cần (N>=1, 3) hữu hạn")
-    if d.ndim != 2 or d.shape[1] != 3 or len(d) == 0 or not np.all(np.isfinite(d)):
+    try:
+        d = _p2v_array(dst_pts, "dst_pts")
+    except (RegistrationError, TypeError, ValueError) as exc:
+        raise SurfaceMetricsError(f"dst_pts: cần (N>=1, 3) hữu hạn: {exc}") from exc
+    if d.ndim != 2 or d.shape[1] != 3 or len(d) == 0:
         raise SurfaceMetricsError("dst_pts: cần (N>=1, 3) hữu hạn")
-    if t.shape != (4, 4) or not np.all(np.isfinite(t)):
-        raise SurfaceMetricsError("transform: cần 4x4 hữu hạn")
-    if isinstance(match_radius_mm, bool) or not isinstance(match_radius_mm, (int, float)) \
-            or not math.isfinite(float(match_radius_mm)) or float(match_radius_mm) <= 0.0:
+    try:
+        t = _p2v_rigid(_p2v_array(transform, "transform"))
+    except (RegistrationError, FrameError, TypeError, ValueError) as exc:
+        raise SurfaceMetricsError(f"transform: cần ma trận biến đổi cứng SE(3) 4x4 hợp lệ: {exc}") from exc
+    if (
+        isinstance(match_radius_mm, (bool, np.bool_))
+        or not isinstance(match_radius_mm, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(match_radius_mm))
+        or float(match_radius_mm) <= 0.0
+    ):
         raise SurfaceMetricsError("match_radius_mm: cần số hữu hạn > 0")
     p = s @ t[:3, :3].T + t[:3, 3]
     dist, _ = cKDTree(d).query(p, k=1)

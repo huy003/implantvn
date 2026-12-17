@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from ivn.frames import assert_rigid
-from ivn.guide_body import WindowSpec, write_guide_body_stl
+from ivn.guide_body import GuideBodyError, WindowSpec, write_guide_body_stl
 from ivn.guide_window import GuideWindowError, check_window_clearance, measure_window_stl, window_matrix
 from tests.test_guide_body import _build, _sleeve
 
@@ -77,12 +77,17 @@ def test_edge_notch_is_not_a_second_through_hole(tmp_path):
     # Cut from the lid through the entire side wall. The mesh is still
     # watertight, but only the sleeve contributes a handle (Euler = 0).
     notch = WindowSpec(window_matrix((0., 6., 0.), (1., 0., 0.), (0., 1., 0.)), (4., 6., 16.))
-    body = _build(windows=[notch], spacing_mm=.3)
+    # V2-121 P2-2: direct build_guide_body blocks exterior rim notches directly.
+    with pytest.raises(GuideBodyError):
+        _build(windows=[notch], spacing_mm=.3)
+    # Downstream STL inspection still blocks any Euler=0 mesh passed with an inspection window.
+    body = _build(windows=(), spacing_mm=.3)
     assert body.checks["closed_manifold"] and body.checks["n_components"] == 1
     path = tmp_path / "notch.stl"
     write_guide_body_stl(path, body)
+    body_1w = replace(body, params={**body.params, "n_windows": 1}, checks={**body.checks, "n_windows": 1})
     with pytest.raises(GuideWindowError, match="Euler=0"):
-        measure_window_stl(path, body, [notch], [_sleeve()], minimum_clearance_mm=1., minimum_wall_mm=1.)
+        measure_window_stl(path, body_1w, [notch], [_sleeve()], minimum_clearance_mm=1., minimum_wall_mm=1.)
 
 
 @pytest.mark.parametrize("gap", [-.1, np.nan, np.inf, True])
