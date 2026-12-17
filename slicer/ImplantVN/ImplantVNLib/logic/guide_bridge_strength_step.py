@@ -52,7 +52,11 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    ReviewGraph as _REVIEW_GRAPH_CLS,
+    _AuditLogList as _AUDIT_LOG_LIST_CLS,
+)
+_RG_ORIG_LOG_DESC = type.__getattribute__(_REVIEW_GRAPH_CLS, "__dict__").get("log")
 
 __all__ = [
     "GuideBridgeStrengthStepError",
@@ -1077,7 +1081,9 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
                     raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
             elif type(dict_desc) is not _RG_DICT_DESC_TYPE:
                 raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
-        if "a" in cls_dict or "log" in cls_dict:
+        if "a" in cls_dict or "_log_entries" in cls_dict:
+            raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if "log" in cls_dict and not (base is _REVIEW_GRAPH_CLS and cls_dict["log"] is _RG_ORIG_LOG_DESC):
             raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
     try:
         raw_dict = object.__getattribute__(review_graph, "__dict__")
@@ -1085,11 +1091,16 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE") from None
     if type(raw_dict) is not dict or not all(type(k) is str for k in raw_dict.keys()):
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE")
-    if "a" not in raw_dict or "log" not in raw_dict:
+    if "a" not in raw_dict:
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE")
     artifacts = raw_dict["a"]
-    log_entries = raw_dict["log"]
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    if "_log_entries" in raw_dict:
+        log_entries = raw_dict["_log_entries"]
+    elif "log" in raw_dict:
+        log_entries = raw_dict["log"]
+    else:
+        raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE")
+    if type(artifacts) is not dict or type(log_entries) not in (list, _AUDIT_LOG_LIST_CLS):
         raise GuideBridgeStrengthStepError("review_graph: MALFORMED_CONTAINERS")
     return {
         "attached": True,
