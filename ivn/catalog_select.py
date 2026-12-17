@@ -29,8 +29,8 @@ import math
 import numbers
 from collections.abc import Iterable as AbcIterable, Mapping, Sequence as AbcSequence
 from dataclasses import dataclass, field
-from functools import cmp_to_key
 from typing import Any, Iterable, Optional, Tuple, Union
+import unicodedata
 
 import numpy as np
 
@@ -45,13 +45,32 @@ class CatalogSelectError(CatalogError, ValueError):
     """Đầu vào không hợp lệ hoặc không có mục nào đạt - fail closed."""
 
 
+_FORBIDDEN_REF_UNICODE_CATS = frozenset({"Cf", "Cc", "Zl", "Zp", "Cs"})
+
+
 def _pos(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float)):
         raise CatalogSelectError(f"{name}: phải là số thực, nhận {value!r}")
-    v = float(value)
+    try:
+        v = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise CatalogSelectError(f"{name}: số vượt phạm vi float hữu hạn") from exc
     if not math.isfinite(v) or v <= 0.0:
         raise CatalogSelectError(f"{name}: phải là số hữu hạn > 0, nhận {value!r}")
     return v
+
+
+def _validate_item_ref(it: Any) -> str:
+    ref = getattr(it, "ref", None)
+    if type(ref) is not str:
+        raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+    cleaned = ref.strip()
+    if (
+        not cleaned
+        or any(unicodedata.category(ch) in _FORBIDDEN_REF_UNICODE_CATS for ch in ref)
+    ):
+        raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+    return cleaned
 
 
 def _flag(value: object, name: str) -> bool:
@@ -64,8 +83,6 @@ METHOD_BSR = "bsr_euclid"
 METHOD_IVN = "ivn_maxscore"
 METHODS = (METHOD_BSR, METHOD_IVN)
 
-# Hằng số thuật toán (không lâm sàng): dung sai so sánh khi sắp (D, L) trước khi duyệt; K24 §2 (mức L3).
-_SORT_EPS_MM = 1e-4
 # Giá trị khởi tạo của "khoảng cách nhỏ nhất" (float32 lớn nhất); mục có dist >= giá trị này không bao giờ thắng.
 _FLT_MAX = 3.4028234663852886e38
 
@@ -109,12 +126,13 @@ def _select_ivn_maxscore(
     seen: set[str] = set()
     matches: list[SizeMatch] = []
     for it in items:
-        ref = getattr(it, "ref", None)
-        if not isinstance(ref, str) or not ref:
-            raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+        ref = _validate_item_ref(it)
         if ref in seen:
             raise CatalogSelectError(f"trùng ref trong catalog: {ref!r}")
         seen.add(ref)
+        comp = getattr(it, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dùng linh kiện không phải implant (pin/phụ kiện) để chọn implant")
         d = _pos(it.diameter_mm, f"{ref}.diameter_mm")
         length = _pos(it.length_mm, f"{ref}.length_mm")
         if d > d_star and not wider:
@@ -137,13 +155,9 @@ def _select_ivn_maxscore(
     return tuple(matches)
 
 
-def _cmp_dl(a: Rankable, b: Rankable) -> int:
-    """So sánh (D tăng, L tăng) với dung sai ``_SORT_EPS_MM`` trên từng thành phần."""
-    if abs(a.diameter_mm - b.diameter_mm) > _SORT_EPS_MM:
-        return -1 if a.diameter_mm < b.diameter_mm else 1
-    if abs(a.length_mm - b.length_mm) > _SORT_EPS_MM:
-        return -1 if a.length_mm < b.length_mm else 1
-    return 0
+def _dl_sort_key(it: Rankable) -> tuple[float, float]:
+    """Khóa thứ tự yếu nghiêm ngặt (strict weak ordering, bắc cầu) theo (D tăng, L tăng)."""
+    return (float(it.diameter_mm), float(it.length_mm))
 
 
 def _select_bsr_euclid(
@@ -168,20 +182,21 @@ def _select_bsr_euclid(
     seen: set[str] = set()
     pool: list[Rankable] = []
     for it in items:
-        ref = getattr(it, "ref", None)
-        if not isinstance(ref, str) or not ref:
-            raise CatalogSelectError(f"mục catalog thiếu ref hợp lệ: {it!r}")
+        ref = _validate_item_ref(it)
         if ref in seen:
             raise CatalogSelectError(f"trùng ref trong catalog: {ref!r}")
         seen.add(ref)
+        comp = getattr(it, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dùng linh kiện không phải implant (pin/phụ kiện) để chọn implant")
         _pos(it.diameter_mm, f"{ref}.diameter_mm")
         _pos(it.length_mm, f"{ref}.length_mm")
         pool.append(it)
     if not pool:
         raise CatalogSelectError("catalog rỗng")
 
-    # Bước 1: sắp (D tăng, L tăng) - sort ổn định nên mục trùng (D, L) giữ thứ tự đầu vào.
-    pool.sort(key=cmp_to_key(_cmp_dl))
+    # Bước 1: sắp (D tăng, L tăng) theo khóa bắc cầu chặt - sort ổn định nên mục trùng (D, L) giữ thứ tự đầu vào.
+    pool.sort(key=_dl_sort_key)
     # Bước 2: duyệt tuần tự; ứng viên tốt hơn chỉ khi dist < best (nghiêm ngặt), best khởi tạo FLT_MAX.
     scored = []
     for it in pool:
@@ -209,7 +224,7 @@ def _select_bsr_euclid(
         if longer is False and e_l > 0.0:
             viol.append("L > L* nhưng allow_longer=False")
         within: Optional[bool] = (not viol) if checked else None
-        out.append(SizeMatch(it.ref, float(it.diameter_mm), float(it.length_mm), abs(e_d), abs(e_l), dist,
+        out.append(SizeMatch(_validate_item_ref(it), float(it.diameter_mm), float(it.length_mm), abs(e_d), abs(e_l), dist,
                              METHOD_BSR, within, tuple(viol)))
     return tuple(out)
 
@@ -362,9 +377,16 @@ def _validate_pose_lps(pose_lps: Any, name: str = "pose_lps") -> np.ndarray:
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
         raise CatalogSelectError(f"{name}: phải là ma trận 4x4 hữu hạn")
     try:
-        assert_rigid(arr, name=name)
+        assert_rigid(arr, tol=1e-8, name=name)
     except FrameError as exc:
         raise CatalogSelectError(f"{name}: không phải biến đổi cứng thuận tay phải SE(3): {exc}") from exc
+    r_mat = arr[:3, :3]
+    if (
+        not np.allclose(arr[3], [0.0, 0.0, 0.0, 1.0], rtol=0.0, atol=1e-12)
+        or float(np.max(np.abs(r_mat @ r_mat.T - np.eye(3)))) > 1e-6
+        or abs(float(np.linalg.det(r_mat)) - 1.0) > 1e-6
+    ):
+        raise CatalogSelectError(f"{name}: không phải biến đổi cứng thuận tay phải SE(3) (có scale/shear)")
     arr.setflags(write=False)
     return arr
 
@@ -376,14 +398,135 @@ def _analytical_volume(rp: float, rb: float, ra: float, hc: float, hb: float, hd
     return float(v_collar + v_body + v_dome)
 
 
+def _resolve_alias_attr(
+    getter: Any,
+    aliases: tuple[str, ...],
+    canonical_name: str,
+    *,
+    allow_zero: bool = False,
+) -> Optional[float]:
+    found: list[float] = []
+    for key_name in aliases:
+        raw_v = getter(key_name)
+        if raw_v is None:
+            continue
+        fv = _strict_real(raw_v, key_name, allow_zero=allow_zero)
+        if found and found[0] != fv:
+            raise CatalogSelectError(f"Xung đột giá trị giữa các bí danh của {canonical_name}")
+        found.append(fv)
+    return found[0] if found else None
+
+
+def implant_profile_frustum_segments(
+    *,
+    diameter_mm: float,
+    length_mm: float,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: float = 0.0,
+    apical_dome_height_mm: float = 0.0,
+    allow_wider_apex: bool = False,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return exact piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` along ``[0, length_mm]``.
+
+    Models EVERY nonzero ``collar_height_mm > 0`` (including wider, equal ``platform == body``,
+    or narrower ``platform < body`` collars) plus the offset body frustum and conservative
+    semi-ellipsoid dome cylinder enclosure.
+    """
+    d = _strict_real(diameter_mm, "diameter_mm", allow_zero=False)
+    length = _strict_real(length_mm, "length_mm", allow_zero=False)
+    da = d if apex_diameter_mm is None else _strict_real(apex_diameter_mm, "apex_diameter_mm", allow_zero=False)
+    if not allow_wider_apex and da > d:
+        raise CatalogSelectError(f"apical_diameter_mm ({da}) không được lớn hơn diameter_mm ({d})")
+    hc = 0.0 if collar_height_mm is None else _strict_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+    hd = (
+        0.0
+        if apical_dome_height_mm is None
+        else _strict_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+    )
+    plat = d if platform_diameter_mm is None else _strict_real(platform_diameter_mm, "platform_diameter_mm", allow_zero=False)
+    if hc >= length:
+        raise CatalogSelectError(f"collar_height_mm ({hc}) phải nhỏ hơn length_mm ({length})")
+    z_dome = length - hd
+    body_h = z_dome - hc
+    if hc + hd >= length or not (math.isfinite(body_h) and body_h > 0.0):
+        raise CatalogSelectError(
+            f"collar_height_mm + apical_dome_height_mm ({hc + hd}) phải < length_mm ({length})"
+        )
+    if hd > 0.0 and not (hc < z_dome < length):
+        raise CatalogSelectError(
+            "apical_dome_height_mm suy biến theo độ chính xác float64 (length_mm - dome không nằm trong (collar, length))"
+        )
+    if hc == 0.0 and plat != d:
+        raise CatalogSelectError("collar_height_mm phải > 0 khi platform_diameter_mm khác diameter_mm")
+
+    segs: list[tuple[float, float, float, float]] = []
+    if hc > 0.0:
+        segs.append((0.0, hc, plat, d))
+    segs.append((hc, body_h, d, da))
+    if hd > 0.0:
+        segs.append((z_dome, hd, da, da))
+    return tuple(segs)
+
+
+def implant_profile_solid_segments(
+    *,
+    diameter_mm: float,
+    length_mm: float,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: float = 0.0,
+    apical_dome_height_mm: float = 0.0,
+    allow_wider_apex: bool = False,
+    min_segment_length_mm: float = 1e-3,
+    safe_segment_length_mm: float = 1.001e-3,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return GJK-safe piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` along ``[0, length_mm]``.
+
+    Shares exact collar/body/dome segmentation with ``implant_profile_frustum_segments`` and
+    conservatively encloses any short segment ``seg_len <= min_segment_length_mm`` inside a
+    valid cylinder of diameter ``max(d0, d1)`` within ``[0, length_mm]`` without under-cutting
+    adjacent sections. When total ``length_mm <= min_segment_length_mm``, returns the raw full
+    enclosure so downstream ``ImplantSolid`` construction fails closed cleanly.
+    """
+    segs = implant_profile_frustum_segments(
+        diameter_mm=diameter_mm,
+        length_mm=length_mm,
+        apex_diameter_mm=apex_diameter_mm,
+        platform_diameter_mm=platform_diameter_mm,
+        collar_height_mm=collar_height_mm,
+        apical_dome_height_mm=apical_dome_height_mm,
+        allow_wider_apex=allow_wider_apex,
+    )
+    min_len = _strict_real(min_segment_length_mm, "min_segment_length_mm", allow_zero=False)
+    safe_len = _strict_real(safe_segment_length_mm, "safe_segment_length_mm", allow_zero=False)
+    if safe_len <= min_len:
+        raise CatalogSelectError("safe_segment_length_mm phải lớn hơn min_segment_length_mm")
+    total_len = _strict_real(length_mm, "length_mm", allow_zero=False)
+    if total_len <= min_len:
+        max_d = max(max(d0, d1) for _, _, d0, d1 in segs)
+        return ((0.0, total_len, max_d, max_d),)
+
+    out: list[tuple[float, float, float, float]] = []
+    pad_len = total_len if total_len <= safe_len else safe_len
+    for z0, seg_len, d0, d1 in segs:
+        if seg_len > min_len:
+            out.append((z0, seg_len, d0, d1))
+        else:
+            z_pad = min(max(0.0, z0 + 0.5 * (seg_len - pad_len)), total_len - pad_len)
+            d_pad = max(d0, d1)
+            out.append((z_pad, pad_len, d_pad, d_pad))
+    return tuple(out)
+
+
 def _validate_optional_ref(value: Any, name: str = "catalog_ref") -> Optional[str]:
     if value is None:
         return None
     if type(value) is not str:
         raise CatalogSelectError(f"{name}: phải là str thuần khi cung cấp")
     cleaned = value.strip()
-    if not cleaned:
-        raise CatalogSelectError(f"{name}: không được là chuỗi rỗng")
+    if not cleaned or any(unicodedata.category(ch) in _FORBIDDEN_REF_UNICODE_CATS for ch in cleaned):
+        raise CatalogSelectError(f"{name}: không được là chuỗi rỗng hoặc chứa ký tự điều khiển/ẩn")
     return cleaned
 
 
@@ -495,6 +638,17 @@ class ParametricImplantSpec:
         u = min(1.0, max(0.0, (z - z_dome) / hd))
         return float(ra * math.sqrt(max(0.0, 1.0 - u * u)))
 
+    def frustum_segments(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Exact piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` for pair testing."""
+        return implant_profile_frustum_segments(
+            diameter_mm=self.diameter_mm,
+            length_mm=self.length_mm,
+            apex_diameter_mm=self.apical_diameter_mm,
+            platform_diameter_mm=self.platform_diameter_mm,
+            collar_height_mm=self.collar_height_mm,
+            apical_dome_height_mm=0.0 if self.apical_dome_height_mm is None else self.apical_dome_height_mm,
+        )
+
     @classmethod
     def from_entry(cls, entry: Any) -> "ParametricImplantSpec":
         """Dựng ``ParametricImplantSpec`` trực tiếp từ mục catalog đã xác thực, không tự bịa kích thước."""
@@ -513,42 +667,59 @@ class ParametricImplantSpec:
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, ReviewedImplant):
+            collar = 0.0 if entry.collar_height_mm is None else entry.collar_height_mm
+            plat = entry.diameter_mm if entry.platform_diameter_mm is None else entry.platform_diameter_mm
+            dome = 0.0 if entry.apical_dome_height_mm is None else entry.apical_dome_height_mm
             return cls(
                 diameter_mm=entry.diameter_mm,
                 apical_diameter_mm=entry.apex_diameter_mm,
                 length_mm=entry.length_mm,
-                collar_height_mm=0.0,
-                platform_diameter_mm=entry.diameter_mm,
-                apical_dome_height_mm=0.0,
+                collar_height_mm=collar,
+                platform_diameter_mm=plat,
+                apical_dome_height_mm=dome,
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, CatalogItem):
             apical = entry.diameter_mm if entry.apex_diameter_mm is None else entry.apex_diameter_mm
+            collar = 0.0 if entry.collar_height_mm is None else entry.collar_height_mm
+            plat = entry.diameter_mm if entry.platform_diameter_mm is None else entry.platform_diameter_mm
+            dome = 0.0 if entry.apical_dome_height_mm is None else entry.apical_dome_height_mm
             return cls(
                 diameter_mm=entry.diameter_mm,
                 apical_diameter_mm=apical,
                 length_mm=entry.length_mm,
-                collar_height_mm=0.0,
-                platform_diameter_mm=entry.diameter_mm,
-                apical_dome_height_mm=0.0,
+                collar_height_mm=collar,
+                platform_diameter_mm=plat,
+                apical_dome_height_mm=dome,
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, Mapping):
             def _get(key: str, default: Any = None) -> Any:
                 return entry.get(key, default)
 
+            if "component" in entry:
+                comp = entry["component"]
+                if comp is not None and (type(comp) is not str or comp != "implant"):
+                    raise CatalogSelectError("Không dựng mesh implant từ linh kiện không phải implant")
             if "diameter_mm" not in entry or "length_mm" not in entry:
                 raise CatalogSelectError("CatalogEntry phải có diameter_mm và length_mm")
             d = _get("diameter_mm")
             length = _get("length_mm")
-            ap1 = _get("apical_diameter_mm")
-            ap2 = _get("apex_diameter_mm")
-            if ap1 is not None and ap2 is not None and _strict_real(ap1, "apical_diameter_mm") != _strict_real(ap2, "apex_diameter_mm"):
-                raise CatalogSelectError("apical_diameter_mm và apex_diameter_mm không khớp nhau")
-            apical = ap1 if ap1 is not None else (ap2 if ap2 is not None else d)
-            collar = 0.0 if _get("collar_height_mm") is None else _get("collar_height_mm")
-            plat = _get("platform_diameter_mm")
-            dome = _get("apical_dome_height_mm")
+            apical_opt = _resolve_alias_attr(_get, ("apical_diameter_mm", "apex_diameter_mm"), "apical_diameter_mm")
+            apical = d if apical_opt is None else apical_opt
+            collar_opt = _resolve_alias_attr(_get, ("collar_height_mm", "neck_height_mm"), "collar_height_mm", allow_zero=True)
+            collar = 0.0 if collar_opt is None else collar_opt
+            plat = _resolve_alias_attr(
+                _get,
+                ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+                "platform_diameter_mm",
+            )
+            dome = _resolve_alias_attr(
+                _get,
+                ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+                "apical_dome_height_mm",
+                allow_zero=True,
+            )
             ref = _get("catalog_ref") if _get("catalog_ref") is not None else _get("ref")
             return cls(
                 diameter_mm=d,
@@ -561,19 +732,29 @@ class ParametricImplantSpec:
             )
         if entry is None or isinstance(entry, (bool, np.bool_, int, float, str, bytes)):
             raise CatalogSelectError(f"spec_or_entry không hợp lệ: {type(entry).__name__}")
+        comp = getattr(entry, "component", None)
+        if comp is not None and (type(comp) is not str or comp != "implant"):
+            raise CatalogSelectError("Không dựng mesh implant từ linh kiện không phải implant")
         if not hasattr(entry, "diameter_mm") or not hasattr(entry, "length_mm"):
             raise CatalogSelectError("spec_or_entry phải cung cấp diameter_mm và length_mm")
         d = getattr(entry, "diameter_mm")
         length = getattr(entry, "length_mm")
-        ap1 = getattr(entry, "apical_diameter_mm", None)
-        ap2 = getattr(entry, "apex_diameter_mm", None)
-        if ap1 is not None and ap2 is not None and _strict_real(ap1, "apical_diameter_mm") != _strict_real(ap2, "apex_diameter_mm"):
-            raise CatalogSelectError("apical_diameter_mm và apex_diameter_mm không khớp nhau")
-        apical = ap1 if ap1 is not None else (ap2 if ap2 is not None else d)
-        collar_raw = getattr(entry, "collar_height_mm", 0.0)
-        collar = 0.0 if collar_raw is None else collar_raw
-        plat = getattr(entry, "platform_diameter_mm", None)
-        dome = getattr(entry, "apical_dome_height_mm", None)
+        _attr = lambda k: getattr(entry, k, None)
+        apical_opt = _resolve_alias_attr(_attr, ("apical_diameter_mm", "apex_diameter_mm"), "apical_diameter_mm")
+        apical = d if apical_opt is None else apical_opt
+        collar_opt = _resolve_alias_attr(_attr, ("collar_height_mm", "neck_height_mm"), "collar_height_mm", allow_zero=True)
+        collar = 0.0 if collar_opt is None else collar_opt
+        plat = _resolve_alias_attr(
+            _attr,
+            ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+            "platform_diameter_mm",
+        )
+        dome = _resolve_alias_attr(
+            _attr,
+            ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+            "apical_dome_height_mm",
+            allow_zero=True,
+        )
         ref = getattr(entry, "catalog_ref", None)
         if ref is None:
             ref = getattr(entry, "ref", None)
@@ -762,6 +943,8 @@ __all__ = [
     "catalog_subset_refs",
     "RankingComparison",
     "compare_catalog_rankings",
+    "implant_profile_frustum_segments",
+    "implant_profile_solid_segments",
     "ParametricImplantSpec",
     "ParametricImplantMesh",
     "build_parametric_implant_mesh",

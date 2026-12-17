@@ -1,12 +1,173 @@
 """Compact Slicer navigation. A page selection is local to this view."""
 from __future__ import annotations
 
+import logging
 import os
+import re
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any, Dict, Optional, Tuple
+
+_LOGGER = logging.getLogger(__name__)
+# Character-class path/PHI/F06 scrubbers (zero hardcoded host path literals; replaces raw local paths with safe basename or <dir>).
+_PATH_SEG_WORD = r"[^\s/\\:*?\"<>|;]+"
+_PATH_SEG_SPACED = rf"{_PATH_SEG_WORD}(?: +{_PATH_SEG_WORD}){{0,64}}"
+_PATH_SEG_LAZY = rf"{_PATH_SEG_WORD}(?: +{_PATH_SEG_WORD}){{0,64}}?"
+_ALLOWED_FILE_EXT_RE = r"(?:nii\.gz|stl|ply|obj|vtk|vtp|pdf|jsonl|json|dcm|nii|nrrd|npz|png|csv|txt|mrml)"
+_SAFE_LEAF_FILE_RE = re.compile(
+    rf"^(?!\.)[A-Za-z0-9][A-Za-z0-9._-]*\.{_ALLOWED_FILE_EXT_RE}\Z",
+    re.IGNORECASE,
+)
+_FILE_EXT_RE = re.compile(
+    rf"^(?!\.)[^\r\n/\\:*?\"<>|;]+\.{_ALLOWED_FILE_EXT_RE}\Z",
+    re.IGNORECASE,
+)
+_SAFE_EXPORT_DIR_RE = re.compile(r"^(?:guide-(?:package|research|windows)-[0-9a-f]{6,32}|slice_\d{3,6})\Z")
+_POSIX_KNOWN_ROOTS = (
+    r"(?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|System|data|root|Library|Applications)"
+)
+_QUOTED_PATH_START_RE = (
+    r"(?:"
+    r"file://"
+    r"|\\\\[?.]\\"
+    r"|//\?/"
+    r"|[A-Za-z]:[\\/]"
+    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|//[^\s/\\:*?\"<>|'\"]+/"
+    r"|~[/\\]"
+    rf"|/{_POSIX_KNOWN_ROOTS}(?=[/\\'\"]|$)"
+    r"|/[^/\s:*?\"<>|\"][^/:*?\"<>|\r\n]{0,120}/"
+    r")"
+)
+_QUOTED_PATH_INNER_RE = re.compile(
+    rf"^{_QUOTED_PATH_START_RE}[^\r\n]*\Z",
+    re.IGNORECASE,
+)
+_DOUBLE_QUOTED_PATH_RE = re.compile(r'"([^"\r\n]{2,1024})"')
+_SINGLE_QUOTED_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])'(?P<inner>{_QUOTED_PATH_START_RE}[^\r\n]{{0,1024}}?)'"
+    r"(?=$|[\s,;:.)\]}!?|])"
+    r"(?![^\r\n'\"]*[\\/][^\r\n'\"]*'(?:$|[\s,;:.)\]}!?|]))",
+    re.IGNORECASE,
+)
+_UNQUOTED_PATH_PREFIX = (
+    r"(?:"
+    r"file:///[A-Za-z]:[\\/]"
+    r"|file://[^\s/\\:*?\"<>|'\"()]+/"
+    r"|file:///"
+    r"|\\\\[?.]\\UNC\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|\\\\[?.]\\[A-Za-z]:[\\/]"
+    r"|//\?/UNC/[^\s/\\:*?\"<>|'\"]+/"
+    r"|//\?/[A-Za-z]:/"
+    r"|(?<![A-Za-z0-9_\\])[A-Za-z]:[\\/]"
+    r"|\\\\[^\s/\\:*?\"<>|'\"]+\\"
+    r"|(?<![:\w/])//[^\s/\\:*?\"<>|'\"]+/"
+    r"|(?<![\w/\\])~[/\\]"
+    rf"|(?<![\w/\\])/{_POSIX_KNOWN_ROOTS}[/\\]"
+    r"|(?<![\w/\\])/(?![/\s])(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF][^/\\:*?\"<>|;\r\n]{0,120}/)"
+    r")"
+)
+_UNQUOTED_HOST_PATH_RE = re.compile(
+    rf"{_UNQUOTED_PATH_PREFIX}"
+    rf"(?:"
+    rf"(?:{_PATH_SEG_SPACED}[/\\])*{_PATH_SEG_LAZY}\.{_ALLOWED_FILE_EXT_RE}(?=$|[\s,;:)\]}}'\"|])"
+    rf"|(?:{_PATH_SEG_SPACED}[/\\])+(?:{_PATH_SEG_SPACED})?"
+    rf"|{_PATH_SEG_SPACED}"
+    rf")",
+    re.IGNORECASE,
+)
+_UI_HOST_PATH_RE = _UNQUOTED_HOST_PATH_RE
+_DICOM_PHI_TAG_RE = re.compile(
+    r"\(0010\s*,\s*[0-9A-Fa-f]{4}\)(?:\s*[A-Za-z_][A-Za-z0-9_ ]{0,32})?(?:\s*[:=]\s*[^\r\n;,)\]]+)?",
+    re.IGNORECASE,
+)
+_DICOM_PHI_KV_RE = re.compile(
+    r"\b(?:PatientName|PatientID|PatientBirthDate|PatientBirthTime|PatientAddress|"
+    r"PatientTelephoneNumbers|OtherPatientIDs|OtherPatientNames|ReferringPhysicianName|"
+    r"IssuerOfPatientID|PatientComments|Họ\s*(?:và\s*)?tên|Tên\s*bệnh\s*nhân|"
+    r"Ngày\s*sinh|Số\s*điện\s*thoại|CCCD|CMND|SĐT|SDT)\s*[:=]\s*[^\r\n;,)\]]+",
+    re.IGNORECASE,
+)
+_DICOM_PN_CARET_RE = re.compile(r"\b[A-Z]{2,}\^[A-Z]{1,}(?:\^[A-Z0-9]*){0,3}\b")
+_UI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
+)
+_UI_PHONE_CCCD_RE = re.compile(
+    r"(?<![\dA-Za-z._-])(?:"
+    r"(?:\+?84|0)[1-9](?:[\s.-]?\d){8,9}"
+    r"|\(0\d{1,3}\)\s*\d(?:[\s.-]?\d){6,9}"
+    r"|\+[1-9](?:[\s.-]?\d){7,14}"
+    r"|\d{9,15}"
+    r")(?![\dA-Za-z])"
+)
+_UI_F06_HU_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?\s*HU\b"
+    r"|\bHU\s*[:=~]\s*[-+]?\d+(?:\.\d+)?"
+    r"|\bHounsfield(?:\s+units?)?(?:\s*[:=~]?\s*[-+]?\d+(?:\.\d+)?)?\b"
+    r"|\b(?:Misch(?:\s*[-:]?\s*D[1-4])?|Lekholm(?:\s*[-&/]\s*Zarb)?)\b"
+    r"|\b(?:xương\s+loại|loại\s+xương|bone\s+type|bone\s+class|density\s+class)\s*[:=]?\s*D[1-4]\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _replacement_for_raw_path(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return "<path>"
+    if cleaned.endswith(("/", "\\")):
+        return "<dir>"
+    stripped = re.sub(r"^file://+", "", cleaned, flags=re.IGNORECASE)
+    stripped = re.sub(r"^(?:\\\\[?.]\\UNC\\|//\?/UNC/)", r"\\\\", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"^(?:\\\\[?.]\\|//\?/)", "", stripped, flags=re.IGNORECASE)
+    parts = [p for p in re.split(r"[/\\]+", stripped) if p and p not in ("~", ".") and not re.fullmatch(r"[A-Za-z]:", p)]
+    if not parts:
+        return "<dir>"
+    leaf = parts[-1]
+    if _SAFE_LEAF_FILE_RE.match(leaf) or _SAFE_EXPORT_DIR_RE.match(leaf):
+        return leaf
+    if _FILE_EXT_RE.match(leaf):
+        return "<file>"
+    return "<dir>"
+
+
+def _sanitize_ui_status_text(text: str) -> str:
+    """Strip host paths, DICOM/VN PHI markers, and F06 HU tokens from UI status text (zero PHI echo)."""
+    if not text:
+        return ""
+
+    def _replace_double_quoted(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if not _QUOTED_PATH_INNER_RE.match(inner):
+            return match.group(0)
+        return f'"{_replacement_for_raw_path(inner)}"'
+
+    def _replace_single_quoted(match: re.Match[str]) -> str:
+        inner = match.group("inner")
+        return f"'{_replacement_for_raw_path(inner)}'"
+
+    def _replace_unquoted(match: re.Match[str]) -> str:
+        full = match.group(0)
+        raw = full.rstrip(".,;:]")
+        while raw.endswith(")") and raw.count(")") > raw.count("("):
+            raw = raw[:-1]
+        raw = raw.rstrip(".,;:]")
+        suffix = full[len(raw):]
+        return _replacement_for_raw_path(raw) + suffix
+
+    scrubbed = _DOUBLE_QUOTED_PATH_RE.sub(_replace_double_quoted, str(text))
+    scrubbed = _SINGLE_QUOTED_PATH_RE.sub(_replace_single_quoted, scrubbed)
+    scrubbed = _UNQUOTED_HOST_PATH_RE.sub(_replace_unquoted, scrubbed)
+    scrubbed = _DICOM_PHI_TAG_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _DICOM_PHI_KV_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _DICOM_PN_CARET_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_EMAIL_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_PHONE_CCCD_RE.sub("<PHI đã ẩn>", scrubbed)
+    scrubbed = _UI_F06_HU_RE.sub("<F06 đã ẩn>", scrubbed)
+    return scrubbed
 
 from ..logic.chairside_flow import (
     PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,
@@ -104,11 +265,14 @@ def build_case_readiness_summary(
     ios_aligned: Optional[bool] = None,
 ) -> CaseReadinessSummary:
     """Compute a strictly PHI-safe ``CaseReadinessSummary`` without mutating state."""
-    layers = getattr(session, "layers", None) if session is not None else None
-    readonly = layers is not None and getattr(layers, "mode", None) != "clinician"
-
-    gate = getattr(session, "gate", None) if session is not None else None
-    intake_blocked = bool(gate is not None and getattr(gate, "is_intake_blocked", False) is not False)
+    if session is not None:
+        layers = getattr(session, "layers", None)
+        readonly = layers is None or getattr(layers, "mode", None) != "clinician"
+        gate = getattr(session, "gate", None)
+        intake_blocked = bool(gate is None or getattr(gate, "is_intake_blocked", None) is not False)
+    else:
+        readonly = False
+        intake_blocked = False
 
     bundle = getattr(session, "demo_bundle", None) if session is not None else None
     if session is None or bundle is None:
@@ -491,8 +655,11 @@ class ChairsidePanel:
         self.show_message("")
 
     def show_message(self, text):
+        text = str(text or "")
         if text.startswith(("Đang mở Bước", "Đã nạp ca", "Chế độ Trải nghiệm: xem tự do")):
             text = ""
+        else:
+            text = _sanitize_ui_status_text(text)
         self.message.setText(text)
         self.message.setVisible(bool(text))
         self.inline_status.setText(text)
@@ -642,7 +809,8 @@ class ChairsidePanel:
         s = self.session
         editor = self.shell.implant_edit_panel.editor
         if (editor is None or not editor.preview_only or s.layers.mode != "clinician" or not s.demo_mode
-                or not s.step_available(5) or s.current_step != 7 or s.gate.is_intake_blocked):
+                or not s.step_available(5) or s.current_step != 7
+                or getattr(s.gate, "is_intake_blocked", None) is not False):
             return
         try:
             editor.flush()
@@ -726,8 +894,11 @@ class ChairsidePanel:
 
             if hasattr(qt, "QTimer") and hasattr(qt.QTimer, "singleShot"):
                 qt.QTimer.singleShot(0, reveal)
-        except Exception:  # noqa: BLE001 - headless environments without Qt
-            pass
+        except (ImportError, RuntimeError, AttributeError) as exc:
+            _LOGGER.debug(
+                "ChairsidePanel.open_drill_protocol: QTimer reveal skipped (%s)",
+                type(exc).__name__,
+            )
         return True
 
     def go(self, page, tool=None):
@@ -899,8 +1070,8 @@ class ChairsidePanel:
                 if isinstance(exc, SegmentationUnavailable):
                     detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
                 elif isinstance(exc, ClinicImportError):
-                    detail = str(exc)
-                self.shell._set_status("Chưa có phân đoạn. " + detail)
+                    detail = _sanitize_ui_status_text(str(exc))
+                self.shell._set_status(_sanitize_ui_status_text("Chưa có phân đoạn. " + detail))
             else:
                 from ivn.seg_runner import sanitize_diagnostic_text
 
@@ -919,8 +1090,12 @@ class ChairsidePanel:
         if app is not None and cb is not None and hasattr(app, "aboutToQuit"):
             try:
                 app.aboutToQuit.disconnect(cb)
-            except Exception:
-                pass
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                _LOGGER.warning(
+                    "ChairsidePanel.dispose: disconnect aboutToQuit failed (%s)",
+                    type(exc).__name__,
+                )
+                self._last_dispose_error = type(exc).__name__
 
     def cancel(self, *, wait_seconds: float = 0.0):
         thread = getattr(self, "_seg_thread", None)
@@ -966,7 +1141,7 @@ class ChairsidePanel:
                 return "Chưa có phân đoạn. Kiểm tra DentalSegmentator tại máy."
             if shell.reg_panel._model is not None and shell.reg_panel._model.GetParentTransformNode() is not None:
                 return "CBCT và IOS · Khớp tạm, cần kiểm tra. Chưa xác nhận sai số độc lập."
-            return "Chưa ghép IOS. " + str(shell.reg_panel._status.text).split("\n")[0]
+            return "Chưa ghép IOS. " + _sanitize_ui_status_text(str(shell.reg_panel._status.text).split("\n")[0])
         if self.page == 2:
             hint = getattr(b, "fdi_suggestion", {}).get("suggested_fdi")
             suggestion = f"Gợi ý FDI {hint}, chưa xác nhận. " if hint and not s.real_fdi_confirmed else ""
@@ -988,7 +1163,7 @@ class ChairsidePanel:
             version = s.gate.graph.a["implant_candidates"].version
             lines.append(f"Trụ v{version} · STL nghiên cứu, metadata và PDF " + ("nháp" if s.demo_mode else "qua kiểm định"))
         if guide.status.text:
-            lines.append(str(guide.status.text))
+            lines.append(_sanitize_ui_status_text(str(guide.status.text)))
         return "\n".join(lines)
 
     def refresh(self):
@@ -1099,7 +1274,11 @@ class ChairsidePanel:
         self.quick_window.setEnabled(can_open and s.step_available(7))
         self.quick_print.setEnabled(can_open and s.is_real_case() and s.step_available(6))
         self.cancel_btn.setVisible(busy)
-        self.primary.setEnabled(not busy and not s.gate.is_intake_blocked and not s.needs_clinic_segmentation())
+        self.primary.setEnabled(
+            not busy
+            and getattr(s.gate, "is_intake_blocked", None) is False
+            and not s.needs_clinic_segmentation()
+        )
         self.primary.setVisible(loaded)
         title = ("Đặt implant", "Tạo máng", "Xem trước và kiểm tra", "Xuất gói nháp")[self.page - 1]
         if not s.demo_mode:
