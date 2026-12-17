@@ -1962,7 +1962,11 @@ def test_15_p1_3_p1_4_p2_4_sos_exact_taylor_tie_continuous_entry_cap_and_large_s
         f_b8,
         thresholds=thr,
     )
-    assert q_piv0.status == "PASS" and q_piv0.min_wall_thickness_mm is not None and q_piv0.min_wall_thickness_mm > 3.6
+    # The far top edge is beyond s_out. Its perpendicular distance is the
+    # projection of (8, 10) onto the transverse axis of the 20° bore.
+    angle = math.radians(20.0)
+    expected = 8.0 * math.cos(angle) - 10.0 * math.sin(angle) - 1.0
+    assert q_piv0.status == "PASS" and q_piv0.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0)
     for piv_eps in (1.0e-10, 1.0e-9 * math.cos(math.radians(20.0)), 1.0e-8):
         q_pe = evaluate_asc_emergence_qc(
             _default_site_spec(pivot_offset_coronal_mm=piv_eps, asc_angle_deg=20.0, screw_channel_radius_mm=1.0, is_esthetic_zone=False),
@@ -2389,7 +2393,13 @@ def test_26_incisal_crest_stops_before_facial_wall(asc_pose, incisor) -> None:
         thresholds=_default_thresholds(min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1),
     )
     assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0)
-    assert qc.status == "FAIL" and qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+    assert qc.status == "FAIL"
+    if incisor:
+        # The sharp incisal ridge is also the exposed edge of the opening.
+        assert qc.min_wall_thickness_mm == pytest.approx(0.10, abs=1e-11, rel=0)
+        assert qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION", "RESTORATIVE_WALL_TOO_THIN")
+    else:
+        assert qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
     assert asc_emergence_diagnostics([qc])["overall_status"] == "FAIL"
 
 
@@ -2567,3 +2577,139 @@ def test_30_review_graph_valid_storage_unchanged(asc_control_qc) -> None:
         assert vars(valid) == before
         assert {k: id(v) for k, v in vars(valid).items()} == identities
         assert vars(valid.log) == {"_owner": valid}
+
+
+# AUDIT_V2132R4 — continuous oblique wall and facial-side crest
+@pytest.mark.parametrize("beta,alpha,shoulder", [
+    (46, 25, 1.11), (46, 25, 1.15), (46, 25, 1.30),
+    (35, 25, 1.15), (44, 24, 1.10), (60, 25, 1.15),
+    pytest.param(46, 25, 2.20, id="intact"),
+])
+def test_31_oblique_far_lip_clearance(asc_pose, beta, alpha, shoulder) -> None:
+    rotation, shift = asc_pose
+    knee = 6.0 - (4.0 - shoulder) * math.tan(math.radians(beta))
+    profile = [(-5., 0.), (4., 0.), (4., knee), (shoulder, 6.), (-5., 6.)]
+    vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=4.0)
+    vertices = vertices @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    angle = math.radians(alpha)
+    site = _default_site_spec(
+        platform_lps=tuple((shift - 5.0 * math.tan(angle) * rotation[:, 0]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        asc_tilt_direction_lps=tuple(rotation[:, 0].tolist()),
+        asc_angle_deg=float(alpha), pivot_offset_coronal_mm=1.0, is_esthetic_zone=False,
+    )
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+    # Project the midpoint of the shoulder onto the plane normal to the channel.
+    expected = shoulder * math.cos(angle) - 1.0
+    assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0)
+    assert qc.status == ("FAIL" if expected < 0.8 else "PASS")
+    assert qc.failure_reasons == (("RESTORATIVE_WALL_TOO_THIN",) if expected < 0.8 else ())
+
+
+def test_32_oblique_wall_waist_between_center_exit_and_rim(asc_pose) -> None:
+    rotation, shift = asc_pose
+    angle = math.radians(25.0)
+    # Both roof lips are thick. The inward fold is on the lateral wall alone.
+    profile = [(-5., 0.), (4., 0.), (4., 3.), (1.15, 5.8), (2.2, 6.), (-5., 6.)]
+    vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=4.0)
+    site = _default_site_spec(
+        platform_lps=tuple((shift - 5.0 * math.tan(angle) * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        asc_tilt_direction_lps=tuple(rotation[:, 1].tolist()),
+        asc_angle_deg=25.0, pivot_offset_coronal_mm=1.0, is_esthetic_zone=False,
+    )
+    assert 0.0 < 1.15 * math.sin(angle) - 0.2 * math.cos(angle) < math.tan(angle)
+    expected = 1.15 * math.cos(angle) + 0.2 * math.sin(angle) - 1.0
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+    assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0)
+    assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+
+@pytest.mark.parametrize("roof,platform_y,max_cos,expected", [
+    pytest.param([(3.5, 5.), (0., 5.), (-3.5, 6.)], 2.4, 0.1, 0.60, id="B1a"),
+    pytest.param([(3.5, 5.2), (1.5, 5.2), (0., 4.8), (-2., 4.8), (-3.5, 6.)],
+                 2.4, 0.1, 0.60, id="B1b-facial"),
+    pytest.param([(3.5, 5.2), (1.5, 5.2), (0., 4.8), (-2., 4.8), (-3.5, 6.)],
+                 -1.5, 0.1, 4.50, id="B1b-palatal"),
+    pytest.param([(3.5, 5.), (-3.5, 5.8)], 2.4, 0.15, 0.60, id="B1c"),
+    pytest.param([(3.5, 3.), (2.75, 5.2), (0.5, 5.2), (0., 4.8), (-2., 4.8), (-3.5, 7.)],
+                 1.65, 0.1, 0.60, id="sloping-buccal-wall"),
+])
+def test_33_taller_palatal_cusp_does_not_mask_buccal_crest(asc_pose, roof, platform_y, max_cos, expected) -> None:
+    rotation, shift = asc_pose
+    vertices, faces = _make_extruded_sagittal_mesh([(-3.5, 0.), (3.5, 0.), *roof])
+    site = _default_site_spec(
+        platform_lps=tuple((shift + platform_y * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True,
+    )
+    thresholds = _default_thresholds(
+        min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=max_cos,
+    )
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=thresholds)
+    assert qc.exit_facial_cos < max_cos
+    assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0)
+    assert qc.status == ("FAIL" if expected < 2.0 else "PASS")
+    assert qc.failure_reasons == (("FACIAL_ESTHETIC_EXIT_VIOLATION",) if expected < 2.0 else ())
+
+
+def test_34_palatal_exit_clearance_varies_smoothly_with_roof(asc_pose) -> None:
+    rotation, shift = asc_pose
+    site = _default_site_spec(
+        platform_lps=tuple((shift + 0.456 * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0,
+    )
+    walls = []
+    for degrees in (0.0, 0.01, 1.0, 5.0):
+        dz = 3.8 * math.tan(math.radians(degrees))
+        profile = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 6. - dz), (-0.3, 6.), (-3., 3.)]
+        vertices, faces = _make_extruded_sagittal_mesh(profile)
+        qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+        assert qc.status == "PASS" and qc.failure_reasons == (), degrees
+        assert qc.min_wall_thickness_mm == pytest.approx(1.33, abs=0.015 if degrees <= 1.0 else 0.05)
+        walls.append(qc.min_wall_thickness_mm)
+    assert abs(walls[1] - walls[0]) < 0.0001
+
+
+def test_35_palatal_exit_over_curved_and_subdivided_roofs(asc_pose) -> None:
+    rotation, shift = asc_pose
+    site = _default_site_spec(
+        platform_lps=tuple((shift + 0.456 * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0,
+    )
+    # The bore reaches the roof across several facets. The limiting edge
+    # is the palatal shoulder at (y,z) = (-3,3), below the exit centre.
+    angle = math.radians(15.0)
+    expected = 3.456 * math.cos(angle) - 2.0 * math.sin(angle) - 0.8
+    for samples in (3, 8, 30):
+        for bend in (0.0, 0.009):
+            roof = [(float(y), 6.0 - bend * (y + 0.3) ** 2) for y in np.linspace(3.5, -0.3, samples)]
+            profile = [(-3., 0.), (3.5, 0.), (3.5, 3.), *roof, (-3., 3.)]
+            vertices, faces = _make_extruded_sagittal_mesh(profile)
+            qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+            assert qc.status == "PASS" and qc.failure_reasons == ()
+            assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0)
+
+
+def test_36_tilted_roof_does_not_hide_perforated_or_thin_opposite_lip(asc_pose) -> None:
+    rotation, shift = asc_pose
+    tilt = math.radians(12.0)
+    axis = rotation @ [0.0, math.sin(tilt), math.cos(tilt)]
+    site = _default_site_spec(
+        platform_lps=tuple((shift + 0.3 * rotation[:, 1]).tolist()), implant_axis_lps=tuple(axis.tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()), screw_channel_radius_mm=0.9, asc_angle_deg=20.0,
+    )
+    pivot_y = 0.3 + 1.5 * math.sin(tilt)
+    pivot_z = 1.5 * math.cos(tilt)
+    angle = math.radians(8.0)
+    for edge in (0.30, 0.35):
+        for degrees in (0.0, 0.01, 1.0, 5.0):
+            vertices, faces = _make_anterior_incisor_crown_mesh(y_incisal_facial_mm=edge)
+            height = 10.0 - (edge - 0.2) * math.tan(math.radians(degrees))
+            vertices[[2, 7], 2] = height
+            radius = (edge - pivot_y) * math.cos(angle) + (height - pivot_z) * math.sin(angle)
+            qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+            assert qc.min_wall_thickness_mm == pytest.approx(max(0.0, radius - 0.9), abs=1e-11, rel=0)
+            assert qc.status == "FAIL" and "RESTORATIVE_WALL_TOO_THIN" in qc.failure_reasons

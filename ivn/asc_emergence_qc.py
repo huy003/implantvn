@@ -20,7 +20,7 @@ Key mathematical & safety properties:
   branch switches.
 - Exact Simulation-of-Simplicity (SoS) topological centerline ray-solid interval tracing with
   exact ``Fraction`` Taylor plane tie-breaking + Baerentzen-Aanaes angle-weighted exit pseudonormal +
-  disk-connected exit/entry openings, end-table boundary checks & Sutherland-Hodgman axial-slab
+  disk-connected exit/entry openings, end-table boundary checks & Sutherland-Hodgman half-space
   polygon clipping for continuous triangle-to-cylinder-segment restorative wall thickness
   (zero discrete ray blind spots, catching ``0.1 mm`` narrow facial concavities).
 """
@@ -86,7 +86,7 @@ _MIN_SIGNED_VOL_MM3 = 1.0e-9
 _UNIT_TOL = 1.0e-6
 _COLLINEAR_SIN_TOL = 1.0e-8
 _COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
-# Sagittal roof classification in the tooth frame, independent of QC policy.
+# Roof classification in the tooth frame, independent of QC policy.
 _MAX_ROOF_INCLINATION = math.radians(20.0)
 _MAX_ROOF_TURN = math.radians(6.0)
 
@@ -1752,40 +1752,60 @@ def _find_aperture_faces(
         for fid in table
     }
 
-    # A side exit can also cut the flat incisal table above it. Trace that
-    # part of the disk across the summit only, even when the side and roof
-    # normals are too far apart for the ordinary cap walk. The opposite
-    # (descending) lip stays exposed and must still be tested for perforation.
+    # A side exit can reach the incisal roof. Classify the transition at
+    # the shared edge, independently of the height of a distant cusp.
+    # Only climb from a steeper flank onto a coronal surface above the
+    # entire exit disk. The reverse transition is an exposed shoulder.
     if coronal_axis_frame is not None:
         heights = V_frame @ coronal_axis_frame
-        top = float(np.max(heights))
-        top_tol = 1.0e-11 * max(1.0, abs(top))
-        # The entire exit disk must be below the summit. Never reclassify
-        # an edge that the bore already intersects inside the measured slab.
         disk_top = float(p_cap_frame @ coronal_axis_frame) + bore_radius_mm * math.hypot(
             coronal_axis_frame[0], coronal_axis_frame[1]
         )
-        if disk_top < top - top_tol:
-            roof = (
-                ~eligible
-                & (face_normals_frame[:, 2] > 1.0e-6)
-                & np.all((heights >= top - top_tol)[F_w], axis=1)
-            )
-            if np.any(roof):
-                pending = deque(opening)
-                while pending:
-                    fid = pending.popleft()
-                    for nb, u, v in face_adj_edges[fid]:
-                        if not roof[nb] or nb in seams[fid]:
-                            continue
-                        segment = [tuple(V_frame[u]), tuple(V_frame[v])]
-                        if _min_radial_dist_origin_to_convex_poly_xy(segment) > bore_radius_mm + radial_tol:
-                            continue
-                        seams[fid].add(nb)
-                        seams.setdefault(nb, set()).add(fid)
-                        if nb not in opening:
-                            opening.add(nb)
-                            pending.append(nb)
+        # The near lip is the minimum axial coordinate of the intersection
+        # of the bore cylinder and the exit plane, over all azimuths.
+        rim_start = p_cap_frame[2] - bore_radius_mm * math.hypot(
+            cap_nrm_frame[0], cap_nrm_frame[1]
+        ) / cap_nrm_frame[2]
+        roof = (
+            (face_normals_frame[:, 2] > 1.0e-6)
+            & (face_normals_frame @ coronal_axis_frame >= math.cos(_MAX_ROOF_INCLINATION) - 1.0e-10)
+        )
+        cos_turn = math.cos(_MAX_ROOF_TURN) - 1.0e-10
+        pending = deque(fid for fid in table if not roof[fid])
+        while pending:
+            fid = pending.popleft()
+            for nb, u, v in face_adj_edges[fid]:
+                if not roof[nb] or nb in seams[fid]:
+                    continue
+                if roof[fid]:
+                    # Follow gentle curvature within the opening, stopping
+                    # at a distinct fold or the far side of the table.
+                    if face_normals_frame[fid] @ face_normals_frame[nb] < cos_turn:
+                        continue
+                elif min(heights[u], heights[v]) <= disk_top + tol_dist:
+                    continue
+                segment = [tuple(V_frame[u]), tuple(V_frame[v])]
+                cuts_disk = _min_radial_dist_origin_to_convex_poly_xy(segment) <= bore_radius_mm + radial_tol
+                if cuts_disk:
+                    if fid not in opening:
+                        continue
+                else:
+                    # A roof can continue past the disk on its forward
+                    # side. Keep the boundary where an uncut facet turns
+                    # back into the channel, and never bridge to another
+                    # piece of the disk via the exterior of the aperture.
+                    if roof[fid] and min(V_frame[u, 2], V_frame[v, 2]) <= rim_start + tol_dist:
+                        continue
+                    if _min_radial_dist_origin_to_convex_poly_xy(tri_all[nb].tolist()) < bore_radius_mm - radial_tol:
+                        continue
+                seams[fid].add(nb)
+                seams.setdefault(nb, set()).add(fid)
+                if cuts_disk and nb not in opening:
+                    opening.add(nb)
+                    pending.append(nb)
+                elif nb not in table:
+                    pending.append(nb)
+                table.add(nb)
     return opening, seams
 
 
@@ -1933,6 +1953,7 @@ def _compute_continuous_min_wall_thickness(
     *,
     s_in: float,
     s_out: float,
+    exit_nrm_bore: np.ndarray,
     exit_opening: Set[int],
     entry_opening: Set[int],
     cap_seams: Dict[int, Set[int]],
@@ -1944,7 +1965,7 @@ def _compute_continuous_min_wall_thickness(
     On a table the inside of the disk is removed, and its circular rim is
     the bore itself. The radial clearance across the remaining material
     ends at the table-to-wall boundary, never at an internal triangulation
-    edge. On lateral faces use the entire slab-clipped polygon. Its radial
+    edge. On lateral faces use the entire clipped polygon. Its radial
     image is an interval, so a minimum inside the disk means perforation.
     """
     channel_len = s_out - s_in
@@ -1952,6 +1973,7 @@ def _compute_continuous_min_wall_thickness(
     tol_s = min(max(1.0e-9, 1.0e-11 * s_scale), 0.05 * max(channel_len, 1.0e-9))
 
     radial_tol = 1.0e-11 * max(1.0, bore_radius_mm)
+    min_radial = float("inf")
     # With an oblique bore the centre ray can exit the taper before
     # the far lip reaches the shoulder. Check the entire forward disk
     # for exposed edges, even above the centre's exit plane. The angle
@@ -1961,24 +1983,31 @@ def _compute_continuous_min_wall_thickness(
             if nb in cap_seams[fid]:
                 continue
             edge = _clip_poly_by_linear([tuple(V_bore[u]), tuple(V_bore[v])], 0.0, 0.0, -1.0, s_in)
-            if edge and _min_radial_dist_origin_to_convex_poly_xy(edge) <= bore_radius_mm + radial_tol:
+            min_radial = min(min_radial, _min_radial_dist_origin_to_convex_poly_xy(edge))
+            if min_radial <= bore_radius_mm + radial_tol:
                 return 0.0
-    opening_faces = exit_opening | entry_opening
-    tri_s = V_bore[F_w][:, :, 2]
-    # Keep faces strictly overlapping the open bore slab (s_in, s_out)
-    in_slab_mask = (np.min(tri_s, axis=1) < s_out - tol_s) & (np.max(tri_s, axis=1) > s_in + tol_s)
-    cand_ids = np.flatnonzero(in_slab_mask)
+    # At transverse coordinate (x,y) the sleeve ends on the actual exit
+    # plane n·(x,y,s-s_out) = 0. Its far rim can lie above s_out even
+    # when no exposed edge of the opening is near the thinnest wall.
+    nx, ny, ns = map(float, exit_nrm_bore)
+    exit_plane = (nx, ny, ns, -ns * s_out)
+    signed = V_bore @ exit_nrm_bore - ns * s_out
+    cand_ids = np.flatnonzero(
+        (np.min(signed[F_w], axis=1) <= tol_s) & (np.max(V_bore[:, 2][F_w], axis=1) > s_in + tol_s)
+    )
 
-    min_radial = float("inf")
-    n_clipped = 0
     for fid in cand_ids.tolist():
+        if fid in exit_opening:
+            # All its exposed edges were already measured without the
+            # planar approximation. Its pierced interior is not a wall.
+            continue
         poly: List[Tuple[float, float, float]] = [
             tuple(float(v) for v in V_bore[F_w[fid, 0]]),
             tuple(float(v) for v in V_bore[F_w[fid, 1]]),
             tuple(float(v) for v in V_bore[F_w[fid, 2]]),
         ]
         poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_in)
-        poly = _clip_poly_by_linear(poly, 0.0, 0.0, 1.0, -s_out)
+        poly = _clip_poly_by_linear(poly, *exit_plane)
         if not poly:
             continue
         # The continuous radial image of the clipped polygon is [lo, hi].
@@ -1989,15 +2018,14 @@ def _compute_continuous_min_wall_thickness(
             continue
         seams = cap_seams.get(fid)
         if seams is None:
-            n_clipped += 1
             min_radial = lo
             continue
 
         # Only a disk-connected piece may be removed. A different patch
         # intruding into the bore is a perforation, even on the same cap.
-        if lo < bore_radius_mm - radial_tol and fid not in opening_faces:
+        if lo < bore_radius_mm - radial_tol and fid not in entry_opening:
             return 0.0
-        if fid in opening_faces:
+        if fid in entry_opening:
             hi = max(math.hypot(x, y) for x, y, _ in poly)
             if hi <= bore_radius_mm and len(seams) == 3:
                 continue  # wholly pierced, with no exposed boundary
@@ -2012,14 +2040,13 @@ def _compute_continuous_min_wall_thickness(
                 continue
             edge = [tuple(V_bore[u]), tuple(V_bore[v])]
             edge = _clip_poly_by_linear(edge, 0.0, 0.0, -1.0, s_in)
-            edge = _clip_poly_by_linear(edge, 0.0, 0.0, 1.0, -s_out)
+            edge = _clip_poly_by_linear(edge, *exit_plane)
             if edge:
-                n_clipped += 1
                 radius = max(lo, _min_radial_dist_origin_to_convex_poly_xy(edge))
                 min_radial = min(min_radial, radius)
 
     # Fallback pure mid-slab safety net if an ultra-shallow geometry excluded all faces
-    if n_clipped == 0 or not math.isfinite(min_radial):
+    if not math.isfinite(min_radial):
         s_mid_lo = s_in + 0.05 * channel_len
         s_mid_hi = s_out - 0.05 * channel_len
         for fid in cand_ids.tolist():
@@ -2045,6 +2072,7 @@ def _compute_facial_incisal_margin_mm(
     V_rel: np.ndarray,
     F_w: np.ndarray,
     *,
+    face_normals_lps: np.ndarray,
     piv_delta: np.ndarray,
     u_asc_hat: np.ndarray,
     s_in: float,
@@ -2058,7 +2086,7 @@ def _compute_facial_incisal_margin_mm(
     Constructs the intrinsic ``SE(3)``-covariant tooth frame ``(m_hat, f_hat, c_hat)`` from
     ``facial_normal_hat`` and ``implant_axis_hat``, slices the closed crown mesh with the sagittal
     plane ``m = m_exit``, locates the facial-incisal crest continuously from the sagittal crown
-    contour (zero facet-normal angle cutoff, zero policy-threshold coupling), and measures exact 3D
+    contour independently of the QC thresholds, and measures exact 3D
     Euclidean clearance from that crest to the semi-infinite cylindrical bore ``{s >= s_in, r <= R_bore}``.
     """
     m_hat = _safe_unit_vec3(tuple(_cross3(facial_normal_hat, c_hat).tolist()), "mesiodistal_axis")
@@ -2073,6 +2101,9 @@ def _compute_facial_incisal_margin_mm(
 
     tri_m = m_coords[F_w]
     straddle = np.flatnonzero((np.min(tri_m, axis=1) <= m_exit + tol_m) & (np.max(tri_m, axis=1) >= m_exit - tol_m))
+    # The coronal-facing part of the section retains local cusps and
+    # fossae. A convex hull would replace them with a single chord.
+    straddle = straddle[face_normals_lps[straddle] @ c_hat > 0.0]
 
     all_slice_pts: List[Tuple[float, float]] = []
     for fid in straddle.tolist():
@@ -2098,37 +2129,38 @@ def _compute_facial_incisal_margin_mm(
     if not all_slice_pts:
         return 0.0
 
-    # Trace the upper sagittal envelope from palatal to facial. Remove
-    # interior intersections (including the diagonals of triangulated
-    # quads) so the crest is a contour corner, independent of tessellation.
+    # Walk from the facial side. Merge vertical runs at their upper
+    # endpoint and remove only collinear points on triangulated facets.
     scale = max(1.0, max(max(abs(f), abs(c)) for f, c in all_slice_pts))
     tol = 1.0e-12 * scale
+    columns: List[Tuple[float, float]] = []
+    for f, c in sorted(all_slice_pts, reverse=True):
+        if not columns or columns[-1][0] - f > tol:
+            columns.append((f, c))
+        elif c > columns[-1][1]:
+            columns[-1] = (f, c)
     roof: List[Tuple[float, float]] = []
-    for f, c in sorted(all_slice_pts):
-        if roof and f - roof[-1][0] <= tol:
-            if c <= roof[-1][1]:
-                continue
-            roof.pop()
+    for f, c in columns:
         while len(roof) >= 2:
             x, y = roof[-2]
             u, v = roof[-1]
-            if (u - x) * (c - y) - (v - y) * (f - x) < -tol * math.hypot(f - x, c - y):
+            if abs((u - x) * (c - y) - (v - y) * (f - x)) > tol * math.hypot(f - x, c - y):
                 break
             roof.pop()
         roof.append((f, c))
 
-    # Start horizontally at the summit, even for a steep palatal approach.
-    # A rounded roof may turn gradually, but neither a single abrupt bevel
-    # nor a sequence of small turns may carry the crest down the facial wall.
-    crest = max(range(len(roof)), key=lambda i: roof[i][1])
-    previous = 0.0
-    while crest + 1 < len(roof):
-        x, y = roof[crest]
-        u, v = roof[crest + 1]
-        inclination = math.atan2(y - v, u - x)
-        if inclination > min(_MAX_ROOF_INCLINATION, previous + _MAX_ROOF_TURN) + 1.0e-10:
-            break
-        previous = inclination
+    # Ascend the facial wall to the first local crest. A shallow bevel
+    # turning abruptly into a flatter roof still belongs to the wall.
+    # On a gradual vault use the first tangent within the roof bound.
+    slopes = [math.atan2(v - y, x - u) for (x, y), (u, v) in zip(roof, roof[1:])]
+    crest = 0
+    for i, inclination in enumerate(slopes):
+        if inclination <= _MAX_ROOF_INCLINATION + 1.0e-10:
+            # A single sloped table may end directly at the opposite
+            # wall. Only a flatter roof segment can identify a bevel.
+            following = slopes[i + 1] if i + 1 < len(slopes) else inclination
+            if following < -_MAX_ROOF_INCLINATION or inclination - max(0.0, following) <= _MAX_ROOF_TURN + 1.0e-10:
+                break
         crest += 1
     f_fi, c_fi = roof[crest]
 
@@ -2435,6 +2467,7 @@ def evaluate_asc_emergence_qc(
     facial_incisal_margin_mm = _compute_facial_incisal_margin_mm(
         V_rel,
         F_w,
+        face_normals_lps=face_normals_lps,
         piv_delta=piv_delta,
         u_asc_hat=u_asc_hat,
         s_in=s_in,
@@ -2451,6 +2484,7 @@ def evaluate_asc_emergence_qc(
         F_w,
         s_in=s_in,
         s_out=s_out,
+        exit_nrm_bore=exit_nrm_bore,
         exit_opening=exit_opening,
         entry_opening=entry_opening,
         cap_seams={**exit_seams, **entry_seams},
