@@ -1,6 +1,6 @@
-"""Cross-platform portability scanner for ImplantVN (Python 3.10+).
+"""Cross-platform portability scanner for ImplantVN (Python 3.9+).
 
-Checks Python files under target roots (default: ``ivn/`` and ``scripts/``) for:
+Checks Python files under target roots (default: ``ivn/``, ``slicer/``, and ``scripts/``) for:
 1. HARDCODED_PATH: OS-specific paths in non-docstring string literals.
 2. MISSING_ENCODING: text ``open()``, ``Path.open()``, ``Path.read_text()``,
    or ``Path.write_text()`` calls missing ``encoding=``.
@@ -15,14 +15,42 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-DEFAULT_TARGETS = ("ivn", "scripts")
+DEFAULT_TARGETS = ("ivn", "slicer", "scripts")
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+
+
+def _configure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Windows cp1252 consoles never crash."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _ensure_utf8_mode() -> int | None:
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, _UTF8_REEXEC_ENV: "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
 
 SKIP_DIRS = frozenset({"__pycache__", ".venv", "venv", ".git", "node_modules", ".pytest_cache"})
 
@@ -603,12 +631,13 @@ def scan_targets(targets: Sequence[Path], display_root: Path | None = None) -> l
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point. Returns 0 when clean, 1 on violations, 2 on bad paths."""
+    _configure_utf8_streams()
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Check ImplantVN Python files for cross-platform portability.")
     parser.add_argument(
         "targets",
         nargs="*",
-        help="Files or directories to scan (default: ivn and scripts relative to repo root).",
+        help="Files or directories to scan (default: ivn, slicer, and scripts relative to repo root).",
     )
     parser.add_argument(
         "--json",
@@ -643,7 +672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.json:
         payload = {"count": len(violations), "violations": [asdict(v) for v in violations]}
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         for v in violations:
             print(v.format())
@@ -654,4 +683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    _reexec = _ensure_utf8_mode()
+    if _reexec is not None:
+        raise SystemExit(_reexec)
     raise SystemExit(main())

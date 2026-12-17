@@ -12,11 +12,14 @@ Engine có thể vượt mốc này; báo cáo không cắt hay chuẩn hóa đi
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ivn.decision.model import _BOOL_TYPES, ImplantPlan
 
 from .corrections import PlanTolerance, same_plan
+from .store import KnowledgeError
 
 
 def _reviewed(records):
@@ -77,27 +80,102 @@ def acceptance(records) -> dict:
     return out
 
 
+def _strict_finite_delta(raw: object, field_name: str) -> float:
+    if isinstance(raw, _BOOL_TYPES) or not isinstance(raw, (int, float, np.integer, np.floating)):
+        raise KnowledgeError(f"{field_name} phải là số thực hữu hạn, không nhận bool hoặc kiểu khác")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise KnowledgeError(f"{field_name} vượt giới hạn số thực float64") from None
+    if not math.isfinite(val):
+        raise KnowledgeError(f"{field_name} không được là NaN/Inf")
+    return val
+
+
+def _strict_optional_positive_minutes(raw: object, field_name: str) -> float | None:
+    if raw is None:
+        return None
+    val = _strict_finite_delta(raw, field_name)
+    if not val > 0.0:
+        raise KnowledgeError(f"{field_name} phải > 0 hoặc None")
+    return val
+
+
+def _safe_quantile(vals: list[float], q: float, field_name: str) -> float:
+    """Overflow-safe linear-interpolation quantile/median matching NumPy's default linear method."""
+    if not vals:
+        raise KnowledgeError(f"{field_name}: không thể tính phân vị trên dãy rỗng")
+    s = sorted(float(x) for x in vals)
+    n = len(s)
+    pos = (n - 1) * q
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    a = s[lo]
+    b = s[hi]
+    if lo == hi:
+        out = a
+    else:
+        t = pos - lo
+        diff = b - a
+        if math.isfinite(diff):
+            out = a + diff * t
+        else:
+            out = a * (1.0 - t) + b * t
+    if not math.isfinite(out):
+        raise KnowledgeError(f"{field_name}: kết quả thống kê không hữu hạn")
+    return float(out)
+
+
 def correction_magnitude(records) -> dict:
     recs = list(records)
     keys = ("platform_shift_mm", "apex_shift_mm", "axis_angle_deg", "diameter_mm", "length_mm")
     vals = {k: [] for k in keys}
     for r in _reviewed(recs):
         d = r["review"]["deltas"]
-        if d:
+        if d is not None:
+            if not isinstance(d, dict):
+                raise KnowledgeError("deltas trong review phải là dict hoặc None")
             for k in keys:
-                vals[k].append(abs(d[k]))
-    return {k: ({"n": len(v), "median": float(np.median(v)), "p90": float(np.percentile(v, 90))}
-                if v else {"n": 0, "median": None, "p90": None}) for k, v in vals.items()}
+                if k not in d:
+                    raise KnowledgeError(f"deltas thiếu khóa {k}")
+                vals[k].append(abs(_strict_finite_delta(d[k], f"deltas.{k}")))
+    return {
+        k: (
+            {
+                "n": len(v),
+                "median": _safe_quantile(v, 0.5, f"correction.{k}.median"),
+                "p90": _safe_quantile(v, 0.9, f"correction.{k}.p90"),
+            }
+            if v
+            else {"n": 0, "median": None, "p90": None}
+        )
+        for k, v in vals.items()
+    }
 
 
 def planning_time(records) -> dict:
-    pairs = [(r["review"]["planning_minutes"], r["review"]["baseline_minutes"]) for r in _reviewed(list(records))
-             if r["review"]["planning_minutes"] and r["review"]["baseline_minutes"]]
+    pairs: list[tuple[float, float]] = []
+    for r in _reviewed(list(records)):
+        rev = r["review"]
+        if not isinstance(rev, dict):
+            raise KnowledgeError("review phải là dict")
+        pm = _strict_optional_positive_minutes(rev.get("planning_minutes"), "planning_minutes")
+        bm = _strict_optional_positive_minutes(rev.get("baseline_minutes"), "baseline_minutes")
+        if pm is not None and bm is not None:
+            pairs.append((pm, bm))
     if not pairs:
         return {"n": 0, "median_engine_min": None, "median_baseline_min": None, "median_ratio": None}
-    e, b = np.array(pairs, float).T
-    return {"n": len(pairs), "median_engine_min": float(np.median(e)),
-            "median_baseline_min": float(np.median(b)), "median_ratio": float(np.median(e / b))}
+    e, b = np.array(pairs, dtype=np.float64).T
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        ratios = e / b
+    if not bool(np.all(np.isfinite(ratios))):
+        raise KnowledgeError("tỷ số planning_minutes / baseline_minutes không hữu hạn")
+    return {
+        "n": len(pairs),
+        "median_engine_min": _safe_quantile(e.tolist(), 0.5, "planning_time.median_engine_min"),
+        "median_baseline_min": _safe_quantile(b.tolist(), 0.5, "planning_time.median_baseline_min"),
+        "median_ratio": _safe_quantile(ratios.tolist(), 0.5, "planning_time.median_ratio"),
+    }
 
 
 def inter_expert_reference(pairs, tol: PlanTolerance) -> dict:

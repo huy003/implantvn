@@ -362,8 +362,10 @@ def test_patient_mode_approved_option_ids_filtering_and_rejections() -> None:
     assert b_pareto_only.presented_order == ("C", "A")
 
     # Bác sĩ có thể chọn phương án khả thi bị trội ("B")
+    g_dom = _review_chain()
+    _approve(g_dom, "anatomy_canal", "implant_candidates")
     b_dom = build_option_presentation(
-        res, cands, g, artifact_id="implant_candidates", mode="patient", approved_option_ids=("B",)
+        res, cands, g_dom, artifact_id="implant_candidates", mode="patient", approved_option_ids=("B",)
     )
     assert b_dom.pareto_options == ()
     assert [o.candidate_id for o in b_dom.dominated_options] == ["B"]
@@ -767,9 +769,11 @@ def test_export_edge_cases_clinician_bundle_zero_graft_bad_cost_fields_and_broke
     ):
         c_bad = [_cand("BAD", 15, 1, 5, extra_metrics=bad_metrics)]
         r_bad = decide(c_bad, _cfg())
-        b_bad = build_option_presentation(r_bad, c_bad, g, artifact_id="implant_candidates", mode="patient")
+        g_bad = _review_chain()
+        _approve(g_bad, "anatomy_canal", "implant_candidates", "approved_plan")
+        b_bad = build_option_presentation(r_bad, c_bad, g_bad, artifact_id="implant_candidates", mode="patient")
         with pytest.raises(OptionsError):
-            export_approved_options_for_cost(b_bad, g, artifact_id="approved_plan")
+            export_approved_options_for_cost(b_bad, g_bad, artifact_id="approved_plan")
 
     # 3. ReviewGraph bị hỏng phụ thuộc upstream -> OptionsError (không rò KeyError)
     g_broken = _review_chain()

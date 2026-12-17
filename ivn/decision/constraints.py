@@ -6,15 +6,21 @@ lên cho bác sĩ như phương án hợp lệ.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import operator
 
 from .model import (
     _BOOL_TYPES,
-    _REAL_NUM_TYPES,
+    _EXACT_BOOL_TYPES,
+    _EXACT_REAL_NUM_TYPES,
+    _MAX_DECISION_ITEMS,
     Candidate,
     Constraint,
     DecisionError,
+    _materialize_iterable_tuple,
+    _snapshot_candidate,
+    _snapshot_metrics_dict,
     _to_py_number,
 )
 
@@ -25,14 +31,23 @@ _CMP = {"<=": operator.le, ">=": operator.ge, "<": operator.lt, ">": operator.gt
 def _missing(v: object) -> bool:
     if v is None:
         return True
-    if not isinstance(v, _BOOL_TYPES) and isinstance(v, _REAL_NUM_TYPES):
-        return not math.isfinite(float(v))
+    if type(v) in _EXACT_REAL_NUM_TYPES:
+        try:
+            return not math.isfinite(float(v))  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return True
     return False
 
 
-def check(c: Candidate, cons: Constraint) -> str | None:
-    """Trả None nếu đạt, ngược lại trả lý do (tiếng Việt, có số). Không raise vì ứng viên sai kiểu."""
-    v = c.metrics.get(cons.metric)
+def _check_metrics(metrics: dict[str, object], cons: Constraint) -> str | None:
+    if not isinstance(cons, Constraint):
+        raise DecisionError(f"ràng buộc phải là Constraint, nhận {type(cons).__name__}")
+    if type(cons.op) is not str or cons.op not in _CMP:
+        raise DecisionError(f"ràng buộc {cons.id}: toán tử {cons.op!r} không hỗ trợ")
+    if type(cons.metric) is not str:
+        raise DecisionError(f"ràng buộc {cons.id}: tên metric phải là str thuần")
+
+    v = dict.get(metrics, cons.metric)
     if _missing(v):
         return f"{cons.id}: không tính được {cons.metric}"
 
@@ -46,16 +61,16 @@ def check(c: Candidate, cons: Constraint) -> str | None:
             return None
         return f"{cons.id}: {cons.metric}={num_v} vi phạm {cons.op} {cons.value}"
 
-    # == / != : ép kiểu nghiêm ngặt (bool chỉ so với bool, số chỉ so với số hữu hạn, str với str)
+    # == / != : ép kiểu nghiêm ngặt (bool thuần chỉ so với bool thuần, số thực thuần chỉ so với số hữu hạn, str thuần với str thuần)
     target = cons.value
-    if isinstance(target, _BOOL_TYPES):
-        if not isinstance(v, _BOOL_TYPES):
+    if type(target) in _EXACT_BOOL_TYPES:
+        if type(v) not in _EXACT_BOOL_TYPES:
             return f"{cons.id}: {cons.metric}={v!r} sai kiểu (cần bool cho {cons.op} {target})"
         if _CMP[cons.op](bool(v), bool(target)):
             return None
         return f"{cons.id}: {cons.metric}={bool(v)} vi phạm {cons.op} {bool(target)}"
 
-    if isinstance(target, _REAL_NUM_TYPES):
+    if type(target) in _EXACT_REAL_NUM_TYPES:
         try:
             num_v = _to_py_number(v, cons.metric)
             num_t = _to_py_number(target, cons.id)
@@ -65,8 +80,8 @@ def check(c: Candidate, cons: Constraint) -> str | None:
             return None
         return f"{cons.id}: {cons.metric}={num_v} vi phạm {cons.op} {target}"
 
-    if isinstance(target, str):
-        if not isinstance(v, str):
+    if type(target) is str:
+        if type(v) is not str:
             return f"{cons.id}: {cons.metric}={v!r} sai kiểu (cần chuỗi cho {cons.op} {target!r})"
         if _CMP[cons.op](v, target):
             return None
@@ -75,17 +90,68 @@ def check(c: Candidate, cons: Constraint) -> str | None:
     return f"{cons.id}: không so sánh được {cons.metric}={v!r} với {target!r}"
 
 
+def _materialize_constraints(constraints: object) -> tuple[Constraint, ...]:
+    raw_items = _materialize_iterable_tuple(constraints, "constraints")
+    cons_list: list[Constraint] = []
+    for item in raw_items:
+        if not isinstance(item, Constraint):
+            raise DecisionError(
+                f"mọi phần tử trong constraints phải là Constraint, nhận {type(item).__name__}"
+            )
+        cons_list.append(item)
+    return tuple(cons_list)
+
+
+def check(c: Candidate, cons: Constraint) -> str | None:
+    """Trả None nếu đạt, ngược lại trả lý do (tiếng Việt, có số). Không raise vì ứng viên sai kiểu."""
+    if not isinstance(c, Candidate):
+        raise DecisionError(f"c phải là Candidate, nhận {type(c).__name__}")
+    snap = _snapshot_metrics_dict(c.metrics)
+    return _check_metrics(snap, cons)
+
+
 def violations(c: Candidate, constraints) -> list[str]:
-    return [r for r in (check(c, k) for k in constraints) if r is not None]
+    snap_c = _snapshot_candidate(c)
+    cons = _materialize_constraints(constraints)
+    out: list[str] = []
+    for k in cons:
+        r = _check_metrics(snap_c.metrics, k)
+        if r is not None:
+            out.append(r)
+    return out
 
 
 def filter_feasible(cands, constraints) -> tuple[list[Candidate], dict[str, list[str]]]:
     """Tách (đạt, {id: lý do loại}). Giữ thứ tự đầu vào."""
-    ok, rejected = [], {}
-    for c in cands:
-        v = violations(c, constraints)
+    cons = _materialize_constraints(constraints)
+    if (
+        cands is None
+        or isinstance(cands, (*_BOOL_TYPES, str, bytes, bytearray, Mapping))
+        or not hasattr(cands, "__iter__")
+    ):
+        raise DecisionError("cands phải là dãy các Candidate")
+    try:
+        it = iter(cands)
+    except TypeError as exc:
+        raise DecisionError(f"cands phải là dãy các Candidate: {exc}") from exc
+
+    # Chụp bản sao từng Candidate ngay khi kéo khỏi iterator (trước khi tiến generator).
+    snapshots: list[Candidate] = []
+    for raw_cand in it:
+        snapshots.append(_snapshot_candidate(raw_cand))
+        if len(snapshots) > _MAX_DECISION_ITEMS:
+            raise DecisionError(f"cands vượt quá giới hạn số phần tử ({_MAX_DECISION_ITEMS})")
+
+    ok: list[Candidate] = []
+    rejected: dict[str, list[str]] = {}
+    for snap_c in snapshots:
+        v: list[str] = []
+        for k in cons:
+            r = _check_metrics(snap_c.metrics, k)
+            if r is not None:
+                v.append(r)
         if v:
-            rejected[c.id] = v
+            rejected[snap_c.id] = v
         else:
-            ok.append(c)
+            ok.append(snap_c)
     return ok, rejected
