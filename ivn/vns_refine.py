@@ -56,6 +56,7 @@ from .plan_refine import (
     RefineConfig,
     RefineError,
     RefineResult,
+    _eligible_catalog_by_ref,
     _finite,
     _pos_int,
     improves_seed,
@@ -689,6 +690,9 @@ def search_local_gap_seed(
     best_loc: Optional[np.ndarray] = None
     best_metrics: Optional[Dict[str, Any]] = None
 
+    origin_metrics: Optional[Dict[str, Any]] = (
+        dict(initial_eval[0]) if initial_eval is not None and isinstance(initial_eval[0], Mapping) else None
+    )
     for da, db, dm in candidates:
         is_origin = (da == 0.0 and db == 0.0 and dm == 0.0)
         loc = origin + da * axis + db * bl + dm * md
@@ -698,7 +702,13 @@ def search_local_gap_seed(
             evals += 1
             metrics = measure(loc, axis)
             sl = slack_of_metrics(metrics, config)
+            if is_origin and origin_metrics is None and isinstance(metrics, Mapping):
+                origin_metrics = dict(metrics)
         if not math.isfinite(sl) or not safety_guard_ok(metrics, metrics, config):
+            continue
+        # P1-09: Retain known origin collision flags & clearances through fallback so no candidate
+        # can drop or regress measurable risk observations recorded at the original pose.
+        if origin_metrics is not None and not safety_guard_ok(metrics, origin_metrics, config):
             continue
         valid_count += 1
         if best_offset is None or sl > best_slack + tie_tol:
@@ -801,7 +811,7 @@ def preview_pose_vns(
         location = seed_origin + q[0] * axis + q[1] * bl + q[2] * md
         direction = pose_axis(basis, q[3], q[4])
         metrics = measure(location, direction)
-        if not safety_guard_ok(metrics, seed_metrics, config):
+        if not safety_guard_ok(metrics, seed_metrics, config) or not safety_guard_ok(metrics, seed, config):
             return -math.inf, None
         return slack_of_metrics(metrics, config), (location, direction, metrics)
 
@@ -833,32 +843,38 @@ def preview_pose_vns(
     report["evaluations"] += result["evaluations"]
     if result["payload"] is not None:
         location, direction, metrics = result["payload"]
-        if improves_seed(metrics, seed_metrics, config):
+        if improves_seed(metrics, seed_metrics, config) and safety_guard_ok(metrics, seed, config):
             return dict(report, status="ESTIMATED",
                         suggestion=dict(platform_lps=tuple(float(x) for x in location),
                                         axis_lps=tuple(float(x) for x in direction)))
     if seed_search_meta["used"]:
-        return dict(report, status="ESTIMATED",
-                    suggestion=dict(platform_lps=tuple(float(x) for x in seed_origin),
-                                    axis_lps=tuple(float(x) for x in axis)))
+        if math.isfinite(seed_base) and safety_guard_ok(seed_metrics, seed, config):
+            return dict(report, status="ESTIMATED",
+                        suggestion=dict(platform_lps=tuple(float(x) for x in seed_origin),
+                                        axis_lps=tuple(float(x) for x in axis)))
+        return dict(report, status="NO_MEASURABLE_SEED")
     return dict(report, status="NO_IMPROVEMENT")
 
 
 def _radius_levels(planner_input: PlannerInput, seed_ref: str, cfg: BsrVnsConfig) -> Tuple[Tuple[str, ...], int]:
-    """Cac ref (cung hang + model + chieu dai voi seed) xep theo duong kinh tang; tra (refs, chi so cua seed)."""
-    items = {str(getattr(it, "ref", "")): it for it in planner_input.catalog}
-    if seed_ref not in items:
-        raise RefineError(f"seed ref {seed_ref!r} khong co trong catalog cua planner_input")
-    base = items[seed_ref]
+    """Cac ref hop le (cung hang + model + chieu dai voi seed, ton trong allowed_implant_kinds & subset) xep theo duong kinh tang."""
+    grid_eligible = _eligible_catalog_by_ref(planner_input, apply_subset=True)
+    kind_eligible = _eligible_catalog_by_ref(planner_input, apply_subset=False)
+    if seed_ref not in grid_eligible:
+        raise RefineError(f"seed ref {seed_ref!r} khong thuoc tap catalog hop le cua planner_input")
+    base = grid_eligible[seed_ref]
     if cfg.radius_candidate_refs is not None:
-        allowed = set(cfg.radius_candidate_refs)
+        # P1-08: Explicit radius overrides may expand beyond catalog_subset_refs,
+        # but MUST still intersect with planner's allowed_implant_kinds filter!
+        allowed = set(cfg.radius_candidate_refs) & set(kind_eligible.keys())
+        item_map = kind_eligible
     else:
-        sub = planner_input.config.search_grid.catalog_subset_refs
-        allowed = set(sub) if sub is not None else set(items)
+        allowed = set(grid_eligible.keys())
+        item_map = grid_eligible
     allowed.add(seed_ref)
     pool = []
     for ref in allowed:
-        it = items.get(ref)
+        it = item_map.get(ref)
         if it is None:
             continue
         if (it.manufacturer == base.manufacturer and it.model == base.model
@@ -926,8 +942,15 @@ def _refine_bsr(planner_input: PlannerInput, seeds: Sequence[Candidate], config:
             max_evaluations=max_evaluations, rng_seed=vns.rng_seed + idx, accept=acc6, start=start,
         )
 
-    res = refine_candidates(planner_input, seeds, config, optimizer=optimizer, id_suffix="__vns_bsr",
-                            algorithm_name="bsr_vns_6var_5nbr_no_restart")
+    res = refine_candidates(
+        planner_input,
+        seeds,
+        config,
+        optimizer=optimizer,
+        id_suffix="__vns_bsr",
+        algorithm_name="bsr_vns_6var_5nbr_no_restart",
+        _allowed_refs_fn=lambda seed_ref: _radius_levels(planner_input, seed_ref, vns)[0],
+    )
     prov = dict(res.provenance)
     prov.update({
         "vns_version": VNS_VERSION,

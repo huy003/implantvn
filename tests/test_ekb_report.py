@@ -152,7 +152,7 @@ def _build_synthetic_kb(kb_path: Path) -> tuple[KnowledgeBase, dict[str, str]]:
         base_candidate_id="A",
         approved_plan=edited_a2,
         reasons={
-            "platform_shift_mm": {"code": "soft_tissue", "text": "PHI_SENTINEL_NGUYEN_VAN_A_0912345678"},
+            "platform_shift_mm": {"code": "soft_tissue", "text": "FREE_TEXT_SENTINEL_MUST_NOT_LEAK_TO_REPORT"},
             "apex_shift_mm": {"code": "soft_tissue", "text": "PHI_SENTINEL_SECOND_FREE_TEXT"},
         },
         planning_minutes=20.0,
@@ -185,7 +185,7 @@ def _build_synthetic_kb(kb_path: Path) -> tuple[KnowledgeBase, dict[str, str]]:
             "apex_shift_mm": {"code": "prosthetic_axis", "text": "PHI_SENTINEL_C3_APEX"},
             "diameter_mm": {"code": "bone_volume", "text": "PHI_SENTINEL_C3_DIA"},
             "length_mm": {"code": "bone_volume", "text": "PHI_SENTINEL_C3_LEN"},
-            "graft_volume_mm3": {"code": "bone_volume", "text": "PHI_SENTINEL_C3_GV"},
+            "graft_volume_mm3": {"code": "bone_volume", "text": "PHI_SENTINEL_C3_GRAFT_VOL"},
             "catalog_ref_changed": {"code": "implant_stock", "text": "PHI_SENTINEL_C3_CAT"},
         },
         planning_minutes=None,
@@ -415,6 +415,9 @@ def test_report_json_and_csv_match_hand_calculations_and_zero_phi(tmp_path: Path
     assert "PHI_SENTINEL" not in csv_text
     assert "PHI_SENTINEL" not in json_text
     assert "PHI_SENTINEL" not in captured.out
+    assert "FREE_TEXT_SENTINEL_MUST_NOT_LEAK_TO_REPORT" not in csv_text
+    assert "FREE_TEXT_SENTINEL_MUST_NOT_LEAK_TO_REPORT" not in json_text
+    assert "FREE_TEXT_SENTINEL_MUST_NOT_LEAK_TO_REPORT" not in captured.out
     assert "NGUYEN_VAN_A" not in csv_text
     assert "0912345678" not in csv_text
     assert REVIEWER not in csv_text
