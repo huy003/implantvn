@@ -675,7 +675,7 @@ def _has_person_name_match(
                 if l0 not in _VN_JOINED_NON_NAME_WORDS and _VN_JOINED_SURNAME_MIDDLE_RE.search(l0):
                     return True
                 if l0 in _VN_SURNAMES and _VN_JOINED_MIDDLE_GIVEN_RE.match(l1):
-                    if pure_space and orig0 in _VN_NON_SURNAME_ACCENTED:
+                    if (pure_space or (not (c0 or c1) and l0 != "duong")) and orig0 in _VN_NON_SURNAME_ACCENTED:
                         pass
                     elif (
                         pure_space
