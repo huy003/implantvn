@@ -3280,6 +3280,127 @@ def _em_extract_boundary_segments_with_opp(
     return v[va_i], v[vb_i], v[vopp_i]
 
 
+def _em_annulus_support_faces(
+    vertices: np.ndarray, faces: np.ndarray, normals: np.ndarray, pool: np.ndarray,
+    adj_a: np.ndarray, adj_b: np.ndarray, mesh_scale: float,
+) -> np.ndarray:
+    """Recover the three corners of a subdivided planar triangle for rim tests only.
+
+    A chord sampled at an interior point need not interpolate the same height
+    as the triangle. Keep the original topology for reachability and require
+    every recovered corner to pass the same tests as an unsplit face.
+    """
+    pairs = pool[adj_a] & pool[adj_b]
+    a, b = adj_a[pairs], adj_b[pairs]
+    parallel = np.linalg.norm(normals[a] - normals[b], axis=1) <= 1e-9
+    if not np.any(parallel):
+        return faces
+    graph: Dict[int, List[int]] = {}
+    for i, j in zip(a[parallel].tolist(), b[parallel].tolist()):
+        graph.setdefault(i, []).append(j)
+        graph.setdefault(j, []).append(i)
+
+    support = faces.copy()
+    eps = 1e-10 * mesh_scale
+    for seed in list(graph):
+        if seed not in graph:
+            continue
+        stack = [seed]
+        patch = []
+        while stack:
+            i = stack.pop()
+            if i in graph:
+                patch.append(i)
+                stack.extend(graph.pop(i))
+        tris = faces[patch]
+        # Test against a single plane to prevent drift along a curved strip.
+        delta = vertices[tris.ravel()] - vertices[tris[0, 0]]
+        if np.any(np.abs(delta @ normals[seed]) > eps):
+            continue
+        va, vb, _ = _em_extract_boundary_edges_with_opp_idx(tris)
+        if va.size < 3 or np.unique(va).size != va.size:
+            continue
+        # Match each incoming boundary edge to its outgoing edge. Only
+        # collinear points strictly between their neighbours may disappear.
+        prev = va[np.argsort(vb)]
+        order = np.argsort(va)
+        curr, nxt = va[order], vb[order]
+        left = vertices[curr] - vertices[prev]
+        right = vertices[nxt] - vertices[curr]
+        straight = (np.einsum("ij,ij->i", left, right) > 0.0) & (
+            np.linalg.norm(np.cross(left, right), axis=1) <= eps * np.linalg.norm(left + right, axis=1)
+        )
+        corners = curr[~straight]
+        if corners.size == 3:
+            support[patch] = corners
+    return support
+
+
+class _EmHeightIndex:
+    """Index half-open [min z, max z) face spans on the sorted vertex levels.
+
+    Each span is stored in disjoint segment-tree nodes. A point query visits
+    one ancestor path, reporting each active face exactly once in O(log N + K).
+    """
+
+    def __init__(self, levels: np.ndarray, low: np.ndarray, high: np.ndarray):
+        self.size = 1 << int(levels.size).bit_length()
+        self.nodes: Dict[int, List[int]] = {}
+        starts = np.searchsorted(levels, low, side="right") + self.size
+        stops = np.searchsorted(levels, high, side="right") + self.size
+        for i, (left, right) in enumerate(zip(starts.tolist(), stops.tolist())):
+            while left < right:
+                if left % 2:
+                    self.nodes.setdefault(left, []).append(i)
+                    left += 1
+                if right % 2:
+                    right -= 1
+                    self.nodes.setdefault(right, []).append(i)
+                left //= 2
+                right //= 2
+
+    def active(self, level: int) -> np.ndarray:
+        node = self.size + level
+        ids: List[int] = []
+        while node:
+            ids.extend(self.nodes.get(node, ()))
+            node //= 2
+        return np.asarray(ids, dtype=np.int64)
+
+
+def _em_simple_bore_slab(
+    triangles: np.ndarray, heights: np.ndarray, radii: np.ndarray, radial_dot: np.ndarray,
+    z: float, p1: np.ndarray, p2: np.ndarray,
+) -> bool:
+    """Prove a single unobstructed bore throughout a vertex-free z interval.
+
+    Between vertex events the same edges connect the slice segments. A strict
+    radial normal sign on every point of a triangle forces monotone azimuth.
+    A closed loop with that sign and one turn intersects each ray exactly once.
+    Check both turns on an already verified slice, and bound clearance over
+    the *whole* triangles. Folds, slots and ambiguous cases use exact queries.
+    """
+    r_max = radii.max(axis=1)
+    # n_h dot p_h is affine, |p_h| is convex. The extrema below therefore
+    # bound normal incidence and outer radius from below over the whole face.
+    inside = radial_dot.max(axis=1) < -np.maximum(1e-7, 1e-3 * r_max)
+    outside = radial_dot.min(axis=1) > 1e-3 * r_max
+    if not (np.all(inside | outside) and np.any(inside) and np.any(outside)):
+        return False
+    if radial_dot[outside].min() <= r_max[inside].max() + 1e-4 + 1e-7:
+        return False
+    # Require genuine shared indices even where topology checks welded a seam.
+    above = heights > z
+    crossed = above != np.roll(above, -1, axis=1)
+    ends = np.column_stack((triangles[crossed], np.roll(triangles, -1, axis=1)[crossed]))
+    _, counts = np.unique(np.sort(ends, axis=1), axis=0, return_counts=True)
+    if not np.all(counts == 2):
+        return False
+    cross = p1[:, 0] * p2[:, 1] - p1[:, 1] * p2[:, 0]
+    turns = np.arctan2(np.abs(cross), np.einsum("ij,ij->i", p1, p2))
+    return all(abs(float(turns[mask].sum()) - 2.0 * math.pi) < 1e-9 for mask in (inside, outside))
+
+
 def _em_slice_horizontal_plane_2d(
     vx_2d: np.ndarray,
     vy_2d: np.ndarray,
@@ -3290,8 +3411,7 @@ def _em_slice_horizontal_plane_2d(
     z_slice: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Cắt lưới tam giác theo mặt phẳng ngang z = z_slice trong tọa độ 2D bất biến quay quanh u_occ."""
-    above = crown_z > z_slice
-    fa = above[f_u]
+    fa = crown_z[f_u] > z_slice
     n_ab = fa.sum(axis=1)
     strad_idx = np.flatnonzero((n_ab == 1) | (n_ab == 2))
     if strad_idx.size == 0:
@@ -4506,7 +4626,7 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                 fn_unit[cmask] = -fn_unit[cmask]
 
     nz_f = fn_unit @ u_occ
-    nh_norm_f = np.sqrt(np.maximum(0.0, 1.0 - nz_f * nz_f))
+    nh_norm_f = np.linalg.norm(np.cross(fn_unit, u_occ), axis=1)
     nr_f = np.einsum("ij,ij->i", fn_unit, dc_f)
 
     # G01 & P2-1: Xác minh lòng trong intaglio bằng lát cắt ngang 2D liên tục 360° (0 điểm mù góc với mọi khe hẹp,
@@ -4537,15 +4657,22 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         z_scallop_ref = min(z_max_crown - max(1e-4, 1e-5 * mesh_scale), margin_z_max + max(1e-3, 1e-4 * mesh_scale))
         ax_hit_lo, ax_hit_hi = _em_precompute_axis_hit_intervals(vx_2d, vy_2d, crown_z, f_u)
 
-        # Bộ đệm lát cắt ngang theo từng cao độ duy nhất (tránh bùng nổ Fraction BVH & khép kín 100% khe < 15°)
-        slice_cache_buckets: Dict[int, List[Tuple[float, bool, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]]] = {}
+        height_index = _EmHeightIndex(z_verts_sorted, z_lo_f, z_hi_f)
+        radial_dot = np.einsum("ij,ikj->ik", fn_unit, h_v[f_u])
+        simple_slabs: set = set()
 
-        def _eval_z_slice(z_q: float) -> Tuple[bool, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
-            bkey = int(round(z_q * 1e6))
-            for bk in (bkey - 1, bkey, bkey + 1):
-                for cz, c_enc, c_slices in slice_cache_buckets.get(bk, ()):
-                    if abs(cz - z_q) <= 1e-9:
-                        return c_enc, c_slices
+        def _slice_at(z: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            level = int(np.searchsorted(z_verts_sorted, z, side="right"))
+            ids = height_index.active(level)
+            local, p1, p2, n2 = _em_slice_horizontal_plane_2d(
+                vx_2d, vy_2d, crown_z, f_u[ids], fn_nx2[ids], fn_ny2[ids], z
+            )
+            return ids[local], p1, p2, n2
+
+        def _eval_z_slice(
+            z_q: float,
+        ) -> Tuple[bool, bool, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+            """Return enclosure, proven radial clearance, and any slices needed for exact ray tests."""
             pos = int(np.searchsorted(z_verts_sorted, z_q))
             d_near = math.inf
             if pos < z_verts_sorted.size:
@@ -4553,8 +4680,16 @@ def evaluate_crown_emergence_profile_and_margin_fit(
             if pos > 0:
                 d_near = min(d_near, abs(z_q - float(z_verts_sorted[pos - 1])))
             if d_near >= 1e-8:
-                sl = _em_slice_horizontal_plane_2d(vx_2d, vy_2d, crown_z, f_u, fn_nx2, fn_ny2, z_q)
+                if pos in simple_slabs:
+                    return True, True, []
+                sl = _slice_at(z_q)
+                ids = sl[0]
                 enc_res = _em_slice_encloses_origin_bore(sl[1], sl[2], sl[3])
+                if enc_res and np.all(in_closed_comp[ids]) and _em_simple_bore_slab(
+                    f_u[ids], zf[ids], rf[ids], radial_dot[ids], z_q, sl[1], sl[2]
+                ):
+                    simple_slabs.add(pos)
+                    return True, True, []
                 res_slices = [sl]
             else:
                 # Tách cao độ an toàn khỏi mặt phẳng đỉnh đồng cao độ (bảo toàn bất biến SE(3) & fail-closed khe hở)
@@ -4567,20 +4702,19 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                 res_slices = []
                 enc_flags: List[bool] = []
                 if eps_up > 1e-9:
-                    sl_u = _em_slice_horizontal_plane_2d(vx_2d, vy_2d, crown_z, f_u, fn_nx2, fn_ny2, z_q + eps_up)
+                    sl_u = _slice_at(z_q + eps_up)
                     res_slices.append(sl_u)
                     enc_flags.append(_em_slice_encloses_origin_bore(sl_u[1], sl_u[2], sl_u[3]))
                 if eps_dn > 1e-9:
-                    sl_d = _em_slice_horizontal_plane_2d(vx_2d, vy_2d, crown_z, f_u, fn_nx2, fn_ny2, z_q - eps_dn)
+                    sl_d = _slice_at(z_q - eps_dn)
                     res_slices.append(sl_d)
                     enc_flags.append(_em_slice_encloses_origin_bore(sl_d[1], sl_d[2], sl_d[3]))
                 if not res_slices:
-                    sl_0 = _em_slice_horizontal_plane_2d(vx_2d, vy_2d, crown_z, f_u, fn_nx2, fn_ny2, z_q)
+                    sl_0 = _slice_at(z_q)
                     res_slices.append(sl_0)
                     enc_flags.append(_em_slice_encloses_origin_bore(sl_0[1], sl_0[2], sl_0[3]))
                 enc_res = all(enc_flags)
-            slice_cache_buckets.setdefault(bkey, []).append((z_q, enc_res, res_slices))
-            return enc_res, res_slices
+            return enc_res, False, res_slices
 
         scallop_enc_cached: Optional[bool] = None
         cand_idx = np.flatnonzero(inner_cand)
@@ -4601,16 +4735,27 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         dc_x2 = dc_f[cand_idx] @ e1_p
         dc_y2 = dc_f[cand_idx] @ e2_p
 
-        for loc_k, fi_c in enumerate(cand_idx.tolist()):
+        # Sorted queries share one slice per height. Keep only the current
+        # geometry, even when every inner face has a distinct centroid height.
+        last_z = -math.inf
+        for loc_k in ord_zc.tolist():
+            fi_c = int(cand_idx[loc_k])
             z_cur = float(z_rep_for_cand[loc_k])
-            axis_enclosed, cur_slices = _eval_z_slice(z_cur)
+            if z_cur != last_z:
+                last_z = z_cur
+                slice_enclosed, radial_clear, cur_slices = _eval_z_slice(z_cur)
+            if slice_enclosed and radial_clear:
+                # Both 360 degree coverage and radial clearance are proven.
+                inner_mask[fi_c] = True
+                continue
+            axis_enclosed = slice_enclosed
             if (
                 not axis_enclosed
                 and float(zc_f[fi_c]) <= margin_z_max + 1e-4
                 and z_scallop_ref > float(zc_f[fi_c])
             ):
                 if scallop_enc_cached is None:
-                    scallop_enc_cached, _ = _eval_z_slice(float(z_scallop_ref))
+                    scallop_enc_cached, _, _ = _eval_z_slice(float(z_scallop_ref))
                 if scallop_enc_cached:
                     z_a = float(zc_f[fi_c])
                     z_b = float(z_scallop_ref)
@@ -4779,8 +4924,9 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         d_v = np.zeros_like(h_v)
         d_v[valid_dv] = h_v[valid_dv] / r_v[valid_dv, None]
 
+        ann_support = _em_annulus_support_faces(v_u, f_u, fn_unit, ann_pool, adj_f1, adj_f2, mesh_scale)
         pool_idx = np.flatnonzero(ann_pool)
-        f_pool = f_u[pool_idx]
+        f_pool = ann_support[pool_idx]
         all_vdv = np.all(valid_dv[f_pool], axis=1)
         pool_idx = pool_idx[all_vdv]
         f_pool = f_pool[all_vdv]
@@ -4870,7 +5016,8 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                     )
 
             reach_idx = np.flatnonzero(reach_mask)
-            out_v_unique = np.unique(f_u[reach_idx][~f_in_v[reach_idx]])
+            support_v = np.unique(ann_support[reach_idx])
+            out_v_unique = support_v[~inner_v_mask[support_v]]
             out_v_unique = out_v_unique[valid_dv[out_v_unique]]
             out_rim_map: Dict[int, Tuple[float, float, bool, float]] = {}
             if out_v_unique.size > 0 and in_ea.shape[0] > 0:
@@ -4888,8 +5035,8 @@ def evaluate_crown_emergence_profile_and_margin_fit(
 
             ann_face_ok = np.zeros(n_faces, dtype=bool)
             for fi_a in reach_idx.tolist():
-                row_v = f_u[fi_a]
-                row_in = f_in_v[fi_a]
+                row_v = ann_support[fi_a]
+                row_in = inner_v_mask[row_v]
                 in_vs = row_v[row_in].tolist()
                 out_vs = row_v[~row_in].tolist()
                 z_in_max_local = max(float(crown_z[vi_k]) for vi_k in in_vs) if in_vs else -math.inf

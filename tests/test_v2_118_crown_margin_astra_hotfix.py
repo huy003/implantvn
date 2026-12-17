@@ -15,6 +15,7 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 import pytest
 
+import ivn.crown_bottom as crown_bottom
 from ivn.crown_bottom import (
     CrownBottomError,
     EmergenceProfileQC,
@@ -1423,7 +1424,7 @@ def test_audit_v2118r2_p1_1_staggered_multiring_scalloped_hollow_and_knife_edge_
     # (6) Knife-edge monotonicity preserved all the way through 89.0 & 89.5 deg (dr=0.08 & dr=1.0 + scalloped)
     for dr_val in (0.08, 1.0):
         prev_ang = -1.0
-        for th_k in (80.0, 85.0, 88.0, 89.0, 89.5):
+        for th_k in (80.0, 81.0, 82.0, 85.0, 88.0, 89.0, 89.5):
             vk, fk, mk = _build_knife_edge_hollow_cup(th_k, dr_mm=dr_val, n_theta=48)
             qck = _assert_origin_and_se3_match(vk, fk, mk, **kw)
             assert qck.status == "FAIL"
@@ -1433,12 +1434,66 @@ def test_audit_v2118r2_p1_1_staggered_multiring_scalloped_hollow_and_knife_edge_
             assert qck.max_emergence_angle_deg_measured == pytest.approx(th_k, abs=5e-3)
             prev_ang = qck.max_emergence_angle_deg_measured
 
-    for th_sc in (80.0, 85.0, 88.0, 89.5):
+    prev_ang = -1.0
+    for th_sc in (80.0, 81.0, 82.0, 85.0, 88.0, 89.0, 89.5):
         vs, fs, ms = _build_scalloped_knife_edge_cup(th_sc, dr_mm=0.08, n_theta=48, amp=0.5)
         qcs = _assert_origin_and_se3_match(vs, fs, ms, **kw)
         assert qcs.status == "FAIL"
         assert qcs.failure_reasons == ("emergence_angle_exceeds_max",)
         assert qcs.max_margin_gap_mm_measured < 1e-6
+        assert qcs.max_emergence_angle_deg_measured > prev_ang
+        prev_ang = qcs.max_emergence_angle_deg_measured
+
+
+def _refine_annulus(v, f, split):
+    """Retain the original surface, shared edges, winding and both rim polylines."""
+    verts = list(v)
+    faces = []
+    midpoints = {}
+
+    def midpoint(i, j):
+        edge = tuple(sorted((i, j)))
+        if edge not in midpoints:
+            midpoints[edge] = len(verts)
+            verts.append((v[i] + v[j]) * 0.5)
+        return midpoints[edge]
+
+    assert f[778].tolist() == [5, 245, 6]
+    for i, (a, b, c) in enumerate(f.tolist()):
+        if not (i == 778 if split == "single" else 768 <= i < 864):
+            faces.append([a, b, c])
+        elif split == "midpoints":
+            # Rotate the lone vertex on the opposite rim into position b.
+            if i % 2:
+                a, b, c = c, a, b
+            p, q = midpoint(a, b), midpoint(b, c)
+            faces.extend([[p, b, q], [a, p, q], [a, q, c]])
+        else:
+            k = len(verts)
+            verts.append(v[[a, b, c]].mean(axis=0))
+            faces.extend([[a, b, k], [b, c, k], [c, a, k]])
+    assert len(faces) == len(f) + (2 if split == "single" else 192)
+    return np.asarray(verts), np.asarray(faces)
+
+
+@pytest.mark.parametrize("mode", ["watertight_cup", "watertight_intaglio"])
+@pytest.mark.parametrize("stagger", [0.25, 0.5])
+@pytest.mark.parametrize("angle", [0.0, 20.0])
+def test_audit_v2118r3_coplanar_annulus_subdivision(mode, stagger, angle):
+    v, f, m = _build_staggered_scalloped_hollow(
+        stagger=stagger, mode=mode, cone_deg=angle, b=4.0 if angle == 0 else 2.0
+    )
+    kw = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+    base = evaluate_crown_emergence_profile_and_margin_fit(v, f, m, **kw)
+    assert base.status == "PASS"
+    for split in ("single", "centroids", "midpoints"):
+        vr, fr = _refine_annulus(v, f, split)
+        qc = _assert_origin_and_se3_match(vr, fr, m, **kw)
+        assert qc.status == "PASS", split
+        assert qc.max_emergence_angle_deg_measured == pytest.approx(angle, abs=1e-6)
+        assert qc.max_margin_gap_mm_measured < 1e-6
+        assert qc.n_emergence_samples == base.n_emergence_samples
+        assert abs(qc.mean_emergence_angle_deg_measured - base.mean_emergence_angle_deg_measured) < 1e-10
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1505,6 +1560,8 @@ def test_audit_v2118r2_p1_2_subdivided_axis_overhangs_never_flip_to_false_pass()
     assert qc90.status == "FAIL"
     assert qc90.failure_reasons == ("emergence_angle_exceeds_max",)
     assert qc90.max_emergence_angle_deg_measured == pytest.approx(90.0, abs=1e-6)
+    # Horizontal shelf contributes 90 degrees times its fraction of the active area.
+    assert abs(qc90.mean_emergence_angle_deg_measured - 5.121227115289461) < 1e-10
     assert qc90.max_margin_gap_mm_measured < 1e-6
 
 
@@ -1557,7 +1614,20 @@ def test_audit_v2118r2_p2_1_narrow_slot_blind_gap_closed_and_2304_face_speed():
         assert qc_sl.max_emergence_angle_deg_measured > 59.0
 
     # (2) 2,304-face hollow cup (n_theta=96, 5 axial strips, 960 inner faces) must finish well under 3.0s
-    n_th = 96
+    v_2304, f_2304, m_2304 = _six_level_cup(96)
+    assert int(f_2304.shape[0]) == 2304
+    t0 = time.perf_counter()
+    qc_2304 = _assert_origin_and_se3_match(
+        v_2304, f_2304, m_2304, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+    )
+    elapsed_both = time.perf_counter() - t0
+    assert qc_2304.status == "PASS"
+    assert qc_2304.max_emergence_angle_deg_measured < 1e-6
+    assert qc_2304.max_margin_gap_mm_measured < 1e-6
+    assert elapsed_both < 6.0  # < 3.0s per call (origin + SE(3) combined < 6.0s; was 28.63s per call!)
+
+
+def _six_level_cup(n_th):
     ths = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False)
     zs_o = np.linspace(0.5, 4.5, 6)
     zs_i = np.linspace(0.5, 3.5, 6)
@@ -1584,17 +1654,47 @@ def test_audit_v2118r2_p2_1_narrow_slot_blind_gap_closed_and_2304_face_speed():
         faces_b.append([i, ib + i, ib + j])
         faces_b.append([tco, 5 * n_th + i, 5 * n_th + j])
         faces_b.append([tci, ib + 5 * n_th + j, ib + 5 * n_th + i])
-    v_2304 = np.asarray(verts_b, dtype=np.float64)
-    f_2304 = np.asarray(faces_b, dtype=np.int64)
-    m_2304 = v_2304[:n_th].copy()
-    assert int(f_2304.shape[0]) == 2304
+    v = np.asarray(verts_b, dtype=np.float64)
+    return v, np.asarray(faces_b, dtype=np.int64), v[:n_th].copy()
 
-    t0 = time.perf_counter()
-    qc_2304 = _assert_origin_and_se3_match(
-        v_2304, f_2304, m_2304, **_em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
-    )
-    elapsed_both = time.perf_counter() - t0
-    assert qc_2304.status == "PASS"
-    assert qc_2304.max_emergence_angle_deg_measured < 1e-6
-    assert qc_2304.max_margin_gap_mm_measured < 1e-6
-    assert elapsed_both < 6.0  # < 3.0s per call (origin + SE(3) combined < 6.0s; was 28.63s per call!)
+
+def test_audit_v2118r3_height_index_half_open_spans():
+    levels = np.array([-1., 0., 0., 0.5, 1., 1., 2., 3.])
+    lo, hi = np.triu_indices(len(levels))
+    index = crown_bottom._EmHeightIndex(levels, levels[lo], levels[hi])
+    for z in np.arange(-1.25, 3.5, 0.25):
+        got = index.active(int(np.searchsorted(levels, z, side="right")))
+        expected = np.flatnonzero((levels[lo] <= z) & (z < levels[hi]))
+        np.testing.assert_array_equal(np.sort(got), expected)
+
+
+@pytest.mark.parametrize("n", [20, 40, 80, 96])
+def test_audit_v2118r3_irregular_ring_slice_work(monkeypatch, n):
+    v, f, m = _six_level_cup(n)
+    v[7*n:11*n, 2] += np.random.default_rng(118).uniform(-0.01, 0.01, 4*n)
+    kw = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
+    slice_sizes, ray_sizes = [], []
+    slice_plane = crown_bottom._em_slice_horizontal_plane_2d
+    radial = crown_bottom._em_slice_check_radial_inner_face
+
+    def count_slice(*args):
+        slice_sizes.append(len(args[3]))
+        return slice_plane(*args)
+
+    def count_ray(*args):
+        ray_sizes.append(len(args[5]))
+        return radial(*args)
+
+    monkeypatch.setattr(crown_bottom, "_em_slice_horizontal_plane_2d", count_slice)
+    monkeypatch.setattr(crown_bottom, "_em_slice_check_radial_inner_face", count_ray)
+    qc = _assert_origin_and_se3_match(v, f, m, **kw)
+    assert qc.status == "PASS"
+    assert qc.max_emergence_angle_deg_measured < 1e-6
+    assert qc.max_margin_gap_mm_measured < 1e-6
+    # At most four intersected triangles per azimuth and a bounded number
+    # of distinct vertex-free intervals, despite 10*n different query heights.
+    assert slice_sizes and max(slice_sizes) <= 4*n
+    assert sum(slice_sizes) + sum(ray_sizes) <= 2 * 10 * 4*n
+    if n == 20:
+        monkeypatch.setattr(crown_bottom, "_em_simple_bore_slab", lambda *args: False)
+        assert evaluate_crown_emergence_profile_and_margin_fit(v, f, m, **kw) == qc
