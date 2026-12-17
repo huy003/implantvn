@@ -22,6 +22,7 @@ for _p in (str(_REPO_ROOT), str(_EXT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from ivn.frames import assert_rigid  # noqa: E402
 import ivn.phi_f06_guard as guard_mod  # noqa: E402
 from ivn.placement_deviation_qc import (  # noqa: E402
     ImplantPlacementPairSpec,
@@ -59,6 +60,17 @@ def _default_thresholds(**overrides: float) -> PlacementDeviationThresholds:
     return PlacementDeviationThresholds(**base)
 
 
+def _indexed_pair() -> ImplantPlacementPairSpec:
+    return ImplantPlacementPairSpec(
+        "SITE-36", (0, 0, 0), (0, 0, 10), (0, 0, 0), (0, 0, 10), (1, 0, 0), (1, 0, 0), 6
+    )
+
+
+def _disable_core_validators(monkeypatch: pytest.MonkeyPatch) -> None:
+    for cls in (PlacementDeviationQC, SitePlacementDeviation, ImplantPlacementPairSpec, PlacementDeviationThresholds):
+        monkeypatch.setattr(cls, "validate", lambda self: None)
+
+
 def _rot_axis_angle(axis: np.ndarray, deg: float) -> np.ndarray:
     a = np.asarray(axis, dtype=np.float64)
     a = a / float(np.linalg.norm(a))
@@ -79,6 +91,10 @@ def _se3_rotation(seed: int) -> np.ndarray:
 
 
 def _transform_pair(pair: ImplantPlacementPairSpec, rot: np.ndarray, trans: np.ndarray) -> ImplantPlacementPairSpec:
+    transform = np.eye(4)
+    transform[:3, :3] = rot
+    transform[:3, 3] = trans
+    assert_rigid(transform)
     p_cor = tuple((rot @ np.asarray(pair.planned_coronal_lps) + trans).tolist())
     p_ap = tuple((rot @ np.asarray(pair.planned_apical_lps) + trans).tolist())
     a_cor = tuple((rot @ np.asarray(pair.actual_coronal_lps) + trans).tolist())
@@ -227,7 +243,7 @@ def test_angular_tilt_and_180_deg_upside_down_flip_fail() -> None:
     assert qc_t.max_angular_deviation_deg == pytest.approx(7.5, abs=1e-11)
     assert qc_t.failure_reasons == ("ANGULAR_AXIS_DEVIATION_EXCEEDED",)
 
-    # 180-degree flipped implant with index dirs -> angular == 180.0 deg & SO(3)-invariant clocking.
+    # 180-degree flipped implant with index dirs -> angular == 180.0 deg and indeterminate clocking.
     p_flip = ImplantPlacementPairSpec(
         site_id="SITE-FLIP",
         planned_coronal_lps=(0.0, 0.0, 10.0),
@@ -240,9 +256,10 @@ def test_angular_tilt_and_180_deg_upside_down_flip_fail() -> None:
     )
     qc_f = evaluate_placement_deviation_qc((p_flip,), thresholds=_default_thresholds())
     assert qc_f.max_angular_deviation_deg == pytest.approx(180.0, abs=1e-11)
-    assert qc_f.max_clocking_roll_deg == pytest.approx(20.0, abs=1e-11)
+    assert qc_f.status == "FAIL"
+    assert qc_f.max_clocking_roll_deg is None
     assert "ANGULAR_AXIS_DEVIATION_EXCEEDED" in qc_f.failure_reasons
-    assert "INDEX_CLOCKING_ROLL_EXCEEDED" in qc_f.failure_reasons
+    assert "INDEX_CLOCKING_ROLL_EXCEEDED" not in qc_f.failure_reasons
 
 
 def test_periodic_clocking_roll_internal_hex_60_deg_pass_and_25_deg_fail_under_3d_tilt() -> None:
@@ -374,6 +391,8 @@ def test_se3_1000mm_16x_invariance_permutation_and_exact_boundary() -> None:
         planned_apical_lps=(-10.0, -1.0, 2.0),
         actual_coronal_lps=(-10.2, -1.0, 11.7),
         actual_apical_lps=(-10.2, -1.0, 1.7),
+        planned_index_dir_lps=(1, 0, 0),
+        actual_index_dir_lps=(1, 0, 0),
     )
     thr = _default_thresholds()
     ref = evaluate_placement_deviation_qc((p1, p2), thresholds=thr)
@@ -483,16 +502,20 @@ def test_1e200_1e_320_norm_safety_and_input_hardening() -> None:
     with pytest.raises(PlacementDeviationQCError):
         evaluate_placement_deviation_qc((), thresholds=_default_thresholds())
 
-    # NFC vs NFD and NFKC (fullwidth digit) duplicate site_id rejection.
+    # NFC vs NFD and NFKC duplicate site_id rejection.
     s_nfc = ImplantPlacementPairSpec(unicodedata.normalize("NFC", "Hàm_36"), (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
     s_nfd = ImplantPlacementPairSpec(unicodedata.normalize("NFD", "Hàm_36"), (10, 0, 10), (10, 0, 0), (10, 0, 10), (10, 0, 0))
     with pytest.raises(PlacementDeviationQCError):
         evaluate_placement_deviation_qc((s_nfc, s_nfd), thresholds=_default_thresholds())
 
     s_asc = ImplantPlacementPairSpec("SITE1", (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
-    s_fw = ImplantPlacementPairSpec("SITE\uff11", (10, 0, 10), (10, 0, 0), (10, 0, 10), (10, 0, 0))
-    with pytest.raises(PlacementDeviationQCError):
-        evaluate_placement_deviation_qc((s_asc, s_fw), thresholds=_default_thresholds())
+    with pytest.raises(PlacementDeviationQCError, match="FORBIDDEN_UNICODE_CATEGORY") as exc:
+        replace(s_asc, site_id="SITE\uff11")
+    assert "SITE" not in repr(exc.value)
+    for collision in ("ＳＩＴＥ1", "SITE¹"):
+        s_nfkc = replace(s_asc, site_id=collision)
+        with pytest.raises(PlacementDeviationQCError, match="duplicate site_id"):
+            evaluate_placement_deviation_qc((s_asc, s_nfkc), thresholds=_default_thresholds())
 
 
 # ---------------------------------------------------------------------------
@@ -517,7 +540,7 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
         placement_deviation_diagnostics(forged_pass)
 
     # Forged site metric altered away from persisted spec (even if status & aggregates were also rewritten!).
-    p_ok = ImplantPlacementPairSpec("SITE-36", (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
+    p_ok = _indexed_pair()
     qc_ok = evaluate_placement_deviation_qc((p_ok,), thresholds=_default_thresholds())
     tampered_site = replace(qc_ok.site_results[0])
     object.__setattr__(tampered_site, "coronal_3d_mm", 0.25)
@@ -530,10 +553,7 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
         PlacementDeviationQC.validate(tampered_qc)
 
     # Monkeypatching ALL .validate() methods, json.dumps, and ivn.phi_f06_guard cannot bypass step wrapper!
-    monkeypatch.setattr(PlacementDeviationQC, "validate", lambda self: None)
-    monkeypatch.setattr(SitePlacementDeviation, "validate", lambda self: None)
-    monkeypatch.setattr(ImplantPlacementPairSpec, "validate", lambda self: None)
-    monkeypatch.setattr(PlacementDeviationThresholds, "validate", lambda self: None)
+    _disable_core_validators(monkeypatch)
     monkeypatch.setattr(json, "dumps", lambda *a, **kw: "{}")
     monkeypatch.setattr(guard_mod, "validate_clean_identifier", lambda v, **kw: v)
     with pytest.raises(PlacementDeviationStepError):
@@ -590,6 +610,12 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
 @pytest.mark.parametrize(
     ("bad_id", "secret"),
     [
+        ("DICOM (0x0010,0x0020)=TEST", "TEST"),
+        ("0X0010|0020=TEST", "TEST"),
+        ("0010_0X0020=TEST", "TEST"),
+        ("0x00100x0020=TEST", "TEST"),
+        ("0x00100020=TEST", "TEST"),
+        ("0-x0010 : 0-x0020=TEST", "TEST"),
         ("PatientName:NguyenVanA", "NguyenVanA"),
         ("PatientBirthDate=19850412", "19850412"),
         ("AccessionNumber-99887", "99887"),
@@ -614,10 +640,10 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
     ],
 )
 def test_phi_dicom_f06_zero_echo_rejection(bad_id: str, secret: str) -> None:
-    """All 21 PHI/DICOM/F06/homoglyph payloads rejected with ZERO echo across site_id, case_id, and case_tag."""
+    """All PHI/DICOM/F06/homoglyph payloads rejected with ZERO echo across site_id, case_id, and case_tag."""
     with pytest.raises(PlacementDeviationQCError) as e_site:
         ImplantPlacementPairSpec(bad_id, (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
-    p_ok = ImplantPlacementPairSpec("SITE-36", (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
+    p_ok = _indexed_pair()
     with pytest.raises(PlacementDeviationQCError) as e_case:
         evaluate_placement_deviation_qc((p_ok,), thresholds=_default_thresholds(), case_id=bad_id)
     qc_ok = evaluate_placement_deviation_qc((p_ok,), thresholds=_default_thresholds())
@@ -634,7 +660,7 @@ def test_phi_dicom_f06_zero_echo_rejection(bad_id: str, secret: str) -> None:
 def test_clean_vietnamese_and_dental_labels_pass() -> None:
     """Clean Vietnamese ('Hàm dưới: răng 46', 'huấn_luyện_mô_hình') and technical IDs PASS."""
     for clean_id in ("Hàm dưới: răng 46", "huấn_luyện_mô_hình", "DEV-46", "IMP-46", "QUAD_1", "thu_nghiem_1"):
-        p = ImplantPlacementPairSpec(clean_id, (0, 0, 10), (0, 0, 0), (0, 0, 10), (0, 0, 0))
+        p = replace(_indexed_pair(), site_id=clean_id)
         qc = evaluate_placement_deviation_qc((p,), thresholds=_default_thresholds(), case_id=clean_id)
         assert qc.status == "PASS"
         diag = placement_deviation_diagnostics(qc, case_tag=clean_id)
@@ -702,3 +728,179 @@ def test_real_lower_and_real_upper_placement_deviation_smoke(case_key: str) -> N
     assert diag["status"] == "PASS"
     assert diag["phi_free"] is True
     assert json.loads(json.dumps(diag, allow_nan=False)) == diag
+
+
+@pytest.mark.parametrize("h", [0.0, 1e-6, 1e-5, 1.00005e-5])
+@pytest.mark.parametrize("moved", [False, True])
+def test_near_antiparallel_shortest_rotation(h, moved, monkeypatch):
+    pair = replace(_indexed_pair(), actual_apical_lps=(h, h, -10))
+    if moved:
+        pair = _transform_pair(pair, _rot_axis_angle(np.array([1, 0, 0]), 7), np.array([1000, 0, 0]))
+    limits = PlacementDeviationThresholds(30, 30, 30, 30, 30, 30, 180, 5, 30)
+    qc = evaluate_placement_deviation_qc([pair], thresholds=limits)
+    _disable_core_validators(monkeypatch)
+    diag = placement_deviation_diagnostics(qc)
+    assert diag["passed"] is qc.passed is False
+    assert diag["failure_reasons"] == list(qc.failure_reasons)
+    if h == 0:
+        assert diag["status"] == qc.status == "UNKNOWN"
+        assert qc.failure_reasons == ("CLOCKING_TRANSPORT_AMBIGUOUS",)
+        assert diag["sites"][0]["clocking_roll_deg"] is qc.max_clocking_roll_deg is None
+        assert diag["n_clocking_evaluated_sites"] == qc.n_clocking_evaluated_sites == 0
+    else:
+        length = math.sqrt(100 + 2 * h**2)
+        cosine = h**2 / (length * (length + 10) * math.sqrt(1 - (h / length)**2))
+        expected = math.degrees(math.acos(cosine)) - 60
+        # The translated x coordinate loses a few digits of the small h offset.
+        tol = 1e-5 if moved else 1e-11
+        assert diag["status"] == qc.status == "FAIL"
+        assert qc.failure_reasons == ("INDEX_CLOCKING_ROLL_EXCEEDED",)
+        assert qc.max_clocking_roll_deg == pytest.approx(expected, abs=tol)
+        assert diag["sites"][0]["clocking_roll_deg"] == pytest.approx(expected, abs=tol)
+
+
+@pytest.mark.parametrize("fold", [1, 6])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_incomplete_clocking_cannot_pass(fold, mixed, monkeypatch):
+    measured = _indexed_pair()
+    missing = replace(measured, site_id="S", symmetry_fold=fold, planned_index_dir_lps=None, actual_index_dir_lps=None)
+    qc = evaluate_placement_deviation_qc([missing, measured] if mixed else [missing], thresholds=_default_thresholds())
+    assert qc.n_clocking_evaluated_sites == int(mixed)
+    assert qc.max_clocking_roll_deg == (0.0 if mixed else None)
+    assert qc.status == "UNKNOWN" and qc.passed is False
+    assert qc.failure_reasons == ("CLOCKING_INDEX_MISSING",)
+    _disable_core_validators(monkeypatch)
+    diag = placement_deviation_diagnostics(qc)
+    assert diag["status"] == "UNKNOWN" and diag["passed"] is False
+    assert diag["failure_reasons"] == ["CLOCKING_INDEX_MISSING"]
+    vars(qc).update(status="PASS", passed=True, failure_reasons=())
+    with pytest.raises(PlacementDeviationStepError):
+        placement_deviation_diagnostics(qc)
+
+
+def test_hard_failure_precedes_incomplete_clocking():
+    missing = replace(_indexed_pair(), site_id="S", planned_index_dir_lps=None, actual_index_dir_lps=None)
+    flipped = replace(_indexed_pair(), actual_apical_lps=(0, 0, -10))
+    limits = _default_thresholds(max_angular_deviation_deg=180, max_apical_3d_mm=30)
+    unknown = evaluate_placement_deviation_qc([missing, flipped], thresholds=limits)
+    assert unknown.failure_reasons == ("CLOCKING_INDEX_MISSING", "CLOCKING_TRANSPORT_AMBIGUOUS")
+    assert placement_deviation_diagnostics(unknown)["status"] == unknown.status == "UNKNOWN"
+    failed = evaluate_placement_deviation_qc([missing, flipped], thresholds=replace(limits, max_angular_deviation_deg=4))
+    assert failed.failure_reasons == ("ANGULAR_AXIS_DEVIATION_EXCEEDED",)
+    assert placement_deviation_diagnostics(failed)["status"] == failed.status == "FAIL"
+
+
+def test_recompute_cutoff_from_geometry(monkeypatch):
+    x = 1.0000000015
+    pair = replace(_indexed_pair(), actual_coronal_lps=(x, 0, 0), actual_apical_lps=(x, 0, 10))
+    qc = evaluate_placement_deviation_qc([pair], thresholds=_default_thresholds(max_coronal_lateral_mm=2))
+    assert qc.failure_reasons == ("CORONAL_3D_DEVIATION_EXCEEDED",)
+    vars(qc.site_results[0])["coronal_3d_mm"] = 1.0000000008
+    vars(qc).update(status="PASS", passed=True, failure_reasons=())
+    with pytest.raises(PlacementDeviationQCError):
+        qc.validate()
+    _disable_core_validators(monkeypatch)
+    with pytest.raises(PlacementDeviationStepError):
+        placement_deviation_diagnostics(qc)
+
+
+@pytest.mark.parametrize("dtype", ["datetime64[ns]", "timedelta64[ns]", "bool", "object", "complex128", "U", "S"])
+def test_reject_nonnumeric_arrays_before_unboxing(dtype, monkeypatch):
+    pair = _indexed_pair()
+    value = np.array(6, dtype=dtype)
+    with pytest.raises(PlacementDeviationQCError):
+        replace(_default_thresholds(), max_clocking_roll_deg=np.array(30, dtype=dtype))
+    with pytest.raises(PlacementDeviationQCError):
+        replace(pair, symmetry_fold=value)
+    with pytest.raises(PlacementDeviationQCError):
+        replace(pair, actual_apical_lps=(0, 0, value))
+    with pytest.raises(PlacementDeviationQCError):
+        replace(pair, actual_index_dir_lps=np.array([1, 0, 0], dtype=dtype))
+    qc = evaluate_placement_deviation_qc([pair], thresholds=_default_thresholds())
+    _disable_core_validators(monkeypatch)
+    for target, name, bad in (
+        (qc.thresholds, "max_clocking_roll_deg", np.array(10, dtype=dtype)),
+        (pair, "symmetry_fold", value),
+        (pair, "actual_apical_lps", (0.0, 0.0, np.array(10, dtype=dtype))),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(vars(target), name, bad)
+            with pytest.raises(PlacementDeviationStepError):
+                placement_deviation_diagnostics(qc)
+
+
+def test_only_plain_vector_containers_and_zero_echo_extraction():
+    class Broken:
+        def __iter__(self):
+            raise ValueError("PatientID:TEST")
+
+    pair = _indexed_pair()
+    for bad in (UserList([1, 0, 0]), deque([1, 0, 0]), Broken(), iter([1, 0, 0])):
+        for field in ("actual_coronal_lps", "planned_index_dir_lps"):
+            with pytest.raises(PlacementDeviationQCError) as exc:
+                replace(pair, **{field: bad})
+            assert "TEST" not in repr(exc.value)
+    with pytest.raises(PlacementDeviationQCError) as exc:
+        evaluate_placement_deviation_qc(Broken(), thresholds=_default_thresholds())
+    assert "TEST" not in repr(exc.value) and exc.value.__suppress_context__
+    assert replace(pair, actual_apical_lps=np.array([0, 0, 10]), symmetry_fold=np.array(6),
+                   planned_index_dir_lps=[np.array(1.0), 0, 0]) == pair
+
+
+def test_active_graph_schema_owner_and_descriptor_identity(monkeypatch):
+    class EvilStr(str):
+        pass
+
+    class SubGraph(ReviewGraph):
+        pass
+
+    qc = evaluate_placement_deviation_qc([_indexed_pair()], thresholds=_default_thresholds())
+    graph = ReviewGraph()
+    log = graph.log
+    events = graph._events
+    assert placement_deviation_diagnostics(qc, review_graph=graph)["review_graph"]["attached"]
+    assert graph.log is log and graph._events is events and not log and not events
+    legacy = ReviewGraph()
+    legacy.__dict__ = {"a": {}, "log": []}
+    for bad in (legacy, SubGraph()):
+        with pytest.raises(PlacementDeviationStepError):
+            placement_deviation_diagnostics(qc, review_graph=bad)
+    for key, value in (
+        ("log", []), ("_events", ()), ("_events", [{EvilStr("op"): "x"}]),
+        ("_log_entries", []), ("_log_entries", ReviewGraph().log),
+        ("a", {EvilStr("implant"): Artifact("implant", "implant")}),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(vars(graph), key, value)
+            with pytest.raises(PlacementDeviationStepError):
+                placement_deviation_diagnostics(qc, review_graph=graph)
+
+    forged_owner = ReviewGraph()
+    forged_owner.log.__dict__ = {EvilStr("_owner"): forged_owner}
+    with pytest.raises(PlacementDeviationStepError):
+        placement_deviation_diagnostics(qc, review_graph=forged_owner)
+
+    def forbidden_getter(self):
+        raise AssertionError("substituted property was called")
+
+    for descriptor in (None, property(forbidden_getter)):
+        with monkeypatch.context() as patch:
+            if descriptor is None:
+                patch.delattr(ReviewGraph, "log")
+            else:
+                patch.setattr(ReviewGraph, "log", descriptor)
+            with pytest.raises(PlacementDeviationStepError):
+                placement_deviation_diagnostics(qc, review_graph=graph)
+
+
+def test_diagnostics_reject_forged_hex_tags_without_core_validators(monkeypatch):
+    pair = _indexed_pair()
+    qc = evaluate_placement_deviation_qc([pair], thresholds=_default_thresholds())
+    _disable_core_validators(monkeypatch)
+    for field in ("site_id", "case_id"):
+        with monkeypatch.context() as patch:
+            for obj in ((pair, qc.site_results[0]) if field == "site_id" else (qc,)):
+                patch.setitem(vars(obj), field, "(0x0010,0x0020)=TEST")
+            with pytest.raises(PlacementDeviationStepError) as exc:
+                placement_deviation_diagnostics(qc)
+            assert "TEST" not in repr(exc.value)

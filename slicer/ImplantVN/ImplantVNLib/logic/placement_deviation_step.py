@@ -10,7 +10,7 @@ Security & governance invariants:
   independently recomputes EVERY per-site kinematic metric directly from persisted
   ``ImplantPlacementPairSpec`` coordinates, every cohort ``mean``/``rms``/``max``,
   NFC/NFD/NFKC site-ID uniqueness, and canonical failure codes without trusting ``.validate()``.
-- Reuses canonical ``ivn.phi_f06_guard`` directly (zero duplicated PHI / DICOM / F06 regexes)
+- Reuses the placement identifier check and canonical ``ivn.phi_f06_guard`` payload checks
   with strict zero-echo failure semantics and ``allow_nan=False`` JSON serialization.
 - Python 3.9+ AST clean (``from __future__ import annotations``).
 """
@@ -24,7 +24,6 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
-    validate_clean_identifier,
     validate_clean_nested_payload,
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
@@ -38,7 +37,9 @@ from ivn.placement_deviation_qc import (
     PlacementDeviationQCError as _QC_ERROR_CLS,
     PlacementDeviationThresholds as _THR_CLS,
     SitePlacementDeviation as _SITE_CLS,
+    _validate_placement_identifier as _VALIDATE_CLEAN_ID,
 )
+from ivn import review as _review
 from ivn.review import Artifact as _ARTIFACT_CLS, ReviewGraph as _REVIEW_GRAPH_CLS
 
 __all__ = [
@@ -57,7 +58,6 @@ _FMOD = _math_mod.fmod
 _FSUM = _math_mod.fsum
 _NORMALIZE = _unicodedata_mod.normalize
 
-_VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
@@ -67,12 +67,18 @@ _THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
 _SITE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_SITE_CLS))
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
 
+_GRAPH_FIELDS = frozenset(_REVIEW_GRAPH_CLS().__dict__.keys())
+_LOG_PROPERTY = _REVIEW_GRAPH_CLS.__dict__.get("log")
+_OWNED_LOG = "_log_entries" in _GRAPH_FIELDS
+_LOG_TYPE = getattr(_review, "_AuditLogList", None) if _OWNED_LOG else list
+
 _MAX_SITES: int = 256
 _MAX_COORD_MM: float = 1e9
 _MAX_METRIC_MM: float = 1e9
 _MIN_IMPLANT_LEN_MM: float = 1e-6
 _UNIT_NORM_TOL: float = 1e-6
 _ORTHO_TOL: float = 1e-6
+_CROSS_EPS = 1e-12  # Unit axes, numerical resolution of the rotation plane.
 _BOUNDARY_REL_TOL: float = 1e-9
 _METRIC_MATCH_REL_TOL: float = 1e-9
 
@@ -213,6 +219,8 @@ def _recompute_site_from_raw_spec(raw_spec: Dict[str, Any], label: str) -> Tuple
 
     clocking_deg: Optional[float] = None
     dot_u = _dot3(u_plan, u_act)
+    cross_u = _cross3(u_plan, u_act)
+    sin_u = _scaled_norm3(*cross_u)
     if p_idx_raw is not None and a_idx_raw is not None:
         idx_p = _exact_vec3(p_idx_raw, f"{label}.planned_index_dir_lps", max_abs=2.0)
         idx_a = _exact_vec3(a_idx_raw, f"{label}.actual_index_dir_lps", max_abs=2.0)
@@ -220,22 +228,23 @@ def _recompute_site_from_raw_spec(raw_spec: Dict[str, Any], label: str) -> Tuple
             raise PlacementDeviationStepError(f"{label}: index direction not unit length")
         if abs(_dot3(idx_p, u_plan)) > _ORTHO_TOL or abs(_dot3(idx_a, u_act)) > _ORTHO_TOL:
             raise PlacementDeviationStepError(f"{label}: index direction not orthogonal to axis")
-        if 1.0 + dot_u > 1e-12:
-            scale = _dot3(u_act, idx_p) / (1.0 + dot_u)
-            tx = idx_p[0] - scale * (u_plan[0] + u_act[0])
-            ty = idx_p[1] - scale * (u_plan[1] + u_act[1])
-            tz = idx_p[2] - scale * (u_plan[2] + u_act[2])
-        else:
-            p_dot = _dot3(idx_p, u_act)
-            tx = idx_p[0] - p_dot * u_act[0]
-            ty = idx_p[1] - p_dot * u_act[1]
-            tz = idx_p[2] - p_dot * u_act[2]
-        idx_trans = _normalize_scaled(tx, ty, tz, f"{label}.transported_index_dir")
-        raw_roll = _DEGREES(_ATAN2(_scaled_norm3(*_cross3(idx_trans, idx_a)), _dot3(idx_trans, idx_a)))
-        period = 360.0 / float(fold)
-        rem = _FMOD(abs(raw_roll), period)
-        folded = min(rem, period - rem)
-        clocking_deg = 0.0 if folded <= 1e-13 else folded
+        # Rodrigues about the unit cross product avoids division by 1 + cos
+        # near 180 degrees. Only parallel axes have a unique zero-tilt limit.
+        idx_trans = None
+        if sin_u > _CROSS_EPS:
+            axis = tuple(v / sin_u for v in cross_u)
+            tangent = _cross3(axis, idx_p)
+            axial = (1.0 - dot_u) * _dot3(axis, idx_p)
+            rotated = tuple(dot_u * idx_p[i] + sin_u * tangent[i] + axial * axis[i] for i in range(3))
+            idx_trans = _normalize_scaled(*rotated, f"{label}.transported_index_dir")
+        elif dot_u > 0.0:
+            idx_trans = idx_p
+        if idx_trans is not None:
+            raw_roll = _DEGREES(_ATAN2(_scaled_norm3(*_cross3(idx_trans, idx_a)), _dot3(idx_trans, idx_a)))
+            period = 360.0 / float(fold)
+            rem = _FMOD(abs(raw_roll), period)
+            folded = min(rem, period - rem)
+            clocking_deg = 0.0 if folded <= 1e-13 else folded
 
     d_cor = _sub3(a_cor, p_cor)
     cor_3d = _scaled_norm3(*d_cor)
@@ -258,7 +267,7 @@ def _recompute_site_from_raw_spec(raw_spec: Dict[str, Any], label: str) -> Tuple
         d_ap[2] - dot_ap_u * u_plan[2],
     )
 
-    ang_deg = _DEGREES(_ATAN2(_scaled_norm3(*_cross3(u_plan, u_act)), dot_u))
+    ang_deg = _DEGREES(_ATAN2(sin_u, dot_u))
     len_disc = abs(len_a - len_p)
     return (
         sid, fold,
@@ -280,12 +289,30 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise PlacementDeviationStepError("review_graph: malformed ReviewGraph state") from None
     if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict.keys()):
         raise PlacementDeviationStepError("review_graph: invalid ReviewGraph __dict__")
-    if "a" not in rg_dict or "log" not in rg_dict:
-        raise PlacementDeviationStepError("review_graph: missing required attributes")
+    if rg_dict.keys() != _GRAPH_FIELDS:
+        raise PlacementDeviationStepError("review_graph: unexpected ReviewGraph schema")
+    # Inspect storage directly. Never invoke a substituted log getter.
+    if _REVIEW_GRAPH_CLS.__dict__.get("log") is not _LOG_PROPERTY or (
+        _OWNED_LOG and type(_LOG_PROPERTY) is not property
+    ):
+        raise PlacementDeviationStepError("review_graph: invalid log descriptor")
     artifacts = rg_dict["a"]
-    log_entries = rg_dict["log"]
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    log_entries = rg_dict["_log_entries" if _OWNED_LOG else "log"]
+    if type(artifacts) is not dict or type(log_entries) is not _LOG_TYPE:
         raise PlacementDeviationStepError("review_graph: malformed ReviewGraph containers")
+    if _OWNED_LOG:
+        log_state = vars(log_entries)
+        if type(log_state) is not dict or any(type(k) is not str for k in log_state):
+            raise PlacementDeviationStepError("review_graph: invalid audit log state")
+        if getattr(log_entries, "_owner", None) is not review_graph:
+            raise PlacementDeviationStepError("review_graph: invalid audit log owner")
+    events = rg_dict.get("_events", [])
+    if type(events) is not list:
+        raise PlacementDeviationStepError("review_graph: invalid event storage")
+    for records in (events, log_entries):
+        for record in records:
+            if type(record) is not dict or any(type(key) is not str for key in record):
+                raise PlacementDeviationStepError("review_graph: malformed audit record")
     for k_art, art_obj in artifacts.items():
         if type(k_art) is not str or type(art_obj) is not _ARTIFACT_CLS:
             raise PlacementDeviationStepError("review_graph: invalid Artifact entry")
@@ -390,6 +417,7 @@ def placement_deviation_diagnostics(
     clk_l: List[float] = []
     ld_l: List[float] = []
     sites_payload: List[Dict[str, Any]] = []
+    missing_index = ambiguous_transport = False
 
     for idx, s_obj in enumerate(site_items):
         lbl = f"site_results[{idx}]"
@@ -435,6 +463,10 @@ def placement_deviation_diagnostics(
 
         clk_raw = raw_s["clocking_roll_deg"]
         if exp_clk is None:
+            if raw_spec["planned_index_dir_lps"] is None:
+                missing_index = True
+            else:
+                ambiguous_transport = True
             if clk_raw is not None:
                 raise PlacementDeviationStepError(f"{lbl}.clocking_roll_deg: must be None")
         else:
@@ -547,9 +579,16 @@ def placement_deviation_diagnostics(
     if max(ld_l) > thr_ld + _boundary_tol(thr_ld):
         exp_reasons_list.append("IMPLANT_LENGTH_DISCREPANCY_EXCEEDED")
 
+    if exp_reasons_list:
+        exp_status = "FAIL"
+    else:
+        if missing_index:
+            exp_reasons_list.append("CLOCKING_INDEX_MISSING")
+        if ambiguous_transport:
+            exp_reasons_list.append("CLOCKING_TRANSPORT_AMBIGUOUS")
+        exp_status = "UNKNOWN" if exp_reasons_list else "PASS"
     exp_reasons = tuple(exp_reasons_list)
-    exp_passed = len(exp_reasons) == 0
-    exp_status = "PASS" if exp_passed else "FAIL"
+    exp_passed = exp_status == "PASS"
 
     passed_v = raw_qc["passed"]
     status_v = raw_qc["status"]

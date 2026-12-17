@@ -4,15 +4,17 @@ Vertical Depth Error & Anti-Rotation Clocking-Roll QC (BSP-M8-05).
 RESEARCH ONLY — NOT FOR CLINICAL USE.
 
 Design & governance invariants:
-- Pure 3-D rigid-body kinematics in LPS (mm) with exact SE(3) 1000 mm invariance (< 1e-11),
-  site-permutation invariance, and scale-aware ULP boundary tolerance ``1e-9 * max(1.0, abs(thr))``.
+- Rigid-body kinematics in CBCT_LPS (mm), independent of site order. Each upper
+  limit includes a numerical tolerance of ``1e-9 * max(1.0, abs(limit))``.
+  Translating endpoints can round their differences. At the outer edge of that
+  tolerance, even a one-ULP change can move a measurement across the cutoff.
 - ZERO hardcoded clinical or vendor accuracy tolerances: all 9 thresholds are mandatory
   explicit caller inputs via :class:`PlacementDeviationThresholds`.
-- Exact Rodrigues geodesic parallel transport for anti-rotation clocking roll modulo
-  ``360° / symmetry_fold`` (supporting ``symmetry_fold in {1, 2, 3, 4, 6, 8}``), singularity-free
-  at ``0°`` and strictly SO(3)-invariant even at ``180°``.
-- Reuses canonical ``ivn.phi_f06_guard`` directly via module-load immutable bindings
-  (zero duplicated PHI / DICOM / F06 regexes, strict zero-echo errors).
+- Rodrigues transport along the shortest rotation, modulo ``360° / symmetry_fold``.
+  Near opposite axes, rounding in the cross product can affect the rotation axis.
+  Missing indices or unresolved antiparallel transport leave roll unmeasured
+  and status UNKNOWN unless a measured deviation already warrants FAIL.
+- Canonical PHI/F06 screening plus a local hexadecimal DICOM tag check.
 - Scaled-norm safe on ``1e200`` and subnormal ``1e-320`` vectors; recursively rejects
   ``bool`` / ``np.bool_`` / ``UserList`` / ``deque`` / ``10**400`` / ``NaN`` / ``Inf`` /
   subclassed scalars & strings; rejects NFC/NFD/NFKC duplicate ``site_id``.
@@ -23,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as _dc_fields
 import math as _math_mod
+import re
 import unicodedata as _unicodedata_mod
 from typing import Any, FrozenSet, List, Optional, Sequence, Tuple
 
@@ -67,7 +70,7 @@ class PlacementDeviationQCError(ValueError):
     """Fail-closed domain or validation error for guided placement deviation QC."""
 
 
-PLACEMENT_DEVIATION_ALLOWED_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL"})
+PLACEMENT_DEVIATION_ALLOWED_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL", "UNKNOWN"})
 
 PLACEMENT_DEVIATION_ALLOWED_SYMMETRY_FOLDS: FrozenSet[int] = frozenset({1, 2, 3, 4, 6, 8})
 
@@ -81,6 +84,8 @@ PLACEMENT_DEVIATION_FAILURE_REASON_ORDER: Tuple[str, ...] = (
     "ANGULAR_AXIS_DEVIATION_EXCEEDED",
     "INDEX_CLOCKING_ROLL_EXCEEDED",
     "IMPLANT_LENGTH_DISCREPANCY_EXCEEDED",
+    "CLOCKING_INDEX_MISSING",
+    "CLOCKING_TRANSPORT_AMBIGUOUS",
 )
 
 PLACEMENT_DEVIATION_ALLOWED_FAILURE_REASONS: FrozenSet[str] = frozenset(PLACEMENT_DEVIATION_FAILURE_REASON_ORDER)
@@ -93,6 +98,7 @@ _MAX_METRIC_MM: float = 1e9
 _MIN_IMPLANT_LEN_MM: float = 1e-6
 _UNIT_NORM_TOL: float = 1e-6
 _ORTHO_TOL: float = 1e-6
+_CROSS_EPS = 1e-12  # Unit axes, numerical resolution of the rotation plane.
 _BOUNDARY_REL_TOL: float = 1e-9
 _METRIC_MATCH_REL_TOL: float = 1e-9
 
@@ -132,9 +138,23 @@ def _canonical_dup_key(text: str) -> str:
     return _NORMALIZE("NFKC", _NORMALIZE("NFC", text)).casefold()
 
 
+# Also reject mixed prefixes, compact tags and separators inside a prefix.
+_HEX_TAG = re.compile(
+    r"(?:0[\W_]*x[\W_]*[0-9a-f]{4}[\W_]*(?:0[\W_]*x[\W_]*)?"
+    r"|[0-9a-f]{4}[\W_]*0[\W_]*x[\W_]*)[0-9a-f]{4}"
+)
+
+
+def _validate_placement_identifier(value: Any, *, field_name: str) -> str:
+    clean = _VALIDATE_CLEAN_ID(value, field_name=field_name)
+    if _HEX_TAG.search(_canonical_dup_key(clean)):
+        raise PhiF06GuardError("DICOM_IDENTIFIER_TAG")
+    return clean
+
+
 def _validate_clean_id_domain(value: Any, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(value, field_name=field_name)
+        return _validate_placement_identifier(value, field_name=field_name)
     except PhiF06GuardError as exc:
         raise PlacementDeviationQCError(str(exc)) from None
 
@@ -156,7 +176,7 @@ def _coerce_strict_float(
         out = value
     else:
         if type(value) is np.ndarray:
-            if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            if value.ndim != 0 or value.dtype.kind not in ("i", "u", "f"):
                 raise PlacementDeviationQCError(f"{label}: expected scalar finite real number")
             value = value.item()
             if isinstance(value, (bool, np.bool_)):
@@ -187,7 +207,7 @@ def _coerce_strict_int(
             raise PlacementDeviationQCError(f"{label}: expected exact plain int")
         return value
     if type(value) is np.ndarray:
-        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+        if value.ndim != 0 or value.dtype.kind not in ("i", "u"):
             raise PlacementDeviationQCError(f"{label}: expected scalar integer")
         value = value.item()
         if isinstance(value, (bool, np.bool_)):
@@ -240,15 +260,23 @@ def _coerce_vec3(
             _coerce_strict_float(value[1], f"{label}[1]", allow_negative=True, max_abs=max_abs, exact_plain_float=True),
             _coerce_strict_float(value[2], f"{label}[2]", allow_negative=True, max_abs=max_abs, exact_plain_float=True),
         )
-    counter = [0]
-    items = _iter_bounded_items(value, label, 3, counter)
-    if len(items) != 3:
+    if type(value) is np.ndarray:
+        if value.shape != (3,) or value.dtype.kind not in ("i", "u", "f"):
+            raise PlacementDeviationQCError(f"{label}: expected real numeric 3-vector")
+    elif type(value) is not tuple and type(value) is not list:
+        raise PlacementDeviationQCError(f"{label}: expected tuple, list or ndarray")
+    if len(value) != 3:
         raise PlacementDeviationQCError(f"{label}: expected 3-element vector")
-    return (
-        _coerce_strict_float(items[0], f"{label}[0]", allow_negative=True, max_abs=max_abs),
-        _coerce_strict_float(items[1], f"{label}[1]", allow_negative=True, max_abs=max_abs),
-        _coerce_strict_float(items[2], f"{label}[2]", allow_negative=True, max_abs=max_abs),
-    )
+    try:
+        return (
+            _coerce_strict_float(value[0], f"{label}[0]", allow_negative=True, max_abs=max_abs),
+            _coerce_strict_float(value[1], f"{label}[1]", allow_negative=True, max_abs=max_abs),
+            _coerce_strict_float(value[2], f"{label}[2]", allow_negative=True, max_abs=max_abs),
+        )
+    except PlacementDeviationQCError:
+        raise
+    except Exception:
+        raise PlacementDeviationQCError(f"{label}: invalid vector component") from None
 
 
 def _scaled_norm3(x: float, y: float, z: float) -> float:
@@ -332,9 +360,12 @@ def _safe_rms(values: Sequence[float]) -> float:
     return 0.0 if out == 0.0 else out
 
 
-def _compute_site_metrics_from_spec(spec: ImplantPlacementPairSpec) -> Tuple[
+_SiteMetrics = Tuple[
     float, float, float, float, float, float, float, float, float, float, float, Optional[float]
-]:
+]
+
+
+def _compute_site_metrics_from_spec(spec: ImplantPlacementPairSpec) -> _SiteMetrics:
     """Compute exact 3-D deviations, signed depth error, angular error & periodic clocking roll from spec."""
     vp = _sub3(spec.planned_apical_lps, spec.planned_coronal_lps)
     va = _sub3(spec.actual_apical_lps, spec.actual_coronal_lps)
@@ -372,32 +403,30 @@ def _compute_site_metrics_from_spec(spec: ImplantPlacementPairSpec) -> Tuple[
 
     cross_u = _cross3(u_plan, u_act)
     dot_u = _dot3(u_plan, u_act)
-    ang_deg = _DEGREES(_ATAN2(_scaled_norm3(*cross_u), dot_u))
+    sin_u = _scaled_norm3(*cross_u)
+    ang_deg = _DEGREES(_ATAN2(sin_u, dot_u))
 
     clocking_deg: Optional[float] = None
     if spec.planned_index_dir_lps is not None and spec.actual_index_dir_lps is not None:
         idx_p = spec.planned_index_dir_lps
         idx_a = spec.actual_index_dir_lps
-        # Exact singularity-free Rodrigues minimal parallel transport of idx_p (perp u_plan) onto plane perp u_act:
-        #   R(idx_p) = idx_p - (dot(u_act, idx_p) / (1 + dot(u_plan, u_act))) * (u_plan + u_act)
-        # At antiparallel 180° (1 + dot_u <= 1e-12), idx_p is already perp u_act = -u_plan; projecting onto
-        # plane perp u_act preserves exact SO(3) invariance without any world-axis fallback!
-        if 1.0 + dot_u > 1e-12:
-            scale = _dot3(u_act, idx_p) / (1.0 + dot_u)
-            tx = idx_p[0] - scale * (u_plan[0] + u_act[0])
-            ty = idx_p[1] - scale * (u_plan[1] + u_act[1])
-            tz = idx_p[2] - scale * (u_plan[2] + u_act[2])
-        else:
-            p_dot = _dot3(idx_p, u_act)
-            tx = idx_p[0] - p_dot * u_act[0]
-            ty = idx_p[1] - p_dot * u_act[1]
-            tz = idx_p[2] - p_dot * u_act[2]
-        idx_trans = _normalize_vec3_scaled(tx, ty, tz, "transported_index_dir")
-        raw_roll = _DEGREES(_ATAN2(_scaled_norm3(*_cross3(idx_trans, idx_a)), _dot3(idx_trans, idx_a)))
-        period = 360.0 / float(spec.symmetry_fold)
-        rem = _FMOD(abs(raw_roll), period)
-        folded = min(rem, period - rem)
-        clocking_deg = 0.0 if folded <= 1e-13 else folded
+        # Rodrigues about the unit cross product avoids division by 1 + cos
+        # near 180 degrees. Only parallel axes have a unique zero-tilt limit.
+        idx_trans = None
+        if sin_u > _CROSS_EPS:
+            axis = tuple(v / sin_u for v in cross_u)
+            tangent = _cross3(axis, idx_p)
+            axial = (1.0 - dot_u) * _dot3(axis, idx_p)
+            rotated = tuple(dot_u * idx_p[i] + sin_u * tangent[i] + axial * axis[i] for i in range(3))
+            idx_trans = _normalize_vec3_scaled(*rotated, "transported_index_dir")
+        elif dot_u > 0.0:
+            idx_trans = idx_p
+        if idx_trans is not None:
+            raw_roll = _DEGREES(_ATAN2(_scaled_norm3(*_cross3(idx_trans, idx_a)), _dot3(idx_trans, idx_a)))
+            period = 360.0 / float(spec.symmetry_fold)
+            rem = _FMOD(abs(raw_roll), period)
+            folded = min(rem, period - rem)
+            clocking_deg = 0.0 if folded <= 1e-13 else folded
 
     vals = (len_plan, len_act, len_disc, cor_3d, cor_lat, signed_depth, shallow_mm, overdrill_mm, ap_3d, ap_lat, ang_deg)
     if not all(_ISFINITE(v) for v in vals) or (clocking_deg is not None and not _ISFINITE(clocking_deg)):
@@ -594,6 +623,10 @@ class SitePlacementDeviation:
         self.validate()
 
     def validate(self) -> None:
+        SitePlacementDeviation._validated_metrics(self)
+
+    def _validated_metrics(self) -> _SiteMetrics:
+        """Check persisted fields and return the measurements derived from geometry."""
         try:
             raw = _VALIDATE_STRICT_DC(self, _SITE_DEV_FIELDS, label="site_deviation", expected_type=SitePlacementDeviation)
         except PhiF06GuardError as exc:
@@ -607,11 +640,12 @@ class SitePlacementDeviation:
         if sid != spec_obj.site_id:
             raise PlacementDeviationQCError("site_id does not match spec.site_id")
 
+        metrics = _compute_site_metrics_from_spec(spec_obj)
         (
             exp_lp, exp_la, exp_ld,
             exp_c3, exp_cl, exp_sd, exp_sh, exp_od,
             exp_a3, exp_al, exp_ang, exp_clk,
-        ) = _compute_site_metrics_from_spec(spec_obj)
+        ) = metrics
 
         checks = (
             ("planned_length_mm", exp_lp, False, _MAX_METRIC_MM),
@@ -634,11 +668,12 @@ class SitePlacementDeviation:
         clk_raw = raw["clocking_roll_deg"]
         if exp_clk is None:
             if clk_raw is not None:
-                raise PlacementDeviationQCError("clocking_roll_deg must be None when index directions are omitted")
+                raise PlacementDeviationQCError("clocking_roll_deg must be None when transport is unavailable")
         else:
             got_clk = _coerce_strict_float(clk_raw, "clocking_roll_deg", allow_zero=True, max_abs=180.0, exact_plain_float=True)
             if abs(got_clk - exp_clk) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_clk)):
                 raise PlacementDeviationQCError("clocking_roll_deg: tampered or inconsistent with persisted spec")
+        return metrics
 
 
 def _recompute_expected_classification(
@@ -653,6 +688,8 @@ def _recompute_expected_classification(
     max_clocking_roll_deg: Optional[float],
     max_length_discrepancy_mm: float,
     thresholds: PlacementDeviationThresholds,
+    sites: Sequence[SitePlacementDeviation],
+    n_measured: int,
 ) -> Tuple[Tuple[str, ...], str, bool]:
     reasons: List[str] = []
     if max_coronal_3d_mm > thresholds.max_coronal_3d_mm + _boundary_tol(thresholds.max_coronal_3d_mm):
@@ -676,8 +713,15 @@ def _recompute_expected_classification(
         reasons.append("INDEX_CLOCKING_ROLL_EXCEEDED")
     if max_length_discrepancy_mm > thresholds.max_length_discrepancy_mm + _boundary_tol(thresholds.max_length_discrepancy_mm):
         reasons.append("IMPLANT_LENGTH_DISCREPANCY_EXCEEDED")
-    passed = len(reasons) == 0
-    return tuple(reasons), ("PASS" if passed else "FAIL"), passed
+    if reasons:
+        return tuple(reasons), "FAIL", False
+    # Every site has a fold and the clocking limit is mandatory, including fold 1.
+    indexed = sum(site.spec.planned_index_dir_lps is not None for site in sites)
+    if indexed < len(sites):
+        reasons.append("CLOCKING_INDEX_MISSING")
+    if n_measured < indexed:
+        reasons.append("CLOCKING_TRANSPORT_AMBIGUOUS")
+    return tuple(reasons), ("UNKNOWN" if reasons else "PASS"), not reasons
 
 
 @dataclass(frozen=True)
@@ -772,23 +816,26 @@ class PlacementDeviationQC:
         for item in site_items:
             if type(item) is not SitePlacementDeviation:
                 raise PlacementDeviationQCError("site_results: expected exact SitePlacementDeviation element")
-            SitePlacementDeviation.validate(item)
+            metrics = SitePlacementDeviation._validated_metrics(item)
             dk = _canonical_dup_key(item.site_id)
             if dk in seen_keys:
                 raise PlacementDeviationQCError("site_results: duplicate site_id detected (NFC/NFD/NFKC)")
             seen_keys.add(dk)
             site_ids_order.append(item.site_id)
-            c3_l.append(item.coronal_3d_mm)
-            cl_l.append(item.coronal_lateral_mm)
-            a3_l.append(item.apical_3d_mm)
-            al_l.append(item.apical_lateral_mm)
-            sd_l.append(item.signed_depth_error_mm)
-            sh_l.append(item.shallow_depth_mm)
-            od_l.append(item.overdrill_depth_mm)
-            ang_l.append(item.angular_deviation_deg)
-            ld_l.append(item.length_discrepancy_mm)
-            if item.clocking_roll_deg is not None:
-                clk_l.append(item.clocking_roll_deg)
+            # Stored metrics have a matching tolerance. Use geometry for all
+            # aggregates and cutoffs so that tolerance cannot shift a verdict.
+            _, _, ld, c3, cl, sd, sh, od, a3, al, ang, clk = metrics
+            c3_l.append(c3)
+            cl_l.append(cl)
+            a3_l.append(a3)
+            al_l.append(al)
+            sd_l.append(sd)
+            sh_l.append(sh)
+            od_l.append(od)
+            ang_l.append(ang)
+            ld_l.append(ld)
+            if clk is not None:
+                clk_l.append(clk)
 
         if site_ids_order != sorted(site_ids_order):
             raise PlacementDeviationQCError("site_results must be canonically sorted by site_id")
@@ -869,6 +916,8 @@ class PlacementDeviationQC:
             max_clocking_roll_deg=max_clk,
             max_length_discrepancy_mm=max(ld_l),
             thresholds=thr,
+            sites=site_items,
+            n_measured=len(clk_l),
         )
         if reasons_v != exp_reasons or status_v != exp_status or passed_v != exp_passed:
             raise PlacementDeviationQCError("status, passed, or failure_reasons inconsistent with measured deviations")
@@ -892,7 +941,7 @@ def evaluate_placement_deviation_qc(
     case_id: str = "DEV-46",
 ) -> PlacementDeviationQC:
     """Evaluate planned-vs-actual 3-D guided implant placement deviation, vertical depth
-    error, and optional periodic anti-rotation clocking roll across one or more sites.
+    error, and periodic anti-rotation clocking roll. PASS requires roll at every site.
     """
     clean_case_id = _validate_clean_id_domain(case_id, "case_id")
 
@@ -901,7 +950,10 @@ def evaluate_placement_deviation_qc(
     PlacementDeviationThresholds.validate(thresholds)
 
     counter = [0]
-    raw_pairs = _iter_bounded_items(pairs, "pairs", _MAX_SITES, counter)
+    try:
+        raw_pairs = _iter_bounded_items(pairs, "pairs", _MAX_SITES, counter)
+    except Exception:
+        raise PlacementDeviationQCError("pairs: invalid or oversized sequence") from None
     if len(raw_pairs) < 1:
         raise PlacementDeviationQCError("pairs: at least one ImplantPlacementPairSpec is required")
 
@@ -972,6 +1024,8 @@ def evaluate_placement_deviation_qc(
         max_clocking_roll_deg=max_clk,
         max_length_discrepancy_mm=max(ld_l),
         thresholds=thresholds,
+        sites=site_tup,
+        n_measured=len(clk_l),
     )
 
     return PlacementDeviationQC(
