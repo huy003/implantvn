@@ -81,6 +81,7 @@ from ivn.catalog_select import (  # noqa: E402
     CatalogSelectError,
     ParametricImplantSpec,
     implant_profile_frustum_segments,
+    implant_profile_solid_segments,
 )
 from ivn.decision import Constraint, DecisionConfig, ImplantPlan, Objective, decide  # noqa: E402
 from ivn.decision.adapter import AdapterMeasurementConfig, build_candidate  # noqa: E402
@@ -88,6 +89,7 @@ import ivn.frames as fr  # noqa: E402
 from ivn.frames import FrameError  # noqa: E402
 from ivn.geom.dicom_io import Volume  # noqa: E402
 from ivn.geom.grid import GeometryError, LabelMap  # noqa: E402
+from ivn.guide import DrillKitSpec, SleeveSpec  # noqa: E402
 from ivn.ios_close import IOSCloseParams, default_preset_path, load_preset  # noqa: E402
 from ivn.mesh_ops import mesh_topology_report  # noqa: E402
 from ivn.multi_implant import ImplantSolid  # noqa: E402
@@ -104,10 +106,14 @@ from ivn.planner import (  # noqa: E402
     plan_with_diagnostics,
 )
 from ivn.safety_link import (  # noqa: E402
+    COMBINED_METRICS,
+    DRILL_METRICS,
     CanalSafetyConfig,
+    DrillSafetyConfig,
     PairSafetyConfig,
     SafetyLinkConfig,
     SafetyLinkError,
+    measure_safety,
 )
 
 
@@ -1559,3 +1565,474 @@ def test_audit_v2174_p3_1_duck_review_collar_none_and_p3_2_real_seg_non_dict_man
     )
     with pytest.raises(RealSampleError, match="info"):
         rs.load_segmentation(bdir)
+
+
+# =============================================================================
+# 10. AUDIT_V2174R Closure (2 P0 · 1 P1 · 3 P2 · 1 P3 across 9/9 SE(3) Poses)
+# =============================================================================
+
+
+def test_audit_v2174r_p0_1_wider_apical_dome_start_and_short_segments_parity_9_poses() -> None:
+    """AUDIT_V2174R P0-1: Ø4->6 L10 dome 2 vs parallel Ø4 neighbor at 4.9/5.25 agrees across planner & adapter (9/9 poses)."""
+    k_dist = "pair_min_surface_distance_mm"
+    rules = [
+        Constraint("o", "pair_overlap", "==", False, source="fixture"),
+        Constraint("d", k_dist, ">=", 0.05, source="fixture"),
+        Constraint("v", "pair_violation_count", "==", 0, source="fixture"),
+    ]
+    base = {"units": "mm", "catalog_version": "1"}
+    geom = {
+        "component": "implant",
+        "diameter_mm": 4.0,
+        "length_mm": 10.0,
+        "apex_diameter_mm": 6.0,
+        "apical_dome_height_mm": 2.0,
+    }
+    rev = review_catalog(
+        dict(base, schema_version=11, components=[dict(geom, catalog_ref="R")]),
+        dict(base, items=[dict(geom, ref="R")]),
+    )
+    rev.require_match()
+    cat = CatalogItem("M", "X", "R", 4.0, 10.0, "standard", "P")
+
+    for pose_idx, rot, trans in _se3_poses_1000mm():
+        pt = lambda x, y, z: tuple((rot @ np.array([x, y, z], dtype=np.float64) + trans).tolist())
+        aff = np.eye(4, dtype=np.float64)
+        aff[:3, :3] = 0.25 * rot
+        aff[:3, 3] = trans
+        vol = _make_volume(aff)
+        entry = pt(10.0, 10.0, 5.0)
+        axis = tuple(rot[:, 2].tolist())
+        bl = tuple(rot[:, 1].tolist())
+        cfg = AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0), surface_step_mm=0.1)
+
+        for sep_x, exp_tuple in ((14.9, (0.0, True, 2, 0)), (15.25, (0.25, False, 0, 1))):
+            adj = ImplantSolid.cylinder("N", pt(sep_x, 10.0, 7.0), axis, 6.0, 4.0)
+            safety = SafetyLinkConfig(pairs=PairSafetyConfig((adj,), 0.05, 15.0), catalog_review=rev)
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol,
+                    platform_lps=entry,
+                    axis_lps=axis,
+                    bl_dir_lps=bl,
+                    catalog=(cat,),
+                    safety=safety,
+                    surface_step_mm=0.1,
+                )
+            ).candidates[0]
+            assert (pc.plan.apex_diameter_mm, pc.plan.apical_dome_height_mm) == (6.0, 2.0)
+            ac = build_candidate(
+                "replay",
+                ImplantPlan.from_dict(pc.plan.to_dict()),
+                vol,
+                {},
+                metric_names=safety.enabled_metric_names(),
+                config=cfg,
+                safety=safety,
+            )
+            for cand in (pc, ac):
+                got = (
+                    round(float(cand.metrics[k_dist]), 6),
+                    bool(cand.metrics["pair_overlap"]),
+                    int(cand.metrics["pair_violation_count"]),
+                    len(_decide_single(cand, rules, k_dist).presented),
+                )
+                assert got == exp_tuple, (pose_idx, sep_x, got, exp_tuple)
+
+    # Short apical dome & short middle body segments share exact conservative solid enclosure
+    short_dome_segs = implant_profile_solid_segments(
+        diameter_mm=4.0,
+        length_mm=10.0,
+        apex_diameter_mm=6.0,
+        apical_dome_height_mm=0.0005,
+        allow_wider_apex=True,
+    )
+    assert len(short_dome_segs) == 2
+    assert short_dome_segs[0] == pytest.approx((0.0, 9.9995, 4.0, 6.0))
+    assert short_dome_segs[1][1] == pytest.approx(1.001e-3)
+    assert short_dome_segs[1][2:] == (6.0, 6.0)
+
+    short_mid_segs = implant_profile_solid_segments(
+        diameter_mm=4.0,
+        length_mm=10.0,
+        apex_diameter_mm=6.0,
+        platform_diameter_mm=8.0,
+        collar_height_mm=4.99975,
+        apical_dome_height_mm=4.99975,
+        allow_wider_apex=True,
+    )
+    assert len(short_mid_segs) == 3
+    assert all(seg_len > 1e-3 for _, seg_len, _, _ in short_mid_segs)
+    assert short_mid_segs[1][0] <= 4.99975 and short_mid_segs[1][0] + short_mid_segs[1][1] >= 5.00025
+
+    # Bare plan with adapter-only apex + dome kwargs persists onto returned plan and replays identically
+    vol0 = _make_volume()
+    bare_p = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", None, "R")
+    adj_hit = ImplantSolid.cylinder("N", (14.9, 10.0, 7.0), (0.0, 0.0, 1.0), 6.0, 4.0)
+    s_pairs = SafetyLinkConfig(pairs=PairSafetyConfig((adj_hit,), 0.05, 15.0))
+    c_kw = build_candidate(
+        "kw",
+        bare_p,
+        vol0,
+        {},
+        metric_names=s_pairs.enabled_metric_names(),
+        config=AdapterMeasurementConfig(0.0, 1.0, (0.0, 1.0, 0.0), (0.0, 5.0, 10.0), surface_step_mm=0.1),
+        safety=s_pairs,
+        apex_diameter_mm=6.0,
+        apical_dome_height_mm=2.0,
+    )
+    assert c_kw.plan.apex_diameter_mm == pytest.approx(6.0)
+    assert c_kw.plan.apical_dome_height_mm == pytest.approx(2.0)
+    assert c_kw.metrics["pair_overlap"] is True
+    c_rt = build_candidate(
+        "rt",
+        ImplantPlan.from_dict(c_kw.plan.to_dict()),
+        vol0,
+        {},
+        metric_names=s_pairs.enabled_metric_names(),
+        config=AdapterMeasurementConfig(0.0, 1.0, (0.0, 1.0, 0.0), (0.0, 5.0, 10.0), surface_step_mm=0.1),
+        safety=s_pairs,
+    )
+    assert c_rt.metrics == c_kw.metrics
+
+
+def test_audit_v2174r_p0_2_and_p2_2_adapter_plan_profile_persistence_and_local_collar_frustum_9_poses() -> None:
+    """AUDIT_V2174R P0-2 (persist adapter-only kwargs onto returned plan) & P2-2 (body + local frustum mask replay) across 9/9 poses."""
+    base = {"units": "mm", "catalog_version": "1"}
+    kw = {"platform_diameter_mm": 8.0, "collar_height_mm": 2.0, "apex_diameter_mm": 3.0}
+    geom = {"component": "implant", "diameter_mm": 4.0, "length_mm": 10.0, **kw}
+    rev = review_catalog(
+        dict(base, schema_version=11, components=[dict(geom, catalog_ref="R")]),
+        dict(base, items=[dict(geom, ref="R")]),
+    )
+    rev.require_match()
+    cat = CatalogItem("M", "X", "R", 4.0, 10.0, "standard", "P")
+    k_canal = "clearance_canal_mm"
+
+    for pose_idx, rot, trans in _se3_poses_1000mm():
+        pt = lambda x, y, z: tuple((rot @ np.array([x, y, z], dtype=np.float64) + trans).tolist())
+        aff = np.eye(4, dtype=np.float64)
+        aff[:3, :3] = 0.25 * rot
+        aff[:3, 3] = trans
+        vol = _make_volume(aff)
+        entry = pt(10.0, 10.0, 5.0)
+        axis = tuple(rot[:, 2].tolist())
+        bl = tuple(rot[:, 1].tolist())
+        bare = ImplantPlan("standard", 4.0, 10.0, entry, axis, "none", None, "R")
+        cfg = AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0), surface_step_mm=0.1)
+
+        for z_local, expect_present in ((5.5, 0), (12.0, 1)):
+            lm = _line_mask(vol, 13.0, z_local)
+            s_path = SafetyLinkConfig(canal=CanalSafetyConfig(CanalPath([pt(13.0, 5.0, z_local), pt(13.0, 15.0, z_local)], 0.25)))
+            ks = (k_canal, "clearance_canal_effective_mm", "collision_canal") + s_path.enabled_metric_names()
+            rules = [
+                Constraint(
+                    f"c_{k}", k, ">=" if k.startswith("clearance") else "==",
+                    0.25 if k.startswith("clearance") else False, source="fixture",
+                )
+                for k in ks
+            ]
+            sr = replace(s_path, catalog_review=rev)
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol, platform_lps=entry, axis_lps=axis, bl_dir_lps=bl,
+                    catalog=(cat,), safety=sr, mandibular_canal=lm, surface_step_mm=0.1,
+                )
+            ).candidates[0]
+            ac = build_candidate(
+                "q", ImplantPlan.from_dict(pc.plan.to_dict()), vol, {"mandibular_canal": lm},
+                metric_names=ks, config=cfg, safety=sr,
+            )
+            for key in (k_canal, "collision_canal", "clearance_canal_path_mm", "collision_canal_path", "clearance_canal_min_effective_mm"):
+                pv, av = pc.metrics[key], ac.metrics[key]
+                if isinstance(pv, float):
+                    assert av == pytest.approx(pv, abs=1e-6), (pose_idx, z_local, key, pv, av)
+                else:
+                    assert av == pv, (pose_idx, z_local, key, pv, av)
+            assert len(_decide_single(pc, rules, k_canal).presented) == expect_present, (pose_idx, z_local)
+            assert len(_decide_single(ac, rules, k_canal).presented) == expect_present, (pose_idx, z_local)
+
+            # P0-2: Adapter-only kwargs MUST persist onto c_kw.plan so serialized replay keeps exact rejection
+            if z_local == 5.5:
+                c_kw = build_candidate(
+                    "kw", bare, vol, {"mandibular_canal": lm}, metric_names=ks, config=cfg, safety=s_path, **kw
+                )
+                assert c_kw.plan != bare, pose_idx
+                assert c_kw.plan.platform_diameter_mm == pytest.approx(8.0)
+                assert c_kw.plan.collar_height_mm == pytest.approx(2.0)
+                assert c_kw.plan.apex_diameter_mm == pytest.approx(3.0)
+                c_rep = build_candidate(
+                    "rep", ImplantPlan.from_dict(c_kw.plan.to_dict()), vol, {"mandibular_canal": lm},
+                    metric_names=ks, config=cfg, safety=s_path,
+                )
+                assert c_rep.metrics == c_kw.metrics, (pose_idx, c_kw.metrics, c_rep.metrics)
+                assert len(_decide_single(c_kw, rules, k_canal).presented) == 0
+                assert len(_decide_single(c_rep, rules, k_canal).presented) == 0
+
+    # Collar sticking outside FOV while body fits MUST still fail closed to None in adapter
+    vol0 = _make_volume()
+    lm0 = _line_mask(vol0, 13.0, 12.0)
+    plan_edge = ImplantPlan("standard", 4.0, 10.0, (3.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", None, "R", 8.0, 2.0, 3.0, 0.0)
+    c_edge = build_candidate(
+        "edge", plan_edge, vol0, {"mandibular_canal": lm0},
+        metric_names=(k_canal, "collision_canal"),
+        config=AdapterMeasurementConfig(0.0, 1.0, (0.0, 1.0, 0.0), (0.0, 5.0, 10.0), surface_step_mm=0.1),
+    )
+    assert c_edge.metrics[k_canal] is None and c_edge.metrics["collision_canal"] is None
+
+    # GBR graft_volume_mm3 update in adapter must not drop persisted profile fields
+    plan_gbr = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "gbr", None, "R")
+    c_gbr = build_candidate(
+        "gbr", plan_gbr, vol0, {"bone": _bone_mask(vol0), "mandibular_canal": lm0},
+        metric_names=(k_canal, "planned_graft_volume_mm3"),
+        config=AdapterMeasurementConfig(0.0, 1.0, (0.0, 1.0, 0.0), (0.0, 5.0, 10.0), surface_step_mm=0.1),
+        **kw,
+    )
+    assert c_gbr.plan.platform_diameter_mm == pytest.approx(8.0)
+    assert c_gbr.plan.collar_height_mm == pytest.approx(2.0)
+    assert c_gbr.plan.apex_diameter_mm == pytest.approx(3.0)
+
+
+def test_audit_v2174r_p1_1_commercial_validation_grouped_digits_decimal_suffix_and_parenthesized_phone(
+    tmp_path: Path,
+) -> None:
+    """AUDIT_V2174R P1-1: Block grouped digits, decimal suffix, parenthesized phone in text & keys; keep ISO timestamps & mm dims."""
+    blocked_values = (
+        ("Card 4111 2222 3333 4444", ("4111", "4444")),
+        ("Card 4111-2222-3333-4444", ("4111", "4444")),
+        ("Card 4111.2222.3333.4444", ("4111", "4444")),
+        ("Card 4111 2222 3333 4444 mm", ("4111", "4444")),
+        ("Tel (212) 555-0100", ("212", "0100")),
+        ("Tel +1 (212) 555-0100", ("212", "0100")),
+        ("(212)555-0100", ("212", "0100")),
+        ("REF 12345678901234.0", ("12345678901234",)),
+        ("REF 12345678901234.0 mm", ("12345678901234",)),
+        ("Card 4\u0301111 2222 3333 4444", ("4444",)),
+        ("2026-02-30T09:13:32Z", ("2026-02-30",)),
+    )
+    for idx, (val, secrets) in enumerate(blocked_values):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = val
+        cp, kp = tmp_path / f"p11_b_{idx}_c.json", tmp_path / f"p11_b_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "INVALID_DATA", (val, rep)
+        assert rep["phi_detected"] is True, (val, rep)
+        assert rep["clinic_unlock_allowed"] is False, (val, rep)
+        dumped = json.dumps(rep, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped, (val, sec)
+
+        # Same payload placed in a JSON key must also fail closed with zero key echo
+        cat_k, kit_k = _valid_commercial_bundle()
+        cat_k[val] = "clean"
+        ckp, kkp = tmp_path / f"p11_bk_{idx}_c.json", tmp_path / f"p11_bk_{idx}_k.json"
+        ckp.write_text(json.dumps(cat_k, ensure_ascii=False), encoding="utf-8")
+        kkp.write_text(json.dumps(kit_k, ensure_ascii=False), encoding="utf-8")
+        rep_k = validate_commercial_catalog_bundle(ckp, kkp)
+        assert rep_k["status"] == "INVALID_DATA", (val, rep_k)
+        assert rep_k["phi_detected"] is True, (val, rep_k)
+        assert rep_k["clinic_unlock_allowed"] is False, (val, rep_k)
+        dumped_k = json.dumps(rep_k, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped_k, (val, sec)
+
+    # Large float numeric identifier also fails closed
+    cat_f, kit_f = _valid_commercial_bundle()
+    cat_f["extra_float_id"] = 12345678901234.0
+    cfp, kfp = tmp_path / "p11_flt_c.json", tmp_path / "p11_flt_k.json"
+    cfp.write_text(json.dumps(cat_f), encoding="utf-8")
+    kfp.write_text(json.dumps(kit_f), encoding="utf-8")
+    rep_f = validate_commercial_catalog_bundle(cfp, kfp)
+    assert rep_f["status"] == "INVALID_DATA" and rep_f["phi_detected"] is True and rep_f["clinic_unlock_allowed"] is False
+
+    # Valid ISO-8601 timestamps and explicit decimal technical dimensions pass READY_FOR_L6
+    clean_notes = (
+        "2026-12-17T09:13:32Z",
+        "2026-12-17T09:13:32.123456+00:00",
+        "Published 2026-12-17T09:13:32Z; Sizes: 3.5, 4.0, 4.5, 5.0, 6.0 mm",
+        "IFU rev 2026.12: Ø3.5/4.0/4.5/5.0/6.0 mm; lengths 8.0, 10.0, 11.5, 13.0, 15.0 mm",
+    )
+    for idx, note in enumerate(clean_notes):
+        cat_ok, kit_ok = _valid_commercial_bundle()
+        cat_ok["source_note"] = note
+        cop, kop = tmp_path / f"p11_ok_{idx}_c.json", tmp_path / f"p11_ok_{idx}_k.json"
+        cop.write_text(json.dumps(cat_ok, ensure_ascii=False), encoding="utf-8")
+        kop.write_text(json.dumps(kit_ok, ensure_ascii=False), encoding="utf-8")
+        rep_ok = validate_commercial_catalog_bundle(cop, kop)
+        assert rep_ok["status"] == "READY_FOR_L6", (note, rep_ok)
+        assert rep_ok["phi_detected"] is False
+        assert rep_ok["clinic_unlock_allowed"] is True
+
+
+def test_audit_v2174r_p2_1_direct_measure_safety_requires_drill_envelope_provenance_on_reuse() -> None:
+    """AUDIT_V2174R P2-1: Direct measure_safety rejects omitted-diameter drill-mask reuse after switching Ø4 -> default Ø8."""
+    plan = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", None, "R", 8.0, 2.0, 4.0, 0.0)
+    vol = _make_volume()
+    lm = _line_mask(vol, 13.0, 17.5)
+    path = CanalPath([(10.0, 5.0, 24.0), (10.0, 15.0, 24.0)], 0.25)
+
+    def _sc(d: float | None) -> SafetyLinkConfig:
+        return SafetyLinkConfig(canal=CanalSafetyConfig(path, DrillSafetyConfig(SleeveSpec(9.0, 10.0, 5.0, 2.0), DrillKitSpec(3.0), d)))
+
+    def _drill(d: float | None) -> dict[str, Any]:
+        s = _sc(d)
+        return build_candidate(
+            "q", plan, vol, {"mandibular_canal": lm},
+            metric_names=("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal") + s.enabled_metric_names(),
+            config=AdapterMeasurementConfig(0.0, 1.0, (1.0, 0.0, 0.0), (0.0, 5.0, 10.0)),
+            safety=s,
+        ).metrics
+
+    m4 = _drill(4.0)
+    m8 = _drill(None)
+    assert tuple(m4[k] for k in DRILL_METRICS + COMBINED_METRICS) == (0.496, 0.496, False, 0.496)
+    assert tuple(m8[k] for k in DRILL_METRICS + COMBINED_METRICS) == (0.0, 0.0, True, 0.0)
+
+    reused_args = dict(
+        error_budget_mm=0.0,
+        mask_canal_supplied=True,
+        mask_canal_mm=m4["clearance_canal_mm"],
+        mask_canal_effective_mm=m4["clearance_canal_effective_mm"],
+        mask_canal_collision=m4["collision_canal"],
+        drill_mask_canal_supplied=True,
+        drill_mask_canal_mm=m4["clearance_drill_canal_mm"],
+        drill_mask_canal_effective_mm=m4["clearance_drill_canal_effective_mm"],
+        drill_mask_canal_collision=m4["collision_drill_canal"],
+    )
+    # Omitting drill_mask_envelope_diameter_mm on default Ø8 MUST raise SafetyLinkError (never reuse Ø4!)
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(plan, _sc(None), **reused_args)
+    # Explicit mismatch (4.0 != 8.0) MUST raise SafetyLinkError
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(plan, _sc(None), drill_mask_envelope_diameter_mm=4.0, **reused_args)
+    # Explicit drill override (4.0) omitting diameter provenance MUST also raise SafetyLinkError
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(plan, _sc(4.0), **reused_args)
+    # Supplying matching measured diameter provenance (8.0) with Ø8 measurements succeeds cleanly
+    sm_ok = measure_safety(
+        plan,
+        _sc(None),
+        error_budget_mm=0.0,
+        mask_canal_supplied=True,
+        mask_canal_mm=m8["clearance_canal_mm"],
+        mask_canal_effective_mm=m8["clearance_canal_effective_mm"],
+        mask_canal_collision=m8["collision_canal"],
+        drill_mask_canal_supplied=True,
+        drill_mask_canal_mm=m8["clearance_drill_canal_mm"],
+        drill_mask_canal_effective_mm=m8["clearance_drill_canal_effective_mm"],
+        drill_mask_canal_collision=m8["collision_drill_canal"],
+        drill_mask_envelope_diameter_mm=8.0,
+    )
+    assert tuple(sm_ok.metrics[k] for k in DRILL_METRICS + COMBINED_METRICS) == (0.0, 0.0, True, 0.0)
+
+
+def test_audit_v2174r_p2_3_ring_basis_stability_at_x09_tie_and_shared_axis_9_poses() -> None:
+    """AUDIT_V2174R P2-3: Local axis |x|==0.9 (and +-0.9 / +-1.0) yields identical clearance & gate in planner & adapter (9/9 poses)."""
+    k_canal = "clearance_canal_mm"
+    cat = CatalogItem("M", "X", "R", 4.0, 10.0, "standard", "P")
+    rules = [Constraint("canal", k_canal, ">=", 0.392, source="fixture")]
+
+    for local_axis, expect_val, expect_pres in (
+        (np.array([0.9, 0.0, math.sqrt(0.19)], dtype=np.float64), 0.39, 0),
+        (np.array([-0.9, 0.0, math.sqrt(0.19)], dtype=np.float64), None, None),
+        (np.array([1.0, 0.0, 0.0], dtype=np.float64), None, None),
+        (np.array([-1.0, 0.0, 0.0], dtype=np.float64), None, None),
+    ):
+        planner_vals: list[float] = []
+        adapter_vals: list[float] = []
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            pt = lambda x, y, z: tuple((rot @ np.array([x, y, z], dtype=np.float64) + trans).tolist())
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = 0.25 * rot
+            aff[:3, 3] = trans
+            vol = _make_volume(aff)
+            mask = np.zeros(vol.data.shape, dtype=bool)
+            mask[20, 52, 40] = True
+            lm = LabelMap(mask, aff)
+            axis = tuple((rot @ local_axis).tolist())
+            bl = tuple(rot[:, 1].tolist())
+            entry = pt(10.0, 10.0, 5.0)
+            if local_axis[0] < 0.0:
+                entry = pt(15.0, 10.0, 5.0)
+                mask = np.zeros(vol.data.shape, dtype=bool)
+                mask[20, 52, 60] = True
+                lm = LabelMap(mask, aff)
+
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol, platform_lps=entry, axis_lps=axis, bl_dir_lps=bl,
+                    catalog=(cat,), mandibular_canal=lm, surface_step_mm=0.25,
+                )
+            ).candidates[0]
+            ac = build_candidate(
+                "q", pc.plan, vol, {"mandibular_canal": lm},
+                metric_names=(k_canal, "clearance_canal_effective_mm", "collision_canal"),
+                config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0), surface_step_mm=0.25),
+            )
+            assert pc.metrics[k_canal] == ac.metrics[k_canal], (local_axis.tolist(), pose_idx)
+            planner_vals.append(float(pc.metrics[k_canal]))
+            adapter_vals.append(float(ac.metrics[k_canal]))
+            if expect_val is not None:
+                assert pc.metrics[k_canal] == pytest.approx(expect_val, abs=1e-9), pose_idx
+                assert len(_decide_single(pc, rules, k_canal).presented) == expect_pres
+                assert len(_decide_single(ac, rules, k_canal).presented) == expect_pres
+        assert len(set(planner_vals)) == 1, (local_axis.tolist(), planner_vals)
+        assert planner_vals == adapter_vals
+
+
+def test_audit_v2174r_p3_1_ios_close_step_rejects_ambiguous_duplicate_mesh_names_warm_and_cold_9_poses() -> None:
+    """AUDIT_V2174R P3-1: Duplicate mesh names rejected before cache lookup on both warm & cold caches across 9/9 SE(3) poses."""
+    verts, faces = _open_hemisphere_mesh()
+    for pose_idx, rot, trans in _se3_poses_1000mm():
+        v1 = verts @ rot.T + trans
+        v2 = (verts + np.array([15.0, 0.0, 0.0])) @ rot.T + trans
+        v_other = (verts + np.array([0.0, 25.0, 0.0])) @ rot.T + trans
+        bundle = SimpleNamespace(
+            case_id=f"DUP-{pose_idx}",
+            frame="CBCT_LPS",
+            meshes=[MeshData("ios", v1.copy(), faces.copy()), MeshData("antagonist", v_other.copy(), faces.copy())],
+            cad_meshes={},
+            meta={},
+        )
+        old = st.cad_mesh_for(bundle, "ios")
+        assert old is not None, pose_idx
+        assert "ios" in bundle.cad_meshes
+
+        # Append a second same-name scan 15 mm away -> warm cache MUST be evicted and rejected (None)
+        bundle.meshes.append(MeshData("ios", v2.copy(), faces.copy()))
+        assert st.cad_mesh_for(bundle, "ios") is None, f"pose {pose_idx}: warm cache returned stale duplicate"
+        assert "ios" not in bundle.cad_meshes
+        assert bundle.meta["ios_close"]["ios"]["status"] == "UNKNOWN"
+
+        # Cold cache also returns None
+        bundle.cad_meshes.clear()
+        assert st.cad_mesh_for(bundle, "ios") is None, f"pose {pose_idx}: cold cache failed"
+
+        # close_bundle_meshes rejects ambiguous 'ios' while still closing unambiguous 'antagonist'
+        info = st.close_bundle_meshes(bundle)
+        assert info["ios"]["status"] == "UNKNOWN"
+        assert "ios" not in bundle.cad_meshes
+        assert info["antagonist"]["status"] == "ESTIMATED"
+        assert st.cad_mesh_for(bundle, "antagonist") is not None
+
+        # Even two already-closed same-name meshes are rejected
+        closed_dup = SimpleNamespace(
+            case_id=f"DUP-CLOSED-{pose_idx}",
+            frame="CBCT_LPS",
+            meshes=[
+                MeshData("ios", old.vertices_lps.copy(), old.faces.copy()),
+                MeshData("ios", old.vertices_lps.copy() + np.array([15.0, 0.0, 0.0]), old.faces.copy()),
+            ],
+            cad_meshes={},
+            meta={},
+        )
+        assert st.cad_mesh_for(closed_dup, "ios") is None
+        assert closed_dup.meta["ios_close"]["ios"]["status"] == "UNKNOWN"
+
+        # Removing the duplicate restores normal closure
+        bundle.meshes = [m for m in bundle.meshes if m.name != "ios"] + [MeshData("ios", v2.copy(), faces.copy())]
+        recovered = st.cad_mesh_for(bundle, "ios")
+        assert recovered is not None
+        assert float(np.linalg.norm(v2[0] - recovered.vertices_lps[0])) == pytest.approx(0.0, abs=1e-9)

@@ -30,14 +30,17 @@ from .phi_f06_guard import (
     _CONFUSABLE_MAP as _PHI_CONFUSABLE_MAP,
     _DICOM_TAG_RAW_RE as _GUARD_DICOM_RAW_RE,
     _DICOM_TAG_STRIPPED_RE as _GUARD_DICOM_STRIPPED_RE,
+    _DIGIT_SEP_STRIP_RE as _GUARD_DIGIT_SEP_STRIP_RE,
     _F06_RAW_RE as _GUARD_F06_RAW_RE,
     _F06_STRIPPED_RE as _GUARD_F06_STRIPPED_RE,
+    _LONG_DIGIT_RUN_RE as _GUARD_LONG_DIGIT_RUN_RE,
     _PHI_EXPLICIT_PATH_RE as _GUARD_EXPLICIT_PATH_RE,
     _PHI_RAW_MARKER_RE as _GUARD_PHI_RAW_RE,
     _PHI_SSN_RE as _GUARD_SSN_RE,
     _PHI_STRIPPED_MARKER_RE as _GUARD_PHI_STRIPPED_RE,
     _SEP_STRIP_RE as _GUARD_SEP_STRIP_RE,
     _has_non_latin_script_letter as _guard_has_non_latin_script_letter,
+    _has_phone_match as _guard_has_phone_match,
 )
 
 REQUIRED_UNIT = "mm"
@@ -947,9 +950,23 @@ _PHI_MASK_RES = (
     ),
     re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
     re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
-    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
-    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
-    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_PHI_ISO_TIMESTAMP_RE = re.compile(
+    r"(?<!\d)(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"[Tt ](?P<h>[0-9]{2}):(?P<mi>[0-9]{2})"
+    r"(?::(?P<s>[0-9]{2})(?:\.(?P<frac>[0-9]{1,9}))?)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?(?!\d)"
+)
+_PHI_YMD_DATE_RE = re.compile(
+    r"(?<!\d)(?P<y>(?:19|20|21)\d{2})[-./](?P<mo>0?[1-9]|1[0-2])[-./](?P<d>0?[1-9]|[12]\d|3[01])(?!\d)"
+)
+_PHI_DMY_DATE_RE = re.compile(
+    r"(?<!\d)(?P<d>0?[1-9]|[12]\d|3[01])[-./](?P<mo>0?[1-9]|1[0-2])[-./](?P<y>(?:19|20|21)\d{2})(?!\d)"
+)
+_PHI_TECH_DECIMAL_DIM_RE = re.compile(
+    r"(?<![\d.])\d{1,3}\.\d{1,4}(?:\s*[,/]\s*\d{1,3}\.\d{1,4})*"
+    r"\s*(?:mm|cm|deg|°|µm|um|ncm|n[·.]cm|rpm|ml|cc)(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
 _PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
@@ -1235,6 +1252,56 @@ _CANONICAL_KIT_TPL_README = (
 _CANONICAL_TPL_READMES = frozenset({_CANONICAL_CATALOG_TPL_README, _CANONICAL_KIT_TPL_README})
 
 
+def _has_invalid_iso_timestamp(text: str) -> bool:
+    """Return True if ``text`` contains an ISO-8601-shaped timestamp with an invalid calendar date/time."""
+    for m in _PHI_ISO_TIMESTAMP_RE.finditer(text):
+        try:
+            datetime(
+                int(m.group("y")),
+                int(m.group("mo")),
+                int(m.group("d")),
+                int(m.group("h")),
+                int(m.group("mi")),
+                int(m.group("s") or "0"),
+            )
+        except ValueError:
+            return True
+    return False
+
+
+def _mask_valid_calendar_and_technical(text: str, *, mask_tech_dims: bool = False) -> str:
+    """Mask validated UUID/hash/OID tokens, real calendar timestamps/dates, and optional explicit decimal mm dimensions."""
+    def _repl_ts(m: re.Match[str]) -> str:
+        try:
+            datetime(
+                int(m.group("y")),
+                int(m.group("mo")),
+                int(m.group("d")),
+                int(m.group("h")),
+                int(m.group("mi")),
+                int(m.group("s") or "0"),
+            )
+        except ValueError:
+            return m.group(0)
+        return " "
+
+    def _repl_date(m: re.Match[str]) -> str:
+        try:
+            datetime(int(m.group("y")), int(m.group("mo")), int(m.group("d")))
+        except ValueError:
+            return m.group(0)
+        return " "
+
+    masked = _PHI_ISO_TIMESTAMP_RE.sub(_repl_ts, text)
+    for rx in _PHI_MASK_RES:
+        masked = rx.sub(" ", masked)
+    masked = _PHI_YMD_DATE_RE.sub(_repl_date, masked)
+    masked = _PHI_DMY_DATE_RE.sub(_repl_date, masked)
+    if mask_tech_dims:
+        masked = _PHI_TECH_DECIMAL_DIM_RE.sub(" ", masked)
+    return masked
+
+
 def _phi_code_for_text(text: str) -> str | None:
     """Return a standardized PHI error code or ``None`` (never echoes raw text)."""
     cleaned = _normalize_phi_text(text)
@@ -1275,10 +1342,15 @@ def _phi_code_for_text(text: str) -> str | None:
         return "PHI_PATIENT_NAME"
     if _GUARD_SSN_RE.search(cleaned) or _GUARD_SSN_RE.search(folded):
         return "PHI_NATIONAL_ID"
-    masked = cleaned
-    for rx in _PHI_MASK_RES:
-        masked = rx.sub(" ", masked)
-    if any(rx.search(masked) for rx in _PHI_PHONE_CONTIGUOUS_RES):
+    if _has_invalid_iso_timestamp(cleaned) or _has_invalid_iso_timestamp(folded):
+        return "PHI_INVALID_TIMESTAMP"
+    masked = _mask_valid_calendar_and_technical(cleaned, mask_tech_dims=False)
+    masked_folded = _mask_valid_calendar_and_technical(folded, mask_tech_dims=False)
+    if (
+        _guard_has_phone_match(masked)
+        or _guard_has_phone_match(masked_folded)
+        or any(rx.search(masked) for rx in _PHI_PHONE_CONTIGUOUS_RES)
+    ):
         return "PHI_PHONE"
     for rx in _PHI_PHONE_INTL_RES:
         for m in rx.finditer(masked):
@@ -1292,11 +1364,21 @@ def _phi_code_for_text(text: str) -> str | None:
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 9 <= digits <= 15:
                 return "PHI_PHONE"
-    if _PHI_ID_GROUPED_RE.search(masked):
+    if _PHI_ID_GROUPED_RE.search(masked) or _PHI_ID_GROUPED_RE.search(masked_folded):
         return "PHI_NATIONAL_ID"
     for m in _PHI_ID_RUN_RE.finditer(masked):
         if not _looks_like_compact_timestamp(m.group(0)):
             return "PHI_NATIONAL_ID"
+    # AUDIT_V2174R P1-1: Canonical ivn.phi_f06_guard separator-stripped digit-run check
+    # (catches grouped card/ID runs and decimal-suffixed IDs while preserving valid ISO timestamps
+    # and explicit decimal technical dimensions).
+    masked_dim = _mask_valid_calendar_and_technical(cleaned, mask_tech_dims=True)
+    masked_folded_dim = _mask_valid_calendar_and_technical(folded, mask_tech_dims=True)
+    for cand_text in (masked_dim, masked_folded_dim):
+        compact_digits = _GUARD_DIGIT_SEP_STRIP_RE.sub("", cand_text)
+        for m in _GUARD_LONG_DIGIT_RUN_RE.finditer(compact_digits):
+            if not _looks_like_compact_timestamp(m.group(0)):
+                return "PHI_NATIONAL_ID"
     if _guard_has_non_latin_script_letter(text) or _guard_has_non_latin_script_letter(cleaned):
         return "PHI_FORBIDDEN_UNICODE"
     return None
@@ -1398,6 +1480,17 @@ def scan_catalog_phi(obj: Any, *, target: str = "catalog") -> list[dict[str, str
             if len(digits) >= 9 and not _looks_like_compact_timestamp(digits):
                 code = _phi_code_for_text(digits) or ("PHI_PHONE" if len(digits) <= 15 else "PHI_NATIONAL_ID")
                 add(code, path, f"Prohibited numeric identifier pattern detected ({code}); value redacted.")
+            return
+        if isinstance(node, numbers.Real):
+            try:
+                fv = float(node)
+            except OverflowError:
+                return
+            if math.isfinite(fv) and abs(fv) >= 1e8:
+                digits = str(int(abs(fv)))
+                if len(digits) >= 9 and not _looks_like_compact_timestamp(digits):
+                    code = _phi_code_for_text(digits) or ("PHI_PHONE" if len(digits) <= 15 else "PHI_NATIONAL_ID")
+                    add(code, path, f"Prohibited numeric identifier pattern detected ({code}); value redacted.")
             return
         if isinstance(node, Mapping):
             for key, val in node.items():

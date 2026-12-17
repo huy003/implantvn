@@ -469,6 +469,56 @@ def implant_profile_frustum_segments(
     return tuple(segs)
 
 
+def implant_profile_solid_segments(
+    *,
+    diameter_mm: float,
+    length_mm: float,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: float = 0.0,
+    apical_dome_height_mm: float = 0.0,
+    allow_wider_apex: bool = False,
+    min_segment_length_mm: float = 1e-3,
+    safe_segment_length_mm: float = 1.001e-3,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return GJK-safe piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` along ``[0, length_mm]``.
+
+    Shares exact collar/body/dome segmentation with ``implant_profile_frustum_segments`` and
+    conservatively encloses any short segment ``seg_len <= min_segment_length_mm`` inside a
+    valid cylinder of diameter ``max(d0, d1)`` within ``[0, length_mm]`` without under-cutting
+    adjacent sections. When total ``length_mm <= min_segment_length_mm``, returns the raw full
+    enclosure so downstream ``ImplantSolid`` construction fails closed cleanly.
+    """
+    segs = implant_profile_frustum_segments(
+        diameter_mm=diameter_mm,
+        length_mm=length_mm,
+        apex_diameter_mm=apex_diameter_mm,
+        platform_diameter_mm=platform_diameter_mm,
+        collar_height_mm=collar_height_mm,
+        apical_dome_height_mm=apical_dome_height_mm,
+        allow_wider_apex=allow_wider_apex,
+    )
+    min_len = _strict_real(min_segment_length_mm, "min_segment_length_mm", allow_zero=False)
+    safe_len = _strict_real(safe_segment_length_mm, "safe_segment_length_mm", allow_zero=False)
+    if safe_len <= min_len:
+        raise CatalogSelectError("safe_segment_length_mm phải lớn hơn min_segment_length_mm")
+    total_len = _strict_real(length_mm, "length_mm", allow_zero=False)
+    if total_len <= min_len:
+        max_d = max(max(d0, d1) for _, _, d0, d1 in segs)
+        return ((0.0, total_len, max_d, max_d),)
+
+    out: list[tuple[float, float, float, float]] = []
+    pad_len = total_len if total_len <= safe_len else safe_len
+    for z0, seg_len, d0, d1 in segs:
+        if seg_len > min_len:
+            out.append((z0, seg_len, d0, d1))
+        else:
+            z_pad = min(max(0.0, z0 + 0.5 * (seg_len - pad_len)), total_len - pad_len)
+            d_pad = max(d0, d1)
+            out.append((z_pad, pad_len, d_pad, d_pad))
+    return tuple(out)
+
+
 def _validate_optional_ref(value: Any, name: str = "catalog_ref") -> Optional[str]:
     if value is None:
         return None
@@ -894,6 +944,7 @@ __all__ = [
     "RankingComparison",
     "compare_catalog_rankings",
     "implant_profile_frustum_segments",
+    "implant_profile_solid_segments",
     "ParametricImplantSpec",
     "ParametricImplantMesh",
     "build_parametric_implant_mesh",

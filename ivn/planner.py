@@ -75,9 +75,14 @@ from ivn.geom.geometry import (
     CroppedOccupancy,
     Implant,
     _TruncatedSinusMask,
+    _collar_frustum_contains_mask,
+    _collar_frustum_grid_counts,
+    _collar_frustum_sampling_bound_mm,
+    _collar_frustum_surface_points_and_ijk,
     _covariant_implant_surface_in_volume,
     _edt_distances_at_points,
     _eval_covariant_clearance_with_cache,
+    _orthonormal,
     _sample_mask_order0_hit,
     _surface_containment_ratio_from_ijk,
     bone_wall_profile,
@@ -111,6 +116,7 @@ from ivn.safety_link import (
     SafetyLinkConfig,
     SafetyLinkError,
     _cap_effective_mm,
+    build_profile_pair_solids,
     drill_envelope_diameter_mm,
     drill_tip_extent_mm,
     measure_safety,
@@ -1839,6 +1845,7 @@ def _compute_batch_roi_ijk(
                 apex_diameter_mm=it.apex_diameter_mm,
                 platform_diameter_mm=it.effective_platform_diameter_mm,
                 collar_height_mm=it.collar_height_mm,
+                apical_dome_height_mm=it.apical_dome_height_mm,
             )
             max_r = max(max_r, 0.5 * d_diam)
             if d_ext is not None:
@@ -1981,21 +1988,10 @@ def _orthonormal_perp(
     frame_basis: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if frame_basis is None:
-        ref = (
-            np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            if abs(float(axis[0])) < 0.9
-            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        )
-    else:
-        ref = (
-            frame_basis[:, 0]
-            if abs(float(np.dot(axis, frame_basis[:, 0]))) < 0.9
-            else frame_basis[:, 1]
-        )
-    u = np.cross(axis, ref)
-    u = u / float(np.linalg.norm(u))
-    w = np.cross(axis, u)
-    return u, w
+        return _orthonormal(axis)
+    ax_local = frame_basis.T @ np.asarray(axis, dtype=np.float64)
+    u_loc, w_loc = _orthonormal(ax_local)
+    return frame_basis @ u_loc, frame_basis @ w_loc
 
 
 def _stabilized_apex_lps(
@@ -2080,43 +2076,6 @@ def _covariant_implant_surface_points_and_ijk(
     return pts_lps, ijk_pts
 
 
-def _collar_frustum_grid_counts(
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    step_mm: float,
-) -> tuple[int, int, int, float, float]:
-    """Shared sampling counts (n_ang, n_z, n_rad, max_r, slant_len) for collar frustum surface & K7 bound."""
-    max_r = max(platform_radius_mm, body_radius_mm)
-    n_ang = max(24, int(math.ceil(2.0 * math.pi * max_r / step_mm)))
-    slant_len = math.hypot(collar_height_mm, platform_radius_mm - body_radius_mm)
-    n_z = max(2, int(math.ceil(slant_len / step_mm)) + 1)
-    n_rad = max(2, int(math.ceil(platform_radius_mm / step_mm)) + 1)
-    return n_ang, n_z, n_rad, max_r, slant_len
-
-
-def _collar_frustum_sampling_bound_mm(
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    *,
-    step_mm: float,
-) -> float:
-    """Exact K7 upper bound (mm) from any point on collar frustum sidewall or platform cap to nearest sample."""
-    n_ang, n_z, n_rad, max_r, slant_len = _collar_frustum_grid_counts(
-        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
-    )
-    max_arc = 2.0 * math.pi * max_r / n_ang
-    slant_step = slant_len / (n_z - 1)
-    top_rad_step = platform_radius_mm / (n_rad - 1)
-    return float(
-        max(
-            0.5 * math.hypot(slant_step, max_arc),
-            0.5 * math.hypot(top_rad_step, max_arc),
-        )
-    )
-
-
 def _collar_frustum_surface_points(
     entry_lps: tuple[float, float, float],
     axis_lps: tuple[float, float, float],
@@ -2142,89 +2101,6 @@ def _collar_frustum_surface_points(
     radii = np.linspace(0.0, platform_radius_mm, n_rad)
     top_disk = (e + radii[:, None, None] * ring[None, :, :]).reshape(-1, 3)
     return np.concatenate([side.reshape(-1, 3), top_disk], axis=0)
-
-
-def _collar_frustum_surface_points_and_ijk(
-    entry_lps: tuple[float, float, float],
-    axis_lps: tuple[float, float, float],
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    *,
-    step_mm: float,
-    vol_origin: np.ndarray,
-    r_vox: np.ndarray,
-    spacing: tuple[float, float, float],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Sample tapered coronal collar frustum in translation-free voxel-local coordinates (AUDIT_V2174 P2-2)."""
-    e = np.asarray(entry_lps, dtype=np.float64)
-    ax = np.asarray(axis_lps, dtype=np.float64)
-    e_vox = r_vox.T @ (e - vol_origin)
-    ax_vox = r_vox.T @ ax
-    ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
-    u_vox, w_vox = _orthonormal_perp(ax_vox)
-    n_ang, n_z, n_rad, _max_r, _slant_len = _collar_frustum_grid_counts(
-        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
-    )
-    ang = np.linspace(0.0, 2.0 * math.pi, n_ang, endpoint=False)
-    ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
-    zs = np.linspace(0.0, collar_height_mm, n_z)
-    rs = platform_radius_mm + (body_radius_mm - platform_radius_mm) * (zs / collar_height_mm)
-    side_vox = (e_vox + zs[:, None, None] * ax_vox[None, None, :]) + rs[:, None, None] * ring_vox[None, :, :]
-    radii = np.linspace(0.0, platform_radius_mm, n_rad)
-    top_disk_vox = (e_vox + radii[:, None, None] * ring_vox[None, :, :]).reshape(-1, 3)
-    pts_vox = np.concatenate([side_vox.reshape(-1, 3), top_disk_vox], axis=0)
-    c_ijk = pts_vox / np.asarray(spacing, dtype=np.float64)
-    c_pts = (pts_vox @ r_vox.T) + vol_origin
-    return c_pts, c_ijk
-
-
-def _collar_frustum_contains_mask(
-    entry_lps: tuple[float, float, float],
-    axis_lps: tuple[float, float, float],
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    structure_mask: np.ndarray,
-    vol: Volume,
-) -> bool:
-    """Exact vectorized interior overlap test between mask voxels and the tapered coronal collar frustum (P0-04)."""
-    e = np.asarray(entry_lps, dtype=np.float64)
-    ax = np.asarray(axis_lps, dtype=np.float64)
-    c_end = e + collar_height_mm * ax
-    max_r = max(platform_radius_mm, body_radius_mm)
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (min(e[0], c_end[0]) - max_r, max(e[0], c_end[0]) + max_r)
-            for y in (min(e[1], c_end[1]) - max_r, max(e[1], c_end[1]) + max_r)
-            for z in (min(e[2], c_end[2]) - max_r, max(e[2], c_end[2]) + max_r)
-        ],
-        dtype=np.float64,
-    )
-    ijk = vol.lps_to_index(corners)
-    lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
-    hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(structure_mask.shape)[::-1])
-    sub = structure_mask[lo[2] : hi[2], lo[1] : hi[1], lo[0] : hi[0]]
-    kk, jj, ii = np.nonzero(sub)
-    if kk.size == 0:
-        return False
-    vol_aff = np.asarray(vol.affine, dtype=np.float64)
-    sp = np.asarray(vol.spacing, dtype=np.float64)
-    r_vox = vol_aff[:3, :3] / sp[None, :]
-    e_vox = r_vox.T @ (e - vol_aff[:3, 3])
-    ax_vox = r_vox.T @ ax
-    ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
-    pts_vox = np.c_[ii + lo[0], jj + lo[1], kk + lo[2]].astype(np.float64) * sp[None, :]
-    rel = pts_vox - e_vox
-    t = rel @ ax_vox
-    radial = np.linalg.norm(rel - np.outer(t, ax_vox), axis=1)
-    in_z = (t >= -1e-12) & (t <= collar_height_mm + 1e-12)
-    if not bool(np.any(in_z)):
-        return False
-    t_in = np.clip(t[in_z], 0.0, collar_height_mm)
-    r_at_t = platform_radius_mm + (body_radius_mm - platform_radius_mm) * (t_in / collar_height_mm)
-    return bool(np.any(radial[in_z] <= r_at_t))
 
 
 def _try_cached_edt_min_dist(
@@ -2509,7 +2385,7 @@ def _augment_safety_metrics_for_collar(
                     merged_eff,
                 )
 
-    # 2. PairSafetyConfig clearance/overlap against exact piecewise collar + offset body (+ dome) solids
+    # 2. PairSafetyConfig clearance/overlap against shared piecewise collar + offset body (+ dome) solids
     if (
         (item.collar_height_mm > 0.0 or item.apical_dome_height_mm > 0.0)
         and safety_cfg.pairs is not None
@@ -2517,32 +2393,12 @@ def _augment_safety_metrics_for_collar(
     ):
         pc = safety_cfg.pairs
         try:
-            ax_arr = np.asarray(plan.axis_lps, dtype=np.float64)
-            ax_norm = float(np.linalg.norm(ax_arr))
-            ax_unit = ax_arr / ax_norm if ax_norm > 0.0 else ax_arr
-            segs = implant_profile_frustum_segments(
-                diameter_mm=item.diameter_mm,
-                length_mm=item.length_mm,
+            cand_parts = build_profile_pair_solids(
+                plan,
                 apex_diameter_mm=eff_apex,
                 platform_diameter_mm=eff_plat,
                 collar_height_mm=item.collar_height_mm,
                 apical_dome_height_mm=item.apical_dome_height_mm,
-                allow_wider_apex=True,
-            )
-            cand_parts = tuple(
-                ImplantSolid(
-                    "__candidate__",
-                    (
-                        float(plan.platform_lps[0] + z0 * ax_unit[0]),
-                        float(plan.platform_lps[1] + z0 * ax_unit[1]),
-                        float(plan.platform_lps[2] + z0 * ax_unit[2]),
-                    ),
-                    plan.axis_lps,
-                    seg_len,
-                    d0,
-                    d1,
-                )
-                for z0, seg_len, d0, d1 in segs
             )
             min_dists: list[float] = []
             max_angs: list[float] = []
@@ -2992,9 +2848,10 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     apex_diameter_mm=item.apex_diameter_mm,
                     platform_diameter_mm=item.effective_platform_diameter_mm,
                     collar_height_mm=item.collar_height_mm,
+                    apical_dome_height_mm=item.apical_dome_height_mm,
                 )
+                drill_env_diam = drill_diam
                 if drill_ext is not None:
-                    drill_env_diam = drill_diam
                     drill_apex_lps = (
                         float(p[0] + drill_ext * ax[0]),
                         float(p[1] + drill_ext * ax[1]),
@@ -3302,6 +3159,10 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     ):
                         safety_kwargs["platform_diameter_mm"] = item.effective_platform_diameter_mm
                         safety_kwargs["collar_height_mm"] = item.collar_height_mm
+                    if (safety_has_var_kw or "apical_dome_height_mm" in safety_kw_names) and (
+                        item.dome_specified or item.apical_dome_height_mm > 0.0
+                    ):
+                        safety_kwargs["apical_dome_height_mm"] = item.apical_dome_height_mm
                     safety_metrics = dict(
                         measure_safety(plan, config.safety, **safety_kwargs).metrics
                     )

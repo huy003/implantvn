@@ -974,10 +974,22 @@ def _sample_mask_nearest(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
 
 
 def _orthonormal(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    helper = np.array([1.0, 0, 0]) if abs(axis[0]) < 0.9 else np.array([0, 1.0, 0])
-    u = np.cross(axis, helper)
-    u /= np.linalg.norm(u)
-    return u, np.cross(axis, u)
+    """Return a deterministic right-handed orthonormal plane basis ``(u, w)`` perpendicular to unit ``axis``.
+
+    Uses ``cross(axis, e_x)`` everywhere outside a tight ``1e-6`` squared-sine cone around ``(+-1, 0, 0)``
+    (eliminating the ``|axis[0]| == 0.9`` floating-point tie flip across SE(3) poses while preserving
+    exact sign-flip equivariance under axis-aligned DICOM flips ``diag(+-1, +-1, +-1)`` and bit-exact
+    compatibility for all standard/tilted axes).
+    """
+    ax = np.asarray(axis, dtype=np.float64)
+    n = float(np.linalg.norm(ax))
+    if n > 0.0 and n != 1.0:
+        ax = ax / n
+    yz2 = float(ax[1] * ax[1] + ax[2] * ax[2])
+    helper = np.array([1.0, 0.0, 0.0], dtype=np.float64) if yz2 > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u = np.cross(ax, helper)
+    u /= float(np.linalg.norm(u))
+    return u, np.cross(ax, u)
 
 
 _DEFAULT_SURFACE_STEP_MM = 0.1
@@ -1055,6 +1067,214 @@ def _covariant_implant_surface_in_volume(
     ijk = pts_vox / np.asarray(sp, dtype=np.float64)
     pts_lps = (pts_vox @ r_vox.T) + vol_origin
     return pts_lps, ijk
+
+
+def _collar_frustum_grid_counts(
+    platform_radius_mm: float,
+    body_radius_mm: float,
+    collar_height_mm: float,
+    step_mm: float,
+) -> tuple[int, int, int, float, float]:
+    """Shared sampling counts (n_ang, n_z, n_rad, max_r, slant_len) for collar frustum surface & K7 bound."""
+    max_r = max(platform_radius_mm, body_radius_mm)
+    n_ang = max(24, int(math.ceil(2.0 * math.pi * max_r / step_mm)))
+    slant_len = math.hypot(collar_height_mm, platform_radius_mm - body_radius_mm)
+    n_z = max(2, int(math.ceil(slant_len / step_mm)) + 1)
+    n_rad = max(2, int(math.ceil(platform_radius_mm / step_mm)) + 1)
+    return n_ang, n_z, n_rad, max_r, slant_len
+
+
+def _collar_frustum_sampling_bound_mm(
+    platform_radius_mm: float,
+    body_radius_mm: float,
+    collar_height_mm: float,
+    *,
+    step_mm: float,
+) -> float:
+    """Exact K7 upper bound (mm) from any point on collar frustum sidewall or platform cap to nearest sample."""
+    n_ang, n_z, n_rad, max_r, slant_len = _collar_frustum_grid_counts(
+        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
+    )
+    max_arc = 2.0 * math.pi * max_r / n_ang
+    slant_step = slant_len / (n_z - 1)
+    top_rad_step = platform_radius_mm / (n_rad - 1)
+    return float(
+        max(
+            0.5 * math.hypot(slant_step, max_arc),
+            0.5 * math.hypot(top_rad_step, max_arc),
+        )
+    )
+
+
+def _collar_frustum_surface_points_and_ijk(
+    entry_lps: tuple[float, float, float],
+    axis_lps: tuple[float, float, float],
+    platform_radius_mm: float,
+    body_radius_mm: float,
+    collar_height_mm: float,
+    *,
+    step_mm: float,
+    vol_origin: np.ndarray,
+    r_vox: np.ndarray,
+    spacing: tuple[float, float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample tapered coronal collar frustum in translation-free SE(3)-covariant voxel-local coordinates."""
+    e = np.asarray(entry_lps, dtype=np.float64)
+    ax = np.asarray(axis_lps, dtype=np.float64)
+    ax_norm = float(np.linalg.norm(ax))
+    if ax_norm > 0.0 and ax_norm != 1.0:
+        ax = ax / ax_norm
+    e_vox = r_vox.T @ (e - vol_origin)
+    ax_vox = r_vox.T @ ax
+    ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
+    u_vox, w_vox = _orthonormal(ax_vox)
+    n_ang, n_z, n_rad, _max_r, _slant_len = _collar_frustum_grid_counts(
+        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
+    )
+    ang = np.linspace(0.0, 2.0 * math.pi, n_ang, endpoint=False)
+    ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
+    zs = np.linspace(0.0, collar_height_mm, n_z)
+    rs = platform_radius_mm + (body_radius_mm - platform_radius_mm) * (zs / collar_height_mm)
+    side_vox = (e_vox + zs[:, None, None] * ax_vox[None, None, :]) + rs[:, None, None] * ring_vox[None, :, :]
+    radii = np.linspace(0.0, platform_radius_mm, n_rad)
+    top_disk_vox = (e_vox + radii[:, None, None] * ring_vox[None, :, :]).reshape(-1, 3)
+    pts_vox = np.concatenate([side_vox.reshape(-1, 3), top_disk_vox], axis=0)
+    c_ijk = pts_vox / np.asarray(spacing, dtype=np.float64)
+    c_pts = (pts_vox @ r_vox.T) + vol_origin
+    return c_pts, c_ijk
+
+
+def _collar_frustum_contains_mask(
+    entry_lps: tuple[float, float, float],
+    axis_lps: tuple[float, float, float],
+    platform_radius_mm: float,
+    body_radius_mm: float,
+    collar_height_mm: float,
+    structure_mask: np.ndarray,
+    vol: Volume,
+) -> bool:
+    """Exact vectorized interior overlap test between mask voxels and the tapered coronal collar frustum."""
+    e = np.asarray(entry_lps, dtype=np.float64)
+    ax = np.asarray(axis_lps, dtype=np.float64)
+    ax_norm = float(np.linalg.norm(ax))
+    if ax_norm > 0.0 and ax_norm != 1.0:
+        ax = ax / ax_norm
+    c_end = e + collar_height_mm * ax
+    max_r = max(platform_radius_mm, body_radius_mm)
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (min(e[0], c_end[0]) - max_r, max(e[0], c_end[0]) + max_r)
+            for y in (min(e[1], c_end[1]) - max_r, max(e[1], c_end[1]) + max_r)
+            for z in (min(e[2], c_end[2]) - max_r, max(e[2], c_end[2]) + max_r)
+        ],
+        dtype=np.float64,
+    )
+    ijk = vol.lps_to_index(corners)
+    lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
+    hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(structure_mask.shape)[::-1])
+    sub = structure_mask[lo[2] : hi[2], lo[1] : hi[1], lo[0] : hi[0]]
+    kk, jj, ii = np.nonzero(sub)
+    if kk.size == 0:
+        return False
+    vol_aff = np.asarray(vol.affine, dtype=np.float64)
+    sp = np.asarray(vol.spacing, dtype=np.float64)
+    r_vox = vol_aff[:3, :3] / sp[None, :]
+    e_vox = r_vox.T @ (e - vol_aff[:3, 3])
+    ax_vox = r_vox.T @ ax
+    ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
+    pts_vox = np.c_[ii + lo[0], jj + lo[1], kk + lo[2]].astype(np.float64) * sp[None, :]
+    rel = pts_vox - e_vox
+    t = rel @ ax_vox
+    radial = np.linalg.norm(rel - np.outer(t, ax_vox), axis=1)
+    in_z = (t >= -1e-12) & (t <= collar_height_mm + 1e-12)
+    if not bool(np.any(in_z)):
+        return False
+    t_in = np.clip(t[in_z], 0.0, collar_height_mm)
+    r_at_t = platform_radius_mm + (body_radius_mm - platform_radius_mm) * (t_in / collar_height_mm)
+    return bool(np.any(radial[in_z] <= r_at_t))
+
+
+def _collar_frustum_clearance_to_structure(
+    entry_lps: tuple[float, float, float],
+    axis_lps: tuple[float, float, float],
+    platform_radius_mm: float,
+    body_radius_mm: float,
+    collar_height_mm: float,
+    structure: LabelMap | np.ndarray,
+    vol: Volume,
+    *,
+    error_budget_mm: float,
+    structure_name: str,
+    surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
+    mask_affine: np.ndarray | None = None,
+) -> dict:
+    """Single-source-of-truth K7 clearance/collision for a tapered coronal collar frustum against a risk mask."""
+    aff, sp = _validate_volume_grid(vol, "vol")
+    budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
+    step = _validate_positive_float(surface_step_mm, "surface_step_mm")
+    if not isinstance(structure_name, str) or not structure_name.strip():
+        raise GeometryError("structure_name: phải là chuỗi không rỗng")
+    struct_mask = _unpack_mask(
+        structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
+    )
+    if not bool(struct_mask.any()):
+        raise GeometryError(f"{structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'")
+    r_vox, vol_origin = _voxel_rotation_and_origin(aff, sp)
+    _c_pts, c_ijk = _collar_frustum_surface_points_and_ijk(
+        entry_lps,
+        axis_lps,
+        platform_radius_mm,
+        body_radius_mm,
+        collar_height_mm,
+        step_mm=step,
+        vol_origin=vol_origin,
+        r_vox=r_vox,
+        spacing=sp,
+    )
+    nk, nj, ni = vol.data.shape
+    shape = np.array([ni, nj, nk], dtype=np.float64)
+    if (
+        not np.all(np.isfinite(c_ijk))
+        or np.any(c_ijk < -_FOV_INDEX_TOL)
+        or np.any(c_ijk > (shape - 1.0) + _FOV_INDEX_TOL)
+    ):
+        raise GeometryError("Collar frustum nằm (một phần) ngoài FOV — không đo")
+    c_ijk = np.clip(c_ijk, 0.0, shape - 1.0)
+    half_voxel = 0.5 * max(sp)
+    c_disc = float(round(half_voxel, 3))
+
+    surface_hit = _sample_mask_order0_hit(struct_mask, c_ijk)
+    interior_hit = _collar_frustum_contains_mask(
+        entry_lps, axis_lps, platform_radius_mm, body_radius_mm, collar_height_mm, struct_mask, vol
+    )
+    if surface_hit or interior_hit:
+        return {
+            "value_mm": 0.0,
+            "value_after_budget_mm": float(round(0.0 - budget, 3)),
+            "collision": True,
+            "discretization_mm": c_disc,
+        }
+    if isinstance(struct_mask, _TruncatedSinusMask):
+        raise GeometryError("truncated_sinus: không xác định khoảng hở khi mask chạm biên FOV")
+
+    q_k0 = max(0, int(np.floor(c_ijk[:, 2].min())))
+    q_k1 = min(nk - 1, int(np.ceil(c_ijk[:, 2].max())))
+    q_j0 = max(0, int(np.floor(c_ijk[:, 1].min())))
+    q_j1 = min(nj - 1, int(np.ceil(c_ijk[:, 1].max())))
+    q_i0 = max(0, int(np.floor(c_ijk[:, 0].min())))
+    q_i1 = min(ni - 1, int(np.ceil(c_ijk[:, 0].max())))
+    d = _edt_distances_at_points(struct_mask, c_ijk, sp, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1)
+    bound = mask_discretization_bound_mm(sp) + _collar_frustum_sampling_bound_mm(
+        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm=step
+    )
+    measured = max(0.0, float(float(d.min()) - bound))
+    return {
+        "value_mm": float(round(measured, 3)),
+        "value_after_budget_mm": float(round(measured - budget, 3)),
+        "collision": False,
+        "discretization_mm": c_disc,
+    }
 
 
 def _surface_containment_ratio_from_ijk(
@@ -1203,6 +1423,8 @@ def _eval_covariant_clearance_with_cache(
         structure_name=evaluator._structure_name,  # type: ignore[attr-defined]
         surface_step_mm=step,
         covariant=True,
+        exact_axis_lps=exact_axis_lps,
+        exact_length_mm=exact_length_mm,
     )
 
 
@@ -1515,6 +1737,8 @@ def clearance_to_structure(
     canal_continuity: CanalContinuity | None = None,
     surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
     covariant: bool = False,
+    exact_axis_lps: tuple[float, float, float] | None = None,
+    exact_length_mm: float | None = None,
 ) -> dict:
     """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm, ``CBCT_LPS``).
 
@@ -1564,7 +1788,14 @@ def clearance_to_structure(
 
     gap = _check_canal(canal_continuity)
     if covariant:
-        pts, ijk = _covariant_implant_surface_in_volume(imp, aff, sp, step)
+        pts, ijk = _covariant_implant_surface_in_volume(
+            imp,
+            aff,
+            sp,
+            step,
+            exact_axis_lps=exact_axis_lps,
+            exact_length_mm=exact_length_mm,
+        )
     else:
         pts = implant_surface_points(imp, step_mm=step)
         ijk = _lps_to_index_affine(aff, pts)

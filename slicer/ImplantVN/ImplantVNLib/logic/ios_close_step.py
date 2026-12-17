@@ -341,16 +341,30 @@ def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *,
         meta["ios_close"] = info
 
     meshes = list(getattr(bundle, "meshes", ()) or ())
-    active_names = {m.name for m in meshes if hasattr(m, "name")}
+    name_counts: Dict[Any, int] = {}
+    for m in meshes:
+        m_name = getattr(m, "name", None)
+        if m_name is not None:
+            name_counts[m_name] = name_counts.get(m_name, 0) + 1
+    active_names = set(name_counts.keys())
+    ambiguous_names = {k for k, cnt in name_counts.items() if cnt > 1}
     for stale_key in list(cad.keys()):
         if stale_key not in active_names:
             cad.pop(stale_key, None)
     for stale_key in list(info.keys()):
         if stale_key not in active_names:
             info.pop(stale_key, None)
+    for dup_name in ambiguous_names:
+        cad.pop(dup_name, None)
+        info[dup_name] = {
+            "status": "UNKNOWN",
+            "error": "IOSCloseError: trùng tên lưới trong bundle — không xác định được lưới nguồn",
+        }
 
     ctx_sha = _bundle_context_fingerprint(bundle, params)
     for m in meshes:
+        if getattr(m, "name", None) in ambiguous_names:
+            continue
         try:
             mesh_is_open = is_open(m.vertices_lps, m.faces)
         except IOSCloseError as exc:
@@ -404,13 +418,27 @@ def cad_mesh_for(bundle: Any, name: str, params: Optional[IOSCloseParams] = None
     meta = getattr(bundle, "meta", None)
     info = meta.get("ios_close") if isinstance(meta, dict) else None
 
-    src = next((m for m in getattr(bundle, "meshes", ()) if getattr(m, "name", None) == name), None)
-    if src is None:
+    matches = [
+        m for m in (getattr(bundle, "meshes", ()) or ())
+        if getattr(m, "name", None) == name
+    ]
+    if len(matches) != 1:
         if isinstance(cad, dict):
             cad.pop(name, None)
-        if isinstance(info, dict):
+        if len(matches) > 1:
+            if isinstance(meta, dict):
+                ios_info = meta.get("ios_close")
+                if not isinstance(ios_info, dict):
+                    ios_info = {}
+                    meta["ios_close"] = ios_info
+                ios_info[name] = {
+                    "status": "UNKNOWN",
+                    "error": "IOSCloseError: trùng tên lưới trong bundle — không xác định được lưới nguồn",
+                }
+        elif isinstance(info, dict):
             info.pop(name, None)
         return None
+    src = matches[0]
     try:
         mesh_is_open = is_open(src.vertices_lps, src.faces)
     except IOSCloseError as exc:
