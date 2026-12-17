@@ -1840,8 +1840,8 @@ def test_23_r2_p2_2_review_graph_evil_str_keys_and_p3_1_duplicate_site_id() -> N
         site_id="IMP-47",
     )
 
-    # P2-2: EvilStr keys in ReviewGraph.__dict__ ("a" or "log") rejected cleanly with 0 echo
-    for evil_key_name in ("a", "log"):
+    # P2-2: EvilStr keys in ReviewGraph.__dict__ ("a" or "_log_entries") rejected cleanly with 0 echo
+    for evil_key_name in ("a", "_log_entries"):
         rg_bad = ReviewGraph()
         rg_bad.add(Artifact("implant", "plan"))
         d = object.__getattribute__(rg_bad, "__dict__")

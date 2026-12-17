@@ -39,7 +39,12 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ALLOWED as _REVIEW_ALLOWED_STATES, Artifact, ReviewGraph
+from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED_STATES,
+    Artifact,
+    ReviewGraph,
+    _AuditLogList as _AUDIT_LOG_LIST_CLS,
+)
 
 __all__ = [
     "DrillSequenceQCStepError",
@@ -64,6 +69,8 @@ _QC_CLS = OsteotomySequenceQC
 _STEP_CLS = OsteotomyDrillStep
 _THRESH_CLS = OsteotomySequenceThresholds
 _RG_CLS = ReviewGraph
+_RG_EXPECTED_KEYS: FrozenSet[str] = frozenset(ReviewGraph().__dict__.keys())
+_RG_LEGACY_KEYS: FrozenSet[str] = frozenset({"a", "log"})
 _ART_CLS = Artifact
 _QC_VALIDATE_ORIG = OsteotomySequenceQC.validate
 _STEP_VALIDATE_ORIG = OsteotomyDrillStep.validate
@@ -170,12 +177,12 @@ def _inspect_review_graph_readonly(review_graph: Optional[Any]) -> Optional[Dict
     if (
         type(rg_dict) is not dict
         or not all(type(k) is str for k in rg_dict.keys())
-        or set(rg_dict.keys()) != {"a", "log"}
+        or set(rg_dict.keys()) not in (_RG_EXPECTED_KEYS, _RG_LEGACY_KEYS)
     ):
         raise DrillSequenceQCStepError("review_graph has unexpected attributes")
     artifacts = rg_dict["a"]
-    log_entries = rg_dict["log"]
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    log_entries = rg_dict["_log_entries"] if "_log_entries" in rg_dict else rg_dict["log"]
+    if type(artifacts) is not dict or type(log_entries) not in (list, _AUDIT_LOG_LIST_CLS):
         raise DrillSequenceQCStepError("review_graph internals must be exact dict and list")
 
     state_counts: Dict[str, int] = {st: 0 for st in sorted(_RG_ALLOWED_STATES)}

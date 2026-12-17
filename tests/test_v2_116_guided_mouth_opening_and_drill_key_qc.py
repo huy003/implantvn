@@ -1855,7 +1855,7 @@ def test_19_r3_p2_1_max_batch_6reason_failing_sites_and_p2_2_uninitialized_revie
         guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=rg_no_a)
 
     rg_no_log = ReviewGraph()
-    del rg_no_log.log
+    del rg_no_log._log_entries
     with pytest.raises(DrillKeyStepError, match="INVALID_INTERNAL_CONTAINERS"):
         guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=rg_no_log)
 

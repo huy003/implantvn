@@ -27,7 +27,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph
+from ivn.review import ReviewGraph, _AuditLogList as _ORIG_AUDIT_LOG_LIST_CLS
 
 __all__ = [
     "PhiF06GuardError",
@@ -45,6 +45,7 @@ _ORIG_STACK_CLS = GuidedHandpieceStackSpec
 _ORIG_THR_CLS = MouthOpeningClearanceThresholds
 _ORIG_QC_CLS = GuidedMouthOpeningAndKeyQC
 _ORIG_REVIEW_GRAPH_CLS = ReviewGraph
+_ORIG_REVIEW_GRAPH_LOG_PROP = ReviewGraph.__dict__.get("log")
 
 _ORIG_STACK_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedHandpieceStackSpec))
 _ORIG_THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(MouthOpeningClearanceThresholds))
@@ -411,23 +412,29 @@ def _verify_review_graph_read_only(review_graph: object) -> int:
         dict_desc = cls_dict.get("__dict__")
         if dict_desc is not None and type(dict_desc).__name__ not in ("getset_descriptor", "member_descriptor"):
             raise DrillKeyStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
-        for attr_name in ("a", "log"):
+        for attr_name in ("a", "log", "_log_entries"):
             if attr_name in cls_dict:
                 desc = cls_dict[attr_name]
+                if attr_name == "log" and desc is _ORIG_REVIEW_GRAPH_LOG_PROP:
+                    continue
                 if hasattr(desc, "__get__") or hasattr(desc, "__set__") or hasattr(desc, "__delete__"):
                     raise DrillKeyStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
     try:
         raw_rg_dict = object.__getattribute__(review_graph, "__dict__")
-        raw_a = object.__getattribute__(review_graph, "a")
-        raw_log = object.__getattribute__(review_graph, "log")
     except AttributeError:
         raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS") from None
+    if type(raw_rg_dict) is not dict or "a" not in raw_rg_dict:
+        raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS")
+    raw_a = raw_rg_dict["a"]
+    if "_log_entries" in raw_rg_dict:
+        raw_log = raw_rg_dict["_log_entries"]
+    elif "log" in raw_rg_dict:
+        raw_log = raw_rg_dict["log"]
+    else:
+        raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS")
     if (
-        type(raw_rg_dict) is not dict
-        or "a" not in raw_rg_dict
-        or "log" not in raw_rg_dict
-        or type(raw_a) is not dict
-        or type(raw_log) is not list
+        type(raw_a) is not dict
+        or type(raw_log) not in (list, _ORIG_AUDIT_LOG_LIST_CLS)
     ):
         raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS")
     return len(raw_a)
