@@ -2,7 +2,7 @@
 & Loading-Protocol QC Engine.
 
 Evaluates strictly **clinician-entered intraoperative mechanical measurements**
-(insertion torque in Ncm and/or resonance frequency analysis ISQ on the 1–100 scale)
+(insertion torque in Ncm and resonance frequency analysis ISQ on the 1–100 scale)
 combined with exact 3D Euclidean cross-arch splinting geometry (bilateral left/right
 stabilization support, splinted implant count, and ``SE(3)``-invariant cross-arch span)
 and explicit clinical contraindication flags against caller-supplied immediate-loading
@@ -20,7 +20,7 @@ Clinical & F06 Safety Guarantees:
   ``requires_doctor_confirmation=True``, ``phi_free=True``, and
   ``clinician_measured_only=True``.
 - **Canonical guard reuse:** Reuses ``ivn.phi_f06_guard`` helpers bound at module load
-  (zero duplicated PHI/F06 regexes, zero echo on rejection).
+  plus a local identifier check shared with the diagnostics wrapper.
 - **Tamper-proof & numerically hardened:** Frozen dataclasses reject subclasses,
   ``@property``/descriptor shadowing, ``EvilStr``/``EvilFloat``/``EvilInt``/``bool``/
   ``UserList``/``deque``, ``NaN``/``Inf``/``10**400``, NFC/NFD/NFKC duplicate site IDs,
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from re import compile as _compile_pattern
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 import unicodedata
 
@@ -85,9 +86,10 @@ PRIMARY_STABILITY_FAILURE_REASONS: Tuple[str, ...] = (
     "INSUFFICIENT_SPLINTED_IMPLANT_COUNT",
     "CROSS_ARCH_SPLINT_SPAN_INSUFFICIENT",
     "MISSING_BILATERAL_SPLINT_SUPPORT",
+    "DEGENERATE_FULL_ARCH_SUPPORT",
     "PARAFUNCTION_CONTRAINDICATION",
     "MAJOR_GRAFT_CONTRAINDICATION",
-    "MEASUREMENT_INCOMPLETE",
+    "INCOMPLETE_PRIMARY_STABILITY_DATA",
 )
 PRIMARY_STABILITY_FAILURE_REASON_SET: FrozenSet[str] = frozenset(PRIMARY_STABILITY_FAILURE_REASONS)
 
@@ -99,6 +101,15 @@ _BOUNDARY_REL_EPS: float = 1e-9
 _REVERIFY_REL_TOL: float = 1e-11
 _MAX_SITES: int = 64
 _MAX_ISQ_SCALE: float = 100.0
+# Numerical coincidence tolerance shared with the A-P spread QC convention.
+_MIN_COINCIDENT_MM = 1e-6
+
+# Supplement the shared guard at both ingress and export. Match any parenthesized
+# DICOM tag, plus file-meta and structure-set tags in unparenthesized forms.
+_LOADING_ID_MARKER = _compile_pattern(
+    r"sitehu|d[1-5]bone|\([0-9a-f]{4},[0-9a-f]{4}\)"
+    r"|(?:0002|3006)[,|;:._/-]?[0-9a-f]{4}"
+)
 
 _ALLOWED_NUMPY_INT_TYPES: Tuple[type, ...] = tuple(
     t
@@ -204,7 +215,7 @@ def _clean_zero(value: float) -> float:
 def _guard_identifier(value: object, label: str) -> str:
     """Validate identifier via module-load-bound ivn.phi_f06_guard (zero echo)."""
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=label,
             ascii_only=False,
@@ -213,6 +224,9 @@ def _guard_identifier(value: object, label: str) -> str:
         )
     except _PhiF06GuardError as exc:
         raise PrimaryStabilityLoadingError(str(exc)) from None
+    if _LOADING_ID_MARKER.search("".join(_canonical_dup_key(clean).casefold().split())):
+        raise PrimaryStabilityLoadingError(f"{label}: FORBIDDEN_IDENTIFIER")
+    return clean
 
 
 def _canonical_dup_key(identifier: str) -> str:
@@ -325,6 +339,29 @@ def _safe_dist3(a: Tuple[float, float, float], b: Tuple[float, float, float]) ->
     return _clean_zero(dist)
 
 
+def _has_support_area(points: Sequence[Tuple[float, float, float]]) -> bool:
+    """Require support in the transverse LPS plane, including A-P (Y) spread.
+
+    Test perpendicular distance from a long baseline, avoiding products of
+    unscaled coordinates. Height alone cannot give a line of supports area.
+    This is a degeneracy check only, not a clinical A-P or cantilever limit.
+    """
+    if len(points) < 3:
+        return False
+    x0, y0, _ = min(points)
+    dx, dy = max(
+        ((x - x0, y - y0) for x, y, _ in points),
+        key=lambda v: (math.hypot(*v), v),
+    )
+    length = math.hypot(dx, dy)
+    if length <= _MIN_COINCIDENT_MM:
+        return False
+    ux, uy = dx / length, dy / length
+    # At extreme scales, allow for rounding of the unit vector and both products.
+    tolerance = max(_MIN_COINCIDENT_MM, 8 * math.ulp(length))
+    return any(abs(ux * (y - y0) - uy * (x - x0)) > tolerance for x, y, _ in points)
+
+
 def _safe_mean(values: Sequence[float], label: str) -> float:
     """Exact permutation-invariant, overflow-safe arithmetic mean over non-empty positive floats."""
     ordered = sorted(values)
@@ -382,8 +419,8 @@ def _validate_site_raw(obj: object, label: str = "site") -> Dict[str, object]:
 
     if torque is not None and torque <= 0.0:
         raise PrimaryStabilityLoadingError(f"{label}.insertion_torque_ncm: MUST_BE_POSITIVE")
-    if isq is not None and not (0.0 < isq <= _MAX_ISQ_SCALE):
-        raise PrimaryStabilityLoadingError(f"{label}.isq_value: MUST_BE_IN_0_TO_100")
+    if isq is not None and not (1.0 <= isq <= _MAX_ISQ_SCALE):
+        raise PrimaryStabilityLoadingError(f"{label}.isq_value: MUST_BE_IN_1_TO_100")
 
     if source == "clinician_torque_wrench" and isq is not None:
         raise PrimaryStabilityLoadingError(f"{label}.isq_value: CONTRADICTS_MEASUREMENT_SOURCE")
@@ -423,8 +460,8 @@ def _validate_thresholds_raw(obj: object) -> Dict[str, object]:
         raise PrimaryStabilityLoadingError("thresholds.torque: MIN_SPLINTED_EXCEEDS_MEAN_MIN")
     if min_splint_mean_t > max_safe_t:
         raise PrimaryStabilityLoadingError("thresholds.torque: MIN_SPLINTED_MEAN_EXCEEDS_MAX_SAFE")
-    if not (0.0 < min_single_isq <= _MAX_ISQ_SCALE) or not (0.0 < min_splint_isq <= _MAX_ISQ_SCALE):
-        raise PrimaryStabilityLoadingError("thresholds.isq: MUST_BE_IN_0_TO_100")
+    if not (1.0 <= min_single_isq <= _MAX_ISQ_SCALE) or not (1.0 <= min_splint_isq <= _MAX_ISQ_SCALE):
+        raise PrimaryStabilityLoadingError("thresholds.isq: MUST_BE_IN_1_TO_100")
     if not (2 <= min_count <= _MAX_SITES):
         raise PrimaryStabilityLoadingError("thresholds.min_splinted_implant_count: OUT_OF_RANGE")
     if min_span <= 0.0:
@@ -443,7 +480,8 @@ class SitePrimaryStabilityMeasurement:
 
     ``measurement_source`` MUST be one of ``"clinician_torque_wrench"``,
     ``"clinician_rfa_isq"``, or ``"clinician_both"`` (strict F06 ban on CBCT/HU/GV
-    inference).
+    inference). Both modalities have mandatory thresholds, so single-modality
+    records can be reported but cannot pass.
     """
 
     site_id: str
@@ -595,7 +633,7 @@ def _compute_loading_core(
             "cross_arch_span_mm": 0.0,
             "has_left_support": False,
             "has_right_support": False,
-            "failure_reasons": ("MEASUREMENT_INCOMPLETE",),
+            "failure_reasons": ("INCOMPLETE_PRIMARY_STABILITY_DATA",),
             "recommended_protocol_class": "UNKNOWN",
             "status": "UNKNOWN",
             "passed": False,
@@ -608,7 +646,6 @@ def _compute_loading_core(
     has_right = False
     any_parafunction = False
     any_major_graft = False
-    any_incomplete = False
 
     for sd in sites_raw:
         points.append(sd["platform_lps"])  # type: ignore[arg-type]
@@ -622,7 +659,6 @@ def _compute_loading_core(
         if sd["requires_major_simultaneous_graft"] is True:
             any_major_graft = True
 
-        src = sd["measurement_source"]
         t_val = sd["insertion_torque_ncm"]
         q_val = sd["isq_value"]
 
@@ -631,10 +667,9 @@ def _compute_loading_core(
         if q_val is not None:
             isqs.append(q_val)  # type: ignore[arg-type]
 
-        if src in ("clinician_torque_wrench", "clinician_both") and t_val is None:
-            any_incomplete = True
-        if src in ("clinician_rfa_isq", "clinician_both") and q_val is None:
-            any_incomplete = True
+    # Both modalities have mandatory thresholds, independent of source labels.
+    complete_torque = len(torques) == n_sites
+    any_incomplete = not complete_torque or len(isqs) != n_sites
 
     min_torque: Optional[float] = _clean_zero(min(torques)) if torques else None
     max_torque: Optional[float] = _clean_zero(max(torques)) if torques else None
@@ -643,11 +678,16 @@ def _compute_loading_core(
     min_isq: Optional[float] = _clean_zero(min(isqs)) if isqs else None
     mean_isq: Optional[float] = _safe_mean(isqs, "mean_isq") if isqs else None
 
+    bilateral_full = loading_mode == "splinted_full_arch" and has_left and has_right
     cross_arch_span = 0.0
     for i in range(n_sites):
         pi = points[i]
         for j in range(i + 1, n_sites):
             dist = _safe_dist3(pi, points[j])
+            if dist <= _MIN_COINCIDENT_MM:
+                raise PrimaryStabilityLoadingError("sites: COINCIDENT_PLATFORMS")
+            if bilateral_full and {sites_raw[i]["side"], sites_raw[j]["side"]} != {"left", "right"}:
+                continue
             if dist > cross_arch_span:
                 cross_arch_span = dist
     cross_arch_span = _clean_zero(cross_arch_span)
@@ -675,7 +715,10 @@ def _compute_loading_core(
     if min_isq is not None and min_isq < min_site_isq_thr - _boundary_tol(min_site_isq_thr):
         reasons.append("INSUFFICIENT_ISQ_STABILITY")
     if is_splinted:
-        if mean_torque is not None and mean_torque < min_splinted_mean_thr - _boundary_tol(min_splinted_mean_thr):
+        if (
+            complete_torque and mean_torque is not None
+            and mean_torque < min_splinted_mean_thr - _boundary_tol(min_splinted_mean_thr)
+        ):
             reasons.append("SPLINTED_MEAN_TORQUE_INSUFFICIENT")
         if n_sites < min_splinted_count_thr:
             reasons.append("INSUFFICIENT_SPLINTED_IMPLANT_COUNT")
@@ -683,15 +726,17 @@ def _compute_loading_core(
             reasons.append("CROSS_ARCH_SPLINT_SPAN_INSUFFICIENT")
     if loading_mode == "splinted_full_arch" and not (has_left and has_right):
         reasons.append("MISSING_BILATERAL_SPLINT_SUPPORT")
+    if loading_mode == "splinted_full_arch" and not _has_support_area(points):
+        reasons.append("DEGENERATE_FULL_ARCH_SUPPORT")
     if any_parafunction and not allow_para:
         reasons.append("PARAFUNCTION_CONTRAINDICATION")
     if any_major_graft and not allow_graft:
         reasons.append("MAJOR_GRAFT_CONTRAINDICATION")
     if any_incomplete:
-        reasons.append("MEASUREMENT_INCOMPLETE")
+        reasons.append("INCOMPLETE_PRIMARY_STABILITY_DATA")
 
     reasons_tuple = tuple(reasons)
-    hard_failures = [r for r in reasons_tuple if r != "MEASUREMENT_INCOMPLETE"]
+    hard_failures = [r for r in reasons_tuple if r != "INCOMPLETE_PRIMARY_STABILITY_DATA"]
     if not reasons_tuple:
         status = "PASS"
         protocol_class = "IMMEDIATE_LOADING_CANDIDATE"
@@ -815,7 +860,7 @@ def _validate_qc_raw(obj: object) -> Dict[str, object]:
                 raise PrimaryStabilityLoadingError(f"{opt_key}: MISMATCH_RECOMPUTED")
 
     actual_span = _require_exact_float(raw["cross_arch_span_mm"], "cross_arch_span_mm")
-    if not _float_matches(actual_span, exp["cross_arch_span_mm"]):
+    if actual_span < 0.0 or not _float_matches(actual_span, exp["cross_arch_span_mm"]):
         raise PrimaryStabilityLoadingError("cross_arch_span_mm: MISMATCH_RECOMPUTED")
 
     if (

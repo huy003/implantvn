@@ -2,15 +2,15 @@
 Torque & ISQ), Cross-Arch Splinting Gate & Loading-Protocol QC Test Suite.
 
 Covers:
-1. Single-tooth unsplinted PASS (both, torque-only, ISQ-only) & multi-site rejection.
+1. Single-tooth unsplinted PASS (both), UNKNOWN (torque-only, ISQ-only) & multi-site rejection.
 2. Full-arch All-on-4 splinted PASS & partial-arch splinted PASS.
 3. Low primary insertion torque FAIL, excessive over-torque compression necrosis FAIL,
    low ISQ FAIL, low splinted mean torque FAIL.
 4. Unilateral full-arch MISSING_BILATERAL_SPLINT_SUPPORT FAIL, insufficient splinted
    implant count FAIL, narrow cross-arch span FAIL.
 5. Parafunction & major simultaneous graft contraindications FAIL (and caller-allowed opt-in).
-6. Incomplete clinician measurements (empty sites & missing declared torque/ISQ) ->
-   UNKNOWN / MEASUREMENT_INCOMPLETE, plus fail-closed priority when combined with hard FAIL.
+6. Incomplete clinician measurements (empty sites & missing required torque/ISQ) ->
+   UNKNOWN / INCOMPLETE_PRIMARY_STABILITY_DATA, plus fail-closed priority when combined with hard FAIL.
 7. Strict F06 compliance: zero-echo rejection of "cbct_hu", "cbct_gv", "estimated_from_cbct",
    contradictory measurement sources, zero hardcoded defaults on ImmediateLoadingThresholds,
    and zero duplicated regexes (direct ivn.phi_f06_guard reuse).
@@ -206,7 +206,7 @@ def test_01_single_tooth_unsplinted_pass_and_modalities() -> None:
     assert qc.phi_free is True
     assert qc.clinician_measured_only is True
 
-    # Torque-only clinician record passes cleanly
+    # Torque-only record lacks a required measurement
     s_torque_only = SitePrimaryStabilityMeasurement(
         site_id="SITE-36",
         platform_lps=(15.0, -18.0, 2.5),
@@ -218,11 +218,13 @@ def test_01_single_tooth_unsplinted_pass_and_modalities() -> None:
     qc_t = evaluate_primary_stability_loading_qc(
         [s_torque_only], loading_mode="single_unsplinted", thresholds=th, case_id="LOD-36"
     )
-    assert qc_t.status == "PASS"
+    assert qc_t.status == "UNKNOWN" and qc_t.passed is False
+    assert qc_t.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
+    assert primary_stability_loading_diagnostics(qc_t)["overall_status"] == "UNKNOWN"
     assert qc_t.min_isq is None and qc_t.mean_isq is None
     assert qc_t.n_torque_measured == 1 and qc_t.n_isq_measured == 0
 
-    # ISQ-only clinician record passes cleanly
+    # ISQ-only record lacks a required measurement
     s_isq_only = SitePrimaryStabilityMeasurement(
         site_id="SITE-11",
         platform_lps=(0.0, -28.0, 4.0),
@@ -234,7 +236,9 @@ def test_01_single_tooth_unsplinted_pass_and_modalities() -> None:
     qc_q = evaluate_primary_stability_loading_qc(
         [s_isq_only], loading_mode="single_unsplinted", thresholds=th, case_id="LOD-11"
     )
-    assert qc_q.status == "PASS"
+    assert qc_q.status == "UNKNOWN" and qc_q.passed is False
+    assert qc_q.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
+    assert primary_stability_loading_diagnostics(qc_q)["overall_status"] == "UNKNOWN"
     assert qc_q.min_torque_ncm is None and qc_q.mean_torque_ncm is None and qc_q.max_torque_ncm is None
     assert qc_q.n_torque_measured == 0 and qc_q.n_isq_measured == 1
 
@@ -399,13 +403,13 @@ def test_04_unilateral_full_arch_span_count_and_contraindications_fail() -> None
 def test_05_incomplete_measurements_unknown_and_fail_closed_priority() -> None:
     th = _default_test_thresholds()
 
-    # Empty site list -> UNKNOWN / MEASUREMENT_INCOMPLETE
+    # Empty site list -> UNKNOWN / INCOMPLETE_PRIMARY_STABILITY_DATA
     qc_empty = evaluate_primary_stability_loading_qc([], loading_mode="splinted_full_arch", thresholds=th)
     qc_empty.validate()
     assert qc_empty.status == "UNKNOWN"
     assert qc_empty.passed is False
     assert qc_empty.recommended_protocol_class == "UNKNOWN"
-    assert qc_empty.failure_reasons == ("MEASUREMENT_INCOMPLETE",)
+    assert qc_empty.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
     assert qc_empty.min_torque_ncm is None and qc_empty.min_isq is None
     assert qc_empty.cross_arch_span_mm == 0.0
 
@@ -416,21 +420,21 @@ def test_05_incomplete_measurements_unknown_and_fail_closed_priority() -> None:
     qc_unk = evaluate_primary_stability_loading_qc([s_missing_isq], loading_mode="single_unsplinted", thresholds=th)
     assert qc_unk.status == "UNKNOWN"
     assert qc_unk.recommended_protocol_class == "UNKNOWN"
-    assert qc_unk.failure_reasons == ("MEASUREMENT_INCOMPLETE",)
+    assert qc_unk.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
 
     # Declared clinician_torque_wrench with missing torque -> UNKNOWN
     s_missing_t = SitePrimaryStabilityMeasurement(
         "S45", (-12.0, -14.0, 0.0), "right", "clinician_torque_wrench", None, None
     )
     qc_unk_t = evaluate_primary_stability_loading_qc([s_missing_t], loading_mode="single_unsplinted", thresholds=th)
-    assert qc_unk_t.status == "UNKNOWN" and qc_unk_t.failure_reasons == ("MEASUREMENT_INCOMPLETE",)
+    assert qc_unk_t.status == "UNKNOWN" and qc_unk_t.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
 
     # Declared clinician_rfa_isq with missing ISQ -> UNKNOWN
     s_missing_q = SitePrimaryStabilityMeasurement(
         "S44", (-12.0, -14.0, 0.0), "right", "clinician_rfa_isq", None, None
     )
     qc_unk_q = evaluate_primary_stability_loading_qc([s_missing_q], loading_mode="single_unsplinted", thresholds=th)
-    assert qc_unk_q.status == "UNKNOWN" and qc_unk_q.failure_reasons == ("MEASUREMENT_INCOMPLETE",)
+    assert qc_unk_q.status == "UNKNOWN" and qc_unk_q.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
 
     # Hard failure + incomplete measurement MUST stay FAIL / DELAYED_TWO_STAGE_RECOMMENDED (never downgraded to UNKNOWN)
     s_bad_and_missing = SitePrimaryStabilityMeasurement(
@@ -441,7 +445,7 @@ def test_05_incomplete_measurements_unknown_and_fail_closed_priority() -> None:
     )
     assert qc_fail.status == "FAIL"
     assert qc_fail.recommended_protocol_class == "DELAYED_TWO_STAGE_RECOMMENDED"
-    assert qc_fail.failure_reasons == ("INSUFFICIENT_PRIMARY_TORQUE", "MEASUREMENT_INCOMPLETE")
+    assert qc_fail.failure_reasons == ("INSUFFICIENT_PRIMARY_TORQUE", "INCOMPLETE_PRIMARY_STABILITY_DATA")
 
 
 # =============================================================================
@@ -502,9 +506,10 @@ def test_07_contradictory_sources_zero_defaults_and_zero_duplicated_regexes() ->
         "INSUFFICIENT_SPLINTED_IMPLANT_COUNT",
         "CROSS_ARCH_SPLINT_SPAN_INSUFFICIENT",
         "MISSING_BILATERAL_SPLINT_SUPPORT",
+        "DEGENERATE_FULL_ARCH_SUPPORT",
         "PARAFUNCTION_CONTRAINDICATION",
         "MAJOR_GRAFT_CONTRAINDICATION",
-        "MEASUREMENT_INCOMPLETE",
+        "INCOMPLETE_PRIMARY_STABILITY_DATA",
     )
     assert ALLOWED_SIDES == frozenset({"left", "right", "midline"})
     assert ALLOWED_MEASUREMENT_SOURCES == frozenset(
@@ -851,6 +856,14 @@ def test_10_forged_pass_replace_evilstr_property_subclass_and_monkeypatch(
         "Hounsfield_850",
         "HU_CALIBRATED",
         "SITEHU850",
+        "sitehu=850",
+        "D2Bone",
+        "caseD5BONE",
+        "(0002,0003)=X",
+        "(3006,0024)=X",
+        "(3006, A0f3)",
+        "0002|abcd",
+        "(7FE0,0010)",
         "H.U.",
         "Misch_D2",
         "Lekholm-Zarb",
@@ -1036,3 +1049,179 @@ def test_13_real_lower_and_real_upper_primary_stability_loading_smoke(case_key: 
     assert diag["phi_free"] is True
     assert diag["clinician_measured_only"] is True
     json.dumps(diag, allow_nan=False, ensure_ascii=False)
+
+
+def _full_arch(sites):
+    return evaluate_primary_stability_loading_qc(
+        sites, loading_mode="splinted_full_arch", thresholds=_default_test_thresholds()
+    )
+
+
+@pytest.mark.parametrize("bad_id", ["sitehu=850", "D2Bone", "(0002,0003)=X", "(3006,0024)=X"])
+def test_identifier_export_rechecks_forged_raw_fields(bad_id, monkeypatch):
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    for field in ("site_id", "case_id"):
+        qc = _full_arch(_all_on_4_sites())
+        object.__setattr__(qc.sites[0] if field == "site_id" else qc, field, bad_id)
+        with pytest.raises(PrimaryStabilityLoadingStepError) as error:
+            primary_stability_loading_diagnostics(qc)
+        assert bad_id not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["splinted_partial_arch", "splinted_full_arch"])
+@pytest.mark.parametrize("missing,source", [
+    ("insertion_torque_ncm", "clinician_rfa_isq"),
+    ("isq_value", "clinician_torque_wrench"),
+])
+@pytest.mark.parametrize("complete_count", [0, 1, 3])
+def test_protocol_requires_site_coverage(mode, missing, source, complete_count, monkeypatch):
+    sites = _all_on_4_sites()
+    for i in range(complete_count, len(sites)):
+        sites[i] = dataclasses.replace(sites[i], measurement_source=source, **{missing: None})
+    qc = evaluate_primary_stability_loading_qc(sites, loading_mode=mode, thresholds=_default_test_thresholds())
+    assert qc.status == qc.recommended_protocol_class == "UNKNOWN"
+    assert qc.passed is False
+    assert qc.failure_reasons == ("INCOMPLETE_PRIMARY_STABILITY_DATA",)
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    diag = primary_stability_loading_diagnostics(qc)
+    assert diag["overall_status"] == "UNKNOWN" and diag["overall_passed"] is False
+    assert diag["failure_reasons"] == list(qc.failure_reasons)
+
+
+@pytest.mark.parametrize("torque,expected", [(30.0, "UNKNOWN"), (20.0, "FAIL")])
+def test_partial_torque_mean_cannot_decide_arch_but_low_site_still_fails(torque, expected):
+    sites = _all_on_4_sites()
+    sites[0] = dataclasses.replace(sites[0], insertion_torque_ncm=torque)
+    for i in range(1, 4):
+        sites[i] = dataclasses.replace(sites[i], measurement_source="clinician_rfa_isq", insertion_torque_ncm=None)
+    qc = _full_arch(sites)
+    assert qc.status == expected and qc.passed is False
+    assert "SPLINTED_MEAN_TORQUE_INSUFFICIENT" not in qc.failure_reasons
+    assert ("INSUFFICIENT_PRIMARY_TORQUE" in qc.failure_reasons) == (expected == "FAIL")
+    assert primary_stability_loading_diagnostics(qc)["overall_status"] == expected
+
+
+@pytest.mark.parametrize("coords", [
+    tuple((x, 0, 0) for x in (-18, -18, 18, 18)),
+    ((0, 0, 0), (1e-6, 0, 0), (8, 12, 0), (18, 0, 0)),
+])
+def test_coincident_sites_rejected_even_on_same_side(coords, monkeypatch):
+    sites = _all_on_4_sites(coords=coords)
+    with pytest.raises(PrimaryStabilityLoadingError, match="COINCIDENT_PLATFORMS"):
+        _full_arch(sites)
+    forged = _full_arch(_all_on_4_sites())
+    object.__setattr__(forged, "sites", tuple(sites))
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    with pytest.raises(PrimaryStabilityLoadingStepError, match="COINCIDENT_PLATFORMS"):
+        primary_stability_loading_diagnostics(forged)
+
+
+@pytest.mark.parametrize("coords", [
+    tuple((x, 0, 0) for x in (-18, -8, 8, 18)),
+    tuple((x, 2*x, 3*x) for x in (-18, -8, 8, 18)),
+    ((-18, 0, 0), (-8, 0, 1), (8, 0, 1), (18, 0, 0)),
+])
+def test_full_arch_requires_nonzero_support_area_and_ap_spread(coords, monkeypatch):
+    qc = _full_arch(_all_on_4_sites(coords=coords))
+    assert qc.status == "FAIL" and qc.passed is False
+    assert qc.recommended_protocol_class != "IMMEDIATE_LOADING_CANDIDATE"
+    assert qc.failure_reasons == ("DEGENERATE_FULL_ARCH_SUPPORT",)
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    assert primary_stability_loading_diagnostics(qc)["overall_status"] == "FAIL"
+
+
+def test_bilateral_span_excludes_longer_same_side_and_midline_pairs(monkeypatch):
+    sites = _all_on_4_sites(coords=((-1, -14, 0), (-1, 14, 0), (1, 0, 0), (2, 0, 0)))
+    midline = dataclasses.replace(sites[0], site_id="MID", side="midline", platform_lps=(0, 50, 0))
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    for supports in (sites, [midline] + sites[::-1]):
+        qc = _full_arch(supports)
+        assert qc.cross_arch_span_mm == pytest.approx(math.sqrt(205), abs=1e-12)
+        assert qc.failure_reasons == ("CROSS_ARCH_SPLINT_SPAN_INSUFFICIENT",)
+        assert qc.status == "FAIL" and not qc.passed
+        row = primary_stability_loading_diagnostics(qc)["cases"][0]
+        assert row["metrics"]["cross_arch_span_mm"] == qc.cross_arch_span_mm
+        assert row["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("field", ["isq_value", "min_single_site_isq", "min_splinted_site_isq"])
+@pytest.mark.parametrize("value", [0.5, 1.0, 100.0, 100.00000001])
+def test_isq_domain_on_ingress_and_reverification(field, value, monkeypatch):
+    qc = _full_arch(_all_on_4_sites())
+    obj = qc.sites[0] if field == "isq_value" else qc.thresholds
+    if value in (1.0, 100.0):
+        dataclasses.replace(obj, **{field: value}).validate()
+        return
+    with pytest.raises(PrimaryStabilityLoadingError):
+        dataclasses.replace(obj, **{field: value})
+    object.__setattr__(obj, field, value)
+    with pytest.raises(PrimaryStabilityLoadingError, match="1_TO_100"):
+        qc.validate()
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    with pytest.raises(PrimaryStabilityLoadingStepError, match="1_TO_100|INVALID_ISQ_RANGE"):
+        primary_stability_loading_diagnostics(qc)
+
+
+def test_span_domain_precedes_tolerance_and_output_uses_recomputed_metrics(monkeypatch):
+    qc = evaluate_primary_stability_loading_qc(
+        _all_on_4_sites()[:1], loading_mode="single_unsplinted", thresholds=_default_test_thresholds()
+    )
+    expected = primary_stability_loading_diagnostics(qc)["cases"][0]["metrics"]
+    object.__setattr__(qc, "cross_arch_span_mm", -1e-12)
+    with pytest.raises(PrimaryStabilityLoadingError, match="cross_arch_span_mm"):
+        qc.validate()
+    monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
+    with pytest.raises(PrimaryStabilityLoadingStepError, match="cross_arch_span_mm"):
+        primary_stability_loading_diagnostics(qc)
+    for key, value in expected.items():
+        if type(value) is float:
+            object.__setattr__(qc, key, value + 1e-12)
+    assert primary_stability_loading_diagnostics(qc)["cases"][0]["metrics"] == expected
+
+
+@pytest.mark.parametrize("corruption", [
+    "legacy", "extra", "key", "nonce", "events", "plain_log", "log_subclass",
+    "wrong_owner", "missing_owner", "owner_key", "shadowed_field", "deleted_descriptor", "replaced_descriptor",
+])
+def test_review_graph_rejects_corrupt_storage_without_mutation(corruption, monkeypatch):
+    graph = ReviewGraph()
+    graph.add(Artifact("arch", "mesh"))
+    state = vars(graph)
+    if corruption == "legacy":
+        state.clear()
+        state.update(a={}, log=[])
+    elif corruption == "extra":
+        state["log"] = []
+    elif corruption == "key":
+        state[EvilStr("a")] = state.pop("a")
+    elif corruption == "nonce":
+        state["_graph_nonce"] = EvilStr("spoof")
+    elif corruption == "events":
+        state["_events"] = EvilList()
+    elif corruption == "plain_log":
+        state["_log_entries"] = []
+    elif corruption == "log_subclass":
+        state["_log_entries"] = EvilList()
+    elif corruption == "wrong_owner":
+        state["_log_entries"] = ReviewGraph().log
+    elif corruption == "missing_owner":
+        del graph._log_entries._owner
+    elif corruption == "owner_key":
+        log_state = vars(graph._log_entries)
+        log_state[EvilStr("_owner")] = log_state.pop("_owner")
+    elif corruption == "shadowed_field":
+        monkeypatch.setattr(ReviewGraph, "_events", property(lambda self: pytest.fail("unexpected access")), raising=False)
+    elif corruption == "deleted_descriptor":
+        monkeypatch.delattr(ReviewGraph, "log")
+    elif corruption == "replaced_descriptor":
+        monkeypatch.setattr(ReviewGraph, "log", property(lambda self: pytest.fail("unexpected log access")))
+
+    before = [(id(k), id(v)) for k, v in state.items()]
+    entries = state.get("_log_entries", [])
+    owner = getattr(entries, "_owner", None)
+    snapshot = deepcopy((state.get("a"), state.get("_events"), list(entries)))
+    with pytest.raises(PrimaryStabilityLoadingStepError, match="review_graph"):
+        primary_stability_loading_diagnostics(_full_arch(_all_on_4_sites()), review_graph=graph)
+    assert [(id(k), id(v)) for k, v in state.items()] == before
+    assert getattr(entries, "_owner", None) is owner
+    assert (state.get("a"), state.get("_events"), list(entries)) == snapshot

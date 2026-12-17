@@ -41,8 +41,11 @@ from ivn.primary_stability_loading_qc import (
     PrimaryStabilityLoadingError,
     PrimaryStabilityLoadingQC,
     SitePrimaryStabilityMeasurement,
+    _LOADING_ID_MARKER,
+    _MIN_COINCIDENT_MM,
+    _has_support_area,
 )
-from ivn.review import ReviewGraph
+from ivn.review import ReviewGraph as _ORIG_REVIEW_GRAPH, _AuditLogList
 
 __all__ = [
     "PrimaryStabilityLoadingStepError",
@@ -61,6 +64,44 @@ _REVERIFY_REL_TOL: float = 1e-11
 _MAX_SITES: int = 64
 _MAX_CASES: int = 64
 _MAX_ISQ_SCALE: float = 100.0
+
+_ORIG_LOG = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_GRAPH_FIELD_TYPES = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _AuditLogList,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
+}
+
+
+def _validate_review_graph(graph: object) -> None:
+    """Inspect storage directly without invoking log or changing graph state."""
+    if type(graph) is not _ORIG_REVIEW_GRAPH:
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    if type(_ORIG_LOG) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_LOG:
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_LOG_DESCRIPTOR")
+    state = object.__getattribute__(graph, "__dict__")
+    if (
+        type(state) is not dict
+        or any(type(key) is not str for key in state)
+        or state.keys() != _GRAPH_FIELD_TYPES.keys()
+        or any(key in _ORIG_REVIEW_GRAPH.__dict__ for key in state)
+        or any(type(state[key]) is not expected for key, expected in _GRAPH_FIELD_TYPES.items())
+    ):
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_GRAPH_STATE")
+    log_state = object.__getattribute__(state["_log_entries"], "__dict__")
+    if (
+        type(log_state) is not dict
+        or any(type(key) is not str for key in log_state)
+        or log_state.get("_owner") is not graph
+        or "_owner" in _AuditLogList.__dict__
+    ):
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_LOG_OWNER")
+
 
 _SITE_FIELDS: FrozenSet[str] = frozenset(
     {
@@ -127,7 +168,7 @@ def _clean_zero(v: float) -> float:
 
 def _guard_id(value: object, label: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=label,
             ascii_only=False,
@@ -136,6 +177,9 @@ def _guard_id(value: object, label: str) -> str:
         )
     except _PhiF06GuardError as exc:
         raise PrimaryStabilityLoadingStepError(str(exc)) from None
+    if _LOADING_ID_MARKER.search("".join(_dup_key(clean).casefold().split())):
+        raise PrimaryStabilityLoadingStepError(f"{label}: FORBIDDEN_IDENTIFIER")
+    return clean
 
 
 def _dup_key(identifier: str) -> str:
@@ -236,7 +280,7 @@ def _independent_recompute(
             "cross_arch_span_mm": 0.0,
             "has_left_support": False,
             "has_right_support": False,
-            "failure_reasons": ("MEASUREMENT_INCOMPLETE",),
+            "failure_reasons": ("INCOMPLETE_PRIMARY_STABILITY_DATA",),
             "recommended_protocol_class": "UNKNOWN",
             "status": "UNKNOWN",
             "passed": False,
@@ -249,7 +293,6 @@ def _independent_recompute(
     has_right = False
     any_para = False
     any_graft = False
-    any_incomplete = False
 
     for sd in sites_clean:
         pts.append(sd["platform_lps"])
@@ -262,17 +305,16 @@ def _independent_recompute(
         if sd["requires_major_simultaneous_graft"] is True:
             any_graft = True
 
-        src = sd["measurement_source"]
         t_val = sd["insertion_torque_ncm"]
         q_val = sd["isq_value"]
         if t_val is not None:
             torques.append(t_val)
         if q_val is not None:
             isqs.append(q_val)
-        if src in ("clinician_torque_wrench", "clinician_both") and t_val is None:
-            any_incomplete = True
-        if src in ("clinician_rfa_isq", "clinician_both") and q_val is None:
-            any_incomplete = True
+
+    # Both modalities have mandatory thresholds, independent of source labels.
+    complete_torque = len(torques) == n_sites
+    any_incomplete = not complete_torque or len(isqs) != n_sites
 
     min_t: Optional[float] = _clean_zero(min(torques)) if torques else None
     max_t: Optional[float] = _clean_zero(max(torques)) if torques else None
@@ -280,11 +322,16 @@ def _independent_recompute(
     min_q: Optional[float] = _clean_zero(min(isqs)) if isqs else None
     mean_q: Optional[float] = _safe_mean(isqs, "mean_isq") if isqs else None
 
+    bilateral_full = loading_mode == "splinted_full_arch" and has_left and has_right
     span = 0.0
     for i in range(n_sites):
         pi = pts[i]
         for j in range(i + 1, n_sites):
             d = _safe_dist3(pi, pts[j])
+            if d <= _MIN_COINCIDENT_MM:
+                raise PrimaryStabilityLoadingStepError("sites: COINCIDENT_PLATFORMS")
+            if bilateral_full and {sites_clean[i]["side"], sites_clean[j]["side"]} != {"left", "right"}:
+                continue
             if d > span:
                 span = d
     span = _clean_zero(span)
@@ -303,7 +350,7 @@ def _independent_recompute(
         reasons.append("INSUFFICIENT_ISQ_STABILITY")
     if is_splinted:
         mean_t_thr = th["min_splinted_mean_torque_ncm"]
-        if mean_t is not None and mean_t < mean_t_thr - _btol(mean_t_thr):
+        if complete_torque and mean_t is not None and mean_t < mean_t_thr - _btol(mean_t_thr):
             reasons.append("SPLINTED_MEAN_TORQUE_INSUFFICIENT")
         if n_sites < th["min_splinted_implant_count"]:
             reasons.append("INSUFFICIENT_SPLINTED_IMPLANT_COUNT")
@@ -312,15 +359,17 @@ def _independent_recompute(
             reasons.append("CROSS_ARCH_SPLINT_SPAN_INSUFFICIENT")
     if loading_mode == "splinted_full_arch" and not (has_left and has_right):
         reasons.append("MISSING_BILATERAL_SPLINT_SUPPORT")
+    if loading_mode == "splinted_full_arch" and not _has_support_area(pts):
+        reasons.append("DEGENERATE_FULL_ARCH_SUPPORT")
     if any_para and not th["allow_immediate_load_with_parafunction"]:
         reasons.append("PARAFUNCTION_CONTRAINDICATION")
     if any_graft and not th["allow_immediate_load_with_major_graft"]:
         reasons.append("MAJOR_GRAFT_CONTRAINDICATION")
     if any_incomplete:
-        reasons.append("MEASUREMENT_INCOMPLETE")
+        reasons.append("INCOMPLETE_PRIMARY_STABILITY_DATA")
 
     reasons_tuple = tuple(reasons)
-    hard_failures = [r for r in reasons_tuple if r != "MEASUREMENT_INCOMPLETE"]
+    hard_failures = [r for r in reasons_tuple if r != "INCOMPLETE_PRIMARY_STABILITY_DATA"]
     if not reasons_tuple:
         status = "PASS"
         protocol_class = "IMMEDIATE_LOADING_CANDIDATE"
@@ -403,7 +452,7 @@ def _verify_and_serialize_single_qc(qc_obj: object, case_idx: int) -> Dict[str, 
         raise PrimaryStabilityLoadingStepError(f"{prefix}.thresholds: NON_POSITIVE_TORQUE")
     if min_single_t > max_safe_t or min_splint_t > min_splint_mean_t or min_splint_mean_t > max_safe_t:
         raise PrimaryStabilityLoadingStepError(f"{prefix}.thresholds: INVALID_TORQUE_ORDERING")
-    if not (0.0 < min_single_q <= _MAX_ISQ_SCALE) or not (0.0 < min_splint_q <= _MAX_ISQ_SCALE):
+    if not (1.0 <= min_single_q <= _MAX_ISQ_SCALE) or not (1.0 <= min_splint_q <= _MAX_ISQ_SCALE):
         raise PrimaryStabilityLoadingStepError(f"{prefix}.thresholds: INVALID_ISQ_RANGE")
     if not (2 <= min_count <= _MAX_SITES) or min_span <= 0.0:
         raise PrimaryStabilityLoadingStepError(f"{prefix}.thresholds: INVALID_SPLINT_LIMITS")
@@ -462,8 +511,8 @@ def _verify_and_serialize_single_qc(qc_obj: object, case_idx: int) -> Dict[str, 
 
         if t_val is not None and t_val <= 0.0:
             raise PrimaryStabilityLoadingStepError(f"{sp}.insertion_torque_ncm: MUST_BE_POSITIVE")
-        if q_val is not None and not (0.0 < q_val <= _MAX_ISQ_SCALE):
-            raise PrimaryStabilityLoadingStepError(f"{sp}.isq_value: MUST_BE_IN_0_TO_100")
+        if q_val is not None and not (1.0 <= q_val <= _MAX_ISQ_SCALE):
+            raise PrimaryStabilityLoadingStepError(f"{sp}.isq_value: MUST_BE_IN_1_TO_100")
         if src == "clinician_torque_wrench" and q_val is not None:
             raise PrimaryStabilityLoadingStepError(f"{sp}.isq_value: CONTRADICTS_MEASUREMENT_SOURCE")
         if src == "clinician_rfa_isq" and t_val is not None:
@@ -556,12 +605,12 @@ def _verify_and_serialize_single_qc(qc_obj: object, case_idx: int) -> Dict[str, 
             af = _req_float(actual_v, f"{prefix}.{opt_key}")
             if not _fmatch(af, exp_v):
                 raise PrimaryStabilityLoadingStepError(f"{prefix}.{opt_key}: MISMATCH_RECOMPUTED")
-            metrics_out[opt_key] = af
+            metrics_out[opt_key] = exp_v
 
     span_val = _req_float(raw_qc["cross_arch_span_mm"], f"{prefix}.cross_arch_span_mm")
-    if not _fmatch(span_val, exp["cross_arch_span_mm"]):
+    if span_val < 0.0 or not _fmatch(span_val, exp["cross_arch_span_mm"]):
         raise PrimaryStabilityLoadingStepError(f"{prefix}.cross_arch_span_mm: MISMATCH_RECOMPUTED")
-    metrics_out["cross_arch_span_mm"] = span_val
+    metrics_out["cross_arch_span_mm"] = exp["cross_arch_span_mm"]
     metrics_out["has_left_support"] = exp["has_left_support"]
     metrics_out["has_right_support"] = exp["has_right_support"]
 
@@ -606,8 +655,8 @@ def primary_stability_loading_diagnostics(
     """
     clean_case_tag = _guard_id(case_tag, "case_tag")
 
-    if review_graph is not None and type(review_graph) is not ReviewGraph:
-        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    if review_graph is not None:
+        _validate_review_graph(review_graph)
 
     if type(qc_results) is PrimaryStabilityLoadingQC:
         qc_list: List[object] = [qc_results]
