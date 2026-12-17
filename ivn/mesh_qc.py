@@ -14,25 +14,96 @@ Không tự sửa hoặc tự nhân hệ số đơn vị — chỉ kiểm tra v�
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _TopIterable, Mapping as _TopMapping
+
 import numpy as np
+
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier, validate_pseudonymous_id
 
 # THAM_SO_MO: biên phát hiện đơn vị cung răng IOS/bite (mm), cần hiệu chuẩn trên máy scan phòng khám.
 MIN_ARCH_EXTENT_MM: float = 15.0
 MAX_ARCH_EXTENT_MM: float = 200.0
 DEFAULT_AREA_TOL_MM2: float = 1e-12
+_MAX_SAFE_MESH_ABS_COORD: float = 1e100
 
 
 class MeshError(Exception):
     pass
 
 
+def _strict_mesh_scalar_float(val: object, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise MeshError(f"{name} không được có kiểu bool")
+    if isinstance(val, np.ndarray):
+        if val.ndim != 0 or val.dtype == bool or val.dtype.kind == "b":
+            raise MeshError(f"{name} phải là số thực vô hướng (không phải bool/mảng)")
+        val = val.item()
+        if isinstance(val, (bool, np.bool_)):
+            raise MeshError(f"{name} không được có kiểu bool")
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+        raise MeshError(f"{name} phải là số thực hữu hạn")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise MeshError(f"{name} vượt phạm vi float64 hoặc không hợp lệ") from None
+    if not np.isfinite(out):
+        raise MeshError(f"{name} phải là số thực hữu hạn")
+    return out
+
+
+def _seq_has_bool_or_bad_container(obj: object, *, _depth: int = 0) -> bool:
+    if _depth > 8:
+        raise MeshError("Dữ liệu mảng lồng quá sâu")
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool or obj.dtype.kind == "b":
+            return True
+        if obj.dtype == object:
+            return any(_seq_has_bool_or_bad_container(x, _depth=_depth + 1) for x in obj.flat)
+        return False
+    if isinstance(obj, (str, bytes, bytearray, memoryview, _TopMapping, set, frozenset)):
+        raise MeshError("Dữ liệu đỉnh/mặt không nhận chuỗi, dict hoặc tập hợp không có thứ tự")
+    if isinstance(obj, _TopIterable):
+        return any(_seq_has_bool_or_bad_container(x, _depth=_depth + 1) for x in obj)
+    return False
+
+
+def _materialize_non_array(obj: object) -> object:
+    if isinstance(obj, np.ndarray):
+        return obj
+    if isinstance(obj, (bool, np.bool_, str, bytes, bytearray, memoryview, _TopMapping, set, frozenset)):
+        raise MeshError("Dữ liệu đỉnh/mặt phải là mảng 2 chiều hợp lệ")
+    if isinstance(obj, (list, tuple)):
+        return obj
+    if isinstance(obj, _TopIterable):
+        rows = []
+        for row in obj:
+            if isinstance(row, (list, tuple, np.ndarray)):
+                rows.append(row)
+            elif isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _TopMapping, set, frozenset)):
+                raise MeshError("Mỗi hàng dữ liệu đỉnh/mặt phải gồm đúng 3 số")
+            elif isinstance(row, _TopIterable):
+                rows.append(list(row))
+            else:
+                rows.append(row)
+        return rows
+    raise MeshError("Dữ liệu đỉnh/mặt phải là mảng 2 chiều hợp lệ")
+
+
 def _validate_vertices(vertices: np.ndarray, *, min_count: int = 1) -> np.ndarray:
-    raw = np.asarray(vertices)
-    if raw.dtype == bool:
+    mat = _materialize_non_array(vertices)
+    if _seq_has_bool_or_bad_container(mat):
+        raise MeshError("vertices không được chứa giá trị kiểu bool")
+    try:
+        raw = np.asarray(mat)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MeshError(f"vertices không hợp lệ: {exc}") from exc
+    if raw.dtype == bool or raw.dtype.kind == "b":
         raise MeshError("vertices không được có kiểu bool")
     try:
-        v = np.asarray(raw, dtype=float)
-    except (TypeError, ValueError) as exc:
+        v = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise MeshError(f"vertices không thể chuyển sang mảng số thực: {exc}") from exc
     if v.ndim != 2 or v.shape[1] != 3:
         raise MeshError(f"vertices phải có shape (N, 3), nhận {v.shape}")
@@ -40,20 +111,169 @@ def _validate_vertices(vertices: np.ndarray, *, min_count: int = 1) -> np.ndarra
         raise MeshError(f"Mesh cần ít nhất {min_count} đỉnh, nhận {len(v)}")
     if not np.all(np.isfinite(v)):
         raise MeshError("vertices chứa giá trị NaN hoặc vô cực")
+    if float(np.max(np.abs(v))) > _MAX_SAFE_MESH_ABS_COORD:
+        raise MeshError("vertices vượt giới hạn số học an toàn (|x| <= 1e100)")
     return v
 
 
 def _validate_faces(faces: np.ndarray, n_vertices: int) -> np.ndarray:
-    f = np.asarray(faces)
+    mat = _materialize_non_array(faces)
+    if _seq_has_bool_or_bad_container(mat):
+        raise MeshError("faces không được chứa giá trị kiểu bool")
+    try:
+        f = np.asarray(mat)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise MeshError(f"faces không hợp lệ: {exc}") from exc
     if f.ndim != 2 or f.shape[1] != 3:
         raise MeshError(f"faces phải có shape (M, 3), nhận {f.shape}")
     if len(f) == 0:
         raise MeshError("Mesh rỗng: không có tam giác (faces)")
-    if f.dtype == bool or not np.issubdtype(f.dtype, np.integer):
+    if f.dtype == bool or f.dtype.kind == "b":
+        raise MeshError(f"faces phải có kiểu số nguyên, nhận dtype={f.dtype}")
+    if f.dtype == object:
+        for elem in f.flat:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, np.integer)):
+                raise MeshError("faces phải gồm các số nguyên hợp lệ")
+        try:
+            f = np.asarray(f, dtype=np.int64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise MeshError(f"Chỉ số đỉnh trong faces vượt giới hạn int64: {exc}") from exc
+    elif not np.issubdtype(f.dtype, np.integer):
         raise MeshError(f"faces phải có kiểu số nguyên, nhận dtype={f.dtype}")
     if int(f.min()) < 0 or int(f.max()) >= n_vertices:
         raise MeshError(f"Chỉ số đỉnh trong faces nằm ngoài khoảng [0, {n_vertices - 1}]")
-    return f.astype(np.int64, copy=False)
+    try:
+        return f.astype(np.int64, copy=False)
+    except OverflowError as exc:
+        raise MeshError(f"Chỉ số đỉnh trong faces vượt giới hạn int64: {exc}") from exc
+
+
+def _find_coincident_vertex_pairs(uniq_v: np.ndarray, query_r: float) -> np.ndarray:
+    """Tìm mọi cặp chỉ số (i < j) trong ``uniq_v`` có khoảng cách Euclid <= ``query_r``."""
+    try:
+        from scipy.spatial import cKDTree
+
+        try:
+            pairs = cKDTree(uniq_v).query_pairs(r=query_r, output_type="ndarray")
+        except (ValueError, OverflowError, FloatingPointError):
+            raise MeshError("tọa độ lưới tràn giới hạn số học khi tìm đỉnh trùng") from None
+    except ImportError:
+        cell = query_r * 2.0
+        if not np.isfinite(cell) or cell <= 0.0:
+            raise MeshError("dung sai hàn đỉnh không hữu hạn")
+        origin_v = uniq_v.min(axis=0)
+        with np.errstate(over="ignore", invalid="ignore"):
+            rel_v = uniq_v - origin_v
+        if not bool(np.all(np.isfinite(rel_v))):
+            raise MeshError("tọa độ lưới tràn giới hạn số học khi tìm đỉnh trùng")
+        pair_set: set[tuple[int, int]] = set()
+        for sx in (0.0, 0.5):
+            for sy in (0.0, 0.5):
+                for sz in (0.0, 0.5):
+                    shift = np.array([sx, sy, sz], dtype=np.float64) * cell
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        qf = np.floor((rel_v + shift) / cell)
+                    if not bool(np.all(np.isfinite(qf))) or float(np.max(np.abs(qf))) >= float(1 << 62):
+                        raise MeshError("tọa độ lưới vượt giới hạn chỉ số lưới băm khi hàn đỉnh")
+                    q = qf.astype(np.int64)
+                    order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
+                    qs = q[order]
+                    same = np.all(qs[1:] == qs[:-1], axis=1)
+                    if not bool(np.any(same)):
+                        continue
+                    breaks = np.flatnonzero(~same) + 1
+                    starts = np.concatenate(([0], breaks))
+                    ends = np.concatenate((breaks, [len(order)]))
+                    for s_i, e_i in zip(starts, ends):
+                        if e_i - s_i < 2:
+                            continue
+                        grp = order[s_i:e_i]
+                        for a_pos in range(len(grp)):
+                            ia = int(grp[a_pos])
+                            for b_pos in range(a_pos + 1, len(grp)):
+                                ib = int(grp[b_pos])
+                                with np.errstate(over="ignore", invalid="ignore"):
+                                    d_ab = float(np.linalg.norm(uniq_v[ia] - uniq_v[ib]))
+                                if not np.isfinite(d_ab):
+                                    raise MeshError("khoảng cách giữa các đỉnh không hữu hạn")
+                                if d_ab <= query_r:
+                                    pair_set.add((min(ia, ib), max(ia, ib)))
+        pairs = np.asarray(sorted(pair_set), dtype=np.int64) if pair_set else np.empty((0, 2), dtype=np.int64)
+    return pairs
+
+
+def _weld_vertex_clusters(v: np.ndarray, tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gom cụm các đỉnh trùng/gần trùng trong ``tol``; trả ``(uniq_v, cluster_root_per_v, n_uniq)``."""
+    uniq_v, inv_exact = np.unique(v, axis=0, return_inverse=True)
+    n_uniq = int(len(uniq_v))
+    if n_uniq <= 1 or not np.isfinite(tol) or tol <= 0.0:
+        return uniq_v, inv_exact.astype(np.int64, copy=False), np.arange(n_uniq, dtype=np.int64)
+
+    query_r = tol * (1.0 + 1e-12)
+    if not np.isfinite(query_r) or query_r <= 0.0:
+        raise MeshError("dung sai hàn đỉnh không hữu hạn")
+
+    pairs = _find_coincident_vertex_pairs(uniq_v, query_r)
+    if len(pairs) == 0:
+        return uniq_v, inv_exact.astype(np.int64, copy=False), np.arange(n_uniq, dtype=np.int64)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        dists = np.linalg.norm(uniq_v[pairs[:, 0]] - uniq_v[pairs[:, 1]], axis=1)
+    if not bool(np.all(np.isfinite(dists))):
+        raise MeshError("khoảng cách giữa các đỉnh không hữu hạn khi hàn đỉnh")
+    pairs = pairs[dists <= query_r]
+    if len(pairs) == 0:
+        return uniq_v, inv_exact.astype(np.int64, copy=False), np.arange(n_uniq, dtype=np.int64)
+
+    parent = np.arange(n_uniq, dtype=np.int64)
+
+    def _find(x: int) -> int:
+        root = x
+        while int(parent[root]) != root:
+            root = int(parent[root])
+        cur = x
+        while cur != root:
+            nxt = int(parent[cur])
+            parent[cur] = root
+            cur = nxt
+        return root
+
+    touched: set[int] = set()
+    for a_raw, b_raw in pairs:
+        ai = int(a_raw)
+        bi = int(b_raw)
+        touched.add(ai)
+        touched.add(bi)
+        ra = _find(ai)
+        rb = _find(bi)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+    for idx in touched:
+        _find(idx)
+
+    return uniq_v, parent[inv_exact].astype(np.int64, copy=False), parent
+
+
+def _weld_coincident_vertices_for_topology(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, int]:
+    """Hàn các đỉnh trùng/gần trùng trong phạm vi <= 1e-9 * max(1, scale) trước khi kiểm cạnh non-manifold."""
+    v_min = v.min(axis=0)
+    v_max = v.max(axis=0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        max_abs = float(np.max(np.abs(v)))
+        ext = v_max - v_min
+    if not np.isfinite(max_abs) or max_abs > _MAX_SAFE_MESH_ABS_COORD or not bool(np.all(np.isfinite(ext))):
+        raise MeshError("tọa độ lưới tràn giới hạn số học an toàn khi kiểm tra tô-pô")
+    max_ext = float(np.max(ext))
+    scale = max(1.0, max_abs, max_ext)
+    tol = 1e-9 * scale
+    if not np.isfinite(tol):
+        raise MeshError("dung sai hàn đỉnh không hữu hạn")
+
+    uniq_v, welded_map, _ = _weld_vertex_clusters(v, tol)
+    return welded_map[f].astype(np.int64, copy=False), int(len(uniq_v))
 
 
 def _count_non_manifold_edges(faces: np.ndarray, n_vertices: int) -> int:
@@ -85,20 +305,22 @@ def check_units(
 
     Biên mặc định (`MIN_ARCH_EXTENT_MM`, `MAX_ARCH_EXTENT_MM`) là ``THAM_SO_MO`` (xem docstring module).
     """
-    if not (np.isfinite(min_extent_mm) and np.isfinite(max_extent_mm) and 0 < min_extent_mm < max_extent_mm):
-        raise MeshError(f"Biên kiểm tra đơn vị không hợp lệ: [{min_extent_mm}, {max_extent_mm}]")
+    min_ext_f = _strict_mesh_scalar_float(min_extent_mm, "min_extent_mm")
+    max_ext_f = _strict_mesh_scalar_float(max_extent_mm, "max_extent_mm")
+    if not (0.0 < min_ext_f < max_ext_f):
+        raise MeshError(f"Biên kiểm tra đơn vị không hợp lệ: [{min_ext_f}, {max_ext_f}]")
     v = _validate_vertices(vertices, min_count=2)
     extents = v.max(axis=0) - v.min(axis=0)
     max_extent = float(extents.max())
     if max_extent <= 0.0:
         raise MeshError("Mesh suy biến về một điểm (kích thước = 0) — không thể xác minh đơn vị")
-    if max_extent < min_extent_mm:
+    if max_extent < min_ext_f:
         raise MeshError(
-            f"Kích thước tối đa {max_extent:.4g} < {min_extent_mm:g} mm cho cung răng — nghi sai đơn vị (mét/inch/cm)"
+            f"Kích thước tối đa {max_extent:.4g} < {min_ext_f:g} mm cho cung răng — nghi sai đơn vị (mét/inch/cm)"
         )
-    if max_extent > max_extent_mm:
+    if max_extent > max_ext_f:
         raise MeshError(
-            f"Kích thước tối đa {max_extent:.4g} > {max_extent_mm:g} mm cho cung răng — nghi sai đơn vị (micromet)"
+            f"Kích thước tối đa {max_extent:.4g} > {max_ext_f:g} mm cho cung răng — nghi sai đơn vị (micromet)"
         )
     return "mm"
 
@@ -121,25 +343,46 @@ def check_mesh(
             'ok': bool,
         }
     """
-    if not (np.isfinite(area_tol_mm2) and area_tol_mm2 >= 0):
-        raise MeshError(f"area_tol_mm2 phải >= 0 và hữu hạn, nhận {area_tol_mm2!r}")
+    tol_f = _strict_mesh_scalar_float(area_tol_mm2, "area_tol_mm2")
+    if tol_f < 0.0:
+        raise MeshError(f"area_tol_mm2 phải >= 0 và hữu hạn, nhận {tol_f!r}")
 
     v = _validate_vertices(vertices, min_count=3)
     f = _validate_faces(faces, len(v))
+    f_welded, n_welded = _weld_coincident_vertices_for_topology(v, f)
 
-    # Mặt suy biến: trùng chỉ số đỉnh hoặc diện tích tam giác <= area_tol_mm2
+    # Mặt suy biến: trùng chỉ số đỉnh (gốc hoặc sau hàn trùng <= 1e-9 * max(1, scale)) hoặc diện tích <= area_tol_mm2
     dup_idx = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+    welded_dup = (
+        (f_welded[:, 0] == f_welded[:, 1])
+        | (f_welded[:, 1] == f_welded[:, 2])
+        | (f_welded[:, 0] == f_welded[:, 2])
+    )
     v0 = v[f[:, 0]]
     v1 = v[f[:, 1]]
     v2 = v[f[:, 2]]
-    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
-    degenerate_faces = int(np.sum(dup_idx | (areas <= area_tol_mm2)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = v1 - v0
+        e2 = v2 - v0
+        if not (bool(np.all(np.isfinite(e1))) and bool(np.all(np.isfinite(e2)))):
+            raise MeshError("hiệu tọa độ cạnh tam giác không hữu hạn (tràn float64)")
+        edge_scale = np.maximum(np.max(np.abs(e1), axis=1), np.max(np.abs(e2), axis=1))
+        safe_scale = np.where(edge_scale > 0.0, edge_scale, 1.0)
+        u1 = e1 / safe_scale[:, None]
+        u2 = e2 / safe_scale[:, None]
+        areas = 0.5 * np.linalg.norm(np.cross(u1, u2), axis=1) * (edge_scale * edge_scale)
+    if not bool(np.all(np.isfinite(areas))):
+        raise MeshError("diện tích tam giác không hữu hạn (tràn float64)")
+    degenerate_faces = int(np.sum(dup_idx | welded_dup | (areas <= tol_f)))
 
-    non_manifold_edges = _count_non_manifold_edges(f, len(v))
+    non_manifold_edges = _count_non_manifold_edges(f_welded, n_welded)
 
     v_min = v.min(axis=0)
     v_max = v.max(axis=0)
-    v_size = v_max - v_min
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_size = v_max - v_min
+    if not bool(np.all(np.isfinite(v_size))):
+        raise MeshError("kích thước bounding box không hữu hạn (tràn float64)")
     bbox_mm = {
         "min": [float(x) for x in v_min],
         "max": [float(x) for x in v_max],
@@ -626,16 +869,16 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
 _PQC_CLEAN_PARTICIPLE_D_RE = _re.compile(
-    r"(?<![A-Za-z0-9])(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
     r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
     r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?=$|[\W_])"
+    r"|REPAIRED)([1-5])(?=$|[\W_])"
 )
 _PQC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
     r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
     r"|(?<=[a-z])D[1-4](?:$|[\W_])"
-    r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|(?:^|[\W_])(?!(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
     r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
     r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
     r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[1-4](?:$|[\W_])"
@@ -674,40 +917,43 @@ def _pqc_fold_diacritics(text: str) -> str:
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     """Zero-echo PHI/DICOM/F06/PII guard for optional part identifier."""
     from ivn.phi_f06_guard import (
-        PhiF06GuardError,
         _has_forbidden_unicode,
         _has_non_latin_script_letter,
-        validate_clean_identifier,
     )
 
+    safe_name = name if type(name) is str and name.isidentifier() else "part_id"
     if value is None:
         return None
     if type(value) is not str:
-        raise MeshError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
-    if not value or not value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
-        raise MeshError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+        raise MeshError(f"{safe_name}: chỉ chấp nhận chuỗi str thuần hoặc None")
+    if not value or value != value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
+        raise MeshError(f"{safe_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
     nfkc_raw = _unicodedata.normalize("NFKC", value)
     if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
-        raise MeshError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
-        raise MeshError(f"{name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
     dot_norm = value.translate(_PQC_MIDDOT_MAP)
-    guard_probe = _PQC_CLEAN_PARTICIPLE_D_RE.sub("CLEANPART", dot_norm.strip())
+    guard_probe = _PQC_CLEAN_PARTICIPLE_D_RE.sub(r"\1_\2", dot_norm)
     try:
-        validate_clean_identifier(guard_probe, field_name=name, max_len=_PQC_MAX_PART_ID_LEN)
+        # Keep strict pseudonymous IDs for ASCII and screen Vietnamese technical labels in full.
+        if value.isascii():
+            validate_pseudonymous_id(guard_probe, field_name=safe_name, max_len=_PQC_MAX_PART_ID_LEN + 8)
+        else:
+            validate_clean_identifier(guard_probe, field_name=safe_name, max_len=_PQC_MAX_PART_ID_LEN + 8)
     except PhiF06GuardError:
-        raise MeshError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
+        raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
     norm = _unicodedata.normalize("NFKC", dot_norm).translate(_PQC_DASH_MAP)
     folded = _pqc_fold_diacritics(norm)
     if _PQC_PHI_PATH_RE.search(norm) or _PQC_PHI_PATH_RE.search(folded):
-        raise MeshError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
     for m in _PQC_PHI_EMAIL_RE.finditer(folded):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
-            raise MeshError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
+            raise MeshError(f"{safe_name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
     compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", folded)
     if _re.search(r"\d{9,}", compact_digits):
-        raise MeshError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
     camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
@@ -726,16 +972,16 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
         or _PQC_F06_D_GRADE_RE.search(folded)
         or _PQC_F06_D_GRADE_RE.search(camel)
     ):
-        raise MeshError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
     if tokens & _PQC_FORBIDDEN_TOKENS:
-        raise MeshError(f"{name}: từ chối mã nghi là PHI/F06 hoặc literal bị cấm; không lặp lại giá trị")
+        raise MeshError(f"{safe_name}: từ chối mã nghi là PHI/F06 hoặc literal bị cấm; không lặp lại giá trị")
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 
     try:
-        reject_quantitative_density(value, _path=name)
+        reject_quantitative_density(value, _path=safe_name)
     except BoneQualityError:
-        raise MeshError(f"{name}: từ chối chỉ số mật độ xương bị cấm (F06); không lặp lại giá trị") from None
+        raise MeshError(f"{safe_name}: từ chối chỉ số mật độ xương bị cấm (F06); không lặp lại giá trị") from None
     return value
 
 
@@ -989,39 +1235,102 @@ def _pqc_winding_number(point: np.ndarray, v: np.ndarray, f: np.ndarray) -> floa
     return _pqc_safe_fsum(omega, "solid_angle") / (4.0 * _math.pi)
 
 
+def _pqc_point_to_mesh_min_dist(
+    pt: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    c_outer: np.ndarray,
+    r_outer: float,
+) -> float:
+    """Exact scale-normalized Euclidean distance from pt (3,) to outer triangle mesh (v0, v1, v2)."""
+    scale = max(1.0, float(r_outer))
+    inv_s = 1.0 / scale
+    p = (pt - c_outer) * inv_s
+    a = (v0 - c_outer) * inv_s
+    b = (v1 - c_outer) * inv_s
+    c = (v2 - c_outer) * inv_s
+    ab = b - a
+    ac = c - a
+    ap = p[None, :] - a
+    d1 = np.einsum("ij,ij->i", ab, ap)
+    d2 = np.einsum("ij,ij->i", ac, ap)
+    bp = p[None, :] - b
+    d3 = np.einsum("ij,ij->i", ab, bp)
+    d4 = np.einsum("ij,ij->i", ac, bp)
+    cp = p[None, :] - c
+    d5 = np.einsum("ij,ij->i", ab, cp)
+    d6 = np.einsum("ij,ij->i", ac, cp)
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+    denom_in = va + vb + vc
+    safe_denom = np.where(denom_in != 0.0, denom_in, 1.0)
+    v_bary = vb / safe_denom
+    w_bary = vc / safe_denom
+    closest = a + ab * v_bary[:, None] + ac * w_bary[:, None]
+    edge_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    if bool(np.any(edge_bc)):
+        t_bc = (d4[edge_bc] - d3[edge_bc]) / np.maximum(
+            (d4[edge_bc] - d3[edge_bc]) + (d5[edge_bc] - d6[edge_bc]), 1e-300
+        )
+        closest[edge_bc] = b[edge_bc] + t_bc[:, None] * (c[edge_bc] - b[edge_bc])
+    edge_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    if bool(np.any(edge_ac)):
+        t_ac = d2[edge_ac] / np.maximum(d2[edge_ac] - d6[edge_ac], 1e-300)
+        closest[edge_ac] = a[edge_ac] + t_ac[:, None] * ac[edge_ac]
+    edge_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    if bool(np.any(edge_ab)):
+        t_ab = d1[edge_ab] / np.maximum(d1[edge_ab] - d3[edge_ab], 1e-300)
+        closest[edge_ab] = a[edge_ab] + t_ab[:, None] * ab[edge_ab]
+    vert_c = (d6 >= 0.0) & (d5 <= d6)
+    if bool(np.any(vert_c)):
+        closest[vert_c] = c[vert_c]
+    vert_b = (d3 >= 0.0) & (d4 <= d3)
+    if bool(np.any(vert_b)):
+        closest[vert_b] = b[vert_b]
+    vert_a = (d1 <= 0.0) & (d2 <= 0.0)
+    if bool(np.any(vert_a)):
+        closest[vert_a] = a[vert_a]
+    return float(np.min(np.linalg.norm(p[None, :] - closest, axis=1))) * scale
+
+
 def _pqc_all_centroids_strictly_inside(
     f_cents: np.ndarray,
     v_used: np.ndarray,
     f_outer: np.ndarray,
     c_outer: np.ndarray,
     r_outer: float,
+    *,
+    n_centroids: _Optional[int] = None,
 ) -> bool:
-    """Strictly SE(3)- and face-order-invariant nesting test: True iff ALL face centroids lie inside f_outer.
+    """Strictly SE(3)- and face-order-invariant nesting test (handles boundary-kissing nested shells).
 
-    Uses exact Euclidean circumsphere necessary condition (every interior point lies in conv(f_outer)
-    <= B(c_outer, r_outer)) followed by batched Van Oosterom-Strackee solid-angle winding over ALL
-    face centroids (short-circuiting only when a face centroid is provably outside: |W| <= 0.5).
+    Returns True iff:
+    - Every probe point (face centroids + vertices) is either strictly inside f_outer (|W| > 0.5)
+      or lies on the boundary surface of f_outer (distance <= 1e-7 * max(1, r_outer)), AND
+    - At least one face centroid lies strictly inside f_outer (|W| > 0.5),
+      so poking apices (strictly outside, dist >> tol) and externally-touching shells return False
+      while boundary-kissing nested shells (touching an outer vertex/edge/face) return True.
     """
     if len(f_cents) == 0:
         return False
-    # Exact SE(3)-invariant necessary condition: all centroids must lie inside outer's enclosing ball
+    bnd_tol = 1e-7 * max(1.0, float(r_outer))
+    # Exact SE(3)-invariant necessary condition: all probe points must lie inside outer's enclosing ball
     max_d = float(np.max(np.linalg.norm(f_cents - c_outer, axis=1)))
-    if max_d > r_outer + 1e-9:
+    if max_d > r_outer + bnd_tol:
         return False
     v0 = v_used[f_outer[:, 0]]
     v1 = v_used[f_outer[:, 1]]
     v2 = v_used[f_outer[:, 2]]
     n_pts = len(f_cents)
+    n_cent = n_pts if n_centroids is None else min(n_pts, int(n_centroids))
     m_tri = len(f_outer)
-    # Test single centroid first for fast rejection on torus-hole / U-pocket / overlapping shells
-    if abs(_pqc_winding_number(f_cents[0], v_used, f_outer)) <= 0.5:
-        return False
-    if n_pts == 1:
-        return True
-    # Vectorized batched solid-angle evaluation over ALL remaining face centroids
-    batch = max(1, min(n_pts - 1, 65_536 // max(m_tri, 1)))
+
+    has_strict_centroid = False
+    batch = max(1, min(n_pts, 65_536 // max(m_tri, 1)))
     inv_4pi = 1.0 / (4.0 * _math.pi)
-    for s0 in range(1, n_pts, batch):
+    for s0 in range(0, n_pts, batch):
         pts = f_cents[s0 : s0 + batch]
         with np.errstate(over="ignore", invalid="ignore"):
             a = v0[None, :, :] - pts[:, None, :]
@@ -1031,11 +1340,12 @@ def _pqc_all_centroids_strictly_inside(
             lb = np.linalg.norm(b, axis=2)
             lc = np.linalg.norm(c, axis=2)
             on_vert = np.any((la == 0.0) | (lb == 0.0) | (lc == 0.0), axis=1)
-            if bool(np.any(on_vert)):
-                return False
-            a_u = a / la[:, :, None]
-            b_u = b / lb[:, :, None]
-            c_u = c / lc[:, :, None]
+            safe_la = np.where(la > 0.0, la, 1.0)
+            safe_lb = np.where(lb > 0.0, lb, 1.0)
+            safe_lc = np.where(lc > 0.0, lc, 1.0)
+            a_u = a / safe_la[:, :, None]
+            b_u = b / safe_lb[:, :, None]
+            c_u = c / safe_lc[:, :, None]
             num = np.einsum("bij,bij->bi", a_u, np.cross(b_u, c_u))
             denom = (
                 1.0
@@ -1044,13 +1354,22 @@ def _pqc_all_centroids_strictly_inside(
                 + np.einsum("bij,bij->bi", c_u, a_u)
             )
             omega = 2.0 * np.arctan2(num, denom)
-        if not np.all(np.isfinite(omega)):
-            raise MeshError("số quấn góc khối không hữu hạn")
-        for row in omega:
+        for local_idx in range(len(pts)):
+            global_idx = s0 + local_idx
+            if bool(on_vert[local_idx]):
+                # Point coincides with an outer vertex (distance == 0 <= bnd_tol): on boundary, not outside.
+                continue
+            row = omega[local_idx]
+            if not bool(np.all(np.isfinite(row))):
+                raise MeshError("số quấn góc khối không hữu hạn")
             w = _pqc_safe_fsum(row, "solid_angle") * inv_4pi
-            if abs(w) <= 0.5:
-                return False
-    return True
+            if abs(w) > 0.5:
+                if global_idx < n_cent:
+                    has_strict_centroid = True
+            else:
+                if _pqc_point_to_mesh_min_dist(pts[local_idx], v0, v1, v2, c_outer, r_outer) > bnd_tol:
+                    return False
+    return has_strict_centroid
 
 
 def _pqc_count_nested_shell_pairs(
@@ -1063,6 +1382,7 @@ def _pqc_count_nested_shell_pairs(
     centers: _List[np.ndarray] = []
     radii: _List[float] = []
     all_probe_pts: _List[np.ndarray] = []
+    n_cent_list: _List[int] = []
     for fc in closed_comp_faces:
         pts_c = v_used[np.unique(fc)]
         cent = _pqc_two_pass_centroid(pts_c)
@@ -1070,19 +1390,20 @@ def _pqc_count_nested_shell_pairs(
         centers.append(cent)
         radii.append(rad)
         f_cents = (v_used[fc[:, 0]] + v_used[fc[:, 1]] + v_used[fc[:, 2]]) / 3.0
-        # P3-1R: test BOTH component vertices AND face centroids so poking apices are never misclassified as nested
-        all_probe_pts.append(np.vstack((pts_c, f_cents)))
+        # Place face centroids first (fast rejection) and vertices second (rejects poking apices while allowing boundary-kissing).
+        all_probe_pts.append(np.vstack((f_cents, pts_c)))
+        n_cent_list.append(int(len(f_cents)))
 
     n_nested = 0
     for i in range(m):
         for j in range(i + 1, m):
             dist_ij = float(np.linalg.norm(centers[i] - centers[j]))
-            if dist_ij > radii[i] + radii[j] + 1e-9:
+            if dist_ij > radii[i] + radii[j] + 1e-7 * max(1.0, radii[i], radii[j]):
                 continue
             nested = _pqc_all_centroids_strictly_inside(
-                all_probe_pts[i], v_used, closed_comp_faces[j], centers[j], radii[j]
+                all_probe_pts[i], v_used, closed_comp_faces[j], centers[j], radii[j], n_centroids=n_cent_list[i]
             ) or _pqc_all_centroids_strictly_inside(
-                all_probe_pts[j], v_used, closed_comp_faces[i], centers[i], radii[i]
+                all_probe_pts[j], v_used, closed_comp_faces[i], centers[i], radii[i], n_centroids=n_cent_list[j]
             )
             if nested:
                 n_nested += 1
@@ -1230,6 +1551,40 @@ def _pqc_count_inter_shell_contacts(
             if found_pair:
                 contacts += 1
     return contacts
+
+
+def _pqc_weld_coincident_vertices(
+    v_rel: np.ndarray,
+    f_used: np.ndarray,
+    min_edge_meas: float,
+) -> _Tuple[np.ndarray, np.ndarray]:
+    """Weld coincident / near-coincident vertices (<= min(1e-9*max(1,scale), 0.25*min_edge)) before topology QC."""
+    if len(v_rel) <= 1:
+        return v_rel, f_used
+    with np.errstate(over="ignore", invalid="ignore"):
+        max_abs_rel = float(np.max(np.abs(v_rel)))
+        ext_rel = v_rel.max(axis=0) - v_rel.min(axis=0)
+    if not _math.isfinite(max_abs_rel) or not bool(np.all(np.isfinite(ext_rel))):
+        raise MeshError("tọa độ sau dịch tâm tràn giới hạn số học khi hàn đỉnh")
+    scale_rel = max(1.0, max_abs_rel, float(np.max(ext_rel)))
+    weld_tol = min(1e-9 * scale_rel, 0.25 * float(min_edge_meas))
+    if not _math.isfinite(weld_tol) or weld_tol <= 0.0:
+        return v_rel, f_used
+    uniq_v, root_per_v, _ = _weld_vertex_clusters(v_rel, weld_tol)
+    new_ids, new_inv = np.unique(root_per_v, return_inverse=True)
+    if len(new_ids) == len(v_rel):
+        return v_rel, f_used
+    f_welded = new_inv[f_used].astype(np.int64, copy=False)
+    if bool(
+        np.any(
+            (f_welded[:, 0] == f_welded[:, 1])
+            | (f_welded[:, 1] == f_welded[:, 2])
+            | (f_welded[:, 0] == f_welded[:, 2])
+        )
+    ):
+        raise MeshError("lưới chứa tam giác suy biến sau hàn đỉnh trùng")
+    v_welded = uniq_v[new_ids]
+    return v_welded, f_welded
 
 
 def _pqc_expected_reasons(
@@ -1598,6 +1953,12 @@ def evaluate_guide_printability_mesh_qc(
     surface_area_mm2 = 0.5 * _pqc_safe_fsum(area2, "surface_area_mm2")
     if not _math.isfinite(surface_area_mm2) or surface_area_mm2 <= 0.0 or surface_area_mm2 > _PQC_MAX_ABS_COORD:
         raise MeshError("diện tích bề mặt không hữu hạn hoặc vượt giới hạn số học")
+
+    # Weld coincident/near-coincident vertices before topology/non-manifold/pinch analysis (AUDIT-V2171 P1-1/P1-2)
+    v_rel, f_used = _pqc_weld_coincident_vertices(v_rel, f_used, min_edge_meas)
+    n_referenced = int(len(v_rel))
+    if n_referenced < 3:
+        raise MeshError("lưới cần ít nhất 3 đỉnh được tham chiếu sau hàn đỉnh trùng")
 
     et = _build_edge_table(f_used, n_referenced)
     gc = et.group_count

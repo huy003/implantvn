@@ -172,7 +172,8 @@ class CanalPanel:
             self._eligible() and self._bundle is self.session.demo_bundle
             and self._volume is not None and self._volume.GetScene() is not None
             and self.session.current_step == STEP_INDEX and self.session.step_available(STEP_INDEX)
-            and self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked
+            and self.session.layers.mode == "clinician"
+            and getattr(self.session.gate, "is_intake_blocked", None) is False
         )
 
     def _can_edit(self) -> bool:
@@ -311,7 +312,8 @@ class CanalPanel:
         adapter = getattr(shell, "session_adapter", None)
         if (adapter is None or adapter._canal is not self or adapter.suppressed
                 or getattr(adapter.panel._bound, "gate", None) is not self.session.gate
-                or not adapter.can_edit() or self.session.gate.is_intake_blocked
+                or not adapter.can_edit()
+                or getattr(self.session.gate, "is_intake_blocked", None) is not False
                 or is_ai_actor(self._actor_provider())):
             return
         if not math.isfinite(self._radius.value) or self._radius.value <= 0:

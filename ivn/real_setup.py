@@ -8,13 +8,15 @@ import re
 import shutil
 import stat
 import tempfile
+import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .atomic_io import atomic_replace_with_retry
+from .phi_f06_guard import PhiF06GuardError, validate_clean_identifier
 from .catalog import (
     COMMERCIAL_TEMPLATE_PLACEHOLDER_LABEL,
     COMMERCIAL_UNVERIFIED_LABEL,
@@ -78,7 +80,7 @@ def _unique(pairs: list) -> dict:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise SetupError(f"Trùng khóa JSON {key!r}")
+            raise SetupError("Trùng khóa JSON trong tệp cấu hình")
         result[key] = value
     return result
 
@@ -248,6 +250,169 @@ def validate_catalog(data: dict) -> dict:
     return catalog
 
 
+_ISO_DATE_ONLY_RE = re.compile(r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})\Z")
+_ISO_AWARE_DT_RE = re.compile(
+    r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})[T ]"
+    r"(?P<h>[0-9]{2}):(?P<mi>[0-9]{2})(?::(?P<s>[0-9]{2})(?:\.(?P<frac>[0-9]{1,9}))?)?"
+    r"(?P<tz>Z|[+-][0-9]{2}:[0-9]{2})\Z"
+)
+_SETUP_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+
+
+def _parse_iso_approved_at(at: object) -> bool:
+    """Validate ISO-8601 date (YYYY-MM-DD) or timezone-aware timestamp across Python 3.9–3.14.
+
+    Rejects naive timestamps (missing Z / +/-HH:MM) and normalizes 1..9 fractional-second
+    digits identically across Python 3.9 and 3.14 without relying on Python 3.11+ fromisoformat.
+    """
+    if type(at) is not str:
+        return False
+    m_date = _ISO_DATE_ONLY_RE.fullmatch(at)
+    if m_date is not None:
+        try:
+            datetime(int(m_date.group("y")), int(m_date.group("mo")), int(m_date.group("d")))
+        except ValueError:
+            return False
+        return True
+    m_dt = _ISO_AWARE_DT_RE.fullmatch(at)
+    if m_dt is None:
+        return False
+    tz_raw = m_dt.group("tz")
+    if tz_raw == "Z":
+        tz_info = timezone.utc
+    else:
+        sign = 1 if tz_raw[0] == "+" else -1
+        tz_h = int(tz_raw[1:3])
+        tz_m = int(tz_raw[4:6])
+        if tz_h > 23 or tz_m > 59:
+            return False
+        tz_info = timezone(sign * timedelta(hours=tz_h, minutes=tz_m))
+    sec = int(m_dt.group("s")) if m_dt.group("s") is not None else 0
+    frac_raw = m_dt.group("frac") or ""
+    micro = int((frac_raw + "000000")[:6]) if frac_raw else 0
+    try:
+        datetime(
+            int(m_dt.group("y")),
+            int(m_dt.group("mo")),
+            int(m_dt.group("d")),
+            int(m_dt.group("h")),
+            int(m_dt.group("mi")),
+            sec,
+            micro,
+            tzinfo=tz_info,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _check_clean_unlock_text(text: object, *, is_key: bool, allow_clinician: bool = False) -> None:
+    if type(text) is not str:
+        raise SetupError("Cấu hình mở khóa chứa chuỗi không hợp lệ")
+    if is_key:
+        if not text or not text.strip(" \t\n") or text != text.strip():
+            raise SetupError("Cấu hình mở khóa chứa khóa rỗng hoặc có khoảng trắng thừa")
+        probe = text
+    else:
+        for variant in (text, unicodedata.normalize("NFKC", text)):
+            for ch in variant:
+                if ch in ("\n", "\t"):
+                    continue
+                code = ord(ch)
+                if code < 32 or code == 127 or unicodedata.category(ch) in _SETUP_FORBIDDEN_UNICODE_CATS:
+                    raise SetupError("Cấu hình mở khóa chứa ký tự điều khiển hoặc Unicode ẩn bị cấm (0 echo)")
+        if text == "":
+            return
+        probe = re.sub(r"[\t\n]+", " ", text).strip(" \t\n")
+        if not probe:
+            return
+    try:
+        validate_clean_identifier(
+            probe,
+            field_name="unlock_key" if is_key else "unlock_val",
+            max_len=4096,
+            allow_clinician_title=(not is_key) and allow_clinician,
+        )
+    except PhiF06GuardError:
+        raise SetupError(
+            "Cấu hình mở khóa chứa dữ liệu định danh (PHI/DICOM) hoặc mật độ xương định lượng (F06); giá trị đã bị chặn"
+        ) from None
+
+
+def _scan_unlock_phi_f06(data: dict) -> None:
+    """Recursively guard unlock JSON against raw PHI/DICOM/F06 in keys and values (0 echo)."""
+    tpl = read_json(TEMPLATE)
+    tpl_readme = tpl.get("_README")
+    tpl_source_labels = tpl.get("proposed_source_labels")
+    tpl_by_key = {
+        row["key"]: row
+        for row in tpl.get("thresholds", [])
+        if isinstance(row, dict) and isinstance(row.get("key"), str)
+    }
+    worksheet_readme = (
+        "Mẫu nghiên cứu. Điền approved_value và approved_at (ngày hoặc ngày giờ ISO) ở từng mục. "
+        "Không dùng proposed thay cho approved_value. Khi bác sĩ đã duyệt đủ 29 mục, "
+        f"đặt preset_source = {APPROVED_SOURCE} trên bản sao."
+    )
+
+    def _walk(node: Any, *, depth: int = 0, parent_key: str | None = None, tpl_row: dict | None = None) -> None:
+        if depth > 32:
+            raise SetupError("Cấu hình mở khóa lồng quá sâu")
+        if node is None or type(node) is bool:
+            return
+        if type(node) in (int, float):
+            if type(node) is int and abs(node) > 10**100:
+                raise SetupError("Cấu hình mở khóa chứa số nguyên vượt giới hạn")
+            if not _finite(node):
+                raise SetupError("Cấu hình mở khóa chứa số không hữu hạn")
+            return
+        if isinstance(node, str):
+            if type(node) is not str:
+                raise SetupError("Cấu hình mở khóa chỉ nhận chuỗi str thuần")
+            if depth == 1 and parent_key == "_README" and node in (tpl_readme, worksheet_readme):
+                return
+            if tpl_row is not None:
+                if parent_key == "unit" and node == tpl_row.get("unit"):
+                    return
+                if parent_key == "defined_at" and node == tpl_row.get("defined_at"):
+                    return
+            if parent_key == "approved_at" and _parse_iso_approved_at(node):
+                return
+            _check_clean_unlock_text(
+                node,
+                is_key=False,
+                allow_clinician=(parent_key == "approved_by"),
+            )
+            return
+        if isinstance(node, dict):
+            if type(node) is not dict:
+                raise SetupError("Cấu hình mở khóa chỉ nhận dict JSON thuần")
+            if depth == 1 and parent_key == "proposed_source_labels" and node == tpl_source_labels:
+                return
+            if tpl_row is not None and parent_key == "proposed" and node == tpl_row.get("proposed"):
+                return
+            for k, v in node.items():
+                if type(k) is not str:
+                    raise SetupError("Khóa cấu hình mở khóa phải là chuỗi")
+                _check_clean_unlock_text(k, is_key=True)
+                _walk(v, depth=depth + 1, parent_key=k, tpl_row=tpl_row)
+            return
+        if isinstance(node, list):
+            if type(node) is not list:
+                raise SetupError("Cấu hình mở khóa chỉ nhận danh sách JSON thuần")
+            for item in node:
+                row_tpl = None
+                if depth == 1 and parent_key == "thresholds" and type(item) is dict:
+                    rk = item.get("key")
+                    if type(rk) is str and rk in tpl_by_key:
+                        row_tpl = tpl_by_key[rk]
+                _walk(item, depth=depth + 1, parent_key=parent_key, tpl_row=row_tpl or tpl_row)
+            return
+        raise SetupError("Cấu hình mở khóa chứa kiểu dữ liệu không phải JSON hợp lệ")
+
+    _walk(data, depth=0)
+
+
 @dataclass(frozen=True)
 class Check:
     key: str
@@ -273,19 +438,19 @@ def _check_threshold(key: str, entry: dict) -> Check:
         return Check(key, "Lỗi", f"Cần số nguyên ≥ {minimum}")
     if at is None or at == "":
         return Check(key, "Thiếu", "Cần approved_at cho từng mục")
-    try:
-        if not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}.*)?", at):
-            raise ValueError
-        datetime.fromisoformat(at.replace("Z", "+00:00"))
-    except ValueError:
-        return Check(key, "Lỗi", "approved_at phải là ngày hoặc ngày giờ ISO")
+    if not _parse_iso_approved_at(at):
+        return Check(
+            key,
+            "Lỗi",
+            "approved_at phải là ngày YYYY-MM-DD hoặc ngày giờ ISO-8601 có múi giờ (Z hoặc ±HH:MM)",
+        )
     reviewer = entry.get("approved_by")
     if reviewer is None or (isinstance(reviewer, str) and not reviewer.strip()):
         reviewer = "BAC-SI-TAI-MAY"
     try:
         _validate_reviewer(reviewer, err_cls=ValueError)
-    except ValueError as exc:
-        return Check(key, "Lỗi", str(exc))
+    except ValueError:
+        return Check(key, "Lỗi", "approved_by không hợp lệ hoặc không thuộc danh sách bác sĩ duyệt")
     return Check(key, "Hợp lệ", f"{value} · {at} · {reviewer}")
 
 
@@ -319,13 +484,44 @@ def unlock_checks(data: dict) -> list[Check]:
             checks.append(Check(key, "Lỗi", f"Đơn vị phải là {unit}"))
         else:
             checks.append(_check_threshold(key, row))
+    air_row = rows.get("sinus.air_threshold")
+    bone_row = rows.get("sinus.bone_threshold")
+    if (
+        isinstance(air_row, dict)
+        and isinstance(bone_row, dict)
+        and _finite(air_row.get("approved_value"))
+        and _finite(bone_row.get("approved_value"))
+        and float(air_row["approved_value"]) >= float(bone_row["approved_value"])
+    ):
+        checks.append(
+            Check(
+                "sinus.threshold_order",
+                "Lỗi",
+                "sinus.air_threshold phải nhỏ hơn nghiêm ngặt sinus.bone_threshold (từ chối ngưỡng xoang đảo ngược)",
+            )
+        )
     return checks
 
 
 def validate_unlock(data: dict) -> dict:
-    errors = [f"{c.key} — {c.detail}" for c in unlock_checks(data) if c.status != "Hợp lệ"]
+    if not isinstance(data, dict):
+        raise SetupError("Cấu hình mở khóa phải là đối tượng JSON")
+    _scan_unlock_phi_f06(data)
+    checks = unlock_checks(data)
+    errors = [f"{c.key} — {c.detail}" for c in checks if c.status != "Hợp lệ"]
     if errors:
         raise SetupError("\n".join(errors))
+    by_key = {
+        row["key"]: row["approved_value"]
+        for row in data["thresholds"]
+        if isinstance(row, dict) and isinstance(row.get("key"), str)
+    }
+    air_thr = by_key["sinus.air_threshold"]
+    bone_thr = by_key["sinus.bone_threshold"]
+    if float(air_thr) >= float(bone_thr):
+        raise SetupError(
+            "sinus.air_threshold phải nhỏ hơn nghiêm ngặt sinus.bone_threshold (từ chối ngưỡng xoang đảo ngược)"
+        )
     return data
 
 

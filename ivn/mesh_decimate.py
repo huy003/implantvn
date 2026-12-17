@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from ivn.mesh_qc import MeshError
+from ivn.mesh_qc import MeshError, _materialize_non_array, _seq_has_bool_or_bad_container
 from ivn.mesh_ops import mesh_topology_report
 
 __all__ = ["MeshDecimateError", "DecimateResult", "decimate_quadric"]
@@ -51,12 +51,18 @@ class DecimateResult:
 def _positive(value: Any, name: str) -> float:
     if isinstance(value, (bool, np.bool_, str, bytes)):
         raise MeshDecimateError(f"{name}: cần số thực")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise MeshDecimateError(f"{name}: cần số thực vô hướng (không nhận bool/mảng)")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise MeshDecimateError(f"{name}: cần số thực")
     try:
         x = float(value)
-    except (TypeError, ValueError) as exc:
-        raise MeshDecimateError(f"{name}: không phải số thực ({value!r})") from exc
+    except (TypeError, ValueError, OverflowError):
+        raise MeshDecimateError(f"{name}: không phải số thực hữu hạn trong miền float64") from None
     if not math.isfinite(x) or x <= 0.0:
-        raise MeshDecimateError(f"{name}: phải hữu hạn và > 0, nhận {value!r}")
+        raise MeshDecimateError(f"{name}: phải hữu hạn và > 0, nhận {x!r}")
     return x
 
 
@@ -110,6 +116,8 @@ def decimate_quadric(
     ``pre_boolean_min_cosine`` chỉ để đối chiếu bộ lọc góc CAD!1801e3920 trước Boolean.
     Khi chỉ định, kiểm thêm cả hai quạt mặt sau các điều kiện gốc. Không thay cận sai số.
     """
+    if not isinstance(preserve_stl, (bool, np.bool_)):
+        raise MeshDecimateError("preserve_stl phải là bool")
     kf = _positive(keep_fraction, "keep_fraction")
     if kf >= 1.0:
         raise MeshDecimateError("keep_fraction phải < 1")
@@ -118,13 +126,52 @@ def decimate_quadric(
         pre_boolean_min_cosine = _positive(pre_boolean_min_cosine, "pre_boolean_min_cosine")
         if pre_boolean_min_cosine > 1.0:
             raise MeshDecimateError("pre_boolean_min_cosine phải <= 1")
-    v = np.array(vertices, dtype=np.float64)
-    f = np.array(faces)
+    try:
+        v_mat = _materialize_non_array(vertices)
+        if _seq_has_bool_or_bad_container(v_mat):
+            raise MeshDecimateError("vertices không được chứa kiểu bool")
+        f_mat = _materialize_non_array(faces)
+        if _seq_has_bool_or_bad_container(f_mat):
+            raise MeshDecimateError("faces không được chứa kiểu bool")
+    except MeshDecimateError:
+        raise
+    except MeshError as exc:
+        raise MeshDecimateError(str(exc)) from None
+
+    try:
+        v_raw = np.asarray(v_mat)
+    except (TypeError, ValueError, OverflowError):
+        raise MeshDecimateError("vertices không hợp lệ hoặc tràn giới hạn số học") from None
+    if v_raw.dtype == bool or v_raw.dtype.kind == "b":
+        raise MeshDecimateError("vertices không được chứa kiểu bool")
+    try:
+        v = np.array(v_raw, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise MeshDecimateError("vertices không chuyển được sang float64") from None
+
+    try:
+        f = np.array(f_mat)
+    except (TypeError, ValueError, OverflowError):
+        raise MeshDecimateError("faces không hợp lệ hoặc tràn giới hạn số học") from None
     if v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3 or f.shape[0] < 8:
         raise MeshDecimateError("cần vertices (N,3) và faces (M>=8,3)")
-    if f.dtype.kind not in "iu":
+    if f.dtype == bool or f.dtype.kind == "b":
+        raise MeshDecimateError("faces không được chứa kiểu bool")
+    if f.dtype == object:
+        for elem in f.flat:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, np.integer)):
+                raise MeshDecimateError("faces phải là số nguyên")
+        try:
+            f = f.astype(np.int64)
+        except (TypeError, ValueError, OverflowError):
+            raise MeshDecimateError("chỉ số faces tràn int64") from None
+    elif f.dtype.kind not in "iu":
         raise MeshDecimateError("faces phải là số nguyên")
-    f = f.astype(np.int64)
+    else:
+        try:
+            f = f.astype(np.int64)
+        except OverflowError:
+            raise MeshDecimateError("chỉ số faces tràn int64") from None
     if not np.all(np.isfinite(v)):
         raise MeshDecimateError("vertices chứa NaN/Inf")
     if f.min() < 0 or f.max() >= v.shape[0]:
@@ -132,10 +179,22 @@ def decimate_quadric(
     # Stabilize floating-point accumulation and heap tie breaks under
     # vertex, face and cyclic corner permutations. Remap protected IDs too.
     order = np.lexsort(v.T[::-1])
-    v = v[order]
+    v_world = v[order]
     f = np.argsort(order)[f]
     f = np.take_along_axis(f, (np.argmin(f, axis=1)[:, None] + np.arange(3)) % 3, axis=1)
     f = f[np.lexsort(f.T[::-1])]
+    # Recenter vertices before topology volume & plane-quadric construction to eliminate O(T^2)
+    # quadric d^2 cancellation drift at large world translations (e.g., T=1e6).
+    with np.errstate(over="ignore", invalid="ignore"):
+        c0 = np.mean(v_world, axis=0)
+        if not bool(np.all(np.isfinite(c0))):
+            raise MeshDecimateError("vertices tràn số học khi tính trọng tâm")
+        c_shift = c0 + np.mean(v_world - c0, axis=0)
+        if not bool(np.all(np.isfinite(c_shift))):
+            raise MeshDecimateError("vertices tràn số học khi tinh chỉnh trọng tâm")
+        v = v_world - c_shift
+    if not bool(np.all(np.isfinite(v))):
+        raise MeshDecimateError("vertices không hữu hạn sau khi chuẩn hóa trọng tâm")
     before = mesh_topology_report(v, f)
     if (not before.is_closed_manifold or before.n_zero_area_faces or before.n_duplicate_vertices
             or not np.isfinite(before.signed_volume) or before.signed_volume == 0):
@@ -144,9 +203,30 @@ def decimate_quadric(
     e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     prot = np.zeros(nv, dtype=bool)
     if protected_vertices is not None:
-        pv = np.asarray(protected_vertices)
+        if isinstance(protected_vertices, (bool, np.bool_, str, bytes)):
+            raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi")
+        try:
+            if _seq_has_bool_or_bad_container(protected_vertices):
+                raise MeshDecimateError("protected_vertices không được chứa bool")
+            pv = np.asarray(protected_vertices)
+        except MeshDecimateError:
+            raise
+        except (MeshError, TypeError, ValueError, OverflowError):
+            raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi") from None
         if pv.size:
-            if pv.dtype == bool or pv.dtype.kind not in "iu" or pv.min() < 0 or pv.max() >= nv:
+            if pv.dtype == bool or pv.dtype.kind == "b":
+                raise MeshDecimateError("protected_vertices không được chứa bool")
+            if pv.dtype == object:
+                for elem in pv.flat:
+                    if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, np.integer)):
+                        raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi")
+                try:
+                    pv = pv.astype(np.int64)
+                except (TypeError, ValueError, OverflowError):
+                    raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi") from None
+            elif pv.dtype.kind not in "iu":
+                raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi")
+            if int(pv.min()) < 0 or int(pv.max()) >= nv:
                 raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi")
             prot[pv.astype(np.int64)] = True
 
@@ -168,11 +248,12 @@ def decimate_quadric(
 
     vl = [(float(r[0]), float(r[1]), float(r[2])) for r in v]
     # All candidates stay inside the original bounding box. One float32
-    # ulp per coordinate bounds the rounding errors of both edge endpoints.
+    # ulp per coordinate (in world coordinates v_world) bounds the rounding errors of both edge endpoints.
     edge_error = 0.0
     if preserve_stl:
-        ulp = np.spacing(np.max(np.abs(v), axis=0).astype(np.float32))
-        edge_error = float(np.linalg.norm(ulp.astype(float)))
+        with np.errstate(over="ignore", invalid="ignore"):
+            ulp = np.spacing(np.max(np.abs(v_world), axis=0).astype(np.float32))
+            edge_error = float(np.linalg.norm(ulp.astype(float)))
         if not math.isfinite(edge_error):
             raise MeshDecimateError("Không thể biểu diễn lưới ở độ chính xác STL")
 
@@ -326,10 +407,13 @@ def decimate_quadric(
             or after.n_components != before.n_components or not np.isfinite(after.signed_volume)
             or before.signed_volume * after.signed_volume <= 0):
         raise MeshDecimateError("Decimate output: invalid topology or volume")
+    out_vertices = v[used] + c_shift
+    if not bool(np.all(np.isfinite(out_vertices))):
+        raise MeshDecimateError("Decimate output: non-finite restored vertices")
     return DecimateResult(
         euler=after.euler_characteristic,
         volume_mm3=after.signed_volume,
-        vertices=v[used].copy(),
+        vertices=out_vertices,
         faces=remap[nf],
         faces_before=nf0,
         faces_after=int(nf.shape[0]),

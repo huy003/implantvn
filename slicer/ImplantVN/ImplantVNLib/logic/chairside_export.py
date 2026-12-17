@@ -14,7 +14,7 @@ from uuid import uuid4
 from ivn.mesh_io import STL_RESEARCH_LABEL
 
 from .guide_export_step import GuideOptions
-from .workflow_gate import WorkflowGateError
+from .workflow_gate import WorkflowGateError, assert_human_clinician
 
 
 def is_clinic_case(session: Any) -> bool:
@@ -60,9 +60,14 @@ def require_plan_matches_approved(session: Any, plan: Any) -> None:
             "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
         )
     plan_kind = getattr(plan, "implant_kind", None)
+    if type(plan_kind) is not str or not plan_kind.strip() or plan_kind != plan_kind.strip():
+        raise WorkflowGateError(
+            "Kế hoạch đưa vào CAD thiếu trường implant_kind hợp lệ so với phương án đã chốt ở Bước 8: "
+            "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
+        )
     for ref in (decided, current):
         ref_kind = getattr(ref, "implant_kind", None)
-        if ref_kind is not None and plan_kind is not None and ref_kind != plan_kind:
+        if ref_kind is not None and (type(ref_kind) is not str or ref_kind != plan_kind):
             raise WorkflowGateError(
                 "Loại implant đưa vào CAD khác phương án đã chốt ở Bước 8: "
                 "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
@@ -70,13 +75,14 @@ def require_plan_matches_approved(session: Any, plan: Any) -> None:
 
 
 def require_export(session: Any, actor: str, *, plan: Any = None) -> None:
+    clinician = assert_human_clinician(actor, action="xuất gói nghiên cứu")
     if (session.layers.mode != "clinician" or not session.is_real_case()
             or session.gate.is_intake_blocked or session.current_real_pose() is None):
         raise WorkflowGateError("Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ.")
     if approval_required(session):
         from .real_plan import _require_export
 
-        _require_export(session, actor, "gói nghiên cứu")
+        _require_export(session, clinician, "gói nghiên cứu")
         if plan is not None:
             require_plan_matches_approved(session, plan)
 
@@ -269,12 +275,18 @@ def guided_kinematics_preop_checklist(
         DRILL_PROTOCOL_RESEARCH_LABEL,
         TILT_DIGITS,
         UNMEASURED_TEXT,
+        _extract_plain_str_strict,
+        _reject_f06_deep,
         build_guided_kinematics_report_block,
         ceil_str,
         floor_str,
     )
 
     block = build_guided_kinematics_report_block(kinematics_list)
+    for idx, item in enumerate(block["items"]):
+        item["implant_id"] = _extract_plain_str_strict(
+            item["implant_id"], field=f"items[{idx}].implant_id"
+        )
     blocking_reasons: List[str] = []
     checklist_items: List[Dict[str, Any]] = []
 
@@ -493,5 +505,6 @@ def guided_kinematics_preop_checklist(
         "phi_free": True,
         "disclaimer": DRILL_PROTOCOL_RESEARCH_LABEL,
     }
+    _reject_f06_deep(payload, "guided_kinematics_preop_checklist")
     json.dumps(payload, allow_nan=False, ensure_ascii=False)
     return payload

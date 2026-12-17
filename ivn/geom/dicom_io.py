@@ -981,7 +981,6 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
         else:
             slice_cal_mods.append(None)
 
-    mfr_joined = _canonical_vendor_text(slice_mfr_pairs)
     present_cal_mods = [m for m in slice_cal_mods if m is not None]
     if any(_is_cbct_modality_text(m) for m in present_cal_mods):
         cal_modality = "CBCT"
@@ -994,15 +993,13 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     else:
         cal_modality = ""
     cal_rtype = rtypes[0] if (rescale_all and len(rtypes) == 1 and rtypes[0]) else None
-    cal_prov = classify_intensity_calibration(
+    vendor_family, cal_prov = _reduce_series_vendor_and_calibration(
+        slice_mfr_pairs,
         modality=cal_modality,
         rescale_type=cal_rtype,
-        phantom_calibrated=False,
-        manufacturer=mfr_joined,
         rescale_slope=float(min(slopes)),
         rescale_intercept=float(min(icpts)),
     )
-    vendor_family = detect_cbct_vendor_family(mfr_joined)
     if (
         cal_prov.is_cbct_device
         or cal_prov.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED"
@@ -1046,6 +1043,10 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
                 "present_on_all_slices": rescale_all,
                 "slope_min": float(min(slopes)), "slope_max": float(max(slopes)),
                 "intercept_min": float(min(icpts)), "intercept_max": float(max(icpts)),
+                "rescale_pairs": [
+                    [float(s), float(ic)]
+                    for s, ic in sorted({(float(s), float(ic)) for s, ic in zip(slopes, icpts)})
+                ],
                 "varies_per_slice": bool(min(slopes) != max(slopes) or min(icpts) != max(icpts)),
                 "rescale_type": [t for t in rtypes if t] or None,
             },
@@ -1175,20 +1176,96 @@ def _qc_strict_opt_str(value: Any, name: str, *, allow_multi: bool = True) -> st
 def _canonical_vendor_text(
     slice_mfr_pairs: Sequence[tuple[str | None, str | None]],
 ) -> str | None:
-    """Combine deduplicated whole Manufacturer/ManufacturerModelName phrases without splitting tokens.
-
-    Preserves repeated vendor prefixes across tags (e.g. ``Manufacturer="CS Imaging"`` +
-    ``ManufacturerModelName="CS 8100"`` -> ``"CS Imaging CS 8100"``) so Carestream model
-    classification is identical between ``load_series`` and ``inspect_dicom_geometry_and_calibration``.
-    """
-    phrases: list[str] = []
-    seen: set[str] = set()
+    """Combine deduplicated whole Manufacturer/ManufacturerModelName phrases in deterministic sorted order."""
+    phrases: set[str] = set()
     for mfr_i, mdl_i in slice_mfr_pairs:
         for text_part in (mfr_i, mdl_i):
-            if text_part and text_part not in seen:
-                seen.add(text_part)
-                phrases.append(text_part)
-    return " ".join(phrases) if phrases else None
+            if text_part:
+                phrases.add(text_part)
+    return " ".join(sorted(phrases)) if phrases else None
+
+
+def _reduce_series_vendor_and_calibration(
+    slice_mfr_pairs: Sequence[tuple[str | None, str | None]],
+    *,
+    modality: str,
+    rescale_type: str | None,
+    rescale_slope: float,
+    rescale_intercept: float,
+) -> tuple[str, Any]:
+    """Order-independent per-slice vendor & F06 calibration reduction shared by loader and QC.
+
+    Resolves EVERY intact per-slice ``(Manufacturer, ManufacturerModelName)`` pair before
+    aggregation so file/slice order can never interpose another slice's model between a vendor
+    prefix and model code (e.g. ``("CS", "8100")`` amidst ``("CS", "X")``). Any CBCT vendor,
+    unverified non-ASCII manufacturer, or CBCT device evidence on ANY slice vetoes
+    ``HU_calibrated_CT`` regardless of file order.
+    """
+    from ivn.bone_quality import (
+        BoneQualityError,
+        classify_intensity_calibration,
+        detect_cbct_vendor_family,
+    )
+
+    unique_pairs = sorted(
+        {(mfr_i, mdl_i) for mfr_i, mdl_i in slice_mfr_pairs},
+        key=lambda p: (p[0] or "", p[1] or ""),
+    )
+
+    known_cbct_hits: list[tuple[str, Any]] = []
+    non_ascii_hits: list[Any] = []
+    generic_cbct_hits: list[Any] = []
+
+    for mfr_i, mdl_i in unique_pairs:
+        pair_text = " ".join(p for p in (mfr_i, mdl_i) if p) or None
+        try:
+            vfam_i = detect_cbct_vendor_family(mfr_i, mdl_i)
+            cal_i = classify_intensity_calibration(
+                modality=modality,
+                rescale_type=rescale_type,
+                phantom_calibrated=False,
+                manufacturer=pair_text,
+                rescale_slope=rescale_slope,
+                rescale_intercept=rescale_intercept,
+            )
+        except BoneQualityError as exc:
+            raise DicomError(str(exc)) from exc
+
+        eff_vfam = cal_i.vendor_family if cal_i.vendor_family != "unknown" else vfam_i
+        if eff_vfam != "unknown":
+            known_cbct_hits.append((eff_vfam, cal_i))
+        elif cal_i.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED":
+            non_ascii_hits.append(cal_i)
+        elif cal_i.is_cbct_device:
+            generic_cbct_hits.append(cal_i)
+
+    if known_cbct_hits:
+        known_cbct_hits.sort(key=lambda item: item[0])
+        return known_cbct_hits[0]
+
+    combined_text = _canonical_vendor_text(unique_pairs)
+    try:
+        vfam_comb = detect_cbct_vendor_family(combined_text)
+        cal_comb = classify_intensity_calibration(
+            modality=modality,
+            rescale_type=rescale_type,
+            phantom_calibrated=False,
+            manufacturer=combined_text,
+            rescale_slope=rescale_slope,
+            rescale_intercept=rescale_intercept,
+        )
+    except BoneQualityError as exc:
+        raise DicomError(str(exc)) from exc
+
+    if cal_comb.vendor_family != "unknown":
+        return cal_comb.vendor_family, cal_comb
+    if vfam_comb != "unknown":
+        return vfam_comb, cal_comb
+    if non_ascii_hits:
+        return "unknown", non_ascii_hits[0]
+    if generic_cbct_hits:
+        return "unknown", generic_cbct_hits[0]
+    return cal_comb.vendor_family, cal_comb
 
 
 def _qc_strict_affine4x4(
@@ -1514,6 +1591,32 @@ def validate_dicom_geometry_qc(qc: DicomGeometryQC) -> dict[str, Any]:
     if imax < imin:
         raise DicomError("rescale_intercept_max không được nhỏ hơn rescale_intercept_min")
 
+    raw_rpairs = getattr(qc, "rescale_pairs", ())
+    if type(raw_rpairs) is not tuple:
+        raise DicomError("rescale_pairs phải là tuple thuần các cặp (slope, intercept)")
+    norm_rpairs_list: list[tuple[float, float]] = []
+    for p_idx, pair in enumerate(raw_rpairs):
+        if type(pair) is not tuple or len(pair) != 2:
+            raise DicomError(f"rescale_pairs[{p_idx}] phải là tuple 2 phần tử (slope, intercept)")
+        ps_v = _qc_strict_float(pair[0], f"rescale_pairs[{p_idx}][0]", strictly_positive=True)
+        pi_v = _qc_strict_float(pair[1], f"rescale_pairs[{p_idx}][1]")
+        norm_rpairs_list.append((ps_v, pi_v))
+    if norm_rpairs_list:
+        rp_smin = min(p[0] for p in norm_rpairs_list)
+        rp_smax = max(p[0] for p in norm_rpairs_list)
+        rp_imin = min(p[1] for p in norm_rpairs_list)
+        rp_imax = max(p[1] for p in norm_rpairs_list)
+        if (
+            not math.isclose(rp_smin, smin, rel_tol=1e-9, abs_tol=1e-9)
+            or not math.isclose(rp_smax, smax, rel_tol=1e-9, abs_tol=1e-9)
+            or not math.isclose(rp_imin, imin, rel_tol=1e-9, abs_tol=1e-9)
+            or not math.isclose(rp_imax, imax, rel_tol=1e-9, abs_tol=1e-9)
+        ):
+            raise DicomError("rescale_pairs không khớp rescale_slope_min/max hoặc rescale_intercept_min/max")
+        if (not math.isclose(smin, smax, rel_tol=1e-9, abs_tol=1e-9) or not math.isclose(imin, imax, rel_tol=1e-9, abs_tol=1e-9)) and len(set(norm_rpairs_list)) < 2:
+            raise DicomError("rescale_pairs mâu thuẫn với biên dao động slope/intercept")
+    norm_rpairs = tuple(norm_rpairs_list)
+
     if (
         not isinstance(qc.slice_order, tuple)
         or len(qc.slice_order) != n_sl
@@ -1603,6 +1706,7 @@ def validate_dicom_geometry_qc(qc: DicomGeometryQC) -> dict[str, Any]:
         "rescale_slope_max": smax,
         "rescale_intercept_min": imin,
         "rescale_intercept_max": imax,
+        "rescale_pairs": norm_rpairs,
         "modality": mod,
         "rescale_type": rt,
         "vendor_family": vfam,
@@ -1647,6 +1751,7 @@ class DicomGeometryQC:
     right_handed_lps: bool = True
     review_status: str = "draft_ai"
     requires_doctor_confirmation: bool = True
+    rescale_pairs: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         norm = validate_dicom_geometry_qc(self)
@@ -1663,6 +1768,7 @@ class DicomGeometryQC:
         object.__setattr__(self, "gantry_tilt_deg", norm["gantry_tilt_deg"])
         object.__setattr__(self, "max_shear_cos", norm["max_shear_cos"])
         object.__setattr__(self, "max_lateral_drift_mm", norm["max_lateral_drift_mm"])
+        object.__setattr__(self, "rescale_pairs", norm["rescale_pairs"])
         object.__setattr__(self, "spacing_rel_jitter", norm["spacing_rel_jitter"])
         object.__setattr__(self, "rescale_slope_min", norm["rescale_slope_min"])
         object.__setattr__(self, "rescale_slope_max", norm["rescale_slope_max"])
@@ -1954,20 +2060,17 @@ def inspect_dicom_geometry_and_calibration(
     else:
         effective_rt = None
 
-    # Deduplicated, canonically ordered Manufacturer + ManufacturerModelName across all slices
-    ordered_mfr_pairs = [slice_mfr_pairs[orig_idx] for orig_idx in slice_order]
-    effective_mfr = _canonical_vendor_text(ordered_mfr_pairs)
-    try:
-        cal = classify_intensity_calibration(
-            modality=effective_modality,
-            rescale_type=effective_rt,
-            phantom_calibrated=False,
-            manufacturer=effective_mfr,
-            rescale_slope=float(min(slopes)),
-            rescale_intercept=float(min(intercepts)),
-        )
-    except BoneQualityError as exc:
-        raise DicomError(str(exc)) from exc
+    # Order-independent per-slice vendor & F06 calibration reduction (shared with load_series)
+    _vfam, cal = _reduce_series_vendor_and_calibration(
+        slice_mfr_pairs,
+        modality=effective_modality,
+        rescale_type=effective_rt,
+        rescale_slope=float(min(slopes)),
+        rescale_intercept=float(min(intercepts)),
+    )
+    unique_rescale_pairs = tuple(
+        sorted({(float(s), float(ic)) for s, ic in zip(slopes, intercepts)})
+    )
 
     identity_order = tuple(range(n_slices))
     reversed_order = tuple(range(n_slices - 1, -1, -1))
@@ -2005,4 +2108,5 @@ def inspect_dicom_geometry_and_calibration(
         right_handed_lps=True,
         review_status="draft_ai",
         requires_doctor_confirmation=True,
+        rescale_pairs=unique_rescale_pairs,
     )

@@ -355,8 +355,8 @@ def _strict_implant_id(value: Optional[object]) -> Optional[str]:
         for _ in range(8):
             try:
                 nxt = str(cur)
-            except Exception as exc:
-                raise DrillProtocolError("implant_id chứa lớp con chuỗi không thể chuỗi hóa an toàn") from exc
+            except Exception:
+                raise DrillProtocolError("implant_id chứa lớp con chuỗi không thể chuỗi hóa an toàn") from None
             if str.__str__(nxt) != base:
                 raise DrillProtocolError("implant_id chứa lớp con chuỗi không nhất quán")
             if type(nxt) is str or nxt is cur:
@@ -367,8 +367,13 @@ def _strict_implant_id(value: Optional[object]) -> Optional[str]:
         plain = base
     else:
         plain = value
-    if not plain.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in plain):
-        raise DrillProtocolError("implant_id không được rỗng hoặc chứa ký tự điều khiển")
+    if not plain.strip() or any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or ch in ("\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069")
+        for ch in plain
+    ):
+        raise DrillProtocolError("implant_id không được rỗng hoặc chứa ký tự điều khiển/điều hướng")
     return plain
 
 
