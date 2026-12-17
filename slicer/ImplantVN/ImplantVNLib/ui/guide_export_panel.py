@@ -60,6 +60,12 @@ AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
 
 
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class _Identity:
     """Keep the input alive for the key's lifetime without comparing NumPy arrays."""
@@ -81,6 +87,7 @@ class GuideExportPanel:
     last_sleeve_check: Any = None
     drill_panel = None
     actor_provider: Any = None
+    drilling_sequence_provider: Any = None
 
     def __init__(
         self,
@@ -88,6 +95,7 @@ class GuideExportPanel:
         ios_provider: Any = None,
         pose_provider: Any = None,
         actor_provider: Any = None,
+        drilling_sequence_provider: Any = None,
     ) -> None:
         import ctk
         import qt
@@ -97,6 +105,7 @@ class GuideExportPanel:
         self.ios_provider = ios_provider          # A11-20: () -> model IOS đã ghép (reg_panel._model)
         self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
         self.actor_provider = actor_provider      # CS-2: () -> mã bác sĩ hiện hành để kiểm cổng trước khi xuất STL
+        self.drilling_sequence_provider = drilling_sequence_provider  # P1-01: () -> verified vendor DrillingSequence for PDF/package export
         self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
         self._context = None
         self._preview_dir: Any = None
@@ -340,7 +349,7 @@ class GuideExportPanel:
             demo, sleeve, kit, review, opening = simulated_drill_inputs(plan, teeth, jaw)
             panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
         except Exception as exc:  # No partial table or collar on missing catalog/preset data.
-            panel.clear(str(exc))
+            panel.clear(_sanitize_status(str(exc)))
 
     def _direction_key(self):
         if not hasattr(self, "insertion_mode"):
@@ -453,7 +462,7 @@ class GuideExportPanel:
         except (DecisionError, GuideError, MeshError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
             self.last_sleeve_check = None
             if hasattr(self, "sleeve_check_status"):
-                self.sleeve_check_status.setText(f"BLOCKED · {exc}")
+                self.sleeve_check_status.setText(_sanitize_status(f"BLOCKED · {exc}"))
             return None
 
     def _cancel_insertion(self):
@@ -472,7 +481,7 @@ class GuideExportPanel:
             # Do not rebuild the teeth surface on each spin-box change.
             self._direction_override()
         except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
-            self._insertion_error = str(exc) or "Hướng lắp không hợp lệ."
+            self._insertion_error = _sanitize_status(str(exc)) or "Hướng lắp không hợp lệ."
         context = getattr(self, "_context", None)
         missing_ios = context is not None and len(context) > 3 and context[3] is None
         if hasattr(self, "insertion_status"):
@@ -532,9 +541,10 @@ class GuideExportPanel:
         self._clear_undercut_heatmap()
         self.last_insertion = None
         self.last_sleeve_check = None
-        self._insertion_error = reason
+        safe_reason = _sanitize_status(str(reason))
+        self._insertion_error = safe_reason
         self._reset()
-        self.insertion_status.setText(f"BLOCKED · {reason}")
+        self.insertion_status.setText(f"BLOCKED · {safe_reason}")
 
     def _finish_insertion(self):
         job = self._insertion_job
@@ -733,7 +743,7 @@ class GuideExportPanel:
             self.refresh()
             self.status.setText("Đang kiểm tra mốc nướu và vùng IOS…")
         except (GuideError, MeshError, ValueError, RuntimeError) as exc:
-            self.status.setText(f"Không tạo gợi ý. {exc}")
+            self.status.setText(_sanitize_status(f"Không tạo gợi ý. {exc}"))
         if self.on_change:
             self.on_change()
 
@@ -770,7 +780,7 @@ class GuideExportPanel:
                 slicer.mrmlScene.RemoveNode(previous)
             self.status.setText(f"Đường nướu FDI {curve.site_fdi} · ESTIMATED · Kiểm tra và kéo điểm để sửa.")
         except Exception as exc:  # Surface worker failure on the UI thread, without a fallback rim.
-            self.status.setText(f"Không tạo gợi ý. {exc}")
+            self.status.setText(_sanitize_status(f"Không tạo gợi ý. {exc}"))
         finally:
             self.refresh()
             if self.on_change:
@@ -914,7 +924,7 @@ class GuideExportPanel:
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".ivn-preview-", dir=output_dir.parent) as folder:
             path = Path(folder) / "guide_preview_draft.json"
-            path.write_text(json.dumps(preset, ensure_ascii=False), encoding="utf-8")
+            path.write_text(json.dumps(preset, ensure_ascii=False, allow_nan=False), encoding="utf-8")
             result = self._run_from_pose(
                 bundle, plan, mesh, Path(folder) / "build", undercut, eps, PREVIEW_SPACING_MM, preset_path=path)
             # Discard files from an eager adapter if it wrote directly to the requested
@@ -966,7 +976,7 @@ class GuideExportPanel:
             lines.append(provenance_text(crop))
         lines.extend(self._clearance_lines(md))
         lines.extend(self._option_lines(md))
-        lines.append(str(result.stl_path))
+        lines.append(f"Tệp STL: {Path(result.stl_path).name}")
         self.status.setText("\n".join(lines))
 
     @staticmethod
@@ -1056,7 +1066,7 @@ class GuideExportPanel:
             return True
         gate = getattr(self.session, "gate", None)
         can_export = getattr(gate, "can_export_report", None)
-        return bool(can_export()) if callable(can_export) else False
+        return (can_export() is True) if callable(can_export) else False
 
     def _preview_key(self) -> Any:
         if (self._insertion_error or not self.session.demo_mode or not self.session.is_real_case()
@@ -1224,11 +1234,11 @@ class GuideExportPanel:
             self.refresh()
         except WorkflowGateError as exc:
             self._clear_preview()
-            self.status.setText(f"BLOCKED — {exc}")
+            self.status.setText(_sanitize_status(f"BLOCKED — {exc}"))
             raise
         except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
             self._clear_preview()
-            self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
+            self.status.setText(_sanitize_status(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
 
     def _finish_preview(self) -> None:
         if self._preview_future is None or not self._preview_future.done():
@@ -1274,8 +1284,10 @@ class GuideExportPanel:
             self.last_preview = result
             self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
+            from .chairside_panel import _sanitize_ui_status_text
+
             self._clear_preview()
-            self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
+            self.status.setText(_sanitize_ui_status_text(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}"))
         finally:
             self.refresh()
             if getattr(self, "on_change", None):
@@ -1365,15 +1377,27 @@ class GuideExportPanel:
             )
             if self.session.demo_mode and not is_clinic:
                 return self.session.export_draft_report(folder)
+            seq_provider = getattr(self, "drilling_sequence_provider", None)
+            if self.session.is_real_case() and callable(seq_provider):
+                from ..logic.real_plan import export_real_report
+
+                return export_real_report(
+                    self.session,
+                    folder,
+                    actor,
+                    drilling_sequence=seq_provider(),
+                )
             return self.session.export_demo_report(folder, actor)
 
         try:
             self.last_result = package.publish(future.result(), render, check)
-            self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF tại {package.destination}",
+            self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})",
                                            *self._option_lines(self.last_result.metadata)]))
         except Exception as exc:
+            from .chairside_panel import _sanitize_ui_status_text
+
             package.discard()
-            self.status.setText(f"Không xuất được gói. {exc}")
+            self.status.setText(_sanitize_ui_status_text(f"Không xuất được gói. {exc}"))
         finally:
             self._package_job = None
             self._package_plan = None
@@ -1449,13 +1473,17 @@ class GuideExportPanel:
             crop = (result.metadata.get("ios_close") or {}).get("crop")
             if crop:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
-            lines.append(str(result.stl_path))
+            lines.append(f"Tệp STL: {Path(result.stl_path).name}")
             self.status.setText("\n".join(lines))
         except WorkflowGateError as exc:
-            self.status.setText(f"BLOCKED — {exc}")
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self.status.setText(_sanitize_ui_status_text(f"BLOCKED — {exc}"))
             raise
         except (DecisionError, GuideError, MeshError, ValueError, OSError) as exc:
-            self.status.setText(f"Xuất STL thất bại — {exc}")
+            from .chairside_panel import _sanitize_ui_status_text
+
+            self.status.setText(_sanitize_ui_status_text(f"Xuất STL thất bại — {exc}"))
         finally:
             self.refresh()
 
@@ -1466,8 +1494,15 @@ def attach_guide_export_panel(
     ios_provider: Any = None,
     pose_provider: Any = None,
     actor_provider: Any = None,
+    drilling_sequence_provider: Any = None,
 ) -> GuideExportPanel:
     """Attach at Step 7 using `attach_guide_export_panel(layout, session)`."""
-    panel = GuideExportPanel(session, ios_provider, pose_provider, actor_provider=actor_provider)
+    panel = GuideExportPanel(
+        session,
+        ios_provider,
+        pose_provider,
+        actor_provider=actor_provider,
+        drilling_sequence_provider=drilling_sequence_provider,
+    )
     layout.addWidget(panel.widget)
     return panel

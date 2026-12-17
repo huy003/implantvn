@@ -18,6 +18,11 @@ from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 from ivn.graft_region import (
     GraftRegionError, PlatformSupport, RidgeProbe, platform_support, ridge_review_note,
 )
+from ivn.phi_f06_guard import (
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS as _GUARD_DICOM_TAGS,
+    PhiF06GuardError as _PhiF06GuardError,
+    validate_clean_identifier as _guard_validate_clean_identifier,
+)
 
 from . import mrml_bridge
 
@@ -72,7 +77,23 @@ def load_sinus_preset(path: Path = DEFAULT_PRESET) -> SinusPreset:
     return SinusPreset(**data)
 
 
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
 def _vec3(values: Any, label: str) -> tuple[float, float, float]:
+    if _has_bool_elements(values) or np.iscomplexobj(values):
+        raise sinus.SinusError(f"{label} không chấp nhận kiểu boolean hoặc số phức.")
     try:
         vector = np.asarray(values, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -83,8 +104,12 @@ def _vec3(values: Any, label: str) -> tuple[float, float, float]:
 
 
 def _positive(value: Any) -> bool:
-    return (isinstance(value, (int, float, np.floating)) and not isinstance(value, bool)
-            and math.isfinite(value) and value > 0)
+    return (
+        not isinstance(value, (bool, np.bool_))
+        and isinstance(value, (int, float, np.integer, np.floating))
+        and math.isfinite(float(value))
+        and float(value) > 0.0
+    )
 
 
 @dataclass(frozen=True)
@@ -229,8 +254,10 @@ def with_ridge_probe(
     """Locate the survey on the implant axis without moving the lift or inventing GV references."""
     if config is None:
         raise ValueError("Thiếu cấu hình khảo sát mào xương trong bộ thông số.")
-    if not math.isfinite(coronal_offset_mm) or coronal_offset_mm <= 0:
+    if not _positive(coronal_offset_mm):
         raise ValueError("Khoảng lùi về phía thân răng phải hữu hạn và lớn hơn 0 mm.")
+    if _has_bool_elements(air_gv) or _has_bool_elements(cancellous_gv):
+        raise ValueError("Giá trị mốc GV không chấp nhận kiểu boolean.")
     try:
         probe = RidgeProbe(config, air_gv, cancellous_gv)
     except GraftRegionError as exc:
@@ -343,6 +370,8 @@ def run_sinus_step(
         return result
 
     try:
+        if not _positive(implant.diameter_mm) or not _positive(implant.length_mm):
+            raise sinus.SinusError("Đường kính và chiều dài implant phải là số hữu hạn dương (không nhận bool).")
         radius = float(implant.diameter_mm) / 2
         length = float(implant.length_mm)
         # K11g/K11h examine the cylinder with an extra voxel-cell diagonal.
@@ -496,14 +525,58 @@ def create_point_node(name: str) -> Any:
 
 
 def point_node_to_lps(node: Any) -> tuple[float, float, float] | None:
-    if node is None or node.GetScene() is None or node.GetNumberOfDefinedControlPoints() == 0:
+    if node is None or node.GetScene() is None:
         return None
-    if node.GetNumberOfDefinedControlPoints() != 1 or node.GetParentTransformNode() is not None:
+    raw_def = node.GetNumberOfDefinedControlPoints()
+    if isinstance(raw_def, (bool, np.bool_)) or not isinstance(raw_def, (int, np.integer)):
+        raise sinus.SinusError("Số điểm đánh dấu xác định không hợp lệ.")
+    n_def = int(raw_def)
+    if n_def == 0:
+        return None
+    get_total = getattr(node, "GetNumberOfControlPoints", None)
+    if not callable(get_total):
+        raise sinus.SinusError("Node điểm đánh dấu thiếu GetNumberOfControlPoints khả gọi.")
+    raw_tot = get_total()
+    if (
+        isinstance(raw_tot, (bool, np.bool_))
+        or not isinstance(raw_tot, (int, np.integer))
+        or n_def != 1
+        or int(raw_tot) != 1
+        or node.GetParentTransformNode() is not None
+    ):
         raise sinus.SinusError("Cần đúng một điểm đánh dấu trực tiếp trong hệ tọa độ CBCT.")
-    ras = [0.0, 0.0, 0.0]
-    if not node.GetNthControlPointPositionWorld(0, ras):
+    get_status = getattr(node, "GetNthControlPointPositionStatus", None)
+    if callable(get_status):
+        st = get_status(0)
+        pos_defined = getattr(node, "PositionDefined", None)
+        pos_undefined = getattr(node, "PositionUndefined", None)
+        pos_preview = getattr(node, "PositionPreview", None)
+        if isinstance(st, (bool, np.bool_)):
+            raise sinus.SinusError("Trạng thái điểm đánh dấu không hợp lệ.")
+        if pos_defined is not None:
+            if (
+                st != pos_defined
+                or (pos_undefined is not None and st == pos_undefined)
+                or (pos_preview is not None and st == pos_preview)
+            ):
+                raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+        elif (
+            not isinstance(st, (int, np.integer))
+            or int(st) != 2
+            or (pos_undefined is not None and st == pos_undefined)
+            or (pos_preview is not None and st == pos_preview)
+        ):
+            raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+    ras: list[Any] = [math.nan, math.nan, math.nan]
+    ok = node.GetNthControlPointPositionWorld(0, ras)
+    if (
+        ok is False
+        or (isinstance(ok, (int, np.integer)) and int(ok) == 0)
+        or (ok is not True and not (isinstance(ok, (int, np.integer)) and int(ok) == 1))
+    ):
         raise sinus.SinusError("Không đọc được tọa độ điểm đánh dấu.")
-    return _vec3(mrml_bridge.points_ras_to_lps([ras])[0], "Điểm đánh dấu")
+    ras_clean = _vec3(ras, "Điểm đánh dấu")
+    return _vec3(mrml_bridge.points_ras_to_lps([ras_clean])[0], "Điểm đánh dấu")
 
 
 def volume_from_mrml(node: Any) -> Volume:
@@ -591,11 +664,44 @@ class SinusAugmentationQCError(ValueError):
 
 def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *, site_id=None) -> dict:
     """Return only validated scalar draft data. No scene or review state is consulted."""
+    import re
     from ivn.graft_region import ParticulateGraftEstimate, _check_augmentation_id
     from ivn.sinus_lift import SinusLiftError, SinusMembraneTentingQC
 
     if graft_estimate is None and tenting_qc is None:
         raise SinusAugmentationQCError("Missing augmentation data")
+
+    _sinus_blocked_compact_re = re.compile(
+        r"(?:fullname|firstname|lastname|givenname|familyname|surname|nationalid|passport|"
+        r"operatorsname|operatorname|deviceserialnumber|"
+        r"requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid|"
+        r"procedurestepid|scheduledprocedurestep|performedprocedurestep|"
+        r"giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam|"
+        r"doxam|mucxam|mucdoxam|thangxam|thangdoxam|"
+        r"cuongdoxam|chisoxam|matdoxam|matdodinhluong|donvihu|giatrihu|chisohu|"
+        r"(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z]))",
+        re.ASCII,
+    )
+
+    def _check_summary_id(val: object) -> None:
+        _check_augmentation_id(val)
+        if val is not None:
+            try:
+                _guard_validate_clean_identifier(
+                    val,
+                    field_name="identifier",
+                    ascii_only=True,
+                    max_len=64,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _PhiF06GuardError:
+                raise SinusAugmentationQCError("Invalid technical identifier") from None
+            compact = re.sub(r"[^A-Za-z0-9]+", "", str(val)).lower()
+            if _sinus_blocked_compact_re.search(compact) or any(
+                tag.lower() in compact for tag in _GUARD_DICOM_TAGS
+            ):
+                raise SinusAugmentationQCError("Invalid technical identifier")
 
     def checked_copy(obj, cls):
         if obj is None:
@@ -616,11 +722,11 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
         return cls(**inst_dict)
 
     try:
-        _check_augmentation_id(site_id)
+        _check_summary_id(site_id)
         graft = checked_copy(graft_estimate, ParticulateGraftEstimate)
         qc = checked_copy(tenting_qc, SinusMembraneTentingQC)
         if graft is not None:
-            _check_augmentation_id(graft.defect_id)
+            _check_summary_id(graft.defect_id)
             g_pos = (
                 graft.volume_mm3,
                 graft.surface_area_mm2,
@@ -731,19 +837,77 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
                 or qc.lifted_volume_cc != vol_cc
             ):
                 raise SinusAugmentationQCError("Inconsistent tenting geometry")
+            if qc.n_lifted_cells > 0:
+                lift_thr = max(1e-6, 1e-3 * qc.peak_lift_mm)
+                drop = qc.peak_lift_mm - lift_thr
+                du_qc, dv_qc = qc.grid_spacing_u_mm, qc.grid_spacing_v_mm
+                if drop > 0.0:
+                    if qc.n_lifted_cells == 1:
+                        if not any(
+                            math.isclose(area, w * cell_area, rel_tol=1e-12, abs_tol=1e-15)
+                            for w in (0.25, 0.5, 1.0)
+                        ) or not math.isclose(qc.lifted_volume_mm3, qc.peak_lift_mm * area, rel_tol=1e-12, abs_tol=1e-15):
+                            raise SinusAugmentationQCError("Inconsistent single-cell tenting geometry")
+                        min_slope_1 = math.degrees(math.atan(drop * math.hypot(1.0 / du_qc, 1.0 / dv_qc)))
+                        if not math.isfinite(min_slope_1) or qc.max_slope_deg < min_slope_1 - 1e-9:
+                            raise SinusAugmentationQCError("Tenting slope violates single-cell geometric bound")
+                    else:
+                        w_peak_min = max(0.25, area / cell_area - float(qc.n_lifted_cells - 1))
+                        min_vol = qc.peak_lift_mm * (w_peak_min * cell_area) + lift_thr * max(0.0, area - w_peak_min * cell_area)
+                        if not math.isfinite(min_vol) or qc.lifted_volume_mm3 < min_vol * (1.0 - 1e-9) - 1e-15:
+                            raise SinusAugmentationQCError("Tenting volume below geometric lower bound")
+                        cone_n, cone_area, cone_vol = sinus_lift._discrete_lipschitz_cone_min_bounds(
+                            du_qc, dv_qc, qc.peak_lift_mm, qc.max_slope_deg, qc.n_lifted_cells, area
+                        )
+                        if (
+                            qc.n_lifted_cells < cone_n
+                            or not math.isfinite(cone_area)
+                            or area < cone_area * (1.0 - 1e-9) - 1e-12
+                            or not math.isfinite(cone_vol)
+                            or qc.lifted_volume_mm3 < cone_vol * (1.0 - 1e-9) - 1e-12
+                        ):
+                            raise SinusAugmentationQCError("Tenting footprint or volume violates Lipschitz-cone bound")
+                        max_step = max(du_qc, dv_qc)
+                        diag_step = math.hypot(du_qc, dv_qc)
+                        if qc.n_lifted_cells < 9:
+                            denom_s = (
+                                max_step if qc.n_lifted_cells == 2
+                                else diag_step if qc.n_lifted_cells == 3
+                                else 2.0 * max_step if qc.n_lifted_cells <= 5
+                                else 3.0 * max_step if qc.n_lifted_cells <= 7
+                                else 2.0 * diag_step
+                            )
+                            min_slope_n = math.degrees(math.atan(drop / denom_s))
+                            if not math.isfinite(min_slope_n) or qc.max_slope_deg < min_slope_n - 1e-9:
+                                raise SinusAugmentationQCError("Tenting slope violates small-footprint geometric bound")
+                        else:
+                            grad_cap = math.tan(math.radians(qc.max_slope_deg)) if qc.max_slope_deg < 90.0 else math.inf
+                            max_drop_span = grad_cap * float((qc.n_lifted_cells // 3) + 1) * max_step
+                            if math.isfinite(max_drop_span) and max_drop_span < drop * (1.0 - 1e-9):
+                                min_full_vol = area * (qc.peak_lift_mm - max_drop_span)
+                                if math.isfinite(min_full_vol) and qc.lifted_volume_mm3 < min_full_vol * (1.0 - 1e-6) - 1e-15:
+                                    raise SinusAugmentationQCError("Tenting slope and volume violate geometric bound")
             if qc.peak_lift_mm > qc.max_lift_height_mm:
                 reasons.append("excessive_lift_height")
             if qc.max_slope_deg > qc.max_membrane_slope_deg:
                 reasons.append("excessive_membrane_slope")
             if ratio > qc.max_tenting_aspect_ratio:
                 reasons.append("excessive_tenting_aspect_ratio")
-        status = "FAIL" if reasons else "PASS"
-        if qc is not None and (qc.status != status or qc.failure_reasons != tuple(reasons)):
+        tenting_status = "FAIL" if reasons else "PASS"
+        if qc is not None and (qc.status != tenting_status or qc.failure_reasons != tuple(reasons)):
             raise SinusAugmentationQCError("Inconsistent tenting outcome")
+        rbh_certified = (qc.rbh_status == "CERTIFIED") if qc is not None else None
+        if tenting_status == "FAIL":
+            overall_status = "FAIL"
+        elif qc is not None and qc.rbh_status != "CERTIFIED":
+            overall_status = "UNKNOWN"
+        else:
+            overall_status = "PASS"
 
         out = {
             "site_id": site_id,
-            "overall_status": status,
+            "overall_status": overall_status,
+            "rbh_certified": rbh_certified,
             "phi_free": True,
             "confidence_tier": "ESTIMATED",
             "evidence_source": "draft_ai",

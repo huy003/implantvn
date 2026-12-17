@@ -288,13 +288,18 @@ def test_thin_wall_2_59_below_2_60_fail_closed_no_junk_stl(tmp_path):
 def test_edge_notch_euler_0_blocked(tmp_path):
     """Window cutting through outer margin creates a watertight notch (Euler=0, not -2) -> blocked."""
     notch = WindowSpec(window_matrix((0.0, 6.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), (4.0, 6.0, 16.0))
-    body = _build(windows=[notch], spacing_mm=0.3)
+    # V2-121 P2-2: direct build_guide_body now fails closed on exterior rim notches (genus 1 != 2).
+    with pytest.raises(GuideBodyError):
+        _build(windows=[notch], spacing_mm=0.3)
+    # Downstream STL inspection still blocks any Euler=0 mesh passed directly with an inspection window.
+    body = _build(windows=(), spacing_mm=0.3)
     rep = mesh_topology_report(body.vertices, body.faces)
     assert rep.is_closed_manifold and rep.n_components == 1 and rep.euler_characteristic == 0
     stl_path = tmp_path / "notch.stl"
     write_guide_body_stl(stl_path, body)
+    body_1w = replace(body, params={**body.params, "n_windows": 1}, checks={**body.checks, "n_windows": 1})
     with pytest.raises(GuideWindowError, match="Euler=0"):
-        measure_window_stl(stl_path, body, [notch], [_sleeve()], minimum_clearance_mm=1.0, minimum_wall_mm=1.0)
+        measure_window_stl(stl_path, body_1w, [notch], [_sleeve()], minimum_clearance_mm=1.0, minimum_wall_mm=1.0)
 
 
 def test_missing_implant_fdi_and_start_index_warning():

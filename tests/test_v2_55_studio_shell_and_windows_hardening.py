@@ -707,6 +707,11 @@ def test_windows_smoke_bundle_json_and_text_redacts_paths_and_phi(
     fake_slicer.write_bytes(b"exe")
 
     monkeypatch.setenv("PYTHONUTF8", "1")
+    flags_copy = SimpleNamespace(
+        **{k: getattr(sys.flags, k) for k in dir(sys.flags) if not k.startswith("_") and not callable(getattr(sys.flags, k))}
+    )
+    flags_copy.utf8_mode = 1
+    monkeypatch.setattr(smoke_bundle.sys, "flags", flags_copy)
     monkeypatch.setattr(smoke_bundle.launcher, "find_slicer", lambda **kw: fake_slicer)
     monkeypatch.setattr(smoke_bundle.importlib.util, "find_spec", lambda name: object() if name == "pytest" else None)
 

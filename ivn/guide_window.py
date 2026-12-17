@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ivn.catalog import CatalogError
-from ivn.drill_protocol import DrillingSequence, build_drill_stop_mesh
+from ivn.drill_protocol import DrillingSequence, _collar_frame, build_drill_stop_mesh
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, check_catalog_guide, place_sleeve
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
@@ -741,19 +741,235 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
         channel = min_rho_clipped(v_arr, f_arr, origin, axis, 0., shoulder)
         if not math.isfinite(channel) or channel <= max(s.drill_diameter_mm for s in request.sequence.steps) / 2:
             raise GuideWindowError("Kênh drill-stop bị hẹp hoặc chạm mũi")
-        # Verify that the seat has a bearing surface at the requested height.
+        # Finding #8: intersect shoulder triangles with the oriented SOLID C-shaped collar footprint
+        # (explicitly excluding the angular opening sector |theta| < half_gap around local +X_collar).
+        stop = request.sequence.kit.drill_stop
+        collar_pose = _collar_frame(request.sequence, request.opening_direction_lps)
+        x_c = collar_pose[:3, 0]
+        y_c = collar_pose[:3, 1]
+        z_c = collar_pose[:3, 2]
+        if float(np.dot(z_c, axis)) < 1.0 - 1e-6:
+            raise GuideWindowError("Khung cữ drill-stop không đồng trục với ống dẫn")
+        half_gap = math.radians(stop.opening_angle_deg) / 2.0
+        solid_span = math.tau - 2.0 * half_gap
+        if not math.isfinite(solid_span) or solid_span <= 0.0:
+            raise GuideWindowError("Góc mở cữ drill-stop không hợp lệ")
+
+        r_in = max(seat.channel_diameter_mm, stop.inner_diameter_mm) / 2.0
+        r_out = stop.outer_diameter_mm / 2.0
+        if r_out <= r_in:
+            raise GuideWindowError("Bán kính vành tựa cữ drill-stop không dương")
+        tol_z = tolerance + _APERTURE_Z_EPS_MM
+        spacing = float(body.params["spacing_mm"])
+
         local = v_arr - origin
-        h = local @ axis
-        r = np.linalg.norm(local - h[:, None] * axis, axis=1)
-        bearing = ((r > max(seat.channel_diameter_mm, request.sequence.kit.drill_stop.inner_diameter_mm) / 2 + tolerance)
-                   & (r < request.sequence.kit.drill_stop.outer_diameter_mm / 2 - tolerance)
-                   & (abs(h - shoulder) <= tolerance + _APERTURE_Z_EPS_MM))
-        if not np.any(bearing):
-            raise GuideWindowError("Không đo được vai tựa drill-stop đúng chiều cao")
+        coords_c = np.column_stack((local @ x_c, local @ y_c, local @ z_c))
+        tri_c = coords_c[f_arr]
+        tri_h = tri_c[:, :, 2]
+        e01 = tri_c[:, 1] - tri_c[:, 0]
+        e02 = tri_c[:, 2] - tri_c[:, 0]
+        tri_cross = np.cross(e01, e02)
+        tri_area2 = np.linalg.norm(tri_cross, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tri_nz = np.where(tri_area2 > 1e-18, tri_cross[:, 2] / np.where(tri_area2 > 1e-18, tri_area2, 1.0), 0.0)
+        flat_cand_mask = (
+            (tri_h.min(axis=1) <= shoulder + tol_z)
+            & (tri_h.max(axis=1) >= shoulder - tol_z)
+            & (tri_nz >= 0.707)
+            & (tri_area2 > 1e-18)
+        )
+        if not np.any(flat_cand_mask):
+            raise GuideWindowError("Không đo được mặt vai tựa drill-stop hướng về phía miệng đúng chiều cao")
+
+        # AUDIT-V2121R P1-1: exact fine 2D polar Z-buffer over the solid C-collar footprint
+        # [r_in, r_out] x [half_gap, 2*pi - half_gap]. Include all upward-facing surfaces up to
+        # the pocket top so steeper surfaces properly occlude anything beneath them and multi-layer
+        # stacked overhangs record max_z once per polar pixel (union XY area <= 100% guaranteed).
+        zbuf_mask = (
+            (tri_h.min(axis=1) <= max(top, shoulder + tol_z))
+            & (tri_h.max(axis=1) >= shoulder - tol_z)
+            & (tri_nz > 1e-6)
+            & (tri_area2 > 1e-18)
+        )
+        cand_tri = tri_c[zbuf_mask]
+        cand_nz = tri_nz[zbuf_mask]
+        cand_det = tri_cross[zbuf_mask, 2]
+
+        n_bins = 24
+        n_r = max(64, min(320, int(math.ceil((r_out - r_in) / 0.01))))
+        bin_arc = r_out * (solid_span / float(n_bins))
+        n_th_per_bin = max(6, min(48, int(math.ceil(bin_arc / 0.02))))
+        n_th = n_bins * n_th_per_bin
+
+        r_edges = np.linspace(r_in, r_out, n_r + 1)
+        dr = (r_out - r_in) / float(n_r)
+        dtheta = solid_span / float(n_th)
+        r_centers = 0.5 * (r_edges[:-1] + r_edges[1:])
+        th_centers = half_gap + (np.arange(n_th, dtype=np.float64) + 0.5) * dtheta
+        px = r_centers[:, None] * np.cos(th_centers)[None, :]
+        py = r_centers[:, None] * np.sin(th_centers)[None, :]
+        pixel_area_r = 0.5 * (r_edges[1:] ** 2 - r_edges[:-1] ** 2) * dtheta
+
+        xy = cand_tri[:, :, :2]
+        r_verts = np.hypot(xy[:, :, 0], xy[:, :, 1])
+        r_tri_max = r_verts.max(axis=1)
+        x0_all, y0_all = xy[:, 0, 0], xy[:, 0, 1]
+        dx1_all, dy1_all = xy[:, 1, 0] - x0_all, xy[:, 1, 1] - y0_all
+        dx2_all, dy2_all = xy[:, 2, 0] - x0_all, xy[:, 2, 1] - y0_all
+        inv_det_all = 1.0 / cand_det
+        u_org = (-dy2_all * x0_all + dx2_all * y0_all) * inv_det_all
+        v_org = (dy1_all * x0_all - dx1_all * y0_all) * inv_det_all
+        contains_org = (u_org >= -1e-9) & (v_org >= -1e-9) & (u_org + v_org <= 1.0 + 1e-9)
+        r_edge_min = r_verts.min(axis=1)
+        for ea, eb in ((0, 1), (1, 2), (2, 0)):
+            pa = xy[:, ea, :]
+            seg = xy[:, eb, :] - pa
+            seg_len2 = np.einsum("ij,ij->i", seg, seg)
+            t_seg = np.where(
+                seg_len2 > 1e-24,
+                np.clip(-np.einsum("ij,ij->i", pa, seg) / np.where(seg_len2 > 1e-24, seg_len2, 1.0), 0.0, 1.0),
+                0.0,
+            )
+            closest = pa + t_seg[:, None] * seg
+            r_edge_min = np.minimum(r_edge_min, np.hypot(closest[:, 0], closest[:, 1]))
+        r_tri_min = np.where(contains_org, 0.0, r_edge_min)
+
+        ann_keep = (r_tri_max >= r_in - 1e-9) & (r_tri_min <= r_out + 1e-9)
+        if not np.any(ann_keep):
+            raise GuideWindowError(
+                "Không đo được vai tựa drill-stop trên vùng vành cữ đặc (loại trừ góc mở cữ)"
+            )
+        cand_tri = cand_tri[ann_keep]
+        cand_nz = cand_nz[ann_keep]
+        inv_det = inv_det_all[ann_keep]
+        r_tri_min = r_tri_min[ann_keep]
+        r_tri_max = r_tri_max[ann_keep]
+
+        ir0_arr = np.clip(np.floor((r_tri_min - r_in) / dr).astype(np.int64) - 1, 0, n_r)
+        ir1_arr = np.clip(np.ceil((r_tri_max - r_in) / dr).astype(np.int64) + 1, 0, n_r)
+        xmin_arr = cand_tri[:, :, 0].min(axis=1)
+        xmax_arr = cand_tri[:, :, 0].max(axis=1)
+        ymin_arr = cand_tri[:, :, 1].min(axis=1)
+        ymax_arr = cand_tri[:, :, 1].max(axis=1)
+        # atan2(y, x) mod 2*pi is smooth & edge-monotone on any bbox avoiding {(x, 0): x >= 0}.
+        no_cut = (ymin_arr > 0.0) | (ymax_arr < 0.0) | (xmax_arr < 0.0)
+        it0_arr = np.zeros(len(cand_tri), dtype=np.int64)
+        it1_arr = np.full(len(cand_tri), n_th, dtype=np.int64)
+        if np.any(no_cut):
+            nc_idx = np.flatnonzero(no_cut)
+            c_ths = np.stack(
+                [
+                    np.mod(np.arctan2(ymin_arr[nc_idx], xmin_arr[nc_idx]), math.tau) - half_gap,
+                    np.mod(np.arctan2(ymin_arr[nc_idx], xmax_arr[nc_idx]), math.tau) - half_gap,
+                    np.mod(np.arctan2(ymax_arr[nc_idx], xmin_arr[nc_idx]), math.tau) - half_gap,
+                    np.mod(np.arctan2(ymax_arr[nc_idx], xmax_arr[nc_idx]), math.tau) - half_gap,
+                ],
+                axis=1,
+            )
+            it0_arr[nc_idx] = np.clip(np.floor(c_ths.min(axis=1) / dtheta).astype(np.int64) - 1, 0, n_th)
+            it1_arr[nc_idx] = np.clip(np.ceil(c_ths.max(axis=1) / dtheta).astype(np.int64) + 1, 0, n_th)
+
+        z_buf = np.full((n_r, n_th), -np.inf, dtype=np.float64)
+        nz_buf = np.zeros((n_r, n_th), dtype=np.float64)
+        bary_eps = 1e-9
+        z_tie_eps = 1e-7
+        for k_tri in range(len(cand_tri)):
+            r0_i, r1_i = int(ir0_arr[k_tri]), int(ir1_arr[k_tri])
+            t0_i, t1_i = int(it0_arr[k_tri]), int(it1_arr[k_tri])
+            if r1_i <= r0_i or t1_i <= t0_i:
+                continue
+            tri_k = cand_tri[k_tri]
+            x0_k, y0_k, z0_k = float(tri_k[0, 0]), float(tri_k[0, 1]), float(tri_k[0, 2])
+            dx1_k = float(tri_k[1, 0]) - x0_k
+            dy1_k = float(tri_k[1, 1]) - y0_k
+            dz1_k = float(tri_k[1, 2]) - z0_k
+            dx2_k = float(tri_k[2, 0]) - x0_k
+            dy2_k = float(tri_k[2, 1]) - y0_k
+            dz2_k = float(tri_k[2, 2]) - z0_k
+            idet_k = float(inv_det[k_tri])
+            nz_k = float(cand_nz[k_tri])
+
+            sub_x = px[r0_i:r1_i, t0_i:t1_i] - x0_k
+            sub_y = py[r0_i:r1_i, t0_i:t1_i] - y0_k
+            u_b = (dy2_k * sub_x - dx2_k * sub_y) * idet_k
+            v_b = (-dy1_k * sub_x + dx1_k * sub_y) * idet_k
+            hit = (u_b >= -bary_eps) & (v_b >= -bary_eps) & (u_b + v_b <= 1.0 + bary_eps)
+            if not np.any(hit):
+                continue
+            u_cl = np.maximum(u_b[hit], 0.0)
+            v_cl = np.maximum(v_b[hit], 0.0)
+            uv_sum = u_cl + v_cl
+            over = uv_sum > 1.0
+            if np.any(over):
+                u_cl[over] /= uv_sum[over]
+                v_cl[over] /= uv_sum[over]
+            z_i = z0_k + u_cl * dz1_k + v_cl * dz2_k
+
+            z_sub = z_buf[r0_i:r1_i, t0_i:t1_i]
+            nz_sub = nz_buf[r0_i:r1_i, t0_i:t1_i]
+            z_cur = z_sub[hit]
+            nz_cur = nz_sub[hit]
+            higher = z_i > z_cur + z_tie_eps
+            tie_flatter = (np.abs(z_i - z_cur) <= z_tie_eps) & (nz_k > nz_cur)
+            if np.any(higher) or np.any(tie_flatter):
+                z_sub[hit] = np.where(higher, z_i, z_cur)
+                nz_sub[hit] = np.where(higher | tie_flatter, nz_k, nz_cur)
+
+        valid_pix = (nz_buf >= 0.707) & (np.abs(z_buf - shoulder) <= tol_z)
+        if not np.any(valid_pix):
+            raise GuideWindowError(
+                "Không đo được vai tựa drill-stop trên vùng vành cữ đặc (loại trừ góc mở cữ)"
+            )
+
+        col_areas = (valid_pix * pixel_area_r[:, None]).sum(axis=0)
+        bin_areas = col_areas.reshape(n_bins, n_th_per_bin).sum(axis=1)
+        bearing_area = float(bin_areas.sum())
+
+        r_margin = min(tolerance, 0.25 * (r_out - r_in))
+        r_lo_req = r_in + r_margin
+        r_hi_req = r_out - r_margin
+        nominal_inner_area = 0.5 * max(0.0, r_hi_req * r_hi_req - r_lo_req * r_lo_req) * solid_span
+        if nominal_inner_area <= 0.0:
+            nominal_inner_area = 0.5 * (r_out * r_out - r_in * r_in) * solid_span
+        if not math.isfinite(bearing_area) or bearing_area < 0.5 * nominal_inner_area:
+            raise GuideWindowError(
+                f"Diện tích tựa vai drill-stop trên vùng vành cữ đặc quá nhỏ "
+                f"({bearing_area:.3f} mm² < 50% vùng chuẩn {nominal_inner_area:.3f} mm²)"
+            )
+
+        half_nominal_area = 0.5 * nominal_inner_area
+        wing_area_floor = 0.5 * half_nominal_area
+        left_wing_area = float(bin_areas[: n_bins // 2].sum())
+        right_wing_area = float(bin_areas[n_bins // 2 :].sum())
+        if left_wing_area < wing_area_floor or right_wing_area < wing_area_floor:
+            raise GuideWindowError(
+                f"Diện tích tựa vai drill-stop không đối xứng giữa hai cánh vành cữ đặc "
+                f"(trái={left_wing_area:.3f} mm², phải={right_wing_area:.3f} mm², "
+                f"mỗi cánh cần >= {wing_area_floor:.3f} mm²)"
+            )
+
+        bin_area_floor = 0.25 * (nominal_inner_area / float(n_bins))
+        covered_mask = bin_areas >= bin_area_floor
+        n_covered = int(np.count_nonzero(covered_mask))
+        coverage_frac = n_covered / float(n_bins)
+        left_wing = int(np.count_nonzero(covered_mask[: n_bins // 2]))
+        right_wing = int(np.count_nonzero(covered_mask[n_bins // 2 :]))
+        if coverage_frac < 0.80 or left_wing < int(0.75 * (n_bins // 2)) or right_wing < int(0.75 * (n_bins // 2)):
+            raise GuideWindowError(
+                f"Phân bố góc tựa vai drill-stop trên vành cữ đặc không đủ "
+                f"({n_covered}/{n_bins} cung đạt diện tích tối thiểu, trái={left_wing}, phải={right_wing})"
+            )
+
         thickness = _pos(body.checks["min_thickness_mm"], "Thành đo được")
-        if thickness < request.sequence.kit.drill_stop.min_wall_mm:
+        if thickness < stop.min_wall_mm:
             raise GuideWindowError("Thành máng có cữ mỏng hơn ngưỡng kit")
-        return dict(info, radial_clearance_mm=gap, shoulder_measured_mm=float(h[bearing].max()))
+        return dict(
+            info,
+            radial_clearance_mm=gap,
+            shoulder_measured_mm=float(z_buf[valid_pix].max()),
+            solid_bearing_area_mm2=bearing_area,
+            solid_angular_coverage=coverage_frac,
+        )
 
 
 def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[WindowSpec],
@@ -814,6 +1030,93 @@ class GuideWindowResult:
     timings_s: Dict[str, float] = field(default_factory=dict)
 
 
+def _verify_window_opening(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    window: WindowSpec,
+    tol: float,
+) -> dict:
+    """Verify unobstructed window opening and closed 4-edge rim (Finding #7)."""
+    try:
+        return _opening_profile(vertices, faces, window, tol)
+    except GuideWindowError:
+        if float(window.size_mm[1]) <= float(window.size_mm[2]):
+            raise
+        # BSR/occlusal windows with Y > Z orient Y along occlusal +up; on a horizontal roof
+        # the through-hole runs along local Y with a closed 4-edge rim in local XZ.
+        rot_y_to_z = np.array(
+            [[1.0, 0.0, 0.0, 0.0],
+             [0.0, 0.0, 1.0, 0.0],
+             [0.0, -1.0, 0.0, 0.0],
+             [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        alt_window = WindowSpec(
+            window.matrix_lps @ rot_y_to_z,
+            (window.size_mm[0], window.size_mm[2], window.size_mm[1]),
+        )
+        return _opening_profile(vertices, faces, alt_window, tol)
+
+
+def _obb_sat_separated(wi: WindowSpec, wj: WindowSpec, tol: float) -> bool:
+    """Exact 15-axis 3D Separating Axis Theorem (SAT) OBB-OBB separation test (P2-1 / P3-1)."""
+    if not isinstance(wi, WindowSpec) or not isinstance(wj, WindowSpec):
+        raise GuideWindowError("_obb_sat_separated: cần hai WindowSpec hợp lệ")
+    if (
+        isinstance(tol, (bool, np.bool_, str, bytes))
+        or not isinstance(tol, (int, float, np.integer, np.floating))
+    ):
+        raise GuideWindowError(f"tol: {tol!r} phải là số hữu hạn >= 0")
+    req = float(tol)
+    if not math.isfinite(req) or req < 0.0:
+        raise GuideWindowError(f"tol: {tol!r} phải là số hữu hạn >= 0")
+
+    mi = wi.matrix_lps
+    mj = wj.matrix_lps
+    ui = mi[:3, :3]
+    uj = mj[:3, :3]
+    ei = 0.5 * np.asarray(wi.size_mm, dtype=np.float64)
+    ej = 0.5 * np.asarray(wj.size_mm, dtype=np.float64)
+    d = mj[:3, 3] - mi[:3, 3]
+    coord_scale = max(
+        1.0,
+        float(np.linalg.norm(mi[:3, 3])),
+        float(np.linalg.norm(mj[:3, 3])),
+        float(np.linalg.norm(d)),
+        float(ei.max()),
+        float(ej.max()),
+    )
+    roundoff_guard = 1e-12 * coord_scale
+
+    axes: List[np.ndarray] = [
+        ui[:, 0], ui[:, 1], ui[:, 2],
+        uj[:, 0], uj[:, 1], uj[:, 2],
+    ]
+    for a in range(3):
+        ua = ui[:, a]
+        for b in range(3):
+            c = np.cross(ua, uj[:, b])
+            cn = float(np.linalg.norm(c))
+            if cn > 1e-9:
+                axes.append(c / cn)
+
+    for axis in axes:
+        ra = float(np.sum(ei * np.abs(ui.T @ axis)))
+        rb = float(np.sum(ej * np.abs(uj.T @ axis)))
+        gap = abs(float(np.dot(d, axis))) - (ra + rb)
+        if gap > req + roundoff_guard:
+            return True
+    return False
+
+
+def _check_window_pair_separation(windows: Sequence[WindowSpec], tol: float) -> None:
+    """Ensure distinct windows do not overlap or collapse the bridge between cuts (15-axis 3D SAT)."""
+    for i in range(len(windows)):
+        for j in range(i + 1, len(windows)):
+            if not _obb_sat_separated(windows[i], windows[j], tol):
+                raise GuideWindowError(f"Cửa sổ {i} và {j} chồng lấn hoặc không còn cầu vật liệu ngăn cách")
+
+
 def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleeves: Sequence[Any],
                              seats: Optional[Sequence[Optional[SleeveSeatSpec]]], windows: Sequence[WindowSpec],
                              thickness_mm: float, offset_mm: float, spacing_mm: float, bore_gap_mm: float,
@@ -833,25 +1136,61 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
     if windows is None or isinstance(windows, (str, bytes)):
         raise GuideWindowError("windows: bắt buộc (dùng [] khi không có cửa sổ)")
     wins = tuple(windows)
-    allowed = {"smooth", "decimate", "hugging", "max_voxels", "max_pair_evals", "opening_radius_mm", "final_opening"}
+    allowed = {
+        "smooth", "decimate", "hugging", "max_voxels", "max_pair_evals",
+        "opening_radius_mm", "final_opening",
+    }
     bad = set(post) - allowed
     if bad:
         raise GuideWindowError(f"tham số lạ: {sorted(bad)}")
     for window in wins:
         check_window_clearance(window, sleeves, 0.)
+    if len(wins) > 1:
+        _check_window_pair_separation(wins, 0.0)
     body = build_guide_body(vertices, faces, footprint=footprint, sleeves=sleeves, thickness_mm=thickness_mm,
                             offset_mm=offset_mm, spacing_mm=spacing_mm, bore_gap_mm=bore_gap_mm, undercut=undercut,
                             axis_unit_tol=axis_unit_tol, max_grid_bound_fraction=max_grid_bound_fraction,
                             windows=list(wins), seats=seats, iso_method=iso_method, **post)
-    # If the final morphological opening broke a window rim, let the
-    # pipeline try its shell-only opening before accepting the preview.
-    if wins and post.get("opening_radius_mm") is not None and body.checks["genus"] != len(wins) + len(sleeves):
-        raise GuideWindowError(f"Sai số lỗ xuyên sau khi mở hình thái (genus={body.checks['genus']})")
+    # Finding #7: ALWAYS require exact through-hole topology AND per-window closed rim / opening
+    # checks before returning a draft (independent of morphological opening mode), including on
+    # the float32-rounded STL geometry.
+    if wins:
+        expected_genus = len(wins) + len(sleeves)
+        if body.checks["genus"] != expected_genus:
+            raise GuideWindowError(
+                f"Cửa sổ không tạo đủ lỗ xuyên kín (genus={body.checks['genus']}, kỳ vọng {expected_genus})"
+            )
+        tol = float(body.checks["tolerance_mm"])
+        if len(wins) > 1:
+            _check_window_pair_separation(wins, tol)
+        v_stl = body.vertices.astype(np.float32).astype(np.float64)
+        topo_stl = mesh_topology_report(v_stl, body.faces)
+        if (
+            not topo_stl.is_closed_manifold
+            or topo_stl.n_components != 1
+            or topo_stl.n_zero_area_faces
+            or topo_stl.signed_volume is None
+            or topo_stl.signed_volume <= 0.0
+            or topo_stl.genus != expected_genus
+        ):
+            raise GuideWindowError(
+                f"Lưới STL làm tròn mất lỗ xuyên cửa sổ hoặc hỏng đa tạp (genus={topo_stl.genus}, kỳ vọng {expected_genus})"
+            )
+        window_profiles = []
+        for window in wins:
+            _verify_window_opening(body.vertices, body.faces, window, tol)
+            window_profiles.append(
+                _verify_window_opening(v_stl, body.faces, window, tol)
+            )
+    else:
+        window_profiles = []
     seat_t = tuple(seats) if seats is not None else tuple(None for _ in sleeves)
     prov = {"window_csg": "trừ ở mức trường trước iso (guide::CBoxGenerator, BSP!0x140b14680 slot 17; BSP!0x140df77c0 bước 2)",
             "seat_csg": "trụ trừ cứng +0x4e8 (BSP!0x140df77c0 bước 1; BSP!0x140b13140)",
             "iso_method": body.checks.get("iso_method"), "sdf_backend": body.checks.get("sdf_backend"), "preset_source": "bsr_observed",
             "verification": "ESTIMATED — hình học nháp, cần bác sĩ kiểm tra"}
+    if window_profiles:
+        prov["window_profiles"] = window_profiles
     if drill_stop is not None:
         prov["drill_stop"] = check_drill_stop(drill_stop, body, sleeves, body.vertices, body.faces)
     return GuideWindowResult(body, wins, seat_t, prov, timings_s=dict(body.timings_s))
