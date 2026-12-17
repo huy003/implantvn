@@ -52,6 +52,11 @@ from ivn.phi_f06_guard import (
 )
 from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 
+# V2-138 owns the audit log in _log_entries. Bind the actual container
+# type once so a user-supplied list subclass cannot execute code via len().
+_REVIEW_LOG_TYPE = type(_REVIEW_GRAPH_CLS().log)
+_REVIEW_LOG_FIELD = "log" if _REVIEW_LOG_TYPE is list else "_log_entries"
+
 __all__ = [
     "GbrTentingStepError",
     "gbr_tenting_diagnostics",
@@ -213,10 +218,10 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
     try:
         artifacts = object.__getattribute__(review_graph, "a")
-        log_entries = object.__getattribute__(review_graph, "log")
+        log_entries = object.__getattribute__(review_graph, _REVIEW_LOG_FIELD)
     except AttributeError:
         raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_STATE") from None
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    if type(artifacts) is not dict or type(log_entries) is not _REVIEW_LOG_TYPE:
         raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_CONTAINERS")
     return {
         "attached": True,
@@ -625,7 +630,7 @@ def gbr_tenting_diagnostics(
         purchases: List[float] = []
         overpens: List[float] = []
         standoffs: List[float] = []
-        any_missing_standoff = False
+        any_missing_standoff = bone_ev["any_missing_standoff"]
 
         for idx, (sc_dict, s_meas, exp_obs_min, exp_head_obs_min, exp_bone) in enumerate(
             zip(
@@ -701,18 +706,12 @@ def gbr_tenting_diagnostics(
                     raise GbrTentingStepError(f"per_screw[{idx}]: SHAFT_LENGTH_CONSERVATION_VIOLATED")
                 if not _fmatch(st_err_f, abs(st_f - t_st)):
                     raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_ERROR_MISMATCH")
-                standoffs.append(st_f)
-                st_out: Optional[float] = st_f
-                st_err_out: Optional[float] = st_err_f
             else:
                 if ovp != 0.0 or gap != 0.0:
                     raise GbrTentingStepError(f"per_screw[{idx}]: OVERPENETRATION_OR_GAP_WITHOUT_PURCHASE")
                 if st_raw is None:
                     if st_err_raw is not None:
                         raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_ERROR_MUST_BE_NONE")
-                    any_missing_standoff = True
-                    st_out = None
-                    st_err_out = None
                 else:
                     st_f = _req_float(
                         st_raw, f"per_screw[{idx}].measured_standoff_mm", allow_negative=False, allow_zero=True
@@ -725,17 +724,12 @@ def gbr_tenting_diagnostics(
                         raise GbrTentingStepError(f"per_screw[{idx}]: STANDOFF_MISMATCH_RECOMPUTED")
                     if st_f < tlen - 1e-9 or not _fmatch(st_err_f, abs(st_f - t_st)):
                         raise GbrTentingStepError(f"per_screw[{idx}]: INVALID_NON_PURCHASE_STANDOFF")
-                    standoffs.append(st_f)
-                    st_out = st_f
-                    st_err_out = st_err_f
 
             obs_raw = smd["min_obstacle_clearance_mm"]
             head_obs_raw = smd["min_head_obstacle_clearance_mm"]
             if exp_obs_min is None:
                 if obs_raw is not None or head_obs_raw is not None:
                     raise GbrTentingStepError(f"per_screw[{idx}]: OBSTACLE_CLEARANCE_MUST_BE_NONE")
-                obs_out: Optional[float] = None
-                head_obs_out: Optional[float] = None
             else:
                 obs_f = _req_float(
                     obs_raw, f"per_screw[{idx}].min_obstacle_clearance_mm", allow_negative=True, allow_zero=True
@@ -750,21 +744,18 @@ def gbr_tenting_diagnostics(
                     raise GbrTentingStepError(f"per_screw[{idx}]: OBSTACLE_CLEARANCE_MISMATCH_RECOMPUTED")
                 if not _fmatch(head_obs_f, exp_head_obs_min):
                     raise GbrTentingStepError(f"per_screw[{idx}]: HEAD_OBSTACLE_CLEARANCE_MISMATCH_RECOMPUTED")
-                obs_out = obs_f
-                head_obs_out = head_obs_f
 
-            purchases.append(pur)
-            overpens.append(ovp)
+            # Row tolerances apply to serialization only, never to the verdict.
+            purchases.append(exp_bone["intraosseous_purchase_mm"])
+            overpens.append(exp_bone["apical_overpenetration_mm"])
+            if exp_st is not None:
+                standoffs.append(exp_st)
             per_screw_out.append(
                 {
                     "screw_id": m_sid,
-                    "intraosseous_purchase_mm": pur,
-                    "measured_standoff_mm": st_out,
-                    "standoff_error_mm": st_err_out,
-                    "internal_void_gap_mm": gap,
-                    "apical_overpenetration_mm": ovp,
-                    "min_obstacle_clearance_mm": obs_out,
-                    "min_head_obstacle_clearance_mm": head_obs_out,
+                    **exp_bone,
+                    "min_obstacle_clearance_mm": exp_obs_min,
+                    "min_head_obstacle_clearance_mm": exp_head_obs_min,
                 }
             )
 
@@ -791,6 +782,7 @@ def gbr_tenting_diagnostics(
             if m_tid != dt_raw["target_id"] or not _fmatch(req_t, dt_raw["required_graft_thickness_mm"]):
                 raise GbrTentingStepError(f"per_defect_target[{idx}]: SPEC_MISMATCH")
 
+            req_t = dt_raw["required_graft_thickness_mm"]
             in_fp = _req_bool(dmd["in_dome_footprint"], f"per_defect_target[{idx}].in_dome_footprint")
             occ = _req_bool(dmd["occluded_by_bone"], f"per_defect_target[{idx}].occluded_by_bone")
             cov = _req_bool(dmd["covered"], f"per_defect_target[{idx}].covered")
@@ -821,17 +813,16 @@ def gbr_tenting_diagnostics(
                     allow_negative=True,
                     allow_zero=True,
                 )
-                if not _fmatch(ach_f, exp_canopy_th) or not _fmatch(mar_f, ach_f - req_t):
+                if not _fmatch(ach_f, exp_canopy_th) or not _fmatch(mar_f, exp_canopy_th - req_t):
                     raise GbrTentingStepError(f"per_defect_target[{idx}]: GRAFT_THICKNESS_MISMATCH_RECOMPUTED")
-                exp_cov = ach_f > 0.0 and ach_f >= req_t - _lbtol(req_t)
+                exp_cov = exp_canopy_th > 0.0 and exp_canopy_th >= req_t - _lbtol(req_t)
                 if cov is not exp_cov:
                     raise GbrTentingStepError(f"per_defect_target[{idx}]: COVERED_MISMATCH_RECOMPUTED")
-                if not cov:
-                    exp_all_cov = False
-                ach_thicknesses.append(ach_f)
-                ach_margins.append(mar_f)
-                ach_out = ach_f
-                mar_out = mar_f
+                exp_all_cov = exp_all_cov and exp_cov
+                ach_out = exp_canopy_th
+                mar_out = _clean_zero(exp_canopy_th - req_t)
+                ach_thicknesses.append(ach_out)
+                ach_margins.append(mar_out)
 
             per_target_out.append(
                 {
@@ -884,7 +875,7 @@ def gbr_tenting_diagnostics(
                 af = _req_float(act_val, mk, allow_negative=(mk not in non_neg_keys), allow_zero=True)
                 if not _fmatch(af, exp_val):
                     raise GbrTentingStepError(f"{mk}: MISMATCH_RECOMPUTED")
-                metrics_out[mk] = af
+                metrics_out[mk] = exp_val
 
         exp_reasons, exp_status, exp_passed = _recompute_expected_verdict(
             n_screws=n_sc,

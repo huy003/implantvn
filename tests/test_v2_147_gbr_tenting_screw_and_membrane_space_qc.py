@@ -324,10 +324,9 @@ def test_01_analytical_2_screw_and_3_screw_horizontal_buccal_gbr_dome_pass() -> 
     # Two apical screws into basal bone (Y <= 0) at (X=+-4.0, Y=+1.8, Z=-2.0) -> standoff=1.8, L=7.0 -> purchase=5.2!
     # One coronal screw into recessed crest (Y <= -3.0) at (X=0.0, Y=+0.6, Z=+3.0) -> standoff=3.6 (0.6 to -3.0!), L=8.0 -> purchase=4.4!
     # Notice canopy heights along +Y: h1 = h2 = +1.8 at Z=-2.0, h3 = +0.6 at Z=+3.0!
-    # At defect point D = (0.0, -3.0, +1.5) on the exposed coronal buccal dehiscence wall (Z=+1.5 is 70% from Z=-2 to Z=+3:
-    # w1=0.15, w2=0.15, w3=0.70):
-    # Exact tent canopy Y(D) = 0.30 * 1.8 + 0.70 * 0.6 = 0.54 + 0.42 = +0.96 mm!
-    # Exact regenerated graft thickness above D(Y=-3.0) = 0.96 - (-3.0) = 3.960000 mm!
+    # Upper support uses all three +Z rims (Z=-0.6, -0.6, 4.4). At Z=1.5 the
+    # minimum coronal weight is (1.5+0.6)/5=0.42. The two basal weights are
+    # 0.29 each, so the canopy is at Y=1.296, or 4.296 mm above Y=-3.
     screws_3 = [
         TentingScrewSpec("TS_AP_L", (-4.0, 1.8, -2.0), (0.0, -1.0, 0.0), 7.0, 0.70, 1.4, 1.8),
         TentingScrewSpec("TS_AP_R", (4.0, 1.8, -2.0), (0.0, -1.0, 0.0), 7.0, 0.70, 1.4, 1.8),
@@ -352,8 +351,8 @@ def test_01_analytical_2_screw_and_3_screw_horizontal_buccal_gbr_dome_pass() -> 
     assert qc3.per_screw[2].intraosseous_purchase_mm == pytest.approx(4.40, abs=1e-12)
     assert qc3.max_apical_overpenetration_mm == pytest.approx(0.0, abs=1e-12)
     assert qc3.max_inter_screw_span_mm == pytest.approx(8.00, abs=1e-12)
-    assert qc3.min_defect_graft_thickness_mm == pytest.approx(3.96, abs=1e-12)
-    assert qc3.min_defect_thickness_margin_mm == pytest.approx(0.96, abs=1e-12)
+    assert qc3.min_defect_graft_thickness_mm == pytest.approx(4.296, abs=1e-12)
+    assert qc3.min_defect_thickness_margin_mm == pytest.approx(1.296, abs=1e-12)
 
     # (C) 3-screw collinear ridge (-6, 0, +6): outer chord is 12 mm (> max_span 8.5 mm), but middle screw reduces
     # adjacent spans to 6.0 mm <= 8.5 mm -> MUST PASS!
@@ -2605,3 +2604,125 @@ def test_29_p1_7_real_lower_and_real_upper_segmented_mask_roi_and_real_obstacles
     assert d_real["status"] == qc_real.status and d_real["phi_free"] is True
     assert (rg.a, rg.log) == snap
     json.dumps(d_real, allow_nan=False)
+
+
+# AUDIT_V2147R. Keep the geometry and thresholds common to the core and independent wrapper.
+def _r3_scene(seed=None, screws=None, bone=None, targets=(), obstacles=(), **limits):
+    if screws is None:
+        screws = _audit_pair()
+    if bone is None:
+        bone = _closed_box_mesh(-12, 12, -8, 0, -6, 6)
+    if seed is not None:
+        screws, bone, targets, obstacles = _transform_scene_se3(seed, screws, bone, targets, obstacles)
+    qc = evaluate_gbr_tenting_qc(
+        screws, bone_vertices_lps=bone[0], bone_faces=bone[1], defect_targets=targets,
+        obstacles=obstacles, thresholds=_base_thresholds(**limits),
+    )
+    assert gbr_tenting_diagnostics(qc)["status"] == qc.status
+    return qc
+
+
+@pytest.mark.parametrize("seed", [None, 9])
+def test_30_surface_band_cannot_clear_a_bone_obstruction(seed):
+    base = _closed_box_mesh(-12, 12, -8, 0, -6, 6)
+    target = DefectCoverageTargetSpec("DT1", (0, 0, 0), 2.0)
+    for xmax, blocked in ((1e-7, True), (0.0, True), (-1e-7, False)):
+        bone = _join_meshes(base, _closed_box_mesh(-1, xmax, 1, 2, -1, 1))
+        qc = _r3_scene(seed, bone=bone, targets=(target,))
+        assert qc.per_defect_target[0].occluded_by_bone is blocked
+        assert qc.passed is (not blocked)
+        if blocked:
+            assert qc.failure_reasons == ("DEFECT_COVERAGE_INSUFFICIENT",)
+            assert qc.min_defect_graft_thickness_mm is None
+
+
+def test_31_sub_tolerance_purchase_forgery_fails_both_validators(monkeypatch):
+    bone = _closed_box_mesh(-12, 12, -8, 0, -6, 6)
+    qc = _r3_scene(bone=bone, min_intraosseous_purchase_mm=4.5000000047)
+    assert qc.failure_reasons == ("INSUFFICIENT_SCREW_PURCHASE",)
+    rows = tuple(replace(m, intraosseous_purchase_mm=4.5000000003) for m in qc.per_screw)
+    edits = dict(per_screw=rows, min_intraosseous_purchase_mm=4.5000000003,
+                 passed=True, status="PASS", failure_reasons=())
+    with pytest.raises(GbrTentingQCError, match="STATUS_OR_FAILURE"):
+        replace(qc, **edits)
+    monkeypatch.setattr(GbrTentingQC, "validate", lambda self: None)
+    forged = replace(qc, **edits)
+    for source in ({}, dict(bone_vertices_lps=bone[0], bone_faces=bone[1])):
+        with pytest.raises(GbrTentingStepError, match="STATUS_OR_FAILURE"):
+            gbr_tenting_diagnostics(forged, **source)
+
+
+def test_31b_sub_tolerance_canopy_forgery_fails_both_validators(monkeypatch):
+    target = DefectCoverageTargetSpec("DT1", (0, 0, 0), 3.00000000304)
+    qc = _r3_scene(targets=(target,))
+    assert qc.failure_reasons == ("DEFECT_COVERAGE_INSUFFICIENT",)
+    height = 3.00000000008
+    margin = height - target.required_graft_thickness_mm
+    row = replace(qc.per_defect_target[0], achieved_graft_thickness_mm=height,
+                  thickness_margin_mm=margin, covered=True)
+    edits = dict(per_defect_target=(row,), min_defect_graft_thickness_mm=height,
+                 min_defect_thickness_margin_mm=margin, all_defects_covered=True,
+                 passed=True, status="PASS", failure_reasons=())
+    with pytest.raises(GbrTentingQCError, match="COVERED_MISMATCH"):
+        replace(qc, **edits)
+    monkeypatch.setattr(GbrTentingQC, "validate", lambda self: None)
+    with pytest.raises(GbrTentingStepError, match="COVERED_MISMATCH"):
+        gbr_tenting_diagnostics(replace(qc, **edits))
+
+
+@pytest.mark.parametrize("seed", [None, 2, 9, 11])
+def test_32_barrel_rim_contact_and_signed_offsets(seed):
+    a = TentingScrewSpec("A", (0, 3, 0), (0, -1, 0), 7.5, .75, .75, 3.)
+    for offset in (0., 2e-8, -2e-8):
+        center = (0.33070999842743454 + offset * math.cos(1.3), 1.5975644077192455,
+                  1.4548290388129783 + offset * math.sin(1.3))
+        b = TentingScrewSpec("B", center, (.6, -.8, 0), 7.5, .75, .75, 2.)
+        qc = _r3_scene(seed, (a, b), min_inter_screw_clearance_mm=0.)
+        assert qc.min_inter_screw_clearance_mm == pytest.approx(offset, abs=1e-11)
+        assert qc.min_inter_screw_head_clearance_mm == pytest.approx(offset, abs=1e-11)
+        assert qc.passed is (offset >= 0.)
+
+
+@pytest.mark.parametrize("seed", [None, 9])
+def test_33_sloped_disk_hull_maximizes_feasible_height(seed):
+    high = _audit_pair(8, (-4, 4), y=4)[0]
+    low = _audit_pair(6, (-4, 4), y=2)[1]
+    target = DefectCoverageTargetSpec("DT1", (0, 0, 0), 3.2)
+    for pair in ((high, low), (low, high)):
+        qc = _r3_scene(seed, pair, targets=(target,))
+        assert qc.min_defect_graft_thickness_mm == pytest.approx(3.375, abs=1e-11)
+        assert qc.passed
+    # Unequal radii put the +X rims at -3 and 6, so the low weight is 1/3.
+    uneven = (replace(high, head_radius_mm=1.), replace(low, head_radius_mm=2.))
+    qc = _r3_scene(seed, uneven, targets=(target,))
+    assert qc.min_defect_graft_thickness_mm == pytest.approx(10. / 3., abs=1e-11)
+    assert qc.passed
+
+
+@pytest.mark.parametrize("other_x", [3.5, 3.51, 3.49])
+def test_34_distant_oblique_anchor_subdivision(other_x):
+    screws = _audit_pair(xs=(-3.5, other_x))
+    for xs in ((-90000000, 22000000), (-90000000, 0, 22000000), (22000000, -90000000)):
+        points = tuple((x - 3.5, -1, .75*x + 1.25) for x in xs)
+        obs = GbrObstaclePolylineSpec("OBS", "ian_canal", points, .05)
+        qc = _r3_scene(screws=screws, obstacles=(obs,), min_obstacle_clearance_mm=.2000000015)
+        assert qc.min_obstacle_clearance_mm == pytest.approx(.2, abs=1e-12)
+        assert qc.failure_reasons == ("OBSTACLE_CLEARANCE_VIOLATION",)
+
+
+@pytest.mark.parametrize("seed", [None, 9])
+def test_35_resolved_positive_thales_dot(seed):
+    base = _audit_pair(xs=(-4, 4))
+    third = replace(base[0], screw_id="S3", head_center_lps=(0, 3, 4 + 3e-11))
+    qc = _r3_scene(seed, base + (third,), max_inter_screw_span_mm=7.)
+    assert qc.max_inter_screw_span_mm == pytest.approx(8., abs=1e-11)
+    assert qc.failure_reasons == ("MEMBRANE_SPAN_UNSUPPORTED",)
+
+
+@pytest.mark.parametrize("seed", [None, 9])
+def test_36_endpoint_cluster_preserves_exit(seed):
+    bone = _closed_box_mesh(-12, 12, -200, 0, -6, 6)
+    qc = _r3_scene(seed, _audit_pair(203 + 1.5e-9), bone, max_apical_overpenetration_mm=0.)
+    assert qc.min_intraosseous_purchase_mm == pytest.approx(200., abs=1e-11)
+    assert qc.max_apical_overpenetration_mm == pytest.approx(1.5e-9, abs=1e-11)
+    assert qc.failure_reasons == ("APICAL_CORTEX_OVERPENETRATION",)

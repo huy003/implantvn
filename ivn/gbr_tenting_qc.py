@@ -30,6 +30,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, fields as _dc_fields
+from fractions import Fraction
+from itertools import combinations
 import hashlib
 import math
 import struct
@@ -1318,7 +1320,7 @@ def _solid_angle_4pi_value(
     return _safe_sorted_fsum(omega.tolist(), "solid_angle")
 
 
-def _classify_point_strictly_inside(
+def _classify_bone_point(
     point_rel: np.ndarray,
     tri_a: np.ndarray,
     tri_b: np.ndarray,
@@ -1326,15 +1328,19 @@ def _classify_point_strictly_inside(
     tri_center: np.ndarray,
     tri_rad: np.ndarray,
     surf_tol: float,
-) -> bool:
-    """Classify ``point_rel`` as strictly interior bone; fail closed on surface contact or ambiguous winding."""
+) -> Optional[bool]:
+    """True for bone, False for exterior, None for surface contact or uncertain winding."""
     if _is_point_on_mesh_surface(point_rel, tri_a, tri_b, tri_c, tri_center, tri_rad, surf_tol):
-        return False
+        return None
     total_omega = _solid_angle_4pi_value(point_rel, tri_a, tri_b, tri_c)
     if not math.isfinite(total_omega):
-        return False
+        return None
     # Strictly inside valid outward/cavity-oriented closed 2-manifold iff total solid angle == 4*pi.
-    return abs(total_omega - 4.0 * math.pi) <= 0.25 * math.pi
+    if abs(total_omega - 4.0 * math.pi) <= 0.25 * math.pi:
+        return True
+    if abs(total_omega) <= 0.25 * math.pi:
+        return False
+    return None
 
 
 def _ray_mesh_positive_candidates(
@@ -1370,7 +1376,7 @@ def _ray_mesh_positive_candidates(
     hit_mask = transverse & inside_tri
 
     t_cands: List[float] = []
-    t_eps = 1e-11 * max(1.0, scale_ref)
+    t_eps = max(1e-11, 4.0 * math.ulp(scale_ref))
     if bool(np.any(hit_mask)):
         # Symmetric plane numerator via triangle centroid eliminates vertex-order roundoff.
         pm = (pa[hit_mask] + pb[hit_mask] + pc[hit_mask]) / 3.0
@@ -1446,28 +1452,18 @@ def _continuous_intraosseous_intervals(
     tri_center: np.ndarray,
     tri_rad: np.ndarray,
     mesh_scale: float,
+    *,
+    occlusion: bool = False,
 ) -> Tuple[List[Tuple[float, float]], Optional[float]]:
-    """Compute exact strictly-interior intraosseous intervals in ``[0, max_len_mm]`` and first entry ``t >= 0``."""
-    merge_tol = 1e-11 * max(1.0, max_len_mm)
+    """Return strict purchase intervals, or possible obstruction intervals for a coverage ray."""
+    merge_tol = max(1e-11, 4.0 * math.ulp(max_len_mm))
     cands = _ray_mesh_positive_candidates(
         origin_rel, unit_dir, tri_a, tri_b, tri_c, tri_normals, tri_norm_len, max_len_mm
     )
-
-    in_seg: List[float] = [0.0, max_len_mm]
-    beyond_seg: List[float] = []
-    for tc in cands:
-        if tc <= merge_tol:
-            in_seg.append(0.0)
-        elif tc >= max_len_mm - merge_tol and tc <= max_len_mm + merge_tol:
-            in_seg.append(max_len_mm)
-        elif 0.0 < tc < max_len_mm:
-            in_seg.append(tc)
-        elif tc > max_len_mm + merge_tol:
-            beyond_seg.append(tc)
-
-    taus = _merge_sorted_breakpoints(in_seg, merge_tol)
-    taus[0] = 0.0
-    taus[-1] = max_len_mm
+    # Cluster duplicate mesh hits only. The shaft endpoint is not a measured cortex exit.
+    hits = _merge_sorted_breakpoints(cands, merge_tol)
+    taus = [0.0] + [t for t in hits if 0.0 < t < max_len_mm] + [max_len_mm]
+    beyond_seg = [t for t in hits if t > max_len_mm]
 
     raw_inside: List[Tuple[float, float]] = []
     for k in range(len(taus) - 1):
@@ -1478,7 +1474,12 @@ def _continuous_intraosseous_intervals(
             continue
         mid_pt = origin_rel + 0.5 * (t0 + t1) * unit_dir
         surf_tol = max(1e-11, min(1e-8 * mesh_scale, 0.1 * seg_dt))
-        if _classify_point_strictly_inside(mid_pt, tri_a, tri_b, tri_c, tri_center, tri_rad, surf_tol):
+        if occlusion:
+            # Resolve near-face winding down to roundoff. Residual uncertainty cannot
+            # earn purchase or certify empty membrane space.
+            surf_tol = max(1e-11, 32.0 * math.ulp(mesh_scale))
+        inside = _classify_bone_point(mid_pt, tri_a, tri_b, tri_c, tri_center, tri_rad, surf_tol)
+        if inside is True or (occlusion and inside is None):
             if raw_inside and (t0 - raw_inside[-1][1]) <= 2.0 * merge_tol:
                 raw_inside[-1] = (raw_inside[-1][0], t1)
             else:
@@ -1490,7 +1491,7 @@ def _continuous_intraosseous_intervals(
 
     # No purchase within [0, max_len_mm]: check if infinite ray t > max_len_mm enters strictly interior bone later.
     first_beyond: Optional[float] = None
-    if beyond_seg:
+    if beyond_seg and not occlusion:
         b_taus = _merge_sorted_breakpoints([max_len_mm] + beyond_seg, merge_tol)
         b_taus.append(b_taus[-1] + 1.0)
         for k in range(len(b_taus) - 1):
@@ -1501,7 +1502,7 @@ def _continuous_intraosseous_intervals(
                 continue
             mid_pt = origin_rel + 0.5 * (bt0 + bt1) * unit_dir
             surf_tol = max(1e-11, min(1e-8 * mesh_scale, 0.1 * b_dt))
-            if _classify_point_strictly_inside(mid_pt, tri_a, tri_b, tri_c, tri_center, tri_rad, surf_tol):
+            if _classify_bone_point(mid_pt, tri_a, tri_b, tri_c, tri_center, tri_rad, surf_tol):
                 first_beyond = _clean_zero(bt0)
                 break
 
@@ -1588,26 +1589,29 @@ def _cylinder_to_segment_signed_clearance(
 
     v_hat = _safe_unit_vec3(v, "segment_dir")
 
-    # Re-origin segment at its point closest to cylinder center ``c`` using the smallest-norm anchor
-    # among (seg_a, seg_b, midpoint) to eliminate catastrophic cancellation on very long segments.
-    a_rel = _sub3(seg_a, c)
-    b_rel = _sub3(seg_b, c)
-    m_rel = (0.5 * (a_rel[0] + b_rel[0]), 0.5 * (a_rel[1] + b_rel[1]), 0.5 * (a_rel[2] + b_rel[2]))
-    anchors = (
-        (_norm3(a_rel), a_rel, 0.0),
-        (_norm3(b_rel), b_rel, seg_len),
-        (_norm3(m_rel), m_rel, 0.5 * seg_len),
-    )
-    _, q_base, t_base = min(anchors, key=lambda item: item[0])
-    t_c = max(0.0, min(seg_len, t_base - _dot3(q_base, v_hat)))
-    dt_shift = t_c - t_base
-    d0 = (
-        q_base[0] + dt_shift * v_hat[0],
-        q_base[1] + dt_shift * v_hat[1],
-        q_base[2] + dt_shift * v_hat[2],
-    )
-    tau_min = -t_c
-    tau_max = seg_len - t_c
+    # Re-anchor at the closest point. If binary64 endpoint roundoff can exceed
+    # the numerical budget, project the original binary inputs as exact rationals
+    # and round only the local residual. Keep both endpoint distances independent.
+    offset = tuple(half_l * component for component in u)
+    a_rel = _sub3(_sub3(seg_a, h), offset)
+    b_rel = _sub3(_sub3(seg_b, h), offset)
+    if math.ulp(max(seg_len, _norm3(a_rel), _norm3(b_rel))) > 1e-12:
+        delta = [Fraction(b) - Fraction(a) for a, b in zip(seg_a, seg_b)]
+        anchor = [Fraction(a) - Fraction(x) - Fraction(half_l) * Fraction(d)
+                  for a, x, d in zip(seg_a, h, u)]
+        fraction = -sum(x * d for x, d in zip(anchor, delta)) / sum(d * d for d in delta)
+        fraction = max(0, min(1, fraction))
+        d0 = tuple(float(x + fraction * d) for x, d in zip(anchor, delta))
+        tau_min = -float(fraction) * seg_len
+        tau_max = float(1 - fraction) * seg_len
+    else:
+        t_c = max(0.0, min(seg_len, -_dot3(a_rel, v_hat)))
+        tau_min = -t_c
+        tau_max = seg_len - t_c
+        if t_c <= tau_max:
+            d0 = tuple(x + t_c * v for x, v in zip(a_rel, v_hat))
+        else:
+            d0 = tuple(x - tau_max * v for x, v in zip(b_rel, v_hat))
 
     # Orthogonal axial + radial decomposition: rho(tau) = hypot(d_perp, sigma * (tau - tau_rad)).
     z0 = _dot3(d0, u)
@@ -2035,11 +2039,13 @@ def _gjk_certified_cyl_distance(
             if d_c - best_lb <= 1e-13 * max(1.0, d_c):
                 break
 
-    if best_lb > 1e-12:
+    # A pair of nearby witnesses is an upper bound only. A separating
+    # support plane must independently close the gap before reporting space.
+    if best_lb > 0.0 and best_dist - best_lb <= 1e-12 * max(1.0, best_dist):
         return False, _clean_zero(best_dist)
     if best_dist <= 1e-11 and _is_certified_witness(best_p1, best_p2):
         return True, 0.0
-    return False, _clean_zero(best_dist)
+    raise GbrTentingQCError("INTER_SCREW_CLEARANCE_UNRESOLVED")
 
 
 def _epa_cylinder_penetration_local(
@@ -2128,6 +2134,64 @@ def _epa_cylinder_penetration_local(
             min_ov = ov_cur
 
     return max(0.0, min_ov)
+
+
+def _barrel_rim_clearance(
+    h: Tuple[float, float, float], u: Tuple[float, float, float], length: float, radius: float,
+    other: Tuple[float, float, float], v: Tuple[float, float, float], span: float, r: float,
+) -> Optional[float]:
+    """Resolve barrel/rim contact by projecting the other end disks normal to u.
+
+    In this plane the disks become ellipses. A nearest projected rim point
+    certifies a signed gap only if it supports the entire other cylinder and
+    the corresponding barrel point lies between the end planes.
+    """
+    if length == 0.0:
+        return None
+    major = _safe_unit_vec3(_cross3(u, v), "ellipse_major")
+    minor = _cross3(major, u)
+    a = r
+    b = r * abs(_dot3(u, v))
+    for end in ((0.0, span) if span else (0.0,)):
+        center = tuple(x + end * y for x, y in zip(_sub3(other, h), v))
+        x, y = _dot3(center, major), _dot3(center, minor)
+        if b > 0.0 and math.hypot(x / a, y / b) <= 1.0:
+            continue
+        if b == 0.0 and y == 0.0 and abs(x) <= a:
+            continue
+        # Lagrange multiplier for the nearest point on an ellipse.
+        # The norm decreases monotonically from >1 to <=1 over this bracket.
+        lo, hi = 0.0, math.hypot(a * x, b * y)
+        for _ in range(64):
+            lam = 0.5 * (lo + hi)
+            if lam == 0.0:
+                break
+            if math.hypot(a * x / (a * a + lam), b * y / (b * b + lam)) > 1.0:
+                lo = lam
+            else:
+                hi = lam
+        if hi == 0.0:
+            continue
+        nx, ny = x * hi / (a * a + hi), y * hi / (b * b + hi)
+        rho = math.hypot(nx, ny)
+        if rho == 0.0:
+            continue
+        n = tuple((nx * e + ny * f) / rho for e, f in zip(major, minor))
+        # Use the true support of the whole cylinder. If the opposite end
+        # is closer, this end's projected ellipse alone proves nothing.
+        q = _cyl_support_tuple(_sub3(other, h), v, span, r, tuple(-z for z in n))
+        axial = _dot3(q, u)
+        radial = tuple(z - axial * d for z, d in zip(q, u))
+        distance = _norm3(radial)
+        support = _dot3(q, n)
+        if support < 0.0 or abs(distance - support) > 1e-12:
+            continue
+        gap = support - radius
+        # For penetration, a ball of radius -gap about q must fit inside
+        # the barrel. This gives the matching lower bound on translation.
+        if min(axial, length - axial) >= max(0.0, -gap):
+            return _clean_zero(gap)
+    return None
 
 
 def _cylinder_pair_signed_clearance_geom(
@@ -2235,7 +2299,15 @@ def _cylinder_pair_signed_clearance_geom(
                 )
                 return _clean_zero(-pen)
 
-    # Case 3: Exact GJK + alternating-projection distance with certified separation or certified intersection.
+    # Case 3: A barrel tangent to a rim has a nonsmooth support function.
+    # Resolve it before iterative distance or sampled penetration estimates.
+    gap = _barrel_rim_clearance(h1, u1, l1, r1, h2, u2, l2, r2)
+    if gap is None:
+        gap = _barrel_rim_clearance(h2, u2, l2, r2, h1, u1, l1, r1)
+    if gap is not None:
+        return gap
+
+    # Case 4: GJK with a witness or converged separation bounds.
     intersects, exact_dist = _gjk_certified_cyl_distance(h1, u1, l1, r1, h2, u2, l2, r2, _sub3(c1, c2))
     if not intersects:
         return _clean_zero(exact_dist)
@@ -2305,14 +2377,15 @@ def _screw_head_pair_signed_clearance(
 
 def _compute_max_adjacent_screw_span(
     screws: Sequence[TentingScrewSpec],
-    origin_shift: Tuple[float, float, float],
 ) -> Optional[float]:
     n = len(screws)
     if n < 2:
         return None
     # Sort canonically by screw_id for bit-for-bit permutation invariance.
     ordered = sorted(screws, key=lambda s: s.screw_id)
-    heads = [_sub3(s.head_center_lps, origin_shift) for s in ordered]
+    # Work directly on point differences so recentering cannot change their sign.
+    heads = [s.head_center_lps for s in ordered]
+    coord_ulp = [max(math.ulp(x) for x in h) for h in heads]
 
     dist_sq: List[List[float]] = [[0.0] * n for _ in range(n)]
     dist_mat: List[List[float]] = [[0.0] * n for _ in range(n)]
@@ -2367,7 +2440,10 @@ def _compute_max_adjacent_screw_span(
                     is_gabriel = False
                     break
                 dot_uv = _exact_dot3(u_vec, v_vec)
-                tol_uv = max(1e-12 * max(1.0, nu + nv), 1e-11 * (nu * nv))
+                # Only absorb roundoff from the input pose and vector subtractions.
+                # A relative tolerance on the sphere radius erases resolved positive dots.
+                tol_uv = (2.0 * max(coord_ulp[i], coord_ulp[j], coord_ulp[k]) * (nu + nv)
+                          + 4.0 * math.ulp(nu * nv))
                 if dot_uv <= tol_uv:
                     is_gabriel = False
                     break
@@ -2443,97 +2519,92 @@ def _evaluate_dome_canopy_at_target(
     max_r = max(eff_radii)
     fp_tol = _boundary_tol(max_r)
 
-    # 1. Exact check for membership inside center convex hull conv({p_perp[i]}) -> upper convex hull height.
-    best_center_h: Optional[float] = None
-
-    for i in range(k_cnt):
-        if _norm3(_sub3(d_perp, p_perp[i])) <= 1e-11:
-            if best_center_h is None or heights[i] > best_center_h:
-                best_center_h = heights[i]
-
-    for i in range(k_cnt):
-        pi = p_perp[i]
-        for j in range(i + 1, k_cnt):
-            eij = _sub3(p_perp[j], pi)
-            len2 = _dot3(eij, eij)
-            if len2 <= 1e-20:
-                continue
-            s_param = _dot3(_sub3(d_perp, pi), eij) / len2
-            if -1e-11 <= s_param <= 1.0 + 1e-11:
-                s_cl = max(0.0, min(1.0, s_param))
-                proj = (pi[0] + s_cl * eij[0], pi[1] + s_cl * eij[1], pi[2] + s_cl * eij[2])
-                if _norm3(_sub3(d_perp, proj)) <= 1e-9 * max(1.0, math.sqrt(len2)):
-                    h_seg = (1.0 - s_cl) * heights[i] + s_cl * heights[j]
-                    if best_center_h is None or h_seg > best_center_h:
-                        best_center_h = h_seg
-
-    if k_cnt >= 3:
-        for i in range(k_cnt):
-            pi = p_perp[i]
-            for j in range(i + 1, k_cnt):
-                pj = p_perp[j]
-                eij = _sub3(pj, pi)
-                for m in range(j + 1, k_cnt):
-                    pm = p_perp[m]
-                    eim = _sub3(pm, pi)
-                    det2 = _dot3(dome_axis, _cross3(eij, eim))
-                    max_e2 = max(_dot3(eij, eij), _dot3(eim, eim), _dot3(_sub3(pm, pj), _sub3(pm, pj)))
-                    if abs(det2) <= 1e-11 * max(1.0, max_e2):
-                        continue
-                    inv_det = 1.0 / det2
-                    wi = _dot3(dome_axis, _cross3(_sub3(pj, d_perp), _sub3(pm, d_perp))) * inv_det
-                    wj = _dot3(dome_axis, _cross3(_sub3(pm, d_perp), _sub3(pi, d_perp))) * inv_det
-                    wm = 1.0 - wi - wj
-                    bary_tol = 1e-10
-                    if wi >= -bary_tol and wj >= -bary_tol and wm >= -bary_tol:
-                        c0 = max(0.0, wi)
-                        c1 = max(0.0, wj)
-                        c2 = max(0.0, wm)
-                        cs = c0 + c1 + c2
-                        h_tri = (c0 * heights[i] + c1 * heights[j] + c2 * heights[m]) / cs
-                        if best_center_h is None or h_tri > best_center_h:
-                            best_center_h = h_tri
-
-    # Upper convex canopy height = maximum feasible height over center convex hull,
-    # single screw-head disks, and pairwise bitangent convex capsules (strictly monotone
-    # under added aligned supports — a lower support can NEVER reduce the canopy).
-    best_h: Optional[float] = best_center_h
-
-    for i in range(k_cnt):
-        d_i = _norm3(_sub3(d_perp, p_perp[i]))
-        if d_i <= eff_radii[i] + fp_tol:
-            if best_h is None or heights[i] > best_h:
-                best_h = heights[i]
-
-    for i in range(k_cnt):
-        pi = p_perp[i]
+    # At a fixed set of convex weights the footprint is a disk with the
+    # weighted center AND radius. An upper hull face needs at most three
+    # supports (a point, a segment or a triangle in its supporting plane).
+    best_h = max((heights[i] for i in range(k_cnt)
+                  if _norm3(_sub3(d_perp, p_perp[i])) <= eff_radii[i] + fp_tol), default=None)
+    by_height = sorted(range(k_cnt), key=heights.__getitem__)
+    for i, j in combinations(by_height, 2):
+        if best_h is not None and best_h >= heights[j]:
+            continue
+        edge = _sub3(p_perp[j], p_perp[i])
+        dij = _norm3(edge)
+        rel = _sub3(d_perp, p_perp[i])
         ri = eff_radii[i]
-        for j in range(i + 1, k_cnt):
-            pj = p_perp[j]
-            rj = eff_radii[j]
-            eij = _sub3(pj, pi)
-            dij = _norm3(eij)
-            if dij <= 1e-12:
-                continue
-            e_hat = (eij[0] / dij, eij[1] / dij, eij[2] / dij)
-            rel = _sub3(d_perp, pi)
-            u_coord = _dot3(rel, e_hat)
-            v_vec = (
-                rel[0] - u_coord * e_hat[0],
-                rel[1] - u_coord * e_hat[1],
-                rel[2] - u_coord * e_hat[2],
-            )
-            v_coord = _norm3(v_vec)
-            dr = rj - ri
-            if abs(dr) >= dij:
-                continue
-            tan_beta = dr / math.sqrt(max(1e-30, (dij - abs(dr)) * (dij + abs(dr))))
-            s_tan = max(0.0, min(1.0, (u_coord + v_coord * tan_beta) / dij))
-            gap = math.hypot(u_coord - s_tan * dij, v_coord) - ((1.0 - s_tan) * ri + s_tan * rj)
-            if gap <= fp_tol:
-                h_cap = (1.0 - s_tan) * heights[i] + s_tan * heights[j]
-                if best_h is None or h_cap > best_h:
-                    best_h = h_cap
+        dr = eff_radii[j] - ri
+        # Minimize gap to find a feasible weight, including nested disks.
+        if dr <= -dij:
+            feasible = 0.0
+        elif dr >= dij:
+            continue  # the larger, higher disk was already checked
+        else:
+            direction = tuple(x / dij for x in edge)
+            u = _dot3(rel, direction)
+            v = _norm3(_cross3(rel, direction))
+            slope = dr / math.sqrt((dij - dr) * (dij + dr))
+            feasible = max(0.0, min(1.0, (u + v * slope) / dij))
+
+        def gap(weight: float) -> float:
+            return math.hypot(*(x - weight * y for x, y in zip(rel, edge))) - (ri + weight * dr)
+
+        if gap(feasible) > fp_tol:
+            continue
+        # The gap is convex. Move toward the higher disk up to the last
+        # feasible weight, without adding the footprint tolerance to its radius.
+        outside = 1.0
+        for _ in range(54):
+            mid = 0.5 * (feasible + outside)
+            if gap(mid) <= 0.0:
+                feasible = mid
+            else:
+                outside = mid
+        pair_h = heights[i] + feasible * (heights[j] - heights[i])
+        if best_h is None or pair_h > best_h:
+            best_h = pair_h
+
+    def triangle_height(a, b, c, i, j, k) -> Optional[float]:
+        ab, ac, ad = _sub3(b, a), _sub3(c, a), _sub3(d_perp, a)
+        det = _dot3(dome_axis, _cross3(ab, ac))
+        if abs(det) <= 1e-14 * _norm3(ab) * _norm3(ac):
+            return None
+        wj = _dot3(dome_axis, _cross3(ad, ac)) / det
+        wk = _dot3(dome_axis, _cross3(ab, ad)) / det
+        wi = 1.0 - wj - wk
+        if min(wi, wj, wk) < -1e-12:
+            return None
+        wi, wj, wk = max(0.0, wi), max(0.0, wj), max(0.0, wk)
+        return (wi * heights[i] + wj * heights[j] + wk * heights[k]) / (wi + wj + wk)
+
+    for i, j, k in combinations(by_height, 3):
+        if best_h is not None and best_h >= heights[k]:
+            continue
+        a, b, c = p_perp[i], p_perp[j], p_perp[k]
+        # A horizontal face may include interior points of all three disks.
+        center_h = triangle_height(a, b, c, i, j, k)
+        if center_h is not None and (best_h is None or center_h > best_h):
+            best_h = center_h
+        if heights[k] == heights[i]:
+            continue
+        # For a sloping supporting plane the three tangent rims share
+        # an outward unit direction n. Interpolate the low/high disks to
+        # the middle height, then solve n.(b-interpolated_center) = delta_r.
+        w = (heights[j] - heights[i]) / (heights[k] - heights[i])
+        delta = tuple(y - (x + w * (z - x)) for x, y, z in zip(a, b, c))
+        delta_r = eff_radii[i] + w * (eff_radii[k] - eff_radii[i]) - eff_radii[j]
+        length = _norm3(delta)
+        if length == 0.0 or abs(delta_r) > length:
+            continue
+        e = tuple(x / length for x in delta)
+        f = _cross3(dome_axis, e)
+        cosine = delta_r / length
+        sine = math.sqrt(max(0.0, 1.0 - cosine * cosine))
+        for sign in (-1.0, 1.0):
+            n = tuple(cosine * x + sign * sine * y for x, y in zip(e, f))
+            rims = [tuple(x + eff_radii[m] * y for x, y in zip(p_perp[m], n)) for m in (i, j, k)]
+            h = triangle_height(*rims, i, j, k)
+            if h is not None and (best_h is None or h > best_h):
+                best_h = h
 
     if best_h is not None:
         return True, _clean_zero(best_h - h_target)
@@ -2569,7 +2640,6 @@ def _compute_screw_obstacle_and_dome_independent(
     min_obs_all: Optional[float] = None
     min_head_obs_all: Optional[float] = None
     for s in screws:
-        h_s = _sub3(s.head_center_lps, origin_shift)
         if n_ob == 0:
             per_screw_obs.append(None)
             per_screw_head_obs.append(None)
@@ -2579,10 +2649,11 @@ def _compute_screw_obstacle_and_dome_independent(
             for ob in obstacles:
                 pts = ob.points_lps
                 for seg_i in range(len(pts) - 1):
-                    pa = _sub3(pts[seg_i], origin_shift)
-                    pb = _sub3(pts[seg_i + 1], origin_shift)
+                    # Preserve original endpoints for the adaptive exact projection.
+                    # Recentring here would round away the distant anchor residual.
+                    pa, pb = pts[seg_i], pts[seg_i + 1]
                     c_val = _cylinder_to_segment_signed_clearance(
-                        h_s,
+                        s.head_center_lps,
                         s.axis_head_to_tip_lps,
                         s.total_length_mm,
                         s.shaft_radius_mm,
@@ -2593,7 +2664,7 @@ def _compute_screw_obstacle_and_dome_independent(
                     if c_val < s_min:
                         s_min = c_val
                     ch_val = _cylinder_to_segment_signed_clearance(
-                        h_s,
+                        s.head_center_lps,
                         s.axis_head_to_tip_lps,
                         0.0,
                         s.head_radius_mm,
@@ -2628,7 +2699,7 @@ def _compute_screw_obstacle_and_dome_independent(
         min_inter_sc = _clean_zero(best_isc)
         min_inter_sc_head = _clean_zero(best_isc_head)
 
-    max_span = _compute_max_adjacent_screw_span(screws, origin_shift)
+    max_span = _compute_max_adjacent_screw_span(screws)
     dome_axis = _compute_coherent_dome_axis(screws)
 
     dome_targets: List[Tuple[bool, Optional[float]]] = []
@@ -2940,6 +3011,7 @@ def _compute_bone_dependent_evidence(
                 rec.tri_center,
                 rec.tri_rad,
                 rec.mesh_scale,
+                occlusion=True,
             )
             occ_len = _safe_sorted_fsum([b - a for a, b in occ_intervals], "occlusion_intervals")
             if occ_len > _BONE_OCCLUSION_EPS_MM:
@@ -3256,7 +3328,7 @@ class GbrTentingQC:
         purchases: List[float] = []
         overpens: List[float] = []
         standoffs: List[float] = []
-        any_missing_standoff = False
+        any_missing_standoff = bone_ev["any_missing_standoff"]
 
         for idx, (s_spec, s_meas, exp_obs_min, exp_head_obs_min, exp_bone) in enumerate(
             zip(
@@ -3304,20 +3376,16 @@ class GbrTentingQC:
                 exp_err = _clean_zero(abs(st - s_spec.target_tenting_standoff_mm))
                 if not _float_matches(st_err, exp_err):
                     raise GbrTentingQCError(f"per_screw[{idx}]: STANDOFF_ERROR_MISMATCH")
-                standoffs.append(st)
             else:
                 if ovp != 0.0 or gap != 0.0:
                     raise GbrTentingQCError(f"per_screw[{idx}]: OVERPENETRATION_OR_GAP_WITHOUT_PURCHASE")
-                if st is None:
-                    any_missing_standoff = True
-                else:
+                if st is not None:
                     if st < tlen - 1e-9:
                         raise GbrTentingQCError(f"per_screw[{idx}]: STANDOFF_INSIDE_SHAFT_WITHOUT_PURCHASE")
                     exp_err = _clean_zero(abs(st - s_spec.target_tenting_standoff_mm))
                     assert st_err is not None
                     if not _float_matches(st_err, exp_err):
                         raise GbrTentingQCError(f"per_screw[{idx}]: STANDOFF_ERROR_MISMATCH")
-                    standoffs.append(st)
 
             actual_obs = smd["min_obstacle_clearance_mm"]
             actual_head_obs = smd["min_head_obstacle_clearance_mm"]
@@ -3330,8 +3398,11 @@ class GbrTentingQC:
                 if actual_head_obs is None or not _float_matches(actual_head_obs, exp_head_obs_min):
                     raise GbrTentingQCError(f"per_screw[{idx}]: HEAD_OBSTACLE_CLEARANCE_MISMATCH_RECOMPUTED")
 
-            purchases.append(pur)
-            overpens.append(ovp)
+            # Row tolerances apply to serialization only, never to the verdict.
+            purchases.append(exp_bone["intraosseous_purchase_mm"])
+            overpens.append(exp_bone["apical_overpenetration_mm"])
+            if exp_st is not None:
+                standoffs.append(exp_st)
 
         def _check_opt_float(key: str, exp_v: Optional[float], *, allow_neg: bool = True) -> Optional[float]:
             act_v = raw[key]
@@ -3384,10 +3455,18 @@ class GbrTentingQC:
                 assert dmd["thickness_margin_mm"] is not None
                 if not _float_matches(dmd["achieved_graft_thickness_mm"], exp_canopy_th):
                     raise GbrTentingQCError(f"per_defect_target[{idx}]: GRAFT_THICKNESS_MISMATCH_RECOMPUTED")
-                ach_thicknesses.append(dmd["achieved_graft_thickness_mm"])
-                ach_margins.append(dmd["thickness_margin_mm"])
-            if not dmd["covered"]:
-                exp_all_cov = False
+                req = dt_spec.required_graft_thickness_mm
+                margin = exp_canopy_th - req
+                if not _float_matches(dmd["thickness_margin_mm"], margin):
+                    raise GbrTentingQCError(f"per_defect_target[{idx}]: MARGIN_MISMATCH_RECOMPUTED")
+                ach_thicknesses.append(exp_canopy_th)
+                ach_margins.append(margin)
+                covered = exp_canopy_th > 0.0 and exp_canopy_th >= req - _lower_boundary_tol(req)
+            else:
+                covered = False
+            if dmd["covered"] is not covered:
+                raise GbrTentingQCError(f"per_defect_target[{idx}]: COVERED_MISMATCH_RECOMPUTED")
+            exp_all_cov = exp_all_cov and covered
 
         if all_cov is not exp_all_cov:
             raise GbrTentingQCError("all_defects_covered: MISMATCH_RECOMPUTED")
