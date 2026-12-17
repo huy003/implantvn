@@ -12,7 +12,7 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
 import numpy as np
@@ -3042,3 +3042,429 @@ def test_26_audit_r2_p2_1_steep_step_conditioning_bounds_exposure_and_mean() -> 
         assert abs(q_ok.mean_cement_margin_depth_mm - 0.50) < 1e-11
         q_fl = evaluate_custom_abutment_qc(sp_r, v_r, f_tilt, thresholds=th_tilt_tight, is_esthetic_zone=True)
         assert q_fl.status == "FAIL" and q_fl.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+
+
+# =============================================================================
+# 15. Mandatory AUDIT-V2137R3 Regressions (P1-1, P1-2)
+# =============================================================================
+
+
+def _make_closed_strip_cast(
+    xs: Sequence[float],
+    z_fn: Callable[[float, float], float],
+    *,
+    xb: Sequence[float] = (-6.0, -3.5, 3.5, 6.0),
+    ys: Tuple[float, float] = (-6.0, 6.0),
+    z_bot: float = -10.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build watertight closed C^0 3-strip heightfield cast matching AUDIT_V2137R3."""
+    verts: List[Tuple[float, float, float]] = [
+        (float(x), float(y), float(z_fn(float(x), float(y)))) for x in xs for y in ys
+    ] + [(float(x), float(y), float(z_bot)) for x in xb for y in ys]
+    faces: List[Tuple[int, int, int]] = []
+    for k in range(3):
+        a, b, c, d = 2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3
+        ab, bb, cb, db = 8 + 2 * k, 8 + 2 * k + 1, 8 + 2 * k + 2, 8 + 2 * k + 3
+        faces.extend(
+            [
+                (a, c, d),
+                (a, d, b),
+                (ab, db, cb),
+                (ab, bb, db),
+                (a, ab, cb),
+                (a, cb, c),
+                (b, d, db),
+                (b, db, bb),
+            ]
+        )
+    faces.extend([(0, 1, 9), (0, 9, 8), (6, 15, 7), (6, 14, 15)])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_27_audit_r3_p1_1_barycentric_clamping_slanted_steep_edges() -> None:
+    """[AUDIT_V2137R3 P1-1] Exact 2D barycentric closest-point clamping + boundary-transition
+    conditioning eliminates +0.450/+0.498 mm out-of-triangle extrapolation across slanted steep
+    edges and prevents silent SE(3) PASS<->FAIL flips on closed C^0, upward, floating, and
+    vertex-grazing margins.
+    """
+    pose_i = (1.0, 0.0, 0.0)
+    pose_x = (0.8, 0.6, 1000.0)
+    pose_y = (5.0 / 13.0, 12.0 / 13.0, 1000.0)
+    se3_poses = [_audit_r2_pose_matrix(p) for p in (pose_i, pose_x, pose_y)] + [
+        _random_se3_1000mm(17100 + seed) for seed in range(12)
+    ]
+
+    # 1. Exact AUDIT_V2137R3 P1-1 probes: d=8e-5 (sub_thr=0.1250003) and d=1e-10 (sub_thr=0.30)
+    #    at eps=9e-12 and eps=1.00002e-11 across I, X, Y + 12x SE(3) 1000 mm -> exact 0.125 PASS!
+    for d1, sub_thr in ((8.0e-5, 0.1250003), (1.0e-10, 0.30)):
+        v1, f1 = _make_closed_strip_cast(
+            [-6.0, -2.0 - d1, -2.0, 6.0],
+            lambda x, y, d1=d1: (0.25 * y - 3.0) if x <= -2.0 - 0.5 * d1 else (0.25 * y + 2.0),
+        )
+        th1 = CustomAbutmentThresholds(sub_thr, 10.0, 4.0, 80.0, 0.01, 0.04, 0.20)
+        for eps in (9.0e-12, 1.00002e-11):
+            p1 = (
+                (-2.0 + eps, -0.5, 2.0),
+                (2.0, -0.5, 2.0),
+                (2.0, 0.5, 2.0),
+                (-2.0 + eps, 0.5, 2.0),
+            )
+            sp1 = _default_spec(
+                site_id="R3-P1-1-EXACT",
+                platform_radius_mm=2.0,
+                gingival_cuff_height_mm=2.0,
+                margin_curve_lps=p1,
+            )
+            for rot, t_vec in se3_poses:
+                qc = evaluate_custom_abutment_qc(
+                    _apply_se3_spec(sp1, rot, t_vec),
+                    _apply_se3_pts(v1, rot, t_vec),
+                    f1,
+                    thresholds=th1,
+                    is_esthetic_zone=True,
+                )
+                assert qc.status == "PASS" and qc.passed is True and qc.failure_reasons == ()
+                assert qc.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+                assert qc.max_subgingival_cement_depth_mm == pytest.approx(0.125, abs=1e-11)
+                assert qc.max_supragingival_margin_exposure_mm == pytest.approx(0.125, abs=1e-11)
+                assert qc.mean_cement_margin_depth_mm == pytest.approx(0.0, abs=1e-11)
+                assert custom_abutment_diagnostics([qc])["overall_status"] == "PASS"
+
+    # 2. Negative-eps control on the same d=1e-10 closed cast: margin genuinely on the downward
+    #    steep strip (eps=-9e-12, -1.00002e-11) MUST NOT be shadowed by plateau clip halo -> FAIL!
+    v_down, f_down = _make_closed_strip_cast(
+        [-6.0, -2.0 - 1.0e-10, -2.0, 6.0],
+        lambda x, y: (0.25 * y - 3.0) if x <= -2.0 - 0.5e-10 else (0.25 * y + 2.0),
+    )
+    th_down = CustomAbutmentThresholds(1.5, 0.30, 4.0, 80.0, 0.01, 0.04, 0.20)
+    for eps_neg in (-9.0e-12, -1.00002e-11):
+        p_neg = (
+            (-2.0 + eps_neg, -0.5, 2.0),
+            (2.0, -0.5, 2.0),
+            (2.0, 0.5, 2.0),
+            (-2.0 + eps_neg, 0.5, 2.0),
+        )
+        sp_neg = _default_spec(
+            site_id="R3-P1-1-NEG",
+            platform_radius_mm=2.0,
+            gingival_cuff_height_mm=2.0,
+            margin_curve_lps=p_neg,
+        )
+        for pose in (pose_i, pose_x, pose_y):
+            rot, t_vec = _audit_r2_pose_matrix(pose)
+            qc_n = evaluate_custom_abutment_qc(
+                _apply_se3_spec(sp_neg, rot, t_vec),
+                _apply_se3_pts(v_down, rot, t_vec),
+                f_down,
+                thresholds=th_down,
+                is_esthetic_zone=True,
+            )
+            assert qc_n.status == "FAIL" and qc_n.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+            assert qc_n.max_supragingival_margin_exposure_mm > 0.55
+
+    # 3. Upward steep strip (open C^0): eps=0.0 at sub_thr=0.30 fails closed on I, X, Y;
+    #    eps=9e-12/1.00002e-11 return exact 0.125 PASS; eps=-9e-12 returns FAIL.
+    xs_up = (-6.0, -2.0 - 1.0e-10, -2.0, 6.0)
+    v_up = np.asarray(
+        [
+            (x, y, (0.25 * y + 7.0) if x <= -2.0 - 0.5e-10 else (0.25 * y + 2.0))
+            for x in xs_up
+            for y in (-6.0, 6.0)
+        ],
+        dtype=np.float64,
+    )
+    f_up = np.asarray(
+        [(2 * k, 2 * k + 2, 2 * k + 3) for k in range(3)] + [(2 * k, 2 * k + 3, 2 * k + 1) for k in range(3)],
+        dtype=np.int64,
+    )
+    th_up = CustomAbutmentThresholds(0.30, 10.0, 4.0, 80.0, 0.01, 0.04, 0.20)
+    p_zero = ((-2.0, -0.5, 2.0), (2.0, -0.5, 2.0), (2.0, 0.5, 2.0), (-2.0, 0.5, 2.0))
+    sp_zero = _default_spec(
+        site_id="R3-P1-1-UP0",
+        platform_radius_mm=2.0,
+        gingival_cuff_height_mm=2.0,
+        margin_curve_lps=p_zero,
+    )
+    for pose in (pose_i, pose_x, pose_y):
+        rot, t_vec = _audit_r2_pose_matrix(pose)
+        with pytest.raises(CustomAbutmentError, match="ILL_CONDITIONED_SUBGINGIVAL_THRESHOLD_COMPARISON"):
+            evaluate_custom_abutment_qc(
+                _apply_se3_spec(sp_zero, rot, t_vec),
+                _apply_se3_pts(v_up, rot, t_vec),
+                f_up,
+                thresholds=th_up,
+                is_esthetic_zone=True,
+            )
+
+    # 4. Detached floating sheet (+2.0 mm above plateau) across clip/uncertainty boundary:
+    #    zero silent PASS<->FAIL flips across I, X, Y + 6x SE(3), and vertex-grazing spike stays 0.0 PASS.
+    v_fl = np.asarray(
+        [
+            (-6.0, -6.0, 2.0), (6.0, -6.0, 2.0), (6.0, 6.0, 2.0), (-6.0, 6.0, 2.0),
+            (-2.0, -6.0, 4.0), (-2.0, 6.0, 4.0), (-4.0, 0.0, 4.0),
+        ],
+        dtype=np.float64,
+    )
+    f_fl = np.asarray([(0, 1, 2), (0, 2, 3), (4, 5, 6)], dtype=np.int64)
+    th_fl = CustomAbutmentThresholds(1.0, 10.0, 4.0, 80.0, 0.01, 0.04, 0.20)
+    for eps_fl in (-9.0e-12, -1.0e-12, 0.0, 1.0e-12, 9.0e-12, 1.00002e-11):
+        p_fl = (
+            (-2.0 + eps_fl, -0.5, 2.0),
+            (2.0, -0.5, 2.0),
+            (2.0, 0.5, 2.0),
+            (-2.0 + eps_fl, 0.5, 2.0),
+        )
+        sp_fl = _default_spec(
+            site_id="R3-P1-1-FLT",
+            platform_radius_mm=2.0,
+            gingival_cuff_height_mm=2.0,
+            margin_curve_lps=p_fl,
+        )
+        seen_fl: Set[str] = set()
+        for rot, t_vec in se3_poses[:9]:
+            try:
+                q_fl = evaluate_custom_abutment_qc(
+                    _apply_se3_spec(sp_fl, rot, t_vec),
+                    _apply_se3_pts(v_fl, rot, t_vec),
+                    f_fl,
+                    thresholds=th_fl,
+                    is_esthetic_zone=True,
+                )
+                seen_fl.add(q_fl.status)
+            except CustomAbutmentError:
+                seen_fl.add("ERR")
+        assert not ("PASS" in seen_fl and "FAIL" in seen_fl)
+        if eps_fl >= 9.0e-12:
+            assert seen_fl == {"PASS"}
+
+    v_vtx = np.asarray(
+        [
+            (-6.0, -6.0, 2.0), (6.0, -6.0, 2.0), (6.0, 6.0, 2.0), (-6.0, 6.0, 2.0),
+            (-2.0, 0.0, 2.0), (-2.0 - 1.0e-10, -1.0, 7.0), (-2.0 - 1.0e-10, 1.0, -3.0),
+        ],
+        dtype=np.float64,
+    )
+    f_vtx = np.asarray([(0, 1, 2), (0, 2, 3), (4, 6, 5)], dtype=np.int64)
+    for eps_v in (9.0e-12, 1.00002e-11):
+        p_v = ((-2.0 + eps_v, -0.5, 2.0), (2.0, -0.5, 2.0), (2.0, 0.5, 2.0), (-2.0 + eps_v, 0.5, 2.0))
+        sp_v = _default_spec(
+            site_id="R3-P1-1-VTX",
+            platform_radius_mm=2.0,
+            gingival_cuff_height_mm=2.0,
+            margin_curve_lps=p_v,
+        )
+        for pose in (pose_i, pose_x, pose_y):
+            rot, t_vec = _audit_r2_pose_matrix(pose)
+            q_v = evaluate_custom_abutment_qc(
+                _apply_se3_spec(sp_v, rot, t_vec),
+                _apply_se3_pts(v_vtx, rot, t_vec),
+                f_vtx,
+                thresholds=th_up,
+                is_esthetic_zone=True,
+            )
+            assert q_v.status == "PASS" and q_v.max_subgingival_cement_depth_mm == pytest.approx(0.0, abs=1e-11)
+
+
+def test_28_audit_r3_p1_2_circular_cuff_radial_tangency_and_steep_overhang() -> None:
+    """[AUDIT_V2137R3 P1-2] 3-zone radial tangency classification + full boundary/near-tangent
+    conditioning band eliminates 0.50 mm false PASS on overhanging steep arcs (`R3_P1_2_circ_1e-10`,
+    `R3_P1_2_circ_8e-5`) and closes the shifted `+2.50 mm` tangent jump (`R3_P1_2_tan_shift`)
+    while failing closed cleanly across all near-cutoff transitions under SE(3) 1000 mm.
+    """
+    pose_i = (1.0, 0.0, 0.0)
+    pose_x = (0.8, 0.6, 1000.0)
+    pose_y = (5.0 / 13.0, 12.0 / 13.0, 1000.0)
+    se3_poses = [_audit_r2_pose_matrix(p) for p in (pose_i, pose_x, pose_y)] + [
+        _random_se3_1000mm(17200 + seed) for seed in range(12)
+    ]
+
+    # 1. Exact AUDIT_V2137R3 R3_P1_2_circ_1e-10 -> ~1.00001 mm FAIL across I, X, Y + 12x SE(3)!
+    d2, xc = 1.0e-10, -2.0 + 2.00002e-11
+    v2, f2 = _make_closed_strip_cast(
+        [-6.0, xc - d2, xc, 6.0],
+        lambda x, y: (0.25 * y - 3.0) if x <= xc - 0.5 * d2 else (0.25 * y + 2.0),
+    )
+    sp2 = _default_spec(site_id="R3-P1-2-C10", platform_radius_mm=2.0, gingival_cuff_height_mm=2.0)
+    th2 = CustomAbutmentThresholds(1.5, 0.75, 4.0, 80.0, 0.01, 0.04, 0.20)
+    for rot, t_vec in se3_poses:
+        q2 = evaluate_custom_abutment_qc(
+            _apply_se3_spec(sp2, rot, t_vec),
+            _apply_se3_pts(v2, rot, t_vec),
+            f2,
+            thresholds=th2,
+            is_esthetic_zone=True,
+        )
+        assert q2.status == "FAIL" and q2.passed is False
+        assert q2.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+        assert q2.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+        assert q2.max_supragingival_margin_exposure_mm == pytest.approx(1.00001, abs=0.05)
+        assert custom_abutment_diagnostics([q2])["overall_status"] == "FAIL"
+
+    # 2. Exact AUDIT_V2137R3 R3_P1_2_circ_8e-5 -> ~2.125e-6 mm FAIL across I, X, Y + 12x SE(3)!
+    d3, xt = 8.0e-5, 2.0 - 2.00002e-11
+    v3, f3 = _make_closed_strip_cast(
+        [-6.0, xt, xt + d3, 6.0],
+        lambda x, y: 3.5 if x <= xt + 0.5 * d3 else -5.0,
+        xb=(-6.0, xt, xt + d3, 6.0),
+    )
+    sp3 = _default_spec(site_id="R3-P1-2-C85", platform_radius_mm=2.0, gingival_cuff_height_mm=3.5)
+    th3 = CustomAbutmentThresholds(1.5, 1.0e-6, 4.0, 80.0, 0.01, 0.04, 0.20)
+    for rot, t_vec in se3_poses:
+        q3 = evaluate_custom_abutment_qc(
+            _apply_se3_spec(sp3, rot, t_vec),
+            _apply_se3_pts(v3, rot, t_vec),
+            f3,
+            thresholds=th3,
+            is_esthetic_zone=True,
+        )
+        assert q3.status == "FAIL" and q3.passed is False
+        assert q3.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+        assert q3.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+        assert q3.max_supragingival_margin_exposure_mm == pytest.approx(2.125e-6, abs=5e-8)
+        assert custom_abutment_diagnostics([q3])["overall_status"] == "FAIL"
+
+    # 3. Exact AUDIT_V2137R3 R3_P1_2_tan_shift (d = -1.99998e-11) -> ~3.20000447 mm FAIL across I, X, Y + 12x SE(3)!
+    d4 = -1.99998e-11
+    v4 = np.asarray(
+        [
+            (-6.0, -6.0, 3.5), (6.0, -6.0, 3.5), (6.0, 6.0, 3.5), (-6.0, 6.0, 3.5),
+            (2.0 + d4, -4.0, 4.0), (4.0, 0.0, 6.0), (2.0 + d4, 4.0, 8.0),
+        ],
+        dtype=np.float64,
+    )
+    f4 = np.asarray([(0, 1, 2), (0, 2, 3), (4, 5, 6)], dtype=np.int64)
+    sp4 = _default_spec(site_id="R3-P1-2-TAN", platform_radius_mm=2.0, gingival_cuff_height_mm=2.8)
+    th4 = CustomAbutmentThresholds(1.5, 10.0, 4.0, 80.0, 0.01, 0.04, 0.20)
+    for rot, t_vec in se3_poses:
+        q4 = evaluate_custom_abutment_qc(
+            _apply_se3_spec(sp4, rot, t_vec),
+            _apply_se3_pts(v4, rot, t_vec),
+            f4,
+            thresholds=th4,
+            is_esthetic_zone=True,
+        )
+        assert q4.status == "FAIL" and q4.passed is False
+        assert q4.failure_reasons == ("CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL",)
+        assert q4.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+        assert q4.max_subgingival_cement_depth_mm == pytest.approx(3.20000447, abs=5e-5)
+        assert custom_abutment_diagnostics([q4])["overall_status"] == "FAIL"
+
+    # 4. Adversarial shifted probes right on the new tan_tol/r_out/r_in boundaries and sub-r_out
+    #    steep closed overhangs: zero PASS<->FAIL flips and fail-closed on indeterminate transitions!
+    pos_unc = 8.0 * 2.220446049250313e-16 * 2000.0
+    tan_mid = 1.5 * pos_unc
+
+    # 4a. Shifted tan_shift right on tan_mid -> ALL poses fail closed with ILL_CONDITIONED!
+    v_tmid = np.asarray(
+        [
+            (-6.0, -6.0, 3.5), (6.0, -6.0, 3.5), (6.0, 6.0, 3.5), (-6.0, 6.0, 3.5),
+            (2.0 - tan_mid, -4.0, 4.0), (4.0, 0.0, 6.0), (2.0 - tan_mid, 4.0, 8.0),
+        ],
+        dtype=np.float64,
+    )
+    for pose in (pose_i, pose_x, pose_y):
+        rot, t_vec = _audit_r2_pose_matrix(pose)
+        with pytest.raises(CustomAbutmentError, match="ILL_CONDITIONED_SUBGINGIVAL_THRESHOLD_COMPARISON"):
+            evaluate_custom_abutment_qc(
+                _apply_se3_spec(sp4, rot, t_vec),
+                _apply_se3_pts(v_tmid, rot, t_vec),
+                f4,
+                thresholds=th4,
+                is_esthetic_zone=True,
+            )
+
+    # 4b. Fine sweep of tan_shift across r_out, tan_mid, r_in boundaries -> 0 PASS<->FAIL flips!
+    for d_s in (
+        -(0.5 * pos_unc - 5e-14),
+        -(0.5 * pos_unc + 5e-14),
+        -(tan_mid - 5e-14),
+        -(tan_mid + 5e-14),
+        -(2.5 * pos_unc - 5e-14),
+        -(2.5 * pos_unc + 5e-14),
+    ):
+        v_sw = np.asarray(
+            [
+                (-6.0, -6.0, 3.5), (6.0, -6.0, 3.5), (6.0, 6.0, 3.5), (-6.0, 6.0, 3.5),
+                (2.0 + d_s, -4.0, 4.0), (4.0, 0.0, 6.0), (2.0 + d_s, 4.0, 8.0),
+            ],
+            dtype=np.float64,
+        )
+        seen_sw: Set[str] = set()
+        for rot, t_vec in se3_poses[:9]:
+            try:
+                q_sw = evaluate_custom_abutment_qc(
+                    _apply_se3_spec(sp4, rot, t_vec),
+                    _apply_se3_pts(v_sw, rot, t_vec),
+                    f4,
+                    thresholds=th4,
+                    is_esthetic_zone=True,
+                )
+                seen_sw.add(q_sw.status)
+            except CustomAbutmentError:
+                seen_sw.add("ERR")
+        assert not ("PASS" in seen_sw and "FAIL" in seen_sw)
+
+    # 4c. Ultra-steep closed overhang at sub-r_out (dr=1e-12, 0.0, d=2e-12) -> never false PASS!
+    for dr_sub in (0.0, 1.0e-12, tan_mid):
+        xc_s = -2.0 + dr_sub
+        v_sub_ov, f_sub_ov = _make_closed_strip_cast(
+            [-6.0, xc_s - 2.0e-12, xc_s, 6.0],
+            lambda x, y, xc_s=xc_s: (0.25 * y - 3.0) if x <= xc_s - 1.0e-12 else (0.25 * y + 2.0),
+        )
+        for pose in (pose_i, pose_x, pose_y):
+            rot, t_vec = _audit_r2_pose_matrix(pose)
+            with pytest.raises(CustomAbutmentError, match="ILL_CONDITIONED_EXPOSURE_THRESHOLD_COMPARISON"):
+                evaluate_custom_abutment_qc(
+                    _apply_se3_spec(sp2, rot, t_vec),
+                    _apply_se3_pts(v_sub_ov, rot, t_vec),
+                    f_sub_ov,
+                    thresholds=th2,
+                    is_esthetic_zone=True,
+                )
+
+    # 4d. Single-triangle plateau (no diagonal) + overhanging steep cliff -> exact FAIL at 2e-11,
+    #     fail closed at 1e-12 (d=2e-12).
+    xc_one = -2.0 + 2.00002e-11
+    v_one = np.asarray(
+        [
+            (xc_one, -10.0, 2.0), (12.0, 0.0, 2.0), (xc_one, 10.0, 2.0),
+            (xc_one - 1.0e-10, -10.0, -3.0), (xc_one - 1.0e-10, 10.0, -3.0), (-10.0, 0.0, -3.0),
+        ],
+        dtype=np.float64,
+    )
+    f_one = np.asarray([(0, 1, 2), (3, 0, 2), (3, 2, 4), (5, 3, 4)], dtype=np.int64)
+    for pose in (pose_i, pose_x, pose_y):
+        rot, t_vec = _audit_r2_pose_matrix(pose)
+        q_one = evaluate_custom_abutment_qc(
+            _apply_se3_spec(sp2, rot, t_vec),
+            _apply_se3_pts(v_one, rot, t_vec),
+            f_one,
+            thresholds=th2,
+            is_esthetic_zone=True,
+        )
+        assert q_one.status == "FAIL" and q_one.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+        assert q_one.max_supragingival_margin_exposure_mm == pytest.approx(1.00001, abs=0.05)
+
+    # 4e. Interior vertex protrusion tangency sweep across r_out/tan_mid/r_in -> 0 PASS<->FAIL flips!
+    for d_in in (0.0, 0.5 * pos_unc, tan_mid, 2.5 * pos_unc, 2.0e-11):
+        v_in = np.asarray(
+            [
+                (-6.0, -6.0, 3.5), (6.0, -6.0, 3.5), (6.0, 6.0, 3.5), (-6.0, 6.0, 3.5),
+                (0.0, -1.0, 6.0), (2.0 + d_in, 0.0, 6.0), (0.0, 1.0, 6.0),
+            ],
+            dtype=np.float64,
+        )
+        seen_in: Set[str] = set()
+        for rot, t_vec in se3_poses[:9]:
+            try:
+                q_in = evaluate_custom_abutment_qc(
+                    _apply_se3_spec(sp4, rot, t_vec),
+                    _apply_se3_pts(v_in, rot, t_vec),
+                    f4,
+                    thresholds=th4,
+                    is_esthetic_zone=True,
+                )
+                seen_in.add(q_in.status)
+            except CustomAbutmentError:
+                seen_in.add("ERR")
+        assert not ("PASS" in seen_in and "FAIL" in seen_in)

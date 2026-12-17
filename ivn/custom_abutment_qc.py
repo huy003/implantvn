@@ -1450,6 +1450,7 @@ def _clip_segment_to_ccw_tri_2d(
     y1: float,
     x2: float,
     y2: float,
+    tol_mm: float = _CLIP_TOL_MM,
 ) -> Optional[Tuple[float, float]]:
     """Exact singularity-free Cyrus-Beck clipping of 2D segment ``A -> B`` against CCW triangle.
 
@@ -1457,7 +1458,7 @@ def _clip_segment_to_ccw_tri_2d(
     """
     t0 = 0.0
     t1 = 1.0
-    tol = _CLIP_TOL_MM
+    tol = tol_mm
     for p0x, p0y, p1x, p1y in ((x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)):
         ex = p1x - p0x
         ey = p1y - p0y
@@ -1495,28 +1496,102 @@ def _clip_segment_to_ccw_tri_2d(
     return t0, t1
 
 
-def _segment_circle_roots(px: float, py: float, qx: float, qy: float, radius: float) -> List[float]:
+def _clip_segment_to_ccw_tri_2d_dec(
+    d_ax: Decimal,
+    d_ay: Decimal,
+    d_bx: Decimal,
+    d_by: Decimal,
+    dx0: Decimal,
+    dy0: Decimal,
+    dx1: Decimal,
+    dy1: Decimal,
+    dx2: Decimal,
+    dy2: Decimal,
+    tol_mm: float = _CLIP_TOL_MM,
+) -> Optional[Tuple[Decimal, Decimal]]:
+    """50-digit Decimal Cyrus-Beck clipping of 2D segment ``A -> B`` against a steep CCW triangle."""
+    d0 = Decimal(0)
+    d1 = Decimal(1)
+    t0 = d0
+    t1 = d1
+    d_tol = Decimal(tol_mm)
+    d_eps_len = Decimal("1e-25")
+    d_eps_den = Decimal("1e-30")
+    d_eps_ord = Decimal("1e-10")
+    for p0x, p0y, p1x, p1y in ((dx0, dy0, dx1, dy1), (dx1, dy1, dx2, dy2), (dx2, dy2, dx0, dy0)):
+        ex = p1x - p0x
+        ey = p1y - p0y
+        elen = (ex * ex + ey * ey).sqrt()
+        if elen <= d_eps_len:
+            return None
+        nx = -ey / elen
+        ny = ex / elen
+        s_a = (d_ax - p0x) * nx + (d_ay - p0y) * ny
+        s_b = (d_bx - p0x) * nx + (d_by - p0y) * ny
+        if s_a < -d_tol and s_b < -d_tol:
+            return None
+        if s_a >= -d_tol and s_b >= -d_tol:
+            continue
+        denom = s_b - s_a
+        if abs(denom) <= d_eps_den:
+            return None
+        t_cross = -s_a / denom
+        if t_cross < d0:
+            t_cross = d0
+        elif t_cross > d1:
+            t_cross = d1
+        if denom > d0:
+            if t_cross > t0:
+                t0 = t_cross
+        else:
+            if t_cross < t1:
+                t1 = t_cross
+        if t0 > t1 + d_eps_ord:
+            return None
+
+    if t0 > t1:
+        tm = (t0 + t1) * Decimal("0.5")
+        t0 = t1 = tm
+    return t0, t1
+
+
+def _segment_circle_roots(
+    px: float,
+    py: float,
+    qx: float,
+    qy: float,
+    radius: float,
+    *,
+    tan_tol: Optional[float] = None,
+) -> List[float]:
     """Exact cancellation-free roots ``t in [0, 1]`` where ``|P + t(Q - P)| == radius``.
 
-    Resolves near-zero discriminants symmetrically within ``_CLIP_TOL_MM * max(1.0, radius)``
-    of exact tangency ``d_perp == radius`` so SE(3) 1000 mm rounding never splits a 0-measure
-    point-contact tangency into a spurious two-root arc.
+    Canonicalizes undirected edge order ``(P, Q)`` before computing ``d_perp`` and ``dt`` so
+    adjacent triangles sharing an edge in opposite winding directions obtain bit-identical circle
+    intersections. Resolves near-zero discriminants symmetrically within ``tan_tol`` (default
+    ``_CLIP_TOL_MM * max(1.0, radius)``).
     """
-    dx = qx - px
-    dy = qy - py
+    swapped = (qx, qy) < (px, py)
+    if swapped:
+        p0x, p0y, p1x, p1y = qx, qy, px, py
+    else:
+        p0x, p0y, p1x, p1y = px, py, qx, qy
+    dx = p1x - p0x
+    dy = p1y - p0y
     a = dx * dx + dy * dy
     if a <= 1e-24:
         return []
     elen = math.sqrt(a)
-    t_cl = -(px * dx + py * dy) / a
-    d_perp = abs(px * dy - py * dx) / elen
+    t_cl = -(p0x * dx + p0y * dy) / a
+    d_perp = abs(p0x * dy - p0y * dx) / elen
     delta_r = radius - d_perp
-    tan_tol = _CLIP_TOL_MM * max(1.0, radius)
-    if delta_r < -tan_tol:
+    eff_tan_tol = (_CLIP_TOL_MM * max(1.0, radius)) if tan_tol is None else max(0.0, tan_tol)
+    if delta_r < -eff_tan_tol:
         return []
-    if delta_r <= tan_tol:
+    if delta_r <= eff_tan_tol:
         if -1e-11 <= t_cl <= 1.0 + 1e-11:
-            return [0.0 if t_cl < 0.0 else (1.0 if t_cl > 1.0 else t_cl)]
+            tc = 0.0 if t_cl < 0.0 else (1.0 if t_cl > 1.0 else t_cl)
+            return [1.0 - tc] if swapped else [tc]
         return []
     dt = math.sqrt(delta_r * (radius + d_perp)) / elen
     roots: List[float] = []
@@ -1525,6 +1600,8 @@ def _segment_circle_roots(px: float, py: float, qx: float, qy: float, radius: fl
             tc = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
             if not any(abs(tc - r) <= 1e-11 for r in roots):
                 roots.append(tc)
+    if swapped:
+        roots = [1.0 - r for r in roots]
     roots.sort()
     return roots
 
@@ -1537,7 +1614,231 @@ def _clamp_z(val: float, z_lo: float, z_hi: float) -> float:
     return val
 
 
-_SteepDecPlane = Tuple[Decimal, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal]
+def _project_point_to_ccw_tri_2d(
+    px: float,
+    py: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> Tuple[float, float, float, float, bool]:
+    """Exact 2D closest-point barycentric projection onto CCW triangle ``(V0, V1, V2)``.
+
+    Returns ``(l0, l1, l2, dist_sq, is_inside)`` with ``l0, l1, l2 >= 0`` and ``l0 + l1 + l2 == 1``.
+    Uses linear 2D cross-product half-space tests (never squaring ``det2``) so steep sliver triangles
+    retain full precision with zero out-of-triangle extrapolation.
+    """
+    abx = x1 - x0
+    aby = y1 - y0
+    acx = x2 - x0
+    acy = y2 - y0
+    apx = px - x0
+    apy = py - y0
+    d1 = abx * apx + aby * apy
+    d2 = acx * apx + acy * apy
+    if d1 <= 0.0 and d2 <= 0.0:
+        return 1.0, 0.0, 0.0, apx * apx + apy * apy, (apx == 0.0 and apy == 0.0)
+
+    bpx = px - x1
+    bpy = py - y1
+    bcx = x2 - x1
+    bcy = y2 - y1
+    d3 = -(abx * bpx + aby * bpy)
+    d4 = bcx * bpx + bcy * bpy
+    if d3 <= 0.0 and d4 <= 0.0:
+        return 0.0, 1.0, 0.0, bpx * bpx + bpy * bpy, (bpx == 0.0 and bpy == 0.0)
+
+    cpx = px - x2
+    cpy = py - y2
+    d5 = -(acx * cpx + acy * cpy)
+    d6 = -(bcx * cpx + bcy * cpy)
+    if d5 <= 0.0 and d6 <= 0.0:
+        return 0.0, 0.0, 1.0, cpx * cpx + cpy * cpy, (cpx == 0.0 and cpy == 0.0)
+
+    w2 = abx * apy - aby * apx
+    w0 = bcx * bpy - bcy * bpx
+    w1 = (-acx) * cpy - (-acy) * cpx
+
+    if w2 <= 0.0 and d1 >= 0.0 and d3 >= 0.0:
+        len2 = abx * abx + aby * aby
+        t = (d1 / len2) if len2 > 0.0 else 0.0
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        dx = px - (x0 + t * abx)
+        dy = py - (y0 + t * aby)
+        return 1.0 - t, t, 0.0, dx * dx + dy * dy, (w2 == 0.0)
+
+    if w0 <= 0.0 and d4 >= 0.0 and d6 >= 0.0:
+        len2 = bcx * bcx + bcy * bcy
+        t = (d4 / len2) if len2 > 0.0 else 0.0
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        dx = px - (x1 + t * bcx)
+        dy = py - (y1 + t * bcy)
+        return 0.0, 1.0 - t, t, dx * dx + dy * dy, (w0 == 0.0)
+
+    if w1 <= 0.0 and d5 >= 0.0 and d2 >= 0.0:
+        len2 = acx * acx + acy * acy
+        t = (d5 / len2) if len2 > 0.0 else 0.0
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        dx = px - (x2 - t * acx)
+        dy = py - (y2 - t * acy)
+        return t, 0.0, 1.0 - t, dx * dx + dy * dy, (w1 == 0.0)
+
+    if w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0:
+        denom = w0 + w1 + w2
+        if denom > 0.0:
+            inv_d = 1.0 / denom
+            return w0 * inv_d, w1 * inv_d, w2 * inv_d, 0.0, True
+
+    best_d2 = math.inf
+    best_l0, best_l1, best_l2 = 1.0, 0.0, 0.0
+    for ax_e, ay_e, ex, ey, ia, ib in (
+        (x0, y0, abx, aby, 0, 1),
+        (x1, y1, bcx, bcy, 1, 2),
+        (x2, y2, -acx, -acy, 2, 0),
+    ):
+        len2 = ex * ex + ey * ey
+        t = (((px - ax_e) * ex + (py - ay_e) * ey) / len2) if len2 > 0.0 else 0.0
+        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        dx = px - (ax_e + t * ex)
+        dy = py - (ay_e + t * ey)
+        d2_e = dx * dx + dy * dy
+        if d2_e < best_d2:
+            best_d2 = d2_e
+            if ia == 0 and ib == 1:
+                best_l0, best_l1, best_l2 = 1.0 - t, t, 0.0
+            elif ia == 1 and ib == 2:
+                best_l0, best_l1, best_l2 = 0.0, 1.0 - t, t
+            else:
+                best_l0, best_l1, best_l2 = t, 0.0, 1.0 - t
+    return best_l0, best_l1, best_l2, best_d2, False
+
+
+def _project_point_to_ccw_tri_2d_dec(
+    px: Decimal,
+    py: Decimal,
+    x0: Decimal,
+    y0: Decimal,
+    x1: Decimal,
+    y1: Decimal,
+    x2: Decimal,
+    y2: Decimal,
+) -> Tuple[Decimal, Decimal, Decimal, Decimal, bool]:
+    """50-digit Decimal closest-point barycentric projection onto CCW triangle ``(V0, V1, V2)``."""
+    d0 = Decimal(0)
+    d1_val = Decimal(1)
+    abx = x1 - x0
+    aby = y1 - y0
+    acx = x2 - x0
+    acy = y2 - y0
+    apx = px - x0
+    apy = py - y0
+    d1 = abx * apx + aby * apy
+    d2 = acx * apx + acy * apy
+    if d1 <= d0 and d2 <= d0:
+        return d1_val, d0, d0, apx * apx + apy * apy, (apx == d0 and apy == d0)
+
+    bpx = px - x1
+    bpy = py - y1
+    bcx = x2 - x1
+    bcy = y2 - y1
+    d3 = -(abx * bpx + aby * bpy)
+    d4 = bcx * bpx + bcy * bpy
+    if d3 <= d0 and d4 <= d0:
+        return d0, d1_val, d0, bpx * bpx + bpy * bpy, (bpx == d0 and bpy == d0)
+
+    cpx = px - x2
+    cpy = py - y2
+    d5 = -(acx * cpx + acy * cpy)
+    d6 = -(bcx * cpx + bcy * cpy)
+    if d5 <= d0 and d6 <= d0:
+        return d0, d0, d1_val, cpx * cpx + cpy * cpy, (cpx == d0 and cpy == d0)
+
+    w2 = abx * apy - aby * apx
+    w0 = bcx * bpy - bcy * bpx
+    w1 = (-acx) * cpy - (-acy) * cpx
+
+    if w2 <= d0 and d1 >= d0 and d3 >= d0:
+        len2 = abx * abx + aby * aby
+        t = (d1 / len2) if len2 > d0 else d0
+        if t < d0:
+            t = d0
+        elif t > d1_val:
+            t = d1_val
+        dx = px - (x0 + t * abx)
+        dy = py - (y0 + t * aby)
+        return d1_val - t, t, d0, dx * dx + dy * dy, (w2 == d0)
+
+    if w0 <= d0 and d4 >= d0 and d6 >= d0:
+        len2 = bcx * bcx + bcy * bcy
+        t = (d4 / len2) if len2 > d0 else d0
+        if t < d0:
+            t = d0
+        elif t > d1_val:
+            t = d1_val
+        dx = px - (x1 + t * bcx)
+        dy = py - (y1 + t * bcy)
+        return d0, d1_val - t, t, dx * dx + dy * dy, (w0 == d0)
+
+    if w1 <= d0 and d5 >= d0 and d2 >= d0:
+        len2 = acx * acx + acy * acy
+        t = (d5 / len2) if len2 > d0 else d0
+        if t < d0:
+            t = d0
+        elif t > d1_val:
+            t = d1_val
+        dx = px - (x2 - t * acx)
+        dy = py - (y2 - t * acy)
+        return t, d0, d1_val - t, dx * dx + dy * dy, (w1 == d0)
+
+    if w0 >= d0 and w1 >= d0 and w2 >= d0:
+        denom = w0 + w1 + w2
+        if denom > d0:
+            return w0 / denom, w1 / denom, w2 / denom, d0, True
+
+    best_d2: Optional[Decimal] = None
+    best_l0, best_l1, best_l2 = d1_val, d0, d0
+    for ax_e, ay_e, ex, ey, ia, ib in (
+        (x0, y0, abx, aby, 0, 1),
+        (x1, y1, bcx, bcy, 1, 2),
+        (x2, y2, -acx, -acy, 2, 0),
+    ):
+        len2 = ex * ex + ey * ey
+        t = (((px - ax_e) * ex + (py - ay_e) * ey) / len2) if len2 > d0 else d0
+        if t < d0:
+            t = d0
+        elif t > d1_val:
+            t = d1_val
+        dx = px - (ax_e + t * ex)
+        dy = py - (ay_e + t * ey)
+        d2_e = dx * dx + dy * dy
+        if best_d2 is None or d2_e < best_d2:
+            best_d2 = d2_e
+            if ia == 0 and ib == 1:
+                best_l0, best_l1, best_l2 = d1_val - t, t, d0
+            elif ia == 1 and ib == 2:
+                best_l0, best_l1, best_l2 = d0, d1_val - t, t
+            else:
+                best_l0, best_l1, best_l2 = t, d0, d1_val - t
+    return best_l0, best_l1, best_l2, (best_d2 if best_d2 is not None else d0), False
+
+
+_SteepDecPlane = Tuple[
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+]
 _CoronalTri = Tuple[
     float,
     float,
@@ -1555,6 +1856,413 @@ _CoronalTri = Tuple[
     float,
     Optional[_SteepDecPlane],
 ]
+
+
+def _eval_tri_z_bary(
+    px: float,
+    py: float,
+    tri: _CoronalTri,
+    *,
+    d_pt: Optional[Tuple[Decimal, Decimal]] = None,
+) -> Tuple[float, float, bool]:
+    """Evaluate exact barycentrically clamped elevation on ``tri`` at closest 2D point ``Proj_T(p)``.
+
+    Returns ``(z_clamped, dist_mm, is_inside)``. Guarantees zero out-of-triangle extrapolation.
+    """
+    x0, y0, z0, x1, y1, z1, x2, y2, z2, _h0, _gu, _gv, z_lo, z_hi, steep_dec = tri
+    if steep_dec is not None:
+        with _decimal_localcontext() as ctx:
+            ctx.prec = 50
+            dx0, dy0, dz0, dx1, dy1, dz1, dx2, dy2, dz2, _dgu, _dgv, dz_lo, dz_hi = steep_dec
+            if d_pt is not None:
+                dpx, dpy = d_pt
+            else:
+                dpx, dpy = Decimal(px), Decimal(py)
+            l0, l1, l2, d2, is_in = _project_point_to_ccw_tri_2d_dec(dpx, dpy, dx0, dy0, dx1, dy1, dx2, dy2)
+            z_d = l0 * dz0 + l1 * dz1 + l2 * dz2
+            if z_d < dz_lo:
+                z_d = dz_lo
+            elif z_d > dz_hi:
+                z_d = dz_hi
+            return float(z_d), math.sqrt(max(0.0, float(d2))), is_in
+    l0, l1, l2, d2, is_in = _project_point_to_ccw_tri_2d(px, py, x0, y0, x1, y1, x2, y2)
+    z_val = _clamp_z(l0 * z0 + l1 * z1 + l2 * z2, z_lo, z_hi)
+    return z_val, math.sqrt(max(0.0, d2)), is_in
+
+
+def _tri_strict_contains_disk_2d(
+    px: float,
+    py: float,
+    r: float,
+    tri: _CoronalTri,
+    *,
+    d_pt: Optional[Tuple[Decimal, Decimal]] = None,
+) -> bool:
+    """Return True iff closed disk ``B((px, py), r)`` lies completely inside CCW triangle ``tri``."""
+    x0, y0, _z0, x1, y1, _z1, x2, y2, _z2, _h0, _gu, _gv, _zlo, _zhi, steep_dec = tri
+    if steep_dec is not None:
+        with _decimal_localcontext() as ctx:
+            ctx.prec = 50
+            dx0, dy0, _dz0, dx1, dy1, _dz1, dx2, dy2, _dz2, _dgu, _dgv, _dzlo, _dzhi = steep_dec
+            dpx, dpy = d_pt if d_pt is not None else (Decimal(px), Decimal(py))
+            dr = Decimal(r)
+            d_eps = Decimal("1e-25")
+            for ax, ay, bx, by in ((dx0, dy0, dx1, dy1), (dx1, dy1, dx2, dy2), (dx2, dy2, dx0, dy0)):
+                ex = bx - ax
+                ey = by - ay
+                elen = (ex * ex + ey * ey).sqrt()
+                if elen <= d_eps:
+                    return False
+                s_dist = ((dpx - ax) * (-ey) + (dpy - ay) * ex) / elen
+                if s_dist < dr:
+                    return False
+            return True
+    for ax, ay, bx, by in ((x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)):
+        ex = bx - ax
+        ey = by - ay
+        elen = math.hypot(ex, ey)
+        if elen <= 1e-15:
+            return False
+        s_dist = ((px - ax) * (-ey) + (py - ay) * ex) / elen
+        if s_dist < r:
+            return False
+    return True
+
+
+def _tri_z_range_in_disk_2d(
+    px: float,
+    py: float,
+    r: float,
+    tri: _CoronalTri,
+    *,
+    d_pt: Optional[Tuple[Decimal, Decimal]] = None,
+) -> Optional[Tuple[float, float, Tuple[float, float], Tuple[float, float]]]:
+    """Exact ``(z_min, z_max, q_min_xy, q_max_xy)`` of affine height ``z_T(q)`` on ``B(p, r) ∩ tri``.
+
+    Returns ``None`` when ``dist(p, tri) > r`` (disjoint). Never extrapolates outside ``tri``.
+    """
+    x0, y0, z0, x1, y1, z1, x2, y2, z2, _h0, gu, gv, z_lo, z_hi, steep_dec = tri
+    if steep_dec is not None:
+        with _decimal_localcontext() as ctx:
+            ctx.prec = 50
+            dx0, dy0, dz0, dx1, dy1, dz1, dx2, dy2, dz2, dgu, dgv, dz_lo, dz_hi = steep_dec
+            dpx, dpy = d_pt if d_pt is not None else (Decimal(px), Decimal(py))
+            dr = Decimal(max(0.0, r))
+            d0 = Decimal(0)
+            d1 = Decimal(1)
+            l0, l1, l2, d2, is_in = _project_point_to_ccw_tri_2d_dec(dpx, dpy, dx0, dy0, dx1, dy1, dx2, dy2)
+            r_lim = dr * (d1 + Decimal("1e-12"))
+            if d2 > r_lim * r_lim:
+                return None
+            q0x = l0 * dx0 + l1 * dx1 + l2 * dx2
+            q0y = l0 * dy0 + l1 * dy1 + l2 * dy2
+            z0_v = l0 * dz0 + l1 * dz1 + l2 * dz2
+            if z0_v < dz_lo:
+                z0_v = dz_lo
+            elif z0_v > dz_hi:
+                z0_v = dz_hi
+            if dr <= d0:
+                q0f = (float(q0x), float(q0y))
+                zv = float(z0_v)
+                return zv, zv, q0f, q0f
+            g_norm_d = (dgu * dgu + dgv * dgv).sqrt()
+            if is_in and _tri_strict_contains_disk_2d(px, py, r, tri, d_pt=(dpx, dpy)):
+                if g_norm_d > Decimal("1e-25"):
+                    ux = dgu / g_norm_d
+                    uy = dgv / g_norm_d
+                    z_mn = z0_v - g_norm_d * dr
+                    z_mx = z0_v + g_norm_d * dr
+                    if z_mn < dz_lo:
+                        z_mn = dz_lo
+                    if z_mx > dz_hi:
+                        z_mx = dz_hi
+                    return (
+                        float(z_mn),
+                        float(z_mx),
+                        (float(dpx - dr * ux), float(dpy - dr * uy)),
+                        (float(dpx + dr * ux), float(dpy + dr * uy)),
+                    )
+                pf = (float(dpx), float(dpy))
+                zv = float(z0_v)
+                return zv, zv, pf, pf
+
+            cands_d: List[Tuple[Decimal, Decimal, Decimal]] = [(z0_v, q0x, q0y)]
+            r2 = r_lim * r_lim
+            for vx, vy, vz in ((dx0, dy0, dz0), (dx1, dy1, dz1), (dx2, dy2, dz2)):
+                ddx = vx - dpx
+                ddy = vy - dpy
+                if ddx * ddx + ddy * ddy <= r2:
+                    cands_d.append((vz, vx, vy))
+            for ax, ay, az, bx, by, bz in (
+                (dx0, dy0, dz0, dx1, dy1, dz1),
+                (dx1, dy1, dz1, dx2, dy2, dz2),
+                (dx2, dy2, dz2, dx0, dy0, dz0),
+            ):
+                ex = bx - ax
+                ey = by - ay
+                a_e = ex * ex + ey * ey
+                if a_e <= Decimal("1e-50"):
+                    continue
+                elen = a_e.sqrt()
+                rax = ax - dpx
+                ray = ay - dpy
+                t_cl = -(rax * ex + ray * ey) / a_e
+                d_perp = abs(rax * ey - ray * ex) / elen
+                if d_perp <= r_lim:
+                    disc = (dr - d_perp) * (dr + d_perp)
+                    dt = (disc.sqrt() / elen) if disc > d0 else d0
+                    for tc in (t_cl - dt, t_cl + dt):
+                        if -Decimal("1e-12") <= tc <= d1 + Decimal("1e-12"):
+                            t_use = d0 if tc < d0 else (d1 if tc > d1 else tc)
+                            qx = ax + t_use * ex
+                            qy = ay + t_use * ey
+                            qz = (d1 - t_use) * az + t_use * bz
+                            cands_d.append((qz, qx, qy))
+            if g_norm_d > Decimal("1e-25"):
+                ux = dgu / g_norm_d
+                uy = dgv / g_norm_d
+                for sgn in (-d1, d1):
+                    qx = dpx + sgn * dr * ux
+                    qy = dpy + sgn * dr * uy
+                    ql0, ql1, ql2, _qd2, q_in = _project_point_to_ccw_tri_2d_dec(
+                        qx, qy, dx0, dy0, dx1, dy1, dx2, dy2
+                    )
+                    if q_in:
+                        qz = ql0 * dz0 + ql1 * dz1 + ql2 * dz2
+                        if qz < dz_lo:
+                            qz = dz_lo
+                        elif qz > dz_hi:
+                            qz = dz_hi
+                        cands_d.append((qz, qx, qy))
+            mn_item = min(cands_d, key=lambda it: it[0])
+            mx_item = max(cands_d, key=lambda it: it[0])
+            return (
+                float(mn_item[0]),
+                float(mx_item[0]),
+                (float(mn_item[1]), float(mn_item[2])),
+                (float(mx_item[1]), float(mx_item[2])),
+            )
+
+    r_pos = max(0.0, r)
+    l0, l1, l2, d2, is_in = _project_point_to_ccw_tri_2d(px, py, x0, y0, x1, y1, x2, y2)
+    r_lim = r_pos * (1.0 + 1e-12)
+    if d2 > r_lim * r_lim:
+        return None
+    q0x = l0 * x0 + l1 * x1 + l2 * x2
+    q0y = l0 * y0 + l1 * y1 + l2 * y2
+    z0_v = _clamp_z(l0 * z0 + l1 * z1 + l2 * z2, z_lo, z_hi)
+    if r_pos <= 0.0:
+        return z0_v, z0_v, (q0x, q0y), (q0x, q0y)
+    g_norm = math.hypot(gu, gv)
+    if is_in and _tri_strict_contains_disk_2d(px, py, r_pos, tri):
+        if g_norm > 1e-15:
+            ux = gu / g_norm
+            uy = gv / g_norm
+            return (
+                _clamp_z(z0_v - g_norm * r_pos, z_lo, z_hi),
+                _clamp_z(z0_v + g_norm * r_pos, z_lo, z_hi),
+                (px - r_pos * ux, py - r_pos * uy),
+                (px + r_pos * ux, py + r_pos * uy),
+            )
+        return z0_v, z0_v, (px, py), (px, py)
+
+    cands: List[Tuple[float, float, float]] = [(z0_v, q0x, q0y)]
+    r2 = r_lim * r_lim
+    for vx, vy, vz in ((x0, y0, z0), (x1, y1, z1), (x2, y2, z2)):
+        ddx = vx - px
+        ddy = vy - py
+        if ddx * ddx + ddy * ddy <= r2:
+            cands.append((vz, vx, vy))
+    for ax, ay, az, bx, by, bz in (
+        (x0, y0, z0, x1, y1, z1),
+        (x1, y1, z1, x2, y2, z2),
+        (x2, y2, z2, x0, y0, z0),
+    ):
+        ex = bx - ax
+        ey = by - ay
+        a_e = ex * ex + ey * ey
+        if a_e <= 1e-24:
+            continue
+        elen = math.sqrt(a_e)
+        rax = ax - px
+        ray = ay - py
+        t_cl = -(rax * ex + ray * ey) / a_e
+        d_perp = abs(rax * ey - ray * ex) / elen
+        if d_perp <= r_lim:
+            disc = (r_pos - d_perp) * (r_pos + d_perp)
+            dt = (math.sqrt(disc) / elen) if disc > 0.0 else 0.0
+            for tc in (t_cl - dt, t_cl + dt):
+                if -1e-12 <= tc <= 1.0 + 1e-12:
+                    t_use = 0.0 if tc < 0.0 else (1.0 if tc > 1.0 else tc)
+                    qx = ax + t_use * ex
+                    qy = ay + t_use * ey
+                    qz = _clamp_z((1.0 - t_use) * az + t_use * bz, z_lo, z_hi)
+                    cands.append((qz, qx, qy))
+    if g_norm > 1e-15:
+        ux = gu / g_norm
+        uy = gv / g_norm
+        for sgn in (-1.0, 1.0):
+            qx = px + sgn * r_pos * ux
+            qy = py + sgn * r_pos * uy
+            ql0, ql1, ql2, _qd2, q_in = _project_point_to_ccw_tri_2d(qx, qy, x0, y0, x1, y1, x2, y2)
+            if q_in:
+                qz = _clamp_z(ql0 * z0 + ql1 * z1 + ql2 * z2, z_lo, z_hi)
+                cands.append((qz, qx, qy))
+    mn_item = min(cands, key=lambda it: it[0])
+    mx_item = max(cands, key=lambda it: it[0])
+    return mn_item[0], mx_item[0], (mn_item[1], mn_item[2]), (mx_item[1], mx_item[2])
+
+
+def _point_env_z_bounds(
+    px: float,
+    py: float,
+    best_ti: int,
+    z_nom: float,
+    pos_unc: float,
+    cand_tis: List[int],
+    coronal_tris: List[_CoronalTri],
+    tri_aabbs: Tuple[List[float], List[float], List[float], List[float]],
+    *,
+    d_pt: Optional[Tuple[Decimal, Decimal]] = None,
+    zone1_tis: Optional[Set[int]] = None,
+    uncertain_tis: Optional[Set[int]] = None,
+) -> Tuple[float, float, bool]:
+    """Certified ``(z_env_lo, z_env_hi, winner_certified)`` over ``B((px, py), pos_unc)``.
+
+    Never extrapolates out of any triangle; propagates boundary-crossing and near-tangent
+    triangle transitions so steep cliffs and edge-inclusion switches cannot silently flip verdicts.
+    """
+    if pos_unc <= 0.0:
+        return z_nom, z_nom, True
+
+    tri_u_min, tri_u_max, tri_v_min, tri_v_max = tri_aabbs
+    win_tri = coronal_tris[best_ti]
+    win_uncertain = (uncertain_tis is not None) and (best_ti in uncertain_tis)
+    win_rng = _tri_z_range_in_disk_2d(px, py, pos_unc, win_tri, d_pt=d_pt)
+    z_lo = min(z_nom, win_rng[0]) if win_rng is not None else z_nom
+    z_hi = max(z_nom, win_rng[1]) if win_rng is not None else z_nom
+    pad_q = pos_unc * (1.0 + 1e-6) + 1e-12
+
+    # Fast path: certified winner completely contains B(p, pos_unc).
+    if (not win_uncertain) and _tri_strict_contains_disk_2d(px, py, pos_unc, win_tri, d_pt=d_pt):
+        for ti in cand_tis:
+            if ti == best_ti:
+                continue
+            if zone1_tis is not None and ti in zone1_tis:
+                continue
+            if (
+                tri_u_max[ti] < px - pad_q
+                or tri_u_min[ti] > px + pad_q
+                or tri_v_max[ti] < py - pad_q
+                or tri_v_min[ti] > py + pad_q
+            ):
+                continue
+            if coronal_tris[ti][13] <= z_hi:
+                continue
+            rng_j = _tri_z_range_in_disk_2d(px, py, pos_unc, coronal_tris[ti], d_pt=d_pt)
+            if rng_j is not None and rng_j[1] > z_hi:
+                z_hi = rng_j[1]
+        return z_lo, z_hi, True
+
+    # Boundary or uncertain-winner path: gather every candidate triangle intersecting B(p, pos_unc).
+    active_hits: List[Tuple[int, Tuple[float, float, Tuple[float, float], Tuple[float, float]]]] = []
+    z1_hits: List[Tuple[int, Tuple[float, float, Tuple[float, float], Tuple[float, float]]]] = []
+    for ti in cand_tis:
+        if (
+            tri_u_max[ti] < px - pad_q
+            or tri_u_min[ti] > px + pad_q
+            or tri_v_max[ti] < py - pad_q
+            or tri_v_min[ti] > py + pad_q
+        ):
+            continue
+        rng_j = (
+            win_rng
+            if ti == best_ti
+            else _tri_z_range_in_disk_2d(px, py, pos_unc, coronal_tris[ti], d_pt=d_pt)
+        )
+        if rng_j is None:
+            continue
+        if zone1_tis is not None and ti in zone1_tis:
+            z1_hits.append((ti, rng_j))
+        else:
+            active_hits.append((ti, rng_j))
+            if rng_j[1] > z_hi:
+                z_hi = rng_j[1]
+
+    # Check if any certified triangle completely covers B(p, pos_unc).
+    cert_full_lo: Optional[float] = None
+    for ti, rng_j in active_hits:
+        if uncertain_tis is not None and ti in uncertain_tis:
+            continue
+        if _tri_strict_contains_disk_2d(px, py, pos_unc, coronal_tris[ti], d_pt=d_pt):
+            if cert_full_lo is None or rng_j[0] > cert_full_lo:
+                cert_full_lo = rng_j[0]
+    if cert_full_lo is not None:
+        return cert_full_lo, z_hi, True
+
+    # Otherwise B(p, pos_unc) exits individual certified triangles: probe boundary/extremal points.
+    all_hits = active_hits + z1_hits
+    probe_pts: List[Tuple[float, float, int, float]] = []
+    for ti, rng_j in all_hits:
+        probe_pts.append((rng_j[2][0], rng_j[2][1], ti, rng_j[0]))
+        probe_pts.append((rng_j[3][0], rng_j[3][1], ti, rng_j[1]))
+
+    # Add outward edge-exit points for every edge of win_tri within pos_unc of p.
+    wx0, wy0, _wz0, wx1, wy1, _wz1, wx2, wy2, _wz2 = win_tri[:9]
+    for ax, ay, bx, by in ((wx0, wy0, wx1, wy1), (wx1, wy1, wx2, wy2), (wx2, wy2, wx0, wy0)):
+        ex = bx - ax
+        ey = by - ay
+        elen = math.hypot(ex, ey)
+        if elen <= 1e-15:
+            continue
+        nx = -ey / elen
+        ny = ex / elen
+        s_d = (px - ax) * nx + (py - ay) * ny
+        if s_d < pos_unc:
+            probe_pts.append((px - pos_unc * nx, py - pos_unc * ny, -1, 0.0))
+
+    for qx, qy, src_ti, src_z in probe_pts:
+        cert_z = -math.inf
+        any_cert = False
+        any_z = -math.inf
+        any_cov = False
+        for ti, _rng_j in all_hits:
+            is_z1 = zone1_tis is not None and ti in zone1_tis
+            is_unc = uncertain_tis is not None and ti in uncertain_tis
+            if ti == src_ti:
+                z_q = src_z
+                cov_q = True
+            else:
+                z_q, d_q, in_q = _eval_tri_z_bary(qx, qy, coronal_tris[ti])
+                cov_q = in_q or (d_q <= 1e-14)
+            if not cov_q:
+                continue
+            if (not is_z1) and (not is_unc):
+                if (not any_cert) or (z_q > cert_z):
+                    any_cert = True
+                    cert_z = z_q
+            if (not any_cov) or (z_q > any_z):
+                any_cov = True
+                any_z = z_q
+        if any_cert:
+            if cert_z < z_lo:
+                z_lo = cert_z
+        elif any_cov:
+            if any_z < z_lo:
+                z_lo = any_z
+            if any_z > z_hi:
+                z_hi = any_z
+
+    winner_certified = not win_uncertain
+    if win_uncertain:
+        for ti, _rng_j in active_hits:
+            if uncertain_tis is not None and ti in uncertain_tis:
+                continue
+            _zp, dp, inp = _eval_tri_z_bary(px, py, coronal_tris[ti], d_pt=d_pt)
+            if inp or dp <= 1e-14:
+                winner_certified = True
+                break
+    return z_lo, z_hi, winner_certified
 
 
 def _proj_world_pt_dec(
@@ -1710,10 +2418,114 @@ def _prepare_coronal_surface_triangles(
                     if math.isfinite(gu_d) and math.isfinite(gv_d) and math.isfinite(h0_d):
                         gu, gv, h0 = gu_d, gv_d, h0_d
                         z_lo, z_hi = float(dz_lo_d), float(dz_hi_d)
-                        steep_dec = (dx0, dy0, dz0_d, dgu, dgv, dz_lo_d, dz_hi_d)
+                        steep_dec = (
+                            dx0,
+                            dy0,
+                            dz0_d,
+                            dx1,
+                            dy1,
+                            dz1_d,
+                            dx2,
+                            dy2,
+                            dz2_d,
+                            dgu,
+                            dgv,
+                            dz_lo_d,
+                            dz_hi_d,
+                        )
 
         tris.append((x0, y0, z0, x1, y1, z1, x2, y2, z2, h0, gu, gv, z_lo, z_hi, steep_dec))
     return tris
+
+
+def _voronoi_split_segment_t_2d(
+    t0: float,
+    t1: float,
+    ax: float,
+    ay: float,
+    du: float,
+    dv: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> List[float]:
+    """Return sorted breakpoints in ``[t0, t1]`` where ``p(t) = A + t*(B-A)`` crosses the
+    3 edge lines or 6 vertex-edge Voronoi normal lines of CCW triangle ``(V0, V1, V2)``.
+
+    On every resulting sub-interval ``[ca, cb]``, ``p(t) -> Proj_T(p(t))`` lies inside a single
+    Voronoi region, so ``t -> z_T(Proj_T(p(t)))`` is strictly affine with zero extrapolation.
+    """
+    cuts: List[float] = [t0, t1]
+    eps_t = 1e-13
+    for p0x, p0y, p1x, p1y in ((x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)):
+        ex = p1x - p0x
+        ey = p1y - p0y
+        # Edge line: (p(t) - p0) x e = 0  <=>  (p(t) - p0) . (-ey, ex) = 0
+        denom_e = du * (-ey) + dv * ex
+        if abs(denom_e) > 1e-18:
+            tc = -((ax - p0x) * (-ey) + (ay - p0y) * ex) / denom_e
+            if t0 + eps_t < tc < t1 - eps_t:
+                cuts.append(tc)
+        # Vertex-edge normal lines at p0 and p1: (p(t) - pk) . (ex, ey) = 0
+        denom_n = du * ex + dv * ey
+        if abs(denom_n) > 1e-18:
+            for pkx, pky in ((p0x, p0y), (p1x, p1y)):
+                tc = -((ax - pkx) * ex + (ay - pky) * ey) / denom_n
+                if t0 + eps_t < tc < t1 - eps_t:
+                    cuts.append(tc)
+    cuts.sort()
+    out: List[float] = [cuts[0]]
+    for c in cuts[1:]:
+        if c - out[-1] > eps_t:
+            out.append(c)
+    if out[-1] < t1:
+        out[-1] = t1
+    return out
+
+
+def _voronoi_split_segment_t_dec(
+    t0: Decimal,
+    t1: Decimal,
+    d_ax: Decimal,
+    d_ay: Decimal,
+    d_du: Decimal,
+    d_dv: Decimal,
+    dx0: Decimal,
+    dy0: Decimal,
+    dx1: Decimal,
+    dy1: Decimal,
+    dx2: Decimal,
+    dy2: Decimal,
+) -> List[Decimal]:
+    """50-digit Decimal Voronoi breakpoints in ``[t0, t1]`` for a steep triangle."""
+    cuts: List[Decimal] = [t0, t1]
+    eps_t = Decimal("1e-14")
+    eps_d = Decimal("1e-30")
+    for p0x, p0y, p1x, p1y in ((dx0, dy0, dx1, dy1), (dx1, dy1, dx2, dy2), (dx2, dy2, dx0, dy0)):
+        ex = p1x - p0x
+        ey = p1y - p0y
+        denom_e = d_du * (-ey) + d_dv * ex
+        if abs(denom_e) > eps_d:
+            tc = -((d_ax - p0x) * (-ey) + (d_ay - p0y) * ex) / denom_e
+            if t0 + eps_t < tc < t1 - eps_t:
+                cuts.append(tc)
+        denom_n = d_du * ex + d_dv * ey
+        if abs(denom_n) > eps_d:
+            for pkx, pky in ((p0x, p0y), (p1x, p1y)):
+                tc = -((d_ax - pkx) * ex + (d_ay - pky) * ey) / denom_n
+                if t0 + eps_t < tc < t1 - eps_t:
+                    cuts.append(tc)
+    cuts.sort()
+    out: List[Decimal] = [cuts[0]]
+    for c in cuts[1:]:
+        if c - out[-1] > eps_t:
+            out.append(c)
+    if out[-1] < t1:
+        out[-1] = t1
+    return out
 
 
 def _evaluate_polyline_margin_elevation(
@@ -1729,11 +2541,10 @@ def _evaluate_polyline_margin_elevation(
     v_hat: Optional[np.ndarray] = None,
     w_arr: Optional[np.ndarray] = None,
 ) -> Tuple[float, float, float, float, float, float, float, float]:
-    """Exact continuous segment-to-surface elevation evaluation with 1D coronal upper envelope
-    and certified interval conditioning bounds.
+    """Exact continuous segment-to-surface elevation evaluation with 1D coronal upper envelope,
+    exact 2D barycentric closest-point clamping (zero out-of-triangle extrapolation across slanted
+    steep edges), and certified boundary-transition conditioning bounds.
 
-    Every triangle plane evaluation is strictly clamped to ``[min(z0, z1, z2), max(z0, z1, z2)]``
-    so edge-tolerance clipping can never extrapolate above or below the triangle vertices.
     Returns ``(coverage_fraction, max_sub, max_sup, mean_signed_depth, sub_lo, sub_hi, sup_lo, sup_hi)``.
     """
     covered_len = 0.0
@@ -1754,6 +2565,7 @@ def _evaluate_polyline_margin_elevation(
     tri_u_max = [max(t[0], t[3], t[6]) for t in coronal_tris]
     tri_v_min = [min(t[1], t[4], t[7]) for t in coronal_tris]
     tri_v_max = [max(t[1], t[4], t[7]) for t in coronal_tris]
+    tri_aabbs = (tri_u_min, tri_u_max, tri_v_min, tri_v_max)
 
     have_world_margin = (
         margin_world is not None
@@ -1764,120 +2576,194 @@ def _evaluate_polyline_margin_elevation(
     )
     d_margin_uvz: Optional[List[Tuple[Decimal, Decimal, Decimal]]] = None
 
+    def _get_d_seg_uv(i_a: int, i_b: int, ax_f: float, ay_f: float, bx_f: float, by_f: float) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
+        nonlocal d_margin_uvz
+        if have_world_margin:
+            if d_margin_uvz is None:
+                assert margin_world is not None and plat is not None
+                assert u_hat is not None and v_hat is not None and w_arr is not None
+                d_plat = (Decimal(plat[0]), Decimal(plat[1]), Decimal(plat[2]))
+                d_uh = (Decimal(float(u_hat[0])), Decimal(float(u_hat[1])), Decimal(float(u_hat[2])))
+                d_vh = (Decimal(float(v_hat[0])), Decimal(float(v_hat[1])), Decimal(float(v_hat[2])))
+                d_wh = (Decimal(float(w_arr[0])), Decimal(float(w_arr[1])), Decimal(float(w_arr[2])))
+                d_margin_uvz = [_proj_world_pt_dec(pt_w, d_plat, d_uh, d_vh, d_wh) for pt_w in margin_world]
+            d_ax_v, d_ay_v, _ = d_margin_uvz[i_a]
+            d_bx_v, d_by_v, _ = d_margin_uvz[i_b]
+            return d_ax_v, d_ay_v, d_bx_v, d_by_v
+        return Decimal(ax_f), Decimal(ay_f), Decimal(bx_f), Decimal(by_f)
+
+    seg_pad = max(1e-9, 4.0 * pos_unc)
+    vtx_near_r = max(_CLIP_TOL_MM, pos_unc) * (1.0 + 1e-6)
+    vtx_near_r2 = vtx_near_r * vtx_near_r
+
     for idx_a, idx_b, seg_len in segs:
         ax, ay, az = float(uvz[idx_a, 0]), float(uvz[idx_a, 1]), float(uvz[idx_a, 2])
         bx, by, bz = float(uvz[idx_b, 0]), float(uvz[idx_b, 1]), float(uvz[idx_b, 2])
         su_min, su_max = (ax, bx) if ax <= bx else (bx, ax)
         sv_min, sv_max = (ay, by) if ay <= by else (by, ay)
 
-        # Collect (t0, t1, t_ref, z_ref, b_lin, z_lo, z_hi, g_norm) where z_T(t) = clamp(z_ref + b_lin*(t - t_ref), z_lo, z_hi).
-        pieces: List[Tuple[float, float, float, float, float, float, float, float]] = []
-        point_hits: List[Tuple[float, float, float, float, float, float]] = []
+        # Each piece is (t0, t1, t_ref, z_ref, b_lin, z_lo_p, z_hi_p, ti, is_strict_in)
+        # where z_T(Proj_T(p(t))) is strictly affine on [t0, t1] with zero extrapolation.
+        pieces: List[Tuple[float, float, float, float, float, float, float, int, bool]] = []
+        point_hits: List[Tuple[float, float, int]] = []
+        extra_seg_bps: List[float] = []
+        seg_cands: List[int] = []
+        seg_has_steep = False
         du = bx - ax
         dv = by - ay
         dz_m = bz - az
+        seg_len2 = du * du + dv * dv
 
         for ti in range(n_t):
             if (
-                tri_u_max[ti] < su_min - 1e-9
-                or tri_u_min[ti] > su_max + 1e-9
-                or tri_v_max[ti] < sv_min - 1e-9
-                or tri_v_min[ti] > sv_max + 1e-9
+                tri_u_max[ti] < su_min - seg_pad
+                or tri_u_min[ti] > su_max + seg_pad
+                or tri_v_max[ti] < sv_min - seg_pad
+                or tri_v_min[ti] > sv_max + seg_pad
             ):
                 continue
-            x0, y0, z0, x1, y1, _z1, x2, y2, _z2, _h0, gu, gv, z_lo, z_hi, steep_dec = coronal_tris[ti]
-            clipped = _clip_segment_to_ccw_tri_2d(ax, ay, bx, by, x0, y0, x1, y1, x2, y2)
-            if clipped is None:
-                continue
-            t0, t1 = clipped
-            t_ref = 0.5 * (t0 + t1)
-            g_norm = math.hypot(gu, gv)
+            seg_cands.append(ti)
+            tri = coronal_tris[ti]
+            x0, y0, z0, x1, y1, z1, x2, y2, z2, _h0, _gu, _gv, _zlo, _zhi, steep_dec = tri
+
+            # Add closest-approach parameters for triangle vertices within pos_unc of segment A->B.
+            if seg_len2 > 1e-24 and pos_unc > 0.0:
+                for vx, vy in ((x0, y0), (x1, y1), (x2, y2)):
+                    tv = ((vx - ax) * du + (vy - ay) * dv) / seg_len2
+                    if 1e-12 < tv < 1.0 - 1e-12:
+                        dxv = vx - (ax + tv * du)
+                        dyv = vy - (ay + tv * dv)
+                        if dxv * dxv + dyv * dyv <= vtx_near_r2:
+                            extra_seg_bps.append(tv)
+
             if steep_dec is not None:
+                seg_has_steep = True
                 with _decimal_localcontext() as ctx:
                     ctx.prec = 50
-                    if have_world_margin:
-                        if d_margin_uvz is None:
-                            assert margin_world is not None and plat is not None
-                            assert u_hat is not None and v_hat is not None and w_arr is not None
-                            d_plat = (Decimal(plat[0]), Decimal(plat[1]), Decimal(plat[2]))
-                            d_uh = (Decimal(float(u_hat[0])), Decimal(float(u_hat[1])), Decimal(float(u_hat[2])))
-                            d_vh = (Decimal(float(v_hat[0])), Decimal(float(v_hat[1])), Decimal(float(v_hat[2])))
-                            d_wh = (Decimal(float(w_arr[0])), Decimal(float(w_arr[1])), Decimal(float(w_arr[2])))
-                            d_margin_uvz = [
-                                _proj_world_pt_dec(pt_w, d_plat, d_uh, d_vh, d_wh) for pt_w in margin_world
-                            ]
-                        d_ax, d_ay, _d_az = d_margin_uvz[idx_a]
-                        d_bx, d_by, _d_bz = d_margin_uvz[idx_b]
-                    else:
-                        d_ax, d_ay = Decimal(ax), Decimal(ay)
-                        d_bx, d_by = Decimal(bx), Decimal(by)
+                    d_ax, d_ay, d_bx, d_by = _get_d_seg_uv(idx_a, idx_b, ax, ay, bx, by)
+                    dx0, dy0, dz0_d, dx1, dy1, dz1_d, dx2, dy2, dz2_d, _dgu, _dgv, dz_lo_d, dz_hi_d = steep_dec
+                    clipped_d = _clip_segment_to_ccw_tri_2d_dec(
+                        d_ax, d_ay, d_bx, d_by, dx0, dy0, dx1, dy1, dx2, dy2, tol_mm=_CLIP_TOL_MM
+                    )
+                    if clipped_d is None:
+                        continue
+                    t0_d, t1_d = clipped_d
                     d_du = d_bx - d_ax
                     d_dv = d_by - d_ay
-                    d_tref = Decimal(t_ref)
-                    d_uref = d_ax + d_tref * d_du
-                    d_vref = d_ay + d_tref * d_dv
-                    dx0, dy0, dz0_d, dgu, dgv, _dzlo_d, _dzhi_d = steep_dec
-                    z_ref = float(dz0_d + dgu * (d_uref - dx0) + dgv * (d_vref - dy0))
-                    b_lin = float(dgu * d_du + dgv * d_dv)
+                    if float(t1_d - t0_d) <= 1e-12:
+                        tm_d = (t0_d + t1_d) * Decimal("0.5")
+                        dpx = d_ax + tm_d * d_du
+                        dpy = d_ay + tm_d * d_dv
+                        l0, l1, l2, _d2, is_in_p = _project_point_to_ccw_tri_2d_dec(
+                            dpx, dpy, dx0, dy0, dx1, dy1, dx2, dy2
+                        )
+                        if is_in_p:
+                            zp_d = l0 * dz0_d + l1 * dz1_d + l2 * dz2_d
+                            if zp_d < dz_lo_d:
+                                zp_d = dz_lo_d
+                            elif zp_d > dz_hi_d:
+                                zp_d = dz_hi_d
+                            tm_f = float(tm_d)
+                            point_hits.append((tm_f, float(zp_d), ti))
+                            extra_seg_bps.append(tm_f)
+                    else:
+                        cuts_d = _voronoi_split_segment_t_dec(
+                            t0_d, t1_d, d_ax, d_ay, d_du, d_dv, dx0, dy0, dx1, dy1, dx2, dy2
+                        )
+                        for ci in range(len(cuts_d) - 1):
+                            ca_d, cb_d = cuts_d[ci], cuts_d[ci + 1]
+                            dt_f = float(cb_d - ca_d)
+                            if dt_f <= 1e-12:
+                                continue
+                            cm_d = (ca_d + cb_d) * Decimal("0.5")
+                            la0, la1, la2, _da2, _ina = _project_point_to_ccw_tri_2d_dec(
+                                d_ax + ca_d * d_du, d_ay + ca_d * d_dv, dx0, dy0, dx1, dy1, dx2, dy2
+                            )
+                            lb0, lb1, lb2, _db2, _inb = _project_point_to_ccw_tri_2d_dec(
+                                d_ax + cb_d * d_du, d_ay + cb_d * d_dv, dx0, dy0, dx1, dy1, dx2, dy2
+                            )
+                            _lm0, _lm1, _lm2, _dm2, in_m = _project_point_to_ccw_tri_2d_dec(
+                                d_ax + cm_d * d_du, d_ay + cm_d * d_dv, dx0, dy0, dx1, dy1, dx2, dy2
+                            )
+                            za_d = la0 * dz0_d + la1 * dz1_d + la2 * dz2_d
+                            zb_d = lb0 * dz0_d + lb1 * dz1_d + lb2 * dz2_d
+                            if za_d < dz_lo_d:
+                                za_d = dz_lo_d
+                            elif za_d > dz_hi_d:
+                                za_d = dz_hi_d
+                            if zb_d < dz_lo_d:
+                                zb_d = dz_lo_d
+                            elif zb_d > dz_hi_d:
+                                zb_d = dz_hi_d
+                            za_f = float(za_d)
+                            zb_f = float(zb_d)
+                            ca_f = float(ca_d)
+                            cb_f = float(cb_d)
+                            cm_f = 0.5 * (ca_f + cb_f)
+                            z_ref_f = 0.5 * (za_f + zb_f)
+                            b_lin_f = float((zb_d - za_d) / (cb_d - ca_d))
+                            pieces.append(
+                                (
+                                    ca_f,
+                                    cb_f,
+                                    cm_f,
+                                    z_ref_f,
+                                    b_lin_f,
+                                    min(za_f, zb_f),
+                                    max(za_f, zb_f),
+                                    ti,
+                                    in_m,
+                                )
+                            )
             else:
-                u_ref = ax + t_ref * du
-                v_ref = ay + t_ref * dv
-                z_ref = z0 + gu * (u_ref - x0) + gv * (v_ref - y0)
-                b_lin = gu * du + gv * dv
-            if t1 - t0 <= 1e-12:
-                point_hits.append((t_ref, _clamp_z(z_ref, z_lo, z_hi), z_ref, z_lo, z_hi, g_norm))
-            else:
-                zt0 = z_ref + b_lin * (t0 - t_ref)
-                zt1 = z_ref + b_lin * (t1 - t_ref)
-                e_chk = (1.0 + g_norm) * pos_unc
-                if z_lo <= zt0 <= z_hi and z_lo <= zt1 <= z_hi:
-                    pieces.append((t0, t1, t_ref, z_ref, b_lin, z_lo, z_hi, g_norm))
-                elif zt0 >= z_hi and zt1 >= z_hi:
-                    g_eff = 0.0 if (zt0 >= z_hi + e_chk and zt1 >= z_hi + e_chk) else g_norm
-                    pieces.append((t0, t1, t_ref, z_hi, 0.0, z_lo, z_hi, g_eff))
-                elif zt0 <= z_lo and zt1 <= z_lo:
-                    g_eff = 0.0 if (zt0 <= z_lo - e_chk and zt1 <= z_lo - e_chk) else g_norm
-                    pieces.append((t0, t1, t_ref, z_lo, 0.0, z_lo, z_hi, g_eff))
+                clipped = _clip_segment_to_ccw_tri_2d(ax, ay, bx, by, x0, y0, x1, y1, x2, y2, tol_mm=_CLIP_TOL_MM)
+                if clipped is None:
+                    continue
+                t0, t1 = clipped
+                if t1 - t0 <= 1e-12:
+                    t_ref = 0.5 * (t0 + t1)
+                    zp, _dp, is_in_p = _eval_tri_z_bary(ax + t_ref * du, ay + t_ref * dv, tri)
+                    if is_in_p:
+                        point_hits.append((t_ref, zp, ti))
+                        extra_seg_bps.append(t_ref)
                 else:
-                    t_cuts = [t0, t1]
-                    if abs(b_lin) > 1e-18:
-                        for zbnd in (z_lo, z_hi):
-                            tc = t_ref + (zbnd - z_ref) / b_lin
-                            if t0 + 1e-14 < tc < t1 - 1e-14:
-                                t_cuts.append(tc)
-                    t_cuts.sort()
-                    for ci in range(len(t_cuts) - 1):
-                        ca, cb = t_cuts[ci], t_cuts[ci + 1]
-                        if cb - ca <= 1e-13:
+                    cuts = _voronoi_split_segment_t_2d(t0, t1, ax, ay, du, dv, x0, y0, x1, y1, x2, y2)
+                    for ci in range(len(cuts) - 1):
+                        ca, cb = cuts[ci], cuts[ci + 1]
+                        dt_c = cb - ca
+                        if dt_c <= 1e-12:
                             continue
                         cm = 0.5 * (ca + cb)
-                        zm = z_ref + b_lin * (cm - t_ref)
-                        if zm >= z_hi:
-                            z_ca = z_ref + b_lin * (ca - t_ref)
-                            z_cb = z_ref + b_lin * (cb - t_ref)
-                            g_eff = 0.0 if (z_ca >= z_hi + e_chk and z_cb >= z_hi + e_chk) else g_norm
-                            pieces.append((ca, cb, cm, z_hi, 0.0, z_lo, z_hi, g_eff))
-                        elif zm <= z_lo:
-                            z_ca = z_ref + b_lin * (ca - t_ref)
-                            z_cb = z_ref + b_lin * (cb - t_ref)
-                            g_eff = 0.0 if (z_ca <= z_lo - e_chk and z_cb <= z_lo - e_chk) else g_norm
-                            pieces.append((ca, cb, cm, z_lo, 0.0, z_lo, z_hi, g_eff))
-                        else:
-                            pieces.append((ca, cb, t_ref, z_ref, b_lin, z_lo, z_hi, g_norm))
+                        za_f, _da, _ina = _eval_tri_z_bary(ax + ca * du, ay + ca * dv, tri)
+                        zb_f, _db, _inb = _eval_tri_z_bary(ax + cb * du, ay + cb * dv, tri)
+                        _zm_f, _dm, in_m = _eval_tri_z_bary(ax + cm * du, ay + cm * dv, tri)
+                        pieces.append(
+                            (
+                                ca,
+                                cb,
+                                cm,
+                                0.5 * (za_f + zb_f),
+                                (zb_f - za_f) / dt_c,
+                                min(za_f, zb_f),
+                                max(za_f, zb_f),
+                                ti,
+                                in_m,
+                            )
+                        )
 
         if not pieces:
             continue
 
-        # Collect exact breakpoints (endpoints + pairwise line intersections on overlapping intervals).
-        raw_bps: List[float] = []
-        for t0, t1, _tr, _zr, _bl, _zlo, _zhi, _gn in pieces:
+        # Collect exact breakpoints (endpoints + nearby vertices + pairwise line intersections).
+        raw_bps: List[float] = list(extra_seg_bps)
+        for t0, t1, _tr, _zr, _bl, _zlo, _zhi, _ti, _sin in pieces:
             raw_bps.append(t0)
             raw_bps.append(t1)
         m_p = len(pieces)
         for i in range(m_p):
-            t0i, t1i, tri_ref, zri, bi, _zli, _zhi, _gi = pieces[i]
+            t0i, t1i, tri_ref, zri, bi, _zli, _zhi, _tii, _sini = pieces[i]
             for j in range(i + 1, m_p):
-                t0j, t1j, trj_ref, zrj, bj, _zlj, _zhj, _gj = pieces[j]
+                t0j, t1j, trj_ref, zrj, bj, _zlj, _zhj, _tij, _sinj = pieces[j]
                 lo = t0i if t0i >= t0j else t0j
                 hi = t1i if t1i <= t1j else t1j
                 if hi - lo <= 1e-12:
@@ -1896,6 +2782,14 @@ def _evaluate_polyline_margin_elevation(
         for bp in raw_bps[1:]:
             if bp - bps[-1] > 1e-12:
                 bps.append(bp)
+        if bps[-1] < raw_bps[-1]:
+            bps[-1] = raw_bps[-1]
+
+        d_seg_vals: Optional[Tuple[Decimal, Decimal, Decimal, Decimal]] = None
+        if seg_has_steep:
+            with _decimal_localcontext() as ctx:
+                ctx.prec = 50
+                d_seg_vals = _get_d_seg_uv(idx_a, idx_b, ax, ay, bx, by)
 
         for k_bp in range(len(bps) - 1):
             ta = bps[k_bp]
@@ -1904,33 +2798,38 @@ def _evaluate_polyline_margin_elevation(
             if dt <= 1e-12:
                 continue
             tm = 0.5 * (ta + tb)
+
+            # Strictly interior pieces always dominate exterior clip-tolerance halo overhangs;
+            # halo overhangs act only as seam-watertightness fallback when no strict piece covers tm.
             best_z = -math.inf
             best_tref = 0.0
             best_zref = 0.0
             best_b = 0.0
             best_zlo = 0.0
             best_zhi = 0.0
-            best_g = 0.0
+            best_ti = -1
+            best_strict = False
             found = False
-            for t0, t1, t_ref, z_ref, b_lin, z_lo, z_hi, g_norm in pieces:
+            for t0, t1, t_ref, z_ref, b_lin, z_lo_p, z_hi_p, ti_p, is_strict in pieces:
                 if t0 <= tm + 1e-13 and tm <= t1 + 1e-13:
-                    zm_tri = _clamp_z(z_ref + b_lin * (tm - t_ref), z_lo, z_hi)
-                    if (not found) or (zm_tri > best_z):
+                    if found and best_strict and (not is_strict):
+                        continue
+                    zm_tri = _clamp_z(z_ref + b_lin * (tm - t_ref), z_lo_p, z_hi_p)
+                    if (not found) or (is_strict and not best_strict) or (zm_tri > best_z):
                         found = True
+                        best_strict = is_strict
                         best_z = zm_tri
                         best_tref = t_ref
                         best_zref = z_ref
                         best_b = b_lin
-                        best_zlo = z_lo
-                        best_zhi = z_hi
-                        best_g = g_norm
+                        best_zlo = z_lo_p
+                        best_zhi = z_hi_p
+                        best_ti = ti_p
             if not found:
                 continue
 
-            raw_za = best_zref + best_b * (ta - best_tref)
-            raw_zb = best_zref + best_b * (tb - best_tref)
-            za_tri = _clamp_z(raw_za, best_zlo, best_zhi)
-            zb_tri = _clamp_z(raw_zb, best_zlo, best_zhi)
+            za_tri = _clamp_z(best_zref + best_b * (ta - best_tref), best_zlo, best_zhi)
+            zb_tri = _clamp_z(best_zref + best_b * (tb - best_tref), best_zlo, best_zhi)
             z_ma = az + dz_m * ta
             z_mb = az + dz_m * tb
             da = za_tri - z_ma
@@ -1942,47 +2841,99 @@ def _evaluate_polyline_margin_elevation(
             if sup_loc > max_sup:
                 max_sup = sup_loc
 
-            e_raw = (1.0 + best_g) * pos_unc
-            da_lo = _clamp_z(raw_za - e_raw, best_zlo, best_zhi) - z_ma - pos_unc
-            da_hi = _clamp_z(raw_za + e_raw, best_zlo, best_zhi) - z_ma + pos_unc
-            db_lo = _clamp_z(raw_zb - e_raw, best_zlo, best_zhi) - z_mb - pos_unc
-            db_hi = _clamp_z(raw_zb + e_raw, best_zlo, best_zhi) - z_mb + pos_unc
-            sub_loc_lo = max(0.0, da_lo, db_lo)
-            sub_loc_hi = max(0.0, da_hi, db_hi)
-            sup_loc_lo = max(0.0, -da_hi, -db_hi)
-            sup_loc_hi = max(0.0, -da_lo, -db_lo)
-            if sub_loc_lo > sub_lo:
-                sub_lo = sub_loc_lo
-            if sub_loc_hi > sub_hi:
-                sub_hi = sub_loc_hi
-            if sup_loc_lo > sup_lo:
-                sup_lo = sup_loc_lo
-            if sup_loc_hi > sup_hi:
-                sup_hi = sup_loc_hi
+            d_pta: Optional[Tuple[Decimal, Decimal]] = None
+            d_ptb: Optional[Tuple[Decimal, Decimal]] = None
+            d_ptm: Optional[Tuple[Decimal, Decimal]] = None
+            if d_seg_vals is not None:
+                with _decimal_localcontext() as ctx:
+                    ctx.prec = 50
+                    d_ax_s, d_ay_s, d_bx_s, d_by_s = d_seg_vals
+                    d_du_s = d_bx_s - d_ax_s
+                    d_dv_s = d_by_s - d_ay_s
+                    d_ta = Decimal(ta)
+                    d_tb = Decimal(tb)
+                    d_tm = Decimal(tm)
+                    d_pta = (d_ax_s + d_ta * d_du_s, d_ay_s + d_ta * d_dv_s)
+                    d_ptb = (d_ax_s + d_tb * d_du_s, d_ay_s + d_tb * d_dv_s)
+                    d_ptm = (d_ax_s + d_tm * d_du_s, d_ay_s + d_tm * d_dv_s)
+
+            zm_tri = _clamp_z(best_zref + best_b * (tm - best_tref), best_zlo, best_zhi)
+            z_mm = az + dz_m * tm
+            z_margin_unc = 2.0 * pos_unc
+            for t_ev, z_ev, zm_ev, d_ev in (
+                (ta, za_tri, z_ma, d_pta),
+                (tb, zb_tri, z_mb, d_ptb),
+                (tm, zm_tri, z_mm, d_ptm),
+            ):
+                ze_lo, ze_hi, _ce = _point_env_z_bounds(
+                    ax + t_ev * du,
+                    ay + t_ev * dv,
+                    best_ti,
+                    z_ev,
+                    pos_unc,
+                    seg_cands,
+                    coronal_tris,
+                    tri_aabbs,
+                    d_pt=d_ev,
+                )
+                de_lo = ze_lo - zm_ev - z_margin_unc
+                de_hi = ze_hi - zm_ev + z_margin_unc
+                if de_lo > sub_lo:
+                    sub_lo = de_lo
+                if de_hi > sub_hi:
+                    sub_hi = de_hi
+                if -de_hi > sup_lo:
+                    sup_lo = -de_hi
+                if -de_lo > sup_hi:
+                    sup_hi = -de_lo
 
             seg_piece_len = seg_len * dt
             covered_len += seg_piece_len
             weighted_depth_sum += seg_piece_len * 0.5 * (da + db_val)
 
-        # Include exact point-contact peaks that lie strictly above/within covered domain.
-        for tp, zp, raw_zp, zp_lo, zp_hi, zp_g in point_hits:
-            if any(t0 <= tp + 1e-11 and tp <= t1 + 1e-11 for t0, t1, _tr, _zr, _b, _zl, _zh, _gn in pieces):
-                # Only update if it sits above the upper envelope at tp
-                env_z = max(
-                    _clamp_z(z_ref + b_lin * (tp - t_ref), z_lo, z_hi)
-                    for t0, t1, t_ref, z_ref, b_lin, z_lo, z_hi, _gn in pieces
-                    if t0 <= tp + 1e-11 and tp <= t1 + 1e-11
-                )
+        # Include exact strict point-contact peaks that lie above the covered domain.
+        for tp, zp, ti_p in point_hits:
+            if any(t0 <= tp + 1e-11 and tp <= t1 + 1e-11 for t0, t1, _tr, _zr, _b, _zl, _zh, _ti, _sin in pieces):
+                strict_cov = [
+                    _clamp_z(z_ref + b_lin * (tp - t_ref), z_lo_p, z_hi_p)
+                    for t0, t1, t_ref, z_ref, b_lin, z_lo_p, z_hi_p, _ti, is_strict in pieces
+                    if is_strict and t0 <= tp + 1e-11 and tp <= t1 + 1e-11
+                ]
+                if strict_cov:
+                    env_z = max(strict_cov)
+                else:
+                    env_z = max(
+                        _clamp_z(z_ref + b_lin * (tp - t_ref), z_lo_p, z_hi_p)
+                        for t0, t1, t_ref, z_ref, b_lin, z_lo_p, z_hi_p, _ti, _sin in pieces
+                        if t0 <= tp + 1e-11 and tp <= t1 + 1e-11
+                    )
                 if zp > env_z:
                     z_mp = az + dz_m * tp
-                    d_pt = zp - z_mp
-                    if d_pt > max_sub:
-                        max_sub = d_pt
-                    if -d_pt > max_sup:
-                        max_sup = -d_pt
-                    e_pt = (1.0 + zp_g) * pos_unc
-                    dp_lo = _clamp_z(raw_zp - e_pt, zp_lo, zp_hi) - z_mp - pos_unc
-                    dp_hi = _clamp_z(raw_zp + e_pt, zp_lo, zp_hi) - z_mp + pos_unc
+                    d_pt_val = zp - z_mp
+                    if d_pt_val > max_sub:
+                        max_sub = d_pt_val
+                    if -d_pt_val > max_sup:
+                        max_sup = -d_pt_val
+                    d_ptp: Optional[Tuple[Decimal, Decimal]] = None
+                    if d_seg_vals is not None:
+                        with _decimal_localcontext() as ctx:
+                            ctx.prec = 50
+                            d_ax_s, d_ay_s, d_bx_s, d_by_s = d_seg_vals
+                            d_tp = Decimal(tp)
+                            d_ptp = (d_ax_s + d_tp * (d_bx_s - d_ax_s), d_ay_s + d_tp * (d_by_s - d_ay_s))
+                    zp_lo, zp_hi, _cp = _point_env_z_bounds(
+                        ax + tp * du,
+                        ay + tp * dv,
+                        ti_p,
+                        zp,
+                        pos_unc,
+                        seg_cands,
+                        coronal_tris,
+                        tri_aabbs,
+                        d_pt=d_ptp,
+                    )
+                    dp_lo = zp_lo - z_mp - 2.0 * pos_unc
+                    dp_hi = zp_hi - z_mp + 2.0 * pos_unc
                     if dp_lo > sub_lo:
                         sub_lo = dp_lo
                     if dp_hi > sub_hi:
@@ -2027,102 +2978,173 @@ def _evaluate_circular_cuff_margin_elevation(
     *,
     pos_unc: float = 0.0,
 ) -> Tuple[float, float, float, float, float, float, float, float]:
-    """Exact continuous circle-to-surface elevation evaluation with clamped plane evaluation,
-    exact analytical integral, symmetric point-contact tangency, and certified conditioning bounds.
+    """Exact continuous circle-to-surface elevation evaluation with exact 2D barycentric
+    clamping, exact analytical integral, 3-zone radial tangency classification, and certified
+    boundary/tangency conditioning bounds.
     """
     two_pi = 2.0 * math.pi
-    if not coronal_tris:
+    n_t = len(coronal_tris)
+    if n_t == 0:
         return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-    # Each arc entry is (a0, a1, x0, y0, z0, gu, gv, c_cos, c_sin, z_lo, z_hi, steep_dec) on [0, 2*pi] with a0 < a1.
-    arcs: List[
-        Tuple[
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            float,
-            Optional[_SteepDecPlane],
-        ]
-    ] = []
-    extra_bps: List[float] = []
+    # Three-zone radial tangency thresholds around SE(3) coordinate uncertainty:
+    # - Zone 1 (rad_margin < r_out): certified 0-measure / disjoint exterior contact.
+    # - Zone 2 (r_out <= rad_margin <= r_in): uncertain near-tangent transition band;
+    #   both inclusion and exclusion are propagated into [sub_lo, sub_hi] and [sup_lo, sup_hi].
+    # - Zone 3 (rad_margin > r_in): certified positive-length circular arc.
+    base_unc = pos_unc if pos_unc > 0.0 else (_SE3_COND_ULP_FACTOR * _SE3_COND_SCALE_FLOOR_MM)
+    r_out = min(0.5 * base_unc, 2.5e-4 * radius)
+    tan_tol = min(1.5 * base_unc, 7.5e-4 * radius)
+    r_in = min(2.5 * base_unc, 1.25e-3 * radius)
+    aabb_pad = max(1e-9, 4.0 * max(pos_unc, r_in))
 
-    for x0, y0, z0, x1, y1, _z1, x2, y2, _z2, _h0, gu, gv, z_lo, z_hi, steep_dec in coronal_tris:
-        # Quick 2D AABB reject against [-radius, radius]^2
+    tri_u_min = [min(t[0], t[3], t[6]) for t in coronal_tris]
+    tri_u_max = [max(t[0], t[3], t[6]) for t in coronal_tris]
+    tri_v_min = [min(t[1], t[4], t[7]) for t in coronal_tris]
+    tri_v_max = [max(t[1], t[4], t[7]) for t in coronal_tris]
+    tri_aabbs = (tri_u_min, tri_u_max, tri_v_min, tri_v_max)
+
+    # Each arc entry is (a0, a1, ti, c_cos, c_sin) on [0, 2*pi] with a0 < a1.
+    arcs: List[Tuple[float, float, int, float, float]] = []
+    extra_bps: List[float] = []
+    near_tis: List[int] = []
+    zone1_tis: Set[int] = set()
+    uncertain_tis: Set[int] = set()
+    uncertain_probes: List[Tuple[int, float]] = []
+
+    for ti in range(n_t):
         if (
-            max(x0, x1, x2) < -radius - 1e-9
-            or min(x0, x1, x2) > radius + 1e-9
-            or max(y0, y1, y2) < -radius - 1e-9
-            or min(y0, y1, y2) > radius + 1e-9
+            tri_u_max[ti] < -radius - aabb_pad
+            or tri_u_min[ti] > radius + aabb_pad
+            or tri_v_max[ti] < -radius - aabb_pad
+            or tri_v_min[ti] > radius + aabb_pad
         ):
+            continue
+        tri = coronal_tris[ti]
+        x0, y0, z0, x1, y1, _z1, x2, y2, _z2, _h0, gu, gv, z_lo, z_hi, steep_dec = tri
+
+        if steep_dec is not None:
+            with _decimal_localcontext() as ctx:
+                ctx.prec = 50
+                dx0, dy0, _dz0, dx1, dy1, _dz1, dx2, dy2, _dz2, _dgu, _dgv, _dzlo, _dzhi = steep_dec
+                d0 = Decimal(0)
+                l0, l1, l2, d2_o, _in_o = _project_point_to_ccw_tri_2d_dec(
+                    d0, d0, dx0, dy0, dx1, dy1, dx2, dy2
+                )
+                q0x_f = float(l0 * dx0 + l1 * dx1 + l2 * dx2)
+                q0y_f = float(l0 * dy0 + l1 * dy1 + l2 * dy2)
+                dist_o = float(d2_o.sqrt()) if d2_o > d0 else 0.0
+            tx0, ty0, tx1, ty1, tx2, ty2 = x0, y0, x1, y1, x2, y2
+            vx_list = ((tx0, ty0), (tx1, ty1), (tx2, ty2))
+        else:
+            l0, l1, l2, d2_o, _in_o = _project_point_to_ccw_tri_2d(0.0, 0.0, x0, y0, x1, y1, x2, y2)
+            q0x_f = l0 * x0 + l1 * x1 + l2 * x2
+            q0y_f = l0 * y0 + l1 * y1 + l2 * y2
+            dist_o = math.sqrt(max(0.0, d2_o))
+            tx0, ty0, tx1, ty1, tx2, ty2 = x0, y0, x1, y1, x2, y2
+            vx_list = ((tx0, ty0), (tx1, ty1), (tx2, ty2))
+
+        r_verts = [math.hypot(vx, vy) for vx, vy in vx_list]
+        max_v_idx = 0
+        if r_verts[1] > r_verts[max_v_idx]:
+            max_v_idx = 1
+        if r_verts[2] > r_verts[max_v_idx]:
+            max_v_idx = 2
+        max_r = r_verts[max_v_idx]
+
+        pen = radius - dist_o
+        protrude = max_r - radius
+        if pen < -r_in or protrude < -r_in:
+            continue
+
+        near_tis.append(ti)
+        rad_margin = pen if pen <= protrude else protrude
+
+        if rad_margin < r_out:
+            zone1_tis.add(ti)
+            continue
+
+        if rad_margin <= r_in:
+            uncertain_tis.add(ti)
+            if pen <= protrude:
+                if math.hypot(q0x_f, q0y_f) > 1e-15:
+                    uncertain_probes.append((ti, _norm_angle_2pi(math.atan2(q0y_f, q0x_f))))
+            else:
+                mvx, mvy = vx_list[max_v_idx]
+                if max_r > 1e-15:
+                    uncertain_probes.append((ti, _norm_angle_2pi(math.atan2(mvy, mvx))))
+            if rad_margin <= tan_tol:
+                continue
+
+        # Record near-tangent edge/vertex angles of active triangles so boundary-exit conditioning
+        # always visits points where an edge approaches r = radius within r_in.
+        for ax_e, ay_e, bx_e, by_e in ((tx0, ty0, tx1, ty1), (tx1, ty1, tx2, ty2), (tx2, ty2, tx0, ty0)):
+            ex = bx_e - ax_e
+            ey = by_e - ay_e
+            len2 = ex * ex + ey * ey
+            if len2 > 1e-24:
+                tc = -(ax_e * ex + ay_e * ey) / len2
+                tc = 0.0 if tc < 0.0 else (1.0 if tc > 1.0 else tc)
+                qex = ax_e + tc * ex
+                qey = ay_e + tc * ey
+                re = math.hypot(qex, qey)
+                if re > 1e-12 and abs(radius - re) <= r_in:
+                    extra_bps.append(_norm_angle_2pi(math.atan2(qey, qex)))
+        for idx_v, (vx, vy) in enumerate(vx_list):
+            rv = r_verts[idx_v]
+            if rv > 1e-12 and abs(radius - rv) <= r_in:
+                extra_bps.append(_norm_angle_2pi(math.atan2(vy, vx)))
+
+        tri_intervals: List[Tuple[float, float]] = []
+        # Check complete circle containment first (handles inscribed tangencies like v_eq with cov=1.0).
+        if _circle_inside_ccw_tri_2d(radius, tx0, ty0, tx1, ty1, tx2, ty2, tol_mm=tan_tol):
+            tri_intervals.append((0.0, two_pi))
+        else:
+            raw_angs: List[float] = []
+            for ax_e, ay_e, bx_e, by_e in ((tx0, ty0, tx1, ty1), (tx1, ty1, tx2, ty2), (tx2, ty2, tx0, ty0)):
+                if (bx_e, by_e) < (ax_e, ay_e):
+                    e0x, e0y, e1x, e1y = bx_e, by_e, ax_e, ay_e
+                else:
+                    e0x, e0y, e1x, e1y = ax_e, ay_e, bx_e, by_e
+                for t in _segment_circle_roots(e0x, e0y, e1x, e1y, radius, tan_tol=tan_tol):
+                    px_r = e0x + t * (e1x - e0x)
+                    py_r = e0y + t * (e1y - e0y)
+                    raw_angs.append(_norm_angle_2pi(math.atan2(py_r, px_r)))
+
+            raw_angs.sort()
+            angs: List[float] = []
+            for ang in raw_angs:
+                if not angs or abs(ang - angs[-1]) > 1e-10:
+                    angs.append(ang)
+            if len(angs) >= 2 and abs((angs[0] + two_pi) - angs[-1]) <= 1e-10:
+                angs.pop()
+
+            if len(angs) >= 2:
+                m_a = len(angs)
+                for k in range(m_a):
+                    a0 = angs[k]
+                    a1 = angs[k + 1] if (k + 1 < m_a) else (angs[0] + two_pi)
+                    if a1 - a0 <= 1e-11:
+                        continue
+                    amid = 0.5 * (a0 + a1)
+                    _zm_chk, _dm_chk, in_m_chk = _eval_tri_z_bary(
+                        radius * math.cos(amid), radius * math.sin(amid), tri
+                    )
+                    if in_m_chk:
+                        if a1 <= two_pi + 1e-12:
+                            tri_intervals.append((a0, min(two_pi, a1)))
+                        else:
+                            if two_pi - a0 > 1e-15:
+                                tri_intervals.append((a0, two_pi))
+                            rem = a1 - two_pi
+                            if rem > 1e-15:
+                                tri_intervals.append((0.0, rem))
+
+        if not tri_intervals:
             continue
 
         c_cos = gu * radius
         c_sin = gv * radius
-
-        # Collect exact circle-edge intersection angles (symmetric point-contact tangency).
-        raw_angs: List[float] = []
-        for ax, ay, bx, by in ((x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)):
-            for t in _segment_circle_roots(ax, ay, bx, by, radius):
-                px = ax + t * (bx - ax)
-                py = ay + t * (by - ay)
-                raw_angs.append(_norm_angle_2pi(math.atan2(py, px)))
-
-        raw_angs.sort()
-        angs: List[float] = []
-        for ang in raw_angs:
-            if not angs or abs(ang - angs[-1]) > 1e-10:
-                angs.append(ang)
-        if len(angs) >= 2 and abs((angs[0] + two_pi) - angs[-1]) <= 1e-10:
-            angs.pop()
-
-        tri_intervals: List[Tuple[float, float]] = []
-        if len(angs) < 2:
-            # Circle centered at (0, 0) lies completely inside CCW triangle iff signed inward
-            # distance from origin to ALL three CCW edges is >= radius - _CLIP_TOL_MM (SE(3)-invariant).
-            if _circle_inside_ccw_tri_2d(radius, x0, y0, x1, y1, x2, y2):
-                tri_intervals.append((0.0, two_pi))
-        else:
-            m_a = len(angs)
-            for k in range(m_a):
-                a0 = angs[k]
-                a1 = angs[k + 1] if (k + 1 < m_a) else (angs[0] + two_pi)
-                if a1 - a0 <= 1e-11:
-                    continue
-                amid = 0.5 * (a0 + a1)
-                # Strict interior test (s_dist >= min(_CLIP_TOL_MM, 1e-3*R) > 0): by strict convexity
-                # of the circle, every genuine positive-length circular arc inside T lies strictly inside
-                # all 3 edges, whereas 0-measure exterior edge- or obtuse-vertex-tangency rounding blips
-                # (<= 1e-12 mm under SE(3) 1000 mm) never enter the envelope.
-                strict_in_tol = min(_CLIP_TOL_MM, 1e-3 * radius)
-                if _point_in_ccw_tri_2d(
-                    radius * math.cos(amid),
-                    radius * math.sin(amid),
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    tol_mm=-strict_in_tol,
-                ):
-                    if a1 <= two_pi + 1e-12:
-                        tri_intervals.append((a0, min(two_pi, a1)))
-                    else:
-                        if two_pi - a0 > 1e-11:
-                            tri_intervals.append((a0, two_pi))
-                        rem = a1 - two_pi
-                        if rem > 1e-11:
-                            tri_intervals.append((0.0, rem))
-
-        if not tri_intervals:
-            continue
 
         # Add exact interior gradient extrema angles and [z_lo, z_hi] clamp crossings as breakpoints
         # using vertex-relative formulation (zero h0 cancellation on arbitrarily steep walls).
@@ -2142,7 +3164,7 @@ def _evaluate_circular_cuff_margin_elevation(
                     ext_angles.append(_norm_angle_2pi(phi_g - d_ang))
 
         for a0, a1 in tri_intervals:
-            arcs.append((a0, a1, x0, y0, z0, gu, gv, c_cos, c_sin, z_lo, z_hi, steep_dec))
+            arcs.append((a0, a1, ti, c_cos, c_sin))
             for pe in ext_angles:
                 if a0 + 1e-11 < pe < a1 - 1e-11:
                     extra_bps.append(pe)
@@ -2150,21 +3172,25 @@ def _evaluate_circular_cuff_margin_elevation(
     if not arcs:
         return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-    # Collect all breakpoints: arc endpoints, interior extrema, and pairwise exact curve crossings.
+    # Collect all breakpoints: arc endpoints, interior extrema, near-tangent edges, and pairwise crossings.
     raw_bps: List[float] = list(extra_bps)
-    for a0, a1, _x0, _y0, _z0, _gu, _gv, _cc, _cs, _zl, _zh, _sd in arcs:
+    for a0, a1, _ti, _cc, _cs in arcs:
         raw_bps.append(a0)
         raw_bps.append(a1)
 
     m_arcs = len(arcs)
     for i in range(m_arcs):
-        a0i, a1i, x0i, y0i, z0i, gui, gvi, _cci, _csi, _zli, _zhi, _sdi = arcs[i]
+        a0i, a1i, tii, _cci, _csi = arcs[i]
+        tri_i = coronal_tris[tii]
+        x0i, y0i, z0i, gui, gvi = tri_i[0], tri_i[1], tri_i[2], tri_i[10], tri_i[11]
         for j in range(i + 1, m_arcs):
-            a0j, a1j, x0j, y0j, z0j, guj, gvj, _ccj, _csj, _zlj, _zhj, _sdj = arcs[j]
+            a0j, a1j, tij, _ccj, _csj = arcs[j]
             lo = a0i if a0i >= a0j else a0j
             hi = a1i if a1i <= a1j else a1j
             if hi - lo <= 1e-11:
                 continue
+            tri_j = coronal_tris[tij]
+            x0j, y0j, z0j, guj, gvj = tri_j[0], tri_j[1], tri_j[2], tri_j[10], tri_j[11]
             dgu = gui - guj
             dgv = gvi - gvj
             dg_norm = math.hypot(dgu, dgv)
@@ -2190,6 +3216,8 @@ def _evaluate_circular_cuff_margin_elevation(
     for bp in raw_bps[1:]:
         if bp - bps[-1] > 1e-11:
             bps.append(bp)
+    if bps[-1] < raw_bps[-1]:
+        bps[-1] = raw_bps[-1]
 
     covered_rad = 0.0
     integral_depth = 0.0
@@ -2200,22 +3228,7 @@ def _evaluate_circular_cuff_margin_elevation(
     sup_lo = 0.0
     sup_hi = 0.0
 
-    def _eval_raw_z_circle(
-        u_pt: float,
-        v_pt: float,
-        x0_p: float,
-        y0_p: float,
-        z0_p: float,
-        gu_p: float,
-        gv_p: float,
-        sd_p: Optional[_SteepDecPlane],
-    ) -> float:
-        if sd_p is not None:
-            with _decimal_localcontext() as ctx:
-                ctx.prec = 50
-                dx0, dy0, dz0_d, dgu, dgv, _dzlo_d, _dzhi_d = sd_p
-                return float(dz0_d + dgu * (Decimal(u_pt) - dx0) + dgv * (Decimal(v_pt) - dy0))
-        return z0_p + gu_p * (u_pt - x0_p) + gv_p * (v_pt - y0_p)
+    z_margin_unc = 2.0 * pos_unc
 
     for k in range(len(bps) - 1):
         pa = bps[k]
@@ -2229,44 +3242,31 @@ def _evaluate_circular_cuff_margin_elevation(
         um = radius * cm
         vm = radius * sm
         best_z = -math.inf
-        best_x0 = 0.0
-        best_y0 = 0.0
-        best_z0 = 0.0
-        best_gu = 0.0
-        best_gv = 0.0
+        best_ti = -1
         best_cc = 0.0
         best_cs = 0.0
-        best_zlo = 0.0
-        best_zhi = 0.0
-        best_sd: Optional[_SteepDecPlane] = None
+        best_in_m = False
         found = False
-        for a0, a1, x0, y0, z0, gu, gv, cc, cs, z_lo, z_hi, steep_dec in arcs:
+        for a0, a1, ti_a, cc, cs in arcs:
             if a0 <= pmid + 1e-12 and pmid <= a1 + 1e-12:
-                zm = _clamp_z(_eval_raw_z_circle(um, vm, x0, y0, z0, gu, gv, steep_dec), z_lo, z_hi)
+                zm, _dm, in_m = _eval_tri_z_bary(um, vm, coronal_tris[ti_a])
                 if (not found) or (zm > best_z):
                     found = True
                     best_z = zm
-                    best_x0 = x0
-                    best_y0 = y0
-                    best_z0 = z0
-                    best_gu = gu
-                    best_gv = gv
+                    best_ti = ti_a
                     best_cc = cc
                     best_cs = cs
-                    best_zlo = z_lo
-                    best_zhi = z_hi
-                    best_sd = steep_dec
+                    best_in_m = in_m
         if not found:
             continue
 
+        best_tri = coronal_tris[best_ti]
         ua = radius * math.cos(pa)
         va = radius * math.sin(pa)
         ub = radius * math.cos(pb)
         vb = radius * math.sin(pb)
-        raw_za = _eval_raw_z_circle(ua, va, best_x0, best_y0, best_z0, best_gu, best_gv, best_sd)
-        raw_zb = _eval_raw_z_circle(ub, vb, best_x0, best_y0, best_z0, best_gu, best_gv, best_sd)
-        za = _clamp_z(raw_za, best_zlo, best_zhi)
-        zb = _clamp_z(raw_zb, best_zlo, best_zhi)
+        za, _da_d, _in_a = _eval_tri_z_bary(ua, va, best_tri)
+        zb, _db_d, _in_b = _eval_tri_z_bary(ub, vb, best_tri)
         da = za - cuff_z
         db = zb - cuff_z
         sub_loc = max(0.0, da, db)
@@ -2276,30 +3276,40 @@ def _evaluate_circular_cuff_margin_elevation(
         if sup_loc > max_sup:
             max_sup = sup_loc
 
-        e_raw = (1.0 + math.hypot(best_gu, best_gv)) * pos_unc
-        da_lo = _clamp_z(raw_za - e_raw, best_zlo, best_zhi) - cuff_z - pos_unc
-        da_hi = _clamp_z(raw_za + e_raw, best_zlo, best_zhi) - cuff_z + pos_unc
-        db_lo = _clamp_z(raw_zb - e_raw, best_zlo, best_zhi) - cuff_z - pos_unc
-        db_hi = _clamp_z(raw_zb + e_raw, best_zlo, best_zhi) - cuff_z + pos_unc
-        sub_loc_lo = max(0.0, da_lo, db_lo)
-        sub_loc_hi = max(0.0, da_hi, db_hi)
-        sup_loc_lo = max(0.0, -da_hi, -db_hi)
-        sup_loc_hi = max(0.0, -da_lo, -db_lo)
-        if sub_loc_lo > sub_lo:
-            sub_lo = sub_loc_lo
-        if sub_loc_hi > sub_hi:
-            sub_hi = sub_loc_hi
-        if sup_loc_lo > sup_lo:
-            sup_lo = sup_loc_lo
-        if sup_loc_hi > sup_hi:
-            sup_hi = sup_loc_hi
+        for u_ev, v_ev, z_ev in ((ua, va, za), (ub, vb, zb), (um, vm, best_z)):
+            ze_lo, ze_hi, cert_e = _point_env_z_bounds(
+                u_ev,
+                v_ev,
+                best_ti,
+                z_ev,
+                pos_unc,
+                near_tis,
+                coronal_tris,
+                tri_aabbs,
+                zone1_tis=zone1_tis,
+                uncertain_tis=uncertain_tis,
+            )
+            de_lo = ze_lo - cuff_z - z_margin_unc
+            de_hi = ze_hi - cuff_z + z_margin_unc
+            if de_hi > sub_hi:
+                sub_hi = de_hi
+            if -de_lo > sup_hi:
+                sup_hi = -de_lo
+            if cert_e:
+                if de_lo > sub_lo:
+                    sub_lo = de_lo
+                if -de_hi > sup_lo:
+                    sup_lo = -de_hi
 
-        # Exact cancellation-free analytical integral over [pa, pb], respecting [best_zlo, best_zhi] clamping.
+        # Exact cancellation-free analytical integral over [pa, pb] respecting barycentric clamping.
         covered_rad += dphi
-        raw_mid = _eval_raw_z_circle(um, vm, best_x0, best_y0, best_z0, best_gu, best_gv, best_sd)
-        if raw_mid >= best_zhi:
+        best_zlo = best_tri[12]
+        best_zhi = best_tri[13]
+        if not best_in_m:
+            int_piece = 0.5 * (da + db) * dphi
+        elif best_z >= best_zhi:
             int_piece = (best_zhi - cuff_z) * dphi
-        elif raw_mid <= best_zlo:
+        elif best_z <= best_zlo:
             int_piece = (best_zlo - cuff_z) * dphi
         else:
             h_half = 0.5 * dphi
@@ -2308,7 +3318,7 @@ def _evaluate_circular_cuff_margin_elevation(
                 corr = -2.0 * h_half * h2 * (1.0 / 6.0 - h2 * (1.0 / 120.0 - h2 / 5040.0))
             else:
                 corr = 2.0 * math.sin(h_half) - dphi
-            int_piece = (raw_mid - cuff_z) * dphi + (best_cc * cm + best_cs * sm) * corr
+            int_piece = (best_z - cuff_z) * dphi + (best_cc * cm + best_cs * sm) * corr
             lo_int = min(da, db) * dphi
             hi_int = max(da, db) * dphi
             if int_piece < lo_int:
@@ -2316,6 +3326,34 @@ def _evaluate_circular_cuff_margin_elevation(
             elif int_piece > hi_int:
                 int_piece = hi_int
         integral_depth += int_piece
+
+    # Propagate uncertain Zone 2 near-tangent triangles (including those below tan_tol excluded from arcs)
+    # over the full radial band r_in so overhanging arcs can never vanish into silent false PASS.
+    for ti_u, phi_u in uncertain_probes:
+        pu = radius * math.cos(phi_u)
+        pv = radius * math.sin(phi_u)
+        rng_u = _tri_z_range_in_disk_2d(pu, pv, r_in, coronal_tris[ti_u])
+        if rng_u is None:
+            continue
+        cand_sub_hi = rng_u[1] - cuff_z + z_margin_unc
+        if cand_sub_hi > sub_hi:
+            sub_hi = cand_sub_hi
+        # Check whether rng_u's minimizer point q_min is uncovered by any higher certified triangle.
+        qmx, qmy = rng_u[2]
+        cert_cover_z = -math.inf
+        any_cert_cov = False
+        for ti_c in near_tis:
+            if ti_c in zone1_tis or ti_c in uncertain_tis:
+                continue
+            zc, dc, inc = _eval_tri_z_bary(qmx, qmy, coronal_tris[ti_c])
+            if inc or dc <= 1e-14:
+                if (not any_cert_cov) or (zc > cert_cover_z):
+                    any_cert_cov = True
+                    cert_cover_z = zc
+        eff_z_lo = cert_cover_z if (any_cert_cov and cert_cover_z > rng_u[0]) else rng_u[0]
+        cand_sup_hi = cuff_z - eff_z_lo + z_margin_unc
+        if cand_sup_hi > sup_hi:
+            sup_hi = cand_sup_hi
 
     cov_frac = min(1.0, max(0.0, covered_rad / two_pi))
     if covered_rad <= 1e-12:
