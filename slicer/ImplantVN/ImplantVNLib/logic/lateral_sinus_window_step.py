@@ -16,6 +16,7 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 from __future__ import annotations
 
 from dataclasses import fields as _dc_fields
+from decimal import Context, Decimal, localcontext
 import json
 import math
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
@@ -38,7 +39,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph
+from ivn.review import ReviewGraph, _AuditLogList
 
 __all__ = [
     "LateralSinusWindowStepError",
@@ -53,11 +54,20 @@ _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _unicodedata_normalize = unicodedata.normalize
 _json_dumps = json.dumps
-_math_hypot = math.hypot
 _math_isfinite = math.isfinite
-_math_sqrt = math.sqrt
 _MATH_PI = math.pi
-_REVIEW_GRAPH_TYPE = ReviewGraph
+_ORIG_REVIEW_GRAPH = ReviewGraph
+_ORIG_LOG = ReviewGraph.__dict__.get("log")
+_GRAPH_FIELDS = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _AuditLogList,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
+}
 
 _ALLOWED_OBSTACLES: FrozenSet[str] = frozenset(ALLOWED_OBSTACLE_KINDS)
 _REASON_ORDER: Tuple[str, ...] = tuple(LATERAL_SINUS_WINDOW_FAILURE_REASONS)
@@ -78,8 +88,11 @@ _MAX_OBSTACLES = 256
 _COLLINEAR_PERP_MIN_NORM = 1.0e-6
 _BOUNDARY_REL_TOL = 1.0e-9
 _REVERIFY_REL_TOL = 1.0e-11
-_KNOT_DEDUP_EPS = 1.0e-14
-_BISECT_ITERS = 60
+# With endpoints up to 1e9 mm, 96 halvings bound the spatial bracket below 5e-20 mm.
+_BISECT_ITERS = 96
+_GEOMETRY_CONTEXT = Context(prec=50)
+_Vec3 = Tuple[float, float, float]
+_Decimal3 = Tuple[Decimal, Decimal, Decimal]
 
 
 class LateralSinusWindowStepError(ValueError):
@@ -149,35 +162,45 @@ def _req_polyline(value: object, label: str) -> Tuple[Tuple[float, float, float]
     return tuple(_req_vec3(pt, f"{label}[{i}]", max_abs=_MAX_COORD_MM) for i, pt in enumerate(value))
 
 
-def _safe_unit3(vec: Tuple[float, float, float], label: str) -> Tuple[float, float, float]:
-    x, y, z = vec
-    scale = max(abs(x), abs(y), abs(z))
-    if not _math_isfinite(scale) or scale == 0.0:
-        raise LateralSinusWindowStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
-    sx, sy, sz = x / scale, y / scale, z / scale
-    norm = _math_hypot(sx, sy, sz)
-    if not _math_isfinite(norm) or norm == 0.0:
-        raise LateralSinusWindowStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
-    ux, uy, uz = _clean_zero(sx / norm), _clean_zero(sy / norm), _clean_zero(sz / norm)
-    if not (_math_isfinite(ux) and _math_isfinite(uy) and _math_isfinite(uz)):
-        raise LateralSinusWindowStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
-    return (ux, uy, uz)
-
-
-def _dot3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+def _dot3(a: _Decimal3, b: _Decimal3) -> Decimal:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def _sub3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _cross3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+def _cross3(a: _Decimal3, b: _Decimal3) -> _Decimal3:
     return (
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     )
+
+
+def _unit3(v: _Decimal3, label: str) -> _Decimal3:
+    norm = _dot3(v, v).sqrt()
+    if not norm:
+        raise LateralSinusWindowStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    return v[0] / norm, v[1] / norm, v[2] / norm
+
+
+def _build_frame(buccal_normal_lps: _Vec3, superior_dir_lps: _Vec3) -> Tuple[_Decimal3, _Decimal3, _Decimal3]:
+    # Retain precision through both cross products and the later LPS projections.
+    # Subtracting nearly equal parallel components can tilt the superior axis.
+    with localcontext(_GEOMETRY_CONTEXT):
+        b = _unit3(tuple(map(Decimal, buccal_normal_lps)), "buccal_normal_lps")
+        s = _unit3(tuple(map(Decimal, superior_dir_lps)), "superior_dir_lps")
+        cross = _cross3(s, b)
+        if _dot3(cross, cross).sqrt() < Decimal(_COLLINEAR_PERP_MIN_NORM):
+            raise LateralSinusWindowStepError("window: COLLINEAR_WINDOW_AXES")
+        m = _unit3(cross, "mesiodistal_dir_lps")
+        return m, _unit3(_cross3(b, m), "superior_dir_lps"), b
+
+
+def _offset(point: _Vec3, origin: _Vec3) -> _Decimal3:
+    return tuple(Decimal(p) - Decimal(o) for p, o in zip(point, origin))
+
+
+def _floor_height(center: _Vec3, floor: _Vec3, superior: _Decimal3, half_h: float) -> float:
+    with localcontext(_GEOMETRY_CONTEXT):
+        return _clean_zero(float(_dot3(_offset(center, floor), superior) - Decimal(half_h)))
 
 
 def _btol(thr: float) -> float:
@@ -188,216 +211,83 @@ def _fmatch(actual: float, expected: float) -> bool:
     return abs(actual - expected) <= _REVERIFY_REL_TOL * max(1.0, abs(expected))
 
 
-def _build_frame(
-    buccal_normal_lps: Tuple[float, float, float],
-    superior_dir_lps: Tuple[float, float, float],
-) -> Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]:
-    b_hat = _safe_unit3(buccal_normal_lps, "buccal_normal_lps")
-    s_raw = _safe_unit3(superior_dir_lps, "superior_dir_lps")
-    proj = _dot3(s_raw, b_hat)
-    s_perp = (
-        s_raw[0] - proj * b_hat[0],
-        s_raw[1] - proj * b_hat[1],
-        s_raw[2] - proj * b_hat[2],
-    )
-    if _math_hypot(s_perp[0], s_perp[1], s_perp[2]) < _COLLINEAR_PERP_MIN_NORM:
-        raise LateralSinusWindowStepError("window: COLLINEAR_WINDOW_AXES")
-    s_hat = _safe_unit3(s_perp, "superior_dir_lps")
-    m_hat = _safe_unit3(_cross3(s_hat, b_hat), "mesiodistal_dir_lps")
-    return (m_hat, s_hat, b_hat)
-
-
-def _point_to_rounded_rect_dist(
-    x: float,
-    y: float,
-    z: float,
-    core_hx: float,
-    core_hy: float,
-    corner_r: float,
-) -> float:
-    qx = max(0.0, abs(x) - core_hx)
-    qy = max(0.0, abs(y) - core_hy)
-    d_xy = max(0.0, _math_hypot(qx, qy) - corner_r)
-    return _math_hypot(d_xy, z)
-
-
 def _segment_to_rounded_rect_dist_local(
-    p0: Tuple[float, float, float],
-    p1: Tuple[float, float, float],
+    p0: _Vec3 | _Decimal3,
+    p1: _Vec3 | _Decimal3,
     half_w: float,
     half_h: float,
     corner_r: float,
 ) -> float:
-    """Self-contained exact 3D segment-to-rounded-rectangle distance solver."""
-    if p1 < p0:
-        a_pt, b_pt = p1, p0
-    else:
-        a_pt, b_pt = p0, p1
+    """Minimize squared distance to a convex planar patch over the entire segment.
 
-    ax, ay, az = a_pt
-    dx = b_pt[0] - ax
-    dy = b_pt[1] - ay
-    dz = b_pt[2] - az
+    Its half derivative is the dot product of the segment direction with the
+    residual from the nearest patch point. It is monotone even across straight
+    edges, corner arcs and the interior. No arc discriminants or knot merging.
+    """
+    with localcontext(_GEOMETRY_CONTEXT):
+        a, b = sorted((tuple(map(Decimal, p0)), tuple(map(Decimal, p1))))
+        dx, dy, dz = (end - start for start, end in zip(a, b))
+        radius = Decimal(corner_r)
+        hx, hy = Decimal(half_w) - radius, Decimal(half_h) - radius
 
-    core_hx = max(0.0, half_w - corner_r)
-    core_hy = max(0.0, half_h - corner_r)
+        def evaluate(x: Decimal, y: Decimal, z: Decimal) -> Tuple[Decimal, Decimal]:
+            # Project onto the rectangular core, then extend by the disk radius.
+            u = x - min(hx, max(-hx, x))
+            v = y - min(hy, max(-hy, y))
+            rho = (u * u + v * v).sqrt()
+            if rho <= radius:
+                return z * dz, z * z
+            gap = rho - radius
+            return (u * dx + v * dy) * (gap / rho) + z * dz, gap * gap + z * z
 
-    if dx == 0.0 and dy == 0.0 and dz == 0.0:
-        return _clean_zero(_point_to_rounded_rect_dist(ax, ay, az, core_hx, core_hy, corner_r))
+        # Evaluate original endpoints directly, including zero-length segments.
+        left, d0 = evaluate(*a)
+        if left >= 0:
+            return float(d0.sqrt())
+        right, d1 = evaluate(*b)
+        if right <= 0:
+            return float(d1.sqrt())
 
-    knots: List[float] = [0.0, 1.0]
-
-    def _add_knot(t_val: float) -> None:
-        if 0.0 < t_val < 1.0 and _math_isfinite(t_val):
-            knots.append(t_val)
-
-    if dz != 0.0:
-        _add_knot(-az / dz)
-    if dx != 0.0:
-        for xb in (-half_w, -core_hx, core_hx, half_w):
-            _add_knot((xb - ax) / dx)
-    if dy != 0.0:
-        for yb in (-half_h, -core_hy, core_hy, half_h):
-            _add_knot((yb - ay) / dy)
-
-    q2 = dx * dx + dy * dy
-    if q2 > 0.0:
-        xs = (-core_hx, core_hx) if core_hx > 0.0 else (0.0,)
-        ys = (-core_hy, core_hy) if core_hy > 0.0 else (0.0,)
-        r_sq = corner_r * corner_r
-        for cx in xs:
-            u0 = ax - cx
-            for cy in ys:
-                v0 = ay - cy
-                q1 = u0 * dx + v0 * dy
-                _add_knot(-q1 / q2)
-                if corner_r > 0.0:
-                    q0 = u0 * u0 + v0 * v0 - r_sq
-                    disc = q1 * q1 - q2 * q0
-                    if disc >= 0.0:
-                        s_disc = _math_sqrt(disc)
-                        _add_knot((-q1 - s_disc) / q2)
-                        _add_knot((-q1 + s_disc) / q2)
-
-    knots.sort()
-    unique_knots: List[float] = [knots[0]]
-    for tk in knots[1:]:
-        if tk - unique_knots[-1] > _KNOT_DEDUP_EPS:
-            unique_knots.append(tk)
-    if unique_knots[-1] != 1.0:
-        unique_knots[-1] = 1.0
-
-    def _eval_t(t_val: float) -> float:
-        return _point_to_rounded_rect_dist(
-            ax + t_val * dx,
-            ay + t_val * dy,
-            az + t_val * dz,
-            core_hx,
-            core_hy,
-            corner_r,
-        )
-
-    best = _eval_t(0.0)
-    for tk in unique_knots[1:]:
-        d_k = _eval_t(tk)
-        if d_k < best:
-            best = d_k
-    if best == 0.0:
-        return 0.0
-
-    for idx in range(len(unique_knots) - 1):
-        t_lo = unique_knots[idx]
-        t_hi = unique_knots[idx + 1]
-        t_mid = 0.5 * (t_lo + t_hi)
-        xm = ax + t_mid * dx
-        ym = ay + t_mid * dy
-
-        qxm = max(0.0, abs(xm) - core_hx)
-        qym = max(0.0, abs(ym) - core_hy)
-        if _math_hypot(qxm, qym) <= corner_r:
-            continue
-
-        if abs(xm) <= core_hx:
-            ey = half_h if ym > 0.0 else -half_h
-            denom = dy * dy + dz * dz
-            if denom > 0.0:
-                t_star = -((ay - ey) * dy + az * dz) / denom
-                if t_lo < t_star < t_hi:
-                    d_s = _eval_t(t_star)
-                    if d_s < best:
-                        best = d_s
-            continue
-
-        if abs(ym) <= core_hy:
-            ex = half_w if xm > 0.0 else -half_w
-            denom = dx * dx + dz * dz
-            if denom > 0.0:
-                t_star = -((ax - ex) * dx + az * dz) / denom
-                if t_lo < t_star < t_hi:
-                    d_s = _eval_t(t_star)
-                    if d_s < best:
-                        best = d_s
-            continue
-
-        cx = core_hx if xm > 0.0 else -core_hx
-        cy = core_hy if ym > 0.0 else -core_hy
-
-        if corner_r == 0.0:
-            denom = dx * dx + dy * dy + dz * dz
-            if denom > 0.0:
-                t_star = -((ax - cx) * dx + (ay - cy) * dy + az * dz) / denom
-                if t_lo < t_star < t_hi:
-                    d_s = _eval_t(t_star)
-                    if d_s < best:
-                        best = d_s
-            continue
-
-        def _half_deriv(t_val: float) -> float:
-            ux = (ax + t_val * dx) - cx
-            uy = (ay + t_val * dy) - cy
-            zt = az + t_val * dz
-            rho = _math_hypot(ux, uy)
-            if rho <= corner_r:
-                return zt * dz
-            return (1.0 - corner_r / rho) * (ux * dx + uy * dy) + zt * dz
-
-        if _half_deriv(t_lo) < 0.0 < _half_deriv(t_hi):
-            lo, hi = t_lo, t_hi
-            for _ in range(_BISECT_ITERS):
-                mid = 0.5 * (lo + hi)
-                if _half_deriv(mid) < 0.0:
-                    lo = mid
-                else:
-                    hi = mid
-            d_s = _eval_t(0.5 * (lo + hi))
-            if d_s < best:
-                best = d_s
-
-    return _clean_zero(best)
+        lo, hi = Decimal(0), Decimal(1)
+        best = min(d0, d1)
+        for _ in range(_BISECT_ITERS):
+            t = (lo + hi) / 2
+            slope, squared = evaluate(a[0] + t * dx, a[1] + t * dy, a[2] + t * dz)
+            best = min(best, squared)
+            if not slope:
+                break
+            if slope < 0:
+                lo = t
+            else:
+                hi = t
+        return float(best.sqrt())
 
 
 def _polyline_dist(
-    pts: Tuple[Tuple[float, float, float], ...],
-    center: Tuple[float, float, float],
-    m_hat: Tuple[float, float, float],
-    s_hat: Tuple[float, float, float],
-    b_hat: Tuple[float, float, float],
+    points_lps: Tuple[_Vec3, ...],
+    center_lps: _Vec3,
+    m_hat: _Decimal3,
+    s_hat: _Decimal3,
+    b_hat: _Decimal3,
     half_w: float,
     half_h: float,
     corner_r: float,
 ) -> float:
-    local_pts = [
-        (_dot3(_sub3(p, center), m_hat), _dot3(_sub3(p, center), s_hat), _dot3(_sub3(p, center), b_hat))
-        for p in pts
-    ]
-    best = math.inf
-    for i in range(len(local_pts) - 1):
-        d = _segment_to_rounded_rect_dist_local(local_pts[i], local_pts[i + 1], half_w, half_h, corner_r)
-        if d < best:
-            best = d
-            if best == 0.0:
-                return 0.0
-    return _clean_zero(best)
+    # Shift before projecting and keep the original float values through Decimal
+    # conversion. A long chord can pass within a fraction of a mm of the window.
+    with localcontext(_GEOMETRY_CONTEXT):
+        previous = None
+        best = math.inf
+        for point in points_lps:
+            rel = _offset(point, center_lps)
+            current = (_dot3(rel, m_hat), _dot3(rel, s_hat), _dot3(rel, b_hat))
+            if previous is not None:
+                distance = _segment_to_rounded_rect_dist_local(previous, current, half_w, half_h, corner_r)
+                best = min(best, distance)
+                if not best:
+                    break
+            previous = current
+        return best
 
 
 def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
@@ -554,7 +444,7 @@ def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any
         raise LateralSinusWindowStepError(f"{prefix}.requires_doctor_confirmation: MUST_BE_TRUE")
 
     status = raw_qc["status"]
-    if type(status) is not str or status not in ("PASS", "FAIL"):
+    if type(status) is not str or status not in ("PASS", "FAIL", "UNKNOWN"):
         raise LateralSinusWindowStepError(f"{prefix}.status: INVALID")
     passed = _req_bool(raw_qc["passed"], f"{prefix}.passed")
     try:
@@ -570,7 +460,7 @@ def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any
     half_w = 0.5 * w
     half_h = 0.5 * h
     exp_area = _clean_zero(w * h - (4.0 - _MATH_PI) * r * r)
-    exp_inf_h = _clean_zero(_dot3(_sub3(center, floor_pt), s_hat) - half_h)
+    exp_inf_h = _floor_height(center, floor_pt, s_hat, half_h)
 
     exp_min_psaa: Optional[float] = None
     exp_max_diam: Optional[float] = None
@@ -638,16 +528,23 @@ def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any
     obs_tol = _btol(obs_thr)
     if exp_min_septum is not None and exp_min_septum < obs_thr - obs_tol:
         exp_reasons_list.append("ANTRAL_SEPTUM_INTERFERENCE")
-    if (exp_min_root is not None and exp_min_root < obs_thr - obs_tol) or (
-        exp_min_foramen is not None and exp_min_foramen < obs_thr - obs_tol
-    ):
+    if exp_min_root is not None and exp_min_root < obs_thr - obs_tol:
         exp_reasons_list.append("ADJACENT_ROOT_CLEARANCE_VIOLATION")
+    if exp_min_foramen is not None and exp_min_foramen < obs_thr - obs_tol:
+        exp_reasons_list.append("INFRAORBITAL_FORAMEN_CLEARANCE_VIOLATION")
     if wall > th["max_lateral_wall_thickness_mm"] + _btol(th["max_lateral_wall_thickness_mm"]):
         exp_reasons_list.append("LATERAL_WALL_TOO_THICK")
 
+    if exp_reasons_list:
+        exp_status = "FAIL"
+    else:
+        if not vessels_clean:
+            exp_reasons_list.append("PSAA_UNASSESSED")
+        if not obstacles_clean:
+            exp_reasons_list.append("OBSTACLES_UNASSESSED")
+        exp_status = "UNKNOWN" if exp_reasons_list else "PASS"
     exp_reasons = tuple(exp_reasons_list)
-    exp_passed = len(exp_reasons) == 0
-    exp_status = "PASS" if exp_passed else "FAIL"
+    exp_passed = exp_status == "PASS"
 
     # Cross-check persisted scalar metrics and verdict against independent recomputation
     if _req_int(raw_qc["n_psaa_vessels"], f"{prefix}.n_psaa_vessels") != len(vessels_clean):
@@ -711,6 +608,22 @@ def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any
     return row, reasons
 
 
+def _validate_review_graph(graph: object) -> None:
+    # Inspect storage only. Never invoke a supplied __class__, log or key equality hook.
+    if (type(graph) is not _ORIG_REVIEW_GRAPH or type(_ORIG_LOG) is not property
+            or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_LOG):
+        raise LateralSinusWindowStepError("review_graph: INVALID_GRAPH_OR_LOG_DESCRIPTOR")
+    raw = object.__getattribute__(graph, "__dict__")
+    if (type(raw) is not dict or any(type(k) is not str for k in raw)
+            or raw.keys() != _GRAPH_FIELDS.keys()
+            or any(type(raw[k]) is not cls for k, cls in _GRAPH_FIELDS.items())):
+        raise LateralSinusWindowStepError("review_graph: INVALID_FIELDS")
+    log = object.__getattribute__(raw["_log_entries"], "__dict__")
+    if (type(log) is not dict or any(type(k) is not str for k in log)
+            or log.get("_owner") is not graph):
+        raise LateralSinusWindowStepError("review_graph: INVALID_LOG_OWNER")
+
+
 def lateral_sinus_window_diagnostics(
     qc_results: Union[LateralSinusWindowQC, Sequence[LateralSinusWindowQC]],
     *,
@@ -725,8 +638,8 @@ def lateral_sinus_window_diagnostics(
     """
     clean_tag = _guard_id(case_tag, "case_tag")
 
-    if review_graph is not None and not isinstance(review_graph, _REVIEW_GRAPH_TYPE):
-        raise LateralSinusWindowStepError("review_graph: MUST_BE_REVIEW_GRAPH_OR_NONE")
+    if review_graph is not None:
+        _validate_review_graph(review_graph)
 
     if type(qc_results) is LateralSinusWindowQC:
         items: Tuple[Any, ...] = (qc_results,)
@@ -744,6 +657,7 @@ def lateral_sinus_window_diagnostics(
     blocking_set: Set[str] = set()
     n_passed = 0
     n_failed = 0
+    n_unknown = 0
     min_psaa_all: Optional[float] = None
     max_diam_all: Optional[float] = None
     min_septum_all: Optional[float] = None
@@ -760,6 +674,8 @@ def lateral_sinus_window_diagnostics(
 
         if row["passed"]:
             n_passed += 1
+        elif row["status"] == "UNKNOWN":
+            n_unknown += 1
         else:
             n_failed += 1
         blocking_set.update(reasons)
@@ -780,8 +696,8 @@ def lateral_sinus_window_diagnostics(
         if v is not None and (min_foramen_all is None or v < min_foramen_all):
             min_foramen_all = v
 
-    overall_passed = n_failed == 0
-    overall_status = "PASS" if overall_passed else "FAIL"
+    overall_status = "FAIL" if n_failed else "UNKNOWN" if n_unknown else "PASS"
+    overall_passed = overall_status == "PASS"
     blocking_reasons = [code for code in _REASON_ORDER if code in blocking_set]
 
     payload: Dict[str, Any] = {
@@ -795,6 +711,7 @@ def lateral_sinus_window_diagnostics(
         "n_windows": len(window_rows),
         "n_passed": n_passed,
         "n_failed": n_failed,
+        "n_unknown": n_unknown,
         "min_psaa_clearance_mm_overall": min_psaa_all,
         "max_psaa_diameter_mm_overall": max_diam_all,
         "min_septum_clearance_mm_overall": min_septum_all,

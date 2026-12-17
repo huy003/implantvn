@@ -67,7 +67,7 @@ def _baseline_window(**overrides: Any) -> LateralSinusWindowSpec:
     Local frame:
     - buccal_normal_lps = (0, -1, 0) (anterior-buccal)
     - superior_dir_lps  = (0, 0, 1)  (superior +Z)
-    - mesiodistal_dir   = s x b = (-1, 0, 0)
+    - mesiodistal_dir   = s x b = (1, 0, 0)
     Center at (0, 0, 7) with height=8 -> inferior border at z=3, floor point at (0, 0, 0) -> 3.0 mm.
     """
     params: dict[str, Any] = dict(
@@ -162,6 +162,46 @@ def test_analytical_caldwell_luc_window_pass_and_exact_metrics() -> None:
     assert json.loads(json.dumps(diag, allow_nan=False)) == diag
 
 
+@pytest.mark.parametrize(
+    ("assessment", "reasons"),
+    [
+        ({}, ("PSAA_UNASSESSED", "OBSTACLES_UNASSESSED")),
+        ({"psaa_vessels": [], "obstacles": [_safe_root()]}, ("PSAA_UNASSESSED",)),
+        ({"psaa_vessels": [_safe_psaa()], "obstacles": []}, ("OBSTACLES_UNASSESSED",)),
+    ],
+)
+def test_unassessed_anatomy_blocks_pass_and_hard_failure_takes_precedence(assessment, reasons) -> None:
+    th = _baseline_thresholds()
+    qc = evaluate_lateral_sinus_window_qc(_baseline_window(), thresholds=th, **assessment)
+    assert qc.status == "UNKNOWN" and qc.passed is False
+    assert qc.failure_reasons == reasons
+    diag = lateral_sinus_window_diagnostics(qc)
+    assert diag["status"] == diag["windows"][0]["status"] == "UNKNOWN"
+    assert diag["blocking_reasons"] == list(reasons)
+    assert diag["passed"] is False
+
+    failure = evaluate_lateral_sinus_window_qc(
+        _baseline_window(window_id="LSW-2", lateral_wall_thickness_mm=4.5), thresholds=th, **assessment
+    )
+    diag = lateral_sinus_window_diagnostics([qc, failure])
+    assert failure.status == diag["overall_status"] == "FAIL"
+    assert (diag["n_failed"], diag["n_unknown"]) == (1, 1)
+
+    forged = copy.deepcopy(qc)
+    forged.__dict__.update(passed=True, status="PASS", failure_reasons=())
+    with pytest.raises(LateralSinusWindowError):
+        forged.validate()
+    with pytest.raises(LateralSinusWindowStepError):
+        lateral_sinus_window_diagnostics(forged)
+
+
+def test_numeric_overflow_is_zero_echo_domain_error() -> None:
+    with pytest.raises(LateralSinusWindowError) as caught:
+        _baseline_window(lateral_wall_thickness_mm=10**400)
+    assert str(caught.value) == "lateral_wall_thickness_mm: NON_FINITE_NUMBER"
+    assert caught.value.__suppress_context__
+
+
 def test_degenerate_circle_and_sharp_rectangle_and_zero_length_segment() -> None:
     # Full circle: w=8, h=8, r=4 -> area = pi * 16
     win_circle = _baseline_window(width_mm=8.0, height_mm=8.0, corner_radius_mm=4.0)
@@ -174,6 +214,7 @@ def test_degenerate_circle_and_sharp_rectangle_and_zero_length_segment() -> None
     qc_c = evaluate_lateral_sinus_window_qc(
         win_circle,
         psaa_vessels=(v_pt,),
+        obstacles=(_safe_root(),),
         thresholds=_baseline_thresholds(),
     )
     assert qc_c.passed is True
@@ -185,6 +226,8 @@ def test_degenerate_circle_and_sharp_rectangle_and_zero_length_segment() -> None
     win_sharp = _baseline_window(corner_radius_mm=0.0)
     qc_s = evaluate_lateral_sinus_window_qc(
         win_sharp,
+        psaa_vessels=(_safe_psaa(),),
+        obstacles=(_safe_root(),),
         thresholds=_baseline_thresholds(min_corner_radius_mm=0.0),
     )
     assert qc_s.passed is True
@@ -192,7 +235,7 @@ def test_degenerate_circle_and_sharp_rectangle_and_zero_length_segment() -> None
 
 
 # ---------------------------------------------------------------------------
-# 2. All 9 clinical failure modes + mid-segment / corner-arc continuous accuracy
+# 2. Clinical failure modes + mid-segment / corner-arc continuous accuracy
 # ---------------------------------------------------------------------------
 
 
@@ -277,6 +320,51 @@ def test_continuous_3d_skew_segment_corner_arc_matches_dense_ground_truth() -> N
     assert abs(exact_d - brute_d) < 1e-9
 
 
+@pytest.mark.parametrize("xs", [(-1e8, 5), (-1e8, -20, 5)])
+def test_long_psaa_corner_intersection_is_invariant_to_subdivision_and_reversal(xs) -> None:
+    points = tuple((x, x - 5, x + 6) for x in xs)
+    # Minimize 2*(x-3-sqrt(2))**2 + (5-x)**2 over the upper right arc.
+    expected = (2 - math.sqrt(2)) * math.sqrt(2 / 3) - 0.6
+    for order in (points, points[::-1]):
+        qc = evaluate_lateral_sinus_window_qc(
+            _baseline_window(), thresholds=_baseline_thresholds(min_psaa_clearance_mm=0.1),
+            psaa_vessels=[PsaaVesselCanalSpec("X", order, 1.2)], obstacles=[_safe_root()],
+        )
+        diag = lateral_sinus_window_diagnostics(qc)
+        assert qc.status == diag["status"] == "FAIL"
+        assert qc.failure_reasons == ("PSAA_VESSEL_CLEARANCE_VIOLATION",)
+        assert qc.min_psaa_clearance_mm == pytest.approx(expected, abs=1e-14)
+        assert diag["min_psaa_clearance_mm_overall"] == qc.min_psaa_clearance_mm
+
+
+def test_long_psaa_endpoint_below_tolerance_is_preserved() -> None:
+    points = ((-1e9, 0, 7), (-7.5 + 2**-25, 0, 7))
+    for order in (points, points[::-1]):
+        qc = evaluate_lateral_sinus_window_qc(
+            _baseline_window(), thresholds=_baseline_thresholds(),
+            psaa_vessels=[PsaaVesselCanalSpec("X", order, 1)], obstacles=[_safe_root()],
+        )
+        assert qc.min_psaa_clearance_mm == 2 - 2**-25
+        assert qc.status == lateral_sinus_window_diagnostics(qc)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("d", [0, 1000, 5000])
+@pytest.mark.parametrize(("i", "j"), [(0, -5), (3, -4)])
+def test_near_parallel_frame_preserves_floor_failure_after_rotation_and_shift(d, i, j) -> None:
+    window = _baseline_window(
+        center_lps=(d, 0, 7), buccal_normal_lps=(i, j, 0), superior_dir_lps=(i, j, 5.05e-6),
+        sinus_floor_plane_point_lps=(d + 8 * i, 8 * j, 1.000000004),
+    )
+    qc = evaluate_lateral_sinus_window_qc(
+        window, thresholds=_baseline_thresholds(),
+        psaa_vessels=[PsaaVesselCanalSpec("P", ((d, 0, 18),) * 2, 1)],
+        obstacles=[dc_replace(_safe_root(), points_lps=((d, 0, 25),) * 2)],
+    )
+    assert qc.inferior_border_height_above_floor_mm == pytest.approx(1.999999996, abs=1e-14)
+    assert qc.failure_reasons == ("INFERIOR_BORDER_HEIGHT_OUT_OF_RANGE",)
+    assert qc.status == lateral_sinus_window_diagnostics(qc)["status"] == "FAIL"
+
+
 def test_underwood_septum_piercing_window_plane_fails() -> None:
     """Septum segment goes from y=-6 to y=+6 piercing the window interior at (0, 0, 7)."""
     win = _baseline_window()
@@ -327,7 +415,9 @@ def test_adjacent_premolar_root_and_infraorbital_foramen_violations() -> None:
         thresholds=_baseline_thresholds(),
     )
     assert qc_iof.passed is False
-    assert qc_iof.failure_reasons == ("ADJACENT_ROOT_CLEARANCE_VIOLATION",)
+    assert qc_iof.failure_reasons == ("INFRAORBITAL_FORAMEN_CLEARANCE_VIOLATION",)
+    assert qc_iof.min_root_clearance_mm is None
+    assert lateral_sinus_window_diagnostics(qc_iof)["blocking_reasons"] == list(qc_iof.failure_reasons)
     assert qc_iof.min_foramen_clearance_mm is not None
     assert math.isclose(qc_iof.min_foramen_clearance_mm, 0.5, abs_tol=1e-13)
 
@@ -495,9 +585,10 @@ def test_scale_aware_ulp_boundary_tolerance() -> None:
     def _btol(thr: float) -> float:
         return 1e-9 * max(1.0, abs(thr))
 
+    assessed = dict(psaa_vessels=(_safe_psaa(),), obstacles=(_safe_root(),), thresholds=th)
     # Width lower bound (8.0 mm)
     tol_w = _btol(th.min_window_width_mm)
-    assert evaluate_lateral_sinus_window_qc(_baseline_window(width_mm=8.0 - 0.5 * tol_w), thresholds=th).passed is True
+    assert evaluate_lateral_sinus_window_qc(_baseline_window(width_mm=8.0 - 0.5 * tol_w), **assessed).passed is True
     assert evaluate_lateral_sinus_window_qc(_baseline_window(width_mm=8.0 - 2.0 * tol_w), thresholds=th).failure_reasons == (
         "WINDOW_WIDTH_OUT_OF_RANGE",
     )
@@ -506,7 +597,7 @@ def test_scale_aware_ulp_boundary_tolerance() -> None:
     tol_wall = _btol(th.max_lateral_wall_thickness_mm)
     assert evaluate_lateral_sinus_window_qc(
         _baseline_window(lateral_wall_thickness_mm=3.0 + 0.5 * tol_wall),
-        thresholds=th,
+        **assessed,
     ).passed is True
     assert evaluate_lateral_sinus_window_qc(
         _baseline_window(lateral_wall_thickness_mm=3.0 + 2.0 * tol_wall),
@@ -525,7 +616,9 @@ def test_scale_aware_ulp_boundary_tolerance() -> None:
         points_lps=((-4.0, 0.0, 13.5 - 2.0 * tol_p), (4.0, 0.0, 13.5 - 2.0 * tol_p)),
         vessel_diameter_mm=1.0,
     )
-    assert evaluate_lateral_sinus_window_qc(_baseline_window(), psaa_vessels=(v_pass,), thresholds=th).passed is True
+    assert evaluate_lateral_sinus_window_qc(
+        _baseline_window(), psaa_vessels=(v_pass,), obstacles=(_safe_root(),), thresholds=th
+    ).passed is True
     assert evaluate_lateral_sinus_window_qc(_baseline_window(), psaa_vessels=(v_fail,), thresholds=th).failure_reasons == (
         "PSAA_VESSEL_CLEARANCE_VIOLATION",
     )
@@ -566,7 +659,8 @@ def test_permutation_and_polyline_reversal_invariance() -> None:
 
 def test_direction_scaling_1e200_and_1e_320_and_collinear_rejection() -> None:
     th = _baseline_thresholds()
-    ref = evaluate_lateral_sinus_window_qc(_baseline_window(), psaa_vessels=(_safe_psaa(),), thresholds=th)
+    assessed = dict(psaa_vessels=(_safe_psaa(),), obstacles=(_safe_root(),), thresholds=th)
+    ref = evaluate_lateral_sinus_window_qc(_baseline_window(), **assessed)
 
     for scale in (1e200, 1e-320):
         w_scaled = _baseline_window(
@@ -577,7 +671,7 @@ def test_direction_scaling_1e200_and_1e_320_and_collinear_rejection() -> None:
         assert math.isclose(math.hypot(*m_hat), 1.0, abs_tol=1e-14)
         assert math.isclose(math.hypot(*s_hat), 1.0, abs_tol=1e-14)
         assert math.isclose(math.hypot(*b_hat), 1.0, abs_tol=1e-14)
-        got = evaluate_lateral_sinus_window_qc(w_scaled, psaa_vessels=(_safe_psaa(),), thresholds=th)
+        got = evaluate_lateral_sinus_window_qc(w_scaled, **assessed)
         assert got.passed is True
         assert got.min_psaa_clearance_mm == ref.min_psaa_clearance_mm
         assert got.inferior_border_height_above_floor_mm == ref.inferior_border_height_above_floor_mm
@@ -694,9 +788,10 @@ def test_nfc_nfd_nfkc_duplicate_id_rejection() -> None:
 
     # Vessel ASCII vs NFKC fullwidth duplicate
     v_ascii = PsaaVesselCanalSpec("PSAA-1", ((-8.0, 0.0, 16.0), (8.0, 0.0, 16.0)), 1.0)
-    v_nfkc = PsaaVesselCanalSpec("PSAA-\uff11", ((-8.0, 0.0, 18.0), (8.0, 0.0, 18.0)), 1.0)
-    with pytest.raises(LateralSinusWindowError):
-        evaluate_lateral_sinus_window_qc(win, psaa_vessels=(v_ascii, v_nfkc), thresholds=th)
+    for equivalent in ("ＰＳＡＡ-1", "PSAA-¹"):
+        v_nfkc = dc_replace(v_ascii, vessel_id=equivalent)
+        with pytest.raises(LateralSinusWindowError, match="DUPLICATE_VESSEL_ID"):
+            evaluate_lateral_sinus_window_qc(win, psaa_vessels=(v_ascii, v_nfkc), thresholds=th)
 
     # Obstacle NFC vs NFD duplicate
     o_nfc = AntralSeptumObstacleSpec(nfc_id, "underwood_septum", ((10.0, 0.0, 2.0), (10.0, 0.0, 12.0)), 1.0)
@@ -711,9 +806,19 @@ def test_nfc_nfd_nfkc_duplicate_id_rejection() -> None:
         lateral_sinus_window_diagnostics([qc1, qc2])
 
     qc3 = evaluate_lateral_sinus_window_qc(_baseline_window(window_id="LSW-1"), thresholds=th)
-    qc4 = evaluate_lateral_sinus_window_qc(_baseline_window(window_id="LSW-\uff11"), thresholds=th)
-    with pytest.raises(LateralSinusWindowStepError):
-        lateral_sinus_window_diagnostics([qc3, qc4])
+    for equivalent in ("ＬＳＷ-1", "LSW-¹"):
+        qc4 = evaluate_lateral_sinus_window_qc(_baseline_window(window_id=equivalent), thresholds=th)
+        with pytest.raises(LateralSinusWindowStepError, match="DUPLICATE_WINDOW_ID"):
+            lateral_sinus_window_diagnostics([qc3, qc4])
+
+
+def test_fullwidth_decimal_rejected_before_duplicate_checks() -> None:
+    with pytest.raises(LateralSinusWindowError) as vessel:
+        dc_replace(_safe_psaa(), vessel_id="PSAA-１")
+    assert str(vessel.value) == "vessel_id: FORBIDDEN_UNICODE_CATEGORY"
+    with pytest.raises(LateralSinusWindowError) as window:
+        _baseline_window(window_id="LSW-１")
+    assert str(window.value) == "window_id: FORBIDDEN_UNICODE_CATEGORY"
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +829,9 @@ def test_nfc_nfd_nfkc_duplicate_id_rejection() -> None:
 @pytest.mark.parametrize(
     ("secret_payload", "canary"),
     [
+        ("CANARY^TEST", "CANARY"),
+        ("(0010,0010)", "0010"),
+        ("0010|0020", "0010"),
         ("PatientName=Tran_Van_Bi", "Tran_Van_Bi"),
         ("PatientID=987654321", "987654321"),
         ("doctor.secret@hospital.vn", "hospital.vn"),
@@ -755,6 +863,51 @@ def test_zero_echo_phi_dicom_f06_rejected(secret_payload: str, canary: str) -> N
     assert canary not in str(exc_step.value)
 
 
+def test_review_graph_requires_exact_storage_and_original_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    qc = evaluate_lateral_sinus_window_qc(
+        _baseline_window(), thresholds=_baseline_thresholds(),
+        psaa_vessels=[_safe_psaa()], obstacles=[_safe_root()],
+    )
+
+    def reject(graph):
+        with pytest.raises(LateralSinusWindowStepError, match="review_graph"):
+            lateral_sinus_window_diagnostics(qc, review_graph=graph)
+
+    class Spoof:
+        @property
+        def __class__(self):
+            pytest.fail("diagnostics accessed spoofed __class__")
+
+    reject(Spoof())
+    reject(type("Sub", (ReviewGraph,), {})())
+    reject(object.__new__(ReviewGraph))
+    incomplete = ReviewGraph()
+    incomplete.__dict__ = {"a": {}, "log": []}
+    reject(incomplete)
+    extra = ReviewGraph()
+    extra.__dict__["extra"] = None
+    reject(extra)
+    evil = ReviewGraph()
+    evil.__dict__[type("EvilStr", (str,), {})("a")] = evil.__dict__.pop("a")
+    reject(evil)
+
+    for field, invalid in (("_log_entries", []), ("_log_entries", ReviewGraph().log),
+                           ("_events", ()), ("_events", type("List", (list,), {})())):
+        graph = ReviewGraph()
+        graph.__dict__[field] = invalid
+        reject(graph)
+        assert graph.__dict__[field] is invalid
+
+    graph = ReviewGraph()
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        reject(graph)
+    with monkeypatch.context() as patch:
+        patch.setattr(ReviewGraph, "log", property(lambda self: pytest.fail("read replacement log")))
+        reject(graph)
+    assert lateral_sinus_window_diagnostics(qc, review_graph=graph)["review_graph_attached"] is True
+
+
 def test_clean_vietnamese_clinical_labels_pass_and_review_graph_immutable() -> None:
     th = _baseline_thresholds()
     vi_upper = "Hàm trên: răng 16"
@@ -772,7 +925,9 @@ def test_clean_vietnamese_clinical_labels_pass_and_review_graph_immutable() -> N
         thresholds=th,
         case_id=vi_lower,
     )
-    assert qc_u.passed is True and qc_l.passed is True
+    assert qc_u.passed is True and qc_l.passed is False
+    assert qc_l.status == "UNKNOWN"
+    assert qc_l.failure_reasons == ("PSAA_UNASSESSED", "OBSTACLES_UNASSESSED")
     assert qc_u.to_dict()["window_id"] == vi_upper
     assert qc_l.to_dict()["window_id"] == vi_lower
 
@@ -783,7 +938,10 @@ def test_clean_vietnamese_clinical_labels_pass_and_review_graph_immutable() -> N
     before_log = copy.deepcopy(rg.log)
 
     diag = lateral_sinus_window_diagnostics([qc_u, qc_l], case_tag=vi_upper, review_graph=rg)
-    assert diag["overall_status"] == "PASS"
+    assert diag["overall_status"] == "UNKNOWN"
+    assert diag["passed"] is False
+    assert diag["blocking_reasons"] == list(qc_l.failure_reasons)
+    assert (diag["n_passed"], diag["n_unknown"], diag["n_failed"]) == (1, 1, 0)
     assert diag["n_windows"] == 2
     assert diag["review_graph_attached"] is True
     assert diag["review_graph_mutated"] is False
@@ -890,7 +1048,10 @@ def test_closed_enum_and_zero_duplicated_regex_reuse_of_phi_f06_guard() -> None:
         "LARGE_PSAA_HEMORRHAGE_RISK",
         "ANTRAL_SEPTUM_INTERFERENCE",
         "ADJACENT_ROOT_CLEARANCE_VIOLATION",
+        "INFRAORBITAL_FORAMEN_CLEARANCE_VIOLATION",
         "LATERAL_WALL_TOO_THICK",
+        "PSAA_UNASSESSED",
+        "OBSTACLES_UNASSESSED",
     )
     for rel in (
         "ivn/lateral_sinus_window_qc.py",
@@ -905,4 +1066,3 @@ def test_closed_enum_and_zero_duplicated_regex_reuse_of_phi_f06_guard() -> None:
                 imported.add(node.module)
         assert "re" not in imported, f"{rel} must reuse ivn.phi_f06_guard instead of duplicating regexes"
         assert "ivn.phi_f06_guard" in imported
-
