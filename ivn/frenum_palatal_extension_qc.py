@@ -1461,6 +1461,62 @@ def _exact_segment_to_segment_dist_sq(
     return float(best)
 
 
+def _exact_segment_to_triangle_dist_sq(p: np.ndarray, q: np.ndarray, tri: np.ndarray) -> float:
+    """Resolve a segment against a face using the original binary endpoints."""
+    if np.array_equal(p, q):
+        return _exact_point_to_triangle_dist_sq(p, tri)
+
+    # A transverse crossing can miss all edges. Form the direction only
+    # after conversion so that subtraction cannot move the intersection.
+    a, b, c, start, end = np.array(
+        [[_FRACTION(float(x)) for x in row] for row in (*tri, p, q)], dtype=object
+    )
+    ab, ac, direction = b - a, c - a, end - start
+    normal = np.cross(ab, ac)
+    denom = normal @ direction
+    if denom:
+        t = (normal @ (a - start)) / denom
+        if 0 <= t <= 1:
+            offset = start - a + t * direction
+            u = normal @ np.cross(offset, ac)
+            v = normal @ np.cross(ab, offset)
+            if u >= 0 and v >= 0 and u + v <= normal @ normal:
+                return 0.0
+
+    # Coplanar overlap and parallel interior minima also have a witness
+    # on a segment endpoint or a triangle edge.
+    return min(
+        _exact_point_to_triangle_dist_sq(p, tri),
+        _exact_point_to_triangle_dist_sq(q, tri),
+        *(_exact_segment_to_segment_dist_sq(p, q, tri[i], tri[j]) for i, j in ((0, 1), (1, 2), (2, 0))),
+    )
+
+
+def _original_polyline_clearance(pts: np.ndarray, tri: np.ndarray, pad: float) -> float:
+    """Recheck the continuous minimum without using any recentered witnesses."""
+    lo, hi = tri.min(axis=1), tri.max(axis=1)
+    best_sq = math.inf
+    for p, q in zip(pts, pts[1:]):
+        gap = np.maximum(0.0, np.maximum(np.minimum(p, q) - hi, lo - np.maximum(p, q)))
+        lower_sq = np.einsum("ij,ij->i", gap, gap)
+        # Seed pruning with a real witness, never the rounded centered distance.
+        if best_sq == math.inf:
+            first = int(np.argmin(lower_sq))
+            best_sq = _exact_segment_to_triangle_dist_sq(p, q, tri[first])
+            if best_sq == 0.0:
+                return 0.0
+            lower_sq[first] = math.inf
+        for idx in np.flatnonzero(lower_sq <= (math.sqrt(best_sq) + pad) ** 2):
+            best_sq = min(best_sq, _exact_segment_to_triangle_dist_sq(p, q, tri[idx]))
+            if best_sq == 0.0:
+                return 0.0
+
+    # With no surface crossing the whole connected polyline is on one side.
+    if _generalized_winding_number(pts[0], tri) > 0.5:
+        return 0.0
+    return math.sqrt(best_sq)
+
+
 def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
     """Exact vectorized squared Euclidean distance from point ``p`` to triangles ``tri``.
 
@@ -1863,6 +1919,7 @@ def evaluate_frenum_palatal_extension_qc(
     r_max_sq = float(np.max(np.einsum("ij,ij->i", v_rel, v_rel)))
     bvh = _TRIANGLE_BVH_CLS(v_rel, f_topo)
     v_tree = cKDTree(v_rel)
+    mesh_scale = max(1.0, math.sqrt(r_max_sq), float(np.max(np.abs(centroid))))
 
     measurements: List[ReliefClearanceMeasurement] = []
     frenum_dists: List[float] = []
@@ -1882,8 +1939,19 @@ def evaluate_frenum_palatal_extension_qc(
             raise FrenumPalatalExtensionQCError("points_lps: NON_FINITE_RECENTERED")
         dist_mm = _polyline_to_closed_mesh_distance(pts_rel, tri, tlo, thi, r_max_sq, bvh, v_tree)
         req_mm = s_raw["required_clearance_mm"]
-        margin_mm = _clean_zero(dist_mm - req_mm)
         kind = s_raw["anatomy_kind"]
+        # Both mesh subtractions and the separately rounded polyline origin
+        # can perturb the minimum. This band selects precision only. The
+        # decision below still uses the original, unchanged boundary tolerance.
+        scale = max(mesh_scale, float(np.max(np.abs(pts_arr))), dist_mm)
+        roundoff = 64.0 * np.finfo(np.float64).eps * scale
+        if kind == _MENTAL_ANATOMY_KIND:
+            limit = max(req_mm, thr_raw["min_mental_emergence_clearance_mm"])
+        else:
+            limit = req_mm + thr_raw["min_frenum_clearance_margin_mm"]
+        if abs(dist_mm - limit) <= roundoff + _boundary_tol(limit):
+            dist_mm = _original_polyline_clearance(pts_arr, v_arr[f_arr], roundoff)
+        margin_mm = _clean_zero(dist_mm - req_mm)
         impinged = _structure_is_impinged(
             anatomy_kind=kind,
             required_clearance_mm=req_mm,

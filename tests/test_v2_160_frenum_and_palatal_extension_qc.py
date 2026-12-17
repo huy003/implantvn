@@ -388,6 +388,14 @@ def test_02_midsegment_frenum_impingement_far_from_vertices_and_buried_interior_
     )
     assert qc_zero.min_frenum_clearance_mm == pytest.approx(1.25, abs=1e-12) and qc_zero.status == "PASS"
 
+    # Check the original-coordinate replay independently of its precision trigger.
+    for spec, expected in (
+        (seg_par, 0.75), (seg_skew, expected_skew), (seg_pierce, 0.0),
+        (seg_buried, 0.0), (seg_cop, 0.0), (seg_zero, 1.25),
+    ):
+        measured = fpe_mod._original_polyline_clearance(np.asarray(spec.points_lps), v[f], 1e-12)
+        assert measured == pytest.approx(expected, abs=1e-14)
+
     # (f) Independent SciPy numerical optimization cross-check across 30 randomized 3D skew,
     # obtuse, skinny, and near-parallel (1e-7 rad) triangle-segment pairs!
     from scipy.optimize import minimize
@@ -913,17 +921,31 @@ def test_07_zero_hardcoded_defaults_input_coercion_and_unicode_dup_id_rejection(
             v, f, relief_structures=relief, vibrating_line=vib, flange_edge_thickness_mm=-0.1, flange_extension_depth_mm=8.0, thresholds=thr
         )
 
+    # Non-ASCII decimal digits fail the identifier guard before duplicate checks.
+    forbidden = "FRN\uff11"
+    with pytest.raises(FrenumPalatalExtensionQCError) as exc:
+        AnatomicalReliefPolylineSpec(forbidden, "labial_frenum", ((0., 0., 0.), (1., 0., 0.)), 1.0)
+    assert str(exc.value) == "relief_id: FORBIDDEN_UNICODE_CATEGORY"
+    with pytest.raises(FrenumPalatalExtensionQCError) as exc:
+        evaluate_frenum_palatal_extension_qc(
+            v, f, relief_structures=relief, vibrating_line=vib, flange_edge_thickness_mm=2.0,
+            flange_extension_depth_mm=8.0, thresholds=thr, case_id=forbidden,
+        )
+    assert str(exc.value) == "case_id: FORBIDDEN_UNICODE_CATEGORY"
+
     # NFC / NFD / NFKC duplicate relief_id rejection in core evaluator!
     dup_pairs = [
         ("FRN-1", "FRN-1"),
         ("H\u00e0m_1", "Ha\u0300m_1"),      # NFC vs NFD Vietnamese
-        ("FRN\uff11", "FRN1"),              # NFKC fullwidth digit
+        ("ＦＲＮ1", "FRN1"),                 # NFKC fullwidth letters
+        ("FRN¹", "FRN1"),                    # NFKC superscript
+        ("FRN\u00a01", "FRN 1"),            # NFKC non-breaking space
         ("\ufb01_frn", "fi_frn"),           # NFKC ligature
     ]
     for id_a, id_b in dup_pairs:
         s_a = AnatomicalReliefPolylineSpec(id_a, "labial_frenum", ((-2.0, -18.0, 2.0), (2.0, -18.0, 2.0)), 1.0)
         s_b = AnatomicalReliefPolylineSpec(id_b, "buccal_frenum", ((-24.0, -8.0, 2.0), (-24.0, -4.0, 2.0)), 1.0)
-        with pytest.raises(FrenumPalatalExtensionQCError):
+        with pytest.raises(FrenumPalatalExtensionQCError, match="DUPLICATE_RELIEF_ID"):
             evaluate_frenum_palatal_extension_qc(
                 v, f, relief_structures=[s_a, s_b], vibrating_line=vib, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
             )
@@ -936,7 +958,7 @@ def test_07_zero_hardcoded_defaults_input_coercion_and_unicode_dup_id_rejection(
         qc_b = evaluate_frenum_palatal_extension_qc(
             v, f, relief_structures=relief, vibrating_line=vib, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr, case_id=id_b
         )
-        with pytest.raises(FrenumPalatalExtensionStepError):
+        with pytest.raises(FrenumPalatalExtensionStepError, match="DUPLICATE_CASE_ID"):
             frenum_palatal_extension_diagnostics([qc_a, qc_b])
 
 
@@ -1155,6 +1177,48 @@ def test_09b_clean_vietnamese_and_ascii_labels_pass(clean_label: str) -> None:
 # =============================================================================
 # 10. ReviewGraph Immutability, Multi-Case Aggregation, AST 3.9, & Zero Regex Dupes
 # =============================================================================
+
+
+def test_10_reject_noncanonical_review_graph_without_invoking_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EvilStr(str):
+        pass
+
+    class GraphSubclass(ReviewGraph):
+        pass
+
+    def reject(graph: ReviewGraph) -> None:
+        with pytest.raises(FrenumPalatalExtensionStepError, match="review_graph:"):
+            frenum_palatal_extension_diagnostics([], review_graph=graph)
+
+    reject(GraphSubclass())
+    graph = ReviewGraph()
+    for key in tuple(vars(graph)):
+        value = vars(graph).pop(key)
+        reject(graph)
+        vars(graph)[EvilStr(key)] = value
+        reject(graph)
+        del vars(graph)[key]
+        vars(graph)[key] = value
+    vars(graph)["extra"] = None
+    reject(graph)
+
+    graph = ReviewGraph()
+    log_key = "_log_entries" if "_log_entries" in vars(graph) else "log"
+    original = vars(graph)[log_key]
+    if type(original) is not list:
+        vars(graph)[log_key] = []
+        reject(graph)
+    class LogSubclass(type(original)):
+        pass
+
+    vars(graph)[log_key] = list.__new__(LogSubclass)
+    reject(graph)
+    vars(graph)[log_key] = original
+    if "log" in ReviewGraph.__dict__:
+        monkeypatch.delattr(ReviewGraph, "log")
+        reject(graph)
+    monkeypatch.setattr(ReviewGraph, "log", property(lambda self: pytest.fail("descriptor executed")), raising=False)
+    reject(graph)
 
 
 def test_10_review_graph_immutability_diagnostics_contract_and_ast39() -> None:
@@ -1787,6 +1851,49 @@ def _independent_exact_point_triangle_dist(p: np.ndarray, tri: np.ndarray) -> fl
             best = d_sq
     assert best is not None
     return math.sqrt(float(best))
+
+
+@pytest.mark.parametrize("seed", range(21600, 21632))
+@pytest.mark.parametrize("extended", (False, True))
+def test_r4_original_clearance_decision(seed: int, extended: bool) -> None:
+    """AUDIT_V2160R2. Both false PASS (21619) and false FAIL (21621) are regressions."""
+    length, h, req = 1e9, 10.0, 0.5
+    v = np.array([[0., 0., 0.], [length, 0., 0.], [.51234567 * length, h, 0.],
+                  [.39 * length, .25 * h, .12 * length]])
+    faces = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]])
+    p = np.array([.45 * length, .34 * h, -.049999999 * h])
+    rot, trans = _random_se3(seed, t_norm=1000.)
+    verts = v @ rot.T + trans
+    x = rot @ p + trans
+    y = rot @ (p - [0., 0., 1.]) + trans if extended else x
+
+    # Certify the closest pair on the transformed binary inputs. Face 012
+    # supports the tetrahedron, x projects inside it and y is no closer.
+    a, b, c, d, start, end = np.array(
+        [[Fraction(float(val)) for val in row] for row in (*verts, x, y)], dtype=object
+    )
+    normal = np.cross(b - a, c - a)
+    height = (start - a) @ normal
+    assert (d - a) @ normal > 0 > height >= (end - a) @ normal
+    norm_sq = normal @ normal
+    projection = start - normal * (height / norm_sq)
+    for u, w in ((a, b), (b, c), (c, a)):
+        assert np.cross(w - u, projection - u) @ normal > 0
+    expected = math.sqrt(float(height ** 2 / norm_sq))
+    passed = expected >= req - 1e-9
+    status = "PASS" if passed else "FAIL"
+
+    spec = AnatomicalReliefPolylineSpec("MNT", "mental_nerve_emergence", (tuple(x), tuple(y)), req)
+    qc = evaluate_frenum_palatal_extension_qc(
+        verts, faces, relief_structures=[spec], vibrating_line=None,
+        flange_edge_thickness_mm=2., flange_extension_depth_mm=5.,
+        thresholds=FrenumPalatalThresholds(0., req, 0., 1.5, 12.),
+    )
+    diag = frenum_palatal_extension_diagnostics([qc])
+    assert qc.mesh_topology_valid
+    assert (qc.status, qc.passed, diag["overall_status"], diag["passed"]) == (status, passed, status, passed)
+    assert qc.min_mental_emergence_clearance_mm == expected
+    assert diag["min_mental_emergence_clearance_mm_overall"] == expected
 
 
 def test_15_r3_p0_1_sliver_interior_projection_regression() -> None:

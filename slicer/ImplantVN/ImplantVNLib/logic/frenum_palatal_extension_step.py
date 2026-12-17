@@ -65,6 +65,16 @@ _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 _DICOM_GEOM_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 
+# ReviewGraph stores the legacy log directly and exposes the audit log via
+# a property on newer runtimes. Inspect only the original backing storage.
+_graph_sample = _REVIEW_GRAPH_CLS()
+_GRAPH_FIELDS = frozenset(vars(_graph_sample))
+_NO_LOG_PROPERTY = object()
+_GRAPH_LOG_PROPERTY = _REVIEW_GRAPH_CLS.__dict__.get("log", _NO_LOG_PROPERTY)
+_GRAPH_LOG_FIELD = "_log_entries" if "_log_entries" in _GRAPH_FIELDS else "log"
+_GRAPH_LOG_TYPE = type(vars(_graph_sample)[_GRAPH_LOG_FIELD])
+del _graph_sample
+
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(_ALLOWED_REASONS_SRC)
 _ALLOWED_STATUSES: FrozenSet[str] = frozenset(_ALLOWED_STATUSES_SRC)
 _ALLOWED_KINDS: FrozenSet[str] = frozenset(_ALLOWED_KINDS_SRC)
@@ -157,12 +167,17 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise FrenumPalatalExtensionStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
-    try:
-        artifacts = object.__getattribute__(review_graph, "a")
-        log_entries = object.__getattribute__(review_graph, "log")
-    except AttributeError:
-        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE") from None
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    state = object.__getattribute__(review_graph, "__dict__")
+    if (
+        type(state) is not dict
+        or any(type(key) is not str for key in state)
+        or state.keys() != _GRAPH_FIELDS
+        or _REVIEW_GRAPH_CLS.__dict__.get("log", _NO_LOG_PROPERTY) is not _GRAPH_LOG_PROPERTY
+    ):
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE")
+    artifacts = state["a"]
+    log_entries = state[_GRAPH_LOG_FIELD]
+    if type(artifacts) is not dict or type(log_entries) is not _GRAPH_LOG_TYPE:
         raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
     return {
         "attached": True,
