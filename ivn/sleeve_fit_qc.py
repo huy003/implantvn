@@ -275,9 +275,9 @@ _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
 _DIGIT_SEP_STRIP_RE = re.compile(r"[\W_]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
-_DICOM_TAG_SEP = r"[\s,._\-/:*=+|;~#()\[\]]*"
+_DICOM_TAG_SEP = r"[\W_]*(?:0x)?"
 _DICOM_NUMERIC_TAG_RE = re.compile(
-    r"(?<!\d)"
+    r"(?<!\d)(?:0x)?"
     r"(?:"
     r"0010" + _DICOM_TAG_SEP + r"[0-9A-Fa-f]{4}"
     r"|0008" + _DICOM_TAG_SEP + r"(?:001[2-58]|002[0-5Aa]|003[0-5]|005[01]|008[0-2]|009[0246CcDd]|0201|1010|103[0Ee]|104[0189]|105[02]|106[02]|107[02]|108[04]|111[01]|1120|1140|1155|1195|2111|3010|4000)"
@@ -384,43 +384,74 @@ _PHI_STRIPPED_MARKER_RE = re.compile(
     r")"
 )
 
+_F06_METRIC_SUFFIX = (
+    r"(?:"
+    r"val(?:ue)?s?|mean|min|max|avg|average|std|med|median|"
+    r"score|scores|unit|units|raw|num|cal(?:ibrated)?|"
+    r"level|levels|scale|index|idx|map|data|est(?:imated)?|"
+    r"stat|stats|range|metric|metrics|norm(?:alized)?|"
+    r"thresh(?:old)?|class|grade|hist|profile|reading|readings|"
+    r"intensity|intensities|count|cnt|sd|rms|iqr|pct|perc|percentile|"
+    r"quant(?:ile)?|bin|bins|peak|ref|orig|corr(?:ected)?|adj(?:usted)?|"
+    r"qual(?:ity)?|meas(?:ured)?|calc(?:ulated)?|obs(?:erved)?|pred(?:icted)?|"
+    r"cutoff|tier|band|sigma|var(?:iance)?|delta|diff|bias|shift|noise|snr|cnr|"
+    r"bone|cbct|voxel|roi|site"
+    r")"
+)
+_F06_GLUED_PREFIX_LONG = (
+    r"(?:bone|cbct|voxel|roi|cortical|trabecular|site|jaw|ridge|crest|maxilla|mandible|tissue|scan)"
+)
+_F06_GLUED_PREFIX_SHORT = (
+    r"(?:ct|raw|mean|max|avg|std|med|val|score|unit|cal|level|scale|index)"
+)
+
 # Pass A: F06 quantitative bone density / uncalibrated CBCT HU claims (raw & NFD-folded tokens).
-# Preserves clean clinical/Vietnamese labels ("IMP-46", "SLV-36", "GUIDED2", "QUAD_1", "ID_1",
+# Preserves clean clinical/Vietnamese labels ("IMP-46", "SLV-36", "GUIDED2", "QUAD_1", "ARCH-U1", "ID_1",
 # "CAD_2", "thu_nghiem_1", "chu_vi_1", "huấn_luyện_mô_hình", "adobe", "Hàm dưới", "Hàm trên",
 # "Hàm dưới: răng 46", "Hàm trên: răng 16", "Vùng răng 46: máng hướng dẫn").
 _F06_RAW_RE = re.compile(
-    r"(?:"
-    r"hounsfield"
-    r"|misch"
-    r"|lekholm"
-    r"|zarb"
-    r"|gr[ae]y(?:[\W_]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
-    r"|(?<![^\W\d_])(?:do|muc|thang|gia[\W_]*tri|chi[\W_]*so)[\W_]*xam(?![^\W\d_])"
-    r"|(?<![^\W\d_])xam[\W_]*[-+]?\d+"
-    r"|(?<![^\W\d_])[-+]?\d+(?:\.\d+)?[\W_]*xam(?![^\W\d_])"
-    r"|density"
-    r"|(?<![^\W\d_])mat[\W_]*do(?:[\W_]*(?:xuong|dinh[\W_]*luong)|(?:$|[\W_0-9]))"
-    r"|cort"
-    r"|trabec"
-    r"|mineral"
-    r"|bmd"
-    r"|calibrated"
-    r"|(?<![^\W\d_])h[\W_]*u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu[\W_]*(?:val(?:ue)?s?|mean|min|max|avg|std|med|score|scores|unit|units|raw|num|cal|level|scale|index|\d+)"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\W_]*h[\W_]*u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])g[\W_]*v\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])gv[\W_]*(?:val(?:ue)?s?|mean|min|max|avg|std|med|score|scores|unit|units|raw|num|cal|level|scale|index|\d+)"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\W_]*g[\W_]*v\.?(?![^\W\d_])"
-    r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z\d\W_]))"
-    r"|(?-i:(?<=[a-z])(?:HU|GV))"
-    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
-    r"|(?-i:(?<=[A-Z])(?:HU|GV)(?:raw|val(?:ue)?s?|mean|min|max|avg|average|std|med|median|score|scores|unit|units|level|levels|scale|index|idx|cal|calibrated|map|num|data|est|\d))"
-    r"|(?<![^\W\d_])(?:bone|cbct|voxel|roi|cortical|trabecular|site)(?:hu|gv)(?=[a-z\d\W_]|$)"
-    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\W_]*\d+|(?![A-Za-z])))"
-    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\W_]*\d+|(?![a-z])))"
-    r"|(?<![^\W_])d[\W_]*[1-5](?![^\W_])"
-    r"|(?-i:(?<=[A-Z])d[\W_]*[1-5](?![A-Za-z0-9])|(?<=[a-z])D[\W_]*[1-5](?![A-Za-z0-9]))"
-    r")",
+    "".join(
+        (
+            r"(?:",
+            r"hounsfield",
+            r"|misch",
+            r"|lekholm",
+            r"|zarb",
+            r"|gr[ae]y[\W_]*(?:" + _F06_METRIC_SUFFIX + r"|[-+]?\d+)",
+            r"|(?<![^\W\d_])(?:do|muc|thang|gia[\W_]*tri|chi[\W_]*so)[\W_]*xam(?![^\W\d_])",
+            r"|(?<![^\W\d_])xam[\W_]*[-+]?\d+",
+            r"|(?<![^\W\d_])[-+]?\d+(?:\.\d+)?[\W_]*xam(?![^\W\d_])",
+            r"|density",
+            r"|(?<![^\W\d_])mat[\W_]*do(?:[\W_]*(?:xuong|dinh[\W_]*luong)|(?:$|[\W_0-9]))",
+            r"|cort",
+            r"|trabec",
+            r"|mineral",
+            r"|bmd",
+            r"|calibrated",
+            r"|(?<![^\W\d_])h[\W_]*u\.?(?![^\W\d_])",
+            r"|(?<![^\W\d_])g[\W_]*v\.?(?![^\W\d_])",
+            r"|(?<![^\W\d_])(?:h[\W_]*u|g[\W_]*v)[\W_]*(?:" + _F06_METRIC_SUFFIX + r"|\d+)",
+            r"|(?<![^\W\d_])\d+(?:\.\d+)?[\W_]*(?:h[\W_]*u|g[\W_]*v)(?:\.?(?![^\W\d_])|[\W_]*" + _F06_METRIC_SUFFIX + r")",
+            r"|" + _F06_GLUED_PREFIX_LONG + r"(?:h[\W_]*u|g[\W_]*v)(?=[a-z\d\W_]|$)",
+            r"|(?<![^\W\d_])" + _F06_GLUED_PREFIX_SHORT + r"(?:h[\W_]*u|g[\W_]*v)(?=[a-z\d\W_]|$)",
+            r"|(?<![^\W\d_])min(?:h[+|:;~*=#._/&%!?-]*u|g[+|:;~*=#._/&%!?-]*v)(?=[a-z\d\W_]|$)",
+            r"|(?-i:(?<![A-Za-z])(?:HU|GV)(?=[a-z\d\W_]))",
+            r"|(?-i:(?<![A-Za-z])(?:H[+|:;~*=#&%!?]+U|G[+|:;~*=#&%!?]+V)(?=[a-z\d\W_]))",
+            r"|(?-i:(?<=[a-z])(?:HU|GV))",
+            r"|(?-i:(?<=[a-z])(?:H[\W_]+U|G[\W_]+V)(?:(?![A-Za-z])|[\W_]*(?:(?i:" + _F06_METRIC_SUFFIX + r")|\d)))",
+            r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))",
+            r"|(?-i:(?<=[A-Z])(?:HU|GV)[\W_]*(?:(?i:" + _F06_METRIC_SUFFIX + r")|\d))",
+            r"|(?-i:(?<=[A-Z])(?:H[\W_]+U|G[\W_]+V)[\W_]*(?i:" + _F06_METRIC_SUFFIX + r"))",
+            r"|(?-i:(?<=[A-Z])(?:H[+|:;~*=#&%!?]+U|G[+|:;~*=#&%!?]+V)(?:[\W_]*\d+|(?![A-Za-z])))",
+            r"|(?-i:(?<=[A-Z])(?:h[\W_]*u|Hu|g[\W_]*v|Gv)(?:[\W_]*\d+|[\W_]*(?i:" + _F06_METRIC_SUFFIX + r")|(?![A-Za-z])))",
+            r"|(?-i:(?<=[a-z])(?:H[\W_]*u|G[\W_]*v)(?:[\W_]*\d+|[\W_]*(?i:" + _F06_METRIC_SUFFIX + r")|(?![a-z])))",
+            r"|(?<![^\W_])d[\W_]*[1-5](?![^\W_])",
+            r"|(?<![^\W\d_])d[\W_]*[1-5][\W_]*" + _F06_METRIC_SUFFIX,
+            r"|" + _F06_GLUED_PREFIX_LONG + r"d[\W_]*[1-5](?![0-9])",
+            r"|(?-i:(?<=[A-Z])d[\W_]*[1-5](?![A-Za-z0-9])|(?<=[a-z])D[\W_]*[1-5](?![A-Za-z0-9]))",
+            r")",
+        )
+    ),
     re.IGNORECASE,
 )
 

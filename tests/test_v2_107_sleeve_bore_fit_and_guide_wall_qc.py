@@ -398,6 +398,29 @@ if __name__ == "__main__":
                 raise AssertionError(f"Slicer PHI leak: {bad_phi!r}")
             except GuideSleeveQCError as exc:
                 assert bad_phi not in str(exc)
+        # R5 smoke checks inside PythonSlicer 3.9.10 (all 13 AUDIT_V2107R3 P1-1R2 variants in both fields)
+        for bad_r5_f06 in ("G+Vraw_850", "BONEH+U_850", "SITE_H:Uraw", "G\u00b7Vscore", "H|Umean", "G Vraw", "BONEG+V850"):
+            try:
+                evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=bad_r5_f06))
+                raise AssertionError(f"Slicer R5 F06 sleeve_id leak: {bad_r5_f06!r}")
+            except SleeveFitQCError as exc:
+                assert "F06" in str(exc) and bad_r5_f06 not in str(exc)
+            try:
+                sleeve_bore_fit_diagnostics(qc_ok, case_tag=bad_r5_f06)
+                raise AssertionError(f"Slicer R5 F06 case_tag leak: {bad_r5_f06!r}")
+            except GuideSleeveQCError as exc:
+                assert "F06" in str(exc) and bad_r5_f06 not in str(exc)
+        for bad_r5_dicom in ("0x0010,0x0010", "(0x0010, 0x0020)", "0010&0010", "0010%0010", "0010!0010", "0010?0010"):
+            try:
+                evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=bad_r5_dicom))
+                raise AssertionError(f"Slicer R5 DICOM sleeve_id leak: {bad_r5_dicom!r}")
+            except SleeveFitQCError as exc:
+                assert bad_r5_dicom not in str(exc)
+            try:
+                sleeve_bore_fit_diagnostics(qc_ok, case_tag=bad_r5_dicom)
+                raise AssertionError(f"Slicer R5 DICOM case_tag leak: {bad_r5_dicom!r}")
+            except GuideSleeveQCError as exc:
+                assert bad_r5_dicom not in str(exc)
         for dup_a, dup_b in (("IMP-46", "\uff29\uff2d\uff30-46"), ("IMP-46", "IMP\u201046"), ("SLV-fi-1", "SLV-\ufb01-1")):
             qa = evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=dup_a))
             qb = evaluate_guide_sleeve_bore_fit_qc(v_ok, f_ok, _default_spec(sleeve_id=dup_b))
@@ -1962,6 +1985,203 @@ def test_r4_p1_1r2_gvraw_punct_bullets_dicom_vn_gray_and_latin_ext_confusables(
             _default_spec(sleeve_id=payload)
         with pytest.raises(GuideSleeveQCError):
             sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+
+
+def test_r5_p1_1r2_combined_split_f06_and_hex_punct_dicom_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2107R3 P1-1R2 regression: close all 13 combined F06/DICOM variants and chained combos with zero echo."""
+    import ivn.bone_quality as bone_quality_mod
+    import ivn.phi_f06_guard as phi_guard_mod
+
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+
+    audit_f06_7 = (
+        "G+Vraw_850",
+        "BONEH+U_850",
+        "SITE_H:Uraw",
+        "G\u00b7Vscore",
+        "H|Umean",
+        "G Vraw",
+        "BONEG+V850",
+    )
+    extra_f06 = (
+        "g+vraw_850",
+        "boneh+u_850",
+        "site_h:uraw",
+        "g\u00b7vscore",
+        "h|umean",
+        "g vraw",
+        "boneg+v850",
+        "BONEH+Uraw_850",
+        "BONEG+Vraw_850",
+        "SITEBONEH+U_850",
+        "CBCTBONEG+V850",
+        "SITE_H:Uraw_mean_850",
+        "G+Vraw_score_850",
+        "H|Umean_max",
+        "G\u00b7Vscore_unit",
+        "G Vraw_val_850",
+        "CBCTH+U_850",
+        "VOXELG+Vraw",
+        "ROIH:Umean",
+        "ROIG+V850",
+        "RAWH+U_850",
+        "MEANG+V850",
+        "MINH+U_850",
+        "850H+Uraw",
+        "H\u25e6Uraw",
+        "H&Umean",
+        "G%Vraw",
+        "H!Uscore",
+        "G?Vraw",
+        "CASEH+Uraw",
+        "CASEH+URAW",
+        "TOOTHG+VSCORE",
+        "boneH+U_850",
+        "guideG+Vraw",
+        "BONE\u0126+U_850",
+        "BONE\u0193+V850",
+        "D+2raw",
+        "SITE_D+2raw",
+        "BONED+2",
+        "H+Uboneraw",
+        "G+Vsitescore",
+        "H+Urawmean",
+        "gray_scale",
+        "grey+mean",
+    )
+    audit_dicom_6 = (
+        "0x0010,0x0010",
+        "(0x0010, 0x0020)",
+        "0010&0010",
+        "0010%0010",
+        "0010!0010",
+        "0010?0010",
+    )
+    extra_dicom = (
+        "0X0010,0X0010",
+        "(0x0010,0x0010)",
+        "0x0010,0010",
+        "0010,0x0010",
+        "0x00100010",
+        "0x0010&0x0010",
+        "0x0010%0x0010",
+        "0x0010!0x0010",
+        "0x0010?0x0010",
+        "(0x0008, 0x0050)",
+        "(0x0008, 0x1155)",
+        "(0x0020, 0x000D)",
+        "(0x0038, 0x0010)",
+        "(0x0040, 0x1001)",
+        "ID0x0010,0x0010",
+        "0010@0010",
+        "0010$0010",
+        "0010^0010",
+        "{0010,0010}",
+        "<0010,0010>",
+        "0008&0050",
+        "0008%1155",
+        "0020!000D",
+        "0038?0010",
+        "0040&1001",
+        "0010\u00b70010",
+        "0x0010\u20140x0020",
+    )
+
+    def _forged_sleeve_id(bad_id: str) -> SleeveBoreFitQC:
+        forged_qc = copy.copy(qc_ok)
+        forged_sp = copy.copy(qc_ok.sleeve_spec)
+        object.__setattr__(forged_sp, "sleeve_id", bad_id)
+        object.__setattr__(forged_qc, "sleeve_id", bad_id)
+        object.__setattr__(forged_qc, "sleeve_spec", forged_sp)
+        return forged_qc
+
+    for payload in audit_f06_7 + extra_f06:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=payload))
+        msg_s = str(exc_s.value)
+        assert "F06" in msg_s
+        assert payload not in msg_s and payload[:3] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert "F06" in msg_d
+        assert payload not in msg_d and payload[:3] not in msg_d
+
+        with pytest.raises(GuideSleeveQCError) as exc_sid:
+            sleeve_bore_fit_diagnostics(_forged_sleeve_id(payload))
+        msg_sid = str(exc_sid.value)
+        assert "F06" in msg_sid
+        assert payload not in msg_sid and payload[:3] not in msg_sid
+
+    for payload in audit_dicom_6 + extra_dicom:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=payload))
+        msg_s = str(exc_s.value)
+        assert payload not in msg_s and payload[:3] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_d.value)
+        assert payload not in msg_d and payload[:3] not in msg_d
+
+        with pytest.raises(GuideSleeveQCError) as exc_sid:
+            sleeve_bore_fit_diagnostics(_forged_sleeve_id(payload))
+        msg_sid = str(exc_sid.value)
+        assert payload not in msg_sid and payload[:3] not in msg_sid
+
+    # All 20+ clean clinical & Vietnamese controls preserved verbatim with phi_free=True
+    clean_controls = (
+        "IMP-46",
+        "SLV-36",
+        "SLV_11",
+        "SITE-16",
+        "XNav_F1",
+        "GUIDED2",
+        "QUAD_1",
+        "ARCH-U1",
+        "ARCH-U2",
+        "IMG-V1",
+        "ID_1",
+        "CAD_2",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_nghiem_1",
+        "adobe",
+        "H\u00e0m d\u01b0\u1edbi",
+        "H\u00e0m tr\u00ean",
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "H\u00e0m tr\u00ean: r\u0103ng 16",
+        "V\u00f9ng r\u0103ng 46: m\u00e1ng h\u01b0\u1edbng d\u1eabn",
+        unicodedata.normalize("NFD", "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46"),
+        "m\u00e1ng_ph\u1eabu_thu\u1eadt_46",
+        "H-Upper",
+        "G_View",
+    )
+    for cid in clean_controls:
+        res_a = sleeve_bore_fit_diagnostics(evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=cid)))
+        res_b = sleeve_bore_fit_diagnostics(qc_ok, case_tag=cid)
+        assert res_a["sleeves"][0]["sleeve_id"] == cid == res_b["case_tag"]
+        assert res_a["overall_status"] == "PASS" and res_a["phi_free"] is True
+        assert res_b["overall_status"] == "PASS" and res_b["phi_free"] is True
+
+    # Independent zero-echo enforcement survives monkeypatching of upstream guards & .validate()
+    monkeypatch.setattr(phi_guard_mod, "validate_clean_identifier", lambda val, **_k: val)
+    monkeypatch.setattr(bone_quality_mod, "reject_quantitative_density", lambda *_a, **_k: None)
+    monkeypatch.setattr(SleeveBoreFitQC, "validate", lambda self: None)
+    monkeypatch.setattr(SleeveGeometrySpec, "validate", lambda self: None)
+    for payload in audit_f06_7 + audit_dicom_6:
+        with pytest.raises(SleeveFitQCError) as exc_s:
+            _default_spec(sleeve_id=payload)
+        assert payload not in str(exc_s.value)
+        with pytest.raises(GuideSleeveQCError) as exc_d:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        assert payload not in str(exc_d.value)
+        with pytest.raises(GuideSleeveQCError) as exc_sid:
+            sleeve_bore_fit_diagnostics(_forged_sleeve_id(payload))
+        assert payload not in str(exc_sid.value)
 
 
 def test_r4_p2_1r2_canonical_unicode_duplicate_sleeve_id_rejected() -> None:
