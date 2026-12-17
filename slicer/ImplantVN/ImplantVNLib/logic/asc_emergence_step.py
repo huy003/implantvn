@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import unicodedata
 from dataclasses import fields as _dc_fields
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -43,16 +44,15 @@ _MAX_DIM_MM = 1.0e6
 _UNIT_TOL = 1.0e-6
 _COLLINEAR_SIN_TOL = 1.0e-8
 
-_ALLOWED_REASONS: FrozenSet[str] = frozenset(
-    {
-        "ASC_ANGLE_EXCEEDED",
-        "FACIAL_ESTHETIC_EXIT_VIOLATION",
-        "RESTORATIVE_WALL_TOO_THIN",
-        "CHANNEL_BLIND_OR_NO_EXIT",
-        "CHANNEL_TOO_SHORT",
-        "MESH_TOPOLOGY_INVALID",
-    }
+_ALLOWED_REASONS_ORDER: Tuple[str, ...] = (
+    "ASC_ANGLE_EXCEEDED",
+    "FACIAL_ESTHETIC_EXIT_VIOLATION",
+    "RESTORATIVE_WALL_TOO_THIN",
+    "CHANNEL_BLIND_OR_NO_EXIT",
+    "CHANNEL_TOO_SHORT",
+    "MESH_TOPOLOGY_INVALID",
 )
+_ALLOWED_REASONS: FrozenSet[str] = frozenset(_ALLOWED_REASONS_ORDER)
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -69,6 +69,16 @@ _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
         "false",
     }
 )
+
+
+def _canonical_site_id_key(sid: str) -> str:
+    """Compute NFKC + Unicode-dash-folded + casefolded key for duplicate ``site_id`` detection."""
+    norm = unicodedata.normalize("NFKC", sid)
+    folded = "".join(
+        "-" if (unicodedata.category(ch) == "Pd" or ch == "\u2212") else ch
+        for ch in norm
+    )
+    return folded.casefold()
 
 
 def _ulp_tol(thr: float) -> float:
@@ -221,7 +231,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         piv[1] - (plat[1] + piv_off * imp[1]),
         piv[2] - (plat[2] + piv_off * imp[2]),
     )
-    if piv_err > 1.0e-6 * piv_scale:
+    if piv_err > 1.0e-11 * piv_scale:
         raise AscEmergenceStepError(f"{prefix}.pivot_lps: algebraic pivot mismatch")
 
     # Mirror check 2: angle(implant_axis_lps, asc_axis_lps) == asc_angle_deg
@@ -325,8 +335,10 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         ch_len_out = None
         min_wall_out = None
     elif not exits_ok:
-        if n_wv < 4 or n_cf < 4:
-            raise AscEmergenceStepError(f"{prefix}: valid closed crown requires >= 4 vertices and >= 4 faces")
+        if n_wv < 4 or n_cf < 4 or (n_cf % 2 != 0) or n_cf < 2 * n_wv - 4:
+            raise AscEmergenceStepError(
+                f"{prefix}: valid closed 2-manifold crown requires >= 4 vertices, even >= 4 faces, and F >= 2V - 4"
+            )
         if (
             raw["exit_point_lps"] is not None
             or raw["exit_normal_lps"] is not None
@@ -344,8 +356,10 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         ch_len_out = None
         min_wall_out = None
     else:
-        if n_wv < 4 or n_cf < 4:
-            raise AscEmergenceStepError(f"{prefix}: valid closed crown requires >= 4 vertices and >= 4 faces")
+        if n_wv < 4 or n_cf < 4 or (n_cf % 2 != 0) or n_cf < 2 * n_wv - 4:
+            raise AscEmergenceStepError(
+                f"{prefix}: valid closed 2-manifold crown requires >= 4 vertices, even >= 4 faces, and F >= 2V - 4"
+            )
         exit_pt_out = _exact_coord_vec3(raw["exit_point_lps"], f"{prefix}.exit_point_lps")
         exit_nrm_out = _exact_unit_vec3(raw["exit_normal_lps"], f"{prefix}.exit_normal_lps")
         exit_cos_out = _exact_float(
@@ -390,9 +404,11 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         dz = exit_pt_out[2] - piv[2]
         s_ray = dx * asc[0] + dy * asc[1] + dz * asc[2]
         ray_scale = max(1.0, abs(piv[0]), abs(piv[1]), abs(piv[2]), ch_len_out, abs(s_ray))
-        if s_ray + 1.0e-6 * ray_scale < ch_len_out:
+        if s_ray <= 0.0:
+            raise AscEmergenceStepError(f"{prefix}: exit_point_lps must lie strictly forward along +asc_axis_lps")
+        if s_ray < ch_len_out - 1.0e-6 * max(1.0, ch_len_out):
             raise AscEmergenceStepError(f"{prefix}: exit_point_lps axial distance < channel_length_mm")
-        if math.hypot(dx - s_ray * asc[0], dy - s_ray * asc[1], dz - s_ray * asc[2]) > 1.0e-5 * ray_scale:
+        if math.hypot(dx - s_ray * asc[0], dy - s_ray * asc[1], dz - s_ray * asc[2]) > 1.0e-11 * ray_scale:
             raise AscEmergenceStepError(f"{prefix}: exit_point_lps off bore centerline")
 
         if is_est and (
@@ -463,8 +479,8 @@ def asc_emergence_diagnostics(
     if review_graph is not None:
         from ivn.review import ReviewGraph
 
-        if not isinstance(review_graph, ReviewGraph):
-            raise AscEmergenceStepError("review_graph: must be a ReviewGraph instance or None")
+        if type(review_graph) is not ReviewGraph:
+            raise AscEmergenceStepError("review_graph: must be an exact ReviewGraph instance or None")
 
     if type(qc_results) not in (list, tuple):
         raise AscEmergenceStepError("qc_results: must be an exact list or tuple of AscEmergenceQC")
@@ -473,7 +489,7 @@ def asc_emergence_diagnostics(
 
     site_rows: List[Dict[str, Any]] = []
     seen_site_ids: Set[str] = set()
-    blocking_reasons: List[str] = []
+    blocking_reasons_set: Set[str] = set()
     n_passed = 0
     n_failed = 0
     min_wall_overall: Optional[float] = None
@@ -483,10 +499,10 @@ def asc_emergence_diagnostics(
 
     for idx, qc in enumerate(qc_results):
         row, reasons = _verify_and_serialize_site_qc(qc, idx)
-        sid = row["site_id"]
-        if sid in seen_site_ids:
+        sid_key = _canonical_site_id_key(row["site_id"])
+        if sid_key in seen_site_ids:
             raise AscEmergenceStepError(f"duplicate site_id at qc_results[{idx}]")
-        seen_site_ids.add(sid)
+        seen_site_ids.add(sid_key)
         site_rows.append(row)
 
         if row["status"] == "PASS":
@@ -494,9 +510,7 @@ def asc_emergence_diagnostics(
         else:
             n_failed += 1
 
-        for r in reasons:
-            if r not in blocking_reasons:
-                blocking_reasons.append(r)
+        blocking_reasons_set.update(reasons)
 
         ang = row["asc_angle_deg"]
         if max_angle_overall is None or ang > max_angle_overall:
@@ -513,6 +527,8 @@ def asc_emergence_diagnostics(
         fm = row["facial_incisal_margin_mm"]
         if fm is not None and (min_facial_margin_overall is None or fm < min_facial_margin_overall):
             min_facial_margin_overall = fm
+
+    blocking_reasons: List[str] = [r for r in _ALLOWED_REASONS_ORDER if r in blocking_reasons_set]
 
     if not site_rows:
         overall_status = "UNKNOWN"

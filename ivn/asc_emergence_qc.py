@@ -18,8 +18,9 @@ Key mathematical & safety properties:
 - Overflow-safe direction normalization (scaled norm safe up to ``1e308``, including ``1e200``)
   and intrinsic ``SE(3)``-covariant orthonormal bore & sagittal tooth frames with zero world-axis
   branch switches.
-- Exact Simulation-of-Simplicity (SoS) topological centerline ray-solid interval tracing +
-  Baerentzen-Aanaes angle-weighted exit pseudonormal + exact Sutherland-Hodgman axial-slab
+- Exact Simulation-of-Simplicity (SoS) topological centerline ray-solid interval tracing with
+  exact ``Fraction`` Taylor plane tie-breaking + Baerentzen-Aanaes angle-weighted exit pseudonormal +
+  azimuth-invariant topological exit/entry aperture exclusion & exact Sutherland-Hodgman axial-slab
   polygon clipping for continuous triangle-to-cylinder-segment restorative wall thickness
   (zero discrete ray blind spots, catching ``0.1 mm`` narrow facial concavities).
 """
@@ -85,7 +86,8 @@ _MIN_SIGNED_VOL_MM3 = 1.0e-9
 _UNIT_TOL = 1.0e-6
 _COLLINEAR_SIN_TOL = 1.0e-8
 _CAP_EPS_MM = 1.0e-6
-_COS_CAP_ALIGN = math.cos(math.radians(35.0))
+_COS_APERTURE_CREASE = math.cos(math.radians(17.5)) - 1.0e-9
+_COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -673,7 +675,7 @@ class AscEmergenceQC:
         )
         piv_scale = max(1.0, abs(plat[0]), abs(plat[1]), abs(plat[2]), piv_off)
         piv_err = math.hypot(piv[0] - exp_piv[0], piv[1] - exp_piv[1], piv[2] - exp_piv[2])
-        if piv_err > 1.0e-6 * piv_scale:
+        if piv_err > 1.0e-11 * piv_scale:
             raise AscEmergenceQCError("pivot_lps: contradicts platform_lps + pivot_offset_coronal_mm * implant_axis_lps")
 
         # Algebraic check 2: angle(implant_axis_lps, asc_axis_lps) == asc_angle_deg
@@ -774,8 +776,10 @@ class AscEmergenceQC:
                 raise AscEmergenceQCError("measured metrics must all be None when mesh_topology_valid is False")
             exp_reasons.append("MESH_TOPOLOGY_INVALID")
         elif not exits_ok:
-            if n_wv < 4 or n_cf < 4:
-                raise AscEmergenceQCError("valid closed crown topology requires >= 4 welded vertices and >= 4 faces")
+            if n_wv < 4 or n_cf < 4 or (n_cf % 2 != 0) or n_cf < 2 * n_wv - 4:
+                raise AscEmergenceQCError(
+                    "valid closed 2-manifold crown requires >= 4 vertices, even >= 4 faces, and F >= 2V - 4"
+                )
             if (
                 exit_pt_raw is not None
                 or exit_nrm_raw is not None
@@ -787,8 +791,10 @@ class AscEmergenceQC:
                 raise AscEmergenceQCError("measured metrics must all be None when channel_exits_crown is False")
             exp_reasons.append("CHANNEL_BLIND_OR_NO_EXIT")
         else:
-            if n_wv < 4 or n_cf < 4:
-                raise AscEmergenceQCError("valid closed crown topology requires >= 4 welded vertices and >= 4 faces")
+            if n_wv < 4 or n_cf < 4 or (n_cf % 2 != 0) or n_cf < 2 * n_wv - 4:
+                raise AscEmergenceQCError(
+                    "valid closed 2-manifold crown requires >= 4 vertices, even >= 4 faces, and F >= 2V - 4"
+                )
             exit_pt = _exact_coord_tuple3(exit_pt_raw, "exit_point_lps")
             exit_nrm = _exact_unit_tuple3(exit_nrm_raw, "exit_normal_lps")
             exit_cos = _strict_exact_float(
@@ -836,12 +842,14 @@ class AscEmergenceQC:
             dz = exit_pt[2] - piv[2]
             s_ray = dx * asc[0] + dy * asc[1] + dz * asc[2]
             ray_scale = max(1.0, abs(piv[0]), abs(piv[1]), abs(piv[2]), ch_len, abs(s_ray))
-            if s_ray + 1.0e-6 * ray_scale < ch_len:
+            if s_ray <= 0.0:
+                raise AscEmergenceQCError("exit_point_lps: must lie strictly forward along +asc_axis_lps")
+            if s_ray < ch_len - 1.0e-6 * max(1.0, ch_len):
                 raise AscEmergenceQCError("exit_point_lps: axial distance along asc_axis_lps < channel_length_mm")
             perp_x = dx - s_ray * asc[0]
             perp_y = dy - s_ray * asc[1]
             perp_z = dz - s_ray * asc[2]
-            if math.hypot(perp_x, perp_y, perp_z) > 1.0e-5 * ray_scale:
+            if math.hypot(perp_x, perp_y, perp_z) > 1.0e-11 * ray_scale:
                 raise AscEmergenceQCError("exit_point_lps: does not lie on bore centerline ray from pivot_lps")
 
             if is_est and (
@@ -1220,15 +1228,28 @@ def _sos_edge_sign_at_origin(
     return 0
 
 
-def _trace_bore_centerline_intervals(
+def _trace_ray_intervals(
     V_bore: np.ndarray,
     F_w: np.ndarray,
+    *,
+    qx: float = 0.0,
+    qy: float = 0.0,
 ) -> List[Tuple[float, float, int, int]]:
-    """Trace line ``(x=0, y=0, s in R)`` through closed outward 2-manifold ``(V_bore, F_w)``.
+    """Trace line ``(x=qx, y=qy, s in R)`` through closed outward 2-manifold ``(V_bore, F_w)``.
 
+    Uses exact Edelsbrunner-Mücke Simulation-of-Simplicity (SoS) perturbed at ``(qx + eps, qy + eps^2)``
+    with exact ``Fraction`` plane Taylor expansion ``(z(0,0), dz/dx, dz/dy)`` for tie-breaking so
+    shared vertices/creases never invert ``(-1, +1)`` or flip under ``SE(3) 1000 mm`` transforms.
     Returns disjoint interior intervals ``[(s_enter, s_exit, f_enter, f_exit), ...]`` sorted by ``s``.
     """
-    tri_xy = V_bore[F_w][:, :, :2]
+    if qx != 0.0 or qy != 0.0:
+        V_work = V_bore.copy()
+        V_work[:, 0] -= qx
+        V_work[:, 1] -= qy
+    else:
+        V_work = V_bore
+
+    tri_xy = V_work[F_w][:, :, :2]
     min_xy = np.min(tri_xy, axis=1)
     max_xy = np.max(tri_xy, axis=1)
     # Candidate triangles whose 2D AABB contains (0, 0) (with 1e-12 slack for SoS eps -> 0+)
@@ -1241,12 +1262,12 @@ def _trace_bore_centerline_intervals(
     if len(cand_ids) == 0:
         return []
 
-    crossings: List[Tuple[float, int, int]] = []  # (s_hit, sign (+1 exit / -1 enter), face_idx)
+    crossings: List[Tuple[Tuple[Fraction, Fraction, Fraction], float, int, int]] = []
     for f_id in cand_ids.tolist():
         i0, i1, i2 = int(F_w[f_id, 0]), int(F_w[f_id, 1]), int(F_w[f_id, 2])
-        x0, y0, z0 = float(V_bore[i0, 0]), float(V_bore[i0, 1]), float(V_bore[i0, 2])
-        x1, y1, z1 = float(V_bore[i1, 0]), float(V_bore[i1, 1]), float(V_bore[i1, 2])
-        x2, y2, z2 = float(V_bore[i2, 0]), float(V_bore[i2, 1]), float(V_bore[i2, 2])
+        x0, y0, z0 = float(V_work[i0, 0]), float(V_work[i0, 1]), float(V_work[i0, 2])
+        x1, y1, z1 = float(V_work[i1, 0]), float(V_work[i1, 1]), float(V_work[i1, 2])
+        x2, y2, z2 = float(V_work[i2, 0]), float(V_work[i2, 1]), float(V_work[i2, 2])
 
         # Skip strictly vertical triangles (zero 2D projected area in exact arithmetic)
         det_f = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
@@ -1268,41 +1289,46 @@ def _trace_bore_centerline_intervals(
         if s20 != s01:
             continue
 
-        # Exact plane evaluation at (0, 0)
-        w0 = x1 * y2 - y1 * x2
-        w1 = x2 * y0 - y2 * x0
-        w2 = x0 * y1 - y0 * x1
-        denom = w0 + w1 + w2
-        if abs(denom) > 64.0 * np.finfo(np.float64).eps * (sc * sc):
-            s_hit = (w0 * z0 + w1 * z1 + w2 * z2) / denom
-        else:
-            fw0 = Fraction(x1) * Fraction(y2) - Fraction(y1) * Fraction(x2)
-            fw1 = Fraction(x2) * Fraction(y0) - Fraction(y2) * Fraction(x0)
-            fw2 = Fraction(x0) * Fraction(y1) - Fraction(y0) * Fraction(x1)
-            fden = fw0 + fw1 + fw2
-            if fden == 0:
-                continue
-            s_hit = float((fw0 * Fraction(z0) + fw1 * Fraction(z1) + fw2 * Fraction(z2)) / fden)
+        # Exact Fraction plane Taylor expansion z(eps, eps^2) = c0 + c1*eps + c2*eps^2
+        fx0, fy0, fz0 = Fraction(x0), Fraction(y0), Fraction(z0)
+        fx1, fy1, fz1 = Fraction(x1), Fraction(y1), Fraction(z1)
+        fx2, fy2, fz2 = Fraction(x2), Fraction(y2), Fraction(z2)
+        dx1, dy1, dz1 = fx1 - fx0, fy1 - fy0, fz1 - fz0
+        dx2, dy2, dz2 = fx2 - fx0, fy2 - fy0, fz2 - fz0
+        fnx = dy1 * dz2 - dz1 * dy2
+        fny = dz1 * dx2 - dx1 * dz2
+        fnz = dx1 * dy2 - dy1 * dx2
+        if fnz == 0:
+            continue
+        fc0 = (fnx * fx0 + fny * fy0 + fnz * fz0) / fnz
+        fc1 = -fnx / fnz
+        fc2 = -fny / fnz
+        crossings.append(((fc0, fc1, fc2), float(fc0), int(s01), int(f_id)))
 
-        crossings.append((float(s_hit), int(s01), int(f_id)))
-
-    if not crossings:
+    if not crossings or len(crossings) % 2 != 0:
         return []
 
-    # Sort by s_hit, breaking exact ties so entry (-1) precedes exit (+1) on positive intervals
-    crossings.sort(key=lambda item: (item[0], item[1]))
-    if len(crossings) % 2 != 0:
-        return []
+    # Exact lexicographic ordering along perturbed SoS ray (eps, eps^2) as eps -> 0+
+    crossings.sort(key=lambda item: item[0])
 
     intervals: List[Tuple[float, float, int, int]] = []
     for k in range(0, len(crossings), 2):
-        s_en, sgn_en, f_en = crossings[k]
-        s_ex, sgn_ex, f_ex = crossings[k + 1]
+        _, s_en, sgn_en, f_en = crossings[k]
+        _, s_ex, sgn_ex, f_ex = crossings[k + 1]
         if sgn_en != -1 or sgn_ex != 1:
             return []
-        if s_ex - s_en > 1.0e-12:
+        min_span = 1.0e-12 * max(1.0, abs(s_en), abs(s_ex))
+        if s_ex - s_en > min_span:
             intervals.append((s_en, s_ex, f_en, f_ex))
     return intervals
+
+
+def _trace_bore_centerline_intervals(
+    V_bore: np.ndarray,
+    F_w: np.ndarray,
+) -> List[Tuple[float, float, int, int]]:
+    """Trace centerline ``(x=0, y=0, s in R)`` through closed outward 2-manifold ``(V_bore, F_w)``."""
+    return _trace_ray_intervals(V_bore, F_w, qx=0.0, qy=0.0)
 
 
 def _point_triangle_dist3d_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
@@ -1363,7 +1389,8 @@ def _angle_weighted_surface_normal_bore(
 ) -> np.ndarray:
     """Compute rotation- & triangulation-invariant Baerentzen-Aanaes angle-weighted pseudonormal at ``p_hit_bore``."""
     sign_dir = 1.0 if exiting else -1.0
-    tol_dist = 1.0e-8
+    hit_scale = max(1.0, abs(float(p_hit_bore[0])), abs(float(p_hit_bore[1])), abs(float(p_hit_bore[2])))
+    tol_dist = max(1.0e-8, 1.0e-11 * hit_scale)
     tol_sq = tol_dist * tol_dist
 
     tri_all = V_bore[F_w]
@@ -1483,16 +1510,21 @@ def _clip_poly_by_linear(
     return _clip_polygon_halfspace(poly, vals)
 
 
-def _min_radial_dist_origin_to_convex_poly_xy(poly: List[Tuple[float, float, float]]) -> float:
-    """Exact minimum 2D Euclidean distance from ``(0, 0)`` to the XY projection of convex 3D polygon ``poly``."""
+def _closest_point_origin_on_convex_poly_xy(
+    poly: List[Tuple[float, float, float]],
+) -> Tuple[float, float, float, float]:
+    """Exact minimum 2D XY distance and witness point ``(dist, qx, qy, qs)`` from ``(0, 0)`` to convex 3D polygon."""
     k = len(poly)
     if k == 0:
-        return float("inf")
+        return (float("inf"), 0.0, 0.0, 0.0)
     if k == 1:
-        return math.hypot(poly[0][0], poly[0][1])
+        x0, y0, s0 = poly[0]
+        return (math.hypot(x0, y0), x0, y0, s0)
 
     if k >= 3:
-        # Check if (0, 0) lies inside the 2D convex projection
+        # Check if (0, 0) lies inside the 2D convex projection (scale-aware for large coordinates)
+        xy_scale = max(1.0, max(max(abs(p[0]), abs(p[1])) for p in poly))
+        cr_tol = 1.0e-14 * (xy_scale * xy_scale)
         area2 = 0.0
         all_nonneg = True
         all_nonpos = True
@@ -1501,228 +1533,328 @@ def _min_radial_dist_origin_to_convex_poly_xy(poly: List[Tuple[float, float, flo
             x1, y1, _ = poly[(i + 1) % k]
             cr = x0 * y1 - y0 * x1
             area2 += cr
-            if cr < -1.0e-14:
+            if cr < -cr_tol:
                 all_nonneg = False
-            if cr > 1.0e-14:
+            if cr > cr_tol:
                 all_nonpos = False
-        if abs(area2) > 1.0e-14 and (all_nonneg or all_nonpos):
-            return 0.0
+        if abs(area2) > cr_tol and (all_nonneg or all_nonpos):
+            # Evaluate s(0, 0) on the polygon's 3D plane via Newell/fan normal
+            p0x, p0y, p0s = poly[0]
+            nx_p = ny_p = nz_p = 0.0
+            for i in range(1, k - 1):
+                ax, ay, as_ = poly[i][0] - p0x, poly[i][1] - p0y, poly[i][2] - p0s
+                bx, by, bs_ = poly[i + 1][0] - p0x, poly[i + 1][1] - p0y, poly[i + 1][2] - p0s
+                nx_p += ay * bs_ - as_ * by
+                ny_p += as_ * bx - ax * bs_
+                nz_p += ax * by - ay * bx
+            if abs(nz_p) > 1.0e-24 * (xy_scale * xy_scale):
+                s_zero = (nx_p * p0x + ny_p * p0y + nz_p * p0s) / nz_p
+            else:
+                s_zero = sum(p[2] for p in poly) / float(k)
+            return (0.0, 0.0, 0.0, float(s_zero))
 
     best_sq = float("inf")
+    best_x = best_y = best_s = 0.0
     n_edges = 1 if k == 2 else k
     for i in range(n_edges):
-        ax, ay, _ = poly[i]
-        bx, by, _ = poly[(i + 1) % k]
+        ax, ay, as_ = poly[i]
+        bx, by, bs_ = poly[(i + 1) % k]
         dx = bx - ax
         dy = by - ay
         len_sq = dx * dx + dy * dy
         if len_sq <= 1.0e-24:
-            d_sq = ax * ax + ay * ay
+            qx, qy, qs = ax, ay, as_
         else:
             t = -(ax * dx + ay * dy) / len_sq
             if t <= 0.0:
-                qx, qy = ax, ay
+                qx, qy, qs = ax, ay, as_
             elif t >= 1.0:
-                qx, qy = bx, by
+                qx, qy, qs = bx, by, bs_
             else:
                 qx = ax + t * dx
                 qy = ay + t * dy
-            d_sq = qx * qx + qy * qy
+                qs = as_ + t * (bs_ - as_)
+        d_sq = qx * qx + qy * qy
         if d_sq < best_sq:
             best_sq = d_sq
-    return math.sqrt(max(0.0, best_sq))
+            best_x, best_y, best_s = qx, qy, qs
+    return (math.sqrt(max(0.0, best_sq)), best_x, best_y, best_s)
 
 
-def _estimate_aperture_sagitta(
-    V_bore: np.ndarray,
+def _min_radial_dist_origin_to_convex_poly_xy(poly: List[Tuple[float, float, float]]) -> float:
+    """Exact minimum 2D Euclidean distance from ``(0, 0)`` to the XY projection of convex 3D polygon ``poly``."""
+    return _closest_point_origin_on_convex_poly_xy(poly)[0]
+
+
+def _build_face_adj_edges(F_w: np.ndarray) -> List[List[Tuple[int, int, int]]]:
+    """Build per-face manifold edge adjacency ``[(neighbor_face, u, v), ...]`` with CCW directed edge ``u -> v``."""
+    n_f = int(F_w.shape[0])
+    he_owner: Dict[Tuple[int, int], int] = {}
+    for fi, (a, b, c) in enumerate(F_w.tolist()):
+        he_owner[(a, b)] = fi
+        he_owner[(b, c)] = fi
+        he_owner[(c, a)] = fi
+    adj: List[List[Tuple[int, int, int]]] = [[] for _ in range(n_f)]
+    for (u, v), fi in he_owner.items():
+        nb = he_owner.get((v, u))
+        if nb is not None:
+            adj[fi].append((nb, u, v))
+    return adj
+
+
+def _find_aperture_faces(
+    V_frame: np.ndarray,
     F_w: np.ndarray,
-    face_normals_bore: np.ndarray,
-    cap_pt_bore: Tuple[float, float, float],
-    cap_nrm_bore: np.ndarray,
+    face_normals_frame: np.ndarray,
+    face_adj_edges: List[List[Tuple[int, int, int]]],
+    p_cap_frame: np.ndarray,
+    cap_nrm_frame: np.ndarray,
+    fallback_face_id: int,
     *,
-    bore_radius_mm: float,
-    channel_len_mm: float,
-    exiting: bool,
-) -> float:
-    """Measure local convex-dome sagitta of aperture-aligned cap triangles within ``r <= 2 * R_bore``.
+    axis_dir: float,
+) -> Set[int]:
+    """Identify the azimuth- and SE(3)-invariant smooth exit/entry aperture patch seeded at ``p_cap_frame``.
 
-    Returns ``_CAP_EPS_MM`` (``1e-6 mm``) on any flat or concave cap/fossa plane, and caps the sagitta
-    to ``<= min(0.5 * bore_radius_mm, 0.25 * channel_len_mm)`` on curved domes.
+    Flood-fills across shared manifold edges from faces touching ``p_cap_frame``, stopping at:
+    - faces turning away from the aperture hemisphere (``axis_dir * n_z <= 1e-6``, NO ``0.25`` cliff),
+    - faces exceeding the 45-deg roof-vs-lateral boundary relative to ``cap_nrm_frame``,
+    - sharp convex feature creases (convex dihedral > 17.5 deg, catching perforated frustums and thin concavities).
     """
-    r_probe = 2.0 * bore_radius_mm
-    nx, ny, ns = float(cap_nrm_bore[0]), float(cap_nrm_bore[1]), float(cap_nrm_bore[2])
-    c_dot_p = nx * cap_pt_bore[0] + ny * cap_pt_bore[1] + ns * cap_pt_bore[2]
-    axis_sign = 1.0 if exiting else -1.0
+    cap_scale = max(1.0, abs(float(p_cap_frame[0])), abs(float(p_cap_frame[1])), abs(float(p_cap_frame[2])))
+    tol_dist = max(1.0e-8, 1.0e-11 * cap_scale)
+    tol_sq = tol_dist * tol_dist
 
-    align = face_normals_bore @ cap_nrm_bore
-    cand_mask = (align >= _COS_CAP_ALIGN) & ((face_normals_bore[:, 2] * axis_sign) > 0.5)
-    cand_ids = np.flatnonzero(cand_mask)
-    if len(cand_ids) == 0:
-        return _CAP_EPS_MM
+    tri_all = V_frame[F_w]
+    lo = np.min(tri_all, axis=1) - tol_dist
+    hi = np.max(tri_all, axis=1) + tol_dist
+    box_mask = (
+        (lo[:, 0] <= p_cap_frame[0])
+        & (hi[:, 0] >= p_cap_frame[0])
+        & (lo[:, 1] <= p_cap_frame[1])
+        & (hi[:, 1] >= p_cap_frame[1])
+        & (lo[:, 2] <= p_cap_frame[2])
+        & (hi[:, 2] >= p_cap_frame[2])
+        & ((face_normals_frame[:, 2] * axis_dir) > 1.0e-9)
+    )
 
-    max_drop = 0.0
-    s_cap = cap_pt_bore[2]
-    s_window = max(bore_radius_mm * 2.0, 0.35 * channel_len_mm)
-    for fid in cand_ids.tolist():
-        p0 = tuple(float(v) for v in V_bore[F_w[fid, 0]])
-        p1 = tuple(float(v) for v in V_bore[F_w[fid, 1]])
-        p2 = tuple(float(v) for v in V_bore[F_w[fid, 2]])
-        # Quick AABB filter in (x, y, s) around the aperture
-        if (
-            min(p0[0], p1[0], p2[0]) > r_probe
-            or max(p0[0], p1[0], p2[0]) < -r_probe
-            or min(p0[1], p1[1], p2[1]) > r_probe
-            or max(p0[1], p1[1], p2[1]) < -r_probe
-            or min(p0[2], p1[2], p2[2]) > s_cap + s_window
-            or max(p0[2], p1[2], p2[2]) < s_cap - s_window
-        ):
-            continue
-        # Clip triangle to axial proximity and square box [-r_probe, r_probe]^2 around bore
-        poly: List[Tuple[float, float, float]] = [p0, p1, p2]
-        poly = _clip_poly_by_linear(poly, 1.0, 0.0, 0.0, -r_probe)
-        poly = _clip_poly_by_linear(poly, -1.0, 0.0, 0.0, -r_probe)
-        poly = _clip_poly_by_linear(poly, 0.0, 1.0, 0.0, -r_probe)
-        poly = _clip_poly_by_linear(poly, 0.0, -1.0, 0.0, -r_probe)
-        if not poly:
-            continue
-        if _min_radial_dist_origin_to_convex_poly_xy(poly) > r_probe:
-            continue
-        for vx, vy, vs in poly:
-            r_v = math.hypot(vx, vy)
-            if r_v <= r_probe + 1.0e-9:
-                # Drop below tangent plane along -cap_nrm_bore
-                drop = -(nx * vx + ny * vy + ns * vs - c_dot_p)
-                if drop > max_drop:
-                    max_drop = drop
+    seeds: Set[int] = set()
+    for fid in np.flatnonzero(box_mask).tolist():
+        t = tri_all[fid]
+        if _point_triangle_dist3d_sq(p_cap_frame, t[0], t[1], t[2]) <= tol_sq:
+            if float(np.dot(face_normals_frame[fid], cap_nrm_frame)) >= _COS_APERTURE_TURN:
+                seeds.add(int(fid))
+    if not seeds:
+        seeds.add(int(fallback_face_id))
 
-    cap_limit = min(0.5 * bore_radius_mm, 0.25 * channel_len_mm)
-    return min(max_drop, cap_limit) + _CAP_EPS_MM
+    visited: Set[int] = set(seeds)
+    queue: deque[int] = deque(seeds)
+    while queue:
+        f_idx = queue.popleft()
+        nf = face_normals_frame[f_idx]
+        for nb_idx, u_idx, v_idx in face_adj_edges[f_idx]:
+            if nb_idx in visited:
+                continue
+            ng = face_normals_frame[nb_idx]
+            if float(ng[2]) * axis_dir <= 1.0e-6:
+                continue
+            if float(np.dot(ng, cap_nrm_frame)) < _COS_APERTURE_TURN:
+                continue
+            e_vec = V_frame[v_idx] - V_frame[u_idx]
+            e_len = math.hypot(float(e_vec[0]), float(e_vec[1]), float(e_vec[2]))
+            if e_len <= 1.0e-15:
+                continue
+            cr = _cross3(nf, ng)
+            sin_signed = float(cr[0] * e_vec[0] + cr[1] * e_vec[1] + cr[2] * e_vec[2]) / e_len
+            cos_dih = float(nf[0] * ng[0] + nf[1] * ng[1] + nf[2] * ng[2])
+            # Stop at sharp convex creases (surface turning inward into ceramic wall);
+            # allow smooth domes (convex dihedral <= 17.5 deg) and concave upward bends.
+            if sin_signed > 1.0e-12 and cos_dih < _COS_APERTURE_CREASE:
+                continue
+            visited.add(nb_idx)
+            queue.append(nb_idx)
+
+    return visited
 
 
 def _has_coronal_screwdriver_obstruction(
     V_bore: np.ndarray,
     F_w: np.ndarray,
+    face_normals_bore: np.ndarray,
+    entry_cap_faces: Set[int],
+    *,
+    s_in: float,
     s_out: float,
     exit_nrm_bore: np.ndarray,
     bore_radius_mm: float,
 ) -> bool:
-    """Return True if an overhanging crown structure above the exit aperture blocks cylindrical screwdriver access."""
-    cos_exit = float(exit_nrm_bore[2])
-    sin_exit = math.hypot(float(exit_nrm_bore[0]), float(exit_nrm_bore[1]))
-    tan_exit = sin_exit / max(cos_exit, 1.0e-6)
-    s_clear = s_out + bore_radius_mm * tan_exit + 1.0e-4
-    nx, ny, ns = float(exit_nrm_bore[0]), float(exit_nrm_bore[1]), float(exit_nrm_bore[2])
-    plane_offset = -(ns * s_out + 0.25 * bore_radius_mm)
+    """Return True iff a downward-facing overhanging crown underside obstructs cylindrical screwdriver access.
+
+    Checks strictly downward-facing faces (``n_z < -1e-9``) outside ``entry_cap_faces`` intersecting
+    ``{r < R_bore, s > s_in}``, removing any ``R_bore * tan_exit`` blind zone and verifying exact SoS
+    solid-over-air re-entry or coronal air-side overhang (zero false-fails on concave molar fossae).
+    """
+    channel_len = s_out - s_in
+    s_scale = max(1.0, abs(s_in), abs(s_out))
+    tol_s = min(max(1.0e-9, 1.0e-11 * s_scale), 0.05 * max(channel_len, 1.0e-9))
+    r_inner = max(0.0, bore_radius_mm - max(1.0e-5, 1.0e-9 * bore_radius_mm))
+    if r_inner <= 0.0:
+        return False
+    r_inner_sq = r_inner * r_inner
 
     tri_all = V_bore[F_w]
     s_max_tri = np.max(tri_all[:, :, 2], axis=1)
-    cand_ids = np.flatnonzero(s_max_tri > s_clear)
-    r_inner = max(0.0, bore_radius_mm - 1.0e-5)
+    cand_ids = np.flatnonzero((face_normals_bore[:, 2] < -1.0e-9) & (s_max_tri > s_in + tol_s))
+    if len(cand_ids) == 0:
+        return False
+
+    nx_ex, ny_ex, ns_ex = float(exit_nrm_bore[0]), float(exit_nrm_bore[1]), float(exit_nrm_bore[2])
+    s_clip_lo = s_in + tol_s
+
     for fid in cand_ids.tolist():
-        poly: List[Tuple[float, float, float]] = [
-            tuple(float(v) for v in V_bore[F_w[fid, 0]]),
-            tuple(float(v) for v in V_bore[F_w[fid, 1]]),
-            tuple(float(v) for v in V_bore[F_w[fid, 2]]),
+        if fid in entry_cap_faces:
+            continue
+        p0 = tuple(float(v) for v in V_bore[F_w[fid, 0]])
+        p1 = tuple(float(v) for v in V_bore[F_w[fid, 1]])
+        p2 = tuple(float(v) for v in V_bore[F_w[fid, 2]])
+        if (
+            min(p0[0], p1[0], p2[0]) >= r_inner
+            or max(p0[0], p1[0], p2[0]) <= -r_inner
+            or min(p0[1], p1[1], p2[1]) >= r_inner
+            or max(p0[1], p1[1], p2[1]) <= -r_inner
+        ):
+            continue
+
+        poly: List[Tuple[float, float, float]] = [p0, p1, p2]
+        poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_clip_lo)
+        if not poly:
+            continue
+        r_min, qx_cl, qy_cl, qs_cl = _closest_point_origin_on_convex_poly_xy(poly)
+        if r_min >= r_inner:
+            continue
+
+        # Collect exact vertices of poly cap {r <= r_inner} plus strict interior witness p_mid
+        pts_in: List[Tuple[float, float, float]] = [(qx_cl, qy_cl, qs_cl)]
+        k_p = len(poly)
+        tx = sum(pt[0] for pt in poly) / float(k_p)
+        ty = sum(pt[1] for pt in poly) / float(k_p)
+        ts = sum(pt[2] for pt in poly) / float(k_p)
+        dx_m, dy_m, ds_m = tx - qx_cl, ty - qy_cl, ts - qs_cl
+        a_m = dx_m * dx_m + dy_m * dy_m
+        if a_m > 1.0e-24:
+            if tx * tx + ty * ty <= r_inner_sq:
+                t_exit = 1.0
+            else:
+                b_m = 2.0 * (qx_cl * dx_m + qy_cl * dy_m)
+                c_m = qx_cl * qx_cl + qy_cl * qy_cl - r_inner_sq
+                disc_m = max(0.0, b_m * b_m - 4.0 * a_m * c_m)
+                t_exit = min(1.0, max(0.0, (-b_m + math.sqrt(disc_m)) / (2.0 * a_m)))
+            if t_exit > 0.0:
+                t_half = 0.5 * t_exit
+                pts_in.append((qx_cl + t_half * dx_m, qy_cl + t_half * dy_m, qs_cl + t_half * ds_m))
+
+        for vx, vy, vs in poly:
+            if vx * vx + vy * vy <= r_inner_sq:
+                pts_in.append((vx, vy, vs))
+        n_edges = 1 if k_p == 2 else k_p
+        for i in range(n_edges):
+            ax, ay, as_ = poly[i]
+            bx, by, bs_ = poly[(i + 1) % k_p]
+            dx, dy = bx - ax, by - ay
+            a_q = dx * dx + dy * dy
+            if a_q <= 1.0e-24:
+                continue
+            b_q = 2.0 * (ax * dx + ay * dy)
+            c_q = ax * ax + ay * ay - r_inner_sq
+            disc = b_q * b_q - 4.0 * a_q * c_q
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                inv_2a = 0.5 / a_q
+                for t_r in ((-b_q - sq) * inv_2a, (-b_q + sq) * inv_2a):
+                    if 0.0 < t_r < 1.0:
+                        pts_in.append((ax + t_r * dx, ay + t_r * dy, as_ + t_r * (bs_ - as_)))
+
+        n_pts = float(len(pts_in))
+        cx = sum(pt[0] for pt in pts_in) / n_pts
+        cy = sum(pt[1] for pt in pts_in) / n_pts
+        cs = sum(pt[2] for pt in pts_in) / n_pts
+
+        p_hi = max(pts_in, key=lambda pt: pt[2])
+        p_cl = (qx_cl, qy_cl, qs_cl)
+        raw_probes = [
+            (cx, cy, cs),
+            (0.95 * p_hi[0] + 0.05 * cx, 0.95 * p_hi[1] + 0.05 * cy, 0.95 * p_hi[2] + 0.05 * cs),
+            (0.95 * p_cl[0] + 0.05 * cx, 0.95 * p_cl[1] + 0.05 * cy, 0.95 * p_cl[2] + 0.05 * cs),
         ]
-        # Keep points strictly coronal to s_clear AND strictly outside the exit plane
-        poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_clear)
-        poly = _clip_poly_by_linear(poly, -nx, -ny, -ns, -plane_offset)
-        if poly and _min_radial_dist_origin_to_convex_poly_xy(poly) < r_inner:
-            return True
+        probes: List[Tuple[float, float, float]] = []
+        for pr in raw_probes:
+            if pr[0] * pr[0] + pr[1] * pr[1] >= r_inner_sq:
+                continue
+            if all(
+                math.hypot(pr[0] - prev[0], pr[1] - prev[1]) > 1.0e-9 * max(1.0, bore_radius_mm)
+                for prev in probes
+            ):
+                probes.append(pr)
+
+        for px, py, ps in probes:
+            ray_ivs = _trace_ray_intervals(V_bore, F_w, qx=px, qy=py)
+            ray_fwd = [
+                (max(s_in, a), b)
+                for a, b, _, _ in ray_ivs
+                if b > s_in + tol_s and (b - max(s_in, a)) > tol_s
+            ]
+            # 1. Exact solid -> air -> solid re-entry along (px, py) before reaching underside ps
+            if len(ray_fwd) >= 2 and any(b_prev < ps - tol_s for _, b_prev in ray_fwd):
+                return True
+            # 2. Disjoint coronal overhang strictly on the air side of the exit plane
+            for a_hit, _ in ray_fwd:
+                if a_hit > s_in + tol_s:
+                    air_side = nx_ex * px + ny_ex * py + ns_ex * (a_hit - s_out)
+                    if air_side > tol_s:
+                        return True
     return False
 
 
 def _compute_continuous_min_wall_thickness(
     V_bore: np.ndarray,
     F_w: np.ndarray,
-    face_normals_bore: np.ndarray,
     *,
     s_in: float,
     s_out: float,
-    has_entry_surface: bool,
-    entry_nrm_bore: Optional[np.ndarray],
-    exit_nrm_bore: np.ndarray,
+    exit_cap_faces: Set[int],
+    entry_cap_faces: Set[int],
     bore_radius_mm: float,
 ) -> float:
-    """Exact continuous minimum restorative wall thickness over the Sutherland-Hodgman axial bore slab."""
+    """Exact continuous minimum restorative wall thickness across all non-aperture crown faces over ``[s_in, s_out]``."""
     channel_len = s_out - s_in
-    eps_s = min(_CAP_EPS_MM, 0.05 * channel_len)
-    s_lo = (s_in + eps_s) if has_entry_surface else s_in
-    s_hi = s_out - eps_s
+    s_scale = max(1.0, abs(s_in), abs(s_out))
+    tol_s = min(max(1.0e-9, 1.0e-11 * s_scale), 0.05 * max(channel_len, 1.0e-9))
 
-    delta_exit = _estimate_aperture_sagitta(
-        V_bore,
-        F_w,
-        face_normals_bore,
-        (0.0, 0.0, s_out),
-        exit_nrm_bore,
-        bore_radius_mm=bore_radius_mm,
-        channel_len_mm=channel_len,
-        exiting=True,
-    )
-    nx_ex, ny_ex, ns_ex = float(exit_nrm_bore[0]), float(exit_nrm_bore[1]), float(exit_nrm_bore[2])
-    # (q - (0,0,s_out)) . n_exit <= -delta_exit  <=>  nx*x + ny*y + ns*s + (-ns*s_out + delta_exit) <= 0
-    off_ex = -ns_ex * s_out + delta_exit
-
-    has_in_clip = False
-    nx_in = ny_in = ns_in = off_in = 0.0
-    if has_entry_surface and entry_nrm_bore is not None:
-        has_in_clip = True
-        delta_in = _estimate_aperture_sagitta(
-            V_bore,
-            F_w,
-            face_normals_bore,
-            (0.0, 0.0, s_in),
-            entry_nrm_bore,
-            bore_radius_mm=bore_radius_mm,
-            channel_len_mm=channel_len,
-            exiting=False,
-        )
-        nx_in, ny_in, ns_in = float(entry_nrm_bore[0]), float(entry_nrm_bore[1]), float(entry_nrm_bore[2])
-        off_in = -ns_in * s_in + delta_in
-
-    align_ex = face_normals_bore @ exit_nrm_bore
-    is_exit_cap_face = (align_ex >= _COS_CAP_ALIGN) & (face_normals_bore[:, 2] > 0.25)
-
-    if has_in_clip and entry_nrm_bore is not None:
-        align_in = face_normals_bore @ entry_nrm_bore
-        is_entry_cap_face = (align_in >= _COS_CAP_ALIGN) & (face_normals_bore[:, 2] < -0.25)
-    else:
-        is_entry_cap_face = np.zeros(len(F_w), dtype=bool)
-
+    excluded = exit_cap_faces | entry_cap_faces
     tri_s = V_bore[F_w][:, :, 2]
-    cand_ids = np.flatnonzero((np.max(tri_s, axis=1) >= s_lo) & (np.min(tri_s, axis=1) <= s_hi))
+    # Keep faces strictly overlapping the open bore slab (s_in, s_out)
+    in_slab_mask = (np.min(tri_s, axis=1) < s_out - tol_s) & (np.max(tri_s, axis=1) > s_in + tol_s)
+    cand_ids = np.flatnonzero(in_slab_mask)
 
     min_radial = float("inf")
     n_clipped = 0
     for fid in cand_ids.tolist():
+        if fid in excluded:
+            continue
         poly: List[Tuple[float, float, float]] = [
             tuple(float(v) for v in V_bore[F_w[fid, 0]]),
             tuple(float(v) for v in V_bore[F_w[fid, 1]]),
             tuple(float(v) for v in V_bore[F_w[fid, 2]]),
         ]
-        # Sutherland-Hodgman axial bore slab [s_lo, s_hi]
-        poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_lo)
-        poly = _clip_poly_by_linear(poly, 0.0, 0.0, 1.0, -s_hi)
+        poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_in)
+        poly = _clip_poly_by_linear(poly, 0.0, 0.0, 1.0, -s_out)
         if not poly:
             continue
-        if bool(is_exit_cap_face[fid]):
-            poly = _clip_poly_by_linear(poly, nx_ex, ny_ex, ns_ex, off_ex)
-            if not poly:
-                continue
-        if bool(is_entry_cap_face[fid]):
-            poly = _clip_poly_by_linear(poly, nx_in, ny_in, ns_in, off_in)
-            if not poly:
-                continue
         n_clipped += 1
         r_d = _min_radial_dist_origin_to_convex_poly_xy(poly)
         if r_d < min_radial:
             min_radial = r_d
-            if min_radial <= bore_radius_mm:
-                # Cannot be smaller than 0.0 wall thickness once perforated
-                pass
 
-    # Fallback pure mid-slab safety net if an ultra-shallow cap trimmed every face
+    # Fallback pure mid-slab safety net if an ultra-shallow geometry excluded all faces
     if n_clipped == 0 or not math.isfinite(min_radial):
         s_mid_lo = s_in + 0.05 * channel_len
         s_mid_hi = s_out - 0.05 * channel_len
@@ -1748,21 +1880,22 @@ def _compute_continuous_min_wall_thickness(
 def _compute_facial_incisal_margin_mm(
     V_rel: np.ndarray,
     F_w: np.ndarray,
-    face_normals_lps: np.ndarray,
     *,
+    piv_delta: np.ndarray,
+    u_asc_hat: np.ndarray,
+    s_in: float,
     p_exit_rel: np.ndarray,
     implant_axis_hat: np.ndarray,
     facial_normal_hat: np.ndarray,
-    max_exit_facial_cos: float,
     bore_radius_mm: float,
 ) -> float:
-    """Compute exact continuous sagittal distance from the bore exit rim to the facial-incisal edge.
+    """Compute exact continuous clearance from the cylindrical bore / oblique exit to the facial-incisal crest.
 
     Constructs the intrinsic ``SE(3)``-covariant tooth frame ``(m_hat, f_hat, c_hat)`` from
     ``facial_normal_hat`` and ``implant_axis_hat``, slices the closed crown mesh with the sagittal
-    plane ``m = m_exit`` passing through ``P_exit``, locates the coronal-most facial-incisal crest
-    ``(f_FI, c_FI)`` on the sagittal tooth contour, and returns
-    ``max(0.0, hypot(f_FI - f_exit, c_FI - c_exit) - bore_radius_mm)``.
+    plane ``m = m_exit``, locates the facial-incisal crest continuously from the sagittal crown
+    contour (zero facet-normal angle cutoff, zero policy-threshold coupling), and measures exact 3D
+    Euclidean clearance from that crest to the semi-infinite cylindrical bore ``{s >= s_in, r <= R_bore}``.
     """
     # c_hat: coronal tooth axis orthogonal to facial_normal_hat (exact +Z on upright teeth even with tilted implants)
     c_hat = _project_unit_orthogonal(facial_normal_hat, implant_axis_hat, "coronal_tooth_axis")
@@ -1775,23 +1908,14 @@ def _compute_facial_incisal_margin_mm(
     c_coords = V_rel @ c_hat
 
     m_exit = float(np.dot(p_exit_rel, m_hat))
-    f_exit = float(np.dot(p_exit_rel, facial_normal_hat))
-    c_exit = float(np.dot(p_exit_rel, c_hat))
+    m_scale = max(1.0, float(np.max(np.abs(m_coords))), abs(m_exit))
+    tol_m = max(1.0e-12, 1.0e-13 * m_scale)
 
     tri_m = m_coords[F_w]
-    straddle = np.flatnonzero((np.min(tri_m, axis=1) <= m_exit + 1.0e-12) & (np.max(tri_m, axis=1) >= m_exit - 1.0e-12))
+    straddle = np.flatnonzero((np.min(tri_m, axis=1) <= m_exit + tol_m) & (np.max(tri_m, axis=1) >= m_exit - tol_m))
 
-    cos_fac_all = face_normals_lps @ facial_normal_hat
-    cos_cor_all = np.abs(face_normals_lps @ c_hat)
-
-    facial_wall_pts: List[Tuple[float, float]] = []
-    pos_facial_pts: List[Tuple[float, float]] = []
     all_slice_pts: List[Tuple[float, float]] = []
-
     for fid in straddle.tolist():
-        cf_val = float(cos_fac_all[fid])
-        is_fac_wall = (cf_val > float(cos_cor_all[fid])) and (cf_val > 1.0e-6)
-        is_pos_fac = cf_val > max(max_exit_facial_cos, 1.0e-6) if max_exit_facial_cos < 0.99 else (cf_val > 1.0e-6)
         idxs = (int(F_w[fid, 0]), int(F_w[fid, 1]), int(F_w[fid, 2]))
         for e0, e1 in ((0, 1), (1, 2), (2, 0)):
             ia, ib = idxs[e0], idxs[e1]
@@ -1801,35 +1925,39 @@ def _compute_facial_incisal_margin_mm(
             ma, mb = float(m_coords[ia]), float(m_coords[ib])
             da = ma - m_exit
             db = mb - m_exit
-            if abs(da) <= 1.0e-12 and abs(db) <= 1.0e-12:
-                pts_edge = [
-                    (float(f_coords[ia]), float(c_coords[ia])),
-                    (float(f_coords[ib]), float(c_coords[ib])),
-                ]
+            if abs(da) <= tol_m and abs(db) <= tol_m:
+                all_slice_pts.append((float(f_coords[ia]), float(c_coords[ia])))
+                all_slice_pts.append((float(f_coords[ib]), float(c_coords[ib])))
             elif (da <= 0.0 <= db) or (db <= 0.0 <= da):
                 denom = mb - ma
-                t = 0.0 if abs(denom) <= 1.0e-24 else max(0.0, min(1.0, (m_exit - ma) / denom))
+                t = 0.0 if abs(denom) <= 1.0e-24 * m_scale else max(0.0, min(1.0, (m_exit - ma) / denom))
                 fp = float(f_coords[ia]) + t * (float(f_coords[ib]) - float(f_coords[ia]))
                 cp = float(c_coords[ia]) + t * (float(c_coords[ib]) - float(c_coords[ia]))
-                pts_edge = [(fp, cp)]
-            else:
-                continue
-            all_slice_pts.extend(pts_edge)
-            if is_fac_wall:
-                facial_wall_pts.extend(pts_edge)
-            if is_pos_fac:
-                pos_facial_pts.extend(pts_edge)
+                all_slice_pts.append((fp, cp))
 
-    candidates = facial_wall_pts if facial_wall_pts else (pos_facial_pts if pos_facial_pts else all_slice_pts)
-    if not candidates:
+    if not all_slice_pts:
         return 0.0
 
-    c_max = max(pt[1] for pt in candidates)
-    top_facial = [pt for pt in candidates if pt[1] >= c_max - 1.0e-9]
-    f_fi, c_fi = max(top_facial, key=lambda pt: (pt[0], pt[1]))
+    f_min = min(pt[0] for pt in all_slice_pts)
+    f_max = max(pt[0] for pt in all_slice_pts)
+    c_min = min(pt[1] for pt in all_slice_pts)
+    c_max = max(pt[1] for pt in all_slice_pts)
+    w_f = max(f_max - f_min, 1.0e-12)
+    h_c = max(c_max - c_min, 1.0e-12)
 
-    dist = math.hypot(f_fi - f_exit, c_fi - c_exit) - bore_radius_mm
-    out = max(0.0, dist)
+    scores = [((pt[1] - c_min) / h_c + 0.5 * (pt[0] - f_min) / w_f) for pt in all_slice_pts]
+    best_sc = max(scores)
+    top_pts = [pt for pt, sc in zip(all_slice_pts, scores) if sc >= best_sc - 1.0e-9]
+    f_fi, c_fi = max(top_pts, key=lambda pt: (pt[1], pt[0]))
+
+    p_fi_rel = m_exit * m_hat + f_fi * facial_normal_hat + c_fi * c_hat
+    d_vec = p_fi_rel - piv_delta
+    s_fi = float(np.dot(d_vec, u_asc_hat))
+    perp_vec = d_vec - s_fi * u_asc_hat
+    r_fi = math.hypot(float(perp_vec[0]), float(perp_vec[1]), float(perp_vec[2]))
+    dr = max(0.0, r_fi - bore_radius_mm)
+    ds = max(0.0, s_in - s_fi)
+    out = math.hypot(dr, ds)
     return 0.0 if out == 0.0 else float(out)
 
 
@@ -1943,31 +2071,28 @@ def evaluate_asc_emergence_qc(
 
     # Trace exact SoS interior intervals along centerline (x=0, y=0, s in R) and restrict to s >= 0
     full_intervals = _trace_bore_centerline_intervals(V_bore, F_w)
-    fwd_intervals: List[Tuple[float, float, int, int, bool]] = []
+    fwd_intervals: List[Tuple[float, float, int, int, float]] = []
     for s_en, s_ex, f_en, f_ex in full_intervals:
-        if s_ex <= 1.0e-9:
+        iv_tol = max(1.0e-9, 1.0e-11 * max(1.0, abs(s_en), abs(s_ex)))
+        if s_ex <= iv_tol:
             continue
-        if s_en >= -1.0e-9:
-            s_in_clip = max(0.0, s_en)
-            has_entry_surf = True
-        else:
-            s_in_clip = 0.0
-            has_entry_surf = False
-        if s_ex - s_in_clip > 1.0e-9:
-            fwd_intervals.append((s_in_clip, s_ex, f_en, f_ex, has_entry_surf))
+        s_in_clip = max(0.0, s_en)
+        if s_ex - s_in_clip > iv_tol:
+            fwd_intervals.append((s_in_clip, s_ex, f_en, f_ex, s_en))
 
     # Channel exits cleanly iff there is exactly 1 unobstructed forward traversal interval
     channel_clean_exit = len(fwd_intervals) == 1
-    s_in = s_out = 0.0
+    s_in = s_out = raw_s_en = 0.0
     f_enter_id = f_exit_id = 0
-    has_entry_surface = False
     exit_nrm_bore = np.zeros(3, dtype=np.float64)
-    entry_nrm_bore: Optional[np.ndarray] = None
+    exit_cap_faces: Set[int] = set()
+    entry_cap_faces: Set[int] = set()
 
     if channel_clean_exit:
-        s_in, s_out, f_enter_id, f_exit_id, has_entry_surface = fwd_intervals[0]
+        s_in, s_out, f_enter_id, f_exit_id, raw_s_en = fwd_intervals[0]
+        p_out_bore = np.array([0.0, 0.0, s_out], dtype=np.float64)
         exit_nrm_bore = _angle_weighted_surface_normal_bore(
-            np.array([0.0, 0.0, s_out], dtype=np.float64),
+            p_out_bore,
             V_bore,
             F_w,
             face_normals_bore,
@@ -1976,14 +2101,92 @@ def evaluate_asc_emergence_qc(
         )
         if float(exit_nrm_bore[2]) <= 1.0e-6:
             channel_clean_exit = False
-        elif _has_coronal_screwdriver_obstruction(
-            V_bore,
-            F_w,
-            s_out,
-            exit_nrm_bore,
-            site_spec.screw_channel_radius_mm,
-        ):
-            channel_clean_exit = False
+        else:
+            face_adj_edges = _build_face_adj_edges(F_w)
+            exit_cap_faces = _find_aperture_faces(
+                V_bore,
+                F_w,
+                face_normals_bore,
+                face_adj_edges,
+                p_out_bore,
+                exit_nrm_bore,
+                f_exit_id,
+                axis_dir=1.0,
+            )
+
+            # Continuous entry/intaglio cap exclusion (eliminates binary s_en >= -1e-9 cliff):
+            # When the pivot sits at/apical to the crown entry, seed from bore entry f_enter_id;
+            # when the pivot sits strictly inside the crown, trace the straight implant shaft
+            # apically to locate the cervical/intaglio entry cap continuously.
+            entry_tol = max(1.0e-9, 1.0e-11 * max(1.0, abs(s_out), abs(raw_s_en)))
+            if raw_s_en >= -entry_tol:
+                p_en_bore = np.array([0.0, 0.0, raw_s_en], dtype=np.float64)
+                entry_nrm_bore = _angle_weighted_surface_normal_bore(
+                    p_en_bore,
+                    V_bore,
+                    F_w,
+                    face_normals_bore,
+                    f_enter_id,
+                    exiting=False,
+                )
+                entry_cap_faces = _find_aperture_faces(
+                    V_bore,
+                    F_w,
+                    face_normals_bore,
+                    face_adj_edges,
+                    p_en_bore,
+                    entry_nrm_bore,
+                    f_enter_id,
+                    axis_dir=-1.0,
+                )
+            else:
+                e1_imp = _project_unit_orthogonal(imp_hat, fac_hat, "imp_e1")
+                e2_imp = _safe_unit_vec3(tuple(_cross3(imp_hat, e1_imp).tolist()), "imp_e2")
+                R_imp_frame = np.column_stack((e1_imp, e2_imp, imp_hat))
+                V_imp = Q_piv @ R_imp_frame
+                face_normals_imp = face_normals_lps @ R_imp_frame
+                imp_ivs = _trace_ray_intervals(V_imp, F_w)
+                chosen_imp: Optional[Tuple[float, int]] = None
+                for t_en, t_ex, f_imp_en, _ in imp_ivs:
+                    if t_en <= entry_tol and t_ex >= -entry_tol:
+                        chosen_imp = (t_en, f_imp_en)
+                        break
+                if chosen_imp is None and imp_ivs:
+                    best_iv = min(imp_ivs, key=lambda iv: abs(iv[0]))
+                    chosen_imp = (best_iv[0], best_iv[2])
+                if chosen_imp is not None:
+                    t_en_imp, f_imp_en = chosen_imp
+                    p_imp_en = np.array([0.0, 0.0, t_en_imp], dtype=np.float64)
+                    imp_en_nrm = _angle_weighted_surface_normal_bore(
+                        p_imp_en,
+                        V_imp,
+                        F_w,
+                        face_normals_imp,
+                        f_imp_en,
+                        exiting=False,
+                    )
+                    entry_cap_faces = _find_aperture_faces(
+                        V_imp,
+                        F_w,
+                        face_normals_imp,
+                        face_adj_edges,
+                        p_imp_en,
+                        imp_en_nrm,
+                        f_imp_en,
+                        axis_dir=-1.0,
+                    )
+
+            if _has_coronal_screwdriver_obstruction(
+                V_bore,
+                F_w,
+                face_normals_bore,
+                entry_cap_faces,
+                s_in=s_in,
+                s_out=s_out,
+                exit_nrm_bore=exit_nrm_bore,
+                bore_radius_mm=site_spec.screw_channel_radius_mm,
+            ):
+                channel_clean_exit = False
 
     if not channel_clean_exit:
         reasons_blind: List[str] = []
@@ -2022,16 +2225,6 @@ def evaluate_asc_emergence_qc(
             failure_reasons=tuple(reasons_blind),
         )
 
-    if has_entry_surface:
-        entry_nrm_bore = _angle_weighted_surface_normal_bore(
-            np.array([0.0, 0.0, s_in], dtype=np.float64),
-            V_bore,
-            F_w,
-            face_normals_bore,
-            f_enter_id,
-            exiting=False,
-        )
-
     # Map exit normal and exit point back to CBCT_LPS
     exit_nrm_lps_vec = (
         float(exit_nrm_bore[0]) * e1_hat
@@ -2052,11 +2245,12 @@ def evaluate_asc_emergence_qc(
     facial_incisal_margin_mm = _compute_facial_incisal_margin_mm(
         V_rel,
         F_w,
-        face_normals_lps,
+        piv_delta=piv_delta,
+        u_asc_hat=u_asc_hat,
+        s_in=s_in,
         p_exit_rel=p_exit_rel,
         implant_axis_hat=imp_hat,
         facial_normal_hat=fac_hat,
-        max_exit_facial_cos=thresholds.max_exit_facial_cos,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
     )
 
@@ -2065,12 +2259,10 @@ def evaluate_asc_emergence_qc(
     min_wall_thickness_mm = _compute_continuous_min_wall_thickness(
         V_bore,
         F_w,
-        face_normals_bore,
         s_in=s_in,
         s_out=s_out,
-        has_entry_surface=has_entry_surface,
-        entry_nrm_bore=entry_nrm_bore,
-        exit_nrm_bore=exit_nrm_bore,
+        exit_cap_faces=exit_cap_faces,
+        entry_cap_faces=entry_cap_faces,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
     )
 
