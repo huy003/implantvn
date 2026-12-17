@@ -353,13 +353,14 @@ def test_03_dental_midline_shift_3mm_and_cant_6deg_fail() -> None:
 
     # 6.0 deg frontal midline cant (both maxillary +S and mandibular -S gingival zenith)
     ang = math.radians(6.0)
-    for s_sign in (1.0, -1.0):
+    for arch, s_sign in (("maxilla", 1.0), ("mandible", -1.0)):
+        arch_lms, _ = _build_symmetric_arch(arch=arch)
         canted_mid = DentalMidlineSpec(
             incisal_contact_lps=_las_to_lps(0.0, 20.0, 0.0),
             gingival_zenith_mid_lps=_las_to_lps(10.0 * math.sin(ang), 20.0, s_sign * 10.0 * math.cos(ang)),
         )
         qc_mcant = evaluate_occlusal_plane_symmetry_qc(
-            lms, cranial_frame=frame, dental_midline=canted_mid, thresholds=thr, case_id="OPS-MCANT6"
+            arch_lms, cranial_frame=frame, dental_midline=canted_mid, thresholds=thr, case_id="OPS-MCANT6"
         )
         assert qc_mcant.status == "FAIL"
         assert qc_mcant.dental_midline_shift_mm == pytest.approx(0.0, abs=1e-12)
@@ -922,6 +923,11 @@ def test_10_tamper_forged_pass_evilstr_property_monkeypatch_and_unicode_dups(
         ("Misch_D2_secret", "Misch"),
         ("trabecular_density_zone", "trabecular"),
         ("cortical_bmd_check", "cortical"),
+        ("sitehu", "sitehu"),
+        ("sitehu_850", "sitehu"),
+        ("R46sitehu850", "sitehu"),
+        ("regionhu_850", "regionhu"),
+        *((f"d{grade}bone", f"d{grade}bone") for grade in "12345"),
         ("/Users/alice/case01.dcm", "alice"),
     ],
 )
@@ -980,7 +986,7 @@ def test_12_clean_ascii_and_vietnamese_allowlist_and_zero_duplicated_regexes(cle
     encoded = json.dumps(diag, allow_nan=False, ensure_ascii=False)
     assert clean_id in encoded
 
-    # Verify ZERO duplicated regexes (both modules delegate exclusively to ivn.phi_f06_guard).
+    # Both modules reuse the canonical guard without duplicating its regexes.
     repo_root = Path(__file__).resolve().parents[1]
     core_src = (repo_root / "ivn" / "occlusal_plane_symmetry_qc.py").read_text(encoding="utf-8")
     step_src = (
@@ -1127,3 +1133,192 @@ def test_14_real_lower_and_real_upper_bundle_smoke_and_se3_invariance(case_key: 
     assert abs(qc_t.left_curve_of_spee_depth_mm - qc.left_curve_of_spee_depth_mm) < 1e-11  # type: ignore[operator]
     assert abs(qc_t.right_curve_of_spee_depth_mm - qc.right_curve_of_spee_depth_mm) < 1e-11  # type: ignore[operator]
     assert abs(qc_t.bilateral_symmetry_rms_mm - qc.bilateral_symmetry_rms_mm) < 1e-11  # type: ignore[operator]
+
+
+# R2 independent audit reproductions
+def _audit_run(points, mid, frame=None, **limits):
+    qc = evaluate_occlusal_plane_symmetry_qc(
+        points, cranial_frame=frame or _default_lps_cranial_frame(), dental_midline=mid,
+        thresholds=_standard_thresholds(**limits), case_id="OPS",
+    )
+    qc.validate()
+    diag = occlusal_plane_symmetry_diagnostics([qc])
+    assert diag["status"] == qc.status
+    assert diag["review_graph_attached"] is False
+    assert diag["review_graph_mutated"] is False
+    return qc
+
+
+def _audit_profile(rows):
+    points, mid = _build_symmetric_arch(spee_depth_mm=0.0)
+    coords = [(sign * w, y, z) for w, y, z in rows for sign in (-1, 1)]
+    return [dataclasses.replace(lm, cusp_point_lps=p) for lm, p in zip(points, coords)], mid
+
+
+def test_15_review_graph_raw_storage_and_descriptor_rejection(monkeypatch):
+    qc = _audit_run(*_build_symmetric_arch())
+
+    def reject(g):
+        with pytest.raises(OcclusalPlaneSymmetryStepError, match="review_graph"):
+            occlusal_plane_symmetry_diagnostics([qc], review_graph=g)
+
+    class Subgraph(ReviewGraph):
+        pass
+
+    class Spoof:
+        @property
+        def __class__(self):
+            pytest.fail("executed __class__ getter")
+
+    class EvilStr(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("compared untrusted key")
+
+    reject(Subgraph())
+    reject(Spoof())
+    graph = ReviewGraph()
+    graph.__dict__ = {"a": {}, "log": []}
+    reject(graph)
+    for field, value in (("_log_entries", []), ("_log_entries", ReviewGraph().log),
+                         ("_events", ()), ("extra", True)):
+        graph = ReviewGraph()
+        vars(graph)[field] = value
+        reject(graph)
+    for key in ("a", "cbct_input"):
+        graph = ReviewGraph()
+        graph.add(Artifact(id="cbct_input", kind="cbct"))
+        # Rebuild the map so CPython's shared instance keys cannot compare
+        # the hostile key during fixture setup.
+        target = vars(graph) if key == "a" else graph.a
+        forged = {EvilStr(k) if k == key else k: v for k, v in target.items()}
+        if key == "a":
+            graph.__dict__ = forged
+        else:
+            graph.a = forged
+        reject(graph)
+
+    graph = ReviewGraph()
+    log = graph.log
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        reject(graph)
+    for cls, key in [(ReviewGraph, "log"), (type(log), "_owner"),
+                     *((ReviewGraph, key) for key in vars(graph))]:
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, key, property(lambda self: pytest.fail("executed descriptor")), raising=False)
+            reject(graph)
+    assert graph.log is log and log._owner is graph
+
+
+@pytest.mark.parametrize("bad", ["sitehu", "sitehu_850", "d1bone", "R46d5bone"])
+@pytest.mark.parametrize("field", ["case_id", "landmark_id"])
+def test_16_f06_persisted_identifiers_zero_echo(monkeypatch, bad, field):
+    qc = _audit_run(*_build_symmetric_arch())
+    target = qc if field == "case_id" else qc.landmarks[0]
+    object.__setattr__(target, field, bad)
+    with pytest.raises(OcclusalPlaneSymmetryError) as core_error:
+        qc.validate()
+    monkeypatch.setattr(OcclusalPlaneSymmetryQC, "validate", lambda self: None)
+    with pytest.raises(OcclusalPlaneSymmetryStepError) as step_error:
+        occlusal_plane_symmetry_diagnostics([qc])
+    for error in (core_error, step_error):
+        assert bad not in str(error.value)
+        assert "F06" in str(error.value)
+
+
+@pytest.mark.parametrize("rows", [
+    [(2, -1, 0), (2, 0, 1), (2, 0, -1), (2, 1, 0)],  # scatter diag(32, 4, 4)
+    [(0, -1, 0), (0, 0, 1), (0, 1, 0)],  # normal along L
+    [(2, 0, 0), (3, 0, 1), (4, 0, 0)],  # normal along A
+])
+def test_17_undefined_plane_never_reports_zero_angles(rows):
+    points, mid = _audit_profile(rows)
+    frame = _default_lps_cranial_frame()
+    for seed in (None, 0, 4):
+        args = (points, frame, mid)
+        if seed is not None:
+            args = _transform_inputs_se3(*args, *_random_se3(seed, 1000.0))
+        qc = _audit_run(args[0], args[2], args[1], max_cant=90, max_pitch=90, min_spee=-3)
+        assert qc.status == "FAIL"
+        assert qc.occlusal_plane_normal_lps is None and qc.plane_residual_rms_mm is None
+        assert qc.occlusal_pitch_deg is None and qc.signed_occlusal_pitch_deg is None
+        assert qc.occlusal_cant_deg is None and qc.signed_occlusal_cant_deg is None
+
+
+def test_18_bilateral_spee_requires_distinct_interior_support():
+    points, mid = _build_symmetric_arch(spee_depth_mm=0.0)
+    duplicate, _ = _audit_profile([(4, -20, 0), (4, -20, 0), (22, 0, 0)])
+    for arch, minimum in ((points[:4], 1), (duplicate, 0)):
+        qc = _audit_run(arch, mid, min_spee=minimum)
+        assert qc.status == "FAIL" and qc.occlusal_cant_deg == 0
+        assert qc.left_curve_of_spee_depth_mm is None and qc.right_curve_of_spee_depth_mm is None
+    for idx in (0, 1):
+        # Duplicate an interior cusp under another FDI, keeping valid endpoints.
+        arch = points.copy()
+        arch[idx + 4] = dataclasses.replace(arch[idx + 4], cusp_point_lps=arch[idx + 2].cusp_point_lps)
+        qc = _audit_run(arch, mid, max_sym=100)
+        assert qc.failure_reasons == ("INSUFFICIENT_ARCH_LANDMARKS",)
+        assert (qc.right_curve_of_spee_depth_mm, qc.left_curve_of_spee_depth_mm)[idx] is None
+    # One physical cusp cannot support the corresponding FDI on both sides.
+    points[0] = dataclasses.replace(points[0], cusp_point_lps=points[1].cusp_point_lps)
+    qc = _audit_run(points, mid, max_sym=100)
+    assert qc.failure_reasons == ("INSUFFICIENT_ARCH_LANDMARKS",)
+    assert qc.left_curve_of_spee_depth_mm is None and qc.right_curve_of_spee_depth_mm is None
+
+
+@pytest.mark.parametrize("rows", [
+    [(5, -10, 0), (10, -5, 1), (15, 0, -1), (20, 5, 1), (25, 10, 0)],
+    [(5, -10, 0), (10, -10, 1), (15, 0, 0), (20, 5, 0), (25, 10, 0)],
+    [(5, -10, 0), (10, -5, 0), (15, 0, 0), (20, 10, 1), (25, 10, 0)],
+])
+def test_19_spee_ties_do_not_flip_under_rigid_motion(rows):
+    points, mid = _audit_profile(rows)
+    frame = _default_lps_cranial_frame()
+    ref = _audit_run(points, mid)
+    assert ref.status == "FAIL" and "INSUFFICIENT_ARCH_LANDMARKS" in ref.failure_reasons
+    for distance in (1000, 3000, 5000):
+        for seed in range(8):
+            moved, basis, line = _transform_inputs_se3(points[::-1], frame, mid, *_random_se3(seed, distance))
+            qc = _audit_run(moved, line, basis)
+            assert qc.status == ref.status and qc.failure_reasons == ref.failure_reasons
+            assert qc.left_curve_of_spee_depth_mm is ref.left_curve_of_spee_depth_mm is None
+            assert qc.right_curve_of_spee_depth_mm is ref.right_curve_of_spee_depth_mm is None
+
+
+def test_20_tooth_cannot_hide_as_midline(monkeypatch):
+    points, mid = _build_symmetric_arch(spee_depth_mm=0.0)
+    points[-1] = dataclasses.replace(points[-1], cusp_point_lps=(8, 20, 0))
+    qc = _audit_run(points, mid)
+    assert qc.status == "FAIL" and qc.n_bilateral_pairs == 5
+    assert qc.bilateral_symmetry_rms_mm == pytest.approx(20 / math.sqrt(5))
+    with pytest.raises(OcclusalPlaneSymmetryError):
+        dataclasses.replace(points[-1], side="midline")
+    object.__setattr__(qc.landmarks[-1], "side", "midline")
+    monkeypatch.setattr(OcclusalPlaneSymmetryQC, "validate", lambda self: None)
+    with pytest.raises(OcclusalPlaneSymmetryStepError, match="SIDE"):
+        occlusal_plane_symmetry_diagnostics([qc])
+
+
+@pytest.mark.parametrize("arch,z", [("maxilla", -10.0), ("mandible", 10.0)])
+def test_21_zenith_direction_must_match_arch(monkeypatch, arch, z):
+    points, mid = _build_symmetric_arch(arch=arch)
+    reversed_mid = dataclasses.replace(mid, gingival_zenith_mid_lps=(0, -20, z))
+    with pytest.raises(OcclusalPlaneSymmetryError, match="INCONSISTENT_ZENITH_DIRECTION"):
+        _audit_run(points, reversed_mid)
+    qc = _audit_run(points, mid)
+    object.__setattr__(qc, "dental_midline", reversed_mid)
+    monkeypatch.setattr(OcclusalPlaneSymmetryQC, "validate", lambda self: None)
+    with pytest.raises(OcclusalPlaneSymmetryStepError, match="INCONSISTENT_ZENITH_DIRECTION"):
+        occlusal_plane_symmetry_diagnostics([qc])
+
+
+def test_22_spee_limits_are_caller_defined_and_finite():
+    qc = _audit_run(*_build_symmetric_arch(), min_spee=-21, max_spee=21)
+    assert qc.status == "PASS"
+    for invalid in (math.nan, math.inf, -math.inf):
+        with pytest.raises(OcclusalPlaneSymmetryError):
+            _standard_thresholds(min_spee=invalid)
+        with pytest.raises(OcclusalPlaneSymmetryError):
+            _standard_thresholds(max_spee=invalid)

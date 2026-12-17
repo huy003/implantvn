@@ -1,19 +1,23 @@
-# V2-150 DONE — Prosthetic Occlusal-Plane Cant, Midline-Shift, Curve-of-Spee & Arch-Symmetry QC (`BSP-M5-11 / BSP-M7-14`)
+# V2-150 R2 — Occlusal plane, directed midline, bilateral Spee and arch symmetry
 
-- Base SHA: `8d2f6fb` (`team/V2-150`)
-- Status: COMPLETE (4 new files, 0 edits to existing files, 0 `tests/contracts/` edits, 0 legacy branding)
-- Files:
-  - `ivn/occlusal_plane_symmetry_qc.py`
-  - `slicer/ImplantVN/ImplantVNLib/logic/occlusal_plane_symmetry_step.py`
-  - `tests/test_v2_150_occlusal_plane_cant_and_arch_symmetry_qc.py`
-  - `outputs/agent_mailbox/to_claude/V2-150_DONE.md`
-- Core & Step Highlights: Exact centered TLS-SVD occlusal plane (`cant`, `pitch`, `plane_residual_rms_mm`), frontal midline shift/cant, bilateral sagittal Curve-of-Spee depth, contralateral FDI reflection RMS (`(11,21)..(18,28)` / `(41,31)..(48,38)`), `ivn.frames.assert_rigid` right-handed LPS frame validation (`1e200`/`1e-320` norm-safe), zero hardcoded clinical/vendor defaults, module-load-bound `ivn.phi_f06_guard` (0 `import re`), self-verifying `.validate()` + tamper/monkeypatch-proof chairside step (`ESTIMATED`/`draft_ai`/`requires_doctor_confirmation=True`/`phi_free=True`, immutable `ReviewGraph`).
-- Verification:
-  - `.venv` (Python 3.14.6): `30 passed, 0 failed, 0 skipped` (`tests/test_v2_150_occlusal_plane_cant_and_arch_symmetry_qc.py`, `ivn.__file__` in `V2-150`).
-  - Headless `PythonSlicer` (Python 3.9.10): `15/15` checks PASS (`ivn.__file__` in `V2-150`), including `real_lower` & `real_upper` via `get_real_bundle`.
-  - Static: Python 3.9 AST clean (3/3 `.py`), `check_portability.py` 0 violations, `check_windows_readiness.py` 0 findings.
-- BSR_READ: `BlueSkyResearch` `x/kb/exhaust/shards/R-15_BlueSkyPlan_remaining_L3.jsonl:329,492`, `R-16_BlueSkyPlan_L23.jsonl:309,469`, `x/tech/functions.sqlite` (`BlueSkyPlan.exe!osg::COcclusalPlaneVisualizer` `0x140dc1720`/`0x140dc0650`, caller `0x140cebc70`, `COcclusalPlaneDragger` `0x140e356f0`/`0x140b79590`).
-- OSS_READ: `opensource/SlicerAutomatedDentalTools/FlexReg_CLI/FlexReg_Method/orientation.py:1-109` (4-tooth heuristic unguarded `arccos`/`np.linalg.norm`), `opensource/SlicerAutomatedDentalTools/ASO_CBCT/SEMI_ASO_CBCT/SEMI_ASO_CBCT.py:1-120` (ICP orientation without quantitative occlusal-plane/Spee/symmetry QC).
-- BSR_VS_OSS: Pure-Python analytical TLS-SVD + exact cranial LPS projection beats both BSR's manual OSG plane dragger and OSS's unclamped 4-tooth `orientation.py` by delivering deterministic `SE(3) 1000 mm`-invariant (<1e-11), `1e200`/`1e-320`-safe, fail-closed quantitative QC for cant, pitch, midline shift/cant, Curve of Spee, and bilateral symmetry RMS.
-- GENERALIZATION: Verified analytic symmetric maxilla & mandible (`1.5 mm` Spee PASS), `5 deg` cant, `12 deg` pitch, `3.0 mm` shift, `6 deg` midline cant, deep `4.5 mm` & reversed `-1.0 mm` Spee, collapsed left quadrant, non-planar outlier, collinear/empty/unilateral arches, `16x SE(3) 1000 mm` invariance (<1e-11), 12x permutation invariance, scale-aware `1e-9` ULP boundaries, `1e200`/`1e-320` scale safety, forged `PASS`/`dataclasses.replace`/`EvilStr`/`@property`/monkeypatch rejection, NFC/NFD/NFKC dup IDs, zero-echo PHI/DICOM/F06 + Vietnamese (`Hàm dưới: răng 46`), and `ReviewGraph` immutability.
-- REAL_CASES: Headless `PythonSlicer 3.9.10` (`get_real_bundle`) PASS on both anonymized bundles — `real_lower` (`234459` verts, `cant=6.51deg`, `pitch=13.47deg`, `shift=9.12mm`, `speeL=0.16mm`, `speeR=0.12mm`, `symRMS=13.21mm`, `resRMS=0.25mm`, `se3_drift=3.34e-13`) and `real_upper` (`174239` verts, `cant=2.13deg`, `pitch=3.02deg`, `shift=16.65mm`, `speeL=0.81mm`, `speeR=0.20mm`, `symRMS=4.00mm`, `resRMS=0.32mm`, `se3_drift=6.08e-14`), both emitting valid `allow_nan=False` `ESTIMATED`/`draft_ai` diagnostics.
+- `team/V2-150` at `62ee07ad` includes `main` at `9d91bb54`. All eight AUDIT_V2150 findings addressed locally. Uncommitted for Coordinator review and independent re-audit.
+- Scope includes the V2-150 core, Slicer logic, unit tests and this note. No changes to contracts, shared review or PHI/F06 code.
+- P1-1 and P1-2 require exact #134 graph storage, original log property, descriptor checks, owned audit log and plain keys. Local F06 checks reject glued labels without echo and retain Vietnamese controls.
+- P1-3 through P1-5 reject ambiguous TLS normals, vanishing projections, missing or coincident supports, tied endpoints and opposite extrema. Missing evidence blocks PASS using existing failure codes.
+- P1-6, P1-7 and P2-1 enforce tooth quadrant and zenith direction. Spee limits must be finite and ordered. The 6° mandibular fixture now uses mandibular teeth.
+- Both runtimes imported `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-150/ivn/__init__.py`. Ran `pytest -n 1 -q tests/test_v2_150_occlusal_plane_cant_and_arch_symmetry_qc.py` with both demo directory variables, UTF-8 locale and PYTHONUTF8=1.
+- Shared .venv 3.14.6 — 59 passed in 14.78s, zero skipped. Headless PythonSlicer 3.9.10 — 59 passed in 37.53s, zero skipped with zipimport pytest 8.3.5 and xdist 3.6.1, no installation.
+- Both runtimes passed Python 3.9 AST (3/3), portability (0 violations), Windows readiness (318 files, 0 findings) and WP gate against main. Working and main diffs passed whitespace checks.
+
+| Synthetic input | Expected | Observed in both runtimes |
+|---|---|---|
+| Scatter diag(32,4,4) or normal on L or A | Undefined orientation | FAIL, null angles and normal |
+| FDI 26 displaced 20 mm, five pairs | RMS 20/√5 mm | 8.94427 mm, FAIL |
+| Symmetric arches, 1.5 mm depth | Bilateral 1.5 mm | 1.5 mm, PASS |
+| Spee endpoint or opposite-sign tie | Ambiguous | Null depths, FAIL across all poses |
+
+- BSR_READ: ~/Desktop/blue/x/kb/exhaust/shards/R-15_BlueSkyPlan_remaining_L3.jsonl lines 329,492 and x/tech/functions.sqlite BlueSkyPlan.exe visualizer 0x140dc1720/0x140dc0650, dragger 0x140e356f0. Checked x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml and 01_Original_Archive-004.7z member BlueSkyPlan/BlueSkyPlan4/wizard.xml.
+- OSS_READ: ~/Desktop/implant/opensource/DentCraft/crates/dentcraft-design/src/orient.rs lines 110–158 (covariance ambiguity), dentistry-implant-planner/dentistry/arch.py and mouthtwin/src/features/pipeline/stages/occlusalPlane.ts (panoramic fit).
+- BSR_VS_OSS: Retained the explicit cranial frame and landmark TLS fit. DentCraft checks separation for mesh PCA. Landmark SVD uses a numerical singular gap and projection checks without importing a mesh ratio or panoramic fallback.
+- GENERALIZATION: Three Spee tie profiles, reversed order, seeds 0–7 at 1000/3000/5000 mm, both zenith directions, missing/duplicate cusps, spoofed getters and keys, forged persisted labels, ±21 mm and nonfinite bounds. Existing threshold comparison tolerances unchanged.
+- REAL_CASES: PythonSlicer get_real_bundle smoke passed for real_lower and real_upper, eight mesh-derived points and four pairs each with constructed midlines. Both QC verdicts were FAIL before and after 1000 mm transforms under fixture limits. ESTIMATED draft_ai only. No GUI, Windows workstation or clinical acceptance.

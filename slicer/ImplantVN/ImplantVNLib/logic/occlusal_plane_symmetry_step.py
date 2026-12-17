@@ -36,6 +36,7 @@ from ivn.occlusal_plane_symmetry_qc import (
     OcclusalPlaneSymmetryThresholds,
     VALID_ADULT_FDI_TEETH,
     VALID_ARCH_SIDES,
+    _has_glued_f06,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
@@ -44,7 +45,11 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _ReviewGraph
+from ivn.review import (
+    Artifact as _ORIG_ARTIFACT,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
 
 __all__ = [
     "OcclusalPlaneSymmetryStepError",
@@ -58,6 +63,23 @@ _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 _unicodedata_normalize = unicodedata.normalize
+
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_RG_FIELD_TYPES = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _ORIG_AUDIT_LOG_LIST,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
+}
+_ORIG_RG_NAMESPACES = {
+    base: dict(vars(base))
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+    for base in cls.__mro__
+}
 
 _CranialReferenceFrameSpec = CranialReferenceFrameSpec
 _ArchLandmarkPointSpec = ArchLandmarkPointSpec
@@ -88,13 +110,13 @@ _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_OcclusalPlane
 _MAX_CASES = 64
 _MAX_LANDMARKS = 256
 _MAX_ANGLE_THR_DEG = 90.0
-_MIN_SPEE_THR_MM = -20.0
-_MAX_SPEE_THR_MM = 20.0
 _FRAME_ORTHO_TOL = 1e-6
 _MIN_MIDLINE_SEG_MM = 1e-6
 _MIN_MIDLINE_FRONTAL_MM = 1e-9
 _MIN_PLANE_SPAN_MM = 1e-6
 _MIN_SPEE_AP_SPAN_MM = 1e-6
+# Numerical resolution for rigid-transform roundoff, independent of caller limits.
+_GEOMETRY_EPS = 1e-9
 _BOUNDARY_REL_EPS = 1e-9
 _REVERIFY_REL_TOL = 1e-11
 
@@ -113,13 +135,16 @@ def _canonical_id_key(identifier: str) -> str:
 
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
             max_len=128,
             allow_iso_utc=False,
         )
+        if _has_glued_f06(clean):
+            raise OcclusalPlaneSymmetryStepError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+        return clean
     except _PhiF06GuardError as exc:
         raise OcclusalPlaneSymmetryStepError(str(exc)) from None
 
@@ -214,21 +239,19 @@ def _fmatch(actual: float, expected: float) -> bool:
     return abs(actual - expected) <= _REVERIFY_REL_TOL * max(1.0, abs(expected))
 
 
-def _independent_spee(side_records: List[Tuple[int, str, float, float]]) -> Optional[float]:
+def _independent_spee(side_records: List[Tuple[float, float]]) -> Optional[float]:
     if len(side_records) < 3:
         return None
-    ant_idx = max(
-        range(len(side_records)),
-        key=lambda i: (side_records[i][2], -side_records[i][0], side_records[i][1]),
-    )
-    post_idx = min(
-        range(len(side_records)),
-        key=lambda i: (side_records[i][2], -side_records[i][0], side_records[i][1]),
-    )
-    if ant_idx == post_idx:
+    # Reject shared sagittal supports and ambiguous endpoints. Ordering
+    # almost-equal A coordinates by their last bit is pose-dependent.
+    ordered = sorted(side_records)
+    for i, (a, s) in enumerate(ordered):
+        if any(math.hypot(a - b, s - t) <= _GEOMETRY_EPS for b, t in ordered[:i]):
+            return None
+    a_post, s_post = ordered[0]
+    a_ant, s_ant = ordered[-1]
+    if ordered[1][0] - a_post <= _GEOMETRY_EPS or a_ant - ordered[-2][0] <= _GEOMETRY_EPS:
         return None
-    _, _, a_ant, s_ant = side_records[ant_idx]
-    _, _, a_post, s_post = side_records[post_idx]
     da = a_ant - a_post
     ds = s_ant - s_post
     if da <= _MIN_SPEE_AP_SPAN_MM:
@@ -237,17 +260,19 @@ def _independent_spee(side_records: List[Tuple[int, str, float, float]]) -> Opti
     if not math.isfinite(chord_len) or chord_len <= _MIN_SPEE_AP_SPAN_MM:
         return None
     deps: List[float] = []
-    for idx, (_, _, a_val, s_val) in enumerate(side_records):
-        if idx == ant_idx or idx == post_idx:
-            continue
+    for a_val, s_val in ordered[1:-1]:
         dep = ((a_val - a_post) * ds - (s_val - s_post) * da) / chord_len
         if not math.isfinite(dep):
             raise OcclusalPlaneSymmetryStepError("curve_of_spee: NONFINITE_DEPTH")
         deps.append(dep)
-    if not deps:
-        return None
     max_dep = max(deps)
     min_dep = min(deps)
+    magnitude = max(abs(min_dep), abs(max_dep))
+    # Keep measured depths on flat chords. Only a resolved excursion
+    # with an equally large opposite excursion has an ambiguous sign.
+    if (magnitude > _GEOMETRY_EPS and min_dep < 0.0 < max_dep
+            and abs(max_dep + min_dep) <= _GEOMETRY_EPS * max(1.0, magnitude)):
+        return None  # No unique sign for equal opposite extrema.
     return _clean_zero(max_dep if max_dep >= abs(min_dep) else min_dep)
 
 
@@ -298,6 +323,10 @@ def _independent_recompute(
     frontal_norm = math.hypot(v_l, v_s)
     if not math.isfinite(frontal_norm) or frontal_norm <= _MIN_MIDLINE_FRONTAL_MM:
         raise OcclusalPlaneSymmetryStepError("dental_midline: ZERO_FRONTAL_PROJECTION")
+    if (arch_kind == "maxilla" and v_s <= _GEOMETRY_EPS) or (
+        arch_kind == "mandible" and v_s >= -_GEOMETRY_EPS
+    ):
+        raise OcclusalPlaneSymmetryStepError("dental_midline: INCONSISTENT_ZENITH_DIRECTION")
     mid_cant = _clean_zero(math.degrees(math.atan2(abs(v_l), abs(v_s))))
     s_sign = 1.0 if v_s >= 0.0 else -1.0
     signed_mid_cant = _clean_zero(math.degrees(math.atan2(v_l * s_sign, abs(v_s))))
@@ -328,9 +357,17 @@ def _independent_recompute(
         if not np.all(np.isfinite(centered)):
             raise OcclusalPlaneSymmetryStepError("landmarks: NONFINITE_CENTERED_COORDS")
         _u, svals, vt = np.linalg.svd(centered, full_matrices=False)
-        s0 = float(svals[0])
-        s1 = float(svals[1])
-        if math.isfinite(s0) and math.isfinite(s1) and s0 > _MIN_PLANE_SPAN_MM and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0):
+        s0, s1, s2 = map(float, svals)
+        # A repeated smallest singular value has no unique TLS normal. Both
+        # unit-normal projections must also define a direction before atan2.
+        if (
+            all(math.isfinite(v) for v in (s0, s1, s2))
+            and s0 > _MIN_PLANE_SPAN_MM
+            and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0)
+            and s1 - s2 > _GEOMETRY_EPS * max(1.0, s0)
+            and math.hypot(vt[2, 0], vt[2, 2]) > _GEOMETRY_EPS
+            and math.hypot(vt[2, 1], vt[2, 2]) > _GEOMETRY_EPS
+        ):
             plane_valid = True
             n_las = vt[2].astype(np.float64)
             if n_las[2] < 0.0:
@@ -353,20 +390,26 @@ def _independent_recompute(
             dists = centered @ np.asarray((n_l, n_a, n_s), dtype=np.float64)
             residual_rms = _clean_zero(math.sqrt(float(np.mean(dists * dists))))
 
-    left_recs: List[Tuple[int, str, float, float]] = []
-    right_recs: List[Tuple[int, str, float, float]] = []
+    left_recs: List[Tuple[float, float]] = []
+    right_recs: List[Tuple[float, float]] = []
     right_by_fdi: Dict[int, Tuple[str, Tuple[float, float, float]]] = {}
     left_by_fdi: Dict[int, Tuple[str, Tuple[float, float, float]]] = {}
     for fdi, side, _ck, lid, pt_las in canonical:
         if side == "left":
-            left_recs.append((fdi, lid, pt_las[1], pt_las[2]))
+            left_recs.append((pt_las[1], pt_las[2]))
             left_by_fdi[fdi] = (lid, pt_las)
         elif side == "right":
-            right_recs.append((fdi, lid, pt_las[1], pt_las[2]))
+            right_recs.append((pt_las[1], pt_las[2]))
             right_by_fdi[fdi] = (lid, pt_las)
 
-    left_spee = _independent_spee(left_recs)
-    right_spee = _independent_spee(right_recs)
+    # A cusp shared by opposite quadrants cannot support both chords.
+    shared_cusp = any(
+        math.dist(left, right) <= _GEOMETRY_EPS
+        for _, left in left_by_fdi.values()
+        for _, right in right_by_fdi.values()
+    )
+    left_spee = None if shared_cusp else _independent_spee(left_recs)
+    right_spee = None if shared_cusp else _independent_spee(right_recs)
 
     if arch_kind == "maxilla":
         fdi_pairs = [(10 + d, 20 + d) for d in range(1, 9)]
@@ -406,7 +449,8 @@ def _independent_recompute(
         max_pair_asym = _clean_zero(max(p["asymmetry_3d_mm"] for p in pair_dicts))
 
     reasons: List[str] = []
-    if not plane_valid:
+    # A missing side already blocks via MISSING_BILATERAL_PAIRS.
+    if not plane_valid or (n_pairs > 0 and (left_spee is None or right_spee is None)):
         reasons.append("INSUFFICIENT_ARCH_LANDMARKS")
     if n_pairs == 0:
         reasons.append("MISSING_BILATERAL_PAIRS")
@@ -538,10 +582,6 @@ def _verify_and_serialize_case(qc_result: object, case_idx: int) -> Tuple[Dict[s
         raise OcclusalPlaneSymmetryStepError(f"{prefix}.max_midline_shift_mm: MUST_BE_NON_NEGATIVE")
     if not (0.0 <= th_clean["max_midline_cant_deg"] <= _MAX_ANGLE_THR_DEG):
         raise OcclusalPlaneSymmetryStepError(f"{prefix}.max_midline_cant_deg: OUT_OF_RANGE")
-    if not (_MIN_SPEE_THR_MM <= th_clean["min_curve_of_spee_depth_mm"] <= _MAX_SPEE_THR_MM):
-        raise OcclusalPlaneSymmetryStepError(f"{prefix}.min_curve_of_spee_depth_mm: OUT_OF_RANGE")
-    if not (_MIN_SPEE_THR_MM <= th_clean["max_curve_of_spee_depth_mm"] <= _MAX_SPEE_THR_MM):
-        raise OcclusalPlaneSymmetryStepError(f"{prefix}.max_curve_of_spee_depth_mm: OUT_OF_RANGE")
     if th_clean["min_curve_of_spee_depth_mm"] > th_clean["max_curve_of_spee_depth_mm"]:
         raise OcclusalPlaneSymmetryStepError(f"{prefix}.curve_of_spee_thresholds: MIN_EXCEEDS_MAX")
     if th_clean["max_bilateral_symmetry_rms_mm"] < 0.0:
@@ -582,10 +622,8 @@ def _verify_and_serialize_case(qc_result: object, case_idx: int) -> Tuple[Dict[s
         fdi = _req_int(ld["fdi_tooth"], f"{prefix}.landmarks[{l_idx}].fdi_tooth")
         if fdi not in _VALID_FDI:
             raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks[{l_idx}].fdi_tooth: INVALID_ADULT_FDI")
-        quad = fdi // 10
-        if side == "right" and quad not in (1, 4):
-            raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks[{l_idx}]: SIDE_FDI_MISMATCH")
-        if side == "left" and quad not in (2, 3):
+        expected_side = "right" if fdi // 10 in (1, 4) else "left"
+        if side != expected_side:
             raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks[{l_idx}]: SIDE_FDI_MISMATCH")
 
         cur_arch = "maxilla" if fdi in _UPPER_FDI else "mandible"
@@ -594,11 +632,10 @@ def _verify_and_serialize_case(qc_result: object, case_idx: int) -> Tuple[Dict[s
         elif inferred_arch != cur_arch:
             raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks: MIXED_ARCH_FDI")
 
-        if side in ("left", "right"):
-            sf = (side, fdi)
-            if sf in seen_side_fdi:
-                raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks: DUPLICATE_SIDE_FDI")
-            seen_side_fdi.add(sf)
+        sf = (side, fdi)
+        if sf in seen_side_fdi:
+            raise OcclusalPlaneSymmetryStepError(f"{prefix}.landmarks: DUPLICATE_SIDE_FDI")
+        seen_side_fdi.add(sf)
 
         pt = _req_vec3(ld["cusp_point_lps"], f"{prefix}.landmarks[{l_idx}].cusp_point_lps")
         landmarks_clean.append({"landmark_id": lid, "side": side, "fdi_tooth": fdi, "cusp_point_lps": pt})
@@ -781,6 +818,44 @@ def _verify_and_serialize_case(qc_result: object, case_idx: int) -> Tuple[Dict[s
     return row, reasons
 
 
+def _validate_review_graph(graph: object) -> None:
+    """Read #134 instance storage only, without invoking untrusted getters."""
+    if type(graph) is not _ORIG_REVIEW_GRAPH:
+        raise OcclusalPlaneSymmetryStepError("review_graph: MUST_BE_REVIEW_GRAPH_OR_NONE")
+    if type(_ORIG_RG_LOG_PROP) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_LOG_PROPERTY")
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
+        for base in cls.__mro__:
+            original = _ORIG_RG_NAMESPACES.get(base)
+            if original is None:
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_MRO")
+            for name, value in vars(base).items():
+                if original.get(name) is not value and any(
+                    hasattr(type(value), hook) for hook in ("__get__", "__set__", "__delete__")
+                ):
+                    raise OcclusalPlaneSymmetryStepError("review_graph: INJECTED_DESCRIPTOR")
+
+    raw = object.__getattribute__(graph, "__dict__")
+    if type(raw) is not dict or not all(type(k) is str for k in raw):
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_KEYS")
+    artifacts = raw.get("a")
+    if type(artifacts) is not dict or not all(type(k) is str for k in artifacts):
+        raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_KEYS")
+    if raw.keys() != _RG_FIELD_TYPES.keys() or any(
+        type(raw[key]) is not expected for key, expected in _RG_FIELD_TYPES.items()
+    ):
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_FIELDS")
+    log_raw = object.__getattribute__(raw["_log_entries"], "__dict__")
+    if (
+        type(log_raw) is not dict
+        or not all(type(k) is str for k in log_raw)
+        or log_raw.get("_owner") is not graph
+    ):
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_LOG_OWNER")
+    if any(type(artifact) is not _ORIG_ARTIFACT for artifact in artifacts.values()):
+        raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_ARTIFACT")
+
+
 def occlusal_plane_symmetry_diagnostics(
     qc_results: Sequence[OcclusalPlaneSymmetryQC],
     *,
@@ -796,8 +871,7 @@ def occlusal_plane_symmetry_diagnostics(
     clean_tag = _guard_id(case_tag, "case_tag")
 
     if review_graph is not None:
-        if not isinstance(review_graph, _ReviewGraph):
-            raise OcclusalPlaneSymmetryStepError("review_graph: MUST_BE_REVIEW_GRAPH_OR_NONE")
+        _validate_review_graph(review_graph)
 
     if type(qc_results) not in (list, tuple):
         raise OcclusalPlaneSymmetryStepError("qc_results: MUST_BE_LIST_OR_TUPLE")

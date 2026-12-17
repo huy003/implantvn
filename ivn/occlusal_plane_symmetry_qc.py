@@ -80,17 +80,17 @@ _LOWER_RIGHT_FDI: FrozenSet[int] = frozenset(range(41, 49))
 _UPPER_FDI: FrozenSet[int] = _UPPER_RIGHT_FDI | _UPPER_LEFT_FDI
 _LOWER_FDI: FrozenSet[int] = _LOWER_RIGHT_FDI | _LOWER_LEFT_FDI
 VALID_ADULT_FDI_TEETH: FrozenSet[int] = _UPPER_FDI | _LOWER_FDI
-VALID_ARCH_SIDES: FrozenSet[str] = frozenset({"left", "right", "midline"})
+VALID_ARCH_SIDES: FrozenSet[str] = frozenset({"left", "right"})
 
 _MAX_LANDMARKS = 256
 _MAX_ANGLE_THRESHOLD_DEG = 90.0
-_MIN_SPEE_THRESHOLD_MM = -20.0
-_MAX_SPEE_THRESHOLD_MM = 20.0
 _FRAME_ORTHO_TOL = 1e-6
 _MIN_MIDLINE_SEGMENT_MM = 1e-6
 _MIN_MIDLINE_FRONTAL_PROJ_MM = 1e-9
 _MIN_PLANE_SPAN_MM = 1e-6
 _MIN_SPEE_AP_SPAN_MM = 1e-6
+# Numerical resolution for rigid-transform roundoff, independent of caller limits.
+_GEOMETRY_EPS = 1e-9
 
 # Scale-aware ULP boundary consistency (1e-9 * max(1.0, abs(thr))).
 _BOUNDARY_REL_EPS = 1e-9
@@ -138,15 +138,28 @@ def _canonical_id_key(identifier: str) -> str:
     return _unicodedata_normalize("NFKC", identifier).strip().casefold()
 
 
+def _has_glued_f06(identifier: str) -> bool:
+    """Supplement the shared guard for case-folded and joined density labels."""
+    compact = "".join(c for c in _canonical_id_key(identifier) if c.isalnum())
+    return (
+        "sitehu" in compact
+        or any(f"hu{digit}" in compact for digit in "0123456789")
+        or any(f"d{grade}bone" in compact for grade in "12345")
+    )
+
+
 def _guard_identifier(value: object, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
             max_len=128,
             allow_iso_utc=False,
         )
+        if _has_glued_f06(clean):
+            raise OcclusalPlaneSymmetryError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+        return clean
     except _PhiF06GuardError as exc:
         raise OcclusalPlaneSymmetryError(str(exc)) from None
 
@@ -380,10 +393,8 @@ def _validate_landmark_raw(obj: object, label: str = "landmark") -> Dict[str, ob
     fdi = _require_exact_int(raw["fdi_tooth"], f"{label}.fdi_tooth")
     if fdi not in VALID_ADULT_FDI_TEETH:
         raise OcclusalPlaneSymmetryError(f"{label}.fdi_tooth: INVALID_ADULT_FDI")
-    quadrant = fdi // 10
-    if side == "right" and quadrant not in (1, 4):
-        raise OcclusalPlaneSymmetryError(f"{label}: SIDE_FDI_QUADRANT_MISMATCH")
-    if side == "left" and quadrant not in (2, 3):
+    expected_side = "right" if fdi // 10 in (1, 4) else "left"
+    if side != expected_side:
         raise OcclusalPlaneSymmetryError(f"{label}: SIDE_FDI_QUADRANT_MISMATCH")
     _require_exact_vec3(raw["cusp_point_lps"], f"{label}.cusp_point_lps")
     return raw
@@ -436,10 +447,6 @@ def _validate_thresholds_raw(obj: object) -> Dict[str, object]:
         raise OcclusalPlaneSymmetryError("max_midline_shift_mm: MUST_BE_NON_NEGATIVE")
     if not (0.0 <= max_mcant <= _MAX_ANGLE_THRESHOLD_DEG):
         raise OcclusalPlaneSymmetryError("max_midline_cant_deg: OUT_OF_RANGE")
-    if not (_MIN_SPEE_THRESHOLD_MM <= min_spee <= _MAX_SPEE_THRESHOLD_MM):
-        raise OcclusalPlaneSymmetryError("min_curve_of_spee_depth_mm: OUT_OF_RANGE")
-    if not (_MIN_SPEE_THRESHOLD_MM <= max_spee <= _MAX_SPEE_THRESHOLD_MM):
-        raise OcclusalPlaneSymmetryError("max_curve_of_spee_depth_mm: OUT_OF_RANGE")
     if min_spee > max_spee:
         raise OcclusalPlaneSymmetryError("curve_of_spee_thresholds: MIN_EXCEEDS_MAX")
     if max_sym < 0.0:
@@ -760,11 +767,10 @@ def _validate_landmark_sequence(
         elif cur_arch != arch_kind:
             raise OcclusalPlaneSymmetryError("landmarks: MIXED_MAXILLARY_AND_MANDIBULAR_FDI")
 
-        if side in ("left", "right"):
-            key_sf = (side, fdi)
-            if key_sf in seen_side_fdi:
-                raise OcclusalPlaneSymmetryError("landmarks: DUPLICATE_SIDE_FDI_TOOTH")
-            seen_side_fdi.add(key_sf)
+        key_sf = (side, fdi)
+        if key_sf in seen_side_fdi:
+            raise OcclusalPlaneSymmetryError("landmarks: DUPLICATE_SIDE_FDI_TOOTH")
+        seen_side_fdi.add(key_sf)
 
         validated.append(ld)
 
@@ -772,9 +778,9 @@ def _validate_landmark_sequence(
 
 
 def _compute_side_curve_of_spee(
-    side_records: List[Tuple[int, str, float, float]],
+    side_records: List[Tuple[float, float]],
 ) -> Optional[float]:
-    """Compute exact sagittal Curve-of-Spee depth (mm) for one side's ``(fdi, lid, a, s)`` records.
+    """Compute exact sagittal Curve-of-Spee depth (mm) for one side's ``(a, s)`` records.
 
     Signed perpendicular depression below the straight chord joining the most anterior
     (max ``a``) and most posterior (min ``a``) cusps on that side in the ``(A, S)`` sagittal
@@ -784,21 +790,16 @@ def _compute_side_curve_of_spee(
     if len(side_records) < 3:
         return None
 
-    # Deterministic endpoint selection: most anterior (max a, tie-break smallest FDI then ID)
-    # and most posterior (min a, tie-break largest FDI then ID).
-    ant_idx = max(
-        range(len(side_records)),
-        key=lambda i: (side_records[i][2], -side_records[i][0], side_records[i][1]),
-    )
-    post_idx = min(
-        range(len(side_records)),
-        key=lambda i: (side_records[i][2], -side_records[i][0], side_records[i][1]),
-    )
-    if ant_idx == post_idx:
+    # Reject shared sagittal supports and ambiguous endpoints. Ordering
+    # almost-equal A coordinates by their last bit is pose-dependent.
+    ordered = sorted(side_records)
+    for i, (a, s) in enumerate(ordered):
+        if any(math.hypot(a - b, s - t) <= _GEOMETRY_EPS for b, t in ordered[:i]):
+            return None
+    a_post, s_post = ordered[0]
+    a_ant, s_ant = ordered[-1]
+    if ordered[1][0] - a_post <= _GEOMETRY_EPS or a_ant - ordered[-2][0] <= _GEOMETRY_EPS:
         return None
-
-    _, _, a_ant, s_ant = side_records[ant_idx]
-    _, _, a_post, s_post = side_records[post_idx]
     da = a_ant - a_post
     ds = s_ant - s_post
     if da <= _MIN_SPEE_AP_SPAN_MM:
@@ -809,21 +810,21 @@ def _compute_side_curve_of_spee(
 
     # Unit normal pointing inferiorly (below chord): n_below = (ds / L, -da / L).
     deps: List[float] = []
-    for idx, (_, _, a_val, s_val) in enumerate(side_records):
-        if idx == ant_idx or idx == post_idx:
-            continue
+    for a_val, s_val in ordered[1:-1]:
         dep = ((a_val - a_post) * ds - (s_val - s_post) * da) / chord_len
         if not math.isfinite(dep):
             raise OcclusalPlaneSymmetryError("curve_of_spee: NONFINITE_DEPTH")
         deps.append(dep)
 
-    if not deps:
-        return None
-
     max_dep = max(deps)
     min_dep = min(deps)
-    depth = max_dep if max_dep >= abs(min_dep) else min_dep
-    return _clean_zero(depth)
+    magnitude = max(abs(min_dep), abs(max_dep))
+    # Keep measured depths on flat chords. Only a resolved excursion
+    # with an equally large opposite excursion has an ambiguous sign.
+    if (magnitude > _GEOMETRY_EPS and min_dep < 0.0 < max_dep
+            and abs(max_dep + min_dep) <= _GEOMETRY_EPS * max(1.0, magnitude)):
+        return None  # No unique sign for equal opposite extrema.
+    return _clean_zero(max_dep if max_dep >= abs(min_dep) else min_dep)
 
 
 def _compute_occlusal_plane_symmetry_core(
@@ -858,6 +859,10 @@ def _compute_occlusal_plane_symmetry_core(
     frontal_norm = math.hypot(v_l, v_s)
     if not math.isfinite(frontal_norm) or frontal_norm <= _MIN_MIDLINE_FRONTAL_PROJ_MM:
         raise OcclusalPlaneSymmetryError("dental_midline: ZERO_FRONTAL_PROJECTION")
+    if (arch_kind == "maxilla" and v_s <= _GEOMETRY_EPS) or (
+        arch_kind == "mandible" and v_s >= -_GEOMETRY_EPS
+    ):
+        raise OcclusalPlaneSymmetryError("dental_midline: INCONSISTENT_ZENITH_DIRECTION")
     midline_cant = _clean_zero(math.degrees(math.atan2(abs(v_l), abs(v_s))))
     s_sign = 1.0 if v_s >= 0.0 else -1.0
     signed_midline_cant = _clean_zero(math.degrees(math.atan2(v_l * s_sign, abs(v_s))))
@@ -896,9 +901,17 @@ def _compute_occlusal_plane_symmetry_core(
         if not np.all(np.isfinite(centered)):
             raise OcclusalPlaneSymmetryError("landmarks: NONFINITE_CENTERED_COORDS")
         _u, singular_values, vt = np.linalg.svd(centered, full_matrices=False)
-        s0 = float(singular_values[0])
-        s1 = float(singular_values[1])
-        if math.isfinite(s0) and math.isfinite(s1) and s0 > _MIN_PLANE_SPAN_MM and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0):
+        s0, s1, s2 = map(float, singular_values)
+        # A repeated smallest singular value has no unique TLS normal. Both
+        # unit-normal projections must also define a direction before atan2.
+        if (
+            all(math.isfinite(v) for v in (s0, s1, s2))
+            and s0 > _MIN_PLANE_SPAN_MM
+            and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0)
+            and s1 - s2 > _GEOMETRY_EPS * max(1.0, s0)
+            and math.hypot(vt[2, 0], vt[2, 2]) > _GEOMETRY_EPS
+            and math.hypot(vt[2, 1], vt[2, 2]) > _GEOMETRY_EPS
+        ):
             plane_valid = True
             n_las = vt[2].astype(np.float64)
             # Orient occlusal normal toward inferior_to_superior_dir_lps (n_S >= 0).
@@ -930,21 +943,27 @@ def _compute_occlusal_plane_symmetry_core(
             plane_residual_rms_mm = _clean_zero(rms)
 
     # 4. Bilateral sagittal Curve-of-Spee depth per side.
-    left_records: List[Tuple[int, str, float, float]] = []
-    right_records: List[Tuple[int, str, float, float]] = []
+    left_records: List[Tuple[float, float]] = []
+    right_records: List[Tuple[float, float]] = []
     right_by_fdi: Dict[int, Tuple[str, Tuple[float, float, float]]] = {}
     left_by_fdi: Dict[int, Tuple[str, Tuple[float, float, float]]] = {}
 
     for fdi, side, _ckey, lid, pt_las in canonical_items:
         if side == "left":
-            left_records.append((fdi, lid, pt_las[1], pt_las[2]))
+            left_records.append((pt_las[1], pt_las[2]))
             left_by_fdi[fdi] = (lid, pt_las)
         elif side == "right":
-            right_records.append((fdi, lid, pt_las[1], pt_las[2]))
+            right_records.append((pt_las[1], pt_las[2]))
             right_by_fdi[fdi] = (lid, pt_las)
 
-    left_spee = _compute_side_curve_of_spee(left_records)
-    right_spee = _compute_side_curve_of_spee(right_records)
+    # A cusp shared by opposite quadrants cannot support both chords.
+    shared_cusp = any(
+        math.dist(left, right) <= _GEOMETRY_EPS
+        for _, left in left_by_fdi.values()
+        for _, right in right_by_fdi.values()
+    )
+    left_spee = None if shared_cusp else _compute_side_curve_of_spee(left_records)
+    right_spee = None if shared_cusp else _compute_side_curve_of_spee(right_records)
 
     # 5. Contralateral FDI pairing ((11,21)..(18,28) or (41,31)..(48,38)) & reflected 3D RMS.
     pair_list: List[BilateralPairSymmetryMeasurement] = []
@@ -995,7 +1014,8 @@ def _compute_occlusal_plane_symmetry_core(
 
     # 6. Closed failure-reason evaluation in exact canonical order with ULP-safe boundary tolerance.
     reasons: List[str] = []
-    if not plane_valid:
+    # A missing side already blocks via MISSING_BILATERAL_PAIRS.
+    if not plane_valid or (n_pairs > 0 and (left_spee is None or right_spee is None)):
         reasons.append("INSUFFICIENT_ARCH_LANDMARKS")
     if n_pairs == 0:
         reasons.append("MISSING_BILATERAL_PAIRS")
