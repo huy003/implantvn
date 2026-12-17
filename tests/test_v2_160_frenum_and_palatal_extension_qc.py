@@ -2534,3 +2534,123 @@ def test_19_r5_p1_2_review_graph_mro_descriptors_events_and_artifact_tampering(
     g_cycle._artifact_specs["case_intake"] = ("intake", ("fdi_site",))
     g_cycle._events[0] = dict(g_cycle._events[0], depends_on=("fdi_site",))
     _assert_reject(g_cycle)
+
+
+@pytest.fixture
+def r6_qc() -> FrenumPalatalExtensionQC:
+    vertices, faces = _closed_box_mesh(0, 10, 0, 10, 0, 10)
+    qc = evaluate_frenum_palatal_extension_qc(
+        vertices, faces, relief_structures=[],
+        vibrating_line=VibratingLinePlaneSpec((0.2, 0.0, 0.0), (1.0, 0.0, 0.0)),
+        flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0,
+        thresholds=_base_thresholds(max_posterior_palatal_overextension_mm=0.5),
+    )
+    assert qc.status == "PASS"
+    return qc
+
+
+@pytest.mark.parametrize("field", ["a", "_artifact_specs", "_version_bump_ns", "_chain_bindings"])
+def test_20_r6_reject_keys_before_comparison(r6_qc, field):
+    g = _load_build_review_graph()("mandible")
+
+    class K(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            g._events.clear()
+            return str.__eq__(self, other)
+
+    if field == "a":
+        g.a[K("case_intake")] = g.a.pop("case_intake")
+    elif field == "_artifact_specs":
+        g._artifact_specs[K("case_intake")] = g._artifact_specs.pop("case_intake")
+    elif field == "_version_bump_ns":
+        g._version_bump_ns[K("case_intake")] = 1
+    else:
+        g._chain_bindings[((K("case_intake"), 1),)] = {}
+    before = deepcopy(g._events)
+    assert len(before) == 13
+    with pytest.raises(FrenumPalatalExtensionStepError, match="review_graph:"):
+        frenum_palatal_extension_diagnostics([r6_qc], review_graph=g)
+    assert len(g._events) == len(g.log) == 13
+    assert g._events == before
+
+
+def test_21_r6_reject_shadowed_audit_owner_without_invoking_descriptor(r6_qc, monkeypatch):
+    g = _load_build_review_graph()("mandible")
+    foreign = ReviewGraph()
+    log = g.log
+    before = deepcopy(g._events)
+
+    def trap(*args):
+        pytest.fail("an audit log hook ran during inspection")
+
+    for name, hook in (("_owner", property(lambda self: foreign)), ("_owner", property(trap)),
+                       ("__getattribute__", trap), ("__getattr__", trap),
+                       ("__len__", trap), ("__iter__", trap)):
+        with monkeypatch.context() as mp:
+            mp.setattr(type(log), name, hook, raising=False)
+            with pytest.raises(FrenumPalatalExtensionStepError, match="review_graph:"):
+                frenum_palatal_extension_diagnostics([r6_qc], review_graph=g)
+        assert log._owner is g and g._events == before and not foreign._events
+
+
+@pytest.mark.parametrize("change", [
+    "version", "state", "unknown", "manual", "from", "anchor", "cascade", "missing_cascade",
+])
+def test_22_r6_reject_inconsistent_history(r6_qc, change):
+    g = _load_build_review_graph()("mandible")
+    if change == "version":
+        g.a["case_intake"].version = 2
+        assert g.version_anchor("case_intake", 2) is None
+    elif change == "state":
+        g.a["case_intake"].state = "rejected"
+    elif change in ("unknown", "manual", "from"):
+        g.transition("case_intake", "under_review", by="BS. Minh")
+        if change == "from":
+            g._events[-1]["from"] = g.log[-1]["from"] = "edited_by_clinician"
+        else:
+            g._events[-1]["op"] = change
+    else:
+        g.new_version("case_intake", by="BS. Minh")
+        if change == "anchor":
+            g.new_version("case_intake", by="BS. Minh")
+            g._events[13]["version"] = 3  # Corrupt only the intermediate anchor.
+        elif change == "missing_cascade":
+            removed = g._events.pop()
+            g.log.pop()
+            assert removed["op"] == "cascade_superseded"
+            g.a[removed["artifact"]].state = removed["from"]
+        else:
+            assert g._events[-1]["op"] == "cascade_superseded"
+            g._events[-1]["version"] += 1
+    before = deepcopy((g.a, list(g.log), g._events))
+    with pytest.raises(FrenumPalatalExtensionStepError, match="review_graph:"):
+        frenum_palatal_extension_diagnostics([r6_qc], review_graph=g)
+    assert (g.a, g.log, g._events) == before
+
+
+def test_23_r6_replay_preserves_versions_transitions_and_copies(r6_qc):
+    build = _load_build_review_graph()
+    g = build("mandible")
+    g.transition("case_intake", "under_review", by="BS. Minh", note="new version 2")
+    transitioned = deepcopy(g)
+    g.new_version("case_intake", by="BS. Minh")
+    g._log("case_intake", "edited_by_clinician", "edited_by_clinician", "edit", "BS. Minh")
+    g.new_version("case_intake", by="system", state="draft_ai")
+    assert all(g.version_anchor("case_intake", v) for v in (1, 2, 3))
+    assert g.bind_chain_decision(
+        "case_intake", decision_kinds=frozenset(), payload_digest="digest", approved_scope=None,
+        decision_seal="seal", decided_ns=1, mode="clinician",
+    )
+    imported = ReviewGraph()
+    imported.add(Artifact("existing", "volume", version=4))
+    imported.new_version("existing", by="BS. Minh")
+    for graph in (ReviewGraph(), build("maxilla"), build("both"), transitioned, g, deepcopy(g), imported):
+        before = deepcopy(vars(graph))
+        identities = {key: id(value) for key, value in vars(graph).items()}
+        diag = frenum_palatal_extension_diagnostics([r6_qc], review_graph=graph)
+        assert diag["status"] == "PASS" and diag["review_graph_mutated"] is False
+        assert vars(graph) == before and graph.log._owner is graph
+        assert {key: id(value) for key, value in vars(graph).items()} == identities
+    assert frenum_palatal_extension_diagnostics([r6_qc], review_graph=None)["review_graph_attached"] is False
