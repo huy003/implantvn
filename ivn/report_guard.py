@@ -897,13 +897,68 @@ _CTX_DISCRETIZATION_RE = re.compile(
     r"|discretization(?:\s+(?:error|uncertainty|margin|tolerance|budget))?)",
     re.IGNORECASE,
 )
+_PARAM_DESCRIPTION_EN = (
+    r"(?:(?:[a-z]+ly\s+)?(?:measured|observed|reported|estimated|recorded|calculated|computed|determined|assessed|actual|mean|average|current)\s+)?"
+)
+_PARAM_POST_DESCRIPTION_EN = (
+    r"(?:\s+(?:(?:is|are|was|were)\s+)?(?:[a-z]+ly\s+)?"
+    r"(?:measured|observed|reported|estimated|recorded|calculated|computed|determined|assessed)"
+    r"(?:\s+(?:at|as|to\s+be))?)?"
+)
+_PARAM_PRE_DESCRIPTION_VI = (
+    r"(?:(?:toàn\s+bộ|phần|mức|giá\s+trị|biên)\s+)?"
+    r"(?:(?:đã\s+(?:được\s+)?|được\s+)?"
+    r"(?:đo(?:\s+được)?|ghi\s+nhận(?:\s+được)?|quan\s+sát(?:\s+được)?|ước\s+tính(?:\s+được)?"
+    r"|tính(?:\s+toán)?(?:\s+được)?|xác\s+định(?:\s+được)?|báo\s+cáo|đánh\s+giá(?:\s+được)?)\s+)?"
+)
+_PARAM_POST_DESCRIPTION_VI = (
+    r"(?:\s+(?:(?:đã\s+(?:được\s+)?|được\s+)?"
+    r"(?:đo(?:\s+được)?|ghi\s+nhận(?:\s+được)?|quan\s+sát(?:\s+được)?|ước\s+tính(?:\s+được)?"
+    r"|tính(?:\s+toán)?(?:\s+được)?|xác\s+định(?:\s+được)?|báo\s+cáo|đánh\s+giá(?:\s+được)?)"
+    r"|thực\s+tế|trung\s+bình|hiện\s+tại))?"
+)
+_TRE_NOUN_EN = r"(?:the\s+)?" + _PARAM_DESCRIPTION_EN + r"(?:registration\s+error(?!\s+budget\b)|tre)\b"
+_TRE_NOUN_VI = (
+    r"(?:(?:toàn\s+bộ|phần|mức|giá\s+trị|biên|các)\s+)?(?:sai\s+số\s+(?:đăng\s+ký|khớp)|tre)(?![A-Za-zÀ-ỹ0-9_-])"
+    + _PARAM_POST_DESCRIPTION_VI
+)
+_TRE_ADJ_VERB_VI = (
+    r"(?:trừ(?:\s+đi)?|khấu\s+trừ|áp\s+dụng|tính(?:\s+đến)?|giảm(?:\s+(?:đi|bởi|theo))?"
+    r"|điều\s+chỉnh(?:\s+(?:theo|cho|với))?|hiệu\s+chỉnh(?:\s+(?:theo|cho|với))?|bù(?:\s+trừ)?(?:\s+(?:cho|theo))?)"
+)
+_TRE_ADJUSTMENT_EN_PAT = (
+    r"\b(?:(?:after|post)\s+)?(?:" + _BUDGET_VERB_EN + r"|(?:adjust(?:ed|ing)|correct(?:ed|ing))\s+for)\s+" + _TRE_NOUN_EN
+    + r"|\b(?:reduced\s+by|minus|less|net\s+of)\s+" + _TRE_NOUN_EN
+    + r"|\bwith\s+" + _TRE_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN + r"\b"
+    + r"|\b(?:once|when|after)\s+" + _TRE_NOUN_EN + r"\s+" + _BUDGET_PASSIVE_EN + r"\b"
+    + r"|\bpost[- ]?tre\b"
+)
+_TRE_ADJUSTMENT_VI_PAT = (
+    r"(?<![A-Za-zÀ-ỹ0-9_-])sau(?:\s+khi)?(?:\s+đã)?\s+" + _TRE_ADJ_VERB_VI + r"\s+" + _TRE_NOUN_VI
+    + r"|(?<![A-Za-zÀ-ỹ0-9_-])(?:đã(?:\s+được)?|được)\s+" + _TRE_ADJ_VERB_VI + r"\s+" + _TRE_NOUN_VI
+    + r"|(?<![A-Za-zÀ-ỹ0-9_-])(?:trừ(?:\s+đi)?|khấu\s+trừ|điều\s+chỉnh(?:\s+(?:theo|cho|với))?|hiệu\s+chỉnh(?:\s+(?:theo|cho|với))?)\s+" + _TRE_NOUN_VI
+    + r"|(?<![A-Za-zÀ-ỹ0-9_-])với\s+" + _TRE_NOUN_VI
+    + r"\s+(?:đã\s+(?:được\s+)?|được\s+)?(?:trừ(?:\s+đi)?|khấu\s+trừ|áp\s+dụng|tính(?:\s+đến)?|điều\s+chỉnh|hiệu\s+chỉnh)"
+)
+_TRE_ADJUSTMENT_RE = re.compile(
+    r"(?:" + _TRE_ADJUSTMENT_EN_PAT + r"|" + _TRE_ADJUSTMENT_VI_PAT + r")",
+    re.IGNORECASE,
+)
+_PURE_TRE_ADJUSTMENT_RE = re.compile(
+    r"^\s*(?:(?:" + _TRE_ADJUSTMENT_EN_PAT + r")" + _BUDGET_OPTIONAL_TAIL_EN
+    + r"|(?:" + _TRE_ADJUSTMENT_VI_PAT + r")" + _BUDGET_OPTIONAL_TAIL_VI
+    + r")\s*$",
+    re.IGNORECASE,
+)
 _CTX_PRE_BUDGET_RE = re.compile(
     r"(?:"
-    r"\b(?:before|without)\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\b"
+    r"\b(?:before|without)\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?(?:" + _BUDGET_NOUN_EN + r"\b|" + _TRE_NOUN_EN + r")"
     r"|\bpre[- ]?(?:error[- ]?)?budget\b"
-    r"|\b(?:trước(?:\s+khi)?(?:\s+" + _BUDGET_VERB_VI + r")?|chưa\s+" + _BUDGET_VERB_VI + r"|không\s+" + _BUDGET_VERB_VI + r")\s+"
+    r"|(?<![A-Za-zÀ-ỹ0-9_-])(?:trước(?:\s+khi)?(?:\s+" + _TRE_ADJ_VERB_VI + r")?|chưa\s+" + _TRE_ADJ_VERB_VI + r"|không\s+" + _TRE_ADJ_VERB_VI + r")\s+(?:"
     + _BUDGET_NOUN_VI
-    + r")",
+    + r"|"
+    + _TRE_NOUN_VI
+    + r"))",
     re.IGNORECASE,
 )
 _ERROR_BUDGET_AMOUNT_PREFIX_RE = re.compile(
@@ -914,14 +969,6 @@ _ERROR_BUDGET_AMOUNT_PREFIX_RE = re.compile(
     + _BUDGET_NOUN_VI
     + r"\s+(?:bằng|của|ở\s+mức|mức)"
     r")\s*$",
-    re.IGNORECASE,
-)
-_PARAM_DESCRIPTION_EN = r"(?:(?:[a-z]+ly\s+)?(?:measured|observed|reported|estimated|recorded)\s+)?"
-_TRE_NOUN_EN = r"(?:the\s+)?" + _PARAM_DESCRIPTION_EN + r"(?:registration\s+error(?!\s+budget\b)|tre)\b"
-_TRE_ADJUSTMENT_RE = re.compile(
-    r"\b(?:(?:adjust(?:ed|ing)|correct(?:ed|ing))\s+for|reduced\s+by|minus|net\s+of|"
-    + _BUDGET_VERB_EN + r")\s+" + _TRE_NOUN_EN
-    + r"|\bwith\s+" + _TRE_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN + r"\b",
     re.IGNORECASE,
 )
 _CTX_AFTER_BUDGET_RE = re.compile(
@@ -1762,6 +1809,73 @@ def _resolve_single_modifier_bucket(
     return buckets["depth_mm"]
 
 
+_TRE_CLAUSE_SEP_RE = re.compile(
+    r"(?:[;:\n]+|(?:,|—|–|--)\s*(?:(?:\b(?:and|but|however|whereas|while|although|though|yet"
+    r"|và|nhưng|song|tuy\s+nhiên|tuy\s+vậy|còn|trong\s+khi)\b)\s*)?"
+    r"|\b(?:and|but|however|whereas|while|although|though|yet"
+    r"|và|nhưng|song|tuy\s+nhiên|tuy\s+vậy|còn|trong\s+khi)\b)",
+    re.IGNORECASE,
+)
+_TRE_MODIFIER_LEAD_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_-])(?:"
+    r"including|excluding|considering|accounting\s+for|factoring\s+in|incorporating"
+    r"|adjust(?:ed|ing)\s+for|correct(?:ed|ing)\s+for|reduced\s+by|allowing\s+for"
+    r"|subtracting|deducting|applying|removing|taking\s+off|minus|less|net\s+of"
+    r"|with|along\s+with|together\s+with|plus|after|post|before|without|per|for|by|from"
+    r"|bao\s+gồm|gồm|tính\s+cả|kể\s+cả|tính\s+đến|xét\s+đến"
+    r"|đã\s+(?:được\s+)?(?:điều\s+chỉnh|hiệu\s+chỉnh|trừ|khấu\s+trừ|áp\s+dụng|tính\s+đến|bù)"
+    r"|được\s+(?:điều\s+chỉnh|hiệu\s+chỉnh|trừ|khấu\s+trừ|áp\s+dụng|tính\s+đến|bù)"
+    r"|điều\s+chỉnh|hiệu\s+chỉnh|sau(?:\s+khi)?(?:\s+đã)?|trước(?:\s+khi)?|trừ(?:\s+đi)?|khấu\s+trừ"
+    r"|cùng(?:\s+với)?|với|theo|do|từ"
+    r")(?![A-Za-zÀ-ỹ0-9_-])",
+    re.IGNORECASE,
+)
+_TRE_CLOSING_APPOSITIVE_RE = re.compile(
+    r"^[ \t]*(?:,|—|–|--)[ \t]*(?:(?:is|are|was|were|equals?|measures?|reads?|remains?|là|bằng|đạt|at|of|by|:|=)[ \t]*)*$",
+    re.IGNORECASE,
+)
+
+
+def _is_tre_independent_metric_in_span(span: str, tre_m: re.Match[str]) -> bool:
+    """Return True only when ``tre_m`` heads its own independent metric clause rather than
+    modifying an enclosing clearance/distance subject (including comma/dash-set modifiers).
+    """
+    before_tre = span[: tre_m.start()]
+    after_tre = span[tre_m.end() :]
+    has_enclosing_head = _SHARED_DISTANCE_HEAD_RE.search(before_tre) is not None
+    enclosing_anats, _ = _find_active_clearance_anatomies(before_tre, filter_locative=True)
+    if not has_enclosing_head and not enclosing_anats:
+        return True
+
+    # Find the rightmost real clause boundary separating an earlier clearance clause from TRE.
+    seps = list(_TRE_CLAUSE_SEP_RE.finditer(before_tre))
+    if not seps:
+        return False
+    last_sep = seps[-1]
+    prev_part = before_tre[: last_sep.start()]
+    tre_lead = before_tre[last_sep.end() :].strip()
+
+    # A modifier lead (e.g. ', including ', ', đã điều chỉnh theo ') or closing appositive comma
+    # (e.g. ', is ', ', là ') attaches TRE to the enclosing clearance rather than starting a TRE clause.
+    if tre_lead and _TRE_MODIFIER_LEAD_RE.search(tre_lead) is not None:
+        return False
+    if _TRE_CLOSING_APPOSITIVE_RE.match(after_tre) is not None:
+        return False
+
+    # The earlier clearance/anatomy clause must already be closed by a numeric value,
+    # an unmeasured status, or an explicit predicate after its distance head.
+    prev_no_fdi = _strip_fdi_refs(prev_part)
+    if any(ch.isdigit() for ch in prev_no_fdi):
+        return True
+    if _UNMEASURED_STATUS_RE.search(prev_no_fdi) is not None:
+        return True
+    dist_head_end = _rightmost_end(_SHARED_DISTANCE_HEAD_RE, prev_no_fdi)
+    after_dist_head = prev_no_fdi[dist_head_end:] if dist_head_end >= 0 else prev_no_fdi
+    if _STRICT_INDEPENDENT_ANAT_PREDICATE_RE.search(after_dist_head) is not None:
+        return True
+    return False
+
+
 def _match_mm_bucket_or_modifier(
     span: str,
     buckets: dict[str, set[float]],
@@ -1779,24 +1893,31 @@ def _match_mm_bucket_or_modifier(
         if anats_all:
             return None, _resolve_modifier_bucket("error_budget", anats_all, buckets)
         return "error_budget", None
-    def _has_separated_later_metric(tail: str) -> bool:
-        return bool(
-            re.search(r"(?:,|;|:|—|–|--|[ \t]+[-/][ \t]+)", tail)
-            and any(
-                rx.search(tail) is not None
-                for rx in (
-                    _CTX_TRE_RE,
-                    _CTX_IMPLANT_DIAM_RE,
-                    _CTX_IMPLANT_LEN_RE,
-                    _CTX_WIDTH_RE,
-                    _CTX_WALL_RE,
-                )
+    def _has_separated_later_metric(tail: str, *, offset: int) -> bool:
+        if not re.search(r"(?:,|;|:|—|–|--|[ \t]+[-/][ \t]+)", tail):
+            return False
+        if any(
+            rx.search(tail) is not None
+            for rx in (
+                _CTX_IMPLANT_DIAM_RE,
+                _CTX_IMPLANT_LEN_RE,
+                _CTX_WIDTH_RE,
+                _CTX_WALL_RE,
             )
-        )
+        ):
+            return True
+        tre_matches = [m for m in _CTX_TRE_RE.finditer(span) if m.start() >= offset]
+        if tre_matches and _is_tre_independent_metric_in_span(span, tre_matches[-1]):
+            return True
+        return False
 
     pre_budget_end = _rightmost_end(_CTX_PRE_BUDGET_RE, span)
     after_budget_end = _rightmost_end(_CTX_AFTER_BUDGET_RE, span)
-    if after_budget_end >= 0 and after_budget_end > pre_budget_end and not _has_separated_later_metric(span[after_budget_end:]):
+    if (
+        after_budget_end >= 0
+        and after_budget_end > pre_budget_end
+        and not _has_separated_later_metric(span[after_budget_end:], offset=after_budget_end)
+    ):
         anats_all, _ = _find_active_clearance_anatomies(span, filter_locative=False)
         if anats_all:
             return None, _resolve_modifier_bucket("after_budget", anats_all, buckets)
@@ -1804,24 +1925,23 @@ def _match_mm_bucket_or_modifier(
             return None, set()
         return "after_budget", None
     error_budget_end = _rightmost_end(_CTX_ERROR_BUDGET_RE, span)
-    if error_budget_end >= 0 and error_budget_end > pre_budget_end and not _has_separated_later_metric(span[error_budget_end:]):
+    if (
+        error_budget_end >= 0
+        and error_budget_end > pre_budget_end
+        and not _has_separated_later_metric(span[error_budget_end:], offset=error_budget_end)
+    ):
         anats_all, _ = _find_active_clearance_anatomies(span, filter_locative=False)
         if anats_all:
             return None, _resolve_modifier_bucket("error_budget", anats_all, buckets)
         return "error_budget", None
 
     anats, anat_end = _find_active_clearance_anatomies(span, filter_locative=True)
-    # A TRE reference inside a distance phrase cannot displace its subject.
-    # A new clause or an independently labelled aside can report its own TRE.
-    tre_end = _rightmost_end(_CTX_TRE_RE, span)
-    if tre_end >= 0:
-        tre_clause = _COORD_CONJ_RE.split(span[:tre_end])[-1]
-        if (
-            _SHARED_DISTANCE_HEAD_RE.search(tre_clause)
-            and not _CONTRASTIVE_ANAT_SPLIT_RE.search(tre_clause)
-            and not _UNMEASURED_STATUS_RE.search(tre_clause)
-        ):
-            tre_end = -1
+    # A TRE reference inside a distance phrase (including comma/dash-set modifiers) cannot
+    # displace its clearance subject; only an independent TRE metric clause can win.
+    tre_matches = list(_CTX_TRE_RE.finditer(span))
+    tre_end = tre_matches[-1].end() if tre_matches else -1
+    if tre_matches and not _is_tre_independent_metric_in_span(span, tre_matches[-1]):
+        tre_end = -1
     diam_end = _rightmost_end(_CTX_IMPLANT_DIAM_RE, span)
     len_end = _rightmost_end(_CTX_IMPLANT_LEN_RE, span)
     width_end = _rightmost_end(_CTX_WIDTH_RE, span)
@@ -2297,21 +2417,22 @@ def _mask_fdi_refs_same_len(text: str) -> str:
 _LABELED_PARAM_ASIDE_SEP_RE = re.compile(
     r"(?:\s*(?:;|—|–|--)\s*|[ \t]+[-/][ \t]+|(?<!\d),\s*|,(?!\d)\s*)"
 )
-_LABELED_PARAM_ASIDE_PART_RE = re.compile(
-    r"^\s*(?:(?:with|using|including|at|for|per|với|gồm|bao\s+gồm|tại|theo|có)\s+)?(?:the\s+)?"
-    + _PARAM_DESCRIPTION_EN + r"(?:"
+_PARAM_LABEL_CORE = (
     r"(?:(?:registration\s+)?(?:tre|error)|sai\s+số\s+(?:khớp|đăng\s+ký)"
     r"|discretization(?:\s+(?:error|uncertainty|margin|tolerance|budget))?"
     r"|biên\s+sai\s+số\s+rời\s+rạc(?:\s+hóa)?|sai\s+số\s+rời\s+rạc(?:\s+hóa)?"
-    r"|(?:(?:error|safety|registration|total)\s+)?budget|dự\s+phòng(?:\s+sai\s+số)?|biên\s+sai\s+số"
-    r")(?:\s*(?:[:=~]|is|are|was|were|equals?|là|bằng|of|at|của|ở\s+mức|mức))?\s*[+-]?\d+(?:[.,]\d+)?(?:\s*mm)?"
-    r"|[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:(?:of|for|của|cho)\s+)?(?:"
-    r"(?:registration\s+)?(?:tre|error)|sai\s+số\s+(?:khớp|đăng\s+ký)"
-    r"|discretization(?:\s+(?:error|uncertainty|margin|tolerance|budget))?"
-    r"|biên\s+sai\s+số\s+rời\s+rạc(?:\s+hóa)?|sai\s+số\s+rời\s+rạc(?:\s+hóa)?"
-    r"|(?:(?:error|safety|registration|total)\s+)?budget|dự\s+phòng(?:\s+sai\s+số)?|biên\s+sai\s+số"
-    r")"
-    r")\s*$",
+    r"|(?:(?:error|safety|registration|total)\s+)?budget|dự\s+phòng(?:\s+sai\s+số)?|biên\s+sai\s+số)"
+)
+_LABELED_PARAM_ASIDE_PART_RE = re.compile(
+    r"^\s*(?:(?:with|using|including|at|for|per|với|gồm|bao\s+gồm|tại|theo|có)\s+)?(?:the\s+)?"
+    r"(?:"
+    + _PARAM_PRE_DESCRIPTION_VI + _PARAM_DESCRIPTION_EN + _PARAM_LABEL_CORE
+    + r"(?:" + _PARAM_POST_DESCRIPTION_EN + r"|" + _PARAM_POST_DESCRIPTION_VI + r")"
+    + r"(?:\s*(?:[:=~]|is|are|was|were|equals?|là|bằng|of|at|as|của|ở\s+mức|mức))?\s*[+-]?\d+(?:[.,]\d+)?(?:\s*mm)?"
+    + r"|[+-]?\d+(?:[.,]\d+)?\s*mm\s+(?:(?:of|for|của|cho)\s+)?"
+    + _PARAM_PRE_DESCRIPTION_VI + _PARAM_DESCRIPTION_EN + _PARAM_LABEL_CORE
+    + r"(?:" + _PARAM_POST_DESCRIPTION_EN + r"|" + _PARAM_POST_DESCRIPTION_VI + r")"
+    + r")\s*$",
     re.IGNORECASE,
 )
 
@@ -2355,6 +2476,29 @@ def _is_labeled_param_aside(s_no_fdi: str) -> bool:
     return has_param_digits
 
 
+# Only finite verbs, explicit exclusions/deferrals, or procedural clauses unconditionally
+# terminate an enclosing clearance phrase inside parens. Subjectless clinical participles
+# and status adjectives (e.g. 'confirmed intact', 'verified safe', 'đã xác nhận nguyên vẹn')
+# describe the enclosing target unless they carry their own subject or lack a distance head.
+_PAREN_CLAUSE_BOUNDARY_PREDICATE_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_-])(?:"
+    r"is|are|was|were|be|been|being"
+    r"|has|have|had|did|does|do|can|could|will|would|should|may|might|must"
+    r"|remains?|appears?|seems?|looks?|shows?|demonstrates?|exhibits?|presents?|reveals?|displays?|indicates?"
+    r"|lies?|sits?|runs?|courses?|passes?|extends?|measures?|equals?|reads?|reaches?|exceeds?|becomes?"
+    r"|needs?|requires?|avoids?|involves?|affects?"
+    r"|planned|scheduled|performed|indicated|recommended|deferred|pending"
+    r"|excluded|omitted|skipped"
+    r"|elevation|lift|graft(?:ing)?|augmentation|surgery|follow[- ]up"
+    r"|là|bằng|có|còn(?![ \t]+lại\b)|bị|nằm|chạy"
+    r"|cho\s+thấy|cần|yêu\s+cầu|dự\s+kiến|chỉ\s+định"
+    r"|nâng\s+xoang|ghép\s+xương|phẫu\s+thuật|tái\s+khám"
+    r"|bỏ\s+qua|loại\s+trừ"
+    r")(?![A-Za-zÀ-ỹ0-9_-])",
+    re.IGNORECASE,
+)
+
+
 def _closed_paren_acts_as_clause_boundary(raw_inner: str, prefix: str) -> bool:
     s_no_fdi = _strip_fdi_refs(raw_inner)
     if not s_no_fdi:
@@ -2364,13 +2508,14 @@ def _closed_paren_acts_as_clause_boundary(raw_inner: str, prefix: str) -> bool:
     if (
         any(ch.isdigit() for ch in s_no_fdi)
         or _UNMEASURED_STATUS_RE.search(s_no_fdi) is not None
-        or _STRICT_INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi) is not None
+        or _PAREN_CLAUSE_BOUNDARY_PREDICATE_RE.search(s_no_fdi) is not None
     ):
         return True
     if not _INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi):
         return False
-    # An adjective can describe a target of the enclosing distance. Keep a
-    # separate status clause when it has its own subject or no distance head.
+    # Subjectless participles/adjectives (e.g. 'intact', 'confirmed intact', 'verified safe')
+    # describe a target of the enclosing distance. Keep a separate status clause when the
+    # aside carries its own subject or there is no enclosing distance head.
     return bool(_find_trailing_anatomies(s_no_fdi)) or not _SHARED_DISTANCE_HEAD_RE.search(
         re.split(r"[;\n]", prefix)[-1]
     )
@@ -2384,7 +2529,8 @@ _TRAILING_ALLOWED_AFTER_ITEM_RE = re.compile(
     r"|[ \t]+(?:and|or|as[ \t]+well[ \t]+as|plus|along[ \t]+with|together[ \t]+with"
     r"|và|cùng(?:[ \t]+với)?|cũng[ \t]+như|hoặc|hay|lẫn)\b"
     r"|[ \t]+(?:after\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN
-    + r"|post[- ]?(?:error[- ]?)?budget|sau(?:\s+khi)?(?:\s+đã)?\s+(?:" + _BUDGET_VERB_VI + r"\s+)?" + _BUDGET_NOUN_VI + r")"
+    + r"|post[- ]?(?:error[- ]?)?budget|sau(?:\s+khi)?(?:\s+đã)?\s+(?:" + _BUDGET_VERB_VI + r"\s+)?" + _BUDGET_NOUN_VI
+    + r"|" + _TRE_ADJUSTMENT_RE.pattern + r")"
     + r")",
     re.IGNORECASE,
 )
@@ -2628,6 +2774,7 @@ _SEPARATE_AFTER_BUDGET_VALUE_RE = re.compile(
     r"sau(?:\s+khi)?(?:\s+đã)?\s+(?:" + _BUDGET_VERB_VI + r"\s+)?" + _BUDGET_NOUN_VI
     + r"|đã\s+" + _BUDGET_VERB_VI + r"\s+" + _BUDGET_NOUN_VI
     + r"|cận\s+dưới\s+sau(?:\s+" + _BUDGET_NOUN_VI + r")?"
+    + r"|" + _TRE_ADJUSTMENT_RE.pattern
     + r"|(?:after|post)\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN
     + r"|(?:once|when)\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PASSIVE_EN
     + r"|with\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN
@@ -2698,15 +2845,16 @@ def _is_pure_after_budget_qualifier(text: str) -> bool:
         return False
     if any(ch in s for ch in (";", "\n", ":", "=")):
         return False
-    if _TRE_ADJUSTMENT_RE.fullmatch(s):
-        return True
     if (
         _UNMEASURED_STATUS_RE.search(s) is not None
         or _CTX_PRE_BUDGET_RE.search(s) is not None
         or _CTX_DISCRETIZATION_RE.search(s) is not None
         or _find_trailing_anatomies(s)
-        or _has_other_non_budget_metric(s, include_tre=True)
     ):
+        return False
+    if _PURE_TRE_ADJUSTMENT_RE.fullmatch(s):
+        return True
+    if _has_other_non_budget_metric(s, include_tre=True):
         return False
     return _PURE_AFTER_BUDGET_RE.fullmatch(s) is not None
 
@@ -3059,8 +3207,18 @@ def _is_valid_after_trailing_item(after_item: str, *, item_text: str = "") -> bo
     if _TRAILING_NEXT_VALUE_STRICT_RE.match(eff_after) is not None:
         return False
     grp = _match_balanced_group(eff_after)
-    if grp is not None and _UNMEASURED_STATUS_RE.search(grp[2]) is not None:
-        return False
+    if grp is not None:
+        if _UNMEASURED_STATUS_RE.search(grp[2]) is not None:
+            return False
+        # Transparently check past inline descriptive parentheticals like '(intact)' / '(confirmed intact)'
+        # so an immediately following predicate ('(intact) was not measured' / '(intact) is 8.2 mm')
+        # still rejects attachment as a coordinated target.
+        if not _closed_paren_acts_as_clause_boundary(grp[2], "clearance " + item_text):
+            after_grp = eff_after[grp[1] :]
+            if _TRAILING_NEXT_VALUE_STRICT_RE.match(after_grp) is not None:
+                return False
+            if _TRAILING_ALLOWED_AFTER_ITEM_RE.match(after_grp) is None:
+                return False
     return _TRAILING_ALLOWED_AFTER_ITEM_RE.match(eff_after) is not None
 
 
@@ -3162,7 +3320,11 @@ def _scan_trailing_anat_chain(
         item_start = pos + sep_m.end()
         item_len = _next_trailing_item_end(tail_after_num[item_start:], allow_fdi=True)
         if item_len <= 0:
-            if chain_anats and is_semi_boundary:
+            if chain_anats and (
+                is_semi_boundary
+                or "," in punct
+                or re.match(r"^[ \t]*[+-]?\d", tail_after_num[item_start:]) is not None
+            ):
                 break
             return None
         item_text = tail_after_num[item_start : item_start + item_len].strip()
@@ -3181,19 +3343,29 @@ def _scan_trailing_anat_chain(
         item_anats = _find_trailing_anatomies(item_text)
         if item_anats:
             if not _is_pure_trailing_anatomy_item(item_text, explicit_coord=explicit_conj):
+                if chain_anats and ("," in punct or ";" in punct):
+                    break
                 return None
             if not _is_valid_after_trailing_item(after_item, item_text=item_text):
+                if (
+                    chain_anats
+                    and ("," in punct or ";" in punct)
+                    and re.match(r"^[ \t]*(?:are|were|have)\b", after_item, re.IGNORECASE) is None
+                ):
+                    break
                 return None
             chain_anats.update(item_anats)
         elif chain_anats and explicit_conj and len(item_text.split()) <= 4:
-            # Cho phép phần tiếp nối bổ ngữ vị trí ngắn như 'on both the left and right sides'
+            # Cho phép phần tiếp nối bổ ngữ vị trí ngắn như 'on both the left and right sides';
+            # khi vế sau mở mệnh đề đại lượng / vị ngữ độc lập mới (vd ', and registration error is 0.28 mm'),
+            # chốt chuỗi mục tiêu đã tích lũy (break) thay vì hủy toàn bộ chain_anats.
             if (
                 _UNMEASURED_STATUS_RE.search(item_text) is not None
                 or _INDEPENDENT_ANAT_PREDICATE_RE.search(item_text) is not None
                 or _has_other_non_budget_metric(item_text, include_tre=True)
                 or not _is_valid_after_trailing_item(after_item, item_text=item_text)
             ):
-                return None
+                break
         else:
             # A non-anatomical suffix (e.g. ", in each case") ends the list.
             # Keep every target already parsed and leave the suffix unconsumed.
@@ -3273,6 +3445,22 @@ def _extend_trailing_qualifiers(
                 scan_pos += g_end
                 if not crossed_digit:
                     safe_end = scan_pos
+                continue
+            # Transparently skip inline descriptive/status parentheticals (e.g. '(intact)',
+            # '(confirmed intact)', '(R46)', '(TRE 0.28 mm)') that introduce neither a new
+            # numeric measurement nor an independent clause boundary so following coordinated
+            # targets or budget qualifiers are still scanned.
+            if (
+                not ga.unbalanced
+                and not ga.has_pre_budget
+                and ga.standalone_phrase is None
+                and not _closed_paren_acts_as_clause_boundary(
+                    raw_inner, cur_phrase if _SHARED_DISTANCE_HEAD_RE.search(cur_phrase) else "clearance " + cur_phrase
+                )
+            ):
+                if ga.has_digits:
+                    crossed_digit = True
+                scan_pos += g_end
                 continue
 
         if _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.match(rest) is not None:
@@ -3420,6 +3608,31 @@ def _match_trailing_mm_label(
                 return "mod:discretization", buckets["discretization_mm"], safe_end
             if has_err_p:
                 return "mod:error_budget", buckets["error_budget_mm"], safe_end
+        elif (
+            not ga.unbalanced
+            and not ga.has_pre_budget
+            and ga.standalone_phrase is None
+            and not _closed_paren_acts_as_clause_boundary(raw_inner, "clearance")
+        ):
+            ext_end, ext_imp_after, ext_anats, ext_mod = _extend_trailing_qualifiers(
+                tail_after_num, g_end, allow_anat_list=True, initial_safe_end=(0 if ga.has_digits else g_end)
+            )
+            ext_safe = 0 if ga.has_digits else ext_end
+            if ext_anats:
+                anat_key = ",".join(sorted(ext_anats))
+                if ext_imp_after:
+                    return f"coord_after_budget:{anat_key}", _resolve_modifier_bucket("after_budget", ext_anats, buckets), ext_safe
+                if ext_mod == "discretization":
+                    return f"coord_discretization:{anat_key}", _resolve_modifier_bucket("discretization", ext_anats, buckets), ext_safe
+                if ext_mod == "error_budget":
+                    return f"coord_error_budget:{anat_key}", _resolve_modifier_bucket("error_budget", ext_anats, buckets), ext_safe
+                return f"coord_clearance:{anat_key}", _clearance_bucket_for_anatomies(ext_anats, buckets), ext_safe
+            if ext_imp_after:
+                return "mod:after_budget", buckets["after_budget_mm"], ext_safe
+            if ext_mod == "discretization":
+                return "mod:discretization", buckets["discretization_mm"], ext_safe
+            if ext_mod == "error_budget":
+                return "mod:error_budget", buckets["error_budget_mm"], ext_safe
 
     if _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.match(tail_after_num) is not None:
         return "mod:after_budget", buckets["after_budget_mm"], 0

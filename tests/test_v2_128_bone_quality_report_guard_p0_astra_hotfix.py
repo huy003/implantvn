@@ -3066,6 +3066,156 @@ def test_r14_calibration_temporal_scope(allowed: bool, predicate: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R13 (R15) — P0-1 (O1–O4), P0-2 (O5–O6), P0-3 (O7–O8), P1-1 (O9–O12):
+# Comma/dash-set TRE modifier isolation & VI TRE subtraction, accumulated trailing
+# target preservation & transparent inline parentheticals, subjectless clinical
+# participles & VI measured-TRE asides, and whole-sentence EN/VI F06 temporal reversal.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("flag", "text"),
+    [
+        # P0-1: exact O1–O4 + bilingual comma/dash/paren TRE modifier & subtraction controls
+        ("0.28 mm", "IAN clearance, including registration error, is 0.28 mm."),
+        ("0.28 mm", "Clearance to the adjacent root, including registration error, is 0.28 mm."),
+        ("0.28 mm", "Khoảng cách tới ống thần kinh, đã điều chỉnh theo sai số đăng ký, là 0.28 mm."),
+        ("4.65 mm", "Khoảng cách tới ống thần kinh sau khi trừ sai số đăng ký là 4.65 mm."),
+        ("0.28 mm", "IAN clearance — including registration error — is 0.28 mm."),
+        ("0.28 mm", "Khoảng cách tới ống thần kinh, bao gồm sai số đăng ký, là 0.28 mm."),
+        ("4.65 mm", "Khoảng cách tới ống thần kinh, đã điều chỉnh theo sai số đăng ký, là 4.65 mm."),
+        ("4.65 mm", "Khoảng cách tới ống thần kinh sau khi trừ sai số khớp là 4.65 mm."),
+        ("4.65 mm", "Khoảng cách tới ống thần kinh (sau khi trừ sai số đăng ký) là 4.65 mm."),
+        ("4.65 mm", "IAN clearance (after adjusting for registration error) is 4.65 mm."),
+        ("4.65 mm", "After applying the error budget, IAN clearance, including registration error, is 4.65 mm."),
+        (None, "Khoảng cách tới ống thần kinh sau khi trừ sai số đăng ký là 3.65 mm."),
+        (None, "Khoảng cách tới ống thần kinh, đã điều chỉnh theo sai số đăng ký, là 3.65 mm."),
+        (None, "Khoảng cách tới ống thần kinh trước khi trừ sai số đăng ký là 4.65 mm."),
+        (None, "IAN clearance before subtracting registration error is 4.65 mm."),
+        (None, "IAN clearance is adequate, and registration error is 0.28 mm."),
+        (None, "Khoảng cách tới ống thần kinh chưa đo, sai số đăng ký là 0.28 mm."),
+        # P0-2: exact O5–O6 + trailing chain preservation & transparent inline parens
+        (
+            "3.65 mm",
+            "After applying the error budget, there is 3.65 mm of clearance to the canal "
+            "and to the adjacent root, and registration error is 0.28 mm.",
+        ),
+        ("4.65 mm", "There is 4.65 mm of clearance to the canal (intact) and to the adjacent root."),
+        ("4.65 mm", "There is 4.65 mm of clearance to the canal (confirmed intact) and to the adjacent root."),
+        ("4.65 mm", "Có 4.65 mm khoảng cách tới ống thần kinh (nguyên vẹn) và tới chân răng kế cận."),
+        (
+            "3.65 mm",
+            "After applying the error budget, there is 3.65 mm of clearance to the canal "
+            "and to the adjacent root, and the sinus floor is intact.",
+        ),
+        (
+            None,
+            "After applying the error budget, there is 3.65 mm of clearance to the canal, "
+            "and registration error is 0.28 mm.",
+        ),
+        (None, "Clearance to the canal is 4.65 mm, and the sinus floor (intact) was not measured."),
+        # P0-3: exact O7–O8 + subjectless clinical participles & VI measured-TRE asides
+        ("4.65 mm", "Clearance to the adjacent root (confirmed intact) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Clearance to the adjacent root (verified safe) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Clearance to the adjacent root (checked, valid) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Clearance to the adjacent root (no contact) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Khoảng cách tới chân răng kế cận (đã xác nhận nguyên vẹn) và tới ống thần kinh là 4.65 mm."),
+        (
+            "4.65 mm",
+            "Sau khi trừ dự phòng sai số (sai số đăng ký đo được 0.28 mm), "
+            "khoảng cách tới ống thần kinh là 4.65 mm.",
+        ),
+        (
+            "4.65 mm",
+            "Sau khi trừ dự phòng sai số (sai số khớp ghi nhận 0.28 mm), "
+            "khoảng cách tới ống thần kinh là 4.65 mm.",
+        ),
+        (
+            "4.65 mm",
+            "Sau khi trừ dự phòng sai số (sai số đăng ký ước tính là 0.28 mm), "
+            "khoảng cách tới ống thần kinh là 4.65 mm.",
+        ),
+        (
+            "4.1 mm",
+            "Sau khi trừ dự phòng sai số (sai số đăng ký đo được 4.1 mm), "
+            "khoảng cách tới ống thần kinh là 3.65 mm.",
+        ),
+        (
+            None,
+            "Sau khi trừ dự phòng sai số (sai số đăng ký đo được 0.28 mm), "
+            "khoảng cách tới ống thần kinh là 3.65 mm.",
+        ),
+        (None, "The adjacent root (confirmed intact) and clearance to the canal is 4.65 mm."),
+        (None, "Clearance to the adjacent root (excluded) and to the canal is 4.65 mm."),
+    ],
+)
+def test_r15_audit_v2128r13_p0_1_p0_2_p0_3_closed_with_controls(flag: str | None, text: str) -> None:
+    case = make_valid_approved_case()
+    assert rg.check_text(text, case) == ([flag] if flag else [])
+    assert _accepted(case, text) == (flag is None,) * 3
+
+
+@pytest.mark.parametrize(
+    ("allowed", "text"),
+    [
+        # P1-1: exact O9–O12 + bilingual EN/VI whole-sentence temporal reversal & controls
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, they were not calibrated until verified and applied.",
+        ),
+        (False, "CBCT gray values were not calibrated until verified and applied to the CBCT data."),
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, calibration wasn't active, until verified without errors and applied to the CBCT data.",
+        ),
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, no calibration was active until verified and applied.",
+        ),
+        (False, "CBCT gray values were uncalibrated until verified and applied."),
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, they were not calibrated, until verified and applied.",
+        ),
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, no calibration was active, until verified without errors and applied.",
+        ),
+        (
+            False,
+            "CBCT gray values are not calibrated by default. For this scan, they were not calibrated, and were verified and applied.",
+        ),
+        (False, "Giá trị xám CBCT chưa được hiệu chuẩn cho tới khi được hiệu chuẩn và áp dụng."),
+        (
+            False,
+            "Giá trị xám CBCT mặc định không hiệu chuẩn. Ở ca này, chưa hiệu chuẩn, cho tới khi được xác minh và áp dụng.",
+        ),
+        (
+            False,
+            "Giá trị xám CBCT chưa được hiệu chuẩn cho đến khi xác minh không có lỗi và áp dụng cho dữ liệu CBCT.",
+        ),
+        (True, "CBCT gray values are not calibrated."),
+        (True, "Giá trị xám CBCT chưa được hiệu chuẩn."),
+        (True, "Uncalibrated CBCT gray values."),
+        (True, "CBCT gray values are not calibrated until now."),
+        (True, "CBCT gray values are not calibrated; no calibration was performed until further notice."),
+        (True, "CBCT gray values are not calibrated until the plan is valid."),
+        (True, "Giá trị xám CBCT chưa được hiệu chuẩn cho tới khi chưa được xác minh."),
+        (True, "Giá trị xám CBCT chưa được hiệu chuẩn. Với phim này, không có hiệu chuẩn nào được thực hiện."),
+    ],
+)
+def test_r15_audit_v2128r13_p1_1_whole_sentence_f06_temporal_reversal(allowed: bool, text: str) -> None:
+    case = make_valid_approved_case()
+    if allowed:
+        reject_quantitative_density(text)
+    else:
+        with pytest.raises(BoneQualityError):
+            reject_quantitative_density(text)
+    assert rg.check_text(text, case) == ([] if allowed else ["F06_DENSITY_CLAIM_DETECTED"])
+    assert _accepted(case, text) == (allowed,) * 3
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 

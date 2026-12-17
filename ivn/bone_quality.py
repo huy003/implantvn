@@ -654,7 +654,7 @@ _F06_EN_CALIBRATION_SHORTHAND_RE = re.compile(
 )
 _F06_EN_AFFIRM_PRED_RE = re.compile(
     r"(?<![a-z0-9])(?:verified|applied|performed|confirmed|completed|done|validated|established"
-    r"|active|enabled|available|present|valid|passed|ok|achieved|obtained|used|calibrated)(?![a-z0-9])",
+    r"|active|activated|enabled|available|present|valid|passed|ok|achieved|obtained|used|finished|calibrated)(?![a-z0-9])",
     re.IGNORECASE,
 )
 _F06_EN_NO_ERROR_MODIFIER_RE = re.compile(
@@ -664,6 +664,46 @@ _F06_EN_NO_ERROR_MODIFIER_RE = re.compile(
     r")(?![a-z0-9])",
     re.IGNORECASE,
 )
+_F06_VI_NO_ERROR_MODIFIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chua)[\s_-]+(?:co[\s_-]+)?(?:bat[\s_-]+ky[\s_-]+)?(?:loi|sai[\s_-]+sot|sai[\s_-]+lech|su[\s_-]+co|van[\s_-]+de|canh[\s_-]+bao)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_TEMPORAL_PIVOT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"until|till"
+    r"|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"[\s_-]+(?:is|are|was|were|has|have|had)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_TEMPORAL_PIVOT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:cho[\s_-]+)?(?:toi|den)[\s_-]+khi"
+    r"|va(?:[\s_-]+(?:sau[\s_-]+do|tiep[\s_-]+theo|doc[\s_-]+lap))?[\s_-]+(?:da(?:[\s_-]+duoc)?|duoc)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_AFFIRM_PRED_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"hieu[\s_-]+chuan|chuan[\s_-]+hoa"
+    r"|xac[\s_-]+minh|xac[\s_-]+nhan|ap[\s_-]+dung|hoan[\s_-]+tat|hoan[\s_-]+thanh"
+    r"|thuc[\s_-]+hien|kich[\s_-]+hoat|kiem[\s_-]+chung|kiem[\s_-]+dinh|hieu[\s_-]+luc"
+    r"|su[\s_-]+dung|dat[\s_-]+chuan"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_NEG_WORD_INSIDE_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chua|chang|phi)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NON_CAL_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:plan|implant|guide|surgery|prosthesis|crown|canal|sinus|root)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_NON_CAL_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:ke[\s_-]+hoach|tru|mang|phau[\s_-]+thuat|ong[\s_-]+than[\s_-]+kinh|day[\s_-]+xoang|chan[\s_-]+rang)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _F06_EN_CAL_WORD_SPAN_RE = re.compile(
     r"^(?:[\s_-]+(?!calibrat)[a-z0-9']+)*[\s_-]+$",
     re.IGNORECASE,
@@ -671,7 +711,7 @@ _F06_EN_CAL_WORD_SPAN_RE = re.compile(
 # "until verified" starts a new predicate even without a repeated auxiliary.
 # Plain "and"/"or" can still share the negation in "not performed or verified".
 _F06_EN_NEW_PREDICATE_RE = re.compile(
-    r"(?<![a-z0-9])(?:until|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"(?<![a-z0-9])(?:until|till|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
     r"[\s_-]+(?:is|are|was|were|has|have|had))(?P<after>(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]*)$",
     re.IGNORECASE,
 )
@@ -865,6 +905,51 @@ def _strip_en_no_error_modifiers(text: str) -> str:
     return _F06_EN_NO_ERROR_MODIFIER_RE.sub(" ", text)
 
 
+def _strip_vi_no_error_modifiers(text: str) -> str:
+    """Loại cụm phủ định lỗi tiếng Việt (``khong co loi``, ``khong sai sot``...)."""
+    return _F06_VI_NO_ERROR_MODIFIER_RE.sub(" ", text)
+
+
+def _has_temporal_reversal_calibration_claim(clause: str) -> bool:
+    """Phát hiện khẳng định hiệu chuẩn đảo ngược theo thời gian trên toàn câu TRƯỚC khi tách dấu phẩy
+    (vd ``not calibrated until verified and applied``, ``calibration wasn't active, until verified ...``,
+    ``no calibration was active until verified and applied``, và tiếng Việt ``cho tới khi được hiệu chuẩn /
+    xác minh và áp dụng``).
+    """
+    if _F06_ANY_CAL_TERM_RE.search(clause) is None:
+        return False
+
+    for m_piv in _F06_EN_TEMPORAL_PIVOT_RE.finditer(clause):
+        after = clause[m_piv.end() :]
+        for m_pred in _F06_EN_AFFIRM_PRED_RE.finditer(after):
+            gap_clean = _strip_en_no_error_modifiers(after[: m_pred.start()])
+            gap_clean = re.sub(r"^\s*,\s*(?:,\s*)*", " ", gap_clean)
+            if "," in gap_clean:
+                break
+            if len(re.findall(r"[a-z0-9']+", gap_clean)) > 7:
+                break
+            if _F06_EN_NON_CAL_SUBJECT_RE.search(gap_clean) is not None:
+                continue
+            if _F06_EN_NEG_WORD_INSIDE_RE.search(gap_clean) is None:
+                return True
+
+    for m_piv in _F06_VI_TEMPORAL_PIVOT_RE.finditer(clause):
+        after = clause[m_piv.end() :]
+        for m_pred in _F06_VI_AFFIRM_PRED_RE.finditer(after):
+            gap_clean = _strip_vi_no_error_modifiers(after[: m_pred.start()])
+            gap_clean = re.sub(r"^\s*,\s*(?:,\s*)*", " ", gap_clean)
+            if "," in gap_clean:
+                break
+            if len(re.findall(r"[a-z0-9']+", gap_clean)) > 7:
+                break
+            if _F06_VI_NON_CAL_SUBJECT_RE.search(gap_clean) is not None:
+                continue
+            if _F06_VI_NEG_WORD_INSIDE_RE.search(gap_clean) is None:
+                return True
+
+    return False
+
+
 def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
     """Đánh giá phủ định riêng theo từng vị ngữ sau ``calibration`` trong ``cal_sub``.
 
@@ -902,7 +987,7 @@ def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
         if len(re.findall(r"[a-z0-9']+", span_0_clean)) > 7:
             continue
         restart = _F06_EN_NEW_PREDICATE_RE.search(span_0_clean)
-        if restart and not has_single_neg_before and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+        if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
             return True
         neg_0 = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(span_0_clean))
         first_is_single_negated = (
@@ -912,19 +997,18 @@ def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
         if not first_is_single_negated:
             return True
 
-        if not has_single_neg_before:
-            prev_end = first_pred.end()
-            for next_pred in preds[1:]:
-                between = tail[prev_end : next_pred.start()]
-                prev_end = next_pred.end()
-                if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(between) is None:
-                    break
-                between_clean = _strip_en_no_error_modifiers(between)
-                if len(re.findall(r"[a-z0-9']+", between_clean)) > 7:
-                    break
-                restart = _F06_EN_NEW_PREDICATE_RE.search(between_clean)
-                if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
-                    return True
+        prev_end = first_pred.end()
+        for next_pred in preds[1:]:
+            between = tail[prev_end : next_pred.start()]
+            prev_end = next_pred.end()
+            if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(between) is None:
+                break
+            between_clean = _strip_en_no_error_modifiers(between)
+            if len(re.findall(r"[a-z0-9']+", between_clean)) > 7:
+                break
+            restart = _F06_EN_NEW_PREDICATE_RE.search(between_clean)
+            if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+                return True
     return False
 
 
@@ -935,6 +1019,8 @@ def _has_unnegated_calibration_claim(folded: str) -> bool:
     for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
         if not clause.strip():
             continue
+        if _has_temporal_reversal_calibration_claim(clause):
+            return True
         for cal_sub in _F06_CAL_SUBCLAUSE_SPLIT_RE.split(clause):
             if not cal_sub.strip():
                 continue
