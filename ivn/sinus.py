@@ -289,7 +289,10 @@ def _validate_finite_float(value: object, name: str) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise SinusError(f"{name}: boolean value is not allowed")
     if isinstance(value, (int, float, np.integer, np.floating)):
-        out = float(value)
+        try:
+            out = float(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise SinusError(f"{name}: numeric value overflowed or is invalid") from exc
     else:
         raise SinusError(f"{name}: expected finite real number, got {type(value).__name__}")
     if not math.isfinite(out):
@@ -2694,6 +2697,10 @@ def sinus_readiness_metrics(
             )
             if rbh_lb < 0.0:
                 raise SinusError("rbh_result.rbh_lower_bound_mm must be >= 0 — fail closed")
+            if rbh_lb > rbh_disp + 1e-9:
+                raise SinusError(
+                    "rbh_result.rbh_lower_bound_mm exceeds rbh_result.rbh_mm — fail closed"
+                )
         if not isinstance(rbh_result.provenance, dict):
             raise SinusError("rbh_result.provenance: expected dict — fail closed")
         if "rbh_status" in rbh_result.provenance:
@@ -2709,6 +2716,22 @@ def sinus_readiness_metrics(
                     "rbh_result: missing certified provenance['rbh_status'] for rbh_lower_bound_mm — fail closed"
                 )
             rbh_stat = RBH_STATUS_UNKNOWN
+        if "rbh_lower_bound_certified" in rbh_result.provenance:
+            raw_cert = rbh_result.provenance["rbh_lower_bound_certified"]
+            if type(raw_cert) is not bool:
+                raise SinusError(
+                    "rbh_result.provenance['rbh_lower_bound_certified']: expected exact bool — fail closed"
+                )
+            if raw_cert is False:
+                if rbh_stat == RBH_STATUS_CERTIFIED or rbh_lb is not None:
+                    raise SinusError(
+                        "rbh_result: provenance['rbh_lower_bound_certified']=False contradicts certified RBH — fail closed"
+                    )
+            else:
+                if rbh_stat != RBH_STATUS_CERTIFIED or rbh_lb is None:
+                    raise SinusError(
+                        "rbh_result: provenance['rbh_lower_bound_certified']=True requires CERTIFIED status and finite lower bound — fail closed"
+                    )
         if rbh_stat == RBH_STATUS_CERTIFIED and rbh_lb is None:
             raise SinusError(
                 "rbh_result: CERTIFIED rbh_status requires finite rbh_lower_bound_mm — fail closed"
@@ -2719,8 +2742,6 @@ def sinus_readiness_metrics(
             )
         if bool(rbh_result.provenance.get("truncated_sinus")):
             trunc_sinus = True
-            rbh_stat = RBH_STATUS_UNKNOWN
-            rbh_lb = None
         raw_gap = rbh_result.provenance.get("sinus_gap_mm")
         if raw_gap is not None:
             s_gap = _validate_finite_float(raw_gap, "sinus_gap_mm")
@@ -2769,6 +2790,26 @@ def sinus_readiness_metrics(
             )
             if dome_lb < 0.0:
                 raise SinusError("dome_result.rbh_lower_bound_mm must be >= 0")
+            if dome_lb > dome_disp + 1e-9:
+                raise SinusError(
+                    "dome_result.rbh_lower_bound_mm exceeds dome_result.rbh_display_mm — fail closed"
+                )
+        if not isinstance(dome_result.provenance, dict):
+            raise SinusError("dome_result.provenance: expected dict — fail closed")
+        if "rbh_lower_bound_certified" in dome_result.provenance:
+            raw_dome_cert = dome_result.provenance["rbh_lower_bound_certified"]
+            if type(raw_dome_cert) is not bool:
+                raise SinusError(
+                    "dome_result.provenance['rbh_lower_bound_certified']: expected exact bool — fail closed"
+                )
+            if raw_dome_cert is False and (raw_dome_stat == RBH_STATUS_CERTIFIED or dome_lb is not None):
+                raise SinusError(
+                    "dome_result: provenance['rbh_lower_bound_certified']=False contradicts certified RBH — fail closed"
+                )
+            if raw_dome_cert is True and (raw_dome_stat != RBH_STATUS_CERTIFIED or dome_lb is None):
+                raise SinusError(
+                    "dome_result: provenance['rbh_lower_bound_certified']=True requires CERTIFIED status and finite lower bound — fail closed"
+                )
         if raw_dome_stat == RBH_STATUS_CERTIFIED and dome_lb is None:
             raise SinusError(
                 "dome_result: CERTIFIED rbh_status requires finite rbh_lower_bound_mm — fail closed"
@@ -2777,14 +2818,36 @@ def sinus_readiness_metrics(
             raise SinusError(
                 "dome_result: UNKNOWN rbh_status cannot carry a certified rbh_lower_bound_mm — fail closed"
             )
+        if bool(dome_result.provenance.get("truncated_sinus")):
+            trunc_sinus = True
         if rbh_result is None:
-            if trunc_sinus:
-                rbh_stat = RBH_STATUS_UNKNOWN
-                rbh_lb = None
-            else:
-                rbh_stat = raw_dome_stat
-                rbh_lb = dome_lb
+            rbh_stat = raw_dome_stat
+            rbh_lb = dome_lb
             rbh_disp = dome_disp
+        else:
+            # Both rbh_result and dome_result supplied: reject contradictory simultaneous measurements symmetrically.
+            if abs(rbh_disp - dome_disp) > 1e-6:
+                raise SinusError(
+                    "rbh_result and dome_result report contradictory RBH display measurements — fail closed"
+                )
+            if rbh_stat != raw_dome_stat:
+                raise SinusError(
+                    f"rbh_result ({rbh_stat}) contradicts dome_result ({raw_dome_stat}) — fail closed"
+                )
+            if (
+                rbh_stat == RBH_STATUS_CERTIFIED
+                and raw_dome_stat == RBH_STATUS_CERTIFIED
+                and rbh_lb is not None
+                and dome_lb is not None
+                and abs(rbh_lb - dome_lb) > 1e-6
+            ):
+                raise SinusError(
+                    "rbh_result and dome_result report contradictory certified RBH measurements — fail closed"
+                )
+
+    if trunc_sinus and rbh_stat == RBH_STATUS_CERTIFIED:
+        rbh_stat = RBH_STATUS_UNKNOWN
+        rbh_lb = None
 
     ridge_vol: float | None = None
     if ridge_graft_mesh_vf is not None:

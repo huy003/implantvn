@@ -772,10 +772,12 @@ def _qc_verify_contact_context(
     unsigned_arr: Optional[np.ndarray],
     band: List[float],
     pen_tol: float,
+    interior_min_clr: Optional[float] = None,
+    solid_containment: bool = False,
 ) -> None:
     fields = (min_clr, pen_area, contact_area, signed_arr, unsigned_arr)
     if ctx_status == "UNKNOWN":
-        if any(f is not None for f in fields):
+        if any(f is not None for f in fields) or interior_min_clr is not None or solid_containment:
             raise ProstheticStepError(f"contact_map.{name}: trạng thái UNKNOWN nhưng có số đo khác None")
         return
     if any(f is None for f in fields):
@@ -785,20 +787,59 @@ def _qc_verify_contact_context(
     if not np.allclose(unsigned_arr, np.abs(signed_arr), atol=1e-9, rtol=1e-9):
         raise ProstheticStepError(f"contact_map.{name}: mảng không dấu mâu thuẫn |mảng có dấu|")
     arr_min = float(np.min(signed_arr))
-    if abs(min_clr - arr_min) > 1e-9:
-        raise ProstheticStepError(f"contact_map.{name}: min_clearance mâu thuẫn mảng khoảng cách")
-    if bool(np.all(signed_arr >= -pen_tol)) and pen_area > 0.0:
-        raise ProstheticStepError(f"contact_map.{name}: pen_area > 0 nhưng mọi đỉnh >= -penetration_tol_mm")
-    if bool(np.all(signed_arr < -pen_tol)) and pen_area <= 0.0:
-        raise ProstheticStepError(f"contact_map.{name}: pen_area == 0 nhưng mọi đỉnh < -penetration_tol_mm")
-    if (min_clr < -pen_tol - 1e-9) and pen_area <= 0.0:
-        raise ProstheticStepError(f"contact_map.{name}: có đỉnh xuyên sâu < -penetration_tol_mm nhưng pen_area == 0")
+    arr_max = float(np.max(signed_arr))
     lo, hi = band
-    if (bool(np.all(signed_arr > hi)) or bool(np.all(signed_arr < lo))) and contact_area > 0.0:
-        raise ProstheticStepError(f"contact_map.{name}: contact_area > 0 nhưng mọi đỉnh nằm ngoài dải [{lo}, {hi}]")
-    if bool(np.all((signed_arr >= lo) & (signed_arr <= hi))) and contact_area <= 0.0:
-        raise ProstheticStepError(f"contact_map.{name}: contact_area == 0 nhưng mọi đỉnh nằm trong dải [{lo}, {hi}]")
-    expected_pass = (min_clr >= -pen_tol) and (pen_area == 0.0) and (lo <= min_clr <= hi)
+    if interior_min_clr is None:
+        if solid_containment:
+            raise ProstheticStepError(
+                f"contact_map.{name}: solid_containment=True nhưng thiếu interior_min_clearance_mm"
+            )
+        if abs(min_clr - arr_min) > 1e-9:
+            raise ProstheticStepError(f"contact_map.{name}: min_clearance mâu thuẫn mảng khoảng cách")
+        if bool(np.all(signed_arr >= -pen_tol)) and pen_area > 0.0:
+            raise ProstheticStepError(f"contact_map.{name}: pen_area > 0 nhưng mọi đỉnh >= -penetration_tol_mm")
+        if bool(np.all(signed_arr < -pen_tol)) and pen_area <= 0.0:
+            raise ProstheticStepError(f"contact_map.{name}: pen_area == 0 nhưng mọi đỉnh < -penetration_tol_mm")
+        if (min_clr < -pen_tol - 1e-9) and pen_area <= 0.0:
+            raise ProstheticStepError(f"contact_map.{name}: có đỉnh xuyên sâu < -penetration_tol_mm nhưng pen_area == 0")
+        if (bool(np.all(signed_arr > hi)) or bool(np.all(signed_arr < lo))) and contact_area > 0.0:
+            raise ProstheticStepError(f"contact_map.{name}: contact_area > 0 nhưng mọi đỉnh nằm ngoài dải [{lo}, {hi}]")
+        if bool(np.all((signed_arr >= lo) & (signed_arr <= hi))) and contact_area <= 0.0:
+            raise ProstheticStepError(f"contact_map.{name}: contact_area == 0 nhưng mọi đỉnh nằm trong dải [{lo}, {hi}]")
+    else:
+        if interior_min_clr >= arr_min - 1e-12:
+            raise ProstheticStepError(
+                f"contact_map.{name}: interior_min_clearance_mm phải nhỏ hơn hẳn min(mảng khoảng cách đỉnh)"
+            )
+        if abs(min_clr - interior_min_clr) > 1e-9:
+            raise ProstheticStepError(
+                f"contact_map.{name}: min_clearance mâu thuẫn interior_min_clearance_mm"
+            )
+        if solid_containment and min_clr >= -1e-9:
+            raise ProstheticStepError(
+                f"contact_map.{name}: solid_containment=True nhưng min_clearance >= 0"
+            )
+        if min_clr >= -pen_tol and pen_area > 0.0:
+            raise ProstheticStepError(
+                f"contact_map.{name}: pen_area > 0 nhưng min_clearance >= -penetration_tol_mm"
+            )
+        if bool(np.all(signed_arr < -pen_tol)) and pen_area <= 0.0:
+            raise ProstheticStepError(
+                f"contact_map.{name}: pen_area == 0 nhưng mọi đỉnh < -penetration_tol_mm"
+            )
+        if (not solid_containment) and (min_clr < -pen_tol - 1e-9) and pen_area <= 0.0:
+            raise ProstheticStepError(
+                f"contact_map.{name}: xuyên sâu nội mặt < -penetration_tol_mm nhưng pen_area == 0"
+            )
+        if (min_clr > hi or arr_max < lo) and contact_area > 0.0:
+            raise ProstheticStepError(
+                f"contact_map.{name}: contact_area > 0 nhưng phạm vi khoảng cách nằm ngoài dải [{lo}, {hi}]"
+            )
+        if bool(np.all((signed_arr >= lo) & (signed_arr <= hi))) and min_clr >= lo and contact_area <= 0.0:
+            raise ProstheticStepError(
+                f"contact_map.{name}: contact_area == 0 nhưng mọi điểm nằm trong dải [{lo}, {hi}]"
+            )
+    expected_pass = (not solid_containment) and (min_clr >= -pen_tol) and (pen_area == 0.0) and (lo <= min_clr <= hi)
     expected_status = "PASS" if expected_pass else "FAIL"
     if ctx_status != expected_status:
         raise ProstheticStepError(
@@ -871,9 +912,37 @@ def prosthetic_contact_and_channel_qc(
             if area_val is not None and area_val < 0.0:
                 raise ProstheticStepError(f"contact_map.{area_name}: diện tích phải >= 0")
 
-        _qc_verify_contact_context("occlusal", occ_status, min_occ, occ_pen_area, occ_contact_area, occ_sd, occ_ud, occ_band, pen_tol)
-        _qc_verify_contact_context("mesial", mes_status, min_mes, mes_pen_area, mes_contact_area, mes_sd, mes_ud, prox_band, pen_tol)
-        _qc_verify_contact_context("distal", dis_status, min_dis, dis_pen_area, dis_contact_area, dis_sd, dis_ud, prox_band, pen_tol)
+        occ_int_min = _qc_strict_float(
+            contact_map.occlusal_interior_min_clearance_mm,
+            "contact_map.occlusal_interior_min_clearance_mm",
+            allow_none=True,
+        )
+        mes_int_min = _qc_strict_float(
+            contact_map.mesial_interior_min_clearance_mm,
+            "contact_map.mesial_interior_min_clearance_mm",
+            allow_none=True,
+        )
+        dis_int_min = _qc_strict_float(
+            contact_map.distal_interior_min_clearance_mm,
+            "contact_map.distal_interior_min_clearance_mm",
+            allow_none=True,
+        )
+        occ_contain = _qc_strict_bool(contact_map.occlusal_solid_containment, "contact_map.occlusal_solid_containment")
+        mes_contain = _qc_strict_bool(contact_map.mesial_solid_containment, "contact_map.mesial_solid_containment")
+        dis_contain = _qc_strict_bool(contact_map.distal_solid_containment, "contact_map.distal_solid_containment")
+
+        _qc_verify_contact_context(
+            "occlusal", occ_status, min_occ, occ_pen_area, occ_contact_area, occ_sd, occ_ud, occ_band, pen_tol,
+            interior_min_clr=occ_int_min, solid_containment=occ_contain,
+        )
+        _qc_verify_contact_context(
+            "mesial", mes_status, min_mes, mes_pen_area, mes_contact_area, mes_sd, mes_ud, prox_band, pen_tol,
+            interior_min_clr=mes_int_min, solid_containment=mes_contain,
+        )
+        _qc_verify_contact_context(
+            "distal", dis_status, min_dis, dis_pen_area, dis_contact_area, dis_sd, dis_ud, prox_band, pen_tol,
+            interior_min_clr=dis_int_min, solid_containment=dis_contain,
+        )
 
         evaluated_ctx = [st for st in (occ_status, mes_status, dis_status) if st != "UNKNOWN"]
         expected_c_status = "UNKNOWN" if not evaluated_ctx else ("FAIL" if "FAIL" in evaluated_ctx else "PASS")
