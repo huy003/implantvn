@@ -495,115 +495,13 @@ class LateralSinusWindowQC:
     def __post_init__(self) -> None:
         if type(self) is not LateralSinusWindowQC:
             raise LateralSinusWindowError("lateral_sinus_window_qc: SUBCLASS_FORBIDDEN")
-        LateralSinusWindowQC.validate(self)
+        _validate_qc_raw(self)
 
     def validate(self) -> None:
-        try:
-            raw = _validate_strict_dataclass_dict(
-                self,
-                _QC_FIELDS,
-                label="lateral_sinus_window_qc",
-                expected_type=LateralSinusWindowQC,
-            )
-        except PhiF06GuardError as exc:
-            raise LateralSinusWindowError(str(exc)) from None
-
-        _guard_identifier(raw["case_id"], "case_id")
-        win_raw = _validate_window_spec_raw(raw["window"])
-        th_raw = _validate_thresholds_raw(raw["thresholds"])
-
-        raw_vessels = raw["psaa_vessels"]
-        if type(raw_vessels) is not tuple or len(raw_vessels) > _MAX_VESSELS:
-            raise LateralSinusWindowError("psaa_vessels: INVALID_TUPLE_OR_EXCEEDS_MAX")
-        vessels_raw: List[Dict[str, Any]] = []
-        seen_vessel_ids: Set[str] = set()
-        for v_item in raw_vessels:
-            vd = _validate_vessel_spec_raw(v_item)
-            ckey = _canonical_id_key(vd["vessel_id"])
-            if ckey in seen_vessel_ids:
-                raise LateralSinusWindowError("psaa_vessels: DUPLICATE_VESSEL_ID")
-            seen_vessel_ids.add(ckey)
-            vessels_raw.append(vd)
-
-        raw_obstacles = raw["obstacles"]
-        if type(raw_obstacles) is not tuple or len(raw_obstacles) > _MAX_OBSTACLES:
-            raise LateralSinusWindowError("obstacles: INVALID_TUPLE_OR_EXCEEDS_MAX")
-        obstacles_raw: List[Dict[str, Any]] = []
-        seen_obstacle_ids: Set[str] = set()
-        for o_item in raw_obstacles:
-            od = _validate_obstacle_spec_raw(o_item)
-            ckey = _canonical_id_key(od["septum_id"])
-            if ckey in seen_obstacle_ids:
-                raise LateralSinusWindowError("obstacles: DUPLICATE_SEPTUM_ID")
-            seen_obstacle_ids.add(ckey)
-            obstacles_raw.append(od)
-
-        area = _require_exact_float(raw["window_area_mm2"], "window_area_mm2")
-        inf_h = _require_exact_float(
-            raw["inferior_border_height_above_floor_mm"],
-            "inferior_border_height_above_floor_mm",
-        )
-        n_v = _require_exact_int(raw["n_psaa_vessels"], "n_psaa_vessels")
-        n_o = _require_exact_int(raw["n_obstacles"], "n_obstacles")
-
-        try:
-            reasons = _validate_closed_failure_reasons(
-                raw["failure_reasons"],
-                LATERAL_SINUS_WINDOW_FAILURE_REASON_SET,
-                field_name="failure_reasons",
-            )
-        except PhiF06GuardError as exc:
-            raise LateralSinusWindowError(str(exc)) from None
-
-        status = raw["status"]
-        if type(status) is not str or status not in ("PASS", "FAIL", "UNKNOWN"):
-            raise LateralSinusWindowError("status: INVALID_STATUS")
-        passed = _require_exact_bool(raw["passed"], "passed")
-
-        if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
-            raise LateralSinusWindowError("frame: MUST_BE_CBCT_LPS")
-        if type(raw["units"]) is not str or raw["units"] != "mm":
-            raise LateralSinusWindowError("units: MUST_BE_MM")
-        if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
-            raise LateralSinusWindowError("evidence_tier: MUST_BE_ESTIMATED")
-        if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
-            raise LateralSinusWindowError("review_mode: MUST_BE_DRAFT_AI")
-        if raw["requires_doctor_confirmation"] is not True:
-            raise LateralSinusWindowError("requires_doctor_confirmation: MUST_BE_TRUE")
-
-        # Full independent recomputation from persisted specs defeats forged PASS,
-        # dataclasses.replace, metric nudging, or dropped-vessel/obstacle attacks.
-        exp = _compute_qc_core(win_raw, vessels_raw, obstacles_raw, th_raw)
-
-        if n_v != exp["n_psaa_vessels"] or n_o != exp["n_obstacles"]:
-            raise LateralSinusWindowError("counts: MISMATCH_RECOMPUTED")
-        if not _float_matches(area, exp["window_area_mm2"]):
-            raise LateralSinusWindowError("window_area_mm2: MISMATCH_RECOMPUTED")
-        if not _float_matches(inf_h, exp["inferior_border_height_above_floor_mm"]):
-            raise LateralSinusWindowError("inferior_border_height_above_floor_mm: MISMATCH_RECOMPUTED")
-
-        for opt_key in (
-            "min_psaa_clearance_mm",
-            "max_psaa_diameter_mm",
-            "min_septum_clearance_mm",
-            "min_root_clearance_mm",
-            "min_foramen_clearance_mm",
-        ):
-            actual_val = raw[opt_key]
-            exp_val = exp[opt_key]
-            if exp_val is None:
-                if actual_val is not None:
-                    raise LateralSinusWindowError(f"{opt_key}: MUST_BE_NONE")
-            else:
-                af = _require_exact_float(actual_val, opt_key)
-                if not _float_matches(af, exp_val):
-                    raise LateralSinusWindowError(f"{opt_key}: MISMATCH_RECOMPUTED")
-
-        if reasons != exp["failure_reasons"] or passed is not exp["passed"] or status != exp["status"]:
-            raise LateralSinusWindowError("verdict: STATUS_OR_REASONS_MISMATCH_RECOMPUTED")
+        _validate_qc_raw(self)
 
     def to_dict(self) -> Dict[str, Any]:
-        LateralSinusWindowQC.validate(self)
+        _validate_qc_raw(self)
         raw = object.__getattribute__(self, "__dict__")
         win = object.__getattribute__(raw["window"], "__dict__")
         th = object.__getattribute__(raw["thresholds"], "__dict__")
@@ -654,6 +552,112 @@ _VESSEL_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(PsaaVessel
 _OBSTACLE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(AntralSeptumObstacleSpec))
 _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(LateralSinusWindowThresholds))
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(LateralSinusWindowQC))
+
+
+def _validate_qc_raw(self: LateralSinusWindowQC) -> None:
+    try:
+        raw = _validate_strict_dataclass_dict(
+            self,
+            _QC_FIELDS,
+            label="lateral_sinus_window_qc",
+            expected_type=LateralSinusWindowQC,
+        )
+    except PhiF06GuardError as exc:
+        raise LateralSinusWindowError(str(exc)) from None
+
+    _guard_identifier(raw["case_id"], "case_id")
+    win_raw = _validate_window_spec_raw(raw["window"])
+    th_raw = _validate_thresholds_raw(raw["thresholds"])
+
+    raw_vessels = raw["psaa_vessels"]
+    if type(raw_vessels) is not tuple or len(raw_vessels) > _MAX_VESSELS:
+        raise LateralSinusWindowError("psaa_vessels: INVALID_TUPLE_OR_EXCEEDS_MAX")
+    vessels_raw: List[Dict[str, Any]] = []
+    seen_vessel_ids: Set[str] = set()
+    for v_item in raw_vessels:
+        vd = _validate_vessel_spec_raw(v_item)
+        ckey = _canonical_id_key(vd["vessel_id"])
+        if ckey in seen_vessel_ids:
+            raise LateralSinusWindowError("psaa_vessels: DUPLICATE_VESSEL_ID")
+        seen_vessel_ids.add(ckey)
+        vessels_raw.append(vd)
+
+    raw_obstacles = raw["obstacles"]
+    if type(raw_obstacles) is not tuple or len(raw_obstacles) > _MAX_OBSTACLES:
+        raise LateralSinusWindowError("obstacles: INVALID_TUPLE_OR_EXCEEDS_MAX")
+    obstacles_raw: List[Dict[str, Any]] = []
+    seen_obstacle_ids: Set[str] = set()
+    for o_item in raw_obstacles:
+        od = _validate_obstacle_spec_raw(o_item)
+        ckey = _canonical_id_key(od["septum_id"])
+        if ckey in seen_obstacle_ids:
+            raise LateralSinusWindowError("obstacles: DUPLICATE_SEPTUM_ID")
+        seen_obstacle_ids.add(ckey)
+        obstacles_raw.append(od)
+
+    area = _require_exact_float(raw["window_area_mm2"], "window_area_mm2")
+    inf_h = _require_exact_float(
+        raw["inferior_border_height_above_floor_mm"],
+        "inferior_border_height_above_floor_mm",
+    )
+    n_v = _require_exact_int(raw["n_psaa_vessels"], "n_psaa_vessels")
+    n_o = _require_exact_int(raw["n_obstacles"], "n_obstacles")
+
+    try:
+        reasons = _validate_closed_failure_reasons(
+            raw["failure_reasons"],
+            LATERAL_SINUS_WINDOW_FAILURE_REASON_SET,
+            field_name="failure_reasons",
+        )
+    except PhiF06GuardError as exc:
+        raise LateralSinusWindowError(str(exc)) from None
+
+    status = raw["status"]
+    if type(status) is not str or status not in ("PASS", "FAIL", "UNKNOWN"):
+        raise LateralSinusWindowError("status: INVALID_STATUS")
+    passed = _require_exact_bool(raw["passed"], "passed")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise LateralSinusWindowError("frame: MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise LateralSinusWindowError("units: MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise LateralSinusWindowError("evidence_tier: MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise LateralSinusWindowError("review_mode: MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise LateralSinusWindowError("requires_doctor_confirmation: MUST_BE_TRUE")
+
+    # Full independent recomputation from persisted specs defeats forged PASS,
+    # dataclasses.replace, metric nudging, or dropped-vessel/obstacle attacks.
+    exp = _compute_qc_core(win_raw, vessels_raw, obstacles_raw, th_raw)
+
+    if n_v != exp["n_psaa_vessels"] or n_o != exp["n_obstacles"]:
+        raise LateralSinusWindowError("counts: MISMATCH_RECOMPUTED")
+    if not _float_matches(area, exp["window_area_mm2"]):
+        raise LateralSinusWindowError("window_area_mm2: MISMATCH_RECOMPUTED")
+    if not _float_matches(inf_h, exp["inferior_border_height_above_floor_mm"]):
+        raise LateralSinusWindowError("inferior_border_height_above_floor_mm: MISMATCH_RECOMPUTED")
+
+    for opt_key in (
+        "min_psaa_clearance_mm",
+        "max_psaa_diameter_mm",
+        "min_septum_clearance_mm",
+        "min_root_clearance_mm",
+        "min_foramen_clearance_mm",
+    ):
+        actual_val = raw[opt_key]
+        exp_val = exp[opt_key]
+        if exp_val is None:
+            if actual_val is not None:
+                raise LateralSinusWindowError(f"{opt_key}: MUST_BE_NONE")
+        else:
+            af = _require_exact_float(actual_val, opt_key)
+            if not _float_matches(af, exp_val):
+                raise LateralSinusWindowError(f"{opt_key}: MISMATCH_RECOMPUTED")
+
+    if reasons != exp["failure_reasons"] or passed is not exp["passed"] or status != exp["status"]:
+        raise LateralSinusWindowError("verdict: STATUS_OR_REASONS_MISMATCH_RECOMPUTED")
 
 
 def _validate_window_spec_raw(inst: object) -> Dict[str, Any]:
