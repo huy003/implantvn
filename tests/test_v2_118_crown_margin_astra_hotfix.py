@@ -948,9 +948,9 @@ def _c_shaped_solid_crown(
     return v, f, v[:n_loop].copy()
 
 
-def _assert_origin_and_se3_match(
+def _origin_and_se3(
     v: np.ndarray, f: np.ndarray, m: np.ndarray, **kw
-) -> EmergenceProfileQC:
+) -> Tuple[EmergenceProfileQC, EmergenceProfileQC]:
     qc0 = evaluate_crown_emergence_profile_and_margin_fit(v, f, m, **kw)
     plat0 = np.asarray(kw["implant_platform_lps"], dtype=np.float64)
     axis0 = np.asarray(kw["occlusal_axis_lps"], dtype=np.float64)
@@ -958,6 +958,13 @@ def _assert_origin_and_se3_match(
     kw_se3["implant_platform_lps"] = _RIGID_R @ plat0 + _RIGID_T
     kw_se3["occlusal_axis_lps"] = _RIGID_R @ axis0
     qc1 = evaluate_crown_emergence_profile_and_margin_fit(_pose(v), f, _pose(m), **kw_se3)
+    return qc0, qc1
+
+
+def _assert_origin_and_se3_match(
+    v: np.ndarray, f: np.ndarray, m: np.ndarray, **kw
+) -> EmergenceProfileQC:
+    qc0, qc1 = _origin_and_se3(v, f, m, **kw)
     assert qc1.status == qc0.status
     assert qc1.passed is qc0.passed
     assert qc1.failure_reasons == qc0.failure_reasons
@@ -1807,6 +1814,13 @@ def test_audit_v2118r4_p1_1_collapse_collinear_rim_edges_unit():
     assert ca_c.size == 360 and cb_c.size == 360
 
 
+def _split_face_at_centroid(v, f, index):
+    a, b, c = f[index]
+    k = len(v)
+    children = [[a, b, k], [b, c, k], [c, a, k]]
+    return np.vstack((v, v[f[index]].mean(axis=0))), np.vstack((f[:index], children, f[index + 1:]))
+
+
 @pytest.mark.parametrize("mode", ["watertight_cup", "watertight_intaglio"])
 @pytest.mark.parametrize("stagger", [0.25, 0.5])
 @pytest.mark.parametrize("angle", [0.0, 20.0])
@@ -1816,7 +1830,7 @@ def test_audit_v2118r4_p1_1_inner_rim_bisection_and_uniform_1to4_subdivision(mod
     )
     assert int(f.shape[0]) == 960
     kw = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
-    base = evaluate_crown_emergence_profile_and_margin_fit(v, f, m, **kw)
+    base = _assert_origin_and_se3_match(v, f, m, **kw)
     assert base.status == "PASS"
 
     # (1) Single inner-rim edge bisection (240, 241): 960 -> 962 faces at origin AND SE(3) 1000 mm
@@ -1831,9 +1845,14 @@ def test_audit_v2118r4_p1_1_inner_rim_bisection_and_uniform_1to4_subdivision(mod
     assert qc_b.n_emergence_samples == base.n_emergence_samples
     assert abs(qc_b.mean_emergence_angle_deg_measured - base.mean_emergence_angle_deg_measured) < 1e-10
 
-    # Skinny asymmetric multi-point inner-rim split + shuffled faces on watertight_cup stagger=0.5
-    if mode == "watertight_cup" and stagger == 0.5:
-        vs, fs = _split_mesh_edge_collinear(v, f, 240, 241, alphas=(2e-4, 0.37, 0.83))
+    # Two and three interior points, plus mixed centroid and edge refinement.
+    vc, fc = _split_face_at_centroid(v, f, 769)
+    for vv, ff, alphas in (
+        (v, f, (0.25, 0.75)),
+        (v, f, (2e-4, 0.37, 0.83)),
+        (vc, fc, (2e-4, 0.26, 0.92)),
+    ):
+        vs, fs = _split_mesh_edge_collinear(vv, ff, 240, 241, alphas=alphas)
         perm = np.random.default_rng(118).permutation(fs.shape[0])
         qc_s = _assert_origin_and_se3_match(vs, fs[perm], m, **kw)
         assert qc_s.status == "PASS"
@@ -1854,91 +1873,90 @@ def test_audit_v2118r4_p1_1_inner_rim_bisection_and_uniform_1to4_subdivision(mod
     assert qc_u.max_margin_gap_mm_measured < 1e-6
 
 
-def test_audit_v2118r4_p1_1_knife_edge_and_narrow_c_slot_controls_still_fail_unsplit_and_split():
-    kw = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.20)
-    kw_se3 = dict(kw)
-    kw_se3["implant_platform_lps"] = _RIGID_R @ np.asarray(kw["implant_platform_lps"], dtype=np.float64) + _RIGID_T
-    kw_se3["occlusal_axis_lps"] = _RIGID_R @ np.asarray(kw["occlusal_axis_lps"], dtype=np.float64)
-
-    # (1) Flat knife-edge (80..89.5 deg, dr in {0.08, 1.0}): unsplit + inner-rim (0,1) bisection + 1-to-4 split
-    for dr_val in (0.08, 1.0):
-        prev_bis = -1.0
-        prev_u14 = -1.0
-        for th_k in (80.0, 81.0, 82.0, 85.0, 88.0, 89.0, 89.5):
-            vk, fk, mk = _build_knife_edge_hollow_cup(th_k, dr_mm=dr_val, n_theta=48)
-            qc_unsplit = evaluate_crown_emergence_profile_and_margin_fit(vk, fk, mk, **kw)
-            assert qc_unsplit.status == "FAIL"
-
-            v_bis, f_bis = _split_mesh_edge_collinear(vk, fk, 0, 1, alphas=(0.5,))
-            qc_bis = _assert_origin_and_se3_match(v_bis, f_bis, mk, **kw)
-            assert qc_bis.status == "FAIL"
-            assert qc_bis.failure_reasons == ("emergence_angle_exceeds_max",)
-            assert qc_bis.max_margin_gap_mm_measured < 1e-6
-            assert qc_bis.max_emergence_angle_deg_measured == pytest.approx(
-                qc_unsplit.max_emergence_angle_deg_measured, abs=1e-9
+@pytest.mark.parametrize("mode", ["watertight_cup", "watertight_intaglio"])
+@pytest.mark.parametrize(
+    "edge, stagger, angle, extra, centroid",
+    [
+        (243, 0.25, 0.0, (), False),
+        (265, 0.25, 0.0, (0.37, 0.83), False),
+        (265, 0.25, 20.0, (0.37, 0.83), False),
+        (243, 0.50, 20.0, (0.37, 0.83), False),
+        (243, 0.25, 0.0, (0.26, 0.92), True),
+    ],
+)
+def test_audit_v2118r5_near_endpoint_annulus_splits(mode, edge, stagger, angle, extra, centroid):
+    v, f, m = _build_staggered_scalloped_hollow(
+        mode=mode, stagger=stagger, cone_deg=angle, b=4.0 if angle == 0.0 else 2.0
+    )
+    if centroid:
+        assert f[775].tolist() == [4, 243, 244]
+        v, f = _split_face_at_centroid(v, f, 775)
+    kw = _em_defaults(max_margin_gap_mm=0.20)
+    for alpha in (2e-4, 1e-4, 1e-5, 1.0 - 2e-4, 1.0 - 1e-4, 1.0 - 1e-5):
+        alphas = sorted((alpha,) + extra)
+        vs, fs = _split_mesh_edge_collinear(v, f, edge, edge + 1, alphas)
+        assert len(fs) == 960 + 2 * (len(alphas) + int(centroid))
+        origin = evaluate_crown_emergence_profile_and_margin_fit(vs, fs, m, **kw)
+        assert origin.status == "PASS", alpha
+        assert abs(origin.max_emergence_angle_deg_measured - angle) < 1e-6
+        assert origin.max_margin_gap_mm_measured < 1e-6
+        for t in (_RIGID_T, 5.0 * _RIGID_T):
+            moved = evaluate_crown_emergence_profile_and_margin_fit(
+                vs @ _RIGID_R.T + t, fs, m @ _RIGID_R.T + t,
+                **_em_defaults(implant_platform_lps=t, occlusal_axis_lps=_RIGID_R @ _Z_AXIS, max_margin_gap_mm=0.20)
             )
-            assert qc_bis.max_emergence_angle_deg_measured == pytest.approx(th_k, abs=5e-3)
-            assert qc_bis.max_emergence_angle_deg_measured > prev_bis
-            prev_bis = qc_bis.max_emergence_angle_deg_measured
+            assert moved.status == "PASS", (alpha, t)
+            assert moved.n_emergence_samples == origin.n_emergence_samples
+            assert abs(moved.max_emergence_angle_deg_measured - origin.max_emergence_angle_deg_measured) < 1e-6
+            assert moved.max_margin_gap_mm_measured < 1e-6
 
-            if th_k in (80.0, 85.0, 89.0, 89.5):
-                v_u14, f_u14 = _uniform_1to4_midpoint_subdivide(vk, fk)
-                qc_u0 = evaluate_crown_emergence_profile_and_margin_fit(v_u14, f_u14, mk, **kw)
-                qc_u1 = evaluate_crown_emergence_profile_and_margin_fit(_pose(v_u14), f_u14, _pose(mk), **kw_se3)
-                assert qc_u0.status == "FAIL" and qc_u1.status == "FAIL"
-                assert qc_u0.failure_reasons == ("emergence_angle_exceeds_max",)
-                assert qc_u1.failure_reasons == ("emergence_angle_exceeds_max",)
-                assert qc_u0.n_emergence_samples == qc_u1.n_emergence_samples
-                assert abs(qc_u1.max_emergence_angle_deg_measured - qc_u0.max_emergence_angle_deg_measured) < 5e-10
-                assert qc_u0.max_margin_gap_mm_measured < 1e-6
-                assert qc_u0.max_emergence_angle_deg_measured == pytest.approx(th_k, abs=5e-3)
-                assert qc_u0.max_emergence_angle_deg_measured > prev_u14
-                prev_u14 = qc_u0.max_emergence_angle_deg_measured
 
-    # (2) Scalloped knife-edge (80..89.5 deg, dr=0.08): unsplit + inner-rim (0,1) bisection + 1-to-4 split
-    prev_sc_bis = -1.0
-    prev_sc_u14 = -1.0
-    for th_sc in (80.0, 81.0, 82.0, 85.0, 88.0, 89.0, 89.5):
-        vs, fs, ms = _build_scalloped_knife_edge_cup(th_sc, dr_mm=0.08, n_theta=48, amp=0.5)
-        qcs_0 = evaluate_crown_emergence_profile_and_margin_fit(vs, fs, ms, **kw)
-        assert qcs_0.status == "FAIL"
+@pytest.mark.parametrize("scalloped, dr", [(False, 0.08), (False, 1.0), (True, 0.08), (True, 1.0)])
+def test_audit_v2118r5_knife_edges_strictly_increasing_each_pose_and_refinement(scalloped, dr):
+    build = _build_scalloped_knife_edge_cup if scalloped else _build_knife_edge_hollow_cup
+    kw = _em_defaults(max_margin_gap_mm=0.20)
+    previous = np.zeros((3, 2))
+    for theta in (80.0, 81.0, 82.0, 85.0, 88.0, 89.0, 89.5):
+        v, f, m = build(theta, dr_mm=dr)
+        meshes = ((v, f), _split_mesh_edge_collinear(v, f, 0, 1), _uniform_1to4_midpoint_subdivide(v, f))
+        for i, (vr, fr) in enumerate(meshes):
+            q0, q1 = _origin_and_se3(vr, fr, m, **kw)
+            assert q0.n_emergence_samples == q1.n_emergence_samples
+            if i == 1:
+                assert abs(q0.mean_emergence_angle_deg_measured - q1.mean_emergence_angle_deg_measured) < 1e-10
+                assert abs(q0.max_margin_gap_mm_measured - q1.max_margin_gap_mm_measured) < 1e-10
+                assert abs(q0.rms_margin_gap_mm_measured - q1.rms_margin_gap_mm_measured) < 1e-10
+            tol = 1e-10 if i == 1 else 5e-10
+            assert abs(q0.max_emergence_angle_deg_measured - q1.max_emergence_angle_deg_measured) < tol
+            for j, qc in enumerate((q0, q1)):
+                assert qc.status == "FAIL" and qc.passed is False
+                assert qc.failure_reasons == ("emergence_angle_exceeds_max",)
+                assert qc.max_margin_gap_mm_measured < 1e-6
+                measured = qc.max_emergence_angle_deg_measured
+                assert measured > previous[i, j], (theta, i, j)
+                previous[i, j] = measured
+                if i == 1:
+                    assert measured == pytest.approx(previous[0, j], abs=1e-9)
+                if not scalloped:
+                    assert measured == pytest.approx(theta, abs=5e-3)
 
-        vs_bis, fs_bis = _split_mesh_edge_collinear(vs, fs, 0, 1, alphas=(0.5,))
-        qcs_bis = _assert_origin_and_se3_match(vs_bis, fs_bis, ms, **kw)
-        assert qcs_bis.status == "FAIL"
-        assert qcs_bis.failure_reasons == ("emergence_angle_exceeds_max",)
-        assert qcs_bis.max_margin_gap_mm_measured < 1e-6
-        assert qcs_bis.max_emergence_angle_deg_measured == pytest.approx(
-            qcs_0.max_emergence_angle_deg_measured, abs=1e-9
-        )
-        assert qcs_bis.max_emergence_angle_deg_measured > prev_sc_bis
-        prev_sc_bis = qcs_bis.max_emergence_angle_deg_measured
 
-        if th_sc in (80.0, 85.0, 89.0, 89.5):
-            vs_u14, fs_u14 = _uniform_1to4_midpoint_subdivide(vs, fs)
-            qcs_u0 = evaluate_crown_emergence_profile_and_margin_fit(vs_u14, fs_u14, ms, **kw)
-            qcs_u1 = evaluate_crown_emergence_profile_and_margin_fit(_pose(vs_u14), fs_u14, _pose(ms), **kw_se3)
-            assert qcs_u0.status == "FAIL" and qcs_u1.status == "FAIL"
-            assert qcs_u0.failure_reasons == ("emergence_angle_exceeds_max",)
-            assert qcs_u1.failure_reasons == ("emergence_angle_exceeds_max",)
-            assert qcs_u0.n_emergence_samples == qcs_u1.n_emergence_samples
-            assert abs(qcs_u1.max_emergence_angle_deg_measured - qcs_u0.max_emergence_angle_deg_measured) < 5e-10
-            assert qcs_u0.max_margin_gap_mm_measured < 1e-6
-            assert qcs_u0.max_emergence_angle_deg_measured > prev_sc_u14
-            prev_sc_u14 = qcs_u0.max_emergence_angle_deg_measured
-
-    # (3) Narrow C-slot controls (10, 2, 0.5 deg): unsplit + inner-edge bisection + 1-to-4 split still FAIL (> 59 deg)
-    kw_slot = _em_defaults(max_emergence_angle_deg=35.0, max_margin_gap_mm=5.0)
-    for slot_deg in (10.0, 2.0, 0.5):
-        v_sl, f_sl, m_sl = _build_slotted_c_crown_with_circular_margin(slot_deg=slot_deg, n_arc=72)
-        v_slb, f_slb = _split_mesh_edge_collinear(v_sl, f_sl, 72, 73, alphas=(0.5,))
-        qc_slb = _assert_origin_and_se3_match(v_slb, f_slb, m_sl, **kw_slot)
-        assert qc_slb.status == "FAIL"
-        assert "emergence_angle_exceeds_max" in qc_slb.failure_reasons
-        assert qc_slb.max_emergence_angle_deg_measured > 59.0
-        if slot_deg == 0.5:
-            v_slu, f_slu = _uniform_1to4_midpoint_subdivide(v_sl, f_sl)
-            qc_slu = _assert_origin_and_se3_match(v_slu, f_slu, m_sl, **kw_slot)
-            assert qc_slu.status == "FAIL"
-            assert "emergence_angle_exceeds_max" in qc_slu.failure_reasons
-            assert qc_slu.max_emergence_angle_deg_measured > 59.0
+def test_audit_v2118r5_c_slots_strictly_increasing_each_pose_and_refinement():
+    kw = _em_defaults(max_margin_gap_mm=5.0)
+    previous = np.zeros((3, 2))
+    for slot, expected in ((0.5, 59.975766), (2.0, 59.975968), (10.0, 59.977031)):
+        v, f, m = _build_slotted_c_crown_with_circular_margin(slot_deg=slot)
+        meshes = ((v, f), _split_mesh_edge_collinear(v, f, 72, 73), _uniform_1to4_midpoint_subdivide(v, f))
+        for i, (vr, fr) in enumerate(meshes):
+            q0, q1 = _origin_and_se3(vr, fr, m, **kw)
+            assert q0.n_emergence_samples == q1.n_emergence_samples
+            assert abs(q0.max_emergence_angle_deg_measured - q1.max_emergence_angle_deg_measured) < 1e-10
+            assert abs(q0.mean_emergence_angle_deg_measured - q1.mean_emergence_angle_deg_measured) < 1e-10
+            assert abs(q0.max_margin_gap_mm_measured - q1.max_margin_gap_mm_measured) < 1e-10
+            assert abs(q0.rms_margin_gap_mm_measured - q1.rms_margin_gap_mm_measured) < 1e-10
+            for j, qc in enumerate((q0, q1)):
+                assert qc.status == "FAIL" and qc.passed is False
+                assert "emergence_angle_exceeds_max" in qc.failure_reasons
+                assert qc.max_emergence_angle_deg_measured == pytest.approx(expected, abs=1e-6)
+                assert qc.max_emergence_angle_deg_measured > previous[i, j]
+                previous[i, j] = qc.max_emergence_angle_deg_measured

@@ -3282,7 +3282,7 @@ def _em_extract_boundary_segments_with_opp(
 
 def _em_annulus_support_faces(
     vertices: np.ndarray, faces: np.ndarray, normals: np.ndarray, pool: np.ndarray,
-    adj_a: np.ndarray, adj_b: np.ndarray, mesh_scale: float,
+    adj_a: np.ndarray, adj_b: np.ndarray, mesh_scale: float, area2: np.ndarray, err_len: float,
 ) -> np.ndarray:
     """Recover the three corners of a subdivided planar triangle for rim tests only.
 
@@ -3292,16 +3292,25 @@ def _em_annulus_support_faces(
     """
     pairs = pool[adj_a] & pool[adj_b]
     a, b = adj_a[pairs], adj_b[pairs]
-    parallel = np.linalg.norm(normals[a] - normals[b], axis=1) <= 1e-9
-    if not np.any(parallel):
+    # With a shared base, larger area means greater altitude and a more
+    # stable plane. The other apex is h*sin(dihedral) from that plane,
+    # avoiding division of coordinate roundoff by a sliver's tiny h.
+    eps = 1e-10 * mesh_scale
+    plane_tol = min(err_len, eps)
+    use_a = area2[a] >= area2[b]
+    ref, other = np.where(use_a, a, b), np.where(use_a, b, a)
+    delta = vertices[faces[other]] - vertices[faces[ref, 0]][:, None, :]
+    distances = np.einsum("ijk,ik->ij", delta, normals[ref])
+    same_side = np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0
+    coplanar = same_side & np.all(np.abs(distances) <= plane_tol, axis=1)
+    if not np.any(coplanar):
         return faces
     graph: Dict[int, List[int]] = {}
-    for i, j in zip(a[parallel].tolist(), b[parallel].tolist()):
+    for i, j in zip(a[coplanar].tolist(), b[coplanar].tolist()):
         graph.setdefault(i, []).append(j)
         graph.setdefault(j, []).append(i)
 
     support = faces.copy()
-    eps = 1e-10 * mesh_scale
     for seed in list(graph):
         if seed not in graph:
             continue
@@ -3313,9 +3322,10 @@ def _em_annulus_support_faces(
                 patch.append(i)
                 stack.extend(graph.pop(i))
         tris = faces[patch]
-        # Test against a single plane to prevent drift along a curved strip.
-        delta = vertices[tris.ravel()] - vertices[tris[0, 0]]
-        if np.any(np.abs(delta @ normals[seed]) > eps):
+        # Prevent drift across a strip even when the seed is a sliver.
+        anchor = patch[int(np.argmax(area2[patch]))]
+        delta = vertices[tris.ravel()] - vertices[faces[anchor, 0]]
+        if np.any(np.abs(delta @ normals[anchor]) > plane_tol):
             continue
         va, vb, _ = _em_extract_boundary_edges_with_opp_idx(tris)
         if va.size < 3 or np.unique(va).size != va.size:
@@ -5038,7 +5048,9 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         d_v = np.zeros_like(h_v)
         d_v[valid_dv] = h_v[valid_dv] / r_v[valid_dv, None]
 
-        ann_support = _em_annulus_support_faces(v_u, f_u, fn_unit, ann_pool, adj_f1, adj_f2, mesh_scale)
+        ann_support = _em_annulus_support_faces(
+            v_u, f_u, fn_unit, ann_pool, adj_f1, adj_f2, mesh_scale, area2, err_len
+        )
         pool_idx = np.flatnonzero(ann_pool)
         f_pool = ann_support[pool_idx]
         all_vdv = np.all(valid_dv[f_pool], axis=1)
