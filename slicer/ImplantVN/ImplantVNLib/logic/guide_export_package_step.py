@@ -253,6 +253,68 @@ def _seg_penetrates_cylinder(
     return _math_hypot(rx, ry, rz) < r_a - 1e-9 * max(1.0, r_a)
 
 
+def _line_traverses_cylinder(
+    en_a: Tuple[float, float, float],
+    ex_a: Tuple[float, float, float],
+    r_a: float,
+    en_b: Tuple[float, float, float],
+    ex_b: Tuple[float, float, float],
+) -> bool:
+    if r_a <= 0.0 or not _math_isfinite(r_a):
+        return False
+    (ux, uy, uz), seg_len_a = _check_axis_nonzero(en_a, ex_a, "bore_overlap.axis")
+    (vx, vy, vz), _ = _check_axis_nonzero(en_b, ex_b, "bore_overlap.axis")
+    dot_ab = ux * vx + uy * vy + uz * vz
+    if not _math_isfinite(dot_ab) or abs(dot_ab) <= 1e-6:
+        return False
+    d0x = en_b[0] - en_a[0]
+    d0y = en_b[1] - en_a[1]
+    d0z = en_b[2] - en_a[2]
+    if not (_math_isfinite(d0x) and _math_isfinite(d0y) and _math_isfinite(d0z)):
+        return False
+    z0 = d0x * ux + d0y * uy + d0z * uz
+    if not _math_isfinite(z0):
+        return False
+    t0 = -z0 / dot_ab
+    t1 = (seg_len_a - z0) / dot_ab
+    if not (_math_isfinite(t0) and _math_isfinite(t1)):
+        return False
+    p0x = d0x + t0 * vx
+    p0y = d0y + t0 * vy
+    p0z = d0z + t0 * vz
+    p1x = d0x + t1 * vx - seg_len_a * ux
+    p1y = d0y + t1 * vy - seg_len_a * uy
+    p1z = d0z + t1 * vz - seg_len_a * uz
+    if not (
+        _math_isfinite(p0x)
+        and _math_isfinite(p0y)
+        and _math_isfinite(p0z)
+        and _math_isfinite(p1x)
+        and _math_isfinite(p1y)
+        and _math_isfinite(p1z)
+    ):
+        return False
+    a0 = p0x * ux + p0y * uy + p0z * uz
+    a1 = p1x * ux + p1y * uy + p1z * uz
+    if not (_math_isfinite(a0) and _math_isfinite(a1)):
+        return False
+    q0x, q0y, q0z = p0x - a0 * ux, p0y - a0 * uy, p0z - a0 * uz
+    q1x, q1y, q1z = p1x - a1 * ux, p1y - a1 * uy, p1z - a1 * uz
+    if not (
+        _math_isfinite(q0x)
+        and _math_isfinite(q0y)
+        and _math_isfinite(q0z)
+        and _math_isfinite(q1x)
+        and _math_isfinite(q1y)
+        and _math_isfinite(q1z)
+    ):
+        return False
+    r0 = _math_hypot(q0x, q0y, q0z)
+    r1 = _math_hypot(q1x, q1y, q1z)
+    r_lim = r_a - 1e-9 * max(1.0, r_a)
+    return _math_isfinite(r0) and _math_isfinite(r1) and (r0 < r_lim) and (r1 < r_lim)
+
+
 def _bore_axes_cylinders_overlap(
     en_a: Tuple[float, float, float],
     ex_a: Tuple[float, float, float],
@@ -261,8 +323,11 @@ def _bore_axes_cylinders_overlap(
     ex_b: Tuple[float, float, float],
     r_b: float,
 ) -> bool:
-    return _seg_penetrates_cylinder(en_a, ex_a, r_a, en_b, ex_b) or _seg_penetrates_cylinder(
-        en_b, ex_b, r_b, en_a, ex_a
+    return (
+        _seg_penetrates_cylinder(en_a, ex_a, r_a, en_b, ex_b)
+        or _seg_penetrates_cylinder(en_b, ex_b, r_b, en_a, ex_a)
+        or _line_traverses_cylinder(en_a, ex_a, r_a, en_b, ex_b)
+        or _line_traverses_cylinder(en_b, ex_b, r_b, en_a, ex_a)
     )
 
 
