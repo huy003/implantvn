@@ -12,6 +12,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from ivn import passive_fit_qc as _pqc
+from ivn import review as _review_mod
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density as _reject_quant_density
 from ivn.review import Artifact as _Artifact, ReviewGraph as _ReviewGraph
 
@@ -43,7 +44,13 @@ _ORIG_SITE_FIELDS = _pqc._SITE_SPEC_FIELDS
 _ORIG_THR_FIELDS = _pqc._THRESHOLDS_FIELDS
 _ORIG_REVIEW_GRAPH_CLS = _ReviewGraph
 _ORIG_ARTIFACT_CLS = _Artifact
-_ORIG_RG_FIELDS = frozenset({"a", "log"})
+_ORIG_AUDIT_LOG_LIST = getattr(_review_mod, "_AuditLogList", None)
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH_CLS.__dict__.get("log")
+_ORIG_RG_FIELDS = frozenset(_ORIG_REVIEW_GRAPH_CLS().__dict__.keys())
+_ORIG_RG_LEGACY_FIELDS = frozenset({"a", "log"})
+_ORIG_RG_LOG_TYPES = (
+    (list, _ORIG_AUDIT_LOG_LIST) if isinstance(_ORIG_AUDIT_LOG_LIST, type) else (list,)
+)
 _ORIG_ART_FIELDS = frozenset({"id", "kind", "version", "state", "depends_on"})
 _ORIG_REJECT_DENSITY = _reject_quant_density
 _ORIG_JSON_DUMPS = json.dumps
@@ -54,7 +61,12 @@ class PassiveFitStepError(ValueError):
     """Fail-closed validation or tamper/monkeypatch rejection error in chairside passive-fit step."""
 
 
-def _assert_no_class_descriptors(cls: type, expected_fields: frozenset) -> None:
+def _assert_no_class_descriptors(
+    cls: type,
+    expected_fields: frozenset,
+    *,
+    allowed_descriptors: Optional[Dict[Tuple[type, str], Any]] = None,
+) -> None:
     """Fail closed if any descriptor/property shadows data fields or __getattribute__ on *cls* MRO."""
     if cls.__getattribute__ is not object.__getattribute__:
         raise PassiveFitStepError(f"{cls.__name__}: __getattribute__ bị ghi đè — từ chối fail-closed")
@@ -65,6 +77,13 @@ def _assert_no_class_descriptors(cls: type, expected_fields: frozenset) -> None:
         for fname in expected_fields:
             if fname in base_dict:
                 attr = base_dict[fname]
+                if (
+                    allowed_descriptors is not None
+                    and (base, fname) in allowed_descriptors
+                    and allowed_descriptors[(base, fname)] is not None
+                    and attr is allowed_descriptors[(base, fname)]
+                ):
+                    continue
                 if hasattr(attr, "__get__") or hasattr(attr, "__set__") or hasattr(attr, "__delete__"):
                     raise PassiveFitStepError(
                         f"{cls.__name__}: phát hiện descriptor/property giả mạo trên trường dữ liệu"
@@ -138,20 +157,34 @@ def _verify_exact_dict_keys(obj: Any, cls: type, expected_fields: frozenset) -> 
     return inst_dict
 
 
-def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[str, int]], int]:
-    _assert_no_class_descriptors(_ORIG_REVIEW_GRAPH_CLS, _ORIG_RG_FIELDS)
+def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[str, int]], int, int]:
+    _assert_no_class_descriptors(
+        _ORIG_REVIEW_GRAPH_CLS,
+        _ORIG_RG_FIELDS | _ORIG_RG_LEGACY_FIELDS | frozenset({"log", "_log_entries"}),
+        allowed_descriptors=(
+            {(_ORIG_REVIEW_GRAPH_CLS, "log"): _ORIG_RG_LOG_PROP}
+            if _ORIG_RG_LOG_PROP is not None
+            else None
+        ),
+    )
     _assert_no_class_descriptors(_ORIG_ARTIFACT_CLS, _ORIG_ART_FIELDS)
     rg_dict = object.__getattribute__(review_graph, "__dict__")
     if (
         type(rg_dict) is not dict
         or not all(type(k) is str for k in rg_dict.keys())
-        or set(rg_dict.keys()) != _ORIG_RG_FIELDS
+        or set(rg_dict.keys()) not in (_ORIG_RG_FIELDS, _ORIG_RG_LEGACY_FIELDS)
     ):
         raise PassiveFitStepError("review_graph không có cấu trúc ReviewGraph hợp lệ hoặc chứa khóa EvilStr")
     art_map = rg_dict["a"]
-    log_list = rg_dict["log"]
-    if type(art_map) is not dict or type(log_list) is not list:
+    log_list = rg_dict["_log_entries"] if "_log_entries" in rg_dict else rg_dict["log"]
+    if type(art_map) is not dict or type(log_list) not in _ORIG_RG_LOG_TYPES:
         raise PassiveFitStepError("review_graph.a / review_graph.log không hợp lệ")
+    n_events = 0
+    if "_events" in rg_dict:
+        events_list = rg_dict["_events"]
+        if type(events_list) is not list:
+            raise PassiveFitStepError("review_graph._events không hợp lệ")
+        n_events = len(events_list)
     snap_a: Dict[str, Tuple[str, int]] = {}
     for k, art in art_map.items():
         if type(k) is not str:
@@ -168,7 +201,7 @@ def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[
         ):
             raise PassiveFitStepError("review_graph chứa Artifact có __dict__ bị giả mạo")
         snap_a[k] = (art_dict["state"], art_dict["version"])
-    return snap_a, len(log_list)
+    return snap_a, len(log_list), n_events
 
 
 def _opt_float_close(a: Optional[float], b: Optional[float], tol: float = 1e-9) -> bool:
@@ -235,7 +268,7 @@ def multi_unit_passive_fit_diagnostics(
     """
     _assert_not_monkeypatched()
 
-    rg_snap: Optional[Tuple[Dict[str, Tuple[str, int]], int]] = None
+    rg_snap: Optional[Tuple[Dict[str, Tuple[str, int]], int, int]] = None
     if review_graph is not None:
         if type(review_graph) is not _ORIG_REVIEW_GRAPH_CLS:
             raise PassiveFitStepError("review_graph phải có đúng kiểu ReviewGraph hoặc None")
