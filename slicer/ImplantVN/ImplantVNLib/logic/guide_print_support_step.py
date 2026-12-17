@@ -5,9 +5,9 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 
 Security & governance invariants:
 - Strictly read-only: NEVER mutates ``ReviewGraph`` (no transitions, versions, or log entries).
-- Tamper-proof & monkeypatch-proof: captures private class, guard, and stdlib bindings at
-  module load; validates exact runtime types & ``__dict__`` snapshots via canonical
-  ``ivn.phi_f06_guard``; independently recomputes build-envelope fit, failure reasons,
+- Captures private class, guard, and stdlib bindings at
+  module load, validates exact runtime types & ``__dict__`` snapshots via canonical
+  ``ivn.phi_f06_guard``, and independently recomputes build-envelope fit, failure reasons,
   status, and pass flag directly from validated snapshots (cannot be bypassed by
   monkeypatching ``.validate()``, ``ivn.phi_f06_guard``, or ``json.dumps``).
 - Enforces ``allow_nan=False`` JSON serialization and nested PHI/F06 clean-payload scan.
@@ -28,17 +28,31 @@ from ivn.guide_print_support_qc import (
     GUIDE_PRINT_SUPPORT_ALLOWED_STATUSES as _ALLOWED_STATUSES_ORIG,
     GUIDE_PRINT_SUPPORT_FAILURE_REASON_SET as _ALLOWED_REASONS_ORIG,
     GuidePrintSupportQC as _QC_CLS,
-    GuidePrintSupportQCError as _QC_ERR_CLS,
+    _guard_id as _CHECK_IDENTIFIER,
+    _verify_provenance as _VERIFY_PROVENANCE,
+    _PLATE_CONTACT_TOL_MM,
     GuidePrintSupportThresholds as _THR_CLS,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
-    validate_clean_identifier,
     validate_clean_nested_payload,
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    Artifact as _ORIG_ARTIFACT,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
+
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_RG_FIELDS = frozenset((
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+))
+_GRAPH_CLASSES = tuple(dict.fromkeys(_ORIG_REVIEW_GRAPH.__mro__ + _ORIG_AUDIT_LOG_LIST.__mro__))
+_GRAPH_NAMESPACES = {cls: dict(cls.__dict__) for cls in _GRAPH_CLASSES}
+
 
 __all__ = [
     "GuidePrintSupportStepError",
@@ -50,7 +64,6 @@ _JSON_DUMPS = _json_mod.dumps
 _ISFINITE = _math_mod.isfinite
 _HYPOT = _math_mod.hypot
 _PHI_GUARD_ERROR = PhiF06GuardError
-_VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
@@ -81,15 +94,9 @@ def _btol(thr: float) -> float:
 
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(
-            value,
-            field_name=field_name,
-            ascii_only=False,
-            max_len=128,
-            allow_iso_utc=False,
-        )
-    except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+        return _CHECK_IDENTIFIER(value, field_name)
+    except ValueError:
+        raise GuidePrintSupportStepError(f"{field_name}: INVALID_IDENTIFIER") from None
 
 
 def _exact_float(
@@ -141,20 +148,56 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     """Read-only inspection of optional ``ReviewGraph`` without mutating any attribute."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
-    if type(review_graph) is not _REVIEW_GRAPH_CLS:
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
         raise GuidePrintSupportStepError("review_graph: EXPECTED_EXACT_REVIEW_GRAPH")
-    try:
-        artifacts = object.__getattribute__(review_graph, "a")
-        log_entries = object.__getattribute__(review_graph, "log")
-    except AttributeError:
-        raise GuidePrintSupportStepError("review_graph: MALFORMED_STATE") from None
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    if (type(_ORIG_RG_LOG_PROP) is not property
+            or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP):
+        raise GuidePrintSupportStepError("review_graph: INVALID_LOG_PROPERTY")
+    # Compare raw class entries by identity before even requesting __dict__.
+    # No descriptor lookup on graph, log or injected class values.
+    if tuple(dict.fromkeys(_ORIG_REVIEW_GRAPH.__mro__ + _ORIG_AUDIT_LOG_LIST.__mro__)) != _GRAPH_CLASSES:
+        raise GuidePrintSupportStepError("review_graph: INVALID_MRO")
+    for cls, original in _GRAPH_NAMESPACES.items():
+        namespace = cls.__dict__
+        if not all(type(k) is str for k in namespace):
+            raise GuidePrintSupportStepError("review_graph: INVALID_CLASS_KEYS")
+        for key, value in namespace.items():
+            if key in original and original[key] is value:
+                continue
+            # deepcopy and type introspection populate ordinary class caches.
+            # Inspect the type statically, without calling any attribute on
+            # the new value or a custom metaclass.
+            mro = type.__dict__["__mro__"].__get__(type(value))
+            for base in mro:
+                attrs = type.__dict__["__dict__"].__get__(base)
+                if "__get__" in attrs or "__set__" in attrs or "__delete__" in attrs:
+                    raise GuidePrintSupportStepError("review_graph: INJECTED_DESCRIPTOR")
+
+    state = object.__getattribute__(review_graph, "__dict__")
+    if (type(state) is not dict or not all(type(k) is str for k in state)
+            or set(state) != _RG_FIELDS):
+        raise GuidePrintSupportStepError("review_graph: MALFORMED_STATE")
+    artifacts = state["a"]
+    log_entries = state["_log_entries"]
+    if (type(artifacts) is not dict or not all(type(k) is str for k in artifacts)
+            or not all(type(v) is _ORIG_ARTIFACT for v in artifacts.values())
+            or type(log_entries) is not _ORIG_AUDIT_LOG_LIST
+            or type(state["_events"]) is not list
+            or type(state["_retired_decision_seals"]) is not set
+            or type(state["_graph_nonce"]) is not str
+            or any(type(state[k]) is not dict for k in (
+                "_artifact_specs", "_chain_bindings", "_version_bump_ns"
+            ))):
         raise GuidePrintSupportStepError("review_graph: MALFORMED_CONTAINERS")
+    owner = object.__getattribute__(log_entries, "__dict__")
+    if (type(owner) is not dict or not all(type(k) is str for k in owner)
+            or set(owner) != {"_owner"} or owner["_owner"] is not review_graph):
+        raise GuidePrintSupportStepError("review_graph: INVALID_LOG_OWNER")
     return {
         "attached": True,
         "mutated": False,
         "n_artifacts": int(len(artifacts)),
-        "n_log_entries": int(len(log_entries)),
+        "n_log_entries": list.__len__(log_entries),
     }
 
 
@@ -171,6 +214,10 @@ def _recompute_expected(
     thr_strut_deg: float,
     n_sleeve_keepouts: int,
     n_support_pins: int,
+    n_contacting_supports: int,
+    suction_cup_detected: Optional[bool],
+    build_min_height_mm: Optional[float],
+    build_max_height_mm: Optional[float],
     n_overhang_faces: int,
     n_unsupported_islands: int,
     unsupported_island_area_mm2: float,
@@ -192,28 +239,34 @@ def _recompute_expected(
     b_short = min(bx, by)
     g_long, g_short = horiz
     fits_xy = (g_long <= b_long + _btol(b_long)) and (g_short <= b_short + _btol(b_short))
-    fits_z = (h_max <= bz + _btol(bz)) and ((h_max - h_min) <= bz + _btol(bz))
-    fits_env = bool(fits_xy and fits_z)
+    assert build_min_height_mm is not None and build_max_height_mm is not None
+    fits_z = build_min_height_mm >= -_PLATE_CONTACT_TOL_MM and build_max_height_mm <= bz + _btol(bz)
+    attached = n_support_pins == n_contacting_supports
+    fits_env = bool(fits_xy and fits_z and attached)
 
     reasons: List[str] = []
-    if not fits_env:
+    if not (fits_xy and fits_z):
         reasons.append("BUILD_ENVELOPE_EXCEEDED")
+    if not attached:
+        reasons.append("SUPPORT_CONTACT_INVALID")
+    if suction_cup_detected:
+        reasons.append("SUCTION_CUP_CAVITY_DETECTED")
     if h_min < thr_standoff - _btol(thr_standoff):
         reasons.append("BUILD_PLATE_STANDOFF_VIOLATION")
     if n_support_pins > 0:
         assert int_clr is not None
-        if int_clr < thr_int_clr - _btol(thr_int_clr):
+        if int_clr <= thr_int_clr + _btol(thr_int_clr):
             reasons.append("SUPPORT_INTRUDES_INTAGLIO")
         if n_sleeve_keepouts > 0:
             assert slv_clr is not None
-            if slv_clr < thr_slv_clr - _btol(thr_slv_clr):
+            if slv_clr <= thr_slv_clr + _btol(thr_slv_clr):
                 reasons.append("SUPPORT_INTRUDES_SLEEVE_BORE")
     if n_unsupported_islands > 0 and (
         thr_isl_area == 0.0 or unsupported_island_area_mm2 > thr_isl_area + _btol(thr_isl_area)
     ):
         reasons.append("UNSUPPORTED_PRINT_ISLAND")
     if n_overhang_faces > 0:
-        if n_support_pins == 0:
+        if n_contacting_supports == 0:
             reasons.append("OVERHANG_SUPPORT_SPACING_EXCEEDED")
         else:
             assert ov_dist is not None
@@ -251,14 +304,14 @@ def guide_print_support_diagnostics(
             label="qc_result",
             expected_type=_QC_CLS,
         )
-    except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except _PHI_GUARD_ERROR:
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
 
     # Also invoke class-level validate (defense-in-depth; independent checks below cannot be bypassed)
     try:
         _QC_CLS.validate(qc_result)
-    except (_QC_ERR_CLS, _PHI_GUARD_ERROR, TypeError, ValueError) as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except Exception:
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
 
     clean_case_id = _guard_id(qd["case_id"], "case_id")
 
@@ -271,8 +324,8 @@ def guide_print_support_diagnostics(
             label="orientation",
             expected_type=_ORIENT_CLS,
         )
-    except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except _PHI_GUARD_ERROR:
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
     b_orig = _exact_vec3(od["build_origin_lps"], "build_origin_lps")
     b_up = _exact_vec3(od["build_up_dir_lps"], "build_up_dir_lps", unit_required=True)
     b_vol = _exact_vec3(od["build_volume_xyz_mm"], "build_volume_xyz_mm", allow_negative=False, allow_zero=False)
@@ -286,8 +339,8 @@ def guide_print_support_diagnostics(
             label="thresholds",
             expected_type=_THR_CLS,
         )
-    except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except _PHI_GUARD_ERROR:
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
     thr_ov = _exact_float(td["max_unsupported_overhang_deg"], "max_unsupported_overhang_deg", allow_zero=False, max_abs=90.0)
     if thr_ov >= 90.0:
         raise GuidePrintSupportStepError("max_unsupported_overhang_deg: MUST_BE_STRICTLY_BELOW_90")
@@ -323,6 +376,10 @@ def guide_print_support_diagnostics(
     n_int = _exact_int(qd["n_intaglio_faces"], "n_intaglio_faces", min_value=1, max_value=n_f)
     n_slv = _exact_int(qd["n_sleeve_keepouts"], "n_sleeve_keepouts", min_value=0, max_value=_MAX_KEEPOUTS)
     n_sup = _exact_int(qd["n_support_pins"], "n_support_pins", min_value=0, max_value=_MAX_SUPPORTS)
+    n_contact = _exact_int(qd["n_contacting_supports"], "n_contacting_supports", max_value=n_sup)
+    cup = qd["suction_cup_detected"]
+    build_min = qd["build_min_height_mm"]
+    build_max = qd["build_max_height_mm"]
     n_ov = _exact_int(qd["n_overhang_faces"], "n_overhang_faces", min_value=0, max_value=n_f)
     ov_area = _exact_float(qd["overhang_area_mm2"], "overhang_area_mm2", allow_zero=True)
     n_isl = _exact_int(qd["n_print_islands"], "n_print_islands", min_value=0, max_value=n_f)
@@ -337,8 +394,8 @@ def guide_print_support_diagnostics(
         raise GuidePrintSupportStepError("passed: EXPECTED_EXACT_BOOL")
     try:
         reasons = _VALIDATE_CLOSED_REASONS(qd["failure_reasons"], _ALLOWED_REASONS, field_name="failure_reasons")
-    except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except _PHI_GUARD_ERROR:
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
 
     horiz = qd["guide_horizontal_extents_mm"]
     h_min = qd["guide_min_height_mm"]
@@ -350,6 +407,8 @@ def guide_print_support_diagnostics(
     strut_deg = qd["max_support_strut_angle_deg"]
 
     if not topo_ok:
+        if n_contact or cup is not None or build_min is not None or build_max is not None:
+            raise GuidePrintSupportStepError("invalid_topology: UNEXPECTED_BUILD_METRICS")
         if any(x is not None for x in (horiz, h_min, h_max, fits_env, int_clr, slv_clr, ov_dist, strut_deg)):
             raise GuidePrintSupportStepError("invalid_topology_metrics: MUST_BE_NONE")
         if n_ov != 0 or ov_area != 0.0 or n_isl != 0 or n_un_isl != 0 or un_isl_area != 0.0:
@@ -376,6 +435,16 @@ def guide_print_support_diagnostics(
             raise GuidePrintSupportStepError("overhang_area_mm2: INCONSISTENT_WITH_OVERHANG_COUNT")
         if (n_un_isl == 0) != (un_isl_area == 0.0):
             raise GuidePrintSupportStepError("unsupported_island_area_mm2: INCONSISTENT_WITH_ISLAND_COUNT")
+        if type(cup) is not bool:
+            raise GuidePrintSupportStepError("suction_cup_detected: EXPECTED_EXACT_BOOL")
+        _exact_float(build_min, "build_min_height_mm", allow_negative=True)
+        _exact_float(build_max, "build_max_height_mm", allow_negative=True)
+        if (build_min > h_min or build_max < h_max
+                or (not n_sup and (build_min != h_min or build_max != h_max))
+                or (n_contact and build_min > _PLATE_CONTACT_TOL_MM)):
+            raise GuidePrintSupportStepError("build_heights: INCONSISTENT_EXTENTS")
+        if not n_contact and n_isl != n_un_isl:
+            raise GuidePrintSupportStepError("n_unsupported_islands: NO_CONTACTING_SUPPORTS")
         if n_sup == 0:
             if int_clr is not None or slv_clr is not None or ov_dist is not None or strut_deg is not None:
                 raise GuidePrintSupportStepError("zero_supports_metrics: MUST_BE_NONE")
@@ -386,7 +455,7 @@ def guide_print_support_diagnostics(
                     raise GuidePrintSupportStepError("min_sleeve_bore_support_clearance_mm: MUST_BE_NONE")
             else:
                 slv_clr = _exact_float(slv_clr, "min_sleeve_bore_support_clearance_mm", allow_negative=True, allow_zero=True)
-            if n_ov == 0:
+            if n_ov == 0 or n_contact == 0:
                 if ov_dist is not None:
                     raise GuidePrintSupportStepError("max_overhang_to_support_mm: MUST_BE_NONE")
             else:
@@ -407,6 +476,10 @@ def guide_print_support_diagnostics(
         thr_strut_deg=thr_ang,
         n_sleeve_keepouts=n_slv,
         n_support_pins=n_sup,
+        n_contacting_supports=n_contact,
+        suction_cup_detected=cup,
+        build_min_height_mm=build_min,
+        build_max_height_mm=build_max,
         n_overhang_faces=n_ov,
         n_unsupported_islands=n_un_isl,
         unsupported_island_area_mm2=un_isl_area,
@@ -424,6 +497,9 @@ def guide_print_support_diagnostics(
         raise GuidePrintSupportStepError("failure_reasons: INCONSISTENT_WITH_METRICS")
     if status != exp_status or passed is not exp_passed:
         raise GuidePrintSupportStepError("status: INCONSISTENT_WITH_FAILURE_REASONS")
+
+    if not _VERIFY_PROVENANCE(qd):
+        raise GuidePrintSupportStepError("INVALID_PROVENANCE")
 
     payload: Dict[str, Any] = {
         "schema": "implantvn.guide_print_support_qc.v1",
@@ -445,6 +521,7 @@ def guide_print_support_diagnostics(
             "n_intaglio_faces": n_int,
             "n_sleeve_keepouts": n_slv,
             "n_support_pins": n_sup,
+            "n_contacting_supports": n_contact,
             "n_overhang_faces": n_ov,
             "n_print_islands": n_isl,
             "n_unsupported_islands": n_un_isl,
@@ -465,6 +542,9 @@ def guide_print_support_diagnostics(
         },
         "metrics": {
             "guide_horizontal_extents_mm": horiz_out,
+            "build_min_height_mm": build_min,
+            "build_max_height_mm": build_max,
+            "suction_cup_detected": cup,
             "guide_min_height_mm": h_min,
             "guide_max_height_mm": h_max,
             "fits_build_envelope": fits_env,
@@ -481,7 +561,7 @@ def guide_print_support_diagnostics(
     try:
         _VALIDATE_CLEAN_PAYLOAD(payload)
         _JSON_DUMPS(payload, allow_nan=False, sort_keys=True)
-    except (_PHI_GUARD_ERROR, TypeError, ValueError) as exc:
-        raise GuidePrintSupportStepError(str(exc)) from None
+    except (_PHI_GUARD_ERROR, TypeError, ValueError):
+        raise GuidePrintSupportStepError("INVALID_DIAGNOSTIC_DATA") from None
 
     return payload

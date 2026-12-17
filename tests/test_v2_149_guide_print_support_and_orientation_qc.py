@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from collections import UserList, deque
 import copy
+from dataclasses import replace
 import json
 import math
 import os
 from pathlib import Path
 import sys
-from typing import Any, List, Tuple
+from typing import Any, List, Tuple, get_type_hints
 
 import numpy as np
 import pytest
@@ -35,7 +36,7 @@ from ivn.guide_print_support_qc import (  # noqa: E402
     evaluate_guide_print_support_qc,
 )
 import ivn.phi_f06_guard as phi_guard_mod  # noqa: E402
-from ivn.review import ReviewGraph  # noqa: E402
+from ivn.review import Artifact, ReviewGraph  # noqa: E402
 from ImplantVNLib.logic.guide_print_support_step import (  # noqa: E402
     GuidePrintSupportStepError,
     guide_print_support_diagnostics,
@@ -694,7 +695,7 @@ def test_09_16x_se3_1000mm_and_permutation_invariance_and_ulp_boundary() -> None
     thr_exact = GuidePrintSupportThresholds(
         max_unsupported_overhang_deg=45.0,
         min_support_spacing_for_overhang_mm=4.0,
-        min_intaglio_support_clearance_mm=3.7,
+        min_intaglio_support_clearance_mm=3.6,
         min_sleeve_bore_support_clearance_mm=1.0,
         min_build_plate_standoff_mm=5.0,
         max_unsupported_island_area_mm2=0.0,
@@ -785,11 +786,13 @@ def test_10_direction_1e200_1e320_and_strict_input_and_duplicate_id_guards() -> 
         )
 
     p_ascii = SupportPinSpec("SUP-1", (2.0, 0.0, 5.0), (2.0, 0.0, 0.0), 0.3)
-    p_nfkc = SupportPinSpec("SUP-\uff11", (6.0, 0.0, 5.0), (6.0, 0.0, 0.0), 0.3)
+    with pytest.raises(GuidePrintSupportQCError, match="FORBIDDEN_UNICODE_CATEGORY"):
+        SupportPinSpec("SUP-\uff11", (6.0, 0.0, 5.0), (6.0, 0.0, 0.0), 0.3)
+    p_folded = SupportPinSpec("sup-1", (6.0, 0.0, 5.0), (6.0, 0.0, 0.0), 0.3)
     with pytest.raises(GuidePrintSupportQCError, match="DUPLICATE_SUPPORT_ID"):
         evaluate_guide_print_support_qc(
             fx["v"], fx["f"], intaglio_face_indices=fx["intaglio"], orientation=fx["orientation"],
-            sleeve_keepouts=[], support_pins=[p_ascii, p_nfkc], thresholds=fx["thresholds"],
+            sleeve_keepouts=[], support_pins=[p_ascii, p_folded], thresholds=fx["thresholds"],
         )
 
 
@@ -904,6 +907,8 @@ def test_12_phi_dicom_f06_zero_echo_and_clean_vietnamese_and_review_graph_immuta
     assert GUIDE_PRINT_SUPPORT_FAILURE_REASONS == (
         "MESH_TOPOLOGY_INVALID",
         "BUILD_ENVELOPE_EXCEEDED",
+        "SUPPORT_CONTACT_INVALID",
+        "SUCTION_CUP_CAVITY_DETECTED",
         "BUILD_PLATE_STANDOFF_VIOLATION",
         "SUPPORT_INTRUDES_INTAGLIO",
         "SUPPORT_INTRUDES_SLEEVE_BORE",
@@ -980,7 +985,11 @@ def test_13_real_lower_and_real_upper_guide_print_support_smoke_and_se3(case_key
     )
     assert res.status == "PASS"
     assert res.guide_min_height_mm == pytest.approx(5.0, abs=1e-11)
-    diag = guide_print_support_diagnostics(res, case_tag=f"guide_{case_key}")
+    graph = ReviewGraph()
+    before = copy.deepcopy(vars(graph))
+    diag = guide_print_support_diagnostics(res, case_tag=f"guide_{case_key}", review_graph=graph)
+    assert diag["review_graph"]["attached"] and not diag["review_graph"]["mutated"]
+    assert vars(graph) == before and graph.log._owner is graph
     assert diag["status"] == "PASS" and diag["phi_free"] is True
 
     # Co-transform by SE(3) + 1000 mm -> exact invariance
@@ -999,3 +1008,275 @@ def test_13_real_lower_and_real_upper_guide_print_support_smoke_and_se3(case_key
     assert res_se3.min_intaglio_support_clearance_mm == pytest.approx(res.min_intaglio_support_clearance_mm, abs=1e-11)
     assert res_se3.min_sleeve_bore_support_clearance_mm == pytest.approx(res.min_sleeve_bore_support_clearance_mm, abs=1e-11)
     assert res_se3.guide_horizontal_extents_mm == pytest.approx(res.guide_horizontal_extents_mm, abs=1e-11)
+
+
+# AUDIT-V2149 regressions. All box coordinates and thresholds are in mm.
+def _evaluate(fx, **overrides):
+    kwargs = dict(intaglio_face_indices=fx["intaglio"], orientation=fx["orientation"],
+                  sleeve_keepouts=fx["sleeves"], support_pins=fx["supports"], thresholds=fx["thresholds"])
+    kwargs.update(overrides)
+    return evaluate_guide_print_support_qc(fx["v"], fx["f"], **kwargs)
+
+
+def _box_fixture(x=10, y=2, spacing=5):
+    fx = _make_tilted_45_passing_fixture()
+    fx["v"], fx["f"] = _make_box((0, 0, 5), (x, y, 9))
+    fx["sleeves"] = []
+    fx["supports"] = [_pin(0, 0), _pin(9, 0)]
+    fx["thresholds"] = GuidePrintSupportThresholds(45, spacing, 0, 0, 3, 0, 30)
+    return fx
+
+
+def _pin(x, y, tip=5, base=0, radius=0.3):
+    return SupportPinSpec(f"Pin-{x}", (x, y, tip), (x, y, base), radius)
+
+
+def test_review_graph_raw_state_no_descriptor_or_key_callbacks(monkeypatch):
+    result = _evaluate(_make_tilted_45_passing_fixture())
+    assert guide_print_support_diagnostics(result)["review_graph"] == {"attached": False, "mutated": False}
+    graph = ReviewGraph()
+    graph.add(Artifact("guide", "mesh"))
+    get_type_hints(type(graph))
+    get_type_hints(type(graph.log))
+    before = copy.deepcopy(vars(graph))
+    counts = guide_print_support_diagnostics(result, review_graph=graph)["review_graph"]
+    assert counts["n_artifacts"] == 1 and counts["n_log_entries"] == len(graph.log)
+    assert vars(graph) == before
+    log_cls = type(graph.log)
+    calls = []
+
+    def trap(*args):
+        calls.append(True)
+        return []
+
+    class Key(str):
+        __hash__ = str.__hash__
+        __eq__ = trap
+
+    def reject(g):
+        with pytest.raises(GuidePrintSupportStepError):
+            guide_print_support_diagnostics(result, review_graph=g)
+        assert not calls
+
+    for cls, key in [(ReviewGraph, "log"), (ReviewGraph, "a"), (ReviewGraph, "_events"),
+                     (log_cls, "_owner"), (log_cls, "injected")]:
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, key, property(trap), raising=False)
+            reject(graph)
+    with monkeypatch.context() as patch:
+        patch.setattr(ReviewGraph, "log", property(lambda g: vars(g)["_log_entries"]))
+        reject(graph)
+    for key, value in [("_log_entries", []), ("_log_entries", ReviewGraph().log), ("_events", ())]:
+        g = ReviewGraph()
+        vars(g)[key] = value
+        reject(g)
+    g = ReviewGraph()
+    g.a[Key("foo")] = object()
+    reject(g)
+    g = ReviewGraph()
+    g.__dict__ = {Key(k): v for k, v in vars(g).items()}
+    reject(g)
+    legacy = ReviewGraph.__new__(ReviewGraph)
+    vars(legacy).update(a={}, log=[])
+    reject(legacy)
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        reject(legacy)
+        reject(graph)
+
+
+@pytest.mark.parametrize("tip,base", [(3, 0), (5, 3), (5, -100)])
+def test_disconnected_pin_does_not_anchor_ridge(tip, base):
+    result = _evaluate(_make_tilted_45_passing_fixture(), support_pins=[_pin(2, 0, tip, base)])
+    assert result.n_contacting_supports == 0
+    assert result.n_unsupported_islands == 1
+    assert not result.fits_build_envelope
+    assert {"SUPPORT_CONTACT_INVALID", "UNSUPPORTED_PRINT_ISLAND"} <= set(result.failure_reasons)
+    assert guide_print_support_diagnostics(result)["status"] == "FAIL"
+
+
+def test_pin_endpoints_and_radii_in_envelope_and_only_contacting_tips_in_spacing():
+    fx = _box_fixture()
+    ref = _evaluate(fx)
+    far = _evaluate(fx, support_pins=fx["supports"] + [_pin(300, 300)])
+    assert not far.fits_build_envelope and "BUILD_ENVELOPE_EXCEEDED" in far.failure_reasons
+    assert far.n_contacting_supports == len(fx["supports"])
+    disconnected = _evaluate(fx, support_pins=fx["supports"] + [_pin(4, 1, tip=4)])
+    assert disconnected.max_overhang_to_support_mm == ref.max_overhang_to_support_mm
+    assert disconnected.status == "FAIL"
+    narrow = replace(fx["orientation"], build_volume_xyz_mm=(10, 2, 12))
+    assert not _evaluate(fx, orientation=narrow).fits_build_envelope
+    assert _evaluate(fx, orientation=narrow, support_pins=[_pin(1, 1), _pin(9, 1)]).passed
+    tall = _evaluate(fx, support_pins=fx["supports"] + [_pin(4, 1, tip=200)])
+    assert tall.build_max_height_mm == pytest.approx(200.3)
+    assert "BUILD_ENVELOPE_EXCEEDED" in tall.failure_reasons
+
+
+def test_interior_voronoi_vertex_maximum():
+    # The largest empty circle is centered at (4, 3) inside a bottom triangle.
+    fx = _box_fixture(10, 6, 4.99)
+    fx["supports"] = [SupportPinSpec(f"Pin-{i}", (x, y, 5), (x, y, 0), 0.25)
+                      for i, (x, y) in enumerate([(0, 0), (0, 6), (8, 0), (8, 6)])]
+    result = _evaluate(fx)
+    assert result.max_overhang_to_support_mm == pytest.approx(5.0, abs=1e-12)
+    assert result.failure_reasons == ("OVERHANG_SUPPORT_SPACING_EXCEEDED",)
+
+
+def test_exact_voronoi_edge_maximum_no_se3_verdict_flips():
+    fx = _box_fixture(9.6, 7.2, 4.8)
+    fx["supports"] = [_pin(x, 3.6) for x in (0, 6.5, 9.6)]
+    ref = _evaluate(fx)
+    assert ref.failure_reasons == ("OVERHANG_SUPPORT_SPACING_EXCEEDED",)
+    assert ref.max_overhang_to_support_mm == pytest.approx(math.hypot(3.25, 3.6), abs=1e-12)
+    for seed in range(16):
+        rot, translation = _se3_1000(seed)
+        for t in (translation, 5 * translation):
+            moved = dict(fx, v=fx["v"] @ rot.T + t, f=np.roll(fx["f"], seed % 3, axis=1))
+            pins = [replace(p, tip_lps=_xf_pt(rot, t, p.tip_lps), base_lps=_xf_pt(rot, t, p.base_lps))
+                    for p in reversed(fx["supports"])]
+            orientation = BuildOrientationSpec(tuple(t), tuple(rot[:, 2]), (100, 80, 120))
+            result = _evaluate(moved, support_pins=pins, orientation=orientation)
+            assert result.failure_reasons == ref.failure_reasons
+            assert result.max_overhang_to_support_mm == pytest.approx(4.85, abs=1e-11)
+
+
+@pytest.mark.parametrize("z,margin", [(4.75, 0), (4.7500000005, 0), (4.5, 0.25)])
+def test_keepout_strict_at_contact_and_penetration(z, margin):
+    fx = _box_fixture()
+    thresholds = GuidePrintSupportThresholds(45, 5, margin, margin, 3, 0, 30)
+    result = _evaluate(fx, intaglio_face_indices=[0, 1], thresholds=thresholds,
+                       sleeve_keepouts=[SleeveKeepoutSpec("s", (0, 0, 5), (0, 0, 9), 1, 0)],
+                       support_pins=[_pin(x, 0, tip=z, radius=0.25) for x in (0, 9)])
+    assert result.min_intaglio_support_clearance_mm == pytest.approx(4.75 - z, abs=1e-12)
+    assert result.min_sleeve_bore_support_clearance_mm == pytest.approx(4.75 - z, abs=1e-12)
+    reasons = guide_print_support_diagnostics(result)["failure_reasons"]
+    assert {"SUPPORT_INTRUDES_INTAGLIO", "SUPPORT_INTRUDES_SLEEVE_BORE"} <= set(reasons)
+
+
+def test_snapshot_single_pass_pin_and_sleeve_iterables():
+    fx = _box_fixture()
+
+    def pins():
+        for p in fx["supports"]:
+            yield p
+            object.__setattr__(p, "tip_radius_mm", -2.0)
+
+    def sleeves():
+        sleeve = SleeveKeepoutSpec("s", (0, 0, 4), (0, 0, 9), 1, 0)
+        yield sleeve
+        object.__setattr__(sleeve, "entry_lps", (100.0, 100.0, 4.0))
+        object.__setattr__(sleeve, "exit_lps", (100.0, 100.0, 9.0))
+
+    result = _evaluate(fx, intaglio_face_indices=[0, 1], support_pins=pins(), sleeve_keepouts=sleeves())
+    assert result.min_intaglio_support_clearance_mm == pytest.approx(-0.3)
+    assert result.min_sleeve_bore_support_clearance_mm == pytest.approx(-1.3)
+    assert result.status == "FAIL"
+
+
+def test_upward_open_unvented_cup_and_drainage_control():
+    fx = _box_fixture(10, 10, 8)
+    rings = [(0, 10, 5), (0, 10, 10), (2, 8, 10), (2, 8, 6)]
+    fx["v"] = np.array([(x, y, z) for lo, hi, z in rings
+                        for x, y in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]], dtype=float)
+    faces = [(0, 3, 2), (0, 2, 1)]
+    for start in (0, 4, 8):
+        for i in range(4):
+            a, b = start + i, start + (i + 1) % 4
+            faces.extend([(a, b, b + 4), (a, b + 4, a + 4)])
+    fx["f"] = np.array(faces + [(12, 13, 14), (12, 14, 15)])
+    fx["supports"] = [_pin(5, 5)]
+    fx["intaglio"] = [len(faces), len(faces) + 1]
+    fx["thresholds"] = replace(fx["thresholds"], min_intaglio_support_clearance_mm=0.5)
+    result = _evaluate(fx)
+    assert result.suction_cup_detected is True
+    assert result.failure_reasons == ("SUCTION_CUP_CAVITY_DETECTED",)
+    assert guide_print_support_diagnostics(result)["status"] == "FAIL"
+    # Lower one side of the rim to the floor, opening a path to the outer edge.
+    fx["v"][[4, 5, 8, 9], 2] = 6
+    # Avoid a degenerate inner wall by moving the outlet edge away from the floor.
+    fx["v"][[8, 9], :2] = [(1, 1), (9, 1)]
+    drained = _evaluate(fx)
+    assert drained.suction_cup_detected is False and drained.passed
+
+
+def test_consistency_and_provenance_survive_disabled_validate(monkeypatch):
+    q = _evaluate(_make_tilted_45_passing_fixture())
+    impossible = dict(n_support_pins=0, n_contacting_supports=0, build_min_height_mm=q.guide_min_height_mm,
+                      min_intaglio_support_clearance_mm=None, min_sleeve_bore_support_clearance_mm=None,
+                      max_support_strut_angle_deg=None)
+    for changes in (impossible, {"case_id": "Other"}, {"n_support_pins": 3, "n_contacting_supports": 3},
+                    {"thresholds": replace(q.thresholds, min_build_plate_standoff_mm=2)}):
+        with pytest.raises(GuidePrintSupportQCError):
+            replace(q, **changes)
+        forged = copy.copy(q)
+        vars(forged).update(changes)
+        with monkeypatch.context() as patch:
+            patch.setattr(GuidePrintSupportQC, "validate", lambda self: None)
+            with pytest.raises(GuidePrintSupportStepError):
+                guide_print_support_diagnostics(forged)
+            assert guide_print_support_diagnostics(q)["passed"]
+
+
+@pytest.mark.parametrize("key", ["v", "f", "intaglio"])
+def test_reject_masked_mesh_before_conversion(key):
+    fx = _make_tilted_45_passing_fixture()
+    fx[key] = np.ma.array(fx[key], mask=True)
+    with pytest.raises(GuidePrintSupportQCError, match="MASKED_ARRAY_FORBIDDEN"):
+        _evaluate(fx)
+
+
+def test_local_glued_f06_guards_all_identifiers():
+    fx = _make_tilted_45_passing_fixture()
+    pin = replace(fx["supports"][0], support_id="Chốt dưới")
+    sleeve = replace(fx["sleeves"][0], sleeve_id="Ống trên")
+    q = _evaluate(fx, case_id="Hàm dưới: răng 46", support_pins=[pin], sleeve_keepouts=[sleeve])
+    assert guide_print_support_diagnostics(q, case_tag="Hàm trên")["passed"]
+    labels = ["sitehu", "sitehu850", "sitehu_850", "R46sitehu850", "x.a.m_850", "R46Xam850", "0x0010|0x0020"]
+    for label in labels + [f"d{i}bone" for i in range(1, 6)]:
+        for check in (lambda: _evaluate(fx, case_id=label), lambda: replace(pin, support_id=label),
+                      lambda: replace(sleeve, sleeve_id=label), lambda: guide_print_support_diagnostics(q, case_tag=label)):
+            with pytest.raises((GuidePrintSupportQCError, GuidePrintSupportStepError)) as exc:
+                check()
+            assert label not in str(exc.value)
+
+
+def test_governance_strings_and_validator_errors_zero_echo(monkeypatch):
+    token = "x.a.m_850"
+    calls = []
+
+    class Hostile(str):
+        def __ne__(self, other):
+            calls.append(True)
+            raise ValueError(str(self))
+
+        __eq__ = __ne__
+
+    q = _evaluate(_make_tilted_45_passing_fixture())
+    for field_name in ("evidence_tier", "review_mode", "status"):
+        bad = copy.copy(q)
+        object.__setattr__(bad, field_name, Hostile(token))
+        with pytest.raises(GuidePrintSupportQCError) as error:
+            bad.validate()
+        assert token not in str(error.value)
+        with pytest.raises(GuidePrintSupportStepError) as error:
+            guide_print_support_diagnostics(bad)
+        assert token not in str(error.value) and not calls
+
+    def leaking_validator(self):
+        raise ValueError(token)
+
+    monkeypatch.setattr(GuidePrintSupportQC, "validate", leaking_validator)
+    with pytest.raises(GuidePrintSupportStepError) as error:
+        guide_print_support_diagnostics(q)
+    assert token not in str(error.value)
+
+
+def test_free_yaw_plate_fit_uses_normalized_width_crossing():
+    fx = _box_fixture(10, 1)
+    fx["supports"] = [_pin(x, 0.5, radius=0.25) for x in (1, 5, 9)]
+    fx["orientation"] = replace(fx["orientation"], build_volume_xyz_mm=(8, 8, 20))
+    result = _evaluate(fx)
+    assert result.guide_horizontal_extents_mm == pytest.approx((11 / math.sqrt(2),) * 2, abs=1e-11)
+    assert result.fits_build_envelope and guide_print_support_diagnostics(result)["passed"]
+    smaller = replace(fx["orientation"], build_volume_xyz_mm=(7.77, 7.77, 20))
+    assert _evaluate(fx, orientation=smaller).failure_reasons == ("BUILD_ENVELOPE_EXCEEDED",)

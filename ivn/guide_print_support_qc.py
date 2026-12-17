@@ -11,28 +11,33 @@ Design invariants:
 - Never claims printer calibration (``printer_calibration_verified=False``) or
   L7 clinical approval (``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
   ``requires_doctor_confirmation=True``, ``phi_free=True``).
-- 100% ``SE(3) 1000 mm`` invariant (< 1e-11) & permutation invariant:
+- Rigid-motion and permutation stability:
   - Two-pass ``math.fsum`` centroid recentering + exact ``cKDTree`` Euclidean
     vertex welding (no world-axis grid rounding).
-  - Exact 2D convex-hull rotating-calipers minimum-area enclosing rectangle in
+  - Exact 2D convex-hull rotating-calipers plate-relative enclosing rectangle in
     the build-plate plane perpendicular to ``build_up_dir_lps``.
   - Exact continuous 3D segment-to-triangle distance (Möller-Trumbore piercing +
     endpoint-to-triangle + edge-to-edge) against all intaglio triangles.
   - Exact continuous 3D segment-to-finite-right-cylinder clearance against all
     sleeve keepouts.
   - Exact downward-facing overhang angle & level-set local-minimum print island
-    detection + intrinsic barycentric overhang sampling.
+    detection + triangle-clipped Voronoi overhang distances.
   - Direction normalization scale-guarded against ``1e200`` / ``1e-320``.
 - Reuses canonical zero-echo guards directly from ``ivn.phi_f06_guard`` bound
-  at module load (zero duplicated regexes; monkeypatch-resistant).
+  at module load (with local glued-label checks).
 - Python 3.9+ AST clean (``from __future__ import annotations``).
 """
 from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
-from dataclasses import dataclass, fields as _dc_fields
+from dataclasses import dataclass, field, fields as _dc_fields
+import hashlib
+import hmac
+import json
 import math
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+import os
+import re
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 import unicodedata
 
 import numpy as np
@@ -44,7 +49,6 @@ from ivn.mesh_selfint import self_intersections as _mesh_self_intersections
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
     validate_clean_identifier,
-    validate_clean_nested_payload,
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
@@ -66,7 +70,6 @@ __all__ = [
 # monkeypatching on ivn.phi_f06_guard or stdlib cannot bypass validation.
 _PHI_GUARD_ERROR = PhiF06GuardError
 _VALIDATE_CLEAN_ID = validate_clean_identifier
-_VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 _SELF_INTERSECTIONS = _mesh_self_intersections
@@ -81,6 +84,8 @@ GUIDE_PRINT_SUPPORT_ALLOWED_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL"
 GUIDE_PRINT_SUPPORT_FAILURE_REASONS: Tuple[str, ...] = (
     "MESH_TOPOLOGY_INVALID",
     "BUILD_ENVELOPE_EXCEEDED",
+    "SUPPORT_CONTACT_INVALID",
+    "SUCTION_CUP_CAVITY_DETECTED",
     "BUILD_PLATE_STANDOFF_VIOLATION",
     "SUPPORT_INTRUDES_INTAGLIO",
     "SUPPORT_INTRUDES_SLEEVE_BORE",
@@ -106,7 +111,8 @@ _PLATE_CONTACT_TOL_MM: float = 1e-6
 _MIN_COMPONENT_VOLUME_MM3: float = 1e-12
 _DEGEN_AREA_REL_TOL: float = 1e-18
 _DEGEN_EDGE_SQ_TOL: float = 1e-24
-_OVERHANG_MAX_SUBDIV_N: int = 24
+_PROVENANCE_KEY = os.urandom(32)
+_JSON_DUMPS = json.dumps
 
 _ALLOWED_NP_SCALAR_TYPES: FrozenSet[type] = frozenset(
     {
@@ -143,8 +149,10 @@ def _btol(thr: float) -> float:
 
 
 def _guard_id(value: object, field_name: str) -> str:
+    if type(value) is not str:
+        raise GuidePrintSupportQCError(f"{field_name}: EXPECTED_EXACT_STR")
     try:
-        return _VALIDATE_CLEAN_ID(
+        clean = _VALIDATE_CLEAN_ID(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -152,7 +160,15 @@ def _guard_id(value: object, field_name: str) -> str:
             allow_iso_utc=False,
         )
     except _PHI_GUARD_ERROR as exc:
-        raise GuidePrintSupportQCError(str(exc)) from None
+        code = "INVALID_IDENTIFIER"
+        if type(exc) is _PHI_GUARD_ERROR and len(exc.args) == 1 and type(exc.args[0]) is str:
+            if exc.args[0].endswith(": FORBIDDEN_UNICODE_CATEGORY"):
+                code = "FORBIDDEN_UNICODE_CATEGORY"
+        raise GuidePrintSupportQCError(f"{field_name}: {code}") from None
+    compact = "".join(c for c in _canon_id_key(clean) if c.isalnum())
+    if "sitehu" in compact or re.search(r"d[1-5]bone", compact):
+        raise GuidePrintSupportQCError(f"{field_name}: FORBIDDEN_LABEL")
+    return clean
 
 
 def _canon_id_key(clean_id: str) -> str:
@@ -285,6 +301,8 @@ def _safe_unit_vec3(value: object, name: str, *, exact_unit_tuple: bool = False)
 
 def _reject_nested_bool_or_subclass(obj: object, name: str, *, allow_float: bool) -> None:
     """Recursively reject bool/np.bool_ and numeric subclasses in non-ndarray Python containers."""
+    if isinstance(obj, np.ma.MaskedArray):
+        raise GuidePrintSupportQCError(f"{name}: MASKED_ARRAY_FORBIDDEN")
     if isinstance(obj, np.ndarray):
         if obj.dtype == np.bool_:
             raise GuidePrintSupportQCError(f"{name}: BOOL_ARRAY_FORBIDDEN")
@@ -302,6 +320,8 @@ def _reject_nested_bool_or_subclass(obj: object, name: str, *, allow_float: bool
     stack: List[object] = [obj]
     while stack:
         cur = stack.pop()
+        if isinstance(cur, np.ma.MaskedArray):
+            raise GuidePrintSupportQCError(f"{name}: MASKED_ARRAY_FORBIDDEN")
         if isinstance(cur, np.ndarray):
             if cur.dtype == np.bool_ or cur.dtype.kind not in ("iuf" if allow_float else "iu"):
                 raise GuidePrintSupportQCError(f"{name}: INVALID_ARRAY_DTYPE")
@@ -424,8 +444,8 @@ class BuildOrientationSpec:
                 label="orientation",
                 expected_type=BuildOrientationSpec,
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
         _strict_vec3(d["build_origin_lps"], "build_origin_lps", exact_tuple=True, max_abs=_MAX_ABS_COORD_MM)
         _safe_unit_vec3(d["build_up_dir_lps"], "build_up_dir_lps", exact_unit_tuple=True)
         _strict_vec3(
@@ -472,8 +492,8 @@ class SleeveKeepoutSpec:
                 label="sleeve_keepout",
                 expected_type=SleeveKeepoutSpec,
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
         _guard_id(d["sleeve_id"], "sleeve_id")
         entry = _strict_vec3(d["entry_lps"], "entry_lps", exact_tuple=True, max_abs=_MAX_ABS_COORD_MM)
         exit_p = _strict_vec3(d["exit_lps"], "exit_lps", exact_tuple=True, max_abs=_MAX_ABS_COORD_MM)
@@ -521,8 +541,8 @@ class SupportPinSpec:
                 label="support_pin",
                 expected_type=SupportPinSpec,
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
         _guard_id(d["support_id"], "support_id")
         tip = _strict_vec3(d["tip_lps"], "tip_lps", exact_tuple=True, max_abs=_MAX_ABS_COORD_MM)
         base = _strict_vec3(d["base_lps"], "base_lps", exact_tuple=True, max_abs=_MAX_ABS_COORD_MM)
@@ -607,8 +627,8 @@ class GuidePrintSupportThresholds:
                 label="thresholds",
                 expected_type=GuidePrintSupportThresholds,
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
         ov_deg = _strict_float(
             d["max_unsupported_overhang_deg"],
             "max_unsupported_overhang_deg",
@@ -673,6 +693,10 @@ def _compute_expected_outcome(
     thresholds: GuidePrintSupportThresholds,
     n_sleeve_keepouts: int,
     n_support_pins: int,
+    n_contacting_supports: int,
+    suction_cup_detected: Optional[bool],
+    build_min_height_mm: Optional[float],
+    build_max_height_mm: Optional[float],
     n_overhang_faces: int,
     n_unsupported_islands: int,
     unsupported_island_area_mm2: float,
@@ -696,28 +720,27 @@ def _compute_expected_outcome(
     b_short = min(bx, by)
     g_long, g_short = guide_horizontal_extents_mm
     fits_xy = (g_long <= b_long + _btol(b_long)) and (g_short <= b_short + _btol(b_short))
-    fits_z = (
-        (guide_max_height_mm <= bz + _btol(bz))
-        and ((guide_max_height_mm - guide_min_height_mm) <= bz + _btol(bz))
-    )
-    fits_env = bool(fits_xy and fits_z)
+    assert build_min_height_mm is not None and build_max_height_mm is not None
+    fits_z = build_min_height_mm >= -_PLATE_CONTACT_TOL_MM and build_max_height_mm <= bz + _btol(bz)
+    attached = n_support_pins == n_contacting_supports
+    fits_env = bool(fits_xy and fits_z and attached)
 
     reasons: List[str] = []
-    if not fits_env:
+    if not (fits_xy and fits_z):
         reasons.append("BUILD_ENVELOPE_EXCEEDED")
+    if not attached:
+        reasons.append("SUPPORT_CONTACT_INVALID")
+    if suction_cup_detected:
+        reasons.append("SUCTION_CUP_CAVITY_DETECTED")
     if guide_min_height_mm < thresholds.min_build_plate_standoff_mm - _btol(thresholds.min_build_plate_standoff_mm):
         reasons.append("BUILD_PLATE_STANDOFF_VIOLATION")
     if n_support_pins > 0:
         assert min_intaglio_support_clearance_mm is not None
-        if min_intaglio_support_clearance_mm < thresholds.min_intaglio_support_clearance_mm - _btol(
-            thresholds.min_intaglio_support_clearance_mm
-        ):
+        if min_intaglio_support_clearance_mm <= thresholds.min_intaglio_support_clearance_mm + _btol(thresholds.min_intaglio_support_clearance_mm):
             reasons.append("SUPPORT_INTRUDES_INTAGLIO")
         if n_sleeve_keepouts > 0:
             assert min_sleeve_bore_support_clearance_mm is not None
-            if min_sleeve_bore_support_clearance_mm < thresholds.min_sleeve_bore_support_clearance_mm - _btol(
-                thresholds.min_sleeve_bore_support_clearance_mm
-            ):
+            if min_sleeve_bore_support_clearance_mm <= thresholds.min_sleeve_bore_support_clearance_mm + _btol(thresholds.min_sleeve_bore_support_clearance_mm):
                 reasons.append("SUPPORT_INTRUDES_SLEEVE_BORE")
     if n_unsupported_islands > 0 and (
         thresholds.max_unsupported_island_area_mm2 == 0.0
@@ -726,7 +749,7 @@ def _compute_expected_outcome(
     ):
         reasons.append("UNSUPPORTED_PRINT_ISLAND")
     if n_overhang_faces > 0:
-        if n_support_pins == 0:
+        if n_contacting_supports == 0:
             reasons.append("OVERHANG_SUPPORT_SPACING_EXCEEDED")
         else:
             assert max_overhang_to_support_mm is not None
@@ -747,7 +770,12 @@ def _compute_expected_outcome(
 
 @dataclass(frozen=True)
 class GuidePrintSupportQC:
-    """Tamper-evident SLA/DLP surgical guide build-orientation & support-pin QC result."""
+    """Process-bound SLA/DLP build-orientation and support-pin QC result.
+
+    Horizontal extents describe the complete guide and supports at the
+    best-fitting yaw. Guide heights exclude pins for the standoff test.
+    A cup flag indicates a geometric drainage risk, not a force estimate.
+    """
 
     case_id: str
     orientation: BuildOrientationSpec
@@ -758,6 +786,10 @@ class GuidePrintSupportQC:
     n_intaglio_faces: int
     n_sleeve_keepouts: int
     n_support_pins: int
+    n_contacting_supports: int
+    suction_cup_detected: Optional[bool]
+    build_min_height_mm: Optional[float]
+    build_max_height_mm: Optional[float]
     n_overhang_faces: int
     overhang_area_mm2: float
     n_print_islands: int
@@ -774,6 +806,8 @@ class GuidePrintSupportQC:
     status: str
     passed: bool
     failure_reasons: Tuple[str, ...]
+    _input_digest: str = field(repr=False)
+    _provenance_seal: str = field(repr=False)
     evidence_tier: str = "ESTIMATED"
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
@@ -791,8 +825,8 @@ class GuidePrintSupportQC:
                 label="guide_print_support_qc",
                 expected_type=GuidePrintSupportQC,
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
 
         _guard_id(d["case_id"], "case_id")
 
@@ -815,6 +849,10 @@ class GuidePrintSupportQC:
         n_int = _strict_int(d["n_intaglio_faces"], "n_intaglio_faces", exact_int=True, min_value=1, max_value=n_f)
         n_slv = _strict_int(d["n_sleeve_keepouts"], "n_sleeve_keepouts", exact_int=True, min_value=0, max_value=_MAX_KEEPOUTS)
         n_sup = _strict_int(d["n_support_pins"], "n_support_pins", exact_int=True, min_value=0, max_value=_MAX_SUPPORTS)
+        n_contact = _strict_int(d["n_contacting_supports"], "n_contacting_supports", exact_int=True, max_value=n_sup)
+        cup = d["suction_cup_detected"]
+        build_min = d["build_min_height_mm"]
+        build_max = d["build_max_height_mm"]
         n_ov = _strict_int(d["n_overhang_faces"], "n_overhang_faces", exact_int=True, min_value=0, max_value=n_f)
         ov_area = _strict_float(d["overhang_area_mm2"], "overhang_area_mm2", exact_float=True, allow_negative=False, allow_zero=True)
         n_isl = _strict_int(d["n_print_islands"], "n_print_islands", exact_int=True, min_value=0, max_value=n_f)
@@ -824,9 +862,9 @@ class GuidePrintSupportQC:
         )
 
         # Governance fields (tamper-proof)
-        if d["evidence_tier"] != "ESTIMATED" or type(d["evidence_tier"]) is not str:
+        if type(d["evidence_tier"]) is not str or d["evidence_tier"] != "ESTIMATED":
             raise GuidePrintSupportQCError("evidence_tier: MUST_BE_ESTIMATED")
-        if d["review_mode"] != "draft_ai" or type(d["review_mode"]) is not str:
+        if type(d["review_mode"]) is not str or d["review_mode"] != "draft_ai":
             raise GuidePrintSupportQCError("review_mode: MUST_BE_DRAFT_AI")
         if d["requires_doctor_confirmation"] is not True or type(d["requires_doctor_confirmation"]) is not bool:
             raise GuidePrintSupportQCError("requires_doctor_confirmation: MUST_BE_TRUE")
@@ -847,8 +885,8 @@ class GuidePrintSupportQC:
                 GUIDE_PRINT_SUPPORT_FAILURE_REASON_SET,
                 field_name="failure_reasons",
             )
-        except _PHI_GUARD_ERROR as exc:
-            raise GuidePrintSupportQCError(str(exc)) from None
+        except _PHI_GUARD_ERROR:
+            raise GuidePrintSupportQCError("INVALID_QC_FIELDS") from None
 
         horiz = d["guide_horizontal_extents_mm"]
         h_min = d["guide_min_height_mm"]
@@ -860,6 +898,8 @@ class GuidePrintSupportQC:
         st_ang = d["max_support_strut_angle_deg"]
 
         if not topo_ok:
+            if n_contact or cup is not None or build_min is not None or build_max is not None:
+                raise GuidePrintSupportQCError("invalid_topology: UNEXPECTED_BUILD_METRICS")
             if any(
                 x is not None
                 for x in (horiz, h_min, h_max, fits_env, int_clr, slv_clr, ov_dist, st_ang)
@@ -887,6 +927,16 @@ class GuidePrintSupportQC:
             if (n_un_isl == 0) != (un_isl_area == 0.0):
                 raise GuidePrintSupportQCError("unsupported_island_area_mm2: INCONSISTENT_WITH_ISLAND_COUNT")
 
+            if type(cup) is not bool:
+                raise GuidePrintSupportQCError("suction_cup_detected: EXPECTED_EXACT_BOOL")
+            _strict_float(build_min, "build_min_height_mm", exact_float=True, allow_negative=True)
+            _strict_float(build_max, "build_max_height_mm", exact_float=True, allow_negative=True)
+            if (build_min > h_min or build_max < h_max
+                    or (not n_sup and (build_min != h_min or build_max != h_max))
+                    or (n_contact and build_min > _PLATE_CONTACT_TOL_MM)):
+                raise GuidePrintSupportQCError("build_heights: INCONSISTENT_EXTENTS")
+            if not n_contact and n_isl != n_un_isl:
+                raise GuidePrintSupportQCError("n_unsupported_islands: NO_CONTACTING_SUPPORTS")
             if n_sup == 0:
                 if int_clr is not None or slv_clr is not None or ov_dist is not None or st_ang is not None:
                     raise GuidePrintSupportQCError("zero_supports_metrics: MUST_BE_NONE")
@@ -899,7 +949,7 @@ class GuidePrintSupportQC:
                     _strict_float(
                         slv_clr, "min_sleeve_bore_support_clearance_mm", exact_float=True, allow_negative=True, allow_zero=True
                     )
-                if n_ov == 0:
+                if n_ov == 0 or n_contact == 0:
                     if ov_dist is not None:
                         raise GuidePrintSupportQCError("max_overhang_to_support_mm: MUST_BE_NONE_WHEN_NO_OVERHANGS")
                 else:
@@ -914,6 +964,10 @@ class GuidePrintSupportQC:
             thresholds=thr,
             n_sleeve_keepouts=n_slv,
             n_support_pins=n_sup,
+            n_contacting_supports=n_contact,
+            suction_cup_detected=cup,
+            build_min_height_mm=build_min,
+            build_max_height_mm=build_max,
             n_overhang_faces=n_ov,
             n_unsupported_islands=n_un_isl,
             unsupported_island_area_mm2=un_isl_area,
@@ -931,6 +985,34 @@ class GuidePrintSupportQC:
             raise GuidePrintSupportQCError("failure_reasons: INCONSISTENT_WITH_METRICS")
         if status != exp_status or passed is not exp_passed:
             raise GuidePrintSupportQCError("status: INCONSISTENT_WITH_FAILURE_REASONS")
+
+        if not _verify_provenance(d):
+            raise GuidePrintSupportQCError("INVALID_PROVENANCE")
+
+
+def _seal_result(data: Dict[str, Any]) -> str:
+    payload = {k: v for k, v in data.items() if k != "_provenance_seal"}
+    for key in ("orientation", "thresholds"):
+        payload[key] = object.__getattribute__(payload[key], "__dict__")
+    encoded = _JSON_DUMPS(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+    return hmac.new(_PROVENANCE_KEY, encoded, "sha256").hexdigest()
+
+
+def _verify_provenance(data: Dict[str, Any]) -> bool:
+    # Only called after strict validation of all public fields and nested specs.
+    for key in ("_input_digest", "_provenance_seal"):
+        if type(data[key]) is not str or not re.fullmatch("[a-f0-9]{64}", data[key]):
+            return False
+    return hmac.compare_digest(data["_provenance_seal"], _seal_result(data))
+
+
+def _evaluated_result(**data: Any) -> GuidePrintSupportQC:
+    # Bind the immutable result, including governance defaults, to this process
+    # and the exact evaluated geometry. Neither seal nor digest goes to the UI.
+    for f in _dc_fields(GuidePrintSupportQC):
+        if f.name not in data and f.name != "_provenance_seal":
+            data[f.name] = f.default
+    return GuidePrintSupportQC(**data, _provenance_seal=_seal_result(data))
 
 
 _ORIENTATION_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(BuildOrientationSpec))
@@ -1183,42 +1265,78 @@ def _validate_closed_guide_topology(
     return True, unit_normals, areas
 
 
-def _min_area_bounding_rect_2d(pts_2d: np.ndarray) -> Tuple[float, float]:
-    """Exact SE(3)-invariant minimum-area enclosing rectangle ``(long_mm, short_mm)`` via 2D hull."""
-    if pts_2d.shape[0] < 2:
-        return (0.0, 0.0)
-    c2 = np.array([_FSUM(pts_2d[:, 0].tolist()) / pts_2d.shape[0], _FSUM(pts_2d[:, 1].tolist()) / pts_2d.shape[0]], dtype=np.float64)
-    p = pts_2d - c2[None, :]
-    try:
-        hull = ConvexHull(p)
-        hv = p[hull.vertices]
-    except (QhullError, ValueError):
-        hv = p
-    m = int(hv.shape[0])
-    if m < 2:
-        return (0.0, 0.0)
+def _caliper_events(xy: np.ndarray, radii: np.ndarray) -> List[float]:
+    """Outward normals where the extreme point of the convex hull of disks changes."""
+    # For active disk i, disk j starts beating it when (p_j-p_i).u = r_i-r_j
+    # with positive angular derivative. Skip concentric and contained pairs.
+    events = [0.0, math.pi / 2]
+    angle = 0.0
+    while angle < math.tau:
+        u = np.array([math.cos(angle), math.sin(angle)])
+        scores = xy @ u + radii
+        tied = np.flatnonzero(scores >= scores.max() - 1e-11)
+        i = tied[np.argmax(xy[tied] @ np.array([-u[1], u[0]]))]
+        delta = xy - xy[i]
+        lengths = np.hypot(delta[:, 0], delta[:, 1])
+        dr = radii[i] - radii
+        crossing = lengths > np.abs(dr)
+        roots = (np.arctan2(delta[crossing, 1], delta[crossing, 0])
+                 - np.arccos(dr[crossing] / lengths[crossing])) % math.tau
+        later = roots[roots > angle + 1e-13]
+        if not len(later):
+            break
+        angle = float(later.min())
+        events.append(angle % (math.pi / 2))
+    return sorted(set(events))
 
-    best_area = math.inf
-    best_pair: Tuple[float, float] = (0.0, 0.0)
-    for k in range(m):
-        e = hv[(k + 1) % m] - hv[k]
-        el = _HYPOT(float(e[0]), float(e[1]))
-        if el <= 1e-15:
-            continue
-        ux, uy = float(e[0]) / el, float(e[1]) / el
-        vx, vy = -uy, ux
-        pu = hv[:, 0] * ux + hv[:, 1] * uy
-        pv = hv[:, 0] * vx + hv[:, 1] * vy
-        du = float(np.max(pu) - np.min(pu))
-        dv = float(np.max(pv) - np.min(pv))
-        area = du * dv
-        long_e, short_e = (du, dv) if du >= dv else (dv, du)
-        if area < best_area - 1e-12 * max(1.0, area) or (
-            abs(area - best_area) <= 1e-12 * max(1.0, area) and (long_e, short_e) < best_pair
-        ):
-            best_area = area
-            best_pair = (_clean_zero(long_e), _clean_zero(short_e))
-    return best_pair
+
+def _plate_extents(guide_xy: np.ndarray, pin_xy: np.ndarray, radii: np.ndarray,
+                   plate: Tuple[float, float, float]) -> Tuple[float, float]:
+    """Minimize the larger occupied plate fraction over all free yaw angles.
+
+    Between caliper events each width is A cos(t) + B sin(t) + C and
+    concave (the extreme centers have nonnegative projected separation).
+    Thus only endpoints and crossings of the two normalized widths matter.
+    """
+    try:
+        hull = guide_xy[ConvexHull(guide_xy).vertices]
+    except (QhullError, ValueError):
+        hull = guide_xy
+    xy = np.vstack((hull, pin_xy))
+    r = np.concatenate((np.zeros(len(hull)), radii))
+    events = _caliper_events(xy, r)
+    best = (math.inf, math.inf, math.inf)
+
+    def widths(t: float) -> np.ndarray:
+        c, s = math.cos(t), math.sin(t)
+        return xy @ np.array([[c, -s], [s, c]])
+
+    def consider(t: float) -> None:
+        nonlocal best
+        projections = widths(t)
+        spans = (projections + r[:, None]).max(axis=0) + (r[:, None] - projections).max(axis=0)
+        long, short = sorted(map(float, spans), reverse=True)
+        ratio = max(long / max(plate[:2]), short / min(plate[:2]))
+        best = min(best, (ratio, long, short))
+
+    for start, end in zip(events, events[1:]):
+        consider(start)
+        projections = widths((start + end) / 2)
+        hi = (projections + r[:, None]).argmax(axis=0)
+        lo = (r[:, None] - projections).argmax(axis=0)
+        dx, dy = xy[hi] - xy[lo]
+        offsets = r[hi] + r[lo]
+        for bx, by in (plate[:2], plate[1::-1]):
+            a, b = by * dx - bx * np.array([dy[1], -dy[0]])
+            c = by * offsets[0] - bx * offsets[1]
+            length = _HYPOT(a, b)
+            if length > 0 and abs(c) <= length:
+                phase = _ATAN2(b, a)
+                half = math.acos(-c / length)
+                for root in ((phase + half) % math.tau, (phase - half) % math.tau):
+                    if start < root < end:
+                        consider(root)
+    return best[1], best[2]
 
 
 # =============================================================================
@@ -1507,6 +1625,47 @@ def _segment_to_finite_cylinder_signed_dist(
 # =============================================================================
 
 
+def _worst_tip_distance(triangle: np.ndarray, tree: cKDTree) -> float:
+    """Exact maximum of nearest-tip distance on one closed triangle.
+
+    Clip each tip's 3D Voronoi cell to the triangle. Within a cell the
+    distance is convex, so a maximum occurs at a clipped polygon vertex.
+    """
+    distances, nearest = tree.query(triangle)
+    worst = float(max(distances))
+    if np.all(nearest == nearest[0]):
+        return worst
+    center = triangle.mean(axis=0)
+    radius = float(np.linalg.norm(triangle - center, axis=1).max())
+    # A site farther than d(center) + 2R cannot win anywhere on the face.
+    candidates = tree.query_ball_point(center, tree.query(center)[0] + 2 * radius + 1e-10)
+    sites = tree.data[candidates]
+    for site in sites:
+        # Signed bisector tests are affine along every polygon edge.
+        poly = triangle
+        directions = sites - site
+        offsets = np.einsum("ij,ij->i", directions, directions) / 2
+        side = directions @ (triangle - site).T - offsets[:, None]
+        if np.any(side.min(axis=1) > 0):
+            continue
+        for j in np.flatnonzero(side.max(axis=1) > 0):
+            signed = (poly - site) @ directions[j] - offsets[j]
+            clipped = []
+            for i, value in enumerate(signed):
+                prev = signed[i - 1]
+                if (prev > 0) != (value > 0):
+                    clipped.append(poly[i - 1] + (poly[i] - poly[i - 1]) * (prev / (prev - value)))
+                if value <= 0:
+                    clipped.append(poly[i])
+            if not clipped:
+                poly = None
+                break
+            poly = np.asarray(clipped)
+        if poly is not None:
+            worst = max(worst, float(tree.query(poly)[0].max()))
+    return worst
+
+
 def _detect_overhangs_and_islands(
     v_rel: np.ndarray,
     faces: np.ndarray,
@@ -1516,8 +1675,9 @@ def _detect_overhangs_and_islands(
     origin_rel: np.ndarray,
     scale: float,
     support_tips_rel: np.ndarray,
+    tip_radii: np.ndarray,
     thresholds: GuidePrintSupportThresholds,
-) -> Tuple[int, float, int, int, float, Optional[float]]:
+) -> Tuple[int, float, int, int, float, Optional[float], bool]:
     """Detect downward overhang triangles, local-minimum print islands, and worst overhang spacing."""
     n_v = int(v_rel.shape[0])
     n_f = int(faces.shape[0])
@@ -1593,8 +1753,7 @@ def _detect_overhangs_and_islands(
 
     # Identify local-minimum print islands (raised off build plate > _PLATE_CONTACT_TOL_MM)
     min_lvl_ids = np.flatnonzero(~has_lower)
-    spacing_thr = thresholds.min_support_spacing_for_overhang_mm
-    spacing_lim = spacing_thr + _btol(spacing_thr)
+    cup_detected = False
     has_supports = support_tips_rel.shape[0] > 0
     tip_tree = cKDTree(support_tips_rel) if has_supports else None
 
@@ -1614,17 +1773,16 @@ def _detect_overhangs_and_islands(
             continue
         v_arr = np.asarray(vids, dtype=np.int64)
         z_basin = float(np.min(z_v[v_arr]))
-        # Basin resting directly flush on build plate (z ~ 0) is supported by the plate itself
-        if abs(z_basin) <= _PLATE_CONTACT_TOL_MM:
-            continue
-
-        # Collect downward-facing faces incident to the local-minimum basin
-        down_faces: set[int] = set()
-        for vid in vids:
-            for fid in vert_to_faces[vid]:
-                if float(dot_down[fid]) > 1e-6:
-                    down_faces.add(fid)
+        # A raised rim blocks drainage when a local minimum of the surface
+        # faces upward into free space. A level path to a drain would join
+        # this component to a lower edge and exclude it from min_lvl_ids.
+        incident = {fid for vid in vids for fid in vert_to_faces[vid]}
+        down_faces = {fid for fid in incident if dot_down[fid] > 1e-9}
         if not down_faces:
+            if any(dot_down[fid] < -1e-9 for fid in incident):
+                cup_detected = True
+            continue
+        if abs(z_basin) <= _PLATE_CONTACT_TOL_MM:
             continue
 
         # Expand through edge-adjacent overhang faces belonging to the same basin
@@ -1638,40 +1796,27 @@ def _detect_overhangs_and_islands(
                     queue.append(nb)
 
         n_islands += 1
-        # Check if the local-minimum basin itself is supported within spacing_lim
-        if tip_tree is None:
-            is_supported = False
-        else:
-            d_basin, _ = tip_tree.query(v_rel[v_arr], k=1)
-            min_d_basin = float(np.min(d_basin))
-            # Check horizontal lowest ridge edges on the basin (handles support hitting edge midpoint)
-            if eq_e.shape[0] > 0:
-                b_edges = eq_e[(lvl_labels[eq_e[:, 0]] == lid) & (lvl_labels[eq_e[:, 1]] == lid)]
-                if b_edges.shape[0] > 0:
-                    ea_b = v_rel[b_edges[:, 0]]
-                    eb_b = v_rel[b_edges[:, 1]]
-                    ab_b = eb_b - ea_b
-                    ab_l2 = np.einsum("ij,ij->i", ab_b, ab_b)
-                    safe_l2 = np.where(ab_l2 > 0.0, ab_l2, 1.0)
-                    for p_tip in support_tips_rel:
-                        w_p = p_tip[None, :] - ea_b
-                        t_p = np.where(ab_l2 > 0.0, np.clip(np.einsum("ij,ij->i", w_p, ab_b) / safe_l2, 0.0, 1.0), 0.0)
-                        diff_p = w_p - t_p[:, None] * ab_b
-                        d_ed = float(np.sqrt(max(float(np.min(np.einsum("ij,ij->i", diff_p, diff_p))), 0.0)))
-                        if d_ed < min_d_basin:
-                            min_d_basin = d_ed
-            # Also check flat-bottom triangles on the basin (handles support hitting center of flat face)
-            basin_flat_faces = [
-                fid for fid in down_faces if all(int(lvl_labels[int(faces[fid, k])]) == lid for k in range(3))
-            ]
-            if basin_flat_faces:
-                bf = np.asarray(basin_flat_faces, dtype=np.int64)
-                fv0, fv1, fv2 = v_rel[faces[bf, 0]], v_rel[faces[bf, 1]], v_rel[faces[bf, 2]]
-                for p_tip in support_tips_rel:
-                    d_ft = float(np.min(_point_to_triangles_dist_vec(p_tip, fv0, fv1, fv2)))
-                    if d_ft < min_d_basin:
-                        min_d_basin = d_ft
-            is_supported = min_d_basin <= spacing_lim
+        # Contact must reach this particular minimum (point, ridge or
+        # flat patch). Nearby tips on a different island do not anchor it.
+        edges = eq_e[lvl_labels[eq_e[:, 0]] == lid]
+        flat = [fid for fid in down_faces if np.all(lvl_labels[faces[fid]] == lid)]
+        is_supported = False
+        for tip, radius in zip(support_tips_rel, tip_radii):
+            limit = radius + _PLATE_CONTACT_TOL_MM
+            if np.min(np.linalg.norm(v_rel[v_arr] - tip, axis=1)) <= limit:
+                is_supported = True
+                break
+            if len(edges):
+                a, b = v_rel[edges.T]
+                ab = b - a
+                t = np.einsum("ij,ij->i", tip - a, ab) / np.einsum("ij,ij->i", ab, ab)
+                closest = a + np.clip(t, 0, 1)[:, None] * ab
+                if np.min(np.linalg.norm(closest - tip, axis=1)) <= limit:
+                    is_supported = True
+                    break
+            if flat and np.min(_point_to_triangles_dist_vec(tip, *v_rel[faces[flat].T])) <= limit:
+                is_supported = True
+                break
 
         if not is_supported:
             n_unsup_islands += 1
@@ -1683,47 +1828,28 @@ def _detect_overhangs_and_islands(
         else 0.0
     )
 
-    # Worst-case overhang-to-nearest-support-tip distance via intrinsic barycentric grid
-    max_ov_dist: Optional[float]
-    if n_ov == 0 or not has_supports:
-        max_ov_dist = None
-    else:
-        assert tip_tree is not None
-        ov_ids = np.flatnonzero(ov_mask)
-        worst_d = 0.0
-        target_step = max(0.25 * spacing_thr, 1e-3)
-        for fid in ov_ids.tolist():
-            a, b, c = v_rel[faces[fid, 0]], v_rel[faces[fid, 1]], v_rel[faces[fid, 2]]
-            e_max = max(
-                float(np.linalg.norm(b - a)),
-                float(np.linalg.norm(c - b)),
-                float(np.linalg.norm(a - c)),
-            )
-            k_sub = min(_OVERHANG_MAX_SUBDIV_N, max(2, int(math.ceil(e_max / target_step))))
-            if k_sub % 2 == 1:
-                k_sub += 1
-            # Intrinsic barycentric lattice (100% SE(3)-invariant & permutation-safe)
-            pts_list: List[np.ndarray] = [(a + b + c) / 3.0]
-            inv_k = 1.0 / float(k_sub)
-            for i_b in range(k_sub + 1):
-                u_b = float(i_b) * inv_k
-                for j_b in range(k_sub + 1 - i_b):
-                    v_b = float(j_b) * inv_k
-                    w_b = 1.0 - u_b - v_b
-                    pts_list.append(w_b * a + u_b * b + v_b * c)
-            sample_arr = np.asarray(pts_list, dtype=np.float64)
-            dists, _ = tip_tree.query(sample_arr, k=1)
-            d_max = float(np.max(dists))
-            if d_max > worst_d:
-                worst_d = d_max
-        max_ov_dist = _clean_zero(worst_d)
+    max_ov_dist = None
+    if n_ov and tip_tree is not None:
+        max_ov_dist = max(_worst_tip_distance(v_rel[face], tip_tree) for face in faces[ov_mask])
 
-    return n_ov, ov_area, n_islands, n_unsup_islands, unsup_island_area, max_ov_dist
+    return n_ov, ov_area, n_islands, n_unsup_islands, unsup_island_area, max_ov_dist, cup_detected
 
 
 # =============================================================================
 # Public QC evaluator
 # =============================================================================
+
+
+def _snapshot_spec(item: Any, cls: type, fields: FrozenSet[str]) -> Any:
+    """Detach immutable scalar and tuple values before resuming an iterable."""
+    try:
+        raw = _VALIDATE_STRICT_DC(item, fields, label="spec", expected_type=cls)
+    except _PHI_GUARD_ERROR:
+        raise GuidePrintSupportQCError("INVALID_SPEC_FIELDS") from None
+    snapshot = object.__new__(cls)
+    vars(snapshot).update(raw)
+    cls.validate(snapshot)
+    return snapshot
 
 
 def evaluate_guide_print_support_qc(
@@ -1732,8 +1858,8 @@ def evaluate_guide_print_support_qc(
     *,
     intaglio_face_indices: Sequence[int],
     orientation: BuildOrientationSpec,
-    sleeve_keepouts: Sequence[SleeveKeepoutSpec],
-    support_pins: Sequence[SupportPinSpec],
+    sleeve_keepouts: Iterable[SleeveKeepoutSpec],
+    support_pins: Iterable[SupportPinSpec],
     thresholds: GuidePrintSupportThresholds,
     case_id: str = "PRT-46",
 ) -> GuidePrintSupportQC:
@@ -1750,11 +1876,11 @@ def evaluate_guide_print_support_qc(
 
     if type(orientation) is not BuildOrientationSpec:
         raise GuidePrintSupportQCError("orientation: EXPECTED_EXACT_BUILD_ORIENTATION_SPEC")
-    BuildOrientationSpec.validate(orientation)
+    orientation = _snapshot_spec(orientation, BuildOrientationSpec, _ORIENTATION_FIELDS)
 
     if type(thresholds) is not GuidePrintSupportThresholds:
         raise GuidePrintSupportQCError("thresholds: EXPECTED_EXACT_THRESHOLDS")
-    GuidePrintSupportThresholds.validate(thresholds)
+    thresholds = _snapshot_spec(thresholds, GuidePrintSupportThresholds, _THRESHOLD_FIELDS)
 
     # Validate sleeve_keepouts sequence & NFC/NFD/NFKC canonical uniqueness
     if isinstance(sleeve_keepouts, (str, bytes, bytearray, _AbcMapping)) or not isinstance(sleeve_keepouts, _AbcIterable):
@@ -1766,7 +1892,7 @@ def evaluate_guide_print_support_qc(
             raise GuidePrintSupportQCError("sleeve_keepouts: MAX_KEEPOUTS_EXCEEDED")
         if type(item) is not SleeveKeepoutSpec:
             raise GuidePrintSupportQCError("sleeve_keepouts: EXPECTED_EXACT_SLEEVE_KEEPOUT_SPEC")
-        SleeveKeepoutSpec.validate(item)
+        item = _snapshot_spec(item, SleeveKeepoutSpec, _SLEEVE_FIELDS)
         ck = _canon_id_key(item.sleeve_id)
         if ck in seen_sleeves:
             raise GuidePrintSupportQCError("sleeve_keepouts: DUPLICATE_SLEEVE_ID")
@@ -1783,7 +1909,7 @@ def evaluate_guide_print_support_qc(
             raise GuidePrintSupportQCError("support_pins: MAX_SUPPORTS_EXCEEDED")
         if type(item) is not SupportPinSpec:
             raise GuidePrintSupportQCError("support_pins: EXPECTED_EXACT_SUPPORT_PIN_SPEC")
-        SupportPinSpec.validate(item)
+        item = _snapshot_spec(item, SupportPinSpec, _SUPPORT_FIELDS)
         ck = _canon_id_key(item.support_id)
         if ck in seen_supports:
             raise GuidePrintSupportQCError("support_pins: DUPLICATE_SUPPORT_ID")
@@ -1807,8 +1933,16 @@ def evaluate_guide_print_support_qc(
     n_slv = len(keepouts_list)
     n_sup = len(supports_list)
 
+    digest = hashlib.sha256()
+    for array in (verts, faces, intaglio_idx):
+        digest.update(str((array.dtype, array.shape)).encode("ascii"))
+        digest.update(np.ascontiguousarray(array))
+    for specs in (keepouts_list, supports_list):
+        digest.update(_JSON_DUMPS([vars(item) for item in specs], sort_keys=True, allow_nan=False).encode("utf-8"))
+
     if not topo_ok:
-        return GuidePrintSupportQC(
+        return _evaluated_result(
+            _input_digest=digest.hexdigest(),
             case_id=clean_case_id,
             orientation=orientation,
             thresholds=thresholds,
@@ -1818,6 +1952,10 @@ def evaluate_guide_print_support_qc(
             n_intaglio_faces=n_int,
             n_sleeve_keepouts=n_slv,
             n_support_pins=n_sup,
+            n_contacting_supports=0,
+            suction_cup_detected=None,
+            build_min_height_mm=None,
+            build_max_height_mm=None,
             n_overhang_faces=0,
             overhang_area_mm2=0.0,
             n_print_islands=0,
@@ -1845,8 +1983,21 @@ def evaluate_guide_print_support_qc(
     z_coords = rel_from_origin @ up
     g_min_h = _clean_zero(float(np.min(z_coords)))
     g_max_h = _clean_zero(float(np.max(z_coords)))
-    pts_2d = np.column_stack((rel_from_origin @ e1, rel_from_origin @ e2))
-    g_horiz = _min_area_bounding_rect_2d(pts_2d)
+    # The projected strut is a capsule, i.e. the hull of its endpoint disks.
+    # Its base is cut flat on the plate. Keep guide-only standoff separate.
+    basis = np.column_stack((e1, e2))
+    radii = np.array([p.tip_radius_mm for p in supports_list])
+    endpoints = np.array([(p.tip_lps, p.base_lps) for p in supports_list]).reshape(-1, 2, 3) - centroid
+    g_horiz = _plate_extents(v_welded @ basis, endpoints.reshape(-1, 3) @ basis,
+                             radii.repeat(2), orientation.build_volume_xyz_mm)
+    build_min, build_max = g_min_h, g_max_h
+    contacting = np.zeros(n_sup, dtype=bool)
+    if n_sup:
+        heights = (endpoints - origin_rel) @ up
+        build_min = min(build_min, float(heights.min()))
+        build_max = max(build_max, float(heights[:, 1].max()), float((heights[:, 0] + radii).max()))
+        downward = f_welded[unit_normals @ up < -1e-9]
+        down_tri = v_welded[downward.T]
 
     # 2. Exact continuous support-to-intaglio clearance, sleeve-bore clearance, and strut angle
     int_v0 = v_welded[f_welded[intaglio_idx, 0]]
@@ -1857,16 +2008,18 @@ def evaluate_guide_print_support_qc(
         min_int_clr = math.inf
         min_slv_clr: Optional[float] = math.inf if n_slv > 0 else None
         max_ang = 0.0
-        tips_rel = np.empty((n_sup, 3), dtype=np.float64)
+        tips_rel = endpoints[:, 0]
 
         slv_entries = [np.asarray(k.entry_lps, dtype=np.float64) - centroid for k in keepouts_list]
         slv_exits = [np.asarray(k.exit_lps, dtype=np.float64) - centroid for k in keepouts_list]
         slv_radii = [k.bore_radius_mm + k.keepout_radial_margin_mm for k in keepouts_list]
 
         for idx_s, pin in enumerate(supports_list):
-            tip_r = np.asarray(pin.tip_lps, dtype=np.float64) - centroid
-            base_r = np.asarray(pin.base_lps, dtype=np.float64) - centroid
-            tips_rel[idx_s] = tip_r
+            tip_r, base_r = endpoints[idx_s]
+            tip_z, base_z = heights[idx_s]
+            if abs(base_z) <= _PLATE_CONTACT_TOL_MM and tip_z > base_z and len(downward):
+                gap = float(_point_to_triangles_dist_vec(tip_r, *down_tri).min())
+                contacting[idx_s] = gap <= pin.tip_radius_mm + _PLATE_CONTACT_TOL_MM
 
             # Exact continuous 3D segment-to-intaglio-triangle clearance
             d_int = _segment_to_triangles_min_dist(base_r, tip_r, int_v0, int_v1, int_v2) - pin.tip_radius_mm
@@ -1899,7 +2052,8 @@ def evaluate_guide_print_support_qc(
         max_ang_out = None
 
     # 3. Overhang triangles, local-minimum print islands, and worst overhang support spacing
-    n_ov, ov_area, n_isl, n_un_isl, un_isl_area, max_ov_dist = _detect_overhangs_and_islands(
+    n_contact = int(contacting.sum())
+    n_ov, ov_area, n_isl, n_un_isl, un_isl_area, max_ov_dist, cup = _detect_overhangs_and_islands(
         v_welded,
         f_welded,
         unit_normals,
@@ -1907,7 +2061,8 @@ def evaluate_guide_print_support_qc(
         up,
         origin_rel,
         scale,
-        tips_rel,
+        tips_rel[contacting],
+        radii[contacting],
         thresholds,
     )
 
@@ -1917,6 +2072,10 @@ def evaluate_guide_print_support_qc(
         thresholds=thresholds,
         n_sleeve_keepouts=n_slv,
         n_support_pins=n_sup,
+        n_contacting_supports=n_contact,
+        suction_cup_detected=cup,
+        build_min_height_mm=build_min,
+        build_max_height_mm=build_max,
         n_overhang_faces=n_ov,
         n_unsupported_islands=n_un_isl,
         unsupported_island_area_mm2=un_isl_area,
@@ -1929,7 +2088,8 @@ def evaluate_guide_print_support_qc(
         max_support_strut_angle_deg=max_ang_out,
     )
 
-    return GuidePrintSupportQC(
+    return _evaluated_result(
+        _input_digest=digest.hexdigest(),
         case_id=clean_case_id,
         orientation=orientation,
         thresholds=thresholds,
@@ -1939,6 +2099,10 @@ def evaluate_guide_print_support_qc(
         n_intaglio_faces=n_int,
         n_sleeve_keepouts=n_slv,
         n_support_pins=n_sup,
+        n_contacting_supports=n_contact,
+        suction_cup_detected=cup,
+        build_min_height_mm=build_min,
+        build_max_height_mm=build_max,
         n_overhang_faces=n_ov,
         overhang_area_mm2=ov_area,
         n_print_islands=n_isl,
