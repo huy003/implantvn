@@ -20,6 +20,8 @@ if _SLICER_PKG not in sys.path:
     sys.path.insert(0, _SLICER_PKG)
 
 import ivn.phi_f06_guard as phi_f06_guard_mod
+from ivn import irrigation_drill_stackup_qc as core
+from ImplantVNLib.logic import irrigation_drill_stackup_step as step
 from ivn.irrigation_drill_stackup_qc import (
     IRRIGATION_STACKUP_FAILURE_REASONS,
     DrillStackupToleranceSpec,
@@ -65,6 +67,7 @@ def _passing_vent_spec(site_id: str = "IMP-46") -> SleeveIrrigationVentSpec:
         sleeve_inner_radius_mm=2.0,
         sleeve_outer_radius_mm=3.0,
         has_irrigation_vent=True,
+        vent_clear_radial_span_mm=4.0,
         vent_center_lps=(3.5, 0.0, 2.0),
         vent_width_mm=3.0,
         vent_height_mm=3.0,
@@ -76,6 +79,8 @@ def _passing_stackup_spec() -> DrillStackupToleranceSpec:
     return DrillStackupToleranceSpec(
         planned_osteotomy_depth_mm=10.0,
         drill_tip_bevel_mm=0.5,
+        drill_stop_to_tip_mm=21.5,
+        drill_key_height_mm=2.0,
         guide_seating_axial_tol_mm=0.25,
         sleeve_bonding_axial_tol_mm=0.15,
         key_and_stop_machining_tol_mm=0.10,
@@ -163,7 +168,7 @@ def test_analytical_well_vented_safe_pass_and_step_governance() -> None:
     json.dumps(diag_single, allow_nan=False, ensure_ascii=False)
 
 
-def test_all_eight_clinical_failure_modes_and_diagnostics_roundtrip() -> None:
+def test_all_clinical_failure_modes_and_diagnostics_roundtrip() -> None:
     base_vent = _passing_vent_spec()
     base_stack = _passing_stackup_spec()
     thr = _default_thresholds()
@@ -206,6 +211,8 @@ def test_all_eight_clinical_failure_modes_and_diagnostics_roundtrip() -> None:
     stack_unsafe = DrillStackupToleranceSpec(
         planned_osteotomy_depth_mm=10.0,
         drill_tip_bevel_mm=0.8,
+        drill_stop_to_tip_mm=21.8,
+        drill_key_height_mm=2.0,
         guide_seating_axial_tol_mm=0.5,
         sleeve_bonding_axial_tol_mm=0.3,
         key_and_stop_machining_tol_mm=0.2,
@@ -235,11 +242,14 @@ def test_all_eight_clinical_failure_modes_and_diagnostics_roundtrip() -> None:
         "APICAL_LATERAL_PLAY_EXCEEDED",
     ]
 
-    # Confirm all 8 canonical failure reasons were exercised and validated through diagnostics
+    short = dataclasses.replace(base_stack, drill_stop_to_tip_mm=21.0)
+    r_short = evaluate_irrigation_drill_stackup_qc(base_vent, short, thresholds=thr)
+    assert irrigation_drill_stackup_diagnostics(r_short)["all_failure_reasons"] == ["DRILL_STOP_PLAN_MISMATCH"]
+    # All canonical failure reasons were exercised and validated through diagnostics
     all_seen = set(r_miss.failure_reasons) | set(r_small.failure_reasons) | set(r_mis.failure_reasons) | set(
         r_wall.failure_reasons
     ) | set(r_ov.failure_reasons) | set(r_play.failure_reasons)
-    assert all_seen == set(IRRIGATION_STACKUP_FAILURE_REASONS)
+    assert all_seen | set(r_short.failure_reasons) == set(IRRIGATION_STACKUP_FAILURE_REASONS)
 
 
 def test_se3_1000mm_16x_invariance_and_exact_ulp_boundary_stability() -> None:
@@ -252,12 +262,15 @@ def test_se3_1000mm_16x_invariance_and_exact_ulp_boundary_stability() -> None:
         sleeve_inner_radius_mm=2.1,
         sleeve_outer_radius_mm=3.2,
         has_irrigation_vent=True,
+        vent_clear_radial_span_mm=4.0,
         vent_center_lps=(6.0, 0.4, 3.8),
         vent_width_mm=3.2,
         vent_height_mm=2.8,
         sleeve_wall_remaining_mm=1.35,
     )
-    stack = _passing_stackup_spec()
+    stack = dataclasses.replace(
+        _passing_stackup_spec(), drill_stop_to_tip_mm=math.hypot(2.7, 2.7, 8.28) + 12.5
+    )
     thr = _default_thresholds()
     ref = evaluate_irrigation_drill_stackup_qc(vent, stack, thresholds=thr, case_id="SE3-REF")
     assert ref.status == "PASS"
@@ -494,7 +507,7 @@ def test_review_graph_immutability_and_real_lower_upper_bundles() -> None:
         irrigation_drill_stackup_diagnostics([q1, q2], case_tag="PatientName=Leak", review_graph=rg)
     assert rg.a == snap_a and rg.log == snap_log
 
-    # Real clinical CBCT/IOS bundles: real_lower (mandible, drilling -Z) & real_upper (maxilla, drilling +Z)
+    # Local sample mesh centroids with synthetic vent and drill dimensions: real_lower (mandible, drilling -Z) & real_upper (maxilla, drilling +Z)
     for case_key, drill_sign in (("real_lower", -1.0), ("real_upper", 1.0)):
         bundle = get_real_bundle(case_key)
         assert len(bundle.meshes) >= 1
@@ -513,6 +526,7 @@ def test_review_graph_immutability_and_real_lower_upper_bundles() -> None:
             sleeve_inner_radius_mm=2.0,
             sleeve_outer_radius_mm=3.0,
             has_irrigation_vent=True,
+            vent_clear_radial_span_mm=4.0,
             vent_center_lps=tuple(p_vent.tolist()),
             vent_width_mm=3.0,
             vent_height_mm=3.0,
@@ -530,7 +544,223 @@ def test_review_graph_immutability_and_real_lower_upper_bundles() -> None:
         assert abs(qc_moved.apical_lateral_play_mm - qc_real.apical_lateral_play_mm) < 1.0e-11
         assert abs(qc_moved.effective_vent_open_area_mm2 - qc_real.effective_vent_open_area_mm2) < 1.0e-11
 
+        blocked = dataclasses.replace(real_vent, vent_center_lps=tuple(p_vent + 4.0 * u_drill))
+        replay = evaluate_irrigation_drill_stackup_qc(blocked, stack, thresholds=thr)
+        assert replay.status == "FAIL" and replay.effective_vent_open_area_mm2 == 0.0
+        assert irrigation_drill_stackup_diagnostics(replay, review_graph=rg)["status"] == "FAIL"
+
         diag_real = irrigation_drill_stackup_diagnostics([qc_real], case_tag=case_key, review_graph=rg)
         assert diag_real["status"] == "PASS" and diag_real["phi_free"] is True
         assert diag_real["evidence_tier"] == "ESTIMATED" and diag_real["requires_doctor_confirmation"] is True
         assert rg.a == snap_a and rg.log == snap_log
+
+
+def _qc(*, vent=None, stack=None, thresholds=None, case="IRR-46"):
+    return evaluate_irrigation_drill_stackup_qc(
+        vent or _passing_vent_spec(), stack or _passing_stackup_spec(),
+        thresholds=thresholds or _default_thresholds(), case_id=case,
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    {"vent_center_lps": (3.5, 0, -2)},
+    {"vent_center_lps": (3.5, 0, -1.5)},  # just touches crest
+    {"vent_center_lps": (3.5, 0, 5.5)},   # just touches sleeve exit
+    {"vent_center_lps": (1000, 0, 2)},
+    {"vent_center_lps": (0, 0, 2)},
+    {"vent_clear_radial_span_mm": 2.9},  # inner end 2.05 > lumen radius 2
+    {"vent_clear_radial_span_mm": 0},
+    {"vent_width_mm": 0, "vent_height_mm": 0},
+    {"vent_width_mm": 0},
+    {"vent_height_mm": 0},
+])
+def test_no_opening_fails_even_with_zero_minima(changes):
+    thresholds = dataclasses.replace(
+        _default_thresholds(), min_vent_height_mm=0, min_vent_width_mm=0,
+        min_vent_open_area_mm2=0, max_vent_axial_offset_from_crest_mm=10,
+    )
+    result = _qc(vent=dataclasses.replace(_passing_vent_spec(), **changes), thresholds=thresholds)
+    if changes.get("vent_width_mm") != 0:
+        assert result.effective_vent_height_mm == 0
+    assert result.effective_vent_open_area_mm2 == result.effective_vent_arc_deg == 0
+    assert "IRRIGATION_VENT_TOO_SMALL" in result.failure_reasons
+    assert result.status == irrigation_drill_stackup_diagnostics(result)["status"] == "FAIL"
+
+
+def test_corridor_partial_clips_both_ends_and_arc_saturation():
+    vent = _passing_vent_spec()
+    with pytest.raises(IrrigationDrillStackupError):
+        dataclasses.replace(vent, vent_clear_radial_span_mm=None)
+    for z in (0.5, 3.5):
+        clipped = _qc(vent=dataclasses.replace(vent, vent_center_lps=(3.5, 0, z)))
+        assert clipped.effective_vent_height_mm == 2
+        assert clipped.effective_vent_open_area_mm2 == 6
+    for height, expected in ((3, 3), (20, 4)):
+        wide = _qc(vent=dataclasses.replace(vent, vent_height_mm=height, vent_width_mm=10000))
+        assert wide.effective_vent_arc_deg == 360
+        assert wide.effective_vent_width_mm == math.tau * 3
+        assert wide.effective_vent_open_area_mm2 == math.tau * 3 * expected
+        assert irrigation_drill_stackup_diagnostics(wide)["sites"][0]["effective_vent_height_mm"] == expected
+
+
+def test_nominal_key_stop_and_tip_bind_reach_and_overshoot():
+    for changes in ({"drill_stop_to_tip_mm": 23.5}, {"drill_key_height_mm": 0}):
+        long = _qc(stack=dataclasses.replace(_passing_stackup_spec(), **changes))
+        assert long.total_drill_reach_mm == 21.5
+        assert long.cumulative_axial_overshoot_linear_mm == 3
+        assert long.cumulative_axial_overshoot_rss_mm == pytest.approx(2.5 + math.hypot(.25, .15, .1))
+        assert long.worst_case_vital_clearance_mm == -.5
+        assert "DRILL_STOP_PLAN_MISMATCH" in long.failure_reasons
+        assert long.status == irrigation_drill_stackup_diagnostics(long)["status"] == "FAIL"
+    with pytest.raises(IrrigationDrillStackupError):
+        dataclasses.replace(_passing_stackup_spec(), drill_stop_to_tip_mm=2)
+    with pytest.raises(IrrigationDrillStackupError):
+        dataclasses.replace(_passing_stackup_spec(), drill_key_height_mm=-1)
+
+
+def test_unsupported_guidance_and_off_axis_crest_rejected(monkeypatch):
+    loose = dataclasses.replace(_passing_stackup_spec(), sleeve_radial_play_mm=.15)
+    assert _qc(stack=loose).apical_lateral_play_mm == pytest.approx(1.17)
+    with pytest.raises(IrrigationDrillStackupError):
+        _qc(stack=dataclasses.replace(loose, guided_sleeve_height_mm=10))
+    with pytest.raises(IrrigationDrillStackupError):
+        dataclasses.replace(_passing_vent_spec(), bone_crest_entry_lps=(12, 0, 0))
+    invalid = [_qc() for _ in range(4)]
+    vars(invalid[0].vent_spec)["bone_crest_entry_lps"] = (12., 0., 0.)
+    vars(invalid[1].stackup_spec)["guided_sleeve_height_mm"] = 10.
+    vars(invalid[2].stackup_spec)["drill_stop_to_tip_mm"] = 23.5
+    vars(invalid[3].vent_spec)["vent_clear_radial_span_mm"] = None
+    for cls in (IrrigationDrillStackupQC, DrillStackupToleranceSpec, SleeveIrrigationVentSpec, IrrigationStackupThresholds):
+        monkeypatch.setattr(cls, "validate", lambda self: None)
+    for forged in invalid:
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics(forged)
+
+
+def test_graph_strict_ownership_exact_storage_and_raw_key_checks():
+    result = _qc()
+
+    class EvilStr(str):
+        def __eq__(self, other):
+            raise AssertionError("unsafe key comparison")
+
+        __hash__ = str.__hash__
+
+    class DerivedGraph(ReviewGraph):
+        pass
+
+    def rejected(g):
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics(result, review_graph=g)
+
+    rejected(DerivedGraph())
+    for changes in ({"extra": True}, {"_log_entries": []}, {"_log_entries": ReviewGraph().log}, {"_events": ()}):
+        g = ReviewGraph()
+        vars(g).update(changes)
+        rejected(g)
+    g = ReviewGraph()
+    g.__dict__ = {"a": {}, "log": []}
+    rejected(g)
+    g = ReviewGraph()
+    del g._events
+    rejected(g)
+    g = ReviewGraph()
+    g.__dict__ = {EvilStr(k): v for k, v in vars(g).items()}
+    rejected(g)
+    g = ReviewGraph()
+    g.add(Artifact("root", "case", state="draft_ai"))
+    g.a = {EvilStr(k): v for k, v in g.a.items()}
+    rejected(g)
+    g = ReviewGraph()
+    vars(g.log)["_owner"] = ReviewGraph()
+    rejected(g)
+
+
+def test_graph_descriptors_never_invoked(monkeypatch):
+    g = ReviewGraph()
+    result = _qc()
+    log_type = type(g.log)
+
+    def trap(self):
+        raise AssertionError("unexpected descriptor invocation")
+
+    for cls, name in ((ReviewGraph, "log"), (ReviewGraph, "a"), (ReviewGraph, "_events"),
+                      (log_type, "_owner"), (log_type, "extra")):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, property(trap), raising=False)
+            with pytest.raises(IrrigationDrillStackupStepError):
+                irrigation_drill_stackup_diagnostics(result, review_graph=g)
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics(result, review_graph=g)
+    assert irrigation_drill_stackup_diagnostics(result, review_graph=g)["passed"]
+
+
+@pytest.mark.parametrize("bad", ["sitehu", "sitehu850", "sitehu_850", "R46sitehu850", "ｓｉｔｅｈｕ",
+                                 "d1bone", "d2bone", "d3bone", "d4bone", "d5bone"])
+def test_glued_f06_zero_echo_in_core_and_diagnostics(bad, monkeypatch):
+    with pytest.raises(IrrigationDrillStackupError) as site:
+        _passing_vent_spec(bad)
+    with pytest.raises(IrrigationDrillStackupError) as case:
+        _qc(case=bad)
+    assert bad not in str(site.value) and bad not in str(case.value)
+    good, bad_site, bad_case = _qc(), _qc(), _qc()
+    vars(bad_site.vent_spec)["site_id"] = bad
+    vars(bad_case)["case_id"] = bad
+    monkeypatch.setattr(IrrigationDrillStackupQC, "validate", lambda self: None)
+    for item, tag in ((good, bad), (bad_site, "clean"), (bad_case, "clean")):
+        with pytest.raises(IrrigationDrillStackupStepError) as exc:
+            irrigation_drill_stackup_diagnostics(item, case_tag=tag)
+        assert bad not in str(exc.value) and exc.value.__cause__ is None
+
+
+def test_one_case_and_one_canonical_site_identity():
+    first = _qc(case="A1")
+    other = _qc(vent=_passing_vent_spec("IMP-36"), case="B2")
+    with pytest.raises(IrrigationDrillStackupStepError):
+        irrigation_drill_stackup_diagnostics([first, other], case_tag="A1")
+    for alias in ("imp-46", "IMP‐46", "Ｉｍｐ‑46", "IMP–46"):
+        second = _qc(vent=_passing_vent_spec(alias), case="A1")
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics([first, second])
+
+
+def test_import_bound_tolerances_and_strict_signed_clearance(monkeypatch):
+    thresholds = dataclasses.replace(_default_thresholds(), min_worst_case_vital_clearance_mm=0)
+    for minimum in (0., 1.):
+        limit = dataclasses.replace(thresholds, min_worst_case_vital_clearance_mm=minimum)
+        exact = dataclasses.replace(_passing_stackup_spec(), planned_apical_vital_clearance_mm=1 + minimum)
+        assert _qc(stack=exact, thresholds=limit).passed
+        below = dataclasses.replace(exact, planned_apical_vital_clearance_mm=1 + minimum - 5e-10)
+        result = _qc(stack=below, thresholds=limit)
+        assert result.failure_reasons == ("WORST_CASE_VITAL_CLEARANCE_VIOLATION",)
+        assert not irrigation_drill_stackup_diagnostics(result)["passed"]
+
+    invalid = [
+        _qc(stack=dataclasses.replace(_passing_stackup_spec(), drill_tip_bevel_mm=2.5)),
+        _qc(vent=dataclasses.replace(_passing_vent_spec(), vent_width_mm=1)),
+        result,
+    ]
+    monkeypatch.setattr(core, "_boundary_tol", lambda x: 100.)
+    monkeypatch.setattr(step, "_boundary_tol", lambda x: 100.)
+    for forged in invalid:
+        assert not forged.passed
+        vars(forged).update(status="PASS", passed=True, failure_reasons=())
+        with pytest.raises(IrrigationDrillStackupError):
+            forged.validate()
+    monkeypatch.setattr(IrrigationDrillStackupQC, "validate", lambda self: None)
+    for forged in invalid:
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics(forged)
+
+
+def test_numpy_concrete_real_scalars_and_rejected_subclasses():
+    for value in (np.float16(3), np.float32(3), np.float64(3), np.longdouble(3),
+                  np.int32(3), np.int64(3), np.uint64(3), np.array(3.)):
+        vent = dataclasses.replace(_passing_vent_spec(), vent_width_mm=value)
+        assert type(vent.vent_width_mm) is float and _qc(vent=vent).passed
+    for value in (True, np.bool_(True), np.timedelta64(3, "s"), type("Float", (float,), {})(3),
+                  type("Int", (int,), {})(3), type("NPFloat", (np.float64,), {})(3)):
+        with pytest.raises(IrrigationDrillStackupError):
+            dataclasses.replace(_passing_vent_spec(), vent_width_mm=value)

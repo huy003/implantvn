@@ -2,23 +2,24 @@
 
 Implements BSP-M6-11 thermal-protection irrigation window alignment & worst-case cumulative guided-drill
 axial depth overshoot / angular-play kinematic QC:
-- Exact irrigation vent geometry relative to the sleeve-apical-to-bone-crest irrigation corridor
+- Estimated opening from a declared clear radial span and vent geometry between sleeve exit and crest
   (unblocked ``effective_vent_height_mm``, ``effective_vent_open_area_mm2``, cylindrical
   ``effective_vent_arc_deg``, signed ``vent_to_sleeve_exit_alignment_mm`` &
   ``vent_axial_offset_from_crest_mm``, remaining sleeve/guide collar wall check).
 - Exact guided-bur angular play ``theta_play = atan2(2 * sleeve_radial_play_mm, guided_sleeve_height_mm)``,
-  total drill reach ``L_reach = ||sleeve_coronal - bone_crest|| + planned_osteotomy_depth_mm + drill_tip_bevel_mm``,
+  total drill reach (larger of planned reach including bevel and physical stop-to-tip minus key),
   apical lateral tip play, and stable half-angle axial shortening ``2 * L_reach * sin^2(theta_play / 2)``.
 - Exact worst-case linear & RSS cumulative axial depth overshoot stack-up verified against
   ``planned_apical_vital_clearance_mm`` to catch nominal-safe clearances defeated by tolerance stack-up.
-- Zero hardcoded clinical or vendor defaults; module-load-bound canonical ``ivn.phi_f06_guard`` (zero
-  duplicated regexes, zero echo); scale-safe 3D norms immune to ``1e200``/``1e-320``.
+- No clinical or vendor defaults. Canonical ``ivn.phi_f06_guard`` plus local F06 checks.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, fields as _dc_fields
 import math
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+import re
+import unicodedata
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import numpy as np
 
@@ -45,6 +46,7 @@ IRRIGATION_STACKUP_FAILURE_REASONS: Tuple[str, ...] = (
     "IRRIGATION_VENT_TOO_SMALL",
     "IRRIGATION_VENT_MISALIGNED_FROM_CREST",
     "SLEEVE_WALL_WEAKENED_BY_VENT",
+    "DRILL_STOP_PLAN_MISMATCH",
     "CUMULATIVE_OVERSHOOT_EXCEEDED",
     "WORST_CASE_VITAL_CLEARANCE_VIOLATION",
     "DRILL_ANGULAR_PLAY_EXCEEDED",
@@ -57,12 +59,12 @@ _MAX_GEOM_MM = 1.0e4
 _MIN_SLEEVE_LEN_MM = 1.0e-3
 _METRIC_VERIFY_TOL = 1.0e-12
 
-_REAL_SCALAR_TYPES = (
-    int,
-    float,
-    np.integer,
-    np.floating,
-)
+# Concrete NumPy types only. In particular timedelta64 is an np.integer subclass.
+_REAL_SCALAR_TYPES = (int, float) + tuple(dict.fromkeys(
+    np.dtype(code).type for code in np.typecodes["AllInteger"] + np.typecodes["Float"]
+    if np.dtype(code).kind in "iuf"
+))
+_GLUED_F06 = re.compile(r"sitehu|d[1-5]bone")
 
 
 class IrrigationDrillStackupError(ValueError):
@@ -70,13 +72,21 @@ class IrrigationDrillStackupError(ValueError):
 
 
 def _boundary_tol(threshold: float) -> float:
-    """Scale-aware ULP boundary tolerance shared identically across evaluate, validate, and step."""
-    return 1.0e-9 * max(1.0, abs(float(threshold)))
+    """Roundoff for projected geometry only. Signed clearance uses strict comparisons."""
+    return 1.0e-12 * max(1.0, abs(threshold))
+
+
+def _reject_glued_f06(value: str) -> None:
+    folded = unicodedata.normalize("NFKC", value).casefold()
+    if _GLUED_F06.search("".join(c for c in folded if c.isalnum())):
+        raise IrrigationDrillStackupError("Forbidden F06 identifier")
 
 
 def _clean_id(value: Any, field_name: str, *, max_len: int = 128) -> str:
     try:
-        return _guard_clean_identifier(value, field_name=field_name, max_len=max_len)
+        clean = _guard_clean_identifier(value, field_name=field_name, max_len=max_len)
+        _reject_glued_f06(clean)
+        return clean
     except _PhiF06GuardError as exc:
         raise IrrigationDrillStackupError(str(exc)) from None
 
@@ -91,13 +101,11 @@ def _strict_real(
 ) -> float:
     if value is None or isinstance(value, (bool, np.bool_)):
         raise IrrigationDrillStackupError(f"{name}: expected finite real number (not bool)")
-    if isinstance(value, np.ndarray):
-        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+    if type(value) is np.ndarray:
+        if value.ndim != 0 or value.dtype.kind not in "iuf":
             raise IrrigationDrillStackupError(f"{name}: expected scalar finite real number")
         value = value.item()
-        if isinstance(value, (bool, np.bool_)):
-            raise IrrigationDrillStackupError(f"{name}: expected finite real number (not bool)")
-    if type(value) not in _REAL_SCALAR_TYPES:
+    if not any(type(value) is cls for cls in _REAL_SCALAR_TYPES):
         raise IrrigationDrillStackupError(f"{name}: expected built-in int/float or NumPy real scalar")
     try:
         out = float(value)
@@ -211,9 +219,19 @@ def _dot3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float
     return 0.0 if val == 0.0 else val
 
 
+def _radial_distance(delta: Tuple[float, float, float], axis: Tuple[float, float, float]) -> float:
+    axial = _dot3(delta, axis)
+    return math.hypot(*(d - axial * u for d, u in zip(delta, axis)))
+
+
 @dataclass(frozen=True)
 class SleeveIrrigationVentSpec:
-    """Explicit surgical guide metal sleeve & lateral saline irrigation window specification."""
+    """Window width is arc length on the outer cylinder.
+
+    vent_clear_radial_span_mm is the verified unobstructed radial cut length
+    centered at the vent, over its entire width and height. It must bridge
+    the outer wall to the lumen. Unknown path evidence cannot establish QC.
+    """
 
     site_id: str
     sleeve_coronal_lps: Tuple[float, float, float]
@@ -226,6 +244,7 @@ class SleeveIrrigationVentSpec:
     vent_width_mm: float
     vent_height_mm: float
     sleeve_wall_remaining_mm: float
+    vent_clear_radial_span_mm: Optional[float]
 
     def __post_init__(self) -> None:
         if type(self) is not SleeveIrrigationVentSpec:
@@ -261,16 +280,10 @@ class SleeveIrrigationVentSpec:
             max_abs=_MAX_GEOM_MM,
         )
 
-        # Geometric sanity on sleeve axis and crest axial ordering
-        sleeve_vec = _sub3(p_api, p_cor)
-        sleeve_len = _scaled_norm3(sleeve_vec)
-        if sleeve_len < _MIN_SLEEVE_LEN_MM:
-            raise IrrigationDrillStackupError("sleeve_coronal_lps and sleeve_apical_lps are degenerate/coincident")
-        u_drill = _scaled_unit_vec3(sleeve_vec, "sleeve_axis")
-        crest_from_cor_axial = _dot3(_sub3(p_crest, p_cor), u_drill)
-        if crest_from_cor_axial < sleeve_len - 1.0e-6:
-            raise IrrigationDrillStackupError("bone_crest_entry_lps must lie at or apical to sleeve_apical_lps")
-
+        span = self.vent_clear_radial_span_mm
+        if span is not None:
+            span = _strict_real(span, "vent_clear_radial_span_mm", allow_negative=False, max_abs=_MAX_GEOM_MM)
+        object.__setattr__(self, "vent_clear_radial_span_mm", span)
         object.__setattr__(self, "site_id", cid)
         object.__setattr__(self, "sleeve_coronal_lps", p_cor)
         object.__setattr__(self, "sleeve_apical_lps", p_api)
@@ -312,12 +325,23 @@ class SleeveIrrigationVentSpec:
         _strict_exact_float(
             self.sleeve_wall_remaining_mm, "sleeve_wall_remaining_mm", allow_negative=False, allow_zero=True, max_abs=_MAX_GEOM_MM
         )
+        if self.vent_clear_radial_span_mm is None:
+            if self.has_irrigation_vent:
+                raise IrrigationDrillStackupError("Unknown radial irrigation path")
+        else:
+            _strict_exact_float(
+                self.vent_clear_radial_span_mm, "vent_clear_radial_span_mm",
+                allow_negative=False, max_abs=_MAX_GEOM_MM,
+            )
         sleeve_vec = _sub3(p_api, p_cor)
         sleeve_len = _scaled_norm3(sleeve_vec)
         if sleeve_len < _MIN_SLEEVE_LEN_MM:
             raise IrrigationDrillStackupError("sleeve_coronal_lps and sleeve_apical_lps are degenerate")
         u_drill = _scaled_unit_vec3(sleeve_vec, "sleeve_axis")
-        if _dot3(_sub3(p_crest, p_cor), u_drill) < sleeve_len - 1.0e-6:
+        crest_delta = _sub3(p_crest, p_api)
+        if _radial_distance(crest_delta, u_drill) > 1.0e-9:
+            raise IrrigationDrillStackupError("bone_crest_entry_lps must lie on the sleeve axis")
+        if _dot3(crest_delta, u_drill) < 0.0:
             raise IrrigationDrillStackupError("bone_crest_entry_lps must lie at or apical to sleeve_apical_lps")
 
 
@@ -326,9 +350,15 @@ _VENT_SPEC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(SleeveI
 
 @dataclass(frozen=True)
 class DrillStackupToleranceSpec:
-    """Explicit guided-drill axial stack-up & radial-play kinematic inputs (zero defaults)."""
+    """Nominal stop-to-tip includes key, coronal-to-crest distance, depth and bevel.
+
+    The planned osteotomy depth excludes the bevel. The key height is measured
+    above the coronal face of the sleeve and is zero for a keyless setup.
+    """
 
     planned_osteotomy_depth_mm: float
+    drill_stop_to_tip_mm: float
+    drill_key_height_mm: float
     drill_tip_bevel_mm: float
     guide_seating_axial_tol_mm: float
     sleeve_bonding_axial_tol_mm: float
@@ -347,6 +377,9 @@ class DrillStackupToleranceSpec:
             allow_zero=False,
             max_abs=_MAX_GEOM_MM,
         )
+        for name in ("drill_stop_to_tip_mm", "drill_key_height_mm"):
+            value = _strict_real(getattr(self, name), name, allow_negative=False, max_abs=_MAX_GEOM_MM)
+            object.__setattr__(self, name, value)
         bevel = _strict_real(
             self.drill_tip_bevel_mm, "drill_tip_bevel_mm", allow_negative=False, allow_zero=True, max_abs=_MAX_GEOM_MM
         )
@@ -413,6 +446,8 @@ class DrillStackupToleranceSpec:
             max_abs=_MAX_GEOM_MM,
         )
         for name in (
+            "drill_stop_to_tip_mm",
+            "drill_key_height_mm",
             "drill_tip_bevel_mm",
             "guide_seating_axial_tol_mm",
             "sleeve_bonding_axial_tol_mm",
@@ -420,6 +455,8 @@ class DrillStackupToleranceSpec:
             "sleeve_radial_play_mm",
         ):
             _strict_exact_float(getattr(self, name), name, allow_negative=False, allow_zero=True, max_abs=_MAX_GEOM_MM)
+        if self.drill_stop_to_tip_mm <= self.drill_key_height_mm:
+            raise IrrigationDrillStackupError("Stop-to-tip length must exceed key height")
         _strict_exact_float(
             self.guided_sleeve_height_mm,
             "guided_sleeve_height_mm",
@@ -542,6 +579,7 @@ _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(Irriga
 
 def _evaluate_failure_reasons(
     *,
+    stop_mismatch: bool,
     has_vent: bool,
     raw_vent_height_mm: float,
     effective_vent_height_mm: float,
@@ -554,40 +592,40 @@ def _evaluate_failure_reasons(
     angular_play_deg: float,
     apical_lateral_play_mm: float,
     thresholds: IrrigationStackupThresholds,
+    _tol: Callable[[float], float] = _boundary_tol,
 ) -> Tuple[str, ...]:
-    """Evaluate closed failure-reason tuple with identical scale-aware ULP boundary tolerances."""
+    """Use the import-bound geometry tolerance and exact scalar safety limits."""
     reasons: List[str] = []
     if not has_vent:
         reasons.append("IRRIGATION_VENT_MISSING")
     else:
         if (
-            effective_vent_height_mm < thresholds.min_vent_height_mm - _boundary_tol(thresholds.min_vent_height_mm)
-            or effective_vent_width_mm < thresholds.min_vent_width_mm - _boundary_tol(thresholds.min_vent_width_mm)
-            or effective_vent_open_area_mm2 < thresholds.min_vent_open_area_mm2 - _boundary_tol(thresholds.min_vent_open_area_mm2)
+            effective_vent_height_mm <= 0.0
+            or effective_vent_width_mm <= 0.0
+            or effective_vent_open_area_mm2 <= 0.0
+            or effective_vent_height_mm < thresholds.min_vent_height_mm - _tol(thresholds.min_vent_height_mm)
+            or effective_vent_width_mm < thresholds.min_vent_width_mm - _tol(thresholds.min_vent_width_mm)
+            or effective_vent_open_area_mm2 < thresholds.min_vent_open_area_mm2 - _tol(thresholds.min_vent_open_area_mm2)
         ):
             reasons.append("IRRIGATION_VENT_TOO_SMALL")
         off_val = 0.0 if vent_axial_offset_from_crest_mm is None else abs(vent_axial_offset_from_crest_mm)
         if (
-            off_val > thresholds.max_vent_axial_offset_from_crest_mm + _boundary_tol(thresholds.max_vent_axial_offset_from_crest_mm)
+            off_val > thresholds.max_vent_axial_offset_from_crest_mm + _tol(thresholds.max_vent_axial_offset_from_crest_mm)
             or (raw_vent_height_mm > 0.0 and effective_vent_height_mm <= 1.0e-12)
         ):
             reasons.append("IRRIGATION_VENT_MISALIGNED_FROM_CREST")
-        if sleeve_wall_remaining_mm < thresholds.min_sleeve_wall_around_vent_mm - _boundary_tol(
-            thresholds.min_sleeve_wall_around_vent_mm
-        ):
+        if sleeve_wall_remaining_mm < thresholds.min_sleeve_wall_around_vent_mm:
             reasons.append("SLEEVE_WALL_WEAKENED_BY_VENT")
 
-    if cumulative_axial_overshoot_linear_mm > thresholds.max_cumulative_axial_overshoot_mm + _boundary_tol(
-        thresholds.max_cumulative_axial_overshoot_mm
-    ):
+    if stop_mismatch:
+        reasons.append("DRILL_STOP_PLAN_MISMATCH")
+    if cumulative_axial_overshoot_linear_mm > thresholds.max_cumulative_axial_overshoot_mm:
         reasons.append("CUMULATIVE_OVERSHOOT_EXCEEDED")
-    if worst_case_vital_clearance_mm < thresholds.min_worst_case_vital_clearance_mm - _boundary_tol(
-        thresholds.min_worst_case_vital_clearance_mm
-    ):
+    if worst_case_vital_clearance_mm < thresholds.min_worst_case_vital_clearance_mm:
         reasons.append("WORST_CASE_VITAL_CLEARANCE_VIOLATION")
-    if angular_play_deg > thresholds.max_angular_play_deg + _boundary_tol(thresholds.max_angular_play_deg):
+    if angular_play_deg > thresholds.max_angular_play_deg + _tol(thresholds.max_angular_play_deg):
         reasons.append("DRILL_ANGULAR_PLAY_EXCEEDED")
-    if apical_lateral_play_mm > thresholds.max_apical_lateral_play_mm + _boundary_tol(thresholds.max_apical_lateral_play_mm):
+    if apical_lateral_play_mm > thresholds.max_apical_lateral_play_mm + _tol(thresholds.max_apical_lateral_play_mm):
         reasons.append("APICAL_LATERAL_PLAY_EXCEEDED")
 
     return tuple(reasons)
@@ -597,6 +635,9 @@ def _compute_irrigation_drill_stackup(
     vent_spec: SleeveIrrigationVentSpec,
     stackup_spec: DrillStackupToleranceSpec,
     thresholds: IrrigationStackupThresholds,
+    *,
+    _tol: Callable[[float], float] = _boundary_tol,
+    _reasons: Callable[..., Tuple[str, ...]] = _evaluate_failure_reasons,
 ) -> Dict[str, Any]:
     """Deterministic SE(3) 1000 mm-invariant irrigation vent & drill stack-up engine."""
     p_cor = vent_spec.sleeve_coronal_lps
@@ -608,7 +649,9 @@ def _compute_irrigation_drill_stackup(
     sleeve_len = _scaled_norm3(sleeve_vec)
     u_drill = _scaled_unit_vec3(sleeve_vec, "sleeve_axis")
 
-    cor_to_crest = _scaled_norm3(_sub3(p_crest, p_cor))
+    if stackup_spec.guided_sleeve_height_mm > sleeve_len + _tol(sleeve_len):
+        raise IrrigationDrillStackupError("Guided height exceeds physical sleeve length")
+    cor_to_crest = _dot3(_sub3(p_crest, p_cor), u_drill)
     api_to_crest_axial = _dot3(_sub3(p_crest, p_api), u_drill)
 
     if not vent_spec.has_irrigation_vent:
@@ -626,12 +669,23 @@ def _compute_irrigation_drill_stackup(
         off_crest = _dot3(_sub3(p_vent, p_crest), u_drill)
         vent_off_crest = 0.0 if off_crest == 0.0 else float(off_crest)
 
-        # Unblocked axial span apical to the metal sleeve exit (s >= 0 along u_drill).
+        # Clip the window to the exit-to-crest interval and the clear
+        # radial channel to the two cylindrical wall surfaces.
+        span = vent_spec.vent_clear_radial_span_mm
+        if span is None:
+            raise IrrigationDrillStackupError("Unknown radial irrigation path")
+        rho = _radial_distance(_sub3(p_vent, p_api), u_drill)
+        radius = vent_spec.sleeve_outer_radius_mm
+        connected = (
+            rho > 0.0 and span > 0.0
+            and rho - span / 2 <= vent_spec.sleeve_inner_radius_mm + _tol(radius)
+            and rho + span / 2 >= radius - _tol(radius)
+        )
         half_h = 0.5 * vent_spec.vent_height_mm
         unblocked_lo = max(0.0, s_vent - half_h)
-        unblocked_hi = max(0.0, s_vent + half_h)
-        eff_h = max(0.0, unblocked_hi - unblocked_lo)
-        eff_w = float(vent_spec.vent_width_mm)
+        unblocked_hi = min(api_to_crest_axial, s_vent + half_h)
+        eff_h = max(0.0, unblocked_hi - unblocked_lo) if connected else 0.0
+        eff_w = min(vent_spec.vent_width_mm, math.tau * radius) if eff_h > 0.0 else 0.0
         eff_area = eff_w * eff_h
         if eff_h <= 0.0 or eff_w <= 0.0:
             eff_arc = 0.0
@@ -642,7 +696,14 @@ def _compute_irrigation_drill_stackup(
     theta_play_rad = math.atan2(2.0 * stackup_spec.sleeve_radial_play_mm, stackup_spec.guided_sleeve_height_mm)
     angular_play_deg = math.degrees(theta_play_rad)
 
-    l_reach = cor_to_crest + stackup_spec.planned_osteotomy_depth_mm + stackup_spec.drill_tip_bevel_mm
+    planned_reach = cor_to_crest + stackup_spec.planned_osteotomy_depth_mm + stackup_spec.drill_tip_bevel_mm
+    actual_reach = stackup_spec.drill_stop_to_tip_mm - stackup_spec.drill_key_height_mm
+    delta = actual_reach - planned_reach
+    stop_mismatch = abs(delta) > _tol(planned_reach)
+    # A short drill cannot earn a clearance credit. Count any excess once,
+    # as a deterministic offset in both the linear and RSS estimates.
+    excess = max(0.0, delta) if stop_mismatch else 0.0
+    l_reach = planned_reach + excess
     lever_arm = max(0.0, l_reach - 0.5 * stackup_spec.guided_sleeve_height_mm)
     apical_lateral_play_mm = stackup_spec.sleeve_radial_play_mm + lever_arm * math.tan(theta_play_rad)
     # Stable half-angle identity: L * (1 - cos(theta)) == 2 * L * sin^2(theta / 2)
@@ -651,19 +712,21 @@ def _compute_irrigation_drill_stackup(
 
     # Worst-case linear & RSS cumulative axial overshoot stack-up
     overshoot_linear = (
-        stackup_spec.drill_tip_bevel_mm
+        excess + stackup_spec.drill_tip_bevel_mm
         + stackup_spec.guide_seating_axial_tol_mm
         + stackup_spec.sleeve_bonding_axial_tol_mm
         + stackup_spec.key_and_stop_machining_tol_mm
     )
-    overshoot_rss = stackup_spec.drill_tip_bevel_mm + math.hypot(
+    overshoot_rss = excess + stackup_spec.drill_tip_bevel_mm + math.hypot(
         stackup_spec.guide_seating_axial_tol_mm,
         stackup_spec.sleeve_bonding_axial_tol_mm,
         stackup_spec.key_and_stop_machining_tol_mm,
     )
     worst_vital_clear = stackup_spec.planned_apical_vital_clearance_mm - overshoot_linear
 
-    reasons_t = _evaluate_failure_reasons(
+    reasons_t = _reasons(
+        _tol=_tol,
+        stop_mismatch=stop_mismatch,
         has_vent=vent_spec.has_irrigation_vent,
         raw_vent_height_mm=vent_spec.vent_height_mm,
         effective_vent_height_mm=eff_h,
@@ -820,6 +883,7 @@ class IrrigationDrillStackupQC:
                 got_metrics[opt_name] = gv_f
 
         stored_reasons = _evaluate_failure_reasons(
+            stop_mismatch="DRILL_STOP_PLAN_MISMATCH" in exp["failure_reasons"],
             has_vent=self.vent_spec.has_irrigation_vent,
             raw_vent_height_mm=self.vent_spec.vent_height_mm,
             effective_vent_height_mm=got_metrics["effective_vent_height_mm"],

@@ -1,18 +1,23 @@
 """V2-152: Pure-Python chairside wrapper for surgical guide irrigation vent & drill stack-up QC.
 
-Produces tamper-proof, monkeypatch-proof, PHI-free ``allow_nan=False`` JSON diagnostics
+Produces validated ``allow_nan=False`` JSON diagnostics
 (``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``, ``requires_doctor_confirmation=True``,
-``phi_free=True``) using module-load-bound ``ivn.phi_f06_guard`` helpers, full independent analytical
-recomputation, NFC/NFD/NFKC duplicate ``site_id`` rejection, and 100% ``ReviewGraph`` immutability.
+``phi_free=True``) using import-bound ``ivn.phi_f06_guard`` helpers, analytical recomputation,
+one case with distinct normalized sites and read-only ``ReviewGraph`` inspection.
 """
 from __future__ import annotations
 
 from dataclasses import fields as _dc_fields
 import json
 import math
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 import unicodedata
 
+from ivn.review import (
+    Artifact as _ORIG_ARTIFACT,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
 from ivn.irrigation_drill_stackup_qc import (
     IRRIGATION_STACKUP_FAILURE_REASONS as _CANONICAL_REASONS,
     IRRIGATION_STACKUP_FAILURE_REASON_SET as _CANONICAL_REASON_SET,
@@ -24,6 +29,8 @@ from ivn.irrigation_drill_stackup_qc import (
     _compute_irrigation_drill_stackup as _bound_compute_stackup,
     _dot3 as _bound_dot3,
     _evaluate_failure_reasons as _bound_eval_reasons,
+    _radial_distance as _bound_radial_distance,
+    _reject_glued_f06 as _bound_reject_glued_f06,
     _scaled_norm3 as _bound_scaled_norm3,
     _scaled_unit_vec3 as _bound_scaled_unit_vec3,
     _sub3 as _bound_sub3,
@@ -57,10 +64,84 @@ class IrrigationDrillStackupStepError(ValueError):
     """Fail-closed validation error in chairside irrigation & drill stack-up diagnostics wrapper."""
 
 
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_RG_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+# Retain original descriptors without invoking them, including base-class ones.
+_ORIG_CLASS_MEMBERS = {
+    base: dict(vars(base))
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+    for base in cls.__mro__
+}
+
+
+def _plain_mapping(value: Any) -> bool:
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _verify_review_graph(graph: Any) -> None:
+    """Read the #134 storage directly. Never invoke log or injected descriptors."""
+    if graph is None:
+        return
+    if (
+        type(graph) is not _ORIG_REVIEW_GRAPH
+        or type(_ORIG_RG_LOG_PROP) is not property
+        or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP
+    ):
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph type or log property")
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
+        for base in cls.__mro__:
+            original = _ORIG_CLASS_MEMBERS.get(base)
+            if original is None:
+                raise IrrigationDrillStackupStepError("Unexpected review class hierarchy")
+            for name, member in vars(base).items():
+                if name in _RG_FIELDS or name == "_owner":
+                    raise IrrigationDrillStackupStepError("Shadowed review storage")
+                if original.get(name) is member:
+                    continue
+                if any(hasattr(type(member), method) for method in ("__get__", "__set__", "__delete__")):
+                    raise IrrigationDrillStackupStepError("Unexpected review descriptor")
+
+    state = object.__getattribute__(graph, "__dict__")
+    if not _plain_mapping(state) or set(state) != _RG_FIELDS:
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph fields")
+    artifacts = state["a"]
+    if not _plain_mapping(artifacts) or any(type(a) is not _ORIG_ARTIFACT for a in artifacts.values()):
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph artifacts")
+    log = state["_log_entries"]
+    if type(log) is not _ORIG_AUDIT_LOG_LIST or type(state["_events"]) is not list:
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph log or events")
+    log_state = object.__getattribute__(log, "__dict__")
+    if not _plain_mapping(log_state) or log_state.get("_owner") is not graph:
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph log owner")
+    if (
+        type(state["_artifact_specs"]) is not dict
+        or type(state["_chain_bindings"]) is not dict
+        or type(state["_retired_decision_seals"]) is not set
+        or type(state["_version_bump_ns"]) is not dict
+        or type(state["_graph_nonce"]) is not str
+    ):
+        raise IrrigationDrillStackupStepError("Invalid ReviewGraph storage")
+
+
+def _boundary_tol(threshold: float) -> float:
+    """Own copy for chairside recomputation, independent of core module globals."""
+    return 1.0e-12 * max(1.0, abs(threshold))
+
+
+def _site_key(site_id: str) -> str:
+    folded = unicodedata.normalize("NFKC", site_id).casefold()
+    return "".join("-" if unicodedata.category(c) == "Pd" or c == "−" else c for c in folded)
+
+
 def _clean_tag(value: Any, field_name: str) -> str:
     try:
-        return _guard_clean_identifier(value, field_name=field_name, max_len=128)
-    except _PhiF06GuardError as exc:
+        clean = _guard_clean_identifier(value, field_name=field_name, max_len=128)
+        _bound_reject_glued_f06(clean)
+        return clean
+    except (_PhiF06GuardError, IrrigationDrillStackupError) as exc:
         raise IrrigationDrillStackupStepError(str(exc)) from None
 
 
@@ -89,7 +170,9 @@ def _verify_point3(raw: Any, name: str) -> Tuple[float, float, float]:
     )
 
 
-def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+def _verify_single_qc(
+    qc_item: Any, idx: int, *, _tol: Callable[[float], float] = _boundary_tol,
+) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Independently verify one IrrigationDrillStackupQC (immune to all .validate() monkeypatches)."""
     label = f"qc_results[{idx}]"
     try:
@@ -148,6 +231,9 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
             raise IrrigationDrillStackupStepError(f"{label}.vent_spec.vent_center_lps required when has_irrigation_vent=True")
     else:
         _verify_point3(v_dict["vent_center_lps"], f"{label}.vent_spec.vent_center_lps")
+    span = v_dict["vent_clear_radial_span_mm"]
+    if span is not None or v_dict["has_irrigation_vent"]:
+        _exact_float(span, "vent_clear_radial_span_mm", allow_negative=False, max_abs=_MAX_GEOM_MM)
     for k_vn in ("vent_width_mm", "vent_height_mm", "sleeve_wall_remaining_mm"):
         _exact_float(v_dict[k_vn], f"{label}.vent_spec.{k_vn}", allow_negative=False, allow_zero=True, max_abs=_MAX_GEOM_MM)
     try:
@@ -156,7 +242,10 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
         if slen < _MIN_SLEEVE_LEN_MM:
             raise IrrigationDrillStackupStepError(f"{label}.vent_spec: degenerate sleeve length")
         udir = _bound_scaled_unit_vec3(svec, "sleeve_axis")
-        if _bound_dot3(_bound_sub3(p_crest, p_cor), udir) < slen - 1.0e-6:
+        crest_delta = _bound_sub3(p_crest, p_api)
+        if _bound_radial_distance(crest_delta, udir) > 1.0e-9:
+            raise IrrigationDrillStackupStepError(f"{label}.vent_spec: off-axis crest entry")
+        if _bound_dot3(crest_delta, udir) < 0.0:
             raise IrrigationDrillStackupStepError(f"{label}.vent_spec: bone_crest_entry_lps coronal to sleeve exit")
     except IrrigationDrillStackupError as exc:
         raise IrrigationDrillStackupStepError(str(exc)) from None
@@ -169,6 +258,8 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
         max_abs=_MAX_GEOM_MM,
     )
     for k_sn in (
+        "drill_stop_to_tip_mm",
+        "drill_key_height_mm",
         "drill_tip_bevel_mm",
         "guide_seating_axial_tol_mm",
         "sleeve_bonding_axial_tol_mm",
@@ -183,6 +274,10 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
         allow_zero=False,
         max_abs=_MAX_GEOM_MM,
     )
+    if s_dict["guided_sleeve_height_mm"] > slen + _tol(slen):
+        raise IrrigationDrillStackupStepError(f"{label}: unsupported guided height")
+    if s_dict["drill_stop_to_tip_mm"] <= s_dict["drill_key_height_mm"]:
+        raise IrrigationDrillStackupStepError(f"{label}: invalid drill stop length")
     _exact_float(
         s_dict["planned_apical_vital_clearance_mm"],
         f"{label}.stackup_spec.planned_apical_vital_clearance_mm",
@@ -230,7 +325,7 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
         raise IrrigationDrillStackupStepError(f"{label}.status must be 'PASS' or 'FAIL'")
 
     try:
-        exp = _bound_compute_stackup(vent, stackup, thresholds)
+        exp = _bound_compute_stackup(vent, stackup, thresholds, _tol=_tol, _reasons=_bound_eval_reasons)
     except (IrrigationDrillStackupError, ValueError, TypeError):
         raise IrrigationDrillStackupStepError(f"{label}: analytical recomputation failed") from None
 
@@ -278,6 +373,8 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
             got_m[opt_name] = gv_f
 
     stored_reasons = _bound_eval_reasons(
+        _tol=_tol,
+        stop_mismatch="DRILL_STOP_PLAN_MISMATCH" in exp["failure_reasons"],
         has_vent=v_dict["has_irrigation_vent"],
         raw_vent_height_mm=v_dict["vent_height_mm"],
         effective_vent_height_mm=got_m["effective_vent_height_mm"],
@@ -300,6 +397,9 @@ def _verify_single_qc(qc_item: Any, idx: int) -> Tuple[str, Dict[str, Any], Dict
         "status": qc_dict["status"],
         "passed": qc_dict["passed"],
         "has_irrigation_vent": v_dict["has_irrigation_vent"],
+        "vent_clear_radial_span_mm": span,
+        "drill_stop_to_tip_mm": s_dict["drill_stop_to_tip_mm"],
+        "drill_key_height_mm": s_dict["drill_key_height_mm"],
         "sleeve_length_mm": got_m["sleeve_length_mm"],
         "sleeve_exit_to_crest_axial_mm": got_m["sleeve_exit_to_crest_axial_mm"],
         "coronal_to_crest_mm": got_m["coronal_to_crest_mm"],
@@ -328,19 +428,15 @@ def irrigation_drill_stackup_diagnostics(
     case_tag: str = "case",
     review_graph: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Build tamper-proof, monkeypatch-proof, PHI-free ``allow_nan=False`` JSON stack-up diagnostics.
+    """Build ``allow_nan=False`` JSON stack-up diagnostics for one case.
 
     Accepts a single :class:`IrrigationDrillStackupQC` or an exact ``list``/``tuple`` of 1..64 results.
-    Rejects NFC/NFD/NFKC duplicate ``site_id``s, independently recomputes every metric & verdict from
-    persisted specs, and NEVER mutates ``review_graph``.
+    Checks site uniqueness after NFKC, case folding and dash normalization,
+    recomputes metrics from persisted specs and leaves ``review_graph`` untouched.
     """
     clean_tag = _clean_tag(case_tag, "case_tag")
 
-    if review_graph is not None:
-        from ivn.review import ReviewGraph
-
-        if not isinstance(review_graph, ReviewGraph):
-            raise IrrigationDrillStackupStepError("review_graph must be a ReviewGraph instance or None")
+    _verify_review_graph(review_graph)
 
     if type(qc_results) is IrrigationDrillStackupQC:
         items: List[Any] = [qc_results]
@@ -353,19 +449,18 @@ def irrigation_drill_stackup_diagnostics(
             "qc_results must be IrrigationDrillStackupQC or an exact list/tuple of IrrigationDrillStackupQC"
         )
 
-    seen_nfc: set[str] = set()
-    seen_nfkc: set[str] = set()
+    seen_sites: set[str] = set()
     site_rows: List[Dict[str, Any]] = []
     reason_set: set[str] = set()
 
     for idx, qc_item in enumerate(items):
         sid, row, _exp = _verify_single_qc(qc_item, idx)
-        nfc_key = unicodedata.normalize("NFC", sid)
-        nfkc_key = unicodedata.normalize("NFKC", sid)
-        if nfc_key in seen_nfc or nfkc_key in seen_nfkc:
-            raise IrrigationDrillStackupStepError("Duplicate site_id across qc_results (NFC/NFD/NFKC normalized, 0 echo)")
-        seen_nfc.add(nfc_key)
-        seen_nfkc.add(nfkc_key)
+        if site_rows and row["case_id"] != site_rows[0]["case_id"]:
+            raise IrrigationDrillStackupStepError("All sites must belong to one case")
+        key = _site_key(sid)
+        if key in seen_sites:
+            raise IrrigationDrillStackupStepError("Duplicate normalized site_id")
+        seen_sites.add(key)
         site_rows.append(row)
         reason_set.update(row["failure_reasons"])
 
