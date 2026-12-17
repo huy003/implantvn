@@ -2052,3 +2052,173 @@ def test_19_p3_1_p3_2_near_antiparallel_se3_review_graph_hygiene_dicom_parity_an
     diag_ll = stackable_guide_assembly_diagnostics(qc_ll, case_tag="np_longlong")
     assert diag_ll["status"] == "PASS"
     json.dumps(diag_ll, allow_nan=False)
+
+
+# =============================================================================
+# 13. AUDIT_V2140R R3 Delta Remediation Regressions (P1-1, P2-2, P3-1)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("a_mm", "expected_fail"),
+    [
+        (0.02, False),
+        (0.19, False),
+        (0.20, True),
+        (0.39, True),
+        (0.40, True),
+        (0.41, True),
+    ],
+)
+def test_20_r3_p1_1_vertical_mirror_cutoff_and_ambiguity_band_se3_stability(
+    a_mm: float, expected_fail: bool
+) -> None:
+    plane = _base_plane()
+    plats = _default_platforms()
+    th_iso = _base_thresholds(max_anchor_position_mismatch_mm=1.0)
+    corners = ((-20.0, -12.5), (20.0, -12.5), (20.0, 12.5), (-20.0, 12.5))
+    signs = (-1.0, 1.0, -1.0, 1.0)
+    anc_vm = [
+        IndexingAnchorSpec(
+            f"R3VM_{idx}",
+            (x, y, 4.0 + sgn * a_mm),
+            (x, y, 4.0 - sgn * a_mm),
+            (0.0, 0.0, 1.0),
+            1.5,
+        )
+        for idx, ((x, y), sgn) in enumerate(zip(corners, signs))
+    ]
+
+    for seed in [0] + list(range(1, 33)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        qc = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_vm, rot, trans),
+            reduction_plane=_transform_plane_se3(plane, rot, trans),
+            implant_platforms_lps=[_apply_se3_point(rot, trans, p) for p in plats],
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_iso,
+        )
+        diag = stackable_guide_assembly_diagnostics(qc, case_tag="r3_p1_1")
+        json.dumps(diag, allow_nan=False)
+        if expected_fail:
+            assert qc.status == "FAIL" and qc.passed is False
+            assert qc.improper_reflection_detected is True
+            assert qc.failure_reasons == ("IMPROPER_REFLECTION_DETECTED",)
+            assert diag["status"] == "FAIL" and diag["improper_reflection_detected"] is True
+        else:
+            assert qc.status == "PASS" and qc.passed is True
+            assert qc.improper_reflection_detected is False
+            assert qc.failure_reasons == ()
+            assert diag["status"] == "PASS" and diag["improper_reflection_detected"] is False
+
+
+def test_21_r3_p2_2_malformed_userlist_self_cycle_released_memoryview_and_evillist() -> None:
+    valid_anc = _equilateral_3pin_anchors()
+    plane = _base_plane()
+    plats = _default_platforms()
+    th = _base_thresholds()
+
+    # Exact AUDIT_V2140R P2-2 repros: self-referential UserList (RecursionError) & released memoryview (ValueError)
+    u_self = UserList()
+    u_self.data = u_self  # type: ignore[assignment]
+
+    mv_released = memoryview(b"xyz")
+    mv_released.release()
+    u_released_mv = UserList()
+    u_released_mv.data = mv_released  # type: ignore[assignment]
+
+    u_evil_backing = UserList()
+    u_evil_backing.data = EvilList(valid_anc)
+
+    u_extra_attr = UserList(valid_anc)
+    u_extra_attr.extra = 1  # type: ignore[attr-defined]
+
+    u_uninit = object.__new__(UserList)
+
+    u_evil_key = UserList(valid_anc)
+    raw_u = object.__getattribute__(u_evil_key, "__dict__")
+    data_list = raw_u.pop("data")
+    raw_u[EvilStr("data")] = data_list
+
+    for bad_u in (u_self, u_released_mv, u_evil_backing, u_extra_attr, u_uninit, u_evil_key):
+        with pytest.raises(StackableGuideError):
+            evaluate_stackable_guide_assembly_qc(
+                bad_u,
+                reduction_plane=plane,
+                implant_platforms_lps=plats,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=th,
+            )
+        with pytest.raises(StackableGuideError):
+            evaluate_stackable_guide_assembly_qc(
+                valid_anc,
+                reduction_plane=plane,
+                implant_platforms_lps=bad_u,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=th,
+            )
+
+    # Legitimate exact UserList with plain list storage MUST still pass in both positions
+    qc_ok = evaluate_stackable_guide_assembly_qc(
+        UserList(valid_anc),
+        reduction_plane=plane,
+        implant_platforms_lps=UserList(plats),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=th,
+    )
+    assert qc_ok.status == "PASS" and qc_ok.failure_reasons == ()
+
+
+@pytest.mark.parametrize(
+    ("eps", "expected_status", "expected_area"),
+    [
+        (2.0 * math.asin(0.0019), "PASS", 800.0),
+        (2.0 * math.asin(0.002), "PASS", 800.0),
+        (2.0 * math.asin(0.0021), "FAIL", 800.0 * 0.0021),
+    ],
+)
+def test_22_r3_p3_1_near_antiparallel_cancellation_tolerance_both_sides_se3(
+    eps: float, expected_status: str, expected_area: float
+) -> None:
+    plane = _base_plane()
+    plats = _default_platforms()
+    pts_p31 = [(-20.0, -10.0, 4.0), (20.0, -10.0, 4.0), (20.0, 10.0, 4.0), (-20.0, 10.0, 4.0)]
+    axes_p31 = [
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+        (math.sin(eps), 0.0, -math.cos(eps)),
+    ]
+    anc_p31 = [IndexingAnchorSpec(f"R3AP_{idx}", pt, pt, ax, 1.5) for idx, (pt, ax) in enumerate(zip(pts_p31, axes_p31))]
+    th_180 = _base_thresholds(max_anchor_axis_divergence_deg=180.0)
+
+    areas: List[float] = []
+    for seed in [0] + list(range(501, 521)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        qc_ap = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_p31, rot, trans),
+            reduction_plane=_transform_plane_se3(plane, rot, trans),
+            implant_platforms_lps=[_apply_se3_point(rot, trans, p) for p in plats],
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_180,
+        )
+        assert qc_ap.status == expected_status
+        assert qc_ap.anchor_tripod_area_mm2 is not None
+        assert qc_ap.anchor_tripod_area_mm2 == pytest.approx(expected_area, abs=1e-6)
+        areas.append(qc_ap.anchor_tripod_area_mm2)
+        if expected_status == "PASS":
+            assert qc_ap.failure_reasons == ()
+        else:
+            assert qc_ap.failure_reasons == (
+                "ANCHOR_TRIPOD_SPAN_INSUFFICIENT",
+                "ANCHOR_TRIPOD_AREA_INSUFFICIENT",
+            )
+        diag_ap = stackable_guide_assembly_diagnostics(qc_ap, case_tag="r3_p3_1")
+        assert diag_ap["status"] == expected_status
+        json.dumps(diag_ap, allow_nan=False)
+    assert max(areas) - min(areas) < 1e-9

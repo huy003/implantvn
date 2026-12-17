@@ -97,7 +97,11 @@ _LINEAR_2D_SV_REL_TOL = 1e-6
 _COV_2D_SV_REL_TOL = 1e-12
 _NONCOPLANAR_3D_SV_REL_TOL = 2e-2
 _NONCOPLANAR_3D_COV_REL_TOL = 4e-4
+_NONCOPLANAR_3D_SV_AMBIGUITY_MIN = 1e-2
+_NONCOPLANAR_3D_COV_AMBIGUITY_MIN = 1e-4
+_RANK_ROUNDOFF_REL_BAND = 1e-6
 _REFLECTION_RMS_SEP_REL_TOL = 1e-6
+_AMBIGUOUS_MIRROR_RMS_DOMINANCE = 0.5
 _MIN_AXIS_MEAN_NORM = 1e-3
 
 _ALLOWED_NUMPY_INT_TYPES = frozenset(
@@ -898,14 +902,18 @@ def _kabsch_so3_and_reflection(
 
     # Reflection check:
     # 1. Always evaluate 2D insertion-plane chirality perpendicular to shared_axis_unit using
-    #    linear singular values (1e-6) and consistent squared covariance tolerance (1e-12):
-    #    det_2d < 0 unconditionally flags IMPROPER_REFLECTION_DETECTED.
-    # 2. For pure out-of-plane 3D reflections (det_orth < 0 while det_2d >= 0), require genuine
-    #    3D non-coplanarity on both point sets (linear SV ratio > 2e-2, covariance ratio > 4e-4)
-    #    plus clear SO(3) vs O(3)\SO(3) RMS separation so sub-tolerance Z jitter on near-planar
-    #    arches never false-fires while true 3D vertical mirrors remain caught.
+    #    linear singular values (1e-6) and consistent squared covariance tolerance (1e-12) with
+    #    a conservative relative roundoff band (1e-6): det_2d < 0 unconditionally flags
+    #    IMPROPER_REFLECTION_DETECTED.
+    # 2. For pure out-of-plane 3D reflections (det_orth < 0 while det_2d >= 0), guard both rank
+    #    cutoffs with a relative roundoff band (1e-6) and add a conservative ambiguity band
+    #    (linear SV ratio in [1e-2, 2e-2), covariance ratio in [1e-4, 4e-4)) evaluated by
+    #    proper SO(3) vs improper O(3)\SO(3) RMS separation and reflection RMS dominance so
+    #    sub-tolerance near-planar Z jitter never false-fires while true vertical mirrors remain
+    #    caught stably across SE(3) 1000 mm transforms without boundary flips.
     improper = False
     if scale_x > 0.0 and scale_y > 0.0:
+        rank_guard = 1.0 - _RANK_ROUNDOFF_REL_BAND
         e1, e2 = _orthonormal_plane_basis(shared_axis_unit)
         e_basis = np.array([e1, e2], dtype=np.float64).T  # (3, 2)
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
@@ -935,13 +943,15 @@ def _kabsch_so3_and_reflection(
                 and np.all(np.isfinite(vt2))
             ):
                 raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+            sv2_thr = _LINEAR_2D_SV_REL_TOL * rank_guard
+            cov2_thr = _COV_2D_SV_REL_TOL * rank_guard
             if (
                 float(sx[0]) > 0.0
-                and float(sx[1]) > _LINEAR_2D_SV_REL_TOL * float(sx[0])
+                and float(sx[1]) >= sv2_thr * float(sx[0])
                 and float(sy[0]) > 0.0
-                and float(sy[1]) > _LINEAR_2D_SV_REL_TOL * float(sy[0])
+                and float(sy[1]) >= sv2_thr * float(sy[0])
                 and float(s2[0]) > 0.0
-                and float(s2[1]) > _COV_2D_SV_REL_TOL * float(s2[0])
+                and float(s2[1]) >= cov2_thr * float(s2[0])
             ):
                 with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
                     det_2d = float(np.linalg.det(vt2.T @ u2.T))
@@ -961,23 +971,46 @@ def _kabsch_so3_and_reflection(
                 raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
             sx3_0_norm = float(sx3[0])
             sy3_0_norm = float(sy3[0])
-            if (
-                sx3_0_norm > 0.0
-                and sy3_0_norm > 0.0
-                and min(float(sx3[2]) / sx3_0_norm, float(sy3[2]) / sy3_0_norm) > _NONCOPLANAR_3D_SV_REL_TOL
-                and float(s_vals[0]) > 0.0
-                and float(s_vals[2]) > _NONCOPLANAR_3D_COV_REL_TOL * float(s_vals[0])
-            ):
-                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-                    resid_orth = y_centered - (x_centered @ r_orth.T)
-                if not np.all(np.isfinite(resid_orth)):
-                    raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-                rms_orth = _residual_rms(resid_orth, n_pts)
-                sx3_0 = scale_x * sx3_0_norm
-                if not math.isfinite(sx3_0):
-                    raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-                if kabsch_rms - rms_orth > _REFLECTION_RMS_SEP_REL_TOL * max(1.0, sx3_0):
-                    improper = True
+            s_vals_0 = float(s_vals[0])
+            if sx3_0_norm > 0.0 and sy3_0_norm > 0.0 and s_vals_0 > 0.0:
+                sx3_2 = float(sx3[2])
+                sy3_2 = float(sy3[2])
+                s_vals_2 = float(s_vals[2])
+                sv_clear_thr = _NONCOPLANAR_3D_SV_REL_TOL * rank_guard
+                cov_clear_thr = _NONCOPLANAR_3D_COV_REL_TOL * rank_guard
+                sv_ambig_thr = _NONCOPLANAR_3D_SV_AMBIGUITY_MIN * rank_guard
+                cov_ambig_thr = _NONCOPLANAR_3D_COV_AMBIGUITY_MIN * rank_guard
+                is_clear_3d = (
+                    sx3_2 >= sv_clear_thr * sx3_0_norm
+                    and sy3_2 >= sv_clear_thr * sy3_0_norm
+                    and s_vals_2 >= cov_clear_thr * s_vals_0
+                )
+                is_ambig_3d = (
+                    not is_clear_3d
+                    and sx3_2 >= sv_ambig_thr * sx3_0_norm
+                    and sy3_2 >= sv_ambig_thr * sy3_0_norm
+                    and s_vals_2 >= cov_ambig_thr * s_vals_0
+                )
+                if is_clear_3d or is_ambig_3d:
+                    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                        resid_orth = y_centered - (x_centered @ r_orth.T)
+                    if not np.all(np.isfinite(resid_orth)):
+                        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                    rms_orth = _residual_rms(resid_orth, n_pts)
+                    sx3_0 = scale_x * sx3_0_norm
+                    if not math.isfinite(sx3_0):
+                        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                    rms_sep = kabsch_rms - rms_orth
+                    rms_sep_min = _REFLECTION_RMS_SEP_REL_TOL * rank_guard * max(1.0, sx3_0)
+                    if is_clear_3d:
+                        if rms_sep >= rms_sep_min:
+                            improper = True
+                    elif (
+                        rms_sep >= rms_sep_min
+                        and kabsch_rms > 0.0
+                        and rms_orth <= (_AMBIGUOUS_MIRROR_RMS_DOMINANCE + _RANK_ROUNDOFF_REL_BAND) * kabsch_rms
+                    ):
+                        improper = True
 
     return kabsch_rms, improper
 
@@ -1022,7 +1055,9 @@ def _compute_stackable_qc_core(
         sum_y = math.fsum(u[1] for u in unit_axes)
         sum_z = math.fsum(u[2] for u in unit_axes)
         sum_norm = math.hypot(sum_x, sum_y, sum_z)
-        if math.isfinite(sum_norm) and sum_norm > _MIN_AXIS_MEAN_NORM * float(n_anchors):
+        axis_cutoff = _MIN_AXIS_MEAN_NORM * float(n_anchors)
+        axis_tol = _BOUNDARY_REL_EPS * max(1.0, float(n_anchors))
+        if math.isfinite(sum_norm) and sum_norm > axis_cutoff + axis_tol:
             shared_axis = _safe_unit_vec3((sum_x, sum_y, sum_z), "shared_insertion_axis_lps")
         else:
             shared_axis = n_occ
@@ -1172,20 +1207,35 @@ def _materialize_bounded_sequence(
     allow_empty: bool,
     label: str,
 ) -> List[object]:
-    if type(seq) not in (list, tuple, deque, UserList):
+    stype = type(seq)
+    if stype is UserList:
+        try:
+            raw_dict = object.__getattribute__(seq, "__dict__")
+        except AttributeError:
+            raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER") from None
+        if type(raw_dict) is not dict:
+            raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER")
+        dict_keys = list(raw_dict.keys())
+        if len(dict_keys) != 1 or type(dict_keys[0]) is not str or dict_keys[0] != "data":
+            raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER")
+        backing = raw_dict["data"]
+        if type(backing) is not list:
+            raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER")
+        n_items = list.__len__(backing)
+        if n_items < 0 or (not allow_empty and n_items == 0) or n_items > max_len:
+            raise StackableGuideError(
+                f"{label}: EXCEEDS_MAX_COUNT" if allow_empty else f"{label}: EMPTY_OR_EXCEEDS_MAX"
+            )
+        return list(backing)
+
+    if stype not in (list, tuple, deque):
         raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER")
-    try:
-        n_items = len(seq)  # type: ignore[arg-type]
-    except (TypeError, OverflowError, AttributeError):
-        raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER") from None
+    n_items = len(seq)  # type: ignore[arg-type]
     if type(n_items) is not int or n_items < 0 or (not allow_empty and n_items == 0) or n_items > max_len:
         raise StackableGuideError(
             f"{label}: EXCEEDS_MAX_COUNT" if allow_empty else f"{label}: EMPTY_OR_EXCEEDS_MAX"
         )
-    try:
-        items = list(seq)  # type: ignore[call-overload]
-    except (TypeError, OverflowError, AttributeError, IndexError, KeyError):
-        raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER") from None
+    items = list(seq)  # type: ignore[call-overload]
     if len(items) != n_items or (not allow_empty and len(items) == 0) or len(items) > max_len:
         raise StackableGuideError(
             f"{label}: EXCEEDS_MAX_COUNT" if allow_empty else f"{label}: EMPTY_OR_EXCEEDS_MAX"

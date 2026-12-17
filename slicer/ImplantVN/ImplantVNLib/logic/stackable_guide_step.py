@@ -79,7 +79,11 @@ _LINEAR_2D_SV_REL_TOL = 1e-6
 _COV_2D_SV_REL_TOL = 1e-12
 _NONCOPLANAR_3D_SV_REL_TOL = 2e-2
 _NONCOPLANAR_3D_COV_REL_TOL = 4e-4
+_NONCOPLANAR_3D_SV_AMBIGUITY_MIN = 1e-2
+_NONCOPLANAR_3D_COV_AMBIGUITY_MIN = 1e-4
+_RANK_ROUNDOFF_REL_BAND = 1e-6
 _REFLECTION_RMS_SEP_REL_TOL = 1e-6
+_AMBIGUOUS_MIRROR_RMS_DOMINANCE = 0.5
 _MIN_AXIS_MEAN_NORM = 1e-3
 
 
@@ -373,7 +377,9 @@ def _independent_recompute(
         sy = math.fsum(u[1] for u in unit_axes)
         sz = math.fsum(u[2] for u in unit_axes)
         sn = math.hypot(sx, sy, sz)
-        if math.isfinite(sn) and sn > _MIN_AXIS_MEAN_NORM * float(n_anchors):
+        axis_cutoff = _MIN_AXIS_MEAN_NORM * float(n_anchors)
+        axis_tol = _BOUNDARY_REL_EPS * max(1.0, float(n_anchors))
+        if math.isfinite(sn) and sn > axis_cutoff + axis_tol:
             shared_axis = _safe_unit3((sx, sy, sz), "shared_insertion_axis_lps")
         else:
             shared_axis = n_occ
@@ -484,6 +490,7 @@ def _independent_recompute(
 
             improper_ref = False
             if scale_x > 0.0 and scale_y > 0.0:
+                rank_guard = 1.0 - _RANK_ROUNDOFF_REL_BAND
                 e_basis = np.array([e1, e2], dtype=np.float64).T
                 with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
                     x_2d = x_norm @ e_basis
@@ -512,13 +519,15 @@ def _independent_recompute(
                         and np.all(np.isfinite(vt2))
                     ):
                         raise StackableGuideStepError("anchors: KABSCH_SVD_NONFINITE")
+                    sv2_thr = _LINEAR_2D_SV_REL_TOL * rank_guard
+                    cov2_thr = _COV_2D_SV_REL_TOL * rank_guard
                     if (
                         float(sx_2d[0]) > 0.0
-                        and float(sx_2d[1]) > _LINEAR_2D_SV_REL_TOL * float(sx_2d[0])
+                        and float(sx_2d[1]) >= sv2_thr * float(sx_2d[0])
                         and float(sy_2d[0]) > 0.0
-                        and float(sy_2d[1]) > _LINEAR_2D_SV_REL_TOL * float(sy_2d[0])
+                        and float(sy_2d[1]) >= sv2_thr * float(sy_2d[0])
                         and float(s2[0]) > 0.0
-                        and float(s2[1]) > _COV_2D_SV_REL_TOL * float(s2[0])
+                        and float(s2[1]) >= cov2_thr * float(s2[0])
                     ):
                         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
                             det_2d = float(np.linalg.det(vt2.T @ u2.T))
@@ -538,23 +547,47 @@ def _independent_recompute(
                         raise StackableGuideStepError("anchors: KABSCH_SVD_NONFINITE")
                     sx3_0_norm = float(sx3[0])
                     sy3_0_norm = float(sy3[0])
-                    if (
-                        sx3_0_norm > 0.0
-                        and sy3_0_norm > 0.0
-                        and min(float(sx3[2]) / sx3_0_norm, float(sy3[2]) / sy3_0_norm) > _NONCOPLANAR_3D_SV_REL_TOL
-                        and float(s_vals[0]) > 0.0
-                        and float(s_vals[2]) > _NONCOPLANAR_3D_COV_REL_TOL * float(s_vals[0])
-                    ):
-                        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-                            resid_orth = y_centered - (x_centered @ r_orth.T)
-                        if not np.all(np.isfinite(resid_orth)):
-                            raise StackableGuideStepError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-                        rms_orth = _residual_rms(resid_orth, n_anchors)
-                        sx3_0 = scale_x * sx3_0_norm
-                        if not math.isfinite(sx3_0):
-                            raise StackableGuideStepError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-                        if kabsch_rms - rms_orth > _REFLECTION_RMS_SEP_REL_TOL * max(1.0, sx3_0):
-                            improper_ref = True
+                    s_vals_0 = float(s_vals[0])
+                    if sx3_0_norm > 0.0 and sy3_0_norm > 0.0 and s_vals_0 > 0.0:
+                        sx3_2 = float(sx3[2])
+                        sy3_2 = float(sy3[2])
+                        s_vals_2 = float(s_vals[2])
+                        sv_clear_thr = _NONCOPLANAR_3D_SV_REL_TOL * rank_guard
+                        cov_clear_thr = _NONCOPLANAR_3D_COV_REL_TOL * rank_guard
+                        sv_ambig_thr = _NONCOPLANAR_3D_SV_AMBIGUITY_MIN * rank_guard
+                        cov_ambig_thr = _NONCOPLANAR_3D_COV_AMBIGUITY_MIN * rank_guard
+                        is_clear_3d = (
+                            sx3_2 >= sv_clear_thr * sx3_0_norm
+                            and sy3_2 >= sv_clear_thr * sy3_0_norm
+                            and s_vals_2 >= cov_clear_thr * s_vals_0
+                        )
+                        is_ambig_3d = (
+                            not is_clear_3d
+                            and sx3_2 >= sv_ambig_thr * sx3_0_norm
+                            and sy3_2 >= sv_ambig_thr * sy3_0_norm
+                            and s_vals_2 >= cov_ambig_thr * s_vals_0
+                        )
+                        if is_clear_3d or is_ambig_3d:
+                            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                                resid_orth = y_centered - (x_centered @ r_orth.T)
+                            if not np.all(np.isfinite(resid_orth)):
+                                raise StackableGuideStepError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                            rms_orth = _residual_rms(resid_orth, n_anchors)
+                            sx3_0 = scale_x * sx3_0_norm
+                            if not math.isfinite(sx3_0):
+                                raise StackableGuideStepError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                            rms_sep = kabsch_rms - rms_orth
+                            rms_sep_min = _REFLECTION_RMS_SEP_REL_TOL * rank_guard * max(1.0, sx3_0)
+                            if is_clear_3d:
+                                if rms_sep >= rms_sep_min:
+                                    improper_ref = True
+                            elif (
+                                rms_sep >= rms_sep_min
+                                and kabsch_rms > 0.0
+                                and rms_orth
+                                <= (_AMBIGUOUS_MIRROR_RMS_DOMINANCE + _RANK_ROUNDOFF_REL_BAND) * kabsch_rms
+                            ):
+                                improper_ref = True
 
     plat_clearances: List[float] = []
     for idx, plat in enumerate(platforms_clean):
