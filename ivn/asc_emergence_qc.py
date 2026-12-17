@@ -1754,13 +1754,13 @@ def _find_aperture_faces(
 
     # A side exit can reach the incisal roof. Classify the transition at
     # the shared edge, independently of the height of a distant cusp.
-    # Only climb from a steeper flank onto a coronal surface above the
-    # entire exit disk. The reverse transition is an exposed shoulder.
+    # Climb from a steeper flank onto a roof whenever the shared edge is
+    # coronal to the exit point itself; the bore radius plays no part,
+    # so the walk is continuous in the exit position. The reverse
+    # transition (roof -> flank) is an exposed shoulder.
     if coronal_axis_frame is not None:
         heights = V_frame @ coronal_axis_frame
-        disk_top = float(p_cap_frame @ coronal_axis_frame) + bore_radius_mm * math.hypot(
-            coronal_axis_frame[0], coronal_axis_frame[1]
-        )
+        exit_height = float(p_cap_frame @ coronal_axis_frame)
         # The near lip is the minimum axial coordinate of the intersection
         # of the bore cylinder and the exit plane, over all azimuths.
         rim_start = p_cap_frame[2] - bore_radius_mm * math.hypot(
@@ -1770,19 +1770,19 @@ def _find_aperture_faces(
             (face_normals_frame[:, 2] > 1.0e-6)
             & (face_normals_frame @ coronal_axis_frame >= math.cos(_MAX_ROOF_INCLINATION) - 1.0e-10)
         )
-        cos_turn = math.cos(_MAX_ROOF_TURN) - 1.0e-10
         pending = deque(fid for fid in table if not roof[fid])
         while pending:
             fid = pending.popleft()
             for nb, u, v in face_adj_edges[fid]:
                 if not roof[nb] or nb in seams[fid]:
                     continue
-                if roof[fid]:
-                    # Follow gentle curvature within the opening, stopping
-                    # at a distinct fold or the far side of the table.
-                    if face_normals_frame[fid] @ face_normals_frame[nb] < cos_turn:
-                        continue
-                elif min(heights[u], heights[v]) <= disk_top + tol_dist:
+                # Both faces lie within the roof cone of the tooth axis, so
+                # any fold between them is occlusal anatomy (a ridge or a
+                # fossa), not the end of the table. The table ends at a
+                # roof -> flank shoulder. A coplanar pair is one facet: its
+                # diagonal is a triangulation artifact, never a boundary.
+                coplanar = math.hypot(*(face_normals_frame[nb] - face_normals_frame[fid])) <= 1.0e-9
+                if not roof[fid] and min(heights[u], heights[v]) <= exit_height + tol_dist:
                     continue
                 segment = [tuple(V_frame[u]), tuple(V_frame[v])]
                 cuts_disk = _min_radial_dist_origin_to_convex_poly_xy(segment) <= bore_radius_mm + radial_tol
@@ -1794,7 +1794,7 @@ def _find_aperture_faces(
                     # side. Keep the boundary where an uncut facet turns
                     # back into the channel, and never bridge to another
                     # piece of the disk via the exterior of the aperture.
-                    if roof[fid] and min(V_frame[u, 2], V_frame[v, 2]) <= rim_start + tol_dist:
+                    if roof[fid] and not coplanar and min(V_frame[u, 2], V_frame[v, 2]) <= rim_start + tol_dist:
                         continue
                     if _min_radial_dist_origin_to_convex_poly_xy(tri_all[nb].tolist()) < bore_radius_mm - radial_tol:
                         continue
@@ -1953,10 +1953,9 @@ def _compute_continuous_min_wall_thickness(
     *,
     s_in: float,
     s_out: float,
-    exit_nrm_bore: np.ndarray,
-    exit_opening: Set[int],
+    exit_seams: Dict[int, Set[int]],
     entry_opening: Set[int],
-    cap_seams: Dict[int, Set[int]],
+    entry_seams: Dict[int, Set[int]],
     face_adj_edges: List[List[Tuple[int, int, int]]],
     bore_radius_mm: float,
 ) -> float:
@@ -1965,8 +1964,10 @@ def _compute_continuous_min_wall_thickness(
     On a table the inside of the disk is removed, and its circular rim is
     the bore itself. The radial clearance across the remaining material
     ends at the table-to-wall boundary, never at an internal triangulation
-    edge. On lateral faces use the entire clipped polygon. Its radial
+    edge. On lateral faces use the entire polygon above ``s_in``. Its radial
     image is an interval, so a minimum inside the disk means perforation.
+    ``exit_seams`` / ``entry_seams`` map each table face to its continuous
+    seams (keys are the full exit / entry tables).
     """
     channel_len = s_out - s_in
     s_scale = max(1.0, abs(s_in), abs(s_out))
@@ -1974,32 +1975,34 @@ def _compute_continuous_min_wall_thickness(
 
     radial_tol = 1.0e-11 * max(1.0, bore_radius_mm)
     min_radial = float("inf")
-    # With an oblique bore the centre ray can exit the taper before
-    # the far lip reaches the shoulder. Check the entire forward disk
-    # for exposed edges, even above the centre's exit plane. The angle
+    # The exit cap is the whole continuous table, not only its pierced
+    # part. Its boundary is the outer edge of the remaining material,
+    # at any height: in a concave fossa the bore keeps cutting ceramic
+    # up the rising cusp slopes above the centre exit s_out. The angle
     # used to grow the aperture cannot exempt a steep adjacent wall.
-    for fid in exit_opening:
+    exit_table = set(exit_seams)
+    for fid in sorted(exit_table):
         for nb, u, v in face_adj_edges[fid]:
-            if nb in cap_seams[fid]:
+            if nb in exit_seams[fid]:
                 continue
             edge = _clip_poly_by_linear([tuple(V_bore[u]), tuple(V_bore[v])], 0.0, 0.0, -1.0, s_in)
+            if not edge:
+                continue
             min_radial = min(min_radial, _min_radial_dist_origin_to_convex_poly_xy(edge))
             if min_radial <= bore_radius_mm + radial_tol:
                 return 0.0
-    # At transverse coordinate (x,y) the sleeve ends on the actual exit
-    # plane n·(x,y,s-s_out) = 0. Its far rim can lie above s_out even
-    # when no exposed edge of the opening is near the thinnest wall.
-    nx, ny, ns = map(float, exit_nrm_bore)
-    exit_plane = (nx, ny, ns, -ns * s_out)
-    signed = V_bore @ exit_nrm_bore - ns * s_out
-    cand_ids = np.flatnonzero(
-        (np.min(signed[F_w], axis=1) <= tol_s) & (np.max(V_bore[:, 2][F_w], axis=1) > s_in + tol_s)
-    )
+    # Every other face above s_in is a wall of the screwdriver cylinder,
+    # with no upper clip. A single plane tangent at the centre exit cuts
+    # away cusp walls rising beside a fossa exit; any coronal envelope
+    # leaves a cliff where a thin wall crosses it. Material above the
+    # exit that is radially close to the extended cylinder is still the
+    # thinnest ceramic around the access opening.
+    cand_ids = np.flatnonzero(np.max(V_bore[:, 2][F_w], axis=1) > s_in + tol_s)
 
     for fid in cand_ids.tolist():
-        if fid in exit_opening:
-            # All its exposed edges were already measured without the
-            # planar approximation. Its pierced interior is not a wall.
+        if fid in exit_table:
+            # All its exposed edges were already measured above. Its
+            # pierced interior and inner seams are not walls.
             continue
         poly: List[Tuple[float, float, float]] = [
             tuple(float(v) for v in V_bore[F_w[fid, 0]]),
@@ -2007,7 +2010,6 @@ def _compute_continuous_min_wall_thickness(
             tuple(float(v) for v in V_bore[F_w[fid, 2]]),
         ]
         poly = _clip_poly_by_linear(poly, 0.0, 0.0, -1.0, s_in)
-        poly = _clip_poly_by_linear(poly, *exit_plane)
         if not poly:
             continue
         # The continuous radial image of the clipped polygon is [lo, hi].
@@ -2016,7 +2018,7 @@ def _compute_continuous_min_wall_thickness(
         lo = _min_radial_dist_origin_to_convex_poly_xy(poly)
         if lo >= min_radial:
             continue
-        seams = cap_seams.get(fid)
+        seams = entry_seams.get(fid)
         if seams is None:
             min_radial = lo
             continue
@@ -2040,7 +2042,6 @@ def _compute_continuous_min_wall_thickness(
                 continue
             edge = [tuple(V_bore[u]), tuple(V_bore[v])]
             edge = _clip_poly_by_linear(edge, 0.0, 0.0, -1.0, s_in)
-            edge = _clip_poly_by_linear(edge, *exit_plane)
             if edge:
                 radius = max(lo, _min_radial_dist_origin_to_convex_poly_xy(edge))
                 min_radial = min(min_radial, radius)
@@ -2152,13 +2153,28 @@ def _compute_facial_incisal_margin_mm(
     # Ascend the facial wall to the first local crest. A shallow bevel
     # turning abruptly into a flatter roof still belongs to the wall.
     # On a gradual vault use the first tangent within the roof bound.
+    # A shallow segment followed by a steep ascent is a step: either a
+    # cervical collar / bulge below the facial wall, or the occlusal table
+    # below a taller opposite cusp. The bore exit decides: the step is
+    # passed while the top of the steep run is not palatal to the exit,
+    # so the crest found is never on the far side of the opening.
+    f_exit = float(np.dot(p_exit_rel, facial_normal_hat))
     slopes = [math.atan2(v - y, x - u) for (x, y), (u, v) in zip(roof, roof[1:])]
+    steep = _MAX_ROOF_INCLINATION + 1.0e-10
     crest = 0
     for i, inclination in enumerate(slopes):
-        if inclination <= _MAX_ROOF_INCLINATION + 1.0e-10:
+        if inclination <= steep:
             # A single sloped table may end directly at the opposite
             # wall. Only a flatter roof segment can identify a bevel.
             following = slopes[i + 1] if i + 1 < len(slopes) else inclination
+            if following > steep:
+                top = i + 1
+                while top < len(slopes) and slopes[top] > steep:
+                    top += 1
+                if roof[top][0] >= f_exit - tol:
+                    crest += 1
+                    continue
+                break
             if following < -_MAX_ROOF_INCLINATION or inclination - max(0.0, following) <= _MAX_ROOF_TURN + 1.0e-10:
                 break
         crest += 1
@@ -2484,10 +2500,9 @@ def evaluate_asc_emergence_qc(
         F_w,
         s_in=s_in,
         s_out=s_out,
-        exit_nrm_bore=exit_nrm_bore,
-        exit_opening=exit_opening,
+        exit_seams=exit_seams,
         entry_opening=entry_opening,
-        cap_seams={**exit_seams, **entry_seams},
+        entry_seams=entry_seams,
         face_adj_edges=face_adj_edges,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
     )
