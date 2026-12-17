@@ -613,7 +613,7 @@ def test_p1_3_seg_runner_nifti_f32_overflow_cache_nan_symlink_and_config_overflo
     with pytest.raises(seg_runner.SegmentationError):
         seg_runner._load_from_cache(vol_ok, cfg, sha, "cpu", 0.0)
     with pytest.raises(seg_runner.SegmentationError):
-        seg_runner._write_cache_atomic(cache_dir, sha, raw_lbl, aff, {"schema_version": "seg_runner.v1"})
+        seg_runner._write_cache_atomic(cache_dir, sha, raw_lbl, aff, {"schema_version": seg_runner.CACHE_SCHEMA_VERSION})
 
 
 # =============================================================================
@@ -1330,15 +1330,16 @@ def test_r2_p0_2_p0_3_p1_9_xnav_created_utc_dup_tar_tampered_label_and_preset_ph
                 max_implant_diameter_mm=6.0,
             )
         _assert_zero_echo(exc_bad_ts, (bad_ts,))
-        qc_nophi = xce.verify_xnav_case_export_integrity(
-            {**valid_payload, "provenance": {"created_utc": bad_ts}},
-            min_implant_length_mm=6.0,
-            max_implant_length_mm=18.0,
-            min_implant_diameter_mm=3.0,
-            max_implant_diameter_mm=6.0,
-            require_phi_free=False,
-        )
-        assert qc_nophi.phi_free is False and qc_nophi.n_phi_findings >= 1
+        with pytest.raises(NavExportError) as exc_nophi:
+            xce.verify_xnav_case_export_integrity(
+                {**valid_payload, "provenance": {"created_utc": bad_ts}},
+                min_implant_length_mm=6.0,
+                max_implant_length_mm=18.0,
+                min_implant_diameter_mm=3.0,
+                max_implant_diameter_mm=6.0,
+                require_phi_free=False,
+            )
+        _assert_zero_echo(exc_nophi, (bad_ts,))
 
     # Valid strict ISO-8601 UTC passes created_utc check
     qc_ok = xce.verify_xnav_case_export_integrity(
@@ -2140,6 +2141,7 @@ def test_r3_p1_2_ekb_single_snapshot_allowlist_blocks_toctou_swap(
 
     row = kb.records()[-1]["review"]
     assert row["reviewer"] == REVIEWER
+    assert row["reviewers_allowlist_path"] == "allow2.json"
     assert row["reviewers_allowlist_sha256"] == hashlib.sha256(old_bytes).hexdigest()
     assert kb.verify()[0] == 2
 
@@ -2330,3 +2332,457 @@ def test_r3_p3_1_ekb_append_o1_fast_path_zero_quadratic_copies_and_tamper_detect
         kb_t.records()
     with pytest.raises(KnowledgeError):
         kb_t.record_proposal(case_ref="SYN-LIN-AFTER", site_fdi=46, candidates=cands, result=res, config=cfg)
+
+
+# =============================================================================
+# R4 Regression Suite — Closes ALL 5 AUDIT_V2171R2 Findings (1 P0, 2 P1, 2 P2)
+# =============================================================================
+
+AUDIT_V2171R2_P0_1_NOTE_VECTORS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("đường dẫn duong van a", ("duong van a", "van a")),
+    ("đường dẫn DuongVanA", ("DuongVanA",)),
+    ("Đường bao máng duong van a", ("duong van a",)),
+    ("Mài đỉnh múi mai dinh a", ("mai dinh a",)),
+    ("01nguyen_gia_a", ("01nguyen_gia_a", "nguyen", "gia")),
+    ("nguyen_quynh_a", ("nguyen_quynh_a", "nguyen", "quynh")),
+    ("01nguyen_quynh_a", ("01nguyen_quynh_a", "nguyen", "quynh")),
+    ("01nguyengiaa", ("01nguyengiaa", "nguyengiaa")),
+    ("nguyenquynha", ("nguyenquynha",)),
+    ("^John", ("^John", "John")),
+    ("John^", ("John^", "John")),
+    ("A^B", ("A^B",)),
+    ("ghi chú ^John", ("^John", "John")),
+    ("do thi lan", ("do thi lan", "lan")),
+    ("le thu ha", ("le thu ha",)),
+)
+
+AUDIT_V2171R2_P0_1_ID_VECTORS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("01nguyen_gia_a", ("01nguyen_gia_a", "nguyen", "gia")),
+    ("nguyen_quynh_a", ("nguyen_quynh_a", "nguyen", "quynh")),
+    ("01nguyen_quynh_a", ("01nguyen_quynh_a", "nguyen", "quynh")),
+    ("01nguyengiaa", ("01nguyengiaa",)),
+    ("nguyenquynha", ("nguyenquynha",)),
+    ("^John", ("^John", "John")),
+    ("John^", ("John^", "John")),
+    ("A^B", ("A^B",)),
+)
+
+
+@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_NOTE_VECTORS)
+def test_r4_p0_1_scoped_vn_exemption_digit_prefix_surname_variants_and_caret_in_notes(
+    tmp_path: Path, attack: str, secrets: Tuple[str, ...]
+) -> None:
+    # 1) EKB store.py (note + verify)
+    kb = KnowledgeBase(tmp_path / "ekb_r4.jsonl")
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    rid = kb.record_proposal(case_ref="SYN-R4-01", site_fdi=46, candidates=cands, result=res, config=cfg)
+    kb.record_review(
+        rid, reviewer=REVIEWER, verdict="accepted", base_candidate_id="A", approved_plan=cands[0].plan, reasons={}
+    )
+    with pytest.raises(KnowledgeError) as exc_kb:
+        kb.record_followup(rid, by=REVIEWER, date="2026-12-17", outcome={"note": attack})
+    _assert_zero_echo(exc_kb, secrets)
+    assert kb.verify()[0] == 2
+
+    # 2) real_setup.py (unlock JSON)
+    u = _make_unlock_fixture()
+    u["clinic_note"] = attack
+    out_u = tmp_path / "unlock_r4.local.json"
+    with pytest.raises(real_setup.SetupError) as exc_u:
+        real_setup.save_unlock(u, path=out_u)
+    _assert_zero_echo(exc_u, secrets)
+    assert not out_u.exists()
+
+    # 3) xnav_case_export.py (standalone QC + disk verifier)
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    pkg_dir = tmp_path / "pkg_r4"
+    files = xce.export_xnav_research(
+        pkg_dir,
+        case_id="SYN-R4-01",
+        site_fdi=46,
+        volume=vol,
+        implant_id="IMP-46",
+        platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+    )
+    xnav_obj = json.loads(files[xce.XNAV_JSON_NAME].read_text(encoding="utf-8"))
+    xnav_obj["audit_note"] = attack
+    bounds = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    with pytest.raises(NavExportError) as exc_qc:
+        xce.verify_xnav_case_export_integrity(xnav_obj, **bounds)
+    _assert_zero_echo(exc_qc, secrets)
+    qc_soft = xce.verify_xnav_case_export_integrity(xnav_obj, **bounds, require_phi_free=False)
+    assert qc_soft.phi_free is False and qc_soft.n_phi_findings >= 1
+
+    from ivn import nav_export as nav_mod
+
+    raw_j = (json.dumps(xnav_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    files[xce.XNAV_JSON_NAME].write_bytes(raw_j)
+    files[xce.XNAV_TAR_NAME].write_bytes(
+        nav_mod.mininavident_style_tar({xce.NAV_PLAN_NAME: files[xce.NAV_PLAN_NAME].read_bytes(), xce.XNAV_JSON_NAME: raw_j})
+    )
+    with pytest.raises(NavExportError) as exc_disk:
+        xce.verify_xnav_research_package(pkg_dir)
+    _assert_zero_echo(exc_disk, secrets)
+
+
+@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_ID_VECTORS)
+def test_r4_p0_1_identifiers_blocked_across_ekb_xnav_and_mesh_qc_zero_echo(
+    tmp_path: Path, attack: str, secrets: Tuple[str, ...]
+) -> None:
+    # 1) EKB case_ref
+    kb = KnowledgeBase(tmp_path / "ekb_id.jsonl")
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    with pytest.raises(KnowledgeError) as exc_kb:
+        kb.record_proposal(case_ref=attack, site_fdi=46, candidates=cands, result=res, config=cfg)
+    _assert_zero_echo(exc_kb, secrets)
+
+    # 2) xnav_case_export case_id / implant_id
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    for idx, ov in enumerate(({"case_id": attack}, {"implant_id": attack})):
+        out_dir = tmp_path / f"xnav_id_{idx}"
+        kw: dict[str, Any] = dict(
+            case_id="SYN-R4-ID",
+            site_fdi=46,
+            volume=vol,
+            implant_id="IMP-46",
+            platform_lps=(1.0, 2.0, 3.0),
+            axis_lps=(0.0, 0.0, -1.0),
+            diameter_mm=4.0,
+            length_mm=10.0,
+        )
+        kw.update(ov)
+        with pytest.raises(NavExportError) as exc_x:
+            xce.export_xnav_research(out_dir, **kw)
+        _assert_zero_echo(exc_x, secrets)
+        assert not out_dir.exists()
+
+    # 3) mesh_qc part_id
+    v_box, f_box = _r2_cube_mesh((0.0, 0.0, 0.0), (10.0, 10.0, 10.0))
+    with pytest.raises(mesh_qc.MeshError) as exc_m:
+        mesh_qc.evaluate_guide_printability_mesh_qc(
+            v_box,
+            f_box,
+            min_edge_length_mm=0.5,
+            max_aspect_ratio=10.0,
+            min_wall_volume_mm3=10.0,
+            check_self_intersections=False,
+            part_id=attack,
+        )
+    _assert_zero_echo(exc_m, secrets)
+
+
+def test_r4_p0_1_preserves_clean_pseudonymous_ids_and_vietnamese_technical_phrases() -> None:
+    from ivn.phi_f06_guard import validate_clean_identifier, validate_pseudonymous_id
+
+    for clean_id in ("IVN-2026-001", "R46", "FDI46", "IMP-46", "duong_kinh_mm", "QUAD_1", "SITE_ID_4"):
+        assert validate_pseudonymous_id(clean_id, field_name="case_id") == clean_id
+    for clean_note in (
+        "đường dẫn mẫu",
+        "Đường bao máng hướng dẫn",
+        "Độ lệch góc trục răng 46",
+        "Phản ánh hình học vỏ kín",
+        "Lưu thành tệp mẫu",
+        "Mài đỉnh múi",
+        "Trần xoang hàm trên",
+        "Tỉ lệ thu nhỏ ổn định",
+        "bo sung do luong the tich ghep",
+    ):
+        assert validate_clean_identifier(clean_note, field_name="note") == clean_note
+
+
+def test_r4_p1_1_seg_runner_upgrade_invalidates_stale_v1_shifted_cache(tmp_path: Path) -> None:
+    assert seg_runner.CACHE_SCHEMA_VERSION == "seg_runner.v2"
+
+    # Five-label fixture with 24-voxel mandibular canal (matching AUDIT_V2171R2 P1-1 repro)
+    raw_ref = np.zeros((6, 6, 8), dtype=np.uint8)
+    raw_ref[1:3, 1:3, 1:3] = 1
+    raw_ref[3:5, 1:3, 1:3] = 2
+    raw_ref[1:3, 3:5, 1:3] = 3
+    raw_ref[3:5, 3:5, 1:3] = 4
+    raw_ref[2:4, 2:5, 3:7] = 5  # 2 * 3 * 4 = 24 canal voxels
+    assert int(np.count_nonzero(raw_ref == 5)) == 24
+
+    aff = np.eye(4, dtype=np.float64)
+    vol = Volume(data=np.zeros(raw_ref.shape, dtype=np.float32), affine=aff, spacing=(1.0, 1.0, 1.0), series_uid="SYN-R4-P11")
+
+    # Simulate stale pre-fix seg_runner.v1 cache entry decoded from vox_offset=348 (4-byte shift -> 48 differing canal voxels!)
+    shifted_raw = np.frombuffer(b"\x00\x00\x00\x00" + raw_ref.tobytes(order="C")[:-4], dtype=np.uint8).reshape(raw_ref.shape)
+    assert int(np.count_nonzero((shifted_raw == 5) != (raw_ref == 5))) == 48
+
+    cache_dir = tmp_path / "upgrade_cache"
+    cfg = seg_runner.SegRunnerConfig("cpu", "nnunet_cli", cache_dir, "SYN-R4-P11")
+    sha = seg_runner.compute_volume_hash(vol, model_version=cfg.model_version)
+    v1_meta = {
+        "schema_version": "seg_runner.v1",
+        "review_status": seg_runner.REVIEW_STATUS_DRAFT_AI,
+        "backend": cfg.backend,
+        "model_version": cfg.model_version,
+        "device_requested": "cpu",
+        "device_used": "cpu",
+        "input_sha256": sha,
+        "series_sha256": seg_runner._series_hash(vol),
+        "shape_kji": list(vol.data.shape),
+        "label_ids": {str(k): v for k, v in seg_runner.DENTAL_SEGMENTATOR_LABELS.items()},
+    }
+    seg_runner._write_cache_atomic(cache_dir, sha, shifted_raw, aff, v1_meta)
+
+    def _build_nii(vox_offset: float) -> Path:
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, raw_ref.shape[2], raw_ref.shape[1], raw_ref.shape[0], 1, 1, 1, 1)
+        struct.pack_into("<h", hdr, 70, 2)
+        struct.pack_into("<8f", hdr, 76, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<f", hdr, 108, vox_offset)
+        struct.pack_into("<2h", hdr, 252, 0, 1)
+        struct.pack_into("<4f", hdr, 280, -1.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, -1.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 1.0, 0.0)
+        hdr[344:348] = b"n+1\x00"
+        out_p = tmp_path / f"r4_vox_{int(vox_offset)}.nii"
+        out_p.write_bytes(bytes(hdr) + raw_ref.tobytes(order="C"))
+        return out_p
+
+    # 1) Uncorrected offset=348 MUST invalidate stale v1 cache and fail closed (never return shifted v1!)
+    nii_348 = _build_nii(348.0)
+    with pytest.raises(seg_runner.SegmentationError):
+        seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(nii_348)[0])
+
+    # 2) Corrected offset=352 invalidates stale v1 cache, recomputes with 0 differing canal voxels, and upgrades to v2!
+    nii_352 = _build_nii(352.0)
+    res_upgraded = seg_runner.run_segmentation(
+        vol, cfg, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(nii_352)[0]
+    )
+    assert res_upgraded.from_cache is False
+    assert res_upgraded.metadata["schema_version"] == "seg_runner.v2"
+    assert set(res_upgraded.label_ids.keys()) == {1, 2, 3, 4, 5}
+    assert int(np.count_nonzero(res_upgraded.labels["mandibular_canal"].data != (raw_ref == 5))) == 0
+
+    # 3) Subsequent call hits upgraded v2 cache with 0 differing canal voxels
+    res_hit = seg_runner.run_segmentation(
+        vol, cfg, runner_fn=lambda *_: (_ for _ in ()).throw(AssertionError("v2 cache should hit"))
+    )
+    assert res_hit.from_cache is True
+    assert res_hit.metadata["schema_version"] == "seg_runner.v2"
+    assert int(np.count_nonzero(res_hit.labels["mandibular_canal"].data != (raw_ref == 5))) == 0
+
+    # 4) Unknown/forged schema_version still fails closed
+    meta_p = cache_dir / f"{sha}.meta.json"
+    bad_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    bad_meta["schema_version"] = "seg_runner.v999"
+    meta_p.write_text(json.dumps(bad_meta), encoding="utf-8")
+    with pytest.raises(seg_runner.SegmentationError, match="schema_version"):
+        seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: raw_ref)
+
+
+def test_r4_p1_4_xnav_controlled_assumption_and_shared_required_field_checks(tmp_path: Path) -> None:
+    import copy as _copy
+    from ivn import nav_export as nav_mod
+
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    base_preset = json.loads(xce.PRESET_PATH.read_text(encoding="utf-8"))
+
+    # 1) Block "APPROVED FOR SURGERY", "CLINICALLY APPROVED", and case/phrase variants in preset source BEFORE write
+    for bad_claim in (
+        "APPROVED FOR SURGERY",
+        "CLINICALLY APPROVED",
+        "approved for surgery",
+        "clinically approved",
+        "CLEARED FOR SURGERY",
+        "SURGICAL USE",
+        "FDA CLEARED",
+    ):
+        p_bad = tmp_path / f"preset_{abs(hash(bad_claim))}.json"
+        obj = _copy.deepcopy(base_preset)
+        obj["values"]["xnav.image_position_mm"]["source"] = bad_claim
+        p_bad.write_text(json.dumps(obj), encoding="utf-8")
+        out_dir = tmp_path / f"out_{abs(hash(bad_claim))}"
+        with pytest.raises(NavExportError) as exc_cl:
+            xce.export_xnav_research(
+                out_dir,
+                case_id="SYN-R4-P14",
+                site_fdi=46,
+                volume=vol,
+                implant_id="IMP-46",
+                platform_lps=(1.0, 2.0, 3.0),
+                axis_lps=(0.0, 0.0, -1.0),
+                diameter_mm=4.0,
+                length_mm=10.0,
+                preset_path=p_bad,
+            )
+        _assert_zero_echo(exc_cl, (bad_claim,))
+        assert not out_dir.exists()
+
+    # 2) Controlled research-only assumption text is emitted even when custom preset has arbitrary clean source prose
+    p_custom = tmp_path / "preset_custom.json"
+    obj_c = _copy.deepcopy(base_preset)
+    obj_c["values"]["xnav.image_position_mm"]["source"] = "custom synthetic note"
+    p_custom.write_text(json.dumps(obj_c), encoding="utf-8")
+    pkg_dir = tmp_path / "pkg_controlled"
+    files = xce.export_xnav_research(
+        pkg_dir,
+        case_id="SYN-R4-P14",
+        site_fdi=46,
+        volume=vol,
+        implant_id="IMP-46",
+        platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+        preset_path=p_custom,
+    )
+    assert xce.verify_xnav_research_package(pkg_dir)["passed"] is True
+    base = json.loads(files[xce.XNAV_JSON_NAME].read_text(encoding="utf-8"))
+    assert base["image_position_assumption"]["assumption"] == xce.IMAGE_POSITION_ASSUMPTION_TEXT
+    assert "custom synthetic note" not in files[xce.XNAV_JSON_NAME].read_text(encoding="utf-8")
+    assert b"custom synthetic note" not in files[xce.XNAV_TAR_NAME].read_bytes()
+
+    bounds = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    assert xce.verify_xnav_case_export_integrity(base, **bounds).status == "PASS"
+
+    def _repack(obj: dict[str, Any]) -> None:
+        raw_j = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        files[xce.XNAV_JSON_NAME].write_bytes(raw_j)
+        files[xce.XNAV_TAR_NAME].write_bytes(
+            nav_mod.mininavident_style_tar(
+                {xce.NAV_PLAN_NAME: files[xce.NAV_PLAN_NAME].read_bytes(), xce.XNAV_JSON_NAME: raw_j}
+            )
+        )
+
+    # 3) Shared required-field checks: removing/tampering roundtrip_check.label, assumption, or confirmation fails BOTH verifiers!
+    mutations = [
+        lambda d: d["roundtrip_check"].pop("label"),
+        lambda d: d["image_position_assumption"].pop("assumption"),
+        lambda d: d["image_position_assumption"].__setitem__("assumption", ""),
+        lambda d: d["image_position_assumption"].__setitem__("assumption", "APPROVED FOR SURGERY"),
+        lambda d: d["image_position_assumption"].__setitem__("assumption", "CLINICALLY APPROVED"),
+        lambda d: d["image_position_assumption"].__setitem__("assumption", "unmarked text"),
+        lambda d: d["image_position_assumption"].pop("requires_doctor_confirmation"),
+        lambda d: d["image_position_assumption"].__setitem__("requires_doctor_confirmation", False),
+        lambda d: d.pop("roundtrip_check"),
+        lambda d: d.pop("image_position_assumption"),
+    ]
+    for mutate in mutations:
+        mut = _copy.deepcopy(base)
+        mutate(mut)
+        _repack(mut)
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_research_package(pkg_dir)
+        qc_mut = xce.verify_xnav_case_export_integrity(mut, **bounds)
+        assert qc_mut.status == "FAIL" and qc_mut.schema_passed is False
+
+
+def test_r4_p2_1_ekb_allowlist_provenance_path_bound_to_same_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from ivn.knowledge import store as kb_store
+
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    kb = KnowledgeBase(tmp_path / "ekb_prov.jsonl")
+    rid = kb.record_proposal(case_ref="SYN-R4-P21", site_fdi=46, candidates=cands, result=res, config=cfg)
+
+    orig_allow = tmp_path / "original_allow.json"
+    repl_allow = tmp_path / "replacement.json"
+    orig_bytes = json.dumps({"reviewers": [REVIEWER]}).encode("utf-8")
+    orig_allow.write_bytes(orig_bytes)
+    repl_allow.write_bytes(json.dumps({"reviewers": ["SYNTHETIC-REVIEWER-OTHER"]}).encode("utf-8"))
+    swap_link = tmp_path / "swap_link.json"
+    _make_symlink_or_skip(swap_link, repl_allow)
+
+    orig_read = kb_store._read_regular_file_no_follow
+
+    def _swap_immediately_after_read(path: Path, *args: Any, **kwargs: Any) -> Any:
+        out = orig_read(path, *args, **kwargs)
+        if path == orig_allow and swap_link.is_symlink():
+            swap_link.replace(orig_allow)
+        return out
+
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", _swap_immediately_after_read)
+    kb.record_review(
+        rid,
+        reviewer=REVIEWER,
+        reviewers_path=orig_allow,
+        verdict="rejected_all",
+        base_candidate_id=None,
+        approved_plan=None,
+        reasons={"_overall": {"code": "other", "text": "synthetic"}},
+    )
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", orig_read)
+
+    row = kb.records()[-1]["review"]
+    assert row["reviewers_allowlist_path"] == "original_allow.json"
+    assert "replacement.json" not in row["reviewers_allowlist_path"]
+    assert row["reviewers_allowlist_sha256"] == hashlib.sha256(orig_bytes).hexdigest()
+    assert kb.verify()[0] == 2
+
+
+def test_r4_p2_2_xnav_created_utc_validated_independently_of_require_phi_free(tmp_path: Path) -> None:
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    files = xce.export_xnav_research(
+        tmp_path / "pkg_utc",
+        case_id="SYN-R4-UTC",
+        site_fdi=46,
+        volume=vol,
+        implant_id="IMP-46",
+        platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+    )
+    base = json.loads(files[xce.XNAV_JSON_NAME].read_text(encoding="utf-8"))
+    bounds = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+
+    # Invalid calendar date (2026-02-29), non-UTC offsets (+01:00, +07:00), naive, PHI, and non-strings
+    # MUST be rejected unconditionally even when require_phi_free=False!
+    for bad_utc in (
+        "2026-02-29T12:00:00Z",
+        "2026-02-28T12:00:00+01:00",
+        "2026-01-01T10:00:00+07:00",
+        "2026-02-30T00:00:00Z",
+        "2026-02-28T12:00:00",
+        "Nguyen Van A",
+        False,
+        12345,
+        ["2026-02-28T12:00:00Z"],
+        {"t": "2026-02-28T12:00:00Z"},
+    ):
+        for req_phi in (True, False):
+            with pytest.raises(NavExportError) as exc_u:
+                xce.verify_xnav_case_export_integrity(
+                    {**base, "provenance": {"created_utc": bad_utc}},
+                    **bounds,
+                    require_phi_free=req_phi,
+                )
+            if isinstance(bad_utc, str):
+                _assert_zero_echo(exc_u, (bad_utc,))
+
+    # Valid strict UTC (Z and +00:00, including leap day 2024-02-29) and None pass under both policies
+    for ok_utc in (None, "2024-02-29T12:00:00Z", "2026-02-28T12:00:00+00:00", "2026-12-17T03:00:00.123456Z"):
+        for req_phi in (True, False):
+            qc_ok = xce.verify_xnav_case_export_integrity(
+                {**base, "provenance": {"created_utc": ok_utc}},
+                **bounds,
+                require_phi_free=req_phi,
+            )
+            assert qc_ok.status == "PASS" and qc_ok.schema_passed is True and qc_ok.phi_free is True

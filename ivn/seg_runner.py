@@ -212,7 +212,8 @@ def _is_hazard_label_name(name: str) -> bool:
     """Cấu trúc cần tránh (ống thần kinh, xoang) nhận diện theo TÊN; không bao giờ bị bớt voxel."""
     low = name.lower()
     return any(part in low for part in HAZARD_LABEL_NAME_PARTS)
-CACHE_SCHEMA_VERSION: str = "seg_runner.v1"
+CACHE_SCHEMA_VERSION: str = "seg_runner.v2"
+_LEGACY_CACHE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"seg_runner.v1"})
 REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
 SINUS_NOT_SEGMENTED_WARNING: str = (
     "DentalSegmentator does not segment maxillary_sinus; "
@@ -2032,10 +2033,26 @@ def _load_from_cache(
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise SegmentationError(f"Corrupt segmentation cache metadata: {exc}") from exc
-    if meta.get("schema_version") != CACHE_SCHEMA_VERSION:
-        raise SegmentationError(
-            f"Unsupported cache schema_version: {meta.get('schema_version')!r}"
-        )
+    cached_schema = meta.get("schema_version")
+    if cached_schema != CACHE_SCHEMA_VERSION:
+        if legacy and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
+            pass
+        elif not legacy and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
+            # Invalidate pre-fix seg_runner.v1 entries (potentially decoded with shifted vox_offset < 352)
+            # on upgrade so run_segmentation recomputes cleanly, while still failing closed on tampered metadata.
+            if meta.get("input_sha256") != input_sha256:
+                raise SegmentationError("Cache metadata input_sha256 mismatch.")
+            if "series_sha256" in meta and meta.get("series_sha256") != _series_hash(vol):
+                raise SegmentationError("Cache volume series mismatch")
+            if meta.get("review_status") != REVIEW_STATUS_DRAFT_AI:
+                raise SegmentationError(
+                    f"Cache metadata review_status must be 'draft_ai', got {meta.get('review_status')!r}"
+                )
+            return None
+        else:
+            raise SegmentationError(
+                f"Unsupported cache schema_version: {cached_schema!r}"
+            )
     if meta.get("input_sha256") != input_sha256:
         raise SegmentationError("Cache metadata input_sha256 mismatch.")
     if ("series_sha256" in meta or not legacy) and meta.get("series_sha256") != _series_hash(vol):

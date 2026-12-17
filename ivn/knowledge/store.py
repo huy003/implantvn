@@ -228,6 +228,10 @@ def _read_regular_file_no_follow_with_stat(
 ) -> tuple[bytes, tuple[int, int, int, int, int]] | None:
     if _is_symlink_or_junction(path) or _has_symlink_in_chain(path):
         raise KnowledgeError(symlink_err)
+    try:
+        real_before = os.path.realpath(os.fspath(path))
+    except OSError:
+        raise KnowledgeError(read_err) from None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(os.fspath(path), flags)
@@ -244,10 +248,21 @@ def _read_regular_file_no_follow_with_stat(
         if not stat.S_ISREG(st_fd.st_mode):
             raise KnowledgeError(read_err)
         st_link = os.lstat(path)
-        if stat.S_ISLNK(st_link.st_mode) or (
-            st_link.st_ino
-            and st_fd.st_ino
-            and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
+        st_real = os.lstat(real_before)
+        if (
+            stat.S_ISLNK(st_link.st_mode)
+            or stat.S_ISLNK(st_real.st_mode)
+            or os.path.realpath(os.fspath(path)) != real_before
+            or (
+                st_link.st_ino
+                and st_fd.st_ino
+                and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
+            )
+            or (
+                st_real.st_ino
+                and st_fd.st_ino
+                and (st_real.st_ino != st_fd.st_ino or st_real.st_dev != st_fd.st_dev)
+            )
         ):
             raise KnowledgeError(symlink_err)
         sig = _stat_sig(st_fd)
@@ -555,17 +570,41 @@ def _hash(ev: dict) -> str:
 
 
 def _read_allowlist_snapshot(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str, bytes]:
-    """Đọc 1 lần duy nhất (O_NOFOLLOW), chuẩn hóa đường dẫn tương đối an toàn và trả (rel_str, sha256, raw_bytes)."""
+    """Đọc 1 lần duy nhất (O_NOFOLLOW), khóa đường dẫn chuẩn trước khi mở cùng fd/inode và trả (rel_str, sha256, raw_bytes)."""
     if not isinstance(reviewers_path, (str, os.PathLike)):
         raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
     if isinstance(reviewers_path, str) and not reviewers_path.strip():
         raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
     p = Path(reviewers_path)
+    symlink_err = "từ chối đường dẫn danh sách người duyệt qua symlink"
+    read_err = "không đọc được danh sách người duyệt"
+    if _is_symlink_or_junction(p) or _has_symlink_in_chain(p):
+        raise KnowledgeError(symlink_err)
+    try:
+        resolved_before = Path(os.path.realpath(os.fspath(p)))
+        st_before = os.lstat(resolved_before)
+    except OSError:
+        raise KnowledgeError(read_err) from None
+    if stat.S_ISLNK(st_before.st_mode):
+        raise KnowledgeError(symlink_err)
+    if not stat.S_ISREG(st_before.st_mode):
+        raise KnowledgeError(read_err)
+
+    bases: list[Path] = []
+    try:
+        bases.append(Path(os.path.realpath(os.fspath(Path.cwd()))))
+    except OSError:
+        pass
+    try:
+        bases.append(Path(os.path.realpath(os.fspath(kb_path.parent))))
+    except OSError:
+        pass
+
     raw_bytes = _read_regular_file_no_follow(
         p,
         missing_ok=False,
-        symlink_err="từ chối đường dẫn danh sách người duyệt qua symlink",
-        read_err="không đọc được danh sách người duyệt",
+        symlink_err=symlink_err,
+        read_err=read_err,
     )
     assert raw_bytes is not None
 
@@ -575,30 +614,17 @@ def _read_allowlist_snapshot(reviewers_path: Path | str, kb_path: Path) -> tuple
         rel_str = norm_p.as_posix()
         _check_allowlist_rel_path(rel_str)
     else:
-        try:
-            resolved = p.resolve()
-        except OSError:
-            resolved = p
-        bases: list[Path] = []
-        try:
-            bases.append(Path.cwd().resolve())
-        except OSError:
-            pass
-        try:
-            bases.append(kb_path.parent.resolve())
-        except OSError:
-            pass
         for base in bases:
             try:
-                cand = resolved.relative_to(base).as_posix()
+                cand = resolved_before.relative_to(base).as_posix()
                 _check_allowlist_rel_path(cand)
                 rel_str = cand
                 break
             except ValueError:
                 continue
         if rel_str is None:
-            _check_allowlist_rel_path(resolved.name)
-            rel_str = resolved.name
+            _check_allowlist_rel_path(resolved_before.name)
+            rel_str = resolved_before.name
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     return rel_str, sha256, raw_bytes

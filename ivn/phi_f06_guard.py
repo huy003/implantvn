@@ -187,14 +187,9 @@ _PHI_DICOM_NUMERIC_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# DICOM Person Name (VR=PN) caret-delimited components (e.g., Nguyen^Van^A, Smith^John, N^V^A, Nguyen^).
-_PHI_DICOM_PN_CARET_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    r"[A-Za-z]{2,}\s*\^(?:\s*[A-Za-z]{1,}|\s*\^|\s*=|\s*$)"
-    r"|[A-Za-z]{1,}\s*\^\s*[A-Za-z]{2,}"
-    r"|[A-Za-z]\s*\^\s*[A-Za-z]\s*\^\s*[A-Za-z]"
-    r")(?![A-Za-z0-9])"
-)
+# Reject ANY DICOM Person Name (VR=PN) '^' component separator across identifiers and notes
+# (e.g., Nguyen^Van^A, Smith^John, ^John, John^, A^B, N^V^A).
+_PHI_DICOM_PN_CARET_RE = re.compile(r"\^")
 
 # Multi-space / punctuation-padded short PHI acronyms (e.g., "D    O    B", "C    C    C    D").
 _PHI_SPACED_SHORT_RE = re.compile(
@@ -226,7 +221,28 @@ _VN_SURNAMES: FrozenSet[str] = frozenset(
         "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo", "dang",
         "bui", "do", "ho", "ngo", "duong", "ly", "truong", "dinh", "luu", "trinh",
         "mai", "cao", "dao", "doan", "ta", "tang", "chu", "lam", "phung", "vuong",
-        "luong", "ton", "chau", "ha", "thai", "kieu",
+        "luong", "ton", "chau", "ha", "thai", "kieu", "quach", "nghiem",
+    }
+)
+# Unambiguous multi-char Vietnamese surnames (never English technical words; caught even with novel middle syllables).
+_VN_UNAMBIGUOUS_SURNAMES: FrozenSet[str] = frozenset(
+    {
+        "nguyen", "tran", "pham", "hoang", "huynh", "bui", "ngo", "truong", "trinh",
+        "phung", "vuong", "chau", "kieu", "quach", "nghiem",
+    }
+)
+_VN_UNAMBIGUOUS_TECH_PAIRS: FrozenSet[Tuple[str, str]] = frozenset(
+    {
+        ("nguyen", "nhan"),
+        ("nguyen", "ban"),
+        ("nguyen", "khoi"),
+        ("nguyen", "tac"),
+        ("tran", "xoang"),
+        ("pham", "vi"),
+        ("truong", "hop"),
+        ("vuong", "goc"),
+        ("kieu", "du"),
+        ("kieu", "hinh"),
     }
 )
 _VN_MIDDLES: FrozenSet[str] = frozenset(
@@ -239,24 +255,20 @@ _VN_MIDDLES: FrozenSet[str] = frozenset(
         "hieu", "khoa", "duy", "phuc", "hung", "dung", "cuong", "thang", "dat", "huy",
         "kiet", "an", "binh", "chi", "hoa", "mai", "nga", "nhi", "oanh", "quyen",
         "trinh", "tuyet", "uyen", "vy",
+        "quynh", "nhung", "khue", "hoai", "nguyet", "suong", "vinh", "thinh", "khang",
+        "hiep", "hao", "giang", "diep", "phuoc", "tue", "hue", "loan", "khiem", "nghi",
     }
 )
-# Accented Vietnamese technical words whose diacritics prove they are NOT the homographic surname/middle/given.
+# Accented Vietnamese technical words whose exact token diacritics prove they are NOT the homographic surname/middle/given.
 _VN_NON_SURNAME_ACCENTED: FrozenSet[str] = frozenset(
-    {"đường", "độ", "đồ", "đo", "phản", "mài", "lệ", "nguyên"}
+    {"đường", "độ", "đồ", "đo", "phản", "phần", "mài", "lệ", "nguyên", "trường", "trình", "vuông", "kiểu"}
 )
 _VN_NON_MIDDLE_ACCENTED: FrozenSet[str] = frozenset({"đỉnh"})
 _VN_NON_GIVEN_ACCENTED: FrozenSet[str] = frozenset({"tệp"})
-# Clean space-separated Vietnamese technical collocations (never exempt when TitleCase/UPPER or sep-joined).
-_VN_TECH_SPACE_PAIR_EXEMPT: FrozenSet[Tuple[str, str]] = frozenset(
-    {("duong", "bao"), ("phan", "anh"), ("mai", "dinh"), ("le", "thu"), ("do", "thi")}
-)
 _VN_TECH_SPACE_TRIPLE_EXEMPT: FrozenSet[Tuple[str, str, str]] = frozenset(
     {
         ("luu", "thanh", "tep"),
         ("luu", "thanh", "file"),
-        ("luu", "thanh", "ban"),
-        ("luu", "thanh", "mau"),
     }
 )
 _EN_FIRST_NAMES: FrozenSet[str] = frozenset(
@@ -289,7 +301,15 @@ _EN_LAST_NAMES: FrozenSet[str] = frozenset(
 )
 _ALPHA_TOKEN_RE = re.compile(r"[A-Za-z]+")
 _UNICODE_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+_NFC_CHUNK_RE = re.compile(r"[^\W\d_]+|[\W\d_]+", re.UNICODE)
 _NAME_GAP_RE = re.compile(r"\A[\s^_.,;|\-]+\Z")
+_UNAMBIGUOUS_NAME_GAP_RE = re.compile(r"\A(?:[\s^_.,;|\-]+|\d*[_.,;|\-][\d_.,;|\-]*)\Z")
+# Single-token glued lowercase Vietnamese names (e.g. nguyenvana, 01nguyengiaa, nguyenquynha).
+_PHI_GLUED_VN_NAME_RE = re.compile(
+    r"(?:nguyen|tran|pham|hoang|huynh|bui|duong|truong|trinh)"
+    r"(?:van|thi|gia|quynh|minh|ngoc|duc|thanh|quoc|khanh|tuan|phuong|thao|huyen|huong|trang|linh)"
+    r"[a-z]{1,8}"
+)
 
 # Email (including short 1-char TLDs like a@b.c).
 _PHI_EMAIL_RE = re.compile(
@@ -503,6 +523,72 @@ def has_dicom_numeric_tag(text: str) -> bool:
     return _PHI_DICOM_NUMERIC_TAG_RE.search(folded) is not None
 
 
+def _folded_alpha_spans_with_orig(
+    original: str, *, split_camel: bool = False
+) -> Tuple[str, List[Tuple[str, int, int, str, bool]]]:
+    """Fold ``original`` chunk-by-chunk so every ASCII alpha span carries its exact NFC original token
+    and whether it came from a CamelCase split (never eligible for Vietnamese space-phrase exemption).
+    """
+    nfc = unicodedata.normalize("NFC", original)
+    parts: List[str] = []
+    spans: List[Tuple[str, int, int, str, bool]] = []
+    pos = 0
+    for m in _NFC_CHUNK_RE.finditer(nfc):
+        chunk = m.group(0)
+        fchunk = _fold_diacritics_ascii(chunk)
+        was_camel = False
+        if split_camel:
+            cchunk = _CAMEL_SPLIT_RE.sub(" ", fchunk)
+            was_camel = cchunk != fchunk
+            fchunk = cchunk
+        parts.append(fchunk)
+        orig_cf = chunk.casefold() if (_UNICODE_WORD_TOKEN_RE.fullmatch(chunk) and not was_camel) else ""
+        alpha_matches = list(_ALPHA_TOKEN_RE.finditer(fchunk))
+        for am in alpha_matches:
+            tok_orig = orig_cf if len(alpha_matches) == 1 else ""
+            spans.append((am.group(0), pos + am.start(), pos + am.end(), tok_orig, was_camel))
+        pos += len(fchunk)
+    return "".join(parts), spans
+
+
+def _is_exact_vn_technical_span(
+    l0: str,
+    l1: str,
+    l2: str,
+    orig0: str,
+    orig1: str,
+    orig2: str,
+) -> bool:
+    """Scope accented Vietnamese technical-word exemptions strictly to the matched token span itself."""
+    if (l0, l1, l2) in _VN_TECH_SPACE_TRIPLE_EXEMPT:
+        return True
+    if l0 == "duong" and orig0 == "đường" and l1 not in ("van", "thi"):
+        return True
+    if l0 == "do" and orig0 in ("độ", "đồ", "đo"):
+        return True
+    if l0 == "phan" and orig0 in ("phản", "phần"):
+        return True
+    if l0 == "mai" and orig0 == "mài":
+        return True
+    if l0 == "le" and orig0 == "lệ":
+        return True
+    if l0 == "nguyen" and orig0 == "nguyên":
+        return True
+    if l0 == "truong" and orig0 == "trường":
+        return True
+    if l0 == "trinh" and orig0 == "trình":
+        return True
+    if l0 == "vuong" and orig0 == "vuông":
+        return True
+    if l0 == "kieu" and orig0 == "kiểu":
+        return True
+    if l1 == "dinh" and orig1 in _VN_NON_MIDDLE_ACCENTED:
+        return True
+    if l2 == "tep" and orig2 in _VN_NON_GIVEN_ACCENTED:
+        return True
+    return False
+
+
 def _has_person_name_match(
     original: str,
     folded: str,
@@ -514,72 +600,85 @@ def _has_person_name_match(
     if allow_clinician_title and _CLINICIAN_TITLE_PREFIX_RE.match(folded.strip()):
         return False
 
-    orig_words = [m.group(0).casefold() for m in _UNICODE_WORD_TOKEN_RE.finditer(unicodedata.normalize("NFC", original))]
-    orig_word_set = set(orig_words)
+    variants = [_folded_alpha_spans_with_orig(original, split_camel=False)]
+    if camel_folded != folded:
+        variants.append(_folded_alpha_spans_with_orig(original, split_camel=True))
 
-    for text_variant, is_camel in ((folded, False), (camel_folded, True)):
-        spans = [(m.group(0), m.start(), m.end()) for m in _ALPHA_TOKEN_RE.finditer(text_variant)]
+    for text_variant, spans in variants:
+        for w_tok, _st, _en, _orig, _c in spans:
+            if _PHI_GLUED_VN_NAME_RE.search(w_tok.lower()):
+                return True
         n = len(spans)
         if n < 2:
             continue
 
-        # 1. 3-token Vietnamese names: <surname> <middle> <given> (all cases, any name separator).
+        # 1. 3-token Vietnamese names: <surname> <middle> <given> (all cases, digit-prefixed & sep-joined).
         for idx in range(n - 2):
-            w0, s0, e0 = spans[idx]
-            w1, s1, e1 = spans[idx + 1]
-            w2, s2, _e2 = spans[idx + 2]
-            if s0 > 0 and text_variant[s0 - 1].isdigit():
-                continue
+            w0, s0, e0, orig0, c0 = spans[idx]
+            w1, s1, e1, orig1, c1 = spans[idx + 1]
+            w2, s2, _e2, orig2, c2 = spans[idx + 2]
             gap0 = text_variant[e0:s1]
             gap1 = text_variant[e1:s2]
-            if not (_NAME_GAP_RE.match(gap0) and _NAME_GAP_RE.match(gap1)):
-                continue
             l0, l1, l2 = w0.lower(), w1.lower(), w2.lower()
-            if l0 not in _VN_SURNAMES or l1 not in _VN_MIDDLES or len(l2) > 24:
+            is_unambiguous = l0 in _VN_UNAMBIGUOUS_SURNAMES
+            gap_re = _UNAMBIGUOUS_NAME_GAP_RE if is_unambiguous else _NAME_GAP_RE
+            if not (gap_re.match(gap0) and gap_re.match(gap1)):
                 continue
-            pure_space = gap0.isspace() and gap1.isspace()
-            all_cap_name = (
-                (w0[0].isupper() and w1[0].isupper() and w2[0].isupper())
-                and not is_camel
+            if l0 not in _VN_SURNAMES or len(l2) > 24:
+                continue
+            is_known_middle = l1 in _VN_MIDDLES
+            is_unambiguous_triple = (
+                is_unambiguous
+                and (l0, l1) not in _VN_UNAMBIGUOUS_TECH_PAIRS
+                and 1 <= len(l1) <= 8
+                and 1 <= len(l2) <= 8
             )
+            if not (is_known_middle or is_unambiguous_triple):
+                continue
+            any_camel = c0 or c1 or c2
+            pure_space = (not any_camel) and gap0.isspace() and gap1.isspace()
+            all_cap_name = (not any_camel) and (w0[0].isupper() and w1[0].isupper() and w2[0].isupper())
             if pure_space and not all_cap_name:
-                if (l0, l1) in _VN_TECH_SPACE_PAIR_EXEMPT or (l0, l1, l2) in _VN_TECH_SPACE_TRIPLE_EXEMPT:
-                    continue
-                # Preserve accented Vietnamese technical words that cannot be the homographic surname/middle/given.
-                if (
-                    (l0 == "duong" and "đường" in orig_word_set)
-                    or (l0 == "do" and bool(orig_word_set & {"độ", "đồ", "đo"}))
-                    or (l0 == "phan" and "phản" in orig_word_set)
-                    or (l0 == "mai" and "mài" in orig_word_set)
-                    or (l0 == "le" and "lệ" in orig_word_set)
-                    or (l1 == "dinh" and "đỉnh" in orig_word_set)
-                    or (l2 == "tep" and "tệp" in orig_word_set)
-                ):
+                if _is_exact_vn_technical_span(l0, l1, l2, orig0, orig1, orig2):
                     continue
             return True
 
-        # 2. 2-token honorifics and English / comma-separated person names.
+        # 2. 2-token honorifics, unambiguous Vietnamese surname+name pairs, and English / comma person names.
         for idx in range(n - 1):
-            w0, s0, e0 = spans[idx]
-            w1, s1, _e1 = spans[idx + 1]
-            if s0 > 0 and text_variant[s0 - 1].isdigit():
-                continue
+            w0, s0, e0, orig0, c0 = spans[idx]
+            w1, s1, _e1, orig1, c1 = spans[idx + 1]
             gap0 = text_variant[e0:s1]
-            if not _NAME_GAP_RE.match(gap0):
-                continue
             l0, l1 = w0.lower(), w1.lower()
+            is_unambiguous = l0 in _VN_UNAMBIGUOUS_SURNAMES
+            gap_re = _UNAMBIGUOUS_NAME_GAP_RE if is_unambiguous else _NAME_GAP_RE
+            if not gap_re.match(gap0):
+                continue
             if l0 in ("mr", "mrs", "miss") and (
                 "." in gap0 or l1 in _VN_SURNAMES or l1 in _EN_LAST_NAMES or l1 in _EN_FIRST_NAMES
             ):
                 return True
-            if l0 == "ms" and ("." in gap0 or l1 in _VN_SURNAMES or l1 in _EN_LAST_NAMES):
-                return True
+            if l0 == "ms":
+                if "." in gap0 and not (s0 > 0 and text_variant[s0 - 1].isdigit()):
+                    return True
+                if l1 in _VN_SURNAMES or l1 in _EN_LAST_NAMES:
+                    return True
             if l0 in _EN_FIRST_NAMES and l1 in _EN_LAST_NAMES:
                 return True
             if ("," in gap0 or "^" in gap0) and (
                 (l0 in _EN_LAST_NAMES and l1 in _EN_FIRST_NAMES)
                 or (l0 in _VN_SURNAMES and (l1 in _VN_MIDDLES or len(l1) == 1))
             ):
+                return True
+            if (
+                is_unambiguous
+                and (l0, l1) not in _VN_UNAMBIGUOUS_TECH_PAIRS
+                and (l1 in _VN_MIDDLES or len(l1) == 1)
+            ):
+                any_camel = c0 or c1
+                pure_space = (not any_camel) and gap0.isspace()
+                all_cap_pair = (not any_camel) and (w0[0].isupper() and w1[0].isupper())
+                if pure_space and not all_cap_pair and orig0 in _VN_NON_SURNAME_ACCENTED:
+                    continue
                 return True
 
     return False

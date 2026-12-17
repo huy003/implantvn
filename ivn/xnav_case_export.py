@@ -41,6 +41,17 @@ XNAV_JSON_NAME = "xnav_research_RESEARCH_ONLY.json"
 XNAV_TAR_NAME = "xnav_research_RESEARCH_ONLY.tar"
 LABEL_NAME = "RESEARCH_ONLY.txt"
 IMAGE_GEOMETRY_LABEL = "ESTIMATED - hình học ảnh suy từ affine của bundle; không phải thông số DICOM gốc của thiết bị"
+IMAGE_POSITION_ASSUMPTION_TEXT = (
+    "ESTIMATED - RESEARCH ONLY - NOT FOR CLINICAL USE. "
+    "Giả định image_position_mm từ preset nghiên cứu ImplantVN; "
+    "tương đương hệ tọa độ BSP <-> CBCT_LPS chưa giải mã và chưa hiệu chuẩn thiết bị đích."
+)
+_XNAV_FULL_RESEARCH_MARKER_KEYS = (
+    "image_position_mm",
+    "image_position_assumption",
+    "roundtrip_check",
+    "navident_research",
+)
 
 
 _XNAV_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -130,6 +141,63 @@ def _xnav_assert_clean_payload(obj: Any, *, _depth: int = 0, _key_hint: Optional
     raise N.NavExportError("kiểu dữ liệu không hợp lệ trong gói XNav")
 
 
+def _xnav_check_image_position_assumption(ipa: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Shared validator for ``image_position_assumption`` across pre-write, disk verifier, and standalone QC.
+
+    Returns ``(kind, error_msg)`` where ``kind`` is ``'approval'`` or ``'label'``, or ``(None, None)`` when valid.
+    """
+    if type(ipa) is not dict or ipa.get("requires_doctor_confirmation") is not True:
+        return "approval", "image_position_assumption phải có requires_doctor_confirmation=true"
+    assumption = ipa.get("assumption")
+    if type(assumption) is not str or not assumption.strip():
+        return "label", "image_position_assumption.assumption thiếu hoặc rỗng (0 echo)"
+    norm_a = _xnav_norm_label_text(assumption)
+    if _xnav_label_has_forbidden_clinical(norm_a) or not _XNAV_QC_NESTED_LABEL_SAFE_RE.search(norm_a):
+        return (
+            "label",
+            "image_position_assumption.assumption phải mang nhãn RESEARCH ONLY / ESTIMATED và không tuyên bố lâm sàng (0 echo)",
+        )
+    return None, None
+
+
+def _xnav_check_roundtrip_check(rtc: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Shared validator for ``roundtrip_check`` across pre-write, disk verifier, and standalone QC."""
+    if type(rtc) is not dict:
+        return "label", "roundtrip_check phải là object hợp lệ"
+    lbl = rtc.get("label")
+    if (
+        type(lbl) is not str
+        or lbl != N.RESEARCH_LABEL
+        or _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(lbl))
+    ):
+        return "label", "roundtrip_check thiếu nhãn RESEARCH ONLY hợp lệ"
+    status = rtc.get("status")
+    if type(status) is not str or status != "ESTIMATED":
+        return "label", "roundtrip_check phải có status='ESTIMATED'"
+    if rtc.get("passed") is not True:
+        return "label", "roundtrip_check phải có passed=true"
+    return None, None
+
+
+def _xnav_check_full_research_fields(obj: Any) -> Tuple[Tuple[str, str], ...]:
+    """Shared required-field governance checks for full XNav research export objects."""
+    issues = []
+    if type(obj) is not dict:
+        return (("label", "xnav JSON phải là object"),)
+    if obj.get("approval") != "not_approved":
+        issues.append(("approval", "xnav.approval phải là 'not_approved'"))
+    ipa_kind, ipa_msg = _xnav_check_image_position_assumption(obj.get("image_position_assumption"))
+    if ipa_kind is not None and ipa_msg is not None:
+        issues.append((ipa_kind, ipa_msg))
+    rtc_kind, rtc_msg = _xnav_check_roundtrip_check(obj.get("roundtrip_check"))
+    if rtc_kind is not None and rtc_msg is not None:
+        issues.append((rtc_kind, rtc_msg))
+    navident = obj.get("navident_research")
+    if type(navident) is not dict or type(navident.get("unit")) is not str or navident.get("unit") != N.UNIT:
+        issues.append(("unit", "navident_research thiếu hoặc sai đơn vị 'mm'"))
+    return tuple(issues)
+
+
 def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool = False) -> None:
     """Enforce research-only labels, anti-clinical claims, doctor confirmation, and mm units before write and on read."""
     def _walk_gov(node: Any, depth: int) -> None:
@@ -154,6 +222,14 @@ def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool
                 elif kl == "requires_doctor_confirmation":
                     if v is not True:
                         raise N.NavExportError("requires_doctor_confirmation phải luôn là true (0 echo)")
+                elif kl == "image_position_assumption":
+                    ipa_kind, ipa_msg = _xnav_check_image_position_assumption(v)
+                    if ipa_kind is not None and ipa_msg is not None:
+                        raise N.NavExportError(ipa_msg)
+                elif kl == "roundtrip_check":
+                    rtc_kind, rtc_msg = _xnav_check_roundtrip_check(v)
+                    if rtc_kind is not None and rtc_msg is not None:
+                        raise N.NavExportError(rtc_msg)
                 elif "status" in kl or kl.endswith("_state"):
                     if type(v) is str:
                         sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
@@ -180,29 +256,9 @@ def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool
 
     _walk_gov(obj, 0)
     if require_full_xnav_fields:
-        if type(obj) is not dict:
-            raise N.NavExportError("xnav JSON phải là object")
-        if obj.get("approval") != "not_approved":
-            raise N.NavExportError("xnav.approval phải là 'not_approved'")
-        ipa = obj.get("image_position_assumption")
-        if type(ipa) is not dict or ipa.get("requires_doctor_confirmation") is not True:
-            raise N.NavExportError("image_position_assumption phải có requires_doctor_confirmation=true")
-        assumption = ipa.get("assumption")
-        if type(assumption) is not str or not assumption.strip() or _xnav_label_has_forbidden_clinical(
-            _xnav_norm_label_text(assumption)
-        ):
-            raise N.NavExportError("image_position_assumption.assumption không hợp lệ hoặc mang tuyên bố lâm sàng (0 echo)")
-        rtc = obj.get("roundtrip_check")
-        if (
-            type(rtc) is not dict
-            or rtc.get("label") != N.RESEARCH_LABEL
-            or rtc.get("status") != "ESTIMATED"
-            or rtc.get("passed") is not True
-        ):
-            raise N.NavExportError("roundtrip_check thiếu nhãn RESEARCH ONLY / ESTIMATED hợp lệ")
-        navident = obj.get("navident_research")
-        if type(navident) is not dict or type(navident.get("unit")) is not str or navident.get("unit") != N.UNIT:
-            raise N.NavExportError("navident_research thiếu hoặc sai đơn vị 'mm'")
+        issues = _xnav_check_full_research_fields(obj)
+        if issues:
+            raise N.NavExportError(issues[0][1])
 
 
 def _xnav_write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict[str, Path]:
@@ -363,11 +419,12 @@ def load_xnav_image_position(path: "Optional[Path | str]" = None) -> Tuple[Tuple
     }
     _xnav_assert_clean_payload(scan_data)
     _xnav_assert_research_governance(data, require_full_xnav_fields=False)
+    # Emit strictly controlled research-only assumption text (never echo arbitrary preset source prose).
     meta = {
         "preset_id": data.get("preset_id"),
         "preset_source": data.get("preset_source"),
         "requires_doctor_confirmation": True,
-        "assumption": rec["source"],
+        "assumption": IMAGE_POSITION_ASSUMPTION_TEXT,
     }
     _xnav_assert_clean_payload(meta)
     _xnav_assert_research_governance(meta, require_full_xnav_fields=False)
@@ -779,13 +836,23 @@ _XNAV_QC_NESTED_LABEL_SAFE_RE = _xnav_re.compile(
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_NEGATED_CLINICAL_RE = _xnav_re.compile(
-    r"\bnot[\s_.-]+(?:for[\s_.-]+)?clinical[\s_.-]+use\b",
+    r"(?<![A-Za-z])(?:"
+    r"not[\s_.-]+(?:for[\s_.-]+)?(?:clinical(?:ly)?|surgical|surgery|navigation|treatment|guidance)(?:[\s_.-]+(?:use|approved|cleared|certified|validated|ready|surgery|grade))*"
+    r"|not[\s_.-]+(?:a[\s_.-]+)?(?:approved|cleared|certified|validated)"
+    r"|non[\s_.-]+(?:clinical(?:ly)?|surgical)"
+    r"|unapproved|unvalidated|uncertified|uncleared"
+    r")(?![A-Za-z])",
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
-    r"(?:approved|cleared|certified|validated)[\s_.-]+(?:for[\s_.-]+)?clinical"
-    r"|clinical[\s_.-]+(?:surgery|use|cleared|approved|ready)"
-    r"|for[\s_.-]+clinical[\s_.-]+use",
+    r"(?<![A-Za-z])(?:"
+    r"approved|cleared|certified|validated"
+    r"|clinical(?:ly)?[\s_.-]+(?:surgery|surgical|use|cleared|approved|certified|validated|ready|grade|navigation|treatment|guidance)"
+    r"|(?:for|ready[\s_.-]+for)[\s_.-]+(?:clinical(?:[\s_.-]+use)?|surgery|surgical(?:[\s_.-]+use)?|navigation|treatment|guidance)"
+    r"|surgical[\s_.-]+(?:use|guidance|navigation|ready|grade)"
+    r"|fda[\s_.-]+(?:approved|cleared)"
+    r"|ce[\s_.-]+marked"
+    r")(?![A-Za-z])",
     _xnav_re.IGNORECASE,
 )
 _XNAV_QC_NEGATED_APPROVAL_STATUS_RE = _xnav_re.compile(
@@ -1618,7 +1685,7 @@ def verify_xnav_case_export_integrity(
                             )
                     kl = k.lower()
                     if kl == "created_utc":
-                        if v is not None and type(v) is not str:
+                        if v is not None and (type(v) is not str or not _xnav_is_strict_iso_utc(v)):
                             raise N.NavExportError(
                                 "export_payload rejected: created_utc must be null or scalar UTC ISO-8601 string (0 echo)"
                             )
@@ -1646,8 +1713,17 @@ def verify_xnav_case_export_integrity(
                         if v is not True:
                             approval_governance_bad = True
                     elif kl == "image_position_assumption":
-                        if type(v) is not dict or v.get("requires_doctor_confirmation") is not True:
+                        ipa_kind, _ipa_msg = _xnav_check_image_position_assumption(v)
+                        if ipa_kind == "approval":
                             approval_governance_bad = True
+                        elif ipa_kind == "label":
+                            nested_clinical_label_bad = True
+                    elif kl == "roundtrip_check":
+                        rtc_kind, _rtc_msg = _xnav_check_roundtrip_check(v)
+                        if rtc_kind == "approval":
+                            approval_governance_bad = True
+                        elif rtc_kind == "label":
+                            nested_clinical_label_bad = True
                     elif "status" in kl or kl.endswith("_state"):
                         if type(v) is str:
                             sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
@@ -1708,6 +1784,16 @@ def verify_xnav_case_export_integrity(
         raise N.NavExportError(f"unsupported non-JSON or subclass type {t.__name__} at depth {depth}")
 
     _walk(payload, 0)
+
+    # Share full XNav research required-field checks identically with the disk verifier.
+    if any(mk in payload for mk in _XNAV_FULL_RESEARCH_MARKER_KEYS):
+        for issue_kind, issue_msg in _xnav_check_full_research_fields(payload):
+            if issue_kind == "unit":
+                raise N.NavExportError(f"export_payload rejected: {issue_msg} (0 echo)")
+            elif issue_kind == "approval":
+                approval_governance_bad = True
+            else:
+                nested_clinical_label_bad = True
 
     # Verify strict allow_nan=False JSON serializability after cycle/type check.
     try:
