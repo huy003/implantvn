@@ -130,12 +130,12 @@ if ($FullTests) {
     }
 
     Write-Host "[DIBIX Studio] Running static portability and Windows readiness checks..."
-    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\check_portability.py")
+    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\check_portability.py") ivn slicer scripts
     if ($LASTEXITCODE -ne 0) {
         Write-Error "[DIBIX Studio] check_portability.py failed with exit code $LASTEXITCODE."
         exit $LASTEXITCODE
     }
-    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\check_windows_readiness.py") ivn slicer scripts
+    & $VenvPython -X utf8 (Join-Path $RepoRoot "scripts\check_windows_readiness.py") --strict ivn slicer scripts
     if ($LASTEXITCODE -ne 0) {
         Write-Error "[DIBIX Studio] check_windows_readiness.py failed with exit code $LASTEXITCODE."
         exit $LASTEXITCODE

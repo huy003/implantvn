@@ -15,10 +15,177 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+VALID_PATHWAYS: Tuple[str, ...] = ("mandible", "maxilla")
+VALID_STEPS: FrozenSet[int] = frozenset(range(1, 10))
+_ISO_WHEN_RE = re.compile(
+    r"\A(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"(?:T(?P<hh>[0-9]{2}):(?P<mm>[0-9]{2}):(?P<ss>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]{1,9}))?"
+    r"(?P<tz>[Zz]|(?P<tz_sign>[+-])(?P<tz_h>[0-9]{2}):(?P<tz_m>[0-9]{2}))?)?\Z"
+)
+_SAFE_TECH_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_CAMEL_WORD_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_SEP_NORM_MAP = str.maketrans({
+    "=": ".",
+    "*": ".",
+    ";": ".",
+    ",": ".",
+    "!": ".",
+    "?": ".",
+    "#": ".",
+    "&": ".",
+    "(": ".",
+    ")": ".",
+    "[": ".",
+    "]": ".",
+    "{": ".",
+    "}": ".",
+    "<": ".",
+    ">": ".",
+    "^": ".",
+    "%": ".",
+    "~": ".",
+    "|": ".",
+    "$": ".",
+    "`": ".",
+    "\uff1d": ".",
+    "\uff0a": ".",
+    "\uff1b": ".",
+    "\uff0c": ".",
+    "\uff01": ".",
+    "\uff1f": ".",
+    "\uff03": ".",
+    "\uff06": ".",
+    "\uff08": ".",
+    "\uff09": ".",
+    "\uff3b": ".",
+    "\uff3d": ".",
+    "\uff5b": ".",
+    "\uff5d": ".",
+    "\u00b7": ".",
+    "\u2022": ".",
+    "\u22c5": ".",
+    "\u2219": ".",
+    "\u2027": ".",
+    "\u30fb": ".",
+    "\uff65": ".",
+})
+_LATIN_EXT_FOLD_MAP = str.maketrans({
+    "\u0110": "D", "\u0111": "d",
+    "\u00d0": "D", "\u00f0": "d",
+    "\u0189": "D", "\u018a": "D", "\u0256": "d", "\u0257": "d",
+    "\u0126": "H", "\u0127": "h", "\u2c67": "H", "\u2c68": "h", "\u029c": "H",
+    "\u0244": "U", "\u0289": "u", "\u1d1c": "U",
+    "\u01a4": "P", "\u01a5": "p", "\u2c63": "P", "\u1d18": "P",
+    "\u01e4": "G", "\u01e5": "g", "\u0193": "G", "\u0260": "g", "\u0261": "g", "\u0262": "G",
+    "\u01b2": "V", "\u028b": "v", "\u1d20": "V",
+    "\u00d8": "O", "\u00f8": "o", "\u1d0f": "O",
+    "\u0141": "L", "\u0142": "l",
+    "\u0131": "i", "\u0197": "I", "\u026a": "I",
+    "\u0166": "T", "\u0167": "t",
+})
+_F06_PUNCT_SEP = r"[\s_.\-=:/~|+*;,!?#&()\[\]{}<>^%$@`'\"\\]"
+_EXTRA_DICOM_PS315_TAGS: Tuple[str, ...] = (
+    "FrameOfReferenceUID",
+    "SynchronizationFrameOfReferenceUID",
+    "RelatedFrameOfReferenceUID",
+    "ClinicalTrialSubjectID",
+    "ClinicalTrialSubjectReadingID",
+    "ClinicalTrialSponsorName",
+    "ClinicalTrialProtocolID",
+    "ClinicalTrialProtocolName",
+    "ClinicalTrialSiteID",
+    "ClinicalTrialSiteName",
+    "ClinicalTrialTimePointID",
+    "ClinicalTrialTimePointDescription",
+    "ClinicalTrialCoordinatingCenterName",
+    "ClinicalTrialSeriesID",
+    "ClinicalTrialSeriesDescription",
+    "RequestedProcedureID",
+    "RequestedProcedureLocation",
+    "AdmissionID",
+    "IssuerOfAdmissionID",
+    "AdmittingDate",
+    "AdmittingTime",
+    "ScheduledProcedureStepID",
+    "PerformedProcedureStepID",
+    "ServiceEpisodeID",
+    "IssuerOfServiceEpisodeID",
+    "PlacerOrderNumber",
+    "FillerOrderNumber",
+    "SOPInstanceUID",
+    "MediaStorageSOPInstanceUID",
+    "ReferencedSOPInstanceUID",
+    "InstanceCreatorUID",
+    "DeviceUID",
+    "ObservationUID",
+    "TransactionUID",
+    "ConcatenationUID",
+    "IrradiationEventUID",
+    "StorageMediaFileSetUID",
+    "ConsultingPhysicianName",
+    "ScheduledPerformingPhysicianName",
+    "HumanPerformerName",
+    "VerifyingObserverName",
+    "ContentCreatorsName",
+    "PersonName",
+    "PersonAddress",
+    "PersonTelephoneNumbers",
+    "ResponsiblePerson",
+    "ResponsibleOrganization",
+    "SourceApplicationEntityTitle",
+    "ScheduledStationAETitle",
+    "PerformedStationAETitle",
+)
+_EXTRA_DICOM_FOLDED_ALTS = "|".join(
+    (_F06_PUNCT_SEP + "*").join(re.escape(part.lower()) for part in _CAMEL_WORD_SPLIT_RE.sub(" ", tag).split())
+    for tag in _EXTRA_DICOM_PS315_TAGS
+)
+_EXTRA_DICOM_STRIPPED_ALTS = "|".join(re.escape(tag.lower()) for tag in _EXTRA_DICOM_PS315_TAGS)
+_EXTRA_PHI_F06_FOLDED_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])(?:do|muc|thang)" + _F06_PUNCT_SEP + r"*xam(?![A-Za-z])"
+    r"|(?:gia" + _F06_PUNCT_SEP + r"*tri|chi" + _F06_PUNCT_SEP + r"*so|he" + _F06_PUNCT_SEP + r"*so)" + _F06_PUNCT_SEP + r"*xam(?![A-Za-z])"
+    r"|" + _EXTRA_DICOM_FOLDED_ALTS +
+    r"|(?<![A-Za-z0-9])(?:h" + _F06_PUNCT_SEP + r"{0,6}u\.?(?![A-Za-z])|g" + _F06_PUNCT_SEP + r"{0,6}v(?![A-Za-z])|d" + _F06_PUNCT_SEP + r"{0,6}[1-5](?![A-Za-z0-9]))"
+    r"|(?<![A-Za-z])[0-9]+(?:\.[0-9]+)?" + _F06_PUNCT_SEP + r"{0,6}(?:h" + _F06_PUNCT_SEP + r"{0,6}u\.?|g" + _F06_PUNCT_SEP + r"{0,6}v)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+_EXTRA_PHI_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"doxam|giatrixam|chisoxam|mucxam|thangxam|hesoxam"
+    r"|" + _EXTRA_DICOM_STRIPPED_ALTS +
+    r")"
+)
+_ALNUM_STRIP_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _build_allowed_vn_lm_chars() -> FrozenSet[str]:
+    vn_vowels = "A\u0102\u00c2E\u00caIO\u00d4\u01a0U\u01afYa\u0103\u00e2e\u00eaio\u00f4\u01a1u\u01b0y"
+    vn_tone_marks = ("", "\u0300", "\u0301", "\u0303", "\u0309", "\u0323")
+    vn_all_marks = ("\u0300", "\u0301", "\u0302", "\u0303", "\u0306", "\u0309", "\u031b", "\u0323")
+    allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\u0110\u0111")
+    allowed.update(vn_all_marks)
+    for base in vn_vowels:
+        allowed.add(unicodedata.normalize("NFC", base))
+        for mark in vn_tone_marks:
+            composed = unicodedata.normalize("NFC", base + mark)
+            if len(composed) == 1:
+                allowed.add(composed)
+    return frozenset(allowed)
+
+
+_ALLOWED_VN_LM_CHARS: FrozenSet[str] = _build_allowed_vn_lm_chars()
 
 ENV_UNLOCK_FILE = "IVN_REAL_UNLOCK_FILE"
 ENV_CATALOG_FILE = "IVN_REAL_CATALOG_FILE"
@@ -26,7 +193,7 @@ ENV_PRICE_FILE = "IVN_REAL_PRICE_FILE"
 DEFAULT_UNLOCK_NAME = "real_case_unlock.local.json"
 DEFAULT_CATALOG_NAME = "real_catalog.local.json"
 DEFAULT_PRICE_NAME = "real_price_list.local.json"
-ACCEPTED_PRESET_SOURCES = ("TEMPLATE_NOT_FOR_LOADING", "REAL_CASE_UNLOCK_APPROVED")  # bản sao mẫu đã điền / đặt tên mới
+ACCEPTED_PRESET_SOURCES = ("REAL_CASE_UNLOCK_APPROVED",)
 PROVENANCE_LABEL_VI = "Giá trị do bác sĩ duyệt (config/real_case_unlock.local.json) – NGHIÊN CỨU, không dùng lâm sàng"
 
 # (tid, key, đơn vị, kiểu giá trị)  kiểu: pos = số > 0; ratio = (0,1]; int3 = số nguyên >= 3; int1 = số nguyên >= 1
@@ -140,14 +307,128 @@ def resolve_unlock_path(path: Optional[Path] = None, repo_root: Optional[Path] =
     return Path(root) / "config" / DEFAULT_UNLOCK_NAME
 
 
-def _parse_when(value: Any) -> bool:
-    if not isinstance(value, str) or not value.strip():
+def _has_spoof_unicode(text: str) -> bool:
+    """Reject control/format chars, non-Vietnamese Latin-Extended/IPA/small-cap/homoglyph letters & marks,
+    non-ASCII digits/numerals (except ²/³), and enclosed/letterlike alphanumeric symbols."""
+    for ch in text:
+        cp = ord(ch)
+        if cp < 32 or cp == 127:
+            return True
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Lm", "Lo", "Lt", "Mc", "Me"):
+            return True
+        if cp > 127:
+            if cat[0] in ("L", "M") and ch not in _ALLOWED_VN_LM_CHARS:
+                return True
+            if cat[0] == "N" and ch not in ("\u00b2", "\u00b3"):
+                return True
+            if cat == "Zs":
+                return True
+            if (
+                0x2100 <= cp <= 0x218F
+                or 0x2460 <= cp <= 0x24FF
+                or 0x3200 <= cp <= 0x33FF
+                or 0x1F100 <= cp <= 0x1F1FF
+            ):
+                return True
+            uname = unicodedata.name(ch, "")
+            if "SMALL CAPITAL" in uname or "MODIFIER LETTER" in uname or (
+                cat[0] == "S" and ("LATIN" in uname or "LETTER" in uname)
+            ):
+                return True
+    return False
+
+
+def _has_extra_phi_f06(text: str) -> bool:
+    """Detect Vietnamese gray-value claims, punctuation F06 separators, homoglyphs, and DICOM PS3.15 IDs."""
+    pre_folded = text.translate(_LATIN_EXT_FOLD_MAP)
+    nfd = unicodedata.normalize("NFD", unicodedata.normalize("NFKC", pre_folded))
+    folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    folded = folded.translate(_LATIN_EXT_FOLD_MAP)
+    if _EXTRA_PHI_F06_FOLDED_RE.search(folded) is not None:
+        return True
+    camel_split = _CAMEL_WORD_SPLIT_RE.sub(" ", folded)
+    if _EXTRA_PHI_F06_FOLDED_RE.search(camel_split) is not None:
+        return True
+    stripped = _ALNUM_STRIP_RE.sub("", folded.lower())
+    return _EXTRA_PHI_F06_STRIPPED_RE.search(stripped) is not None
+
+
+def _is_safe_technical_token(value: Any) -> bool:
+    """Allow echoing only short ASCII non-PHI/non-F06/non-path technical IDs (e.g. reviewer code)."""
+    if type(value) is not str or len(value) > 64 or _SAFE_TECH_ID_RE.fullmatch(value) is None:
+        return False
+    if _has_spoof_unicode(value) or _has_extra_phi_f06(value):
+        return False
+    probe = value.translate(_SEP_NORM_MAP)
+    if _has_extra_phi_f06(probe):
         return False
     try:
-        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        validate_clean_identifier(value, field_name="reviewer_id", ascii_only=True, max_len=64)
+        if probe != value:
+            validate_clean_identifier(probe, field_name="reviewer_id", ascii_only=True, max_len=64)
+    except PhiF06GuardError:
         return False
     return True
+
+
+def _require_pathway(pathway: Any) -> str:
+    if type(pathway) is not str or pathway not in VALID_PATHWAYS:
+        raise ValueError("pathway phải là 'mandible' hoặc 'maxilla'")
+    return pathway
+
+
+def _require_step_idx(step_idx: Any) -> int:
+    if type(step_idx) is not int or step_idx not in VALID_STEPS:
+        raise ValueError("step_idx phải là số nguyên 1..9 (không nhận bool)")
+    return step_idx
+
+
+def _canonical_when_for_py39(value: Any) -> Optional[str]:
+    """Return a Python 3.9 & 3.14 compatible ISO-8601 date/datetime string if strictly valid, else None."""
+    if type(value) is not str:
+        return None
+    m = _ISO_WHEN_RE.fullmatch(value)
+    if m is None:
+        return None
+    y, mo, d = int(m.group("y")), int(m.group("mo")), int(m.group("d"))
+    try:
+        datetime(y, mo, d)
+    except ValueError:
+        return None
+    if m.group("hh") is None:
+        return value
+    hh, mm, ss = int(m.group("hh")), int(m.group("mm")), int(m.group("ss"))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    tz = m.group("tz")
+    if m.group("tz_sign") is not None:
+        tz_h, tz_m = int(m.group("tz_h")), int(m.group("tz_m"))
+        if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+            return None
+    frac = m.group("frac")
+    frac_6 = (frac + "000000")[:6] if frac is not None else None
+    date_hms = f"{m.group('y')}-{m.group('mo')}-{m.group('d')}T{m.group('hh')}:{m.group('mm')}:{m.group('ss')}"
+    py39_probe = date_hms
+    if frac_6 is not None:
+        py39_probe += f".{frac_6}"
+    if tz is not None:
+        py39_probe += "+00:00" if tz in ("Z", "z") else tz
+    try:
+        datetime.fromisoformat(py39_probe)
+    except ValueError:
+        return None
+    norm_tz = ("Z" if tz in ("Z", "z") else tz) if tz is not None else ""
+    if frac is None:
+        return f"{date_hms}{norm_tz}"
+    if len(frac) in (3, 6) and tz != "z":
+        return value
+    return f"{date_hms}.{frac_6}{norm_tz}"
+
+
+def _parse_when(value: Any) -> bool:
+    """Validate ISO-8601 date or datetime identically across Python 3.9 and 3.14+."""
+    return _canonical_when_for_py39(value) is not None
 
 
 def _check_value(key: str, raw: Any) -> Tuple[Optional[float], str]:
@@ -155,7 +436,10 @@ def _check_value(key: str, raw: Any) -> Tuple[Optional[float], str]:
         return None, ""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None, "approved_value phải là số"
-    v = float(raw)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, "approved_value phải hữu hạn"
     if not math.isfinite(v):
         return None, "approved_value phải hữu hạn"
     kind = _KIND[key]
@@ -170,22 +454,63 @@ def _check_value(key: str, raw: Any) -> Tuple[Optional[float], str]:
     return v, ""
 
 
+def _unique_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON chứa khóa trùng")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_json_constant(_token: str) -> Any:
+    raise ValueError("JSON chứa hằng số không hữu hạn")
+
+
+def _finite_json_float(token: str) -> float:
+    num = float(token)
+    if not math.isfinite(num):
+        raise ValueError("JSON chứa số không hữu hạn")
+    return num
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_keys,
+        parse_constant=_reject_nonfinite_json_constant,
+        parse_float=_finite_json_float,
+    )
+
+
 def load_approved_values(
     path: Optional[Path] = None, *, reviewers_path: Optional[Path] = None, repo_root: Optional[Path] = None,
 ) -> ApprovedValues:
     """Nạp file giá trị đã duyệt. File thiếu/hỏng/mẫu -> bộ rỗng kèm ``error`` (khóa nguyên vẹn, không ngoại lệ)."""
     target = resolve_unlock_path(path, repo_root)
     out = ApprovedValues(source_path=target)
-    if "TEMPLATE" in target.name.upper():
+    try:
+        is_link = target.is_symlink()
+        resolved_name = target.resolve().name
+    except OSError as exc:
+        out.error = f"Không đọc được file giá trị đã duyệt: {type(exc).__name__}"
+        return out
+    if "TEMPLATE" in target.name.upper() or "TEMPLATE" in resolved_name.upper():
         out.error = "Từ chối nạp file mẫu (_TEMPLATE): chỉ nạp bản sao đã điền, đặt tên real_case_unlock.local.json"
         return out
+    if is_link:
+        out.error = "Từ chối nạp liên kết tượng trưng (symlink) cho file giá trị đã duyệt"
+        return out
     if not target.is_file():
-        out.error = f"Chưa có file giá trị đã duyệt: {target.name}"
+        if _is_safe_technical_token(target.name):
+            out.error = f"Chưa có file giá trị đã duyệt: {target.name}"
+        else:
+            out.error = "Chưa có file giá trị đã duyệt"
         return out
     try:
         raw = target.read_bytes()
-        data = json.loads(raw.decode("utf-8-sig"))
-    except (OSError, ValueError) as exc:
+        data = _strict_json_loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
         out.error = f"Không đọc được file giá trị đã duyệt: {type(exc).__name__}"
         return out
     import hashlib
@@ -202,10 +527,10 @@ def load_approved_values(
     from ivn.decision import model as decision_model
 
     seen = set()
-    for entry in data["thresholds"]:
+    for idx, entry in enumerate(data["thresholds"]):
         key = entry.get("key") if isinstance(entry, dict) else None
-        if key not in KNOWN_KEYS:
-            out.rejected[str(key)] = "khóa không có trong mẫu"
+        if type(key) is not str or key not in KNOWN_KEYS:
+            out.rejected[f"unknown_key_{idx}"] = "khóa không có trong mẫu (giá trị đã bị ẩn)"
             continue
         if key in seen:
             out.values.pop(key, None)
@@ -222,7 +547,7 @@ def load_approved_values(
         by, at = entry.get("approved_by"), entry.get("approved_at")
         if by is None or (isinstance(by, str) and not by.strip()):
             by = "BAC-SI-TAI-MAY"  # Huy 11/12: không bắt ghi mã; mặc định người duyệt tại máy
-        if not isinstance(by, str):
+        if type(by) is not str:
             out.rejected[key] = "approved_by không hợp lệ"
             continue
         if not _parse_when(at):
@@ -232,7 +557,10 @@ def load_approved_values(
             reviewer = decision_model._validate_reviewer(
                 by, err_cls=ValueError, context="người duyệt ngưỡng ca thật", reviewers_path=reviewers_path)
         except ValueError:
-            out.rejected[key] = f"approved_by '{by}' không phải bác sĩ trong config/reviewers.json"
+            if _is_safe_technical_token(by):
+                out.rejected[key] = f"approved_by '{by}' không phải bác sĩ trong config/reviewers.json"
+            else:
+                out.rejected[key] = "approved_by không hợp lệ (không phải bác sĩ trong config/reviewers.json; giá trị đã bị ẩn)"
             continue
         out.values[key] = value
         out.provenance[key] = {"approved_by": reviewer, "approved_at": str(at).strip()}
@@ -253,6 +581,11 @@ def resolve_side_file(env_name: str, default_name: str, subdir: str, repo_root: 
 def real_catalog_status(repo_root: Optional[Path] = None) -> Tuple[Tuple[Any, ...], str]:
     """(mục catalog, lý do thiếu). Catalog thật do phòng khám cung cấp; catalog SYNTHETIC không bao giờ được dùng."""
     path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs", repo_root)
+    try:
+        if path.is_symlink():
+            return (), "catalog implant thật không được dùng liên kết tượng trưng (symlink)"
+    except OSError as exc:
+        return (), f"catalog implant thật không hợp lệ ({type(exc).__name__})"
     if not path.is_file():
         return (), "không có file config/catalogs/real_catalog.local.json"
     try:
@@ -270,16 +603,21 @@ def real_catalog_status(repo_root: Optional[Path] = None) -> Tuple[Tuple[Any, ..
 def price_list_status(today: Optional[str] = None, repo_root: Optional[Path] = None) -> Tuple[Optional[dict], str]:
     """(bảng giá đã kiểm hiệu lực, lý do thiếu)."""
     path = resolve_side_file(ENV_PRICE_FILE, DEFAULT_PRICE_NAME, "", repo_root)
+    try:
+        if path.is_symlink():
+            return None, "bảng giá không được dùng liên kết tượng trưng (symlink)"
+    except OSError as exc:
+        return None, f"bảng giá không hợp lệ hoặc hết hạn ({type(exc).__name__})"
     if not path.is_file():
         return None, "không có file config/real_price_list.local.json"
     try:
         from ivn.cost import load_price_catalog
 
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = _strict_json_loads(path.read_text(encoding="utf-8-sig"))
         day = today or datetime.now().date().isoformat()
         return load_price_catalog(raw, day), ""
     except Exception as exc:  # noqa: BLE001
-        return None, f"bảng giá không hợp lệ hoặc hết hạn ({type(exc).__name__}: {exc})"
+        return None, f"bảng giá không hợp lệ hoặc hết hạn ({type(exc).__name__})"
 
 
 # --------------------------------------------------------------------------- khóa theo dữ liệu
@@ -298,31 +636,59 @@ class RealFacts:
     catalog_missing: str = "chưa nạp"
     price_missing: str = "chưa nạp"
 
+    def __post_init__(self) -> None:
+        _require_pathway(self.pathway)
+        if type(self.canal_points) is not int or self.canal_points < 0:
+            raise ValueError("canal_points phải là số nguyên >= 0 (không nhận bool)")
+        if type(self.approved_steps) not in (set, frozenset):
+            raise ValueError("approved_steps phải có kiểu set hoặc frozenset")
+        if any(type(s) is not int or s not in VALID_STEPS for s in self.approved_steps):
+            raise ValueError("approved_steps chỉ chấp nhận số nguyên 1..9 (không nhận bool)")
+        if type(self.approved_steps) is set:
+            self.approved_steps = frozenset(self.approved_steps)
+        if (
+            type(self.sinus_seed) is not bool
+            or type(self.crest_point) is not bool
+            or type(self.implant_seed) is not bool
+        ):
+            raise ValueError("sinus_seed, crest_point và implant_seed phải có kiểu bool")
+        if type(self.catalog_missing) is not str or type(self.price_missing) is not str:
+            raise ValueError("catalog_missing và price_missing phải có kiểu str")
+
 
 def keys_for_step(step_idx: int, pathway: str) -> Tuple[str, ...]:
-    keys = list(STEP_KEYS.get(step_idx, ()))
-    if pathway == "mandible":
-        keys += list(_MANDIBLE_ONLY.get(step_idx, ()))
+    step = _require_step_idx(step_idx)
+    pw = _require_pathway(pathway)
+    keys = list(STEP_KEYS.get(step, ()))
+    if pw == "mandible":
+        keys += list(_MANDIBLE_ONLY.get(step, ()))
     else:
-        keys += list(_MAXILLA_ONLY.get(step_idx, ()))
+        keys += list(_MAXILLA_ONLY.get(step, ()))
     return tuple(keys)
 
 
 def missing_for_step(step_idx: int, approved: ApprovedValues, facts: RealFacts) -> List[str]:
     """Danh sách (tiếng Việt) thứ còn thiếu để mở Bước ``step_idx`` (4..9); rỗng = mở."""
-    if step_idx not in STEP_KEYS:
+    step = _require_step_idx(step_idx)
+    if type(approved) is not ApprovedValues:
+        raise ValueError("approved phải là ApprovedValues hợp lệ")
+    if type(facts) is not RealFacts:
+        raise ValueError("facts phải là RealFacts hợp lệ")
+    facts.__post_init__()
+    pw = _require_pathway(facts.pathway)
+    if step not in STEP_KEYS:
         return []
     miss: List[str] = []
     if approved.error and not approved.values:
         miss.append(f"File giá trị đã duyệt: {approved.error}")
-    miss += approved.missing(keys_for_step(step_idx, facts.pathway))
-    prev = {5: (4,), 6: (4,), 7: (5, 6), 8: (7,), 9: (8,)}.get(step_idx, ())
+    miss += approved.missing(keys_for_step(step, pw))
+    prev = {5: (4,), 6: (4,), 7: (5, 6), 8: (7,), 9: (8,)}.get(step, ())
     for p in prev:
         if p not in facts.approved_steps:
             what = "đăng ký IOS-CBCT" if p == 4 else STEP_TITLES_VI[p].lower()
             miss.append(f"Bước {p} ({what}) chưa được bác sĩ duyệt")
-    if step_idx == 7:
-        if facts.pathway == "mandible":
+    if step == 7:
+        if pw == "mandible":
             if facts.canal_points < 2:
                 miss.append("Mốc L1: ống thần kinh hàm dưới chưa đặt (cần >= 2 điểm có thứ tự, Bước 3)")
         else:
@@ -334,7 +700,7 @@ def missing_for_step(step_idx: int, approved: ApprovedValues, facts: RealFacts) 
             miss.append("Mốc L8: nền (platform) và trục implant chưa đặt (Bước 5, ô 'Đặt vị trí implant (ca thật)')")
         if facts.catalog_missing:
             miss.append("Thiếu catalog implant thật: " + facts.catalog_missing)
-    if step_idx == 9 and facts.price_missing:
+    if step == 9 and facts.price_missing:
         miss.append("Thiếu bảng giá còn hạn: " + facts.price_missing)
     return miss
 
@@ -361,11 +727,12 @@ def constraints_from_approved(approved: ApprovedValues, pathway: str) -> Tuple[A
     """Ràng buộc quyết định CHỈ từ giá trị đã duyệt (thiếu thì không có ràng buộc đó -> verdict UNKNOWN)."""
     from ivn.decision.model import Constraint
 
+    pw = _require_pathway(pathway)
     spec = [
-        ("safety.min_implant_nerve_distance_mm", "C-NERVE-EFF", "clearance_canal_effective_mm", pathway == "mandible"),
+        ("safety.min_implant_nerve_distance_mm", "C-NERVE-EFF", "clearance_canal_effective_mm", pw == "mandible"),
         ("safety.min_adjacent_tooth_distance_mm", "C-ROOT-EFF", "clearance_root_effective_mm", True),
         ("decision.min_bone_wall_effective_mm", "C-WALL-EFF", "min_bone_wall_effective_mm", True),
-        ("decision.bone_containment_ratio_min", "C-CONTAINMENT", "bone_containment_ratio", pathway == "maxilla"),
+        ("decision.bone_containment_ratio_min", "C-CONTAINMENT", "bone_containment_ratio", pw == "maxilla"),
     ]
     out = []
     for key, cid, metric, applies in spec:
@@ -379,7 +746,7 @@ def constraints_from_approved(approved: ApprovedValues, pathway: str) -> Tuple[A
 
 __all__ = [
     "ApprovedValues", "ENV_CATALOG_FILE", "ENV_PRICE_FILE", "ENV_UNLOCK_FILE", "KNOWN_KEYS", "PROVENANCE_LABEL_VI",
-    "RealFacts", "STEP_KEYS", "TID_BY_KEY", "constraints_from_approved", "inside_step_todo_vi", "keys_for_step",
-    "label_of", "load_approved_values", "lock_text_vi", "missing_for_step", "price_list_status", "real_catalog_status",
-    "resolve_unlock_path",
+    "RealFacts", "STEP_KEYS", "TID_BY_KEY", "VALID_PATHWAYS", "VALID_STEPS", "constraints_from_approved",
+    "inside_step_todo_vi", "keys_for_step", "label_of", "load_approved_values", "lock_text_vi", "missing_for_step",
+    "price_list_status", "real_catalog_status", "resolve_unlock_path",
 ]

@@ -7,6 +7,7 @@ widgets are constructed only when a Qt module is available or injected.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import weakref
 
@@ -27,7 +28,14 @@ from ..branding import (
 from ..logic import chairside_export
 from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
+_LOGGER = logging.getLogger(__name__)
 _UNSET = object()
+
+
+def _sanitize_status(text: str) -> str:
+    from .chairside_panel import _sanitize_ui_status_text
+
+    return _sanitize_ui_status_text(text)
 
 # Allowlisted demo/phantom case keys -> safe non-PHI display labels.
 _KNOWN_CASE_LABELS: Dict[str, str] = {
@@ -314,8 +322,11 @@ def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[
         try:
             names = set(names_fn())
             return module_key in names
-        except Exception:  # noqa: BLE001 - fall through to other registries
-            pass
+        except Exception as exc:  # noqa: BLE001 - fall through to other registries
+            _LOGGER.debug(
+                "is_slicer_module_installed: util.moduleNames probe failed (%s)",
+                type(exc).__name__,
+            )
     app = getattr(slicer_module, "app", None)
     mgr_fn = getattr(app, "moduleManager", None)
     if callable(mgr_fn):
@@ -324,8 +335,11 @@ def is_slicer_module_installed(slicer_module: Any, module_key: str) -> Optional[
             mod_fn = getattr(mgr, "module", None)
             if callable(mod_fn):
                 return mod_fn(module_key) is not None
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug(
+                "is_slicer_module_installed: app.moduleManager probe failed (%s)",
+                type(exc).__name__,
+            )
     modules_ns = getattr(slicer_module, "modules", None)
     if modules_ns is not None:
         return (
@@ -365,7 +379,7 @@ def _evaluate_drilling_kit_block(
     drilling_sequence_provider: Any,
 ) -> Optional[PdfActionState]:
     """Check early vendor drilling-kit readiness on real clinic/audit cases (AUDIT-V265 P3-1)."""
-    if drilling_sequence_ready is False:
+    if drilling_sequence_ready is not None and drilling_sequence_ready is not True:
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -482,7 +496,7 @@ def compute_pdf_action_state(
 
     layers = getattr(session, "layers", None)
     layer_mode = getattr(layers, "mode", None)
-    if layer_mode is not None and layer_mode != "clinician":
+    if layer_mode != "clinician":
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -502,8 +516,8 @@ def compute_pdf_action_state(
     bundle = getattr(session, "demo_bundle", None)
     is_clinic = chairside_export.is_clinic_case(session)
     is_real_fn = getattr(session, "is_real_case", None)
-    is_real = bool(is_real_fn()) if callable(is_real_fn) else bool(getattr(bundle, "is_real", False))
-    demo_mode = bool(getattr(session, "demo_mode", False))
+    is_real = (is_real_fn() is True) if callable(is_real_fn) else (getattr(bundle, "is_real", False) is True)
+    demo_mode = getattr(session, "demo_mode", False) is True
     pose_fn = getattr(session, "current_real_pose", None)
 
     if demo_mode and is_real and not is_clinic:
@@ -531,7 +545,7 @@ def compute_pdf_action_state(
         )
 
     can_export_fn = getattr(gate, "can_export_report", None)
-    if not (callable(can_export_fn) and bool(can_export_fn())):
+    if not (callable(can_export_fn) and can_export_fn() is True):
         return PdfActionState(
             enabled=False,
             label_vi="Xuất PDF",
@@ -554,7 +568,7 @@ def compute_pdf_action_state(
             plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
             chairside_export.require_plan_matches_approved(session, plan)
         except WorkflowGateError as exc:
-            msg = str(exc)
+            msg = _sanitize_status(str(exc))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",
@@ -566,14 +580,15 @@ def compute_pdf_action_state(
             try:
                 missing = missing_fn(9)
             except Exception as exc:  # noqa: BLE001 - fail closed
+                safe_exc = _sanitize_status(str(exc))
                 return PdfActionState(
                     enabled=False,
                     label_vi="Xuất PDF",
                     tooltip_vi="Khóa xuất PDF (CS-2): không kiểm tra được điều kiện Bước 9.",
-                    block_reason_vi=f"Không kiểm tra được điều kiện Bước 9: {exc}",
+                    block_reason_vi=f"Không kiểm tra được điều kiện Bước 9: {safe_exc}",
                 )
             if missing:
-                detail = "; ".join(str(m) for m in missing)
+                detail = _sanitize_status("; ".join(str(m) for m in missing))
                 return PdfActionState(
                     enabled=False,
                     label_vi="Xuất PDF",
@@ -595,14 +610,15 @@ def compute_pdf_action_state(
         try:
             blocker = safety_fn()
         except Exception as exc:  # noqa: BLE001 - fail closed on safety error
+            safe_exc = _sanitize_status(str(exc))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",
                 tooltip_vi="Khóa xuất PDF (CS-2): lỗi kiểm tra an toàn vị trí implant.",
-                block_reason_vi=f"Lỗi kiểm tra an toàn: {exc}",
+                block_reason_vi=f"Lỗi kiểm tra an toàn: {safe_exc}",
             )
         if blocker:
-            msg = str(blocker)
+            msg = _sanitize_status(str(blocker))
             return PdfActionState(
                 enabled=False,
                 label_vi="Xuất PDF",
@@ -712,7 +728,7 @@ def format_hud_status(
         return "HUD: Chưa mở ca · PDF: Khóa (CS-2) · Ctrl+1/2/3 Bố cục"
 
     layers = getattr(session, "layers", None)
-    readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    readonly = getattr(layers, "mode", None) != "clinician"
     raw_step = getattr(session, "current_step", 1)
     step = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) and 1 <= raw_step <= 9 else 1
 
@@ -769,8 +785,11 @@ def compute_chrome_state(
         drilling_sequence_ready=drilling_sequence_ready,
         drilling_sequence_provider=drilling_sequence_provider,
     )
-    layers = getattr(session, "layers", None) if session is not None else None
-    is_readonly = getattr(layers, "mode", None) not in (None, "clinician")
+    if session is not None:
+        layers = getattr(session, "layers", None)
+        is_readonly = getattr(layers, "mode", None) != "clinician"
+    else:
+        is_readonly = False
     drill_enabled = not is_readonly
     if is_readonly:
         drill_tooltip = "Chỉ mở Bảng khoan trong chế độ Bác sĩ (chế độ Tư vấn chỉ đọc)."
@@ -1487,8 +1506,11 @@ class StudioChrome:
             try:
                 advanced_btn.toggled.connect(self._advanced_toggled_cb)
                 self._advanced_btn_connected = advanced_btn
-            except Exception:  # noqa: BLE001 - mock objects without full Qt signal API
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug(
+                    "StudioChrome.__init__: connect advanced.toggled skipped (%s)",
+                    type(exc).__name__,
+                )
         self._install_shortcuts(self._qt)
 
     def _install_shortcuts(self, qt_module: Any) -> None:
@@ -1689,7 +1711,15 @@ class StudioChrome:
         return None
 
     def _drilling_sequence_provider(self) -> Any:
-        return getattr(self.shell, "drilling_sequence_provider", None)
+        provider = getattr(self.shell, "drilling_sequence_provider", _UNSET)
+        if provider is not _UNSET:
+            return provider
+        session = getattr(self.shell, "session", None)
+        if session is None:
+            return None
+        from .main_shell import build_verified_drilling_sequence_for_session
+
+        return lambda: build_verified_drilling_sequence_for_session(session)
 
     def select_app(self, app_id: str) -> str:
         """Switch top-bar focus between DIBIX Implant and DIBIX Ortho (DIBIXOrtho).
@@ -1800,25 +1830,25 @@ class StudioChrome:
             if hasattr(sc, "setEnabled"):
                 try:
                     sc.setEnabled(False)
-                except Exception:  # noqa: BLE001 - guard against disposed QShortcut
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: setEnabled(False) skipped (%s)", type(exc).__name__)
             activated = getattr(sc, "activated", None)
             disconnect_sc = getattr(activated, "disconnect", None)
             if callable(disconnect_sc):
                 try:
                     disconnect_sc(cb)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect shortcut skipped (%s)", type(exc).__name__)
             if hasattr(sc, "setParent"):
                 try:
                     sc.setParent(None)
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: setParent(None) skipped (%s)", type(exc).__name__)
             if hasattr(sc, "deleteLater"):
                 try:
                     sc.deleteLater()
-                except Exception:  # noqa: BLE001
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: deleteLater skipped (%s)", type(exc).__name__)
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
             remove_listener(self._sync_cb)
@@ -1829,8 +1859,8 @@ class StudioChrome:
             if callable(disconnect):
                 try:
                     disconnect(self._advanced_toggled_cb)
-                except Exception:  # noqa: BLE001 - guard against disposed Qt widget/signal
-                    pass
+                except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                    _LOGGER.debug("StudioChrome.dispose: disconnect advanced.toggled skipped (%s)", type(exc).__name__)
 
 
 __all__ = [
@@ -1863,3 +1893,22 @@ __all__ = [
     "should_show_welcome",
     "try_select_slicer_module",
 ]
+
+
+def build_studio_qc_badge_text(state: Any) -> str:
+    """Return a compact, PHI-safe TopBar/HUD QC readiness badge string for ``CaseQcDashboardState``."""
+    from .case_qc_dashboard import CaseQcDashboardState
+
+    CaseQcDashboardState.validate(state)
+    passed = len(state.passed_domains)
+    total = len(state.cards)
+    status_vi = {
+        "PASS": "ĐẠT NHÁP",
+        "FAIL": "KHÔNG ĐẠT",
+        "UNKNOWN": "CHƯA ĐỦ DỮ LIỆU",
+        "BLOCKED": "ĐANG KHÓA",
+    }[state.overall_status]
+    return f"QC: {status_vi} ({passed}/{total}) · {state.evidence_tier}"
+
+
+__all__.append("build_studio_qc_badge_text")
