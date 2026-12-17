@@ -822,6 +822,10 @@ def test_12_v2169r4_unicode_small_caps_digits_colons_variation_selectors_and_exp
         "ScheduledProcedureStepID-Q7",
         "PerformedProcedureStepID-Q7",
         "xam_850",
+        "x.a.m_850",
+        "SITE-X.A.M-850",
+        "R46Xam850",
+        "xám: 850",
         "grayscale_850",
     ):
         with pytest.raises(PhiF06GuardError) as exc:

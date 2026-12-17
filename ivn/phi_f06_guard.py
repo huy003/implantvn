@@ -533,7 +533,7 @@ _F06_SUPP_D_CLASS_RE = re.compile(
 )
 _F06_SUPP_VN_GREY_RE = re.compile(
     r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri(?:[\s_.-]*(?:anh|do))?|trung[\s_.-]*binh|anh|do[\s_.-]*sang|muc(?:[\s_.-]*do)?|thang(?:[\s_.-]*do)?|cuong[\s_.-]*do|chi[\s_.-]*so|mat[\s_.-]*do)[\s_.-]*xam(?![a-z])"
-    r"|(?<![a-z0-9])xam[\s_.-]*[0-9]+"
+    r"|(?<![a-z])x[\W_]*a[\W_]*m[\W_]*[0-9]+"
     r"|(?<![a-z0-9])[0-9]+[\s_.-]*xam(?![a-z])"
     r"|(?<![a-z0-9])(?:don[\s_.-]*vi|gia[\s_.-]*tri|chi[\s_.-]*so)[\s_.-]*hu(?![a-z])"
     r"|(?<![a-z0-9])(?:hu|gv)[\s_.-]*(?:value|val|mean|min|max|std|median|avg|score|raw)(?![a-z])"
@@ -994,6 +994,7 @@ def _validate_clean_identifier_impl(
         or _F06_SUPP_HU_GV_RE.search(camel_split)
         or _F06_SUPP_D_CLASS_RE.search(folded)
         or _F06_SUPP_VN_GREY_RE.search(folded_lower)
+        or _F06_SUPP_VN_GREY_RE.search(camel_split.lower())
     ):
         raise PhiF06GuardError(f"{safe_field}: F06_DENSITY_CLAIM_DETECTED")
 
