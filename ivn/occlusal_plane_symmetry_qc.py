@@ -13,14 +13,15 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
   cranial frame direction norms are scale-guarded against ``1e200`` and subnormal
   ``1e-320`` vectors and verified as a right-handed anatomical LPS basis
   ``[L, -A, S]`` via ``ivn.frames.assert_rigid``.
-- Reuses canonical zero-echo PHI / DICOM / Vietnamese / F06 guards directly from
-  ``ivn.phi_f06_guard`` (zero duplicated regexes; bound at module load).
+- Uses the canonical PHI/F06 guard plus local DICOM and joined-label checks
+  shared with the diagnostics wrapper.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, fields as _dc_fields
 import math
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
+from re import compile as _compile_pattern
+from typing import Dict, Final, FrozenSet, List, Optional, Sequence, Tuple
 import unicodedata
 
 import numpy as np
@@ -138,14 +139,27 @@ def _canonical_id_key(identifier: str) -> str:
     return _unicodedata_normalize("NFKC", identifier).strip().casefold()
 
 
-def _has_glued_f06(identifier: str) -> bool:
-    """Supplement the shared guard for case-folded and joined density labels."""
-    compact = "".join(c for c in _canonical_id_key(identifier) if c.isalnum())
-    return (
-        "sitehu" in compact
-        or any(f"hu{digit}" in compact for digit in "0123456789")
-        or any(f"d{grade}bone" in compact for grade in "12345")
-    )
+# Both parts of a numeric DICOM tag may have a hex prefix.
+_DICOM_TAG: Final = _compile_pattern(
+    r"(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}"
+)
+# Preserve word boundaries and case for HU/GV compounds, including Vietnamese
+# syllables such as "khu" and "thu". Bone grades can be written with separators.
+_GLUED_F06: Final = _compile_pattern(
+    r"(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+    r"|(?i:d[\W_]*[1-5][\W_]*b[\W_]*o[\W_]*n[\W_]*e)"
+)
+
+
+def _check_identifier_markers(
+    identifier: str, field_name: str, *, _dicom=_DICOM_TAG.search, _density=_GLUED_F06.search
+) -> None:
+    """Bind both searches at import for ingress and independent revalidation."""
+    normalized = _unicodedata_normalize("NFKC", identifier)
+    if _dicom(normalized.casefold()):
+        raise _PhiF06GuardError(f"{field_name}: PHI_MARKER_DETECTED")
+    if _density(normalized):
+        raise _PhiF06GuardError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
 
 
 def _guard_identifier(value: object, field_name: str) -> str:
@@ -157,8 +171,7 @@ def _guard_identifier(value: object, field_name: str) -> str:
             max_len=128,
             allow_iso_utc=False,
         )
-        if _has_glued_f06(clean):
-            raise OcclusalPlaneSymmetryError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+        _check_identifier_markers(clean, field_name)
         return clean
     except _PhiF06GuardError as exc:
         raise OcclusalPlaneSymmetryError(str(exc)) from None
@@ -902,24 +915,20 @@ def _compute_occlusal_plane_symmetry_core(
             raise OcclusalPlaneSymmetryError("landmarks: NONFINITE_CENTERED_COORDS")
         _u, singular_values, vt = np.linalg.svd(centered, full_matrices=False)
         s0, s1, s2 = map(float, singular_values)
-        # A repeated smallest singular value has no unique TLS normal. Both
-        # unit-normal projections must also define a direction before atan2.
+        # The TLS normal must be unique. A resolved superior component fixes
+        # its sign and bounds both projected lengths away from zero.
         if (
             all(math.isfinite(v) for v in (s0, s1, s2))
             and s0 > _MIN_PLANE_SPAN_MM
             and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0)
             and s1 - s2 > _GEOMETRY_EPS * max(1.0, s0)
-            and math.hypot(vt[2, 0], vt[2, 2]) > _GEOMETRY_EPS
-            and math.hypot(vt[2, 1], vt[2, 2]) > _GEOMETRY_EPS
+            and abs(vt[2, 2]) > _GEOMETRY_EPS
         ):
             plane_valid = True
             n_las = vt[2].astype(np.float64)
-            # Orient occlusal normal toward inferior_to_superior_dir_lps (n_S >= 0).
+            # Orient occlusal normal toward inferior_to_superior_dir_lps (n_S > 0).
             if n_las[2] < 0.0:
                 n_las = -n_las
-            elif n_las[2] == 0.0:
-                if n_las[0] < 0.0 or (n_las[0] == 0.0 and n_las[1] < 0.0):
-                    n_las = -n_las
             n_l = _clean_zero(float(n_las[0]))
             n_a = _clean_zero(float(n_las[1]))
             n_s = _clean_zero(float(n_las[2]))

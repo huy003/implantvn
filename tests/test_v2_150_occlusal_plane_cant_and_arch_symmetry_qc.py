@@ -10,10 +10,16 @@ import json
 import math
 from pathlib import Path
 import random
+import sys
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SLICER_LIB_PARENT = str(_REPO_ROOT / "slicer" / "ImplantVN")
+if _SLICER_LIB_PARENT not in sys.path:
+    sys.path.insert(0, _SLICER_LIB_PARENT)
 
 import ivn.occlusal_plane_symmetry_qc as ops_mod
 import ivn.phi_f06_guard as guard_mod
@@ -29,7 +35,7 @@ from ivn.occlusal_plane_symmetry_qc import (
     OcclusalPlaneSymmetryThresholds,
     evaluate_occlusal_plane_symmetry_qc,
 )
-from ivn.review import Artifact, ReviewGraph
+from ivn.review import Artifact, ReviewGraph, _AuditLogList
 from ImplantVNLib.logic.occlusal_plane_symmetry_step import (
     OcclusalPlaneSymmetryStepError,
     occlusal_plane_symmetry_diagnostics,
@@ -909,6 +915,18 @@ def test_10_tamper_forged_pass_evilstr_property_monkeypatch_and_unicode_dups(
 # =============================================================================
 
 
+_DICOM_MARKERS = (
+    "0x0002|0x0003", "0x3006,0x0024", "(0002,0003)", "(3006,0024)",
+    "0002_0x0003", "0X3006 : 0X00AF", "0x00020003", "3006,0024",
+    *(f"0x00{group}|0x00ab" for group in ("08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")),
+)
+_DENSITY_MARKERS = (
+    "sitehu", "sitehu_850", "R46sitehu850", "regionhu_850", "jawhu", "jawhu_850",
+    "jawhu_mean", "cresthu", "barhu_850", "archhu", "jawgv", "ridgegv-123",
+    *(f"d{grade}bone" for grade in "12345"),
+)
+
+
 @pytest.mark.parametrize(
     ("bad_id", "secret"),
     [
@@ -923,11 +941,7 @@ def test_10_tamper_forged_pass_evilstr_property_monkeypatch_and_unicode_dups(
         ("Misch_D2_secret", "Misch"),
         ("trabecular_density_zone", "trabecular"),
         ("cortical_bmd_check", "cortical"),
-        ("sitehu", "sitehu"),
-        ("sitehu_850", "sitehu"),
-        ("R46sitehu850", "sitehu"),
-        ("regionhu_850", "regionhu"),
-        *((f"d{grade}bone", f"d{grade}bone") for grade in "12345"),
+        *((marker, marker) for marker in _DICOM_MARKERS + _DENSITY_MARKERS),
         ("/Users/alice/case01.dcm", "alice"),
     ],
 )
@@ -961,6 +975,8 @@ def test_11_phi_dicom_f06_zero_echo_across_all_identifiers(bad_id: str, secret: 
         "Hàm dưới: răng 46",
         "Hàm trên: cung răng thẩm mỹ 16",
         "Cung_hàm_dưới_V2",
+        "khu_1", "thu_2", "phu_1", "nhu_1", "chu_vi_1", "thu_nghiem_1",
+        "Răng_16_đỉnh_múi", "ARCH-U1", "exam_123",
     ],
 )
 def test_12_clean_ascii_and_vietnamese_allowlist_and_zero_duplicated_regexes(clean_id: str) -> None:
@@ -982,15 +998,15 @@ def test_12_clean_ascii_and_vietnamese_allowlist_and_zero_duplicated_regexes(cle
     assert qc.status == "PASS"
     diag = occlusal_plane_symmetry_diagnostics([qc], case_tag=clean_id)
     assert diag["status"] == "PASS"
-    assert diag["case_tag"] == clean_id
+    assert diag["case_tag"] == diag["cases"][0]["case_id"] == clean_id
+    assert diag["cases"][0]["bilateral_pairs"][0]["right_landmark_id"] == clean_id
     encoded = json.dumps(diag, allow_nan=False, ensure_ascii=False)
     assert clean_id in encoded
 
     # Both modules reuse the canonical guard without duplicating its regexes.
-    repo_root = Path(__file__).resolve().parents[1]
-    core_src = (repo_root / "ivn" / "occlusal_plane_symmetry_qc.py").read_text(encoding="utf-8")
+    core_src = (_REPO_ROOT / "ivn" / "occlusal_plane_symmetry_qc.py").read_text(encoding="utf-8")
     step_src = (
-        repo_root / "slicer" / "ImplantVN" / "ImplantVNLib" / "logic" / "occlusal_plane_symmetry_step.py"
+        _REPO_ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "logic" / "occlusal_plane_symmetry_step.py"
     ).read_text(encoding="utf-8")
     assert "import re" not in core_src and "import re" not in step_src
     assert "from ivn.phi_f06_guard import" in core_src
@@ -1212,7 +1228,8 @@ def test_15_review_graph_raw_storage_and_descriptor_rejection(monkeypatch):
     assert graph.log is log and log._owner is graph
 
 
-@pytest.mark.parametrize("bad", ["sitehu", "sitehu_850", "d1bone", "R46d5bone"])
+@pytest.mark.parametrize("bad", ["sitehu", "sitehu_850", "d1bone", "R46d5bone", "jawhu", "cresthu",
+                                 "jawhu_mean", "0x0002|0x0003", "(3006,0024)"])
 @pytest.mark.parametrize("field", ["case_id", "landmark_id"])
 def test_16_f06_persisted_identifiers_zero_echo(monkeypatch, bad, field):
     qc = _audit_run(*_build_symmetric_arch())
@@ -1225,7 +1242,7 @@ def test_16_f06_persisted_identifiers_zero_echo(monkeypatch, bad, field):
         occlusal_plane_symmetry_diagnostics([qc])
     for error in (core_error, step_error):
         assert bad not in str(error.value)
-        assert "F06" in str(error.value)
+        assert ("PHI" if bad in _DICOM_MARKERS else "F06") in str(error.value)
 
 
 @pytest.mark.parametrize("rows", [
@@ -1322,3 +1339,149 @@ def test_22_spee_limits_are_caller_defined_and_finite():
             _standard_thresholds(min_spee=invalid)
         with pytest.raises(OcclusalPlaneSymmetryError):
             _standard_thresholds(max_spee=invalid)
+
+
+# R3 independent audit reproductions
+def _reject_graph(qc, graph):
+    with pytest.raises(OcclusalPlaneSymmetryStepError, match=r"^review_graph[.:]") as error:
+        occlusal_plane_symmetry_diagnostics([qc], review_graph=graph)
+    assert "poison" not in str(error.value)
+
+
+def test_23_review_graph_pins_complete_class_namespaces(monkeypatch):
+    class NonDescriptor:
+        def __call__(self, *args):
+            pytest.fail("called replacement method")
+
+    qc = _audit_run(*_build_symmetric_arch())
+    graph = ReviewGraph()
+    graph.add(Artifact("arch", "mesh"))
+    for cls, attr in ((_AuditLogList, "__delitem__"), (ReviewGraph, "add"),
+                      (Artifact, "__post_init__")):
+        with monkeypatch.context() as patch:
+            patch.delattr(cls, attr)
+            _reject_graph(qc, graph)
+    for cls, attr in ((_AuditLogList, "__iter__"), (_AuditLogList, "__len__"),
+                      (_AuditLogList, "__delitem__"), (_AuditLogList, "extra"),
+                      (ReviewGraph, "extra"), (ReviewGraph, "add"), (Artifact, "id")):
+        for value in (None, NonDescriptor()):
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, attr, value, raising=False)
+                _reject_graph(qc, graph)
+    assert occlusal_plane_symmetry_diagnostics([qc], review_graph=graph)["review_graph_attached"]
+
+
+@pytest.mark.parametrize("corrupt", [
+    pytest.param(lambda g: setattr(g.log, "extra", "poison"), id="log-extra"),
+    pytest.param(lambda g: setattr(g.log, "_owner", ReviewGraph()), id="log-owner"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", ""), id="nonce-empty"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "poison"), id="nonce-text"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "a" * 31), id="nonce-short"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "A" * 32), id="nonce-uppercase"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "g" * 32), id="nonce-nonhex"),
+    pytest.param(lambda g: g.log.append({}), id="log-longer"),
+    pytest.param(lambda g: g._events.append({}), id="events-longer"),
+    pytest.param(lambda g: g.log.__setitem__(0, "poison"), id="log-type"),
+    pytest.param(lambda g: g._events.__setitem__(0, "poison"), id="event-type"),
+    pytest.param(lambda g: g.log[0].update(note="poison"), id="log-event-parity"),
+    pytest.param(lambda g: g._retired_decision_seals.add(123), id="seal"),
+    pytest.param(lambda g: g._version_bump_ns.update({123: 1}), id="bump-key"),
+    pytest.param(lambda g: g._version_bump_ns.update(arch=True), id="bump-bool"),
+    pytest.param(lambda g: g._version_bump_ns.update(arch=-1), id="bump-negative"),
+    pytest.param(lambda g: g._artifact_specs.update({123: "poison"}), id="spec-key"),
+    pytest.param(lambda g: g._artifact_specs.update(arch="poison"), id="spec-type"),
+    pytest.param(lambda g: g._artifact_specs.update(arch=("mesh", (123,))), id="spec-dependency"),
+    pytest.param(lambda g: g._artifact_specs.update(arch=("poison", ())), id="spec-kind"),
+    pytest.param(lambda g: g._chain_bindings.update({"poison": "poison"}), id="chain-key"),
+    pytest.param(lambda g: g._chain_bindings.update({(("arch", True),): {}}), id="chain-version"),
+    pytest.param(lambda g: g._chain_bindings.update({(("arch", 1),): "poison"}), id="chain-record"),
+    pytest.param(lambda g: g.a.update(arch=Artifact("poison", "mesh")), id="artifact-id"),
+])
+def test_24_review_graph_invalid_contents_never_attach(corrupt):
+    qc = _audit_run(*_build_symmetric_arch())
+    graph = ReviewGraph()
+    graph.add(Artifact("arch", "mesh"))
+    corrupt(graph)
+    _reject_graph(qc, graph)
+
+
+def test_25_review_graph_never_compares_untrusted_keys_or_values():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("compared untrusted value")
+
+        __ne__ = __eq__
+
+    qc = _audit_run(*_build_symmetric_arch())
+    for corrupt in (
+        lambda g: setattr(g.log, "__dict__", {Key("_owner"): g}),
+        lambda g: setattr(g.a["arch"], "id", Key("arch")),
+        lambda g: setattr(g, "_artifact_specs", {Key("arch"): ("mesh", ())}),
+        lambda g: g._version_bump_ns.update({Key("arch"): 1}),
+        lambda g: g._chain_bindings.update({((Key("arch"), 1),): {}}),
+        lambda g: g._chain_bindings.update({(("arch", 1),): {Key("seals"): set()}}),
+        lambda g: g._events[0].update({Key("extra"): "poison"}),
+        lambda g: g.log[0].update(note=Key("create")),
+    ):
+        graph = ReviewGraph()
+        graph.add(Artifact("arch", "mesh"))
+        corrupt(graph)
+        _reject_graph(qc, graph)
+
+
+def test_26_review_graph_accepts_genuine_version_binding_and_escaped_note():
+    qc = _audit_run(*_build_symmetric_arch())
+    graph = ReviewGraph()
+    graph.add(Artifact("arch", "mesh"))
+    graph.new_version("arch", by="system", state="draft_ai")
+    graph.transition("arch", "under_review", by="reviewer", note="create")
+    assert graph.bind_chain_decision(
+        "arch", decision_kinds=frozenset({"mesh"}), payload_digest="digest",
+        approved_scope=None, decision_seal="seal", decided_ns=1, mode="clinician",
+    )
+    diag = occlusal_plane_symmetry_diagnostics([qc], review_graph=graph)
+    assert diag["review_graph_attached"] and not diag["review_graph_mutated"]
+    assert graph.log[-1]["note"] == "clinician_note: create"
+    assert graph._events[-1]["note"] == "create"
+
+
+def test_27_identifier_patterns_are_bound_at_import(monkeypatch):
+    qc = _audit_run(*_build_symmetric_arch())
+    monkeypatch.setattr(ops_mod, "_DICOM_TAG", None)
+    monkeypatch.setattr(ops_mod, "_GLUED_F06", None)
+    for marker in ("0x0002|0x0003", "jawhu_mean", "d3bone"):
+        with pytest.raises(OcclusalPlaneSymmetryError) as ingress:
+            dataclasses.replace(qc.landmarks[0], landmark_id=marker)
+        with pytest.raises(OcclusalPlaneSymmetryStepError) as export:
+            occlusal_plane_symmetry_diagnostics([qc], case_tag=marker)
+        assert marker not in str(ingress.value) and marker not in str(export.value)
+
+
+@pytest.mark.parametrize("tilt", [0.0, 0.5e-9, -0.5e-9, 2e-9, -2e-9])
+def test_28_diagonal_vertical_plane_requires_resolved_superior_direction(tilt):
+    # L + A + tilt*S = 0 on every cusp. Both projected normals are nonzero,
+    # but a vertical plane supplies no sign for either projected angle.
+    points, mid = _build_symmetric_arch()
+    diagonal = []
+    for lm in points:
+        x, _, z = lm.cusp_point_lps
+        diagonal.append(dataclasses.replace(lm, cusp_point_lps=(x, x + tilt * z, z)))
+    frame = _default_lps_cranial_frame()
+    for seed in (None, 0, 1, 4):
+        args = (diagonal, frame, mid)
+        if seed is not None:
+            args = _transform_inputs_se3(*args, *_random_se3(seed))
+        qc = _audit_run(args[0], args[2], args[1], max_cant=90, max_pitch=90,
+                        max_sym=100, min_spee=-5, max_spee=5)
+        if abs(tilt) / math.sqrt(2 + tilt * tilt) <= 1e-9:
+            assert qc.status == "FAIL" and qc.failure_reasons == ("INSUFFICIENT_ARCH_LANDMARKS",)
+            assert qc.occlusal_plane_normal_lps is qc.plane_residual_rms_mm is None
+            assert qc.occlusal_cant_deg is qc.signed_occlusal_cant_deg is None
+            assert qc.occlusal_pitch_deg is qc.signed_occlusal_pitch_deg is None
+        else:
+            expected = math.copysign(math.degrees(math.atan2(1.0, abs(tilt))), tilt)
+            assert qc.status == "PASS"
+            assert qc.signed_occlusal_cant_deg == pytest.approx(expected, abs=1e-10)
+            assert qc.signed_occlusal_pitch_deg == pytest.approx(expected, abs=1e-10)

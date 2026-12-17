@@ -2371,6 +2371,7 @@ def snap_margin_curve_geodesic(
 # ==================================================================================================
 # V2-100 (BSP-M7): Crown Emergence Profile Angle & Cervical Margin Adaptation QC
 # ==================================================================================================
+import heapq as _heapq_em
 import re as _re_em
 import unicodedata as _unicodedata_em
 from collections.abc import Iterable as _Iterable_em, Mapping as _Mapping_em
@@ -2381,12 +2382,29 @@ from ivn.bone_quality import (
     BoneQualityError as _BoneQualityError_em,
     reject_quantitative_density as _reject_quantitative_density_em,
 )
-from ivn.mesh_selfint import self_intersections as _self_intersections_em
+from ivn.mesh_selfint import (
+    TriangleBVH as _TriangleBVH_em,
+    _BoundsTree as _BoundsTree_em,
+    self_intersections as _self_intersections_em,
+)
+from ivn.phi_f06_guard import (
+    PhiF06GuardError as _PhiF06GuardError_em,
+    validate_clean_identifier as _validate_clean_identifier_em,
+    validate_closed_failure_reasons as _validate_closed_failure_reasons_em,
+    validate_strict_dataclass_dict as _validate_strict_dataclass_dict_em,
+)
 
 _EM_MAX_FINITE_MAGNITUDE = 1e30
 _EM_MAX_CONTAINER_NODES = 2_000_000
 _EM_MAX_CONTAINER_DEPTH = 8
 _EM_N_SLICES = 32
+_EM_F64_EPS = float(np.finfo(np.float64).eps)
+
+
+def _em_is_forbidden_uint64_dtype(dt: np.dtype) -> bool:
+    return dt.kind == "u" and dt.itemsize == 8
+
+
 _EM_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
     dict.fromkeys(
         t
@@ -2406,7 +2424,7 @@ _EM_ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
             np.float32,
             np.float64,
         )
-        if np.dtype(t) != np.dtype(np.uint64)
+        if not _em_is_forbidden_uint64_dtype(np.dtype(t))
     )
 )
 _EM_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + _EM_ALLOWED_NUMPY_REAL_TYPES
@@ -2419,6 +2437,7 @@ _EM_FAILURE_REASON_ALLOWLIST: Tuple[str, ...] = (
     "margin_gap_exceeds_max",
     "cervical_collar_height_below_min",
 )
+_EM_FAILURE_REASON_SET = frozenset(_EM_FAILURE_REASON_ALLOWLIST)
 _EM_QC_FIELDS = frozenset(
     {
         "crown_id",
@@ -2442,13 +2461,10 @@ _EM_QC_FIELDS = frozenset(
     }
 )
 
-_EM_CAMEL_SPLIT_RE = _re_em.compile(
-    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
-)
 _EM_PATH_OR_META_RE = _re_em.compile(
-    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`:;|=]"
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`;|=]"
 )
-_EM_DIGIT_STRIP_RE = _re_em.compile(r"[_.\-\s()+,:;|/]+")
+_EM_SEP_STRIP_RE = _re_em.compile(r"[_.\-\s()+,:;|/]+")
 _EM_NINE_DIGITS_RE = _re_em.compile(r"\d{9,}")
 _EM_LATIN_FOLD_MAP = str.maketrans(
     {
@@ -2464,83 +2480,80 @@ _EM_LATIN_FOLD_MAP = str.maketrans(
         "\u017f": "s",
     }
 )
-_EM_SUBSTR_PHI_F06_RE = _re_em.compile(
-    r"patientname|patientid|otherpatientnames|dateofbirth|birthdate|patientsex|patientage"
-    r"|accessionnumber|accession|studyid|studyinstanceuid|seriesinstanceuid|sopinstanceuid"
-    r"|referringphysician|institutionname"
-    r"|benhnhan|ngaysinh|sodienthoai|diachi|hoten|cccd|cmnd|mrn|ssn"
-    r"|hounsfield|lekholm|misch|zarb|gr[ae]y|density|trabec|mineral|calibrat",
+_EM_FORBIDDEN_LITERALS = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"}
+)
+_EM_CROWN_EXTRA_PHI_RE = _re_em.compile(
+    r"accession|sopinstanceuid",
     _re_em.IGNORECASE,
 )
-_EM_FORBIDDEN_LITERALS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"})
-_EM_PHI_MARKER_RE = _re_em.compile(
-    r"(?:^|[\W_])(?:"
-    r"patient(?:[\s_-]*(?:name|id|ref|code|info|dob|mrn|ssn|phone|email|addr|address))?"
-    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|surname"
-    r"|accession(?:[\s_-]*number)?|study[\s_-]*id|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
-    r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday|birth"
-    r"|mrn|ssn|cccd|cmnd|passport|national[\s_-]*id|insurance[\s_-]*id"
-    r"|phone|mobile|tel|telephone|email|e[\s_-]*mail|address"
-    r"|benh[\s_-]*nhan|ho[\s_-]*ten|ngay[\s_-]*sinh|so[\s_-]*dien[\s_-]*thoai|dia[\s_-]*chi|bn"
-    r")(?:$|[\W_])"
-    r"|(?:^|[\W_0-9]|[a-z])dob(?=\d|[\W_]|$)",
-    _re_em.IGNORECASE,
+_EM_CROWN_EXTRA_BN_RE = _re_em.compile(r"(?<=[A-Z])BN(?=\d|[\W_]|$)")
+_EM_VI_TITLE_HU_RE = _re_em.compile(
+    r"(?:^|(?<=[\s_.:(),-]))(?:Ch|Kh|Nh|Ph|Th)([ùúủũụưừứửữự])(?:$|(?=[\s_.:(),-]))"
 )
-_EM_PHI_DELIM_RE = _re_em.compile(
-    r"(?:"
-    r"patient(?:name|id)?|firstname|lastname|fullname|birthdate|dateofbirth|birth"
-    r"|accession(?:number)?|study(?:instanceuid|id)?|series(?:instanceuid)?"
-    r"|benhnhan|hoten|ngaysinh|sodienthoai|diachi|mrn|ssn|cccd|cmnd|dob|bn|name|email|phone|tel"
-    r")[\"']?\s*[:=]",
-    _re_em.IGNORECASE,
+_EM_ASCII_HU_GV_UPPER_RE = _re_em.compile(r"(?:HU|GV|Hu|Gv|hU|gV)(?:[\s_.-]*\d+|(?![A-Za-z]))")
+_EM_ASCII_HU_GV_DIGIT_RE = _re_em.compile(
+    r"(?:hu|gv)[\s._:(),-]*\d|\d[\s._:(),-]*(?:hu|gv)", _re_em.IGNORECASE
 )
-_EM_F06_DENSITY_CI_RE = _re_em.compile(
-    r"(?:^|[\W_])(?:"
-    r"h[\s._-]*u\.?|g[\s._-]*v\.?|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
-    r"|hounsfield|misch|lekholm|zarb|gr[ae]y(?:[\s._-]*values?)?|density|d[\s._-]*[1-4]"
-    r")(?:$|[\W_])"
-    r"|\d+[\s._-]*(?:hu|gv)(?:$|[\W_])"
-    r"|(?:^|[\W_])(?:hu|gv)[\s._-]*\d+"
-    r"|(?:hu|gv)\d{2,}(?:$|[\W_])"
-    r"|[A-Za-z]+d[1-4](?:$|[\W_])",
-    _re_em.IGNORECASE,
+_EM_N_ENC_RAYS = 24
+_EM_ENC_COS_SIN: Tuple[Tuple[float, float], ...] = tuple(
+    (
+        math.cos(2.0 * math.pi * float(k) / float(_EM_N_ENC_RAYS)),
+        math.sin(2.0 * math.pi * float(k) / float(_EM_N_ENC_RAYS)),
+    )
+    for k in range(_EM_N_ENC_RAYS)
 )
-_EM_F06_DENSITY_CS_RE = _re_em.compile(
-    r"(?<=[a-z])(?:HU|GV|Hu|Gv)(?:$|[\W_\d])"
-    r"|(?<=[A-Z]{2})(?:HU|GV|hu|gv|Hu|Gv)(?:$|[\W_\d])"
-    r"|(?<=[A-Z]{2})d[\s._-]*[1-4](?:$|[\W_])"
-)
-_EM_PHI_CS_RE = _re_em.compile(r"(?<=[A-Z])BN(?=\d|[\W_]|$)")
 
 
-def _em_fold_crown_id_unicode(raw: str) -> str:
-    """Xác thực ký tự Latin/tiếng Việt in được (chặn Cc/Cf/bidi/homoglyph ngoài Latin) và gấp về ASCII để quét PHI/F06."""
-    for ch in raw:
-        cat = _unicodedata_em.category(ch)
-        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or ord(ch) < 32 or ord(ch) == 127:
-            raise CrownBottomError("crown_id chứa ký tự điều khiển, ẩn hoặc định dạng bị cấm")
-        if ch.isspace() and ch != " ":
-            raise CrownBottomError("crown_id chứa ký tự khoảng trắng không hợp lệ")
-        if ord(ch) > 126:
-            if cat == "Mn":
-                if not (0x0300 <= ord(ch) <= 0x036F):
-                    raise CrownBottomError("crown_id chứa dấu tổ hợp ngoài phạm vi Latin")
-                continue
-            cname = _unicodedata_em.name(ch, "")
-            if (
-                not cat.startswith("L")
-                or "LATIN" not in cname
-                or "FULLWIDTH" in cname
-                or "HALFWIDTH" in cname
-                or _unicodedata_em.normalize("NFKC", ch) != _unicodedata_em.normalize("NFC", ch)
-            ):
-                raise CrownBottomError("crown_id chứa ký tự ngoài bảng chữ cái Latin/ASCII bị cấm")
+def _em_fold_latin_ascii(raw: str) -> str:
     nfkd = _unicodedata_em.normalize("NFKD", raw)
     stripped = "".join(ch for ch in nfkd if _unicodedata_em.category(ch) != "Mn")
-    folded = stripped.translate(_EM_LATIN_FOLD_MAP)
+    return stripped.translate(_EM_LATIN_FOLD_MAP)
+
+
+def _em_normalize_vi_titlecase_hu_syllables(raw: str) -> Optional[str]:
+    """Thay duy nhất âm tiết tiếng Việt thật viết hoa đầu chữ dạng (Ch|Kh|Nh|Ph|Th)<u/ư-có-dấu>
+    sang chữ thường sau khi chuẩn hóa NFC và từ chối ngay nếu còn dấu tổ hợp Mn."""
+    if type(raw) is not str:
+        return None
+    nfc = _unicodedata_em.normalize("NFC", raw)
+    if _unicodedata_em.normalize("NFKC", raw) != nfc:
+        return None
+    if any(_unicodedata_em.category(ch) in ("Mn", "Mc", "Me") for ch in nfc):
+        return None
+    replaced = False
+
+    def _repl(m: Any) -> str:
+        nonlocal replaced
+        replaced = True
+        return m.group(0).lower()
+
+    out = _EM_VI_TITLE_HU_RE.sub(_repl, nfc)
+    return out if replaced else None
+
+
+def _em_is_safe_titlecase_vi_crown_id(raw: str) -> bool:
+    """Cho phép đúng âm tiết tiếng Việt viết hoa đầu chữ có dấu nguyên âm 'u' (vd. 'Thử_răng_46')
+    khi bản chỉ hạ thường đúng âm tiết đó vượt qua 100% bộ canh chuẩn ivn.phi_f06_guard."""
+    norm_raw = _em_normalize_vi_titlecase_hu_syllables(raw)
+    if norm_raw is None:
+        return False
+    folded = _em_fold_latin_ascii(norm_raw)
     if not folded.isascii():
-        raise CrownBottomError("crown_id chứa ký tự không chuyển chuẩn hóa được sang Latin/ASCII")
-    return folded
+        return False
+    if _EM_ASCII_HU_GV_UPPER_RE.search(folded) is not None or _EM_ASCII_HU_GV_DIGIT_RE.search(folded) is not None:
+        return False
+    try:
+        _validate_clean_identifier_em(norm_raw, field_name="crown_id", max_len=64, allow_iso_utc=False)
+    except _PhiF06GuardError_em:
+        return False
+    try:
+        _reject_quantitative_density_em(raw)
+        _reject_quantitative_density_em(norm_raw)
+        _reject_quantitative_density_em(folded)
+    except _BoneQualityError_em:
+        return False
+    return True
 
 
 def _em_safe_fsum(values: Any) -> float:
@@ -2561,42 +2574,56 @@ def _em_safe_fsum(values: Any) -> float:
 
 
 def _em_validate_crown_id(crown_id: Any) -> Optional[str]:
+    """Xác thực crown_id qua bộ canh chuẩn ivn.phi_f06_guard + ràng buộc riêng của mão (G13, 0 echo)."""
     if crown_id is None:
         return None
     if type(crown_id) is not str:
         raise CrownBottomError("crown_id phải là chuỗi str thuần")
     if not crown_id or crown_id != crown_id.strip() or len(crown_id) > 64:
         raise CrownBottomError("crown_id rỗng, có khoảng trắng đầu/cuối hoặc vượt 64 ký tự")
-    folded = _em_fold_crown_id_unicode(crown_id)
+    for ch in crown_id:
+        cat = _unicodedata_em.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or ord(ch) < 32 or ord(ch) == 127:
+            raise CrownBottomError("crown_id chứa ký tự điều khiển, ẩn hoặc định dạng bị cấm")
+        if ch.isspace() and ch != " ":
+            raise CrownBottomError("crown_id chứa ký tự khoảng trắng không hợp lệ")
+        if ord(ch) > 126:
+            if cat == "Mn":
+                if not (0x0300 <= ord(ch) <= 0x036F):
+                    raise CrownBottomError("crown_id chứa dấu tổ hợp ngoài phạm vi Latin")
+                continue
+            cname = _unicodedata_em.name(ch, "")
+            if (
+                not cat.startswith("L")
+                or "LATIN" not in cname
+                or "FULLWIDTH" in cname
+                or "HALFWIDTH" in cname
+                or _unicodedata_em.normalize("NFKC", ch) != _unicodedata_em.normalize("NFC", ch)
+            ):
+                raise CrownBottomError("crown_id chứa ký tự ngoài bảng chữ cái Latin/ASCII bị cấm")
+
+    folded = _em_fold_latin_ascii(crown_id)
+    if not folded.isascii():
+        raise CrownBottomError("crown_id chứa ký tự không chuyển chuẩn hóa được sang Latin/ASCII")
     if folded.lower() in _EM_FORBIDDEN_LITERALS:
         raise CrownBottomError("crown_id không được là từ khóa đặc biệt")
-    compact = _EM_DIGIT_STRIP_RE.sub("", folded)
-    if _EM_NINE_DIGITS_RE.search(compact) is not None:
-        raise CrownBottomError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
-    split_norm = _EM_CAMEL_SPLIT_RE.sub(" ", folded)
-    if (
-        _EM_SUBSTR_PHI_F06_RE.search(folded) is not None
-        or _EM_SUBSTR_PHI_F06_RE.search(compact) is not None
-        or _EM_PHI_DELIM_RE.search(folded) is not None
-        or _EM_PHI_MARKER_RE.search(folded) is not None
-        or _EM_PHI_MARKER_RE.search(split_norm) is not None
-        or _EM_PHI_CS_RE.search(folded) is not None
-    ):
-        raise CrownBottomError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc từ khóa bị cấm (PHI/F06)")
-    if (
-        _EM_F06_DENSITY_CI_RE.search(folded) is not None
-        or _EM_F06_DENSITY_CI_RE.search(split_norm) is not None
-        or _EM_F06_DENSITY_CS_RE.search(folded) is not None
-    ):
-        raise CrownBottomError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)")
     if _EM_PATH_OR_META_RE.search(folded) is not None:
         raise CrownBottomError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
+    compact = _EM_SEP_STRIP_RE.sub("", folded)
+    if _EM_NINE_DIGITS_RE.search(compact) is not None:
+        raise CrownBottomError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
+    if (
+        _EM_CROWN_EXTRA_PHI_RE.search(folded) is not None
+        or _EM_CROWN_EXTRA_PHI_RE.search(compact) is not None
+        or _EM_CROWN_EXTRA_BN_RE.search(folded) is not None
+    ):
+        raise CrownBottomError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc DICOM bị cấm (PHI)")
+
     try:
-        _reject_quantitative_density_em(crown_id)
-        _reject_quantitative_density_em(folded)
-        _reject_quantitative_density_em(split_norm)
-    except _BoneQualityError_em:
-        raise CrownBottomError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)") from None
+        _validate_clean_identifier_em(crown_id, field_name="crown_id", max_len=64, allow_iso_utc=False)
+    except _PhiF06GuardError_em as exc:
+        if not ("F06_DENSITY_CLAIM_DETECTED" in str(exc) and _em_is_safe_titlecase_vi_crown_id(crown_id)):
+            raise CrownBottomError("crown_id chứa dấu hiệu PHI/DICOM/F06 hoặc ký tự không hợp lệ") from None
     return crown_id
 
 
@@ -2641,7 +2668,12 @@ def _em_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: Lis
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
             raise CrownBottomError(f"{name}: không chấp nhận lớp con của ndarray")
-        if obj.dtype == np.dtype(bool) or obj.dtype == np.dtype(np.uint64) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
+        if (
+            obj.dtype == np.dtype(bool)
+            or _em_is_forbidden_uint64_dtype(obj.dtype)
+            or np.iscomplexobj(obj)
+            or obj.dtype.kind not in "fiu"
+        ):
             raise CrownBottomError(f"{name}: dtype mảng không hợp lệ (từ chối bool/uint64/object/complex)")
         counter[0] += int(obj.size)
         if counter[0] > _EM_MAX_CONTAINER_NODES:
@@ -2671,7 +2703,7 @@ def _em_materialize_int_nested(obj: Any, name: str, *, depth: int, counter: List
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
             raise CrownBottomError(f"{name}: không chấp nhận lớp con của ndarray")
-        if obj.dtype == np.dtype(bool) or obj.dtype == np.dtype(np.uint64) or obj.dtype.kind not in "iu":
+        if obj.dtype == np.dtype(bool) or _em_is_forbidden_uint64_dtype(obj.dtype) or obj.dtype.kind not in "iu":
             raise CrownBottomError(f"{name}: dtype mảng chỉ số không hợp lệ (từ chối bool/uint64/float/object)")
         counter[0] += int(obj.size)
         if counter[0] > _EM_MAX_CONTAINER_NODES:
@@ -2687,7 +2719,12 @@ def _em_materialize_int_nested(obj: Any, name: str, *, depth: int, counter: List
 
 def _em_coerce_vec3(vec: Any, name: str) -> np.ndarray:
     if type(vec) is np.ndarray:
-        if vec.dtype == np.dtype(bool) or vec.dtype == np.dtype(np.uint64) or np.iscomplexobj(vec) or vec.dtype.kind not in "fiu":
+        if (
+            vec.dtype == np.dtype(bool)
+            or _em_is_forbidden_uint64_dtype(vec.dtype)
+            or np.iscomplexobj(vec)
+            or vec.dtype.kind not in "fiu"
+        ):
             raise CrownBottomError(f"{name}: dtype vector 3D không hợp lệ")
         arr = vec.astype(np.float64, copy=True)
     else:
@@ -2703,7 +2740,12 @@ def _em_coerce_vec3(vec: Any, name: str) -> np.ndarray:
 
 def _em_coerce_points_n3(pts: Any, name: str, *, min_rows: int = 3) -> np.ndarray:
     if type(pts) is np.ndarray:
-        if pts.dtype == np.dtype(bool) or pts.dtype == np.dtype(np.uint64) or np.iscomplexobj(pts) or pts.dtype.kind not in "fiu":
+        if (
+            pts.dtype == np.dtype(bool)
+            or _em_is_forbidden_uint64_dtype(pts.dtype)
+            or np.iscomplexobj(pts)
+            or pts.dtype.kind not in "fiu"
+        ):
             raise CrownBottomError(f"{name}: dtype mảng điểm không hợp lệ (từ chối bool/uint64/object/complex)")
         if pts.size > _EM_MAX_CONTAINER_NODES:
             raise CrownBottomError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
@@ -2723,7 +2765,7 @@ def _em_coerce_points_n3(pts: Any, name: str, *, min_rows: int = 3) -> np.ndarra
 
 def _em_coerce_faces_m3(faces: Any, n_verts: int, name: str) -> np.ndarray:
     if type(faces) is np.ndarray:
-        if faces.dtype == np.dtype(bool) or faces.dtype == np.dtype(np.uint64) or faces.dtype.kind not in "iu":
+        if faces.dtype == np.dtype(bool) or _em_is_forbidden_uint64_dtype(faces.dtype) or faces.dtype.kind not in "iu":
             raise CrownBottomError(f"{name}: dtype mảng mặt không hợp lệ (từ chối bool/uint64/float/object)")
         if faces.size > _EM_MAX_CONTAINER_NODES:
             raise CrownBottomError(f"{name}: số phần tử mặt vượt giới hạn xử lý an toàn")
@@ -2769,13 +2811,186 @@ def _em_orthonormal_plane_basis(u_occ: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     return e1, e2
 
 
+def _em_seg_seg_dist2_batch(
+    p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray
+) -> np.ndarray:
+    """Khoảng cách bình phương chính xác giữa từng cặp đoạn 3D [p0, p1] và [q0, q1] (vector hóa)."""
+    u = p1 - p0
+    v = q1 - q0
+    w = p0 - q0
+    a = np.einsum("ij,ij->i", u, u)
+    b = np.einsum("ij,ij->i", u, v)
+    c = np.einsum("ij,ij->i", v, v)
+    d = np.einsum("ij,ij->i", u, w)
+    e = np.einsum("ij,ij->i", v, w)
+    det = a * c - b * b
+    par = det <= 1e-24 * np.maximum(a * c, 1.0)
+
+    s_n = np.where(par, 0.0, b * e - c * d)
+    s_d = np.where(par, 1.0, det)
+    t_n = np.where(par, e, a * e - b * d)
+    t_d = np.where(par, c, det)
+
+    s_lo = s_n < 0.0
+    s_n = np.where(s_lo, 0.0, s_n)
+    t_n = np.where(s_lo, e, t_n)
+    t_d = np.where(s_lo, c, t_d)
+
+    s_hi = (~s_lo) & (s_n > s_d)
+    s_n = np.where(s_hi, s_d, s_n)
+    t_n = np.where(s_hi, e + b, t_n)
+    t_d = np.where(s_hi, c, t_d)
+
+    t_lo = t_n < 0.0
+    t_n = np.where(t_lo, 0.0, t_n)
+    s_n = np.where(t_lo, np.clip(-d, 0.0, a), s_n)
+    s_d = np.where(t_lo, a, s_d)
+
+    t_hi = (~t_lo) & (t_n > t_d)
+    t_n = np.where(t_hi, t_d, t_n)
+    s_n = np.where(t_hi, np.clip(-d + b, 0.0, a), s_n)
+    s_d = np.where(t_hi, a, s_d)
+
+    sc = np.where(s_d > 1e-30, np.clip(s_n / np.where(s_d > 1e-30, s_d, 1.0), 0.0, 1.0), 0.0)
+    tc = np.where(t_d > 1e-30, np.clip(t_n / np.where(t_d > 1e-30, t_d, 1.0), 0.0, 1.0), 0.0)
+    diff = w + sc[:, None] * u - tc[:, None] * v
+    return np.einsum("ij,ij->i", diff, diff)
+
+
+def _em_check_non_incident_contacts(v_topo: np.ndarray, f_topo: np.ndarray, contact_eps: float) -> None:
+    """Từ chối mọi tiếp xúc điểm hoặc cạnh giữa hai tam giác không chung cạnh (G06)."""
+    if f_topo.shape[0] < 2:
+        return
+    tri = v_topo[f_topo]
+    pairs = _BoundsTree_em(tri)._pairs(None, contact_eps)
+    if pairs.shape[0] == 0:
+        return
+    tlo = tri.min(axis=1)
+    thi = tri.max(axis=1)
+    box_ok = (tlo[pairs[:, 0]] <= thi[pairs[:, 1]] + contact_eps).all(axis=1) & (
+        tlo[pairs[:, 1]] <= thi[pairs[:, 0]] + contact_eps
+    ).all(axis=1)
+    pairs = pairs[box_ok]
+    if pairs.shape[0] == 0:
+        return
+
+    fa = f_topo[pairs[:, 0]]
+    fb = f_topo[pairs[:, 1]]
+    shared = (fa[:, :, None] == fb[:, None, :]).sum(axis=(1, 2))
+    eps2 = contact_eps * contact_eps
+    chunk = 80_000
+
+    # 1. Cặp không chung đỉnh (shared == 0): 6 đỉnh-tam giác + 9 cạnh-cạnh
+    p0_all = pairs[shared == 0]
+    for s0 in range(0, p0_all.shape[0], chunk):
+        pp = p0_all[s0:s0 + chunk]
+        tA = tri[pp[:, 0]]
+        tB = tri[pp[:, 1]]
+        for k in range(3):
+            q1 = _point_tri_closest(tA[:, k], tB[:, 0], tB[:, 1], tB[:, 2])
+            if np.any(np.einsum("ij,ij->i", tA[:, k] - q1, tA[:, k] - q1) <= eps2):
+                raise CrownBottomError("Lưới mão có hai tam giác không kề tiếp xúc điểm/mặt (non-incident contact)")
+            q2 = _point_tri_closest(tB[:, k], tA[:, 0], tA[:, 1], tA[:, 2])
+            if np.any(np.einsum("ij,ij->i", tB[:, k] - q2, tB[:, k] - q2) <= eps2):
+                raise CrownBottomError("Lưới mão có hai tam giác không kề tiếp xúc điểm/mặt (non-incident contact)")
+        for ea in range(3):
+            pa0, pa1 = tA[:, ea], tA[:, (ea + 1) % 3]
+            for eb in range(3):
+                pb0, pb1 = tB[:, eb], tB[:, (eb + 1) % 3]
+                if np.any(_em_seg_seg_dist2_batch(pa0, pa1, pb0, pb1) <= eps2):
+                    raise CrownBottomError("Lưới mão có hai tam giác không kề tiếp xúc cạnh (non-incident edge contact)")
+
+    # 2. Cặp chỉ chung đúng 1 đỉnh (shared == 1): kiểm 4 đỉnh không chung & 5 cặp cạnh không kề tại đỉnh chung
+    p1_all = pairs[shared == 1]
+    for s0 in range(0, p1_all.shape[0], chunk):
+        pp = p1_all[s0:s0 + chunk]
+        fA = f_topo[pp[:, 0]]
+        fB = f_topo[pp[:, 1]]
+        eq = fA[:, :, None] == fB[:, None, :]
+        ia = np.argmax(eq.any(axis=2), axis=1)
+        ib = np.argmax(eq.any(axis=1), axis=1)
+        rows = np.arange(pp.shape[0], dtype=np.int64)
+        tA = tri[pp[:, 0]]
+        tB = tri[pp[:, 1]]
+        vs = tA[rows, ia]
+        a1 = tA[rows, (ia + 1) % 3]
+        a2 = tA[rows, (ia + 2) % 3]
+        b1 = tB[rows, (ib + 1) % 3]
+        b2 = tB[rows, (ib + 2) % 3]
+        for pt, o0, o1, o2 in (
+            (a1, vs, b1, b2),
+            (a2, vs, b1, b2),
+            (b1, vs, a1, a2),
+            (b2, vs, a1, a2),
+        ):
+            q = _point_tri_closest(pt, o0, o1, o2)
+            if np.any(np.einsum("ij,ij->i", pt - q, pt - q) <= eps2):
+                raise CrownBottomError("Lưới mão có cặp tam giác chung đỉnh tiếp xúc ngoài đỉnh chung (non-incident contact)")
+        for e0, e1, f0, f1_ in (
+            (a1, a2, vs, b1),
+            (a1, a2, vs, b2),
+            (a1, a2, b1, b2),
+            (b1, b2, vs, a1),
+            (b1, b2, vs, a2),
+        ):
+            if np.any(_em_seg_seg_dist2_batch(e0, e1, f0, f1_) <= eps2):
+                raise CrownBottomError("Lưới mão có cặp tam giác chung đỉnh tiếp xúc cạnh đối diện (non-incident contact)")
+
+
 def _em_check_mesh_topology_and_selfint(
     v_rel: np.ndarray, f: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Kiểm định toàn diện tô-pô & tự cắt lưới mão (P1-3): đa tạp, định hướng nhất quán, thể tích từng thành phần kín, 0 tự cắt."""
+    """Kiểm định toàn diện tô-pô & tự cắt lưới mão (P1-3, G05, G06): hợp nhất đỉnh trùng, đa tạp, liên kết đỉnh, thể tích từng thành phần kín, 0 tự cắt/tiếp xúc."""
     m = int(f.shape[0])
-    gu = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
-    gw = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
+    n_v = int(v_rel.shape[0])
+    mesh_scale = max(1.0, float(np.max(v_rel.max(axis=0) - v_rel.min(axis=0))))
+
+    # 0. G05: Hợp nhất các đỉnh tham chiếu trùng tọa độ trước khi đếm cạnh & kiểm thể tích kín
+    coinc_tol = max(1e-12, 1e-11 * mesh_scale)
+    coinc_pairs = cKDTree(v_rel).query_pairs(r=coinc_tol)
+    if coinc_pairs:
+        parent = list(range(n_v))
+
+        def _uf_find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a_i, b_i in coinc_pairs:
+            ra, rb = _uf_find(int(a_i)), _uf_find(int(b_i))
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+        roots = np.array([_uf_find(i) for i in range(n_v)], dtype=np.int64)
+        uniq_roots, canon = np.unique(roots, return_inverse=True)
+        n_vc = int(uniq_roots.size)
+        v_topo = np.zeros((n_vc, 3), dtype=np.float64)
+        counts_v = np.zeros(n_vc, dtype=np.int64)
+        np.add.at(v_topo, canon, v_rel)
+        np.add.at(counts_v, canon, 1)
+        v_topo = v_topo / counts_v[:, None]
+        f_topo = canon[f].astype(np.int64, copy=False)
+        if np.any((f_topo[:, 0] == f_topo[:, 1]) | (f_topo[:, 1] == f_topo[:, 2]) | (f_topo[:, 2] == f_topo[:, 0])):
+            raise CrownBottomError("Lưới mão chứa tam giác suy biến sau hợp nhất đỉnh trùng tọa độ")
+    else:
+        v_topo = v_rel
+        f_topo = f
+        n_vc = n_v
+
+    # Kiểm mặt tam giác trùng lặp trên tô-pô đã hợp nhất
+    f_sorted = np.sort(f_topo, axis=1)
+    fs_ord = np.lexsort((f_sorted[:, 2], f_sorted[:, 1], f_sorted[:, 0]))
+    fs_s = f_sorted[fs_ord]
+    if m > 1 and np.any(
+        (fs_s[1:, 0] == fs_s[:-1, 0]) & (fs_s[1:, 1] == fs_s[:-1, 1]) & (fs_s[1:, 2] == fs_s[:-1, 2])
+    ):
+        raise CrownBottomError("Lưới mão chứa mặt tam giác trùng lặp sau chuẩn hóa đỉnh")
+
+    gu = np.concatenate((f_topo[:, 0], f_topo[:, 1], f_topo[:, 2]))
+    gw = np.concatenate((f_topo[:, 1], f_topo[:, 2], f_topo[:, 0]))
     fid = np.concatenate((np.arange(m, dtype=np.int64), np.arange(m, dtype=np.int64), np.arange(m, dtype=np.int64)))
 
     # 1. Kiểm cạnh không đa tạp (count > 2)
@@ -2795,7 +3010,7 @@ def _em_check_mesh_topology_and_selfint(
     if len(d_ord) > 1 and np.any((d_u[1:] == d_u[:-1]) & (d_w[1:] == d_w[:-1])):
         raise CrownBottomError("Lưới mão có hai mặt kề bị ngược chiều pháp tuyến (duplicate directed half-edge)")
 
-    # 3. Phân tách thành phần liên thông theo cạnh chia sẻ (count == 2) và kiểm thể tích từng thành phần kín
+    # 3. Phân tách thành phần liên thông theo cạnh chia sẻ (count == 2)
     g2 = starts[:-1][counts == 2]
     f1 = fid[order[g2]] if g2.size else np.empty(0, dtype=np.int64)
     f2 = fid[order[g2 + 1]] if g2.size else np.empty(0, dtype=np.int64)
@@ -2813,17 +3028,63 @@ def _em_check_mesh_topology_and_selfint(
         has_bnd_face[fid[order[g1]]] = True
     comp_has_bnd = np.zeros(n_comp, dtype=bool)
     np.logical_or.at(comp_has_bnd, comp_labels, has_bnd_face)
+    in_closed_comp = ~comp_has_bnd[comp_labels]
 
+    # 4. G06: Kiểm liên kết đỉnh (vertex link phải là 1 chu trình kín hoặc 1 đường biên đơn)
+    links: List[Dict[int, List[int]]] = [{} for _ in range(n_vc)]
+    v_in_closed = np.zeros(n_vc, dtype=bool)
+    for fi_idx, (va_i, vb_i, vc_i) in enumerate(f_topo.tolist()):
+        if in_closed_comp[fi_idx]:
+            v_in_closed[va_i] = True
+            v_in_closed[vb_i] = True
+            v_in_closed[vc_i] = True
+        for u_v, n1_v, n2_v in ((va_i, vb_i, vc_i), (vb_i, vc_i, va_i), (vc_i, va_i, vb_i)):
+            lu = links[u_v]
+            lu.setdefault(n1_v, []).append(n2_v)
+            lu.setdefault(n2_v, []).append(n1_v)
+
+    for u_v, lu in enumerate(links):
+        if not lu:
+            continue
+        seen_l: set = set()
+        link_comps: List[Tuple[int, bool]] = []
+        for s_node in lu:
+            if s_node in seen_l:
+                continue
+            comp_nodes: List[int] = []
+            stack_l = [s_node]
+            while stack_l:
+                cur_n = stack_l.pop()
+                if cur_n in seen_l:
+                    continue
+                seen_l.add(cur_n)
+                comp_nodes.append(cur_n)
+                stack_l.extend(lu[cur_n])
+            is_cycle = all(len(lu[x]) == 2 for x in comp_nodes)
+            link_comps.append((len(comp_nodes), is_cycle))
+        if len(link_comps) > 1:
+            any_cycle = any(ic for _, ic in link_comps)
+            # Chỉ miễn trừ đúng trường hợp biên cắt hở 2 tam giác chạm 1 đỉnh ngoài biên (scan ROI cắt trụ hở)
+            open_single_tri_kiss = (
+                (not bool(v_in_closed[u_v]))
+                and (not any_cycle)
+                and len(link_comps) == 2
+                and max(sz for sz, _ in link_comps) == 2
+            )
+            if not open_single_tri_kiss:
+                raise CrownBottomError("Lưới mão chứa đỉnh không đa tạp / thắt nút (vertex link có nhiều thành phần tách rời)")
+
+    # 5. G05: Kiểm thể tích có dấu từng thành phần kín trên tô-pô đã hợp nhất (trước mọi chỉnh hướng mở)
     for cid in range(int(n_comp)):
         if comp_has_bnd[cid]:
             continue
-        f_c = f[comp_labels == cid]
-        verts_c = v_rel[np.unique(f_c.ravel())]
+        f_c = f_topo[comp_labels == cid]
+        verts_c = v_topo[np.unique(f_c.ravel())]
         c = verts_c.mean(axis=0)
         c = c + (verts_c - c).mean(axis=0)
-        v0 = v_rel[f_c[:, 0]] - c
-        v1 = v_rel[f_c[:, 1]] - c
-        v2 = v_rel[f_c[:, 2]] - c
+        v0 = v_topo[f_c[:, 0]] - c
+        v1 = v_topo[f_c[:, 1]] - c
+        v2 = v_topo[f_c[:, 2]] - c
         vol6 = np.einsum("ij,ij->i", v0, np.cross(v1, v2))
         if not np.all(np.isfinite(vol6)):
             raise CrownBottomError("Thể tích có dấu thành phần lưới mão kín không hữu hạn")
@@ -2831,15 +3092,17 @@ def _em_check_mesh_topology_and_selfint(
         if signed_vol <= 1e-12:
             raise CrownBottomError("Thành phần lưới mão kín bị đảo chiều pháp tuyến hoặc có thể tích có dấu <= 0")
 
-    # 4. Từ chối lưới mão tự cắt (self-intersection)
+    # 6. Từ chối lưới mão tự cắt (Möller) & G06 tiếp xúc điểm/cạnh giữa tam giác không kề
     try:
-        n_si, _ = _self_intersections_em(v_rel, f, backend="numpy", check_patch=True)
+        n_si, _ = _self_intersections_em(v_topo, f_topo, backend="numpy", check_patch=True)
     except (ValueError, TypeError) as exc:
         raise CrownBottomError(f"Không kiểm tra được tự cắt lưới mão: {exc}") from exc
     if n_si > 0:
         raise CrownBottomError("Lưới mão bị tự cắt (self-intersection)")
 
-    in_closed_comp = ~comp_has_bnd[comp_labels]
+    contact_eps = max(1e-10, 1e-9 * mesh_scale)
+    _em_check_non_incident_contacts(v_topo, f_topo, contact_eps)
+
     return f1, f2, comp_labels, in_closed_comp
 
 
@@ -2850,15 +3113,20 @@ def _em_ray_3d_segments_profile(
     u_occ: np.ndarray,
     *,
     pick: str = "max_r",
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Giao tia phương vị d_hat trong u_occ^perp với các đoạn 3D (bất biến SO(3)), trả (r_hit, z_hit, hit_mask)."""
+    detect_multi: bool = False,
+    return_hit_seg: bool = False,
+) -> Tuple[Any, ...]:
+    """Giao tia phương vị d_hat trong u_occ^perp với các đoạn 3D (bất biến SO(3)), trả (r_hit, z_hit, hit_mask[, ...])."""
     k = dirs_h.shape[0]
     if k == 0 or seg_a_3d.shape[0] == 0:
-        return (
-            np.zeros(k, dtype=np.float64),
-            np.zeros(k, dtype=np.float64),
-            np.zeros(k, dtype=bool),
-        )
+        z_arr = np.zeros(k, dtype=np.float64)
+        b_arr = np.zeros(k, dtype=bool)
+        if return_hit_seg:
+            j_arr = np.full(k, -1, dtype=np.int64)
+            return z_arr.copy(), z_arr.copy(), b_arr.copy(), j_arr, z_arr.copy()
+        if detect_multi:
+            return z_arr.copy(), z_arr.copy(), b_arr.copy(), b_arr.copy()
+        return z_arr.copy(), z_arr.copy(), b_arr.copy()
     za = seg_a_3d @ u_occ
     zb = seg_b_3d @ u_occ
     ha = seg_a_3d - za[:, None] * u_occ[None, :]
@@ -2874,6 +3142,9 @@ def _em_ray_3d_segments_profile(
     out_r = np.zeros(k, dtype=np.float64)
     out_z = np.zeros(k, dtype=np.float64)
     out_hit = np.zeros(k, dtype=bool)
+    out_multi = np.zeros(k, dtype=bool)
+    out_j = np.full(k, -1, dtype=np.int64)
+    out_s = np.zeros(k, dtype=np.float64)
     dz_seg = zb - za
 
     chunk = 512
@@ -2902,6 +3173,22 @@ def _em_ray_3d_segments_profile(
         out_r[start:end][any_h] = t_val[rows[any_h], best_j[any_h]]
         out_z[start:end][any_h] = z_hit[rows[any_h], best_j[any_h]]
         out_hit[start:end] = any_h
+        if return_hit_seg:
+            out_j[start:end][any_h] = best_j[any_h]
+            out_s[start:end][any_h] = s_clip[rows[any_h], best_j[any_h]]
+        if detect_multi:
+            n_hits = hit.sum(axis=1)
+            for row_i in np.flatnonzero(n_hits > 1).tolist():
+                js = np.flatnonzero(hit[row_i])
+                r_js = t_val[row_i, js]
+                z_js = z_hit[row_i, js]
+                r0, z0 = float(r_js[0]), float(z_js[0])
+                if np.any((np.abs(r_js - r0) > 1e-5) | (np.abs(z_js - z0) > 1e-5)):
+                    out_multi[start + row_i] = True
+    if return_hit_seg:
+        return out_r, out_z, out_hit, out_j, out_s
+    if detect_multi:
+        return out_r, out_z, out_hit, out_multi
     return out_r, out_z, out_hit
 
 
@@ -2957,38 +3244,667 @@ def _em_extract_boundary_segments(v: np.ndarray, f_sub: np.ndarray) -> Tuple[np.
     return v[gu[idx]], v[gw[idx]]
 
 
+def _em_extract_boundary_edges_with_opp_idx(
+    f_sub: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Trích xuất chỉ số đỉnh (va, vb, vopp) của mọi cạnh biên (count == 1) trong tập mặt con f_sub."""
+    if f_sub.shape[0] == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty.copy(), empty.copy()
+    gu = np.concatenate((f_sub[:, 0], f_sub[:, 1], f_sub[:, 2]))
+    gw = np.concatenate((f_sub[:, 1], f_sub[:, 2], f_sub[:, 0]))
+    gopp = np.concatenate((f_sub[:, 2], f_sub[:, 0], f_sub[:, 1]))
+    lo = np.minimum(gu, gw)
+    hi = np.maximum(gu, gw)
+    order = np.lexsort((hi, lo))
+    slo, shi = lo[order], hi[order]
+    diff_e = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1]) if len(order) > 1 else np.empty(0, dtype=bool)
+    starts = np.flatnonzero(np.r_[True, diff_e, True])
+    counts = np.diff(starts)
+    g1 = starts[:-1][counts == 1]
+    if g1.size == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty.copy(), empty.copy()
+    idx = order[g1]
+    return gu[idx].astype(np.int64), gw[idx].astype(np.int64), gopp[idx].astype(np.int64)
+
+
+def _em_extract_boundary_segments_with_opp(
+    v: np.ndarray, f_sub: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Trích xuất mọi cạnh biên (count == 1) của tập mặt con f_sub kèm đỉnh đối diện của tam giác chứa cạnh."""
+    va_i, vb_i, vopp_i = _em_extract_boundary_edges_with_opp_idx(f_sub)
+    if va_i.size == 0:
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+    return v[va_i], v[vb_i], v[vopp_i]
+
+
+def _em_annulus_support_faces(
+    vertices: np.ndarray, faces: np.ndarray, normals: np.ndarray, pool: np.ndarray,
+    adj_a: np.ndarray, adj_b: np.ndarray, mesh_scale: float, area2: np.ndarray, err_len: float,
+) -> np.ndarray:
+    """Recover the three corners of a subdivided planar triangle for rim tests only.
+
+    A chord sampled at an interior point need not interpolate the same height
+    as the triangle. Keep the original topology for reachability and require
+    every recovered corner to pass the same tests as an unsplit face.
+    """
+    pairs = pool[adj_a] & pool[adj_b]
+    a, b = adj_a[pairs], adj_b[pairs]
+    # With a shared base, larger area means greater altitude and a more
+    # stable plane. The other apex is h*sin(dihedral) from that plane,
+    # avoiding division of coordinate roundoff by a sliver's tiny h.
+    eps = 1e-10 * mesh_scale
+    plane_tol = min(err_len, eps)
+    use_a = area2[a] >= area2[b]
+    ref, other = np.where(use_a, a, b), np.where(use_a, b, a)
+    delta = vertices[faces[other]] - vertices[faces[ref, 0]][:, None, :]
+    distances = np.einsum("ijk,ik->ij", delta, normals[ref])
+    same_side = np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0
+    coplanar = same_side & np.all(np.abs(distances) <= plane_tol, axis=1)
+    if not np.any(coplanar):
+        return faces
+    graph: Dict[int, List[int]] = {}
+    for i, j in zip(a[coplanar].tolist(), b[coplanar].tolist()):
+        graph.setdefault(i, []).append(j)
+        graph.setdefault(j, []).append(i)
+
+    support = faces.copy()
+    for seed in list(graph):
+        if seed not in graph:
+            continue
+        stack = [seed]
+        patch = []
+        while stack:
+            i = stack.pop()
+            if i in graph:
+                patch.append(i)
+                stack.extend(graph.pop(i))
+        tris = faces[patch]
+        # Prevent drift across a strip even when the seed is a sliver.
+        anchor = patch[int(np.argmax(area2[patch]))]
+        delta = vertices[tris.ravel()] - vertices[faces[anchor, 0]]
+        if np.any(np.abs(delta @ normals[anchor]) > plane_tol):
+            continue
+        va, vb, _ = _em_extract_boundary_edges_with_opp_idx(tris)
+        if va.size < 3 or np.unique(va).size != va.size:
+            continue
+        # Match each incoming boundary edge to its outgoing edge. Only
+        # collinear points strictly between their neighbours may disappear.
+        prev = va[np.argsort(vb)]
+        order = np.argsort(va)
+        curr, nxt = va[order], vb[order]
+        left = vertices[curr] - vertices[prev]
+        right = vertices[nxt] - vertices[curr]
+        straight = (np.einsum("ij,ij->i", left, right) > 0.0) & (
+            np.linalg.norm(np.cross(left, right), axis=1) <= eps * np.linalg.norm(left + right, axis=1)
+        )
+        corners = curr[~straight]
+        if corners.size == 3:
+            support[patch] = corners
+    return support
+
+
+def _em_collapse_collinear_rim_edges(
+    vertices: np.ndarray,
+    va: np.ndarray,
+    vb: np.ndarray,
+    tol: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Collapse collinear degree-2 interior vertices along straight 3D rim chords.
+
+    Preserves true corner vertices, open endpoints and junctions (degree != 2),
+    half-edge directions, and zero sagitta on flat rims while checking global
+    perpendicular chord deviation so curved rims never drift into straight chords.
+    """
+    if va.size <= 1:
+        return va, vb
+    nbrs: Dict[int, List[int]] = {}
+    edge_dir: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for a_i, b_i in zip(va.tolist(), vb.tolist()):
+        if a_i == b_i:
+            continue
+        ekey = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+        if ekey in edge_dir:
+            continue
+        edge_dir[ekey] = (a_i, b_i)
+        nbrs.setdefault(a_i, []).append(b_i)
+        nbrs.setdefault(b_i, []).append(a_i)
+    if len(edge_dir) <= 1:
+        if not edge_dir:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty.copy()
+        only_a, only_b = next(iter(edge_dir.values()))
+        return np.array([only_a], dtype=np.int64), np.array([only_b], dtype=np.int64)
+
+    deg2_v = [vid for vid, ns in nbrs.items() if len(ns) == 2 and ns[0] != ns[1]]
+    if not deg2_v:
+        return va, vb
+    v_mid = np.asarray(deg2_v, dtype=np.int64)
+    v_prev = np.asarray([nbrs[vid][0] for vid in deg2_v], dtype=np.int64)
+    v_next = np.asarray([nbrs[vid][1] for vid in deg2_v], dtype=np.int64)
+    left = vertices[v_mid] - vertices[v_prev]
+    right = vertices[v_next] - vertices[v_mid]
+    chord_loc = left + right
+    c_norm = np.linalg.norm(chord_loc, axis=1)
+    is_straight = (
+        (c_norm > 1e-15)
+        & (np.einsum("ij,ij->i", left, right) > 0.0)
+        & (np.linalg.norm(np.cross(left, right), axis=1) <= tol * c_norm)
+    )
+    if not np.any(is_straight):
+        return va, vb
+    straight_v = set(v_mid[is_straight].tolist())
+
+    def _simplify(chain: List[int], forward: bool) -> List[Tuple[int, int]]:
+        if len(chain) <= 2:
+            return [(chain[0], chain[1]) if forward else (chain[1], chain[0])]
+        if chain[0] == chain[-1]:
+            rel_loop = vertices[np.asarray(chain[1:-1], dtype=np.int64)] - vertices[chain[0]]
+            far_i = 1 + int(np.argmax(np.linalg.norm(rel_loop, axis=1)))
+            return _simplify(chain[: far_i + 1], forward) + _simplify(chain[far_i:], forward)
+        p0 = vertices[chain[0]]
+        pk = vertices[chain[-1]]
+        ch = pk - p0
+        clen2 = float(np.dot(ch, ch))
+        clen = math.sqrt(clen2)
+        if clen <= 1e-15:
+            return [
+                (chain[i], chain[i + 1]) if forward else (chain[i + 1], chain[i])
+                for i in range(len(chain) - 1)
+            ]
+        rel = vertices[np.asarray(chain[1:-1], dtype=np.int64)] - p0
+        proj = rel @ ch
+        devs = np.linalg.norm(np.cross(rel, ch), axis=1) / clen
+        mono_ok = bool(
+            proj[0] > 0.0
+            and proj[-1] < clen2
+            and (proj.size == 1 or np.all(np.diff(proj) > 0.0))
+        )
+        max_rel = int(np.argmax(devs))
+        if mono_ok and float(devs[max_rel]) <= tol:
+            return [(chain[0], chain[-1]) if forward else (chain[-1], chain[0])]
+        split_i = (max_rel + 1) if float(devs[max_rel]) > tol else (len(chain) // 2)
+        return _simplify(chain[: split_i + 1], forward) + _simplify(chain[split_i:], forward)
+
+    visited_edges: set = set()
+    anchors = sorted(vid for vid in nbrs if vid not in straight_v)
+    out_edges: List[Tuple[int, int]] = []
+    for a0 in anchors:
+        for nb in nbrs[a0]:
+            ekey0 = (a0, nb) if a0 < nb else (nb, a0)
+            if ekey0 in visited_edges:
+                continue
+            forward0 = edge_dir[ekey0] == (a0, nb)
+            chain = [a0, nb]
+            visited_edges.add(ekey0)
+            prev_v, cur_v = a0, nb
+            while cur_v in straight_v:
+                ns_c = nbrs[cur_v]
+                nxt_v = ns_c[1] if ns_c[0] == prev_v else ns_c[0]
+                ekey_c = (cur_v, nxt_v) if cur_v < nxt_v else (nxt_v, cur_v)
+                if ekey_c in visited_edges:
+                    break
+                visited_edges.add(ekey_c)
+                chain.append(nxt_v)
+                prev_v, cur_v = cur_v, nxt_v
+            out_edges.extend(_simplify(chain, forward0))
+
+    for ekey_rem, dir_pair in edge_dir.items():
+        if ekey_rem not in visited_edges:
+            out_edges.append(dir_pair)
+
+    out_edges.sort(key=lambda pair: (pair[0], pair[1]) if pair[0] < pair[1] else (pair[1], pair[0]))
+    arr = np.asarray(out_edges, dtype=np.int64)
+    return arr[:, 0], arr[:, 1]
+
+
+class _EmHeightIndex:
+    """Index half-open [min z, max z) face spans on the sorted vertex levels.
+
+    Each span is stored in disjoint segment-tree nodes. A point query visits
+    one ancestor path, reporting each active face exactly once in O(log N + K).
+    """
+
+    def __init__(self, levels: np.ndarray, low: np.ndarray, high: np.ndarray):
+        self.size = 1 << int(levels.size).bit_length()
+        self.nodes: Dict[int, List[int]] = {}
+        starts = np.searchsorted(levels, low, side="right") + self.size
+        stops = np.searchsorted(levels, high, side="right") + self.size
+        for i, (left, right) in enumerate(zip(starts.tolist(), stops.tolist())):
+            while left < right:
+                if left % 2:
+                    self.nodes.setdefault(left, []).append(i)
+                    left += 1
+                if right % 2:
+                    right -= 1
+                    self.nodes.setdefault(right, []).append(i)
+                left //= 2
+                right //= 2
+
+    def active(self, level: int) -> np.ndarray:
+        node = self.size + level
+        ids: List[int] = []
+        while node:
+            ids.extend(self.nodes.get(node, ()))
+            node //= 2
+        return np.asarray(ids, dtype=np.int64)
+
+
+def _em_simple_bore_slab(
+    triangles: np.ndarray, heights: np.ndarray, radii: np.ndarray, radial_dot: np.ndarray,
+    z: float, p1: np.ndarray, p2: np.ndarray,
+) -> bool:
+    """Prove a single unobstructed bore throughout a vertex-free z interval.
+
+    Between vertex events the same edges connect the slice segments. A strict
+    radial normal sign on every point of a triangle forces monotone azimuth.
+    A closed loop with that sign and one turn intersects each ray exactly once.
+    Check both turns on an already verified slice, and bound clearance over
+    the *whole* triangles. Folds, slots and ambiguous cases use exact queries.
+    """
+    r_max = radii.max(axis=1)
+    # n_h dot p_h is affine, |p_h| is convex. The extrema below therefore
+    # bound normal incidence and outer radius from below over the whole face.
+    inside = radial_dot.max(axis=1) < -np.maximum(1e-7, 1e-3 * r_max)
+    outside = radial_dot.min(axis=1) > 1e-3 * r_max
+    if not (np.all(inside | outside) and np.any(inside) and np.any(outside)):
+        return False
+    if radial_dot[outside].min() <= r_max[inside].max() + 1e-4 + 1e-7:
+        return False
+    # Require genuine shared indices even where topology checks welded a seam.
+    above = heights > z
+    crossed = above != np.roll(above, -1, axis=1)
+    ends = np.column_stack((triangles[crossed], np.roll(triangles, -1, axis=1)[crossed]))
+    _, counts = np.unique(np.sort(ends, axis=1), axis=0, return_counts=True)
+    if not np.all(counts == 2):
+        return False
+    cross = p1[:, 0] * p2[:, 1] - p1[:, 1] * p2[:, 0]
+    turns = np.arctan2(np.abs(cross), np.einsum("ij,ij->i", p1, p2))
+    return all(abs(float(turns[mask].sum()) - 2.0 * math.pi) < 1e-9 for mask in (inside, outside))
+
+
+def _em_slice_horizontal_plane_2d(
+    vx_2d: np.ndarray,
+    vy_2d: np.ndarray,
+    crown_z: np.ndarray,
+    f_u: np.ndarray,
+    fn_nx2: np.ndarray,
+    fn_ny2: np.ndarray,
+    z_slice: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cắt lưới tam giác theo mặt phẳng ngang z = z_slice trong tọa độ 2D bất biến quay quanh u_occ."""
+    fa = crown_z[f_u] > z_slice
+    n_ab = fa.sum(axis=1)
+    strad_idx = np.flatnonzero((n_ab == 1) | (n_ab == 2))
+    if strad_idx.size == 0:
+        empty2 = np.empty((0, 2), dtype=np.float64)
+        return np.empty(0, dtype=np.int64), empty2, empty2.copy(), empty2.copy()
+    fs = f_u[strad_idx]
+    fas = fa[strad_idx]
+    lone_flag = np.where((n_ab[strad_idx] == 1)[:, None], fas, ~fas)
+    ord_c = np.argsort(~lone_flag, axis=1, kind="stable")
+    rows_s = np.arange(strad_idx.size, dtype=np.int64)[:, None]
+    v0 = fs[rows_s, ord_c[:, 0:1]].ravel()
+    v1 = fs[rows_s, ord_c[:, 1:2]].ravel()
+    v2 = fs[rows_s, ord_c[:, 2:3]].ravel()
+    z0 = crown_z[v0]
+    z1 = crown_z[v1]
+    z2 = crown_z[v2]
+    t1 = np.clip((z_slice - z0) / (z1 - z0), 0.0, 1.0)
+    t2 = np.clip((z_slice - z0) / (z2 - z0), 0.0, 1.0)
+    p1 = np.column_stack(
+        (vx_2d[v0] + t1 * (vx_2d[v1] - vx_2d[v0]), vy_2d[v0] + t1 * (vy_2d[v1] - vy_2d[v0]))
+    )
+    p2 = np.column_stack(
+        (vx_2d[v0] + t2 * (vx_2d[v2] - vx_2d[v0]), vy_2d[v0] + t2 * (vy_2d[v2] - vy_2d[v0]))
+    )
+    n2 = np.column_stack((fn_nx2[strad_idx], fn_ny2[strad_idx]))
+    return strad_idx.astype(np.int64), p1, p2, n2
+
+
+def _em_intervals_cover_full_circle(lo_arr: np.ndarray, hi_arr: np.ndarray, tol: float = 1e-7) -> bool:
+    """Kiểm tra hợp các cung [lo, hi] trong [-pi, pi] có phủ kín tuyệt đối 360° không (0 khe hở)."""
+    if lo_arr.size == 0:
+        return False
+    ord_i = np.argsort(lo_arr)
+    ls = lo_arr[ord_i]
+    hs = hi_arr[ord_i]
+    if float(ls[0]) > -math.pi + tol:
+        return False
+    cur_end = float(hs[0])
+    for idx_i in range(1, int(ls.size)):
+        if float(ls[idx_i]) > cur_end + tol:
+            return False
+        h_val = float(hs[idx_i])
+        if h_val > cur_end:
+            cur_end = h_val
+    return cur_end >= math.pi - tol
+
+
+def _em_slice_encloses_origin_bore(p1: np.ndarray, p2: np.ndarray, n2: np.ndarray) -> bool:
+    """Xác minh liên tục 360° (0 điểm mù góc) gốc (0, 0) nằm trọn trong lòng bore kín tại lát cắt z:
+    mọi tia phương vị đều chạm gần nhất mặt hướng vào trong (dot < -1e-3, không trùng mặt hướng ngoài)
+    và có vách cameo hướng ra ngoài xa hơn (t > t_nearest + 1e-5, dot > +1e-3)."""
+    if p1.shape[0] < 6:
+        return False
+    e = p2 - p1
+    e2 = e[:, 0] * e[:, 0] + e[:, 1] * e[:, 1]
+    keep_len = e2 > 1e-24
+    if not np.any(keep_len):
+        return False
+    if not bool(np.all(keep_len)):
+        p1 = p1[keep_len]
+        p2 = p2[keep_len]
+        n2 = n2[keep_len]
+        e = e[keep_len]
+        e2 = e2[keep_len]
+    if p1.shape[0] < 6:
+        return False
+
+    proj = np.clip(-(p1[:, 0] * e[:, 0] + p1[:, 1] * e[:, 1]) / e2, 0.0, 1.0)
+    cx = p1[:, 0] + proj * e[:, 0]
+    cy = p1[:, 1] + proj * e[:, 1]
+    if np.any(cx * cx + cy * cy <= 1e-14):
+        return False
+
+    c_signed = 0.5 * (
+        (p1[:, 0] * n2[:, 0] + p1[:, 1] * n2[:, 1]) + (p2[:, 0] * n2[:, 0] + p2[:, 1] * n2[:, 1])
+    )
+    th1 = np.arctan2(p1[:, 1], p1[:, 0])
+    th2 = np.arctan2(p2[:, 1], p2[:, 0])
+    dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
+
+    iv_lo: List[float] = []
+    iv_hi: List[float] = []
+    iv_seg: List[int] = []
+    iv_sgn: List[int] = []
+    pi_val = math.pi
+    two_pi = 2.0 * math.pi
+
+    for k in range(int(p1.shape[0])):
+        dt = float(dth[k])
+        if abs(dt) <= 1e-12:
+            continue
+        t1 = float(th1[k])
+        t2 = float(th2[k])
+        if dt > 0.0:
+            a, b = t1, t1 + dt
+        else:
+            a, b = t2, t2 - dt
+        ck = float(c_signed[k])
+        sgn = -1 if ck < 0.0 else (1 if ck > 0.0 else 0)
+        if b > pi_val:
+            if pi_val - a > 1e-12:
+                iv_lo.append(a)
+                iv_hi.append(pi_val)
+                iv_seg.append(k)
+                iv_sgn.append(sgn)
+            b_wrap = b - two_pi
+            if b_wrap - (-pi_val) > 1e-12:
+                iv_lo.append(-pi_val)
+                iv_hi.append(b_wrap)
+                iv_seg.append(k)
+                iv_sgn.append(sgn)
+        elif a < -pi_val:
+            a_wrap = a + two_pi
+            if pi_val - a_wrap > 1e-12:
+                iv_lo.append(a_wrap)
+                iv_hi.append(pi_val)
+                iv_seg.append(k)
+                iv_sgn.append(sgn)
+            if b - (-pi_val) > 1e-12:
+                iv_lo.append(-pi_val)
+                iv_hi.append(b)
+                iv_seg.append(k)
+                iv_sgn.append(sgn)
+        else:
+            iv_lo.append(a)
+            iv_hi.append(b)
+            iv_seg.append(k)
+            iv_sgn.append(sgn)
+
+    if not iv_lo:
+        return False
+    lo_arr = np.asarray(iv_lo, dtype=np.float64)
+    hi_arr = np.asarray(iv_hi, dtype=np.float64)
+    sgn_arr = np.asarray(iv_sgn, dtype=np.int8)
+
+    # Kiểm tra nhanh O(M log M) phủ kín 360° cho cả vách hướng vào trong lẫn vách hướng ra ngoài
+    in_mask = sgn_arr < 0
+    out_mask = sgn_arr > 0
+    if not _em_intervals_cover_full_circle(lo_arr[in_mask], hi_arr[in_mask]):
+        return False
+    if not _em_intervals_cover_full_circle(lo_arr[out_mask], hi_arr[out_mask]):
+        return False
+
+    # Quét đường sweep-line trên mọi cung phương vị sơ cấp (0 điểm mù góc với mọi khe hẹp)
+    raw_ang = np.sort(np.concatenate((lo_arr, hi_arr, np.array([-pi_val, pi_val], dtype=np.float64))))
+    keep_c = np.empty(raw_ang.size, dtype=bool)
+    keep_c[0] = True
+    last_a = float(raw_ang[0])
+    for i_a in range(1, int(raw_ang.size)):
+        cur_a = float(raw_ang[i_a])
+        if cur_a - last_a > 1e-12:
+            keep_c[i_a] = True
+            last_a = cur_a
+        else:
+            keep_c[i_a] = False
+    crit = raw_ang[keep_c]
+    if crit[-1] < pi_val - 1e-12:
+        crit = np.append(crit, pi_val)
+    n_crit = int(crit.size)
+    if n_crit < 2:
+        return False
+
+    def _nearest_crit(vals: np.ndarray) -> np.ndarray:
+        idx = np.searchsorted(crit, vals, side="left")
+        idx_hi = np.minimum(idx, n_crit - 1)
+        idx_lo = np.maximum(idx - 1, 0)
+        pick_lo = np.abs(vals - crit[idx_lo]) <= np.abs(crit[idx_hi] - vals)
+        return np.where(pick_lo, idx_lo, idx_hi)
+
+    ia_arr = _nearest_crit(lo_arr).tolist()
+    ib_arr = _nearest_crit(hi_arr).tolist()
+    add_at: List[List[int]] = [[] for _ in range(n_crit)]
+    rem_at: List[List[int]] = [[] for _ in range(n_crit)]
+    for ia, ib, k_seg in zip(ia_arr, ib_arr, iv_seg):
+        if ia < ib:
+            add_at[ia].append(k_seg)
+            rem_at[ib].append(k_seg)
+
+    p1x = p1[:, 0]
+    p1y = p1[:, 1]
+    ex = e[:, 0]
+    ey = e[:, 1]
+    n2x = n2[:, 0]
+    n2y = n2[:, 1]
+    p1_cross_e = p1x * ey - p1y * ex
+
+    active: set = set()
+    for j in range(n_crit - 1):
+        for k_rem in rem_at[j]:
+            active.discard(k_rem)
+        for k_add in add_at[j]:
+            active.add(k_add)
+        a_lo = float(crit[j])
+        a_hi = float(crit[j + 1])
+        if a_hi - a_lo <= 1e-8:
+            continue
+        if not active:
+            return False
+        ang_mid = 0.5 * (a_lo + a_hi)
+        dx = math.cos(ang_mid)
+        dy = math.sin(ang_mid)
+
+        t_nearest = math.inf
+        dot_nearest = 0.0
+        hits_td: List[Tuple[float, float]] = []
+        for k in active:
+            denom = dx * float(ey[k]) - dy * float(ex[k])
+            if abs(denom) <= 1e-15:
+                continue
+            t_k = float(p1_cross_e[k]) / denom
+            if t_k <= 1e-7:
+                continue
+            dot_k = float(n2x[k]) * dx + float(n2y[k]) * dy
+            hits_td.append((t_k, dot_k))
+            if t_k < t_nearest:
+                t_nearest = t_k
+                dot_nearest = dot_k
+        if not hits_td or dot_nearest >= -1e-3:
+            return False
+        has_far_out = False
+        for t_k, dot_k in hits_td:
+            if t_k <= t_nearest + 1e-7 and dot_k > 1e-3:
+                return False
+            if t_k > t_nearest + 1e-5 and dot_k > 1e-3:
+                has_far_out = True
+        if not has_far_out:
+            return False
+    return True
+
+
+def _em_slice_check_radial_inner_face(
+    fi_c: int,
+    r_cur: float,
+    eps_r: float,
+    dx: float,
+    dy: float,
+    seg_fi: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    n2: np.ndarray,
+) -> bool:
+    """Kiểm tra trên lát cắt ngang 2D: đoạn p_in->p_axis thông thoáng và tia p_out->+d_c trúng vách cameo hướng ngoài."""
+    other = seg_fi != fi_c
+    if not np.any(other):
+        return False
+    pa = p1[other]
+    e = p2[other] - pa
+    n_o = n2[other]
+    denom = dx * e[:, 1] - dy * e[:, 0]
+    non_par = np.abs(denom) > 1e-13
+    if not np.any(non_par):
+        return False
+    pa = pa[non_par]
+    e = e[non_par]
+    n_o = n_o[non_par]
+    denom = denom[non_par]
+    s_val = (pa[:, 0] * dy - pa[:, 1] * dx) / denom
+    t_val = (pa[:, 0] * e[:, 1] - pa[:, 1] * e[:, 0]) / denom
+    hit = (s_val >= -1e-7) & (s_val <= 1.0 + 1e-7) & (t_val > 1e-7)
+    if not np.any(hit):
+        return False
+    t_h = t_val[hit]
+    r_in_lim = r_cur - eps_r
+    if r_in_lim > 1e-9:
+        if np.any((t_h > 1e-7 * r_in_lim) & (t_h < (1.0 - 1e-7) * r_in_lim)):
+            return False
+    dots_h = n_o[hit, 0] * dx + n_o[hit, 1] * dy
+    return bool(np.any((t_h > r_cur + eps_r + 1e-7) & (dots_h > 1e-3)))
+
+
+def _em_precompute_axis_hit_intervals(
+    vx_2d: np.ndarray,
+    vy_2d: np.ndarray,
+    crown_z: np.ndarray,
+    f_u: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Tính sẵn các khoảng cao độ [z_lo, z_hi] nơi lưới tam giác cắt trục r = 0 (bất biến SE(3))."""
+    fx = vx_2d[f_u]
+    fy = vy_2d[f_u]
+    cand = np.flatnonzero(
+        (fx.min(axis=1) <= 1e-7)
+        & (fx.max(axis=1) >= -1e-7)
+        & (fy.min(axis=1) <= 1e-7)
+        & (fy.max(axis=1) >= -1e-7)
+    )
+    if cand.size == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy()
+    lo_list: List[float] = []
+    hi_list: List[float] = []
+    for fi in cand.tolist():
+        i0, i1, i2 = int(f_u[fi, 0]), int(f_u[fi, 1]), int(f_u[fi, 2])
+        x0, y0, z0 = float(vx_2d[i0]), float(vy_2d[i0]), float(crown_z[i0])
+        x1, y1, z1 = float(vx_2d[i1]), float(vy_2d[i1]), float(crown_z[i1])
+        x2, y2, z2 = float(vx_2d[i2]), float(vy_2d[i2]), float(crown_z[i2])
+        d01 = x0 * y1 - y0 * x1
+        d12 = x1 * y2 - y1 * x2
+        d20 = x2 * y0 - y2 * x0
+        area2d = d01 + d12 + d20
+        if abs(area2d) > 1e-12:
+            w0 = d12 / area2d
+            w1 = d20 / area2d
+            w2 = d01 / area2d
+            if w0 >= -1e-7 and w1 >= -1e-7 and w2 >= -1e-7:
+                zh = w0 * z0 + w1 * z1 + w2 * z2
+                lo_list.append(zh)
+                hi_list.append(zh)
+        else:
+            # Mặt đứng đồng phẳng với trục: kiểm tra gốc (0, 0) có nằm trên hình chiếu đoạn 2D không
+            hit_edge = False
+            for ax, ay, bx, by in ((x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)):
+                ex_e, ey_e = bx - ax, by - ay
+                le2 = ex_e * ex_e + ey_e * ey_e
+                if le2 <= 1e-24:
+                    if ax * ax + ay * ay <= 1e-14:
+                        hit_edge = True
+                        break
+                else:
+                    pr = max(0.0, min(1.0, -(ax * ex_e + ay * ey_e) / le2))
+                    cx_e, cy_e = ax + pr * ex_e, ay + pr * ey_e
+                    if cx_e * cx_e + cy_e * cy_e <= 1e-14:
+                        hit_edge = True
+                        break
+            if hit_edge:
+                lo_list.append(min(z0, z1, z2))
+                hi_list.append(max(z0, z1, z2))
+    return np.asarray(lo_list, dtype=np.float64), np.asarray(hi_list, dtype=np.float64)
+
+
 def _em_extract_cervical_rim_above_z0(
     v: np.ndarray,
     f_sub: np.ndarray,
     u_occ: np.ndarray,
+    *,
+    z_max_exclude: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Trích xuất đường viền cổ răng cameo đã cắt tuyến tính chính xác trên mặt phẳng platform z = 0 (P1-3R)."""
+    """Trích xuất đường viền cổ răng cameo đã cắt tuyến tính chính xác trên mặt phẳng platform z = 0 (P1-3R, G02)."""
     if f_sub.shape[0] == 0:
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
     seg_a_parts: List[np.ndarray] = []
     seg_b_parts: List[np.ndarray] = []
 
-    # 1. Các cạnh biên gốc nằm trong nửa không gian z >= 0 (cắt tuyến tính tại z = 0 nếu cạnh vắt qua z = 0)
-    ea, eb = _em_extract_boundary_segments(v, f_sub)
+    # 1. Các cạnh biên gốc nằm trong nửa không gian z >= 0 (loại biên trên cùng nơi đỉnh nội tại thấp hơn hoàn toàn cạnh biên)
+    ea, eb, eopp = _em_extract_boundary_segments_with_opp(v, f_sub)
     if ea.shape[0] > 0:
         za = ea @ u_occ
         zb = eb @ u_occ
-        both_ge = (za >= -1e-9) & (zb >= -1e-9)
-        if np.any(both_ge):
-            seg_a_parts.append(ea[both_ge])
-            seg_b_parts.append(eb[both_ge])
-        a_neg_b_pos = (za < -1e-9) & (zb > 1e-9)
-        if np.any(a_neg_b_pos):
-            ta = np.clip(-za[a_neg_b_pos] / (zb[a_neg_b_pos] - za[a_neg_b_pos]), 0.0, 1.0)
-            p0 = ea[a_neg_b_pos] + ta[:, None] * (eb[a_neg_b_pos] - ea[a_neg_b_pos])
-            seg_a_parts.append(p0)
-            seg_b_parts.append(eb[a_neg_b_pos])
-        b_neg_a_pos = (zb < -1e-9) & (za > 1e-9)
-        if np.any(b_neg_a_pos):
-            tb = np.clip(-zb[b_neg_a_pos] / (za[b_neg_a_pos] - zb[b_neg_a_pos]), 0.0, 1.0)
-            p0 = eb[b_neg_a_pos] + tb[:, None] * (ea[b_neg_a_pos] - eb[b_neg_a_pos])
-            seg_a_parts.append(ea[b_neg_a_pos])
-            seg_b_parts.append(p0)
+        zopp = eopp @ u_occ
+        not_top = zopp >= np.minimum(za, zb) - 1e-6
+        if z_max_exclude is not None:
+            not_top = not_top & (~((za >= z_max_exclude - 1e-5) & (zb >= z_max_exclude - 1e-5)))
+        ea, eb, za, zb = ea[not_top], eb[not_top], za[not_top], zb[not_top]
+        if ea.shape[0] > 0:
+            both_ge = (za >= -1e-9) & (zb >= -1e-9)
+            if np.any(both_ge):
+                seg_a_parts.append(ea[both_ge])
+                seg_b_parts.append(eb[both_ge])
+            a_neg_b_pos = (za < -1e-9) & (zb > 1e-9)
+            if np.any(a_neg_b_pos):
+                ta = np.clip(-za[a_neg_b_pos] / (zb[a_neg_b_pos] - za[a_neg_b_pos]), 0.0, 1.0)
+                p0 = ea[a_neg_b_pos] + ta[:, None] * (eb[a_neg_b_pos] - ea[a_neg_b_pos])
+                seg_a_parts.append(p0)
+                seg_b_parts.append(eb[a_neg_b_pos])
+            b_neg_a_pos = (zb < -1e-9) & (za > 1e-9)
+            if np.any(b_neg_a_pos):
+                tb = np.clip(-zb[b_neg_a_pos] / (za[b_neg_a_pos] - zb[b_neg_a_pos]), 0.0, 1.0)
+                p0 = eb[b_neg_a_pos] + tb[:, None] * (ea[b_neg_a_pos] - eb[b_neg_a_pos])
+                seg_a_parts.append(ea[b_neg_a_pos])
+                seg_b_parts.append(p0)
 
     # 2. Các đoạn giao tuyến chính xác trên mặt phẳng z = 0 của mọi tam giác cameo vắt qua z = 0
     zv = v @ u_occ
@@ -3053,6 +3969,543 @@ def _em_extract_cervical_rim_above_z0(
     return np.vstack(seg_a_parts), np.vstack(seg_b_parts)
 
 
+def _em_clip_2d_seg_ge(
+    a_rz: Tuple[float, float],
+    b_rz: Tuple[float, float],
+    axis: int,
+    bound: float,
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    va, vb = a_rz[axis], b_rz[axis]
+    if va < bound and vb < bound:
+        return None
+    if va >= bound and vb >= bound:
+        return a_rz, b_rz
+    den = vb - va
+    if abs(den) <= 1e-18:
+        return None
+    t = max(0.0, min(1.0, (bound - va) / den))
+    mid = (a_rz[0] + t * (b_rz[0] - a_rz[0]), a_rz[1] + t * (b_rz[1] - a_rz[1]))
+    if axis == 0:
+        mid = (bound, mid[1])
+    else:
+        mid = (mid[0], bound)
+    return (mid, b_rz) if va < bound else (a_rz, mid)
+
+
+def _em_pt_seg_dist_2d(rq: float, zq: float, segs: np.ndarray) -> np.ndarray:
+    """Khoảng cách 2D chính xác từ (rq, zq) tới mảng đoạn shape (K, 2, 2)."""
+    a = segs[:, 0, :]
+    b = segs[:, 1, :]
+    ab = b - a
+    ap0 = rq - a[:, 0]
+    ap1 = zq - a[:, 1]
+    ab2 = ab[:, 0] * ab[:, 0] + ab[:, 1] * ab[:, 1]
+    t = np.where(ab2 > 1e-24, np.clip((ap0 * ab[:, 0] + ap1 * ab[:, 1]) / np.where(ab2 > 1e-24, ab2, 1.0), 0.0, 1.0), 0.0)
+    dx = ap0 - t * ab[:, 0]
+    dy = ap1 - t * ab[:, 1]
+    return np.hypot(dx, dy)
+
+
+def _em_group_2d_segments(segs: np.ndarray, tol: float = 1e-5) -> Tuple[List[List[int]], np.ndarray]:
+    """Nhóm các đoạn 2D (K, 2, 2) thành các thành phần liên thông theo đầu mút gần nhau (<= tol)."""
+    k = int(segs.shape[0])
+    if k == 0:
+        return [], np.empty(0, dtype=np.int64)
+    pts = segs.reshape(2 * k, 2)
+    parent = list(range(2 * k))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    for si in range(k):
+        _union(2 * si, 2 * si + 1)
+    for i_p, j_p in cKDTree(pts).query_pairs(r=tol):
+        _union(int(i_p), int(j_p))
+
+    comp_map: Dict[int, List[int]] = {}
+    seg_comp = np.empty(k, dtype=np.int64)
+    for si in range(k):
+        r = _find(2 * si)
+        if r not in comp_map:
+            comp_map[r] = []
+        comp_map[r].append(si)
+    comps = list(comp_map.values())
+    for cid, seg_ids in enumerate(comps):
+        for si in seg_ids:
+            seg_comp[si] = cid
+    return comps, seg_comp
+
+
+def _em_slice_cameo_halfplane(
+    v_u: np.ndarray,
+    f_cameo: np.ndarray,
+    u_occ: np.ndarray,
+    d_hat: np.ndarray,
+    plane_eps: float,
+) -> np.ndarray:
+    """Cắt lưới cameo bằng nửa mặt phẳng phương vị Pi(d_hat) = {p . (u_occ x d_hat) == 0, p . d_hat > 0}, trả đoạn (K, 2, 2) theo (r, z)."""
+    if f_cameo.shape[0] == 0:
+        return np.empty((0, 2, 2), dtype=np.float64)
+    n_p = np.cross(u_occ, d_hat)
+    n_len = math.hypot(float(n_p[0]), float(n_p[1]), float(n_p[2]))
+    if n_len <= 1e-12:
+        return np.empty((0, 2, 2), dtype=np.float64)
+    n_p = n_p / n_len
+
+    tri = v_u[f_cameo]  # (K, 3, 3)
+    sf = np.einsum("ijk,k->ij", tri, n_p)
+    sf = np.where(np.abs(sf) <= plane_eps, 0.0, sf)
+    rf = np.einsum("ijk,k->ij", tri, d_hat)
+    cand = (sf.min(axis=1) <= 0.0) & (sf.max(axis=1) >= 0.0) & (rf.max(axis=1) > 1e-9)
+    if not np.any(cand):
+        return np.empty((0, 2, 2), dtype=np.float64)
+
+    cand_idx = np.flatnonzero(cand)
+    sf_c = sf[cand_idx]
+    rf_c = rf[cand_idx]
+    zf_c = np.einsum("ijk,k->ij", tri[cand_idx], u_occ)
+
+    segs_out: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for k_i in range(int(cand_idx.size)):
+        s0, s1, s2 = float(sf_c[k_i, 0]), float(sf_c[k_i, 1]), float(sf_c[k_i, 2])
+        p0 = (float(rf_c[k_i, 0]), float(zf_c[k_i, 0]))
+        p1 = (float(rf_c[k_i, 1]), float(zf_c[k_i, 1]))
+        p2 = (float(rf_c[k_i, 2]), float(zf_c[k_i, 2]))
+        pts_tri = (p0, p1, p2)
+        s_tri = (s0, s1, s2)
+        zeros = [idx for idx in range(3) if s_tri[idx] == 0.0]
+        raw_pairs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        if len(zeros) == 3:
+            raw_pairs.extend([(p0, p1), (p1, p2), (p2, p0)])
+        elif len(zeros) == 2:
+            raw_pairs.append((pts_tri[zeros[0]], pts_tri[zeros[1]]))
+        elif len(zeros) == 1:
+            z_i = zeros[0]
+            o_a, o_b = (z_i + 1) % 3, (z_i + 2) % 3
+            if s_tri[o_a] * s_tri[o_b] < 0.0:
+                t = -s_tri[o_a] / (s_tri[o_b] - s_tri[o_a])
+                pm = (
+                    pts_tri[o_a][0] + t * (pts_tri[o_b][0] - pts_tri[o_a][0]),
+                    pts_tri[o_a][1] + t * (pts_tri[o_b][1] - pts_tri[o_a][1]),
+                )
+                raw_pairs.append((pts_tri[z_i], pm))
+        else:
+            cross_pts: List[Tuple[float, float]] = []
+            for a_k, b_k in ((0, 1), (1, 2), (2, 0)):
+                if s_tri[a_k] * s_tri[b_k] < 0.0:
+                    t = -s_tri[a_k] / (s_tri[b_k] - s_tri[a_k])
+                    cross_pts.append(
+                        (
+                            pts_tri[a_k][0] + t * (pts_tri[b_k][0] - pts_tri[a_k][0]),
+                            pts_tri[a_k][1] + t * (pts_tri[b_k][1] - pts_tri[a_k][1]),
+                        )
+                    )
+            if len(cross_pts) == 2:
+                raw_pairs.append((cross_pts[0], cross_pts[1]))
+        for pa, pb in raw_pairs:
+            clipped = _em_clip_2d_seg_ge(pa, pb, axis=0, bound=1e-9)
+            if clipped is not None:
+                c0, c1 = clipped
+                if math.hypot(c1[0] - c0[0], c1[1] - c0[1]) > 1e-12:
+                    segs_out.append((c0, c1))
+    if not segs_out:
+        return np.empty((0, 2, 2), dtype=np.float64)
+    return np.asarray(segs_out, dtype=np.float64)
+
+
+def _em_resolve_branch_base_for_point(
+    rq: float,
+    zq: float,
+    segs_all: np.ndarray,
+    comps_all: List[List[int]],
+    seg_comp_all: np.ndarray,
+    branch_tol: float,
+) -> Tuple[float, float]:
+    """Khớp điểm (rq, zq) vào đúng nhánh liên thông trên mặt cắt Pi(d_hat) và lấy mốc cổ răng duy nhất (G02)."""
+    if segs_all.shape[0] == 0:
+        raise CrownBottomError("Mặt cắt phương vị đa nhánh không chứa giao tuyến cameo")
+    dists = _em_pt_seg_dist_2d(rq, zq, segs_all)
+    near_mask = dists <= branch_tol
+    if not np.any(near_mask):
+        raise CrownBottomError("Không khớp được điểm vách ngoài với nhánh mặt cắt phương vị đa nhánh")
+    hit_cids = sorted(set(int(seg_comp_all[i]) for i in np.flatnonzero(near_mask).tolist()))
+
+    resolved: List[Tuple[float, float]] = []
+    for cid in hit_cids:
+        b_segs = segs_all[comps_all[cid]]
+        # Cắt nhánh hiện tại lên nửa mặt phẳng z >= 0 (tuyến tính tại z = 0)
+        z_ge_list: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        for s_row in b_segs:
+            c_seg = _em_clip_2d_seg_ge(
+                (float(s_row[0, 0]), float(s_row[0, 1])),
+                (float(s_row[1, 0]), float(s_row[1, 1])),
+                axis=1,
+                bound=0.0,
+            )
+            if c_seg is not None:
+                z_ge_list.append(c_seg)
+        if not z_ge_list:
+            resolved.append((rq, 0.0))
+            continue
+        z_segs = np.asarray(z_ge_list, dtype=np.float64)
+        sub_comps, sub_seg_comp = _em_group_2d_segments(z_segs, tol=1e-5)
+        if len(sub_comps) == 1:
+            target_sub = z_segs
+        else:
+            zq_cl = max(zq, 0.0)
+            sd = _em_pt_seg_dist_2d(rq, zq_cl, z_segs)
+            sub_hits = sorted(set(int(sub_seg_comp[i]) for i in np.flatnonzero(sd <= branch_tol).tolist()))
+            if not sub_hits:
+                sub_hits = [int(sub_seg_comp[int(np.argmin(sd))])]
+            if len(sub_hits) > 1:
+                raise CrownBottomError("Điểm trên mặt cắt đa nhánh nằm trên ranh giới nhiều nhánh cổ răng xung đột")
+            target_sub = z_segs[sub_comps[sub_hits[0]]]
+
+        pts_sub = target_sub.reshape(-1, 2)
+        z_min = float(np.min(pts_sub[:, 1]))
+        low_pts = pts_sub[pts_sub[:, 1] <= z_min + 1e-5]
+        r_span = float(np.max(low_pts[:, 0]) - np.min(low_pts[:, 0]))
+        if r_span <= 1e-4:
+            resolved.append((float(np.mean(low_pts[:, 0])), max(z_min, 0.0)))
+            continue
+
+        # Nhiều đáy cùng z_min trên cùng 1 nhánh: dò khả năng đi xuống đơn điệu từ (rq, max(zq, 0))
+        k_s = int(target_sub.shape[0])
+        pts_u = target_sub.reshape(2 * k_s, 2)
+        p_par = list(range(2 * k_s))
+
+        def _uf(x: int) -> int:
+            while p_par[x] != x:
+                p_par[x] = p_par[p_par[x]]
+                x = p_par[x]
+            return x
+
+        for i_p, j_p in cKDTree(pts_u).query_pairs(r=1e-5):
+            ra, rb = _uf(int(i_p)), _uf(int(j_p))
+            if ra != rb:
+                p_par[max(ra, rb)] = min(ra, rb)
+        root_ids = sorted(set(_uf(i) for i in range(2 * k_s)))
+        rmap = {r: idx for idx, r in enumerate(root_ids)}
+        n_nodes = len(root_ids)
+        node_rz = np.zeros((n_nodes, 2), dtype=np.float64)
+        node_cnt = np.zeros(n_nodes, dtype=np.int64)
+        for i in range(2 * k_s):
+            ni = rmap[_uf(i)]
+            node_rz[ni] += pts_u[i]
+            node_cnt[ni] += 1
+        node_rz /= node_cnt[:, None]
+
+        down_adj: List[List[int]] = [[] for _ in range(n_nodes)]
+        full_adj: List[List[Tuple[int, float]]] = [[] for _ in range(n_nodes)]
+        sd_sub = _em_pt_seg_dist_2d(rq, max(zq, 0.0), target_sub)
+        start_nodes: set = set()
+        for si in range(k_s):
+            na = rmap[_uf(2 * si)]
+            nb = rmap[_uf(2 * si + 1)]
+            za_n, zb_n = float(node_rz[na, 1]), float(node_rz[nb, 1])
+            w_len = math.hypot(float(node_rz[nb, 0] - node_rz[na, 0]), zb_n - za_n)
+            full_adj[na].append((nb, w_len))
+            full_adj[nb].append((na, w_len))
+            if zb_n <= za_n + 1e-6:
+                down_adj[na].append(nb)
+            if za_n <= zb_n + 1e-6:
+                down_adj[nb].append(na)
+            if sd_sub[si] <= branch_tol:
+                start_nodes.add(na)
+                start_nodes.add(nb)
+        if not start_nodes:
+            si_min = int(np.argmin(sd_sub))
+            start_nodes.add(rmap[_uf(2 * si_min)])
+            start_nodes.add(rmap[_uf(2 * si_min + 1)])
+        vis: set = set()
+        st = list(start_nodes)
+        while st:
+            cur = st.pop()
+            if cur in vis:
+                continue
+            vis.add(cur)
+            for nb in down_adj[cur]:
+                if nb not in vis:
+                    st.append(nb)
+        reach_low = [node_rz[ni] for ni in vis if float(node_rz[ni, 1]) <= z_min + 1e-5]
+        if reach_low:
+            r_vals = [float(p[0]) for p in reach_low]
+            if max(r_vals) - min(r_vals) <= 1e-4:
+                resolved.append((float(sum(r_vals) / len(r_vals)), max(z_min, 0.0)))
+                continue
+
+        # Khi 1 nhánh liên thông có nhiều chân đáy tại z_min (hoặc điểm nằm trong hõm nhai cục bộ):
+        # đo khoảng cách trắc địa 2D dọc đường cắt nhánh; từ chối fail-closed nếu hai đáy khác nhau hòa nhau đối xứng!
+        zq_cl = max(zq, 0.0)
+        dist_g = [math.inf] * n_nodes
+        pq: List[Tuple[float, int]] = []
+        for sn in start_nodes:
+            d0 = math.hypot(float(node_rz[sn, 0]) - rq, float(node_rz[sn, 1]) - zq_cl)
+            dist_g[sn] = d0
+            _heapq_em.heappush(pq, (d0, sn))
+        while pq:
+            d_cur, u_n = _heapq_em.heappop(pq)
+            if d_cur > dist_g[u_n] + 1e-12:
+                continue
+            for v_n, w_uv in full_adj[u_n]:
+                nd = d_cur + w_uv
+                if nd < dist_g[v_n]:
+                    dist_g[v_n] = nd
+                    _heapq_em.heappush(pq, (nd, v_n))
+        low_nodes = [ni for ni in range(n_nodes) if float(node_rz[ni, 1]) <= z_min + 1e-5 and math.isfinite(dist_g[ni])]
+        if not low_nodes:
+            raise CrownBottomError("Mặt cắt phương vị đa nhánh không xác định duy nhất đường cổ răng")
+        d_min_low = min(dist_g[ni] for ni in low_nodes)
+        best_low = [node_rz[ni] for ni in low_nodes if dist_g[ni] <= d_min_low + 1e-4]
+        r_best = [float(p[0]) for p in best_low]
+        if max(r_best) - min(r_best) > 1e-4:
+            raise CrownBottomError("Mặt cắt phương vị đa nhánh không xác định duy nhất đường cổ răng (nhiều đáy xung đột)")
+        resolved.append((float(sum(r_best) / len(r_best)), max(z_min, 0.0)))
+
+    r0, z0 = resolved[0]
+    for ri, zi in resolved[1:]:
+        if abs(ri - r0) > 1e-4 or abs(zi - z0) > 1e-4:
+            raise CrownBottomError("Mặt cắt phương vị đa nhánh có nhiều nhánh cổ răng xung đột tại điểm truy vấn")
+    return r0, z0
+
+
+def _em_continuous_margin_gap(
+    v_u: np.ndarray,
+    f_cameo: np.ndarray,
+    m_rel: np.ndarray,
+    max_gap_thr: float,
+) -> Tuple[float, float, int]:
+    """Đo khe hở margin liên tục bằng chia đôi 1-Lipschitz + cận lồi tam giác trên vách ngoài cameo và tích phân RMS theo độ dài cung (G03, G04)."""
+    a = v_u[f_cameo[:, 0]]
+    b = v_u[f_cameo[:, 1]]
+    c = v_u[f_cameo[:, 2]]
+    cent = (a + b + c) / 3.0
+    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    med = float(np.median(rad))
+    big = rad > 4.0 * med
+    if int(big.sum()) > 5000:
+        big = np.zeros_like(big)
+    small_ids = np.nonzero(~big)[0]
+    big_ids = np.nonzero(big)[0]
+    rmax = float(rad[small_ids].max()) if small_ids.size else 0.0
+    tree = cKDTree(cent[small_ids]) if small_ids.size else None
+    nt = int(small_ids.shape[0])
+    k_nn = max(1, min(8, nt)) if nt > 0 else 0
+
+    def _tri_d2(p: np.ndarray, t: np.ndarray) -> np.ndarray:
+        q = _point_tri_closest(p, a[t], b[t], c[t])
+        diff = p - q
+        return np.einsum("ij,ij->i", diff, diff)
+
+    def _query_batch(pts_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        nq = int(pts_q.shape[0])
+        if nq == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+        best = np.full(nq, np.inf, dtype=np.float64)
+        bt = np.zeros(nq, dtype=np.int64)
+        dk_last = np.full(nq, np.inf, dtype=np.float64)
+        if tree is not None and nt > 0:
+            dk, nn = tree.query(pts_q, k=k_nn)
+            nn = small_ids[np.asarray(nn).reshape(nq, k_nn)]
+            dk = np.asarray(dk).reshape(nq, k_nn)
+            dk_last = dk[:, -1]
+            for j in range(k_nn):
+                t = nn[:, j]
+                d2 = _tri_d2(pts_q, t)
+                msk = d2 < best
+                best[msk] = d2[msk]
+                bt[msk] = t[msk]
+        for tb in big_ids:
+            lo_b = np.minimum(np.minimum(a[tb], b[tb]), c[tb])
+            hi_b = np.maximum(np.maximum(a[tb], b[tb]), c[tb])
+            gap_box = np.maximum(np.maximum(lo_b - pts_q, pts_q - hi_b), 0.0)
+            near = np.nonzero(np.einsum("ij,ij->i", gap_box, gap_box) < best)[0]
+            if near.size == 0:
+                continue
+            t = np.full(near.size, tb, dtype=np.int64)
+            d2 = _tri_d2(pts_q[near], t)
+            msk = d2 < best[near]
+            sel = near[msk]
+            best[sel] = d2[msk]
+            bt[sel] = tb
+        ub = np.sqrt(np.maximum(best, 0.0))
+        if tree is not None and nt > 0 and k_nn < nt:
+            exact_ok = ub <= dk_last - rmax
+            if not np.all(exact_ok):
+                ii = np.nonzero(~exact_ok)[0]
+                cand = tree.query_ball_point(pts_q[ii], r=ub[ii] + rmax, return_sorted=False)
+                lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+                if int(lens.sum()) > 0:
+                    qi = np.repeat(ii, lens)
+                    ti = small_ids[np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])]
+                    d2 = _tri_d2(pts_q[qi], ti)
+                    order = np.lexsort((d2, qi))
+                    qs = qi[order]
+                    first = np.concatenate(([True], qs[1:] != qs[:-1]))
+                    sel = order[first]
+                    pi = qi[sel]
+                    msk = d2[sel] < best[pi]
+                    pi, sel = pi[msk], sel[msk]
+                    best[pi] = d2[sel]
+                    bt[pi] = ti[sel]
+        dists = np.sqrt(np.maximum(best, 0.0))
+        if not np.all(np.isfinite(dists)):
+            raise CrownBottomError("Khoảng cách margin tới vách ngoài cameo không hữu hạn")
+        return dists, bt
+
+    n_m = int(m_rel.shape[0])
+    mid_pts = 0.5 * (m_rel + np.roll(m_rel, -1, axis=0))
+    init_pts = np.empty((2 * n_m, 3), dtype=np.float64)
+    init_pts[0::2] = m_rel
+    init_pts[1::2] = mid_pts
+    d_init, t_init = _query_batch(init_pts)
+
+    p0 = init_pts
+    p1 = np.roll(init_pts, -1, axis=0)
+    d0 = d_init
+    d1 = np.roll(d_init, -1)
+    t0 = t_init
+    t1 = np.roll(t_init, -1)
+
+    def _seg_upper(sp0: np.ndarray, sp1: np.ndarray, sd0: np.ndarray, sd1: np.ndarray, st0: np.ndarray, st1: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        lens = np.linalg.norm(sp1 - sp0, axis=1)
+        u_lip = 0.5 * (sd0 + sd1 + lens)
+        d1_t0 = np.sqrt(np.maximum(_tri_d2(sp1, st0), 0.0))
+        d0_t1 = np.sqrt(np.maximum(_tri_d2(sp0, st1), 0.0))
+        u_tri = np.minimum(np.maximum(sd0, d1_t0), np.maximum(sd1, d0_t1))
+        return lens, np.minimum(u_lip, u_tri)
+
+    best_max = float(max(np.max(d0), np.max(d1)))
+    gap_eps = max(1e-7, 1e-6 * max_gap_thr)
+    rms_eps = max(1e-4, 1e-3 * max_gap_thr)
+    max_segs = 65_536
+
+    for _ in range(24):
+        seg_l, seg_u = _seg_upper(p0, p1, d0, d1, t0, t1)
+        split_max = seg_u > best_max + gap_eps
+        split_thr = (best_max <= max_gap_thr) & (seg_u > max_gap_thr)
+        if int(p0.shape[0]) < 8192:
+            split_rms = ((seg_u - np.maximum(d0, d1)) > rms_eps) & (seg_l > 1e-5)
+        else:
+            split_rms = np.zeros(p0.shape[0], dtype=bool)
+        need = split_max | split_thr | split_rms
+        n_need = int(need.sum())
+        if n_need == 0:
+            break
+        if int(p0.shape[0]) + n_need > max_segs:
+            break
+        keep = ~need
+        pmid = 0.5 * (p0[need] + p1[need])
+        dmid, tmid = _query_batch(pmid)
+        if dmid.size:
+            cand_max = float(np.max(dmid))
+            if cand_max > best_max:
+                best_max = cand_max
+        p0 = np.vstack((p0[keep], p0[need], pmid))
+        p1 = np.vstack((p1[keep], pmid, p1[need]))
+        d0 = np.concatenate((d0[keep], d0[need], dmid))
+        d1 = np.concatenate((d1[keep], dmid, d1[need]))
+        t0 = np.concatenate((t0[keep], t0[need], tmid))
+        t1 = np.concatenate((t1[keep], tmid, t1[need]))
+
+    seg_l, seg_u = _seg_upper(p0, p1, d0, d1, t0, t1)
+    if best_max <= max_gap_thr and np.any(seg_u > max_gap_thr):
+        raise CrownBottomError("Không hội tụ đủ độ chính xác khoảng cách margin liên tục quanh ngưỡng max_margin_gap_mm")
+    if np.any(seg_u > best_max + max(1e-4, 1e-3 * max_gap_thr)):
+        raise CrownBottomError("Không hội tụ đủ độ chính xác khoảng cách margin cực đại liên tục")
+
+    total_len = _em_safe_fsum(seg_l)
+    if total_len <= 1e-12:
+        raise CrownBottomError("Tổng chiều dài cung vòng margin suy biến ~0")
+    int_d2 = _em_safe_fsum((seg_l / 3.0) * (d0 * d0 + d0 * d1 + d1 * d1))
+    rms_gap = math.sqrt(max(0.0, int_d2 / total_len))
+    if not math.isfinite(rms_gap):
+        raise CrownBottomError("Giá trị RMS khe hở margin không hữu hạn")
+    if rms_gap > best_max and rms_gap <= best_max + 1e-12:
+        rms_gap = best_max
+    return float(best_max), float(rms_gap), int(2 * n_m)
+
+
+def _em_clip_poly_scalar(
+    pts: List[np.ndarray], vals: List[float], bound: float, *, keep_ge: bool
+) -> Tuple[List[np.ndarray], List[float]]:
+    """Cắt đa giác lồi 3D theo nửa không gian tuyến tính h >= bound (hoặc h <= bound) (G07)."""
+    n_p = len(pts)
+    if n_p == 0:
+        return [], []
+    out_p: List[np.ndarray] = []
+    out_v: List[float] = []
+    for i in range(n_p):
+        p_a, v_a = pts[i], vals[i]
+        p_b, v_b = pts[(i + 1) % n_p], vals[(i + 1) % n_p]
+        in_a = (v_a >= bound) if keep_ge else (v_a <= bound)
+        in_b = (v_b >= bound) if keep_ge else (v_b <= bound)
+        if in_a:
+            out_p.append(p_a)
+            out_v.append(v_a)
+        if in_a != in_b:
+            dv = v_b - v_a
+            if abs(dv) > 1e-18:
+                t = max(0.0, min(1.0, (bound - v_a) / dv))
+                dup_a = in_a and (t <= 1e-12 or abs(v_a - bound) <= 1e-10)
+                dup_b = in_b and (t >= 1.0 - 1e-12 or abs(v_b - bound) <= 1e-10)
+                if not (dup_a or dup_b):
+                    out_p.append(p_a + t * (p_b - p_a))
+                    out_v.append(bound)
+    return out_p, out_v
+
+
+def _em_record_boundary_err(threshold: float) -> float:
+    return 64.0 * _EM_F64_EPS * max(1.0, abs(threshold))
+
+
+def _em_eval_emergence_decision(
+    *,
+    max_em: float,
+    max_em_thr: float,
+    max_gap: float,
+    max_gap_thr: float,
+    collar_h: float,
+    min_collar_thr: float,
+    err_em: Optional[float] = None,
+    err_gap: Optional[float] = None,
+    err_collar: Optional[float] = None,
+) -> Tuple[Tuple[str, ...], bool, str]:
+    """Quy tắc quyết định ngưỡng có biên sai số tiến (G08), dùng chung cho evaluator, record và UI."""
+    e_em = _em_record_boundary_err(max_em_thr) if err_em is None else max(float(err_em), _em_record_boundary_err(max_em_thr))
+    e_gap = _em_record_boundary_err(max_gap_thr) if err_gap is None else max(float(err_gap), _em_record_boundary_err(max_gap_thr))
+    e_col = _em_record_boundary_err(min_collar_thr) if err_collar is None else max(float(err_collar), _em_record_boundary_err(min_collar_thr))
+
+    if abs(max_em - max_em_thr) <= e_em:
+        raise CrownBottomError("max_emergence_angle_deg_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+    if abs(max_gap - max_gap_thr) <= e_gap:
+        raise CrownBottomError("max_margin_gap_mm_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+    if min_collar_thr > 0.0 and abs(collar_h - min_collar_thr) <= e_col:
+        raise CrownBottomError("cervical_collar_height_mm_measured nằm trong vùng bất định làm tròn tại đúng ngưỡng")
+
+    reasons: List[str] = []
+    if max_em > max_em_thr + e_em:
+        reasons.append("emergence_angle_exceeds_max")
+    if max_gap > max_gap_thr + e_gap:
+        reasons.append("margin_gap_exceeds_max")
+    if min_collar_thr > 0.0 and collar_h < min_collar_thr - e_col:
+        reasons.append("cervical_collar_height_below_min")
+    r_tuple = tuple(reasons)
+    passed = len(r_tuple) == 0
+    return r_tuple, passed, ("PASS" if passed else "FAIL")
+
+
 @dataclass(frozen=True)
 class EmergenceProfileQC:
     """Báo cáo QC góc emergence cổ răng và độ khít đường hoàn tất margin 3D (BSP-M7 / V2-100)."""
@@ -3080,17 +4533,19 @@ class EmergenceProfileQC:
         EmergenceProfileQC.validate(self)
 
     def validate(self) -> None:
-        if type(self) is not EmergenceProfileQC:
-            raise CrownBottomError("EmergenceProfileQC không chấp nhận lớp con")
-        inst_dict = object.__getattribute__(self, "__dict__")
-        if (
-            "validate" in inst_dict
-            or not all(type(k) is str for k in inst_dict.keys())
-            or set(inst_dict.keys()) != _EM_QC_FIELDS
-        ):
-            raise CrownBottomError("EmergenceProfileQC chứa thuộc tính lạ, khóa không phải str thuần hoặc ghi đè validate")
+        try:
+            snap = _validate_strict_dataclass_dict_em(
+                self,
+                _EM_QC_FIELDS,
+                label="emergence_qc",
+                expected_type=EmergenceProfileQC,
+            )
+        except _PhiF06GuardError_em:
+            raise CrownBottomError(
+                "EmergenceProfileQC không chấp nhận lớp con, lớp con dict, thuộc tính lạ hoặc descriptor giả mạo"
+            ) from None
 
-        _em_validate_crown_id(self.crown_id)
+        _em_validate_crown_id(snap["crown_id"])
 
         def _req_float(val: Any, name: str) -> float:
             if type(val) is not float or not math.isfinite(val) or abs(val) > _EM_MAX_FINITE_MAGNITUDE:
@@ -3102,17 +4557,19 @@ class EmergenceProfileQC:
                 raise CrownBottomError(f"{name}: phải là int thuần trong phạm vi hợp lệ")
             return val
 
-        max_em = _req_float(self.max_emergence_angle_deg_measured, "max_emergence_angle_deg_measured")
-        mean_em = _req_float(self.mean_emergence_angle_deg_measured, "mean_emergence_angle_deg_measured")
-        max_em_thr = _req_float(self.max_emergence_angle_deg_threshold, "max_emergence_angle_deg_threshold")
-        max_gap = _req_float(self.max_margin_gap_mm_measured, "max_margin_gap_mm_measured")
-        rms_gap = _req_float(self.rms_margin_gap_mm_measured, "rms_margin_gap_mm_measured")
-        max_gap_thr = _req_float(self.max_margin_gap_mm_threshold, "max_margin_gap_mm_threshold")
-        collar_h = _req_float(self.cervical_collar_height_mm_measured, "cervical_collar_height_mm_measured")
-        min_collar_thr = _req_float(self.min_cervical_collar_height_mm_threshold, "min_cervical_collar_height_mm_threshold")
-        zone_h = _req_float(self.emergence_zone_height_mm, "emergence_zone_height_mm")
-        n_m = _req_int(self.n_margin_samples, "n_margin_samples")
-        n_e = _req_int(self.n_emergence_samples, "n_emergence_samples")
+        max_em = _req_float(snap["max_emergence_angle_deg_measured"], "max_emergence_angle_deg_measured")
+        mean_em = _req_float(snap["mean_emergence_angle_deg_measured"], "mean_emergence_angle_deg_measured")
+        max_em_thr = _req_float(snap["max_emergence_angle_deg_threshold"], "max_emergence_angle_deg_threshold")
+        max_gap = _req_float(snap["max_margin_gap_mm_measured"], "max_margin_gap_mm_measured")
+        rms_gap = _req_float(snap["rms_margin_gap_mm_measured"], "rms_margin_gap_mm_measured")
+        max_gap_thr = _req_float(snap["max_margin_gap_mm_threshold"], "max_margin_gap_mm_threshold")
+        collar_h = _req_float(snap["cervical_collar_height_mm_measured"], "cervical_collar_height_mm_measured")
+        min_collar_thr = _req_float(
+            snap["min_cervical_collar_height_mm_threshold"], "min_cervical_collar_height_mm_threshold"
+        )
+        zone_h = _req_float(snap["emergence_zone_height_mm"], "emergence_zone_height_mm")
+        n_m = _req_int(snap["n_margin_samples"], "n_margin_samples")
+        n_e = _req_int(snap["n_emergence_samples"], "n_emergence_samples")
 
         if not (0.0 <= max_em <= 90.0):
             raise CrownBottomError("max_emergence_angle_deg_measured phải thuộc [0, 90]")
@@ -3124,41 +4581,46 @@ class EmergenceProfileQC:
             raise CrownBottomError("Khe hở margin đo được không được âm")
         if rms_gap > max_gap + 1e-9:
             raise CrownBottomError("rms_margin_gap_mm_measured không được lớn hơn max_margin_gap_mm_measured")
+        if max_gap > 1e-12 and rms_gap <= 0.0:
+            raise CrownBottomError("rms_margin_gap_mm_measured không thể bằng 0 khi max_margin_gap_mm_measured > 0")
         if max_gap_thr <= 0.0:
             raise CrownBottomError("max_margin_gap_mm_threshold phải > 0")
         if collar_h < 0.0 or min_collar_thr < 0.0:
             raise CrownBottomError("Chiều cao cổ cervical phải >= 0")
         if zone_h <= 0.0:
             raise CrownBottomError("emergence_zone_height_mm phải > 0")
-        if n_m < 6 or n_e < 3:
-            raise CrownBottomError("Số mẫu margin hoặc emergence không đủ tối thiểu")
+        if n_m < 6 or (n_m % 2 != 0) or n_e < 3:
+            raise CrownBottomError("Số mẫu margin phải chẵn >= 6 và số mẫu emergence phải >= 3")
 
-        if type(self.status) is not str or type(self.passed) is not bool:
+        status_val = snap["status"]
+        passed_val = snap["passed"]
+        if type(status_val) is not str or type(passed_val) is not bool:
             raise CrownBottomError("status/passed không đúng kiểu thuần")
-        if type(self.failure_reasons) is not tuple:
-            raise CrownBottomError("failure_reasons phải là tuple")
-        for r in self.failure_reasons:
-            if type(r) is not str or r not in _EM_FAILURE_REASON_ALLOWLIST:
-                raise CrownBottomError("failure_reasons chứa mã không nằm trong danh sách cho phép")
+        try:
+            reasons_val = _validate_closed_failure_reasons_em(
+                snap["failure_reasons"],
+                _EM_FAILURE_REASON_SET,
+                field_name="failure_reasons",
+            )
+        except _PhiF06GuardError_em:
+            raise CrownBottomError("failure_reasons chứa kiểu hoặc mã không nằm trong danh sách cho phép") from None
 
-        expected_reasons: List[str] = []
-        if max_em > max_em_thr:
-            expected_reasons.append("emergence_angle_exceeds_max")
-        if max_gap > max_gap_thr:
-            expected_reasons.append("margin_gap_exceeds_max")
-        if collar_h < min_collar_thr:
-            expected_reasons.append("cervical_collar_height_below_min")
-        expected_tuple = tuple(expected_reasons)
-        expected_passed = len(expected_tuple) == 0
-        expected_status = "PASS" if expected_passed else "FAIL"
-        if self.failure_reasons != expected_tuple or self.passed is not expected_passed or self.status != expected_status:
+        expected_tuple, expected_passed, expected_status = _em_eval_emergence_decision(
+            max_em=max_em,
+            max_em_thr=max_em_thr,
+            max_gap=max_gap,
+            max_gap_thr=max_gap_thr,
+            collar_h=collar_h,
+            min_collar_thr=min_collar_thr,
+        )
+        if reasons_val != expected_tuple or passed_val is not expected_passed or status_val != expected_status:
             raise CrownBottomError("Trạng thái PASS/FAIL hoặc failure_reasons không khớp ngưỡng đo")
 
-        if type(self.measurement_label) is not str or self.measurement_label != "ESTIMATED":
+        if type(snap["measurement_label"]) is not str or snap["measurement_label"] != "ESTIMATED":
             raise CrownBottomError("measurement_label phải là 'ESTIMATED'")
-        if type(self.review_status) is not str or self.review_status != "draft_ai":
+        if type(snap["review_status"]) is not str or snap["review_status"] != "draft_ai":
             raise CrownBottomError("review_status phải là 'draft_ai'")
-        if self.requires_doctor_confirmation is not True:
+        if snap["requires_doctor_confirmation"] is not True:
             raise CrownBottomError("requires_doctor_confirmation phải là True")
 
 
@@ -3233,29 +4695,24 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         raise CrownBottomError("Hình chiếu margin_loop_lps vuông góc trục nhai suy biến diện tích ~0")
 
     # 1. Chiều cao cổ răng từ platform z=0 tới điểm thấp nhất của margin_loop_lps
+    raw_scale = max(
+        1.0,
+        float(np.max(np.abs(v_raw))),
+        float(np.max(np.abs(m_raw))),
+        float(np.max(np.abs(platform))),
+    )
+    err_len = 64.0 * _EM_F64_EPS * raw_scale
+    err_angle = 64.0 * _EM_F64_EPS * max(90.0, raw_scale)
+
     margin_z = m_rel @ u_occ
     if not np.all(np.isfinite(margin_z)):
         raise CrownBottomError("Cao độ trục của vòng margin không hữu hạn")
     collar_min = float(np.min(margin_z))
-    if collar_min < -1e-9:
+    if collar_min < -max(1e-9, err_len):
         raise CrownBottomError("Vòng margin nằm thấp hơn mặt phẳng implant platform (z < 0)")
     cervical_collar_h = 0.0 if collar_min < 0.0 else collar_min
 
-    # 2. Khe hở thích nghi margin 3D chính xác (đỉnh + trung điểm cạnh) tới tam giác lưới mão
-    mid_pts = 0.5 * (m_rel + np.roll(m_rel, -1, axis=0))
-    dense_margin = np.vstack((m_rel, mid_pts))
-    dists, _, _ = closest_on_mesh(v_u, f_u, dense_margin)
-    if not np.all(np.isfinite(dists)) or np.any(dists < -1e-12):
-        raise CrownBottomError("Khoảng cách margin tới mão không hữu hạn")
-    dists = np.maximum(dists, 0.0)
-    max_gap = float(np.max(dists))
-    rms_gap = math.sqrt(_em_safe_fsum(dists * dists) / float(len(dists)))
-    if not math.isfinite(rms_gap):
-        raise CrownBottomError("Giá trị RMS khe hở margin không hữu hạn")
-    if rms_gap > max_gap and rms_gap <= max_gap + 1e-12:
-        rms_gap = max_gap
-
-    # 3. Góc emergence profile ngoại biên bất biến SE(3) (P1-1 per-azimuth rim, P1-2 local slope + ledge, P2-1 cameo-only)
+    # 2. Phân loại mặt cameo / hốc intaglio / nắp đáy / nắp mặt nhai TRƯỚC khi đo khe hở margin (G01, G04)
     crown_z = v_u @ u_occ
     if not np.all(np.isfinite(crown_z)):
         raise CrownBottomError("Cao độ trục lưới mão không hữu hạn")
@@ -3275,7 +4732,6 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     z_lo_f = zf.min(axis=1)
     z_hi_f = zf.max(axis=1)
     r_min_f = rf.min(axis=1)
-    r_max_f = rf.max(axis=1)
     pc_f = (v_u[f_u[:, 0]] + v_u[f_u[:, 1]] + v_u[f_u[:, 2]]) / 3.0
     zc_f = pc_f @ u_occ
     hc_f = pc_f - zc_f[:, None] * u_occ[None, :]
@@ -3284,7 +4740,7 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     dc_f = np.zeros_like(hc_f)
     dc_f[valid_dc] = hc_f[valid_dc] / rc_f[valid_dc, None]
 
-    # Định hướng pháp tuyến nhất quán ra ngoài cho từng thành phần hở (thành phần kín đã đảm bảo hướng ngoài ở P1-3)
+    # Định hướng pháp tuyến nhất quán ra ngoài cho từng thành phần hở (thành phần kín đã đảm bảo hướng ngoài ở G05)
     nr_raw = np.einsum("ij,ij->i", fn_unit, dc_f)
     if not bool(np.all(in_closed_comp)):
         for cid_c in np.unique(comp_labels[~in_closed_comp]):
@@ -3294,66 +4750,279 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                 fn_unit[cmask] = -fn_unit[cmask]
 
     nz_f = fn_unit @ u_occ
-    nh_norm_f = np.sqrt(np.maximum(0.0, 1.0 - nz_f * nz_f))
+    nh_norm_f = np.linalg.norm(np.cross(fn_unit, u_occ), axis=1)
     nr_f = np.einsum("ij,ij->i", fn_unit, dc_f)
 
-    # Tham chiếu margin theo phương vị từng đỉnh và từng mặt (bất biến SO(3), tránh sai lệch Jensen trên đường cong scalloped)
-    m_h_all = m_rel - margin_z[:, None] * u_occ[None, :]
-    r_m_min_global = float(np.min(np.linalg.norm(m_h_all, axis=1)))
-    valid_dv = r_v > 1e-9
-    r_m_v = np.full(v_u.shape[0], r_m_min_global, dtype=np.float64)
-    z_m_v = np.full(v_u.shape[0], collar_min, dtype=np.float64)
-    if np.any(valid_dv):
-        dv_unit = h_v[valid_dv] / r_v[valid_dv, None]
-        rm_vv, zm_vv = _em_ray_margin_profile_with_fallback(dv_unit, m_rel, u_occ)
-        r_m_v[valid_dv] = rm_vv
-        z_m_v[valid_dv] = zm_vv
-
-    r_m_f = np.full(f_u.shape[0], r_m_min_global, dtype=np.float64)
-    z_m_f = np.full(f_u.shape[0], collar_min, dtype=np.float64)
-    if np.any(valid_dc):
-        rm_v, zm_v = _em_ray_margin_profile_with_fallback(dc_f[valid_dc], m_rel, u_occ)
-        r_m_f[valid_dc] = rm_v
-        z_m_f[valid_dc] = zm_v
-
-    # Độ vượt cao độ đỉnh mặt so với đường margin tại đúng phương vị của từng đỉnh
-    max_dz_over_m_f = np.max(zf - z_m_v[f_u], axis=1)
-    max_dr_over_m_f = np.max(rf - r_m_v[f_u], axis=1)
-
-    # Tách mặt lòng trong (inner screw bore / intaglio + trần lòng intaglio) và nắp đáy / nắp bo tròn / viền đáy scalloped
-    inner_mask = valid_dc & (nr_f < -1e-3)
+    # G01 & P2-1: Xác minh lòng trong intaglio bằng lát cắt ngang 2D liên tục 360° (0 điểm mù góc với mọi khe hẹp,
+    # điểm chạm gần nhất hướng vào trong & có vách cameo hướng ra ngoài xa hơn; bắt buộc margin bao kín trục),
+    # bảo toàn tuyệt đối mọi vách ngoại biên lõm/rãnh, mão đặc nghiêng/lượn sóng, mão chữ C và mão có khe hẹp < 15°!
+    mesh_scale = max(1.0, float(z_max_crown - z_min_crown), float(2.0 * np.max(r_v)))
     n_faces = int(f_u.shape[0])
-    adj_to_inner = np.zeros(n_faces, dtype=bool)
-    if adj_f1.size:
-        adj_to_inner[adj_f1[inner_mask[adj_f2]]] = True
-        adj_to_inner[adj_f2[inner_mask[adj_f1]]] = True
+    inner_cand = valid_dc & (nr_f < -1e-3) & (nz_f >= -0.5)
+    inner_mask = np.zeros(n_faces, dtype=bool)
+    bvh: Optional[_TriangleBVH_em] = None
+    # Kiểm tra vòng đường hoàn tất margin chiếu phẳng vuông góc u_occ có bao quanh trục r=0 không (bất biến SE(3))
+    m_x2 = m_rel @ e1_p
+    m_y2 = m_rel @ e2_p
+    m_r2 = np.hypot(m_x2, m_y2)
+    margin_encloses_axis = False
+    if bool(np.all(m_r2 > 1e-9)):
+        m_x_next = np.roll(m_x2, -1)
+        m_y_next = np.roll(m_y2, -1)
+        ang_steps = np.arctan2(m_x2 * m_y_next - m_y2 * m_x_next, m_x2 * m_x_next + m_y2 * m_y_next)
+        margin_encloses_axis = abs(_em_safe_fsum(ang_steps)) > math.pi
 
-    # Lan truyền lòng trong qua các mặt ngang/chúc xuống (nr <= 1e-3, không vượt qua vách ngoài cameo nr > 1e-3) để loại trần hốc intaglio
+    vx_2d = v_u @ e1_p
+    vy_2d = v_u @ e2_p
+    if np.any(inner_cand) and margin_encloses_axis:
+        fn_nx2 = fn_unit @ e1_p
+        fn_ny2 = fn_unit @ e2_p
+        z_verts_sorted = np.sort(crown_z)
+        z_scallop_ref = min(z_max_crown - max(1e-4, 1e-5 * mesh_scale), margin_z_max + max(1e-3, 1e-4 * mesh_scale))
+        ax_hit_lo, ax_hit_hi = _em_precompute_axis_hit_intervals(vx_2d, vy_2d, crown_z, f_u)
+
+        height_index = _EmHeightIndex(z_verts_sorted, z_lo_f, z_hi_f)
+        radial_dot = np.einsum("ij,ikj->ik", fn_unit, h_v[f_u])
+        simple_slabs: set = set()
+
+        def _slice_at(z: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            level = int(np.searchsorted(z_verts_sorted, z, side="right"))
+            ids = height_index.active(level)
+            local, p1, p2, n2 = _em_slice_horizontal_plane_2d(
+                vx_2d, vy_2d, crown_z, f_u[ids], fn_nx2[ids], fn_ny2[ids], z
+            )
+            return ids[local], p1, p2, n2
+
+        def _eval_z_slice(
+            z_q: float,
+        ) -> Tuple[bool, bool, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+            """Return enclosure, proven radial clearance, and any slices needed for exact ray tests."""
+            pos = int(np.searchsorted(z_verts_sorted, z_q))
+            d_near = math.inf
+            if pos < z_verts_sorted.size:
+                d_near = min(d_near, abs(float(z_verts_sorted[pos]) - z_q))
+            if pos > 0:
+                d_near = min(d_near, abs(z_q - float(z_verts_sorted[pos - 1])))
+            if d_near >= 1e-8:
+                if pos in simple_slabs:
+                    return True, True, []
+                sl = _slice_at(z_q)
+                ids = sl[0]
+                enc_res = _em_slice_encloses_origin_bore(sl[1], sl[2], sl[3])
+                if enc_res and np.all(in_closed_comp[ids]) and _em_simple_bore_slab(
+                    f_u[ids], zf[ids], rf[ids], radial_dot[ids], z_q, sl[1], sl[2]
+                ):
+                    simple_slabs.add(pos)
+                    return True, True, []
+                res_slices = [sl]
+            else:
+                # Tách cao độ an toàn khỏi mặt phẳng đỉnh đồng cao độ (bảo toàn bất biến SE(3) & fail-closed khe hở)
+                pos_hi = int(np.searchsorted(z_verts_sorted, z_q + 1e-9, side="right"))
+                z_hi_v = float(z_verts_sorted[pos_hi]) if pos_hi < z_verts_sorted.size else z_max_crown
+                pos_lo = int(np.searchsorted(z_verts_sorted, z_q - 1e-9, side="left")) - 1
+                z_lo_v = float(z_verts_sorted[pos_lo]) if pos_lo >= 0 else z_min_crown
+                eps_up = min(1e-5, 0.25 * max(z_hi_v - z_q, 0.0))
+                eps_dn = min(1e-5, 0.25 * max(z_q - z_lo_v, 0.0))
+                res_slices = []
+                enc_flags: List[bool] = []
+                if eps_up > 1e-9:
+                    sl_u = _slice_at(z_q + eps_up)
+                    res_slices.append(sl_u)
+                    enc_flags.append(_em_slice_encloses_origin_bore(sl_u[1], sl_u[2], sl_u[3]))
+                if eps_dn > 1e-9:
+                    sl_d = _slice_at(z_q - eps_dn)
+                    res_slices.append(sl_d)
+                    enc_flags.append(_em_slice_encloses_origin_bore(sl_d[1], sl_d[2], sl_d[3]))
+                if not res_slices:
+                    sl_0 = _slice_at(z_q)
+                    res_slices.append(sl_0)
+                    enc_flags.append(_em_slice_encloses_origin_bore(sl_0[1], sl_0[2], sl_0[3]))
+                enc_res = all(enc_flags)
+            return enc_res, False, res_slices
+
+        scallop_enc_cached: Optional[bool] = None
+        cand_idx = np.flatnonzero(inner_cand)
+        # Gom nhóm cao độ zc_f trong 1e-9 để mọi mặt cùng vành chia sẻ đúng 1 cao độ chuẩn (bất biến SE(3))
+        z_cand = zc_f[cand_idx]
+        ord_zc = np.argsort(z_cand)
+        z_rep_for_cand = np.empty(cand_idx.size, dtype=np.float64)
+        cl_start = 0
+        while cl_start < int(ord_zc.size):
+            cl_end = cl_start + 1
+            z_anchor = float(z_cand[ord_zc[cl_start]])
+            while cl_end < int(ord_zc.size) and float(z_cand[ord_zc[cl_end]]) - z_anchor <= 1e-9:
+                cl_end += 1
+            z_mean = float(np.mean(z_cand[ord_zc[cl_start:cl_end]]))
+            z_rep_for_cand[ord_zc[cl_start:cl_end]] = z_mean
+            cl_start = cl_end
+
+        dc_x2 = dc_f[cand_idx] @ e1_p
+        dc_y2 = dc_f[cand_idx] @ e2_p
+
+        # Sorted queries share one slice per height. Keep only the current
+        # geometry, even when every inner face has a distinct centroid height.
+        last_z = -math.inf
+        for loc_k in ord_zc.tolist():
+            fi_c = int(cand_idx[loc_k])
+            z_cur = float(z_rep_for_cand[loc_k])
+            if z_cur != last_z:
+                last_z = z_cur
+                slice_enclosed, radial_clear, cur_slices = _eval_z_slice(z_cur)
+            if slice_enclosed and radial_clear:
+                # Both 360 degree coverage and radial clearance are proven.
+                inner_mask[fi_c] = True
+                continue
+            axis_enclosed = slice_enclosed
+            if (
+                not axis_enclosed
+                and float(zc_f[fi_c]) <= margin_z_max + 1e-4
+                and z_scallop_ref > float(zc_f[fi_c])
+            ):
+                if scallop_enc_cached is None:
+                    scallop_enc_cached, _, _ = _eval_z_slice(float(z_scallop_ref))
+                if scallop_enc_cached:
+                    z_a = float(zc_f[fi_c])
+                    z_b = float(z_scallop_ref)
+                    dz_ax = z_b - z_a
+                    if dz_ax > 1e-9 and ax_hit_lo.size > 0:
+                        dz_eps = 1e-7 * dz_ax
+                        ax_clear = not bool(np.any((ax_hit_hi > z_a + dz_eps) & (ax_hit_lo < z_b - dz_eps)))
+                    else:
+                        ax_clear = True
+                    if ax_clear:
+                        axis_enclosed = True
+            if not axis_enclosed:
+                continue
+
+            r_cur = float(rc_f[fi_c])
+            eps_r = min(1e-4, 0.05 * r_cur)
+            dx_c = float(dc_x2[loc_k])
+            dy_c = float(dc_y2[loc_k])
+            if len(cur_slices) == 1:
+                sl_use = cur_slices[0]
+                radial_ok = _em_slice_check_radial_inner_face(
+                    fi_c, r_cur, eps_r, dx_c, dy_c, sl_use[0], sl_use[1], sl_use[2], sl_use[3]
+                )
+            else:
+                picked_sl = None
+                for sl_cand in cur_slices:
+                    if np.any(sl_cand[0] == fi_c):
+                        picked_sl = sl_cand
+                        break
+                if picked_sl is not None:
+                    radial_ok = _em_slice_check_radial_inner_face(
+                        fi_c, r_cur, eps_r, dx_c, dy_c, picked_sl[0], picked_sl[1], picked_sl[2], picked_sl[3]
+                    )
+                else:
+                    if bvh is None:
+                        bvh = _TriangleBVH_em(v_u, f_u)
+                    p_c = pc_f[fi_c]
+                    d_c = dc_f[fi_c]
+                    p_in = p_c - eps_r * d_c
+                    p_axis = float(zc_f[fi_c]) * u_occ
+                    in_dir = p_axis - p_in
+                    radial_ok = True
+                    if float(np.linalg.norm(in_dir)) > 1e-9:
+                        hit_ids_in, hit_t_in = bvh.intersections(p_in, in_dir, mode="segment")
+                        if np.any((hit_ids_in != fi_c) & (hit_t_in > 1e-7) & (hit_t_in < 1.0 - 1e-7)):
+                            radial_ok = False
+                    if radial_ok:
+                        p_out = p_c + eps_r * d_c
+                        hit_ids_out, hit_t_out = bvh.intersections(p_out, d_c, mode="ray")
+                        valid_out = (hit_ids_out != fi_c) & (hit_t_out > 1e-7)
+                        if not np.any(valid_out) or not np.any((fn_unit[hit_ids_out[valid_out]] @ d_c) > 1e-3):
+                            radial_ok = False
+            if radial_ok:
+                inner_mask[fi_c] = True
+
+    # Trần hốc intaglio chỉ lan truyền từ biên TRÊN của inner_mask đã xác minh (không bao giờ ăn xuống viền đáy
+    # bờ dao knife-edge), phải kín trên (trúng mái), thông tới trục bên dưới và có vách bore + cameo bao ngoài.
     intaglio_roof_mask = np.zeros(n_faces, dtype=bool)
     if np.any(inner_mask) and adj_f1.size:
+        adj_to_inner_top = np.zeros(n_faces, dtype=bool)
+        for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
+            if bool(inner_mask[u_e]) == bool(inner_mask[w_e]):
+                continue
+            fi_in, fi_out = (u_e, w_e) if inner_mask[u_e] else (w_e, u_e)
+            row_in_e = f_u[fi_in]
+            row_out_set = {int(f_u[fi_out, 0]), int(f_u[fi_out, 1]), int(f_u[fi_out, 2])}
+            shared_z: List[float] = []
+            opp_z: Optional[float] = None
+            for vid_e in row_in_e.tolist():
+                if vid_e in row_out_set:
+                    shared_z.append(float(crown_z[vid_e]))
+                else:
+                    opp_z = float(crown_z[vid_e])
+            if len(shared_z) == 2 and opp_z is not None and opp_z < 0.5 * (shared_z[0] + shared_z[1]) - 1e-6:
+                adj_to_inner_top[fi_out] = True
+
         roof_cand = (~inner_mask) & (nr_f <= 1e-3) & (nz_f < -1e-3)
-        roof_seeds = roof_cand & adj_to_inner
+        roof_seeds = roof_cand & adj_to_inner_top
         if np.any(roof_seeds):
-            intaglio_roof_mask = roof_seeds.copy()
-            r_adj: List[List[int]] = [[] for _ in range(n_faces)]
+            # Chỉ kiểm BVH trên thành phần liên thông của roof_cand chạm roof_seeds
+            rc_adj: List[List[int]] = [[] for _ in range(n_faces)]
             for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
                 if roof_cand[u_e] and roof_cand[w_e]:
-                    r_adj[u_e].append(w_e)
-                    r_adj[w_e].append(u_e)
-            r_stack = np.flatnonzero(intaglio_roof_mask).tolist()
-            while r_stack:
-                cur = r_stack.pop()
-                for nb in r_adj[cur]:
-                    if not intaglio_roof_mask[nb]:
-                        intaglio_roof_mask[nb] = True
-                        r_stack.append(nb)
+                    rc_adj[u_e].append(w_e)
+                    rc_adj[w_e].append(u_e)
+            roof_reach = roof_seeds.copy()
+            rc_stk = np.flatnonzero(roof_reach).tolist()
+            while rc_stk:
+                cur_rc = rc_stk.pop()
+                for nb_rc in rc_adj[cur_rc]:
+                    if not roof_reach[nb_rc]:
+                        roof_reach[nb_rc] = True
+                        rc_stk.append(nb_rc)
 
-    # Phân loại CHỈ mặt nắp đáy / quạt đáy tâm trục / vành đáy intaglio thực sự (P1-1R):
-    # KHÔNG lan truyền vào vách cameo hướng ngoài (nr > 0 hoặc |nz| <= 0.85) và KHÔNG dùng trần z_margin + max_gap.
+            if bvh is None:
+                bvh = _TriangleBVH_em(v_u, f_u)
+            eps_z = min(1e-4, 1e-5 * mesh_scale)
+            roof_verified = np.zeros(n_faces, dtype=bool)
+            for fi_r in np.flatnonzero(roof_reach).tolist():
+                p_r = pc_f[fi_r]
+                p_below = p_r - eps_z * u_occ
+                p_axis_b = (float(zc_f[fi_r]) - eps_z) * u_occ
+                in_dir_r = p_axis_b - p_below
+                if float(np.linalg.norm(in_dir_r)) > 1e-9:
+                    h_in, t_in = bvh.intersections(p_below, in_dir_r, mode="segment")
+                    if np.any((h_in != fi_r) & (t_in > 1e-7) & (t_in < 1.0 - 1e-7)):
+                        continue
+                h_up, t_up = bvh.intersections(p_r + eps_z * u_occ, u_occ, mode="ray")
+                if not np.any((h_up != fi_r) & (t_up > 1e-7)):
+                    continue
+                if valid_dc[fi_r]:
+                    d_r = dc_f[fi_r]
+                    h_out, t_out = bvh.intersections(p_below, d_r, mode="ray")
+                    valid_ho = t_out > 1e-7
+                    if not np.any(valid_ho):
+                        continue
+                    ho_ids = h_out[valid_ho]
+                    ho_t = t_out[valid_ho]
+                    ho_dots = fn_unit[ho_ids] @ d_r
+                    near_ho = int(np.argmin(ho_t))
+                    t_near_ho = float(ho_t[near_ho])
+                    if float(ho_dots[near_ho]) >= -1e-3:
+                        continue
+                    if not np.any((ho_t > t_near_ho + 1e-5) & (ho_dots > 1e-3)):
+                        continue
+                roof_verified[fi_r] = True
+
+            v_seeds = roof_seeds & roof_verified
+            if np.any(v_seeds):
+                intaglio_roof_mask = v_seeds.copy()
+                r_stack = np.flatnonzero(intaglio_roof_mask).tolist()
+                while r_stack:
+                    cur = r_stack.pop()
+                    for nb in rc_adj[cur]:
+                        if roof_verified[nb] and not intaglio_roof_mask[nb]:
+                            intaglio_roof_mask[nb] = True
+                            r_stack.append(nb)
+
     inner_v_mask = np.zeros(v_u.shape[0], dtype=bool)
     if np.any(inner_mask):
         inner_v_mask[f_u[inner_mask]] = True
-    touches_inner_v = np.any(inner_v_mask[f_u], axis=1)
+    f_in_v = inner_v_mask[f_u]
+    has_in_and_out_v = np.any(f_in_v, axis=1) & np.any(~f_in_v, axis=1)
 
     flat_bottom_cap = (
         (~inner_mask)
@@ -3365,142 +5034,444 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         (~inner_mask)
         & (~intaglio_roof_mask)
         & (nz_f < -0.5)
-        & (r_min_f <= 1e-4)
+        & np.any((rf <= 1e-4) & (zf <= z_min_crown + 1e-4), axis=1)
+        & (z_hi_f <= margin_z_max + 1e-4)
     )
-    intaglio_bottom_annulus = (
-        (~inner_mask)
-        & (~intaglio_roof_mask)
-        & touches_inner_v
-        & (nz_f < -0.5)
-        & (nr_f <= 0.15)
-    )
-    bottom_cap_mask = flat_bottom_cap | axis_bottom_fan | intaglio_bottom_annulus
+    # P1-1: Loại vòng đáy ngang/lượn sóng nhiều vành (kể cả lưới lệch pha / chia lại) nối bore trong ra vách ngoài
+    # bằng tiêu chí phẳng kinh tuyến tại phương vị trung gian (nz_mid < -0.90, nr_mid <= 0.015), độ võng dây cung
+    # theo độ cong thực viền bore (bằng 0 trên viền phẳng/thẳng hàng nên giữ trọn vẹn bờ dao knife-edge 80-89.5°),
+    # và lan truyền BFS qua các vành đáy liền kề dừng tại mép vách cameo ngoài.
+    intaglio_bottom_annulus = np.zeros(n_faces, dtype=bool)
+    ann_pool = (~inner_mask) & (~intaglio_roof_mask) & (nz_f < -0.5) & np.any(~f_in_v, axis=1)
+    if np.any(ann_pool & has_in_and_out_v):
+        valid_dv = r_v > 1e-9
+        d_v = np.zeros_like(h_v)
+        d_v[valid_dv] = h_v[valid_dv] / r_v[valid_dv, None]
 
+        ann_support = _em_annulus_support_faces(
+            v_u, f_u, fn_unit, ann_pool, adj_f1, adj_f2, mesh_scale, area2, err_len
+        )
+        pool_idx = np.flatnonzero(ann_pool)
+        f_pool = ann_support[pool_idx]
+        all_vdv = np.all(valid_dv[f_pool], axis=1)
+        pool_idx = pool_idx[all_vdv]
+        f_pool = f_pool[all_vdv]
+
+        ann_flat = np.zeros(n_faces, dtype=bool)
+        if pool_idx.size > 0:
+            d0 = d_v[f_pool[:, 0]]
+            d1 = d_v[f_pool[:, 1]]
+            d2 = d_v[f_pool[:, 2]]
+            s01 = np.cross(d0, d1) @ u_occ
+            s12 = np.cross(d1, d2) @ u_occ
+            s20 = np.cross(d2, d0) @ u_occ
+            mid_score = np.column_stack((s20 * s01, s01 * s12, s12 * s20))
+            mid_col = np.argmax(mid_score, axis=1)
+            d_mid = np.where(
+                (mid_col == 0)[:, None],
+                d0,
+                np.where((mid_col == 1)[:, None], d1, d2),
+            )
+            nr_mid = np.einsum("ij,ij->i", fn_unit[pool_idx], d_mid)
+            nz_mid = nz_f[pool_idx]
+            nm_len = np.hypot(nr_mid, nz_mid)
+            safe_nm = np.maximum(nm_len, 1e-15)
+            flat_ok = (nm_len > 1e-12) & ((nz_mid / safe_nm) < -0.90) & ((nr_mid / safe_nm) <= 0.015)
+            ann_flat[pool_idx[flat_ok]] = True
+
+        flat_seeds = ann_flat & has_in_and_out_v
+        if np.any(flat_seeds):
+            # Tìm các mặt phẳng kinh tuyến kết nối tới hạt đáy bore (hỗ trợ vòng đáy 1..K vành chia lại)
+            ann_adj: List[List[int]] = [[] for _ in range(n_faces)]
+            if adj_f1.size:
+                for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
+                    if ann_flat[u_e] and ann_flat[w_e]:
+                        ann_adj[u_e].append(w_e)
+                        ann_adj[w_e].append(u_e)
+            reach_mask = flat_seeds.copy()
+            r_stk = np.flatnonzero(reach_mask).tolist()
+            while r_stk:
+                cur_f = r_stk.pop()
+                for nb_f in ann_adj[cur_f]:
+                    if not reach_mask[nb_f]:
+                        reach_mask[nb_f] = True
+                        r_stk.append(nb_f)
+
+            in_va, in_vb, in_vopp = _em_extract_boundary_edges_with_opp_idx(f_u[inner_mask])
+            in_ea = np.empty((0, 3), dtype=np.float64)
+            in_eb = np.empty((0, 3), dtype=np.float64)
+            in_edge_sag = np.empty(0, dtype=np.float64)
+            if in_va.size > 0:
+                in_evec = v_u[in_vb] - v_u[in_va]
+                in_oppv = v_u[in_vopp] - v_u[in_va]
+                in_el2 = np.einsum("ij,ij->i", in_evec, in_evec)
+                safe_in_el2 = np.maximum(in_el2, 1e-30)
+                in_alt = in_oppv - (np.einsum("ij,ij->i", in_oppv, in_evec) / safe_in_el2)[:, None] * in_evec
+                in_alt_len = np.linalg.norm(in_alt, axis=1)
+                in_low_keep = (in_el2 > 1e-24) & (in_alt_len > 1e-15) & ((in_alt @ u_occ) > 1e-3 * in_alt_len)
+                in_va = in_va[in_low_keep]
+                in_vb = in_vb[in_low_keep]
+                if in_va.size > 0:
+                    in_va, in_vb = _em_collapse_collinear_rim_edges(
+                        v_u, in_va, in_vb, max(1e-10 * mesh_scale, 4.0 * err_len)
+                    )
+                if in_va.size > 0:
+                    in_ea = v_u[in_va]
+                    in_eb = v_u[in_vb]
+                    rim_nbrs: Dict[int, List[int]] = {}
+                    for a_id, b_id in zip(in_va.tolist(), in_vb.tolist()):
+                        rim_nbrs.setdefault(a_id, []).append(b_id)
+                        rim_nbrs.setdefault(b_id, []).append(a_id)
+                    v_kdown: Dict[int, float] = {}
+                    for vid_r, nbrs_r in rim_nbrs.items():
+                        if len(nbrs_r) == 2 and nbrs_r[0] != nbrs_r[1]:
+                            u1, u2 = nbrs_r[0], nbrs_r[1]
+                            dh1 = h_v[vid_r] - h_v[u1]
+                            dh2 = h_v[u2] - h_v[vid_r]
+                            l1 = math.hypot(float(dh1[0]), float(dh1[1]), float(dh1[2]))
+                            l2 = math.hypot(float(dh2[0]), float(dh2[1]), float(dh2[2]))
+                            if l1 > 1e-9 and l2 > 1e-9:
+                                m1 = (float(crown_z[vid_r]) - float(crown_z[u1])) / l1
+                                m2 = (float(crown_z[u2]) - float(crown_z[vid_r])) / l2
+                                k_down = 2.0 * (m1 - m2) / (l1 + l2)
+                                if k_down > 0.0:
+                                    v_kdown[vid_r] = k_down
+                    in_edge_dh = h_v[in_vb] - h_v[in_va]
+                    in_edge_len2 = np.einsum("ij,ij->i", in_edge_dh, in_edge_dh)
+                    in_edge_sag = np.array(
+                        [
+                            0.125
+                            * float(in_edge_len2[k_e])
+                            * max(v_kdown.get(int(a_id), 0.0), v_kdown.get(int(b_id), 0.0))
+                            for k_e, (a_id, b_id) in enumerate(zip(in_va.tolist(), in_vb.tolist()))
+                        ],
+                        dtype=np.float64,
+                    )
+
+            reach_idx = np.flatnonzero(reach_mask)
+            support_v = np.unique(ann_support[reach_idx])
+            out_v_unique = support_v[~inner_v_mask[support_v]]
+            out_v_unique = out_v_unique[valid_dv[out_v_unique]]
+            out_rim_map: Dict[int, Tuple[float, float, bool, float]] = {}
+            if out_v_unique.size > 0 and in_ea.shape[0] > 0:
+                r_ir, z_ir, hit_ir, j_ir, s_ir = _em_ray_3d_segments_profile(
+                    d_v[out_v_unique], in_ea, in_eb, u_occ, pick="min_z", return_hit_seg=True
+                )
+                for k_u, vid_u in enumerate(out_v_unique.tolist()):
+                    if bool(hit_ir[k_u]):
+                        j_hit = int(j_ir[k_u])
+                        s_hit = float(s_ir[k_u])
+                        sag_u = 4.0 * s_hit * (1.0 - s_hit) * float(in_edge_sag[j_hit]) if j_hit >= 0 else 0.0
+                        out_rim_map[int(vid_u)] = (float(r_ir[k_u]), float(z_ir[k_u]), True, sag_u)
+                    else:
+                        out_rim_map[int(vid_u)] = (0.0, 0.0, False, 0.0)
+
+            ann_face_ok = np.zeros(n_faces, dtype=bool)
+            for fi_a in reach_idx.tolist():
+                row_v = ann_support[fi_a]
+                row_in = inner_v_mask[row_v]
+                in_vs = row_v[row_in].tolist()
+                out_vs = row_v[~row_in].tolist()
+                z_in_max_local = max(float(crown_z[vi_k]) for vi_k in in_vs) if in_vs else -math.inf
+                r_in_min_local = min(float(r_v[vi_k]) for vi_k in in_vs) if in_vs else math.inf
+                outer_ok = True
+                for vo_k in out_vs:
+                    r_ref, z_ref, hit_ref, sag_u = out_rim_map.get(int(vo_k), (0.0, 0.0, False, 0.0))
+                    r_vo = float(r_v[vo_k])
+                    z_vo = float(crown_z[vo_k])
+                    if hit_ref:
+                        dr_pos = r_vo - r_ref
+                        if dr_pos <= 1e-5:
+                            outer_ok = False
+                            break
+                        tol_z = min(0.015 * dr_pos, 1.5 * sag_u) + 1e-4
+                        if z_vo > z_ref + tol_z:
+                            outer_ok = False
+                            break
+                    elif in_vs:
+                        if r_vo <= r_in_min_local + 1e-5 or z_vo > z_in_max_local + 1e-4:
+                            outer_ok = False
+                            break
+                    else:
+                        outer_ok = False
+                        break
+                if outer_ok:
+                    ann_face_ok[fi_a] = True
+
+            ann_verified_seeds = ann_face_ok & has_in_and_out_v
+            if np.any(ann_verified_seeds):
+                intaglio_bottom_annulus = ann_verified_seeds.copy()
+                a_stk = np.flatnonzero(intaglio_bottom_annulus).tolist()
+                while a_stk:
+                    cur_a = a_stk.pop()
+                    for nb_a in ann_adj[cur_a]:
+                        if ann_face_ok[nb_a] and not intaglio_bottom_annulus[nb_a]:
+                            intaglio_bottom_annulus[nb_a] = True
+                            a_stk.append(nb_a)
+    bottom_cap_mask = flat_bottom_cap | axis_bottom_fan | intaglio_bottom_annulus
     top_cap_mask = (nz_f > 0.95) & (z_lo_f >= z_max_crown - 1e-5)
-    cameo_mask = (
-        (~inner_mask)
-        & (~intaglio_roof_mask)
-        & (~bottom_cap_mask)
-        & (~top_cap_mask)
-        & ((nr_f > 1e-3) | (nz_f < -1e-3))
-    )
+    cameo_mask = (~inner_mask) & (~intaglio_roof_mask) & (~bottom_cap_mask) & (~top_cap_mask)
     if not np.any(cameo_mask):
         raise CrownBottomError("Không tìm thấy mặt vách ngoài (cameo) hợp lệ trong lưới mão")
 
-    # Trích xuất đường viền cổ răng thực của vách ngoài cameo đã cắt tuyến tính chính xác trên z = 0 (P1-1 / P1-3R)
+    f_cameo = f_u[cameo_mask]
+
+    # 3. G03 & G04: Khe hở thích nghi margin 3D liên tục (1-Lipschitz bisection + RMS tích phân độ dài cung)
+    # đo chặt chẽ trên vách ngoài cameo (loại trừ nắp đáy phẳng, nắp nhai và lòng intaglio)
+    max_gap, rms_gap, n_margin_samples = _em_continuous_margin_gap(v_u, f_cameo, m_rel, max_gap_thr)
+
+    # 4. G02: Đường viền cổ răng cameo cắt tuyến tính trên z = 0 + đối chiếu nhánh liên thông trên mặt cắt đa nhánh
+    m_h_all = m_rel - margin_z[:, None] * u_occ[None, :]
+    r_m_min_global = float(np.min(np.linalg.norm(m_h_all, axis=1)))
     cameo_f_above0 = f_u[cameo_mask & (z_hi_f > 1e-6)]
-    rim_a, rim_b = _em_extract_cervical_rim_above_z0(v_u, cameo_f_above0, u_occ)
-    # Chỉ giữ đoạn biên ở phần cổ thấp hơn mặt phẳng cắt trên; nếu lưới đi xuống z < 0 thì kẹp nền về z = 0
-    def _lookup_cervical_base(dirs_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    rim_a, rim_b = _em_extract_cervical_rim_above_z0(
+        v_u, cameo_f_above0, u_occ, z_max_exclude=z_max_crown
+    )
+    # Dựng chỉ mục 360 cung phương vị (1°/ô, bảo toàn 100% mọi mặt giao nửa mặt phẳng Pi(d_hat)) cho lát cắt đa nhánh nhanh
+    n_az_bins = 360
+    v_th = np.arctan2(vy_2d, vx_2d)
+    az_bins: List[List[int]] = [[] for _ in range(n_az_bins)]
+    az_wide: List[int] = []
+    f_r_all = r_v[f_cameo]
+    f_th_all = v_th[f_cameo]
+    bin_scale = float(n_az_bins) / (2.0 * math.pi)
+    for loc_fi in range(int(f_cameo.shape[0])):
+        r0, r1, r2 = float(f_r_all[loc_fi, 0]), float(f_r_all[loc_fi, 1]), float(f_r_all[loc_fi, 2])
+        if min(r0, r1, r2) <= 1e-5:
+            az_wide.append(loc_fi)
+            continue
+        t0 = float(f_th_all[loc_fi, 0])
+        t1 = float(f_th_all[loc_fi, 1])
+        t2 = float(f_th_all[loc_fi, 2])
+        d1 = (t1 - t0 + math.pi) % (2.0 * math.pi) - math.pi
+        d2 = (t2 - t0 + math.pi) % (2.0 * math.pi) - math.pi
+        t_lo = t0 + min(0.0, d1, d2)
+        t_hi = t0 + max(0.0, d1, d2)
+        if (t_hi - t_lo) >= 0.49 * math.pi:
+            az_wide.append(loc_fi)
+            continue
+        b0 = int(math.floor((t_lo - 1e-3 + math.pi) * bin_scale))
+        b1 = int(math.floor((t_hi + 1e-3 + math.pi) * bin_scale))
+        for b in range(b0, b1 + 1):
+            az_bins[b % n_az_bins].append(loc_fi)
+    az_bin_arrs = [
+        f_cameo[np.asarray(az_bins[b] + az_wide, dtype=np.int64)]
+        if (az_bins[b] or az_wide)
+        else np.empty((0, 3), dtype=np.int64)
+        for b in range(n_az_bins)
+    ]
+
+    plane_eps = max(1e-11, 1e-11 * mesh_scale)
+    branch_tol = max(1e-4, 1e-4 * mesh_scale)
+    slice_buckets: Dict[int, List[Tuple[np.ndarray, np.ndarray, List[List[int]], np.ndarray]]] = {}
+
+    def _get_cached_slice(d_hat: np.ndarray) -> Tuple[np.ndarray, List[List[int]], np.ndarray]:
+        ang = math.atan2(float(d_hat @ e2_p), float(d_hat @ e1_p))
+        bkey = int(round(ang * 1e6))
+        for bk in (bkey - 1, bkey, bkey + 1):
+            for c_d, c_segs, c_comps, c_scomp in slice_buckets.get(bk, ()):
+                if float(np.dot(c_d, d_hat)) >= 1.0 - 1e-12:
+                    return c_segs, c_comps, c_scomp
+        az_b = int(math.floor((ang + math.pi) * bin_scale)) % n_az_bins
+        segs = _em_slice_cameo_halfplane(v_u, az_bin_arrs[az_b], u_occ, d_hat, plane_eps)
+        comps, scomp = _em_group_2d_segments(segs, tol=1e-5)
+        slice_buckets.setdefault(bkey, []).append((d_hat.copy(), segs, comps, scomp))
+        return segs, comps, scomp
+
+    def _lookup_cervical_base_pts(pts_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        nq = int(pts_q.shape[0])
+        if nq == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        qz = pts_q @ u_occ
+        qh = pts_q - qz[:, None] * u_occ[None, :]
+        qr = np.linalg.norm(qh, axis=1)
+        valid_q = qr > 1e-9
+        rb_out = np.full(nq, r_m_min_global, dtype=np.float64)
+        zb_out = np.full(nq, max(collar_min, 0.0), dtype=np.float64)
+        if not np.any(valid_q):
+            return rb_out, zb_out
+
+        v_idx = np.flatnonzero(valid_q)
+        dirs_q = qh[v_idx] / qr[v_idx, None]
         if rim_a.shape[0] > 0:
-            rb, zb, hit = _em_ray_3d_segments_profile(dirs_q, rim_a, rim_b, u_occ, pick="min_z")
+            rb_h, zb_h, hit_h, multi_h = _em_ray_3d_segments_profile(
+                dirs_q, rim_a, rim_b, u_occ, pick="min_z", detect_multi=True
+            )
         else:
-            rb = np.zeros(dirs_q.shape[0], dtype=np.float64)
-            zb = np.zeros(dirs_q.shape[0], dtype=np.float64)
-            hit = np.zeros(dirs_q.shape[0], dtype=bool)
-        if not np.all(hit):
-            miss = ~hit
-            rm_fb, zm_fb = _em_ray_margin_profile_with_fallback(dirs_q[miss], m_rel, u_occ)
-            rb[miss] = rm_fb
-            zb[miss] = zm_fb
-        # Với lưới thực kéo xuống dưới mặt phẳng platform (z < 0), quy mốc cao độ về z = 0
-        zb = np.maximum(zb, 0.0)
-        return rb, zb
+            rb_h = np.zeros(v_idx.size, dtype=np.float64)
+            zb_h = np.zeros(v_idx.size, dtype=np.float64)
+            hit_h = np.zeros(v_idx.size, dtype=bool)
+            multi_h = np.zeros(v_idx.size, dtype=bool)
 
+        miss_h = ~hit_h
+        if np.any(miss_h):
+            rm_fb, zm_fb = _em_ray_margin_profile_with_fallback(dirs_q[miss_h], m_rel, u_occ)
+            rb_h[miss_h] = rm_fb
+            zb_h[miss_h] = zm_fb
+
+        if np.any(multi_h):
+            for loc_i in np.flatnonzero(multi_h).tolist():
+                gi = int(v_idx[loc_i])
+                d_hat = dirs_q[loc_i]
+                segs_s, comps_s, scomp_s = _get_cached_slice(d_hat)
+                if (
+                    segs_s.shape[0] > 0
+                    and float(np.min(_em_pt_seg_dist_2d(float(qr[gi]), float(qz[gi]), segs_s))) <= branch_tol
+                ):
+                    r_res, z_res = _em_resolve_branch_base_for_point(
+                        float(qr[gi]), float(qz[gi]), segs_s, comps_s, scomp_s, branch_tol
+                    )
+                else:
+                    # Đỉnh tiếp tuyến (silhouette/tip) chỉ chạm mặt phẳng Pi(d_hat) tại 1 điểm: dò hai phía ±1e-5 rad
+                    n_p = np.cross(u_occ, d_hat)
+                    n_len = math.hypot(float(n_p[0]), float(n_p[1]), float(n_p[2]))
+                    if n_len <= 1e-12:
+                        raise CrownBottomError("Không dựng được pháp tuyến mặt cắt phương vị đa nhánh")
+                    n_p = n_p / n_len
+                    cand_res: List[Tuple[float, float]] = []
+                    p_gi = pts_q[gi]
+                    for sgn in (1.0, -1.0):
+                        d_p = d_hat + sgn * 1e-5 * n_p
+                        d_p = d_p / math.hypot(float(d_p[0]), float(d_p[1]), float(d_p[2]))
+                        rq_p = float(p_gi @ d_p)
+                        segs_p, comps_p, scomp_p = _get_cached_slice(d_p)
+                        if (
+                            segs_p.shape[0] > 0
+                            and float(np.min(_em_pt_seg_dist_2d(rq_p, float(qz[gi]), segs_p))) <= branch_tol
+                        ):
+                            cand_res.append(
+                                _em_resolve_branch_base_for_point(
+                                    rq_p, float(qz[gi]), segs_p, comps_p, scomp_p, branch_tol
+                                )
+                            )
+                    if not cand_res:
+                        raise CrownBottomError("Không khớp được điểm vách ngoài với nhánh mặt cắt phương vị đa nhánh")
+                    if len(cand_res) == 2:
+                        if abs(cand_res[0][0] - cand_res[1][0]) > 1e-3 or abs(cand_res[0][1] - cand_res[1][1]) > 1e-3:
+                            raise CrownBottomError("Điểm tiếp tuyến đa nhánh có hai nhánh cổ răng xung đột")
+                        r_res = 0.5 * (cand_res[0][0] + cand_res[1][0])
+                        z_res = 0.5 * (cand_res[0][1] + cand_res[1][1])
+                    else:
+                        r_res, z_res = cand_res[0]
+                rb_h[loc_i] = r_res
+                zb_h[loc_i] = z_res
+
+        rb_out[v_idx] = rb_h
+        zb_out[v_idx] = np.maximum(zb_h, 0.0)
+        return rb_out, zb_out
+
+    # 5. G07: Cắt tam giác cameo chính xác theo cao độ cục bộ h = z - z_base(v) trong [0, zone_h] & trọng số theo diện tích cắt thực
     cameo_idx = np.flatnonzero(cameo_mask)
-    rb_c = np.zeros(cameo_idx.size, dtype=np.float64)
-    zb_c = np.zeros(cameo_idx.size, dtype=np.float64)
-    dc_c = dc_f[cameo_idx]
-    vdc_c = valid_dc[cameo_idx]
-    if np.any(vdc_c):
-        rb_v, zb_v = _lookup_cervical_base(dc_c[vdc_c])
-        rb_c[vdc_c] = rb_v
-        zb_c[vdc_c] = zb_v
-    if np.any(~vdc_c):
-        rb_c[~vdc_c] = r_m_f[cameo_idx[~vdc_c]]
-        zb_c[~vdc_c] = np.maximum(z_m_f[cameo_idx[~vdc_c]], 0.0)
-
-    zlo_c = z_lo_f[cameo_idx]
-    zhi_c = z_hi_f[cameo_idx]
-    zc_c = zc_f[cameo_idx]
-    ztop_c = zb_c + zone_h
-
-    # Kiểm định lưới cameo thực sự giao vùng emergence (chặn mão lơ lửng hoàn toàn trên margin + zone_h)
-    if float(np.min(zlo_c)) >= max(zone_h, margin_z_max + zone_h) - dz_min:
+    if float(np.min(z_lo_f[cameo_idx])) >= max(zone_h, margin_z_max + zone_h) - dz_min:
         raise CrownBottomError("Vách ngoài mão không đi qua vùng emergence profile")
 
-    is_horiz_c = (zhi_c - zlo_c) <= 1e-6
-    in_zone_c = (
-        ((~is_horiz_c) & (zlo_c < ztop_c - 1e-6) & (zhi_c > zb_c + 1e-6))
-        | (is_horiz_c & (zc_c >= zb_c + 1e-6) & (zc_c <= ztop_c + 1e-6))
-    )
-    if not np.any(in_zone_c):
+    cameo_vids, cameo_f_local = np.unique(f_cameo.ravel(), return_inverse=True)
+    cameo_f_local = cameo_f_local.reshape(-1, 3)
+    _, zb_cv = _lookup_cervical_base_pts(v_u[cameo_vids])
+    hv_cv = crown_z[cameo_vids] - zb_cv
+
+    hf_c = hv_cv[cameo_f_local]  # (K, 3)
+    h_lo_c = hf_c.min(axis=1)
+    h_hi_c = hf_c.max(axis=1)
+    zlo_c = z_lo_f[cameo_idx]
+    zhi_c = z_hi_f[cameo_idx]
+    is_horiz_c = ((zhi_c - zlo_c) <= 1e-6) & ((h_hi_c - h_lo_c) <= 1e-6)
+    h_mid_c = hf_c.mean(axis=1)
+
+    clipped_areas = np.zeros(cameo_idx.size, dtype=np.float64)
+    active_c = np.zeros(cameo_idx.size, dtype=bool)
+    secant_pts_parts: List[np.ndarray] = []
+
+    # (i) Gờ ngang: hoạt động nếu nằm trong (1e-6, zone_h + 1e-6]
+    horiz_act = is_horiz_c & (h_mid_c >= 1e-6) & (h_mid_c <= zone_h + 1e-6)
+    if np.any(horiz_act):
+        active_c[horiz_act] = True
+        clipped_areas[horiz_act] = tri_area[cameo_idx[horiz_act]]
+
+    # (ii) Tam giác nghiêng/đứng nằm trọn trong [0, zone_h]
+    full_in = (~is_horiz_c) & (h_lo_c >= -1e-12) & (h_hi_c <= zone_h + 1e-12)
+    if np.any(full_in):
+        active_c[full_in] = True
+        clipped_areas[full_in] = tri_area[cameo_idx[full_in]]
+        fi_vids = np.unique(f_cameo[full_in].ravel())
+        if fi_vids.size:
+            secant_pts_parts.append(v_u[fi_vids])
+
+    # (iii) Tam giác vắt qua h = 0 hoặc h = zone_h: cắt đa giác 3D Sutherland-Hodgman & tính diện tích cắt thực
+    straddle_c = (~is_horiz_c) & (~full_in) & (h_hi_c > 1e-12) & (h_lo_c < zone_h - 1e-12)
+    clipped_verts_list: List[np.ndarray] = []
+    if np.any(straddle_c):
+        for loc_k in np.flatnonzero(straddle_c).tolist():
+            f_row = f_cameo[loc_k]
+            pts_t = [v_u[int(f_row[0])], v_u[int(f_row[1])], v_u[int(f_row[2])]]
+            vals_t = [float(hf_c[loc_k, 0]), float(hf_c[loc_k, 1]), float(hf_c[loc_k, 2])]
+            pts_t, vals_t = _em_clip_poly_scalar(pts_t, vals_t, 0.0, keep_ge=True)
+            if len(pts_t) < 3:
+                continue
+            pts_t, vals_t = _em_clip_poly_scalar(pts_t, vals_t, zone_h, keep_ge=False)
+            if len(pts_t) < 3:
+                continue
+            p_base = pts_t[0]
+            area_poly = 0.0
+            for pk in range(1, len(pts_t) - 1):
+                cr = np.cross(pts_t[pk] - p_base, pts_t[pk + 1] - p_base)
+                area_poly += 0.5 * math.hypot(float(cr[0]), float(cr[1]), float(cr[2]))
+            a_tol = max(1e-12, 1e-9 * float(tri_area[cameo_idx[loc_k]]))
+            if area_poly > a_tol:
+                active_c[loc_k] = True
+                clipped_areas[loc_k] = area_poly
+                clipped_verts_list.extend(pts_t)
+
+    if not np.any(active_c):
         raise CrownBottomError("Không có mặt vách ngoài (cameo) trong vùng emergence profile")
 
-    act_faces = cameo_idx[in_zone_c]
-    act_zb = zb_c[in_zone_c]
-    act_ztop = ztop_c[in_zone_c]
-    act_zlo = zlo_c[in_zone_c]
-    act_zhi = zhi_c[in_zone_c]
-    act_is_h = is_horiz_c[in_zone_c]
+    act_faces = cameo_idx[active_c]
+    face_w = clipped_areas[active_c]
+    total_w = _em_safe_fsum(face_w)
+    if total_w <= 1e-12:
+        raise CrownBottomError("Diện tích vách ngoài cameo trong vùng emergence suy biến ~0")
 
-    # (A) Góc dốc / bậc thềm cục bộ trên từng mặt cameo hoạt động (P1-2: bắt gờ ngang 90°, bậc cổ 55° và vách lõm + 70°)
+    # (A) Góc dốc / bậc thềm cục bộ trên từng mặt cameo hoạt động (kể cả vách lõm/reentrant & gờ ngang 90°)
     act_nz = nz_f[act_faces]
     act_nh = nh_norm_f[act_faces]
     theta_face = np.where(act_nz < 0.0, np.degrees(np.arctan2(-act_nz, act_nh)), 0.0)
     if not np.all(np.isfinite(theta_face)):
         raise CrownBottomError("Góc dốc vách ngoài cameo không hữu hạn")
 
-    span_z = np.where(act_is_h, 1.0, np.maximum(act_zhi - act_zlo, 1e-12))
-    ov_z = np.where(act_is_h, 1.0, np.maximum(0.0, np.minimum(act_zhi, act_ztop) - np.maximum(act_zlo, act_zb)) / span_z)
-    face_w = tri_area[act_faces] * ov_z
-    total_w = _em_safe_fsum(face_w)
-    if total_w <= 1e-12:
-        raise CrownBottomError("Diện tích vách ngoài cameo trong vùng emergence suy biến ~0")
-
     mean_angle = _em_safe_fsum(face_w * theta_face) / total_w
     max_angle = float(np.max(theta_face))
     n_em_samples = int(act_faces.size)
 
-    # (B) Góc cát tuyến theo phương vị từ đường viền cổ thực (r_base(d_hat), z_base(d_hat)) trên đỉnh & giao điểm biên trên vùng emergence
-    act_f_sub = f_u[act_faces]
-    act_vids = np.unique(act_f_sub.ravel())
-    sample_pts_list: List[np.ndarray] = [v_u[act_vids]]
+    # (B) Góc cát tuyến theo phương vị trên đỉnh hoạt động & đỉnh đa giác đã cắt (khớp nhánh G02)
+    if np.any(horiz_act):
+        hz_vids = np.unique(f_cameo[horiz_act].ravel())
+        if hz_vids.size:
+            secant_pts_parts.append(v_u[hz_vids])
+    if clipped_verts_list:
+        secant_pts_parts.append(np.asarray(clipped_verts_list, dtype=np.float64))
 
-    # Bổ sung giao điểm cạnh với trần vùng emergence z = z_top_local (đảm bảo chính xác cả lưới 2 vòng thô)
-    for c_a, c_b in ((0, 1), (1, 2), (2, 0)):
-        ia = act_f_sub[:, c_a]
-        ib = act_f_sub[:, c_b]
-        za_e = crown_z[ia]
-        zb_e = crown_z[ib]
-        cross = ((za_e < act_ztop) & (zb_e > act_ztop)) | ((zb_e < act_ztop) & (za_e > act_ztop))
-        if np.any(cross):
-            de = zb_e[cross] - za_e[cross]
-            te = np.clip((act_ztop[cross] - za_e[cross]) / de, 0.0, 1.0)
-            va_e = v_u[ia[cross]]
-            sample_pts_list.append(va_e + te[:, None] * (v_u[ib[cross]] - va_e))
-
-    sample_pts = np.vstack(sample_pts_list)
-    sp_z = sample_pts @ u_occ
-    sp_h = sample_pts - sp_z[:, None] * u_occ[None, :]
-    sp_r = np.linalg.norm(sp_h, axis=1)
-    valid_sp = sp_r > 1e-9
-    if np.any(valid_sp):
-        sp_z_v = sp_z[valid_sp]
-        sp_r_v = sp_r[valid_sp]
-        sp_d_v = sp_h[valid_sp] / sp_r_v[:, None]
-        rb_sp, zb_sp = _lookup_cervical_base(sp_d_v)
-        dz_sp = sp_z_v - zb_sp
-        keep_sp = (dz_sp >= dz_min) & (dz_sp <= zone_h + 1e-6)
-        if np.any(keep_sp):
-            dr_sp = np.maximum(sp_r_v[keep_sp] - rb_sp[keep_sp], 0.0)
-            ang_sp = np.degrees(np.arctan2(dr_sp, dz_sp[keep_sp]))
-            if not np.all(np.isfinite(ang_sp)):
-                raise CrownBottomError("Góc cát tuyến emergence không hữu hạn")
-            sec_max = float(np.max(ang_sp))
-            if sec_max > max_angle:
-                max_angle = sec_max
-            n_em_samples += int(ang_sp.size)
+    if secant_pts_parts:
+        sample_pts = np.vstack(secant_pts_parts)
+        sp_z = sample_pts @ u_occ
+        sp_h = sample_pts - sp_z[:, None] * u_occ[None, :]
+        sp_r = np.linalg.norm(sp_h, axis=1)
+        valid_sp = sp_r > 1e-9
+        if np.any(valid_sp):
+            pts_v = sample_pts[valid_sp]
+            sp_z_v = sp_z[valid_sp]
+            sp_r_v = sp_r[valid_sp]
+            rb_sp, zb_sp = _lookup_cervical_base_pts(pts_v)
+            dz_sp = sp_z_v - zb_sp
+            keep_sp = (dz_sp >= dz_min) & (dz_sp <= zone_h + 1e-6)
+            if np.any(keep_sp):
+                dr_sp = np.maximum(sp_r_v[keep_sp] - rb_sp[keep_sp], 0.0)
+                ang_sp = np.degrees(np.arctan2(dr_sp, dz_sp[keep_sp]))
+                if not np.all(np.isfinite(ang_sp)):
+                    raise CrownBottomError("Góc cát tuyến emergence không hữu hạn")
+                sec_max = float(np.max(ang_sp))
+                if sec_max > max_angle:
+                    max_angle = sec_max
+                n_em_samples += int(ang_sp.size)
 
     if n_em_samples < 3:
         raise CrownBottomError("Không đủ mẫu hình học trong vùng emergence để đo góc")
@@ -3511,14 +5482,18 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     max_angle = min(90.0, max(0.0, max_angle))
     mean_angle = min(max_angle, max(0.0, mean_angle))
 
-    reasons: List[str] = []
-    if max_angle > max_em_thr:
-        reasons.append("emergence_angle_exceeds_max")
-    if max_gap > max_gap_thr:
-        reasons.append("margin_gap_exceeds_max")
-    if cervical_collar_h < min_collar_thr:
-        reasons.append("cervical_collar_height_below_min")
-    passed = len(reasons) == 0
+    # G08: Quyết định ngưỡng dùng chung có biên sai số tiến từ thang tọa độ gốc
+    reasons_tuple, passed, status_str = _em_eval_emergence_decision(
+        max_em=max_angle,
+        max_em_thr=max_em_thr,
+        max_gap=max_gap,
+        max_gap_thr=max_gap_thr,
+        collar_h=cervical_collar_h,
+        min_collar_thr=min_collar_thr,
+        err_em=err_angle,
+        err_gap=err_len,
+        err_collar=err_len,
+    )
 
     return EmergenceProfileQC(
         crown_id=cid,
@@ -3531,11 +5506,11 @@ def evaluate_crown_emergence_profile_and_margin_fit(
         cervical_collar_height_mm_measured=float(cervical_collar_h),
         min_cervical_collar_height_mm_threshold=float(min_collar_thr),
         emergence_zone_height_mm=float(zone_h),
-        n_margin_samples=int(len(dense_margin)),
+        n_margin_samples=int(n_margin_samples),
         n_emergence_samples=int(n_em_samples),
-        status="PASS" if passed else "FAIL",
+        status=status_str,
         passed=bool(passed),
-        failure_reasons=tuple(reasons),
+        failure_reasons=reasons_tuple,
         measurement_label="ESTIMATED",
         review_status="draft_ai",
         requires_doctor_confirmation=True,

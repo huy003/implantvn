@@ -36,7 +36,7 @@ from ivn.occlusal_plane_symmetry_qc import (
     OcclusalPlaneSymmetryThresholds,
     VALID_ADULT_FDI_TEETH,
     VALID_ARCH_SIDES,
-    _has_glued_f06,
+    _check_identifier_markers,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
@@ -46,9 +46,14 @@ from ivn.phi_f06_guard import (
     validate_strict_dataclass_dict,
 )
 from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
     Artifact as _ORIG_ARTIFACT,
     ReviewGraph as _ORIG_REVIEW_GRAPH,
     _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+    _REQUIRED_CREATE_EVENT_KEYS,
+    _REQUIRED_EVENT_KEYS,
+    _REQUIRED_LOG_KEYS,
+    _RESERVED_NOTE_RE,
 )
 
 __all__ = [
@@ -75,11 +80,23 @@ _RG_FIELD_TYPES = {
     "_version_bump_ns": dict,
     "_graph_nonce": str,
 }
-_ORIG_RG_NAMESPACES = {
-    base: dict(vars(base))
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
-    for base in cls.__mro__
-}
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ORIG_ARTIFACT))
+_REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
+
+
+def _storage_layout(cls):
+    # Snapshot every user-defined entry, including None and non-descriptors.
+    # PythonSlicer 3.9 has a native list.__getattribute__.
+    mro = cls.__mro__
+    entries = tuple(
+        (base, dict(vars(base))) for base in mro if base is not object and base is not list
+    )
+    return cls, mro, entries
+
+
+_REVIEW_LAYOUTS = tuple(
+    _storage_layout(cls) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_ARTIFACT, _ORIG_AUDIT_LOG_LIST)
+)
 
 _CranialReferenceFrameSpec = CranialReferenceFrameSpec
 _ArchLandmarkPointSpec = ArchLandmarkPointSpec
@@ -142,8 +159,7 @@ def _guard_id(value: object, field_name: str) -> str:
             max_len=128,
             allow_iso_utc=False,
         )
-        if _has_glued_f06(clean):
-            raise OcclusalPlaneSymmetryStepError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+        _check_identifier_markers(clean, field_name)
         return clean
     except _PhiF06GuardError as exc:
         raise OcclusalPlaneSymmetryStepError(str(exc)) from None
@@ -358,21 +374,18 @@ def _independent_recompute(
             raise OcclusalPlaneSymmetryStepError("landmarks: NONFINITE_CENTERED_COORDS")
         _u, svals, vt = np.linalg.svd(centered, full_matrices=False)
         s0, s1, s2 = map(float, svals)
-        # A repeated smallest singular value has no unique TLS normal. Both
-        # unit-normal projections must also define a direction before atan2.
+        # The TLS normal must be unique. A resolved superior component fixes
+        # its sign and bounds both projected lengths away from zero.
         if (
             all(math.isfinite(v) for v in (s0, s1, s2))
             and s0 > _MIN_PLANE_SPAN_MM
             and s1 > _MIN_PLANE_SPAN_MM * max(1.0, s0)
             and s1 - s2 > _GEOMETRY_EPS * max(1.0, s0)
-            and math.hypot(vt[2, 0], vt[2, 2]) > _GEOMETRY_EPS
-            and math.hypot(vt[2, 1], vt[2, 2]) > _GEOMETRY_EPS
+            and abs(vt[2, 2]) > _GEOMETRY_EPS
         ):
             plane_valid = True
             n_las = vt[2].astype(np.float64)
             if n_las[2] < 0.0:
-                n_las = -n_las
-            elif n_las[2] == 0.0 and (n_las[0] < 0.0 or (n_las[0] == 0.0 and n_las[1] < 0.0)):
                 n_las = -n_las
             n_l, n_a, n_s = _safe_unit3((float(n_las[0]), float(n_las[1]), float(n_las[2])), "plane_normal")
             normal_lps = _safe_unit3(
@@ -818,42 +831,157 @@ def _verify_and_serialize_case(qc_result: object, case_idx: int) -> Tuple[Dict[s
     return row, reasons
 
 
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_MRO")
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (
+                any(type(k) is not str for k in namespace)
+                or namespace.keys() != originals.keys()
+                or any(namespace[k] is not v for k, v in originals.items())
+                or (cls is _ORIG_AUDIT_LOG_LIST and any(
+                    k in namespace for k in ("_owner", "__iter__", "__len__")
+                ))
+            ):
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_CLASS_LAYOUT")
+
+
+def _plain_dict(value: object) -> bool:
+    # Even key-set equality can invoke an untrusted str subclass's __eq__.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _check_review_metadata(raw: dict) -> None:
+    nonce = raw["_graph_nonce"]
+    bumps = raw["_version_bump_ns"]
+    if (
+        len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
+        or not _plain_dict(bumps)
+        or any(type(ns) is not int or ns < 0 for ns in bumps.values())
+        or any(type(seal) is not str for seal in raw["_retired_decision_seals"])
+    ):
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_METADATA")
+
+    # A decision chain key is a tuple of (artifact ID, version) pairs.
+    for chain, record in raw["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1
+            ):
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_BINDING")
+        scope = record.get("approved_scope")
+        if (
+            record.keys() != {"full_payload_digest", "approved_scope", "locked", "locked_at_ns",
+                              "pre_approval", "decision_aids", "seals"}
+            or type(record["full_payload_digest"]) is not str
+            or type(record["locked"]) is not bool or type(record["pre_approval"]) is not bool
+            or type(record["locked_at_ns"]) is not int or record["locked_at_ns"] < 0
+            or (scope is not None and (type(scope) is not tuple or any(type(s) is not str for s in scope)))
+            or any(type(record[k]) is not set or any(type(s) is not str for s in record[k])
+                   for k in ("decision_aids", "seals"))
+        ):
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_BINDING")
+
+
+def _review_artifact_states(artifacts: dict, specs: dict) -> dict:
+    if not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys():
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_KEYS")
+    current = {}
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_ARTIFACT")
+        state = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(state) or state.keys() != _ARTIFACT_FIELDS:
+            raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_ARTIFACT")
+        spec, deps = specs[aid], state["depends_on"]
+        if (
+            type(state["id"]) is not str or state["id"] != aid or not aid
+            or type(state["kind"]) is not str or not state["kind"]
+            or type(state["version"]) is not int or state["version"] < 1
+            or type(state["state"]) is not str or state["state"] not in _REVIEW_STATES
+            or type(deps) is not list or any(type(d) is not str for d in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+            or spec != (state["kind"], tuple(deps))
+        ):
+            raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_ARTIFACT")
+        current[aid] = (state["version"], state["state"])
+    return current
+
+
+def _check_review_records(events: list, log: list, specs: dict, current: dict) -> None:
+    if list.__len__(log) != list.__len__(events):
+        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_LOG_LENGTH")
+    seen = {}
+    for event, entry in zip(list.__iter__(events), list.__iter__(log)):
+        if not _plain_dict(event) or not _plain_dict(entry):
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        op = event.get("op")
+        if type(op) is not str or op not in ("create", "transition", "new_version", "cascade_superseded", "manual"):
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        keys = _REQUIRED_CREATE_EVENT_KEYS if op == "create" else _REQUIRED_EVENT_KEYS
+        if event.keys() != keys or entry.keys() != _REQUIRED_LOG_KEYS:
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        for key in _REQUIRED_LOG_KEYS:
+            value = event[key]
+            if type(value) is not str and not (key == "from" and value is None):
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+            # The public log escapes reserved clinician notes.
+            if key == "note" and op == "transition" and _RESERVED_NOTE_RE.fullmatch(value):
+                value = f"clinician_note: {value}"
+            if type(entry[key]) is not type(value) or entry[key] != value:
+                raise OcclusalPlaneSymmetryStepError("review_graph: LOG_EVENT_MISMATCH")
+        aid, version = event["artifact"], event["version"]
+        if aid not in specs or type(version) is not int or version < 1 or event["to"] not in _REVIEW_STATES:
+            raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        if op == "create":
+            deps = event["depends_on"]
+            if (
+                aid in seen or event["from"] is not None or event["to"] != "draft_ai"
+                or type(event["kind"]) is not str or (type(deps) is not tuple and type(deps) is not list)
+                or any(type(d) is not str or d not in seen for d in deps)
+                or (event["kind"], tuple(deps)) != specs[aid]
+            ):
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        else:
+            prior_version = version - 1 if op == "new_version" else version
+            if seen.get(aid) != (prior_version, event["from"]):
+                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_RECORD")
+        seen[aid] = (version, event["to"])
+    if seen != current:
+        raise OcclusalPlaneSymmetryStepError("review_graph: ARTIFACT_EVENT_MISMATCH")
+
+
 def _validate_review_graph(graph: object) -> None:
     """Read #134 instance storage only, without invoking untrusted getters."""
     if type(graph) is not _ORIG_REVIEW_GRAPH:
         raise OcclusalPlaneSymmetryStepError("review_graph: MUST_BE_REVIEW_GRAPH_OR_NONE")
-    if type(_ORIG_RG_LOG_PROP) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+    if type(_ORIG_RG_LOG_PROP) is not property:
         raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_LOG_PROPERTY")
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
-        for base in cls.__mro__:
-            original = _ORIG_RG_NAMESPACES.get(base)
-            if original is None:
-                raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_MRO")
-            for name, value in vars(base).items():
-                if original.get(name) is not value and any(
-                    hasattr(type(value), hook) for hook in ("__get__", "__set__", "__delete__")
-                ):
-                    raise OcclusalPlaneSymmetryStepError("review_graph: INJECTED_DESCRIPTOR")
-
+    _check_review_layouts()
     raw = object.__getattribute__(graph, "__dict__")
-    if type(raw) is not dict or not all(type(k) is str for k in raw):
-        raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_KEYS")
-    artifacts = raw.get("a")
-    if type(artifacts) is not dict or not all(type(k) is str for k in artifacts):
-        raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_KEYS")
-    if raw.keys() != _RG_FIELD_TYPES.keys() or any(
-        type(raw[key]) is not expected for key, expected in _RG_FIELD_TYPES.items()
+    if (
+        not _plain_dict(raw) or raw.keys() != _RG_FIELD_TYPES.keys()
+        or any(type(raw[k]) is not expected for k, expected in _RG_FIELD_TYPES.items())
     ):
         raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_FIELDS")
-    log_raw = object.__getattribute__(raw["_log_entries"], "__dict__")
+    log = raw["_log_entries"]
+    log_raw = object.__getattribute__(log, "__dict__")
     if (
-        type(log_raw) is not dict
-        or not all(type(k) is str for k in log_raw)
-        or log_raw.get("_owner") is not graph
+        not _plain_dict(log_raw) or set(log_raw.keys()) != {"_owner"}
+        or log_raw["_owner"] is not graph
     ):
         raise OcclusalPlaneSymmetryStepError("review_graph: INVALID_LOG_OWNER")
-    if any(type(artifact) is not _ORIG_ARTIFACT for artifact in artifacts.values()):
-        raise OcclusalPlaneSymmetryStepError("review_graph.a: INVALID_ARTIFACT")
+    _check_review_metadata(raw)
+    specs = raw["_artifact_specs"]
+    current = _review_artifact_states(raw["a"], specs)
+    _check_review_records(raw["_events"], log, specs, current)
 
 
 def occlusal_plane_symmetry_diagnostics(
