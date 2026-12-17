@@ -836,8 +836,17 @@ class CADCommandStack:
                 and len(target.canal_points_lps) < 2
                 and len(old.canal_points_lps) < 2
             )
+            unfit_demo_reg_preview = (
+                changed == {"registration"}
+                and getattr(self._gate, "is_preview_mode", False) is True
+                and all(
+                    graph.a[key].state == "draft_ai"
+                    for key in {"registration", *graph.downstream("registration")}
+                )
+                and not any(target.registration_landmarks_lps[:2])
+            )
             needs_version = set()
-            if not partial_canal:
+            if not partial_canal and not unfit_demo_reg_preview:
                 for aid in graph.a:
                     if aid not in changed:
                         continue

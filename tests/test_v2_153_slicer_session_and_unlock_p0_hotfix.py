@@ -1236,7 +1236,20 @@ def test_p2_2r2_reserved_log_notes_cannot_spoof_provenance_or_bypass_edit_flags(
     assert stack.current.user_edited is True
     assert stack.current.requires_doctor_confirmation is True
 
-    # 2. save_session rejects reserved system note on non-version transition (even with flags True)
+    # 2a. V2-138 escapes clinician-typed reserved notes in ReviewGraph.transition so flags=(False, False) still fails closed
+    st_false = ss.SessionState(
+        case_id="IVN-P2-2R2-001",
+        data_kind="REAL_ANONYMIZED_CBCT",
+        bundle_ref="b1",
+        gate=gate,
+        cad=ss.CADState(implant_pose=POSE_1, user_edited=False, requires_doctor_confirmation=False),
+    )
+    with pytest.raises(ss.SessionStateError):
+        ss.save_session(out_p, st_false)
+    assert not out_p.exists()
+
+    # 2b. Unescaped raw reserved system note injected in graph.log is rejected by save_session even with flags=(True, True)
+    gate.graph.log[-1]["note"] = reserved_note
     for flags in ((False, False), (True, True)):
         st = ss.SessionState(
             case_id="IVN-P2-2R2-001",

@@ -333,16 +333,16 @@ def _make_approved_real_session(
     s.real_fdi_confirmed_by = DOCTOR
     if pathway == "mandible":
         canal_path = build_canal_draft(
-            [(45.0, 55.0, 25.0), (55.0, 55.0, 25.0), (65.0, 55.0, 25.0)],
+            [(27.0, 41.0, 5.0), (37.0, 41.0, 5.0), (47.0, 41.0, 5.0)],
             1.5,
             input_frame="CBCT_LPS",
         ).path
         s.real_inputs.update({CLINICIAN_CANAL_INPUT: lambda: canal_path, "canal_points": lambda: 3})
-        platform_lps = (55.0, 55.0, 50.0)
+        platform_lps = (37.0, 41.0, 27.4)
         axis_lps = (0.0, 0.0, -1.0)
     else:
-        platform_lps = (0.0, 0.0, 0.0)
-        axis_lps = (0.0, 0.0, 1.0)
+        platform_lps = (-0.7, -2.1, 39.55)
+        axis_lps = (0.0, 0.0, -1.0)
     pose = EditPose(
         platform_lps,
         axis_lps,

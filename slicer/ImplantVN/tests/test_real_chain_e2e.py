@@ -74,7 +74,15 @@ def test_draft_pdf_uses_dragged_pose_and_warns_without_approval(jaw, tmp_path, m
 
 def test_preview_uses_temporary_preset_without_changing_export(monkeypatch, tmp_path):
     from ivn.crown_tibase import cylinder_mesh
-    from ivn.guide_window import load_guide_preset
+    from ivn.guide_body import GuideBodyResult
+    from ivn.guide_pipeline import (
+        PreparedGuide,
+        REVIEW_STATUS_DRAFT,
+        _mesh_sha256,
+        _prepared_guide_digest,
+    )
+    from ivn.guide_window import GuideWindowResult, load_guide_preset
+    from ivn.mesh_io import STL_RESEARCH_LABEL
 
     bundle = synthetic_bundle("lower")
     plan = EditPose((10, 10, 10), (0, 0, -1), 4.0, 6.0).to_plan()
@@ -85,9 +93,39 @@ def test_preview_uses_temporary_preset_without_changing_export(monkeypatch, tmp_
     def run(_bundle, _plan, _mesh, output_dir, _undercut, _eps, spacing, *, preset_path=None):
         seen.append((spacing, load_guide_preset(preset_path).value("guide.offset_mm")))
         output_dir.mkdir()
-        body = SimpleNamespace(vertices=mesh[0], faces=mesh[1])
-        return SimpleNamespace(guide=SimpleNamespace(body=body), stl_path=output_dir / "guide.stl",
-                               metadata_path=output_dir / "metadata.json", metadata={})
+        verts = np.array(mesh[0], dtype=np.float64, copy=True)
+        faces = np.array(mesh[1], dtype=np.int64, copy=True)
+        verts.setflags(write=False)
+        faces.setflags(write=False)
+        msha = _mesh_sha256(verts, faces)
+        body = GuideBodyResult(
+            vertices=verts,
+            faces=faces,
+            label=STL_RESEARCH_LABEL,
+            params={"spacing_mm": spacing},
+            grid_shape=(4, 4, 4),
+            n_vertices_iso=int(len(verts)),
+            n_faces_iso=int(len(faces)),
+            checks={"mesh_sha256": msha},
+        )
+        guide = GuideWindowResult(body=body, windows=(), seats=(), provenance={})
+        digest = _prepared_guide_digest(guide, (), (), ())
+        meta = {
+            "label": STL_RESEARCH_LABEL,
+            "approval_implied": False,
+            "review_status": REVIEW_STATUS_DRAFT,
+            "requires_doctor_confirmation": True,
+            "status": "ESTIMATED",
+            "mesh_sha256": msha,
+            "prepared_digest": digest,
+            "timings_s": {},
+        }
+        return PreparedGuide(
+            guide=guide,
+            metadata=meta,
+            recheck=lambda: {},
+            _verify_submitted=lambda _g, _m: None,
+        )
 
     monkeypatch.setattr(panel, "_run_from_pose", run)
     preview = panel._run_preview(bundle, plan, mesh, tmp_path / "preview", 0.5, 0.001)
