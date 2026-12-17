@@ -225,40 +225,38 @@ def _step_segment_segment_distance_3d(
 
 def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.ndarray, float]:
     """Local vectorized exact minimax spherical-cap solver immune to core module monkeypatching."""
-    unique: List[np.ndarray] = []
-    for ax in unit_axes:
-        if not any(
-            math.hypot(float(ax[0] - prev[0]), float(ax[1] - prev[1]), float(ax[2] - prev[2])) <= 1.0e-13
-            for prev in unique
-        ):
-            unique.append(ax)
-
-    m = len(unique)
+    # Even a near-duplicate can be the outermost endpoint of the diameter.
+    u_mat = np.unique(np.asarray(unit_axes, dtype=np.float64), axis=0)
+    m = len(u_mat)
     if m == 1:
-        if len(unit_axes) == 1:
-            return unique[0].copy(), 0.0
-        avg_all = np.sum(np.asarray(unit_axes, dtype=np.float64), axis=0)
-        an_all = math.hypot(float(avg_all[0]), float(avg_all[1]), float(avg_all[2]))
-        if an_all > 0.5:
-            d_one = avg_all / an_all
-            return d_one, max(_step_unit_angle_rad(u, d_one) for u in unit_axes)
-        return unique[0].copy(), 0.0
+        return u_mat[0].copy(), 0.0
 
-    u_mat = np.asarray(unique, dtype=np.float64)
-    cand_batches: List[np.ndarray] = [u_mat]
-
-    mean_v = np.sum(u_mat, axis=0)
-    mn = math.hypot(float(mean_v[0]), float(mean_v[1]), float(mean_v[2]))
-    if mn > 1.0e-12:
-        cand_batches.append((mean_v / mn)[None, :])
-
+    # Half the diameter is a lower bound. If the pair attains it, its midpoint
+    # is unique even when a tilted interior axis has the same rounded score.
     i2, j2 = np.triu_indices(m, k=1)
-    mids = u_mat[i2] + u_mat[j2]
-    mids_n = np.linalg.norm(mids, axis=1)
-    valid2 = mids_n > 1.0e-12
-    if np.any(valid2):
-        cand_batches.append(mids[valid2] / mids_n[valid2, None])
+    minus = u_mat[i2] - u_mat[j2]
+    plus = u_mat[i2] + u_mat[j2]
+    half_angles = np.arctan2(np.linalg.norm(minus, axis=1), np.linalg.norm(plus, axis=1))
+    far = int(np.argmax(half_angles))
+    half_angle = float(half_angles[far])
+    hemisphere_limit = 0.5 * math.pi - 1.0e-9
+    if half_angle >= hemisphere_limit:
+        raise MuaDrawPathStepError("MUA prosthetic axes do not lie within an open hemisphere")
+    midpoint = plus[far]
+    if half_angle > math.pi / 4:
+        # Remove length roundoff amplified by a nearly antipodal sum.
+        chord = minus[far]
+        midpoint = midpoint - chord * (np.dot(midpoint, chord) / np.dot(chord, chord))
+    midpoint = midpoint / np.linalg.norm(midpoint)
+    radius = max(_step_unit_angle_rad(u, midpoint) for u in u_mat)
+    roundoff = 16.0 * np.finfo(np.float64).eps
+    if radius < hemisphere_limit and radius <= half_angle + roundoff:
+        return midpoint, radius
 
+    # Otherwise the minimum requires an acute triangle with all three
+    # vertices on the enclosing boundary. Keep its indices through filtering.
+    cand_batches: List[np.ndarray] = []
+    support_batches: List[np.ndarray] = []
     if m >= 3:
         i_parts: List[np.ndarray] = []
         j_parts: List[np.ndarray] = []
@@ -296,6 +294,7 @@ def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.n
                 ui, uj, uk = ui[nondeg], uj[nondeg], uk[nondeg]
                 l_ij, l_ik, l_jk = l_ij[nondeg], l_ik[nondeg], l_jk[nondeg]
                 max_edge = max_edge[nondeg]
+                triples = np.column_stack((ti, tj, tk))[acute][nondeg]
 
                 v0 = ui.copy()
                 v1 = uj.copy()
@@ -379,6 +378,8 @@ def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.n
                                     flip = np.sum(c_hat * m_sum[ok_c], axis=1) < 0.0
                                     c_hat[flip] = -c_hat[flip]
                                     cand_batches.append(c_hat)
+                                    rows = np.flatnonzero(small_mask)[ok_m][ok_t][ok_det][ok_c]
+                                    support_batches.append(triples[rows])
 
                 large_mask = ~small_mask
                 if np.any(large_mask):
@@ -396,20 +397,29 @@ def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.n
                         flip = np.sum(c_hat * tri_sum, axis=1) < 0.0
                         c_hat[flip] = -c_hat[flip]
                         cand_batches.append(c_hat)
+                        support_batches.append(triples[large_mask][ok_c])
 
+    if not cand_batches:
+        raise MuaDrawPathStepError("No supported open-hemisphere draw path")
     cands = np.vstack(cand_batches)
+    supports = np.vstack(support_batches)
     n_cands = cands.shape[0]
     chunk = 4096
 
-    max_d2 = np.empty(n_cands, dtype=np.float64)
+    # Compare chord lengths directly to retain precision for tiny cones.
+    # An interior triangle can tie the minimax score but cannot support it.
+    supported = np.empty(n_cands, dtype=bool)
     for start in range(0, n_cands, chunk):
         end = min(n_cands, start + chunk)
         diff = cands[start:end, None, :] - u_mat[None, :, :]
-        max_d2[start:end] = np.max(np.sum(diff * diff, axis=2), axis=1)
+        d2 = np.sum(diff * diff, axis=2)
+        boundary = np.take_along_axis(d2, supports[start:end], axis=1)
+        gap = np.sqrt(np.max(d2, axis=1)) - np.sqrt(np.min(boundary, axis=1))
+        supported[start:end] = gap <= roundoff
 
-    best_d2 = float(np.min(max_d2))
-    tol_d2 = 1.0e-9 * math.sqrt(max(best_d2, 0.0)) + 1.0e-18
-    keep_idx = np.flatnonzero(max_d2 <= best_d2 + tol_d2)
+    keep_idx = np.flatnonzero(supported)
+    if not keep_idx.size:
+        raise MuaDrawPathStepError("No supported open-hemisphere draw path")
     c_keep = cands[keep_idx]
 
     n_keep = c_keep.shape[0]
@@ -425,7 +435,7 @@ def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.n
     best_ang = float(max_angs[best_pos])
     best_cand = c_keep[best_pos]
 
-    if not math.isfinite(best_ang) or best_ang >= (0.5 * math.pi - 1.0e-9):
+    if not math.isfinite(best_ang) or best_ang >= hemisphere_limit:
         raise MuaDrawPathStepError("MUA prosthetic axes do not lie within an open hemisphere")
 
     dists_to_best = np.linalg.norm(c_keep - best_cand[None, :], axis=1)
@@ -435,7 +445,7 @@ def _step_solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.n
         an = math.hypot(float(avg[0]), float(avg[1]), float(avg[2]))
         if an > 0.5:
             d_opt = avg / an
-            d_ang = max(_step_unit_angle_rad(u, d_opt) for u in unique)
+            d_ang = max(_step_unit_angle_rad(u, d_opt) for u in u_mat)
             if d_ang <= best_ang + 1.0e-14:
                 return d_opt, d_ang
 

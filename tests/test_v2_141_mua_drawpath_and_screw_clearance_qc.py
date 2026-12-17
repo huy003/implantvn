@@ -654,6 +654,67 @@ def test_review_graph_immutability_and_real_lower_upper_bundles() -> None:
         }
 
 
+@pytest.mark.parametrize("step,limit", [(1.0000004, 1.0), (0.0, 0.0)])
+def test_interior_axis_cannot_displace_farthest_pair_midpoint(step: float, limit: float) -> None:
+    """The 60-degree pair forces +Z even if the interior axis ties its rounded score."""
+    theta, delta = math.radians(30.0), 1.0e-8
+    sites = [
+        MuaSiteSpec("S0", (-18, -20, 0), (math.sin(theta), 0, math.cos(theta)), 0, None, 0, 2, 1, 15),
+        MuaSiteSpec("S1", (18, -20, 0), (-math.sin(theta), 0, math.cos(theta)), 0, None, 0, 2, 1, 15),
+        MuaSiteSpec("S2", (0, 20, -step), (0, math.sin(delta), math.cos(delta)), 0, None, 0, 2, 1, 15),
+    ]
+    thresholds = MuaDrawPathThresholds(30, 60, 1, 1, limit, 10)
+    expected = ("PLATFORM_HEIGHT_STEP_EXCEEDED",) if step > limit else ()
+    poses = [(np.eye(3), np.zeros(3))] + _random_se3_transforms(32, radius_mm=1000.0, seed=777)
+    for index, (rotation, translation) in enumerate(poses):
+        moved = _transform_sites(sites, rotation, translation) if index else sites
+        qc = evaluate_mua_drawpath_qc(moved, thresholds=thresholds)
+        diag = mua_drawpath_diagnostics(qc)
+        assert qc.failure_reasons == tuple(diag["failure_reasons"]) == expected
+        assert qc.status == diag["status"] == ("FAIL" if expected else "PASS")
+        for axis in (qc.optimal_draw_path_lps, diag["optimal_draw_path_lps"]):
+            np.testing.assert_allclose(axis, rotation[:, 2], atol=1.0e-14 if index else 0.0, rtol=0)
+        for measured in (qc.platform_plane_step_mm, diag["platform_plane_step_mm"]):
+            assert measured == pytest.approx(step, abs=1.0e-12 if index else 0.0, rel=0)
+
+
+def test_near_duplicate_can_be_the_farthest_endpoint() -> None:
+    sites = _allon4_exact_parallel_sites()[:3]
+    angles = (0.5, -0.5, 0.5 + 5.0e-14)
+    for i, angle in enumerate(angles):
+        sites[i] = dataclasses.replace(
+            sites[i], implant_axis_lps=(math.sin(angle), 0.0, math.cos(angle)),
+            mua_nominal_angle_deg=0.0, mua_azimuth_dir_lps=None,
+        )
+    qc = evaluate_mua_drawpath_qc(sites, thresholds=_default_thresholds())
+    diag = mua_drawpath_diagnostics(qc)
+    for axis in (qc.optimal_draw_path_lps, diag["optimal_draw_path_lps"]):
+        np.testing.assert_allclose(axis, [2.5e-14, 0.0, 1.0], rtol=0, atol=1.0e-15)
+
+
+def test_only_boundary_triangle_can_support_a_three_point_cap() -> None:
+    """A nearly right outer triangle needs three supports. Both inner triangles tie by rounding."""
+    from ivn.mua_drawpath_qc import _solve_minimax_spherical_cap
+    from ImplantVNLib.logic.mua_drawpath_step import _step_solve_minimax_spherical_cap
+
+    def ring(radius: float, azimuths: Tuple[float, ...], tilt: float) -> List[np.ndarray]:
+        c, s = math.cos(tilt), math.sin(tilt)
+        axes = []
+        for phi in azimuths:
+            x, y, z = math.sin(radius) * math.cos(phi), math.sin(radius) * math.sin(phi), math.cos(radius)
+            axes.append(np.array([x, c * y - s * z, s * y + c * z]))
+        return axes
+
+    theta = math.radians(30.0)
+    outer = ring(theta, (0.0, math.pi - 1.0e-8, 1.5 * math.pi), 0.0)
+    for radius in (0.1, 0.2):  # Exercise both circumcenter formulas.
+        inner = ring(radius, (0.0, 2 * math.pi / 3, 4 * math.pi / 3), 4.0e-9)
+        for solve in (_solve_minimax_spherical_cap, _step_solve_minimax_spherical_cap):
+            axis, angle = solve(inner + outer)
+            np.testing.assert_allclose(axis, [0, 0, 1], rtol=0, atol=1.0e-14)
+            assert abs(angle - theta) < 1.0e-14
+
+
 def test_p1_1_spherical_cap_tie_eps_and_small_cone_se3_invariance() -> None:
     """AUDIT P1-1 regression: zero SE(3) tie_eps jump/boundary flips & exact rotated small-cone accuracy."""
     # 1) Exact AUDIT_V2141 P1-1 repro 1: theta in (10, 15, 30) deg, 32x SE(3) 1000 mm, 0/32 boundary flips
@@ -833,14 +894,20 @@ def test_p1_3_nfkc_and_unicode_dash_duplicate_site_ids(monkeypatch: pytest.Monke
     thr = _default_thresholds()
     base = _allon4_exact_parallel_sites()[:2]
     dup_pairs = [
-        ("IMP-1", "IMP-\uff11"),
         ("IMP-2", "IMP-\u00b2"),
         ("fi-1", "\ufb01-1"),
         ("IMP-A", "\uff29\uff2d\uff30-\uff21"),
-        ("IMP-1", "IMP\u20101"),
-        ("IMP-1", "IMP\u20131"),
-        ("IMP-1", "IMP\uff0d1"),
     ]
+    for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d":
+        dup_pairs.append(("IMP-1", f"IMP{dash}1"))
+
+    # Newer guards reject raw non-ASCII decimals before NFKC duplicate detection.
+    try:
+        dataclasses.replace(base[1], site_id="IMP-\uff11")
+    except MuaDrawPathError as exc:
+        assert str(exc) == "site_id: FORBIDDEN_UNICODE_CATEGORY"
+    else:
+        dup_pairs.append(("IMP-1", "IMP-\uff11"))
     valid_res = evaluate_mua_drawpath_qc(base, thresholds=thr, case_id="P13-REF")
 
     for sid_a, sid_b in dup_pairs:
@@ -848,14 +915,14 @@ def test_p1_3_nfkc_and_unicode_dash_duplicate_site_ids(monkeypatch: pytest.Monke
         s_b = dataclasses.replace(base[1], site_id=sid_b)
 
         # 1) evaluate_mua_drawpath_qc rejects with zero echo
-        with pytest.raises(MuaDrawPathError) as exc_eval:
+        with pytest.raises(MuaDrawPathError, match="Duplicate site_id") as exc_eval:
             evaluate_mua_drawpath_qc([s_a, s_b], thresholds=thr)
         assert sid_a not in str(exc_eval.value) and sid_b not in str(exc_eval.value)
 
         # 2) MuaDrawPathQC.validate rejects forged duplicate sites with zero echo
         forged = copy.copy(valid_res)
         object.__setattr__(forged, "sites", (s_a, s_b))
-        with pytest.raises(MuaDrawPathError) as exc_val:
+        with pytest.raises(MuaDrawPathError, match="Duplicate site_id") as exc_val:
             forged.validate()
         assert sid_a not in str(exc_val.value) and sid_b not in str(exc_val.value)
 
@@ -863,7 +930,7 @@ def test_p1_3_nfkc_and_unicode_dash_duplicate_site_ids(monkeypatch: pytest.Monke
         with monkeypatch.context() as mp:
             mp.setattr(MuaDrawPathQC, "validate", lambda self: None)
             mp.setattr(MuaSiteSpec, "validate", lambda self: None)
-            with pytest.raises(MuaDrawPathStepError) as exc_step:
+            with pytest.raises(MuaDrawPathStepError, match="duplicate site_id") as exc_step:
                 mua_drawpath_diagnostics(forged, case_tag="P13-DUP")
             assert sid_a not in str(exc_step.value) and sid_b not in str(exc_step.value)
 
