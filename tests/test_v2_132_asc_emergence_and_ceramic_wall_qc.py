@@ -1176,6 +1176,9 @@ def test_09_all_47_dicom_ps315_phi_f06_zero_echo_clean_vietnamese_and_zero_regex
         "HU:850",
         "H_U",
         "GV_850",
+        "x.a.m_850",
+        "R46Xam850",
+        "0x0010|0x0020",
         "D2",
         "D/2",
         "SITED2",
@@ -1224,6 +1227,8 @@ def test_09_all_47_dicom_ps315_phi_f06_zero_echo_clean_vietnamese_and_zero_regex
         "chu_vi_1",
         "mão_răng_11",
         "mô_hình_mão_11",
+        "exam_123",
+        "Răng-11",
         "adobe",
     ]
     for cid in clean_allowlist:
@@ -2307,3 +2312,258 @@ def test_23_review_graph_storage_descriptor_and_keys_are_pinned(monkeypatch: pyt
         patch.setattr(review, "ReviewGraph", object)
         reject(graph)
     assert _snapshot_review_graph(graph) == snapshot and graph._events == events
+
+
+# AUDIT_V2132R3: oblique lips, the incisal roof and raw V2-138 storage.
+@pytest.fixture(params=[0, 1000, 5000], ids=["identity", "rigid-1000mm", "rigid-5000mm"])
+def asc_pose(request: pytest.FixtureRequest) -> Tuple[np.ndarray, np.ndarray]:
+    from ivn.frames import assert_rigid
+
+    transform = np.eye(4)
+    if request.param:
+        transform[:3, :3] = _random_so3(13207 + request.param)
+        transform[:3, 3] = request.param * np.array([0.6, 0.0, -0.8])
+    assert_rigid(transform)
+    return transform[:3, :3], transform[:3, 3]
+
+
+@pytest.mark.parametrize("beta,alpha,shoulder", [
+    (44, 24, 0.95), (46, 24, 0.95), (46, 25, 0.98),
+    pytest.param(46, 24, 1.0 / math.cos(math.radians(24)), id="tangent"),
+])
+def test_24_oblique_bore_pierces_far_lip_above_center_exit(asc_pose, beta, alpha, shoulder) -> None:
+    rotation, shift = asc_pose
+    knee = 6.0 - (4.0 - shoulder) * math.tan(math.radians(beta))
+    profile = [(-5.0, 0.0), (4.0, 0.0), (4.0, knee), (shoulder, 6.0), (-5.0, 6.0)]
+    vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=4.0)
+    # Rotate the extrusion into XZ. The center ray hits (0, 0, 6).
+    vertices = vertices @ np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    angle = math.radians(alpha)
+    assert shoulder * math.cos(angle) <= 1.0 and shoulder * math.sin(angle) > 0.0
+    site = _default_site_spec(
+        platform_lps=tuple((shift - 5.0 * math.tan(angle) * rotation[:, 0]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        asc_tilt_direction_lps=tuple(rotation[:, 0].tolist()),
+        asc_angle_deg=float(alpha), pivot_offset_coronal_mm=1.0, is_esthetic_zone=False,
+    )
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+    assert qc.min_wall_thickness_mm == 0.0
+    assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+    assert asc_emergence_diagnostics([qc])["overall_status"] == "FAIL"
+
+
+def test_25_barrel_vault_nonuniform_and_coarse_sampling(asc_pose) -> None:
+    rotation, shift = asc_pose
+    site = _default_site_spec(
+        platform_lps=tuple(shift.tolist()), implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()), pivot_offset_coronal_mm=1.0,
+        is_esthetic_zone=False,
+    )
+    for samples in ([3.5, 3.0, 1.0], [3.5, 2.3, 1.0], [3.5, 1.75]):
+        ys = [*samples, 0.0, *(-y for y in reversed(samples))]
+        profile = [(-3.5, 0.0), (3.5, 0.0)] + [(y, 9.0 - 0.08 * y * y) for y in ys]
+        vertices, faces = _make_extruded_sagittal_mesh(profile)
+        qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+        assert qc.min_wall_thickness_mm == pytest.approx(2.50, abs=1e-11, rel=0)
+        assert qc.status == "PASS"
+
+
+@pytest.mark.parametrize("incisor", [True, False], ids=["incisor", "sloped-bevel"])
+def test_26_incisal_crest_stops_before_facial_wall(asc_pose, incisor) -> None:
+    rotation, shift = asc_pose
+    if incisor:
+        profile = [(-3., 0.), (2.2, 0.), (2.2, 3.), (1.5, 7.), (0., 9.), (-3., 3.)]
+        platform_y, pivot, radius, expected = -0.6, 1.0, 0.5, 0.10
+    else:
+        profile = [(-3.5, 0.), (3.5, 0.), (3.5, 4.), (0., 5.), (-3.5, 5.34)]
+        platform_y, pivot, radius, expected = -1.6, 0.5, 0.6, 1.00
+    vertices, faces = _make_extruded_sagittal_mesh(profile)
+    site = _default_site_spec(
+        platform_lps=tuple((shift + platform_y * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=pivot, screw_channel_radius_mm=radius, is_esthetic_zone=True,
+    )
+    qc = evaluate_asc_emergence_qc(
+        site, vertices @ rotation.T + shift, faces,
+        thresholds=_default_thresholds(min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1),
+    )
+    assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0)
+    assert qc.status == "FAIL" and qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+    assert asc_emergence_diagnostics([qc])["overall_status"] == "FAIL"
+
+
+def test_26b_rounded_summit_stops_at_absolute_inclination(asc_pose) -> None:
+    rotation, shift = asc_pose
+    profile = [(-3.5, 0.0), (3.5, 0.0)]
+    profile.extend((float(y), float(9.0 - 0.08 * y * y)) for y in np.linspace(3.5, -3.5, 15))
+    vertices, faces = _make_extruded_sagittal_mesh(profile)
+    site = _default_site_spec(
+        platform_lps=tuple(shift.tolist()), implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()), pivot_offset_coronal_mm=1.0,
+    )
+    # All turns are gradual. Secants on either side of y=2.5 have slopes 0.36 and 0.44.
+    assert 0.36 < math.tan(math.radians(20.0)) < 0.44
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+    assert qc.facial_incisal_margin_mm == pytest.approx(2.5 - 1.0, abs=1e-11, rel=0)
+    assert qc.min_wall_thickness_mm == pytest.approx(2.5, abs=1e-11, rel=0)
+    assert qc.status == "PASS"
+
+
+def test_26c_palatal_aperture_crosses_roof_but_not_opposite_lip(asc_pose) -> None:
+    rotation, shift = asc_pose
+    tilt = math.radians(12.0)
+    axis = rotation @ [0.0, math.sin(tilt), math.cos(tilt)]
+    site = _default_site_spec(
+        platform_lps=tuple((shift + 0.3 * rotation[:, 1]).tolist()), implant_axis_lps=tuple(axis.tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()), screw_channel_radius_mm=0.9, asc_angle_deg=20.0,
+    )
+    # As in test_01, the bore reaches y=0.3215 on the table starting at y=0.2.
+    for edge in (1.8, 0.3):
+        vertices, faces = _make_anterior_incisor_crown_mesh(y_incisal_facial_mm=edge)
+        qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+        if edge == 1.8:
+            assert qc.min_wall_thickness_mm > 0.8
+            assert qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+        else:
+            assert qc.min_wall_thickness_mm == 0.0
+            assert "RESTORATIVE_WALL_TOO_THIN" in qc.failure_reasons
+
+
+@pytest.fixture
+def asc_control_qc() -> AscEmergenceQC:
+    vertices, faces = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    return evaluate_asc_emergence_qc(_default_site_spec(), vertices, faces, thresholds=_default_thresholds())
+
+
+def _reject_graph(qc: AscEmergenceQC, graph: ReviewGraph) -> None:
+    with pytest.raises(AscEmergenceStepError, match=r"^review_graph: [A-Z_]+$") as exc:
+        asc_emergence_diagnostics([qc], review_graph=graph)
+    assert exc.value.__cause__ is None and "PatientName" not in str(exc.value)
+
+
+def test_27_review_graph_raw_layout_hooks(monkeypatch: pytest.MonkeyPatch, asc_control_qc) -> None:
+    from ivn import review
+
+    def untrusted(*args):
+        pytest.fail("untrusted review descriptor invoked")
+
+    graph = ReviewGraph()
+    graph.add(Artifact(id="crown", kind="virtual_crown"))
+    log_type = review._AuditLogList
+    log_hooks = ("_owner", "__iter__", "__len__", "__delitem__", "__setitem__", "pop",
+                 "clear", "remove", "sort", "reverse", "append", "extend", "insert")
+    for cls, names in (
+        (ReviewGraph, tuple(vars(graph)) + ("log", "add", "__deepcopy__")),
+        (log_type, log_hooks),
+        (Artifact, tuple(vars(graph.a["crown"]))),
+    ):
+        for name in names:
+            for value in (property(untrusted), untrusted, None, 42):
+                with monkeypatch.context() as patch:
+                    patch.setattr(cls, name, value, raising=False)
+                    _reject_graph(asc_control_qc, graph)
+    for cls, names in ((ReviewGraph, ("add", "__deepcopy__")), (log_type, ("__delitem__",))):
+        for name in names:
+            with monkeypatch.context() as patch:
+                patch.delattr(cls, name)
+                _reject_graph(asc_control_qc, graph)
+
+    class ExtraBase:
+        pass
+
+    bases = log_type.__bases__
+    try:
+        log_type.__bases__ = (ExtraBase,) + bases
+        _reject_graph(asc_control_qc, graph)
+    finally:
+        log_type.__bases__ = bases
+    assert asc_emergence_diagnostics([asc_control_qc], review_graph=graph)["overall_status"] == "PASS"
+
+
+def test_28_review_graph_forged_storage_is_never_read(monkeypatch: pytest.MonkeyPatch, asc_control_qc) -> None:
+    from ivn import review
+
+    graph = ReviewGraph()
+    raw = object.__new__(ReviewGraph)
+    foreign = ReviewGraph()
+    foreign._log_entries = graph.log  # Same length, different owner.
+    called = []
+    for cls, invalid, storage in (
+        (ReviewGraph, raw, vars(graph)),
+        (review._AuditLogList, foreign, {"_owner": foreign}),
+    ):
+        def forge(obj, name):
+            called.append(name)
+            return storage if name == "__dict__" else object.__getattribute__(obj, name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, "__getattribute__", forge)
+            _reject_graph(asc_control_qc, invalid)
+            _reject_graph(asc_control_qc, graph)
+        assert not called
+    assert not vars(raw) and vars(graph.log) == {"_owner": graph}
+
+
+def test_29_review_graph_nested_keys_and_raw_storage(asc_control_qc) -> None:
+    class TupleKey(tuple):
+        pass
+
+    graph = ReviewGraph()
+    graph.add(Artifact(id="crown", kind="virtual_crown"))
+    for field in ("a", "_artifact_specs", "_version_bump_ns"):
+        bad = copy.deepcopy(graph)
+        mapping = vars(bad)[field]
+        mapping[_EvilStr("crown")] = mapping.pop("crown", 1)
+        _reject_graph(asc_control_qc, bad)
+        assert type(next(iter(mapping))) is _EvilStr
+    chain = (("crown", 1),)
+    for key in (_EvilStr("crown"), (), TupleKey(chain), (TupleKey(chain[0]),),
+                ((_EvilStr("crown"), 1),), (("crown", True),), (("crown", 0),)):
+        bad = copy.deepcopy(graph)
+        bad._chain_bindings[key] = {"locked": False}
+        _reject_graph(asc_control_qc, bad)
+    bad = copy.deepcopy(graph)
+    bad._chain_bindings[chain] = {_EvilStr("locked"): False}
+    _reject_graph(asc_control_qc, bad)
+    for nonce in ("", " ", "PatientName=Test", "a" * 31 + "\u200b", _EvilStr("a" * 32)):
+        bad = ReviewGraph()
+        bad._graph_nonce = nonce
+        _reject_graph(asc_control_qc, bad)
+    bad = ReviewGraph()
+    bad._retired_decision_seals.add(_EvilStr("seal"))
+    _reject_graph(asc_control_qc, bad)
+    bad = ReviewGraph()
+    vars(bad.log)["extra"] = True
+    _reject_graph(asc_control_qc, bad)
+    for attr in ("_events", "_log_entries"):
+        for attack in ("length", "key", "value", "record"):
+            bad = copy.deepcopy(graph)
+            records = vars(bad)[attr]
+            if attack == "length":
+                records.pop()
+            elif attack == "key":
+                records[0][_EvilStr("note")] = records[0].pop("note")
+            elif attack == "value":
+                records[0]["note"] = "PatientName=Test"
+            else:
+                records[0] = object()
+            _reject_graph(asc_control_qc, bad)
+
+
+def test_30_review_graph_valid_storage_unchanged(asc_control_qc) -> None:
+    graph = ReviewGraph()
+    graph.add(Artifact(id="crown", kind="virtual_crown"))
+    graph.new_version("crown", by="system", state="draft_ai")
+    graph.transition("crown", "under_review", by="reviewer", note="create")
+    chain, _ = graph.decision_chain_key("crown", frozenset())
+    graph._chain_bindings[chain] = {"locked": False}
+    baseline = asc_emergence_diagnostics([asc_control_qc], review_graph=None)
+    assert baseline["overall_status"] == "PASS"
+    for valid in (ReviewGraph(), graph, copy.deepcopy(graph)):
+        before = copy.deepcopy(vars(valid))
+        identities = {k: id(v) for k, v in vars(valid).items()}
+        assert asc_emergence_diagnostics([asc_control_qc], review_graph=valid) == baseline
+        assert vars(valid) == before
+        assert {k: id(v) for k, v in vars(valid).items()} == identities
+        assert vars(valid.log) == {"_owner": valid}

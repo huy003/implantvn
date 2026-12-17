@@ -86,6 +86,9 @@ _MIN_SIGNED_VOL_MM3 = 1.0e-9
 _UNIT_TOL = 1.0e-6
 _COLLINEAR_SIN_TOL = 1.0e-8
 _COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
+# Sagittal roof classification in the tooth frame, independent of QC policy.
+_MAX_ROOF_INCLINATION = math.radians(20.0)
+_MAX_ROOF_TURN = math.radians(6.0)
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -1615,6 +1618,7 @@ def _find_aperture_faces(
     *,
     axis_dir: float,
     bore_radius_mm: float,
+    coronal_axis_frame: Optional[np.ndarray] = None,
 ) -> Tuple[Set[int], Dict[int, Set[int]]]:
     """Return disk-connected faces and the continuous seams of the end surface.
 
@@ -1747,6 +1751,41 @@ def _find_aperture_faces(
         fid: {nb for nb, u, v in face_adj_edges[fid] if nb in table and continues_surface(fid, nb, u, v)}
         for fid in table
     }
+
+    # A side exit can also cut the flat incisal table above it. Trace that
+    # part of the disk across the summit only, even when the side and roof
+    # normals are too far apart for the ordinary cap walk. The opposite
+    # (descending) lip stays exposed and must still be tested for perforation.
+    if coronal_axis_frame is not None:
+        heights = V_frame @ coronal_axis_frame
+        top = float(np.max(heights))
+        top_tol = 1.0e-11 * max(1.0, abs(top))
+        # The entire exit disk must be below the summit. Never reclassify
+        # an edge that the bore already intersects inside the measured slab.
+        disk_top = float(p_cap_frame @ coronal_axis_frame) + bore_radius_mm * math.hypot(
+            coronal_axis_frame[0], coronal_axis_frame[1]
+        )
+        if disk_top < top - top_tol:
+            roof = (
+                ~eligible
+                & (face_normals_frame[:, 2] > 1.0e-6)
+                & np.all((heights >= top - top_tol)[F_w], axis=1)
+            )
+            if np.any(roof):
+                pending = deque(opening)
+                while pending:
+                    fid = pending.popleft()
+                    for nb, u, v in face_adj_edges[fid]:
+                        if not roof[nb] or nb in seams[fid]:
+                            continue
+                        segment = [tuple(V_frame[u]), tuple(V_frame[v])]
+                        if _min_radial_dist_origin_to_convex_poly_xy(segment) > bore_radius_mm + radial_tol:
+                            continue
+                        seams[fid].add(nb)
+                        seams.setdefault(nb, set()).add(fid)
+                        if nb not in opening:
+                            opening.add(nb)
+                            pending.append(nb)
     return opening, seams
 
 
@@ -1896,8 +1935,6 @@ def _compute_continuous_min_wall_thickness(
     s_out: float,
     exit_opening: Set[int],
     entry_opening: Set[int],
-    face_normals_bore: np.ndarray,
-    exit_nrm_bore: np.ndarray,
     cap_seams: Dict[int, Set[int]],
     face_adj_edges: List[List[Tuple[int, int, int]]],
     bore_radius_mm: float,
@@ -1917,15 +1954,14 @@ def _compute_continuous_min_wall_thickness(
     radial_tol = 1.0e-11 * max(1.0, bore_radius_mm)
     # With an oblique bore the centre ray can exit the taper before
     # the far lip reaches the shoulder. Check the entire forward disk
-    # for creases within this cap, even above the centre's exit plane.
-    # Separate surfaces (e.g. the incisal roof above a palatal exit)
-    # remain subject to slab clipping and the overhang check.
+    # for exposed edges, even above the centre's exit plane. The angle
+    # used to grow the aperture cannot exempt a steep adjacent wall.
     for fid in exit_opening:
         for nb, u, v in face_adj_edges[fid]:
-            if nb in cap_seams[fid] or face_normals_bore[nb] @ exit_nrm_bore < _COS_APERTURE_TURN:
+            if nb in cap_seams[fid]:
                 continue
             edge = _clip_poly_by_linear([tuple(V_bore[u]), tuple(V_bore[v])], 0.0, 0.0, -1.0, s_in)
-            if edge and _min_radial_dist_origin_to_convex_poly_xy(edge) <= bore_radius_mm:
+            if edge and _min_radial_dist_origin_to_convex_poly_xy(edge) <= bore_radius_mm + radial_tol:
                 return 0.0
     opening_faces = exit_opening | entry_opening
     tri_s = V_bore[F_w][:, :, 2]
@@ -2013,7 +2049,7 @@ def _compute_facial_incisal_margin_mm(
     u_asc_hat: np.ndarray,
     s_in: float,
     p_exit_rel: np.ndarray,
-    implant_axis_hat: np.ndarray,
+    c_hat: np.ndarray,
     facial_normal_hat: np.ndarray,
     bore_radius_mm: float,
 ) -> float:
@@ -2025,10 +2061,6 @@ def _compute_facial_incisal_margin_mm(
     contour (zero facet-normal angle cutoff, zero policy-threshold coupling), and measures exact 3D
     Euclidean clearance from that crest to the semi-infinite cylindrical bore ``{s >= s_in, r <= R_bore}``.
     """
-    # c_hat: coronal tooth axis orthogonal to facial_normal_hat (exact +Z on upright teeth even with tilted implants)
-    c_hat = _project_unit_orthogonal(facial_normal_hat, implant_axis_hat, "coronal_tooth_axis")
-    if float(np.dot(c_hat, implant_axis_hat)) < 0.0:
-        c_hat = -c_hat
     m_hat = _safe_unit_vec3(tuple(_cross3(facial_normal_hat, c_hat).tolist()), "mesiodistal_axis")
 
     m_coords = V_rel @ m_hat
@@ -2085,16 +2117,18 @@ def _compute_facial_incisal_margin_mm(
             roof.pop()
         roof.append((f, c))
 
-    # Start at the summit and follow the roof towards the face. A steep
-    # departure relative to the incoming tangent starts the bevel. For a
-    # rounded summit the first two downhill secants of an equally spaced
-    # parabola have slopes in ratio 1:3. Permit this gradual change, but
-    # never jump across the break to a lower, more facial cervical collar.
+    # Start horizontally at the summit, even for a steep palatal approach.
+    # A rounded roof may turn gradually, but neither a single abrupt bevel
+    # nor a sequence of small turns may carry the crest down the facial wall.
     crest = max(range(len(roof)), key=lambda i: roof[i][1])
-    inclinations = [math.atan2(y - v, u - x) for (x, y), (u, v) in zip(roof, roof[1:])]
-    limit = abs(inclinations[crest - 1]) if crest else math.pi / 2.0
-    while crest < len(inclinations) and inclinations[crest] <= limit + 1.0e-10:
-        limit = 3.0 * inclinations[crest]
+    previous = 0.0
+    while crest + 1 < len(roof):
+        x, y = roof[crest]
+        u, v = roof[crest + 1]
+        inclination = math.atan2(y - v, u - x)
+        if inclination > min(_MAX_ROOF_INCLINATION, previous + _MAX_ROOF_TURN) + 1.0e-10:
+            break
+        previous = inclination
         crest += 1
     f_fi, c_fi = roof[crest]
 
@@ -2216,6 +2250,8 @@ def evaluate_asc_emergence_qc(
     fn_norms = np.linalg.norm(raw_fn_lps, axis=1)
     face_normals_lps = raw_fn_lps / fn_norms[:, None]
     face_normals_bore = face_normals_lps @ R_bore_frame
+    # Share the tooth frame between the aperture and sagittal crest walks.
+    c_hat = _project_unit_orthogonal(fac_hat, imp_hat, "coronal_tooth_axis")
 
     # Trace exact SoS interior intervals along centerline (x=0, y=0, s in R) and restrict to s >= 0
     full_intervals = _trace_bore_centerline_intervals(V_bore, F_w)
@@ -2263,6 +2299,7 @@ def evaluate_asc_emergence_qc(
                 f_exit_id,
                 axis_dir=1.0,
                 bore_radius_mm=site_spec.screw_channel_radius_mm,
+                coronal_axis_frame=c_hat @ R_bore_frame,
             )
 
             # Continuous entry/intaglio cap exclusion (eliminates binary s_en >= -1e-9 cliff):
@@ -2402,7 +2439,7 @@ def evaluate_asc_emergence_qc(
         u_asc_hat=u_asc_hat,
         s_in=s_in,
         p_exit_rel=p_exit_rel,
-        implant_axis_hat=imp_hat,
+        c_hat=c_hat,
         facial_normal_hat=fac_hat,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
     )
@@ -2416,8 +2453,6 @@ def evaluate_asc_emergence_qc(
         s_out=s_out,
         exit_opening=exit_opening,
         entry_opening=entry_opening,
-        face_normals_bore=face_normals_bore,
-        exit_nrm_bore=exit_nrm_bore,
         cap_seams={**exit_seams, **entry_seams},
         face_adj_edges=face_adj_edges,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
