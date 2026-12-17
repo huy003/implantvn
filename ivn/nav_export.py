@@ -936,6 +936,8 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
     ip = validate_image_position(image_position)
     tmm, tdeg = _num(tol_mm, "tol_mm", positive=True), _num(tol_deg, "tol_deg", positive=True)
     _expect_labels(xnav, "xnav", "label", XNAV_RESEARCH_LABEL)
+    if "unit" in xnav and (type(xnav["unit"]) is not str or xnav["unit"] != UNIT):
+        raise _fail(f"xnav: unit phải là {UNIT!r}")
     rows = xnav.get("implants")
     if not isinstance(rows, list) or len(rows) != len(plan.implants):
         raise _fail("xnav: số implant không khớp kế hoạch")
@@ -947,6 +949,8 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
     nav_by_id: Optional[Dict[str, Dict[str, Any]]] = None
     if navident is not None:
         _expect_labels(navident, "navident", "label", NAVIDENT_RESEARCH_LABEL)
+        if type(navident.get("unit")) is not str or navident.get("unit") != UNIT:
+            raise _fail(f"navident: unit phải là {UNIT!r}")
         nrows = navident.get("implants")
         if navident.get("calibration") is not None or not isinstance(nrows, list) or len(nrows) != len(plan.implants):
             raise _fail("navident: calibration phải là null và số implant phải khớp kế hoạch")

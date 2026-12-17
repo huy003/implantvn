@@ -1856,3 +1856,477 @@ def test_r2_p2_1_p2_3_seg_runner_hazard_only_nifti_vox_offset_and_triplet_seed_h
         assert len(reg_init_triplet._valid_combos(well_pts, 0.1 * sc, 2.0 * sc)) == 1
         verts_ok, _ = reg_init_triplet._triplet_descriptors(well_pts, 0.1 * sc, 2.0 * sc)
         assert len(verts_ok) == 1
+
+
+# =============================================================================
+# R3 Regression Suite — Closes ALL 10 AUDIT_V2171R Findings (2 P0, 5 P1, 2 P2, 1 P3)
+# =============================================================================
+
+AUDIT_V2171R_P0_1_VECTORS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Nguyen^Van^A", ("Nguyen", "Van", "Nguyen^Van^A")),
+    ("NGUYEN^VAN^A", ("NGUYEN", "VAN")),
+    ("nguyen^gia^a", ("nguyen", "gia")),
+    ("Smith^John", ("Smith", "John")),
+    ("Nguyen^", ("Nguyen^",)),
+    ("0010|0010", ("0010|0010",)),
+    ("0008|0050", ("0008|0050",)),
+    ("case0010|0010", ("0010|0010",)),
+    ("nguyen gia a", ("nguyen", "gia")),
+    ("tran gia b", ("tran", "gia")),
+    ("nguyen_gia_a1", ("nguyen", "gia")),
+    ("john smith", ("john", "smith")),
+    ("jane doe", ("jane", "doe")),
+    ("doe, john", ("doe", "john")),
+)
+
+
+@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R_P0_1_VECTORS)
+def test_r3_p0_1_centralized_phi_guard_dicom_pn_sitk_and_lowercase_names_zero_echo(
+    tmp_path: Path, attack: str, secrets: Tuple[str, ...]
+) -> None:
+    # 1) EKB store.py
+    kb = KnowledgeBase(tmp_path / "ekb.jsonl")
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    rid = kb.record_proposal(case_ref="SYN-R3-01", site_fdi=46, candidates=cands, result=res, config=cfg)
+    kb.record_review(
+        rid, reviewer=REVIEWER, verdict="accepted", base_candidate_id="A", approved_plan=cands[0].plan, reasons={}
+    )
+    with pytest.raises(KnowledgeError) as exc_kb:
+        kb.record_followup(rid, by=REVIEWER, date="2026-12-17", outcome={"note": attack})
+    _assert_zero_echo(exc_kb, secrets)
+    assert kb.verify()[0] == 2
+
+    # 2) real_setup.py
+    u = _make_unlock_fixture()
+    u["clinic_note"] = attack
+    out_u = tmp_path / "unlock.local.json"
+    with pytest.raises(real_setup.SetupError) as exc_u:
+        real_setup.save_unlock(u, path=out_u)
+    _assert_zero_echo(exc_u, secrets)
+    assert not out_u.exists()
+
+    # 3) xnav_case_export.py (export + standalone QC + disk verifier)
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    out_x = tmp_path / "xnav_bad"
+    with pytest.raises(NavExportError) as exc_x:
+        xce.export_xnav_research(
+            out_x,
+            case_id="SYN-R3-01",
+            site_fdi=46,
+            volume=vol,
+            implant_id=attack,
+            platform_lps=(1.0, 2.0, 3.0),
+            axis_lps=(0.0, 0.0, -1.0),
+            diameter_mm=4.0,
+            length_mm=10.0,
+        )
+    _assert_zero_echo(exc_x, secrets)
+    assert not out_x.exists()
+
+    valid_payload = {
+        "label": "RESEARCH ONLY - NOT FOR CLINICAL USE",
+        "approval": "not_approved",
+        "implants": [
+            {
+                "id": "IMP-46",
+                "fdi": 46,
+                "length_mm": 10.0,
+                "diameter_mm": 4.0,
+                "matrix_4x4": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            }
+        ],
+        "meta": {"note": attack},
+    }
+    with pytest.raises(NavExportError) as exc_qc:
+        xce.verify_xnav_case_export_integrity(
+            valid_payload,
+            min_implant_length_mm=6.0,
+            max_implant_length_mm=18.0,
+            min_implant_diameter_mm=3.0,
+            max_implant_diameter_mm=6.0,
+        )
+    _assert_zero_echo(exc_qc, secrets)
+    qc_soft = xce.verify_xnav_case_export_integrity(
+        valid_payload,
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+        require_phi_free=False,
+    )
+    assert qc_soft.phi_free is False and qc_soft.n_phi_findings >= 1
+
+    # 4) mesh_qc.py
+    v_box, f_box = _r2_cube_mesh((0.0, 0.0, 0.0), (10.0, 10.0, 10.0))
+    with pytest.raises(mesh_qc.MeshError) as exc_m:
+        mesh_qc.evaluate_guide_printability_mesh_qc(
+            v_box,
+            f_box,
+            min_edge_length_mm=0.5,
+            max_aspect_ratio=10.0,
+            min_wall_volume_mm3=10.0,
+            check_self_intersections=False,
+            part_id=attack,
+        )
+    _assert_zero_echo(exc_m, secrets)
+
+
+def test_r3_p0_2_xnav_tar_header_metadata_and_deterministic_bytes_enforced(tmp_path: Path) -> None:
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    pkg_dir = tmp_path / "pkg"
+    files = xce.export_xnav_research(
+        pkg_dir,
+        case_id="SYN-R3-TAR",
+        site_fdi=46,
+        volume=vol,
+        implant_id="IMP-46",
+        platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+    )
+    assert xce.verify_xnav_research_package(pkg_dir)["passed"] is True
+    tar_path = files[xce.XNAV_TAR_NAME]
+    orig_tar = tar_path.read_bytes()
+
+    # Repack with identifying uname / gname / non-zero uid / gid / mtime / mode -> ALL rejected with 0 echo
+    mutations = [
+        ("uname", "Nguyen Van A"),
+        ("gname", "ClinicStaff"),
+        ("uid", 501),
+        ("gid", 20),
+        ("mtime", 1700000000),
+        ("mode", 0o755),
+    ]
+    for field_name, bad_val in mutations:
+        alt_buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(orig_tar), mode="r") as src, tarfile.open(
+            fileobj=alt_buf, mode="w", format=tarfile.USTAR_FORMAT
+        ) as dst:
+            for m in src.getmembers():
+                payload = src.extractfile(m).read()  # type: ignore[union-attr]
+                setattr(m, field_name, bad_val)
+                dst.addfile(m, io.BytesIO(payload))
+        tar_path.write_bytes(alt_buf.getvalue())
+        with pytest.raises(NavExportError) as exc_tar:
+            xce.verify_xnav_research_package(pkg_dir)
+        _assert_zero_echo(exc_tar, ("Nguyen", "Van A", "ClinicStaff"))
+
+    # Trailing smuggled bytes appended after valid USTAR tar -> rejected
+    tar_path.write_bytes(orig_tar + b"Nguyen Van A" + b"\x00" * 500)
+    with pytest.raises(NavExportError) as exc_trail:
+        xce.verify_xnav_research_package(pkg_dir)
+    _assert_zero_echo(exc_trail, ("Nguyen", "Van A"))
+
+    # Restoring exact deterministic tar passes again
+    tar_path.write_bytes(orig_tar)
+    assert xce.verify_xnav_research_package(pkg_dir)["passed"] is True
+
+
+def test_r3_p1_1_seg_runner_nifti1_single_file_min_vox_offset_352(tmp_path: Path) -> None:
+    raw = np.zeros((6, 6, 6), dtype=np.uint8)
+    raw[1:3, 1:3, 1:3] = 1
+    raw[3:5, 1:3, 1:3] = 2
+    raw[1:3, 3:5, 1:3] = 3
+    raw[3:5, 3:5, 1:3] = 4
+    raw[2:4, 2:5, 3:7] = 5  # 18-voxel mandibular canal
+    aff = np.eye(4, dtype=np.float64)
+    vol = Volume(data=np.zeros(raw.shape, dtype=np.float32), affine=aff, spacing=(1.0, 1.0, 1.0), series_uid="SYN-R3")
+
+    def _build_nii(vox_offset: float, extra_ext: bytes = b"") -> Path:
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, raw.shape[2], raw.shape[1], raw.shape[0], 1, 1, 1, 1)
+        struct.pack_into("<h", hdr, 70, 2)  # uint8
+        struct.pack_into("<8f", hdr, 76, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<f", hdr, 108, vox_offset)
+        struct.pack_into("<2h", hdr, 252, 0, 1)
+        # LPS -> RAS (flip x, y) so _read_nifti1_labelmap maps back to identity LPS
+        struct.pack_into("<4f", hdr, 280, -1.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, -1.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 1.0, 0.0)
+        hdr[344:348] = b"n+1\x00"
+        out_p = tmp_path / f"vox_{str(vox_offset).replace('.', '_')}_{len(extra_ext)}.nii"
+        out_p.write_bytes(bytes(hdr) + extra_ext + raw.tobytes(order="C"))
+        return out_p
+
+    # Reject single-file NIfTI-1 vox_offset < 352 and fractional offsets BEFORE reading or caching!
+    for bad_off in (348.0, 351.0, 0.0, -4.0, 352.5):
+        bad_p = _build_nii(bad_off)
+        cache_bad = tmp_path / f"cache_bad_{bad_off}"
+        conf_bad = seg_runner.SegRunnerConfig("cpu", "nnunet_cli", cache_bad, "SYN-R3")
+        with pytest.raises(seg_runner.SegmentationError):
+            seg_runner.run_segmentation(vol, conf_bad, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(bad_p)[0])
+        assert not any(cache_bad.glob("*.npz")) if cache_bad.exists() else True
+
+    # Valid vox_offset == 352 and vox_offset == 368 (with 16-byte NIfTI extension) match reference with 0 differing voxels
+    for ok_off, ext in ((352.0, b""), (368.0, b"\x00" * 16)):
+        ok_p = _build_nii(ok_off, ext)
+        cache_ok = tmp_path / f"cache_ok_{int(ok_off)}"
+        conf_ok = seg_runner.SegRunnerConfig("cpu", "nnunet_cli", cache_ok, "SYN-R3")
+        res1 = seg_runner.run_segmentation(vol, conf_ok, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(ok_p)[0])
+        canal = res1.labels["mandibular_canal"].data
+        assert int(np.count_nonzero(canal != (raw == 5))) == 0
+        assert seg_runner.run_segmentation(vol, conf_ok).from_cache is True
+
+
+def test_r3_p1_2_ekb_single_snapshot_allowlist_blocks_toctou_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ivn.knowledge import store as kb_store
+
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    kb = KnowledgeBase(tmp_path / "ekb_toctou.jsonl")
+    rid = kb.record_proposal(case_ref="SYN-R3-TOCTOU", site_fdi=46, candidates=cands, result=res, config=cfg)
+
+    other = "SYNTHETIC-REVIEWER-2"
+    old = tmp_path / "allow.json"
+    new = tmp_path / "new.json"
+    old_bytes = json.dumps({"reviewers": [REVIEWER]}).encode("utf-8")
+    old.write_bytes(old_bytes)
+    new.write_bytes(json.dumps({"reviewers": [other]}).encode("utf-8"))
+    link = tmp_path / "rotated.json"
+    _make_symlink_or_skip(link, new)
+
+    # Swap file to symlink IMMEDIATELY after single guarded read returns: authorization MUST still use hashed snapshot!
+    orig_read = kb_store._read_regular_file_no_follow
+
+    def _rotate_after_read(path: Path, *args: Any, **kwargs: Any) -> Any:
+        out = orig_read(path, *args, **kwargs)
+        if path == old and link.is_symlink():
+            link.replace(old)
+        return out
+
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", _rotate_after_read)
+    with pytest.raises(KnowledgeError):
+        kb.record_review(
+            rid,
+            reviewer=other,
+            reviewers_path=old,
+            verdict="rejected_all",
+            base_candidate_id=None,
+            approved_plan=None,
+            reasons={"_overall": {"code": "other", "text": "synthetic"}},
+        )
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", orig_read)
+    assert kb.verify()[0] == 1
+
+    # Fresh clean file: swapping AFTER single read while reviewer IS in original snapshot stores exact original hash
+    old2 = tmp_path / "allow2.json"
+    old2.write_bytes(old_bytes)
+    link2 = tmp_path / "rotated2.json"
+    _make_symlink_or_skip(link2, new)
+
+    def _rotate_after_read2(path: Path, *args: Any, **kwargs: Any) -> Any:
+        out = orig_read(path, *args, **kwargs)
+        if path == old2 and link2.is_symlink():
+            link2.replace(old2)
+        return out
+
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", _rotate_after_read2)
+    kb.record_review(
+        rid,
+        reviewer=REVIEWER,
+        reviewers_path=old2,
+        verdict="rejected_all",
+        base_candidate_id=None,
+        approved_plan=None,
+        reasons={"_overall": {"code": "other", "text": "synthetic"}},
+    )
+    monkeypatch.setattr(kb_store, "_read_regular_file_no_follow", orig_read)
+    import hashlib
+
+    row = kb.records()[-1]["review"]
+    assert row["reviewer"] == REVIEWER
+    assert row["reviewers_allowlist_sha256"] == hashlib.sha256(old_bytes).hexdigest()
+    assert kb.verify()[0] == 2
+
+
+def test_r3_p1_3_ekb_rejects_unicode_line_separators_before_strip_and_splits_lf_only(tmp_path: Path) -> None:
+    from ivn.knowledge import store as kb_store
+
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+    kb = KnowledgeBase(tmp_path / "ekb_ls.jsonl")
+    rid = kb.record_proposal(case_ref="SYN-R3-LS", site_fdi=46, candidates=cands, result=res, config=cfg)
+    kb.record_review(
+        rid, reviewer=REVIEWER, verdict="accepted", base_candidate_id="A", approved_plan=cands[0].plan, reasons={}
+    )
+
+    for bad_note in ("check\u2028", "check\u2029", "\u2028check", "a\u2028b", "check\u0085", "check\r"):
+        with pytest.raises(KnowledgeError):
+            kb.record_followup(rid, by=REVIEWER, date="2026-12-17", outcome={"note": bad_note})
+
+    # Ledger remains 100% intact and readable by both verify() and a fresh reader
+    assert kb.verify()[0] == 2
+    assert len(KnowledgeBase(kb.path).records()) == 1
+
+    # Strict LF-only splitter never splits on U+2028 / U+2029
+    lines = kb_store._split_jsonl_strict_lf('{"a":"x\u2028y"}\n{"b":"z\u2029w"}\n')
+    assert lines == ['{"a":"x\u2028y"}', '{"b":"z\u2029w"}']
+
+
+def test_r3_p1_4_p1_5_p2_1_p2_2_xnav_governance_units_pinned_preset_and_created_utc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ivn import nav_export as nav_mod
+
+    vol = np.ones((4, 4, 4), dtype=np.int16)
+    pkg_dir = tmp_path / "pkg"
+    files = xce.export_xnav_research(
+        pkg_dir,
+        case_id="SYN-R3-XNAV",
+        site_fdi=46,
+        volume=vol,
+        implant_id="IMP-46",
+        platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0,
+        length_mm=10.0,
+    )
+    j_path = files[xce.XNAV_JSON_NAME]
+    t_path = files[xce.XNAV_TAR_NAME]
+    n_path = files[xce.NAV_PLAN_NAME]
+    base = json.loads(j_path.read_text(encoding="utf-8"))
+    bounds = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+
+    def _repack(obj: dict[str, Any]) -> None:
+        raw_j = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        j_path.write_bytes(raw_j)
+        t_path.write_bytes(nav_mod.mininavident_style_tar({n_path.name: n_path.read_bytes(), j_path.name: raw_j}))
+
+    # P1-4a: Contradictory clinical claim in preset source rejected BEFORE write
+    claim = "APPROVED FOR CLINICAL SURGERY"
+    p_claim = tmp_path / "preset_claim.json"
+    preset_obj = json.loads(xce.PRESET_PATH.read_text(encoding="utf-8"))
+    preset_obj["values"]["xnav.image_position_mm"]["source"] = claim
+    p_claim.write_text(json.dumps(preset_obj), encoding="utf-8")
+    bad_out = tmp_path / "should_not_write"
+    with pytest.raises(NavExportError) as exc_claim:
+        xce.export_xnav_research(
+            bad_out,
+            case_id="SYN-R3-XNAV",
+            site_fdi=46,
+            volume=vol,
+            implant_id="IMP-46",
+            platform_lps=(1.0, 2.0, 3.0),
+            axis_lps=(0.0, 0.0, -1.0),
+            diameter_mm=4.0,
+            length_mm=10.0,
+            preset_path=p_claim,
+        )
+    _assert_zero_echo(exc_claim, (claim,))
+    assert not bad_out.exists()
+
+    # P1-4b: Falsifying assumption, roundtrip_check.label, or requires_doctor_confirmation fails BOTH verifiers
+    import copy as _copy
+
+    for mut_obj, mut_key, mut_val in (
+        ("image_position_assumption", "assumption", claim),
+        ("image_position_assumption", "requires_doctor_confirmation", False),
+        ("roundtrip_check", "label", claim),
+    ):
+        x_bad = _copy.deepcopy(base)
+        x_bad[mut_obj][mut_key] = mut_val
+        _repack(x_bad)
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_research_package(pkg_dir)
+        assert xce.verify_xnav_case_export_integrity(x_bad, **bounds).status == "FAIL"
+
+    # P1-5: Wrong/missing unit ("cm", None, True, deleted) fails BOTH verifiers AND nav_export.xnav_roundtrip_report
+    plan = nav_mod.read_nav_plan(n_path)
+    for bad_unit in ("cm", "in", "MM", None, True, 1):
+        x_unit = _copy.deepcopy(base)
+        x_unit["navident_research"]["unit"] = bad_unit
+        _repack(x_unit)
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_research_package(pkg_dir)
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_case_export_integrity(x_unit, **bounds)
+        with pytest.raises(NavExportError):
+            nav_mod.xnav_roundtrip_report(
+                plan, x_unit, x_unit["navident_research"], image_position=x_unit["image_position_mm"]
+            )
+    x_del_unit = _copy.deepcopy(base)
+    del x_del_unit["navident_research"]["unit"]
+    _repack(x_del_unit)
+    with pytest.raises(NavExportError):
+        xce.verify_xnav_research_package(pkg_dir)
+    with pytest.raises(NavExportError):
+        xce.verify_xnav_case_export_integrity(x_del_unit, **bounds)
+
+    # P2-1: Pinned boilerplate independent of mutable PRESET_PATH
+    p_dossier = tmp_path / "preset_bad_dossier.json"
+    bad_dossier = dict(json.loads(xce.PRESET_PATH.read_text(encoding="utf-8")), dossier="Nguyen Van A")
+    p_dossier.write_text(json.dumps(bad_dossier), encoding="utf-8")
+    with pytest.raises(NavExportError) as exc_cust:
+        xce.load_xnav_image_position(p_dossier)
+    _assert_zero_echo(exc_cust, ("Nguyen", "Van A"))
+    monkeypatch.setattr(xce, "PRESET_PATH", p_dossier)
+    with pytest.raises(NavExportError) as exc_def:
+        xce.load_xnav_image_position()
+    _assert_zero_echo(exc_def, ("Nguyen", "Van A"))
+
+    # P2-2: Non-string created_utc rejected in standalone QC while None and valid UTC strings pass
+    assert xce.verify_xnav_case_export_integrity(
+        {**base, "provenance": {"created_utc": None}}, **bounds
+    ).status == "PASS"
+    assert xce.verify_xnav_case_export_integrity(
+        {**base, "provenance": {"created_utc": "2024-02-29T00:00:00Z"}}, **bounds
+    ).status == "PASS"
+    for bad_utc in (False, True, 20102010, 3.14, ["2024-02-29T00:00:00Z"], {"ts": "2024-02-29T00:00:00Z"}):
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_case_export_integrity({**base, "provenance": {"created_utc": bad_utc}}, **bounds)
+        with pytest.raises(NavExportError):
+            xce.verify_xnav_case_export_integrity(
+                {**base, "provenance": {"created_utc": bad_utc}}, **bounds, require_phi_free=False
+            )
+
+
+def test_r3_p3_1_ekb_append_o1_fast_path_zero_quadratic_copies_and_tamper_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy as _copy
+    from ivn.knowledge import store as kb_store
+
+    cands, cfg = _sample_decision_bundle()
+    res = decide(cands, cfg)
+
+    # Assert ZERO quadratic event list deep-copies during sequential appends (8 and 16 proposals)
+    for count in (8, 16):
+        kb = KnowledgeBase(tmp_path / f"linear_{count}.jsonl")
+        list_copies: list[int] = []
+        real_deepcopy = _copy.deepcopy
+
+        def _track_deepcopy(obj: Any, *args: Any, **kwargs: Any) -> Any:
+            if type(obj) is list:
+                list_copies.append(len(obj))
+            return real_deepcopy(obj, *args, **kwargs)
+
+        monkeypatch.setattr(kb_store.copy, "deepcopy", _track_deepcopy)
+        for idx in range(count):
+            kb.record_proposal(
+                case_ref=f"SYN-LIN-{idx:02d}", site_fdi=46, candidates=cands, result=res, config=cfg
+            )
+        monkeypatch.setattr(kb_store.copy, "deepcopy", real_deepcopy)
+        assert sum(list_copies) == 0, f"Expected 0 event copies on append, got {sum(list_copies)}"
+        assert kb.verify()[0] == count
+
+    # Independent verify(), records(), AND subsequent append still catch external 1-byte mid-file tampering
+    kb_t = KnowledgeBase(tmp_path / "linear_16.jsonl")
+    raw_lines = kb_t.path.read_text(encoding="utf-8").split("\n")
+    raw_lines[0] = raw_lines[0].replace("SYN-LIN-00", "SYN-LIN-99", 1)
+    kb_t.path.write_text("\n".join(raw_lines), encoding="utf-8")
+    with pytest.raises(KnowledgeError):
+        kb_t.verify()
+    with pytest.raises(KnowledgeError):
+        kb_t.records()
+    with pytest.raises(KnowledgeError):
+        kb_t.record_proposal(case_ref="SYN-LIN-AFTER", site_fdi=46, candidates=cands, result=res, config=cfg)

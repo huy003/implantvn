@@ -36,9 +36,10 @@ from ivn.decision.model import (
     DecisionError,
     ImplantPlan,
     _finite_number,
+    _is_ai,
     _validate_reviewer,
 )
-from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+from ivn.phi_f06_guard import PhiF06GuardError, has_dicom_numeric_tag, validate_clean_identifier
 
 from .corrections import REASON_CODES, changed_fields, plan_deltas
 
@@ -159,82 +160,8 @@ _MAX_EKB_SCAN_DEPTH = 48
 _LEGACY_RECORD_ID_RE = re.compile(r"\Alegacy0{6,}\d{1,4}\Z")
 _HEX16_RECORD_ID_RE = re.compile(r"\A[0-9a-f]{16}\Z")
 _VN_PHONE_INLINE_RE = re.compile(r"(?:84|0)[1-9]\d{8,9}")
-_CLINICIAN_TITLE_PREFIX_RE = re.compile(
-    r"\A(?:BS(?:CKI{1,2})?\.?|TS\.?|PGS\.?|GS\.?|ThS\.?|Dr\.?)\s+\S",
-    re.IGNORECASE,
-)
-_SUPP_F06_HU_GV_RE = re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-_SUPP_F06_D_CLASS_RE = re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-_SUPP_F06_VN_GREY_RE = re.compile(
-    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
-)
-_SUPP_DICOM_TAG_RE = re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
-    r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
-    re.IGNORECASE,
-)
-_SUPP_SPACED_PHI_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"d[\W_]+o[\W_]+b"
-    r"|m[\W_]+r[\W_]+n"
-    r"|c[\W_]+c[\W_]+c[\W_]+d"
-    r"|c[\W_]+m[\W_]+n[\W_]+d"
-    r"|s[\W_]+d[\W_]+t"
-    r"|s[\W_]+s[\W_]+n"
-    r"|b[\W_]+h[\W_]+y[\W_]+t"
-    r")(?![a-z0-9])"
-)
-_VN_SURNAMES_TC = (
-    r"(?:Nguyen|Tran|Le|Pham|Hoang|Huynh|Phan|Vu|Vo|Dang|Bui|Do|Ho|Ngo|Duong|Ly|Truong|Dinh|Luu|Trinh|Mai)"
-)
-_VN_MIDDLES_TC = (
-    r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
-)
-_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
-_VN_SURNAMES_NO_DO_LOWER = (
-    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
-)
-_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_VN_MIDDLES_NGUYEN_LOWER = (
-    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
-)
-_SUPP_VN_NAME_TC_RE = re.compile(
-    r"(?<![A-Za-z0-9])" + _VN_SURNAMES_TC + r"[\s_.-]+" + _VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
-)
-_SUPP_VN_NAME_UPPER_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    + _VN_SURNAMES_TC.upper()
-    + r"[\s_.-]+"
-    + _VN_MIDDLES_TC.upper()
-    + r"[\s_.-]+[A-Z]{1,24}(?![A-Za-z0-9])"
-)
-_SUPP_VN_NAME_JOINED_RE = re.compile(
-    r"(?<![a-z0-9])"
-    + _VN_SURNAMES_TC.lower()
-    + r"[_.-]+"
-    + _VN_MIDDLES_TC.lower()
-    + r"[_.-]+[a-z]{1,24}(?![a-z0-9])"
-)
-_SUPP_VN_NAME_LOWER_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    + _VN_SURNAMES_SAFE_LOWER + r"\s+" + _VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
-    + r"|nguyen\s+" + _VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
-    + r"|" + _VN_SURNAMES_NO_DO_LOWER + r"\s+" + _VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
-    + r"|do\s+" + _VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
-    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _VN_SURNAMES_TC.lower()
-    + r")(?![a-z0-9])"
-)
+_EKB_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+_JSONL_FORBIDDEN_LINEBREAKS = ("\n", "\r", "\u2028", "\u2029")
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
@@ -288,13 +215,17 @@ def _ensure_safe_kb_path(kb_path: Path, *, create_parent: bool) -> None:
         raise KnowledgeError("đường dẫn kho tri thức phải là file thường")
 
 
-def _read_regular_file_no_follow(
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_regular_file_no_follow_with_stat(
     path: Path,
     *,
     missing_ok: bool,
     symlink_err: str,
     read_err: str,
-) -> bytes | None:
+) -> tuple[bytes, tuple[int, int, int, int, int]] | None:
     if _is_symlink_or_junction(path) or _has_symlink_in_chain(path):
         raise KnowledgeError(symlink_err)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
@@ -319,6 +250,7 @@ def _read_regular_file_no_follow(
             and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
         ):
             raise KnowledgeError(symlink_err)
+        sig = _stat_sig(st_fd)
     except KnowledgeError:
         os.close(fd)
         raise
@@ -327,53 +259,25 @@ def _read_regular_file_no_follow(
         raise KnowledgeError(read_err) from None
     try:
         with os.fdopen(fd, "rb") as fh:
-            return fh.read()
+            return fh.read(), sig
     except OSError:
         raise KnowledgeError(read_err) from None
 
 
-def _fold_ascii_for_guard(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    nfd = unicodedata.normalize("NFD", nfkc)
-    out = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
-    return out.replace("\u0111", "d").replace("\u0110", "D")
-
-
-def _has_forbidden_non_ascii_letter(text: str) -> bool:
-    for ch in text:
-        if unicodedata.category(ch) == "Lm":
-            return True
-    folded = _fold_ascii_for_guard(text)
-    for ch in folded:
-        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
-            return True
-    return False
-
-
-def _has_supplemental_phi_or_f06(text: str, *, allow_clinician_title: bool = False) -> bool:
-    if _has_forbidden_non_ascii_letter(text):
-        return True
-    folded = _fold_ascii_for_guard(text)
-    camel_folded = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", _CAMEL_ACRONYM_RE.sub(r"\1 \2", folded))
-    fl = folded.lower()
-    if (
-        _SUPP_F06_HU_GV_RE.search(folded)
-        or _SUPP_F06_HU_GV_RE.search(camel_folded)
-        or _SUPP_F06_D_CLASS_RE.search(folded)
-        or _SUPP_F06_VN_GREY_RE.search(fl)
-        or _SUPP_DICOM_TAG_RE.search(fl)
-        or _SUPP_SPACED_PHI_RE.search(fl)
-    ):
-        return True
-    if allow_clinician_title and _CLINICIAN_TITLE_PREFIX_RE.match(folded.strip()):
-        return False
-    return bool(
-        _SUPP_VN_NAME_TC_RE.search(folded)
-        or _SUPP_VN_NAME_TC_RE.search(camel_folded)
-        or _SUPP_VN_NAME_UPPER_RE.search(folded)
-        or _SUPP_VN_NAME_JOINED_RE.search(fl)
-        or _SUPP_VN_NAME_LOWER_RE.search(fl)
+def _read_regular_file_no_follow(
+    path: Path,
+    *,
+    missing_ok: bool,
+    symlink_err: str,
+    read_err: str,
+) -> bytes | None:
+    snap = _read_regular_file_no_follow_with_stat(
+        path,
+        missing_ok=missing_ok,
+        symlink_err=symlink_err,
+        read_err=read_err,
     )
+    return None if snap is None else snap[0]
 
 
 def _raise_phi_f06_error(lineno: int | None = None) -> None:
@@ -398,23 +302,25 @@ def _check_clean_ekb_text(
 ) -> None:
     if type(val) is not str:
         _raise_phi_f06_error(lineno)
+    # Validate original text (both raw and NFKC) BEFORE stripping whitespace so U+2028/U+2029/C1 controls fail closed.
+    for variant in (val, unicodedata.normalize("NFKC", val)):
+        for ch in variant:
+            if (not is_key) and ch in ("\n", "\t"):
+                continue
+            code = ord(ch)
+            if code < 32 or code == 127 or unicodedata.category(ch) in _EKB_FORBIDDEN_UNICODE_CATS:
+                _raise_phi_f06_error(lineno)
     if is_key:
-        if not val or not val.strip() or val != val.strip():
+        if not val or not val.strip(" \t\n") or val != val.strip():
             _raise_phi_f06_error(lineno)
         compact, tokens = _normalize_pii_key(val)
         if compact in _PII_KEYS_COMPACT or any(tok in _PII_STANDALONE_TOKENS for tok in tokens):
             _raise_phi_f06_error(lineno)
         target = val
     else:
-        for ch in val:
-            code = ord(ch)
-            if (code < 32 and ch not in ("\n", "\t")) or code == 127:
-                _raise_phi_f06_error(lineno)
-            if unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn"):
-                _raise_phi_f06_error(lineno)
         if val == "":
             return
-        target = re.sub(r"[\t\n]+", " ", val).strip()
+        target = re.sub(r"[\t\n]+", " ", val).strip(" \t\n")
         if not target:
             _raise_phi_f06_error(lineno)
     try:
@@ -424,10 +330,9 @@ def _check_clean_ekb_text(
             ascii_only=ascii_only,
             max_len=max_len,
             allow_iso_utc=(not is_key) and allow_iso_utc,
+            allow_clinician_title=(not is_key) and allow_clinician_title,
         )
     except PhiF06GuardError:
-        _raise_phi_f06_error(lineno)
-    if _has_supplemental_phi_or_f06(target, allow_clinician_title=(not is_key) and allow_clinician_title):
         _raise_phi_f06_error(lineno)
 
 
@@ -464,7 +369,7 @@ def _check_record_id_clean(rec_id: object, *, lineno: int | None = None) -> None
         _HEX16_RECORD_ID_RE.fullmatch(rec_id)
         and any(ch in "abcdef" for ch in rec_id)
         and not _VN_PHONE_INLINE_RE.search(rec_id)
-        and not _SUPP_DICOM_TAG_RE.search(rec_id)
+        and not has_dicom_numeric_tag(rec_id)
     ):
         return
     _check_clean_ekb_text(rec_id, is_key=False, ascii_only=True, max_len=64, lineno=lineno)
@@ -624,7 +529,7 @@ def _strict_json_loads_line(line: str, lineno: int) -> dict:
 
 def _canonical_json(obj: dict) -> str:
     try:
-        return json.dumps(
+        out = json.dumps(
             obj,
             sort_keys=True,
             ensure_ascii=False,
@@ -633,6 +538,15 @@ def _canonical_json(obj: dict) -> str:
         )
     except (TypeError, ValueError):
         raise KnowledgeError("dữ liệu không thể tuần tự hóa JSON hợp lệ (NaN/Inf/kiểu lạ)") from None
+    if any(ch in out for ch in _JSONL_FORBIDDEN_LINEBREAKS):
+        raise KnowledgeError("dữ liệu JSONL chứa ký tự ngắt dòng Unicode bị cấm (0 echo)")
+    return out
+
+
+def _split_jsonl_strict_lf(text: str) -> list[str]:
+    if not text.endswith("\n"):
+        raise KnowledgeError("kho tri thức bị cắt cụt (thiếu ký tự xuống dòng ở cuối file)")
+    return text[:-1].split("\n")
 
 
 def _hash(ev: dict) -> str:
@@ -640,15 +554,20 @@ def _hash(ev: dict) -> str:
     return hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
 
 
-def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str]:
-    """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được; ngoài cwd/KB chỉ giữ tên file) và tính SHA-256."""
+def _read_allowlist_snapshot(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str, bytes]:
+    """Đọc 1 lần duy nhất (O_NOFOLLOW), chuẩn hóa đường dẫn tương đối an toàn và trả (rel_str, sha256, raw_bytes)."""
     if not isinstance(reviewers_path, (str, os.PathLike)):
         raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
     if isinstance(reviewers_path, str) and not reviewers_path.strip():
         raise KnowledgeError("đường dẫn danh sách người duyệt không hợp lệ")
     p = Path(reviewers_path)
-    if _is_symlink_or_junction(p) or _has_symlink_in_chain(p):
-        raise KnowledgeError("từ chối đường dẫn danh sách người duyệt qua symlink")
+    raw_bytes = _read_regular_file_no_follow(
+        p,
+        missing_ok=False,
+        symlink_err="từ chối đường dẫn danh sách người duyệt qua symlink",
+        read_err="không đọc được danh sách người duyệt",
+    )
+    assert raw_bytes is not None
 
     norm_p = Path(os.path.normpath(p))
     rel_str: str | None = None
@@ -681,15 +600,38 @@ def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tupl
             _check_allowlist_rel_path(resolved.name)
             rel_str = resolved.name
 
-    raw_bytes = _read_regular_file_no_follow(
-        p,
-        missing_ok=False,
-        symlink_err="từ chối đường dẫn danh sách người duyệt qua symlink",
-        read_err="không đọc được danh sách người duyệt",
-    )
-    assert raw_bytes is not None
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    return rel_str, sha256, raw_bytes
+
+
+def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str]:
+    """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được; ngoài cwd/KB chỉ giữ tên file) và tính SHA-256."""
+    rel_str, sha256, _ = _read_allowlist_snapshot(reviewers_path, kb_path)
     return rel_str, sha256
+
+
+def _parse_allowlist_snapshot(raw_bytes: bytes) -> frozenset[str]:
+    """Giải mã và kiểm tra danh sách người duyệt từ đúng snapshot byte đã băm SHA-256 (không mở lại path)."""
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được") from None
+    try:
+        payload = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được") from None
+    if type(payload) is not dict or type(payload.get("reviewers")) is not list:
+        raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được")
+    reviewers: list[str] = []
+    for item in payload["reviewers"]:
+        if type(item) is not str or not item.strip() or item != item.strip():
+            raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được")
+        if _is_ai(item):
+            raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được")
+        reviewers.append(item)
+    if not reviewers:
+        raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được")
+    return frozenset(reviewers)
 
 
 def _validate_reviewer_zero_echo(
@@ -702,13 +644,21 @@ def _validate_reviewer_zero_echo(
     if type(who) is not str or not who.strip() or who != who.strip():
         raise KnowledgeError(f"{context} phải là tên người duyệt hợp lệ (không rỗng, không phải AI/agent)")
     _check_clean_ekb_text(who, is_key=False, allow_clinician_title=True, max_len=128)
-    allowlist_audit: tuple[str, str] | None = (
-        _allowlist_audit_metadata(reviewers_path, kb_path)
-        if reviewers_path is not None
-        else None
-    )
+    if reviewers_path is not None:
+        rel_str, sha256, raw_bytes = _read_allowlist_snapshot(reviewers_path, kb_path)
+        if _is_ai(who):
+            raise KnowledgeError(f"{context} bị từ chối: AI/agent không được duyệt")
+        allowed = _parse_allowlist_snapshot(raw_bytes)
+        if who not in allowed:
+            raise KnowledgeError(f"{context} không có trong danh sách người duyệt (config/reviewers.json)")
+        return who, (rel_str, sha256)
     try:
-        _validate_reviewer(who, err_cls=KnowledgeError, context=context, reviewers_path=reviewers_path)
+        _validate_reviewer(
+            who,
+            err_cls=KnowledgeError,
+            context=context,
+            reviewers_path=None,
+        )
     except KnowledgeError as exc:
         msg = str(exc)
         if "AI" in msg:
@@ -716,7 +666,7 @@ def _validate_reviewer_zero_echo(
         if "không có trong danh sách" in msg:
             raise KnowledgeError(f"{context} không có trong danh sách người duyệt (config/reviewers.json)") from None
         raise KnowledgeError("danh sách người duyệt không hợp lệ hoặc không đọc được") from None
-    return who, allowlist_audit
+    return who, None
 
 
 def _new_clean_record_id() -> str:
@@ -726,9 +676,65 @@ def _new_clean_record_id() -> str:
             validate_clean_identifier(rid, field_name="record_id", ascii_only=True, max_len=64)
         except PhiF06GuardError:
             continue
-        if not _has_supplemental_phi_or_f06(rid):
-            return rid
+        return rid
     raise KnowledgeError("không tạo được record_id sạch")
+
+
+def _verify_jsonl_segment(
+    tail_bytes: bytes,
+    *,
+    start_lineno: int,
+    prev: str | None,
+    collect: list[dict] | None,
+) -> tuple[int, str | None]:
+    try:
+        tail_text = tail_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise KnowledgeError("kho tri thức không phải UTF-8 hợp lệ") from None
+    lines = _split_jsonl_strict_lf(tail_text)
+    n = start_lineno - 1
+    for offset, line in enumerate(lines):
+        n = start_lineno + offset
+        if not line.strip():
+            raise KnowledgeError(f"kho tri thức có dòng trống bất thường ở dòng {n}")
+        ev = _strict_json_loads_line(line, n)
+        try:
+            if type(ev) is not dict:
+                raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
+            for req in _REQUIRED_EVENT_FIELDS:
+                if req not in ev:
+                    raise KnowledgeError(f"kho tri thức thiếu trường {req!r} ở dòng {n}")
+            _scan_event_envelope(ev, lineno=n)
+            schema = ev.get("schema")
+            seq = ev.get("seq")
+            ev_type = ev.get("type")
+            rec_id = ev.get("record_id")
+            data = ev.get("data")
+            ev_hash = ev.get("hash")
+            if (
+                isinstance(schema, _BOOL_TYPES)
+                or schema != SCHEMA_VERSION
+                or isinstance(seq, _BOOL_TYPES)
+                or seq != n
+                or ev_type not in _VALID_EVENT_TYPES
+                or type(rec_id) is not str
+                or not rec_id
+                or type(data) is not dict
+                or type(ev_hash) is not str
+                or not _SHA256_HEX_RE.fullmatch(ev_hash)
+                or ev.get("prev") != prev
+            ):
+                raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
+            if _hash(ev) != ev_hash:
+                raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
+            prev = ev_hash
+            if collect is not None:
+                collect.append(ev)
+        except KnowledgeError:
+            raise
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}") from None
+    return n, prev
 
 
 class KnowledgeBase:
@@ -739,6 +745,7 @@ class KnowledgeBase:
             raise KnowledgeError("đường dẫn kho tri thức không được rỗng")
         self.path = Path(path)
         self._verified_prefix: tuple[int, bytes, list[dict], str | None] | None = None
+        self._append_tip: tuple[tuple[int, int, int, int, int], int, str | None] | None = None
         _ensure_safe_kb_path(self.path, create_parent=True)
 
     @classmethod
@@ -809,8 +816,6 @@ class KnowledgeBase:
             validate_clean_identifier(case_ref, field_name="case_ref", ascii_only=True, max_len=64)
         except PhiF06GuardError:
             raise KnowledgeError("case_ref phải là mã giả danh sạch, cấm chứa dữ liệu định danh hoặc PHI/F06") from None
-        if _has_supplemental_phi_or_f06(case_ref):
-            raise KnowledgeError("case_ref phải là mã giả danh sạch, cấm chứa dữ liệu định danh hoặc PHI/F06")
         if isinstance(site_fdi, _BOOL_TYPES) or not isinstance(site_fdi, (int, np.integer)):
             raise KnowledgeError("site_fdi phải là số nguyên dương")
         site_fdi_int = int(site_fdi)
@@ -953,16 +958,24 @@ class KnowledgeBase:
 
     # ---- đọc --------------------------------------------------------------
     def records(self) -> list[dict]:
-        return list(self._records().values())
+        return copy.deepcopy(list(self._records().values()))
 
     def verify(self) -> tuple[int, str | None]:
-        """Kiểm tra chuỗi hash. Trả (số_bản_ghi, hash_cuối) hoặc (0, None) nếu rỗng.
+        """Kiểm tra chuỗi hash độc lập từ byte 0. Trả (số_bản_ghi, hash_cuối) hoặc (0, None) nếu rỗng.
 
         Raise KnowledgeError nếu file bị sửa, xóa/đảo dòng, cắt cụt, JSON vỡ hoặc lỗi UTF-8.
         Lưu ý: phát hiện cắt xóa dòng cuối cần neo hash ngoài (external anchor).
         """
-        events, last_hash = self._events_verified(use_cache=False)
-        return (len(events), last_hash)
+        _ensure_safe_kb_path(self.path, create_parent=False)
+        raw_bytes = _read_regular_file_no_follow(
+            self.path,
+            missing_ok=True,
+            symlink_err="từ chối đường dẫn kho tri thức qua symlink",
+            read_err="không đọc được kho tri thức",
+        )
+        if not raw_bytes:
+            return (0, None)
+        return _verify_jsonl_segment(raw_bytes, start_lineno=1, prev=None, collect=None)
 
     # ---- nội bộ -----------------------------------------------------------
     def _events(self) -> list[dict]:
@@ -979,10 +992,8 @@ class KnowledgeBase:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
             raise KnowledgeError("kho tri thức không phải UTF-8 hợp lệ") from None
-        if not text.endswith("\n"):
-            raise KnowledgeError("kho tri thức bị cắt cụt (thiếu ký tự xuống dòng ở cuối file)")
         events: list[dict] = []
-        for lineno, line in enumerate(text.splitlines(), 1):
+        for lineno, line in enumerate(_split_jsonl_strict_lf(text), 1):
             if not line.strip():
                 raise KnowledgeError(f"kho tri thức có dòng trống bất thường ở dòng {lineno}")
             ev = _strict_json_loads_line(line, lineno)
@@ -1010,8 +1021,8 @@ class KnowledgeBase:
             prefix_len, _prefix_digest, cached_events, prev = cached
             tail_bytes = raw_bytes[prefix_len:]
             if not tail_bytes:
-                return copy.deepcopy(cached_events), prev
-            events = copy.deepcopy(cached_events)
+                return list(cached_events), prev
+            events = list(cached_events)
             start_lineno = len(events) + 1
         else:
             tail_bytes = raw_bytes
@@ -1019,61 +1030,58 @@ class KnowledgeBase:
             prev = None
             start_lineno = 1
 
-        try:
-            tail_text = tail_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            raise KnowledgeError("kho tri thức không phải UTF-8 hợp lệ") from None
-        if not tail_text.endswith("\n"):
-            raise KnowledgeError("kho tri thức bị cắt cụt (thiếu ký tự xuống dòng ở cuối file)")
-
-        for offset, line in enumerate(tail_text.splitlines()):
-            n = start_lineno + offset
-            if not line.strip():
-                raise KnowledgeError(f"kho tri thức có dòng trống bất thường ở dòng {n}")
-            ev = _strict_json_loads_line(line, n)
-            try:
-                if type(ev) is not dict:
-                    raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
-                for req in _REQUIRED_EVENT_FIELDS:
-                    if req not in ev:
-                        raise KnowledgeError(f"kho tri thức thiếu trường {req!r} ở dòng {n}")
-                _scan_event_envelope(ev, lineno=n)
-                schema = ev.get("schema")
-                seq = ev.get("seq")
-                ev_type = ev.get("type")
-                rec_id = ev.get("record_id")
-                data = ev.get("data")
-                ev_hash = ev.get("hash")
-                if (
-                    isinstance(schema, _BOOL_TYPES)
-                    or schema != SCHEMA_VERSION
-                    or isinstance(seq, _BOOL_TYPES)
-                    or seq != n
-                    or ev_type not in _VALID_EVENT_TYPES
-                    or type(rec_id) is not str
-                    or not rec_id
-                    or type(data) is not dict
-                    or type(ev_hash) is not str
-                    or not _SHA256_HEX_RE.fullmatch(ev_hash)
-                    or ev.get("prev") != prev
-                ):
-                    raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
-                if _hash(ev) != ev_hash:
-                    raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}")
-                prev = ev_hash
-                events.append(ev)
-            except KnowledgeError:
-                raise
-            except (AttributeError, KeyError, TypeError, ValueError):
-                raise KnowledgeError(f"kho tri thức bị sửa hoặc hỏng ở dòng {n}") from None
-
+        _count, prev = _verify_jsonl_segment(
+            tail_bytes,
+            start_lineno=start_lineno,
+            prev=prev,
+            collect=events,
+        )
         self._verified_prefix = (
             len(raw_bytes),
             hashlib.sha256(raw_bytes).digest(),
-            copy.deepcopy(events),
+            events,
             prev,
         )
-        return events, prev
+        return list(events), prev
+
+    def _tip_for_append(self) -> tuple[int, str | None, tuple[int, int, int, int, int] | None]:
+        """O(1) incremental count/hash fast path for append; falls back to full cold verification on any external change."""
+        _ensure_safe_kb_path(self.path, create_parent=False)
+        tip = self._append_tip
+        if tip is not None:
+            tip_stat, tip_count, tip_hash = tip
+            try:
+                st = os.lstat(self.path)
+            except FileNotFoundError:
+                self._append_tip = None
+                return 0, None, None
+            except OSError:
+                self._append_tip = None
+                raise KnowledgeError("không kiểm tra được file kho tri thức") from None
+            if stat.S_ISLNK(st.st_mode):
+                self._append_tip = None
+                raise KnowledgeError("từ chối đường dẫn kho tri thức qua symlink")
+            if not stat.S_ISREG(st.st_mode):
+                self._append_tip = None
+                raise KnowledgeError("đường dẫn kho tri thức phải là file thường")
+            if _stat_sig(st) == tip_stat:
+                return tip_count, tip_hash, tip_stat
+            self._append_tip = None
+
+        snap = _read_regular_file_no_follow_with_stat(
+            self.path,
+            missing_ok=True,
+            symlink_err="từ chối đường dẫn kho tri thức qua symlink",
+            read_err="không đọc được kho tri thức",
+        )
+        if snap is None:
+            return 0, None, None
+        raw_bytes, st_sig = snap
+        if not raw_bytes:
+            return 0, None, st_sig
+        count, last_hash = _verify_jsonl_segment(raw_bytes, start_lineno=1, prev=None, collect=None)
+        self._append_tip = (st_sig, count, last_hash)
+        return count, last_hash, st_sig
 
     def _records(self) -> dict[str, dict]:
         events, _ = self._events_verified()
@@ -1095,8 +1103,8 @@ class KnowledgeBase:
         _check_record_id_clean(record_id)
         _validate_json_keys(data)
         _scan_pii(data)
-        evs, last_hash = self._events_verified()
-        ev = {"schema": SCHEMA_VERSION, "seq": len(evs) + 1, "type": typ, "record_id": record_id,
+        event_count, last_hash, expected_stat = self._tip_for_append()
+        ev = {"schema": SCHEMA_VERSION, "seq": event_count + 1, "type": typ, "record_id": record_id,
               "t": datetime.now(timezone.utc).isoformat(), "data": data,
               "prev": last_hash}
         ev["hash"] = _hash(ev)
@@ -1131,9 +1139,18 @@ class KnowledgeBase:
                 and (st_link.st_ino != st_fd.st_ino or st_link.st_dev != st_fd.st_dev)
             ):
                 raise KnowledgeError("từ chối ghi kho tri thức qua symlink")
+            if expected_stat is None:
+                if st_fd.st_size != 0:
+                    self._append_tip = None
+                    raise KnowledgeError("kho tri thức đã bị thay đổi đồng thời trước khi ghi")
+            elif _stat_sig(st_fd) != expected_stat:
+                self._append_tip = None
+                raise KnowledgeError("kho tri thức đã bị thay đổi đồng thời trước khi ghi")
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+            st_after = os.fstat(f.fileno())
+            self._append_tip = (_stat_sig(st_after), ev["seq"], ev["hash"])
 
 
 __all__ = ["KnowledgeBase", "KnowledgeError", "VERDICTS", "DecisionError"]

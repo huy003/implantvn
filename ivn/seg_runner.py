@@ -1661,6 +1661,10 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
         raise SegmentationError(
             f"Unsupported NIfTI magic {magic!r} in '{nifti_path.name}' (expected single-file NIfTI-1)"
         )
+    if len(blob) < 352:
+        raise SegmentationError(
+            f"Truncated single-file NIfTI-1 header/extender in '{nifti_path.name}' ({len(blob)} bytes < 352)"
+        )
 
     dims = struct.unpack_from(endian + "8h", blob, 40)
     ndim = dims[0]
@@ -1679,8 +1683,10 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
 
     pixdim = struct.unpack_from(endian + "8f", blob, 76)
     vox_offset_raw = float(struct.unpack_from(endian + "f", blob, 108)[0])
-    if not math.isfinite(vox_offset_raw):
-        raise SegmentationError(f"Invalid NIfTI vox_offset={vox_offset_raw}")
+    if not math.isfinite(vox_offset_raw) or not vox_offset_raw.is_integer() or vox_offset_raw < 352.0:
+        raise SegmentationError(
+            f"Invalid NIfTI-1 single-file vox_offset={vox_offset_raw} (must be finite integer >= 352)"
+        )
     vox_offset = int(vox_offset_raw)
     scl_slope = float(struct.unpack_from(endian + "f", blob, 112)[0])
     scl_inter = float(struct.unpack_from(endian + "f", blob, 116)[0])
@@ -1710,7 +1716,7 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
         )
 
     affine_lps = _ijk_ras_to_lps(affine_ras)
-    if vox_offset < 348 or vox_offset > len(blob):
+    if vox_offset < 352 or vox_offset > len(blob):
         raise SegmentationError(f"Invalid NIfTI vox_offset={vox_offset}")
 
     expected_bytes = ni * nj * nk * itemsize

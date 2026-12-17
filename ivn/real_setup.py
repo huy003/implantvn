@@ -256,70 +256,7 @@ _ISO_AWARE_DT_RE = re.compile(
     r"(?P<h>[0-9]{2}):(?P<mi>[0-9]{2})(?::(?P<s>[0-9]{2})(?:\.(?P<frac>[0-9]{1,9}))?)?"
     r"(?P<tz>Z|[+-][0-9]{2}:[0-9]{2})\Z"
 )
-_SETUP_CLINICIAN_TITLE_RE = re.compile(
-    r"\A(?:BS(?:CKI{1,2})?\.?|TS\.?|PGS\.?|GS\.?|ThS\.?|Dr\.?)\s+\S",
-    re.IGNORECASE,
-)
-_SETUP_SUPP_F06_HU_GV_RE = re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-_SETUP_SUPP_F06_D_CLASS_RE = re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-_SETUP_SUPP_F06_VN_GREY_RE = re.compile(
-    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
-)
-_SETUP_SUPP_DICOM_TAG_RE = re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
-    r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
-    re.IGNORECASE,
-)
-_SETUP_SUPP_SPACED_PHI_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"d[\W_]+o[\W_]+b"
-    r"|m[\W_]+r[\W_]+n"
-    r"|c[\W_]+c[\W_]+c[\W_]+d"
-    r"|c[\W_]+m[\W_]+n[\W_]+d"
-    r"|s[\W_]+d[\W_]+t"
-    r"|s[\W_]+s[\W_]+n"
-    r"|b[\W_]+h[\W_]+y[\W_]+t"
-    r")(?![a-z0-9])"
-)
-_SETUP_VN_SURNAMES_TC = (
-    r"(?:Nguyen|Tran|Le|Pham|Hoang|Huynh|Phan|Vu|Vo|Dang|Bui|Do|Ho|Ngo|Duong|Ly|Truong|Dinh|Luu|Trinh|Mai)"
-)
-_SETUP_VN_MIDDLES_TC = (
-    r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
-)
-_SETUP_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
-_SETUP_VN_SURNAMES_NO_DO_LOWER = (
-    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
-)
-_SETUP_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_SETUP_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_SETUP_VN_MIDDLES_NGUYEN_LOWER = (
-    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
-)
-_SETUP_SUPP_VN_NAME_RE = re.compile(
-    r"(?<![A-Za-z0-9])" + _SETUP_VN_SURNAMES_TC + r"[\s_.-]+" + _SETUP_VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])" + _SETUP_VN_SURNAMES_TC.upper() + r"[\s_.-]+" + _SETUP_VN_MIDDLES_TC.upper() + r"[\s_.-]+[A-Z]{1,24}(?![A-Za-z0-9])"
-    r"|(?i:(?<![a-z0-9])" + _SETUP_VN_SURNAMES_TC + r"[_.-]+" + _SETUP_VN_MIDDLES_TC + r"[_.-]+[a-z]{1,24}(?![a-z0-9]))"
-)
-_SETUP_SUPP_VN_NAME_LOWER_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
-    + _SETUP_VN_SURNAMES_SAFE_LOWER + r"\s+" + _SETUP_VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
-    + r"|nguyen\s+" + _SETUP_VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
-    + r"|" + _SETUP_VN_SURNAMES_NO_DO_LOWER + r"\s+" + _SETUP_VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
-    + r"|do\s+" + _SETUP_VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
-    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _SETUP_VN_SURNAMES_TC.lower()
-    + r")(?![a-z0-9])"
-)
+_SETUP_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 
 
 def _parse_iso_approved_at(at: object) -> bool:
@@ -369,82 +306,37 @@ def _parse_iso_approved_at(at: object) -> bool:
     return True
 
 
-def _fold_setup_ascii(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    nfd = unicodedata.normalize("NFD", nfkc)
-    out = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
-    return out.replace("\u0111", "d").replace("\u0110", "D")
-
-
-def _setup_has_forbidden_non_ascii_letter(text: str) -> bool:
-    for ch in text:
-        if unicodedata.category(ch) == "Lm":
-            return True
-    folded = _fold_setup_ascii(text)
-    for ch in folded:
-        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
-            return True
-    return False
-
-
 def _check_clean_unlock_text(text: object, *, is_key: bool, allow_clinician: bool = False) -> None:
     if type(text) is not str:
         raise SetupError("Cấu hình mở khóa chứa chuỗi không hợp lệ")
     if is_key:
-        if not text or not text.strip() or text != text.strip():
+        if not text or not text.strip(" \t\n") or text != text.strip():
             raise SetupError("Cấu hình mở khóa chứa khóa rỗng hoặc có khoảng trắng thừa")
         probe = text
     else:
-        for ch in text:
-            code = ord(ch)
-            if (code < 32 and ch not in ("\n", "\t")) or code == 127:
-                raise SetupError("Cấu hình mở khóa chứa ký tự điều khiển bị cấm (0 echo)")
-            if unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn"):
-                raise SetupError("Cấu hình mở khóa chứa ký tự Unicode ẩn bị cấm (0 echo)")
+        for variant in (text, unicodedata.normalize("NFKC", text)):
+            for ch in variant:
+                if ch in ("\n", "\t"):
+                    continue
+                code = ord(ch)
+                if code < 32 or code == 127 or unicodedata.category(ch) in _SETUP_FORBIDDEN_UNICODE_CATS:
+                    raise SetupError("Cấu hình mở khóa chứa ký tự điều khiển hoặc Unicode ẩn bị cấm (0 echo)")
         if text == "":
             return
-        probe = re.sub(r"[\t\n]+", " ", text).strip()
+        probe = re.sub(r"[\t\n]+", " ", text).strip(" \t\n")
         if not probe:
             return
-    if _setup_has_forbidden_non_ascii_letter(probe):
-        raise SetupError(
-            "Cấu hình mở khóa chứa ký tự chữ cái Unicode không hợp lệ (nghi homoglyph PHI/F06); giá trị đã bị chặn"
-        )
     try:
         validate_clean_identifier(
             probe,
             field_name="unlock_key" if is_key else "unlock_val",
             max_len=4096,
+            allow_clinician_title=(not is_key) and allow_clinician,
         )
     except PhiF06GuardError:
         raise SetupError(
             "Cấu hình mở khóa chứa dữ liệu định danh (PHI/DICOM) hoặc mật độ xương định lượng (F06); giá trị đã bị chặn"
         ) from None
-
-    folded = _fold_setup_ascii(probe)
-    camel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
-    camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
-    fl = folded.lower()
-    if (
-        _SETUP_SUPP_F06_HU_GV_RE.search(folded)
-        or _SETUP_SUPP_F06_HU_GV_RE.search(camel)
-        or _SETUP_SUPP_F06_D_CLASS_RE.search(folded)
-        or _SETUP_SUPP_F06_VN_GREY_RE.search(fl)
-        or _SETUP_SUPP_DICOM_TAG_RE.search(fl)
-        or _SETUP_SUPP_SPACED_PHI_RE.search(fl)
-    ):
-        raise SetupError(
-            "Cấu hình mở khóa chứa dữ liệu định danh (PHI/DICOM) hoặc mật độ xương định lượng (F06); giá trị đã bị chặn"
-        )
-    if not (allow_clinician and _SETUP_CLINICIAN_TITLE_RE.match(folded.strip())):
-        if (
-            _SETUP_SUPP_VN_NAME_RE.search(folded)
-            or _SETUP_SUPP_VN_NAME_RE.search(camel)
-            or _SETUP_SUPP_VN_NAME_LOWER_RE.search(fl)
-        ):
-            raise SetupError(
-                "Cấu hình mở khóa chứa dữ liệu nghi là tên bệnh nhân (PHI); giá trị đã bị chặn"
-            )
 
 
 def _scan_unlock_phi_f06(data: dict) -> None:

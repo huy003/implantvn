@@ -18,7 +18,7 @@ from collections.abc import Iterable as _TopIterable, Mapping as _TopMapping
 
 import numpy as np
 
-from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier, validate_pseudonymous_id
 
 # THAM_SO_MO: biên phát hiện đơn vị cung răng IOS/bite (mm), cần hiệu chuẩn trên máy scan phòng khám.
 MIN_ARCH_EXTENT_MM: float = 15.0
@@ -848,70 +848,6 @@ _PQC_FORBIDDEN_TOKENS = frozenset(
 )
 
 
-_PQC_SUPP_F06_HU_GV_RE = _re.compile(
-    r"(?<![A-Za-z0-9])\d+(?:\.\d+)?\s*[hg][\W_]*[uv]\.?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])[hg][\s_./\u00b7\u2022*:|~+-]+[uv]\.?(?![A-Za-z0-9])",
-    _re.IGNORECASE,
-)
-_PQC_SUPP_F06_D_CLASS_RE = _re.compile(
-    r"(?<![A-Za-z0-9])d[\s_./\u00b7\u2022*:|~+-]*[1-5](?![A-Za-z0-9])",
-    _re.IGNORECASE,
-)
-_PQC_SUPP_F06_VN_GREY_RE = _re.compile(
-    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])",
-    _re.IGNORECASE,
-)
-_PQC_SUPP_DICOM_TAG_RE = _re.compile(
-    r"\(\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_-]\s*[0-9a-f]{4}\s*\)"
-    r"|(?<![0-9a-f])00(?:08|10|12|16|20|32|38|40)\s*,\s*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])0010[\s_.:-]*[0-9a-f]{4}(?![0-9a-f])"
-    r"|(?<![0-9a-f])(?:0008[\s_.:-]*(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_.:-]*(?:000[de]|0010)|0032[\s_.:-]*1032|0038[\s_.:-]*0010)(?![0-9a-f])",
-    _re.IGNORECASE,
-)
-_PQC_SUPP_SPACED_PHI_RE = _re.compile(
-    r"(?<![a-z0-9])(?:"
-    r"d[\W_]+o[\W_]+b"
-    r"|m[\W_]+r[\W_]+n"
-    r"|c[\W_]+c[\W_]+c[\W_]+d"
-    r"|c[\W_]+m[\W_]+n[\W_]+d"
-    r"|s[\W_]+d[\W_]+t"
-    r"|s[\W_]+s[\W_]+n"
-    r"|b[\W_]+h[\W_]+y[\W_]+t"
-    r")(?![a-z0-9])",
-    _re.IGNORECASE,
-)
-_PQC_VN_SURNAMES_TC = (
-    r"(?:Nguyen|Tran|Le|Pham|Hoang|Huynh|Phan|Vu|Vo|Dang|Bui|Do|Ho|Ngo|Duong|Ly|Truong|Dinh|Luu|Trinh|Mai)"
-)
-_PQC_VN_MIDDLES_TC = (
-    r"(?:Van|Thi|Minh|Hoang|Duc|Ngoc|Thanh|Quoc|Phu|Huu|Gia|Bao|Khanh|Anh|Tuan|Hai|Xuan|Thu|Thuy|Hong|Quang|Dinh|Bich|Phuong|Lan)"
-)
-_PQC_VN_SURNAMES_SAFE_LOWER = r"(?:pham|hoang|huynh|bui|ngo)"
-_PQC_VN_SURNAMES_NO_DO_LOWER = (
-    r"(?:nguyen|tran|le|pham|hoang|huynh|phan|vu|vo|dang|bui|ho|ngo|duong|ly|truong|dinh|luu|trinh|mai)"
-)
-_PQC_VN_MIDDLES_SAFE_LOWER = r"(?:van|thi|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_PQC_VN_MIDDLES_NO_THI_LOWER = r"(?:van|minh|hoang|duc|ngoc|quoc|tuan|khanh|xuan|thuy|bich|quang)"
-_PQC_VN_MIDDLES_NGUYEN_LOWER = (
-    r"(?:van|thi|minh|hoang|duc|ngoc|thanh|quoc|phu|huu|bao|khanh|anh|tuan|hai|xuan|thu|thuy|hong|quang|dinh|bich|phuong|lan)"
-)
-_PQC_SUPP_VN_NAME_RE = _re.compile(
-    r"(?<![A-Za-z0-9])" + _PQC_VN_SURNAMES_TC + r"[\s_.-]+" + _PQC_VN_MIDDLES_TC + r"[\s_.-]+[A-Z][A-Za-z]{0,24}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])" + _PQC_VN_SURNAMES_TC.upper() + r"[\s_.-]+" + _PQC_VN_MIDDLES_TC.upper() + r"[\s_.-]+[A-Z]{1,24}(?![A-Za-z0-9])"
-    r"|(?i:(?<![a-z0-9])" + _PQC_VN_SURNAMES_TC + r"[_.-]+" + _PQC_VN_MIDDLES_TC + r"[_.-]+[a-z]{1,24}(?![a-z0-9]))"
-)
-_PQC_SUPP_VN_NAME_LOWER_RE = _re.compile(
-    r"(?<![a-z0-9])(?:"
-    + _PQC_VN_SURNAMES_SAFE_LOWER + r"\s+" + _PQC_VN_MIDDLES_TC.lower() + r"\s+[a-z]{1,24}"
-    + r"|nguyen\s+" + _PQC_VN_MIDDLES_NGUYEN_LOWER + r"\s+[a-z]{1,24}"
-    + r"|" + _PQC_VN_SURNAMES_NO_DO_LOWER + r"\s+" + _PQC_VN_MIDDLES_SAFE_LOWER + r"\s+[a-z]{1,24}"
-    + r"|do\s+" + _PQC_VN_MIDDLES_NO_THI_LOWER + r"\s+[a-z]{1,24}"
-    + r"|(?:mr|mrs|ms|miss)\.?\s+" + _PQC_VN_SURNAMES_TC.lower()
-    + r")(?![a-z0-9])"
-)
-
-
 _PQC_SAFE_ED_PARTICIPLE_NUM_RE = _re.compile(
     r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
     r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
@@ -921,7 +857,7 @@ _PQC_SAFE_ED_PARTICIPLE_NUM_RE = _re.compile(
 
 
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
-    """Zero-echo strict ASCII PHI/F06/PII guard for optional part identifier (routed via canonical phi_f06_guard)."""
+    """Zero-echo strict pseudonymous ASCII PHI/F06/PII guard for optional part identifier (via canonical phi_f06_guard)."""
     safe_name = name if (type(name) is str and name.isidentifier()) else "part_id"
     if value is None:
         return None
@@ -933,11 +869,11 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
         raise MeshError(f"{safe_name}: chỉ chấp nhận ký tự ASCII in được; không lặp lại giá trị")
     probe_val = _PQC_SAFE_ED_PARTICIPLE_NUM_RE.sub(r"\1_\2", value)
     try:
-        validate_clean_identifier(
+        validate_pseudonymous_id(
             probe_val,
             field_name=safe_name,
-            ascii_only=True,
             max_len=_PQC_MAX_PART_ID_LEN + 8,
+            allow_dot=True,
         )
     except PhiF06GuardError:
         raise MeshError(f"{safe_name}: bị từ chối bởi cổng PHI/DICOM/F06; không lặp lại giá trị") from None
@@ -966,16 +902,6 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
         or _PQC_PHI_SEP_UNIT_RE.search(alnum)
         or _PQC_F06_D_GRADE_RE.search(value)
         or _PQC_F06_D_GRADE_RE.search(camel)
-        or _PQC_SUPP_F06_HU_GV_RE.search(value)
-        or _PQC_SUPP_F06_HU_GV_RE.search(camel)
-        or _PQC_SUPP_F06_D_CLASS_RE.search(value)
-        or _PQC_SUPP_F06_VN_GREY_RE.search(value)
-        or _PQC_SUPP_DICOM_TAG_RE.search(value)
-        or _PQC_SUPP_SPACED_PHI_RE.search(value)
-        or _PQC_SUPP_VN_NAME_RE.search(value)
-        or _PQC_SUPP_VN_NAME_RE.search(camel)
-        or _PQC_SUPP_VN_NAME_LOWER_RE.search(value.lower())
-        or _PQC_SUPP_VN_NAME_LOWER_RE.search(camel.lower())
     ):
         raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
