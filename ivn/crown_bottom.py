@@ -3336,6 +3336,120 @@ def _em_annulus_support_faces(
     return support
 
 
+def _em_collapse_collinear_rim_edges(
+    vertices: np.ndarray,
+    va: np.ndarray,
+    vb: np.ndarray,
+    tol: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Collapse collinear degree-2 interior vertices along straight 3D rim chords.
+
+    Preserves true corner vertices, open endpoints and junctions (degree != 2),
+    half-edge directions, and zero sagitta on flat rims while checking global
+    perpendicular chord deviation so curved rims never drift into straight chords.
+    """
+    if va.size <= 1:
+        return va, vb
+    nbrs: Dict[int, List[int]] = {}
+    edge_dir: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for a_i, b_i in zip(va.tolist(), vb.tolist()):
+        if a_i == b_i:
+            continue
+        ekey = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+        if ekey in edge_dir:
+            continue
+        edge_dir[ekey] = (a_i, b_i)
+        nbrs.setdefault(a_i, []).append(b_i)
+        nbrs.setdefault(b_i, []).append(a_i)
+    if len(edge_dir) <= 1:
+        if not edge_dir:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty.copy()
+        only_a, only_b = next(iter(edge_dir.values()))
+        return np.array([only_a], dtype=np.int64), np.array([only_b], dtype=np.int64)
+
+    deg2_v = [vid for vid, ns in nbrs.items() if len(ns) == 2 and ns[0] != ns[1]]
+    if not deg2_v:
+        return va, vb
+    v_mid = np.asarray(deg2_v, dtype=np.int64)
+    v_prev = np.asarray([nbrs[vid][0] for vid in deg2_v], dtype=np.int64)
+    v_next = np.asarray([nbrs[vid][1] for vid in deg2_v], dtype=np.int64)
+    left = vertices[v_mid] - vertices[v_prev]
+    right = vertices[v_next] - vertices[v_mid]
+    chord_loc = left + right
+    c_norm = np.linalg.norm(chord_loc, axis=1)
+    is_straight = (
+        (c_norm > 1e-15)
+        & (np.einsum("ij,ij->i", left, right) > 0.0)
+        & (np.linalg.norm(np.cross(left, right), axis=1) <= tol * c_norm)
+    )
+    if not np.any(is_straight):
+        return va, vb
+    straight_v = set(v_mid[is_straight].tolist())
+
+    def _simplify(chain: List[int], forward: bool) -> List[Tuple[int, int]]:
+        if len(chain) <= 2:
+            return [(chain[0], chain[1]) if forward else (chain[1], chain[0])]
+        if chain[0] == chain[-1]:
+            rel_loop = vertices[np.asarray(chain[1:-1], dtype=np.int64)] - vertices[chain[0]]
+            far_i = 1 + int(np.argmax(np.linalg.norm(rel_loop, axis=1)))
+            return _simplify(chain[: far_i + 1], forward) + _simplify(chain[far_i:], forward)
+        p0 = vertices[chain[0]]
+        pk = vertices[chain[-1]]
+        ch = pk - p0
+        clen2 = float(np.dot(ch, ch))
+        clen = math.sqrt(clen2)
+        if clen <= 1e-15:
+            return [
+                (chain[i], chain[i + 1]) if forward else (chain[i + 1], chain[i])
+                for i in range(len(chain) - 1)
+            ]
+        rel = vertices[np.asarray(chain[1:-1], dtype=np.int64)] - p0
+        proj = rel @ ch
+        devs = np.linalg.norm(np.cross(rel, ch), axis=1) / clen
+        mono_ok = bool(
+            proj[0] > 0.0
+            and proj[-1] < clen2
+            and (proj.size == 1 or np.all(np.diff(proj) > 0.0))
+        )
+        max_rel = int(np.argmax(devs))
+        if mono_ok and float(devs[max_rel]) <= tol:
+            return [(chain[0], chain[-1]) if forward else (chain[-1], chain[0])]
+        split_i = (max_rel + 1) if float(devs[max_rel]) > tol else (len(chain) // 2)
+        return _simplify(chain[: split_i + 1], forward) + _simplify(chain[split_i:], forward)
+
+    visited_edges: set = set()
+    anchors = sorted(vid for vid in nbrs if vid not in straight_v)
+    out_edges: List[Tuple[int, int]] = []
+    for a0 in anchors:
+        for nb in nbrs[a0]:
+            ekey0 = (a0, nb) if a0 < nb else (nb, a0)
+            if ekey0 in visited_edges:
+                continue
+            forward0 = edge_dir[ekey0] == (a0, nb)
+            chain = [a0, nb]
+            visited_edges.add(ekey0)
+            prev_v, cur_v = a0, nb
+            while cur_v in straight_v:
+                ns_c = nbrs[cur_v]
+                nxt_v = ns_c[1] if ns_c[0] == prev_v else ns_c[0]
+                ekey_c = (cur_v, nxt_v) if cur_v < nxt_v else (nxt_v, cur_v)
+                if ekey_c in visited_edges:
+                    break
+                visited_edges.add(ekey_c)
+                chain.append(nxt_v)
+                prev_v, cur_v = cur_v, nxt_v
+            out_edges.extend(_simplify(chain, forward0))
+
+    for ekey_rem, dir_pair in edge_dir.items():
+        if ekey_rem not in visited_edges:
+            out_edges.append(dir_pair)
+
+    out_edges.sort(key=lambda pair: (pair[0], pair[1]) if pair[0] < pair[1] else (pair[1], pair[0]))
+    arr = np.asarray(out_edges, dtype=np.int64)
+    return arr[:, 0], arr[:, 1]
+
+
 class _EmHeightIndex:
     """Index half-open [min z, max z) face spans on the sorted vertex levels.
 
@@ -4976,12 +5090,19 @@ def evaluate_crown_emergence_profile_and_margin_fit(
             in_eb = np.empty((0, 3), dtype=np.float64)
             in_edge_sag = np.empty(0, dtype=np.float64)
             if in_va.size > 0:
-                in_za = crown_z[in_va]
-                in_zb = crown_z[in_vb]
-                in_zopp = crown_z[in_vopp]
-                in_low_keep = in_zopp >= np.minimum(in_za, in_zb) - 1e-6
+                in_evec = v_u[in_vb] - v_u[in_va]
+                in_oppv = v_u[in_vopp] - v_u[in_va]
+                in_el2 = np.einsum("ij,ij->i", in_evec, in_evec)
+                safe_in_el2 = np.maximum(in_el2, 1e-30)
+                in_alt = in_oppv - (np.einsum("ij,ij->i", in_oppv, in_evec) / safe_in_el2)[:, None] * in_evec
+                in_alt_len = np.linalg.norm(in_alt, axis=1)
+                in_low_keep = (in_el2 > 1e-24) & (in_alt_len > 1e-15) & ((in_alt @ u_occ) > 1e-3 * in_alt_len)
                 in_va = in_va[in_low_keep]
                 in_vb = in_vb[in_low_keep]
+                if in_va.size > 0:
+                    in_va, in_vb = _em_collapse_collinear_rim_edges(
+                        v_u, in_va, in_vb, max(1e-10 * mesh_scale, 4.0 * err_len)
+                    )
                 if in_va.size > 0:
                     in_ea = v_u[in_va]
                     in_eb = v_u[in_vb]
