@@ -2368,7 +2368,18 @@ AUDIT_V2171R2_P0_1_ID_VECTORS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 
 
-@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_NOTE_VECTORS)
+AUDIT_V2171R3_JOINED_NAMES = tuple(
+    (token, (token, "nguyen", "nguyễn"))
+    for token in (
+        "nguyengia_a", "01nguyenquynh_a", "nguyen_vana", "01nguyennhunga", "nguyễnnhunga",
+        "NguyễnNhung-A", "01nguye\u0302\u0303n_nhu\u031bnga", "LEQUYNH_A", "phạm.nhunga", "bùihoàiAn",
+        "01nguyengia", "01nguyenquynh", "01nguyenvan", "nguyengia01a", "nguyenvan_01",
+        "01tranvan", "01phamthi",
+    )
+)
+
+
+@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_NOTE_VECTORS + AUDIT_V2171R3_JOINED_NAMES)
 def test_r4_p0_1_scoped_vn_exemption_digit_prefix_surname_variants_and_caret_in_notes(
     tmp_path: Path, attack: str, secrets: Tuple[str, ...]
 ) -> None:
@@ -2434,7 +2445,7 @@ def test_r4_p0_1_scoped_vn_exemption_digit_prefix_surname_variants_and_caret_in_
     _assert_zero_echo(exc_disk, secrets)
 
 
-@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_ID_VECTORS)
+@pytest.mark.parametrize(("attack", "secrets"), AUDIT_V2171R2_P0_1_ID_VECTORS + AUDIT_V2171R3_JOINED_NAMES)
 def test_r4_p0_1_identifiers_blocked_across_ekb_xnav_and_mesh_qc_zero_echo(
     tmp_path: Path, attack: str, secrets: Tuple[str, ...]
 ) -> None:
@@ -2484,7 +2495,7 @@ def test_r4_p0_1_identifiers_blocked_across_ekb_xnav_and_mesh_qc_zero_echo(
 def test_r4_p0_1_preserves_clean_pseudonymous_ids_and_vietnamese_technical_phrases() -> None:
     from ivn.phi_f06_guard import validate_clean_identifier, validate_pseudonymous_id
 
-    for clean_id in ("IVN-2026-001", "R46", "FDI46", "IMP-46", "duong_kinh_mm", "QUAD_1", "SITE_ID_4"):
+    for clean_id in ("CASE-001", "IMP-46-A", "IVN-2026-001", "R46", "FDI46", "IMP-46", "duong_kinh_mm", "QUAD_1", "SITE_ID_4"):
         assert validate_pseudonymous_id(clean_id, field_name="case_id") == clean_id
     for clean_note in (
         "đường dẫn mẫu",
@@ -2496,11 +2507,24 @@ def test_r4_p0_1_preserves_clean_pseudonymous_ids_and_vietnamese_technical_phras
         "Trần xoang hàm trên",
         "Tỉ lệ thu nhỏ ổn định",
         "bo sung do luong the tich ghep",
+        "chuẩn",
+        "chuẩn hóa tọa độ",
+        "phản ánh",
+        "domain",
+        "out of valid domain",
+        "phân đoạn CBCT",
+        "đoạn xương hàm dưới",
+        "hoàn thành kiểm tra",
+        "chuyển đổi tọa độ",
+        "phân giải lưới",
+        "kiểm tra nghiêm ngặt",
+        "lean mesh",
     ):
         assert validate_clean_identifier(clean_note, field_name="note") == clean_note
 
 
-def test_r4_p1_1_seg_runner_upgrade_invalidates_stale_v1_shifted_cache(tmp_path: Path) -> None:
+@pytest.mark.parametrize("relabel_v1", [False, True])
+def test_r5_p1_1_seg_runner_upgrade_invalidates_stale_v1_shifted_cache(tmp_path: Path, relabel_v1: bool) -> None:
     assert seg_runner.CACHE_SCHEMA_VERSION == "seg_runner.v2"
 
     # Five-label fixture with 24-voxel mandibular canal (matching AUDIT_V2171R2 P1-1 repro)
@@ -2559,6 +2583,16 @@ def test_r4_p1_1_seg_runner_upgrade_invalidates_stale_v1_shifted_cache(tmp_path:
 
     # 2) Corrected offset=352 invalidates stale v1 cache, recomputes with 0 differing canal voxels, and upgrades to v2!
     nii_352 = _build_nii(352.0)
+    meta_p = cache_dir / f"{sha}.meta.json"
+    if relabel_v1:
+        # Even at the current key a metadata edit alone cannot promote a shifted archive.
+        stale = json.loads(meta_p.read_text(encoding="utf-8"))
+        stale["schema_version"] = "seg_runner.v2"
+        meta_p.write_text(json.dumps(stale), encoding="utf-8")
+        with pytest.raises(seg_runner.SegmentationError):
+            seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(nii_352)[0])
+        stale["schema_version"] = "seg_runner.v1"
+        meta_p.write_text(json.dumps(stale), encoding="utf-8")
     res_upgraded = seg_runner.run_segmentation(
         vol, cfg, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(nii_352)[0]
     )
@@ -2576,12 +2610,53 @@ def test_r4_p1_1_seg_runner_upgrade_invalidates_stale_v1_shifted_cache(tmp_path:
     assert int(np.count_nonzero(res_hit.labels["mandibular_canal"].data != (raw_ref == 5))) == 0
 
     # 4) Unknown/forged schema_version still fails closed
-    meta_p = cache_dir / f"{sha}.meta.json"
     bad_meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    bad_meta["schema_version"] = "seg_runner.v999"
-    meta_p.write_text(json.dumps(bad_meta), encoding="utf-8")
-    with pytest.raises(seg_runner.SegmentationError, match="schema_version"):
-        seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: raw_ref)
+    for version in ("seg_runner.v999", [], {}, None, True):
+        meta_p.write_text(json.dumps(dict(bad_meta, schema_version=version)), encoding="utf-8")
+        with pytest.raises(seg_runner.SegmentationError, match="schema_version"):
+            seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: raw_ref)
+    for key in ("decoder_revision", "cache_sha256"):
+        meta_p.write_text(json.dumps({**bad_meta, key: "0" * 64}), encoding="utf-8")
+        with pytest.raises(seg_runner.SegmentationError):
+            seg_runner.run_segmentation(vol, cfg, runner_fn=lambda *_: raw_ref)
+
+    # 5) Stale 21b72d55 pre-revision-key cache relabeled to seg_runner.v2 MUST miss & recompute cleanly (0 diffs),
+    # and a v2 cache whose .npz omits decoder_revision MUST fail closed even if meta digests are recomputed.
+    legacy_dir = tmp_path / "legacy_21b72d55_cache"
+    legacy_cfg = seg_runner.SegRunnerConfig("cpu", "nnunet_cli", legacy_dir, "SYN-R4-P11")
+    legacy_key = seg_runner._volume_content_hash(vol, model_version=legacy_cfg.model_version)
+    assert legacy_key != sha
+    seg_runner._write_cache_atomic(
+        legacy_dir,
+        legacy_key,
+        shifted_raw,
+        aff,
+        {**v1_meta, "input_sha256": legacy_key},
+    )
+    legacy_meta_p = legacy_dir / f"{legacy_key}.meta.json"
+    relabeled_legacy = json.loads(legacy_meta_p.read_text(encoding="utf-8"))
+    relabeled_legacy["schema_version"] = "seg_runner.v2"
+    legacy_meta_p.write_text(json.dumps(relabeled_legacy), encoding="utf-8")
+    res_from_legacy = seg_runner.run_segmentation(
+        vol, legacy_cfg, runner_fn=lambda *_: seg_runner._read_nifti1_labelmap(nii_352)[0]
+    )
+    assert res_from_legacy.from_cache is False
+    assert int(np.count_nonzero(res_from_legacy.labels["mandibular_canal"].data != (raw_ref == 5))) == 0
+
+    # Tamper .npz on upgraded v2 entry to drop decoder_revision while re-signing meta digests -> fail closed!
+    npz_v2 = legacy_dir / f"{res_from_legacy.input_sha256}.npz"
+    meta_v2 = legacy_dir / f"{res_from_legacy.input_sha256}.meta.json"
+    with npz_v2.open("wb") as fh:
+        np.savez_compressed(fh, raw_labels=shifted_raw.astype(np.uint8), affine=aff)
+    m_forged = json.loads(meta_v2.read_text(encoding="utf-8"))
+    m_forged["npz_sha256"] = seg_runner._sha256_bytes(npz_v2.read_bytes())
+    m_forged["raw_labels_sha256"] = seg_runner._sha256_array_le(shifted_raw.astype(np.uint8))
+    m_forged["cache_sha256"] = seg_runner._cache_digest(
+        "integrity", res_from_legacy.input_sha256, m_forged["npz_sha256"], m_forged["raw_labels_sha256"]
+    )
+    meta_v2.write_text(json.dumps(m_forged), encoding="utf-8")
+    with pytest.raises(seg_runner.SegmentationError, match="decoder_revision"):
+        seg_runner.run_segmentation(vol, legacy_cfg, runner_fn=lambda *_: raw_ref)
 
 
 def test_r4_p1_4_xnav_controlled_assumption_and_shared_required_field_checks(tmp_path: Path) -> None:
@@ -2600,6 +2675,10 @@ def test_r4_p1_4_xnav_controlled_assumption_and_shared_required_field_checks(tmp
         "CLEARED FOR SURGERY",
         "SURGICAL USE",
         "FDA CLEARED",
+        "Clinical approval granted",
+        "Surgical approval granted",
+        "Surgical clearance granted",
+        "Clinically ready",
     ):
         p_bad = tmp_path / f"preset_{abs(hash(bad_claim))}.json"
         obj = _copy.deepcopy(base_preset)
@@ -2684,6 +2763,90 @@ def test_r4_p1_4_xnav_controlled_assumption_and_shared_required_field_checks(tmp
             xce.verify_xnav_research_package(pkg_dir)
         qc_mut = xce.verify_xnav_case_export_integrity(mut, **bounds)
         assert qc_mut.status == "FAIL" and qc_mut.schema_passed is False
+
+
+@pytest.mark.parametrize("claim", ["Clinical approval granted", "Surgical approval granted"])
+def test_r5_rejects_untrusted_preset_provenance(tmp_path: Path, claim: str) -> None:
+    preset = json.loads(xce.PRESET_PATH.read_text(encoding="utf-8"))
+    path = tmp_path / "preset.json"
+    for source in (claim, {"label": "RESEARCH ONLY - " + claim}, {"label": "ESTIMATED"}, "unissued"):
+        path.write_text(json.dumps(dict(preset, preset_source=source)), encoding="utf-8")
+        with pytest.raises(NavExportError) as err:
+            xce.load_xnav_image_position(path)
+        _assert_zero_echo(err, (claim,))
+
+
+@pytest.mark.parametrize("path,value", [
+    ("label", None), ("image_position_mm", None), ("frame_status", None),
+    ("implants", None),
+    ("navident_research.label", None), ("navident_research.frame_status", None),
+    ("navident_research.approval", None), ("navident_research.calibration", None),
+    ("navident_research.calibration", {"device": "x"}), ("navident_research.implants", None),
+    ("approval", None),
+    ("roundtrip_check.status", None), ("roundtrip_check.passed", None),
+    ("image_position_assumption.preset_source", None),
+    ("image_position_assumption.preset_id", None),
+    ("image_position_mm", [1, 2]), ("frame_status", "UNKNOWN"),
+    ("image_position_assumption.assumption", "ESTIMATED - Clinical approval granted"),
+    ("image_position_assumption.assumption", "ESTIMATED - Surgical approval granted"),
+    ("image_position_assumption.assumption", "ESTIMATED - changed"),
+    ("image_position_assumption.preset_source", "Clinical approval granted"),
+    ("image_position_assumption.preset_source", "Surgical approval granted"),
+    ("image_position_assumption.preset_source", {"label": "RESEARCH ONLY - Clinical approval granted"}),
+    ("extra", [{"label": "ESTIMATED - Surgical clearance granted"}]),
+    ("extra", {"metadata": ["Clinical approval granted"]}),
+    ("extra", {"metadata": ["Surgery ready"]}),
+    ("extra", {"note": "NOT FOR CLINICAL USE approved"}),
+])
+def test_r5_full_package_schema_at_all_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, value: Any
+) -> None:
+    params = dict(
+        case_id="CASE-001", site_fdi=46, volume=np.ones((4, 4, 4), dtype=np.int16),
+        implant_id="IMP-46-A", platform_lps=(1.0, 2.0, 3.0), axis_lps=(0.0, 0.0, -1.0),
+        diameter_mm=4.0, length_mm=10.0,
+    )
+    dest = tmp_path / "package"
+    files = xce.export_xnav_research(dest, **params)
+    obj = json.loads(files[xce.XNAV_JSON_NAME].read_text(encoding="utf-8"))
+
+    def mutate(payload: dict[str, Any]) -> None:
+        *parents, key = path.split(".")
+        for parent in parents:
+            payload = payload[parent]
+        if value is None:
+            del payload[key]
+        else:
+            payload[key] = value
+
+    mutate(obj)
+    qc = xce.verify_xnav_case_export_integrity(
+        obj, min_implant_length_mm=6, max_implant_length_mm=18,
+        min_implant_diameter_mm=3, max_implant_diameter_mm=6,
+    )
+    assert qc.status == "FAIL" and not qc.schema_passed
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    files[xce.XNAV_JSON_NAME].write_bytes(raw)
+    files[xce.XNAV_TAR_NAME].write_bytes(xce.N.mininavident_style_tar({
+        xce.NAV_PLAN_NAME: files[xce.NAV_PLAN_NAME].read_bytes(), xce.XNAV_JSON_NAME: raw,
+    }))
+    with pytest.raises(NavExportError):
+        xce.verify_xnav_research_package(dest)
+
+    original = xce._xnav_assert_clean_payload
+    injected = False
+
+    def inject(payload: Any, **kwargs: Any) -> int:
+        nonlocal injected
+        if not injected and type(payload) is dict and "navident_research" in payload:
+            mutate(payload)
+            injected = True
+        return original(payload, **kwargs)
+
+    monkeypatch.setattr(xce, "_xnav_assert_clean_payload", inject)
+    with pytest.raises(NavExportError):
+        xce.export_xnav_research(tmp_path / "blocked", **params)
+    assert injected and not (tmp_path / "blocked").exists()
 
 
 def test_r4_p2_1_ekb_allowlist_provenance_path_bound_to_same_snapshot(

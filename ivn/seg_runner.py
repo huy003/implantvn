@@ -213,6 +213,7 @@ def _is_hazard_label_name(name: str) -> bool:
     low = name.lower()
     return any(part in low for part in HAZARD_LABEL_NAME_PARTS)
 CACHE_SCHEMA_VERSION: str = "seg_runner.v2"
+_NIFTI_DECODER_REVISION = "nifti1.single-file.offset352.v1"
 _LEGACY_CACHE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"seg_runner.v1"})
 REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
 SINUS_NOT_SEGMENTED_WARNING: str = (
@@ -1234,13 +1235,32 @@ def _update_len_prefixed(hasher: "hashlib._Hash", payload: bytes) -> None:
     hasher.update(payload)
 
 
+def _cache_digest(purpose: str, *hashes: str) -> str:
+    """Domain separate cache lookup and integrity, binding both to the decoder."""
+    digest = hashlib.sha256()
+    for value in (purpose, CACHE_SCHEMA_VERSION, _NIFTI_DECODER_REVISION, *hashes):
+        _update_len_prefixed(digest, value.encode("ascii"))
+    return digest.hexdigest()
+
+
 def compute_volume_hash(
     vol: Volume,
     *,
     model_version: str,
     device: str | None = None,
 ) -> str:
-    """Compute deterministic SHA-256 cache key for ``vol`` and ``model_version``.
+    """Cache key for this volume, model and canonical decoder revision."""
+    content = _volume_content_hash(vol, model_version=model_version, device=device)
+    return _cache_digest("lookup", content)
+
+
+def _volume_content_hash(
+    vol: Volume,
+    *,
+    model_version: str,
+    device: str | None = None,
+) -> str:
+    """Stable input fingerprint, also the lookup key for legacy demo bundles.
 
     Hashes:
     - ``model_version`` (UTF-8)
@@ -2007,6 +2027,19 @@ def _load_from_cache(
     cache_dir_path = Path(config.cache_dir)
     if _is_existing_symlink_or_junction(cache_dir_path) or _path_chain_has_symlink(cache_dir_path):
         raise SegmentationError("Refusing to read segmentation cache through a symlink or junction")
+    using_pre_revision_key = False
+    if legacy:
+        # Only the explicit demo loader may fall back to the pre-revision key when no v2 entry exists.
+        content = _volume_content_hash(vol, model_version=config.model_version)
+        if input_sha256 != _cache_digest("lookup", content):
+            raise SegmentationError("Legacy cache volume fingerprint mismatch.")
+        cur_npz = cache_dir_path / f"{input_sha256}.npz"
+        cur_meta = cache_dir_path / f"{input_sha256}.meta.json"
+        if _is_existing_symlink_or_junction(cur_npz) or _is_existing_symlink_or_junction(cur_meta):
+            raise SegmentationError("Refusing to read symlinked segmentation cache target")
+        if not cur_npz.exists() and not cur_meta.exists():
+            input_sha256 = content
+            using_pre_revision_key = True
     npz_path = cache_dir_path / f"{input_sha256}.npz"
     meta_path = cache_dir_path / f"{input_sha256}.meta.json"
     if _is_existing_symlink_or_junction(npz_path) or _is_existing_symlink_or_junction(meta_path):
@@ -2034,8 +2067,12 @@ def _load_from_cache(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise SegmentationError(f"Corrupt segmentation cache metadata: {exc}") from exc
     cached_schema = meta.get("schema_version")
+    if type(cached_schema) is not str:
+        raise SegmentationError("Cache schema_version must be a string.")
+    if using_pre_revision_key and cached_schema not in _LEGACY_CACHE_SCHEMA_VERSIONS:
+        raise SegmentationError("Unsupported legacy cache schema_version.")
     if cached_schema != CACHE_SCHEMA_VERSION:
-        if legacy and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
+        if using_pre_revision_key and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
             pass
         elif not legacy and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
             # Invalidate pre-fix seg_runner.v1 entries (potentially decoded with shifted vox_offset < 352)
@@ -2050,9 +2087,7 @@ def _load_from_cache(
                 )
             return None
         else:
-            raise SegmentationError(
-                f"Unsupported cache schema_version: {cached_schema!r}"
-            )
+            raise SegmentationError("Unsupported cache schema_version.")
     if meta.get("input_sha256") != input_sha256:
         raise SegmentationError("Cache metadata input_sha256 mismatch.")
     if ("series_sha256" in meta or not legacy) and meta.get("series_sha256") != _series_hash(vol):
@@ -2076,6 +2111,8 @@ def _load_from_cache(
     expected_raw_sha = meta.get("raw_labels_sha256")
     if not isinstance(expected_npz_sha, str) or not isinstance(expected_raw_sha, str):
         raise SegmentationError("Cache metadata missing required SHA-256 integrity fields.")
+    if not using_pre_revision_key and meta.get("decoder_revision") != _NIFTI_DECODER_REVISION:
+        raise SegmentationError("Cache decoder revision mismatch.")
 
     try:
         payload = npz_path.read_bytes()
@@ -2095,6 +2132,11 @@ def _load_from_cache(
                 )
             cached_raw = np.array(archive["raw_labels"], copy=True)
             cached_affine = np.array(archive["affine"], copy=True)
+            cached_decoder_rev = (
+                np.array(archive["decoder_revision"], copy=True)
+                if "decoder_revision" in archive.files
+                else None
+            )
     except SegmentationError:
         raise
     except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
@@ -2120,6 +2162,19 @@ def _load_from_cache(
         assert_affine_matches(cached_affine, vol.affine, name="cached_segmentation")
     except GeometryError as exc:
         raise SegmentationError(f"Cached segmentation affine mismatch: {exc}") from exc
+
+    if not using_pre_revision_key:
+        if (
+            cached_decoder_rev is None
+            or cached_decoder_rev.dtype != np.uint8
+            or cached_decoder_rev.ndim != 1
+            or cached_decoder_rev.tobytes() != _NIFTI_DECODER_REVISION.encode("ascii")
+        ):
+            raise SegmentationError("Corrupt segmentation cache: .npz decoder_revision mismatch.")
+        if meta.get("cache_sha256") != _cache_digest(
+            "integrity", input_sha256, actual_npz_sha, expected_raw_sha
+        ):
+            raise SegmentationError("Corrupt segmentation cache: decoder-bound checksum mismatch.")
 
     validated_raw, present_ids = _validate_raw_labels(cached_raw, vol)
     labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
@@ -2191,9 +2246,18 @@ def _write_cache_atomic(
     if affine_f64.shape != (4, 4) or not bool(np.all(np.isfinite(affine_f64))):
         raise SegmentationError("Segmentation cache affine must be a finite 4x4 matrix")
 
+    is_current_schema = metadata.get("schema_version") == CACHE_SCHEMA_VERSION
     try:
         with tmp_npz.open("wb") as fh:
-            np.savez_compressed(fh, raw_labels=raw_u8, affine=affine_f64)
+            if is_current_schema:
+                np.savez_compressed(
+                    fh,
+                    raw_labels=raw_u8,
+                    affine=affine_f64,
+                    decoder_revision=np.frombuffer(_NIFTI_DECODER_REVISION.encode("ascii"), dtype=np.uint8),
+                )
+            else:
+                np.savez_compressed(fh, raw_labels=raw_u8, affine=affine_f64)
             fh.flush()
             os.fsync(fh.fileno())
         npz_sha256 = _sha256_bytes(tmp_npz.read_bytes())
@@ -2201,6 +2265,11 @@ def _write_cache_atomic(
         full_meta = dict(metadata)
         full_meta["npz_sha256"] = npz_sha256
         full_meta["raw_labels_sha256"] = _sha256_array_le(raw_u8)
+        if is_current_schema:
+            full_meta["decoder_revision"] = _NIFTI_DECODER_REVISION
+            full_meta["cache_sha256"] = _cache_digest(
+                "integrity", input_sha256, npz_sha256, full_meta["raw_labels_sha256"]
+            )
         full_meta["review_status"] = REVIEW_STATUS_DRAFT_AI
 
         try:

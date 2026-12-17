@@ -46,7 +46,9 @@ IMAGE_POSITION_ASSUMPTION_TEXT = (
     "Giả định image_position_mm từ preset nghiên cứu ImplantVN; "
     "tương đương hệ tọa độ BSP <-> CBCT_LPS chưa giải mã và chưa hiệu chuẩn thiết bị đích."
 )
+_XNAV_PRESET_PROVENANCE = {"preset_id": "nav_export_research", "preset_source": "ivn_assumption"}
 _XNAV_FULL_RESEARCH_MARKER_KEYS = (
+    "frame_status",
     "image_position_mm",
     "image_position_assumption",
     "roundtrip_check",
@@ -107,37 +109,46 @@ def _xnav_require_clean_id(value: Any, field_name: str) -> str:
     return value
 
 
-def _xnav_assert_clean_payload(obj: Any, *, _depth: int = 0, _key_hint: Optional[str] = None) -> None:
+def _xnav_assert_clean_payload(
+    obj: Any, *, require_phi_free: bool = True, _depth: int = 0, _key_hint: Optional[str] = None,
+) -> int:
+    findings = 0
     if _depth > 48:
         raise N.NavExportError("cấu trúc gói XNav vượt độ sâu cho phép")
     if obj is None or type(obj) is bool:
-        return
+        return findings
     if type(obj) in (int, float):
         if type(obj) is int and abs(obj) > 10**100:
             raise N.NavExportError("số nguyên trong gói XNav vượt giới hạn an toàn")
         if not np.isfinite(float(obj)):
             raise N.NavExportError("số thực trong gói XNav không hữu hạn")
-        return
+        return findings
     if type(obj) is str:
         kind = _xnav_text_has_phi_or_f06(obj, key_hint=_key_hint, is_key=False)
+        if kind is not None and not require_phi_free:
+            return 1
         if kind is not None:
             raise N.NavExportError("gói XNav bị từ chối do chứa dữ liệu PHI/DICOM/F06 (0 echo)")
-        return
+        return findings
     if type(obj) is dict:
         for k, v in obj.items():
             if type(k) is not str:
                 raise N.NavExportError("khóa JSON trong gói XNav phải là str thuần")
             if _xnav_text_has_phi_or_f06(k, is_key=True) is not None:
-                raise N.NavExportError("khóa JSON trong gói XNav chứa PHI/DICOM/F06 bị cấm (0 echo)")
+                findings += 1
+                if require_phi_free:
+                    raise N.NavExportError("khóa JSON trong gói XNav chứa PHI/DICOM/F06 bị cấm (0 echo)")
             if k.lower() == "created_utc" and v is not None:
                 if type(v) is not str or not _xnav_is_strict_iso_utc(v):
                     raise N.NavExportError("created_utc phải là null hoặc chuỗi ISO-8601 UTC hợp lệ (0 echo)")
-            _xnav_assert_clean_payload(v, _depth=_depth + 1, _key_hint=k)
-        return
+            findings += _xnav_assert_clean_payload(v, require_phi_free=require_phi_free, _depth=_depth + 1, _key_hint=k)
+        return findings
     if type(obj) in (list, tuple):
         for item in obj:
-            _xnav_assert_clean_payload(item, _depth=_depth + 1, _key_hint=_key_hint)
-        return
+            findings += _xnav_assert_clean_payload(
+                item, require_phi_free=require_phi_free, _depth=_depth + 1, _key_hint=_key_hint
+            )
+        return findings
     raise N.NavExportError("kiểu dữ liệu không hợp lệ trong gói XNav")
 
 
@@ -148,15 +159,10 @@ def _xnav_check_image_position_assumption(ipa: Any) -> Tuple[Optional[str], Opti
     """
     if type(ipa) is not dict or ipa.get("requires_doctor_confirmation") is not True:
         return "approval", "image_position_assumption phải có requires_doctor_confirmation=true"
-    assumption = ipa.get("assumption")
-    if type(assumption) is not str or not assumption.strip():
-        return "label", "image_position_assumption.assumption thiếu hoặc rỗng (0 echo)"
-    norm_a = _xnav_norm_label_text(assumption)
-    if _xnav_label_has_forbidden_clinical(norm_a) or not _XNAV_QC_NESTED_LABEL_SAFE_RE.search(norm_a):
-        return (
-            "label",
-            "image_position_assumption.assumption phải mang nhãn RESEARCH ONLY / ESTIMATED và không tuyên bố lâm sàng (0 echo)",
-        )
+    if ipa.get("assumption") != IMAGE_POSITION_ASSUMPTION_TEXT:
+        return "label", "image_position_assumption.assumption sai nội dung nghiên cứu (0 echo)"
+    if any(ipa.get(k) != v for k, v in _XNAV_PRESET_PROVENANCE.items()):
+        return "label", "nguồn preset XNav không hợp lệ (0 echo)"
     return None, None
 
 
@@ -184,8 +190,17 @@ def _xnav_check_full_research_fields(obj: Any) -> Tuple[Tuple[str, str], ...]:
     issues = []
     if type(obj) is not dict:
         return (("label", "xnav JSON phải là object"),)
+    try:
+        N.validate_image_position(obj.get("image_position_mm"), "image_position_mm")
+    except N.NavExportError:
+        issues.append(("label", "image_position_mm phải có đúng 3 tọa độ hợp lệ"))
+    if obj.get("label") != N.XNAV_RESEARCH_LABEL or obj.get("frame_status") != "ESTIMATED":
+        issues.append(("label", "xnav thiếu nhãn nghiên cứu hoặc frame_status"))
     if obj.get("approval") != "not_approved":
         issues.append(("approval", "xnav.approval phải là 'not_approved'"))
+    implants = obj.get("implants")
+    if type(implants) is not list or len(implants) == 0:
+        issues.append(("label", "xnav thiếu danh sách implants hợp lệ"))
     ipa_kind, ipa_msg = _xnav_check_image_position_assumption(obj.get("image_position_assumption"))
     if ipa_kind is not None and ipa_msg is not None:
         issues.append((ipa_kind, ipa_msg))
@@ -195,56 +210,73 @@ def _xnav_check_full_research_fields(obj: Any) -> Tuple[Tuple[str, str], ...]:
     navident = obj.get("navident_research")
     if type(navident) is not dict or type(navident.get("unit")) is not str or navident.get("unit") != N.UNIT:
         issues.append(("unit", "navident_research thiếu hoặc sai đơn vị 'mm'"))
+    else:
+        if navident.get("approval") != "not_approved":
+            issues.append(("approval", "navident_research.approval phải là 'not_approved'"))
+        if navident.get("label") != N.NAVIDENT_RESEARCH_LABEL or navident.get("frame_status") != "ESTIMATED":
+            issues.append(("label", "navident_research thiếu nhãn nghiên cứu hoặc frame_status"))
+        if "calibration" not in navident or navident.get("calibration") is not None:
+            issues.append(("label", "navident_research.calibration phải là null"))
+        nav_implants = navident.get("implants")
+        if type(nav_implants) is not list or len(nav_implants) == 0:
+            issues.append(("label", "navident_research thiếu danh sách implants hợp lệ"))
     return tuple(issues)
 
 
-def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool = False) -> None:
+def _xnav_research_issues(obj: Any, *, require_full_xnav_fields: bool) -> Tuple[Tuple[str, str], ...]:
     """Enforce research-only labels, anti-clinical claims, doctor confirmation, and mm units before write and on read."""
+    issues = list(_xnav_check_full_research_fields(obj)) if require_full_xnav_fields else []
+
     def _walk_gov(node: Any, depth: int) -> None:
         if depth > 48:
             raise N.NavExportError("cấu trúc gói XNav vượt độ sâu cho phép")
         t = type(node)
         if t is str:
             if _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(node)):
-                raise N.NavExportError("gói XNav chứa tuyên bố lâm sàng bị cấm (0 echo)")
+                issues.append(("label", "gói XNav chứa tuyên bố lâm sàng bị cấm (0 echo)"))
             return
         if t is dict:
             for k, v in node.items():
                 if type(k) is not str:
                     raise N.NavExportError("khóa JSON trong gói XNav phải là str thuần")
                 kl = k.lower()
+                if kl in _XNAV_PRESET_PROVENANCE and v != _XNAV_PRESET_PROVENANCE[kl]:
+                    issues.append(("label", "nguồn preset XNav không hợp lệ (0 echo)"))
+                if kl == "assumption" and v != IMAGE_POSITION_ASSUMPTION_TEXT:
+                    issues.append(("label", "assumption sai nội dung nghiên cứu (0 echo)"))
                 if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(("_approval", "_approval_status", "_approval_state")):
                     if not (type(v) is str and v == "not_approved"):
-                        raise N.NavExportError("approval phải luôn là 'not_approved' (0 echo)")
+                        issues.append(("approval", "approval phải luôn là 'not_approved' (0 echo)"))
                 elif kl in _XNAV_QC_APPROVAL_BOOL_KEYS:
                     if v is not False and v is not None and not (type(v) is str and v == "not_approved"):
-                        raise N.NavExportError("trạng thái phê duyệt lâm sàng bị cấm trong gói nghiên cứu (0 echo)")
+                        issues.append(("approval", "trạng thái phê duyệt lâm sàng bị cấm trong gói nghiên cứu (0 echo)"))
                 elif kl == "requires_doctor_confirmation":
                     if v is not True:
-                        raise N.NavExportError("requires_doctor_confirmation phải luôn là true (0 echo)")
+                        issues.append(("approval", "requires_doctor_confirmation phải luôn là true (0 echo)"))
                 elif kl == "image_position_assumption":
                     ipa_kind, ipa_msg = _xnav_check_image_position_assumption(v)
                     if ipa_kind is not None and ipa_msg is not None:
-                        raise N.NavExportError(ipa_msg)
+                        issues.append((ipa_kind, ipa_msg))
                 elif kl == "roundtrip_check":
                     rtc_kind, rtc_msg = _xnav_check_roundtrip_check(v)
                     if rtc_kind is not None and rtc_msg is not None:
-                        raise N.NavExportError(rtc_msg)
+                        issues.append((rtc_kind, rtc_msg))
                 elif "status" in kl or kl.endswith("_state"):
                     if type(v) is str:
                         sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
                         if _XNAV_QC_BAD_APPROVAL_STATUS_RE.search(sv_clean):
-                            raise N.NavExportError("trạng thái lâm sàng bị cấm trong gói nghiên cứu (0 echo)")
+                            issues.append(("approval", "trạng thái lâm sàng bị cấm trong gói nghiên cứu (0 echo)"))
                 elif kl == "label":
                     if type(v) is not str or not v.strip():
-                        raise N.NavExportError("label nghiên cứu không hợp lệ (0 echo)")
+                        issues.append(("label", "label nghiên cứu không hợp lệ (0 echo)"))
+                        continue
                     lbl_norm = _xnav_norm_label_text(v)
                     if _xnav_label_has_forbidden_clinical(lbl_norm):
-                        raise N.NavExportError("label chứa tuyên bố lâm sàng bị cấm (0 echo)")
+                        issues.append(("label", "label chứa tuyên bố lâm sàng bị cấm (0 echo)"))
                     if depth == 0 and not _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE.search(lbl_norm):
-                        raise N.NavExportError("label thiếu nhãn RESEARCH ONLY (0 echo)")
+                        issues.append(("label", "label thiếu nhãn RESEARCH ONLY (0 echo)"))
                     if depth > 0 and not _XNAV_QC_NESTED_LABEL_SAFE_RE.search(lbl_norm):
-                        raise N.NavExportError("label con thiếu nhãn RESEARCH ONLY / ESTIMATED (0 echo)")
+                        issues.append(("label", "label con thiếu nhãn RESEARCH ONLY / ESTIMATED (0 echo)"))
                 elif kl in ("unit", "units"):
                     if type(v) is not str or v != N.UNIT:
                         raise N.NavExportError("đơn vị gói XNav phải là 'mm' (0 echo)")
@@ -255,10 +287,26 @@ def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool
                 _walk_gov(item, depth + 1)
 
     _walk_gov(obj, 0)
-    if require_full_xnav_fields:
-        issues = _xnav_check_full_research_fields(obj)
-        if issues:
-            raise N.NavExportError(issues[0][1])
+    return tuple(issues)
+
+
+def _xnav_assert_research_governance(obj: Any, *, require_full_xnav_fields: bool = False) -> None:
+    issues = _xnav_research_issues(obj, require_full_xnav_fields=require_full_xnav_fields)
+    if issues:
+        raise N.NavExportError(issues[0][1])
+
+
+def _xnav_validate_package(
+    obj: Any, *, qc: bool = False, require_phi_free: bool = True,
+) -> Tuple[int, Tuple[Tuple[str, str], ...]]:
+    """Apply one package schema. Standalone QC reports governance failures as reasons."""
+    findings = _xnav_assert_clean_payload(obj, require_phi_free=require_phi_free)
+    full = not qc or any(key in obj for key in _XNAV_FULL_RESEARCH_MARKER_KEYS)
+    issues = _xnav_research_issues(obj, require_full_xnav_fields=full)
+    for kind, message in issues:
+        if not qc or kind == "unit":
+            raise N.NavExportError(message)
+    return findings, issues
 
 
 def _xnav_write_files_atomic(dest_dir: Path, payloads: Dict[str, bytes]) -> Dict[str, Path]:
@@ -517,8 +565,7 @@ def _export_xnav_research(
     nav_dict = N.plan_to_dict(plan)
     _xnav_assert_clean_payload(nav_dict)
     _xnav_assert_research_governance(nav_dict, require_full_xnav_fields=False)
-    _xnav_assert_clean_payload(xnav)
-    _xnav_assert_research_governance(xnav, require_full_xnav_fields=True)
+    _xnav_validate_package(xnav)
     nav_text = N.dumps(plan)
     xnav_text = json.dumps(xnav, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     nav_bytes = nav_text.encode("utf-8")
@@ -610,8 +657,7 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
         raise N.NavExportError("nav_plan và xnav JSON phải là object")
     _xnav_assert_clean_payload(nav_obj)
     _xnav_assert_research_governance(nav_obj, require_full_xnav_fields=False)
-    _xnav_assert_clean_payload(xnav)
-    _xnav_assert_research_governance(xnav, require_full_xnav_fields=True)
+    _xnav_validate_package(xnav)
     try:
         label_text = raw[LABEL_NAME].decode("utf-8")
     except UnicodeDecodeError:
@@ -837,7 +883,7 @@ _XNAV_QC_NESTED_LABEL_SAFE_RE = _xnav_re.compile(
 )
 _XNAV_QC_NEGATED_CLINICAL_RE = _xnav_re.compile(
     r"(?<![A-Za-z])(?:"
-    r"not[\s_.-]+(?:for[\s_.-]+)?(?:clinical(?:ly)?|surgical|surgery|navigation|treatment|guidance)(?:[\s_.-]+(?:use|approved|cleared|certified|validated|ready|surgery|grade))*"
+    r"not[\s_.-]+(?:for[\s_.-]+)?(?:clinical(?:ly)?|surgical|surgery|navigation|treatment|guidance)(?:[\s_.-]+(?:use|approved|cleared|certified|validated|ready|surgery|grade))?"
     r"|not[\s_.-]+(?:a[\s_.-]+)?(?:approved|cleared|certified|validated)"
     r"|non[\s_.-]+(?:clinical(?:ly)?|surgical)"
     r"|unapproved|unvalidated|uncertified|uncleared"
@@ -846,12 +892,14 @@ _XNAV_QC_NEGATED_CLINICAL_RE = _xnav_re.compile(
 )
 _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
     r"(?<![A-Za-z])(?:"
-    r"approved|cleared|certified|validated"
-    r"|clinical(?:ly)?[\s_.-]+(?:surgery|surgical|use|cleared|approved|certified|validated|ready|grade|navigation|treatment|guidance)"
-    r"|(?:for|ready[\s_.-]+for)[\s_.-]+(?:clinical(?:[\s_.-]+use)?|surgery|surgical(?:[\s_.-]+use)?|navigation|treatment|guidance)"
-    r"|surgical[\s_.-]+(?:use|guidance|navigation|ready|grade)"
-    r"|fda[\s_.-]+(?:approved|cleared)"
-    r"|ce[\s_.-]+marked"
+    r"approved|cleared|certified|validated|authorized"
+    r"|(?:approval|clearance|certification|validation)[\s_.-]+(?:granted|issued|complete|completed|confirmed|active|verified|passed)"
+    r"|clinical(?:ly)?[\s_.-]+(?:surgery|surgical|use|cleared|clearance|approved|approval|certified|certification|validated|validation|ready|grade|navigation|treatment|guidance|authorized)"
+    r"|surg(?:ical(?:ly)?|ery)[\s_.-]+(?:use|guidance|navigation|ready|grade|approved|approval|cleared|clearance|certified|certification|validated|validation|authorized)"
+    r"|(?:for|ready[\s_.-]+for|safe[\s_.-]+for|suitable[\s_.-]+for|intended[\s_.-]+for)[\s_.-]+(?:clinical(?:[\s_.-]+use)?|surgery|surgical(?:[\s_.-]+use)?|navigation|treatment|guidance)"
+    r"|fda[\s_.-]+(?:approved|approval|cleared|clearance)"
+    r"|ce[\s_.-]+(?:marked|mark|certified|approved)"
+    r"|510\(?k\)?[\s_.-]+(?:cleared|clearance|approved)"
     r")(?![A-Za-z])",
     _xnav_re.IGNORECASE,
 )
@@ -1608,12 +1656,8 @@ def verify_xnav_case_export_integrity(
     # 10**400 / 1e200 rejection, matrix discovery, and zero-PHI / zero-F06 scan (0 echo).
     active_ids: _XNavSet[int] = set()
     matrices: _XNavList[Tuple[str, np.ndarray]] = []
-    approval_values: _XNavList[Any] = []
-    approval_governance_bad = False
-    nested_clinical_label_bad = False
     node_count = 0
     max_depth_seen = 0
-    phi_findings = 0
 
     def _record_matrices(depth: int, raw_mat: Any, *, allow_list: bool = False) -> None:
         for mat in _xnav_extract_matrices(raw_mat, f"transform@depth{depth}", allow_list=allow_list):
@@ -1627,7 +1671,7 @@ def verify_xnav_case_export_integrity(
         numeric_ctx: bool = False,
         matrix_already_recorded: bool = False,
     ) -> None:
-        nonlocal node_count, max_depth_seen, phi_findings, approval_governance_bad, nested_clinical_label_bad
+        nonlocal node_count, max_depth_seen
         if depth > _XNAV_QC_MAX_DEPTH:
             raise N.NavExportError(f"export_payload recursion depth exceeds {_XNAV_QC_MAX_DEPTH}")
         if depth > max_depth_seen:
@@ -1654,15 +1698,6 @@ def verify_xnav_case_export_integrity(
         if t is str:
             if numeric_ctx:
                 raise N.NavExportError(f"string forbidden in numeric field at depth {depth} (0 echo)")
-            if _xnav_label_has_forbidden_clinical(_xnav_norm_label_text(node)):
-                nested_clinical_label_bad = True
-            kind = _xnav_text_has_phi_or_f06(node, key_hint=key_hint, is_key=False)
-            if kind is not None:
-                phi_findings += 1
-                if require_phi_free:
-                    raise N.NavExportError(
-                        f"export_payload rejected: forbidden PHI or F06 content detected ({kind}, 0 echo)"
-                    )
             return
         if t is dict:
             oid = id(node)
@@ -1676,68 +1711,7 @@ def verify_xnav_case_export_integrity(
                 for k, v in node.items():
                     if type(k) is not str:
                         raise N.NavExportError(f"dict keys must be exact plain str at depth {depth} (0 echo)")
-                    k_kind = _xnav_text_has_phi_or_f06(k, is_key=True)
-                    if k_kind is not None:
-                        phi_findings += 1
-                        if require_phi_free:
-                            raise N.NavExportError(
-                                f"export_payload rejected: forbidden PHI or F06 key detected ({k_kind}, 0 echo)"
-                            )
                     kl = k.lower()
-                    if kl == "created_utc":
-                        if v is not None and (type(v) is not str or not _xnav_is_strict_iso_utc(v)):
-                            raise N.NavExportError(
-                                "export_payload rejected: created_utc must be null or scalar UTC ISO-8601 string (0 echo)"
-                            )
-                    elif kl in ("unit", "units"):
-                        if type(v) is not str or v != N.UNIT:
-                            raise N.NavExportError(
-                                "export_payload rejected: unsupported unit (only 'mm' allowed, 0 echo)"
-                            )
-                    elif kl == "navident_research":
-                        if type(v) is not dict or type(v.get("unit")) is not str or v.get("unit") != N.UNIT:
-                            raise N.NavExportError(
-                                "export_payload rejected: navident_research requires unit == 'mm' (0 echo)"
-                            )
-                    if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(
-                        ("_approval", "_approval_status", "_approval_state")
-                    ):
-                        if kl == "approval":
-                            approval_values.append(v)
-                        if not (type(v) is str and v == "not_approved"):
-                            approval_governance_bad = True
-                    elif kl in _XNAV_QC_APPROVAL_BOOL_KEYS:
-                        if v is not False and v is not None and not (type(v) is str and v == "not_approved"):
-                            approval_governance_bad = True
-                    elif kl == "requires_doctor_confirmation":
-                        if v is not True:
-                            approval_governance_bad = True
-                    elif kl == "image_position_assumption":
-                        ipa_kind, _ipa_msg = _xnav_check_image_position_assumption(v)
-                        if ipa_kind == "approval":
-                            approval_governance_bad = True
-                        elif ipa_kind == "label":
-                            nested_clinical_label_bad = True
-                    elif kl == "roundtrip_check":
-                        rtc_kind, _rtc_msg = _xnav_check_roundtrip_check(v)
-                        if rtc_kind == "approval":
-                            approval_governance_bad = True
-                        elif rtc_kind == "label":
-                            nested_clinical_label_bad = True
-                    elif "status" in kl or kl.endswith("_state"):
-                        if type(v) is str:
-                            sv_clean = _XNAV_QC_NEGATED_APPROVAL_STATUS_RE.sub(" ", _xnav_norm_label_text(v))
-                            if _XNAV_QC_BAD_APPROVAL_STATUS_RE.search(sv_clean):
-                                approval_governance_bad = True
-                    if kl == "label":
-                        if type(v) is not str or not v.strip():
-                            nested_clinical_label_bad = True
-                        else:
-                            lbl_norm = _xnav_norm_label_text(v)
-                            if _xnav_label_has_forbidden_clinical(lbl_norm) or (
-                                depth > 0 and not _XNAV_QC_NESTED_LABEL_SAFE_RE.search(lbl_norm)
-                            ):
-                                nested_clinical_label_bad = True
                     child_numeric = numeric_ctx or _xnav_is_numeric_key(k)
                     child_mat_recorded = False
                     if _xnav_is_matrix_key(k):
@@ -1785,15 +1759,9 @@ def verify_xnav_case_export_integrity(
 
     _walk(payload, 0)
 
-    # Share full XNav research required-field checks identically with the disk verifier.
-    if any(mk in payload for mk in _XNAV_FULL_RESEARCH_MARKER_KEYS):
-        for issue_kind, issue_msg in _xnav_check_full_research_fields(payload):
-            if issue_kind == "unit":
-                raise N.NavExportError(f"export_payload rejected: {issue_msg} (0 echo)")
-            elif issue_kind == "approval":
-                approval_governance_bad = True
-            else:
-                nested_clinical_label_bad = True
+    phi_findings, issues = _xnav_validate_package(payload, qc=True, require_phi_free=require_phi_free)
+    nested_clinical_label_bad = any(kind == "label" for kind, _ in issues)
+    approval_governance_bad = any(kind == "approval" for kind, _ in issues)
 
     # Verify strict allow_nan=False JSON serializability after cycle/type check.
     try:
@@ -1822,12 +1790,7 @@ def verify_xnav_case_export_integrity(
     has_primary_approval = ("approval" in payload) or (
         type(payload.get("provenance")) is dict and "approval" in payload["provenance"]
     )
-    all_approvals_safe = (
-        bool(approval_values)
-        and (not approval_governance_bad)
-        and all(type(av) is str and av == "not_approved" for av in approval_values)
-    )
-    if (not has_primary_approval) or (not all_approvals_safe):
+    if not has_primary_approval or approval_governance_bad:
         schema_ok = False
         reasons.append("approval_must_be_not_approved")
 

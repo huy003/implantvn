@@ -243,6 +243,7 @@ _VN_UNAMBIGUOUS_TECH_PAIRS: FrozenSet[Tuple[str, str]] = frozenset(
         ("vuong", "goc"),
         ("kieu", "du"),
         ("kieu", "hinh"),
+        ("nghiem", "ngat"),
     }
 )
 _VN_MIDDLES: FrozenSet[str] = frozenset(
@@ -261,7 +262,11 @@ _VN_MIDDLES: FrozenSet[str] = frozenset(
 )
 # Accented Vietnamese technical words whose exact token diacritics prove they are NOT the homographic surname/middle/given.
 _VN_NON_SURNAME_ACCENTED: FrozenSet[str] = frozenset(
-    {"đường", "độ", "đồ", "đo", "phản", "phần", "mài", "lệ", "nguyên", "trường", "trình", "vuông", "kiểu"}
+    {
+        "đường", "độ", "đồ", "đo", "phân", "phản", "phần", "tràn", "trận",
+        "đỉnh", "mài", "lệ", "nguyên", "trường", "trình", "vuông", "kiểu",
+        "vỏ", "đảo", "tầng", "hạ",
+    }
 )
 _VN_NON_MIDDLE_ACCENTED: FrozenSet[str] = frozenset({"đỉnh"})
 _VN_NON_GIVEN_ACCENTED: FrozenSet[str] = frozenset({"tệp"})
@@ -304,11 +309,40 @@ _UNICODE_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 _NFC_CHUNK_RE = re.compile(r"[^\W\d_]+|[\W\d_]+", re.UNICODE)
 _NAME_GAP_RE = re.compile(r"\A[\s^_.,;|\-]+\Z")
 _UNAMBIGUOUS_NAME_GAP_RE = re.compile(r"\A(?:[\s^_.,;|\-]+|\d*[_.,;|\-][\d_.,;|\-]*)\Z")
-# Single-token glued lowercase Vietnamese names (e.g. nguyenvana, 01nguyengiaa, nguyenquynha).
-_PHI_GLUED_VN_NAME_RE = re.compile(
-    r"(?:nguyen|tran|pham|hoang|huynh|bui|duong|truong|trinh)"
-    r"(?:van|thi|gia|quynh|minh|ngoc|duc|thanh|quoc|khanh|tuan|phuong|thao|huyen|huong|trang|linh)"
-    r"[a-z]{1,8}"
+# Use the same folded vocabulary whether either syllable boundary is omitted.
+# Anchor short surnames at token start (alpha spans already strip digit prefixes like "01")
+# and only allow >=5-char unambiguous surnames mid-word (zero English dictionary collisions).
+_VN_LONG_UNAMBIGUOUS_SURNAMES: FrozenSet[str] = frozenset(
+    s for s in (_VN_UNAMBIGUOUS_SURNAMES | {"duong"}) if len(s) >= 5
+)
+_VN_MIDDLE_PATTERN = "(?:" + "|".join(sorted(_VN_MIDDLES)) + ")"
+_VN_JOINED_PREFIX = (
+    r"(?:\A(?:" + "|".join(sorted(_VN_SURNAMES)) + ")|(?:"
+    + "|".join(sorted(_VN_LONG_UNAMBIGUOUS_SURNAMES)) + "))" + _VN_MIDDLE_PATTERN
+)
+_PHI_GLUED_VN_NAME_RE = re.compile(_VN_JOINED_PREFIX + "[a-z]")
+_VN_JOINED_SURNAME_MIDDLE_RE = re.compile(_VN_JOINED_PREFIX + r"\Z")
+_VN_UNAMBIGUOUS_GLUED_SM_RE = re.compile(
+    r"(?:\A(?:" + "|".join(sorted(_VN_UNAMBIGUOUS_SURNAMES)) + ")|(?:"
+    + "|".join(sorted(_VN_LONG_UNAMBIGUOUS_SURNAMES - {"duong"})) + "))" + _VN_MIDDLE_PATTERN + r"\Z"
+)
+_VN_JOINED_MIDDLE_GIVEN_RE = re.compile(_VN_MIDDLE_PATTERN + "[a-z]")
+# Single Vietnamese syllables and common English technical words whose folded spelling
+# happens to decompose into <short_surname><short_middle> (e.g. "đoạn" = do+an, "domain" = do+mai+n).
+_VN_JOINED_NON_NAME_WORDS: FrozenSet[str] = frozenset(
+    {
+        "chuan", "chuyen", "doan", "doanh", "hoan", "hoang", "hoanh",
+        "domain", "domains", "domainal",
+        "lean", "leaner", "leaning", "leanly", "leanness", "leant",
+        "levy", "hangar", "transonic",
+    }
+)
+# Valid single folded Vietnamese syllable (no doubled vowel) to avoid false positives on
+# space-separated prose like "phân giải", "độ chính xác", "tỉ lệ chiều cao", "lý thuyết".
+_VN_SINGLE_SYLLABLE_RE = re.compile(
+    r"\A(?:ngh|ng|nh|ch|tr|th|ph|kh|gh|gi|qu|[bcdfghklmnpqrstvwxz])?"
+    r"(?!.*([aeiouy])\1)[aeiouy]{1,3}"
+    r"(?:ng|nh|ch|[cmnpt])?\Z"
 )
 
 # Email (including short 1-char TLDs like a@b.c).
@@ -564,23 +598,7 @@ def _is_exact_vn_technical_span(
         return True
     if l0 == "duong" and orig0 == "đường" and l1 not in ("van", "thi"):
         return True
-    if l0 == "do" and orig0 in ("độ", "đồ", "đo"):
-        return True
-    if l0 == "phan" and orig0 in ("phản", "phần"):
-        return True
-    if l0 == "mai" and orig0 == "mài":
-        return True
-    if l0 == "le" and orig0 == "lệ":
-        return True
-    if l0 == "nguyen" and orig0 == "nguyên":
-        return True
-    if l0 == "truong" and orig0 == "trường":
-        return True
-    if l0 == "trinh" and orig0 == "trình":
-        return True
-    if l0 == "vuong" and orig0 == "vuông":
-        return True
-    if l0 == "kieu" and orig0 == "kiểu":
+    if l0 != "duong" and orig0 in _VN_NON_SURNAME_ACCENTED:
         return True
     if l1 == "dinh" and orig1 in _VN_NON_MIDDLE_ACCENTED:
         return True
@@ -606,7 +624,10 @@ def _has_person_name_match(
 
     for text_variant, spans in variants:
         for w_tok, _st, _en, _orig, _c in spans:
-            if _PHI_GLUED_VN_NAME_RE.search(w_tok.lower()):
+            lw = w_tok.lower()
+            if lw in _VN_JOINED_NON_NAME_WORDS:
+                continue
+            if _PHI_GLUED_VN_NAME_RE.search(lw) or _VN_UNAMBIGUOUS_GLUED_SM_RE.search(lw):
                 return True
         n = len(spans)
         if n < 2:
@@ -649,6 +670,21 @@ def _has_person_name_match(
             w1, s1, _e1, orig1, c1 = spans[idx + 1]
             gap0 = text_variant[e0:s1]
             l0, l1 = w0.lower(), w1.lower()
+            if _UNAMBIGUOUS_NAME_GAP_RE.fullmatch(gap0):
+                pure_space = not (c0 or c1) and gap0.isspace()
+                if l0 not in _VN_JOINED_NON_NAME_WORDS and _VN_JOINED_SURNAME_MIDDLE_RE.search(l0):
+                    return True
+                if l0 in _VN_SURNAMES and _VN_JOINED_MIDDLE_GIVEN_RE.match(l1):
+                    if pure_space and orig0 in _VN_NON_SURNAME_ACCENTED:
+                        pass
+                    elif (
+                        pure_space
+                        and _VN_SINGLE_SYLLABLE_RE.fullmatch(l1)
+                        and (l0 not in _VN_UNAMBIGUOUS_SURNAMES or (l0, l1) in _VN_UNAMBIGUOUS_TECH_PAIRS)
+                    ):
+                        pass
+                    else:
+                        return True
             is_unambiguous = l0 in _VN_UNAMBIGUOUS_SURNAMES
             gap_re = _UNAMBIGUOUS_NAME_GAP_RE if is_unambiguous else _NAME_GAP_RE
             if not gap_re.match(gap0):

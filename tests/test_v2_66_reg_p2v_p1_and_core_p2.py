@@ -225,7 +225,7 @@ def test_xnav_preset_rejects_bool_and_string_positions(tmp_path):
     def write(value):
         path = tmp_path / "preset.json"
         path.write_text(json.dumps({
-            "preset_id": "t", "preset_source": "t", "requires_doctor_confirmation": True,
+            "preset_id": "nav_export_research", "preset_source": "ivn_assumption", "requires_doctor_confirmation": True,
             "values": {"xnav.image_position_mm": {"value": value, "source": "synthetic"}}}), encoding="utf-8")
         return path
 
