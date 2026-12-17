@@ -239,8 +239,9 @@ def test_catalog_canal_envelope_and_kit_gate():
         measure_safety(PLAN, cfg, error_budget_mm=0)
     result = measure_safety(PLAN, replace(cfg, catalog_review=review), error_budget_mm=0)
     assert result.metrics["clearance_canal_path_mm"] == pytest.approx(14 - 10 - 2.5 - 1)
-    # Exact tangency. The conservative canal bound may round only downward.
-    tangent = 14 - (18 - 7) - 2 - 1
+    # Exact conservative drill envelope (V2-125): max(plan.diameter_mm=4, apex_diameter_mm=5) -> r=2.5 mm.
+    # The conservative canal bound may round only downward.
+    tangent = 14 - (18 - 7) - 2.5 - 1
     assert tangent - 1e-9 <= result.metrics["clearance_drill_canal_mm"] <= tangent
     assert result.metrics["collision_drill_canal"] is True
 

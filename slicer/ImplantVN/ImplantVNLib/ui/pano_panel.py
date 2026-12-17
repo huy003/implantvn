@@ -33,7 +33,7 @@ class PanoPanel:
         volume = getattr(session.demo_scene, "volume_node", None)
         return (session.current_step == 2 and session.layers.mode == "clinician"
                 and session.demo_bundle is not None and session.step_available(2)
-                and not session.gate.is_intake_blocked and volume is not None
+                and getattr(session.gate, "is_intake_blocked", None) is False and volume is not None
                 and volume.GetScene() is not None and volume.GetDisplayNode() is not None)
 
     def __init__(self, session):

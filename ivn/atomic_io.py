@@ -6,6 +6,7 @@ file handle (``PermissionError`` or ``OSError`` with ``winerror`` 5 or 32).
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import time
@@ -44,10 +45,25 @@ def atomic_replace_with_retry(
     between attempts on ``PermissionError`` or ``OSError`` with
     ``winerror in (5, 32)``. Non-retryable ``OSError`` fails immediately.
     """
-    if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
+    if (
+        isinstance(max_attempts, bool)
+        or type(max_attempts).__name__ == "bool_"
+        or not isinstance(max_attempts, int)
+        or max_attempts < 1
+    ):
         raise ValueError(f"max_attempts must be a positive int, got {max_attempts!r}")
-    if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, (int, float)) or delay_seconds < 0:
-        raise ValueError(f"delay_seconds must be a non-negative number, got {delay_seconds!r}")
+    if (
+        isinstance(delay_seconds, bool)
+        or type(delay_seconds).__name__ == "bool_"
+        or not isinstance(delay_seconds, (int, float))
+    ):
+        raise ValueError(f"delay_seconds must be a finite non-negative number, got {delay_seconds!r}")
+    try:
+        delay_val = float(delay_seconds)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("delay_seconds overflows float64") from None
+    if not math.isfinite(delay_val) or delay_val < 0.0:
+        raise ValueError(f"delay_seconds must be a finite non-negative number, got {delay_val!r}")
 
     src_path = src if isinstance(src, Path) else Path(src)
     dst_path = dst if isinstance(dst, Path) else Path(dst)
@@ -62,6 +78,6 @@ def atomic_replace_with_retry(
         except OSError as exc:
             if attempt >= max_attempts or not is_retryable_replace_error(exc):
                 raise
-            if delay_seconds > 0:
-                sleep_fn(delay_seconds)
+            if delay_val > 0.0:
+                sleep_fn(delay_val)
     return dst_path  # pragma: no cover - unreachable
