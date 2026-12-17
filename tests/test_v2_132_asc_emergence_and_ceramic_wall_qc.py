@@ -2660,6 +2660,11 @@ def test_34_palatal_exit_clearance_varies_smoothly_with_roof(asc_pose) -> None:
         implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
         pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0,
     )
+    # AUDIT_V2132R5 P1-1: the flat roof quad is one facet; its internal
+    # diagonal is never a boundary. The limiting edge is the palatal
+    # shoulder (-3,3), exactly as on the subdivided roofs of test_35.
+    angle = math.radians(15.0)
+    expected = 3.456 * math.cos(angle) - 2.0 * math.sin(angle) - 0.8
     walls = []
     for degrees in (0.0, 0.01, 1.0, 5.0):
         dz = 3.8 * math.tan(math.radians(degrees))
@@ -2667,9 +2672,9 @@ def test_34_palatal_exit_clearance_varies_smoothly_with_roof(asc_pose) -> None:
         vertices, faces = _make_extruded_sagittal_mesh(profile)
         qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
         assert qc.status == "PASS" and qc.failure_reasons == (), degrees
-        assert qc.min_wall_thickness_mm == pytest.approx(1.33, abs=0.015 if degrees <= 1.0 else 0.05)
+        assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0), degrees
         walls.append(qc.min_wall_thickness_mm)
-    assert abs(walls[1] - walls[0]) < 0.0001
+    assert abs(walls[1] - walls[0]) < 1e-11
 
 
 def test_35_palatal_exit_over_curved_and_subdivided_roofs(asc_pose) -> None:
@@ -2713,3 +2718,129 @@ def test_36_tilted_roof_does_not_hide_perforated_or_thin_opposite_lip(asc_pose) 
             qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
             assert qc.min_wall_thickness_mm == pytest.approx(max(0.0, radius - 0.9), abs=1e-11, rel=0)
             assert qc.status == "FAIL" and "RESTORATIVE_WALL_TOO_THIN" in qc.failure_reasons
+
+
+# AUDIT_V2132R5 — concave fossa walls, roof stitching and facial collars
+def _posed_qc(asc_pose, profile, *, half_x=3.5, platform_y=0.0, alt_diagonals=False, thresholds=None, **site):
+    rotation, shift = asc_pose
+    vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=half_x)
+    if alt_diagonals:
+        # Same polyhedron, the other diagonal of every extruded quad.
+        n = len(profile)
+        for k in range(n):
+            kn = (k + 1) % n
+            faces[2 * k] = [n + k, k, n + kn]
+            faces[2 * k + 1] = [k, kn, n + kn]
+    spec = _default_site_spec(
+        platform_lps=tuple((shift + platform_y * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        **site,
+    )
+    return evaluate_asc_emergence_qc(
+        spec, vertices @ rotation.T + shift, faces, thresholds=thresholds or _default_thresholds(),
+    )
+
+
+@pytest.mark.parametrize("cusp_y", [1.5, 1.8], ids=["cusp-1.5", "raised-cusp-1.8"])
+@pytest.mark.parametrize("subdivided", [False, True], ids=["planar-fossa", "subdivided-fossa"])
+def test_37_concave_fossa_rising_cusp_wall_above_centre_exit(asc_pose, cusp_y, subdivided) -> None:
+    # The bore exits the fossa floor at z=6. Its rim y=1 meets the 25°
+    # slope at z=6.466, so at z=6.25 the ceramic spans y in [0.536, y_w]
+    # around the bore: the true wall is y_w - 1, above the centre exit.
+    slope = math.tan(math.radians(25.0))
+    top = 6.0 + cusp_y * slope
+    fossa = [(cusp_y, top), (1.02, 6.45), (0.0, 6.0)] if subdivided else [(cusp_y, top), (0.0, 6.0)]
+    for y_w in (1.05, 1.20):
+        profile = [(-4., 0.), (4., 0.), (4., 6.), (y_w, 6.25), *fossa, (-cusp_y, top), (-4., top)]
+        qc = _posed_qc(asc_pose, profile, half_x=4.0, pivot_offset_coronal_mm=1.0, is_esthetic_zone=False)
+        assert qc.exit_point_lps is not None and qc.channel_length_mm == pytest.approx(5.0, abs=1e-11)
+        assert qc.min_wall_thickness_mm == pytest.approx(y_w - 1.0, abs=1e-11, rel=0), y_w
+        assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+    # Thick outer wall: the cusp tip edge of the fossa table limits.
+    profile = [(-4., 0.), (4., 0.), (4., 6.), (2.2, 6.25), *fossa, (-cusp_y, top), (-4., top)]
+    qc = _posed_qc(asc_pose, profile, half_x=4.0, pivot_offset_coronal_mm=1.0, is_esthetic_zone=False)
+    assert qc.min_wall_thickness_mm == pytest.approx(cusp_y - 1.0, abs=1e-11, rel=0)
+    assert qc.status == ("PASS" if cusp_y - 1.0 >= 0.8 else "FAIL")
+
+
+def test_37b_subdivided_fossa_table_edge_above_tangent_plane(asc_pose) -> None:
+    # (0,6) -> (1.02,6.354) -> (1.15,6.40): the facet beyond the rim lies
+    # wholly above the tangent plane z=6. Its convex cusp edge at y=1.15
+    # is still the boundary of the exit table.
+    profile = [(-4., 0.), (4., 0.), (4., 6.), (1.15, 6.40), (1.02, 6.354), (0., 6.), (-1.5, 6.7), (-4., 6.7)]
+    qc = _posed_qc(asc_pose, profile, half_x=4.0, pivot_offset_coronal_mm=1.0, is_esthetic_zone=False)
+    assert qc.min_wall_thickness_mm == pytest.approx(0.15, abs=1e-11, rel=0)
+    assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+
+def test_38_palatal_exit_roof_stitch_is_continuous_in_exit_position(asc_pose) -> None:
+    # The flank -> roof seam depends on the exit point, not on the top of
+    # the bore disk. Exact limits: palatal shoulder (-3,3), or the facial
+    # wall y=3.5 at the pivot plane s_in = 0.
+    angle = math.radians(15.0)
+    profile = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 6.), (-0.3, 6.), (-3., 3.)]
+    # The centre exit stays on the 48° palatal flank while the axis meets
+    # z=6 palatal to the crease y=-0.3, i.e. for py < 5 tan 15° - 0.3.
+    py_star = 5.0 * math.tan(angle) - 0.3
+    assert py_star == pytest.approx(1.03975, abs=1e-5)
+    for platform_y in (0.456, 0.65, 0.72, 0.80, 0.90, 1.00, 1.03):
+        shoulder = (3.0 + platform_y) * math.cos(angle) - 2.0 * math.sin(angle)
+        facial = (3.5 - platform_y) / math.cos(angle)
+        expected = min(shoulder, facial) - 0.8
+        for half_x in (3.5, 4.0):
+            for alt in (False, True):
+                qc = _posed_qc(
+                    asc_pose, profile, half_x=half_x, platform_y=platform_y, alt_diagonals=alt,
+                    pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0,
+                )
+                assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0), (platform_y, half_x, alt)
+                assert qc.status == "PASS" and qc.failure_reasons == ()
+
+
+def test_38b_gentle_roof_ridge_and_quad_diagonal_invariance(asc_pose) -> None:
+    angle = math.radians(15.0)
+    expected = 3.456 * math.cos(angle) - 2.0 * math.sin(angle) - 0.8
+    kw = dict(platform_y=0.456, pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0)
+    # A 9.5° occlusal ridge between two roof facets is anatomy, not a wall.
+    ridge = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 5.70), (0.05, 6.025), (-0.3, 6.), (-3., 3.)]
+    flat = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 6.), (-0.3, 6.), (-3., 3.)]
+    subdivided = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 6.), (1.6, 6.), (-0.3, 6.), (-3., 3.)]
+    for profile in (ridge, flat, subdivided):
+        for half_x in (3.5, 4.0):
+            for alt in (False, True):
+                qc = _posed_qc(asc_pose, profile, half_x=half_x, alt_diagonals=alt, **kw)
+                assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0), (profile, half_x, alt)
+                assert qc.status == "PASS" and qc.failure_reasons == ()
+
+
+@pytest.mark.parametrize("profile", [
+    pytest.param([(-3.5, 0.), (3.8, 0.), (3.8, 1.0), (3.5, 1.05), (3.5, 5.2), (1.5, 5.2), (-3.5, 6.)], id="cerv-ledge"),
+    pytest.param([(-3.5, 0.), (3.5, 0.), (4.0, 1.2), (3.7, 1.25), (3.5, 5.2), (1.5, 5.2), (-3.5, 6.)], id="cerv-bulge"),
+])
+def test_39_facial_crest_walk_passes_cervical_collar(asc_pose, profile) -> None:
+    kw = dict(pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
+    for platform_y, max_cos, expected in ((2.4, 0.1, 0.60), (1.2, 0.2, 1.80), (0.0, 0.2, 3.00)):
+        thresholds = _default_thresholds(
+            min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=max_cos,
+        )
+        qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds, **kw)
+        assert qc.exit_facial_cos < max_cos
+        # True crest (3.5, 5.2) atop the facial wall, never the collar.
+        assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
+        assert qc.min_wall_thickness_mm >= 0.4
+        assert qc.status == ("FAIL" if expected < 2.0 else "PASS")
+        assert qc.failure_reasons == (("FACIAL_ESTHETIC_EXIT_VIOLATION",) if expected < 2.0 else ())
+
+
+def test_39b_collar_rule_never_climbs_a_taller_opposite_cusp(asc_pose) -> None:
+    # A flat buccal table directly below a steep (38.7°) palatal cusp has
+    # the same profile pattern as a collar. The steep run tops out
+    # palatal to the exit, so the crest stays at the buccal edge (3.5, 5.2).
+    profile = [(-3.5, 0.), (3.5, 0.), (3.5, 5.2), (1.5, 5.2), (-3.5, 9.)]
+    thresholds = _default_thresholds(
+        min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.9,
+    )
+    for platform_y in (2.4, 0.0, -1.0):
+        qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds,
+                       pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
+        assert qc.facial_incisal_margin_mm == pytest.approx(3.0 - platform_y, abs=1e-11, rel=0), platform_y
