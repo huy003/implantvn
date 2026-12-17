@@ -281,31 +281,66 @@ def suggest_edentulous_site(
     seg = np.linalg.norm(np.diff(cen, axis=0), axis=1)
     arc = np.r_[0.0, np.cumsum(seg)]  # chiều dài cung (mm) theo polyline thật
     s_mid = float(np.interp(mid_target, occ.astype(np.float64), arc))
+    half_vox_mm = 0.5 * float(np.max(np.linalg.norm(aff[:3, :3], axis=0)))
     gaps: List[Dict[str, Any]] = []
     for n in range(len(occ) - 1):
         if occ[n + 1] - occ[n] <= 1:
             continue  # liên tục
         width = float(np.linalg.norm(cen[n + 1] - cen[n]))
-        smid = 0.5 * (arc[n] + arc[n + 1]) - s_mid
-        side = "right" if smid < 0 else "left"
+        s_lo = float(arc[n]) - s_mid
+        s_hi = float(arc[n + 1]) - s_mid
+        smid = 0.5 * (s_lo + s_hi)
+        x_lo = float(cen[n, 0])
+        x_hi = float(cen[n + 1, 0])
+        x_mid = 0.5 * (x_lo + x_hi)
+        r_gap = max(1.0, 0.5 * float(np.linalg.norm(cen[n]) + np.linalg.norm(cen[n + 1])))
+        bin_unc_mm = max(half_vox_mm, float(r_gap * np.deg2rad(_BIN_DEG)))
+        spans_midline = (x_lo < -bin_unc_mm and x_hi > bin_unc_mm) or (
+            s_lo < -bin_unc_mm and s_hi > bin_unc_mm
+        )
+        unresolved_midline = abs(smid) <= bin_unc_mm or abs(x_mid) <= 0.5 * bin_unc_mm
+        laterality_ambiguous = bool(spans_midline or unresolved_midline)
         d = abs(smid)
-        cum, k = 0.0, None
-        for m_, w in enumerate(MESIODISTAL_MM[jaw]):
-            if d < cum + w:
-                k = m_
-                break
-            cum += w
+        if laterality_ambiguous:
+            side: Optional[str] = None
+            fdi_val: Optional[int] = None
+        else:
+            side = "right" if smid < 0 else "left"
+            cum, k = 0.0, None
+            for m_, w in enumerate(MESIODISTAL_MM[jaw]):
+                if d < cum + w:
+                    k = m_
+                    break
+                cum += w
+            fdi_val = _fdi(jaw, side, k) if k is not None else None
         gaps.append({
-            "side": side, "width_mm": round(width, 1), "distance_from_midline_mm": round(float(d), 1),
-            "suggested_fdi": _fdi(jaw, side, k) if k is not None else None,
+            "side": side,
+            "laterality_ambiguous": laterality_ambiguous,
+            "width_mm": round(width, 1),
+            "distance_from_midline_mm": round(float(d), 1),
+            "suggested_fdi": fdi_val,
             "plausible_missing_tooth": bool(width >= _MIN_GAP_MM),
         })
     plausible_gaps = [g for g in gaps if g["plausible_missing_tooth"]]
-    cands = [g for g in plausible_gaps if g["suggested_fdi"] is not None]
-    ambiguous = len(plausible_gaps) > 1
-    best = cands[0] if (len(plausible_gaps) == 1 and len(cands) == 1) else None
-    if ambiguous:
-        fdis = ", ".join(str(g["suggested_fdi"]) if g["suggested_fdi"] is not None else "ngoài bảng" for g in plausible_gaps)
+    has_midline_ambiguous_gap = any(bool(g.get("laterality_ambiguous")) for g in plausible_gaps)
+    cands = [
+        g for g in plausible_gaps
+        if g["suggested_fdi"] is not None and not g.get("laterality_ambiguous")
+    ]
+    ambiguous = len(plausible_gaps) > 1 or has_midline_ambiguous_gap
+    best = cands[0] if (not ambiguous and len(plausible_gaps) == 1 and len(cands) == 1) else None
+    if has_midline_ambiguous_gap and len(plausible_gaps) == 1:
+        g0 = plausible_gaps[0]
+        ev = (
+            f"Khe rộng {g0['width_mm']} mm cắt qua hoặc nằm trong vùng bất định quanh đường giữa "
+            f"(độ lệch {g0['distance_from_midline_mm']} mm): không gán bên trái/phải tự động "
+            f"({SUGGEST_LABEL_VI}; bác sĩ tự chọn vị trí FDI)."
+        )
+    elif ambiguous:
+        fdis = ", ".join(
+            str(g["suggested_fdi"]) if g["suggested_fdi"] is not None else "mơ hồ đường giữa/ngoài bảng"
+            for g in plausible_gaps
+        )
         ev = (
             f"Phát hiện {len(plausible_gaps)} khe mất răng khả dĩ cạnh tranh ({fdis}) — "
             f"trạng thái mơ hồ, không tự chọn ({SUGGEST_LABEL_VI}; bác sĩ tự chọn vị trí FDI)."

@@ -398,6 +398,127 @@ def _analytical_volume(rp: float, rb: float, ra: float, hc: float, hb: float, hd
     return float(v_collar + v_body + v_dome)
 
 
+def _resolve_alias_attr(
+    getter: Any,
+    aliases: tuple[str, ...],
+    canonical_name: str,
+    *,
+    allow_zero: bool = False,
+) -> Optional[float]:
+    found: list[float] = []
+    for key_name in aliases:
+        raw_v = getter(key_name)
+        if raw_v is None:
+            continue
+        fv = _strict_real(raw_v, key_name, allow_zero=allow_zero)
+        if found and found[0] != fv:
+            raise CatalogSelectError(f"Xung đột giá trị giữa các bí danh của {canonical_name}")
+        found.append(fv)
+    return found[0] if found else None
+
+
+def implant_profile_frustum_segments(
+    *,
+    diameter_mm: float,
+    length_mm: float,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: float = 0.0,
+    apical_dome_height_mm: float = 0.0,
+    allow_wider_apex: bool = False,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return exact piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` along ``[0, length_mm]``.
+
+    Models EVERY nonzero ``collar_height_mm > 0`` (including wider, equal ``platform == body``,
+    or narrower ``platform < body`` collars) plus the offset body frustum and conservative
+    semi-ellipsoid dome cylinder enclosure.
+    """
+    d = _strict_real(diameter_mm, "diameter_mm", allow_zero=False)
+    length = _strict_real(length_mm, "length_mm", allow_zero=False)
+    da = d if apex_diameter_mm is None else _strict_real(apex_diameter_mm, "apex_diameter_mm", allow_zero=False)
+    if not allow_wider_apex and da > d:
+        raise CatalogSelectError(f"apical_diameter_mm ({da}) không được lớn hơn diameter_mm ({d})")
+    hc = 0.0 if collar_height_mm is None else _strict_real(collar_height_mm, "collar_height_mm", allow_zero=True)
+    hd = (
+        0.0
+        if apical_dome_height_mm is None
+        else _strict_real(apical_dome_height_mm, "apical_dome_height_mm", allow_zero=True)
+    )
+    plat = d if platform_diameter_mm is None else _strict_real(platform_diameter_mm, "platform_diameter_mm", allow_zero=False)
+    if hc >= length:
+        raise CatalogSelectError(f"collar_height_mm ({hc}) phải nhỏ hơn length_mm ({length})")
+    z_dome = length - hd
+    body_h = z_dome - hc
+    if hc + hd >= length or not (math.isfinite(body_h) and body_h > 0.0):
+        raise CatalogSelectError(
+            f"collar_height_mm + apical_dome_height_mm ({hc + hd}) phải < length_mm ({length})"
+        )
+    if hd > 0.0 and not (hc < z_dome < length):
+        raise CatalogSelectError(
+            "apical_dome_height_mm suy biến theo độ chính xác float64 (length_mm - dome không nằm trong (collar, length))"
+        )
+    if hc == 0.0 and plat != d:
+        raise CatalogSelectError("collar_height_mm phải > 0 khi platform_diameter_mm khác diameter_mm")
+
+    segs: list[tuple[float, float, float, float]] = []
+    if hc > 0.0:
+        segs.append((0.0, hc, plat, d))
+    segs.append((hc, body_h, d, da))
+    if hd > 0.0:
+        segs.append((z_dome, hd, da, da))
+    return tuple(segs)
+
+
+def implant_profile_solid_segments(
+    *,
+    diameter_mm: float,
+    length_mm: float,
+    apex_diameter_mm: Optional[float] = None,
+    platform_diameter_mm: Optional[float] = None,
+    collar_height_mm: float = 0.0,
+    apical_dome_height_mm: float = 0.0,
+    allow_wider_apex: bool = False,
+    min_segment_length_mm: float = 1e-3,
+    safe_segment_length_mm: float = 1.001e-3,
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Return GJK-safe piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` along ``[0, length_mm]``.
+
+    Shares exact collar/body/dome segmentation with ``implant_profile_frustum_segments`` and
+    conservatively encloses any short segment ``seg_len <= min_segment_length_mm`` inside a
+    valid cylinder of diameter ``max(d0, d1)`` within ``[0, length_mm]`` without under-cutting
+    adjacent sections. When total ``length_mm <= min_segment_length_mm``, returns the raw full
+    enclosure so downstream ``ImplantSolid`` construction fails closed cleanly.
+    """
+    segs = implant_profile_frustum_segments(
+        diameter_mm=diameter_mm,
+        length_mm=length_mm,
+        apex_diameter_mm=apex_diameter_mm,
+        platform_diameter_mm=platform_diameter_mm,
+        collar_height_mm=collar_height_mm,
+        apical_dome_height_mm=apical_dome_height_mm,
+        allow_wider_apex=allow_wider_apex,
+    )
+    min_len = _strict_real(min_segment_length_mm, "min_segment_length_mm", allow_zero=False)
+    safe_len = _strict_real(safe_segment_length_mm, "safe_segment_length_mm", allow_zero=False)
+    if safe_len <= min_len:
+        raise CatalogSelectError("safe_segment_length_mm phải lớn hơn min_segment_length_mm")
+    total_len = _strict_real(length_mm, "length_mm", allow_zero=False)
+    if total_len <= min_len:
+        max_d = max(max(d0, d1) for _, _, d0, d1 in segs)
+        return ((0.0, total_len, max_d, max_d),)
+
+    out: list[tuple[float, float, float, float]] = []
+    pad_len = total_len if total_len <= safe_len else safe_len
+    for z0, seg_len, d0, d1 in segs:
+        if seg_len > min_len:
+            out.append((z0, seg_len, d0, d1))
+        else:
+            z_pad = min(max(0.0, z0 + 0.5 * (seg_len - pad_len)), total_len - pad_len)
+            d_pad = max(d0, d1)
+            out.append((z_pad, pad_len, d_pad, d_pad))
+    return tuple(out)
+
+
 def _validate_optional_ref(value: Any, name: str = "catalog_ref") -> Optional[str]:
     if value is None:
         return None
@@ -517,6 +638,17 @@ class ParametricImplantSpec:
         u = min(1.0, max(0.0, (z - z_dome) / hd))
         return float(ra * math.sqrt(max(0.0, 1.0 - u * u)))
 
+    def frustum_segments(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Exact piecewise frustum segments ``(z_start_mm, seg_len_mm, d0_mm, d1_mm)`` for pair testing."""
+        return implant_profile_frustum_segments(
+            diameter_mm=self.diameter_mm,
+            length_mm=self.length_mm,
+            apex_diameter_mm=self.apical_diameter_mm,
+            platform_diameter_mm=self.platform_diameter_mm,
+            collar_height_mm=self.collar_height_mm,
+            apical_dome_height_mm=0.0 if self.apical_dome_height_mm is None else self.apical_dome_height_mm,
+        )
+
     @classmethod
     def from_entry(cls, entry: Any) -> "ParametricImplantSpec":
         """Dựng ``ParametricImplantSpec`` trực tiếp từ mục catalog đã xác thực, không tự bịa kích thước."""
@@ -535,13 +667,16 @@ class ParametricImplantSpec:
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, ReviewedImplant):
+            collar = 0.0 if entry.collar_height_mm is None else entry.collar_height_mm
+            plat = entry.diameter_mm if entry.platform_diameter_mm is None else entry.platform_diameter_mm
+            dome = 0.0 if entry.apical_dome_height_mm is None else entry.apical_dome_height_mm
             return cls(
                 diameter_mm=entry.diameter_mm,
                 apical_diameter_mm=entry.apex_diameter_mm,
                 length_mm=entry.length_mm,
-                collar_height_mm=0.0,
-                platform_diameter_mm=entry.diameter_mm,
-                apical_dome_height_mm=0.0,
+                collar_height_mm=collar,
+                platform_diameter_mm=plat,
+                apical_dome_height_mm=dome,
                 catalog_ref=entry.ref,
             )
         if isinstance(entry, CatalogItem):
@@ -570,14 +705,21 @@ class ParametricImplantSpec:
                 raise CatalogSelectError("CatalogEntry phải có diameter_mm và length_mm")
             d = _get("diameter_mm")
             length = _get("length_mm")
-            ap1 = _get("apical_diameter_mm")
-            ap2 = _get("apex_diameter_mm")
-            if ap1 is not None and ap2 is not None and _strict_real(ap1, "apical_diameter_mm") != _strict_real(ap2, "apex_diameter_mm"):
-                raise CatalogSelectError("apical_diameter_mm và apex_diameter_mm không khớp nhau")
-            apical = ap1 if ap1 is not None else (ap2 if ap2 is not None else d)
-            collar = 0.0 if _get("collar_height_mm") is None else _get("collar_height_mm")
-            plat = _get("platform_diameter_mm")
-            dome = _get("apical_dome_height_mm")
+            apical_opt = _resolve_alias_attr(_get, ("apical_diameter_mm", "apex_diameter_mm"), "apical_diameter_mm")
+            apical = d if apical_opt is None else apical_opt
+            collar_opt = _resolve_alias_attr(_get, ("collar_height_mm", "neck_height_mm"), "collar_height_mm", allow_zero=True)
+            collar = 0.0 if collar_opt is None else collar_opt
+            plat = _resolve_alias_attr(
+                _get,
+                ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+                "platform_diameter_mm",
+            )
+            dome = _resolve_alias_attr(
+                _get,
+                ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+                "apical_dome_height_mm",
+                allow_zero=True,
+            )
             ref = _get("catalog_ref") if _get("catalog_ref") is not None else _get("ref")
             return cls(
                 diameter_mm=d,
@@ -597,15 +739,22 @@ class ParametricImplantSpec:
             raise CatalogSelectError("spec_or_entry phải cung cấp diameter_mm và length_mm")
         d = getattr(entry, "diameter_mm")
         length = getattr(entry, "length_mm")
-        ap1 = getattr(entry, "apical_diameter_mm", None)
-        ap2 = getattr(entry, "apex_diameter_mm", None)
-        if ap1 is not None and ap2 is not None and _strict_real(ap1, "apical_diameter_mm") != _strict_real(ap2, "apex_diameter_mm"):
-            raise CatalogSelectError("apical_diameter_mm và apex_diameter_mm không khớp nhau")
-        apical = ap1 if ap1 is not None else (ap2 if ap2 is not None else d)
-        collar_raw = getattr(entry, "collar_height_mm", 0.0)
-        collar = 0.0 if collar_raw is None else collar_raw
-        plat = getattr(entry, "platform_diameter_mm", None)
-        dome = getattr(entry, "apical_dome_height_mm", None)
+        _attr = lambda k: getattr(entry, k, None)
+        apical_opt = _resolve_alias_attr(_attr, ("apical_diameter_mm", "apex_diameter_mm"), "apical_diameter_mm")
+        apical = d if apical_opt is None else apical_opt
+        collar_opt = _resolve_alias_attr(_attr, ("collar_height_mm", "neck_height_mm"), "collar_height_mm", allow_zero=True)
+        collar = 0.0 if collar_opt is None else collar_opt
+        plat = _resolve_alias_attr(
+            _attr,
+            ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+            "platform_diameter_mm",
+        )
+        dome = _resolve_alias_attr(
+            _attr,
+            ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+            "apical_dome_height_mm",
+            allow_zero=True,
+        )
         ref = getattr(entry, "catalog_ref", None)
         if ref is None:
             ref = getattr(entry, "ref", None)
@@ -794,6 +943,8 @@ __all__ = [
     "catalog_subset_refs",
     "RankingComparison",
     "compare_catalog_rankings",
+    "implant_profile_frustum_segments",
+    "implant_profile_solid_segments",
     "ParametricImplantSpec",
     "ParametricImplantMesh",
     "build_parametric_implant_mesh",

@@ -43,6 +43,11 @@ from ivn.bone_audit import audit_sinus_fov
 from ivn.bridge import BridgeCollisionSettings, BridgeDesign, BridgeResult, BridgeSupport, build_bridge
 from ivn.canal import implant_canal_clearance_mm
 from ivn.catalog import CatalogError, CatalogReview
+from ivn.catalog_select import (
+    CatalogSelectError,
+    ParametricImplantSpec,
+    implant_profile_frustum_segments,
+)
 from ivn.cost import (
     CostError,
     GRAFT_ITEM_KEY,
@@ -70,8 +75,16 @@ from ivn.geom.geometry import (
     CroppedOccupancy,
     Implant,
     _TruncatedSinusMask,
+    _collar_frustum_contains_mask,
+    _collar_frustum_grid_counts,
+    _collar_frustum_sampling_bound_mm,
+    _collar_frustum_surface_points_and_ijk,
+    _covariant_implant_surface_in_volume,
     _edt_distances_at_points,
+    _eval_covariant_clearance_with_cache,
+    _orthonormal,
     _sample_mask_order0_hit,
+    _surface_containment_ratio_from_ijk,
     bone_wall_profile,
     implant_surface_points,
     mask_discretization_bound_mm,
@@ -102,9 +115,12 @@ from ivn.safety_link import (
     PAIR_METRICS,
     SafetyLinkConfig,
     SafetyLinkError,
+    _cap_effective_mm,
+    build_profile_pair_solids,
     drill_envelope_diameter_mm,
     drill_tip_extent_mm,
     measure_safety,
+    resolve_drill_envelope_mm,
 )
 from ivn.sinus import (
     ResidualBoneHeightResult,
@@ -837,6 +853,16 @@ class _NormalizedCatalogItem:
     collar_height_mm: float = 0.0
     apical_dome_height_mm: float = 0.0
     component: str = "implant"
+    collar_specified: bool = False
+    dome_specified: bool = False
+
+    @property
+    def effective_platform_diameter_mm(self) -> float:
+        return self.diameter_mm if self.platform_diameter_mm is None else self.platform_diameter_mm
+
+    @property
+    def effective_apex_diameter_mm(self) -> float:
+        return self.diameter_mm if self.apex_diameter_mm is None else self.apex_diameter_mm
 
     @property
     def body_envelope_diameter_mm(self) -> float:
@@ -1089,65 +1115,70 @@ def _extract_catalog_items(
             f"catalog[{idx}].diameter_mm",
             strictly_greater_than=0.0,
         )
-        raw_apex = getattr(item, "apex_diameter_mm", None)
-        raw_apical = getattr(item, "apical_diameter_mm", None)
-        apex_diameter_mm: float | None = None
-        if raw_apex is not None:
-            apex_diameter_mm = _require_finite_float(
-                raw_apex,
-                f"catalog[{idx}].apex_diameter_mm",
-                strictly_greater_than=0.0,
-            )
-        if raw_apical is not None:
-            apical_val = _require_finite_float(
-                raw_apical,
-                f"catalog[{idx}].apical_diameter_mm",
-                strictly_greater_than=0.0,
-            )
-            if apex_diameter_mm is not None and not math.isclose(
-                apex_diameter_mm, apical_val, rel_tol=1e-9, abs_tol=1e-9
-            ):
-                raise PlannerError(
-                    f"catalog[{idx}]: xung đột giữa apex_diameter_mm={apex_diameter_mm} "
-                    f"và apical_diameter_mm={apical_val}"
+        def _item_attr(field_key: str) -> Any:
+            return item.get(field_key) if isinstance(item, Mapping) else getattr(item, field_key, None)
+
+        def _extract_aliased_dim(
+            aliases: tuple[str, ...],
+            canonical_label: str,
+            *,
+            min_value: float | None = None,
+            strictly_greater_than: float | None = None,
+        ) -> tuple[bool, float | None]:
+            vals: list[float] = []
+            for key_name in aliases:
+                raw_v = _item_attr(key_name)
+                if raw_v is None:
+                    continue
+                fv = _require_finite_float(
+                    raw_v,
+                    f"catalog[{idx}].{key_name}",
+                    min_value=min_value,
+                    strictly_greater_than=strictly_greater_than,
                 )
-            apex_diameter_mm = apical_val
+                fv = 0.0 if fv == 0.0 else fv
+                if vals and vals[0] != fv:
+                    raise PlannerError(
+                        f"catalog[{idx}]: xung đột giữa các bí danh của {canonical_label} ({vals[0]} vs {fv})"
+                    )
+                vals.append(fv)
+            return (len(vals) > 0, vals[0] if vals else None)
+
+        _, apex_diameter_mm = _extract_aliased_dim(
+            ("apex_diameter_mm", "apical_diameter_mm"),
+            "apex_diameter_mm",
+            strictly_greater_than=0.0,
+        )
         length_mm = _require_finite_float(
-            getattr(item, "length_mm", None),
+            _item_attr("length_mm"),
             f"catalog[{idx}].length_mm",
             strictly_greater_than=0.0,
         )
 
-        raw_plat = getattr(item, "platform_diameter_mm", None)
-        platform_diameter_mm: float | None = None
-        if raw_plat is not None:
-            platform_diameter_mm = _require_finite_float(
-                raw_plat,
-                f"catalog[{idx}].platform_diameter_mm",
-                strictly_greater_than=0.0,
+        _, platform_diameter_mm = _extract_aliased_dim(
+            ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+            "platform_diameter_mm",
+            strictly_greater_than=0.0,
+        )
+
+        collar_specified, opt_collar = _extract_aliased_dim(
+            ("collar_height_mm", "neck_height_mm"),
+            "collar_height_mm",
+            min_value=0.0,
+        )
+        collar_height_mm = 0.0 if opt_collar is None else opt_collar
+        if collar_specified and collar_height_mm >= length_mm:
+            raise PlannerError(
+                f"catalog[{idx}].collar_height_mm ({collar_height_mm}) phải nhỏ hơn length_mm ({length_mm})"
             )
 
-        raw_collar = getattr(item, "collar_height_mm", None)
-        collar_height_mm = 0.0
-        if raw_collar is not None:
-            collar_height_mm = _require_finite_float(
-                raw_collar,
-                f"catalog[{idx}].collar_height_mm",
-                min_value=0.0,
-            )
-            if collar_height_mm >= length_mm:
-                raise PlannerError(
-                    f"catalog[{idx}].collar_height_mm ({collar_height_mm}) phải nhỏ hơn length_mm ({length_mm})"
-                )
-
-        raw_dome = getattr(item, "apical_dome_height_mm", None)
-        apical_dome_height_mm = 0.0
-        if raw_dome is not None:
-            apical_dome_height_mm = _require_finite_float(
-                raw_dome,
-                f"catalog[{idx}].apical_dome_height_mm",
-                min_value=0.0,
-            )
+        dome_specified, opt_dome = _extract_aliased_dim(
+            ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+            "apical_dome_height_mm",
+            min_value=0.0,
+        )
+        apical_dome_height_mm = 0.0 if opt_dome is None else opt_dome
+        if dome_specified:
             z_dome = length_mm - apical_dome_height_mm
             body_h = z_dome - collar_height_mm
             if collar_height_mm + apical_dome_height_mm >= length_mm or not (
@@ -1171,7 +1202,7 @@ def _extract_catalog_items(
                 f"khác diameter_mm ({diameter_mm})"
             )
 
-        raw_price_key = getattr(item, "price_item_key", None)
+        raw_price_key = _item_attr("price_item_key")
         price_item_key: str | None = None
         if raw_price_key is not None:
             price_item_key = _require_non_empty_str(raw_price_key, f"catalog[{idx}].price_item_key")
@@ -1191,6 +1222,8 @@ def _extract_catalog_items(
                 collar_height_mm=collar_height_mm,
                 apical_dome_height_mm=apical_dome_height_mm,
                 component="implant",
+                collar_specified=collar_specified,
+                dome_specified=dome_specified,
             )
         )
 
@@ -1226,73 +1259,251 @@ def _require_reviewed_float(
         raise SafetyLinkError(str(exc)) from exc
 
 
+def _extract_reviewed_alias_float(
+    rev_item: object,
+    aliases: tuple[str, ...],
+    label: str,
+    *,
+    min_value: float | None = None,
+    strictly_greater_than: float | None = None,
+) -> tuple[bool, float | None]:
+    vals: list[float] = []
+    present = False
+    for key_name in aliases:
+        if not hasattr(rev_item, key_name):
+            continue
+        raw_v = getattr(rev_item, key_name)
+        if raw_v is None:
+            present = True
+            vals.append(float("nan"))
+            continue
+        present = True
+        fv = _require_reviewed_float(
+            raw_v,
+            f"{label}.{key_name}",
+            min_value=min_value,
+            strictly_greater_than=strictly_greater_than,
+        )
+        fv = 0.0 if fv == 0.0 else fv
+        if vals:
+            if math.isnan(vals[0]) or vals[0] != fv:
+                raise SafetyLinkError(f"{label}: xung đột giữa các bí danh")
+        else:
+            vals.append(fv)
+    if not present:
+        return False, None
+    if not vals or math.isnan(vals[0]):
+        return True, None
+    return True, vals[0]
+
+
+def _make_bound_implant_plan(
+    *,
+    item: _NormalizedCatalogItem,
+    platform_lps: tuple[float, float, float],
+    axis_lps: tuple[float, float, float],
+    graft_type: str,
+    graft_volume_mm3: float | None = None,
+) -> ImplantPlan:
+    """Construct ``ImplantPlan`` with real dataclass profile fields whenever profile dims are present (P0-07 / AUDIT_V2174 P0-1)."""
+    has_profile = (
+        item.platform_diameter_mm is not None
+        or item.apex_diameter_mm is not None
+        or item.collar_specified
+        or item.collar_height_mm > 0.0
+        or item.dome_specified
+        or item.apical_dome_height_mm > 0.0
+    )
+    if not has_profile:
+        return ImplantPlan(
+            implant_kind=item.implant_kind,
+            diameter_mm=item.diameter_mm,
+            length_mm=item.length_mm,
+            platform_lps=platform_lps,
+            axis_lps=axis_lps,
+            graft_type=graft_type,
+            graft_volume_mm3=graft_volume_mm3,
+            catalog_ref=item.ref,
+        )
+    eff_plat = float(item.effective_platform_diameter_mm)
+    eff_apex = float(item.effective_apex_diameter_mm)
+    eff_collar = float(item.collar_height_mm)
+    eff_dome = float(item.apical_dome_height_mm)
+    if eff_apex <= item.diameter_mm:
+        try:
+            ParametricImplantSpec(
+                diameter_mm=item.diameter_mm,
+                apical_diameter_mm=eff_apex,
+                length_mm=item.length_mm,
+                collar_height_mm=eff_collar,
+                platform_diameter_mm=eff_plat,
+                apical_dome_height_mm=eff_dome,
+                catalog_ref=item.ref,
+            )
+        except CatalogSelectError as exc:
+            raise PlannerError(str(exc)) from exc
+    return ImplantPlan(
+        implant_kind=item.implant_kind,
+        diameter_mm=item.diameter_mm,
+        length_mm=item.length_mm,
+        platform_lps=platform_lps,
+        axis_lps=axis_lps,
+        graft_type=graft_type,
+        graft_volume_mm3=graft_volume_mm3,
+        catalog_ref=item.ref,
+        platform_diameter_mm=eff_plat,
+        collar_height_mm=eff_collar,
+        apex_diameter_mm=eff_apex,
+        apical_dome_height_mm=eff_dome,
+    )
+
+
 def _resolve_reviewed_catalog_items(
     catalog_items: list[_NormalizedCatalogItem],
     safety: SafetyLinkConfig | None,
 ) -> list[_NormalizedCatalogItem]:
-    """Resolve reviewed implant dimensions (apex & optional collar) BEFORE ROI/solid construction (P0-01 / AUDIT-P1-02)."""
+    """Resolve reviewed implant dimensions (apex, platform, collar & dome) BEFORE ROI/solid construction (P0-01 / P0-06)."""
     if safety is None or safety.catalog_review is None:
         return catalog_items
     review = safety.catalog_review
-    resolved: list[_NormalizedCatalogItem] = []
-    for it in catalog_items:
-        dummy_plan = ImplantPlan(
-            implant_kind=it.implant_kind,
-            diameter_mm=it.diameter_mm,
-            length_mm=it.length_mm,
-            platform_lps=(0.0, 0.0, 0.0),
-            axis_lps=(0.0, 0.0, 1.0),
-            graft_type="none",
-            catalog_ref=it.ref,
+    try:
+        review.require_match()
+        raw_rows = tuple(review.implants)
+    except (CatalogError, TypeError) as exc:
+        raise SafetyLinkError(str(exc)) from exc
+
+    # Validate every row in catalog_review.implants upfront so malformed rows never slip past short-circuiting.
+    parsed_rows: list[
+        tuple[
+            Any,
+            str,
+            float,
+            float,
+            float,
+            bool,
+            float | None,
+            bool,
+            float | None,
+            bool,
+            float | None,
+        ]
+    ] = []
+    for rev_row in raw_rows:
+        r_ref = getattr(rev_row, "ref", None)
+        if type(r_ref) is not str or not r_ref.strip():
+            raise SafetyLinkError("catalog_review.ref phải là chuỗi không rỗng")
+        r_body = _require_reviewed_float(
+            getattr(rev_row, "diameter_mm", None), "catalog_review.diameter_mm", strictly_greater_than=0.0
         )
-        try:
-            rev_item = review.implant_for(dummy_plan)
-        except CatalogError as exc:
-            raise SafetyLinkError(str(exc)) from exc
-        rev_apex = _require_reviewed_float(
-            getattr(rev_item, "apex_diameter_mm", None),
-            "catalog_review.apex_diameter_mm",
+        r_len = _require_reviewed_float(
+            getattr(rev_row, "length_mm", None), "catalog_review.length_mm", strictly_greater_than=0.0
+        )
+        _, r_apex_opt = _extract_reviewed_alias_float(
+            rev_row,
+            ("apex_diameter_mm", "apical_diameter_mm"),
+            "catalog_review",
             strictly_greater_than=0.0,
         )
-        if it.apex_diameter_mm is not None and not math.isclose(
-            rev_apex, it.apex_diameter_mm, rel_tol=1e-9, abs_tol=1e-9
-        ):
+        if r_apex_opt is None:
+            raise SafetyLinkError("catalog_review thiếu apex_diameter_mm hợp lệ")
+        r_has_plat, r_plat = _extract_reviewed_alias_float(
+            rev_row,
+            ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+            "catalog_review",
+            strictly_greater_than=0.0,
+        )
+        r_has_col, r_col = _extract_reviewed_alias_float(
+            rev_row,
+            ("collar_height_mm", "neck_height_mm"),
+            "catalog_review",
+            min_value=0.0,
+        )
+        r_has_dome, r_dome = _extract_reviewed_alias_float(
+            rev_row,
+            ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+            "catalog_review",
+            min_value=0.0,
+        )
+        parsed_rows.append(
+            (rev_row, r_ref, r_body, r_len, r_apex_opt, r_has_plat, r_plat, r_has_col, r_col, r_has_dome, r_dome)
+        )
+
+    resolved: list[_NormalizedCatalogItem] = []
+    for it in catalog_items:
+        matching = [
+            entry
+            for entry in parsed_rows
+            if entry[1] == it.ref
+            and math.isclose(entry[2], it.diameter_mm, rel_tol=1e-9, abs_tol=1e-9)
+            and math.isclose(entry[3], it.length_mm, rel_tol=1e-9, abs_tol=1e-9)
+        ]
+        if not matching:
+            raise SafetyLinkError("Implant không khớp catalog_ref hoặc kích thước đã lưu")
+
+        first = matching[0]
+        _, _, _, _, rev_apex, has_rev_plat, rev_plat_f, has_rev_collar, rev_collar_f, has_rev_dome, rev_dome_f = first
+        for entry in matching[1:]:
+            if (
+                not math.isclose(entry[4], rev_apex, rel_tol=1e-9, abs_tol=1e-9)
+                or (entry[6] is None) != (rev_plat_f is None)
+                or (entry[6] is not None and rev_plat_f is not None and not math.isclose(entry[6], rev_plat_f, rel_tol=1e-9, abs_tol=1e-9))
+                or (entry[8] is None) != (rev_collar_f is None)
+                or (entry[8] is not None and rev_collar_f is not None and not math.isclose(entry[8], rev_collar_f, rel_tol=1e-9, abs_tol=1e-9))
+                or (entry[10] is None) != (rev_dome_f is None)
+                or (entry[10] is not None and rev_dome_f is not None and not math.isclose(entry[10], rev_dome_f, rel_tol=1e-9, abs_tol=1e-9))
+            ):
+                raise SafetyLinkError(
+                    "catalog_review chứa nhiều mục khớp implant nhưng xung đột kích thước (apex/platform/collar/dome)"
+                )
+
+        if it.apex_diameter_mm is not None and rev_apex != it.apex_diameter_mm:
             raise SafetyLinkError("apex_diameter_mm không khớp catalog_review")
-        rev_plat = getattr(rev_item, "platform_diameter_mm", None)
+
         eff_plat = it.platform_diameter_mm
-        if rev_plat is not None:
-            rev_plat_f = _require_reviewed_float(
-                rev_plat,
-                "catalog_review.platform_diameter_mm",
-                strictly_greater_than=0.0,
-            )
-            if eff_plat is not None and not math.isclose(rev_plat_f, eff_plat, rel_tol=1e-9, abs_tol=1e-9):
-                raise SafetyLinkError("platform_diameter_mm không khớp catalog_review")
-            eff_plat = rev_plat_f
-        rev_collar = getattr(rev_item, "collar_height_mm", None)
+        if has_rev_plat:
+            if rev_plat_f is None:
+                if eff_plat is not None and eff_plat != it.diameter_mm:
+                    raise SafetyLinkError("platform_diameter_mm không khớp catalog_review")
+            else:
+                if eff_plat is not None and rev_plat_f != eff_plat:
+                    raise SafetyLinkError("platform_diameter_mm không khớp catalog_review")
+                eff_plat = rev_plat_f
+
         eff_collar = it.collar_height_mm
-        if rev_collar is not None:
-            rev_collar_f = _require_reviewed_float(
-                rev_collar,
-                "catalog_review.collar_height_mm",
-                min_value=0.0,
-            )
-            if eff_collar > 0.0 and not math.isclose(rev_collar_f, eff_collar, rel_tol=1e-9, abs_tol=1e-9):
-                raise SafetyLinkError("collar_height_mm không khớp catalog_review")
-            eff_collar = rev_collar_f
+        if has_rev_collar:
+            if rev_collar_f is None:
+                if it.collar_specified or eff_collar > 0.0:
+                    raise SafetyLinkError("collar_height_mm không khớp catalog_review")
+                eff_collar = 0.0
+            else:
+                if (it.collar_specified or eff_collar > 0.0) and rev_collar_f != eff_collar:
+                    raise SafetyLinkError("collar_height_mm không khớp catalog_review")
+                eff_collar = rev_collar_f
+
+        eff_dome = it.apical_dome_height_mm
+        if has_rev_dome:
+            if rev_dome_f is None:
+                if it.dome_specified or eff_dome > 0.0:
+                    raise SafetyLinkError("apical_dome_height_mm không khớp catalog_review")
+                eff_dome = 0.0
+            else:
+                if (it.dome_specified or eff_dome > 0.0) and rev_dome_f != eff_dome:
+                    raise SafetyLinkError("apical_dome_height_mm không khớp catalog_review")
+                eff_dome = rev_dome_f
+
         if eff_collar >= it.length_mm:
             raise SafetyLinkError(
                 f"catalog_review.collar_height_mm ({eff_collar}) phải nhỏ hơn length_mm ({it.length_mm})"
             )
-        z_dome = it.length_mm - it.apical_dome_height_mm
+        z_dome = it.length_mm - eff_dome
         body_h = z_dome - eff_collar
-        if eff_collar + it.apical_dome_height_mm >= it.length_mm or not (
+        if eff_collar + eff_dome >= it.length_mm or not (
             math.isfinite(body_h) and body_h > 0.0
         ):
             raise SafetyLinkError(
                 "catalog_review: collar_height_mm + apical_dome_height_mm phải nhỏ hơn length_mm"
             )
-        if it.apical_dome_height_mm > 0.0 and not (eff_collar < z_dome < it.length_mm):
+        if eff_dome > 0.0 and not (eff_collar < z_dome < it.length_mm):
             raise SafetyLinkError(
                 "catalog_review: apical_dome_height_mm suy biến theo độ chính xác float64"
             )
@@ -1314,8 +1525,10 @@ def _resolve_reviewed_catalog_items(
                 apex_diameter_mm=rev_apex,
                 platform_diameter_mm=eff_plat,
                 collar_height_mm=eff_collar,
-                apical_dome_height_mm=it.apical_dome_height_mm,
+                apical_dome_height_mm=eff_dome,
                 component=it.component,
+                collar_specified=it.collar_specified or has_rev_collar,
+                dome_specified=it.dome_specified or has_rev_dome,
             )
         )
     return resolved
@@ -1619,17 +1832,21 @@ def _compute_batch_roi_ijk(
     if safety is not None and safety.canal is not None and safety.canal.drill is not None:
         drill_cfg = safety.canal.drill
         for it in catalog_items:
-            dummy_plan = ImplantPlan(
-                implant_kind=it.implant_kind,
-                diameter_mm=it.diameter_mm,
-                length_mm=it.length_mm,
+            dummy_plan = _make_bound_implant_plan(
+                item=it,
                 platform_lps=(0.0, 0.0, 0.0),
                 axis_lps=(0.0, 0.0, 1.0),
                 graft_type="none",
-                catalog_ref=it.ref,
             )
-            d_ext, _ = drill_tip_extent_mm(dummy_plan, drill_cfg)
-            d_diam = drill_envelope_diameter_mm(dummy_plan, drill_cfg, apex_diameter_mm=it.apex_diameter_mm)
+            d_ext, d_diam, _ = resolve_drill_envelope_mm(
+                dummy_plan,
+                drill_cfg,
+                config=safety,
+                apex_diameter_mm=it.apex_diameter_mm,
+                platform_diameter_mm=it.effective_platform_diameter_mm,
+                collar_height_mm=it.collar_height_mm,
+                apical_dome_height_mm=it.apical_dome_height_mm,
+            )
             max_r = max(max_r, 0.5 * d_diam)
             if d_ext is not None:
                 drill_extents[it.ref] = d_ext
@@ -1766,49 +1983,97 @@ def _estimate_candidate_cost(
     return int(total_vnd), bool(has_uncertain)
 
 
-def _orthonormal_perp(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(axis[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    u = np.cross(axis, ref)
-    u = u / float(np.linalg.norm(u))
-    w = np.cross(axis, u)
-    return u, w
+def _orthonormal_perp(
+    axis: np.ndarray,
+    frame_basis: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if frame_basis is None:
+        return _orthonormal(axis)
+    ax_local = frame_basis.T @ np.asarray(axis, dtype=np.float64)
+    u_loc, w_loc = _orthonormal(ax_local)
+    return frame_basis @ u_loc, frame_basis @ w_loc
 
 
-def _collar_frustum_grid_counts(
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    step_mm: float,
-) -> tuple[int, int, int, float, float]:
-    """Shared sampling counts (n_ang, n_z, n_rad, max_r, slant_len) for collar frustum surface & K7 bound."""
-    max_r = max(platform_radius_mm, body_radius_mm)
-    n_ang = max(24, int(math.ceil(2.0 * math.pi * max_r / step_mm)))
-    slant_len = math.hypot(collar_height_mm, platform_radius_mm - body_radius_mm)
-    n_z = max(2, int(math.ceil(slant_len / step_mm)) + 1)
-    n_rad = max(2, int(math.ceil(platform_radius_mm / step_mm)) + 1)
-    return n_ang, n_z, n_rad, max_r, slant_len
-
-
-def _collar_frustum_sampling_bound_mm(
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    *,
-    step_mm: float,
-) -> float:
-    """Exact K7 upper bound (mm) from any point on collar frustum sidewall or platform cap to nearest sample."""
-    n_ang, n_z, n_rad, max_r, slant_len = _collar_frustum_grid_counts(
-        platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
+def _stabilized_apex_lps(
+    entry_lps: tuple[float, float, float],
+    axis_lps: tuple[float, float, float],
+    length_mm: float,
+) -> tuple[float, float, float]:
+    """Compute ``entry_lps + length_mm * axis_lps`` ensuring ``||apex - entry|| >= length_mm`` at large translations."""
+    e = np.asarray(entry_lps, dtype=np.float64)
+    ax = np.asarray(axis_lps, dtype=np.float64)
+    ax_norm = float(np.linalg.norm(ax))
+    if ax_norm > 0.0 and ax_norm != 1.0:
+        ax = ax / ax_norm
+    base_len = float(length_mm)
+    apex = (
+        float(e[0] + base_len * ax[0]),
+        float(e[1] + base_len * ax[1]),
+        float(e[2] + base_len * ax[2]),
     )
-    max_arc = 2.0 * math.pi * max_r / n_ang
-    slant_step = slant_len / (n_z - 1)
-    top_rad_step = platform_radius_mm / (n_rad - 1)
-    return float(
-        max(
-            0.5 * math.hypot(slant_step, max_arc),
-            0.5 * math.hypot(top_rad_step, max_arc),
+    delta = max(1e-16, base_len * 1e-16)
+    for _ in range(36):
+        if float(np.linalg.norm(np.asarray(apex, dtype=np.float64) - e)) >= base_len:
+            break
+        eff_len = base_len + delta
+        apex = (
+            float(e[0] + eff_len * ax[0]),
+            float(e[1] + eff_len * ax[1]),
+            float(e[2] + eff_len * ax[2]),
         )
-    )
+        delta *= 2.0
+    return apex
+
+
+def _covariant_implant_surface_points_and_ijk(
+    imp: Implant,
+    *,
+    axis_lps: tuple[float, float, float],
+    exact_length_mm: float,
+    step_mm: float,
+    vol_origin: np.ndarray,
+    r_vox: np.ndarray,
+    spacing: tuple[float, float, float],
+    stabilize_exact_multiples: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample cylinder envelope in SE(3)-covariant voxel frame ``r_vox`` (P2-02).
+
+    Bit-identical to ``implant_surface_points(imp, step_mm)`` on untransformed axis-aligned grids,
+    while preserving invariant sample counts, ring angles, and translation-free IJK coordinates
+    under rigid motion ``(R, t)`` of the volume and anatomy together.
+    """
+    e = np.asarray(imp.entry_lps, dtype=np.float64)
+    r = float(imp.diameter_mm) * 0.5
+    e_vox = r_vox.T @ (e - vol_origin)
+    if stabilize_exact_multiples:
+        ax = np.asarray(axis_lps, dtype=np.float64)
+        ax = ax / float(np.linalg.norm(ax))
+        ax_vox = r_vox.T @ ax
+        ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
+        diff_vox = float(exact_length_mm) * ax_vox
+        a_vox = e_vox + diff_vox
+        n_z = max(2, int(math.floor(float(exact_length_mm) / step_mm + 1e-12)) + 1)
+    else:
+        a = np.asarray(imp.apex_lps, dtype=np.float64)
+        a_vox = r_vox.T @ (a - vol_origin)
+        diff_vox = a_vox - e_vox
+        ax_vox = r_vox.T @ imp.axis
+        ax_vox = ax_vox / float(np.linalg.norm(ax_vox))
+        n_z = max(2, int(imp.length_mm / step_mm) + 1)
+    u_vox, w_vox = _orthonormal_perp(ax_vox)
+
+    n_ang = max(24, int(2.0 * math.pi * r / step_mm))
+    ang = np.linspace(0.0, 2.0 * math.pi, n_ang, endpoint=False)
+    ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
+    ts = np.linspace(0.0, 1.0, n_z)
+    side_vox = (e_vox + ts[:, None, None] * diff_vox) + r * ring_vox[None]
+    radii = np.linspace(0.0, r, max(2, int(r / step_mm) + 1))
+    disk_vox = radii[:, None, None] * ring_vox[None]
+    caps_vox = np.concatenate([(a_vox + disk_vox).reshape(-1, 3), (e_vox + disk_vox).reshape(-1, 3)])
+    pts_vox = np.concatenate([side_vox.reshape(-1, 3), caps_vox], axis=0)
+    ijk_pts = pts_vox / np.asarray(spacing, dtype=np.float64)
+    pts_lps = (pts_vox @ r_vox.T) + vol_origin
+    return pts_lps, ijk_pts
 
 
 def _collar_frustum_surface_points(
@@ -1819,11 +2084,12 @@ def _collar_frustum_surface_points(
     collar_height_mm: float,
     *,
     step_mm: float,
+    frame_basis: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Sample exact tapered coronal collar frustum sidewall (along slant length) + platform cap disk in CBCT_LPS (P0-04 / AUDIT-P1-01)."""
+    """Sample exact tapered coronal collar frustum sidewall (along slant length) + platform cap disk in CBCT_LPS (P0-04 / AUDIT-P1-01 / P2-02)."""
     e = np.asarray(entry_lps, dtype=np.float64)
     ax = np.asarray(axis_lps, dtype=np.float64)
-    u, w = _orthonormal_perp(ax)
+    u, w = _orthonormal_perp(ax, frame_basis=frame_basis)
     n_ang, n_z, n_rad, _max_r, _slant_len = _collar_frustum_grid_counts(
         platform_radius_mm, body_radius_mm, collar_height_mm, step_mm
     )
@@ -1835,48 +2101,6 @@ def _collar_frustum_surface_points(
     radii = np.linspace(0.0, platform_radius_mm, n_rad)
     top_disk = (e + radii[:, None, None] * ring[None, :, :]).reshape(-1, 3)
     return np.concatenate([side.reshape(-1, 3), top_disk], axis=0)
-
-
-def _collar_frustum_contains_mask(
-    entry_lps: tuple[float, float, float],
-    axis_lps: tuple[float, float, float],
-    platform_radius_mm: float,
-    body_radius_mm: float,
-    collar_height_mm: float,
-    structure_mask: np.ndarray,
-    vol: Volume,
-) -> bool:
-    """Exact vectorized interior overlap test between mask voxels and the tapered coronal collar frustum (P0-04)."""
-    e = np.asarray(entry_lps, dtype=np.float64)
-    ax = np.asarray(axis_lps, dtype=np.float64)
-    c_end = e + collar_height_mm * ax
-    max_r = max(platform_radius_mm, body_radius_mm)
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (min(e[0], c_end[0]) - max_r, max(e[0], c_end[0]) + max_r)
-            for y in (min(e[1], c_end[1]) - max_r, max(e[1], c_end[1]) + max_r)
-            for z in (min(e[2], c_end[2]) - max_r, max(e[2], c_end[2]) + max_r)
-        ],
-        dtype=np.float64,
-    )
-    ijk = vol.lps_to_index(corners)
-    lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
-    hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(structure_mask.shape)[::-1])
-    sub = structure_mask[lo[2] : hi[2], lo[1] : hi[1], lo[0] : hi[0]]
-    kk, jj, ii = np.nonzero(sub)
-    if kk.size == 0:
-        return False
-    pts = vol.index_to_lps(np.c_[ii + lo[0], jj + lo[1], kk + lo[2]])
-    rel = pts - e
-    t = rel @ ax
-    radial = np.linalg.norm(rel - np.outer(t, ax), axis=1)
-    in_z = (t >= 0.0) & (t <= collar_height_mm)
-    if not bool(np.any(in_z)):
-        return False
-    t_in = t[in_z]
-    r_at_t = platform_radius_mm + (body_radius_mm - platform_radius_mm) * (t_in / collar_height_mm)
-    return bool(np.any(radial[in_z] <= r_at_t))
 
 
 def _try_cached_edt_min_dist(
@@ -1953,8 +2177,9 @@ def _eval_collar_frustum_clearance(
     vol = evaluator._vol
     nk, nj, ni = vol.data.shape
     shape = np.array([ni, nj, nk], dtype=np.float64)
-    if np.any(c_ijk < 0.0) or np.any(c_ijk > shape - 1.0):
+    if np.any(c_ijk < -1e-12) or np.any(c_ijk > shape - 1.0 + 1e-12):
         raise GeometryError("Collar frustum nằm (một phần) ngoài FOV — không đo")
+    c_ijk = np.clip(c_ijk, 0.0, shape - 1.0)
 
     half_voxel = 0.5 * max(vol.spacing)
     c_disc = float(round(half_voxel, 3))
@@ -1962,7 +2187,12 @@ def _eval_collar_frustum_clearance(
     surface_hit = _sample_mask_order0_hit(struct_mask, c_ijk)
     interior_hit = _collar_frustum_contains_mask(c_entry, c_axis, c_rp, c_rb, c_hc, struct_mask, vol)
     if surface_hit or interior_hit:
-        return 0.0, float(round(0.0 - error_budget_mm, 3)), True, c_disc
+        return (
+            0.0,
+            _cap_effective_mm(0.0, float(round(0.0 - error_budget_mm, 3)), error_budget_mm),
+            True,
+            c_disc,
+        )
     if isinstance(struct_mask, _TruncatedSinusMask):
         raise GeometryError("truncated_sinus: không xác định khoảng hở khi mask chạm biên FOV")
 
@@ -2003,12 +2233,9 @@ def _eval_collar_frustum_clearance(
         c_rp, c_rb, c_hc, step_mm=surface_step_mm
     )
     measured = max(0.0, float(d_min - bound))
-    return (
-        float(round(measured, 3)),
-        float(round(measured - error_budget_mm, 3)),
-        False,
-        c_disc,
-    )
+    val = float(round(measured, 3))
+    eff = _cap_effective_mm(val, float(round(measured - error_budget_mm, 3)), error_budget_mm)
+    return val, eff, False, c_disc
 
 
 def _eval_clearance_optional(
@@ -2019,6 +2246,8 @@ def _eval_clearance_optional(
     surface_pts: np.ndarray,
     ijk_pts: np.ndarray,
     surface_step_mm: float,
+    exact_axis_lps: tuple[float, float, float] | None = None,
+    exact_length_mm: float | None = None,
     collar_spec: tuple[
         np.ndarray,
         np.ndarray,
@@ -2031,17 +2260,18 @@ def _eval_clearance_optional(
     structure_mask: np.ndarray | None = None,
     vol: Volume | None = None,
 ) -> tuple[float | None, float | None, bool | None, float | None]:
-    """Đo clearance/collision qua ``BatchClearanceEvaluator``; gồm cả cổ loe (collar frustum) nếu có (P0-04 / AUDIT-P0-01)."""
-    del structure_mask, vol
+    """Đo clearance/collision qua ``_eval_covariant_clearance_with_cache``; gồm cả cổ loe (collar frustum) nếu có (P0-04 / AUDIT-P0-01)."""
+    del surface_pts, ijk_pts, structure_mask, vol
     if evaluator is None or evaluator.is_empty:
         return None, None, None, None
     try:
-        res = evaluator.measure(
+        res = _eval_covariant_clearance_with_cache(
+            evaluator,
             imp,
             error_budget_mm=error_budget_mm,
-            surface_pts=surface_pts,
-            ijk_pts=ijk_pts,
             surface_step_mm=surface_step_mm,
+            exact_axis_lps=exact_axis_lps,
+            exact_length_mm=exact_length_mm,
         )
     except GeometryError as exc:
         # AUDIT-P2-02: On truncated sinus, body had no witnessed hit — still test collar collision.
@@ -2063,7 +2293,7 @@ def _eval_clearance_optional(
                 pass
         return None, None, None, None
     val = float(res["value_mm"])
-    eff = float(res["value_after_budget_mm"])
+    eff = _cap_effective_mm(val, float(res["value_after_budget_mm"]), error_budget_mm)
     col = bool(res["collision"])
     disc = float(res["discretization_mm"])
 
@@ -2083,21 +2313,31 @@ def _eval_clearance_optional(
             return None, None, None, None
         col = bool(col or c_col)
         val = 0.0 if col else min(val, c_val)
-        eff = float(round(0.0 - error_budget_mm, 3)) if col else min(eff, c_eff)
+        eff = (
+            _cap_effective_mm(0.0, float(round(0.0 - error_budget_mm, 3)), error_budget_mm)
+            if col
+            else min(eff, c_eff)
+        )
         disc = max(disc, c_disc)
 
     return val, eff, col, disc
 
 
-def _measure_safety_supports_collar() -> bool:
+def _measure_safety_accepted_kwargs() -> tuple[frozenset[str], bool]:
     try:
         params = inspect.signature(measure_safety).parameters
     except (TypeError, ValueError):
-        return False
-    return "platform_diameter_mm" in params and "collar_height_mm" in params
+        return frozenset(), False
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return frozenset(params.keys()), has_var_kw
 
 
-def _augment_safety_metrics_for_wider_collar(
+def _measure_safety_supports_collar() -> bool:
+    names, has_var_kw = _measure_safety_accepted_kwargs()
+    return has_var_kw or ("platform_diameter_mm" in names and "collar_height_mm" in names)
+
+
+def _augment_safety_metrics_for_collar(
     safety_metrics: dict[str, Any],
     *,
     plan: ImplantPlan,
@@ -2105,18 +2345,24 @@ def _augment_safety_metrics_for_wider_collar(
     item: _NormalizedCatalogItem,
     error_budget_mm: float,
 ) -> None:
-    """Merge coronal collar frustum clearance/overlap when measure_safety lacks collar kwargs (AUDIT-P0-02)."""
-    assert item.platform_diameter_mm is not None and item.collar_height_mm > 0.0
+    """Evaluate exact piecewise collar + offset-body (+ dome) profile for CanalPath and PairSafetyConfig (P0-05 / P0-07)."""
+    eff_plat = item.effective_platform_diameter_mm
+    eff_apex = item.effective_apex_diameter_mm
 
-    # 1. CanalPath clearance against tapered coronal collar frustum [0, collar_height_mm]
-    if safety_cfg.canal is not None and safety_metrics.get("clearance_canal_path_mm") is not None:
+    # 1. CanalPath clearance against wider coronal collar frustum [0, collar_height_mm]
+    if (
+        item.collar_height_mm > 0.0
+        and eff_plat > item.body_envelope_diameter_mm
+        and safety_cfg.canal is not None
+        and safety_metrics.get("clearance_canal_path_mm") is not None
+    ):
         try:
             collar_cres = implant_canal_clearance_mm(
                 safety_cfg.canal.path,
                 platform_lps=plan.platform_lps,
                 axis=plan.axis_lps,
                 length_mm=item.collar_height_mm,
-                radius_mm=0.5 * item.platform_diameter_mm,
+                radius_mm=0.5 * eff_plat,
                 apex_radius_mm=0.5 * item.body_envelope_diameter_mm,
             )
         except GeometryError:
@@ -2139,44 +2385,21 @@ def _augment_safety_metrics_for_wider_collar(
                     merged_eff,
                 )
 
-    # 2. PairSafetyConfig clearance/overlap against collar frustum [0, collar_height_mm] + body frustum
-    if safety_cfg.pairs is not None and safety_metrics.get("pair_min_surface_distance_mm") is not None:
+    # 2. PairSafetyConfig clearance/overlap against shared piecewise collar + offset body (+ dome) solids
+    if (
+        (item.collar_height_mm > 0.0 or item.apical_dome_height_mm > 0.0)
+        and safety_cfg.pairs is not None
+        and safety_metrics.get("pair_min_surface_distance_mm") is not None
+    ):
         pc = safety_cfg.pairs
         try:
-            ax_arr = np.asarray(plan.axis_lps, dtype=np.float64)
-            ax_norm = float(np.linalg.norm(ax_arr))
-            ax_unit = ax_arr / ax_norm if ax_norm > 0.0 else ax_arr
-            eff_apex = item.apex_diameter_mm if item.apex_diameter_mm is not None else item.diameter_mm
-            cand_collar = ImplantSolid(
-                "__candidate__",
-                plan.platform_lps,
-                plan.axis_lps,
-                item.collar_height_mm,
-                item.platform_diameter_mm,
-                item.diameter_mm,
+            cand_parts = build_profile_pair_solids(
+                plan,
+                apex_diameter_mm=eff_apex,
+                platform_diameter_mm=eff_plat,
+                collar_height_mm=item.collar_height_mm,
+                apical_dome_height_mm=item.apical_dome_height_mm,
             )
-            body_origin = (
-                float(plan.platform_lps[0] + item.collar_height_mm * ax_unit[0]),
-                float(plan.platform_lps[1] + item.collar_height_mm * ax_unit[1]),
-                float(plan.platform_lps[2] + item.collar_height_mm * ax_unit[2]),
-            )
-            cand_body = ImplantSolid(
-                "__candidate__",
-                body_origin,
-                plan.axis_lps,
-                item.length_mm - item.collar_height_mm,
-                item.diameter_mm,
-                eff_apex,
-            )
-            cand_full = ImplantSolid(
-                "__candidate__",
-                plan.platform_lps,
-                plan.axis_lps,
-                item.length_mm,
-                item.diameter_mm,
-                eff_apex,
-            )
-            cand_parts = (cand_collar, cand_body, cand_full)
             min_dists: list[float] = []
             max_angs: list[float] = []
             viol_counts: list[int] = []
@@ -2198,7 +2421,7 @@ def _augment_safety_metrics_for_wider_collar(
                 for r in part_results:
                     merged_viols.update(r.violations)
                 viol_counts.append(len(merged_viols))
-        except MultiImplantError:
+        except (MultiImplantError, CatalogSelectError):
             for k in PAIR_METRICS:
                 safety_metrics[k] = None
         else:
@@ -2206,6 +2429,9 @@ def _augment_safety_metrics_for_wider_collar(
             safety_metrics["pair_max_axis_angle_deg"] = float(max(max_angs))
             safety_metrics["pair_violation_count"] = int(sum(viol_counts))
             safety_metrics["pair_overlap"] = bool(any(overlaps))
+
+
+_augment_safety_metrics_for_wider_collar = _augment_safety_metrics_for_collar
 
 
 # ---------------------------------------------------------------------------
@@ -2448,13 +2674,17 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     rbh_status_by_cand: dict[str, str] = {}  # K11h: CERTIFIED / UNKNOWN per pose-item
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
+    vol_aff = np.asarray(vol.affine, dtype=np.float64)
+    vol_origin = vol_aff[:3, 3]
+    r_vox = vol_aff[:3, :3] / np.linalg.norm(vol_aff[:3, :3], axis=0)
+    sp_arr = np.asarray(spacing, dtype=np.float64)
 
-    drill_mask_enabled = (
-        canal_lm is not None
-        and config.safety is not None
+    drill_enabled = (
+        config.safety is not None
         and config.safety.canal is not None
         and config.safety.canal.drill is not None
     )
+    drill_mask_enabled = canal_lm is not None and drill_enabled
 
     pose_item_cache: dict[
         tuple[str, int],
@@ -2466,6 +2696,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             tuple[float | None, float | None, bool | None, float | None],
             tuple[float | None, ...],
             tuple[float | None, float | None, bool | None],
+            bool,
+            float | None,
         ],
     ] = {}
 
@@ -2480,9 +2712,9 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             p = pose.platform_lps
             ax = pose.plan_axis_lps
             apex_lps = (
-                p[0] + ax[0] * item.length_mm,
-                p[1] + ax[1] * item.length_mm,
-                p[2] + ax[2] * item.length_mm,
+                float(p[0] + item.length_mm * ax[0]),
+                float(p[1] + item.length_mm * ax[1]),
+                float(p[2] + item.length_mm * ax[2]),
             )
             imp = Implant(
                 entry_lps=p,
@@ -2499,26 +2731,39 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             if in_fov and has_wider_collar:
                 assert item.platform_diameter_mm is not None
                 c_end = (
-                    p[0] + ax[0] * item.collar_height_mm,
-                    p[1] + ax[1] * item.collar_height_mm,
-                    p[2] + ax[2] * item.collar_height_mm,
+                    float(p[0] + item.collar_height_mm * ax[0]),
+                    float(p[1] + item.collar_height_mm * ax[1]),
+                    float(p[2] + item.collar_height_mm * ax[2]),
                 )
                 in_fov = _cylinder_in_fov_analytic(
                     p, c_end, 0.5 * item.platform_diameter_mm, vol.data.shape, inv_affine
                 )
             if in_fov:
-                surf_pts = implant_surface_points(imp, step_mm=measurement.surface_step_mm)
-                ijk_pts = vol.lps_to_index(surf_pts)
+                surf_pts, ijk_pts = _covariant_implant_surface_in_volume(
+                    imp,
+                    vol_aff,
+                    spacing,
+                    measurement.surface_step_mm,
+                    exact_axis_lps=ax,
+                    exact_length_mm=item.length_mm,
+                )
                 in_fov = bool(np.all(ijk_pts >= -1e-12) and np.all(ijk_pts <= shape_ijk - 1.0 + 1e-12))
                 all_ijk_pts = ijk_pts
                 if in_fov and has_wider_collar:
                     assert item.platform_diameter_mm is not None
                     c_rp = 0.5 * item.platform_diameter_mm
                     c_rb = 0.5 * body_env_diam
-                    c_pts = _collar_frustum_surface_points(
-                        p, ax, c_rp, c_rb, item.collar_height_mm, step_mm=measurement.surface_step_mm
+                    c_pts, c_ijk = _collar_frustum_surface_points_and_ijk(
+                        p,
+                        ax,
+                        c_rp,
+                        c_rb,
+                        item.collar_height_mm,
+                        step_mm=measurement.surface_step_mm,
+                        vol_origin=vol_origin,
+                        r_vox=r_vox,
+                        spacing=spacing,
                     )
-                    c_ijk = vol.lps_to_index(c_pts)
                     in_fov = bool(np.all(c_ijk >= -1e-12) and np.all(c_ijk <= shape_ijk - 1.0 + 1e-12))
                     if in_fov:
                         collar_spec = (c_pts, c_ijk, p, ax, c_rp, c_rb, item.collar_height_mm)
@@ -2532,6 +2777,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
                     surface_step_mm=measurement.surface_step_mm,
+                    exact_axis_lps=ax,
+                    exact_length_mm=item.length_mm,
                     collar_spec=collar_spec,
                     structure_mask=canal_lm.data if canal_lm is not None else None,
                     vol=vol,
@@ -2543,6 +2790,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
                     surface_step_mm=measurement.surface_step_mm,
+                    exact_axis_lps=ax,
+                    exact_length_mm=item.length_mm,
                     collar_spec=collar_spec,
                     structure_mask=sinus_lm.data if sinus_lm is not None else None,
                     vol=vol,
@@ -2554,16 +2803,19 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
                     surface_step_mm=measurement.surface_step_mm,
+                    exact_axis_lps=ax,
+                    exact_length_mm=item.length_mm,
                     collar_spec=collar_spec,
                     structure_mask=roots_lm.data if roots_lm is not None else None,
                     vol=vol,
                 )
                 containment_vals: list[float | None] = []
+                assert all_ijk_pts is not None
                 for sc_spec in prepared_scenarios:
                     try:
                         containment_vals.append(
-                            surface_containment_ratio(
-                                sc_spec.effective_bone_lm, vol, imp, ijk_pts=all_ijk_pts
+                            _surface_containment_ratio_from_ijk(
+                                sc_spec.effective_bone_lm, vol, all_ijk_pts
                             )
                         )
                     except GeometryError:
@@ -2575,29 +2827,35 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 roots_res = (None, None, None, None)
                 containment_tuple = tuple(None for _ in prepared_scenarios)
 
-            # P0-03: Extended drill solid measured against the supplied canal mask (with analytic FOV check).
+            # P0-03 / AUDIT-V2164R2 P0-1 & P1-1: Resolve drill envelope ONCE and check drill FOV
+            # unconditionally whenever drill safety is enabled (even when canal_lm is None).
             drill_mask_res: tuple[float | None, float | None, bool | None] = (None, None, None)
-            if drill_mask_enabled:
+            drill_in_fov = True
+            drill_env_diam: float | None = None
+            if drill_enabled:
                 assert config.safety is not None and config.safety.canal is not None and config.safety.canal.drill is not None
                 drill_cfg = config.safety.canal.drill
-                pose_plan = ImplantPlan(
-                    implant_kind=item.implant_kind,
-                    diameter_mm=item.diameter_mm,
-                    length_mm=item.length_mm,
+                pose_plan = _make_bound_implant_plan(
+                    item=item,
                     platform_lps=p,
                     axis_lps=pose.axis_lps,
                     graft_type="none",
-                    catalog_ref=item.ref,
                 )
-                drill_ext, _ = drill_tip_extent_mm(pose_plan, drill_cfg)
+                drill_ext, drill_diam, _ = resolve_drill_envelope_mm(
+                    pose_plan,
+                    drill_cfg,
+                    config=config.safety,
+                    apex_diameter_mm=item.apex_diameter_mm,
+                    platform_diameter_mm=item.effective_platform_diameter_mm,
+                    collar_height_mm=item.collar_height_mm,
+                    apical_dome_height_mm=item.apical_dome_height_mm,
+                )
+                drill_env_diam = drill_diam
                 if drill_ext is not None:
-                    drill_diam = drill_envelope_diameter_mm(
-                        pose_plan, drill_cfg, apex_diameter_mm=item.apex_diameter_mm
-                    )
                     drill_apex_lps = (
-                        p[0] + ax[0] * drill_ext,
-                        p[1] + ax[1] * drill_ext,
-                        p[2] + ax[2] * drill_ext,
+                        float(p[0] + drill_ext * ax[0]),
+                        float(p[1] + drill_ext * ax[1]),
+                        float(p[2] + drill_ext * ax[2]),
                     )
                     drill_in_fov = _cylinder_in_fov_analytic(
                         p, drill_apex_lps, 0.5 * drill_diam, vol.data.shape, inv_affine
@@ -2609,9 +2867,18 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                             diameter_mm=drill_diam,
                             catalog_ref=item.ref,
                         )
-                        d_surf = implant_surface_points(drill_imp, step_mm=measurement.surface_step_mm)
-                        d_ijk = vol.lps_to_index(d_surf)
-                        if bool(np.all(d_ijk >= -1e-12) and np.all(d_ijk <= shape_ijk - 1.0 + 1e-12)):
+                        d_surf, d_ijk = _covariant_implant_surface_in_volume(
+                            drill_imp,
+                            vol_aff,
+                            spacing,
+                            measurement.surface_step_mm,
+                            exact_axis_lps=ax,
+                            exact_length_mm=drill_ext,
+                        )
+                        drill_in_fov = bool(
+                            np.all(d_ijk >= -1e-12) and np.all(d_ijk <= shape_ijk - 1.0 + 1e-12)
+                        )
+                        if drill_in_fov and drill_mask_enabled:
                             dm_val, dm_eff, dm_col, _ = _eval_clearance_optional(
                                 canal_eval,
                                 drill_imp,
@@ -2619,6 +2886,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                                 surface_pts=d_surf,
                                 ijk_pts=d_ijk,
                                 surface_step_mm=measurement.surface_step_mm,
+                                exact_axis_lps=ax,
+                                exact_length_mm=drill_ext,
                             )
                             drill_mask_res = (dm_val, dm_eff, dm_col)
 
@@ -2630,6 +2899,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 roots_res,
                 containment_tuple,
                 drill_mask_res,
+                drill_in_fov,
+                drill_env_diam,
             )
 
     # 11. Assemble Candidates in exact deterministic order: scenario -> catalog -> pose.
@@ -2643,7 +2914,13 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
 
     candidates: list[Candidate] = []
     seen_ids: set[str] = set()
-    safety_supports_collar = _measure_safety_supports_collar() if config.safety is not None else False
+    safety_kw_names, safety_has_var_kw = (
+        _measure_safety_accepted_kwargs() if config.safety is not None else (frozenset(), False)
+    )
+    safety_supports_collar = (
+        safety_has_var_kw
+        or ("platform_diameter_mm" in safety_kw_names and "collar_height_mm" in safety_kw_names)
+    )
 
     for sc_idx, sc_spec in enumerate(prepared_scenarios):
         intervention_level = int(INTERVENTION_LEVEL_BY_GRAFT_TYPE[sc_spec.graft_type])
@@ -2656,9 +2933,17 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 validated_price_catalog=validated_price_catalog,
             )
             for pose in poses:
-                imp, in_fov, canal_res, sinus_res, roots_res, containment_tuple, drill_mask_res = pose_item_cache[
-                    (item.ref, pose.pose_idx)
-                ]
+                (
+                    imp,
+                    in_fov,
+                    canal_res,
+                    sinus_res,
+                    roots_res,
+                    containment_tuple,
+                    drill_mask_res,
+                    drill_in_fov,
+                    drill_env_diam,
+                ) = pose_item_cache[(item.ref, pose.pose_idx)]
                 clr_canal, clr_canal_eff, col_canal, disc_canal = canal_res
                 clr_sinus, clr_sinus_eff, col_sinus, disc_sinus = sinus_res
                 clr_root, clr_root_eff, col_root, disc_root = roots_res
@@ -2801,15 +3086,12 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 plan_graft_vol = (
                     None if sc_spec.graft_type == "none" else sc_spec.planned_graft_volume_mm3
                 )
-                plan = ImplantPlan(
-                    implant_kind=item.implant_kind,
-                    diameter_mm=item.diameter_mm,
-                    length_mm=item.length_mm,
+                plan = _make_bound_implant_plan(
+                    item=item,
                     platform_lps=pose.platform_lps,
                     axis_lps=pose.axis_lps,
                     graft_type=sc_spec.graft_type,
                     graft_volume_mm3=plan_graft_vol,
-                    catalog_ref=item.ref,
                 )
 
                 cand_id = f"{item.safe_ref}__p{pose.pose_idx:04d}__{sc_spec.scenario_key}"
@@ -2852,7 +3134,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     dm_val, dm_eff, dm_col = drill_mask_res
                     safety_kwargs: dict[str, Any] = {
                         "error_budget_mm": measurement.error_budget_mm,
-                        "mask_canal_effective_mm": clr_canal_eff,
+                        "mask_canal_effective_mm": clr_canal_eff if canal_lm is not None else None,
                         "mask_canal_supplied": canal_lm is not None,
                         "drill_mask_canal_mm": dm_val,
                         "drill_mask_canal_effective_mm": dm_eff,
@@ -2860,21 +3142,32 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                         "drill_mask_canal_supplied": drill_mask_enabled,
                         "apex_diameter_mm": item.apex_diameter_mm,
                     }
-                    has_wider_collar_safety = (
-                        item.platform_diameter_mm is not None
-                        and item.platform_diameter_mm > item.diameter_mm
-                        and item.collar_height_mm > 0.0
+                    for opt_k, opt_v in (
+                        ("mask_canal_mm", clr_canal if canal_lm is not None else None),
+                        ("mask_canal_collision", col_canal if canal_lm is not None else None),
+                        ("drill_mask_envelope_diameter_mm", drill_env_diam if drill_mask_enabled else None),
+                        ("body_in_fov", in_fov),
+                        ("drill_in_fov", drill_in_fov),
+                    ):
+                        if safety_has_var_kw or opt_k in safety_kw_names:
+                            safety_kwargs[opt_k] = opt_v
+                    has_collar_or_dome_safety = (
+                        item.collar_height_mm > 0.0 or item.apical_dome_height_mm > 0.0
                     )
                     if safety_supports_collar and (
                         item.platform_diameter_mm is not None or item.collar_height_mm > 0.0
                     ):
-                        safety_kwargs["platform_diameter_mm"] = item.platform_diameter_mm
+                        safety_kwargs["platform_diameter_mm"] = item.effective_platform_diameter_mm
                         safety_kwargs["collar_height_mm"] = item.collar_height_mm
+                    if (safety_has_var_kw or "apical_dome_height_mm" in safety_kw_names) and (
+                        item.dome_specified or item.apical_dome_height_mm > 0.0
+                    ):
+                        safety_kwargs["apical_dome_height_mm"] = item.apical_dome_height_mm
                     safety_metrics = dict(
                         measure_safety(plan, config.safety, **safety_kwargs).metrics
                     )
-                    if has_wider_collar_safety and not safety_supports_collar:
-                        _augment_safety_metrics_for_wider_collar(
+                    if has_collar_or_dome_safety:
+                        _augment_safety_metrics_for_collar(
                             safety_metrics,
                             plan=plan,
                             safety_cfg=config.safety,

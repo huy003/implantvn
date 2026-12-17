@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import stat
@@ -222,21 +223,58 @@ def _input_volume(bundle: RealSampleBundle):
     return vol, None
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise RealSampleError(f"JSON chứa hằng số không hợp chuẩn: {token}")
+def _reject_json_constant(_token: str) -> Any:
+    raise RealSampleError("JSON chứa hằng số không hợp chuẩn (NaN/Infinity).")
 
 
-def _loads_strict_json(raw: Any, label: str) -> Any:
+def _strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise RealSampleError("JSON chứa số thực vượt phạm vi hữu hạn.")
+    return val
+
+
+def _reject_duplicate_json_keys(pairs: list) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise RealSampleError("JSON chứa khóa trùng lặp không hợp lệ.")
+        out[key] = val
+    return out
+
+
+def _loads_strict_json(raw: Any, label: str) -> Dict[str, Any]:
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RealSampleError(f"Tệp JSON {label} không phải UTF-8 hợp lệ.") from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise RealSampleError(f"Tệp JSON {label} không hợp lệ.")
     try:
-        return json.loads(raw, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_strict_json_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except RealSampleError:
         raise
+    except RecursionError as exc:
+        raise RealSampleError(f"Tệp JSON {label} lồng nhau vượt giới hạn an toàn.") from exc
     except (ValueError, TypeError, UnicodeDecodeError) as exc:
         raise RealSampleError(f"Tệp JSON {label} không hợp lệ.") from exc
+    if not isinstance(parsed, dict):
+        raise RealSampleError(f"Tệp JSON {label} phải là JSON object.")
+    return parsed
 
 
 def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
-    hashes = man["sha256"]
+    hashes = man.get("sha256")
+    if not isinstance(hashes, dict):
+        raise RealSampleError("manifest.json thiếu hoặc sai kiểu trường sha256")
     for name in ("meta.json", "arrays.npz"):
         if hashes.get(name) != _sha256(d / name):
             raise RealSampleError(f"Sai sha256 volume ở {name}")
@@ -417,7 +455,17 @@ def load_segmentation(
         raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
     check_cancelled(cancel_requested)
     masks = {}
-    dims = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")["info"]["dims_kji"]
+    meta_doc = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
+    info_block = meta_doc.get("info")
+    if not isinstance(info_block, dict):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info")
+    dims = info_block.get("dims_kji")
+    if (
+        not isinstance(dims, (list, tuple))
+        or len(dims) != 3
+        or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in dims)
+    ):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info.dims_kji")
     with np.load(io.BytesIO(payload["seg.npz"]), allow_pickle=False) as npz:
         for name, key in LABEL_TO_MASK_KEY.items():
             field = f"mask__{key}"
@@ -438,4 +486,8 @@ def load_segmentation(
         if not masks or len(masks) != len(npz.files) or (cached is not None and len(masks) != len(cached.labels)):
             raise RealSampleError("Danh sách mask không khớp")
     check_cancelled(cancel_requested)
+    try:
+        json.dumps(meta, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise RealSampleError("Siêu dữ liệu phân đoạn chứa giá trị số không hữu hạn hoặc không hợp chuẩn JSON.") from exc
     return {"masks": masks, "meta": meta}

@@ -6,7 +6,10 @@ Lỗi đóng được ghi lại bằng chữ (fail closed: không có lưới CA
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -194,15 +197,173 @@ def close_mesh_data(mesh: MeshData, params: Optional[IOSCloseParams] = None) -> 
     return {"ok": True, "mesh": out, "report": rep.as_dict(), "label_vi": LABEL_VI}
 
 
+def _mesh_content_sha256(mesh: Any) -> Optional[str]:
+    """Compute strict content SHA-256 fingerprint of a ``MeshData`` in ``CBCT_LPS``."""
+    if mesh is None or not hasattr(mesh, "vertices_lps") or not hasattr(mesh, "faces"):
+        return None
+    if _has_bool_elements(mesh.vertices_lps) or _has_bool_elements(mesh.faces):
+        return None
+    if np.iscomplexobj(mesh.vertices_lps) or np.iscomplexobj(mesh.faces):
+        return None
+    try:
+        v = np.ascontiguousarray(np.asarray(mesh.vertices_lps, dtype=np.float64))
+        f_raw = np.asarray(mesh.faces)
+    except (TypeError, ValueError):
+        return None
+    if f_raw.dtype.kind not in "iu" or v.ndim != 2 or v.shape[1] != 3 or not np.all(np.isfinite(v)):
+        return None
+    f = np.ascontiguousarray(f_raw.astype(np.int64, copy=False))
+    if f.ndim != 2 or f.shape[1] != 3:
+        return None
+    # Normalize -0.0 -> +0.0 before byte hashing for platform-independent float64 representation.
+    v_norm = np.where(v == 0.0, 0.0, v)
+    h = hashlib.sha256()
+    h.update(str(getattr(mesh, "name", "")).encode("utf-8"))
+    h.update(b"\x00")
+    h.update(repr(v_norm.shape).encode("ascii"))
+    h.update(b"\x00")
+    h.update(v_norm.tobytes())
+    h.update(b"\x00")
+    h.update(repr(f.shape).encode("ascii"))
+    h.update(b"\x00")
+    h.update(f.tobytes())
+    for extra_attr in ("frame", "revision", "transform_revision"):
+        val = getattr(mesh, extra_attr, None)
+        if val is not None:
+            h.update(b"\x00")
+            h.update(f"{extra_attr}={val!r}".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _json_fingerprint_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else str(val)
+    if isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val)
+        return {"shape": list(arr.shape), "dtype": str(arr.dtype), "sha256": hashlib.sha256(arr.tobytes()).hexdigest()}
+    if isinstance(val, (list, tuple)):
+        return [_json_fingerprint_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _json_fingerprint_value(v) for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))}
+    return repr(val)
+
+
+def _bundle_context_fingerprint(bundle: Any, params: Optional[IOSCloseParams]) -> Optional[str]:
+    """Bind cache entries to case/frame/transform revision AND closure settings (P0-08)."""
+    try:
+        eff_params = params if params is not None else ios_close.load_preset(ios_close.default_preset_path())
+        params_dict = asdict(eff_params)
+    except Exception:  # noqa: BLE001
+        return None
+
+    ctx: Dict[str, Any] = {"params": _json_fingerprint_value(params_dict), "bundle": {}, "meta": {}}
+    for attr_name in (
+        "case_id",
+        "case_key",
+        "frame",
+        "revision",
+        "transform_revision",
+        "pose_revision",
+        "reg_revision",
+        "reg_transform_lps",
+        "ios_to_lps",
+        "transform_lps",
+    ):
+        val = getattr(bundle, attr_name, None)
+        if val is not None:
+            ctx["bundle"][attr_name] = _json_fingerprint_value(val)
+    meta = getattr(bundle, "meta", None)
+    if isinstance(meta, dict):
+        for meta_key in (
+            "case_id",
+            "case_key",
+            "frame",
+            "revision",
+            "transform_revision",
+            "pose_revision",
+            "reg_revision",
+            "reg_transform_lps",
+            "ios_transform_lps",
+        ):
+            if meta_key in meta:
+                ctx["meta"][meta_key] = _json_fingerprint_value(meta[meta_key])
+    raw = json.dumps(ctx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _closure_cache_signature(mesh_sha: Optional[str], ctx_sha: Optional[str]) -> Optional[str]:
+    if mesh_sha is None or ctx_sha is None:
+        return None
+    return hashlib.sha256(f"{mesh_sha}:{ctx_sha}".encode("utf-8")).hexdigest()
+
+
+def _is_valid_cached_closure(
+    name: str,
+    expected_sig: Optional[str],
+    cad: Any,
+    info: Any,
+) -> bool:
+    """Verify both cached report & closed mesh match source/context signature and closed topology."""
+    if expected_sig is None or not isinstance(cad, dict) or not isinstance(info, dict):
+        return False
+    rep = info.get(name)
+    cached_mesh = cad.get(name)
+    if not isinstance(rep, dict) or cached_mesh is None:
+        return False
+    if rep.get("status") != "ESTIMATED" or rep.get("source_sha256") != expected_sig:
+        return False
+    expected_out_sha = rep.get("closed_sha256")
+    if not isinstance(expected_out_sha, str) or not expected_out_sha:
+        return False
+    if _mesh_content_sha256(cached_mesh) != expected_out_sha:
+        return False
+    try:
+        return is_open(cached_mesh.vertices_lps, cached_mesh.faces) is False
+    except IOSCloseError:
+        return False
+
+
 def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *, force: bool = False) -> Dict[str, Dict[str, Any]]:
     """Đóng mọi lưới hở của bundle -> ``bundle.cad_meshes[name]`` và ``bundle.meta["ios_close"][name]`` (JSON-safe)."""
     cad = getattr(bundle, "cad_meshes", None)
-    if cad is None:
+    if not isinstance(cad, dict):
         cad = {}
         bundle.cad_meshes = cad
-    info: Dict[str, Dict[str, Any]] = bundle.meta.setdefault("ios_close", {})
-    for m in bundle.meshes:
-        if m.name in info and not force:
+    meta = getattr(bundle, "meta", None)
+    if not isinstance(meta, dict):
+        meta = {}
+        bundle.meta = meta
+    info = meta.get("ios_close")
+    if not isinstance(info, dict):
+        info = {}
+        meta["ios_close"] = info
+
+    meshes = list(getattr(bundle, "meshes", ()) or ())
+    name_counts: Dict[Any, int] = {}
+    for m in meshes:
+        m_name = getattr(m, "name", None)
+        if m_name is not None:
+            name_counts[m_name] = name_counts.get(m_name, 0) + 1
+    active_names = set(name_counts.keys())
+    ambiguous_names = {k for k, cnt in name_counts.items() if cnt > 1}
+    for stale_key in list(cad.keys()):
+        if stale_key not in active_names:
+            cad.pop(stale_key, None)
+    for stale_key in list(info.keys()):
+        if stale_key not in active_names:
+            info.pop(stale_key, None)
+    for dup_name in ambiguous_names:
+        cad.pop(dup_name, None)
+        info[dup_name] = {
+            "status": "UNKNOWN",
+            "error": "IOSCloseError: trùng tên lưới trong bundle — không xác định được lưới nguồn",
+        }
+
+    ctx_sha = _bundle_context_fingerprint(bundle, params)
+    for m in meshes:
+        if getattr(m, "name", None) in ambiguous_names:
             continue
         try:
             mesh_is_open = is_open(m.vertices_lps, m.faces)
@@ -210,13 +371,41 @@ def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *,
             cad.pop(m.name, None)
             info[m.name] = {"status": "UNKNOWN", "error": _sanitize_close_error(exc)}
             continue
+        sig = _closure_cache_signature(_mesh_content_sha256(m), ctx_sha)
         if not mesh_is_open:
-            info[m.name] = {"status": "NOT_NEEDED", "reason": "lưới đã kín"}
+            cad.pop(m.name, None)
+            not_needed: Dict[str, Any] = {"status": "NOT_NEEDED", "reason": "lưới đã kín"}
+            if sig is not None:
+                not_needed["source_sha256"] = sig
+            info[m.name] = not_needed
             continue
+        if not force and _is_valid_cached_closure(m.name, sig, cad, info):
+            continue
+        cad.pop(m.name, None)
+        info.pop(m.name, None)
         res = close_mesh_data(m, params)
         if res["ok"]:
-            cad[m.name] = res["mesh"]
-            info[m.name] = res["report"]
+            closed_mesh = res["mesh"]
+            out_sha = _mesh_content_sha256(closed_mesh)
+            try:
+                closed_valid = out_sha is not None and is_open(closed_mesh.vertices_lps, closed_mesh.faces) is False
+            except IOSCloseError:
+                closed_valid = False
+            if closed_valid and sig is not None and out_sha is not None:
+                rep_entry = dict(res["report"])
+                rep_entry["source_sha256"] = sig
+                rep_entry["closed_sha256"] = out_sha
+                cad[m.name] = closed_mesh
+                info[m.name] = rep_entry
+            elif closed_valid:
+                cad[m.name] = closed_mesh
+                info[m.name] = dict(res["report"])
+            else:
+                cad.pop(m.name, None)
+                info[m.name] = {
+                    "status": "UNKNOWN",
+                    "error": "IOSCloseError: lưới IOS đã đóng không vượt qua kiểm định đa tạp kín",
+                }
         else:
             cad.pop(m.name, None)
             info[m.name] = {"status": "UNKNOWN", "error": res["error"]}
@@ -225,27 +414,65 @@ def close_bundle_meshes(bundle: Any, params: Optional[IOSCloseParams] = None, *,
 
 def cad_mesh_for(bundle: Any, name: str, params: Optional[IOSCloseParams] = None) -> Optional[MeshData]:
     """Lưới dùng cho CAD (offset/SDF/thân máng): bản đóng nếu cần, ``None`` nếu không đóng được (fail closed)."""
-    src = next((m for m in bundle.meshes if m.name == name), None)
-    if src is None:
+    cad = getattr(bundle, "cad_meshes", None)
+    meta = getattr(bundle, "meta", None)
+    info = meta.get("ios_close") if isinstance(meta, dict) else None
+
+    matches = [
+        m for m in (getattr(bundle, "meshes", ()) or ())
+        if getattr(m, "name", None) == name
+    ]
+    if len(matches) != 1:
+        if isinstance(cad, dict):
+            cad.pop(name, None)
+        if len(matches) > 1:
+            if isinstance(meta, dict):
+                ios_info = meta.get("ios_close")
+                if not isinstance(ios_info, dict):
+                    ios_info = {}
+                    meta["ios_close"] = ios_info
+                ios_info[name] = {
+                    "status": "UNKNOWN",
+                    "error": "IOSCloseError: trùng tên lưới trong bundle — không xác định được lưới nguồn",
+                }
+        elif isinstance(info, dict):
+            info.pop(name, None)
         return None
+    src = matches[0]
     try:
         mesh_is_open = is_open(src.vertices_lps, src.faces)
     except IOSCloseError as exc:
-        cad = getattr(bundle, "cad_meshes", None)
         if isinstance(cad, dict):
             cad.pop(name, None)
-        meta = getattr(bundle, "meta", None)
         if isinstance(meta, dict):
             meta.setdefault("ios_close", {})[name] = {
                 "status": "UNKNOWN",
                 "error": _sanitize_close_error(exc),
             }
         return None
+    ctx_sha = _bundle_context_fingerprint(bundle, params)
+    sig = _closure_cache_signature(_mesh_content_sha256(src), ctx_sha)
     if not mesh_is_open:
+        if isinstance(cad, dict):
+            cad.pop(name, None)
+        if isinstance(meta, dict):
+            not_needed: Dict[str, Any] = {"status": "NOT_NEEDED", "reason": "lưới đã kín"}
+            if sig is not None:
+                not_needed["source_sha256"] = sig
+            meta.setdefault("ios_close", {})[name] = not_needed
         return src
-    if name not in getattr(bundle, "cad_meshes", {}):
+    if not _is_valid_cached_closure(name, sig, cad, info):
+        if isinstance(cad, dict):
+            cad.pop(name, None)
+        if isinstance(info, dict):
+            info.pop(name, None)
         close_bundle_meshes(bundle, params)
-    return getattr(bundle, "cad_meshes", {}).get(name)
+        cad = getattr(bundle, "cad_meshes", None)
+        meta = getattr(bundle, "meta", None)
+        info = meta.get("ios_close") if isinstance(meta, dict) else None
+        if sig is not None and not _is_valid_cached_closure(name, sig, cad, info):
+            return None
+    return cad.get(name) if isinstance(cad, dict) else None
 
 
 def report_lines(info: Dict[str, Dict[str, Any]]) -> List[str]:
