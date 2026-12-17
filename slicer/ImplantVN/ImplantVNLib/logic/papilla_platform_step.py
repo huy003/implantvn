@@ -35,6 +35,8 @@ from ivn.papilla_platform_qc import (
     PapillaPlatformQC as _QC_CLS,
     PapillaPlatformQCError as _QC_ERROR_CLS,
     PlatformFixtureSpec as _FIX_CLS,
+    _has_local_f06_label as _HAS_LOCAL_F06_LABEL,
+    _verify_provenance as _VERIFY_PROVENANCE,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
@@ -43,7 +45,22 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    Artifact as _ORIG_ARTIFACT,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
+
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__["log"]
+_RG_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+# Compare raw class namespaces by identity. Even probing a replacement descriptor
+# for __get__ or calling len(log) could run untrusted Python.
+_RG_NAMESPACES = tuple(
+    (cls, cls.__mro__, dict(cls.__dict__)) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+)
 
 __all__ = [
     "PapillaPlatformStepError",
@@ -109,7 +126,7 @@ def _nfc(text: str) -> str:
 
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(
+        clean = _VALIDATE_CLEAN_ID(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -118,6 +135,9 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise PapillaPlatformStepError(str(exc)) from None
+    if _HAS_LOCAL_F06_LABEL(clean):
+        raise PapillaPlatformStepError("identifier: F06_FORBIDDEN")
+    return clean
 
 
 def _exact_float(
@@ -238,21 +258,36 @@ def _tooth_horiz_edge(
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     if review_graph is None:
         return {"attached": False, "mutated": False}
-    if type(review_graph) is not _REVIEW_GRAPH_CLS:
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
         raise PapillaPlatformStepError("review_graph: EXPECTED_EXACT_REVIEW_GRAPH_OR_NONE")
-    try:
-        arts = object.__getattribute__(review_graph, "a")
-        logs = object.__getattribute__(review_graph, "log")
-    except AttributeError:
-        raise PapillaPlatformStepError("review_graph: MALFORMED_STATE") from None
-    if type(arts) is not dict or type(logs) is not list:
+    if _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+        raise PapillaPlatformStepError("review_graph: INVALID_CLASS")
+    for cls, mro, original in _RG_NAMESPACES:
+        # The remaining bases are immutable builtins (list, object).
+        current = cls.__dict__
+        if (cls.__mro__ is not mro or len(current) != len(original)
+                or any(type(k) is not str or k not in original or original[k] is not v
+                       for k, v in current.items())):
+            raise PapillaPlatformStepError("review_graph: MODIFIED_CLASS")
+
+    rg_dict = object.__getattribute__(review_graph, "__dict__")
+    if (type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict)
+            or set(rg_dict) != _RG_FIELDS):
+        raise PapillaPlatformStepError("review_graph: MALFORMED_STATE")
+    arts = rg_dict["a"]
+    logs = rg_dict["_log_entries"]
+    if (type(arts) is not dict or not all(type(k) is str for k in arts)
+            or not all(type(v) is _ORIG_ARTIFACT for v in arts.values())
+            or type(logs) is not _ORIG_AUDIT_LOG_LIST or type(rg_dict["_events"]) is not list
+            or any(type(rg_dict[k]) is not dict for k in ("_artifact_specs", "_chain_bindings", "_version_bump_ns"))
+            or type(rg_dict["_retired_decision_seals"]) is not set
+            or type(rg_dict["_graph_nonce"]) is not str or len(rg_dict["_graph_nonce"]) != 32):
         raise PapillaPlatformStepError("review_graph: MALFORMED_CONTAINERS")
-    return {
-        "attached": True,
-        "mutated": False,
-        "n_artifacts": int(len(arts)),
-        "n_log_entries": int(len(logs)),
-    }
+    log_dict = object.__getattribute__(logs, "__dict__")
+    if (type(log_dict) is not dict or not all(type(k) is str for k in log_dict)
+            or set(log_dict) != {"_owner"} or log_dict["_owner"] is not review_graph):
+        raise PapillaPlatformStepError("review_graph: INVALID_LOG_OWNER")
+    return {"attached": True, "mutated": False}
 
 
 def _recompute_fixture_reasons(
@@ -268,7 +303,7 @@ def _recompute_fixture_reasons(
 ) -> Tuple[str, ...]:
     if not has_ov:
         return ("NO_CRESTAL_BONE_OVERLAP",)
-    assert min_sink is not None and max_sink is not None and buccal_wall is not None
+    assert min_sink is not None and max_sink is not None
     rset: set[str] = set()
     if fixture_type == "bone_level":
         if min_sink < th["min_subcrestal_sink_mm"] - _btol(th["min_subcrestal_sink_mm"]):
@@ -283,7 +318,9 @@ def _recompute_fixture_reasons(
             th["min_tissue_level_supracrestal_collar_mm"]
         ):
             rset.add("TISSUE_LEVEL_COLLAR_SUBMERGED")
-    if buccal_wall < th["min_buccal_collar_wall_mm"] - _btol(th["min_buccal_collar_wall_mm"]):
+    if buccal_wall is None:
+        rset.add("BUCCAL_COLLAR_WALL_UNAVAILABLE")
+    elif buccal_wall < th["min_buccal_collar_wall_mm"] - _btol(th["min_buccal_collar_wall_mm"]):
         rset.add("BUCCAL_COLLAR_WALL_TOO_THIN")
     return tuple(r for r in _CANONICAL_REASONS if r in rset)
 
@@ -501,8 +538,8 @@ def papilla_platform_diagnostics(
     if type(status) is not str or status not in _ALLOWED_STATUSES:
         raise PapillaPlatformStepError("qc_result.status: INVALID_STATUS")
 
-    n_bone_v = _exact_int(raw_qc["n_bone_vertices"], "qc_result.n_bone_vertices", min_value=3, max_value=_MAX_VERTICES)
-    n_bone_f = _exact_int(raw_qc["n_bone_faces"], "qc_result.n_bone_faces", min_value=1, max_value=_MAX_FACES)
+    n_bone_v = _exact_int(raw_qc["n_bone_vertices"], "qc_result.n_bone_vertices", min_value=4 if topo_ok else 3, max_value=_MAX_VERTICES)
+    n_bone_f = _exact_int(raw_qc["n_bone_faces"], "qc_result.n_bone_faces", min_value=4 if topo_ok else 1, max_value=_MAX_FACES)
     n_fix = _exact_int(raw_qc["n_fixtures"], "qc_result.n_fixtures", min_value=1, max_value=_MAX_FIXTURES)
     n_teeth = _exact_int(raw_qc["n_adjacent_teeth"], "qc_result.n_adjacent_teeth", min_value=0, max_value=_MAX_TEETH)
     if n_fix != len(fix_clean) or n_teeth != len(teeth_clean):
@@ -610,7 +647,7 @@ def papilla_platform_diagnostics(
                 )
                 if min_sink > max_sink + 1e-12:
                     raise PapillaPlatformStepError(f"per_fixture[{idx}]: MIN_SINK_EXCEEDS_MAX")
-                b_wall = _exact_float(
+                b_wall = None if pfd["buccal_collar_wall_mm"] is None else _exact_float(
                     pfd["buccal_collar_wall_mm"],
                     f"per_fixture[{idx}].buccal_collar_wall_mm",
                     allow_negative=True,
@@ -680,6 +717,9 @@ def papilla_platform_diagnostics(
             p_idx = 0
             min_pair_edge: Optional[float] = None
             any_pair_fail = False
+            max_pap_h: Optional[float] = None
+            any_pap_fail = False
+            missing_papilla = False
             for i in range(n_fix):
                 for j in range(i + 1, n_fix):
                     try:
@@ -705,7 +745,26 @@ def papilla_platform_diagnostics(
                         allow_negative=True,
                         allow_zero=True,
                     )
+                    spacing_ok = _exact_bool(pd["spacing_passed"], "inter_implant.spacing_passed")
                     p_pass = _exact_bool(pd["passed"], "inter_implant.passed")
+                    if pd["contact_point_lps"] is not None:
+                        _exact_vec3(pd["contact_point_lps"], "inter_implant.contact_point_lps")
+                    height = pd["contact_to_bone_crest_mm"]
+                    if height is None:
+                        missing_papilla = True
+                        pair_pap_ok = None
+                    else:
+                        if pd["contact_point_lps"] is None:
+                            raise PapillaPlatformStepError("inter_implant: MISSING_CONTACT")
+                        height = _exact_float(height, "inter_implant.height", allow_negative=False, allow_zero=False)
+                        limit = th["max_contact_to_bone_crest_papilla_mm"]
+                        pair_pap_ok = height <= limit + _btol(limit)
+                        any_pap_fail |= not pair_pap_ok
+                        if max_pap_h is None or height > max_pap_h:
+                            max_pap_h = height
+                    if (pd["papilla_height_passed"] is not pair_pap_ok
+                            or p_pass is not (spacing_ok and pair_pap_ok is True)):
+                        raise PapillaPlatformStepError("inter_implant: INVALID_PAPILLA_VERDICT")
                     exp_c2c = _pair_horiz_dist(
                         fix_clean[i]["platform_center_lps"],
                         fix_clean[i]["axis_unit_lps"],
@@ -718,7 +777,7 @@ def papilla_platform_diagnostics(
                     exp_p_ok = exp_edge >= th["min_implant_to_implant_crestal_mm"] - _btol(
                         th["min_implant_to_implant_crestal_mm"]
                     )
-                    if not _fmatch(c2c, exp_c2c) or not _fmatch(edge, exp_edge) or p_pass is not exp_p_ok:
+                    if not _fmatch(c2c, exp_c2c) or not _fmatch(edge, exp_edge) or spacing_ok is not exp_p_ok:
                         raise PapillaPlatformStepError("inter_implant: RECOMPUTATION_MISMATCH")
                     if not exp_p_ok:
                         any_pair_fail = True
@@ -730,6 +789,9 @@ def papilla_platform_diagnostics(
                             "site_id_b": sb,
                             "center_to_center_horizontal_mm": c2c,
                             "edge_to_edge_crestal_mm": edge,
+                            "spacing_passed": spacing_ok,
+                            "contact_to_bone_crest_mm": height,
+                            "papilla_height_passed": pair_pap_ok,
                             "passed": p_pass,
                         }
                     )
@@ -754,9 +816,7 @@ def papilla_platform_diagnostics(
 
             tm_idx = 0
             min_tooth_edge: Optional[float] = None
-            max_pap_h: Optional[float] = None
             any_tooth_sp_fail = False
-            any_pap_fail = False
             for f_idx, fc in enumerate(fix_clean):
                 for t_idx, td in enumerate(teeth_clean):
                     try:
@@ -792,16 +852,16 @@ def papilla_platform_diagnostics(
                         min_tooth_edge = edge
 
                     is_nearest = abs(exp_edge - tooth_min_e[t_idx]) <= _REVERIFY_ABS_TOL
-                    expect_c = (td["contact_point_lps"] is not None) and is_nearest
+                    expect_c = td["contact_point_lps"] is not None and is_nearest
                     c2b_raw = tmd["contact_to_bone_crest_mm"]
                     pap_pass_raw = tmd["papilla_height_passed"]
                     c2b_val: Optional[float]
                     pap_pass_val: Optional[bool]
-                    if expect_c:
-                        if c2b_raw is None:
-                            raise PapillaPlatformStepError("implant_to_tooth: MISSING_CONTACT_HEIGHT")
+                    if is_nearest and c2b_raw is None:
+                        missing_papilla = True
+                    if expect_c and c2b_raw is not None:
                         c2b_val = _exact_float(
-                            c2b_raw, "implant_to_tooth.contact_to_bone_crest_mm", allow_negative=True, allow_zero=True
+                            c2b_raw, "implant_to_tooth.contact_to_bone_crest_mm", allow_negative=False, allow_zero=False
                         )
                         pap_pass_val = _exact_bool(pap_pass_raw, "implant_to_tooth.papilla_height_passed")
                         c_pt = td["contact_point_lps"]
@@ -812,6 +872,8 @@ def papilla_platform_diagnostics(
                             + (c_pt[1] - cej_pt[1]) * u_f[1]
                             + (c_pt[2] - cej_pt[2]) * u_f[2]
                         )
+                        if min_cej_h <= 0.0:
+                            raise PapillaPlatformStepError("implant_to_tooth: INVERTED_CONTACT")
                         if c2b_val < min_cej_h - _REVERIFY_ABS_TOL - _REVERIFY_REL_TOL * max(1.0, abs(min_cej_h)):
                             raise PapillaPlatformStepError("implant_to_tooth: CONTACT_HEIGHT_BELOW_CEJ_BOUND")
                         exp_pap_ok = c2b_val <= th["max_contact_to_bone_crest_papilla_mm"] + _btol(
@@ -854,7 +916,10 @@ def papilla_platform_diagnostics(
                 "min_inter_implant_crestal_mm": min_pair_edge,
                 "min_implant_to_tooth_crestal_mm": min_tooth_edge,
                 "max_contact_to_bone_crest_papilla_mm": max_pap_h,
-                "min_buccal_collar_wall_mm": min(r["buccal_collar_wall_mm"] for r in per_clean),
+                "min_buccal_collar_wall_mm": (
+                    None if any(r["buccal_collar_wall_mm"] is None for r in per_clean)
+                    else min(r["buccal_collar_wall_mm"] for r in per_clean)
+                ),
             }
             for k, exp_v in exp_aggs.items():
                 act_v = raw_qc[k]
@@ -875,14 +940,21 @@ def papilla_platform_diagnostics(
                 rset_all.add("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION")
             if any_tooth_sp_fail:
                 rset_all.add("IMPLANT_TO_TOOTH_SPACING_VIOLATION")
+            if missing_papilla:
+                rset_all.add("PAPILLA_EVIDENCE_UNAVAILABLE")
             if any_pap_fail:
                 rset_all.add("PAPILLA_CONTACT_TO_CREST_EXCEEDED")
             exp_reasons = tuple(r for r in _CANONICAL_REASONS if r in rset_all)
             exp_passed = len(exp_reasons) == 0
             exp_status = "PASS" if exp_passed else "FAIL"
+            if rset_all and rset_all <= {"PAPILLA_EVIDENCE_UNAVAILABLE", "BUCCAL_COLLAR_WALL_UNAVAILABLE"}:
+                exp_status = "UNKNOWN"
 
     if status != exp_status or passed is not exp_passed or reasons != exp_reasons:
         raise PapillaPlatformStepError("qc_result.verdict: FAILED_INDEPENDENT_VERIFICATION")
+
+    if not _VERIFY_PROVENANCE(raw_qc):
+        raise PapillaPlatformStepError("qc_result: INVALID_PROVENANCE")
 
     payload: Dict[str, Any] = {
         "diagnostics_kind": "papilla_and_crestal_platform_qc",

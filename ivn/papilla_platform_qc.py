@@ -35,7 +35,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, fields as _dc_fields
+from hashlib import sha256
+import hmac
+from json import dumps as _json_dumps
 import math
+import os
+import secrets
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 import unicodedata
 
@@ -86,6 +91,8 @@ PAPILLA_PLATFORM_FAILURE_REASONS: Tuple[str, ...] = (
     "IMPLANT_TO_TOOTH_SPACING_VIOLATION",
     "PAPILLA_CONTACT_TO_CREST_EXCEEDED",
     "BUCCAL_COLLAR_WALL_TOO_THIN",
+    "BUCCAL_COLLAR_WALL_UNAVAILABLE",
+    "PAPILLA_EVIDENCE_UNAVAILABLE",
 )
 FAILURE_REASONS: Tuple[str, ...] = PAPILLA_PLATFORM_FAILURE_REASONS
 PAPILLA_PLATFORM_ALLOWED_FAILURE_REASONS: FrozenSet[str] = frozenset(PAPILLA_PLATFORM_FAILURE_REASONS)
@@ -157,9 +164,14 @@ def _float_matches(actual: float, expected: float) -> bool:
     return math.isclose(actual, expected, rel_tol=_REVERIFY_REL_TOL, abs_tol=_REVERIFY_ABS_TOL)
 
 
+def _has_local_f06_label(clean: str) -> bool:
+    compact = "".join(ch for ch in unicodedata.normalize("NFKC", clean).casefold() if ch.isalnum())
+    return "sitehu" in compact or any(f"d{grade}bone" in compact for grade in "12345")
+
+
 def _guard_id(value: object, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(
+        clean = _VALIDATE_CLEAN_ID(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -168,6 +180,9 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise PapillaPlatformQCError(str(exc)) from None
+    if _has_local_f06_label(clean):
+        raise PapillaPlatformQCError("identifier: F06_FORBIDDEN")
+    return clean
 
 
 def _nfc_key(text: str) -> str:
@@ -578,12 +593,16 @@ class FixtureCrestalMeasurement:
 
 @dataclass(frozen=True)
 class InterImplantSpacingMeasurement:
-    """Exact pairwise horizontal edge-to-edge inter-implant crestal spacing measurement."""
+    """Pair spacing and papilla evidence. Only a complete passing pair has passed=True."""
 
     site_id_a: str
     site_id_b: str
     center_to_center_horizontal_mm: float
     edge_to_edge_crestal_mm: float
+    spacing_passed: bool
+    contact_point_lps: Optional[Tuple[float, float, float]]
+    contact_to_bone_crest_mm: Optional[float]
+    papilla_height_passed: Optional[bool]
     passed: bool
 
     def __post_init__(self) -> None:
@@ -617,7 +636,7 @@ class ImplantToToothPapillaMeasurement:
 
 @dataclass(frozen=True)
 class PapillaPlatformQC:
-    """Self-verifying QC report for peri-implant crestal level, platform-switch & papilla."""
+    """QC report whose mesh and measurements can be authenticated in the evaluating process."""
 
     case_id: str
     thresholds: CrestalPlatformThresholds
@@ -650,6 +669,8 @@ class PapillaPlatformQC:
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
     phi_free: bool = True
+    bone_mesh_digest: str = ""
+    _provenance_seal: str = ""
 
     def __post_init__(self) -> None:
         if type(self) is not PapillaPlatformQC:
@@ -657,7 +678,30 @@ class PapillaPlatformQC:
         PapillaPlatformQC.validate(self)
 
     def validate(self) -> None:
-        _validate_qc_raw(self)
+        raw = _validate_qc_raw(self)
+        if not _verify_provenance(raw):
+            raise PapillaPlatformQCError("papilla_platform_qc: INVALID_PROVENANCE")
+
+
+_PROVENANCE_KEY = secrets.token_bytes(32)
+
+
+def _provenance_payload(raw: Dict[str, Any]) -> bytes:
+    # Only serialize strictly validated primitives and raw dataclass storage.
+    # Reports are local to the evaluating process, including across fork.
+    data = {k: v for k, v in raw.items() if k != "_provenance_seal"}
+    return _json_dumps(
+        [os.getpid(), data], default=lambda obj: object.__getattribute__(obj, "__dict__"),
+        allow_nan=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _verify_provenance(raw: Dict[str, Any]) -> bool:
+    seal, digest = raw["_provenance_seal"], raw["bone_mesh_digest"]
+    if any(type(v) is not str or len(v) != 64 or not v.isascii() for v in (seal, digest)):
+        return False
+    expected = hmac.new(_PROVENANCE_KEY, _provenance_payload(raw), sha256).hexdigest()
+    return hmac.compare_digest(expected, seal)
 
 
 _FIXTURE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(PlatformFixtureSpec))
@@ -819,13 +863,14 @@ def _validate_per_fixture_raw(obj: object) -> Dict[str, Any]:
         )
         if min_sink > max_sink + 1e-12:
             raise PapillaPlatformQCError("per_fixture: MIN_SINK_EXCEEDS_MAX_SINK")
-        _strict_float(
-            raw["buccal_collar_wall_mm"],
-            "per_fixture.buccal_collar_wall_mm",
-            exact_float=True,
-            allow_negative=True,
-            allow_zero=True,
-        )
+        if raw["buccal_collar_wall_mm"] is None:
+            if "BUCCAL_COLLAR_WALL_UNAVAILABLE" not in reasons:
+                raise PapillaPlatformQCError("per_fixture: MISSING_WALL_EVIDENCE")
+        else:
+            _strict_float(
+                raw["buccal_collar_wall_mm"], "per_fixture.buccal_collar_wall_mm",
+                exact_float=True, allow_negative=True, allow_zero=True,
+            )
         if ft == "tissue_level":
             sup = _strict_float(
                 raw["min_supracrestal_collar_mm"],
@@ -868,7 +913,22 @@ def _validate_pair_raw(obj: object) -> Dict[str, Any]:
         allow_negative=True,
         allow_zero=True,
     )
-    _strict_bool(raw["passed"], "inter_implant_spacing.passed")
+    spacing_ok = _strict_bool(raw["spacing_passed"], "inter_implant_spacing.spacing_passed")
+    contact = raw["contact_point_lps"]
+    if contact is not None:
+        _coerce_vec3(contact, "inter_implant_spacing.contact_point_lps", exact_tuple=True)
+    height = raw["contact_to_bone_crest_mm"]
+    pap_ok = raw["papilla_height_passed"]
+    if height is None:
+        if pap_ok is not None:
+            raise PapillaPlatformQCError("inter_implant_spacing: MISSING_HEIGHT")
+    else:
+        if contact is None:
+            raise PapillaPlatformQCError("inter_implant_spacing: MISSING_CONTACT")
+        _strict_float(height, "inter_implant_spacing.height", exact_float=True, allow_negative=False, allow_zero=False)
+        _strict_bool(pap_ok, "inter_implant_spacing.papilla_height_passed")
+    if raw["passed"] is not (spacing_ok and pap_ok is True):
+        raise PapillaPlatformQCError("inter_implant_spacing: INCONSISTENT_VERDICT")
     return raw
 
 
@@ -896,7 +956,7 @@ def _validate_tooth_meas_raw(obj: object) -> Dict[str, Any]:
             raise PapillaPlatformQCError("implant_to_tooth.papilla_height_passed: MUST_BE_NONE_WHEN_NO_CONTACT")
     else:
         _strict_float(
-            c2b, "implant_to_tooth.contact_to_bone_crest_mm", exact_float=True, allow_negative=True, allow_zero=True
+            c2b, "implant_to_tooth.contact_to_bone_crest_mm", exact_float=True, allow_negative=False, allow_zero=False
         )
         _strict_bool(pap_ok, "implant_to_tooth.papilla_height_passed")
     return raw
@@ -992,11 +1052,7 @@ def _expected_fixture_reasons(
 ) -> Tuple[str, ...]:
     if not has_crestal_bone_overlap:
         return ("NO_CRESTAL_BONE_OVERLAP",)
-    assert (
-        min_subcrestal_sink_mm is not None
-        and max_subcrestal_sink_mm is not None
-        and buccal_collar_wall_mm is not None
-    )
+    assert min_subcrestal_sink_mm is not None and max_subcrestal_sink_mm is not None
     reasons: List[str] = []
     if fixture_type == "bone_level":
         if min_subcrestal_sink_mm < th["min_subcrestal_sink_mm"] - _boundary_tol(th["min_subcrestal_sink_mm"]):
@@ -1013,9 +1069,19 @@ def _expected_fixture_reasons(
             th["min_tissue_level_supracrestal_collar_mm"]
         ):
             reasons.append("TISSUE_LEVEL_COLLAR_SUBMERGED")
-    if buccal_collar_wall_mm < th["min_buccal_collar_wall_mm"] - _boundary_tol(th["min_buccal_collar_wall_mm"]):
+    if buccal_collar_wall_mm is None:
+        reasons.append("BUCCAL_COLLAR_WALL_UNAVAILABLE")
+    elif buccal_collar_wall_mm < th["min_buccal_collar_wall_mm"] - _boundary_tol(th["min_buccal_collar_wall_mm"]):
         reasons.append("BUCCAL_COLLAR_WALL_TOO_THIN")
     return tuple(r for r in PAPILLA_PLATFORM_FAILURE_REASONS if r in reasons)
+
+
+def _overall_status(reasons: Tuple[str, ...]) -> str:
+    if not reasons:
+        return "PASS"
+    # Definite violations retain precedence over incomplete evidence.
+    missing = {"BUCCAL_COLLAR_WALL_UNAVAILABLE", "PAPILLA_EVIDENCE_UNAVAILABLE"}
+    return "UNKNOWN" if missing.issuperset(reasons) else "FAIL"
 
 
 def _validate_qc_raw(obj: object) -> Dict[str, Any]:
@@ -1091,8 +1157,8 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
     if phi_free is not True:
         raise PapillaPlatformQCError("phi_free: MUST_BE_TRUE")
 
-    _strict_int(raw["n_bone_vertices"], "n_bone_vertices", exact_int=True, min_value=3, max_value=_MAX_VERTICES)
-    _strict_int(raw["n_bone_faces"], "n_bone_faces", exact_int=True, min_value=1, max_value=_MAX_FACES)
+    _strict_int(raw["n_bone_vertices"], "n_bone_vertices", exact_int=True, min_value=4 if topo_ok else 3, max_value=_MAX_VERTICES)
+    _strict_int(raw["n_bone_faces"], "n_bone_faces", exact_int=True, min_value=4 if topo_ok else 1, max_value=_MAX_FACES)
     n_fix = _strict_int(raw["n_fixtures"], "n_fixtures", exact_int=True, min_value=1, max_value=_MAX_FIXTURES)
     n_teeth = _strict_int(raw["n_adjacent_teeth"], "n_adjacent_teeth", exact_int=True, min_value=0, max_value=_MAX_TEETH)
     if n_fix != len(fix_dicts) or n_teeth != len(tooth_dicts):
@@ -1184,6 +1250,10 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
     pair_idx = 0
     min_pair_edge: Optional[float] = None
     any_pair_fail = False
+    max_papilla_h: Optional[float] = None
+    any_papilla_fail = False
+    missing_papilla = False
+    max_pap_thr = th["max_contact_to_bone_crest_papilla_mm"]
     for i in range(n_fix):
         for j in range(i + 1, n_fix):
             pd = _validate_pair_raw(raw_pairs[pair_idx])
@@ -1204,7 +1274,17 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
                 raise PapillaPlatformQCError("inter_implant_spacings: C2C_MISMATCH")
             if not _float_matches(pd["edge_to_edge_crestal_mm"], exp_edge):
                 raise PapillaPlatformQCError("inter_implant_spacings: EDGE_MISMATCH")
-            if pd["passed"] is not exp_p_ok:
+            height = pd["contact_to_bone_crest_mm"]
+            if height is None:
+                missing_papilla = True
+            else:
+                pap_ok = height <= max_pap_thr + _boundary_tol(max_pap_thr)
+                if pd["papilla_height_passed"] is not pap_ok:
+                    raise PapillaPlatformQCError("inter_implant_spacings: PAPILLA_PASSED_MISMATCH")
+                any_papilla_fail |= not pap_ok
+                if max_papilla_h is None or height > max_papilla_h:
+                    max_papilla_h = height
+            if pd["spacing_passed"] is not exp_p_ok:
                 raise PapillaPlatformQCError("inter_implant_spacings: PASSED_MISMATCH")
             if not exp_p_ok:
                 any_pair_fail = True
@@ -1235,9 +1315,7 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
 
     tm_idx = 0
     min_tooth_edge: Optional[float] = None
-    max_papilla_h: Optional[float] = None
     any_tooth_spacing_fail = False
-    any_papilla_fail = False
     for f_idx, fd in enumerate(fix_dicts):
         for t_idx, td in enumerate(tooth_dicts):
             tmd = _validate_tooth_meas_raw(raw_tmeas[tm_idx])
@@ -1258,11 +1336,10 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
                 min_tooth_edge = tmd["edge_to_root_surface_mm"]
 
             is_nearest = abs(exp_edge - tooth_min_edge[t_idx]) <= _REVERIFY_ABS_TOL
-            expect_contact = (td["contact_point_lps"] is not None) and is_nearest
             c2b = tmd["contact_to_bone_crest_mm"]
-            if expect_contact:
-                if c2b is None:
-                    raise PapillaPlatformQCError("implant_to_tooth_measurements: MISSING_CONTACT_TO_CREST")
+            if is_nearest and c2b is None:
+                missing_papilla = True
+            elif is_nearest and td["contact_point_lps"] is not None:
                 # Independent lower bound from CEJ crest: since interproximal crest <= s_cej,
                 # actual contact_to_bone_crest_mm must be >= (contact - cej) . u_fix - tol.
                 c_pt = td["contact_point_lps"]
@@ -1272,6 +1349,8 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
                     + (c_pt[1] - cej_pt[1]) * fix_units[f_idx][1]
                     + (c_pt[2] - cej_pt[2]) * fix_units[f_idx][2]
                 )
+                if min_possible_c2b <= 0.0:
+                    raise PapillaPlatformQCError("implant_to_tooth_measurements: INVERTED_CONTACT")
                 if c2b < min_possible_c2b - _REVERIFY_ABS_TOL - _REVERIFY_REL_TOL * max(1.0, abs(min_possible_c2b)):
                     raise PapillaPlatformQCError("implant_to_tooth_measurements: CONTACT_HEIGHT_BELOW_CEJ_LOWER_BOUND")
                 exp_pap_ok = c2b <= th["max_contact_to_bone_crest_papilla_mm"] + _boundary_tol(
@@ -1302,7 +1381,10 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
         "min_inter_implant_crestal_mm": min_pair_edge,
         "min_implant_to_tooth_crestal_mm": min_tooth_edge,
         "max_contact_to_bone_crest_papilla_mm": max_papilla_h,
-        "min_buccal_collar_wall_mm": min(r["buccal_collar_wall_mm"] for r in per_dicts),
+        "min_buccal_collar_wall_mm": (
+            None if any(r["buccal_collar_wall_mm"] is None for r in per_dicts)
+            else min(r["buccal_collar_wall_mm"] for r in per_dicts)
+        ),
     }
     for k, exp_v in exp_aggs.items():
         act_v = raw[k]
@@ -1322,11 +1404,13 @@ def _validate_qc_raw(obj: object) -> Dict[str, Any]:
         reason_set.add("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION")
     if any_tooth_spacing_fail:
         reason_set.add("IMPLANT_TO_TOOTH_SPACING_VIOLATION")
+    if missing_papilla:
+        reason_set.add("PAPILLA_EVIDENCE_UNAVAILABLE")
     if any_papilla_fail:
         reason_set.add("PAPILLA_CONTACT_TO_CREST_EXCEEDED")
     exp_reasons = tuple(r for r in PAPILLA_PLATFORM_FAILURE_REASONS if r in reason_set)
     exp_passed = len(exp_reasons) == 0
-    exp_status = "PASS" if exp_passed else "FAIL"
+    exp_status = _overall_status(exp_reasons)
 
     if reasons != exp_reasons or passed is not exp_passed or status != exp_status:
         raise PapillaPlatformQCError("verdict: STATUS_OR_FAILURE_REASONS_MISMATCH")
@@ -1630,7 +1714,7 @@ def _circumferential_rim_sink_extrema(
 ) -> Optional[Tuple[float, float]]:
     """Exact continuous 360-degree upper-envelope min/max crest elevation on circle r == radius.
 
-    Returns ``None`` if no upward-facing bone triangle covers any arc of the rim circle.
+    Returns ``None`` if any arc lacks upward-facing bone coverage.
     Zero angular discretization error -> machine-precision SE(3) 1000 mm invariance.
     """
     if len(q0) == 0:
@@ -1695,7 +1779,8 @@ def _circumferential_rim_sink_extrema(
         return None
 
     # Build exact 1D upper-envelope break angles: all arc endpoints + exact pairwise crossings.
-    breaks: List[float] = []
+    # Include the seam even when no triangle covers theta=0.
+    breaks: List[float] = [0.0, _TWO_PI]
     for lo, hi, _al, _be, _ga in arcs:
         breaks.append(lo)
         breaks.append(hi)
@@ -1750,7 +1835,7 @@ def _circumferential_rim_sink_extrema(
                     best_val = val
                     best_arc = (al, be, ga)
         if best_arc is None:
-            continue
+            return None
         al, be, ga = best_arc
         any_eval = True
         cand_vals = [
@@ -1872,7 +1957,7 @@ def _horizontal_solid_intervals_at_s(
         if (s0 <= s_query < s1) or (s1 <= s_query < s0):
             t = (s_query - s0) / (s1 - s0)
             r_hits.append(r0 + t * (r1 - r0))
-    if len(r_hits) < 2:
+    if len(r_hits) < 2 or len(r_hits) % 2:
         return []
     r_hits.sort()
     intervals: List[Tuple[float, float]] = []
@@ -1900,7 +1985,7 @@ def _exact_limit_buccal_intervals_from_below(
             t_lim = (s_lim - s0) / (s1 - s0)
             r_lim = r0 + t_lim * (r1 - r0)
             crossing.append((r_mid, r_lim))
-    if len(crossing) < 2:
+    if len(crossing) < 2 or len(crossing) % 2:
         return []
     crossing.sort(key=lambda item: item[0])
     intervals: List[Tuple[float, float]] = []
@@ -1915,9 +2000,9 @@ def _exact_limit_buccal_intervals_from_below(
 def _buccal_wall_from_intervals(
     intervals: List[Tuple[float, float]],
     platform_radius_mm: float,
-) -> float:
+) -> Optional[float]:
     if not intervals:
-        return 0.0
+        return None
     for a, b in intervals:
         if a <= 1e-11 and b >= -1e-11:
             return _clean_zero(b - platform_radius_mm)
@@ -1925,7 +2010,7 @@ def _buccal_wall_from_intervals(
     left_bs = [b for _a, b in intervals if b < -1e-11]
     if left_bs:
         return _clean_zero(max(left_bs) - platform_radius_mm)
-    return 0.0
+    return None
 
 
 def _evaluate_buccal_wall_single_slice(
@@ -1934,9 +2019,9 @@ def _evaluate_buccal_wall_single_slice(
     platform_radius_mm: float,
     fixture_type: str,
     polished_collar_height_mm: float,
-) -> float:
+) -> Optional[float]:
     if not segs:
-        return 0.0
+        return None
     # Find bone top along implant axis r == 0 (check both half-open conventions for exact symmetry).
     s_axis_hits: List[float] = []
     for r0, s0, r1, s1 in segs:
@@ -1957,7 +2042,7 @@ def _evaluate_buccal_wall_single_slice(
             ivs = _horizontal_solid_intervals_at_s(segs, 0.0)
             return _buccal_wall_from_intervals(ivs, platform_radius_mm)
         if 0.0 > s_top_axis + 1e-9:
-            return 0.0
+            return None
         if abs(0.0 - s_top_axis) <= 1e-9:
             ivs = _exact_limit_buccal_intervals_from_below(segs, s_top_axis)
         else:
@@ -1974,6 +2059,8 @@ def _evaluate_buccal_wall_single_slice(
     if s_rs < s_top_axis - 1e-9:
         ivs_rs = _horizontal_solid_intervals_at_s(segs, s_rs)
         wall_rs = _buccal_wall_from_intervals(ivs_rs, platform_radius_mm)
+        if wall_crest is None or wall_rs is None:
+            return None
         return _clean_zero(min(wall_crest, wall_rs))
     return wall_crest
 
@@ -1982,12 +2069,13 @@ def _compute_buccal_collar_wall(
     v_rel: np.ndarray,
     f_bone: np.ndarray,
     *,
+    world_scale: float,
     b_hat: Tuple[float, float, float],
     u_hat: Tuple[float, float, float],
     platform_radius_mm: float,
     fixture_type: str,
     polished_collar_height_mm: float,
-) -> float:
+) -> Optional[float]:
     w_hat = _cross3(u_hat, b_hat)
     b_arr = np.array(b_hat, dtype=np.float64)
     u_arr = np.array(u_hat, dtype=np.float64)
@@ -1997,6 +2085,15 @@ def _compute_buccal_collar_wall(
     s_coord = v_rel @ u_arr
     w_coord = v_rel @ w_arr_vec
 
+    # Translation cancellation and dot products perturb exact plane ties.
+    # Snap only within roundoff, then use the same lower-inclusive half-open
+    # rule in both slices (including at the bottom of the solid).
+    eps = 32.0 * np.finfo(np.float64).eps * max(1.0, world_scale, float(np.max(np.abs(v_rel))))
+    w_coord[np.abs(w_coord) <= eps] = 0.0
+    r_coord[np.abs(r_coord) <= eps] = 0.0
+    query = 0.0 if fixture_type == "bone_level" else -polished_collar_height_mm
+    s_coord[np.abs(s_coord - query) <= eps] = query
+
     segs_pos = _slice_plane_2d_segments(r_coord, s_coord, w_coord, f_bone, strict_gt=True)
     wall_pos = _evaluate_buccal_wall_single_slice(
         segs_pos,
@@ -2005,7 +2102,7 @@ def _compute_buccal_collar_wall(
         polished_collar_height_mm=polished_collar_height_mm,
     )
     # If any vertex sits right on w == 0, evaluate both sides and take conservative min for SE(3) symmetry.
-    if bool(np.any(np.abs(w_coord) <= 1e-11)):
+    if bool(np.any(w_coord == 0.0)):
         segs_neg = _slice_plane_2d_segments(r_coord, s_coord, w_coord, f_bone, strict_gt=False)
         wall_neg = _evaluate_buccal_wall_single_slice(
             segs_neg,
@@ -2013,6 +2110,8 @@ def _compute_buccal_collar_wall(
             fixture_type=fixture_type,
             polished_collar_height_mm=polished_collar_height_mm,
         )
+        if wall_pos is None or wall_neg is None:
+            return None
         return _clean_zero(min(wall_pos, wall_neg))
     return wall_pos
 
@@ -2022,6 +2121,27 @@ def _compute_buccal_collar_wall(
 # =============================================================================
 
 
+def _contact_height(
+    contact: Optional[Tuple[float, float, float]],
+    center: Tuple[float, float, float],
+    frame: Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[np.ndarray, ...]],
+    cej: Optional[Tuple[float, float, float]] = None,
+) -> Optional[float]:
+    """Require bone directly under the contact and a coronal contact above both references."""
+    if contact is None:
+        return None
+    e1, e2, axis, triangles = frame
+    delta = np.subtract(contact, center)
+    mesh = _bone_crest_height_at_xy(*triangles, float(delta @ e1), float(delta @ e2))
+    if mesh is None:
+        return None
+    s_contact = float(delta @ axis)
+    s_cej = mesh if cej is None else float(np.subtract(cej, center) @ axis)
+    if s_contact <= max(mesh, s_cej) + _REVERIFY_ABS_TOL:
+        return None
+    return s_contact - min(mesh, s_cej)
+
+
 def evaluate_papilla_platform_qc(
     fixtures: Sequence[PlatformFixtureSpec],
     *,
@@ -2029,12 +2149,16 @@ def evaluate_papilla_platform_qc(
     bone_faces: Any,
     buccal_dir_lps: Tuple[float, float, float],
     adjacent_teeth: Sequence[AdjacentToothRefSpec] = (),
+    pair_contacts_lps: Optional[Dict[Tuple[str, str], Tuple[float, float, float]]] = None,
     thresholds: CrestalPlatformThresholds,
     case_id: str = "PAP-11",
 ) -> PapillaPlatformQC:
     """Evaluate peri-implant crestal seating, platform-switching, papilla & buccal wall QC.
 
     All thresholds are caller-supplied on ``thresholds`` (zero hardcoded clinical defaults).
+    Supply one contact per unordered site-ID pair in ``pair_contacts_lps`` and one per
+    adjacent tooth. For skew implants the larger of both axial heights is used.
+    Missing evidence leaves spacing available but precludes an overall PASS.
     Returns a self-verifying :class:`PapillaPlatformQC` report with 100% ``SE(3) 1000 mm``
     invariance (``< 1e-11 mm``) and fixture/tooth permutation invariance.
     """
@@ -2074,6 +2198,18 @@ def evaluate_papilla_platform_qc(
     fix_list.sort(key=lambda sp: (_nfc_key(sp.site_id), sp.site_id))
     fix_tuple = tuple(fix_list)
 
+    contacts: Dict[FrozenSet[str], Tuple[float, float, float]] = {}
+    if pair_contacts_lps is not None:
+        if type(pair_contacts_lps) is not dict:
+            raise PapillaPlatformQCError("pair_contacts_lps: EXPECTED_DICT")
+        for key, point in pair_contacts_lps.items():
+            if type(key) is not tuple or len(key) != 2:
+                raise PapillaPlatformQCError("pair_contacts_lps: EXPECTED_SITE_PAIR")
+            pair = frozenset(_nfc_key(_guard_id(k, "site_id")) for k in key)
+            if len(pair) != 2 or not pair <= seen_fix_nfc or pair in contacts:
+                raise PapillaPlatformQCError("pair_contacts_lps: INVALID_OR_DUPLICATE_PAIR")
+            contacts[pair] = _coerce_vec3(point, "pair_contacts_lps")
+
     # Materialize and validate optional adjacent teeth.
     if isinstance(adjacent_teeth, (str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)) or not isinstance(
         adjacent_teeth, _AbcIterable
@@ -2098,12 +2234,30 @@ def evaluate_papilla_platform_qc(
     # Coerce and validate bone mesh arrays (fails closed on bool/NaN/Inf/1e200/10**400).
     v_bone = _coerce_vertices(bone_vertices_lps, "bone_vertices_lps")
     f_bone = _coerce_faces(bone_faces, len(v_bone), "bone_faces")
+    # Snapshot caller-owned arrays before hashing and measuring the same mesh.
+    if type(bone_vertices_lps) is np.ndarray and np.shares_memory(v_bone, bone_vertices_lps):
+        v_bone = v_bone.copy()
+    if type(bone_faces) is np.ndarray and np.shares_memory(f_bone, bone_faces):
+        f_bone = f_bone.copy()
+    mesh_hash = sha256()
+    for arr, dtype in ((v_bone, "<f8"), (f_bone, "<i8")):
+        mesh_hash.update(np.asarray(arr.shape, dtype="<i8").tobytes())
+        mesh_hash.update(np.ascontiguousarray(arr, dtype=dtype))
+
+    def make_report(**fields: Any) -> PapillaPlatformQC:
+        fields.update(
+            frame="CBCT_LPS", units="mm", evidence_tier="ESTIMATED", review_mode="draft_ai",
+            requires_doctor_confirmation=True, phi_free=True, bone_mesh_digest=mesh_hash.hexdigest(),
+        )
+        seal = hmac.new(_PROVENANCE_KEY, _provenance_payload(fields), sha256).hexdigest()
+        return PapillaPlatformQC(**fields, _provenance_seal=seal)
+
     n_bone_v = int(len(v_bone))
     n_bone_f = int(len(f_bone))
 
     topo_ok, v_clean, f_clean = _check_bone_mesh_topology(v_bone, f_bone)
     if not topo_ok or v_clean is None or f_clean is None:
-        return PapillaPlatformQC(
+        return make_report(
             case_id=clean_case_id,
             thresholds=thresholds,
             buccal_dir_lps=b_unit,
@@ -2191,6 +2345,7 @@ def evaluate_papilla_platform_qc(
         buccal_wall = _compute_buccal_collar_wall(
             v_rel,
             f_clean,
+            world_scale=float(np.max(np.abs(p_arr))),
             b_hat=b_hat,
             u_hat=u_ax,
             platform_radius_mm=sp.platform_radius_mm,
@@ -2228,7 +2383,7 @@ def evaluate_papilla_platform_qc(
     per_fixture_tuple = tuple(per_fixture_list)
     all_overlap = all(pf.has_crestal_bone_overlap for pf in per_fixture_tuple)
     if not all_overlap:
-        return PapillaPlatformQC(
+        return make_report(
             case_id=clean_case_id,
             thresholds=thresholds,
             buccal_dir_lps=b_unit,
@@ -2262,6 +2417,10 @@ def evaluate_papilla_platform_qc(
     min_pair_thr = th["min_implant_to_implant_crestal_mm"]
     min_pair_edge: Optional[float] = None
     any_pair_fail = False
+    max_papilla_h: Optional[float] = None
+    any_papilla_fail = False
+    missing_papilla = False
+    max_pap_thr = th["max_contact_to_bone_crest_papilla_mm"]
     for i in range(n_fix):
         for j in range(i + 1, n_fix):
             c2c = _compute_pair_horizontal_distance(
@@ -2276,13 +2435,30 @@ def evaluate_papilla_platform_qc(
                 any_pair_fail = True
             if min_pair_edge is None or edge < min_pair_edge:
                 min_pair_edge = edge
+            pair = frozenset((_nfc_key(fix_tuple[i].site_id), _nfc_key(fix_tuple[j].site_id)))
+            contact = contacts.get(pair)
+            h_a = _contact_height(contact, fix_tuple[i].platform_center_lps, fix_frames[i])
+            h_b = _contact_height(contact, fix_tuple[j].platform_center_lps, fix_frames[j])
+            height = None if h_a is None or h_b is None else max(h_a, h_b)
+            if height is None:
+                missing_papilla = True
+                pair_pap_ok = None
+            else:
+                pair_pap_ok = height <= max_pap_thr + _boundary_tol(max_pap_thr)
+                any_papilla_fail |= not pair_pap_ok
+                if max_papilla_h is None or height > max_papilla_h:
+                    max_papilla_h = height
             pair_list.append(
                 InterImplantSpacingMeasurement(
                     site_id_a=fix_tuple[i].site_id,
                     site_id_b=fix_tuple[j].site_id,
                     center_to_center_horizontal_mm=c2c,
                     edge_to_edge_crestal_mm=edge,
-                    passed=p_ok,
+                    spacing_passed=p_ok,
+                    contact_point_lps=contact,
+                    contact_to_bone_crest_mm=height,
+                    papilla_height_passed=pair_pap_ok,
+                    passed=p_ok and pair_pap_ok is True,
                 )
             )
 
@@ -2304,15 +2480,10 @@ def evaluate_papilla_platform_qc(
 
     tmeas_list: List[ImplantToToothPapillaMeasurement] = []
     min_tooth_thr = th["min_implant_to_tooth_crestal_mm"]
-    max_pap_thr = th["max_contact_to_bone_crest_papilla_mm"]
     min_tooth_edge: Optional[float] = None
-    max_papilla_h: Optional[float] = None
     any_tooth_spacing_fail = False
-    any_papilla_fail = False
 
     for f_idx, sp in enumerate(fix_tuple):
-        e1, e2, u_arr, up_pack = fix_frames[f_idx]
-        p_fix = sp.platform_center_lps
         for t_idx, td in enumerate(tooth_tuple):
             edge = edge_matrix[t_idx][f_idx]
             sp_ok = edge >= min_tooth_thr - _boundary_tol(min_tooth_thr)
@@ -2324,41 +2495,12 @@ def evaluate_papilla_platform_qc(
             is_nearest = abs(edge - tooth_min_edge[t_idx]) <= _REVERIFY_ABS_TOL
             c2b: Optional[float] = None
             pap_ok: Optional[bool] = None
-            if td.contact_point_lps is not None and is_nearest:
-                dc_vec = np.array(
-                    [
-                        td.contact_point_lps[0] - p_fix[0],
-                        td.contact_point_lps[1] - p_fix[1],
-                        td.contact_point_lps[2] - p_fix[2],
-                    ],
-                    dtype=np.float64,
+            if is_nearest:
+                c2b = _contact_height(
+                    td.contact_point_lps, sp.platform_center_lps, fix_frames[f_idx], td.cej_crest_point_lps
                 )
-                dcej_vec = np.array(
-                    [
-                        td.cej_crest_point_lps[0] - p_fix[0],
-                        td.cej_crest_point_lps[1] - p_fix[1],
-                        td.cej_crest_point_lps[2] - p_fix[2],
-                    ],
-                    dtype=np.float64,
-                )
-                cx = float(dc_vec @ e1)
-                cy = float(dc_vec @ e2)
-                s_contact = float(dc_vec @ u_arr)
-                s_cej = float(dcej_vec @ u_arr)
-                s_mesh = _bone_crest_height_at_xy(
-                    up_pack[0],
-                    up_pack[1],
-                    up_pack[2],
-                    up_pack[3],
-                    up_pack[4],
-                    up_pack[5],
-                    up_pack[6],
-                    up_pack[7],
-                    cx,
-                    cy,
-                )
-                s_crest_interprox = min(s_mesh, s_cej) if s_mesh is not None else s_cej
-                c2b = _clean_zero(s_contact - s_crest_interprox)
+                missing_papilla |= c2b is None
+            if c2b is not None:
                 pap_ok = c2b <= max_pap_thr + _boundary_tol(max_pap_thr)
                 if not pap_ok:
                     any_papilla_fail = True
@@ -2390,7 +2532,8 @@ def evaluate_papilla_platform_qc(
         else None
     )
     min_ps_off: Optional[float] = min(pf.platform_switch_offset_mm for pf in bl_rows) if bl_rows else None
-    min_buccal: float = min(pf.buccal_collar_wall_mm for pf in per_fixture_tuple if pf.buccal_collar_wall_mm is not None)
+    walls = [pf.buccal_collar_wall_mm for pf in per_fixture_tuple if pf.buccal_collar_wall_mm is not None]
+    min_buccal = min(walls) if len(walls) == n_fix else None
 
     reason_set: set[str] = set()
     for pf in per_fixture_tuple:
@@ -2399,13 +2542,15 @@ def evaluate_papilla_platform_qc(
         reason_set.add("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION")
     if any_tooth_spacing_fail:
         reason_set.add("IMPLANT_TO_TOOTH_SPACING_VIOLATION")
+    if missing_papilla:
+        reason_set.add("PAPILLA_EVIDENCE_UNAVAILABLE")
     if any_papilla_fail:
         reason_set.add("PAPILLA_CONTACT_TO_CREST_EXCEEDED")
     reasons_tuple = tuple(r for r in PAPILLA_PLATFORM_FAILURE_REASONS if r in reason_set)
     passed = len(reasons_tuple) == 0
-    status = "PASS" if passed else "FAIL"
+    status = _overall_status(reasons_tuple)
 
-    return PapillaPlatformQC(
+    return make_report(
         case_id=clean_case_id,
         thresholds=thresholds,
         buccal_dir_lps=b_unit,

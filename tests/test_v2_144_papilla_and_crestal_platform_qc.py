@@ -295,6 +295,7 @@ def test_01_analytical_bone_level_pass_with_tarnow_spacing_papilla_and_buccal_wa
         bone_faces=f_bone,
         buccal_dir_lps=(1.0, 0.0, 0.0),
         adjacent_teeth=[tooth_44],
+        pair_contacts_lps={("IMP-45", "IMP-46"): (0.0, 0.0, 4.0)},
         thresholds=thr,
         case_id="PAP-45-46",
     )
@@ -503,7 +504,7 @@ def test_05_inter_implant_crowding_tooth_spacing_papilla_height_and_buccal_wall_
         [f1, f2], bone_vertices_lps=v_bone, bone_faces=f_bone, buccal_dir_lps=(1.0, 0.0, 0.0), thresholds=thr
     )
     assert qc_crowd.status == "FAIL"
-    assert qc_crowd.failure_reasons == ("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION",)
+    assert qc_crowd.failure_reasons == ("INTER_IMPLANT_CRESTAL_SPACING_VIOLATION", "PAPILLA_EVIDENCE_UNAVAILABLE")
     assert qc_crowd.min_inter_implant_crestal_mm == pytest.approx(2.8, abs=1e-12)
 
     # B) Crowded tooth-to-implant spacing (horizontal edge = 3.2 - 2.0 = 1.2 < 1.5 FAIL!).
@@ -517,7 +518,7 @@ def test_05_inter_implant_crowding_tooth_spacing_papilla_height_and_buccal_wall_
         thresholds=thr,
     )
     assert qc_tooth.status == "FAIL"
-    assert qc_tooth.failure_reasons == ("IMPLANT_TO_TOOTH_SPACING_VIOLATION",)
+    assert qc_tooth.failure_reasons == ("IMPLANT_TO_TOOTH_SPACING_VIOLATION", "PAPILLA_EVIDENCE_UNAVAILABLE")
     assert qc_tooth.min_implant_to_tooth_crestal_mm == pytest.approx(1.2, abs=1e-12)
     assert qc_tooth.max_contact_to_bone_crest_papilla_mm is None
 
@@ -549,7 +550,7 @@ def test_05_inter_implant_crowding_tooth_spacing_papilla_height_and_buccal_wall_
     assert qc_loss.failure_reasons == ("PAPILLA_CONTACT_TO_CREST_EXCEEDED",)
     assert qc_loss.max_contact_to_bone_crest_papilla_mm == pytest.approx(6.0, abs=1e-12)
 
-    # D) Thin buccal collar wall (x_max = 3.1, R = 2.0 -> 1.1 < 2.0 FAIL) and buccal dehiscence (x_max = 1.5 -> -0.5 FAIL).
+    # D) Thin buccal collar wall (x_max = 3.1, R = 2.0 -> 1.1 < 2.0 FAIL) and incomplete rim (x_max = 1.5).
     v_thin, f_thin = _closed_box_mesh(-6.0, 3.1, -10.0, 10.0, -12.0, 0.0)
     qc_thin = evaluate_papilla_platform_qc(
         [f1], bone_vertices_lps=v_thin, bone_faces=f_thin, buccal_dir_lps=(1.0, 0.0, 0.0), thresholds=thr
@@ -562,9 +563,9 @@ def test_05_inter_implant_crowding_tooth_spacing_papilla_height_and_buccal_wall_
     qc_deh = evaluate_papilla_platform_qc(
         [f1], bone_vertices_lps=v_deh, bone_faces=f_deh, buccal_dir_lps=(1.0, 0.0, 0.0), thresholds=thr
     )
-    assert qc_deh.status == "FAIL"
-    assert qc_deh.failure_reasons == ("BUCCAL_COLLAR_WALL_TOO_THIN",)
-    assert qc_deh.min_buccal_collar_wall_mm == pytest.approx(-0.5, abs=1e-12)
+    assert qc_deh.status == "UNKNOWN"
+    assert qc_deh.failure_reasons == ("NO_CRESTAL_BONE_OVERLAP",)
+    assert qc_deh.min_buccal_collar_wall_mm is None
 
 
 # =============================================================================
@@ -664,6 +665,7 @@ def test_07_se3_1000mm_16x_invariance_and_permutation_invariance() -> None:
         bone_faces=f_bone,
         buccal_dir_lps=b_dir,
         adjacent_teeth=[tooth_m, tooth_d],
+        pair_contacts_lps={("IMP-B", "IMP-A"): (0.0, 0.0, 4.0)},
         thresholds=thr,
         case_id="SE3-REF",
     )
@@ -676,6 +678,7 @@ def test_07_se3_1000mm_16x_invariance_and_permutation_invariance() -> None:
         bone_faces=f_bone,
         buccal_dir_lps=b_dir,
         adjacent_teeth=[tooth_d, tooth_m],
+        pair_contacts_lps={("IMP-A", "IMP-B"): (0.0, 0.0, 4.0)},
         thresholds=thr,
         case_id="SE3-REF",
     )
@@ -715,6 +718,7 @@ def test_07_se3_1000mm_16x_invariance_and_permutation_invariance() -> None:
             bone_faces=f_bone,
             buccal_dir_lps=_apply_se3_dir(b_dir, rot),
             adjacent_teeth=t_list_t,
+            pair_contacts_lps={("IMP-B", "IMP-A"): _apply_se3_pt((0.0, 0.0, 4.0), rot, t)},
             thresholds=thr,
             case_id="SE3-REF",
         )
@@ -770,6 +774,7 @@ def test_08_exact_boundary_threshold_stability_under_se3_1000mm() -> None:
                     _apply_se3_pt(tooth.contact_point_lps, rot, t),  # type: ignore[arg-type]
                 )
             ],
+            pair_contacts_lps={("B-1", "B-2"): _apply_se3_pt((0.0, 0.0, 5.0), rot, t)},
             thresholds=thr_exact,
         )
         assert qc.status == "PASS"
@@ -784,6 +789,7 @@ def test_08_exact_boundary_threshold_stability_under_se3_1000mm() -> None:
         bone_faces=f_bone,
         buccal_dir_lps=(1.0, 0.0, 0.0),
         adjacent_teeth=[tooth],
+        pair_contacts_lps={("B-1", "B-2"): (0.0, 0.0, 5.0)},
         thresholds=thr_tighter,
     )
     assert qc_fail.status == "FAIL"
@@ -1097,7 +1103,7 @@ def test_13_clean_technical_and_vietnamese_allowlist_pass(clean_label: str) -> N
 
 def test_14_review_graph_100_percent_immutable_and_closed_enum() -> None:
     assert FAILURE_REASONS == PAPILLA_PLATFORM_FAILURE_REASONS
-    assert len(PAPILLA_PLATFORM_FAILURE_REASONS) == 10
+    assert len(PAPILLA_PLATFORM_FAILURE_REASONS) == 12
 
     rg = ReviewGraph()
     rg.add(Artifact("cbct", "volume", version=1, state="draft_ai"))
@@ -1346,3 +1352,263 @@ def test_15_real_lower_and_real_upper_smoke_se3_and_review_graph_immutable(
     assert diag["review_graph_mutated"] is False
     assert _snapshot_review_graph(rg) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# R2 independent audit reproductions, in CBCT_LPS mm.
+def _audit_fixture() -> PlatformFixtureSpec:
+    return PlatformFixtureSpec("IMP-1", "bone_level", (0, 0, -1), (0, 0, 1), 2., 1.5)
+
+
+def _audit_box(*, fixtures=None, teeth=(), xmin=-6., bottom=-12., wall=2., **kwargs):
+    v, f = _closed_box_mesh(xmin, 6., -15., 15., bottom, 0.)
+    return evaluate_papilla_platform_qc(
+        (_audit_fixture(),) if fixtures is None else fixtures,
+        bone_vertices_lps=v, bone_faces=f, buccal_dir_lps=(1, 0, 0), adjacent_teeth=teeth,
+        thresholds=_default_thresholds(min_buccal_collar_wall_mm=wall), **kwargs,
+    )
+
+
+def _audit_tooth(contact, z=0.):
+    return AdjacentToothRefSpec("T-45", (0, 5, z), (0, 5, -1), contact)
+
+
+def test_r2_graph_exact_storage_and_owner():
+    qc = _audit_box()
+    graph = ReviewGraph()
+    assert not papilla_platform_diagnostics(qc)["review_graph_attached"]
+    assert papilla_platform_diagnostics(qc, review_graph=graph)["review_graph_attached"]
+    graph.add(Artifact("abc", "volume"))
+    for valid in (graph, deepcopy(graph)):
+        before = _snapshot_review_graph(valid)
+        assert papilla_platform_diagnostics(qc, review_graph=valid)["review_graph_mutated"] is False
+        assert _snapshot_review_graph(valid) == before
+        assert valid.log._owner is valid
+
+    class SubGraph(ReviewGraph):
+        pass
+
+    with pytest.raises(PapillaPlatformStepError):
+        papilla_platform_diagnostics(qc, review_graph=SubGraph())
+    for corrupt in (
+        lambda g: vars(g).pop("_graph_nonce"),
+        lambda g: vars(g).update(extra=True),
+        lambda g: vars(g).update(_log_entries=[]),
+        lambda g: vars(g).update(_events=()),
+        lambda g: vars(g).update(_log_entries=graph.log),
+        lambda g: vars(g.log).pop("_owner"),
+    ):
+        broken = deepcopy(graph)
+        corrupt(broken)
+        with pytest.raises(PapillaPlatformStepError):
+            papilla_platform_diagnostics(qc, review_graph=broken)
+
+
+def test_r2_graph_zero_descriptor_or_key_callbacks(monkeypatch):
+    qc = _audit_box()
+    graph = ReviewGraph()
+    graph.add(Artifact("abc", "volume"))
+    calls = []
+
+    def trap(obj):
+        calls.append("descriptor")
+        return []
+
+    for cls, name, replacement in (
+        (ReviewGraph, "log", property(trap)), (ReviewGraph, "log", []),
+        (ReviewGraph, "a", property(trap)), (ReviewGraph, "_log_entries", property(trap)),
+        (type(graph.log), "_owner", property(trap)), (type(graph.log), "__len__", trap),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, replacement, raising=False)
+            with pytest.raises(PapillaPlatformStepError):
+                papilla_platform_diagnostics(qc, review_graph=graph)
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        with pytest.raises(PapillaPlatformStepError):
+            papilla_platform_diagnostics(qc, review_graph=graph)
+
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            calls.append("equality")
+            return str.__eq__(self, other)
+
+    assert calls == []
+    for slot, name in (("graph", "a"), ("arts", "abc"), ("log", "_owner")):
+        broken = deepcopy(graph)
+        store = {"graph": vars(broken), "arts": broken.a, "log": vars(broken.log)}[slot]
+        store[Key(name)] = store.pop(name)
+        # CPython split instance dicts can compare the key during insertion.
+        before = list(calls)
+        with pytest.raises(PapillaPlatformStepError):
+            papilla_platform_diagnostics(qc, review_graph=broken)
+        assert calls == before
+    assert list(graph.a) == ["abc"]
+
+
+@pytest.mark.parametrize("label", [
+    "sitehu", "sitehu_850", "sitehu=850", "R46sitehu850", "d1bone", "d2bone", "d3bone", "d4bone", "d5bone",
+])
+def test_r2_local_f06_zero_echo_all_entries(label, monkeypatch):
+    for construct in (
+        lambda: dataclasses.replace(_audit_fixture(), site_id=label),
+        lambda: dataclasses.replace(_audit_tooth(None), tooth_id=label),
+        lambda: _audit_box(case_id=label),
+    ):
+        with pytest.raises(PapillaPlatformQCError) as err:
+            construct()
+        _assert_zero_echo(str(err.value), label, ("850",))
+    qc = _audit_box(teeth=[_audit_tooth((0, 4, 4))])
+    monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
+    with pytest.raises(PapillaPlatformStepError) as err:
+        papilla_platform_diagnostics(qc, case_tag=label)
+    _assert_zero_echo(str(err.value), label, ("850",))
+    for field in ("case_id", "site_id", "tooth_id"):
+        forged = deepcopy(qc)
+        obj = {"case_id": forged, "site_id": forged.fixtures[0], "tooth_id": forged.adjacent_teeth[0]}[field]
+        object.__setattr__(obj, field, label)
+        with pytest.raises(PapillaPlatformStepError) as err:
+            papilla_platform_diagnostics(forged)
+        _assert_zero_echo(str(err.value), label, ("850",))
+
+
+@pytest.mark.parametrize("xmin", [-1., -1.99999])
+def test_r2_partial_rim_even_small_uncovered_arc(xmin):
+    qc = _audit_box(xmin=xmin)
+    assert not qc.has_crestal_bone_overlap and not qc.passed
+    assert qc.min_bone_level_sink_mm is qc.max_bone_level_sink_mm is None
+    assert qc.status == papilla_platform_diagnostics(qc)["status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("distance", [1000., 5000.])
+def test_r2_coplanar_lower_face_rigid_poses(distance):
+    v, f = _closed_box_mesh(-6., 6., -15., 15., -1., 0.)
+    ref = _audit_box(bottom=-1.)
+    assert ref.status == "PASS" and ref.min_buccal_collar_wall_mm == 4.
+    for seed in range(16):
+        rot, offset = _se3_transform(seed, distance)
+        fixture = dataclasses.replace(
+            _audit_fixture(), platform_center_lps=_apply_se3_pt((0, 0, -1), rot, offset),
+            axis_apical_to_coronal_lps=rot[:, 2],
+        )
+        qc = evaluate_papilla_platform_qc(
+            [fixture], bone_vertices_lps=v @ rot.T + offset, bone_faces=f,
+            buccal_dir_lps=rot[:, 0], thresholds=_default_thresholds(),
+        )
+        assert qc.status == papilla_platform_diagnostics(qc)["status"] == ref.status
+        assert abs(qc.min_buccal_collar_wall_mm - 4.) < 1e-11
+
+
+def test_r2_no_wall_zero_minimum_is_not_evidence():
+    qc = _audit_box(bottom=-0.5, wall=0.)
+    assert qc.status == "UNKNOWN" and not qc.passed and not qc.per_fixture[0].passed
+    assert qc.min_buccal_collar_wall_mm is qc.per_fixture[0].buccal_collar_wall_mm is None
+    diag = papilla_platform_diagnostics(qc)
+    assert diag["metrics"]["min_buccal_collar_wall_mm"] is None and not diag["passed"]
+    assert qc.failure_reasons == ("BUCCAL_COLLAR_WALL_UNAVAILABLE",)
+
+
+@pytest.mark.parametrize(("point", "height", "status"), [
+    (None, None, "UNKNOWN"), ((0, 16, 4), None, "UNKNOWN"), ((0, 4, -6), None, "UNKNOWN"),
+    ((0, 4, 5), 5., "PASS"), ((0, 4, 6), 6., "FAIL"),
+])
+def test_r2_pair_height_and_spacing_are_independent(point, height, status):
+    first = _audit_fixture()
+    second = dataclasses.replace(first, site_id="IMP-2", platform_center_lps=(0, 8, -1))
+    contacts = None if point is None else {("IMP-2", "IMP-1"): point}
+    qc = _audit_box(fixtures=(first, second), pair_contacts_lps=contacts)
+    diag = papilla_platform_diagnostics(qc)
+    assert diag["status"] == qc.status == status
+    pair, = qc.inter_implant_spacings
+    assert pair.edge_to_edge_crestal_mm == 4. and pair.spacing_passed
+    assert pair.passed is qc.passed is (status == "PASS")
+    assert pair.contact_to_bone_crest_mm == qc.max_contact_to_bone_crest_papilla_mm == height
+    assert diag["inter_implant_spacings"][0]["papilla_height_passed"] is (
+        None if height is None else height <= 5.
+    )
+
+
+@pytest.mark.parametrize(("point", "cej"), [
+    (None, 0.), ((0, 16, 4), 0.), ((0, 4, -6), 0.), ((0, 4, 1), 2.), ((0, 4, -1), -2.),
+])
+def test_r2_missing_unsupported_or_inverted_tooth_contact(point, cej):
+    qc = _audit_box(teeth=[_audit_tooth(point, cej)])
+    assert qc.status == papilla_platform_diagnostics(qc)["status"] == "UNKNOWN"
+    tooth, = qc.implant_to_tooth_measurements
+    assert tooth.spacing_passed and tooth.papilla_height_passed is None
+    assert tooth.contact_to_bone_crest_mm is qc.max_contact_to_bone_crest_papilla_mm is None
+
+
+def test_r2_coordinated_forgery_rejected_independently(monkeypatch):
+    qc = _audit_box(teeth=[_audit_tooth((0, 4, 6), 2.)])
+    assert qc.status == "FAIL" and qc.max_contact_to_bone_crest_papilla_mm == 6.
+    row = dataclasses.replace(qc.implant_to_tooth_measurements[0],
+                              contact_to_bone_crest_mm=4., papilla_height_passed=True)
+    changes = dict(implant_to_tooth_measurements=(row,), max_contact_to_bone_crest_papilla_mm=4.,
+                   failure_reasons=(), passed=True, status="PASS")
+    with pytest.raises(PapillaPlatformQCError, match="PROVENANCE"):
+        dataclasses.replace(qc, **changes)
+    forged = deepcopy(qc)
+    vars(forged).update(changes)
+    with pytest.raises(PapillaPlatformQCError, match="PROVENANCE"):
+        forged.validate()
+    other = _audit_box(bottom=-10., teeth=qc.adjacent_teeth)
+    assert qc.bone_mesh_digest != other.bone_mesh_digest
+    with pytest.raises(PapillaPlatformQCError, match="PROVENANCE"):
+        dataclasses.replace(qc, bone_mesh_digest=other.bone_mesh_digest)
+    monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
+    with pytest.raises(PapillaPlatformStepError, match="PROVENANCE"):
+        papilla_platform_diagnostics(forged)
+    assert papilla_platform_diagnostics(deepcopy(qc))["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(("field", "count"), [("n_bone_vertices", 3), ("n_bone_faces", 1), ("n_bone_faces", 3)])
+def test_r2_closed_mesh_minimum_counts(field, count, monkeypatch):
+    qc = _audit_box()
+    object.__setattr__(qc, field, count)
+    with pytest.raises(PapillaPlatformQCError, match=field):
+        qc.validate()
+    monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
+    with pytest.raises(PapillaPlatformStepError, match=field):
+        papilla_platform_diagnostics(qc)
+
+
+def test_r2_skew_pair_uses_larger_height_even_when_tooth_is_shorter():
+    first = _audit_fixture()
+    second = dataclasses.replace(
+        first, site_id="IMP-2", platform_center_lps=(0, 8, -1), axis_apical_to_coronal_lps=(0.2, 0, 1),
+    )
+    # At z=4.95 the vertical projection passes. The second ray travels
+    # 4.95 / cos(atan(0.2)) to reach z=0, which exceeds the 5 mm limit.
+    qc = _audit_box(
+        fixtures=(second, first),
+        teeth=[AdjacentToothRefSpec("T-45", (0, -5, 0), (0, -5, -1), (0, -4, 3))],
+        pair_contacts_lps={("IMP-1", "IMP-2"): (0, 4, 4.95)},
+    )
+    assert qc.failure_reasons == ("PAPILLA_CONTACT_TO_CREST_EXCEEDED",)
+    assert qc.max_contact_to_bone_crest_papilla_mm == pytest.approx(4.95 * math.sqrt(1.04), abs=1e-12)
+    assert papilla_platform_diagnostics(qc)["status"] == "FAIL"
+
+
+def test_r2_pair_keys_and_coordinates_validated():
+    first = _audit_fixture()
+    second = dataclasses.replace(first, site_id="IMP-2", platform_center_lps=(0, 8, -1))
+    point = (0, 4, 4)
+    for contacts in (
+        {("IMP-1", "IMP-2"): point, ("IMP-2", "IMP-1"): point},
+        {("IMP-1", "IMP-1"): point}, {("IMP-1", "IMP-3"): point},
+        {("IMP-1", "IMP-2"): (0, 4, float("nan"))}, {("IMP-1", "IMP-2"): (0, False, 4)},
+    ):
+        with pytest.raises(PapillaPlatformQCError):
+            _audit_box(fixtures=(first, second), pair_contacts_lps=contacts)
+
+
+def test_r2_pair_cannot_borrow_tooth_height():
+    first = _audit_fixture()
+    second = dataclasses.replace(first, site_id="IMP-2", platform_center_lps=(0, 8, -1))
+    tooth = AdjacentToothRefSpec("T-45", (0, -5, 0), (0, -5, -1), (0, -4, 4))
+    qc = _audit_box(fixtures=(first, second), teeth=[tooth])
+    assert qc.max_contact_to_bone_crest_papilla_mm == 4.
+    assert qc.inter_implant_spacings[0].papilla_height_passed is None
+    assert qc.status == papilla_platform_diagnostics(qc)["status"] == "UNKNOWN"
