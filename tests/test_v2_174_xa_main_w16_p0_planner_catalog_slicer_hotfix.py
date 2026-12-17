@@ -2036,3 +2036,305 @@ def test_audit_v2174r_p3_1_ios_close_step_rejects_ambiguous_duplicate_mesh_names
         recovered = st.cad_mesh_for(bundle, "ios")
         assert recovered is not None
         assert float(np.linalg.norm(v2[0] - recovered.vertices_lps[0])) == pytest.approx(0.0, abs=1e-9)
+
+
+# =============================================================================
+# 11. AUDIT_V2174R2 Final Polish Closure (3 P2 · 1 P3 across 9/9 SE(3) Poses)
+# =============================================================================
+
+
+def test_audit_v2174r2_p2_1_plain_body_default_drill_requires_envelope_provenance() -> None:
+    """AUDIT_V2174R2 P2-1: Plain Ø4 L10 default drill (== body Ø4) MUST require drill_mask_envelope_diameter_mm."""
+    plan = ImplantPlan("standard", 4.0, 10.0, (10.0, 10.0, 5.0), (0.0, 0.0, 1.0), "none", None, "R")
+    vol = _make_volume()
+    lm = _line_mask(vol, 11.75, 17.5)
+    path = CanalPath([(10.0, 5.0, 24.0), (10.0, 15.0, 24.0)], 0.25)
+
+    def _sc(d: float | None) -> SafetyLinkConfig:
+        return SafetyLinkConfig(
+            canal=CanalSafetyConfig(path, DrillSafetyConfig(SleeveSpec(9.0, 10.0, 5.0, 2.0), DrillKitSpec(3.0), d))
+        )
+
+    def _drill(d: float | None) -> dict[str, Any]:
+        s = _sc(d)
+        return build_candidate(
+            "q",
+            plan,
+            vol,
+            {"mandibular_canal": lm},
+            metric_names=("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal") + s.enabled_metric_names(),
+            config=AdapterMeasurementConfig(0.0, 1.0, (1.0, 0.0, 0.0), (0.0, 5.0, 10.0)),
+            safety=s,
+        ).metrics
+
+    m2 = _drill(2.0)
+    m4 = _drill(None)
+    assert m2["clearance_canal_min_effective_mm"] == pytest.approx(0.247, abs=1e-3)
+    assert m2["collision_drill_canal"] is False
+    assert tuple(m4[k] for k in DRILL_METRICS + COMBINED_METRICS) == (0.0, 0.0, True, 0.0)
+
+    replayed_m2 = dict(
+        error_budget_mm=0.0,
+        mask_canal_supplied=True,
+        mask_canal_mm=m2["clearance_canal_mm"],
+        mask_canal_effective_mm=m2["clearance_canal_effective_mm"],
+        mask_canal_collision=m2["collision_canal"],
+        drill_mask_canal_supplied=True,
+        drill_mask_canal_mm=m2["clearance_drill_canal_mm"],
+        drill_mask_canal_effective_mm=m2["clearance_drill_canal_effective_mm"],
+        drill_mask_canal_collision=m2["collision_drill_canal"],
+    )
+    # Omitting diameter provenance on default Ø4 (== body Ø4) MUST raise SafetyLinkError (no exemption!)
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(plan, _sc(None), **replayed_m2)
+    # Stating the stale Ø2 diameter against default Ø4 MUST raise SafetyLinkError
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(plan, _sc(None), drill_mask_envelope_diameter_mm=2.0, **replayed_m2)
+    # Also raises when mask_canal_supplied=False and external drill_mask_canal_supplied=True omits provenance
+    with pytest.raises(SafetyLinkError, match="drill_mask_envelope_diameter_mm"):
+        measure_safety(
+            plan,
+            _sc(None),
+            error_budget_mm=0.0,
+            drill_mask_canal_supplied=True,
+            drill_mask_canal_mm=m2["clearance_drill_canal_mm"],
+            drill_mask_canal_effective_mm=m2["clearance_drill_canal_effective_mm"],
+            drill_mask_canal_collision=m2["collision_drill_canal"],
+        )
+    # Supplying matching measured diameter provenance (4.0) with Ø4 measurements succeeds cleanly
+    sm_ok = measure_safety(
+        plan,
+        _sc(None),
+        error_budget_mm=0.0,
+        mask_canal_supplied=True,
+        mask_canal_mm=m4["clearance_canal_mm"],
+        mask_canal_effective_mm=m4["clearance_canal_effective_mm"],
+        mask_canal_collision=m4["collision_canal"],
+        drill_mask_canal_supplied=True,
+        drill_mask_canal_mm=m4["clearance_drill_canal_mm"],
+        drill_mask_canal_effective_mm=m4["clearance_drill_canal_effective_mm"],
+        drill_mask_canal_collision=m4["collision_drill_canal"],
+        drill_mask_envelope_diameter_mm=4.0,
+    )
+    assert tuple(sm_ok.metrics[k] for k in DRILL_METRICS + COMBINED_METRICS) == (0.0, 0.0, True, 0.0)
+
+
+def test_audit_v2174r2_p2_2_truncated_sinus_preserves_witnessed_collar_hit_on_adapter_replay_9_poses() -> None:
+    """AUDIT_V2174R2 P2-2: V2-168 truncated sinus fixture preserves witnessed collar hit (0, True) & no-hit (None, None) in planner & adapter across 9/9 poses."""
+    it = CatalogItem(
+        "M",
+        "X",
+        "COL_SIN",
+        4.0,
+        10.0,
+        "standard",
+        "P",
+        apex_diameter_mm=3.0,
+        platform_diameter_mm=8.0,
+        collar_height_mm=2.0,
+    )
+    sinus_keys = ("clearance_sinus_mm", "clearance_sinus_effective_mm", "collision_sinus")
+
+    for pose_idx, rot, trans in _se3_poses_1000mm():
+        pt = lambda x, y, z: tuple((rot @ np.array([x, y, z], dtype=np.float64) + trans).tolist())
+        aff = np.eye(4, dtype=np.float64)
+        aff[:3, :3] = 0.5 * rot
+        aff[:3, 3] = trans
+        vol = _make_volume(aff, shape_kji=(41, 41, 41))
+        bone = LabelMap(np.ones(vol.data.shape, dtype=bool), aff)
+        entry = pt(10.0, 10.0, 5.0)
+        axis = tuple(rot[:, 2].tolist())
+        bl = tuple(rot[:, 0].tolist())
+        cfg = AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0))
+
+        def _check_case(sinus_arr: np.ndarray, expect_val: float | None, expect_col: bool | None) -> None:
+            sinus_lm = LabelMap(sinus_arr, aff)
+            inp = PlannerInput(
+                case_ref=f"trunc-sinus-r2-{pose_idx}",
+                volume=vol,
+                masks=AnatomyMasks(bone=bone, maxillary_sinus=sinus_lm),
+                prosthetic=ProstheticTarget(16, entry, axis, bl),
+                catalog=(it,),
+                catalog_meta=CatalogMetadata("T", "1", SYNTH_REVIEWER, "synth"),
+                config=PlannerConfig(
+                    SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), 2),
+                    MeasurementConfig("1", SYNTH_REVIEWER, 1.0, 0.0),
+                ),
+            )
+            pc = plan_with_diagnostics(inp).candidates[0]
+            ac = build_candidate(
+                "replay",
+                ImplantPlan.from_dict(pc.plan.to_dict()),
+                vol,
+                {"bone": bone, "maxillary_sinus": sinus_lm},
+                metric_names=sinus_keys,
+                config=cfg,
+            )
+            for cand in (pc, ac):
+                if expect_val is None:
+                    assert cand.metrics["clearance_sinus_mm"] is None, pose_idx
+                    assert cand.metrics["clearance_sinus_effective_mm"] is None, pose_idx
+                    assert cand.metrics["collision_sinus"] is None, pose_idx
+                else:
+                    assert cand.metrics["clearance_sinus_mm"] == pytest.approx(expect_val, abs=1e-9), pose_idx
+                    assert cand.metrics["clearance_sinus_effective_mm"] == pytest.approx(expect_val, abs=1e-9), pose_idx
+                    assert cand.metrics["collision_sinus"] is expect_col, pose_idx
+
+        # 1. Collar-only hit ([0,0,0] triggers truncation; [11,20,26] = (13,10,5.5) radius 3 inside 3.5 mm collar)
+        sinus_collar = np.zeros(vol.data.shape, dtype=bool)
+        sinus_collar[0, 0, 0] = True
+        sinus_collar[11, 20, 26] = True
+        _check_case(sinus_collar, 0.0, True)
+
+        # 2. Body hit ([0,0,0] + [20,20,20])
+        sinus_body = np.zeros(vol.data.shape, dtype=bool)
+        sinus_body[0, 0, 0] = True
+        sinus_body[20, 20, 20] = True
+        _check_case(sinus_body, 0.0, True)
+
+        # 3. No-hit control ([0,0,0] only) -> fail closed (None, None)
+        sinus_none = np.zeros(vol.data.shape, dtype=bool)
+        sinus_none[0, 0, 0] = True
+        _check_case(sinus_none, None, None)
+
+        # 4. Non-zero error_budget_mm + adapter-only kwargs on collar hit (pose 0 & 8)
+        if pose_idx in (0, 8):
+            bare = ImplantPlan("standard", 4.0, 10.0, entry, axis, "none", None, "COL_SIN")
+            ac_eb = build_candidate(
+                "eb",
+                bare,
+                vol,
+                {"bone": bone, "maxillary_sinus": LabelMap(sinus_collar, aff)},
+                metric_names=sinus_keys,
+                config=AdapterMeasurementConfig(0.1234, 1.0, bl, (0.0, 5.0, 10.0)),
+                platform_diameter_mm=8.0,
+                collar_height_mm=2.0,
+                apex_diameter_mm=3.0,
+            )
+            assert ac_eb.metrics["clearance_sinus_mm"] == pytest.approx(0.0, abs=1e-9)
+            assert ac_eb.metrics["clearance_sinus_effective_mm"] == pytest.approx(-0.1234, abs=1e-12)
+            assert ac_eb.metrics["collision_sinus"] is True
+
+
+def test_audit_v2174r2_p2_3_continuous_azimuth_eliminates_ring_discontinuity_across_s2_9_poses() -> None:
+    """AUDIT_V2174R2 P2-3: Local axis (sqrt(1-1e-6), 0, 0.001) + all boundary/diagonal S^2 axes are 9/9 pose-invariant in planner & adapter."""
+    k_canal = "clearance_canal_mm"
+    cat = CatalogItem("M", "X", "R", 4.0, 10.0, "standard", "P")
+    rules = [Constraint("canal", k_canal, ">=", 0.392, source="fixture")]
+
+    test_axes = (
+        ("yz2=1e-6_exact", np.array([math.sqrt(1.0 - 1e-6), 0.0, 0.001], dtype=np.float64), 0.39, 0),
+        ("yz2=1e-6_neg", np.array([-math.sqrt(1.0 - 1e-6), 0.0, 0.001], dtype=np.float64), 0.39, 0),
+        ("yz2=1e-6_diag", np.array([math.sqrt(1.0 - 1e-6), 0.0006, 0.0008], dtype=np.float64), 0.39, 0),
+        ("yz2=1e-12_pole_edge", np.array([math.sqrt(1.0 - 1e-12), 0.0, 1e-6], dtype=np.float64), 0.39, 0),
+        ("yz2=0.05_blend_lo", np.array([math.sqrt(0.95), 0.0, math.sqrt(0.05)], dtype=np.float64), 0.39, 0),
+        ("yz2=0.15_blend_mid", np.array([math.sqrt(0.85), 0.0, math.sqrt(0.15)], dtype=np.float64), 0.39, 0),
+        ("yz2=0.19_x09", np.array([0.9, 0.0, math.sqrt(0.19)], dtype=np.float64), 0.39, 0),
+        ("yz2=0.25_blend_hi", np.array([math.sqrt(0.75), 0.0, 0.5], dtype=np.float64), 0.39, 0),
+        ("yz2=0.25_diag", np.array([math.sqrt(0.75), 0.3, 0.4], dtype=np.float64), None, None),
+        ("yz2=0_pos_x", np.array([1.0, 0.0, 0.0], dtype=np.float64), 0.39, 0),
+    )
+
+    for label, local_axis, expect_val, expect_pres in test_axes:
+        local_axis = local_axis / float(np.linalg.norm(local_axis))
+        planner_vals: list[float] = []
+        adapter_vals: list[float] = []
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            pt = lambda x, y, z: tuple((rot @ np.array([x, y, z], dtype=np.float64) + trans).tolist())
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = 0.25 * rot
+            aff[:3, 3] = trans
+            vol = _make_volume(aff)
+            mask = np.zeros(vol.data.shape, dtype=bool)
+            if local_axis[0] < 0.0:
+                entry = pt(15.0, 10.0, 5.0)
+                mask[20, 52, 60] = True
+            else:
+                entry = pt(10.0, 10.0, 5.0)
+                mask[20, 52, 40] = True
+            lm = LabelMap(mask, aff)
+            axis = tuple((rot @ local_axis).tolist())
+            bl = tuple(rot[:, 1].tolist())
+
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol,
+                    platform_lps=entry,
+                    axis_lps=axis,
+                    bl_dir_lps=bl,
+                    catalog=(cat,),
+                    mandibular_canal=lm,
+                    surface_step_mm=0.25,
+                )
+            ).candidates[0]
+            ac = build_candidate(
+                "q",
+                pc.plan,
+                vol,
+                {"mandibular_canal": lm},
+                metric_names=(k_canal, "clearance_canal_effective_mm", "collision_canal"),
+                config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0), surface_step_mm=0.25),
+            )
+            assert pc.metrics[k_canal] == ac.metrics[k_canal], (label, pose_idx, pc.metrics[k_canal], ac.metrics[k_canal])
+            planner_vals.append(float(pc.metrics[k_canal]))
+            adapter_vals.append(float(ac.metrics[k_canal]))
+            if expect_val is not None:
+                assert pc.metrics[k_canal] == pytest.approx(expect_val, abs=1e-9), (label, pose_idx, pc.metrics[k_canal])
+                assert len(_decide_single(pc, rules, k_canal).presented) == expect_pres, (label, pose_idx)
+                assert len(_decide_single(ac, rules, k_canal).presented) == expect_pres, (label, pose_idx)
+        assert len(set(planner_vals)) == 1, (label, planner_vals)
+        assert planner_vals == adapter_vals
+
+
+def test_audit_v2174r2_p3_1_bounded_unit_qualified_dimension_lists_pass_while_blocking_ids(
+    tmp_path: Path,
+) -> None:
+    """AUDIT_V2174R2 P3-1: Valid unit-qualified bounded dimension lists pass READY_FOR_L6 while identifier/card/phone payloads remain blocked."""
+    valid_notes = (
+        "Lengths 8, 10, 12, 14, 16 mm",
+        "3.25 3.75 4.25 4.75 mm",
+        "Lengths 8, 10, 12, 14, 16 mm.",
+        "Lengths 6, 8, 10, 11.5, 13, 15, 18 mm",
+        "Diameters 3.5, 4.0, 4.5, 5.0 mm; Lengths 8, 10, 12, 14, 16 mm",
+        "Angles 0, 15, 30, 45 deg",
+        "Torques 15, 25, 35, 45, 50 Ncm",
+        "Speeds 800, 1000, 1200, 1500 rpm",
+    )
+    for idx, note in enumerate(valid_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r2_p31_ok_{idx}_c.json", tmp_path / f"r2_p31_ok_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "READY_FOR_L6", (note, rep)
+        assert rep["phi_detected"] is False, (note, rep)
+        assert rep["clinic_unlock_allowed"] is True, (note, rep)
+
+    blocked_notes = (
+        ("Lengths 8, 10, 12, 14, 16", ("14", "16")),
+        ("3.25 3.75 4.25 4.75", ("3.25", "4.75")),
+        ("Card 4111 2222 3333 4444 mm", ("4111", "4444")),
+        ("Card 4111, 2222, 3333, 4444 mm", ("4111", "4444")),
+        ("Card 41 11 22 22 33 33 44 44 mm", ("41", "44")),
+        ("Card 4111 2222 33.44 mm", ("4111", "33.44")),
+        ("ID 123, 456, 789 mm", ("123", "789")),
+        ("ID 01, 02, 03, 04, 05 mm", ("05",)),
+        ("REF 12345678901234.0 mm", ("12345678901234",)),
+        ("12.3456789 mm", ("12.3456789",)),
+        ("Tel (212) 555-0100 mm", ("212", "0100")),
+        ("Card 4111 2222 3333 4444; Lengths 8, 10, 12, 14, 16 mm", ("4111", "4444")),
+    )
+    for idx, (note, secrets) in enumerate(blocked_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r2_p31_bad_{idx}_c.json", tmp_path / f"r2_p31_bad_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "INVALID_DATA", (note, rep)
+        assert rep["phi_detected"] is True, (note, rep)
+        assert rep["clinic_unlock_allowed"] is False, (note, rep)
+        dumped = json.dumps(rep, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped, (note, sec)

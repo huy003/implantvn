@@ -1005,7 +1005,7 @@ def measure_safety(
                 "drill_mask_envelope_diameter_mm (%r) không khớp đường kính bao mũi khoan đã đối chiếu (%r)"
                 % (supplied_drill_env_d, expected_drill_env_d)
             )
-    elif drill_configured and dm_any_arg:
+    elif drill_configured and drill_mask_canal_supplied and dm_any_arg:
         assert config.canal is not None and config.canal.drill is not None
         expected_drill_env_d = drill_envelope_diameter_mm(
             plan,
@@ -1013,17 +1013,12 @@ def measure_safety(
             apex_diameter_mm=eff_apex_d,
             platform_diameter_mm=eff_plat_d,
         )
-        # AUDIT_V2174R P2-1: Require explicit drill_mask_envelope_diameter_mm provenance on external
-        # drill-mask reuse whenever the resolved drill envelope differs from nominal plan.diameter_mm
-        # or an explicit drill_diameter_mm override is configured.
-        if (
-            config.canal.drill.drill_diameter_mm is not None
-            or not math.isclose(expected_drill_env_d, plan_body_d, rel_tol=1e-9, abs_tol=1e-9)
-        ):
-            raise SafetyLinkError(
-                "thiếu drill_mask_envelope_diameter_mm khớp đường kính bao mũi khoan đã đối chiếu (%r)"
-                % (expected_drill_env_d,)
-            )
+        # AUDIT_V2174R2 P2-1: Always require explicit drill_mask_envelope_diameter_mm provenance
+        # whenever accepting external drill-mask results (no exemption for default == body diameter).
+        raise SafetyLinkError(
+            "thiếu drill_mask_envelope_diameter_mm khớp đường kính bao mũi khoan đã đối chiếu (%r)"
+            % (expected_drill_env_d,)
+        )
 
     body_env_d = max(plan_body_d, float(eff_apex_d)) if eff_apex_d is not None else plan_body_d
     has_collar = eff_collar_h is not None and eff_collar_h > 0.0

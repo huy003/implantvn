@@ -618,17 +618,38 @@ def _eval_structure_clearance(
 ) -> dict[str, Any]:
     """Evaluate K7 risk-structure clearance at ``surface_step_mm`` (body + optional local collar frustum parity with ``ivn.planner``)."""
     del evaluator_cache
-    res = clearance_to_structure(
-        imp,
-        struct_lm,
-        volume,
-        error_budget_mm=error_budget_mm,
-        structure_name=structure_name,
-        surface_step_mm=surface_step_mm,
-        covariant=True,
-        exact_axis_lps=exact_axis_lps,
-        exact_length_mm=exact_length_mm,
-    )
+    try:
+        res = clearance_to_structure(
+            imp,
+            struct_lm,
+            volume,
+            error_budget_mm=error_budget_mm,
+            structure_name=structure_name,
+            surface_step_mm=surface_step_mm,
+            covariant=True,
+            exact_axis_lps=exact_axis_lps,
+            exact_length_mm=exact_length_mm,
+        )
+    except GeometryError as exc:
+        # AUDIT_V2174R2 P2-2: On truncated sinus, body had no witnessed hit — still test collar
+        # collision before propagating truncation (parity with ivn.planner._eval_clearance_optional).
+        if collar_profile is not None and "truncated_sinus" in str(exc):
+            c_entry, c_axis, c_rp, c_rb, c_hc = collar_profile
+            c_res = _collar_frustum_clearance_to_structure(
+                c_entry,
+                c_axis,
+                c_rp,
+                c_rb,
+                c_hc,
+                struct_lm,
+                volume,
+                error_budget_mm=error_budget_mm,
+                structure_name=structure_name,
+                surface_step_mm=surface_step_mm,
+            )
+            if bool(c_res["collision"]):
+                return c_res
+        raise
     if collar_profile is None or bool(res["collision"]):
         return res
     c_entry, c_axis, c_rp, c_rb, c_hc = collar_profile

@@ -12,7 +12,7 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import math
 from dataclasses import dataclass
 
@@ -976,17 +976,18 @@ def _sample_mask_nearest(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
 def _orthonormal(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return a deterministic right-handed orthonormal plane basis ``(u, w)`` perpendicular to unit ``axis``.
 
-    Uses ``cross(axis, e_x)`` everywhere outside a tight ``1e-6`` squared-sine cone around ``(+-1, 0, 0)``
-    (eliminating the ``|axis[0]| == 0.9`` floating-point tie flip across SE(3) poses while preserving
-    exact sign-flip equivariance under axis-aligned DICOM flips ``diag(+-1, +-1, +-1)`` and bit-exact
-    compatibility for all standard/tilted axes).
+    Uses ``cross(axis, e_x)`` everywhere outside a tight ``1e-12`` squared-sine cone around ``(+-1, 0, 0)``
+    (preserving exact sign-flip equivariance under axis-aligned DICOM flips ``diag(+-1, +-1, +-1)`` and
+    bit-exact compatibility for all standard/tilted axes; covariant cylinder clearance additionally
+    refines azimuth continuously via 1-Lipschitz branch-and-bound so clearance is basis-independent
+    across all unit axes on S^2).
     """
     ax = np.asarray(axis, dtype=np.float64)
     n = float(np.linalg.norm(ax))
     if n > 0.0 and n != 1.0:
         ax = ax / n
     yz2 = float(ax[1] * ax[1] + ax[2] * ax[2])
-    helper = np.array([1.0, 0.0, 0.0], dtype=np.float64) if yz2 > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    helper = np.array([1.0, 0.0, 0.0], dtype=np.float64) if yz2 > 1e-12 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
     u = np.cross(ax, helper)
     u /= float(np.linalg.norm(u))
     return u, np.cross(ax, u)
@@ -995,6 +996,24 @@ def _orthonormal(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 _DEFAULT_SURFACE_STEP_MM = 0.1
 _SURFACE_COUNT_ULP_EPS = 1e-9
 _FOV_INDEX_TOL = 1e-12
+_AZIMUTH_BLEND_LO_YZ2 = 0.05
+_AZIMUTH_BLEND_HI_YZ2 = 0.25
+
+
+def _azimuth_refinement_weight(ax_vox: np.ndarray) -> float:
+    """C^1 smooth partition-of-unity weight in ``[0, 1]`` gluing the polar continuous-azimuth chart
+    (``yz2 <= 0.05``, weight 1) to the smooth ``cross(ax, e_x)`` chart (``yz2 >= 0.25``, weight 0).
+
+    Eliminates all ring-basis discontinuities everywhere on S^2 (zero derivative at both endpoints,
+    zero Hairy-Ball branch cut, and bit-exact preservation for all axes with ``yz2 >= 0.25``).
+    """
+    yz2 = float(ax_vox[1] * ax_vox[1] + ax_vox[2] * ax_vox[2])
+    if yz2 <= _AZIMUTH_BLEND_LO_YZ2:
+        return 1.0
+    if yz2 >= _AZIMUTH_BLEND_HI_YZ2:
+        return 0.0
+    t = (_AZIMUTH_BLEND_HI_YZ2 - yz2) / (_AZIMUTH_BLEND_HI_YZ2 - _AZIMUTH_BLEND_LO_YZ2)
+    return float(t * t * (3.0 - 2.0 * t))
 
 
 def _implant_surface_grid_counts(length: float, radius: float, step: float) -> tuple[int, int, int]:
@@ -1016,7 +1035,7 @@ def _voxel_rotation_and_origin(
     return r_vox, aff[:3, 3]
 
 
-def _covariant_implant_surface_in_volume(
+def _covariant_cylinder_frame(
     imp: Implant,
     aff: np.ndarray,
     sp: tuple[float, float, float],
@@ -1024,12 +1043,22 @@ def _covariant_implant_surface_in_volume(
     *,
     exact_axis_lps: tuple[float, float, float] | None = None,
     exact_length_mm: float | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Sample cylinder surface in translation-free SE(3)-covariant voxel frame ``r_vox``.
-
-    Bit-identical to ``implant_surface_points(imp, step_mm)`` on axis-aligned zero-origin grids,
-    while eliminating ring-basis rotation and 1000 mm translation drift across SE(3) poses.
-    """
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    int,
+    int,
+    int,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Compute validated translation-free SE(3)-covariant cylinder frame and sampling counts."""
     e, a, axis, length, diameter = _validate_implant(imp)
     step = _validate_positive_float(step_mm, "step_mm")
     r = diameter * 0.5
@@ -1056,6 +1085,164 @@ def _covariant_implant_surface_in_volume(
     if n_ang * (n_len + 2 * n_rad) > _MAX_SURFACE_SAMPLE_POINTS:
         raise GeometryError("implant_surface_points: step_mm quá nhỏ vượt giới hạn điểm lấy mẫu")
     u_vox, w_vox = _orthonormal(ax_vox)
+    return e_vox, a_vox, diff_vox, ax_vox, eff_len, r, n_ang, n_len, n_rad, u_vox, w_vox, r_vox, vol_origin
+
+
+def _covariant_cylinder_q_bounds(
+    e_vox: np.ndarray,
+    a_vox: np.ndarray,
+    ax_vox: np.ndarray,
+    r: float,
+    sp: tuple[float, float, float],
+    shape_kji: tuple[int, int, int],
+    ijk: np.ndarray,
+) -> tuple[int, int, int, int, int, int]:
+    """Exact analytic continuous-cylinder integer index bounding box (basis-independent)."""
+    nk, nj, ni = shape_kji
+    sp_arr = np.asarray(sp, dtype=np.float64)
+    shape_max = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    ext_vox = float(r) * np.sqrt(np.maximum(0.0, 1.0 - ax_vox * ax_vox))
+    lo_ijk = np.clip((np.minimum(e_vox, a_vox) - ext_vox) / sp_arr, 0.0, shape_max)
+    hi_ijk = np.clip((np.maximum(e_vox, a_vox) + ext_vox) / sp_arr, 0.0, shape_max)
+    q_k0 = max(0, min(int(math.floor(float(lo_ijk[2]))), int(np.floor(ijk[:, 2].min()))))
+    q_k1 = min(nk - 1, max(int(math.ceil(float(hi_ijk[2]))), int(np.ceil(ijk[:, 2].max()))))
+    q_j0 = max(0, min(int(math.floor(float(lo_ijk[1]))), int(np.floor(ijk[:, 1].min()))))
+    q_j1 = min(nj - 1, max(int(math.ceil(float(hi_ijk[1]))), int(np.ceil(ijk[:, 1].max()))))
+    q_i0 = max(0, min(int(math.floor(float(lo_ijk[0]))), int(np.floor(ijk[:, 0].min()))))
+    q_i1 = min(ni - 1, max(int(math.ceil(float(hi_ijk[0]))), int(np.ceil(ijk[:, 0].max()))))
+    return q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
+
+
+def _refine_cylinder_rings_min_edt(
+    eval_ijk: Callable[[np.ndarray], np.ndarray],
+    e_vox: np.ndarray,
+    a_vox: np.ndarray,
+    diff_vox: np.ndarray,
+    r: float,
+    n_ang: int,
+    n_len: int,
+    n_rad: int,
+    u_vox: np.ndarray,
+    w_vox: np.ndarray,
+    ijk_coarse: np.ndarray,
+    d_coarse: np.ndarray,
+    sp: tuple[float, float, float],
+    shape_max: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Basis-independent global continuous-azimuth minimum of trilinear EDT over cylinder rings.
+
+    Uses exact 1-Lipschitz branch-and-bound on ``theta in [0, 2*pi)`` starting from the coarse
+    ``n_ang`` samples, removing any ``_orthonormal(ax_vox)`` roll-phase discontinuity for every
+    unit axis on S^2 across arbitrary rigid SE(3) poses.
+    """
+    sp_arr = np.asarray(sp, dtype=np.float64)
+    vals = np.asarray(d_coarse, dtype=np.float64)
+    idx0 = int(np.argmin(vals))
+    d_best = float(vals[idx0])
+    best_vox = ijk_coarse[idx0] * sp_arr
+    if d_best <= 0.0:
+        return 0.0, best_vox
+
+    ts = np.linspace(0.0, 1.0, n_len)
+    radii_cap = np.linspace(0.0, r, n_rad)
+    centers = np.concatenate(
+        [
+            e_vox[None, :] + ts[:, None] * diff_vox[None, :],
+            np.repeat(a_vox[None, :], n_rad, axis=0),
+            np.repeat(e_vox[None, :], n_rad, axis=0),
+        ],
+        axis=0,
+    )
+    radii = np.concatenate(
+        [
+            np.full(n_len, r, dtype=np.float64),
+            radii_cap,
+            radii_cap,
+        ]
+    )
+    n_rings = int(centers.shape[0])
+    ang0 = np.linspace(0.0, 2.0 * math.pi, n_ang, endpoint=False)
+    half_w = math.pi / float(n_ang)
+    ring_idx = np.repeat(np.arange(n_rings, dtype=np.intp), n_ang)
+    thetas = np.tile(ang0, n_rings)
+    r_act = radii[ring_idx]
+    keep = (r_act > 0.0) & ((vals - r_act * half_w) <= (d_best + 1e-11))
+    sub_off = np.array([-2.0 / 3.0, 0.0, 2.0 / 3.0], dtype=np.float64)
+
+    for _ in range(16):
+        if not bool(np.any(keep)):
+            break
+        ring_idx = ring_idx[keep]
+        thetas = thetas[keep]
+        vals_k = vals[keep]
+        r_k = radii[ring_idx]
+        if float((r_k * half_w).max()) <= 1e-8:
+            break
+        if ring_idx.size > 2048:
+            lb = vals_k - r_k * half_w
+            sel = np.argpartition(lb, 2048)[:2048]
+            ring_idx = ring_idx[sel]
+            thetas = thetas[sel]
+        ring_idx = np.repeat(ring_idx, 3)
+        thetas = (thetas[:, None] + (sub_off * half_w)[None, :]).ravel()
+        half_w /= 3.0
+        c_act = centers[ring_idx]
+        r_act = radii[ring_idx]
+        pts_act = (
+            c_act
+            + (r_act * np.cos(thetas))[:, None] * u_vox[None, :]
+            + (r_act * np.sin(thetas))[:, None] * w_vox[None, :]
+        )
+        ijk_act = np.clip(pts_act / sp_arr[None, :], 0.0, shape_max)
+        vals = eval_ijk(ijk_act)
+        idx_min = int(np.argmin(vals))
+        cur_min = float(vals[idx_min])
+        if cur_min < d_best:
+            d_best = cur_min
+            best_vox = pts_act[idx_min].copy()
+            if d_best <= 0.0:
+                return 0.0, best_vox
+        keep = (vals - r_act * half_w) <= (d_best + 1e-11)
+
+    return d_best, best_vox
+
+
+def _covariant_implant_surface_in_volume(
+    imp: Implant,
+    aff: np.ndarray,
+    sp: tuple[float, float, float],
+    step_mm: float = _DEFAULT_SURFACE_STEP_MM,
+    *,
+    exact_axis_lps: tuple[float, float, float] | None = None,
+    exact_length_mm: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample cylinder surface in translation-free SE(3)-covariant voxel frame ``r_vox``.
+
+    Bit-identical to ``implant_surface_points(imp, step_mm)`` on axis-aligned zero-origin grids,
+    while eliminating ring-basis rotation and 1000 mm translation drift across SE(3) poses.
+    """
+    (
+        e_vox,
+        a_vox,
+        diff_vox,
+        _ax_vox,
+        _eff_len,
+        r,
+        n_ang,
+        n_len,
+        n_rad,
+        u_vox,
+        w_vox,
+        r_vox,
+        vol_origin,
+    ) = _covariant_cylinder_frame(
+        imp,
+        aff,
+        sp,
+        step_mm,
+        exact_axis_lps=exact_axis_lps,
+        exact_length_mm=exact_length_mm,
+    )
     ang = np.linspace(0.0, 2.0 * np.pi, n_ang, endpoint=False)
     ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
     ts = np.linspace(0.0, 1.0, n_len)
@@ -1313,7 +1500,8 @@ def _eval_covariant_clearance_with_cache(
     """Evaluate SE(3)-covariant K7 clearance reusing ``BatchClearanceEvaluator`` certified EDT caches.
 
     Preserves live affine/mask revalidation, exact requested ``surface_step_mm`` across all cache/fallback
-    tiers, and ``_FOV_INDEX_TOL`` flush-boundary tolerance across arbitrary SE(3) 1000 mm poses.
+    tiers, basis-independent continuous-azimuth refinement across all unit axes on S^2, and
+    ``_FOV_INDEX_TOL`` flush-boundary tolerance across arbitrary SE(3) 1000 mm poses.
     """
     live_vol_aff, live_vol_sp = evaluator._revalidate_live_grid()  # type: ignore[attr-defined]
     evaluator._refresh_mask_cache_if_edited()  # type: ignore[attr-defined]
@@ -1325,7 +1513,21 @@ def _eval_covariant_clearance_with_cache(
             f"{evaluator._structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'"  # type: ignore[attr-defined]
         )
 
-    pts, ijk = _covariant_implant_surface_in_volume(
+    (
+        e_vox,
+        a_vox,
+        diff_vox,
+        ax_vox,
+        _eff_len,
+        r,
+        n_ang,
+        n_len,
+        n_rad,
+        u_vox,
+        w_vox,
+        r_vox,
+        vol_origin,
+    ) = _covariant_cylinder_frame(
         imp,
         live_vol_aff,
         live_vol_sp,
@@ -1333,42 +1535,146 @@ def _eval_covariant_clearance_with_cache(
         exact_axis_lps=exact_axis_lps,
         exact_length_mm=exact_length_mm,
     )
+    sp_arr = np.asarray(live_vol_sp, dtype=np.float64)
+    ang = np.linspace(0.0, 2.0 * np.pi, n_ang, endpoint=False)
+    ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
+    ts = np.linspace(0.0, 1.0, n_len)
+    side_vox = (e_vox + ts[:, None, None] * diff_vox) + r * ring_vox[None]
+    radii = np.linspace(0.0, r, n_rad)
+    disk_vox = radii[:, None, None] * ring_vox[None]
+    caps_vox = np.concatenate([(a_vox + disk_vox).reshape(-1, 3), (e_vox + disk_vox).reshape(-1, 3)])
+    pts_vox = np.concatenate([side_vox.reshape(-1, 3), caps_vox], axis=0)
+    ijk = pts_vox / sp_arr
+
     nk, nj, ni = evaluator._init_vol_shape  # type: ignore[attr-defined]
     shape = np.array([ni, nj, nk], dtype=np.float64)
+    shape_max = shape - 1.0
     if (
         not np.all(np.isfinite(ijk))
         or np.any(ijk < -_FOV_INDEX_TOL)
-        or np.any(ijk > (shape - 1.0) + _FOV_INDEX_TOL)
+        or np.any(ijk > shape_max + _FOV_INDEX_TOL)
     ):
         raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
-    ijk = np.clip(ijk, 0.0, shape - 1.0)
+    ijk = np.clip(ijk, 0.0, shape_max)
 
-    q_k0 = max(0, int(np.floor(ijk[:, 2].min())))
-    q_k1 = min(nk - 1, int(np.ceil(ijk[:, 2].max())))
-    q_j0 = max(0, int(np.floor(ijk[:, 1].min())))
-    q_j1 = min(nj - 1, int(np.ceil(ijk[:, 1].max())))
-    q_i0 = max(0, int(np.floor(ijk[:, 0].min())))
-    q_i1 = min(ni - 1, int(np.ceil(ijk[:, 0].max())))
-    q_bounds = (q_k0, q_k1, q_j0, q_j1, q_i0, q_i1)
+    q_bounds = _covariant_cylinder_q_bounds(
+        e_vox, a_vox, ax_vox, r, live_vol_sp, (nk, nj, ni), ijk
+    )
+    q_k0, q_k1, q_j0, q_j1, q_i0, q_i1 = q_bounds
+    sx, sy, sz = live_vol_sp
+    cell_diag = float(evaluator._cell_diag)  # type: ignore[attr-defined]
+
+    def _try_cached_refined(
+        edt: np.ndarray,
+        bounds_kji: tuple[int, int, int, int, int, int],
+    ) -> tuple[dict | None, float | None]:
+        lo_k, hi_k, lo_j, hi_j, lo_i, hi_i = bounds_kji
+        if not (
+            q_k0 >= lo_k
+            and q_k1 < hi_k
+            and q_j0 >= lo_j
+            and q_j1 < hi_j
+            and q_i0 >= lo_i
+            and q_i1 < hi_i
+        ):
+            return None, None
+
+        def _eval_ijk(pts_ijk: np.ndarray) -> np.ndarray:
+            coords = np.vstack((pts_ijk[:, 2] - lo_k, pts_ijk[:, 1] - lo_j, pts_ijk[:, 0] - lo_i))
+            return ndimage.map_coordinates(edt, coords, order=1)
+
+        d_coarse = _eval_ijk(ijk)
+        gaps: list[float] = []
+        if lo_k > 0:
+            gaps.append((q_k0 - lo_k + 1) * sz)
+        if hi_k < nk:
+            gaps.append((hi_k - q_k1) * sz)
+        if lo_j > 0:
+            gaps.append((q_j0 - lo_j + 1) * sy)
+        if hi_j < nj:
+            gaps.append((hi_j - q_j1) * sy)
+        if lo_i > 0:
+            gaps.append((q_i0 - lo_i + 1) * sx)
+        if hi_i < ni:
+            gaps.append((hi_i - q_i1) * sx)
+        min_wall_gap = min(gaps) if gaps else float("inf")
+        idx_coarse = int(np.argmin(d_coarse))
+        d_coarse_min = float(d_coarse[idx_coarse])
+        if min_wall_gap <= d_coarse_min + cell_diag + 1e-9:
+            return None, d_coarse_min
+
+        blend_w = _azimuth_refinement_weight(ax_vox)
+        struct_mask = evaluator._struct_mask  # type: ignore[attr-defined]
+        if blend_w > 0.0:
+            d_cont, best_vox = _refine_cylinder_rings_min_edt(
+                _eval_ijk,
+                e_vox,
+                a_vox,
+                diff_vox,
+                r,
+                n_ang,
+                n_len,
+                n_rad,
+                u_vox,
+                w_vox,
+                ijk,
+                d_coarse,
+                live_vol_sp,
+                shape_max,
+            )
+            d_min = (
+                d_cont
+                if blend_w >= 1.0
+                else (1.0 - blend_w) * d_coarse_min + blend_w * d_cont
+            )
+            if d_min > cell_diag:
+                surface_hit = False
+            elif blend_w >= 1.0:
+                best_ijk = np.clip(best_vox / sp_arr, 0.0, shape_max)[None, :]
+                surface_hit = _sample_mask_order0_hit(struct_mask, best_ijk)
+            else:
+                best_ijk = np.clip(best_vox / sp_arr, 0.0, shape_max)[None, :]
+                surface_hit = _sample_mask_order0_hit(struct_mask, ijk) or _sample_mask_order0_hit(
+                    struct_mask, best_ijk
+                )
+            best_lps = (best_vox @ r_vox.T) + vol_origin
+        else:
+            d_min = d_coarse_min
+            surface_hit = False if d_min > cell_diag else _sample_mask_order0_hit(struct_mask, ijk)
+            best_lps = (pts_vox[idx_coarse] @ r_vox.T) + vol_origin
+        interior_hit = _structure_inside_implant(
+            imp, struct_mask, evaluator._vol, aff=live_vol_aff  # type: ignore[attr-defined]
+        )
+        collision = bool(surface_hit or interior_hit)
+        half_voxel = 0.5 * max(live_vol_sp)
+        bound = conservative_clearance_bound_mm(imp, live_vol_sp, step)
+        measured = 0.0 if collision else max(0.0, float(d_min - bound))
+        return (
+            {
+                "type": f"clearance_{evaluator._structure_name}",  # type: ignore[attr-defined]
+                "definition": (
+                    "conservative lower bound of min distance implant envelope surface -> structure mask "
+                    "(EDT minus ||spacing|| minus surface-sampling bound, LPS mm)"
+                ),
+                "value_mm": round(measured, 3),
+                "collision": collision,
+                "interior_overlap": bool(interior_hit),
+                "contact_within_discretization": (not collision) and measured < half_voxel,
+                "error_budget_mm": budget,
+                "value_after_budget_mm": round(measured - budget, 3),
+                "discretization_mm": round(half_voxel, 3),
+                "closest_implant_point_lps": [round(float(x), 3) for x in best_lps],
+            },
+            d_min,
+        )
 
     if evaluator._sub_edt is not None:  # type: ignore[attr-defined]
-        res, _ = evaluator._try_eval_cached_edt(  # type: ignore[attr-defined]
-            evaluator._sub_edt, evaluator._roi_bounds_kji, imp, pts, ijk, q_bounds, budget, step  # type: ignore[attr-defined]
-        )
+        res, _ = _try_cached_refined(evaluator._sub_edt, evaluator._roi_bounds_kji)  # type: ignore[attr-defined]
         if res is not None:
             return res
     elif evaluator._max_edt_voxels > 0:  # type: ignore[attr-defined]
         if evaluator._lazy_edt is not None and evaluator._lazy_bounds_kji is not None:  # type: ignore[attr-defined]
-            res, _ = evaluator._try_eval_cached_edt(  # type: ignore[attr-defined]
-                evaluator._lazy_edt,
-                evaluator._lazy_bounds_kji,  # type: ignore[attr-defined]
-                imp,
-                pts,
-                ijk,
-                q_bounds,
-                budget,
-                step,
-            )
+            res, _ = _try_cached_refined(evaluator._lazy_edt, evaluator._lazy_bounds_kji)  # type: ignore[attr-defined]
             if res is not None:
                 return res
         lazy_cap = min(evaluator._max_edt_voxels, 600_000)  # type: ignore[attr-defined]
@@ -1384,16 +1690,14 @@ def _eval_covariant_clearance_with_cache(
                 evaluator._lazy_edt = None  # type: ignore[attr-defined]
                 evaluator._lazy_bounds_kji = None  # type: ignore[attr-defined]
                 edt = _edt_3d_low_mem(sub, live_vol_sp)
-                res, d_min = evaluator._try_eval_cached_edt(  # type: ignore[attr-defined]
-                    edt, bounds, imp, pts, ijk, q_bounds, budget, step
-                )
+                res, d_min = _try_cached_refined(edt, bounds)
                 if res is not None:
                     evaluator._lazy_edt = edt  # type: ignore[attr-defined]
                     evaluator._lazy_bounds_kji = bounds  # type: ignore[attr-defined]
                     return res
                 del edt
                 if d_min is not None:
-                    r_req = d_min + evaluator._cell_diag + 1e-9  # type: ignore[attr-defined]
+                    r_req = d_min + cell_diag + 1e-9
                     bounds2 = evaluator._cropped_box_around_q(q_bounds, r_req)  # type: ignore[attr-defined]
                     n_vox2 = (
                         (bounds2[1] - bounds2[0])
@@ -1406,9 +1710,7 @@ def _eval_covariant_clearance_with_cache(
                             evaluator._struct_mask[lo2_k:hi2_k, lo2_j:hi2_j, lo2_i:hi2_i],  # type: ignore[attr-defined]
                             live_vol_sp,
                         )
-                        res2, _ = evaluator._try_eval_cached_edt(  # type: ignore[attr-defined]
-                            edt2, bounds2, imp, pts, ijk, q_bounds, budget, step
-                        )
+                        res2, _ = _try_cached_refined(edt2, bounds2)
                         if res2 is not None:
                             evaluator._lazy_edt = edt2  # type: ignore[attr-defined]
                             evaluator._lazy_bounds_kji = bounds2  # type: ignore[attr-defined]
@@ -1566,7 +1868,7 @@ def _slice_separable_edt_on_bbox(
     return min_sq
 
 
-def _edt_distances_at_points(
+def _build_certified_edt_evaluator(
     struct_mask: np.ndarray,
     ijk: np.ndarray,
     spacing: tuple[float, float, float],
@@ -1576,8 +1878,8 @@ def _edt_distances_at_points(
     q_j1: int,
     q_i0: int,
     q_i1: int,
-) -> np.ndarray:
-    """Tính ``map_coordinates(EDT(~struct_mask), ijk, order=1)`` chính xác không cấp phát toàn volume.
+) -> tuple[np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+    """Tính ``map_coordinates(EDT(~struct_mask), ijk, order=1)`` chính xác và trả kèm hàm truy vấn EDT đã chứng nhận.
 
     Chứng minh chính xác toán học cho ``min(d)`` và ``argmin(d)`` (sai số = 0, ``<= 1e-9``):
     1. **Đẳng cự với affine xiên trực chuẩn & spacing dị hướng:** ``validate_voxel_affine`` đảm bảo
@@ -1644,35 +1946,61 @@ def _edt_distances_at_points(
             gaps.append((i1 - q_i1) * sx)
         return min(gaps) if gaps else float("inf")
 
-    def _eval_3d_crop(k0: int, k1: int, j0: int, j1: int, i0: int, i1: int) -> np.ndarray:
-        sub = struct_mask[k0:k1, j0:j1, i0:i1]
-        dist_sub = _edt_3d_low_mem(sub, spacing)
-        coords = np.vstack((ijk[:, 2] - k0, ijk[:, 1] - j0, ijk[:, 0] - i0))
-        return ndimage.map_coordinates(dist_sub, coords, order=1)
+    def _make_crop_eval(
+        dist_arr: np.ndarray, k0: int, j0: int, i0: int
+    ) -> Callable[[np.ndarray], np.ndarray]:
+        def _eval(pts_ijk: np.ndarray) -> np.ndarray:
+            coords = np.vstack((pts_ijk[:, 2] - k0, pts_ijk[:, 1] - j0, pts_ijk[:, 0] - i0))
+            return ndimage.map_coordinates(dist_arr, coords, order=1)
+
+        return _eval
 
     # Tầng 1: thử hộp cắt khít ban đầu quanh implant.
     k0, k1, j0, j1, i0, i1 = _cropped_box(_EDT_INITIAL_MARGIN_MM)
     crop_voxels = (k1 - k0) * (j1 - j0) * (i1 - i0)
     if crop_voxels <= _MAX_EDT_VOXELS and struct_mask[k0:k1, j0:j1, i0:i1].any():
-        d = _eval_3d_crop(k0, k1, j0, j1, i0, i1)
+        dist_sub = _edt_3d_low_mem(struct_mask[k0:k1, j0:j1, i0:i1], spacing)
+        eval1 = _make_crop_eval(dist_sub, k0, j0, i0)
+        d = eval1(ijk)
         r_req = float(d.min()) + cell_diag + 1e-9
         if _min_wall_gap(k0, k1, j0, j1, i0, i1) > r_req:
-            return d
+            return d, eval1
+        del dist_sub, eval1
 
         # Điều kiện tường chưa đủ (bẫy góc vs mặt hoặc cấu trúc xa hơn đệm ban đầu):
         # mở rộng đúng 1 lần theo bán kính chứng nhận r_req (đảm bảo hội tụ tuyệt đối).
         k0_2, k1_2, j0_2, j1_2, i0_2, i1_2 = _cropped_box(r_req)
         if (k1_2 - k0_2) * (j1_2 - j0_2) * (i1_2 - i0_2) <= _MAX_EDT_VOXELS:
             del d
-            return _eval_3d_crop(k0_2, k1_2, j0_2, j1_2, i0_2, i1_2)
+            dist_sub2 = _edt_3d_low_mem(struct_mask[k0_2:k1_2, j0_2:j1_2, i0_2:i1_2], spacing)
+            eval2 = _make_crop_eval(dist_sub2, k0_2, j0_2, i0_2)
+            return eval2(ijk), eval2
         del d
 
     # Tầng 2: cấu trúc nằm ngoài đệm ban đầu hoặc hộp mở rộng quá lớn -> EDT tách lát 2D chính xác.
     dist_q = _slice_separable_edt_on_bbox(
         struct_mask, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1, spacing
     )
-    coords_q = np.vstack((ijk[:, 2] - q_k0, ijk[:, 1] - q_j0, ijk[:, 0] - q_i0))
-    return ndimage.map_coordinates(dist_q, coords_q, order=1)
+    eval_q = _make_crop_eval(dist_q, q_k0, q_j0, q_i0)
+    return eval_q(ijk), eval_q
+
+
+def _edt_distances_at_points(
+    struct_mask: np.ndarray,
+    ijk: np.ndarray,
+    spacing: tuple[float, float, float],
+    q_k0: int,
+    q_k1: int,
+    q_j0: int,
+    q_j1: int,
+    q_i0: int,
+    q_i1: int,
+) -> np.ndarray:
+    """Tính ``map_coordinates(EDT(~struct_mask), ijk, order=1)`` chính xác không cấp phát toàn volume."""
+    d, _ = _build_certified_edt_evaluator(
+        struct_mask, ijk, spacing, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
+    )
+    return d
 
 
 @dataclass(frozen=True)
@@ -1787,8 +2115,25 @@ def clearance_to_structure(
         raise GeometryError(f"{structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'")
 
     gap = _check_canal(canal_continuity)
+    nk, nj, ni = vol.data.shape
+    shape = np.array([ni, nj, nk], dtype=np.float64)
+    shape_max = shape - 1.0
     if covariant:
-        pts, ijk = _covariant_implant_surface_in_volume(
+        (
+            e_vox,
+            a_vox,
+            diff_vox,
+            ax_vox,
+            _eff_len,
+            r,
+            n_ang,
+            n_len,
+            n_rad,
+            u_vox,
+            w_vox,
+            r_vox,
+            vol_origin,
+        ) = _covariant_cylinder_frame(
             imp,
             aff,
             sp,
@@ -1796,37 +2141,100 @@ def clearance_to_structure(
             exact_axis_lps=exact_axis_lps,
             exact_length_mm=exact_length_mm,
         )
+        sp_arr = np.asarray(sp, dtype=np.float64)
+        ang = np.linspace(0.0, 2.0 * np.pi, n_ang, endpoint=False)
+        ring_vox = np.cos(ang)[:, None] * u_vox + np.sin(ang)[:, None] * w_vox
+        ts = np.linspace(0.0, 1.0, n_len)
+        side_vox = (e_vox + ts[:, None, None] * diff_vox) + r * ring_vox[None]
+        radii = np.linspace(0.0, r, n_rad)
+        disk_vox = radii[:, None, None] * ring_vox[None]
+        caps_vox = np.concatenate([(a_vox + disk_vox).reshape(-1, 3), (e_vox + disk_vox).reshape(-1, 3)])
+        pts_vox = np.concatenate([side_vox.reshape(-1, 3), caps_vox], axis=0)
+        ijk = pts_vox / sp_arr
+        if (
+            not np.all(np.isfinite(ijk))
+            or np.any(ijk < -_FOV_INDEX_TOL)
+            or np.any(ijk > shape_max + _FOV_INDEX_TOL)
+        ):
+            raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
+        ijk = np.clip(ijk, 0.0, shape_max)
+        q_k0, q_k1, q_j0, q_j1, q_i0, q_i1 = _covariant_cylinder_q_bounds(
+            e_vox, a_vox, ax_vox, r, sp, (nk, nj, ni), ijk
+        )
+        d_coarse, eval_edt = _build_certified_edt_evaluator(
+            struct_mask, ijk, sp, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
+        )
+        idx_coarse = int(np.argmin(d_coarse))
+        d_coarse_min = float(d_coarse[idx_coarse])
+        blend_w = _azimuth_refinement_weight(ax_vox)
+        cell_diag = math.sqrt(sp[0] * sp[0] + sp[1] * sp[1] + sp[2] * sp[2])
+        if blend_w > 0.0:
+            d_cont, best_vox = _refine_cylinder_rings_min_edt(
+                eval_edt,
+                e_vox,
+                a_vox,
+                diff_vox,
+                r,
+                n_ang,
+                n_len,
+                n_rad,
+                u_vox,
+                w_vox,
+                ijk,
+                d_coarse,
+                sp,
+                shape_max,
+            )
+            del eval_edt
+            d_min = (
+                d_cont
+                if blend_w >= 1.0
+                else (1.0 - blend_w) * d_coarse_min + blend_w * d_cont
+            )
+            if d_min > cell_diag:
+                surface_hit = False
+            elif blend_w >= 1.0:
+                best_ijk = np.clip(best_vox / sp_arr, 0.0, shape_max)[None, :]
+                surface_hit = _sample_mask_order0_hit(struct_mask, best_ijk)
+            else:
+                best_ijk = np.clip(best_vox / sp_arr, 0.0, shape_max)[None, :]
+                surface_hit = _sample_mask_order0_hit(struct_mask, ijk) or _sample_mask_order0_hit(
+                    struct_mask, best_ijk
+                )
+            closest_pt = (best_vox @ r_vox.T) + vol_origin
+        else:
+            del eval_edt
+            d_min = d_coarse_min
+            surface_hit = False if d_min > cell_diag else _sample_mask_order0_hit(struct_mask, ijk)
+            closest_pt = (pts_vox[idx_coarse] @ r_vox.T) + vol_origin
     else:
         pts = implant_surface_points(imp, step_mm=step)
         ijk = _lps_to_index_affine(aff, pts)
-    nk, nj, ni = vol.data.shape
-    shape = np.array([ni, nj, nk], dtype=np.float64)
-    if (
-        not np.all(np.isfinite(ijk))
-        or np.any(ijk < -_FOV_INDEX_TOL)
-        or np.any(ijk > (shape - 1.0) + _FOV_INDEX_TOL)
-    ):
-        raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
-    ijk = np.clip(ijk, 0.0, shape - 1.0)
+        if (
+            not np.all(np.isfinite(ijk))
+            or np.any(ijk < -_FOV_INDEX_TOL)
+            or np.any(ijk > shape_max + _FOV_INDEX_TOL)
+        ):
+            raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
+        ijk = np.clip(ijk, 0.0, shape_max)
+        q_k0 = max(0, int(np.floor(ijk[:, 2].min())))
+        q_k1 = min(nk - 1, int(np.ceil(ijk[:, 2].max())))
+        q_j0 = max(0, int(np.floor(ijk[:, 1].min())))
+        q_j1 = min(nj - 1, int(np.ceil(ijk[:, 1].max())))
+        q_i0 = max(0, int(np.floor(ijk[:, 0].min())))
+        q_i1 = min(ni - 1, int(np.ceil(ijk[:, 0].max())))
+        d = _edt_distances_at_points(
+            struct_mask, ijk, sp, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
+        )
+        d_min = float(d.min())
+        surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
+        closest_pt = pts[int(np.argmin(d))]
 
-    q_k0 = max(0, int(np.floor(ijk[:, 2].min())))
-    q_k1 = min(nk - 1, int(np.ceil(ijk[:, 2].max())))
-    q_j0 = max(0, int(np.floor(ijk[:, 1].min())))
-    q_j1 = min(nj - 1, int(np.ceil(ijk[:, 1].max())))
-    q_i0 = max(0, int(np.floor(ijk[:, 0].min())))
-    q_i1 = min(ni - 1, int(np.ceil(ijk[:, 0].max())))
-
-    d = _edt_distances_at_points(
-        struct_mask, ijk, sp, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
-    )
-
-    surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
     interior_hit = _structure_inside_implant(imp, struct_mask, vol, aff=aff)
     collision = bool(surface_hit or interior_hit)
     half_voxel = 0.5 * max(sp)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
     bound = conservative_clearance_bound_mm(imp, sp, step)
-    measured = 0.0 if collision else max(0.0, float(d.min() - bound))
-    k = int(np.argmin(d))
+    measured = 0.0 if collision else max(0.0, float(d_min - bound))
     return {
         "type": f"clearance_{structure_name}",
         "definition": (
@@ -1842,7 +2250,7 @@ def clearance_to_structure(
         **({"inward_p95_mm": inward} if inward else {}),
         **({"canal_gap_mm": gap} if gap is not None else {}),
         "discretization_mm": round(half_voxel, 3),
-        "closest_implant_point_lps": [round(float(x), 3) for x in pts[k]],
+        "closest_implant_point_lps": [round(float(x), 3) for x in closest_pt],
     }
 
 

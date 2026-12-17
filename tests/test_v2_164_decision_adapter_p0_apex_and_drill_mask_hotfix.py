@@ -488,6 +488,7 @@ def test_03_p0_03_safety_link_enforces_drill_mask_supplied_when_mask_present() -
         drill_mask_canal_effective_mm=-0.2,
         drill_mask_canal_collision=True,
         drill_mask_canal_supplied=True,
+        drill_mask_envelope_diameter_mm=4.0,
     )
     assert sm_ok.metrics["clearance_drill_canal_mm"] == pytest.approx(0.0)
     assert sm_ok.metrics["clearance_drill_canal_effective_mm"] == pytest.approx(-0.2)
@@ -625,6 +626,7 @@ def test_05_p2_2_safety_link_rejects_inflated_drill_mask_eff_and_contradictory_c
         drill_mask_canal_effective_mm=-1.0,
         drill_mask_canal_collision=False,
         drill_mask_canal_supplied=True,
+        drill_mask_envelope_diameter_mm=4.0,
     )
     assert sm_k7_contact.metrics["clearance_drill_canal_mm"] == pytest.approx(0.0)
     assert sm_k7_contact.metrics["clearance_drill_canal_effective_mm"] == pytest.approx(-1.0)
@@ -639,6 +641,7 @@ def test_05_p2_2_safety_link_rejects_inflated_drill_mask_eff_and_contradictory_c
         drill_mask_canal_effective_mm=-0.9995,
         drill_mask_canal_collision=True,
         drill_mask_canal_supplied=True,
+        drill_mask_envelope_diameter_mm=4.0,
     )
     assert sm_round.metrics["clearance_drill_canal_effective_mm"] == pytest.approx(-1.0)
 
@@ -715,6 +718,7 @@ def test_05_p2_2_safety_link_rejects_inflated_drill_mask_eff_and_contradictory_c
         drill_mask_canal_effective_mm=-1.0,
         drill_mask_canal_collision=True,
         drill_mask_canal_supplied=True,
+        drill_mask_envelope_diameter_mm=4.0,
     )
     assert sm_hit.metrics["clearance_drill_canal_mm"] == pytest.approx(0.0)
     assert sm_hit.metrics["clearance_drill_canal_effective_mm"] == pytest.approx(-1.0)
@@ -728,6 +732,7 @@ def test_05_p2_2_safety_link_rejects_inflated_drill_mask_eff_and_contradictory_c
         drill_mask_canal_effective_mm=0.5,
         drill_mask_canal_collision=False,
         drill_mask_canal_supplied=True,
+        drill_mask_envelope_diameter_mm=4.0,
     )
     assert sm_clear.metrics["clearance_drill_canal_mm"] == pytest.approx(1.5)
     assert sm_clear.metrics["clearance_drill_canal_effective_mm"] == pytest.approx(0.5)

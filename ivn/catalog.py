@@ -963,9 +963,27 @@ _PHI_YMD_DATE_RE = re.compile(
 _PHI_DMY_DATE_RE = re.compile(
     r"(?<!\d)(?P<d>0?[1-9]|[12]\d|3[01])[-./](?P<mo>0?[1-9]|1[0-2])[-./](?P<y>(?:19|20|21)\d{2})(?!\d)"
 )
+_PHI_TECH_DIM_UNIT_MAX: dict[str, tuple[float, float]] = {
+    "mm": (0.0, 200.0),
+    "cm": (0.0, 100.0),
+    "deg": (0.0, 360.0),
+    "°": (0.0, 360.0),
+    "µm": (0.0, 1000.0),
+    "um": (0.0, 1000.0),
+    "ncm": (0.0, 200.0),
+    "n·cm": (0.0, 200.0),
+    "n.cm": (0.0, 200.0),
+    "rpm": (0.0, 5000.0),
+    "ml": (0.0, 100.0),
+    "cc": (0.0, 100.0),
+}
+_PHI_TECH_DIM_MAX_ITEMS = 12
+_PHI_TECH_DIM_ITEM_RE = re.compile(r"^(?:0|[1-9]\d{0,3})(?:\.\d{1,4})?$")
+_PHI_TECH_DIM_SEP_RE = re.compile(r"[ \t]*[,/][ \t]*|[ \t]+")
 _PHI_TECH_DECIMAL_DIM_RE = re.compile(
-    r"(?<![\d.])\d{1,3}\.\d{1,4}(?:\s*[,/]\s*\d{1,3}\.\d{1,4})*"
-    r"\s*(?:mm|cm|deg|°|µm|um|ncm|n[·.]cm|rpm|ml|cc)(?![A-Za-z0-9])",
+    r"(?<![\d.])"
+    r"(?P<nums>\d+(?:\.\d+)?(?:(?:[ \t]*[,/][ \t]*|[ \t]+)\d+(?:\.\d+)?)*)"
+    r"[ \t]*(?P<unit>mm|cm|deg|°|µm|um|ncm|n[·.]cm|rpm|ml|cc)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
@@ -1269,8 +1287,51 @@ def _has_invalid_iso_timestamp(text: str) -> bool:
     return False
 
 
+def _mask_bounded_tech_dim_match(m: re.Match[str]) -> str:
+    """Mask bounded, unit-qualified technical dimension lists while leaving IDs/cards intact."""
+    raw = m.group(0)
+    nums_text = m.group("nums")
+    unit = m.group("unit").casefold()
+    bounds = _PHI_TECH_DIM_UNIT_MAX.get(unit)
+    if bounds is None:
+        return raw
+    lo_val, hi_val = bounds
+    tokens = _PHI_TECH_DIM_SEP_RE.split(nums_text)
+    if not (1 <= len(tokens) <= _PHI_TECH_DIM_MAX_ITEMS):
+        return raw
+    if len(tokens) >= 2:
+        seps = _PHI_TECH_DIM_SEP_RE.findall(nums_text)
+        sep_kinds = {"," if "," in s else ("/" if "/" in s else "ws") for s in seps}
+        if len(sep_kinds) != 1:
+            return raw
+    max_int_digits = 4 if unit == "rpm" else 3
+    values: list[float] = []
+    for tok in tokens:
+        if not _PHI_TECH_DIM_ITEM_RE.fullmatch(tok):
+            return raw
+        int_part = tok.split(".", 1)[0]
+        if len(int_part) > max_int_digits:
+            return raw
+        fv = float(tok)
+        if not math.isfinite(fv):
+            return raw
+        if unit in ("deg", "°"):
+            if not (lo_val <= fv <= hi_val):
+                return raw
+        else:
+            if not (lo_val < fv <= hi_val):
+                return raw
+        values.append(fv)
+    if len(values) >= 2:
+        strictly_inc = all(a < b for a, b in zip(values, values[1:]))
+        strictly_dec = all(a > b for a, b in zip(values, values[1:]))
+        if not (strictly_inc or strictly_dec):
+            return raw
+    return " "
+
+
 def _mask_valid_calendar_and_technical(text: str, *, mask_tech_dims: bool = False) -> str:
-    """Mask validated UUID/hash/OID tokens, real calendar timestamps/dates, and optional explicit decimal mm dimensions."""
+    """Mask validated UUID/hash/OID tokens, real calendar timestamps/dates, and optional bounded unit-qualified dimensions."""
     def _repl_ts(m: re.Match[str]) -> str:
         try:
             datetime(
@@ -1298,7 +1359,7 @@ def _mask_valid_calendar_and_technical(text: str, *, mask_tech_dims: bool = Fals
     masked = _PHI_YMD_DATE_RE.sub(_repl_date, masked)
     masked = _PHI_DMY_DATE_RE.sub(_repl_date, masked)
     if mask_tech_dims:
-        masked = _PHI_TECH_DECIMAL_DIM_RE.sub(" ", masked)
+        masked = _PHI_TECH_DECIMAL_DIM_RE.sub(_mask_bounded_tech_dim_match, masked)
     return masked
 
 
