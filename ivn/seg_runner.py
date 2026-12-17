@@ -212,7 +212,9 @@ def _is_hazard_label_name(name: str) -> bool:
     """Cấu trúc cần tránh (ống thần kinh, xoang) nhận diện theo TÊN; không bao giờ bị bớt voxel."""
     low = name.lower()
     return any(part in low for part in HAZARD_LABEL_NAME_PARTS)
-CACHE_SCHEMA_VERSION: str = "seg_runner.v1"
+CACHE_SCHEMA_VERSION: str = "seg_runner.v2"
+_NIFTI_DECODER_REVISION = "nifti1.single-file.offset352.v1"
+_LEGACY_CACHE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"seg_runner.v1"})
 REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
 SINUS_NOT_SEGMENTED_WARNING: str = (
     "DentalSegmentator does not segment maxillary_sinus; "
@@ -296,7 +298,21 @@ def validate_windows_batch_command(
 
 
 def _is_real_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
+def _coerce_finite_float(value: object, name: str) -> float:
+    if not _is_real_number(value):
+        raise SegmentationError(f"{name} must be a finite real number (not bool)")
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        raise SegmentationError(f"{name} overflows float64 or is not convertible to float") from None
+    if not math.isfinite(out):
+        raise SegmentationError(f"{name} must be finite (no NaN/Inf)")
+    return out
 
 
 def _normalize_required_str(value: object, name: str) -> str:
@@ -474,6 +490,8 @@ class SegRunnerConfig:
             )
 
         norm_cache = _normalize_path(self.cache_dir, "cache_dir", allow_pure=False)
+        if _path_chain_has_symlink(Path(norm_cache)):
+            raise SegmentationError("cache_dir must not be a symlink or traverse a symlinked directory")
         object.__setattr__(self, "cache_dir", norm_cache)
 
         _normalize_required_str(self.model_version, "model_version")
@@ -482,14 +500,10 @@ class SegRunnerConfig:
             norm_exe = _normalize_path(self.executable_path, "executable_path", allow_pure=True)
             object.__setattr__(self, "executable_path", norm_exe)
 
-        if not _is_real_number(self.timeout_seconds):
+        timeout_val = _coerce_finite_float(self.timeout_seconds, "timeout_seconds")
+        if timeout_val <= 0.0:
             raise SegmentationError(
-                f"timeout_seconds must be a positive finite number, got {self.timeout_seconds!r}"
-            )
-        timeout_val = float(self.timeout_seconds)
-        if not math.isfinite(timeout_val) or timeout_val <= 0.0:
-            raise SegmentationError(
-                f"timeout_seconds must be positive and finite, got {self.timeout_seconds!r}"
+                f"timeout_seconds must be positive and finite, got {timeout_val!r}"
             )
         object.__setattr__(self, "timeout_seconds", timeout_val)
 
@@ -521,11 +535,9 @@ class SegRunnerConfig:
         if not isinstance(self.allow_mps_in_auto, bool):
             raise SegmentationError("allow_mps_in_auto must be a bool")
 
-        if not _is_real_number(self.step_size):
-            raise SegmentationError(f"step_size must be a finite float in (0, 1], got {self.step_size!r}")
-        step_val = float(self.step_size)
-        if not math.isfinite(step_val) or step_val <= 0.0 or step_val > 1.0:
-            raise SegmentationError(f"step_size must be in (0, 1], got {self.step_size!r}")
+        step_val = _coerce_finite_float(self.step_size, "step_size")
+        if step_val <= 0.0 or step_val > 1.0:
+            raise SegmentationError(f"step_size must be in (0, 1], got {step_val!r}")
         object.__setattr__(self, "step_size", step_val)
 
         if self.slicer_script_path is not None:
@@ -564,10 +576,8 @@ class SegmentationResult:
             raise SegmentationError(f"Invalid device_used: {self.device_used!r}")
         if not isinstance(self.from_cache, bool):
             raise SegmentationError("from_cache must be bool")
-        if not _is_real_number(self.runtime_seconds):
-            raise SegmentationError("runtime_seconds must be a finite non-negative number")
-        rt = float(self.runtime_seconds)
-        if not math.isfinite(rt) or rt < 0.0:
+        rt = _coerce_finite_float(self.runtime_seconds, "runtime_seconds")
+        if rt < 0.0:
             raise SegmentationError(f"runtime_seconds must be finite and >= 0, got {rt!r}")
         object.__setattr__(self, "runtime_seconds", rt)
         if not isinstance(self.metadata, dict):
@@ -653,6 +663,42 @@ def _is_symlink_or_junction(path: Path) -> bool:
     except (OSError, ValueError):
         return True
     return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _is_existing_symlink_or_junction(path: Path) -> bool:
+    """Return True if *path* exists (including dangling links) and is a symlink/junction."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    try:
+        if path.is_symlink():
+            return True
+        if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
+            return True
+    except (OSError, ValueError):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS:
+        return True
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(file_attrs & 0x0400)
+
+
+def _path_chain_has_symlink(path: Path) -> bool:
+    """Check *path* (even if not yet created) and every existing ancestor for symlinks/junctions."""
+    cur = Path(os.path.abspath(os.fspath(path)))
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        if _is_existing_symlink_or_junction(cur) and not _is_allowed_os_root_symlink(cur):
+            return True
+        cur = parent
+    return False
 
 
 def _has_symlink_in_chain(path: Path) -> bool:
@@ -1189,13 +1235,32 @@ def _update_len_prefixed(hasher: "hashlib._Hash", payload: bytes) -> None:
     hasher.update(payload)
 
 
+def _cache_digest(purpose: str, *hashes: str) -> str:
+    """Domain separate cache lookup and integrity, binding both to the decoder."""
+    digest = hashlib.sha256()
+    for value in (purpose, CACHE_SCHEMA_VERSION, _NIFTI_DECODER_REVISION, *hashes):
+        _update_len_prefixed(digest, value.encode("ascii"))
+    return digest.hexdigest()
+
+
 def compute_volume_hash(
     vol: Volume,
     *,
     model_version: str,
     device: str | None = None,
 ) -> str:
-    """Compute deterministic SHA-256 cache key for ``vol`` and ``model_version``.
+    """Cache key for this volume, model and canonical decoder revision."""
+    content = _volume_content_hash(vol, model_version=model_version, device=device)
+    return _cache_digest("lookup", content)
+
+
+def _volume_content_hash(
+    vol: Volume,
+    *,
+    model_version: str,
+    device: str | None = None,
+) -> str:
+    """Stable input fingerprint, also the lookup key for legacy demo bundles.
 
     Hashes:
     - ``model_version`` (UTF-8)
@@ -1494,14 +1559,46 @@ def _nifti_quaternion_to_affine(
     return affine
 
 
+_NIFTI_F32_MAX: float = float(np.finfo(np.float32).max)
+
+
 def _write_nifti1_gz(vol: Volume, out_path: Path) -> None:
     """Write ``vol`` to a standards-compliant NIfTI-1 ``.nii.gz`` file (RAS header)."""
+    out_p = Path(_normalize_path(out_path, "out_path", allow_pure=False))
+    if _is_existing_symlink_or_junction(out_p) or _path_chain_has_symlink(out_p):
+        raise SegmentationError("Refusing to write NIfTI-1 file through a symlink or junction")
     affine_lps = _validate_volume(vol)
     affine_ras = _ijk_lps_to_ras(affine_lps)
     nk, nj, ni = vol.data.shape
     norms = np.linalg.norm(affine_ras[:3, :3], axis=0)
     rot = affine_ras[:3, :3] / norms
     qb, qc, qd = _rotation_to_nifti_quaternion(rot)
+
+    hdr_floats = [
+        float(norms[0]),
+        float(norms[1]),
+        float(norms[2]),
+        float(qb),
+        float(qc),
+        float(qd),
+        *(float(v) for row in affine_ras[:3] for v in row),
+    ]
+    for hf in hdr_floats:
+        if not math.isfinite(hf) or abs(hf) > _NIFTI_F32_MAX:
+            raise SegmentationError(
+                "Volume affine exceeds NIfTI-1 float32 header range (> 3.4028235e38)"
+            )
+
+    # Pre-scan slices before opening out_path so float64 > 3.4e38 never silently casts to <f4 Inf
+    # and never leaves a truncated .nii.gz on disk.
+    for k in range(nk):
+        sl = vol.data[k]
+        if not bool(np.all(np.isfinite(sl))):
+            raise SegmentationError("Volume contains non-finite voxel values (NaN/Inf)")
+        if sl.size > 0 and float(np.max(np.abs(sl))) > _NIFTI_F32_MAX:
+            raise SegmentationError(
+                "Volume voxel magnitude exceeds NIfTI-1 float32 range (> 3.4028235e38)"
+            )
 
     hdr = bytearray(352)
     struct.pack_into("<i", hdr, 0, 348)
@@ -1542,11 +1639,19 @@ def _write_nifti1_gz(vol: Volume, out_path: Path) -> None:
     struct.pack_into("<4f", hdr, 312, *(float(v) for v in affine_ras[2]))
     hdr[344:348] = b"n+1\x00"
 
-    with gzip.open(out_path, "wb") as gz:
+    if _is_existing_symlink_or_junction(out_p) or _path_chain_has_symlink(out_p):
+        raise SegmentationError("Refusing to write NIfTI-1 file through a symlink or junction")
+    with gzip.open(out_p, "wb") as gz:
         gz.write(hdr)
         for k in range(nk):
             # Volume.data is [k, j, i] C-order -> i fastest, identical to NIfTI Fortran (i, j, k).
-            gz.write(np.ascontiguousarray(vol.data[k], dtype=np.dtype("<f4")).tobytes(order="C"))
+            with np.errstate(over="ignore"):
+                sl_f32 = np.ascontiguousarray(vol.data[k], dtype=np.dtype("<f4"))
+            if not bool(np.all(np.isfinite(sl_f32))):
+                raise SegmentationError(
+                    "Volume voxel overflowed NIfTI-1 float32 representation"
+                )
+            gz.write(sl_f32.tobytes(order="C"))
 
 
 def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -1577,6 +1682,10 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
         raise SegmentationError(
             f"Unsupported NIfTI magic {magic!r} in '{nifti_path.name}' (expected single-file NIfTI-1)"
         )
+    if len(blob) < 352:
+        raise SegmentationError(
+            f"Truncated single-file NIfTI-1 header/extender in '{nifti_path.name}' ({len(blob)} bytes < 352)"
+        )
 
     dims = struct.unpack_from(endian + "8h", blob, 40)
     ndim = dims[0]
@@ -1594,7 +1703,12 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
     dt_code, itemsize = _NIFTI_INT_DTYPES[datatype]
 
     pixdim = struct.unpack_from(endian + "8f", blob, 76)
-    vox_offset = int(struct.unpack_from(endian + "f", blob, 108)[0])
+    vox_offset_raw = float(struct.unpack_from(endian + "f", blob, 108)[0])
+    if not math.isfinite(vox_offset_raw) or not vox_offset_raw.is_integer() or vox_offset_raw < 352.0:
+        raise SegmentationError(
+            f"Invalid NIfTI-1 single-file vox_offset={vox_offset_raw} (must be finite integer >= 352)"
+        )
+    vox_offset = int(vox_offset_raw)
     scl_slope = float(struct.unpack_from(endian + "f", blob, 112)[0])
     scl_inter = float(struct.unpack_from(endian + "f", blob, 116)[0])
     if not (
@@ -1623,7 +1737,7 @@ def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
         )
 
     affine_lps = _ijk_ras_to_lps(affine_ras)
-    if vox_offset < 348 or vox_offset > len(blob):
+    if vox_offset < 352 or vox_offset > len(blob):
         raise SegmentationError(f"Invalid NIfTI vox_offset={vox_offset}")
 
     expected_bytes = ni * nj * nk * itemsize
@@ -1859,6 +1973,48 @@ def _sha256_array_le(arr: np.ndarray) -> str:
     return hasher.hexdigest()
 
 
+def _parse_strict_cache_meta_json(meta_text: str) -> dict[str, Any]:
+    def _reject_const(_tok: str) -> None:
+        raise SegmentationError("Corrupt segmentation cache metadata: NaN/Infinity forbidden")
+
+    def _strict_float(tok: str) -> float:
+        try:
+            val = float(tok)
+        except (ValueError, OverflowError):
+            raise SegmentationError("Corrupt segmentation cache metadata: invalid float") from None
+        if not math.isfinite(val):
+            raise SegmentationError("Corrupt segmentation cache metadata: non-finite float")
+        return val
+
+    def _strict_int(tok: str) -> int:
+        digits = tok.lstrip("+-")
+        if len(digits) > 101:
+            raise SegmentationError("Corrupt segmentation cache metadata: oversized integer")
+        val = int(tok)
+        if abs(val) > 10**100:
+            raise SegmentationError("Corrupt segmentation cache metadata: oversized integer")
+        return val
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if type(k) is not str or k in out:
+                raise SegmentationError("Corrupt segmentation cache metadata: duplicate JSON key")
+            out[k] = v
+        return out
+
+    obj = json.loads(
+        meta_text,
+        parse_constant=_reject_const,
+        parse_float=_strict_float,
+        parse_int=_strict_int,
+        object_pairs_hook=_no_dup_pairs,
+    )
+    if not isinstance(obj, dict):
+        raise SegmentationError("Corrupt segmentation cache metadata: JSON root must be an object.")
+    return obj
+
+
 def _load_from_cache(
     vol: Volume,
     config: SegRunnerConfig,
@@ -1868,8 +2024,26 @@ def _load_from_cache(
     *,
     legacy: bool = False,
 ) -> SegmentationResult | None:
-    npz_path = config.cache_dir / f"{input_sha256}.npz"
-    meta_path = config.cache_dir / f"{input_sha256}.meta.json"
+    cache_dir_path = Path(config.cache_dir)
+    if _is_existing_symlink_or_junction(cache_dir_path) or _path_chain_has_symlink(cache_dir_path):
+        raise SegmentationError("Refusing to read segmentation cache through a symlink or junction")
+    using_pre_revision_key = False
+    if legacy:
+        # Only the explicit demo loader may fall back to the pre-revision key when no v2 entry exists.
+        content = _volume_content_hash(vol, model_version=config.model_version)
+        if input_sha256 != _cache_digest("lookup", content):
+            raise SegmentationError("Legacy cache volume fingerprint mismatch.")
+        cur_npz = cache_dir_path / f"{input_sha256}.npz"
+        cur_meta = cache_dir_path / f"{input_sha256}.meta.json"
+        if _is_existing_symlink_or_junction(cur_npz) or _is_existing_symlink_or_junction(cur_meta):
+            raise SegmentationError("Refusing to read symlinked segmentation cache target")
+        if not cur_npz.exists() and not cur_meta.exists():
+            input_sha256 = content
+            using_pre_revision_key = True
+    npz_path = cache_dir_path / f"{input_sha256}.npz"
+    meta_path = cache_dir_path / f"{input_sha256}.meta.json"
+    if _is_existing_symlink_or_junction(npz_path) or _is_existing_symlink_or_junction(meta_path):
+        raise SegmentationError("Refusing to read symlinked segmentation cache target")
     npz_exists = npz_path.exists()
     meta_exists = meta_path.exists()
 
@@ -1887,16 +2061,33 @@ def _load_from_cache(
 
     try:
         meta_text = meta_path.read_text(encoding="utf-8")
-        meta = json.loads(meta_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        meta = _parse_strict_cache_meta_json(meta_text)
+    except SegmentationError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise SegmentationError(f"Corrupt segmentation cache metadata: {exc}") from exc
-
-    if not isinstance(meta, dict):
-        raise SegmentationError("Corrupt segmentation cache metadata: JSON root must be an object.")
-    if meta.get("schema_version") != CACHE_SCHEMA_VERSION:
-        raise SegmentationError(
-            f"Unsupported cache schema_version: {meta.get('schema_version')!r}"
-        )
+    cached_schema = meta.get("schema_version")
+    if type(cached_schema) is not str:
+        raise SegmentationError("Cache schema_version must be a string.")
+    if using_pre_revision_key and cached_schema not in _LEGACY_CACHE_SCHEMA_VERSIONS:
+        raise SegmentationError("Unsupported legacy cache schema_version.")
+    if cached_schema != CACHE_SCHEMA_VERSION:
+        if using_pre_revision_key and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
+            pass
+        elif not legacy and cached_schema in _LEGACY_CACHE_SCHEMA_VERSIONS:
+            # Invalidate pre-fix seg_runner.v1 entries (potentially decoded with shifted vox_offset < 352)
+            # on upgrade so run_segmentation recomputes cleanly, while still failing closed on tampered metadata.
+            if meta.get("input_sha256") != input_sha256:
+                raise SegmentationError("Cache metadata input_sha256 mismatch.")
+            if "series_sha256" in meta and meta.get("series_sha256") != _series_hash(vol):
+                raise SegmentationError("Cache volume series mismatch")
+            if meta.get("review_status") != REVIEW_STATUS_DRAFT_AI:
+                raise SegmentationError(
+                    f"Cache metadata review_status must be 'draft_ai', got {meta.get('review_status')!r}"
+                )
+            return None
+        else:
+            raise SegmentationError("Unsupported cache schema_version.")
     if meta.get("input_sha256") != input_sha256:
         raise SegmentationError("Cache metadata input_sha256 mismatch.")
     if ("series_sha256" in meta or not legacy) and meta.get("series_sha256") != _series_hash(vol):
@@ -1920,6 +2111,8 @@ def _load_from_cache(
     expected_raw_sha = meta.get("raw_labels_sha256")
     if not isinstance(expected_npz_sha, str) or not isinstance(expected_raw_sha, str):
         raise SegmentationError("Cache metadata missing required SHA-256 integrity fields.")
+    if not using_pre_revision_key and meta.get("decoder_revision") != _NIFTI_DECODER_REVISION:
+        raise SegmentationError("Cache decoder revision mismatch.")
 
     try:
         payload = npz_path.read_bytes()
@@ -1939,6 +2132,11 @@ def _load_from_cache(
                 )
             cached_raw = np.array(archive["raw_labels"], copy=True)
             cached_affine = np.array(archive["affine"], copy=True)
+            cached_decoder_rev = (
+                np.array(archive["decoder_revision"], copy=True)
+                if "decoder_revision" in archive.files
+                else None
+            )
     except SegmentationError:
         raise
     except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
@@ -1953,10 +2151,30 @@ def _load_from_cache(
             "Corrupt segmentation cache: decoded raw_labels SHA-256 mismatch."
         )
 
+    if (
+        cached_affine.shape != (4, 4)
+        or cached_affine.dtype == np.dtype(bool)
+        or not bool(np.all(np.isfinite(cached_affine)))
+    ):
+        raise SegmentationError("Corrupt segmentation cache: non-finite or malformed affine in .npz")
+
     try:
         assert_affine_matches(cached_affine, vol.affine, name="cached_segmentation")
     except GeometryError as exc:
         raise SegmentationError(f"Cached segmentation affine mismatch: {exc}") from exc
+
+    if not using_pre_revision_key:
+        if (
+            cached_decoder_rev is None
+            or cached_decoder_rev.dtype != np.uint8
+            or cached_decoder_rev.ndim != 1
+            or cached_decoder_rev.tobytes() != _NIFTI_DECODER_REVISION.encode("ascii")
+        ):
+            raise SegmentationError("Corrupt segmentation cache: .npz decoder_revision mismatch.")
+        if meta.get("cache_sha256") != _cache_digest(
+            "integrity", input_sha256, actual_npz_sha, expected_raw_sha
+        ):
+            raise SegmentationError("Corrupt segmentation cache: decoder-bound checksum mismatch.")
 
     validated_raw, present_ids = _validate_raw_labels(cached_raw, vol)
     labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
@@ -1999,13 +2217,24 @@ def _write_cache_atomic(
     cancel_requested: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Atomically persist ``<sha256>.npz`` and ``<sha256>.meta.json`` via tmp + ``os.replace``."""
+    cache_dir = Path(_normalize_path(cache_dir, "cache_dir", allow_pure=False))
+    if _is_existing_symlink_or_junction(cache_dir) or _path_chain_has_symlink(cache_dir):
+        raise SegmentationError("Refusing to write segmentation cache through a symlink or junction")
+    if cache_dir.exists() and not cache_dir.is_dir():
+        raise SegmentationError("cache_dir must be a directory")
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise SegmentationError(f"Failed to create cache directory: {type(exc).__name__}") from exc
+    if _is_existing_symlink_or_junction(cache_dir) or _path_chain_has_symlink(cache_dir):
+        raise SegmentationError("Refusing to write segmentation cache through a symlink or junction")
 
     npz_path = cache_dir / f"{input_sha256}.npz"
     meta_path = cache_dir / f"{input_sha256}.meta.json"
+    if _is_existing_symlink_or_junction(npz_path) or _is_existing_symlink_or_junction(meta_path):
+        raise SegmentationError("Refusing to overwrite symlinked segmentation cache target")
+    if (npz_path.exists() and npz_path.is_dir()) or (meta_path.exists() and meta_path.is_dir()):
+        raise SegmentationError("Segmentation cache target must not be a directory")
     nonce = uuid.uuid4().hex
     tmp_npz = cache_dir / f".{input_sha256[:16]}.{nonce}.npz.tmp"
     tmp_meta = cache_dir / f".{input_sha256[:16]}.{nonce}.meta.json.tmp"
@@ -2014,28 +2243,66 @@ def _write_cache_atomic(
 
     raw_u8 = np.ascontiguousarray(raw_labels, dtype=np.uint8)
     affine_f64 = np.array(affine, dtype=np.dtype("<f8"), copy=True, order="C")
+    if affine_f64.shape != (4, 4) or not bool(np.all(np.isfinite(affine_f64))):
+        raise SegmentationError("Segmentation cache affine must be a finite 4x4 matrix")
 
+    is_current_schema = metadata.get("schema_version") == CACHE_SCHEMA_VERSION
     try:
         with tmp_npz.open("wb") as fh:
-            np.savez_compressed(fh, raw_labels=raw_u8, affine=affine_f64)
+            if is_current_schema:
+                np.savez_compressed(
+                    fh,
+                    raw_labels=raw_u8,
+                    affine=affine_f64,
+                    decoder_revision=np.frombuffer(_NIFTI_DECODER_REVISION.encode("ascii"), dtype=np.uint8),
+                )
+            else:
+                np.savez_compressed(fh, raw_labels=raw_u8, affine=affine_f64)
+            fh.flush()
+            os.fsync(fh.fileno())
         npz_sha256 = _sha256_bytes(tmp_npz.read_bytes())
 
         full_meta = dict(metadata)
         full_meta["npz_sha256"] = npz_sha256
         full_meta["raw_labels_sha256"] = _sha256_array_le(raw_u8)
+        if is_current_schema:
+            full_meta["decoder_revision"] = _NIFTI_DECODER_REVISION
+            full_meta["cache_sha256"] = _cache_digest(
+                "integrity", input_sha256, npz_sha256, full_meta["raw_labels_sha256"]
+            )
         full_meta["review_status"] = REVIEW_STATUS_DRAFT_AI
 
-        meta_json = json.dumps(full_meta, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        try:
+            meta_json = (
+                json.dumps(
+                    full_meta,
+                    indent=2,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
+        except (TypeError, ValueError) as exc:
+            raise SegmentationError(
+                f"Segmentation cache metadata contains non-finite or non-serializable value: {exc}"
+            ) from exc
         with tmp_meta.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(meta_json)
+            fh.flush()
+            os.fsync(fh.fileno())
 
         check_cancelled(cancel_requested)
+        if _is_existing_symlink_or_junction(npz_path) or _is_existing_symlink_or_junction(meta_path):
+            raise SegmentationError("Refusing to overwrite symlinked segmentation cache target")
         if npz_path.is_file():
             bak_cand = cache_dir / f".{input_sha256[:16]}.{nonce}.npz.bak"
             shutil.copy2(npz_path, bak_cand)
             bak_npz = bak_cand
         atomic_replace_with_retry(tmp_npz, npz_path)
         npz_replaced = True
+        if _is_existing_symlink_or_junction(meta_path):
+            raise SegmentationError("Refusing to overwrite symlinked segmentation cache target")
         atomic_replace_with_retry(tmp_meta, meta_path)
     except BaseException as exc:
         if npz_replaced:
@@ -2239,6 +2506,14 @@ def apply_island_filter(
     """
     if not isinstance(result, SegmentationResult):
         raise SegmentationError(f"Expected SegmentationResult, got {type(result).__name__}")
+    min_vol = _coerce_finite_float(min_volume_mm3, "min_volume_mm3")
+    if min_vol <= 0.0:
+        raise SegmentationError("min_volume_mm3 must be > 0")
+    if isinstance(connectivity, (bool, np.bool_)) or not isinstance(connectivity, (int, np.integer)):
+        raise SegmentationError("connectivity must be 6, 18, or 26 (not bool)")
+    conn = int(connectivity)
+    if conn not in (6, 18, 26):
+        raise SegmentationError(f"connectivity must be 6, 18, or 26, got {conn}")
     new_labels: dict[str, LabelMap] = {}
     reports: dict[str, Any] = {}
     filtered: list[str] = []
@@ -2261,7 +2536,7 @@ def apply_island_filter(
             continue
         try:
             new_lm, rep = filter_islands(
-                lm, name, structure_role="support", min_volume_mm3=min_volume_mm3, connectivity=connectivity
+                lm, name, structure_role="support", min_volume_mm3=min_vol, connectivity=conn
             )
         except (SegPostError, GeometryError) as exc:
             raise SegmentationError(f"Island filter failed for {name!r}: {exc}") from exc
@@ -2274,7 +2549,7 @@ def apply_island_filter(
     meta["island_filtered_labels"] = sorted(filtered)
     meta["warnings"] = list(meta.get("warnings", [])) + new_warnings
     meta["island_filter_reports"] = reports
-    meta["island_filter_params"] = {"min_volume_mm3": float(min_volume_mm3), "connectivity": connectivity}
+    meta["island_filter_params"] = {"min_volume_mm3": min_vol, "connectivity": conn}
     meta["voxel_counts"] = {n: int(np.count_nonzero(l.data)) for n, l in new_labels.items()}
     meta["review_status"] = REVIEW_STATUS_DRAFT_AI
     return SegmentationResult(

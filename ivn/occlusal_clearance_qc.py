@@ -60,6 +60,14 @@ _MAX_SITE_ID_LEN = 128
 _UNIT_TOL = 1e-6
 _DEGEN_AREA_TOL = 1e-12
 _EPS_GEOM = 1e-12
+# Scale-aware ULP boundary consistency tolerance: 1e-9 * max(1.0, abs(thr)) capped at 5e-7
+# so 1e-6 outside any threshold (even near _MAX_RADIUS_MM = 1e6) still fails closed.
+_BOUNDARY_REL_TOL = 1e-9
+_BOUNDARY_MAX_TOL = 5e-7
+
+
+def _boundary_tol(thr: float) -> float:
+    return min(_BOUNDARY_REL_TOL * max(1.0, abs(thr)), _BOUNDARY_MAX_TOL)
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -827,7 +835,7 @@ class InterArchRestorativeSpaceQC:
             )
             if min_v > mean_v or mean_v > max_v:
                 raise OcclusalClearanceError("vertical space metrics violate strict min <= mean <= max")
-            if min_v > probe_h + 1e-9:
+            if min_v > probe_h + _boundary_tol(probe_h):
                 raise OcclusalClearanceError("min_vertical_space_mm exceeds probe_max_height_mm")
             if tilt_v > 90.0:
                 raise OcclusalClearanceError("opposing_plane_tilt_deg must be <= 90")
@@ -837,13 +845,13 @@ class InterArchRestorativeSpaceQC:
                 )
 
             exp_reasons: List[str] = []
-            if min_v < 0.0:
+            if min_v < -_boundary_tol(0.0):
                 exp_reasons.append("OPPOSING_CONTACT_INTERFERENCE")
-            if min_v < min_req:
+            if min_v < min_req - _boundary_tol(min_req):
                 exp_reasons.append("RESTORATIVE_SPACE_INSUFFICIENT")
-            if min_v > max_req:
+            if min_v > max_req + _boundary_tol(max_req):
                 exp_reasons.append("RESTORATIVE_SPACE_EXCESSIVE")
-            if tilt_v > max_tilt_req:
+            if tilt_v > max_tilt_req + _boundary_tol(max_tilt_req):
                 exp_reasons.append("OPPOSING_PLANE_TILT_EXCEEDED")
             exp_reasons_t = tuple(exp_reasons)
             exp_passed = len(exp_reasons_t) == 0
@@ -1465,12 +1473,14 @@ def evaluate_inter_arch_restorative_space_qc(
     u_tri = u_all[F]
     v_tri = v_all[F]
     h_tri = h_all[F]
+    probe_tol = _boundary_tol(probe_h)
+    probe_broadphase_pad = max(1e-6, 4.0 * probe_tol)
     cand_mask = (
         (np.min(u_tri, axis=1) <= radius + _EPS_GEOM)
         & (np.max(u_tri, axis=1) >= -radius - _EPS_GEOM)
         & (np.min(v_tri, axis=1) <= radius + _EPS_GEOM)
         & (np.max(v_tri, axis=1) >= -radius - _EPS_GEOM)
-        & (np.min(h_tri, axis=1) <= probe_h + _EPS_GEOM)
+        & (np.min(h_tri, axis=1) <= probe_h + probe_broadphase_pad)
     )
     cand_indices = np.flatnonzero(cand_mask)
 
@@ -1493,7 +1503,7 @@ def evaluate_inter_arch_restorative_space_qc(
         if clipped is None:
             continue
         tri_h_min, tri_h_max, tri_area_uv, tri_int_h = clipped
-        if tri_h_min > probe_h + 1e-9:
+        if tri_h_min > probe_h + probe_tol:
             continue
 
         # Local unit triangle normal in (u, v, h) coordinates.
@@ -1583,13 +1593,13 @@ def evaluate_inter_arch_restorative_space_qc(
         tilt_deg = 90.0
 
     reasons: List[str] = []
-    if global_h_min < 0.0:
+    if global_h_min < -_boundary_tol(0.0):
         reasons.append("OPPOSING_CONTACT_INTERFERENCE")
-    if global_h_min < site_spec.min_restorative_space_mm:
+    if global_h_min < site_spec.min_restorative_space_mm - _boundary_tol(site_spec.min_restorative_space_mm):
         reasons.append("RESTORATIVE_SPACE_INSUFFICIENT")
-    if global_h_min > site_spec.max_restorative_space_mm:
+    if global_h_min > site_spec.max_restorative_space_mm + _boundary_tol(site_spec.max_restorative_space_mm):
         reasons.append("RESTORATIVE_SPACE_EXCESSIVE")
-    if tilt_deg > site_spec.max_opposing_plane_tilt_deg:
+    if tilt_deg > site_spec.max_opposing_plane_tilt_deg + _boundary_tol(site_spec.max_opposing_plane_tilt_deg):
         reasons.append("OPPOSING_PLANE_TILT_EXCEEDED")
 
     passed = len(reasons) == 0

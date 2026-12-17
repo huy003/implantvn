@@ -20,6 +20,7 @@ Memory & portability guarantees:
 """
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -27,24 +28,138 @@ from scipy import ndimage
 
 from .dicom_io import Volume
 from .geometry import (
-    _EDT_INITIAL_MARGIN_MM,
     _DEFAULT_SURFACE_STEP_MM,
+    _EDT_INITIAL_MARGIN_MM,
     Implant,
+    _TruncatedSinusMask,
     _edt_3d_low_mem,
+    _index_to_lps_affine,
+    _lps_to_index_affine,
     _sample_mask_order0_hit,
+    _slab_step,
     _structure_inside_implant,
+    _take_exact_items,
+    _touches_fov,
     _unpack_mask,
+    _validate_implant,
+    _validate_int_vec3,
+    _validate_non_negative_float,
+    _validate_positive_float,
+    _validate_volume_grid,
     clearance_to_structure,
     conservative_clearance_bound_mm,
     implant_surface_points,
 )
-from .grid import GeometryError, LabelMap
+from .grid import _EXACT_INT_TYPES, GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
 
 # ~39 MiB peak with _edt_3d_low_mem (~20 B/voxel), well below 1/4 of 400^3 float32 (~61 MiB).
 _MAX_BATCH_EDT_VOXELS = 2_000_000
 # ~11.8 MiB peak (~4.6 MiB retained) for lazy per-site crop when caller ROI exceeds budget.
 _LAZY_BATCH_EDT_VOXELS = 600_000
 _LAZY_BATCH_MARGIN_MM = 8.0
+_REAL_SAMPLE_DTYPE_KINDS = ("f", "i", "u")
+_SAMPLE_BIND_ATOL = 1e-4
+
+
+def _mask_sha256_digest(mask: np.ndarray) -> bytes:
+    """Tính chữ ký SHA-256 theo thứ tự KJI trên mảng bool không cấp phát toàn volume."""
+    plain = np.asarray(mask)
+    h = hashlib.sha256()
+    if plain.flags.c_contiguous:
+        h.update(memoryview(plain).cast("B"))
+        return h.digest()
+    nk, nj, ni = plain.shape
+    step_k = _slab_step(nk, nj, ni)
+    for ks in range(0, nk, step_k):
+        slab = np.ascontiguousarray(plain[ks : min(nk, ks + step_k)])
+        h.update(memoryview(slab).cast("B"))
+    return h.digest()
+
+
+def _validate_real_points_3d(arr: object, label: str) -> np.ndarray:
+    """Xác thực ndarray số thực hữu hạn (không bool/complex/object/chuỗi) có shape (N, 3), N >= 1."""
+    if (
+        not isinstance(arr, np.ndarray)
+        or arr.dtype.kind not in _REAL_SAMPLE_DTYPE_KINDS
+        or arr.ndim != 2
+        or arr.shape[0] == 0
+        or arr.shape[1] != 3
+        or not bool(np.all(np.isfinite(arr)))
+    ):
+        raise GeometryError(f"{label}: phải là ndarray số thực hữu hạn shape (N, 3)")
+    return arr
+
+
+def _match_canonical_surface_ijk(
+    imp: Implant,
+    vol_aff: np.ndarray,
+    ijk_in: np.ndarray,
+) -> np.ndarray:
+    """Xác thực ijk_in khớp trọn vẹn lưới implant_surface_points(imp, step_mm=...) dưới vol_aff."""
+    e, _a, axis, length, diameter = _validate_implant(imp)
+    r = diameter / 2.0
+    n_total = int(ijk_in.shape[0])
+    if n_total < 144:
+        raise GeometryError("ijk_pts: số điểm không khớp lưới implant_surface_points")
+
+    def_pts = implant_surface_points(imp, step_mm=_DEFAULT_SURFACE_STEP_MM)
+    def_ijk = _lps_to_index_affine(vol_aff, def_pts)
+    if ijk_in.shape == def_ijk.shape and bool(
+        np.allclose(ijk_in, def_ijk, rtol=0.0, atol=_SAMPLE_BIND_ATOL)
+    ):
+        return def_ijk
+
+    pts_lps = _index_to_lps_affine(vol_aff, ijk_in)
+    t = (pts_lps - e) @ axis
+    non_zero = np.flatnonzero(np.abs(t) > max(1e-6, 1e-6 * length))
+    if non_zero.size == 0:
+        raise GeometryError("ijk_pts: không khớp cấu trúc lưới implant_surface_points")
+    n_ang = int(non_zero[0])
+    if n_ang < 24 or n_total % n_ang != 0:
+        raise GeometryError("ijk_pts: số điểm vòng không khớp implant_surface_points")
+    t1 = float(t[n_ang])
+    if t1 <= 0.0:
+        raise GeometryError("ijk_pts: bước dọc trục không khớp implant_surface_points")
+    n_len = int(round(length / t1)) + 1
+    rem = (n_total // n_ang) - n_len
+    if n_len < 2 or rem < 4 or rem % 2 != 0:
+        raise GeometryError("ijk_pts: số điểm nắp không khớp implant_surface_points")
+    n_rad = rem // 2
+
+    lo_candidates: list[float] = []
+    hi_candidates: list[float] = []
+    if n_ang > 24:
+        hi_candidates.append((2.0 * math.pi * r) / n_ang)
+        lo_candidates.append((2.0 * math.pi * r) / (n_ang + 1))
+    else:
+        lo_candidates.append((2.0 * math.pi * r) / 25.0)
+    if n_len > 2:
+        hi_candidates.append(length / (n_len - 1))
+        lo_candidates.append(length / n_len)
+    else:
+        lo_candidates.append(length / 2.0)
+    if n_rad > 2:
+        hi_candidates.append(r / (n_rad - 1))
+        lo_candidates.append(r / n_rad)
+    else:
+        lo_candidates.append(r / 2.0)
+    lo_s = max(lo_candidates)
+    hi_s = min(hi_candidates) if hi_candidates else lo_s * 2.0
+    if hi_s >= lo_s * (1.0 - 1e-9):
+        for st in (0.5 * (lo_s + hi_s), lo_s * (1.0 + 1e-12), hi_s * (1.0 - 1e-12), lo_s, hi_s):
+            if (
+                st > 0.0
+                and max(24, int(2.0 * np.pi * r / st)) == n_ang
+                and max(2, int(length / st) + 1) == n_len
+                and max(2, int(r / st) + 1) == n_rad
+            ):
+                exp_pts = implant_surface_points(imp, step_mm=st)
+                exp_ijk = _lps_to_index_affine(vol_aff, exp_pts)
+                if ijk_in.shape == exp_ijk.shape and bool(
+                    np.allclose(ijk_in, exp_ijk, rtol=0.0, atol=_SAMPLE_BIND_ATOL)
+                ):
+                    return exp_ijk
+    raise GeometryError("ijk_pts: không khớp phép chiếu affine của implant_surface_points")
 
 
 class BatchClearanceEvaluator:
@@ -80,19 +195,52 @@ class BatchClearanceEvaluator:
         max_edt_voxels: int = _MAX_BATCH_EDT_VOXELS,
     ) -> None:
         if (
-            isinstance(max_edt_voxels, bool)
-            or not isinstance(max_edt_voxels, (int, np.integer))
+            type(max_edt_voxels) not in _EXACT_INT_TYPES
             or int(max_edt_voxels) < 0
         ):
             raise GeometryError(
                 f"max_edt_voxels phải là số nguyên >= 0, nhận {max_edt_voxels!r}"
             )
+        if not isinstance(structure_name, str) or not structure_name.strip():
+            raise GeometryError("structure_name: phải là chuỗi không rỗng")
 
+        init_vol_aff, init_vol_sp = _validate_volume_grid(vol, "vol")
         struct_mask = _unpack_mask(
             structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
         )
+        init_vol_aff_snap = init_vol_aff.copy()
+        init_vol_aff_snap.setflags(write=False)
+
+        if isinstance(structure, LabelMap):
+            raw_mask_source: LabelMap | None = structure
+            raw_mask_affine_source: object = None
+            init_mask_aff = validate_voxel_affine(
+                structure.affine, name=f"{structure_name}.affine"
+            )
+        else:
+            raw_mask_source = None
+            raw_mask_affine_source = mask_affine
+            init_mask_aff = validate_voxel_affine(
+                mask_affine, name=f"{structure_name}.affine"
+            )
+        init_mask_aff_snap = init_mask_aff.copy()
+        init_mask_aff_snap.setflags(write=False)
+
+        raw_mask_array = structure.data if isinstance(structure, LabelMap) else structure
+        self._init_vol_affine: np.ndarray = init_vol_aff_snap
+        self._init_vol_spacing: tuple[float, float, float] = init_vol_sp
+        self._init_vol_shape: tuple[int, int, int] = (
+            int(vol.data.shape[0]),
+            int(vol.data.shape[1]),
+            int(vol.data.shape[2]),
+        )
+        self._init_mask_affine: np.ndarray = init_mask_aff_snap
+        self._raw_mask_source: LabelMap | None = raw_mask_source
+        self._raw_mask_affine_source: object = raw_mask_affine_source
+        self._raw_mask_array: np.ndarray = raw_mask_array
+        self._mask_digest: bytes = _mask_sha256_digest(raw_mask_array)
         self._structure_lm: LabelMap = (
-            structure if isinstance(structure, LabelMap) else LabelMap(struct_mask, vol.affine.copy())
+            structure if isinstance(structure, LabelMap) else LabelMap(raw_mask_array, init_mask_aff_snap)
         )
         self._struct_mask: np.ndarray = struct_mask
         self._vol: Volume = vol
@@ -101,13 +249,15 @@ class BatchClearanceEvaluator:
         self._max_edt_voxels: int = int(max_edt_voxels)
 
         nk, nj, ni = struct_mask.shape
-        (raw_lo_i, raw_lo_j, raw_lo_k), (raw_hi_i, raw_hi_j, raw_hi_k) = roi_bbox_ijk
-        lo_i = max(0, min(ni, int(raw_lo_i)))
-        lo_j = max(0, min(nj, int(raw_lo_j)))
-        lo_k = max(0, min(nk, int(raw_lo_k)))
-        hi_i = max(lo_i, min(ni, int(raw_hi_i)))
-        hi_j = max(lo_j, min(nj, int(raw_hi_j)))
-        hi_k = max(lo_k, min(nk, int(raw_hi_k)))
+        roi_pair = _take_exact_items(roi_bbox_ijk, 2, "roi_bbox_ijk")
+        raw_lo_i, raw_lo_j, raw_lo_k = _validate_int_vec3(roi_pair[0], "roi_bbox_ijk[0]")
+        raw_hi_i, raw_hi_j, raw_hi_k = _validate_int_vec3(roi_pair[1], "roi_bbox_ijk[1]")
+        lo_i = max(0, min(ni, raw_lo_i))
+        lo_j = max(0, min(nj, raw_lo_j))
+        lo_k = max(0, min(nk, raw_lo_k))
+        hi_i = max(lo_i, min(ni, raw_hi_i))
+        hi_j = max(lo_j, min(nj, raw_hi_j))
+        hi_k = max(lo_k, min(nk, raw_hi_k))
         self._roi_bounds_kji: tuple[int, int, int, int, int, int] = (
             lo_k,
             hi_k,
@@ -117,30 +267,119 @@ class BatchClearanceEvaluator:
             hi_i,
         )
 
-        sx, sy, sz = vol.spacing
+        sx, sy, sz = init_vol_sp
         self._cell_diag: float = math.sqrt(sx * sx + sy * sy + sz * sz)
 
         self._sub_edt: np.ndarray | None = None
         self._lazy_edt: np.ndarray | None = None
         self._lazy_bounds_kji: tuple[int, int, int, int, int, int] | None = None
+        self._rebuild_precomputed_edt()
+
+    def _rebuild_precomputed_edt(self) -> None:
+        self._sub_edt = None
+        lo_k, hi_k, lo_j, hi_j, lo_i, hi_i = self._roi_bounds_kji
         if not self._is_empty and hi_k > lo_k and hi_j > lo_j and hi_i > lo_i:
-            sub = struct_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
+            sub = self._struct_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
             if int(sub.size) <= self._max_edt_voxels and bool(sub.any()):
-                self._sub_edt = _edt_3d_low_mem(sub, vol.spacing)
+                self._sub_edt = _edt_3d_low_mem(sub, self._init_vol_spacing)
+
+    def _refresh_mask_cache_if_edited(self) -> None:
+        raw_arr = self._raw_mask_array
+        if self._raw_mask_source is not None and (
+            not isinstance(self._raw_mask_source, LabelMap)
+            or self._raw_mask_source.data is not raw_arr
+        ):
+            raise GeometryError(f"{self._structure_name}: mảng mask đã bị thay thế sau khi khởi tạo")
+        if (
+            not isinstance(raw_arr, np.ndarray)
+            or raw_arr.shape != self._init_vol_shape
+            or raw_arr.dtype != np.dtype(bool)
+        ):
+            raise GeometryError(f"{self._structure_name}: dữ liệu mask không hợp lệ")
+        live_digest = _mask_sha256_digest(raw_arr)
+        if live_digest == self._mask_digest:
+            return
+        self._mask_digest = live_digest
+        self._sub_edt = None
+        self._lazy_edt = None
+        self._lazy_bounds_kji = None
+        is_empty = not bool(raw_arr.any())
+        self._is_empty = is_empty
+        if "sinus" in self._structure_name.casefold() and not is_empty and _touches_fov(raw_arr, self._vol):
+            self._struct_mask = raw_arr.view(_TruncatedSinusMask)
+        else:
+            self._struct_mask = raw_arr
+        self._rebuild_precomputed_edt()
 
     @property
     def is_empty(self) -> bool:
         """True if the structure mask contains zero foreground voxels."""
+        self._refresh_mask_cache_if_edited()
         return self._is_empty
 
     @property
     def uses_batch_edt(self) -> bool:
         """True if an ROI-cropped EDT cache (precomputed or lazy) is active."""
+        self._refresh_mask_cache_if_edited()
         return (self._sub_edt is not None) or (self._lazy_edt is not None)
 
     @property
     def structure_name(self) -> str:
         return self._structure_name
+
+    def _revalidate_live_grid(self) -> tuple[np.ndarray, tuple[float, float, float]]:
+        """Xác thực lại lưới live của volume và mask khớp tuyệt đối bản chụp lúc khởi tạo."""
+        live_vol_aff, live_vol_sp = _validate_volume_grid(self._vol, "vol")
+        live_shape = (
+            int(self._vol.data.shape[0]),
+            int(self._vol.data.shape[1]),
+            int(self._vol.data.shape[2]),
+        )
+        if live_shape != self._init_vol_shape:
+            raise GeometryError(
+                f"BatchClearanceEvaluator: shape volume {live_shape} đã thay đổi so với lúc khởi tạo {self._init_vol_shape}"
+            )
+        if live_vol_sp != self._init_vol_spacing:
+            raise GeometryError(
+                f"BatchClearanceEvaluator: vol.spacing {live_vol_sp} đã thay đổi so với lúc khởi tạo {self._init_vol_spacing}"
+            )
+        if not np.array_equal(live_vol_aff, self._init_vol_affine):
+            raise GeometryError(
+                "BatchClearanceEvaluator: vol.affine đã bị thay đổi sau khi khởi tạo cache EDT"
+            )
+
+        if self._raw_mask_source is not None:
+            if not isinstance(self._raw_mask_source, LabelMap):
+                raise GeometryError(f"{self._structure_name}: LabelMap không hợp lệ")
+            if (
+                not isinstance(self._raw_mask_source.data, np.ndarray)
+                or self._raw_mask_source.data.shape != self._init_vol_shape
+                or self._raw_mask_source.data.dtype != np.dtype(bool)
+            ):
+                raise GeometryError(f"{self._structure_name}: dữ liệu mask đã thay đổi không hợp lệ")
+            if self._raw_mask_source.data is not self._raw_mask_array:
+                raise GeometryError(f"{self._structure_name}: mảng mask đã bị thay thế sau khi khởi tạo")
+            live_mask_aff = validate_voxel_affine(
+                self._raw_mask_source.affine, name=f"{self._structure_name}.affine"
+            )
+        else:
+            if (
+                not isinstance(self._raw_mask_array, np.ndarray)
+                or self._raw_mask_array.shape != self._init_vol_shape
+                or self._raw_mask_array.dtype != np.dtype(bool)
+            ):
+                raise GeometryError(f"{self._structure_name}: dữ liệu mask không hợp lệ")
+            live_mask_aff = validate_voxel_affine(
+                self._raw_mask_affine_source, name=f"{self._structure_name}.affine"
+            )
+
+        if not np.array_equal(live_mask_aff, self._init_mask_affine):
+            raise GeometryError(
+                f"{self._structure_name}: affine của mask đã bị thay đổi sau khi khởi tạo cache EDT"
+            )
+        assert_affine_matches(live_mask_aff, live_vol_aff, self._structure_name)
+        self._refresh_mask_cache_if_edited()
+        return live_vol_aff, live_vol_sp
 
     def _cropped_box_around_q(
         self,
@@ -148,8 +387,8 @@ class BatchClearanceEvaluator:
         margin_mm: float,
     ) -> tuple[int, int, int, int, int, int]:
         q_k0, q_k1, q_j0, q_j1, q_i0, q_i1 = q_bounds
-        nk, nj, ni = self._vol.data.shape
-        sx, sy, sz = self._vol.spacing
+        nk, nj, ni = self._init_vol_shape
+        sx, sy, sz = self._init_vol_spacing
         pk = int(math.ceil(margin_mm / sz))
         pj = int(math.ceil(margin_mm / sy))
         pi = int(math.ceil(margin_mm / sx))
@@ -185,11 +424,11 @@ class BatchClearanceEvaluator:
         ):
             return None, None
 
-        nk, nj, ni = self._vol.data.shape
+        nk, nj, ni = self._init_vol_shape
         coords = np.vstack((ijk[:, 2] - lo_k, ijk[:, 1] - lo_j, ijk[:, 0] - lo_i))
         d = ndimage.map_coordinates(edt, coords, order=1)
 
-        sx, sy, sz = self._vol.spacing
+        sx, sy, sz = self._init_vol_spacing
         gaps: list[float] = []
         if lo_k > 0:
             gaps.append((q_k0 - lo_k + 1) * sz)
@@ -216,10 +455,12 @@ class BatchClearanceEvaluator:
             surface_hit = False
         else:
             surface_hit = _sample_mask_order0_hit(self._struct_mask, ijk)
-        interior_hit = _structure_inside_implant(imp, self._struct_mask, self._vol)
+        interior_hit = _structure_inside_implant(
+            imp, self._struct_mask, self._vol, aff=self._init_vol_affine
+        )
         collision = bool(surface_hit or interior_hit)
-        half_voxel = 0.5 * max(self._vol.spacing)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
-        bound = conservative_clearance_bound_mm(imp, self._vol.spacing, surface_step_mm)
+        half_voxel = 0.5 * max(self._init_vol_spacing)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
+        bound = conservative_clearance_bound_mm(imp, self._init_vol_spacing, surface_step_mm)
         measured = 0.0 if collision else max(0.0, float(d_min - bound))
         k = int(np.argmin(d))
         return (
@@ -255,14 +496,41 @@ class BatchClearanceEvaluator:
         ``surface_step_mm`` must be the step used to build ``surface_pts`` (default 0.1 mm, same as
         ``implant_surface_points``): it fixes the surface-sampling term of the conservative bound.
         """
+        live_vol_aff, _ = self._revalidate_live_grid()
+        _validate_implant(imp)
+        budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
+        step = _validate_positive_float(surface_step_mm, "surface_step_mm")
+
+        if surface_pts is not None:
+            _validate_real_points_3d(surface_pts, "surface_pts")
+        if ijk_pts is not None:
+            _validate_real_points_3d(ijk_pts, "ijk_pts")
+
         if self._is_empty:
             raise GeometryError(
                 f"{self._structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'"
             )
 
-        pts = implant_surface_points(imp) if surface_pts is None else surface_pts
-        ijk = self._vol.lps_to_index(pts) if ijk_pts is None else ijk_pts
-        nk, nj, ni = self._vol.data.shape
+        expected_pts = implant_surface_points(imp, step_mm=step)
+        expected_ijk = _lps_to_index_affine(live_vol_aff, expected_pts)
+        if surface_pts is not None and (
+            surface_pts.shape != expected_pts.shape
+            or not bool(np.allclose(surface_pts, expected_pts, rtol=0.0, atol=_SAMPLE_BIND_ATOL))
+        ):
+            raise GeometryError(
+                "surface_pts: không khớp hình học implant pose và surface_step_mm đã yêu cầu"
+            )
+        if ijk_pts is not None and (
+            ijk_pts.shape != expected_ijk.shape
+            or not bool(np.allclose(ijk_pts, expected_ijk, rtol=0.0, atol=_SAMPLE_BIND_ATOL))
+        ):
+            raise GeometryError(
+                "ijk_pts: không khớp phép chiếu affine của implant pose và surface_step_mm"
+            )
+        pts = expected_pts
+        ijk = expected_ijk
+
+        nk, nj, ni = self._init_vol_shape
         shape = np.array([ni, nj, nk])
         if np.any(ijk < 0) or np.any(ijk > shape - 1):
             raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
@@ -278,7 +546,7 @@ class BatchClearanceEvaluator:
         # 1. Precomputed batch ROI cache (when caller ROI fit within max_edt_voxels).
         if self._sub_edt is not None:
             res, _ = self._try_eval_cached_edt(
-                self._sub_edt, self._roi_bounds_kji, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
+                self._sub_edt, self._roi_bounds_kji, imp, pts, ijk, q_bounds, budget, step
             )
             if res is not None:
                 return res
@@ -292,8 +560,8 @@ class BatchClearanceEvaluator:
                     pts,
                     ijk,
                     q_bounds,
-                    error_budget_mm,
-                    surface_step_mm,
+                    budget,
+                    step,
                 )
                 if res is not None:
                     return res
@@ -312,9 +580,9 @@ class BatchClearanceEvaluator:
                     # Release previous lazy cache before allocating a new one.
                     self._lazy_edt = None
                     self._lazy_bounds_kji = None
-                    edt = _edt_3d_low_mem(sub, self._vol.spacing)
+                    edt = _edt_3d_low_mem(sub, self._init_vol_spacing)
                     res, d_min = self._try_eval_cached_edt(
-                        edt, bounds, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
+                        edt, bounds, imp, pts, ijk, q_bounds, budget, step
                     )
                     if res is not None:
                         self._lazy_edt = edt
@@ -333,10 +601,10 @@ class BatchClearanceEvaluator:
                             lo2_k, hi2_k, lo2_j, hi2_j, lo2_i, hi2_i = bounds2
                             edt2 = _edt_3d_low_mem(
                                 self._struct_mask[lo2_k:hi2_k, lo2_j:hi2_j, lo2_i:hi2_i],
-                                self._vol.spacing,
+                                self._init_vol_spacing,
                             )
                             res2, _ = self._try_eval_cached_edt(
-                                edt2, bounds2, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
+                                edt2, bounds2, imp, pts, ijk, q_bounds, budget, step
                             )
                             if res2 is not None:
                                 self._lazy_edt = edt2
@@ -349,8 +617,9 @@ class BatchClearanceEvaluator:
             imp,
             self._structure_lm,
             self._vol,
-            error_budget_mm=error_budget_mm,
+            error_budget_mm=budget,
             structure_name=self._structure_name,
+            surface_step_mm=step,
         )
 
 
@@ -368,8 +637,14 @@ def surface_containment_ratio(
     with zero full-volume or uint8 copy. Raises ``GeometryError`` on invalid mask/affine
     or implant outside volume FOV.
     """
+    _validate_implant(imp)
+    vol_aff, _ = _validate_volume_grid(vol, "vol")
     bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
-    ijk = vol.lps_to_index(implant_surface_points(imp)) if ijk_pts is None else ijk_pts
+    if ijk_pts is None:
+        ijk = _lps_to_index_affine(vol_aff, implant_surface_points(imp))
+    else:
+        valid_ijk = _validate_real_points_3d(ijk_pts, "ijk_pts")
+        ijk = _match_canonical_surface_ijk(imp, vol_aff, np.asarray(valid_ijk, dtype=np.float64))
     nk, nj, ni = bone_mask.shape
     shape = np.array([ni, nj, nk])
     if np.any(ijk < 0) or np.any(ijk > shape - 1):

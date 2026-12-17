@@ -214,7 +214,8 @@ class ImplantEditPanel:
         if box is None:
             return
         allowed = (self.editor is not None and self.session.current_step == 7
-                   and self._handles_allowed(self.editor) and not self.session.gate.is_intake_blocked)
+                   and self._handles_allowed(self.editor)
+                   and getattr(self.session.gate, "is_intake_blocked", None) is False)
         box.setEnabled(allowed)
         panel = getattr(self, "multi_panel", None)
         if not allowed or (panel is not None and not panel.same_context()):

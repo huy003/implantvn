@@ -476,6 +476,8 @@ def test_fail_closed_on_invalid_case_and_unapproved_when_required(tmp_path: Path
     # 4. require_approved=True trên ca chưa duyệt
     draft_case = copy.deepcopy(_make_approved_case())
     draft_case["review_status"] = "draft_ai"
+    if isinstance(draft_case.get("clinician_approval"), dict):
+        draft_case["clinician_approval"]["status"] = "draft_ai"
     with pytest.raises(ReportPDFError, match="require_approved"):
         generate_report_pdf(draft_case, tmp_path / "unapproved.pdf", require_approved=True)
     assert not (tmp_path / "unapproved.pdf").exists()

@@ -4126,6 +4126,14 @@ def evaluate_scanbody_mesh_geometry_qc(
         & (h_signed > 0.0)
         & (h_signed < recess_limit)
     )
+    # Include non-cap lateral faces with h_signed <= 0 (steep kink >= 105 deg re-entrant V-bevel flanks)
+    # when checking sharp axial planar neighbor creases against candidate recessed lateral flats.
+    is_crease_lat_face = (
+        non_cap_mask
+        & (abs_dot_axis <= _SCANBODY_LAT_SIN)
+        & ok_ra
+        & (h_signed < recess_limit)
+    )
     bevel_region_mask = is_oblique_face | is_recessed_lat_face
     if len(fa) > 0:
         both_lat = is_recessed_lat_face[fa] & is_recessed_lat_face[fb]
@@ -4134,6 +4142,202 @@ def evaluate_scanbody_mesh_geometry_qc(
     else:
         edge_keep_bevel = np.empty((0,), dtype=bool)
     bevel_comps = _scanbody_connected_components(len(f), bevel_region_mask, fa, fb, edge_keep_bevel)
+
+    v_axis_proj = v_c @ axis
+    lat_sub_id = np.full(len(f), -1, dtype=np.int64)
+    lat_sub_raw_area = np.empty((0,), dtype=np.float64)
+    lat_sub_planar_area = np.empty((0,), dtype=np.float64)
+    lat_sub_planar_rms = np.empty((0,), dtype=np.float64)
+    lat_sub_planar_normal: list[np.ndarray | None] = []
+    lat_sub_adj: dict[int, dict[int, tuple[float, float, float]]] = {}
+    if len(fa) > 0 and bool(np.any(is_crease_lat_face)):
+        crease_lat_subs = _scanbody_connected_components(
+            len(f), is_crease_lat_face, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
+        )
+        lat_sub_raw_area = np.zeros(len(crease_lat_subs), dtype=np.float64)
+        lat_sub_planar_area = np.zeros(len(crease_lat_subs), dtype=np.float64)
+        lat_sub_planar_rms = np.full(len(crease_lat_subs), np.inf, dtype=np.float64)
+        lat_sub_planar_normal = [None] * len(crease_lat_subs)
+        for s_idx, sc in enumerate(crease_lat_subs):
+            lat_sub_id[sc] = s_idx
+            lat_sub_raw_area[s_idx] = float(np.sum(face_areas[sc]))
+            s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
+            if s_fit is None:
+                continue
+            _, sn_u, sa_u, s_rms_u = s_fit
+            s_ma = float(np.sum(face_areas[sc] * (face_normals[sc] @ sn_u)) / sa_u)
+            if not math.isfinite(s_ma) or s_ma < _SCANBODY_OFFCYL_MEAN_COS:
+                continue
+            s_ang = np.degrees(np.arccos(np.clip(face_normals[sc] @ sn_u, -1.0, 1.0)))
+            s_nrms = float(np.sqrt(np.average(s_ang ** 2, weights=face_areas[sc])))
+            if math.isfinite(s_nrms) and s_nrms <= _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG:
+                lat_sub_planar_area[s_idx] = sa_u
+                lat_sub_planar_rms[s_idx] = s_rms_u
+                lat_sub_planar_normal[s_idx] = sn_u
+
+        # Build shared axial edge-span adjacency across crease_lat_subs so narrow chamfer/fillet strips
+        # along a stepped-collar V-bevel apex cannot hide the opposing planar V-flank (P2-1).
+        cross_sub_e = (lat_sub_id[fa] >= 0) & (lat_sub_id[fb] >= 0) & (lat_sub_id[fa] != lat_sub_id[fb])
+        for ei in np.flatnonzero(cross_sub_e):
+            fa_i = int(fa[ei])
+            fb_i = int(fb[ei])
+            sa_i = int(lat_sub_id[fa_i])
+            sb_i = int(lat_sub_id[fb_i])
+            fa_vs = f[fa_i]
+            fb_vs = f[fb_i]
+            shared_v = [
+                int(v_id)
+                for v_id in (int(fa_vs[0]), int(fa_vs[1]), int(fa_vs[2]))
+                if v_id == int(fb_vs[0]) or v_id == int(fb_vs[1]) or v_id == int(fb_vs[2])
+            ]
+            if len(shared_v) < 2:
+                continue
+            za = float(v_axis_proj[shared_v[0]])
+            zb = float(v_axis_proj[shared_v[1]])
+            zlo_e = za if za <= zb else zb
+            zhi_e = zb if za <= zb else za
+            zlen_e = abs(zb - za)
+            for s_u, s_v in ((sa_i, sb_i), (sb_i, sa_i)):
+                m_u = lat_sub_adj.setdefault(s_u, {})
+                prev_t = m_u.get(s_v)
+                if prev_t is None:
+                    m_u[s_v] = (zlo_e, zhi_e, zlen_e)
+                else:
+                    m_u[s_v] = (
+                        zlo_e if zlo_e < prev_t[0] else prev_t[0],
+                        zhi_e if zhi_e > prev_t[1] else prev_t[1],
+                        prev_t[2] + zlen_e,
+                    )
+
+    def _is_vetoed_by_sharp_axial_lat_flank(
+        cand_comp: np.ndarray, n_cand: np.ndarray, a_cand: float
+    ) -> bool:
+        if len(fa) == 0 or len(lat_sub_planar_area) == 0:
+            return False
+        in_cand = np.zeros(len(f), dtype=bool)
+        in_cand[cand_comp] = True
+        bnd_sharp = (in_cand[fa] ^ in_cand[fb]) & (edge_dot < _SCANBODY_FLAT_EDGE_COS)
+        if not bool(np.any(bnd_sharp)):
+            return False
+        cand_verts = np.unique(f[cand_comp].ravel())
+        if len(cand_verts) == 0:
+            return False
+        cand_z = v_axis_proj[cand_verts]
+        cand_z_s = float(np.max(cand_z) - np.min(cand_z))
+        cand_subs = {int(s_id) for s_id in lat_sub_id[cand_comp].tolist() if int(s_id) >= 0}
+        nb_z_min: dict[int, float] = {}
+        nb_z_max: dict[int, float] = {}
+        nb_z_len: dict[int, float] = {}
+        for ei in np.flatnonzero(bnd_sharp):
+            fa_i = int(fa[ei])
+            fb_i = int(fb[ei])
+            nb_f = fb_i if bool(in_cand[fa_i]) else fa_i
+            nb_s = int(lat_sub_id[nb_f])
+            if nb_s < 0:
+                continue
+            fa_vs = f[fa_i]
+            fb_vs = f[fb_i]
+            shared_v = [
+                int(v_id)
+                for v_id in (int(fa_vs[0]), int(fa_vs[1]), int(fa_vs[2]))
+                if v_id == int(fb_vs[0]) or v_id == int(fb_vs[1]) or v_id == int(fb_vs[2])
+            ]
+            if len(shared_v) >= 2:
+                za = float(v_axis_proj[shared_v[0]])
+                zb = float(v_axis_proj[shared_v[1]])
+                zlo_e = za if za <= zb else zb
+                zhi_e = zb if za <= zb else za
+                prev_lo = nb_z_min.get(nb_s)
+                if prev_lo is None or zlo_e < prev_lo:
+                    nb_z_min[nb_s] = zlo_e
+                prev_hi = nb_z_max.get(nb_s)
+                if prev_hi is None or zhi_e > prev_hi:
+                    nb_z_max[nb_s] = zhi_e
+                nb_z_len[nb_s] = nb_z_len.get(nb_s, 0.0) + abs(zb - za)
+            else:
+                nb_z_len.setdefault(nb_s, 0.0)
+
+        nb_thresh = 0.25 * a_cand
+        sustained_area_floor = min(0.25, 0.01 * a_cand)
+        for nb_s, c_len in nb_z_len.items():
+            if lat_sub_planar_area[nb_s] <= 0.0:
+                continue
+            if lat_sub_planar_area[nb_s] >= nb_thresh:
+                return True
+            nb_n = lat_sub_planar_normal[nb_s]
+            if (
+                nb_n is not None
+                and float(np.dot(n_cand, nb_n)) < _SCANBODY_FLAT_EDGE_COS
+                and cand_z_s > 1e-6
+                and lat_sub_planar_area[nb_s] >= sustained_area_floor
+                and lat_sub_planar_rms[nb_s] <= max(p_tol, 0.02)
+            ):
+                c_lo = nb_z_min.get(nb_s)
+                c_hi = nb_z_max.get(nb_s)
+                if (
+                    c_lo is not None
+                    and c_hi is not None
+                    and (c_hi - c_lo) >= 0.30 * cand_z_s
+                    and c_len >= 0.30 * cand_z_s
+                ):
+                    return True
+
+        # Bound the transition by cumulative surface area over a sustained
+        # axial span, so subdividing a narrow fillet cannot hide a V-flank.
+        if cand_z_s > 1e-6 and lat_sub_adj:
+            # Preserve the former four 5%-area patches' physical envelope.
+            # A short flank can have a fillet larger than one patch budget.
+            patch_area_cap = max(sustained_area_floor, 0.05 * a_cand)
+            strip_area_cap = 0.20 * a_cand
+            min_ax_span = 0.30 * cand_z_s
+            reached: dict[int, list[tuple[float, float, float]]] = {}
+            bfs_q: list[tuple[int, float, float, float]] = []
+
+            def enqueue_strip(sub: int, lo: float, hi: float, area: float) -> None:
+                # A cycle can only shrink the interval and increase cost.
+                # Keep distinct intervals for paths reaching different flanks.
+                patch_area = float(lat_sub_raw_area[sub])
+                total = area + patch_area
+                if patch_area >= patch_area_cap or total >= strip_area_cap:
+                    return
+                spans = reached.setdefault(sub, [])
+                if any(prev_lo <= lo and prev_hi >= hi and cost <= total for prev_lo, prev_hi, cost in spans):
+                    return
+                spans.append((lo, hi, total))
+                bfs_q.append((sub, lo, hi, total))
+
+            for nb_s, c_len in nb_z_len.items():
+                c_lo = nb_z_min.get(nb_s)
+                c_hi = nb_z_max.get(nb_s)
+                if (
+                    c_lo is not None
+                    and c_hi is not None
+                    and (c_hi - c_lo) >= min_ax_span
+                    and c_len >= min_ax_span
+                ):
+                    enqueue_strip(nb_s, c_lo, c_hi, 0.0)
+
+            q_head = 0
+            while q_head < len(bfs_q):
+                cur_s, z_lo, z_hi, area = bfs_q[q_head]
+                q_head += 1
+                for nxt_s, (p_lo, p_hi, p_len) in lat_sub_adj.get(cur_s, {}).items():
+                    if nxt_s in cand_subs:
+                        continue
+                    ov_lo = z_lo if z_lo >= p_lo else p_lo
+                    ov_hi = z_hi if z_hi <= p_hi else p_hi
+                    if (ov_hi - ov_lo) < min_ax_span or p_len < min_ax_span:
+                        continue
+                    nxt_n = lat_sub_planar_normal[nxt_s]
+                    if (
+                        nxt_n is not None
+                        and float(np.dot(n_cand, nxt_n)) < _SCANBODY_FLAT_EDGE_COS
+                        and float(lat_sub_planar_area[nxt_s]) >= sustained_area_floor
+                        and float(lat_sub_planar_rms[nxt_s]) <= max(p_tol, 0.02)
+                    ):
+                        return True
+                    enqueue_strip(nxt_s, ov_lo, ov_hi, area)
+        return False
 
     def _eval_bevel_comp(comp: np.ndarray) -> tuple[np.ndarray, float, float] | None:
         fit = _scanbody_fit_plane_cluster(comp, v_c, f, face_normals, face_areas)
@@ -4185,6 +4389,8 @@ def evaluate_scanbody_mesh_geometry_qc(
                             min_chord_span = 0.40 * max(est_r - d_plane, recess_tol)
                             if n_rms_deg > _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG or vr_span < min_chord_span:
                                 return None
+                if _is_vetoed_by_sharp_axial_lat_flank(comp, n_u, a_u):
+                    return None
         return n_u, a_u, rms_u
 
     bevel_candidates: list[tuple[np.ndarray, float, float]] = []
@@ -4221,47 +4427,10 @@ def evaluate_scanbody_mesh_geometry_qc(
                     sub_comps = _scanbody_connected_components(
                         len(f), sub_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
                     )
-                    if is_lat_sub and len(sub_comps) > 1:
-                        # Reject any recessed-lateral sub-facet sharing a sharp crease (edge_dot < cos(2 deg))
-                        # with another large coplanar recessed-lateral sub-facet (e.g., stepped-collar V-bevel).
-                        sub_id = np.full(len(f), -1, dtype=np.int64)
-                        sub_planar_area = np.zeros(len(sub_comps), dtype=np.float64)
-                        for s_idx, sc in enumerate(sub_comps):
-                            sub_id[sc] = s_idx
-                            s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
-                            if s_fit is None:
-                                continue
-                            _, sn_u, sa_u, _ = s_fit
-                            s_ma = float(np.sum(face_areas[sc] * (face_normals[sc] @ sn_u)) / sa_u)
-                            if not math.isfinite(s_ma) or s_ma < _SCANBODY_OFFCYL_MEAN_COS:
-                                continue
-                            s_ang = np.degrees(np.arccos(np.clip(face_normals[sc] @ sn_u, -1.0, 1.0)))
-                            s_nrms = float(np.sqrt(np.average(s_ang ** 2, weights=face_areas[sc])))
-                            if math.isfinite(s_nrms) and s_nrms <= _SCANBODY_BEVEL_OVAL_MAX_NRMS_DEG:
-                                sub_planar_area[s_idx] = sa_u
-                        sharp_e = (sub_id[fa] >= 0) & (sub_id[fb] >= 0) & (sub_id[fa] != sub_id[fb]) & (
-                            edge_dot < _SCANBODY_FLAT_EDGE_COS
-                        )
-                        adj_subs: list[set[int]] = [set() for _ in range(len(sub_comps))]
-                        for ei in np.flatnonzero(sharp_e):
-                            ia = int(sub_id[fa[ei]])
-                            ib = int(sub_id[fb[ei]])
-                            adj_subs[ia].add(ib)
-                            adj_subs[ib].add(ia)
-                        for s_idx, sub_comp in enumerate(sub_comps):
-                            cand_res = _eval_bevel_comp(sub_comp)
-                            if cand_res is None:
-                                continue
-                            _, a_cand, _ = cand_res
-                            nb_thresh = 0.25 * a_cand
-                            if any(sub_planar_area[nb] >= nb_thresh for nb in adj_subs[s_idx]):
-                                continue
+                    for sub_comp in sub_comps:
+                        cand_res = _eval_bevel_comp(sub_comp)
+                        if cand_res is not None:
                             bevel_candidates.append(cand_res)
-                    else:
-                        for sub_comp in sub_comps:
-                            cand_res = _eval_bevel_comp(sub_comp)
-                            if cand_res is not None:
-                                bevel_candidates.append(cand_res)
 
     # Select winning bevel candidate deterministically (prefer largest passing; else largest overall),
     # and fail closed on ambiguous multi-flat ties (prevents SE(3) normal branch flips).
