@@ -1,0 +1,34 @@
+VERDICT: FAIL
+Audited Commit SHA: ef158700
+P0: 0 | P1: 2 | P2: 0 | P3: 0
+
+# AUDIT_V2145R — Delta Cross-Ecosystem Sign-Off of `V2-145` R2 (`BSP-M6-08`)
+
+**Hold sign-off — 6/8 `AUDIT_V2145` findings are closed (`P0-1`, `P1-1`, `P1-3`, `P2-1`, `P2-2`, `P3-1`), while 2 residual `P1` geometric defects remain in the R2 fixes for `P0-2` and `P1-2` on both runtimes.**
+
+## 1. Scope, Gates & Closed Findings (`.venv 3.14.6` & Headless `PythonSlicer 3.9.10`)
+- **Git & gates:** `HEAD == team/V2-145 == ef158700` (merges `main @ 48b8e7b3` at `c3ab8a3e`), `0` edits in `tests/contracts/`, clean `git diff --check main...HEAD`, clean `git merge-tree --write-tree main HEAD` (`c7f3e80d2173cacb3a51ac63200094753df09de5` vs `main @ 3ea6517f`), `AST_39_OK 3`, `237/237` raises use zero-echo `from None`, `check_portability.py` `0` violations, `check_windows_readiness.py` `0` findings (`312` files), `check_wp_gate.py --wp V2-145 --base main` `OK`.
+- **Dual-runtime suite & live demo bundles:** `tests/test_v2_145_fixation_pin_trajectory_and_safety_qc.py` (`-n 1`, `0` skips) passed **`95/95`** on `.venv` (`Python 3.14.6 / NumPy 2.5.5`, `14.36s`) and **`95/95`** on headless `PythonSlicer` (`Python 3.9.10 / NumPy 1.26.4 / VTK 9.2.20230607`), including live `real_lower` (`PASS, eng=10.00 mm, span=36.38 mm`) and `real_upper` (`PASS, eng=10.00 mm, span=47.60 mm`) via `get_real_bundle()`.
+- **Closed R1 findings (6/8 verified on both runtimes):**
+  - **`P0-1` (Closed):** `ReviewGraph()`, `build_review_graph('mandible')`, and `build_review_graph('maxilla')` pass with zero mutation; legacy `{a, log}`, plain `list` `_log_entries`, deleted/replaced `ReviewGraph.log`, subclasses, extra/missing keys, and `EvilStr` keys fail closed.
+  - **`P1-1` (Closed):** `has_bone_entry=True` with `entry_skive_angle_deg=None` fails closed; process-bound HMAC-SHA256 `_provenance_seal` + SHA-256 `bone_mesh_digest` blocks forged mid-air `PASS` even when `FixationPinQC.validate` is monkeypatched out.
+  - **`P1-3` (Closed):** `P_GRAZE` fails closed (`0.0 mm`, `20/20 FAIL`) across 20 random `SE(3) 3000 mm` poses (`0` flips).
+  - **`P2-1` / `P2-2` / `P3-1` (Closed):** Confusable/NFKC/dash/casefold duplicate IDs (`10/10`), sliver triangles (`20/20` at `5000 mm` -> `MESH_TOPOLOGY_INVALID`), and `<= 1e-9 mm` zero-arc `VitalPolylineObstacleSpec` polylines all fail closed with `main`'s `ivn.phi_f06_guard` intact.
+
+## 2. Residual Blocking Findings (`P1`: 2 — Identical on `.venv 3.14.6` & `PythonSlicer 3.9.10`)
+
+### `P1-1` (`ivn/fixation_pin_qc.py:1403-1442`, residual from `P0-2`) — `_shaft_contained` Discards `(core_lo, core_hi)`: Collapses Curved & `VTK_FLOAT` (`float32`) Bone Meshes to `0.0 mm FAIL` and Flips `FAIL -> PASS` Non-Monotonically When Drilling Deeper Through Sloped Lingual Cortex
+- **What works:** `P_149`/`P_151` sublingual-fossa perforation (`9.9`/`10.1 mm FAIL`), flat-box `z=1.99 mm` fenestration, buried sleeve `(0, 2, -4)`, and mid-air converging span (`6.3246 mm FAIL`) are fixed.
+- **Root cause:** `_shaft_contained` computes oblique aperture collars `(core_lo, core_hi)` (`lines 1403-1421`) **but clips candidate facets to raw `(lo, hi)` (`line 1425`)**, relying on `coplanar <= 1e-9` (`line 1418`) to drop entry/exit cap facets and skipping `exit_faces` whenever `exit_t > hi + roundoff` (`line 1405`):
+  1. **Curved bone meshes fail at `0°–3°` skive:** On `vtkSphereSource(Radius=25.0, ThetaResolution=64, PhiResolution=64)` (or a `0.44 mm`-facet `R=25 mm` cylinder, `float32` or `float64`), `FixationPinSpec("P_VTK", (0.0, -27.0, 0.5), (0.0, 1.0, 0.0), 0.75, 2.0, 10.0, 0.0)` into `50 mm` solid bone (`skive=2.81°`) returns `FAIL` (`eng=0.0 mm`) because neighboring curved buccal facets within `r < 0.75 mm` have `axial > entry = lo` and deviate `> 1e-9 mm` from the hit facet plane.
+  2. **`VTK_FLOAT` (`np.float32`) flat meshes fail on oblique pins:** Rotating box `[-20,20]×[0,10]×[-10,2]` (`seed=7, 50 mm`) and casting vertices to `np.float32` (default `vtkPolyData` precision), a `15°` buccal pin (`p0=(-2*sin 15°,-2*cos 15°,-4)`, `u=(sin 15°,cos 15°,0)`, `r=0.75, off=2, depth=7`) passes in `float64` (`eng=7.0 mm`) but fails in `float32` (`eng=0.0 mm`) because `~1e-5 mm` `float32` quad non-coplanarity exceeds `1e-9`.
+  3. **Non-monotonic sloped lingual `FAIL -> PASS` flip:** On sloped lingual box `V=[[-10,0,-10],[10,0,-10],[10,15,-10],[-10,5,-10],[-10,0,10],[10,0,10],[10,15,10],[-10,5,10]]`, `FixationPinSpec("P_SL", (0,-2,0), (0,1,0), 1.0, 2.0, 9.8, 0.0)` returns **`FAIL (eng=0.0 mm)`** (`exit_t=12.0 > hi=11.8` skips `exit_faces`), whereas drilling `0.25 mm` **deeper** (`depth=10.05`) triggers `coplanar` removal on `exit_faces` and flips to **`PASS (eng=10.0 mm, protr=0.05 mm)`** despite `0.55 mm` axial rim protrusion at `x=-1.0 mm`.
+- **Fix:** Always evaluate `core_hi` from `exit_faces` regardless of `hi < exit_t`, clip lateral breach checks strictly to the interior collar `[max(lo, core_lo), min(hi, core_hi)]` (instead of raw `[lo, hi]` + `1e-9` infinite coplanarity), and measure full-cross-section purchase over `[max(t_start, core_lo_entry), min(t_end, core_hi_exit)]` with peripheral lingual protrusion `max(0.0, t_end - core_hi_exit)`.
+
+### `P1-2` (`ivn/fixation_pin_qc.py:1767-1788`, `fixation_pin_step.py:464-485`, residual from `P1-2`) — Skew Tapered-Frustum Interior Collisions Still Stall POCS and Return `PASS` (`implant_collision=False`)
+- **Root cause:** Equal-radius skew cylinders (`r20 == r21`) are fixed by `axis_pair`, but for a **tapered** implant frustum (`alpha = |r20 - r21|/L2 > 0`) at small skew angle `theta > alpha`, minimum surface distance occurs at an interior axial station far from both `gjk_pair` (end caps) and `axis_pair` (centerline closest point), where 256 POCS steps contract by `sin^2(theta) ~ 3e-4`/step and stall before reaching the overlap.
+- **Reproducer (both runtimes):** On box `[-30,30]×[0,60]×[-30,30]`, `theta=0.018`, `u2=(0, cos(theta), sin(theta))`, `p2=[0.733614680019, 35.0, 0.0] - 34.0*u2`, `FixationPinSpec("P_TAP", (0,-2,0), (0,1,0), 0.30, 2.0, 50.0, 0.0)` vs `PlannedImplantObstacleSpec("IMP_TAP", tuple(p2), tuple(p2 + 35.0*u2), 0.65, 0.30)` (`min_implant_clearance_mm=0.0`) has true signed penetration **`-8.315e-8 mm`** (`83× _CONTACT_TOL_MM`), yet both core and diagnostics return **`status="PASS"`, `implant_collision=False`, `min_implant_clearance_mm=1.168e-6`**.
+- **Fix:** Use existing `_brent_minimize_1d` / `_brent_mirror` over `s in [0, L1]` on `_frustum_sd_single(rel + _project_point_onto_frustum(s*u1 - rel, u2, L2, r20, r21), u1, L1, r10, r11)` (and symmetric `s2 in [0, L2]`) to detect `<= _CONTACT_TOL_MM` collisions and seed POCS.
+
+## 3. Verification Tier
+- **Tier:** `local macOS synthetic + real_lower/real_upper headless smoke (.venv Python 3.14.6 & headless PythonSlicer 3.9.10); NOT clinical validation` (no Slicer GUI, no Windows clinic workstation run, no clinician approval).
