@@ -39,8 +39,11 @@ from ivn.placement_deviation_qc import (
     SitePlacementDeviation as _SITE_CLS,
     _validate_placement_identifier as _VALIDATE_CLEAN_ID,
 )
-from ivn import review as _review
-from ivn.review import Artifact as _ARTIFACT_CLS, ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    Artifact as _ARTIFACT_CLS,
+    ReviewGraph as _REVIEW_GRAPH_CLS,
+    _AuditLogList as _AUDIT_LOG_LIST_CLS,
+)
 
 __all__ = [
     "PlacementDeviationStepError",
@@ -67,10 +70,19 @@ _THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
 _SITE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_SITE_CLS))
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
 
-_GRAPH_FIELDS = frozenset(_REVIEW_GRAPH_CLS().__dict__.keys())
+_GRAPH_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+_RG_DICT_DESC = _REVIEW_GRAPH_CLS.__dict__.get("__dict__")
 _LOG_PROPERTY = _REVIEW_GRAPH_CLS.__dict__.get("log")
-_OWNED_LOG = "_log_entries" in _GRAPH_FIELDS
-_LOG_TYPE = getattr(_review, "_AuditLogList", None) if _OWNED_LOG else list
+_LOG_DICT_DESC = _AUDIT_LOG_LIST_CLS.__dict__.get("__dict__")
+_LOG_ITER = _AUDIT_LOG_LIST_CLS.__dict__.get("__iter__")
+_LOG_LEN = _AUDIT_LOG_LIST_CLS.__dict__.get("__len__")
+_LOG_GETATTR = _AUDIT_LOG_LIST_CLS.__dict__.get("__getattribute__")
+_LOG_HOOKS = (
+    ("__iter__", _LOG_ITER), ("__len__", _LOG_LEN), ("__getattribute__", _LOG_GETATTR),
+)
 
 _MAX_SITES: int = 256
 _MAX_COORD_MM: float = 1e9
@@ -283,6 +295,18 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise PlacementDeviationStepError("review_graph: expected exact ReviewGraph instance or None")
+    # Check descriptors before even reading __dict__ through object.__getattribute__.
+    schema = _REVIEW_GRAPH_CLS.__dict__
+    if (
+        schema.get("__dict__") is not _RG_DICT_DESC
+        or schema.get("log") is not _LOG_PROPERTY
+        or type(_LOG_PROPERTY) is not property
+        or any(
+            "__getattribute__" in cls.__dict__ or any(k in cls.__dict__ for k in _GRAPH_FIELDS)
+            for cls in _REVIEW_GRAPH_CLS.__mro__[:-1]
+        )
+    ):
+        raise PlacementDeviationStepError("review_graph: invalid ReviewGraph descriptor")
     try:
         rg_dict = object.__getattribute__(review_graph, "__dict__")
     except AttributeError:
@@ -291,25 +315,37 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise PlacementDeviationStepError("review_graph: invalid ReviewGraph __dict__")
     if rg_dict.keys() != _GRAPH_FIELDS:
         raise PlacementDeviationStepError("review_graph: unexpected ReviewGraph schema")
-    # Inspect storage directly. Never invoke a substituted log getter.
-    if _REVIEW_GRAPH_CLS.__dict__.get("log") is not _LOG_PROPERTY or (
-        _OWNED_LOG and type(_LOG_PROPERTY) is not property
-    ):
-        raise PlacementDeviationStepError("review_graph: invalid log descriptor")
     artifacts = rg_dict["a"]
-    log_entries = rg_dict["_log_entries" if _OWNED_LOG else "log"]
-    if type(artifacts) is not dict or type(log_entries) is not _LOG_TYPE:
+    log_entries = rg_dict["_log_entries"]
+    if type(artifacts) is not dict or type(log_entries) is not _AUDIT_LOG_LIST_CLS:
         raise PlacementDeviationStepError("review_graph: malformed ReviewGraph containers")
-    if _OWNED_LOG:
-        log_state = vars(log_entries)
-        if type(log_state) is not dict or any(type(k) is not str for k in log_state):
-            raise PlacementDeviationStepError("review_graph: invalid audit log state")
-        if getattr(log_entries, "_owner", None) is not review_graph:
-            raise PlacementDeviationStepError("review_graph: invalid audit log owner")
-    events = rg_dict.get("_events", [])
+    # PythonSlicer 3.9 defines __getattribute__ on list itself.
+    for cls in _AUDIT_LOG_LIST_CLS.__mro__:
+        if cls is object or cls is list:
+            continue
+        namespace = cls.__dict__
+        if (
+            "_owner" in namespace
+            or namespace.get("__dict__") is not _LOG_DICT_DESC
+            or any(
+                namespace.get(name) is not pinned or (pinned is None and name in namespace)
+                for name, pinned in _LOG_HOOKS
+            )
+        ):
+            raise PlacementDeviationStepError("review_graph: invalid audit log descriptor")
+    log_state = object.__getattribute__(log_entries, "__dict__")
+    if (
+        type(log_state) is not dict
+        or not all(type(k) is str for k in log_state.keys())
+        or set(log_state.keys()) != {"_owner"}
+    ):
+        raise PlacementDeviationStepError("review_graph: invalid audit log state")
+    if log_state["_owner"] is not review_graph:
+        raise PlacementDeviationStepError("review_graph: invalid audit log owner")
+    events = rg_dict["_events"]
     if type(events) is not list:
         raise PlacementDeviationStepError("review_graph: invalid event storage")
-    for records in (events, log_entries):
+    for records in (events, list.__iter__(log_entries)):
         for record in records:
             if type(record) is not dict or any(type(key) is not str for key in record):
                 raise PlacementDeviationStepError("review_graph: malformed audit record")
@@ -326,7 +362,7 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         "attached": True,
         "mutated": False,
         "n_artifacts": int(len(artifacts)),
-        "n_log_entries": int(len(log_entries)),
+        "n_log_entries": list.__len__(log_entries),
     }
 
 

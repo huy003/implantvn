@@ -32,7 +32,7 @@ from ivn.placement_deviation_qc import (  # noqa: E402
     SitePlacementDeviation,
     evaluate_placement_deviation_qc,
 )
-from ivn.review import Artifact, ReviewGraph  # noqa: E402
+from ivn.review import Artifact, ReviewGraph, _AuditLogList  # noqa: E402
 from ImplantVNLib.logic.placement_deviation_step import (  # noqa: E402
     PlacementDeviationStepError,
     placement_deviation_diagnostics,
@@ -891,6 +891,106 @@ def test_active_graph_schema_owner_and_descriptor_identity(monkeypatch):
                 patch.setattr(ReviewGraph, "log", descriptor)
             with pytest.raises(PlacementDeviationStepError):
                 placement_deviation_diagnostics(qc, review_graph=graph)
+
+
+@pytest.fixture
+def graph_qc():
+    return evaluate_placement_deviation_qc([_indexed_pair()], thresholds=_default_thresholds())
+
+
+def _two_event_graph():
+    graph = ReviewGraph()
+    for key in ("implant_36", "implant_37"):
+        graph.add(Artifact(key, "implant"))
+    assert len(graph._events) == len(graph.log) == 2
+    return graph
+
+
+def test_graph_diagnostics_preserve_none_fresh_and_populated(graph_qc):
+    assert placement_deviation_diagnostics(graph_qc, review_graph=None)["review_graph"] == {
+        "attached": False, "mutated": False,
+    }
+    for graph, count in ((ReviewGraph(), 0), (_two_event_graph(), 2)):
+        log, events = graph.log, graph._events
+        before = deepcopy(vars(graph))
+        info = placement_deviation_diagnostics(graph_qc, review_graph=graph)["review_graph"]
+        assert info == {
+            "attached": True, "mutated": False, "n_artifacts": count, "n_log_entries": count,
+        }
+        assert vars(graph) == before
+        assert graph.log is log and graph._events is events and log._owner is graph
+
+
+def test_foreign_log_cannot_forge_owner_property(graph_qc, monkeypatch):
+    graph, foreign = ReviewGraph(), ReviewGraph()
+    graph.__dict__["_log_entries"] = foreign.__dict__["_log_entries"]
+    monkeypatch.setattr(_AuditLogList, "_owner", property(lambda self: graph), raising=False)
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+    assert object.__getattribute__(graph.log, "__dict__")["_owner"] is foreign
+
+
+def test_owner_property_cannot_clear_events(graph_qc, monkeypatch):
+    graph = _two_event_graph()
+    before = deepcopy(graph._events)
+
+    def clear_events(self):
+        graph.__dict__["_events"].clear()
+        return graph
+
+    monkeypatch.setattr(_AuditLogList, "_owner", property(clear_events), raising=False)
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+    assert graph._events == before
+
+
+def test_missing_log_owner_cannot_fall_back_to_class(graph_qc, monkeypatch):
+    graph = ReviewGraph()
+    del object.__getattribute__(graph.log, "__dict__")["_owner"]
+    monkeypatch.setattr(_AuditLogList, "_owner", graph, raising=False)
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+
+
+def test_log_iterator_cannot_hide_corrupt_record(graph_qc, monkeypatch):
+    graph = ReviewGraph()
+    list.append(graph.log, "CORRUPT_NON_DICT")
+    monkeypatch.setattr(_AuditLogList, "__iter__", lambda self: iter([]))
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+
+
+@pytest.mark.parametrize("field", [
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+])
+def test_graph_class_cannot_shadow_storage(graph_qc, monkeypatch, field):
+    graph = ReviewGraph()
+    monkeypatch.setattr(ReviewGraph, field, property(lambda self: []), raising=False)
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+
+
+@pytest.mark.parametrize("cls, name", [
+    (ReviewGraph, "__getattribute__"), (_AuditLogList, "__getattribute__"),
+    (_AuditLogList, "__len__"), (_AuditLogList, "__iter__"),
+])
+def test_graph_hooks_rejected_without_dispatch(graph_qc, monkeypatch, cls, name):
+    graph = ReviewGraph()
+
+    def forbidden(*args):
+        raise AssertionError("unexpected call to substituted hook")
+
+    monkeypatch.setattr(cls, name, forbidden)
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
+
+
+def test_audit_log_rejects_extra_instance_state(graph_qc):
+    graph = ReviewGraph()
+    graph.log.__dict__["extra"] = None
+    with pytest.raises(PlacementDeviationStepError, match="review_graph"):
+        placement_deviation_diagnostics(graph_qc, review_graph=graph)
 
 
 def test_diagnostics_reject_forged_hex_tags_without_core_validators(monkeypatch):
