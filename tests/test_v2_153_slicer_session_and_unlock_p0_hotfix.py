@@ -514,7 +514,11 @@ def test_p1_1r_strict_iso_rejects_py39_py314_divergences_everywhere(
             row["approved_value"] = (
                 3
                 if row["key"] in ("registration.min_landmark_pairs", "registration.min_reference_teeth")
-                else (0.5 if ru._KIND[row["key"]] == "ratio" else 2.0)
+                else (
+                    -400.0
+                    if row["key"] == "sinus.air_threshold"
+                    else (0.5 if ru._KIND[row["key"]] == "ratio" else 2.0)
+                )
             )
             row["approved_at"] = bad_iso
             row["approved_by"] = ACTOR
@@ -1198,6 +1202,9 @@ def test_p2_1r2_catalog_only_save_normalizes_existing_unlock_for_python39_parity
     )
 
     class _Py39DateTimeProxy:
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            return _real_dt(*args, **kwargs)
+
         @staticmethod
         def fromisoformat(val: str) -> Any:
             if not isinstance(val, str) or py39_iso_re.fullmatch(val) is None:

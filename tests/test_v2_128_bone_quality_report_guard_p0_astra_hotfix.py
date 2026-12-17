@@ -58,7 +58,7 @@ from ivn.report_pdf import (
     generate_report_pdf_from_file,
     render_sections_pdf,
 )
-from ivn.schema_validate import loads_case
+from ivn.schema_validate import SchemaValidationError, loads_case
 from scripts.check_portability import scan_file
 from tests.test_schema import make_unstarted_case, make_valid_approved_case
 
@@ -1805,7 +1805,10 @@ def test_r6_p2_1_swapped_and_conflicting_trailing_dimensions_remain_blocked(text
 def test_r6_p2_2_huge_int_overflow_converted_to_domain_errors(huge_val: int) -> None:
     raw = make_valid_approved_case()
     raw["qc"]["registration_tre_mm"] = huge_val
-    case_huge = loads_case(json.dumps(raw, ensure_ascii=False))
+    with pytest.raises(SchemaValidationError):
+        loads_case(json.dumps(raw, ensure_ascii=False))
+    # Also verify downstream guards convert in-memory huge ints to domain errors (never raw OverflowError)
+    case_huge = copy.deepcopy(raw)
 
     with pytest.raises(rg.ReportGuardError) as exc_rg:
         rg.guard("TRE 1 mm", case_huge, "fallback")
@@ -1842,7 +1845,9 @@ def test_r6_p2_2_huge_int_overflow_converted_to_domain_errors(huge_val: int) -> 
     # Also verify non-bucketed LPS field containing huge int raises domain errors cleanly
     raw_lps = make_valid_approved_case()
     raw_lps["measurements"][0]["closest_implant_point_lps"] = [huge_val, 0.0, -31.0]
-    case_lps = loads_case(json.dumps(raw_lps, ensure_ascii=False))
+    with pytest.raises(SchemaValidationError):
+        loads_case(json.dumps(raw_lps, ensure_ascii=False))
+    case_lps = copy.deepcopy(raw_lps)
     with pytest.raises(rg.ReportGuardError):
         rg.guard("Implant diameter is 4 mm.", case_lps, "fallback")
     with pytest.raises(ExplainError):
