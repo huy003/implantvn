@@ -9,6 +9,7 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
+import re
 import sys
 import unicodedata
 from typing import Sequence, Tuple
@@ -22,6 +23,7 @@ for _p in (str(_REPO_ROOT), str(_EXT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import ivn.bar_framework_qc as bar_mod  # noqa: E402
 import ivn.phi_f06_guard as guard_mod  # noqa: E402
 from ivn.bar_framework_qc import (  # noqa: E402
     BarCopingCheck,
@@ -34,7 +36,7 @@ from ivn.bar_framework_qc import (  # noqa: E402
     BarSpanSegmentSpec,
     evaluate_bar_framework_qc,
 )
-from ivn.review import Artifact, ReviewGraph  # noqa: E402
+from ivn.review import Artifact, ReviewGraph, _AuditLogList  # noqa: E402
 from ImplantVNLib.logic.bar_framework_step import (  # noqa: E402
     BarFrameworkStepError,
     bar_framework_diagnostics,
@@ -535,18 +537,25 @@ def _assert_zero_echo(bad_id: str, secret: str) -> None:
         assert secret not in msg and secret not in rep
 
 
-def test_clean_vietnamese_and_dental_labels_pass() -> None:
-    """Clean Vietnamese ('Hàm dưới: răng 46', 'huấn_luyện_mô_hình') and technical labels PASS."""
-    for clean_id in ("Hàm dưới: răng 46", "huấn_luyện_mô_hình", "BAR-ALLON4", "TI-6AL-4V", "QUAD_1"):
-        mat = BarMaterialSpec(clean_id, 110.0, 880.0)
-        cop, seg = list(_allon4_copings()), list(_allon4_segments())
-        cop[0] = replace(cop[0], site_id=clean_id)
-        seg[0] = replace(seg[0], segment_id=clean_id)
-        qc = evaluate_bar_framework_qc(mat, cop, seg, thresholds=_default_thresholds(), case_id=clean_id)
-        assert qc.status == "PASS"
-        diag = bar_framework_diagnostics(qc, case_tag=clean_id)
-        assert diag["status"] == "PASS"
-        assert diag["case_tag"] == clean_id
+@pytest.mark.parametrize("clean_id", [
+    "Hàm dưới: răng 46", "huấn_luyện_mô_hình", "BAR-ALLON4", "TI-6AL-4V", "QUAD_1",
+    "khu_1", "thu_2", "phu_1", "nhu_1", "chu_vi_1", "thu_nghiem_1", "khung",
+    "chuan", "Răng-11", "ARCH-U1", "exam_123",
+])
+def test_clean_vietnamese_and_dental_labels_pass(clean_id: str) -> None:
+    """Clean identifiers survive construction and export in all five fields."""
+    mat = BarMaterialSpec(clean_id, 110.0, 880.0)
+    cop, seg = list(_allon4_copings()), list(_allon4_segments())
+    cop[0] = replace(cop[0], site_id=clean_id)
+    seg[0] = replace(seg[0], segment_id=clean_id)
+    qc = evaluate_bar_framework_qc(mat, cop, seg, thresholds=_default_thresholds(), case_id=clean_id)
+    assert qc.status == "PASS"
+    diag = bar_framework_diagnostics(qc, case_tag=clean_id)
+    assert diag["status"] == "PASS"
+    row = diag["frameworks"][0]
+    assert diag["case_tag"] == row["case_id"] == row["material"]["material_code"] == clean_id
+    assert clean_id in {item["site_id"] for item in row["copings"]}
+    assert clean_id in {item["segment_id"] for item in row["segments"]}
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +622,7 @@ def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.Mon
     assert bar_framework_diagnostics(qc, review_graph=None)["review_graph"] == {"attached": False, "mutated": False}
     populated = ReviewGraph()
     populated.add(Artifact("bar", "prosthetic"))
+    populated._chain_bindings[(("bar", 1),)] = {"seal": "test"}
     for graph in (ReviewGraph(), populated, deepcopy(populated)):
         before = deepcopy(vars(graph))
         identities = {key: id(value) for key, value in vars(graph).items()}
@@ -636,7 +646,7 @@ def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.Mon
             pytest.fail("untrusted key compared before type check")
 
     def reject(graph):
-        with pytest.raises(BarFrameworkStepError):
+        with pytest.raises(BarFrameworkStepError, match=r"^review_graph: [A-Z_]+$"):
             bar_framework_diagnostics(qc, review_graph=graph)
 
     reject(SubGraph())
@@ -648,6 +658,9 @@ def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.Mon
         ("log", []), ("_log_entries", []), ("_log_entries", ReviewGraph().log),
         ("_events", ()), ("a", {TrapKey("bar"): Artifact("bar", "prosthetic")}),
         ("a", {"bar": SubArtifact("bar", "prosthetic")}),
+        ("_artifact_specs", "injected"), ("_chain_bindings", []),
+        ("_retired_decision_seals", frozenset()), ("_version_bump_ns", 0),
+        ("_graph_nonce", 12345),
     ):
         graph = ReviewGraph()
         vars(graph)[field] = value
@@ -658,9 +671,54 @@ def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.Mon
         reject(graph)
         graph.__dict__ = {TrapKey(field): value, **vars(graph)}
         reject(graph)
+
+        graph = ReviewGraph()
+        subclass = type("Subclass", (type(value),), {})
+        vars(graph)[field] = subclass(graph) if field == "_log_entries" else subclass(value)
+        reject(graph)
     graph = ReviewGraph()
     del vars(graph.log)["_owner"]
     reject(graph)
+    graph = ReviewGraph()
+    vars(graph.log)["extra"] = "injected"
+    reject(graph)
+    assert vars(graph.log) == {"_owner": graph, "extra": "injected"}
+
+    for target in ("log", "artifact", "a", "_artifact_specs", "_version_bump_ns",
+                   "_retired_decision_seals", "chain", "binding", "event", "entry"):
+        graph = deepcopy(populated)
+        if target == "_retired_decision_seals":
+            graph._retired_decision_seals.add(TrapKey("injected"))
+        elif target == "chain":
+            graph._chain_bindings = {((TrapKey("bar"), 1),): {}}
+        elif target in ("log", "artifact"):
+            # Build a fresh mapping so CPython's shared instance keys do not
+            # invoke TrapKey.__eq__ during fixture construction.
+            obj = graph.log if target == "log" else graph.a["bar"]
+            obj.__dict__ = {TrapKey(k): v for k, v in vars(obj).items()}
+        else:
+            state = {
+                "a": graph.a, "_artifact_specs": graph._artifact_specs, "_version_bump_ns": graph._version_bump_ns,
+                "binding": graph._chain_bindings[(("bar", 1),)],
+                "event": graph._events[0], "entry": graph.log[0],
+            }[target]
+            key = next(iter(state), "injected")
+            state[TrapKey(key)] = state.pop(key, 1)
+        reject(graph)
+
+    graph = deepcopy(populated)
+    graph._artifact_specs.clear()
+    reject(graph)
+    graph = deepcopy(populated)
+    vars(graph.a["bar"])["extra"] = "injected"
+    reject(graph)
+    graph = deepcopy(populated)
+    graph._events.clear()
+    reject(graph)
+    for chain in ((), ("bar",), (("bar", True),), (("bar", 0),)):
+        graph = deepcopy(populated)
+        graph._chain_bindings = {chain: {}}
+        reject(graph)
 
     graph = ReviewGraph()
     log_cls = type(graph.log)
@@ -671,6 +729,55 @@ def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.Mon
         with monkeypatch.context() as patch:
             patch.setattr(cls, field, property(lambda self: pytest.fail("injected descriptor invoked")), raising=False)
             reject(graph)
+
+
+@pytest.mark.parametrize("cls,names", [
+    (ReviewGraph, ("__getattribute__", "__getattr__", "add", "__deepcopy__")),
+    (_AuditLogList, ("__len__", "__iter__", "__getattribute__", "__delitem__", "append", "_owner")),
+    (Artifact, ("id", "__getattribute__")),
+])
+def test_graph_rejects_non_descriptor_and_none_overrides_without_dispatch(cls, names, monkeypatch):
+    class Hook:
+        def __call__(self, *args):
+            pytest.fail("untrusted hook invoked")
+
+    qc, graph = _bar(), ReviewGraph()
+    graph.add(Artifact("bar", "prosthetic"))
+    before = deepcopy(vars(graph))
+    for name in names:
+        for replacement in (None, Hook()):
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, name, replacement, raising=False)
+                with pytest.raises(BarFrameworkStepError, match=r"^review_graph: [A-Z_]+$"):
+                    bar_framework_diagnostics(qc, review_graph=graph)
+            assert vars(graph) == before
+            assert graph.log._owner is graph
+
+
+@pytest.mark.parametrize("cls,name", [
+    (_AuditLogList, "__delitem__"), (ReviewGraph, "add"), (ReviewGraph, "__deepcopy__"),
+])
+def test_graph_rejects_deleted_methods(cls, name, monkeypatch):
+    qc, graph = _bar(), ReviewGraph()
+    monkeypatch.delattr(cls, name)
+    with pytest.raises(BarFrameworkStepError, match=r"^review_graph: [A-Z_]+$"):
+        bar_framework_diagnostics(qc, review_graph=graph)
+
+
+def test_graph_rejects_inherited_owner_without_dispatch():
+    class BaseList(list):
+        __slots__ = ()
+        _owner = property(lambda self: pytest.fail("inherited owner invoked"))
+
+    qc, graph = _bar(), ReviewGraph()
+    bases = _AuditLogList.__bases__
+    try:
+        _AuditLogList.__bases__ = (BaseList,)
+        with pytest.raises(BarFrameworkStepError, match=r"^review_graph: [A-Z_]+$"):
+            bar_framework_diagnostics(qc, review_graph=graph)
+    finally:
+        _AuditLogList.__bases__ = bases
+    assert graph.log._owner is graph
 
 
 def test_fixed_support_incidence_relabel_and_connectivity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -788,11 +895,31 @@ def test_degenerate_supports_and_collinear_replay(monkeypatch):
     _reject_replay(qc, monkeypatch, "invalid support geometry")
 
 
-@pytest.mark.parametrize("marker", ["sitehu", "sitehu_850", "d1bone", "d2bone", "d3bone", "d4bone", "d5bone", "xSiteHu850"])
+@pytest.mark.parametrize("marker", [
+    "sitehu", "sitehu_850", "d1bone", "d2bone", "d3bone", "d4bone", "d5bone", "xSiteHu850",
+    "jawhu_850", "barhu_850", "archhu", "copinghu", "cresthu_850", "jawgv", "ridgegv-123",
+    "x.a.m_850", "R46Xam850", "0x0002|0x0003", "0x3006,0x0024", "(0002,0003)", "(3006,0024)",
+    "0X3006 : 0X00AF", "0002_0x0003", "0x00020003", "0x0010|0x0020",
+    *(f"0x00{group}|0x00ab" for group in ("08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")),
+])
 def test_glued_f06_zero_echo_in_raw_replay(marker, monkeypatch):
+    _assert_rejected_identifier(marker, monkeypatch)
+
+
+@pytest.mark.parametrize("marker", ["sitehu", "d3bone", "jawhu_850", "0x0002|0x0003", "(3006,0024)"])
+def test_identifier_guards_bound_before_regex_replacement(marker, monkeypatch):
+    never_match = re.compile(r"$^")
+    monkeypatch.setattr(bar_mod, "_GLUED_F06", never_match)
+    monkeypatch.setattr(bar_mod, "_BAR_ID_MARKER", never_match, raising=False)
+    monkeypatch.setattr(guard_mod, "validate_clean_identifier", lambda value, **kw: value)
+    _assert_rejected_identifier(marker, monkeypatch)
+
+
+def _assert_rejected_identifier(marker, monkeypatch):
     _assert_zero_echo(marker, marker)
+    clean = _bar()
     for field in ("case_id", "material_code", "site_id", "segment_id"):
-        qc = _bar()
+        qc = deepcopy(clean)
         targets = {
             "case_id": (qc,), "material_code": (qc.material,),
             "site_id": (qc.coping_results[-1], qc.coping_results[-1].spec),

@@ -17,6 +17,7 @@ Security & governance invariants:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import copyreg
 from dataclasses import fields as _dc_fields
 import json as _json_mod
 import math as _math_mod
@@ -53,16 +54,36 @@ from ivn.review import (
 )
 
 _ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
-_RG_FIELDS = frozenset({
-    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
-    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
-})
-# Snapshot namespaces without resolving descriptors (including the list owner's).
-_ORIG_NAMESPACES = {
-    base: dict(vars(base))
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
-    for base in cls.__mro__
+_GRAPH_FIELDS = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _ORIG_AUDIT_LOG_LIST,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
 }
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ORIG_ARTIFACT))
+
+
+def _storage_layout(cls):
+    # deepcopy otherwise adds __slotnames__ lazily, changing a valid namespace
+    # after capture on both CPython 3.9 and 3.14. Prime its cache only at import.
+    copyreg._slotnames(cls)
+    # Capture raw namespaces, including the absence of inherited methods.
+    # PythonSlicer 3.9 has a native list.__getattribute__. Skip built-in bases.
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = tuple(
+        (base, dict(type.__getattribute__(base, "__dict__")))
+        for base in mro if base is not object and base is not list
+    )
+    return cls, mro, entries
+
+
+_REVIEW_LAYOUTS = tuple(
+    _storage_layout(cls) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST, _ORIG_ARTIFACT)
+)
 
 __all__ = [
     "BarFrameworkStepError",
@@ -155,57 +176,82 @@ def _scaled_norm3(x: float, y: float, z: float) -> float:
     return prod if _ISFINITE(prod) else _math_mod.inf
 
 
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise BarFrameworkStepError("review_graph: INVALID_CLASS_LAYOUT")
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (
+                not all(type(k) is str for k in namespace)
+                or namespace.keys() != originals.keys()
+                or any(namespace[k] is not value for k, value in originals.items())
+                or (cls is _ORIG_REVIEW_GRAPH and any(k in namespace for k in _GRAPH_FIELDS))
+                or (cls is _ORIG_AUDIT_LOG_LIST and "_owner" in namespace)
+            ):
+                raise BarFrameworkStepError("review_graph: INVALID_CLASS_NAMESPACE")
+
+
+def _plain_dict(value: Any) -> bool:
+    # Checking key equality first could invoke a str subclass's __eq__.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     """Strictly read-only verification of optional ``ReviewGraph`` without mutating state."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
-    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
-        raise BarFrameworkStepError("review_graph: expected exact ReviewGraph instance or None")
-    if type(_ORIG_RG_LOG_PROP) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
-        raise BarFrameworkStepError("review_graph: missing or replaced log property")
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
-        for base in cls.__mro__:
-            original = _ORIG_NAMESPACES.get(base)
-            if original is None:
-                raise BarFrameworkStepError("review_graph: unexpected base class")
-            for key, value in vars(base).items():
-                if type(key) is not str:
-                    raise BarFrameworkStepError("review_graph: invalid class key")
-                if key in _RG_FIELDS or key == "_owner":
-                    raise BarFrameworkStepError("review_graph: class shadows instance data")
-                if original.get(key) is not value and any(
-                    hasattr(type(value), attr) for attr in ("__get__", "__set__", "__delete__")
-                ):
-                    raise BarFrameworkStepError("review_graph: unexpected descriptor")
-
-    rg_dict = object.__getattribute__(review_graph, "__dict__")
-    if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict) or set(rg_dict) != _RG_FIELDS:
-        raise BarFrameworkStepError("review_graph: invalid ReviewGraph __dict__")
-    artifacts = rg_dict["a"]
-    log_entries = rg_dict["_log_entries"]
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH or type(_ORIG_RG_LOG_PROP) is not property:
+        raise BarFrameworkStepError("review_graph: INVALID_GRAPH_OR_LOG_DESCRIPTOR")
+    _check_review_layouts()
+    raw = object.__getattribute__(review_graph, "__dict__")
     if (
-        type(artifacts) is not dict
-        or type(rg_dict["_events"]) is not list
-        or type(log_entries) is not _ORIG_AUDIT_LOG_LIST
+        not _plain_dict(raw) or raw.keys() != _GRAPH_FIELDS.keys()
+        or any(type(raw[k]) is not cls for k, cls in _GRAPH_FIELDS.items())
     ):
-        raise BarFrameworkStepError("review_graph: malformed ReviewGraph containers")
+        raise BarFrameworkStepError("review_graph: INVALID_FIELDS")
+
+    artifacts = raw["a"]
+    specs = raw["_artifact_specs"]
+    if (
+        not _plain_dict(artifacts) or not _plain_dict(specs)
+        or not _plain_dict(raw["_version_bump_ns"])
+        or not all(type(k) is str for k in raw["_retired_decision_seals"])
+        or artifacts.keys() != specs.keys()
+    ):
+        raise BarFrameworkStepError("review_graph: INVALID_KEYS")
+    for artifact in artifacts.values():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise BarFrameworkStepError("review_graph: INVALID_ARTIFACT")
+        state = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(state) or state.keys() != _ARTIFACT_FIELDS:
+            raise BarFrameworkStepError("review_graph: INVALID_ARTIFACT")
+
+    # A decision chain key is a tuple of (artifact ID, version) pairs.
+    for chain, record in raw["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise BarFrameworkStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1
+            ):
+                raise BarFrameworkStepError("review_graph: INVALID_BINDING")
+
+    log_entries = raw["_log_entries"]
     log_dict = object.__getattribute__(log_entries, "__dict__")
     if (
-        type(log_dict) is not dict
-        or not all(type(k) is str for k in log_dict)
-        or "_owner" not in log_dict
-        or object.__getattribute__(log_entries, "_owner") is not review_graph
+        not _plain_dict(log_dict) or set(log_dict.keys()) != {"_owner"}
+        or log_dict["_owner"] is not review_graph
     ):
-        raise BarFrameworkStepError("review_graph: invalid audit log owner")
-    for k_art, art_obj in artifacts.items():
-        if type(k_art) is not str or type(art_obj) is not _ORIG_ARTIFACT:
-            raise BarFrameworkStepError("review_graph: invalid Artifact entry")
-        try:
-            art_dict = object.__getattribute__(art_obj, "__dict__")
-        except AttributeError:
-            raise BarFrameworkStepError("review_graph: malformed Artifact state") from None
-        if type(art_dict) is not dict or not all(type(ak) is str for ak in art_dict.keys()):
-            raise BarFrameworkStepError("review_graph: invalid Artifact __dict__")
+        raise BarFrameworkStepError("review_graph: INVALID_LOG_OWNER")
+    events = raw["_events"]
+    if list.__len__(log_entries) != list.__len__(events):
+        raise BarFrameworkStepError("review_graph: INVALID_LOG_LENGTH")
+    for records in (events, log_entries):
+        if not all(_plain_dict(entry) for entry in list.__iter__(records)):
+            raise BarFrameworkStepError("review_graph: INVALID_RECORD")
     return {
         "attached": True,
         "mutated": False,
