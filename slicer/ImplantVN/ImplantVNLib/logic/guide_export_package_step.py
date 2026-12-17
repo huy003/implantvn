@@ -2,20 +2,26 @@
 STL Print-Export Package Integrity, PHI-Free Embossed Tag Legibility & Sleeve-BOM Manifest QC.
 
 RESEARCH ONLY — NOT FOR CLINICAL USE.
-- Strictly read-only, tamper-proof, monkeypatch-proof, PHI-free, ``allow_nan=False`` JSON.
+- Strictly read-only, PHI-free, ``allow_nan=False`` canonical JSON diagnostics.
 - Explicitly sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
   ``requires_doctor_confirmation=True``, ``printer_calibration_verified=False``,
   ``phi_free=True``, and ``not_for_clinical_use=True``.
 - NEVER mutates ``review_graph``.
-- Reuses canonical zero-echo guards directly from ``ivn.phi_f06_guard`` bound at module load
-  (zero duplicated regexes) and independently recomputes verdict + ``manifest_sha256``.
+- Trust boundary: binds canonical zero-echo guards from ``ivn.phi_f06_guard``,
+  stdlib/math primitives, and an independent pure-Python canonical JSON serializer
+  (bypassing mutable ``json.dumps`` / ``json.JSONEncoder`` / ``json._default_encoder``)
+  at module load, and independently recomputes verdict, distinct-bore non-overlap, and
+  ``manifest_sha256``. This provides tamper-evident protection against accidental in-process
+  mutation, dataclass/dict/str spoofing, and post-import monkeypatching of stdlib/guard/core
+  modules; it is NOT an OS/hardware boundary against an attacker with arbitrary Python
+  process-memory, bytecode, or C-API write privileges.
 """
 from __future__ import annotations
 
 from dataclasses import fields as _dc_fields
 import hashlib
-import json
 import math
+import operator
 import re
 import unicodedata
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -52,9 +58,29 @@ _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 _DICOM_GEOMETRY_ALLOWLIST_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(GUIDE_EXPORT_FAILURE_REASON_SET)
 
-_json_dumps = json.dumps
 _sha256 = hashlib.sha256
 _unicodedata_normalize = unicodedata.normalize
+_itemgetter0 = operator.itemgetter(0)
+_str_translate = str.translate
+_str_encode = str.encode
+_str_join_comma = ",".join
+_float_repr = float.__repr__
+_int_str = int.__str__
+_sorted = sorted
+_dict_items = dict.items
+_JSON_ESCAPE_MAP: Dict[int, str] = {
+    0x22: '\\"',
+    0x5C: "\\\\",
+    0x08: "\\b",
+    0x0C: "\\f",
+    0x0A: "\\n",
+    0x0D: "\\r",
+    0x09: "\\t",
+}
+for _cp_j in range(0x20):
+    if _cp_j not in _JSON_ESCAPE_MAP:
+        _JSON_ESCAPE_MAP[_cp_j] = f"\\u{_cp_j:04x}"
+_JSON_STR_TRANS: Dict[int, str] = str.maketrans(_JSON_ESCAPE_MAP)
 _math_isfinite = math.isfinite
 _math_hypot = math.hypot
 _math_copysign = math.copysign
@@ -142,7 +168,7 @@ def _req_hex64(val: object, label: str) -> str:
     return val
 
 
-def _check_axis_nonzero(en: Tuple[float, float, float], ex: Tuple[float, float, float], label: str) -> None:
+def _check_axis_nonzero(en: Tuple[float, float, float], ex: Tuple[float, float, float], label: str) -> Tuple[Tuple[float, float, float], float]:
     dx = ex[0] - en[0]
     dy = ex[1] - en[1]
     dz = ex[2] - en[2]
@@ -151,9 +177,93 @@ def _check_axis_nonzero(en: Tuple[float, float, float], ex: Tuple[float, float, 
     scale = max(abs(dx), abs(dy), abs(dz))
     if not _math_isfinite(scale) or scale == 0.0:
         raise GuideExportPackageStepError(f"{label}: ZERO_LENGTH_AXIS")
-    n_sc = _math_hypot(dx / scale, dy / scale, dz / scale)
+    sx, sy, sz = dx / scale, dy / scale, dz / scale
+    n_sc = _math_hypot(sx, sy, sz)
     if not _math_isfinite(n_sc) or n_sc == 0.0 or not _math_isfinite(scale * n_sc):
         raise GuideExportPackageStepError(f"{label}: INVALID_AXIS_NORM")
+    ux, uy, uz = sx / n_sc, sy / n_sc, sz / n_sc
+    if not (_math_isfinite(ux) and _math_isfinite(uy) and _math_isfinite(uz)):
+        raise GuideExportPackageStepError(f"{label}: INVALID_AXIS_NORM")
+    return (ux, uy, uz), scale * n_sc
+
+
+def _seg_penetrates_cylinder(
+    en_a: Tuple[float, float, float],
+    ex_a: Tuple[float, float, float],
+    r_a: float,
+    en_b: Tuple[float, float, float],
+    ex_b: Tuple[float, float, float],
+) -> bool:
+    if r_a <= 0.0 or not _math_isfinite(r_a):
+        return False
+    (ux, uy, uz), seg_len_a = _check_axis_nonzero(en_a, ex_a, "bore_overlap.axis")
+    d0x = en_b[0] - en_a[0]
+    d0y = en_b[1] - en_a[1]
+    d0z = en_b[2] - en_a[2]
+    dbx = ex_b[0] - en_b[0]
+    dby = ex_b[1] - en_b[1]
+    dbz = ex_b[2] - en_b[2]
+    if not (
+        _math_isfinite(d0x)
+        and _math_isfinite(d0y)
+        and _math_isfinite(d0z)
+        and _math_isfinite(dbx)
+        and _math_isfinite(dby)
+        and _math_isfinite(dbz)
+    ):
+        return False
+    z0 = d0x * ux + d0y * uy + d0z * uz
+    dz = dbx * ux + dby * uy + dbz * uz
+    if not (_math_isfinite(z0) and _math_isfinite(dz)):
+        return False
+    eps_z = 1e-6 * max(1.0, seg_len_a)
+    if abs(dz) <= 1e-15:
+        if z0 < -eps_z or z0 > seg_len_a + eps_z:
+            return False
+        s_lo, s_hi = 0.0, 1.0
+    else:
+        sa = (-eps_z - z0) / dz
+        sb = (seg_len_a + eps_z - z0) / dz
+        s_lo = max(0.0, min(sa, sb))
+        s_hi = min(1.0, max(sa, sb))
+        if s_lo > s_hi:
+            return False
+    q0x = d0x - z0 * ux
+    q0y = d0y - z0 * uy
+    q0z = d0z - z0 * uz
+    qdx = dbx - dz * ux
+    qdy = dby - dz * uy
+    qdz = dbz - dz * uz
+    qd_scale = max(abs(qdx), abs(qdy), abs(qdz))
+    if not _math_isfinite(qd_scale) or qd_scale <= 1e-12 * max(1.0, seg_len_a, r_a):
+        s_star = s_lo
+    else:
+        sx, sy, sz = qdx / qd_scale, qdy / qd_scale, qdz / qd_scale
+        qd2_s = sx * sx + sy * sy + sz * sz
+        num_s = -(q0x * sx + q0y * sy + q0z * sz) / qd_scale
+        if not (_math_isfinite(qd2_s) and qd2_s > 0.0 and _math_isfinite(num_s)):
+            s_star = s_lo
+        else:
+            s_star = max(s_lo, min(s_hi, num_s / qd2_s))
+    rx = q0x + s_star * qdx
+    ry = q0y + s_star * qdy
+    rz = q0z + s_star * qdz
+    if not (_math_isfinite(rx) and _math_isfinite(ry) and _math_isfinite(rz)):
+        return False
+    return _math_hypot(rx, ry, rz) < r_a - 1e-9 * max(1.0, r_a)
+
+
+def _bore_axes_cylinders_overlap(
+    en_a: Tuple[float, float, float],
+    ex_a: Tuple[float, float, float],
+    r_a: float,
+    en_b: Tuple[float, float, float],
+    ex_b: Tuple[float, float, float],
+    r_b: float,
+) -> bool:
+    return _seg_penetrates_cylinder(en_a, ex_a, r_a, en_b, ex_b) or _seg_penetrates_cylinder(
+        en_b, ex_b, r_b, en_a, ex_a
+    )
 
 
 def _independent_verdict(
@@ -217,15 +327,57 @@ def _independent_verdict(
     return rt, passed, ("PASS" if passed else "FAIL")
 
 
-def _independent_manifest_sha256(core: Dict[str, Any]) -> str:
-    encoded = _json_dumps(
-        core,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-        ensure_ascii=False,
-    ).encode("utf-8")
+def _canonical_json_encode(obj: Any, _depth: int = 0) -> str:
+    """Independent pure-Python canonical JSON serializer bound at module load.
+
+    Matches ``json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ensure_ascii=False)`` bit-for-bit without invoking ``json.dumps``, ``json.JSONEncoder``,
+    or ``json._default_encoder``.
+    """
+    if _depth > 32:
+        raise ValueError("JSON_MAX_DEPTH_EXCEEDED")
+    if obj is None:
+        return "null"
+    t = type(obj)
+    if t is bool:
+        return "true" if obj else "false"
+    if t is int:
+        return _int_str(obj)
+    if t is float:
+        if not _math_isfinite(obj):
+            raise ValueError("JSON_NON_FINITE_FLOAT")
+        return _float_repr(obj)
+    if t is str:
+        return '"' + _str_translate(obj, _JSON_STR_TRANS) + '"'
+    if t is list or t is tuple:
+        return "[" + _str_join_comma(_canonical_json_encode(it, _depth + 1) for it in obj) + "]"
+    if t is dict:
+        items = list(_dict_items(obj))
+        for k, _ in items:
+            if type(k) is not str:
+                raise ValueError("JSON_NON_STR_KEY")
+        items = _sorted(items, key=_itemgetter0)
+        return (
+            "{"
+            + _str_join_comma(
+                '"' + _str_translate(k, _JSON_STR_TRANS) + '":' + _canonical_json_encode(v, _depth + 1)
+                for k, v in items
+            )
+            + "}"
+        )
+    raise ValueError("JSON_UNSUPPORTED_TYPE")
+
+
+def _independent_manifest_sha256_impl(core: Dict[str, Any]) -> str:
+    encoded = _str_encode(_canonical_json_encode(core), "utf-8")
     return _sha256(encoded).hexdigest()
+
+
+_independent_manifest_sha256_fn = _independent_manifest_sha256_impl
+
+
+def _independent_manifest_sha256(core: Dict[str, Any]) -> str:
+    return _independent_manifest_sha256_fn(core)
 
 
 def guide_export_package_diagnostics(
@@ -234,11 +386,14 @@ def guide_export_package_diagnostics(
     case_tag: str = "case",
     review_graph: Optional[ReviewGraph] = None,
 ) -> Dict[str, Any]:
-    """Produce a read-only, tamper-proof, PHI-free JSON diagnostics payload for 3D Slicer.
+    """Produce a read-only, tamper-evident, PHI-free JSON diagnostics payload for 3D Slicer.
 
     - Strictly validates exact dataclass ``__dict__`` snapshots (blocks subclasses, ``EvilDict``,
-      ``EvilStr`` keys, descriptor shadowing, and post-import monkeypatching).
-    - Independently recomputes status, failure reasons, and ``manifest_sha256`` from raw fields.
+      ``EvilStr`` keys, descriptor shadowing, and post-import monkeypatching of ``json``,
+      ``json.JSONEncoder``, ``hashlib``, ``math``, ``unicodedata``, ``ivn.phi_f06_guard``,
+      and core QC helpers).
+    - Independently recomputes status, distinct-bore non-overlap, failure reasons, and
+      ``manifest_sha256`` from raw fields via an isolated pure-Python canonical JSON encoder.
     - NEVER mutates ``review_graph`` and NEVER claims printer calibration or clinical approval.
     """
     clean_case_tag = _guard_id(case_tag, "case_tag")
@@ -443,6 +598,37 @@ def guide_export_package_diagnostics(
                 }
             )
 
+    # Distinct physical bore sanity check: two open matched bores cannot have one axis piercing the other's cylinder.
+    open_site_idxs = [idx for idx, row in enumerate(per_clean) if row["bore_open_and_unobstructed"]]
+    for p_i in range(len(open_site_idxs)):
+        ia = open_site_idxs[p_i]
+        en_a = (
+            float(bom_clean[ia]["entry_lps"][0]),
+            float(bom_clean[ia]["entry_lps"][1]),
+            float(bom_clean[ia]["entry_lps"][2]),
+        )
+        ex_a = (
+            float(bom_clean[ia]["exit_lps"][0]),
+            float(bom_clean[ia]["exit_lps"][1]),
+            float(bom_clean[ia]["exit_lps"][2]),
+        )
+        r_a = float(per_clean[ia]["measured_bore_min_radius_mm"])
+        for p_j in range(p_i + 1, len(open_site_idxs)):
+            ib = open_site_idxs[p_j]
+            en_b = (
+                float(bom_clean[ib]["entry_lps"][0]),
+                float(bom_clean[ib]["entry_lps"][1]),
+                float(bom_clean[ib]["entry_lps"][2]),
+            )
+            ex_b = (
+                float(bom_clean[ib]["exit_lps"][0]),
+                float(bom_clean[ib]["exit_lps"][1]),
+                float(bom_clean[ib]["exit_lps"][2]),
+            )
+            r_b = float(per_clean[ib]["measured_bore_min_radius_mm"])
+            if _bore_axes_cylinders_overlap(en_a, ex_a, r_a, en_b, ex_b, r_b):
+                raise GuideExportPackageStepError("per_sleeve: DUPLICATE_PHYSICAL_BORE_OVERLAP")
+
     # 5. Validate counts, topology, float32 flags, metrics, verdict, safety labels, and SHA-256 digests
     n_v_raw = _req_int(raw_qc["n_vertices_raw"], "n_vertices_raw")
     n_v_weld = _req_int(raw_qc["n_vertices_welded"], "n_vertices_welded")
@@ -568,7 +754,7 @@ def guide_export_package_diagnostics(
         "phi_free": True,
         "not_for_clinical_use": True,
     }
-    if manifest_sha != _independent_manifest_sha256(manifest_core):
+    if manifest_sha != _independent_manifest_sha256_fn(manifest_core):
         raise GuideExportPackageStepError("manifest_sha256: DIGEST_MISMATCH_RECOMPUTED")
 
     payload: Dict[str, Any] = {
@@ -631,7 +817,7 @@ def guide_export_package_diagnostics(
         raise GuideExportPackageStepError(str(exc)) from None
 
     try:
-        _json_dumps(payload, allow_nan=False, ensure_ascii=False)
+        _canonical_json_encode(payload)
     except (TypeError, ValueError):
         raise GuideExportPackageStepError("payload: JSON_SERIALIZATION_FAILED") from None
 

@@ -558,7 +558,10 @@ def test_08_16x_se3_1000mm_invariance_and_ulp_boundary():
         assert abs(qc_t.per_sleeve[0].measured_bore_min_radius_mm - ref.per_sleeve[0].measured_bore_min_radius_mm) < 1e-11
         assert abs(qc_t.per_sleeve[0].measured_bore_max_radius_mm - ref.per_sleeve[0].measured_bore_max_radius_mm) < 1e-11
 
-    # Scale-aware ULP boundary: exact measured == threshold PASSES even under SE(3) 1000 mm!
+    # Scale-aware ULP boundary (1e-9 * max(1, |thr|)):
+    # (a) Exact float64 == threshold at SE(3) 1000 mm passes ALL float64 dimensional & emboss gates
+    #     (zero false MESH_VOLUME_OUT_OF_RANGE / BOUNDING_BOX_EXCEEDED / SLEEVE_BORE_RADIUS_MISMATCH / EMBOSS_*),
+    #     while P2-1's binary STL <f4 dimensional check catches that <f4 rounding at 1000 mm crosses 0-margin limits!
     R_b = _rodrigues((0.6, -0.8, 0.4), 1.23)
     t_b = np.array([1000.0, -1000.0, 1000.0])
     th_exact = _default_thresholds(
@@ -575,7 +578,28 @@ def test_08_16x_se3_1000mm_invariance_and_ulp_boundary():
     qc_bnd = evaluate_guide_export_package_qc(
         _se3_pts(v, R_b, t_b), f, embossed_label=_default_label(), sleeve_bom=[bom_b], thresholds=th_exact
     )
-    assert qc_bnd.status == "PASS"
+    assert qc_bnd.failure_reasons == ("STL_FLOAT32_QUANTIZATION_DEGRADATION",)
+    assert qc_bnd.per_sleeve[0].bore_radius_within_tolerance is True
+
+    # (b) Exact == threshold on an already-<f4>-representable mesh at 1000 mm PASSES cleanly (0 <f4 drift)!
+    v_b_f32 = _se3_pts(v, R_b, t_b).astype("<f4").astype(np.float64)
+    ref_b_f32 = evaluate_guide_export_package_qc(
+        v_b_f32, f, embossed_label=_default_label(), sleeve_bom=[bom_b], thresholds=th
+    )
+    th_exact_f32 = _default_thresholds(
+        min_mesh_volume_mm3=ref_b_f32.mesh_volume_mm3,
+        max_mesh_volume_mm3=ref_b_f32.mesh_volume_mm3,
+        max_bbox_extent_mm=ref_b_f32.max_extent_mm,
+        max_bore_radius_error_mm=ref_b_f32.max_bore_radius_error_mm,
+        min_emboss_char_height_mm=3.5,
+        min_emboss_relief_depth_mm=0.45,
+        max_emboss_relief_depth_mm=0.45,
+        min_emboss_stroke_width_mm=0.50,
+    )
+    qc_bnd_f32 = evaluate_guide_export_package_qc(
+        v_b_f32, f, embossed_label=_default_label(), sleeve_bom=[bom_b], thresholds=th_exact_f32
+    )
+    assert qc_bnd_f32.status == "PASS"
 
     # Slightly past ULP boundary (by 1e-6 * max(1, |thr|)) -> FAIL deterministically!
     th_tight = _default_thresholds(max_bbox_extent_mm=ref.max_extent_mm - 1e-5)
@@ -1590,3 +1614,415 @@ def test_23_p2_and_p3_coplanar_extent_unicode_dashes_dicom_allowlist_and_450_sle
     diag_450 = guide_export_package_diagnostics(qc_450, case_tag="BOM-450")
     assert diag_450["metrics"]["n_bom_sleeves"] == 450
     json.dumps(diag_450, allow_nan=False)
+
+
+# --------------------------------------------------------------------------------------------------
+# 12. AUDIT_V2156R (R3) Regression Suite: All 7 Probes (3 P0 | 3 P1 | 1 P2)
+# --------------------------------------------------------------------------------------------------
+def _make_blind_floor_mesh(d: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Single closed watertight shell with solid floor sealing bore at z = -d (outer bottom z = -1.0)."""
+    v, f = _make_hollow_cylinder_mesh(z0=-1.0)
+    v[128:192, 2] = -d
+    v = np.vstack([v, [0.0, 0.0, -1.0], [0.0, 0.0, -d]])
+    i = np.arange(64)
+    j = (i + 1) % 64
+    f[np.arange(64) * 8 + 4] = np.c_[i * 0 + 256, j, i]
+    f[np.arange(64) * 8 + 5] = np.c_[i * 0 + 257, i + 128, j + 128]
+    return v, f
+
+
+def _make_layered_bore_mesh(z: Sequence[float], peak: float = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Single closed watertight shell assembled from axial layers (slotted gaps when peak is None, sloped bulge when peak is set)."""
+    parts = []
+    for j, (a, b) in enumerate(zip(z, z[1:])):
+        if peak is None and j % 2:
+            v, f = _make_annular_arc_mesh(th0_deg=0.0, th1_deg=90.0, n_seg=8, z0=a, z1=b)
+        else:
+            v, f = _make_hollow_cylinder_mesh(z0=a, z1=b, n_theta=32)
+            if peak is not None:
+                for r in (64, 96):
+                    if v[r, 2] == z[2]:
+                        v[r : r + 32, :2] *= peak / 2.5
+        parts.append((v, f))
+    v, f = _merge_meshes(parts)
+    v, inv = np.unique(v.round(12), axis=0, return_inverse=True)
+    f = inv.reshape(-1)[f]
+    _, ix, c = np.unique(np.sort(f, axis=1), axis=0, return_index=True, return_counts=True)
+    return v, f[ix[c == 1]]
+
+
+def test_24_r3_p0_1_unbounded_blind_floor_pinhole_exit_and_through_bore():
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    bom0 = _default_bom_entry()
+    R = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_se3 = np.array([1000.0, -1000.0, 1000.0])
+    bom_se3 = _default_bom_entry(
+        entry_lps=_se3_vec(bom0.entry_lps, R, t_se3),
+        exit_lps=_se3_vec(bom0.exit_lps, R, t_se3),
+    )
+
+    # (a) Exact P0-1 repro: solid 0.90 mm floor sealing bore at z = -0.10 (beyond old 0.05 mm extension!)
+    for d in (0.0, 0.10, 0.50):
+        vb, fb = _make_blind_floor_mesh(d)
+        qc_b = evaluate_guide_export_package_qc(vb, fb, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+        assert qc_b.is_watertight_manifold is True
+        assert qc_b.stl_float32_safe is True
+        assert qc_b.status == "FAIL"
+        assert qc_b.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+        assert qc_b.n_open_matched_sleeves == 0
+        assert guide_export_package_diagnostics(qc_b)["status"] == "FAIL"
+
+        qc_b_se3 = evaluate_guide_export_package_qc(
+            _se3_pts(vb, R, t_se3), fb, embossed_label=_default_label(), sleeve_bom=[bom_se3], thresholds=th
+        )
+        assert qc_b_se3.status == "FAIL"
+        assert qc_b_se3.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (b) Solid roof sealing coronal entry at z = +6.10 (flipped blind floor) -> FAIL
+    vb01, fb01 = _make_blind_floor_mesh(0.10)
+    vr = vb01.copy()
+    vr[:, 2] = 6.0 - vr[:, 2]
+    fr = fb01[:, [0, 2, 1]]
+    qc_roof = evaluate_guide_export_package_qc(vr, fr, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    assert qc_roof.is_watertight_manifold is True
+    assert qc_roof.status == "FAIL"
+    assert qc_roof.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (c) Pinhole blind floor at z = -0.10..-0.25 (r_in=0.05 lets centerline ray through, yet blocks bore exit!)
+    v_h, f_h = _make_hollow_cylinder_mesh(z0=0.0, z1=6.0, r_in=2.5, r_out=5.0, n_theta=64)
+    v_pin_fl, f_pin_fl = _make_hollow_cylinder_mesh(z0=-0.25, z1=-0.10, r_in=0.05, r_out=2.45, n_theta=48)
+    vp, fp = _merge_meshes([(v_h, f_h), (v_pin_fl, f_pin_fl)])
+    qc_pf = evaluate_guide_export_package_qc(vp, fp, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    assert qc_pf.is_watertight_manifold is True
+    assert qc_pf.status == "FAIL"
+    assert qc_pf.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (d) Valid through-bore extending past exit (z0 = -1.0 .. 6.0) MUST PASS in both poses with SE(3) < 1e-11
+    vt, ft = _make_hollow_cylinder_mesh(z0=-1.0)
+    qc_t = evaluate_guide_export_package_qc(vt, ft, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    qc_t_se3 = evaluate_guide_export_package_qc(
+        _se3_pts(vt, R, t_se3), ft, embossed_label=_default_label(), sleeve_bom=[bom_se3], thresholds=th
+    )
+    assert qc_t.status == "PASS" and qc_t_se3.status == "PASS"
+    assert abs(qc_t.max_bore_radius_error_mm - qc_t_se3.max_bore_radius_error_mm) < 1e-11
+
+
+def test_25_r3_p0_2_single_gap_slots_and_micro_slot_event_intervals_fail():
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    bom0 = _default_bom_entry()
+    R = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_se3 = np.array([1000.0, -1000.0, 1000.0])
+    bom_se3 = _default_bom_entry(
+        entry_lps=_se3_vec(bom0.entry_lps, R, t_se3),
+        exit_lps=_se3_vec(bom0.exit_lps, R, t_se3),
+    )
+
+    # Exact P0-2 probes: single (2.32..2.94), sampled (2.70..3.32), slots (8x0.45), and narrow micro-slot (2.50..2.52)
+    probes = [
+        _make_layered_bore_mesh([0.0, 2.32, 2.94, 6.0]),
+        _make_layered_bore_mesh([0.0, 2.70, 3.32, 6.0]),
+        _make_layered_bore_mesh([0.0] + [0.75 * k + d for k in range(8) for d in (0.15, 0.60)] + [6.0]),
+        _make_layered_bore_mesh([0.0, 2.50, 2.52, 6.0]),
+    ]
+    for vm, fm in probes:
+        qc = evaluate_guide_export_package_qc(vm, fm, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+        assert qc.is_watertight_manifold is True
+        assert qc.stl_float32_safe is True
+        assert qc.status == "FAIL"
+        assert qc.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+        assert qc.n_open_matched_sleeves == 0
+        assert guide_export_package_diagnostics(qc)["status"] == "FAIL"
+
+        qc_se3 = evaluate_guide_export_package_qc(
+            _se3_pts(vm, R, t_se3), fm, embossed_label=_default_label(), sleeve_bom=[bom_se3], thresholds=th
+        )
+        assert qc_se3.status == "FAIL"
+        assert qc_se3.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+
+def test_26_r3_p0_3_sloped_wall_oversize_and_in_band_se3_invariance():
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    bom0 = _default_bom_entry()
+    R_aud = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_aud = np.array([1000.0, -1000.0, 1000.0])
+    bom_aud = _default_bom_entry(
+        entry_lps=_se3_vec(bom0.entry_lps, R_aud, t_aud),
+        exit_lps=_se3_vec(bom0.exit_lps, R_aud, t_aud),
+    )
+
+    # (a) Exact P0-3 oversize probe: r reaches 3.50 at z = 2.625 -> true error 1.00 > 0.05 -> FAIL RADIUS MISMATCH
+    v_ov, f_ov = _make_layered_bore_mesh([0.0, 2.325, 2.625, 2.925, 6.0], peak=3.5)
+    qc_ov = evaluate_guide_export_package_qc(v_ov, f_ov, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    qc_ov_se3 = evaluate_guide_export_package_qc(
+        _se3_pts(v_ov, R_aud, t_aud), f_ov, embossed_label=_default_label(), sleeve_bom=[bom_aud], thresholds=th
+    )
+    for q in (qc_ov, qc_ov_se3):
+        assert q.is_watertight_manifold is True
+        assert q.stl_float32_safe is True
+        assert q.status == "FAIL"
+        assert q.failure_reasons == ("SLEEVE_BORE_RADIUS_MISMATCH",)
+        assert q.per_sleeve[0].bore_open_and_unobstructed is True
+        assert q.per_sleeve[0].bore_radius_within_tolerance is False
+        assert abs(q.per_sleeve[0].measured_bore_max_radius_mm - 3.5) < 1e-11
+        assert abs(q.max_bore_radius_error_mm - 1.0) < 1e-11
+        assert guide_export_package_diagnostics(q)["status"] == "FAIL"
+    assert abs(qc_ov.max_bore_radius_error_mm - qc_ov_se3.max_bore_radius_error_mm) < 1e-11
+
+    # (b) Exact P0-3 in-band probe: r spans [2.5*cos(pi/32), 2.54], true error = 0.04 <= 0.05 -> PASS across ALL SE(3) poses!
+    v_ib, f_ib = _make_layered_bore_mesh([0.0, 3.0, 3.015625, 3.03125, 6.0], peak=2.54)
+    qc_ib = evaluate_guide_export_package_qc(v_ib, f_ib, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    assert qc_ib.status == "PASS"
+    assert qc_ib.failure_reasons == ()
+    assert abs(qc_ib.per_sleeve[0].measured_bore_min_radius_mm - 2.5 * math.cos(math.pi / 32.0)) < 1e-11
+    assert abs(qc_ib.per_sleeve[0].measured_bore_max_radius_mm - 2.54) < 1e-11
+    assert abs(qc_ib.max_bore_radius_error_mm - 0.04) < 1e-11
+
+    poses = [(R_aud, t_aud)]
+    rng = np.random.default_rng(202601567)
+    for k in range(7):
+        R_k = _rodrigues(rng.normal(size=3), float(rng.uniform(0.1, 2.0 * math.pi - 0.1)))
+        t_k = rng.uniform(-1000.0, 1000.0, size=3)
+        t_k[k % 3] = 1000.0 if (k % 2 == 0) else -1000.0
+        poses.append((R_k, t_k))
+    for R_p, t_p in poses:
+        bom_p = _default_bom_entry(
+            entry_lps=_se3_vec(bom0.entry_lps, R_p, t_p),
+            exit_lps=_se3_vec(bom0.exit_lps, R_p, t_p),
+        )
+        qc_p = evaluate_guide_export_package_qc(
+            _se3_pts(v_ib, R_p, t_p), f_ib, embossed_label=_default_label(), sleeve_bom=[bom_p], thresholds=th
+        )
+        assert qc_p.status == "PASS"
+        assert qc_p.stl_float32_safe is True
+        assert abs(qc_p.max_bore_radius_error_mm - 0.04) < 1e-11
+        assert abs(qc_p.mesh_volume_mm3 - qc_ib.mesh_volume_mm3) < 1e-11
+        assert guide_export_package_diagnostics(qc_p)["status"] == "PASS"
+
+
+def test_27_r3_p1_1_detached_collar_partial_overlap_and_sheared_ring_fail():
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    bom0 = _default_bom_entry()
+    R = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_se3 = np.array([1000.0, -1000.0, 1000.0])
+    bom_se3 = _default_bom_entry(
+        entry_lps=_se3_vec(bom0.entry_lps, R, t_se3),
+        exit_lps=_se3_vec(bom0.exit_lps, R, t_se3),
+    )
+
+    # (a) Exact P1-1 probes: full (0..6), partial (0.18..0.68), and wide-radius (> r_capture) partial (0.18..0.68, r=14..18)
+    for a, b, r_in_o, r_out_o in (
+        (0.0, 6.0, 4.0, 9.0),
+        (0.18, 0.68, 4.0, 9.0),
+        (0.18, 0.68, 14.0, 18.0),
+    ):
+        vc, fc = _merge_meshes(
+            [
+                _make_hollow_cylinder_mesh(r_out=2.7),
+                _make_hollow_cylinder_mesh(z0=a, z1=b, r_in=r_in_o, r_out=r_out_o),
+            ]
+        )
+        qc_c = evaluate_guide_export_package_qc(vc, fc, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+        assert qc_c.is_watertight_manifold is True
+        assert qc_c.status == "FAIL"
+        assert qc_c.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+        qc_c_se3 = evaluate_guide_export_package_qc(
+            _se3_pts(vc, R, t_se3), fc, embossed_label=_default_label(), sleeve_bom=[bom_se3], thresholds=th
+        )
+        assert qc_c_se3.status == "FAIL"
+        assert qc_c_se3.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (b) Sheared detached 220-deg C-collar enclosing (>= 180 deg) ONLY near z = 0..1.5 (NOT at midpoint z = 3.0!)
+    # Open mouth faces -X so shearing in +X clears the inner r=2.7 tube completely without self-intersection!
+    v_ring, f_ring = _make_annular_arc_mesh(th0_deg=-110.0, th1_deg=110.0, r_in=5.0, r_out=6.5, z0=0.0, z1=6.0, n_seg=48)
+    v_ring = v_ring.copy()
+    v_ring[:, 0] += (v_ring[:, 2] / 6.0) * 10.0
+    vs, fs = _merge_meshes([_make_hollow_cylinder_mesh(r_out=2.7), (v_ring, f_ring)])
+    qc_sh = evaluate_guide_export_package_qc(vs, fs, embossed_label=_default_label(), sleeve_bom=[bom0], thresholds=th)
+    assert qc_sh.is_watertight_manifold is True
+    assert qc_sh.status == "FAIL"
+    assert qc_sh.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+
+def test_28_r3_p1_2_distinct_physical_bore_matching_across_sites():
+    th2 = _default_thresholds(min_bom_sleeve_count=2, max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    R = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_se3 = np.array([1000.0, -1000.0, 1000.0])
+
+    # (a) Exact P1-2 probes: sites0 & sites0.02 have ONLY ONE physical bore -> MUST NOT count as 2 matches!
+    v1, f1 = _make_hollow_cylinder_mesh()
+    for x in (0.0, 0.02):
+        bom_dup = [
+            _default_bom_entry(site_id="FDI-46", entry_lps=(0.0, 0.0, 6.0), exit_lps=(0.0, 0.0, 0.0)),
+            _default_bom_entry(site_id="FDI-47", entry_lps=(x, 0.0, 6.0), exit_lps=(x, 0.0, 0.0)),
+        ]
+        qc_d = evaluate_guide_export_package_qc(v1, f1, embossed_label=_default_label(), sleeve_bom=bom_dup, thresholds=th2)
+        assert qc_d.status == "FAIL"
+        assert qc_d.n_open_matched_sleeves == 1
+        assert qc_d.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+        assert guide_export_package_diagnostics(qc_d)["status"] == "FAIL"
+
+        bom_dup_se3 = [
+            _default_bom_entry(
+                site_id=b.site_id,
+                entry_lps=_se3_vec(b.entry_lps, R, t_se3),
+                exit_lps=_se3_vec(b.exit_lps, R, t_se3),
+            )
+            for b in bom_dup
+        ]
+        qc_d_se3 = evaluate_guide_export_package_qc(
+            _se3_pts(v1, R, t_se3), f1, embossed_label=_default_label(), sleeve_bom=bom_dup_se3, thresholds=th2
+        )
+        assert qc_d_se3.status == "FAIL"
+        assert qc_d_se3.n_open_matched_sleeves == 1
+        assert qc_d_se3.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (b) Stacked end-to-end coaxial BOM sites on one subdivided z=0..12 cylinder -> ONLY 1 physical bore!
+    v_tall, f_tall = _make_layered_bore_mesh([0.0, 6.0, 12.0], peak=2.5)
+    bom_stack = [
+        _default_bom_entry(site_id="FDI-46", entry_lps=(0.0, 0.0, 12.0), exit_lps=(0.0, 0.0, 6.0)),
+        _default_bom_entry(site_id="FDI-47", entry_lps=(0.0, 0.0, 6.0), exit_lps=(0.0, 0.0, 0.0)),
+    ]
+    qc_st = evaluate_guide_export_package_qc(v_tall, f_tall, embossed_label=_default_label(), sleeve_bom=bom_stack, thresholds=th2)
+    assert qc_st.is_watertight_manifold is True
+    assert qc_st.status == "FAIL"
+    assert qc_st.n_open_matched_sleeves == 1
+    assert qc_st.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+    # (c) Exact P1-2 control: sites13 has TWO actual distinct physical bores -> PASS with n_open_matched_sleeves == 2
+    v2, f2 = _merge_meshes([_make_hollow_cylinder_mesh(), _make_hollow_cylinder_mesh(center_xy=(13.0, 0.0))])
+    bom_two = [
+        _default_bom_entry(site_id="FDI-46", entry_lps=(0.0, 0.0, 6.0), exit_lps=(0.0, 0.0, 0.0)),
+        _default_bom_entry(site_id="FDI-47", entry_lps=(13.0, 0.0, 6.0), exit_lps=(13.0, 0.0, 0.0)),
+    ]
+    qc_ok = evaluate_guide_export_package_qc(v2, f2, embossed_label=_default_label(), sleeve_bom=bom_two, thresholds=th2)
+    assert qc_ok.status == "PASS"
+    assert qc_ok.n_open_matched_sleeves == 2
+    assert guide_export_package_diagnostics(qc_ok)["status"] == "PASS"
+
+    # (d) Forged QC record claiming 2 open bores on overlapping axes rejected by BOTH validate() & step diagnostics
+    forged_dup = copy.copy(qc_ok)
+    bom_overlap = (
+        bom_two[0],
+        _default_bom_entry(site_id="FDI-47", entry_lps=(0.02, 0.0, 6.0), exit_lps=(0.02, 0.0, 0.0)),
+    )
+    object.__setattr__(forged_dup, "sleeve_bom", bom_overlap)
+    with pytest.raises(GuideExportPackageError):
+        GuideExportPackageQC.validate(forged_dup)
+    with pytest.raises(GuideExportPackageStepError):
+        guide_export_package_diagnostics(forged_dup)
+
+
+def test_29_r3_p1_3_json_encoder_mutation_immunity_and_canonical_parity(monkeypatch):
+    import ImplantVNLib.logic.guide_export_package_step as step_mod
+
+    # (a) Pure-Python canonical JSON serializer matches stdlib json.dumps bit-for-bit across types & UTF-8 escapes
+    sample = {
+        "z_key": [None, True, False, 0, -42, 0.0, 2.549995, 1e-12, 1e20],
+        "a_vi": 'Hàm dưới: "răng 46" \\ \n\t\r\b\f\x01\x1f',
+        "nested": {"b": [1, 2.5], "a": "EXP-46"},
+    }
+    expected_json = json.dumps(sample, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+    assert ge_mod._canonical_json_encode(sample) == expected_json
+    assert step_mod._canonical_json_encode(sample) == expected_json
+
+    # (b) Exact P1-3 repro: tampered case_id + sha256(b"{}") rejected even when JSONEncoder.encode / iterencode /
+    #     _default_encoder / module helpers are monkeypatched!
+    v, f = _make_hollow_cylinder_mesh()
+    ref = evaluate_guide_export_package_qc(
+        v, f, embossed_label=_default_label(), sleeve_bom=[_default_bom_entry()], thresholds=_default_thresholds()
+    )
+    bad = copy.copy(ref)
+    object.__setattr__(bad, "case_id", "EXP-47")
+    object.__setattr__(bad, "manifest_sha256", hashlib.sha256(b"{}").hexdigest())
+
+    with pytest.raises(GuideExportPackageError):
+        GuideExportPackageQC.validate(bad)
+    with pytest.raises(GuideExportPackageStepError):
+        guide_export_package_diagnostics(bad)
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", lambda *a, **kw: "{}")
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", lambda *a, **kw: iter(["{}"]))
+    monkeypatch.setattr(json, "dumps", lambda *a, **kw: "{}")
+    monkeypatch.setattr(ge_mod, "_compute_manifest_sha256", lambda core: hashlib.sha256(b"{}").hexdigest())
+    monkeypatch.setattr(step_mod, "_independent_manifest_sha256", lambda core: hashlib.sha256(b"{}").hexdigest())
+
+    with pytest.raises(GuideExportPackageError):
+        GuideExportPackageQC.validate(bad)
+    with pytest.raises(GuideExportPackageStepError):
+        guide_export_package_diagnostics(bad)
+
+    # Valid record still validates cleanly under hostile json.JSONEncoder mutation!
+    assert GuideExportPackageQC.validate(ref)["status"] == "PASS"
+    assert guide_export_package_diagnostics(ref)["status"] == "PASS"
+
+
+def test_30_r3_p2_1_binary_stl_float32_dimensional_rounding_boundary():
+    th = _default_thresholds()
+
+    # (a) Exact P2-1 repro: float64 bore error 0.049995 <= 0.05, but binary STL <f4 rounds to 0.05001402 > 0.05!
+    v_src, f_src = _make_hollow_cylinder_mesh(center_xy=(1000.0, 1000.0), r_in=2.549995)
+    bom = [_default_bom_entry(entry_lps=(1000.0, 1000.0, 6.0), exit_lps=(1000.0, 1000.0, 0.0))]
+
+    qc_src = evaluate_guide_export_package_qc(
+        v_src, f_src, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+    )
+    assert qc_src.is_watertight_manifold is True
+    assert qc_src.stl_float32_safe is False
+    assert qc_src.status == "FAIL"
+    assert qc_src.failure_reasons == ("STL_FLOAT32_QUANTIZATION_DEGRADATION",)
+    diag_src = guide_export_package_diagnostics(qc_src)
+    assert diag_src["status"] == "FAIL"
+    assert diag_src["stl_float32"]["safe"] is False
+
+    # (b) Already-rounded <f4 vertices fail directly on SLEEVE_BORE_RADIUS_MISMATCH (0.05001402 > 0.05)
+    v_f32 = v_src.astype("<f4").astype(np.float64)
+    qc_f32 = evaluate_guide_export_package_qc(
+        v_f32, f_src, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+    )
+    assert qc_f32.stl_float32_safe is True
+    assert qc_f32.status == "FAIL"
+    assert qc_f32.failure_reasons == ("SLEEVE_BORE_RADIUS_MISMATCH",)
+    assert qc_f32.max_bore_radius_error_mm > 0.05
+
+    # (c) Unwelded STL soup of the same boundary mesh ALSO fails STL_FLOAT32_QUANTIZATION_DEGRADATION
+    v_soup = v_src[f_src].reshape(-1, 3)
+    f_soup = np.arange(v_soup.shape[0], dtype=np.int64).reshape(-1, 3)
+    qc_soup = evaluate_guide_export_package_qc(
+        v_soup, f_soup, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+    )
+    assert qc_soup.stl_float32_safe is False
+    assert qc_soup.status == "FAIL"
+    assert qc_soup.failure_reasons == ("STL_FLOAT32_QUANTIZATION_DEGRADATION",)
+
+    # (d) Control with safe <f4 margin at (1000, 1000) PASSES cleanly!
+    v_ok, f_ok = _make_hollow_cylinder_mesh(center_xy=(1000.0, 1000.0), r_in=2.54980)
+    qc_ok = evaluate_guide_export_package_qc(
+        v_ok, f_ok, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+    )
+    assert qc_ok.stl_float32_safe is True
+    assert qc_ok.status == "PASS"
+    assert qc_ok.failure_reasons == ()
+
+    # (e) Oblique SE(3) 1000 mm <f4 boundary: crossing 0.05 fails STL_FLOAT32_QUANTIZATION_DEGRADATION,
+    #     while tight threshold 0.00305 (triggering <f4 recheck with err_f32=0.003039 <= 0.00305) PASSES!
+    R_o = _rodrigues((0.6, -0.8, 0.4), 1.23)
+    t_o = np.array([1000.0, -1000.0, 1000.0])
+    bom_o = [_default_bom_entry(entry_lps=_se3_vec((0.0, 0.0, 6.0), R_o, t_o), exit_lps=_se3_vec((0.0, 0.0, 0.0), R_o, t_o))]
+    v_o1, f_o1 = _make_hollow_cylinder_mesh(r_in=2.549995)
+    qc_o1 = evaluate_guide_export_package_qc(
+        _se3_pts(v_o1, R_o, t_o), f_o1, embossed_label=_default_label(), sleeve_bom=bom_o, thresholds=th
+    )
+    assert qc_o1.status == "FAIL"
+    assert qc_o1.stl_float32_safe is False
+    assert qc_o1.failure_reasons == ("STL_FLOAT32_QUANTIZATION_DEGRADATION",)
+
+    v_o2, f_o2 = _make_hollow_cylinder_mesh(r_in=2.5)
+    qc_o2 = evaluate_guide_export_package_qc(
+        _se3_pts(v_o2, R_o, t_o),
+        f_o2,
+        embossed_label=_default_label(),
+        sleeve_bom=bom_o,
+        thresholds=_default_thresholds(max_bore_radius_error_mm=0.00305),
+    )
+    assert qc_o2.status == "PASS"
+    assert qc_o2.stl_float32_safe is True

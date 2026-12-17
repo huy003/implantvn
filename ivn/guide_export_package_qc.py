@@ -10,10 +10,19 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 - ``SE(3) 1000 mm`` metric invariance (< 1e-11) via two-pass centroid recentering,
   Euclidean vertex welding (``<= 1e-9 * max(1, scale)``), exact Green's divergence
   volume via ``math.fsum``, exact convex-hull 3D diameter, exact generalized solid-angle
-  winding number, and continuous coaxial triangle-to-axis bore clearance.
+  winding number, unbounded through-hole centerline & cylinder clearance, and exact
+  axial event-interval 2D planar-arrangement bore enclosure + sloped-wall extrema.
 - Binary STL float32 quantization safety gate (``np.asarray(v, dtype=np.float32)``)
-  detecting collapsed faces, normal flips (``dot(n64, n32) <= 0``), and volume-sign
-  reversals that occur during binary STL export.
+  detecting collapsed faces, normal flips (``dot(n64, n32) <= 0``), volume-sign
+  reversals, seam cracks, float32 self-intersections, and float32 dimensional-limit
+  crossings (volume, extent, and bore openness/radius tolerance) on the exported STL.
+- Trust boundary: module-load-bound stdlib primitives, pure-Python canonical JSON
+  serialization (bypassing mutable ``json.dumps`` / ``json.JSONEncoder`` /
+  ``json._default_encoder``), and private ``_validate_*_impl`` guards protect against
+  accidental in-process tampering, dataclass/dict/str spoofing, and post-import
+  monkeypatching of stdlib/guard modules within a normal Python process. They are
+  tamper-evident software integrity checks, NOT an OS/hardware boundary against an
+  attacker with arbitrary process-memory, bytecode, or C-API write privileges.
 - Reuses canonical zero-echo PHI / DICOM / Vietnamese / F06 / dataclass-dict /
   closed-failure-reason guards directly from ``ivn.phi_f06_guard`` bound at module load
   (zero duplicated regexes) and exact Möller self-intersection / BVH from
@@ -24,8 +33,8 @@ from __future__ import annotations
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping, Sequence as _AbcSequence
 from dataclasses import dataclass, fields as _dc_fields
 import hashlib
-import json
 import math
+import operator
 import re
 import struct
 import unicodedata
@@ -69,10 +78,30 @@ _DICOM_GEOMETRY_ALLOWLIST_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWL
 _self_intersections = self_intersections
 _TriangleBVH = TriangleBVH
 
-_json_dumps = json.dumps
 _sha256 = hashlib.sha256
 _struct_pack = struct.pack
 _unicodedata_normalize = unicodedata.normalize
+_itemgetter0 = operator.itemgetter(0)
+_str_translate = str.translate
+_str_encode = str.encode
+_str_join_comma = ",".join
+_float_repr = float.__repr__
+_int_str = int.__str__
+_sorted = sorted
+_dict_items = dict.items
+_JSON_ESCAPE_MAP: Dict[int, str] = {
+    0x22: '\\"',
+    0x5C: "\\\\",
+    0x08: "\\b",
+    0x0C: "\\f",
+    0x0A: "\\n",
+    0x0D: "\\r",
+    0x09: "\\t",
+}
+for _cp_j in range(0x20):
+    if _cp_j not in _JSON_ESCAPE_MAP:
+        _JSON_ESCAPE_MAP[_cp_j] = f"\\u{_cp_j:04x}"
+_JSON_STR_TRANS: Dict[int, str] = str.maketrans(_JSON_ESCAPE_MAP)
 _math_isfinite = math.isfinite
 _math_hypot = math.hypot
 _math_fsum = math.fsum
@@ -117,6 +146,9 @@ _np_where = np.where
 _np_concatenate = np.concatenate
 _np_lexsort = np.lexsort
 _np_sort = np.sort
+_np_argsort = np.argsort
+_np_array_equal = np.array_equal
+_np_spacing = np.spacing
 _np_minimum = np.minimum
 _np_maximum = np.maximum
 _np_sum = np.sum
@@ -848,15 +880,140 @@ def _validate_sleeve_match_impl(inst: object) -> Dict[str, Any]:
     }
 
 
-def _compute_manifest_sha256(manifest_core: Dict[str, Any]) -> str:
-    encoded = _json_dumps(
-        manifest_core,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-        ensure_ascii=False,
-    ).encode("utf-8")
+def _canonical_json_encode(obj: Any, _depth: int = 0) -> str:
+    """Pure-Python canonical JSON encoder bound at import time.
+
+    Bit-for-bit equivalent to ``json.dumps(obj, sort_keys=True, separators=(",", ":"),
+    allow_nan=False, ensure_ascii=False)`` while bypassing mutable ``json`` /
+    ``json.JSONEncoder`` / ``json._default_encoder`` methods entirely.
+    """
+    if _depth > 32:
+        raise ValueError("JSON_MAX_DEPTH_EXCEEDED")
+    if obj is None:
+        return "null"
+    t = type(obj)
+    if t is bool:
+        return "true" if obj else "false"
+    if t is int:
+        return _int_str(obj)
+    if t is float:
+        if not _math_isfinite(obj):
+            raise ValueError("JSON_NON_FINITE_FLOAT")
+        return _float_repr(obj)
+    if t is str:
+        return '"' + _str_translate(obj, _JSON_STR_TRANS) + '"'
+    if t is list or t is tuple:
+        return "[" + _str_join_comma(_canonical_json_encode(it, _depth + 1) for it in obj) + "]"
+    if t is dict:
+        items = list(_dict_items(obj))
+        for k, _ in items:
+            if type(k) is not str:
+                raise ValueError("JSON_NON_STR_KEY")
+        items = _sorted(items, key=_itemgetter0)
+        return (
+            "{"
+            + _str_join_comma(
+                '"' + _str_translate(k, _JSON_STR_TRANS) + '":' + _canonical_json_encode(v, _depth + 1)
+                for k, v in items
+            )
+            + "}"
+        )
+    raise ValueError("JSON_UNSUPPORTED_TYPE")
+
+
+def _compute_manifest_sha256_impl(manifest_core: Dict[str, Any]) -> str:
+    encoded = _str_encode(_canonical_json_encode(manifest_core), "utf-8")
     return _sha256(encoded).hexdigest()
+
+
+_canon_manifest_sha256 = _compute_manifest_sha256_impl
+
+
+def _compute_manifest_sha256(manifest_core: Dict[str, Any]) -> str:
+    return _canon_manifest_sha256(manifest_core)
+
+
+def _seg_penetrates_cylinder(
+    en_a: Tuple[float, float, float],
+    ex_a: Tuple[float, float, float],
+    r_a: float,
+    en_b: Tuple[float, float, float],
+    ex_b: Tuple[float, float, float],
+) -> bool:
+    """Return True if segment [en_b, ex_b] enters finite cylinder (en_a -> ex_a, radius r_a)."""
+    if r_a <= 0.0 or not _math_isfinite(r_a):
+        return False
+    u_t, seg_len_a = _scaled_delta_unit_and_length(en_a, ex_a, "bore_overlap.axis")
+    ux, uy, uz = u_t
+    d0x = en_b[0] - en_a[0]
+    d0y = en_b[1] - en_a[1]
+    d0z = en_b[2] - en_a[2]
+    dbx = ex_b[0] - en_b[0]
+    dby = ex_b[1] - en_b[1]
+    dbz = ex_b[2] - en_b[2]
+    if not (
+        _math_isfinite(d0x)
+        and _math_isfinite(d0y)
+        and _math_isfinite(d0z)
+        and _math_isfinite(dbx)
+        and _math_isfinite(dby)
+        and _math_isfinite(dbz)
+    ):
+        return False
+    z0 = d0x * ux + d0y * uy + d0z * uz
+    dz = dbx * ux + dby * uy + dbz * uz
+    if not (_math_isfinite(z0) and _math_isfinite(dz)):
+        return False
+    eps_z = 1e-6 * max(1.0, seg_len_a)
+    if abs(dz) <= 1e-15:
+        if z0 < -eps_z or z0 > seg_len_a + eps_z:
+            return False
+        s_lo, s_hi = 0.0, 1.0
+    else:
+        sa = (-eps_z - z0) / dz
+        sb = (seg_len_a + eps_z - z0) / dz
+        s_lo = max(0.0, min(sa, sb))
+        s_hi = min(1.0, max(sa, sb))
+        if s_lo > s_hi:
+            return False
+    q0x = d0x - z0 * ux
+    q0y = d0y - z0 * uy
+    q0z = d0z - z0 * uz
+    qdx = dbx - dz * ux
+    qdy = dby - dz * uy
+    qdz = dbz - dz * uz
+    qd_scale = max(abs(qdx), abs(qdy), abs(qdz))
+    if not _math_isfinite(qd_scale) or qd_scale <= 1e-12 * max(1.0, seg_len_a, r_a):
+        s_star = s_lo
+    else:
+        sx, sy, sz = qdx / qd_scale, qdy / qd_scale, qdz / qd_scale
+        qd2_s = sx * sx + sy * sy + sz * sz
+        num_s = -(q0x * sx + q0y * sy + q0z * sz) / qd_scale
+        if not (_math_isfinite(qd2_s) and qd2_s > 0.0 and _math_isfinite(num_s)):
+            s_star = s_lo
+        else:
+            s_star = max(s_lo, min(s_hi, num_s / qd2_s))
+    rx = q0x + s_star * qdx
+    ry = q0y + s_star * qdy
+    rz = q0z + s_star * qdz
+    if not (_math_isfinite(rx) and _math_isfinite(ry) and _math_isfinite(rz)):
+        return False
+    r_dist = _math_hypot(rx, ry, rz)
+    return r_dist < r_a - 1e-9 * max(1.0, r_a)
+
+
+def _bore_axes_cylinders_overlap(
+    en_a: Tuple[float, float, float],
+    ex_a: Tuple[float, float, float],
+    r_a: float,
+    en_b: Tuple[float, float, float],
+    ex_b: Tuple[float, float, float],
+    r_b: float,
+) -> bool:
+    """Return True if either bore axis segment penetrates the other's open cylinder (SE(3) invariant)."""
+    return _seg_penetrates_cylinder(en_a, ex_a, r_a, en_b, ex_b) or _seg_penetrates_cylinder(
+        en_b, ex_b, r_b, en_a, ex_a
+    )
 
 
 def _build_manifest_core_dict(
@@ -1089,6 +1246,21 @@ def _validate_qc_impl(inst: object) -> Dict[str, Any]:
                 raise GuideExportPackageError("per_sleeve: TOLERANCE_FLAG_MISMATCH")
         per_dicts.append(pd)
 
+    # Distinct physical bore sanity check: two open matched bores cannot have one axis piercing the other's bore cylinder.
+    open_site_idxs = [idx for idx, row in enumerate(per_dicts) if row["bore_open_and_unobstructed"]]
+    for p_i in range(len(open_site_idxs)):
+        ia = open_site_idxs[p_i]
+        en_a = bom_dicts[ia]["entry_lps"]
+        ex_a = bom_dicts[ia]["exit_lps"]
+        r_a = float(per_dicts[ia]["measured_bore_min_radius_mm"])
+        for p_j in range(p_i + 1, len(open_site_idxs)):
+            ib = open_site_idxs[p_j]
+            en_b = bom_dicts[ib]["entry_lps"]
+            ex_b = bom_dicts[ib]["exit_lps"]
+            r_b = float(per_dicts[ib]["measured_bore_min_radius_mm"])
+            if _bore_axes_cylinders_overlap(en_a, ex_a, r_a, en_b, ex_b, r_b):
+                raise GuideExportPackageError("per_sleeve: DUPLICATE_PHYSICAL_BORE_OVERLAP")
+
     n_v_raw = _req_int(snap["n_vertices_raw"], "n_vertices_raw")
     n_v_weld = _req_int(snap["n_vertices_welded"], "n_vertices_welded")
     n_f = _req_int(snap["n_faces"], "n_faces")
@@ -1205,7 +1377,7 @@ def _validate_qc_impl(inst: object) -> Dict[str, Any]:
         passed=passed_val,
         failure_reasons=reasons_val,
     )
-    exp_manifest_sha = _compute_manifest_sha256(core)
+    exp_manifest_sha = _canon_manifest_sha256(core)
     if manifest_sha != exp_manifest_sha:
         raise GuideExportPackageError("manifest_sha256: DIGEST_MISMATCH")
     return core
@@ -1442,12 +1614,13 @@ def _check_stl_float32_quantization(
     weld_canon: Optional[np.ndarray] = None,
     f_weld: Optional[np.ndarray] = None,
     is_wt_f64: bool = False,
-) -> Tuple[int, int, bool, bool]:
+) -> Tuple[int, int, bool, bool, Optional[Dict[str, Any]]]:
     """Simulate binary STL ``<f4`` vertex quantization on referenced vertices.
 
     Detects collapsed faces, normal flips (``dot(n64, n32) <= 0``), global/per-component
     volume-sign reversals, unwelded midpoint seam cracking, and ``<f4``-induced self-intersections
-    or manifold breakdown while ignoring unreferenced outlier vertices.
+    or manifold breakdown while ignoring unreferenced outlier vertices. Also returns ``f32_ctx``
+    for downstream dimensional-limit verification on the exported ``<f4`` geometry.
     """
     if used_v is None:
         used_v_arr, inv_f = _np_unique(f_raw.ravel(), return_inverse=True)
@@ -1461,9 +1634,10 @@ def _check_stl_float32_quantization(
     with _np_errstate(over="ignore", invalid="ignore"):
         v32_u = _np_asarray(v_u, dtype=_NP_FLOAT32)
     if not _np_all(_np_isfinite(v32_u)):
-        return int(f_raw.shape[0]), 0, True, False
+        return int(f_raw.shape[0]), 0, True, False, None
 
     v32_64 = v32_u.astype(_NP_FLOAT64)
+    max_v32_shift = 0.0 if _np_array_equal(v32_64, v_u) else float(_np_max(_np_norm(v32_64 - v_u, axis=1)))
     c64 = v_u.mean(axis=0)
     c64 = c64 + (v_u - c64).mean(axis=0)
     v64_c = v_u - c64[None, :]
@@ -1487,10 +1661,12 @@ def _check_stl_float32_quantization(
     n_flp = int(_np_sum(flipped))
 
     vol32 = _safe_fsum(_np_einsum("ij,ij->i", t32[:, 0], _np_cross(t32[:, 1], t32[:, 2]))) / 6.0
+    vol32_out = vol32
     vol_sign_flip = bool((vol64 > 1e-12 and vol32 <= 0.0) or (vol64 < -1e-12 and vol32 >= 0.0))
 
     # Also catch per-component float32 pancake collapse or volume-sign reversal on closed multi-shell meshes
     if (not vol_sign_flip) and comp_labels is not None and comp_labels.shape[0] == f_u.shape[0]:
+        comp_vols32: List[float] = []
         for cid in _np_unique(comp_labels).tolist():
             cm = comp_labels == cid
             f_c = f_u[cm]
@@ -1506,8 +1682,16 @@ def _check_stl_float32_quantization(
             if (v6_c > 1e-12 and v3_c <= 1e-15) or (v6_c < -1e-12 and v3_c >= -1e-15):
                 vol_sign_flip = True
                 break
+            comp_vols32.append(v3_c)
+        if not vol_sign_flip and comp_vols32:
+            vol32_out = _safe_fsum(comp_vols32)
 
     f32_topo_ok = True
+    v32_wc_out: Optional[np.ndarray] = None
+    f32_w_out: Optional[np.ndarray] = None
+    c32_w_out: Optional[np.ndarray] = None
+    comp_labels32_out: Optional[np.ndarray] = None
+
     if is_wt_f64 and (n_col == 0) and (n_flp == 0) and (not vol_sign_flip):
         v32_clean = _np_where(v32_u == 0.0, _NP_FLOAT32(0.0), v32_u)
         if weld_canon is not None and f_weld is not None and weld_canon.shape[0] == v32_clean.shape[0]:
@@ -1532,9 +1716,12 @@ def _check_stl_float32_quantization(
                             | (f32_w[:, 2] == f32_w[:, 0])
                         )
                     )
-                    wt32, si32, _, _ = _check_closed_manifold_and_volume(v32_wc, f32_w, col32)
+                    wt32, si32, vol32_wt, comp32 = _check_closed_manifold_and_volume(v32_wc, f32_w, col32)
                     if (not wt32) or si32 > 0:
                         f32_topo_ok = False
+                    else:
+                        vol32_out = vol32_wt
+                        comp_labels32_out = comp32
                 else:
                     try:
                         si32, _ = _self_intersections(v32_wc, f32_w, backend="numpy", check_patch=True)
@@ -1542,9 +1729,29 @@ def _check_stl_float32_quantization(
                             f32_topo_ok = False
                     except (ValueError, TypeError):
                         f32_topo_ok = False
+                    comp_labels32_out = comp_labels
+                if f32_topo_ok:
+                    v32_wc_out = v32_wc
+                    f32_w_out = f32_w
+                    c32_w_out = c32_w
 
     safe = (n_col == 0) and (n_flp == 0) and (not vol_sign_flip) and f32_topo_ok
-    return n_col, n_flp, vol_sign_flip, safe
+    f32_ctx: Optional[Dict[str, Any]] = None
+    if safe and max_v32_shift > 0.0:
+        if v32_wc_out is None:
+            v32_wc_out = v32_c
+            f32_w_out = f_u
+            c32_w_out = c32
+            comp_labels32_out = None
+        f32_ctx = {
+            "max_shift": max_v32_shift,
+            "vol32": float(vol32_out),
+            "v32_wc": v32_wc_out,
+            "f32_w": f32_w_out,
+            "c32_w": c32_w_out,
+            "comp_labels32": comp_labels32_out,
+        }
+    return n_col, n_flp, vol_sign_flip, safe, f32_ctx
 
 
 def _se3_invariant_max_extent_mm(v_weld: np.ndarray) -> float:
@@ -1745,6 +1952,57 @@ def _dist_origin_to_seg_2d(ax: float, ay: float, bx: float, by: float) -> float:
     return _math_hypot(ax + t * ex, ay + t * ey)
 
 
+def _build_z_event_intervals(
+    z_vals: np.ndarray,
+    z_start: float,
+    z_end: float,
+    z_tol: float,
+) -> Tuple[List[Tuple[float, float, float, float]], float]:
+    """Partition ``[z_start, z_end]`` into vertex-free open intervals between clustered axial mesh events.
+
+    Each returned tuple ``(z_mid, clip_lo, clip_hi, width)`` places ``z_mid`` strictly inside
+    the vertex-free open gap between consecutive z-clusters (guaranteeing SE(3)-invariant
+    straddling predicates with zero boundary vertex ties), while ``[clip_lo, clip_hi]`` preserves
+    exact boundary vertex rings for continuous triangle radial-extrema measurement.
+    """
+    if z_end <= z_start:
+        return [], 0.0
+    in_rng = z_vals[(z_vals >= z_start - z_tol) & (z_vals <= z_end + z_tol)]
+    all_z = _np_concatenate((in_rng, _np_array([z_start, z_end], dtype=_NP_FLOAT64)))
+    zs = _np_sort(all_z)
+    clusters: List[Tuple[float, float]] = []
+    cur_lo = float(zs[0])
+    cur_hi = cur_lo
+    max_w = 10.0 * z_tol
+    for z_v in zs[1:].tolist():
+        if (z_v - cur_hi <= z_tol) and (z_v - cur_lo <= max_w):
+            cur_hi = z_v
+        else:
+            clusters.append((cur_lo, cur_hi))
+            cur_lo = z_v
+            cur_hi = z_v
+    clusters.append((cur_lo, cur_hi))
+
+    intervals: List[Tuple[float, float, float, float]] = []
+    total_covered = 0.0
+    for k in range(len(clusters) - 1):
+        gap_lo = clusters[k][1]
+        gap_hi = clusters[k + 1][0]
+        if gap_hi <= z_start or gap_lo >= z_end:
+            continue
+        s_lo = max(z_start, gap_lo)
+        s_hi = min(z_end, gap_hi)
+        if s_hi <= s_lo:
+            continue
+        z_mid = 0.5 * (s_lo + s_hi)
+        clip_lo = max(z_start, clusters[k][0])
+        clip_hi = min(z_end, clusters[k + 1][1])
+        w = s_hi - s_lo
+        intervals.append((z_mid, clip_lo, clip_hi, w))
+        total_covered += w
+    return intervals, total_covered
+
+
 def _check_bore_slice_2d(
     z_s: float,
     *,
@@ -1760,10 +2018,12 @@ def _check_bore_slice_2d(
 ) -> Optional[Tuple[set, Optional[int], float, float]]:
     """Exact 2D planar-arrangement visibility sweep at slice ``z = z_s``.
 
-    Verifies continuous 360-degree inward bore enclosure with zero open-air wedges, zero
-    silhouette radial jump discontinuities, single connected bore component, and zero
-    concentric detached outer shells enclosing the bore axis.
+    Verifies continuous 360-degree inward bore enclosure (including sloped/beveled walls via
+    normalized 2D inward normal) with zero open-air wedges, zero silhouette radial jump
+    discontinuities, single connected bore component, and zero concentric detached outer shells.
     """
+    if cand_fids.size < 3:
+        return None
     fc = f_weld[cand_fids]
     fz_c = vz[fc]
     above = fz_c > z_s
@@ -1839,7 +2099,7 @@ def _check_bore_slice_2d(
     # Deduplicate endpoint angles cyclically (100% SO(2) invariant).
     end_thetas.sort()
     dedup_th: List[float] = [end_thetas[0]]
-    ang_eps = 1e-11
+    ang_eps = 1e-10
     for th in end_thetas[1:]:
         if th - dedup_th[-1] > ang_eps:
             dedup_th.append(th)
@@ -1899,9 +2159,14 @@ def _check_bore_slice_2d(
             if not _math_isfinite(tb):
                 # Open-air angular wedge -> bore is NOT continuously 360-degree enclosed!
                 return None
-            # Closest visible boundary must face INWARD toward bore axis.
-            inw = -(float(seg_nx[kb]) * float(dx_arr[wj]) + float(seg_ny[kb]) * float(dy_arr[wj]))
-            if inw <= 0.5:
+            # Closest visible cross-section boundary must face INWARD in 2D (handles sloped/beveled walls!).
+            nx_k = float(seg_nx[kb])
+            ny_k = float(seg_ny[kb])
+            nxy_k = _math_hypot(nx_k, ny_k)
+            if nxy_k <= 1e-12:
+                return None
+            inw_2d = -(nx_k * float(dx_arr[wj]) + ny_k * float(dy_arr[wj])) / nxy_k
+            if inw_2d <= 1e-6:
                 return None
             cid_b = int(seg_cid[kb])
             if slice_bore_cid is None:
@@ -2054,6 +2319,21 @@ def _other_component_encloses_origin_at_z(
     return merged_ang >= _MATH_PI - 1e-6
 
 
+def _make_obstructed_sleeve_result(bom: Dict[str, Any]) -> SleeveBoreMatchResult:
+    return SleeveBoreMatchResult(
+        site_id=bom["site_id"],
+        catalog_ref=bom["catalog_ref"],
+        expected_bore_radius_mm=bom["expected_bore_radius_mm"],
+        measured_bore_min_radius_mm=None,
+        measured_bore_max_radius_mm=None,
+        measured_bore_median_radius_mm=None,
+        bore_radius_error_mm=None,
+        bore_open_and_unobstructed=False,
+        bore_radius_within_tolerance=False,
+        n_bore_wall_samples=0,
+    )
+
+
 def _evaluate_sleeve_bore(
     bom: Dict[str, Any],
     *,
@@ -2065,8 +2345,16 @@ def _evaluate_sleeve_bore(
     bvh: _TriangleBVH,
     is_watertight: bool,
     max_bore_err_thr: float,
-) -> SleeveBoreMatchResult:
-    """Continuous full-length coaxial sleeve-bore openness, enclosure & radial match check (SE(3) 1000 mm invariant)."""
+) -> Tuple[SleeveBoreMatchResult, FrozenSet[int], Optional[int]]:
+    """Continuous full-length coaxial sleeve-bore openness, enclosure & radial match check (SE(3) 1000 mm invariant).
+
+    Verifies:
+    1. Unbounded centerline through-hole exit on BOTH coronal & apical ends (``mode='line'``) + winding number.
+    2. Continuous 360-degree single-component enclosure across EVERY vertex-free axial interval between mesh events.
+    3. Exact continuous triangle-to-axis radial extrema over all visible bore wall faces (including sloped/beveled faces).
+    4. Unbounded-radius concentric detached-component rejection across full component axial overlap.
+    5. Unbounded axial ``(-inf, +inf)`` 3D cylinder clearance against blind floors, pinhole baffles, and off-axis obstacles.
+    """
     sid = bom["site_id"]
     cref = bom["catalog_ref"]
     exp_r = bom["expected_bore_radius_mm"]
@@ -2079,19 +2367,8 @@ def _evaluate_sleeve_bore(
     if max(abs(c) for c in en_raw) > _MAX_MESH_COORD_MM or max(abs(c) for c in ex_raw) > _MAX_MESH_COORD_MM:
         raise GuideExportPackageError(f"sleeve[{sid}]: COORDINATE_EXCEEDS_MESH_BOUNDS")
 
-    def _obstructed() -> SleeveBoreMatchResult:
-        return SleeveBoreMatchResult(
-            site_id=sid,
-            catalog_ref=cref,
-            expected_bore_radius_mm=exp_r,
-            measured_bore_min_radius_mm=None,
-            measured_bore_max_radius_mm=None,
-            measured_bore_median_radius_mm=None,
-            bore_radius_error_mm=None,
-            bore_open_and_unobstructed=False,
-            bore_radius_within_tolerance=False,
-            n_bore_wall_samples=0,
-        )
+    def _obstructed() -> Tuple[SleeveBoreMatchResult, FrozenSet[int], Optional[int]]:
+        return _make_obstructed_sleeve_result(bom), frozenset(), None
 
     # Guard sub-ULP / extreme-tiny axes (prevents cancellation/overflow in TriangleBVH) & required sleeve height.
     u_vec = _np_array(u_tuple, dtype=_NP_FLOAT64)
@@ -2107,48 +2384,34 @@ def _evaluate_sleeve_bore(
 
     p_en = _np_array(en_raw, dtype=_NP_FLOAT64) - centroid
 
-    # 1. Exact centerline obstruction check slightly past BOTH entry & exit (catches flush blind-hole caps!).
-    eps_ext = min(0.01 * seg_len, 0.05)
-    ray_o = p_en - eps_ext * u_vec
-    ray_d = (seg_len + 2.0 * eps_ext) * u_vec
-    if not _np_all(_np_isfinite(ray_d)) or float(_np_max(_np_abs(ray_d))) < 1e-9:
-        return _obstructed()
-    _, hit_t = bvh.intersections(ray_o, ray_d, mode="segment")
+    # 1. Unbounded centerline through-hole exit check on BOTH coronal & apical ends (catches blind floors at ANY depth!).
+    _, hit_t = bvh.intersections(p_en, u_vec, mode="line")
     if hit_t.size > 0:
         return _obstructed()
 
-    # 2. Exact winding-number solid check on watertight meshes (including flush & just-outside entry/exit!).
+    # 2. Exact winding-number solid check on watertight meshes (belt-and-suspenders alongside unbounded line check).
     if is_watertight:
         tri_a = v_weld[f_weld[:, 0]]
         tri_b = v_weld[f_weld[:, 1]]
         tri_c = v_weld[f_weld[:, 2]]
-        z_probes = (
-            -0.5 * eps_ext,
-            0.0,
-            0.25 * seg_len,
-            0.50 * seg_len,
-            0.75 * seg_len,
-            seg_len,
-            seg_len + 0.5 * eps_ext,
-        )
-        for zp in z_probes:
+        for zp in (0.0, 0.50 * seg_len, seg_len):
             pt = p_en + zp * u_vec
             wn = _winding_number_point(pt, tri_a, tri_b, tri_c)
             if wn >= 0.5:
                 return _obstructed()
 
-    # 3. Full-length cylindrical candidate selection using exact conservative 3D AABB (NO vertex-distance bias!).
+    # 3. Local bore frame & exact conservative 3D AABB candidate selection.
     e1, e2 = _orthonormal_basis(u_vec)
     rel = v_weld - p_en[None, :]
     vz = rel @ u_vec
     vx = rel @ e1
     vy = rel @ e2
-    eps_z = min(0.01 * seg_len, 0.05)
-    z_slab_lo = -eps_z
-    z_slab_hi = seg_len + eps_z
+    z_tol = 1e-9 * max(1.0, seg_len)
 
     fz = vz[f_weld]
-    in_slab = (fz.max(axis=1) >= z_slab_lo) & (fz.min(axis=1) <= z_slab_hi)
+    fz_min = fz.min(axis=1)
+    fz_max = fz.max(axis=1)
+    in_slab = (fz_max >= -z_tol) & (fz_min <= seg_len + z_tol)
     if not bool(_np_any(in_slab)):
         return _obstructed()
 
@@ -2165,18 +2428,59 @@ def _evaluate_sleeve_bore(
     if cand_fids.size < 3:
         return _obstructed()
 
-    # 4. Exact 11-slice 2D planar-arrangement 360-degree enclosure, continuity & concentric-shell verification.
+    # 4. Exact axial event-interval 2D planar-arrangement sweep over ALL vertex-free intervals covering [z_check_lo, z_check_hi].
+    # Tiny <= 1.5 ULP_f32 rim margin absorbs binary-STL <f4 quantization jitter on oblique coronal/apical rims
+    # while still enforcing 0 interior gaps and full-height wall_z_max - wall_z_min >= sleeve_h + unbounded Step 5 clearance.
+    max_world_coord = min(
+        1e12,
+        max(1.0, max(abs(c) for c in en_raw), max(abs(c) for c in ex_raw)) + r_capture,
+    )
+    rim_tol = min(0.001 * seg_len, 1.5 * float(_np_spacing(_NP_FLOAT32(max_world_coord))))
+    z_check_lo = rim_tol
+    z_check_hi = seg_len - rim_tol
+    if z_check_hi <= z_check_lo + z_tol:
+        z_check_lo, z_check_hi = 0.0, seg_len
+        rim_tol = 0.0
+    check_span = z_check_hi - z_check_lo
+
+    cand_vids = _np_unique(f_weld[cand_fids].ravel())
+    z_intervals, total_covered = _build_z_event_intervals(vz[cand_vids], z_check_lo, z_check_hi, z_tol)
+    if (not z_intervals) or total_covered < check_span - max(1e-6, _btol(seg_len)):
+        return _obstructed()
+
     fn_nx = fn_unit @ e1
     fn_ny = fn_unit @ e2
-    slice_fracs = (0.001, 0.02, 0.125, 0.25, 0.375, 0.50, 0.625, 0.75, 0.875, 0.98, 0.999)
-    slice_wall_fids: set = set()
-    bore_cid: Optional[int] = None
-    r_slice_min = _MATH_INF
 
-    for frac in slice_fracs:
+    c_zmin = fz_min[cand_fids]
+    c_zmax = fz_max[cand_fids]
+    n_cand = int(cand_fids.size)
+    enter_ord = _np_argsort(c_zmin).tolist()
+    exit_ord = _np_argsort(c_zmax).tolist()
+    enter_ptr = 0
+    exit_ptr = 0
+    active_local: set = set()
+
+    bore_cid: Optional[int] = None
+    face_r_min: Dict[int, float] = {}
+    face_r_max: Dict[int, float] = {}
+    wall_z_min = _MATH_INF
+    wall_z_max = -_MATH_INF
+    n_z_iv = len(z_intervals)
+
+    for iv_idx, (z_mid, clip_lo, clip_hi, _) in enumerate(z_intervals):
+        while enter_ptr < n_cand and float(c_zmin[enter_ord[enter_ptr]]) < z_mid:
+            active_local.add(enter_ord[enter_ptr])
+            enter_ptr += 1
+        while exit_ptr < n_cand and float(c_zmax[exit_ord[exit_ptr]]) <= z_mid:
+            active_local.discard(exit_ord[exit_ptr])
+            exit_ptr += 1
+        if len(active_local) < 3:
+            return _obstructed()
+
+        active_fids = cand_fids[_np_asarray(sorted(active_local), dtype=_NP_INT64)]
         sl = _check_bore_slice_2d(
-            frac * seg_len,
-            cand_fids=cand_fids,
+            z_mid,
+            cand_fids=active_fids,
             f_weld=f_weld,
             vx=vx,
             vy=vy,
@@ -2189,172 +2493,165 @@ def _evaluate_sleeve_bore(
         if sl is None:
             return _obstructed()
         w_fids, s_cid, r_smin, _ = sl
+        if not _math_isfinite(r_smin) or r_smin <= 1e-6:
+            return _obstructed()
         if comp_labels is not None:
             if bore_cid is None:
                 bore_cid = s_cid
             elif s_cid != bore_cid:
                 return _obstructed()
-        slice_wall_fids.update(w_fids)
-        if r_smin < r_slice_min:
-            r_slice_min = r_smin
 
-    if not _math_isfinite(r_slice_min) or r_slice_min <= 1e-6:
-        return _obstructed()
-
-    # 4b. Unbounded-radius concentric floating-collar check (even if an outer oversized bore has r > r_capture!).
-    if comp_labels is not None and bore_cid is not None:
-        other_mask = in_slab & (comp_labels != bore_cid)
-        if bool(_np_any(other_mask)):
-            z_mid = 0.5 * seg_len
-            for ocid in _np_unique(comp_labels[other_mask]).tolist():
-                o_fids = _np_flatnonzero(in_slab & (comp_labels == ocid))
-                if o_fids.size < 3:
-                    continue
-                fx_o = fx[o_fids]
-                fy_o = fy[o_fids]
-                if float(fx_o.min()) < 0.0 < float(fx_o.max()) and float(fy_o.min()) < 0.0 < float(fy_o.max()):
-                    if _other_component_encloses_origin_at_z(
-                        z_mid,
-                        other_fids=o_fids,
-                        f_weld=f_weld,
-                        vx=vx,
-                        vy=vy,
-                        vz=vz,
-                        fn_nx=fn_nx,
-                        fn_ny=fn_ny,
-                    ):
-                        return _obstructed()
-
-    # 5. Continuous full-length 3D triangle clearance & bore-wall radius/height aggregation across [-eps_z, L + eps_z].
-    wall_r_mins: List[float] = []
-    wall_r_maxs: List[float] = []
-    wall_r_mids: List[float] = []
-    wall_thetas: List[float] = []
-    wall_z_min = _MATH_INF
-    wall_z_max = -_MATH_INF
-
-    for fi in cand_fids.tolist():
-        i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
-        tri_pts = [
-            (float(vx[i0]), float(vy[i0]), float(vz[i0])),
-            (float(vx[i1]), float(vy[i1]), float(vz[i1])),
-            (float(vx[i2]), float(vy[i2]), float(vz[i2])),
-        ]
-        # Full extended slab [-eps_z, seg_len + eps_z] catches flush/near-flush caps & between-slice diaphragms/pins.
-        poly_ext = _clip_poly_z_slab(tri_pts, z_slab_lo, keep_ge=True)
-        if len(poly_ext) < 3:
-            continue
-        poly_ext = _clip_poly_z_slab(poly_ext, z_slab_hi, keep_ge=False)
-        if len(poly_ext) < 3:
-            continue
-
-        poly_ext_xy = [(p[0], p[1]) for p in poly_ext]
-        r_min_ext, _ = _origin_dist_to_convex_poly_2d(poly_ext_xy)
-        if r_min_ext > r_capture:
-            continue
-        if r_min_ext <= 1e-6:
-            return _obstructed()
-
-        if comp_labels is not None and bore_cid is not None and int(comp_labels[fi]) != bore_cid:
-            # Another connected shell intruding inside the open bore anywhere in [-eps_z, L + eps_z]!
-            if r_min_ext < r_slice_min - 1e-5 * max(1.0, r_slice_min):
-                return _obstructed()
-            continue
-
-        cx_e = sum(p[0] for p in poly_ext) / len(poly_ext)
-        cy_e = sum(p[1] for p in poly_ext) / len(poly_ext)
-        cr_e = _math_hypot(cx_e, cy_e)
-        if cr_e <= 1e-9:
-            return _obstructed()
-
-        nx_f = float(fn_nx[fi])
-        ny_f = float(fn_ny[fi])
-        inward_cos_e = -(nx_f * cx_e + ny_f * cy_e) / cr_e
-
-        z_min_e = min(p[2] for p in poly_ext)
-        z_max_e = max(p[2] for p in poly_ext)
-        if inward_cos_e <= 0.5:
-            # Non-inward face (end cap, diaphragm, baffle, or side face of protrusion) penetrating strictly inside bore!
-            if z_min_e > 0.001 * seg_len and z_max_e < 0.999 * seg_len:
-                if r_min_ext < r_slice_min - 1e-5 * max(1.0, r_slice_min):
-                    return _obstructed()
-            else:
-                if r_min_ext < r_slice_min - 1e-4 * max(1.0, r_slice_min):
-                    return _obstructed()
-            continue
-
-        # Measure true bore wall over exact [0.0, seg_len] span.
-        poly = _clip_poly_z_slab(tri_pts, 0.0, keep_ge=True)
-        if len(poly) < 3:
-            continue
-        poly = _clip_poly_z_slab(poly, seg_len, keep_ge=False)
-        if len(poly) < 3:
-            continue
-
-        poly_xy = [(p[0], p[1]) for p in poly]
-        r_min_t, r_max_t = _origin_dist_to_convex_poly_2d(poly_xy)
-        if r_min_t > r_capture:
-            continue
-        if r_min_t <= 1e-6:
-            return _obstructed()
-
-        cx = sum(p[0] for p in poly) / len(poly)
-        cy = sum(p[1] for p in poly) / len(poly)
-        cz = sum(p[2] for p in poly) / len(poly)
-        cr = _math_hypot(cx, cy)
-        if cr <= 1e-9:
-            return _obstructed()
-
-        if fi not in slice_wall_fids:
-            # Check line-of-sight unobstructed from clipped centroid to bore axis for between-slice wall faces.
-            p_c_w = p_en + cx * e1 + cy * e2 + cz * u_vec
-            p_ax_w = p_en + cz * u_vec
-            seg_dir = p_ax_w - p_c_w
-            seg_norm = _math_hypot(float(seg_dir[0]), float(seg_dir[1]), float(seg_dir[2]))
-            if seg_norm <= 1e-9 or float(_np_max(_np_abs(seg_dir))) <= 1e-12:
-                return _obstructed()
-            eps_t = min(1e-3, 1e-4 / seg_norm)
-            h_ids, h_ts = bvh.intersections(p_c_w, seg_dir, mode="segment")
-            if bool(_np_any((h_ids != fi) & (h_ts > eps_t) & (h_ts < 1.0 - 1e-7))):
+        # Exact continuous radial extrema across every visible bore-wall triangle clipped to [m_clip_lo, m_clip_hi]
+        # (extends outer boundary intervals to exact [0.0, seg_len] so full coronal/apical rims are measured!).
+        m_clip_lo = 0.0 if iv_idx == 0 else clip_lo
+        m_clip_hi = seg_len if iv_idx == n_z_iv - 1 else clip_hi
+        for fi in w_fids:
+            i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
+            tri_pts = [
+                (float(vx[i0]), float(vy[i0]), float(vz[i0])),
+                (float(vx[i1]), float(vy[i1]), float(vz[i1])),
+                (float(vx[i2]), float(vy[i2]), float(vz[i2])),
+            ]
+            poly = _clip_poly_z_slab(tri_pts, m_clip_lo, keep_ge=True)
+            if len(poly) < 3:
                 continue
+            poly = _clip_poly_z_slab(poly, m_clip_hi, keep_ge=False)
+            if len(poly) < 3:
+                continue
+            r_min_t, r_max_t = _origin_dist_to_convex_poly_2d([(p[0], p[1]) for p in poly])
+            if r_min_t <= 1e-6:
+                return _obstructed()
+            if fi in face_r_min:
+                if r_min_t < face_r_min[fi]:
+                    face_r_min[fi] = r_min_t
+                if r_max_t > face_r_max[fi]:
+                    face_r_max[fi] = r_max_t
+            else:
+                face_r_min[fi] = r_min_t
+                face_r_max[fi] = r_max_t
+            z_lo_p = min(p[2] for p in poly)
+            z_hi_p = max(p[2] for p in poly)
+            if z_lo_p < wall_z_min:
+                wall_z_min = z_lo_p
+            if z_hi_p > wall_z_max:
+                wall_z_max = z_hi_p
 
-        wall_r_mins.append(r_min_t)
-        wall_r_maxs.append(r_max_t)
-        wall_r_mids.append(0.5 * (r_min_t + r_max_t))
-        wall_thetas.append(_math_atan2(cy, cx))
-        z_lo_p = min(p[2] for p in poly)
-        z_hi_p = max(p[2] for p in poly)
-        if z_lo_p < wall_z_min:
-            wall_z_min = z_lo_p
-        if z_hi_p > wall_z_max:
-            wall_z_max = z_hi_p
-
-    if len(wall_r_mins) < 3:
+    if len(face_r_min) < 3:
         return _obstructed()
 
     # Verify axial bore-wall height spans the full required sleeve_height_mm.
-    if (wall_z_max - wall_z_min) < sleeve_h - max(1e-6, _btol(sleeve_h)):
+    if (wall_z_max - wall_z_min) < sleeve_h - max(1e-6, _btol(sleeve_h), 2.0 * rim_tol):
         return _obstructed()
 
-    # Belt-and-suspenders SO(3)-invariant azimuthal gap check using explicit +2*pi wrap (NEVER % (2*pi)!).
-    wall_thetas.sort()
-    n_th = len(wall_thetas)
-    max_gap_ang = (wall_thetas[0] + _MATH_TWO_PI) - wall_thetas[-1]
-    for k in range(n_th - 1):
-        gap = wall_thetas[k + 1] - wall_thetas[k]
-        if gap > max_gap_ang:
-            max_gap_ang = gap
-    if max_gap_ang >= _MATH_PI - 1e-6:
-        return _obstructed()
+    # 4b. Unbounded-radius concentric floating-collar check across the FULL axial overlap of every other component!
+    if comp_labels is not None and bore_cid is not None:
+        bore_comp_mask = comp_labels == bore_cid
+        bore_z_lo = min(0.0, float(fz_min[bore_comp_mask].min()))
+        bore_z_hi = max(seg_len, float(fz_max[bore_comp_mask].max()))
+        other_cids = _np_unique(comp_labels[~bore_comp_mask]).tolist()
+        for ocid in other_cids:
+            o_fids = _np_flatnonzero(comp_labels == ocid)
+            if o_fids.size < 3:
+                continue
+            o_z_lo = float(fz_min[o_fids].min())
+            o_z_hi = float(fz_max[o_fids].max())
+            ov_lo = max(bore_z_lo, o_z_lo)
+            ov_hi = min(bore_z_hi, o_z_hi)
+            if ov_hi <= ov_lo + z_tol:
+                continue
+            o_ov_fids = o_fids[(fz_max[o_fids] >= ov_lo - z_tol) & (fz_min[o_fids] <= ov_hi + z_tol)]
+            if o_ov_fids.size < 3:
+                continue
+            fx_o = fx[o_ov_fids]
+            fy_o = fy[o_ov_fids]
+            if not (float(fx_o.min()) < 0.0 < float(fx_o.max()) and float(fy_o.min()) < 0.0 < float(fy_o.max())):
+                continue
+            o_vids = _np_unique(f_weld[o_ov_fids].ravel())
+            # Include exact z-coordinates where edges of o_ov_fids cross x=0 or y=0 so even sheared/slanted
+            # detached rings cannot hide enclosure strictly between vertex z-levels.
+            o_fc = f_weld[o_ov_fids]
+            o_event_zs: List[np.ndarray] = [vz[o_vids]]
+            for ea_k, eb_k in ((0, 1), (1, 2), (2, 0)):
+                ia_e = o_fc[:, ea_k]
+                ib_e = o_fc[:, eb_k]
+                za_e = vz[ia_e]
+                zb_e = vz[ib_e]
+                for coord_arr in (vx, vy):
+                    ca = coord_arr[ia_e]
+                    cb = coord_arr[ib_e]
+                    cr = (ca < 0.0) != (cb < 0.0)
+                    if bool(_np_any(cr)):
+                        dca = cb[cr] - ca[cr]
+                        nz_d = _np_abs(dca) > 1e-18
+                        if bool(_np_any(nz_d)):
+                            t_cr = -ca[cr][nz_d] / dca[nz_d]
+                            z_cr = za_e[cr][nz_d] + t_cr * (zb_e[cr][nz_d] - za_e[cr][nz_d])
+                            o_event_zs.append(z_cr)
+            o_intervals, _ = _build_z_event_intervals(_np_concatenate(o_event_zs), ov_lo, ov_hi, z_tol)
+            if not o_intervals:
+                continue
+            oz_min = fz_min[o_ov_fids]
+            oz_max = fz_max[o_ov_fids]
+            n_o = int(o_ov_fids.size)
+            o_ent = _np_argsort(oz_min).tolist()
+            o_ext = _np_argsort(oz_max).tolist()
+            o_ep = 0
+            o_xp = 0
+            o_act: set = set()
+            for z_m, _, _, _ in o_intervals:
+                while o_ep < n_o and float(oz_min[o_ent[o_ep]]) < z_m:
+                    o_act.add(o_ent[o_ep])
+                    o_ep += 1
+                while o_xp < n_o and float(oz_max[o_ext[o_xp]]) <= z_m:
+                    o_act.discard(o_ext[o_xp])
+                    o_xp += 1
+                if len(o_act) < 2:
+                    continue
+                act_o_fids = o_ov_fids[_np_asarray(sorted(o_act), dtype=_NP_INT64)]
+                if _other_component_encloses_origin_at_z(
+                    z_m,
+                    other_fids=act_o_fids,
+                    f_weld=f_weld,
+                    vx=vx,
+                    vy=vy,
+                    vz=vz,
+                    fn_nx=fn_nx,
+                    fn_ny=fn_ny,
+                ):
+                    return _obstructed()
 
-    r_min_val = min(wall_r_mins)
-    r_max_val = max(wall_r_maxs)
+    r_min_val = min(face_r_min.values())
+    r_max_val = max(face_r_max.values())
+
+    # 5. Unbounded axial (-inf, +inf) 3D cylinder clearance check against ANY intruding face
+    # (catches blind floors, pinhole floors past exit/entry, diaphragms, oblique rods, and off-axis pins!).
+    clear_tol = 1e-5 * max(1.0, r_min_val)
+    r_clear = r_min_val - clear_tol
+    if r_clear > 0.0:
+        in_bore_xy = (
+            (fx.max(axis=1) >= -r_clear)
+            & (fx.min(axis=1) <= r_clear)
+            & (fy.max(axis=1) >= -r_clear)
+            & (fy.min(axis=1) <= r_clear)
+        )
+        for fi in _np_flatnonzero(in_bore_xy).tolist():
+            i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
+            tri_xy = [
+                (float(vx[i0]), float(vy[i0])),
+                (float(vx[i1]), float(vy[i1])),
+                (float(vx[i2]), float(vy[i2])),
+            ]
+            r_tri_min, _ = _origin_dist_to_convex_poly_2d(tri_xy)
+            if r_tri_min < r_clear:
+                return _obstructed()
+
+    wall_r_mids = [0.5 * (face_r_min[fi] + face_r_max[fi]) for fi in face_r_min]
     r_med_val = float(_np_median(_np_asarray(wall_r_mids, dtype=_NP_FLOAT64)))
     r_med_val = min(r_max_val, max(r_min_val, r_med_val))
     err_val = max(abs(r_min_val - exp_r), abs(r_max_val - exp_r))
     in_tol = err_val <= max_bore_err_thr + _btol(max_bore_err_thr)
 
-    return SleeveBoreMatchResult(
+    res = SleeveBoreMatchResult(
         site_id=sid,
         catalog_ref=cref,
         expected_bore_radius_mm=exp_r,
@@ -2364,8 +2661,9 @@ def _evaluate_sleeve_bore(
         bore_radius_error_mm=_clean_zero(float(err_val)),
         bore_open_and_unobstructed=True,
         bore_radius_within_tolerance=bool(in_tol),
-        n_bore_wall_samples=int(len(wall_r_mins)),
+        n_bore_wall_samples=int(len(face_r_min)),
     )
+    return res, frozenset(face_r_min.keys()), bore_cid
 
 
 def evaluate_guide_export_package_qc(
@@ -2425,7 +2723,7 @@ def evaluate_guide_export_package_qc(
     is_wt, n_si, signed_vol, comp_labels = _check_closed_manifold_and_volume(v_weld, f_weld, collapsed_on_weld)
 
     # 2. Binary STL float32 quantization safety gate (quantizes referenced world v_raw directly!)
-    f32_col, f32_flp, f32_vfl, f32_safe = _check_stl_float32_quantization(
+    f32_col, f32_flp, f32_vfl, f32_safe, f32_ctx = _check_stl_float32_quantization(
         v_raw,
         f_raw,
         signed_vol,
@@ -2439,7 +2737,7 @@ def evaluate_guide_export_package_qc(
     # 3. SE(3)-invariant 3D bounding extent (exact convex-hull / PCA 2D hull diameter)
     max_extent = _se3_invariant_max_extent_mm(v_weld)
 
-    # 4. Continuous coaxial sleeve-bore verification for every BOM entry
+    # 4. Continuous coaxial sleeve-bore verification + 1-to-1 distinct physical bore matching across BOM sites
     per_sleeve_results: List[SleeveBoreMatchResult] = []
     per_sleeve_dicts: List[Dict[str, Any]] = []
     if bom_dicts:
@@ -2452,36 +2750,181 @@ def evaluate_guide_export_package_qc(
             fn_unit = fn_raw[valid_f] / fn_len[valid_f, None]
             comp_labels_bvh = comp_labels[valid_f] if comp_labels is not None else None
             bvh = _TriangleBVH(v_weld, f_bvh)
+            raw_matches: List[Tuple[SleeveBoreMatchResult, FrozenSet[int], Optional[int]]] = []
             for bd in bom_dicts:
-                res = _evaluate_sleeve_bore(
-                    bd,
-                    v_weld=v_weld,
-                    f_weld=f_bvh,
-                    fn_unit=fn_unit,
-                    comp_labels=comp_labels_bvh,
-                    centroid=centroid,
-                    bvh=bvh,
-                    is_watertight=is_wt,
-                    max_bore_err_thr=th_dict["max_bore_radius_error_mm"],
+                raw_matches.append(
+                    _evaluate_sleeve_bore(
+                        bd,
+                        v_weld=v_weld,
+                        f_weld=f_bvh,
+                        fn_unit=fn_unit,
+                        comp_labels=comp_labels_bvh,
+                        centroid=centroid,
+                        bvh=bvh,
+                        is_watertight=is_wt,
+                        max_bore_err_thr=th_dict["max_bore_radius_error_mm"],
+                    )
                 )
+
+            # Enforce strict 1-to-1 distinct physical bore assignment across BOM sites (SE(3)-invariant order).
+            open_indices = [idx for idx, (rm, _, _) in enumerate(raw_matches) if rm.bore_open_and_unobstructed]
+            if len(open_indices) > 1:
+                wall_edges_map: Dict[int, FrozenSet[Tuple[int, int]]] = {}
+                mids_map: Dict[int, np.ndarray] = {}
+                for idx in open_indices:
+                    _, wfids, _ = raw_matches[idx]
+                    e_set = set()
+                    for fi in wfids:
+                        a_v, b_v, c_v = int(f_bvh[fi, 0]), int(f_bvh[fi, 1]), int(f_bvh[fi, 2])
+                        e_set.add((a_v, b_v) if a_v < b_v else (b_v, a_v))
+                        e_set.add((b_v, c_v) if b_v < c_v else (c_v, b_v))
+                        e_set.add((c_v, a_v) if c_v < a_v else (a_v, c_v))
+                    wall_edges_map[idx] = frozenset(e_set)
+                    en_i = bom_dicts[idx]["entry_lps"]
+                    ex_i = bom_dicts[idx]["exit_lps"]
+                    mids_map[idx] = (
+                        0.5 * (_np_array(en_i, dtype=_NP_FLOAT64) + _np_array(ex_i, dtype=_NP_FLOAT64)) - centroid
+                    )
+
+                def _bores_conflict(ia: int, ib: int) -> bool:
+                    ra, wfa, cida = raw_matches[ia]
+                    rb, wfb, cidb = raw_matches[ib]
+                    if wfa & wfb:
+                        return True
+                    if wall_edges_map[ia] & wall_edges_map[ib]:
+                        return True
+                    if _bore_axes_cylinders_overlap(
+                        bom_dicts[ia]["entry_lps"],
+                        bom_dicts[ia]["exit_lps"],
+                        float(ra.measured_bore_max_radius_mm or 0.0),
+                        bom_dicts[ib]["entry_lps"],
+                        bom_dicts[ib]["exit_lps"],
+                        float(rb.measured_bore_max_radius_mm or 0.0),
+                    ):
+                        return True
+                    # Same connected shell & unobstructed coaxial tunnel between midpoints -> same physical through-bore.
+                    if cida is not None and cida == cidb:
+                        d_mid = mids_map[ib] - mids_map[ia]
+                        d_norm = _math_hypot(float(d_mid[0]), float(d_mid[1]), float(d_mid[2]))
+                        if d_norm > 1e-9:
+                            _, ht_m = bvh.intersections(mids_map[ia], d_mid, mode="segment")
+                            if ht_m.size == 0:
+                                u_m = d_mid / d_norm
+                                e1_m, e2_m = _orthonormal_basis(u_m)
+                                p_mid = 0.5 * (mids_map[ia] + mids_map[ib])
+                                rel_m = v_weld - p_mid[None, :]
+                                vz_m = rel_m @ u_m
+                                vx_m = rel_m @ e1_m
+                                vy_m = rel_m @ e2_m
+                                fz_m = vz_m[f_bvh]
+                                strad_m = _np_flatnonzero((fz_m.min(axis=1) < 0.0) & (fz_m.max(axis=1) > 0.0))
+                                r_cap_m = max(
+                                    4.0 * max(bom_dicts[ia]["expected_bore_radius_mm"], bom_dicts[ib]["expected_bore_radius_mm"]),
+                                    float(ra.measured_bore_max_radius_mm or 0.0)
+                                    + float(rb.measured_bore_max_radius_mm or 0.0)
+                                    + 6.0,
+                                )
+                                sl_m = _check_bore_slice_2d(
+                                    0.0,
+                                    cand_fids=strad_m,
+                                    f_weld=f_bvh,
+                                    vx=vx_m,
+                                    vy=vy_m,
+                                    vz=vz_m,
+                                    fn_nx=fn_unit @ e1_m,
+                                    fn_ny=fn_unit @ e2_m,
+                                    comp_labels=comp_labels_bvh,
+                                    r_capture=r_cap_m,
+                                )
+                                if sl_m is not None and sl_m[1] == cida:
+                                    return True
+                    return False
+
+                ordered_open = sorted(
+                    open_indices,
+                    key=lambda idx: (0 if raw_matches[idx][0].bore_radius_within_tolerance else 1, idx),
+                )
+                accepted_open: List[int] = []
+                rejected_dup: set = set()
+                for idx in ordered_open:
+                    if any(_bores_conflict(idx, acc) for acc in accepted_open):
+                        rejected_dup.add(idx)
+                    else:
+                        accepted_open.append(idx)
+                for idx in rejected_dup:
+                    raw_matches[idx] = (_make_obstructed_sleeve_result(bom_dicts[idx]), frozenset(), None)
+
+            for res, _, _ in raw_matches:
                 per_sleeve_results.append(res)
                 per_sleeve_dicts.append(_validate_sleeve_match_impl(res))
         else:
             for bd in bom_dicts:
-                res = SleeveBoreMatchResult(
-                    site_id=bd["site_id"],
-                    catalog_ref=bd["catalog_ref"],
-                    expected_bore_radius_mm=bd["expected_bore_radius_mm"],
-                    measured_bore_min_radius_mm=None,
-                    measured_bore_max_radius_mm=None,
-                    measured_bore_median_radius_mm=None,
-                    bore_radius_error_mm=None,
-                    bore_open_and_unobstructed=False,
-                    bore_radius_within_tolerance=False,
-                    n_bore_wall_samples=0,
-                )
+                res = _make_obstructed_sleeve_result(bd)
                 per_sleeve_results.append(res)
                 per_sleeve_dicts.append(_validate_sleeve_match_impl(res))
+
+    # 4b. Exported binary STL <f4 dimensional-limit recheck (catches float32 rounding crossing tolerance limits!).
+    if f32_safe and f32_ctx is not None:
+        max_shift = float(f32_ctx["max_shift"])
+        min_v = th_dict["min_mesh_volume_mm3"]
+        max_v = th_dict["max_mesh_volume_mm3"]
+        if (min_v - _btol(min_v) <= signed_vol <= max_v + _btol(max_v)):
+            vol32_val = float(f32_ctx["vol32"])
+            if vol32_val < min_v - _btol(min_v) or vol32_val > max_v + _btol(max_v):
+                f32_safe = False
+
+        max_ext_thr = th_dict["max_bbox_extent_mm"]
+        if f32_safe and max_extent <= max_ext_thr + _btol(max_ext_thr):
+            if max_extent + 2.05 * max_shift > max_ext_thr + _btol(max_ext_thr):
+                ext32_val = _se3_invariant_max_extent_mm(f32_ctx["v32_wc"])
+                if ext32_val > max_ext_thr + _btol(max_ext_thr):
+                    f32_safe = False
+
+        max_br_thr = th_dict["max_bore_radius_error_mm"]
+        if f32_safe and per_sleeve_results:
+            recheck_idxs = [
+                idx
+                for idx, res in enumerate(per_sleeve_results)
+                if res.bore_open_and_unobstructed
+                and res.bore_radius_within_tolerance
+                and res.bore_radius_error_mm is not None
+                and res.measured_bore_min_radius_mm is not None
+                and (
+                    res.bore_radius_error_mm + 1.05 * max_shift > max_br_thr + _btol(max_br_thr)
+                    or res.measured_bore_min_radius_mm <= 2.05 * max_shift + 1e-4
+                )
+            ]
+            if recheck_idxs:
+                v32_wc = f32_ctx["v32_wc"]
+                f32_w = f32_ctx["f32_w"]
+                c32_w = f32_ctx["c32_w"]
+                comp32 = f32_ctx["comp_labels32"]
+                t32_w = v32_wc[f32_w]
+                fn32_raw = _np_cross(t32_w[:, 1] - t32_w[:, 0], t32_w[:, 2] - t32_w[:, 0])
+                fn32_len = _np_norm(fn32_raw, axis=1)
+                valid32_f = fn32_len > 1e-12
+                if not bool(_np_any(valid32_f)):
+                    f32_safe = False
+                else:
+                    f32_bvh = f32_w[valid32_f]
+                    fn32_unit = fn32_raw[valid32_f] / fn32_len[valid32_f, None]
+                    comp32_bvh = comp32[valid32_f] if comp32 is not None else None
+                    bvh32 = _TriangleBVH(v32_wc, f32_bvh)
+                    for idx in recheck_idxs:
+                        res32, _, _ = _evaluate_sleeve_bore(
+                            bom_dicts[idx],
+                            v_weld=v32_wc,
+                            f_weld=f32_bvh,
+                            fn_unit=fn32_unit,
+                            comp_labels=comp32_bvh,
+                            centroid=c32_w,
+                            bvh=bvh32,
+                            is_watertight=is_wt,
+                            max_bore_err_thr=max_br_thr,
+                        )
+                        if (not res32.bore_open_and_unobstructed) or (not res32.bore_radius_within_tolerance):
+                            f32_safe = False
+                            break
 
     n_bom = len(bom_dicts)
     n_open_matched = sum(
@@ -2541,7 +2984,7 @@ def evaluate_guide_export_package_qc(
     except PhiF06GuardError as exc:
         raise GuideExportPackageError(str(exc)) from None
 
-    manifest_sha256 = _compute_manifest_sha256(manifest_core)
+    manifest_sha256 = _canon_manifest_sha256(manifest_core)
 
     return GuideExportPackageQC(
         case_id=clean_case_id,
