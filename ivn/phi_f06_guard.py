@@ -25,6 +25,7 @@ __all__ = [
     "DICOM_GEOMETRY_ALLOWLIST_KEYS",
     "DICOM_FORBIDDEN_IDENTIFIER_TAGS",
     "has_dicom_numeric_tag",
+    "has_explicit_phi_text",
     "validate_clean_identifier",
     "validate_pseudonymous_id",
     "validate_clean_nested_payload",
@@ -106,6 +107,32 @@ _DASH_MAP: Dict[int, str] = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 
+# Unicode colon / slash / backslash delimiter homoglyphs folded to ASCII and rejected.
+_COLON_SLASH_MAP: Dict[int, str] = {
+    0x02D0: ":",
+    0x02F8: ":",
+    0x0589: ":",
+    0x05C3: ":",
+    0x1365: ":",
+    0x1366: ":",
+    0x1804: ":",
+    0x205A: ":",
+    0x205D: ":",
+    0x2236: ":",
+    0x2982: ":",
+    0x2AF6: ":",
+    0xA789: ":",
+    0xFE13: ":",
+    0xFE55: ":",
+    0xFF1A: ":",
+    0x2044: "/",
+    0x2215: "/",
+    0x29F8: "/",
+    0x2216: "\\",
+    0x29F5: "\\",
+    0x29F9: "\\",
+}
+
 # Cyrillic/Greek/IPA homoglyph map (never touches standard Latin / Vietnamese code points).
 _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
     {
@@ -131,14 +158,15 @@ _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
         "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
         "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
         # IPA / Latin-extended & Latin Small Capitals lookalikes
-        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
-        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
-        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+        "\u019f": "O", "\u0250": "a", "\u0261": "g", "\u0260": "g",
+        "\u0131": "i", "\u026a": "I", "\u0280": "R", "\u0299": "B",
+        "\u029c": "H", "\u0251": "a", "\u025b": "e", "\u027e": "r",
+        "\u028b": "v", "\u028c": "v",
         "\u1d00": "A", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
-        "\u0262": "G", "\u1d0a": "J", "\u1d0b": "K", "\u029f": "L",
-        "\u1d0d": "M", "\u0274": "N", "\u1d0f": "O", "\u1d18": "P",
-        "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V", "\u1d21": "W",
-        "\u028f": "Y", "\u1d22": "Z",
+        "\u0262": "G", "\u1d0a": "J", "\u1d0b": "K", "\u1d0c": "L",
+        "\u029f": "L", "\u1d0d": "M", "\u0274": "N", "\u1d0f": "O",
+        "\u1d18": "P", "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V",
+        "\u1d21": "W", "\u028f": "Y", "\u1d22": "Z",
     }
 )
 
@@ -176,14 +204,15 @@ _DICOM_TAG_STRIPPED_RE = re.compile(
 
 # Numeric DICOM identifier tags: DCMTK (0010,0010), SimpleITK 0010|0010, dotted 0010.0020, compact 00100010, etc.
 _PHI_DICOM_NUMERIC_TAG_RE = re.compile(
-    r"[\(\[]\s*00(?:08|10|12|16|20|32|38|40)\s*[,;.:/_|\-\s]\s*[0-9a-f]{4}\s*[\)\]]"
-    r"|(?<![0-9])00(?:08|10|12|16|20|32|38|40)\s*[,|;:/]\s*[0-9a-f]{4}(?![0-9a-f])"
+    r"[\(\[]\s*00(?:08|10|12|16|18|20|28|32|38|40|42)\s*[,;.:/_|\-\s]\s*[0-9a-f]{4}\s*[\)\]]"
+    r"|(?<![0-9])00(?:08|10|12|16|18|20|28|32|38|40|42)\s*[,|;:/]\s*[0-9a-f]{4}(?![0-9a-f])"
     r"|(?<![0-9])0010[\s_.,;:/|\-]+[0-9a-f]{4}(?![0-9a-f])"
     r"|(?<![0-9a-f])0010[0-9a-f]{4}(?![0-9a-f])"
     r"|(?<![0-9])(?:0008[\s_.,;:/|\-]+(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020[\s_.,;:/|\-]+(?:000[de]|0010)|0032[\s_.,;:/|\-]+1032|0038[\s_.,;:/|\-]+0010)(?![0-9a-f])"
+    r"|0018[\s_.,;:/|\-]+(?:1000|1002|4000)|0020[\s_.,;:/|\-]+(?:000[de]|0010)|0028[\s_.,;:/|\-]+0301"
+    r"|0032[\s_.,;:/|\-]+1032|0038[\s_.,;:/|\-]+0010|0042[\s_.,;:/|\-]+(?:0010|0011|0014))(?![0-9a-f])"
     r"|(?<![0-9a-f])(?:0008(?:0018|002[0-3]|003[0-3]|0050|008[01]|009[0246]|1030|104[08]|1050|1060|1070|1080|1155)"
-    r"|0020(?:000[de]|0010)|00321032|00380010)(?![0-9a-f])",
+    r"|0018(?:1000|1002|4000)|0020(?:000[de]|0010)|00280301|00321032|00380010|0042(?:0010|0011|0014))(?![0-9a-f])",
     re.IGNORECASE,
 )
 
@@ -425,9 +454,13 @@ _PHI_STRIPPED_MARKER_RE = re.compile(
     r"|birthdate|birthtime|dateofbirth"
     r"|fullname|firstname|lastname|givenname|familyname|surname"
     r"|medicalrecord|nationalid|accessionnumber|accessionnum"
-    r"|studyinstanceuid|seriesinstanceuid|studyid"
+    r"|studyinstanceuid|seriesinstanceuid|sopinstanceuid|studyid"
+    r"|requestedprocedureid|scheduledprocedurestepid|performedprocedurestepid"
+    r"|procedurestepid|scheduledprocedurestep|performedprocedurestep|admissionid"
+    r"|referringphysician|performingphysician|operatorname"
     r"|passport|bhyt"
     r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|tenbn|sobenhan|benhan|sohoso"
     r"|email|phone|address"
     r")"
 )
@@ -474,8 +507,12 @@ _F06_STRIPPED_RE = re.compile(
     r"|lekholm"
     r"|zarb"
     r"|grayvalue|greyvalue"
-    r"|density"
-    r"|matdoxuong|matdodinhluong"
+    r"|(?:gray|grey)scale[0-9]*|(?:gray|grey)[0-9]+|[0-9]+(?:gray|grey)(?![a-z])"
+    r"|(?:gray|grey)(?:val|mean|min|max|std|median|avg|score|raw)[0-9]*"
+    r"|bonedensity|density"
+    r"|matdoxuong|matdodinhluong|tytrongxuong"
+    r"|giatrixam|giatridoxam|giatrianhxam|trungbinhxam|anhxam|dosangxam"
+    r"|doxam|mucxam|mucdoxam|thangxam|thangdoxam|cuongdoxam|chisoxam|matdoxam"
     r"|cort"
     r"|trabec"
     r"|mineral"
@@ -495,7 +532,12 @@ _F06_SUPP_D_CLASS_RE = re.compile(
     re.IGNORECASE,
 )
 _F06_SUPP_VN_GREY_RE = re.compile(
-    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
+    r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri(?:[\s_.-]*(?:anh|do))?|trung[\s_.-]*binh|anh|do[\s_.-]*sang|muc(?:[\s_.-]*do)?|thang(?:[\s_.-]*do)?|cuong[\s_.-]*do|chi[\s_.-]*so|mat[\s_.-]*do)[\s_.-]*xam(?![a-z])"
+    r"|(?<![a-z0-9])xam[\s_.-]*[0-9]+"
+    r"|(?<![a-z0-9])[0-9]+[\s_.-]*xam(?![a-z])"
+    r"|(?<![a-z0-9])(?:don[\s_.-]*vi|gia[\s_.-]*tri|chi[\s_.-]*so)[\s_.-]*hu(?![a-z])"
+    r"|(?<![a-z0-9])(?:hu|gv)[\s_.-]*(?:value|val|mean|min|max|std|median|avg|score|raw)(?![a-z])"
+    r"|(?<![a-z0-9])(?:value|val|mean|min|max|std|median|avg|score|raw)[\s_.-]*(?:hu|gv)(?![a-z])"
 )
 
 
@@ -524,28 +566,67 @@ def _is_strict_iso_utc(text: str) -> bool:
     return True
 
 
+def _fold_unicode_digits(text: str) -> str:
+    """Fold non-ASCII Unicode decimal digits (category Nd) to ASCII 0-9."""
+    out: List[str] = []
+    for ch in text:
+        if not ch.isascii() and unicodedata.category(ch) == "Nd":
+            out.append(str(unicodedata.decimal(ch)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _fold_diacritics_ascii(text: str) -> str:
-    """Apply confusable mapping, NFKC, NFD combining-mark strip (Mn/Mc/Me), đ/Đ -> d/D, and dash normalization."""
-    mapped = text.translate(_CONFUSABLE_MAP)
+    """Apply confusable + delimiter mapping, NFKC, Nd digit folding, NFD mark strip, đ/Đ -> d/D, and dash normalization."""
+    mapped = text.translate(_CONFUSABLE_MAP).translate(_COLON_SLASH_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped)
+    nfkc = _fold_unicode_digits(nfkc)
+    nfkc = nfkc.translate(_DASH_MAP).translate(_COLON_SLASH_MAP)
     nfd = unicodedata.normalize("NFD", nfkc)
     no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
     no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
-    return no_marks.translate(_DASH_MAP)
+    return no_marks.translate(_DASH_MAP).translate(_COLON_SLASH_MAP)
+
+
+def _is_variation_selector(ch: str) -> bool:
+    cp = ord(ch)
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
 
 
 def _has_non_latin_script_letter(text: str) -> bool:
-    """Detect non-Latin script letters, modifier letters (Lm), or post-fold non-ASCII letters (homoglyph spoofs)."""
+    """Detect non-Latin script letters, modifier letters (Lm), or unmapped/homoglyph non-ASCII letters."""
     for ch in text:
         cat = unicodedata.category(ch)
         if cat == "Lm":
             return True
         if cat.startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
             return True
+    raw_nfkc = unicodedata.normalize("NFKC", text)
+    raw_nfd = unicodedata.normalize("NFD", raw_nfkc)
+    raw_folded = "".join(
+        ch for ch in raw_nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me")
+    ).replace("\u0111", "d").replace("\u0110", "D")
+    for ch in raw_folded:
+        if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
+            return True
     folded = _fold_diacritics_ascii(text)
     for ch in folded:
         if ord(ch) > 127 and unicodedata.category(ch).startswith("L"):
             return True
+    return False
+
+
+def _has_disallowed_unicode_digit_or_delimiter(value: str, raw_nfkc: str) -> bool:
+    """Reject non-ASCII Unicode digits (Nd raw / N* post-NFKC), delimiter homoglyphs, and variation selectors."""
+    if any(not ch.isascii() and unicodedata.category(ch) == "Nd" for ch in value):
+        return True
+    if any(not ch.isascii() and unicodedata.category(ch).startswith("N") for ch in raw_nfkc):
+        return True
+    if any(ord(ch) in _COLON_SLASH_MAP or _is_variation_selector(ch) for ch in value):
+        return True
+    if any(ord(ch) in _COLON_SLASH_MAP or _is_variation_selector(ch) for ch in raw_nfkc):
+        return True
     return False
 
 
@@ -555,6 +636,55 @@ def has_dicom_numeric_tag(text: str) -> bool:
         return False
     folded = _fold_diacritics_ascii(text).lower()
     return _PHI_DICOM_NUMERIC_TAG_RE.search(folded) is not None
+
+
+def has_explicit_phi_text(text: str) -> bool:
+    """Return True if free-form text (e.g. DICOM narrative/description tags) contains explicit PHI/identifiers.
+
+    Runs canonical zero-echo PHI detectors (markers, PS3.15 tag names, numeric tags, DICOM PN ``^``,
+    person names, emails, phones, SSNs, explicit filesystem paths, and >= 9-digit runs) without
+    enforcing identifier length limits or F06 bone-density terms.
+    """
+    if type(text) is not str:
+        return False
+    if not text.strip():
+        return False
+    nfkc = unicodedata.normalize("NFKC", text)
+    nfkc_dash = _fold_unicode_digits(nfkc).translate(_DASH_MAP).translate(_COLON_SLASH_MAP)
+    folded = _fold_diacritics_ascii(text)
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
+    folded_lower = folded.lower()
+    stripped = _SEP_STRIP_RE.sub("", folded_lower)
+    if (
+        _PHI_RAW_MARKER_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(camel_split)
+        or _DICOM_TAG_RAW_RE.search(folded)
+        or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _PHI_STRIPPED_MARKER_RE.search(stripped)
+        or _DICOM_TAG_STRIPPED_RE.search(stripped)
+        or _PHI_DICOM_NUMERIC_TAG_RE.search(folded_lower)
+        or _PHI_DICOM_PN_CARET_RE.search(folded)
+        or _PHI_DICOM_PN_CARET_RE.search(camel_split)
+        or _PHI_SPACED_SHORT_RE.search(folded_lower)
+        or _has_person_name_match(text, folded, camel_split, allow_clinician_title=False)
+    ):
+        return True
+    if _PHI_EMAIL_RE.search(nfkc_dash) or _PHI_EMAIL_RE.search(folded):
+        return True
+    if (
+        _PHI_SSN_RE.search(nfkc_dash)
+        or _PHI_SSN_RE.search(folded)
+        or _has_phone_match(nfkc_dash)
+        or _has_phone_match(folded)
+    ):
+        return True
+    if _PHI_EXPLICIT_PATH_RE.search(nfkc_dash) or _PHI_EXPLICIT_PATH_RE.search(folded):
+        return True
+    if _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", nfkc_dash)) or _LONG_DIGIT_RUN_RE.search(
+        _DIGIT_SEP_STRIP_RE.sub("", folded)
+    ):
+        return True
+    return False
 
 
 def _folded_alpha_spans_with_orig(
@@ -873,8 +1003,13 @@ def _validate_clean_identifier_impl(
     if _PHI_SLASH_PATH_RE.search(nfkc_dash) or _PHI_SLASH_PATH_RE.search(folded):
         raise PhiF06GuardError(f"{safe_field}: PHI_PATH_DETECTED")
 
-    # 8. Reject any remaining non-Latin script letters, Lm modifier letters, or unmapped non-ASCII letters.
-    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+    # 8. Reject any remaining non-Latin/homoglyph letters, Lm modifier letters, non-ASCII digits,
+    # Unicode delimiter homoglyphs, or variation selectors.
+    if (
+        _has_non_latin_script_letter(value)
+        or _has_non_latin_script_letter(nfkc)
+        or _has_disallowed_unicode_digit_or_delimiter(value, nfkc)
+    ):
         raise PhiF06GuardError(f"{safe_field}: FORBIDDEN_UNICODE_CATEGORY")
 
     return value
@@ -887,6 +1022,7 @@ def validate_clean_identifier(
     ascii_only: bool = False,
     max_len: int = 128,
     allow_iso_utc: bool = False,
+    allow_dicom_geometry_keys: bool = True,
     allow_clinician_title: bool = False,
 ) -> str:
     """Validate a plain ``str`` identifier against PHI, DICOM, path, digit-run, and F06 leaks.
@@ -900,7 +1036,7 @@ def validate_clean_identifier(
         ascii_only=ascii_only,
         max_len=max_len,
         allow_iso_utc=allow_iso_utc,
-        allow_dicom_geometry_keys=True,
+        allow_dicom_geometry_keys=allow_dicom_geometry_keys,
         allow_clinician_title=allow_clinician_title,
     )
 
