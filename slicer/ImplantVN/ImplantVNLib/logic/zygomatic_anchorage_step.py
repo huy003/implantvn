@@ -91,7 +91,7 @@ def _fmatch(actual: float, expected: float, rel_tol: float = _REVERIFY_REL_TOL) 
 
 
 def _norm_site_key(site_id: str) -> str:
-    return unicodedata.normalize("NFC", site_id)
+    return unicodedata.normalize("NFKC", site_id)
 
 
 def _guard_id(value: object, field_name: str) -> str:
@@ -195,25 +195,66 @@ def _validate_review_graph_strict(review_graph: object) -> None:
 def _frustum_support_mirror(d: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> np.ndarray:
     c1 = u * length_mm
     dn = float(np.linalg.norm(d))
+    if dn == 0.0:
+        return np.zeros(3, dtype=np.float64)
     du = float(np.dot(d, u))
     dp = d - du * u
+    dp = dp - float(np.dot(dp, u)) * u
+    dp = dp - float(np.dot(dp, u)) * u
     npp = float(np.linalg.norm(dp))
-    if dn == 0.0 or npp <= 1e-14 * dn:
+    if npp <= 1e-12 * dn:
         return c1 if du > 0.0 else np.zeros(3, dtype=np.float64)
     q = dp / npp
-    p0 = r0 * q
-    p1 = c1 + r1 * q
-    return p0 if float(np.dot(p0, d)) >= float(np.dot(p1, d)) else p1
+    q = q - float(np.dot(q, u)) * u
+    qn = float(np.linalg.norm(q))
+    if qn <= 0.5:
+        return c1 if du > 0.0 else np.zeros(3, dtype=np.float64)
+    q = q / qn
+    if length_mm * du + (r1 - r0) * float(np.dot(q, d)) <= 0.0:
+        return r0 * q
+    return c1 + r1 * q
+
+
+def _frustum_support_val_mirror(d: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> float:
+    du = float(np.dot(d, u))
+    dp = d - du * u
+    dp = dp - float(np.dot(dp, u)) * u
+    dp = dp - float(np.dot(dp, u)) * u
+    npp = float(np.linalg.norm(dp))
+    v0 = r0 * npp
+    v1 = length_mm * du + r1 * npp
+    return v0 if v0 >= v1 else v1
 
 
 def _project_frustum_mirror(pt: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> np.ndarray:
     t = float(np.dot(pt, u))
     perp = pt - t * u
+    perp = perp - float(np.dot(perp, u)) * u
     rho = float(np.linalg.norm(perp))
     dr = r1 - r0
-    if 0.0 <= t <= length_mm and rho <= r0 + dr * (t / length_mm):
+    scale = max(abs(dr), length_mm)
+    sdr = dr / scale
+    sL = length_mm / scale
+    signed_lat = (rho - r0) * sL - t * sdr
+    if 0.0 <= t <= length_mm and signed_lat <= 0.0:
         return pt.copy()
-    q = perp / rho if rho > 0.0 else np.zeros(3, dtype=np.float64)
+    if rho > 0.0:
+        q = perp / rho
+        q = q - float(np.dot(q, u)) * u
+        qn = float(np.linalg.norm(q))
+        q = (q / qn) if qn > 0.5 else np.zeros(3, dtype=np.float64)
+    else:
+        q = np.zeros(3, dtype=np.float64)
+    if dr == 0.0:
+        best_t = 0.0 if t < 0.0 else (length_mm if t > length_mm else t)
+        best_r = rho if rho < r0 else r0
+        return best_t * u + best_r * q
+    seg_l2 = sdr * sdr + sL * sL
+    num = (rho - r0) * sdr + t * sL
+    den = scale * seg_l2
+    if 0.0 < num < den and signed_lat >= 0.0:
+        s = num / den
+        return (s * length_mm) * u + (r0 + s * dr) * q
     r_c0 = min(rho, r0)
     best_d = math.hypot(rho - r_c0, t)
     best_t, best_r = 0.0, r_c0
@@ -221,8 +262,7 @@ def _project_frustum_mirror(pt: np.ndarray, u: np.ndarray, length_mm: float, r0:
     d2 = math.hypot(rho - r_c2, t - length_mm)
     if d2 < best_d:
         best_d, best_t, best_r = d2, length_mm, r_c2
-    seg_l2 = dr * dr + length_mm * length_mm
-    s = min(max(((rho - r0) * dr + t * length_mm) / seg_l2, 0.0), 1.0)
+    s = 0.0 if num <= 0.0 else (1.0 if num >= den else num / den)
     r_c1 = r0 + s * dr
     t_c1 = s * length_mm
     if math.hypot(rho - r_c1, t - t_c1) < best_d:
@@ -230,74 +270,108 @@ def _project_frustum_mirror(pt: np.ndarray, u: np.ndarray, length_mm: float, r0:
     return best_t * u + best_r * q
 
 
-def _cp_seg_mirror(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, List[int]]:
+def _cp_seg_mirror(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, List[int], List[float]]:
     ab = b - a
     den = float(np.dot(ab, ab))
     if den <= 0.0:
-        return a, [0]
+        return a, [0], [1.0]
     t = -float(np.dot(a, ab)) / den
     if t <= 0.0:
-        return a, [0]
+        return a, [0], [1.0]
     if t >= 1.0:
-        return b, [1]
-    return a + t * ab, [0, 1]
+        return b, [1], [1.0]
+    return (1.0 - t) * a + t * b, [0, 1], [1.0 - t, t]
 
 
-def _cp_tri_mirror(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> Tuple[np.ndarray, List[int]]:
-    ab, ac, ao = b - a, c - a, -a
-    d1, d2 = float(np.dot(ab, ao)), float(np.dot(ac, ao))
-    if d1 <= 0.0 and d2 <= 0.0:
-        return a, [0]
-    bo = -b
-    d3, d4 = float(np.dot(ab, bo)), float(np.dot(ac, bo))
-    if d3 >= 0.0 and d4 <= d3:
-        return b, [1]
-    vc = d1 * d4 - d3 * d2
-    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
-        return a + (d1 / (d1 - d3)) * ab, [0, 1]
-    co = -c
-    d5, d6 = float(np.dot(ab, co)), float(np.dot(ac, co))
-    if d6 >= 0.0 and d5 <= d6:
-        return c, [2]
-    vb = d5 * d2 - d1 * d6
-    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
-        return a + (d2 / (d2 - d6)) * ac, [0, 2]
-    va = d3 * d6 - d5 * d4
-    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
-        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
-        return b + w * (c - b), [1, 2]
-    denom = 1.0 / (va + vb + vc)
-    return a + ab * (vb * denom) + ac * (vc * denom), [0, 1, 2]
+def _cp_tri_mirror(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> Tuple[np.ndarray, List[int], List[float]]:
+    ab, ac, bc = b - a, c - a, c - b
+    n = np.cross(ab, ac)
+    n2 = float(np.dot(n, n))
+    max_e2 = max(
+        float(np.dot(ab, ab)),
+        float(np.dot(ac, ac)),
+        float(np.dot(bc, bc)),
+    )
+    if n2 > 1e-30 * max(1.0, max_e2 * max_e2):
+        p_plane = (float(np.dot(a, n)) / n2) * n
+        u_a = float(np.dot(np.cross(bc, p_plane - b), n))
+        u_b = float(np.dot(np.cross(a - c, p_plane - c), n))
+        u_c = float(np.dot(np.cross(ab, p_plane - a), n))
+        if u_a >= 0.0 and u_b >= 0.0 and u_c >= 0.0:
+            w_sum = u_a + u_b + u_c
+            if w_sum > 0.0:
+                inv_w = 1.0 / w_sum
+                wa, wb, wc = u_a * inv_w, u_b * inv_w, u_c * inv_w
+                return wa * a + wb * b + wc * c, [0, 1, 2], [wa, wb, wc]
+    best_v: Optional[np.ndarray] = None
+    best_vv = float("inf")
+    best_keep = [0]
+    best_w = [1.0]
+    tri_pts = (a, b, c)
+    for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+        ve, ke, we = _cp_seg_mirror(tri_pts[i0], tri_pts[i1])
+        vv = float(np.dot(ve, ve))
+        if vv < best_vv:
+            best_vv, best_v = vv, ve
+            imap = (i0, i1)
+            best_keep = [imap[k] for k in ke]
+            best_w = we
+    assert best_v is not None
+    return best_v, best_keep, best_w
 
 
-def _cp_tet_mirror(pts: List[np.ndarray]) -> Tuple[Optional[np.ndarray], List[int]]:
+def _cp_tet_mirror(pts: List[np.ndarray]) -> Tuple[Optional[np.ndarray], List[int], List[float]]:
     a, b, c, d = pts[0], pts[1], pts[2], pts[3]
+    vol6 = float(np.dot(b - a, np.cross(c - a, d - a)))
+    max_edge = max(
+        float(np.linalg.norm(b - a)),
+        float(np.linalg.norm(c - a)),
+        float(np.linalg.norm(d - a)),
+        float(np.linalg.norm(c - b)),
+        float(np.linalg.norm(d - b)),
+        float(np.linalg.norm(d - c)),
+    )
+    degenerate = (max_edge == 0.0) or (abs(vol6) <= 1e-12 * (max_edge ** 3))
     best_v: Optional[np.ndarray] = None
     best_vv = float("inf")
     best_keep = [0, 1, 2, 3]
+    best_w: List[float] = []
     outside = False
     for i0, i1, i2, opp in ((0, 1, 2, d), (0, 3, 1, c), (0, 2, 3, b), (1, 3, 2, a)):
         p0, p1, p2 = pts[i0], pts[i1], pts[i2]
-        n = np.cross(p1 - p0, p2 - p0)
-        if float(np.dot(n, opp - p0)) > 0.0:
-            n = -n
-        if float(np.dot(n, -p0)) > 0.0:
+        if degenerate:
+            check_face = True
+        else:
+            n = np.cross(p1 - p0, p2 - p0)
+            if float(np.dot(n, opp - p0)) > 0.0:
+                n = -n
+            check_face = float(np.dot(n, -p0)) > 0.0
+        if check_face:
             outside = True
-            vf, kl = _cp_tri_mirror(p0, p1, p2)
+            vf, kl, wl = _cp_tri_mirror(p0, p1, p2)
             vv = float(np.dot(vf, vf))
             if vv < best_vv:
                 best_vv, best_v = vv, vf
                 imap = (i0, i1, i2)
                 best_keep = [imap[k] for k in kl]
-    return (best_v, best_keep) if outside else (None, [0, 1, 2, 3])
+                best_w = wl
+    return (best_v, best_keep, best_w) if outside else (None, [0, 1, 2, 3], [])
 
 
 def _pt_seg_2d(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
     dx, dy = bx - ax, by - ay
-    den = dx * dx + dy * dy
-    if den <= 0.0:
+    sc = max(abs(dx), abs(dy))
+    if sc == 0.0:
         return math.hypot(px - ax, py - ay)
-    t = min(max(((px - ax) * dx + (py - ay) * dy) / den, 0.0), 1.0)
+    sdx, sdy = dx / sc, dy / sc
+    num = (px - ax) * sdx + (py - ay) * sdy
+    den = sc * (sdx * sdx + sdy * sdy)
+    if num <= 0.0:
+        t = 0.0
+    elif num >= den:
+        t = 1.0
+    else:
+        t = num / den
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
@@ -317,9 +391,10 @@ def _frustum_pair_mirror(
             lo2, hi2, ra2, rb2 = t2_b, t2_a, r21, r20
         ov_lo, ov_hi = max(0.0, lo2), min(L1, hi2)
         if ov_lo <= ov_hi:
+            span2 = hi2 - lo2
             for tc in (ov_lo, ov_hi):
-                rr1 = r10 + (r11 - r10) * (tc / L1)
-                rr2 = ra2 + (rb2 - ra2) * ((tc - lo2) / max(hi2 - lo2, 1e-15))
+                rr1 = r10 + (r11 - r10) * (tc / L1) if L1 > 0.0 else max(r10, r11)
+                rr2 = ra2 + (rb2 - ra2) * ((tc - lo2) / span2) if span2 > 0.0 else max(ra2, rb2)
                 if d_perp <= rr1 + rr2 + _CONTACT_TOL_MM:
                     return 0.0, True
         poly1 = [(0.0, -r10), (0.0, r10), (L1, r11), (L1, -r11)]
@@ -331,12 +406,21 @@ def _frustum_pair_mirror(
         for px, py in poly2:
             for k in range(4):
                 best = min(best, _pt_seg_2d(px, py, poly1[k][0], poly1[k][1], poly1[(k + 1) % 4][0], poly1[(k + 1) % 4][1]))
-        return _clean_zero(max(0.0, best)), best <= _CONTACT_TOL_MM
+        if best <= _CONTACT_TOL_MM:
+            return 0.0, True
+        return _clean_zero(best), False
 
     def sup(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         qa = _frustum_support_mirror(d, u1, L1, r10, r11)
         qb = rel + _frustum_support_mirror(-d, u2, L2, r20, r21)
         return qa - qb, qa, qb
+
+    def dual_lb(d_dir: np.ndarray) -> float:
+        return (
+            -_frustum_support_val_mirror(-d_dir, u1, L1, r10, r11)
+            - _frustum_support_val_mirror(d_dir, u2, L2, r20, r21)
+            - float(np.dot(rel, d_dir))
+        )
 
     d0 = (0.5 * L1 * u1) - (rel + 0.5 * L2 * u2)
     if float(np.linalg.norm(d0)) < 1e-12:
@@ -345,18 +429,30 @@ def _frustum_pair_mirror(
     simplex = [w0]
     p1_list = [pa0]
     p2_list = [pb0]
-    v = w0.copy()
+    cur_p1 = pa0.copy()
+    cur_p2 = pb0.copy()
+    v = cur_p1 - cur_p2
+    best_p1 = cur_p1.copy()
+    best_p2 = cur_p2.copy()
+    best_dist = float(np.linalg.norm(v))
     prev_vv = float("inf")
-    nv = float(np.linalg.norm(v))
     for _ in range(_GJK_MAX_ITER):
         vv = float(np.dot(v, v))
-        if vv <= 1e-24:
+        if vv <= _CONTACT_TOL_MM * _CONTACT_TOL_MM:
             return 0.0, True
         nv = math.sqrt(vv)
+        if nv < best_dist:
+            best_dist = nv
+            best_p1 = cur_p1.copy()
+            best_p2 = cur_p2.copy()
+        d_dir = v / nv
+        lb_gjk = dual_lb(d_dir)
+        if lb_gjk <= nv + 1e-12 and (nv - lb_gjk) <= _GJK_EXACT_ERR_MM:
+            out_d = min(best_dist, nv)
+            if out_d <= _CONTACT_TOL_MM:
+                return 0.0, True
+            return _clean_zero(out_d), False
         w, pa, pb = sup(-v)
-        gap = vv + float(np.dot(w, -v))
-        if gap / nv <= _GJK_EXACT_ERR_MM:
-            return _clean_zero(nv), nv <= _CONTACT_TOL_MM
         if vv >= prev_vv * (1.0 - 1e-15) or any(float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex):
             break
         prev_vv = vv
@@ -365,38 +461,180 @@ def _frustum_pair_mirror(
         p2_list.append(pb)
         n = len(simplex)
         if n == 2:
-            v, keep = _cp_seg_mirror(simplex[0], simplex[1])
+            _, keep, weights = _cp_seg_mirror(simplex[0], simplex[1])
         elif n == 3:
-            v, keep = _cp_tri_mirror(simplex[0], simplex[1], simplex[2])
+            _, keep, weights = _cp_tri_mirror(simplex[0], simplex[1], simplex[2])
         else:
-            vq, keep = _cp_tet_mirror(simplex)
+            vq, keep, weights = _cp_tet_mirror(simplex)
             if vq is None:
                 return 0.0, True
-            v = vq
         simplex = [simplex[i] for i in keep]
         p1_list = [p1_list[i] for i in keep]
         p2_list = [p2_list[i] for i in keep]
+        cur_p1 = np.zeros(3, dtype=np.float64)
+        cur_p2 = np.zeros(3, dtype=np.float64)
+        for wi, pi1, pi2 in zip(weights, p1_list, p2_list):
+            cur_p1 = cur_p1 + wi * pi1
+            cur_p2 = cur_p2 + wi * pi2
+        v = cur_p1 - cur_p2
+        nv_new = float(np.linalg.norm(v))
+        if nv_new < best_dist:
+            best_dist = nv_new
+            best_p1 = cur_p1.copy()
+            best_p2 = cur_p2.copy()
 
-    cur_p1, cur_p2 = p1_list[0].copy(), p2_list[0].copy()
-    best_dist = nv
+    x = best_p1.copy()
+    y = rel + _project_frustum_mirror(x - rel, u2, L2, r20, r21)
+    d_init = float(np.linalg.norm(x - y))
+    if d_init < best_dist:
+        best_dist = d_init
+        best_p1 = x.copy()
+        best_p2 = y.copy()
+
+    cr_axes = np.cross(u1, u2)
+    cr_n2 = float(np.dot(cr_axes, cr_axes))
+    if cr_n2 > 0.0:
+        t1_ax = float(np.dot(np.cross(rel, u2), cr_axes)) / cr_n2
+        t2_ax = float(np.dot(np.cross(rel, u1), cr_axes)) / cr_n2
+        t1_c = 0.0 if t1_ax < 0.0 else (L1 if t1_ax > L1 else t1_ax)
+        t2_c = 0.0 if t2_ax < 0.0 else (L2 if t2_ax > L2 else t2_ax)
+        if t1_c != t1_ax:
+            t2_c = min(max(float(np.dot(t1_c * u1 - rel, u2)), 0.0), L2)
+        if t2_c != t2_ax:
+            t1_c = min(max(float(np.dot(rel + t2_c * u2, u1)), 0.0), L1)
+        for seed_x in (
+            _project_frustum_mirror(rel + t2_c * u2, u1, L1, r10, r11),
+            t1_c * u1,
+        ):
+            seed_y = rel + _project_frustum_mirror(seed_x - rel, u2, L2, r20, r21)
+            d_seed = float(np.linalg.norm(seed_x - seed_y))
+            if d_seed < best_dist:
+                best_dist = d_seed
+                x, y = seed_x, seed_y
+                best_p1, best_p2 = seed_x.copy(), seed_y.copy()
+
+    if best_dist <= _CONTACT_TOL_MM:
+        return 0.0, True
+
+    prev_x: Optional[np.ndarray] = None
+    prev_g: Optional[np.ndarray] = None
+    prev_T: Optional[np.ndarray] = None
+    prev_r: Optional[np.ndarray] = None
     for _ in range(256):
-        nxt_p2 = rel + _project_frustum_mirror(cur_p1 - rel, u2, L2, r20, r21)
-        nxt_p1 = _project_frustum_mirror(nxt_p2, u1, L1, r10, r11)
-        diff = nxt_p1 - nxt_p2
+        diff = x - y
         dist = float(np.linalg.norm(diff))
         if dist <= _CONTACT_TOL_MM:
             return 0.0, True
         if dist < best_dist:
             best_dist = dist
         d_dir = diff / dist
-        w_sup, _, _ = sup(-d_dir)
-        if dist - float(np.dot(w_sup, d_dir)) <= _GJK_EXACT_ERR_MM:
-            return _clean_zero(dist), False
-        step1, step2 = nxt_p1 - cur_p1, nxt_p2 - cur_p2
-        if float(np.dot(step1, step1)) + float(np.dot(step2, step2)) <= 1e-30:
+        lb = dual_lb(d_dir)
+        if lb <= dist + 1e-12 and (dist - lb) <= _GJK_EXACT_ERR_MM:
+            out_d = min(best_dist, dist)
+            if out_d <= _CONTACT_TOL_MM:
+                return 0.0, True
+            return _clean_zero(out_d), False
+
+        x_ap = _project_frustum_mirror(y, u1, L1, r10, r11)
+        y_ap = rel + _project_frustum_mirror(x_ap - rel, u2, L2, r20, r21)
+        d_ap = float(np.linalg.norm(x_ap - y_ap))
+        nxt_x, nxt_y, nxt_d = x_ap, y_ap, d_ap
+        r_ap = x_ap - x
+
+        if prev_T is not None and prev_r is not None:
+            dr_aa = r_ap - prev_r
+            dr2 = float(np.dot(dr_aa, dr_aa))
+            if dr2 > 1e-36:
+                beta = float(np.dot(r_ap, dr_aa)) / dr2
+                if beta < -1e12:
+                    beta = -1e12
+                elif beta > 1e12:
+                    beta = 1e12
+                x_aa = _project_frustum_mirror((1.0 - beta) * x_ap + beta * prev_T, u1, L1, r10, r11)
+                y_aa = rel + _project_frustum_mirror(x_aa - rel, u2, L2, r20, r21)
+                d_aa = float(np.linalg.norm(x_aa - y_aa))
+                if d_aa < nxt_d:
+                    nxt_x, nxt_y, nxt_d = x_aa, y_aa, d_aa
+
+        if prev_x is not None and prev_g is not None:
+            sx = x - prev_x
+            sy = diff - prev_g
+            s_dot_s = float(np.dot(sx, sx))
+            s_dot_y = float(np.dot(sx, sy))
+            if s_dot_y > 1e-30 * max(1.0, s_dot_s):
+                alpha = min(max(s_dot_s / s_dot_y, 1.0), 1e14)
+            else:
+                alpha = 1e6
+            if alpha > 1.0:
+                x_spg = _project_frustum_mirror(x - alpha * diff, u1, L1, r10, r11)
+                y_spg = rel + _project_frustum_mirror(x_spg - rel, u2, L2, r20, r21)
+                d_spg = float(np.linalg.norm(x_spg - y_spg))
+                if d_spg >= dist:
+                    d_vec = x_spg - x
+                    slope = float(np.dot(diff, d_vec))
+                    if slope < 0.0:
+                        f0 = 0.5 * dist * dist
+                        f1 = 0.5 * d_spg * d_spg
+                        t_ls = 1.0
+                        for _ls in range(6):
+                            denom_q = 2.0 * (f1 - f0 - slope * t_ls)
+                            t_cand = (-slope * t_ls * t_ls) / denom_q if denom_q > 0.0 else 0.5 * t_ls
+                            t_ls = min(max(t_cand, 0.1 * t_ls), 0.5 * t_ls)
+                            x_spg = x + t_ls * d_vec
+                            y_spg = rel + _project_frustum_mirror(x_spg - rel, u2, L2, r20, r21)
+                            d_spg = float(np.linalg.norm(x_spg - y_spg))
+                            if d_spg < dist:
+                                break
+                            f1 = 0.5 * d_spg * d_spg
+                if d_spg < nxt_d:
+                    nxt_x, nxt_y, nxt_d = x_spg, y_spg, d_spg
+
+        _, qa, qb = sup(-d_dir)
+        for cand_x, cand_y in (
+            (qa, rel + _project_frustum_mirror(qa - rel, u2, L2, r20, r21)),
+            (_project_frustum_mirror(qb, u1, L1, r10, r11), qb),
+        ):
+            cand_d = float(np.linalg.norm(cand_x - cand_y))
+            if cand_d < nxt_d:
+                nxt_x, nxt_y, nxt_d = cand_x, cand_y, cand_d
+            d_xy = (cand_x - cand_y) - diff
+            d_xy2 = float(np.dot(d_xy, d_xy))
+            if d_xy2 > 0.0:
+                t_fw = -float(np.dot(diff, d_xy)) / d_xy2
+                if 0.0 < t_fw < 1.0:
+                    x_fw = (1.0 - t_fw) * x + t_fw * cand_x
+                    y_fw = rel + _project_frustum_mirror(x_fw - rel, u2, L2, r20, r21)
+                    d_fw = float(np.linalg.norm(x_fw - y_fw))
+                    if d_fw < nxt_d:
+                        nxt_x, nxt_y, nxt_d = x_fw, y_fw, d_fw
+        d_xy = (qa - qb) - diff
+        d_xy2 = float(np.dot(d_xy, d_xy))
+        if d_xy2 > 0.0:
+            t_fw = -float(np.dot(diff, d_xy)) / d_xy2
+            if t_fw > 0.0:
+                t_fw = min(t_fw, 1.0)
+                x_fw = (1.0 - t_fw) * x + t_fw * qa
+                y_fw = rel + _project_frustum_mirror(x_fw - rel, u2, L2, r20, r21)
+                d_fw = float(np.linalg.norm(x_fw - y_fw))
+                if d_fw < nxt_d:
+                    nxt_x, nxt_y, nxt_d = x_fw, y_fw, d_fw
+
+        if nxt_d <= _CONTACT_TOL_MM:
+            return 0.0, True
+        if nxt_d < best_dist:
+            best_dist = nxt_d
+        step_x = nxt_x - x
+        if float(np.dot(step_x, step_x)) <= 1e-30 and (dist - nxt_d) <= 1e-16 * max(1.0, dist):
             break
-        cur_p1, cur_p2 = nxt_p1, nxt_p2
-    return _clean_zero(max(0.0, best_dist)), best_dist <= _CONTACT_TOL_MM
+        prev_x = x
+        prev_g = diff
+        prev_T = x_ap
+        prev_r = r_ap
+        x, y = nxt_x, nxt_y
+
+    if best_dist <= _CONTACT_TOL_MM:
+        return 0.0, True
+    return _clean_zero(best_dist), False
 
 
 def _pair_clearance_mirror(a_d: Dict[str, Any], b_d: Dict[str, Any]) -> Tuple[float, bool]:
@@ -466,12 +704,18 @@ def zygomatic_anchorage_diagnostics(
 ) -> Dict[str, Any]:
     """Build a strictly read-only, tamper-proof, monkeypatch-proof, PHI-free JSON summary.
 
-    - Re-verifies every dataclass ``__dict__``, exact runtime type, NFC/NFD unique ``site_id``,
-      exact closed 8-code failure reasons, Quad-Zygoma pairwise clearances, and status/passed
-      verdicts independently (catching forged structs even when ``ZygomaticAnchorageQC.validate``
-      and ``ivn.phi_f06_guard`` attributes are monkeypatched to no-ops).
+    - Re-verifies every dataclass ``__dict__``, exact runtime type, NFKC (subsuming NFC/NFD)
+      unique ``site_id``, exact closed 8-code failure reasons, Quad-Zygoma pairwise clearances,
+      and status/passed verdicts independently (catching forged structs even when
+      ``ZygomaticAnchorageQC.validate`` and ``ivn.phi_f06_guard`` attributes are monkeypatched).
     - NEVER mutates ``review_graph`` and NEVER claims clinical approval.
     - Guarantees zero-echo PHI / DICOM / Vietnamese / F06 protection and ``allow_nan=False`` JSON.
+    - Note (downstream nested-payload gating): the 3 spec-mandated anatomical schema keys
+      containing ``cortex`` and closed enum code ``EXCESSIVE_APICAL_CORTEX_PROTRUSION`` are
+      projected prior to calling ``ivn.phi_f06_guard.validate_clean_nested_payload`` (all
+      caller-supplied strings pass through unmodified); downstream callers invoking
+      ``validate_clean_nested_payload`` directly on the returned dict must allowlist those
+      static schema keys or coordinate allowlisting in ``ivn.phi_f06_guard``.
     """
     clean_case_tag = _guard_id(case_tag, "case_tag")
 
@@ -679,10 +923,12 @@ def zygomatic_anchorage_diagnostics(
             protr = _req_float(am["apical_cortex_protrusion_mm"], f"per_implant[{idx}].apical_cortex_protrusion_mm", max_abs=2.0 * _MAX_LENGTH_MM)
             if ap_eng < 0.0 or ax_eng < 0.0 or protr < 0.0:
                 raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: NEGATIVE_METRIC")
-            if ap_eng > ax_eng + 1e-9 or ax_eng > m_len + 1e-9 or ap_eng > m_len + 1e-9:
+            if ap_eng > ax_eng or ax_eng > m_len or ap_eng > m_len:
                 raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: ENGAGEMENT_INCONSISTENT")
-            if protr > m_len + m_over + 1e-9:
+            if protr > m_len + m_over + 1e-9 or ax_eng + protr > m_len + m_over + 1e-9:
                 raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: PROTRUSION_INCONSISTENT")
+            if has_bone and ax_eng <= 0.0:
+                raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: BONE_INTERSECTION_REQUIRES_POSITIVE_ENGAGEMENT")
             if not has_bone and (ap_eng != 0.0 or ax_eng != 0.0 or protr != 0.0):
                 raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: NONZERO_METRIC_WITHOUT_BONE")
 
@@ -690,7 +936,7 @@ def zygomatic_anchorage_diagnostics(
             orb_clr_raw = am["orbital_floor_clearance_mm"]
             if orb_sup:
                 orb_clr: Optional[float] = _req_float(orb_clr_raw, f"per_implant[{idx}].orbital_floor_clearance_mm", max_abs=_MAX_COORD_MM)
-                if orb_clr < 0.0 or (orb_col and orb_clr > _CONTACT_TOL_MM) or ((not orb_col) and orb_clr == 0.0):
+                if orb_clr < 0.0 or (orb_col and orb_clr != 0.0) or ((not orb_col) and orb_clr <= _CONTACT_TOL_MM):
                     raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: ORBITAL_INCONSISTENT")
                 orb_clrs.append(orb_clr)
             else:
@@ -702,7 +948,7 @@ def zygomatic_anchorage_diagnostics(
             nv_clr_raw = am["neurovascular_clearance_mm"]
             if nv_sup:
                 nv_clr: Optional[float] = _req_float(nv_clr_raw, f"per_implant[{idx}].neurovascular_clearance_mm", max_abs=_MAX_COORD_MM)
-                if nv_clr < 0.0 or (nv_col and nv_clr > _CONTACT_TOL_MM) or ((not nv_col) and nv_clr == 0.0):
+                if nv_clr < 0.0 or (nv_col and nv_clr != 0.0) or ((not nv_col) and nv_clr <= _CONTACT_TOL_MM):
                     raise ZygomaticAnchorageStepError(f"per_implant[{idx}]: NEUROVASCULAR_INCONSISTENT")
                 nv_clrs.append(nv_clr)
             else:
@@ -787,20 +1033,20 @@ def zygomatic_anchorage_diagnostics(
                     raise ZygomaticAnchorageStepError(str(exc)) from None
                 sa = _guard_id(ap["site_a"], f"pairwise[{p_idx}].site_a")
                 sb = _guard_id(ap["site_b"], f"pairwise[{p_idx}].site_b")
-                if sa != implants_clean[i]["site_id"] or sb != implants_clean[j]["site_id"]:
+                if sa != implants_clean[i]["site_id"] or sb != implants_clean[j]["site_id"] or _norm_site_key(sa) == _norm_site_key(sb):
                     raise ZygomaticAnchorageStepError(f"pairwise[{p_idx}]: SITE_PAIR_MISMATCH")
                 p_clr = _req_float(ap["min_clearance_mm"], f"pairwise[{p_idx}].min_clearance_mm", max_abs=_MAX_COORD_MM)
                 p_col = _req_bool(ap["collision"], f"pairwise[{p_idx}].collision")
-                if p_clr < 0.0 or (p_col and p_clr > _CONTACT_TOL_MM) or ((not p_col) and p_clr == 0.0):
+                if p_clr < 0.0 or (p_col and p_clr != 0.0) or ((not p_col) and p_clr <= _CONTACT_TOL_MM):
                     raise ZygomaticAnchorageStepError(f"pairwise[{p_idx}]: CLEARANCE_COLLISION_INCONSISTENT")
 
                 exp_clr, exp_col = _pair_clearance_mirror(implants_clean[i], implants_clean[j])
                 if p_col is not exp_col or not _fmatch(p_clr, exp_clr, rel_tol=1e-9):
                     raise ZygomaticAnchorageStepError(f"pairwise[{p_idx}]: CLEARANCE_MISMATCH_RECOMPUTED")
 
-                if min_pair_clr is None or p_clr < min_pair_clr:
-                    min_pair_clr = p_clr
-                if p_col or p_clr < th_clean["min_inter_zygomatic_clearance_mm"] - _btol(
+                if min_pair_clr is None or exp_clr < min_pair_clr:
+                    min_pair_clr = exp_clr
+                if exp_col or exp_clr < th_clean["min_inter_zygomatic_clearance_mm"] - _btol(
                     th_clean["min_inter_zygomatic_clearance_mm"]
                 ):
                     top_reason_set.add("INTER_ZYGOMATIC_COLLISION")

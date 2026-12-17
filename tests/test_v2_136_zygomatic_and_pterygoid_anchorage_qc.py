@@ -29,6 +29,7 @@ Covers:
 """
 from __future__ import annotations
 
+from collections import UserList
 from copy import deepcopy
 import json
 import math
@@ -36,6 +37,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Any, List, Optional, Tuple
+import warnings
 
 import numpy as np
 import pytest
@@ -64,6 +66,8 @@ from ivn.zygomatic_anchorage_qc import (
 try:
     from ImplantVNLib.logic.zygomatic_anchorage_step import (
         ZygomaticAnchorageStepError,
+        _frustum_pair_mirror,
+        _project_frustum_mirror,
         zygomatic_anchorage_diagnostics,
     )
 except ModuleNotFoundError as _exc:
@@ -77,6 +81,8 @@ except ModuleNotFoundError as _exc:
     _step_mod = _ilu.module_from_spec(_step_spec)
     _step_spec.loader.exec_module(_step_mod)
     ZygomaticAnchorageStepError = _step_mod.ZygomaticAnchorageStepError
+    _frustum_pair_mirror = _step_mod._frustum_pair_mirror
+    _project_frustum_mirror = _step_mod._project_frustum_mirror
     zygomatic_anchorage_diagnostics = _step_mod.zygomatic_anchorage_diagnostics
 
 
@@ -1342,3 +1348,386 @@ def test_15_real_lower_and_real_upper_zygomatic_qc_via_get_real_bundle(
     assert diag["status"] == "PASS" and diag["phi_free"] is True and diag["review_graph_mutated"] is False
     assert (rg.a, rg.log) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# =============================================================================
+# 14. AUDIT-V2136 R2 Regression Suite (3 P1 + 3 P2 + 3 P3 Closure Proofs)
+# =============================================================================
+
+
+def _forge_dataclass_instance(cls: Any, fields_dict: dict[str, Any]) -> Any:
+    inst = object.__new__(cls)
+    object.__getattribute__(inst, "__dict__").update(fields_dict)
+    return inst
+
+
+def test_16_audit_p1_1_slab_reparam_se3_quad_zygoma_box_and_tilted_orbital() -> None:
+    # (a) 30x SE(3) 1000 mm invariance on _quad_zygoma_scene() (previously 28/30 FAIL with 0.0 mm)
+    implants, bone_v, bone_f, orb_v, orb_f, nv_v, nv_f, ridge, th = _quad_zygoma_scene()
+    qc_id = evaluate_zygomatic_anchorage_qc(
+        implants, bone_v, bone_f, thresholds=th,
+        orbital_floor_vertices_lps=orb_v, orbital_floor_faces=orb_f,
+        neurovascular_vertices_lps=nv_v, neurovascular_faces=nv_f,
+        ridge_crest_reference_lps=ridge,
+    )
+    assert qc_id.status == "PASS"
+    for seed in range(1, 31):
+        rot, trans = _random_se3(seed + 100, t_norm=1000.0)
+        imp_r = [
+            ZygomaticImplantSpec(
+                s.site_id, _se3_pt(rot, trans, s.platform_lps),
+                _se3_vec(rot, s.axis_coronal_to_apical_lps),
+                s.length_mm, s.coronal_diameter_mm, s.apical_diameter_mm,
+                s.drill_tip_overextend_mm, s.trajectory_mode,
+            )
+            for s in implants
+        ]
+        qc_r = evaluate_zygomatic_anchorage_qc(
+            imp_r, _se3_pts(rot, trans, bone_v), bone_f, thresholds=th,
+            orbital_floor_vertices_lps=_se3_pts(rot, trans, orb_v), orbital_floor_faces=orb_f,
+            neurovascular_vertices_lps=_se3_pts(rot, trans, nv_v), neurovascular_faces=nv_f,
+            ridge_crest_reference_lps=_se3_pts(rot, trans, ridge),
+        )
+        assert qc_r.status == "PASS" and qc_r.failure_reasons == ()
+        for attr in (
+            "min_apical_bone_engagement_mm",
+            "max_apical_cortex_protrusion_mm",
+            "min_orbital_floor_clearance_mm",
+            "min_neurovascular_clearance_mm",
+            "min_inter_zygomatic_clearance_mm",
+            "max_palatal_cantilever_mm",
+        ):
+            assert abs(getattr(qc_r, attr) - getattr(qc_id, attr)) < 1e-11
+
+    # (b) 50x SE(3) 1000 mm on closed neurovascular box hazard (previously 43/50 FAIL with 0.0 mm)
+    bv2, bf2 = _make_closed_box(-15.0, 15.0, -15.0, 15.0, 20.0, 36.0)
+    nv2_v, nv2_f = _make_closed_box(7.0, 57.0, -30.0, 30.0, 10.0, 20.0)
+    imp2 = ZygomaticImplantSpec("ZYG_1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 35.0, 4.0, 4.0)
+    th2 = _base_thresholds()
+    for seed in range(1, 51):
+        rot, trans = _random_se3(seed + 900, t_norm=1000.0)
+        imp_r = ZygomaticImplantSpec(
+            "ZYG_1", _se3_pt(rot, trans, imp2.platform_lps),
+            _se3_vec(rot, imp2.axis_coronal_to_apical_lps), 35.0, 4.0, 4.0,
+        )
+        qc_r = evaluate_zygomatic_anchorage_qc(
+            [imp_r], _se3_pts(rot, trans, bv2), bf2, thresholds=th2,
+            neurovascular_vertices_lps=_se3_pts(rot, trans, nv2_v), neurovascular_faces=nv2_f,
+        )
+        assert qc_r.status == "PASS" and qc_r.per_implant[0].neurovascular_collision is False
+        assert abs(qc_r.min_neurovascular_clearance_mm - 5.0) < 1e-11  # type: ignore[operator]
+
+    # (c) Identity slightly tilted orbital-floor triangle across gaps 0.5..20 mm and dt 1e-12..1e-6
+    for gap in (0.5, 2.0, 5.0, 10.0, 20.0):
+        for dt in (1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-12, 0.0):
+            ov3 = np.array(
+                [[2.0 + gap, -20.0, 10.0], [2.0 + gap, 20.0, 10.0 + dt], [32.0 + gap, 0.0, 10.0 + 2.0 * dt]],
+                dtype=np.float64,
+            )
+            of3 = np.array([[0, 1, 2]], dtype=np.int64)
+            qc_t = evaluate_zygomatic_anchorage_qc(
+                [imp2], bv2, bf2, thresholds=_base_thresholds(min_orbital_floor_clearance_mm=0.1),
+                orbital_floor_vertices_lps=ov3, orbital_floor_faces=of3,
+            )
+            assert qc_t.status == "PASS" and qc_t.per_implant[0].orbital_floor_collision is False
+            assert abs(qc_t.min_orbital_floor_clearance_mm - gap) < 1e-11  # type: ignore[operator]
+
+    # (d) Control: large oblique triangle slicing strictly through frustum interior MUST still be 0.0 collision
+    ov_pierce = np.array([[-50.0, -50.0, 70.0], [50.0, -50.0, -30.0], [0.0, 80.0, 20.0]], dtype=np.float64)
+    of_pierce = np.array([[0, 1, 2]], dtype=np.int64)
+    qc_p = evaluate_zygomatic_anchorage_qc(
+        [imp2], bv2, bf2, thresholds=_base_thresholds(min_orbital_floor_clearance_mm=0.0),
+        orbital_floor_vertices_lps=ov_pierce, orbital_floor_faces=of_pierce,
+    )
+    assert qc_p.status == "FAIL" and qc_p.min_orbital_floor_clearance_mm == 0.0
+    assert qc_p.per_implant[0].orbital_floor_collision is True
+
+
+def test_17_audit_p1_2_gjk_support_degen_tet_5deg_false_pass_collision_and_symmetry() -> None:
+    bv_big, bf_big = _make_closed_box(-100.0, 100.0, -100.0, 100.0, 10.0, 100.0)
+    ang5 = math.radians(5.0)
+    p1_a = (0.0, 0.0, 0.0)
+    u1_a = (0.0, 0.0, 1.0)
+    p2_a = (-2.0 * math.cos(ang5), 0.0, 45.02 + 2.0 * math.sin(ang5))
+    u2_a = (math.sin(ang5), 0.0, math.cos(ang5))
+    th_fp = _base_thresholds(
+        min_apical_bone_engagement_mm=0.0,
+        max_apical_protrusion_past_cortex_mm=50.0,
+        min_inter_zygomatic_clearance_mm=0.030,
+    )
+
+    # (a) 50x SE(3) 1000 mm on 5-deg 0.020 mm gap (previously seeds 12, 33, 36, 49 gave FALSE-PASS)
+    for seed in range(1, 51):
+        rot, trans = _random_se3(seed + 1500, t_norm=1000.0)
+        ia = ZygomaticImplantSpec("A", _se3_pt(rot, trans, p1_a), _se3_vec(rot, u1_a), 45.0, 4.0, 4.0)
+        ib = ZygomaticImplantSpec("B", _se3_pt(rot, trans, p2_a), _se3_vec(rot, u2_a), 45.0, 4.0, 4.0)
+        qc_r = evaluate_zygomatic_anchorage_qc([ia, ib], _se3_pts(rot, trans, bv_big), bf_big, thresholds=th_fp)
+        assert qc_r.status == "FAIL" and "INTER_ZYGOMATIC_COLLISION" in qc_r.failure_reasons
+        assert abs(qc_r.min_inter_zygomatic_clearance_mm - 0.020) < 1e-11  # type: ignore[operator]
+        if seed in (12, 33, 36, 49):
+            diag = zygomatic_anchorage_diagnostics(qc_r, case_tag=f"p12_s{seed}")
+            assert diag["status"] == "FAIL"
+
+    # (b) 5-deg 5.0 mm & 2.995 mm FALSE-COLLISION seeds (2690, 2065 + 50 seeds) + 45-deg drift (seed 17 + 50 seeds)
+    for s_exact, gap in ((2690, 5.0), (2065, 2.995)):
+        rot, trans = _random_se3(s_exact, t_norm=1000.0)
+        p2_b = (-2.1 * math.cos(ang5), 0.0, 45.0 + gap + 2.1 * math.sin(ang5))
+        ia = ZygomaticImplantSpec("A", _se3_pt(rot, trans, p1_a), _se3_vec(rot, u1_a), 45.0, 4.2, 4.2)
+        ib = ZygomaticImplantSpec("B", _se3_pt(rot, trans, p2_b), _se3_vec(rot, u2_a), 45.0, 4.2, 4.2)
+        qc_r = evaluate_zygomatic_anchorage_qc(
+            [ia, ib], _se3_pts(rot, trans, bv_big), bf_big,
+            thresholds=_base_thresholds(
+                min_apical_bone_engagement_mm=0.0,
+                max_apical_protrusion_past_cortex_mm=50.0,
+                min_inter_zygomatic_clearance_mm=2.5,
+            ),
+        )
+        assert qc_r.status == "PASS" and qc_r.pairwise[0].collision is False
+        assert abs(qc_r.min_inter_zygomatic_clearance_mm - gap) < 1e-11  # type: ignore[operator]
+        diag = zygomatic_anchorage_diagnostics(qc_r, case_tag=f"p12_c{s_exact}")
+        assert diag["status"] == "PASS"
+
+    p2_5 = (-2.1 * math.cos(ang5), 0.0, 50.0 + 2.1 * math.sin(ang5))
+    for seed in range(1, 51):
+        rot, trans = _random_se3(seed + 2500, t_norm=1000.0)
+        pa_r, ua_r = np.asarray(_se3_pt(rot, trans, p1_a)), np.asarray(_se3_vec(rot, u1_a))
+        pb_r, ub_r = np.asarray(_se3_pt(rot, trans, p2_5)), np.asarray(_se3_vec(rot, u2_a))
+        dc, cc = zyg_mod._frustum_pair_distance(pa_r, ua_r, 45.0, 2.1, 2.1, pb_r, ub_r, 45.0, 2.1, 2.1)
+        dm, cm = _frustum_pair_mirror(pa_r, ua_r, 45.0, 2.1, 2.1, pb_r, ub_r, 45.0, 2.1, 2.1)
+        assert not cc and not cm and abs(dc - 5.0) < 1e-11 and abs(dm - 5.0) < 1e-11
+
+    ang45 = math.radians(45.0)
+    p2_45 = (-1.5, 0.0, 47.0)
+    u2_45 = (math.sin(ang45), 0.0, math.cos(ang45))
+    d45_ref, _ = zyg_mod._frustum_pair_distance(
+        np.array(p1_a), np.array(u1_a), 45.0, 2.0, 2.0,
+        np.array(p2_45), np.array(u2_45), 45.0, 2.0, 2.0,
+    )
+    for seed in range(1, 51):
+        rot, trans = _random_se3(seed + 1500, t_norm=1000.0)
+        dc, cc = zyg_mod._frustum_pair_distance(
+            np.asarray(_se3_pt(rot, trans, p1_a)), np.asarray(_se3_vec(rot, u1_a)), 45.0, 2.0, 2.0,
+            np.asarray(_se3_pt(rot, trans, p2_45)), np.asarray(_se3_vec(rot, u2_45)), 45.0, 2.0, 2.0,
+        )
+        assert not cc and abs(dc - d45_ref) < 1e-11
+
+    # (c) Overlapping nearly-parallel & skewed cylinders permutation symmetry (core AND mirror)
+    for ang, pen in ((1e-5, 1e-4), (1e-6, 1e-5)):
+        pa = np.array([0.0, 0.0, 0.0])
+        ua = np.array([0.0, 0.0, 1.0])
+        pb = np.array([4.0 - pen + 100.0 * math.sin(ang), 0.0, 0.0])
+        ub = np.array([-math.sin(ang), 0.0, math.cos(ang)])
+        assert zyg_mod._frustum_pair_distance(pa, ua, 100.0, 2.0, 2.0, pb, ub, 100.0, 2.0, 2.0) == (0.0, True)
+        assert zyg_mod._frustum_pair_distance(pb, ub, 100.0, 2.0, 2.0, pa, ua, 100.0, 2.0, 2.0) == (0.0, True)
+        assert _frustum_pair_mirror(pa, ua, 100.0, 2.0, 2.0, pb, ub, 100.0, 2.0, 2.0) == (0.0, True)
+        assert _frustum_pair_mirror(pb, ub, 100.0, 2.0, 2.0, pa, ua, 100.0, 2.0, 2.0) == (0.0, True)
+
+        # Skewed cylinders mid-overlap and mid-separation at z=50
+        u_sk = np.array([0.0, math.sin(ang), math.cos(ang)])
+        p_ov = np.array([4.0 - pen, 0.0, 50.0]) - 50.0 * u_sk
+        assert zyg_mod._frustum_pair_distance(pa, ua, 100.0, 2.0, 2.0, p_ov, u_sk, 100.0, 2.0, 2.0) == (0.0, True)
+        assert zyg_mod._frustum_pair_distance(p_ov, u_sk, 100.0, 2.0, 2.0, pa, ua, 100.0, 2.0, 2.0) == (0.0, True)
+        p_sp = np.array([4.0 + pen, 0.0, 50.0]) - 50.0 * u_sk
+        dab_s = zyg_mod._frustum_pair_distance(pa, ua, 100.0, 2.0, 2.0, p_sp, u_sk, 100.0, 2.0, 2.0)
+        dba_s = zyg_mod._frustum_pair_distance(p_sp, u_sk, 100.0, 2.0, 2.0, pa, ua, 100.0, 2.0, 2.0)
+        assert dab_s[1] is False and dba_s[1] is False
+        assert abs(dab_s[0] - pen) < 1e-11 and abs(dba_s[0] - pen) < 1e-11
+
+
+def test_18_audit_p1_3_nfkc_duplicate_site_ids_rejected() -> None:
+    bone_v, bone_f = _make_closed_box(-30.0, 30.0, -30.0, 30.0, 20.0, 38.0)
+    th = _base_thresholds()
+    nfkc_pairs = [
+        ("ZYG_1", "ZYG_\u00b9"),
+        ("ZYG_2", "ZYG_\u00b2"),
+        ("ZYG_1", "\uff3a\uff39\uff27_1"),
+        ("ZYG_1", "ZYG_\uff11"),
+        ("fi_1", "\ufb01_1"),
+        ("ZYG_I", "ZYG_\u2160"),
+        ("ZYG_1", "ZYG_\u2081"),
+    ]
+    ref_qc = evaluate_zygomatic_anchorage_qc(
+        [
+            ZygomaticImplantSpec("REF_A", (-10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0),
+            ZygomaticImplantSpec("REF_B", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0),
+        ],
+        bone_v, bone_f, thresholds=th,
+    )
+    for s1, s2 in nfkc_pairs:
+        i1 = ZygomaticImplantSpec(s1, (-10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0)
+        i2 = ZygomaticImplantSpec(s2, (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 36.0, 4.0, 4.0)
+        with pytest.raises(ZygomaticAnchorageError, match="DUPLICATE_SITE_ID"):
+            evaluate_zygomatic_anchorage_qc([i1, i2], bone_v, bone_f, thresholds=th)
+        with pytest.raises(ZygomaticAnchorageError, match="DUPLICATE_PAIR_SITE_ID"):
+            ZygomaticPairMeasurement(s1, s2, 5.0, False)
+        forged_d = dict(object.__getattribute__(ref_qc, "__dict__"))
+        forged_d["implants"] = (i1, i2)
+        with pytest.raises(ZygomaticAnchorageStepError):
+            zygomatic_anchorage_diagnostics(_forge_dataclass_instance(ZygomaticAnchorageQC, forged_d))
+
+
+def test_19_audit_p2_1_citardauq_quadratic_and_v_notched_prism() -> None:
+    iv1 = zyg_mod._solve_quadratic_le_zero(1.1e-15, 1.0, -0.02, 0.0, 10.0)
+    assert len(iv1) == 1 and iv1[0][0] == pytest.approx(0.0, abs=1e-15) and iv1[0][1] == pytest.approx(0.02, abs=1e-14)
+    iv2 = zyg_mod._solve_quadratic_le_zero(-1.1e-15, -1.0, 0.02, 0.0, 10.0)
+    assert len(iv2) == 1 and iv2[0][0] == pytest.approx(0.02, abs=1e-14) and iv2[0][1] == pytest.approx(10.0, abs=1e-15)
+    iv3 = zyg_mod._solve_quadratic_le_zero(1.1e-13, 100.0, -1.0, 0.0, 10.0)
+    assert len(iv3) == 1 and iv3[0][0] == pytest.approx(0.0, abs=1e-15) and iv3[0][1] == pytest.approx(0.01, abs=1e-14)
+
+    # Closed V-notched bone prism whose notch ridge slope matches tapered implant |k_rad| = 1/90 +- 1e-13
+    def _v_notched_prism(m: float) -> Tuple[np.ndarray, np.ndarray]:
+        def _ring(z: float) -> List[List[float]]:
+            yn = 2.0 + m * (z - 10.0)
+            return [
+                [-20.0, -20.0, z], [20.0, -20.0, z], [20.0, 20.0, z],
+                [10.0, 20.0, z], [0.0, yn, z], [-10.0, 20.0, z], [-20.0, 20.0, z],
+            ]
+        v = np.array(_ring(10.0) + _ring(45.0) + [[0.0, -5.0, 10.0], [0.0, -5.0, 45.0]], dtype=np.float64)
+        faces: List[List[int]] = []
+        for i in range(7):
+            j = (i + 1) % 7
+            faces.append([14, j, i])
+            faces.append([15, 7 + i, 7 + j])
+            faces.append([i, j, 7 + j])
+            faces.append([i, 7 + j, 7 + i])
+        return v, np.array(faces, dtype=np.int64)
+
+    imp_tap = ZygomaticImplantSpec("ZYG_TAP", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 45.0, 4.4, 3.4)
+    th_strict = _base_thresholds(min_apical_bone_engagement_mm=31.0001)
+    for eps_s in (-1e-13, 0.0, 1e-13):
+        m = 1.0 / 90.0 + eps_s
+        exact_eng = 45.0 - (0.2 + 10.0 * m) / (m + 1.0 / 90.0)
+        vp, fp = _v_notched_prism(m)
+        qc = evaluate_zygomatic_anchorage_qc([imp_tap], vp, fp, thresholds=th_strict)
+        assert qc.status == "FAIL" and qc.failure_reasons == ("APICAL_ANCHORAGE_INSUFFICIENT",)
+        assert abs(qc.min_apical_bone_engagement_mm - exact_eng) < 1e-11  # type: ignore[operator]
+
+
+def test_20_audit_p2_2_subnormal_1e_200_overextend_and_length_safe() -> None:
+    bv, bf = _make_closed_box(-15.0, 15.0, -15.0, 15.0, 20.0, 36.0)
+    ov, of = _make_flat_plane_patch(-30.0, 30.0, -30.0, 30.0, 45.0)
+    th = _base_thresholds()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for sub in (1e-200, 1e-320):
+            imp_over = ZygomaticImplantSpec("T1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 35.0, 4.2, 3.6, sub)
+            qc1 = evaluate_zygomatic_anchorage_qc(
+                [imp_over], bv, bf, thresholds=th,
+                orbital_floor_vertices_lps=ov, orbital_floor_faces=of,
+            )
+            assert qc1.status == "PASS" and qc1.min_orbital_floor_clearance_mm == pytest.approx(10.0, abs=1e-11)
+
+            imp_tiny = ZygomaticImplantSpec("T2", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), sub, sub, sub, 0.0)
+            qc2 = evaluate_zygomatic_anchorage_qc(
+                [imp_tiny], bv, bf, thresholds=_base_thresholds(min_apical_bone_engagement_mm=0.0),
+                orbital_floor_vertices_lps=ov, orbital_floor_faces=of,
+            )
+            assert qc2.status == "FAIL" and "NO_ANCHORAGE_BONE_INTERSECTION" in qc2.failure_reasons
+
+            pr = _project_frustum_mirror(np.array([5.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), sub, 1.8, 1.8)
+            assert np.all(np.isfinite(pr))
+            d_c, c_c = zyg_mod._frustum_pair_distance(
+                np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), sub, sub, sub,
+                np.array([5.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), sub, sub, sub,
+            )
+            d_m, c_m = _frustum_pair_mirror(
+                np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), sub, sub, sub,
+                np.array([5.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), sub, sub, sub,
+            )
+            assert not c_c and not c_m and abs(d_c - 5.0) < 1e-12 and abs(d_m - 5.0) < 1e-12
+    assert len(caught) == 0
+
+
+def test_21_audit_p2_3_p3_1_p3_3_forged_invariants_exact_implants_and_distal_drill_protrusion() -> None:
+    bv, bf = _make_closed_box(-50.0, 50.0, -50.0, 50.0, 10.0, 50.0)
+    ov, of = _make_flat_plane_patch(-50.0, 50.0, -50.0, 50.0, 60.0)
+    nv, nf = _make_closed_box(25.0, 40.0, -10.0, 10.0, 10.0, 40.0)
+    i1 = ZygomaticImplantSpec("P1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 38.0, 4.0, 4.0, 0.0)
+    i2 = ZygomaticImplantSpec("P2", (7.0 - 5e-9, 0.0, 0.0), (0.0, 0.0, 1.0), 38.0, 4.0, 4.0, 0.0)
+    th_zero = _base_thresholds(
+        min_apical_bone_engagement_mm=0.0,
+        min_orbital_floor_clearance_mm=0.0,
+        min_neurovascular_clearance_mm=0.0,
+    )
+    qc1 = evaluate_zygomatic_anchorage_qc(
+        [i1], bv, bf, thresholds=th_zero,
+        orbital_floor_vertices_lps=ov, orbital_floor_faces=of,
+        neurovascular_vertices_lps=nv, neurovascular_faces=nf,
+    )
+    qc_pair_fail = evaluate_zygomatic_anchorage_qc(
+        [i1, i2], bv, bf, thresholds=_base_thresholds(min_inter_zygomatic_clearance_mm=3.0),
+    )
+    assert qc_pair_fail.status == "FAIL" and qc_pair_fail.failure_reasons == ("INTER_ZYGOMATIC_COLLISION",)
+
+    # (a) P2-3 #1..#4 forged measurement invariants rejected in core AND monkeypatched step wrapper
+    m_base = dict(object.__getattribute__(qc1.per_implant[0], "__dict__"))
+    forged_cases = [
+        {"has_bone_intersection": True, "axis_bone_engagement_mm": 0.0, "apical_bone_engagement_mm": 0.0},
+        {"axis_bone_engagement_mm": 38.0, "apical_bone_engagement_mm": 38.0, "apical_cortex_protrusion_mm": 38.0},
+        {"apical_bone_engagement_mm": m_base["axis_bone_engagement_mm"] + 5e-10},
+        {"orbital_floor_clearance_mm": 5e-13, "orbital_floor_collision": False},
+        {"orbital_floor_clearance_mm": 5e-13, "orbital_floor_collision": True},
+        {"neurovascular_clearance_mm": 5e-13, "neurovascular_collision": False},
+        {"neurovascular_clearance_mm": 5e-13, "neurovascular_collision": True},
+    ]
+    orig_val = ZygomaticAnchorageQC.validate
+    try:
+        for upd in forged_cases:
+            md = dict(m_base)
+            md.update(upd)
+            with pytest.raises(ZygomaticAnchorageError):
+                ZygomaticImplantMeasurement(**md)
+            qd = dict(object.__getattribute__(qc1, "__dict__"))
+            qd["per_implant"] = (_forge_dataclass_instance(ZygomaticImplantMeasurement, md),)
+            qd["min_apical_bone_engagement_mm"] = md["apical_bone_engagement_mm"]
+            qd["max_apical_cortex_protrusion_mm"] = md["apical_cortex_protrusion_mm"]
+            qd["min_orbital_floor_clearance_mm"] = md["orbital_floor_clearance_mm"]
+            qd["min_neurovascular_clearance_mm"] = md["neurovascular_clearance_mm"]
+            ZygomaticAnchorageQC.validate = lambda self: None  # type: ignore[assignment]
+            with pytest.raises(ZygomaticAnchorageStepError):
+                zygomatic_anchorage_diagnostics(_forge_dataclass_instance(ZygomaticAnchorageQC, qd))
+            ZygomaticAnchorageQC.validate = orig_val  # type: ignore[assignment]
+
+        for bad_clr, bad_col in ((5e-13, False), (5e-13, True)):
+            with pytest.raises(ZygomaticAnchorageError):
+                ZygomaticPairMeasurement("P1", "P2", bad_clr, bad_col)
+
+        # (b) P2-3 #5 boundary-slacked pairwise forgery rejected in core AND monkeypatched step wrapper
+        fkw = dict(object.__getattribute__(qc_pair_fail, "__dict__"))
+        fkw.update(
+            {
+                "pairwise": (ZygomaticPairMeasurement("P1", "P2", 3.0 - 2.5e-9, False),),
+                "min_inter_zygomatic_clearance_mm": 3.0 - 2.5e-9,
+                "status": "PASS",
+                "passed": True,
+                "failure_reasons": (),
+            }
+        )
+        with pytest.raises(ZygomaticAnchorageError):
+            ZygomaticAnchorageQC(**fkw)
+        ZygomaticAnchorageQC.validate = lambda self: None  # type: ignore[assignment]
+        with pytest.raises(ZygomaticAnchorageStepError):
+            zygomatic_anchorage_diagnostics(_forge_dataclass_instance(ZygomaticAnchorageQC, fkw))
+    finally:
+        ZygomaticAnchorageQC.validate = orig_val  # type: ignore[assignment]
+
+    # (c) P3-1 exact list/tuple container enforcement for implants
+    for bad_seq in (EvilList([i1]), EvilTuple((i1,)), UserList([i1])):
+        with pytest.raises(ZygomaticAnchorageError, match="INVALID_SEQUENCE"):
+            evaluate_zygomatic_anchorage_qc(bad_seq, bv, bf, thresholds=th_zero)  # type: ignore[arg-type]
+
+    # (d) P3-3 distal bone block hit solely by drill-tip overextension cannot mask exit-cortex protrusion
+    b_two_v, b_two_f = _combine_meshes(
+        [
+            _make_closed_box(-15.0, 15.0, -15.0, 15.0, 10.0, 26.0),
+            _make_closed_box(-15.0, 15.0, -15.0, 15.0, 33.0, 40.0),
+        ]
+    )
+    imp_p33 = ZygomaticImplantSpec("ZYG_DISTAL", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 25.0, 4.0, 4.0, 10.0)
+    qc_p33 = evaluate_zygomatic_anchorage_qc(
+        [imp_p33], b_two_v, b_two_f,
+        thresholds=_base_thresholds(max_apical_protrusion_past_cortex_mm=1.5),
+    )
+    assert qc_p33.status == "FAIL"
+    assert qc_p33.max_apical_cortex_protrusion_mm == pytest.approx(9.0, abs=1e-12)
+    assert "EXCESSIVE_APICAL_CORTEX_PROTRUSION" in qc_p33.failure_reasons
