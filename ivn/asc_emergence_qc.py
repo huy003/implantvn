@@ -20,7 +20,7 @@ Key mathematical & safety properties:
   branch switches.
 - Exact Simulation-of-Simplicity (SoS) topological centerline ray-solid interval tracing with
   exact ``Fraction`` Taylor plane tie-breaking + Baerentzen-Aanaes angle-weighted exit pseudonormal +
-  azimuth-invariant topological exit/entry aperture exclusion & exact Sutherland-Hodgman axial-slab
+  disk-connected exit/entry openings, end-table boundary checks & Sutherland-Hodgman axial-slab
   polygon clipping for continuous triangle-to-cylinder-segment restorative wall thickness
   (zero discrete ray blind spots, catching ``0.1 mm`` narrow facial concavities).
 """
@@ -85,8 +85,6 @@ _DEGEN_AREA_TOL_MM2 = 1.0e-12
 _MIN_SIGNED_VOL_MM3 = 1.0e-9
 _UNIT_TOL = 1.0e-6
 _COLLINEAR_SIN_TOL = 1.0e-8
-_CAP_EPS_MM = 1.0e-6
-_COS_APERTURE_CREASE = math.cos(math.radians(17.5)) - 1.0e-9
 _COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
@@ -668,14 +666,14 @@ class AscEmergenceQC:
             raise AscEmergenceQCError("asc_angle_deg: must lie in [0.0, 90.0)")
 
         # Algebraic check 1: pivot_lps == platform_lps + pivot_offset_coronal_mm * implant_axis_lps
-        exp_piv = (
-            plat[0] + piv_off * imp[0],
-            plat[1] + piv_off * imp[1],
-            plat[2] + piv_off * imp[2],
-        )
-        piv_scale = max(1.0, abs(plat[0]), abs(plat[1]), abs(plat[2]), piv_off)
-        piv_err = math.hypot(piv[0] - exp_piv[0], piv[1] - exp_piv[1], piv[2] - exp_piv[2])
-        if piv_err > 1.0e-11 * piv_scale:
+        # Allow rounding in each stored coordinate independently. A large
+        # translation along one axis cannot hide a mismatch on another.
+        piv_tol = 1.0e-11 * max(1.0, piv_off)
+        if any(
+            abs((piv[j] - plat[j]) - piv_off * imp[j])
+            > piv_tol + math.ulp(plat[j]) + math.ulp(piv[j])
+            for j in range(3)
+        ):
             raise AscEmergenceQCError("pivot_lps: contradicts platform_lps + pivot_offset_coronal_mm * implant_axis_lps")
 
         # Algebraic check 2: angle(implant_axis_lps, asc_axis_lps) == asc_angle_deg
@@ -841,15 +839,19 @@ class AscEmergenceQC:
             dy = exit_pt[1] - piv[1]
             dz = exit_pt[2] - piv[2]
             s_ray = dx * asc[0] + dy * asc[1] + dz * asc[2]
-            ray_scale = max(1.0, abs(piv[0]), abs(piv[1]), abs(piv[2]), ch_len, abs(s_ray))
+            # Project endpoint rounding bounds onto the ray, then propagate
+            # that axial uncertainty back into each perpendicular residual.
+            coord_err = [math.ulp(piv[j]) + math.ulp(exit_pt[j]) for j in range(3)]
+            axial_err = sum(abs(asc[j]) * coord_err[j] for j in range(3))
             if s_ray <= 0.0:
                 raise AscEmergenceQCError("exit_point_lps: must lie strictly forward along +asc_axis_lps")
-            if s_ray < ch_len - 1.0e-6 * max(1.0, ch_len):
+            if s_ray < ch_len - 1.0e-6 * max(1.0, ch_len) - axial_err:
                 raise AscEmergenceQCError("exit_point_lps: axial distance along asc_axis_lps < channel_length_mm")
-            perp_x = dx - s_ray * asc[0]
-            perp_y = dy - s_ray * asc[1]
-            perp_z = dz - s_ray * asc[2]
-            if math.hypot(perp_x, perp_y, perp_z) > 1.0e-11 * ray_scale:
+            ray_tol = 1.0e-11 * max(1.0, ch_len, abs(s_ray))
+            if any(
+                abs(delta - s_ray * asc[j]) > ray_tol + coord_err[j] + abs(asc[j]) * axial_err
+                for j, delta in enumerate((dx, dy, dz))
+            ):
                 raise AscEmergenceQCError("exit_point_lps: does not lie on bore centerline ray from pivot_lps")
 
             if is_est and (
@@ -1612,13 +1614,14 @@ def _find_aperture_faces(
     fallback_face_id: int,
     *,
     axis_dir: float,
-) -> Set[int]:
-    """Identify the azimuth- and SE(3)-invariant smooth exit/entry aperture patch seeded at ``p_cap_frame``.
+    bore_radius_mm: float,
+) -> Tuple[Set[int], Set[int]]:
+    """Return the disk-connected opening and its supporting end surface.
 
-    Flood-fills across shared manifold edges from faces touching ``p_cap_frame``, stopping at:
-    - faces turning away from the aperture hemisphere (``axis_dir * n_z <= 1e-6``, NO ``0.25`` cliff),
-    - faces exceeding the 45-deg roof-vs-lateral boundary relative to ``cap_nrm_frame``,
-    - sharp convex feature creases (convex dihedral > 17.5 deg, catching perforated frustums and thin concavities).
+    Only the part of a triangle inside the cylinder can belong to the
+    opening. The surrounding table can extend beyond the rim, but ends
+    at the first unsupported convex fold. A planar table followed by a
+    taper is such a fold regardless of how shallow the taper is.
     """
     cap_scale = max(1.0, abs(float(p_cap_frame[0])), abs(float(p_cap_frame[1])), abs(float(p_cap_frame[2])))
     tol_dist = max(1.0e-8, 1.0e-11 * cap_scale)
@@ -1646,41 +1649,76 @@ def _find_aperture_faces(
     if not seeds:
         seeds.add(int(fallback_face_id))
 
-    visited: Set[int] = set(seeds)
-    queue: deque[int] = deque(seeds)
-    while queue:
-        f_idx = queue.popleft()
-        nf = face_normals_frame[f_idx]
-        for nb_idx, u_idx, v_idx in face_adj_edges[f_idx]:
-            if nb_idx in visited:
-                continue
-            ng = face_normals_frame[nb_idx]
-            if float(ng[2]) * axis_dir <= 1.0e-6:
-                continue
-            if float(np.dot(ng, cap_nrm_frame)) < _COS_APERTURE_TURN:
-                continue
-            e_vec = V_frame[v_idx] - V_frame[u_idx]
-            e_len = math.hypot(float(e_vec[0]), float(e_vec[1]), float(e_vec[2]))
-            if e_len <= 1.0e-15:
-                continue
-            cr = _cross3(nf, ng)
-            sin_signed = float(cr[0] * e_vec[0] + cr[1] * e_vec[1] + cr[2] * e_vec[2]) / e_len
-            cos_dih = float(nf[0] * ng[0] + nf[1] * ng[1] + nf[2] * ng[2])
-            # Stop at sharp convex creases (surface turning inward into ceramic wall);
-            # allow smooth domes (convex dihedral <= 17.5 deg) and concave upward bends.
-            if sin_signed > 1.0e-12 and cos_dih < _COS_APERTURE_CREASE:
-                continue
-            visited.add(nb_idx)
-            queue.append(nb_idx)
+    eligible = (
+        (face_normals_frame[:, 2] * axis_dir > 1.0e-6)
+        & (face_normals_frame @ cap_nrm_frame >= _COS_APERTURE_TURN)
+    )
 
-    return visited
+    def continues_surface(fid: int, nb: int, u: int, v: int) -> bool:
+        if not eligible[nb]:
+            return False
+        # The outward tangent is perpendicular to the oriented shared edge
+        # in the incoming face. A positive rotation towards it is convex.
+        nf = face_normals_frame[fid]
+        edge = V_frame[v] - V_frame[u]
+        tangent = _cross3(edge, nf)
+        eps = 1.0e-9 * math.hypot(*edge)
+        turn = float(face_normals_frame[nb] @ tangent)
+        if turn <= eps:
+            return True
+        # A convex departure from a flat end of the axial slab starts
+        # a wall, even when the plateau has no interior vertices.
+        if math.hypot(float(nf[0]), float(nf[1])) <= 1.0e-9:
+            return False
+        # For a dome, require curvature already on the incoming side:
+        # a non-coplanar edge neighbour turning back or transversely.
+        # Another outward taper around the same plateau is no evidence.
+        for k, _, _ in face_adj_edges[fid]:
+            if k != nb and eligible[k]:
+                nk = face_normals_frame[k]
+                if float(nk @ nf) < 1.0 - 1.0e-12 and float(nk @ tangent) <= abs(float(nk @ edge)) + eps:
+                    return True
+        return False
+
+    # Intersect each shared segment with the actual projected disk.
+    # Convexity makes the intersection within each triangle connected.
+    radial_tol = 1.0e-11 * max(1.0, bore_radius_mm)
+    opening = set(seeds)
+    pending = deque(seeds)
+    while pending:
+        fid = pending.popleft()
+        for nb, u, v in face_adj_edges[fid]:
+            if nb in opening:
+                continue
+            segment = [tuple(V_frame[u]), tuple(V_frame[v])]
+            if _min_radial_dist_origin_to_convex_poly_xy(segment) > bore_radius_mm + radial_tol:
+                continue
+            if continues_surface(fid, nb, u, v):
+                opening.add(nb)
+                pending.append(nb)
+
+    # Outside the rim, trace only the continuous table. Never enter a
+    # disconnected piece of the cylinder through a path outside the disk.
+    table = set(opening)
+    pending = deque(opening)
+    while pending:
+        fid = pending.popleft()
+        for nb, u, v in face_adj_edges[fid]:
+            if nb in table or not continues_surface(fid, nb, u, v):
+                continue
+            if _min_radial_dist_origin_to_convex_poly_xy(tri_all[nb].tolist()) < bore_radius_mm - radial_tol:
+                continue
+            table.add(nb)
+            pending.append(nb)
+
+    return opening, table
 
 
 def _has_coronal_screwdriver_obstruction(
     V_bore: np.ndarray,
     F_w: np.ndarray,
     face_normals_bore: np.ndarray,
-    entry_cap_faces: Set[int],
+    entry_opening: Set[int],
     *,
     s_in: float,
     s_out: float,
@@ -1689,7 +1727,7 @@ def _has_coronal_screwdriver_obstruction(
 ) -> bool:
     """Return True iff a downward-facing overhanging crown underside obstructs cylindrical screwdriver access.
 
-    Checks strictly downward-facing faces (``n_z < -1e-9``) outside ``entry_cap_faces`` intersecting
+    Checks strictly downward-facing faces (``n_z < -1e-9``) outside ``entry_opening`` intersecting
     ``{r < R_bore, s > s_in}``, removing any ``R_bore * tan_exit`` blind zone and verifying exact SoS
     solid-over-air re-entry or coronal air-side overhang (zero false-fails on concave molar fossae).
     """
@@ -1711,7 +1749,7 @@ def _has_coronal_screwdriver_obstruction(
     s_clip_lo = s_in + tol_s
 
     for fid in cand_ids.tolist():
-        if fid in entry_cap_faces:
+        if fid in entry_opening:
             continue
         p0 = tuple(float(v) for v in V_bore[F_w[fid, 0]])
         p1 = tuple(float(v) for v in V_bore[F_w[fid, 1]])
@@ -1820,16 +1858,24 @@ def _compute_continuous_min_wall_thickness(
     *,
     s_in: float,
     s_out: float,
-    exit_cap_faces: Set[int],
-    entry_cap_faces: Set[int],
+    opening_faces: Set[int],
+    table_faces: Set[int],
+    face_adj_edges: List[List[Tuple[int, int, int]]],
     bore_radius_mm: float,
 ) -> float:
-    """Exact continuous minimum restorative wall thickness across all non-aperture crown faces over ``[s_in, s_out]``."""
+    """Measure the lateral wall and the outer boundary of the residual end tables.
+
+    On a table the inside of the disk is removed, and its circular rim is
+    the bore itself. The radial clearance across the remaining material
+    ends at the table-to-wall boundary, never at an internal triangulation
+    edge. On lateral faces use the entire slab-clipped polygon. Its radial
+    image is an interval, so a minimum inside the disk means perforation.
+    """
     channel_len = s_out - s_in
     s_scale = max(1.0, abs(s_in), abs(s_out))
     tol_s = min(max(1.0e-9, 1.0e-11 * s_scale), 0.05 * max(channel_len, 1.0e-9))
 
-    excluded = exit_cap_faces | entry_cap_faces
+    radial_tol = 1.0e-11 * max(1.0, bore_radius_mm)
     tri_s = V_bore[F_w][:, :, 2]
     # Keep faces strictly overlapping the open bore slab (s_in, s_out)
     in_slab_mask = (np.min(tri_s, axis=1) < s_out - tol_s) & (np.max(tri_s, axis=1) > s_in + tol_s)
@@ -1838,8 +1884,6 @@ def _compute_continuous_min_wall_thickness(
     min_radial = float("inf")
     n_clipped = 0
     for fid in cand_ids.tolist():
-        if fid in excluded:
-            continue
         poly: List[Tuple[float, float, float]] = [
             tuple(float(v) for v in V_bore[F_w[fid, 0]]),
             tuple(float(v) for v in V_bore[F_w[fid, 1]]),
@@ -1849,10 +1893,23 @@ def _compute_continuous_min_wall_thickness(
         poly = _clip_poly_by_linear(poly, 0.0, 0.0, 1.0, -s_out)
         if not poly:
             continue
-        n_clipped += 1
-        r_d = _min_radial_dist_origin_to_convex_poly_xy(poly)
-        if r_d < min_radial:
-            min_radial = r_d
+        if fid in table_faces:
+            # Only a disk-connected patch may enter the bore. In particular
+            # the implant entry frame may differ from the tilted bore frame.
+            if fid not in opening_faces and _min_radial_dist_origin_to_convex_poly_xy(poly) < bore_radius_mm - radial_tol:
+                return 0.0
+            for nb, u, v in face_adj_edges[fid]:
+                if nb in table_faces:
+                    continue
+                edge = [tuple(V_bore[u]), tuple(V_bore[v])]
+                edge = _clip_poly_by_linear(edge, 0.0, 0.0, -1.0, s_in)
+                edge = _clip_poly_by_linear(edge, 0.0, 0.0, 1.0, -s_out)
+                if edge:
+                    n_clipped += 1
+                    min_radial = min(min_radial, _min_radial_dist_origin_to_convex_poly_xy(edge))
+        else:
+            n_clipped += 1
+            min_radial = min(min_radial, _min_radial_dist_origin_to_convex_poly_xy(poly))
 
     # Fallback pure mid-slab safety net if an ultra-shallow geometry excluded all faces
     if n_clipped == 0 or not math.isfinite(min_radial):
@@ -1938,17 +1995,26 @@ def _compute_facial_incisal_margin_mm(
     if not all_slice_pts:
         return 0.0
 
-    f_min = min(pt[0] for pt in all_slice_pts)
-    f_max = max(pt[0] for pt in all_slice_pts)
-    c_min = min(pt[1] for pt in all_slice_pts)
-    c_max = max(pt[1] for pt in all_slice_pts)
-    w_f = max(f_max - f_min, 1.0e-12)
+    # The facial endpoint of a flat incisal table is a geometric feature.
+    # Resolve ties in height before considering facial extent, so a lower
+    # bevel or cervical collar cannot displace it under a rigid pose.
+    c_max = max(c for _, c in all_slice_pts)
+    c_min = min(c for _, c in all_slice_pts)
+    f_min = min(f for f, _ in all_slice_pts)
+    f_max = max(f for f, _ in all_slice_pts)
     h_c = max(c_max - c_min, 1.0e-12)
-
-    scores = [((pt[1] - c_min) / h_c + 0.5 * (pt[0] - f_min) / w_f) for pt in all_slice_pts]
-    best_sc = max(scores)
-    top_pts = [pt for pt, sc in zip(all_slice_pts, scores) if sc >= best_sc - 1.0e-9]
-    f_fi, c_fi = max(top_pts, key=lambda pt: (pt[1], pt[0]))
+    w_f = max(f_max - f_min, 1.0e-12)
+    slice_tol = 1.0e-12 * max(1.0, h_c, w_f)
+    table = [(f, c) for f, c in all_slice_pts if c_max - c <= slice_tol]
+    if max(table)[0] - min(table)[0] > slice_tol:
+        f_fi, c_fi = max(table)
+    else:
+        # A rounded or sloping contour has no flat table. Retain the
+        # normalized coronal/facial support point for that case only.
+        scores = [(c - c_min) / h_c + 0.5 * (f - f_min) / w_f for f, c in all_slice_pts]
+        best_sc = max(scores)
+        top_pts = [pt for pt, sc in zip(all_slice_pts, scores) if sc >= best_sc - 1.0e-9]
+        f_fi, c_fi = max(top_pts, key=lambda pt: (pt[1], pt[0]))
 
     p_fi_rel = m_exit * m_hat + f_fi * facial_normal_hat + c_fi * c_hat
     d_vec = p_fi_rel - piv_delta
@@ -2085,8 +2151,10 @@ def evaluate_asc_emergence_qc(
     s_in = s_out = raw_s_en = 0.0
     f_enter_id = f_exit_id = 0
     exit_nrm_bore = np.zeros(3, dtype=np.float64)
-    exit_cap_faces: Set[int] = set()
-    entry_cap_faces: Set[int] = set()
+    exit_opening: Set[int] = set()
+    exit_table: Set[int] = set()
+    entry_table: Set[int] = set()
+    entry_opening: Set[int] = set()
 
     if channel_clean_exit:
         s_in, s_out, f_enter_id, f_exit_id, raw_s_en = fwd_intervals[0]
@@ -2103,7 +2171,7 @@ def evaluate_asc_emergence_qc(
             channel_clean_exit = False
         else:
             face_adj_edges = _build_face_adj_edges(F_w)
-            exit_cap_faces = _find_aperture_faces(
+            exit_opening, exit_table = _find_aperture_faces(
                 V_bore,
                 F_w,
                 face_normals_bore,
@@ -2112,6 +2180,7 @@ def evaluate_asc_emergence_qc(
                 exit_nrm_bore,
                 f_exit_id,
                 axis_dir=1.0,
+                bore_radius_mm=site_spec.screw_channel_radius_mm,
             )
 
             # Continuous entry/intaglio cap exclusion (eliminates binary s_en >= -1e-9 cliff):
@@ -2129,7 +2198,7 @@ def evaluate_asc_emergence_qc(
                     f_enter_id,
                     exiting=False,
                 )
-                entry_cap_faces = _find_aperture_faces(
+                entry_opening, entry_table = _find_aperture_faces(
                     V_bore,
                     F_w,
                     face_normals_bore,
@@ -2138,6 +2207,7 @@ def evaluate_asc_emergence_qc(
                     entry_nrm_bore,
                     f_enter_id,
                     axis_dir=-1.0,
+                    bore_radius_mm=site_spec.screw_channel_radius_mm,
                 )
             else:
                 e1_imp = _project_unit_orthogonal(imp_hat, fac_hat, "imp_e1")
@@ -2165,7 +2235,7 @@ def evaluate_asc_emergence_qc(
                         f_imp_en,
                         exiting=False,
                     )
-                    entry_cap_faces = _find_aperture_faces(
+                    entry_opening, entry_table = _find_aperture_faces(
                         V_imp,
                         F_w,
                         face_normals_imp,
@@ -2174,13 +2244,14 @@ def evaluate_asc_emergence_qc(
                         imp_en_nrm,
                         f_imp_en,
                         axis_dir=-1.0,
+                        bore_radius_mm=site_spec.screw_channel_radius_mm,
                     )
 
             if _has_coronal_screwdriver_obstruction(
                 V_bore,
                 F_w,
                 face_normals_bore,
-                entry_cap_faces,
+                entry_opening,
                 s_in=s_in,
                 s_out=s_out,
                 exit_nrm_bore=exit_nrm_bore,
@@ -2261,8 +2332,9 @@ def evaluate_asc_emergence_qc(
         F_w,
         s_in=s_in,
         s_out=s_out,
-        exit_cap_faces=exit_cap_faces,
-        entry_cap_faces=entry_cap_faces,
+        opening_faces=exit_opening | entry_opening,
+        table_faces=exit_table | entry_table,
+        face_adj_edges=face_adj_edges,
         bore_radius_mm=site_spec.screw_channel_radius_mm,
     )
 

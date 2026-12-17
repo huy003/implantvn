@@ -2085,3 +2085,110 @@ def test_16_p1_5_p2_2_p3_1_unicode_dedup_euler_ray_forgeries_canonical_order_and
             object.__setattr__(forged, k, val)
         with pytest.raises(AscEmergenceStepError):
             asc_emergence_diagnostics([forged])
+
+
+# AUDIT_V2132R: exercise the old discontinuities on both sides, in physical mm.
+@pytest.mark.parametrize("posed", [False, True], ids=["identity", "rigid-1000mm"])
+@pytest.mark.parametrize("shape", ["frustum", "concavity"])
+def test_17_bore_clearance_across_shallow_shoulders(shape: str, posed: bool) -> None:
+    rotation = _random_so3(13203) if posed else np.eye(3)
+    shift = np.array([600.0, 0.0, -800.0]) if posed else np.zeros(3)
+    site = _default_site_spec(
+        platform_lps=tuple(shift.tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0,
+        screw_channel_radius_mm=1.0,
+        is_esthetic_zone=False,
+    )
+    thresholds = _default_thresholds(min_ceramic_wall_thickness_mm=0.8)
+    heights = range(900, 921) if shape == "frustum" else range(695, 711)
+    for hundredths in heights:
+        h = hundredths / 100.0
+        if shape == "frustum":
+            vertices, faces = _make_tapered_frustum_mesh(z_mid=h, r_top=0.5)
+            # On each meridian the cylinder cuts the taper at z = 10 - (10 - h)/6.
+            expected = 0.0
+        else:
+            profile = [
+                (-3.5, 0.0), (3.5, 0.0), (3.5, 9.0), (1.2, 8.437),
+                (-0.5, 7.818), (-1.2, 7.80), (-3.5, h),
+            ]
+            vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=3.5)
+            expected = 1.2 - site.screw_channel_radius_mm
+        qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=thresholds)
+        assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0), h
+        assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",), h
+
+
+@pytest.mark.parametrize("posed", [False, True], ids=["identity", "rigid-1000mm"])
+def test_18_facial_table_edge_is_independent_of_collar_height(posed: bool) -> None:
+    rotation = _random_so3(13204) if posed else np.eye(3)
+    shift = np.array([0.0, -600.0, 800.0]) if posed else np.zeros(3)
+    site = _default_site_spec(
+        platform_lps=tuple((shift - 1.6 * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=0.5,
+        screw_channel_radius_mm=0.6,
+    )
+    thresholds = _default_thresholds(min_facial_margin_from_incisal_mm=2.0)
+    for h in sorted([k / 100.0 for k in range(350, 421, 5)] + [3.843, 3.84375, 3.844]):
+        profile = [(-4.0, 0.0), (4.0, 0.0), (4.0, h), (0.3, 5.0), (-3.5, 5.0), (-4.0, 2.0)]
+        vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=4.0)
+        qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=thresholds)
+        assert qc.facial_incisal_margin_mm == pytest.approx(0.3 - (-1.6 + 0.6), abs=1e-12, rel=0), h
+        assert qc.status == "FAIL" and qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",), h
+
+
+@pytest.mark.parametrize("translation,offset", [(1.0e10, 0.09), (1.0e12, 5.0)])
+def test_19_translation_cannot_mask_ray_or_pivot_error(
+    translation: float, offset: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vertices, faces = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    qc = evaluate_asc_emergence_qc(_default_site_spec(), vertices, faces, thresholds=_default_thresholds())
+    valid = dataclasses.replace(
+        qc, platform_lps=(translation, 0.0, 0.0), pivot_lps=(translation, 0.0, 1.5),
+        exit_point_lps=(translation, 0.0, 10.0),
+    )
+    assert asc_emergence_diagnostics([valid])["overall_status"] == "PASS"
+    # An oblique ray translated in all axes loses precision in both
+    # its axial projection and the three perpendicular residuals.
+    rotation = _random_so3(13205)
+    axis = rotation[:, 2]
+    shift = np.array([translation, -translation, translation])
+    oblique = dataclasses.replace(
+        qc, platform_lps=tuple(shift.tolist()), pivot_lps=tuple((shift + 1.5 * axis).tolist()),
+        exit_point_lps=tuple((shift + 10.0 * axis).tolist()), implant_axis_lps=tuple(axis.tolist()),
+        asc_axis_lps=tuple(axis.tolist()), exit_normal_lps=tuple(axis.tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()),
+    )
+    assert asc_emergence_diagnostics([oblique])["overall_status"] == "PASS"
+    # Shift the exit alone, then the entire ray without moving the platform.
+    for shift_pivot in (False, True):
+        changes = {"exit_point_lps": (translation + offset, 0.0, 10.0)}
+        if shift_pivot:
+            changes["pivot_lps"] = (translation + offset, 0.0, 1.5)
+        with pytest.raises(AscEmergenceQCError):
+            dataclasses.replace(valid, **changes)
+        with monkeypatch.context() as patch:
+            patch.setattr(AscEmergenceQC, "validate", lambda self: None)
+            forged = dataclasses.replace(valid, **changes)
+            with pytest.raises(AscEmergenceStepError):
+                asc_emergence_diagnostics([forged])
+
+
+def test_20_aperture_meets_polygon_side_before_vertices_and_survives_retriangulation() -> None:
+    site = _default_site_spec(pivot_offset_coronal_mm=1.0, is_esthetic_zone=False)
+    for n in (6, 12, 48):
+        # The vertices clear the bore, but the middle of each edge is inside.
+        for top in (0.5, 0.5 * (1.0 + 1.0 / math.cos(math.pi / n)), 2.2):
+            vertices, faces = _make_tapered_frustum_mesh(z_mid=9.20, r_top=top, n_theta=n)
+            # Replace the centre fan with a fan from a perimeter vertex.
+            outer = [row for row in faces.tolist() if 3 * n + 1 not in row]
+            outer.extend([2 * n, 2 * n + i, 2 * n + i + 1] for i in range(1, n - 1))
+            expected = max(0.0, top * math.cos(math.pi / n) - site.screw_channel_radius_mm)
+            for v, f in ((vertices, faces), (vertices[:-1], np.asarray(outer))):
+                qc = evaluate_asc_emergence_qc(site, v, f, thresholds=_default_thresholds())
+                assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-12, rel=0)
+                assert qc.status == ("PASS" if expected >= 0.8 else "FAIL")

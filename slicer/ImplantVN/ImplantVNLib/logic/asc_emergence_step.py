@@ -225,13 +225,14 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         raise AscEmergenceStepError(f"{prefix}.asc_angle_deg: must be < 90.0")
 
     # Mirror check 1: pivot_lps == platform_lps + pivot_offset_coronal_mm * implant_axis_lps
-    piv_scale = max(1.0, abs(plat[0]), abs(plat[1]), abs(plat[2]), piv_off)
-    piv_err = math.hypot(
-        piv[0] - (plat[0] + piv_off * imp[0]),
-        piv[1] - (plat[1] + piv_off * imp[1]),
-        piv[2] - (plat[2] + piv_off * imp[2]),
-    )
-    if piv_err > 1.0e-11 * piv_scale:
+    # Allow rounding in each stored coordinate independently. A large
+    # translation along one axis cannot hide a mismatch on another.
+    piv_tol = 1.0e-11 * max(1.0, piv_off)
+    if any(
+        abs((piv[j] - plat[j]) - piv_off * imp[j])
+        > piv_tol + math.ulp(plat[j]) + math.ulp(piv[j])
+        for j in range(3)
+    ):
         raise AscEmergenceStepError(f"{prefix}.pivot_lps: algebraic pivot mismatch")
 
     # Mirror check 2: angle(implant_axis_lps, asc_axis_lps) == asc_angle_deg
@@ -403,12 +404,19 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         dy = exit_pt_out[1] - piv[1]
         dz = exit_pt_out[2] - piv[2]
         s_ray = dx * asc[0] + dy * asc[1] + dz * asc[2]
-        ray_scale = max(1.0, abs(piv[0]), abs(piv[1]), abs(piv[2]), ch_len_out, abs(s_ray))
+        # Project endpoint rounding bounds onto the ray, then propagate
+        # that axial uncertainty back into each perpendicular residual.
+        coord_err = [math.ulp(piv[j]) + math.ulp(exit_pt_out[j]) for j in range(3)]
+        axial_err = sum(abs(asc[j]) * coord_err[j] for j in range(3))
         if s_ray <= 0.0:
             raise AscEmergenceStepError(f"{prefix}: exit_point_lps must lie strictly forward along +asc_axis_lps")
-        if s_ray < ch_len_out - 1.0e-6 * max(1.0, ch_len_out):
+        if s_ray < ch_len_out - 1.0e-6 * max(1.0, ch_len_out) - axial_err:
             raise AscEmergenceStepError(f"{prefix}: exit_point_lps axial distance < channel_length_mm")
-        if math.hypot(dx - s_ray * asc[0], dy - s_ray * asc[1], dz - s_ray * asc[2]) > 1.0e-11 * ray_scale:
+        ray_tol = 1.0e-11 * max(1.0, ch_len_out, abs(s_ray))
+        if any(
+            abs(delta - s_ray * asc[j]) > ray_tol + coord_err[j] + abs(asc[j]) * axial_err
+            for j, delta in enumerate((dx, dy, dz))
+        ):
             raise AscEmergenceStepError(f"{prefix}: exit_point_lps off bore centerline")
 
         if is_est and (
