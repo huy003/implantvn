@@ -1712,10 +1712,12 @@ def test_22_p3_1_p3_2_extreme_scale_overflows_review_state_and_site_result_bound
             thresholds=th,
         )
 
-    # P3-2 (a): ReviewGraph Artifact with invalid state="FAKE_STATE" rejected with zero echo!
+    # P3-2 (a): ReviewGraph Artifact with forged state="FAKE_STATE" rejected with zero echo!
     qc_ok = evaluate_cpr_distortion_qc(CprArchCurveSpec("RG_STATE", pts, (0.0, 0.0, 1.0), 10.0, 1.0), thresholds=th)
     rg_fake = ReviewGraph()
-    rg_fake.add(Artifact(id="art_bad_state", kind="arch_curve", state="FAKE_STATE"))
+    art_fake = Artifact(id="art_bad_state", kind="arch_curve", state="draft_ai")
+    rg_fake.add(art_fake)
+    object.__setattr__(art_fake, "state", "FAKE_STATE")
     with pytest.raises(CprDistortionStepError) as exc_rg:
         cpr_distortion_diagnostics(qc_ok, case_tag="RG_FAKE", review_graph=rg_fake)
     assert "FAKE_STATE" not in str(exc_rg.value)

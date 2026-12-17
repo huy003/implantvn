@@ -47,7 +47,12 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ALLOWED as _REVIEW_ALLOWED, Artifact, ReviewGraph
+from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
+    Artifact,
+    ReviewGraph,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
 
 __all__ = [
     "CprDistortionStepError",
@@ -77,6 +82,9 @@ _ORIG_MATH_COS = math.cos
 _ORIG_MATH_PI = float(math.pi)
 
 _ORIG_REVIEW_GRAPH = ReviewGraph
+_ORIG_REVIEW_GRAPH_LOG_PROP = ReviewGraph.__dict__.get("log")
+_ORIG_REVIEW_GRAPH_KEYS: FrozenSet[str] = frozenset(ReviewGraph().__dict__.keys())
+_ORIG_REVIEW_GRAPH_LEGACY_KEYS: FrozenSet[str] = frozenset({"a", "log"})
 _ORIG_ARTIFACT = Artifact
 _ORIG_REVIEW_ALLOWED_OBJ = _REVIEW_ALLOWED
 _ORIG_REVIEW_ALLOWED_STATES: FrozenSet[str] = frozenset(_REVIEW_ALLOWED.keys())
@@ -561,9 +569,11 @@ def _inspect_review_graph_readonly(review_graph: Optional[Any]) -> int:
         desc = cls_dict.get("__dict__")
         if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
             raise CprDistortionStepError("review_graph: INVALID_DESCRIPTOR")
-        for attr in ("a", "log"):
+        for attr in ("a", "log", "_log_entries"):
             if attr in cls_dict:
                 attr_obj = cls_dict[attr]
+                if attr == "log" and base is _ORIG_REVIEW_GRAPH and attr_obj is _ORIG_REVIEW_GRAPH_LOG_PROP:
+                    continue
                 if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
                     raise CprDistortionStepError("review_graph: INVALID_DESCRIPTOR")
 
@@ -575,12 +585,12 @@ def _inspect_review_graph_readonly(review_graph: Optional[Any]) -> int:
     if type(raw_rg) is not dict:
         raise CprDistortionStepError("review_graph: INVALID_DICT")
     rg_keys = list(raw_rg.keys())
-    if not all(type(k) is str for k in rg_keys) or set(rg_keys) != {"a", "log"}:
+    if not all(type(k) is str for k in rg_keys) or set(rg_keys) not in (_ORIG_REVIEW_GRAPH_KEYS, _ORIG_REVIEW_GRAPH_LEGACY_KEYS):
         raise CprDistortionStepError("review_graph: INVALID_DICT_KEYS")
 
     raw_a = raw_rg["a"]
-    raw_log = raw_rg["log"]
-    if type(raw_a) is not dict or type(raw_log) is not list:
+    raw_log = raw_rg["_log_entries"] if "_log_entries" in raw_rg else raw_rg["log"]
+    if type(raw_a) is not dict or type(raw_log) not in (list, _ORIG_AUDIT_LOG_LIST):
         raise CprDistortionStepError("review_graph: INVALID_INTERNAL_CONTAINERS")
 
     for idx, (aid, art) in enumerate(raw_a.items()):
