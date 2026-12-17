@@ -2403,6 +2403,115 @@ def _make_obstructed_sleeve_result(bom: Dict[str, Any]) -> SleeveBoreMatchResult
     )
 
 
+def _slice_encloses_axis(
+    faces: np.ndarray, vx: np.ndarray, vy: np.ndarray, vz: np.ndarray, z: float
+) -> bool:
+    """Test each closed section loop separately. Inner and outer windings would cancel together."""
+    # Between vertex events each triangle joins two crossing edges. Index the
+    # section by those mesh edges so shared endpoints need no spatial tolerance.
+    links = {}
+    for a, b, c in faces.tolist():
+        start = end = None
+        for i, j in ((a, b), (b, c), (c, a)):
+            if vz[i] < z < vz[j]:
+                start = (i, j)
+            elif vz[j] < z < vz[i]:
+                end = (j, i)
+        if start is None or end is None or start in links:
+            raise GuideExportPackageError("Invalid bore section crossing")
+        links[start] = end
+
+    def point(edge: Tuple[int, int]) -> Tuple[float, float]:
+        i, j = edge
+        t = (z - vz[i]) / (vz[j] - vz[i])
+        return vx[i] + t * (vx[j] - vx[i]), vy[i] + t * (vy[j] - vy[i])
+
+    while links:
+        first = edge = next(iter(links))
+        x, y = point(edge)
+        inside = False
+        while True:
+            edge = links.pop(edge, None)
+            if edge is None:
+                raise GuideExportPackageError("Incomplete bore section loop")
+            nx, ny = point(edge)
+            # Odd parity on the positive x ray means the loop contains the axis.
+            if (y > 0.0) != (ny > 0.0) and (x * ny - nx * y > 0.0) == (ny > y):
+                inside = not inside
+            if edge == first:
+                break
+            x, y = nx, ny
+        if inside:
+            return True
+    return False
+
+
+def _continuous_exit_depth(
+    faces: np.ndarray, vx: np.ndarray, vy: np.ndarray, depth: np.ndarray,
+    margin: float, z_tol: float,
+) -> float:
+    """Keep the local clearance margin and extend it through the enclosing shell to first open air."""
+    bounds = depth[faces]
+    far = bounds.max(axis=1)
+    limit = float(far.max())
+    if limit <= margin:
+        return margin
+    exterior = far > 0.0
+    faces = faces[exterior]
+    near = bounds[exterior].min(axis=1)
+    far = far[exterior]
+    intervals, _ = _build_z_event_intervals(depth[_np_unique(faces)], 0.0, limit, z_tol)
+    # With the centerline already verified clear, a loop cannot start or
+    # stop enclosing the axis between consecutive axial vertex events.
+    enter = _np_argsort(near).tolist()
+    leave = _np_argsort(far).tolist()
+    i = j = 0
+    active: set = set()
+    reached = 0.0
+    for mid, _, clip_hi, _ in intervals:
+        while i < len(enter) and near[enter[i]] < mid:
+            active.add(enter[i])
+            i += 1
+        while j < len(leave) and far[leave[j]] <= mid:
+            active.discard(leave[j])
+            j += 1
+        if not active or not _slice_encloses_axis(faces[list(active)], vx, vy, depth, mid):
+            return max(margin, reached)
+        reached = clip_hi
+    return limit
+
+
+def _quantized_rim_wall_faces(
+    wall: FrozenSet[int], candidates: np.ndarray, faces: np.ndarray,
+    vx: np.ndarray, vy: np.ndarray, fn_nx: np.ndarray, fn_ny: np.ndarray,
+) -> FrozenSet[int]:
+    """Follow inward wall triangles across shared edges into the rounded rim bands."""
+    def edges(fi: int):
+        a, b, c = faces[fi].tolist()
+        for i, j in ((a, b), (b, c), (c, a)):
+            yield (i, j) if i < j else (j, i)
+
+    by_edge: Dict[Tuple[int, int], List[int]] = {}
+    for fi in candidates.tolist():
+        if fi in wall:
+            continue
+        tri = faces[fi]
+        if fn_nx[fi] * vx[tri].mean() + fn_ny[fi] * vy[tri].mean() >= 0.0:
+            continue
+        for edge in edges(fi):
+            by_edge.setdefault(edge, []).append(fi)
+
+    found = set(wall)
+    pending = list(wall)
+    while pending and by_edge:
+        for edge in edges(pending.pop()):
+            for fi in by_edge.pop(edge, ()):
+                if fi not in found:
+                    found.add(fi)
+                    pending.append(fi)
+    return frozenset(found)
+
+
 def _evaluate_sleeve_bore(
     bom: Dict[str, Any],
     *,
@@ -2416,6 +2525,7 @@ def _evaluate_sleeve_bore(
     max_bore_err_thr: float,
     rim_tol_override: float = 0.0,
     extra_wall_fids: Optional[FrozenSet[int]] = None,
+    source_axial_span: Optional[np.ndarray] = None,
 ) -> Tuple[SleeveBoreMatchResult, FrozenSet[int], Optional[int]]:
     """Continuous full-length coaxial sleeve-bore openness, enclosure & radial match check (SE(3) 1000 mm invariant).
 
@@ -2424,7 +2534,7 @@ def _evaluate_sleeve_bore(
     2. Continuous 360-degree single-component enclosure across EVERY vertex-free axial interval between mesh events.
     3. Exact continuous triangle-to-axis radial extrema over all visible bore wall faces (including sloped/beveled faces).
     4. Unbounded-radius concentric detached-component rejection across full component axial overlap (SO(2)/SE(3) invariant).
-    5. Two-zone 3D cylinder clearance: strict interior ``r_min_val - clear_tol`` + local exterior approach/exit
+    5. Two-zone 3D cylinder clearance: strict interior ``r_min_val - clear_tol`` + approach/exit through the enclosing wall
        allowable bore envelope ``min(r_min_val, exp_r - max_bore_err_thr) - clear_tol``.
     """
     sid = bom["site_id"]
@@ -2606,9 +2716,19 @@ def _evaluate_sleeve_bore(
                 wall_z_max = z_hi_p
 
     if extra_wall_fids:
+        if rim_tol > 0.0 and source_axial_span is not None:
+            # A flare outside the source slab can enter it after rounding and
+            # never meet the trimmed coverage sweep. Exclude flat source caps
+            # whose apparent axial span comes solely from rounding.
+            rim_faces = (
+                (fz_max > 0.0) & (fz_min < seg_len)
+                & ((fz_min < z_check_lo) | (fz_max > z_check_hi))
+                & (source_axial_span > z_tol)
+            )
+            extra_wall_fids = _quantized_rim_wall_faces(
+                extra_wall_fids, _np_flatnonzero(rim_faces), f_weld, vx, vy, fn_nx, fn_ny,
+            )
         for fi in extra_wall_fids:
-            if fi in face_r_min:
-                continue
             i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
             tri_pts = [
                 (float(vx[i0]), float(vy[i0]), float(vz[i0])),
@@ -2734,14 +2854,14 @@ def _evaluate_sleeve_bore(
     # 5. Two-zone 3D cylinder clearance check against ANY intruding face (100% SE(3) invariant):
     #    (a) Interior [z1_lo, z1_hi] strictly enforces r_min_val - clear_tol (catches diaphragms,
     #        oblique piercing rods, and off-axis pins even under loose bore-radius tolerances).
-    #    (b) Local exterior approach/exit [-ext_margin, seg_len + ext_margin] enforces the allowable
+    #    (b) Local approach/exit and any continuous tunnel beyond it enforce the allowable
     #        bore clearance envelope min(r_min_val, exp_r - max_bore_err_thr) - clear_tol so valid
     #        unstructured/marching-cubes/tapered through-bores pass while flush/blind/pinhole floors
     #        fail and distant cross-arch anatomy is not spuriously intersected.
     clear_tol = 1e-5 * max(1.0, r_min_val)
     r_clear_in = r_min_val - clear_tol
-    z1_lo = max(z_tol, rim_tol)
-    z1_hi = seg_len - max(z_tol, rim_tol)
+    z1_lo = z_tol
+    z1_hi = seg_len - z_tol
     if r_clear_in > 0.0 and z1_hi > z1_lo:
         in_z1 = (fz_max >= z1_lo) & (fz_min <= z1_hi)
         in_xy1 = (
@@ -2775,6 +2895,13 @@ def _evaluate_sleeve_bore(
     z2_lo = -ext_margin
     z2_hi = seg_len + ext_margin
     if r_clear_ext > 0.0:
+        if (is_watertight and comp_labels is not None and bore_cid is not None
+                and (bore_z_lo < z2_lo or bore_z_hi > z2_hi)):
+            shell = f_weld[bore_comp_mask]
+            if bore_z_lo < z2_lo:
+                z2_lo = -_continuous_exit_depth(shell, vx, vy, -vz, ext_margin, z_tol)
+            if bore_z_hi > z2_hi:
+                z2_hi = seg_len + _continuous_exit_depth(shell, vx, vy, vz - seg_len, ext_margin, z_tol)
         in_z2 = (fz_max >= z2_lo) & (fz_min <= z2_hi)
         in_xy2 = (
             (fx.max(axis=1) >= -r_clear_ext)
@@ -3112,6 +3239,7 @@ def evaluate_guide_export_package_qc(
                     for idx in recheck_idxs:
                         rim_tol_f32 = 0.0
                         extra_wf32: Optional[FrozenSet[int]] = None
+                        source_span = None
                         if valid_f_orig is not None and idx < len(raw_matches_out):
                             w_fids64 = raw_matches_out[idx][1]
                             if w_fids64:
@@ -3134,6 +3262,8 @@ def evaluate_guide_export_package_qc(
                                 z_tol32 = 1e-9 * max(1.0, seg_len32)
                                 if max_wall_dz > z_tol32:
                                     rim_tol_f32 = min(0.001 * seg_len32, max_wall_dz + z_tol32)
+                                    source_z = (v_weld @ u_v32)[f_weld[valid32_f]]
+                                    source_span = source_z.max(axis=1) - source_z.min(axis=1)
                         res32, _, _ = _evaluate_sleeve_bore(
                             bom_dicts[idx],
                             v_weld=v32_wc,
@@ -3146,6 +3276,7 @@ def evaluate_guide_export_package_qc(
                             max_bore_err_thr=max_br_thr,
                             rim_tol_override=rim_tol_f32,
                             extra_wall_fids=extra_wf32,
+                            source_axial_span=source_span,
                         )
                         if (not res32.bore_open_and_unobstructed) or (not res32.bore_radius_within_tolerance):
                             f32_safe = False

@@ -2445,3 +2445,64 @@ def test_35_r4_p2_1_unconditional_f4_recheck_sloped_rim_and_clearance_crossings(
     assert q_cl_f32.status == "FAIL"
     assert q_cl_f32.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
     assert guide_export_package_diagnostics(q_cl_f32)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("shift, d, reverse", [
+    (0.0, 6.05, False), (1000.0, 6.05, False), (5000.0, 6.05, False), (5000.0, 14.05, True),
+])
+def test_36_r5_continuous_exit_pinhole_vs_disconnected_cross_arch(shift, d, reverse):
+    v, f = _make_layered_bore_mesh([-d - 0.30, -d - 0.05, -d, 0.0, 6.0], peak=2.5)
+    inner = (v[:, 2] < -d) & (np.linalg.norm(v[:, :2], axis=1) < 3.0)
+    pinhole = v.copy()
+    pinhole[inner, :2] *= 0.05 / 2.5
+    R = _rodrigues((2.0, -3.0, 1.0), 0.813) if shift else np.eye(3)
+    t = np.array([shift, -shift, shift])
+    bom = _default_bom_entry(
+        entry_lps=_se3_vec((0.0, 0.0, 0.0 if reverse else 6.0), R, t),
+        exit_lps=_se3_vec((0.0, 0.0, 6.0 if reverse else 0.0), R, t),
+    )
+
+    def check(vertices, faces):
+        qc = evaluate_guide_export_package_qc(
+            _se3_pts(vertices, R, t), faces, embossed_label=_default_label(), sleeve_bom=[bom],
+            thresholds=_default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0),
+        )
+        assert qc.is_watertight_manifold and qc.n_self_intersections == 0
+        assert guide_export_package_diagnostics(qc)["status"] == qc.status
+        return qc
+
+    blocked = check(pinhole, f)
+    assert blocked.status == "FAIL"
+    assert blocked.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+    assert blocked.n_open_matched_sleeves == 0
+
+    # Same long tunnel, now open, with an off-axis obstruction beyond the free gap.
+    clear = check(*_merge_meshes([(v, f), _make_box_mesh(1.5, 5.0, -1.0, 1.0, -22.0, -18.0)]))
+    assert clear.status == "PASS" and clear.n_open_matched_sleeves == 1
+    assert clear.max_bore_radius_error_mm == pytest.approx(2.5 * (1.0 - math.cos(math.pi / 32)), abs=1e-10)
+
+
+@pytest.mark.parametrize("radius, safe", [(2.65, False), (2.62, True)])
+def test_37_r5_float32_flare_enters_sleeve_inside_rim_allowance(radius, safe):
+    v, f = _make_tapered_exit_through_bore(radius)
+    z = 5000.0003
+    v[v[:, 2] < 0.0, 2] *= 0.0005
+    v[:, 2] += z
+    bom = _default_bom_entry(entry_lps=(0.0, 0.0, z + 6.0), exit_lps=(0.0, 0.0, z))
+
+    def check(vertices):
+        qc = evaluate_guide_export_package_qc(
+            vertices, f, embossed_label=_default_label(), sleeve_bom=[bom],
+            thresholds=_default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0),
+        )
+        assert qc.is_watertight_manifold and qc.n_self_intersections == 0
+        assert qc.status == guide_export_package_diagnostics(qc)["status"] == ("PASS" if safe else "FAIL")
+        return qc
+
+    rounded = check(v.astype("<f4").astype(np.float64))
+    assert rounded.failure_reasons == (() if safe else ("SLEEVE_BORE_RADIUS_MISMATCH",))
+    assert rounded.max_bore_radius_error_mm == pytest.approx(0.04627208 if safe else 0.05784006, abs=1e-7)
+    source = check(v)
+    assert source.stl_float32_safe is safe
+    assert source.failure_reasons == (() if safe else ("STL_FLOAT32_QUANTIZATION_DEGRADATION",))
+    assert source.max_bore_radius_error_mm == pytest.approx(2.5 * (1.0 - math.cos(math.pi / 64)), abs=1e-10)
