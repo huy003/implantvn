@@ -25,6 +25,8 @@ if str(REPO_ROOT) not in sys.path:
 if str(SLICER_ROOT) not in sys.path:
     sys.path.insert(0, str(SLICER_ROOT))
 
+from ivn import frames
+import ivn.guide_sterilization_qc as sterilization
 import ivn.phi_f06_guard as pfg
 from ivn.guide_sterilization_qc import (
     GUIDE_STERILIZATION_FAILURE_REASONS,
@@ -678,6 +680,8 @@ def test_09_phi_dicom_f06_zero_echo_and_clean_vietnamese_allowlist() -> None:
         "thu_nghiem_1",
         "chu_vi_1",
         "adobe",
+        "khu_1", "thu_2", "phu_1", "nhu_1",
+        "khu1", "thu2", "phu1", "nhu1", "ARCH-U1", "exam_123",
     ]
     for cid in clean_allowlist:
         qc_ok = evaluate_guide_sterilization_qc(
@@ -690,6 +694,8 @@ def test_09_phi_dicom_f06_zero_echo_and_clean_vietnamese_allowlist() -> None:
         assert qc_ok.status == "PASS" and qc_ok.site_id == cid
         diag = guide_sterilization_diagnostics([qc_ok], case_tag=cid)
         assert diag["overall_status"] == "PASS" and diag["case_tag"] == cid and diag["phi_free"] is True
+        row = diag["sites"][0]
+        assert row["resin_code"] == row["cycle_id"] == row["site_id"] == row["case_id"] == cid
         json.dumps(diag, allow_nan=False)
 
 
@@ -997,8 +1003,14 @@ def test_16_exact_review_graph_storage_and_descriptors(monkeypatch):
     assert g.log is log and log._owner is g and not g.a and not g._events
 
 
-@pytest.mark.parametrize("label", ["sitehu", "sitehu850", "sitehu_850", "resin-sitehu850",
-                                   *[f"d{i}bone" for i in range(1, 6)]])
+@pytest.mark.parametrize("label", [
+    "sitehu", "sitehu850", "sitehu_850", "resin-sitehu850", *[f"d{i}bone" for i in range(1, 6)],
+    "casehu", "casehu850", "guidehu", "guidehu850", "resinhu", "resinhu850",
+    "toothhu850", "sleevehu850", "cyclehu850", "jawhu850", "zonehu850",
+    "guidegv", "ridgegv-123", "CaseHu850", "ＡＢＣｈｕ850",
+    "00020003", "(3006, A0f3)", "0X3006 : 0X00AF", "0002_0x0003",
+    *[f"0x00{group}|0x00ab" for group in ("02", "08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")],
+])
 def test_17_glued_f06_zero_echo_in_every_identifier(label, monkeypatch):
     qc = _passing_qc()
     for build in (lambda: _autoclave_resin(resin_code=label), lambda: _default_cycle(cycle_id=label),
@@ -1063,3 +1075,159 @@ def test_19_unsupported_containers_never_iterated():
                 _default_geom(**kw)
             assert "x.a.m_850" not in str(err.value)
     assert not touched
+
+
+def test_20_review_graph_rejects_deleted_and_shadowed_class_members(monkeypatch):
+    graph = ReviewGraph()
+    graph.add(Artifact(id="seg", kind="segmentation"))
+    qc = _passing_qc()
+    log_type = type(graph.log)
+    for cls, name in ((log_type, "__delitem__"), (ReviewGraph, "_topology_ok")):
+        with monkeypatch.context() as patch:
+            patch.delattr(cls, name)
+            with pytest.raises(GuideSterilizationStepError):
+                guide_sterilization_diagnostics([qc], review_graph=graph)
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, None)
+            with pytest.raises(GuideSterilizationStepError):
+                guide_sterilization_diagnostics([qc], review_graph=graph)
+    for cls, name in ((log_type, "_owner"), (log_type, "__iter__"), (ReviewGraph, "extra")):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, None, raising=False)
+            with pytest.raises(GuideSterilizationStepError):
+                guide_sterilization_diagnostics([qc], review_graph=graph)
+    assert guide_sterilization_diagnostics([qc], review_graph=graph)["passed"]
+
+
+def test_21_review_graph_raw_log_metadata_and_artifact_identity():
+    qc = _passing_qc()
+
+    def populated_graph():
+        graph = ReviewGraph()
+        graph.add(Artifact(id="seg", kind="segmentation"))
+        return graph
+
+    def reject(graph):
+        with pytest.raises(GuideSterilizationStepError):
+            guide_sterilization_diagnostics([qc], review_graph=graph)
+
+    graph = populated_graph()
+    graph.new_version("seg", by="system", state="draft_ai")
+    assert guide_sterilization_diagnostics([qc], review_graph=copy.deepcopy(graph))["passed"]
+
+    for key, bad in (
+        ("_artifact_specs", None), ("_artifact_specs", {}), ("_artifact_specs", {"seg": None}),
+        ("_chain_bindings", None), ("_chain_bindings", {"seg": {}}),
+        ("_chain_bindings", {(("seg", True),): {}}), ("_chain_bindings", {(("seg", 1),): None}),
+        ("_retired_decision_seals", None), ("_retired_decision_seals", {1}),
+        ("_version_bump_ns", None), ("_version_bump_ns", {_EvilStr("seg"): 1}),
+        ("_version_bump_ns", {"seg": True}), ("_graph_nonce", 123), ("_graph_nonce", ""),
+        ("_graph_nonce", "f" * 31), ("_graph_nonce", "g" * 32), ("_graph_nonce", _EvilStr("f" * 32)),
+        ("a", {"seg": "not_artifact"}), ("a", {"seg": Artifact(id="other", kind="segmentation")}),
+    ):
+        graph = populated_graph()
+        vars(graph)[key] = bad
+        reject(graph)
+
+    for field, bad in (("id", _EvilStr("seg")), ("kind", "other"), ("version", True), ("state", None)):
+        graph = populated_graph()
+        vars(graph.a["seg"])[field] = bad
+        reject(graph)
+
+    graph = populated_graph()
+    vars(graph.log)["extra"] = "x"
+    reject(graph)
+    graph = populated_graph()
+    graph.log.__dict__ = {_EvilStr("_owner"): graph}
+    reject(graph)
+    graph = populated_graph()
+    list.append(graph.log, {"t": "forged"})
+    reject(graph)
+    for field in ("_log_entries", "_events"):
+        for item in (None, {_EvilStr("t"): "forged"}):
+            graph = populated_graph()
+            list.__setitem__(vars(graph)[field], 0, item)
+            reject(graph)
+
+
+def test_22_identifier_patterns_remain_bound_on_ingress_and_export(monkeypatch):
+    qc = _passing_qc()
+    monkeypatch.setattr(sterilization, "_STERILIZATION_ID_MARKER", None)
+    monkeypatch.setattr(sterilization, "_STERILIZATION_COMPOUND_MARKER", None)
+    for marker in ("0x0002|0x0003", "jawhu_850"):
+        with pytest.raises(GuideSterilizationQCError) as ingress:
+            _default_cycle(cycle_id=marker)
+        with pytest.raises(GuideSterilizationStepError) as export:
+            guide_sterilization_diagnostics([qc], case_tag=marker)
+        assert marker not in str(ingress.value) and marker not in str(export.value)
+
+
+def _posed_pair(endpoint, rotation, shift):
+    pose = np.eye(4)
+    pose[:3, :3] = rotation
+    pose[:3, 3] = shift * rotation[:, 1]
+    frames.assert_rigid(pose)
+    return _default_geom(
+        sleeve_points_lps=frames.apply(pose, [(0., 0., 0.), endpoint]),
+        build_up_axis_lps=rotation[:, 2],
+    )
+
+
+@pytest.mark.parametrize("span", range(10, 71, 10))
+def test_23_exact_arch_boundary_is_pose_independent(span, monkeypatch):
+    resin = _autoclave_resin(linear_thermal_warpage_pct_xy=0.14)
+    cycle = _default_cycle()
+    # Use exact integer arithmetic before rounding the decimal limit, e.g. 0.056 at 40 mm.
+    limit = span * 14 / 10000
+    thresholds = _default_thr(max_arch_span_drift_mm=limit)
+    _disable_validators(monkeypatch)
+    rot = _random_so3(15800 + span)
+    for rotation, shift in ((np.eye(3), 0.), (rot, 0.), (rot, 1000.)):
+        geom = _posed_pair((span, 0., 0.), rotation, shift)
+        qc = evaluate_guide_sterilization_qc(resin, cycle, geom, thresholds=thresholds)
+        assert qc.max_arch_span_drift_mm == pytest.approx(limit, rel=0., abs=1e-14)
+        assert qc.passed and qc.failure_reasons == ()
+        assert guide_sterilization_diagnostics([qc])["passed"]
+        tighter = _default_thr(max_arch_span_drift_mm=limit - 2e-9)
+        fail = evaluate_guide_sterilization_qc(resin, cycle, geom, thresholds=tighter)
+        assert fail.failure_reasons == ("ARCH_SPAN_WARPAGE_EXCEEDED",)
+        assert not guide_sterilization_diagnostics([fail])["passed"]
+
+
+@pytest.mark.parametrize("axial", [True, False])
+def test_24_zero_budget_extreme_strain_up_to_million_mm(axial, monkeypatch):
+    resin = _autoclave_resin(
+        linear_thermal_warpage_pct_xy=100. if axial else 0.,
+        linear_thermal_warpage_pct_z=0. if axial else 100.,
+        max_certified_cycles=100000,
+    )
+    cycle = _default_cycle(planned_cycles=100000)
+    thresholds = _default_thr(max_arch_span_drift_mm=0., max_sleeve_bore_drift_mm=500000.)
+    _disable_validators(monkeypatch)
+    for seed in range(15800, 15804):
+        rot = _random_so3(seed)
+        for shift in (1e4, 1e5, 1e6):
+            for offset in (0., 1e-9):
+                endpoint = (offset, 0., 40.) if axial else (40., 0., offset)
+                geom = _posed_pair(endpoint, rot, shift)
+                qc = evaluate_guide_sterilization_qc(resin, cycle, geom, thresholds=thresholds)
+                assert (qc.max_arch_span_drift_mm == 0.) == (offset == 0.)
+                assert qc.failure_reasons == (("ARCH_SPAN_WARPAGE_EXCEEDED",) if offset else ())
+                assert guide_sterilization_diagnostics([qc])["passed"] == (offset == 0.)
+
+
+def test_25_zero_certified_exposure_rejects_even_sub_tolerance_duration(monkeypatch):
+    cycle = _default_cycle(exposure_min=5e-10)
+    geom, thresholds = _default_geom(), _default_thr()
+    resin = _autoclave_resin(max_certified_exposure_min=0.)
+    qc = evaluate_guide_sterilization_qc(resin, cycle, geom, thresholds=thresholds)
+    assert not qc.passed and qc.failure_reasons == ("STERILIZATION_EXPOSURE_EXCEEDED",)
+    _disable_validators(monkeypatch)
+    diag = guide_sterilization_diagnostics([qc])
+    assert not diag["passed"] and diag["blocking_reasons"] == list(qc.failure_reasons)
+    allowed = _autoclave_resin(max_certified_exposure_min=cycle.exposure_min)
+    forged = evaluate_guide_sterilization_qc(allowed, cycle, geom, thresholds=thresholds)
+    assert forged.passed and guide_sterilization_diagnostics([forged])["passed"]
+    object.__setattr__(forged, "resin_profile", resin)
+    with pytest.raises(GuideSterilizationStepError, match="independent algebraic cross-check"):
+        guide_sterilization_diagnostics([forged])
