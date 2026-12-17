@@ -148,27 +148,57 @@ def _btol(thr: float) -> float:
     return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
 
 
-def _guard_id(value: object, field_name: str) -> str:
-    if type(value) is not str:
-        raise GuidePrintSupportQCError(f"{field_name}: EXPECTED_EXACT_STR")
-    try:
-        clean = _VALIDATE_CLEAN_ID(
-            value,
-            field_name=field_name,
-            ascii_only=False,
-            max_len=128,
-            allow_iso_utc=False,
-        )
-    except _PHI_GUARD_ERROR as exc:
-        code = "INVALID_IDENTIFIER"
-        if type(exc) is _PHI_GUARD_ERROR and len(exc.args) == 1 and type(exc.args[0]) is str:
-            if exc.args[0].endswith(": FORBIDDEN_UNICODE_CATEGORY"):
-                code = "FORBIDDEN_UNICODE_CATEGORY"
-        raise GuidePrintSupportQCError(f"{field_name}: {code}") from None
-    compact = "".join(c for c in _canon_id_key(clean) if c.isalnum())
-    if "sitehu" in compact or re.search(r"d[1-5]bone", compact):
-        raise GuidePrintSupportQCError(f"{field_name}: FORBIDDEN_LABEL")
-    return clean
+_DICOM_TAG_PATTERN = re.compile(
+    r"\((?:0x)?[0-9a-f]{4},(?:0x)?[0-9a-f]{4}\)"
+    r"|(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}"
+)
+_GLUED_HU_PATTERN = re.compile(
+    r"(?-i:(?<![A-Za-z])(?!(?:[CcKkNnPpTt]|[Aa]rc)hu(?![a-z]))"
+    r"[A-Za-z][a-z]+(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+)
+_COMPACT_DENSITY_PATTERN = re.compile(r"sitehu|d[1-5]bone")
+
+
+def _build_id_guard(
+    *,
+    _validate=_VALIDATE_CLEAN_ID,
+    _phi_err=_PHI_GUARD_ERROR,
+    _qc_err=GuidePrintSupportQCError,
+    _norm=_NORMALIZE_UNICODE,
+    _dicom_search=_DICOM_TAG_PATTERN.search,
+    _hu_search=_GLUED_HU_PATTERN.search,
+    _compact_search=_COMPACT_DENSITY_PATTERN.search,
+):
+    def _guard_id_impl(value: object, field_name: str) -> str:
+        if type(value) is not str:
+            raise _qc_err(f"{field_name}: EXPECTED_EXACT_STR")
+        try:
+            clean = _validate(
+                value,
+                field_name=field_name,
+                ascii_only=False,
+                max_len=128,
+                allow_iso_utc=False,
+            )
+        except _phi_err as exc:
+            code = "INVALID_IDENTIFIER"
+            if type(exc) is _phi_err and len(exc.args) == 1 and type(exc.args[0]) is str:
+                if exc.args[0].endswith(": FORBIDDEN_UNICODE_CATEGORY"):
+                    code = "FORBIDDEN_UNICODE_CATEGORY"
+            raise _qc_err(f"{field_name}: {code}") from None
+        nfkc = _norm("NFKC", clean)
+        folded = nfkc.casefold()
+        if _dicom_search("".join(folded.split())):
+            raise _qc_err(f"{field_name}: PHI_MARKER_DETECTED")
+        compact = "".join(c for c in folded if c.isalnum())
+        if _hu_search(nfkc) or _hu_search(folded) or _compact_search(compact):
+            raise _qc_err(f"{field_name}: FORBIDDEN_LABEL")
+        return clean
+
+    return _guard_id_impl
+
+
+_guard_id = _build_id_guard()
 
 
 def _canon_id_key(clean_id: str) -> str:
@@ -1774,13 +1804,39 @@ def _detect_overhangs_and_islands(
         v_arr = np.asarray(vids, dtype=np.int64)
         z_basin = float(np.min(z_v[v_arr]))
         # A raised rim blocks drainage when a local minimum of the surface
-        # faces upward into free space. A level path to a drain would join
-        # this component to a lower edge and exclude it from min_lvl_ids.
+        # faces upward into free space (solid below, air above). A level path
+        # to a drain joins this component to a lower edge and excludes it from
+        # min_lvl_ids. Distinguish upward-facing cavity floors from incident
+        # inward-leaning ("bottleneck") walls, and probe strictly below sharp
+        # mixed-normal minima via generalized winding number.
         incident = {fid for vid in vids for fid in vert_to_faces[vid]}
+        flat_faces = [fid for fid in incident if np.all(lvl_labels[faces[fid]] == lid)]
         down_faces = {fid for fid in incident if dot_down[fid] > 1e-9}
-        if not down_faces:
+        is_cup_basin = False
+        if flat_faces:
+            if any(dot_down[fid] < -1e-9 for fid in flat_faces):
+                is_cup_basin = True
+        elif not down_faces:
             if any(dot_down[fid] < -1e-9 for fid in incident):
-                cup_detected = True
+                is_cup_basin = True
+        elif any(dot_down[fid] < -1e-9 for fid in incident):
+            v0 = int(v_arr[int(np.argmin(z_v[v_arr]))])
+            p0 = v_rel[v0]
+            non_inc = np.ones(n_f, dtype=bool)
+            non_inc[vert_to_faces[v0]] = False
+            if np.any(non_inc):
+                other_f = faces[non_inc]
+                d_other = float(np.min(_point_to_triangles_dist_vec(p0, *v_rel[other_f.T])))
+                delta = 0.25 * d_other
+            else:
+                delta = 0.25 * max(1.0, scale)
+            if delta > 0.0:
+                probe = (p0 - delta * up)[None, :]
+                is_cup_basin = bool(_generalized_winding_numbers(probe, v_rel, faces)[0] > 0.5)
+        if is_cup_basin:
+            cup_detected = True
+            continue
+        if not down_faces:
             continue
         if abs(z_basin) <= _PLATE_CONTACT_TOL_MM:
             continue
@@ -1799,7 +1855,7 @@ def _detect_overhangs_and_islands(
         # Contact must reach this particular minimum (point, ridge or
         # flat patch). Nearby tips on a different island do not anchor it.
         edges = eq_e[lvl_labels[eq_e[:, 0]] == lid]
-        flat = [fid for fid in down_faces if np.all(lvl_labels[faces[fid]] == lid)]
+        flat = [fid for fid in flat_faces if fid in down_faces]
         is_supported = False
         for tip, radius in zip(support_tips_rel, tip_radii):
             limit = radius + _PLATE_CONTACT_TOL_MM
