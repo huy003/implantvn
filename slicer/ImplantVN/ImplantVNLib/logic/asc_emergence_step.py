@@ -15,6 +15,7 @@ import unicodedata
 from dataclasses import fields as _dc_fields
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
+from ivn import review as _review
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
     validate_clean_identifier,
@@ -36,6 +37,46 @@ class AscEmergenceStepError(ValueError):
 
 class AscStepPhiF06Error(AscEmergenceStepError, PhiF06GuardError):
     """Zero-echo PHI / DICOM / F06 / strict-dataclass guard violation in chairside ASC step."""
+
+
+_REVIEW_GRAPH = _review.ReviewGraph
+_AUDIT_LOG = _review._AuditLogList
+_LOG_PROPERTY = _REVIEW_GRAPH.__dict__.get("log")
+_GRAPH_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+
+
+def _validate_review_graph(graph: Any) -> None:
+    """Check the V2-138 storage directly, without calling a log descriptor or mutating the graph."""
+    if (
+        type(graph) is not _REVIEW_GRAPH
+        or vars(_review).get("ReviewGraph") is not _REVIEW_GRAPH
+        or vars(_review).get("_AuditLogList") is not _AUDIT_LOG
+        or type(_LOG_PROPERTY) is not property
+        or _REVIEW_GRAPH.__dict__.get("log") is not _LOG_PROPERTY
+    ):
+        raise AscEmergenceStepError("review_graph: invalid ReviewGraph type or log descriptor")
+    state = vars(graph)
+    if type(state) is not dict or any(type(k) is not str for k in state) or state.keys() != _GRAPH_FIELDS:
+        raise AscEmergenceStepError("review_graph: invalid ReviewGraph fields")
+    for key in ("a", "_artifact_specs", "_version_bump_ns"):
+        mapping = state[key]
+        if type(mapping) is not dict or any(type(k) is not str for k in mapping):
+            raise AscEmergenceStepError("review_graph: invalid ReviewGraph mapping")
+    log = state["_log_entries"]
+    if (
+        type(log) is not _AUDIT_LOG
+        or type(vars(log)) is not dict
+        or any(type(k) is not str for k in vars(log))
+        or vars(log).get("_owner") is not graph
+        or type(state["_events"]) is not list
+        or type(state["_chain_bindings"]) is not dict
+        or type(state["_retired_decision_seals"]) is not set
+        or type(state["_graph_nonce"]) is not str
+    ):
+        raise AscEmergenceStepError("review_graph: invalid ReviewGraph storage")
 
 
 _MAX_SITES = 64
@@ -485,10 +526,7 @@ def asc_emergence_diagnostics(
     clean_tag = _clean_tag_str(case_tag, "case_tag")
 
     if review_graph is not None:
-        from ivn.review import ReviewGraph
-
-        if type(review_graph) is not ReviewGraph:
-            raise AscEmergenceStepError("review_graph: must be an exact ReviewGraph instance or None")
+        _validate_review_graph(review_graph)
 
     if type(qc_results) not in (list, tuple):
         raise AscEmergenceStepError("qc_results: must be an exact list or tuple of AscEmergenceQC")

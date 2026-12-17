@@ -2192,3 +2192,118 @@ def test_20_aperture_meets_polygon_side_before_vertices_and_survives_retriangula
                 qc = evaluate_asc_emergence_qc(site, v, f, thresholds=_default_thresholds())
                 assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-12, rel=0)
                 assert qc.status == ("PASS" if expected >= 0.8 else "FAIL")
+
+
+@pytest.mark.parametrize("posed", [False, True], ids=["identity", "rigid-1000mm"])
+def test_21_perturbed_tapers_and_intact_barrel_vaults(posed: bool) -> None:
+    rotation = _random_so3(13205) if posed else np.eye(3)
+    shift = np.array([600.0, 0.0, -800.0]) if posed else np.zeros(3)
+    site = _default_site_spec(
+        platform_lps=tuple(shift.tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0,
+        is_esthetic_zone=False,
+    )
+
+    def check(v: np.ndarray, f: np.ndarray, angle: float, expected: float) -> None:
+        qc = evaluate_asc_emergence_qc(
+            dataclasses.replace(site, asc_angle_deg=angle), v @ rotation.T + shift, f,
+            thresholds=_default_thresholds(),
+        )
+        assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0)
+        assert qc.status == ("PASS" if expected >= 0.8 else "FAIL")
+        assert qc.failure_reasons == (() if expected >= 0.8 else ("RESTORATIVE_WALL_TOO_THIN",))
+
+    for rise in (1e-5, 1e-3):
+        for n in (6, 48):
+            for top in (0.5, 1.2, 2.2):
+                vertices, faces = _make_tapered_frustum_mesh(z_mid=9.06, n_theta=n, r_top=top)
+                vertices[-1, 2] += rise
+                check(vertices, faces, 0.0, max(0.0, top * math.cos(math.pi / n) - 1.0))
+
+    n = 6
+    vertices, faces = _make_tapered_frustum_mesh(z_mid=9.20, n_theta=n)
+    outer = [row for row in faces.tolist() if 3 * n + 1 not in row]
+    outer.extend([2 * n, 2 * n + i, 2 * n + i + 1] for i in range(1, n - 1))
+    for angle in (0.01, 1.0, 5.0, 8.0):
+        check(vertices[:-1], np.asarray(outer), angle, 0.0)
+
+    # An odd count puts the apex on a seam, an even count inside a planar strip.
+    for samples in (15, 16):
+        profile = [(-3.5, 0.0), (3.5, 0.0)]
+        profile.extend((float(y), float(9.0 - 0.08 * y * y)) for y in np.linspace(3.5, -3.5, samples))
+        vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=3.5)
+        check(vertices, faces, 0.0, 2.5)
+
+
+@pytest.mark.parametrize("posed", [False, True], ids=["identity", "rigid-1000mm"])
+def test_22_incisal_boundary_survives_roof_slope_and_facial_tilt(posed: bool) -> None:
+    rotation = _random_so3(13206) if posed else np.eye(3)
+    shift = np.array([0.0, -600.0, 800.0]) if posed else np.zeros(3)
+    for rise, tilt in ((1e-10, 0.0), (1e-4, 0.0), (0.01, 0.0), (0.0, 1e-6), (0.0, -1e-6)):
+        angle = math.radians(tilt)
+        site = _default_site_spec(
+            platform_lps=tuple((shift - 1.6 * rotation[:, 1]).tolist()),
+            implant_axis_lps=tuple(rotation[:, 2].tolist()),
+            facial_normal_lps=tuple((rotation @ [0.0, math.cos(angle), math.sin(angle)]).tolist()),
+            pivot_offset_coronal_mm=0.5,
+            screw_channel_radius_mm=0.6,
+        )
+        profile = [(-4.0, 0.0), (4.0, 0.0), (4.0, 3.844), (0.3, 5.0), (-3.5, 5.0 + rise), (-4.0, 2.0)]
+        vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=4.0)
+        qc = evaluate_asc_emergence_qc(
+            site, vertices @ rotation.T + shift, faces,
+            thresholds=_default_thresholds(min_facial_margin_from_incisal_mm=2.0),
+        )
+        assert qc.facial_incisal_margin_mm == pytest.approx(1.30, abs=1e-11, rel=0)
+        assert qc.status == "FAIL" and qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+
+
+def test_23_review_graph_storage_descriptor_and_keys_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ivn import review
+
+    vertices, faces = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    qc = evaluate_asc_emergence_qc(_default_site_spec(), vertices, faces, thresholds=_default_thresholds())
+
+    def reject(graph: ReviewGraph) -> None:
+        before = [(id(k), id(v)) for k, v in vars(graph).items()]
+        with pytest.raises(AscEmergenceStepError) as exc:
+            asc_emergence_diagnostics([qc], review_graph=graph)
+        assert "PatientName" not in str(exc.value)
+        assert [(id(k), id(v)) for k, v in vars(graph).items()] == before
+
+    legacy = object.__new__(ReviewGraph)
+    vars(legacy).update(a={}, log=[])
+    reject(legacy)
+    for key, value in (
+        ("_log_entries", []), ("_log_entries", ReviewGraph().log), ("_events", _EvilList()), ("log", []),
+    ):
+        graph = ReviewGraph()
+        vars(graph)[key] = value
+        reject(graph)
+    for key in vars(ReviewGraph()):
+        graph = ReviewGraph()
+        vars(graph)[_EvilStr(key)] = vars(graph).pop(key)
+        reject(graph)
+    graph = ReviewGraph()
+    backing = vars(graph.log)
+    backing[_EvilStr("_owner")] = backing.pop("_owner")
+    reject(graph)
+
+    graph = ReviewGraph()
+    graph.add(Artifact(id="crown", kind="virtual_crown"))
+    snapshot = _snapshot_review_graph(graph)
+    events = copy.deepcopy(graph._events)
+    assert asc_emergence_diagnostics([qc], review_graph=graph)["overall_status"] == "PASS"
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        reject(graph)
+    for replacement in ([], property(lambda self: pytest.fail("untrusted log descriptor invoked"))):
+        with monkeypatch.context() as patch:
+            patch.setattr(ReviewGraph, "log", replacement)
+            reject(graph)
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "ReviewGraph", object)
+        reject(graph)
+    assert _snapshot_review_graph(graph) == snapshot and graph._events == events
