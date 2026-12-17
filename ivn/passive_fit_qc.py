@@ -238,7 +238,28 @@ _PHI_PHONE_RE = re.compile(
 _PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _PHI_UID_RE = re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)")
 _DICOM_HEX_TAG_RE = re.compile(
-    r"(?<!\d)(?:0008|0010|0012|0018|0020|0032|0038|0040)[\s:,._/-]{0,3}[0-9A-Fa-f]{4}(?![0-9A-Fa-f])"
+    r"(?:0008|0010|0012|0018|0020|0032|0038|0040|300E|4008)[\s:,._/-]{0,4}(?:0x)?[0-9A-Fa-f]{4}",
+    re.IGNORECASE,
+)
+
+_F06_WORD_DESC = (
+    r"uncalibrated|calibrated|uncal|calc|cal|raw|average|avg|values?|vals?|units?"
+    r"|mean|mineral|min|max|std|sd|median|rms|range|density|bone|cortical|cort"
+    r"|trabecular|trabec|cancellous|scale|map|score|level|stats?"
+    r"|estimated|estimate|est|measured|meas|approx|intensity|gray|grey|attenuation"
+    r"|voxel|vox|roi|readings?|metrics?|profile|histogram|hist|threshold|thresh"
+    r"|index|idx|class|grade|type|quality|qual|counts?|peak|sigma|data"
+)
+_F06_DESC_CHAIN = (
+    rf"(?:[\s_./:-]*(?:\d+(?:\.\d+)?(?!\d)|{_F06_WORD_DESC}))+"
+    r"(?:(?<=\d)|(?![^\W\d_]))"
+)
+_F06_GLUED_HU_GV_PREFIXES = (
+    r"site|bone|jaw|arch|implant|imp|tooth|crest|ridge|cortical|trabecular|cancellous"
+    r"|class|type|grade|scale|score|quality|qual|zone|region|sector|area|roi|cbct|ct|fdi"
+    r"|case|plan|misch|lekholm|zarb|mua|voxel|vox|mand|max|upper|lower"
+    r"|uncalibrated|calibrated|uncal|calc|cal|raw|average|avg|values?|vals?|units?"
+    r"|mean|min|max|std|median|gray|grey"
 )
 
 _F06_MAIN_RE = re.compile(
@@ -251,26 +272,32 @@ _F06_MAIN_RE = re.compile(
     r"|bone[\s_./-]*mineral(?:[\s_./-]*density)?"
     r"|(?<![^\W\d_])mineral(?![^\W\d_])"
     r"|cortical|trabecular|cancellous"
-    r"|(?<![^\W\d_])(?:cort|trabec)(?:[\s_./:-]*\d|(?![^\W\d_]))"
-    r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d(?![^\W\d_])"
-    r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d[\s_./:-]*\d"
+    rf"|(?<![^\W\d_])(?:cort|trabec)(?:{_F06_DESC_CHAIN}|(?![^\W\d_]))"
+    rf"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d(?:{_F06_DESC_CHAIN}|(?![^\W\d_]))"
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|gr[ae]y[\s_./-]*values?"
+    r"|gr[ae]y[\s_./-]*(?:values?|scale|levels?)"
     r"|(?<![^\W\d_])h[\s_./-]*u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./-]*h[\s_./-]*u\.?(?![^\W\d_])"
-    r"|h[\s_./-]*u[\s_./-]*(?:\d+|calibrated|cal|raw|avg|average|val(?:ues?)?|units?|mean|min|max|std|median|density|bone|mineral|cort(?:ical)?|trabec(?:ular)?|scale|map|score)(?=\d|(?![^\W_]))"
+    rf"|(?<![^\W\d_])h[\s_./-]*u{_F06_DESC_CHAIN}"
     r"|(?<![^\W\d_])g[\s_./-]*v\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./-]*g[\s_./-]*v\.?(?![^\W\d_])"
-    r"|g[\s_./-]*v[\s_./-]*(?:\d+|calibrated|cal|raw|avg|average|val(?:ues?)?|units?|mean|min|max|std|median|density|bone|mineral|cort(?:ical)?|trabec(?:ular)?|scale|map|score)(?=\d|(?![^\W_]))"
+    rf"|(?<![^\W\d_])g[\s_./-]*v{_F06_DESC_CHAIN}"
     r"|(?<![^\W_])d[\s_./-]*[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
 )
 
+_F06_PREFIX_GLUED_HU_GV_RE = re.compile(
+    rf"(?<![^\W_])(?:{_F06_GLUED_HU_GV_PREFIXES})(?:h[\s_./-]*u|g[\s_./-]*v)(?:{_F06_DESC_CHAIN}|(?![^\W\d_]))",
+    re.IGNORECASE,
+)
+_F06_MIXED_CASE_HU_GV_RE = re.compile(
+    rf"[A-Z]{{2,}}(?:h[\s_./-]*u|g[\s_./-]*v)(?i:{_F06_DESC_CHAIN})"
+)
 _F06_UPPER_HU_GV_RE = re.compile(
-    r"(?<=[A-Za-z])(?:(?P<word>[A-Za-z]*)(?:HU|GV)|H[._/-]U|G[._/-]V)(?![A-Za-z0-9])"
+    rf"(?<=[A-Za-z])(?P<marker>HU|GV|H[._/-]U|G[._/-]V)(?:(?i:{_F06_DESC_CHAIN})|(?![A-Za-z0-9]))"
 )
 _SAFE_VI_HU_WORDS = frozenset({"thu", "chu", "khu", "nhu", "phu"})
 
@@ -340,20 +367,29 @@ def _detect_phi_or_f06(text: str) -> Optional[str]:
     if any(tok in alnum_folded for tok in _DICOM_PS315_TOKENS) or _DICOM_HEX_TAG_RE.search(norm) or _DICOM_HEX_TAG_RE.search(folded):
         return "dicom_ps315_identifier"
 
-    if _PHI_UPPER_GLUED_RE.search(folded) or _F06_MIXED_CASE_D_RE.search(folded):
-        return "f06_quantitative_density" if _F06_MIXED_CASE_D_RE.search(folded) else "patient_phi_marker"
+    if _PHI_UPPER_GLUED_RE.search(folded):
+        return "patient_phi_marker"
+    if _F06_MIXED_CASE_D_RE.search(folded) or _F06_MIXED_CASE_HU_GV_RE.search(folded):
+        return "f06_quantitative_density"
 
     for cand in (norm, split_norm, folded, split_folded):
         if _PHI_MARKER_RE.search(cand):
             return "patient_phi_marker"
-        if _F06_MAIN_RE.search(cand) or _F06_PREFIX_GLUED_D_RE.search(cand):
+        if (
+            _F06_MAIN_RE.search(cand)
+            or _F06_PREFIX_GLUED_D_RE.search(cand)
+            or _F06_PREFIX_GLUED_HU_GV_RE.search(cand)
+        ):
             return "f06_quantitative_density"
 
     for m_hu in _F06_UPPER_HU_GV_RE.finditer(folded):
-        full_tok_match = re.search(r"[A-Za-z]+$", folded[: m_hu.end()])
-        full_tok = full_tok_match.group(0).lower() if full_tok_match is not None else ""
-        if full_tok not in _SAFE_VI_HU_WORDS:
-            return "f06_quantitative_density"
+        marker = m_hu.group("marker")
+        if marker in ("HU", "GV"):
+            full_tok_match = re.search(r"[A-Za-z]+$", folded[: m_hu.start() + len(marker)])
+            full_tok = full_tok_match.group(0).lower() if full_tok_match is not None else ""
+            if full_tok in _SAFE_VI_HU_WORDS:
+                continue
+        return "f06_quantitative_density"
 
     for cand in (norm, split_norm):
         if _PHI_PATH_RE.search(cand):

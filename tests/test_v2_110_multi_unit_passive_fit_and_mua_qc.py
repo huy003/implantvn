@@ -1770,3 +1770,187 @@ def test_27_r3_p1_2r_all_seven_internal_helpers_pinned_and_monkeypatch_blocked(
 
     # After monkeypatch exit, diagnostics passes cleanly again.
     assert multi_unit_passive_fit_diagnostics(qc_pass)["status"] == "PASS"
+
+
+# =============================================================================
+# 10. AUDIT-V2110R2 R4 regression proofs (P1-1R & P2)
+# =============================================================================
+
+
+def test_28_r4_p1_1r_all_47_dicom_hex_tags_attached_values_and_chained_f06_zero_echo() -> None:
+    """AUDIT-V2110R2 P1-1R: all 47 repo DICOM hex tags (incl. 300E), attached values, & chained F06 blocked with 0 echo."""
+    import pydicom.datadict as dd
+
+    thr = PassiveFitThresholds(25.0, 15.0, 2.0, 30.0, 4.0)
+    base_sites = [
+        MultiUnitSiteSpec("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    clean_qc = evaluate_multi_unit_passive_fit_qc(base_sites, thresholds=thr, case_tag="clean_r4")
+
+    # (a) Every single one of the 47 ivn/case_store.py DICOM identifier tags in upper/lower compact/colon & attached-value forms.
+    all_case_store_tags = sorted(_CASE_ID_MATCH_TAGS | _FORBIDDEN_IDENTIFIER_TAGS)
+    assert len(all_case_store_tags) == 47
+    for kw in all_case_store_tags:
+        tag_int = dd.tag_for_keyword(kw)
+        assert tag_int is not None, f"pydicom missing keyword {kw}"
+        g = (tag_int >> 16) & 0xFFFF
+        e = tag_int & 0xFFFF
+        for fmt in (
+            f"{g:04X}{e:04X}",
+            f"{g:04X}:{e:04X}",
+            f"{g:04x}{e:04x}",
+            f"{g:04x}:{e:04x}",
+            f"{g:04X}:{e:04X}DEMO",
+            f"{g:04x}{e:04x}123",
+        ):
+            assert pqc_mod._detect_phi_or_f06(fmt) == "dicom_ps315_identifier", (kw, fmt)
+            with pytest.raises(PassiveFitQCError) as e_site:
+                MultiUnitSiteSpec(fmt, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+            assert fmt.lower() not in str(e_site.value).lower()
+            assert e_site.value.__cause__ is None
+
+            with pytest.raises(PassiveFitQCError) as e_eval:
+                evaluate_multi_unit_passive_fit_qc(base_sites, thresholds=thr, case_tag=fmt)
+            assert fmt.lower() not in str(e_eval.value).lower()
+            assert e_eval.value.__cause__ is None
+
+            with pytest.raises(PassiveFitStepError) as e_diag:
+                multi_unit_passive_fit_diagnostics(clean_qc, case_tag=fmt)
+            assert fmt.lower() not in str(e_diag.value).lower()
+            assert e_diag.value.__cause__ is None
+
+    # (b) Explicit reproduction of all 11+ AUDIT-V2110R2 P1-1R strings + attached/chained/glued F06 variants across all paths.
+    r4_blocked_payloads = (
+        ("300E0008", ("300E0008", "300e0008")),
+        ("300E:0008", ("300E:0008", "300E", "0008")),
+        ("300e:0008", ("300e:0008", "300e", "0008")),
+        ("300e0008", ("300e0008",)),
+        ("0010:0010DEMO", ("0010:0010DEMO", "DEMO")),
+        ("00100010DEMO", ("00100010DEMO", "DEMO")),
+        ("0020:000D123", ("0020:000D123", "000D123")),
+        ("40080114", ("40080114",)),
+        ("4008:0114DOC", ("4008:0114DOC", "DOC")),
+        ("300e:0008Alice", ("300e:0008Alice", "Alice")),
+        ("HUrawvalues850", ("HUrawvalues850", "850")),
+        ("GVrawvalues850", ("GVrawvalues850", "850")),
+        ("HURAWVALUE850", ("HURAWVALUE850", "850")),
+        ("GVRAWVALUE500", ("GVRAWVALUE500", "500")),
+        ("HUrawmean850", ("HUrawmean850", "850")),
+        ("GVrawmean850", ("GVrawmean850", "850")),
+        ("SITEHUrawvalues850", ("SITEHUrawvalues850", "850")),
+        ("SITEGVrawvalues850", ("SITEGVrawvalues850", "850")),
+        ("SITEHURAWVALUE850", ("SITEHURAWVALUE850", "850")),
+        ("SITEGVRAWVALUE500", ("SITEGVRAWVALUE500", "500")),
+        ("SITEHUrawmean850", ("SITEHUrawmean850", "850")),
+        ("SITEGVrawmean850", ("SITEGVrawmean850", "850")),
+        ("FOOHUrawvalues850", ("FOOHUrawvalues850", "850")),
+        ("FOOhu_850", ("FOOhu_850", "850")),
+        ("HU850raw", ("HU850raw", "850")),
+        ("BMDrawvalues850", ("BMDrawvalues850", "850")),
+        ("cortrawvalues850", ("cortrawvalues850", "850")),
+        ("trabecmean500", ("trabecmean500", "500")),
+        ("SITEHUraw", ("SITEHUraw", "HUraw")),
+        ("SITEGVraw", ("SITEGVraw", "GVraw")),
+        ("SITEHU850", ("SITEHU850", "850")),
+        ("SITEhu_850", ("SITEhu_850", "850")),
+        ("SITEHU_CALIBRATED", ("SITEHU_CALIBRATED", "CALIBRATED")),
+        ("SITEGV850", ("SITEGV850", "850")),
+    )
+    for payload, secrets in r4_blocked_payloads:
+        with pytest.raises(PassiveFitQCError) as e_site:
+            MultiUnitSiteSpec(payload, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        for tok in secrets:
+            assert tok.lower() not in str(e_site.value).lower()
+        assert e_site.value.__cause__ is None
+
+        with pytest.raises(PassiveFitQCError) as e_eval:
+            evaluate_multi_unit_passive_fit_qc(base_sites, thresholds=thr, case_tag=payload)
+        for tok in secrets:
+            assert tok.lower() not in str(e_eval.value).lower()
+        assert e_eval.value.__cause__ is None
+
+        with pytest.raises(PassiveFitStepError) as e_diag:
+            multi_unit_passive_fit_diagnostics(clean_qc, case_tag=payload)
+        for tok in secrets:
+            assert tok.lower() not in str(e_diag.value).lower()
+        assert e_diag.value.__cause__ is None
+
+        # Post-construction injection into qc.case_tag (inheriting tag) & qc.sites[0].site_id also fail with 0 echo.
+        qc_mut_tag = deepcopy(clean_qc)
+        object.__setattr__(qc_mut_tag, "case_tag", payload)
+        with pytest.raises(PassiveFitStepError) as e_inh:
+            multi_unit_passive_fit_diagnostics(qc_mut_tag)
+        for tok in secrets:
+            assert tok.lower() not in str(e_inh.value).lower()
+
+        qc_mut_site = deepcopy(clean_qc)
+        object.__setattr__(qc_mut_site.sites[0], "site_id", payload)
+        with pytest.raises(PassiveFitStepError) as e_ms:
+            multi_unit_passive_fit_diagnostics(qc_mut_site)
+        for tok in secrets:
+            assert tok.lower() not in str(e_ms.value).lower()
+
+    # (c) ReDoS resistance: worst-case 128-char adversarial strings stay well below 0.1s.
+    t0 = time.perf_counter()
+    for adv in (
+        "HU" + "8" * 120 + "z",
+        "HU" + "raw" * 40 + "z",
+        "HU" + "val" * 40 + "z",
+        "SITEHU" + "8" * 115 + "z",
+        "SITEhu" + "raw" * 38 + "z",
+    ):
+        _ = pqc_mod._detect_phi_or_f06(adv)
+    assert time.perf_counter() - t0 < 0.1
+
+
+def test_29_r4_p2_clean_vietnamese_labels_preserved_with_word_boundaries() -> None:
+    """AUDIT-V2110R2 P2: preserve clean Vietnamese labels ('Chụp thử 1', 'Phục hình thử 2', etc.) across all 3 paths."""
+    thr = PassiveFitThresholds(25.0, 15.0, 2.0, 30.0, 4.0)
+    clean_vietnamese_labels = (
+        "Chụp thử 1",
+        "Phục hình thử 2",
+        "CHỤP THỬ 1",
+        "PHỤC HÌNH THỬ 2",
+        "Mẫu thử 1",
+        "Lần thử 2",
+        "Cầu răng thử 1",
+        "Chụp thử: 1",
+        "Khu 1",
+        "KHU 2",
+        "Phân khu 2",
+        "Khu: 1",
+        "Răng thứ 6",
+        "THỨ 2",
+        "Trụ phụ 1",
+        "PHỤ 1",
+        "Trụ chủ 1",
+        "CHỦ 1",
+        "Chữ 1",
+        "Thư 1",
+        "Khử 1",
+        "chup_thu_1",
+        "phuc_hinh_thu_2",
+        "Hàm dưới: răng 46",
+        "Hàm trên: răng 16",
+    )
+    for label in clean_vietnamese_labels:
+        sites = [
+            MultiUnitSiteSpec(label, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        ]
+        qc = evaluate_multi_unit_passive_fit_qc(sites, thresholds=thr, case_tag=label)
+        qc.validate()
+
+        # Both inherited case_tag and explicit case_tag must PASS and preserve exact Unicode label.
+        diag_inherited = multi_unit_passive_fit_diagnostics(qc)
+        assert diag_inherited["status"] == "PASS"
+        assert diag_inherited["phi_free"] is True
+        assert diag_inherited["case_tag"] == label
+        assert label in diag_inherited["site_ids"]
+
+        diag_explicit = multi_unit_passive_fit_diagnostics(qc, case_tag=label)
+        assert diag_explicit["status"] == "PASS"
+        assert diag_explicit["phi_free"] is True
+        assert diag_explicit["case_tag"] == label
+        assert label in diag_explicit["site_ids"]
