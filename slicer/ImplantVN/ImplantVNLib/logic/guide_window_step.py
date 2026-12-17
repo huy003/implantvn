@@ -739,6 +739,14 @@ def _diag_plain_str(
         raise GuideWindowStepError(f"{field_name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
     if enforce_id_chars and not all(_diag_is_allowed_id_char(ch) for ch in value):
         raise GuideWindowStepError(f"{field_name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    try:
+        validate_clean_identifier(value, field_name=field_name, ascii_only=False, max_len=_DIAG_MAX_STR_LEN)
+    except PhiF06GuardError:
+        raise GuideWindowStepError(
+            f"{field_name}: phát hiện dữ liệu PHI/DICOM/F06 bị cấm; không lặp lại giá trị"
+        ) from None
     return value
 
 
