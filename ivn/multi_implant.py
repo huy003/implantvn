@@ -1670,6 +1670,14 @@ def _par_strict_clean_id(value: Any, name: str, *, enforce_id_chars: bool = True
         raise MultiImplantError(f"{name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
     if enforce_id_chars and not all(_par_is_allowed_id_char(ch) for ch in value):
         raise MultiImplantError(f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    try:
+        validate_clean_identifier(value, field_name=name, ascii_only=False, max_len=256)
+    except PhiF06GuardError:
+        raise MultiImplantError(
+            f"{name}: phát hiện dấu hiệu PHI/DICOM/F06 bị cấm; từ chối và không lặp lại giá trị"
+        ) from None
     return value
 
 
