@@ -19,7 +19,7 @@ from dataclasses import dataclass, fields as _dc_fields
 import math
 import re
 import unicodedata
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, Final, FrozenSet, List, Optional, Tuple
 
 import numpy as np
 
@@ -64,7 +64,14 @@ _REAL_SCALAR_TYPES = (int, float) + tuple(dict.fromkeys(
     np.dtype(code).type for code in np.typecodes["AllInteger"] + np.typecodes["Float"]
     if np.dtype(code).kind in "iuf"
 ))
-_GLUED_F06 = re.compile(r"sitehu|d[1-5]bone")
+_GLUED_F06: Final = re.compile(r"sitehu|d[1-5]bone")
+_COMPOUND_F06: Final = re.compile(
+    r"(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+)
+_DICOM_TAG: Final = re.compile(
+    r"(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}",
+    re.IGNORECASE,
+)
 
 
 class IrrigationDrillStackupError(ValueError):
@@ -76,16 +83,25 @@ def _boundary_tol(threshold: float) -> float:
     return 1.0e-12 * max(1.0, abs(threshold))
 
 
-def _reject_glued_f06(value: str) -> None:
-    folded = unicodedata.normalize("NFKC", value).casefold()
-    if _GLUED_F06.search("".join(c for c in folded if c.isalnum())):
-        raise IrrigationDrillStackupError("Forbidden F06 identifier")
+def _reject_glued_f06(
+    value: str, *, _normalize=unicodedata.normalize, _compound=_COMPOUND_F06.search,
+    _dicom=_DICOM_TAG.search, _glued=_GLUED_F06.search,
+) -> None:
+    """Bind the same local checks for identifier intake and diagnostics export."""
+    normalized = _normalize("NFKC", value)
+    # Preserve word boundaries and case for Vietnamese labels and ARCH-U1.
+    # Only the original unambiguous markers can safely ignore all separators.
+    if (_compound(normalized) or _dicom(normalized)
+            or _glued("".join(c for c in normalized.casefold() if c.isalnum()))):
+        raise IrrigationDrillStackupError("Forbidden identifier")
 
 
-def _clean_id(value: Any, field_name: str, *, max_len: int = 128) -> str:
+def _clean_id(
+    value: Any, field_name: str, *, max_len: int = 128, _reject=_reject_glued_f06,
+) -> str:
     try:
         clean = _guard_clean_identifier(value, field_name=field_name, max_len=max_len)
-        _reject_glued_f06(clean)
+        _reject(clean)
         return clean
     except _PhiF06GuardError as exc:
         raise IrrigationDrillStackupError(str(exc)) from None
@@ -230,7 +246,9 @@ class SleeveIrrigationVentSpec:
 
     vent_clear_radial_span_mm is the verified unobstructed radial cut length
     centered at the vent, over its entire width and height. It must bridge
-    the outer wall to the lumen. Unknown path evidence cannot establish QC.
+    the outer wall to the lumen without crossing the axis. The center must
+    lie in the wall or within one wall thickness outside the outer surface.
+    Unknown path evidence cannot establish QC.
     """
 
     site_id: str
@@ -676,10 +694,22 @@ def _compute_irrigation_drill_stackup(
             raise IrrigationDrillStackupError("Unknown radial irrigation path")
         rho = _radial_distance(_sub3(p_vent, p_api), u_drill)
         radius = vent_spec.sleeve_outer_radius_mm
+        inner = vent_spec.sleeve_inner_radius_mm
+        wall = radius - inner
+        tol = _tol(radius)
+        radial_start = rho - span / 2
+        # A rigid translation rounds both endpoints before projection. Snap an
+        # axis contact only within two coordinate ULPs, capped by geometry tolerance.
+        coord_ulp = math.ulp(max(map(abs, p_cor + p_api + p_vent)))
+        if abs(radial_start) <= min(tol, 2 * coord_ulp):
+            radial_start = 0.0
+        # A long span cannot establish connectivity from a remote center.
+        # Allow an adjacent external cut, bounded by the actual wall thickness.
         connected = (
             rho > 0.0 and span > 0.0
-            and rho - span / 2 <= vent_spec.sleeve_inner_radius_mm + _tol(radius)
-            and rho + span / 2 >= radius - _tol(radius)
+            and inner - tol <= rho <= radius + wall + tol
+            and 0.0 <= radial_start <= inner + tol
+            and rho + span / 2 >= radius - tol
         )
         half_h = 0.5 * vent_spec.vent_height_mm
         unblocked_lo = max(0.0, s_vent - half_h)

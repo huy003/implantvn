@@ -33,7 +33,7 @@ from ivn.irrigation_drill_stackup_qc import (
     _scaled_unit_vec3,
     evaluate_irrigation_drill_stackup_qc,
 )
-from ivn.review import Artifact, ReviewGraph
+from ivn.review import Artifact, ReviewGraph, _AuditLogList
 from ImplantVNLib.logic.irrigation_drill_stackup_step import (
     IrrigationDrillStackupStepError,
     irrigation_drill_stackup_diagnostics,
@@ -568,6 +568,7 @@ def _qc(*, vent=None, stack=None, thresholds=None, case="IRR-46"):
     {"vent_center_lps": (3.5, 0, 5.5)},   # just touches sleeve exit
     {"vent_center_lps": (1000, 0, 2)},
     {"vent_center_lps": (0, 0, 2)},
+    {"vent_center_lps": (2.5, 0, 2), "vent_clear_radial_span_mm": 5. + 1e-13},
     {"vent_clear_radial_span_mm": 2.9},  # inner end 2.05 > lumen radius 2
     {"vent_clear_radial_span_mm": 0},
     {"vent_width_mm": 0, "vent_height_mm": 0},
@@ -585,6 +586,49 @@ def test_no_opening_fails_even_with_zero_minima(changes):
     assert result.effective_vent_open_area_mm2 == result.effective_vent_arc_deg == 0
     assert "IRRIGATION_VENT_TOO_SMALL" in result.failure_reasons
     assert result.status == irrigation_drill_stackup_diagnostics(result)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("rho,span,open_path", [
+    (1e-6, 10., False),      # crosses the axis
+    (1000., 2000., False),  # reaches the axis but has no adjacent wall
+    (1000., 1998., False),  # nonnegative inner radius alone is insufficient
+    (1.75, 3., False),      # centre in lumen, despite spanning both surfaces
+    (2.5, 5.01, False),     # centre in wall but cut extends through the axis
+    (2.5, 5., True),        # exact axis contact after rigid projection
+    (2.5, 1., True),        # exact [2, 3] wall bridge
+    (3.5, 3., True),        # adjacent cut exactly reaches the lumen
+    (3.5, 4., True),        # original open corridor
+    (4., 4., True),         # outer limit of the adjacent wall
+    (4.01, 4.1, False),     # outside that limit, even with a full bridge
+])
+def test_radial_window_invariant_under_rigid_motion(rho, span, open_path):
+    vent = dataclasses.replace(
+        _passing_vent_spec(), vent_center_lps=(rho, 0., 2.), vent_clear_radial_span_mm=span,
+    )
+    poses = [vent]
+    for distance in (1000., 3000., 5000.):
+        poses.extend(_transform_vent(vent, r, t) for r, t in _random_se3_transforms(
+            4, radius_mm=distance, seed=152 + int(distance),
+        ))
+    for moved in poses:
+        result = _qc(vent=moved)
+        diag = irrigation_drill_stackup_diagnostics(result)
+        assert result.passed is diag["passed"] is open_path
+        assert result.effective_vent_open_area_mm2 == (9. if open_path else 0.)
+        assert diag["sites"][0]["effective_vent_open_area_mm2"] == result.effective_vent_open_area_mm2
+        assert ("IRRIGATION_VENT_TOO_SMALL" in result.failure_reasons) is (not open_path)
+        assert result.worst_case_vital_clearance_mm == 1.5
+        assert result.total_drill_reach_mm == pytest.approx(19.5, abs=1e-11)
+
+
+def test_remote_radial_span_cannot_replay_passing_metrics(monkeypatch):
+    forged = _qc()
+    vars(forged.vent_spec).update(vent_center_lps=(1000., 0., 2.), vent_clear_radial_span_mm=2000.)
+    with pytest.raises(IrrigationDrillStackupError):
+        forged.validate()
+    monkeypatch.setattr(IrrigationDrillStackupQC, "validate", lambda self: None)
+    with pytest.raises(IrrigationDrillStackupStepError):
+        irrigation_drill_stackup_diagnostics(forged)
 
 
 def test_corridor_partial_clips_both_ends_and_arc_saturation():
@@ -697,14 +741,157 @@ def test_graph_descriptors_never_invoked(monkeypatch):
     assert irrigation_drill_stackup_diagnostics(result, review_graph=g)["passed"]
 
 
-@pytest.mark.parametrize("bad", ["sitehu", "sitehu850", "sitehu_850", "R46sitehu850", "ｓｉｔｅｈｕ",
-                                 "d1bone", "d2bone", "d3bone", "d4bone", "d5bone"])
+def _reject_graph(graph):
+    with pytest.raises(IrrigationDrillStackupStepError) as exc:
+        irrigation_drill_stackup_diagnostics(_qc(), review_graph=graph)
+    assert "do-not-echo" not in str(exc.value) and exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize("cls,method", [
+    (_AuditLogList, "__delitem__"), (ReviewGraph, "add"), (ReviewGraph, "new_version"),
+])
+def test_review_class_deletions_and_replacements(monkeypatch, cls, method):
+    graph = ReviewGraph()
+    with monkeypatch.context() as patch:
+        patch.delattr(cls, method)
+        _reject_graph(graph)
+    monkeypatch.setattr(cls, method, None)
+    _reject_graph(graph)
+
+
+def test_review_class_namespace_and_mro_are_pinned(monkeypatch):
+    graph = ReviewGraph()
+    for cls, name, value in (
+        (_AuditLogList, "__getattribute__", None), (_AuditLogList, "__iter__", None),
+        (_AuditLogList, "__len__", None), (_AuditLogList, "tampered", None),
+        (ReviewGraph, "tampered", 123), (Artifact, "version", 2),
+        (Artifact, "id", property(lambda self: pytest.fail("descriptor dispatched"))),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, value, raising=False)
+            _reject_graph(graph)
+
+    class ForeignBase(list):
+        __slots__ = ()
+        _owner = property(lambda self: pytest.fail("inherited descriptor dispatched"))
+
+    original_bases = _AuditLogList.__bases__
+    try:
+        _AuditLogList.__bases__ = (ForeignBase,)
+        _reject_graph(graph)
+    finally:
+        _AuditLogList.__bases__ = original_bases
+    assert irrigation_drill_stackup_diagnostics(_qc(), review_graph=graph)["passed"]
+
+
+@pytest.mark.parametrize("corrupt", [
+    pytest.param(lambda g: vars(g.log).update(extra=1), id="extra-log-attribute"),
+    pytest.param(lambda g: list.append(g.log, object()), id="appended-log-object"),
+    pytest.param(lambda g: g._events.append(object()), id="appended-event-object"),
+    pytest.param(lambda g: list.__setitem__(g.log, 0, object()), id="replaced-log-object"),
+    pytest.param(lambda g: g._events.__setitem__(0, object()), id="replaced-event-object"),
+    pytest.param(lambda g: g._events.clear(), id="cleared-events"),
+    pytest.param(lambda g: g.log[0].update(note="do-not-echo"), id="log-note"),
+    pytest.param(lambda g: g._events[0].update(artifact="do-not-echo"), id="event-id"),
+    pytest.param(lambda g: g._events[0].update(version=True), id="event-version"),
+    pytest.param(lambda g: setattr(g.a["root"], "id", "do-not-echo"), id="artifact-id"),
+    pytest.param(lambda g: g.a.update(wrong_key=g.a["root"]), id="wrong-artifact-key"),
+    pytest.param(lambda g: g._artifact_specs.clear(), id="missing-spec"),
+    pytest.param(lambda g: g._artifact_specs.update(root=("case", [])), id="spec-dependencies"),
+    pytest.param(lambda g: g._artifact_specs.update(root=("do-not-echo", ())), id="spec-kind"),
+    pytest.param(lambda g: g._version_bump_ns.update(root=True), id="boolean-bump"),
+    pytest.param(lambda g: g._version_bump_ns.update(root=-1), id="negative-bump"),
+    pytest.param(lambda g: g._retired_decision_seals.add(object()), id="retired-seal"),
+    pytest.param(lambda g: g._chain_bindings.update({"do-not-echo": {}}), id="chain-key"),
+    pytest.param(lambda g: g._chain_bindings.update({(("root", True),): {}}), id="chain-version"),
+    pytest.param(lambda g: g._chain_bindings.update({(("root", 1),): []}), id="binding-type"),
+    pytest.param(lambda g: g._chain_bindings.update({(("root", 1),): {"locked": object()}}), id="binding-fields"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", ""), id="empty-nonce"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "0" * 31), id="short-nonce"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "A" * 32), id="uppercase-nonce"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "g" * 32), id="nonhex-nonce"),
+])
+def test_review_raw_state_and_record_parity(corrupt):
+    graph = ReviewGraph()
+    graph.add(Artifact("root", "case"))
+    corrupt(graph)
+    _reject_graph(graph)
+
+
+def test_review_never_compares_untrusted_keys_or_values():
+    class Trap(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("string subclass compared")
+
+        __ne__ = __eq__
+
+    for corrupt in (
+        lambda g: setattr(g.log, "__dict__", {Trap("_owner"): g}),
+        lambda g: setattr(g, "_artifact_specs", {Trap("root"): ("case", ())}),
+        lambda g: g._artifact_specs.update(root=(Trap("case"), ())),
+        lambda g: g._chain_bindings.update({Trap("root"): {}}),
+        lambda g: g._chain_bindings.update({((Trap("root"), 1),): {}}),
+        lambda g: g._chain_bindings.update({(("root", 1),): {Trap("locked"): True}}),
+        lambda g: g._version_bump_ns.update({Trap("root"): 1}),
+        lambda g: g._retired_decision_seals.add(Trap("seal")),
+        lambda g: setattr(g.a["root"], "id", Trap("root")),
+        lambda g: g.log[0].update(note=Trap("create")),
+        lambda g: g._events[0].update(artifact=Trap("root")),
+        lambda g: g._events[0].update({Trap("extra"): 1}),
+    ):
+        graph = ReviewGraph()
+        graph.add(Artifact("root", "case"))
+        corrupt(graph)
+        _reject_graph(graph)
+
+
+def test_review_typed_bindings_versions_and_reserved_note_remain_readonly():
+    graph = ReviewGraph()
+    graph.add(Artifact("root", "case"))
+    graph.add(Artifact("qc", "guide", depends_on=["root"]))
+    graph.transition("root", "under_review", by="tester", note="create")
+    for seal in ("first", "second"):
+        assert graph.bind_chain_decision(
+            "root", decision_kinds=frozenset({"case"}), payload_digest=seal,
+            approved_scope=None, decision_seal=seal, decided_ns=1, mode="clinician",
+        )
+        if seal == "first":
+            graph.new_version("root", by="tester")
+    assert graph._retired_decision_seals == {"first"}
+    for valid in (ReviewGraph(), graph, copy.deepcopy(graph)):
+        before = copy.deepcopy(vars(valid))
+        assert irrigation_drill_stackup_diagnostics(_qc(), review_graph=valid)["passed"]
+        assert vars(valid) == before and vars(valid.log) == {"_owner": valid}
+    chain, record = next(iter(graph._chain_bindings.items()))
+    for bad_pair in (("root", True), ("root", 1), ("root", 0), ("root",), (1, 2)):
+        graph._chain_bindings = {(bad_pair,): record}
+        _reject_graph(graph)
+    for field, invalid in (
+        ("locked", 1), ("pre_approval", 0), ("locked_at_ns", False), ("approved_scope", (object(),)),
+        ("full_payload_digest", object()), ("seals", {object()}), ("decision_aids", {object()}),
+    ):
+        graph._chain_bindings = {chain: {**record, field: invalid}}
+        _reject_graph(graph)
+
+
+@pytest.mark.parametrize("bad", [
+    "sitehu", "sitehu850", "sitehu_850", "R46sitehu850", "ｓｉｔｅｈｕ", "sitehu_extra",
+    "d1bone", "d2bone", "d3bone", "d4bone", "d5bone", "d.3.bone",
+    "jawhu_850", "jawhu", "cresthu_700", "ridgehu850", "jawgv", "ridgegv-700",
+    "0x0002|0x0003", "0x3006,0x0024", "0002|0003", "3006,0024", "(0002,0003)", "(3006,0024)",
+    "x.a.m_850", "R46Xam850", "0x0010|0x0020", "０ｘ３００６，０ｘ００２４",
+] + [f"0x{group}|0x00af" for group in (
+    "0002", "0008", "0010", "0012", "0016", "0018", "0020", "0028", "0032", "0038", "0040", "0042", "3006",
+)])
 def test_glued_f06_zero_echo_in_core_and_diagnostics(bad, monkeypatch):
     with pytest.raises(IrrigationDrillStackupError) as site:
         _passing_vent_spec(bad)
     with pytest.raises(IrrigationDrillStackupError) as case:
         _qc(case=bad)
     assert bad not in str(site.value) and bad not in str(case.value)
+    assert site.value.__cause__ is case.value.__cause__ is None
     good, bad_site, bad_case = _qc(), _qc(), _qc()
     vars(bad_site.vent_spec)["site_id"] = bad
     vars(bad_case)["case_id"] = bad
@@ -713,6 +900,32 @@ def test_glued_f06_zero_echo_in_core_and_diagnostics(bad, monkeypatch):
         with pytest.raises(IrrigationDrillStackupStepError) as exc:
             irrigation_drill_stackup_diagnostics(item, case_tag=tag)
         assert bad not in str(exc.value) and exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize("clean", [
+    "khu_1", "thu_2", "phu_1", "nhu_1", "Răng-46", "Hàm-dưới-46", "Vị-trí-46",
+    "Khay-hướng-dẫn-1", "Trụ-46", "Ống-dẫn-46", "ARCH-U1", "exam_123",
+])
+def test_clean_labels_roundtrip_all_identifiers(clean):
+    qc = _qc(vent=_passing_vent_spec(clean), case=clean)
+    diag = irrigation_drill_stackup_diagnostics(qc, case_tag=clean)
+    assert diag["passed"] and diag["phi_free"]
+    assert diag["case_tag"] == diag["sites"][0]["case_id"] == diag["sites"][0]["site_id"] == clean
+
+
+def test_identifier_checks_remain_bound_after_import(monkeypatch):
+    result = _qc()
+    for name in ("_GLUED_F06", "_COMPOUND_F06", "_DICOM_TAG"):
+        monkeypatch.setattr(core, name, None)
+    monkeypatch.setattr(core, "_reject_glued_f06", lambda value: None)
+    monkeypatch.setattr(step, "_bound_reject_glued_f06", lambda value: None)
+    for bad in ("sitehu_extra", "cresthu_700", "0x3006,0x0024"):
+        with pytest.raises(IrrigationDrillStackupError):
+            _passing_vent_spec(bad)
+        with pytest.raises(IrrigationDrillStackupError):
+            _qc(case=bad)
+        with pytest.raises(IrrigationDrillStackupStepError):
+            irrigation_drill_stackup_diagnostics(result, case_tag=bad)
 
 
 def test_one_case_and_one_canonical_site_identity():
