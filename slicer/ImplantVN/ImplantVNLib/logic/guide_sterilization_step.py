@@ -16,8 +16,7 @@ import math
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-import numpy as np
-
+from ivn.guide_sterilization_qc import _ANCHOR_EPS_MM, _has_glued_density_label, _projection_roundoff_mm
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
     validate_clean_identifier,
@@ -25,6 +24,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
+from ivn.review import ReviewGraph as _ORIG_REVIEW_GRAPH, _AuditLogList as _ORIG_AUDIT_LOG_LIST
 
 __all__ = [
     "GuideSterilizationStepError",
@@ -37,6 +37,16 @@ _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 _json_dumps = json.dumps
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_RG_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+_ORIG_CLASS_MEMBERS = {
+    base: dict(vars(base))
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+    for base in cls.__mro__
+}
 
 _MAX_SITES = 64
 _MAX_SLEEVE_POINTS = 512
@@ -77,7 +87,7 @@ def _mirror_ulp_tol(threshold: float) -> float:
 
 def _clean_id(value: Any, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -86,6 +96,43 @@ def _clean_id(value: Any, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise GuideSterilizationStepError(str(exc)) from None
+    if _has_glued_density_label(clean):
+        raise GuideSterilizationStepError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+    return clean
+
+
+def _plain_dict(value: Any) -> bool:
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _validate_review_graph(graph: Any) -> None:
+    """Check #134 storage directly, without invoking graph or log descriptors."""
+    if type(graph) is not _ORIG_REVIEW_GRAPH:
+        raise GuideSterilizationStepError("review_graph must be an exact ReviewGraph")
+    if _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+        raise GuideSterilizationStepError("ReviewGraph.log replaced or missing")
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
+        for base in cls.__mro__:
+            original = _ORIG_CLASS_MEMBERS.get(base)
+            if original is None:
+                raise GuideSterilizationStepError("review_graph class hierarchy changed")
+            for name, attr in vars(base).items():
+                if original.get(name) is attr:
+                    continue
+                if any(hasattr(type(attr), op) for op in ("__get__", "__set__", "__delete__")):
+                    raise GuideSterilizationStepError("review_graph descriptor changed")
+
+    raw = object.__getattribute__(graph, "__dict__")
+    if not _plain_dict(raw) or raw.keys() != _RG_FIELDS:
+        raise GuideSterilizationStepError("invalid review_graph fields")
+    if not _plain_dict(raw["a"]) or type(raw["_events"]) is not list:
+        raise GuideSterilizationStepError("invalid review_graph artifacts or events")
+    log = raw["_log_entries"]
+    if type(log) is not _ORIG_AUDIT_LOG_LIST:
+        raise GuideSterilizationStepError("invalid review_graph audit log")
+    storage = object.__getattribute__(log, "__dict__")
+    if not _plain_dict(storage) or storage.get("_owner") is not graph:
+        raise GuideSterilizationStepError("invalid review_graph audit log owner")
 
 
 def _exact_float(
@@ -268,11 +315,13 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         min_inclusive=False,
         max_val=_MAX_TEMP_C,
     )
+    if (cycle_method == "steam_121c" and peak_t != 121.0) or (cycle_method == "steam_134c" and peak_t != 134.0):
+        raise GuideSterilizationStepError(f"{prefix}.cycle.peak_temp_c contradicts steam method")
     exp_min = _exact_float(
         raw_cycle["exposure_min"],
         f"{prefix}.cycle.exposure_min",
         min_val=0.0,
-        min_inclusive=True,
+        min_inclusive=False,
         max_val=_MAX_EXPOSURE_MIN,
     )
     planned_cyc = _exact_int(raw_cycle["planned_cycles"], f"{prefix}.cycle.planned_cycles", min_val=1, max_val=_MAX_CYCLES)
@@ -364,25 +413,33 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     n_pts = len(pts_list)
     exp_max_span = 0.0
     exp_max_drift = 0.0
+    arch_exceeded = False
     if n_pts >= 2:
-        arr = np.asarray(pts_list, dtype=np.float64)
-        c0 = np.mean(arr, axis=0, dtype=np.float64)
-        c_mean = c0 + np.mean(arr - c0, axis=0, dtype=np.float64)
-        with np.errstate(over="ignore", invalid="ignore"):
-            rel = arr - c_mean
-        if not np.all(np.isfinite(rel)):
-            raise GuideSterilizationStepError(f"{prefix}: recentered sleeve points non-finite")
+        norms = [math.hypot(*p) for p in pts_list]
         for i in range(n_pts - 1):
-            xi, yi, zi = float(rel[i, 0]), float(rel[i, 1]), float(rel[i, 2])
+            xi, yi, zi = pts_list[i]
             for j in range(i + 1, n_pts):
-                dx = float(rel[j, 0]) - xi
-                dy = float(rel[j, 1]) - yi
-                dz = float(rel[j, 2]) - zi
+                # Subtract endpoints directly to avoid another rounding at a global centroid.
+                xj, yj, zj = pts_list[j]
+                dx, dy, dz = xj - xi, yj - yi, zj - zi
+                if math.dist(pts_list[i], pts_list[j]) <= _ANCHOR_EPS_MM:
+                    raise GuideSterilizationStepError(f"{prefix}.geometry: coincident anchors")
                 proj_z = dx * bx + dy * by + dz * bz
                 d_z = abs(proj_z)
                 d_xy = math.hypot(dx - proj_z * bx, dy - proj_z * by, dz - proj_z * bz)
-                s_ij = math.hypot(d_xy, d_z)
+                s_ij = math.hypot(dx, dy, dz)
+                noise = _projection_roundoff_mm(max(norms[i], norms[j]), s_ij, build_axis)
+                # Only the smaller component can be a projection residual.
+                if d_xy < d_z and d_xy <= noise:
+                    d_xy = 0.0
+                elif d_z < d_xy and d_z <= noise:
+                    d_z = 0.0
                 dr_ij = math.hypot(d_xy * strain_xy, d_z * strain_z)
+                # A zero budget rejects every resolved nonzero drift. For
+                # equality under rotation, cap slack at the existing tolerance.
+                slack = min(_mirror_ulp_tol(max_arch_thr), noise * max(strain_xy, strain_z)) if max_arch_thr else 0.0
+                if dr_ij > max_arch_thr + slack:
+                    arch_exceeded = True
                 if not (math.isfinite(s_ij) and math.isfinite(dr_ij)):
                     raise GuideSterilizationStepError(f"{prefix}: thermal drift overflow")
                 if s_ij > exp_max_span:
@@ -406,7 +463,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         exp_reasons.append("STERILIZATION_CYCLES_EXCEEDED")
     if guide_wall < exp_req_wall - _mirror_ulp_tol(exp_req_wall):
         exp_reasons.append("GUIDE_WALL_TOO_THIN_FOR_STERILIZATION")
-    if exp_max_drift > max_arch_thr + _mirror_ulp_tol(max_arch_thr):
+    if arch_exceeded:
         exp_reasons.append("ARCH_SPAN_WARPAGE_EXCEEDED")
     if exp_bore_drift > max_bore_thr + _mirror_ulp_tol(max_bore_thr):
         exp_reasons.append("SLEEVE_BORE_WARPAGE_EXCEEDED")
@@ -522,10 +579,7 @@ def guide_sterilization_diagnostics(
     clean_tag = _clean_id(case_tag, "case_tag")
 
     if review_graph is not None:
-        from ivn.review import ReviewGraph
-
-        if not isinstance(review_graph, ReviewGraph):
-            raise GuideSterilizationStepError("review_graph must be a ReviewGraph instance or None")
+        _validate_review_graph(review_graph)
 
     if type(qc_results) not in (list, tuple):
         raise GuideSterilizationStepError("qc_results must be an exact list or tuple of GuideSterilizationQC")
@@ -545,6 +599,8 @@ def guide_sterilization_diagnostics(
 
     for idx, qc in enumerate(qc_results):
         row, reasons = _verify_and_serialize_site_qc(qc, idx)
+        if site_rows and row["case_id"] != site_rows[0]["case_id"]:
+            raise GuideSterilizationStepError("qc_results must share one case_id")
         sid_key = unicodedata.normalize("NFKC", row["site_id"])
         if sid_key in seen_site_ids:
             raise GuideSterilizationStepError(f"duplicate site_id at qc_results[{idx}] (0 echo)")

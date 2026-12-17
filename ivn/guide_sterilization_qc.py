@@ -18,14 +18,15 @@ Key mathematical & governance invariants:
   independently recomputes EVERY thermal & dimensional metric and failure reason from persisted
   specs, rejecting forged ``PASS``, ``EvilStr``/``EvilFloat``/``EvilInt``, subclasses, class
   ``@property`` shadowing, and extra ``__dict__`` attributes.
-- Direct module-load-bound reuse of canonical :mod:`ivn.phi_f06_guard` (zero duplicated regexes).
+- Canonical :mod:`ivn.phi_f06_guard` plus local checks for glued density labels.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as _dc_fields
 import math
+import re
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+import unicodedata
 
 import numpy as np
 
@@ -77,6 +78,7 @@ GUIDE_STERILIZATION_FAILURE_REASONS: Tuple[str, ...] = (
 GUIDE_STERILIZATION_FAILURE_REASON_SET: FrozenSet[str] = frozenset(GUIDE_STERILIZATION_FAILURE_REASONS)
 
 _MAX_SLEEVE_POINTS = 512
+_ANCHOR_EPS_MM = 1e-9  # Numerical coincidence only, not a clinical spacing threshold.
 _MAX_COORD_MM = 1.0e100
 _MAX_DIM_MM = 1.0e6
 _MAX_TEMP_C = 1.0e6
@@ -128,9 +130,14 @@ def _clean_zero(value: float) -> float:
     return 0.0 if value == 0.0 else value
 
 
+def _has_glued_density_label(value: str) -> bool:
+    folded = unicodedata.normalize("NFKC", value).casefold()
+    return re.search(r"sitehu|d[1-5]bone", folded) is not None
+
+
 def _check_clean_id(value: Any, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        clean = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -139,6 +146,9 @@ def _check_clean_id(value: Any, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise GuideSterilizationQCError(str(exc)) from None
+    if _has_glued_density_label(clean):
+        raise GuideSterilizationQCError(f"{field_name}: F06_DENSITY_CLAIM_DETECTED")
+    return clean
 
 
 def _check_dataclass_dict(
@@ -180,7 +190,8 @@ def _strict_real(
 ) -> float:
     if value is None or isinstance(value, (bool, np.bool_)):
         raise GuideSterilizationQCError(f"{name}: expected finite real number (not bool)")
-    if isinstance(value, np.ndarray):
+    # Only plain arrays may be unboxed. MaskedArray.item() discards the mask.
+    if type(value) is np.ndarray:
         if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
             raise GuideSterilizationQCError(f"{name}: expected scalar finite real number")
         value = value.item()
@@ -209,7 +220,7 @@ def _strict_real(
 def _strict_int(value: Any, name: str, *, min_val: int = 1, max_val: int = _MAX_CYCLES) -> int:
     if value is None or isinstance(value, (bool, np.bool_)):
         raise GuideSterilizationQCError(f"{name}: expected integer (not bool)")
-    if isinstance(value, np.ndarray):
+    if type(value) is np.ndarray:
         if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
             raise GuideSterilizationQCError(f"{name}: expected scalar integer")
         value = value.item()
@@ -259,9 +270,7 @@ def _strict_exact_int(value: Any, name: str, *, min_val: int = 0, max_val: int =
 
 
 def _strict_vec3(raw: Any, name: str, *, max_abs: Optional[float] = _MAX_COORD_MM) -> Tuple[float, float, float]:
-    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
-        raise GuideSterilizationQCError(f"{name}: expected 3D real coordinate sequence")
-    if isinstance(raw, np.ndarray):
+    if type(raw) is np.ndarray:
         if raw.dtype == bool or raw.dtype.kind == "b" or raw.ndim != 1 or raw.shape[0] != 3:
             raise GuideSterilizationQCError(f"{name}: expected 1D length-3 numeric array (not bool)")
         if raw.dtype == object:
@@ -272,13 +281,6 @@ def _strict_vec3(raw: Any, name: str, *, max_abs: Optional[float] = _MAX_COORD_M
             raise GuideSterilizationQCError(f"{name}: expected real numeric array")
         return (vals[0], vals[1], vals[2])
     if type(raw) not in (tuple, list):
-        # Reject UserList, deque, custom sequences, and infinite generators fail-closed.
-        if isinstance(raw, Iterable):
-            for idx, item in enumerate(raw):
-                if idx >= 3:
-                    break
-                if isinstance(item, (bool, np.bool_)):
-                    raise GuideSterilizationQCError(f"{name}: boolean element forbidden")
         raise GuideSterilizationQCError(f"{name}: expected tuple, list, or 1D ndarray of 3 real numbers")
     if len(raw) != 3:
         raise GuideSterilizationQCError(f"{name}: expected exactly 3 real numbers")
@@ -349,25 +351,10 @@ def _coerce_allowed_methods(raw: Any) -> Tuple[str, ...]:
 
 
 def _coerce_sleeve_points(raw: Any) -> Tuple[Tuple[float, float, float], ...]:
-    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
-        raise GuideSterilizationQCError("sleeve_points_lps must be a non-empty sequence of 3D points")
-    if isinstance(raw, np.ndarray):
+    if type(raw) is np.ndarray:
         if raw.dtype == bool or raw.dtype.kind == "b" or raw.ndim != 2 or raw.shape[1] != 3:
             raise GuideSterilizationQCError("sleeve_points_lps ndarray must have shape (N >= 1, 3) and numeric dtype")
-        n_pts = int(raw.shape[0])
-        if n_pts < 1 or n_pts > _MAX_SLEEVE_POINTS:
-            raise GuideSterilizationQCError(f"sleeve_points_lps count must be in 1..{_MAX_SLEEVE_POINTS}")
-        pts: List[Tuple[float, float, float]] = []
-        for idx in range(n_pts):
-            pts.append(_strict_vec3(raw[idx], f"sleeve_points_lps[{idx}]", max_abs=_MAX_COORD_MM))
-        return tuple(pts)
-    if type(raw) not in (tuple, list):
-        if isinstance(raw, Iterable):
-            for idx, item in enumerate(raw):
-                if idx >= _MAX_SLEEVE_POINTS:
-                    break
-                if isinstance(item, (bool, np.bool_)):
-                    raise GuideSterilizationQCError("sleeve_points_lps: boolean element forbidden")
+    elif type(raw) not in (tuple, list):
         raise GuideSterilizationQCError("sleeve_points_lps must be an exact tuple, list, or 2D ndarray")
     n_pts = len(raw)
     if n_pts < 1 or n_pts > _MAX_SLEEVE_POINTS:
@@ -532,7 +519,7 @@ class SterilizationCycleSpec:
             self.exposure_min,
             "exposure_min",
             min_val=0.0,
-            min_inclusive=True,
+            min_inclusive=False,
             max_val=_MAX_EXPOSURE_MIN,
         )
         n_cyc = _strict_int(self.planned_cycles, "planned_cycles", min_val=1, max_val=_MAX_CYCLES)
@@ -555,18 +542,22 @@ def _validate_cycle_obj(obj: Any) -> Dict[str, Any]:
     meth = raw["method"]
     if type(meth) is not str or meth not in STERILIZATION_METHODS:
         raise GuideSterilizationQCError("method must be exact str in STERILIZATION_METHODS")
-    _strict_exact_float(
+    peak = _strict_exact_float(
         raw["peak_temp_c"],
         "peak_temp_c",
         min_val=_MIN_TEMP_C,
         min_inclusive=False,
         max_val=_MAX_TEMP_C,
     )
+    # The two steam method identifiers encode exact temperatures. Other
+    # methods carry no numeric setpoint and use the supplied resin limits.
+    if (meth == "steam_121c" and peak != 121.0) or (meth == "steam_134c" and peak != 134.0):
+        raise GuideSterilizationQCError("peak_temp_c contradicts steam method")
     _strict_exact_float(
         raw["exposure_min"],
         "exposure_min",
         min_val=0.0,
-        min_inclusive=True,
+        min_inclusive=False,
         max_val=_MAX_EXPOSURE_MIN,
     )
     _strict_exact_int(raw["planned_cycles"], "planned_cycles", min_val=1, max_val=_MAX_CYCLES)
@@ -638,6 +629,8 @@ def _validate_geometry_obj(obj: Any) -> Dict[str, Any]:
             raise GuideSterilizationQCError(f"sleeve_points_lps[{idx}]: must be 3-tuple of exact floats")
         for c in range(3):
             _strict_exact_float(pt[c], f"sleeve_points_lps[{idx}][{c}]", max_val=_MAX_COORD_MM)
+        if any(math.dist(pt, pts[j]) <= _ANCHOR_EPS_MM for j in range(idx)):
+            raise GuideSterilizationQCError("sleeve_points_lps: coincident anchors")
     _assert_scaled_unit_vec3(raw["build_up_axis_lps"], "build_up_axis_lps")
     _strict_exact_float(
         raw["nominal_sleeve_bore_diameter_mm"],
@@ -777,6 +770,17 @@ def _validate_thresholds_obj(obj: Any) -> Dict[str, Any]:
 # Pure SE(3)-Invariant Thermal & Dimensional Physics Core
 # ---------------------------------------------------------------------------
 
+def _projection_roundoff_mm(
+    point_norm: float, span: float, axis: Tuple[float, float, float],
+) -> float:
+    """Bound translation and projection noise before multiplying by strain."""
+    # A coordinate axis selects components directly without cancellation.
+    if axis.count(0.0) == 2:
+        return 0.0
+    # Two rounded endpoints plus the dot product and orthogonal subtraction.
+    return math.ulp(1.0) * (point_norm + 8.0 * span)
+
+
 def _compute_metrics_and_verdict(
     raw_resin: Dict[str, Any],
     raw_cycle: Dict[str, Any],
@@ -796,24 +800,16 @@ def _compute_metrics_and_verdict(
     n_pts = len(pts)
     max_arch_span_mm = 0.0
     max_arch_drift_mm = 0.0
+    max_arch_thr = float(raw_thr["max_arch_span_drift_mm"])
+    arch_exceeded = False
     if n_pts >= 2:
-        arr = np.asarray(pts, dtype=np.float64)
-        # Two-pass centroid recentering in float64 preserves precision under SE(3) 1000 mm transforms.
-        c0 = np.mean(arr, axis=0, dtype=np.float64)
-        c_mean = c0 + np.mean(arr - c0, axis=0, dtype=np.float64)
-        if not np.all(np.isfinite(c_mean)):
-            raise GuideSterilizationQCError("sleeve_points_lps centroid is non-finite")
-        with np.errstate(over="ignore", invalid="ignore"):
-            rel = arr - c_mean
-        if not np.all(np.isfinite(rel)):
-            raise GuideSterilizationQCError("recentered sleeve_points_lps overflowed float64")
-
+        norms = [math.hypot(*p) for p in pts]
         for i in range(n_pts - 1):
-            xi, yi, zi = float(rel[i, 0]), float(rel[i, 1]), float(rel[i, 2])
+            xi, yi, zi = pts[i]
             for j in range(i + 1, n_pts):
-                dx = float(rel[j, 0]) - xi
-                dy = float(rel[j, 1]) - yi
-                dz = float(rel[j, 2]) - zi
+                # Subtract endpoints directly to avoid another rounding at a global centroid.
+                xj, yj, zj = pts[j]
+                dx, dy, dz = xj - xi, yj - yi, zj - zi
                 proj_z = dx * bx + dy * by + dz * bz
                 d_z = abs(proj_z)
                 # Cancellation-free orthogonal projection in XY plane perpendicular to build_up_axis_lps.
@@ -821,8 +817,19 @@ def _compute_metrics_and_verdict(
                 py = dy - proj_z * by
                 pz = dz - proj_z * bz
                 d_xy = math.hypot(px, py, pz)
-                span_ij = math.hypot(d_xy, d_z)
+                span_ij = math.hypot(dx, dy, dz)
+                noise = _projection_roundoff_mm(max(norms[i], norms[j]), span_ij, raw_geom["build_up_axis_lps"])
+                # Only the smaller component can be a projection residual.
+                if d_xy < d_z and d_xy <= noise:
+                    d_xy = 0.0
+                elif d_z < d_xy and d_z <= noise:
+                    d_z = 0.0
                 drift_ij = math.hypot(d_xy * strain_xy, d_z * strain_z)
+                # A zero budget rejects every resolved nonzero drift. For
+                # equality under rotation, cap slack at the existing tolerance.
+                slack = min(_ulp_tol(max_arch_thr), noise * max(strain_xy, strain_z)) if max_arch_thr else 0.0
+                if drift_ij > max_arch_thr + slack:
+                    arch_exceeded = True
                 if not (math.isfinite(span_ij) and math.isfinite(drift_ij)):
                     raise GuideSterilizationQCError("arch span thermal drift overflowed float64")
                 if span_ij > max_arch_span_mm:
@@ -859,8 +866,7 @@ def _compute_metrics_and_verdict(
         reasons.append("STERILIZATION_CYCLES_EXCEEDED")
     if float(raw_geom["min_guide_wall_thickness_mm"]) < req_min_wall - _ulp_tol(req_min_wall):
         reasons.append("GUIDE_WALL_TOO_THIN_FOR_STERILIZATION")
-    max_arch_thr = float(raw_thr["max_arch_span_drift_mm"])
-    if max_arch_drift_mm > max_arch_thr + _ulp_tol(max_arch_thr):
+    if arch_exceeded:
         reasons.append("ARCH_SPAN_WARPAGE_EXCEEDED")
     max_bore_thr = float(raw_thr["max_sleeve_bore_drift_mm"])
     if sleeve_bore_drift_mm > max_bore_thr + _ulp_tol(max_bore_thr):
