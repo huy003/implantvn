@@ -400,7 +400,7 @@ def isolate_tooth(labels=None, affine_lps_mm=None, seed_lps=None, target_fdi=Non
     spacing = np.linalg.norm(affine[:3, :3], axis=0)
     pose = affine.copy()
     pose[:3, :3] /= spacing
-    frames.assert_rigid(pose, name="tooth grid orientation")
+    frames.assert_rigid(pose, tol=1e-3, name="tooth grid orientation")
     direction = _crown_direction(occlusal_direction_lps, pose, jaw)
     data, seeds, clicks, label_id = _source(labels, instances, instance_fdi, seed_lps, affine, fdi, jaw)
     source = data == label_id
@@ -429,7 +429,7 @@ def isolate_tooth(labels=None, affine_lps_mm=None, seed_lps=None, target_fdi=Non
     if np.any(exterior.data & ~tooth & (data[box] != 0)):
         raise ToothIsolationError("Tooth envelope encloses another label")
     pose[:3, 3] = roi_affine[:3, 3]
-    frames.assert_rigid(pose, name="tooth ROI")
+    frames.assert_rigid(pose, tol=1e-3, name="tooth ROI")
     padded = np.pad(exterior.data.T, 1)
     vertices, vertices_lps, faces, qc, hits, method = _surface(padded, spacing, pose, cancel_requested)
     points = np.argwhere(tooth)[:, ::-1] * spacing

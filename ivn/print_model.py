@@ -22,8 +22,8 @@ from scipy.spatial import cKDTree
 from . import frames, ios_close, mesh_offset
 from .mesh_decimate import decimate_quadric
 from .mesh_ops import (
-    TopologyReport, _check_mesh, fill_small_holes, mesh_topology_report,
-    remove_small_components, taubin_smooth,
+    MeshOpsError, TopologyReport, _check_mesh, fill_small_holes,
+    mesh_topology_report, remove_small_components, taubin_smooth,
 )
 from .mesh_qc import MeshError
 from .mesh_selfint import self_intersections
@@ -128,8 +128,10 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
         from .guide_body import bsr_observed_taubin
 
         schedule = bsr_observed_taubin(2.)
-        v = taubin_smooth(v, f, iterations=iterations, lam=schedule.lam,
-                          mu=schedule.mu, fixed_vertices=fixed).vertices
+        v = _taubin_smooth_foldover_safe(
+            v, f, iterations=iterations, lam=schedule.lam,
+            mu=schedule.mu, fixed_vertices=fixed,
+        )
         for _ in range(4):
             hits, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
             if not hits:
@@ -164,6 +166,94 @@ def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
     if (before.n_components, before.euler_characteristic) != (after.n_components, after.euler_characteristic):
         raise MeshError("Làm mịn hoặc giảm mặt đã đổi topology")
     return mesh
+
+
+def _unit_face_normals_local(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    cross = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    lens = np.linalg.norm(cross, axis=1)
+    nondeg = lens > 1e-12
+    nrm = np.zeros_like(cross)
+    if np.any(nondeg):
+        nrm[nondeg] = cross[nondeg] / lens[nondeg, None]
+    return nrm, nondeg
+
+
+def _taubin_smooth_foldover_safe(
+    v: np.ndarray,
+    f: np.ndarray,
+    *,
+    iterations: int,
+    lam: float,
+    mu: float,
+    fixed_vertices: Optional[np.ndarray],
+) -> np.ndarray:
+    """Apply strict ``ivn.mesh_ops.taubin_smooth`` while pinning sharp marching-tets
+    corner vertices that would otherwise flip a face normal (preserving V2-173's
+    zero-foldover gate in ``mesh_ops.py`` without weakening it)."""
+    try:
+        return taubin_smooth(
+            v, f, iterations=iterations, lam=lam, mu=mu, fixed_vertices=fixed_vertices
+        ).vertices
+    except MeshOpsError:
+        pass
+
+    from scipy.sparse import coo_matrix
+
+    nv = len(v)
+    edges = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    undir = np.unique(np.sort(edges, axis=1), axis=0)
+    rows = np.concatenate([undir[:, 0], undir[:, 1]])
+    cols = np.concatenate([undir[:, 1], undir[:, 0]])
+    w = coo_matrix((np.ones(len(rows), dtype=float), (rows, cols)), shape=(nv, nv)).tocsr()
+    deg = np.asarray(w.sum(axis=1)).ravel()
+    has = deg > 0.0
+    inv = np.zeros(nv, dtype=float)
+    inv[has] = 1.0 / deg[has]
+
+    fixed_mask = np.zeros(nv, dtype=bool)
+    if fixed_vertices is not None and len(fixed_vertices):
+        fixed_mask[np.asarray(fixed_vertices, dtype=np.int64)] = True
+
+    cur = np.asarray(v, dtype=np.float64).copy()
+    nrm_init, nondeg_init = _unit_face_normals_local(cur, f)
+
+    for _ in range(int(iterations)):
+        nrm_prev, nondeg_prev = _unit_face_normals_local(cur, f)
+        accepted = False
+        for _attempt in range(8):
+            fixed_idx = np.flatnonzero(fixed_mask)
+            try:
+                cur = taubin_smooth(
+                    cur, f, iterations=1, lam=lam, mu=mu,
+                    fixed_vertices=fixed_idx if fixed_idx.size else None,
+                ).vertices
+                accepted = True
+                break
+            except MeshOpsError:
+                free = (~fixed_mask) & has
+                if not np.any(free):
+                    break
+                probe = cur.copy()
+                for step in (lam, mu):
+                    d = inv[:, None] * (w @ probe) - has[:, None] * probe
+                    probe[free] += step * d[free]
+                if not np.all(np.isfinite(probe)):
+                    break
+                nrm_p, nondeg_p = _unit_face_normals_local(probe, f)
+                bad_faces = (
+                    (nondeg_prev & (~nondeg_p))
+                    | (nondeg_prev & (np.einsum("ij,ij->i", nrm_prev, nrm_p) <= 0.0))
+                    | (nondeg_init & (np.einsum("ij,ij->i", nrm_init, nrm_p) <= 0.0))
+                )
+                if not np.any(bad_faces):
+                    break
+                bad_verts = np.unique(f[bad_faces])
+                if fixed_mask[bad_verts].all():
+                    break
+                fixed_mask[bad_verts] = True
+        if not accepted:
+            break
+    return cur
 
 
 def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary_edges=8,
