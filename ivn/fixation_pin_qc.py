@@ -472,7 +472,9 @@ def _validate_pin_measurement_raw(obj: object, label: str = "per_pin") -> Dict[s
         if not (0.0 <= sv <= 90.0):
             raise FixationPinError(f"{label}.entry_skive_angle_deg: OUT_OF_RANGE") from None
         t = _require_exact_float(entry_t, f"{label}.bone_entry_t_mm")
-        if not 0.0 <= t < off + depth + over or eng + protr > off + depth + over - t + 1e-9:
+        end = off + depth + over
+        max_sum = (end - t) if eng > 0.0 else end
+        if not 0.0 <= t < end or eng + protr > max_sum + 1e-9:
             raise FixationPinError(f"{label}.bone_entry_t_mm: OUT_OF_RANGE") from None
 
     imp_clr = raw["min_implant_clearance_mm"]
@@ -1374,55 +1376,185 @@ def _merge_intervals(intervals: List[Tuple[float, float]], eps: float = 1e-9) ->
     return merged
 
 
-def _shaft_contained(
-    tri: np.ndarray, normals: np.ndarray, origin: np.ndarray, u: np.ndarray,
-    radius: float, lo: float, hi: float, entry: float, exit_t: float, roundoff: float,
-    entry_faces: np.ndarray, exit_faces: np.ndarray,
-) -> bool:
-    """Check the full circular shaft against lateral facets, without azimuth sampling.
+def _build_manifold_face_neighbors(faces: np.ndarray) -> np.ndarray:
+    """Build exact (n_f, 3) edge-adjacent face table for a validated closed 2-manifold mesh."""
+    n_f = int(faces.shape[0])
+    n_v = int(np.max(faces)) + 1
+    dir_edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0)
+    undir_edges = np.sort(dir_edges, axis=1)
+    if n_v <= 3_000_000_000:
+        order = np.argsort(undir_edges[:, 0] * n_v + undir_edges[:, 1], kind="mergesort")
+    else:
+        order = np.lexsort((undir_edges[:, 1], undir_edges[:, 0]))
+    h0 = order[0::2]
+    h1 = order[1::2]
+    neighbors = np.empty((n_f, 3), dtype=np.int64)
+    neighbors[h0 % n_f, h0 // n_f] = h1 % n_f
+    neighbors[h1 % n_f, h1 // n_f] = h0 % n_f
+    return neighbors
 
-    Clip each candidate triangle to the axial slab, then project onto the
-    normal plane. The nearest point of the convex projection lies on an
-    edge unless it contains the axis (a transverse hit already found by
-    the BVH). Allow oblique apertures on the entry and penetrated exit
-    planes. Require room between them for a complete cross-section.
+
+def _triangle_cylinder_axial_bounds(
+    pts_local: np.ndarray,
+    normal: np.ndarray,
+    u: np.ndarray,
+    radius: float,
+) -> Optional[Tuple[float, float]]:
+    """Exact closed-form [t_min, t_max] of (p dot u) over triangle T intersected with closed cylinder ||q|| <= R."""
+    taus = pts_local @ u
+    qs = pts_local - taus[:, None] * u
+    r2 = radius * radius
+    vals: List[float] = []
+
+    for i in range(3):
+        if float(np.dot(qs[i], qs[i])) <= r2:
+            vals.append(float(taus[i]))
+
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        qi, qj = qs[i], qs[j]
+        dq = qj - qi
+        a = float(np.dot(dq, dq))
+        b = float(np.dot(qi, dq))
+        c = float(np.dot(qi, qi)) - r2
+        s_cp = 0.0 if a <= 0.0 else min(1.0, max(0.0, -b / a))
+        q_cp = qi + s_cp * dq
+        if float(np.dot(q_cp, q_cp)) <= r2:
+            vals.append(float(taus[i] + s_cp * (taus[j] - taus[i])))
+        if a > 0.0:
+            disc = b * b - a * c
+            if disc >= 0.0:
+                rt = math.sqrt(disc)
+                for s in ((-b - rt) / a, (-b + rt) / a):
+                    if 0.0 <= s <= 1.0:
+                        vals.append(float(taus[i] + s * (taus[j] - taus[i])))
+
+    def _add_if_inside(q: np.ndarray) -> None:
+        d0, d1, d2 = qs[0] - q, qs[1] - q, qs[2] - q
+        w0 = float(np.dot(np.cross(d1, d2), u))
+        w1 = float(np.dot(np.cross(d2, d0), u))
+        w2 = float(np.dot(np.cross(d0, d1), u))
+        w_sum = w0 + w1 + w2
+        if abs(w_sum) > 0.0:
+            l0, l1, l2 = w0 / w_sum, w1 / w_sum, w2 / w_sum
+            if l0 >= -1e-12 and l1 >= -1e-12 and l2 >= -1e-12:
+                vals.append(float(l0 * taus[0] + l1 * taus[1] + l2 * taus[2]))
+
+    _add_if_inside(np.zeros(3, dtype=np.float64))
+    cu = float(np.dot(normal, u))
+    n_perp = normal - cu * u
+    su = float(np.linalg.norm(n_perp))
+    if su > 1e-15:
+        ghat = n_perp / su
+        _add_if_inside(radius * ghat)
+        _add_if_inside(-radius * ghat)
+
+    if not vals:
+        return None
+    return min(vals), max(vals)
+
+
+_APERTURE_COS_DIHEDRAL_MIN = math.cos(math.radians(35.0))
+_APERTURE_COS_TOTAL_MIN = math.cos(math.radians(40.0))
+
+
+def _collect_aperture_collar(
+    local: np.ndarray,
+    normals: np.ndarray,
+    face_neighbors: np.ndarray,
+    u: np.ndarray,
+    radius: float,
+    roundoff: float,
+    cap_t: float,
+    seed_faces: np.ndarray,
+    sign: int,
+) -> Tuple[bool, float, Set[int]]:
+    """Expand smooth/curved entry (sign=-1) or exit (sign=+1) aperture across shared edges inside shaft."""
+    seed_list = [int(fid) for fid in seed_faces]
+    valid_seeds: List[int] = []
+    cap_valid = bool(seed_list)
+    for fid in seed_list:
+        if sign * float(np.dot(normals[fid], u)) > 0.0:
+            valid_seeds.append(fid)
+        else:
+            cap_valid = False
+    if not valid_seeds:
+        return False, cap_t, set()
+
+    seed_normals = [normals[fid] for fid in valid_seeds]
+    min_seed_cos = min(sign * float(np.dot(sn, u)) for sn in seed_normals)
+    cos_axis_min = min(0.25, 0.5 * min_seed_cos)
+
+    visited: Set[int] = set(valid_seeds)
+    queue: List[int] = list(valid_seeds)
+    while queue:
+        cur = queue.pop()
+        n_cur = normals[cur]
+        pts_cur = local[cur]
+        q_cur = pts_cur - (pts_cur @ u)[:, None] * u
+        for idx_e in range(3):
+            nb = int(face_neighbors[cur, idx_e])
+            if nb in visited:
+                continue
+            closest, _, _ = _cp_segment_origin(q_cur[idx_e], q_cur[(idx_e + 1) % 3])
+            if float(np.linalg.norm(closest)) + roundoff >= radius:
+                continue
+            n_nb = normals[nb]
+            if sign * float(np.dot(n_nb, u)) < cos_axis_min:
+                continue
+            if float(np.dot(n_cur, n_nb)) < _APERTURE_COS_DIHEDRAL_MIN:
+                continue
+            if max(float(np.dot(n_nb, sn)) for sn in seed_normals) < _APERTURE_COS_TOTAL_MIN:
+                continue
+            visited.add(nb)
+            queue.append(nb)
+
+    collar_t = cap_t
+    for fid in visited:
+        bounds = _triangle_cylinder_axial_bounds(local[fid], normals[fid], u, radius)
+        if bounds is not None:
+            if sign < 0:
+                collar_t = max(collar_t, bounds[1])
+            else:
+                collar_t = min(collar_t, bounds[0])
+    return cap_valid, collar_t, visited
+
+
+def _shaft_contained(
+    local: np.ndarray,
+    u: np.ndarray,
+    radius: float,
+    clip_lo: float,
+    clip_hi: float,
+    core_lo: float,
+    core_hi: float,
+    eps: float,
+    roundoff: float,
+    aperture_faces: Set[int],
+) -> bool:
+    """Check the full circular shaft against lateral facets over the interior collar [clip_lo, clip_hi].
+
+    Clip each non-aperture candidate triangle strictly to [clip_lo, clip_hi], then
+    project onto the normal plane. The nearest point of the convex projection lies
+    on an edge unless it contains the axis (a transverse hit already found by the
+    BVH). Oblique and curved entry/exit apertures determine (core_lo, core_hi);
+    a complete cross-section must fit between them.
     """
-    scale = max(1.0, float(np.max(np.linalg.norm(tri, axis=2))))
-    eps = 1e-7 * scale
     radius = max(radius, eps)
-    if hi - lo <= eps:
+    if core_hi - core_lo <= eps or clip_hi - clip_lo <= eps:
         return False
-    local = tri - origin
     axial = local @ u
-    candidates = (axial.max(axis=1) >= lo) & (axial.min(axis=1) <= hi)
+    candidates = (axial.max(axis=1) >= clip_lo) & (axial.min(axis=1) <= clip_hi)
     # Cheap conservative broad phase before clipping individual facets.
     for k in range(3):
-        lower, upper = sorted((lo * u[k], hi * u[k]))
+        lower, upper = sorted((clip_lo * u[k], clip_hi * u[k]))
         candidates &= local[:, :, k].max(axis=1) >= lower - radius - roundoff
         candidates &= local[:, :, k].min(axis=1) <= upper + radius + roundoff
-    core_lo, core_hi = lo, hi
-    for cap, ids, sign in ((entry, entry_faces, -1), (exit_t, exit_faces, 1)):
-        if cap > hi + roundoff:
-            continue
-        for fid in ids:
-            n = normals[fid]
-            cosine = sign * float(n @ u)
-            if cosine <= 0.0:
-                return False
-            margin = radius * float(np.linalg.norm(np.cross(n, u))) / cosine
-            if sign < 0:
-                core_lo = max(core_lo, entry + margin)
-            else:
-                core_hi = min(core_hi, exit_t - margin)
-            # Include both halves of a triangulated planar opening.
-            coplanar = np.max(np.abs((local - cap * u) @ n), axis=1) <= 1e-9
-            candidates &= ~coplanar
-    if core_hi - core_lo <= eps:
-        return False
+    for fid in aperture_faces:
+        candidates[fid] = False
 
     for fid in np.flatnonzero(candidates):
         poly = list(local[fid])
-        for bound, sign in ((lo, 1), (hi, -1)):
+        for bound, sign in ((clip_lo, 1), (clip_hi, -1)):
             clipped = []
             for a, b in zip(poly, poly[1:] + poly[:1]):
                 da = sign * (float(a @ u) - bound)
@@ -1448,10 +1580,12 @@ def _compute_pin_bone_metrics(
     bone_bvh: TriangleBVH,
     bone_tri_local: np.ndarray,
     bone_face_normals: np.ndarray,
+    bone_face_neighbors: np.ndarray,
 ) -> Tuple[bool, float, float, Optional[float], Optional[float]]:
-    """Exact ray-mesh bone engagement, distal/lingual protrusion, and buccal entry skive angle."""
+    """Exact ray-mesh full-cross-section bone engagement, peripheral lingual protrusion, and skive angle."""
     p0 = np.asarray(pin_d["entry_point_lps"], dtype=np.float64)
     u = np.asarray(_safe_unit_vec3(pin_d["axis_entry_to_tip_lps"], "axis"), dtype=np.float64)
+    radius = float(pin_d["pin_radius_mm"])
     t_start = float(pin_d["sleeve_to_bone_offset_mm"])
     t_end = t_start + float(pin_d["drilling_depth_mm"]) + float(pin_d["drill_tip_overextend_mm"])
 
@@ -1476,9 +1610,6 @@ def _compute_pin_bone_metrics(
     # Never reset protrusion at a second cortical wall, even when the
     # nominal offset itself skips over the first exit.
     entry, exit_t = intervals[0]
-    lo, hi = max(t_start, entry), min(t_end, exit_t)
-    engagement = max(0.0, hi - lo)
-    protrusion = max(0.0, t_end - exit_t)
     entry_faces = fids[np.abs(ts - entry) <= 1e-9]
     exit_faces = fids[np.abs(ts - exit_t) <= 1e-9]
     angles = []
@@ -1488,13 +1619,34 @@ def _compute_pin_bone_metrics(
             angles.append(math.degrees(math.atan2(float(np.linalg.norm(np.cross(u, n))), cosine)))
     if not angles or not math.isfinite(max(angles)):
         return miss
-    roundoff = 32.0 * math.ulp(max(1.0, float(np.linalg.norm(p0)), float(np.linalg.norm(bone_origin)), hi))
-    if engagement and not _shaft_contained(
-        bone_tri_local, bone_face_normals, ray_o, u, pin_d["pin_radius_mm"],
-        lo, hi, entry, exit_t, roundoff, entry_faces, exit_faces,
+
+    scale = max(1.0, float(np.max(np.linalg.norm(bone_tri_local, axis=2))))
+    eps = 1e-7 * scale
+    roundoff = 32.0 * math.ulp(
+        max(1.0, float(np.linalg.norm(p0)), float(np.linalg.norm(bone_origin)), t_end, exit_t)
+    )
+    local = bone_tri_local - ray_o
+    entry_ok, core_lo_entry, entry_cap = _collect_aperture_collar(
+        local, bone_face_normals, bone_face_neighbors, u, radius, roundoff, entry, entry_faces, -1
+    )
+    # Always evaluate core_hi_exit from exit_faces even when t_end < exit_t.
+    exit_ok, core_hi_exit, exit_cap = _collect_aperture_collar(
+        local, bone_face_normals, bone_face_neighbors, u, radius, roundoff, exit_t, exit_faces, 1
+    )
+    clip_lo = max(t_start, core_lo_entry)
+    clip_hi = min(t_end, core_hi_exit)
+    engagement = max(0.0, clip_hi - clip_lo)
+    protrusion = max(0.0, t_end - max(0.0, core_hi_exit))
+
+    if engagement > 0.0 and (
+        not entry_ok
+        or not exit_ok
+        or not _shaft_contained(
+            local, u, radius, clip_lo, clip_hi, core_lo_entry, core_hi_exit, eps, roundoff, entry_cap | exit_cap
+        )
     ):
         engagement = 0.0
-    return True, engagement, protrusion, _clean_zero(max(angles)), _clean_zero(entry)
+    return True, _clean_zero(engagement), _clean_zero(protrusion), _clean_zero(max(angles)), _clean_zero(entry)
 
 
 def _frustum_sd_single(pt: np.ndarray, u: np.ndarray, length_mm: float, r0: float, r1: float) -> float:
@@ -1766,8 +1918,78 @@ def _frustum_pair_distance(
     # An end-cap start alone converges too slowly for near-parallel shafts.
     gjk_pair = (np.dot(lambdas, p1_list), np.dot(lambdas, p2_list))
     axis_pair = _closest_axis_pair(u1, L1, rel, u2, L2)
-    best_dist = float(np.linalg.norm(gjk_pair[0] - gjk_pair[1]))
-    for cur_p1, cur_p2 in (axis_pair, gjk_pair):
+
+    brent1_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_1(s: float) -> float:
+        q2 = rel + _project_point_onto_frustum(s * u1 - rel, u2, L2, r20, r21)
+        sd = _frustum_sd_single(q2, u1, L1, r10, r11)
+        if sd < brent1_seed[0]:
+            brent1_seed[0] = sd
+            brent1_seed[1] = _project_point_onto_frustum(q2, u1, L1, r10, r11)
+            brent1_seed[2] = q2
+        return sd
+
+    rmax = r10 + r11 + r20 + r21
+    t1_a = float(np.dot(rel, u1))
+    t1_b = float(np.dot(rel + L2 * u2, u1))
+    bps1 = sorted(
+        {
+            0.0,
+            L1,
+            min(L1, max(0.0, min(t1_a, t1_b) - rmax)),
+            min(L1, max(0.0, max(t1_a, t1_b) + rmax)),
+            min(L1, max(0.0, t1_a)),
+            min(L1, max(0.0, t1_b)),
+            min(L1, max(0.0, float(np.dot(axis_pair[0], u1)))),
+        }
+    )
+    if _brent_minimize_1d(_sd_along_1, 0.0, L1) <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for a_seg, b_seg in zip(bps1, bps1[1:]):
+        if b_seg > a_seg and _brent_minimize_1d(_sd_along_1, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0, True
+
+    brent2_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_2(s: float) -> float:
+        q1 = _project_point_onto_frustum(rel + s * u2, u1, L1, r10, r11)
+        sd = _frustum_sd_single(q1 - rel, u2, L2, r20, r21)
+        if sd < brent2_seed[0]:
+            brent2_seed[0] = sd
+            brent2_seed[1] = q1
+            brent2_seed[2] = rel + _project_point_onto_frustum(q1 - rel, u2, L2, r20, r21)
+        return sd
+
+    t2_a = float(np.dot(-rel, u2))
+    t2_b = float(np.dot(L1 * u1 - rel, u2))
+    bps2 = sorted(
+        {
+            0.0,
+            L2,
+            min(L2, max(0.0, min(t2_a, t2_b) - rmax)),
+            min(L2, max(0.0, max(t2_a, t2_b) + rmax)),
+            min(L2, max(0.0, t2_a)),
+            min(L2, max(0.0, t2_b)),
+            min(L2, max(0.0, float(np.dot(axis_pair[1] - rel, u2)))),
+        }
+    )
+    if _brent_minimize_1d(_sd_along_2, 0.0, L2) <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for a_seg, b_seg in zip(bps2, bps2[1:]):
+        if b_seg > a_seg and _brent_minimize_1d(_sd_along_2, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0, True
+
+    seeds = (
+        (brent1_seed[1], brent1_seed[2]),
+        (brent2_seed[1], brent2_seed[2]),
+        axis_pair,
+        gjk_pair,
+    )
+    best_dist = min(float(np.linalg.norm(pa_s - pb_s)) for pa_s, pb_s in seeds)
+    if best_dist <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for cur_p1, cur_p2 in seeds:
         for _ in range(256):
             nxt_p2 = rel + _project_point_onto_frustum(cur_p1 - rel, u2, L2, r20, r21)
             nxt_p1 = _project_point_onto_frustum(nxt_p2, u1, L1, r10, r11)
@@ -2145,6 +2367,7 @@ def evaluate_fixation_pin_qc(
         bone_tri_local[:, 2] - bone_tri_local[:, 0],
     )
     bone_face_normals = raw_normals / np.linalg.norm(raw_normals, axis=1, keepdims=True)
+    bone_face_neighbors = _build_manifold_face_neighbors(bone_f)
 
     per_pin_list: List[FixationPinMeasurement] = []
     top_reason_set: Set[str] = set()
@@ -2154,7 +2377,7 @@ def evaluate_fixation_pin_qc(
     for pd in pin_dicts:
         u_tuple = _safe_unit_vec3(pd["axis_entry_to_tip_lps"], "axis_entry_to_tip_lps")
         has_entry, bone_eng, lingual_protr, skive_deg, entry_t = _compute_pin_bone_metrics(
-            pd, bone_origin, bone_bvh, bone_tri_local, bone_face_normals
+            pd, bone_origin, bone_bvh, bone_tri_local, bone_face_normals, bone_face_neighbors
         )
 
         imp_clr: Optional[float] = None

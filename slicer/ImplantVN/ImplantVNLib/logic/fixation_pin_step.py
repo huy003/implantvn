@@ -463,8 +463,78 @@ def _frustum_pair_mirror(
     # An end-cap start alone converges too slowly for near-parallel shafts.
     gjk_pair = (np.dot(lambdas, p1_list), np.dot(lambdas, p2_list))
     axis_pair = _axis_pair_mirror(u1, L1, rel, u2, L2)
-    best_dist = float(np.linalg.norm(gjk_pair[0] - gjk_pair[1]))
-    for cur_p1, cur_p2 in (axis_pair, gjk_pair):
+
+    brent1_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_1(s: float) -> float:
+        q2 = rel + _project_frustum_mirror(s * u1 - rel, u2, L2, r20, r21)
+        sd = _frustum_sd_mirror(q2, u1, L1, r10, r11)
+        if sd < brent1_seed[0]:
+            brent1_seed[0] = sd
+            brent1_seed[1] = _project_frustum_mirror(q2, u1, L1, r10, r11)
+            brent1_seed[2] = q2
+        return sd
+
+    rmax = r10 + r11 + r20 + r21
+    t1_a = float(np.dot(rel, u1))
+    t1_b = float(np.dot(rel + L2 * u2, u1))
+    bps1 = sorted(
+        {
+            0.0,
+            L1,
+            min(L1, max(0.0, min(t1_a, t1_b) - rmax)),
+            min(L1, max(0.0, max(t1_a, t1_b) + rmax)),
+            min(L1, max(0.0, t1_a)),
+            min(L1, max(0.0, t1_b)),
+            min(L1, max(0.0, float(np.dot(axis_pair[0], u1)))),
+        }
+    )
+    if _brent_mirror(_sd_along_1, 0.0, L1) <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for a_seg, b_seg in zip(bps1, bps1[1:]):
+        if b_seg > a_seg and _brent_mirror(_sd_along_1, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0, True
+
+    brent2_seed: List[Any] = [float("inf"), axis_pair[0], axis_pair[1]]
+
+    def _sd_along_2(s: float) -> float:
+        q1 = _project_frustum_mirror(rel + s * u2, u1, L1, r10, r11)
+        sd = _frustum_sd_mirror(q1 - rel, u2, L2, r20, r21)
+        if sd < brent2_seed[0]:
+            brent2_seed[0] = sd
+            brent2_seed[1] = q1
+            brent2_seed[2] = rel + _project_frustum_mirror(q1 - rel, u2, L2, r20, r21)
+        return sd
+
+    t2_a = float(np.dot(-rel, u2))
+    t2_b = float(np.dot(L1 * u1 - rel, u2))
+    bps2 = sorted(
+        {
+            0.0,
+            L2,
+            min(L2, max(0.0, min(t2_a, t2_b) - rmax)),
+            min(L2, max(0.0, max(t2_a, t2_b) + rmax)),
+            min(L2, max(0.0, t2_a)),
+            min(L2, max(0.0, t2_b)),
+            min(L2, max(0.0, float(np.dot(axis_pair[1] - rel, u2)))),
+        }
+    )
+    if _brent_mirror(_sd_along_2, 0.0, L2) <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for a_seg, b_seg in zip(bps2, bps2[1:]):
+        if b_seg > a_seg and _brent_mirror(_sd_along_2, a_seg, b_seg) <= _CONTACT_TOL_MM:
+            return 0.0, True
+
+    seeds = (
+        (brent1_seed[1], brent1_seed[2]),
+        (brent2_seed[1], brent2_seed[2]),
+        axis_pair,
+        gjk_pair,
+    )
+    best_dist = min(float(np.linalg.norm(pa_s - pb_s)) for pa_s, pb_s in seeds)
+    if best_dist <= _CONTACT_TOL_MM:
+        return 0.0, True
+    for cur_p1, cur_p2 in seeds:
         for _ in range(256):
             nxt_p2 = rel + _project_frustum_mirror(cur_p1 - rel, u2, L2, r20, r21)
             nxt_p1 = _project_frustum_mirror(nxt_p2, u1, L1, r10, r11)
@@ -971,7 +1041,8 @@ def fixation_pin_diagnostics(
                 skives.append(sk_v)
                 entry_t = _req_float(entry_t, f"per_pin[{idx}].bone_entry_t_mm")
                 end = m_off + m_dep + m_ov
-                if not 0.0 <= entry_t < end or b_eng + l_protr > end - entry_t + 1e-9:
+                max_sum = (end - entry_t) if b_eng > 0.0 else end
+                if not 0.0 <= entry_t < end or b_eng + l_protr > max_sum + 1e-9:
                     raise FixationPinStepError(f"per_pin[{idx}].bone_entry_t_mm: OUT_OF_RANGE") from None
 
             imp_col = _req_bool(am["implant_collision"], f"per_pin[{idx}].implant_collision")

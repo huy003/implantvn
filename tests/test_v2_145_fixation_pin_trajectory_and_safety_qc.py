@@ -1356,3 +1356,264 @@ def test_23_duplicate_obstacles_and_diagnostic_mirror(monkeypatch):
             mp.setitem(vars(other), key, "abc–1")
             with pytest.raises(FixationPinStepError, match="DUPLICATE"):
                 fixation_pin_diagnostics(qc)
+
+
+# =============================================================================
+# 13. R3 Regressions — Curved & float32 Bone Collars, Sloped Lingual Monotonicity,
+#     and Skew Tapered-Frustum Interior Collisions (AUDIT_V2145R P1-1 & P1-2)
+# =============================================================================
+
+
+def _make_uv_sphere(radius: float = 25.0, n_theta: int = 64, n_phi: int = 64) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward-oriented UV sphere matching vtkSphereSource(Radius, ThetaResolution, PhiResolution)."""
+    verts: List[Tuple[float, float, float]] = [(0.0, 0.0, radius), (0.0, 0.0, -radius)]
+    n_rings = n_phi - 2
+    for i in range(1, n_phi - 1):
+        phi = math.pi * i / (n_phi - 1)
+        sp, cp = math.sin(phi), math.cos(phi)
+        for j in range(n_theta):
+            th = 2.0 * math.pi * j / n_theta
+            verts.append((radius * sp * math.cos(th), radius * sp * math.sin(th), radius * cp))
+
+    faces: List[Tuple[int, int, int]] = []
+    for j in range(n_theta):
+        jn = (j + 1) % n_theta
+        faces.append((0, 2 + j, 2 + jn))
+        last_base = 2 + (n_rings - 1) * n_theta
+        faces.append((1, last_base + jn, last_base + j))
+    for r_i in range(n_rings - 1):
+        b0 = 2 + r_i * n_theta
+        b1 = 2 + (r_i + 1) * n_theta
+        for j in range(n_theta):
+            jn = (j + 1) % n_theta
+            faces.append((b0 + j, b1 + j, b1 + jn))
+            faces.append((b0 + j, b1 + jn, b0 + jn))
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_closed_cylinder_z(
+    radius: float = 25.0, z0: float = -20.0, z1: float = 20.0, n_theta: int = 360
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward-oriented cylinder along Z (0.436 mm facets at R=25, n_theta=360)."""
+    verts: List[Tuple[float, float, float]] = [(0.0, 0.0, z0), (0.0, 0.0, z1)]
+    for z in (z0, z1):
+        for j in range(n_theta):
+            th = 2.0 * math.pi * j / n_theta
+            verts.append((radius * math.cos(th), radius * math.sin(th), z))
+    faces: List[Tuple[int, int, int]] = []
+    for j in range(n_theta):
+        jn = (j + 1) % n_theta
+        b0, b1 = 2 + j, 2 + jn
+        t0, t1 = 2 + n_theta + j, 2 + n_theta + jn
+        faces.append((0, b1, b0))
+        faces.append((1, t0, t1))
+        faces.append((b0, b1, t1))
+        faces.append((b0, t1, t0))
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_24_curved_sphere_and_fine_cylinder_bone_meshes_pass_at_low_skive() -> None:
+    th = _base_thresholds(
+        min_pin_count=1,
+        min_bone_engagement_mm=6.0,
+        max_lingual_protrusion_mm=1.0,
+        max_entry_skive_angle_deg=45.0,
+        min_pin_spread_span_mm=0.0,
+    )
+    pin_vtk = FixationPinSpec("P_VTK", (0.0, -27.0, 0.5), (0.0, 1.0, 0.0), 0.75, 2.0, 10.0, 0.0)
+
+    # (a) 64x64 R=25 mm sphere (50 mm solid diameter, skive ~ 2.81 deg) in float64 & float32
+    vs64, fs = _make_uv_sphere(25.0, 64, 64)
+    for v_mesh in (vs64, vs64.astype(np.float32)):
+        qc_s = evaluate_fixation_pin_qc([pin_vtk], bone_vertices_lps=v_mesh, bone_faces=fs, thresholds=th)
+        assert qc_s.status == "PASS" and qc_s.passed is True and qc_s.failure_reasons == ()
+        assert qc_s.min_bone_engagement_mm == pytest.approx(9.9458587, abs=2e-3)
+        assert qc_s.max_lingual_protrusion_mm == 0.0
+        assert qc_s.max_entry_skive_angle_deg is not None and 1.0 < qc_s.max_entry_skive_angle_deg < 4.0
+        assert fixation_pin_diagnostics(qc_s, case_tag="curved_sphere")["status"] == "PASS"
+
+    # (b) 0.44 mm-facet R=25 mm cylinder at 0 deg and ~2.3 deg skive in float64 & float32 + SE(3) 1000 mm
+    vc64, fc = _make_closed_cylinder_z(25.0, -20.0, 20.0, 360)
+    for x_off in (0.0, 1.0):
+        exp_eng = 10.0 - (25.0 - math.sqrt(25.0 * 25.0 - (x_off + 0.75) ** 2))
+        pin_c = FixationPinSpec("P_CYL", (x_off, -27.0, 0.5), (0.0, 1.0, 0.0), 0.75, 2.0, 10.0, 0.0)
+        for v_mesh in (vc64, vc64.astype(np.float32)):
+            qc_c = evaluate_fixation_pin_qc([pin_c], bone_vertices_lps=v_mesh, bone_faces=fc, thresholds=th)
+            assert qc_c.status == "PASS" and qc_c.failure_reasons == ()
+            assert qc_c.min_bone_engagement_mm == pytest.approx(exp_eng, abs=2e-3)
+            assert qc_c.max_lingual_protrusion_mm == 0.0
+        rot, trans = _random_se3(2401, 1000.0)
+        pin_c_se3 = FixationPinSpec(
+            "P_CYL", _se3_pt(rot, trans, pin_c.entry_point_lps), _se3_vec(rot, pin_c.axis_entry_to_tip_lps),
+            0.75, 2.0, 10.0, 0.0,
+        )
+        qc_c_se3 = evaluate_fixation_pin_qc(
+            [pin_c_se3], bone_vertices_lps=_se3_pts(rot, trans, vc64), bone_faces=fc, thresholds=th,
+        )
+        assert qc_c_se3.status == "PASS"
+        assert qc_c_se3.min_bone_engagement_mm == pytest.approx(exp_eng, abs=2e-3)
+
+    # (c) When running inside PythonSlicer (vtk available), also verify live vtkSphereSource directly
+    try:
+        import vtk  # type: ignore[import-not-found]
+        from vtk.util.numpy_support import vtk_to_numpy  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        vtk = None
+    if vtk is not None:
+        src = vtk.vtkSphereSource()
+        src.SetRadius(25.0)
+        src.SetThetaResolution(64)
+        src.SetPhiResolution(64)
+        src.Update()
+        tf = vtk.vtkTriangleFilter()
+        tf.SetInputData(src.GetOutput())
+        tf.Update()
+        pd = tf.GetOutput()
+        v_vtk = vtk_to_numpy(pd.GetPoints().GetData())
+        f_vtk = vtk_to_numpy(pd.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+        assert v_vtk.dtype == np.float32
+        qc_vtk = evaluate_fixation_pin_qc([pin_vtk], bone_vertices_lps=v_vtk, bone_faces=f_vtk, thresholds=th)
+        assert qc_vtk.status == "PASS" and qc_vtk.failure_reasons == ()
+        assert qc_vtk.min_bone_engagement_mm == pytest.approx(9.9458587, abs=2e-3)
+        assert qc_vtk.max_entry_skive_angle_deg == pytest.approx(2.8124939, abs=1e-4)
+        assert fixation_pin_diagnostics(qc_vtk, case_tag="vtk_sphere")["status"] == "PASS"
+
+
+def test_25_vtk_float32_rotated_flat_box_oblique_pins_pass() -> None:
+    vb, fb = _make_closed_box(-20.0, 20.0, 0.0, 10.0, -10.0, 2.0)
+    th = _base_thresholds(
+        min_pin_count=1,
+        min_bone_engagement_mm=6.0,
+        max_lingual_protrusion_mm=1.0,
+        max_entry_skive_angle_deg=45.0,
+        min_pin_spread_span_mm=0.0,
+    )
+    a15 = math.radians(15.0)
+    p0_local = (-2.0 * math.sin(a15), -2.0 * math.cos(a15), -4.0)
+    u_local = (math.sin(a15), math.cos(a15), 0.0)
+    exp_eng = 7.0 - 0.75 * math.tan(a15)
+
+    for seed in (7, 11, 19, 23, 31):
+        rot, trans = _random_se3(seed, 50.0)
+        vb_f64 = _se3_pts(rot, trans, vb)
+        vb_f32 = vb_f64.astype(np.float32)
+        pin = FixationPinSpec("P_F32", _se3_pt(rot, trans, p0_local), _se3_vec(rot, u_local), 0.75, 2.0, 7.0, 0.0)
+
+        qc64 = evaluate_fixation_pin_qc([pin], bone_vertices_lps=vb_f64, bone_faces=fb, thresholds=th)
+        qc32 = evaluate_fixation_pin_qc([pin], bone_vertices_lps=vb_f32, bone_faces=fb, thresholds=th)
+        assert qc64.status == "PASS" and qc32.status == "PASS"
+        assert qc64.min_bone_engagement_mm == pytest.approx(exp_eng, abs=1e-11)
+        assert qc32.min_bone_engagement_mm == pytest.approx(exp_eng, abs=1e-4)
+        assert qc32.max_lingual_protrusion_mm == pytest.approx(0.0, abs=1e-5)
+        assert qc32.max_entry_skive_angle_deg == pytest.approx(15.0, abs=1e-2)
+        assert fixation_pin_diagnostics(qc32, case_tag="f32_box")["status"] == "PASS"
+
+
+def test_26_sloped_lingual_cortex_purchase_and_protrusion_are_monotone() -> None:
+    v_sl = np.array(
+        [
+            [-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [10.0, 15.0, -10.0], [-10.0, 5.0, -10.0],
+            [-10.0, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 15.0, 10.0], [-10.0, 5.0, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    _, f_sl = _make_closed_box(-10.0, 10.0, 0.0, 10.0, -10.0, 10.0)
+    th = _base_thresholds(
+        min_pin_count=1,
+        min_bone_engagement_mm=6.0,
+        max_lingual_protrusion_mm=0.25,
+        max_entry_skive_angle_deg=45.0,
+        min_pin_spread_span_mm=0.0,
+    )
+
+    depths = (7.0, 8.5, 9.5, 9.8, 10.0, 10.05, 10.5)
+    prev_eng = -1.0
+    prev_protr = -1.0
+    seen_overpenetration = False
+    for depth in depths:
+        pin = FixationPinSpec("P_SL", (0.0, -2.0, 0.0), (0.0, 1.0, 0.0), 1.0, 2.0, depth, 0.0)
+        qc = evaluate_fixation_pin_qc([pin], bone_vertices_lps=v_sl, bone_faces=f_sl, thresholds=th)
+        exp_eng = min(depth, 9.5)
+        exp_protr = max(0.0, depth - 9.5)
+        assert qc.min_bone_engagement_mm == pytest.approx(exp_eng, abs=1e-12)
+        assert qc.max_lingual_protrusion_mm == pytest.approx(exp_protr, abs=1e-12)
+        assert qc.min_bone_engagement_mm >= prev_eng - 1e-13
+        assert qc.max_lingual_protrusion_mm >= prev_protr - 1e-13
+        prev_eng = qc.min_bone_engagement_mm
+        prev_protr = qc.max_lingual_protrusion_mm
+        if exp_protr > 0.25:
+            seen_overpenetration = True
+        if seen_overpenetration:
+            assert qc.status == "FAIL" and qc.failure_reasons == ("LINGUAL_CORTEX_OVERPENETRATION",)
+        else:
+            assert qc.status == "PASS" and qc.failure_reasons == ()
+        assert fixation_pin_diagnostics(qc, case_tag="sloped_lingual")["status"] == qc.status
+
+        rot, trans = _random_se3(2600 + int(round(depth * 100)), 1000.0)
+        pin_r = FixationPinSpec(
+            "P_SL", _se3_pt(rot, trans, pin.entry_point_lps), _se3_vec(rot, pin.axis_entry_to_tip_lps),
+            1.0, 2.0, depth, 0.0,
+        )
+        qc_r = evaluate_fixation_pin_qc(
+            [pin_r], bone_vertices_lps=_se3_pts(rot, trans, v_sl), bone_faces=f_sl, thresholds=th,
+        )
+        assert qc_r.status == qc.status
+        assert qc_r.min_bone_engagement_mm == pytest.approx(exp_eng, abs=1e-11)
+        assert qc_r.max_lingual_protrusion_mm == pytest.approx(exp_protr, abs=1e-11)
+
+
+def test_27_skew_tapered_frustum_interior_collision_and_analytic_clearance() -> None:
+    mesh = _make_closed_box(-30.0, 30.0, 0.0, 60.0, -30.0, 30.0)
+
+    # (a) Exact AUDIT_V2145R P1-2 reproducer (-8.315e-8 mm interior penetration)
+    theta0 = 0.018
+    u2_0 = np.array([0.0, math.cos(theta0), math.sin(theta0)], dtype=np.float64)
+    p2_0 = np.array([0.733614680019, 35.0, 0.0], dtype=np.float64) - 34.0 * u2_0
+    pin_tap = FixationPinSpec("P_TAP", (0.0, -2.0, 0.0), (0.0, 1.0, 0.0), 0.30, 2.0, 50.0, 0.0)
+    imp_tap = PlannedImplantObstacleSpec("IMP_TAP", tuple(p2_0), tuple(p2_0 + 35.0 * u2_0), 0.65, 0.30)
+    qc_tap = _audit_qc([pin_tap], mesh, [imp_tap], min_implant_clearance_mm=0.0)
+    assert qc_tap.status == "FAIL" and qc_tap.passed is False
+    assert qc_tap.per_pin[0].implant_collision is True
+    assert qc_tap.min_implant_clearance_mm == 0.0
+    assert qc_tap.failure_reasons == ("IMPLANT_CLEARANCE_VIOLATION",)
+    diag_tap = fixation_pin_diagnostics(qc_tap, case_tag="tapered_skew")
+    assert diag_tap["status"] == "FAIL" and diag_tap["per_pin"][0]["implant_collision"] is True
+    assert diag_tap["metrics"]["min_implant_clearance_mm"] == 0.0
+
+    # (b) Analytic interior skew tapered-frustum sweep (interior contact station t* in (0, 34), both taper directions)
+    alpha = (0.65 - 0.30) / 35.0
+    inv_cone = 1.0 / math.sqrt(1.0 + alpha * alpha)
+    for theta in (0.017, 0.018, 0.03, 0.05, 0.25, 0.9):
+        u2 = np.array([0.0, math.cos(theta), math.sin(theta)], dtype=np.float64)
+        sin_psi = alpha * inv_cone / math.sin(theta)
+        cos_psi = math.sqrt(1.0 - sin_psi * sin_psi)
+        x_contact = (0.30 + (0.65 - 34.0 * alpha) * inv_cone) / cos_psi
+        for signed_gap in (-1e-6, -8.315e-8, 0.0, 1e-7, 1e-5):
+            x0 = x_contact + signed_gap / cos_psi
+            p2 = np.array([x0, 35.0, 0.0], dtype=np.float64) - 34.0 * u2
+            for imp in (
+                PlannedImplantObstacleSpec("IMP_FWD", tuple(p2), tuple(p2 + 35.0 * u2), 0.65, 0.30),
+                PlannedImplantObstacleSpec("IMP_REV", tuple(p2 + 35.0 * u2), tuple(p2), 0.30, 0.65),
+            ):
+                qc = _audit_qc([pin_tap], mesh, [imp], min_implant_clearance_mm=0.0)
+                expect_col = signed_gap <= 0.0
+                assert qc.per_pin[0].implant_collision is expect_col
+                assert qc.passed is (not expect_col)
+                assert qc.min_implant_clearance_mm == pytest.approx(max(0.0, signed_gap), abs=1e-12)
+                assert fixation_pin_diagnostics(qc)["status"] == qc.status
+
+    # (c) SE(3) 1000 mm invariance on the -8.315e-8 mm tapered skew collision
+    for seed in range(1, 9):
+        rot, trans = _random_se3(2700 + seed, 1000.0)
+        pin_r = FixationPinSpec(
+            "P_TAP", _se3_pt(rot, trans, pin_tap.entry_point_lps), _se3_vec(rot, pin_tap.axis_entry_to_tip_lps),
+            0.30, 2.0, 50.0, 0.0,
+        )
+        imp_r = PlannedImplantObstacleSpec(
+            "IMP_TAP", _se3_pt(rot, trans, imp_tap.coronal_center_lps),
+            _se3_pt(rot, trans, imp_tap.apical_center_lps), 0.65, 0.30,
+        )
+        qc_r = _audit_qc([pin_r], (_se3_pts(rot, trans, mesh[0]), mesh[1]), [imp_r], min_implant_clearance_mm=0.0)
+        assert qc_r.status == "FAIL" and qc_r.per_pin[0].implant_collision is True
+        assert qc_r.min_implant_clearance_mm == 0.0
+        assert fixation_pin_diagnostics(qc_r)["status"] == "FAIL"
