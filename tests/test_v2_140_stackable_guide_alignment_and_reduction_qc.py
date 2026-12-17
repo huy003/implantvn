@@ -43,6 +43,7 @@ from pathlib import Path
 import sys
 from typing import Any, List, Optional, Sequence, Tuple
 import unicodedata
+import warnings
 
 import numpy as np
 import pytest
@@ -1562,3 +1563,492 @@ def test_14_real_lower_and_real_upper_stackable_guide_qc_and_se3_smoke(
     assert diag["phi_free"] is True
     assert (rg.a, rg.log) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# =============================================================================
+# 12. AUDIT_V2140 Remediation Regressions (P1-1, P1-2, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def test_15_p1_1_near_planar_z_jitter_monte_carlo_and_se3_chirality_invariance() -> None:
+    plane = _base_plane()
+    plats = _default_platforms()
+    th = _base_thresholds()
+    th_loose = _base_thresholds(max_anchor_position_mismatch_mm=100.0)
+
+    # Repro 1A: _allon4_4pin_anchors() with sub-tolerance Z-only seating jitter (+0.10, -0.10, 0, 0)
+    base_1a = _allon4_4pin_anchors()
+    dz_1a = (0.10, -0.10, 0.0, 0.0)
+    anc_1a = [
+        IndexingAnchorSpec(
+            a.anchor_id,
+            a.base_point_lps,
+            (a.base_point_lps[0], a.base_point_lps[1], a.base_point_lps[2] + dz),
+            a.axis_lps,
+            a.nominal_radius_mm,
+            a.coupling_kind,
+        )
+        for a, dz in zip(base_1a, dz_1a)
+    ]
+    qc_1a = evaluate_stackable_guide_assembly_qc(
+        anc_1a,
+        reduction_plane=plane,
+        implant_platforms_lps=plats,
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=th,
+    )
+    assert qc_1a.status == "PASS" and qc_1a.passed is True
+    assert qc_1a.improper_reflection_detected is False
+    assert qc_1a.failure_reasons == ()
+    assert stackable_guide_assembly_diagnostics(qc_1a, case_tag="repro_1a")["status"] == "PASS"
+
+    # Repro 1B: 1000-trial Monte Carlo on realistic near-planar 40x25 mm 4-pin arches (seed 777)
+    xy4 = ((-20.0, -12.5), (20.0, -12.5), (20.0, 12.5), (-20.0, 12.5))
+    for z_amp, sigma, n_trials in ((0.05, 0.06, 1000), (0.08, 0.05, 200), (0.15, 0.05, 200)):
+        rng = np.random.default_rng(777)
+        false_fails = 0
+        for _ in range(n_trials):
+            zb = 4.5 + rng.uniform(-z_amp, z_amp, size=4)
+            noise = rng.normal(0.0, sigma, size=(4, 3))
+            norms = np.linalg.norm(noise, axis=1)
+            for k in range(4):
+                if norms[k] > 0.14:
+                    noise[k] *= 0.14 / norms[k]
+            anc_mc = [
+                IndexingAnchorSpec(
+                    f"MC_{k}",
+                    (xy4[k][0], xy4[k][1], float(zb[k])),
+                    (
+                        xy4[k][0] + float(noise[k, 0]),
+                        xy4[k][1] + float(noise[k, 1]),
+                        float(zb[k]) + float(noise[k, 2]),
+                    ),
+                    (0.0, 0.0, 1.0),
+                    1.5,
+                )
+                for k in range(4)
+            ]
+            qc_mc = evaluate_stackable_guide_assembly_qc(
+                anc_mc,
+                reduction_plane=plane,
+                implant_platforms_lps=plats,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=th,
+            )
+            if qc_mc.improper_reflection_detected or qc_mc.status != "PASS":
+                false_fails += 1
+        assert false_fails == 0
+
+    # Repro 2A (valid near-planar saddle a=0.02 mm) & Repro 2B (flipped carrier (-x, y, 8 - z))
+    a = 0.02
+    base_2 = [
+        (-20.0, -12.5, 4.0 - a),
+        (20.0, -12.5, 4.0 + a),
+        (20.0, 12.5, 4.0 - a),
+        (-20.0, 12.5, 4.0 + a),
+    ]
+    carr_2a = [
+        (-20.0, -12.5, 4.0 + a),
+        (20.0, -12.5, 4.0 - a),
+        (20.0, 12.5, 4.0 + a),
+        (-20.0, 12.5, 4.0 - a),
+    ]
+    anc_2a = [
+        IndexingAnchorSpec(f"S2A_{i}", bp, cp, (0.0, 0.0, 1.0), 1.5)
+        for i, (bp, cp) in enumerate(zip(base_2, carr_2a))
+    ]
+    anc_2b = [
+        IndexingAnchorSpec(f"S2B_{i}", bp, (-bp[0], bp[1], 8.0 - bp[2]), (0.0, 0.0, 1.0), 1.5)
+        for i, bp in enumerate(base_2)
+    ]
+    for seed in [0] + list(range(1, 33)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        pl_r = _transform_plane_se3(plane, rot, trans)
+        pts_r = [_apply_se3_point(rot, trans, p) for p in plats]
+
+        qc_2a = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_2a, rot, trans),
+            reduction_plane=pl_r,
+            implant_platforms_lps=pts_r,
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th,
+        )
+        assert qc_2a.status == "PASS" and qc_2a.improper_reflection_detected is False
+        assert stackable_guide_assembly_diagnostics(qc_2a, case_tag="repro_2a")["status"] == "PASS"
+
+        qc_2b = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_2b, rot, trans),
+            reduction_plane=pl_r,
+            implant_platforms_lps=pts_r,
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_loose,
+        )
+        assert qc_2b.status == "FAIL" and qc_2b.improper_reflection_detected is True
+        assert qc_2b.failure_reasons == ("IMPROPER_REFLECTION_DETECTED",)
+        assert stackable_guide_assembly_diagnostics(qc_2b, case_tag="repro_2b")["improper_reflection_detected"] is True
+
+    # Repro 3A (narrow exact 2D mirrored triangle) & Repro 3B (32 SE(3) 1000 mm poses)
+    th_3 = _base_thresholds(max_anchor_position_mismatch_mm=2000.0)
+    pts_3a = [(-500.0, 0.0, 5.0), (500.0, 0.0, 5.0), (0.0, 0.5, 5.0)]
+    anc_3a = [
+        IndexingAnchorSpec(f"T3A_{i}", pt, (-pt[0], pt[1], pt[2]), (0.0, 0.0, 1.0), 1.5)
+        for i, pt in enumerate(pts_3a)
+    ]
+    qc_3a = evaluate_stackable_guide_assembly_qc(
+        anc_3a,
+        reduction_plane=plane,
+        implant_platforms_lps=plats,
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=th_3,
+    )
+    assert qc_3a.status == "FAIL" and qc_3a.improper_reflection_detected is True
+    assert qc_3a.failure_reasons == ("IMPROPER_REFLECTION_DETECTED",)
+    assert stackable_guide_assembly_diagnostics(qc_3a, case_tag="repro_3a")["improper_reflection_detected"] is True
+
+    h_3b = 1000.0 * math.sqrt(3.0) / 2.0 * 1e-3
+    pts_3b = [(-500.0, 0.0, 5.0), (500.0, 0.0, 5.0), (0.0, h_3b, 5.0)]
+    anc_3b = [
+        IndexingAnchorSpec(f"T3B_{i}", pt, (-pt[0], pt[1], pt[2]), (0.0, 0.0, 1.0), 1.5)
+        for i, pt in enumerate(pts_3b)
+    ]
+    for seed in [0] + list(range(201, 233)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        qc_3b = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_3b, rot, trans),
+            reduction_plane=_transform_plane_se3(plane, rot, trans),
+            implant_platforms_lps=[_apply_se3_point(rot, trans, p) for p in plats],
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_3,
+        )
+        assert qc_3b.status == "FAIL" and qc_3b.improper_reflection_detected is True
+        assert qc_3b.failure_reasons == ("IMPROPER_REFLECTION_DETECTED",)
+        assert stackable_guide_assembly_diagnostics(qc_3b, case_tag="repro_3b")["improper_reflection_detected"] is True
+
+    # Genuine 3D vertical mirror (z -> 10 - z) MUST remain caught across 16 SE(3) 1000 mm poses
+    noncoplanar_base = [
+        (-20.0, -12.0, 2.0),
+        (20.0, -12.0, 7.0),
+        (18.0, 14.0, 3.0),
+        (-18.0, 14.0, 8.5),
+    ]
+    anc_3d_mir = [
+        IndexingAnchorSpec(f"MIR3_{i}", pt, (pt[0], pt[1], 10.0 - pt[2]), (0.0, 0.0, 1.0), 1.5)
+        for i, pt in enumerate(noncoplanar_base)
+    ]
+    for seed in [0] + list(range(301, 317)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        qc_3d = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_3d_mir, rot, trans),
+            reduction_plane=_transform_plane_se3(plane, rot, trans),
+            implant_platforms_lps=[_apply_se3_point(rot, trans, p) for p in plats],
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_loose,
+        )
+        assert qc_3d.status == "FAIL" and qc_3d.improper_reflection_detected is True
+        assert qc_3d.failure_reasons == ("IMPROPER_REFLECTION_DETECTED",)
+        assert stackable_guide_assembly_diagnostics(qc_3d, case_tag="mir_3d")["improper_reflection_detected"] is True
+
+
+@pytest.mark.parametrize(
+    ("id_a", "id_b"),
+    [
+        ("PIN_1", "\uff30\uff29\uff2e\uff3f\uff11"),
+        ("PIN_1", "PIN_\uff11"),
+        ("PIN_1", "PIN_\u00b9"),
+        ("fin_1", "\ufb01n_1"),
+        ("PIN 1", "PIN\u00a01"),
+        ("ANC_2", "ANC_\u00b2"),
+    ],
+)
+def test_16_p1_2_nfkc_compatibility_duplicate_anchor_ids_rejected(id_a: str, id_b: str) -> None:
+    base_3 = _equilateral_3pin_anchors()
+    dup_anchors = [
+        IndexingAnchorSpec(id_a, base_3[0].base_point_lps, base_3[0].carrier_point_lps, (0.0, 0.0, 1.0), 1.5),
+        IndexingAnchorSpec(id_b, base_3[1].base_point_lps, base_3[1].carrier_point_lps, (0.0, 0.0, 1.0), 1.5),
+        base_3[2],
+    ]
+    with pytest.raises(StackableGuideError) as exc_eval:
+        evaluate_stackable_guide_assembly_qc(
+            dup_anchors,
+            reduction_plane=_base_plane(),
+            implant_platforms_lps=_default_platforms(),
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=_base_thresholds(),
+        )
+    assert "DUPLICATE_ANCHOR_ID" in str(exc_eval.value)
+    assert id_a not in str(exc_eval.value) and id_b not in str(exc_eval.value)
+
+    # Also verify direct StackableGuideAssemblyQC.validate & diagnostics under monkeypatched validate
+    qc_ok = evaluate_stackable_guide_assembly_qc(
+        base_3,
+        reduction_plane=_base_plane(),
+        implant_platforms_lps=_default_platforms(),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+    forged_dict = dict(object.__getattribute__(qc_ok, "__dict__"))
+    forged_dict["anchors"] = tuple(dup_anchors)
+    forged_inst = object.__new__(StackableGuideAssemblyQC)
+    object.__getattribute__(forged_inst, "__dict__").update(forged_dict)
+
+    with pytest.raises(StackableGuideError) as exc_val:
+        StackableGuideAssemblyQC.validate(forged_inst)
+    assert "DUPLICATE_ANCHOR_ID" in str(exc_val.value)
+
+    orig_validate = StackableGuideAssemblyQC.validate
+    try:
+        StackableGuideAssemblyQC.validate = lambda self: None  # type: ignore[assignment]
+        with pytest.raises(StackableGuideStepError) as exc_step:
+            stackable_guide_assembly_diagnostics(forged_inst, case_tag="nfkc_dup")
+        assert "DUPLICATE_ANCHOR_ID" in str(exc_step.value)
+        assert id_a not in str(exc_step.value) and id_b not in str(exc_step.value)
+    finally:
+        StackableGuideAssemblyQC.validate = orig_validate  # type: ignore[assignment]
+
+
+def test_17_p2_1_forged_negative_over180_and_contradictory_aggregates_rejected() -> None:
+    qc_zero = evaluate_stackable_guide_assembly_qc(
+        _equilateral_3pin_anchors(),
+        reduction_plane=_base_plane(),
+        implant_platforms_lps=_default_platforms(),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+    # Construct a 0-span / 0-area collinear setup so expected area == 0.0 and -5e-13 is within 1e-12!
+    col_anc = [
+        IndexingAnchorSpec("C1", (0.0, 0.0, 5.0), (0.0, 0.0, 5.0), (0.0, 0.0, 1.0), 1.5),
+        IndexingAnchorSpec("C2", (0.0, 0.0, 5.0), (0.0, 0.0, 5.0), (0.0, 0.0, 1.0), 1.5),
+        IndexingAnchorSpec("C3", (0.0, 0.0, 5.0), (0.0, 0.0, 5.0), (0.0, 0.0, 1.0), 1.5),
+    ]
+    qc_deg = evaluate_stackable_guide_assembly_qc(
+        col_anc,
+        reduction_plane=_base_plane(),
+        implant_platforms_lps=_default_platforms(),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+    # Antiparallel setup with exact 180.0 deg divergence
+    ap_anc = _allon4_4pin_anchors()
+    ap_anc[1] = IndexingAnchorSpec("PIN_2", ap_anc[1].base_point_lps, ap_anc[1].carrier_point_lps, (0.0, 0.0, -1.0), 1.6)
+    qc_180 = evaluate_stackable_guide_assembly_qc(
+        ap_anc,
+        reduction_plane=_base_plane(),
+        implant_platforms_lps=_default_platforms(),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+    # 0.10 mm single-pin mismatch for exact aggregate mismatch testing
+    mis_anc = _equilateral_3pin_anchors()
+    p0 = mis_anc[0].base_point_lps
+    mis_anc[0] = IndexingAnchorSpec(mis_anc[0].anchor_id, p0, (p0[0] + 0.10, p0[1], p0[2]), (0.0, 0.0, 1.0), 1.5)
+    qc_mis = evaluate_stackable_guide_assembly_qc(
+        mis_anc,
+        reduction_plane=_base_plane(),
+        implant_platforms_lps=_default_platforms(),
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+
+    tamper_cases = [
+        (qc_zero, {"max_anchor_position_mismatch_mm": -5e-13}),
+        (qc_zero, {"per_anchor_position_mismatch_mm": (-5e-13, -5e-13, -5e-13), "max_anchor_position_mismatch_mm": -5e-13}),
+        (qc_zero, {"kabsch_rms_mm": -5e-13}),
+        (qc_zero, {"max_anchor_axis_divergence_deg": -5e-13}),
+        (qc_deg, {"anchor_tripod_span_mm": -5e-13}),
+        (qc_deg, {"anchor_tripod_area_mm2": -5e-13}),
+        (qc_180, {"max_anchor_axis_divergence_deg": 180.0000000001}),
+        (qc_mis, {"max_anchor_position_mismatch_mm": 0.0999999999995}),
+        (qc_zero, {"min_reduction_plane_clearance_mm": 1.5000000000005}),
+        (qc_zero, {"min_prosthetic_conversion_space_mm": 16.500000000005}),
+    ]
+
+    orig_validate = StackableGuideAssemblyQC.validate
+    for base_qc, overrides in tamper_cases:
+        forged_kw = dict(object.__getattribute__(base_qc, "__dict__"))
+        forged_kw.update(overrides)
+        with pytest.raises(StackableGuideError):
+            StackableGuideAssemblyQC(**forged_kw)
+
+        forged_inst = object.__new__(StackableGuideAssemblyQC)
+        object.__getattribute__(forged_inst, "__dict__").update(forged_kw)
+        with pytest.raises(StackableGuideStepError):
+            stackable_guide_assembly_diagnostics(forged_inst, case_tag="p2_1_normal")
+
+        try:
+            StackableGuideAssemblyQC.validate = lambda self: None  # type: ignore[assignment]
+            with pytest.raises(StackableGuideStepError):
+                stackable_guide_assembly_diagnostics(forged_inst, case_tag="p2_1_patched")
+        finally:
+            StackableGuideAssemblyQC.validate = orig_validate  # type: ignore[assignment]
+
+
+def test_18_p2_2_malformed_userlist_and_zero_runtime_warning_extreme_kabsch() -> None:
+    valid_anc = _equilateral_3pin_anchors()
+    plane = _base_plane()
+    plats = _default_platforms()
+    th = _base_thresholds()
+
+    bad_userlists: List[UserList] = []
+    for bad_data in (None, range(10**9), {1: "a"}, {1, 2}):
+        u = UserList()
+        u.data = bad_data  # type: ignore[assignment]
+        bad_userlists.append(u)
+    u_missing = UserList()
+    del u_missing.data
+    bad_userlists.append(u_missing)
+
+    for bad_u in bad_userlists:
+        with pytest.raises(StackableGuideError):
+            evaluate_stackable_guide_assembly_qc(
+                bad_u,
+                reduction_plane=plane,
+                implant_platforms_lps=plats,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=th,
+            )
+        with pytest.raises(StackableGuideError):
+            evaluate_stackable_guide_assembly_qc(
+                valid_anc,
+                reduction_plane=plane,
+                implant_platforms_lps=bad_u,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=th,
+            )
+
+    # Extreme scale base_pts ~ 1e-100 & carrier_pts ~ 1e200 MUST emit 0 RuntimeWarnings!
+    anc_extreme = [
+        IndexingAnchorSpec("E1", (-2e-100, -1e-100, 0.0), (-2e200, -1e200, 0.0), (0.0, 0.0, 1.0), 1.5),
+        IndexingAnchorSpec("E2", (2e-100, -1e-100, 0.0), (2e200, -1e200, 0.0), (0.0, 0.0, 1.0), 1.5),
+        IndexingAnchorSpec("E3", (0.0, 2e-100, 0.0), (0.0, 2e200, 0.0), (0.0, 0.0, 1.0), 1.5),
+    ]
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("error", RuntimeWarning)
+        qc_ext = evaluate_stackable_guide_assembly_qc(
+            anc_extreme,
+            reduction_plane=plane,
+            implant_platforms_lps=plats,
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th,
+        )
+        diag_ext = stackable_guide_assembly_diagnostics(qc_ext, case_tag="p2_2_extreme")
+    assert len(wrec) == 0
+    assert qc_ext.status == "FAIL" and qc_ext.kabsch_rms_mm is not None and math.isfinite(qc_ext.kabsch_rms_mm)
+    assert diag_ext["status"] == "FAIL"
+    json.dumps(diag_ext, allow_nan=False)
+
+
+def test_19_p3_1_p3_2_near_antiparallel_se3_review_graph_hygiene_dicom_parity_and_longlong() -> None:
+    plane = _base_plane()
+    plats = _default_platforms()
+
+    # P3-1: Near-antiparallel 4-pin axes at sin(1e-9) across 20 SE(3) 1000 mm poses (seeds 501..520)
+    eps = 1e-9
+    pts_p31 = [(-20.0, -10.0, 4.0), (20.0, -10.0, 4.0), (20.0, 10.0, 4.0), (-20.0, 10.0, 4.0)]
+    axes_p31 = [
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+        (math.sin(eps), 0.0, -math.cos(eps)),
+    ]
+    anc_p31 = [IndexingAnchorSpec(f"AP_{i}", pt, pt, ax, 1.5) for i, (pt, ax) in enumerate(zip(pts_p31, axes_p31))]
+    th_180 = _base_thresholds(max_anchor_axis_divergence_deg=180.0)
+    for seed in [0] + list(range(501, 521)):
+        rot, trans = (np.eye(3), np.zeros(3)) if seed == 0 else _random_se3(seed, t_norm=1000.0)
+        qc_ap = evaluate_stackable_guide_assembly_qc(
+            _transform_anchors_se3(anc_p31, rot, trans),
+            reduction_plane=_transform_plane_se3(plane, rot, trans),
+            implant_platforms_lps=[_apply_se3_point(rot, trans, p) for p in plats],
+            total_stack_height_mm=18.0,
+            inter_tier_seating_gap_mm=0.05,
+            thresholds=th_180,
+        )
+        assert qc_ap.status == "PASS"
+        assert qc_ap.anchor_tripod_area_mm2 == pytest.approx(800.0, abs=1e-11)
+        diag_ap = stackable_guide_assembly_diagnostics(qc_ap, case_tag="p3_1_ap")
+        assert diag_ap["status"] == "PASS"
+
+    # P3-2 (a): Strict ReviewGraph runtime type & internal structure hygiene
+    qc_ok = evaluate_stackable_guide_assembly_qc(
+        _equilateral_3pin_anchors(),
+        reduction_plane=plane,
+        implant_platforms_lps=plats,
+        total_stack_height_mm=18.0,
+        inter_tier_seating_gap_mm=0.05,
+        thresholds=_base_thresholds(),
+    )
+
+    class SubReviewGraph(ReviewGraph):
+        pass
+
+    with pytest.raises(StackableGuideStepError):
+        stackable_guide_assembly_diagnostics(qc_ok, case_tag="rg_sub", review_graph=SubReviewGraph())
+
+    rg_evil_key = ReviewGraph()
+    rg_d = object.__getattribute__(rg_evil_key, "__dict__")
+    a_val = rg_d.pop("a")
+    rg_d[EvilStr("a")] = a_val
+    with pytest.raises(StackableGuideStepError):
+        stackable_guide_assembly_diagnostics(qc_ok, case_tag="rg_evil_key", review_graph=rg_evil_key)
+
+    rg_extra = ReviewGraph()
+    object.__getattribute__(rg_extra, "__dict__")["extra"] = 1
+    with pytest.raises(StackableGuideStepError):
+        stackable_guide_assembly_diagnostics(qc_ok, case_tag="rg_extra", review_graph=rg_extra)
+
+    rg_bad_art = ReviewGraph()
+    rg_bad_art.a["fake"] = {"id": "fake"}  # type: ignore[assignment]
+    with pytest.raises(StackableGuideStepError):
+        stackable_guide_assembly_diagnostics(qc_ok, case_tag="rg_bad_art", review_graph=rg_bad_art)
+
+    # P3-2 (b): Aligned fail-closed DICOM geometry key policy across core QC & diagnostics (zero echo)
+    for dkey in ("image_position_patient_mm", "image_orientation_patient"):
+        with pytest.raises(StackableGuideError) as e_anc:
+            IndexingAnchorSpec(dkey, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.5)
+        assert dkey not in str(e_anc.value)
+
+        with pytest.raises(StackableGuideError) as e_asm:
+            evaluate_stackable_guide_assembly_qc(
+                _equilateral_3pin_anchors(),
+                reduction_plane=plane,
+                implant_platforms_lps=plats,
+                total_stack_height_mm=18.0,
+                inter_tier_seating_gap_mm=0.05,
+                thresholds=_base_thresholds(),
+                assembly_id=dkey,
+            )
+        assert dkey not in str(e_asm.value)
+
+        with pytest.raises(StackableGuideStepError) as e_tag:
+            stackable_guide_assembly_diagnostics(qc_ok, case_tag=dkey)
+        assert dkey not in str(e_tag.value)
+
+    # P3-2 (c): np.longlong & np.ulonglong scalar support (LP64 macOS / LLP64 Windows)
+    th_ll = _base_thresholds(min_indexing_anchors=np.longlong(3))
+    qc_ll = evaluate_stackable_guide_assembly_qc(
+        _equilateral_3pin_anchors(),
+        reduction_plane=BoneReductionPlaneSpec((0, 0, np.longlong(10)), (0, 0, np.ulonglong(1)), np.longlong(15)),
+        implant_platforms_lps=plats,
+        total_stack_height_mm=np.longlong(18),
+        inter_tier_seating_gap_mm=np.ulonglong(0),
+        thresholds=th_ll,
+    )
+    assert qc_ll.status == "PASS" and type(qc_ll.thresholds.min_indexing_anchors) is int
+    diag_ll = stackable_guide_assembly_diagnostics(qc_ll, case_tag="np_longlong")
+    assert diag_ll["status"] == "PASS"
+    json.dumps(diag_ll, allow_nan=False)

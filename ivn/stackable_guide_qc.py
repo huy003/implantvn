@@ -36,6 +36,7 @@ import numpy as np
 
 from ivn.frames import FrameError, assert_rigid
 from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
     validate_clean_identifier,
     validate_clean_nested_payload,
@@ -62,6 +63,7 @@ _validate_clean_identifier = validate_clean_identifier
 _validate_clean_nested_payload = validate_clean_nested_payload
 _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
+_DICOM_GEOMETRY_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 _assert_rigid = assert_rigid
 
 ALLOWED_COUPLING_KINDS: Tuple[str, ...] = (
@@ -91,7 +93,12 @@ _MAX_AXIS_DIVERGENCE_THRESHOLD_DEG = 180.0
 # Scale-aware ULP boundary consistency tolerance absorbing float64 SE(3) 1000 mm roundoff.
 _BOUNDARY_REL_EPS = 1e-9
 _REVERIFY_REL_TOL = 1e-12
-_COPLANAR_SV_REL_TOL = 1e-6
+_LINEAR_2D_SV_REL_TOL = 1e-6
+_COV_2D_SV_REL_TOL = 1e-12
+_NONCOPLANAR_3D_SV_REL_TOL = 2e-2
+_NONCOPLANAR_3D_COV_REL_TOL = 4e-4
+_REFLECTION_RMS_SEP_REL_TOL = 1e-6
+_MIN_AXIS_MEAN_NORM = 1e-3
 
 _ALLOWED_NUMPY_INT_TYPES = frozenset(
     {
@@ -99,10 +106,14 @@ _ALLOWED_NUMPY_INT_TYPES = frozenset(
         np.int16,
         np.int32,
         np.int64,
+        np.intc,
+        np.longlong,
         np.uint8,
         np.uint16,
         np.uint32,
         np.uint64,
+        np.uintc,
+        np.ulonglong,
     }
 )
 _ALLOWED_NUMPY_FLOAT_TYPES = frozenset(
@@ -124,12 +135,12 @@ def _clean_zero(value: float) -> float:
 
 
 def _canonical_id_key(identifier: str) -> str:
-    return unicodedata.normalize("NFC", identifier)
+    return unicodedata.normalize("NFKC", identifier)
 
 
 def _guard_identifier(value: object, field_name: str) -> str:
     try:
-        return _validate_clean_identifier(
+        cleaned = _validate_clean_identifier(
             value,
             field_name=field_name,
             ascii_only=False,
@@ -138,6 +149,9 @@ def _guard_identifier(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise StackableGuideError(str(exc)) from None
+    if cleaned in _DICOM_GEOMETRY_KEYS:
+        raise StackableGuideError(f"{field_name}: PHI_MARKER_DETECTED")
+    return cleaned
 
 
 def _coerce_finite_float(value: object, label: str) -> float:
@@ -544,7 +558,7 @@ class StackableGuideAssemblyQC:
             seen_canonical_ids.add(ckey)
 
         rp = raw["reduction_plane"]
-        _validate_reduction_plane_raw(rp)
+        raw_rp = _validate_reduction_plane_raw(rp)
 
         raw_platforms = raw["implant_platforms_lps"]
         if (
@@ -576,18 +590,21 @@ class StackableGuideAssemblyQC:
         raw_per_anc = raw["per_anchor_position_mismatch_mm"]
         if type(raw_per_anc) is not tuple or len(raw_per_anc) != len(raw_anchors):
             raise StackableGuideError("per_anchor_position_mismatch_mm: LENGTH_MISMATCH")
+        per_anc_floats: List[float] = []
         for idx, val in enumerate(raw_per_anc):
             vf = _require_exact_float(val, f"per_anchor_position_mismatch_mm[{idx}]")
             if vf < 0.0:
                 raise StackableGuideError("per_anchor_position_mismatch_mm: NEGATIVE_VALUE")
+            per_anc_floats.append(vf)
 
         improper_ref = _require_exact_bool(raw["improper_reflection_detected"], "improper_reflection_detected")
 
         raw_per_plat = raw["per_platform_reduction_clearance_mm"]
         if type(raw_per_plat) is not tuple or len(raw_per_plat) != len(platforms_exact):
             raise StackableGuideError("per_platform_reduction_clearance_mm: LENGTH_MISMATCH")
+        per_plat_floats: List[float] = []
         for idx, val in enumerate(raw_per_plat):
-            _require_exact_float(val, f"per_platform_reduction_clearance_mm[{idx}]")
+            per_plat_floats.append(_require_exact_float(val, f"per_platform_reduction_clearance_mm[{idx}]"))
 
         min_clr = _require_exact_float(raw["min_reduction_plane_clearance_mm"], "min_reduction_plane_clearance_mm")
         min_conv = _require_exact_float(
@@ -642,6 +659,7 @@ class StackableGuideAssemblyQC:
             if not _float_matches(act_m, exp_m):
                 raise StackableGuideError(f"per_anchor_position_mismatch_mm[{idx}]: MISMATCH_RECOMPUTED")
 
+        opt_verified: Dict[str, Optional[float]] = {}
         for opt_key in (
             "max_anchor_position_mismatch_mm",
             "kabsch_rms_mm",
@@ -654,20 +672,35 @@ class StackableGuideAssemblyQC:
             if exp_v is None:
                 if act_v is not None:
                     raise StackableGuideError(f"{opt_key}: MUST_BE_NONE_WHEN_UNDEFINED")
+                opt_verified[opt_key] = None
             else:
                 act_f = _require_exact_float(act_v, opt_key)
+                if act_f < 0.0:
+                    raise StackableGuideError(f"{opt_key}: MUST_BE_NON_NEGATIVE")
+                if opt_key == "max_anchor_axis_divergence_deg" and act_f > _MAX_AXIS_DIVERGENCE_THRESHOLD_DEG:
+                    raise StackableGuideError(f"{opt_key}: OUT_OF_RANGE")
                 if not _float_matches(act_f, exp_v):  # type: ignore[arg-type]
                     raise StackableGuideError(f"{opt_key}: MISMATCH_RECOMPUTED")
+                opt_verified[opt_key] = act_f
+
+        if len(per_anc_floats) >= 1 and opt_verified["max_anchor_position_mismatch_mm"] != max(per_anc_floats):
+            raise StackableGuideError("max_anchor_position_mismatch_mm: AGGREGATE_MISMATCH")
 
         if improper_ref is not exp["improper_reflection_detected"]:
             raise StackableGuideError("improper_reflection_detected: MISMATCH_RECOMPUTED")
 
-        for idx, (act_c, exp_c) in enumerate(zip(raw_per_plat, exp["per_platform_reduction_clearance_mm"])):  # type: ignore[arg-type]
+        for idx, (act_c, exp_c) in enumerate(zip(per_plat_floats, exp["per_platform_reduction_clearance_mm"])):  # type: ignore[arg-type]
             if not _float_matches(act_c, exp_c):
                 raise StackableGuideError(f"per_platform_reduction_clearance_mm[{idx}]: MISMATCH_RECOMPUTED")
 
+        if min_clr != min(per_plat_floats):
+            raise StackableGuideError("min_reduction_plane_clearance_mm: AGGREGATE_MISMATCH")
         if not _float_matches(min_clr, exp["min_reduction_plane_clearance_mm"]):  # type: ignore[arg-type]
             raise StackableGuideError("min_reduction_plane_clearance_mm: MISMATCH_RECOMPUTED")
+        rp_target_space = raw_rp["target_restorative_space_mm"]
+        expected_conv = rp_target_space + min_clr  # type: ignore[operator]
+        if not math.isfinite(expected_conv) or min_conv != expected_conv:
+            raise StackableGuideError("min_prosthetic_conversion_space_mm: AGGREGATE_MISMATCH")
         if not _float_matches(min_conv, exp["min_prosthetic_conversion_space_mm"]):  # type: ignore[arg-type]
             raise StackableGuideError("min_prosthetic_conversion_space_mm: MISMATCH_RECOMPUTED")
 
@@ -772,31 +805,78 @@ def _convex_hull_area_2d(pts_2d: Sequence[Tuple[float, float]]) -> float:
     return _clean_zero(area)
 
 
+def _residual_rms(resid: np.ndarray, n_pts: int) -> float:
+    """Compute scale-normalized RMS of (n, 3) residual vectors immune to overflow/underflow."""
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        max_abs = float(np.max(np.abs(resid))) if resid.size else 0.0
+    if not math.isfinite(max_abs):
+        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+    if max_abs == 0.0:
+        return 0.0
+    scaled_sq: List[float] = []
+    for i in range(n_pts):
+        r0 = float(resid[i, 0]) / max_abs
+        r1 = float(resid[i, 1]) / max_abs
+        r2 = float(resid[i, 2]) / max_abs
+        nrm = math.hypot(r0, r1, r2)
+        scaled_sq.append(nrm * nrm)
+    mean_scaled_sq = math.fsum(scaled_sq) / float(n_pts)
+    if not math.isfinite(mean_scaled_sq) or mean_scaled_sq < 0.0:
+        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+    rms = max_abs * math.sqrt(mean_scaled_sq)
+    if not math.isfinite(rms) or rms < 0.0:
+        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+    return _clean_zero(rms)
+
+
 def _kabsch_so3_and_reflection(
     base_pts: Sequence[Tuple[float, float, float]],
     carrier_pts: Sequence[Tuple[float, float, float]],
     shared_axis_unit: Tuple[float, float, float],
 ) -> Tuple[float, bool]:
     """Compute proper-rotation ``SO(3)`` Kabsch RMS (validated via ``ivn.frames.assert_rigid``)
-    and ``SE(3)``-invariant improper-reflection detection across both 3D non-coplanar and 2D
-    coplanar anchor configurations.
+    and ``SE(3)``-invariant improper-reflection detection across both 2D insertion-plane and
+    genuinely 3D non-coplanar anchor configurations.
     """
     c_base, x_centered = _two_pass_centered_points(base_pts)
     c_carrier, y_centered = _two_pass_centered_points(carrier_pts)
+    n_pts = len(base_pts)
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        h_3d = x_centered.T @ y_centered
-    if not np.all(np.isfinite(h_3d)):
+        scale_x = float(np.max(np.abs(x_centered))) if x_centered.size else 0.0
+        scale_y = float(np.max(np.abs(y_centered))) if y_centered.size else 0.0
+    if not (math.isfinite(scale_x) and math.isfinite(scale_y)):
         raise StackableGuideError("anchors: KABSCH_COVARIANCE_OVERFLOW")
 
-    u_mat, s_vals, vt_mat = np.linalg.svd(h_3d)
-    r_orth = vt_mat.T @ u_mat.T
-    det_orth = float(np.linalg.det(r_orth))
-    if not math.isfinite(det_orth):
-        raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+    if scale_x == 0.0 or scale_y == 0.0:
+        r_so3 = np.eye(3, dtype=np.float64)
+        r_orth = r_so3
+        det_orth = 1.0
+        s_vals = np.zeros(3, dtype=np.float64)
+        x_norm = x_centered
+        y_norm = y_centered
+    else:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            x_norm = x_centered / scale_x
+            y_norm = y_centered / scale_y
+            h_3d = x_norm.T @ y_norm
+        if not (np.all(np.isfinite(x_norm)) and np.all(np.isfinite(y_norm)) and np.all(np.isfinite(h_3d))):
+            raise StackableGuideError("anchors: KABSCH_COVARIANCE_OVERFLOW")
 
-    d_sign = 1.0 if det_orth >= 0.0 else -1.0
-    r_so3 = vt_mat.T @ np.diag([1.0, 1.0, d_sign]) @ u_mat.T
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            try:
+                u_mat, s_vals, vt_mat = np.linalg.svd(h_3d)
+            except np.linalg.LinAlgError:
+                raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE") from None
+            r_orth = vt_mat.T @ u_mat.T
+            det_orth = float(np.linalg.det(r_orth))
+        if not (np.all(np.isfinite(r_orth)) and np.all(np.isfinite(s_vals)) and math.isfinite(det_orth)):
+            raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+
+        d_sign = 1.0 if det_orth >= 0.0 else -1.0
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            r_so3 = vt_mat.T @ np.diag([1.0, 1.0, d_sign]) @ u_mat.T
+
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         t_so3 = c_carrier - (r_so3 @ c_base)
     if not (np.all(np.isfinite(r_so3)) and np.all(np.isfinite(t_so3))):
@@ -814,42 +894,90 @@ def _kabsch_so3_and_reflection(
         resid = y_centered - (x_centered @ r_so3.T)
     if not np.all(np.isfinite(resid)):
         raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-    sq_norms = [float(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]) for row in resid]
-    mean_sq = math.fsum(sq_norms) / float(len(base_pts))
-    if not math.isfinite(mean_sq) or mean_sq < 0.0:
-        raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
-    kabsch_rms = _clean_zero(math.sqrt(mean_sq))
+    kabsch_rms = _residual_rms(resid, n_pts)
 
     # Reflection check:
-    # 1. Full-rank 3D non-coplanar anchors: det(V U^T) < 0 uniquely identifies O(3) \ SO(3).
-    # 2. Coplanar / 3-anchor setups (where s_3 == 0 in 3D): project onto the right-handed plane
-    #    perpendicular to shared_axis_unit; det(H_2D) < 0 uniquely identifies in-plane reflection.
-    if float(s_vals[0]) > 0.0 and float(s_vals[2]) > _COPLANAR_SV_REL_TOL * float(s_vals[0]):
-        improper = det_orth < 0.0
-    else:
+    # 1. Always evaluate 2D insertion-plane chirality perpendicular to shared_axis_unit using
+    #    linear singular values (1e-6) and consistent squared covariance tolerance (1e-12):
+    #    det_2d < 0 unconditionally flags IMPROPER_REFLECTION_DETECTED.
+    # 2. For pure out-of-plane 3D reflections (det_orth < 0 while det_2d >= 0), require genuine
+    #    3D non-coplanarity on both point sets (linear SV ratio > 2e-2, covariance ratio > 4e-4)
+    #    plus clear SO(3) vs O(3)\SO(3) RMS separation so sub-tolerance Z jitter on near-planar
+    #    arches never false-fires while true 3D vertical mirrors remain caught.
+    improper = False
+    if scale_x > 0.0 and scale_y > 0.0:
         e1, e2 = _orthonormal_plane_basis(shared_axis_unit)
         e_basis = np.array([e1, e2], dtype=np.float64).T  # (3, 2)
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            x_2d = x_centered @ e_basis
-            y_2d = y_centered @ e_basis
-            h_2d = x_2d.T @ y_2d
-        if not (np.all(np.isfinite(x_2d)) and np.all(np.isfinite(y_2d)) and np.all(np.isfinite(h_2d))):
+            x_2d = x_norm @ e_basis
+            y_2d = y_norm @ e_basis
+        if not (np.all(np.isfinite(x_2d)) and np.all(np.isfinite(y_2d))):
             raise StackableGuideError("anchors: KABSCH_2D_PROJECTION_OVERFLOW")
-        sx = np.linalg.svd(x_2d, compute_uv=False)
-        sy = np.linalg.svd(y_2d, compute_uv=False)
-        u2, s2, vt2 = np.linalg.svd(h_2d)
-        if (
-            float(sx[0]) > 0.0
-            and float(sx[1]) > _COPLANAR_SV_REL_TOL * float(sx[0])
-            and float(sy[0]) > 0.0
-            and float(sy[1]) > _COPLANAR_SV_REL_TOL * float(sy[0])
-            and float(s2[0]) > 0.0
-            and float(s2[1]) > _COPLANAR_SV_REL_TOL * float(s2[0])
-        ):
-            det_2d = float(np.linalg.det(vt2.T @ u2.T))
-            improper = det_2d < 0.0
-        else:
-            improper = False
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            scale_x2 = float(np.max(np.abs(x_2d))) if x_2d.size else 0.0
+            scale_y2 = float(np.max(np.abs(y_2d))) if y_2d.size else 0.0
+        if scale_x2 > 0.0 and scale_y2 > 0.0:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                x_2d_n = x_2d / scale_x2
+                y_2d_n = y_2d / scale_y2
+                h_2d = x_2d_n.T @ y_2d_n
+                try:
+                    sx = np.linalg.svd(x_2d_n, compute_uv=False)
+                    sy = np.linalg.svd(y_2d_n, compute_uv=False)
+                    u2, s2, vt2 = np.linalg.svd(h_2d)
+                except np.linalg.LinAlgError:
+                    raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE") from None
+            if not (
+                np.all(np.isfinite(sx))
+                and np.all(np.isfinite(sy))
+                and np.all(np.isfinite(s2))
+                and np.all(np.isfinite(u2))
+                and np.all(np.isfinite(vt2))
+            ):
+                raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+            if (
+                float(sx[0]) > 0.0
+                and float(sx[1]) > _LINEAR_2D_SV_REL_TOL * float(sx[0])
+                and float(sy[0]) > 0.0
+                and float(sy[1]) > _LINEAR_2D_SV_REL_TOL * float(sy[0])
+                and float(s2[0]) > 0.0
+                and float(s2[1]) > _COV_2D_SV_REL_TOL * float(s2[0])
+            ):
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    det_2d = float(np.linalg.det(vt2.T @ u2.T))
+                if not math.isfinite(det_2d):
+                    raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+                if det_2d < 0.0:
+                    improper = True
+
+        if not improper and det_orth < 0.0:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                try:
+                    sx3 = np.linalg.svd(x_norm, compute_uv=False)
+                    sy3 = np.linalg.svd(y_norm, compute_uv=False)
+                except np.linalg.LinAlgError:
+                    raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE") from None
+            if not (np.all(np.isfinite(sx3)) and np.all(np.isfinite(sy3))):
+                raise StackableGuideError("anchors: KABSCH_SVD_NONFINITE")
+            sx3_0_norm = float(sx3[0])
+            sy3_0_norm = float(sy3[0])
+            if (
+                sx3_0_norm > 0.0
+                and sy3_0_norm > 0.0
+                and min(float(sx3[2]) / sx3_0_norm, float(sy3[2]) / sy3_0_norm) > _NONCOPLANAR_3D_SV_REL_TOL
+                and float(s_vals[0]) > 0.0
+                and float(s_vals[2]) > _NONCOPLANAR_3D_COV_REL_TOL * float(s_vals[0])
+            ):
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    resid_orth = y_centered - (x_centered @ r_orth.T)
+                if not np.all(np.isfinite(resid_orth)):
+                    raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                rms_orth = _residual_rms(resid_orth, n_pts)
+                sx3_0 = scale_x * sx3_0_norm
+                if not math.isfinite(sx3_0):
+                    raise StackableGuideError("anchors: KABSCH_RESIDUAL_OVERFLOW")
+                if kabsch_rms - rms_orth > _REFLECTION_RMS_SEP_REL_TOL * max(1.0, sx3_0):
+                    improper = True
 
     return kabsch_rms, improper
 
@@ -894,7 +1022,7 @@ def _compute_stackable_qc_core(
         sum_y = math.fsum(u[1] for u in unit_axes)
         sum_z = math.fsum(u[2] for u in unit_axes)
         sum_norm = math.hypot(sum_x, sum_y, sum_z)
-        if math.isfinite(sum_norm) and sum_norm > 1e-9:
+        if math.isfinite(sum_norm) and sum_norm > _MIN_AXIS_MEAN_NORM * float(n_anchors):
             shared_axis = _safe_unit_vec3((sum_x, sum_y, sum_z), "shared_insertion_axis_lps")
         else:
             shared_axis = n_occ
@@ -913,7 +1041,7 @@ def _compute_stackable_qc_core(
                 uj = unit_axes[j]
                 sin_ij = math.hypot(*_cross3(ui, uj))
                 cos_ij = _dot3(ui, uj)
-                ang_deg = math.degrees(math.atan2(sin_ij, cos_ij))
+                ang_deg = min(_MAX_AXIS_DIVERGENCE_THRESHOLD_DEG, max(0.0, math.degrees(math.atan2(sin_ij, cos_ij))))
                 if ang_deg > div_max:
                     div_max = ang_deg
         max_axis_div = _clean_zero(div_max)
@@ -1037,12 +1165,41 @@ def _compute_stackable_qc_core(
     }
 
 
+def _materialize_bounded_sequence(
+    seq: object,
+    *,
+    max_len: int,
+    allow_empty: bool,
+    label: str,
+) -> List[object]:
+    if type(seq) not in (list, tuple, deque, UserList):
+        raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER")
+    try:
+        n_items = len(seq)  # type: ignore[arg-type]
+    except (TypeError, OverflowError, AttributeError):
+        raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER") from None
+    if type(n_items) is not int or n_items < 0 or (not allow_empty and n_items == 0) or n_items > max_len:
+        raise StackableGuideError(
+            f"{label}: EXCEEDS_MAX_COUNT" if allow_empty else f"{label}: EMPTY_OR_EXCEEDS_MAX"
+        )
+    try:
+        items = list(seq)  # type: ignore[call-overload]
+    except (TypeError, OverflowError, AttributeError, IndexError, KeyError):
+        raise StackableGuideError(f"{label}: INVALID_SEQUENCE_CONTAINER") from None
+    if len(items) != n_items or (not allow_empty and len(items) == 0) or len(items) > max_len:
+        raise StackableGuideError(
+            f"{label}: EXCEEDS_MAX_COUNT" if allow_empty else f"{label}: EMPTY_OR_EXCEEDS_MAX"
+        )
+    return items
+
+
 def _coerce_anchors_sequence(anchors: object) -> Tuple[IndexingAnchorSpec, ...]:
-    if type(anchors) not in (list, tuple, deque, UserList):
-        raise StackableGuideError("anchors: INVALID_SEQUENCE_CONTAINER")
-    items = list(anchors)  # type: ignore[call-overload]
-    if len(items) > _MAX_ANCHORS:
-        raise StackableGuideError("anchors: EXCEEDS_MAX_COUNT")
+    items = _materialize_bounded_sequence(
+        anchors,
+        max_len=_MAX_ANCHORS,
+        allow_empty=True,
+        label="anchors",
+    )
     validated: List[IndexingAnchorSpec] = []
     seen_canonical: Set[str] = set()
     for item in items:
@@ -1051,7 +1208,7 @@ def _coerce_anchors_sequence(anchors: object) -> Tuple[IndexingAnchorSpec, ...]:
         if ckey in seen_canonical:
             raise StackableGuideError("anchors: DUPLICATE_ANCHOR_ID")
         seen_canonical.add(ckey)
-        validated.append(item)
+        validated.append(item)  # type: ignore[arg-type]
     return tuple(validated)
 
 
@@ -1059,9 +1216,12 @@ def _coerce_platforms_sequence(platforms: object) -> Tuple[Tuple[float, float, f
     ptype = type(platforms)
     out: List[Tuple[float, float, float]] = []
     if ptype in (list, tuple, deque, UserList):
-        items = list(platforms)  # type: ignore[call-overload]
-        if len(items) == 0 or len(items) > _MAX_IMPLANT_PLATFORMS:
-            raise StackableGuideError("implant_platforms_lps: EMPTY_OR_EXCEEDS_MAX")
+        items = _materialize_bounded_sequence(
+            platforms,
+            max_len=_MAX_IMPLANT_PLATFORMS,
+            allow_empty=False,
+            label="implant_platforms_lps",
+        )
         for idx, pt in enumerate(items):
             out.append(_coerce_vec3(pt, f"implant_platforms_lps[{idx}]"))
         return tuple(out)
