@@ -253,7 +253,8 @@ class ShellSessionAdapter:
             self._sync_timer.stop()
         s = self.session
         if (self.suppressed or self.panel._bound is None or self.panel._bound.gate is not s.gate
-                or not self.can_edit() or s.gate.is_intake_blocked):
+                or not self.can_edit()
+                or getattr(s.gate, "is_intake_blocked", None) is not False):
             return
         if s.is_real_case() and s.real_seed is not None:
             editor = self._editor()

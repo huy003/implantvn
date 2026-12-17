@@ -656,6 +656,14 @@ def _summary_strict_clean_str(value: Any, name: str, *, enforce_id_chars: bool =
         raise ValueError(f"Từ chối trường '{name}': chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
     if enforce_id_chars and not all(_par_is_allowed_id_char(ch) for ch in value):
         raise ValueError(f"Từ chối trường '{name}': chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
+    from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+    try:
+        validate_clean_identifier(value, field_name=name, ascii_only=False, max_len=256)
+    except PhiF06GuardError:
+        raise ValueError(
+            f"Từ chối trường '{name}': phát hiện dữ liệu PHI/DICOM/F06 bị cấm; không lặp lại giá trị"
+        ) from None
     return value
 
 

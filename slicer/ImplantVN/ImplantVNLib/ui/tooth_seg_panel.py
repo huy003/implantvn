@@ -58,7 +58,7 @@ class ToothSegPanel:
         bundle = session.demo_bundle
         return (session.current_step == 3 and session.layers.mode == "clinician"
                 and session.is_real_case() and session.step_available(3)
-                and not session.gate.is_intake_blocked and bundle.pathway in _JAWS
+                and getattr(session.gate, "is_intake_blocked", None) is False and bundle.pathway in _JAWS
                 and bundle.masks.get(f"{_JAWS[bundle.pathway]}_teeth") is not None)
 
     def __init__(self, session):
