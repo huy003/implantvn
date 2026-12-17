@@ -1,24 +1,21 @@
-# V2-156 R5 — Guide STL export and sleeve BOM QC (BSP-M6-12)
-- STATUS: Both findings in `docs/audit/AUDIT_V2156R3.md` reproduced on both runtimes before correction. Changes on `team/V2-156` remain uncommitted for Coordinator review.
-- FILES: `ivn/guide_export_package_qc.py`, `tests/test_v2_156_guide_export_package_and_bom_qc.py`, `outputs/agent_mailbox/to_claude/V2-156_DONE.md`. Existing Slicer Step diagnostics exercised unchanged. No contract edits.
-- BSR_READ: Under `/Users/dinhphuhuy/Desktop/blue`, checked `x/kb/K3_guide_dossier.md`, `x/tech/functions.sqlite` (BlueSkyPlan.exe 0x140df77c0, 0x140b13140, 0x1405e2b80 and BSP_CAD.dll 0x180171850), `x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml` and `01_Original_Archive-004.7z` listing for BlueSkyPlan/BlueSkyPlan4/{wizard.xml,BSP_CAD.dll}. See also `docs/research/R-02_R-03_bsr_dossier.md:54–90`.
-- OSS_READ: Under `~/Desktop/implant/opensource/`, `Dental-CBCT-Viewer/src/core/guideValidate.ts:65–82` (channel and seat radii) and `DentCraft/crates/dentcraft-io/src/stl.rs:120–140` (little-endian f32 STL coordinates).
-- BSR_VS_OSS: Kept BSR hard-subtraction intent and the configured BOM limits. The STL writer rounds vertices independently, so QC checks clearance and wall radii again on the rounded geometry.
-- P0-1: Preserve local exterior clearance on both ends and extend through the enclosing component. Traverse section loops between axial vertex events to find the first opening. Retain unbounded centerline check.
-- P2-1: Follow edge-connected inward faces entering either rim after rounding, exclude flat source caps, and clip the wall over the full BOM interval. Only axial coverage allows rim displacement. No threshold changes.
-- GENERALIZATION: Tests 36–37 add six cases. The 0.05 mm pinhole over 0.25 mm at d=6.05 fails with zero matches and SLEEVE_BORE_MISSING_OR_OBSTRUCTED at identity and Rodrigues (2,−3,1), 0.813 rad, shifts 1000/5000 mm. Reversed axis at d=14.05 also fails. Open controls with disconnected cross-arch box pass.
-- Additional probe on both runtimes found an opening before a distant ring on the same shell at d=14.05. All three poses passed. Core QC and Step agreed.
-- Analytic vs measured maximum radial error (mm), with test limit 0.05 mm
-
-| Geometry | Expected | Measured | Verdict |
+# V2-156 R6 — Print-Export Package & Sleeve BOM QC Final Closure (BSP-M6-12)
+- STATUS: Reproduced both open findings in docs/audit/AUDIT_V2156R4.md before fix and closed both on team/V2-156 (left cleanly uncommitted for Coordinator review).
+- FILES: ivn/guide_export_package_qc.py, tests/test_v2_156_guide_export_package_and_bom_qc.py, outputs/agent_mailbox/to_claude/V2-156_DONE.md (slicer/ImplantVN/ImplantVNLib/logic/guide_export_package_step.py verified unchanged; zero edits in tests/contracts/).
+- BSR_READ: /Users/dinhphuhuy/Desktop/blue x/kb/K3_guide_dossier.md, x/tech/functions.sqlite (BlueSkyPlan.exe!0x140df77c0, 0x140b13140, 0x1405e2b80, 0x140b540e0; BSP_CAD.dll!0x180171850), x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml, and 01_Original_Archive-004.7z!BlueSkyPlan/BlueSkyPlan4/{wizard.xml,BSP_CAD.dll} (docs/research/R-02_R-03_bsr_dossier.md:54-96).
+- OSS_READ: ~/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts:65-82 (channel/seat radial checks) and ~/Desktop/implant/opensource/DentCraft/crates/dentcraft-io/src/stl.rs:120-140 (binary little-endian f32 STL serialization).
+- BSR_VS_OSS: Preserved BSR hard-cylinder sleeve subtraction & window precedence floor while enforcing continuous SE(3)-invariant 3D bore/exit clearance and binary-STL <f4 dimensional parity on rounded coordinates.
+- P0-1_FIX: Replaced 360-deg Jordan-loop exit stop with SO(2)/SE(3)-invariant near-axis cylinder (r_neigh = max(3*exp_r, r_max+3.5)) edge-connected shell traversal and exact convex triangle-cylinder axial depth spans until the first open-air axial gap.
+- P2-1_FIX: Swept <f4 2D bore slices across all vertex-free intervals of [0.0, seg_len] (excluding <f4-tilted flat source caps, reserving rim_tol_f32 strictly for missing axial end-coverage) and bridged flat exterior counterbore shoulders during rim wall traversal.
+- GENERALIZATION: Tests 38-39 verify 11.25-deg and 270-deg lateral windows in z in [-2,-1] with 0.05 mm pinhole at d=6.05, 8.0, 12.0 across 0/1000/5000 mm & reversed poses -> FAIL (SLEEVE_BORE_MISSING_OR_OBSTRUCTED); unobstructed windowed + disconnected & connected U-arch z in [-25,-21] -> PASS; stepped counterbore r_in=2.65 vs 2.54 at exit/entry/oblique 5000 mm -> STL_FLOAT32_QUANTIZATION_DEGRADATION vs PASS.
+- ANALYTIC_VS_MEASURED (max bore radial error mm, limit 0.05 mm, G1-G3 boundary _btol unchanged):
+| Geometry | Analytic Expected | Measured | Verdict |
 |---|---:|---:|---|
-| Open 32-sided tunnel | 2.5 × (1 − cos(π/32)) | 0.01203818 | PASS |
-| 64-sided source at z=5000.0003 | 2.5 × (1 − cos(π/64)) | 0.00301136 | 2.65 flare flags STL_FLOAT32_QUANTIZATION_DEGRADATION, stl_float32_safe=False |
-| Rounded 2.65 flare | 0.057840 | 0.05784006 | FAIL, SLEEVE_BORE_RADIUS_MISMATCH |
-| Rounded 2.62 control | 0.046272 | 0.04627208 | PASS for source and rounded mesh |
-
-- IMPORT: Both runtimes resolved `ivn` and `ImplantVNLib` inside the V2-156 worktree. Used LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 and IMPLANTVN_DEMO_BUNDLE_DIR.
-- PYTEST: `-q -n 1 -p no:cacheprovider tests/test_v2_156_guide_export_package_and_bom_qc.py` on macOS. Python 3.14.6 (.venv) 60 passed in 91.59s. Headless PythonSlicer 3.9.10 60 passed in 193.97s with one assertion-rewrite warning for preloaded xdist.plugin. Local pytest 8.4.2 with xdist 3.9.0 type alias adapted in memory for Python 3.9, no package edits.
-- REAL_CASES: Headless PythonSlicer module tests on real_lower and real_upper rejected raw open IOS with MESH_TOPOLOGY_INVALID. Synthetic guides at each arch centroid passed with 1000 mm pose drift <1e-11, PHI-free diagnostics and unchanged ReviewGraph.
-- GATES: Both runtimes passed AST 3.9 for all three Python files, check_portability.py (0 violations), check_windows_readiness.py (276 files, 0 findings), check_wp_gate.py --wp V2-156 --base main and git diff --check.
-- LIMITS: ESTIMATED / draft_ai, doctor confirmation required, printer calibration unverified. No GUI, end-to-end guide generation, Windows workstation, print or clinical validation. Independent sign-off pending.
+| Windowed 32-gon open tunnel + cross-arch [-25,-21] | 2.5*(1-cos(pi/32)) = 0.01203818 | 0.01203818 | PASS (pinhole d=6.05/8/12 -> FAIL) |
+| Stepped counterbore 64-gon source (z=5000.0003, zs=5000.00028) | 2.5*(1-cos(pi/64)) = 0.00301136 | 0.00301136 | r_in=2.65 -> FAIL (stl_float32_safe=False); 2.54 -> PASS |
+| Stepped counterbore <f4 rounded (r_in=2.65 / 2.54) | 0.15000010 / 0.04000012 | 0.15000010 / 0.04000012 | 2.65 -> FAIL (RADIUS_MISMATCH); 2.54 -> PASS |
+| Tapered <f4 flare (r_exit=2.65 / 2.62, R3 replay) | 0.05784006 / 0.04627208 | 0.05784006 / 0.04627208 | 2.65 -> FAIL; 2.62 -> PASS |
+- IMPORT: Verified ivn and ImplantVNLib resolve inside /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-156 on both .venv 3.14.6 and PythonSlicer 3.9.10 under LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1.
+- PYTEST: tests/test_v2_156_guide_export_package_and_bom_qc.py (-n 1, 0 skips): .venv Python 3.14.6 -> 65 passed in 95.21s; headless PythonSlicer 3.9.10 (numpy 1.26.4, zero package installs) -> 65 passed in 221.17s.
+- REAL_CASES: Headless PythonSlicer 3.9.10 with IMPLANTVN_DEMO_BUNDLE_DIR verified BOTH real_lower and real_upper: raw open IOS rejected fail-closed with MESH_TOPOLOGY_INVALID; watertight guides anchored at real CBCT_LPS arch centroids PASS with 1000 mm SE(3) drift < 1e-11, phi_free=True, and ReviewGraph immutable.
+- GATES: Passed Python 3.9 AST parse (3 files), check_portability.py (0 violations), check_windows_readiness.py (276 files, 0 findings), check_wp_gate.py --wp V2-156 --base main (OK), and git diff --check.
+- TIER: Synthetic analytical/adversarial probes + headless PythonSlicer 3.9.10 sample-bundle module verification on real_lower & real_upper (ESTIMATED / draft_ai, requires_doctor_confirmation=True, printer_calibration_verified=False). Not yet GUI, segmented CSG guide E2E, Windows workstation, physical print, or clinically validated.

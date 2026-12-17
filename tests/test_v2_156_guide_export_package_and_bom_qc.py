@@ -2506,3 +2506,194 @@ def test_37_r5_float32_flare_enters_sleeve_inside_rim_allowance(radius, safe):
     assert source.stl_float32_safe is safe
     assert source.failure_reasons == (() if safe else ("STL_FLOAT32_QUANTIZATION_DEGRADATION",))
     assert source.max_bore_radius_error_mm == pytest.approx(2.5 * (1.0 - math.cos(math.pi / 64)), abs=1e-10)
+
+
+# --------------------------------------------------------------------------------------------------
+# 15. AUDIT_V2156R4 (R6) Regression & Generalization Suite: Lateral Window Exit & Stepped Counterbore
+# --------------------------------------------------------------------------------------------------
+def _weld_watertight_parts(parts: Sequence[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    v, f = _merge_meshes(parts)
+    v, inv = np.unique(v.round(12), axis=0, return_inverse=True)
+    f = inv.reshape(-1)[f]
+    _, ix, c = np.unique(np.sort(f, axis=1), axis=0, return_index=True, return_counts=True)
+    return v, f[ix[c == 1]]
+
+
+@pytest.mark.parametrize("d", [6.05, 8.0, 12.0])
+def test_38_r6_p0_1_lateral_window_exit_tunnel_pinhole_vs_cross_arch_controls(d: float):
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    R_rot = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    exp_err32 = 2.5 * (1.0 - math.cos(math.pi / 32.0))
+
+    # (a) Exact AUDIT_V2156R4 P0-1 probe (270-deg window in z in [-2.0, -1.0]) + narrow 11.25-deg (31/32) port
+    v_w270, f_w270 = _make_layered_bore_mesh([-d - 0.30, -d - 0.05, -d, -2.0, -1.0, 6.0])
+    v_w270_pin = v_w270.copy()
+    in_270 = (v_w270_pin[:, 2] < -d - 0.10) & (np.linalg.norm(v_w270_pin[:, :2], axis=1) < 3.0)
+    v_w270_pin[in_270, :2] *= 0.05 / 2.5
+
+    v_w11, f_w11 = _weld_watertight_parts(
+        [
+            _make_hollow_cylinder_mesh(z0=-d - 0.30, z1=-d - 0.05, n_theta=32),
+            _make_hollow_cylinder_mesh(z0=-d - 0.05, z1=-d, n_theta=32),
+            _make_hollow_cylinder_mesh(z0=-d, z1=-2.0, n_theta=32),
+            _make_annular_arc_mesh(th0_deg=0.0, th1_deg=348.75, n_seg=31, z0=-2.0, z1=-1.0),
+            _make_hollow_cylinder_mesh(z0=-1.0, z1=6.0, n_theta=32),
+        ]
+    )
+    v_w11_pin = v_w11.copy()
+    in_11 = (v_w11_pin[:, 2] < -d - 0.10) & (np.linalg.norm(v_w11_pin[:, :2], axis=1) < 3.0)
+    v_w11_pin[in_11, :2] *= 0.05 / 2.5
+
+    cross_box = _make_box_mesh(1.5, 5.0, -1.0, 1.0, -25.0, -21.0)
+    v_ctrl270, f_ctrl270 = _merge_meshes([(v_w270, f_w270), cross_box])
+    v_ctrl11, f_ctrl11 = _merge_meshes([(v_w11, f_w11), cross_box])
+
+    for shift in (0.0, 1000.0, 5000.0):
+        R = R_rot if shift else np.eye(3, dtype=np.float64)
+        t = np.array([shift, -shift, shift], dtype=np.float64)
+        bom = [
+            _default_bom_entry(
+                entry_lps=_se3_vec((0.0, 0.0, 6.0), R, t),
+                exit_lps=_se3_vec((0.0, 0.0, 0.0), R, t),
+            )
+        ]
+        for vm_bad, fm_bad in ((v_w270_pin, f_w270), (v_w11_pin, f_w11)):
+            qc_bad = evaluate_guide_export_package_qc(
+                _se3_pts(vm_bad, R, t), fm_bad, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+            )
+            assert qc_bad.is_watertight_manifold and qc_bad.n_self_intersections == 0
+            assert qc_bad.status == "FAIL"
+            assert qc_bad.n_open_matched_sleeves == 0
+            assert qc_bad.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+            assert guide_export_package_diagnostics(qc_bad)["status"] == "FAIL"
+
+        for vm_ok, fm_ok in ((v_ctrl270, f_ctrl270), (v_ctrl11, f_ctrl11)):
+            qc_ok = evaluate_guide_export_package_qc(
+                _se3_pts(vm_ok, R, t), fm_ok, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+            )
+            assert qc_ok.is_watertight_manifold and qc_ok.n_self_intersections == 0
+            assert qc_ok.stl_float32_safe is True
+            assert qc_ok.status == "PASS" and qc_ok.n_open_matched_sleeves == 1
+            assert qc_ok.max_bore_radius_error_mm == pytest.approx(exp_err32, abs=1e-10)
+            assert guide_export_package_diagnostics(qc_ok)["status"] == "PASS"
+
+    # (b) Reversed-axis / coronal-entry windowed pinhole & single-shell connected U-arch cross-arch control (z in [-25, -21])
+    if d == 8.0:
+        t5 = np.array([5000.0, -5000.0, 5000.0], dtype=np.float64)
+        bom_rev = [
+            _default_bom_entry(
+                entry_lps=_se3_vec((0.0, 0.0, 0.0), R_rot, t5),
+                exit_lps=_se3_vec((0.0, 0.0, 6.0), R_rot, t5),
+            )
+        ]
+        qc_rev = evaluate_guide_export_package_qc(
+            _se3_pts(v_w11_pin, R_rot, t5), f_w11, embossed_label=_default_label(), sleeve_bom=bom_rev, thresholds=th
+        )
+        assert qc_rev.status == "FAIL" and qc_rev.failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+
+        v_uarch, f_uarch = _weld_watertight_parts(
+            [
+                _make_hollow_cylinder_mesh(z0=-3.0, z1=-2.0, r_in=2.5, r_out=5.0, n_theta=32),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=90.0, n_seg=8, r_in=2.5, r_out=5.0, z0=-2.0, z1=-1.0),
+                _make_hollow_cylinder_mesh(z0=-1.0, z1=2.0, r_in=2.5, r_out=5.0, n_theta=32),
+                _make_hollow_cylinder_mesh(z0=2.0, z1=4.0, r_in=2.5, r_out=5.0, n_theta=32),
+                _make_hollow_cylinder_mesh(z0=4.0, z1=6.0, r_in=2.5, r_out=5.0, n_theta=32),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=45.0, n_seg=4, r_in=5.0, r_out=11.0, z0=2.0, z1=4.0),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=45.0, n_seg=4, r_in=11.0, r_out=14.0, z0=2.0, z1=4.0),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=45.0, n_seg=4, r_in=11.0, r_out=14.0, z0=-21.0, z1=2.0),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=45.0, n_seg=4, r_in=11.0, r_out=14.0, z0=-25.0, z1=-21.0),
+                _make_annular_arc_mesh(th0_deg=0.0, th1_deg=45.0, n_seg=4, r_in=1.8, r_out=11.0, z0=-25.0, z1=-21.0),
+            ]
+        )
+        for shift in (0.0, 5000.0):
+            R = R_rot if shift else np.eye(3, dtype=np.float64)
+            t = np.array([shift, -shift, shift], dtype=np.float64)
+            bom_u = [
+                _default_bom_entry(
+                    entry_lps=_se3_vec((0.0, 0.0, 6.0), R, t),
+                    exit_lps=_se3_vec((0.0, 0.0, 0.0), R, t),
+                )
+            ]
+            qc_u = evaluate_guide_export_package_qc(
+                _se3_pts(v_uarch, R, t), f_uarch, embossed_label=_default_label(), sleeve_bom=bom_u, thresholds=th
+            )
+            assert qc_u.is_watertight_manifold and qc_u.n_self_intersections == 0
+            assert qc_u.status == "PASS" and qc_u.n_open_matched_sleeves == 1
+            assert guide_export_package_diagnostics(qc_u)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("r_cb, safe, exp_f32_err", [(2.65, False, 0.15000010), (2.54, True, 0.04000012)])
+def test_39_r6_p2_1_stepped_counterbore_flat_shoulder_float32_quantization(
+    r_cb: float, safe: bool, exp_f32_err: float
+):
+    th = _default_thresholds(max_mesh_volume_mm3=50000.0, max_bbox_extent_mm=200.0)
+    exp_src_err = 2.5 * (1.0 - math.cos(math.pi / 64.0))
+
+    # (a) Exact AUDIT_V2156R4 P2-1 apical-exit stepped counterbore (zs=5000.00028 rounds to 5000.00048828125 > z=5000.0003)
+    z, zs = 5000.0003, 5000.00028
+    v, f = _merge_meshes(
+        [
+            _make_hollow_cylinder_mesh(z0=z - 0.5, z1=zs, r_in=r_cb, r_out=5.0, n_theta=64),
+            _make_hollow_cylinder_mesh(z0=zs, z1=z + 6.0, r_in=r_cb, r_out=5.0, n_theta=64),
+            _make_hollow_cylinder_mesh(z0=zs, z1=z + 6.0, r_in=2.50, r_out=r_cb, n_theta=64),
+        ]
+    )
+    v, inv = np.unique(v, axis=0, return_inverse=True)
+    f = inv.reshape(-1)[f]
+    _, ix, c = np.unique(np.sort(f, axis=1), axis=0, return_index=True, return_counts=True)
+    f = f[ix[c == 1]]
+    bom = [_default_bom_entry(entry_lps=(0.0, 0.0, z + 6.0), exit_lps=(0.0, 0.0, z))]
+
+    qc_src = evaluate_guide_export_package_qc(v, f, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th)
+    assert qc_src.is_watertight_manifold and qc_src.n_self_intersections == 0
+    assert qc_src.stl_float32_safe is safe
+    assert qc_src.status == ("PASS" if safe else "FAIL")
+    assert qc_src.failure_reasons == (() if safe else ("STL_FLOAT32_QUANTIZATION_DEGRADATION",))
+    assert qc_src.max_bore_radius_error_mm == pytest.approx(exp_src_err, abs=1e-10)
+    assert guide_export_package_diagnostics(qc_src)["status"] == qc_src.status
+
+    qc_f32 = evaluate_guide_export_package_qc(
+        v.astype("<f4").astype(np.float64), f, embossed_label=_default_label(), sleeve_bom=bom, thresholds=th
+    )
+    assert qc_f32.is_watertight_manifold and qc_f32.n_self_intersections == 0
+    assert qc_f32.status == ("PASS" if safe else "FAIL")
+    assert qc_f32.failure_reasons == (() if safe else ("SLEEVE_BORE_RADIUS_MISMATCH",))
+    assert qc_f32.max_bore_radius_error_mm == pytest.approx(exp_f32_err, abs=1e-7)
+    assert guide_export_package_diagnostics(qc_f32)["status"] == qc_f32.status
+
+    # (b) Generalization: coronal-entry stepped counterbore (zse=5000.00072 -> 5000.00048828125 < ze=5000.0007)
+    #     AND oblique 5000 mm rotated stepped counterbore!
+    ze, zse = 5000.0007, 5000.00072
+    v_en, f_en = _merge_meshes(
+        [
+            _make_hollow_cylinder_mesh(z0=ze - 6.0, z1=zse, r_in=r_cb, r_out=5.0, n_theta=64),
+            _make_hollow_cylinder_mesh(z0=ze - 6.0, z1=zse, r_in=2.50, r_out=r_cb, n_theta=64),
+            _make_hollow_cylinder_mesh(z0=zse, z1=ze + 0.5, r_in=r_cb, r_out=5.0, n_theta=64),
+        ]
+    )
+    v_en, inv_e = np.unique(v_en, axis=0, return_inverse=True)
+    f_en = inv_e.reshape(-1)[f_en]
+    _, ix_e, c_e = np.unique(np.sort(f_en, axis=1), axis=0, return_index=True, return_counts=True)
+    f_en = f_en[ix_e[c_e == 1]]
+    bom_en = [_default_bom_entry(entry_lps=(0.0, 0.0, ze), exit_lps=(0.0, 0.0, ze - 6.0))]
+    qc_en = evaluate_guide_export_package_qc(v_en, f_en, embossed_label=_default_label(), sleeve_bom=bom_en, thresholds=th)
+    assert qc_en.stl_float32_safe is safe and qc_en.status == ("PASS" if safe else "FAIL")
+    assert qc_en.failure_reasons == (() if safe else ("STL_FLOAT32_QUANTIZATION_DEGRADATION",))
+
+    R_o = _rodrigues((2.0, -3.0, 1.0), 0.813)
+    t_o = np.array([5000.0, -5000.0, 5000.0], dtype=np.float64)
+    v_loc = v.copy()
+    v_loc[:, 2] -= z
+    bom_o = [
+        _default_bom_entry(
+            entry_lps=_se3_vec((0.0, 0.0, 6.0), R_o, t_o),
+            exit_lps=_se3_vec((0.0, 0.0, 0.0), R_o, t_o),
+        )
+    ]
+    qc_ob = evaluate_guide_export_package_qc(
+        _se3_pts(v_loc, R_o, t_o), f, embossed_label=_default_label(), sleeve_bom=bom_o, thresholds=th
+    )
+    assert qc_ob.is_watertight_manifold and qc_ob.n_self_intersections == 0
+    assert qc_ob.stl_float32_safe is safe and qc_ob.status == ("PASS" if safe else "FAIL")
+    assert qc_ob.failure_reasons == (() if safe else ("STL_FLOAT32_QUANTIZATION_DEGRADATION",))
+    assert guide_export_package_diagnostics(qc_ob)["status"] == qc_ob.status
