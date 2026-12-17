@@ -2169,3 +2169,35 @@ def test_20_audit_v2173r2_p2_1_near_tangent_arc_uncertainty_floor_9_of_9_poses(
     for fp in forged_payloads:
         with pytest.raises(CrestalDepthStepError):
             crestal_platform_depth_diagnostics([fp], case_tag="R4-P21-TAMPER")
+
+
+@pytest.mark.parametrize("ppm, expected", [(-1, "UNKNOWN"), (0, "UNKNOWN"), (1, "PASS")])
+def test_21_audit_v2173r3_translated_crestal_coverage_floor(ppm: int, expected: str) -> None:
+    """The edge and platform round in opposite directions after the same translation."""
+    thr = CrestalDepthThresholds(0.0, 2.5, 0.0, 1.5, 2.5, 1.8)
+    b = -2.4
+    a = 2.0 * math.cos(math.pi * 1e-4 * (1.0 + ppm * 1e-6))
+    center = np.array([0.0, b, 0.0])
+    quad = np.array([
+        [-10.0, b + a, 0.5], [10.0, b + a, 0.5],
+        [10.0, b + a + 1.0, 1.5], [-10.0, b + a + 1.0, 1.5],
+    ])
+    for shift in (0.0, 300.0, 500.0):
+        transform = np.eye(4)
+        transform[1, 3] = shift
+        fr.assert_rigid(transform)
+        translation = transform[:3, 3]
+        spec = CrestalPlatformSpec(
+            "R46", tuple(float(x) for x in center + translation), (0.0, 0.0, -1.0), 2.0
+        )
+        qc = evaluate_crestal_platform_depth_qc(spec, quad + translation, _QUAD_FACES, thresholds=thr)
+        diag = crestal_platform_depth_diagnostics([qc])
+        site = diag["sites"][0]
+        assert qc.status == diag["status"] == site["status"] == expected, shift
+        assert qc.mean_subcrestal_depth_mm == site["mean_subcrestal_depth_mm"]
+        if expected == "UNKNOWN":
+            assert qc.mean_subcrestal_depth_mm is None
+            assert qc.failure_reasons == ("NO_CRESTAL_SURFACE_COVERAGE",)
+        else:
+            assert qc.mean_subcrestal_depth_mm is not None
+            assert qc.perimeter_coverage_fraction > 1e-4 + qc.perimeter_coverage_uncertainty_fraction

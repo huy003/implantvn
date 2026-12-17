@@ -1317,10 +1317,13 @@ def _extract_triangle_circle_pieces(
     v2: float,
     h2: float,
     radius: float,
-    w0_err: float = 0.0,
-    w1_err: float = 0.0,
-    w2_err: float = 0.0,
-    plat_err: float = 0.0,
+    w0_err: Tuple[float, float, float],
+    w1_err: Tuple[float, float, float],
+    w2_err: Tuple[float, float, float],
+    plat_err: Tuple[float, float, float],
+    plat_radial_err: float,
+    u_hat: np.ndarray,
+    v_hat: np.ndarray,
 ) -> Tuple[List[_ArcPiece], List[_VertHit]]:
     """Extract exact continuous circle-perimeter arc pieces and/or near-vertical hits on ``r == radius``.
 
@@ -1361,9 +1364,19 @@ def _extract_triangle_circle_pieces(
         dy_e = by - ay
         seg_len = math.hypot(dx_e, dy_e)
         d_perp = abs(ax * dy_e - ay * dx_e) / seg_len if seg_len > 1e-14 else radius
-        world_err = _WORLD_COORD_UNC_FACTOR * max(wa_err, wb_err, plat_err)
+        # Project the coordinate half-ULPs onto the edge normal in world space.
+        # A segment point is a convex combination of its endpoints, whereas
+        # subtracting the center can add its rounding in the opposite direction.
+        normal = np.abs((dy_e * u_hat - dx_e * v_hat) / seg_len)
+        edge_err = max(float(normal @ wa_err), float(normal @ wb_err))
+        center_err = min(float(normal @ plat_err), plat_radial_err)
+        world_err = max(
+            edge_err + center_err,
+            _WORLD_COORD_UNC_FACTOR * max(math.hypot(*wa_err), math.hypot(*wb_err), math.hypot(*plat_err)),
+        )
         local_scale = max(radius, math.hypot(ax, ay, ah), math.hypot(bx, by, bh))
-        eps_d = world_err + _LOCAL_PROJ_UNC_FACTOR * _UNIT_ROUNDOFF_F64 * local_scale
+        # Allow for both the local dot product and the radial distance calculation.
+        eps_d = world_err + _LOCAL_PROJ_UNC_FACTOR * _UNIT_ROUNDOFF_F64 * (local_scale + radius)
         root_dtheta = _exact_circle_root_angular_uncertainty(d_perp, radius, eps_d)
         for t in roots:
             ix = ax if t == 0.0 else (bx if t == 1.0 else ax + t * dx_e)
@@ -2139,21 +2152,21 @@ def evaluate_crestal_platform_depth_qc(
 
     crest_pieces: List[_ArcPiece] = []
     crest_vert_hits: List[_VertHit] = []
-    plat_err = 0.5 * math.hypot(
-        math.ulp(float(plat_arr[0])),
-        math.ulp(float(plat_arr[1])),
-        math.ulp(float(plat_arr[2])),
-    )
-    v_ulp_cache: Dict[int, float] = {}
 
-    def _vertex_world_err(vi: int) -> float:
+    def _half_ulps(point: np.ndarray) -> Tuple[float, float, float]:
+        x, y, z = point
+        return 0.5 * math.ulp(x), 0.5 * math.ulp(y), 0.5 * math.ulp(z)
+
+    plat_err = _half_ulps(plat_arr)
+    # Model the scalar center projection at the world magnitude with the
+    # existing padding. Keep the original 3D error guard independently.
+    plat_radial_err = _WORLD_COORD_UNC_FACTOR * 0.5 * math.ulp(math.hypot(*plat_center))
+    v_ulp_cache: Dict[int, Tuple[float, float, float]] = {}
+
+    def _vertex_world_err(vi: int) -> Tuple[float, float, float]:
         err = v_ulp_cache.get(vi)
         if err is None:
-            err = 0.5 * math.hypot(
-                math.ulp(float(Vb[vi, 0])),
-                math.ulp(float(Vb[vi, 1])),
-                math.ulp(float(Vb[vi, 2])),
-            )
+            err = _half_ulps(Vb[vi])
             v_ulp_cache[vi] = err
         return err
 
@@ -2187,6 +2200,9 @@ def evaluate_crestal_platform_depth_qc(
             _vertex_world_err(i1),
             _vertex_world_err(i2),
             plat_err,
+            plat_radial_err,
+            u_hat,
+            v_hat,
         )
         if tri_pieces:
             crest_pieces.extend(tri_pieces)
