@@ -2837,3 +2837,163 @@ def test_42_review_keys_checked_before_lookup(container):
     with pytest.raises(GbrTentingStepError):
         gbr_tenting_diagnostics(_r3_scene(), review_graph=graph)
     assert log == []
+
+
+# AUDIT_V2147R3: no graph or audit-log callback may run during inspection.
+@pytest.mark.parametrize("hook", ["_owner", "foreign_owner", "__getattribute__", "__iter__", "__len__",
+                                  "__iter__=None", "__len__=None", "__getattribute__=None"])
+def test_43_log_hooks_never_run(monkeypatch, hook):
+    qc = _r3_scene()
+    graph = ReviewGraph()
+    graph.add(Artifact("plan", "plan"))
+    if hook == "foreign_owner":
+        # Keep the foreign log identical so the owner check is the only difference.
+        graph._log_entries = deepcopy(graph).log
+    entries = graph._log_entries
+    before = deepcopy(graph._events)
+    calls = []
+
+    def mutate(instance, *args):
+        calls.append(hook)
+        graph._events.clear()
+        if hook == "__iter__":
+            return list.__iter__(instance)
+        if hook == "__len__":
+            return list.__len__(instance)
+        return graph
+
+    name = hook.split("=")[0]
+    replacement = None if "=" in hook else mutate
+    if hook in ("_owner", "foreign_owner"):
+        name, replacement = "_owner", property(mutate)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(entries), name, replacement, raising=False)
+        with pytest.raises(GbrTentingStepError, match="review_graph"):
+            gbr_tenting_diagnostics(qc, review_graph=graph)
+    assert not calls
+    assert graph._events == before
+
+
+@pytest.mark.parametrize("target", [
+    "owner", "specs", "chain_id", "binding", "seal", "version", "event", "entry", "artifact",
+])
+def test_44_graph_nested_keys_checked_before_comparison(target):
+    graph = ReviewGraph()
+    graph.add(Artifact("plan", "plan"))
+    before = deepcopy(graph._events)
+    calls = []
+
+    class K(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            calls.append(target)
+            graph._events.clear()
+            return str.__eq__(self, other)
+
+    if target == "owner":
+        graph.log.__dict__ = {K("_owner"): graph}
+    elif target == "specs":
+        graph._artifact_specs = {K("plan"): graph._artifact_specs["plan"]}
+    elif target == "chain_id":
+        graph._chain_bindings = {((K("plan"), 1),): {}}
+    elif target == "binding":
+        graph._chain_bindings = {(("plan", 1),): {K("locked"): False}}
+    elif target == "seal":
+        graph._retired_decision_seals = {K("seal")}
+    elif target == "version":
+        graph._version_bump_ns = {K("plan"): 1}
+    elif target == "artifact":
+        art = graph.a["plan"]
+        art.__dict__ = {K(k) if k == "id" else k: v for k, v in vars(art).items()}
+    else:
+        records = graph._events if target == "event" else graph.log
+        records[0] = {K(k) if k == "artifact" else k: v for k, v in records[0].items()}
+
+    with pytest.raises(GbrTentingStepError, match="review_graph"):
+        gbr_tenting_diagnostics(_r3_scene(), review_graph=graph)
+    assert not calls
+    # Comparing a dict with a hostile key would itself invoke the callback.
+    assert len(graph._events) == 1
+    assert list(graph._events[0].values()) == list(before[0].values())
+
+
+@pytest.mark.parametrize("invalid", [
+    "extra", "dict_subclass", "nonce", "nonce_text", "versions", "version_value", "spec",
+    "bindings", "chain_version", "seals", "artifact", "missing_event", "missing_log",
+    "bad_event", "bad_log", "desync", "bad_version",
+])
+def test_45_malformed_review_storage_fails_closed(invalid):
+    graph = ReviewGraph()
+    graph.add(Artifact("plan", "plan"))
+    if invalid == "extra":
+        graph.log.__dict__["PatientName"] = "synthetic_marker"
+    elif invalid == "dict_subclass":
+        class LogState(dict):
+            pass
+        graph.log.__dict__ = LogState(_owner=graph)
+    elif invalid == "nonce":
+        graph._graph_nonce = None
+    elif invalid == "nonce_text":
+        graph._graph_nonce = "invalid"
+    elif invalid == "versions":
+        graph._version_bump_ns = []
+    elif invalid == "version_value":
+        graph._version_bump_ns["plan"] = True
+    elif invalid == "spec":
+        graph._artifact_specs.clear()
+    elif invalid == "bindings":
+        graph._chain_bindings = []
+    elif invalid == "chain_version":
+        graph._chain_bindings = {(("plan", True),): {}}
+    elif invalid == "seals":
+        graph._retired_decision_seals = []
+    elif invalid == "artifact":
+        graph.a["plan"] = {}
+    elif invalid == "missing_event":
+        graph._events.clear()
+    elif invalid == "missing_log":
+        graph.log.clear()
+    elif invalid == "bad_event":
+        graph._events[0] = []
+    elif invalid == "bad_log":
+        graph.log[0] = []
+    elif invalid == "desync":
+        graph.log[0]["note"] = "different"
+    else:
+        graph._events[0]["version"] = 2
+    before = deepcopy(vars(graph))
+    with pytest.raises(GbrTentingStepError, match="review_graph") as exc:
+        gbr_tenting_diagnostics(_r3_scene(), review_graph=graph)
+    assert "PatientName" not in str(exc.value) and "synthetic_marker" not in str(exc.value)
+    assert vars(graph) == before
+
+
+@pytest.mark.parametrize("jaw", [None, "empty", "mandible", "maxilla"])
+def test_46_valid_review_storage_and_deepcopy_unchanged(jaw):
+    qc = _r3_scene()
+    if jaw is None:
+        assert gbr_tenting_diagnostics(qc, review_graph=None)["review_graph"] == {
+            "attached": False, "mutated": False,
+        }
+        return
+    graph = ReviewGraph()
+    if jaw != "empty":
+        graph.add(Artifact(jaw, "mask"))
+        graph.add(Artifact("plan", "plan", depends_on=[jaw]))
+        graph.transition("plan", "under_review", by="reviewer", note="create")
+        graph.new_version(jaw, by="system", state="draft_ai")
+        for seal in ("first", "second"):
+            assert graph.bind_chain_decision(
+                "plan", decision_kinds=frozenset({"plan"}), mode="clinician",
+                payload_digest=seal, approved_scope=None, decision_seal=seal, decided_ns=1,
+            )
+        assert graph._retired_decision_seals == {"first"}
+    for candidate in (graph, deepcopy(graph)):
+        before = deepcopy(vars(candidate))
+        entries = candidate.log
+        info = gbr_tenting_diagnostics(qc, review_graph=candidate)["review_graph"]
+        assert info == {"attached": True, "mutated": False,
+                        "n_artifacts": len(candidate.a), "n_log_entries": len(candidate._events)}
+        assert vars(candidate) == before
+        assert candidate.log is entries and vars(entries) == {"_owner": candidate}

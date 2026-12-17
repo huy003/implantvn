@@ -50,7 +50,17 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS, _AuditLogList as _REVIEW_LOG_TYPE
+from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
+    Artifact as _ARTIFACT_CLS,
+    ReviewGraph as _REVIEW_GRAPH_CLS,
+    _AuditLogList as _AUDIT_LOG_LIST_CLS,
+    _REQUIRED_CREATE_EVENT_KEYS,
+    _REQUIRED_EVENT_KEYS,
+    _REQUIRED_LOG_KEYS,
+    _RESERVED_NOTE_RE,
+    _parse_tz_timestamp,
+)
 
 # V2-138 stores eight fields. The public log property is never instance data.
 _GRAPH_FIELDS = frozenset({
@@ -59,6 +69,16 @@ _GRAPH_FIELDS = frozenset({
 })
 _GRAPH_DICT = vars(_REVIEW_GRAPH_CLS)["__dict__"]
 _GRAPH_LOG = vars(_REVIEW_GRAPH_CLS)["log"]
+_ARTIFACT_DICT = vars(_ARTIFACT_CLS)["__dict__"]
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ARTIFACT_CLS))
+_REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
+_LOG_DICT_DESC = _AUDIT_LOG_LIST_CLS.__dict__.get("__dict__")
+_LOG_ITER = _AUDIT_LOG_LIST_CLS.__dict__.get("__iter__")
+_LOG_LEN = _AUDIT_LOG_LIST_CLS.__dict__.get("__len__")
+_LOG_GETATTR = _AUDIT_LOG_LIST_CLS.__dict__.get("__getattribute__")
+_LOG_HOOKS = (
+    ("__iter__", _LOG_ITER), ("__len__", _LOG_LEN), ("__getattribute__", _LOG_GETATTR),
+)
 
 __all__ = [
     "GbrTentingStepError",
@@ -214,6 +234,143 @@ def _req_unit_vec3(value: object, label: str) -> Tuple[float, float, float]:
     return vec
 
 
+def _plain_string_dict(value: Any) -> bool:
+    # Even a literal lookup or keys-view comparison can invoke a key's __eq__.
+    return type(value) is dict and all(type(k) is str for k in value.keys())
+
+
+def _check_audit_log_owner(log_entries: Any, review_graph: Any) -> None:
+    if type(log_entries) is not _AUDIT_LOG_LIST_CLS:
+        raise GbrTentingStepError("review_graph: INVALID_AUDIT_LOG")
+    for cls in _AUDIT_LOG_LIST_CLS.__mro__:
+        # PythonSlicer 3.9 has its own native list.__getattribute__.
+        if cls is object or cls is list:
+            continue
+        namespace = type.__getattribute__(cls, "__dict__")
+        if (
+            any(type(k) is not str for k in namespace)
+            or "_owner" in namespace
+            or namespace.get("__dict__") is not _LOG_DICT_DESC
+            or any(
+                namespace.get(name) is not pinned or (pinned is None and name in namespace)
+                for name, pinned in _LOG_HOOKS
+            )
+        ):
+            raise GbrTentingStepError("review_graph: INVALID_AUDIT_LOG_DESCRIPTOR")
+    log_state = object.__getattribute__(log_entries, "__dict__")
+    if (
+        not _plain_string_dict(log_state)
+        or set(log_state.keys()) != {"_owner"}
+        or log_state["_owner"] is not review_graph
+    ):
+        raise GbrTentingStepError("review_graph: INVALID_AUDIT_LOG_OWNER")
+
+
+def _check_review_metadata(state: Dict[str, Any]) -> None:
+    nonce = state["_graph_nonce"]
+    bumps = state["_version_bump_ns"]
+    seals = state["_retired_decision_seals"]
+    bindings = state["_chain_bindings"]
+    if (
+        type(nonce) is not str or len(nonce) != 32 or any(c not in _HEX_LOWER_CHARS for c in nonce)
+        or not _plain_string_dict(bumps)
+        or any(type(ns) is not int or ns < 0 for ns in bumps.values())
+        or type(seals) is not set or any(type(seal) is not str for seal in seals)
+        or type(bindings) is not dict
+    ):
+        raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_STATE")
+    # decision_chain_key is a tuple of (artifact ID, version) pairs.
+    for chain, record in bindings.items():
+        if type(chain) is not tuple or not chain or not _plain_string_dict(record):
+            raise GbrTentingStepError("review_graph: INVALID_CHAIN_BINDING")
+        for pair in chain:
+            if (
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1
+            ):
+                raise GbrTentingStepError("review_graph: INVALID_CHAIN_BINDING")
+
+
+def _review_artifact_states(artifacts: Any, specs: Any) -> Dict[str, Tuple[int, str]]:
+    if (
+        not _plain_string_dict(artifacts) or not _plain_string_dict(specs)
+        or specs.keys() != artifacts.keys()
+    ):
+        raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_CONTAINERS")
+    current = {}
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ARTIFACT_CLS:
+            raise GbrTentingStepError("review_graph: INVALID_ARTIFACT")
+        raw = _ARTIFACT_DICT.__get__(artifact)
+        if not _plain_string_dict(raw) or raw.keys() != _ARTIFACT_FIELDS:
+            raise GbrTentingStepError("review_graph: INVALID_ARTIFACT")
+        spec = specs[aid]
+        deps = raw["depends_on"]
+        if (
+            type(raw["id"]) is not str or raw["id"] != aid or not aid
+            or type(raw["kind"]) is not str or not raw["kind"]
+            or type(raw["version"]) is not int or raw["version"] < 1
+            or type(raw["state"]) is not str or raw["state"] not in _REVIEW_STATES
+            or type(deps) is not list or any(type(d) is not str for d in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+            or spec != (raw["kind"], tuple(deps))
+        ):
+            raise GbrTentingStepError("review_graph: INVALID_ARTIFACT")
+        current[aid] = (raw["version"], raw["state"])
+    return current
+
+
+def _check_review_events(events: Any, entries: Any, specs: dict, current: dict) -> None:
+    if type(events) is not list or len(events) != list.__len__(entries):
+        raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+    previous = None
+    seen = {}
+    for ev, log in zip(events, list.__iter__(entries)):
+        if not _plain_string_dict(ev) or not _plain_string_dict(log):
+            raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        op = ev.get("op")
+        if type(op) is not str or op not in ("create", "transition", "new_version", "cascade_superseded", "manual"):
+            raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        keys = _REQUIRED_CREATE_EVENT_KEYS if op == "create" else _REQUIRED_EVENT_KEYS
+        if ev.keys() != keys or log.keys() != _REQUIRED_LOG_KEYS:
+            raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        # Compare only exact scalar values, including the displayed form of reserved notes.
+        for key in _REQUIRED_LOG_KEYS:
+            value = ev[key]
+            if not (key == "from" and value is None) and type(value) is not str:
+                raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+            if key == "note" and op == "transition" and _RESERVED_NOTE_RE.fullmatch(value):
+                value = f"clinician_note: {value}"
+            if type(log[key]) is not type(value) or log[key] != value:
+                raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        stamp = _parse_tz_timestamp(ev["t"])
+        aid, version = ev["artifact"], ev["version"]
+        if (
+            stamp is None or (previous is not None and stamp < previous)
+            or aid not in specs or type(version) is not int or version < 1
+            or ev["to"] not in _REVIEW_STATES or not ev["by"].strip()
+        ):
+            raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        previous = stamp
+        if op == "create":
+            deps = ev["depends_on"]
+            if (
+                aid in seen or ev["from"] is not None or ev["to"] != "draft_ai"
+                or type(ev["kind"]) is not str or (type(deps) is not tuple and type(deps) is not list)
+                or any(type(d) is not str or d not in seen for d in deps)
+                or (ev["kind"], tuple(deps)) != specs[aid]
+            ):
+                raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        else:
+            prior_version = version - 1 if op == "new_version" else version
+            if seen.get(aid) != (prior_version, ev["from"]):
+                raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+        seen[aid] = (version, ev["to"])
+    if seen != current:
+        raise GbrTentingStepError("review_graph: MALFORMED_EVENTS")
+
+
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     if review_graph is None:
         return {"attached": False, "mutated": False}
@@ -223,8 +380,11 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     for base in _REVIEW_GRAPH_CLS.__mro__:
         if base is object:
             break
-        namespace = vars(base)
-        if "__getattribute__" in namespace or not _GRAPH_FIELDS.isdisjoint(namespace):
+        namespace = type.__getattribute__(base, "__dict__")
+        if (
+            any(type(k) is not str for k in namespace)
+            or "__getattribute__" in namespace or not _GRAPH_FIELDS.isdisjoint(namespace)
+        ):
             raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
         if base is _REVIEW_GRAPH_CLS:
             if namespace.get("__dict__") is not _GRAPH_DICT or namespace.get("log") is not _GRAPH_LOG:
@@ -232,19 +392,15 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         elif "__dict__" in namespace or "log" in namespace:
             raise GbrTentingStepError("review_graph: INVALID_REVIEW_GRAPH_DESCRIPTOR")
 
-    # Even a lookup by a literal can invoke a stored str subclass's __eq__.
     state = _GRAPH_DICT.__get__(review_graph)
-    if type(state) is not dict or any(type(k) is not str for k in state) or state.keys() != _GRAPH_FIELDS:
+    if not _plain_string_dict(state) or state.keys() != _GRAPH_FIELDS:
         raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_STATE")
     artifacts = state["a"]
     log_entries = state["_log_entries"]
-    if (
-        type(artifacts) is not dict or any(type(k) is not str for k in artifacts)
-        or type(state["_events"]) is not list
-        or type(log_entries) is not _REVIEW_LOG_TYPE
-        or getattr(log_entries, "_owner", None) is not review_graph
-    ):
-        raise GbrTentingStepError("review_graph: MALFORMED_REVIEW_GRAPH_CONTAINERS")
+    _check_audit_log_owner(log_entries, review_graph)
+    _check_review_metadata(state)
+    current = _review_artifact_states(artifacts, state["_artifact_specs"])
+    _check_review_events(state["_events"], log_entries, state["_artifact_specs"], current)
     return {
         "attached": True,
         "mutated": False,
