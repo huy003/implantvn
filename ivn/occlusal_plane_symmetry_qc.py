@@ -146,7 +146,7 @@ _DICOM_TAG: Final = _compile_pattern(
 # Preserve word boundaries and case for HU/GV compounds, including Vietnamese
 # syllables such as "khu" and "thu". Bone grades can be written with separators.
 _GLUED_F06: Final = _compile_pattern(
-    r"(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+    r"(?-i:(?<![A-Za-z])(?!(?:[CcKkNnPpTt]|[Aa]rc)hu(?![a-z]))[A-Za-z][a-z]+(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
     r"|(?i:d[\W_]*[1-5][\W_]*b[\W_]*o[\W_]*n[\W_]*e)"
 )
 
