@@ -1394,6 +1394,144 @@ def _point_near_component_boundary_3d(
     return False
 
 
+def _build_plane_basis_3d(u_hat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Build deterministic right-handed orthonormal basis ``(e1, e2)`` perpendicular to ``u_hat`` (``e1 x e2 = u_hat``)."""
+    ax0, ax1, ax2 = abs(float(u_hat[0])), abs(float(u_hat[1])), abs(float(u_hat[2]))
+    if ax0 <= ax1 and ax0 <= ax2:
+        helper = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    elif ax1 <= ax2:
+        helper = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        helper = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e1 = np.cross(helper, u_hat)
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(u_hat, e1)
+    e2 = e2 / float(np.linalg.norm(e2))
+    return e1, e2
+
+
+def _extract_symbolic_section_segments_2d(
+    va: np.ndarray,
+    vb: np.ndarray,
+    vc: np.ndarray,
+    sa: np.ndarray,
+    sb: np.ndarray,
+    sc: np.ndarray,
+    p_center: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    s_0: float,
+    eps_s: float,
+    scale: float,
+    *,
+    above_strict: bool,
+) -> np.ndarray:
+    """Extract exact CCW closed 1-cycle 2D boundary segments of limiting plane section ``s = s_0 ± 0^+``.
+
+    Using symbolic perturbation ``above = (s > s_0 + eps_s)`` for ``s_0 + 0^+`` and
+    ``above = (s >= s_0 - eps_s)`` for ``s_0 - 0^+``, every crossing triangle of an outward closed
+    2-manifold contributes exactly one directed edge ``p_(above->below) -> p_(below->above)`` with
+    the solid interior strictly on its left. Shared straddling edges use canonical ``lo -> hi``
+    interpolation so endpoints match bit-for-bit across adjacent faces, yielding a closed 1-cycle
+    even across horizontal creases, coplanar faces, and non-convex cavities.
+    """
+    if above_strict:
+        ab_a = sa > s_0 + eps_s
+        ab_b = sb > s_0 + eps_s
+        ab_c = sc > s_0 + eps_s
+    else:
+        ab_a = sa >= s_0 - eps_s
+        ab_b = sb >= s_0 - eps_s
+        ab_c = sc >= s_0 - eps_s
+
+    cross_mask = ~((ab_a == ab_b) & (ab_b == ab_c))
+    cross_idx = np.flatnonzero(cross_mask)
+    if len(cross_idx) == 0:
+        return np.empty((0, 4), dtype=np.float64)
+
+    min_seg_len = 1e-14 * scale
+    segs: List[Tuple[float, float, float, float]] = []
+    for k in cross_idx.tolist():
+        verts_k = (va[k], vb[k], vc[k])
+        svals_k = (float(sa[k]), float(sb[k]), float(sc[k]))
+        ab_k = (bool(ab_a[k]), bool(ab_b[k]), bool(ab_c[k]))
+        p_start: Optional[np.ndarray] = None
+        p_end: Optional[np.ndarray] = None
+        for e_idx in range(3):
+            nxt = (e_idx + 1) % 3
+            if ab_k[e_idx] == ab_k[nxt]:
+                continue
+            vi, si = verts_k[e_idx], svals_k[e_idx]
+            vj, sj = verts_k[nxt], svals_k[nxt]
+            if abs(si - s_0) <= eps_s:
+                pt = vi
+            elif abs(sj - s_0) <= eps_s:
+                pt = vj
+            elif si < sj:
+                t = (s_0 - si) / (sj - si)
+                pt = vi + t * (vj - vi)
+            else:
+                t = (s_0 - sj) / (si - sj)
+                pt = vj + t * (vi - vj)
+            if ab_k[e_idx]:
+                p_start = pt
+            else:
+                p_end = pt
+        if p_start is None or p_end is None:
+            continue
+        ds = p_start - p_center
+        de = p_end - p_center
+        x0 = float(np.dot(ds, e1))
+        y0 = float(np.dot(ds, e2))
+        x1 = float(np.dot(de, e1))
+        y1 = float(np.dot(de, e2))
+        if math.hypot(x1 - x0, y1 - y0) > min_seg_len:
+            segs.append((x0, y0, x1, y1))
+
+    if not segs:
+        return np.empty((0, 4), dtype=np.float64)
+    return np.asarray(segs, dtype=np.float64)
+
+
+def _winding_number_2d(qx: float, qy: float, segs: np.ndarray) -> float:
+    """Exact 2D winding number of a closed directed 1-cycle ``segs`` around ``(qx, qy)``."""
+    dx0 = segs[:, 0] - qx
+    dy0 = segs[:, 1] - qy
+    dx1 = segs[:, 2] - qx
+    dy1 = segs[:, 3] - qy
+    cross = dx0 * dy1 - dy0 * dx1
+    dot = dx0 * dx1 + dy0 * dy1
+    angles = np.arctan2(cross, dot)
+    return math.fsum(angles.tolist()) / (2.0 * math.pi)
+
+
+def _clip_segment_to_open_disk_2d(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    r_eff: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Numerically stable clip of directed segment ``(x0, y0) -> (x1, y1)`` to open disk ``r < r_eff``."""
+    dx = x1 - x0
+    dy = y1 - y0
+    a = dx * dx + dy * dy
+    if a <= 1e-28:
+        return None
+    t_closest = -(x0 * dx + y0 * dy) / a
+    px = x0 + t_closest * dx
+    py = y0 + t_closest * dy
+    rem = r_eff * r_eff - (px * px + py * py)
+    if rem <= 0.0:
+        return None
+    half_dt = math.sqrt(rem / a)
+    t0 = max(0.0, t_closest - half_dt)
+    t1 = min(1.0, t_closest + half_dt)
+    if t1 <= t0 + 1e-14:
+        return None
+    return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+
+
 def _disk_interior_penetrates_closed_component_3d(
     v_w: np.ndarray,
     comp_faces: np.ndarray,
@@ -1403,17 +1541,27 @@ def _disk_interior_penetrates_closed_component_3d(
 ) -> bool:
     """Exact SO(3)-invariant test whether open disk ``{s = s_0, rho < radius}`` intersects closed solid interior.
 
-    Handles keyless disks (``drill_key_height_mm == 0.0``) and ultra-thin slabs (``<= 1e-9 mm``):
-    1. Broad-phase axial span cull (rejects solids wholly above/below or merely touching ``s = s_0``).
-    2. Exact solid-angle containment of disk center ``s_0 * u_hat`` (guarded against boundary coincidence).
-    3. Exact plane-slice intersection of strictly straddling faces against open disk ``rho < radius - eps_r``.
-    4. Certified interior probe fallback for horizontal creases/edges lying directly on ``s = s_0``.
+    Handles keyless disks (``drill_key_height_mm == 0.0``) and ultra-thin slabs (``<= 1e-9 mm``)
+    across arbitrary polyhedra including horizontal creases, acute ridges, coplanar caps, and cavities:
+    1. Broad-phase axial span cull (rejects solids wholly above/below or merely resting on ``s = s_0``).
+    2. Exact 3D Van Oosterom-Strackee solid-angle containment of disk center ``s_0 * u_hat``.
+    3. Exact symbolic limiting 2D plane sections ``P_+ = lim_{d->0+} (Omega ∩ {s = s_0 + d})`` and
+       ``P_- = lim_{d->0+} (Omega ∩ {s = s_0 - d})``; a point ``q`` in ``{s = s_0}`` lies in
+       ``int(Omega)`` iff it lies strictly inside ``int(P_+) ∩ int(P_-)`` (eliminating all exterior
+       tangencies and one-sided coplanar touches).
+    4. Fast O(M) clipped-edge inward-normal witness pass, followed by complete exact 2D vertical-slab
+       arrangement decomposition of ``(∂P_+ ∪ ∂P_-) ∩ D(0, r_eff)`` with exact 2D winding + 3D
+       Van Oosterom-Strackee solid-angle certification.
     """
     c_vidx = np.unique(comp_faces)
     cv = v_w[c_vidx]
     s_cv = cv @ u_hat
-    eps_s = 1e-10 * max(1.0, radius)
-    eps_r = 1e-10 * max(1.0, radius)
+    scale = max(1.0, radius)
+    eps_s = 1e-10 * scale
+    eps_r = min(1e-10 * scale, 1e-4 * radius)
+    r_eff = radius - eps_r
+    if r_eff <= 0.0:
+        return False
     if float(np.max(s_cv)) <= s_0 + eps_s or float(np.min(s_cv)) >= s_0 - eps_s:
         return False
 
@@ -1434,104 +1582,180 @@ def _disk_interior_penetrates_closed_component_3d(
     smin = np.minimum(np.minimum(sa, sb), sc)
     smax = np.maximum(np.maximum(sa, sb), sc)
 
-    # Strictly straddling triangles bisect an open neighborhood in plane s = s_0 into solid interior & exterior.
-    straddle_idx = np.flatnonzero((smin < s_0 - eps_s) & (smax > s_0 + eps_s))
-    for fi in straddle_idx.tolist():
-        verts_f = (a[fi], b[fi], c[fi])
-        svals_f = (float(sa[fi]), float(sb[fi]), float(sc[fi]))
-        pts_r: List[np.ndarray] = []
-        for k in range(3):
-            vk, sk = verts_f[k], svals_f[k]
-            vn, sn = verts_f[(k + 1) % 3], svals_f[(k + 1) % 3]
-            if abs(sk - s_0) <= 1e-14:
-                pts_r.append(vk - s_0 * u_hat)
-            if (sk < s_0 < sn) or (sn < s_0 < sk):
-                t = (s_0 - sk) / (sn - sk)
-                pm = vk + t * (vn - vk)
-                pts_r.append(pm - s_0 * u_hat)
-        if not pts_r:
-            continue
-        if len(pts_r) == 1:
-            rho_min = float(np.linalg.norm(pts_r[0]))
-        else:
-            r0 = pts_r[0]
-            r_far = max(pts_r, key=lambda x: float(np.dot(x - r0, x - r0)))
-            r_other = max(pts_r, key=lambda x: float(np.dot(x - r_far, x - r_far)))
-            d = r_other - r_far
-            dd = float(np.dot(d, d))
-            if dd <= 1e-28:
-                rho_min = float(np.linalg.norm(r_far))
-            else:
-                t_m = max(0.0, min(1.0, -float(np.dot(r_far, d)) / dd))
-                rho_min = float(np.linalg.norm(r_far + t_m * d))
-        if rho_min < radius - eps_r:
-            return True
+    band_idx = np.flatnonzero((smin <= s_0 + eps_s) & (smax >= s_0 - eps_s))
+    if len(band_idx) == 0:
+        return False
 
-    # Crease / horizontal-edge fallback (solid crosses s = s_0 via a horizontal ring of edges on s = s_0).
-    touch_idx = np.flatnonzero(
-        (smin <= s_0 + eps_s) & (smax >= s_0 - eps_s) & ~((smin < s_0 - eps_s) & (smax > s_0 + eps_s))
+    ba, bb, bc = a[band_idx], b[band_idx], c[band_idx]
+    bsa, bsb, bsc = sa[band_idx], sb[band_idx], sc[band_idx]
+    e1, e2 = _build_plane_basis_3d(u_hat)
+
+    segs_pos = _extract_symbolic_section_segments_2d(
+        ba, bb, bc, bsa, bsb, bsc, p_center, e1, e2, s_0, eps_s, scale, above_strict=True
     )
-    for fi in touch_idx.tolist():
-        va, vb, vc = a[fi], b[fi], c[fi]
-        verts_f = (va, vb, vc)
-        svals_f = (float(sa[fi]), float(sb[fi]), float(sc[fi]))
-        on_plane = [verts_f[k] for k in range(3) if abs(svals_f[k] - s_0) <= eps_s]
-        if not on_plane:
-            continue
-        if len(on_plane) == 1:
-            r_m = on_plane[0] - s_0 * u_hat
-            rho_m = float(np.linalg.norm(r_m))
-            if rho_m >= radius - eps_r:
-                continue
-            m_pt = p_center + r_m
-        else:
-            r_list = [pt - s_0 * u_hat for pt in on_plane]
-            # Find closest point to origin along each on-plane edge, and take midpoint clipped inside disk.
-            best_pt: Optional[np.ndarray] = None
-            best_rho = math.inf
-            for idx_e in range(len(r_list)):
-                ra = r_list[idx_e]
-                rb = r_list[(idx_e + 1) % len(r_list)]
-                d = rb - ra
-                dd = float(np.dot(d, d))
-                if dd <= 1e-28:
-                    cand_r = ra
-                else:
-                    t_m = max(0.0, min(1.0, -float(np.dot(ra, d)) / dd))
-                    cand_r = ra + t_m * d
-                crho = float(np.linalg.norm(cand_r))
-                if crho < best_rho:
-                    best_rho = crho
-                    best_pt = cand_r
-            if best_pt is None or best_rho >= radius - eps_r:
-                continue
-            r_m = best_pt
-            rho_m = best_rho
-            m_pt = p_center + r_m
+    if len(segs_pos) == 0:
+        return False
+    segs_neg = _extract_symbolic_section_segments_2d(
+        ba, bb, bc, bsa, bsb, bsc, p_center, e1, e2, s_0, eps_s, scale, above_strict=False
+    )
+    if len(segs_neg) == 0:
+        return False
 
-        gap = radius - rho_m
-        n_vec = np.cross(vb - va, vc - va)
-        n_norm = float(np.linalg.norm(n_vec))
-        n_par = n_vec - float(np.dot(n_vec, u_hat)) * u_hat
-        n_par_norm = float(np.linalg.norm(n_par))
-        dirs: List[np.ndarray] = []
-        if n_par_norm > 1e-14 * max(n_norm, 1e-30):
-            nh = n_par / n_par_norm
-            dirs.append(-nh)
-            dirs.append(nh)
-        if rho_m > 1e-12:
-            rh = r_m / rho_m
-            dirs.append(-rh)
-            dirs.append(rh)
-        for d_hat in dirs:
-            for frac in (1e-3, 1e-5, 1e-7):
-                q_probe = m_pt + (frac * gap) * d_hat
-                if float(np.linalg.norm(q_probe - p_center)) >= radius - 1e-12:
-                    continue
-                if _point_near_component_boundary_3d(q_probe, v_w, comp_faces, 1e-11):
-                    continue
-                if _point_strictly_inside_closed_component_3d(q_probe, v_w, comp_faces):
-                    return True
+    r_eff2 = r_eff * r_eff
+
+    def _confirm_disk_point_inside(qx: float, qy: float) -> bool:
+        if qx * qx + qy * qy >= r_eff2:
+            return False
+        if _winding_number_2d(qx, qy, segs_pos) <= 0.5:
+            return False
+        if _winding_number_2d(qx, qy, segs_neg) <= 0.5:
+            return False
+        p_q = p_center + qx * e1 + qy * e2
+        if _point_near_component_boundary_3d(p_q, v_w, comp_faces, 1e-11):
+            return False
+        return _point_strictly_inside_closed_component_3d(p_q, v_w, comp_faces)
+
+    clipped_in: List[Tuple[float, float, float, float]] = []
+    for seg_arr in (segs_pos, segs_neg):
+        for row in seg_arr.tolist():
+            cl = _clip_segment_to_open_disk_2d(row[0], row[1], row[2], row[3], r_eff)
+            if cl is not None:
+                clipped_in.append(cl)
+
+    if not clipped_in:
+        # No boundary edge of P_+ or P_- enters D(0, r_eff): check if D is wholly enclosed
+        # (including the degenerate case where an isolated boundary dimple touches p_center).
+        if _winding_number_2d(0.0, 0.0, segs_pos) > 0.5 and _winding_number_2d(0.0, 0.0, segs_neg) > 0.5:
+            if _confirm_disk_point_inside(0.5 * r_eff, 0.0) or _confirm_disk_point_inside(-0.5 * r_eff, 0.0):
+                return True
+        return False
+
+    # Fast O(M) clipped-edge inward-normal witness pass (immediately certifies almost all penetrations,
+    # including acute horizontal creases where edges meet at a single vertex inside the disk).
+    slab_tol = 1e-12 * scale
+    for cx0, cy0, cx1, cy1 in clipped_in:
+        dx = cx1 - cx0
+        dy = cy1 - cy0
+        seg_l = math.hypot(dx, dy)
+        if seg_l <= slab_tol:
+            continue
+        mx = 0.5 * (cx0 + cx1)
+        my = 0.5 * (cy0 + cy1)
+        gap = r_eff - math.hypot(mx, my)
+        if gap <= slab_tol:
+            continue
+        nx = -dy / seg_l
+        ny = dx / seg_l
+        for frac in (0.5, 1e-2, 1e-4, 1e-6):
+            step = frac * gap
+            if _confirm_disk_point_inside(mx + step * nx, my + step * ny):
+                return True
+
+    # Complete exact 2D vertical-slab arrangement decomposition of (∂P_+ ∪ ∂P_-) ∩ D(0, r_eff):
+    # guarantees zero false negatives even for crossing thin strips or ultra-narrow acute regions.
+    arr_in = np.asarray(clipped_in, dtype=np.float64)
+    n_in = len(arr_in)
+    seg_xmin = np.minimum(arr_in[:, 0], arr_in[:, 2])
+    seg_xmax = np.maximum(arr_in[:, 0], arr_in[:, 2])
+    seg_ymin = np.minimum(arr_in[:, 1], arr_in[:, 3])
+    seg_ymax = np.maximum(arr_in[:, 1], arr_in[:, 3])
+    seg_dx = arr_in[:, 2] - arr_in[:, 0]
+    seg_dy = arr_in[:, 3] - arr_in[:, 1]
+
+    x_crit: List[float] = [-r_eff, r_eff]
+    x_crit.extend(arr_in[:, 0].tolist())
+    x_crit.extend(arr_in[:, 2].tolist())
+
+    # Include on-plane vertices strictly inside D(0, r_eff) so no slab midpoint hits an isolated vertex.
+    on_plane_v = cv[np.abs(s_cv - s_0) <= eps_s]
+    if len(on_plane_v) > 0:
+        dv = on_plane_v - p_center[None, :]
+        vx_p = dv @ e1
+        vy_p = dv @ e2
+        in_v = (vx_p * vx_p + vy_p * vy_p) < r_eff2
+        if np.any(in_v):
+            x_crit.extend(vx_p[in_v].tolist())
+
+    # Sweep-line pairwise proper segment intersections inside D(0, r_eff).
+    ord_x = np.argsort(seg_xmin, kind="mergesort")
+    x0_l = arr_in[:, 0].tolist()
+    y0_l = arr_in[:, 1].tolist()
+    dx_l = seg_dx.tolist()
+    dy_l = seg_dy.tolist()
+    xmin_l = seg_xmin.tolist()
+    xmax_l = seg_xmax.tolist()
+    ymin_l = seg_ymin.tolist()
+    ymax_l = seg_ymax.tolist()
+    det_tol = 1e-24 * scale * scale
+    ord_l = ord_x.tolist()
+    for pos_i in range(n_in):
+        i = ord_l[pos_i]
+        ixmax = xmax_l[i]
+        iymin = ymin_l[i]
+        iymax = ymax_l[i]
+        ax0, ay0 = x0_l[i], y0_l[i]
+        dax, day = dx_l[i], dy_l[i]
+        for pos_j in range(pos_i + 1, n_in):
+            j = ord_l[pos_j]
+            if xmin_l[j] > ixmax:
+                break
+            if ymax_l[j] < iymin or ymin_l[j] > iymax:
+                continue
+            dbx, dby = dx_l[j], dy_l[j]
+            denom = dax * dby - day * dbx
+            if abs(denom) <= det_tol:
+                continue
+            rx = x0_l[j] - ax0
+            ry = y0_l[j] - ay0
+            t_a = (rx * dby - ry * dbx) / denom
+            t_b = (rx * day - ry * dax) / denom
+            if 0.0 < t_a < 1.0 and 0.0 < t_b < 1.0:
+                ix = ax0 + t_a * dax
+                iy = ay0 + t_a * day
+                if ix * ix + iy * iy < r_eff2:
+                    x_crit.append(ix)
+
+    x_crit.sort()
+    x_uniq: List[float] = []
+    for xv in x_crit:
+        if xv < -r_eff or xv > r_eff:
+            continue
+        if not x_uniq or xv - x_uniq[-1] > slab_tol:
+            x_uniq.append(xv)
+
+    for k in range(len(x_uniq) - 1):
+        xa = x_uniq[k]
+        xb = x_uniq[k + 1]
+        if xb - xa <= slab_tol:
+            continue
+        xm = 0.5 * (xa + xb)
+        y_lim_sq = r_eff2 - xm * xm
+        if y_lim_sq <= 0.0:
+            continue
+        y_lim = math.sqrt(y_lim_sq)
+        if y_lim <= slab_tol:
+            continue
+        ys: List[float] = [-y_lim, y_lim]
+        act = np.flatnonzero((seg_xmin < xm) & (seg_xmax > xm))
+        if len(act) > 0:
+            y_cross = arr_in[act, 1] + ((xm - arr_in[act, 0]) / seg_dx[act]) * seg_dy[act]
+            in_y = (y_cross > -y_lim) & (y_cross < y_lim)
+            if np.any(in_y):
+                ys.extend(y_cross[in_y].tolist())
+        ys.sort()
+        y_uniq: List[float] = []
+        for yv in ys:
+            if not y_uniq or yv - y_uniq[-1] > slab_tol:
+                y_uniq.append(yv)
+        for j in range(len(y_uniq) - 1):
+            ya = y_uniq[j]
+            yb = y_uniq[j + 1]
+            if yb - ya <= slab_tol:
+                continue
+            ym = 0.5 * (ya + yb)
+            if _confirm_disk_point_inside(xm, ym):
+                return True
+
     return False
 
 

@@ -2235,6 +2235,7 @@ def _compute_max_flange_undercut_depth_mm(
 
         # 1. Check oversized upper covering faces (e.g. wide occlusal cap above flared lower wall in hourglass ridge).
         up_vis_idx = np.flatnonzero(up_vis_mask)
+        oversized_set = set(sup_grid.oversized)
         if len(up_vis_idx) > 0 and sup_grid.oversized:
             for loc_k in sup_grid.oversized:
                 if abs(a_nz_l[loc_k]) <= _NORMAL_AXIS_EPS or not a_has_area_l[loc_k]:
@@ -2255,8 +2256,45 @@ def _compute_max_flange_undercut_depth_mm(
                     if not overhung_up_l[loc_i] and loc_i != loc_k and _pair_overhangs_upward(loc_i, loc_k):
                         overhung_up_l[loc_i] = True
 
+            # 1b. Symmetrically check oversized upward/lower faces (spanning > _GRID_OVERSIZE_CELLS cells,
+            #     e.g. long rotated flared lower walls) against ALL covering faces (ordinary + oversized).
+            oversized_up = [m for m in sup_grid.oversized if up_vis_l[m] and not overhung_up_l[m]]
+            if oversized_up:
+                cover_idx = np.flatnonzero(
+                    (np.abs(a_nz) > _NORMAL_AXIS_EPS) & sup_has_area[active_sup_idx]
+                )
+                if len(cover_idx) > 0:
+                    if len(cover_idx) > 1:
+                        cover_idx = cover_idx[np.argsort(-a_hmax[cover_idx], kind="mergesort")]
+                    neg_cov_hmax = -a_hmax[cover_idx]
+                    cov_umin = a_umin[cover_idx]
+                    cov_umax = a_umax[cover_idx]
+                    cov_vmin = a_vmin[cover_idx]
+                    cov_vmax = a_vmax[cover_idx]
+                    for loc_i in oversized_up:
+                        if overhung_up_l[loc_i]:
+                            continue
+                        i_hmin_cut = a_hmin_l[loc_i] + eps_h
+                        hi_end = int(np.searchsorted(neg_cov_hmax, -i_hmin_cut, side="left"))
+                        if hi_end == 0:
+                            continue
+                        i_u0 = a_umin_l[loc_i] - eps_edge
+                        i_u1 = a_umax_l[loc_i] + eps_edge
+                        i_v0 = a_vmin_l[loc_i] - eps_edge
+                        i_v1 = a_vmax_l[loc_i] + eps_edge
+                        ov_c = (
+                            (cov_umax[:hi_end] >= i_u0)
+                            & (cov_umin[:hi_end] <= i_u1)
+                            & (cov_vmax[:hi_end] >= i_v0)
+                            & (cov_vmin[:hi_end] <= i_v1)
+                        )
+                        for loc_k in cover_idx[:hi_end][ov_c].tolist():
+                            if loc_k != loc_i and _pair_overhangs_upward(loc_i, loc_k):
+                                overhung_up_l[loc_i] = True
+                                break
+
         # 2. Check cell-local pairs in sup_grid using pure Python lists (descending a_hmax early break).
-        if any(up_vis_l[m] and not overhung_up_l[m] for m in up_vis_idx.tolist()):
+        if any(up_vis_l[m] and not overhung_up_l[m] and m not in oversized_set for m in up_vis_idx.tolist()):
             for bucket in sup_grid.cells.values():
                 nb = len(bucket)
                 if nb < 2:

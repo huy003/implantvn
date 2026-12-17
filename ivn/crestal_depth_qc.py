@@ -79,7 +79,15 @@ _TWO_PI = 2.0 * math.pi
 # strictly above float64/float32 near-vertical wall roundoff (dy = 1e-9..1e-5 mm) so near-vertical
 # sheets never falsely PASS or flip PASS/UNKNOWN across SE(3) 1000 mm poses, while preserving any
 # genuine crestal bone facet (>= 0.1 deg).
+# Conservative SE(3)-invariant equality roundoff band (1e-11 = 1e-7 * floor): strictly wider than
+# float64 SE(3) 1000 mm arc-sum drift (~1e-14..1e-12) so exact-floor walls fail closed
+# deterministically (9/9 UNKNOWN) while genuinely above-floor coverage (e.g. 1.000001 * floor)
+# stays 9/9 PASS.
 _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC = 1e-4
+_COVERAGE_FLOOR_ROUNDOFF_EPS = 1e-11
+_EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC = (
+    _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + _COVERAGE_FLOOR_ROUNDOFF_EPS
+)
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -554,7 +562,7 @@ def _evaluate_clinical_reasons(
         ):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
     if (
-        perimeter_coverage_fraction < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC
+        perimeter_coverage_fraction <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC
         and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
     ):
         reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
@@ -693,10 +701,10 @@ class CrestalPlatformDepthQC:
 
         min_d = _strict_exact_float(self.min_subcrestal_depth_mm, "min_subcrestal_depth_mm")
         max_d = _strict_exact_float(self.max_subcrestal_depth_mm, "max_subcrestal_depth_mm")
-        if cov < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC:
+        if cov <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC:
             if self.mean_subcrestal_depth_mm is not None:
                 raise CrestalDepthQCError(
-                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction is below non-degenerate floor"
+                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction is at or below non-degenerate floor band"
                 )
             if min_d > max_d:
                 raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= max")
@@ -1562,7 +1570,7 @@ def _resolve_crest_upper_envelope(
 
     cov_frac = min(1.0, max(0.0, env_total_arc / _TWO_PI))
     mean_h: Optional[float]
-    if env_total_arc > 0.0 and cov_frac >= _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC:
+    if env_total_arc > 0.0 and cov_frac > _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC:
         mean_val = env_total_h_int / env_total_arc
         if mean_val < global_h_min:
             mean_val = global_h_min

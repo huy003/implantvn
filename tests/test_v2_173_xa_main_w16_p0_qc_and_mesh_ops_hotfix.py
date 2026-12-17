@@ -1372,3 +1372,395 @@ def test_15_audit_v2173_p2_1_mucosa_guide_lateral_wall_perf_and_real_lower() -> 
         dt_real = time.perf_counter() - t_r0
         assert qc_r.mesh_topology_valid is True
         assert dt_real < 5.0, f"real_lower rad={rad}mm took {dt_real:.3f}s (>= 5.0s)"
+
+
+# =============================================================================
+# 9. AUDIT_V2173R R3 Mandatory Closures (P0-1, P0-2, P2-1)
+# =============================================================================
+
+
+def _crossing_strips_z_solid() -> Tuple[np.ndarray, np.ndarray]:
+    """Closed 2-manifold solid whose z=9 upper section is [-4,4]x[1.0,1.2] and lower section is
+    [1.0,1.2]x[-4,4], overlapping strictly in [1.0,1.2]^2 inside disk r=3 while EVERY clipped edge
+    midpoint of both sections lies outside the other section (proves exact 2D slab arrangement)."""
+    # Build two overlapping rectangular bars joined cleanly across their shared neck [1.0, 1.2]^2 at z=9:
+    # Lower bar: [1.0, 1.2] x [-4.0, 4.0] x [7.0, 9.0]
+    # Upper bar: [-4.0, 4.0] x [1.0, 1.2] x [9.0, 11.0]
+    # Grid x in {-4, 1.0, 1.2, 4}, y in {-4, 1.0, 1.2, 4}, z in {7, 9, 11}
+    pts: List[Tuple[float, float, float]] = []
+    idx_map = {}
+
+    def _vid(x: float, y: float, z: float) -> int:
+        key = (x, y, z)
+        if key not in idx_map:
+            idx_map[key] = len(pts)
+            pts.append(key)
+        return idx_map[key]
+
+    faces: List[Tuple[int, int, int]] = []
+
+    def _quad(
+        p0: Tuple[float, float, float],
+        p1: Tuple[float, float, float],
+        p2: Tuple[float, float, float],
+        p3: Tuple[float, float, float],
+    ) -> None:
+        i0, i1, i2, i3 = _vid(*p0), _vid(*p1), _vid(*p2), _vid(*p3)
+        faces.append((i0, i1, i2))
+        faces.append((i0, i2, i3))
+
+    # Lower bar [1.0, 1.2] x [-4.0, 4.0] x [7.0, 9.0] split along y = -4, 1.0, 1.2, 4
+    ys_l = (-4.0, 1.0, 1.2, 4.0)
+    for k in range(3):
+        ya, yb = ys_l[k], ys_l[k + 1]
+        # Bottom z=7 (-z)
+        _quad((1.0, ya, 7.0), (1.0, yb, 7.0), (1.2, yb, 7.0), (1.2, ya, 7.0))
+        # Left x=1.0 (-x)
+        _quad((1.0, ya, 7.0), (1.0, ya, 9.0), (1.0, yb, 9.0), (1.0, yb, 7.0))
+        # Right x=1.2 (+x)
+        _quad((1.2, ya, 7.0), (1.2, yb, 7.0), (1.2, yb, 9.0), (1.2, ya, 9.0))
+        # Top z=9 (+z) ONLY outside the neck y in [1.0, 1.2]
+        if k != 1:
+            _quad((1.0, ya, 9.0), (1.2, ya, 9.0), (1.2, yb, 9.0), (1.0, yb, 9.0))
+    # Lower end caps y=-4 (-y) and y=+4 (+y)
+    _quad((1.0, -4.0, 7.0), (1.2, -4.0, 7.0), (1.2, -4.0, 9.0), (1.0, -4.0, 9.0))
+    _quad((1.0, 4.0, 7.0), (1.0, 4.0, 9.0), (1.2, 4.0, 9.0), (1.2, 4.0, 7.0))
+
+    # Upper bar [-4.0, 4.0] x [1.0, 1.2] x [9.0, 11.0] split along x = -4, 1.0, 1.2, 4
+    xs_u = (-4.0, 1.0, 1.2, 4.0)
+    for k in range(3):
+        xa, xb = xs_u[k], xs_u[k + 1]
+        # Top z=11 (+z)
+        _quad((xa, 1.0, 11.0), (xb, 1.0, 11.0), (xb, 1.2, 11.0), (xa, 1.2, 11.0))
+        # Front y=1.0 (-y)
+        _quad((xa, 1.0, 9.0), (xb, 1.0, 9.0), (xb, 1.0, 11.0), (xa, 1.0, 11.0))
+        # Back y=1.2 (+y)
+        _quad((xa, 1.2, 9.0), (xa, 1.2, 11.0), (xb, 1.2, 11.0), (xb, 1.2, 9.0))
+        # Bottom z=9 (-z) ONLY outside the neck x in [1.0, 1.2]
+        if k != 1:
+            _quad((xa, 1.0, 9.0), (xa, 1.2, 9.0), (xb, 1.2, 9.0), (xb, 1.0, 9.0))
+    # Upper end caps x=-4 (-x) and x=+4 (+x)
+    _quad((-4.0, 1.0, 9.0), (-4.0, 1.0, 11.0), (-4.0, 1.2, 11.0), (-4.0, 1.2, 9.0))
+    _quad((4.0, 1.0, 9.0), (4.0, 1.2, 9.0), (4.0, 1.2, 11.0), (4.0, 1.0, 11.0))
+
+    return np.asarray(pts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_16_audit_v2173r_p0_1_keyless_disk_horizontal_crease_bipyramid_and_controls() -> None:
+    """AUDIT_V2173R P0-1: Keyless disk penetrating a closed solid along an acute horizontal crease
+    (exact codex8 bipyramid + crossing-strips Z-solid) MUST fail with drill_key_solid_overlap=True
+    across all 9/9 SE(3) 1000 mm poses at both k_h=0.0 and 1e-13 mm, while exterior tangencies
+    (rim-tangent bipyramid, flat-resting half-pyramid, and coplanar-touching Z-solid with exterior
+    neck) remain PASS with drill_key_solid_overlap=False."""
+    thr_zero = MouthOpeningClearanceThresholds(48.0, 2.0, 0.0, 15.0)
+    v_bp = np.array(
+        [[1.0, 0.0, 9.0], [4.0, 1.0, 9.0], [4.0, 4.0, 9.0], [3.0, 1.5, 11.0], [3.0, 1.5, 7.0]],
+        dtype=np.float64,
+    )
+    f_bp = np.array(
+        [[0, 1, 3], [1, 2, 3], [2, 0, 3], [1, 0, 4], [2, 1, 4], [0, 2, 4]],
+        dtype=np.int64,
+    )
+    rep_bp = mesh_topology_report(v_bp, f_bp)
+    assert rep_bp.is_closed_manifold is True
+    assert rep_bp.signed_volume == pytest.approx(6.0, abs=1e-12)
+
+    # 1. Exact codex8 bipyramid across k_h in {0.0, 1e-13, 2e-12, 0.5} and dz in {0.0, +0.01, -0.01}.
+    for key_h, dz in ((0.0, 0.0), (1e-13, 0.0), (2e-12, 0.0), (0.0, 0.01), (0.0, -0.01), (0.5, 0.0)):
+        for pose_idx, rot, trans in _w16_poses():
+            spec = GuidedHandpieceStackSpec(
+                "R46",
+                tuple(float(x) for x in trans),
+                tuple(float(x) for x in (-rot[:, 2])),
+                9.0,
+                4.0,
+                key_h,
+                3.0,
+                20.0,
+                13.0,
+                5.0,
+                6.0,
+            )
+            qc = evaluate_guided_mouth_opening_and_key_qc(
+                spec,
+                thresholds=thr_zero,
+                adjacent_teeth_vertices_lps=(v_bp + np.array([0.0, 0.0, dz])) @ rot.T + trans,
+                adjacent_teeth_faces=f_bp,
+            )
+            diag = guided_mouth_opening_and_key_diagnostics([qc], case_tag=f"R3-P01-{pose_idx}")
+            assert qc.status == "FAIL" and qc.passed is False, (key_h, dz, pose_idx, qc)
+            assert qc.drill_key_solid_overlap is True, (key_h, dz, pose_idx)
+            assert "DRILL_KEY_ADJACENT_COLLISION" in qc.failure_reasons
+            assert diag["passed"] is False and diag["any_drill_key_solid_overlap"] is True
+
+    # 2. Crossing-strips Z-solid (overlap [1.0, 1.2]^2 strictly inside r=3; misses every edge midpoint).
+    v_cross, f_cross = _crossing_strips_z_solid()
+    rep_cross = mesh_topology_report(v_cross, f_cross)
+    assert rep_cross.is_closed_manifold is True and (rep_cross.signed_volume or 0.0) > 0.0
+    for key_h in (0.0, 1e-13):
+        for pose_idx, rot, trans in _w16_poses():
+            spec = GuidedHandpieceStackSpec(
+                "R46",
+                tuple(float(x) for x in trans),
+                tuple(float(x) for x in (-rot[:, 2])),
+                9.0,
+                4.0,
+                key_h,
+                3.0,
+                20.0,
+                13.0,
+                5.0,
+                6.0,
+            )
+            qc_cr = evaluate_guided_mouth_opening_and_key_qc(
+                spec,
+                thresholds=thr_zero,
+                adjacent_teeth_vertices_lps=v_cross @ rot.T + trans,
+                adjacent_teeth_faces=f_cross,
+            )
+            assert qc_cr.status == "FAIL" and qc_cr.drill_key_solid_overlap is True, (key_h, pose_idx)
+            assert guided_mouth_opening_and_key_diagnostics([qc_cr])["passed"] is False
+
+    # 3. Exterior tangency controls MUST remain PASS with drill_key_solid_overlap=False across 9/9 poses.
+    v_half = np.array(
+        [[1.0, 0.0, 9.0], [4.0, 1.0, 9.0], [4.0, 4.0, 9.0], [3.0, 1.5, 11.0]],
+        dtype=np.float64,
+    )
+    f_half = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    assert mesh_topology_report(v_half, f_half).is_closed_manifold is True
+
+    # Z-solid with coplanar bottom face [1, 3.5]x[-1, 1] at z=9 inside r<3, interior neck [3.5, 4] outside r=3.
+    v_zext = np.array(
+        [
+            [3.5, -1.0, 7.0], [4.0, -1.0, 7.0], [4.0, 1.0, 7.0], [3.5, 1.0, 7.0],
+            [1.0, -1.0, 9.0], [3.5, -1.0, 9.0], [4.0, -1.0, 9.0], [4.0, 1.0, 9.0], [3.5, 1.0, 9.0], [1.0, 1.0, 9.0],
+            [1.0, -1.0, 11.0], [4.0, -1.0, 11.0], [4.0, 1.0, 11.0], [1.0, 1.0, 11.0],
+        ],
+        dtype=np.float64,
+    )
+    f_zext = np.array(
+        [
+            [0, 2, 1], [0, 3, 2],
+            [0, 1, 6], [0, 6, 5], [1, 2, 7], [1, 7, 6], [2, 3, 8], [2, 8, 7], [3, 0, 5], [3, 5, 8],
+            [4, 8, 5], [4, 9, 8],
+            [4, 5, 11], [4, 11, 10], [5, 6, 11], [6, 7, 12], [6, 12, 11],
+            [7, 8, 12], [8, 9, 13], [8, 13, 12], [9, 4, 10], [9, 10, 13],
+            [10, 11, 12], [10, 12, 13],
+        ],
+        dtype=np.int64,
+    )
+    assert mesh_topology_report(v_zext, f_zext).is_closed_manifold is True
+
+    ext_controls = (
+        ("rim_tangent_bipyramid", v_bp + np.array([2.0, 0.0, 0.0]), f_bp),
+        ("resting_half_pyramid", v_half, f_half),
+        ("coplanar_z_solid_exterior_neck", v_zext, f_zext),
+    )
+    for label, v_ext, f_ext in ext_controls:
+        for key_h in (0.0, 1e-13):
+            for pose_idx, rot, trans in _w16_poses():
+                spec = GuidedHandpieceStackSpec(
+                    "R46",
+                    tuple(float(x) for x in trans),
+                    tuple(float(x) for x in (-rot[:, 2])),
+                    9.0,
+                    4.0,
+                    key_h,
+                    3.0,
+                    20.0,
+                    13.0,
+                    5.0,
+                    6.0,
+                )
+                qc_e = evaluate_guided_mouth_opening_and_key_qc(
+                    spec,
+                    thresholds=thr_zero,
+                    adjacent_teeth_vertices_lps=v_ext @ rot.T + trans,
+                    adjacent_teeth_faces=f_ext,
+                )
+                assert qc_e.status == "PASS" and qc_e.drill_key_solid_overlap is False, (
+                    label,
+                    key_h,
+                    pose_idx,
+                    qc_e,
+                )
+                assert guided_mouth_opening_and_key_diagnostics([qc_e])["passed"] is True
+
+
+def test_17_audit_v2173r_p0_2_rotated_328_face_hourglass_oversized_upward_faces() -> None:
+    """AUDIT_V2173R P0-2: 328-face 26-strip retriangulated closed hourglass with lower walls fanning
+    from y=-20 and saddle at y in [8, 16] MUST report ~2.0 mm FAIL at 0°, 45°, and across all 9/9
+    SE(3) 1000 mm poses even when all lower upward-wall faces exceed _GRID_OVERSIZE_CELLS."""
+    prof = [
+        (-8.05, -5.0),
+        (8.05, -5.0),
+        (8.0, -1.0),
+        (10.0, -1.0),
+        (10.0, 0.0),
+        (-10.0, 0.0),
+        (-10.0, -1.0),
+        (-8.0, -1.0),
+    ]
+    cap = [(0, 1, 2), (0, 2, 7), (7, 2, 4), (7, 4, 5), (7, 5, 6), (2, 3, 4)]
+    m = 26
+    e = 8 * m
+    v_raw = np.array(
+        [[x, -20.0 + 40.0 * j / m, z] for j in range(m + 1) for x, z in prof],
+        dtype=np.float64,
+    )
+    a_list = (
+        list(cap)
+        + [(e + i, e + k, e + j) for i, j, k in cap]
+        + [(0, e + 1, 1), (0, e, e + 1), (1, e + 1, e + 2), (0, e + 7, e)]
+    )
+    for j in range(0, e, 8):
+        a_list.extend([(1, j + 10, j + 2), (j + 7, j + 15, 0)])
+        for k in range(j + 2, j + 7):
+            a_list.extend([(k, k + 9, k + 1), (k, k + 8, k + 9)])
+    ids, inv = np.unique(a_list, return_inverse=True)
+    u_hr = v_raw[ids]
+    f_hr = inv.reshape(-1, 3).astype(np.int64)
+    assert len(f_hr) == 328
+    assert mesh_topology_report(u_hr, f_hr).is_closed_manifold is True
+
+    vg_s, fg_s = _saddle_guide_mesh(10.3, 11.0, 4.0, 0.2, 2.0, -4.0, -4.0, y_center=12.0)
+    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
+
+    # Exact 0°, 30°, 45°, 60°, 90° z-rotations.
+    for deg in (0, 30, 45, 60, 90):
+        rz = Rotation.from_euler("z", deg, degrees=True).as_matrix()
+        qc = evaluate_mucosa_guide_seating_qc(
+            vg_s @ rz.T,
+            fg_s,
+            u_hr @ rz.T,
+            f_hr,
+            rz[:, 2],
+            thresholds=thr,
+            guide_id=f"GDE-R3-P02-Z{deg}",
+        )
+        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"R3-P02-Z{deg}")
+        assert qc.status == "FAIL" and qc.passed is False, (deg, qc)
+        assert qc.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (deg, qc)
+        assert qc.bearing_contact_area_mm2 == pytest.approx(160.0, abs=1e-4)
+        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
+        assert diag["passed"] is False and diag["status"] == "FAIL"
+
+    # Full 9/9 SE(3) 1000 mm sweep composed with the 45° z-rotation.
+    rz45 = Rotation.from_euler("z", 45, degrees=True).as_matrix()
+    for pose_idx, rot, trans in _w16_poses():
+        r_tot = rot @ rz45
+        qc_p = evaluate_mucosa_guide_seating_qc(
+            vg_s @ r_tot.T + trans,
+            fg_s,
+            u_hr @ r_tot.T + trans,
+            f_hr,
+            r_tot[:, 2],
+            thresholds=thr,
+            guide_id=f"GDE-R3-P02-P{pose_idx}",
+        )
+        assert qc_p.status == "FAIL" and qc_p.passed is False, (pose_idx, qc_p)
+        assert qc_p.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (pose_idx, qc_p)
+        assert mucosa_guide_seating_diagnostics(qc_p)["passed"] is False
+
+    # Positive control: non-overhung flared ridge rotated 45° stays 0.0 mm PASS.
+    v_flared, f_flared = _trapezoid_ridge_mesh(10.0, 10.5, 20.0, 0.0, -4.0)
+    vg_fl, fg_fl = _saddle_guide_mesh(10.8, 11.5, 4.0, 0.2, 2.0, -4.0, -4.0, y_center=12.0)
+    qc_ok = evaluate_mucosa_guide_seating_qc(
+        vg_fl @ rz45.T,
+        fg_fl,
+        v_flared @ rz45.T,
+        f_flared,
+        rz45[:, 2],
+        thresholds=MucosaGuideSeatingThresholds(0.05, 5.0, 0.05, 50.0, 0.01, 5.0),
+    )
+    assert qc_ok.status == "PASS" and qc_ok.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
+
+
+def test_18_audit_v2173r_p2_1_crestal_coverage_floor_roundoff_band_9_of_9_poses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT_V2173R P2-1: Conservative SE(3)-invariant equality roundoff band at the 1e-4 coverage
+    floor eliminates PUUUPPPPU flips across all 9/9 SE(3) 1000 mm poses: 0.999999*delta -> 9/9 UNKNOWN,
+    1.0*delta -> 9/9 UNKNOWN, 1.000001*delta -> 9/9 PASS; mirrored in .validate() and step diagnostics."""
+    thr = CrestalDepthThresholds(0.0, 2.5, 0.0, 1.5, 2.5, 1.8)
+    delta = 2.0 * math.sin(math.pi * 1e-4)
+
+    for scale_k, exp_status in ((0.999999, "UNKNOWN"), (1.0, "UNKNOWN"), (1.000001, "PASS")):
+        dy = delta * scale_k
+        v_wall = np.array(
+            [[-10.0, 0.0, 0.5], [10.0, 0.0, 0.5], [10.0, dy, 1.5], [-10.0, dy, 1.5]],
+            dtype=np.float64,
+        )
+        for pose_idx, rot, trans in _w16_poses():
+            spec = CrestalPlatformSpec(
+                "R46",
+                tuple(float(x) for x in trans),
+                tuple(float(x) for x in (-rot[:, 2])),
+                2.0,
+            )
+            qc = evaluate_crestal_platform_depth_qc(
+                spec,
+                v_wall @ rot.T + trans,
+                _QUAD_FACES,
+                thresholds=thr,
+                case_id="CASE-R3-P21",
+            )
+            diag = crestal_platform_depth_diagnostics([qc], case_tag="R3-P21")
+            assert qc.status == exp_status and diag["status"] == exp_status, (scale_k, pose_idx, qc)
+            if exp_status == "UNKNOWN":
+                assert qc.passed is False and diag["passed"] is False
+                assert qc.perimeter_coverage_fraction == 0.0
+                assert qc.mean_subcrestal_depth_mm is None
+                assert qc.failure_reasons == ("NO_CRESTAL_SURFACE_COVERAGE",)
+            else:
+                assert qc.passed is True and diag["passed"] is True
+                assert qc.perimeter_coverage_fraction > 1e-4
+                alpha = math.asin(0.5 * dy)
+                exact_mean = 0.5 + math.tan(0.5 * alpha) / alpha
+                assert qc.mean_subcrestal_depth_mm == pytest.approx(exact_mean, abs=1e-10)
+
+    # Local exposure violation at exact 1.0*delta still FAILS with mean=None across 9/9 poses.
+    v_viol = np.array(
+        [[-10.0, 0.0, -0.5], [10.0, 0.0, -0.5], [10.0, delta, 1.5], [-10.0, delta, 1.5]],
+        dtype=np.float64,
+    )
+    for pose_idx, rot, trans in _w16_poses():
+        spec = CrestalPlatformSpec(
+            "R46",
+            tuple(float(x) for x in trans),
+            tuple(float(x) for x in (-rot[:, 2])),
+            2.0,
+        )
+        qc_v = evaluate_crestal_platform_depth_qc(
+            spec, v_viol @ rot.T + trans, _QUAD_FACES, thresholds=thr, case_id="CASE-R3-P21"
+        )
+        assert qc_v.status == "FAIL" and qc_v.mean_subcrestal_depth_mm is None, pose_idx
+        assert "CRESTAL_EXPOSURE_EXCEEDED" in qc_v.failure_reasons
+        assert "NO_CRESTAL_SURFACE_COVERAGE" in qc_v.failure_reasons
+        assert crestal_platform_depth_diagnostics([qc_v])["status"] == "FAIL"
+
+    # Mirror tamper guard: forged PASS with coverage inside the [0, 1e-4 + 1e-11] equality band is rejected
+    # identically by CrestalPlatformDepthQC.validate() and crestal_platform_depth_diagnostics (even monkeypatched).
+    v_pass = np.array(
+        [[-10.0, 0.0, 0.5], [10.0, 0.0, 0.5], [10.0, delta * 1.000001, 1.5], [-10.0, delta * 1.000001, 1.5]],
+        dtype=np.float64,
+    )
+    qc_pass = evaluate_crestal_platform_depth_qc(
+        CrestalPlatformSpec("R46", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 2.0),
+        v_pass,
+        _QUAD_FACES,
+        thresholds=thr,
+        case_id="CASE-R3-P21",
+    )
+    for forged_cov in (1e-4, 1e-4 + 5e-12, 1e-4 + 1e-11):
+        forged = copy.copy(qc_pass)
+        object.__setattr__(forged, "perimeter_coverage_fraction", forged_cov)
+        with pytest.raises(CrestalDepthQCError):
+            CrestalPlatformDepthQC.validate(forged)
+
+    monkeypatch.setattr(CrestalPlatformDepthQC, "validate", lambda self: None)
+    for forged_cov in (1e-4, 1e-4 + 5e-12, 1e-4 + 1e-11):
+        forged = copy.copy(qc_pass)
+        object.__setattr__(forged, "perimeter_coverage_fraction", forged_cov)
+        with pytest.raises(CrestalDepthStepError):
+            crestal_platform_depth_diagnostics([forged], case_tag="R3-P21-TAMPER")
