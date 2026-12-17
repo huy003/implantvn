@@ -401,7 +401,7 @@ _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
 _DIAG_PHI_PATH_RE = re.compile(
     r"(?:"
     r"[/\\]"
-    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|(?<!\w)[A-Za-z]:"
     r"|file:[/]{2,}"
     r"|~[/\\]"
     r"|\\\\"
@@ -448,10 +448,10 @@ _DIAG_FORBIDDEN_LITERAL_RE = re.compile(
 _DIAG_F06_DENSITY_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb"
     r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
-    r"|h[\s_.-]*u[\s_.-]*\d"
+    r"|h[\s_.-]*u[\s_.-]*(?:values?|vals?|mean|min|max|avg|std|med|scores?|calibrated)?[\s_.-]*\d"
     r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
     r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9])"
-    r"|(?<![0-9])d[\s_.-]*[1-4](?![A-Za-z0-9]))",
+    r"|(?<=[A-Za-z])d[1-5](?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _DIAG_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
@@ -540,6 +540,17 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
         ) from None
     if _DIAG_FORBIDDEN_LITERAL_RE.search(norm):
         raise ResliceMeasureError(f"Từ chối trường '{field_name}': chứa literal không hợp lệ")
+    if value.strip():
+        from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier
+
+        try:
+            validate_clean_identifier(
+                value.strip(), field_name=field_name, ascii_only=False, max_len=256
+            )
+        except PhiF06GuardError:
+            raise ResliceMeasureError(
+                f"Từ chối trường '{field_name}': phát hiện dấu hiệu PHI/DICOM/F06 bị cấm (0 PHI echo)"
+            ) from None
     return value
 
 

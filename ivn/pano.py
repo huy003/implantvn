@@ -4806,6 +4806,232 @@ def _select_centerline_bone_run(
     return cand
 
 
+def _eval_trilinear_single(
+    mask_arr: np.ndarray,
+    pi: float,
+    pj: float,
+    pk: float,
+    nk: int,
+    nj: int,
+    ni: int,
+) -> float:
+    """Evaluate exact float64 trilinear occupancy at a single clipped IJK coordinate."""
+    kc = 0.0 if pk < 0.0 else (float(nk - 1) if pk > float(nk - 1) else pk)
+    jc = 0.0 if pj < 0.0 else (float(nj - 1) if pj > float(nj - 1) else pj)
+    ic = 0.0 if pi < 0.0 else (float(ni - 1) if pi > float(ni - 1) else pi)
+    k0 = int(math.floor(kc))
+    j0 = int(math.floor(jc))
+    i0 = int(math.floor(ic))
+    k1 = k0 + 1 if k0 + 1 < nk else nk - 1
+    j1 = j0 + 1 if j0 + 1 < nj else nj - 1
+    i1 = i0 + 1 if i0 + 1 < ni else ni - 1
+    dk = kc - float(k0)
+    dj = jc - float(j0)
+    di = ic - float(i0)
+    omk = 1.0 - dk
+    omj = 1.0 - dj
+    omi = 1.0 - di
+    c00 = float(mask_arr[k0, j0, i0]) * omi + float(mask_arr[k0, j0, i1]) * di
+    c01 = float(mask_arr[k0, j1, i0]) * omi + float(mask_arr[k0, j1, i1]) * di
+    c10 = float(mask_arr[k1, j0, i0]) * omi + float(mask_arr[k1, j0, i1]) * di
+    c11 = float(mask_arr[k1, j1, i0]) * omi + float(mask_arr[k1, j1, i1]) * di
+    return (c00 * omj + c01 * dj) * omk + (c10 * omj + c11 * dj) * dk
+
+
+def _trace_first_trilinear_iso_exit(
+    mask_arr: np.ndarray,
+    p_base_ijk: np.ndarray,
+    dir_ijk: np.ndarray,
+    t_max: float,
+) -> tuple[float, bool]:
+    """Exact first exit ``t in [0, t_max]`` where continuous trilinear occupancy drops below iso-0.5.
+
+    Splits the ray ``p(t) = p_base_ijk + t * dir_ijk`` at every integer voxel grid plane and FOV
+    boundary inside ``[0, t_max]``. Within each voxel cell, restricts the trilinear interpolant to
+    an exact univariate cubic polynomial ``P(tau)`` and solves its quadratic derivative ``P'(tau)=0``
+    to bracket every ``0.5`` crossing (even sub-step grazing air intervals) before refining via
+    ``_bisect_iso_1d``. Returns ``(t_exit, hit_domain_boundary)``.
+    """
+    nk, nj, ni = int(mask_arr.shape[0]), int(mask_arr.shape[1]), int(mask_arr.shape[2])
+    lims = (float(ni - 1), float(nj - 1), float(nk - 1))
+    b0, b1, b2 = float(p_base_ijk[0]), float(p_base_ijk[1]), float(p_base_ijk[2])
+    d0, d1, d2 = float(dir_ijk[0]), float(dir_ijk[1]), float(dir_ijk[2])
+    base_t = (b0, b1, b2)
+    dir_t = (d0, d1, d2)
+
+    # Exact FOV slab exit parameter in [0, t_max] matching _FOV_INDEX_EPS bounds.
+    t_fov = float(t_max)
+    for m in range(3):
+        dm = dir_t[m]
+        bm = base_t[m]
+        lo_m = -_FOV_INDEX_EPS
+        hi_m = lims[m] + _FOV_INDEX_EPS
+        if bm < lo_m or bm > hi_m:
+            return 0.0, False
+        if dm > 1e-15:
+            t_hi = (hi_m - bm) / dm
+            if t_hi < t_fov:
+                t_fov = t_hi
+        elif dm < -1e-15:
+            t_lo = (lo_m - bm) / dm
+            if t_lo < t_fov:
+                t_fov = t_lo
+
+    if t_fov <= 0.0:
+        return 0.0, False
+
+    # Collect all integer voxel plane intersections along [0, t_fov] (bounded by ni + nj + nk).
+    raw_ts: list[float] = [0.0, t_fov]
+    for m in range(3):
+        dm = dir_t[m]
+        if abs(dm) <= 1e-15:
+            continue
+        bm = base_t[m]
+        em = bm + t_fov * dm
+        lo_c = min(bm, em)
+        hi_c = max(bm, em)
+        n_start = max(0, int(math.floor(lo_c)) + 1)
+        n_end = min(int(lims[m]), int(math.ceil(hi_c)) - 1)
+        for n in range(n_start, n_end + 1):
+            tn = (float(n) - bm) / dm
+            if 0.0 < tn < t_fov:
+                raw_ts.append(tn)
+    raw_ts.sort()
+
+    # Deduplicate breakpoints within 1e-13 mm.
+    ts: list[float] = [raw_ts[0]]
+    for tn in raw_ts[1:]:
+        if tn - ts[-1] > 1e-13:
+            ts.append(tn)
+    if ts[-1] < t_fov:
+        ts.append(t_fov)
+
+    air_thresh = _RIDGE_ISO_LEVEL - _RIDGE_ISO_EPS
+    f_prev = _eval_trilinear_single(mask_arr, b0, b1, b2, nk, nj, ni)
+    if f_prev < air_thresh:
+        return 0.0, False
+    t_prev_in = 0.0
+
+    max_i0 = max(ni - 2, 0)
+    max_j0 = max(nj - 2, 0)
+    max_k0 = max(nk - 2, 0)
+
+    for seg_idx in range(len(ts) - 1):
+        ta = ts[seg_idx]
+        tb = ts[seg_idx + 1]
+        dt = tb - ta
+        if dt <= 1e-15:
+            continue
+        t_mid = 0.5 * (ta + tb)
+        mi = min(max(b0 + t_mid * d0, 0.0), lims[0])
+        mj = min(max(b1 + t_mid * d1, 0.0), lims[1])
+        mk = min(max(b2 + t_mid * d2, 0.0), lims[2])
+        i0 = min(max(int(math.floor(mi)), 0), max_i0)
+        j0 = min(max(int(math.floor(mj)), 0), max_j0)
+        k0 = min(max(int(math.floor(mk)), 0), max_k0)
+        i1 = i0 + 1 if i0 + 1 < ni else ni - 1
+        j1 = j0 + 1 if j0 + 1 < nj else nj - 1
+        k1 = k0 + 1 if k0 + 1 < nk else nk - 1
+
+        c000 = float(mask_arr[k0, j0, i0])
+        c001 = float(mask_arr[k0, j0, i1])
+        c010 = float(mask_arr[k0, j1, i0])
+        c011 = float(mask_arr[k0, j1, i1])
+        c100 = float(mask_arr[k1, j0, i0])
+        c101 = float(mask_arr[k1, j0, i1])
+        c110 = float(mask_arr[k1, j1, i0])
+        c111 = float(mask_arr[k1, j1, i1])
+
+        # Convexity fast path: all 8 voxel corners >= iso-0.5 -> cannot drop below iso-0.5 inside cell.
+        if min(c000, c001, c010, c011, c100, c101, c110, c111) >= _RIDGE_ISO_LEVEL:
+            t_prev_in = tb
+            f_prev = _eval_trilinear_single(mask_arr, b0 + tb * d0, b1 + tb * d1, b2 + tb * d2, nk, nj, ni)
+            continue
+
+        # Exact local [0, 1]^3 segment coordinates (handles clipped boundary slivers exactly too).
+        x0 = min(max(b0 + ta * d0, 0.0), lims[0]) - float(i0)
+        y0 = min(max(b1 + ta * d1, 0.0), lims[1]) - float(j0)
+        z0 = min(max(b2 + ta * d2, 0.0), lims[2]) - float(k0)
+        x1 = min(max(b0 + tb * d0, 0.0), lims[0]) - float(i0)
+        y1 = min(max(b1 + tb * d1, 0.0), lims[1]) - float(j0)
+        z1 = min(max(b2 + tb * d2, 0.0), lims[2]) - float(k0)
+        vx = (x1 - x0) / dt
+        vy = (y1 - y0) / dt
+        vz = (z1 - z0) / dt
+
+        a100 = c001 - c000
+        a010 = c010 - c000
+        a001 = c100 - c000
+        a110 = c011 - c010 - c001 + c000
+        a101 = c101 - c100 - c001 + c000
+        a011 = c110 - c100 - c010 + c000
+        a111 = c111 - c110 - c101 - c011 + c100 + c010 + c001 - c000
+
+        # Exact univariate cubic P(tau) = p0 + p1*tau + p2*tau^2 + p3*tau^3 on tau in [0, dt].
+        p1 = (
+            a100 * vx
+            + a010 * vy
+            + a001 * vz
+            + a110 * (x0 * vy + y0 * vx)
+            + a101 * (x0 * vz + z0 * vx)
+            + a011 * (y0 * vz + z0 * vy)
+            + a111 * (x0 * y0 * vz + x0 * z0 * vy + y0 * z0 * vx)
+        )
+        p2 = (
+            a110 * vx * vy
+            + a101 * vx * vz
+            + a011 * vy * vz
+            + a111 * (x0 * vy * vz + y0 * vx * vz + z0 * vx * vy)
+        )
+        p3 = a111 * vx * vy * vz
+
+        # Stationary points of P(tau) via exact quadratic derivative P'(tau) = 3*p3*tau^2 + 2*p2*tau + p1 = 0.
+        crit: list[float] = []
+        qa = 3.0 * p3
+        qb = 2.0 * p2
+        qc = p1
+        if abs(qa) > 1e-18:
+            disc = qb * qb - 4.0 * qa * qc
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                q_sign = qb + sq if qb >= 0.0 else qb - sq
+                if abs(q_sign) > 1e-30:
+                    r1 = -0.5 * q_sign / qa
+                    r2 = -2.0 * qc / q_sign
+                else:
+                    r1 = 0.0
+                    r2 = 0.0
+                for r in (r1, r2):
+                    if 0.0 < r < dt:
+                        crit.append(r)
+        elif abs(qb) > 1e-18:
+            r = -qc / qb
+            if 0.0 < r < dt:
+                crit.append(r)
+        crit.sort()
+
+        sub_pts = [0.0, *crit, dt]
+        for tau in sub_pts:
+            t_cur = ta + tau
+            val = _eval_trilinear_single(mask_arr, b0 + t_cur * d0, b1 + t_cur * d1, b2 + t_cur * d2, nk, nj, ni)
+            if val < air_thresh:
+                return (
+                    _bisect_iso_1d(
+                        mask_arr,
+                        p_base_ijk,
+                        dir_ijk,
+                        t_prev_in,
+                        t_cur,
+                        f_in=f_prev,
+                    ),
+                    False,
+                )
+            t_prev_in = t_cur
+            f_prev = val
+
+    return t_fov, True
+
+
 def _bisect_iso_1d(
     mask_arr: np.ndarray,
     p_base_ijk: np.ndarray,
@@ -5266,43 +5492,17 @@ def measure_arch_cross_section_ridge_profile(
             raw_depth_rows.append((d, 0.0, 0.0, 0.0, False))
             continue
 
-        c_b = c0
-        while c_b + 1 < n_u_eff and bool(line_bone[c_b + 1]):
-            c_b += 1
-        c_l = c0
-        while c_l - 1 >= 0 and bool(line_bone[c_l - 1]):
-            c_l -= 1
+        # Exact continuous voxel-plane + cubic trilinear derivative-root first-exit tracing along
+        # both buccal (+du_ijk) and lingual (-du_ijk) rays (never steps over sub-step air intervals).
+        u_b, hit_b_bound = _trace_first_trilinear_iso_exit(mask_arr, line_base_ijk, du_ijk, hw_mm)
+        neg_u_l, hit_l_bound = _trace_first_trilinear_iso_exit(mask_arr, line_base_ijk, -du_ijk, hw_mm)
+        u_l = -neg_u_l
 
-        if c_l == 0 or c_b == n_u_eff - 1:
+        if hit_b_bound or hit_l_bound:
             fov_truncated = True
-        selected_line_bone = np.zeros(n_u_eff, dtype=bool)
-        selected_line_bone[c_l : c_b + 1] = True
+        selected_line_bone = (u_coords >= u_l - 1e-9) & (u_coords <= u_b + 1e-9)
         if _bone_samples_touch_fov(selected_line_bone, line_in_fov, li, lj, lk, shape_kji):
             fov_truncated = True
-
-        if c_b + 1 < n_u_eff and bool(line_in_fov[c_b + 1]) and float(line_vals[c_b + 1]) < _RIDGE_ISO_LEVEL:
-            u_b = _bisect_iso_1d(
-                mask_arr,
-                line_base_ijk,
-                du_ijk,
-                float(u_coords[c_b]),
-                float(u_coords[c_b + 1]),
-                f_in=float(line_vals[c_b]),
-            )
-        else:
-            u_b = float(u_coords[c_b])
-
-        if c_l - 1 >= 0 and bool(line_in_fov[c_l - 1]) and float(line_vals[c_l - 1]) < _RIDGE_ISO_LEVEL:
-            u_l = _bisect_iso_1d(
-                mask_arr,
-                line_base_ijk,
-                du_ijk,
-                float(u_coords[c_l]),
-                float(u_coords[c_l - 1]),
-                f_in=float(line_vals[c_l]),
-            )
-        else:
-            u_l = float(u_coords[c_l])
 
         buccal_ijk = line_base_ijk + u_b * du_ijk
         lingual_ijk = line_base_ijk + u_l * du_ijk

@@ -35,7 +35,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from ivn.frames import assert_rigid
+from ivn.frames import FrameError
 from ivn.reg import (
     RegistrationError,
     _ICP_FINAL_MAX_DIST_MM,
@@ -47,6 +47,8 @@ from ivn.reg import (
     _validate_points,
     rotation_penalty,
 )
+from ivn.reg_p2v import _array as _p2v_array
+from ivn.reg_p2v import _rigid as _p2v_rigid
 
 
 class StabilityError(RegistrationError):
@@ -270,12 +272,10 @@ def check_registration_stability(
     """
     ios_v, ios_f = _validate_mesh(ios_vertices, ios_faces, "ios")
     tgt_v, tgt_f = _validate_mesh(target_vertices, target_faces, "target")
-    t_star = np.asarray(transform_ios_to_cbct, dtype=np.float64)
     try:
-        assert_rigid(t_star)
-    except Exception as exc:
+        t_star = _p2v_rigid(_p2v_array(transform_ios_to_cbct, "transform_ios_to_cbct")).copy()
+    except (RegistrationError, FrameError, TypeError, ValueError) as exc:
         raise StabilityError(f"transform_ios_to_cbct không phải biến đổi cứng hợp lệ: {exc}") from exc
-    t_star = _orthonormalize_se3(t_star, name="t_star")
 
     poi: Optional[np.ndarray] = None
     if points_of_interest_ios is not None:

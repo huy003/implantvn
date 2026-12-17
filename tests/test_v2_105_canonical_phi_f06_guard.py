@@ -20,6 +20,7 @@ from ivn.phi_f06_guard import (
     DICOM_FORBIDDEN_IDENTIFIER_TAGS,
     DICOM_GEOMETRY_ALLOWLIST_KEYS,
     PhiF06GuardError,
+    has_explicit_phi_text,
     validate_clean_identifier,
     validate_clean_nested_payload,
     validate_closed_failure_reasons,
@@ -794,3 +795,52 @@ def test_11_closed_failure_reasons_enforces_exact_tuple_str_uniqueness_and_zero_
         assert "INVALID_FAILURE_REASONS" in msg
         for s in secrets:
             assert s not in msg
+
+
+def test_12_v2169r4_unicode_small_caps_digits_colons_variation_selectors_and_explicit_phi_text() -> None:
+    """V2-169 R4 parity: canonical guard blocks small-cap, Nd/No digits, ratio colons, and variation selectors (0 echo)."""
+    for bad in (
+        "P\u1d00tientName-Q7",
+        "IMP-\u1d18-Q9",
+        "IMP-\u0250-Q9",
+        "IMP-\u0131-Q9",
+        "xam_\u0668\u0665\u0660",
+        "IMP-\u0664\u0666",
+        "IMP-\u096a\u096c",
+        "IMP-\uff14\uff16",
+        "D\u2777_site",
+        "C\u2236secret",
+        "C\ua789secret",
+        "IMP\u223646",
+        "IMP\u221546",
+        "demo@123.vn",
+        "demo@exam\ufe0fple.org",
+        "IMP\ufe0f-46",
+        "FullName: DEMO-Q7",
+        "Passport-TEST42",
+        "BN-TEST42",
+        "ScheduledProcedureStepID-Q7",
+        "PerformedProcedureStepID-Q7",
+        "xam_850",
+        "x.a.m_850",
+        "SITE-X.A.M-850",
+        "R46Xam850",
+        "xám: 850",
+        "grayscale_850",
+    ):
+        with pytest.raises(PhiF06GuardError) as exc:
+            validate_clean_identifier(bad, field_name="id")
+        assert bad not in str(exc.value)
+
+    # Preserve clean Vietnamese labels, độ_nghiêng_30, and exam_123.
+    for ok in ("độ_nghiêng_30", "Hàm dưới: răng 46", "Vị trí: răng 36", "exam_123", "IMP-46"):
+        assert validate_clean_identifier(ok, field_name="id") == ok
+
+    # Free-text explicit PHI detector (used by DICOM narrative/description scanner).
+    assert has_explicit_phi_text("PatientName: DEMO-Q7") is True
+    assert has_explicit_phi_text("FullName: DEMO-Q7") is True
+    assert has_explicit_phi_text("Passport-TEST42") is True
+    assert has_explicit_phi_text("demo@exam\ufe0fple.org") is True
+    assert has_explicit_phi_text("P\u1d00tientName-Q7") is True
+    assert has_explicit_phi_text("PS3.15 Basic Profile") is False
+    assert has_explicit_phi_text("CBCT Mandible 0.3mm") is False
