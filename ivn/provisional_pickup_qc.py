@@ -8,7 +8,8 @@ multi-unit abutments (MUAs) or implant platforms during immediate-loading dentur
 
 Verifies every cylinder strictly against caller-supplied limits (zero hardcoded clinical or vendor
 defaults), failing closed if any cylinder axis fails to emerge coronally toward the opposing occlusal
-plane (``dot(axis_unit, occlusal_up_unit) <= 1e-6``):
+plane (``dot(axis_unit, occlusal_up_unit) <= 1e-6 + 1e-14``, resolved in exact rational arithmetic
+at the boundary so float64 pose-transform rounding cannot admit a horizontal axis):
 1. Trimmed chimney retention height (``min_trimmed_retention_height_mm``).
 2. Mechanical acrylic retention grooves (``min_retention_grooves``).
 3. Continuous 3D rim-worst-case opposing occlusal plane clearance, accounting for tilted top/base
@@ -30,6 +31,8 @@ from __future__ import annotations
 import math
 import unicodedata
 from dataclasses import dataclass, fields as _dc_fields
+from decimal import Context as _DecimalContext, Decimal as _Decimal, localcontext as _decimal_localcontext
+from fractions import Fraction as _Fraction
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -70,12 +73,25 @@ PROVISIONAL_PICKUP_FAILURE_REASONS: Tuple[str, ...] = (
 )
 PROVISIONAL_PICKUP_FAILURE_REASON_SET: FrozenSet[str] = frozenset(PROVISIONAL_PICKUP_FAILURE_REASONS)
 
-# Module-load-bound guard references (immune to post-import monkeypatching on ivn.phi_f06_guard).
+# Module-load-bound guard and exact-arithmetic references (immune to post-import monkeypatching).
 _VALIDATE_CLEAN_ID = _guard_validate_clean_identifier
 _VALIDATE_STRICT_DC = _guard_validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = _guard_validate_closed_failure_reasons
 _PHI_GUARD_ERROR = _PhiF06GuardError
 _DICOM_GEOMETRY_KEYS: FrozenSet[str] = frozenset(_DICOM_GEOMETRY_ALLOWLIST_KEYS)
+_FRACTION_CLS = _Fraction
+_DECIMAL_CLS = _Decimal
+_DECIMAL_CTX_CLS = _DecimalContext
+_DECIMAL_LOCALCONTEXT = _decimal_localcontext
+_D_ZERO = _DECIMAL_CLS(0)
+_D_MIN_DENOM = _DECIMAL_CLS("1e-120")
+
+# Exact rational cutoff: 1e-6 plus conservative 1e-14 float64 SO(3) rounding guard (1.00000001e-6).
+_CUTOFF_NUM_SQ = 100_000_001 ** 2
+_CUTOFF_DEN_SQ = (10 ** 14) ** 2
+_CORONAL_FAST_FAIL_COS = 1e-6 - 1e-11
+_CORONAL_EXACT_TRIGGER_COS = 1e-6 + 1e-11
+_LABIAL_EXACT_TRIGGER_SIN = 0.1
 
 _MAX_COORD_MM = 1.0e9
 _MAX_LENGTH_MM = 1.0e6
@@ -298,6 +314,180 @@ def _point_to_segment_dist3_origin(
     return math.hypot(diff[0], diff[1], diff[2])
 
 
+def _is_strictly_coronal_exact(
+    axis_raw: Tuple[float, float, float],
+    occ_raw: Tuple[float, float, float],
+) -> bool:
+    """Exact rational coronal emergence check: ``cos(axis_raw, occ_raw) > 1e-6 + 1e-14``."""
+    af = (_FRACTION_CLS(axis_raw[0]), _FRACTION_CLS(axis_raw[1]), _FRACTION_CLS(axis_raw[2]))
+    nf = (_FRACTION_CLS(occ_raw[0]), _FRACTION_CLS(occ_raw[1]), _FRACTION_CLS(occ_raw[2]))
+    an = af[0] * nf[0] + af[1] * nf[1] + af[2] * nf[2]
+    if an <= 0:
+        return False
+    aa = af[0] * af[0] + af[1] * af[1] + af[2] * af[2]
+    nn = nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]
+    if aa <= 0 or nn <= 0:
+        return False
+    return (an * an) * _CUTOFF_DEN_SQ > _CUTOFF_NUM_SQ * aa * nn
+
+
+def _orthogonalize_labial_unit(
+    lab_raw: Tuple[float, float, float],
+    occ_raw: Tuple[float, float, float],
+    u_lab: Tuple[float, float, float],
+    u_occ: Tuple[float, float, float],
+    field_name: str,
+) -> Tuple[float, float, float]:
+    """Compute unit horizontal labial direction strictly orthogonal to ``occlusal_up_normal_lps``.
+
+    Uses exact rational orthogonal projection + 80-digit Decimal normalization whenever ``lab_raw``
+    is near-collinear with ``occ_raw`` (eliminating catastrophic cancellation and parallel-component
+    amplification), and a second Gram-Schmidt re-orthogonalization pass in the well-conditioned regime.
+    """
+    lab_dot_occ = _dot3(u_lab, u_occ)
+    lab_proj = (
+        u_lab[0] - lab_dot_occ * u_occ[0],
+        u_lab[1] - lab_dot_occ * u_occ[1],
+        u_lab[2] - lab_dot_occ * u_occ[2],
+    )
+    lab_proj_norm = math.hypot(lab_proj[0], lab_proj[1], lab_proj[2])
+    if not math.isfinite(lab_proj_norm) or lab_proj_norm < _LABIAL_EXACT_TRIGGER_SIN:
+        lf = (_FRACTION_CLS(lab_raw[0]), _FRACTION_CLS(lab_raw[1]), _FRACTION_CLS(lab_raw[2]))
+        nf = (_FRACTION_CLS(occ_raw[0]), _FRACTION_CLS(occ_raw[1]), _FRACTION_CLS(occ_raw[2]))
+        ll = lf[0] * lf[0] + lf[1] * lf[1] + lf[2] * lf[2]
+        nn = nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]
+        ln = lf[0] * nf[0] + lf[1] * nf[1] + lf[2] * nf[2]
+        p0 = nn * lf[0] - ln * nf[0]
+        p1 = nn * lf[1] - ln * nf[1]
+        p2 = nn * lf[2] - ln * nf[2]
+        pp = p0 * p0 + p1 * p1 + p2 * p2
+        if ll <= 0 or nn <= 0 or pp * _CUTOFF_DEN_SQ <= _CUTOFF_NUM_SQ * nn * nn * ll:
+            raise ProvisionalPickupQCError(f"{field_name}: PARALLEL_TO_OCCLUSAL_NORMAL")
+        p_max = max(abs(p0), abs(p1), abs(p2))
+        s0, s1, s2 = p0 / p_max, p1 / p_max, p2 / p_max
+        with _DECIMAL_LOCALCONTEXT(_DECIMAL_CTX_CLS(prec=80, Emax=999999, Emin=-999999)):
+            d0 = _DECIMAL_CLS(s0.numerator) / _DECIMAL_CLS(s0.denominator)
+            d1 = _DECIMAL_CLS(s1.numerator) / _DECIMAL_CLS(s1.denominator)
+            d2 = _DECIMAL_CLS(s2.numerator) / _DECIMAL_CLS(s2.denominator)
+            dn = (d0 * d0 + d1 * d1 + d2 * d2).sqrt()
+            ux, uy, uz = float(d0 / dn), float(d1 / dn), float(d2 / dn)
+        if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+            raise ProvisionalPickupQCError(f"{field_name}: PARALLEL_TO_OCCLUSAL_NORMAL")
+        return (0.0 if ux == 0.0 else ux, 0.0 if uy == 0.0 else uy, 0.0 if uz == 0.0 else uz)
+
+    u1 = (
+        lab_proj[0] / lab_proj_norm,
+        lab_proj[1] / lab_proj_norm,
+        lab_proj[2] / lab_proj_norm,
+    )
+    corr = _dot3(u1, u_occ)
+    p2_v = (
+        u1[0] - corr * u_occ[0],
+        u1[1] - corr * u_occ[1],
+        u1[2] - corr * u_occ[2],
+    )
+    n2 = math.hypot(p2_v[0], p2_v[1], p2_v[2])
+    if not math.isfinite(n2) or n2 <= 0.0:
+        raise ProvisionalPickupQCError(f"{field_name}: PARALLEL_TO_OCCLUSAL_NORMAL")
+    ux, uy, uz = p2_v[0] / n2, p2_v[1] / n2, p2_v[2] / n2
+    if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+        raise ProvisionalPickupQCError(f"{field_name}: PARALLEL_TO_OCCLUSAL_NORMAL")
+    return (0.0 if ux == 0.0 else ux, 0.0 if uy == 0.0 else uy, 0.0 if uz == 0.0 else uz)
+
+
+def _segment_to_segment_distance_3d_exact(
+    base_i: Tuple[float, float, float],
+    axis_i_raw: Tuple[float, float, float],
+    len_i: float,
+    base_j: Tuple[float, float, float],
+    axis_j_raw: Tuple[float, float, float],
+    len_j: float,
+) -> float:
+    """High-precision 100-digit Decimal 3D segment-to-segment distance for ill-conditioned pairs."""
+    with _DECIMAL_LOCALCONTEXT(_DECIMAL_CTX_CLS(prec=100, Emax=999999, Emin=-999999)):
+        def _dvec3(v: Tuple[float, float, float]) -> Tuple[_Decimal, _Decimal, _Decimal]:
+            return (_DECIMAL_CLS.from_float(v[0]), _DECIMAL_CLS.from_float(v[1]), _DECIMAL_CLS.from_float(v[2]))
+
+        def _dunit3(v: Tuple[float, float, float]) -> Tuple[_Decimal, _Decimal, _Decimal]:
+            dv = _dvec3(v)
+            sc = max(abs(dv[0]), abs(dv[1]), abs(dv[2]))
+            sx, sy, sz = dv[0] / sc, dv[1] / sc, dv[2] / sc
+            n = (sx * sx + sy * sy + sz * sz).sqrt()
+            return (sx / n, sy / n, sz / n)
+
+        def _dpt_seg(
+            pt: Tuple[_Decimal, _Decimal, _Decimal],
+            s0: Tuple[_Decimal, _Decimal, _Decimal],
+            su: Tuple[_Decimal, _Decimal, _Decimal],
+            slen: _Decimal,
+        ) -> _Decimal:
+            rx = pt[0] - s0[0]
+            ry = pt[1] - s0[1]
+            rz = pt[2] - s0[2]
+            if slen <= _D_ZERO:
+                return (rx * rx + ry * ry + rz * rz).sqrt()
+            usq = su[0] * su[0] + su[1] * su[1] + su[2] * su[2]
+            if usq <= _D_ZERO:
+                return (rx * rx + ry * ry + rz * rz).sqrt()
+            proj = (rx * su[0] + ry * su[1] + rz * su[2]) / usq
+            if proj < _D_ZERO:
+                proj = _D_ZERO
+            elif proj > slen:
+                proj = slen
+            dx = rx - proj * su[0]
+            dy = ry - proj * su[1]
+            dz = rz - proj * su[2]
+            return (dx * dx + dy * dy + dz * dz).sqrt()
+
+        b1 = _dvec3(base_i)
+        b2 = _dvec3(base_j)
+        u = _dunit3(axis_i_raw)
+        v = _dunit3(axis_j_raw)
+        l1 = _DECIMAL_CLS.from_float(len_i)
+        l2 = _DECIMAL_CLS.from_float(len_j)
+
+        r = (b1[0] - b2[0], b1[1] - b2[1], b1[2] - b2[2])
+        zero = (_D_ZERO, _D_ZERO, _D_ZERO)
+        p1 = (r[0] + l1 * u[0], r[1] + l1 * u[1], r[2] + l1 * u[2])
+        d2 = (l2 * v[0], l2 * v[1], l2 * v[2])
+
+        best = min(
+            _dpt_seg(r, zero, v, l2),
+            _dpt_seg(p1, zero, v, l2),
+            _dpt_seg(zero, r, u, l1),
+            _dpt_seg(d2, r, u, l1),
+        )
+
+        cx = (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+        denom = cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]
+        if denom > _D_MIN_DENOM:
+            vr = (
+                v[1] * r[2] - v[2] * r[1],
+                v[2] * r[0] - v[0] * r[2],
+                v[0] * r[1] - v[1] * r[0],
+            )
+            ur = (
+                u[1] * r[2] - u[2] * r[1],
+                u[2] * r[0] - u[0] * r[2],
+                u[0] * r[1] - u[1] * r[0],
+            )
+            sig = (cx[0] * vr[0] + cx[1] * vr[1] + cx[2] * vr[2]) / denom
+            tau = (cx[0] * ur[0] + cx[1] * ur[1] + cx[2] * ur[2]) / denom
+            if _D_ZERO < sig < l1 and _D_ZERO < tau < l2:
+                w0 = r[0] + sig * u[0] - tau * v[0]
+                w1 = r[1] + sig * u[1] - tau * v[1]
+                w2 = r[2] + sig * u[2] - tau * v[2]
+                interior = (w0 * w0 + w1 * w1 + w2 * w2).sqrt()
+                if interior < best:
+                    best = interior
+
+        return float(best)
+
+
 def _segment_to_segment_distance_3d(
     base_i: Tuple[float, float, float],
     axis_i: Tuple[float, float, float],
@@ -305,19 +495,36 @@ def _segment_to_segment_distance_3d(
     base_j: Tuple[float, float, float],
     axis_j: Tuple[float, float, float],
     len_j: float,
+    *,
+    axis_i_raw: Optional[Tuple[float, float, float]] = None,
+    axis_j_raw: Optional[Tuple[float, float, float]] = None,
 ) -> float:
     """Exact symmetric SE(3)-invariant 3D distance between finite segments ``[base_i, base_i + len_i*axis_i]``
     and ``[base_j, base_j + len_j*axis_j]``.
 
     Uses pairwise relative origin ``r = base_i - base_j`` (exact cancellation of global translations
     ``||t|| = 1000 mm``), unit-axis Lagrange triple products ``dot(cx, cross(u2, r)) / ||cx||^2`` and
-    ``dot(cx, cross(u1, r)) / ||cx||^2`` with one exact-``fsum`` residual refinement step (eliminating
-    ``O(1/theta^2)`` catastrophic cancellation for near-parallel cylinders), combined with exact
-    boundary evaluation on all 4 edges of ``[0, len_i] x [0, len_j]``.
+    ``dot(cx, cross(u1, r)) / ||cx||^2`` with one exact-``fsum`` residual refinement step, a 100-digit
+    Decimal fallback for ill-conditioned near-parallel or large-scale pairs, and exact boundary
+    evaluation on all 4 edges of ``[0, len_i] x [0, len_j]``.
     """
     # Express both segments in local coordinates anchored at base_j:
     # seg_i = [r, r + len_i*axis_i], seg_j = [0, len_j*axis_j].
     r = _sub3(base_i, base_j)
+    cx = _cross3(axis_i, axis_j)
+    denom = _dot3(cx, cx)
+
+    raw_i = axis_i if axis_i_raw is None else axis_i_raw
+    raw_j = axis_j if axis_j_raw is None else axis_j_raw
+    max_scale = max(len_i, len_j, abs(r[0]), abs(r[1]), abs(r[2]))
+    exact_parallel_small = raw_i == raw_j and max_scale <= 1e3
+    if not exact_parallel_small and (
+        denom < 1e-6 or max_scale > 1e3 or denom < 1e-8 * max_scale * max_scale
+    ):
+        return _segment_to_segment_distance_3d_exact(
+            base_i, raw_i, len_i, base_j, raw_j, len_j
+        )
+
     zero = (0.0, 0.0, 0.0)
     p1 = (r[0] + len_i * axis_i[0], r[1] + len_i * axis_i[1], r[2] + len_i * axis_i[2])
     d2 = (len_j * axis_j[0], len_j * axis_j[1], len_j * axis_j[2])
@@ -331,8 +538,6 @@ def _segment_to_segment_distance_3d(
     )
 
     # Interior stationary point check (valid when non-parallel) via Lagrange triple products.
-    cx = _cross3(axis_i, axis_j)
-    denom = _dot3(cx, cx)
     if denom > 1e-24:
         sig = _dot3(cx, _cross3(axis_j, r)) / denom
         tau = _dot3(cx, _cross3(axis_i, r)) / denom
@@ -627,26 +832,22 @@ def _compute_pickup_metrics(
     for cyl in ordered:
         u_axis = _unit_vec3(cyl.axis_apical_to_coronal_lps, "axis_apical_to_coronal_lps")
         axis_dot_occ = _dot3(u_axis, u_occ)
-        if not math.isfinite(axis_dot_occ) or axis_dot_occ <= 1e-6:
+        if not math.isfinite(axis_dot_occ) or axis_dot_occ <= _CORONAL_FAST_FAIL_COS:
             raise ProvisionalPickupQCError("axis_apical_to_coronal_lps: MUST_POINT_CORONALLY")
+        if axis_dot_occ <= _CORONAL_EXACT_TRIGGER_COS:
+            if not _is_strictly_coronal_exact(cyl.axis_apical_to_coronal_lps, envelope.occlusal_up_normal_lps):
+                raise ProvisionalPickupQCError("axis_apical_to_coronal_lps: MUST_POINT_CORONALLY")
 
         u_labial = _unit_vec3(cyl.labial_dir_lps, "labial_dir_lps")
         unit_axes.append(u_axis)
 
-        # Horizontal buccolingual direction perpendicular to occlusal_up_normal_lps.
-        lab_dot_occ = _dot3(u_labial, u_occ)
-        lab_proj = (
-            u_labial[0] - lab_dot_occ * u_occ[0],
-            u_labial[1] - lab_dot_occ * u_occ[1],
-            u_labial[2] - lab_dot_occ * u_occ[2],
-        )
-        lab_proj_norm = math.hypot(lab_proj[0], lab_proj[1], lab_proj[2])
-        if not math.isfinite(lab_proj_norm) or lab_proj_norm <= 1e-6:
-            raise ProvisionalPickupQCError("labial_dir_lps: PARALLEL_TO_OCCLUSAL_NORMAL")
-        u_labial_perp = (
-            lab_proj[0] / lab_proj_norm,
-            lab_proj[1] / lab_proj_norm,
-            lab_proj[2] / lab_proj_norm,
+        # Horizontal buccolingual direction strictly orthogonal to occlusal_up_normal_lps.
+        u_labial_perp = _orthogonalize_labial_unit(
+            cyl.labial_dir_lps,
+            envelope.occlusal_up_normal_lps,
+            u_labial,
+            u_occ,
+            "labial_dir_lps",
         )
 
         # 1. Trimmed chimney height & 2. Retention grooves.
@@ -712,6 +913,8 @@ def _compute_pickup_metrics(
                     cj.base_center_lps,
                     uj,
                     cj.trimmed_height_mm,
+                    axis_i_raw=ci.axis_apical_to_coronal_lps,
+                    axis_j_raw=cj.axis_apical_to_coronal_lps,
                 )
                 clr_ij = seg_dist - ci.outer_radius_mm - cj.outer_radius_mm
                 if clr_ij < best_inter:

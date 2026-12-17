@@ -1228,3 +1228,171 @@ def test_p3_canonical_blocking_reasons_research_only_and_type_hygiene() -> None:
 
     with pytest.raises(ProvisionalPickupStepError, match="MUST_BE_REVIEW_GRAPH_OR_NONE"):
         provisional_pickup_diagnostics(qc_ll, review_graph=EvilReviewGraph())
+
+
+def _rot_y_deg(deg: float) -> np.ndarray:
+    a = math.radians(deg)
+    s, c = math.sin(a), math.cos(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def test_r3_p1_coronal_boundary_exact_rational_no_pose_flip() -> None:
+    """AUDIT_V2163R P1: Coronal cutoff boundary (1, 0, 1e-6) fails closed across identity and SO(3)+1000mm poses."""
+    thr = _baseline_thresholds()
+    env = _baseline_envelope()
+    cyl_boundary = PickupCylinderSpec("A", (0.0, 0.0, 0.0), (1.0, 0.0, 1e-6), 1.8, 20.0, 3, (0.0, -1.0, 0.0))
+
+    # Exact audit probe: identity, Ry(1 deg) + (1000, 0, 0), and wider Y rotations.
+    for deg in (0.0, 1.0, 5.0, 15.0, 30.0, 45.0, 60.0):
+        rot = _rot_y_deg(deg)
+        trans = np.array([1000.0, 0.0, 0.0], dtype=np.float64) if deg else np.zeros(3, dtype=np.float64)
+        t_cyls, t_env = _transform_se3((cyl_boundary,), env, rot, trans)
+        with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+            evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+
+    # 32 random SO(3) + 1000 mm poses must all fail closed consistently.
+    rng = np.random.default_rng(20261634)
+    for _ in range(32):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((cyl_boundary,), env, rot, trans)
+        with pytest.raises(ProvisionalPickupQCError, match="MUST_POINT_CORONALLY"):
+            evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+
+    # Diagnostics wrapper must independently reject a forged QC holding the rotated deg=1 boundary axis.
+    rot1 = _rot_y_deg(1.0)
+    trans1 = np.array([1000.0, 0.0, 0.0], dtype=np.float64)
+    t1_cyls, t1_env = _transform_se3((cyl_boundary,), env, rot1, trans1)
+    qc_seed = evaluate_provisional_pickup_qc([_baseline_allon4_cylinders()[1]], envelope=env, thresholds=thr)
+    forged = object.__new__(ProvisionalPickupQC)
+    for k, v in object.__getattribute__(qc_seed, "__dict__").items():
+        object.__setattr__(forged, k, v)
+    object.__setattr__(forged, "cylinders", t1_cyls)
+    object.__setattr__(forged, "envelope", t1_env)
+    with pytest.raises(ProvisionalPickupStepError, match="MUST_POINT_CORONALLY"):
+        provisional_pickup_diagnostics(forged)
+
+    # Symmetric parallel-labial cutoff boundary (1e-6, 0, -1) must also fail closed across rotations.
+    cyl_par_lab = PickupCylinderSpec("PL", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 1.8, 5.5, 3, (1e-6, 0.0, -1.0))
+    for deg in (0.0, 1.0, 5.0, 45.0):
+        rot = _rot_y_deg(deg)
+        trans = np.array([1000.0, 0.0, 0.0], dtype=np.float64) if deg else np.zeros(3, dtype=np.float64)
+        t_cyls, t_env = _transform_se3((cyl_par_lab,), env, rot, trans)
+        with pytest.raises(ProvisionalPickupQCError, match="PARALLEL_TO_OCCLUSAL_NORMAL"):
+            evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+
+    # Positive controls: clearly valid coronal axes remain PASS across identity and rotated/translated poses.
+    for z_comp in (1.01e-6, 2.0e-6, 1.0e-4, 1.0):
+        cyl_ok = PickupCylinderSpec("OK", (0.0, 0.0, 0.0), (1.0, 0.0, z_comp), 1.8, 5.5, 3, (0.0, -1.0, 0.0))
+        for deg in (0.0, 1.0, 45.0):
+            rot = _rot_y_deg(deg)
+            trans = np.array([1000.0, 0.0, 0.0], dtype=np.float64) if deg else np.zeros(3, dtype=np.float64)
+            t_cyls, t_env = _transform_se3((cyl_ok,), env, rot, trans)
+            q_ok = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+            assert q_ok.status == "PASS"
+            d_ok = provisional_pickup_diagnostics(q_ok)
+            assert d_ok["status"] == "PASS"
+
+
+def test_r3_p2_degenerate_labial_direction_wall_decision_stable() -> None:
+    """AUDIT_V2163R P2: Near-collinear valid labial (1.01e-6, 0, -1) preserves exact wall thickness and FAIL verdict."""
+    thr = _baseline_thresholds()
+    w_fail = 4.5 - 2.0e-9
+    env_fail = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 12.0), (0.0, 0.0, 1.0), w_fail, 15.0)
+    axis_vec = (0.15, 0.0, math.sqrt(1.0 - 0.15 ** 2))
+    cyl = PickupCylinderSpec("B", (0.0, 0.0, 0.0), axis_vec, 1.8, 8.0, 3, (1.01e-6, 0.0, -1.0))
+
+    # Exact audit probe at deg=0, deg=1 (+1000 mm), and wider rotations: wall = 1.499999998 (< 1.5 - 1.5e-9 -> FAIL).
+    for deg in (0.0, 1.0, 5.0, 15.0, 45.0):
+        rot = _rot_y_deg(deg)
+        trans = np.array([1000.0, 0.0, 0.0], dtype=np.float64) if deg else np.zeros(3, dtype=np.float64)
+        t_cyls, t_env = _transform_se3((cyl,), env_fail, rot, trans)
+        qc = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+        assert qc.status == "FAIL"
+        assert qc.failure_reasons == ("PROVISIONAL_ACRYLIC_WALL_TOO_THIN",)
+        assert abs(qc.min_acrylic_wall_mm - 1.499999998) < 1e-12
+        diag = provisional_pickup_diagnostics(qc)
+        assert diag["status"] == "FAIL"
+        assert diag["blocking_reasons"] == ["PROVISIONAL_ACRYLIC_WALL_TOO_THIN"]
+        assert abs(diag["min_acrylic_wall_mm_overall"] - 1.499999998) < 1e-12
+        lab_u = diag["cases"][0]["cylinders"][0]["labial_unit_lps"]
+        occ_u = diag["cases"][0]["envelope"]["occlusal_up_unit_lps"]
+        assert abs(sum(a * b for a, b in zip(lab_u, occ_u))) < 1e-14
+
+    # 32 random 3D SO(3) + 1000 mm poses must all agree on FAIL and wall ~ 1.499999998.
+    rng = np.random.default_rng(20261635)
+    for _ in range(32):
+        rot = _random_rotation_matrix(rng)
+        t_dir = rng.normal(size=3)
+        trans = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+        t_cyls, t_env = _transform_se3((cyl,), env_fail, rot, trans)
+        qc = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+        assert qc.status == "FAIL"
+        assert qc.failure_reasons == ("PROVISIONAL_ACRYLIC_WALL_TOO_THIN",)
+        assert abs(qc.min_acrylic_wall_mm - 1.499999998) < 1e-12
+
+    # Positive controls preserving exact existing wall tolerance (_btol(1.5) == 1.5e-9):
+    # w = 4.5 -> wall = 1.5 (PASS); w = 4.5 - 1e-9 -> wall = 1.499999999 (within 1.5e-9 btol -> PASS).
+    for w_pass in (4.5, 4.5 - 1.0e-9):
+        env_pass = ConversionProsthesisEnvelopeSpec((0.0, 0.0, 12.0), (0.0, 0.0, 1.0), w_pass, 15.0)
+        for deg in (0.0, 1.0, 45.0):
+            rot = _rot_y_deg(deg)
+            trans = np.array([1000.0, 0.0, 0.0], dtype=np.float64) if deg else np.zeros(3, dtype=np.float64)
+            t_cyls, t_env = _transform_se3((cyl,), env_pass, rot, trans)
+            qc_p = evaluate_provisional_pickup_qc(t_cyls, envelope=t_env, thresholds=thr)
+            assert qc_p.status == "PASS"
+            diag_p = provisional_pickup_diagnostics(qc_p)
+            assert diag_p["status"] == "PASS"
+
+
+def test_r3_p3_near_parallel_4e_minus_11_high_precision_se3_invariance() -> None:
+    """AUDIT_V2163R P3: Near-parallel 4e-11 rad pair stays strictly < 1e-11 mm error across Rz(9)Ry(19)+1000mm & 32 poses."""
+    thr = _baseline_thresholds()
+    x, y, z = np.eye(3)
+    o = np.zeros(3)
+    rot_audit = np.roll(_rot_y_deg(9.0), (1, 1), axis=(0, 1)) @ _rot_y_deg(19.0)
+    rng = np.random.default_rng(20261636)
+    poses = [(np.eye(3), o), (rot_audit, 1000.0 * x)] + [
+        (_random_rotation_matrix(rng), np.array([600.0, 0.0, 800.0], dtype=np.float64))
+        for _ in range(32)
+    ]
+
+    # Exact audit probe: L=5.5, r=1.8, theta=4e-11, gap=0 -> exact -3.6 mm FAIL, max error < 1e-11 mm!
+    for length, radius, theta, gap, expect_pass in (
+        (5.5, 1.8, 4.0e-11, 0.0, False),
+        (5.5, 1.8, 1.0e-12, 0.0, False),
+        (5.5, 1.8, 1.0e-15, 0.0, False),
+        (5.5, 1.8, 0.0, 5.6, True),
+        (100.0, 1.8, 4.0e-11, 5.6, True),
+        (7.0, 1.8, 4.0e-11, 5.59, False),
+    ):
+        expected_clr = gap - 2.0 * radius
+        max_err = 0.0
+        for rot, trans in poses:
+            u = rot @ z
+            v = rot @ (math.cos(theta) * z + math.sin(theta) * x)
+            c1 = PickupCylinderSpec(
+                "A", tuple((trans - 0.8 * length * u).tolist()), tuple(u.tolist()), radius, length, 3, tuple((-rot @ y).tolist())
+            )
+            c2 = PickupCylinderSpec(
+                "B",
+                tuple((trans - 0.2 * length * v + gap * (rot @ y)).tolist()),
+                tuple(v.tolist()),
+                radius,
+                length,
+                3,
+                tuple((-rot @ y).tolist()),
+            )
+            env = ConversionProsthesisEnvelopeSpec(
+                tuple((trans + max(length, 12.0) * u).tolist()), tuple(u.tolist()), 100.0, 15.0
+            )
+            qc = evaluate_provisional_pickup_qc([c1, c2], envelope=env, thresholds=thr)
+            assert qc.passed is expect_pass
+            assert qc.min_inter_cylinder_clearance_mm is not None
+            err = abs(qc.min_inter_cylinder_clearance_mm - expected_clr)
+            max_err = max(max_err, err)
+            diag = provisional_pickup_diagnostics(qc)
+            assert diag["status"] == qc.status
+            assert abs(diag["min_inter_cylinder_clearance_mm_overall"] - expected_clr) < 1e-11
+        assert max_err < 1e-11, f"L={length} theta={theta} gap={gap} drifted by {max_err:.3e}"
