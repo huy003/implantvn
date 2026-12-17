@@ -1,8 +1,12 @@
 """Research guide CAD and export in CBCT_LPS millimetres."""
 from __future__ import annotations
 
+import copy
+import hashlib
+import hmac
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,19 +24,23 @@ from ivn.guide import (
     DrillKitSpec, GuideError, LipHeight, SleevePlacement, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
 )
 from ivn.guide_body import (
-    DecimateSpec, FootprintSpec, GuideBodyError, HuggingContext, SleeveSeatSpec, WindowSpec, _validate_polygon,
-    _winding_numbers, clear_sdf_cache, default_opening_radius, min_rho_clipped, seat_spec_bsr,
+    DecimateSpec, FootprintSpec, GuideBodyError, GuideBodyResult, HuggingContext, SleeveSeatSpec, WindowSpec,
+    _axis_probe_points, _mesh_sha256, _validate_polygon, _winding_numbers, bore_diameter_mm, clear_sdf_cache,
+    default_opening_radius, min_rho_clipped, seat_spec_bsr,
 )
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
+    STATUS_LABELS,
     GingivalCurve,
     GuideWindowResult,
     ToothLandmarks,
+    _verify_window_opening,
     auto_window_specs,
     build_guide_with_windows,
     load_guide_preset,
     suggest_guide_curve,
 )
+from ivn.mesh_ops import mesh_topology_report
 from ivn.mesh_offset import (
     _bisect_big_triangles,
     closest_point_on_triangles,
@@ -108,6 +116,289 @@ class PreparedGuide:
     guide: GuideWindowResult
     metadata: dict[str, Any]
     recheck: Optional[Callable[[], dict]] = field(default=None, repr=False, compare=False)
+    _verify_submitted: Optional[Callable[[GuideWindowResult, Optional[dict[str, Any]]], None]] = field(
+        default=None, repr=False, compare=False
+    )
+
+
+def _kit_max_drill_diameter_mm(kit: Optional[DrillKitSpec]) -> float:
+    """Return the largest drill diameter declared on *kit* (0.0 if kit has no drill list)."""
+    if kit is None:
+        return 0.0
+    drills = getattr(kit, "drills", None)
+    if not drills:
+        return 0.0
+    max_d = 0.0
+    for idx, drill in enumerate(drills):
+        d_raw = getattr(drill, "diameter_mm", None)
+        if isinstance(d_raw, (bool, np.bool_)) or not isinstance(d_raw, (int, float, np.integer, np.floating)):
+            raise GuidePipelineError(f"kit.drills[{idx}].diameter_mm không hợp lệ")
+        d_val = float(d_raw)
+        if not math.isfinite(d_val) or d_val <= 0.0:
+            raise GuidePipelineError(f"kit.drills[{idx}].diameter_mm phải hữu hạn dương")
+        if d_val > max_d:
+            max_d = d_val
+    return max_d
+
+
+def _validate_seats_and_kit_bore(
+    inputs: Sequence[SleeveInput],
+    kit: Optional[DrillKitSpec],
+    bore_gap_mm: float,
+) -> float:
+    """Finding #4: bind seat channel to reviewed sleeve and kit drill envelope BEFORE CSG."""
+    max_drill_d = _kit_max_drill_diameter_mm(kit)
+    gap = float(bore_gap_mm)
+    for idx, entry in enumerate(inputs):
+        sleeve_inner = float(entry.sleeve.inner_diameter_mm)
+        if entry.seat is not None:
+            ch_d = float(entry.seat.channel_diameter_mm)
+            if ch_d < sleeve_inner - 1e-12:
+                raise GuidePipelineError(
+                    f"Sleeve[{idx}]: đường kính kênh seat {ch_d:.4g} mm < "
+                    f"đường kính trong sleeve {sleeve_inner:.4g} mm (không khớp sleeve đã duyệt)"
+                )
+            eff_channel_d = ch_d
+        else:
+            eff_channel_d = float(bore_diameter_mm(sleeve_inner, gap))
+        if max_drill_d > 0.0:
+            if sleeve_inner <= max_drill_d:
+                raise GuidePipelineError(
+                    f"Sleeve[{idx}]: đường kính trong sleeve {sleeve_inner:.4g} mm <= "
+                    f"mũi khoan lớn nhất của kit {max_drill_d:.4g} mm"
+                )
+            req_channel_d = max(sleeve_inner, max_drill_d + gap)
+            if eff_channel_d < req_channel_d - 1e-12:
+                raise GuidePipelineError(
+                    f"Sleeve[{idx}]: đường kính kênh {eff_channel_d:.4g} mm < "
+                    f"yêu cầu của kit/sleeve {req_channel_d:.4g} mm (mũi khoan tối đa {max_drill_d:.4g} mm)"
+                )
+    return max_drill_d
+
+
+_HEX_CHARS = frozenset("0123456789abcdef")
+_ALLOWED_RECHECK_KEYS = frozenset({"jaw_orientation", "sleeve_model"})
+_FORBIDDEN_APPROVAL_KEY_TOKENS = (
+    "approv",
+    "sign_off",
+    "signed_off",
+    "signoff",
+    "clinical_ready",
+    "clinically_ready",
+    "clinical_clearance",
+    "clinical_use",
+    "for_clinical",
+    "clinical_release",
+    "clinical_certified",
+    "surgical_ready",
+    "surgery_ready",
+    "ready_for_surgery",
+    "ready_for_clinical",
+    "surgical_clearance",
+    "surgical_release",
+    "print_ready",
+    "doctor_confirmed",
+    "clinician_confirmed",
+)
+
+
+def _is_hex_sha256(val: Any) -> bool:
+    return type(val) is str and len(val) == 64 and all(ch in _HEX_CHARS for ch in val)
+
+
+def _normalize_governance_key(key: str) -> str:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    return re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+
+
+def _reject_forbidden_approval_claims(obj: Any) -> None:
+    """Recursively reject approval/sign-off/clinical-ready keys across nested dicts/lists/tuples (P2-1)."""
+    if type(obj) is dict:
+        for k, v in obj.items():
+            if type(k) is not str:
+                raise GuidePipelineError("Metadata bản nháp chứa khóa không phải chuỗi thuần")
+            kn = _normalize_governance_key(k)
+            if kn == "approval_implied":
+                if v is not False:
+                    raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: approval_implied phải là False")
+            elif kn == "requires_doctor_confirmation":
+                if v is not True:
+                    raise GuidePipelineError(
+                        "Metadata bản nháp thiếu hoặc bị sửa đổi: requires_doctor_confirmation phải là True"
+                    )
+            elif kn == "review_status":
+                if type(v) is not str or v != REVIEW_STATUS_DRAFT:
+                    raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: review_status phải là draft")
+            elif any(tok in kn for tok in _FORBIDDEN_APPROVAL_KEY_TOKENS):
+                raise GuidePipelineError(f"Metadata bản nháp chứa tuyên bố phê duyệt không hợp lệ: {k}")
+            _reject_forbidden_approval_claims(v)
+    elif type(obj) in (list, tuple):
+        for item in obj:
+            _reject_forbidden_approval_claims(item)
+
+
+def _canonical_json_value(obj: Any) -> Any:
+    if obj is None or type(obj) is bool:
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if type(obj) is int:
+        return obj
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if type(obj) is float or isinstance(obj, np.floating):
+        fv = float(obj)
+        if not math.isfinite(fv):
+            raise GuidePipelineError("Metadata/checks chứa số không hữu hạn (NaN/Inf)")
+        return 0.0 if fv == 0.0 else fv
+    if type(obj) is str:
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return _canonical_json_value(obj.tolist())
+    if type(obj) is dict:
+        out: Dict[str, Any] = {}
+        for k in sorted(obj.keys()):
+            if type(k) is not str:
+                raise GuidePipelineError("Metadata/checks phải dùng khóa chuỗi thuần")
+            out[k] = _canonical_json_value(obj[k])
+        return out
+    if type(obj) in (list, tuple):
+        return [_canonical_json_value(x) for x in obj]
+    raise GuidePipelineError(f"Kiểu dữ liệu không hợp lệ trong metadata/checks: {type(obj).__name__}")
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    canon = _canonical_json_value(obj)
+    blob = json.dumps(canon, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _guide_governance_snapshot(guide: GuideWindowResult) -> Dict[str, Any]:
+    return {
+        "checks": guide.body.checks,
+        "params": guide.body.params,
+        "body_label": guide.body.label,
+        "grid_shape": list(guide.body.grid_shape),
+        "n_vertices_iso": guide.body.n_vertices_iso,
+        "n_faces_iso": guide.body.n_faces_iso,
+        "review_status": guide.review_status,
+        "requires_doctor_confirmation": guide.requires_doctor_confirmation,
+        "labels": list(guide.labels),
+        "provenance": guide.provenance,
+    }
+
+
+def _validate_guide_object_governance(guide: Any) -> GuideWindowResult:
+    if type(guide) is not GuideWindowResult or type(guide.body) is not GuideBodyResult:
+        raise GuidePipelineError("Kết quả máng không phải GuideWindowResult/GuideBodyResult hợp lệ")
+    body = guide.body
+    if type(body.checks) is not dict or type(body.params) is not dict:
+        raise GuidePipelineError("body.checks hoặc body.params phải là dict thuần hợp lệ trước khi xuất")
+    if type(body.label) is not str or body.label != mesh_io.STL_RESEARCH_LABEL:
+        raise GuidePipelineError("Nhãn GuideBodyResult.label không hợp lệ: phải khớp STL_RESEARCH_LABEL")
+    if type(guide.review_status) is not str or guide.review_status != REVIEW_STATUS_DRAFT:
+        raise GuidePipelineError("GuideWindowResult.review_status bị sửa đổi: phải là draft")
+    if guide.requires_doctor_confirmation is not True:
+        raise GuidePipelineError("GuideWindowResult.requires_doctor_confirmation bị sửa đổi: phải là True")
+    if (
+        type(guide.labels) is not tuple
+        or guide.labels != STATUS_LABELS
+        or any(type(lbl) is not str for lbl in guide.labels)
+    ):
+        raise GuidePipelineError("GuideWindowResult.labels bị sửa đổi: phải giữ nguyên STATUS_LABELS")
+    if type(guide.provenance) is not dict:
+        raise GuidePipelineError("GuideWindowResult.provenance phải là dict thuần hợp lệ")
+    _canonical_json_value(guide.provenance)
+    _reject_forbidden_approval_claims(guide.provenance)
+    _canonical_json_value(body.checks)
+    _reject_forbidden_approval_claims(body.checks)
+    _canonical_json_value(body.params)
+    _reject_forbidden_approval_claims(body.params)
+    return guide
+
+
+def _validate_draft_governance_metadata(metadata: Any, guide: Any) -> str:
+    """Enforce unconditional GuideWindowResult/GuideBodyResult types & governance fields,
+    read-only mesh SHA, mandatory draft/research metadata keys, and recursive absence of forged
+    approval claims (P1-1 / P2-1 / P3-2).
+    """
+    if type(metadata) is not dict:
+        raise GuidePipelineError("Metadata bản nháp phải là dict thuần hợp lệ")
+    _validate_guide_object_governance(guide)
+    body = guide.body
+    if body.vertices.flags.writeable or body.faces.flags.writeable:
+        raise GuidePipelineError("Mảng lưới máng phải ở chế độ chỉ đọc trước khi xuất")
+    if not np.all(np.isfinite(body.vertices)):
+        raise GuidePipelineError("Đỉnh lưới máng chứa giá trị không hữu hạn")
+
+    body_sha = body.checks.get("mesh_sha256")
+    if not _is_hex_sha256(body_sha):
+        raise GuidePipelineError("Thiếu hoặc sai định dạng body.checks['mesh_sha256'] trước khi xuất")
+    actual_sha = _mesh_sha256(body.vertices, body.faces)
+    if not hmac.compare_digest(body_sha, actual_sha):
+        raise GuidePipelineError("Lưới máng đã bị thay đổi/dịch chuyển sau bước kiểm tra hình học (sai mesh_sha256)")
+
+    # Mandatory governance fields MUST be present with exact draft/research values (never skipped if popped!).
+    if type(metadata.get("label")) is not str or metadata["label"] != mesh_io.STL_RESEARCH_LABEL:
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: label phải khớp STL_RESEARCH_LABEL")
+    if "approval_implied" not in metadata or metadata["approval_implied"] is not False:
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: approval_implied phải là False")
+    if (
+        "review_status" not in metadata
+        or type(metadata["review_status"]) is not str
+        or metadata["review_status"] != REVIEW_STATUS_DRAFT
+    ):
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: review_status phải là draft")
+    if "requires_doctor_confirmation" not in metadata or metadata["requires_doctor_confirmation"] is not True:
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: requires_doctor_confirmation phải là True")
+    if (
+        "status" not in metadata
+        or type(metadata["status"]) is not str
+        or metadata["status"] not in ("ESTIMATED", "UNKNOWN")
+    ):
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc bị sửa đổi: status phải là ESTIMATED hoặc UNKNOWN")
+    if "preview_only" in metadata and type(metadata["preview_only"]) is not bool:
+        raise GuidePipelineError("Metadata bản nháp có cờ preview_only không phải bool")
+
+    meta_sha = metadata.get("mesh_sha256")
+    if not _is_hex_sha256(meta_sha) or not hmac.compare_digest(meta_sha, actual_sha):
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc sai mesh_sha256 (lưới máng đã bị thay đổi)")
+    if not _is_hex_sha256(metadata.get("prepared_digest")):
+        raise GuidePipelineError("Metadata bản nháp thiếu hoặc sai prepared_digest")
+    if type(metadata.get("timings_s")) is not dict:
+        raise GuidePipelineError("Metadata bản nháp thiếu timings_s hợp lệ")
+
+    _canonical_json_value(metadata)
+    _reject_forbidden_approval_claims(metadata)
+    return actual_sha
+
+
+def _prepared_guide_digest(
+    guide: GuideWindowResult,
+    placements: Sequence[SleevePlacement],
+    seats: Sequence[Optional[SleeveSeatSpec]],
+    windows: Sequence[WindowSpec],
+) -> str:
+    """Finding #9 + P2-1: bind submitted mesh bytes, governance fields, sleeve poses, seats and windows into one SHA-256 digest."""
+    _validate_guide_object_governance(guide)
+    h = hashlib.sha256()
+    h.update(_mesh_sha256(guide.body.vertices, guide.body.faces).encode("ascii"))
+    payload = {
+        "placements": [asdict(p) for p in placements],
+        "seats": [None if st is None else asdict(st) for st in seats],
+        "windows": [{"m": w.matrix_lps.tolist(), "s": list(w.size_mm)} for w in windows],
+        "guide_seats": [None if st is None else asdict(st) for st in guide.seats],
+        "guide_windows": [{"m": w.matrix_lps.tolist(), "s": list(w.size_mm)} for w in guide.windows],
+        "body_label": guide.body.label,
+        "review_status": guide.review_status,
+        "requires_doctor_confirmation": guide.requires_doctor_confirmation,
+        "labels": list(guide.labels),
+        "provenance": _canonical_json_value(guide.provenance),
+    }
+    h.update(json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8"))
+    return h.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -728,6 +1019,32 @@ def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams,
 def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any], started: float) -> GuidePipelineResult:
     if output_dir.exists() or output_dir.is_symlink():
         raise GuidePipelineError("Thư mục xuất đã tồn tại. Chọn thư mục mới cho mỗi lần xuất.")
+    if (
+        isinstance(started, (bool, np.bool_))
+        or not isinstance(started, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(started))
+    ):
+        raise GuidePipelineError("Thời điểm bắt đầu (started) phải là số hữu hạn")
+    started_f = float(started)
+    _validate_draft_governance_metadata(metadata, guide)
+    if guide.windows:
+        v32 = guide.body.vertices.astype(np.float32).astype(np.float64)
+        topo32 = mesh_topology_report(v32, guide.body.faces)
+        exp_genus = len(guide.windows) + int(guide.body.params["n_sleeves"])
+        if (
+            not topo32.is_closed_manifold
+            or topo32.n_components != 1
+            or topo32.n_zero_area_faces
+            or topo32.signed_volume is None
+            or topo32.signed_volume <= 0.0
+            or topo32.genus != exp_genus
+        ):
+            raise GuidePipelineError(
+                f"Lưới STL làm tròn không giữ nguyên lỗ xuyên cửa sổ (genus={topo32.genus}, kỳ vọng {exp_genus})"
+            )
+        tol_exp = float(guide.body.checks["tolerance_mm"])
+        for win in guide.windows:
+            _verify_window_opening(v32, guide.body.faces, win, tol_exp)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     # Publish both files with one directory rename. A failed write cannot expose
     # an STL without its review metadata or overwrite an earlier export.
@@ -735,7 +1052,7 @@ def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any]
         staging = Path(temporary) / "export"
         staging.mkdir()
         note = "ESTIMATED"
-        if metadata.get("preview_only"):
+        if metadata.get("preview_only") is True:
             spacing = metadata.get("guide_parameters", {}).get("spacing_mm", PREVIEW_SPACING_MM)
             note = f"DRAFT PREVIEW {float(spacing):g} mm - DO NOT PRINT"
             if len(mesh_io.STL_RESEARCH_LABEL + " | " + note) > 80:
@@ -743,10 +1060,12 @@ def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any]
         metadata["triangles_written"] = mesh_io.write_stl_binary(
             staging / "guide.stl", guide.body.vertices, guide.body.faces, note=note,
         )
-        metadata["timings_s"]["total"] = perf_counter() - started
-        (staging / "metadata.json").write_text(
-            json.dumps(metadata, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8",
-        )
+        metadata["timings_s"]["total"] = perf_counter() - started_f
+        try:
+            serialized = json.dumps(metadata, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+        except (ValueError, TypeError) as exc:
+            raise GuidePipelineError(f"Metadata bản nháp không thể tuần tự hóa JSON hợp lệ: {exc}") from exc
+        (staging / "metadata.json").write_text(serialized, encoding="utf-8")
         staging.rename(output_dir)
     return GuidePipelineResult(guide, output_dir / "guide.stl", output_dir / "metadata.json", metadata)
 
@@ -754,16 +1073,55 @@ def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any]
 def export_guide_preview(output_dir: Path, prepared: PreparedGuide, *,
                          label: str, offset_source: str, started: float) -> GuidePipelineResult:
     """Publish a prepared draft and its provenance together, without a research export."""
-    draft = dict(prepared.metadata, preview_only=True, preview_label=label, offset_source=offset_source)
-    draft["timings_s"] = dict(draft.get("timings_s", {}))
+    if not isinstance(prepared, PreparedGuide):
+        raise GuidePipelineError("prepared phải là PreparedGuide hợp lệ")
+    if type(prepared.guide) is not GuideWindowResult or type(prepared.guide.body) is not GuideBodyResult:
+        raise GuidePipelineError("prepared.guide phải là GuideWindowResult với GuideBodyResult hợp lệ")
+    if type(prepared.metadata) is not dict:
+        raise GuidePipelineError("prepared.metadata phải là dict thuần hợp lệ")
+    if type(label) is not str or not label.strip():
+        raise GuidePipelineError("Nhãn xem thử (label) phải là chuỗi không rỗng hợp lệ")
+    if type(offset_source) is not str or not offset_source.strip():
+        raise GuidePipelineError("Nguồn offset (offset_source) phải là chuỗi không rỗng hợp lệ")
+    if (
+        isinstance(started, (bool, np.bool_))
+        or not isinstance(started, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(started))
+    ):
+        raise GuidePipelineError("Thời điểm bắt đầu (started) phải là số hữu hạn")
+    verify_submitted = getattr(prepared, "_verify_submitted", None)
+    if not callable(verify_submitted):
+        raise GuidePipelineError("UNKNOWN — Thiếu xác thực toàn vẹn lưới máng trước khi xem thử")
     recheck = getattr(prepared, "recheck", None)
-    if recheck is not None:
-        draft.update(recheck())
-    elif isinstance(prepared.guide, GuideWindowResult) or "sleeves" in draft or "sleeve_model" in draft:
+    if not callable(recheck):
         raise GuidePipelineError("UNKNOWN — Thiếu mô hình để đo lại khoảng hở ống dẫn trước khi xem thử")
-    else:
-        # Geometry-only previews have no measurement or manufacturing claim.
-        draft.update(status="UNKNOWN", requires_doctor_confirmation=True)
+
+    pre_draft = copy.deepcopy(prepared.metadata)
+    _validate_draft_governance_metadata(pre_draft, prepared.guide)
+    verify_submitted(prepared.guide, pre_draft)
+
+    recheck_out = recheck()
+    if type(recheck_out) is not dict:
+        raise GuidePipelineError("recheck phải trả về dict thuần hợp lệ")
+    bad_recheck_keys = [k for k in recheck_out.keys() if type(k) is not str or k not in _ALLOWED_RECHECK_KEYS]
+    if bad_recheck_keys:
+        raise GuidePipelineError(
+            f"recheck trả về khóa không được phép ghi đè metadata bản nháp: {bad_recheck_keys!r}"
+        )
+    _canonical_json_value(recheck_out)
+    _reject_forbidden_approval_claims(recheck_out)
+
+    # Re-verify prepared.guide and prepared.metadata AFTER recheck() to block side-effect tampering.
+    _validate_draft_governance_metadata(prepared.metadata, prepared.guide)
+    verify_submitted(prepared.guide, prepared.metadata)
+
+    draft = copy.deepcopy(pre_draft)
+    draft["timings_s"] = dict(draft["timings_s"])
+    draft.update(copy.deepcopy(recheck_out))
+    draft.update(preview_only=True, preview_label=label, offset_source=offset_source)
+    if draft.get("preview_only") is not True:
+        raise GuidePipelineError("Metadata xem thử bắt buộc có preview_only=True")
+    _validate_draft_governance_metadata(draft, prepared.guide)
     return _export(output_dir, prepared.guide, draft, started)
 
 
@@ -850,6 +1208,13 @@ def run_guide_pipeline(
         output_dir = Path(output_dir)
         if output_dir.exists() or output_dir.is_symlink():
             raise GuidePipelineError("Thư mục xuất đã tồn tại. Chọn thư mục mới cho mỗi lần xuất.")
+        if extra_metadata is not None:
+            if type(extra_metadata) is not dict:
+                raise GuidePipelineError("extra_metadata phải là dict thuần hợp lệ")
+            _canonical_json_value(extra_metadata)
+            _reject_forbidden_approval_claims(extra_metadata)
+            if "preview_only" in extra_metadata:
+                raise GuidePipelineError("extra_metadata không được ghi đè cờ preview_only")
 
         stage = "Preset CAD"
         preset = load_guide_preset(guide_preset_path)
@@ -858,10 +1223,12 @@ def run_guide_pipeline(
             raise GuidePipelineError("Preset đóng IOS cần nhãn preset_source")
         thickness_mm = preset.value("guide.thickness_mm")
         offset_mm = preset.value("guide.offset_mm")
+        bore_gap_mm = preset.value("guide.tube_gap_g_mm")
         if type(thickness_mm) not in (float, int) or not math.isfinite(thickness_mm) or thickness_mm <= 0:
             raise GuidePipelineError("Chiều dày máng trong preset phải là số hữu hạn dương")
         if type(offset_mm) not in (float, int) or not math.isfinite(offset_mm) or offset_mm < 0:
             raise GuidePipelineError("Khe hở máng trong preset phải là số hữu hạn không âm")
+        kit_max_drill_d = _validate_seats_and_kit_bore(inputs, kit, bore_gap_mm)
         extension_mm = thickness_mm + offset_mm
         if footprint_extension_mm is not None:   # A11-13: bề dày w của khối footprint >= thickness+offset (địa hình thật có độ lồi lõm lớn hơn vỏ)
             if type(footprint_extension_mm) not in (float, int) or not math.isfinite(footprint_extension_mm) \
@@ -979,7 +1346,7 @@ def run_guide_pipeline(
             return build_guide_with_windows(
                 v, f, footprint=footprint, sleeves=placements, seats=tuple(s.seat for s in sleeves),
                 windows=windows, thickness_mm=thickness_mm, offset_mm=offset_mm,
-                spacing_mm=settings.spacing_mm, bore_gap_mm=preset.value("guide.tube_gap_g_mm"),
+                spacing_mm=settings.spacing_mm, bore_gap_mm=bore_gap_mm,
                 undercut=settings.undercut_mode, axis_unit_tol=settings.axis_unit_tol,
                 max_grid_bound_fraction=settings.max_grid_bound_fraction, iso_method=iso_method,
                 decimate=decimate, hugging=hugging,
@@ -1003,6 +1370,95 @@ def run_guide_pipeline(
                         raise
         else:
             guide = build(True)
+        # Finding #4: independently compare continuous final bore minimum against reviewed sleeve & kit drills.
+        final_bore_exact = guide.body.checks["bore_rho_exact_min_mm"]
+        final_tol = float(guide.body.checks["tolerance_mm"])
+        for idx, entry in enumerate(inputs):
+            rho_i = float(final_bore_exact[idx])
+            if not math.isfinite(rho_i):
+                raise GuidePipelineError(f"Sleeve[{idx}]: không đo được bán kính lỗ khoan cuối cùng")
+            if kit_max_drill_d > 0.0 and rho_i <= 0.5 * kit_max_drill_d:
+                raise GuidePipelineError(
+                    f"Sleeve[{idx}]: lỗ khoan thực đo {rho_i:.4f} mm <= bán kính mũi khoan kit {0.5 * kit_max_drill_d:.4f} mm"
+                )
+            if rho_i < 0.5 * float(entry.sleeve.inner_diameter_mm) - final_tol:
+                raise GuidePipelineError(
+                    f"Sleeve[{idx}]: lỗ khoan thực đo {rho_i:.4f} mm hẹp hơn đường kính trong sleeve"
+                )
+
+        # Finding #9 + P1-1 + P2-1: bind cryptographic digests of mesh, immutable checks/params/governance snapshot,
+        # critical metadata snapshot, and continuous bore alignment before publication.
+        _validate_guide_object_governance(guide)
+        seats_tuple = tuple(s.seat for s in inputs)
+        windows_tuple = tuple(guide.windows)
+        bound_digest = _prepared_guide_digest(guide, placements, seats_tuple, windows_tuple)
+        bound_mesh_sha = _mesh_sha256(guide.body.vertices, guide.body.faces)
+        bound_checks_sha = _canonical_json_sha256(_guide_governance_snapshot(guide))
+        bound_bore_nom = tuple(float(x) for x in guide.body.checks["bore_radius_nominal_mm"])
+        bound_tol = float(guide.body.checks["tolerance_mm"])
+        bound_metadata_sha_box: List[Optional[str]] = [None]
+
+        def verify_submitted_guide(
+            submitted: GuideWindowResult,
+            submitted_metadata: Optional[dict[str, Any]] = None,
+        ) -> None:
+            _validate_guide_object_governance(submitted)
+            if submitted.body.vertices.flags.writeable or submitted.body.faces.flags.writeable:
+                raise GuidePipelineError("Mảng lưới máng phải ở chế độ chỉ đọc trước khi xuất")
+            if not np.all(np.isfinite(submitted.body.vertices)):
+                raise GuidePipelineError("Đỉnh lưới máng chứa giá trị không hữu hạn")
+            sub_body_sha = submitted.body.checks.get("mesh_sha256")
+            if not _is_hex_sha256(sub_body_sha) or not hmac.compare_digest(bound_mesh_sha, sub_body_sha):
+                raise GuidePipelineError("body.checks['mesh_sha256'] đã bị thay đổi hoặc xóa sau khi dựng máng")
+            cur_mesh_sha = _mesh_sha256(submitted.body.vertices, submitted.body.faces)
+            if not hmac.compare_digest(bound_mesh_sha, cur_mesh_sha):
+                raise GuidePipelineError(
+                    "Lưới máng đã bị thay đổi/dịch chuyển sau khi kiểm tra pose (cần dựng lại máng)"
+                )
+            cur_checks_sha = _canonical_json_sha256(_guide_governance_snapshot(submitted))
+            if not hmac.compare_digest(bound_checks_sha, cur_checks_sha):
+                raise GuidePipelineError(
+                    "body.checks, body.params hoặc trường quản trị máng đã bị thay đổi sau khi dựng máng (cần dựng lại máng)"
+                )
+            cur_digest = _prepared_guide_digest(submitted, placements, seats_tuple, windows_tuple)
+            if not hmac.compare_digest(bound_digest, cur_digest):
+                raise GuidePipelineError(
+                    "Lưới máng hoặc cấu hình đã bị thay đổi/dịch chuyển sau khi kiểm tra pose (cần dựng lại máng)"
+                )
+            if submitted_metadata is not None:
+                _validate_draft_governance_metadata(submitted_metadata, submitted)
+                if not hmac.compare_digest(bound_digest, submitted_metadata["prepared_digest"]):
+                    raise GuidePipelineError("Metadata prepared_digest đã bị thay đổi so với bản nháp đã xác thực")
+                expected_meta_sha = bound_metadata_sha_box[0]
+                if expected_meta_sha is None:
+                    raise GuidePipelineError("Thiếu chữ ký metadata đã khóa cho bản nháp máng")
+                cur_meta_sha = _canonical_json_sha256(submitted_metadata)
+                if not hmac.compare_digest(expected_meta_sha, cur_meta_sha):
+                    raise GuidePipelineError(
+                        "Metadata bản nháp đã bị thay đổi sau bước dựng máng (cần dựng lại máng)"
+                    )
+            vv_sub, ff_sub = submitted.body.vertices, submitted.body.faces
+            for idx_s, sp_s in enumerate(placements):
+                a_s = np.asarray(sp_s.axis_lps, dtype=np.float64)
+                p0_s = np.asarray(sp_s.bottom_center_lps, dtype=np.float64)
+                tproj_s = (vv_sub - p0_s) @ a_s
+                rho_sub = float(min_rho_clipped(vv_sub, ff_sub, p0_s, a_s, float(tproj_s.min()) - 1.0, float(tproj_s.max()) + 1.0))
+                nom_r = bound_bore_nom[idx_s]
+                if not math.isfinite(rho_sub) or rho_sub < nom_r - bound_tol:
+                    raise GuidePipelineError(
+                        f"Sleeve[{idx_s}]: lỗ khoan trên lưới sắp xuất bị lệch hoặc chặn trục (rho={rho_sub:.4f} mm)"
+                    )
+                if kit_max_drill_d > 0.0 and rho_sub <= 0.5 * kit_max_drill_d:
+                    raise GuidePipelineError(
+                        f"Sleeve[{idx_s}]: lỗ khoan trên lưới sắp xuất chạm mũi khoan kit (rho={rho_sub:.4f} mm)"
+                    )
+                probe_s = _axis_probe_points(sp_s, vv_sub, 0.5 * max(nom_r - bound_tol, 0.0), float(settings.spacing_mm))
+                wn_s = _winding_numbers(probe_s, vv_sub, ff_sub)
+                if float(np.abs(wn_s).max()) > 0.5:
+                    raise GuidePipelineError(
+                        f"Sleeve[{idx_s}]: trục khoan bị vật liệu máng chắn trước khi xuất"
+                    )
+
         timings["build"] = guide.timings_s["total"]
         metadata = {
             "label": mesh_io.STL_RESEARCH_LABEL,
@@ -1039,8 +1495,15 @@ def run_guide_pipeline(
             },
             "timings_s": timings,
         }
-        if extra_metadata:
-            metadata = {**extra_metadata, **metadata}
+        if extra_metadata is not None:
+            if type(extra_metadata) is not dict:
+                raise GuidePipelineError("extra_metadata phải là dict thuần hợp lệ")
+            _canonical_json_value(extra_metadata)
+            _reject_forbidden_approval_claims(extra_metadata)
+            if "preview_only" in extra_metadata:
+                raise GuidePipelineError("extra_metadata không được ghi đè cờ preview_only")
+            if extra_metadata:
+                metadata = {**copy.deepcopy(extra_metadata), **metadata}
         metadata["catalog_version"] = catalog_review.catalog_version if catalog_review else None
         metadata["kit_ref"] = kit.kit_ref if kit else None
         metadata["handpiece"] = asdict(kit.handpiece) if kit else None
@@ -1055,9 +1518,21 @@ def run_guide_pipeline(
         stage = "Xuất STL và metadata"
         if prepare_only:
             metadata.update(measurements)
-            return PreparedGuide(guide, metadata, recheck)
+            metadata["mesh_sha256"] = bound_mesh_sha
+            metadata["prepared_digest"] = bound_digest
+            _validate_draft_governance_metadata(metadata, guide)
+            bound_metadata_sha_box[0] = _canonical_json_sha256(metadata)
+
+            def recheck_bound() -> dict:
+                verify_submitted_guide(guide)
+                return recheck()
+
+            return PreparedGuide(guide, copy.deepcopy(metadata), recheck_bound, verify_submitted_guide)
         t0 = perf_counter()
+        verify_submitted_guide(guide)
         metadata.update(recheck())
+        metadata["mesh_sha256"] = bound_mesh_sha
+        metadata["prepared_digest"] = bound_digest
         timings["sleeve_model"] += perf_counter() - t0
         return _export(output_dir, guide, metadata, started)
     except (CatalogError, GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:

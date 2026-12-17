@@ -1,0 +1,17 @@
+VERDICT: PASS
+# Independent Adversarial Re-Audit — `AUDIT-V2133R` (`V2-133` R2)
+- **Audited Commit SHA:** `73e5f93` (`team/AUDIT-V2133`) | **Main Base SHA:** `0cb110f` (clean `git merge-tree` `ba69196b`) | **Auditor:** Neon Extra
+- **Counts:** **`0 P0 · 0 P1 · 1 P2 · 1 P3`** — **ALL 6 `AUDIT-V2133` findings (`P1-1..P1-4`, `P2-1`, `P3-1`) VERIFIED CLOSED on BOTH `.venv 3.14.6` & headless `PythonSlicer 3.9.10`.**
+
+## Verification Evidence (Dual Runtime, In-Worktree `ivn` & `ImplantVNLib` Imports)
+- **Scope & Static Gates:** Exact 4 NEW `V2-133` files + `docs/audit/AUDIT_V2133.md` (`5` files), `0` edits to existing files / `tests/contracts/` / `ivn/phi_f06_guard.py`, `0 legacy ortho branding`, `AST_39_OK 3`, `check_portability.py` (`0`), `check_windows_readiness.py` (`272 files, 0 findings`), `check_wp_gate.py --wp V2-133 --base main` (`OK`).
+- **Pytest (`.venv 3.14.6`, `-q -n 1 --tb=short -p no:cacheprovider`, `IMPLANTVN_DEMO_BUNDLE_DIR` set):** `tests/test_v2_133_crestal_platform_depth_and_soft_tissue_qc.py` -> **`17 passed, 0 failed, 0 skipped`** (`2.93s`).
+- **`P1-1` CLOSED:** Closed solid IOS arch `[-15,+3.5]`, closed gingival slab `[+1.0,+3.5]`, C-shaped closed mucosa (`+3.5`), and shuffled jittered `n=16` (`512` top tris over `2` basal tris) all return exact `+3.5000 mm PASS` (`0.17s` `.venv` / `0.41s` `PythonSlicer`; `0` exponential blowup).
+- **`P1-2` CLOSED:** C-shaped closed mandible `16x SE(3) 1000 mm` `PASS` (`max_drift <= 5.08e-14`), overlapping sloped sheets `16x SE(3)` exact analytical mean (`max_err=3.77e-14`), clinical `R=2.0 mm` grazing shared-edge sweep (`eps=1e-2..0.0`) + `120/120 SE(3) 1000 mm` poses -> **`0` undercut leaks**.
+- **`P1-3` CLOSED:** `17/17` wall steepnesses (`dv=0.0`, `1e-15..1e-5` incl. `1.2e-9..2.5e-9`), near-tangent `v0=1.999`, and `16/16 SE(3) 1000 mm` at `dv=1.5e-9` -> `0` dead poses on both runtimes.
+- **`P1-4`, `P2-1`, `P3-1` CLOSED:** `NFC/NFD` (`"hồ_1"`) & fullwidth (`"IMP-46"` vs `"ＩＭＰ－４６"`) duplicates blocked (`0` echo); monkeypatched `.validate` on `Thresholds`/`Spec`/`QC`, forged `PASS`, `UserList`/`deque` bool, `10**400`, `1e200`, `uint64` overflow faces, `NaN` all blocked; tiny radii `1e-8..1e-12` flat crest/mucosa all `PASS` (`1.0`/`3.6`).
+- **Real Bundles (`get_real_bundle`, both runtimes):** `real_lower` (`(450,550,550)`) & `real_upper` (`(262,394,394)`) both `PASS`, `ReviewGraph` `100%` immutable, `allow_nan=False` JSON clean.
+
+## Non-Blocking Residual Follow-Ups (`0` Blockers — Ready for Merge to `main`)
+1. **`P2-1R` (`ivn/crestal_depth_qc.py:1853-1878`):** A detached open vertical mucosa wall (`u in [-5,5], v=0, h in [1.0,2.0]`) strictly below two rim-only upper mucosa islands (`h=3.5` covering `|u|>=1.8`, leaving `3.6 mm` open central gap) is marked `occluded_v=True` because only vertices/circle crossings (`pts_in`) are tested (`3.5 PASS` vs `1.0 FAIL` on both runtimes; connected vertical steps touching `h=3.5` are unaffected). Follow-up: subtract upper 2D triangles from the 1D vertical-wall chord interval inside `D_R`.
+2. **`P3-1R` (`ivn/crestal_depth_qc.py:1236-1241,1435`):** At non-physical `r=1e-8 mm` (`10 nm`) on a `10×16 mm` C-ridge whose shared diagonal crosses `(0,0)`, `(A->B)` vs `(B->A)` root asymmetry opens a `~1e-7 rad` micro-crack exposing the buried undercut (`-2.9167 FAIL` on both runtimes; `0/120` leaks at clinical `R=2.0 mm`). Follow-up: canonicalize directed edge endpoints before `_segment_circle_roots_stable`.

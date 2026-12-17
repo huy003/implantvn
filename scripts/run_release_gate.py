@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,9 +20,10 @@ sys.path.pop(0)
 
 QUICK = (
     ("check_portability.py",),
-    ("check_windows_readiness.py",),
+    ("check_windows_readiness.py", "--strict"),
     ("check_wp_gate.py", "--exhaustion-status"),
 )
+_OPEN_EXHAUSTION_RE = re.compile(r"\bopen=([1-9]\d*)\b")
 
 # Slicer can exit successfully after a script import error. Require evidence
 # from the Qt/MRML path as well as the exit code, including both demo cases.
@@ -57,6 +59,8 @@ def _run(name, command, env, markers=()):
         return {**step, "status": "launch_error"}
     if child.returncode:
         return {**step, "status": "failed", "exit_code": child.returncode}
+    if name == "check_wp_gate.py" and _OPEN_EXHAUSTION_RE.search(child.stdout or ""):
+        return {**step, "status": "open_exhaustion_items"}
     if any(marker.format(case=key) not in child.stdout for key in launcher.CASES for marker in markers):
         return {**step, "status": "missing_evidence"}
     return {**step, "status": "passed"}
@@ -115,7 +119,7 @@ def main(argv=None):
         if step["status"] != "passed":
             break
     ok = bool(results) and results[-1]["status"] == "passed"
-    print(json.dumps({"ok": ok, "steps": results}, ensure_ascii=False))
+    print(json.dumps({"ok": ok, "steps": results}, ensure_ascii=False, allow_nan=False))
     return 0 if ok else 1
 
 

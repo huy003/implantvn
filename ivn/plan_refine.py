@@ -60,8 +60,10 @@ from .planner import (
     PlannerInput,
     SearchGridConfig,
     _build_local_basis,
+    _extract_catalog_items,
     plan_with_diagnostics,
 )
+from .safety_link import OPTIONAL_SAFETY_METRIC_NAMES
 
 REFINE_VERSION = "K6-1"
 
@@ -104,7 +106,7 @@ GUARDED_OPTIONAL_NO_WORSE: Tuple[str, ...] = (
     "clearance_drill_canal_effective_mm",
     "clearance_canal_min_effective_mm",
 )
-GUARDED_OPTIONAL_FALSE: Tuple[str, ...] = ("pair_overlap", "collision_drill_canal")
+GUARDED_OPTIONAL_FALSE: Tuple[str, ...] = ("pair_overlap", "collision_drill_canal", "collision_canal_path")
 GUARDED_OPTIONAL_COUNT: Tuple[str, ...] = ("pair_violation_count",)
 _DEDUP_POS_MM = 1e-6
 _DEDUP_AXIS = 1e-9
@@ -434,9 +436,13 @@ def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], confi
     - Metric do duoc o seed ma thanh None / khong huu han / bool => loai.
     """
     for flag in COLLISION_FLAGS + GUARDED_OPTIONAL_FALSE:
+        if flag in GUARDED_OPTIONAL_FALSE and flag in seed_metrics and seed_metrics[flag] is None:
+            return False
         if seed_metrics.get(flag) is False and metrics.get(flag) is not False:
             return False
     for name in GUARDED_OPTIONAL_COUNT:
+        if name in seed_metrics and seed_metrics[name] is None:
+            return False
         sv = seed_metrics.get(name)
         if isinstance(sv, bool) or not isinstance(sv, (int, np.integer)):
             continue
@@ -465,6 +471,22 @@ def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], confi
     return True
 
 
+def _eligible_catalog_by_ref(
+    planner_input: PlannerInput,
+    *,
+    apply_subset: bool = True,
+) -> Dict[str, Any]:
+    """Single source of truth for eligible catalog items via planner's kind & subset filters (P1-08)."""
+    grid = planner_input.config.search_grid
+    if not apply_subset and grid.catalog_subset_refs is not None:
+        grid = dataclasses.replace(grid, catalog_subset_refs=None)
+    try:
+        items = _extract_catalog_items(planner_input.catalog, grid)
+    except PlannerError as exc:
+        raise RefineError(f"Catalog hop le cua planner_input khong ton tai: {exc}") from exc
+    return {it.ref: it for it in items}
+
+
 class _PoseEvaluator:
     """Danh gia 1 pose lien tuc bang cach goi ``plan_with_diagnostics`` voi luoi 1x1x1x1."""
 
@@ -489,6 +511,7 @@ class _PoseEvaluator:
             tilt_angles_deg=(theta,),
             tilt_azimuths_deg=(phi,) if theta > 0.0 else (),
             max_candidates=self._max_cands,
+            allowed_implant_kinds=self._inp.config.search_grid.allowed_implant_kinds,
             catalog_subset_refs=(self._ref,),
         )
         new_cfg = dataclasses.replace(self._inp.config, search_grid=grid)
@@ -514,10 +537,13 @@ class _PoseEvaluator:
 def _same_metric(a: Any, b: Any) -> bool:
     if a is None or b is None:
         return a is None and b is None
-    if isinstance(a, bool) or isinstance(b, bool):
-        return a is b
+    if isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+        return isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a) is bool(b)
     if isinstance(a, _REAL) and isinstance(b, _REAL):
-        return abs(float(a) - float(b)) <= _SEED_TOL
+        fa, fb = float(a), float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return False
+        return abs(fa - fb) <= _SEED_TOL
     return a == b
 
 
@@ -588,6 +614,7 @@ def refine_candidates(
     optimizer: Optional[Callable[..., Dict[str, Any]]] = None,
     id_suffix: str = "__refined",
     algorithm_name: str = "generalized_pattern_search_compass",
+    _allowed_refs_fn: Optional[Callable[[str], Sequence[str]]] = None,
 ) -> RefineResult:
     """Tinh chinh lien tuc tung seed; tra them ung vien da cai thien (khong thay seed).
 
@@ -628,6 +655,15 @@ def refine_candidates(
         theta, _ = tilt_to_theta_phi_deg(q[3], q[4])
         return theta <= config.max_tilt_deg + 1e-9
 
+    eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=True)
+    kind_eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=False)
+    expected_opt_keys = (
+        frozenset(planner_input.config.safety.enabled_metric_names())
+        if planner_input.config.safety is not None
+        else frozenset()
+    )
+    parity_keys = CANONICAL_METRIC_NAMES + tuple(sorted(expected_opt_keys))
+
     refined: List[Candidate] = []
     reports: List[SeedReport] = []
     existing_ids = {s.id for s in seed_list}
@@ -637,6 +673,16 @@ def refine_candidates(
         ref = seed.plan.catalog_ref
         if not ref:
             raise RefineError(f"seed {seed.id}: thieu catalog_ref")
+        if ref not in eligible_by_ref:
+            raise RefineError(
+                f"seed {seed.id}: catalog_ref {ref!r} khong thuoc tap catalog hop le "
+                "(allowed_implant_kinds / catalog_subset_refs)"
+            )
+        if seed.plan.implant_kind != eligible_by_ref[ref].implant_kind:
+            raise RefineError(
+                f"seed {seed.id}: implant_kind {seed.plan.implant_kind!r} khong khop catalog "
+                f"{eligible_by_ref[ref].implant_kind!r}"
+            )
         scen = _scenario_key(seed.id)
         q0 = pose_from_plan(planner_input, seed.plan.platform_lps, seed.plan.axis_lps)
         inside = (
@@ -650,24 +696,49 @@ def refine_candidates(
                                       "seed_outside_trust_region", None))
             continue
 
-        evaluator = _PoseEvaluator(planner_input, ref, scen, config, seed.metrics)
-        base_val, base_cand = evaluator(q0)
+        # P1-06: Recompute live baseline FIRST, verify ALL canonical + enabled optional safety
+        # metrics (presence & values including None/unknowns), reject stale seeds, and anchor
+        # all search & final guards to the live baseline (never stale seed.metrics).
+        probe_ev = _PoseEvaluator(planner_input, ref, scen, config, {})
+        try:
+            base_cand = probe_ev.candidate_at(q0)
+        except PlannerError as exc:
+            raise RefineError(f"seed {seed.id}: planner loi khi tai tao pose seed: {exc}") from exc
         total_evals += 1
         if base_cand is None:
             raise RefineError(f"seed {seed.id}: planner khong tai tao duoc ung vien tai pose seed")
-        # Doi chieu parity: chi so tai pose seed phai trung chi so seed (cung nguon do).
-        for key in CANONICAL_METRIC_NAMES:
-            if not _same_metric(base_cand.metrics.get(key), seed.metrics.get(key)):
+
+        seed_opt_keys = frozenset(k for k in seed.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES)
+        base_opt_keys = frozenset(k for k in base_cand.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES)
+        if seed_opt_keys != expected_opt_keys or base_opt_keys != expected_opt_keys:
+            raise RefineError(
+                f"seed {seed.id}: tap chi so an toan tuy chon khong khop PlannerInput hien tai "
+                f"(seed={sorted(seed_opt_keys)} vs live={sorted(base_opt_keys)}); seed da cu"
+            )
+        for key in parity_keys:
+            if (key in seed.metrics) != (key in base_cand.metrics) or not _same_metric(
+                base_cand.metrics.get(key), seed.metrics.get(key)
+            ):
                 raise RefineError(
                     f"seed {seed.id}: chi so {key} khong tai tao duoc "
                     f"({seed.metrics.get(key)!r} vs {base_cand.metrics.get(key)!r}); "
                     "seed khong sinh tu PlannerInput nay"
                 )
+
+        live_base_metrics = dict(base_cand.metrics)
+        evaluator = _PoseEvaluator(planner_input, ref, scen, config, live_base_metrics)
+        base_slack_raw = slack_of_metrics(live_base_metrics, config)
+        base_val = base_slack_raw if safety_guard_ok(live_base_metrics, live_base_metrics, config) else -math.inf
         if base_val == -math.inf:
-            status = "seed_unmeasurable" if slack_of_metrics(seed.metrics, config) == -math.inf \
-                else "seed_violates_floor"
+            status = "seed_unmeasurable" if base_slack_raw == -math.inf else "seed_violates_floor"
             reports.append(SeedReport(seed.id, status, None, None, q0, None, 1, status, None))
             continue
+
+        if _allowed_refs_fn is not None:
+            auth_refs_tuple = tuple(r for r in _allowed_refs_fn(ref) if r in kind_eligible_by_ref)
+        else:
+            auth_refs_tuple = (ref,)
+        auth_refs = frozenset(auth_refs_tuple)
 
         search = pattern_search_maximize if optimizer is None else optimizer
         res = search(
@@ -679,46 +750,119 @@ def refine_candidates(
             improvement_tol=config.improvement_tol,
             start=(base_val, base_cand),
         )
-        n_ev = res["evaluations"]
+        n_ev = int(res["evaluations"])
         total_evals += n_ev
-        best_cand: Optional[Candidate] = res["payload"]
-        # A third-party optimizer may return a composite score. Only the
-        # measured geometry may change the candidate or the reported slack.
+        raw_payload = res.get("payload")
+        best_cand: Optional[Candidate] = raw_payload if isinstance(raw_payload, Candidate) else None
+        raw_val = res.get("value")
+        claimed_val_high = (
+            isinstance(raw_val, _REAL)
+            and not isinstance(raw_val, (bool, np.bool_))
+            and math.isfinite(float(raw_val))
+            and float(raw_val) > base_val + config.improvement_tol
+        )
+        # A third-party optimizer may return a composite score or forged payload. Only
+        # live one-pose planner geometry may change the candidate or the reported slack.
         best_slack = slack_of_metrics(best_cand.metrics, config) if best_cand is not None else -math.inf
         improved = best_slack > base_val + config.improvement_tol
-        rejected = not improved and res["value"] > base_val + config.improvement_tol
+        rejected = (raw_payload is not None and best_cand is None) or (not improved and claimed_val_high)
+        verified_cand: Optional[Candidate] = None
+        verified_slack = base_val
+        verified_q: Tuple[float, ...] = q0
+
         if improved and best_cand is not None:
-            # K15 (LOW-1): KHONG tin ket qua optimizer ngoai; kiem lai doc lap tu ung vien tra ve.
+            # P1-07 + P1-08: Independently validate returned pose, authorized eligible ref,
+            # scenario, and pose/payload parity, then remeasure live through the one-pose planner
+            # and persist ONLY the freshly measured candidate.
+            ok = False
             try:
-                qc = pose_from_plan(planner_input, best_cand.plan.platform_lps, best_cand.plan.axis_lps)
-                ok = (
-                    all(abs(qc[i]) <= off[i] + 1e-6 for i in range(3))
-                    and abs(qc[3]) <= config.max_tilt_deg + 1e-6
-                    and abs(qc[4]) <= config.max_tilt_deg + 1e-6
-                    and in_cone(qc)
-                    and improves_seed(best_cand.metrics, seed.metrics, config)
-                )
-            except RefineError:
+                cand_ref = best_cand.plan.catalog_ref
+                if (
+                    cand_ref in auth_refs
+                    and cand_ref in kind_eligible_by_ref
+                    and best_cand.plan.implant_kind == kind_eligible_by_ref[cand_ref].implant_kind
+                    and best_cand.plan.graft_type == base_cand.plan.graft_type
+                    and _scenario_key(best_cand.id) == scen
+                ):
+                    qc = pose_from_plan(planner_input, best_cand.plan.platform_lps, best_cand.plan.axis_lps)
+                    q_out = res.get("q")
+                    q_matches = False
+                    if (
+                        q_out is not None
+                        and not isinstance(q_out, (str, bytes))
+                        and len(q_out) in (5, 6)
+                        and all(
+                            isinstance(x, _REAL) and not isinstance(x, (bool, np.bool_)) and math.isfinite(float(x))
+                            for x in q_out
+                        )
+                    ):
+                        q_matches = all(abs(float(q_out[i]) - qc[i]) <= 1e-4 for i in range(5))
+                        if q_matches and len(q_out) == 6:
+                            lvl_i = int(round(float(q_out[5])))
+                            q_matches = (
+                                abs(float(q_out[5]) - float(lvl_i)) <= 1e-6
+                                and 0 <= lvl_i < len(auth_refs_tuple)
+                                and auth_refs_tuple[lvl_i] == cand_ref
+                            )
+                    in_bounds = (
+                        q_matches
+                        and all(abs(qc[i]) <= off[i] + 1e-6 for i in range(3))
+                        and abs(qc[3]) <= config.max_tilt_deg + 1e-6
+                        and abs(qc[4]) <= config.max_tilt_deg + 1e-6
+                        and in_cone(qc)
+                    )
+                    if in_bounds:
+                        live_ev = _PoseEvaluator(planner_input, cand_ref, scen, config, live_base_metrics)
+                        live_cand = live_ev.candidate_at(qc)
+                        if live_cand is not None:
+                            live_opt_keys = frozenset(
+                                k for k in live_cand.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES
+                            )
+                            payload_opt_keys = frozenset(
+                                k for k in best_cand.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES
+                            )
+                            metrics_match = (
+                                math.isclose(
+                                    best_cand.plan.diameter_mm, live_cand.plan.diameter_mm, rel_tol=1e-9, abs_tol=1e-9
+                                )
+                                and math.isclose(
+                                    best_cand.plan.length_mm, live_cand.plan.length_mm, rel_tol=1e-9, abs_tol=1e-9
+                                )
+                                and live_opt_keys == expected_opt_keys
+                                and payload_opt_keys == expected_opt_keys
+                                and all(
+                                    (k in best_cand.metrics) == (k in live_cand.metrics)
+                                    and _same_metric(best_cand.metrics.get(k), live_cand.metrics.get(k))
+                                    for k in parity_keys
+                                )
+                            )
+                            if metrics_match and improves_seed(live_cand.metrics, live_base_metrics, config):
+                                ok = True
+                                verified_cand = live_cand
+                                verified_slack = slack_of_metrics(live_cand.metrics, config)
+                                verified_q = tuple(float(x) for x in q_out)
+            except (RefineError, PlannerError, TypeError, ValueError):
                 ok = False
             if not ok:
                 improved, rejected = False, True
-        if improved and best_cand is not None:
+
+        if improved and verified_cand is not None:
             rid = f"{seed.id}{id_suffix}"
             if rid in existing_ids:
                 raise RefineError(f"Trung id ung vien tinh chinh: {rid!r}")
             existing_ids.add(rid)
             dup = None
             for prev in refined:
-                if _same_pose(prev, best_cand):
+                if _same_pose(prev, verified_cand):
                     dup = prev.id
                     break
             if dup is not None:
-                reports.append(SeedReport(seed.id, "improved_duplicate", base_val, best_slack, q0,
-                                          tuple(res["q"]), n_ev + 1, res["termination"], None, dup))
+                reports.append(SeedReport(seed.id, "improved_duplicate", base_val, verified_slack, q0,
+                                          verified_q, n_ev + 1, res["termination"], None, dup))
                 continue
-            refined.append(Candidate(id=rid, plan=best_cand.plan, metrics=dict(best_cand.metrics)))
-            reports.append(SeedReport(seed.id, "improved", base_val, best_slack, q0,
-                                      tuple(res["q"]), n_ev + 1, res["termination"], rid))
+            refined.append(Candidate(id=rid, plan=verified_cand.plan, metrics=dict(verified_cand.metrics)))
+            reports.append(SeedReport(seed.id, "improved", base_val, verified_slack, q0,
+                                      verified_q, n_ev + 1, res["termination"], rid))
         else:
             reports.append(SeedReport(seed.id, "optimizer_rejected" if rejected else "no_improvement",
                                       base_val, base_val, q0, q0, n_ev + 1, res["termination"], None))

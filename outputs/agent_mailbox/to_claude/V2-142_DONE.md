@@ -1,0 +1,13 @@
+# V2-142 DONE — Anatomical & Clinical Crown-to-Implant Ratio & Off-Axis Occlusal Lever-Arm QC (BSP-M5-10 / BSP-M7-12)
+- Branch: `team/V2-142` (base `main @ db46219`)
+- Scope: 4 NEW files (`0` edits to existing files, `0` edits in `tests/contracts/`, `0` legacy branding):
+  - `ivn/crown_implant_ratio_qc.py`
+  - `slicer/ImplantVN/ImplantVNLib/logic/crown_implant_ratio_step.py`
+  - `tests/test_v2_142_crown_implant_ratio_and_off_axis_biomechanics_qc.py`
+  - `outputs/agent_mailbox/to_claude/V2-142_DONE.md`
+- BSR_READ: `docs/knowledge/K4.md` (`BlueSkyPlan.exe!0x1405eb930`, `!0x1406d5470`, `!0x14075e510`, `!0x1405e6e80`, `data::CImplant` fixture/abutment geometry) and `docs/knowledge/K18.md` (`BSP!0x14025b880`, `!0x14025bde0`, `!0x140b13140`).
+- OSS_READ: `opensource/Dental-CBCT-Viewer/src/core/implantGeometry.ts` (`implantWorldAxis`, `implantAxis`) and `opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts` (`validateGuide`).
+- BSR_VS_OSS: Neither BSR `data::CImplant` nor OSS `implantGeometry.ts`/`guideValidate.ts` evaluates anatomical vs first-bone-to-implant-contact (FBIC) clinical C/I ratio, perpendicular occlusal eccentricity lever-arm `r_ecc`, load angulation `alpha`, or normalized crestal-fulcrum bending lever index `M_norm`.
+- GENERALIZATION: Built `SE(3) 1000 mm`-invariant (`< 1e-11`), ULP-boundary-stable (`1e-9 * max(1, |thr|)`), `1e200`/`1e-300` norm-safe core QC (`evaluate_crown_implant_ratio_qc`) with ZERO hardcoded clinical/vendor defaults, closed 7-code failure enum, canonical `ivn.phi_f06_guard` reuse (0 duplicated regexes, bound at import), tamper/monkeypatch-proof multi-site chairside diagnostics (`crown_implant_ratio_diagnostics`, NFC/NFD/NFKC dup rejection, permutation-invariant `allow_nan=False` JSON, `ReviewGraph` 100% immutable, `ESTIMATED`/`draft_ai`/`requires_doctor_confirmation=True`).
+- REAL_CASES: Verified headless `PythonSlicer 3.9.10` (`numpy 1.26.4`, `ivn.__file__` in `V2-142`): `real_lower` (`verts=234459`, `PASS` `anatCI=0.940, clinCI=1.042, ecc=0.60mm, M=0.816`; `FAIL` `clinCI=2.154, ecc=3.00mm, M=4.611, reasons=6`; `16x SE(3) 1000mm drift=9.09e-14`) and `real_upper` (`verts=174239`, `PASS` `anatCI=0.940, clinCI=1.042, ecc=0.60mm, M=0.816`; `FAIL` `clinCI=2.154, ecc=3.00mm, M=4.611, reasons=6`; `16x SE(3) 1000mm drift=8.03e-14`); `ReviewGraph` unchanged.
+- VERIFICATION: `.venv 3.14.6` pytest `15 passed, 0 failed, 0 skipped`; Python 3.9 AST `OK (3 files)`; `check_portability.py`: `0 violations`; `check_windows_readiness.py`: `276 files, 0 findings`; headless `PythonSlicer 3.9.10`: `PYTHONSLICER_ALL_OK`.
