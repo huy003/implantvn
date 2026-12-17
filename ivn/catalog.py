@@ -1473,7 +1473,11 @@ def _phi_code_for_text(text: str) -> str | None:
         for m in _GUARD_LONG_DIGIT_RUN_RE.finditer(compact_digits):
             if not _looks_like_compact_timestamp(m.group(0)):
                 return "PHI_NATIONAL_ID"
-    if _guard_has_non_latin_script_letter(text) or _guard_has_non_latin_script_letter(cleaned):
+    # Harmonize with #140 V2-171: allow dental diameter symbol 'Ø' (U+00D8) strictly as a
+    # standalone numeric diameter prefix (e.g. "Ø3.5/4.0 mm"), never inside letters/names ("Østergaard").
+    _diameter_safe_text = re.sub(r"(?<!\w)\u00d8(?=\s*\d)", "D", text)
+    _diameter_safe_cleaned = re.sub(r"(?<!\w)\u00d8(?=\s*\d)", "D", cleaned)
+    if _guard_has_non_latin_script_letter(_diameter_safe_text) or _guard_has_non_latin_script_letter(_diameter_safe_cleaned):
         return "PHI_FORBIDDEN_UNICODE"
     return None
 
