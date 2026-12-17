@@ -863,7 +863,7 @@ _LIST_PREFIX_RE = re.compile(
 )
 _LINE_LIST_MARKER_RE = re.compile(r"(?:^|\n)\s*$")
 _FDI_PREFIX_RE = re.compile(
-    r"(?:răng(?:\s+số)?|vị\s+trí(?:\s+răng)?(?:\s*\(fdi\))?|fdi)\s*(?:[:=]|là)?\s*$",
+    r"(?:răng(?:\s+số)?|vị\s+trí(?:\s+răng)?(?:\s*\(fdi\))?|tooth(?:\s+site)?|site|fdi)\s*(?:[:=]|là)?\s*$",
     re.IGNORECASE,
 )
 
@@ -938,7 +938,7 @@ _CTX_TRE_RE = re.compile(
     re.IGNORECASE,
 )
 _CTX_CANAL_RE = re.compile(
-    r"(?:ống\s+thần\s+kinh|thần\s+kinh\s+hàm\s+dưới|\bcanal\b|\bian\b)",
+    r"(?:ống\s+thần\s+kinh|thần\s+kinh\s+hàm\s+dưới|inferior\s+alveolar\s+nerve|\bcanal\b|\bian\b)",
     re.IGNORECASE,
 )
 _CTX_SINUS_RE = re.compile(
@@ -946,7 +946,7 @@ _CTX_SINUS_RE = re.compile(
     re.IGNORECASE,
 )
 _CTX_ROOT_RE = re.compile(
-    r"(?:chân\s+răng(?:\s+kế\s+cận)?|\broot\b)",
+    r"(?:chân\s+răng(?:\s+kế\s+cận)?|\broots?\b)",
     re.IGNORECASE,
 )
 _CTX_CLEARANCE_RE = re.compile(
@@ -1465,7 +1465,8 @@ _COLLECTIVE_ANAT_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _COORD_CONJ_RE = re.compile(
-    r"(?:[,/&]|\b(?:và|cùng|hay|hoặc|lẫn|and|or|as\s+well\s+as)\b)",
+    r"(?:[,/&]+|\b(?:và|cùng(?:\s+với)?|cũng\s+như|với|hay|hoặc|lẫn"
+    r"|and|or|as\s+well\s+as|plus|along\s+with|together\s+with)\b)",
     re.IGNORECASE,
 )
 _PREDICATE_BETWEEN_ANAT_RE = re.compile(
@@ -1489,7 +1490,7 @@ _UNMEASURED_STATUS_RE = re.compile(
     r"|(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?(?:not|never)\s+(?:yet\s+)?(?:measured|assessed|evaluated|recorded|determined|checked|included|available|visualized|imaged|identified|reported|obtained)"
     r"|(?:did|do|does|have|has|had|could|can)\s+not\s+(?:measure|assess|evaluate|record|determine|check|include|visualize|obtain)"
     r"|(?:didn't|doesn't|don't|haven't|hasn't|couldn't|can't)\s+(?:measure|assess|evaluate|record|determine|check|include|visualize|obtain)"
-    r"|no\s+(?:[a-z]+\s+){0,2}(?:clearance|distance|measurement|data|value|assessment)"
+    r"|no\s+(?:[a-z]+\s+){0,4}(?:clearance|distance|measurement|data|value|assessment)"
     r"|unmeasured|unassessed|unevaluated|unavailable|unknown|absent|not\s+applicable|n/?a"
     r")\b",
     re.IGNORECASE,
@@ -1562,7 +1563,6 @@ def _find_active_clearance_anatomies(
     s_last, e_last, anat_last = raw_matches[-1]
     active: set[str] = {anat_last}
     max_end = e_last
-    has_collective = _COLLECTIVE_ANAT_TAIL_RE.search(span[e_last:]) is not None
 
     cur_start = s_last
     for idx in range(len(raw_matches) - 2, -1, -1):
@@ -1572,18 +1572,42 @@ def _find_active_clearance_anatomies(
             cur_start = min(cur_start, s_prev)
             continue
         between = span[e_prev:cur_start]
-        if ";" in between or _CONTRASTIVE_ANAT_SPLIT_RE.search(between) is not None:
+        if ";" in between or ":" in between or _CONTRASTIVE_ANAT_SPLIT_RE.search(between) is not None:
             break
-        if _CONJOINED_ANAT_BRIDGE_RE.fullmatch(between) is not None or (
-            has_collective
-            and _COORD_CONJ_RE.search(between) is not None
-            and _PREDICATE_BETWEEN_ANAT_RE.search(between) is None
-            and not any(ch.isdigit() for ch in between)
+        between_no_fdi = _strip_fdi_refs(between)
+        if any(ch.isdigit() for ch in between_no_fdi):
+            break
+        if _COORD_CONJ_RE.search(between_no_fdi) is None:
+            break
+        if (
+            _UNMEASURED_STATUS_RE.search(between_no_fdi) is not None
+            or _INDEPENDENT_ANAT_PREDICATE_RE.search(between_no_fdi) is not None
+            or _PREDICATE_BETWEEN_ANAT_RE.search(between_no_fdi) is not None
+            or _has_non_wall_other_metric(between_no_fdi)
         ):
-            active.add(anat_prev)
-            cur_start = s_prev
-        else:
             break
+        prev_head_raw = re.split(r"[:;\n]", span[:s_prev])[-1]
+        prev_head_no_fdi = _strip_fdi_refs(prev_head_raw)
+        # Bỏ qua mệnh đề số đo trước đó (vd 'The implant is 4 mm in diameter and ...') để không nhầm 'is' của trụ.
+        last_digit_m = None
+        for dm in re.finditer(r"\d", prev_head_no_fdi):
+            last_digit_m = dm
+        if last_digit_m is not None:
+            prev_head_eff = prev_head_no_fdi[last_digit_m.end() :]
+        else:
+            prev_head_eff = prev_head_no_fdi
+        prev_chunk_no_fdi = prev_head_eff + " " + _strip_fdi_refs(span[s_prev:cur_start])
+        if _UNMEASURED_STATUS_RE.search(prev_chunk_no_fdi) is not None:
+            break
+        clr_end = _rightmost_end(_CTX_CLEARANCE_RE, prev_head_eff)
+        after_clr_prev = prev_head_eff[clr_end:] if clr_end >= 0 else prev_head_eff
+        if (
+            _INDEPENDENT_ANAT_PREDICATE_RE.search(after_clr_prev) is not None
+            or _PREDICATE_BETWEEN_ANAT_RE.search(after_clr_prev) is not None
+        ):
+            break
+        active.add(anat_prev)
+        cur_start = s_prev
 
     return frozenset(active), max_end
 
@@ -1719,7 +1743,7 @@ def _match_mm_bucket_or_modifier(
         return "error_budget", None
     def _has_separated_later_metric(tail: str) -> bool:
         return bool(
-            re.search(r"(?:,|—|–|--|[ \t]+-[ \t]+)", tail)
+            re.search(r"(?:,|;|:|—|–|--|[ \t]+[-/][ \t]+)", tail)
             and any(
                 rx.search(tail) is not None
                 for rx in (
@@ -1834,7 +1858,10 @@ def _parse_paren_scope_stack(clause_prefix: str) -> tuple[list[str], list[str]]:
                     if inlined is not None:
                         stack[-1][0].append(inlined)
                     else:
-                        stack[-1][0].append(" ")
+                        if is_matched and _closed_paren_acts_as_clause_boundary(popped_raw):
+                            stack[-1][0].append(" ; ")
+                        else:
+                            stack[-1][0].append(" ")
                         stack[-1][1].append(popped)
             else:
                 popped = stack.pop()
@@ -1885,11 +1912,11 @@ def _split_scope_preserving_heading_continuations(scope: str, *, cross_semicolon
 
 def _iter_post_measurement_segments_rtl(sub_clause: str) -> list[str]:
     """Tách ``sub_clause`` từ phải sang trái: nếu chưa có số đo nào trong ``sub_clause`` (sau khi bỏ
-    ``tại độ sâu X mm``) thì giữ nguyên cả cụm để không cắt đứt danh sách đồng đẳng ``đáy xoang, ống thần kinh``;
+    ``tại độ sâu X mm`` và mã răng FDI) thì giữ nguyên cả cụm để không cắt đứt danh sách đồng đẳng ``đáy xoang, ống thần kinh``;
     nếu đã có số đo trước đó thì ưu tiên đoạn sau dấu ``,``/``\\n`` gần nhất có chứa sau số đo.
     """
     cleaned = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", sub_clause)
-    if not any(ch.isdigit() for ch in cleaned):
+    if not any(ch.isdigit() for ch in _strip_fdi_refs(cleaned)):
         return [cleaned]
     segs = [s for s in re.split(r"[,\n]+", cleaned) if s.strip()]
     return list(reversed(segs)) if segs else [cleaned]
@@ -1950,7 +1977,7 @@ def _expected_mm_bucket_or_none(
     # Nếu mệnh đề con hiện tại chưa tiêu thụ số nào trước đó, giữ nguyên cụm trước dấu phẩy để bắt
     # đồng đẳng qua dấu phẩy ('Khoảng cách tới đáy xoang, ống thần kinh là 4.65 mm') và bổ ngữ xen giữa.
     tail_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", re.split(r"[;:\n]", active_scope)[-1])
-    effective_immediate = tail_sub if not any(ch.isdigit() for ch in tail_sub) else immediate
+    effective_immediate = tail_sub if not any(ch.isdigit() for ch in _strip_fdi_refs(tail_sub)) else immediate
 
     imm_mod, imm_hit = _match_mm_bucket_or_modifier(effective_immediate, buckets)
     if imm_hit is not None:
@@ -2083,7 +2110,7 @@ _TRAILING_COORD_SPLIT_RE = re.compile(
     r"|và|cùng(?:\s+với)?|cũng\s+như|hoặc|hay|lẫn)\b)",
     re.IGNORECASE,
 )
-_TRAILING_BUDGET_SEP_RE = re.compile(r"^[ \t]*(?:,[ \t]+|(?:--|[—–])[ \t]*|-[ \t]+)")
+_TRAILING_BUDGET_SEP_RE = re.compile(r"^[ \t]*(?:,[ \t]*|(?:--|[—–])[ \t]*|-[ \t]+)")
 _INDEPENDENT_ANAT_PREDICATE_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ0-9_-])(?:"
     r"is|are|was|were|be|been|being"
@@ -2107,15 +2134,55 @@ _INDEPENDENT_ANAT_PREDICATE_RE = re.compile(
     r")(?![A-Za-zÀ-ỹ0-9_-])",
     re.IGNORECASE,
 )
-_FDI_TRAIL_HEAD_RE = re.compile(r"(?:răng(?:\s+số)?|tooth|site|fdi)\s*$", re.IGNORECASE)
+_FDI_COMPACT_REF_PAT = (
+    r"(?<![A-Za-zÀ-ỹ0-9_])(?:r|fdi)(?:[1-4][1-8]|\d{2})(?![A-Za-zÀ-ỹ0-9_])"
+    r"(?![ \t]*(?:[.,]\d|mm|cm|deg|°|độ|vnd|vnđ))"
+)
+_FDI_SPACED_REF_PAT = (
+    r"(?<![A-Za-zÀ-ỹ0-9_])(?:răng(?:\s+số)?|vị\s+trí(?:\s+răng)?|tooth(?:\s+site)?|site|fdi)\s+\d+"
+    r"(?![ \t]*(?:[.,]\d|mm|cm|deg|°|độ|vnd|vnđ))\b"
+)
+_FDI_TRAIL_HEAD_RE = re.compile(
+    r"(?:(?<![A-Za-zÀ-ỹ0-9_])(?:răng(?:\s+số)?|vị\s+trí(?:\s+răng)?|tooth(?:\s+site)?|site|fdi)\s*$"
+    r"|(?<![A-Za-zÀ-ỹ0-9_])r$)",
+    re.IGNORECASE,
+)
 _FDI_UNITLESS_NUM_RE = re.compile(
     r"^[ \t]*\d+(?![ \t]*(?:[.,]\d|mm|cm|deg|°|độ|vnd|vnđ))",
     re.IGNORECASE,
 )
 _FDI_INLINE_REF_RE = re.compile(
-    r"(?:răng(?:\s+số)?|tooth|site|fdi)\s+\d+(?![ \t]*(?:[.,]\d|mm|cm|deg|°|độ|vnd|vnđ))\b",
+    r"(?:" + _FDI_SPACED_REF_PAT + r"|" + _FDI_COMPACT_REF_PAT + r")",
     re.IGNORECASE,
 )
+_FDI_QUALIFIED_REF_RE = re.compile(
+    r"(?:(?<![A-Za-zÀ-ỹ0-9_])(?:(?:at|for|on|in|of)\s+(?:the\s+)?|(?:tại|ở|cho)\s+)?(?:(?:vùng|khu\s+vực|vị\s+trí)\s+)?)?"
+    r"(?:" + _FDI_SPACED_REF_PAT + r"|" + _FDI_COMPACT_REF_PAT + r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_fdi_refs(text: str) -> str:
+    """Loại bỏ tham chiếu vị trí răng FDI (``răng 46``, ``FDI 46``, ``tooth 46``, ``site 46``, ``R46``, ``FDI46``)
+    và giới từ vị trí đi kèm khi phân tích bổ ngữ/đồng đẳng; KHÔNG ảnh hưởng bước kiểm định ``site_fdi`` độc lập.
+    """
+    return re.sub(r"\s+", " ", _FDI_QUALIFIED_REF_RE.sub(" ", text)).strip()
+
+
+def _mask_fdi_refs_same_len(text: str) -> str:
+    """Che chữ số trong tham chiếu FDI bằng chuỗi chữ cái cùng độ dài để giữ nguyên chỉ số ký tự."""
+    return _FDI_INLINE_REF_RE.sub(lambda m: "z" * len(m.group(0)), text)
+
+
+def _closed_paren_acts_as_clause_boundary(raw_inner: str) -> bool:
+    s_no_fdi = _strip_fdi_refs(raw_inner)
+    if not s_no_fdi:
+        return False
+    return bool(
+        any(ch.isdigit() for ch in s_no_fdi)
+        or _UNMEASURED_STATUS_RE.search(s_no_fdi) is not None
+        or _INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi) is not None
+    )
 _TRAILING_ALLOWED_AFTER_ITEM_RE = re.compile(
     r"^(?:"
     r"[ \t]*$"
@@ -2347,7 +2414,46 @@ def _has_other_non_budget_metric(text: str, *, include_tre: bool = True) -> bool
     )
 
 
-_GROUP_COMMA_DASH_SPLIT_RE = re.compile(r"(?:\s*(?:—|–|--)\s*|[ \t]+-[ \t]+|(?<!\d),\s+)")
+def _has_non_wall_other_metric(text: str) -> bool:
+    return bool(
+        _CTX_IMPLANT_DIAM_RE.search(text)
+        or _CTX_IMPLANT_LEN_RE.search(text)
+        or _CTX_WIDTH_RE.search(text)
+        or _CTX_DEPTH_RE.search(text)
+        or _TRAILING_DEPTH_EXTRA_RE.search(text)
+        or _CTX_DEFICIT_RE.search(text)
+        or _TRAILING_DEFICIT_EXTRA_RE.search(text)
+        or _CTX_TRE_RE.search(text)
+        or _TRAILING_TRE_EXTRA_RE.search(text)
+    )
+
+
+_GROUP_COMMA_DASH_SPLIT_RE = re.compile(
+    r"(?:\s*(?:;|:|—|–|--)\s*|[ \t]+[-/][ \t]+|(?<!\d),\s*|,(?!\d)\s*)"
+)
+_BARE_MM_VALUE_RE = re.compile(r"^\s*[+-]?\d+(?:[.,]\d+)?\s*mm\s*$", re.IGNORECASE)
+_SEPARATE_AFTER_BUDGET_VALUE_RE = re.compile(
+    r"^\s*(?:"
+    r"sau(?:\s+khi)?(?:\s+đã)?\s+(?:" + _BUDGET_VERB_VI + r"\s+)?" + _BUDGET_NOUN_VI
+    + r"|đã\s+" + _BUDGET_VERB_VI + r"\s+" + _BUDGET_NOUN_VI
+    + r"|cận\s+dưới\s+sau(?:\s+" + _BUDGET_NOUN_VI + r")?"
+    + r"|(?:after|post)\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN
+    + r"|(?:once|when)\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PASSIVE_EN
+    + r"|with\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN
+    + r"|(?:minus|less|net\s+of)\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN
+    + r"|post[- ]?(?:error[- ]?)?budget"
+    + r")"
+    + r"(?:\s*(?:[:,=—–-]\s*|\b(?:is|are|was|were|equals?|là|bằng)\b\s*)|\s+)"
+    + r"[+-]?\d+(?:[.,]\d+)?\s*mm\s*$",
+    re.IGNORECASE,
+)
+_AFTER_BUDGET_TAKES_OWN_MM_RE = re.compile(
+    r"(?:"
+    + _CTX_AFTER_BUDGET_RE.pattern
+    + r")(?:\s*(?:[:,=—–-]\s*|\b(?:is|are|was|were|equals?|là|bằng)\b\s*)|\s+)"
+    + r"[+-]?\d+(?:[.,]\d+)?\s*mm\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -2396,7 +2502,7 @@ def _has_own_metric_label_for_digits(part: str) -> bool:
 
 
 def _is_pure_after_budget_qualifier(text: str) -> bool:
-    s = re.sub(r"\s+", " ", text).strip()
+    s = _strip_fdi_refs(text)
     if not s or any(ch.isdigit() for ch in s):
         return False
     if any(ch in s for ch in (";", "\n", ":", "=")):
@@ -2413,7 +2519,7 @@ def _is_pure_after_budget_qualifier(text: str) -> bool:
 
 
 def _is_subtracted_budget_amount_phrase(stripped_inner: str) -> bool:
-    s = re.sub(r"\s+", " ", stripped_inner).strip()
+    s = _strip_fdi_refs(stripped_inner)
     if not s or any(ch in s for ch in (";", "\n")):
         return False
     if len(re.findall(r"\d+(?:[.,]\d+)?", s)) != 1:
@@ -2436,28 +2542,27 @@ def _is_pure_trailing_anatomy_item(item_text: str, *, explicit_coord: bool = Fal
     s = re.sub(r"\s+", " ", item_text).strip()
     if not s or not _find_trailing_anatomies(s):
         return False
-    s_no_fdi = _FDI_INLINE_REF_RE.sub(" ", s)
+    s_no_fdi = _strip_fdi_refs(s)
     if any(ch.isdigit() for ch in s_no_fdi):
         return False
     if (
-        _UNMEASURED_STATUS_RE.search(s) is not None
-        or _INDEPENDENT_ANAT_PREDICATE_RE.search(s) is not None
-        or _PREDICATE_BETWEEN_ANAT_RE.search(s) is not None
+        _UNMEASURED_STATUS_RE.search(s_no_fdi) is not None
+        or _INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi) is not None
+        or _PREDICATE_BETWEEN_ANAT_RE.search(s_no_fdi) is not None
         or _COMPLETED_CLAUSE_BEFORE_SEMI_RE.search(s_no_fdi) is not None
-        or _has_other_non_budget_metric(s, include_tre=True)
+        or _has_other_non_budget_metric(s_no_fdi, include_tre=True)
     ):
         return False
-    if not explicit_coord and _INLINE_PAREN_LOCATIVE_HEAD_RE.match(s) is not None:
+    if not explicit_coord and _INLINE_PAREN_LOCATIVE_HEAD_RE.match(s_no_fdi) is not None:
         return False
     return True
 
 
 def _is_pure_coord_anatomy_phrase(text: str) -> bool:
-    s = re.sub(r"\s+", " ", text).strip()
+    s = _strip_fdi_refs(text)
     if not s:
         return False
-    s_no_fdi = _FDI_INLINE_REF_RE.sub(" ", s)
-    if any(ch.isdigit() for ch in s_no_fdi):
+    if any(ch.isdigit() for ch in s):
         return False
     if (
         _UNMEASURED_STATUS_RE.search(s) is not None
@@ -2597,25 +2702,63 @@ def _analyze_balanced_group_inner(raw_inner: str) -> _GroupAnalysis:
         semi = re.sub(r"\s+", " ", raw_semi).strip()
         if not semi:
             continue
-        if _is_subtracted_budget_amount_phrase(semi):
+        semi_no_fdi = _strip_fdi_refs(semi)
+        if not semi_no_fdi:
+            continue
+        if _is_subtracted_budget_amount_phrase(semi_no_fdi):
             has_after = True
             continue
-        semi_no_fdi = _FDI_INLINE_REF_RE.sub(" ", semi)
         if any(ch.isdigit() for ch in semi_no_fdi):
+            if _SEPARATE_AFTER_BUDGET_VALUE_RE.fullmatch(semi_no_fdi) is not None:
+                continue
             parts = [p.strip() for p in _GROUP_COMMA_DASH_SPLIT_RE.split(semi) if p.strip()]
+            consumed_split = False
             if len(parts) > 1:
-                digit_parts = [p for p in parts if any(ch.isdigit() for ch in _FDI_INLINE_REF_RE.sub(" ", p))]
-                if digit_parts and all(_has_own_metric_label_for_digits(p) for p in digit_parts):
-                    for p in parts:
-                        if _is_subtracted_budget_amount_phrase(p):
+                parts_no_fdi = [_strip_fdi_refs(p) for p in parts]
+                parts_no_fdi = [p for p in parts_no_fdi if p]
+                if (
+                    len(parts_no_fdi) >= 2
+                    and _is_pure_after_budget_qualifier(parts_no_fdi[0])
+                    and _BARE_MM_VALUE_RE.fullmatch(parts_no_fdi[1]) is not None
+                ):
+                    rest_digit_parts = [
+                        p_nf for p_nf in parts_no_fdi[2:] if any(ch.isdigit() for ch in p_nf)
+                    ]
+                    if not rest_digit_parts or all(
+                        _has_own_metric_label_for_digits(p_nf)
+                        or _SEPARATE_AFTER_BUDGET_VALUE_RE.fullmatch(p_nf) is not None
+                        for p_nf in rest_digit_parts
+                    ):
+                        continue
+                digit_parts = [p_nf for p_nf in parts_no_fdi if any(ch.isdigit() for ch in p_nf)]
+                if digit_parts and all(
+                    _has_own_metric_label_for_digits(p_nf)
+                    or _SEPARATE_AFTER_BUDGET_VALUE_RE.fullmatch(p_nf) is not None
+                    for p_nf in digit_parts
+                ):
+                    consumed_split = True
+                    for p_nf in parts_no_fdi:
+                        if _is_subtracted_budget_amount_phrase(p_nf):
                             has_after = True
-                        elif not any(ch.isdigit() for ch in _FDI_INLINE_REF_RE.sub(" ", p)):
-                            _consume_digitless_atom(p)
+                        elif _SEPARATE_AFTER_BUDGET_VALUE_RE.fullmatch(p_nf) is not None:
+                            continue
+                        elif not any(ch.isdigit() for ch in p_nf):
+                            _consume_digitless_atom(p_nf)
+            if (
+                not consumed_split
+                and _CTX_AFTER_BUDGET_RE.search(semi_no_fdi) is not None
+                and _CTX_PRE_BUDGET_RE.search(semi_no_fdi) is None
+                and _UNMEASURED_STATUS_RE.search(semi_no_fdi) is None
+                and _AFTER_BUDGET_TAKES_OWN_MM_RE.search(semi_no_fdi) is None
+            ):
+                # Lưới an toàn fail-closed: cụm ngoặc/bổ ngữ có tín hiệu after_budget kèm văn bản số
+                # không thuộc phép đo tách riêng hay mã FDI thì luôn bảo toàn has_after_budget=True.
+                has_after = True
             continue
-        if _is_pure_after_budget_qualifier(semi):
+        if _is_pure_after_budget_qualifier(semi_no_fdi):
             has_after = True
             continue
-        parts = [p.strip() for p in _GROUP_COMMA_DASH_SPLIT_RE.split(semi) if p.strip()]
+        parts = [p.strip() for p in _GROUP_COMMA_DASH_SPLIT_RE.split(semi_no_fdi) if p.strip()]
         if len(parts) > 1:
             # Nếu một vế sau dấu phẩy chỉ là trạng thái chưa đo / vị ngữ không có giải phẫu riêng
             # (vd '(sinus floor, not measured)'), nó phủ định giải phẫu ngay trước đó chứ không tách độc lập.
@@ -2635,8 +2778,8 @@ def _analyze_balanced_group_inner(raw_inner: str) -> _GroupAnalysis:
                 continue
             for p in parts:
                 _consume_digitless_atom(p)
-        else:
-            _consume_digitless_atom(semi)
+        elif parts:
+            _consume_digitless_atom(parts[0])
 
     standalone = " ".join(standalone_candidates) if standalone_candidates else None
     return _GroupAnalysis(
@@ -2711,6 +2854,9 @@ def _match_trailing_budget_qualifier_clause(segment: str) -> tuple[str, int] | N
                 break
             depth -= 1
         elif depth == 0 and ch in (".", ";", "!", "?", ",", "—", "–"):
+            if ch in (".", ",") and i > 0 and segment[i - 1].isdigit() and i + 1 < n and segment[i + 1].isdigit():
+                i += 1
+                continue
             break
         i += 1
     if depth != 0:
@@ -2735,18 +2881,19 @@ def _match_trailing_budget_qualifier_clause(segment: str) -> tuple[str, int] | N
     return None
 
 
-def _next_trailing_item_end(segment: str) -> int:
-    limit = len(segment)
-    hm = _TRAILING_HARD_STOP_RE.search(segment)
+def _next_trailing_item_end(segment: str, *, allow_fdi: bool = False) -> int:
+    scan_seg = _mask_fdi_refs_same_len(segment) if allow_fdi else segment
+    limit = len(scan_seg)
+    hm = _TRAILING_HARD_STOP_RE.search(scan_seg)
     if hm is not None and hm.start() < limit:
         limit = hm.start()
-    cm = _TRAILING_CLAUSE_BREAK_WORD_RE.search(segment, 0, limit)
+    cm = _TRAILING_CLAUSE_BREAK_WORD_RE.search(scan_seg, 0, limit)
     if cm is not None and cm.start() < limit:
         limit = cm.start()
-    coord = _TRAILING_COORD_WORD_RE.search(segment, 0, limit)
+    coord = _TRAILING_COORD_WORD_RE.search(scan_seg, 0, limit)
     if coord is not None and coord.start() < limit:
         limit = coord.start()
-    ub = _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.search(segment)
+    ub = _TRAILING_UNPAREN_SUBTRACTED_BUDGET_RE.search(scan_seg)
     if ub is not None and ub.start() < limit:
         limit = ub.start()
     return len(segment[:limit].rstrip(" \t-+/&"))
@@ -2783,7 +2930,7 @@ def _scan_trailing_anat_chain(
         is_semi_boundary = ";" in punct and not explicit_conj
 
         item_start = pos + sep_m.end()
-        item_len = _next_trailing_item_end(tail_after_num[item_start:])
+        item_len = _next_trailing_item_end(tail_after_num[item_start:], allow_fdi=True)
         if item_len <= 0:
             if chain_anats and is_semi_boundary:
                 break
@@ -2822,8 +2969,10 @@ def _scan_trailing_anat_chain(
                 break
             return None
 
-        # Không nhảy qua chữ số FDI (vd 'vùng răng 46') để 46 vẫn được kiểm tra FDI độc lập.
-        if _FDI_TRAIL_HEAD_RE.search(item_text) is not None and _FDI_UNITLESS_NUM_RE.match(after_item) is not None:
+        # Không đẩy safe_end vượt qua chữ số FDI (vd 'vùng răng 46', 'at R46') để mã răng vẫn được kiểm định độc lập.
+        if any(ch.isdigit() for ch in item_text):
+            crossed_digit = True
+        elif _FDI_TRAIL_HEAD_RE.search(item_text) is not None and _FDI_UNITLESS_NUM_RE.match(after_item) is not None:
             crossed_digit = True
             chain_end = item_start + item_len
             break
@@ -2841,6 +2990,7 @@ def _extend_trailing_qualifiers(
     end_idx: int,
     *,
     allow_anat_list: bool,
+    initial_safe_end: int | None = None,
 ) -> tuple[int, bool, frozenset[str], str | None]:
     """Mở rộng có kiểm soát qua danh sách giải phẫu đồng đẳng, ngoặc cân bằng bổ ngữ (kể cả chứa ``;``
     hoặc ngoặc con chứa số như ``[TRE 0.28 mm]``), ngoặc/cụm trừ dự phòng sai số, và bổ ngữ dự phòng sau dấu phẩy/gạch ngang.
@@ -2851,8 +3001,8 @@ def _extend_trailing_qualifiers(
     extra_anats: set[str] = set()
     extra_mod: str | None = None
     scan_pos = end_idx
-    safe_end = end_idx
-    crossed_digit = False
+    safe_end = end_idx if initial_safe_end is None else initial_safe_end
+    crossed_digit = safe_end < end_idx
 
     while scan_pos < len(tail_after_num):
         cur_phrase = tail_after_num[:end_idx]
@@ -2869,8 +3019,6 @@ def _extend_trailing_qualifiers(
                 if not crossed_digit:
                     safe_end = scan_pos
                 allow_anat_list = True
-                if c_digit:
-                    break
                 continue
 
         grp = _match_balanced_group(rest)
@@ -2925,11 +3073,12 @@ def _extend_trailing_qualifiers(
 
 
 def _extract_trailing_span_end(tail_after_num: str) -> tuple[int, int, bool, frozenset[str], str | None]:
-    base_len = _next_trailing_item_end(tail_after_num)
+    base_len = _next_trailing_item_end(tail_after_num, allow_fdi=True)
     if base_len <= 0:
         return 0, 0, False, frozenset(), None
+    base_safe = 0 if any(ch.isdigit() for ch in tail_after_num[:base_len]) else base_len
     safe_end, implicit_after, extra_anats, extra_mod = _extend_trailing_qualifiers(
-        tail_after_num, base_len, allow_anat_list=False
+        tail_after_num, base_len, allow_anat_list=False, initial_safe_end=base_safe
     )
     return base_len, safe_end, implicit_after, extra_anats, extra_mod
 
@@ -3159,10 +3308,17 @@ def _match_trailing_mm_label(
     if not phrase:
         return None
 
-    after_phrase = tail_after_num[safe_end:]
+    after_phrase = tail_after_num[max(base_len, safe_end) :]
     if not implicit_after_budget and not extra_anats and extra_mod is None:
         if mode == "bare" and _TRAILING_NEXT_VALUE_STRICT_RE.match(after_phrase) is not None:
-            return None
+            # Nếu sau dấu ':' là đại lượng khác có nhãn riêng (vd ': TRE 0.28 mm'), KHÔNG hủy nhãn hậu vị 'after the error budget'.
+            is_colon_other_metric = bool(
+                re.match(r"^[ \t]*:", after_phrase)
+                and _CTX_AFTER_BUDGET_RE.search(phrase) is not None
+                and _has_other_non_budget_metric(after_phrase.split(".")[0].split(";")[0], include_tre=True)
+            )
+            if not is_colon_other_metric:
+                return None
         if mode == "vi_prep" and _TRAILING_NEXT_VALUE_VI_PREP_RE.match(after_phrase) is not None:
             return None
         if mode == "en_prep" and _TRAILING_NEXT_VALUE_EN_PREP_RE.match(after_phrase) is not None:
@@ -3250,7 +3406,7 @@ def _match_own_prefix_mm(
     active_scope = open_scopes[0]
 
     tail_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", re.split(r"[;:\n]", active_scope)[-1])
-    effective_immediate = tail_sub if not any(ch.isdigit() for ch in tail_sub) else immediate
+    effective_immediate = tail_sub if not any(ch.isdigit() for ch in _strip_fdi_refs(tail_sub)) else immediate
 
     imm_mod, imm_hit = _match_mm_bucket_or_modifier(effective_immediate, buckets)
     if imm_hit is not None or imm_mod is not None:
@@ -3263,7 +3419,7 @@ def _match_own_prefix_mm(
         scope_consumed = False
         for sub_clause in sub_clauses:
             cleaned_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", sub_clause)
-            if any(ch.isdigit() for ch in cleaned_sub):
+            if any(ch.isdigit() for ch in _strip_fdi_refs(cleaned_sub)):
                 scope_consumed = True
                 break
             mod, hit = _match_mm_bucket_or_modifier(cleaned_sub, buckets)

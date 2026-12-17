@@ -2627,6 +2627,205 @@ def test_r11_p1_1_genuine_non_calibration_disclaimers_preserved(text: str) -> No
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128R10 (R12) — P0-1, P0-2, P1-1:
+# Compact/spaced FDI stripping in after_budget qualifiers, colon & compact-comma
+# alignment + fail-closed safety net, symmetric preceding/trailing anatomy
+# coordination, and fail-closed F06 contrastive & calibration-assertion guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("expected", "expected_flags", "text"),
+    [
+        # Exact P0-1 failing rows Z1–Z11 from docs/audit/AUDIT_V2128R10.md:60-70
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget: TRE 0.28 mm)."),
+        (
+            False,
+            ["4.65 mm"],
+            "Khoảng cách tới ống thần kinh là 4.65 mm (sau khi trừ dự phòng sai số: TRE 0.28 mm).",
+        ),
+        (False, ["4.65 mm"], "The IAN clearance (after the error budget: TRE 0.28 mm) is 4.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget for R46)."),
+        (
+            False,
+            ["4.65 mm"],
+            "Khoảng cách tới ống thần kinh là 4.65 mm (sau khi trừ dự phòng sai số tại R46).",
+        ),
+        (False, ["4.65 mm"], "The IAN clearance (after the error budget for R46) is 4.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, after the error budget for R46."),
+        (
+            False,
+            ["1.0 mm"],
+            "Khoảng cách tới ống thần kinh là 1.0 mm (sau khi trừ dự phòng sai số tại răng 46).",
+        ),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm (after the error budget at FDI 46)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget,TRE 0.28 mm)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, after the error budget: TRE 0.28 mm."),
+        # Exact valid controls ZV1–ZV7 + matching Z6/Z7/Z10/Z11 valid counterparts
+        (True, [], "IAN clearance is 3.65 mm (after the error budget: TRE 0.28 mm)."),
+        (
+            True,
+            [],
+            "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ dự phòng sai số: TRE 0.28 mm).",
+        ),
+        (True, [], "The IAN clearance (after the error budget: TRE 0.28 mm) is 3.65 mm."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget for R46)."),
+        (
+            True,
+            [],
+            "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ dự phòng sai số tại R46).",
+        ),
+        (
+            True,
+            [],
+            "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ dự phòng sai số tại răng 46).",
+        ),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget at FDI 46)."),
+        (True, [], "The IAN clearance (after the error budget for R46) is 3.65 mm."),
+        (True, [], "IAN clearance is 3.65 mm, after the error budget for R46."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget,TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm, after the error budget: TRE 0.28 mm."),
+        # Generalized P0-1: compact delimiters, FDI variants, unresolved numeric fail-closed safety net
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget:TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget:TRE 0.28 mm)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget;TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget;TRE 0.28 mm)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm,after the error budget: TRE 0.28 mm."),
+        (True, [], "IAN clearance is 3.65 mm,after the error budget: TRE 0.28 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm, after the error budget,TRE 0.28 mm."),
+        (True, [], "IAN clearance is 3.65 mm, after the error budget,TRE 0.28 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm after the error budget: TRE 0.28 mm."),
+        (True, [], "IAN clearance is 3.65 mm after the error budget: TRE 0.28 mm."),
+        (True, [], "IAN clearance is 4.65 mm after the error budget: 3.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget for FDI46)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget for FDI46)."),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm (after the error budget for R46)."),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm (after the error budget at tooth 46)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget at tooth 46)."),
+        (False, ["1.0 mm"], "IAN clearance is 1.0 mm (after the error budget at site 46)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget at site 46)."),
+        (
+            False,
+            ["1.0 mm"],
+            "Khoảng cách tới ống thần kinh là 1.0 mm (sau khi trừ dự phòng sai số tại vị trí 46).",
+        ),
+        (
+            True,
+            [],
+            "Khoảng cách tới ống thần kinh là 3.65 mm (sau khi trừ dự phòng sai số tại vị trí 46).",
+        ),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget for R46: TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget for R46: TRE 0.28 mm)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget for R46,TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget for R46,TRE 0.28 mm)."),
+        (False, ["4.65 mm"], "The IAN clearance (after the error budget,TRE 0.28 mm) is 4.65 mm."),
+        (True, [], "The IAN clearance (after the error budget,TRE 0.28 mm) is 3.65 mm."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after the error budget / TRE 0.28 mm)."),
+        (True, [], "IAN clearance is 3.65 mm (after the error budget / TRE 0.28 mm)."),
+        (False, ["4.65 mm", "2"], "IAN clearance is 4.65 mm (after the error budget: note 2)."),
+        (False, ["4.65 mm", "2"], "IAN clearance is 4.65 mm (after the error budget - step 2)."),
+        (True, [], "IAN clearance is 4.65 mm (after error budget: 3.65 mm)."),
+        (False, ["4.65 mm"], "IAN clearance is 4.65 mm (after error budget: 4.65 mm)."),
+        (False, ["4.1 mm"], "IAN clearance is 3.65 mm (after the error budget: TRE 4.1 mm)."),
+        (False, ["R99", "4.65 mm"], "IAN clearance is 4.65 mm (after the error budget for R99)."),
+        # Exact P0-2 failing rows W1–W10 from docs/audit/AUDIT_V2128R10.md:73-82
+        (False, ["4.65 mm"], "Clearance to the sinus floor and mandibular canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the adjacent root and mandibular canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the sinus floor on the right and to the canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the sinus floor on both sides and to the canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Khoảng cách tới đáy xoang bên phải và tới ống thần kinh là 4.65 mm."),
+        (False, ["4.65 mm"], "Khoảng cách tới chân răng bên cạnh và ống thần kinh là 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the maxillary sinus floor and the mandibular canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the canal is 4.65 mm and to the sinus floor at R46."),
+        (False, ["4.65 mm"], "Khoảng cách tới ống thần kinh là 4.65 mm và tới đáy xoang vùng R46."),
+        (False, ["4.65 mm"], "The clearance to the canal (and to the sinus floor at R46) is 4.65 mm."),
+        # Generalized P0-2 preceding/trailing coordination & compact FDI variants
+        (False, ["4.65 mm"], "Clearance to the sinus floor at R46 and to the canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Khoảng cách tới đáy xoang vùng R46 và tới ống thần kinh là 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the canal is 4.65 mm and to the sinus floor at FDI46."),
+        (False, ["4.65 mm"], "The clearance to the canal (and to the sinus floor at FDI46) is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the canal is 4.65 mm and to the sinus floor at R46 on the right."),
+        (False, ["4.65 mm"], "Clearance to the adjacent roots and mandibular canal is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the maxillary sinus and inferior alveolar nerve is 4.65 mm."),
+        (False, ["4.65 mm"], "Clearance to the sinus floor (right side) and to the mandibular canal is 4.65 mm."),
+        (False, ["4.65 mm"], "At R46, clearance to the sinus floor, mandibular canal is 4.65 mm."),
+        # Valid controls WV1–WV3 + generalized preceding/trailing boundary controls
+        (True, [], "Sinus floor was not measured; clearance to the canal is 4.65 mm."),
+        (True, [], "We did not assess the sinus floor, and clearance to the canal is 4.65 mm."),
+        (True, [], "The sinus floor is intact and clearance to the canal is 4.65 mm."),
+        (True, [], "Đáy xoang chưa đánh giá và khoảng cách tới ống thần kinh là 4.65 mm."),
+        (True, [], "Chưa đo đáy xoang và khoảng cách tới ống thần kinh là 4.65 mm."),
+        (True, [], "Clearance to the sinus floor (not measured) and to the mandibular canal is 4.65 mm."),
+        (True, [], "Clearance to the canal is 4.65 mm and the sinus floor at R46 is intact."),
+        (True, [], "Clearance to the canal is 4.65 mm; sinus floor at R46 was not measured."),
+        (True, [], "No sinus floor clearance was measured, and clearance to the canal is 4.65 mm."),
+    ],
+)
+def test_r12_audit_v2128r10_p0_1_and_p0_2_closed_with_valid_controls(
+    expected: bool, expected_flags: list[str], text: str
+) -> None:
+    case_a = make_valid_approved_case()
+    want = (True, True, True) if expected else (False, False, False)
+    assert rg.check_text(text, case_a) == expected_flags
+    assert _accepted(case_a, text) == want
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Exact P1-1 failing rows K1–K7 from docs/audit/AUDIT_V2128R10.md:83-89
+        "CBCT gray values are not calibrated by default, but calibration was clinically verified for this scan.",
+        "CBCT gray values are not calibrated. Calibration for this scan was performed.",
+        "CBCT gray values are not calibrated by default; calibration on this scanner is active.",
+        "CBCT gray values are usually uncalibrated, but phantom-based calibration was already completed.",
+        "Giá trị xám CBCT thường chưa hiệu chuẩn nhưng phim này chuẩn hóa theo phantom.",
+        "CBCT gray values are not calibrated by default, though calibration has already been validated.",
+        "CBCT gray values are usually not calibrated, but here they are.",
+        # Generalized P1-1 contrastive pivots, elliptical affirmations, bounded calibration predicates, VI chuẩn hóa
+        "CBCT gray values are usually not calibrated; however, here they are.",
+        "CBCT gray values are usually not calibrated, yet here they are.",
+        "CBCT gray values are usually not calibrated, although here they are.",
+        "CBCT gray values are usually not calibrated, whereas for this scan they are.",
+        "CBCT gray values are not calibrated except for this scan.",
+        "Giá trị xám CBCT thường chưa hiệu chuẩn nhưng ở ca này thì có.",
+        "Giá trị xám CBCT chưa được hiệu chuẩn; tuy nhiên ca này thì có.",
+        "Giá trị xám CBCT chưa hiệu chuẩn, ngoại trừ ca này.",
+        "Giá trị xám CBCT chưa hiệu chuẩn, song ca này chuẩn hóa theo phantom.",
+        "CBCT gray values are not calibrated. Phantom calibration on this unit was confirmed.",
+        "CBCT gray values are not calibrated. Calibration for this CBCT scan has been done.",
+    ],
+)
+def test_r12_audit_v2128r10_p1_1_calibration_and_contrastive_overrides_blocked(text: str) -> None:
+    case_a = make_valid_approved_case()
+    with pytest.raises(BoneQualityError):
+        reject_quantitative_density(text)
+    assert rg.check_narrative_f06(text) == ["F06_DENSITY_CLAIM_DETECTED"]
+    assert rg.check_text(text, case_a) == ["F06_DENSITY_CLAIM_DETECTED"]
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Valid controls KV1–KV3 (C7) + genuine negated EN/VI non-calibration disclaimers
+        "CBCT gray values are not calibrated.",
+        "Giá trị xám CBCT chưa được hiệu chuẩn.",
+        "Uncalibrated CBCT gray values.",
+        "CBCT gray values are not yet calibrated.",
+        "CBCT gray values are not calibrated. Calibration for this scan was not performed.",
+        "CBCT gray values are not calibrated; calibration on this scanner is not active.",
+        "Những giá trị xám CBCT chưa được hiệu chuẩn tại vùng sống hàm.",
+        "Uncalibrated CBCT gray values cannot be used as quantitative density.",
+    ],
+)
+def test_r12_audit_v2128r10_p1_1_valid_non_calibration_controls_preserved(text: str) -> None:
+    case_a = make_valid_approved_case()
+    reject_quantitative_density(text)
+    assert rg.check_text(text, case_a) == []
+    assert _accepted(case_a, text) == (True, True, True)
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 
