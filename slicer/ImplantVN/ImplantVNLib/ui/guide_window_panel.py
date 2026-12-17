@@ -6,6 +6,7 @@ nhãn ESTIMATED / bsr_observed / cần bác sĩ duyệt luôn hiển thị. Khô
 from __future__ import annotations
 
 from copy import deepcopy
+import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, List, Optional
@@ -16,7 +17,7 @@ from ivn.guide_pipeline import GuidePipelineSettings, default_arch_site_params
 from ..logic import chairside_export
 from ..logic.guide_export_step import points_from_markups_node
 from ..logic.implant_edit import EditPose, PlacementEditError
-from ..logic.workflow_gate import WorkflowGateError
+from ..logic.workflow_gate import WorkflowGateError, is_ai_actor
 
 try:
     import qt  # type: ignore
@@ -28,7 +29,9 @@ except ImportError:
 
 from ..logic.guide_window_step import (GuideBuildContext, GuideWindowStep, GuideWindowStepError,
                                        simulated_window_stop, synthetic_demo_context)
+from .chairside_panel import _sanitize_ui_status_text
 
+_LOGGER = logging.getLogger(__name__)
 _LABEL_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
 
 
@@ -196,11 +199,25 @@ class GuideWindowPanel:
         guide = self.guide_provider()
         if guide is None:
             return None
-        session = guide.session
-        if session.demo_bundle is None or session.layers.mode != "clinician" or session.gate.is_intake_blocked:
+        session = getattr(guide, "session", None)
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        if (
+            session is None
+            or getattr(session, "demo_bundle", None) is None
+            or getattr(layers, "mode", None) != "clinician"
+            or getattr(gate, "is_intake_blocked", None) is not False
+        ):
             raise GuideWindowStepError("Nạp ca và mở chế độ bác sĩ trước khi chỉnh máng")
-        if not session.is_real_case():
+        if is_ai_actor(self._actor(guide)):
+            raise WorkflowGateError("AI/agent hoặc người dùng chưa định danh không được chỉnh cửa sổ hoặc dựng máng")
+        is_real = getattr(session, "is_real_case", None)
+        if not (callable(is_real) and is_real() is True):
+            self._require_window_gate(guide, None)
             return None
+        step_avail = getattr(session, "step_available", None)
+        if callable(step_avail) and step_avail(7) is not True:
+            raise WorkflowGateError("Bước 7 chưa mở khóa — cần duyệt các bước trước.")
         if session.current_real_pose() is None:
             raise GuideWindowStepError("Đặt implant ở Bước 7 trước khi tạo cửa sổ")
         return guide
@@ -217,8 +234,8 @@ class GuideWindowPanel:
             guide._place.setCurrentNode(line)
             guide._place.setPlaceModePersistency(False)
             guide._place.setPlaceModeEnabled(True)
-        except GuideWindowStepError as exc:
-            self._report(str(exc))
+        except (GuideError, GuideWindowStepError, WorkflowGateError) as exc:
+            self._report(_sanitize_ui_status_text(str(exc)))
 
     def _implant(self, guide):
         fdi = int(self.implant_combo.currentData)
@@ -250,29 +267,34 @@ class GuideWindowPanel:
             d = st.add_window(center, x_axis_lps=tooth.distal_lps - tooth.mesial_lps if guide else ctx.window_x_axis_lps,
                               up_axis_lps=ctx.insertion_axis_lps, fdi=tooth.fdi if guide else None,
                               size_mm=[float(sp.value) for sp in self.size_spins] or None)
-        except (GuideError, GuideWindowStepError) as exc:
-            return self._report(f"LỖI: {exc}")
+        except (GuideError, GuideWindowStepError, WorkflowGateError) as exc:
+            return self._report(_sanitize_ui_status_text(f"LỖI: {exc}"))
         self._changed()
         return self._report(f"Đã thêm cửa sổ #{d.window_id}. Xem trước để kiểm tra.")
 
     def on_apply_size(self) -> str:
         st = self._ensure_step()
-        wid = self._selected_id()
-        if wid is None:
-            return self._report("Chưa có cửa sổ")
         try:
+            self._live()
+            wid = self._selected_id()
+            if wid is None:
+                return self._report("Chưa có cửa sổ")
             st.set_size(wid, [float(sp.value) for sp in self.size_spins])
-        except GuideWindowStepError as exc:
-            return self._report(f"LỖI: {exc}")
+        except (GuideError, GuideWindowStepError, WorkflowGateError) as exc:
+            return self._report(_sanitize_ui_status_text(f"LỖI: {exc}"))
         self._changed()
         return self._report(f"Đã đổi kích thước cửa sổ #{wid}")
 
     def on_remove(self) -> str:
         st = self._ensure_step()
-        wid = self._selected_id()
-        if wid is None:
-            return self._report("Chưa có cửa sổ")
-        st.remove_window(wid)
+        try:
+            self._live()
+            wid = self._selected_id()
+            if wid is None:
+                return self._report("Chưa có cửa sổ")
+            st.remove_window(wid)
+        except (GuideError, GuideWindowStepError, WorkflowGateError) as exc:
+            return self._report(_sanitize_ui_status_text(f"LỖI: {exc}"))
         self._changed()
         return self._report(f"Đã xóa cửa sổ #{wid}")
 
@@ -283,8 +305,8 @@ class GuideWindowPanel:
             ctx = self._reference(guide) if guide else self.context_provider()
             implant = self._implant(guide) if guide else (int(self.implant_combo.currentData) if self.widget else 47)
             out = st.auto_generate(ctx, implant_fdi=(implant,), every_x_tooth=int(self.every_spin.value) if self.widget else None)
-        except (GuideError, GuideWindowStepError) as exc:
-            return self._report(f"LỖI: {exc}")
+        except (GuideError, GuideWindowStepError, WorkflowGateError) as exc:
+            return self._report(_sanitize_ui_status_text(f"LỖI: {exc}"))
         self._changed()
         return self._report(f"Tự sinh {len(out)} cửa sổ theo FDI (ESTIMATED, cần bác sĩ kiểm tra)")
 
@@ -328,45 +350,91 @@ class GuideWindowPanel:
         if chairside_export.approval_required(session):
             chairside_export.require_plan_matches_approved(session, plan)
 
-    def _approval_block_reason(self) -> Optional[str]:
+    def _window_edit_block_reason(self) -> Optional[str]:
         guide = self.guide_provider()
+        if guide is None:
+            return None
         session = getattr(guide, "session", None)
         if session is None:
-            return None
-        is_real = getattr(session, "is_real_case", None)
-        if not (callable(is_real) and is_real()):
-            return None
-        if not chairside_export.approval_required(session):
-            return None
+            return "Thiếu phiên làm việc hợp lệ trước khi chỉnh hoặc dựng máng."
         layers = getattr(session, "layers", None)
         gate = getattr(session, "gate", None)
-        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", True):
+        if (
+            getattr(session, "demo_bundle", None) is None
+            or getattr(layers, "mode", None) != "clinician"
+            or getattr(gate, "is_intake_blocked", None) is not False
+        ):
+            return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi chỉnh hoặc dựng máng."
+        if is_ai_actor(self._actor(guide)):
+            return "AI/agent hoặc người dùng chưa định danh không được chỉnh cửa sổ hoặc dựng máng."
+        is_real = getattr(session, "is_real_case", None)
+        if not (callable(is_real) and is_real() is True):
+            return "Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ."
+        step_avail = getattr(session, "step_available", None)
+        if callable(step_avail) and step_avail(7) is not True:
+            return "Bước 7 chưa mở khóa — cần duyệt các bước trước."
+        pose_fn = getattr(session, "current_real_pose", None)
+        if (pose_fn() if callable(pose_fn) else None) is None:
+            return "Đặt implant ở Bước 7 trước khi tạo hoặc chỉnh cửa sổ."
+        return None
+
+    def _approval_block_reason(self) -> Optional[str]:
+        guide = self.guide_provider()
+        if guide is None:
+            return None
+        session = getattr(guide, "session", None)
+        if session is None:
+            return "Thiếu phiên làm việc hợp lệ trước khi chỉnh hoặc dựng máng."
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        if (
+            getattr(session, "demo_bundle", None) is None
+            or getattr(layers, "mode", None) != "clinician"
+            or getattr(gate, "is_intake_blocked", None) is not False
+        ):
             return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi dựng/xuất máng."
-        clinic_approved = getattr(guide, "_clinic_preview_approved", None)
-        if callable(clinic_approved) and not clinic_approved():
-            return "Ca phòng khám chưa duyệt Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
-        can_export = getattr(gate, "can_export_report", None)
-        if not (callable(can_export) and can_export()):
-            return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
+        if is_ai_actor(self._actor(guide)):
+            return "AI/agent hoặc người dùng chưa định danh không được dựng hoặc xuất máng."
+        is_real = getattr(session, "is_real_case", None)
+        if not (callable(is_real) and is_real() is True):
+            if chairside_export.approval_required(session):
+                can_export = getattr(gate, "can_export_report", None)
+                if not (callable(can_export) and can_export() is True):
+                    return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
+            return "Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ trước khi dựng hoặc xuất máng có cửa sổ."
         pose_fn = getattr(session, "current_real_pose", None)
         pose = pose_fn() if callable(pose_fn) else None
         if pose is None:
-            return "Chưa có vị trí implant ở Bước 7 và chốt Bước 8 trước khi dựng hoặc xuất STL."
+            return "Chưa có vị trí implant ở Bước 7 trước khi dựng hoặc xuất STL."
+        if not chairside_export.approval_required(session):
+            return None
+        clinic_approved = getattr(guide, "_clinic_preview_approved", None)
+        if callable(clinic_approved) and clinic_approved() is not True:
+            return "Ca phòng khám chưa duyệt Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
+        can_export = getattr(gate, "can_export_report", None)
+        if not (callable(can_export) and can_export() is True):
+            return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
         try:
             plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
             chairside_export.require_plan_matches_approved(session, plan)
         except WorkflowGateError as exc:
-            return str(exc)
+            return _sanitize_ui_status_text(str(exc))
         return None
 
     def _sync(self) -> Optional[str]:
+        edit_reason = self._window_edit_block_reason()
         reason = self._approval_block_reason()
         busy = self._job is not None
+        can_edit = not busy and edit_reason is None
+        for btn_name in ("mark_btn", "add_btn", "apply_btn", "remove_btn", "auto_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None and hasattr(btn, "setEnabled"):
+                btn.setEnabled(can_edit)
         if self.build_btn is not None:
-            self.build_btn.setEnabled(not busy and reason is None)
+            self.build_btn.setEnabled(can_edit and reason is None)
         if self.export_btn is not None:
-            self.export_btn.setEnabled(not busy and reason is None and self._draft is not None)
-        return reason
+            self.export_btn.setEnabled(can_edit and reason is None and self._draft is not None)
+        return reason or edit_reason
 
     def on_build(self) -> str:
         st = self._ensure_step()
@@ -515,8 +583,8 @@ class GuideWindowPanel:
         if timer is not None:
             try:
                 timer.stop()
-            except Exception:  # noqa: BLE001 - guard against disposed Qt timer
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug("GuideWindowPanel.dispose: stop timer skipped (%s)", type(exc).__name__)
         job, self._job = getattr(self, "_job", None), None
         extra_future = getattr(self, "_future", None)
         if hasattr(self, "_future"):
@@ -527,7 +595,8 @@ class GuideWindowPanel:
                 continue
             try:
                 cancelled = bool(fut.cancel())
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("GuideWindowPanel.dispose: cancel future failed (%s)", type(exc).__name__)
                 cancelled = False
             if temp is not None:
                 is_done = False
@@ -535,35 +604,40 @@ class GuideWindowPanel:
                 if callable(done_fn):
                     try:
                         is_done = bool(done_fn())
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("GuideWindowPanel.dispose: future.done() failed (%s)", type(exc).__name__)
                         is_done = False
                 if cancelled or is_done:
                     try:
                         temp.cleanup()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except OSError as exc:
+                        _LOGGER.debug("GuideWindowPanel.dispose: temp cleanup skipped (%s)", type(exc).__name__)
                     temp = None
                 elif callable(getattr(fut, "add_done_callback", None)):
                     folder = temp
                     temp = None
                     try:
                         fut.add_done_callback(lambda _done, d=folder: d.cleanup())
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("GuideWindowPanel.dispose: add_done_callback failed (%s)", type(exc).__name__)
                         try:
                             folder.cleanup()
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except OSError as cleanup_exc:
+                            _LOGGER.debug(
+                                "GuideWindowPanel.dispose: fallback folder cleanup skipped (%s)",
+                                type(cleanup_exc).__name__,
+                            )
         if temp is not None:
             try:
                 temp.cleanup()
-            except Exception:  # noqa: BLE001
-                pass
+            except OSError as exc:
+                _LOGGER.debug("GuideWindowPanel.dispose: residual temp cleanup skipped (%s)", type(exc).__name__)
         self._discard_preview()
         if self.step is not None:
             try:
                 self.step.invalidate()
-            except Exception:  # noqa: BLE001
-                pass
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                _LOGGER.debug("GuideWindowPanel.dispose: step.invalidate skipped (%s)", type(exc).__name__)
         self._build_plan = None
         self._target = None
         self._temp = None
@@ -574,9 +648,10 @@ class GuideWindowPanel:
 
     def _fail(self, exc):
         self._clear()
-        self._ensure_step().last_error = str(exc)
+        safe_exc = _sanitize_ui_status_text(str(exc))
+        self._ensure_step().last_error = safe_exc
         self._sync()
-        return self._report(f"Không thể tạo máng có cửa sổ: {exc}")
+        return self._report(f"Không thể tạo máng có cửa sổ: {safe_exc}")
 
     def on_export(self) -> str:
         if self._job is not None:

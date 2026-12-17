@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import stat
@@ -222,12 +223,62 @@ def _input_volume(bundle: RealSampleBundle):
     return vol, None
 
 
+def _reject_json_constant(_token: str) -> Any:
+    raise RealSampleError("JSON chứa hằng số không hợp chuẩn (NaN/Infinity).")
+
+
+def _strict_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise RealSampleError("JSON chứa số thực vượt phạm vi hữu hạn.")
+    return val
+
+
+def _reject_duplicate_json_keys(pairs: list) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise RealSampleError("JSON chứa khóa trùng lặp không hợp lệ.")
+        out[key] = val
+    return out
+
+
+def _loads_strict_json(raw: Any, label: str) -> Dict[str, Any]:
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RealSampleError(f"Tệp JSON {label} không phải UTF-8 hợp lệ.") from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise RealSampleError(f"Tệp JSON {label} không hợp lệ.")
+    try:
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_strict_json_float,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except RealSampleError:
+        raise
+    except RecursionError as exc:
+        raise RealSampleError(f"Tệp JSON {label} lồng nhau vượt giới hạn an toàn.") from exc
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise RealSampleError(f"Tệp JSON {label} không hợp lệ.") from exc
+    if not isinstance(parsed, dict):
+        raise RealSampleError(f"Tệp JSON {label} phải là JSON object.")
+    return parsed
+
+
 def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
-    hashes = man["sha256"]
+    hashes = man.get("sha256")
+    if not isinstance(hashes, dict):
+        raise RealSampleError("manifest.json thiếu hoặc sai kiểu trường sha256")
     for name in ("meta.json", "arrays.npz"):
         if hashes.get(name) != _sha256(d / name):
             raise RealSampleError(f"Sai sha256 volume ở {name}")
-    info = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    info = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
     if not info.get("case_id") or not info.get("case_key"):
         raise RealSampleError("Thiếu ID ca")
     return {"case_id": info["case_id"], "case_key": info["case_key"],
@@ -241,7 +292,7 @@ def run_real_segmentation(
     check_cancelled(cancel_requested)
     requested_device = get_configured_device(device)
     bdir = real_bundle_dir(case_key)
-    man = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    man = _loads_strict_json((bdir / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
     identity = _identity(bdir, man)
     bundle = load_real_bundle(bdir)
     if bundle.case_key != case_key or bundle.case_id != identity["case_id"]:
@@ -302,14 +353,18 @@ def save_segmentation(
         stage = Path(tmp)
         np.savez_compressed(stage / "seg.npz", **{f"mask__{k}": np.asarray(v, bool) for k, v in masks.items()})
         bound = dict(meta, mask_sha256=_sha256(stage / "seg.npz"))
-        (stage / "seg_meta.json").write_text(json.dumps(bound, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        (stage / "seg_meta.json").write_text(
+            json.dumps(bound, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
+        man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
         if any(meta.get(k) != v for k, v in _identity(d, man).items()):
             raise RealSampleError("Volume thay đổi trong khi phân đoạn")
         man["seg_input_sha256"] = meta["input_sha256"]
         for name in SEG_FILES:
             man["sha256"][name] = _sha256(stage / name)
-        (stage / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+        (stage / "manifest.json").write_text(
+            json.dumps(man, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+        )
         check_cancelled(cancel_requested)
         publish_order = (*SEG_FILES, "manifest.json")
         backups: Dict[str, Path] = {}
@@ -379,16 +434,13 @@ def load_segmentation(
     d = Path(bundle_dir)
     if not (d / "seg.npz").is_file():
         return None
-    man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    man = _loads_strict_json((d / "manifest.json").read_text(encoding="utf-8"), "manifest.json")
     identity = _identity(d, man)
     payload = {name: (d / name).read_bytes() for name in SEG_FILES}
     for name, data in payload.items():
         if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
             raise RealSampleError(f"Phân đoạn ca thật: sai sha256 ở {name}")
-    try:
-        meta = json.loads(payload["seg_meta.json"])
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise RealSampleError("Siêu dữ liệu phân đoạn (seg_meta.json) không hợp lệ.") from exc
+    meta = _loads_strict_json(payload["seg_meta.json"], "seg_meta.json")
     _model_version(meta)
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
@@ -403,7 +455,17 @@ def load_segmentation(
         raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
     check_cancelled(cancel_requested)
     masks = {}
-    dims = json.loads((d / "meta.json").read_text(encoding="utf-8"))["info"]["dims_kji"]
+    meta_doc = _loads_strict_json((d / "meta.json").read_text(encoding="utf-8"), "meta.json")
+    info_block = meta_doc.get("info")
+    if not isinstance(info_block, dict):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info")
+    dims = info_block.get("dims_kji")
+    if (
+        not isinstance(dims, (list, tuple))
+        or len(dims) != 3
+        or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in dims)
+    ):
+        raise RealSampleError("meta.json thiếu hoặc sai kiểu trường info.dims_kji")
     with np.load(io.BytesIO(payload["seg.npz"]), allow_pickle=False) as npz:
         for name, key in LABEL_TO_MASK_KEY.items():
             field = f"mask__{key}"
@@ -424,4 +486,8 @@ def load_segmentation(
         if not masks or len(masks) != len(npz.files) or (cached is not None and len(masks) != len(cached.labels)):
             raise RealSampleError("Danh sách mask không khớp")
     check_cancelled(cancel_requested)
+    try:
+        json.dumps(meta, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise RealSampleError("Siêu dữ liệu phân đoạn chứa giá trị số không hữu hạn hoặc không hợp chuẩn JSON.") from exc
     return {"masks": masks, "meta": meta}
