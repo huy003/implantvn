@@ -723,6 +723,8 @@ def summarize_mesh_qc(
 
 import math as _math
 import re as _re
+import sys as _sys
+import unicodedata as _unicodedata
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass as _dataclass, fields as _dc_fields
 from typing import Any as _Any, List as _List, Optional as _Optional, Tuple as _Tuple
@@ -730,6 +732,11 @@ from typing import Any as _Any, List as _List, Optional as _Optional, Tuple as _
 _PQC_MAX_ABS_COORD: float = 1e100
 _PQC_MAX_PART_ID_LEN: int = 128
 _PQC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+_PQC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+_PQC_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+_PQC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 
 PRINTABILITY_FAILURE_REASONS = frozenset(
     {
@@ -787,19 +794,62 @@ _PQC_PHI_EMAIL_RE = _re.compile(
 )
 _PQC_PHI_SUBSTR_RE = _re.compile(
     r"(?:"
-    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
-    r"|other[\s_.\-]*patient(?:[\s_.\-]*names?)?"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|birth[\s_.\-]*time|id|birth|comments?|address|telephone))?"
+    r"|other[\s_.\-]*patient(?:[\s_.\-]*(?:names?|ids?))?"
     r"|accession[\s_.\-]*number|accessionnumber"
-    r"|study[\s_.\-]*id|studyid"
-    r"|birth[\s_.\-]*date"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*id|requestedprocedureid"
+    r"|requested[\s_.\-]*procedure[\s_.\-]*description|requestedproceduredescription"
+    r"|scheduled[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|scheduledprocedurestepid"
+    r"|performed[\s_.\-]*procedure[\s_.\-]*step[\s_.\-]*id|performedprocedurestepid"
+    r"|admission[\s_.\-]*id|admissionid"
+    r"|admitting[\s_.\-]*diagnos\w*|admittingdiagnoses"
+    r"|issuer[\s_.\-]*of[\s_.\-]*(?:admission|patient)[\s_.\-]*id|issuerofadmissionid|issuerofpatientid"
+    r"|service[\s_.\-]*episode[\s_.\-]*id|serviceepisodeid"
+    r"|study[\s_.\-]*(?:id|date|time)|studyid|studydate|studytime"
+    r"|series[\s_.\-]*(?:date|time)|seriesdate|seriestime"
+    r"|acquisition[\s_.\-]*(?:date|time)|acquisitiondate|acquisitiontime"
+    r"|content[\s_.\-]*(?:date|time)|contentdate|contenttime"
+    r"|study[\s_.\-]*instance[\s_.\-]*uid|studyinstanceuid"
+    r"|series[\s_.\-]*instance[\s_.\-]*uid|seriesinstanceuid"
+    r"|sop[\s_.\-]*instance[\s_.\-]*uid|sopinstanceuid"
+    r"|frame[\s_.\-]*of[\s_.\-]*reference[\s_.\-]*uid|frameofreferenceuid"
+    r"|institution[\s_.\-]*(?:name|address)|institutionname|institutionaddress"
+    r"|institutional[\s_.\-]*department[\s_.\-]*name|institutionaldepartmentname"
+    r"|referring[\s_.\-]*physician|referringphysician"
+    r"|performing[\s_.\-]*physician|performingphysician"
+    r"|requesting[\s_.\-]*physician|requestingphysician"
+    r"|physicians?[\s_.\-]*of[\s_.\-]*record|physiciansofrecord"
+    r"|name[\s_.\-]*of[\s_.\-]*physicians[\s_.\-]*reading[\s_.\-]*study|nameofphysiciansreadingstudy"
+    r"|operators?[\s_.\-]*name|operatorsname"
+    r"|reviewer[\s_.\-]*name|reviewername"
+    r"|verifying[\s_.\-]*observer|verifyingobserver"
+    r"|person[\s_.\-]*name|personname"
+    r"|station[\s_.\-]*name|stationname"
+    r"|device[\s_.\-]*serial|deviceserial"
+    r"|medical[\s_.\-]*record|medicalrecord"
+    r"|visit[\s_.\-]*comments?|visitcomments"
+    r"|ethnic[\s_.\-]*group|ethnicgroup"
+    r"|occupation"
+    r"|military[\s_.\-]*rank|militaryrank"
+    r"|branch[\s_.\-]*of[\s_.\-]*service|branchofservice"
+    r"|birth[\s_.\-]*(?:date|time)"
     r"|benh[\s_.\-]*nhan"
     r"|ngay[\s_.\-]*sinh"
     r"|ho[\s_.\-]*va[\s_.\-]*ten"
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
-    r"|hounsfield|misch|lekholm|zarb"
+    r"|mat[\s_./\-]*do[\s_./\-]*xuong"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
+    r"|hounsfield|misch|lekholm|zarb|density|cort|trabec|mineral|bmd"
     r")",
     _re.IGNORECASE,
+)
+_PQC_DICOM_TAG_RE = _re.compile(
+    r"(?<![0-9a-fA-F])(?:"
+    r"\(?\s*(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)\s*[,:]\s*[0-9a-fA-F]{4}\s*\)?"
+    r"|(?:0002|0008|0010|0012|0018|0020|0028|0032|0038|0040|0042|0050|0054|0070|0088|0400|3006)[0-9a-fA-F]{4}"
+    r")(?![0-9a-fA-F])"
 )
 _PQC_PHI_PREFIXED_CODE_RE = _re.compile(
     r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s\"'\]\)]|$)"
@@ -810,18 +860,20 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
     r"|(?i:h\.u\.|g\.v\.)"
     r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
+    r"|(?i:[0-9]+[\s_.\-]*h[._\-\s]*u\.?(?:$|[\W_]))"
+    r"|(?i:[0-9]+[\s_.\-]*g[._\-\s]*v\.?(?:$|[\W_]))"
     r"|(?i:(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?-i:(?<![a-z]))(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]+(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading))"
+    r"|(?i:(?:hu|gv)[\s_.\-]*(?:calibrated|cal|val(?:ue)?s?|units?|mean|min|max|std|med(?:ian)?|avg|raw|density|bone|scale|map|score|level|grade|index|threshold|reading)[\s_.\-]*\d+)"
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
 _PQC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
-    r"|[A-Z]{2,}d[\s_.\-]*[1-4](?:$|[\W_])"
-    r"|(?<=[a-z])D[\s_.\-]*[1-4](?:$|[\W_])"
-    r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[\s_.\-]*[1-4](?:$|[\W_])"
+    r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
+    r"|(?<=[a-z])D[1-4](?:$|[\W_])"
+    r"|(?:^|[\W_])[A-Z]{2,}D[1-4](?:$|[\W_])"
 )
 _PQC_FORBIDDEN_TOKENS = frozenset(
     {
@@ -848,60 +900,93 @@ _PQC_FORBIDDEN_TOKENS = frozenset(
 )
 
 
-_PQC_SAFE_ED_PARTICIPLE_NUM_RE = _re.compile(
-    r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)([1-5])(?![A-Za-z0-9])"
+def _pqc_fold_diacritics(text: str) -> str:
+    from ivn.phi_f06_guard import _fold_diacritics_ascii
+
+    return _fold_diacritics_ascii(text.translate(_PQC_MIDDOT_MAP))
+
+
+_PQC_VIETNAMESE_LETTERS = frozenset(
+    "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
 )
 
 
+def _pqc_check_identifier_token(value: str, field_name: str) -> None:
+    """Keep accents for PHI screening and check the folded token's syntax only."""
+    from ivn.fdi_assign import _qc_label_probe
+    from ivn.phi_f06_guard import _PSEUDONYMOUS_ID_RE
+
+    probe = _qc_label_probe(value)
+    if value.isascii():
+        validate_pseudonymous_id(probe, field_name=field_name, max_len=len(probe))
+        return
+    nfc = _unicodedata.normalize("NFC", value)
+    if nfc.isascii() or any(
+        not ch.isascii() and ch.lower() not in _PQC_VIETNAMESE_LETTERS for ch in nfc
+    ):
+        raise PhiF06GuardError("invalid part identifier")
+    validate_clean_identifier(probe, field_name=field_name, max_len=len(probe))
+    token = _re.sub(r"[: ]+", "_", _pqc_fold_diacritics(nfc))
+    if _PSEUDONYMOUS_ID_RE.fullmatch(token) is None:
+        raise PhiF06GuardError("invalid part identifier")
+
+
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
-    """Zero-echo strict pseudonymous ASCII PHI/F06/PII guard for optional part identifier (via canonical phi_f06_guard)."""
-    safe_name = name if (type(name) is str and name.isidentifier()) else "part_id"
+    """Zero-echo PHI/DICOM/F06/PII guard for optional part identifier."""
+    from ivn.fdi_assign import _qc_has_disallowed_label_char, _qc_label_probe
+    from ivn.phi_f06_guard import (
+        _has_forbidden_unicode,
+        _has_non_latin_script_letter,
+    )
+
+    safe_name = name if type(name) is str and name.isidentifier() else "part_id"
     if value is None:
         return None
     if type(value) is not str:
-        raise MeshError(f"{safe_name}: chỉ chấp nhận chuỗi ASCII str thuần hoặc None")
-    if not value or not value.strip() or value != value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
-        raise MeshError(f"{safe_name}: chuỗi rỗng, chứa khoảng trắng thừa hoặc vượt độ dài cho phép")
-    if any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
-        raise MeshError(f"{safe_name}: chỉ chấp nhận ký tự ASCII in được; không lặp lại giá trị")
-    probe_val = _PQC_SAFE_ED_PARTICIPLE_NUM_RE.sub(r"\1_\2", value)
+        raise MeshError(f"{safe_name}: chỉ chấp nhận chuỗi str thuần hoặc None")
+    if not value or value != value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
+        raise MeshError(f"{safe_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    nfkc_raw = _unicodedata.normalize("NFKC", value)
+    if any(
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (value, nfkc_raw)
+    ):
+        raise MeshError(f"{safe_name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
+        raise MeshError(f"{safe_name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
+    dot_norm = value.translate(_PQC_MIDDOT_MAP)
     try:
-        validate_pseudonymous_id(
-            probe_val,
-            field_name=safe_name,
-            max_len=_PQC_MAX_PART_ID_LEN + 8,
-            allow_dot=True,
-        )
+        _pqc_check_identifier_token(value, safe_name)
     except PhiF06GuardError:
-        raise MeshError(f"{safe_name}: bị từ chối bởi cổng PHI/DICOM/F06; không lặp lại giá trị") from None
-
-    if _PQC_PHI_PATH_RE.search(value):
+        raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
+    norm = _unicodedata.normalize("NFKC", dot_norm).translate(_PQC_DASH_MAP)
+    folded = _pqc_fold_diacritics(norm)
+    if _PQC_PHI_PATH_RE.search(norm) or _PQC_PHI_PATH_RE.search(folded):
         raise MeshError(f"{safe_name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
-    for m in _PQC_PHI_EMAIL_RE.finditer(value):
+    for m in _PQC_PHI_EMAIL_RE.finditer(folded):
         dom = m.group("dom")
         if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             raise MeshError(f"{safe_name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
-    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";]+", "", value)
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";:|]+", "", folded)
     if _re.search(r"\d{9,}", compact_digits):
         raise MeshError(f"{safe_name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
-    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", folded)
     camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
     alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
-    stripped_sep = _re.sub(r"[\s_.\-]+", "", value)
+    stripped_sep = _re.sub(r"[\s_.\-]+", "", folded)
     if (
-        _PQC_PHI_SUBSTR_RE.search(value)
+        _PQC_DICOM_TAG_RE.search(folded)
+        or _PQC_PHI_SUBSTR_RE.search(norm)
+        or _PQC_PHI_SUBSTR_RE.search(folded)
         or _PQC_PHI_SUBSTR_RE.search(camel)
         or _PQC_PHI_SUBSTR_RE.search(stripped_sep)
-        or _PQC_PHI_PREFIXED_CODE_RE.search(value)
-        or _PQC_PHI_SEP_UNIT_RE.search(value)
+        or _PQC_PHI_PREFIXED_CODE_RE.search(folded)
+        or _PQC_PHI_SEP_UNIT_RE.search(folded)
         or _PQC_PHI_SEP_UNIT_RE.search(camel)
         or _PQC_PHI_SEP_UNIT_RE.search(alnum)
-        or _PQC_F06_D_GRADE_RE.search(value)
-        or _PQC_F06_D_GRADE_RE.search(camel)
+        or _PQC_F06_D_GRADE_RE.search(_qc_label_probe(folded))
+        or _PQC_F06_D_GRADE_RE.search(_qc_label_probe(camel))
     ):
         raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
@@ -1341,6 +1426,149 @@ def _pqc_count_nested_shell_pairs(
     return n_nested
 
 
+def _pqc_max_edge_ulp_tol(min_edge_thr: float) -> float:
+    return min(1e-7, 1e-3 * min_edge_thr)
+
+
+def _pqc_seg_seg_dist2(
+    p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray
+) -> np.ndarray:
+    """Exact vectorized minimum squared distance between 3D segments [p0,p1] and [q0,q1] (Ericson 5.1.9)."""
+    d1 = p1 - p0
+    d2 = q1 - q0
+    r = p0 - q0
+    a = np.einsum("ij,ij->i", d1, d1)
+    e = np.einsum("ij,ij->i", d2, d2)
+    f = np.einsum("ij,ij->i", d2, r)
+    c = np.einsum("ij,ij->i", d1, r)
+    b = np.einsum("ij,ij->i", d1, d2)
+    denom = a * e - b * b
+
+    a_safe = np.where(a > 1e-30, a, 1.0)
+    e_safe = np.where(e > 1e-30, e, 1.0)
+    non_par = denom > 1e-24 * a * e
+    denom_safe = np.where(non_par, denom, 1.0)
+    s = np.where(non_par, np.clip((b * f - c * e) / denom_safe, 0.0, 1.0), 0.0)
+    t_nom = b * s + f
+    t_lt0 = t_nom < 0.0
+    t_gt1 = t_nom > e
+    t = np.where(t_lt0, 0.0, np.where(t_gt1, 1.0, t_nom / e_safe))
+    s = np.where(t_lt0, np.clip(-c / a_safe, 0.0, 1.0), np.where(t_gt1, np.clip((b - c) / a_safe, 0.0, 1.0), s))
+
+    diff = (p0 + s[:, None] * d1) - (q0 + t[:, None] * d2)
+    return np.einsum("ij,ij->i", diff, diff)
+
+
+def _pqc_count_inter_shell_contacts(
+    v_rel: np.ndarray,
+    f_used: np.ndarray,
+    comp_labels: np.ndarray,
+    n_components: int,
+    contact_tol: float,
+) -> int:
+    """Detect exact geometric point-to-face AND edge-to-edge contacts between distinct components."""
+    if n_components < 2:
+        return 0
+    from ivn.mesh_offset import _point_tri_dist2
+
+    n_v = int(len(v_rel))
+    comp_faces: _List[np.ndarray] = []
+    comp_verts: _List[np.ndarray] = []
+    comp_edges: _List[np.ndarray] = []
+    comp_lo: _List[np.ndarray] = []
+    comp_hi: _List[np.ndarray] = []
+    for cid in range(n_components):
+        fc = f_used[comp_labels == cid]
+        if len(fc) == 0:
+            continue
+        vc_idx = np.unique(fc)
+        vc = v_rel[vc_idx]
+        e_all = np.vstack((fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]))
+        e_min = np.minimum(e_all[:, 0], e_all[:, 1])
+        e_max = np.maximum(e_all[:, 0], e_all[:, 1])
+        _, uniq_idx = np.unique(e_min * (n_v + 1) + e_max, return_index=True)
+        ue_c = np.column_stack((e_min[uniq_idx], e_max[uniq_idx]))
+        comp_faces.append(fc)
+        comp_verts.append(vc)
+        comp_edges.append(ue_c)
+        comp_lo.append(vc.min(axis=0))
+        comp_hi.append(vc.max(axis=0))
+    m = len(comp_faces)
+    if m < 2:
+        return 0
+
+    tol2 = contact_tol * contact_tol
+    contacts = 0
+    chunk = 1024
+    for i in range(m):
+        for j in range(i + 1, m):
+            if bool(np.any(comp_hi[i] + contact_tol < comp_lo[j]) or np.any(comp_hi[j] + contact_tol < comp_lo[i])):
+                continue
+            ov_lo = np.maximum(comp_lo[i], comp_lo[j]) - contact_tol
+            ov_hi = np.minimum(comp_hi[i], comp_hi[j]) + contact_tol
+            found_pair = False
+            # 1. Exact vertex-to-face contacts in both directions
+            for vi_pts, fj_idx in ((comp_verts[i], comp_faces[j]), (comp_verts[j], comp_faces[i])):
+                in_v = np.all((vi_pts >= ov_lo) & (vi_pts <= ov_hi), axis=1)
+                if not bool(np.any(in_v)):
+                    continue
+                pts = vi_pts[in_v]
+                ta, tb, tc = v_rel[fj_idx[:, 0]], v_rel[fj_idx[:, 1]], v_rel[fj_idx[:, 2]]
+                t_lo = np.minimum(np.minimum(ta, tb), tc)
+                t_hi = np.maximum(np.maximum(ta, tb), tc)
+                in_t = np.all((t_hi >= ov_lo) & (t_lo <= ov_hi), axis=1)
+                if not bool(np.any(in_t)):
+                    continue
+                ta, tb, tc = ta[in_t], tb[in_t], tc[in_t]
+                t_lo, t_hi = t_lo[in_t], t_hi[in_t]
+                for p_s in range(0, len(pts), chunk):
+                    pts_c = pts[p_s : p_s + chunk]
+                    cand = np.all(
+                        (pts_c[:, None, :] >= t_lo[None, :, :] - contact_tol)
+                        & (pts_c[:, None, :] <= t_hi[None, :, :] + contact_tol),
+                        axis=2,
+                    )
+                    if bool(np.any(cand)):
+                        qi, ti = np.nonzero(cand)
+                        d2 = _point_tri_dist2(pts_c[qi], ta[ti], tb[ti], tc[ti])
+                        if bool(np.any(d2 <= tol2)):
+                            found_pair = True
+                            break
+                if found_pair:
+                    break
+            # 2. Exact edge-to-edge contacts across AABB-overlapping distinct-shell edges
+            if not found_pair:
+                ei = comp_edges[i]
+                ej = comp_edges[j]
+                pi0, pi1 = v_rel[ei[:, 0]], v_rel[ei[:, 1]]
+                pj0, pj1 = v_rel[ej[:, 0]], v_rel[ej[:, 1]]
+                ei_lo, ei_hi = np.minimum(pi0, pi1), np.maximum(pi0, pi1)
+                ej_lo, ej_hi = np.minimum(pj0, pj1), np.maximum(pj0, pj1)
+                in_ei = np.all((ei_hi >= ov_lo) & (ei_lo <= ov_hi), axis=1)
+                in_ej = np.all((ej_hi >= ov_lo) & (ej_lo <= ov_hi), axis=1)
+                if bool(np.any(in_ei)) and bool(np.any(in_ej)):
+                    pi0, pi1, ei_lo, ei_hi = pi0[in_ei], pi1[in_ei], ei_lo[in_ei], ei_hi[in_ei]
+                    pj0, pj1, ej_lo, ej_hi = pj0[in_ej], pj1[in_ej], ej_lo[in_ej], ej_hi[in_ej]
+                    for e_s in range(0, len(pi0), chunk):
+                        lo_c = ei_lo[e_s : e_s + chunk]
+                        hi_c = ei_hi[e_s : e_s + chunk]
+                        cand_e = np.all(
+                            (hi_c[:, None, :] >= ej_lo[None, :, :] - contact_tol)
+                            & (lo_c[:, None, :] <= ej_hi[None, :, :] + contact_tol),
+                            axis=2,
+                        )
+                        if bool(np.any(cand_e)):
+                            ai, bj = np.nonzero(cand_e)
+                            ai_g = ai + e_s
+                            d2_e = _pqc_seg_seg_dist2(pi0[ai_g], pi1[ai_g], pj0[bj], pj1[bj])
+                            if bool(np.any(d2_e <= tol2)):
+                                found_pair = True
+                                break
+            if found_pair:
+                contacts += 1
+    return contacts
+
+
 def _pqc_weld_coincident_vertices(
     v_rel: np.ndarray,
     f_used: np.ndarray,
@@ -1394,6 +1622,7 @@ def _pqc_expected_reasons(
     n_nested_shell_pairs: int,
     volume_mm3: _Optional[float],
     min_wall_volume_mm3: float,
+    edge_length_ulp_tol_mm: float = 0.0,
 ) -> _Tuple[str, ...]:
     reasons: _List[str] = []
     if n_boundary_edges > max_boundary_edges:
@@ -1406,7 +1635,7 @@ def _pqc_expected_reasons(
         reasons.append("INCONSISTENT_WINDING")
     if check_self_intersections and n_self_intersections is not None and n_self_intersections > max_self_intersections:
         reasons.append("SELF_INTERSECTIONS_EXCEEDED")
-    if min_edge_length_mm_measured < min_edge_length_mm:
+    if min_edge_length_mm_measured + edge_length_ulp_tol_mm < min_edge_length_mm:
         reasons.append("MIN_EDGE_LENGTH_BELOW_THRESHOLD")
     if max_aspect_ratio_measured > max_aspect_ratio:
         reasons.append("MAX_ASPECT_RATIO_EXCEEDED")
@@ -1456,6 +1685,7 @@ class GuidePrintabilityMeshQC:
     status: str
     passed: bool
     failure_reasons: _Tuple[str, ...]
+    edge_length_ulp_tol_mm: float = 0.0
 
     def __post_init__(self) -> None:
         GuidePrintabilityMeshQC.validate(self)
@@ -1553,6 +1783,9 @@ class GuidePrintabilityMeshQC:
         max_si_thr = _pqc_int_scalar(self.max_self_intersections, "max_self_intersections", min_value=0, exact_int=True)
         max_nm_thr = _pqc_int_scalar(self.max_non_manifold_edges, "max_non_manifold_edges", min_value=0, exact_int=True)
         max_bnd_thr = _pqc_int_scalar(self.max_boundary_edges, "max_boundary_edges", min_value=0, exact_int=True)
+        edge_ulp = _pqc_real_scalar(self.edge_length_ulp_tol_mm, "edge_length_ulp_tol_mm", allow_zero=True, exact_float=True)
+        if edge_ulp > _pqc_max_edge_ulp_tol(min_edge_thr):
+            raise MeshError("GuidePrintabilityMeshQC: edge_length_ulp_tol_mm vượt giới hạn ULP hợp lệ")
 
         exp_reasons = _pqc_expected_reasons(
             n_boundary_edges=n_bnd,
@@ -1572,6 +1805,7 @@ class GuidePrintabilityMeshQC:
             n_nested_shell_pairs=n_nest,
             volume_mm3=vol,
             min_wall_volume_mm3=min_vol_thr,
+            edge_length_ulp_tol_mm=edge_ulp,
         )
         exp_passed = len(exp_reasons) == 0
         exp_status = "PASS" if exp_passed else "FAIL"
@@ -1641,6 +1875,54 @@ def evaluate_guide_printability_mesh_qc(
     v_rel = v_used_raw - centroid
     if not np.all(np.isfinite(v_rel)):
         raise MeshError("tọa độ sau dịch tâm không hữu hạn")
+
+    max_coord = max(1.0, float(np.max(np.abs(v_used_raw))))
+    coord_ulp_tol = float(64.0 * _sys.float_info.epsilon * max_coord)
+    weld_tol = min(coord_ulp_tol, 1e-8)
+    edge_ulp_tol = min(coord_ulp_tol, _pqc_max_edge_ulp_tol(min_edge_thr))
+
+    # Canonicalize coincident vertex coordinates (exact / within coordinate ULP tolerance)
+    # BEFORE topological pinch/edge verification so unwelded pinch vertices cannot evade QC.
+    from scipy.spatial import cKDTree
+
+    v_norm_zero = np.where(v_rel == 0.0, 0.0, v_rel)
+    weld_pairs = cKDTree(v_norm_zero).query_pairs(r=weld_tol, output_type="ndarray")
+    if len(weld_pairs) > 0:
+        parent = np.arange(n_referenced, dtype=np.int64)
+
+        def _pqc_find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = int(parent[x])
+            return x
+
+        for a_i, b_i in weld_pairs.tolist():
+            ra, rb = _pqc_find(a_i), _pqc_find(b_i)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+        roots = np.array([_pqc_find(i) for i in range(n_referenced)], dtype=np.int64)
+        uniq_roots, inv_roots = np.unique(roots, return_inverse=True)
+        f_welded = inv_roots[f_used].astype(np.int64, copy=False)
+        if bool(
+            np.any(
+                (f_welded[:, 0] == f_welded[:, 1])
+                | (f_welded[:, 1] == f_welded[:, 2])
+                | (f_welded[:, 0] == f_welded[:, 2])
+            )
+        ):
+            raise MeshError("lưới chứa tam giác suy biến sau khi hợp nhất đỉnh trùng tọa độ")
+        v_welded = np.zeros((len(uniq_roots), 3), dtype=np.float64)
+        counts = np.bincount(inv_roots, minlength=len(uniq_roots)).astype(np.float64)
+        np.add.at(v_welded, inv_roots, v_rel)
+        v_welded /= counts[:, None]
+        v_rel = v_welded
+        f_used = f_welded
+        n_referenced = int(len(v_welded))
+        if n_referenced < 3:
+            raise MeshError("lưới cần ít nhất 3 đỉnh phân biệt sau hợp nhất tọa độ trùng")
 
     from ivn.mesh_ops import _CROSS_ROUNDOFF, _build_edge_table, _face_labels, _pinch_vertices
 
@@ -1780,6 +2062,12 @@ def evaluate_guide_printability_mesh_qc(
             min_value=0,
             max_value=n_faces * (n_faces - 1) // 2,
         )
+        if n_self_intersections == 0 and int(n_components) >= 2:
+            n_contacts = _pqc_count_inter_shell_contacts(
+                v_rel, f_used, comp_labels, int(n_components), weld_tol
+            )
+            if n_contacts > 0:
+                n_self_intersections = min(n_contacts, n_faces * (n_faces - 1) // 2)
     else:
         n_self_intersections = None
 
@@ -1801,6 +2089,7 @@ def evaluate_guide_printability_mesh_qc(
         n_nested_shell_pairs=n_nested_shell_pairs,
         volume_mm3=volume_mm3,
         min_wall_volume_mm3=min_vol_thr,
+        edge_length_ulp_tol_mm=edge_ulp_tol,
     )
     passed = len(reasons) == 0
     return GuidePrintabilityMeshQC(
@@ -1835,4 +2124,5 @@ def evaluate_guide_printability_mesh_qc(
         status="PASS" if passed else "FAIL",
         passed=passed,
         failure_reasons=reasons,
+        edge_length_ulp_tol_mm=edge_ulp_tol,
     )
