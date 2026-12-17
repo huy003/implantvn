@@ -585,7 +585,32 @@ _ARCH_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "C
 _ARCH_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
-_ARCH_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
+_QC_PARTICIPLE_RE = _arch_re.compile(
+    r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
+    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
+    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
+    r"|REPAIRED)([1-5])(?=$|[\W_])"
+)
+
+
+def _qc_label_probe(text: str) -> str:
+    """Split only known participle suffixes for scanning, retaining every other token."""
+    return _QC_PARTICIPLE_RE.sub(r"\1_\2", text)
+
+
+def _qc_has_disallowed_label_char(text: str) -> bool:
+    """Check original characters before compatibility folding can hide their width."""
+    return not text.isascii() and any(
+        0x0250 <= ord(ch) <= 0x02AF
+        or 0x1D00 <= ord(ch) <= 0x1DBF
+        or "SMALL CAPITAL" in _arch_unicodedata.name(ch, "")
+        or _arch_unicodedata.east_asian_width(ch) == "F"
+        or _arch_unicodedata.category(ch) in {"So", "Sk"}
+        for ch in text if not ch.isascii()
+    )
+
+
+_ARCH_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 _ARCH_PHI_MARKER_RE = _arch_re.compile(
     r"(?:"
     r"patient"
@@ -684,7 +709,8 @@ _ARCH_F06_RE = _arch_re.compile(
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
-    r"|do[\s_./-]*xam"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
     r"|cort|trabec|mineral|bmd"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
@@ -730,13 +756,17 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
     if not value or not value.strip() or value != value.strip() or len(value) > _ARCH_REASON_MAX_LEN:
         raise FdiAssignError(f"{field_name}: empty, untrimmed, or exceeds max length")
     nfkc_raw = _arch_unicodedata.normalize("NFKC", value)
-    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
+    if any(
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (value, nfkc_raw)
+    ):
         raise FdiAssignError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
         raise FdiAssignError(f"{field_name}: forbidden non-Latin or homoglyph character (0 echo)")
     dot_norm = value.translate(_ARCH_MIDDOT_MAP)
     try:
-        validate_clean_identifier(dot_norm, field_name=field_name, max_len=_ARCH_REASON_MAX_LEN)
+        probe = _qc_label_probe(dot_norm)
+        validate_clean_identifier(probe, field_name=field_name, max_len=len(probe))
     except PhiF06GuardError:
         raise FdiAssignError(f"{field_name}: rejected by canonical PHI/DICOM/F06 guard (0 echo)") from None
     norm = _arch_unicodedata.normalize("NFKC", dot_norm).translate(_ARCH_DASH_MAP)
@@ -749,7 +779,7 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
     for cand in (norm, split_norm, folded, split_folded):
         if _ARCH_PHI_MARKER_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
-        if _ARCH_F06_RE.search(cand):
+        if _ARCH_F06_RE.search(_qc_label_probe(cand)):
             raise FdiAssignError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
     for cand in (norm, split_norm, folded):
         if _ARCH_PHI_PATH_RE.search(cand):

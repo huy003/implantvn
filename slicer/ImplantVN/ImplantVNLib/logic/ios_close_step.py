@@ -507,6 +507,7 @@ from ivn.mesh_decimate import (
 from ivn.mesh_qc import (
     PRINTABILITY_FAILURE_REASONS,
     GuidePrintabilityMeshQC,
+    _pqc_check_identifier_token,
 )
 
 _QC_MAX_ABS_VAL: float = 1e100
@@ -519,7 +520,7 @@ _QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"
 _QC_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
-_QC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
+_QC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 
 _QC_PHI_PATH_RE = _re.compile(r"(?:[/\\]|(?<!\w)[A-Za-z]:|[~])", _re.IGNORECASE)
 _QC_PHI_EMAIL_RE = _re.compile(
@@ -573,7 +574,8 @@ _QC_PHI_SUBSTR_RE = _re.compile(
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
     r"|mat[\s_./\-]*do[\s_./\-]*xuong"
-    r"|do[\s_./\-]*xam"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
     r"|hounsfield|misch|lekholm|zarb|density|cort|trabec|mineral|bmd"
     r")",
     _re.IGNORECASE,
@@ -602,20 +604,11 @@ _QC_PHI_SEP_UNIT_RE = _re.compile(
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
-_QC_CLEAN_PARTICIPLE_D_RE = _re.compile(
-    r"(?<![A-Za-z0-9])(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?=$|[\W_])"
-)
 _QC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
     r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
     r"|(?<=[a-z])D[1-4](?:$|[\W_])"
-    r"|(?:^|[\W_])(?!(?:GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[1-4](?:$|[\W_])"
+    r"|(?:^|[\W_])[A-Z]{2,}D[1-4](?:$|[\W_])"
 )
 _QC_FORBIDDEN_TOKENS = frozenset(
     {
@@ -655,28 +648,30 @@ def _qc_fold_diacritics(text: str) -> str:
 def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
     """Independent zero-echo PHI/DICOM/F06/PII guard on part_id."""
     import unicodedata as _ud
+    from ivn.fdi_assign import _qc_has_disallowed_label_char, _qc_label_probe
     from ivn.phi_f06_guard import (
         PhiF06GuardError,
         _has_forbidden_unicode,
         _has_non_latin_script_letter,
-        validate_clean_identifier,
     )
 
     if value is None:
         return None
     if type(value) is not str:
         raise MeshPrintQCError(f"{name}: chỉ chấp nhận chuỗi str thuần hoặc None")
-    if not value or not value.strip() or len(value) > _QC_MAX_PART_ID_LEN:
+    if not value or value != value.strip() or len(value) > _QC_MAX_PART_ID_LEN:
         raise MeshPrintQCError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
     nfkc_raw = _ud.normalize("NFKC", value)
-    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
+    if any(
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (value, nfkc_raw)
+    ):
         raise MeshPrintQCError(f"{name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
         raise MeshPrintQCError(f"{name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
     dot_norm = value.translate(_QC_MIDDOT_MAP)
-    guard_probe = _QC_CLEAN_PARTICIPLE_D_RE.sub("CLEANPART", dot_norm.strip())
     try:
-        validate_clean_identifier(guard_probe, field_name=name, max_len=_QC_MAX_PART_ID_LEN)
+        _pqc_check_identifier_token(value, name)
     except PhiF06GuardError:
         raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
     norm = _ud.normalize("NFKC", dot_norm).translate(_QC_DASH_MAP)
@@ -705,8 +700,8 @@ def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
         or _QC_PHI_SEP_UNIT_RE.search(folded)
         or _QC_PHI_SEP_UNIT_RE.search(camel)
         or _QC_PHI_SEP_UNIT_RE.search(alnum)
-        or _QC_F06_D_GRADE_RE.search(folded)
-        or _QC_F06_D_GRADE_RE.search(camel)
+        or _QC_F06_D_GRADE_RE.search(_qc_label_probe(folded))
+        or _QC_F06_D_GRADE_RE.search(_qc_label_probe(camel))
     ):
         raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}

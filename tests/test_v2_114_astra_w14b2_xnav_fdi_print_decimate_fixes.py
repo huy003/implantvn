@@ -355,6 +355,13 @@ def test_02_p1_4_dicom_json_element_object_blocked_zero_echo() -> None:
         "CAD_2",
         "SITE_ID_4",
         "huấn_luyện_mô_hình",
+        "Hàm dưới: răng 46",
+        "độ_nghiêng_30",
+        "Hàm trên: răng 16",
+        "Ha\u0300m tre\u0302n: ra\u0306ng 16",
+        "GUIDED2",
+        "CLOSED5",
+        "guide_GUIDED2_A",
         "thu_nghiem_1",
         "guide_lower_36",
     ],
@@ -929,12 +936,44 @@ def test_13_review_graph_immutable_and_real_bundles_fast() -> None:
         ("PersonName-QA", "PersonName"),
         ("AdmittingDiagnoses-Q7", "AdmittingDiagnoses"),
         ("VisitComments-OK", "VisitComments"),
+        # AUDIT-V2114R P1-2R, including mixed clean/forbidden tokens.
+        ("\u1d18atientName-Q7", "Q7"),
+        ("\u029c\u1d1c_850", "850"),
+        ("\u1d05\u1d0f\u0299_1990", "1990"),
+        ("\u1d0d\u0280\u0274_8899", "8899"),
+        ("\u1d04\u1d04\u1d04\u1d05_1234", "1234"),
+        ("QA_\u0250_8899", "8899"),
+        ("QA_\u02af_8899", "8899"),
+        ("QA_\u1d00_8899", "8899"),
+        ("QA_\u1dbf_8899", "8899"),
+        ("QA_\ua730_8899", "8899"),
+        ("GUIDE_😀", "😀"),
+        ("ＡＢＣ", "ＡＢＣ"),
+        ("Hàm_ＡＢＣ", "ＡＢＣ"),
+        ("Hàm_４６", "４６"),
+        ("Hàm dưới: răng 46😀", "😀"),
+        ("GUIDED2_🏽", "🏽"),
+        ("GUIDED2_🇻🇳", "🇻🇳"),
+        ("độ_nghiêng_30_sitehu", "sitehu"),
+        ("850 H=U", "850"),
+        ("H=U_850", "850"),
+        ("D=2", "D=2"),
+        ("G=V_850", "850"),
+        ("giá trị xám 850", "850"),
+        ("chỉ số xám 850", "850"),
+        ("sitehu", "sitehu"),
+        ("sitehu_850", "850"),
+        ("GUIDED2_sitehu", "sitehu"),
+        ("GUIDED2_D=2", "D=2"),
+        ("GUIDED2_PatientName-Q7", "Q7"),
+        ("XGUIDED2", "XGUIDED2"),
+        *((f"d{grade}bone", f"d{grade}bone") for grade in range(1, 6)),
         # Additional DICOM 8-hex groups
         ("00020010", "00020010"),
         ("30060020", "30060020"),
     ],
 )
-def test_14_r2_p1_1_homoglyphs_me_mc_raw_f06_and_ps315_blocked_zero_echo_all_5(payload: str, secret: str) -> None:
+def test_14_r2_r3_homoglyphs_me_mc_raw_f06_and_ps315_blocked_zero_echo_all_5(payload: str, secret: str) -> None:
     for xpayload in (
         _make_valid_xnav_dict(extra={"nested": {"val": payload}}),
         _make_valid_xnav_dict(extra={"nested": {payload: "clean"}}),
@@ -1089,3 +1128,94 @@ def test_18_r2_p2_1_contradictory_surgical_clinical_approval_flags_and_double_ne
     s = fdi_and_xnav_integrity_summary(xnav_qc=qc)
     assert s["overall_status"] == "FAIL" and s["passed"] is False
     assert s["review_status"] == "draft_ai" and s["requires_doctor_confirmation"] is True
+
+
+@pytest.mark.parametrize("key,format_name", [
+    ("transform", "flat"), ("implantTransform", "rows"), ("pose_4x4", "flat"),
+    ("transform", "pb"), ("other", "pb"), ("other", "rows"),
+    ("transforms", "pb"), ("poses", "rows"), ("transforms", "flat"),
+])
+def test_r3_every_implant_transform_binds_endpoints_and_axis(key: str, format_name: str) -> None:
+    def encode(matrix: np.ndarray) -> Any:
+        if format_name == "rows":
+            return matrix.tolist()
+        flat = matrix.ravel().tolist()
+        if format_name == "pb":
+            return {"row": 4, "col": 4, "data": flat, "units": "mm"}
+        return flat
+
+    for seed in (None, 114):
+        matrix = np.eye(4)
+        if seed is not None:
+            matrix[:3, :3], matrix[:3, 3] = _random_se3_1000mm(seed)
+        origin, axis = matrix[:3, 3], matrix[:3, 2]
+        valid = _make_valid_xnav_dict()
+        imp = valid["implants"][0]
+        del imp["matrix_4x4"]
+        imp.update({key: encode(matrix), "platform_lps": origin.tolist(), "apex_lps": (origin + 10 * axis).tolist()})
+        qc = verify_xnav_case_export_integrity(valid, **_XNAV_KW)
+        assert qc.status == "PASS" and qc.n_transforms_checked == 1
+
+        translated = matrix.copy()
+        translated[0, 3] += 100
+        for mutation in (
+            {"apex_lps": (origin - 10 * axis).tolist()},
+            {key: encode(translated)},
+            {"axis_lps": (-axis).tolist(), "apex_lps": None},
+            {key: encode(translated), "platform_lps": None},
+            {"matrix_4x4": matrix.tolist(), key: encode(translated)},
+        ):
+            bad = copy.deepcopy(valid)
+            bad["implants"][0].update(mutation)
+            qc = verify_xnav_case_export_integrity(bad, **_XNAV_KW)
+            assert qc.status == "FAIL" and "implant_geometry_frame_inconsistent" in qc.failure_reasons
+            assert fdi_and_xnav_integrity_summary(xnav_qc=qc)["overall_status"] == "FAIL"
+
+
+def test_r3_conflicting_implant_roll_even_without_endpoints_and_bare_frame() -> None:
+    payload = _make_valid_xnav_dict(matrix_4x4=np.eye(4).tolist())
+    imp = payload["implants"][0]
+    imp["transform"] = np.eye(4).tolist()
+    qc = verify_xnav_case_export_integrity(payload, **_XNAV_KW)
+    assert qc.status == "PASS" and qc.n_transforms_checked == 2
+    imp["transform"] = np.diag([-1.0, -1.0, 1.0, 1.0]).tolist()
+    qc = verify_xnav_case_export_integrity(payload, **_XNAV_KW)
+    assert qc.status == "FAIL" and "implant_geometry_frame_inconsistent" in qc.failure_reasons
+    for frame in ("LPS", "CBCT_LPS", "RAS"):
+        qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"frame": frame}), **_XNAV_KW)
+        if frame == "RAS":
+            assert qc.status == "FAIL" and "invalid_coordinate_frame_or_unit" in qc.failure_reasons
+            assert fdi_and_xnav_integrity_summary(xnav_qc=qc)["overall_status"] == "FAIL"
+        else:
+            assert qc.status == "PASS"
+
+
+def test_r3_navident_frame_description_is_scoped_and_guided_id_roundtrips(tmp_path: Path) -> None:
+    from ivn import xnav_case_export as xnav
+
+    files = xnav.export_xnav_research(
+        tmp_path / "package", case_id="GUIDED2", implant_id="GUIDED2", site_fdi=46,
+        volume=np.ones((4, 4, 4), dtype=np.int16), platform_lps=(1.0, 2.0, 3.0),
+        axis_lps=(0.0, 0.0, -1.0), diameter_mm=4.0, length_mm=10.0,
+    )
+    assert xnav.verify_xnav_research_package(tmp_path / "package")["passed"]
+    payload = json.loads(files[xnav.XNAV_JSON_NAME].read_text(encoding="utf-8"))
+    assert verify_xnav_case_export_integrity(payload, **_XNAV_KW).status == "PASS"
+    description = payload["navident_research"]["frame"]
+    payload["navident_research"]["frame"] = "RAS"
+    for bad in (payload, _make_valid_xnav_dict(extra={"frame": description})):
+        qc = verify_xnav_case_export_integrity(bad, **_XNAV_KW)
+        assert qc.status == "FAIL" and "invalid_coordinate_frame_or_unit" in qc.failure_reasons
+
+
+@pytest.mark.parametrize("part_id", ["Hàm_ç", "Hàm_ñ", "Hàm_ä", "Hàm_@46"])
+def test_r3_vietnamese_labels_do_not_exempt_arbitrary_unicode_part_ids(part_id: str) -> None:
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    with pytest.raises(MeshError) as exc:
+        evaluate_guide_printability_mesh_qc(
+            v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=part_id
+        )
+    assert part_id not in str(exc.value)
+    with pytest.raises(MeshPrintQCError) as summary_exc:
+        print_and_decimation_qc_summary(part_id=part_id)
+    assert part_id not in str(summary_exc.value)

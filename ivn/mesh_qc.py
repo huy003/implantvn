@@ -736,7 +736,7 @@ _PQC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn
 _PQC_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
-_PQC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
+_PQC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 
 PRINTABILITY_FAILURE_REASONS = frozenset(
     {
@@ -839,7 +839,8 @@ _PQC_PHI_SUBSTR_RE = _re.compile(
     r"|(?:^|[\W_])ho[\s_.\-]+ten"
     r"|hovaten|hoten"
     r"|mat[\s_./\-]*do[\s_./\-]*xuong"
-    r"|do[\s_./\-]*xam"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
     r"|hounsfield|misch|lekholm|zarb|density|cort|trabec|mineral|bmd"
     r")",
     _re.IGNORECASE,
@@ -868,20 +869,11 @@ _PQC_PHI_SEP_UNIT_RE = _re.compile(
     r"|(?:HU|GV)(?=\d|[:=_\-.]|$)"
     r"|(?<=[A-Z]{2})(?:hu|gv)(?=\d|[:=_\-.]|$)"
 )
-_PQC_CLEAN_PARTICIPLE_D_RE = _re.compile(
-    r"(?<![A-Za-z0-9])(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)([1-5])(?=$|[\W_])"
-)
 _PQC_F06_D_GRADE_RE = _re.compile(
     r"(?i:(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_]))"
     r"|[A-Z]{2,}d[1-4](?:$|[\W_])"
     r"|(?<=[a-z])D[1-4](?:$|[\W_])"
-    r"|(?:^|[\W_])(?!(GUIDED|FIXED|CLOSED|MERGED|ALIGNED|PLANNED|PRINTED|SCANNED|TRIMMED"
-    r"|FILLED|CROPPED|SHAPED|SIGNED|CHECKED|VERIFIED|APPROVED|LOCKED|SAVED|LOADED|MIXED"
-    r"|TILED|FUSED|SCALED|CURVED|ANGLED|STEPPED|CAPPED|BORDERED|CEMENTED|MILLED|EXTRUDED"
-    r"|REPAIRED)[1-4](?:$|[\W_]))[A-Z]{2,}D[1-4](?:$|[\W_])"
+    r"|(?:^|[\W_])[A-Z]{2,}D[1-4](?:$|[\W_])"
 )
 _PQC_FORBIDDEN_TOKENS = frozenset(
     {
@@ -914,8 +906,34 @@ def _pqc_fold_diacritics(text: str) -> str:
     return _fold_diacritics_ascii(text.translate(_PQC_MIDDOT_MAP))
 
 
+_PQC_VIETNAMESE_LETTERS = frozenset(
+    "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
+)
+
+
+def _pqc_check_identifier_token(value: str, field_name: str) -> None:
+    """Keep accents for PHI screening and check the folded token's syntax only."""
+    from ivn.fdi_assign import _qc_label_probe
+    from ivn.phi_f06_guard import _PSEUDONYMOUS_ID_RE
+
+    probe = _qc_label_probe(value)
+    if value.isascii():
+        validate_pseudonymous_id(probe, field_name=field_name, max_len=len(probe))
+        return
+    nfc = _unicodedata.normalize("NFC", value)
+    if nfc.isascii() or any(
+        not ch.isascii() and ch.lower() not in _PQC_VIETNAMESE_LETTERS for ch in nfc
+    ):
+        raise PhiF06GuardError("invalid part identifier")
+    validate_clean_identifier(probe, field_name=field_name, max_len=len(probe))
+    token = _re.sub(r"[: ]+", "_", _pqc_fold_diacritics(nfc))
+    if _PSEUDONYMOUS_ID_RE.fullmatch(token) is None:
+        raise PhiF06GuardError("invalid part identifier")
+
+
 def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     """Zero-echo PHI/DICOM/F06/PII guard for optional part identifier."""
+    from ivn.fdi_assign import _qc_has_disallowed_label_char, _qc_label_probe
     from ivn.phi_f06_guard import (
         _has_forbidden_unicode,
         _has_non_latin_script_letter,
@@ -929,18 +947,16 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     if not value or value != value.strip() or len(value) > _PQC_MAX_PART_ID_LEN:
         raise MeshError(f"{safe_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
     nfkc_raw = _unicodedata.normalize("NFKC", value)
-    if _has_forbidden_unicode(value) or _has_forbidden_unicode(nfkc_raw):
+    if any(
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (value, nfkc_raw)
+    ):
         raise MeshError(f"{safe_name}: chứa ký tự điều khiển hoặc Unicode ẩn bị cấm; không lặp lại giá trị")
     if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc_raw):
         raise MeshError(f"{safe_name}: chứa ký tự không thuộc bảng chữ Latin/homoglyph bị cấm; không lặp lại giá trị")
     dot_norm = value.translate(_PQC_MIDDOT_MAP)
-    guard_probe = _PQC_CLEAN_PARTICIPLE_D_RE.sub(r"\1_\2", dot_norm)
     try:
-        # Keep strict pseudonymous IDs for ASCII and screen Vietnamese technical labels in full.
-        if value.isascii():
-            validate_pseudonymous_id(guard_probe, field_name=safe_name, max_len=_PQC_MAX_PART_ID_LEN + 8)
-        else:
-            validate_clean_identifier(guard_probe, field_name=safe_name, max_len=_PQC_MAX_PART_ID_LEN + 8)
+        _pqc_check_identifier_token(value, safe_name)
     except PhiF06GuardError:
         raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị") from None
     norm = _unicodedata.normalize("NFKC", dot_norm).translate(_PQC_DASH_MAP)
@@ -969,8 +985,8 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
         or _PQC_PHI_SEP_UNIT_RE.search(folded)
         or _PQC_PHI_SEP_UNIT_RE.search(camel)
         or _PQC_PHI_SEP_UNIT_RE.search(alnum)
-        or _PQC_F06_D_GRADE_RE.search(folded)
-        or _PQC_F06_D_GRADE_RE.search(camel)
+        or _PQC_F06_D_GRADE_RE.search(_qc_label_probe(folded))
+        or _PQC_F06_D_GRADE_RE.search(_qc_label_probe(camel))
     ):
         raise MeshError(f"{safe_name}: từ chối nhãn nghi là PHI/DICOM hoặc mật độ xương F06; không lặp lại giá trị")
     tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}

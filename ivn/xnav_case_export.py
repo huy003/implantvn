@@ -47,6 +47,10 @@ IMAGE_POSITION_ASSUMPTION_TEXT = (
     "tương đương hệ tọa độ BSP <-> CBCT_LPS chưa giải mã và chưa hiệu chuẩn thiết bị đích."
 )
 _XNAV_PRESET_PROVENANCE = {"preset_id": "nav_export_research", "preset_source": "ivn_assumption"}
+# nav_export.navident_research_dict writes a formula here, not a coordinate system.
+_NAVIDENT_FRAME_DESCRIPTION = (
+    "A·M (A = inversevolumetransform, mặc định đơn vị = giả định; M không cộng imageposition)"
+)
 _XNAV_FULL_RESEARCH_MARKER_KEYS = (
     "frame_status",
     "image_position_mm",
@@ -98,10 +102,13 @@ def _xnav_has_symlink_in_chain(path: Path) -> bool:
 
 
 def _xnav_require_clean_id(value: Any, field_name: str) -> str:
-    if type(value) is not str or not value or not value.strip() or value != value.strip():
+    from ivn.fdi_assign import _qc_label_probe
+
+    if type(value) is not str or not value or len(value) > 128 or value != value.strip():
         raise N.NavExportError(f"{field_name} không hợp lệ (cần chuỗi định danh sạch, 0 echo)")
     try:
-        validate_pseudonymous_id(value, field_name=field_name, max_len=128, allow_dot=True)
+        probe = _qc_label_probe(value)
+        validate_pseudonymous_id(probe, field_name=field_name, max_len=len(probe), allow_dot=True)
     except PhiF06GuardError:
         raise N.NavExportError(f"{field_name} bị từ chối bởi cổng PHI/F06 (0 echo)") from None
     if _xnav_text_has_phi_or_f06(value, key_hint=field_name, is_key=False) is not None:
@@ -796,7 +803,7 @@ _XNAV_QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co",
 _XNAV_QC_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
-_XNAV_QC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB)}
+_XNAV_QC_MIDDOT_MAP = {cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x30FB, ord("="))}
 _XNAV_QC_ALLOWED_DICOM_KEYS = frozenset(
     {
         "image_position_patient_mm",
@@ -916,7 +923,8 @@ _XNAV_QC_F06_RE = _xnav_re.compile(
     r"hounsfield"
     r"|density"
     r"|mat[\s_./-]*do[\s_./-]*xuong"
-    r"|do[\s_./-]*xam"
+    r"|(?:do|gia[\s_./-]*tri|chi[\s_./-]*so)[\s_./-]*xam"
+    r"|site[\s_./-]*hu(?![a-z])|d[\s_./-]*[1-5][\s_./-]*bone"
     r"|cort|trabec|mineral|bmd"
     r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
@@ -1058,6 +1066,7 @@ _XNAV_QC_COORD_SYS_KEYS = frozenset(
         "coordinate_system",
         "coord_system",
         "coordsys",
+        "frame",
         "coordinate_frame",
         "spatial_frame",
         "reference_frame",
@@ -1246,6 +1255,9 @@ def _xnav_is_bad_frame_unit_kv(kc: str, val: Any) -> bool:
         return False
     if kc in _XNAV_QC_UNIT_KEYS:
         return type(val) is not str or val != "mm"
+    # A structured frame may itself carry geometry. Only a string declares the convention.
+    if kc == "frame" and type(val) is not str:
+        return False
     if kc in _XNAV_QC_COORD_SYS_KEYS or kc.endswith(("_coordinate_system", "_coord_system")):
         return type(val) is not str or val not in ("CBCT_LPS", "LPS")
     if kc == "handedness" or kc.endswith("_handedness"):
@@ -1323,6 +1335,7 @@ def _xnav_label_has_forbidden_clinical(norm_lbl: str) -> bool:
 
 def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_key: bool = False) -> Optional[str]:
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+    from ivn.fdi_assign import _qc_has_disallowed_label_char, _qc_label_probe
     from ivn.phi_f06_guard import (
         _has_forbidden_unicode,
         _has_non_latin_script_letter,
@@ -1332,7 +1345,10 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
         return "invalid_string_type"
 
     nfkc_raw = _xnav_unicodedata.normalize("NFKC", text)
-    if _has_forbidden_unicode(text) or _has_forbidden_unicode(nfkc_raw):
+    if any(
+        _has_forbidden_unicode(variant) or _qc_has_disallowed_label_char(variant)
+        for variant in (text, nfkc_raw)
+    ):
         return "control_or_invisible_char"
     if _has_non_latin_script_letter(text) or _has_non_latin_script_letter(nfkc_raw):
         return "homoglyph_or_non_latin_char"
@@ -1364,11 +1380,14 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
         else:
             probe_text = stripped_text
 
+    if len(probe_text) > 4096:
+        return "invalid_identifier_length"
+    probe_text = _qc_label_probe(probe_text)
     try:
         validate_clean_identifier(
             probe_text,
             field_name="xnav_key" if is_key else "xnav_val",
-            max_len=4096,
+            max_len=len(probe_text),
         )
     except PhiF06GuardError:
         return "canonical_phi_f06_guard"
@@ -1378,12 +1397,12 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
         return None
 
     dot_norm = text.translate(_XNAV_QC_MIDDOT_MAP)
-    if dot_norm.strip():
+    if dot_norm != text and dot_norm.strip():
         try:
             validate_clean_identifier(
-                dot_norm.strip(),
+                _qc_label_probe(dot_norm.strip()),
                 field_name="field",
-                max_len=max(128, len(dot_norm)),
+                max_len=len(probe_text),
                 allow_iso_utc=False,
             )
         except PhiF06GuardError:
@@ -1403,7 +1422,7 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
     for cand in (norm, split_norm, folded, split_folded):
         if _XNAV_QC_PHI_MARKER_RE.search(cand):
             return "patient_phi_marker"
-        if _XNAV_QC_F06_RE.search(cand):
+        if _XNAV_QC_F06_RE.search(_qc_label_probe(cand)):
             return "f06_quantitative_density"
     for cand in (norm, split_norm, folded):
         if _XNAV_QC_PHI_PATH_RE.search(cand):
@@ -1901,13 +1920,17 @@ def verify_xnav_case_export_integrity(
     # 10**400 / 1e200 rejection, matrix discovery, and zero-PHI / zero-F06 scan (0 echo).
     active_ids: _XNavSet[int] = set()
     matrices: _XNavList[Tuple[str, np.ndarray]] = []
+    # Reuse the exact matrices discovered by the tree audit, including PB and unnamed rows.
+    single_matrices: Dict[int, np.ndarray] = {}
     pb_frame_unit_bad = False
     node_count = 0
     max_depth_seen = 0
 
     def _record_matrices(depth: int, raw_mat: Any, *, allow_list: bool = False) -> None:
-        for mat in _xnav_extract_matrices(raw_mat, f"transform@depth{depth}", allow_list=allow_list):
-            matrices.append((f"depth{depth}", mat))
+        parsed = _xnav_extract_matrices(raw_mat, f"transform@depth{depth}", allow_list=allow_list)
+        matrices.extend((f"depth{depth}", mat) for mat in parsed)
+        if len(parsed) == 1:
+            single_matrices[id(raw_mat)] = parsed[0]
 
     def _walk(
         node: Any,
@@ -1951,7 +1974,7 @@ def verify_xnav_case_export_integrity(
                 raise N.NavExportError(f"circular reference detected at depth {depth}")
             active_ids.add(oid)
             try:
-                # Validate keys & detect DICOM JSON elements BEFORE matrix extraction (zero-echo privacy first).
+                # Check key types before dispatch. The package scan handles DICOM JSON.
                 for k in node.keys():
                     if type(k) is not str:
                         raise N.NavExportError(f"dict keys must be exact plain str at depth {depth} (0 echo)")
@@ -1960,11 +1983,15 @@ def verify_xnav_case_export_integrity(
                     _record_matrices(depth, node, allow_list=False)
                 for k, v in node.items():
                     kc = _xnav_canon_key(k)
-                    if _xnav_is_bad_frame_unit_kv(kc, v):
+                    is_frame_description = (
+                        depth == 1 and key_hint == "navident_research" and k == "frame"
+                        and type(v) is str and v == _NAVIDENT_FRAME_DESCRIPTION
+                    )
+                    if not is_frame_description and _xnav_is_bad_frame_unit_kv(kc, v):
                         pb_frame_unit_bad = True
                     child_numeric = numeric_ctx or _xnav_is_numeric_key(k)
                     child_mat_recorded = False
-                    if _xnav_is_matrix_key(k):
+                    if _xnav_is_matrix_key(k) and not (kc in _XNAV_QC_COORD_SYS_KEYS and type(v) is str):
                         if v is None and kc in _XNAV_QC_NULLABLE_MATRIX_KEYS:
                             child_mat_recorded = True
                         else:
@@ -2157,23 +2184,38 @@ def verify_xnav_case_export_integrity(
             if "missing_implant_diameter" not in reasons:
                 reasons.append("missing_implant_diameter")
 
-        # Enforce declared endpoint / axis / matrix_4x4 geometric consistency whenever present.
+        # Bind each direct, singular implant pose to the same endpoints. Multi-pose lists
+        # remain independent transforms, checked for rigidity by the global audit.
         geom_frame_bad = False
+        has_imp_tf = False
+        poses: _XNavList[np.ndarray] = []
         imp_canon_vals: Dict[str, Any] = {}
         for ik, iv in imp.items():
+            if iv is None:
+                continue
             ikc = _xnav_canon_key(ik)
             if ikc in ("matrix_4x4", "platform_lps", "apex_lps", "axis_lps"):
-                if ikc in imp_canon_vals and imp_canon_vals[ikc] is not None and iv is not None:
+                if ikc in imp_canon_vals:
                     geom_frame_bad = True
-                elif iv is not None:
-                    imp_canon_vals[ikc] = iv
-
-        imp_m4: Optional[np.ndarray] = None
-        if "matrix_4x4" in imp_canon_vals:
-            imp_m4 = _xnav_extract_matrix(imp_canon_vals["matrix_4x4"], f"implants[{idx}].matrix_4x4")
-            if imp_m4.shape != (4, 4):
+                imp_canon_vals[ikc] = iv
+            if not (_xnav_is_matrix_key(ik) or _xnav_is_pb_matrix_dict(iv) or _xnav_looks_like_rigid_2d_matrix(iv)):
+                continue
+            mat = single_matrices.get(id(iv))
+            if mat is None and _xnav_is_plural_matrix_key(ik):
+                if type(iv) in (list, tuple) and iv:
+                    has_imp_tf = True
+                continue
+            if mat is None:
+                continue
+            has_imp_tf = True
+            if mat.shape == (4, 4):
+                poses.append(mat)
+            elif ikc.endswith("_4x4"):
                 geom_frame_bad = True
-                imp_m4 = None
+
+        # Compare all columns (including roll) even when no endpoint is supplied.
+        if len(poses) > 1 and np.any(np.ptp(np.stack(poses), axis=0) > 1e-4):
+            geom_frame_bad = True
 
         def _parse_vec3_opt(field_key: str) -> Optional[np.ndarray]:
             nonlocal geom_frame_bad
@@ -2209,7 +2251,14 @@ def verify_xnav_case_export_integrity(
                         geom_frame_bad = True
                     if imp_len is not None and float(np.max(np.abs((plat_vec + imp_len * axis_vec) - apex_vec))) > 1e-4:
                         geom_frame_bad = True
-        if imp_m4 is not None:
+        # Without endpoint data only the global rigidity checks and pose agreement apply.
+        has_geometry = plat_vec is not None or apex_vec is not None or axis_vec is not None
+        for imp_m4 in poses if has_geometry else ():
+            try:
+                frames.assert_rigid(imp_m4, name="implant pose", tol=min(1e-3, max(1e-9, max_ortho_req)))
+            except frames.FrameError:
+                geom_frame_bad = True
+                continue
             if plat_vec is not None and float(np.max(np.abs(imp_m4[:3, 3] - plat_vec))) > 1e-4:
                 geom_frame_bad = True
             if axis_vec is not None and float(np.max(np.abs(imp_m4[:3, 2] - axis_vec))) > 1e-4:
@@ -2217,32 +2266,16 @@ def verify_xnav_case_export_integrity(
             if inferred_axis is not None and float(np.max(np.abs(imp_m4[:3, 2] - inferred_axis))) > 1e-4:
                 geom_frame_bad = True
             if apex_vec is not None and imp_len is not None:
-                m4_origin = plat_vec if plat_vec is not None else imp_m4[:3, 3]
-                if float(np.max(np.abs((m4_origin + imp_len * imp_m4[:3, 2]) - apex_vec))) > 1e-4:
+                displacement = imp_len * imp_m4[:3, 2]
+                if float(np.max(np.abs(imp_m4[:3, 3] + displacement - apex_vec))) > 1e-4:
+                    geom_frame_bad = True
+                if plat_vec is not None and float(np.max(np.abs(plat_vec + displacement - apex_vec))) > 1e-4:
                     geom_frame_bad = True
         if geom_frame_bad:
             schema_ok = False
             if "implant_geometry_frame_inconsistent" not in reasons:
                 reasons.append("implant_geometry_frame_inconsistent")
 
-        has_imp_tf = False
-        for k, v in imp.items():
-            if v is None:
-                continue
-            if _xnav_is_matrix_key(k):
-                if _xnav_is_plural_matrix_key(k):
-                    if type(v) in (list, tuple) and len(v) > 0:
-                        has_imp_tf = True
-                        break
-                else:
-                    has_imp_tf = True
-                    break
-            elif _xnav_is_pb_matrix_dict(v):
-                has_imp_tf = True
-                break
-            elif _xnav_looks_like_rigid_2d_matrix(v):
-                has_imp_tf = True
-                break
         if not has_imp_tf:
             schema_ok = False
             if "missing_implant_transform" not in reasons:
