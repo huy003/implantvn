@@ -39,6 +39,7 @@ from __future__ import annotations
 import os
 import typing
 from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import cached_property
 from itertools import chain
 from pathlib import PurePath
@@ -47,7 +48,7 @@ from typing import Any
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from ivn.frames import FrameError, assert_rigid
 from ivn.mesh_io import MeshIOError, load_mesh
@@ -72,6 +73,8 @@ _SURFACE_EPS = 1e-8
 _ZERO_DIST_EPS = 1e-12
 _CONTACT_AREA_EPS = 1e-12
 _PARALLEL_EDGE_EPS = 1e-12
+_ILL_COND_EDGE_EPS = 1e-4
+_EXACT_CROSS_BAND = 1e-3
 _BNB_TOL_MM = 5e-5
 _BNB_MAX_DEPTH = 22
 _BNB_BATCH_TRIS = 512
@@ -414,6 +417,24 @@ def _validate_closed_outward_mesh(
                 "normals must point strictly outward"
             )
 
+    # Reject folded or self-intersecting closed shells before interpreting winding numbers.
+    from .mesh_selfint import self_intersections
+
+    used_v = v[np.unique(f)]
+    origin = used_v.mean(axis=0)
+    v_centered = v - origin
+    max_r = float(np.linalg.norm(used_v - origin, axis=1).max())
+    si_eps = 1e-9 * max(2.0 * max_r, 1.0)
+    try:
+        n_self_int, _ = self_intersections(v_centered, f, eps=si_eps, check_patch=True)
+    except (ValueError, TypeError) as exc:
+        raise CrownError(f"{role} mesh failed self-intersection validation: {exc}") from exc
+    if int(n_self_int) > 0:
+        raise CrownError(
+            f"{role} mesh has {int(n_self_int)} self-intersecting triangle pair(s); "
+            "shell must be a non-self-intersecting closed solid"
+        )
+
     return v, f, qc
 
 
@@ -512,6 +533,128 @@ def _closest_points_on_triangles_pairs(
     return out
 
 
+def _frac_vec3(p: np.ndarray) -> tuple[Fraction, Fraction, Fraction]:
+    return (Fraction(float(p[0])), Fraction(float(p[1])), Fraction(float(p[2])))
+
+
+def _frac_sub(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _frac_add(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _frac_scale(
+    s: Fraction,
+    a: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (s * a[0], s * a[1], s * a[2])
+
+
+def _frac_dot(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+) -> Fraction:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _frac_cross(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _frac_clamp01(x: Fraction) -> Fraction:
+    zero = Fraction(0)
+    one = Fraction(1)
+    if x < zero:
+        return zero
+    if x > one:
+        return one
+    return x
+
+
+def _closest_points_segments_exact(
+    p1: np.ndarray,
+    q1: np.ndarray,
+    p2: np.ndarray,
+    q2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Exact rational closest points between segments ``[p1, q1]`` and ``[p2, q2]``.
+
+    Eliminates catastrophic cancellation for nearly parallel or collinear edges and uses
+    the intrinsic overlap midpoint for exactly parallel overlapping segments.
+    """
+    zero = Fraction(0)
+    one = Fraction(1)
+    fp1, fq1, fp2, fq2 = _frac_vec3(p1), _frac_vec3(q1), _frac_vec3(p2), _frac_vec3(q2)
+    d1 = _frac_sub(fq1, fp1)
+    d2 = _frac_sub(fq2, fp2)
+    r = _frac_sub(fp1, fp2)
+
+    a = _frac_dot(d1, d1)
+    e = _frac_dot(d2, d2)
+    f = _frac_dot(d2, r)
+    c = _frac_dot(d1, r)
+    b = _frac_dot(d1, d2)
+
+    if a == zero and e == zero:
+        s = zero
+        t = zero
+    elif a == zero:
+        s = zero
+        t = _frac_clamp01(f / e)
+    elif e == zero:
+        t = zero
+        s = _frac_clamp01(-c / a)
+    else:
+        denom = a * e - b * b
+        if denom != zero:
+            s = _frac_clamp01((b * f - c * e) / denom)
+            t_num = b * s + f
+            if t_num < zero:
+                t = zero
+                s = _frac_clamp01(-c / a)
+            elif t_num > e:
+                t = one
+                s = _frac_clamp01((b - c) / a)
+            else:
+                t = t_num / e
+        else:
+            # Strictly parallel segments: choose the symmetric midpoint of any overlap interval.
+            s_p2 = -c / a
+            s_q2 = (b - c) / a
+            s_lo = max(zero, min(s_p2, s_q2))
+            s_hi = min(one, max(s_p2, s_q2))
+            if s_lo <= s_hi:
+                s = (s_lo + s_hi) / 2
+            else:
+                s = zero if max(s_p2, s_q2) < zero else one
+            t = _frac_clamp01((b * s + f) / e)
+
+    c1 = _frac_add(fp1, _frac_scale(s, d1))
+    c2 = _frac_add(fp2, _frac_scale(t, d2))
+    diff = _frac_sub(c1, c2)
+    dist2 = float(_frac_dot(diff, diff))
+    return (
+        np.array([float(c1[0]), float(c1[1]), float(c1[2])], dtype=np.float64),
+        np.array([float(c2[0]), float(c2[1]), float(c2[2])], dtype=np.float64),
+        max(dist2, 0.0),
+    )
+
+
 def _closest_points_segments_pairs(
     p1: np.ndarray,
     q1: np.ndarray,
@@ -520,8 +663,9 @@ def _closest_points_segments_pairs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact closest points between segment pairs ``[p1[k], q1[k]]`` and ``[p2[k], q2[k]]``.
 
-    Implements Ericson (*Real-Time Collision Detection*, §5.1.9) vectorized over ``(K, 3)``.
-    Returns ``(c1, c2, dist2)``.
+    Implements Ericson (*Real-Time Collision Detection*, §5.1.9) vectorized over ``(K, 3)``
+    with a cross-product determinant and exact ``Fraction`` fallback for nearly parallel or
+    ill-conditioned segment pairs. Returns ``(c1, c2, dist2)``.
     """
     d1 = q1 - p1
     d2 = q2 - p2
@@ -535,11 +679,12 @@ def _closest_points_segments_pairs(
 
     safe_a = np.where(a > 0.0, a, 1.0)
     safe_e = np.where(e > 0.0, e, 1.0)
-    denom = a * e - b * b
-    non_parallel = denom > (_PARALLEL_EDGE_EPS * a * e)
-    safe_denom = np.where(non_parallel, denom, 1.0)
+    cross = np.cross(d1, d2)
+    denom = np.einsum("ij,ij->i", cross, cross)
+    well_cond = (a > 0.0) & (e > 0.0) & (denom > (_ILL_COND_EDGE_EPS * a * e))
+    safe_denom = np.where(well_cond, denom, 1.0)
 
-    s = np.where(non_parallel, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
+    s = np.where(well_cond, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
     t_num = b * s + f
 
     t = np.empty_like(s)
@@ -560,6 +705,14 @@ def _closest_points_segments_pairs(
     c2 = p2 + t[:, None] * d2
     diff = c1 - c2
     dist2 = np.einsum("ij,ij->i", diff, diff)
+
+    ill_idx = np.flatnonzero(~well_cond)
+    for k in ill_idx.tolist():
+        ec1, ec2, ed2 = _closest_points_segments_exact(p1[k], q1[k], p2[k], q2[k])
+        c1[k] = ec1
+        c2[k] = ec2
+        dist2[k] = ed2
+
     return c1, c2, dist2
 
 
@@ -613,8 +766,9 @@ class _MeshQueryAccel:
         points: np.ndarray,
         *,
         tie_priority: np.ndarray | None = None,
+        tie_tol: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return distance, projection and face ID. Optional priority breaks numerical ties."""
+        """Return distance, projection and face ID. Optional priority or tie_tol breaks numerical ties."""
         pts = np.asarray(points, dtype=np.float64)
         n_pts = len(pts)
         if n_pts == 0:
@@ -653,8 +807,10 @@ class _MeshQueryAccel:
             )
             aabb_d2 = dx * dx + dy * dy + dz * dz
 
-            # Conservative slack prevents floating-point false pruning.
+            # Conservative slack prevents floating-point false pruning (including tied faces within tie_tol).
             slack = 1e-12 + 1e-12 * ub2_chunk[:, None]
+            if tie_tol > 0.0:
+                slack = slack + 2.0 * tie_tol * np.sqrt(np.maximum(ub2_chunk[:, None], 0.0)) + tie_tol * tie_tol
             cand_q, cand_t = np.nonzero(aabb_d2 <= ub2_chunk[:, None] + slack)
             if len(cand_q) == 0:
                 continue
@@ -669,7 +825,7 @@ class _MeshQueryAccel:
             pair_d2 = np.einsum("ij,ij->i", diff, diff)
 
             # Reduce minimum per local query point.
-            order = np.lexsort((pair_d2, cand_q))
+            order = np.lexsort((cand_t, pair_d2, cand_q))
             q_sorted = cand_q[order]
             first_mask = np.empty(len(q_sorted), dtype=bool)
             first_mask[0] = True
@@ -682,11 +838,29 @@ class _MeshQueryAccel:
             p_best = proj[best_order]
 
             global_q = start + q_best
-            improved = d2_best < best_d2[global_q]
-            if np.any(improved):
-                best_d2[global_q[improved]] = d2_best[improved]
-                best_pts[global_q[improved]] = p_best[improved]
-                best_tri[global_q[improved]] = t_best[improved]
+            if tie_priority is None and tie_tol > 0.0:
+                # Deterministic lowest-face-index witness among all faces within tie_tol of d_min
+                # (cand_q, cand_t from np.nonzero are already in ascending cand_t order per cand_q).
+                min_d_chunk = np.full(len(p_chunk), np.inf, dtype=np.float64)
+                min_d_chunk[q_best] = np.sqrt(np.maximum(d2_best, 0.0))
+                tied_mask = np.sqrt(np.maximum(pair_d2, 0.0)) <= (min_d_chunk[cand_q] + tie_tol)
+                tq = cand_q[tied_mask]
+                tt = cand_t[tied_mask]
+                tp = proj[tied_mask]
+                if len(tq) > 0:
+                    t_first = np.empty(len(tq), dtype=bool)
+                    t_first[0] = True
+                    t_first[1:] = tq[1:] != tq[:-1]
+                    q_can = tq[t_first]
+                    best_d2[global_q] = np.minimum(d2_best, best_d2[global_q])
+                    best_pts[start + q_can] = tp[t_first]
+                    best_tri[start + q_can] = tt[t_first]
+            else:
+                improved = d2_best < best_d2[global_q]
+                if np.any(improved):
+                    best_d2[global_q[improved]] = d2_best[improved]
+                    best_pts[global_q[improved]] = p_best[improved]
+                    best_tri[global_q[improved]] = t_best[improved]
 
             if tie_priority is not None:
                 # Include ties with the initial KD seed (including shared vertices).
@@ -755,9 +929,12 @@ class _MeshQueryAccel:
         points: np.ndarray,
         *,
         tie_priority: np.ndarray | None = None,
+        tie_tol: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(signed_dist, closest_pts, strictly_inside, closest_tri_ids)``."""
-        dist, closest, tri_ids = self.closest_points_with_tri(points, tie_priority=tie_priority)
+        dist, closest, tri_ids = self.closest_points_with_tri(
+            points, tie_priority=tie_priority, tie_tol=tie_tol
+        )
         inside = np.zeros(len(points), dtype=bool)
         if len(points) == 0:
             return dist, closest, inside, tri_ids
@@ -862,6 +1039,8 @@ def _min_edge_to_edge(
     accel_a: _MeshQueryAccel,
     accel_b: _MeshQueryAccel,
     upper_bound_d2: float,
+    *,
+    tie_tol: float = 0.0,
 ) -> tuple[float, np.ndarray | None, np.ndarray | None]:
     """Exact minimum edge-to-edge squared distance using AABB pruning against ``upper_bound_d2``."""
     best_d2 = float(upper_bound_d2)
@@ -875,6 +1054,7 @@ def _min_edge_to_edge(
     if n_a == 0 or n_b == 0 or best_d2 <= 0.0:
         return best_d2, best_pa, best_pb
 
+    tied_cands: list[tuple[int, int, float, np.ndarray, np.ndarray]] = []
     chunk_size = max(1, _PAIR_BATCH_TARGET // max(n_b, 1))
     for start in range(0, n_a, chunk_size):
         end = min(n_a, start + chunk_size)
@@ -896,6 +1076,8 @@ def _min_edge_to_edge(
         aabb_d2 = dx * dx + dy * dy + dz * dz
 
         slack = 1e-12 + 1e-12 * best_d2
+        if tie_tol > 0.0:
+            slack += 2.0 * tie_tol * float(np.sqrt(max(best_d2, 0.0))) + tie_tol * tie_tol
         ia, ib = np.nonzero(aabb_d2 <= best_d2 + slack)
         if len(ia) == 0:
             continue
@@ -913,6 +1095,29 @@ def _min_edge_to_edge(
             best_d2 = local_d2
             best_pa = c1[local_idx].copy()
             best_pb = c2[local_idx].copy()
+
+        if tie_tol > 0.0:
+            best_dist_now = float(np.sqrt(max(best_d2, 0.0)))
+            thresh = best_dist_now + 2.0 * tie_tol
+            if tied_cands:
+                tied_cands = [item for item in tied_cands if item[2] <= thresh]
+            dists = np.sqrt(np.maximum(d2, 0.0))
+            near = np.flatnonzero(dists <= thresh)
+            if len(near) > 0:
+                pick = near[:64].tolist()
+                if local_idx not in pick:
+                    pick.append(local_idx)
+                for k0 in pick:
+                    tied_cands.append((int(ga[k0]), int(ib[k0]), float(dists[k0]), c1[k0].copy(), c2[k0].copy()))
+
+    if tie_tol > 0.0 and tied_cands:
+        best_dist = float(np.sqrt(max(best_d2, 0.0)))
+        eff_tie = min(tie_tol, 0.1 * best_dist) if best_dist > 0.0 else tie_tol
+        valid = [item for item in tied_cands if item[2] <= best_dist + eff_tie]
+        if valid:
+            valid.sort(key=lambda item: (item[0], item[1]))
+            best_pa = valid[0][3]
+            best_pb = valid[0][4]
 
     return best_d2, best_pa, best_pb
 
@@ -1072,6 +1277,7 @@ def _max_penetration_bnb(
     *,
     initial_depth: float = 0.0,
     stop_on_contact: bool = False,
+    tie_tol: float = 0.0,
 ) -> tuple[float, np.ndarray | None, np.ndarray | None]:
     """SE(3)-invariant 1-Lipschitz + convex-triangle branch-and-bound for max penetration depth.
 
@@ -1086,6 +1292,20 @@ def _max_penetration_bnb(
     best_depth = float(initial_depth)
     best_src_pt: np.ndarray | None = None
     best_dst_pt: np.ndarray | None = None
+
+    def _maybe_update_witness(pts_arr: np.ndarray, cl_arr: np.ndarray, in_idx: np.ndarray, depths_in: np.ndarray) -> bool:
+        nonlocal best_depth, best_src_pt, best_dst_pt
+        k_max = int(np.argmax(depths_in))
+        d_max = float(depths_in[k_max])
+        pen_tie = min(tie_tol, 1e-4 * best_depth) if (tie_tol > 0.0 and best_depth > 0.0) else 0.0
+        if d_max <= best_depth + pen_tie:
+            return False
+        local_tie = min(tie_tol, 1e-4 * d_max) if (tie_tol > 0.0 and d_max > 0.0) else 0.0
+        k = int(np.flatnonzero(depths_in >= d_max - local_tie)[0]) if local_tie > 0.0 else k_max
+        best_depth = d_max
+        best_src_pt = pts_arr[in_idx[k]].copy()
+        best_dst_pt = cl_arr[in_idx[k]].copy()
+        return True
 
     # Exact SE(3)-invariant supporting-slab bounds from dst PCA frame + world AABB:
     # every interior point p in int(Omega_dst) has d(p, S_dst) <= distance to every supporting slab.
@@ -1108,23 +1328,16 @@ def _max_penetration_bnb(
         return np.minimum(ub_aabb, ub_obb)
 
     def _update_from_points(pts: np.ndarray) -> None:
-        nonlocal best_depth, best_src_pt, best_dst_pt
         if len(pts) == 0:
             return
         in_bbox = np.all((pts > dst.bbox_min) & (pts < dst.bbox_max), axis=1)
         if not np.any(in_bbox):
             return
         cand = pts[in_bbox]
-        sd, cl, inside, _ = dst.signed_distances_with_tri(cand)
+        sd, cl, inside, _ = dst.signed_distances_with_tri(cand, tie_tol=tie_tol)
         if np.any(inside):
             in_idx = np.nonzero(inside)[0]
-            depths = -sd[in_idx]
-            k = int(np.argmax(depths))
-            d_val = float(depths[k])
-            if d_val > best_depth:
-                best_depth = d_val
-                best_src_pt = cand[in_idx[k]].copy()
-                best_dst_pt = cl[in_idx[k]].copy()
+            _maybe_update_witness(cand, cl, in_idx, -sd[in_idx])
 
     def _prune_thresh() -> float:
         return (best_depth + _BNB_TOL_MM) if best_depth > _ZERO_DIST_EPS else _ZERO_DIST_EPS
@@ -1133,7 +1346,6 @@ def _max_penetration_bnb(
         tris: np.ndarray,
         depths: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        nonlocal best_depth, best_src_pt, best_dst_pt
         if len(tris) == 0:
             return (
                 np.empty((0, 3, 3), dtype=np.float64),
@@ -1149,16 +1361,10 @@ def _max_penetration_bnb(
             np.maximum(np.linalg.norm(v0 - centroids, axis=1), np.linalg.norm(v1 - centroids, axis=1)),
             np.linalg.norm(v2 - centroids, axis=1),
         )
-        sd_c, closest_c, inside_c, tri_c = dst.signed_distances_with_tri(centroids)
+        sd_c, closest_c, inside_c, tri_c = dst.signed_distances_with_tri(centroids, tie_tol=tie_tol)
         if np.any(inside_c):
             in_idx = np.nonzero(inside_c)[0]
-            depths_in = -sd_c[in_idx]
-            k = int(np.argmax(depths_in))
-            d_val = float(depths_in[k])
-            if d_val > best_depth:
-                best_depth = d_val
-                best_src_pt = centroids[in_idx[k]].copy()
-                best_dst_pt = closest_c[in_idx[k]].copy()
+            _maybe_update_witness(centroids, closest_c, in_idx, -sd_c[in_idx])
 
         # Bound 1: global 1-Lipschitz bound R_T - s(c, dst) & exact supporting-slab bound.
         ub_lip = np.minimum(radii - sd_c, _slab_upper_bound(tris))
@@ -1201,16 +1407,10 @@ def _max_penetration_bnb(
         # collapses 1D/2D medial ridges (e.g. L-prism inradius plateaus) in O(1) iterations.
         far_vi = np.argmax(d1_mat, axis=1)
         far_pts = surv_tris[np.arange(len(surv_tris)), far_vi]
-        sd_f, cl_f, in_f, tri_f = dst.signed_distances_with_tri(far_pts)
+        sd_f, cl_f, in_f, tri_f = dst.signed_distances_with_tri(far_pts, tie_tol=tie_tol)
         if np.any(in_f):
             f_idx = np.nonzero(in_f)[0]
-            depths_f = -sd_f[f_idx]
-            kf = int(np.argmax(depths_f))
-            d_val_f = float(depths_f[kf])
-            if d_val_f > best_depth:
-                best_depth = d_val_f
-                best_src_pt = far_pts[f_idx[kf]].copy()
-                best_dst_pt = cl_f[f_idx[kf]].copy()
+            if _maybe_update_witness(far_pts, cl_f, f_idx, -sd_f[f_idx]):
                 thresh = _prune_thresh()
         diff_tri = tri_f != surv_tri_ids
         if np.any(diff_tri):
@@ -1382,17 +1582,420 @@ def _marching_triangles_contact_fraction(
     return frac
 
 
+def _clip_triangles_to_expanded_obb(
+    tris: np.ndarray,
+    other: _MeshQueryAccel,
+    pad: float,
+) -> np.ndarray:
+    """Clip 3D triangles ``(K, 3, 3)`` against ``other``'s PCA OBB expanded by ``pad``."""
+    if len(tris) == 0:
+        return tris
+    center = other.used_vertices.mean(axis=0)
+    _, _, vt = np.linalg.svd(other.used_vertices - center, full_matrices=False)
+    # vt rows are orthonormal OBB axes.
+    proj_o = (other.used_vertices - center) @ vt.T
+    lo = proj_o.min(axis=0) - pad
+    hi = proj_o.max(axis=0) + pad
+
+    tris_loc = (tris - center) @ vt.T
+    out_tris: list[np.ndarray] = []
+    planes = (
+        (0, 1.0, float(lo[0])),
+        (0, -1.0, -float(hi[0])),
+        (1, 1.0, float(lo[1])),
+        (1, -1.0, -float(hi[1])),
+        (2, 1.0, float(lo[2])),
+        (2, -1.0, -float(hi[2])),
+    )
+    for tri in tris_loc:
+        if (
+            tri[:, 0].max() < lo[0] - _ZERO_DIST_EPS
+            or tri[:, 0].min() > hi[0] + _ZERO_DIST_EPS
+            or tri[:, 1].max() < lo[1] - _ZERO_DIST_EPS
+            or tri[:, 1].min() > hi[1] + _ZERO_DIST_EPS
+            or tri[:, 2].max() < lo[2] - _ZERO_DIST_EPS
+            or tri[:, 2].min() > hi[2] + _ZERO_DIST_EPS
+        ):
+            continue
+        poly = [tri[0].copy(), tri[1].copy(), tri[2].copy()]
+        for ax, sgn, bnd in planes:
+            if not poly:
+                break
+            nxt: list[np.ndarray] = []
+            prev = poly[-1]
+            d_prev = sgn * float(prev[ax]) - bnd
+            in_prev = d_prev >= -_ZERO_DIST_EPS
+            for curr in poly:
+                d_curr = sgn * float(curr[ax]) - bnd
+                in_curr = d_curr >= -_ZERO_DIST_EPS
+                if in_curr != in_prev:
+                    denom = d_prev - d_curr
+                    t = 0.5 if abs(denom) <= 0.0 else max(0.0, min(1.0, d_prev / denom))
+                    pt = prev + t * (curr - prev)
+                    pt[ax] = sgn * bnd
+                    nxt.append(pt)
+                if in_curr:
+                    nxt.append(curr)
+                prev, d_prev, in_prev = curr, d_curr, in_curr
+            poly = nxt
+        if len(poly) < 3:
+            continue
+        p0 = poly[0]
+        for k in range(1, len(poly) - 1):
+            p1, p2 = poly[k], poly[k + 1]
+            if 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0))) > 1e-18:
+                out_tris.append(np.stack((p0, p1, p2), axis=0))
+    if not out_tris:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    clipped_loc = np.asarray(out_tris, dtype=np.float64)
+    return clipped_loc @ vt + center[None, None, :]
+
+
+def _slice_segments_2d(
+    other: _MeshQueryAccel,
+    p0: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    n: np.ndarray,
+    offset: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract oriented 2D CCW boundary segments of ``other cap {(x - p0).n = offset}``."""
+    d_verts = (other.vertices - p0) @ n - offset
+    d_tri = d_verts[other.faces]
+    above = d_tri > 0.0
+    n_above = above.sum(axis=1)
+    idx = np.flatnonzero((n_above == 1) | (n_above == 2))
+    if len(idx) == 0:
+        return (
+            np.empty((0, 2), dtype=np.float64),
+            np.empty((0, 2), dtype=np.float64),
+            np.empty((0,), dtype=np.int64),
+        )
+
+    f_s = other.faces[idx]
+    d_s = d_tri[idx]
+    ab_s = above[idx]
+    lone_is_above = n_above[idx] == 1
+    lone_col = np.argmax(ab_s == lone_is_above[:, None], axis=1)
+    c1 = (lone_col + 1) % 3
+    c2 = (lone_col + 2) % 3
+    rows = np.arange(len(idx))
+
+    v_l = other.vertices[f_s[rows, lone_col]]
+    v_a = other.vertices[f_s[rows, c1]]
+    v_b = other.vertices[f_s[rows, c2]]
+    d_l = d_s[rows, lone_col]
+    d_a = d_s[rows, c1]
+    d_b = d_s[rows, c2]
+
+    t_a = d_l / (d_l - d_a)
+    t_b = d_l / (d_l - d_b)
+    p_a = v_l + t_a[:, None] * (v_a - v_l)
+    p_b = v_l + t_b[:, None] * (v_b - v_l)
+
+    r_a = p_a - p0
+    r_b = p_b - p0
+    q_a = np.column_stack((r_a @ u, r_a @ v))
+    q_b = np.column_stack((r_b @ u, r_b @ v))
+
+    # Cyclic outward winding (lone, c1, c2): when lone is above, q_a -> q_b is exact CCW
+    # around the interior of other in the (u, v, n) frame; when lone is below, q_b -> q_a.
+    seg_p = np.where(lone_is_above[:, None], q_a, q_b)
+    seg_q = np.where(lone_is_above[:, None], q_b, q_a)
+    lens = np.linalg.norm(seg_q - seg_p, axis=1)
+    keep = lens > 1e-15
+    return seg_p[keep], seg_q[keep], idx[keep]
+
+
+def _winding_2d(pts: np.ndarray, seg_p: np.ndarray, seg_q: np.ndarray) -> np.ndarray:
+    """Exact 2D winding number of closed oriented loops ``(seg_p -> seg_q)`` at ``pts (K, 2)``."""
+    if len(seg_p) == 0 or len(pts) == 0:
+        return np.zeros(len(pts), dtype=np.int64)
+    px = pts[:, 0:1]
+    py = pts[:, 1:2]
+    x0 = seg_p[None, :, 0]
+    y0 = seg_p[None, :, 1]
+    x1 = seg_q[None, :, 0]
+    y1 = seg_q[None, :, 1]
+    is_left = (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0)
+    up = (y0 <= py) & (py < y1) & (is_left > 0.0)
+    dn = (y1 <= py) & (py < y0) & (is_left < 0.0)
+    return up.sum(axis=1) - dn.sum(axis=1)
+
+
+def _clip_segments_to_tri_2d(
+    t_pts: np.ndarray,
+    in_n: np.ndarray,
+    seg_p: np.ndarray,
+    seg_q: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Clip 2D oriented segments to the open interior of CCW triangle ``t_pts (3, 2)``."""
+    if len(seg_p) == 0:
+        return np.empty((0, 2), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+    seg = seg_q - seg_p
+    t_lo = np.zeros(len(seg_p), dtype=np.float64)
+    t_hi = np.ones(len(seg_p), dtype=np.float64)
+    alive = np.ones(len(seg_p), dtype=bool)
+    for k in range(3):
+        a = t_pts[k]
+        nk = in_n[k]
+        d0 = (seg_p - a) @ nk
+        dd = seg @ nk
+        # Segments collinear with edge k are handled uniformly in the triangle-edge pass.
+        col = (np.abs(d0) <= 1e-13) & (np.abs(d0 + dd) <= 1e-13)
+        alive &= ~col
+        out_both = (d0 <= 0.0) & (d0 + dd <= 0.0)
+        alive &= ~out_both
+        ent = alive & (dd > 0.0)
+        if np.any(ent):
+            t_lo[ent] = np.maximum(t_lo[ent], -d0[ent] / dd[ent])
+        lv = alive & (dd < 0.0)
+        if np.any(lv):
+            t_hi[lv] = np.minimum(t_hi[lv], -d0[lv] / dd[lv])
+        alive &= t_hi > t_lo + 1e-15
+    if not np.any(alive):
+        return np.empty((0, 2), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+    return seg_p[alive] + t_lo[alive, None] * seg[alive], seg_p[alive] + t_hi[alive, None] * seg[alive]
+
+
+def _split_params_against_segments(
+    a: np.ndarray,
+    b: np.ndarray,
+    other_p: np.ndarray,
+    other_q: np.ndarray,
+) -> list[float]:
+    """Return sorted deduplicated split parameters ``[0.0, ..., 1.0]`` of ``[a, b]`` vs segments."""
+    ts = [0.0, 1.0]
+    if len(other_p) == 0:
+        return ts
+    ek = b - a
+    e_len = float(np.linalg.norm(ek))
+    if e_len <= 1e-15:
+        return ts
+    nk = np.array([-ek[1] / e_len, ek[0] / e_len], dtype=np.float64)
+    seg = other_q - other_p
+    seg_lens = np.linalg.norm(seg, axis=1)
+    denom = ek[0] * seg[:, 1] - ek[1] * seg[:, 0]
+    rel = other_p - a
+    non_par = np.abs(denom) > 1e-15 * e_len * seg_lens
+    if np.any(non_par):
+        r = (rel[non_par, 0] * seg[non_par, 1] - rel[non_par, 1] * seg[non_par, 0]) / denom[non_par]
+        s = (rel[non_par, 0] * ek[1] - rel[non_par, 1] * ek[0]) / denom[non_par]
+        hit = (r > 0.0) & (r < 1.0) & (s >= -1e-12) & (s <= 1.0 + 1e-12)
+        if np.any(hit):
+            ts.extend(r[hit].tolist())
+    par = ~non_par
+    if np.any(par):
+        inv_l2 = 1.0 / (e_len * e_len)
+        for pt_arr in (other_p[par], other_q[par]):
+            on_line = np.abs((pt_arr - a) @ nk) <= 1e-12
+            if np.any(on_line):
+                r_p = ((pt_arr[on_line] - a) @ ek) * inv_l2
+                valid = (r_p > 0.0) & (r_p < 1.0)
+                if np.any(valid):
+                    ts.extend(r_p[valid].tolist())
+    ts.sort()
+    uniq = [ts[0]]
+    for val in ts[1:]:
+        if val - uniq[-1] > 1e-13:
+            uniq.append(val)
+    if uniq[-1] < 1.0:
+        uniq[-1] = 1.0
+    return uniq
+
+
+def _tri_slice_area_2d(t_pts: np.ndarray, seg_p: np.ndarray, seg_q: np.ndarray) -> float:
+    """Exact area of 2D CCW triangle ``t_pts (3, 2)`` intersected with closed loops ``(seg_p, seg_q)``."""
+    tri_area = 0.5 * float(
+        (t_pts[1, 0] - t_pts[0, 0]) * (t_pts[2, 1] - t_pts[0, 1])
+        - (t_pts[1, 1] - t_pts[0, 1]) * (t_pts[2, 0] - t_pts[0, 0])
+    )
+    if tri_area <= 0.0 or len(seg_p) == 0:
+        return 0.0
+    edges = np.roll(t_pts, -1, axis=0) - t_pts
+    e_lens = np.linalg.norm(edges, axis=1)
+    if np.any(e_lens <= 1e-15):
+        return 0.0
+    in_n = np.column_stack((-edges[:, 1], edges[:, 0])) / e_lens[:, None]
+    tri_h = 2.0 * tri_area / float(e_lens.max())
+    area2 = 0.0
+
+    cp, cq = _clip_segments_to_tri_2d(t_pts, in_n, seg_p, seg_q)
+    if len(cp) > 0:
+        area2 += float(np.sum(cp[:, 0] * cq[:, 1] - cp[:, 1] * cq[:, 0]))
+
+    for k in range(3):
+        a = t_pts[k]
+        b = t_pts[(k + 1) % 3]
+        ek = b - a
+        nk = in_n[k]
+        uniq = _split_params_against_segments(a, b, seg_p, seg_q)
+        if len(uniq) < 2:
+            continue
+        r0 = np.asarray(uniq[:-1], dtype=np.float64)
+        r1 = np.asarray(uniq[1:], dtype=np.float64)
+        rmid = 0.5 * (r0 + r1)
+        sub_lens = (r1 - r0) * e_lens[k]
+        nudges = np.minimum(np.minimum(1e-10, 1e-4 * sub_lens), 1e-4 * tri_h)
+        mids = a[None, :] + rmid[:, None] * ek[None, :] + nudges[:, None] * nk[None, :]
+        inside = _winding_2d(mids, seg_p, seg_q) > 0
+        if np.any(inside):
+            pa = a[None, :] + r0[inside, None] * ek[None, :]
+            pb = a[None, :] + r1[inside, None] * ek[None, :]
+            area2 += float(np.sum(pa[:, 0] * pb[:, 1] - pa[:, 1] * pb[:, 0]))
+
+    return float(min(max(0.5 * area2, 0.0), tri_area))
+
+
+def _tri_union_slice_area_2d(
+    t_pts: np.ndarray,
+    pp: np.ndarray,
+    qp: np.ndarray,
+    pm: np.ndarray,
+    qm: np.ndarray,
+) -> float:
+    """Exact area of ``T cap (D_+ cup D_-)`` via Green's theorem on the union boundary."""
+    tri_area = 0.5 * float(
+        (t_pts[1, 0] - t_pts[0, 0]) * (t_pts[2, 1] - t_pts[0, 1])
+        - (t_pts[1, 1] - t_pts[0, 1]) * (t_pts[2, 0] - t_pts[0, 0])
+    )
+    if tri_area <= 0.0:
+        return 0.0
+    edges = np.roll(t_pts, -1, axis=0) - t_pts
+    e_lens = np.linalg.norm(edges, axis=1)
+    if np.any(e_lens <= 1e-15):
+        return 0.0
+    in_n = np.column_stack((-edges[:, 1], edges[:, 0])) / e_lens[:, None]
+    tri_h = 2.0 * tri_area / float(e_lens.max())
+    area2 = 0.0
+
+    # 1) Clipped segments of D_+ whose exterior (right) side is outside D_-.
+    cp, cq = _clip_segments_to_tri_2d(t_pts, in_n, pp, qp)
+    for m in range(len(cp)):
+        a, b = cp[m], cq[m]
+        ek = b - a
+        el = float(np.linalg.norm(ek))
+        if el <= 1e-15:
+            continue
+        n_out = np.array([ek[1] / el, -ek[0] / el], dtype=np.float64)
+        uniq = _split_params_against_segments(a, b, pm, qm)
+        r0 = np.asarray(uniq[:-1], dtype=np.float64)
+        r1 = np.asarray(uniq[1:], dtype=np.float64)
+        rmid = 0.5 * (r0 + r1)
+        nudges = np.minimum(1e-10, 1e-4 * (r1 - r0) * el)
+        mids_out = a[None, :] + rmid[:, None] * ek[None, :] + nudges[:, None] * n_out[None, :]
+        keep = _winding_2d(mids_out, pm, qm) <= 0
+        if np.any(keep):
+            pa = a[None, :] + r0[keep, None] * ek[None, :]
+            pb = a[None, :] + r1[keep, None] * ek[None, :]
+            area2 += float(np.sum(pa[:, 0] * pb[:, 1] - pa[:, 1] * pb[:, 0]))
+
+    # 2) Clipped segments of D_- strictly outside D_+ (avoids double-counting shared boundaries).
+    cm, qcm = _clip_segments_to_tri_2d(t_pts, in_n, pm, qm)
+    for m in range(len(cm)):
+        a, b = cm[m], qcm[m]
+        ek = b - a
+        el = float(np.linalg.norm(ek))
+        if el <= 1e-15:
+            continue
+        n_out = np.array([ek[1] / el, -ek[0] / el], dtype=np.float64)
+        uniq = _split_params_against_segments(a, b, pp, qp)
+        r0 = np.asarray(uniq[:-1], dtype=np.float64)
+        r1 = np.asarray(uniq[1:], dtype=np.float64)
+        rmid = 0.5 * (r0 + r1)
+        nudges = np.minimum(1e-10, 1e-4 * (r1 - r0) * el)
+        base = a[None, :] + rmid[:, None] * ek[None, :]
+        keep = (
+            (_winding_2d(base + nudges[:, None] * n_out[None, :], pp, qp) <= 0)
+            & (_winding_2d(base - nudges[:, None] * n_out[None, :], pp, qp) <= 0)
+        )
+        if np.any(keep):
+            pa = a[None, :] + r0[keep, None] * ek[None, :]
+            pb = a[None, :] + r1[keep, None] * ek[None, :]
+            area2 += float(np.sum(pa[:, 0] * pb[:, 1] - pa[:, 1] * pb[:, 0]))
+
+    # 3) Edges of T inside D_+ cup D_-.
+    all_p = np.vstack((pp, pm))
+    all_q = np.vstack((qp, qm))
+    for k in range(3):
+        a = t_pts[k]
+        b = t_pts[(k + 1) % 3]
+        ek = b - a
+        nk = in_n[k]
+        uniq = _split_params_against_segments(a, b, all_p, all_q)
+        if len(uniq) < 2:
+            continue
+        r0 = np.asarray(uniq[:-1], dtype=np.float64)
+        r1 = np.asarray(uniq[1:], dtype=np.float64)
+        rmid = 0.5 * (r0 + r1)
+        sub_lens = (r1 - r0) * e_lens[k]
+        nudges = np.minimum(np.minimum(1e-10, 1e-4 * sub_lens), 1e-4 * tri_h)
+        mids = a[None, :] + rmid[:, None] * ek[None, :] + nudges[:, None] * nk[None, :]
+        inside = (_winding_2d(mids, pp, qp) > 0) | (_winding_2d(mids, pm, qm) > 0)
+        if np.any(inside):
+            pa = a[None, :] + r0[inside, None] * ek[None, :]
+            pb = a[None, :] + r1[inside, None] * ek[None, :]
+            area2 += float(np.sum(pa[:, 0] * pb[:, 1] - pa[:, 1] * pb[:, 0]))
+
+    return float(min(max(0.5 * area2, 0.0), tri_area))
+
+
+def _exact_triangles_solid_overlap_area(
+    tris: np.ndarray,
+    other: _MeshQueryAccel,
+) -> np.ndarray:
+    """Return exact per-triangle overlap area ``Area(T_k cap Omega_other)`` for ``tris (K, 3, 3)``."""
+    n_tris = len(tris)
+    out = np.zeros(n_tris, dtype=np.float64)
+    if n_tris == 0:
+        return out
+    eps_slice = _ZERO_DIST_EPS
+    for k in range(n_tris):
+        v0, v1, v2 = tris[k, 0], tris[k, 1], tris[k, 2]
+        e0 = v1 - v0
+        e0_len = float(np.linalg.norm(e0))
+        if e0_len <= 1e-15:
+            continue
+        n_raw = np.cross(e0, v2 - v0)
+        n_len = float(np.linalg.norm(n_raw))
+        if n_len <= 1e-15:
+            continue
+        n = n_raw / n_len
+        u = e0 / e0_len
+        v = np.cross(n, u)
+        rel2 = v2 - v0
+        t_pts = np.array(
+            [[0.0, 0.0], [e0_len, 0.0], [float(np.dot(rel2, u)), float(np.dot(rel2, v))]],
+            dtype=np.float64,
+        )
+        pp, qp, idx_p = _slice_segments_2d(other, v0, u, v, n, +eps_slice)
+        pm, qm, idx_m = _slice_segments_2d(other, v0, u, v, n, -eps_slice)
+        if len(pp) == 0 and len(pm) == 0:
+            out[k] = 0.0
+        elif len(pm) == 0:
+            out[k] = _tri_slice_area_2d(t_pts, pp, qp)
+        elif len(pp) == 0:
+            out[k] = _tri_slice_area_2d(t_pts, pm, qm)
+        elif np.array_equal(idx_p, idx_m):
+            out[k] = _tri_slice_area_2d(t_pts, pp, qp)
+        else:
+            out[k] = _tri_union_slice_area_2d(t_pts, pp, qp, pm, qm)
+    return out
+
+
 def _compute_contact_area_mm2(
     crown: _MeshQueryAccel,
     other: _MeshQueryAccel,
     tol: float,
+    *,
+    has_zero_contact: bool = True,
 ) -> float:
     """Compute crown surface area (mm^2) where ``signed_distance(p, other) <= tol``.
 
-    Uses exact 1-Lipschitz centroid-radius bounds AND exact convex-triangle
-    upper bounds for definite accept/reject, conservative AABB pruning,
-    adaptive 1-to-4 subdivision up to depth 12 for coarse boundary-straddling
-    triangles, and exact linear level-set clipping on leaf triangles.
+    Uses exact planar-slice Green's theorem integration for ``signed_distance <= 0``
+    (preserving tiny penetrating/touching patches independent of triangulation),
+    expanded OBB clipping, exact 1-Lipschitz + convex-triangle bounds, adaptive 1-to-4
+    subdivision, and per-leaf exact solid-overlap lower bounds for ``tol > 0``.
     """
     tol_eff = tol + _CONTACT_AREA_EPS
     total_crown_area = float(np.sum(crown.areas))
@@ -1405,10 +2008,46 @@ def _compute_contact_area_mm2(
     if not np.any(init_mask):
         return 0.0
 
-    # Target leaf radius scales with tol while remaining fine enough to capture sub-mm patches on coarse faces.
-    r_target = min(0.025, max(tol * 0.25, 0.005))
+    init_tris = np.stack((crown.v0[init_mask], crown.v1[init_mask], crown.v2[init_mask]), axis=1)
 
-    active = np.stack((crown.v0[init_mask], crown.v1[init_mask], crown.v2[init_mask]), axis=1)
+    # Exact zero-tolerance path: exact planar cross-section Green's theorem captures any
+    # penetrating or flush-touching patch regardless of scale or mesh triangulation.
+    if tol <= _CONTACT_AREA_EPS:
+        v0 = init_tris[:, 0, :]
+        v1 = init_tris[:, 1, :]
+        v2 = init_tris[:, 2, :]
+        centroids = (v0 + v1 + v2) / 3.0
+        radii = np.maximum(
+            np.maximum(np.linalg.norm(v0 - centroids, axis=1), np.linalg.norm(v1 - centroids, axis=1)),
+            np.linalg.norm(v2 - centroids, axis=1),
+        )
+        areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+        sd_c, _, _, tri_c = other.signed_distances_with_tri(centroids)
+        def_accept = (sd_c + radii) <= tol_eff
+        def_reject = (sd_c - radii) > tol_eff
+        rem_mask = ~(def_accept | def_reject)
+        if np.any(rem_mask):
+            ub_conv = _convex_triangle_dist_upper_bound(init_tris[rem_mask], other, tri_c[rem_mask])
+            conv_accept = ub_conv <= tol_eff
+            if np.any(conv_accept):
+                rem_idx = np.nonzero(rem_mask)[0]
+                def_accept[rem_idx[conv_accept]] = True
+        area_acc = float(np.sum(areas[def_accept])) if np.any(def_accept) else 0.0
+        uncertain = ~(def_accept | def_reject)
+        if np.any(uncertain):
+            area_acc += float(np.sum(_exact_triangles_solid_overlap_area(init_tris[uncertain], other)))
+        return float(min(max(area_acc, 0.0), total_crown_area))
+
+    # Positive tolerance: clip candidate crown triangles against other's expanded PCA OBB
+    # so small opposing/penetrating features immediately resolve at their true local scale.
+    active = _clip_triangles_to_expanded_obb(init_tris, other, tol_eff)
+    if len(active) == 0:
+        return 0.0
+
+    # Target leaf radius scales with tol down to sub-micron patches when tol is small.
+    r_target = min(0.025, max(tol * 0.25, 1e-4))
+    min_leaf_area = min(_CONTACT_MIN_LEAF_AREA_MM2, 0.05 * r_target * r_target)
+
     leaf_chunks: list[np.ndarray] = []
     area_acc = 0.0
 
@@ -1472,7 +2111,7 @@ def _compute_contact_area_mm2(
             break
 
         # Stop refining triangles that are already fine enough; keep subdividing coarse straddlers.
-        need_refine = (u_radii > r_target) & (u_areas > _CONTACT_MIN_LEAF_AREA_MM2)
+        need_refine = (u_radii > r_target) & (u_areas > min_leaf_area)
         if np.any(~need_refine):
             leaf_chunks.append(u_tris[~need_refine])
 
@@ -1495,7 +2134,8 @@ def _compute_contact_area_mm2(
     if len(active) > 0:
         leaf_chunks.append(active)
 
-    # Evaluate all leaf boundary triangles via exact linear level-set clipping.
+    # Evaluate all leaf boundary triangles via exact linear level-set clipping, bounded below
+    # by exact solid-overlap area so sub-leaf penetrating patches are never lost.
     if leaf_chunks:
         leaves = np.concatenate(leaf_chunks, axis=0)
         v0 = leaves[:, 0, :]
@@ -1511,36 +2151,61 @@ def _compute_contact_area_mm2(
         tri_sd = uniq_sd[inv].reshape(-1, 3)
 
         fracs = _marching_triangles_contact_fraction(tri_sd[:, 0], tri_sd[:, 1], tri_sd[:, 2], tol_eff)
-        area_acc += float(np.sum(areas * fracs))
+        leaf_areas = areas * fracs
+
+        if has_zero_contact:
+            l_min = leaves.min(axis=1)
+            l_max = leaves.max(axis=1)
+            max_edge = np.maximum(
+                np.maximum(np.linalg.norm(v1 - v0, axis=1), np.linalg.norm(v2 - v1, axis=1)),
+                np.linalg.norm(v0 - v2, axis=1),
+            )
+            ov_leaf = (
+                (fracs < 1.0 - 1e-9)
+                & (tri_sd.max(axis=1) - max_edge <= _ZERO_DIST_EPS)
+                & np.all((l_min <= other.bbox_max + _ZERO_DIST_EPS) & (l_max >= other.bbox_min - _ZERO_DIST_EPS), axis=1)
+            )
+            if np.any(ov_leaf):
+                ov_idx = np.flatnonzero(ov_leaf)
+                exact_ov = _exact_triangles_solid_overlap_area(leaves[ov_idx], other)
+                leaf_areas[ov_idx] = np.maximum(leaf_areas[ov_idx], exact_ov)
+
+        area_acc += float(np.sum(leaf_areas))
 
     return float(min(max(area_acc, 0.0), total_crown_area))
 
 
-def _closest_features(accel_a, accel_b):
-    """Closest vertex/face or edge/edge pair (crossing interiors handled separately)."""
+def _closest_features(accel_a, accel_b, *, tie_tol: float = 0.0):
+    """Closest vertex/face or edge/edge pair with deterministic SE(3)-equivariant tie-breaking."""
     #    min(V_A -> F_B, V_B -> F_A, E_A <-> E_B).
-    d_ab, proj_b_from_a = accel_b.closest_points(accel_a.used_vertices)
+    d_ab, proj_b_from_a, _ = accel_b.closest_points_with_tri(accel_a.used_vertices, tie_tol=tie_tol)
     idx_ab = int(np.argmin(d_ab))
-    best_dist = float(d_ab[idx_ab])
-    best_crown_pt = accel_a.used_vertices[idx_ab].copy()
-    best_other_pt = proj_b_from_a[idx_ab].copy()
+    min_ab = float(d_ab[idx_ab])
 
-    d_ba, proj_a_from_b = accel_a.closest_points(accel_b.used_vertices)
+    d_ba, proj_a_from_b, _ = accel_a.closest_points_with_tri(accel_b.used_vertices, tie_tol=tie_tol)
     idx_ba = int(np.argmin(d_ba))
-    if float(d_ba[idx_ba]) < best_dist:
-        best_dist = float(d_ba[idx_ba])
-        best_crown_pt = proj_a_from_b[idx_ba].copy()
-        best_other_pt = accel_b.used_vertices[idx_ba].copy()
+    min_ba = float(d_ba[idx_ba])
 
-    best_d2_edge, edge_pa, edge_pb = _min_edge_to_edge(accel_a, accel_b, best_dist * best_dist)
+    best_dist = min(min_ab, min_ba)
+
+    best_d2_edge, edge_pa, edge_pb = _min_edge_to_edge(
+        accel_a, accel_b, best_dist * best_dist, tie_tol=tie_tol
+    )
+    edge_dist = float(np.sqrt(max(best_d2_edge, 0.0))) if (edge_pa is not None and edge_pb is not None) else np.inf
+    if edge_dist < best_dist:
+        best_dist = edge_dist
+
+    eff_tie = (min(tie_tol, 0.1 * best_dist) if best_dist > 0.0 else tie_tol) if tie_tol > 0.0 else 0.0
+
+    if min_ab <= best_dist + eff_tie:
+        canon_ab = int(np.flatnonzero(d_ab <= best_dist + eff_tie)[0]) if eff_tie > 0.0 else idx_ab
+        return best_dist, accel_a.used_vertices[canon_ab].copy(), proj_b_from_a[canon_ab].copy()
+    if min_ba <= best_dist + eff_tie:
+        canon_ba = int(np.flatnonzero(d_ba <= best_dist + eff_tie)[0]) if eff_tie > 0.0 else idx_ba
+        return best_dist, proj_a_from_b[canon_ba].copy(), accel_b.used_vertices[canon_ba].copy()
     if edge_pa is not None and edge_pb is not None:
-        edge_dist = float(np.sqrt(max(best_d2_edge, 0.0)))
-        if edge_dist < best_dist:
-            best_dist = edge_dist
-            best_crown_pt = edge_pa
-            best_other_pt = edge_pb
-
-    return best_dist, best_crown_pt, best_other_pt
+        return best_dist, edge_pa, edge_pb
+    return best_dist, accel_a.used_vertices[idx_ab].copy(), proj_b_from_a[idx_ab].copy()
 
 
 def _surface_distance_mm(a, b):
@@ -1561,10 +2226,22 @@ def _compute_contact_validated(
     tol: float,
 ) -> ContactResult:
     """Core two-sided signed distance + contact area on already-validated closed outward meshes."""
-    accel_a = _MeshQueryAccel(crown_v, crown_f)
-    accel_b = _MeshQueryAccel(other_v, other_f)
+    used_a = crown_v[np.unique(crown_f)]
+    used_b = other_v[np.unique(other_f)]
+    coord_scale = float(max(np.abs(used_a).max(), np.abs(used_b).max(), 1.0))
+    tie_tol = max(_ZERO_DIST_EPS, 16.0 * float(np.finfo(np.float64).eps) * coord_scale)
 
-    best_dist, best_crown_pt, best_other_pt = _closest_features(accel_a, accel_b)
+    # Sterbenz-exact integer recentering eliminates large-translation drift without perturbing bits near origin.
+    raw_origin = 0.5 * (used_a.mean(axis=0) + used_b.mean(axis=0))
+    origin = np.where(np.abs(raw_origin) >= 16.0, np.round(raw_origin), 0.0)
+    has_shift = bool(np.any(origin != 0.0))
+    cv_work = (crown_v - origin) if has_shift else crown_v
+    ov_work = (other_v - origin) if has_shift else other_v
+
+    accel_a = _MeshQueryAccel(cv_work, crown_f)
+    accel_b = _MeshQueryAccel(ov_work, other_f)
+
+    best_dist, best_crown_pt, best_other_pt = _closest_features(accel_a, accel_b, tie_tol=tie_tol)
 
     # 2. Exact two-sided SE(3)-invariant penetration depth via 1-Lipschitz triangle BnB.
     ov_min = np.maximum(accel_a.bbox_min, accel_b.bbox_min)
@@ -1590,13 +2267,16 @@ def _compute_contact_validated(
                 in_b = np.all((seed_pts > dst_s.bbox_min) & (seed_pts < dst_s.bbox_max), axis=1)
                 if np.any(in_b):
                     cand_s = seed_pts[in_b]
-                    sd_s, cl_s, inside_s, _ = dst_s.signed_distances_with_tri(cand_s)
+                    sd_s, cl_s, inside_s, _ = dst_s.signed_distances_with_tri(cand_s, tie_tol=tie_tol)
                     if np.any(inside_s):
                         in_idx = np.nonzero(inside_s)[0]
                         depths_s = -sd_s[in_idx]
-                        ks = int(np.argmax(depths_s))
-                        d_s = float(depths_s[ks])
-                        if d_s > max_pen:
+                        ks_max = int(np.argmax(depths_s))
+                        d_s = float(depths_s[ks_max])
+                        pen_tie = min(tie_tol, 1e-4 * max_pen) if max_pen > 0.0 else 0.0
+                        if d_s > max_pen + pen_tie:
+                            local_tie = min(tie_tol, 1e-4 * d_s) if d_s > 0.0 else 0.0
+                            ks = int(np.flatnonzero(depths_s >= d_s - local_tie)[0]) if local_tie > 0.0 else ks_max
                             max_pen = d_s
                             if swap_out:
                                 pen_crown_pt = cl_s[in_idx[ks]].copy()
@@ -1606,15 +2286,21 @@ def _compute_contact_validated(
                                 pen_other_pt = cl_s[in_idx[ks]].copy()
 
             # Side 1: crown surface points strictly inside other solid.
-            depth_a, src_a, dst_b = _max_penetration_bnb(accel_a, accel_b, initial_depth=max_pen)
-            if depth_a > max_pen and src_a is not None and dst_b is not None:
+            depth_a, src_a, dst_b = _max_penetration_bnb(
+                accel_a, accel_b, initial_depth=max_pen, tie_tol=tie_tol
+            )
+            pen_tie_a = min(tie_tol, 1e-4 * max_pen) if max_pen > 0.0 else 0.0
+            if depth_a > max_pen + pen_tie_a and src_a is not None and dst_b is not None:
                 max_pen = depth_a
                 pen_crown_pt = src_a
                 pen_other_pt = dst_b
 
             # Side 2: other surface points strictly inside crown solid (pruned against Side 1 best).
-            depth_b, src_b, dst_a = _max_penetration_bnb(accel_b, accel_a, initial_depth=max_pen)
-            if depth_b > max_pen and src_b is not None and dst_a is not None:
+            depth_b, src_b, dst_a = _max_penetration_bnb(
+                accel_b, accel_a, initial_depth=max_pen, tie_tol=tie_tol
+            )
+            pen_tie_b = min(tie_tol, 1e-4 * max_pen) if max_pen > 0.0 else 0.0
+            if depth_b > max_pen + pen_tie_b and src_b is not None and dst_a is not None:
                 max_pen = depth_b
                 pen_crown_pt = dst_a
                 pen_other_pt = src_b
@@ -1639,7 +2325,16 @@ def _compute_contact_validated(
     if (not penetrating) and (min_signed > tol + _CONTACT_AREA_EPS):
         contact_area = 0.0
     else:
-        contact_area = _compute_contact_area_mm2(accel_a, accel_b, tol)
+        contact_area = _compute_contact_area_mm2(
+            accel_a,
+            accel_b,
+            tol,
+            has_zero_contact=(penetrating or min_signed <= _CONTACT_AREA_EPS),
+        )
+
+    if has_shift:
+        witness_crown = witness_crown + origin
+        witness_other = witness_other + origin
 
     return ContactResult(
         min_signed_distance_mm=float(min_signed),
@@ -1838,6 +2533,64 @@ def signed_distance_mesh_to_mesh(
     return _compute_contact_validated(crown_v, crown_f, other_v, other_f, tol)
 
 
+def _mesh_invariant_extent_mm(vertices: np.ndarray, faces: np.ndarray) -> float:
+    """Exact SE(3)-invariant Euclidean diameter ``max_{i,j} ||v_i - v_j||`` over referenced vertices."""
+    used = vertices[np.unique(faces)]
+    if len(used) < 2:
+        return 0.0
+    pts = used - used.mean(axis=0)
+    if len(pts) >= 4:
+        try:
+            hull = ConvexHull(pts)
+            hpts = pts[hull.vertices]
+        except (QhullError, ValueError):
+            hpts = pts
+    else:
+        hpts = pts
+    m = len(hpts)
+    if m < 2:
+        return 0.0
+    norms2 = np.einsum("ij,ij->i", hpts, hpts)
+    best_d2 = -1.0
+    best_i = 0
+    best_j = 0
+    chunk = 512
+    for start in range(0, m, chunk):
+        end = min(m, start + chunk)
+        c_pts = hpts[start:end]
+        d2_mat = norms2[start:end, None] + norms2[None, :] - 2.0 * (c_pts @ hpts.T)
+        flat_idx = int(np.argmax(d2_mat))
+        li, lj = divmod(flat_idx, m)
+        val = float(d2_mat[li, lj])
+        if val > best_d2:
+            best_d2 = val
+            best_i = start + li
+            best_j = lj
+    return float(np.linalg.norm(hpts[best_i] - hpts[best_j]))
+
+
+def _check_mesh_units_invariant(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    role: str,
+    min_size_mm: float,
+    max_size_mm: float,
+    error_prefix: str | None = None,
+) -> None:
+    """Validate mesh physical size bounds via ``check_units`` on the exact SE(3)-invariant diameter."""
+    extent_mm = _mesh_invariant_extent_mm(vertices, faces)
+    probe = np.array([[0.0, 0.0, 0.0], [extent_mm, 0.0, 0.0]], dtype=np.float64)
+    try:
+        unit = check_units(probe, min_extent_mm=min_size_mm, max_extent_mm=max_size_mm)
+    except (MeshError, TypeError, ValueError) as exc:
+        if error_prefix is not None:
+            raise CrownError(error_prefix) from exc
+        raise CrownError(f"{role} mesh failed unit/size check [{min_size_mm}, {max_size_mm}] mm: {exc}") from exc
+    if unit != "mm":
+        raise CrownError(f"{role} mesh expected units 'mm', got {unit!r}")
+
+
 def _load_and_validate_mesh_role(
     mesh_path: str | os.PathLike[str] | PurePath,
     *,
@@ -1851,14 +2604,7 @@ def _load_and_validate_mesh_role(
         raise CrownError(f"Failed to load {role} mesh from {mesh_path!r}: {exc}") from exc
 
     v, f, qc = _validate_closed_outward_mesh(verts, faces, role=role)
-
-    try:
-        unit = check_units(v, min_extent_mm=min_size_mm, max_extent_mm=max_size_mm)
-    except (MeshError, TypeError, ValueError) as exc:
-        raise CrownError(f"{role} mesh failed unit/size check [{min_size_mm}, {max_size_mm}] mm: {exc}") from exc
-    if unit != "mm":
-        raise CrownError(f"{role} mesh expected units 'mm', got {unit!r}")
-
+    _check_mesh_units_invariant(v, f, role=role, min_size_mm=min_size_mm, max_size_mm=max_size_mm)
     return v, f, qc
 
 
@@ -2001,6 +2747,86 @@ class _BoundaryFaces:
     all_pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
+def _exact_tri_tri_crossing(ta: np.ndarray, tb: np.ndarray, eps: float) -> str:
+    """Exact rational classifier for borderline non-coplanar triangle pairs.
+
+    Returns ``"DISJOINT"``, ``"COPLANAR"``, ``"TOUCH"``, or ``"CROSS"``. Eliminates
+    float64 plane-cut amplification when an edge is nearly parallel to the opposite plane.
+    """
+    zero = Fraction(0)
+    a0, a1, a2 = _frac_vec3(ta[0]), _frac_vec3(ta[1]), _frac_vec3(ta[2])
+    b0, b1, b2 = _frac_vec3(tb[0]), _frac_vec3(tb[1]), _frac_vec3(tb[2])
+    na = _frac_cross(_frac_sub(a1, a0), _frac_sub(a2, a0))
+    nb = _frac_cross(_frac_sub(b1, b0), _frac_sub(b2, b0))
+    da = [_frac_dot(_frac_sub(p, b0), nb) for p in (a0, a1, a2)]
+    db = [_frac_dot(_frac_sub(p, a0), na) for p in (b0, b1, b2)]
+    if (
+        all(x > zero for x in da)
+        or all(x < zero for x in da)
+        or all(x > zero for x in db)
+        or all(x < zero for x in db)
+    ):
+        return "DISJOINT"
+    d_vec = _frac_cross(na, nb)
+    if d_vec == (zero, zero, zero):
+        return "COPLANAR"
+
+    def _cut_pts(
+        pts: tuple[tuple[Fraction, Fraction, Fraction], ...],
+        ds: list[Fraction],
+    ) -> tuple[tuple[Fraction, tuple[Fraction, Fraction, Fraction]], tuple[Fraction, tuple[Fraction, Fraction, Fraction]]]:
+        hits: list[tuple[Fraction, tuple[Fraction, Fraction, Fraction]]] = []
+        for p, dv in zip(pts, ds):
+            if dv == zero:
+                hits.append((_frac_dot(p, d_vec), p))
+        for k in range(3):
+            k2 = (k + 1) % 3
+            dk, dk2 = ds[k], ds[k2]
+            if (dk > zero and dk2 < zero) or (dk < zero and dk2 > zero):
+                u = dk / (dk - dk2)
+                pt = _frac_add(pts[k], _frac_scale(u, _frac_sub(pts[k2], pts[k])))
+                hits.append((_frac_dot(pt, d_vec), pt))
+        hits.sort(key=lambda item: item[0])
+        return hits[0], hits[-1]
+
+    (a_lo_t, a_lo_p), (a_hi_t, a_hi_p) = _cut_pts((a0, a1, a2), da)
+    (b_lo_t, b_lo_p), (b_hi_t, b_hi_p) = _cut_pts((b0, b1, b2), db)
+    lo_t, lo_p = (a_lo_t, a_lo_p) if a_lo_t >= b_lo_t else (b_lo_t, b_lo_p)
+    hi_t, hi_p = (a_hi_t, a_hi_p) if a_hi_t <= b_hi_t else (b_hi_t, b_hi_p)
+    ov = hi_t - lo_t
+    if ov < zero:
+        return "DISJOINT"
+    if ov == zero:
+        return "TOUCH"
+    if not (min(da) < zero < max(da) and min(db) < zero < max(db)):
+        return "TOUCH"
+    d_norm = float(_frac_dot(d_vec, d_vec)) ** 0.5
+    if d_norm <= 0.0:
+        return "COPLANAR"
+    ov_mm = float(ov) / d_norm
+    if ov_mm <= eps:
+        return "TOUCH"
+
+    mid = _frac_scale(Fraction(1, 2), _frac_add(lo_p, hi_p))
+
+    def _min_edge_dist(tri_pts: tuple[tuple[Fraction, Fraction, Fraction], ...]) -> float:
+        best = float("inf")
+        for k in range(3):
+            u_pt, v_pt = tri_pts[k], tri_pts[(k + 1) % 3]
+            edge = _frac_sub(v_pt, u_pt)
+            e2 = _frac_dot(edge, edge)
+            if e2 == zero:
+                continue
+            cr = _frac_cross(edge, _frac_sub(mid, u_pt))
+            dist_val = (float(_frac_dot(cr, cr)) / float(e2)) ** 0.5
+            if dist_val < best:
+                best = dist_val
+        return best
+
+    width = 2.0 * min(_min_edge_dist((a0, a1, a2)), _min_edge_dist((b0, b1, b2)))
+    return "CROSS" if width > eps else "TOUCH"
+
+
 def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indices=False):
     """True for proven overlap, False for disjoint surfaces, None for boundary candidates.
 
@@ -2055,23 +2881,72 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indice
             continue
         cut = possible & (norm > eps)
         if cut.any():
-            line = direction[cut] / norm[cut, None]
-            a0, a1 = _plane_cut_interval(*ta[cut].transpose(1, 0, 2), *da[cut].T, line, eps)
-            b0, b1 = _plane_cut_interval(*tb[cut].transpose(1, 0, 2), *db[cut].T, line, eps)
+            cut_idx = np.flatnonzero(cut)
+            line = direction[cut_idx] / norm[cut_idx, None]
+            a0, a1 = _plane_cut_interval(*ta[cut_idx].transpose(1, 0, 2), *da[cut_idx].T, line, eps)
+            b0, b1 = _plane_cut_interval(*tb[cut_idx].transpose(1, 0, 2), *db[cut_idx].T, line, eps)
             length = np.minimum(a1, b1) - np.maximum(a0, b0)
             if include_touch:
-                if not shared_indices and np.any(length >= -eps):
-                    return True
                 if shared_indices:
                     # Non-coplanar triangles sharing an edge meet only there.
                     # At a common vertex a positive-length cut is a crossing.
-                    common = shared[cut]
+                    common = shared[cut_idx]
                     if np.any(((common == 0) & (length >= -eps)) | ((common == 1) & (length > eps))):
                         return True
                     continue
-            if np.any((length > eps) & (lo[cut] < -eps) & (hi[cut] > eps)):
-                return True
-            possible[cut] = length >= -eps
+                clear_touch = length > _EXACT_CROSS_BAND
+                if np.any(clear_touch):
+                    return True
+                check_touch = np.abs(length) <= _EXACT_CROSS_BAND
+                for local_k in np.flatnonzero(check_touch).tolist():
+                    g_k = int(cut_idx[local_k])
+                    if _exact_tri_tri_crossing(ta[g_k], tb[g_k], eps) in ("CROSS", "TOUCH"):
+                        return True
+                possible[cut_idx] = False
+                continue
+
+            trig = (length > eps) & (lo[cut_idx] < -eps) & (hi[cut_idx] > eps)
+            keep_cut = length >= -eps
+            if np.any(trig):
+                # Confirm clear crossings immediately; verify near-grazing/ill-conditioned crossings in exact Fraction.
+                borderline = (
+                    (length <= _EXACT_CROSS_BAND)
+                    | (-lo[cut_idx] <= _EXACT_CROSS_BAND)
+                    | (hi[cut_idx] <= _EXACT_CROSS_BAND)
+                    | (norm[cut_idx] <= _EXACT_CROSS_BAND)
+                )
+                if np.any(trig & ~borderline):
+                    return True
+                for local_k in np.flatnonzero(trig & borderline).tolist():
+                    g_k = int(cut_idx[local_k])
+                    status = _exact_tri_tri_crossing(ta[g_k], tb[g_k], eps)
+                    if status == "CROSS":
+                        return True
+                    if status == "DISJOINT":
+                        keep_cut[local_k] = False
+            # Also guard against float64 plane-cut under-estimation on near-parallel grazing edges.
+            missed = (~keep_cut) & (length >= -_EXACT_CROSS_BAND)
+            if np.any(missed):
+                da_c = da[cut_idx]
+                db_c = db[cut_idx]
+                min_edge_diff = np.minimum(
+                    np.minimum(np.abs(da_c[:, 0] - da_c[:, 1]), np.abs(da_c[:, 1] - da_c[:, 2])),
+                    np.minimum(
+                        np.abs(da_c[:, 2] - da_c[:, 0]),
+                        np.minimum(
+                            np.minimum(np.abs(db_c[:, 0] - db_c[:, 1]), np.abs(db_c[:, 1] - db_c[:, 2])),
+                            np.abs(db_c[:, 2] - db_c[:, 0]),
+                        ),
+                    ),
+                )
+                for local_k in np.flatnonzero(missed & (min_edge_diff <= 1e-2)).tolist():
+                    g_k = int(cut_idx[local_k])
+                    status = _exact_tri_tri_crossing(ta[g_k], tb[g_k], eps)
+                    if status == "CROSS":
+                        return True
+                    if status == "TOUCH":
+                        keep_cut[local_k] = True
+            possible[cut_idx] = keep_cut
         if possible.any():
             ambiguous = True
             if boundary is not None:
@@ -2112,17 +2987,30 @@ def _contains_shell(src, dst):
 
 
 def _boundary_edge_axes(a, b, pairs):
-    """Try only edges from the same BVH candidate pair, after the face tests."""
-    def directions(mesh, face):
+    """Try only edges from the same BVH candidate pair, using exact Fraction for near-parallel pairs."""
+    def raw_and_unit_edges(mesh, face):
         tri = mesh.vertices[mesh.faces[face]]
         edges = np.roll(tri, -1, axis=0) - tri
         lengths = np.linalg.norm(edges, axis=1)
         valid = lengths > _ZERO_DIST_EPS
-        return edges[valid] / lengths[valid, None]
+        raw = edges[valid]
+        return raw, raw / lengths[valid, None]
 
     for i, j in pairs:
-        ea, eb = directions(a, i), directions(b, j)
-        yield from np.cross(ea[:, None, :], eb[None, :, :]).reshape(-1, 3)
+        raw_a, ea = raw_and_unit_edges(a, i)
+        raw_b, eb = raw_and_unit_edges(b, j)
+        crosses = np.cross(ea[:, None, :], eb[None, :, :])
+        norms = np.linalg.norm(crosses, axis=2)
+        for ka in range(len(ea)):
+            for kb in range(len(eb)):
+                if norms[ka, kb] <= 1e-2:
+                    cx, cy, cz = _frac_cross(_frac_vec3(raw_a[ka]), _frac_vec3(raw_b[kb]))
+                    cmax = max(abs(cx), abs(cy), abs(cz))
+                    if cmax > 0:
+                        vec = np.array([float(cx / cmax), float(cy / cmax), float(cz / cmax)], dtype=np.float64)
+                        yield vec
+                else:
+                    yield crosses[ka, kb]
 
 
 def _same_mesh_cone_axes(mesh, face_ids):
@@ -2458,6 +3346,9 @@ def _boundary_overlap(a, b, boundary):
     # actual supporting face from either operand, independent of triangulation.
     axes = (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
             b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0))
+    origin = a.centroids[ia].mean(axis=0) if len(ia) else 0.5 * (a.used_vertices.mean(axis=0) + b.used_vertices.mean(axis=0))
+    va_rel = a.used_vertices - origin
+    vb_rel = b.used_vertices - origin
     for direction in chain(axes, na, -nb, _boundary_edge_axes(a, b, boundary.pairs)):
         if direction is None:
             continue
@@ -2465,7 +3356,7 @@ def _boundary_overlap(a, b, boundary):
         if norm > _ZERO_DIST_EPS:
             axis = direction / norm
             # Edge orientation is arbitrary, so either projection can come first.
-            pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
+            pa, pb = va_rel @ axis, vb_rel @ axis
             if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
                 return False
 
@@ -2486,6 +3377,8 @@ def _boundary_overlap(a, b, boundary):
         vb_near = b.vertices[np.unique(b.faces[b_ov])]
         ca_near = a.centroids[a_ov]
         cb_near = b.centroids[b_ov]
+        va_near_rel = va_near - origin
+        vb_near_rel = vb_near - origin
         for direction in chain(axes, na, -nb, _boundary_edge_axes(a, b, boundary.pairs)):
             if direction is None:
                 continue
@@ -2493,8 +3386,8 @@ def _boundary_overlap(a, b, boundary):
             if norm <= _ZERO_DIST_EPS:
                 continue
             axis = direction / norm
-            pa_n = va_near @ axis
-            pb_n = vb_near @ axis
+            pa_n = va_near_rel @ axis
+            pb_n = vb_near_rel @ axis
             sep_ab = pa_n.max() - pb_n.min()
             sep_ba = pb_n.max() - pa_n.min()
             if min(sep_ab, sep_ba) <= _ZERO_DIST_EPS:
@@ -2504,11 +3397,11 @@ def _boundary_overlap(a, b, boundary):
                     pb_n = -pb_n
                 c_plane = 0.5 * (float(pa_n.max()) + float(pb_n.min()))
                 pts_b = np.vstack((vb_near, cb_near))
-                b_pos = (pts_b @ axis) > (c_plane + _ZERO_DIST_EPS)
+                b_pos = ((pts_b - origin) @ axis) > (c_plane + _ZERO_DIST_EPS)
                 if np.any(b_pos) and np.any(a.winding_numbers(pts_b[b_pos]) > 0.5):
                     return True
                 pts_a = np.vstack((va_near, ca_near))
-                a_neg = (pts_a @ axis) < (c_plane - _ZERO_DIST_EPS)
+                a_neg = ((pts_a - origin) @ axis) < (c_plane - _ZERO_DIST_EPS)
                 if np.any(a_neg) and np.any(b.winding_numbers(pts_a[a_neg]) > 0.5):
                     return True
                 return False
@@ -2549,8 +3442,15 @@ def _overlaps(a, b, local_axes):
         return False
     # A support plane also certifies separation for tilted, coplanar faces.
     # Reuse the mesh query's numerical zero, never the clinical contact band.
+    ov_origin: np.ndarray | None = None
+    a_rel = a.used_vertices
+    b_rel = b.used_vertices
     for axis in local_axes:
-        pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
+        if ov_origin is None:
+            ov_origin = 0.5 * (a.used_vertices.mean(axis=0) + b.used_vertices.mean(axis=0))
+            a_rel = a.used_vertices - ov_origin
+            b_rel = b.used_vertices - ov_origin
+        pa, pb = a_rel @ axis, b_rel @ axis
         if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
             return False
     if np.array_equal(a.faces, b.faces) and np.array_equal(a.vertices, b.vertices):
@@ -2868,10 +3768,14 @@ def analyze_crown_contacts(
             opposing_mesh=(opp_v, opp_f), settings=collision_settings,
         )
         crown_v, crown_f = adjusted.vertices_lps, adjusted.faces
-        try:
-            check_units(crown_v, min_extent_mm=min_sz, max_extent_mm=max_sz)
-        except MeshError as exc:
-            raise CrownError("Adjusted crown outside configured size limits") from exc
+        _check_mesh_units_invariant(
+            crown_v,
+            crown_f,
+            role="crown",
+            min_size_mm=min_sz,
+            max_size_mm=max_sz,
+            error_prefix="Adjusted crown outside configured size limits",
+        )
         qc_reports["crown"] = check_mesh(crown_v, crown_f)
         qc_reports["collision"] = dict(status=adjusted.status, modes=adjusted.modes,
                                        min_sampled_wall_mm=adjusted.min_sampled_wall_mm,

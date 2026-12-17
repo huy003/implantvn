@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_offset import _signed_volume_closed
 from ivn.mesh_ops import _CROSS_ROUNDOFF, _has_pinch
 from ivn.mesh_selfint import _candidate_pairs, self_intersections
 
@@ -871,7 +872,7 @@ def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
     nf = int(f.shape[0])
 
     def full_scan() -> int:
-        return int(self_intersections(v, f, query=np.arange(n_keep, nf))[0])
+        return int(self_intersections(v, f, query=np.arange(n_keep, nf), check_patch=True)[0])
 
     if n_cap == 0 or not planes:
         return full_scan()
@@ -890,7 +891,7 @@ def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
         return full_scan()
     pairs = []
     if nf > nb:
-        pairs.append(self_intersections(v, f, query=np.arange(nb, nf), return_pairs=True)[2])
+        pairs.append(self_intersections(v, f, query=np.arange(nb, nf), return_pairs=True, check_patch=True)[2])
     for k, (nrm, lev) in enumerate(planes):
         mine = cap_idx[group == k]
         if mine.size == 0:
@@ -909,7 +910,7 @@ def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
         keep = np.concatenate([q_idx, flat])
         used, inv = np.unique(f[keep], return_inverse=True)
         sub_f = np.asarray(inv).reshape(-1, 3)
-        _, _, hp = self_intersections(v[used], sub_f, query=np.arange(q_idx.size), eps=eps, return_pairs=True)
+        _, _, hp = self_intersections(v[used], sub_f, query=np.arange(q_idx.size), eps=eps, return_pairs=True, check_patch=True)
         if len(hp):
             pairs.append(keep[hp])
     pairs = [p for p in pairs if len(p)]
@@ -1009,8 +1010,7 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
         raise IOSCloseError("kết quả có đỉnh thắt (non-manifold vertex)")
     used = np.unique(f).shape[0]
     chi = int(used - k.shape[0] // 2 + f.shape[0])
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+    vol = _signed_volume_closed(v, f)
     return chi, vol
 
 
@@ -1184,7 +1184,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
                     continue
                 if params.check_self_intersections:
                     nf = int(f.shape[0])
-                    hits = int(self_intersections(v_try, f_try, query=np.arange(nf, f_try.shape[0]))[0])
+                    hits = int(self_intersections(v_try, f_try, query=np.arange(nf, f_try.shape[0]), check_patch=True)[0])
                     if hits:
                         last = f"đáy làm trơn {it} lần còn {hits} cặp tam giác cắt nhau"
                         continue
@@ -1212,6 +1212,8 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     n_zero = int(np.count_nonzero(np.linalg.norm(np.cross(b_ - a_, c_ - a_), axis=1) <= 0.0))
     if n_zero:
         raise IOSCloseError(f"kết quả có {n_zero} mặt diện tích 0: CAD (offset) sẽ từ chối; cần làm sạch tay")
+    if not math.isfinite(vol) or vol == 0.0:
+        raise IOSCloseError(f"thể tích có dấu = {vol}: không hợp lệ")
     flipped = False
     if vol < 0.0:
         f = f[:, ::-1].copy()
