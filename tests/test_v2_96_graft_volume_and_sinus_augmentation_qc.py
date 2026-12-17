@@ -489,8 +489,8 @@ def test_default_certification_required_and_opt_out_explicit(status):
 def test_result_with_explicit_grid_and_strict_certification_guard():
     def _make_lifted(**overrides):
         base = dict(
-            planned_volume_mm3=1.125, planned_volume_cm3=0.001125, discretization_uncertainty_mm3=0.1,
-            elevation_height_mm=3.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
+            planned_volume_mm3=117.66, planned_volume_cm3=0.11766, discretization_uncertainty_mm3=0.1,
+            elevation_height_mm=2.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
             error_budget_mm=0.5, approach="crestal", graft_mask=LabelMap(np.ones((3, 3, 3), bool), np.eye(4)),
             not_a_biological_prediction=True, note="synthetic", rbh_status="CERTIFIED",
             rbh_lower_bound_mm=3.0, rbh_lower_bound_after_budget_mm=2.5,
@@ -501,8 +501,8 @@ def test_result_with_explicit_grid_and_strict_certification_guard():
         return res
 
     lifted_no_grid = SinusLiftResult(
-        planned_volume_mm3=1.125, planned_volume_cm3=0.001125, discretization_uncertainty_mm3=0.1,
-        elevation_height_mm=3.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
+        planned_volume_mm3=117.66, planned_volume_cm3=0.11766, discretization_uncertainty_mm3=0.1,
+        elevation_height_mm=2.0, residual_bone_height_mm=3.0, rbh_after_budget_mm=2.5,
         error_budget_mm=0.5, approach="crestal", graft_mask=LabelMap(np.ones((3, 3, 3), bool), np.eye(4)),
         not_a_biological_prediction=True, note="synthetic", rbh_status="CERTIFIED",
         rbh_lower_bound_mm=3.0, rbh_lower_bound_after_budget_mm=2.5,

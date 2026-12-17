@@ -1040,6 +1040,28 @@ def _min_transverse_dist_2d(pts_a: np.ndarray, pts_b: np.ndarray) -> float:
     return float(np.min(d))
 
 
+def _transverse_jump_2d(pts_a: np.ndarray, pts_b: np.ndarray) -> float:
+    """Khoảng lệch ngang 2D giữa hai mặt cắt (max khoảng cách trọng tâm, trung vị, và biên gần nhất)."""
+    if pts_a.shape[0] == 0 or pts_b.shape[0] == 0:
+        return math.inf
+    mean_a = np.mean(pts_a, axis=0)
+    mean_b = np.mean(pts_b, axis=0)
+    d_mean = float(np.linalg.norm(mean_a - mean_b))
+    med_a = np.median(pts_a, axis=0)
+    med_b = np.median(pts_b, axis=0)
+    d_med = float(np.linalg.norm(med_a - med_b))
+    d_edge = _min_transverse_dist_2d(pts_a, pts_b)
+    return max(d_mean, d_med, d_edge)
+
+
+def _max_pairwise_dist(pts: np.ndarray) -> float:
+    """Đường kính Euclid lớn nhất giữa mọi cặp điểm trong ``pts`` (M, D)."""
+    if pts.shape[0] <= 1:
+        return 0.0
+    diff = pts[:, None, :] - pts[None, :, :]
+    return float(np.sqrt(np.max(np.sum(diff * diff, axis=2))))
+
+
 def canal_continuity_from_mask(
     mask: LabelMap,
     arch: ArchCurve,
@@ -1058,8 +1080,10 @@ def canal_continuity_from_mask(
     """
     if not isinstance(mask, LabelMap):
         raise GeometryError("mask: cần LabelMap")
-    if path is not None and not isinstance(path, CanalPath):
-        raise GeometryError("path: cần CanalPath hoặc None")
+    if path is not None:
+        if not isinstance(path, CanalPath):
+            raise GeometryError("path: cần CanalPath hoặc None")
+        _require_certified_mask_coverage(path, error_cls=GeometryError)
     corr_opt = None if corridor_mm is None else _positive(corridor_mm, "corridor_mm")
     try:
         _validate_arch_curve(arch, allow_collinear=True, require_uniform_s=True)
@@ -1084,7 +1108,7 @@ def canal_continuity_from_mask(
             site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
         )
 
-    # Cắt bbox sát mask để gán nhãn 26-liên thông nhanh và chính xác 100%
+    # Cắt bbox sát mask, lọc hành lang path (nếu có) TRƯỚC khi gán nhãn 26-liên thông (P1-05)
     kk_any = np.where(data.any(axis=(1, 2)))[0]
     jj_any = np.where(data.any(axis=(0, 2)))[0]
     ii_any = np.where(data.any(axis=(0, 1)))[0]
@@ -1092,9 +1116,7 @@ def canal_continuity_from_mask(
     j0, j1 = int(jj_any[0]), int(jj_any[-1]) + 1
     i0, i1 = int(ii_any[0]), int(ii_any[-1]) + 1
     sub = data[k0:k1, j0:j1, i0:i1]
-    comp_sub, _ = ndimage.label(sub, structure=np.ones((3, 3, 3), dtype=np.int8))
     kk, jj, ii = np.nonzero(sub)
-    cids = comp_sub[kk, jj, ii]
     ijk = np.column_stack([ii + i0, jj + j0, kk + k0]).astype(np.float64)
     affine = np.asarray(mask.affine, dtype=np.float64)
     xyz = ijk @ affine[:3, :3].T + affine[:3, 3]
@@ -1102,8 +1124,9 @@ def canal_continuity_from_mask(
     half_diag = _voxel_half_diagonal_mm(affine[:3, :3])
 
     # Nếu caller cung cấp path đã chọn, chỉ giữ voxel trong hành lang 3D quanh path
+    path_poly: Optional[np.ndarray] = None
+    path_center_tol: float = math.inf
     if path is not None:
-        _require_certified_mask_coverage(path, error_cls=GeometryError)
         poly, piece_r, bound, _ = path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
         d_path, q_path = _point_to_segments_nearest(xyz, poly[:-1], poly[1:])
         extra = corr_opt if corr_opt is not None else max(half_diag, 2.0 * sp_max)
@@ -1113,8 +1136,16 @@ def canal_continuity_from_mask(
                 sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
                 site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
             )
+        kk = kk[keep]
+        jj = jj[keep]
+        ii = ii[keep]
         xyz = xyz[keep]
-        cids = cids[keep]
+        path_poly = poly
+        path_center_tol = (
+            (corr_opt if corr_opt is not None else max(half_diag, 1.5 * sp_max))
+            + float(bound)
+            + float(np.max(path.axis_error_mm))
+        )
 
     d_xy, indices = cKDTree(arch.sample_points_lps[:, :2]).query(xyz[:, :2])
     vox_side = np.sign(s[indices] - arch.midline_s_mm).astype(np.int8)
@@ -1135,14 +1166,27 @@ def canal_continuity_from_mask(
     except (TypeError, ValueError):
         w_eff = 0.5 * step
 
+    cids = np.zeros(len(xyz), dtype=np.int32)
+    label_struct = np.ones((3, 3, 3), dtype=np.int8)
     for side_val in (-1, 1):
         side_mask = vox_side == side_val
         if not bool(side_mask.any()):
             continue
-        u_cids = np.unique(cids[side_mask])
-        if u_cids.size == 1:
+        kk_s = kk[side_mask]
+        jj_s = jj[side_mask]
+        ii_s = ii[side_mask]
+        ks0, js0, is0 = int(kk_s.min()), int(jj_s.min()), int(ii_s.min())
+        sub_side = np.zeros(
+            (int(kk_s.max()) - ks0 + 1, int(jj_s.max()) - js0 + 1, int(ii_s.max()) - is0 + 1),
+            dtype=bool,
+        )
+        sub_side[kk_s - ks0, jj_s - js0, ii_s - is0] = True
+        comp_side, n_comp_side = ndimage.label(sub_side, structure=label_struct)
+        cids[side_mask] = comp_side[kk_s - ks0, jj_s - js0, ii_s - is0]
+        if n_comp_side == 1:
             sides[indices[side_mask]] = side_val
             continue
+        u_cids = np.arange(1, n_comp_side + 1, dtype=np.int32)
 
         # Tóm tắt từng thành phần 26-liên thông trên cùng bên
         comps = []
@@ -1152,6 +1196,7 @@ def canal_continuity_from_mask(
             st_c = np.unique(idx_c)
             s_lo, s_hi = int(st_c[0]), int(st_c[-1])
             t_c = trans_2d[m_c]
+            xyz_c = xyz[m_c]
             comps.append({
                 "st": st_c,
                 "s_lo": s_lo,
@@ -1159,6 +1204,11 @@ def canal_continuity_from_mask(
                 "lo_pts": t_c[idx_c == s_lo],
                 "hi_pts": t_c[idx_c == s_hi],
                 "t_all": t_c,
+                "xyz_all": xyz_c,
+                "t_centroid": np.mean(t_c, axis=0),
+                "t_median": np.median(t_c, axis=0),
+                "xyz_centroid": np.mean(xyz_c, axis=0),
+                "xyz_median": np.median(xyz_c, axis=0),
                 "idx_all": idx_c,
                 "n_vox": int(np.count_nonzero(m_c)),
                 "med_dxy": float(np.median(d_xy[m_c])),
@@ -1185,20 +1235,67 @@ def canal_continuity_from_mask(
                         st_map[st_int] = pts_i
             return st_map
 
+        def _stations_xyz_map(comp_list: list) -> dict:
+            xyz_map: dict = {}
+            for c_item in comp_list:
+                idx_a = c_item["idx_all"]
+                x_a = c_item["xyz_all"]
+                for st_i in c_item["st"]:
+                    st_int = int(st_i)
+                    pts_i = x_a[idx_a == st_int]
+                    if st_int in xyz_map:
+                        xyz_map[st_int] = np.vstack([xyz_map[st_int], pts_i])
+                    else:
+                        xyz_map[st_int] = pts_i
+            return xyz_map
+
         def _chain_consec_ok(comp_list: list) -> bool:
             st_map = _stations_trans_map(comp_list)
+            st_owners: dict = {}
+            for c_pos, c_item in enumerate(comp_list):
+                for st_i in c_item["st"]:
+                    st_owners.setdefault(int(st_i), set()).add(c_pos)
             st_sorted = sorted(st_map.keys())
             for k_i in range(len(st_sorted) - 1):
                 sa_i, sb_i = st_sorted[k_i], st_sorted[k_i + 1]
                 ds_mm = max(0.0, float(s[sb_i] - s[sa_i]))
-                if _min_transverse_dist_2d(st_map[sa_i], st_map[sb_i]) > _step_limit_for_gap(ds_mm):
+                lim_i = _step_limit_for_gap(ds_mm)
+                own_a, own_b = st_owners[sa_i], st_owners[sb_i]
+                if own_a != own_b or len(own_a) > 1 or len(own_b) > 1:
+                    if _transverse_jump_2d(st_map[sa_i], st_map[sb_i]) > lim_i:
+                        return False
+                elif _min_transverse_dist_2d(st_map[sa_i], st_map[sb_i]) > lim_i:
                     return False
+            # Enforce total chain transverse drift & corridor containment across components
+            # and inter-component endpoints (prevents thick-tube or tilted-island staircases).
+            if len(comp_list) >= 2:
+                comp_means = np.array([c_item["t_centroid"] for c_item in comp_list], dtype=np.float64)
+                comp_meds = np.array([c_item["t_median"] for c_item in comp_list], dtype=np.float64)
+                if _max_pairwise_dist(comp_means) > tol_trans + 1e-9:
+                    return False
+                if _max_pairwise_dist(comp_meds) > tol_trans + 1e-9:
+                    return False
+                hop_ends = [np.mean(comp_list[0]["hi_pts"], axis=0), np.mean(comp_list[-1]["lo_pts"], axis=0)]
+                for c_mid in comp_list[1:-1]:
+                    hop_ends.append(np.mean(c_mid["lo_pts"], axis=0))
+                    hop_ends.append(np.mean(c_mid["hi_pts"], axis=0))
+                if _max_pairwise_dist(np.array(hop_ends, dtype=np.float64)) > tol_trans + 1e-9:
+                    return False
+                if path_poly is not None:
+                    check_pts = np.vstack([
+                        np.array([c_item["xyz_centroid"] for c_item in comp_list], dtype=np.float64),
+                        np.array([c_item["xyz_median"] for c_item in comp_list], dtype=np.float64),
+                    ])
+                    d_cent, _ = _point_to_segments_nearest(check_pts, path_poly[:-1], path_poly[1:])
+                    if float(np.max(d_cent)) > path_center_tol + 1e-9:
+                        return False
             return True
 
         # Station-ordered, non-transitive 3D chain builder:
         # Each component attaches to at most one compatible chain (never transitive all-pairs
-        # chain-to-chain union), enforcing direct neighbor transverse continuity, cumulative
-        # inter-component transverse corridor <= tol_trans, and consecutive-station continuity.
+        # chain-to-chain union), enforcing direct neighbor center-to-center transverse continuity,
+        # cumulative inter-component transverse corridor <= tol_trans, start-to-end / all-pairs
+        # transverse drift containment, and consecutive-station continuity.
         chain_groups: list = []
         for cb in comps:
             best_g: Optional[int] = None
@@ -1211,16 +1308,18 @@ def canal_continuity_from_mask(
                     shared = np.intersect1d(all_st, cb["st"])
                     st_map = grp_info["st_map"]
                     if shared.size > 0:
-                        grp_shared_pts = np.vstack([st_map[int(si)] for si in shared])
-                        mb = np.isin(cb["idx_all"], shared)
-                        d_tr = _min_transverse_dist_2d(grp_shared_pts, cb["t_all"][mb])
+                        d_shared = [
+                            _transverse_jump_2d(st_map[int(si)], cb["t_all"][cb["idx_all"] == int(si)])
+                            for si in shared
+                        ]
+                        d_tr = max(d_shared)
                     else:
                         d_checks = []
                         prev_sts = all_st[all_st < cb["s_lo"]]
                         if prev_sts.size > 0:
                             p_st = int(prev_sts[-1])
                             gap_p = max(0.0, float(s[cb["s_lo"]] - s[p_st]))
-                            dp = _min_transverse_dist_2d(st_map[p_st], cb["lo_pts"])
+                            dp = _transverse_jump_2d(st_map[p_st], cb["lo_pts"])
                             if dp > _step_limit_for_gap(gap_p):
                                 continue
                             d_checks.append(dp)
@@ -1228,7 +1327,7 @@ def canal_continuity_from_mask(
                         if next_sts.size > 0:
                             n_st = int(next_sts[0])
                             gap_n = max(0.0, float(s[n_st] - s[cb["s_hi"]]))
-                            dn = _min_transverse_dist_2d(cb["hi_pts"], st_map[n_st])
+                            dn = _transverse_jump_2d(cb["hi_pts"], st_map[n_st])
                             if dn > _step_limit_for_gap(gap_n):
                                 continue
                             d_checks.append(dn)
@@ -1241,7 +1340,7 @@ def canal_continuity_from_mask(
                 else:
                     gap_s = max(0.0, float(s[cb["s_lo"]] - s[grp_info["s_hi"]]))
                     step_lim = _step_limit_for_gap(gap_s)
-                    d_tr = _min_transverse_dist_2d(grp_info["hi_pts"], cb["lo_pts"])
+                    d_tr = _transverse_jump_2d(grp_info["hi_pts"], cb["lo_pts"])
                     if d_tr > step_lim:
                         continue
 
@@ -1300,7 +1399,7 @@ def canal_continuity_from_mask(
             continue
 
         if side_val != site_side:
-            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -h["med_dxy"]))
+            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -round(h["med_dxy"], 6)))
             sides[best["st"]] = side_val
             continue
 
@@ -1320,7 +1419,7 @@ def canal_continuity_from_mask(
                 h for h in chains if h["s_start"] <= adj_hi and h["s_end"] >= adj_lo
             ]
         if len(competing) == 0:
-            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -h["med_dxy"]))
+            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -round(h["med_dxy"], 6)))
             sides[best["st"]] = side_val
             continue
         if len(competing) == 1:
@@ -1346,7 +1445,7 @@ def canal_continuity_from_mask(
                 return True
 
         primary = max(
-            competing, key=lambda h: (h["n_st"], h["span"], -h["med_dxy"], h["n_vox"])
+            competing, key=lambda h: (h["n_st"], h["span"], -round(h["med_dxy"], 6), h["n_vox"])
         )
         if _chain_fails(primary):
             # Giữ đúng chuỗi chính bị đứt để bảo toàn chẩn đoán canal_gap / canal_terminal thật
@@ -1355,7 +1454,7 @@ def canal_continuity_from_mask(
             failing = [h for h in competing if _chain_fails(h)]
             if failing:
                 # Một chuỗi cạnh tranh (thường gần cung hơn) bị đứt — giữ chuỗi bị đứt (fail closed)
-                chosen = min(failing, key=lambda h: (h["med_dxy"], -h["n_st"], -h["span"]))
+                chosen = min(failing, key=lambda h: (round(h["med_dxy"], 6), -h["n_st"], -h["span"]))
                 sides[chosen["st"]] = side_val
             # Nếu tất cả chuỗi cạnh tranh đều đạt riêng lẻ -> mập mờ (ambiguous association),
             # để trống sides[site_side] = 0 để require_continuous() fail closed.
