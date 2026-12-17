@@ -47,9 +47,10 @@ _ORIG_ARTIFACT_CLS = _Artifact
 _ORIG_AUDIT_LOG_LIST = getattr(_review_mod, "_AuditLogList", None)
 _ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH_CLS.__dict__.get("log")
 _ORIG_RG_FIELDS = frozenset(_ORIG_REVIEW_GRAPH_CLS().__dict__.keys())
-_ORIG_RG_LEGACY_FIELDS = frozenset({"a", "log"})
-_ORIG_RG_LOG_TYPES = (
-    (list, _ORIG_AUDIT_LOG_LIST) if isinstance(_ORIG_AUDIT_LOG_LIST, type) else (list,)
+_ORIG_RG_EXPECTED_LOG_TYPE = (
+    _ORIG_AUDIT_LOG_LIST
+    if ("_log_entries" in _ORIG_RG_FIELDS and isinstance(_ORIG_AUDIT_LOG_LIST, type))
+    else list
 )
 _ORIG_ART_FIELDS = frozenset({"id", "kind", "version", "state", "depends_on"})
 _ORIG_REJECT_DENSITY = _reject_quant_density
@@ -158,9 +159,12 @@ def _verify_exact_dict_keys(obj: Any, cls: type, expected_fields: frozenset) -> 
 
 
 def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[str, int]], int, int]:
+    if _ORIG_RG_LOG_PROP is not None:
+        if _ORIG_REVIEW_GRAPH_CLS.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+            raise PassiveFitStepError("ReviewGraph.log bị xóa hoặc thay thế — từ chối fail-closed")
     _assert_no_class_descriptors(
         _ORIG_REVIEW_GRAPH_CLS,
-        _ORIG_RG_FIELDS | _ORIG_RG_LEGACY_FIELDS | frozenset({"log", "_log_entries"}),
+        _ORIG_RG_FIELDS | frozenset({"log", "_log_entries"}),
         allowed_descriptors=(
             {(_ORIG_REVIEW_GRAPH_CLS, "log"): _ORIG_RG_LOG_PROP}
             if _ORIG_RG_LOG_PROP is not None
@@ -172,12 +176,13 @@ def _snapshot_review_graph(review_graph: _ReviewGraph) -> Tuple[Dict[str, Tuple[
     if (
         type(rg_dict) is not dict
         or not all(type(k) is str for k in rg_dict.keys())
-        or set(rg_dict.keys()) not in (_ORIG_RG_FIELDS, _ORIG_RG_LEGACY_FIELDS)
+        or set(rg_dict.keys()) != _ORIG_RG_FIELDS
     ):
         raise PassiveFitStepError("review_graph không có cấu trúc ReviewGraph hợp lệ hoặc chứa khóa EvilStr")
     art_map = rg_dict["a"]
-    log_list = rg_dict["_log_entries"] if "_log_entries" in rg_dict else rg_dict["log"]
-    if type(art_map) is not dict or type(log_list) not in _ORIG_RG_LOG_TYPES:
+    log_key = "_log_entries" if "_log_entries" in _ORIG_RG_FIELDS else "log"
+    log_list = rg_dict[log_key]
+    if type(art_map) is not dict or type(log_list) is not _ORIG_RG_EXPECTED_LOG_TYPE:
         raise PassiveFitStepError("review_graph.a / review_graph.log không hợp lệ")
     n_events = 0
     if "_events" in rg_dict:

@@ -1533,6 +1533,30 @@ def test_22_r2_p1_3_property_shadowing_internal_monkeypatch_and_review_graph_evi
     with pytest.raises(PassiveFitStepError):
         multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_evil_art)
 
+    # (d) AUDIT-V2110R4 P1: reject legacy 2-key __dict__ substitution, plain list in _log_entries,
+    # and replacing or deleting ReviewGraph.log class property on active #134 schema.
+    from ivn.review import ReviewGraph as _RGCls
+
+    rg_legacy = _RGCls()
+    rg_legacy.__dict__ = {"a": {}, "log": []}
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_legacy)
+
+    rg_plain_log = WorkflowGate(pathway="mandible").graph
+    object.__getattribute__(rg_plain_log, "__dict__")["_log_entries"] = []
+    with pytest.raises(PassiveFitStepError):
+        multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_plain_log)
+
+    rg_ok_cls = WorkflowGate(pathway="mandible").graph
+    with monkeypatch.context() as mp:
+        mp.setattr(_RGCls, "log", [], raising=False)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_ok_cls)
+    with monkeypatch.context() as mp:
+        mp.delattr(_RGCls, "log", raising=True)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_fail, review_graph=rg_ok_cls)
+
 
 def test_23_r2_p1_4_complexity_bounded_n8_k12_and_max_cap_n64_k32() -> None:
     """AUDIT-V2110 P1-4: bounded runtime for N=8,K=12 (<2s) and full advertised caps N=64,K=32 (<5s)."""
