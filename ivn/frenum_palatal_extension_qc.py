@@ -1025,14 +1025,38 @@ def _two_pass_centroid(pts: np.ndarray) -> np.ndarray:
     return c
 
 
+def _cluster_mean_coord(values: Sequence[float], name: str) -> float:
+    first = values[0]
+    if all(val == first for val in values):
+        if not _ISFINITE(first):
+            raise FrenumPalatalExtensionQCError(f"{name}: NON_FINITE_SUM_TERM")
+        return _clean_zero(float(first))
+    cnt = float(len(values))
+    m0 = _safe_fsum(values, name) / cnt
+    m1 = _safe_fsum([val - m0 for val in values], f"{name}_corr") / cnt
+    out = m0 + m1
+    if not _ISFINITE(out):
+        raise FrenumPalatalExtensionQCError(f"{name}: NON_FINITE_SUM")
+    return _clean_zero(out)
+
+
 def _validate_and_weld_closed_guide_mesh(
     v: np.ndarray,
     f: np.ndarray,
-) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[float], Optional[float]]:
+) -> Tuple[
+    bool,
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[float],
+    Optional[float],
+]:
     """Validate a closed, manifold, positively oriented, self-intersection-free guide mesh.
 
     Uses ``SO(3)``-invariant Euclidean vertex welding (``<= 1e-9 * max(1, scale)``) via
-    ``cKDTree`` + exact cluster mean, then checks:
+    ``cKDTree`` + exact cluster mean (retaining both centered ``v_final`` and original-frame
+    welded ``v_welded_lps``), then checks:
     - no duplicate vertex indices per face, no degenerate triangles,
     - every edge shared by EXACTLY 2 faces (closed + manifold) with opposite half-edges,
     - no non-manifold pinch vertices,
@@ -1040,12 +1064,12 @@ def _validate_and_weld_closed_guide_mesh(
     - zero self-intersections via ``ivn.mesh_selfint.self_intersections(..., check_patch=True)``.
     """
     if bool(np.any((f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2]))):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     ref_idx = np.unique(f)
     n_used = int(len(ref_idx))
     if n_used < 4 or len(f) < 4:
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     remap = np.full(len(v), -1, dtype=np.int64)
     remap[ref_idx] = np.arange(n_used, dtype=np.int64)
@@ -1068,13 +1092,13 @@ def _validate_and_weld_closed_guide_mesh(
         np.einsum("ij,ij->i", e20, e20),
     )
     if bool(np.any(max_edge_sq <= _DEGEN_EDGE_SQ_TOL)):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
     cross = np.cross(e01, p2 - p0)
     cross_sq = np.einsum("ij,ij->i", cross, cross)
     if not np.all(np.isfinite(cross_sq)):
         raise FrenumPalatalExtensionQCError("guide_mesh: NORMAL_OVERFLOW")
     if bool(np.any(cross_sq <= (_DEGEN_SIN_TOL * max_edge_sq) ** 2)):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # SO(3)-invariant Euclidean scale: bounding-sphere diameter around centroid.
     radii_sq = np.einsum("ij,ij->i", v_rel, v_rel)
@@ -1108,20 +1132,33 @@ def _validate_and_weld_closed_guide_mesh(
 
         weld_map = np.empty(n_used, dtype=np.int64)
         welded_coords: List[Tuple[float, float, float]] = []
+        welded_lps_coords: List[Tuple[float, float, float]] = []
         for nid, (_root_id, members) in enumerate(cluster_members.items()):
             for m_idx in members:
                 weld_map[m_idx] = nid
             if len(members) == 1:
                 row = v_rel[members[0]]
-                welded_coords.append((float(row[0]), float(row[1]), float(row[2])))
+                welded_coords.append((_clean_zero(float(row[0])), _clean_zero(float(row[1])), _clean_zero(float(row[2]))))
+                row_lps = v_used[members[0]]
+                welded_lps_coords.append(
+                    (_clean_zero(float(row_lps[0])), _clean_zero(float(row_lps[1])), _clean_zero(float(row_lps[2])))
+                )
             else:
-                m_pts = v_rel[np.asarray(members, dtype=np.int64)]
-                inv_cnt = 1.0 / float(len(members))
+                m_idx_arr = np.asarray(members, dtype=np.int64)
+                m_pts = v_rel[m_idx_arr]
                 welded_coords.append(
                     (
-                        _safe_fsum(m_pts[:, 0].tolist(), "weld_mean") * inv_cnt,
-                        _safe_fsum(m_pts[:, 1].tolist(), "weld_mean") * inv_cnt,
-                        _safe_fsum(m_pts[:, 2].tolist(), "weld_mean") * inv_cnt,
+                        _cluster_mean_coord(m_pts[:, 0].tolist(), "weld_mean"),
+                        _cluster_mean_coord(m_pts[:, 1].tolist(), "weld_mean"),
+                        _cluster_mean_coord(m_pts[:, 2].tolist(), "weld_mean"),
+                    )
+                )
+                m_lps = v_used[m_idx_arr]
+                welded_lps_coords.append(
+                    (
+                        _cluster_mean_coord(m_lps[:, 0].tolist(), "weld_mean_lps"),
+                        _cluster_mean_coord(m_lps[:, 1].tolist(), "weld_mean_lps"),
+                        _cluster_mean_coord(m_lps[:, 2].tolist(), "weld_mean_lps"),
                     )
                 )
 
@@ -1133,11 +1170,12 @@ def _validate_and_weld_closed_guide_mesh(
                 | (f_topo[:, 0] == f_topo[:, 2])
             )
         ):
-            return False, None, None, None, None, None
+            return False, None, None, None, None, None, None
         v_topo = np.asarray(welded_coords, dtype=np.float64)
+        v_welded_lps = np.asarray(welded_lps_coords, dtype=np.float64)
         n_topo = len(welded_coords)
         if n_topo < 4:
-            return False, None, None, None, None, None
+            return False, None, None, None, None, None, None
 
         # Re-verify face non-degeneracy on welded coordinates.
         wp0 = v_topo[f_topo[:, 0]]
@@ -1151,31 +1189,32 @@ def _validate_and_weld_closed_guide_mesh(
             np.einsum("ij,ij->i", we20, we20),
         )
         if bool(np.any(wmax_sq <= _DEGEN_EDGE_SQ_TOL)):
-            return False, None, None, None, None, None
+            return False, None, None, None, None, None, None
         wcross = np.cross(we01, wp2 - wp0)
         wcross_sq = np.einsum("ij,ij->i", wcross, wcross)
         if not np.all(np.isfinite(wcross_sq)) or bool(np.any(wcross_sq <= (_DEGEN_SIN_TOL * wmax_sq) ** 2)):
-            return False, None, None, None, None, None
+            return False, None, None, None, None, None, None
     else:
         f_topo = f_used
         v_topo = v_rel
+        v_welded_lps = v_used
         n_topo = n_used
         wcross_sq = cross_sq
 
     # Closed + manifold edge check: EVERY undirected edge must have EXACTLY 2 incident faces.
     et = _build_edge_table(f_topo, n_topo)
     if bool(np.any(et.group_count != 2)):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # Consistent outward orientation: the two half-edges along every edge must run in opposite directions.
     h0 = et.order[et.group_start]
     h1 = et.order[et.group_start + 1]
     if bool(np.any(et.a[h0] == et.a[h1])):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # No non-manifold pinch vertices (single fan per vertex).
     if bool(_pinch_vertices(f_topo, et, n_topo).any()):
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # Every closed connected component must have strictly positive signed outward volume.
     n_comp, lab = _face_labels(et)
@@ -1192,7 +1231,7 @@ def _validate_and_weld_closed_guide_mesh(
         det_terms = np.einsum("ij,ij->i", cp0, np.cross(cp1, cp2))
         vol_c = _safe_fsum(det_terms.tolist(), "component_volume") / 6.0
         if vol_c <= 0.0:
-            return False, None, None, None, None, None
+            return False, None, None, None, None, None, None
         comp_vols.append(vol_c)
         if n_comp > 1:
             comp_face_lists.append(fc)
@@ -1200,15 +1239,15 @@ def _validate_and_weld_closed_guide_mesh(
 
     total_vol = _safe_fsum(comp_vols, "guide_volume")
     if not _ISFINITE(total_vol) or total_vol <= 0.0:
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # Self-intersection check (exact rational Möller + coplanar positive-area overlap check).
     try:
         n_hits, _n_cops = _SELF_INTERSECTIONS(v_topo, f_topo, check_patch=True)
     except ValueError:
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
     if int(n_hits) > 0:
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
     # Reject nested concentric outward shells (volume double-counting) and inter-component
     # vertex-to-face/edge or edge-to-edge kissing (non-manifold contact without shared vertices).
@@ -1251,7 +1290,7 @@ def _validate_and_weld_closed_guide_mesh(
                 p_rep = pts_c[0]
                 if bool(np.all((p_rep >= lo_o - sweep_pad) & (p_rep <= hi_o + sweep_pad))):
                     if _generalized_winding_number(p_rep, comp_tris[oid]) > 0.5:
-                        return False, None, None, None, None, None
+                        return False, None, None, None, None, None, None
 
                 # 2. Inter-component vertex-to-face/edge kissing check (distance <= weld_tol).
                 in_o = np.all((pts_c >= lo_o - sweep_pad) & (pts_c <= hi_o + sweep_pad), axis=1)
@@ -1265,7 +1304,7 @@ def _validate_and_weld_closed_guide_mesh(
                         )
                         if cand.size > 0:
                             if float(np.min(_point_to_triangles_dist_sq(pt, tri_o[cand]))) <= kiss_tol_sq:
-                                return False, None, None, None, None, None
+                                return False, None, None, None, None, None, None
 
                 # 3. Inter-component edge-to-edge interior/endpoint contact check (distance <= weld_tol).
                 if cid < oid:
@@ -1321,7 +1360,7 @@ def _validate_and_weld_closed_guide_mesh(
                                         )
                                         <= kiss_tol_sq
                                     ):
-                                        return False, None, None, None, None, None
+                                        return False, None, None, None, None, None, None
 
     # Recenter welded mesh once more on unique welded vertices so centroid is independent of
     # duplicate vertex multiplicity (e.g. STL soup vs indexed mesh -> bit-identical centering!).
@@ -1332,9 +1371,9 @@ def _validate_and_weld_closed_guide_mesh(
     face_areas = 0.5 * np.sqrt(np.maximum(0.0, wcross_sq))
     total_area = _safe_fsum(face_areas.tolist(), "guide_surface_area")
     if not _ISFINITE(total_area) or total_area <= 0.0:
-        return False, None, None, None, None, None
+        return False, None, None, None, None, None, None
 
-    return True, v_final, f_topo, centroid_final, _clean_zero(total_area), _clean_zero(total_vol)
+    return True, v_final, v_welded_lps, f_topo, centroid_final, _clean_zero(total_area), _clean_zero(total_vol)
 
 
 # =============================================================================
@@ -1514,7 +1553,7 @@ def _original_polyline_clearance(pts: np.ndarray, tri: np.ndarray, pad: float) -
     # With no surface crossing the whole connected polyline is on one side.
     if _generalized_winding_number(pts[0], tri) > 0.5:
         return 0.0
-    return math.sqrt(best_sq)
+    return _clean_zero(math.sqrt(best_sq))
 
 
 def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
@@ -1824,6 +1863,79 @@ def _polyline_to_closed_mesh_distance(
     return _clean_zero(best_dist)
 
 
+def _exact_posterior_palatal_overextension_mm(
+    v_welded_lps: np.ndarray,
+    plane_point_lps: Tuple[float, float, float],
+    anterior_normal_raw_lps: Tuple[float, float, float],
+    anterior_normal_unit_lps: Tuple[float, float, float],
+) -> float:
+    """Exact posterior palatal over-extension free of recentering and tangential lever-arm cancellation.
+
+    Evaluates ``dot(plane_point_lps - v_welded_lps, anterior_normal_lps) / ||anterior_normal_lps||``
+    directly from un-centered original welded LPS coordinates and un-rounded ``anterior_normal_lps``
+    using exact ``Fraction`` dot products, certified upper-bound branch-and-bound pruning, and
+    100-digit ``Decimal`` square-root conversion.
+    """
+    p_arr = np.asarray(plane_point_lps, dtype=np.float64)
+    n_unit_arr = np.asarray(anterior_normal_unit_lps, dtype=np.float64)
+    diff = p_arr[None, :] - v_welded_lps
+    if not np.all(np.isfinite(diff)):
+        raise FrenumPalatalExtensionQCError("posterior_palatal_overextension_mm: NON_FINITE")
+    signed_fast = np.einsum("ij,j->i", diff, n_unit_arr)
+    if not np.all(np.isfinite(signed_fast)):
+        raise FrenumPalatalExtensionQCError("posterior_palatal_overextension_mm: NON_FINITE")
+
+    eps = float(np.finfo(np.float64).eps)
+    p_l1 = abs(plane_point_lps[0]) + abs(plane_point_lps[1]) + abs(plane_point_lps[2])
+    v_l1 = np.sum(np.abs(v_welded_lps), axis=1)
+    err_bound = 128.0 * eps * np.maximum(1.0, p_l1 + v_l1)
+    upper = signed_fast + err_bound
+    max_upper = float(np.max(upper))
+    if max_upper <= 0.0:
+        return 0.0
+
+    cert_lower = float(np.max(signed_fast - err_bound))
+    cand = np.flatnonzero((upper > 0.0) & (upper >= cert_lower))
+    if cand.size == 0:
+        return 0.0
+    if cand.size > 1:
+        order = np.argsort(upper[cand], kind="mergesort")[::-1]
+        cand = cand[order]
+    cand_upper = upper[cand].tolist()
+
+    p0 = _FRACTION(plane_point_lps[0])
+    p1 = _FRACTION(plane_point_lps[1])
+    p2 = _FRACTION(plane_point_lps[2])
+    n0 = _FRACTION(anterior_normal_raw_lps[0])
+    n1 = _FRACTION(anterior_normal_raw_lps[1])
+    n2 = _FRACTION(anterior_normal_raw_lps[2])
+    n_sq = n0 * n0 + n1 * n1 + n2 * n2
+
+    max_num = _FRACTION(0)
+    best_lb = 0.0
+    for idx_c, (vx, vy, vz) in enumerate(v_welded_lps[cand].tolist()):
+        if cand_upper[idx_c] <= best_lb:
+            break
+        num = (p0 - _FRACTION(vx)) * n0 + (p1 - _FRACTION(vy)) * n1 + (p2 - _FRACTION(vz)) * n2
+        if num > max_num:
+            max_num = num
+            approx_sq = float((max_num * max_num) / n_sq)
+            if _ISFINITE(approx_sq) and approx_sq > 0.0:
+                best_lb = max(0.0, math.sqrt(approx_sq) * (1.0 - 8.0 * eps) - 1e-300)
+
+    if max_num <= 0:
+        return 0.0
+
+    val_sq = (max_num * max_num) / n_sq
+    with _LOCALCONTEXT() as ctx:
+        ctx.prec = 100
+        dec_val = (_DECIMAL(val_sq.numerator) / _DECIMAL(val_sq.denominator)).sqrt()
+        out = float(dec_val)
+    if not _ISFINITE(out):
+        raise FrenumPalatalExtensionQCError("posterior_palatal_overextension_mm: NON_FINITE")
+    return _clean_zero(max(0.0, out))
+
+
 # =============================================================================
 # Public QC Evaluator
 # =============================================================================
@@ -1874,18 +1986,22 @@ def evaluate_frenum_palatal_extension_qc(
 
     vib_enforced = False
     vib_unit_normal: Optional[Tuple[float, float, float]] = None
+    vib_raw_normal: Optional[Tuple[float, float, float]] = None
     vib_point: Optional[Tuple[float, float, float]] = None
     if vibrating_line is not None:
         vib_raw = _validate_vibrating_line_raw(vibrating_line)
-        vib_unit_normal = _safe_unit_vec3(vib_raw["anterior_normal_lps"], "vibrating_line.anterior_normal_lps")
+        vib_raw_normal = vib_raw["anterior_normal_lps"]
+        vib_unit_normal = _safe_unit_vec3(vib_raw_normal, "vibrating_line.anterior_normal_lps")
         vib_point = vib_raw["plane_point_lps"]
         vib_enforced = bool(vib_raw["enforce_posterior_limit"])
 
     v_arr = _coerce_vertices(guide_vertices_lps, "guide_vertices_lps")
     f_arr = _coerce_faces(guide_faces, len(v_arr), "guide_faces")
 
-    topo_ok, v_rel, f_topo, centroid, area_mm2, vol_mm3 = _validate_and_weld_closed_guide_mesh(v_arr, f_arr)
-    if not topo_ok or v_rel is None or f_topo is None or centroid is None:
+    topo_ok, v_rel, v_welded_lps, f_topo, centroid, area_mm2, vol_mm3 = _validate_and_weld_closed_guide_mesh(
+        v_arr, f_arr
+    )
+    if not topo_ok or v_rel is None or v_welded_lps is None or f_topo is None or centroid is None:
         return FrenumPalatalExtensionQC(
             case_id=clean_case_id,
             thresholds=thresholds,
@@ -1914,6 +2030,7 @@ def evaluate_frenum_palatal_extension_qc(
 
     # Exact continuous 3D triangle-to-polyline-segment clearances.
     tri = v_rel[f_topo]
+    tri_welded_lps: Optional[np.ndarray] = None
     tlo = tri.min(axis=1)
     thi = tri.max(axis=1)
     r_max_sq = float(np.max(np.einsum("ij,ij->i", v_rel, v_rel)))
@@ -1950,7 +2067,9 @@ def evaluate_frenum_palatal_extension_qc(
         else:
             limit = req_mm + thr_raw["min_frenum_clearance_margin_mm"]
         if abs(dist_mm - limit) <= roundoff + _boundary_tol(limit):
-            dist_mm = _original_polyline_clearance(pts_arr, v_arr[f_arr], roundoff)
+            if tri_welded_lps is None:
+                tri_welded_lps = v_welded_lps[f_topo]
+            dist_mm = _original_polyline_clearance(pts_arr, tri_welded_lps, roundoff)
         margin_mm = _clean_zero(dist_mm - req_mm)
         impinged = _structure_is_impinged(
             anatomy_kind=kind,
@@ -1988,13 +2107,13 @@ def evaluate_frenum_palatal_extension_qc(
 
     # Exact posterior palatal vibrating-line over-extension over all welded mesh vertices.
     posterior_over: Optional[float] = None
-    if vib_unit_normal is not None and vib_point is not None:
-        p_plane_rel = np.asarray(vib_point, dtype=np.float64) - centroid
-        n_arr = np.asarray(vib_unit_normal, dtype=np.float64)
-        signed_post = np.einsum("ij,j->i", p_plane_rel[None, :] - v_rel, n_arr)
-        if not np.all(np.isfinite(signed_post)):
-            raise FrenumPalatalExtensionQCError("posterior_palatal_overextension_mm: NON_FINITE")
-        posterior_over = _clean_zero(max(0.0, float(np.max(signed_post))))
+    if vib_unit_normal is not None and vib_raw_normal is not None and vib_point is not None:
+        posterior_over = _exact_posterior_palatal_overextension_mm(
+            v_welded_lps=v_welded_lps,
+            plane_point_lps=vib_point,
+            anterior_normal_raw_lps=vib_raw_normal,
+            anterior_normal_unit_lps=vib_unit_normal,
+        )
 
     reasons, status, passed = _expected_failure_reasons_and_status(
         mesh_topology_valid=True,

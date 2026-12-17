@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import collections
 from copy import deepcopy
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import json
 import math
@@ -2128,3 +2129,408 @@ def test_16_r3_p2_1_edge_to_edge_contact_and_p2_2_volume_oracle_regression() -> 
         assert abs(qc_07.guide_volume_mm3 - vol_07_oracle) < 1e-11  # type: ignore[operator]
         assert abs(vol_07_oracle - 1440.0) < 1e-10
         assert frenum_palatal_extension_diagnostics([qc_07])["status"] == "PASS"
+
+
+# =============================================================================
+# 14. Audit V2160R3 Regressions (R5): P0-1 Vibrating-Line Exactness,
+#     P1-1 Welded Original-Frame STL Soup Clearance, & P1-2 ReviewGraph Hardening
+# =============================================================================
+
+
+def _independent_exact_posterior_overextension_oracle(
+    verts: np.ndarray,
+    plane_pt: Tuple[float, float, float],
+    normal_raw: Tuple[float, float, float],
+) -> float:
+    """Independent exact Fraction + 100-digit Decimal oracle for posterior over-extension."""
+    pf = (Fraction(plane_pt[0]), Fraction(plane_pt[1]), Fraction(plane_pt[2]))
+    nf = (Fraction(normal_raw[0]), Fraction(normal_raw[1]), Fraction(normal_raw[2]))
+    n_sq = nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]
+    assert n_sq > 0
+    max_num = Fraction(0)
+    for row in verts:
+        vx, vy, vz = Fraction(float(row[0])), Fraction(float(row[1])), Fraction(float(row[2]))
+        num = (pf[0] - vx) * nf[0] + (pf[1] - vy) * nf[1] + (pf[2] - vz) * nf[2]
+        if num > max_num:
+            max_num = num
+    if max_num <= 0:
+        return 0.0
+    val_sq = (max_num * max_num) / n_sq
+    with localcontext() as ctx:
+        ctx.prec = 100
+        return float((Decimal(val_sq.numerator) / Decimal(val_sq.denominator)).sqrt())
+
+
+def _load_build_review_graph():
+    try:
+        from ImplantVNLib.logic.workflow_gate import build_review_graph
+
+        return build_review_graph
+    except ModuleNotFoundError as exc:
+        if exc.name != "pydicom":
+            raise
+        import importlib.util as ilu
+
+        wg_path = _SLICER_LIB_PARENT / "ImplantVNLib" / "logic" / "workflow_gate.py"
+        wg_spec = ilu.spec_from_file_location("workflow_gate_standalone", wg_path)
+        assert wg_spec is not None and wg_spec.loader is not None
+        wg_mod = ilu.module_from_spec(wg_spec)
+        sys.modules[wg_spec.name] = wg_mod
+        wg_spec.loader.exec_module(wg_mod)
+        return wg_mod.build_review_graph
+
+
+def test_17_r5_p0_1_recentering_and_tangential_lever_arm_vibrating_line_exactness() -> None:
+    """AUDIT_V2160R3 P0-1: Zero false passes and zero false failures across all 64 trials of
+    Repro A (L=1e9 recentering) and all 64 trials of Repro B (5e8 tangential lever arm) in
+    both core and chairside diagnostics.
+    """
+    thr = FrenumPalatalThresholds(0.0, 0.5, 0.5, 1.5, 12.0)
+    ceiling = 0.5 + 1e-9
+
+    # (a) Repro A: L=1e9, h=10.0 tetrahedron across seeds 21600..21631 x delta in {0.500000005, 0.499999995}.
+    v_tet = np.array(
+        [[0.0, 0.0, 0.0], [1e9, 0.0, 0.0], [0.51234567e9, 10.0, 0.0], [0.39e9, 2.5, 1.2e8]],
+        dtype=np.float64,
+    )
+    f_tet = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+
+    for seed in range(21600, 21632):
+        rot, trans = _random_se3(seed, t_norm=1000.0)
+        verts = _apply_se3_pts(rot, trans, v_tet)
+        n_arr = rot @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        n_vec = (float(n_arr[0]), float(n_arr[1]), float(n_arr[2]))
+        for delta in (0.500000005, 0.499999995):
+            pt_arr = verts[0] + delta * np.asarray(n_vec, dtype=np.float64)
+            pt = (float(pt_arr[0]), float(pt_arr[1]), float(pt_arr[2]))
+            oracle = _independent_exact_posterior_overextension_oracle(verts, pt, n_vec)
+            exp_passed = oracle <= ceiling
+            exp_status = "PASS" if exp_passed else "FAIL"
+            exp_reasons = () if exp_passed else ("POSTERIOR_VIBRATING_LINE_OVEREXTENSION",)
+            # Verify delta=0.500000005 strictly fails and delta=0.499999995 strictly passes.
+            assert exp_passed is (delta < 0.5)
+
+            vib = VibratingLinePlaneSpec(pt, n_vec, True)
+            qc = evaluate_frenum_palatal_extension_qc(
+                verts,
+                f_tet,
+                relief_structures=(),
+                vibrating_line=vib,
+                flange_edge_thickness_mm=2.0,
+                flange_extension_depth_mm=5.0,
+                thresholds=thr,
+                case_id=f"R5-REPROA-{seed}",
+            )
+            diag = frenum_palatal_extension_diagnostics([qc])
+            assert qc.posterior_palatal_overextension_mm == oracle
+            assert (qc.status, qc.passed, qc.failure_reasons) == (exp_status, exp_passed, exp_reasons)
+            assert (diag["overall_status"], diag["passed"]) == (exp_status, exp_passed)
+            assert diag["max_posterior_palatal_overextension_mm_overall"] == oracle
+
+            # Verify STL-soup and extreme power-of-2 scaled normals on seed=21605 (audit false-PASS witness).
+            if seed == 21605:
+                vs, fs = _stl_soup(verts, f_tet)
+                for scale_pow in (1.0, float(2**600), math.ldexp(1.0, -800)):
+                    n_scaled = (n_vec[0] * scale_pow, n_vec[1] * scale_pow, n_vec[2] * scale_pow)
+                    qc_sc = evaluate_frenum_palatal_extension_qc(
+                        vs,
+                        fs,
+                        relief_structures=(),
+                        vibrating_line=VibratingLinePlaneSpec(pt, n_scaled, True),
+                        flange_edge_thickness_mm=2.0,
+                        flange_extension_depth_mm=5.0,
+                        thresholds=thr,
+                        case_id="R5-REPROA-SOUP",
+                    )
+                    assert qc_sc.posterior_palatal_overextension_mm == oracle
+                    assert (qc_sc.status, qc_sc.passed, qc_sc.failure_reasons) == (exp_status, exp_passed, exp_reasons)
+
+    # (b) Repro B: 10x10x10 mm box near origin + 5e8 tangential lever arm across seeds 21600..21631.
+    v_box, f_box = _closed_box_mesh(0.0, 10.0, 0.0, 10.0, 0.0, 10.0)
+    for seed in range(21600, 21632):
+        rot, trans = _random_se3(seed, t_norm=10.0)
+        verts = _apply_se3_pts(rot, trans, v_box)
+        n_arr = rot @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        n_vec = (float(n_arr[0]), float(n_arr[1]), float(n_arr[2]))
+        tangential = rot @ np.array([0.0, 5e8, 0.0], dtype=np.float64)
+        for delta in (0.500000005, 0.499999995):
+            pt_arr = verts[0] + delta * n_arr + tangential
+            pt = (float(pt_arr[0]), float(pt_arr[1]), float(pt_arr[2]))
+            oracle = _independent_exact_posterior_overextension_oracle(verts, pt, n_vec)
+            exp_passed = oracle <= ceiling
+            exp_status = "PASS" if exp_passed else "FAIL"
+            exp_reasons = () if exp_passed else ("POSTERIOR_VIBRATING_LINE_OVEREXTENSION",)
+
+            qc = evaluate_frenum_palatal_extension_qc(
+                verts,
+                f_box,
+                relief_structures=(),
+                vibrating_line=VibratingLinePlaneSpec(pt, n_vec, True),
+                flange_edge_thickness_mm=2.0,
+                flange_extension_depth_mm=5.0,
+                thresholds=thr,
+                case_id=f"R5-REPROB-{seed}",
+            )
+            diag = frenum_palatal_extension_diagnostics([qc])
+            assert qc.posterior_palatal_overextension_mm == oracle
+            assert (qc.status, qc.passed, qc.failure_reasons) == (exp_status, exp_passed, exp_reasons)
+            assert (diag["overall_status"], diag["passed"]) == (exp_status, exp_passed)
+            assert diag["max_posterior_palatal_overextension_mm_overall"] == oracle
+
+    # (c) Zero-threshold tangential lever-arm sign boundary (thr_max_post_over == 0.0, ceiling == 1e-9).
+    thr_zero = FrenumPalatalThresholds(0.0, 0.5, 0.0, 1.5, 12.0)
+    rot_z, trans_z = _random_se3(21620, t_norm=10.0)
+    verts_z = _apply_se3_pts(rot_z, trans_z, v_box)
+    n_z = tuple(float(x) for x in (rot_z @ np.array([1.0, 0.0, 0.0], dtype=np.float64)))
+    tang_z = rot_z @ np.array([0.0, 5e8, 0.0], dtype=np.float64)
+    for delta_z in (5e-8, -5e-8):
+        pt_z_arr = verts_z[0] + delta_z * np.asarray(n_z, dtype=np.float64) + tang_z
+        pt_z = (float(pt_z_arr[0]), float(pt_z_arr[1]), float(pt_z_arr[2]))
+        oracle_z = _independent_exact_posterior_overextension_oracle(verts_z, pt_z, n_z)
+        exp_pass_z = oracle_z <= 1e-9
+        qc_z = evaluate_frenum_palatal_extension_qc(
+            verts_z,
+            f_box,
+            relief_structures=(),
+            vibrating_line=VibratingLinePlaneSpec(pt_z, n_z, True),
+            flange_edge_thickness_mm=2.0,
+            flange_extension_depth_mm=5.0,
+            thresholds=thr_zero,
+        )
+        assert qc_z.posterior_palatal_overextension_mm == oracle_z
+        assert qc_z.passed is exp_pass_z
+
+
+def test_18_r5_p1_1_welded_stl_soup_original_frame_monotonic_clearance() -> None:
+    """AUDIT_V2160R3 P1-1: Original-frame recheck inside the roundoff band MUST evaluate on the
+    welded closed mesh v_welded_lps[f_topo] (never switching to unwelded open STL soup v_arr[f_arr]).
+    """
+    v_box, f_box = _closed_box_mesh(0.0, 5e8, 0.0, 5e8, 0.0, 5e8)
+    v_soup_base, f_soup = _stl_soup(v_box, f_box)
+    thr = FrenumPalatalThresholds(0.0, 0.5, 0.0, 1.5, 12.0)
+
+    def _query_y(vs: np.ndarray, yq: float, req: float = 0.5) -> FrenumPalatalExtensionQC:
+        pt = (2.5e8, yq, 2.5e8)
+        spec = AnatomicalReliefPolylineSpec("MNT-SOUP", "mental_nerve_emergence", (pt, pt), req)
+        return evaluate_frenum_palatal_extension_qc(
+            vs,
+            f_soup,
+            relief_structures=[spec],
+            vibrating_line=None,
+            flange_edge_thickness_mm=2.0,
+            flange_extension_depth_mm=5.0,
+            thresholds=FrenumPalatalThresholds(0.0, req, 0.0, 1.5, 12.0),
+        )
+
+    # (a) dy = -0.1 mm on the two y=0 front-face triangles (faces 4, 5 -> vertices 12..17).
+    # Welded front-face y at (2.5e8, *, 2.5e8) is -1/24 = -0.041666666666666664 mm.
+    vs_neg = v_soup_base.copy()
+    vs_neg[12:18, 1] -= 0.1
+    qc_neg_out = _query_y(vs_neg, -0.54169)
+    qc_neg_in = _query_y(vs_neg, -0.54167)
+    qc_neg_in_fail = _query_y(vs_neg, -0.541663)
+    qc_neg_out_fail = _query_y(vs_neg, -0.54166)
+    assert qc_neg_out.mesh_topology_valid is True and qc_neg_in.mesh_topology_valid is True
+    assert qc_neg_out.status == "PASS" and qc_neg_out.passed is True
+    assert qc_neg_in.status == "PASS" and qc_neg_in.passed is True
+    assert qc_neg_in_fail.status == "FAIL" and qc_neg_in_fail.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+    assert qc_neg_out_fail.status == "FAIL" and qc_neg_out_fail.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+    assert qc_neg_out.min_mental_emergence_clearance_mm == pytest.approx(0.54169 - 1.0 / 24.0, abs=1e-7)
+    assert qc_neg_in.min_mental_emergence_clearance_mm == pytest.approx(0.54167 - 1.0 / 24.0, abs=1e-12)
+    assert qc_neg_in_fail.min_mental_emergence_clearance_mm == pytest.approx(0.541663 - 1.0 / 24.0, abs=1e-12)
+    assert qc_neg_out_fail.min_mental_emergence_clearance_mm == pytest.approx(0.54166 - 1.0 / 24.0, abs=1e-7)
+    # Moving 20 nm closer (-0.54169 -> -0.54167) decreases clearance smoothly by ~20 nm (zero 58.35 um jump!).
+    step_20nm = qc_neg_out.min_mental_emergence_clearance_mm - qc_neg_in.min_mental_emergence_clearance_mm  # type: ignore[operator]
+    assert step_20nm == pytest.approx(2e-5, abs=5e-8)
+
+    # Monotonic sweep across both sides of the roundoff band and the 0.5 mm threshold for dy = -0.1 mm.
+    ys_neg = [-0.54160, -0.54165, -0.54166, -0.54166667, -0.54167, -0.54168, -0.54169, -0.54172, -0.54180]
+    dists_neg = [_query_y(vs_neg, yq).min_mental_emergence_clearance_mm for yq in ys_neg]
+    for d_closer, d_farther in zip(dists_neg, dists_neg[1:]):
+        assert d_closer is not None and d_farther is not None
+        assert d_farther > d_closer
+
+    # (b) dy = +0.1 mm on the two y=0 front-face triangles (welded front-face y at center is +1/24 mm).
+    vs_pos = v_soup_base.copy()
+    vs_pos[12:18, 1] += 0.1
+    qc_pos_in = _query_y(vs_pos, -0.45833)
+    qc_pos_out = _query_y(vs_pos, -0.458355)
+    assert qc_pos_in.status == "FAIL" and qc_pos_in.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+    assert qc_pos_out.status == "PASS" and qc_pos_out.passed is True
+    assert qc_pos_in.min_mental_emergence_clearance_mm == pytest.approx(0.45833 + 1.0 / 24.0, abs=1e-12)
+    assert qc_pos_out.min_mental_emergence_clearance_mm == pytest.approx(0.458355 + 1.0 / 24.0, abs=1e-7)
+    # Moving farther (-0.45833 -> -0.458355) MUST strictly increase measured clearance by ~25 nm!
+    step_25nm = qc_pos_out.min_mental_emergence_clearance_mm - qc_pos_in.min_mental_emergence_clearance_mm  # type: ignore[operator]
+    assert step_25nm == pytest.approx(2.5e-5, abs=5e-8)
+
+    ys_pos = [-0.45828, -0.45832, -0.45833, -0.45833333, -0.45834, -0.458355, -0.45838, -0.45845]
+    dists_pos = [_query_y(vs_pos, yq).min_mental_emergence_clearance_mm for yq in ys_pos]
+    for d_closer, d_farther in zip(dists_pos, dists_pos[1:]):
+        assert d_closer is not None and d_farther is not None
+        assert d_farther > d_closer
+
+    # (c) Buried query inside welded mesh with req < roundoff MUST trigger _original_polyline_clearance
+    # on the closed welded mesh and return exact 0.0 mm FAIL (never open-soup winding leakage).
+    qc_buried_band = _query_y(vs_pos, 0.08, req=2e-6)
+    assert qc_buried_band.status == "FAIL" and qc_buried_band.min_mental_emergence_clearance_mm == 0.0
+
+    # (d) Vibrating-line over-extension on displaced STL soup uses welded vertex cluster means.
+    # Corner (5e8, 0, 5e8) (corner 5) has 4 incident faces, 2 shifted by dy = -0.1 -> welded y = -0.05 mm.
+    vib_weld = VibratingLinePlaneSpec(
+        plane_point_lps=(2.5e8, 0.45, 2.5e8),
+        anterior_normal_lps=(0.0, 1.0, 0.0),
+        enforce_posterior_limit=True,
+    )
+    qc_vib_weld = evaluate_frenum_palatal_extension_qc(
+        vs_neg,
+        f_soup,
+        relief_structures=(),
+        vibrating_line=vib_weld,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=5.0,
+        thresholds=thr,
+    )
+    assert qc_vib_weld.posterior_palatal_overextension_mm == pytest.approx(0.50, abs=1e-12)
+
+
+def test_19_r5_p1_2_review_graph_mro_descriptors_events_and_artifact_tampering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT_V2160R3 P1-2: Reject descriptor shadowing across ReviewGraph.__mro__ & Artifact.__mro__,
+    overridden __getattribute__/__getattr__/__dict__, non-list/corrupt _events, EvilStr keys in a,
+    and tampered Artifact items, while preserving valid clinical ReviewGraph workflows read-only.
+    """
+    build_review_graph = _load_build_review_graph()
+    v, f, relief, vib, thr = _maxillary_pass_fixture()
+    qc = evaluate_frenum_palatal_extension_qc(
+        v,
+        f,
+        relief_structures=relief,
+        vibrating_line=vib,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+
+    class EvilStr(str):
+        pass
+
+    class NonDataTrapDescriptor:
+        def __get__(self, obj, objtype=None):  # pragma: no cover - must NEVER execute
+            pytest.fail("injected non-data descriptor executed")
+
+    # 1. Positive baseline: mandible, maxilla, both, plus valid clinician transitions & cascade supersede.
+    for pathway, exp_count in (("mandible", 13), ("maxilla", 13), ("both", 14)):
+        g_ok = build_review_graph(pathway)
+        assert len(g_ok.a) == exp_count and len(g_ok.log) == exp_count
+        snap_ok = deepcopy((g_ok.a, g_ok.log, g_ok.events()))
+        diag_ok = frenum_palatal_extension_diagnostics([qc], case_tag=f"RG-{pathway}", review_graph=g_ok)
+        assert diag_ok["status"] == "PASS" and diag_ok["review_graph_attached"] is True
+        assert diag_ok["review_graph_mutated"] is False
+        assert (g_ok.a, g_ok.log, g_ok.events()) == snap_ok
+
+    g_flow = build_review_graph("mandible")
+    g_flow.transition("case_intake", "under_review", by="BS. Minh", note="create")
+    g_flow.transition("case_intake", "approved", by="BS. Minh", note="duyệt hồ sơ")
+    g_flow.new_version("case_intake", by="BS. Minh")
+    snap_flow = deepcopy((g_flow.a, g_flow.log, g_flow.events()))
+    diag_flow = frenum_palatal_extension_diagnostics([qc], review_graph=g_flow)
+    assert diag_flow["status"] == "PASS" and (g_flow.a, g_flow.log, g_flow.events()) == snap_flow
+
+    def _assert_reject(graph_obj: object) -> None:
+        with pytest.raises(FrenumPalatalExtensionStepError, match="review_graph:"):
+            frenum_palatal_extension_diagnostics([qc], review_graph=graph_obj)
+
+    # 2. Exact P1-2 descriptor attacks on ReviewGraph._log_entries, ReviewGraph.a, and all _GRAPH_FIELDS!
+    g_desc = build_review_graph("mandible")
+    for field_name in tuple(vars(g_desc)):
+        for injected in (
+            property(lambda self: [] if field_name != "a" else {}),
+            property(lambda self: pytest.fail(f"property {field_name} executed")),
+            NonDataTrapDescriptor(),
+            "class_attr_shadow",
+        ):
+            with monkeypatch.context() as mp:
+                mp.setattr(ReviewGraph, field_name, injected, raising=False)
+                _assert_reject(g_desc)
+
+    # 3. Overridden ReviewGraph.__getattribute__ / __getattr__ / Artifact descriptors.
+    with monkeypatch.context() as mp:
+        mp.setattr(ReviewGraph, "__getattribute__", lambda self, name: object.__getattribute__(self, name))
+        _assert_reject(g_desc)
+    with monkeypatch.context() as mp:
+        mp.setattr(ReviewGraph, "__getattr__", lambda self, name: None, raising=False)
+        _assert_reject(g_desc)
+    with monkeypatch.context() as mp:
+        mp.setattr(Artifact, "__getattribute__", lambda self, name: object.__getattribute__(self, name))
+        _assert_reject(g_desc)
+    for art_field in ("id", "kind", "version", "state", "depends_on"):
+        with monkeypatch.context() as mp:
+            mp.setattr(Artifact, art_field, property(lambda self: pytest.fail("Artifact property executed")), raising=False)
+            _assert_reject(g_desc)
+
+    # 4. Corrupt / desynced _events & cross-graph _AuditLogList owner swap.
+    for bad_events in (None, (), {}, "bad", [], [None] * 13):
+        g_ev = build_review_graph("mandible")
+        g_ev._events = bad_events  # type: ignore[assignment]
+        _assert_reject(g_ev)
+
+    g_ev_tamper = build_review_graph("mandible")
+    g_ev_tamper._events[0] = dict(g_ev_tamper._events[0], by="forged_actor")
+    _assert_reject(g_ev_tamper)
+
+    g_ev_key = build_review_graph("mandible")
+    ev0 = dict(g_ev_key._events[0])
+    t_val = ev0.pop("t")
+    ev0[EvilStr("t")] = t_val
+    g_ev_key._events[0] = ev0
+    _assert_reject(g_ev_key)
+
+    g_swap_a = build_review_graph("mandible")
+    g_swap_b = build_review_graph("mandible")
+    g_swap_a._log_entries = g_swap_b._log_entries
+    _assert_reject(g_swap_a)
+
+    # 5. EvilStr keys and tampered Artifact entries in g.a!
+    g_evil_add = build_review_graph("mandible")
+    g_evil_add.a[EvilStr("forged")] = "bad"  # type: ignore[assignment]
+    _assert_reject(g_evil_add)
+
+    g_evil_swap = build_review_graph("mandible")
+    art_ci = g_evil_swap.a.pop("case_intake")
+    g_evil_swap.a[EvilStr("case_intake")] = art_ci
+    spec_ci = g_evil_swap._artifact_specs.pop("case_intake")
+    g_evil_swap._artifact_specs[EvilStr("case_intake")] = spec_ci
+    _assert_reject(g_evil_swap)
+
+    g_bad_art_val = build_review_graph("mandible")
+    g_bad_art_val.a["case_intake"] = "bad"  # type: ignore[assignment]
+    _assert_reject(g_bad_art_val)
+
+    for attr_k, bad_v in (
+        ("id", "other_id"),
+        ("id", EvilStr("case_intake")),
+        ("kind", "forged_kind"),
+        ("kind", EvilStr("intake")),
+        ("version", 0),
+        ("version", True),
+        ("state", "forged_state"),
+        ("state", EvilStr("draft_ai")),
+        ("depends_on", ()),
+        ("depends_on", ["nonexistent_dep"]),
+        ("depends_on", [EvilStr("fdi_site")]),
+    ):
+        g_art_t = build_review_graph("mandible")
+        object.__setattr__(g_art_t.a["case_intake"], attr_k, bad_v)
+        _assert_reject(g_art_t)
+
+    g_art_extra = build_review_graph("mandible")
+    object.__getattribute__(g_art_extra.a["case_intake"], "__dict__")["extra"] = 1
+    _assert_reject(g_art_extra)
+
+    # Forged cyclic dependency even when _artifact_specs and _events are co-mutated.
+    g_cycle = build_review_graph("mandible")
+    g_cycle.a["case_intake"].depends_on = ["fdi_site"]
+    g_cycle._artifact_specs["case_intake"] = ("intake", ("fdi_site",))
+    g_cycle._events[0] = dict(g_cycle._events[0], depends_on=("fdi_site",))
+    _assert_reject(g_cycle)

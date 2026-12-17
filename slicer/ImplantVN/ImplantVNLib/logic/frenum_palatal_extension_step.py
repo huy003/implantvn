@@ -42,7 +42,17 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED_SRC,
+    Artifact as _ARTIFACT_CLS,
+    ReviewGraph as _REVIEW_GRAPH_CLS,
+    _FORBIDDEN_ID_CATS as _REVIEW_FORBIDDEN_ID_CATS_SRC,
+    _REQUIRED_CREATE_EVENT_KEYS as _REVIEW_REQ_CREATE_EV_KEYS_SRC,
+    _REQUIRED_EVENT_KEYS as _REVIEW_REQ_EV_KEYS_SRC,
+    _REQUIRED_LOG_KEYS as _REVIEW_REQ_LOG_KEYS_SRC,
+    _RESERVED_NOTE_RE as _REVIEW_RESERVED_NOTE_RE,
+    _parse_tz_timestamp as _REVIEW_PARSE_TZ_TS,
+)
 
 __all__ = [
     "FrenumPalatalExtensionStepError",
@@ -58,6 +68,7 @@ _LOG = _math_mod.log
 _LOG1P = _math_mod.log1p
 _PI = _math_mod.pi
 _UNIDATA_NORM = _unicodedata_mod.normalize
+_UNIDATA_CAT = _unicodedata_mod.category
 
 _VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
@@ -65,14 +76,37 @@ _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 _DICOM_GEOM_KEYS: FrozenSet[str] = frozenset(DICOM_GEOMETRY_ALLOWLIST_KEYS)
 
+_REVIEW_ALLOWED_STATES: FrozenSet[str] = frozenset(_REVIEW_ALLOWED_SRC.keys())
+_REVIEW_FORBIDDEN_ID_CATS: FrozenSet[str] = frozenset(_REVIEW_FORBIDDEN_ID_CATS_SRC)
+_REVIEW_REQ_LOG_KEYS: FrozenSet[str] = frozenset(_REVIEW_REQ_LOG_KEYS_SRC)
+_REVIEW_REQ_EV_KEYS: FrozenSet[str] = frozenset(_REVIEW_REQ_EV_KEYS_SRC)
+_REVIEW_REQ_CREATE_EV_KEYS: FrozenSet[str] = frozenset(_REVIEW_REQ_CREATE_EV_KEYS_SRC)
+_ARTIFACT_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ARTIFACT_CLS))
+
 # ReviewGraph stores the legacy log directly and exposes the audit log via
-# a property on newer runtimes. Inspect only the original backing storage.
+# a property on newer runtimes. Inspect only the original backing storage
+# and reject any descriptor/attribute tampering across ReviewGraph.__mro__.
+_NO_ATTR = object()
 _graph_sample = _REVIEW_GRAPH_CLS()
-_GRAPH_FIELDS = frozenset(vars(_graph_sample))
-_NO_LOG_PROPERTY = object()
-_GRAPH_LOG_PROPERTY = _REVIEW_GRAPH_CLS.__dict__.get("log", _NO_LOG_PROPERTY)
+_GRAPH_FIELDS: FrozenSet[str] = frozenset(object.__getattribute__(_graph_sample, "__dict__").keys())
+_GRAPH_GUARDED_CLS_ATTRS: FrozenSet[str] = _GRAPH_FIELDS | frozenset({"log"})
+_RG_CLS_DICT_INIT = type.__getattribute__(_REVIEW_GRAPH_CLS, "__dict__")
+_RG_ORIG_DICT_DESC = _RG_CLS_DICT_INIT.get("__dict__", _NO_ATTR)
+_RG_ORIG_GETATTR = _RG_CLS_DICT_INIT.get("__getattr__", _NO_ATTR)
+_GRAPH_LOG_PROPERTY = _RG_CLS_DICT_INIT.get("log", _NO_ATTR)
+_RG_ORIG_GUARDED_ATTRS: Dict[str, Any] = {
+    attr_name: _RG_CLS_DICT_INIT.get(attr_name, _NO_ATTR)
+    for attr_name in _GRAPH_GUARDED_CLS_ATTRS
+}
 _GRAPH_LOG_FIELD = "_log_entries" if "_log_entries" in _GRAPH_FIELDS else "log"
-_GRAPH_LOG_TYPE = type(vars(_graph_sample)[_GRAPH_LOG_FIELD])
+_GRAPH_LOG_SAMPLE = object.__getattribute__(_graph_sample, "__dict__")[_GRAPH_LOG_FIELD]
+_GRAPH_LOG_TYPE = type(_GRAPH_LOG_SAMPLE)
+_GRAPH_LOG_HAS_OWNER = (
+    hasattr(_GRAPH_LOG_SAMPLE, "__dict__")
+    and "_owner" in object.__getattribute__(_GRAPH_LOG_SAMPLE, "__dict__")
+)
+del _RG_CLS_DICT_INIT
+del _GRAPH_LOG_SAMPLE
 del _graph_sample
 
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(_ALLOWED_REASONS_SRC)
@@ -161,24 +195,270 @@ def _exact_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _is_clean_artifact_label(value: Any) -> bool:
+    if type(value) is not str or not value.strip() or value != value.strip():
+        return False
+    return not any(
+        ord(ch) < 32 or ord(ch) == 127 or _UNIDATA_CAT(ch) in _REVIEW_FORBIDDEN_ID_CATS
+        for ch in value
+    )
+
+
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     """Read-only verification of optional ``ReviewGraph`` without mutating any attribute."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise FrenumPalatalExtensionStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
-    state = object.__getattribute__(review_graph, "__dict__")
+
+    # Verify ReviewGraph and Artifact MROs & descriptors without ever invoking __get__.
+    if (
+        type.__getattribute__(_REVIEW_GRAPH_CLS, "__getattribute__") is not object.__getattribute__
+        or type.__getattribute__(_ARTIFACT_CLS, "__getattribute__") is not object.__getattribute__
+    ):
+        raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+    if "__getattr__" in type.__getattribute__(_ARTIFACT_CLS, "__dict__"):
+        raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+
+    rg_mro = type.__getattribute__(_REVIEW_GRAPH_CLS, "__mro__")
+    if rg_mro != (_REVIEW_GRAPH_CLS, object):
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE")
+    for base in rg_mro:
+        if base is object:
+            break
+        cls_dict = type.__getattribute__(base, "__dict__")
+        if any(type(k) is not str for k in cls_dict):
+            raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if "__getattribute__" in cls_dict:
+            raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if base is _REVIEW_GRAPH_CLS:
+            if cls_dict.get("__dict__", _NO_ATTR) is not _RG_ORIG_DICT_DESC:
+                raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            if cls_dict.get("__getattr__", _NO_ATTR) is not _RG_ORIG_GETATTR:
+                raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            if cls_dict.get("log", _NO_ATTR) is not _GRAPH_LOG_PROPERTY:
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE")
+            for attr_name, orig_obj in _RG_ORIG_GUARDED_ATTRS.items():
+                if cls_dict.get(attr_name, _NO_ATTR) is not orig_obj:
+                    raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        else:
+            desc = cls_dict.get("__dict__")
+            if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
+                raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            if "__getattr__" in cls_dict:
+                raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            for attr_name in _GRAPH_GUARDED_CLS_ATTRS:
+                if attr_name in cls_dict:
+                    raise FrenumPalatalExtensionStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+
+    try:
+        state = object.__getattribute__(review_graph, "__dict__")
+    except AttributeError:
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE") from None
     if (
         type(state) is not dict
         or any(type(key) is not str for key in state)
         or state.keys() != _GRAPH_FIELDS
-        or _REVIEW_GRAPH_CLS.__dict__.get("log", _NO_LOG_PROPERTY) is not _GRAPH_LOG_PROPERTY
     ):
         raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE")
+
     artifacts = state["a"]
     log_entries = state[_GRAPH_LOG_FIELD]
     if type(artifacts) is not dict or type(log_entries) is not _GRAPH_LOG_TYPE:
         raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+    if _GRAPH_LOG_HAS_OWNER:
+        try:
+            log_state = object.__getattribute__(log_entries, "__dict__")
+        except AttributeError:
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS") from None
+        if (
+            type(log_state) is not dict
+            or any(type(k) is not str for k in log_state)
+            or log_state.get("_owner") is not review_graph
+        ):
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+
+    has_specs = "_artifact_specs" in _GRAPH_FIELDS
+    specs: Dict[str, Any] = {}
+    if has_specs:
+        raw_specs = state["_artifact_specs"]
+        if (
+            type(raw_specs) is not dict
+            or any(type(k) is not str for k in raw_specs)
+            or raw_specs.keys() != artifacts.keys()
+        ):
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+        specs = raw_specs
+    if "_chain_bindings" in _GRAPH_FIELDS and type(state["_chain_bindings"]) is not dict:
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+    if "_retired_decision_seals" in _GRAPH_FIELDS and type(state["_retired_decision_seals"]) is not set:
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+    if "_version_bump_ns" in _GRAPH_FIELDS and type(state["_version_bump_ns"]) is not dict:
+        raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+    if "_graph_nonce" in _GRAPH_FIELDS:
+        nonce = state["_graph_nonce"]
+        if type(nonce) is not str or not nonce:
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_STATE")
+
+    dep_map: Dict[str, Tuple[str, ...]] = {}
+    for a_idx, (aid, art) in enumerate(artifacts.items()):
+        if not _is_clean_artifact_label(aid):
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT_KEY")
+        try:
+            raw_art = _VALIDATE_STRICT_DC(
+                art,
+                _ARTIFACT_FIELDS,
+                label=f"review_graph.a[{a_idx}]",
+                expected_type=_ARTIFACT_CLS,
+            )
+        except PhiF06GuardError:
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT") from None
+        art_id = raw_art["id"]
+        art_kind = raw_art["kind"]
+        art_ver = raw_art["version"]
+        art_state = raw_art["state"]
+        art_deps = raw_art["depends_on"]
+        if type(art_id) is not str or art_id != aid:
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+        if not _is_clean_artifact_label(art_kind):
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+        if type(art_ver) is not int or art_ver < 1:
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+        if type(art_state) is not str or art_state not in _REVIEW_ALLOWED_STATES:
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+        if type(art_deps) is not list:
+            raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+        seen_deps: Set[str] = set()
+        for dep in art_deps:
+            if (
+                not _is_clean_artifact_label(dep)
+                or dep == aid
+                or dep in seen_deps
+                or dep not in artifacts
+            ):
+                raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+            seen_deps.add(dep)
+        deps_tuple = tuple(art_deps)
+        dep_map[aid] = deps_tuple
+        if has_specs:
+            sp = specs.get(aid)
+            if (
+                type(sp) is not tuple
+                or len(sp) != 2
+                or type(sp[0]) is not str
+                or sp[0] != art_kind
+                or type(sp[1]) is not tuple
+                or any(type(d) is not str for d in sp[1])
+                or sp[1] != deps_tuple
+            ):
+                raise FrenumPalatalExtensionStepError("review_graph: INVALID_ARTIFACT")
+
+    # Acyclic dependency check via 3-color DFS (zero method calls on review_graph).
+    color: Dict[str, int] = {}
+    for start_aid in dep_map:
+        if color.get(start_aid, 0) != 0:
+            continue
+        stack_dfs: List[Tuple[str, int]] = [(start_aid, 0)]
+        while stack_dfs:
+            node, phase = stack_dfs.pop()
+            if phase == 1:
+                color[node] = 2
+                continue
+            if color.get(node, 0) == 2:
+                continue
+            color[node] = 1
+            stack_dfs.append((node, 1))
+            for dep_node in dep_map[node]:
+                st = color.get(dep_node, 0)
+                if st == 1:
+                    raise FrenumPalatalExtensionStepError("review_graph: CYCLIC_TOPOLOGY")
+                if st == 0:
+                    stack_dfs.append((dep_node, 0))
+
+    if "_events" in _GRAPH_FIELDS:
+        events = state["_events"]
+        if type(events) is not list or len(events) != len(log_entries):
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+        prev_dt = None
+        created_specs: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+        for le, ev in zip(log_entries, events):
+            if (
+                type(le) is not dict
+                or type(ev) is not dict
+                or any(type(k) is not str for k in le)
+                or any(type(k) is not str for k in ev)
+            ):
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            op = ev.get("op")
+            if type(op) is not str:
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            exp_ev_keys = _REVIEW_REQ_CREATE_EV_KEYS if op == "create" else _REVIEW_REQ_EV_KEYS
+            if le.keys() != _REVIEW_REQ_LOG_KEYS or ev.keys() != exp_ev_keys:
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            log_t = le["t"]
+            ev_t = ev["t"]
+            log_dt = _REVIEW_PARSE_TZ_TS(log_t)
+            ev_dt = _REVIEW_PARSE_TZ_TS(ev_t)
+            if log_dt is None or ev_dt is None or log_t != ev_t or (prev_dt is not None and ev_dt < prev_dt):
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            prev_dt = ev_dt
+
+            ev_aid = ev["artifact"]
+            ev_ver = ev["version"]
+            ev_from = ev["from"]
+            ev_to = ev["to"]
+            ev_by = ev["by"]
+            ev_note = ev["note"]
+            log_note = le["note"]
+            if (
+                type(ev_aid) is not str
+                or ev_aid not in artifacts
+                or type(ev_ver) is not int
+                or ev_ver < 1
+                or not (ev_from is None or (type(ev_from) is str and ev_from in _REVIEW_ALLOWED_STATES))
+                or type(ev_to) is not str
+                or ev_to not in _REVIEW_ALLOWED_STATES
+                or type(ev_by) is not str
+                or not ev_by.strip()
+                or type(ev_note) is not str
+                or type(log_note) is not str
+            ):
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            if (
+                type(le["artifact"]) is not str
+                or le["artifact"] != ev_aid
+                or (le["from"] is not None if ev_from is None else (type(le["from"]) is not str or le["from"] != ev_from))
+                or type(le["to"]) is not str
+                or le["to"] != ev_to
+                or type(le["by"]) is not str
+                or le["by"] != ev_by
+            ):
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            exp_note = (
+                f"clinician_note: {ev_note}"
+                if op == "transition" and _REVIEW_RESERVED_NOTE_RE.fullmatch(ev_note) is not None
+                else ev_note
+            )
+            if log_note != exp_note:
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+            if op == "create":
+                ev_kind = ev["kind"]
+                ev_deps = ev["depends_on"]
+                if (
+                    ev_aid in created_specs
+                    or type(ev_kind) is not str
+                    or type(ev_deps) not in (tuple, list)
+                    or any(type(d) is not str for d in ev_deps)
+                ):
+                    raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+                created_specs[ev_aid] = (ev_kind, tuple(ev_deps))
+        if has_specs and created_specs != specs:
+            raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_EVENTS")
+    else:
+        for le in log_entries:
+            if type(le) is not dict or any(type(k) is not str for k in le):
+                raise FrenumPalatalExtensionStepError("review_graph: MALFORMED_CONTAINERS")
+
     return {
         "attached": True,
         "mutated": False,
