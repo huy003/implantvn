@@ -65,6 +65,8 @@ _UNIT_TOL = 1e-6
 _COVERAGE_COMPLETE_TOL = 1e-4
 _BOUNDARY_REL_TOL = 1e-9
 _REVERIFY_REL_TOL = 1e-9
+_SE3_COND_SCALE_FLOOR_MM = 2000.0
+_SE3_COND_ULP_FACTOR = 8.0 * 2.220446049250313e-16
 
 
 class CustomAbutmentStepError(ValueError):
@@ -261,6 +263,14 @@ def _independent_spec_curve_metrics(
     if not math.isfinite(perim) or perim <= 1e-9:
         raise CustomAbutmentStepError("margin_curve_lps: ZERO_PERIMETER")
 
+    spec_scale = max(
+        _SE3_COND_SCALE_FLOOR_MM,
+        p_rad,
+        max(abs(c) for c in plat),
+        max(max(abs(c) for c in pt) for pt in curve),
+    )
+    dr_nom_tol = 0.75 * _SE3_COND_ULP_FACTOR * spec_scale
+
     max_flare = 0.0
 
     def _flare_at(u_v: float, v_v: float, z_v: float) -> float:
@@ -269,7 +279,7 @@ def _independent_spec_curve_metrics(
             raise CustomAbutmentStepError("margin_curve_lps: VERTEX_ON_AXIS")
         z_eff = 0.0 if z_v < 0.0 else z_v
         dr = r_v - p_rad
-        if dr <= 0.0:
+        if dr <= dr_nom_tol:
             return 0.0
         return max(0.0, math.degrees(math.atan2(dr, z_eff)))
 
