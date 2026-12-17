@@ -41,42 +41,155 @@ class AscStepPhiF06Error(AscEmergenceStepError, PhiF06GuardError):
 
 _REVIEW_GRAPH = _review.ReviewGraph
 _AUDIT_LOG = _review._AuditLogList
+_ARTIFACT = _review.Artifact
 _LOG_PROPERTY = _REVIEW_GRAPH.__dict__.get("log")
-_GRAPH_FIELDS = frozenset({
-    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
-    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
-})
+_GRAPH_FIELDS = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _AUDIT_LOG,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
+}
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ARTIFACT))
+_ARTIFACT_STATES = frozenset(_review.ALLOWED)
+_LOG_KEYS = _review._REQUIRED_LOG_KEYS
+_EVENT_KEYS = _review._REQUIRED_EVENT_KEYS
+_CREATE_KEYS = _review._REQUIRED_CREATE_EVENT_KEYS
+_RESERVED_NOTE = _review._RESERVED_NOTE_RE
+
+
+def _storage_layout(cls, fields):
+    # Pin absence as well as identity, without resolving any descriptors.
+    names = fields | {"__dict__", "__getattribute__", "__getattr__"}
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = []
+    for base in mro:
+        if base is object or base is list:
+            continue
+        namespace = type.__getattribute__(base, "__dict__")
+        present = {name: namespace[name] for name in names if name in namespace}
+        entries.append((base, present, names.difference(present)))
+    return cls, mro, tuple(entries)
+
+
+_REVIEW_LAYOUTS = (
+    _storage_layout(_REVIEW_GRAPH, set(_GRAPH_FIELDS) | {"log", "add", "__deepcopy__"}),
+    _storage_layout(_ARTIFACT, _ARTIFACT_FIELDS),
+    _storage_layout(_AUDIT_LOG, {
+        "_owner", "__iter__", "__len__", "__delitem__", "__setitem__", "pop",
+        "clear", "remove", "sort", "reverse", "append", "extend", "insert",
+    }),
+)
+
+
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise AscEmergenceStepError("review_graph: INVALID_CLASS_LAYOUT")
+        # PythonSlicer 3.9 defines list.__getattribute__ natively. Only pin user classes.
+        for base, originals, absent in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (not all(type(k) is str for k in namespace)
+                    or any(k in namespace for k in absent)
+                    or any(k not in namespace or namespace[k] is not v for k, v in originals.items())):
+                raise AscEmergenceStepError("review_graph: INVALID_DESCRIPTOR")
+
+
+def _plain_dict(value: Any) -> bool:
+    # A str subclass can run code even during dict-keys equality.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _validate_review_history(events: list, log: list, specs: dict) -> None:
+    if list.__len__(events) != list.__len__(log):
+        raise AscEmergenceStepError("review_graph: INVALID_LOG_LENGTH")
+    created: Set[str] = set()
+    for event, entry in zip(list.__iter__(events), list.__iter__(log)):
+        if (not _plain_dict(event) or not _plain_dict(entry) or entry.keys() != _LOG_KEYS
+                or type(event.get("op")) is not str):
+            raise AscEmergenceStepError("review_graph: INVALID_RECORD")
+        create = event["op"] == "create"
+        if (event.keys() != (_CREATE_KEYS if create else _EVENT_KEYS)
+                or type(event["version"]) is not int or event["version"] < 1):
+            raise AscEmergenceStepError("review_graph: INVALID_EVENT")
+        for key in _LOG_KEYS:
+            value = event[key]
+            if key == "from" and value is None and entry[key] is None:
+                continue
+            if type(value) is not str or type(entry[key]) is not str:
+                raise AscEmergenceStepError("review_graph: INVALID_RECORD")
+            # ReviewGraph escapes reserved transition notes only in the displayed log.
+            if key == "note" and event["op"] == "transition" and _RESERVED_NOTE.fullmatch(value):
+                value = f"clinician_note: {value}"
+            if entry[key] != value:
+                raise AscEmergenceStepError("review_graph: LOG_EVENT_MISMATCH")
+        aid = event["artifact"]
+        if create:
+            deps = event["depends_on"]
+            if (aid in created or type(event["kind"]) is not str
+                    or (type(deps) is not tuple and type(deps) is not list)
+                    or not all(type(dep) is str for dep in deps)
+                    or specs.get(aid) != (event["kind"], tuple(deps))):
+                raise AscEmergenceStepError("review_graph: INVALID_CREATION")
+            created.add(aid)
+    if created != specs.keys():
+        raise AscEmergenceStepError("review_graph: MISSING_CREATION")
 
 
 def _validate_review_graph(graph: Any) -> None:
     """Check the V2-138 storage directly, without calling a log descriptor or mutating the graph."""
-    if (
-        type(graph) is not _REVIEW_GRAPH
-        or vars(_review).get("ReviewGraph") is not _REVIEW_GRAPH
-        or vars(_review).get("_AuditLogList") is not _AUDIT_LOG
-        or type(_LOG_PROPERTY) is not property
-        or _REVIEW_GRAPH.__dict__.get("log") is not _LOG_PROPERTY
-    ):
-        raise AscEmergenceStepError("review_graph: invalid ReviewGraph type or log descriptor")
-    state = vars(graph)
-    if type(state) is not dict or any(type(k) is not str for k in state) or state.keys() != _GRAPH_FIELDS:
-        raise AscEmergenceStepError("review_graph: invalid ReviewGraph fields")
-    for key in ("a", "_artifact_specs", "_version_bump_ns"):
-        mapping = state[key]
-        if type(mapping) is not dict or any(type(k) is not str for k in mapping):
-            raise AscEmergenceStepError("review_graph: invalid ReviewGraph mapping")
+    module = object.__getattribute__(_review, "__dict__")
+    if (type(graph) is not _REVIEW_GRAPH or type(_LOG_PROPERTY) is not property
+            or module.get("ReviewGraph") is not _REVIEW_GRAPH
+            or module.get("_AuditLogList") is not _AUDIT_LOG or module.get("Artifact") is not _ARTIFACT):
+        raise AscEmergenceStepError("review_graph: INVALID_GRAPH_OR_LOG_DESCRIPTOR")
+    _check_review_layouts()
+    state = object.__getattribute__(graph, "__dict__")
+    if (not _plain_dict(state) or state.keys() != _GRAPH_FIELDS.keys()
+            or any(type(state[k]) is not cls for k, cls in _GRAPH_FIELDS.items())):
+        raise AscEmergenceStepError("review_graph: INVALID_FIELDS")
+
+    artifacts, specs = state["a"], state["_artifact_specs"]
+    bumps, nonce = state["_version_bump_ns"], state["_graph_nonce"]
+    if (not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys()
+            or not _plain_dict(bumps) or not all(type(ns) is int for ns in bumps.values())
+            or not all(type(k) is str for k in state["_retired_decision_seals"])
+            or len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)):
+        raise AscEmergenceStepError("review_graph: INVALID_STORAGE")
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ARTIFACT:
+            raise AscEmergenceStepError("review_graph: INVALID_ARTIFACT")
+        art = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(art) or art.keys() != _ARTIFACT_FIELDS:
+            raise AscEmergenceStepError("review_graph: INVALID_ARTIFACT")
+        deps, spec = art["depends_on"], specs[aid]
+        if (type(art["id"]) is not str or art["id"] != aid or type(art["kind"]) is not str
+                or type(art["state"]) is not str or art["state"] not in _ARTIFACT_STATES
+                or type(art["version"]) is not int or art["version"] < 1
+                or type(deps) is not list or not all(type(dep) is str for dep in deps)
+                or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+                or type(spec[1]) is not tuple or not all(type(dep) is str for dep in spec[1])
+                or spec != (art["kind"], tuple(deps))):
+            raise AscEmergenceStepError("review_graph: INVALID_ARTIFACT_SPEC")
+
+    for chain, record in state["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise AscEmergenceStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1):
+                raise AscEmergenceStepError("review_graph: INVALID_BINDING")
+
     log = state["_log_entries"]
-    if (
-        type(log) is not _AUDIT_LOG
-        or type(vars(log)) is not dict
-        or any(type(k) is not str for k in vars(log))
-        or vars(log).get("_owner") is not graph
-        or type(state["_events"]) is not list
-        or type(state["_chain_bindings"]) is not dict
-        or type(state["_retired_decision_seals"]) is not set
-        or type(state["_graph_nonce"]) is not str
-    ):
-        raise AscEmergenceStepError("review_graph: invalid ReviewGraph storage")
+    log_state = object.__getattribute__(log, "__dict__")
+    if (not _plain_dict(log_state) or set(log_state.keys()) != {"_owner"}
+            or log_state["_owner"] is not graph):
+        raise AscEmergenceStepError("review_graph: INVALID_LOG_OWNER")
+    _validate_review_history(state["_events"], log, specs)
 
 
 _MAX_SITES = 64
