@@ -17,6 +17,7 @@ Design & Security Guarantees:
 """
 from __future__ import annotations
 
+from dataclasses import fields as _dc_fields
 import json
 import math
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
@@ -41,11 +42,21 @@ from ivn.primary_stability_loading_qc import (
     PrimaryStabilityLoadingError,
     PrimaryStabilityLoadingQC,
     SitePrimaryStabilityMeasurement,
-    _LOADING_ID_MARKER,
     _MIN_COINCIDENT_MM,
+    _has_loading_id_marker,
     _has_support_area,
 )
-from ivn.review import ReviewGraph as _ORIG_REVIEW_GRAPH, _AuditLogList
+from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
+    Artifact as _Artifact,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList,
+    _REQUIRED_CREATE_EVENT_KEYS,
+    _REQUIRED_EVENT_KEYS,
+    _REQUIRED_LOG_KEYS,
+    _RESERVED_NOTE_RE,
+    _parse_tz_timestamp,
+)
 
 __all__ = [
     "PrimaryStabilityLoadingStepError",
@@ -76,31 +87,182 @@ _GRAPH_FIELD_TYPES = {
     "_version_bump_ns": dict,
     "_graph_nonce": str,
 }
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_Artifact))
+_REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
+
+
+def _storage_layout(cls, fields):
+    # Pin raw descriptors and their absence. Inherited methods must stay inherited.
+    names = fields | {"__dict__", "__getattribute__", "__getattr__"}
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = []
+    for base in mro:
+        # PythonSlicer 3.9 has a native list.__getattribute__.
+        if base is object or base is list:
+            continue
+        namespace = type.__getattribute__(base, "__dict__")
+        originals = tuple((name, name in namespace, namespace.get(name)) for name in names)
+        entries.append((base, originals))
+    return cls, mro, tuple(entries)
+
+
+_REVIEW_LAYOUTS = (
+    _storage_layout(_ORIG_REVIEW_GRAPH, set(_GRAPH_FIELD_TYPES) | {"log", "add", "__deepcopy__"}),
+    _storage_layout(_Artifact, _ARTIFACT_FIELDS),
+    _storage_layout(_AuditLogList, {
+        "_owner", "__iter__", "__len__", "__delitem__", "__setitem__", "pop", "clear",
+        "remove", "sort", "reverse", "append", "extend", "insert",
+    }),
+)
+
+
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_CLASS_LAYOUT")
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (
+                any(type(k) is not str for k in namespace)
+                or (cls is _AuditLogList and "_owner" in namespace)
+                or (cls is _ORIG_REVIEW_GRAPH and any(k in namespace for k in _GRAPH_FIELD_TYPES))
+                or any(
+                    (name in namespace) != present or namespace.get(name) is not original
+                    for name, present, original in originals
+                )
+            ):
+                raise PrimaryStabilityLoadingStepError("review_graph: INVALID_DESCRIPTOR")
+
+
+def _plain_dict(value: object) -> bool:
+    # Even a literal lookup or a keys-view comparison can invoke a hostile __eq__.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _check_review_metadata(state: Dict[str, Any]) -> None:
+    nonce = state["_graph_nonce"]
+    bumps = state["_version_bump_ns"]
+    if (
+        len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
+        or not _plain_dict(bumps)
+        or any(type(ns) is not int or ns < 0 for ns in bumps.values())
+        or any(type(seal) is not str for seal in state["_retired_decision_seals"])
+    ):
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_METADATA")
+    # Decision chain keys are tuples of (artifact ID, version) pairs.
+    for chain, record in state["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1
+            ):
+                raise PrimaryStabilityLoadingStepError("review_graph: INVALID_BINDING")
+
+
+def _review_artifact_states(artifacts: dict, specs: dict) -> Dict[str, Tuple[int, str]]:
+    if not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys():
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_KEYS")
+    current = {}
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _Artifact:
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_ARTIFACT")
+        raw = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(raw) or raw.keys() != _ARTIFACT_FIELDS:
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_ARTIFACT")
+        spec, deps = specs[aid], raw["depends_on"]
+        if (
+            type(raw["id"]) is not str or raw["id"] != aid or not aid
+            or type(raw["kind"]) is not str or not raw["kind"]
+            or type(raw["version"]) is not int or raw["version"] < 1
+            or type(raw["state"]) is not str or raw["state"] not in _REVIEW_STATES
+            or type(deps) is not list or any(type(d) is not str for d in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+            or spec != (raw["kind"], tuple(deps))
+        ):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_ARTIFACT")
+        current[aid] = (raw["version"], raw["state"])
+    return current
+
+
+def _check_review_records(events: list, log: list, specs: dict, current: dict) -> None:
+    if list.__len__(log) != list.__len__(events):
+        raise PrimaryStabilityLoadingStepError("review_graph: INVALID_LOG_LENGTH")
+    previous = None
+    seen = {}
+    for event, entry in zip(list.__iter__(events), list.__iter__(log)):
+        if not _plain_dict(event) or not _plain_dict(entry):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        op = event.get("op")
+        if type(op) is not str or op not in ("create", "transition", "new_version", "cascade_superseded", "manual"):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        keys = _REQUIRED_CREATE_EVENT_KEYS if op == "create" else _REQUIRED_EVENT_KEYS
+        if event.keys() != keys or entry.keys() != _REQUIRED_LOG_KEYS:
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        # The public log escapes reserved clinician notes, unlike the structured event.
+        for key in _REQUIRED_LOG_KEYS:
+            value = event[key]
+            if type(value) is not str and not (key == "from" and value is None):
+                raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+            if key == "note" and op == "transition" and _RESERVED_NOTE_RE.fullmatch(value):
+                value = f"clinician_note: {value}"
+            if type(entry[key]) is not type(value) or entry[key] != value:
+                raise PrimaryStabilityLoadingStepError("review_graph: LOG_EVENT_MISMATCH")
+        stamp = _parse_tz_timestamp(event["t"])
+        aid, version = event["artifact"], event["version"]
+        if (
+            stamp is None or (previous is not None and stamp < previous)
+            or aid not in specs or type(version) is not int or version < 1
+            or event["to"] not in _REVIEW_STATES or not event["by"].strip()
+        ):
+            raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        previous = stamp
+        if op == "create":
+            deps = event["depends_on"]
+            if (
+                aid in seen or event["from"] is not None or event["to"] != "draft_ai"
+                or type(event["kind"]) is not str or (type(deps) is not tuple and type(deps) is not list)
+                or any(type(d) is not str or d not in seen for d in deps)
+                or (event["kind"], tuple(deps)) != specs[aid]
+            ):
+                raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        else:
+            prior_version = version - 1 if op == "new_version" else version
+            if seen.get(aid) != (prior_version, event["from"]):
+                raise PrimaryStabilityLoadingStepError("review_graph: INVALID_RECORD")
+        seen[aid] = (version, event["to"])
+    if seen != current:
+        raise PrimaryStabilityLoadingStepError("review_graph: ARTIFACT_EVENT_MISMATCH")
 
 
 def _validate_review_graph(graph: object) -> None:
     """Inspect storage directly without invoking log or changing graph state."""
     if type(graph) is not _ORIG_REVIEW_GRAPH:
         raise PrimaryStabilityLoadingStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
-    if type(_ORIG_LOG) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_LOG:
+    if type(_ORIG_LOG) is not property:
         raise PrimaryStabilityLoadingStepError("review_graph: INVALID_LOG_DESCRIPTOR")
+    _check_review_layouts()
     state = object.__getattribute__(graph, "__dict__")
     if (
-        type(state) is not dict
-        or any(type(key) is not str for key in state)
+        not _plain_dict(state)
         or state.keys() != _GRAPH_FIELD_TYPES.keys()
-        or any(key in _ORIG_REVIEW_GRAPH.__dict__ for key in state)
         or any(type(state[key]) is not expected for key, expected in _GRAPH_FIELD_TYPES.items())
     ):
         raise PrimaryStabilityLoadingStepError("review_graph: INVALID_GRAPH_STATE")
     log_state = object.__getattribute__(state["_log_entries"], "__dict__")
     if (
-        type(log_state) is not dict
-        or any(type(key) is not str for key in log_state)
-        or log_state.get("_owner") is not graph
-        or "_owner" in _AuditLogList.__dict__
+        not _plain_dict(log_state)
+        or set(log_state.keys()) != {"_owner"}
+        or log_state["_owner"] is not graph
     ):
         raise PrimaryStabilityLoadingStepError("review_graph: INVALID_LOG_OWNER")
+    _check_review_metadata(state)
+    specs = state["_artifact_specs"]
+    current = _review_artifact_states(state["a"], specs)
+    _check_review_records(state["_events"], state["_log_entries"], specs, current)
 
 
 _SITE_FIELDS: FrozenSet[str] = frozenset(
@@ -177,7 +339,7 @@ def _guard_id(value: object, label: str) -> str:
         )
     except _PhiF06GuardError as exc:
         raise PrimaryStabilityLoadingStepError(str(exc)) from None
-    if _LOADING_ID_MARKER.search("".join(_dup_key(clean).casefold().split())):
+    if _has_loading_id_marker(_dup_key(clean)):
         raise PrimaryStabilityLoadingStepError(f"{label}: FORBIDDEN_IDENTIFIER")
     return clean
 

@@ -33,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from re import compile as _compile_pattern
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Final, FrozenSet, List, Optional, Sequence, Tuple
 import unicodedata
 
 import numpy as np
@@ -104,11 +104,14 @@ _MAX_ISQ_SCALE: float = 100.0
 # Numerical coincidence tolerance shared with the A-P spread QC convention.
 _MIN_COINCIDENT_MM = 1e-6
 
-# Supplement the shared guard at both ingress and export. Match any parenthesized
-# DICOM tag, plus file-meta and structure-set tags in unparenthesized forms.
-_LOADING_ID_MARKER = _compile_pattern(
-    r"sitehu|d[1-5]bone|\([0-9a-f]{4},[0-9a-f]{4}\)"
-    r"|(?:0002|3006)[,|;:._/-]?[0-9a-f]{4}"
+# Match raw DICOM groups and elements even when each has its own hex prefix.
+_LOADING_ID_MARKER: Final = _compile_pattern(
+    r"sitehu|d[1-5]bone|\((?:0x)?[0-9a-f]{4},(?:0x)?[0-9a-f]{4}\)"
+    r"|(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}"
+)
+# Inspect lowercase compounds before folding case or joining separate Vietnamese words.
+_LOADING_COMPOUND_MARKER: Final = _compile_pattern(
+    r"(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
 )
 
 _ALLOWED_NUMPY_INT_TYPES: Tuple[type, ...] = tuple(
@@ -212,6 +215,13 @@ def _clean_zero(value: float) -> float:
     return 0.0 if value == 0.0 else value
 
 
+def _has_loading_id_marker(
+    normalized: str, *, _compound=_LOADING_COMPOUND_MARKER.search, _compact=_LOADING_ID_MARKER.search
+) -> bool:
+    """Bind both searches at import so ingress and export retain the same rules."""
+    return _compound(normalized) is not None or _compact("".join(normalized.casefold().split())) is not None
+
+
 def _guard_identifier(value: object, label: str) -> str:
     """Validate identifier via module-load-bound ivn.phi_f06_guard (zero echo)."""
     try:
@@ -224,7 +234,7 @@ def _guard_identifier(value: object, label: str) -> str:
         )
     except _PhiF06GuardError as exc:
         raise PrimaryStabilityLoadingError(str(exc)) from None
-    if _LOADING_ID_MARKER.search("".join(_canonical_dup_key(clean).casefold().split())):
+    if _has_loading_id_marker(_canonical_dup_key(clean)):
         raise PrimaryStabilityLoadingError(f"{label}: FORBIDDEN_IDENTIFIER")
     return clean
 
