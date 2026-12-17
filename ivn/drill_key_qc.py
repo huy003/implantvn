@@ -1602,6 +1602,17 @@ def _disk_interior_penetrates_closed_component_3d(
         return False
 
     r_eff2 = r_eff * r_eff
+    slab_tol = 1e-12 * scale
+    bnd_tol = 1e-11
+
+    def _classify_disk_point_3d(qx: float, qy: float) -> int:
+        """Classify 2D disk point ``(qx, qy)``: +1 certified interior, -1 certified exterior, 0 uncertified."""
+        p_q = p_center + qx * e1 + qy * e2
+        if _point_near_component_boundary_3d(p_q, v_w, comp_faces, bnd_tol):
+            return 0
+        if _point_strictly_inside_closed_component_3d(p_q, v_w, comp_faces):
+            return 1
+        return -1
 
     def _confirm_disk_point_inside(qx: float, qy: float) -> bool:
         if qx * qx + qy * qy >= r_eff2:
@@ -1610,10 +1621,27 @@ def _disk_interior_penetrates_closed_component_3d(
             return False
         if _winding_number_2d(qx, qy, segs_neg) <= 0.5:
             return False
-        p_q = p_center + qx * e1 + qy * e2
-        if _point_near_component_boundary_3d(p_q, v_w, comp_faces, 1e-11):
-            return False
-        return _point_strictly_inside_closed_component_3d(p_q, v_w, comp_faces)
+        return _classify_disk_point_3d(qx, qy) == 1
+
+    # Project all vertices within the plane slab |s - s_0| <= eps_s once so both the enclosed-disk
+    # witness generator and the vertical-slab arrangement avoid isolated surface contacts.
+    on_plane_v = cv[np.abs(s_cv - s_0) <= eps_s]
+    obs_xy: Optional[np.ndarray] = None
+    obs_x_in: List[float] = []
+    obs_y_in: List[float] = []
+    if len(on_plane_v) > 0:
+        dv_on = on_plane_v - p_center[None, :]
+        vx_on = dv_on @ e1
+        vy_on = dv_on @ e2
+        r2_on = vx_on * vx_on + vy_on * vy_on
+        in_v = r2_on < r_eff2
+        if np.any(in_v):
+            obs_x_in = vx_on[in_v].tolist()
+            obs_y_in = vy_on[in_v].tolist()
+        obs_lim = r_eff + 1e-6 * scale
+        near_v = r2_on <= obs_lim * obs_lim
+        if np.any(near_v):
+            obs_xy = np.column_stack((vx_on[near_v], vy_on[near_v]))
 
     clipped_in: List[Tuple[float, float, float, float]] = []
     for seg_arr in (segs_pos, segs_neg):
@@ -1623,16 +1651,146 @@ def _disk_interior_penetrates_closed_component_3d(
                 clipped_in.append(cl)
 
     if not clipped_in:
-        # No boundary edge of P_+ or P_- enters D(0, r_eff): check if D is wholly enclosed
-        # (including the degenerate case where an isolated boundary dimple touches p_center).
-        if _winding_number_2d(0.0, 0.0, segs_pos) > 0.5 and _winding_number_2d(0.0, 0.0, segs_neg) > 0.5:
-            if _confirm_disk_point_inside(0.5 * r_eff, 0.0) or _confirm_disk_point_inside(-0.5 * r_eff, 0.0):
-                return True
-        return False
+        # No boundary edge of P_+ or P_- enters D(0, r_eff): if either limiting section excludes D,
+        # D lies strictly outside int(Omega) (preserving rim & resting-face exterior tangencies).
+        if _winding_number_2d(0.0, 0.0, segs_pos) <= 0.5 or _winding_number_2d(0.0, 0.0, segs_neg) <= 0.5:
+            return False
+
+        # Both limiting sections wholly enclose D(0, r_eff): systematically generate interior witness
+        # points strictly away from ALL projected on-plane vertices via largest Cartesian X/Y gaps
+        # and polar (radial x angular) gaps, ranked by exact 2D clearance to contacts and disk rim.
+        cand_pts: List[Tuple[float, float]] = [
+            (0.0, 0.0),
+            (0.5 * r_eff, 0.0),
+            (-0.5 * r_eff, 0.0),
+            (0.0, 0.5 * r_eff),
+            (0.0, -0.5 * r_eff),
+        ]
+        inner_lim = 0.9 * r_eff
+
+        def _top_axis_gaps(coords: List[float], max_keep: int) -> List[Tuple[float, float]]:
+            vals = [-r_eff, r_eff] + coords
+            vals.sort()
+            uniq: List[float] = []
+            for v_val in vals:
+                if v_val < -r_eff or v_val > r_eff:
+                    continue
+                if not uniq or v_val - uniq[-1] > slab_tol:
+                    uniq.append(v_val)
+            gaps: List[Tuple[float, float]] = []
+            for idx_g in range(len(uniq) - 1):
+                ca = max(uniq[idx_g], -inner_lim)
+                cb = min(uniq[idx_g + 1], inner_lim)
+                w_g = cb - ca
+                if w_g > slab_tol:
+                    mid_g = 0.5 * (ca + cb)
+                    span_perp = math.sqrt(max(0.0, r_eff2 - mid_g * mid_g))
+                    if span_perp > slab_tol:
+                        score_g = min(0.5 * w_g, 0.5 * span_perp)
+                        gaps.append((score_g, mid_g))
+            gaps.sort(key=lambda item: item[0], reverse=True)
+            return gaps[:max_keep]
+
+        x_gaps = _top_axis_gaps(obs_x_in, 8)
+        y_gaps = _top_axis_gaps(obs_y_in, 8)
+        for _, xm_g in x_gaps:
+            y_lim_g = math.sqrt(max(0.0, r_eff2 - xm_g * xm_g))
+            cand_pts.append((xm_g, 0.0))
+            cand_pts.append((xm_g, 0.35 * y_lim_g))
+            cand_pts.append((xm_g, -0.35 * y_lim_g))
+        for _, ym_g in y_gaps:
+            x_lim_g = math.sqrt(max(0.0, r_eff2 - ym_g * ym_g))
+            cand_pts.append((0.0, ym_g))
+            cand_pts.append((0.35 * x_lim_g, ym_g))
+            cand_pts.append((-0.35 * x_lim_g, ym_g))
+        for _, xm_g in x_gaps[:4]:
+            for _, ym_g in y_gaps[:4]:
+                if xm_g * xm_g + ym_g * ym_g < r_eff2:
+                    cand_pts.append((xm_g, ym_g))
+
+        # Polar (radial annulus x angular gap) witnesses immune to any axis-aligned contact grid.
+        rad_vals: List[float] = [0.0, r_eff]
+        ang_vals: List[float] = []
+        if obs_xy is not None:
+            for ox, oy in obs_xy.tolist():
+                rr = math.hypot(ox, oy)
+                if rr < r_eff:
+                    rad_vals.append(rr)
+                if rr > slab_tol:
+                    ang_vals.append(math.atan2(oy, ox))
+        rad_vals.sort()
+        r_uniq: List[float] = []
+        for rv in rad_vals:
+            if not r_uniq or rv - r_uniq[-1] > slab_tol:
+                r_uniq.append(rv)
+        r_gaps = sorted(
+            (
+                (r_uniq[k + 1] - r_uniq[k], 0.5 * (r_uniq[k] + r_uniq[k + 1]))
+                for k in range(len(r_uniq) - 1)
+                if r_uniq[k + 1] - r_uniq[k] > slab_tol
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )[:4]
+        if ang_vals:
+            ang_vals.sort()
+            a_uniq: List[float] = []
+            for av in ang_vals:
+                if not a_uniq or av - a_uniq[-1] > 1e-12:
+                    a_uniq.append(av)
+            two_pi = 2.0 * math.pi
+            a_gaps: List[Tuple[float, float]] = []
+            n_au = len(a_uniq)
+            for k in range(n_au):
+                ta = a_uniq[k]
+                tb = a_uniq[k + 1] if k + 1 < n_au else a_uniq[0] + two_pi
+                if tb - ta > 1e-12:
+                    a_gaps.append((tb - ta, 0.5 * (ta + tb)))
+            a_gaps.sort(key=lambda item: item[0], reverse=True)
+            th_cands = [th for _, th in a_gaps[:4]]
+            if len(th_cands) < 4 and th_cands:
+                base_th = th_cands[0]
+                th_cands.extend([base_th + 0.5 * math.pi, base_th + math.pi, base_th + 1.5 * math.pi])
+        else:
+            th_cands = [0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi]
+        for _, rm in r_gaps:
+            if 0.0 < rm < r_eff:
+                for th in th_cands[:4]:
+                    cand_pts.append((rm * math.cos(th), rm * math.sin(th)))
+
+        # Rank all interior candidates by exact 2D clearance from on-plane contacts and disk rim.
+        valid_cands = [(qx, qy) for qx, qy in cand_pts if qx * qx + qy * qy < r_eff2]
+        if valid_cands:
+            c_arr = np.asarray(valid_cands, dtype=np.float64)
+            rim_clr = r_eff - np.hypot(c_arr[:, 0], c_arr[:, 1])
+            if obs_xy is not None and len(obs_xy) > 0:
+                dx_m = c_arr[:, 0:1] - obs_xy[None, :, 0]
+                dy_m = c_arr[:, 1:2] - obs_xy[None, :, 1]
+                obs_clr = np.min(np.hypot(dx_m, dy_m), axis=1)
+                tot_clr = np.minimum(rim_clr, obs_clr)
+            else:
+                tot_clr = rim_clr
+            order_c = np.argsort(-tot_clr, kind="mergesort")
+            certified_exterior = False
+            n_ext_cert = 0
+            for ci in order_c.tolist():
+                qx, qy = valid_cands[ci]
+                verdict = _classify_disk_point_3d(qx, qy)
+                if verdict > 0:
+                    return True
+                if verdict < 0:
+                    certified_exterior = True
+                    n_ext_cert += 1
+                    if n_ext_cert >= 8:
+                        break
+            if certified_exterior:
+                return False
+        # Fail closed: both limiting sections wholly enclose D(0, r_eff) and no interior point
+        # could be certified exterior away from the solid boundary.
+        return True
 
     # Fast O(M) clipped-edge inward-normal witness pass (immediately certifies almost all penetrations,
     # including acute horizontal creases where edges meet at a single vertex inside the disk).
-    slab_tol = 1e-12 * scale
     for cx0, cy0, cx1, cy1 in clipped_in:
         dx = cx1 - cx0
         dy = cy1 - cy0
@@ -1667,14 +1825,8 @@ def _disk_interior_penetrates_closed_component_3d(
     x_crit.extend(arr_in[:, 2].tolist())
 
     # Include on-plane vertices strictly inside D(0, r_eff) so no slab midpoint hits an isolated vertex.
-    on_plane_v = cv[np.abs(s_cv - s_0) <= eps_s]
-    if len(on_plane_v) > 0:
-        dv = on_plane_v - p_center[None, :]
-        vx_p = dv @ e1
-        vy_p = dv @ e2
-        in_v = (vx_p * vx_p + vy_p * vy_p) < r_eff2
-        if np.any(in_v):
-            x_crit.extend(vx_p[in_v].tolist())
+    if obs_x_in:
+        x_crit.extend(obs_x_in)
 
     # Sweep-line pairwise proper segment intersections inside D(0, r_eff).
     ord_x = np.argsort(seg_xmin, kind="mergesort")
@@ -1753,8 +1905,33 @@ def _disk_interior_penetrates_closed_component_3d(
             if yb - ya <= slab_tol:
                 continue
             ym = 0.5 * (ya + yb)
-            if _confirm_disk_point_inside(xm, ym):
+            if xm * xm + ym * ym >= r_eff2:
+                continue
+            if _winding_number_2d(xm, ym, segs_pos) <= 0.5 or _winding_number_2d(xm, ym, segs_neg) <= 0.5:
+                continue
+            verdict = _classify_disk_point_3d(xm, ym)
+            if verdict > 0:
                 return True
+            if verdict == 0:
+                # Midpoint landed near an isolated boundary contact or crease: probe offset points
+                # inside the same open cell and fail closed if a macroscopic enclosed cell cannot be certified exterior.
+                cell_ext = False
+                for px_c, py_c in (
+                    (xm, ya + 0.25 * (yb - ya)),
+                    (xm, ya + 0.75 * (yb - ya)),
+                    (xa + 0.25 * (xb - xa), ym),
+                    (xa + 0.75 * (xb - xa), ym),
+                ):
+                    if px_c * px_c + py_c * py_c >= r_eff2:
+                        continue
+                    v_sub = _classify_disk_point_3d(px_c, py_c)
+                    if v_sub > 0:
+                        return True
+                    if v_sub < 0:
+                        cell_ext = True
+                        break
+                if not cell_ext and min(xb - xa, yb - ya) > 1e-9 * scale:
+                    return True
 
     return False
 

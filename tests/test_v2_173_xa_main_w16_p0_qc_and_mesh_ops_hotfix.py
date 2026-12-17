@@ -1764,3 +1764,408 @@ def test_18_audit_v2173r_p2_1_crestal_coverage_floor_roundoff_band_9_of_9_poses(
         object.__setattr__(forged, "perimeter_coverage_fraction", forged_cov)
         with pytest.raises(CrestalDepthStepError):
             crestal_platform_depth_diagnostics([forged], case_tag="R3-P21-TAMPER")
+
+
+# =============================================================================
+# 10. AUDIT_V2173R2 R4 Mandatory Closures (P0-1, P2-1)
+# =============================================================================
+
+
+def _three_pit_box_mesh(pit_spacing: float, z_roof: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact 34-face closed box spanning [-4,4]^2 x [7, z_roof] with 3 inverted pyramidal pits
+    whose tips touch z = 9.0 at (0, -pit_spacing, 9), (0, 0, 9), and (0, +pit_spacing, 9)."""
+    verts = [
+        (x, y, h)
+        for h in (7.0, z_roof)
+        for y in (-4.0, -0.75, 0.75, 4.0)
+        for x in (-4.0, 4.0)
+    ]
+    faces: List[Tuple[int, int, int]] = []
+    for j in range(3):
+        i = 2 * j
+        a, b, c, e = i, i + 1, i + 3, i + 2
+        p = len(verts)
+        verts.append((0.0, float(j - 1) * pit_spacing, 9.0))
+        faces.extend([(a, c, b), (a, e, c)])
+        for l_idx, r_idx in ((a, b), (b, c), (c, e), (e, a)):
+            faces.append((l_idx + 8, r_idx + 8, p))
+            if abs(l_idx - r_idx) == 2 or (l_idx, r_idx) in ((0, 1), (7, 6)):
+                faces.extend([(l_idx, r_idx, r_idx + 8), (l_idx, r_idx + 8, l_idx + 8)])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _grid_pit_box_mesh(
+    xs_grid: Tuple[float, ...],
+    ys_grid: Tuple[float, ...],
+    z_roof: float = 9.02,
+    z_bot: float = 7.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed box with inverted pyramidal depressions touching z=9.0 in every cell of xs_grid x ys_grid."""
+    pts: List[Tuple[float, float, float]] = []
+    idx_map = {}
+
+    def _vid(x: float, y: float, z: float) -> int:
+        key = (x, y, z)
+        if key not in idx_map:
+            idx_map[key] = len(pts)
+            pts.append(key)
+        return idx_map[key]
+
+    faces: List[Tuple[int, int, int]] = []
+    nx, ny = len(xs_grid) - 1, len(ys_grid) - 1
+    for ix in range(nx):
+        for iy in range(ny):
+            x0, x1 = xs_grid[ix], xs_grid[ix + 1]
+            y0, y1 = ys_grid[iy], ys_grid[iy + 1]
+            b00, b10, b11, b01 = (
+                _vid(x0, y0, z_bot),
+                _vid(x1, y0, z_bot),
+                _vid(x1, y1, z_bot),
+                _vid(x0, y1, z_bot),
+            )
+            t00, t10, t11, t01 = (
+                _vid(x0, y0, z_roof),
+                _vid(x1, y0, z_roof),
+                _vid(x1, y1, z_roof),
+                _vid(x0, y1, z_roof),
+            )
+            p = _vid(0.5 * (x0 + x1), 0.5 * (y0 + y1), 9.0)
+            faces.extend([(b00, b11, b10), (b00, b01, b11)])
+            faces.extend([(t00, t10, p), (t10, t11, p), (t11, t01, p), (t01, t00, p)])
+            if ix == 0:
+                faces.extend([(b00, t00, t01), (b00, t01, b01)])
+            if ix == nx - 1:
+                faces.extend([(b10, b11, t11), (b10, t11, t10)])
+            if iy == 0:
+                faces.extend([(b00, b10, t10), (b00, t10, t00)])
+            if iy == ny - 1:
+                faces.extend([(b01, t01, t11), (b01, t11, b11)])
+    return np.asarray(pts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _flat_roof_depression_box_mesh(
+    inner_half: float = 3.5,
+    outer_half: float = 4.0,
+    z_bot: float = 7.0,
+    z_dep: float = 9.0,
+    z_rim: float = 9.02,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed box whose entire [-inner_half, inner_half]^2 roof sits flat at z=z_dep (exterior tangency)."""
+    pts: List[Tuple[float, float, float]] = []
+    idx_map = {}
+
+    def _vid(x: float, y: float, z: float) -> int:
+        key = (x, y, z)
+        if key not in idx_map:
+            idx_map[key] = len(pts)
+            pts.append(key)
+        return idx_map[key]
+
+    faces: List[Tuple[int, int, int]] = []
+
+    def _quad(
+        p0: Tuple[float, float, float],
+        p1: Tuple[float, float, float],
+        p2: Tuple[float, float, float],
+        p3: Tuple[float, float, float],
+    ) -> None:
+        a, b, c, e = _vid(*p0), _vid(*p1), _vid(*p2), _vid(*p3)
+        faces.extend([(a, b, c), (a, c, e)])
+
+    o, ih = outer_half, inner_half
+    _quad((-o, -o, z_bot), (-o, o, z_bot), (o, o, z_bot), (o, -o, z_bot))
+    _quad((-o, -o, z_bot), (o, -o, z_bot), (o, -o, z_rim), (-o, -o, z_rim))
+    _quad((o, -o, z_bot), (o, o, z_bot), (o, o, z_rim), (o, -o, z_rim))
+    _quad((o, o, z_bot), (-o, o, z_bot), (-o, o, z_rim), (o, o, z_rim))
+    _quad((-o, o, z_bot), (-o, -o, z_bot), (-o, -o, z_rim), (-o, o, z_rim))
+    _quad((-o, -o, z_rim), (o, -o, z_rim), (ih, -ih, z_rim), (-ih, -ih, z_rim))
+    _quad((o, -o, z_rim), (o, o, z_rim), (ih, ih, z_rim), (ih, -ih, z_rim))
+    _quad((o, o, z_rim), (-o, o, z_rim), (-ih, ih, z_rim), (ih, ih, z_rim))
+    _quad((-o, o, z_rim), (-o, -o, z_rim), (-ih, -ih, z_rim), (-ih, ih, z_rim))
+    _quad((-ih, -ih, z_rim), (ih, -ih, z_rim), (ih, -ih, z_dep), (-ih, -ih, z_dep))
+    _quad((ih, -ih, z_rim), (ih, ih, z_rim), (ih, ih, z_dep), (ih, -ih, z_dep))
+    _quad((ih, ih, z_rim), (-ih, ih, z_rim), (-ih, ih, z_dep), (ih, ih, z_dep))
+    _quad((-ih, ih, z_rim), (-ih, -ih, z_rim), (-ih, -ih, z_dep), (-ih, ih, z_dep))
+    _quad((-ih, -ih, z_dep), (ih, -ih, z_dep), (ih, ih, z_dep), (-ih, ih, z_dep))
+    return np.asarray(pts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_19_audit_v2173r2_p0_1_three_pit_enclosed_disk_and_tangency_controls() -> None:
+    """AUDIT_V2173R2 P0-1: Enclosed keyless disk inside a closed solid with isolated surface contacts
+    (exact 34-face 3-pit box at d=1.5, d=1.5*(1-1e-10), d=1.4, shallow roof z=9+1e-6, and 9-pit grid)
+    MUST return FAIL (drill_key_solid_overlap=True) in 9/9 SE(3) 1000 mm poses at both k_h=0.0 and
+    1e-13 mm, while rim, resting-face, and full-disk flat-depression tangencies remain 9/9 PASS."""
+    thr_zero = MouthOpeningClearanceThresholds(48.0, 2.0, 0.0, 15.0)
+
+    # 1. Penetrating enclosed-disk pit meshes (9/9 FAIL at both k_h=0.0 and 1e-13 mm).
+    pen_cases: List[Tuple[str, np.ndarray, np.ndarray]] = [
+        ("3pit_1.5_9.02", *_three_pit_box_mesh(1.5, 9.02)),
+        ("3pit_reff_11", *_three_pit_box_mesh(1.5 * (1.0 - 1e-10), 11.0)),
+        ("3pit_1.4_9.02", *_three_pit_box_mesh(1.4, 9.02)),
+        ("3pit_shallow_1e-6", *_three_pit_box_mesh(1.5, 9.0 + 1e-6)),
+        ("9pit_grid", *_grid_pit_box_mesh((-4.0, -0.75, 0.75, 4.0), (-4.0, -0.75, 0.75, 4.0), 9.02)),
+    ]
+    assert len(pen_cases[0][2]) == 34
+
+    for label, v_solid, f_solid in pen_cases:
+        rep = mesh_topology_report(v_solid, f_solid)
+        assert rep.is_closed_manifold is True and (rep.signed_volume or 0.0) > 0.0, label
+        for key_h in (0.0, 1e-13):
+            for pose_idx, rot, trans in _w16_poses():
+                spec = GuidedHandpieceStackSpec(
+                    "R46",
+                    tuple(float(x) for x in trans),
+                    tuple(float(x) for x in (-rot[:, 2])),
+                    9.0,
+                    4.0,
+                    key_h,
+                    3.0,
+                    20.0,
+                    13.0,
+                    5.0,
+                    6.0,
+                )
+                qc = evaluate_guided_mouth_opening_and_key_qc(
+                    spec,
+                    thresholds=thr_zero,
+                    adjacent_teeth_vertices_lps=v_solid @ rot.T + trans,
+                    adjacent_teeth_faces=f_solid,
+                )
+                diag = guided_mouth_opening_and_key_diagnostics([qc], case_tag=f"R4-P01-{pose_idx}")
+                assert qc.mesh_topology_valid is True and qc.handpiece_solid_overlap is False
+                assert qc.status == "FAIL" and qc.passed is False, (label, key_h, pose_idx, qc)
+                assert qc.drill_key_solid_overlap is True, (label, key_h, pose_idx)
+                assert diag["passed"] is False and diag["any_drill_key_solid_overlap"] is True
+                assert "DRILL_KEY_ADJACENT_COLLISION" in qc.failure_reasons
+
+    # 2. Exterior tangency controls (rim-tangent, resting-face, and full-disk flat-roof depression)
+    #    MUST remain 9/9 PASS with drill_key_solid_overlap=False at both k_h=0.0 and 1e-13 mm.
+    v_bp = np.array(
+        [[1.0, 0.0, 9.0], [4.0, 1.0, 9.0], [4.0, 4.0, 9.0], [3.0, 1.5, 11.0], [3.0, 1.5, 7.0]],
+        dtype=np.float64,
+    )
+    f_bp = np.array(
+        [[0, 1, 3], [1, 2, 3], [2, 0, 3], [1, 0, 4], [2, 1, 4], [0, 2, 4]],
+        dtype=np.int64,
+    )
+    v_cap = v_bp[:4]
+    f_cap = np.vstack([f_bp[:3], [0, 2, 1]]).astype(np.int64)
+    v_dep, f_dep = _flat_roof_depression_box_mesh()
+    assert mesh_topology_report(v_dep, f_dep).is_closed_manifold is True
+
+    for label, v_ext, f_ext in (
+        ("rim_tangent_bipyramid", v_bp + np.array([2.0, 0.0, 0.0]), f_bp),
+        ("resting_face_cap", v_cap, f_cap),
+        ("flat_roof_depression_full_disk", v_dep, f_dep),
+    ):
+        for key_h in (0.0, 1e-13):
+            for pose_idx, rot, trans in _w16_poses():
+                spec = GuidedHandpieceStackSpec(
+                    "R46",
+                    tuple(float(x) for x in trans),
+                    tuple(float(x) for x in (-rot[:, 2])),
+                    9.0,
+                    4.0,
+                    key_h,
+                    3.0,
+                    20.0,
+                    13.0,
+                    5.0,
+                    6.0,
+                )
+                qc_e = evaluate_guided_mouth_opening_and_key_qc(
+                    spec,
+                    thresholds=thr_zero,
+                    adjacent_teeth_vertices_lps=v_ext @ rot.T + trans,
+                    adjacent_teeth_faces=f_ext,
+                )
+                diag_e = guided_mouth_opening_and_key_diagnostics([qc_e], case_tag=f"R4-P01-EXT-{pose_idx}")
+                assert qc_e.status == "PASS" and qc_e.passed is True, (label, key_h, pose_idx, qc_e)
+                assert qc_e.drill_key_solid_overlap is False
+                assert diag_e["passed"] is True and diag_e["any_drill_key_solid_overlap"] is False
+
+
+def test_20_audit_v2173r2_p2_1_near_tangent_arc_uncertainty_floor_9_of_9_poses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT_V2173R2 P2-1: Geometric angular uncertainty near circle tangency fails closed when
+    the coverage interval straddles the 1e-4 floor (eliminating Pose-8 PASS flip at a=2*cos(pi*1e-4)),
+    keeps ±1 ppm controls 9/9 deterministic (0.999999 -> UNKNOWN, 1.000001 -> PASS), handles multi-chord
+    grazing & seam splits, and mirrors identically in CrestalPlatformDepthQC.validate() & step diagnostics."""
+    thr = CrestalDepthThresholds(0.0, 2.5, 0.0, 1.5, 2.5, 1.8)
+    alpha = math.pi * 1e-4
+
+    # 1. Exact AUDIT_V2173R2 near-tangent cap a = 2*cos(pi*1e-4*k) across k in {0.999999, 1.0, 1.000001},
+    #    plus seam-crossing (+x) and subdivided-seam variants.
+    for scale_k, exp_status in ((0.999999, "UNKNOWN"), (1.0, "UNKNOWN"), (1.000001, "PASS")):
+        a_val = 2.0 * math.cos(alpha * scale_k)
+        variants = (
+            (
+                "cap_y",
+                np.array(
+                    [[-10.0, a_val, 0.5], [10.0, a_val, 0.5], [10.0, a_val + 1.0, 1.5], [-10.0, a_val + 1.0, 1.5]],
+                    dtype=np.float64,
+                ),
+                _QUAD_FACES,
+            ),
+            (
+                "cap_seam_x",
+                np.array(
+                    [[a_val, -10.0, 0.5], [a_val, 10.0, 0.5], [a_val + 1.0, 10.0, 1.5], [a_val + 1.0, -10.0, 1.5]],
+                    dtype=np.float64,
+                ),
+                _QUAD_FACES,
+            ),
+            (
+                "cap_split_x0",
+                np.array(
+                    [
+                        [-10.0, a_val, 0.5],
+                        [0.0, a_val, 0.5],
+                        [10.0, a_val, 0.5],
+                        [-10.0, a_val + 1.0, 1.5],
+                        [0.0, a_val + 1.0, 1.5],
+                        [10.0, a_val + 1.0, 1.5],
+                    ],
+                    dtype=np.float64,
+                ),
+                np.array([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]], dtype=np.int64),
+            ),
+        )
+        for v_label, v_loc, f_loc in variants:
+            for pose_idx, rot, trans in _w16_poses():
+                spec = CrestalPlatformSpec(
+                    "R46",
+                    tuple(float(x) for x in trans),
+                    tuple(float(x) for x in (-rot[:, 2])),
+                    2.0,
+                )
+                qc = evaluate_crestal_platform_depth_qc(
+                    spec,
+                    v_loc @ rot.T + trans,
+                    f_loc,
+                    thresholds=thr,
+                    case_id="CASE-R4-P21",
+                )
+                diag = crestal_platform_depth_diagnostics([qc], case_tag="R4-P21")
+                assert qc.status == exp_status and diag["status"] == exp_status, (
+                    v_label,
+                    scale_k,
+                    pose_idx,
+                    qc,
+                )
+                assert qc.perimeter_coverage_uncertainty_fraction > 0.0
+                assert (
+                    diag["sites"][0]["perimeter_coverage_uncertainty_fraction"]
+                    == qc.perimeter_coverage_uncertainty_fraction
+                )
+                if exp_status == "UNKNOWN":
+                    assert qc.passed is False and diag["passed"] is False
+                    assert qc.perimeter_coverage_fraction == 0.0
+                    assert qc.mean_subcrestal_depth_mm is None
+                    assert qc.failure_reasons == ("NO_CRESTAL_SURFACE_COVERAGE",)
+                else:
+                    assert qc.passed is True and diag["passed"] is True
+                    assert qc.perimeter_coverage_fraction > 1e-4 + qc.perimeter_coverage_uncertainty_fraction
+                    assert qc.mean_subcrestal_depth_mm is not None
+                    assert 0.5 <= qc.mean_subcrestal_depth_mm <= 1.5
+
+    # 2. Multi-chord near-tangent ring (4 grazing chords each covering 0.25e-4, total 1e-4) -> 9/9 UNKNOWN.
+    a4 = 2.0 * math.cos(alpha * 0.25)
+    v4_parts: List[np.ndarray] = []
+    f4_parts: List[np.ndarray] = []
+    for k4, ang4 in enumerate((0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi)):
+        c4, s4 = math.cos(ang4), math.sin(ang4)
+        rot_z = np.array([[c4, -s4, 0.0], [s4, c4, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        vq = np.array(
+            [[-1.5, a4, 0.5], [1.5, a4, 0.5], [1.5, a4 + 0.5, 1.5], [-1.5, a4 + 0.5, 1.5]],
+            dtype=np.float64,
+        ) @ rot_z.T
+        v4_parts.append(vq)
+        f4_parts.append(_QUAD_FACES + 4 * k4)
+    v4_all, f4_all = np.vstack(v4_parts), np.vstack(f4_parts)
+    for pose_idx, rot, trans in _w16_poses():
+        spec = CrestalPlatformSpec(
+            "R46",
+            tuple(float(x) for x in trans),
+            tuple(float(x) for x in (-rot[:, 2])),
+            2.0,
+        )
+        qc4 = evaluate_crestal_platform_depth_qc(
+            spec, v4_all @ rot.T + trans, f4_all, thresholds=thr, case_id="CASE-R4-P21"
+        )
+        assert qc4.status == "UNKNOWN" and qc4.mean_subcrestal_depth_mm is None, (pose_idx, qc4)
+        assert crestal_platform_depth_diagnostics([qc4])["status"] == "UNKNOWN"
+
+    # 3. Witnessed local exposure violation on exact near-tangent cap (k=1.0) -> 9/9 FAIL with mean=None.
+    a_exact = 2.0 * math.cos(alpha)
+    v_cap_viol = np.array(
+        [[-10.0, a_exact, -0.5], [10.0, a_exact, -0.5], [10.0, a_exact + 1.0, 1.5], [-10.0, a_exact + 1.0, 1.5]],
+        dtype=np.float64,
+    )
+    for pose_idx, rot, trans in _w16_poses():
+        spec = CrestalPlatformSpec(
+            "R46",
+            tuple(float(x) for x in trans),
+            tuple(float(x) for x in (-rot[:, 2])),
+            2.0,
+        )
+        qc_v = evaluate_crestal_platform_depth_qc(
+            spec, v_cap_viol @ rot.T + trans, _QUAD_FACES, thresholds=thr, case_id="CASE-R4-P21"
+        )
+        assert qc_v.status == "FAIL" and qc_v.mean_subcrestal_depth_mm is None, pose_idx
+        assert "CRESTAL_EXPOSURE_EXCEEDED" in qc_v.failure_reasons
+        assert "NO_CRESTAL_SURFACE_COVERAGE" in qc_v.failure_reasons
+        assert crestal_platform_depth_diagnostics([qc_v])["status"] == "FAIL"
+
+    # 4. Mirror tamper guards: forged PASS with cov inside [1e-4, 1e-4 + cov_unc], or invalid cov_unc,
+    #    MUST be rejected identically by CrestalPlatformDepthQC.validate() and crestal_depth_step.py
+    #    (even when CrestalPlatformDepthQC.validate is monkeypatched to a no-op).
+    a_pass = 2.0 * math.cos(alpha * 1.000001)
+    v_cap_pass = np.array(
+        [[-10.0, a_pass, 0.5], [10.0, a_pass, 0.5], [10.0, a_pass + 1.0, 1.5], [-10.0, a_pass + 1.0, 1.5]],
+        dtype=np.float64,
+    )
+    _, rot8, trans8 = list(_w16_poses())[8]
+    qc_p8 = evaluate_crestal_platform_depth_qc(
+        CrestalPlatformSpec("R46", tuple(float(x) for x in trans8), tuple(float(x) for x in (-rot8[:, 2])), 2.0),
+        v_cap_pass @ rot8.T + trans8,
+        _QUAD_FACES,
+        thresholds=thr,
+        case_id="CASE-R4-P21",
+    )
+    assert qc_p8.status == "PASS" and qc_p8.perimeter_coverage_uncertainty_fraction > 2e-11
+    forged_payloads = []
+    # (a) Coverage strictly above 1e-4 + 1e-11 yet inside 1e-4 + cov_unc -> MUST fail closed!
+    f_band = copy.copy(qc_p8)
+    object.__setattr__(f_band, "perimeter_coverage_fraction", 1e-4 + 1.5e-11)
+    forged_payloads.append(f_band)
+    # (b) Inflated uncertainty straddling floor while claiming PASS -> MUST fail closed!
+    f_infl = copy.copy(qc_p8)
+    object.__setattr__(f_infl, "perimeter_coverage_uncertainty_fraction", 1e-9)
+    forged_payloads.append(f_infl)
+    # (c) Out-of-domain / non-exact uncertainty values -> MUST fail closed!
+    for bad_unc in (-1e-12, 1.01, float("nan"), float("inf"), True):
+        f_bad = copy.copy(qc_p8)
+        object.__setattr__(f_bad, "perimeter_coverage_uncertainty_fraction", bad_unc)
+        forged_payloads.append(f_bad)
+    # (d) Non-zero uncertainty on 0-hit UNKNOWN record -> MUST fail closed!
+    qc_empty = evaluate_crestal_platform_depth_qc(
+        CrestalPlatformSpec("R46", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 2.0),
+        np.array([[20.0, 0.0, 1.0], [22.0, 0.0, 1.0], [22.0, 2.0, 1.0], [20.0, 2.0, 1.0]], dtype=np.float64),
+        _QUAD_FACES,
+        thresholds=thr,
+        case_id="CASE-R4-P21",
+    )
+    f_zero_hit = copy.copy(qc_empty)
+    object.__setattr__(f_zero_hit, "perimeter_coverage_uncertainty_fraction", 1e-8)
+    forged_payloads.append(f_zero_hit)
+
+    for fp in forged_payloads:
+        with pytest.raises(CrestalDepthQCError):
+            CrestalPlatformDepthQC.validate(fp)
+
+    monkeypatch.setattr(CrestalPlatformDepthQC, "validate", lambda self: None)
+    for fp in forged_payloads:
+        with pytest.raises(CrestalDepthStepError):
+            crestal_platform_depth_diagnostics([fp], case_tag="R4-P21-TAMPER")

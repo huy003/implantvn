@@ -42,6 +42,13 @@ _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC = (
     _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + _COVERAGE_FLOOR_ROUNDOFF_EPS
 )
 
+
+def _mirror_effective_coverage_floor(coverage_uncertainty_fraction: float) -> float:
+    return _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + max(
+        _COVERAGE_FLOOR_ROUNDOFF_EPS,
+        coverage_uncertainty_fraction,
+    )
+
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(
     {
         "CRESTAL_EXPOSURE_EXCEEDED",
@@ -122,6 +129,7 @@ def _mirror_evaluate_reasons(
     slope_delta: float,
     overhang: float,
     perimeter_coverage_fraction: float,
+    perimeter_coverage_uncertainty_fraction: float = 0.0,
     mucosa_evaluated: bool,
     soft_tissue_height: Optional[float],
     min_sub_thr: float,
@@ -148,7 +156,7 @@ def _mirror_evaluate_reasons(
         elif soft_tissue_height < min_st_thr - _mirror_ulp_tol(min_st_thr):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
     if (
-        perimeter_coverage_fraction <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC
+        perimeter_coverage_fraction <= _mirror_effective_coverage_floor(perimeter_coverage_uncertainty_fraction)
         and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
     ):
         reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
@@ -297,6 +305,15 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     )
     if cov > 1.0:
         raise CrestalDepthStepError(f"{prefix}.perimeter_coverage_fraction > 1.0")
+    cov_unc = _exact_float(
+        raw_qc["perimeter_coverage_uncertainty_fraction"],
+        f"{prefix}.perimeter_coverage_uncertainty_fraction",
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=1.0,
+    )
+    if cov_unc > 1.0:
+        raise CrestalDepthStepError(f"{prefix}.perimeter_coverage_uncertainty_fraction > 1.0")
 
     mucosa_eval = raw_qc["mucosa_evaluated"]
     if type(mucosa_eval) is not bool:
@@ -331,6 +348,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     if n_crest == 0:
         if (
             cov != 0.0
+            or cov_unc != 0.0
             or raw_qc["min_subcrestal_depth_mm"] is not None
             or raw_qc["mean_subcrestal_depth_mm"] is not None
             or raw_qc["max_subcrestal_depth_mm"] is not None
@@ -355,10 +373,10 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     else:
         min_d = _exact_float(raw_qc["min_subcrestal_depth_mm"], f"{prefix}.min_subcrestal_depth_mm")
         max_d = _exact_float(raw_qc["max_subcrestal_depth_mm"], f"{prefix}.max_subcrestal_depth_mm")
-        if cov <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC:
+        if cov <= _mirror_effective_coverage_floor(cov_unc):
             if raw_qc["mean_subcrestal_depth_mm"] is not None:
                 raise CrestalDepthStepError(
-                    f"{prefix}: mean_subcrestal_depth_mm must be None when arc coverage is at or below non-degenerate floor band"
+                    f"{prefix}: mean_subcrestal_depth_mm must be None when arc coverage is at or below effective uncertainty floor"
                 )
             mean_d = None
             if min_d > max_d:
@@ -407,6 +425,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
             slope_delta=slope_m,
             overhang=over_m,
             perimeter_coverage_fraction=cov,
+            perimeter_coverage_uncertainty_fraction=cov_unc,
             mucosa_evaluated=mucosa_eval,
             soft_tissue_height=st_h,
             min_sub_thr=min_sub_thr,
@@ -431,6 +450,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         "platform_radius_mm": rad,
         "n_crest_triangles_hit": n_crest,
         "perimeter_coverage_fraction": cov,
+        "perimeter_coverage_uncertainty_fraction": cov_unc,
         "min_subcrestal_depth_mm": min_d,
         "mean_subcrestal_depth_mm": mean_d,
         "max_subcrestal_depth_mm": max_d,

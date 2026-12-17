@@ -88,6 +88,17 @@ _COVERAGE_FLOOR_ROUNDOFF_EPS = 1e-11
 _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC = (
     _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + _COVERAGE_FLOOR_ROUNDOFF_EPS
 )
+_UNIT_ROUNDOFF_F64 = 0.5 * math.ulp(1.0)
+_WORLD_COORD_UNC_FACTOR = 1.15
+_LOCAL_PROJ_UNC_FACTOR = 4.0
+
+
+def _effective_coverage_floor(coverage_uncertainty_fraction: float) -> float:
+    """Effective non-degenerate coverage floor incorporating geometric intersection angular uncertainty."""
+    return _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC + max(
+        _COVERAGE_FLOOR_ROUNDOFF_EPS,
+        coverage_uncertainty_fraction,
+    )
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -536,6 +547,7 @@ def _evaluate_clinical_reasons(
     slope_delta: float,
     overhang: float,
     perimeter_coverage_fraction: float,
+    perimeter_coverage_uncertainty_fraction: float = 0.0,
     mucosa_evaluated: bool,
     soft_tissue_height: Optional[float],
     thresholds: CrestalDepthThresholds,
@@ -562,7 +574,7 @@ def _evaluate_clinical_reasons(
         ):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
     if (
-        perimeter_coverage_fraction <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC
+        perimeter_coverage_fraction <= _effective_coverage_floor(perimeter_coverage_uncertainty_fraction)
         and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
     ):
         reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
@@ -604,6 +616,7 @@ class CrestalPlatformDepthQC:
     evidence_tier: str = "ESTIMATED"
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
+    perimeter_coverage_uncertainty_fraction: float = 0.0
 
     def __post_init__(self) -> None:
         CrestalPlatformDepthQC.validate(self)
@@ -657,6 +670,15 @@ class CrestalPlatformDepthQC:
         )
         if cov > 1.0:
             raise CrestalDepthQCError("perimeter_coverage_fraction must be in [0.0, 1.0]")
+        cov_unc = _strict_exact_float(
+            self.perimeter_coverage_uncertainty_fraction,
+            "perimeter_coverage_uncertainty_fraction",
+            allow_negative=False,
+            allow_zero=True,
+            max_abs=1.0,
+        )
+        if cov_unc > 1.0:
+            raise CrestalDepthQCError("perimeter_coverage_uncertainty_fraction must be in [0.0, 1.0]")
 
         if type(self.mucosa_evaluated) is not bool:
             raise CrestalDepthQCError("mucosa_evaluated must be exact bool")
@@ -671,6 +693,7 @@ class CrestalPlatformDepthQC:
         if n_crest == 0:
             if (
                 cov != 0.0
+                or cov_unc != 0.0
                 or self.min_subcrestal_depth_mm is not None
                 or self.mean_subcrestal_depth_mm is not None
                 or self.max_subcrestal_depth_mm is not None
@@ -701,10 +724,10 @@ class CrestalPlatformDepthQC:
 
         min_d = _strict_exact_float(self.min_subcrestal_depth_mm, "min_subcrestal_depth_mm")
         max_d = _strict_exact_float(self.max_subcrestal_depth_mm, "max_subcrestal_depth_mm")
-        if cov <= _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC:
+        if cov <= _effective_coverage_floor(cov_unc):
             if self.mean_subcrestal_depth_mm is not None:
                 raise CrestalDepthQCError(
-                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction is at or below non-degenerate floor band"
+                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction is at or below effective uncertainty floor"
                 )
             if min_d > max_d:
                 raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= max")
@@ -757,6 +780,7 @@ class CrestalPlatformDepthQC:
             slope_delta=slope_m,
             overhang=over_m,
             perimeter_coverage_fraction=cov,
+            perimeter_coverage_uncertainty_fraction=cov_unc,
             mucosa_evaluated=self.mucosa_evaluated,
             soft_tissue_height=st_h,
             thresholds=self.thresholds,
@@ -1206,16 +1230,79 @@ def _merge_arc_union_rad(intervals: List[Tuple[float, float]]) -> float:
 
 
 # Arc record for 1D exact upper-envelope resolution over [0, 2*pi):
-# (a, b, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v)
+# (a, b, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v, unc_a, unc_b)
 _ArcPiece = Tuple[
     float, float, int,
     float, float, float,
     float, float, float,
     float, float, float,
     float, float, float,
+    float, float,
 ]
 # Vertical/ultra-steep hit record: (angle_0_2pi, h_lo, h_hi, tri_id)
 _VertHit = Tuple[float, float, float, int]
+
+
+def _exact_circle_root_angular_uncertainty(d_perp: float, radius: float, eps_d: float) -> float:
+    """Exact cancellation-free angular perturbation bound at a circle-line intersection.
+
+    Evaluates ``acos(max(-R, min(R, d_perp) - eps_d) / R) - acos(min(R, d_perp) / R)`` via a
+    rationalized ``atan2`` identity: scales as ``eps_d / sqrt(R^2 - d_perp^2)`` near tangency,
+    stays finite and exact at exact tangency (``sqrt(2 * eps_d / R)``), and equals
+    ``asin(eps_d / R)`` at ``d_perp == 0``.
+    """
+    if eps_d <= 0.0 or radius <= 0.0:
+        return 0.0
+    d = min(max(d_perp, 0.0), radius)
+    if eps_d >= d + radius:
+        return math.pi
+    d_lo = d - eps_d
+    u = d / radius
+    u_lo = d_lo / radius
+    one_minus_u = max(0.0, (radius - d) / radius)
+    one_minus_u_lo = max(0.0, (radius - d_lo) / radius)
+    s = math.sqrt(one_minus_u * (1.0 + u))
+    s_hi = math.sqrt(one_minus_u_lo * (1.0 + u_lo))
+    cos_diff = u_lo * u + s_hi * s
+    if u_lo > 0.0:
+        denom_sub = s_hi * u + u_lo * s
+        if denom_sub > 0.0:
+            du = (d - d_lo) / radius
+            sin_diff = (du * (u + u_lo)) / denom_sub
+            return math.atan2(sin_diff, cos_diff)
+    sin_diff = s_hi * u - u_lo * s
+    return math.atan2(sin_diff, cos_diff)
+
+
+def _merge_arc_union_uncertainty_rad(pieces: List[_ArcPiece]) -> float:
+    """Total angular uncertainty (radians) across exterior boundary endpoints of the covered union."""
+    if not pieces:
+        return 0.0
+    sorted_iv = sorted((p[0], p[1], p[15], p[16]) for p in pieces)
+    merged: List[Tuple[float, float, float, float]] = []
+    cur_a, cur_b, cur_ua, cur_ub = sorted_iv[0]
+    for a, b, ua, ub in sorted_iv[1:]:
+        if a <= cur_b + 1e-12:
+            if a <= cur_a + 1e-12 and ua > cur_ua:
+                cur_ua = ua
+            if b > cur_b + 1e-12:
+                cur_b = b
+                cur_ub = ub
+            elif b >= cur_b - 1e-12 and ub > cur_ub:
+                cur_ub = ub
+        else:
+            merged.append((cur_a, cur_b, cur_ua, cur_ub))
+            cur_a, cur_b, cur_ua, cur_ub = a, b, ua, ub
+    merged.append((cur_a, cur_b, cur_ua, cur_ub))
+
+    if len(merged) >= 2 and merged[0][0] <= 1e-12 and merged[-1][1] >= _TWO_PI - 1e-12:
+        first = merged[0]
+        last = merged[-1]
+        merged[0] = (last[0], first[1] + _TWO_PI, last[2], first[3])
+        merged.pop()
+    if len(merged) == 1 and (merged[0][1] - merged[0][0]) >= _TWO_PI - 1e-12:
+        return 0.0
+    return math.fsum((ua + ub) for _, _, ua, ub in merged)
 
 
 def _extract_triangle_circle_pieces(
@@ -1230,12 +1317,17 @@ def _extract_triangle_circle_pieces(
     v2: float,
     h2: float,
     radius: float,
+    w0_err: float = 0.0,
+    w1_err: float = 0.0,
+    w2_err: float = 0.0,
+    plat_err: float = 0.0,
 ) -> Tuple[List[_ArcPiece], List[_VertHit]]:
     """Extract exact continuous circle-perimeter arc pieces and/or near-vertical hits on ``r == radius``.
 
     Closes BOTH the tiny-radius ``inner_margin`` underflow (strictly relative ``radius * (1 - 1e-9)``)
     and the near-vertical wall dead zone between Case 1 (``cos_tilt <= 1e-9``) and Case 2
-    (``dtheta`` down to ``1e-14``, plus exact edge-hit fallback when steep crossings merge).
+    (``dtheta`` down to ``1e-14``, plus exact edge-hit fallback when steep crossings merge),
+    while propagating exact per-intersection angular uncertainty bounds near tangency.
     """
     du1, dv1, dh1 = u1 - u0, v1 - v0, h1 - h0
     du2, dv2, dh2 = u2 - u0, v2 - v0, h2 - h0
@@ -1255,17 +1347,29 @@ def _extract_triangle_circle_pieces(
     if _tri_min_dist_origin(u0, v0, u1, v1, u2, v2, det2) >= inner_margin:
         return [], []
 
-    verts = ((u0, v0, h0), (u1, v1, h1), (u2, v2, h2))
+    verts = ((u0, v0, h0, w0_err), (u1, v1, h1, w1_err), (u2, v2, h2, w2_err))
     edges = ((verts[0], verts[1]), (verts[1], verts[2]), (verts[2], verts[0]))
 
-    # Collect exact edge-circle intersections (angle in [-pi, pi), exact edge-interpolated h).
-    edge_hits: List[Tuple[float, float]] = []
-    for (ax, ay, ah), (bx, by, bh) in edges:
-        for t in _segment_circle_roots_stable(ax, ay, bx, by, radius):
-            ix = ax if t == 0.0 else (bx if t == 1.0 else ax + t * (bx - ax))
-            iy = ay if t == 0.0 else (by if t == 1.0 else ay + t * (by - ay))
+    # Collect exact edge-circle intersections (angle in [-pi, pi), exact edge-interpolated h,
+    # and exact geometric angular uncertainty dtheta near tangency).
+    edge_hits: List[Tuple[float, float, float]] = []
+    for (ax, ay, ah, wa_err), (bx, by, bh, wb_err) in edges:
+        roots = _segment_circle_roots_stable(ax, ay, bx, by, radius)
+        if not roots:
+            continue
+        dx_e = bx - ax
+        dy_e = by - ay
+        seg_len = math.hypot(dx_e, dy_e)
+        d_perp = abs(ax * dy_e - ay * dx_e) / seg_len if seg_len > 1e-14 else radius
+        world_err = _WORLD_COORD_UNC_FACTOR * max(wa_err, wb_err, plat_err)
+        local_scale = max(radius, math.hypot(ax, ay, ah), math.hypot(bx, by, bh))
+        eps_d = world_err + _LOCAL_PROJ_UNC_FACTOR * _UNIT_ROUNDOFF_F64 * local_scale
+        root_dtheta = _exact_circle_root_angular_uncertainty(d_perp, radius, eps_d)
+        for t in roots:
+            ix = ax if t == 0.0 else (bx if t == 1.0 else ax + t * dx_e)
+            iy = ay if t == 0.0 else (by if t == 1.0 else ay + t * dy_e)
             ih = ah if t == 0.0 else (bh if t == 1.0 else ah + t * (bh - ah))
-            edge_hits.append((math.atan2(iy, ix), ih))
+            edge_hits.append((math.atan2(iy, ix), ih, root_dtheta))
 
     def _pack_vertical_hits(hits: List[Tuple[float, float]]) -> List[_VertHit]:
         if not hits:
@@ -1293,42 +1397,50 @@ def _extract_triangle_circle_pieces(
 
     # Case 1: Pure or near-vertical triangle (no division by det2).
     if cos_tilt <= 1e-9 or abs(det2) <= 1e-12 * max(1.0, du1 * du1 + dv1 * dv1, du2 * du2 + dv2 * dv2):
+        vert_only_hits: List[Tuple[float, float]] = [(ang, hv) for ang, hv, _ in edge_hits]
         tol_r = 1e-9 * radius
-        for vx, vy, vh in verts:
+        for vx, vy, vh, _ in verts:
             if abs(math.hypot(vx, vy) - radius) <= tol_r:
-                edge_hits.append((math.atan2(vy, vx), vh))
-        return [], _pack_vertical_hits(edge_hits)
+                vert_only_hits.append((math.atan2(vy, vx), vh))
+        return [], _pack_vertical_hits(vert_only_hits)
 
     # Case 2: Non-vertical triangle — exact affine h(u, v) = g_u * u + g_v * v + h_const.
     inv_det2 = 1.0 / det2
     g_u = (dh1 * dv2 - dh2 * dv1) * inv_det2
     g_v = (du1 * dh2 - du2 * dh1) * inv_det2
 
-    # Group/deduplicate edge-circle intersection angles on [-pi, pi) (keeping min/max h if coincident).
+    # Group/deduplicate edge-circle intersection angles on [-pi, pi) (keeping min/max h & max uncertainty).
     edge_hits.sort(key=lambda item: item[0])
     unique_ang: List[float] = []
     unique_h_lo: List[float] = []
     unique_h_hi: List[float] = []
+    unique_unc: List[float] = []
     ang_tol = 1e-13
-    for ang, hv in edge_hits:
+    for ang, hv, unc in edge_hits:
         if unique_ang and abs(ang - unique_ang[-1]) <= ang_tol:
             if hv < unique_h_lo[-1]:
                 unique_h_lo[-1] = hv
             if hv > unique_h_hi[-1]:
                 unique_h_hi[-1] = hv
+            if unc > unique_unc[-1]:
+                unique_unc[-1] = unc
         else:
             unique_ang.append(ang)
             unique_h_lo.append(hv)
             unique_h_hi.append(hv)
+            unique_unc.append(unc)
     # Merge wrap-around near -pi / +pi.
     if len(unique_ang) >= 2 and abs((unique_ang[0] + _TWO_PI) - unique_ang[-1]) <= ang_tol:
         if unique_h_lo[-1] < unique_h_lo[0]:
             unique_h_lo[0] = unique_h_lo[-1]
         if unique_h_hi[-1] > unique_h_hi[0]:
             unique_h_hi[0] = unique_h_hi[-1]
+        if unique_unc[-1] > unique_unc[0]:
+            unique_unc[0] = unique_unc[-1]
         unique_ang.pop()
         unique_h_lo.pop()
         unique_h_hi.pop()
+        unique_unc.pop()
 
     # Subcase 2a: No edge crosses the circle -> either full circle S^1_R is strictly inside T_2D, or disjoint.
     if not unique_ang:
@@ -1336,7 +1448,7 @@ def _extract_triangle_circle_pieces(
             -radius, 0.0, u0, v0, u1, v1, u2, v2, det2, tol=1e-10
         ):
             return [
-                (0.0, _TWO_PI, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v)
+                (0.0, _TWO_PI, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v, 0.0, 0.0)
             ], []
         return [], []
 
@@ -1363,9 +1475,40 @@ def _extract_triangle_circle_pieces(
             tiny_steep_hits.append((tb, unique_h_hi[nxt]))
             continue
 
-        for sa, sb in _split_arc_to_0_2pi(ta, tb):
+        ua = unique_unc[k]
+        ub = unique_unc[nxt]
+        splits = _split_arc_to_0_2pi(ta, tb)
+        if len(splits) == 1:
+            sa, sb = splits[0]
             if sb - sa > 1e-14:
-                pieces.append((sa, sb, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v))
+                is_full = (sb - sa) >= _TWO_PI - 1e-12
+                pieces.append(
+                    (
+                        sa, sb, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v,
+                        0.0 if is_full else ua,
+                        0.0 if is_full else ub,
+                    )
+                )
+        elif len(splits) == 2:
+            (sa1, sb1), (sa2, sb2) = splits
+            keep1 = (sb1 - sa1) > 1e-14
+            keep2 = (sb2 - sa2) > 1e-14
+            if keep1:
+                pieces.append(
+                    (
+                        sa1, sb1, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v,
+                        ua,
+                        0.0 if keep2 else ub,
+                    )
+                )
+            if keep2:
+                pieces.append(
+                    (
+                        sa2, sb2, tri_id, u0, v0, h0, u1, v1, h1, u2, v2, h2, inv_det2, g_u, g_v,
+                        0.0 if keep1 else ua,
+                        ub,
+                    )
+                )
 
     if pieces:
         return pieces, []
@@ -1387,12 +1530,12 @@ def _resolve_crest_upper_envelope(
     pieces: List[_ArcPiece],
     vert_hits: List[_VertHit],
     radius: float,
-) -> Tuple[int, float, float, Optional[float], float]:
+) -> Tuple[int, float, float, Optional[float], float, float]:
     """Exact 1D upper-envelope ``h_crest(theta) = max_i h_i(theta)`` over ``S^1_R = [0, 2*pi)``.
 
     Resolves multi-layer occlusion (e.g., intact alveolar crest over lingual undercut / basal flare or
     sinus roof) without double-counting overlapping azimuths in ``mean_subcrestal_depth_mm``.
-    Returns ``(n_crest_triangles_hit, coverage_fraction, min_h, mean_h, max_h)``.
+    Returns ``(n_crest_triangles_hit, coverage_fraction, min_h, mean_h, max_h, coverage_uncertainty_fraction)``.
     """
     hit_tri_ids: set[int] = set()
     global_h_min = float("inf")
@@ -1566,11 +1709,16 @@ def _resolve_crest_upper_envelope(
 
     n_hit = len(hit_tri_ids)
     if n_hit == 0:
-        return 0, 0.0, 0.0, None, 0.0
+        return 0, 0.0, 0.0, None, 0.0, 0.0
 
     cov_frac = min(1.0, max(0.0, env_total_arc / _TWO_PI))
+    cov_unc = min(1.0, max(0.0, _merge_arc_union_uncertainty_rad(sorted_pieces) / _TWO_PI)) if n_p > 0 else 0.0
+    if not math.isfinite(cov_unc):
+        cov_unc = 1.0
+    cov_unc = 0.0 if cov_unc == 0.0 else float(cov_unc)
+
     mean_h: Optional[float]
-    if env_total_arc > 0.0 and cov_frac > _EFFECTIVE_MIN_PERIMETER_COVERAGE_FRAC:
+    if env_total_arc > 0.0 and cov_frac > _effective_coverage_floor(cov_unc):
         mean_val = env_total_h_int / env_total_arc
         if mean_val < global_h_min:
             mean_val = global_h_min
@@ -1580,7 +1728,7 @@ def _resolve_crest_upper_envelope(
     else:
         cov_frac = 0.0
         mean_h = None
-    return n_hit, cov_frac, global_h_min, mean_h, global_h_max
+    return n_hit, cov_frac, global_h_min, mean_h, global_h_max, cov_unc
 
 
 def _poly_area_2d(poly: Sequence[Tuple[float, float]]) -> float:
@@ -1991,6 +2139,23 @@ def evaluate_crestal_platform_depth_qc(
 
     crest_pieces: List[_ArcPiece] = []
     crest_vert_hits: List[_VertHit] = []
+    plat_err = 0.5 * math.hypot(
+        math.ulp(float(plat_arr[0])),
+        math.ulp(float(plat_arr[1])),
+        math.ulp(float(plat_arr[2])),
+    )
+    v_ulp_cache: Dict[int, float] = {}
+
+    def _vertex_world_err(vi: int) -> float:
+        err = v_ulp_cache.get(vi)
+        if err is None:
+            err = 0.5 * math.hypot(
+                math.ulp(float(Vb[vi, 0])),
+                math.ulp(float(Vb[vi, 1])),
+                math.ulp(float(Vb[vi, 2])),
+            )
+            v_ulp_cache[vi] = err
+        return err
 
     for fi in b_cand_indices.tolist():
         i0, i1, i2 = int(Fb[fi, 0]), int(Fb[fi, 1]), int(Fb[fi, 2])
@@ -2013,14 +2178,22 @@ def evaluate_crestal_platform_depth_qc(
                 continue
 
         tri_pieces, tri_vhits = _extract_triangle_circle_pieces(
-            fi, u0, v0, h0, u1, v1, h1, u2, v2, h2, radius
+            fi,
+            u0, v0, h0,
+            u1, v1, h1,
+            u2, v2, h2,
+            radius,
+            _vertex_world_err(i0),
+            _vertex_world_err(i1),
+            _vertex_world_err(i2),
+            plat_err,
         )
         if tri_pieces:
             crest_pieces.extend(tri_pieces)
         if tri_vhits:
             crest_vert_hits.extend(tri_vhits)
 
-    n_crest_hit, cov_frac, global_h_min, mean_h, global_h_max = _resolve_crest_upper_envelope(
+    n_crest_hit, cov_frac, global_h_min, mean_h, global_h_max, cov_unc = _resolve_crest_upper_envelope(
         crest_pieces, crest_vert_hits, radius
     )
 
@@ -2125,6 +2298,7 @@ def evaluate_crestal_platform_depth_qc(
         slope_delta=slope_delta,
         overhang=profiler_overhang,
         perimeter_coverage_fraction=float(cov_frac),
+        perimeter_coverage_uncertainty_fraction=float(cov_unc),
         mucosa_evaluated=mucosa_provided,
         soft_tissue_height=soft_tissue_h,
         thresholds=thresholds,
@@ -2153,4 +2327,5 @@ def evaluate_crestal_platform_depth_qc(
         status=status,
         passed=passed,
         failure_reasons=reasons,
+        perimeter_coverage_uncertainty_fraction=float(cov_unc),
     )
