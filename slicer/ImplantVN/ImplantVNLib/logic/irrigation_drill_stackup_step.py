@@ -7,6 +7,7 @@ one case with distinct normalized sites and read-only ``ReviewGraph`` inspection
 """
 from __future__ import annotations
 
+import copyreg
 from dataclasses import fields as _dc_fields
 import json
 import math
@@ -14,9 +15,15 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 import unicodedata
 
 from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
     Artifact as _ORIG_ARTIFACT,
     ReviewGraph as _ORIG_REVIEW_GRAPH,
     _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+    _REQUIRED_CREATE_EVENT_KEYS,
+    _REQUIRED_EVENT_KEYS,
+    _REQUIRED_LOG_KEYS,
+    _RESERVED_NOTE_RE,
+    _parse_tz_timestamp,
 )
 from ivn.irrigation_drill_stackup_qc import (
     IRRIGATION_STACKUP_FAILURE_REASONS as _CANONICAL_REASONS,
@@ -65,65 +72,205 @@ class IrrigationDrillStackupStepError(ValueError):
 
 
 _ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
-_RG_FIELDS = frozenset({
-    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
-    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
-})
-# Retain original descriptors without invoking them, including base-class ones.
-_ORIG_CLASS_MEMBERS = {
-    base: dict(vars(base))
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
-    for base in cls.__mro__
+_GRAPH_FIELDS = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _ORIG_AUDIT_LOG_LIST,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
 }
 
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ORIG_ARTIFACT))
+_REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
+_BINDING_FIELDS = frozenset({
+    "full_payload_digest", "approved_scope", "locked", "locked_at_ns",
+    "pre_approval", "decision_aids", "seals",
+})
 
-def _plain_mapping(value: Any) -> bool:
+
+def _storage_layout(cls):
+    # Materialize the cache that deepcopy would otherwise add after pinning.
+    copyreg._slotnames(cls)
+    # Snapshot the complete namespaces, including attributes that are not descriptors.
+    # PythonSlicer 3.9 has a native list.__getattribute__. Only pin user-defined bases.
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = tuple(
+        (base, dict(vars(base))) for base in mro if base is not object and base is not list
+    )
+    return cls, mro, entries
+
+
+_REVIEW_LAYOUTS = tuple(
+    _storage_layout(cls) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_ARTIFACT, _ORIG_AUDIT_LOG_LIST)
+)
+
+
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_CLASS_LAYOUT")
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (
+                any(type(k) is not str for k in namespace)
+                or namespace.keys() != originals.keys()
+                or any(namespace[k] is not member for k, member in originals.items())
+                or (cls is _ORIG_AUDIT_LOG_LIST and "_owner" in namespace)
+                or (cls is _ORIG_REVIEW_GRAPH and any(k in namespace for k in _GRAPH_FIELDS))
+            ):
+                raise IrrigationDrillStackupStepError("review_graph: INVALID_DESCRIPTOR")
+
+
+def _plain_dict(value: object) -> bool:
+    # Even a literal lookup or a keys-view comparison can invoke a hostile __eq__.
     return type(value) is dict and all(type(k) is str for k in value)
 
 
-def _verify_review_graph(graph: Any) -> None:
-    """Read the #134 storage directly. Never invoke log or injected descriptors."""
+def _check_review_metadata(state: Dict[str, Any], current: Dict[str, Tuple[int, str]]) -> None:
+    nonce = state["_graph_nonce"]
+    bumps = state["_version_bump_ns"]
+    if (
+        len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
+        or not _plain_dict(bumps)
+        or any(aid not in current or type(ns) is not int or ns < 0 for aid, ns in bumps.items())
+        or any(type(seal) is not str for seal in state["_retired_decision_seals"])
+    ):
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_METADATA")
+    # Decision chain keys are tuples of (artifact ID, version) pairs.
+    for chain, record in state["_chain_bindings"].items():
+        if (type(chain) is not tuple or not chain
+                or not _plain_dict(record) or record.keys() != _BINDING_FIELDS):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1
+                or pair[0] not in current or current[pair[0]][0] != pair[1]
+            ):
+                raise IrrigationDrillStackupStepError("review_graph: INVALID_BINDING")
+        scope = record["approved_scope"]
+        if (
+            type(record["full_payload_digest"]) is not str or not record["full_payload_digest"]
+            or type(record["locked"]) is not bool or type(record["pre_approval"]) is not bool
+            or type(record["locked_at_ns"]) is not int or record["locked_at_ns"] < 0
+            or (scope is not None and (
+                type(scope) is not tuple or not scope or any(type(s) is not str for s in scope)
+            ))
+            or any(
+                type(record[key]) is not set or not record[key] or any(type(s) is not str for s in record[key])
+                for key in ("decision_aids", "seals")
+            )
+        ):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_BINDING")
+
+
+def _review_artifact_states(artifacts: dict, specs: dict) -> Dict[str, Tuple[int, str]]:
+    if not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys():
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_KEYS")
+    current = {}
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_ARTIFACT")
+        raw = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(raw) or raw.keys() != _ARTIFACT_FIELDS:
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_ARTIFACT")
+        spec, deps = specs[aid], raw["depends_on"]
+        if (
+            type(raw["id"]) is not str or raw["id"] != aid or not aid
+            or type(raw["kind"]) is not str or not raw["kind"]
+            or type(raw["version"]) is not int or raw["version"] < 1
+            or type(raw["state"]) is not str or raw["state"] not in _REVIEW_STATES
+            or type(deps) is not list or any(type(d) is not str for d in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+            or spec != (raw["kind"], tuple(deps))
+        ):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_ARTIFACT")
+        current[aid] = (raw["version"], raw["state"])
+    return current
+
+
+def _check_review_records(events: list, log: list, specs: dict, current: dict) -> None:
+    if list.__len__(log) != list.__len__(events):
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_LOG_LENGTH")
+    previous = None
+    seen = {}
+    for event, entry in zip(list.__iter__(events), list.__iter__(log)):
+        if not _plain_dict(event) or not _plain_dict(entry):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        op = event.get("op")
+        if type(op) is not str or op not in ("create", "transition", "new_version", "cascade_superseded", "manual"):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        keys = _REQUIRED_CREATE_EVENT_KEYS if op == "create" else _REQUIRED_EVENT_KEYS
+        if event.keys() != keys or entry.keys() != _REQUIRED_LOG_KEYS:
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        # The public log escapes reserved clinician notes, unlike the structured event.
+        for key in _REQUIRED_LOG_KEYS:
+            value = event[key]
+            if type(value) is not str and not (key == "from" and value is None):
+                raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+            if key == "note" and op == "transition" and _RESERVED_NOTE_RE.fullmatch(value):
+                value = f"clinician_note: {value}"
+            if type(entry[key]) is not type(value) or entry[key] != value:
+                raise IrrigationDrillStackupStepError("review_graph: LOG_EVENT_MISMATCH")
+        stamp = _parse_tz_timestamp(event["t"])
+        aid, version = event["artifact"], event["version"]
+        if (
+            stamp is None or (previous is not None and stamp < previous)
+            or aid not in specs or type(version) is not int or version < 1
+            or event["to"] not in _REVIEW_STATES or not event["by"].strip()
+        ):
+            raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        previous = stamp
+        if op == "create":
+            deps = event["depends_on"]
+            if (
+                aid in seen or event["from"] is not None or event["to"] != "draft_ai"
+                or type(event["kind"]) is not str or (type(deps) is not tuple and type(deps) is not list)
+                or any(type(d) is not str or d not in seen for d in deps)
+                or (event["kind"], tuple(deps)) != specs[aid]
+            ):
+                raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        else:
+            prior_version = version - 1 if op == "new_version" else version
+            if seen.get(aid) != (prior_version, event["from"]):
+                raise IrrigationDrillStackupStepError("review_graph: INVALID_RECORD")
+        seen[aid] = (version, event["to"])
+    if seen != current:
+        raise IrrigationDrillStackupStepError("review_graph: ARTIFACT_EVENT_MISMATCH")
+
+
+def _verify_review_graph(graph: object) -> None:
+    """Inspect storage directly without invoking log or changing graph state."""
     if graph is None:
         return
-    if (
-        type(graph) is not _ORIG_REVIEW_GRAPH
-        or type(_ORIG_RG_LOG_PROP) is not property
-        or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP
-    ):
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph type or log property")
-    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
-        for base in cls.__mro__:
-            original = _ORIG_CLASS_MEMBERS.get(base)
-            if original is None:
-                raise IrrigationDrillStackupStepError("Unexpected review class hierarchy")
-            for name, member in vars(base).items():
-                if name in _RG_FIELDS or name == "_owner":
-                    raise IrrigationDrillStackupStepError("Shadowed review storage")
-                if original.get(name) is member:
-                    continue
-                if any(hasattr(type(member), method) for method in ("__get__", "__set__", "__delete__")):
-                    raise IrrigationDrillStackupStepError("Unexpected review descriptor")
-
+    if type(graph) is not _ORIG_REVIEW_GRAPH:
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    if type(_ORIG_RG_LOG_PROP) is not property:
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_LOG_DESCRIPTOR")
+    _check_review_layouts()
     state = object.__getattribute__(graph, "__dict__")
-    if not _plain_mapping(state) or set(state) != _RG_FIELDS:
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph fields")
-    artifacts = state["a"]
-    if not _plain_mapping(artifacts) or any(type(a) is not _ORIG_ARTIFACT for a in artifacts.values()):
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph artifacts")
-    log = state["_log_entries"]
-    if type(log) is not _ORIG_AUDIT_LOG_LIST or type(state["_events"]) is not list:
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph log or events")
-    log_state = object.__getattribute__(log, "__dict__")
-    if not _plain_mapping(log_state) or log_state.get("_owner") is not graph:
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph log owner")
     if (
-        type(state["_artifact_specs"]) is not dict
-        or type(state["_chain_bindings"]) is not dict
-        or type(state["_retired_decision_seals"]) is not set
-        or type(state["_version_bump_ns"]) is not dict
-        or type(state["_graph_nonce"]) is not str
+        not _plain_dict(state)
+        or state.keys() != _GRAPH_FIELDS.keys()
+        or any(type(state[key]) is not expected for key, expected in _GRAPH_FIELDS.items())
     ):
-        raise IrrigationDrillStackupStepError("Invalid ReviewGraph storage")
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_GRAPH_STATE")
+    log_state = object.__getattribute__(state["_log_entries"], "__dict__")
+    if (
+        not _plain_dict(log_state)
+        or set(log_state.keys()) != {"_owner"}
+        or log_state["_owner"] is not graph
+    ):
+        raise IrrigationDrillStackupStepError("review_graph: INVALID_LOG_OWNER")
+    specs = state["_artifact_specs"]
+    current = _review_artifact_states(state["a"], specs)
+    _check_review_metadata(state, current)
+    _check_review_records(state["_events"], state["_log_entries"], specs, current)
 
 
 def _boundary_tol(threshold: float) -> float:
@@ -136,10 +283,10 @@ def _site_key(site_id: str) -> str:
     return "".join("-" if unicodedata.category(c) == "Pd" or c == "−" else c for c in folded)
 
 
-def _clean_tag(value: Any, field_name: str) -> str:
+def _clean_tag(value: Any, field_name: str, *, _reject=_bound_reject_glued_f06) -> str:
     try:
         clean = _guard_clean_identifier(value, field_name=field_name, max_len=128)
-        _bound_reject_glued_f06(clean)
+        _reject(clean)
         return clean
     except (_PhiF06GuardError, IrrigationDrillStackupError) as exc:
         raise IrrigationDrillStackupStepError(str(exc)) from None
