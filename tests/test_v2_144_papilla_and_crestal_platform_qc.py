@@ -7,10 +7,13 @@ from __future__ import annotations
 from collections import UserList, deque
 from copy import deepcopy
 import dataclasses
+import hashlib
+import hmac
 import json
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Sequence, Tuple
 import unicodedata
 
@@ -33,7 +36,12 @@ from ivn.papilla_platform_qc import (
 )
 import ivn.phi_f06_guard as guard_mod
 from ivn.review import Artifact, ReviewGraph
-from ImplantVNLib.logic.papilla_platform_step import (
+
+_SLICER_ROOT = str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN")
+if _SLICER_ROOT not in sys.path:
+    sys.path.insert(0, _SLICER_ROOT)
+
+from ImplantVNLib.logic.papilla_platform_step import (  # noqa: E402
     PapillaPlatformStepError,
     papilla_platform_diagnostics,
 )
@@ -1449,28 +1457,71 @@ def test_r2_graph_zero_descriptor_or_key_callbacks(monkeypatch):
 
 @pytest.mark.parametrize("label", [
     "sitehu", "sitehu_850", "sitehu=850", "R46sitehu850", "d1bone", "d2bone", "d3bone", "d4bone", "d5bone",
+    "jawhu_850", "jawhu", "jawhu=850", "cresthu_850", "ridgehu_850", "archhu_850",
+    "toothhu_850", "maxillahu_850", "mandiblehu_850", "copinghu", "jawgv", "ridgegv-123",
+    "R46-jawhu", "ｊａｗｈｕ_850", "x.a.m_850", "R46Xam850",
+    "0x0002|0x0003", "0x3006,0x0024", "(0002,0003)", "(3006,0024)", "0002,0003", "3006,0024",
+    "0X3006 : 0X00AF", "0002_0x0003", "0x00020003", "0x0010|0x0020",
+    *(f"0x00{group}|0x00ab" for group in ("08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")),
 ])
 def test_r2_local_f06_zero_echo_all_entries(label, monkeypatch):
+    secrets = ("850", "0003", "0024", "00ab")
     for construct in (
         lambda: dataclasses.replace(_audit_fixture(), site_id=label),
         lambda: dataclasses.replace(_audit_tooth(None), tooth_id=label),
         lambda: _audit_box(case_id=label),
     ):
-        with pytest.raises(PapillaPlatformQCError) as err:
+        with pytest.raises(PapillaPlatformQCError, match="F06|PHI") as err:
             construct()
-        _assert_zero_echo(str(err.value), label, ("850",))
+        _assert_zero_echo(str(err.value), label, secrets)
+    for key in ((label, "IMP-1"), ("IMP-1", label)):
+        # Reject at the identifier boundary, before looking up the pair in the fixture set.
+        with pytest.raises(PapillaPlatformQCError, match="F06|PHI") as err:
+            _audit_box(pair_contacts_lps={key: (0, 4, 4)})
+        _assert_zero_echo(str(err.value), label, secrets)
     qc = _audit_box(teeth=[_audit_tooth((0, 4, 4))])
     monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
-    with pytest.raises(PapillaPlatformStepError) as err:
+    with pytest.raises(PapillaPlatformStepError, match="F06|PHI") as err:
         papilla_platform_diagnostics(qc, case_tag=label)
-    _assert_zero_echo(str(err.value), label, ("850",))
+    _assert_zero_echo(str(err.value), label, secrets)
     for field in ("case_id", "site_id", "tooth_id"):
         forged = deepcopy(qc)
         obj = {"case_id": forged, "site_id": forged.fixtures[0], "tooth_id": forged.adjacent_teeth[0]}[field]
         object.__setattr__(obj, field, label)
-        with pytest.raises(PapillaPlatformStepError) as err:
+        with pytest.raises(PapillaPlatformStepError, match="F06|PHI") as err:
             papilla_platform_diagnostics(forged)
-        _assert_zero_echo(str(err.value), label, ("850",))
+        _assert_zero_echo(str(err.value), label, secrets)
+
+
+@pytest.mark.parametrize("label", [
+    "khu_1", "thu_2", "phu_1", "nhu_1", "chu_vi_1", "archu", "Răng-46", "Vị-trí-11",
+    "Hàm-dưới-ca-01", "Ca-cấy-ghép-36", "BS-Ái-01", "ARCH-U1", "exam_123",
+])
+def test_r3_clean_identifiers_round_trip_all_boundaries(label):
+    first = _audit_fixture()
+    second = dataclasses.replace(first, site_id=label, platform_center_lps=(0, 8, -1))
+    tooth = AdjacentToothRefSpec(label, (0, -5, 0), (0, -5, -1), (0, -4, 4))
+    qc = _audit_box(
+        fixtures=(first, second), teeth=[tooth], case_id=label,
+        pair_contacts_lps={(label, first.site_id): (0, 4, 4)},
+    )
+    diag = json.loads(json.dumps(papilla_platform_diagnostics(qc, case_tag=label), allow_nan=False))
+    assert diag["phi_free"] is True and diag["status"] == "PASS"
+    assert diag["case_tag"] == diag["case_id"] == label
+    pair, = diag["inter_implant_spacings"]
+    assert {pair["site_id_a"], pair["site_id_b"]} == {first.site_id, label}
+    assert {row["tooth_id"] for row in diag["implant_to_tooth_measurements"]} == {label}
+
+
+def test_r3_identifier_patterns_stay_bound(monkeypatch):
+    qc = _audit_box()
+    monkeypatch.setattr(qc_mod, "_LOCAL_ID_MARKER", None)
+    monkeypatch.setattr(qc_mod, "_LOCAL_COMPOUND_MARKER", None)
+    for label in ("jawhu", "0x0002|0x0003", "d2bone"):
+        with pytest.raises(PapillaPlatformQCError, match="F06|PHI"):
+            _audit_box(case_id=label)
+        with pytest.raises(PapillaPlatformStepError, match="F06|PHI"):
+            papilla_platform_diagnostics(qc, case_tag=label)
 
 
 @pytest.mark.parametrize("xmin", [-1., -1.99999])
@@ -1560,6 +1611,9 @@ def test_r2_coordinated_forgery_rejected_independently(monkeypatch):
     monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
     with pytest.raises(PapillaPlatformStepError, match="PROVENANCE"):
         papilla_platform_diagnostics(forged)
+    monkeypatch.setattr(hmac, "compare_digest", lambda *args: True)
+    with pytest.raises(PapillaPlatformStepError, match="PROVENANCE"):
+        papilla_platform_diagnostics(forged)
     assert papilla_platform_diagnostics(deepcopy(qc))["status"] == "FAIL"
 
 
@@ -1612,3 +1666,173 @@ def test_r2_pair_cannot_borrow_tooth_height():
     assert qc.max_contact_to_bone_crest_papilla_mm == 4.
     assert qc.inter_implant_spacings[0].papilla_height_passed is None
     assert qc.status == papilla_platform_diagnostics(qc)["status"] == "UNKNOWN"
+
+
+@pytest.fixture
+def r3_graph():
+    graph = ReviewGraph()
+    graph.add(Artifact("scan", "volume"))
+    return graph
+
+
+@pytest.mark.parametrize("nonce", ["z" * 32, " " * 32, "A" * 32, "a" * 31, "0" * 33])
+def test_r3_graph_requires_32_lowercase_hex_characters(r3_graph, nonce):
+    r3_graph._graph_nonce = nonce
+    with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+        papilla_platform_diagnostics(_audit_box(), review_graph=r3_graph)
+
+
+@pytest.mark.parametrize("corrupt", [
+    pytest.param(lambda g: g._events.clear(), id="desynced-events"),
+    pytest.param(lambda g: list.append(g._log_entries, 123), id="extra-log"),
+    pytest.param(lambda g: list.__setitem__(g._log_entries, 0, 123), id="log-type"),
+    pytest.param(lambda g: g._events.__setitem__(0, []), id="event-type"),
+    pytest.param(lambda g: setattr(g.a["scan"], "id", "other"), id="artifact-key"),
+    pytest.param(lambda g: g._artifact_specs.clear(), id="missing-spec"),
+    pytest.param(lambda g: g._artifact_specs.update(scan="volume"), id="spec-type"),
+    pytest.param(lambda g: g._artifact_specs.update(scan=("other", ())), id="spec-kind"),
+    pytest.param(lambda g: g._artifact_specs.update(scan=("volume", (42,))), id="spec-deps"),
+    pytest.param(lambda g: g._version_bump_ns.update(scan=True), id="bool-bump"),
+    pytest.param(lambda g: g._version_bump_ns.update(scan=-1), id="negative-bump"),
+    pytest.param(lambda g: g._retired_decision_seals.add(7), id="seal-type"),
+    pytest.param(lambda g: g._chain_bindings.update({"scan": {}}), id="chain-type"),
+    pytest.param(lambda g: g._chain_bindings.update({(): {}}), id="empty-chain"),
+    pytest.param(lambda g: g._chain_bindings.update({(("scan", True),): {}}), id="chain-bool"),
+    pytest.param(lambda g: g._chain_bindings.update({(("scan", 0),): {}}), id="chain-version"),
+    pytest.param(lambda g: g._chain_bindings.update({(("scan", 1),): []}), id="record-type"),
+])
+def test_r3_reject_inconsistent_review_storage(r3_graph, corrupt):
+    corrupt(r3_graph)
+    with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+        papilla_platform_diagnostics(_audit_box(), review_graph=r3_graph)
+
+
+@pytest.mark.parametrize("record", [
+    {"decision_aids": {1}}, {"seals": ("seal",)}, {"approved_scope": (True,)},
+    {"locked": 1}, {"pre_approval": 0}, {"locked_at_ns": True}, {"full_payload_digest": 123},
+])
+def test_r3_malformed_decision_binding_values(r3_graph, record):
+    r3_graph._chain_bindings[(("scan", 1),)] = record
+    with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+        papilla_platform_diagnostics(_audit_box(), review_graph=r3_graph)
+
+
+def test_r3_graph_namespace_exact_keys_and_identity(r3_graph, monkeypatch):
+    graph, qc = r3_graph, _audit_box()
+    log_cls = type(graph.log)
+    before = deepcopy(vars(graph))
+
+    def trap(*args):
+        pytest.fail("called a graph override")
+
+    for cls, name in (
+        (ReviewGraph, "add"), (ReviewGraph, "__deepcopy__"),
+        (log_cls, "__delitem__"), (Artifact, "__post_init__"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.delattr(cls, name)
+            with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+                papilla_platform_diagnostics(qc, review_graph=graph)
+    for cls, name, override in (
+        (ReviewGraph, "add", None), (log_cls, "__delitem__", None),
+        (log_cls, "__iter__", trap), (log_cls, "_owner", None),
+        (Artifact, "id", property(trap)), (Artifact, "state", None),
+        (Artifact, "__getattribute__", trap),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, name, override, raising=False)
+            with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+                papilla_platform_diagnostics(qc, review_graph=graph)
+    assert vars(graph) == before
+
+
+@pytest.mark.parametrize("field", [
+    "artifact", "artifact_id", "spec", "spec_kind", "bump", "retired", "chain_id", "record", "event", "log",
+])
+def test_r3_graph_checks_types_before_comparing(r3_graph, field):
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("compared a non-plain string")
+
+        __ne__ = __eq__
+
+    g = r3_graph
+    if field == "artifact_id":
+        g.a["scan"].id = Key("scan")
+    elif field == "spec_kind":
+        g._artifact_specs["scan"] = (Key("volume"), ())
+    elif field == "retired":
+        g._retired_decision_seals.add(Key("retired"))
+    elif field == "chain_id":
+        g._chain_bindings[((Key("scan"), 1),)] = {}
+    elif field == "record":
+        g._chain_bindings[(("scan", 1),)] = {Key("seal"): "test"}
+    else:
+        g.a["scan"].__dict__ = dict(vars(g.a["scan"]))
+        mapping = {
+            "artifact": vars(g.a["scan"]), "spec": g._artifact_specs, "bump": g._version_bump_ns,
+            "event": g._events[0], "log": g.log[0],
+        }[field]
+        key = next(iter(mapping), "scan")
+        mapping[Key(key)] = mapping.pop(key, 1)
+    with pytest.raises(PapillaPlatformStepError, match="review_graph"):
+        papilla_platform_diagnostics(_audit_box(), review_graph=g)
+
+
+def test_r3_graph_with_versions_and_decision_bindings_is_readonly(r3_graph):
+    g = r3_graph
+    g.new_version("scan", by="tester", state="draft_ai")
+    g.add(Artifact("plan", "plan", depends_on=["scan"]))
+    for token in ("first", "second"):
+        assert g.bind_chain_decision(
+            "plan", decision_kinds=frozenset({"plan"}), payload_digest=token, approved_scope=None,
+            decision_seal=token, decided_ns=1, mode="clinician",
+        )
+    assert g._retired_decision_seals == {"first"}
+    assert g.bind_chain_decision(
+        "plan", decision_kinds=frozenset({"plan"}), payload_digest="second", approved_scope=("plan",),
+        decision_seal="second", decided_ns=1, mode="export",
+    )
+    for graph in (g, deepcopy(g)):
+        before = deepcopy(vars(graph))
+        diag = papilla_platform_diagnostics(_audit_box(), review_graph=graph)
+        assert diag["review_graph_attached"] and not diag["review_graph_mutated"]
+        assert vars(graph) == before and graph.log._owner is graph
+
+
+def test_r3_patched_digest_comparison_cannot_authenticate_an_edited_report(monkeypatch):
+    qc = _audit_box(teeth=[_audit_tooth((0, 4, 6), 2.)])
+    monkeypatch.setattr(hmac, "compare_digest", lambda *args: True)
+    monkeypatch.setattr(PapillaPlatformQC, "validate", lambda self: None)
+    edited = dataclasses.replace(qc, case_id="PAP-12")
+    with pytest.raises(PapillaPlatformStepError, match="PROVENANCE"):
+        papilla_platform_diagnostics(edited)
+    assert papilla_platform_diagnostics(qc)["status"] == "FAIL"
+
+
+def test_r3_provenance_signing_and_verification_use_import_bindings(monkeypatch):
+    qc = _audit_box()
+    forged = deepcopy(qc)
+    object.__setattr__(forged, "_provenance_seal", "0" * 64)
+
+    def trap(*args, **kwargs):
+        pytest.fail("resolved a mutable provenance dependency")
+
+    pid = os.getpid()
+    with monkeypatch.context() as patch:
+        patch.setattr(hmac, "new", trap)
+        patch.setattr(hmac, "compare_digest", trap)
+        patch.setattr(hashlib, "sha256", trap)
+        patch.setattr(os, "getpid", lambda: pid + 1)
+        patch.setattr(qc_mod, "_provenance_payload", trap)
+        qc.validate()
+        assert _audit_box()._provenance_seal == qc._provenance_seal
+        with pytest.raises(PapillaPlatformQCError, match="PROVENANCE"):
+            forged.validate()
+        patch.setattr(qc_mod, "_verify_provenance", lambda raw: True)
+        patch.setattr(PapillaPlatformQC, "validate", lambda self: None)
+        with pytest.raises(PapillaPlatformStepError, match="PROVENANCE"):
+            papilla_platform_diagnostics(forged)
+        assert papilla_platform_diagnostics(qc)["status"] == "PASS"

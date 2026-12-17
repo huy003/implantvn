@@ -27,21 +27,22 @@ Design invariants:
   :class:`CrestalPlatformThresholds`.
 - Exact continuous 360-degree analytical rim upper-envelope + exact 2D buccal plane section
   (zero coarse angular/ray grids -> ``< 1e-11 mm`` ``SE(3) 1000 mm`` invariance).
-- Canonical zero-echo PHI / DICOM / Vietnamese / F06 / dataclass-dict / failure-reason
-  validation imported directly from ``ivn.phi_f06_guard`` (zero duplicated regexes).
+- Canonical zero-echo PHI / DICOM / F06 validation plus local checks for
+  compound density labels and numeric tag pairs at every identifier boundary.
 - Python 3.9+ AST clean (``from __future__ import annotations``).
 """
 from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, fields as _dc_fields
-from hashlib import sha256
+from hashlib import sha256 as _SHA256
 import hmac
 from json import dumps as _json_dumps
 import math
 import os
+import re
 import secrets
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Final, FrozenSet, List, Optional, Sequence, Tuple
 import unicodedata
 
 import numpy as np
@@ -79,6 +80,9 @@ _VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
+_HMAC_NEW = hmac.new
+_HMAC_COMPARE_DIGEST = hmac.compare_digest
+_OS_GETPID = os.getpid
 
 PAPILLA_PLATFORM_FAILURE_REASONS: Tuple[str, ...] = (
     "MESH_TOPOLOGY_INVALID",
@@ -164,12 +168,26 @@ def _float_matches(actual: float, expected: float) -> bool:
     return math.isclose(actual, expected, rel_tol=_REVERIFY_REL_TOL, abs_tol=_REVERIFY_ABS_TOL)
 
 
-def _has_local_f06_label(clean: str) -> bool:
-    compact = "".join(ch for ch in unicodedata.normalize("NFKC", clean).casefold() if ch.isalnum())
-    return "sitehu" in compact or any(f"d{grade}bone" in compact for grade in "12345")
+# Preserve case and word boundaries for compounds so Vietnamese labels survive.
+_LOCAL_COMPOUND_MARKER: Final = re.compile(
+    r"(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))"
+)
+# In the compact pass each half of a DICOM pair can have its own hex prefix.
+_LOCAL_ID_MARKER: Final = re.compile(
+    r"sitehu|d[1-5]bone|(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)(?:0x)?[0-9a-f]{4}"
+)
 
 
-def _guard_id(value: object, field_name: str) -> str:
+def _has_local_id_marker(
+    clean: str, *, _normalize=unicodedata.normalize,
+    _compound=_LOCAL_COMPOUND_MARKER.search, _compact=_LOCAL_ID_MARKER.search,
+) -> bool:
+    normalized = _normalize("NFKC", clean)
+    compact = "".join(ch for ch in normalized.casefold() if ch.isalnum())
+    return _compound(normalized) is not None or _compact(compact) is not None
+
+
+def _guard_id(value: object, field_name: str, *, _has_marker=_has_local_id_marker) -> str:
     try:
         clean = _VALIDATE_CLEAN_ID(
             value,
@@ -180,8 +198,8 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise PapillaPlatformQCError(str(exc)) from None
-    if _has_local_f06_label(clean):
-        raise PapillaPlatformQCError("identifier: F06_FORBIDDEN")
+    if _has_marker(clean):
+        raise PapillaPlatformQCError("identifier: PHI_OR_F06_FORBIDDEN")
     return clean
 
 
@@ -686,22 +704,32 @@ class PapillaPlatformQC:
 _PROVENANCE_KEY = secrets.token_bytes(32)
 
 
-def _provenance_payload(raw: Dict[str, Any]) -> bytes:
+def _provenance_payload(raw: Dict[str, Any], *, _getpid=_OS_GETPID, _dumps=_json_dumps) -> bytes:
     # Only serialize strictly validated primitives and raw dataclass storage.
     # Reports are local to the evaluating process, including across fork.
     data = {k: v for k, v in raw.items() if k != "_provenance_seal"}
-    return _json_dumps(
-        [os.getpid(), data], default=lambda obj: object.__getattribute__(obj, "__dict__"),
+    return _dumps(
+        [_getpid(), data], default=lambda obj: object.__getattribute__(obj, "__dict__"),
         allow_nan=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
 
 
-def _verify_provenance(raw: Dict[str, Any]) -> bool:
+_PROVENANCE_PAYLOAD = _provenance_payload
+
+
+def _report_seal(
+    raw: Dict[str, Any], *, _payload=_PROVENANCE_PAYLOAD, _new=_HMAC_NEW, _sha256=_SHA256,
+) -> str:
+    return _new(_PROVENANCE_KEY, _payload(raw), _sha256).hexdigest()
+
+
+def _verify_provenance(
+    raw: Dict[str, Any], *, _seal=_report_seal, _compare=_HMAC_COMPARE_DIGEST,
+) -> bool:
     seal, digest = raw["_provenance_seal"], raw["bone_mesh_digest"]
     if any(type(v) is not str or len(v) != 64 or not v.isascii() for v in (seal, digest)):
         return False
-    expected = hmac.new(_PROVENANCE_KEY, _provenance_payload(raw), sha256).hexdigest()
-    return hmac.compare_digest(expected, seal)
+    return _compare(_seal(raw), seal)
 
 
 _FIXTURE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(PlatformFixtureSpec))
@@ -2239,7 +2267,7 @@ def evaluate_papilla_platform_qc(
         v_bone = v_bone.copy()
     if type(bone_faces) is np.ndarray and np.shares_memory(f_bone, bone_faces):
         f_bone = f_bone.copy()
-    mesh_hash = sha256()
+    mesh_hash = _SHA256()
     for arr, dtype in ((v_bone, "<f8"), (f_bone, "<i8")):
         mesh_hash.update(np.asarray(arr.shape, dtype="<i8").tobytes())
         mesh_hash.update(np.ascontiguousarray(arr, dtype=dtype))
@@ -2249,8 +2277,7 @@ def evaluate_papilla_platform_qc(
             frame="CBCT_LPS", units="mm", evidence_tier="ESTIMATED", review_mode="draft_ai",
             requires_doctor_confirmation=True, phi_free=True, bone_mesh_digest=mesh_hash.hexdigest(),
         )
-        seal = hmac.new(_PROVENANCE_KEY, _provenance_payload(fields), sha256).hexdigest()
-        return PapillaPlatformQC(**fields, _provenance_seal=seal)
+        return PapillaPlatformQC(**fields, _provenance_seal=_report_seal(fields))
 
     n_bone_v = int(len(v_bone))
     n_bone_f = int(len(f_bone))

@@ -10,15 +10,17 @@ Security & governance invariants:
   independently cross-verifies every dataclass ``__dict__``, geometric spacing formula,
   aggregate metric, governance flag, and canonical failure code (immune to monkeypatching
   ``.validate()``, ``ivn.phi_f06_guard``, or ``json.dumps``).
-- Reuses canonical ``ivn.phi_f06_guard`` directly (zero duplicated PHI / DICOM / F06 regexes)
-  with strict zero-echo failure semantics and ``allow_nan=False`` JSON serialization.
+- Reuses the canonical guard and the QC module's bound identifier checks with
+  zero-echo failure semantics and ``allow_nan=False`` JSON serialization.
 - Python 3.9+ AST clean (``from __future__ import annotations``).
 """
 from __future__ import annotations
 
+from copyreg import _slotnames
 from dataclasses import fields as _dc_fields
 import json as _json_mod
 import math as _math_mod
+from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 import unicodedata as _ud_mod
 
@@ -35,7 +37,7 @@ from ivn.papilla_platform_qc import (
     PapillaPlatformQC as _QC_CLS,
     PapillaPlatformQCError as _QC_ERROR_CLS,
     PlatformFixtureSpec as _FIX_CLS,
-    _has_local_f06_label as _HAS_LOCAL_F06_LABEL,
+    _has_local_id_marker as _HAS_LOCAL_ID_MARKER,
     _verify_provenance as _VERIFY_PROVENANCE,
 )
 from ivn.phi_f06_guard import (
@@ -46,20 +48,35 @@ from ivn.phi_f06_guard import (
     validate_strict_dataclass_dict,
 )
 from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
     Artifact as _ORIG_ARTIFACT,
     ReviewGraph as _ORIG_REVIEW_GRAPH,
     _AuditLogList as _ORIG_AUDIT_LOG_LIST,
 )
 
 _ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__["log"]
-_RG_FIELDS = frozenset({
-    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
-    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+_RG_FIELDS = MappingProxyType({
+    "a": dict, "_events": list, "_log_entries": _ORIG_AUDIT_LOG_LIST,
+    "_artifact_specs": dict, "_chain_bindings": dict, "_retired_decision_seals": set,
+    "_version_bump_ns": dict, "_graph_nonce": str,
 })
-# Compare raw class namespaces by identity. Even probing a replacement descriptor
-# for __get__ or calling len(log) could run untrusted Python.
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_ORIG_ARTIFACT))
+_REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
+
+
+def _review_namespace(cls):
+    # Populate CPython's lazy __slotnames__ cache before pinning the exact keys.
+    # Otherwise a legitimate deepcopy of an Artifact or log changes its class layout.
+    _slotnames(cls)
+    namespace = type.__getattribute__(cls, "__dict__")
+    return cls, type.__getattribute__(cls, "__mro__"), MappingProxyType(dict(namespace))
+
+
+# PythonSlicer 3.9 has a native list.__getattribute__. Inspect only user classes.
 _RG_NAMESPACES = tuple(
-    (cls, cls.__mro__, dict(cls.__dict__)) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+    _review_namespace(base)
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST, _ORIG_ARTIFACT)
+    for base in type.__getattribute__(cls, "__mro__") if base is not object and base is not list
 )
 
 __all__ = [
@@ -135,8 +152,8 @@ def _guard_id(value: object, field_name: str) -> str:
         )
     except PhiF06GuardError as exc:
         raise PapillaPlatformStepError(str(exc)) from None
-    if _HAS_LOCAL_F06_LABEL(clean):
-        raise PapillaPlatformStepError("identifier: F06_FORBIDDEN")
+    if _HAS_LOCAL_ID_MARKER(clean):
+        raise PapillaPlatformStepError("identifier: PHI_OR_F06_FORBIDDEN")
     return clean
 
 
@@ -255,38 +272,109 @@ def _tooth_horiz_edge(
     return _clean_zero(dh - r_plat)
 
 
+def _plain_dict(value: object) -> bool:
+    # Inspect key types before lookups or equality can dispatch to a str subclass.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _check_review_classes() -> None:
+    if type(_ORIG_RG_LOG_PROP) is not property:
+        raise PapillaPlatformStepError("review_graph: INVALID_CLASS")
+    for cls, mro, original in _RG_NAMESPACES:
+        current_mro = type.__getattribute__(cls, "__mro__")
+        current = type.__getattribute__(cls, "__dict__")
+        if (len(current_mro) != len(mro) or any(a is not b for a, b in zip(current_mro, mro))
+                or len(current) != len(original)
+                or any(type(k) is not str or k not in original or original[k] is not v
+                       for k, v in current.items())):
+            raise PapillaPlatformStepError("review_graph: MODIFIED_CLASS")
+
+
+def _check_review_artifacts(artifacts: dict, specs: dict) -> None:
+    if not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys():
+        raise PapillaPlatformStepError("review_graph: INVALID_ARTIFACT_KEYS")
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise PapillaPlatformStepError("review_graph: INVALID_ARTIFACT")
+        raw = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(raw) or raw.keys() != _ARTIFACT_FIELDS:
+            raise PapillaPlatformStepError("review_graph: INVALID_ARTIFACT")
+        deps, spec = raw["depends_on"], specs[aid]
+        if (
+            type(raw["id"]) is not str or raw["id"] != aid or not aid
+            or type(raw["kind"]) is not str or not raw["kind"]
+            or type(raw["version"]) is not int or raw["version"] < 1
+            or type(raw["state"]) is not str or raw["state"] not in _REVIEW_STATES
+            or type(deps) is not list or any(type(d) is not str or d == aid or d not in artifacts for d in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+            or spec != (raw["kind"], tuple(deps))
+        ):
+            raise PapillaPlatformStepError("review_graph: INVALID_ARTIFACT")
+
+
+def _valid_binding_record(record: Any) -> bool:
+    if not _plain_dict(record):
+        return False
+    # bind_chain_decision stores string identifiers, two sets of strings, an
+    # optional tuple of scope IDs, boolean flags and a monotonic timestamp.
+    for key, value in record.items():
+        if key in ("decision_aids", "seals"):
+            if type(value) is not set or any(type(item) is not str for item in value):
+                return False
+        elif key == "approved_scope":
+            if value is not None and (type(value) is not tuple or any(type(item) is not str for item in value)):
+                return False
+        elif key in ("locked", "pre_approval"):
+            if type(value) is not bool:
+                return False
+        elif key == "locked_at_ns":
+            if type(value) is not int or value < 0:
+                return False
+        elif type(value) is not str:
+            return False
+    return True
+
+
+def _check_review_metadata(raw: dict) -> None:
+    nonce, bumps = raw["_graph_nonce"], raw["_version_bump_ns"]
+    if (
+        len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
+        or not _plain_dict(bumps) or any(type(ns) is not int or ns < 0 for ns in bumps.values())
+        or any(type(seal) is not str for seal in raw["_retired_decision_seals"])
+    ):
+        raise PapillaPlatformStepError("review_graph: INVALID_METADATA")
+    for chain, record in raw["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _valid_binding_record(record):
+            raise PapillaPlatformStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str
+                    or type(pair[1]) is not int or pair[1] < 1):
+                raise PapillaPlatformStepError("review_graph: INVALID_BINDING")
+
+
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     if review_graph is None:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _ORIG_REVIEW_GRAPH:
         raise PapillaPlatformStepError("review_graph: EXPECTED_EXACT_REVIEW_GRAPH_OR_NONE")
-    if _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
-        raise PapillaPlatformStepError("review_graph: INVALID_CLASS")
-    for cls, mro, original in _RG_NAMESPACES:
-        # The remaining bases are immutable builtins (list, object).
-        current = cls.__dict__
-        if (cls.__mro__ is not mro or len(current) != len(original)
-                or any(type(k) is not str or k not in original or original[k] is not v
-                       for k, v in current.items())):
-            raise PapillaPlatformStepError("review_graph: MODIFIED_CLASS")
-
-    rg_dict = object.__getattribute__(review_graph, "__dict__")
-    if (type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict)
-            or set(rg_dict) != _RG_FIELDS):
+    _check_review_classes()
+    raw = object.__getattribute__(review_graph, "__dict__")
+    if (not _plain_dict(raw) or raw.keys() != _RG_FIELDS.keys()
+            or any(type(raw[k]) is not expected for k, expected in _RG_FIELDS.items())):
         raise PapillaPlatformStepError("review_graph: MALFORMED_STATE")
-    arts = rg_dict["a"]
-    logs = rg_dict["_log_entries"]
-    if (type(arts) is not dict or not all(type(k) is str for k in arts)
-            or not all(type(v) is _ORIG_ARTIFACT for v in arts.values())
-            or type(logs) is not _ORIG_AUDIT_LOG_LIST or type(rg_dict["_events"]) is not list
-            or any(type(rg_dict[k]) is not dict for k in ("_artifact_specs", "_chain_bindings", "_version_bump_ns"))
-            or type(rg_dict["_retired_decision_seals"]) is not set
-            or type(rg_dict["_graph_nonce"]) is not str or len(rg_dict["_graph_nonce"]) != 32):
-        raise PapillaPlatformStepError("review_graph: MALFORMED_CONTAINERS")
+    _check_review_artifacts(raw["a"], raw["_artifact_specs"])
+    _check_review_metadata(raw)
+    logs, events = raw["_log_entries"], raw["_events"]
     log_dict = object.__getattribute__(logs, "__dict__")
-    if (type(log_dict) is not dict or not all(type(k) is str for k in log_dict)
-            or set(log_dict) != {"_owner"} or log_dict["_owner"] is not review_graph):
+    if (not _plain_dict(log_dict) or log_dict.keys() != {"_owner"}
+            or log_dict["_owner"] is not review_graph):
         raise PapillaPlatformStepError("review_graph: INVALID_LOG_OWNER")
+    if list.__len__(logs) != list.__len__(events):
+        raise PapillaPlatformStepError("review_graph: INVALID_LOG_LENGTH")
+    for records in (logs, events):
+        if not all(_plain_dict(entry) for entry in list.__iter__(records)):
+            raise PapillaPlatformStepError("review_graph: INVALID_RECORD")
     return {"attached": True, "mutated": False}
 
 
