@@ -268,8 +268,8 @@ _DICOM_TAG_STRIPPED_RE = re.compile(
 # Standalone 8-hex-digit (or arbitrary padded / 0x-prefixed gggg, eeee) DICOM PS3.15 confidentiality tag numbers
 # (boundary-safe vs 64-hex SHA256 digests).
 _DICOM_HEX_TAG_RE = re.compile(
-    r"(?<![A-Fa-f0-9])[\(\[]?\s*(?:0[xX])?(?:0008|0010|0012|0018|0020|0032|0038|0040)"
-    r"[\s,._:;-]*(?:0[xX])?[0-9A-Fa-f]{4}\s*[\)\]]?(?![A-Fa-f0-9])"
+    r"(?<![A-Fa-f0-9])(?:0[xX][\W_]*)?00(?:08|10|12|16|18|20|32|38|40)"
+    r"[\W_]*(?:0[xX][\W_]*)?[0-9A-Fa-f]{4}(?![A-Fa-f0-9])"
 )
 
 # Numeric DICOM identifier tags: DCMTK (0010,0010), SimpleITK 0010|0010, dotted 0010.0020, compact 00100010, etc.
@@ -599,6 +599,7 @@ _F06_SUPP_D_CLASS_RE = re.compile(
 )
 _F06_SUPP_VN_GREY_RE = re.compile(
     r"(?<![a-z0-9])(?:do|gia[\s_.-]*tri|muc|chi[\s_.-]*so)[\s_.-]*xam(?![a-z])"
+    r"|\d[\W_]*x[\W_]*a[\W_]*m(?![a-z])"
 )
 
 

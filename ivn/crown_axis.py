@@ -50,6 +50,7 @@ from .geom.grid import LabelMap
 from .mesh_offset import _point_tri_closest
 from .mesh_ops import mesh_topology_report
 from .mesh_qc import MeshError, check_mesh
+from .mesh_selfint import self_intersections
 
 AXIS_RULES: tuple[str, ...] = ("max_var", "min_var", "nearest_to_reference")
 SOURCE_TAG = "crown_pca"
@@ -512,6 +513,14 @@ def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, 
                 raise CrownAxisError("crown_mesh: closed mesh must have outward normals (positive volume)")
 
             if any(vc <= 1e-15 for vc in comp_vols):
+                # A single parity probe represents a connected shell only after
+                # ruling out crossings (including faces with all vertices inside).
+                inward_faces = np.flatnonzero(np.asarray(comp_vols)[comp_labels] <= 1e-15)
+                _, _, hits = self_intersections(
+                    v, f, query=inward_faces, backend="bvh", check_patch=True, return_pairs=True
+                )
+                if np.any(comp_labels[hits[:, 0]] != comp_labels[hits[:, 1]]):
+                    raise CrownAxisError("crown_mesh: intersecting shell components")
                 pos_accels: dict[int, _MeshQueryAccel] = {}
                 ray_dirs_chk = (
                     np.array([1.0, 0.3713906763541037, 0.24253562503633297], dtype=np.float64),

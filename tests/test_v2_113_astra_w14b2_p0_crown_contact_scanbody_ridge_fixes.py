@@ -1308,80 +1308,60 @@ def test_22_audit_v2113r_p1_1_angulated_real_tibase_and_angulated_p0_controls(
 ) -> None:
     crown_cyl = make_cylinder(radius=5.0, z0=0.0, z1=10.0, sides=48)
     tibase_cyl = make_cylinder(radius=1.8, z0=0.0, z1=4.5, sides=32)
-    params_07 = dataclasses.replace(
-        load_crown_tibase_params(
-            gap_mm=0.1, min_thickness_mm=2.2, chimney_reach="tibase_top", screw_channel_enabled=False
-        ),
-        spacing_mm=0.7,
-    )
-    res_tb = build_crown_on_tibase(
-        *crown_cyl, *tibase_cyl, axis_lps=(0.0, 0.0, 1.0), axis_origin_lps=(0.0, 0.0, 0.0), params=params_07
-    )
     rot, trans = (None, None) if pose_seed is None else random_se3_1000mm(pose_seed)
-    base_clr = None
-    base_wall = None
-    for deg in (0.0, 0.5, 1.0, 5.0):
-        rad = math.radians(deg)
-        u_imp0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        u_occ0 = np.array([math.sin(rad), 0.0, math.cos(rad)], dtype=np.float64)
-        if rot is None or trans is None:
-            m_use, plat, u_imp, u_occ = res_tb, (0.0, 0.0, 0.0), tuple(u_imp0.tolist()), tuple(u_occ0.tolist())
-        else:
-            m_use = transform_mesh((res_tb.vertices_lps, res_tb.faces), rot, trans)
-            plat = tuple(trans.tolist())
-            u_imp = tuple((rot @ u_imp0).tolist())
-            u_occ = tuple((rot @ u_occ0).tolist())
-        qc = evaluate_screw_channel_emergence(
-            m_use,
-            implant_platform_lps=plat,
-            implant_axis_lps=u_imp,
-            crown_occlusal_axis_lps=u_occ,
-            channel_radius_mm=1.0,
-            max_angulation_deg=20.0,
-            min_wall_thickness_mm=1.0,
-        )
-        assert qc.status == "PASS" and not qc.lateral_wall_perforation
-        assert qc.outer_radial_clearance_mm > 3.5 and qc.min_wall_thickness_mm > 1.0
-        assert prosthetic_contact_and_channel_qc(None, qc)["status"] == "PASS"
-        if base_clr is None:
-            base_clr, base_wall = qc.outer_radial_clearance_mm, qc.min_wall_thickness_mm
-        else:
-            assert qc.outer_radial_clearance_mm == pytest.approx(base_clr, abs=1e-6)
-            assert qc.min_wall_thickness_mm == pytest.approx(base_wall, abs=1e-6)
-
-    # High-res 0.4 mm Ti-base at deg=5.0 deg (identity & SE(3) seed 0).
+    origin = (0.0, 0.0, 0.0)
+    axis = (0.0, 0.0, 1.0)
+    plat = origin if trans is None else tuple(trans.tolist())
+    u_imp = axis if rot is None else tuple((rot @ axis).tolist())
+    angles = (0.0, 0.5, 1.0, 5.0)
+    fixtures = [(0.4, 2.2, angles), (0.7, 2.2, angles)]
     if pose_seed in (None, 0):
-        params_04 = dataclasses.replace(
+        fixtures.append((0.4, 1.25, (5.0,)))
+
+    for spacing, thickness, degrees in fixtures:
+        params = dataclasses.replace(
             load_crown_tibase_params(
-                gap_mm=0.1, min_thickness_mm=1.25, chimney_reach="tibase_top", screw_channel_enabled=False
+                gap_mm=0.1, min_thickness_mm=thickness, chimney_reach="tibase_top", screw_channel_enabled=False
             ),
-            spacing_mm=0.4,
+            spacing_mm=spacing,
         )
-        res_tb04 = build_crown_on_tibase(
-            *crown_cyl, *tibase_cyl, axis_lps=(0.0, 0.0, 1.0), axis_origin_lps=(0.0, 0.0, 0.0), params=params_04
+        result = build_crown_on_tibase(
+            *crown_cyl, *tibase_cyl, axis_lps=axis, axis_origin_lps=origin, params=params
         )
-        rad5 = math.radians(5.0)
-        u_imp0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        u_occ0 = np.array([math.sin(rad5), 0.0, math.cos(rad5)], dtype=np.float64)
-        if rot is None or trans is None:
-            m_use04, plat, u_imp, u_occ = res_tb04, (0.0, 0.0, 0.0), tuple(u_imp0.tolist()), tuple(u_occ0.tolist())
-        else:
-            m_use04 = transform_mesh((res_tb04.vertices_lps, res_tb04.faces), rot, trans)
-            plat = tuple(trans.tolist())
-            u_imp = tuple((rot @ u_imp0).tolist())
-            u_occ = tuple((rot @ u_occ0).tolist())
-        qc04 = evaluate_screw_channel_emergence(
-            m_use04,
-            implant_platform_lps=plat,
-            implant_axis_lps=u_imp,
-            crown_occlusal_axis_lps=u_occ,
-            channel_radius_mm=1.0,
-            max_angulation_deg=20.0,
-            min_wall_thickness_mm=1.0,
-        )
-        assert qc04.status == "PASS" and not qc04.lateral_wall_perforation
-        assert qc04.outer_radial_clearance_mm > 4.0 and qc04.min_wall_thickness_mm > 2.0
-        assert prosthetic_contact_and_channel_qc(None, qc04)["status"] == "PASS"
+        mesh = result if rot is None else transform_mesh((result.vertices_lps, result.faces), rot, trans)
+        # FlyingEdges leaves a one-cell diagonal between the clipped
+        # inner rim and outer wall on the coarse grid. It must fail 1 mm.
+        thin_rim = spacing == 0.7 and result.iso_method == "flying_edges"
+        expected_status = "FAIL" if thin_rim else "PASS"
+        baseline = None
+        for deg in degrees:
+            rad = math.radians(deg)
+            occ = (math.sin(rad), 0.0, math.cos(rad))
+            qc = evaluate_screw_channel_emergence(
+                mesh,
+                implant_platform_lps=plat,
+                implant_axis_lps=u_imp,
+                crown_occlusal_axis_lps=occ if rot is None else tuple((rot @ occ).tolist()),
+                channel_radius_mm=1.0,
+                max_angulation_deg=20.0,
+                min_wall_thickness_mm=1.0,
+            )
+            assert qc.angulation_ok and not qc.lateral_wall_perforation
+            assert qc.outer_radial_clearance_mm > (4.0 if spacing == 0.4 else 3.5)
+            if thin_rim:
+                assert qc.min_wall_thickness_mm == pytest.approx(math.sqrt(2) * spacing, abs=1e-6)
+            elif spacing == 0.4:
+                assert qc.min_wall_thickness_mm >= 2.0 - 1e-6
+            else:
+                assert qc.min_wall_thickness_mm > 1.0
+            assert qc.wall_thickness_ok == (not thin_rim)
+            assert qc.status == expected_status
+            assert prosthetic_contact_and_channel_qc(None, qc)["status"] == expected_status
+            measurements = (qc.outer_radial_clearance_mm, qc.min_wall_thickness_mm)
+            if baseline is None:
+                baseline = measurements
+            else:
+                assert measurements == pytest.approx(baseline, abs=1e-6)
 
     # Angulated P0-1 negative controls MUST still fail closed!
     if pose_seed is None:
@@ -1448,8 +1428,7 @@ def test_24_audit_v2113r_p2_1_chamfered_and_filleted_stepped_v_bevel_fails(
 ) -> None:
     from ivn.mesh_ops import mesh_topology_report
 
-    fillet_cases = (1, 3) if chamfer_width_mm == 0.010 else (1,)
-    for fillet_segs in fillet_cases:
+    for fillet_segs in (1, 3, 5, 7, 8):
         v_ch, f_ch = _make_chamfered_stepped_collar_v_bevel_scanbody(
             asymmetry=0.75, kink_deg=kink_deg, chamfer_width_mm=chamfer_width_mm, fillet_segs=fillet_segs
         )
@@ -1471,7 +1450,7 @@ def test_24_audit_v2113r_p2_1_chamfered_and_filleted_stepped_v_bevel_fails(
             )
 
 
-@pytest.mark.parametrize("pose_seed", [None, 0])
+@pytest.mark.parametrize("pose_seed", [None, 0, 2])
 def test_25_audit_v2113r_p2_2_multicomponent_inverted_and_internal_void_rejected(
     pose_seed: int | None,
 ) -> None:
@@ -1505,6 +1484,19 @@ def test_25_audit_v2113r_p2_2_multicomponent_inverted_and_internal_void_rejected
             channel_radius_mm=1.0, max_angulation_deg=20.0, min_wall_thickness_mm=0.5,
         )
 
+    # The box straddles r=5 despite fitting the outer AABB. Its first
+    # vertex lies inside in one ordering and outside in the other.
+    v_cyl, f_cyl = make_cylinder(5.0, 0.0, 10.0, 64)
+    v_box, f_box = make_box((3.0, 3.0, 1.0), (4.5, 4.5, 3.0))
+    inward = f_box[:, [0, 2, 1]]
+    for vb, fb in ((v_box, inward), (v_box[::-1], len(v_box) - 1 - inward)):
+        mesh, plat, ax = _pose(np.vstack([v_cyl, vb]), np.vstack([f_cyl, fb + len(v_cyl)]))
+        with pytest.raises(CrownAxisError, match="intersecting shell"):
+            evaluate_screw_channel_emergence(
+                mesh, implant_platform_lps=plat, implant_axis_lps=ax, crown_occlusal_axis_lps=ax,
+                channel_radius_mm=1.0, max_angulation_deg=20.0, min_wall_thickness_mm=0.5,
+            )
+
     # 3. Strictly enclosed sealed internal void -> NOT absorbed into inner_wall_ids -> FAIL perforation.
     v_vi, f_vi = make_box((0.8, -1.5, 1.0), (3.0, 1.5, 8.0))
     m_vi, plat, ax = _pose(np.vstack([v_main, v_vi]), np.vstack([f_main, f_vi[:, [0, 2, 1]] + len(v_main)]))
@@ -1524,6 +1516,10 @@ def test_25_audit_v2113r_p2_2_multicomponent_inverted_and_internal_void_rejected
         "(0040,   1001)",
         "(0x0010, 0x0010)",
         "0x0010, 0x0020",
+        "0x0010|0x0020",
+        "(0x0010|0x0020)",
+        "0x 0010|0x 0020",
+        "0X_0010·|_0x-0020",
         "0X0040,   0X1001",
         "[0010,    0010]",
         "id0x0010, 0x0010",
@@ -1552,6 +1548,15 @@ def test_26_audit_v2113r_p2_3_padded_and_0x_dicom_tags_blocked_zero_echo(padded_
             implant_id=padded_tag,
         )
     assert padded_tag not in str(exc_nav.value)
+
+
+def test_26_guard_boundaries_and_obfuscated_grey_values() -> None:
+    for label in ("850x.a.m", "850-X.A.M"):
+        with pytest.raises(PhiF06GuardError, match="F06") as exc:
+            validate_clean_identifier(label, field_name="test_id")
+        assert label not in str(exc.value)
+    for label in ("độ_nghiêng_30", "exam_123"):
+        assert validate_clean_identifier(label, field_name="test_id") == label
 
     # 64-hex SHA256 digests remain boundary-safe regardless of tag position.
     for sha64 in ("00100010" + "f" * 56, "a" * 8 + "00100010" + "f" * 48, "f" * 56 + "00100010"):

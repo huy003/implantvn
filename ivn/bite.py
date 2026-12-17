@@ -4282,12 +4282,30 @@ def evaluate_scanbody_mesh_geometry_qc(
                 ):
                     return True
 
-        # Multi-hop axial crease walk across narrow transition strips (e.g. 5-50 um chamfer/fillet at V-apex).
+        # Bound the transition by cumulative surface area over a sustained
+        # axial span, so subdividing a narrow fillet cannot hide a V-flank.
         if cand_z_s > 1e-6 and lat_sub_adj:
-            strip_area_cap = max(sustained_area_floor, 0.05 * a_cand)
+            # Preserve the former four 5%-area patches' physical envelope.
+            # A short flank can have a fillet larger than one patch budget.
+            patch_area_cap = max(sustained_area_floor, 0.05 * a_cand)
+            strip_area_cap = 0.20 * a_cand
             min_ax_span = 0.30 * cand_z_s
-            best_hop_span: dict[int, tuple[float, float, float]] = {}
-            bfs_q: list[tuple[int, int, float, float, float]] = []
+            reached: dict[int, list[tuple[float, float, float]]] = {}
+            bfs_q: list[tuple[int, float, float, float]] = []
+
+            def enqueue_strip(sub: int, lo: float, hi: float, area: float) -> None:
+                # A cycle can only shrink the interval and increase cost.
+                # Keep distinct intervals for paths reaching different flanks.
+                patch_area = float(lat_sub_raw_area[sub])
+                total = area + patch_area
+                if patch_area >= patch_area_cap or total >= strip_area_cap:
+                    return
+                spans = reached.setdefault(sub, [])
+                if any(prev_lo <= lo and prev_hi >= hi and cost <= total for prev_lo, prev_hi, cost in spans):
+                    return
+                spans.append((lo, hi, total))
+                bfs_q.append((sub, lo, hi, total))
+
             for nb_s, c_len in nb_z_len.items():
                 c_lo = nb_z_min.get(nb_s)
                 c_hi = nb_z_max.get(nb_s)
@@ -4296,22 +4314,19 @@ def evaluate_scanbody_mesh_geometry_qc(
                     and c_hi is not None
                     and (c_hi - c_lo) >= min_ax_span
                     and c_len >= min_ax_span
-                    and float(lat_sub_raw_area[nb_s]) < strip_area_cap
                 ):
-                    best_hop_span[nb_s] = (c_lo, c_hi, c_len)
-                    bfs_q.append((nb_s, 1, c_lo, c_hi, c_len))
+                    enqueue_strip(nb_s, c_lo, c_hi, 0.0)
 
             q_head = 0
             while q_head < len(bfs_q):
-                cur_s, hop, z_lo, z_hi, z_len = bfs_q[q_head]
+                cur_s, z_lo, z_hi, area = bfs_q[q_head]
                 q_head += 1
                 for nxt_s, (p_lo, p_hi, p_len) in lat_sub_adj.get(cur_s, {}).items():
                     if nxt_s in cand_subs:
                         continue
                     ov_lo = z_lo if z_lo >= p_lo else p_lo
                     ov_hi = z_hi if z_hi <= p_hi else p_hi
-                    ov_len = z_len if z_len <= p_len else p_len
-                    if (ov_hi - ov_lo) < min_ax_span or ov_len < min_ax_span:
+                    if (ov_hi - ov_lo) < min_ax_span or p_len < min_ax_span:
                         continue
                     nxt_n = lat_sub_planar_normal[nxt_s]
                     if (
@@ -4321,11 +4336,7 @@ def evaluate_scanbody_mesh_geometry_qc(
                         and float(lat_sub_planar_rms[nxt_s]) <= max(p_tol, 0.02)
                     ):
                         return True
-                    if hop < 4 and float(lat_sub_raw_area[nxt_s]) < strip_area_cap:
-                        prev_b = best_hop_span.get(nxt_s)
-                        if prev_b is None or ov_len > prev_b[2] + 1e-9:
-                            best_hop_span[nxt_s] = (ov_lo, ov_hi, ov_len)
-                            bfs_q.append((nxt_s, hop + 1, ov_lo, ov_hi, ov_len))
+                    enqueue_strip(nxt_s, ov_lo, ov_hi, area)
         return False
 
     def _eval_bevel_comp(comp: np.ndarray) -> tuple[np.ndarray, float, float] | None:
