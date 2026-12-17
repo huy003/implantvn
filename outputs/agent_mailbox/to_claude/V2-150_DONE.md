@@ -1,12 +1,11 @@
-# V2-150 R3 — Occlusal plane cant and arch symmetry
+# V2-150 R4 — Occlusal plane cant and arch symmetry
 
-- AUDIT_V2150R fixes on `team/V2-150` at `ebfa0ac4`, including `main` at `4e77a351`. Left uncommitted for Coordinator and independent re-audit. Only the V2-150 core, Slicer logic, unit tests and this note changed.
-- P1-1 pins #134 class namespaces and MRO by identity, validates raw graph and log ownership, lowercase nonce, typed metadata and artifact IDs, and checks paired records with built-in list methods. No graph mutations or input echo.
-- P1-2 uses bound DICOM and HU/GV compound patterns in core and diagnostics. All nine clean controls passed at landmark_id, case_id and case_tag. Persisted forged labels were rejected even with QC.validate bypassed.
-- P2-1 requires a unique normal with `abs(n_S) > 1e-9` in both computations. This also bounds both projected lengths. Caller limits and G1–G3 checks are unchanged.
+- AUDIT_V2150R2 fixes on `team/V2-150` at `760e115a`, synced with `main` at `d7197844`. Left uncommitted for Coordinator and independent re-audit. Only the V2-150 core, Slicer logic, unit tests and this note changed (0 edits in `tests/contracts/`, `ivn/phi_f06_guard.py`, or `slicer/ImplantVN/ImplantVNLib/logic/review.py`).
+- P1-1 primes `copyreg._slotnames(base)` on `ReviewGraph`, `Artifact`, and `_AuditLogList` before capturing pinned class `__dict__` snapshots so `copy.deepcopy` on populated graphs never invalidates `_check_review_layouts()`, while still rejecting post-import class/slotname/container tampering with zero mutation and zero echo.
+- P2-1 extends the import-bound `_GLUED_F06` regex to reject TitleCase glued-HU compounds (`Sitehu`, `Sitehu_850`, `Jawhu`, `Jawhu_850`) with zero echo across `case_id`, `landmark_id`, and `case_tag` (even with `OcclusalPlaneSymmetryQC.validate` or `_GLUED_F06` monkeypatched), while preserving clean Vietnamese/clinical controls (`khu_1`, `thu_2`, `phu_1`, `nhu_1`, `chu_vi_1`, `thu_nghiem_1`, `Răng_16_đỉnh_múi`, `ARCH-U1`, `exam_123`).
 - Both runtimes loaded `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-150/ivn/__init__.py`. The standalone test adds the worktree Slicer library path. Both demo variables pointed to the local bundles with LANG=LC_ALL=en_US.UTF-8 and PYTHONUTF8=1.
-- `tests/test_v2_150_occlusal_plane_cant_and_arch_symmetry_qc.py` passed on shared .venv 3.14.6 (`pytest -q -n 1`, 138 passed in 17.77s) and headless PythonSlicer 3.9.10 (cached pytest 8.4.2, `-q -o addopts=""`, 138 passed in 40.06s). Zero skips and installs.
-- Python 3.9 AST 3/3, portability 0 violations, Windows readiness 330 files with 0 findings, WP gate against main OK on both runtimes. Working and main diffs passed whitespace checks.
+- `tests/test_v2_150_occlusal_plane_cant_and_arch_symmetry_qc.py` passed on shared .venv 3.14.6 (`pytest -q -n 1`, 152 passed, 0 skipped) and headless PythonSlicer 3.9.10 (cached pytest 8.4.2, `-q -o addopts=""`, 152 passed, 0 skipped). Zero installs.
+- Python 3.9 AST 3/3, portability 0 violations, Windows readiness 0 findings, WP gate against main OK, `git diff --check` clean.
 
 | Synthetic input | Analytic expectation | Observed on both runtimes |
 |---|---|---|

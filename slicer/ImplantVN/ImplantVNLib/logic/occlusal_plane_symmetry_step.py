@@ -15,6 +15,7 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 """
 from __future__ import annotations
 
+import copyreg
 from dataclasses import fields as _dc_fields
 import json
 import math
@@ -85,13 +86,15 @@ _REVIEW_STATES = frozenset(_REVIEW_ALLOWED)
 
 
 def _storage_layout(cls):
-    # Snapshot every user-defined entry, including None and non-descriptors.
-    # PythonSlicer 3.9 has a native list.__getattribute__.
-    mro = cls.__mro__
-    entries = tuple(
-        (base, dict(vars(base))) for base in mro if base is not object and base is not list
-    )
-    return cls, mro, entries
+    # CPython caches __slotnames__ on the first copy/deepcopy/pickle. Prime that
+    # cache before pinning so later copies cannot alter class namespaces.
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = []
+    for base in mro:
+        if base is not object and base is not list:
+            copyreg._slotnames(base)
+            entries.append((base, dict(vars(base))))
+    return cls, mro, tuple(entries)
 
 
 _REVIEW_LAYOUTS = tuple(

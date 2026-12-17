@@ -4,6 +4,7 @@ bilateral Curve-of-Spee depth, and contralateral arch-symmetry RMS QC.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import inspect
 import json
@@ -921,8 +922,9 @@ _DICOM_MARKERS = (
     *(f"0x00{group}|0x00ab" for group in ("08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")),
 )
 _DENSITY_MARKERS = (
-    "sitehu", "sitehu_850", "R46sitehu850", "regionhu_850", "jawhu", "jawhu_850",
-    "jawhu_mean", "cresthu", "barhu_850", "archhu", "jawgv", "ridgegv-123",
+    "sitehu", "sitehu_850", "Sitehu", "Sitehu_850", "R46sitehu850", "regionhu_850",
+    "jawhu", "jawhu_850", "Jawhu", "Jawhu_850", "jawhu_mean", "cresthu",
+    "barhu_850", "archhu", "jawgv", "ridgegv-123",
     *(f"d{grade}bone" for grade in "12345"),
 )
 
@@ -1228,7 +1230,8 @@ def test_15_review_graph_raw_storage_and_descriptor_rejection(monkeypatch):
     assert graph.log is log and log._owner is graph
 
 
-@pytest.mark.parametrize("bad", ["sitehu", "sitehu_850", "d1bone", "R46d5bone", "jawhu", "cresthu",
+@pytest.mark.parametrize("bad", ["sitehu", "sitehu_850", "Sitehu", "Sitehu_850", "d1bone",
+                                 "R46d5bone", "jawhu", "Jawhu", "Jawhu_850", "cresthu",
                                  "jawhu_mean", "0x0002|0x0003", "(3006,0024)"])
 @pytest.mark.parametrize("field", ["case_id", "landmark_id"])
 def test_16_f06_persisted_identifiers_zero_echo(monkeypatch, bad, field):
@@ -1485,3 +1488,80 @@ def test_28_diagonal_vertical_plane_requires_resolved_superior_direction(tilt):
             assert qc.status == "PASS"
             assert qc.signed_occlusal_cant_deg == pytest.approx(expected, abs=1e-10)
             assert qc.signed_occlusal_pitch_deg == pytest.approx(expected, abs=1e-10)
+
+
+# R4 independent audit reproductions (AUDIT_V2150R2 P1-1 & P2-1)
+def test_29_review_graph_deepcopy_preserves_pinned_class_layouts(monkeypatch):
+    qc = _audit_run(*_build_symmetric_arch())
+    graph = ReviewGraph()
+    graph.add(Artifact("cbct_input", "cbct"))
+    graph.add(Artifact("arch", "mesh", depends_on=["cbct_input"]))
+    graph.new_version("arch", by="system", state="draft_ai")
+    graph.transition("arch", "under_review", by="reviewer", note="create")
+    assert graph.bind_chain_decision(
+        "arch", decision_kinds=frozenset({"mesh"}), payload_digest="digest",
+        approved_scope=None, decision_seal="seal", decided_ns=1, mode="clinician",
+    )
+    snap_artifacts = {k: dataclasses.asdict(v) for k, v in graph.a.items()}
+    snap_log = list(graph.log)
+
+    clone_1 = copy.deepcopy(graph)
+    clone_2 = copy.deepcopy(graph)
+    fresh = ReviewGraph()
+
+    for candidate in (graph, clone_1, clone_2, fresh):
+        diag = occlusal_plane_symmetry_diagnostics([qc], review_graph=candidate)
+        assert diag["status"] == "PASS" and diag["passed"] is True
+        assert diag["review_graph_attached"] is True
+        assert diag["review_graph_mutated"] is False
+
+    assert {k: dataclasses.asdict(v) for k, v in graph.a.items()} == snap_artifacts
+    assert list(graph.log) == snap_log
+    assert {k: dataclasses.asdict(v) for k, v in clone_1.a.items()} == snap_artifacts
+    assert list(clone_1.log) == snap_log
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Artifact, "__slotnames__", ["poison"])
+        _reject_graph(qc, graph)
+    with monkeypatch.context() as patch:
+        patch.delattr(Artifact, "__slotnames__")
+        _reject_graph(qc, graph)
+
+
+def test_30_titlecase_glued_hu_zero_echo_and_clean_controls(monkeypatch):
+    frame = _default_lps_cranial_frame()
+    thr = _standard_thresholds()
+    lms, mid = _build_symmetric_arch(arch="maxilla", spee_depth_mm=1.5)
+    qc_clean = evaluate_occlusal_plane_symmetry_qc(
+        lms, cranial_frame=frame, dental_midline=mid, thresholds=thr, case_id="OPS-CLEAN"
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ops_mod, "_GLUED_F06", None)
+        for bad in ("Sitehu", "Sitehu_850", "Jawhu", "Jawhu_850"):
+            with pytest.raises(OcclusalPlaneSymmetryError) as e_lm:
+                ArchLandmarkPointSpec(bad, "right", 11, _las_to_lps(-4.0, 20.0, 0.0))
+            with pytest.raises(OcclusalPlaneSymmetryError) as e_cid:
+                evaluate_occlusal_plane_symmetry_qc(
+                    lms, cranial_frame=frame, dental_midline=mid, thresholds=thr, case_id=bad
+                )
+            with pytest.raises(OcclusalPlaneSymmetryStepError) as e_tag:
+                occlusal_plane_symmetry_diagnostics([qc_clean], case_tag=bad)
+            for err in (e_lm, e_cid, e_tag):
+                assert bad not in str(err.value)
+                assert "F06" in str(err.value)
+
+    for clean in (
+        "khu_1", "thu_2", "phu_1", "nhu_1", "chu_vi_1", "thu_nghiem_1",
+        "Răng_16_đỉnh_múi", "ARCH-U1", "exam_123",
+    ):
+        lms_ctrl = [dataclasses.replace(lms[0], landmark_id=clean), *lms[1:]]
+        qc = evaluate_occlusal_plane_symmetry_qc(
+            lms_ctrl, cranial_frame=frame, dental_midline=mid, thresholds=thr, case_id=clean
+        )
+        assert qc.status == "PASS"
+        diag = occlusal_plane_symmetry_diagnostics([qc], case_tag=clean)
+        assert diag["status"] == "PASS" and diag["case_tag"] == clean
+
+    for exempt in ("Khu_1", "Thu_2", "Phu_1", "Nhu_1", "Chu_vi_1", "Archu"):
+        assert ops_mod._GLUED_F06.search(exempt) is None
