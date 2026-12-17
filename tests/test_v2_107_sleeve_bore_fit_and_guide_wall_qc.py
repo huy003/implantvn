@@ -2447,6 +2447,36 @@ def test_r4_p3_1r2_canonical_topology_issues_and_review_graph_v2_138(
         sleeve_bore_fit_diagnostics(qc_ok, review_graph=rg_bad_log)
 
 
+def test_r6_split_xam_both_orders_and_dicom_0x_sep_rejected() -> None:
+    """AUDIT-V2107R4 P1-1R2: split x.a.m in both orders & 0x-sep DICOM tags fail closed with zero echo."""
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    bad_inputs = (
+        "x.a.m_850",
+        "SITE-X.A.M-850",
+        unicodedata.normalize("NFD", "x.á.m_850"),
+        "850x.a.m",
+        "850 x.á.m",
+        "850-X.A.M",
+        "0010,0x 0010",
+        "0010,0x_0010",
+        "0x0010, 0x 0010",
+    )
+    qc_clean = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+    for bad in bad_inputs:
+        with pytest.raises(SleeveFitQCError) as e_spec:
+            evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=bad))
+        assert bad not in str(e_spec.value)
+        with pytest.raises(GuideSleeveQCError) as e_tag:
+            sleeve_bore_fit_diagnostics(qc_clean, case_tag=bad)
+        assert bad not in str(e_tag.value)
+    # Clean controls (including exam_123) preserved verbatim
+    for ok_label in ("exam_123", "IMP-46", "R46-Sleeve", "Chụp thử 1"):
+        qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec(sleeve_id=ok_label))
+        d = sleeve_bore_fit_diagnostics(qc_ok, case_tag=ok_label)
+        assert d["overall_status"] == "PASS" and d["phi_free"] is True
+        assert d["case_tag"] == ok_label and d["sleeves"][0]["sleeve_id"] == ok_label
+
+
 def test_python39_ast_and_zero_legacy_branding() -> None:
     banned = "".join(["ce", "ph", "vn"])
     for rel in (

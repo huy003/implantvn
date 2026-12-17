@@ -275,9 +275,9 @@ _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
 _DIGIT_SEP_STRIP_RE = re.compile(r"[\W_]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
-_DICOM_TAG_SEP = r"[\W_]*(?:0x)?"
+_DICOM_TAG_SEP = r"[\W_]*(?:0x[\W_]*)?"
 _DICOM_NUMERIC_TAG_RE = re.compile(
-    r"(?<!\d)(?:0x)?"
+    r"(?<!\d)(?:0x[\W_]*)?"
     r"(?:"
     r"0010" + _DICOM_TAG_SEP + r"[0-9A-Fa-f]{4}"
     r"|0008" + _DICOM_TAG_SEP + r"(?:001[2-58]|002[0-5Aa]|003[0-5]|005[01]|008[0-2]|009[0246CcDd]|0201|1010|103[0Ee]|104[0189]|105[02]|106[02]|107[02]|108[04]|111[01]|1120|1140|1155|1195|2111|3010|4000)"
@@ -418,9 +418,9 @@ _F06_RAW_RE = re.compile(
             r"|lekholm",
             r"|zarb",
             r"|gr[ae]y[\W_]*(?:" + _F06_METRIC_SUFFIX + r"|[-+]?\d+)",
-            r"|(?<![^\W\d_])(?:do|muc|thang|gia[\W_]*tri|chi[\W_]*so)[\W_]*xam(?![^\W\d_])",
-            r"|(?<![^\W\d_])xam[\W_]*[-+]?\d+",
-            r"|(?<![^\W\d_])[-+]?\d+(?:\.\d+)?[\W_]*xam(?![^\W\d_])",
+            r"|(?<![^\W\d_])(?:do|muc|thang|gia[\W_]*tri|chi[\W_]*so)[\W_]*x[\W_]*a[\W_]*m(?![^\W\d_])",
+            r"|(?<![^\W\d_])x[\W_]*a[\W_]*m[\W_]*[-+]?\d+",
+            r"|(?<![^\W\d_])[-+]?\d+(?:\.\d+)?[\W_]*x[\W_]*a[\W_]*m(?![^\W\d_])",
             r"|density",
             r"|(?<![^\W\d_])mat[\W_]*do(?:[\W_]*(?:xuong|dinh[\W_]*luong)|(?:$|[\W_0-9]))",
             r"|cort",
