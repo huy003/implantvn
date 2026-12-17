@@ -4,8 +4,8 @@ Implements full-arch / multi-implant angled & straight Multi-Unit Abutment (BSP-
 passive-fit draw-path verification:
 - Exact Rodrigues rotation from tilted implant axis to corrected MUA prosthetic axis using caller-supplied
   nominal MUA angles and azimuth directions (zero hardcoded clinical or vendor defaults).
-- Exact minimum-enclosing spherical cap center on S^2 (1-, 2-, and scale-invariant 3-point subsets with
-  full-precision chord-angle metric and SO(3)/permutation-invariant tie averaging).
+- Exact minimum-enclosing spherical cap center on S^2 (1-, 2-, and strictly acute 3-point subsets with
+  stereographic small-cone retraction, full-precision chord-angle metric, and spatial-proximity deduplication).
 - Exact recentered pairwise MUA platform rim edge-to-edge clearance, exact analytical 3D segment-to-segment
   prosthetic screwdriver/access cylinder clearance, occlusal height step along the draw path, and
   transverse arch span.
@@ -53,16 +53,50 @@ MUA_DRAWPATH_FAILURE_REASON_SET: FrozenSet[str] = frozenset(MUA_DRAWPATH_FAILURE
 _MAX_MUA_SITES = 64
 _MAX_COORD_MM = 1.0e5
 _MAX_GEOM_MM = 1.0e4
+_MAX_DERIVED_COORD_MM = _MAX_COORD_MM + _MAX_GEOM_MM
+_MAX_METRIC_MM = 4.0 * (_MAX_COORD_MM + _MAX_GEOM_MM)
 _UNIT_TOL = 1.0e-6
 _METRIC_VERIFY_TOL = 1.0e-12
 _ANGLE_VERIFY_TOL = 1.0e-12
+_DRAW_PATH_OPT_VERIFY_TOL = 1.0e-11
+_DRAW_PATH_PREF_VERIFY_TOL = 1.0e-12
 
-_REAL_SCALAR_TYPES = (
-    int,
-    float,
-    np.integer,
-    np.floating,
+# Concrete built-in & NumPy real scalar types (excludes bool, complex, timedelta64, and custom subclasses).
+_REAL_SCALAR_TYPES: FrozenSet[type] = frozenset(
+    [int, float]
+    + [
+        obj
+        for obj in vars(np).values()
+        if isinstance(obj, type)
+        and issubclass(obj, (np.integer, np.floating))
+        and not issubclass(obj, np.timedelta64)
+        and obj not in (np.integer, np.floating, np.signedinteger, np.unsignedinteger)
+        and obj.__module__ == "numpy"
+    ]
 )
+
+# Unicode dash/minus variants normalized to ASCII '-' (synced with ivn.phi_f06_guard._DASH_MAP).
+_SITE_ID_DASH_MAP: Dict[int, str] = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _normalize_site_id_key(sid: str) -> str:
+    """Canonical NFKC + Unicode-dash-folded key for duplicate site_id detection."""
+    return unicodedata.normalize("NFKC", sid).translate(_SITE_ID_DASH_MAP)
+
+
+def _is_real_scalar(value: Any) -> bool:
+    """Accept exact built-in int/float and concrete NumPy real scalars; reject bool/timedelta64/subclasses."""
+    t = type(value)
+    if t in _REAL_SCALAR_TYPES:
+        return True
+    return (
+        isinstance(value, (np.integer, np.floating))
+        and not isinstance(value, np.timedelta64)
+        and t.__module__ == "numpy"
+        and getattr(np, t.__name__, None) is t
+    )
 
 
 class MuaDrawPathError(ValueError):
@@ -76,7 +110,7 @@ def _boundary_tol(threshold: float) -> float:
 
 def _clean_id(value: Any, field_name: str, *, max_len: int = 128) -> str:
     try:
-        return validate_clean_identifier(value, field_name=field_name, max_len=max_len)
+        return validate_clean_identifier(value, field_name=field_name, max_len=max_len, allow_iso_utc=False)
     except PhiF06GuardError as exc:
         raise MuaDrawPathError(str(exc)) from None
 
@@ -91,13 +125,13 @@ def _strict_real(
 ) -> float:
     if value is None or isinstance(value, (bool, np.bool_)):
         raise MuaDrawPathError(f"{name}: expected finite real number (not bool)")
-    if isinstance(value, np.ndarray):
+    if type(value) is np.ndarray:
         if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
             raise MuaDrawPathError(f"{name}: expected scalar finite real number")
         value = value.item()
-        if isinstance(value, (bool, np.bool_)):
+        if value is None or isinstance(value, (bool, np.bool_)):
             raise MuaDrawPathError(f"{name}: expected finite real number (not bool)")
-    if type(value) not in _REAL_SCALAR_TYPES:
+    if not _is_real_scalar(value):
         raise MuaDrawPathError(f"{name}: expected built-in int/float or NumPy real scalar")
     try:
         out = float(value)
@@ -114,13 +148,13 @@ def _strict_unbounded_real(value: Any, name: str) -> float:
     """Parse finite real allowing large magnitudes (e.g. 1e200) for scale-safe unit-axis normalization."""
     if value is None or isinstance(value, (bool, np.bool_)):
         raise MuaDrawPathError(f"{name}: expected finite real number (not bool)")
-    if isinstance(value, np.ndarray):
+    if type(value) is np.ndarray:
         if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
             raise MuaDrawPathError(f"{name}: expected scalar finite real number")
         value = value.item()
-        if isinstance(value, (bool, np.bool_)):
+        if value is None or isinstance(value, (bool, np.bool_)):
             raise MuaDrawPathError(f"{name}: expected finite real number (not bool)")
-    if type(value) not in _REAL_SCALAR_TYPES:
+    if not _is_real_scalar(value):
         raise MuaDrawPathError(f"{name}: expected built-in int/float or NumPy real scalar")
     try:
         out = float(value)
@@ -259,85 +293,59 @@ def _segment_segment_distance_3d(
     d1: np.ndarray,
     len1: float,
 ) -> float:
-    """Exact analytical Euclidean distance between 3D segments ``p0 + s*d0`` (``[0, len0]``) & ``p1 + t*d1`` (``[0, len1]``)."""
-    u = d0 * len0
-    v = d1 * len1
+    """Exact cancellation-free Euclidean distance between 3D segments ``p0 + s*d0`` & ``p1 + t*d1``."""
     w = p0 - p1
-    a = float(np.dot(u, u))
-    b = float(np.dot(u, v))
-    c = float(np.dot(v, v))
-    d = float(np.dot(u, w))
-    e = float(np.dot(v, w))
-    denom = a * c - b * b
+    d0_sq = float(np.dot(d0, d0))
+    d1_sq = float(np.dot(d1, d1))
+    dist = math.inf
 
-    eps_det = 1.0e-14 * max(1.0, a * c)
-    if denom <= eps_det:
-        # Parallel or degenerate segments: evaluate exact clamped endpoint projections.
-        s_n = 0.0
-        s_d = 1.0
-        t_n = e
-        t_d = c
-    else:
-        s_n = b * e - c * d
-        s_d = denom
-        t_n = a * e - b * d
-        t_d = denom
-        if s_n < 0.0:
-            s_n = 0.0
-            t_n = e
-            t_d = c
-        elif s_n > s_d:
-            s_n = s_d
-            t_n = e + b
-            t_d = c
-
-    if t_n < 0.0:
-        t_n = 0.0
-        if -d < 0.0:
-            s_n = 0.0
-        elif -d > a:
-            s_n = s_d
-        else:
-            s_n = -d
-            s_d = a
-    elif t_n > t_d:
-        t_n = t_d
-        if (-d + b) < 0.0:
-            s_n = 0.0
-        elif (-d + b) > a:
-            s_n = s_d
-        else:
-            s_n = -d + b
-            s_d = a
-
-    sc = 0.0 if (abs(s_n) <= 1.0e-18 or s_d <= 0.0) else min(1.0, max(0.0, s_n / s_d))
-    tc = 0.0 if (abs(t_n) <= 1.0e-18 or t_d <= 0.0) else min(1.0, max(0.0, t_n / t_d))
-    diff = w + sc * u - tc * v
-    dist = math.hypot(float(diff[0]), float(diff[1]), float(diff[2]))
-
-    # Exact endpoint-vs-segment cross-check guarantees zero parallel-branch drift.
-    cand_pts = (
-        (0.0, 0.0),
-        (0.0, 1.0),
-        (1.0, 0.0),
-        (1.0, 1.0),
-    )
-    for cs, ct in cand_pts:
-        df = w + cs * u - ct * v
-        dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
-        if dd < dist:
-            dist = dd
-    if c > 0.0:
-        for cs in (0.0, 1.0):
-            ct = min(1.0, max(0.0, float(np.dot(w + cs * u, v)) / c))
-            df = w + cs * u - ct * v
+    # Cancellation-free unit cross-product basis (eliminates a*c - b*b loss & unscaled floor).
+    c_vec = np.cross(d0, d1)
+    sin_th = math.hypot(float(c_vec[0]), float(c_vec[1]), float(c_vec[2]))
+    if sin_th > 1.0e-15:
+        n_hat = c_vec / sin_th
+        e0 = np.cross(d1, n_hat)
+        e1 = np.cross(d0, n_hat)
+        # Scalar triple product identity: dot(d0, e0) == +sin_th, dot(d1, e1) == -sin_th.
+        s = -float(np.dot(w, e0)) / sin_th
+        t = -float(np.dot(w, e1)) / sin_th
+        if 0.0 <= s <= len0 and 0.0 <= t <= len1:
+            df = w + s * d0 - t * d1
+            dist = math.hypot(float(df[0]), float(df[1]), float(df[2]))
+        # Symmetric axial-projection refinement removes O(eps/sin_th) (s - t) mismatch along near-parallel shafts.
+        if d1_sq > 0.0:
+            sc = min(len0, max(0.0, s))
+            tc = min(len1, max(0.0, float(np.dot(w + sc * d0, d1)) / d1_sq))
+            df = w + sc * d0 - tc * d1
             dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
             if dd < dist:
                 dist = dd
-    if a > 0.0:
-        for ct in (0.0, 1.0):
-            cs = min(1.0, max(0.0, float(np.dot(ct * v - w, u)) / a))
-            df = w + cs * u - ct * v
+        if d0_sq > 0.0:
+            tc = min(len1, max(0.0, t))
+            sc = min(len0, max(0.0, float(np.dot(tc * d1 - w, d0)) / d0_sq))
+            df = w + sc * d0 - tc * d1
+            dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
+            if dd < dist:
+                dist = dd
+
+    # Exact minimum across all 4 endpoint-endpoint pairs and 4 endpoint-segment projections.
+    for cs in (0.0, len0):
+        for ct in (0.0, len1):
+            df = w + cs * d0 - ct * d1
+            dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
+            if dd < dist:
+                dist = dd
+    if d1_sq > 0.0:
+        for cs in (0.0, len0):
+            ct = min(len1, max(0.0, float(np.dot(w + cs * d0, d1)) / d1_sq))
+            df = w + cs * d0 - ct * d1
+            dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
+            if dd < dist:
+                dist = dd
+    if d0_sq > 0.0:
+        for ct in (0.0, len1):
+            cs = min(len0, max(0.0, float(np.dot(ct * d1 - w, d0)) / d0_sq))
+            df = w + cs * d0 - ct * d1
             dd = math.hypot(float(df[0]), float(df[1]), float(df[2]))
             if dd < dist:
                 dist = dd
@@ -345,79 +353,224 @@ def _segment_segment_distance_3d(
 
 
 def _solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.ndarray, float]:
-    """Exact global minimum-enclosing open-hemisphere spherical cap center on S^2.
+    """Exact vectorized global minimum-enclosing open-hemisphere spherical cap center on S^2.
 
-    Uses scale-invariant normalized edge cross products for 3-point circumcenters (immune to
-    sub-1e-8 rad equilateral cone cancellation), full-precision chord-angle objective, and
-    SO(3)/permutation-invariant averaging of numerical ties.
+    - Strictly filters 3-point subsets to acute Euclidean triangles (exact S^2 identity eliminating
+      non-optimal obtuse circumcenters near 2-point cap boundaries).
+    - Uses exact stereographic tangent-plane 2D circumcenter + exact spherical retraction for small
+      triangles (``max_edge < 0.25``, ``~1e-16 rad`` accuracy down to ``1e-14 rad``) and largest-angle
+      normalized cross product for large triangles.
+    - Evaluates full-precision chord-angle objective with spatial-proximity deduplication around the
+      unique open-hemisphere minimizer (``||cand - best_cand|| <= 1e-12``, ``ang <= best_ang + 1e-14``).
     """
     unique: List[np.ndarray] = []
     for ax in unit_axes:
-        if not any(math.hypot(*(ax - prev)) <= 1.0e-13 for prev in unique):
+        if not any(
+            math.hypot(float(ax[0] - prev[0]), float(ax[1] - prev[1]), float(ax[2] - prev[2])) <= 1.0e-13
+            for prev in unique
+        ):
             unique.append(ax)
 
     m = len(unique)
     if m == 1:
+        if len(unit_axes) == 1:
+            return unique[0].copy(), 0.0
+        avg_all = np.sum(np.asarray(unit_axes, dtype=np.float64), axis=0)
+        an_all = math.hypot(float(avg_all[0]), float(avg_all[1]), float(avg_all[2]))
+        if an_all > 0.5:
+            d_one = avg_all / an_all
+            return d_one, max(_unit_angle_rad(u, d_one) for u in unit_axes)
         return unique[0].copy(), 0.0
 
-    candidates: List[np.ndarray] = []
-    # 1-point candidates
-    for i in range(m):
-        candidates.append(unique[i])
+    u_mat = np.asarray(unique, dtype=np.float64)
+    cand_batches: List[np.ndarray] = [u_mat]
 
     # Mean direction candidate
-    mean_v = np.zeros(3, dtype=np.float64)
-    for u in unique:
-        mean_v += u
+    mean_v = np.sum(u_mat, axis=0)
     mn = math.hypot(float(mean_v[0]), float(mean_v[1]), float(mean_v[2]))
     if mn > 1.0e-12:
-        candidates.append(mean_v / mn)
+        cand_batches.append((mean_v / mn)[None, :])
 
     # 2-point exact great-circle midpoints
-    for i in range(m):
-        ui = unique[i]
-        for j in range(i + 1, m):
-            mid = ui + unique[j]
-            nrm = math.hypot(float(mid[0]), float(mid[1]), float(mid[2]))
-            if nrm > 1.0e-12:
-                candidates.append(mid / nrm)
+    i2, j2 = np.triu_indices(m, k=1)
+    mids = u_mat[i2] + u_mat[j2]
+    mids_n = np.linalg.norm(mids, axis=1)
+    valid2 = mids_n > 1.0e-12
+    if np.any(valid2):
+        cand_batches.append(mids[valid2] / mids_n[valid2, None])
 
-    # 3-point exact scale-invariant spherical circumcenters
-    for i in range(m):
-        ui = unique[i]
-        for j in range(i + 1, m):
-            e1 = unique[j] - ui
-            l1 = math.hypot(float(e1[0]), float(e1[1]), float(e1[2]))
-            if l1 <= 1.0e-15:
-                continue
-            e1u = e1 / l1
-            for k in range(j + 1, m):
-                e2 = unique[k] - ui
-                l2 = math.hypot(float(e2[0]), float(e2[1]), float(e2[2]))
-                if l2 <= 1.0e-15:
-                    continue
-                e2u = e2 / l2
-                cr = np.cross(e1u, e2u)
-                cn = math.hypot(float(cr[0]), float(cr[1]), float(cr[2]))
-                if cn <= 1.0e-12:
-                    continue
-                c_hat = cr / cn
-                tri_sum = ui + unique[j] + unique[k]
-                if float(np.dot(c_hat, tri_sum)) < 0.0:
-                    c_hat = -c_hat
-                candidates.append(c_hat)
+    # 3-point exact circumcenters for strictly acute spherical triangles only
+    if m >= 3:
+        i_parts: List[np.ndarray] = []
+        j_parts: List[np.ndarray] = []
+        k_parts: List[np.ndarray] = []
+        for i in range(m - 2):
+            jj, kk = np.triu_indices(m - i - 1, k=1)
+            i_parts.append(np.full(jj.shape[0], i, dtype=np.intp))
+            j_parts.append(jj + (i + 1))
+            k_parts.append(kk + (i + 1))
+        ti = np.concatenate(i_parts)
+        tj = np.concatenate(j_parts)
+        tk = np.concatenate(k_parts)
 
-    scored: List[Tuple[float, np.ndarray]] = []
-    best_ang = math.inf
-    for cand in candidates:
-        mx = 0.0
-        for u in unique:
-            ang = _unit_angle_rad(u, cand)
-            if ang > mx:
-                mx = ang
-        scored.append((mx, cand))
-        if mx < best_ang:
-            best_ang = mx
+        ui = u_mat[ti]
+        uj = u_mat[tj]
+        uk = u_mat[tk]
+        e_ij = uj - ui
+        e_ik = uk - ui
+        e_jk = uk - uj
+        # Exact identity on S^2: dot(u_i - u_k, u_j - u_k) <= 0 <=> u_k inside 2-point cap(u_i, u_j).
+        d_i = np.sum(e_ij * e_ik, axis=1)
+        d_j = -np.sum(e_ij * e_jk, axis=1)
+        d_k = np.sum(e_ik * e_jk, axis=1)
+        acute = (d_i > 0.0) & (d_j > 0.0) & (d_k > 0.0)
+        if np.any(acute):
+            ui = ui[acute]
+            uj = uj[acute]
+            uk = uk[acute]
+            l_ij = np.linalg.norm(e_ij[acute], axis=1)
+            l_ik = np.linalg.norm(e_ik[acute], axis=1)
+            l_jk = np.linalg.norm(e_jk[acute], axis=1)
+            max_edge = np.maximum(l_ij, np.maximum(l_ik, l_jk))
+            min_edge = np.minimum(l_ij, np.minimum(l_ik, l_jk))
+            nondeg = min_edge > 1.0e-15
+            if np.any(nondeg):
+                ui, uj, uk = ui[nondeg], uj[nondeg], uk[nondeg]
+                l_ij, l_ik, l_jk = l_ij[nondeg], l_ik[nondeg], l_jk[nondeg]
+                max_edge = max_edge[nondeg]
+
+                # Anchor v0 opposite the longest edge so interior angle at v0 is in [60, 90] deg.
+                v0 = ui.copy()
+                v1 = uj.copy()
+                v2_arr = uk.copy()
+                m_ik = (l_ik >= l_jk) & (l_ik >= l_ij)
+                v0[m_ik] = uj[m_ik]
+                v1[m_ik] = uk[m_ik]
+                v2_arr[m_ik] = ui[m_ik]
+                m_ij = (l_ij > l_jk) & (l_ij > l_ik)
+                v0[m_ij] = uk[m_ij]
+                v1[m_ij] = ui[m_ij]
+                v2_arr[m_ij] = uj[m_ij]
+
+                # Small triangles: stereographic tangent-plane 2D circumcenter + exact S^2 retraction.
+                small_mask = max_edge < 0.25
+                if np.any(small_mask):
+                    s0, s1, s2 = v0[small_mask], v1[small_mask], v2_arr[small_mask]
+                    m_sum = s0 + s1 + s2
+                    m_nrm = np.linalg.norm(m_sum, axis=1)
+                    ok_m = m_nrm > 1.0e-12
+                    if np.any(ok_m):
+                        s0, s1, s2 = s0[ok_m], s1[ok_m], s2[ok_m]
+                        m_sum = m_sum[ok_m]
+                        m_hat = m_sum / m_nrm[ok_m, None]
+                        e_ref = s2 - s1
+                        t1 = e_ref - np.sum(e_ref * m_hat, axis=1)[:, None] * m_hat
+                        t1_n = np.linalg.norm(t1, axis=1)
+                        ok_t = t1_n > 1.0e-15
+                        if np.any(ok_t):
+                            s0, s1, s2 = s0[ok_t], s1[ok_t], s2[ok_t]
+                            m_hat = m_hat[ok_t]
+                            m_sum = m_sum[ok_t]
+                            b1 = t1[ok_t] / t1_n[ok_t, None]
+                            b2 = np.cross(m_hat, b1)
+
+                            d0 = s0 - m_hat
+                            d1 = s1 - m_hat
+                            d2 = s2 - m_hat
+                            den0 = 2.0 - 0.5 * np.sum(d0 * d0, axis=1)
+                            den1 = 2.0 - 0.5 * np.sum(d1 * d1, axis=1)
+                            den2 = 2.0 - 0.5 * np.sum(d2 * d2, axis=1)
+                            x0p = np.sum(d0 * b1, axis=1) / den0
+                            y0p = np.sum(d0 * b2, axis=1) / den0
+                            x1p = np.sum(d1 * b1, axis=1) / den1
+                            y1p = np.sum(d1 * b2, axis=1) / den1
+                            x2p = np.sum(d2 * b1, axis=1) / den2
+                            y2p = np.sum(d2 * b2, axis=1) / den2
+
+                            ax_v = x1p - x0p
+                            ay_v = y1p - y0p
+                            bx_v = x2p - x0p
+                            by_v = y2p - y0p
+                            det = 2.0 * (ax_v * by_v - ay_v * bx_v)
+                            a2 = ax_v * ax_v + ay_v * ay_v
+                            b2sq = bx_v * bx_v + by_v * by_v
+                            ok_det = np.abs(det) > 1.0e-12 * np.sqrt(a2 * b2sq)
+                            if np.any(ok_det):
+                                ax_v, ay_v = ax_v[ok_det], ay_v[ok_det]
+                                bx_v, by_v = bx_v[ok_det], by_v[ok_det]
+                                a2, b2sq, det = a2[ok_det], b2sq[ok_det], det[ok_det]
+                                x0p, y0p = x0p[ok_det], y0p[ok_det]
+                                b1, b2, m_hat, m_sum = (
+                                    b1[ok_det],
+                                    b2[ok_det],
+                                    m_hat[ok_det],
+                                    m_sum[ok_det],
+                                )
+                                ox = (a2 * by_v - b2sq * ay_v) / det
+                                oy = (b2sq * ax_v - a2 * bx_v) / det
+                                xc = x0p + ox
+                                yc = y0p + oy
+                                r2 = ox * ox + oy * oy
+                                c_tilde = (
+                                    (2.0 * xc)[:, None] * b1
+                                    + (2.0 * yc)[:, None] * b2
+                                    + (1.0 - xc * xc - yc * yc + r2)[:, None] * m_hat
+                                )
+                                cn = np.linalg.norm(c_tilde, axis=1)
+                                ok_c = cn > 1.0e-15
+                                if np.any(ok_c):
+                                    c_hat = c_tilde[ok_c] / cn[ok_c, None]
+                                    flip = np.sum(c_hat * m_sum[ok_c], axis=1) < 0.0
+                                    c_hat[flip] = -c_hat[flip]
+                                    cand_batches.append(c_hat)
+
+                # Large triangles: normalized cross product at largest-angle vertex (sin >= sqrt(3)/2).
+                large_mask = ~small_mask
+                if np.any(large_mask):
+                    l0, l1, l2 = v0[large_mask], v1[large_mask], v2_arr[large_mask]
+                    e1 = l1 - l0
+                    e2 = l2 - l0
+                    e1u = e1 / np.linalg.norm(e1, axis=1)[:, None]
+                    e2u = e2 / np.linalg.norm(e2, axis=1)[:, None]
+                    cr = np.cross(e1u, e2u)
+                    cn = np.linalg.norm(cr, axis=1)
+                    ok_c = cn > 1.0e-12
+                    if np.any(ok_c):
+                        c_hat = cr[ok_c] / cn[ok_c, None]
+                        tri_sum = l0[ok_c] + l1[ok_c] + l2[ok_c]
+                        flip = np.sum(c_hat * tri_sum, axis=1) < 0.0
+                        c_hat[flip] = -c_hat[flip]
+                        cand_batches.append(c_hat)
+
+    cands = np.vstack(cand_batches)
+    n_cands = cands.shape[0]
+    chunk = 4096
+
+    # Fast chunked squared-chord pass (monotonic in angle & full precision near 0)
+    max_d2 = np.empty(n_cands, dtype=np.float64)
+    for start in range(0, n_cands, chunk):
+        end = min(n_cands, start + chunk)
+        diff = cands[start:end, None, :] - u_mat[None, :, :]
+        max_d2[start:end] = np.max(np.sum(diff * diff, axis=2), axis=1)
+
+    best_d2 = float(np.min(max_d2))
+    tol_d2 = 1.0e-9 * math.sqrt(max(best_d2, 0.0)) + 1.0e-18
+    keep_idx = np.flatnonzero(max_d2 <= best_d2 + tol_d2)
+    c_keep = cands[keep_idx]
+
+    # Exact full-precision chord-angle evaluation on all surviving near-optimal candidates
+    n_keep = c_keep.shape[0]
+    max_angs = np.empty(n_keep, dtype=np.float64)
+    for start in range(0, n_keep, chunk):
+        end = min(n_keep, start + chunk)
+        dm = c_keep[start:end, None, :] - u_mat[None, :, :]
+        dp = c_keep[start:end, None, :] + u_mat[None, :, :]
+        angs = 2.0 * np.arctan2(np.linalg.norm(dm, axis=2), np.linalg.norm(dp, axis=2))
+        max_angs[start:end] = np.max(angs, axis=1)
+
+    best_pos = int(np.argmin(max_angs))
+    best_ang = float(max_angs[best_pos])
+    best_cand = c_keep[best_pos]
 
     if not math.isfinite(best_ang) or best_ang >= (0.5 * math.pi - 1.0e-9):
         raise MuaDrawPathError(
@@ -425,23 +578,19 @@ def _solve_minimax_spherical_cap(unit_axes: List[np.ndarray]) -> Tuple[np.ndarra
             "no unique passive draw path exists"
         )
 
-    # SO(3)-equivariant & permutation-invariant tie resolution: average near-tied global minimizers.
-    tie_eps = max(1.0e-13, 1.0e-12 * best_ang)
-    avg = np.zeros(3, dtype=np.float64)
-    n_ties = 0
-    for ang, cand in scored:
-        if ang <= best_ang + tie_eps:
-            avg += cand
-            n_ties += 1
-    an = math.hypot(float(avg[0]), float(avg[1]), float(avg[2]))
-    if n_ties >= 1 and an > 0.5:
-        d_opt = avg / an
-        d_ang = max(_unit_angle_rad(u, d_opt) for u in unique)
-        if d_ang <= best_ang + 1.0e-12:
-            return d_opt, d_ang
+    # Spatial-proximity deduplication around the unique strict minimizer:
+    # average only spatially coincident optimal candidates (e.g. >= 4 co-circular points) within 1e-12 rad.
+    dists_to_best = np.linalg.norm(c_keep - best_cand[None, :], axis=1)
+    near_mask = (max_angs <= best_ang + 1.0e-14) & (dists_to_best <= 1.0e-12)
+    if np.any(near_mask):
+        avg = np.sum(c_keep[near_mask], axis=0)
+        an = math.hypot(float(avg[0]), float(avg[1]), float(avg[2]))
+        if an > 0.5:
+            d_opt = avg / an
+            d_ang = max(_unit_angle_rad(u, d_opt) for u in unique)
+            if d_ang <= best_ang + 1.0e-14:
+                return d_opt, d_ang
 
-    # Fallback: single strict minimum candidate
-    best_cand = min(scored, key=lambda pair: pair[0])[1]
     return best_cand.copy(), best_ang
 
 
@@ -951,15 +1100,15 @@ class MuaDrawPathQC:
         if type(self.sites) is not tuple or len(self.sites) > _MAX_MUA_SITES:
             raise MuaDrawPathError(f"sites must be a tuple of 0..{_MAX_MUA_SITES} MuaSiteSpec")
 
-        seen_nfc: set[str] = set()
+        seen_nfkc: set[str] = set()
         for idx, site in enumerate(self.sites):
             if type(site) is not MuaSiteSpec:
                 raise MuaDrawPathError(f"sites[{idx}] must be exact MuaSiteSpec")
             MuaSiteSpec.validate(site)
-            nfc_id = unicodedata.normalize("NFC", site.site_id)
-            if nfc_id in seen_nfc:
-                raise MuaDrawPathError("Duplicate site_id detected across MUA sites (NFC-normalized, 0 echo)")
-            seen_nfc.add(nfc_id)
+            norm_id = _normalize_site_id_key(site.site_id)
+            if norm_id in seen_nfkc:
+                raise MuaDrawPathError("Duplicate site_id detected across MUA sites (NFKC-normalized, 0 echo)")
+            seen_nfkc.add(norm_id)
 
         try:
             validate_closed_failure_reasons(
@@ -988,7 +1137,10 @@ class MuaDrawPathQC:
         for idx, (got_q, exp_q) in enumerate(zip(self.mua_platforms_lps, exp["mua_platforms_lps"])):
             if type(got_q) is not tuple or len(got_q) != 3:
                 raise MuaDrawPathError(f"mua_platforms_lps[{idx}] invalid")
-            gq = tuple(_strict_exact_float(got_q[k], f"mua_platforms_lps[{idx}][{k}]") for k in range(3))
+            gq = tuple(
+                _strict_exact_float(got_q[k], f"mua_platforms_lps[{idx}][{k}]", max_abs=_MAX_DERIVED_COORD_MM)
+                for k in range(3)
+            )
             scale_q = max(1.0, math.hypot(exp_q[0], exp_q[1], exp_q[2]))
             if math.hypot(gq[0] - exp_q[0], gq[1] - exp_q[1], gq[2] - exp_q[2]) > _METRIC_VERIFY_TOL * scale_q:
                 raise MuaDrawPathError(f"mua_platforms_lps[{idx}] contradicts site specification")
@@ -1008,7 +1160,8 @@ class MuaDrawPathQC:
         else:
             got_d = _verify_unit_tuple3(self.optimal_draw_path_lps, "optimal_draw_path_lps")
             exp_d = exp["optimal_draw_path_lps"]
-            if math.hypot(got_d[0] - exp_d[0], got_d[1] - exp_d[1], got_d[2] - exp_d[2]) > 1.0e-7:
+            draw_tol = _DRAW_PATH_PREF_VERIFY_TOL if self.preferred_draw_path_lps is not None else _DRAW_PATH_OPT_VERIFY_TOL
+            if math.hypot(got_d[0] - exp_d[0], got_d[1] - exp_d[1], got_d[2] - exp_d[2]) > draw_tol:
                 raise MuaDrawPathError("optimal_draw_path_lps contradicts canonical draw path")
 
             if type(self.per_site_divergence_deg) is not tuple or len(self.per_site_divergence_deg) != len(self.sites):
@@ -1021,15 +1174,21 @@ class MuaDrawPathQC:
                 got_divs.append(val)
 
             got_metrics: Dict[str, float] = {}
-            for field_name, tol in (
-                ("max_site_divergence_deg", _ANGLE_VERIFY_TOL),
-                ("max_pairwise_divergence_deg", _ANGLE_VERIFY_TOL),
-                ("min_inter_mua_edge_clearance_mm", _METRIC_VERIFY_TOL),
-                ("min_driver_cylinder_clearance_mm", _METRIC_VERIFY_TOL),
-                ("platform_plane_step_mm", _METRIC_VERIFY_TOL),
-                ("arch_span_mm", _METRIC_VERIFY_TOL),
+            for field_name, tol, allow_neg, max_bound in (
+                ("max_site_divergence_deg", _ANGLE_VERIFY_TOL, False, 180.0),
+                ("max_pairwise_divergence_deg", _ANGLE_VERIFY_TOL, False, 180.0),
+                ("min_inter_mua_edge_clearance_mm", _METRIC_VERIFY_TOL, True, _MAX_METRIC_MM),
+                ("min_driver_cylinder_clearance_mm", _METRIC_VERIFY_TOL, True, _MAX_METRIC_MM),
+                ("platform_plane_step_mm", _METRIC_VERIFY_TOL, False, _MAX_METRIC_MM),
+                ("arch_span_mm", _METRIC_VERIFY_TOL, False, _MAX_METRIC_MM),
             ):
-                got_v = _strict_exact_float(getattr(self, field_name), field_name)
+                got_v = _strict_exact_float(
+                    getattr(self, field_name),
+                    field_name,
+                    allow_negative=allow_neg,
+                    allow_zero=True,
+                    max_abs=max_bound,
+                )
                 exp_v = float(exp[field_name])
                 if abs(got_v - exp_v) > tol * max(1.0, abs(exp_v)):
                     raise MuaDrawPathError(f"{field_name} contradicts site geometry")
@@ -1066,7 +1225,7 @@ def evaluate_mua_drawpath_qc(
     """Evaluate SE(3)-1000mm-invariant Multi-Unit Abutment draw-path & screw-head clearance QC.
 
     Zero hardcoded clinical defaults: all site parameters and ``thresholds`` are mandatory caller inputs.
-    Fails closed with :class:`MuaDrawPathError` on invalid types/containers, duplicate NFC/NFD ``site_id``s,
+    Fails closed with :class:`MuaDrawPathError` on invalid types/containers, duplicate NFKC/dash-folded ``site_id``s,
     non-hemisphere axes (when ``preferred_draw_path_lps is None``), PHI/DICOM/F06 strings, or overflow.
     """
     clean_case_id = _clean_id(case_id, "case_id")
@@ -1085,15 +1244,15 @@ def evaluate_mua_drawpath_qc(
         raise MuaDrawPathError(f"sites exceeds maximum allowed count ({_MAX_MUA_SITES})")
 
     validated_sites: List[MuaSiteSpec] = []
-    seen_nfc: set[str] = set()
+    seen_nfkc: set[str] = set()
     for idx, site in enumerate(sites):
         if type(site) is not MuaSiteSpec:
             raise MuaDrawPathError(f"sites[{idx}] must be exact MuaSiteSpec")
         MuaSiteSpec.validate(site)
-        nfc_id = unicodedata.normalize("NFC", site.site_id)
-        if nfc_id in seen_nfc:
-            raise MuaDrawPathError("Duplicate site_id detected across MUA sites (NFC-normalized, 0 echo)")
-        seen_nfc.add(nfc_id)
+        norm_id = _normalize_site_id_key(site.site_id)
+        if norm_id in seen_nfkc:
+            raise MuaDrawPathError("Duplicate site_id detected across MUA sites (NFKC-normalized, 0 echo)")
+        seen_nfkc.add(norm_id)
         validated_sites.append(site)
 
     sites_t = tuple(validated_sites)
