@@ -644,6 +644,35 @@ _F06_EN_AFFIRM_CALIBRATION_FWD_RE = re.compile(
     r")(?![a-z0-9])",
     re.IGNORECASE,
 )
+_F06_EN_CALIBRATION_NOUN_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibration)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATION_SHORTHAND_RE = re.compile(
+    r"^\s*[:=~]\s*(?:yes|true|ok|1|on|done|verified|applied|performed|confirmed|valid|active)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_PRED_RE = re.compile(
+    r"(?<![a-z0-9])(?:verified|applied|performed|confirmed|completed|done|validated|established"
+    r"|active|enabled|available|present|valid|passed|ok|achieved|obtained|used|calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NO_ERROR_MODIFIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:with[\s_-]+)?(?:no|zero|without)(?:[\s_-]+(?:a(?:[\s_-]+single)?|an|any|single|further|detected|measurable|significant|apparent|known|major|minor|clinical|registration|systematic|residual|reported|recorded|observable))?"
+    r"[\s_-]+(?:errors?(?![\s_-]+budget\b)|faults?|failures?|fail|issues?|problems?|warnings?|deviations?|artifacts?|artefacts?|bias(?:es)?|drifts?|defects?|glitches?|incidents?|difficult(?:y|ies)|exceptions?)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CAL_WORD_SPAN_RE = re.compile(
+    r"^(?:[\s_-]+(?!calibrat)[a-z0-9']+)*[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE = re.compile(
+    r"(?<![a-z0-9])and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"[\s_-]+(?P<aux>is|are|was|were|has|have|had)(?P<after>(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]*)$",
+    re.IGNORECASE,
+)
 _F06_EN_AFFIRM_CALIBRATION_REV_RE = re.compile(
     r"(?<![a-z0-9])(?P<cal>(?:verified|applied|performed|confirmed|completed|validated|established"
     r"|uses?|using|used|with|has|have|had|under|via|through|after)"
@@ -828,6 +857,79 @@ _F06_EN_NOT_UNCALIBRATED_RE = re.compile(
 )
 
 
+def _strip_en_no_error_modifiers(text: str) -> str:
+    """Loại cụm phủ định lỗi (``without error``, ``with no errors``, ``zero errors``...)
+    vì chúng phủ định lỗi chứ KHÔNG phủ định khẳng định hiệu chuẩn."""
+    return _F06_EN_NO_ERROR_MODIFIER_RE.sub(" ", text)
+
+
+def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
+    """Đánh giá phủ định riêng theo từng vị ngữ sau ``calibration`` trong ``cal_sub``.
+
+    Tránh khớp tham lam xuyên qua vị ngữ khẳng định đầu (vd ``completed`` / ``verified``)
+    tới vị ngữ sau rồi đếm nhầm ``without error`` / ``with no errors`` thành phủ định hiệu chuẩn.
+    """
+    cal_matches = list(_F06_EN_CALIBRATION_NOUN_RE.finditer(cal_sub))
+    for idx, m_cal in enumerate(cal_matches):
+        cal_start = m_cal.start("cal")
+        cal_end = m_cal.end("cal")
+        before_clean = _strip_en_no_error_modifiers(cal_sub[max(0, cal_start - 48) : cal_start])
+        has_double_neg_before = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_clean) is not None
+        has_single_neg_before = (
+            not has_double_neg_before
+            and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_clean) is not None
+        )
+
+        next_cal_start = cal_matches[idx + 1].start("cal") if idx + 1 < len(cal_matches) else len(cal_sub)
+        tail = cal_sub[cal_end:next_cal_start]
+
+        if _F06_EN_CALIBRATION_SHORTHAND_RE.match(tail) is not None:
+            if not has_single_neg_before:
+                return True
+            continue
+
+        preds = list(_F06_EN_AFFIRM_PRED_RE.finditer(tail))
+        if not preds:
+            continue
+
+        first_pred = preds[0]
+        span_0 = tail[: first_pred.start()]
+        if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(span_0) is None:
+            continue
+        span_0_clean = _strip_en_no_error_modifiers(span_0)
+        if len(re.findall(r"[a-z0-9']+", span_0_clean)) > 7:
+            continue
+        m_coord_0 = _F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE.search(span_0_clean)
+        if m_coord_0 is not None and not has_single_neg_before:
+            after_and_0 = m_coord_0.group("aux") + " " + m_coord_0.group("after")
+            if len(_F06_EN_NEG_WORD_INSIDE_RE.findall(after_and_0)) == 0:
+                return True
+        neg_0 = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(span_0_clean))
+        first_is_single_negated = (
+            (neg_0 == 1 and not has_single_neg_before and not has_double_neg_before)
+            or (neg_0 == 0 and has_single_neg_before)
+        )
+        if not first_is_single_negated:
+            return True
+
+        if not has_single_neg_before:
+            prev_end = first_pred.end()
+            for next_pred in preds[1:]:
+                between = tail[prev_end : next_pred.start()]
+                prev_end = next_pred.end()
+                if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(between) is None:
+                    break
+                between_clean = _strip_en_no_error_modifiers(between)
+                if len(re.findall(r"[a-z0-9']+", between_clean)) > 7:
+                    break
+                m_coord = _F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE.search(between_clean)
+                if m_coord is not None:
+                    after_and = m_coord.group("aux") + " " + m_coord.group("after")
+                    if len(_F06_EN_NEG_WORD_INSIDE_RE.findall(after_and)) == 0:
+                        return True
+    return False
+
+
 def _has_unnegated_calibration_claim(folded: str) -> bool:
     """Kiểm tra toàn văn bản (xuyên mọi ranh giới câu/mệnh đề, ``but``/``however``/``yet``/``except``/``nhưng``/``tuy nhiên``/``.``/``;``)
     xem có bất kỳ khẳng định hiệu chuẩn nào không bị phủ định cục bộ hay không (fail-closed cho F06).
@@ -846,27 +948,18 @@ def _has_unnegated_calibration_claim(folded: str) -> bool:
             for m_en in _F06_EN_ANY_CALIBRATED_RE.finditer(cal_sub):
                 if not _is_en_cal_match_negated(cal_sub, m_en):
                     return True
-            for m_cf in _F06_EN_AFFIRM_CALIBRATION_FWD_RE.finditer(cal_sub):
-                neg_inside = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(m_cf.group(0)))
-                before_cf = cal_sub[max(0, m_cf.start("cal") - 48) : m_cf.start("cal")]
-                has_double_neg_before = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cf) is not None
-                has_single_neg_before = (
-                    not has_double_neg_before
-                    and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cf) is not None
-                )
-                is_single_negated = (
-                    (neg_inside == 1 and not has_single_neg_before and not has_double_neg_before)
-                    or (neg_inside == 0 and has_single_neg_before)
-                )
-                if not is_single_negated:
-                    return True
+            if _has_unnegated_en_calibration_fwd(cal_sub):
+                return True
             for m_cr in _F06_EN_AFFIRM_CALIBRATION_REV_RE.finditer(cal_sub):
-                neg_inside_r = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(m_cr.group("cal")))
-                before_cr = cal_sub[max(0, m_cr.start("cal") - 48) : m_cr.start("cal")]
-                has_double_neg_before_r = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cr) is not None
+                cal_cr_clean = _strip_en_no_error_modifiers(m_cr.group("cal"))
+                neg_inside_r = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(cal_cr_clean))
+                before_cr_clean = _strip_en_no_error_modifiers(
+                    cal_sub[max(0, m_cr.start("cal") - 48) : m_cr.start("cal")]
+                )
+                has_double_neg_before_r = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cr_clean) is not None
                 has_single_neg_before_r = (
                     not has_double_neg_before_r
-                    and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cr) is not None
+                    and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cr_clean) is not None
                 )
                 is_single_negated_r = (
                     (neg_inside_r == 1 and not has_single_neg_before_r and not has_double_neg_before_r)
