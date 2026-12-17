@@ -9,7 +9,8 @@ import copy
 import math
 import numbers
 from datetime import date
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, localcontext
+from fractions import Fraction
 
 GRAFT_ITEM_KEY = "bone_graft_per_0_5cc"
 GRAFT_UNIT_CM3 = Decimal("0.5")
@@ -46,6 +47,16 @@ def graft_units(volume_cm3: float) -> int:
         raise CostError(
             f"volume_cm3 phải là số thực không âm hữu hạn (không phải bool), nhận {volume_cm3!r}"
         )
+    if isinstance(volume_cm3, numbers.Rational):
+        if volume_cm3 < 0:
+            raise CostError(f"volume_cm3 không được âm, nhận {volume_cm3!r}")
+        if volume_cm3 == 0:
+            return 0
+        num = int(volume_cm3.numerator)
+        den = int(volume_cm3.denominator)
+        if den < 0:
+            num, den = -num, -den
+        return (2 * num + den - 1) // den
     try:
         vol = float(volume_cm3)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -58,7 +69,9 @@ def graft_units(volume_cm3: float) -> int:
         raise CostError(f"volume_cm3 không được âm, nhận {volume_cm3!r}")
     if vol == 0.0:
         return 0
-    return int((Decimal(str(vol)) / GRAFT_UNIT_CM3).to_integral_value(rounding=ROUND_CEILING))
+    with localcontext() as ctx:
+        ctx.prec = 64
+        return int((Decimal(str(vol)) / GRAFT_UNIT_CM3).to_integral_value(rounding=ROUND_CEILING))
 
 
 def _is_strict_int(value: object) -> bool:
@@ -210,7 +223,7 @@ def present_options(priced: list[dict], budget_vnd: int | None) -> list[dict]:
         oid = entry.get("id")
         if not isinstance(oid, str) or not oid.strip():
             raise CostError("Phương án thiếu 'id' hợp lệ")
-        if "approved" in entry and entry["approved"] is not True:
+        if entry.get("approved") is not True:
             raise CostError(f"Không trình bày phương án chưa duyệt: '{oid}'")
         total = entry.get("total_vnd")
         if not _is_strict_int(total) or total <= 0:
