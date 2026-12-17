@@ -25,7 +25,7 @@ import math as _math_mod
 import re
 from sys import float_info
 import unicodedata as _unicodedata_mod
-from typing import Any, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Final, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -122,21 +122,32 @@ def _canonical_dup_key(text: str) -> str:
     return _NORMALIZE("NFKC", _NORMALIZE("NFC", text)).casefold()
 
 
-# Local supplement for glued markers the shared guard does not tokenize.
-_GLUED_F06 = re.compile(r"sitehu|d[1-5]bone")
+# Preserve the separator-stripped checks, but inspect lowercase compounds before
+# case folding or joining words (e.g. ARCH-U1, thu_nghiem_1).
+_GLUED_F06: Final = re.compile(r"sitehu|d[1-5]bone")
+_BAR_ID_MARKER: Final = re.compile(
+    r"(?:0x)?(?:00(?:02|08|10|12|16|18|20|28|32|38|40|42)|3006)[\W_]*(?:0x)?[0-9a-f]{4}"
+    r"|(?-i:(?<![A-Za-z])(?!(?:[cknpt]|arc)hu(?![a-z]))[a-z]{2,}(?:hu|gv)(?:[\s_.-]*\d+|(?![a-z])))",
+    re.IGNORECASE,
+)
 
 
-def _validate_bar_identifier(value: Any, *, field_name: str) -> str:
-    clean = _VALIDATE_CLEAN_ID(value, field_name=field_name)
-    compact = "".join(ch for ch in _canonical_dup_key(clean) if ch.isalnum())
-    if _GLUED_F06.search(compact):
+def _validate_bar_identifier(
+    value: Any, *, field_name: str, _validate=_VALIDATE_CLEAN_ID, _normalize=_NORMALIZE,
+    _raw=_BAR_ID_MARKER.search, _glued=_GLUED_F06.search,
+) -> str:
+    """Bind both searches at import for construction and independent Slicer replay."""
+    clean = _validate(value, field_name=field_name)
+    normalized = _normalize("NFKC", clean)
+    compact = "".join(ch for ch in normalized.casefold() if ch.isalnum())
+    if _raw(normalized) or _glued(compact):
         raise PhiF06GuardError("FORBIDDEN_F06_MARKER")
     return clean
 
 
-def _validate_clean_id_domain(value: Any, field_name: str) -> str:
+def _validate_clean_id_domain(value: Any, field_name: str, *, _validate=_validate_bar_identifier) -> str:
     try:
-        return _validate_bar_identifier(value, field_name=field_name)
+        return _validate(value, field_name=field_name)
     except PhiF06GuardError as exc:
         raise BarFrameworkQCError(str(exc)) from None
 
