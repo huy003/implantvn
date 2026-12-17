@@ -61,7 +61,7 @@ from ivn.primary_stability_loading_qc import (
     SitePrimaryStabilityMeasurement,
     evaluate_primary_stability_loading_qc,
 )
-from ivn.review import Artifact, ReviewGraph
+from ivn.review import Artifact, ReviewGraph, _AuditLogList
 from ImplantVNLib.logic.primary_stability_loading_step import (
     PrimaryStabilityLoadingStepError,
     primary_stability_loading_diagnostics,
@@ -844,9 +844,20 @@ def test_10_forged_pass_replace_evilstr_property_subclass_and_monkeypatch(
 # =============================================================================
 
 
+_LOADING_MARKERS = (
+    "0x0002|0x0003", "0x3006,0x0024", "(0x0002,0x0003)", "(0002,0003)",
+    "(3006,0024)", "0002|0003", "3006,0024", "0X3006 : 0X00AF", "0002_0x0003",
+    "0x00020003", "0x0010|0x0020", "sitehu", "sitehu_850", "jawhu_850",
+    "cresthu_850", "barhu_850", "archhu", "copinghu", "jawgv", "ridgegv-123",
+    "x.a.m_850", "R46Xam850",
+)
+
+
 @pytest.mark.parametrize(
     "bad_id",
     [
+        *_LOADING_MARKERS,
+        *(f"0x00{group}|0x00ab" for group in ("08", "10", "12", "16", "18", "20", "28", "32", "38", "40", "42")),
         "PatientName:NguyenVanA",
         "PatientID=12345",
         "PatientBirthDate=19850412",
@@ -899,6 +910,32 @@ def test_11_phi_dicom_f06_zero_echo_rejection(bad_id: Any) -> None:
         primary_stability_loading_diagnostics(good_qc, case_tag=bad_id)
     if str(bad_id):
         assert str(bad_id) not in str(exc_tag.value)
+
+
+@pytest.mark.parametrize("label", [
+    "khu_1", "thu_2", "phu_1", "nhu_1", "chu_vi_1", "thu_nghiem_1", "Răng-11", "ARCH-U1", "exam_123",
+])
+def test_loading_clean_labels_survive_all_three_fields(label):
+    site = dataclasses.replace(_all_on_4_sites()[0], site_id=label)
+    qc = evaluate_primary_stability_loading_qc(
+        [site], loading_mode="single_unsplinted", thresholds=_default_test_thresholds(), case_id=label
+    )
+    diag = primary_stability_loading_diagnostics(qc, case_tag=label)
+    case = diag["cases"][0]
+    assert diag["overall_status"] == "PASS"
+    assert diag["case_tag"] == case["case_id"] == case["sites"][0]["site_id"] == label
+
+
+def test_loading_markers_remain_bound_after_import(monkeypatch):
+    qc = _full_arch(_all_on_4_sites())
+    monkeypatch.setattr(psl_mod, "_LOADING_ID_MARKER", None)
+    monkeypatch.setattr(psl_mod, "_LOADING_COMPOUND_MARKER", None)
+    for marker in ("0x0002|0x0003", "jawhu_850"):
+        with pytest.raises(PrimaryStabilityLoadingError) as ingress:
+            dataclasses.replace(qc.sites[0], site_id=marker)
+        with pytest.raises(PrimaryStabilityLoadingStepError) as export:
+            primary_stability_loading_diagnostics(qc, case_tag=marker)
+        assert marker not in str(ingress.value) and marker not in str(export.value)
 
 
 def test_12_clean_vietnamese_identifiers_and_review_graph_immutability() -> None:
@@ -1057,7 +1094,7 @@ def _full_arch(sites):
     )
 
 
-@pytest.mark.parametrize("bad_id", ["sitehu=850", "D2Bone", "(0002,0003)=X", "(3006,0024)=X"])
+@pytest.mark.parametrize("bad_id", [*_LOADING_MARKERS, "sitehu=850", "D2Bone", "(0002,0003)=X", "(3006,0024)=X"])
 def test_identifier_export_rechecks_forged_raw_fields(bad_id, monkeypatch):
     monkeypatch.setattr(PrimaryStabilityLoadingQC, "validate", lambda self: None)
     for field in ("site_id", "case_id"):
@@ -1225,3 +1262,156 @@ def test_review_graph_rejects_corrupt_storage_without_mutation(corruption, monke
     assert [(id(k), id(v)) for k, v in state.items()] == before
     assert getattr(entries, "_owner", None) is owner
     assert (state.get("a"), state.get("_events"), list(entries)) == snapshot
+
+
+@pytest.fixture
+def loading_graph():
+    graph = ReviewGraph()
+    graph.add(Artifact("arch", "mesh"))
+    return graph
+
+
+def _reject_graph(graph):
+    with pytest.raises(PrimaryStabilityLoadingStepError, match="^review_graph: [A-Z_]+$"):
+        primary_stability_loading_diagnostics(_full_arch(_all_on_4_sites()), review_graph=graph)
+
+
+@pytest.mark.parametrize("cls,names", [
+    (ReviewGraph, ("a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+                   "_retired_decision_seals", "_version_bump_ns", "_graph_nonce", "log",
+                   "__getattribute__", "__getattr__", "add", "__deepcopy__")),
+    (Artifact, ("id", "kind", "state", "version", "depends_on", "__getattribute__")),
+    (_AuditLogList, ("_owner", "__getattribute__", "__getattr__", "__iter__", "__len__",
+                     "__delitem__", "__setitem__", "pop", "clear", "remove", "sort",
+                     "reverse", "append", "extend", "insert")),
+])
+def test_loading_graph_rejects_hooks_and_none_without_dispatch(loading_graph, monkeypatch, cls, names):
+    def unexpected(*args):
+        pytest.fail("diagnostics dispatched a replacement hook")
+
+    before = deepcopy(vars(loading_graph))
+    for name in names:
+        for replacement in (None, unexpected if name.startswith("__") else property(unexpected)):
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, name, replacement, raising=False)
+                _reject_graph(loading_graph)
+            assert vars(loading_graph) == before
+
+
+@pytest.mark.parametrize("cls,name", [
+    (ReviewGraph, "add"), (ReviewGraph, "__deepcopy__"), (_AuditLogList, "__delitem__"),
+])
+def test_loading_graph_rejects_deleted_methods(loading_graph, monkeypatch, cls, name):
+    monkeypatch.delattr(cls, name)
+    _reject_graph(loading_graph)
+
+
+def test_loading_graph_rejects_inherited_owner(loading_graph):
+    class BaseList(list):
+        __slots__ = ()
+        _owner = property(lambda self: pytest.fail("diagnostics read an inherited owner"))
+
+    bases = _AuditLogList.__bases__
+    try:
+        _AuditLogList.__bases__ = (BaseList,)
+        _reject_graph(loading_graph)
+    finally:
+        _AuditLogList.__bases__ = bases
+    assert loading_graph.log._owner is loading_graph
+
+
+@pytest.mark.parametrize("field", [
+    "graph", "log", "artifact", "a", "_artifact_specs", "_version_bump_ns", "_retired_decision_seals",
+    "chain_id", "binding_record", "event", "entry", "artifact_id", "event_value", "entry_value",
+])
+def test_loading_graph_never_compares_str_subclasses(loading_graph, field):
+    graph = loading_graph
+    events = list(graph._events)
+
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            graph._events.clear()
+            pytest.fail("diagnostics compared a hostile string")
+
+        __ne__ = __eq__
+
+    if field == "_retired_decision_seals":
+        graph._retired_decision_seals.add(Key("seal"))
+    elif field == "chain_id":
+        graph._chain_bindings[((Key("arch"), 1),)] = {}
+    elif field == "binding_record":
+        graph._chain_bindings[(("arch", 1),)] = {Key("seal"): "test"}
+    elif field == "artifact_id":
+        graph.a["arch"].id = Key("arch")
+    elif field in ("event_value", "entry_value"):
+        rows = graph._events if field == "event_value" else graph.log
+        rows[0]["note"] = Key("create")
+    else:
+        if field in ("graph", "artifact", "log"):
+            owner = {"graph": graph, "artifact": graph.a["arch"], "log": graph.log}[field]
+            # Detach shared instance keys before installing the equality trap.
+            mapping = dict(vars(owner).items())
+            owner.__dict__ = mapping
+        else:
+            mapping = {
+                "a": graph.a, "_artifact_specs": graph._artifact_specs,
+                "_version_bump_ns": graph._version_bump_ns,
+                "event": graph._events[0], "entry": graph.log[0],
+            }[field]
+        key = next(iter(mapping), "arch")
+        mapping[Key(key)] = mapping.pop(key, 1)
+    _reject_graph(graph)
+    assert len(graph._events) == 1 and graph._events[0] is events[0]
+
+
+@pytest.mark.parametrize("corrupt", [
+    pytest.param(lambda g: vars(g.log).update(extra=1), id="extra-log-attribute"),
+    pytest.param(lambda g: g._events.clear(), id="cleared-events"),
+    pytest.param(lambda g: list.append(g.log, dict(g.log[0])), id="appended-log"),
+    pytest.param(lambda g: list.__setitem__(g.log, 0, object()), id="log-type"),
+    pytest.param(lambda g: g._events.__setitem__(0, object()), id="event-type"),
+    pytest.param(lambda g: g.log[0].update(note="forged"), id="log-note"),
+    pytest.param(lambda g: g._events[0].update(artifact="forged"), id="event-artifact"),
+    pytest.param(lambda g: g._events[0].update(version=True), id="event-version"),
+    pytest.param(lambda g: g._events[0].update(depends_on=(EvilStr("forged"),)), id="event-dependency"),
+    pytest.param(lambda g: g._events[0].pop("op"), id="missing-operation"),
+    pytest.param(lambda g: g.log[0].pop("by"), id="missing-actor"),
+    pytest.param(lambda g: setattr(g.a["arch"], "id", "forged"), id="artifact-id"),
+    pytest.param(lambda g: g.a.update(arch=object()), id="artifact-type"),
+    pytest.param(lambda g: g._artifact_specs.clear(), id="missing-spec"),
+    pytest.param(lambda g: g._artifact_specs.update(arch=("other", ())), id="wrong-spec"),
+    pytest.param(lambda g: g._version_bump_ns.update(arch=True), id="invalid-version-bump"),
+    pytest.param(lambda g: g._chain_bindings.update({"arch": {}}), id="chain-type"),
+    pytest.param(lambda g: g._chain_bindings.update({(("arch", True),): {}}), id="chain-version"),
+    pytest.param(lambda g: g._chain_bindings.update({(EvilTuple(("arch", 1)),): {}}), id="chain-pair"),
+    pytest.param(lambda g: g._chain_bindings.update({(("arch", 1),): []}), id="binding-type"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", ""), id="empty-nonce"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "   "), id="blank-nonce"),
+    pytest.param(lambda g: setattr(g, "_graph_nonce", "forged\x00nonce"), id="invalid-nonce"),
+])
+def test_loading_graph_rejects_invalid_metadata_or_desynchronized_records(loading_graph, corrupt):
+    corrupt(loading_graph)
+    _reject_graph(loading_graph)
+
+
+def test_loading_graph_readonly_controls(loading_graph):
+    qc = _full_arch(_all_on_4_sites())
+    graph = loading_graph
+    graph.add(Artifact("plan", "plan", depends_on=["arch"]))
+    graph.transition("arch", "under_review", by="tester", note="create")
+    graph.new_version("arch", by="tester")
+    assert graph.bind_chain_decision(
+        "arch", decision_kinds=frozenset({"mesh"}), payload_digest="token", approved_scope=None,
+        decision_seal="seal", decided_ns=1, mode="clinician",
+    )
+    for current in (None, ReviewGraph(), graph, deepcopy(graph)):
+        before = deepcopy(vars(current)) if current is not None else None
+        diag = primary_stability_loading_diagnostics(qc, review_graph=current)
+        assert diag["overall_status"] == "PASS"
+        assert diag["review_graph_attached"] is (current is not None)
+        assert diag["review_graph_mutated"] is False
+        if current is not None:
+            assert vars(current) == before
+            assert vars(current.log) == {"_owner": current}
