@@ -986,6 +986,23 @@ _PHI_TECH_DECIMAL_DIM_RE = re.compile(
     r"[ \t]*(?P<unit>mm|cm|deg|°|µm|um|ncm|n[·.]cm|rpm|ml|cc)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_PHI_PRECEDING_DIGIT_RUN_RE = re.compile(r"\d[\s._\-/():;|,]*$")
+_PHI_EXPLICIT_ID_CONTEXT_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:"
+    r"id|ids|uid|identifier|identifiers"
+    r"|card|cards|credit[\s_.-]*card|debit[\s_.-]*card|bank[\s_.-]*card|pan|visa|mastercard|amex"
+    r"|account|accounts|acct|iban|swift|routing"
+    r"|ssn|sin|tin|ein|mrn|cccd|cmnd|bhyt|sdt|dob"
+    r"|phone|tel|telephone|mobile|cell|fax"
+    r"|passport|licen[cs]e|badge|policy|insurance|serial|s/n"
+    r"|ma[\s_.-]*so|so[\s_.-]*the|tai[\s_.-]*khoan|stk|ho[\s_.-]*so"
+    r")"
+    r"(?:[\s._-]*(?:no\.?|num\.?|number|code|#))?"
+    r"(?:[ \t]*\([^)]{1,24}\))?"
+    r"[\s:=#(\[\"'/-]*$",
+    re.IGNORECASE,
+)
 _PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
 _PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
 _PHI_PHONE_CONTIGUOUS_RES = (
@@ -1011,7 +1028,15 @@ _PHI_PHONE_DOMESTIC_RES = (
     ),
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
-_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_PHI_ID_GROUPED_RE = re.compile(
+    r"(?<![\d.])(?:"
+    r"\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?"
+    r"|\d{4}[\s/-]\d{4}[\s/-]\d{4}(?:[\s/-]\d{4}){0,2}"
+    r")(?!\d)(?!\.\d)"
+)
+_PHI_ID_HYPHEN_CHAIN_RE = re.compile(
+    r"(?<![\d.])\d+(?:[ \t]*-[ \t]*\d+){2,}(?!\d)(?!\.\d)"
+)
 _PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
 _PHI_EXTRA_DICOM_TAGS: frozenset[str] = frozenset({
     "RequestedProcedureID",
@@ -1290,6 +1315,9 @@ def _has_invalid_iso_timestamp(text: str) -> bool:
 def _mask_bounded_tech_dim_match(m: re.Match[str]) -> str:
     """Mask bounded, unit-qualified technical dimension lists while leaving IDs/cards intact."""
     raw = m.group(0)
+    prefix = m.string[: m.start()]
+    if _PHI_PRECEDING_DIGIT_RUN_RE.search(prefix) or _PHI_EXPLICIT_ID_CONTEXT_RE.search(prefix):
+        return raw
     nums_text = m.group("nums")
     unit = m.group("unit").casefold()
     bounds = _PHI_TECH_DIM_UNIT_MAX.get(unit)
@@ -1304,7 +1332,7 @@ def _mask_bounded_tech_dim_match(m: re.Match[str]) -> str:
         sep_kinds = {"," if "," in s else ("/" if "/" in s else "ws") for s in seps}
         if len(sep_kinds) != 1:
             return raw
-    max_int_digits = 4 if unit == "rpm" else 3
+    max_int_digits = len(str(int(hi_val)))
     values: list[float] = []
     for tok in tokens:
         if not _PHI_TECH_DIM_ITEM_RE.fullmatch(tok):
@@ -1427,6 +1455,11 @@ def _phi_code_for_text(text: str) -> str | None:
                 return "PHI_PHONE"
     if _PHI_ID_GROUPED_RE.search(masked) or _PHI_ID_GROUPED_RE.search(masked_folded):
         return "PHI_NATIONAL_ID"
+    for cand_hyphen in (masked, masked_folded):
+        for m in _PHI_ID_HYPHEN_CHAIN_RE.finditer(cand_hyphen):
+            chain_digits = "".join(ch for ch in m.group(0) if ch.isdigit())
+            if len(chain_digits) >= 9 and not _looks_like_compact_timestamp(chain_digits):
+                return "PHI_NATIONAL_ID"
     for m in _PHI_ID_RUN_RE.finditer(masked):
         if not _looks_like_compact_timestamp(m.group(0)):
             return "PHI_NATIONAL_ID"

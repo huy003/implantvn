@@ -87,7 +87,13 @@ from ivn.decision import Constraint, DecisionConfig, ImplantPlan, Objective, dec
 from ivn.decision.adapter import AdapterMeasurementConfig, build_candidate  # noqa: E402
 import ivn.frames as fr  # noqa: E402
 from ivn.frames import FrameError  # noqa: E402
+from ivn.geom.batch import BatchClearanceEvaluator  # noqa: E402
 from ivn.geom.dicom_io import Volume  # noqa: E402
+from ivn.geom.geometry import (  # noqa: E402
+    Implant,
+    _eval_covariant_clearance_with_cache,
+    clearance_to_structure,
+)
 from ivn.geom.grid import GeometryError, LabelMap  # noqa: E402
 from ivn.guide import DrillKitSpec, SleeveSpec  # noqa: E402
 from ivn.ios_close import IOSCloseParams, default_preset_path, load_preset  # noqa: E402
@@ -2338,3 +2344,329 @@ def test_audit_v2174r2_p3_1_bounded_unit_qualified_dimension_lists_pass_while_bl
         dumped = json.dumps(rep, ensure_ascii=False)
         for sec in secrets:
             assert sec not in dumped, (note, sec)
+
+
+# =============================================================================
+# 12. AUDIT_V2174R3 Surgical Closure (1 P1 · 2 P2 · 1 P3 across 9/9 SE(3) Poses)
+# =============================================================================
+
+
+def test_audit_v2174r3_p1_1_grouped_identifiers_and_id_card_contexts_blocked_with_units(
+    tmp_path: Path,
+) -> None:
+    """AUDIT_V2174R3 P1-1: Grouped identifiers and explicit ID/card contexts with trailing units fail closed with zero echo."""
+    blocked_notes = (
+        ("ID 98-12-78-34-56 mm", ("98", "56")),
+        ("Card 1111 2222 3333 4444 rpm", ("1111", "4444")),
+        ("98-12-78-34-56 mm", ("98", "56")),
+        ("98 - 12 - 78 - 34 - 56 mm", ("98", "56")),
+        ("98-12-78-34-56.0 mm", ("98", "56")),
+        ("12-34-56-78 90 mm", ("12", "90")),
+        ("98_12_78_34_56 mm", ("98", "56")),
+        ("98:12:78:34:56 mm", ("98", "56")),
+        ("98.12.78.34 56 mm", ("98", "56")),
+        ("12345678; 90 mm", ("12345678",)),
+        ("1111 2222 3333 4444 rpm", ("1111", "4444")),
+        ("1111-2222-3333-4444 rpm", ("1111", "4444")),
+        ("1111/2222/3333/4444 rpm", ("1111", "4444")),
+        ("Card 1111, 2222, 3333, 4444 rpm", ("1111", "4444")),
+        ("Card (backup) 1111, 2222, 3333, 4444 rpm", ("1111", "4444")),
+        ("ID 10, 20, 30, 40, 50 mm", ("40", "50")),
+        ("ID: 600, 800, 1000 um", ("600", "1000")),
+        ("Account 1000, 2000, 3000, 4000 rpm", ("1000", "4000")),
+        ("SSN 10, 20, 30, 40, 50 mm", ("40", "50")),
+        ("C\u0301ard 1111 2222 3333 4444 rpm", ("1111", "4444")),
+        ("ID 98\u201312\u201378\u201334\u201356 mm", ("98", "56")),
+    )
+    for idx, (note, secrets) in enumerate(blocked_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r3_p11_b_{idx}_c.json", tmp_path / f"r3_p11_b_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "INVALID_DATA", (note, rep)
+        assert rep["phi_detected"] is True, (note, rep)
+        assert rep["clinic_unlock_allowed"] is False, (note, rep)
+        dumped = json.dumps(rep, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped, (note, sec)
+
+        # Same payload placed in a JSON key must also fail closed with zero echo
+        cat_k, kit_k = _valid_commercial_bundle()
+        cat_k[note] = "clean"
+        ckp, kkp = tmp_path / f"r3_p11_bk_{idx}_c.json", tmp_path / f"r3_p11_bk_{idx}_k.json"
+        ckp.write_text(json.dumps(cat_k, ensure_ascii=False), encoding="utf-8")
+        kkp.write_text(json.dumps(kit_k, ensure_ascii=False), encoding="utf-8")
+        rep_k = validate_commercial_catalog_bundle(ckp, kkp)
+        assert rep_k["status"] == "INVALID_DATA", (note, rep_k)
+        assert rep_k["phi_detected"] is True, (note, rep_k)
+        assert rep_k["clinic_unlock_allowed"] is False, (note, rep_k)
+        dumped_k = json.dumps(rep_k, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped_k, (note, sec)
+
+    valid_notes = (
+        "Lengths 8, 10, 12, 14, 16 mm",
+        "3.25 3.75 4.25 4.75 mm",
+        "Speeds 800, 1000, 1200, 1500 rpm",
+        "Speeds 1000, 1500, 2000, 3000 rpm",
+        "Sleeve ID 5.0 mm; Lengths 8, 10, 12, 14, 16 mm",
+        "Item ID FIX-4010; Sizes 600, 800, 1000 um",
+    )
+    for idx, note in enumerate(valid_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r3_p11_ok_{idx}_c.json", tmp_path / f"r3_p11_ok_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "READY_FOR_L6", (note, rep)
+        assert rep["phi_detected"] is False, (note, rep)
+        assert rep["clinic_unlock_allowed"] is True, (note, rep)
+
+
+def test_audit_v2174r3_p3_1_declared_micrometre_inclusive_1000_um_limit(tmp_path: Path) -> None:
+    """AUDIT_V2174R3 P3-1: Inclusive 1000 um limit passes READY_FOR_L6 while >1000 um and ID contexts fail closed."""
+    valid_notes = (
+        "Sizes 600, 800, 999 um",
+        "Sizes 600, 800, 1000 um",
+        "Sizes 100, 250, 500, 750, 1000 um",
+        "Sizes 1000, 800, 600 um",
+        "Sizes 600, 800, 1000.0 um",
+        "Speeds 500, 1000, 2500, 5000 rpm",
+        "Angles 0, 90, 180, 270, 360 deg",
+    )
+    for idx, note in enumerate(valid_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r3_p31_ok_{idx}_c.json", tmp_path / f"r3_p31_ok_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "READY_FOR_L6", (note, rep)
+        assert rep["phi_detected"] is False, (note, rep)
+        assert rep["clinic_unlock_allowed"] is True, (note, rep)
+
+    blocked_notes = (
+        ("Sizes 600, 800, 1001 um", ("1001",)),
+        ("Sizes 600, 800, 1000.1 um", ("1000.1",)),
+        ("Sizes 1000, 2000, 3000 um", ("2000", "3000")),
+        ("Speeds 1000, 2000, 3000, 5001 rpm", ("5001",)),
+        ("Angles 0, 90, 180, 270, 361 deg", ("361",)),
+        ("ID 600, 800, 1000 um", ("600", "1000")),
+    )
+    for idx, (note, secrets) in enumerate(blocked_notes):
+        cat, kit = _valid_commercial_bundle()
+        cat["source_note"] = note
+        cp, kp = tmp_path / f"r3_p31_bad_{idx}_c.json", tmp_path / f"r3_p31_bad_{idx}_k.json"
+        cp.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        kp.write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+        rep = validate_commercial_catalog_bundle(cp, kp)
+        assert rep["status"] == "INVALID_DATA", (note, rep)
+        assert rep["phi_detected"] is True, (note, rep)
+        assert rep["clinic_unlock_allowed"] is False, (note, rep)
+        dumped = json.dumps(rep, ensure_ascii=False)
+        for sec in secrets:
+            assert sec not in dumped, (note, sec)
+
+
+def test_audit_v2174r3_p2_1_collision_and_presentation_invariant_at_yz2_025_and_boundaries_9_poses() -> None:
+    """AUDIT_V2174R3 P2-1: Grazing voxel collision & presentation are 9/9 pose-invariant at yz2=0.25, 0.05, 1e-12, 0."""
+    cat = CatalogItem("M", "X", "R", 4.0, 10.0, "standard", "P")
+    rules = [Constraint("no_col", "collision_canal", "==", False, source="fixture")]
+    cases = (
+        (
+            "yz2=0.25_exact_hit",
+            np.array([math.sqrt(0.75), 0.0, 0.5], dtype=np.float64),
+            np.array([-0.5, 0.0, math.sqrt(0.75)], dtype=np.float64),
+            2.05,
+            True,
+            0,
+        ),
+        (
+            "yz2=0.25_clear_ctrl",
+            np.array([math.sqrt(0.75), 0.0, 0.5], dtype=np.float64),
+            np.array([-0.5, 0.0, math.sqrt(0.75)], dtype=np.float64),
+            2.25,
+            False,
+            1,
+        ),
+        (
+            "yz2=0.05_blend_lo_hit",
+            np.array([math.sqrt(0.95), 0.0, math.sqrt(0.05)], dtype=np.float64),
+            np.array([-math.sqrt(0.05), 0.0, math.sqrt(0.95)], dtype=np.float64),
+            2.05,
+            True,
+            0,
+        ),
+        (
+            "yz2=1e-12_pole_hit",
+            np.array([math.sqrt(1.0 - 1e-12), 0.0, 1e-6], dtype=np.float64),
+            np.array([-1e-6, 0.0, math.sqrt(1.0 - 1e-12)], dtype=np.float64),
+            2.05,
+            True,
+            0,
+        ),
+        (
+            "yz2=0_pos_x_hit",
+            np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            2.05,
+            True,
+            0,
+        ),
+    )
+    center_loc = np.array([12.5, 12.5, 12.5], dtype=np.float64)
+    for label, a_loc, w_loc, offset_w, exp_col, exp_pres in cases:
+        a_loc = a_loc / float(np.linalg.norm(a_loc))
+        w_loc = w_loc / float(np.linalg.norm(w_loc))
+        e_loc = center_loc - 5.0 * a_loc - offset_w * w_loc
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = 0.25 * rot
+            aff[:3, 3] = trans
+            vol = _make_volume(aff)
+            mask = np.zeros(vol.data.shape, dtype=bool)
+            mask[50, 50, 50] = True
+            lm = LabelMap(mask, aff)
+            entry = tuple((rot @ e_loc + trans).tolist())
+            axis = tuple((rot @ a_loc).tolist())
+            apex = tuple((rot @ (e_loc + 10.0 * a_loc) + trans).tolist())
+            bl = tuple(rot[:, 1].tolist())
+
+            pc = plan_with_diagnostics(
+                _make_planner_input(
+                    vol=vol,
+                    platform_lps=entry,
+                    axis_lps=axis,
+                    bl_dir_lps=bl,
+                    catalog=(cat,),
+                    mandibular_canal=lm,
+                    surface_step_mm=0.25,
+                )
+            ).candidates[0]
+            ac = build_candidate(
+                "replay",
+                ImplantPlan.from_dict(pc.plan.to_dict()),
+                vol,
+                {"mandibular_canal": lm},
+                metric_names=("clearance_canal_mm", "collision_canal"),
+                config=AdapterMeasurementConfig(0.0, 1.0, bl, (0.0, 5.0, 10.0), surface_step_mm=0.25),
+            )
+            imp = Implant(entry, apex, 4.0)
+            r_dir = clearance_to_structure(
+                imp,
+                lm,
+                vol,
+                error_budget_mm=0.0,
+                structure_name="mandibular_canal",
+                surface_step_mm=0.25,
+                covariant=True,
+                exact_axis_lps=axis,
+                exact_length_mm=10.0,
+            )
+            ev = BatchClearanceEvaluator(lm, vol, ((0, 0, 0), (101, 101, 101)), structure_name="mandibular_canal")
+            r_cache = _eval_covariant_clearance_with_cache(
+                ev,
+                imp,
+                error_budget_mm=0.0,
+                surface_step_mm=0.25,
+                exact_axis_lps=axis,
+                exact_length_mm=10.0,
+            )
+            assert pc.metrics["clearance_canal_mm"] == pytest.approx(0.0, abs=1e-9), (label, pose_idx)
+            assert ac.metrics["clearance_canal_mm"] == pytest.approx(0.0, abs=1e-9), (label, pose_idx)
+            assert pc.metrics["collision_canal"] is exp_col, (label, pose_idx, pc.metrics)
+            assert ac.metrics["collision_canal"] is exp_col, (label, pose_idx, ac.metrics)
+            assert r_dir["collision"] is exp_col and r_cache["collision"] is exp_col, (label, pose_idx, r_dir, r_cache)
+            assert len(_decide_single(pc, rules, "clearance_canal_mm").presented) == exp_pres, (label, pose_idx)
+            assert len(_decide_single(ac, rules, "clearance_canal_mm").presented) == exp_pres, (label, pose_idx)
+
+
+def test_audit_v2174r3_p2_2_direct_and_cached_covariant_fov_analytic_extents_9_poses() -> None:
+    """AUDIT_V2174R3 P2-2: Analytic cylinder extents enforce consistent 9/9 FOV rejection before refinement clipping."""
+    pole_axis = np.array([math.sqrt(1.0 - 1e-12), 0.0, 1e-6], dtype=np.float64)
+    tilt_axis = np.array([math.sqrt(0.75), 0.0, 0.5], dtype=np.float64)
+
+    out_of_fov_cases = (
+        ("exact_p22_lo_y_-0.002", np.array([10.0, 1.998, 5.0], dtype=np.float64), pole_axis),
+        ("hi_y_+0.002_over", np.array([10.0, 23.002, 5.0], dtype=np.float64), pole_axis),
+        ("tilted_yz2_025_lo_z_-0.002", np.array([10.0, 10.0, 2.0 * math.sqrt(0.75) - 0.002], dtype=np.float64), tilt_axis),
+    )
+    for label, e_loc, a_loc in out_of_fov_cases:
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = 0.25 * rot
+            aff[:3, 3] = trans
+            vol = _make_volume(aff)
+            mask = np.zeros(vol.data.shape, dtype=bool)
+            mask[20, 20, 40] = True
+            lm = LabelMap(mask, aff)
+            entry = tuple((rot @ e_loc + trans).tolist())
+            axis = tuple((rot @ a_loc).tolist())
+            apex = tuple((rot @ (e_loc + 10.0 * a_loc) + trans).tolist())
+            imp = Implant(entry, apex, 4.0)
+            ev = BatchClearanceEvaluator(lm, vol, ((0, 0, 0), (101, 101, 101)), structure_name="mandibular_canal")
+            for exact_kw in (
+                {"exact_axis_lps": axis, "exact_length_mm": 10.0},
+                {"exact_axis_lps": None, "exact_length_mm": None},
+            ):
+                with pytest.raises(GeometryError, match="FOV"):
+                    clearance_to_structure(
+                        imp,
+                        lm,
+                        vol,
+                        error_budget_mm=0.0,
+                        structure_name="mandibular_canal",
+                        surface_step_mm=0.25,
+                        covariant=True,
+                        **exact_kw,
+                    )
+                with pytest.raises(GeometryError, match="FOV"):
+                    _eval_covariant_clearance_with_cache(
+                        ev,
+                        imp,
+                        error_budget_mm=0.0,
+                        surface_step_mm=0.25,
+                        **exact_kw,
+                    )
+
+    # Flush (min y == 0.0) and strictly-inside (min y == +0.002 mm) controls succeed consistently 9/9 poses
+    for label, y0, exp_val in (("flush_y_0.0", 2.0, 0.39), ("inside_y_+0.002", 2.002, 0.388)):
+        e_loc = np.array([10.0, y0, 5.0], dtype=np.float64)
+        for pose_idx, rot, trans in _se3_poses_1000mm():
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = 0.25 * rot
+            aff[:3, 3] = trans
+            vol = _make_volume(aff)
+            mask = np.zeros(vol.data.shape, dtype=bool)
+            mask[20, 20, 40] = True
+            lm = LabelMap(mask, aff)
+            entry = tuple((rot @ e_loc + trans).tolist())
+            axis = tuple((rot @ pole_axis).tolist())
+            apex = tuple((rot @ (e_loc + 10.0 * pole_axis) + trans).tolist())
+            imp = Implant(entry, apex, 4.0)
+            ev = BatchClearanceEvaluator(lm, vol, ((0, 0, 0), (101, 101, 101)), structure_name="mandibular_canal")
+            r_dir = clearance_to_structure(
+                imp,
+                lm,
+                vol,
+                error_budget_mm=0.0,
+                structure_name="mandibular_canal",
+                surface_step_mm=0.25,
+                covariant=True,
+                exact_axis_lps=axis,
+                exact_length_mm=10.0,
+            )
+            r_cache = _eval_covariant_clearance_with_cache(
+                ev,
+                imp,
+                error_budget_mm=0.0,
+                surface_step_mm=0.25,
+                exact_axis_lps=axis,
+                exact_length_mm=10.0,
+            )
+            assert r_dir["value_mm"] == pytest.approx(exp_val, abs=1e-9), (label, pose_idx, r_dir)
+            assert r_cache["value_mm"] == pytest.approx(exp_val, abs=1e-9), (label, pose_idx, r_cache)
+            assert r_dir["collision"] is False and r_cache["collision"] is False, (label, pose_idx)
