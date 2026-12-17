@@ -7,11 +7,12 @@ from __future__ import annotations
 import ast
 import collections
 from copy import deepcopy
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
 import sys
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -140,6 +141,24 @@ def _random_se3(seed: int, t_norm: float = 1000.0) -> Tuple[np.ndarray, np.ndarr
 
 def _apply_se3_pts(rot: np.ndarray, trans: np.ndarray, pts: np.ndarray) -> np.ndarray:
     return pts @ rot.T + trans[None, :]
+
+
+def _exact_signed_volume_mm3(v: np.ndarray, f: np.ndarray) -> float:
+    """Exact rational signed volume of the binary float64 mesh ``(v, f)``."""
+    pts = [(Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2]))) for r in v]
+    p0 = pts[0]
+    rel = [(p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]) for p in pts]
+    acc = Fraction(0)
+    for row in f:
+        a = rel[int(row[0])]
+        b = rel[int(row[1])]
+        c = rel[int(row[2])]
+        acc += (
+            a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+        )
+    return float(acc / 6)
 
 
 def _apply_se3_polyline(
@@ -715,7 +734,9 @@ def test_05_16x_se3_1000mm_invariance_ulp_boundary_and_permutation_invariance() 
     # 16x SE(3) 1000 mm rigid transforms (including unwelded STL soup on alternating poses!)
     for trial in range(16):
         rot, trans = _random_se3(16000 + trial, t_norm=1000.0)
-        v_t = _apply_se3_pts(rot, trans, v_base)
+        v_t_idx = _apply_se3_pts(rot, trans, v_base)
+        vol_oracle = _exact_signed_volume_mm3(v_t_idx, f_base)
+        v_t = v_t_idx
         f_t = f_base
         if trial % 2 == 1:
             v_t, f_t = _stl_soup(v_t, f_t)
@@ -737,7 +758,10 @@ def test_05_16x_se3_1000mm_invariance_ulp_boundary_and_permutation_invariance() 
         assert abs(qc_t.min_mental_emergence_clearance_mm - qc0.min_mental_emergence_clearance_mm) < 1e-11  # type: ignore[operator]
         assert abs(qc_t.posterior_palatal_overextension_mm - qc0.posterior_palatal_overextension_mm) < 1e-11  # type: ignore[operator]
         assert abs(qc_t.guide_surface_area_mm2 - qc0.guide_surface_area_mm2) < 1e-11  # type: ignore[operator]
-        assert abs(qc_t.guide_volume_mm3 - qc0.guide_volume_mm3) < 1e-11  # type: ignore[operator]
+        # Compare volume against exact signed volume of the transformed float64 input vertices
+        # (separating float64 vertex-transform ULP roundoff at ||t||=1000 from solver error).
+        assert abs(qc_t.guide_volume_mm3 - vol_oracle) < 1e-11  # type: ignore[operator]
+        assert abs(vol_oracle - qc0.guide_volume_mm3) < 1e-10  # type: ignore[operator]
         assert frenum_palatal_extension_diagnostics([qc_t])["status"] == "PASS"
 
     # Genuine 1e-4 mm violations beyond exact boundary MUST FAIL!
@@ -1702,3 +1726,298 @@ def test_14_p2_1_to_p2_4_and_p3_1_to_p3_2_regressions() -> None:
     assert diag_alias["failure_reasons"] is not diag_alias["blocking_reasons"]
     diag_alias["failure_reasons"].append("MUTATED")
     assert diag_alias["blocking_reasons"] == ["FLANGE_EDGE_TOO_THIN"]
+
+
+# =============================================================================
+# 13. Audit V2160R Regressions (R3): P0-1 Sliver Interior, P2-1 Edge Contact, P2-2 Volume Oracle
+# =============================================================================
+
+
+def _independent_exact_point_triangle_dist(p: np.ndarray, tri: np.ndarray) -> float:
+    """Independent exact rational oracle for point-to-triangle distance on binary float64 inputs."""
+    px = (Fraction(float(p[0])), Fraction(float(p[1])), Fraction(float(p[2])))
+    a = (Fraction(float(tri[0, 0])), Fraction(float(tri[0, 1])), Fraction(float(tri[0, 2])))
+    b = (Fraction(float(tri[1, 0])), Fraction(float(tri[1, 1])), Fraction(float(tri[1, 2])))
+    c = (Fraction(float(tri[2, 0])), Fraction(float(tri[2, 1])), Fraction(float(tri[2, 2])))
+
+    def _sub(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Tuple[Fraction, Fraction, Fraction]:
+        return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+
+    def _dot(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Fraction:
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    def _cross(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Tuple[Fraction, Fraction, Fraction]:
+        return (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+
+    ab = _sub(b, a)
+    ac = _sub(c, a)
+    ap = _sub(px, a)
+    n = _cross(ab, ac)
+    n_sq = _dot(n, n)
+    if n_sq > 0:
+        s1 = _dot(n, _cross(ap, ac))
+        s2 = _dot(n, _cross(ab, ap))
+        s0 = n_sq - s1 - s2
+        if s0 >= 0 and s1 >= 0 and s2 >= 0:
+            h = _dot(ap, n)
+            return math.sqrt(float((h * h) / n_sq))
+
+    best: Optional[Fraction] = None
+    for u, v in ((a, b), (b, c), (c, a)):
+        uv = _sub(v, u)
+        up = _sub(px, u)
+        uv_sq = _dot(uv, uv)
+        if uv_sq == 0:
+            d_sq = _dot(up, up)
+        else:
+            proj = _dot(up, uv)
+            if proj <= 0:
+                d_sq = _dot(up, up)
+            elif proj >= uv_sq:
+                vp = _sub(px, v)
+                d_sq = _dot(vp, vp)
+            else:
+                cr = _cross(up, uv)
+                d_sq = _dot(cr, cr) / uv_sq
+        if best is None or d_sq < best:
+            best = d_sq
+    assert best is not None
+    return math.sqrt(float(best))
+
+
+def test_15_r3_p0_1_sliver_interior_projection_regression() -> None:
+    """AUDIT_V2160R P0-1: Interior projection on rotated slivers must NEVER produce false PASS
+    (covers L=100 across all seeds 21600-21631 AND L=1e9 seed 21611, zero-length & extended polylines,
+    plus exterior-projection non-underestimate and extreme sliver winding-number accuracy).
+    """
+    f_tet = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+
+    # (a) Exact audit fixtures: (L=100, seed=21602) and (L=1e9, seed=21611), zero-length AND extended polylines.
+    for length_mm, seed, abs_tol in ((100.0, 21602, 1e-12), (1e9, 21611, 1e-7)):
+        h = length_mm * 1e-8
+        req = 0.05 * h
+        v_raw = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [length_mm, 0.0, 0.0],
+                [0.51234567 * length_mm, h, 0.0],
+                [0.39 * length_mm, 0.25 * h, 0.12 * length_mm],
+            ],
+            dtype=np.float64,
+        )
+        p_raw = np.array([0.45 * length_mm, 0.34 * h, -0.01 * h], dtype=np.float64)
+        rot, trans = _random_se3(seed, t_norm=1000.0)
+        verts = _apply_se3_pts(rot, trans, v_raw)
+        x0 = rot @ p_raw + trans
+        x_ext = rot @ (p_raw - np.array([0.0, 0.0, 1.0], dtype=np.float64)) + trans
+        oracle_dist = _independent_exact_point_triangle_dist(x0, verts[f_tet[0]])
+        thr = FrenumPalatalThresholds(0.0, req, 0.0, 1.5, 12.0)
+
+        for label, p_end in (("ZERO", x0), ("EXT", x_ext)):
+            rel = [
+                AnatomicalReliefPolylineSpec(
+                    f"MNT-{label}",
+                    "mental_nerve_emergence",
+                    (tuple(float(v) for v in x0), tuple(float(v) for v in p_end)),
+                    req,
+                )
+            ]
+            qc = evaluate_frenum_palatal_extension_qc(
+                verts,
+                f_tet,
+                relief_structures=rel,
+                vibrating_line=None,
+                flange_edge_thickness_mm=2.0,
+                flange_extension_depth_mm=5.0,
+                thresholds=thr,
+                case_id=f"P0R3-{seed}-{label}",
+            )
+            diag = frenum_palatal_extension_diagnostics([qc])
+            assert qc.mesh_topology_valid is True
+            assert qc.min_mental_emergence_clearance_mm == pytest.approx(oracle_dist, abs=abs_tol)
+            assert qc.status == "FAIL" and qc.passed is False
+            assert qc.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+            assert diag["status"] == "FAIL" and diag["passed"] is False
+
+    # (b) Full 32-seed sweep (21600..21631) on L=100 mm fixture -> 0/32 false passes (both zero-length & extended!).
+    l_100 = 100.0
+    h_100 = l_100 * 1e-8
+    req_100 = 0.05 * h_100
+    v_100 = np.array(
+        [[0.0, 0.0, 0.0], [l_100, 0.0, 0.0], [0.51234567 * l_100, h_100, 0.0], [0.39 * l_100, 0.25 * h_100, 0.12 * l_100]],
+        dtype=np.float64,
+    )
+    p_100 = np.array([0.45 * l_100, 0.34 * h_100, -0.01 * h_100], dtype=np.float64)
+    thr_100 = FrenumPalatalThresholds(0.0, req_100, 0.0, 1.5, 12.0)
+
+    for seed in range(21600, 21632):
+        rot, trans = _random_se3(seed, t_norm=1000.0)
+        verts = _apply_se3_pts(rot, trans, v_100)
+        x0 = rot @ p_100 + trans
+        x_ext = rot @ (p_100 - np.array([0.0, 0.0, 1.0], dtype=np.float64)) + trans
+        oracle = _independent_exact_point_triangle_dist(x0, verts[f_tet[0]])
+        for p_end in (x0, x_ext):
+            rel = [
+                AnatomicalReliefPolylineSpec(
+                    "MNT-SWEEP",
+                    "mental_nerve_emergence",
+                    (tuple(float(v) for v in x0), tuple(float(v) for v in p_end)),
+                    req_100,
+                )
+            ]
+            qc = evaluate_frenum_palatal_extension_qc(
+                verts,
+                f_tet,
+                relief_structures=rel,
+                vibrating_line=None,
+                flange_edge_thickness_mm=2.0,
+                flange_extension_depth_mm=5.0,
+                thresholds=thr_100,
+                case_id=f"SWEEP-{seed}",
+            )
+            assert qc.mesh_topology_valid is True
+            assert qc.status == "FAIL" and qc.passed is False
+            assert qc.failure_reasons == ("MENTAL_EMERGENCE_IMPINGEMENT_VIOLATION",)
+            assert qc.min_mental_emergence_clearance_mm == pytest.approx(oracle, abs=1e-11)
+
+    # (c) Exterior coplanar projection on sliver MUST NOT underestimate (edge distance preserved!),
+    # and buried interior point just inside extreme L=1e9 sliver MUST return exact 0.0 mm (no winding flip!).
+    rot_c, trans_c = _random_se3(21640, t_norm=1000.0)
+    tri_sliver = _apply_se3_pts(rot_c, trans_c, v_100[:3])
+    p_coplanar_out = rot_c @ np.array([0.5 * l_100, -5.0, 0.0], dtype=np.float64) + trans_c
+    d_ext_sq = float(fpe_mod._point_to_triangles_dist_sq(p_coplanar_out, tri_sliver[None, :, :])[0])
+    assert math.sqrt(d_ext_sq) == pytest.approx(5.0, abs=1e-11)
+
+    l_ext = 1e9
+    h_ext = l_ext * 1e-11
+    v_ext = np.array(
+        [[0.0, 0.0, 0.0], [l_ext, 0.0, 0.0], [0.51234567 * l_ext, h_ext, 0.0], [0.39 * l_ext, 0.25 * h_ext, 0.12 * l_ext]],
+        dtype=np.float64,
+    )
+    rot_w, trans_w = _random_se3(22002, t_norm=1000.0)
+    verts_w = _apply_se3_pts(rot_w, trans_w, v_ext)
+    p_in_w = rot_w @ np.array([0.45 * l_ext, 0.34 * h_ext, +0.01 * h_ext], dtype=np.float64) + trans_w
+    p_out_w = rot_w @ np.array([0.45 * l_ext, 0.34 * h_ext, -0.01 * h_ext], dtype=np.float64) + trans_w
+    thr_w = FrenumPalatalThresholds(0.0, 5e-4, 0.0, 1.5, 12.0)
+    qc_in_w = evaluate_frenum_palatal_extension_qc(
+        verts_w,
+        f_tet,
+        relief_structures=[AnatomicalReliefPolylineSpec("W-IN", "mental_nerve_emergence", (tuple(float(v) for v in p_in_w), tuple(float(v) for v in p_in_w)), 5e-4)],
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=5.0,
+        thresholds=thr_w,
+    )
+    qc_out_w = evaluate_frenum_palatal_extension_qc(
+        verts_w,
+        f_tet,
+        relief_structures=[AnatomicalReliefPolylineSpec("W-OUT", "mental_nerve_emergence", (tuple(float(v) for v in p_out_w), tuple(float(v) for v in p_out_w)), 5e-4)],
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=5.0,
+        thresholds=thr_w,
+    )
+    assert qc_in_w.status == "FAIL" and qc_in_w.min_mental_emergence_clearance_mm == 0.0
+    assert qc_out_w.status == "FAIL" and qc_out_w.min_mental_emergence_clearance_mm == pytest.approx(1e-4, rel=1e-3)
+
+
+def test_16_r3_p2_1_edge_to_edge_contact_and_p2_2_volume_oracle_regression() -> None:
+    """AUDIT_V2160R P2-1 & P2-2: Multi-component interior edge-to-edge contact MUST fail closed
+    (+0.001 mm passes, -0.001 mm fails), and test_05 seed 16007 volume matches transformed-input oracle.
+    """
+    thr = _base_thresholds()
+    f_tet = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int64)
+    f_pair = np.vstack([f_tet, f_tet + 4])
+    v1 = np.array([[-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -1.0, -3.0], [0.0, 1.0, -3.0]], dtype=np.float64)
+    v2 = np.array([[0.0, -2.0, 0.0], [0.0, 2.0, 0.0], [-1.0, 0.0, 3.0], [1.0, 0.0, 3.0]], dtype=np.float64)
+
+    # (a) Exact P2-1 fixture: dz=0.0 touches at (0,0,0) interior edge-to-edge -> FAIL (raw, SE3 1000mm, STL soup).
+    v_touch = np.vstack([v1, v2])
+    v_touch_soup, f_touch_soup = _stl_soup(v_touch, f_pair)
+    rot_e, trans_e = _random_se3(21701, t_norm=1000.0)
+    for vi, fi in (
+        (v_touch, f_pair),
+        (v_touch_soup, f_touch_soup),
+        (_apply_se3_pts(rot_e, trans_e, v_touch), f_pair),
+    ):
+        qc_touch = evaluate_frenum_palatal_extension_qc(
+            vi, fi, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+        diag_touch = frenum_palatal_extension_diagnostics([qc_touch])
+        assert qc_touch.mesh_topology_valid is False
+        assert qc_touch.guide_volume_mm3 is None
+        assert qc_touch.status == "FAIL" and qc_touch.passed is False
+        assert qc_touch.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+        assert diag_touch["status"] == "FAIL" and diag_touch["passed"] is False
+
+    # (b) +0.001 mm separation PASSES with volume 10.0; -0.001 mm penetration FAILS (both raw and SE3 1000mm).
+    v_sep = np.vstack([v1, v2 + np.array([0.0, 0.0, 0.001], dtype=np.float64)])
+    for vi in (v_sep, _apply_se3_pts(rot_e, trans_e, v_sep)):
+        qc_sep = evaluate_frenum_palatal_extension_qc(
+            vi, f_pair, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+        assert qc_sep.mesh_topology_valid is True and qc_sep.status == "PASS"
+        assert qc_sep.guide_volume_mm3 == pytest.approx(10.0, abs=1e-11)
+        assert frenum_palatal_extension_diagnostics([qc_sep])["status"] == "PASS"
+
+    v_pen = np.vstack([v1, v2 + np.array([0.0, 0.0, -0.001], dtype=np.float64)])
+    for vi in (v_pen, _apply_se3_pts(rot_e, trans_e, v_pen)):
+        qc_pen = evaluate_frenum_palatal_extension_qc(
+            vi, f_pair, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=2.0, flange_extension_depth_mm=8.0, thresholds=thr
+        )
+        assert qc_pen.mesh_topology_valid is False and qc_pen.status == "FAIL"
+        assert qc_pen.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # (c) Adversarial edge contacts: near-parallel (1e-7 rad) edge crossing & ridge-across-face (no vertex contact).
+    ang = 1e-7
+    v2_np = np.array([[-2.0, -2.0 * ang, 0.0], [2.0, 2.0 * ang, 0.0], [0.0, -1.0, 3.0], [0.0, 1.0, 3.0]], dtype=np.float64)
+    c_np = v2_np.mean(axis=0)
+    f2_np = f_tet.copy()
+    if np.einsum("ij,ij->i", v2_np[f2_np[:, 0]] - c_np, np.cross(v2_np[f2_np[:, 1]] - c_np, v2_np[f2_np[:, 2]] - c_np)).sum() < 0.0:
+        f2_np = f2_np[:, [0, 2, 1]]
+    qc_np = evaluate_frenum_palatal_extension_qc(
+        np.vstack([v1, v2_np]),
+        np.vstack([f_tet, f2_np + 4]),
+        relief_structures=(),
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+    assert qc_np.mesh_topology_valid is False and qc_np.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    v_box, f_box = _closed_box_mesh(-1.0, 1.0, -1.0, 1.0, -2.0, 0.0)
+    v_ridge = np.array([[-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -1.0, 3.0], [0.0, 1.0, 3.0]], dtype=np.float64)
+    c_r = v_ridge.mean(axis=0)
+    f_ridge = f_tet.copy()
+    if np.einsum("ij,ij->i", v_ridge[f_ridge[:, 0]] - c_r, np.cross(v_ridge[f_ridge[:, 1]] - c_r, v_ridge[f_ridge[:, 2]] - c_r)).sum() < 0.0:
+        f_ridge = f_ridge[:, [0, 2, 1]]
+    qc_ridge = evaluate_frenum_palatal_extension_qc(
+        np.vstack([v_box, v_ridge]),
+        np.vstack([f_box, f_ridge + len(v_box)]),
+        relief_structures=(),
+        vibrating_line=None,
+        flange_edge_thickness_mm=2.0,
+        flange_extension_depth_mm=8.0,
+        thresholds=thr,
+    )
+    assert qc_ridge.mesh_topology_valid is False and qc_ridge.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # (d) P2-2: Explicit seed 16007 transformed-input volume oracle check (indexed & unwelded STL soup).
+    v_05, f_05 = _closed_box_mesh(-12.0, 12.0, -10.0, 0.0, 0.0, 6.0)
+    rot_07, trans_07 = _random_se3(16007, t_norm=1000.0)
+    v_07 = _apply_se3_pts(rot_07, trans_07, v_05)
+    vol_07_oracle = _exact_signed_volume_mm3(v_07, f_05)
+    v_07_soup, f_07_soup = _stl_soup(v_07, f_05)
+    for vi, fi in ((v_07, f_05), (v_07_soup, f_07_soup)):
+        qc_07 = evaluate_frenum_palatal_extension_qc(
+            vi, fi, relief_structures=(), vibrating_line=None, flange_edge_thickness_mm=1.5, flange_extension_depth_mm=10.0, thresholds=thr
+        )
+        assert qc_07.status == "PASS" and qc_07.passed is True and qc_07.failure_reasons == ()
+        assert abs(qc_07.guide_volume_mm3 - vol_07_oracle) < 1e-11  # type: ignore[operator]
+        assert abs(vol_07_oracle - 1440.0) < 1e-10
+        assert frenum_palatal_extension_diagnostics([qc_07])["status"] == "PASS"

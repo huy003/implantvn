@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 from dataclasses import dataclass, fields as _dc_fields
+from decimal import Decimal, localcontext
+from fractions import Fraction
 import math
 import unicodedata
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
@@ -74,6 +76,10 @@ _FSUM = math.fsum
 _LOG = math.log
 _LOG1P = math.log1p
 _PI = math.pi
+_ATAN2 = math.atan2
+_DECIMAL = Decimal
+_LOCALCONTEXT = localcontext
+_FRACTION = Fraction
 _SELF_INTERSECTIONS = self_intersections
 _TRIANGLE_BVH_CLS = TriangleBVH
 
@@ -1205,7 +1211,7 @@ def _validate_and_weld_closed_guide_mesh(
         return False, None, None, None, None, None
 
     # Reject nested concentric outward shells (volume double-counting) and inter-component
-    # vertex-to-face/edge kissing (non-manifold contact without shared vertices).
+    # vertex-to-face/edge or edge-to-edge kissing (non-manifold contact without shared vertices).
     if n_comp > 1:
         comp_tris = [v_topo[fc] for fc in comp_face_lists]
         comp_tlo = [tr.min(axis=1) for tr in comp_tris]
@@ -1213,6 +1219,23 @@ def _validate_and_weld_closed_guide_mesh(
         comp_lo = [tlo.min(axis=0) for tlo in comp_tlo]
         comp_hi = [thi.max(axis=0) for thi in comp_thi]
         kiss_tol_sq = weld_tol * weld_tol
+        sweep_pad = 2.0 * weld_tol
+
+        comp_e0: List[np.ndarray] = []
+        comp_e1: List[np.ndarray] = []
+        comp_elo: List[np.ndarray] = []
+        comp_ehi: List[np.ndarray] = []
+        for fc in comp_face_lists:
+            e_all = np.concatenate((fc[:, [0, 1]], fc[:, [1, 2]], fc[:, [2, 0]]), axis=0)
+            eu = np.minimum(e_all[:, 0], e_all[:, 1])
+            ev = np.maximum(e_all[:, 0], e_all[:, 1])
+            ekeys = np.unique(eu * n_topo + ev)
+            e0_pts = v_topo[ekeys // n_topo]
+            e1_pts = v_topo[ekeys % n_topo]
+            comp_e0.append(e0_pts)
+            comp_e1.append(e1_pts)
+            comp_elo.append(np.minimum(e0_pts, e1_pts))
+            comp_ehi.append(np.maximum(e0_pts, e1_pts))
 
         for cid in range(n_comp):
             lo_c, hi_c = comp_lo[cid], comp_hi[cid]
@@ -1221,28 +1244,84 @@ def _validate_and_weld_closed_guide_mesh(
                 if oid == cid:
                     continue
                 lo_o, hi_o = comp_lo[oid], comp_hi[oid]
-                if bool(np.any(lo_c > hi_o + weld_tol) or np.any(lo_o > hi_c + weld_tol)):
+                if bool(np.any(lo_c > hi_o + sweep_pad) or np.any(lo_o > hi_c + sweep_pad)):
                     continue
 
-                # 1. Inter-component vertex-to-face/edge kissing check (distance <= weld_tol).
-                in_o = np.all((pts_c >= lo_o - weld_tol) & (pts_c <= hi_o + weld_tol), axis=1)
+                # 1. Nested concentric outward shell check (winding number > 0.5).
+                p_rep = pts_c[0]
+                if bool(np.all((p_rep >= lo_o - sweep_pad) & (p_rep <= hi_o + sweep_pad))):
+                    if _generalized_winding_number(p_rep, comp_tris[oid]) > 0.5:
+                        return False, None, None, None, None, None
+
+                # 2. Inter-component vertex-to-face/edge kissing check (distance <= weld_tol).
+                in_o = np.all((pts_c >= lo_o - sweep_pad) & (pts_c <= hi_o + sweep_pad), axis=1)
                 if bool(np.any(in_o)):
                     tlo_o = comp_tlo[oid]
                     thi_o = comp_thi[oid]
                     tri_o = comp_tris[oid]
                     for pt in pts_c[in_o]:
                         cand = np.flatnonzero(
-                            np.all((pt[None, :] >= tlo_o - weld_tol) & (pt[None, :] <= thi_o + weld_tol), axis=1)
+                            np.all((pt[None, :] >= tlo_o - sweep_pad) & (pt[None, :] <= thi_o + sweep_pad), axis=1)
                         )
                         if cand.size > 0:
                             if float(np.min(_point_to_triangles_dist_sq(pt, tri_o[cand]))) <= kiss_tol_sq:
                                 return False, None, None, None, None, None
 
-                # 2. Nested concentric outward shell check (winding number > 0.5).
-                p_rep = pts_c[0]
-                if bool(np.all((p_rep >= lo_o - weld_tol) & (p_rep <= hi_o + weld_tol))):
-                    if _generalized_winding_number(p_rep, comp_tris[oid]) > 0.5:
-                        return False, None, None, None, None, None
+                # 3. Inter-component edge-to-edge interior/endpoint contact check (distance <= weld_tol).
+                if cid < oid:
+                    ec_mask = np.all(
+                        (comp_elo[cid] <= hi_o[None, :] + sweep_pad)
+                        & (comp_ehi[cid] >= lo_o[None, :] - sweep_pad),
+                        axis=1,
+                    )
+                    if bool(np.any(ec_mask)):
+                        eo_mask = np.all(
+                            (comp_elo[oid] <= hi_c[None, :] + sweep_pad)
+                            & (comp_ehi[oid] >= lo_c[None, :] - sweep_pad),
+                            axis=1,
+                        )
+                        if bool(np.any(eo_mask)):
+                            a0, a1 = comp_e0[cid][ec_mask], comp_e1[cid][ec_mask]
+                            alo, ahi = comp_elo[cid][ec_mask], comp_ehi[cid][ec_mask]
+                            b0, b1 = comp_e0[oid][eo_mask], comp_e1[oid][eo_mask]
+                            blo, bhi = comp_elo[oid][eo_mask], comp_ehi[oid][eo_mask]
+                            if len(a0) > len(b0):
+                                a0, a1, alo, ahi, b0, b1, blo, bhi = b0, b1, blo, bhi, a0, a1, alo, ahi
+                            ax = int(np.argmax(np.ptp(blo, axis=0)))
+                            order_b = np.argsort(blo[:, ax], kind="mergesort")
+                            b0 = b0[order_b]
+                            b1 = b1[order_b]
+                            blo = blo[order_b]
+                            bhi = bhi[order_b]
+                            blo_ax = blo[:, ax]
+                            max_len_b = float(np.max(bhi[:, ax] - blo_ax))
+                            for e_idx in range(len(a0)):
+                                plo = alo[e_idx]
+                                phi = ahi[e_idx]
+                                i_lo = int(np.searchsorted(blo_ax, plo[ax] - sweep_pad - max_len_b, side="left"))
+                                i_hi = int(np.searchsorted(blo_ax, phi[ax] + sweep_pad, side="right"))
+                                if i_lo >= i_hi:
+                                    continue
+                                sub_lo = blo[i_lo:i_hi]
+                                sub_hi = bhi[i_lo:i_hi]
+                                cand_e = np.flatnonzero(
+                                    np.all(
+                                        (plo[None, :] <= sub_hi + sweep_pad)
+                                        & (phi[None, :] >= sub_lo - sweep_pad),
+                                        axis=1,
+                                    )
+                                )
+                                if cand_e.size > 0:
+                                    idx_b = i_lo + cand_e
+                                    if (
+                                        float(
+                                            np.min(
+                                                _segment_to_segments_dist_sq(a0[e_idx], a1[e_idx], b0[idx_b], b1[idx_b])
+                                            )
+                                        )
+                                        <= kiss_tol_sq
+                                    ):
+                                        return False, None, None, None, None, None
 
     # Recenter welded mesh once more on unique welded vertices so centroid is independent of
     # duplicate vertex multiplicity (e.g. STL soup vs indexed mesh -> bit-identical centering!).
@@ -1263,14 +1342,137 @@ def _validate_and_weld_closed_guide_mesh(
 # =============================================================================
 
 
+def _exact_point_to_segment_dist_sq_frac(
+    p: Tuple[Fraction, Fraction, Fraction],
+    a: Tuple[Fraction, Fraction, Fraction],
+    b: Tuple[Fraction, Fraction, Fraction],
+) -> Fraction:
+    """Exact rational squared Euclidean distance from point ``p`` to segment ``[a, b]``."""
+    ab0 = b[0] - a[0]
+    ab1 = b[1] - a[1]
+    ab2 = b[2] - a[2]
+    ap0 = p[0] - a[0]
+    ap1 = p[1] - a[1]
+    ap2 = p[2] - a[2]
+    ab_sq = ab0 * ab0 + ab1 * ab1 + ab2 * ab2
+    if ab_sq == 0:
+        return ap0 * ap0 + ap1 * ap1 + ap2 * ap2
+    proj = ap0 * ab0 + ap1 * ab1 + ap2 * ab2
+    if proj <= 0:
+        return ap0 * ap0 + ap1 * ap1 + ap2 * ap2
+    if proj >= ab_sq:
+        bp0 = p[0] - b[0]
+        bp1 = p[1] - b[1]
+        bp2 = p[2] - b[2]
+        return bp0 * bp0 + bp1 * bp1 + bp2 * bp2
+    cx = ap1 * ab2 - ap2 * ab1
+    cy = ap2 * ab0 - ap0 * ab2
+    cz = ap0 * ab1 - ap1 * ab0
+    return (cx * cx + cy * cy + cz * cz) / ab_sq
+
+
+def _exact_point_to_triangle_dist_sq(p_arr: np.ndarray, tri_arr: np.ndarray) -> float:
+    """Exact rational squared Euclidean distance from binary float64 point ``p_arr`` to triangle ``tri_arr``."""
+    p = (_FRACTION(float(p_arr[0])), _FRACTION(float(p_arr[1])), _FRACTION(float(p_arr[2])))
+    a = (_FRACTION(float(tri_arr[0, 0])), _FRACTION(float(tri_arr[0, 1])), _FRACTION(float(tri_arr[0, 2])))
+    b = (_FRACTION(float(tri_arr[1, 0])), _FRACTION(float(tri_arr[1, 1])), _FRACTION(float(tri_arr[1, 2])))
+    c = (_FRACTION(float(tri_arr[2, 0])), _FRACTION(float(tri_arr[2, 1])), _FRACTION(float(tri_arr[2, 2])))
+
+    ab = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    ac = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+    n = (
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    )
+    n_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2]
+    if n_sq > 0:
+        ap = (p[0] - a[0], p[1] - a[1], p[2] - a[2])
+        # Exact barycentric numerators of the orthogonal plane projection (s0 + s1 + s2 == n_sq):
+        # s1 = n . (ap x ac), s2 = n . (ab x ap), s0 = n_sq - s1 - s2.
+        c1x = ap[1] * ac[2] - ap[2] * ac[1]
+        c1y = ap[2] * ac[0] - ap[0] * ac[2]
+        c1z = ap[0] * ac[1] - ap[1] * ac[0]
+        s1 = n[0] * c1x + n[1] * c1y + n[2] * c1z
+
+        c2x = ab[1] * ap[2] - ab[2] * ap[1]
+        c2y = ab[2] * ap[0] - ab[0] * ap[2]
+        c2z = ab[0] * ap[1] - ab[1] * ap[0]
+        s2 = n[0] * c2x + n[1] * c2y + n[2] * c2z
+
+        s0 = n_sq - s1 - s2
+        if s0 >= 0 and s1 >= 0 and s2 >= 0:
+            h_dot = ap[0] * n[0] + ap[1] * n[1] + ap[2] * n[2]
+            return float((h_dot * h_dot) / n_sq)
+
+    d_ab = _exact_point_to_segment_dist_sq_frac(p, a, b)
+    d_bc = _exact_point_to_segment_dist_sq_frac(p, b, c)
+    d_ca = _exact_point_to_segment_dist_sq_frac(p, c, a)
+    best = d_ab if d_ab <= d_bc else d_bc
+    if d_ca < best:
+        best = d_ca
+    return float(best)
+
+
+def _exact_segment_to_segment_dist_sq(
+    p0_arr: np.ndarray,
+    p1_arr: np.ndarray,
+    q0_arr: np.ndarray,
+    q1_arr: np.ndarray,
+) -> float:
+    """Exact rational squared Euclidean distance between segments ``[p0_arr, p1_arr]`` and ``[q0_arr, q1_arr]``."""
+    p0 = (_FRACTION(float(p0_arr[0])), _FRACTION(float(p0_arr[1])), _FRACTION(float(p0_arr[2])))
+    p1 = (_FRACTION(float(p1_arr[0])), _FRACTION(float(p1_arr[1])), _FRACTION(float(p1_arr[2])))
+    q0 = (_FRACTION(float(q0_arr[0])), _FRACTION(float(q0_arr[1])), _FRACTION(float(q0_arr[2])))
+    q1 = (_FRACTION(float(q1_arr[0])), _FRACTION(float(q1_arr[1])), _FRACTION(float(q1_arr[2])))
+
+    d1 = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+    d2 = (q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2])
+    r = (p0[0] - q0[0], p0[1] - q0[1], p0[2] - q0[2])
+
+    a = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2]
+    e = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2]
+    b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2]
+    c = d1[0] * r[0] + d1[1] * r[1] + d1[2] * r[2]
+    f = d2[0] * r[0] + d2[1] * r[1] + d2[2] * r[2]
+    denom = a * e - b * b
+
+    if denom > 0:
+        s_num = b * f - c * e
+        t_num = a * f - b * c
+        if 0 <= s_num <= denom and 0 <= t_num <= denom:
+            wx = d1[1] * d2[2] - d1[2] * d2[1]
+            wy = d1[2] * d2[0] - d1[0] * d2[2]
+            wz = d1[0] * d2[1] - d1[1] * d2[0]
+            rw = r[0] * wx + r[1] * wy + r[2] * wz
+            return float((rw * rw) / denom)
+
+    d_p0 = _exact_point_to_segment_dist_sq_frac(p0, q0, q1)
+    d_p1 = _exact_point_to_segment_dist_sq_frac(p1, q0, q1)
+    d_q0 = _exact_point_to_segment_dist_sq_frac(q0, p0, p1)
+    d_q1 = _exact_point_to_segment_dist_sq_frac(q1, p0, p1)
+    best = d_p0
+    if d_p1 < best:
+        best = d_p1
+    if d_q0 < best:
+        best = d_q0
+    if d_q1 < best:
+        best = d_q1
+    return float(best)
+
+
 def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
     """Exact vectorized squared Euclidean distance from point ``p`` to triangles ``tri``.
 
-    Always computes exact clamped squared distances to all 3 edges (covering all 3 vertices)
-    and combines via ``np.minimum`` with the feasible interior orthogonal projection (strict
-    convex combination ``v_f >= 0, w_f >= 0, v_f + w_f <= 1``). This eliminates sliver-triangle
-    catastrophic cancellation overestimates AND prevents infeasible underestimates.
+    Always computes clamped squared distances to all 3 edges (covering all 3 vertices), uses a
+    certified float64 inside-face predicate plus perpendicular plane distance ``(ap . n)^2 / |n|^2``
+    for well-conditioned faces, and falls back to exact rational (``fractions.Fraction``) arithmetic
+    for any ill-conditioned sliver face, near-boundary projection, near-plane cancellation, or
+    near-roundoff edge distance.
     """
+    if len(tri) == 0:
+        return np.empty(0, dtype=np.float64)
+
     a = tri[:, 0, :]
     b = tri[:, 1, :]
     c = tri[:, 2, :]
@@ -1279,7 +1481,7 @@ def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
     ca = a - c
     ac = c - a
 
-    # Exact squared distance to all 3 edges (and vertices via clamping to [0, 1]).
+    # Exact clamped squared distance to all 3 edges (and vertices via clamping to [0, 1]).
     ap = p[None, :] - a
     ab_sq = np.einsum("ij,ij->i", ab, ab)
     t_ab = np.where(
@@ -1310,38 +1512,53 @@ def _point_to_triangles_dist_sq(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
     d_ca = cp - ca * t_ca[:, None]
     edge_min_sq = np.minimum(edge_min_sq, np.maximum(0.0, np.einsum("ij,ij->i", d_ca, d_ca)))
 
-    # Interior orthogonal projection via plane-projected cross-product barycentric coords.
-    # Evaluating ||ap - v_f*ab - w_f*ac||^2 on strictly feasible convex weights guarantees
-    # a true in-triangle witness (no infeasible underestimates), while np.minimum with
-    # edge_min_sq mathematically prevents sliver cancellation overestimates.
+    # Certified float64 inside-face predicate + perpendicular distance with exact rational fallback.
+    ap_sq = np.einsum("ij,ij->i", ap, ap)
+    bp_sq = np.einsum("ij,ij->i", bp, bp)
+    cp_sq = np.einsum("ij,ij->i", cp, cp)
+    e_max_sq = np.maximum(np.maximum(ab_sq, bc_sq), ca_sq)
+    p_scale_sq = np.maximum(e_max_sq, np.maximum(np.maximum(ap_sq, bp_sq), cp_sq))
+
     n = np.cross(ab, ac)
     n_sq = np.einsum("ij,ij->i", n, n)
-    n_norm = np.sqrt(np.maximum(0.0, n_sq))
-    safe_n = np.isfinite(n_norm) & (n_norm > 0.0)
-    safe_n_val = np.where(safe_n, n_norm, 1.0)
-    n_unit = np.where(safe_n[:, None], n / safe_n_val[:, None], 0.0)
-
-    h_plane = np.einsum("ij,ij->i", ap, n_unit)
-    ap_plane = ap - h_plane[:, None] * n_unit
-    v_f = np.where(safe_n, np.einsum("ij,ij->i", np.cross(ap_plane, ac), n_unit) / safe_n_val, -1.0)
-    w_f = np.where(safe_n, np.einsum("ij,ij->i", np.cross(ab, ap_plane), n_unit) / safe_n_val, -1.0)
-
-    valid_face = (
-        safe_n
-        & np.isfinite(v_f)
-        & np.isfinite(w_f)
-        & (v_f >= 0.0)
-        & (w_f >= 0.0)
-        & (v_f + w_f <= 1.0)
+    ab_ac_prod = ab_sq * ca_sq
+    e_max_sq_sq = e_max_sq * e_max_sq
+    n_ok = (
+        np.isfinite(n_sq)
+        & np.isfinite(ab_ac_prod)
+        & np.isfinite(e_max_sq_sq)
+        & (n_sq > 0.0)
+        & (n_sq > 1e-4 * ab_ac_prod)
+        & (n_sq > 1e-4 * e_max_sq_sq)
     )
-    if np.any(valid_face):
-        vf_s = np.where(valid_face, v_f, 0.0)
-        wf_s = np.where(valid_face, w_f, 0.0)
-        diff_face = ap - ab * vf_s[:, None] - ac * wf_s[:, None]
-        face_dist_sq = np.maximum(0.0, np.einsum("ij,ij->i", diff_face, diff_face))
-        edge_min_sq = np.where(valid_face, np.minimum(edge_min_sq, face_dist_sq), edge_min_sq)
 
-    return edge_min_sq
+    s1 = np.einsum("ij,ij->i", n, np.cross(ap, ac))
+    s2 = np.einsum("ij,ij->i", n, np.cross(ab, ap))
+    s0 = n_sq - s1 - s2
+    s_tol = 1e-10 * e_max_sq * p_scale_sq
+    s_fin = np.isfinite(s0) & np.isfinite(s1) & np.isfinite(s2) & np.isfinite(s_tol)
+
+    def_in = n_ok & s_fin & (s0 > s_tol) & (s1 > s_tol) & (s2 > s_tol)
+    def_out = n_ok & s_fin & ((s0 < -s_tol) | (s1 < -s_tol) | (s2 < -s_tol))
+
+    h_dot = np.einsum("ij,ij->i", ap, n)
+    h_tol = 1e-7 * e_max_sq * np.sqrt(np.maximum(0.0, p_scale_sq))
+    uncertain_plane = def_in & ((~np.isfinite(h_dot)) | (~np.isfinite(h_tol)) | (np.abs(h_dot) <= h_tol))
+    uncertain_side = (~n_ok) | (~def_in & ~def_out)
+    uncertain_edge = (~np.isfinite(edge_min_sq)) | (edge_min_sq <= 1e-16 * p_scale_sq)
+
+    safe_in = def_in & (~uncertain_plane)
+    out_sq = edge_min_sq.copy()
+    if np.any(safe_in):
+        face_dist_sq = np.maximum(0.0, (h_dot * h_dot) / np.where(safe_in, n_sq, 1.0))
+        out_sq = np.where(safe_in, np.minimum(out_sq, face_dist_sq), out_sq)
+
+    need_exact = uncertain_side | uncertain_plane | uncertain_edge
+    if np.any(need_exact):
+        for idx in np.flatnonzero(need_exact).tolist():
+            out_sq[idx] = _exact_point_to_triangle_dist_sq(p, tri[idx])
+
+    return out_sq
 
 
 def _segment_to_segments_dist_sq(
@@ -1351,6 +1568,9 @@ def _segment_to_segments_dist_sq(
     q1: np.ndarray,
 ) -> np.ndarray:
     """Exact vectorized squared Euclidean distance from segment ``[p0, p1]`` to segments ``[q0, q1]``."""
+    if len(q0) == 0:
+        return np.empty(0, dtype=np.float64)
+
     d1 = p1 - p0
     d2 = q1 - q0
     r = p0[None, :] - q0
@@ -1398,25 +1618,83 @@ def _segment_to_segments_dist_sq(
         diff_q1 = (r - d2) + s1[:, None] * d1[None, :]
         best_sq = np.minimum(best_sq, np.maximum(0.0, np.einsum("ij,ij->i", diff_q1, diff_q1)))
 
+    # Exact rational fallback for near-parallel, near-contact, or non-finite segment pairs.
+    r_sq = np.einsum("ij,ij->i", r, r)
+    seg_scale_sq = np.maximum(np.maximum(a, e), r_sq)
+    need_exact = (
+        (~np.isfinite(best_sq))
+        | (~np.isfinite(denom))
+        | (best_sq <= 1e-16 * seg_scale_sq)
+        | ((a > 0.0) & e_pos & (denom <= 1e-8 * a * e))
+    )
+    if np.any(need_exact):
+        for idx in np.flatnonzero(need_exact).tolist():
+            best_sq[idx] = _exact_segment_to_segment_dist_sq(p0, p1, q0[idx], q1[idx])
+
     return best_sq
 
 
+def _exact_solid_angle_decimal(p_arr: np.ndarray, tri_arr: np.ndarray) -> float:
+    """High-precision Van Oosterom & Strackee solid angle for near-face / sliver triangles."""
+    with _LOCALCONTEXT() as ctx:
+        ctx.prec = 100
+        px = _DECIMAL(float(p_arr[0]))
+        py = _DECIMAL(float(p_arr[1]))
+        pz = _DECIMAL(float(p_arr[2]))
+        ra = (_DECIMAL(float(tri_arr[0, 0])) - px, _DECIMAL(float(tri_arr[0, 1])) - py, _DECIMAL(float(tri_arr[0, 2])) - pz)
+        rb = (_DECIMAL(float(tri_arr[1, 0])) - px, _DECIMAL(float(tri_arr[1, 1])) - py, _DECIMAL(float(tri_arr[1, 2])) - pz)
+        rc = (_DECIMAL(float(tri_arr[2, 0])) - px, _DECIMAL(float(tri_arr[2, 1])) - py, _DECIMAL(float(tri_arr[2, 2])) - pz)
+
+        la = (ra[0] * ra[0] + ra[1] * ra[1] + ra[2] * ra[2]).sqrt()
+        lb = (rb[0] * rb[0] + rb[1] * rb[1] + rb[2] * rb[2]).sqrt()
+        lc = (rc[0] * rc[0] + rc[1] * rc[1] + rc[2] * rc[2]).sqrt()
+        if la == 0 or lb == 0 or lc == 0:
+            return 0.0
+
+        cx = rb[1] * rc[2] - rb[2] * rc[1]
+        cy = rb[2] * rc[0] - rb[0] * rc[2]
+        cz = rb[0] * rc[1] - rb[1] * rc[0]
+        num = ra[0] * cx + ra[1] * cy + ra[2] * cz
+
+        ab = ra[0] * rb[0] + ra[1] * rb[1] + ra[2] * rb[2]
+        bc = rb[0] * rc[0] + rb[1] * rc[1] + rb[2] * rc[2]
+        ca = rc[0] * ra[0] + rc[1] * ra[1] + rc[2] * ra[2]
+        den = la * lb * lc + ab * lc + bc * la + ca * lb
+
+        if num == 0 and den == 0:
+            return 0.0
+        scale = abs(num) if abs(num) >= abs(den) else abs(den)
+        if scale == 0:
+            return 0.0
+        return 2.0 * _ATAN2(float(num / scale), float(den / scale))
+
+
 def _generalized_winding_number(p: np.ndarray, tri: np.ndarray) -> float:
-    """Exact SE(3)-invariant Van Oosterom & Strackee (1983) solid-angle winding number."""
+    """Exact SE(3)-invariant Van Oosterom & Strackee (1983) solid-angle winding number.
+
+    Uses a 100-digit ``Decimal`` fallback whenever a triangle's solid-angle denominator
+    approaches zero or goes negative (e.g. near-face queries on extreme slivers), preventing
+    catastrophic ``atan2`` branch-cut sign flips.
+    """
     ra = tri[:, 0, :] - p[None, :]
     rb = tri[:, 1, :] - p[None, :]
     rc = tri[:, 2, :] - p[None, :]
     la = np.linalg.norm(ra, axis=1)
     lb = np.linalg.norm(rb, axis=1)
     lc = np.linalg.norm(rc, axis=1)
+    l_prod = la * lb * lc
     num = np.einsum("ij,ij->i", ra, np.cross(rb, rc))
     den = (
-        la * lb * lc
+        l_prod
         + np.einsum("ij,ij->i", ra, rb) * lc
         + np.einsum("ij,ij->i", rb, rc) * la
         + np.einsum("ij,ij->i", rc, ra) * lb
     )
     omega = 2.0 * np.arctan2(num, den)
+    need_exact = (~np.isfinite(num)) | (~np.isfinite(den)) | (~np.isfinite(l_prod)) | (den <= 1e-4 * l_prod)
+    if np.any(need_exact):
+        for idx in np.flatnonzero(need_exact).tolist():
+            omega[idx] = _exact_solid_angle_decimal(p, tri[idx])
     return _safe_fsum(omega.tolist(), "winding_number") / (4.0 * _PI)
 
 
@@ -1441,6 +1719,7 @@ def _polyline_to_closed_mesh_distance(
     if best_dist == 0.0:
         return 0.0
 
+    coord_scale = math.sqrt(max(0.0, r_max_sq))
     n_pts = len(pts_rel)
     for idx in range(n_pts - 1):
         p0 = pts_rel[idx]
@@ -1457,7 +1736,7 @@ def _polyline_to_closed_mesh_distance(
         shi = np.maximum(p0, p1)
         dx = np.maximum(0.0, np.maximum(slo[None, :] - thi, tlo - shi[None, :]))
         aabb_dist_sq = np.einsum("ij,ij->i", dx, dx)
-        pad_ub = best_dist + 1e-9 * max(1.0, best_dist)
+        pad_ub = best_dist + 1e-9 * max(1.0, best_dist, coord_scale)
         cand = np.flatnonzero(aabb_dist_sq <= pad_ub * pad_ub)
         if cand.size == 0:
             continue
