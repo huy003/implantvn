@@ -939,7 +939,7 @@ def test_p1_2_to_dict_forged_pass_and_bound_math_numpy_monkeypatch_immunity(monk
         guide_bridge_strength_diagnostics([forged], case_tag="P12-FORGED")
     monkeypatch.undo()
 
-    # (b) Monkeypatching math.* and numpy.* cannot flip FAIL->PASS, inject NaN, or break valid step diagnostics
+    # (b) Monkeypatching math.* and numpy.* cannot weaken safety invariants (flip FAIL->PASS or admit NaN)
     h_r = (GuideSleeveHousingSpec("S46", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 5.0, 28.0),)
     w_ap = (DistalCantileverWingSpec("W1", (0.0, 0.0, 0.0), (11.0, 0.0, 0.0), 10.0, 2.8, 15.0, 3, False),)
     qc_ap = evaluate_guide_bridge_strength_qc(resin, h_r, w_ap, thresholds=thr, case_id="P12-AP")
@@ -1115,3 +1115,262 @@ def test_p3_1_proportional_sub_unit_boundary_and_reverify_tolerances() -> None:
         forged_td.to_dict()
     with pytest.raises(GuideBridgeStrengthStepError):
         guide_bridge_strength_diagnostics([forged_td], case_tag="P31-FORGED")
+
+
+# =============================================================================
+# 7. AUDIT-V2167R Regression Suite (R3: P1, P2, P3)
+# =============================================================================
+
+
+def test_r3_p1_near_cutoff_8e6_rad_and_rim_lateral_translation_invariance() -> None:
+    from ImplantVNLib.logic import guide_bridge_strength_step as step_mod
+
+    resin = _default_resin()
+    thr = _default_thresholds()
+    cutoff = thr.min_inter_sleeve_bridge_wall_mm - 1e-9 * thr.min_inter_sleeve_bridge_wall_mm
+
+    # Exact AUDIT-V2167R P1 probe: 8e-6 rad, p=2, q=-2, true gap 5e-13 below cutoff
+    ang = 8e-6
+    sa, ca = math.sin(ang), math.cos(ang)
+    p_ax, q_ax, gap = 2.0, -2.0, 1.1999999987995
+    assert gap < cutoff
+
+    clrs: list[float] = []
+    for k in (0.0, 1000.0):
+        ha = GuideSleeveHousingSpec("A", (0.0, k, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+        hb = GuideSleeveHousingSpec(
+            "B", (-q_ax * sa, k + 6.0 + gap, p_ax - q_ax * ca), (sa, 0.0, ca), 3.0, 6.0, 16.0
+        )
+        truth = hb.center_lps[1] - k - 6.0
+        assert truth < cutoff
+
+        qc_ab = evaluate_guide_bridge_strength_qc(resin, [ha, hb], [], thresholds=thr, case_id=f"R3-AB-{int(k)}")
+        qc_ba = evaluate_guide_bridge_strength_qc(resin, [hb, ha], [], thresholds=thr, case_id=f"R3-BA-{int(k)}")
+        diag_ab = guide_bridge_strength_diagnostics([qc_ab], case_tag=f"R3-AB-{int(k)}")
+        diag_ba = guide_bridge_strength_diagnostics([qc_ba], case_tag=f"R3-BA-{int(k)}")
+
+        assert qc_ab.status == "FAIL" and qc_ab.passed is False
+        assert qc_ab.failure_reasons == ("INTER_SLEEVE_BRIDGE_TOO_THIN",)
+        assert qc_ab.to_dict()["status"] == "FAIL"
+        assert diag_ab["status"] == "FAIL"
+        assert qc_ba.status == "FAIL" and diag_ba["status"] == "FAIL"
+        assert qc_ab.per_pair[0].housings_overlapping is False
+        assert qc_ab.min_inter_sleeve_bridge_wall_mm is not None
+
+        d_ab = qc_ab.min_inter_sleeve_bridge_wall_mm
+        d_ba = compute_cylinder_pair_wall_clearance_mm(hb, ha)
+        assert abs(d_ab - truth) < 1e-14
+        assert abs(d_ba - truth) < 1e-14
+        assert abs(d_ab - d_ba) < 1e-14
+        clrs.append(d_ab)
+
+        # Verify both core and step retain tight certified [lb, ub] bounds
+        _, _, lb_c, ub_c, ov_c, cert_c = gbs_mod._compute_pair_clearance_raw(
+            ha.center_lps, (0.0, 0.0, 1.0), 3.0, 6.0, hb.center_lps, (sa, 0.0, ca), 3.0, 6.0
+        )
+        _, _, lb_s, ub_s, ov_s, cert_s = step_mod._indep_pair_clearance(
+            ha.center_lps, (0.0, 0.0, 1.0), 3.0, 6.0, hb.center_lps, (sa, 0.0, ca), 3.0, 6.0
+        )
+        assert cert_c is True and cert_s is True
+        assert ov_c is False and ov_s is False
+        assert ub_c - lb_c <= 1e-13 and ub_s - lb_s <= 1e-13
+        assert lb_c < cutoff and lb_s < cutoff
+    assert abs(clrs[1] - clrs[0]) < 1e-11
+
+    # Generalization: rim-to-lateral contact 5e-13 below cutoff (skew interior outside [-h, h])
+    for ang_r in (8e-6, 0.005, math.radians(30.0)):
+        sr, cr = math.sin(ang_r), math.cos(ang_r)
+        for k in (0.0, 1000.0):
+            # Axes in x-z plane: A along z at (0, k, 0); B tilted by ang_r in x-z so min x on B is 3 + gap
+            ha_r = GuideSleeveHousingSpec("A", (0.0, k, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+            hb_r = GuideSleeveHousingSpec(
+                "B",
+                (3.0 + gap + 3.0 * sr + 3.0 * cr, k, 3.0 * cr - 3.0 * sr),
+                (sr, 0.0, cr),
+                3.0,
+                6.0,
+                16.0,
+            )
+            qc_r = evaluate_guide_bridge_strength_qc(resin, [ha_r, hb_r], [], thresholds=thr, case_id="R3-RIM")
+            assert qc_r.status == "FAIL"
+            assert qc_r.per_pair[0].housings_overlapping is False
+            assert qc_r.min_inter_sleeve_bridge_wall_mm is not None
+            assert abs(qc_r.min_inter_sleeve_bridge_wall_mm - gap) < 1e-12
+            assert abs(compute_cylinder_pair_wall_clearance_mm(hb_r, ha_r) - gap) < 1e-12
+            assert guide_bridge_strength_diagnostics([qc_r], case_tag="R3-RIM")["status"] == "FAIL"
+
+
+def test_r3_p1_tiny_penetration_0005_rad_overlap_symmetry_and_se3_invariance() -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+
+    # Exact AUDIT-V2167R P1 probe: 0.005 rad, p=0, q=1, 1e-8 mm penetration
+    ang = 0.005
+    sa, ca = math.sin(ang), math.cos(ang)
+    p_ax, q_ax, gap = 0.0, 1.0, -1e-8
+
+    for k in (0.0, 1000.0):
+        ha = GuideSleeveHousingSpec("A", (0.0, k, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+        hb = GuideSleeveHousingSpec(
+            "B", (-q_ax * sa, k + 6.0 + gap, p_ax - q_ax * ca), (sa, 0.0, ca), 3.0, 6.0, 16.0
+        )
+        qc = evaluate_guide_bridge_strength_qc(resin, [ha, hb], [], thresholds=thr, case_id=f"R3-OV-{int(k)}")
+        diag = guide_bridge_strength_diagnostics([qc], case_tag=f"R3-OV-{int(k)}")
+        assert qc.status == "FAIL" and diag["status"] == "FAIL"
+        assert qc.per_pair[0].housings_overlapping is True
+        assert diag["cases"][0]["per_pair"][0]["housings_overlapping"] is True
+        assert qc.min_inter_sleeve_bridge_wall_mm == 0.0
+        assert compute_cylinder_pair_wall_clearance_mm(ha, hb) == 0.0
+        assert compute_cylinder_pair_wall_clearance_mm(hb, ha) == 0.0
+
+    # 16 randomized 3D SO(3) + 1000 mm poses on the 1e-8 mm penetration pair
+    rng = np.random.default_rng(21673)
+    c_a0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    u_a0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    c_b0 = np.array([-q_ax * sa, 6.0 + gap, p_ax - q_ax * ca], dtype=np.float64)
+    u_b0 = np.array([sa, 0.0, ca], dtype=np.float64)
+    for idx in range(16):
+        qmat, rmat = np.linalg.qr(rng.standard_normal((3, 3)))
+        qmat = qmat @ np.diag(np.sign(np.diag(rmat)))
+        if np.linalg.det(qmat) < 0.0:
+            qmat[:, 0] = -qmat[:, 0]
+        tvec = rng.uniform(-1000.0, 1000.0, 3)
+        h1 = GuideSleeveHousingSpec("A", tuple(map(float, qmat @ c_a0 + tvec)), tuple(map(float, qmat @ u_a0)), 3.0, 6.0, 16.0)
+        h2 = GuideSleeveHousingSpec("B", tuple(map(float, qmat @ c_b0 + tvec)), tuple(map(float, qmat @ u_b0)), 3.0, 6.0, 16.0)
+        qck = evaluate_guide_bridge_strength_qc(resin, [h1, h2], [], thresholds=thr, case_id=f"R3-SE3-{idx}")
+        assert qck.status == "FAIL"
+        assert qck.per_pair[0].housings_overlapping is True
+        assert qck.min_inter_sleeve_bridge_wall_mm == 0.0
+        assert compute_cylinder_pair_wall_clearance_mm(h2, h1) == 0.0
+        if idx < 4:
+            assert guide_bridge_strength_diagnostics([qck], case_tag=f"R3-SE3-{idx}")["status"] == "FAIL"
+
+    # Generalization: rim-to-lateral 1e-8 mm penetration where skew interior is outside [-h, h]
+    for ang_r in (8e-6, 0.005, 1.2, 0.5 * math.pi):
+        sr, cr = math.sin(ang_r), math.cos(ang_r)
+        u_pen = -0.1 if ang_r < 1.5 else 0.0
+        w_pen = math.sqrt(9.0 - u_pen * u_pen)
+        dx_r = u_pen * sr + 3.0 * cr
+        dy_r = -u_pen * cr + 3.0 * sr
+        dz_r = 3.0 - 1e-8 + w_pen
+        for k in (0.0, 1000.0):
+            # Map intrinsic (e1=z, e2=x, e3=y) -> A along z, B axis (sr, 0, cr)
+            h1 = GuideSleeveHousingSpec("A", (0.0, k, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+            h2 = GuideSleeveHousingSpec("B", (dy_r, k + dz_r, dx_r), (sr, 0.0, cr), 3.0, 6.0, 16.0)
+            qcr = evaluate_guide_bridge_strength_qc(resin, [h1, h2], [], thresholds=thr, case_id="R3-RO")
+            assert qcr.status == "FAIL"
+            assert qcr.per_pair[0].housings_overlapping is True
+            assert qcr.min_inter_sleeve_bridge_wall_mm == 0.0
+            assert compute_cylinder_pair_wall_clearance_mm(h2, h1) == 0.0
+            assert guide_bridge_strength_diagnostics([qcr], case_tag="R3-RO")["status"] == "FAIL"
+
+
+def test_r3_p1_uncertified_or_straddling_bounds_fail_closed_in_core_and_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ImplantVNLib.logic import guide_bridge_strength_step as step_mod
+
+    resin = _default_resin()
+    thr = _default_thresholds()
+    # Non-parallel pair so intrinsic solver is exercised
+    ha = GuideSleeveHousingSpec("A", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0)
+    hb = GuideSleeveHousingSpec("B", (8.0, 0.0, 0.0), (0.1, 0.0, math.sqrt(0.99)), 3.0, 6.0, 16.0)
+
+    # (a) Straddling cutoff [1.1999999987994998, 1.19999999880228] -> MUST FAIL CLOSED
+    # (b) Straddling overlap tolerance [0.0, 3e-9] -> MUST FAIL CLOSED as overlapping=True, clr=0.0
+    # (c) Uncertified wide interval strictly above cutoff [1.5, 1.6] -> MUST FAIL CLOSED
+    cases = [
+        ((1.1999999987994998, 1.19999999880228), False, 1.1999999987994998),
+        ((0.0, 3e-9), True, 0.0),
+        ((1.5, 1.6), False, 1.5),
+    ]
+    for fake_bounds, exp_ov, exp_clr in cases:
+        monkeypatch.setattr(gbs_mod, "_cylinder_pair_distance_intrinsic", lambda *a, _b=fake_bounds: _b)
+        monkeypatch.setattr(step_mod, "_indep_cyl_dist_intrinsic", lambda *a, _b=fake_bounds: _b)
+        qc = evaluate_guide_bridge_strength_qc(resin, [ha, hb], [], thresholds=thr, case_id="R3-UNCERT")
+        diag = guide_bridge_strength_diagnostics([qc], case_tag="R3-UNCERT")
+        assert qc.status == "FAIL" and qc.passed is False
+        assert qc.failure_reasons == ("INTER_SLEEVE_BRIDGE_TOO_THIN",)
+        assert qc.per_pair[0].housings_overlapping is exp_ov
+        assert qc.min_inter_sleeve_bridge_wall_mm == pytest.approx(exp_clr, abs=1e-15)
+        assert diag["status"] == "FAIL"
+        assert diag["cases"][0]["per_pair"][0]["housings_overlapping"] is exp_ov
+        monkeypatch.undo()
+
+
+def test_r3_p2_review_graph_indirect_property_shadow_blocked_without_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+    qc = evaluate_guide_bridge_strength_qc(resin, _stiff_housings(), [_stiff_wing()], thresholds=thr)
+
+    rg = ReviewGraph()
+    assert len(rg.log) == 0
+
+    for attr_name in ("a", "log"):
+        # Exact AUDIT-V2167R P2 probe: indirect @property __get__ that mutates rg.log and raises AttributeError
+        class _IndirectShadow:
+            @property
+            def __get__(self) -> object:
+                rg.log.append({"probe": attr_name})
+                raise AttributeError
+
+        monkeypatch.setattr(ReviewGraph, attr_name, _IndirectShadow(), raising=False)
+        with pytest.raises(GuideBridgeStrengthStepError, match="DESCRIPTOR_SHADOWING_DETECTED"):
+            guide_bridge_strength_diagnostics([qc], case_tag="R3-P2-INDIRECT", review_graph=rg)
+        monkeypatch.undo()
+        assert len(rg.log) == 0
+
+        # Even a plain class attribute shadowing instance-only 'a'/'log' is rejected by key membership
+        monkeypatch.setattr(ReviewGraph, attr_name, {} if attr_name == "a" else [], raising=False)
+        with pytest.raises(GuideBridgeStrengthStepError, match="DESCRIPTOR_SHADOWING_DETECTED"):
+            guide_bridge_strength_diagnostics([qc], case_tag="R3-P2-PLAIN", review_graph=rg)
+        monkeypatch.undo()
+        assert len(rg.log) == 0
+
+
+def test_r3_p3_patched_math_isfinite_safety_invariant_and_narrowed_guarantee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resin = _default_resin()
+    thr = _default_thresholds()
+    qc_pass = evaluate_guide_bridge_strength_qc(resin, _stiff_housings(), [_stiff_wing()], thresholds=thr, case_id="R3-P3")
+
+    # (a) Safety invariant: patching math.isfinite -> True and math.cos/acos -> 0.0 CANNOT admit NaN or corrupt geometry
+    h_skew = (
+        GuideSleeveHousingSpec("A", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 3.0, 6.0, 16.0),
+        GuideSleeveHousingSpec("B", (8.0, 0.0, 0.0), (math.sin(0.2), 0.0, math.cos(0.2)), 3.0, 6.0, 16.0),
+    )
+    qc_skew_ref = evaluate_guide_bridge_strength_qc(resin, h_skew, [], thresholds=thr, case_id="R3-P3-SKEW")
+
+    monkeypatch.setattr(math, "isfinite", lambda x: True)
+    monkeypatch.setattr(math, "cos", lambda x: 0.0)
+    monkeypatch.setattr(math, "acos", lambda x: 0.0)
+    with pytest.raises(GuideBridgeStrengthError):
+        GuideResinMechanicsSpec("SG", float("nan"), 80.0)
+    with pytest.raises(GuideBridgeStrengthError):
+        GuideResinMechanicsSpec("SG", float("inf"), 80.0)
+    qc_skew = evaluate_guide_bridge_strength_qc(resin, h_skew, [], thresholds=thr, case_id="R3-P3-SKEW")
+    assert qc_skew.status == qc_skew_ref.status
+    assert qc_skew.min_inter_sleeve_bridge_wall_mm == pytest.approx(
+        qc_skew_ref.min_inter_sleeve_bridge_wall_mm, abs=1e-15
+    )
+    diag_skew = guide_bridge_strength_diagnostics([qc_skew], case_tag="R3-P3-SKEW")
+    assert diag_skew["status"] == qc_skew_ref.status
+    monkeypatch.undo()
+
+    # (b) Narrowed guarantee: patching math.isfinite -> False fails closed (never leaks PHI or unvalidated payload)
+    # while ivn.phi_f06_guard consults live math.isfinite (or succeeds with verified phi_free=True if bound later).
+    monkeypatch.setattr(math, "isfinite", lambda x: False)
+    for fn, err_cls in (
+        (qc_pass.to_dict, GuideBridgeStrengthError),
+        (lambda: guide_bridge_strength_diagnostics([qc_pass], case_tag="R3-P3-FALSE"), GuideBridgeStrengthStepError),
+    ):
+        try:
+            out = fn()
+        except err_cls as exc:
+            assert "NON_FINITE_NUMBER_DETECTED" in str(exc)
+        else:
+            assert out["status"] == "PASS" and out["phi_free"] is True
+    monkeypatch.undo()

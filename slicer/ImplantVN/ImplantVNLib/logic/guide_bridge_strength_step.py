@@ -3,18 +3,25 @@ inter-sleeve resin bridge wall strength & distal free-end cantilever wing
 flexural deflection QC.
 
 RESEARCH ONLY — NOT FOR CLINICAL USE.
-- Pure-Python, strictly read-only, tamper-proof, monkeypatch-proof, PHI-free,
+- Pure-Python, strictly read-only, tamper-proof, PHI-free,
   ``allow_nan=False`` JSON diagnostics.
 - Explicitly sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
   ``requires_doctor_confirmation=True``, ``phi_free=True``, and
   ``mechanical_test_verified=False``.
 - NEVER mutates ``review_graph``.
 - Reuses canonical zero-echo PHI / DICOM / Vietnamese / F06 guards directly
-  from ``ivn.phi_f06_guard`` (bound at import time; zero duplicated regexes).
+  from ``ivn.phi_f06_guard`` (zero duplicated regexes). Module-load bindings
+  protect fail-closed safety invariants against post-import monkeypatching
+  (forging ``PASS`` or admitting ``NaN``/``Inf``/PHI); note that the shared
+  ``ivn.phi_f06_guard.validate_clean_nested_payload`` guard still consults
+  ``math.isfinite`` at call time, so patching ``math.isfinite`` to ``False``
+  fails closed on payload serialization (availability only).
 - Independently recomputes every 3D cylinder-to-cylinder bridge wall clearance
-  and Euler-Bernoulli cantilever beam metric from validated raw dataclass
-  ``__dict__`` snapshots, defeating monkeypatched ``.validate()`` or core
-  helpers, and rejects NFC/NFD/NFKC duplicate case/site/wing identifiers.
+  (retaining certified primal-dual ``[lb, ub]`` bounds and failing closed on
+  ambiguous contact or threshold intervals) and Euler-Bernoulli cantilever beam
+  metric from validated raw dataclass ``__dict__`` snapshots, defeating
+  monkeypatched ``.validate()`` or core helpers, and rejects NFC/NFD/NFKC
+  duplicate case/site/wing identifiers.
 """
 from __future__ import annotations
 
@@ -52,20 +59,27 @@ __all__ = [
     "guide_bridge_strength_diagnostics",
 ]
 
-# Private module-load bindings immune to post-import monkeypatching.
+# Private module-load bindings protecting fail-closed safety invariants against
+# post-import monkeypatching (shared ivn.phi_f06_guard payload checks still
+# consult math.isfinite at call time and fail closed if patched to False).
 _JSON_DUMPS = _json_mod.dumps
 _ISFINITE = _math_mod.isfinite
 _HYPOT = _math_mod.hypot
 _SQRT = _math_mod.sqrt
 _SIN = _math_mod.sin
+_COS = _math_mod.cos
+_ACOS = _math_mod.acos
 _ATAN2 = _math_mod.atan2
 _DEGREES = _math_mod.degrees
-_HALF_PI = 0.5 * _math_mod.pi
+_PI = _math_mod.pi
+_HALF_PI = 0.5 * _PI
 _UNICODEDATA_NORMALIZE = _unicodedata_mod.normalize
 _NP_ARRAY = _np_mod.array
 _NP_DOT = _np_mod.dot
 _NP_CROSS = _np_mod.cross
 _NP_FLOAT64 = _np_mod.float64
+_RG_ORIG_DICT_DESC = type.__getattribute__(_REVIEW_GRAPH_CLS, "__dict__").get("__dict__")
+_RG_DICT_DESC_TYPE = type(_RG_ORIG_DICT_DESC)
 
 _VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
@@ -100,6 +114,7 @@ _MAX_DIAG_PAYLOAD_NODES: int = 64 + _MAX_CASES * _MAX_CASE_NODES
 
 _BOUNDARY_REL_TOL: float = 1e-9
 _REVERIFY_REL_TOL: float = 1e-11
+_CERT_REL_TOL: float = 1e-12
 _PARALLEL_SIN_TOL: float = 1e-15
 _CYL_OVERLAP_TOL_MM: float = 1e-13
 
@@ -424,7 +439,10 @@ def _spg_step(
     return best_u, best_l, best_q, (gx, gy, gz)
 
 
-def _indep_cyl_dist_intrinsic(
+def _indep_dual_phi(
+    nx: float,
+    ny: float,
+    nz: float,
     r_a: float,
     h_a: float,
     r_b: float,
@@ -435,41 +453,266 @@ def _indep_cyl_dist_intrinsic(
     c: float,
     s: float,
 ) -> float:
+    norm = _HYPOT(nx, ny, nz)
+    if norm <= 1e-300:
+        return -float("inf")
+    ux, uy, uz = nx / norm, ny / norm, nz / norm
+    pa = h_a * abs(ux) + r_a * _HYPOT(uy, uz)
+    nb_ax = c * ux + s * uy
+    nb_rad = _HYPOT(-s * ux + c * uy, uz)
+    pb = h_b * abs(nb_ax) + r_b * nb_rad
+    return (ux * dx + uy * dy + uz * dz) - pa - pb
+
+
+def _indep_disk_to_std_cyl(
+    x0x: float,
+    x0y: float,
+    x0z: float,
+    v1x: float,
+    v1y: float,
+    r_disk: float,
+    r_cyl: float,
+    h_cyl: float,
+) -> Tuple[float, Tuple[float, float, float], Tuple[float, float, float], List[Tuple[float, float, float]]]:
+    ax0z = abs(x0z)
+    sign_z0 = 1.0 if x0z > 0.0 else (-1.0 if x0z < 0.0 else 0.0)
+
+    def _eval_u_w(
+        u: float, w: float
+    ) -> Tuple[float, Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float]:
+        qx = x0x + u * v1x
+        qy = x0y + u * v1y
+        if ax0z <= w:
+            qz = 0.0
+            sz = 0.0
+        else:
+            qz = x0z - sign_z0 * w
+            sz = sign_z0
+        px = -h_cyl if qx < -h_cyl else (h_cyl if qx > h_cyl else qx)
+        ex = qx - px
+        rho = _HYPOT(qy, qz)
+        if rho > r_cyl:
+            er = rho - r_cyl
+            inv_rho = 1.0 / rho
+            ry = qy * inv_rho
+            rz = qz * inv_rho
+            ey = er * ry
+            ez = er * rz
+            py = r_cyl * ry
+            pz = r_cyl * rz
+            d = _HYPOT(ex, er)
+        else:
+            ey = 0.0
+            ez = 0.0
+            py = qy
+            pz = qz
+            d = abs(ex)
+        return d, (qx, qy, qz), (px, py, pz), (ex, ey, ez), sz
+
+    def _safe_w(u: float) -> float:
+        ratio = max(-1.0, min(1.0, u / r_disk))
+        return r_disk * _SQRT(max(0.0, (1.0 - ratio) * (1.0 + ratio)))
+
+    best_d = float("inf")
+    best_q = (x0x, x0y, x0z)
+    best_p = (0.0, 0.0, 0.0)
+    cand_e: List[Tuple[float, float, float]] = []
+
+    def _consider(u: float, w: float) -> Tuple[float, Tuple[float, float, float]]:
+        nonlocal best_d, best_q, best_p
+        d, q, p, e, _ = _eval_u_w(u, w)
+        if d < best_d:
+            best_d, best_q, best_p = d, q, p
+        return d, e
+
+    if abs(v1x) > 1e-300:
+        u1 = (-h_cyl - x0x) / v1x
+        u2 = (h_cyl - x0x) / v1x
+        if u1 > u2:
+            u1, u2 = u2, u1
+        u_lo = max(-r_disk, u1)
+        u_hi = min(r_disk, u2)
+    else:
+        if abs(x0x) <= h_cyl:
+            u_lo, u_hi = -r_disk, r_disk
+        else:
+            u_lo, u_hi = 1.0, -1.0
+
+    if u_lo <= u_hi:
+        for uc in (u_lo, u_hi, 0.5 * (u_lo + u_hi)):
+            _consider(uc, _safe_w(uc))
+        if u_lo <= 0.0 <= u_hi:
+            _consider(0.0, r_disk)
+        if best_d <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, best_q, best_p, []
+
+        if abs(v1y) <= 1e-300:
+            uc = 0.0 if u_lo <= 0.0 <= u_hi else (u_lo if u_lo > 0.0 else u_hi)
+            _consider(uc, _safe_w(uc))
+        else:
+            t_lo = _ACOS(max(-1.0, min(1.0, -u_lo / r_disk)))
+            t_hi = _ACOS(max(-1.0, min(1.0, -u_hi / r_disk)))
+            if t_lo > t_hi:
+                t_lo, t_hi = t_hi, t_lo
+            lo, hi = t_lo, t_hi
+            for _ in range(62):
+                mid = 0.5 * (lo + hi)
+                st = _SIN(mid)
+                ct = _COS(mid)
+                u = -r_disk * ct
+                w = r_disk * st
+                qy = x0y + u * v1y
+                if ax0z <= w:
+                    qz = 0.0
+                    sz = 0.0
+                else:
+                    qz = x0z - sign_z0 * w
+                    sz = sign_z0
+                deriv = qy * v1y * st - sz * qz * ct
+                if deriv == 0.0:
+                    lo = hi = mid
+                    break
+                if deriv < 0.0:
+                    lo = mid
+                else:
+                    hi = mid
+            mid = 0.5 * (lo + hi)
+            uc = max(u_lo, min(u_hi, -r_disk * _COS(mid)))
+            _consider(uc, r_disk * _SIN(mid))
+            u_qy0 = -x0y / v1y
+            if u_lo <= u_qy0 <= u_hi:
+                _consider(u_qy0, _safe_w(u_qy0))
+
+        if best_d <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, best_q, best_p, []
+
+    _, e_l = _consider(-r_disk, 0.0)
+    _, e_r = _consider(r_disk, 0.0)
+    _, e_0 = _consider(0.0, r_disk)
+    cand_e.extend((e_l, e_r, e_0))
+
+    lo, hi = 0.0, _PI
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        st = _SIN(mid)
+        ct = _COS(mid)
+        u = -r_disk * ct
+        w = r_disk * st
+        d, q, p, (ex, ey, ez), sz = _eval_u_w(u, w)
+        if d < best_d:
+            best_d, best_q, best_p = d, q, p
+        if best_d <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, best_q, best_p, []
+        deriv = (ex * v1x + ey * v1y) * st - sz * ez * ct
+        if deriv == 0.0:
+            lo = hi = mid
+            break
+        if deriv < 0.0:
+            lo = mid
+        else:
+            hi = mid
+    for th in (lo, 0.5 * (lo + hi), hi):
+        _, e_end = _consider(-r_disk * _COS(th), r_disk * _SIN(th))
+        cand_e.append(e_end)
+    cand_e.append((best_q[0] - best_p[0], best_q[1] - best_p[1], best_q[2] - best_p[2]))
+    return best_d, best_q, best_p, cand_e
+
+
+def _indep_cyl_dist_intrinsic(
+    r_a: float,
+    h_a: float,
+    r_b: float,
+    h_b: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    c: float,
+    s: float,
+) -> Tuple[float, float]:
     best_u = float("inf")
     best_l = 0.0
+    best_p: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     best_q: Tuple[float, float, float] = (dx, dy, dz)
-    for seed in (
-        (dx, dy, dz),
-        (dx + h_b * c, dy + h_b * s, dz),
-        (dx - h_b * c, dy - h_b * s, dz),
-        _proj_b(h_a, 0.0, 0.0, dx, dy, dz, c, s, r_b, h_b),
-        _proj_b(-h_a, 0.0, 0.0, dx, dy, dz, c, s, r_b, h_b),
-    ):
-        px, py, pz = _proj_a(seed[0], seed[1], seed[2], r_a, h_a)
-        qx, qy, qz = _proj_b(px, py, pz, dx, dy, dz, c, s, r_b, h_b)
-        px, py, pz = _proj_a(qx, qy, qz, r_a, h_a)
-        u = _HYPOT(qx - px, qy - py, qz - pz)
-        if u < best_u:
-            best_u = u
-            best_q = (qx, qy, qz)
-        if u <= _CYL_OVERLAP_TOL_MM:
-            return 0.0
-        nx, ny, nz = (qx - px) / u, (qy - py) / u, (qz - pz) / u
-        sa = _sup_a(nx, ny, nz, r_a, h_a)
-        sb = _sup_b(-nx, -ny, -nz, dx, dy, dz, c, s, r_b, h_b)
-        lb = (sb[0] - sa[0]) * nx + (sb[1] - sa[1]) * ny + (sb[2] - sa[2]) * nz
+    cand_normals: List[Tuple[float, float, float]] = [
+        (0.0, 0.0, 1.0),
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (c, s, 0.0),
+        (-c, -s, 0.0),
+    ]
+
+    def _upd(d: float, p: Tuple[float, float, float], q: Tuple[float, float, float]) -> None:
+        nonlocal best_u, best_p, best_q
+        if d < best_u:
+            best_u, best_p, best_q = d, p, q
+
+    tb_star = -dy / s
+    ta_star = dx + tb_star * c
+    if abs(ta_star) <= h_a and abs(tb_star) <= h_b:
+        if dz <= r_a + r_b:
+            z0 = 0.5 * (max(-r_a, dz - r_b) + min(r_a, dz + r_b))
+            p_int = (ta_star, 0.0, z0)
+            q_int = _proj_b(p_int[0], p_int[1], p_int[2], dx, dy, dz, c, s, r_b, h_b)
+            d_int = _HYPOT(q_int[0] - p_int[0], q_int[1] - p_int[1], q_int[2] - p_int[2])
+            _upd(d_int, p_int, q_int)
+        else:
+            p_int = (ta_star, 0.0, r_a)
+            q_int = (dx + tb_star * c, dy + tb_star * s, dz - r_b)
+            d_int = _HYPOT(q_int[0] - p_int[0], q_int[1] - p_int[1], q_int[2] - p_int[2])
+            _upd(d_int, p_int, q_int)
+
+    if best_u <= _CYL_OVERLAP_TOL_MM:
+        return 0.0, 0.0
+
+    for sig in (-1.0, 1.0):
+        d_db, q_db, p_db, es_db = _indep_disk_to_std_cyl(
+            dx + sig * h_b * c, dy + sig * h_b * s, dz, -s, c, r_b, r_a, h_a
+        )
+        _upd(d_db, p_db, q_db)
+        if best_u <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, 0.0
+        cand_normals.extend(es_db)
+
+    dpx = -(dx * c + dy * s)
+    dpy = dx * s - dy * c
+    dpz = -dz
+    for sig in (-1.0, 1.0):
+        d_da, p_loc, q_loc, es_loc = _indep_disk_to_std_cyl(
+            dpx + sig * h_a * c, dpy - sig * h_a * s, dpz, s, c, r_a, r_b, h_b
+        )
+        p_da = (dx + p_loc[0] * c - p_loc[1] * s, dy + p_loc[0] * s + p_loc[1] * c, dz + p_loc[2])
+        q_da = (dx + q_loc[0] * c - q_loc[1] * s, dy + q_loc[0] * s + q_loc[1] * c, dz + q_loc[2])
+        _upd(d_da, p_da, q_da)
+        if best_u <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, 0.0
+        for el in es_loc:
+            cand_normals.append((-(el[0] * c - el[1] * s), -(el[0] * s + el[1] * c), -el[2]))
+
+    gx, gy, gz = best_q[0] - best_p[0], best_q[1] - best_p[1], best_q[2] - best_p[2]
+    cand_normals.append((gx, gy, gz))
+    gn = _HYPOT(gx, gy, gz)
+    if gn > 1e-300:
+        nx, ny, nz = gx / gn, gy / gn, gz / gn
+        cand_normals.append((0.0, ny, nz))
+        nb_ax = c * nx + s * ny
+        cand_normals.append((nx - nb_ax * c, ny - nb_ax * s, nz))
+
+    for nn in cand_normals:
+        lb = _indep_dual_phi(nn[0], nn[1], nn[2], r_a, h_a, r_b, h_b, dx, dy, dz, c, s)
         if lb > best_l:
             best_l = lb
-        if best_u - best_l <= 1e-13 * max(1.0, best_u):
-            return _clean_zero(best_u)
+    best_l = max(0.0, min(best_l, best_u))
+    if best_u - best_l <= 1e-13 * max(1.0, best_u):
+        return _clean_zero(best_l), _clean_zero(best_u)
 
     best_u, best_l, best_q, _ = _spg_step(
         best_q, r_a, h_a, r_b, h_b, dx, dy, dz, c, s, best_u, best_l, 60
     )
     if best_u <= _CYL_OVERLAP_TOL_MM:
-        return 0.0
+        return 0.0, 0.0
+    best_l = max(0.0, min(best_l, best_u))
     if best_u - best_l <= 1e-13 * max(1.0, best_u):
-        return _clean_zero(best_u)
+        return _clean_zero(best_l), _clean_zero(best_u)
 
     def _sup(vx: float, vy: float, vz: float) -> Tuple[Any, Tuple[float, float, float]]:
         bx, by, bz = _sup_b(vx, vy, vz, dx, dy, dz, c, s, r_b, h_b)
@@ -491,7 +734,7 @@ def _indep_cyl_dist_intrinsic(
     for _ in range(200):
         vv = float(_NP_DOT(v, v))
         if vv <= _CYL_OVERLAP_TOL_MM * _CYL_OVERLAP_TOL_MM:
-            return 0.0
+            return 0.0, 0.0
         nv = _SQRT(vv)
         if nv < best_u:
             best_u = nv
@@ -504,8 +747,12 @@ def _indep_cyl_dist_intrinsic(
         lb = float(_NP_DOT(w, v)) / nv
         if lb > best_l:
             best_l = lb
+        lb_phi = _indep_dual_phi(float(v[0]), float(v[1]), float(v[2]), r_a, h_a, r_b, h_b, dx, dy, dz, c, s)
+        if lb_phi > best_l:
+            best_l = lb_phi
+        best_l = max(0.0, min(best_l, best_u))
         if best_u - best_l <= 1e-13 * max(1.0, best_u):
-            return _clean_zero(best_u)
+            return _clean_zero(best_l), _clean_zero(best_u)
         w_tol = 1e-28 * max(1.0, float(_NP_DOT(w, w)))
         if any(float(_NP_DOT(w - s_, w - s_)) <= w_tol for s_ in simp_w):
             break
@@ -519,17 +766,21 @@ def _indep_cyl_dist_intrinsic(
         else:
             vq, keep, weights = _cp_tet(simp_w)
             if vq is None:
-                return 0.0
+                return 0.0, 0.0
             v = vq
         simp_w = [simp_w[i] for i in keep]
         simp_b = [simp_b[i] for i in keep]
 
-    best_u, _, _, _ = _spg_step(
+    best_u, best_l, _, g_fin = _spg_step(
         best_q, r_a, h_a, r_b, h_b, dx, dy, dz, c, s, best_u, best_l, 60
     )
     if best_u <= _CYL_OVERLAP_TOL_MM:
-        return 0.0
-    return _clean_zero(best_u)
+        return 0.0, 0.0
+    lb_fin = _indep_dual_phi(g_fin[0], g_fin[1], g_fin[2], r_a, h_a, r_b, h_b, dx, dy, dz, c, s)
+    if lb_fin > best_l:
+        best_l = lb_fin
+    best_l = max(0.0, min(best_l, best_u))
+    return _clean_zero(best_l), _clean_zero(best_u)
 
 
 def _indep_pair_clearance(
@@ -541,7 +792,7 @@ def _indep_pair_clearance(
     u_b: Tuple[float, float, float],
     r_b: float,
     h_b_full: float,
-) -> Tuple[float, float, float, bool]:
+) -> Tuple[float, float, float, float, bool, bool]:
     delta = (c_b[0] - c_a[0], c_b[1] - c_a[1], c_b[2] - c_a[2])
     center_dist = _clean_zero(_HYPOT(delta[0], delta[1], delta[2]))
     h_a = 0.5 * h_a_full
@@ -566,7 +817,7 @@ def _indep_pair_clearance(
         s_int = 0.0
     angle_deg = _clean_zero(_DEGREES(_ATAN2(s_int, c_int)))
 
-    def _parallel_clearance() -> Tuple[float, float, float, bool]:
+    def _parallel_clearance() -> Tuple[float, float, float, float, bool, bool]:
         d_par = _dot3(delta, u_a)
         d_perp_vec = (
             delta[0] - d_par * u_a[0],
@@ -580,7 +831,7 @@ def _indep_pair_clearance(
         ov_par = clr_par <= _CYL_OVERLAP_TOL_MM
         if ov_par:
             clr_par = 0.0
-        return center_dist, angle_deg, clr_par, ov_par
+        return center_dist, angle_deg, clr_par, clr_par, ov_par, True
 
     if sin_al <= _PARALLEL_SIN_TOL or s_int <= _PARALLEL_SIN_TOL:
         return _parallel_clearance()
@@ -606,11 +857,14 @@ def _indep_pair_clearance(
     dx = _dot3(delta, e1)
     dy = _dot3(delta, e2)
     dz = abs(_dot3(delta, e3))
-    clearance = _indep_cyl_dist_intrinsic(r_a, h_a, r_b, h_b, dx, dy, dz, c_int, s_int)
-    overlapping = clearance <= _CYL_OVERLAP_TOL_MM
+    lb, ub = _indep_cyl_dist_intrinsic(r_a, h_a, r_b, h_b, dx, dy, dz, c_int, s_int)
+    lb = _clean_zero(max(0.0, min(lb, ub)))
+    ub = _clean_zero(max(0.0, ub))
+    certified = (ub - lb) <= _CERT_REL_TOL * max(1.0, ub)
+    overlapping = (ub <= _CYL_OVERLAP_TOL_MM) or (lb <= _CYL_OVERLAP_TOL_MM)
     if overlapping:
-        clearance = 0.0
-    return center_dist, angle_deg, clearance, overlapping
+        return center_dist, angle_deg, 0.0, 0.0 if ub <= _CYL_OVERLAP_TOL_MM else ub, True, certified
+    return center_dist, angle_deg, lb, ub, False, certified
 
 
 def _independent_recompute(
@@ -652,7 +906,7 @@ def _independent_recompute(
         for j in range(i + 1, n_h):
             hb = s_housings[j]
             ub = u_axes[j]
-            cd, ang, clr, ov = _indep_pair_clearance(
+            cd, ang, clr_lb, clr_ub, ov, certified = _indep_pair_clearance(
                 ha["center_lps"],
                 ua,
                 ha["outer_housing_radius_mm"],
@@ -662,7 +916,9 @@ def _independent_recompute(
                 hb["outer_housing_radius_mm"],
                 hb["sleeve_height_mm"],
             )
-            ok_pair = (not ov) and (clr >= min_wall_thr - wall_tol)
+            cutoff = min_wall_thr - wall_tol
+            ok_pair = (not ov) and certified and (clr_lb >= cutoff) and (clr_ub >= cutoff)
+            clr = clr_lb
             if not ok_pair:
                 bridge_wall_failed = True
             if min_bridge_wall is None or clr < min_bridge_wall:
@@ -810,18 +1066,19 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         return {"attached": False, "mutated": False}
     if type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise GuideBridgeStrengthStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
-    for base in _REVIEW_GRAPH_CLS.__mro__:
+    for base in type.__getattribute__(_REVIEW_GRAPH_CLS, "__mro__"):
         if base is object:
             break
-        cls_dict = base.__dict__
-        dict_desc = cls_dict.get("__dict__")
-        if dict_desc is not None and type(dict_desc).__name__ not in ("getset_descriptor", "member_descriptor"):
-            raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
-        for attr_name in ("a", "log"):
-            if attr_name in cls_dict:
-                attr_obj = cls_dict[attr_name]
-                if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
+        cls_dict = type.__getattribute__(base, "__dict__")
+        if "__dict__" in cls_dict:
+            dict_desc = cls_dict["__dict__"]
+            if base is _REVIEW_GRAPH_CLS:
+                if dict_desc is not _RG_ORIG_DICT_DESC:
                     raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            elif type(dict_desc) is not _RG_DICT_DESC_TYPE:
+                raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if "a" in cls_dict or "log" in cls_dict:
+            raise GuideBridgeStrengthStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
     try:
         raw_dict = object.__getattribute__(review_graph, "__dict__")
     except AttributeError:
@@ -1214,13 +1471,18 @@ def guide_bridge_strength_diagnostics(
     case_tag: str = "case",
     review_graph: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Build a strictly read-only, tamper-proof, monkeypatch-proof, PHI-free,
+    """Build a strictly read-only, tamper-proof, PHI-free,
     ``allow_nan=False`` JSON diagnostics summary for one or more
     :class:`ivn.guide_bridge_strength_qc.GuideBridgeStrengthQC` results.
 
     - Re-verifies every dataclass ``__dict__``, exact runtime type, closed failure
       reason, NFC/NFD/NFKC unique identifiers, and full analytical cylinder +
       Euler-Bernoulli beam mechanics independently.
+    - Module-load bindings protect fail-closed safety invariants against
+      post-import monkeypatching (forging ``PASS`` or admitting ``NaN``/``Inf``/PHI);
+      shared ``ivn.phi_f06_guard.validate_clean_nested_payload`` still consults
+      ``math.isfinite`` at call time, so patching ``math.isfinite`` to ``False``
+      fails closed on payload serialization (availability only).
     - Always sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
       ``requires_doctor_confirmation=True``, ``phi_free=True``, and
       ``mechanical_test_verified=False``.
