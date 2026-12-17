@@ -33,7 +33,7 @@ from ivn.guide_export_package_qc import (
     evaluate_guide_export_package_qc,
     sleeve_axis_unit_and_length,
 )
-from ivn.review import ReviewGraph
+from ivn.review import Artifact, ReviewGraph, _AuditLogList
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SLICER_MOD = REPO_ROOT / "slicer" / "ImplantVN"
@@ -872,6 +872,139 @@ def test_13_forged_pass_evilstr_property_spoof_monkeypatch_and_review_graph_immu
         "tests/test_v2_156_guide_export_package_and_bom_qc.py",
     ):
         assert banned not in (REPO_ROOT / rel).read_text(encoding="utf-8").lower()
+
+
+@pytest.fixture(scope="module")
+def review_qc():
+    return evaluate_guide_export_package_qc(
+        *_make_hollow_cylinder_mesh(), embossed_label=_default_label(),
+        sleeve_bom=[_default_bom_entry()], thresholds=_default_thresholds(),
+    )
+
+
+def test_review_graph_valid_attachments_are_read_only(review_qc):
+    graph = ReviewGraph()
+    graph.add(Artifact("a", "guide"))
+    graph.add(Artifact("b", "package", depends_on=["a"]))
+    graph.new_version("a", by="tester")
+    for g in (None, ReviewGraph(), copy.deepcopy(ReviewGraph()), graph, copy.deepcopy(graph)):
+        if g is not None:
+            before = copy.deepcopy(vars(g))
+            log = g.log
+        diag = guide_export_package_diagnostics(review_qc, review_graph=g)
+        assert diag["review_graph_attached"] is (g is not None)
+        assert diag["review_graph_mutated"] is False
+        assert diag["requires_doctor_confirmation"] is True
+        if g is not None:
+            assert vars(g) == before
+            assert g.log is log and log._owner is g
+
+
+@pytest.mark.parametrize("attack", [
+    "deleted", "legacy", "shadow", "list", "tuple", "foreign", "owner_missing",
+    "log_subclass", "graph_subclass", "spoof", "dict", "artifact_subclass",
+])
+def test_review_graph_rejects_tampered_attachments(review_qc, attack):
+    class Spoof:
+        @property
+        def __class__(self):
+            return ReviewGraph
+
+    g = ReviewGraph()
+    if attack == "deleted":
+        del vars(g)["_log_entries"]
+    elif attack == "legacy":
+        g.__dict__ = {"a": {}, "log": []}
+    elif attack == "shadow":
+        vars(g)["log"] = g.log
+    elif attack == "list":
+        g._log_entries = []
+    elif attack == "tuple":
+        g._log_entries = ()
+    elif attack == "foreign":
+        g._log_entries = ReviewGraph().log
+    elif attack == "owner_missing":
+        del g.log._owner
+    elif attack == "log_subclass":
+        g._log_entries = type("DerivedLog", (_AuditLogList,), {})(g)
+    elif attack == "graph_subclass":
+        g = type("DerivedGraph", (ReviewGraph,), {})()
+    elif attack == "spoof":
+        g = Spoof()
+    elif attack == "dict":
+        g = vars(g)
+    elif attack == "artifact_subclass":
+        g.add(type("DerivedArtifact", (Artifact,), {})("a", "guide"))
+    with pytest.raises(GuideExportPackageStepError, match="review_graph"):
+        guide_export_package_diagnostics(review_qc, review_graph=g)
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("a", []), ("_events", ()), ("_artifact_specs", []), ("_chain_bindings", []),
+    ("_retired_decision_seals", frozenset()), ("_version_bump_ns", {"a": True}),
+    ("_graph_nonce", b"invalid"),
+])
+def test_review_graph_rejects_wrong_backing_types(review_qc, field, invalid):
+    g = ReviewGraph()
+    vars(g)[field] = invalid
+    with pytest.raises(GuideExportPackageStepError, match="review_graph"):
+        guide_export_package_diagnostics(review_qc, review_graph=g)
+    assert vars(g)[field] is invalid
+
+
+@pytest.mark.parametrize("target,key", [
+    ("graph", "a"), ("artifacts", "a"), ("artifact", "state"),
+    ("specs", "a"), ("log", "_owner"),
+])
+def test_review_graph_rejects_evil_keys_before_hash_or_comparison(review_qc, target, key):
+    calls = []
+
+    class EvilStr(str):
+        def __hash__(self):
+            calls.append("hash")
+            return str.__hash__(self)
+
+        def __eq__(self, other):
+            calls.append("eq")
+            return str.__eq__(self, other)
+
+    g = ReviewGraph()
+    art = g.add(Artifact("a", "guide"))
+    data = {
+        "graph": vars(g), "artifacts": g.a, "artifact": vars(art),
+        "specs": g._artifact_specs, "log": vars(g.log),
+    }[target]
+    evil = EvilStr(key)
+    data[evil] = data.pop(key)
+    assert any(k is evil for k in data)
+    calls.clear()
+    with pytest.raises(GuideExportPackageStepError, match="review_graph"):
+        guide_export_package_diagnostics(review_qc, review_graph=g)
+    assert calls == []
+    assert any(k is evil for k in data)
+
+
+@pytest.mark.parametrize("cls,field", [
+    (ReviewGraph, name) for name in (*vars(ReviewGraph()), "log", "__getattribute__")
+] + [
+    (Artifact, name) for name in (*vars(Artifact("a", "guide")), "__getattribute__")
+] + [(_AuditLogList, "_owner")])
+def test_review_graph_rejects_class_overrides_without_dispatch(review_qc, monkeypatch, cls, field):
+    def trap(*args):
+        pytest.fail("validation invoked a replacement descriptor")
+
+    g = ReviewGraph()
+    g.add(Artifact("a", "guide"))
+    monkeypatch.setattr(cls, field, trap if field == "__getattribute__" else property(trap), raising=False)
+    with pytest.raises(GuideExportPackageStepError, match="review_graph"):
+        guide_export_package_diagnostics(review_qc, review_graph=g)
+
+
+def test_review_graph_rejects_deleted_log_property(review_qc, monkeypatch):
+    g = ReviewGraph()
+    monkeypatch.delattr(ReviewGraph, "log")
+    with pytest.raises(GuideExportPackageStepError, match="review_graph"):
+        guide_export_package_diagnostics(review_qc, review_graph=g)
 
 
 # --------------------------------------------------------------------------------------------------

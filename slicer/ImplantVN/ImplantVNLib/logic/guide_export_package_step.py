@@ -42,7 +42,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph
+from ivn.review import ALLOWED, Artifact, ReviewGraph, _AuditLogList
 
 __all__ = [
     "GuideExportPackageStepError",
@@ -95,6 +95,29 @@ _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideE
 _SLEEVE_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(SleeveBoreMatchResult))
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(GuideExportPackageQC))
 
+_ORIG_REVIEW_GRAPH = ReviewGraph
+_ORIG_ARTIFACT = Artifact
+_ORIG_AUDIT_LOG_LIST = _AuditLogList
+_ORIG_RG_LOG_PROP = ReviewGraph.__dict__["log"]
+_ORIG_RG_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+_ART_FIELDS = frozenset(f.name for f in _dc_fields(Artifact))
+_ART_STATES = frozenset(ALLOWED)
+_MISSING = object()
+# Pin raw class entries (including absent fields and dataclass defaults). Comparing
+# identities avoids invoking a replacement descriptor even to inspect its type.
+_REVIEW_LAYOUTS = tuple(
+    (cls, cls.__mro__, {
+        name: cls.__dict__.get(name, _MISSING)
+        for name in names | {"__dict__", "__getattribute__"}
+    })
+    for cls, names in (
+        (ReviewGraph, _ORIG_RG_FIELDS), (Artifact, _ART_FIELDS), (_AuditLogList, {"_owner"}),
+    )
+)
+
 _MAX_VERTICES = 2_000_000
 _MAX_FACES = 4_000_000
 _MAX_BOM_SLEEVES = 512
@@ -105,6 +128,82 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class GuideExportPackageStepError(ValueError):
     """Fail-closed zero-echo error raised by chairside export-package diagnostics."""
+
+
+def _plain_string_dict(value: object) -> bool:
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _review_storage(obj: object, fields: FrozenSet[str]) -> Dict[str, Any]:
+    data = object.__getattribute__(obj, "__dict__")
+    # Do not hash or compare untrusted keys until every key is a built-in str.
+    if not _plain_string_dict(data) or set(data) != fields:
+        raise GuideExportPackageStepError("review_graph: INVALID_INSTANCE_STORAGE")
+    return data
+
+
+def _validate_review_graph(review_graph: Optional[ReviewGraph]) -> None:
+    """Check the V2-138 attachment without calling graph methods or changing its state."""
+    if review_graph is None:
+        return
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
+        raise GuideExportPackageStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    if _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+        raise GuideExportPackageStepError("review_graph: INVALID_LOG_PROPERTY")
+    for cls, mro, entries in _REVIEW_LAYOUTS:
+        # Only built-in bases (object/list) are present in the original MROs.
+        if cls.__mro__ is not mro or any(
+            cls.__dict__.get(name, _MISSING) is not original for name, original in entries.items()
+        ):
+            raise GuideExportPackageStepError("review_graph: INVALID_CLASS_LAYOUT")
+
+    data = _review_storage(review_graph, _ORIG_RG_FIELDS)
+    log = data["_log_entries"]
+    if type(log) is not _ORIG_AUDIT_LOG_LIST:
+        raise GuideExportPackageStepError("review_graph: INVALID_LOG_TYPE")
+    _review_storage(log, frozenset({"_owner"}))
+    if object.__getattribute__(log, "_owner") is not review_graph:
+        raise GuideExportPackageStepError("review_graph: INVALID_LOG_OWNER")
+
+    events = data["_events"]
+    artifacts, specs = data["a"], data["_artifact_specs"]
+    bindings, seals = data["_chain_bindings"], data["_retired_decision_seals"]
+    bumps, nonce = data["_version_bump_ns"], data["_graph_nonce"]
+    if (
+        type(events) is not list or len(events) != len(log)
+        or not all(_plain_string_dict(event) for event in events)
+        or not all(_plain_string_dict(entry) for entry in log)
+        or not _plain_string_dict(artifacts) or not _plain_string_dict(specs)
+        or artifacts.keys() != specs.keys()
+        or type(bindings) is not dict
+        or not all(
+            type(chain) is tuple and all(
+                type(pair) is tuple and len(pair) == 2 and type(pair[0]) is str and type(pair[1]) is int
+                for pair in chain
+            ) and _plain_string_dict(binding)
+            for chain, binding in bindings.items()
+        )
+        or type(seals) is not set or not all(type(seal) is str for seal in seals)
+        or not _plain_string_dict(bumps) or not all(type(ns) is int for ns in bumps.values())
+        or type(nonce) is not str or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+    ):
+        raise GuideExportPackageStepError("review_graph: INVALID_GRAPH_STORAGE")
+
+    for key, artifact in artifacts.items():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise GuideExportPackageStepError("review_graph: INVALID_ARTIFACT_TYPE")
+        art = _review_storage(artifact, _ART_FIELDS)
+        deps, spec = art["depends_on"], specs[key]
+        if (
+            type(art["id"]) is not str or art["id"] != key or type(art["kind"]) is not str
+            or type(art["state"]) is not str or art["state"] not in _ART_STATES
+            or type(art["version"]) is not int or art["version"] < 1
+            or type(deps) is not list or not all(type(dep) is str for dep in deps)
+            or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+            or type(spec[1]) is not tuple or not all(type(dep) is str for dep in spec[1])
+            or spec != (art["kind"], tuple(deps))
+        ):
+            raise GuideExportPackageStepError("review_graph: INVALID_ARTIFACT_STORAGE")
 
 
 def _btol(thr: float) -> float:
@@ -461,10 +560,8 @@ def guide_export_package_diagnostics(
       ``manifest_sha256`` from raw fields via an isolated pure-Python canonical JSON encoder.
     - NEVER mutates ``review_graph`` and NEVER claims printer calibration or clinical approval.
     """
+    _validate_review_graph(review_graph)
     clean_case_tag = _guard_id(case_tag, "case_tag")
-
-    if review_graph is not None and not isinstance(review_graph, ReviewGraph):
-        raise GuideExportPackageStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
 
     try:
         raw_qc = _validate_strict_dataclass_dict(
