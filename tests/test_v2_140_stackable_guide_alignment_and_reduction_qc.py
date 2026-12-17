@@ -1759,8 +1759,8 @@ def test_15_p1_1_near_planar_z_jitter_monte_carlo_and_se3_chirality_invariance()
 @pytest.mark.parametrize(
     ("id_a", "id_b"),
     [
-        ("PIN_1", "\uff30\uff29\uff2e\uff3f\uff11"),
-        ("PIN_1", "PIN_\uff11"),
+        ("PIN_1", "\uff30\uff29\uff2e\uff3f1"),
+        ("PIN_1", "\uff30IN_1"),
         ("PIN_1", "PIN_\u00b9"),
         ("fin_1", "\ufb01n_1"),
         ("PIN 1", "PIN\u00a01"),
@@ -1813,6 +1813,15 @@ def test_16_p1_2_nfkc_compatibility_duplicate_anchor_ids_rejected(id_a: str, id_
         assert id_a not in str(exc_step.value) and id_b not in str(exc_step.value)
     finally:
         StackableGuideAssemblyQC.validate = orig_validate  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("bad_id", ["\uff30\uff29\uff2e\uff3f\uff11", "PIN_\uff11"])
+def test_16b_fullwidth_decimal_digit_rejected_by_phi_f06_guard_at_construction(bad_id: str) -> None:
+    base_3 = _equilateral_3pin_anchors()
+    with pytest.raises(StackableGuideError) as exc_bad:
+        IndexingAnchorSpec(bad_id, base_3[1].base_point_lps, base_3[1].carrier_point_lps, (0.0, 0.0, 1.0), 1.5)
+    assert "FORBIDDEN_UNICODE_CATEGORY" in str(exc_bad.value)
+    assert bad_id not in str(exc_bad.value)
 
 
 def test_17_p2_1_forged_negative_over180_and_contradictory_aggregates_rejected() -> None:
