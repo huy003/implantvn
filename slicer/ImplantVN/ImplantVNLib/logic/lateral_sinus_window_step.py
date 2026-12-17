@@ -39,7 +39,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph, _AuditLogList
+from ivn.review import Artifact as _Artifact, ReviewGraph, _AuditLogList
 
 __all__ = [
     "LateralSinusWindowStepError",
@@ -68,6 +68,27 @@ _GRAPH_FIELDS = {
     "_version_bump_ns": dict,
     "_graph_nonce": str,
 }
+
+_ARTIFACT_FIELDS = frozenset(f.name for f in _dc_fields(_Artifact))
+_MISSING = object()
+
+
+def _storage_layout(cls, fields):
+    # Pin raw entries, including absence. Never resolve a replacement descriptor.
+    names = fields | {"__dict__", "__getattribute__", "__getattr__"}
+    mro = cls.__mro__
+    entries = tuple(
+        (base, {name: vars(base).get(name, _MISSING) for name in names})
+        for base in mro if base is not object and base is not list
+    )
+    return cls, mro, entries
+
+
+_REVIEW_LAYOUTS = (
+    _storage_layout(_ORIG_REVIEW_GRAPH, set(_GRAPH_FIELDS) | {"log"}),
+    _storage_layout(_Artifact, _ARTIFACT_FIELDS),
+    _storage_layout(_AuditLogList, {"_owner", "__iter__", "__len__"}),
+)
 
 _ALLOWED_OBSTACLES: FrozenSet[str] = frozenset(ALLOWED_OBSTACLE_KINDS)
 _REASON_ORDER: Tuple[str, ...] = tuple(LATERAL_SINUS_WINDOW_FAILURE_REASONS)
@@ -608,20 +629,68 @@ def _verify_and_serialize_window_qc(qc: object, idx: int) -> Tuple[Dict[str, Any
     return row, reasons
 
 
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise LateralSinusWindowStepError("review_graph: INVALID_CLASS_LAYOUT")
+        # PythonSlicer 3.9 has a native list.__getattribute__. Only inspect user classes.
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (not all(type(k) is str for k in namespace)
+                    or (cls is _AuditLogList and "_owner" in namespace)
+                    or any(namespace.get(k, _MISSING) is not v for k, v in originals.items())):
+                raise LateralSinusWindowStepError("review_graph: INVALID_DESCRIPTOR")
+
+
+def _plain_dict(value: Any) -> bool:
+    # Even dict-keys equality can invoke a str subclass's __eq__.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
 def _validate_review_graph(graph: object) -> None:
-    # Inspect storage only. Never invoke a supplied __class__, log or key equality hook.
-    if (type(graph) is not _ORIG_REVIEW_GRAPH or type(_ORIG_LOG) is not property
-            or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_LOG):
+    if type(graph) is not _ORIG_REVIEW_GRAPH or type(_ORIG_LOG) is not property:
         raise LateralSinusWindowStepError("review_graph: INVALID_GRAPH_OR_LOG_DESCRIPTOR")
+    _check_review_layouts()
     raw = object.__getattribute__(graph, "__dict__")
-    if (type(raw) is not dict or any(type(k) is not str for k in raw)
-            or raw.keys() != _GRAPH_FIELDS.keys()
+    if (not _plain_dict(raw) or raw.keys() != _GRAPH_FIELDS.keys()
             or any(type(raw[k]) is not cls for k, cls in _GRAPH_FIELDS.items())):
         raise LateralSinusWindowStepError("review_graph: INVALID_FIELDS")
-    log = object.__getattribute__(raw["_log_entries"], "__dict__")
-    if (type(log) is not dict or any(type(k) is not str for k in log)
-            or log.get("_owner") is not graph):
+
+    artifacts = raw["a"]
+    specs = raw["_artifact_specs"]
+    if (not _plain_dict(artifacts) or not _plain_dict(specs)
+            or not _plain_dict(raw["_version_bump_ns"])
+            or not all(type(k) is str for k in raw["_retired_decision_seals"])
+            or artifacts.keys() != specs.keys()):
+        raise LateralSinusWindowStepError("review_graph: INVALID_KEYS")
+    for artifact in artifacts.values():
+        if type(artifact) is not _Artifact:
+            raise LateralSinusWindowStepError("review_graph: INVALID_ARTIFACT")
+        state = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(state) or state.keys() != _ARTIFACT_FIELDS:
+            raise LateralSinusWindowStepError("review_graph: INVALID_ARTIFACT")
+
+    # A decision chain key is a tuple of (artifact ID, version) pairs.
+    for chain, record in raw["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise LateralSinusWindowStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1):
+                raise LateralSinusWindowStepError("review_graph: INVALID_BINDING")
+
+    log = raw["_log_entries"]
+    log_state = object.__getattribute__(log, "__dict__")
+    if (not _plain_dict(log_state) or set(log_state.keys()) != {"_owner"}
+            or log_state["_owner"] is not graph):
         raise LateralSinusWindowStepError("review_graph: INVALID_LOG_OWNER")
+    events = raw["_events"]
+    if list.__len__(log) != list.__len__(events):
+        raise LateralSinusWindowStepError("review_graph: INVALID_LOG_LENGTH")
+    for records in (events, log):
+        if not all(_plain_dict(entry) for entry in list.__iter__(records)):
+            raise LateralSinusWindowStepError("review_graph: INVALID_RECORD")
 
 
 def lateral_sinus_window_diagnostics(

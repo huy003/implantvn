@@ -690,6 +690,24 @@ def test_direction_scaling_1e200_and_1e_320_and_collinear_rejection() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("operation", ["construct", "serialize"])
+def test_patched_validate_cannot_authorize_forged_pass(monkeypatch, operation) -> None:
+    qc = evaluate_lateral_sinus_window_qc(
+        _baseline_window(width_mm=5.0, corner_radius_mm=1.0),
+        thresholds=_baseline_thresholds(), psaa_vessels=[_safe_psaa()], obstacles=[_safe_root()],
+    )
+    assert qc.status == "FAIL"
+    monkeypatch.setattr(LateralSinusWindowQC, "validate", lambda self: None)
+    assert qc.to_dict()["status"] == "FAIL"
+    changes = dict(status="PASS", passed=True, failure_reasons=())
+    with pytest.raises(LateralSinusWindowError, match="STATUS_OR_REASONS_MISMATCH_RECOMPUTED"):
+        if operation == "construct":
+            dc_replace(qc, **changes)
+        else:
+            qc.__dict__.update(changes)
+            qc.to_dict()
+
+
 def test_tamper_forged_pass_replace_evilstr_property_and_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
     th = _baseline_thresholds()
     fail_qc = evaluate_lateral_sinus_window_qc(
@@ -906,6 +924,99 @@ def test_review_graph_requires_exact_storage_and_original_log(monkeypatch: pytes
         patch.setattr(ReviewGraph, "log", property(lambda self: pytest.fail("read replacement log")))
         reject(graph)
     assert lateral_sinus_window_diagnostics(qc, review_graph=graph)["review_graph_attached"] is True
+
+
+@pytest.fixture
+def graph_qc():
+    return evaluate_lateral_sinus_window_qc(
+        _baseline_window(), thresholds=_baseline_thresholds(),
+        psaa_vessels=[_safe_psaa()], obstacles=[_safe_root()],
+    )
+
+
+@pytest.mark.parametrize("target, names", [
+    ("graph", ("a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+               "_retired_decision_seals", "_version_bump_ns", "_graph_nonce", "__getattribute__")),
+    ("artifact", ("id", "kind", "version", "state", "depends_on", "__getattribute__")),
+    ("log", ("_owner", "__getattribute__", "__iter__", "__len__")),
+])
+def test_review_graph_rejects_shadowing_without_dispatch(graph_qc, monkeypatch, target, names) -> None:
+    graph = ReviewGraph()
+    graph.add(Artifact("seg", "segmentation"))
+    cls = {"graph": ReviewGraph, "artifact": Artifact, "log": type(graph.log)}[target]
+    before = copy.deepcopy(vars(graph))
+
+    def unexpected(*args):
+        pytest.fail("diagnostics invoked a replacement descriptor")
+
+    for name in names:
+        with monkeypatch.context() as patch:
+            hook = unexpected if name.startswith("__") else property(unexpected)
+            patch.setattr(cls, name, hook, raising=False)
+            with pytest.raises(LateralSinusWindowStepError, match="review_graph"):
+                lateral_sinus_window_diagnostics(graph_qc, review_graph=graph)
+        assert vars(graph) == before
+
+
+@pytest.mark.parametrize("field", [
+    "graph", "a", "_artifact_specs", "_version_bump_ns", "_retired_decision_seals",
+    "chain_id", "binding_record", "artifact", "log_state", "event", "entry",
+])
+def test_review_graph_rejects_nonplain_keys_without_comparing(graph_qc, field) -> None:
+    graph = ReviewGraph()
+    graph.add(Artifact("seg", "segmentation"))
+
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("diagnostics compared a non-plain key")
+
+    if field == "_retired_decision_seals":
+        graph._retired_decision_seals.add(Key("retired"))
+    elif field == "chain_id":
+        graph._chain_bindings[((Key("seg"), 1),)] = {}
+    elif field == "binding_record":
+        graph._chain_bindings[(("seg", 1),)] = {Key("seal"): "test"}
+    else:
+        if field in ("graph", "artifact", "log_state"):
+            owner = {"graph": graph, "artifact": graph.a["seg"], "log_state": graph.log}[field]
+            # Detach CPython's shared instance keys before installing the equality trap.
+            mapping = dict(vars(owner).items())
+            owner.__dict__ = mapping
+        else:
+            mapping = {
+                "a": graph.a, "_artifact_specs": graph._artifact_specs,
+                "_version_bump_ns": graph._version_bump_ns,
+                "event": graph._events[0], "entry": graph.log[0],
+            }[field]
+        key = next(iter(mapping), "seg")
+        mapping[Key(key)] = mapping.pop(key, 1)
+    with pytest.raises(LateralSinusWindowStepError, match="review_graph"):
+        lateral_sinus_window_diagnostics(graph_qc, review_graph=graph)
+
+
+def test_review_graph_owner_only_log_and_readonly_deepcopy(graph_qc) -> None:
+    graph = ReviewGraph()
+    graph.add(Artifact("seg", "segmentation"))
+    graph._chain_bindings[(("seg", 1),)] = {"seal": "test"}
+    for current in (None, ReviewGraph(), graph, copy.deepcopy(graph)):
+        before = copy.deepcopy(vars(current)) if current is not None else None
+        diag = lateral_sinus_window_diagnostics(graph_qc, review_graph=current)
+        assert diag["review_graph_attached"] is (current is not None)
+        assert diag["review_graph_mutated"] is False
+        if current is not None:
+            assert vars(current) == before
+            assert vars(current.log) == {"_owner": current}
+
+    graph.log.injected = 1
+    with pytest.raises(LateralSinusWindowStepError, match="review_graph"):
+        lateral_sinus_window_diagnostics(graph_qc, review_graph=graph)
+    assert graph.log.injected == 1
+    del graph.log.injected
+    graph.log.append({})
+    with pytest.raises(LateralSinusWindowStepError, match="review_graph"):
+        lateral_sinus_window_diagnostics(graph_qc, review_graph=graph)
 
 
 def test_clean_vietnamese_clinical_labels_pass_and_review_graph_immutable() -> None:
