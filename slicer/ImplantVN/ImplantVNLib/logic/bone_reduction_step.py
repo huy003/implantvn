@@ -368,6 +368,7 @@ def bone_reduction_diagnostics(
         site_ids_order: List[str] = []
         widths: List[float] = []
         margins: List[float] = []
+        margins_capped: List[float] = []
         res_hs: List[float] = []
         red_ds: List[float] = []
         v_clrs: List[float] = []
@@ -414,13 +415,14 @@ def bone_reduction_diagnostics(
                 )
                 v_clrs.append(s_v)
 
-            if s_m > 0.5 * (s_w - s_diam) + 1e-11 * max(1.0, s_w, s_diam):
+            if s_m > 0.5 * (s_w - s_diam):
                 raise BoneReductionStepError("site_metrics: buccolingual_wall_margin_mm exceeds geometric half-width bound")
             if s_w == 0.0 and s_h > 0.0:
                 raise BoneReductionStepError("site_metrics: residual_bone_height_mm must be 0.0 when plateau_width_mm == 0.0")
 
             widths.append(s_w)
             margins.append(s_m)
+            margins_capped.append(min(s_m, 0.5 * (s_w - s_diam)))
             res_hs.append(s_h)
             red_ds.append(s_d)
             sites_payload.append(
@@ -441,6 +443,7 @@ def bone_reduction_diagnostics(
 
         exp_min_w = min(widths)
         exp_min_m = min(margins)
+        exp_min_m_capped = min(margins_capped)
         exp_min_h = min(res_hs)
         exp_max_d = max(red_ds)
         if abs(min_w - exp_min_w) > 1e-12:
@@ -452,7 +455,7 @@ def bone_reduction_diagnostics(
         if abs(max_d - exp_max_d) > 1e-12:
             raise BoneReductionStepError("qc_result.max_bone_reduction_depth_mm: inconsistent with site_metrics")
         cls_min_w = exp_min_w
-        cls_min_m = exp_min_m
+        cls_min_m = exp_min_m_capped
         cls_min_h = exp_min_h
         cls_max_d = exp_max_d
         if n_vitals > 0:

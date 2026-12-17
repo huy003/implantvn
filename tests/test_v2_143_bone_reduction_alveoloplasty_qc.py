@@ -1380,3 +1380,219 @@ def test_p3_2_review_graph_and_artifact_extra_dict_keys_rejected_zero_echo() -> 
     with pytest.raises(BoneReductionStepError) as exc_art:
         bone_reduction_diagnostics(qc_ok, review_graph=rg_art_rogue)
     assert "PatientName" not in str(exc_art.value) and "LeakArt" not in str(exc_art.value)
+
+
+# ---------------------------------------------------------------------------
+# 9. AUDIT-V2143R Regression Suite (R3: P1-1 roof, P1-2 edge, P2-1 forged margin)
+# ---------------------------------------------------------------------------
+
+
+def _horizontal_tunnel_block(
+    *,
+    x_out: float = 20.0,
+    y_out: float = 4.0,
+    x_in: float = 5.0,
+    z_bot: float = 0.0,
+    z_top: float = 16.0,
+    z_cav_bot: float = 4.0,
+    z_cav_top: float = 12.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward genus-1 bone block with a full-breadth horizontal through-tunnel along Y."""
+    # Build in local (x, y_local, z_local) then rotate (x, -z_local, y_local + z_mid).
+    z_mid = 0.5 * (z_bot + z_top)
+    y_out_loc = 0.5 * (z_top - z_bot)
+    u_verts, faces = _genus1_through_hole_block(
+        x_out=x_out,
+        y_out=y_out_loc,
+        x_in=x_in,
+        y_in=1.0,
+        z_bot=-y_out,
+        z_top=y_out,
+    )
+    # Adjust local inner hole Y bounds explicitly to map to [z_cav_bot, z_cav_top].
+    u_mod = u_verts.copy()
+    for idx_v in range(8, 16):
+        u_mod[idx_v, 1] = (z_cav_bot - z_mid) if u_verts[idx_v, 1] < 0.0 else (z_cav_top - z_mid)
+    rot_m = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    trans_m = np.array([0.0, 0.0, z_mid], dtype=np.float64)
+    return u_mod @ rot_m.T + trans_m[None, :], faces
+
+
+def test_r3_p1_1_cavity_roof_flush_with_cut_plane_and_sub_tol_roof_fail_closed_se3() -> None:
+    """AUDIT-V2143R P1-1: Cavity roof flush with cut plane fails closed across seeds 0..20 at 1000 mm; solid pillar & cavity floor pass."""
+    v_roof, f_roof = _horizontal_tunnel_block(x_out=20.0, y_out=4.0, x_in=5.0, z_bot=0.0, z_top=16.0, z_cav_bot=4.0, z_cav_top=12.0)
+    plane = AlveoloplastyPlaneSpec("CUT-ROOF", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    site_cav = (ReductionSiteSpec("S-CAV", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    site_pil = (ReductionSiteSpec("S-PIL", (-12.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    vitals = _default_ian_canal()
+    thr = _default_thresholds()
+
+    for seed in range(0, 21):
+        rot = _se3_rotation(seed) if seed else np.eye(3, dtype=np.float64)
+        trans = np.array([600.0, 0.0, 800.0], dtype=np.float64) if seed else np.zeros(3, dtype=np.float64)
+        vt, pt, st, vvt = _transform_problem(v_roof, plane, site_cav, vitals, rot, trans)
+        qc = evaluate_bone_reduction_qc(vt, f_roof, plane_spec=pt, sites=st, vital_structures=vvt, thresholds=thr)
+        assert qc.mesh_topology_valid is True
+        assert qc.has_plane_intersection is True
+        assert qc.status == "FAIL"
+        assert qc.passed is False
+        assert bone_reduction_diagnostics(qc)["status"] == "FAIL"
+        assert qc.plateau_area_mm2 == pytest.approx(240.0, abs=1e-11)
+        assert qc.min_plateau_width_mm == 0.0
+        assert qc.min_buccolingual_wall_margin_mm == pytest.approx(-7.0, abs=1e-11)
+        assert qc.min_residual_bone_height_mm == 0.0
+        assert qc.max_bone_reduction_depth_mm == pytest.approx(4.0, abs=1e-11)
+
+        if seed <= 10:
+            # Solid lateral pillar (-12, 0, 12) stays PASS with exact 240 mm^2 area and 12 mm residual height.
+            vtp, ptp, stp, vvtp = _transform_problem(v_roof, plane, site_pil, vitals, rot, trans)
+            qcp = evaluate_bone_reduction_qc(vtp, f_roof, plane_spec=ptp, sites=stp, vital_structures=vvtp, thresholds=thr)
+            assert qcp.status == "PASS"
+            assert qcp.plateau_area_mm2 == pytest.approx(240.0, abs=1e-11)
+            assert qcp.min_plateau_width_mm == pytest.approx(8.0, abs=1e-11)
+            assert qcp.min_buccolingual_wall_margin_mm == pytest.approx(2.0, abs=1e-11)
+            assert qcp.min_residual_bone_height_mm == pytest.approx(12.0, abs=1e-11)
+
+    # Sub-tolerance (5e-11 mm) and 5 nm (5e-9 mm) paper-thin bone bridges above air tunnel NEVER jump across void to 12 mm.
+    for delta in (5e-11, 5e-9):
+        v_thin, f_thin = _horizontal_tunnel_block(
+            x_out=20.0, y_out=4.0, x_in=5.0, z_bot=0.0, z_top=16.0, z_cav_bot=4.0, z_cav_top=12.0 - delta
+        )
+        for seed in (0, 4, 6):
+            rot = _se3_rotation(seed) if seed else np.eye(3, dtype=np.float64)
+            trans = np.array([600.0, 0.0, 800.0], dtype=np.float64) if seed else np.zeros(3, dtype=np.float64)
+            vt, pt, st, vvt = _transform_problem(v_thin, plane, site_cav, vitals, rot, trans)
+            qt = evaluate_bone_reduction_qc(vt, f_thin, plane_spec=pt, sites=st, vital_structures=vvt, thresholds=thr)
+            assert qt.status == "FAIL"
+            assert qt.min_residual_bone_height_mm is not None and qt.min_residual_bone_height_mm <= 1e-8
+
+    # Mirror control: coronal tunnel whose FLOOR is flush with z=12 (air in 12<z<15, solid bone in 0<=z<=12) -> PASS.
+    v_flr, f_flr = _horizontal_tunnel_block(x_out=20.0, y_out=4.0, x_in=5.0, z_bot=0.0, z_top=16.0, z_cav_bot=12.0, z_cav_top=15.0)
+    for seed in (0, 2, 4, 6, 9):
+        rot = _se3_rotation(seed) if seed else np.eye(3, dtype=np.float64)
+        trans = np.array([600.0, 0.0, 800.0], dtype=np.float64) if seed else np.zeros(3, dtype=np.float64)
+        vt, pt, st, vvt = _transform_problem(v_flr, plane, site_cav, vitals, rot, trans)
+        qf = evaluate_bone_reduction_qc(vt, f_flr, plane_spec=pt, sites=st, vital_structures=vvt, thresholds=thr)
+        assert qf.status == "PASS"
+        assert qf.plateau_area_mm2 == pytest.approx(320.0, abs=1e-11)
+        assert qf.min_plateau_width_mm == pytest.approx(8.0, abs=1e-11)
+        assert qf.min_residual_bone_height_mm == pytest.approx(12.0, abs=1e-11)
+
+    # Direct defense-in-depth check on _site_vertical_bone_depths: even if site_inside_plateau=True at roof void,
+    # near-plane det < 0 roof exit and apical void re-entry both fail closed to 0.0.
+    n_hat = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e_u, e_v = br_mod._orthonormal_plane_basis(n_hat)
+    v_rel = v_roof - np.array([0.0, 0.0, 12.0], dtype=np.float64)[None, :]
+    res_h_forced, red_d_forced = br_mod._site_vertical_bone_depths(v_rel, f_roof, e_u, e_v, n_hat, (0.0, 0.0), True)
+    assert res_h_forced == 0.0
+    assert red_d_forced == pytest.approx(4.0, abs=1e-11)
+
+
+def test_r3_p1_2_collinear_hole_edge_scanline_conservative_both_directions_se3() -> None:
+    """AUDIT-V2143R P1-2: Collinear hole edge splits scanline identically for +-bl_dir across seeds 0..20 at 1000 mm."""
+    v_hole, f_hole = _genus1_through_hole_block(x_out=13.0)
+    plane = AlveoloplastyPlaneSpec("CUT-EDGE", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    vitals = _default_ian_canal()
+    thr = _default_thresholds()
+
+    for seed in range(0, 21):
+        rot = _se3_rotation(seed) if seed else np.eye(3, dtype=np.float64)
+        trans = np.array([600.0, 0.0, 800.0], dtype=np.float64) if seed else np.zeros(3, dtype=np.float64)
+        res_pair = []
+        for bl_sign in (1.0, -1.0):
+            s_edge = (ReductionSiteSpec("S-EDGE", (-2.0, 2.5, 12.0), (0.0, bl_sign, 0.0), 3.0, 9.0),)
+            vt, pt, st, vvt = _transform_problem(v_hole, plane, s_edge, vitals, rot, trans)
+            qc = evaluate_bone_reduction_qc(vt, f_hole, plane_spec=pt, sites=st, vital_structures=vvt, thresholds=thr)
+            assert qc.mesh_topology_valid is True
+            assert qc.status == "FAIL"
+            assert qc.passed is False
+            assert bone_reduction_diagnostics(qc)["status"] == "FAIL"
+            assert qc.plateau_area_mm2 == pytest.approx(252.0, abs=1e-11)
+            assert qc.min_plateau_width_mm == pytest.approx(4.0, abs=1e-11)
+            assert qc.min_buccolingual_wall_margin_mm == pytest.approx(0.0, abs=1e-11)
+            assert qc.min_residual_bone_height_mm == pytest.approx(12.0, abs=1e-11)
+            assert set(qc.failure_reasons) == {
+                "PLATEAU_WIDTH_INSUFFICIENT",
+                "BUCCOLINGUAL_WALL_MARGIN_INSUFFICIENT",
+            }
+            res_pair.append((qc.min_plateau_width_mm, qc.min_buccolingual_wall_margin_mm))
+        assert res_pair[0][0] == pytest.approx(res_pair[1][0], abs=1e-12)
+        assert res_pair[0][1] == pytest.approx(res_pair[1][1], abs=1e-12)
+
+    # Opposite hole wall (+2, 2.5), horizontal hole wall (3.5, +1) along +-X, and site directly on hole edge (-2, 0):
+    for pos, bl_pos, exp_w, exp_m in (
+        ((2.0, 2.5, 12.0), (0.0, 1.0, 0.0), 4.0, 0.0),
+        ((3.5, 1.0, 12.0), (1.0, 0.0, 0.0), 11.0, 0.0),
+        ((-2.0, 0.0, 12.0), (0.0, 1.0, 0.0), 0.0, -1.5),
+    ):
+        for sgn in (1.0, -1.0):
+            s_spec = (ReductionSiteSpec("S-W", pos, (sgn * bl_pos[0], sgn * bl_pos[1], 0.0), 3.0, 9.0),)
+            rot = _se3_rotation(2)
+            trans = np.array([600.0, 0.0, 800.0], dtype=np.float64)
+            vt, pt, st, vvt = _transform_problem(v_hole, plane, s_spec, vitals, rot, trans)
+            qc = evaluate_bone_reduction_qc(vt, f_hole, plane_spec=pt, sites=st, vital_structures=vvt, thresholds=thr)
+            assert qc.status == "FAIL"
+            assert qc.min_plateau_width_mm == pytest.approx(exp_w, abs=1e-11)
+            assert qc.min_buccolingual_wall_margin_mm == pytest.approx(exp_m, abs=1e-11)
+
+    # Direct 2-D scanline check: diamond hole corner touching r=0 at s=-1.5 splits interval symmetrically in both directions.
+    outer_u = np.array([-13.0, 13.0, 13.0, -13.0], dtype=np.float64)
+    outer_v = np.array([-5.0, -5.0, 5.0, 5.0], dtype=np.float64)
+    # CW diamond hole in x in [-2, 0], y in [0, 2] touching (-2, 1) on x = -2.
+    diam_u = np.array([-2.0, -1.0, 0.0, -1.0], dtype=np.float64)
+    diam_v = np.array([1.0, 2.0, 1.0, 0.0], dtype=np.float64)
+    loops_diam = [(outer_u, outer_v, 260.0), (diam_u, diam_v, -2.0)]
+    w_pos, m_pos, in_pos = br_mod._site_buccolingual_plateau_metrics(loops_diam, (-2.0, 2.5), (0.0, 1.0), 3.0)
+    w_neg, m_neg, in_neg = br_mod._site_buccolingual_plateau_metrics(loops_diam, (-2.0, 2.5), (0.0, -1.0), 3.0)
+    assert in_pos is True and in_neg is True
+    assert w_pos == pytest.approx(4.0, abs=1e-12) and w_neg == pytest.approx(4.0, abs=1e-12)
+    assert m_pos == pytest.approx(0.0, abs=1e-12) and m_neg == pytest.approx(0.0, abs=1e-12)
+
+
+def test_r3_p2_1_forged_sub_tolerance_wall_margin_rejected_in_core_and_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUDIT-V2143R P2-1: Forged sub-tolerance wall margin 1.00000000005 (and 1-ULP excess) rejected in core and Slicer step."""
+    bv, bf = _knife_edge_ridge_mesh()
+    plane = AlveoloplastyPlaneSpec("CUT-MARGIN", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
+    site = (ReductionSiteSpec("S1", (0.0, 0.0, 12.0), (0.0, 1.0, 0.0), 4.0, 9.0),)
+    thr_tight = _default_thresholds(min_buccolingual_wall_margin_mm=1.00000000103)
+
+    qc_fail = evaluate_bone_reduction_qc(
+        bv, bf, plane_spec=plane, sites=site, vital_structures=_default_ian_canal(), thresholds=thr_tight
+    )
+    assert qc_fail.status == "FAIL"
+    assert qc_fail.min_buccolingual_wall_margin_mm == pytest.approx(1.0, abs=1e-12)
+    assert qc_fail.failure_reasons == ("BUCCOLINGUAL_WALL_MARGIN_INSUFFICIENT",)
+
+    for forged_m in (1.00000000005, math.nextafter(1.0, math.inf)):
+        # 1. Direct SiteReductionMetrics construction / replace rejects any excess over (width - diam) / 2.
+        with pytest.raises(BoneReductionQCError):
+            replace(qc_fail.site_metrics[0], buccolingual_wall_margin_mm=forged_m)
+
+        # 2. Post-construction __setattr__ forgery cannot flip FAIL -> PASS in core or step wrapper.
+        sm_forged = replace(qc_fail.site_metrics[0])
+        object.__setattr__(sm_forged, "buccolingual_wall_margin_mm", forged_m)
+        qc_forged = replace(qc_fail)
+        object.__setattr__(qc_forged, "site_metrics", (sm_forged,))
+        object.__setattr__(qc_forged, "min_buccolingual_wall_margin_mm", forged_m)
+        object.__setattr__(qc_forged, "status", "PASS")
+        object.__setattr__(qc_forged, "passed", True)
+        object.__setattr__(qc_forged, "failure_reasons", ())
+
+        with pytest.raises(BoneReductionQCError):
+            BoneReductionQC.validate(qc_forged)
+        with pytest.raises(BoneReductionStepError):
+            bone_reduction_diagnostics(qc_forged)
+
+    # 3. Even with BoneReductionQC.validate & SiteReductionMetrics.validate monkeypatched, step wrapper rejects 1.00000000005.
+    monkeypatch.setattr(BoneReductionQC, "validate", lambda self: None)
+    monkeypatch.setattr(SiteReductionMetrics, "validate", lambda self: None)
+    sm_mp = replace(qc_fail.site_metrics[0])
+    object.__setattr__(sm_mp, "buccolingual_wall_margin_mm", 1.00000000005)
+    qc_mp = replace(qc_fail)
+    object.__setattr__(qc_mp, "site_metrics", (sm_mp,))
+    object.__setattr__(qc_mp, "min_buccolingual_wall_margin_mm", 1.00000000005)
+    object.__setattr__(qc_mp, "status", "PASS")
+    object.__setattr__(qc_mp, "passed", True)
+    object.__setattr__(qc_mp, "failure_reasons", ())
+    with pytest.raises(BoneReductionStepError):
+        bone_reduction_diagnostics(qc_mp)

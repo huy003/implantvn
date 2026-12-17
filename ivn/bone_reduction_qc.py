@@ -680,7 +680,7 @@ class SiteReductionMetrics:
                 exact_plain_float=True,
             )
         # Exact geometric bound: min(d_buccal, d_lingual) <= plateau_width / 2 => margin <= (width - diam) / 2.
-        if margin > 0.5 * (width - diam) + 1e-11 * max(1.0, width, diam):
+        if margin > 0.5 * (width - diam):
             raise BoneReductionQCError("buccolingual_wall_margin_mm exceeds geometric half-width bound")
         if width == 0.0 and res_h > 0.0:
             raise BoneReductionQCError("residual_bone_height_mm must be 0.0 when site misses reduction plateau")
@@ -902,6 +902,10 @@ class BoneReductionQC:
 
             exp_min_w = min(s.plateau_width_mm for s in site_items)
             exp_min_m = min(s.buccolingual_wall_margin_mm for s in site_items)
+            exp_min_m_capped = min(
+                min(s.buccolingual_wall_margin_mm, 0.5 * (s.plateau_width_mm - s.planned_implant_diameter_mm))
+                for s in site_items
+            )
             exp_min_h = min(s.residual_bone_height_mm for s in site_items)
             exp_max_d = max(s.bone_reduction_depth_mm for s in site_items)
             if abs(min_w - exp_min_w) > 1e-12:
@@ -913,7 +917,7 @@ class BoneReductionQC:
             if abs(max_d - exp_max_d) > 1e-12:
                 raise BoneReductionQCError("max_bone_reduction_depth_mm does not match site_metrics")
             cls_min_w = exp_min_w
-            cls_min_m = exp_min_m
+            cls_min_m = exp_min_m_capped
             cls_min_h = exp_min_h
             cls_max_d = exp_max_d
             if n_vitals > 0:
@@ -1164,14 +1168,27 @@ def _orthonormal_plane_basis(n_hat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]
     return e_u, e_v
 
 
+def _plane_coplanar_tol(v_topo: np.ndarray, v_rel_plane: np.ndarray) -> float:
+    """SE(3)-invariant near-plane / collinearity tolerance scaled to float64 coordinate magnitude."""
+    coord_scale = max(1.0, float(np.max(np.linalg.norm(v_topo, axis=1))))
+    rel_scale = max(1.0, float(np.max(np.linalg.norm(v_rel_plane, axis=1))))
+    return max(1e-10, 1e-13 * coord_scale, 1e-13 * rel_scale)
+
+
 def _slice_closed_mesh_by_plane(
     v_rel_plane: np.ndarray,
     faces: np.ndarray,
     e_u: np.ndarray,
     e_v: np.ndarray,
     n_hat: np.ndarray,
+    *,
+    plane_tol: float = 1e-10,
 ) -> Optional[Tuple[List[Tuple[np.ndarray, np.ndarray, float]], float]]:
-    """Exact half-open triangle-plane slice at h = v_rel_plane · n_hat == 0.
+    """Exact apical-side half-open triangle-plane slice at h = v_rel_plane · n_hat == 0^-.
+
+    Vertices within ``plane_tol`` of the cut plane (``h >= -plane_tol``) are classified on the
+    coronal/non-apical side so coplanar cavity roofs flush with the cut plane are excluded
+    consistently with vertical apical-support rays under SE(3) roundoff.
 
     Returns ``(loops, total_signed_area_mm2)`` where each loop is ``(u_pts, v_pts, area_signed)``
     with outer loops CCW (positive area) and internal cavity loops CW (negative area), or ``None``
@@ -1179,18 +1196,21 @@ def _slice_closed_mesh_by_plane(
     """
     h = v_rel_plane @ n_hat
     mesh_span = max(1.0, float(np.max(h) - np.min(h)))
-    graze_tol = 1e-9 * mesh_span
+    graze_tol = max(1e-9 * mesh_span, 10.0 * plane_tol)
     if float(np.min(h)) >= -graze_tol or float(np.max(h)) <= graze_tol:
         return None
 
-    h_tri = h[faces]
-    lo = h_tri.min(axis=1)
-    hi = h_tri.max(axis=1)
-    active_idx = np.flatnonzero((lo < 0.0) & (hi >= 0.0))
+    # Consistent apical-side vertex predicate: strictly below (-plane_tol) vs on/above plane.
+    below_v = h < -plane_tol
+    h_interp = np.where(below_v, h, np.maximum(h, 0.0))
+
+    b_tri = below_v[faces]
+    n_below = b_tri.sum(axis=1)
+    active_idx = np.flatnonzero((n_below > 0) & (n_below < 3))
     if len(active_idx) < 3:
         return None
     active = faces[active_idx]
-    below = h[active] < 0.0
+    below = b_tri[active_idx]
     after = np.roll(below, -1, axis=1)
     n_verts = int(v_rel_plane.shape[0])
 
@@ -1200,12 +1220,12 @@ def _slice_closed_mesh_by_plane(
         high = active[i, (j + 1) % 3]
         if reverse:
             low, high = high, low
-        h_lo = h[low]
-        h_hi = h[high]
+        h_lo = h_interp[low]
+        h_hi = h_interp[high]
         denom = h_hi - h_lo
         if bool(np.any(denom <= 0.0)) or not np.all(np.isfinite(denom)):
             raise BoneReductionQCError("degenerate plane-edge intersection denominator")
-        t = (-h_lo) / denom
+        t = np.where(h_hi == 0.0, 1.0, (-h_lo) / denom)
         pts3 = v_rel_plane[low] + t[:, None] * (v_rel_plane[high] - v_rel_plane[low])
         if not np.all(np.isfinite(pts3)):
             raise BoneReductionQCError("non-finite plane-edge intersection point")
@@ -1363,62 +1383,55 @@ def _validate_2d_cross_section_loop_winding(
             raise _MeshTopologyInvalidSignal("invalid 2-D cross-section loop winding")
 
 
-def _site_buccolingual_plateau_metrics(
-    loops: Sequence[Tuple[np.ndarray, np.ndarray, float]],
-    site_uv: Tuple[float, float],
-    bl_uv: Tuple[float, float],
-    implant_diameter_mm: float,
-) -> Tuple[float, float, bool]:
-    """Exact 2-D scanline-polygon intersection along the site's buccolingual line.
+def _scanline_side_intervals(
+    loop_sr: Sequence[Tuple[np.ndarray, np.ndarray]],
+    r_tol: float,
+    side: int,
+) -> List[Tuple[float, float]]:
+    """Compute exact 1-D solid intervals along r = 0^- (side < 0) or r = 0^+ (side > 0).
 
-    Returns ``(plateau_width_mm, buccolingual_wall_margin_mm, site_inside_plateau)``.
+    The two half-space limits ``r < -r_tol`` and ``r > +r_tol`` are exact duals under scanline
+    reversal ``bl_uv -> -bl_uv``; intersecting both sides conservatively splits any collinear
+    hole/boundary span identically in both scan directions and under SE(3) roundoff.
     """
-    su, sv = site_uv
-    du, dv = bl_uv
-    # Perpendicular unit normal to buccolingual line in plane coordinates.
-    nu, nv = -dv, du
-
     crossings: List[Tuple[float, int]] = []
-    min_dist_to_boundary = math.inf
+    for s_p, r_p in loop_sr:
+        if side < 0:
+            in_side = r_p < -r_tol
+            r_interp = np.where(in_side, r_p, np.maximum(r_p, 0.0))
+            in_next = np.roll(in_side, -1)
+            dn = in_next & ~in_side
+            up = in_side & ~in_next
+        else:
+            in_side = r_p > r_tol
+            r_interp = np.where(in_side, r_p, np.minimum(r_p, 0.0))
+            in_next = np.roll(in_side, -1)
+            dn = ~in_next & in_side
+            up = ~in_side & in_next
 
-    for u_pts, v_pts, _area_s in loops:
-        u_rel = u_pts - su
-        v_rel = v_pts - sv
-        s_p = u_rel * du + v_rel * dv
-        r_p = u_rel * nu + v_rel * nv
         s_q = np.roll(s_p, -1)
-        r_q = np.roll(r_p, -1)
-
-        # Also track exact 2-D distance from origin (0, 0) to every polygon edge for outside-site margin.
-        ds = s_q - s_p
-        dr = r_q - r_p
-        seg_len_sq = ds * ds + dr * dr
-        t_proj = np.where(seg_len_sq > 0.0, np.clip(-(s_p * ds + r_p * dr) / np.where(seg_len_sq > 0.0, seg_len_sq, 1.0), 0.0, 1.0), 0.0)
-        cs = s_p + t_proj * ds
-        cr = r_p + t_proj * dr
-        d_edge = float(np.min(np.hypot(cs, cr)))
-        if d_edge < min_dist_to_boundary:
-            min_dist_to_boundary = d_edge
-
-        # Exact half-open crossing rule along r = 0 for right-handed (s, r):
-        # Walking s from -inf -> +inf, entering a CCW outer loop crosses a downward edge (dn: +1)
-        # and exiting crosses an upward edge (up: -1); CW inner holes reverse both signs.
-        dn = (r_q < 0.0) & (r_p >= 0.0)
-        up = (r_p < 0.0) & (r_q >= 0.0)
+        r_q = np.roll(r_interp, -1)
         for mask, w_delta in ((dn, 1), (up, -1)):
             idx = np.flatnonzero(mask)
             if len(idx) == 0:
                 continue
-            rp_i = r_p[idx]
+            rp_i = r_interp[idx]
             rq_i = r_q[idx]
             sp_i = s_p[idx]
             sq_i = s_q[idx]
-            s_hits = sp_i + (-rp_i) * (sq_i - sp_i) / (rq_i - rp_i)
+            denom = rq_i - rp_i
+            safe_denom = np.where(denom != 0.0, denom, 1.0)
+            s_hits = np.where(
+                rp_i == 0.0,
+                sp_i,
+                np.where(rq_i == 0.0, sq_i, sp_i + (-rp_i) * (sq_i - sp_i) / safe_denom),
+            )
             for s_val in s_hits.tolist():
                 crossings.append((float(s_val), w_delta))
 
-    # Build solid interior intervals [a, b] where winding > 0.
-    crossings.sort(key=lambda pair: pair[0])
+    # Break exact position ties with exit (-1) before entry (+1) so touching hole/notch corners
+    # conservatively split the scanline rather than bridging across air.
+    crossings.sort(key=lambda pair: (pair[0], pair[1]))
     intervals: List[Tuple[float, float]] = []
     winding = 0
     enter_s: Optional[float] = None
@@ -1431,23 +1444,98 @@ def _site_buccolingual_plateau_metrics(
             if s_val - enter_s > 1e-12:
                 intervals.append((enter_s, s_val))
             enter_s = None
+    return intervals
 
-    # Merge contiguous/touching intervals within 1e-10 mm.
-    merged: List[Tuple[float, float]] = []
-    for a_i, b_i in intervals:
-        if merged and a_i - merged[-1][1] <= 1e-10:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b_i))
+
+def _intersect_sorted_intervals(
+    a_list: Sequence[Tuple[float, float]],
+    b_list: Sequence[Tuple[float, float]],
+) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    i = 0
+    j = 0
+    na = len(a_list)
+    nb = len(b_list)
+    while i < na and j < nb:
+        lo = a_list[i][0] if a_list[i][0] >= b_list[j][0] else b_list[j][0]
+        hi = a_list[i][1] if a_list[i][1] <= b_list[j][1] else b_list[j][1]
+        if hi - lo > 1e-12:
+            out.append((lo, hi))
+        if a_list[i][1] < b_list[j][1]:
+            i += 1
         else:
-            merged.append((a_i, b_i))
+            j += 1
+    return out
+
+
+def _site_buccolingual_plateau_metrics(
+    loops: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+    site_uv: Tuple[float, float],
+    bl_uv: Tuple[float, float],
+    implant_diameter_mm: float,
+    *,
+    collinear_tol: float = 1e-10,
+) -> Tuple[float, float, bool]:
+    """Exact 2-D scanline-polygon intersection along the site's buccolingual line.
+
+    Intersects both transverse half-space limits ``r = 0^-`` and ``r = 0^+`` (with ``collinear_tol``)
+    so any hole/boundary span collinear with the scanline conservatively splits the interval with
+    identical results regardless of scan direction (``±bl_uv``) or SE(3) pose.
+
+    Returns ``(plateau_width_mm, buccolingual_wall_margin_mm, site_inside_plateau)``.
+    """
+    su, sv = site_uv
+    du, dv = bl_uv
+    # Perpendicular unit normal to buccolingual line in plane coordinates.
+    nu, nv = -dv, du
+
+    loop_sr: List[Tuple[np.ndarray, np.ndarray]] = []
+    min_dist_to_boundary = math.inf
+
+    for u_pts, v_pts, _area_s in loops:
+        u_rel = u_pts - su
+        v_rel = v_pts - sv
+        s_p = u_rel * du + v_rel * dv
+        r_p = u_rel * nu + v_rel * nv
+        s_q = np.roll(s_p, -1)
+        r_q = np.roll(r_p, -1)
+        loop_sr.append((s_p, r_p))
+
+        # Also track exact 2-D distance from origin (0, 0) to every polygon edge for outside-site margin.
+        ds = s_q - s_p
+        dr = r_q - r_p
+        seg_len_sq = ds * ds + dr * dr
+        t_proj = np.where(
+            seg_len_sq > 0.0,
+            np.clip(-(s_p * ds + r_p * dr) / np.where(seg_len_sq > 0.0, seg_len_sq, 1.0), 0.0, 1.0),
+            0.0,
+        )
+        cs = s_p + t_proj * ds
+        cr = r_p + t_proj * dr
+        d_edge = float(np.min(np.hypot(cs, cr)))
+        if d_edge < min_dist_to_boundary:
+            min_dist_to_boundary = d_edge
+
+    iv_minus = _scanline_side_intervals(loop_sr, collinear_tol, -1)
+    iv_plus = _scanline_side_intervals(loop_sr, collinear_tol, +1)
+    intervals = _intersect_sorted_intervals(iv_minus, iv_plus)
 
     eps_in = 1e-11
-    for a_i, b_i in merged:
+    best_match: Optional[Tuple[float, float]] = None
+    for a_i, b_i in intervals:
         if a_i <= eps_in and b_i >= -eps_in:
             d_buccal = max(0.0, b_i)
             d_lingual = max(0.0, -a_i)
             width = max(0.0, b_i - a_i)
-            margin = min(d_buccal, d_lingual) - 0.5 * implant_diameter_mm
-            return width, margin, True
+            margin = min(
+                min(d_buccal, d_lingual) - 0.5 * implant_diameter_mm,
+                0.5 * (width - implant_diameter_mm),
+            )
+            cand = (margin, width)
+            if best_match is None or cand < best_match:
+                best_match = cand
+    if best_match is not None:
+        return best_match[1], best_match[0], True
 
     # Site lies strictly outside the cut bone plateau -> width = 0, negative margin.
     out_dist = 0.0 if not math.isfinite(min_dist_to_boundary) else max(0.0, min_dist_to_boundary)
@@ -1462,6 +1550,8 @@ def _site_vertical_bone_depths(
     n_hat: np.ndarray,
     site_uv: Tuple[float, float],
     site_inside_plateau: bool,
+    *,
+    plane_tol: float = 1e-10,
 ) -> Tuple[float, float]:
     """Exact continuous vertical ray-mesh intersections at site (u, v) along ±n_hat.
 
@@ -1518,17 +1608,31 @@ def _site_vertical_bone_depths(
     h_hits = l0[hit_mask] * h0[hit_mask] + l1[hit_mask] * h1[hit_mask] + l2[hit_mask] * h2[hit_mask]
     det_hits = det[hit_mask]
 
-    # Coronal excised bone depth above cut plane: topmost upward-facing exit hit (h > 0, det > 0).
-    coronal_hits = h_hits[(h_hits > 1e-10) & (det_hits > 0.0)]
+    # Coronal excised bone depth above cut plane: topmost upward-facing exit hit (h > plane_tol, det > 0).
+    coronal_hits = h_hits[(h_hits > plane_tol) & (det_hits > 0.0)]
     reduction_depth = float(np.max(coronal_hits)) if len(coronal_hits) > 0 else 0.0
 
-    # Apical residual bone height below cut plane: closest downward-facing exit hit (h < 0, det < 0)
-    # when site sits inside the cut plateau (otherwise 0.0).
+    # Apical residual bone height below cut plane using the exact same apical-side plane_tol convention:
+    # - Any downward-facing exit (det < 0) at h <= +plane_tol (including coplanar cavity roofs within
+    #   [-plane_tol, +plane_tol]) immediately terminates contiguous apical bone support.
+    # - Any upward-facing entry (det > 0) strictly between -plane_tol and the closest exit proves
+    #   the ray crossed an air void / unresolved support -> fail closed to 0.0.
     if not site_inside_plateau:
         residual_height = 0.0
     else:
-        apical_hits = h_hits[(h_hits < -1e-10) & (det_hits < 0.0)]
-        residual_height = float(np.min(-apical_hits)) if len(apical_hits) > 0 else 0.0
+        apical_exits = h_hits[(h_hits <= plane_tol) & (det_hits < 0.0)]
+        if len(apical_exits) == 0:
+            residual_height = 0.0
+        else:
+            h_exit = float(np.max(apical_exits))
+            if h_exit >= -plane_tol:
+                residual_height = 0.0
+            else:
+                void_entries = h_hits[(h_hits < -plane_tol) & (h_hits > h_exit + plane_tol) & (det_hits > 0.0)]
+                if len(void_entries) > 0:
+                    residual_height = 0.0
+                else:
+                    residual_height = max(0.0, -h_exit)
 
     return max(0.0, residual_height), max(0.0, reduction_depth)
 
@@ -1981,6 +2085,8 @@ def evaluate_bone_reduction_qc(
     if not np.all(np.isfinite(v_rel_plane)):
         raise BoneReductionQCError("non-finite plane-relative bone mesh coordinates")
 
+    plane_tol = _plane_coplanar_tol(v_topo, v_rel_plane)
+
     site_on_plane_rel: List[np.ndarray] = []
     site_uv_list: List[Tuple[float, float]] = []
     for s_obj in sites_sorted:
@@ -1989,7 +2095,7 @@ def evaluate_bone_reduction_qc(
         site_on_plane_rel.append(p_plane_rel)
         site_uv_list.append((float(np.dot(p_plane_rel, e_u)), float(np.dot(p_plane_rel, e_v))))
     try:
-        sliced = _slice_closed_mesh_by_plane(v_rel_plane, f_topo, e_u, e_v, n_hat)
+        sliced = _slice_closed_mesh_by_plane(v_rel_plane, f_topo, e_u, e_v, n_hat, plane_tol=plane_tol)
     except _MeshTopologyInvalidSignal:
         return BoneReductionQC(
             case_id=clean_case_id,
@@ -2047,9 +2153,11 @@ def evaluate_bone_reduction_qc(
     site_metrics_list: List[SiteReductionMetrics] = []
     for s_obj, s_uv, bl_uv, v_clr in zip(sites_sorted, site_uv_list, site_bl_uv, vital_clrs):
         width_mm, margin_mm, inside = _site_buccolingual_plateau_metrics(
-            loops, s_uv, bl_uv, s_obj.planned_implant_diameter_mm
+            loops, s_uv, bl_uv, s_obj.planned_implant_diameter_mm, collinear_tol=plane_tol
         )
-        res_h_mm, red_d_mm = _site_vertical_bone_depths(v_rel_plane, f_topo, e_u, e_v, n_hat, s_uv, inside)
+        res_h_mm, red_d_mm = _site_vertical_bone_depths(
+            v_rel_plane, f_topo, e_u, e_v, n_hat, s_uv, inside, plane_tol=plane_tol
+        )
         site_metrics_list.append(
             SiteReductionMetrics(
                 site_id=s_obj.site_id,
