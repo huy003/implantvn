@@ -20,6 +20,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import fields as _dc_fields
 import json as _json_mod
 import math as _math_mod
+from sys import float_info
 import unicodedata as _unicodedata_mod
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
@@ -36,15 +37,32 @@ from ivn.bar_framework_qc import (
     BarMaterialSpec as _MAT_CLS,
     BarSegmentMechanics as _SEG_MECH_CLS,
     BarSpanSegmentSpec as _SEG_SPEC_CLS,
+    _validate_bar_identifier as _VALIDATE_CLEAN_ID,
+    _support_geometry as _SUPPORT_GEOMETRY,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
-    validate_clean_identifier,
     validate_clean_nested_payload,
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import Artifact as _ARTIFACT_CLS, ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    Artifact as _ORIG_ARTIFACT,
+    ReviewGraph as _ORIG_REVIEW_GRAPH,
+    _AuditLogList as _ORIG_AUDIT_LOG_LIST,
+)
+
+_ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
+_RG_FIELDS = frozenset({
+    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
+    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
+})
+# Snapshot namespaces without resolving descriptors (including the list owner's).
+_ORIG_NAMESPACES = {
+    base: dict(vars(base))
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST)
+    for base in cls.__mro__
+}
 
 __all__ = [
     "BarFrameworkStepError",
@@ -58,7 +76,6 @@ _HYPOT = _math_mod.hypot
 _PI = _math_mod.pi
 _NORMALIZE = _unicodedata_mod.normalize
 
-_VALIDATE_CLEAN_ID = validate_clean_identifier
 _VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
 _VALIDATE_STRICT_DC = validate_strict_dataclass_dict
 _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
@@ -142,22 +159,46 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     """Strictly read-only verification of optional ``ReviewGraph`` without mutating state."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
-    if type(review_graph) is not _REVIEW_GRAPH_CLS:
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
         raise BarFrameworkStepError("review_graph: expected exact ReviewGraph instance or None")
-    try:
-        rg_dict = object.__getattribute__(review_graph, "__dict__")
-    except AttributeError:
-        raise BarFrameworkStepError("review_graph: malformed ReviewGraph state") from None
-    if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict.keys()):
+    if type(_ORIG_RG_LOG_PROP) is not property or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP:
+        raise BarFrameworkStepError("review_graph: missing or replaced log property")
+    for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST):
+        for base in cls.__mro__:
+            original = _ORIG_NAMESPACES.get(base)
+            if original is None:
+                raise BarFrameworkStepError("review_graph: unexpected base class")
+            for key, value in vars(base).items():
+                if type(key) is not str:
+                    raise BarFrameworkStepError("review_graph: invalid class key")
+                if key in _RG_FIELDS or key == "_owner":
+                    raise BarFrameworkStepError("review_graph: class shadows instance data")
+                if original.get(key) is not value and any(
+                    hasattr(type(value), attr) for attr in ("__get__", "__set__", "__delete__")
+                ):
+                    raise BarFrameworkStepError("review_graph: unexpected descriptor")
+
+    rg_dict = object.__getattribute__(review_graph, "__dict__")
+    if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict) or set(rg_dict) != _RG_FIELDS:
         raise BarFrameworkStepError("review_graph: invalid ReviewGraph __dict__")
-    if "a" not in rg_dict or "log" not in rg_dict:
-        raise BarFrameworkStepError("review_graph: missing required attributes")
     artifacts = rg_dict["a"]
-    log_entries = rg_dict["log"]
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    log_entries = rg_dict["_log_entries"]
+    if (
+        type(artifacts) is not dict
+        or type(rg_dict["_events"]) is not list
+        or type(log_entries) is not _ORIG_AUDIT_LOG_LIST
+    ):
         raise BarFrameworkStepError("review_graph: malformed ReviewGraph containers")
+    log_dict = object.__getattribute__(log_entries, "__dict__")
+    if (
+        type(log_dict) is not dict
+        or not all(type(k) is str for k in log_dict)
+        or "_owner" not in log_dict
+        or object.__getattribute__(log_entries, "_owner") is not review_graph
+    ):
+        raise BarFrameworkStepError("review_graph: invalid audit log owner")
     for k_art, art_obj in artifacts.items():
-        if type(k_art) is not str or type(art_obj) is not _ARTIFACT_CLS:
+        if type(k_art) is not str or type(art_obj) is not _ORIG_ARTIFACT:
             raise BarFrameworkStepError("review_graph: invalid Artifact entry")
         try:
             art_dict = object.__getattribute__(art_obj, "__dict__")
@@ -169,7 +210,7 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         "attached": True,
         "mutated": False,
         "n_artifacts": int(len(artifacts)),
-        "n_log_entries": int(len(log_entries)),
+        "n_log_entries": list.__len__(log_entries),
     }
 
 
@@ -215,6 +256,7 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
     thr_z = _exact_float(raw_thr["min_section_modulus_mm3"], f"{label}.thresholds.min_section_modulus_mm3", allow_zero=False)
     thr_si = _exact_float(raw_thr["max_inter_implant_span_mm"], f"{label}.thresholds.max_inter_implant_span_mm", allow_zero=False)
     thr_sc = _exact_float(raw_thr["max_cantilever_span_mm"], f"{label}.thresholds.max_cantilever_span_mm", allow_zero=True)
+    thr_ap_ratio = _exact_float(raw_thr["max_cantilever_to_ap_ratio"], f"{label}.thresholds.max_cantilever_to_ap_ratio")
     thr_sr = _exact_float(
         raw_thr["max_cantilever_bending_stress_ratio"],
         f"{label}.thresholds.max_cantilever_bending_stress_ratio",
@@ -253,6 +295,8 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
     site_ids: List[str] = []
     walls: List[float] = []
     gaps: List[float] = []
+    platforms: List[Tuple[float, float, float]] = []
+    axes: List[Tuple[float, float, float]] = []
     copings_payload: List[Dict[str, Any]] = []
     for idx, c_obj in enumerate(cop_items):
         clbl = f"{label}.coping_results[{idx}]"
@@ -271,8 +315,12 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
         seen_sites.add(dk)
         site_ids.append(sid)
 
-        _exact_vec3(raw_cspec["platform_lps"], f"{clbl}.spec.platform_lps")
+        platform = _exact_vec3(raw_cspec["platform_lps"], f"{clbl}.spec.platform_lps")
+        if platform in platforms:
+            raise BarFrameworkStepError(f"{clbl}: coincident coping platforms")
+        platforms.append(platform)
         ax = _exact_vec3(raw_cspec["axis_lps"], f"{clbl}.spec.axis_lps", max_abs=2.0)
+        axes.append(ax)
         if abs(_scaled_norm3(*ax) - 1.0) > _UNIT_NORM_TOL:
             raise BarFrameworkStepError(f"{clbl}.spec.axis_lps: not unit length")
         r_out = _exact_float(raw_cspec["coping_outer_radius_mm"], f"{clbl}.spec.coping_outer_radius_mm", allow_zero=False, max_abs=50.0)
@@ -315,6 +363,8 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
     segs_payload: List[Dict[str, Any]] = []
     e_mpa = e_gpa * 1000.0
 
+    # Rebuild the fixed-support graph directly from the validated raw coordinates.
+    links = {p: set() for p in platforms}
     for idx, s_obj in enumerate(seg_items):
         slbl = f"{label}.segment_results[{idx}]"
         try:
@@ -340,10 +390,17 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
         is_cant = raw_sspec["is_cantilever"]
         if type(is_cant) is not bool or type(raw_s["is_cantilever"]) is not bool or raw_s["is_cantilever"] != is_cant:
             raise BarFrameworkStepError(f"{slbl}.is_cantilever: invalid or inconsistent")
+        if p0 not in links or is_cant == (p1 in links):
+            raise BarFrameworkStepError(f"{slbl}: unsupported or mislabeled span")
+        if not is_cant:
+            links[p0].add(p1)
+            links[p1].add(p0)
         b = _exact_float(raw_sspec["width_mm"], f"{slbl}.spec.width_mm", allow_zero=False, max_abs=100.0)
         h = _exact_float(raw_sspec["height_mm"], f"{slbl}.spec.height_mm", allow_zero=False, max_abs=100.0)
         load_n = _exact_float(raw_sspec["design_load_n"], f"{slbl}.spec.design_load_n", allow_zero=False, max_abs=1e6)
 
+        if load_n < float_info.min:
+            raise BarFrameworkStepError(f"{slbl}: beam load underflow")
         if shape == "rectangular":
             area = b * h
             i_xx = (b * (h ** 3)) / 12.0
@@ -352,15 +409,18 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
             area = (_PI * b * h) / 4.0
             i_xx = (_PI * b * (h ** 3)) / 64.0
             z_xx = (_PI * b * (h ** 2)) / 32.0
+        rigidity = e_gpa * i_xx
+        divisor = (3.0 if is_cant else 192.0) * e_mpa * i_xx
+        if not all(_ISFINITE(v) and v > 0.0 for v in (h, i_xx, z_xx, rigidity, divisor, y_mpa)):
+            raise BarFrameworkStepError(f"{slbl}: invalid or underflowed beam denominator")
         slend = span_len / h
-        didx = (span_len ** 3) / (e_gpa * i_xx)
+        didx = (span_len ** 3) / rigidity
+        delta_mm = (load_n * (span_len ** 3)) / divisor
         if is_cant:
             moment = load_n * span_len
-            delta_mm = (load_n * (span_len ** 3)) / (3.0 * e_mpa * i_xx)
             cant_spans.append(span_len)
         else:
             moment = (load_n * span_len) / 8.0
-            delta_mm = (load_n * (span_len ** 3)) / (192.0 * e_mpa * i_xx)
             inter_spans.append(span_len)
         stress = moment / z_xx
         s_ratio = stress / y_mpa
@@ -378,7 +438,9 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
             ("bending_stress_ratio", s_ratio),
             ("max_deflection_um", defl_um),
         ):
-            got_v = _exact_float(raw_s[fname], f"{slbl}.{fname}", allow_zero=True)
+            if not _ISFINITE(exp_v) or exp_v <= 0.0:
+                raise BarFrameworkStepError(f"{slbl}.{fname}: invalid or underflowed mechanics metric")
+            got_v = _exact_float(raw_s[fname], f"{slbl}.{fname}", allow_zero=False)
             if abs(got_v - exp_v) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_v)):
                 raise BarFrameworkStepError(f"{slbl}.{fname}: tampered or inconsistent with spec")
 
@@ -411,10 +473,25 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
     if len(inter_spans) != n_int or len(cant_spans) != n_can:
         raise BarFrameworkStepError(f"{label}: segment counts inconsistent with segment_results")
 
+    reached = {platforms[0]}
+    frontier = [platforms[0]]
+    while frontier:
+        for neighbor in links[frontier.pop()] - reached:
+            reached.add(neighbor)
+            frontier.append(neighbor)
+    if len(reached) != n_cop:
+        raise BarFrameworkStepError(f"{label}: disconnected coping supports")
+    terminals = [i for i, point in enumerate(platforms) if len(links[point]) == 1]
+    try:
+        support_area, spread = _SUPPORT_GEOMETRY(platforms, axes, terminals)
+    except _QC_ERROR_CLS:
+        raise BarFrameworkStepError(f"{label}: invalid support geometry") from None
+
     exp_min_area = min(areas)
     exp_min_z = min(z_vals)
     exp_max_int: Optional[float] = max(inter_spans) if inter_spans else None
     exp_max_can: Optional[float] = max(cant_spans) if cant_spans else None
+    exp_ap_ratio = exp_max_can / spread if exp_max_can is not None else None
     exp_max_slend = max(slends)
     exp_max_didx = max(didxs)
     exp_max_stress = max(stresses)
@@ -424,6 +501,8 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
     exp_min_wall = min(walls)
 
     for fname, exp_v in (
+        ("support_polygon_area_mm2", support_area),
+        ("ap_spread_mm", spread),
         ("min_area_mm2", exp_min_area),
         ("min_section_modulus_mm3", exp_min_z),
         ("max_slenderness_ratio", exp_max_slend),
@@ -434,13 +513,14 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
         ("max_sheffield_gap_um", exp_max_gap),
         ("min_coping_wall_mm", exp_min_wall),
     ):
-        got_v = _exact_float(raw_qc[fname], f"{label}.{fname}", allow_zero=True)
+        got_v = _exact_float(raw_qc[fname], f"{label}.{fname}", allow_zero=fname == "max_sheffield_gap_um")
         if abs(got_v - exp_v) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_v)):
             raise BarFrameworkStepError(f"{label}.{fname}: tampered or inconsistent")
 
     for fname, exp_opt in (
         ("max_inter_implant_span_mm", exp_max_int),
         ("max_cantilever_span_mm", exp_max_can),
+        ("cantilever_to_ap_ratio", exp_ap_ratio),
     ):
         got_opt = raw_qc[fname]
         if exp_opt is None:
@@ -460,6 +540,8 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
         exp_reasons_list.append("INTER_IMPLANT_SPAN_EXCEEDED")
     if exp_max_can is not None and exp_max_can > thr_sc + _boundary_tol(thr_sc):
         exp_reasons_list.append("CANTILEVER_SPAN_EXCEEDED")
+    if exp_ap_ratio is not None and exp_ap_ratio > thr_ap_ratio + _boundary_tol(thr_ap_ratio):
+        exp_reasons_list.append("CANTILEVER_RATIO_EXCEEDED")
     if exp_max_ratio > thr_sr + _boundary_tol(thr_sr):
         exp_reasons_list.append("BENDING_STRESS_SAFETY_VIOLATION")
     if exp_max_gap > thr_sg + _boundary_tol(thr_sg):
@@ -496,6 +578,9 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
             "min_section_modulus_mm3": exp_min_z,
             "max_inter_implant_span_mm": exp_max_int,
             "max_cantilever_span_mm": exp_max_can,
+            "support_polygon_area_mm2": support_area,
+            "ap_spread_mm": spread,
+            "cantilever_to_ap_ratio": exp_ap_ratio,
             "max_slenderness_ratio": exp_max_slend,
             "max_deflection_index_mm_per_gpa": exp_max_didx,
             "max_bending_stress_mpa": exp_max_stress,
@@ -509,6 +594,7 @@ def _verify_single_framework(qc_obj: Any, label: str) -> Dict[str, Any]:
             "min_section_modulus_mm3": thr_z,
             "max_inter_implant_span_mm": thr_si,
             "max_cantilever_span_mm": thr_sc,
+            "max_cantilever_to_ap_ratio": thr_ap_ratio,
             "max_cantilever_bending_stress_ratio": thr_sr,
             "max_sheffield_passive_gap_um": thr_sg,
             "min_coping_collar_wall_mm": thr_cw,
@@ -576,6 +662,10 @@ def bar_framework_diagnostics(
     int_vals = [e["metrics"]["max_inter_implant_span_mm"] for e in verified_entries if e["metrics"]["max_inter_implant_span_mm"] is not None]
     can_vals = [e["metrics"]["max_cantilever_span_mm"] for e in verified_entries if e["metrics"]["max_cantilever_span_mm"] is not None]
 
+    ap_ratios = [
+        e["metrics"]["cantilever_to_ap_ratio"] for e in verified_entries
+        if e["metrics"]["cantilever_to_ap_ratio"] is not None
+    ]
     payload: Dict[str, Any] = {
         "schema_version": "v2_159.bar_framework_qc.v1",
         "case_tag": clean_case_tag,
@@ -592,6 +682,9 @@ def bar_framework_diagnostics(
             "min_section_modulus_mm3": min(e["metrics"]["min_section_modulus_mm3"] for e in verified_entries),
             "max_inter_implant_span_mm": max(int_vals) if int_vals else None,
             "max_cantilever_span_mm": max(can_vals) if can_vals else None,
+            "cantilever_to_ap_ratio": max(ap_ratios) if ap_ratios else None,
+            "ap_spread_mm": min(e["metrics"]["ap_spread_mm"] for e in verified_entries),
+            "support_polygon_area_mm2": min(e["metrics"]["support_polygon_area_mm2"] for e in verified_entries),
             "max_bending_stress_mpa": max(e["metrics"]["max_bending_stress_mpa"] for e in verified_entries),
             "max_bending_stress_ratio": max(e["metrics"]["max_bending_stress_ratio"] for e in verified_entries),
             "max_tip_deflection_um": max(e["metrics"]["max_tip_deflection_um"] for e in verified_entries),

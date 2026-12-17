@@ -70,6 +70,7 @@ def _default_thresholds(**overrides: float) -> BarFrameworkThresholds:
         min_section_modulus_mm3=9.0,
         max_inter_implant_span_mm=18.0,
         max_cantilever_span_mm=12.0,
+        max_cantilever_to_ap_ratio=3.0,
         max_cantilever_bending_stress_ratio=0.50,
         max_sheffield_passive_gap_um=50.0,
         min_coping_collar_wall_mm=0.8,
@@ -207,11 +208,8 @@ def test_ti6al4v_allon4_milled_bar_analytical_pass_and_diagnostics() -> None:
 def test_elliptical_vs_rectangular_exact_euler_bernoulli_formulas() -> None:
     """Verify exact A, I_xx, Z_xx, slenderness, deflection index & fixed-fixed vs cantilever formulas to < 1e-12."""
     b, h, L_c, L_i, F, E_gpa = 4.0, 5.0, 10.0, 12.0, 200.0, 110.0
-    cop = (BarCopingNodeSpec("C1", (0, 0, 0), (0, 0, 1), 2.5, 1.2, 20.0),)
-    segs = (
-        BarSpanSegmentSpec("S-CANT", (0, 0, 0), (L_c, 0, 0), True, b, h, F),
-        BarSpanSegmentSpec("S-INTER", (0, 0, 0), (0, L_i, 0), False, b, h, F),
-    )
+    cop = _allon4_copings()
+    segs = _allon4_segments(width=b, height=h, cant_len=L_c, load_n=F)
     qc_el = evaluate_bar_framework_qc(_ti6al4v("elliptical"), cop, segs, thresholds=_default_thresholds())
     seg_map = {s.segment_id: s for s in qc_el.segment_results}
 
@@ -219,7 +217,7 @@ def test_elliptical_vs_rectangular_exact_euler_bernoulli_formulas() -> None:
     i_exp = math.pi * b * (h**3) / 64.0
     z_exp = math.pi * b * (h**2) / 32.0
 
-    sc = seg_map["S-CANT"]
+    sc = seg_map["SEG-CANT-L"]
     assert sc.cross_section_area_mm2 == pytest.approx(a_exp, abs=1e-12)
     assert sc.second_moment_mm4 == pytest.approx(i_exp, abs=1e-12)
     assert sc.section_modulus_mm3 == pytest.approx(z_exp, abs=1e-12)
@@ -228,18 +226,22 @@ def test_elliptical_vs_rectangular_exact_euler_bernoulli_formulas() -> None:
     assert sc.max_bending_moment_n_mm == pytest.approx(F * L_c, abs=1e-12)
     assert sc.max_deflection_um == pytest.approx(((F * L_c**3) / (3.0 * E_gpa * 1000.0 * i_exp)) * 1000.0, abs=1e-12)
 
-    si = seg_map["S-INTER"]
+    si = seg_map["SEG-INT-ANT"]
     assert si.max_bending_moment_n_mm == pytest.approx(F * L_i / 8.0, abs=1e-12)
     assert si.max_deflection_um == pytest.approx(((F * L_i**3) / (192.0 * E_gpa * 1000.0 * i_exp)) * 1000.0, abs=1e-12)
 
 
 def test_undersized_area_modulus_and_excessive_spans_fail() -> None:
     """Thin 2.5x3.0 mm cross-section and excessive inter-implant (22 mm) / cantilever (15 mm) spans -> FAIL."""
-    segs = (
-        BarSpanSegmentSpec("S-INT", (0, 0, 0), (22.0, 0, 0), False, 2.5, 3.0, 100.0),
-        BarSpanSegmentSpec("S-CAN", (22.0, 0, 0), (37.0, 0, 0), True, 2.5, 3.0, 100.0),
-    )
-    qc = evaluate_bar_framework_qc(_ti6al4v(), _allon4_copings(), segs, thresholds=_default_thresholds())
+    # Move the anterior pair symmetrically to make a supported 22 mm central span.
+    left, right = (-11.0, 4.0, 0.0), (11.0, 4.0, 0.0)
+    cop = list(_allon4_copings())
+    cop[1], cop[2] = replace(cop[1], platform_lps=left), replace(cop[2], platform_lps=right)
+    segs = list(_allon4_segments(width=2.5, height=3.0, cant_len=15.0, load_n=100.0))
+    segs[1] = replace(segs[1], end_lps=left)
+    segs[2] = replace(segs[2], start_lps=left, end_lps=right)
+    segs[3] = replace(segs[3], start_lps=right)
+    qc = evaluate_bar_framework_qc(_ti6al4v(), cop, segs, thresholds=_default_thresholds())
     assert qc.status == "FAIL"
     assert qc.min_area_mm2 == pytest.approx(7.5, abs=1e-12)
     assert qc.min_section_modulus_mm3 == pytest.approx(3.75, abs=1e-12)
@@ -306,6 +308,7 @@ def test_se3_1000mm_16x_invariance_permutation_and_exact_boundary() -> None:
         min_section_modulus_mm3=ref.min_section_modulus_mm3,
         max_inter_implant_span_mm=float(ref.max_inter_implant_span_mm),
         max_cantilever_span_mm=float(ref.max_cantilever_span_mm),
+        max_cantilever_to_ap_ratio=ref.cantilever_to_ap_ratio,
         max_cantilever_bending_stress_ratio=ref.max_bending_stress_ratio,
         max_sheffield_passive_gap_um=ref.max_sheffield_gap_um,
         min_coping_collar_wall_mm=ref.min_coping_wall_mm,
@@ -318,6 +321,9 @@ def test_se3_1000mm_16x_invariance_permutation_and_exact_boundary() -> None:
         c_t, s_t = _transform_framework(cops, segs, rot, trans)
         res = evaluate_bar_framework_qc(mat, c_t, s_t, thresholds=exact_thr)
         assert res.status == "PASS"
+        assert res.ap_spread_mm == pytest.approx(ref.ap_spread_mm, abs=1e-11)
+        assert res.cantilever_to_ap_ratio == pytest.approx(ref.cantilever_to_ap_ratio, abs=1e-11)
+        assert res.support_polygon_area_mm2 == pytest.approx(ref.support_polygon_area_mm2, abs=1e-11)
         assert res.min_area_mm2 == pytest.approx(ref.min_area_mm2, abs=1e-11)
         assert res.min_section_modulus_mm3 == pytest.approx(ref.min_section_modulus_mm3, abs=1e-11)
         assert res.max_cantilever_span_mm == pytest.approx(ref.max_cantilever_span_mm, abs=1e-11)
@@ -376,10 +382,13 @@ def test_1e200_1e_320_axis_safety_and_input_hardening() -> None:
     with pytest.raises(BarFrameworkQCError):
         evaluate_bar_framework_qc(_ti6al4v(), (c_nfc, c_nfd), _allon4_segments(), thresholds=_default_thresholds())
 
-    s_a = BarSpanSegmentSpec("SEG1", (0, 0, 0), (10, 0, 0), True, 4.0, 5.0, 100.0)
-    s_b = BarSpanSegmentSpec("SEG\uff11", (10, 0, 0), (20, 0, 0), True, 4.0, 5.0, 100.0)
-    with pytest.raises(BarFrameworkQCError):
-        evaluate_bar_framework_qc(_ti6al4v(), _allon4_copings(), (s_a, s_b), thresholds=_default_thresholds())
+    segs = list(_allon4_segments())
+    with pytest.raises(BarFrameworkQCError, match="FORBIDDEN_UNICODE_CATEGORY"):
+        replace(segs[0], segment_id="SEG\uff11")
+    segs[0] = replace(segs[0], segment_id="SEG1")
+    segs[1] = replace(segs[1], segment_id="seg1")
+    with pytest.raises(BarFrameworkQCError, match="duplicate segment_id"):
+        evaluate_bar_framework_qc(_ti6al4v(), _allon4_copings(), segs, thresholds=_default_thresholds())
 
 
 # ---------------------------------------------------------------------------
@@ -423,9 +432,12 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
     with pytest.raises(BarFrameworkStepError):
         bar_framework_diagnostics(qc_ok, case_tag="PatientName:NguyenVanA")
 
-    # Duplicate NFKC case_id in multi-framework sequence rejected!
-    qc_dup = evaluate_bar_framework_qc(_ti6al4v(), _allon4_copings(), _allon4_segments(), thresholds=_default_thresholds(), case_id="BAR-ALLON\uff14")
-    with pytest.raises(BarFrameworkStepError):
+    with pytest.raises(BarFrameworkQCError, match="FORBIDDEN_UNICODE_CATEGORY"):
+        evaluate_bar_framework_qc(
+            _ti6al4v(), _allon4_copings(), _allon4_segments(), thresholds=_default_thresholds(), case_id="BAR-ALLON\uff14"
+        )
+    qc_dup = replace(qc_ok, case_id="bar-allon4")
+    with pytest.raises(BarFrameworkStepError, match="duplicate case_id"):
         bar_framework_diagnostics((qc_ok, qc_dup))
 
     # EvilStr __dict__ key & subclass @property shadowing rejected.
@@ -499,7 +511,11 @@ def test_tamper_proofing_monkeypatch_evilstr_and_review_graph_immutability(monke
     ],
 )
 def test_phi_dicom_f06_zero_echo_rejection(bad_id: str, secret: str) -> None:
-    """All 21 PHI/DICOM/F06/homoglyph payloads rejected with ZERO echo across all IDs."""
+    _assert_zero_echo(bad_id, secret)
+
+
+def _assert_zero_echo(bad_id: str, secret: str) -> None:
+    """Reject PHI/DICOM/F06/homoglyph payloads without echo across all IDs."""
     with pytest.raises(BarFrameworkQCError) as e_mat:
         BarMaterialSpec(bad_id, 110.0, 880.0)
     with pytest.raises(BarFrameworkQCError) as e_cop:
@@ -523,8 +539,9 @@ def test_clean_vietnamese_and_dental_labels_pass() -> None:
     """Clean Vietnamese ('Hàm dưới: răng 46', 'huấn_luyện_mô_hình') and technical labels PASS."""
     for clean_id in ("Hàm dưới: răng 46", "huấn_luyện_mô_hình", "BAR-ALLON4", "TI-6AL-4V", "QUAD_1"):
         mat = BarMaterialSpec(clean_id, 110.0, 880.0)
-        cop = (BarCopingNodeSpec(clean_id, (0, 0, 0), (0, 0, 1), 2.5, 1.3, 25.0),)
-        seg = (BarSpanSegmentSpec(clean_id, (0, 0, 0), (10, 0, 0), True, 4.0, 5.0, 200.0),)
+        cop, seg = list(_allon4_copings()), list(_allon4_segments())
+        cop[0] = replace(cop[0], site_id=clean_id)
+        seg[0] = replace(seg[0], segment_id=clean_id)
         qc = evaluate_bar_framework_qc(mat, cop, seg, thresholds=_default_thresholds(), case_id=clean_id)
         assert qc.status == "PASS"
         diag = bar_framework_diagnostics(qc, case_tag=clean_id)
@@ -565,9 +582,265 @@ def test_real_lower_and_real_upper_bar_framework_smoke(case_key: str) -> None:
     assert qc.min_area_mm2 == pytest.approx(20.0, abs=1e-11)
     assert qc.max_bending_stress_mpa == pytest.approx(120.0, abs=1e-11)
     assert qc.max_sheffield_gap_um == pytest.approx(30.0, abs=1e-11)
+    assert qc.ap_spread_mm == pytest.approx(4.0, abs=1e-11)
+    assert qc.cantilever_to_ap_ratio == pytest.approx(2.5, abs=1e-11)
 
     diag = bar_framework_diagnostics(qc, case_tag=f"TAG-{case_key.upper()}", review_graph=rg)
     assert ({k: (v.state, v.version) for k, v in rg.a.items()}, deepcopy(rg.log)) == rg_before
     assert diag["status"] == "PASS"
     assert diag["phi_free"] is True
     assert json.loads(json.dumps(diag, allow_nan=False)) == diag
+
+
+# R2 audit regressions. Replay must stand on its own even with core validation disabled.
+def _bar(**limits: float) -> BarFrameworkQC:
+    return evaluate_bar_framework_qc(
+        _ti6al4v(), _allon4_copings(), _allon4_segments(), thresholds=_default_thresholds(**limits)
+    )
+
+
+def _reject_replay(qc: BarFrameworkQC, monkeypatch: pytest.MonkeyPatch, match: str = "") -> None:
+    with pytest.raises(BarFrameworkQCError):
+        qc.validate()
+    with monkeypatch.context() as patch:
+        patch.setattr(BarFrameworkQC, "validate", lambda self: None)
+        with pytest.raises(BarFrameworkStepError, match=match):
+            bar_framework_diagnostics(qc)
+
+
+def test_current_graph_schema_owner_and_read_only_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    qc = _bar()
+    assert bar_framework_diagnostics(qc, review_graph=None)["review_graph"] == {"attached": False, "mutated": False}
+    populated = ReviewGraph()
+    populated.add(Artifact("bar", "prosthetic"))
+    for graph in (ReviewGraph(), populated, deepcopy(populated)):
+        before = deepcopy(vars(graph))
+        identities = {key: id(value) for key, value in vars(graph).items()}
+        assert bar_framework_diagnostics(qc, review_graph=graph)["review_graph"] == {
+            "attached": True, "mutated": False, "n_artifacts": len(graph.a), "n_log_entries": len(graph.log),
+        }
+        assert vars(graph) == before
+        assert {key: id(value) for key, value in vars(graph).items()} == identities
+        assert graph.log._owner is graph
+
+    class SubGraph(ReviewGraph):
+        pass
+
+    class SubArtifact(Artifact):
+        pass
+
+    class TrapKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("untrusted key compared before type check")
+
+    def reject(graph):
+        with pytest.raises(BarFrameworkStepError):
+            bar_framework_diagnostics(qc, review_graph=graph)
+
+    reject(SubGraph())
+    legacy = ReviewGraph()
+    vars(legacy).clear()
+    vars(legacy).update(a={}, log=[])
+    reject(legacy)
+    for field, value in (
+        ("log", []), ("_log_entries", []), ("_log_entries", ReviewGraph().log),
+        ("_events", ()), ("a", {TrapKey("bar"): Artifact("bar", "prosthetic")}),
+        ("a", {"bar": SubArtifact("bar", "prosthetic")}),
+    ):
+        graph = ReviewGraph()
+        vars(graph)[field] = value
+        reject(graph)
+    for field in tuple(vars(populated)):
+        graph = ReviewGraph()
+        value = vars(graph).pop(field)
+        reject(graph)
+        graph.__dict__ = {TrapKey(field): value, **vars(graph)}
+        reject(graph)
+    graph = ReviewGraph()
+    del vars(graph.log)["_owner"]
+    reject(graph)
+
+    graph = ReviewGraph()
+    log_cls = type(graph.log)
+    with monkeypatch.context() as patch:
+        patch.delattr(ReviewGraph, "log")
+        reject(graph)
+    for cls, field in [(ReviewGraph, k) for k in (*vars(graph), "log")] + [(log_cls, "_owner")]:
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, field, property(lambda self: pytest.fail("injected descriptor invoked")), raising=False)
+            reject(graph)
+
+
+def test_fixed_support_incidence_relabel_and_connectivity(monkeypatch: pytest.MonkeyPatch) -> None:
+    copings, segments = _allon4_copings(), _allon4_segments(cant_len=15.0)
+    thresholds = _default_thresholds()
+    qc = evaluate_bar_framework_qc(_ti6al4v(), copings, segments, thresholds=thresholds)
+    assert qc.status == "FAIL" and "CANTILEVER_SPAN_EXCEEDED" in qc.failure_reasons
+    with pytest.raises(BarFrameworkQCError, match="endpoints"):
+        evaluate_bar_framework_qc(
+            _ti6al4v(), copings, [replace(s, is_cantilever=False) for s in segments], thresholds=thresholds
+        )
+    with pytest.raises(BarFrameworkQCError):
+        evaluate_bar_framework_qc(_ti6al4v(), copings[:1], segments[2:3], thresholds=thresholds)
+    qc = deepcopy(qc)
+    for beam in qc.segment_results:
+        object.__setattr__(beam.spec, "is_cantilever", False)
+        object.__setattr__(beam, "is_cantilever", False)
+    _reject_replay(qc, monkeypatch, "mislabeled")
+
+    # Keep all mechanics intact by translating the entire beam off its support.
+    for cantilever in (True, False):
+        qc = _bar()
+        span = next(s.spec for s in qc.segment_results if s.is_cantilever is cantilever)
+        for field in ("start_lps", "end_lps"):
+            x, y, z = getattr(span, field)
+            object.__setattr__(span, field, (x, y, z + 1.0))
+        _reject_replay(qc, monkeypatch, "unsupported")
+
+    # Two components with all fixed endpoints individually supported.
+    with pytest.raises(BarFrameworkQCError, match="disconnected"):
+        evaluate_bar_framework_qc(_ti6al4v(), copings, segments[:2] + segments[3:], thresholds=thresholds)
+    qc = _bar()
+    remaining = tuple(s for s in qc.segment_results if s.segment_id != "SEG-INT-ANT")
+    object.__setattr__(qc, "segment_results", remaining)
+    object.__setattr__(qc, "n_segments", len(remaining))
+    object.__setattr__(qc, "n_inter_implant_segments", 2)
+    _reject_replay(qc, monkeypatch, "disconnected")
+
+
+def _arch_depth(depth: float):
+    def point(p):
+        return (p[0], p[1] * depth / 4.0, p[2])
+    copings = tuple(replace(c, platform_lps=point(c.platform_lps)) for c in _allon4_copings())
+    segments = tuple(
+        replace(s, start_lps=point(s.start_lps),
+                end_lps=(s.start_lps[0], -10.0, 0.0) if s.is_cantilever else point(s.end_lps))
+        for s in _allon4_segments()
+    )
+    return copings, segments
+
+
+@pytest.mark.parametrize("depth,expected", [(4.0, "PASS"), (1.0, "FAIL")])
+def test_bilateral_ap_geometry_and_mandatory_ratio(depth, expected, monkeypatch):
+    limits = _default_thresholds()
+    qc = evaluate_bar_framework_qc(_ti6al4v(), *_arch_depth(depth), thresholds=limits)
+    diag = bar_framework_diagnostics(qc)
+    assert diag["status"] == qc.status == expected
+    assert diag["metrics"]["ap_spread_mm"] == qc.ap_spread_mm == depth
+    assert diag["metrics"]["support_polygon_area_mm2"] == qc.support_polygon_area_mm2 == 22.0 * depth
+    assert diag["metrics"]["cantilever_to_ap_ratio"] == qc.cantilever_to_ap_ratio == 10.0 / depth
+    assert diag["frameworks"][0]["thresholds"]["max_cantilever_to_ap_ratio"] == 3.0
+    if expected == "FAIL":
+        assert qc.failure_reasons == ("CANTILEVER_RATIO_EXCEEDED",)
+        object.__setattr__(qc, "status", "PASS")
+        object.__setattr__(qc, "passed", True)
+        object.__setattr__(qc, "failure_reasons", ())
+        _reject_replay(qc, monkeypatch, "inconsistent with mechanics")
+    else:
+        object.__setattr__(qc, "ap_spread_mm", 40.0)
+        _reject_replay(qc, monkeypatch, "ap_spread_mm")
+
+
+def test_ratio_threshold_domain_and_fixed_only_bar(monkeypatch):
+    limits = vars(_default_thresholds()).copy()
+    del limits["max_cantilever_to_ap_ratio"]
+    with pytest.raises(TypeError):
+        BarFrameworkThresholds(**limits)
+    for bad in (None, True, -1.0, math.inf, math.nan):
+        with pytest.raises(BarFrameworkQCError):
+            _default_thresholds(max_cantilever_to_ap_ratio=bad)
+    assert _bar(max_cantilever_to_ap_ratio=2.5).status == "PASS"
+    assert _bar(max_cantilever_to_ap_ratio=2.4999).failure_reasons == ("CANTILEVER_RATIO_EXCEEDED",)
+    qc = evaluate_bar_framework_qc(
+        _ti6al4v(), _allon4_copings(), _allon4_segments()[1:-1],
+        thresholds=_default_thresholds(max_cantilever_to_ap_ratio=0.0),
+    )
+    assert qc.status == "PASS" and qc.cantilever_to_ap_ratio is None
+    assert bar_framework_diagnostics(qc)["metrics"]["cantilever_to_ap_ratio"] is None
+    object.__setattr__(qc.thresholds, "max_cantilever_to_ap_ratio", math.nan)
+    _reject_replay(qc, monkeypatch, "max_cantilever_to_ap_ratio")
+
+
+def test_degenerate_supports_and_collinear_replay(monkeypatch):
+    collapsed = tuple(replace(c, platform_lps=(0.0, 0.0, 0.0)) for c in _allon4_copings())
+    for copings, spans in ((collapsed, _allon4_segments()), _arch_depth(0.0)):
+        with pytest.raises(BarFrameworkQCError):
+            evaluate_bar_framework_qc(_ti6al4v(), copings, spans, thresholds=_default_thresholds())
+    qc = _bar()
+    for c in qc.coping_results:
+        object.__setattr__(c.spec, "platform_lps", (0.0, 0.0, 0.0))
+    _reject_replay(qc, monkeypatch, "coincident")
+    # Unfold onto a line while preserving every span length and incidence.
+    qc = _bar()
+    offset = 6.0 + math.hypot(10.0, 4.0)
+
+    def flatten(p):
+        x = abs(p[0])
+        return (math.copysign(x if x == 6.0 else offset + x - 16.0, p[0]), 0.0, 0.0)
+
+    for c in qc.coping_results:
+        object.__setattr__(c.spec, "platform_lps", flatten(c.spec.platform_lps))
+    for s in qc.segment_results:
+        object.__setattr__(s.spec, "start_lps", flatten(s.spec.start_lps))
+        object.__setattr__(s.spec, "end_lps", flatten(s.spec.end_lps))
+    _reject_replay(qc, monkeypatch, "invalid support geometry")
+
+
+@pytest.mark.parametrize("marker", ["sitehu", "sitehu_850", "d1bone", "d2bone", "d3bone", "d4bone", "d5bone", "xSiteHu850"])
+def test_glued_f06_zero_echo_in_raw_replay(marker, monkeypatch):
+    _assert_zero_echo(marker, marker)
+    for field in ("case_id", "material_code", "site_id", "segment_id"):
+        qc = _bar()
+        targets = {
+            "case_id": (qc,), "material_code": (qc.material,),
+            "site_id": (qc.coping_results[-1], qc.coping_results[-1].spec),
+            "segment_id": (qc.segment_results[-1], qc.segment_results[-1].spec),
+        }
+        for obj in targets[field]:
+            object.__setattr__(obj, field, marker)
+        with pytest.raises(BarFrameworkQCError) as core_error:
+            qc.validate()
+        with monkeypatch.context() as patch:
+            patch.setattr(BarFrameworkQC, "validate", lambda self: None)
+            with pytest.raises(BarFrameworkStepError) as step_error:
+                bar_framework_diagnostics(qc)
+        for error in (core_error, step_error):
+            assert marker not in str(error.value) and marker not in repr(error.value)
+
+
+@pytest.mark.parametrize("shape", ["rectangular", "elliptical"])
+@pytest.mark.parametrize("field,bad", [("design_load_n", 5e-324), ("height_mm", 1e-120)])
+def test_underflow_domain_errors_in_both_paths(shape, field, bad, monkeypatch):
+    spans = _allon4_segments()
+    with pytest.raises(BarFrameworkQCError, match="underflow"):
+        evaluate_bar_framework_qc(
+            _ti6al4v(shape), _allon4_copings(), [replace(s, **{field: bad}) for s in spans],
+            thresholds=_default_thresholds(),
+        )
+    qc = evaluate_bar_framework_qc(_ti6al4v(shape), _allon4_copings(), spans, thresholds=_default_thresholds())
+    object.__setattr__(qc.segment_results[0].spec, field, bad)
+    _reject_replay(qc, monkeypatch, "underflow")
+
+
+@pytest.mark.parametrize("metric", ["gap", "beam"])
+def test_forged_boundary_pass_classified_from_specs_only(metric, monkeypatch):
+    if metric == "gap":
+        qc = evaluate_bar_framework_qc(
+            _ti6al4v(), _allon4_copings(gap_um=50.00000008), _allon4_segments(), thresholds=_default_thresholds()
+        )
+        for c in qc.coping_results:
+            object.__setattr__(c, "sheffield_passive_gap_um", 50.00000004)
+        object.__setattr__(qc, "max_sheffield_gap_um", 50.00000004)
+    else:
+        qc = _bar(max_cantilever_span_mm=10.0 - 1.6e-8)
+        for s in qc.segment_results:
+            if s.is_cantilever:
+                object.__setattr__(s, "span_length_mm", 10.0 - 8e-9)
+        object.__setattr__(qc, "max_cantilever_span_mm", 10.0 - 8e-9)
+    assert qc.status == "FAIL"
+    object.__setattr__(qc, "passed", True)
+    object.__setattr__(qc, "status", "PASS")
+    object.__setattr__(qc, "failure_reasons", ())
+    _reject_replay(qc, monkeypatch, "inconsistent with mechanics")

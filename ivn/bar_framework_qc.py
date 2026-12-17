@@ -11,7 +11,7 @@ Design & governance invariants:
 - Exact SE(3) 1000 mm rigid-transform invariance (< 1e-11), coping/segment permutation
   invariance, and scale-aware ULP boundary tolerance ``1e-9 * max(1.0, abs(thr))``.
 - Reuses canonical ``ivn.phi_f06_guard`` directly via module-load immutable bindings
-  (zero duplicated PHI / DICOM / F06 regexes, strict zero-echo errors).
+  plus a local zero-echo check for glued F06 markers.
 - Scaled-norm safe on ``1e200`` and subnormal ``1e-320`` axis vectors; recursively rejects
   ``bool`` / ``np.bool_`` / ``UserList`` / ``deque`` / ``10**400`` / ``NaN`` / ``Inf`` /
   subclassed scalars & strings; rejects NFC/NFD/NFKC duplicate ``site_id`` / ``segment_id``.
@@ -22,11 +22,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as _dc_fields
 import math as _math_mod
+import re
+from sys import float_info
 import unicodedata as _unicodedata_mod
-from typing import Any, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.ap_spread_qc import _convex_hull_ccw
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
     validate_clean_identifier,
@@ -74,6 +77,7 @@ BAR_FRAMEWORK_FAILURE_REASON_ORDER: Tuple[str, ...] = (
     "SECTION_MODULUS_TOO_SMALL",
     "INTER_IMPLANT_SPAN_EXCEEDED",
     "CANTILEVER_SPAN_EXCEEDED",
+    "CANTILEVER_RATIO_EXCEEDED",
     "BENDING_STRESS_SAFETY_VIOLATION",
     "SHEFFIELD_PASSIVE_GAP_EXCEEDED",
     "COPING_COLLAR_WALL_TOO_THIN",
@@ -118,9 +122,21 @@ def _canonical_dup_key(text: str) -> str:
     return _NORMALIZE("NFKC", _NORMALIZE("NFC", text)).casefold()
 
 
+# Local supplement for glued markers the shared guard does not tokenize.
+_GLUED_F06 = re.compile(r"sitehu|d[1-5]bone")
+
+
+def _validate_bar_identifier(value: Any, *, field_name: str) -> str:
+    clean = _VALIDATE_CLEAN_ID(value, field_name=field_name)
+    compact = "".join(ch for ch in _canonical_dup_key(clean) if ch.isalnum())
+    if _GLUED_F06.search(compact):
+        raise PhiF06GuardError("FORBIDDEN_F06_MARKER")
+    return clean
+
+
 def _validate_clean_id_domain(value: Any, field_name: str) -> str:
     try:
-        return _VALIDATE_CLEAN_ID(value, field_name=field_name)
+        return _validate_bar_identifier(value, field_name=field_name)
     except PhiF06GuardError as exc:
         raise BarFrameworkQCError(str(exc)) from None
 
@@ -245,10 +261,89 @@ def _check_unit_vec3(value: Any, label: str) -> Tuple[float, float, float]:
     return vec
 
 
+_Point = Tuple[float, float, float]
+
+
+def _support_geometry(
+    platforms: Sequence[_Point], axes: Sequence[_Point], terminals: Sequence[int],
+) -> Tuple[float, float]:
+    """Projected hull area and AP depth in the estimated occlusal plane.
+
+    The two terminal copings define the posterior line. Project perpendicular
+    to the mean coping axis and measure the greatest distance from this line.
+    This uses neither site names nor a fixed world axis.
+    """
+    if len(terminals) != 2 or len(platforms) < 3:
+        raise BarFrameworkQCError("cannot identify a bilateral terminal support line")
+    normal = np.mean(axes, axis=0)
+    norm = _HYPOT(*normal)
+    if not _ISFINITE(norm) or norm <= _UNIT_NORM_TOL:
+        raise BarFrameworkQCError("undefined mean coping axis")
+    normal /= norm
+    left, right = terminals
+    offsets = np.asarray(platforms) - platforms[left]
+    anterior = np.cross(normal, offsets[right])
+    baseline = _HYPOT(*anterior)
+    if not _ISFINITE(baseline) or baseline < _MIN_SPAN_LEN_MM:
+        raise BarFrameworkQCError("degenerate projected terminal support line")
+    anterior /= baseline
+    lateral = np.cross(anterior, normal)
+    projected = [(float(p @ lateral), float(p @ anterior)) for p in offsets]
+    for i, p in enumerate(projected):
+        if any(_math_mod.dist(p, prev) < _MIN_SPAN_LEN_MM for prev in projected[:i]):
+            raise BarFrameworkQCError("coincident projected coping platforms")
+    _, area = _convex_hull_ccw(projected)
+    spread = max(abs(y) for _, y in projected)
+    if not (_ISFINITE(area) and area > 0.0 and _ISFINITE(spread) and spread >= _MIN_SPAN_LEN_MM):
+        raise BarFrameworkQCError("degenerate support polygon or AP spread")
+    return area, spread
+
+
+def _check_supports(
+    copings: Sequence[BarCopingNodeSpec], segments: Sequence[BarSpanSegmentSpec],
+) -> Tuple[float, float]:
+    """Require shared LPS vertices and one connected set of fixed supports."""
+    platforms = [c.platform_lps for c in copings]
+    index = {point: i for i, point in enumerate(platforms)}
+    if len(index) != len(platforms):
+        raise BarFrameworkQCError("coincident coping platforms")
+    neighbors = [set() for _ in platforms]
+    for span in segments:
+        start, end = index.get(span.start_lps), index.get(span.end_lps)
+        if start is None or (end is None) != span.is_cantilever:
+            raise BarFrameworkQCError("span endpoints inconsistent with coping supports")
+        if end is not None:
+            neighbors[start].add(end)
+            neighbors[end].add(start)
+    visited = set()
+    pending = {0}
+    while pending:
+        node = pending.pop()
+        visited.add(node)
+        pending.update(neighbors[node] - visited)
+    if len(visited) != len(platforms):
+        raise BarFrameworkQCError("disconnected coping supports")
+    terminals = [i for i, adjacent in enumerate(neighbors) if len(adjacent) == 1]
+    return _support_geometry(platforms, [c.axis_lps for c in copings], terminals)
+
+
+class _Mechanics(NamedTuple):
+    span_length_mm: float
+    slenderness_ratio: float
+    cross_section_area_mm2: float
+    second_moment_mm4: float
+    section_modulus_mm3: float
+    deflection_index_mm_per_gpa: float
+    max_bending_moment_n_mm: float
+    max_bending_stress_mpa: float
+    bending_stress_ratio: float
+    max_deflection_um: float
+
+
 def _compute_segment_mechanics(
     spec: BarSpanSegmentSpec,
     material: BarMaterialSpec,
-) -> Tuple[float, float, float, float, float, float, float, float, float, float]:
+) -> _Mechanics:
     """Compute exact Euler-Bernoulli mechanics for one bar span segment.
 
     Returns ``(span_len_mm, slenderness, area_mm2, i_xx_mm4, z_xx_mm3,
@@ -264,6 +359,8 @@ def _compute_segment_mechanics(
     b = spec.width_mm
     h = spec.height_mm
     load_n = spec.design_load_n
+    if load_n < float_info.min:
+        raise BarFrameworkQCError("beam load underflow")
     e_gpa = material.elastic_modulus_gpa
     e_mpa = e_gpa * 1000.0
     yield_mpa = material.yield_strength_mpa
@@ -279,24 +376,27 @@ def _compute_segment_mechanics(
     else:
         raise BarFrameworkQCError("unsupported cross_section_shape")
 
+    rigidity = e_gpa * i_xx
+    divisor = (3.0 if spec.is_cantilever else 192.0) * e_mpa * i_xx
+    if not all(_ISFINITE(v) and v > 0.0 for v in (h, i_xx, z_xx, rigidity, divisor, yield_mpa)):
+        raise BarFrameworkQCError("invalid or underflowed beam denominator")
     slenderness = span_len / h
-    defl_idx = (span_len ** 3) / (e_gpa * i_xx)
+    defl_idx = (span_len ** 3) / rigidity
+    delta_mm = (load_n * (span_len ** 3)) / divisor
 
     if spec.is_cantilever:
         max_moment = load_n * span_len
-        delta_mm = (load_n * (span_len ** 3)) / (3.0 * e_mpa * i_xx)
     else:
         max_moment = (load_n * span_len) / 8.0
-        delta_mm = (load_n * (span_len ** 3)) / (192.0 * e_mpa * i_xx)
 
     max_stress_mpa = max_moment / z_xx
     stress_ratio = max_stress_mpa / yield_mpa
     delta_um = delta_mm * 1000.0
 
-    vals = (span_len, slenderness, area, i_xx, z_xx, defl_idx, max_moment, max_stress_mpa, stress_ratio, delta_um)
-    if not all(_ISFINITE(v) for v in vals) or any(v < 0.0 for v in vals):
-        raise BarFrameworkQCError("non-finite or overflowed bar mechanics metric")
-    return tuple(0.0 if v == 0.0 else float(v) for v in vals)  # type: ignore[return-value]
+    vals = _Mechanics(span_len, slenderness, area, i_xx, z_xx, defl_idx, max_moment, max_stress_mpa, stress_ratio, delta_um)
+    if not all(_ISFINITE(v) and v > 0.0 for v in vals):
+        raise BarFrameworkQCError("non-finite or underflowed bar mechanics metric")
+    return vals
 
 
 # =============================================================================
@@ -392,7 +492,7 @@ class BarCopingNodeSpec:
 
 @dataclass(frozen=True)
 class BarSpanSegmentSpec:
-    """Inter-implant or distal cantilever bar segment geometry and design load in LPS (mm / N)."""
+    """Fixed span or cantilever in LPS. Start is a platform, end is free only for a cantilever."""
 
     segment_id: str
     start_lps: Tuple[float, float, float]
@@ -452,12 +552,14 @@ class BarFrameworkThresholds:
     max_sheffield_passive_gap_um: float
     min_coping_collar_wall_mm: float
     max_tip_deflection_um: float
+    max_cantilever_to_ap_ratio: float
 
     def __post_init__(self) -> None:
         a = _coerce_strict_float(self.min_cross_section_area_mm2, "min_cross_section_area_mm2", allow_zero=False)
         z = _coerce_strict_float(self.min_section_modulus_mm3, "min_section_modulus_mm3", allow_zero=False)
         si = _coerce_strict_float(self.max_inter_implant_span_mm, "max_inter_implant_span_mm", allow_zero=False)
         sc = _coerce_strict_float(self.max_cantilever_span_mm, "max_cantilever_span_mm", allow_zero=True)
+        ap_ratio = _coerce_strict_float(self.max_cantilever_to_ap_ratio, "max_cantilever_to_ap_ratio")
         sr = _coerce_strict_float(
             self.max_cantilever_bending_stress_ratio, "max_cantilever_bending_stress_ratio", allow_zero=False, max_abs=1e6
         )
@@ -468,6 +570,7 @@ class BarFrameworkThresholds:
         object.__setattr__(self, "min_section_modulus_mm3", z)
         object.__setattr__(self, "max_inter_implant_span_mm", si)
         object.__setattr__(self, "max_cantilever_span_mm", sc)
+        object.__setattr__(self, "max_cantilever_to_ap_ratio", ap_ratio)
         object.__setattr__(self, "max_cantilever_bending_stress_ratio", sr)
         object.__setattr__(self, "max_sheffield_passive_gap_um", sg)
         object.__setattr__(self, "min_coping_collar_wall_mm", cw)
@@ -483,6 +586,7 @@ class BarFrameworkThresholds:
         _coerce_strict_float(raw["min_section_modulus_mm3"], "min_section_modulus_mm3", allow_zero=False, exact_plain_float=True)
         _coerce_strict_float(raw["max_inter_implant_span_mm"], "max_inter_implant_span_mm", allow_zero=False, exact_plain_float=True)
         _coerce_strict_float(raw["max_cantilever_span_mm"], "max_cantilever_span_mm", allow_zero=True, exact_plain_float=True)
+        _coerce_strict_float(raw["max_cantilever_to_ap_ratio"], "max_cantilever_to_ap_ratio", exact_plain_float=True)
         _coerce_strict_float(
             raw["max_cantilever_bending_stress_ratio"],
             "max_cantilever_bending_stress_ratio",
@@ -565,27 +669,20 @@ class BarSegmentMechanics:
             raise BarFrameworkQCError("segment_id does not match spec.segment_id")
         if type(raw["is_cantilever"]) is not bool or raw["is_cantilever"] != spec_obj.is_cantilever:
             raise BarFrameworkQCError("is_cantilever inconsistent with spec")
-        for fname in (
-            "span_length_mm", "slenderness_ratio", "cross_section_area_mm2", "second_moment_mm4",
-            "section_modulus_mm3", "deflection_index_mm_per_gpa", "max_bending_moment_n_mm",
-            "max_bending_stress_mpa", "bending_stress_ratio", "max_deflection_um",
-        ):
-            _coerce_strict_float(raw[fname], fname, allow_zero=True, exact_plain_float=True)
+        for fname in _Mechanics._fields:
+            _coerce_strict_float(raw[fname], fname, allow_zero=False, exact_plain_float=True)
 
     def validate_with_material(self, material: BarMaterialSpec) -> None:
+        self._verified_mechanics(material)
+
+    def _verified_mechanics(self, material: BarMaterialSpec) -> _Mechanics:
         self.validate_structural()
-        raw = _VALIDATE_STRICT_DC(self, _SEG_MECH_FIELDS, label="segment_mechanics", expected_type=BarSegmentMechanics)
-        spec_obj: BarSpanSegmentSpec = raw["spec"]  # type: ignore[assignment]
-        exp_vals = _compute_segment_mechanics(spec_obj, material)
-        names = (
-            "span_length_mm", "slenderness_ratio", "cross_section_area_mm2", "second_moment_mm4",
-            "section_modulus_mm3", "deflection_index_mm_per_gpa", "max_bending_moment_n_mm",
-            "max_bending_stress_mpa", "bending_stress_ratio", "max_deflection_um",
-        )
-        for fname, exp_v in zip(names, exp_vals):
-            got_v = _coerce_strict_float(raw[fname], fname, allow_zero=True, exact_plain_float=True)
+        exp_vals = _compute_segment_mechanics(self.spec, material)
+        for fname, exp_v in zip(_Mechanics._fields, exp_vals):
+            got_v = getattr(self, fname)
             if abs(got_v - exp_v) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_v)):
                 raise BarFrameworkQCError(f"{fname}: tampered or inconsistent with persisted segment & material specs")
+        return exp_vals
 
 
 def _recompute_expected_classification(
@@ -594,6 +691,7 @@ def _recompute_expected_classification(
     min_section_modulus_mm3: float,
     max_inter_implant_span_mm: Optional[float],
     max_cantilever_span_mm: Optional[float],
+    cantilever_to_ap_ratio: Optional[float],
     max_bending_stress_ratio: float,
     max_sheffield_gap_um: float,
     min_coping_wall_mm: float,
@@ -615,6 +713,9 @@ def _recompute_expected_classification(
         and max_cantilever_span_mm > thresholds.max_cantilever_span_mm + _boundary_tol(thresholds.max_cantilever_span_mm)
     ):
         reasons.append("CANTILEVER_SPAN_EXCEEDED")
+    ratio_limit = thresholds.max_cantilever_to_ap_ratio
+    if cantilever_to_ap_ratio is not None and cantilever_to_ap_ratio > ratio_limit + _boundary_tol(ratio_limit):
+        reasons.append("CANTILEVER_RATIO_EXCEEDED")
     if (
         max_bending_stress_ratio
         > thresholds.max_cantilever_bending_stress_ratio + _boundary_tol(thresholds.max_cantilever_bending_stress_ratio)
@@ -647,6 +748,9 @@ class BarFrameworkQC:
     min_section_modulus_mm3: float
     max_inter_implant_span_mm: Optional[float]
     max_cantilever_span_mm: Optional[float]
+    support_polygon_area_mm2: float
+    ap_spread_mm: float
+    cantilever_to_ap_ratio: Optional[float]
     max_slenderness_ratio: float
     max_deflection_index_mm_per_gpa: float
     max_bending_stress_mpa: float
@@ -728,37 +832,44 @@ class BarFrameworkQC:
         seg_ids_order: List[str] = []
         inter_spans: List[float] = []
         cant_spans: List[float] = []
+        recomputed: List[_Mechanics] = []
         for item in seg_items:
             if type(item) is not BarSegmentMechanics:
                 raise BarFrameworkQCError("segment_results: expected exact BarSegmentMechanics")
-            BarSegmentMechanics.validate_with_material(item, mat)
+            metrics = BarSegmentMechanics._verified_mechanics(item, mat)
+            recomputed.append(metrics)
             dk = _canonical_dup_key(item.segment_id)
             if dk in seen_segs:
                 raise BarFrameworkQCError("segment_results: duplicate segment_id detected (NFC/NFD/NFKC)")
             seen_segs.add(dk)
             seg_ids_order.append(item.segment_id)
-            if item.is_cantilever:
-                cant_spans.append(item.span_length_mm)
+            if item.spec.is_cantilever:
+                cant_spans.append(metrics.span_length_mm)
             else:
-                inter_spans.append(item.span_length_mm)
+                inter_spans.append(metrics.span_length_mm)
         if seg_ids_order != sorted(seg_ids_order):
             raise BarFrameworkQCError("segment_results must be canonically sorted by segment_id")
         if len(inter_spans) != n_int or len(cant_spans) != n_can:
             raise BarFrameworkQCError("inter-implant / cantilever counts inconsistent with segment_results")
 
-        exp_min_area = min(s.cross_section_area_mm2 for s in seg_items)
-        exp_min_z = min(s.section_modulus_mm3 for s in seg_items)
+        # A tolerated difference in a stored value must never shift a boundary verdict.
+        area, spread = _check_supports([c.spec for c in cop_items], [s.spec for s in seg_items])
+        exp_min_area = min(s.cross_section_area_mm2 for s in recomputed)
+        exp_min_z = min(s.section_modulus_mm3 for s in recomputed)
         exp_max_int: Optional[float] = max(inter_spans) if inter_spans else None
         exp_max_can: Optional[float] = max(cant_spans) if cant_spans else None
-        exp_max_slend = max(s.slenderness_ratio for s in seg_items)
-        exp_max_didx = max(s.deflection_index_mm_per_gpa for s in seg_items)
-        exp_max_stress = max(s.max_bending_stress_mpa for s in seg_items)
-        exp_max_ratio = max(s.bending_stress_ratio for s in seg_items)
-        exp_max_defl = max(s.max_deflection_um for s in seg_items)
-        exp_max_gap = max(c.sheffield_passive_gap_um for c in cop_items)
-        exp_min_wall = min(c.collar_wall_thickness_mm for c in cop_items)
+        exp_max_slend = max(s.slenderness_ratio for s in recomputed)
+        exp_max_didx = max(s.deflection_index_mm_per_gpa for s in recomputed)
+        exp_max_stress = max(s.max_bending_stress_mpa for s in recomputed)
+        exp_max_ratio = max(s.bending_stress_ratio for s in recomputed)
+        exp_max_defl = max(s.max_deflection_um for s in recomputed)
+        exp_max_gap = max(c.spec.sheffield_passive_gap_um for c in cop_items)
+        exp_min_wall = min(c.spec.coping_outer_radius_mm - c.spec.screw_channel_radius_mm for c in cop_items)
+        exp_ap_ratio = exp_max_can / spread if exp_max_can is not None else None
 
         for fname, exp_v in (
+            ("support_polygon_area_mm2", area),
+            ("ap_spread_mm", spread),
             ("min_area_mm2", exp_min_area),
             ("min_section_modulus_mm3", exp_min_z),
             ("max_slenderness_ratio", exp_max_slend),
@@ -769,13 +880,16 @@ class BarFrameworkQC:
             ("max_sheffield_gap_um", exp_max_gap),
             ("min_coping_wall_mm", exp_min_wall),
         ):
-            got_v = _coerce_strict_float(raw[fname], fname, allow_zero=True, exact_plain_float=True)
+            got_v = _coerce_strict_float(
+                raw[fname], fname, allow_zero=fname == "max_sheffield_gap_um", exact_plain_float=True
+            )
             if abs(got_v - exp_v) > _METRIC_MATCH_REL_TOL * max(1.0, abs(exp_v)):
                 raise BarFrameworkQCError(f"{fname}: inconsistent with persisted results")
 
         for fname, exp_opt in (
             ("max_inter_implant_span_mm", exp_max_int),
             ("max_cantilever_span_mm", exp_max_can),
+            ("cantilever_to_ap_ratio", exp_ap_ratio),
         ):
             got_opt = raw[fname]
             if exp_opt is None:
@@ -802,6 +916,7 @@ class BarFrameworkQC:
             min_section_modulus_mm3=exp_min_z,
             max_inter_implant_span_mm=exp_max_int,
             max_cantilever_span_mm=exp_max_can,
+            cantilever_to_ap_ratio=exp_ap_ratio,
             max_bending_stress_ratio=exp_max_ratio,
             max_sheffield_gap_um=exp_max_gap,
             min_coping_wall_mm=exp_min_wall,
@@ -836,6 +951,10 @@ def evaluate_bar_framework_qc(
 ) -> BarFrameworkQC:
     """Evaluate All-on-X milled bar / hybrid framework stiffness, bending stress,
     deflection, Sheffield passive-fit misfit gap, and coping collar wall thickness.
+
+    Fixed endpoints must equal the platform coordinates. The two terminals of
+    the connected fixed spans define the posterior line. The AP limit applies
+    to the longest 3-D cantilever span divided by the projected arch depth.
     """
     clean_case_id = _validate_clean_id_domain(case_id, "case_id")
 
@@ -881,6 +1000,7 @@ def evaluate_bar_framework_qc(
     copings_sorted = sorted(validated_copings, key=lambda c: c.site_id)
     segments_sorted = sorted(validated_segments, key=lambda s: s.segment_id)
 
+    support_area, spread = _check_supports(copings_sorted, segments_sorted)
     coping_results = tuple(
         BarCopingCheck(
             spec=c,
@@ -895,26 +1015,14 @@ def evaluate_bar_framework_qc(
     inter_spans: List[float] = []
     cant_spans: List[float] = []
     for s in segments_sorted:
-        span_len, slend, area, i_xx, z_xx, didx, moment, stress, s_ratio, defl_um = _compute_segment_mechanics(s, material)
+        mechanics = _compute_segment_mechanics(s, material)
         if s.is_cantilever:
-            cant_spans.append(span_len)
+            cant_spans.append(mechanics.span_length_mm)
         else:
-            inter_spans.append(span_len)
+            inter_spans.append(mechanics.span_length_mm)
         seg_results_list.append(
             BarSegmentMechanics(
-                spec=s,
-                segment_id=s.segment_id,
-                is_cantilever=s.is_cantilever,
-                span_length_mm=span_len,
-                slenderness_ratio=slend,
-                cross_section_area_mm2=area,
-                second_moment_mm4=i_xx,
-                section_modulus_mm3=z_xx,
-                deflection_index_mm_per_gpa=didx,
-                max_bending_moment_n_mm=moment,
-                max_bending_stress_mpa=stress,
-                bending_stress_ratio=s_ratio,
-                max_deflection_um=defl_um,
+                spec=s, segment_id=s.segment_id, is_cantilever=s.is_cantilever, **mechanics._asdict()
             )
         )
     segment_results = tuple(seg_results_list)
@@ -923,6 +1031,7 @@ def evaluate_bar_framework_qc(
     min_z = min(s.section_modulus_mm3 for s in segment_results)
     max_int: Optional[float] = max(inter_spans) if inter_spans else None
     max_can: Optional[float] = max(cant_spans) if cant_spans else None
+    ap_ratio = max_can / spread if max_can is not None else None
     max_slend = max(s.slenderness_ratio for s in segment_results)
     max_didx = max(s.deflection_index_mm_per_gpa for s in segment_results)
     max_stress = max(s.max_bending_stress_mpa for s in segment_results)
@@ -936,6 +1045,7 @@ def evaluate_bar_framework_qc(
         min_section_modulus_mm3=min_z,
         max_inter_implant_span_mm=max_int,
         max_cantilever_span_mm=max_can,
+        cantilever_to_ap_ratio=ap_ratio,
         max_bending_stress_ratio=max_ratio,
         max_sheffield_gap_um=max_gap,
         min_coping_wall_mm=min_wall,
@@ -957,6 +1067,9 @@ def evaluate_bar_framework_qc(
         min_section_modulus_mm3=min_z,
         max_inter_implant_span_mm=max_int,
         max_cantilever_span_mm=max_can,
+        cantilever_to_ap_ratio=ap_ratio,
+        support_polygon_area_mm2=support_area,
+        ap_spread_mm=spread,
         max_slenderness_ratio=max_slend,
         max_deflection_index_mm_per_gpa=max_didx,
         max_bending_stress_mpa=max_stress,
