@@ -166,7 +166,14 @@ def test_distance_button_accepts_fixed_two_point_slicer_line(monkeypatch):
     monkeypatch.setitem(sys.modules, "slicer", SimpleNamespace(mrmlScene=scene, modules=modules))
     monkeypatch.setattr(ui, "volume_affine_lps", lambda node: np.eye(4))
     panel = object.__new__(ui.ResliceMeasurePanel)
-    panel.step = SimpleNamespace(volume_node=object())
+    panel.step = SimpleNamespace(
+        volume_node=object(),
+        session=SimpleNamespace(
+            layers=SimpleNamespace(mode="clinician"),
+            gate=SimpleNamespace(is_intake_blocked=False),
+        ),
+    )
+    panel._actor = lambda: "BS-01"
     panel._rulers = {}
     panel._ruler_labels = {"distance": SimpleNamespace(setText=labels.append)}
     panel._place_ruler("distance")
