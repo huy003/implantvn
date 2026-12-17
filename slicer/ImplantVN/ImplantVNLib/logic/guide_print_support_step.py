@@ -18,10 +18,11 @@ Security & governance invariants:
 """
 from __future__ import annotations
 
+import copyreg
 from dataclasses import fields as _dc_fields
 import json as _json_mod
 import math as _math_mod
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, get_type_hints as _get_type_hints
 
 from ivn.guide_print_support_qc import (
     BuildOrientationSpec as _ORIENT_CLS,
@@ -40,18 +41,50 @@ from ivn.phi_f06_guard import (
     validate_strict_dataclass_dict,
 )
 from ivn.review import (
+    ALLOWED as _REVIEW_ALLOWED,
     Artifact as _ORIG_ARTIFACT,
     ReviewGraph as _ORIG_REVIEW_GRAPH,
     _AuditLogList as _ORIG_AUDIT_LOG_LIST,
 )
 
 _ORIG_RG_LOG_PROP = _ORIG_REVIEW_GRAPH.__dict__.get("log")
-_RG_FIELDS = frozenset((
-    "a", "_events", "_log_entries", "_artifact_specs", "_chain_bindings",
-    "_retired_decision_seals", "_version_bump_ns", "_graph_nonce",
-))
-_GRAPH_CLASSES = tuple(dict.fromkeys(_ORIG_REVIEW_GRAPH.__mro__ + _ORIG_AUDIT_LOG_LIST.__mro__))
-_GRAPH_NAMESPACES = {cls: dict(cls.__dict__) for cls in _GRAPH_CLASSES}
+_GRAPH_FIELDS = {
+    "a": dict,
+    "_events": list,
+    "_log_entries": _ORIG_AUDIT_LOG_LIST,
+    "_artifact_specs": dict,
+    "_chain_bindings": dict,
+    "_retired_decision_seals": set,
+    "_version_bump_ns": dict,
+    "_graph_nonce": str,
+}
+_ARTIFACT_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ORIG_ARTIFACT))
+_REVIEW_STATES: FrozenSet[str] = frozenset(_REVIEW_ALLOWED)
+
+
+def _storage_layout(
+    cls: type,
+) -> Tuple[type, Tuple[type, ...], Tuple[Tuple[type, Dict[str, Any]], ...]]:
+    # CPython caches __slotnames__ on first deepcopy and (Py3.14 PEP 649)
+    # caches annotations on first get_type_hints. Prime both before pinning
+    # so later snapshots or type introspection cannot alter class keys.
+    copyreg._slotnames(cls)
+    try:
+        _get_type_hints(cls)
+    except Exception:
+        pass
+    # Pin the entire namespace, including non-descriptors. PythonSlicer 3.9
+    # has a native list.__getattribute__, so only pin user-defined classes.
+    mro = type.__getattribute__(cls, "__mro__")
+    entries = tuple(
+        (base, dict(vars(base))) for base in mro if base is not object and base is not list
+    )
+    return cls, mro, entries
+
+
+_REVIEW_LAYOUTS = tuple(
+    _storage_layout(cls) for cls in (_ORIG_REVIEW_GRAPH, _ORIG_AUDIT_LOG_LIST, _ORIG_ARTIFACT)
+)
 
 
 __all__ = [
@@ -92,11 +125,17 @@ def _btol(thr: float) -> float:
     return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
 
 
-def _guard_id(value: object, field_name: str) -> str:
-    try:
-        return _CHECK_IDENTIFIER(value, field_name)
-    except ValueError:
-        raise GuidePrintSupportStepError(f"{field_name}: INVALID_IDENTIFIER") from None
+def _build_step_id_guard(_check=_CHECK_IDENTIFIER, _step_err=GuidePrintSupportStepError):
+    def _guard_id_impl(value: object, field_name: str) -> str:
+        try:
+            return _check(value, field_name)
+        except ValueError:
+            raise _step_err(f"{field_name}: INVALID_IDENTIFIER") from None
+
+    return _guard_id_impl
+
+
+_guard_id = _build_step_id_guard()
 
 
 def _exact_float(
@@ -144,60 +183,92 @@ def _exact_vec3(
     return (x, y, z)
 
 
+def _check_review_layouts() -> None:
+    for cls, expected, entries in _REVIEW_LAYOUTS:
+        mro = type.__getattribute__(cls, "__mro__")
+        if len(mro) != len(expected) or any(a is not b for a, b in zip(mro, expected)):
+            raise GuidePrintSupportStepError("review_graph: INVALID_CLASS_LAYOUT")
+        for base, originals in entries:
+            namespace = type.__getattribute__(base, "__dict__")
+            if (not all(type(k) is str for k in namespace)
+                    or (cls is _ORIG_AUDIT_LOG_LIST and "_owner" in namespace)
+                    or namespace.keys() != originals.keys()
+                    or any(namespace[k] is not v for k, v in originals.items())):
+                raise GuidePrintSupportStepError("review_graph: INVALID_CLASS_MEMBER")
+
+
+def _plain_dict(value: Any) -> bool:
+    # Reject str subclasses before keys-view comparisons can call their __eq__.
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _check_review_artifacts(artifacts: dict, specs: dict) -> None:
+    if not _plain_dict(artifacts) or not _plain_dict(specs) or artifacts.keys() != specs.keys():
+        raise GuidePrintSupportStepError("review_graph: INVALID_KEYS")
+    for aid, artifact in artifacts.items():
+        if type(artifact) is not _ORIG_ARTIFACT:
+            raise GuidePrintSupportStepError("review_graph: INVALID_ARTIFACT")
+        state = object.__getattribute__(artifact, "__dict__")
+        if not _plain_dict(state) or state.keys() != _ARTIFACT_FIELDS:
+            raise GuidePrintSupportStepError("review_graph: INVALID_ARTIFACT")
+        spec, deps = specs[aid], state["depends_on"]
+        if (type(state["id"]) is not str or state["id"] != aid or not aid
+                or type(state["kind"]) is not str or not state["kind"]
+                or type(state["version"]) is not int or state["version"] < 1
+                or type(state["state"]) is not str or state["state"] not in _REVIEW_STATES
+                or type(deps) is not list or any(type(d) is not str for d in deps)
+                or type(spec) is not tuple or len(spec) != 2 or type(spec[0]) is not str
+                or type(spec[1]) is not tuple or any(type(d) is not str for d in spec[1])
+                or spec != (state["kind"], tuple(deps))):
+            raise GuidePrintSupportStepError("review_graph: INVALID_ARTIFACT")
+
+
 def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
     """Read-only inspection of optional ``ReviewGraph`` without mutating any attribute."""
     if review_graph is None:
         return {"attached": False, "mutated": False}
-    if type(review_graph) is not _ORIG_REVIEW_GRAPH:
-        raise GuidePrintSupportStepError("review_graph: EXPECTED_EXACT_REVIEW_GRAPH")
-    if (type(_ORIG_RG_LOG_PROP) is not property
-            or _ORIG_REVIEW_GRAPH.__dict__.get("log") is not _ORIG_RG_LOG_PROP):
-        raise GuidePrintSupportStepError("review_graph: INVALID_LOG_PROPERTY")
-    # Compare raw class entries by identity before even requesting __dict__.
-    # No descriptor lookup on graph, log or injected class values.
-    if tuple(dict.fromkeys(_ORIG_REVIEW_GRAPH.__mro__ + _ORIG_AUDIT_LOG_LIST.__mro__)) != _GRAPH_CLASSES:
-        raise GuidePrintSupportStepError("review_graph: INVALID_MRO")
-    for cls, original in _GRAPH_NAMESPACES.items():
-        namespace = cls.__dict__
-        if not all(type(k) is str for k in namespace):
-            raise GuidePrintSupportStepError("review_graph: INVALID_CLASS_KEYS")
-        for key, value in namespace.items():
-            if key in original and original[key] is value:
-                continue
-            # deepcopy and type introspection populate ordinary class caches.
-            # Inspect the type statically, without calling any attribute on
-            # the new value or a custom metaclass.
-            mro = type.__dict__["__mro__"].__get__(type(value))
-            for base in mro:
-                attrs = type.__dict__["__dict__"].__get__(base)
-                if "__get__" in attrs or "__set__" in attrs or "__delete__" in attrs:
-                    raise GuidePrintSupportStepError("review_graph: INJECTED_DESCRIPTOR")
+    if type(review_graph) is not _ORIG_REVIEW_GRAPH or type(_ORIG_RG_LOG_PROP) is not property:
+        raise GuidePrintSupportStepError("review_graph: INVALID_GRAPH_OR_LOG_DESCRIPTOR")
+    _check_review_layouts()
+    raw = object.__getattribute__(review_graph, "__dict__")
+    if (not _plain_dict(raw) or raw.keys() != _GRAPH_FIELDS.keys()
+            or any(type(raw[k]) is not cls for k, cls in _GRAPH_FIELDS.items())):
+        raise GuidePrintSupportStepError("review_graph: INVALID_FIELDS")
 
-    state = object.__getattribute__(review_graph, "__dict__")
-    if (type(state) is not dict or not all(type(k) is str for k in state)
-            or set(state) != _RG_FIELDS):
-        raise GuidePrintSupportStepError("review_graph: MALFORMED_STATE")
-    artifacts = state["a"]
-    log_entries = state["_log_entries"]
-    if (type(artifacts) is not dict or not all(type(k) is str for k in artifacts)
-            or not all(type(v) is _ORIG_ARTIFACT for v in artifacts.values())
-            or type(log_entries) is not _ORIG_AUDIT_LOG_LIST
-            or type(state["_events"]) is not list
-            or type(state["_retired_decision_seals"]) is not set
-            or type(state["_graph_nonce"]) is not str
-            or any(type(state[k]) is not dict for k in (
-                "_artifact_specs", "_chain_bindings", "_version_bump_ns"
-            ))):
-        raise GuidePrintSupportStepError("review_graph: MALFORMED_CONTAINERS")
-    owner = object.__getattribute__(log_entries, "__dict__")
-    if (type(owner) is not dict or not all(type(k) is str for k in owner)
-            or set(owner) != {"_owner"} or owner["_owner"] is not review_graph):
+    _check_review_artifacts(raw["a"], raw["_artifact_specs"])
+    nonce = raw["_graph_nonce"]
+    bumps = raw["_version_bump_ns"]
+    if (len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce)
+            or not _plain_dict(bumps) or any(type(ns) is not int or ns < 0 for ns in bumps.values())
+            or any(type(seal) is not str for seal in raw["_retired_decision_seals"])):
+        raise GuidePrintSupportStepError("review_graph: INVALID_METADATA")
+
+    # Decision chain keys are tuples of (artifact ID, version) pairs.
+    for chain, record in raw["_chain_bindings"].items():
+        if type(chain) is not tuple or not chain or not _plain_dict(record):
+            raise GuidePrintSupportStepError("review_graph: INVALID_BINDING")
+        for pair in chain:
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not str or type(pair[1]) is not int or pair[1] < 1):
+                raise GuidePrintSupportStepError("review_graph: INVALID_BINDING")
+
+    log = raw["_log_entries"]
+    storage = object.__getattribute__(log, "__dict__")
+    if not _plain_dict(storage) or storage.keys() != {"_owner"} or storage["_owner"] is not review_graph:
         raise GuidePrintSupportStepError("review_graph: INVALID_LOG_OWNER")
+    events = raw["_events"]
+    n_log = list.__len__(log)
+    if n_log != list.__len__(events):
+        raise GuidePrintSupportStepError("review_graph: INVALID_LOG_LENGTH")
+    for records in (events, log):
+        if not all(_plain_dict(entry) for entry in list.__iter__(records)):
+            raise GuidePrintSupportStepError("review_graph: INVALID_RECORD")
+
     return {
         "attached": True,
         "mutated": False,
-        "n_artifacts": int(len(artifacts)),
-        "n_log_entries": list.__len__(log_entries),
+        "n_artifacts": int(len(raw["a"])),
+        "n_log_entries": n_log,
     }
 
 

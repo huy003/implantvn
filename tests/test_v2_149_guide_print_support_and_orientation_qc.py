@@ -1280,3 +1280,250 @@ def test_free_yaw_plate_fit_uses_normalized_width_crossing():
     assert result.fits_build_envelope and guide_print_support_diagnostics(result)["passed"]
     smaller = replace(fx["orientation"], build_volume_xyz_mm=(7.77, 7.77, 20))
     assert _evaluate(fx, orientation=smaller).failure_reasons == ("BUILD_ENVELOPE_EXCEEDED",)
+
+
+def test_r3_review_graph_pinned_layouts_and_deepcopy(monkeypatch):
+    result = _evaluate(_make_tilted_45_passing_fixture())
+    graph = ReviewGraph()
+    graph.add(Artifact("guide", "mesh"))
+    graph.add(Artifact("support_qc", "qc", depends_on=["guide"]))
+    # Double deepcopy on populated graph must never trip pinned class layouts.
+    copy1 = copy.deepcopy(graph)
+    copy2 = copy.deepcopy(copy1)
+    for g in (graph, copy1, copy2):
+        before = copy.deepcopy(vars(g))
+        rg = guide_print_support_diagnostics(result, review_graph=g)["review_graph"]
+        assert rg == {"attached": True, "mutated": False, "n_artifacts": 2, "n_log_entries": len(g.log)}
+        assert vars(g) == before
+
+    log_cls = type(graph.log)
+    calls = []
+
+    class CallableNoDesc:
+        def __call__(self, *args, **kwargs):
+            calls.append(True)
+            return None
+
+    for cls, attr in ((log_cls, "__delitem__"), (ReviewGraph, "add"), (ReviewGraph, "__deepcopy__")):
+        with monkeypatch.context() as patch:
+            patch.delattr(cls, attr)
+            with pytest.raises(GuidePrintSupportStepError):
+                guide_print_support_diagnostics(result, review_graph=graph)
+
+    overrides = (
+        (log_cls, "__delitem__", None),
+        (ReviewGraph, "add", CallableNoDesc()),
+        (log_cls, "__len__", CallableNoDesc()),
+        (log_cls, "__iter__", CallableNoDesc()),
+        (ReviewGraph, "__getattribute__", CallableNoDesc()),
+        (Artifact, "injected_non_desc", CallableNoDesc()),
+    )
+    for cls, attr, val in overrides:
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, attr, val, raising=False)
+            with pytest.raises(GuidePrintSupportStepError):
+                guide_print_support_diagnostics(result, review_graph=graph)
+    assert not calls
+
+
+def test_r3_review_graph_strict_entries_and_auxiliary_fields():
+    result = _evaluate(_make_tilted_45_passing_fixture())
+    calls = []
+
+    class EvilKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            calls.append(True)
+            return str.__eq__(self, other)
+
+    def _populated():
+        g = ReviewGraph()
+        g.add(Artifact("guide", "mesh"))
+        return g
+
+    def _assert_rejected(g):
+        with pytest.raises(GuidePrintSupportStepError):
+            guide_print_support_diagnostics(result, review_graph=g)
+
+    # Non-dict log entry, mismatched _events length, and matched non-dict entries.
+    g = _populated()
+    list.append(g._log_entries, "NOT_A_DICT")
+    _assert_rejected(g)
+
+    g = _populated()
+    g._events.append(object())
+    _assert_rejected(g)
+
+    g = _populated()
+    list.append(g._log_entries, "NOT_A_DICT")
+    g._events.append("NOT_A_DICT")
+    _assert_rejected(g)
+
+    g = _populated()
+    list.append(g._log_entries, {EvilKey("k"): 1})
+    g._events.append({"k": 1})
+    _assert_rejected(g)
+
+    # Malformed _graph_nonce (empty, non-hex, uppercase hex).
+    for bad_nonce in ("", "sitehu850", "A" * 32):
+        g = _populated()
+        g._graph_nonce = bad_nonce
+        _assert_rejected(g)
+
+    # Auxiliary container tampering: _version_bump_ns, _artifact_specs, _chain_bindings, _retired_decision_seals.
+    for mutator in (
+        lambda g: g._version_bump_ns.__setitem__(EvilKey("guide"), 1),
+        lambda g: g._version_bump_ns.__setitem__("guide", -1),
+        lambda g: g._version_bump_ns.__setitem__("guide", True),
+        lambda g: g._artifact_specs.__setitem__(EvilKey("extra"), ("mesh", ())),
+        lambda g: g._artifact_specs.__setitem__("guide", ("wrong", ())),
+        lambda g: g._chain_bindings.__setitem__(EvilKey("bad"), {}),
+        lambda g: g._chain_bindings.__setitem__((("guide", 1),), {EvilKey("k"): "v"}),
+        lambda g: g._chain_bindings.__setitem__((("guide", 0),), {"k": "v"}),
+        lambda g: g._retired_decision_seals.add(123),
+        lambda g: g._retired_decision_seals.add(EvilKey("seal")),
+        lambda g: vars(g._log_entries).__setitem__("extra", 1),
+    ):
+        g = _populated()
+        mutator(g)
+        _assert_rejected(g)
+
+    # Key != Artifact.id (both alone and with matching _artifact_specs key).
+    g = _populated()
+    g.a["k1"] = Artifact("k2", "guide")
+    _assert_rejected(g)
+    g._artifact_specs["k1"] = ("guide", ())
+    _assert_rejected(g)
+
+    assert not calls
+
+
+def test_r3_dicom_tags_glued_hu_and_clean_vietnamese_controls():
+    fx = _make_tilted_45_passing_fixture()
+    pin = fx["supports"][0]
+    sleeve = fx["sleeves"][0]
+    q = _evaluate(fx)
+
+    blocked = [
+        # DICOM group tags across all required groups
+        "(0002,0010)", "0008_0020", "0010_0020", "0x0010|0x0020", "0012-0020",
+        "0016_0010", "0018_0050", "0020_000D", "0028-0100", "0032_1060",
+        "0038_0010", "0040:0244", "0042_0011", "3006_0020",
+        # Glued English/anatomical HU/GV/bone compounds
+        "localhu", "Localhu_850", "LOCALHU_850", "sitehu", "sitehu850", "sitehu_850",
+        "jawhu_850", "Jawhu_850", "bonehu", "meanhu", "cbcthu", "localgv_850",
+        "d1bone", "d2bone", "d3bone", "d4bone", "d5bone",
+    ]
+    for token in blocked:
+        for check in (
+            lambda t=token: _evaluate(fx, case_id=t),
+            lambda t=token: replace(pin, support_id=t),
+            lambda t=token: replace(sleeve, sleeve_id=t),
+            lambda t=token: guide_print_support_diagnostics(q, case_tag=t),
+        ):
+            with pytest.raises((GuidePrintSupportQCError, GuidePrintSupportStepError)) as exc:
+                check()
+            assert token not in str(exc.value)
+
+    clean_controls = [
+        "khu_1", "thu_2", "phu_1", "nhu_1", "chu_1",
+        "khu_vuc_46", "thu_nghiem_1", "phu_hinh_46", "nhu_cau_1",
+        "ARCH-U1", "exam_123",
+    ]
+    for ctrl in clean_controls:
+        qc_ok = _evaluate(
+            fx,
+            case_id=ctrl,
+            support_pins=[replace(pin, support_id=ctrl)],
+            sleeve_keepouts=[replace(sleeve, sleeve_id=ctrl)],
+        )
+        diag = guide_print_support_diagnostics(qc_ok, case_tag=ctrl)
+        assert diag["passed"] is True
+        assert diag["case_id"] == ctrl and diag["case_tag"] == ctrl
+        assert diag["phi_free"] is True
+    # Local glued-HU regex also preserves capitalized Vietnamese "Khu_1"
+    # (canonical shared ivn.phi_f06_guard.py:592 independently blocks [A-Z]hu_1).
+    from ivn.guide_print_support_qc import _GLUED_HU_PATTERN
+    assert _GLUED_HU_PATTERN.search("Khu_1") is None
+    assert _GLUED_HU_PATTERN.search("Khu_1".casefold()) is None
+
+
+def _make_recessed_block(z_bot=5.0, z_floor=6.0, z_top=10.0, floor_lo=2.0, floor_hi=8.0, rim_lo=2.5, rim_hi=7.5):
+    rings = [
+        (0.0, 10.0, z_bot),
+        (0.0, 10.0, z_top),
+        (rim_lo, rim_hi, z_top),
+        (floor_lo, floor_hi, z_floor),
+    ]
+    verts = np.array(
+        [(x, y, z) for lo, hi, z in rings for x, y in ((lo, lo), (hi, lo), (hi, hi), (lo, hi))],
+        dtype=float,
+    )
+    faces = [(0, 3, 2), (0, 2, 1)]
+    for start in (0, 4, 8):
+        for i in range(4):
+            a, b = start + i, start + (i + 1) % 4
+            faces.extend([(a, b, b + 4), (a, b + 4, a + 4)])
+    faces.extend([(12, 13, 14), (12, 14, 15)])
+    return verts, np.array(faces, dtype=np.int64)
+
+
+def test_r3_undercut_bottleneck_suction_cup_and_solid_se3_controls():
+    # 1. Raised inward-tapered bottleneck cup: floor [2,8]^2 @ z=6 -> rim [2.5,7.5]^2 @ z=10
+    fx = _box_fixture(10, 10, 8)
+    fx["v"], fx["f"] = _make_recessed_block(5.0, 6.0, 10.0, 2.0, 8.0, 2.5, 7.5)
+    fx["supports"] = [_pin(5, 5)]
+    fx["intaglio"] = [len(fx["f"]) - 2, len(fx["f"]) - 1]
+    fx["thresholds"] = replace(fx["thresholds"], min_intaglio_support_clearance_mm=0.5)
+    res = _evaluate(fx)
+    assert res.mesh_topology_valid is True
+    assert res.suction_cup_detected is True
+    assert res.n_print_islands == 1 and res.n_unsupported_islands == 0
+    assert res.failure_reasons == ("SUCTION_CUP_CAVITY_DETECTED",)
+    assert guide_print_support_diagnostics(res)["status"] == "FAIL"
+
+    # SE(3) invariance at 1000 mm on the bottleneck cup
+    for seed in range(4):
+        rot, trans = _se3_1000(seed)
+        moved = dict(fx, v=fx["v"] @ rot.T + trans, f=np.roll(fx["f"], seed % 3, axis=1))
+        pins = [replace(p, tip_lps=_xf_pt(rot, trans, p.tip_lps), base_lps=_xf_pt(rot, trans, p.base_lps))
+                for p in fx["supports"]]
+        ori = BuildOrientationSpec(tuple(trans), tuple(rot[:, 2]), (100, 80, 120))
+        res_se3 = _evaluate(moved, support_pins=pins, orientation=ori)
+        assert res_se3.suction_cup_detected is True
+        assert res_se3.failure_reasons == ("SUCTION_CUP_CAVITY_DETECTED",)
+
+    # 2. Plate-seated bottleneck cup: z_bot=0, z_floor=0.5, z_top=5
+    fx_plate = dict(fx)
+    fx_plate["v"], fx_plate["f"] = _make_recessed_block(0.0, 0.5, 5.0, 2.0, 8.0, 2.5, 7.5)
+    fx_plate["supports"] = []
+    fx_plate["thresholds"] = replace(fx["thresholds"], min_build_plate_standoff_mm=0.0)
+    res_plate = _evaluate(fx_plate)
+    assert res_plate.mesh_topology_valid is True
+    assert res_plate.suction_cup_detected is True
+    assert "SUCTION_CUP_CAVITY_DETECTED" in res_plate.failure_reasons
+
+    # 3. Drained/vented bottleneck cup -> suction_cup_detected=False
+    v_drain = fx["v"].copy()
+    v_drain[[4, 5, 8, 9], 2] = 6.0
+    v_drain[[8, 9], :2] = [(1.0, 1.0), (9.0, 1.0)]
+    res_drain = _evaluate(dict(fx, v=v_drain))
+    assert res_drain.mesh_topology_valid is True
+    assert res_drain.suction_cup_detected is False
+
+    # 4. Solid inward-tapered frustum (flat bottom + upward-facing sloped outer walls) -> NOT a cup
+    rings_frustum = [(0.0, 10.0, 5.0), (2.0, 8.0, 10.0)]
+    v_frustum = np.array(
+        [(x, y, z) for lo, hi, z in rings_frustum for x, y in ((lo, lo), (hi, lo), (hi, hi), (lo, hi))],
+        dtype=float,
+    )
+    f_frustum = [(0, 3, 2), (0, 2, 1), (4, 5, 6), (4, 6, 7)]
+    for i in range(4):
+        a, b = i, (i + 1) % 4
+        f_frustum.extend([(a, b, b + 4), (a, b + 4, a + 4)])
+    fx_frustum = dict(fx, v=v_frustum, f=np.array(f_frustum, dtype=np.int64), intaglio=[2, 3])
+    res_frustum = _evaluate(fx_frustum)
+    assert res_frustum.mesh_topology_valid is True
+    assert res_frustum.suction_cup_detected is False
+    assert res_frustum.passed is True
