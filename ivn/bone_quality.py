@@ -668,9 +668,11 @@ _F06_EN_CAL_WORD_SPAN_RE = re.compile(
     r"^(?:[\s_-]+(?!calibrat)[a-z0-9']+)*[\s_-]+$",
     re.IGNORECASE,
 )
-_F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE = re.compile(
-    r"(?<![a-z0-9])and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
-    r"[\s_-]+(?P<aux>is|are|was|were|has|have|had)(?P<after>(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]*)$",
+# "until verified" starts a new predicate even without a repeated auxiliary.
+# Plain "and"/"or" can still share the negation in "not performed or verified".
+_F06_EN_NEW_PREDICATE_RE = re.compile(
+    r"(?<![a-z0-9])(?:until|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"[\s_-]+(?:is|are|was|were|has|have|had))(?P<after>(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]*)$",
     re.IGNORECASE,
 )
 _F06_EN_AFFIRM_CALIBRATION_REV_RE = re.compile(
@@ -899,11 +901,9 @@ def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
         span_0_clean = _strip_en_no_error_modifiers(span_0)
         if len(re.findall(r"[a-z0-9']+", span_0_clean)) > 7:
             continue
-        m_coord_0 = _F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE.search(span_0_clean)
-        if m_coord_0 is not None and not has_single_neg_before:
-            after_and_0 = m_coord_0.group("aux") + " " + m_coord_0.group("after")
-            if len(_F06_EN_NEG_WORD_INSIDE_RE.findall(after_and_0)) == 0:
-                return True
+        restart = _F06_EN_NEW_PREDICATE_RE.search(span_0_clean)
+        if restart and not has_single_neg_before and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+            return True
         neg_0 = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(span_0_clean))
         first_is_single_negated = (
             (neg_0 == 1 and not has_single_neg_before and not has_double_neg_before)
@@ -922,11 +922,9 @@ def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
                 between_clean = _strip_en_no_error_modifiers(between)
                 if len(re.findall(r"[a-z0-9']+", between_clean)) > 7:
                     break
-                m_coord = _F06_EN_COORD_AFFIRM_AUX_AFTER_AND_RE.search(between_clean)
-                if m_coord is not None:
-                    after_and = m_coord.group("aux") + " " + m_coord.group("after")
-                    if len(_F06_EN_NEG_WORD_INSIDE_RE.findall(after_and)) == 0:
-                        return True
+                restart = _F06_EN_NEW_PREDICATE_RE.search(between_clean)
+                if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+                    return True
     return False
 
 

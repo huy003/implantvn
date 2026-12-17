@@ -2998,6 +2998,73 @@ def test_r13_audit_v2128r11_p1_1_valid_negated_controls_preserved(text: str) -> 
     assert _accepted(case_a, text) == (True, True, True)
 
 
+# AUDIT-V2128R12 N1–N5. Only the canal has a clearance measurement in this case.
+@pytest.mark.parametrize(
+    ("flag", "text"),
+    [
+        ("0.28 mm", "IAN clearance adjusted for registration error is 0.28 mm."),
+        ("0.28 mm", "Clearance to the adjacent root adjusted for registration error is 0.28 mm."),
+        ("4.65 mm", "IAN clearance adjusted for registration error is 4.65 mm."),
+        ("0.28 mm", "IAN clearance with registration error factored in is 0.28 mm."),
+        ("0.28 mm", "IAN clearance after subtracting registration error is 0.28 mm."),
+        ("0.28 mm", "IAN clearance including registration error is 0.28 mm."),
+        ("0.28 mm", "IAN clearance adjusted for the estimated registration error is 0.28 mm."),
+        ("4.65 mm", "IAN clearance (adjusted for registration error) is 4.65 mm."),
+        ("4.65 mm", "IAN clearance was not measured and registration error is 4.65 mm."),
+        (None, "IAN clearance was not measured and registration error is 0.28 mm."),
+        (None, "IAN clearance (adjusted for registration error) is 3.65 mm."),
+        (None, "Registration error is 0.28 mm."),
+        (None, "IAN clearance adjusted for registration error is 3.65 mm."),
+        (None, "IAN clearance is 4.65 mm, and registration error is 0.28 mm."),
+        (
+            "3.65 mm",
+            "After applying the error budget, there is 3.65 mm of clearance to the canal "
+            "and to the adjacent root, in each case.",
+        ),
+        ("4.65 mm", "Clearance to the canal is 4.65 mm and to the sinus floor, on both sides."),
+        (None, "After applying the error budget, there is 3.65 mm of clearance to the canal, in each case."),
+        (None, "After applying the error budget, there is 3.65 mm of clearance to the canal."),
+        ("4.65 mm", "After applying the error budget (measured TRE 0.28 mm), IAN clearance is 4.65 mm."),
+        ("4.65 mm", "After applying the error budget [observed TRE 0.28 mm], IAN clearance is 4.65 mm."),
+        ("4.1 mm", "After applying the error budget (measured TRE 4.1 mm), IAN clearance is 3.65 mm."),
+        (None, "After applying the error budget (measured TRE 0.28 mm), IAN clearance is 3.65 mm."),
+        ("4.65 mm", "Clearance to the adjacent root (intact) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Clearance to the sinus floor (clinically intact) and to the canal is 4.65 mm."),
+        ("4.65 mm", "Khoảng cách tới chân răng (nguyên vẹn) và ống thần kinh là 4.65 mm."),
+        (None, "Clearance to the canal (intact) is 4.65 mm."),
+        (None, "The adjacent root (intact) and clearance to the canal is 4.65 mm."),
+        (None, "Clearance to the adjacent root (not measured) and to the canal is 4.65 mm."),
+    ],
+)
+def test_r14_clearance_scope(flag: str | None, text: str) -> None:
+    case = make_valid_approved_case()
+    assert rg.check_text(text, case) == ([flag] if flag else [])
+    assert _accepted(case, text) == (flag is None,) * 3
+
+
+@pytest.mark.parametrize(
+    ("allowed", "predicate"),
+    [
+        (False, "wasn't active until verified without errors and applied to the CBCT data."),
+        (False, "was not active until it was independently verified."),
+        (False, "was not enabled until applied without error."),
+        (True, "wasn't active and wasn't verified."),
+        (True, "was not performed or verified."),
+    ],
+)
+def test_r14_calibration_temporal_scope(allowed: bool, predicate: str) -> None:
+    """AUDIT-V2128R12 N6 and controls for shared and repeated negations."""
+    text = "CBCT gray values are not calibrated by default. For this scan, calibration " + predicate
+    case = make_valid_approved_case()
+    if allowed:
+        reject_quantitative_density(text)
+    else:
+        with pytest.raises(BoneQualityError):
+            reject_quantitative_density(text)
+    assert rg.check_text(text, case) == ([] if allowed else ["F06_DENSITY_CLAIM_DETECTED"])
+    assert _accepted(case, text) == (allowed,) * 3
+
+
 # ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------

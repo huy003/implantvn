@@ -916,11 +916,20 @@ _ERROR_BUDGET_AMOUNT_PREFIX_RE = re.compile(
     r")\s*$",
     re.IGNORECASE,
 )
+_PARAM_DESCRIPTION_EN = r"(?:(?:[a-z]+ly\s+)?(?:measured|observed|reported|estimated|recorded)\s+)?"
+_TRE_NOUN_EN = r"(?:the\s+)?" + _PARAM_DESCRIPTION_EN + r"(?:registration\s+error(?!\s+budget\b)|tre)\b"
+_TRE_ADJUSTMENT_RE = re.compile(
+    r"\b(?:(?:adjust(?:ed|ing)|correct(?:ed|ing))\s+for|reduced\s+by|minus|net\s+of|"
+    + _BUDGET_VERB_EN + r")\s+" + _TRE_NOUN_EN
+    + r"|\bwith\s+" + _TRE_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN + r"\b",
+    re.IGNORECASE,
+)
 _CTX_AFTER_BUDGET_RE = re.compile(
     r"(?:"
     r"\bsau(?:\s+khi)?(?:\s+đã)?\s+(?:" + _BUDGET_VERB_VI + r"\s+)?" + _BUDGET_NOUN_VI
     + r"|\bđã\s+" + _BUDGET_VERB_VI + r"\s+" + _BUDGET_NOUN_VI
     + r"|\bcận\s+dưới\s+sau\b"
+    + r"|" + _TRE_ADJUSTMENT_RE.pattern
     + r"|\b(?:after|post)\s+(?:" + _BUDGET_VERB_EN + r"\s+)?(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\b"
     + r"|\b(?:once|when)\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PASSIVE_EN + r"\b"
     + r"|\bwith\s+(?:(?:the|a|an)\s+)?" + _BUDGET_NOUN_EN + r"\s+" + _BUDGET_PARTICIPLE_EN + r"\b"
@@ -1802,7 +1811,17 @@ def _match_mm_bucket_or_modifier(
         return "error_budget", None
 
     anats, anat_end = _find_active_clearance_anatomies(span, filter_locative=True)
+    # A TRE reference inside a distance phrase cannot displace its subject.
+    # A new clause or an independently labelled aside can report its own TRE.
     tre_end = _rightmost_end(_CTX_TRE_RE, span)
+    if tre_end >= 0:
+        tre_clause = _COORD_CONJ_RE.split(span[:tre_end])[-1]
+        if (
+            _SHARED_DISTANCE_HEAD_RE.search(tre_clause)
+            and not _CONTRASTIVE_ANAT_SPLIT_RE.search(tre_clause)
+            and not _UNMEASURED_STATUS_RE.search(tre_clause)
+        ):
+            tre_end = -1
     diam_end = _rightmost_end(_CTX_IMPLANT_DIAM_RE, span)
     len_end = _rightmost_end(_CTX_IMPLANT_LEN_RE, span)
     width_end = _rightmost_end(_CTX_WIDTH_RE, span)
@@ -1887,8 +1906,8 @@ def _parse_paren_scope_stack(clause_prefix: str) -> tuple[list[str], list[str]]:
                     if inlined is not None:
                         stack[-1][0].append(inlined)
                     else:
-                        if is_matched and _closed_paren_acts_as_clause_boundary(popped_raw):
-                            prefix_so_far = "".join(stack[-1][0])
+                        prefix_so_far = "".join(stack[-1][0])
+                        if is_matched and _closed_paren_acts_as_clause_boundary(popped_raw, prefix_so_far):
                             popped_no_fdi = _strip_fdi_refs(popped_raw)
                             preserves_leading_after_budget = bool(
                                 _is_pure_after_budget_qualifier(prefix_so_far)
@@ -2279,7 +2298,8 @@ _LABELED_PARAM_ASIDE_SEP_RE = re.compile(
     r"(?:\s*(?:;|—|–|--)\s*|[ \t]+[-/][ \t]+|(?<!\d),\s*|,(?!\d)\s*)"
 )
 _LABELED_PARAM_ASIDE_PART_RE = re.compile(
-    r"^\s*(?:(?:with|using|including|at|for|per|với|gồm|bao\s+gồm|tại|theo|có)\s+)?(?:the\s+)?(?:"
+    r"^\s*(?:(?:with|using|including|at|for|per|với|gồm|bao\s+gồm|tại|theo|có)\s+)?(?:the\s+)?"
+    + _PARAM_DESCRIPTION_EN + r"(?:"
     r"(?:(?:registration\s+)?(?:tre|error)|sai\s+số\s+(?:khớp|đăng\s+ký)"
     r"|discretization(?:\s+(?:error|uncertainty|margin|tolerance|budget))?"
     r"|biên\s+sai\s+số\s+rời\s+rạc(?:\s+hóa)?|sai\s+số\s+rời\s+rạc(?:\s+hóa)?"
@@ -2335,16 +2355,24 @@ def _is_labeled_param_aside(s_no_fdi: str) -> bool:
     return has_param_digits
 
 
-def _closed_paren_acts_as_clause_boundary(raw_inner: str) -> bool:
+def _closed_paren_acts_as_clause_boundary(raw_inner: str, prefix: str) -> bool:
     s_no_fdi = _strip_fdi_refs(raw_inner)
     if not s_no_fdi:
         return False
     if _is_labeled_param_aside(s_no_fdi):
         return False
-    return bool(
+    if (
         any(ch.isdigit() for ch in s_no_fdi)
         or _UNMEASURED_STATUS_RE.search(s_no_fdi) is not None
-        or _INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi) is not None
+        or _STRICT_INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi) is not None
+    ):
+        return True
+    if not _INDEPENDENT_ANAT_PREDICATE_RE.search(s_no_fdi):
+        return False
+    # An adjective can describe a target of the enclosing distance. Keep a
+    # separate status clause when it has its own subject or no distance head.
+    return bool(_find_trailing_anatomies(s_no_fdi)) or not _SHARED_DISTANCE_HEAD_RE.search(
+        re.split(r"[;\n]", prefix)[-1]
     )
 _TRAILING_ALLOWED_AFTER_ITEM_RE = re.compile(
     r"^(?:"
@@ -2670,6 +2698,8 @@ def _is_pure_after_budget_qualifier(text: str) -> bool:
         return False
     if any(ch in s for ch in (";", "\n", ":", "=")):
         return False
+    if _TRE_ADJUSTMENT_RE.fullmatch(s):
+        return True
     if (
         _UNMEASURED_STATUS_RE.search(s) is not None
         or _CTX_PRE_BUDGET_RE.search(s) is not None
@@ -3165,9 +3195,9 @@ def _scan_trailing_anat_chain(
             ):
                 return None
         else:
-            if chain_anats and is_semi_boundary:
-                break
-            return None
+            # A non-anatomical suffix (e.g. ", in each case") ends the list.
+            # Keep every target already parsed and leave the suffix unconsumed.
+            break
 
         # Không đẩy safe_end vượt qua chữ số FDI (vd 'vùng răng 46', 'at R46') để mã răng vẫn được kiểm định độc lập.
         if any(ch.isdigit() for ch in item_text):
