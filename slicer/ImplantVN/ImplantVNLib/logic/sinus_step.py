@@ -72,7 +72,23 @@ def load_sinus_preset(path: Path = DEFAULT_PRESET) -> SinusPreset:
     return SinusPreset(**data)
 
 
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
+
+
 def _vec3(values: Any, label: str) -> tuple[float, float, float]:
+    if _has_bool_elements(values) or np.iscomplexobj(values):
+        raise sinus.SinusError(f"{label} không chấp nhận kiểu boolean hoặc số phức.")
     try:
         vector = np.asarray(values, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -83,8 +99,12 @@ def _vec3(values: Any, label: str) -> tuple[float, float, float]:
 
 
 def _positive(value: Any) -> bool:
-    return (isinstance(value, (int, float, np.floating)) and not isinstance(value, bool)
-            and math.isfinite(value) and value > 0)
+    return (
+        not isinstance(value, (bool, np.bool_))
+        and isinstance(value, (int, float, np.integer, np.floating))
+        and math.isfinite(float(value))
+        and float(value) > 0.0
+    )
 
 
 @dataclass(frozen=True)
@@ -229,8 +249,10 @@ def with_ridge_probe(
     """Locate the survey on the implant axis without moving the lift or inventing GV references."""
     if config is None:
         raise ValueError("Thiếu cấu hình khảo sát mào xương trong bộ thông số.")
-    if not math.isfinite(coronal_offset_mm) or coronal_offset_mm <= 0:
+    if not _positive(coronal_offset_mm):
         raise ValueError("Khoảng lùi về phía thân răng phải hữu hạn và lớn hơn 0 mm.")
+    if _has_bool_elements(air_gv) or _has_bool_elements(cancellous_gv):
+        raise ValueError("Giá trị mốc GV không chấp nhận kiểu boolean.")
     try:
         probe = RidgeProbe(config, air_gv, cancellous_gv)
     except GraftRegionError as exc:
@@ -343,6 +365,8 @@ def run_sinus_step(
         return result
 
     try:
+        if not _positive(implant.diameter_mm) or not _positive(implant.length_mm):
+            raise sinus.SinusError("Đường kính và chiều dài implant phải là số hữu hạn dương (không nhận bool).")
         radius = float(implant.diameter_mm) / 2
         length = float(implant.length_mm)
         # K11g/K11h examine the cylinder with an extra voxel-cell diagonal.
@@ -496,14 +520,58 @@ def create_point_node(name: str) -> Any:
 
 
 def point_node_to_lps(node: Any) -> tuple[float, float, float] | None:
-    if node is None or node.GetScene() is None or node.GetNumberOfDefinedControlPoints() == 0:
+    if node is None or node.GetScene() is None:
         return None
-    if node.GetNumberOfDefinedControlPoints() != 1 or node.GetParentTransformNode() is not None:
+    raw_def = node.GetNumberOfDefinedControlPoints()
+    if isinstance(raw_def, (bool, np.bool_)) or not isinstance(raw_def, (int, np.integer)):
+        raise sinus.SinusError("Số điểm đánh dấu xác định không hợp lệ.")
+    n_def = int(raw_def)
+    if n_def == 0:
+        return None
+    get_total = getattr(node, "GetNumberOfControlPoints", None)
+    if not callable(get_total):
+        raise sinus.SinusError("Node điểm đánh dấu thiếu GetNumberOfControlPoints khả gọi.")
+    raw_tot = get_total()
+    if (
+        isinstance(raw_tot, (bool, np.bool_))
+        or not isinstance(raw_tot, (int, np.integer))
+        or n_def != 1
+        or int(raw_tot) != 1
+        or node.GetParentTransformNode() is not None
+    ):
         raise sinus.SinusError("Cần đúng một điểm đánh dấu trực tiếp trong hệ tọa độ CBCT.")
-    ras = [0.0, 0.0, 0.0]
-    if not node.GetNthControlPointPositionWorld(0, ras):
+    get_status = getattr(node, "GetNthControlPointPositionStatus", None)
+    if callable(get_status):
+        st = get_status(0)
+        pos_defined = getattr(node, "PositionDefined", None)
+        pos_undefined = getattr(node, "PositionUndefined", None)
+        pos_preview = getattr(node, "PositionPreview", None)
+        if isinstance(st, (bool, np.bool_)):
+            raise sinus.SinusError("Trạng thái điểm đánh dấu không hợp lệ.")
+        if pos_defined is not None:
+            if (
+                st != pos_defined
+                or (pos_undefined is not None and st == pos_undefined)
+                or (pos_preview is not None and st == pos_preview)
+            ):
+                raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+        elif (
+            not isinstance(st, (int, np.integer))
+            or int(st) != 2
+            or (pos_undefined is not None and st == pos_undefined)
+            or (pos_preview is not None and st == pos_preview)
+        ):
+            raise sinus.SinusError("Điểm đánh dấu chưa ở trạng thái PositionDefined.")
+    ras: list[Any] = [math.nan, math.nan, math.nan]
+    ok = node.GetNthControlPointPositionWorld(0, ras)
+    if (
+        ok is False
+        or (isinstance(ok, (int, np.integer)) and int(ok) == 0)
+        or (ok is not True and not (isinstance(ok, (int, np.integer)) and int(ok) == 1))
+    ):
         raise sinus.SinusError("Không đọc được tọa độ điểm đánh dấu.")
-    return _vec3(mrml_bridge.points_ras_to_lps([ras])[0], "Điểm đánh dấu")
+    ras_clean = _vec3(ras, "Điểm đánh dấu")
+    return _vec3(mrml_bridge.points_ras_to_lps([ras_clean])[0], "Điểm đánh dấu")
 
 
 def volume_from_mrml(node: Any) -> Volume:
@@ -809,13 +877,21 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
                 reasons.append("excessive_membrane_slope")
             if ratio > qc.max_tenting_aspect_ratio:
                 reasons.append("excessive_tenting_aspect_ratio")
-        status = "FAIL" if reasons else "PASS"
-        if qc is not None and (qc.status != status or qc.failure_reasons != tuple(reasons)):
+        tenting_status = "FAIL" if reasons else "PASS"
+        if qc is not None and (qc.status != tenting_status or qc.failure_reasons != tuple(reasons)):
             raise SinusAugmentationQCError("Inconsistent tenting outcome")
+        rbh_certified = (qc.rbh_status == "CERTIFIED") if qc is not None else None
+        if tenting_status == "FAIL":
+            overall_status = "FAIL"
+        elif qc is not None and qc.rbh_status != "CERTIFIED":
+            overall_status = "UNKNOWN"
+        else:
+            overall_status = "PASS"
 
         out = {
             "site_id": site_id,
-            "overall_status": status,
+            "overall_status": overall_status,
+            "rbh_certified": rbh_certified,
             "phi_free": True,
             "confidence_tier": "ESTIMATED",
             "evidence_source": "draft_ai",

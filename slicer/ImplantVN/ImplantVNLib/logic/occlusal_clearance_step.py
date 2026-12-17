@@ -29,6 +29,12 @@ _MAX_TAG_LEN = 128
 _MAX_COORD_MM = 1.0e100
 _MAX_RADIUS_MM = 1.0e6
 _UNIT_TOL = 1e-6
+_BOUNDARY_REL_TOL = 1e-9
+_BOUNDARY_MAX_TOL = 5e-7
+
+
+def _boundary_tol(thr: float) -> float:
+    return min(_BOUNDARY_REL_TOL * max(1.0, abs(thr)), _BOUNDARY_MAX_TOL)
 
 _ALLOWED_REASONS = frozenset(
     {
@@ -517,19 +523,19 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
         )
         if min_v > mean_v or mean_v > max_v:
             raise OcclusalClearanceStepError(f"{prefix}: vertical space order violation")
-        if min_v > probe_h + 1e-9 or tilt_v > 90.0:
+        if min_v > probe_h + _boundary_tol(probe_h) or tilt_v > 90.0:
             raise OcclusalClearanceStepError(f"{prefix}: metric exceeds physical domain")
         if fp_area == 0.0 and tilt_v != 90.0:
             raise OcclusalClearanceStepError(f"{prefix}: zero footprint area requires 90.0 deg opposing tilt")
 
         exp_reasons: List[str] = []
-        if min_v < 0.0:
+        if min_v < -_boundary_tol(0.0):
             exp_reasons.append("OPPOSING_CONTACT_INTERFERENCE")
-        if min_v < min_req:
+        if min_v < min_req - _boundary_tol(min_req):
             exp_reasons.append("RESTORATIVE_SPACE_INSUFFICIENT")
-        if min_v > max_req:
+        if min_v > max_req + _boundary_tol(max_req):
             exp_reasons.append("RESTORATIVE_SPACE_EXCESSIVE")
-        if tilt_v > max_tilt_req:
+        if tilt_v > max_tilt_req + _boundary_tol(max_tilt_req):
             exp_reasons.append("OPPOSING_PLANE_TILT_EXCEEDED")
         exp_passed = len(exp_reasons) == 0
         exp_status = "PASS" if exp_passed else "FAIL"

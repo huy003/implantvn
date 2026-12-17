@@ -6,7 +6,10 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -26,10 +29,224 @@ from ..logic.real_sample import REAL_CASE_KEYS, REAL_COMBO_LABELS, real_samples_
 from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import DEMO_MODE_BADGE_VI, EXPORT_BLOCKED_DEMO_VI, ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
-from .chairside_panel import CaseReadinessSummary, build_case_readiness_summary
+from .chairside_panel import CaseReadinessSummary, _sanitize_ui_status_text, build_case_readiness_summary
 from .implant_edit import ImplantEditPanel
 from .guide_window_panel import GuideWindowPanel
 from .ios_close_panel import IOSClosePanel
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def build_verified_drilling_sequence_for_session(
+    session: Any,
+    *,
+    selected_kit_ref: Optional[str] = None,
+) -> Any:
+    """Resolve a verified non-simulated vendor DrillingSequence from the active clinic catalog.
+
+    Returns ``None`` (fail-closed -> ``MISSING_KIT``) whenever no real case/pose is active,
+    no verified catalog JSON is configured, no unique verified non-simulated kit matches
+    ``pose.catalog_ref``, or cross-verification against ``_verify_real_catalog_match`` fails.
+    Never mutates ``ReviewGraph`` or falls back to simulated V2-03 kits.
+    """
+    if session is None:
+        return None
+    is_real_fn = getattr(session, "is_real_case", None)
+    if not (callable(is_real_fn) and is_real_fn()):
+        return None
+    pose_fn = getattr(session, "current_real_pose", None)
+    pose = pose_fn() if callable(pose_fn) else None
+    if pose is None:
+        return None
+    catalog_ref = getattr(pose, "catalog_ref", None)
+    if not isinstance(catalog_ref, str) or not catalog_ref.strip():
+        return None
+    catalog_ref = catalog_ref.strip()
+
+    try:
+        from ivn.catalog import HandpiecePreset, load_catalog_metadata, review_catalog
+        from ivn.drill_protocol import (
+            DrillSpec,
+            DrillStopSpec,
+            ProtocolKitSpec,
+            build_drilling_sequence,
+        )
+        from ivn.guide import LipSpec, SleeveSpec
+        from ivn.real_setup import _check_clinic_catalog_guards, read_json
+        from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
+
+        from ..logic.real_plan import _verify_real_catalog_match
+        from ..logic.real_unlock import (
+            DEFAULT_CATALOG_NAME,
+            ENV_CATALOG_FILE,
+            real_catalog_status,
+            resolve_side_file,
+        )
+
+        cat_items, cat_err = real_catalog_status()
+        if cat_err or not cat_items:
+            return None
+        matched_items = [
+            item
+            for item in cat_items
+            if str(getattr(item, "ref", "")) == catalog_ref
+            and math.isclose(float(item.diameter_mm), float(pose.diameter_mm), rel_tol=0.0, abs_tol=1e-6)
+            and math.isclose(float(item.length_mm), float(pose.length_mm), rel_tol=0.0, abs_tol=1e-6)
+        ]
+        if len(matched_items) != 1:
+            return None
+        matched = matched_items[0]
+
+        cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
+        if not cat_path.is_file():
+            return None
+        raw_catalog = read_json(cat_path)
+        _check_clinic_catalog_guards(raw_catalog)
+        meta = load_catalog_metadata(cat_path)
+        meta_ver = meta.get("catalog_version")
+        if type(meta_ver) is not str or not meta_ver.strip():
+            return None
+        meta_ver = meta_ver.strip()
+
+        meta_kits = meta.get("drill_kits")
+        if not isinstance(meta_kits, list) or not meta_kits:
+            return None
+        matching_kits = [
+            k
+            for k in meta_kits
+            if isinstance(k, dict) and str(k.get("implant_ref", "")).strip() == catalog_ref
+        ]
+        if selected_kit_ref is not None:
+            want_ref = str(selected_kit_ref).strip()
+            matching_kits = [k for k in matching_kits if str(k.get("kit_ref", "")).strip() == want_ref]
+        if len(matching_kits) != 1:
+            return None
+        kentry = matching_kits[0]
+
+        kit_ref = str(kentry.get("kit_ref", "")).strip()
+        sleeve_ref = str(kentry.get("sleeve_ref", "")).strip()
+        kit_source = kentry.get("source")
+        if not kit_ref or not sleeve_ref or not isinstance(kit_source, str) or not kit_source.strip():
+            return None
+        if is_untrusted_kit_source(kit_source):
+            return None
+        kit_source = kit_source.strip()
+
+        meta_comps = meta.get("components")
+        if not isinstance(meta_comps, list):
+            return None
+        sleeves_found = [
+            c
+            for c in meta_comps
+            if isinstance(c, dict)
+            and str(c.get("component", "")).strip() == "sleeve"
+            and str(c.get("ref", "")).strip() == sleeve_ref
+        ]
+        if len(sleeves_found) != 1:
+            return None
+        ms = sleeves_found[0]
+        cat_lip = ms.get("lip")
+        lip = (
+            LipSpec(float(cat_lip["diameter_mm"]), float(cat_lip["height_mm"]))
+            if isinstance(cat_lip, dict)
+            else None
+        )
+        sleeve = SleeveSpec(
+            float(ms["inner_diameter_mm"]),
+            float(ms["outer_diameter_mm"]),
+            float(ms["height_mm"]),
+            float(ms["offset_mm"]),
+            lip=lip,
+        )
+
+        cat_hp = kentry.get("handpiece")
+        cat_stop = kentry.get("drill_stop")
+        cat_drills = kentry.get("drills")
+        cat_lengths = kentry.get("available_drill_lengths_mm")
+        if (
+            not isinstance(cat_hp, dict)
+            or not isinstance(cat_stop, dict)
+            or not isinstance(cat_drills, list)
+            or not cat_drills
+            or not isinstance(cat_lengths, list)
+            or not cat_lengths
+        ):
+            return None
+        if is_untrusted_kit_source(cat_hp.get("source")):
+            return None
+        hp = HandpiecePreset(
+            str(cat_hp["ref"]).strip(),
+            str(cat_hp["kit_ref"]).strip(),
+            float(cat_hp["short_mm"]),
+            float(cat_hp["long_mm"]),
+            str(cat_hp["source"]).strip(),
+        )
+        drill_stop = DrillStopSpec(
+            float(cat_stop["inner_diameter_mm"]),
+            float(cat_stop["outer_diameter_mm"]),
+            float(cat_stop["min_wall_mm"]),
+            float(cat_stop["opening_angle_deg"]),
+        )
+        drills = tuple(
+            DrillSpec(
+                str(d["ref"]).strip(),
+                str(d["role"]).strip(),
+                float(d["diameter_mm"]),
+                float(d["working_length_mm"]),
+            )
+            for d in cat_drills
+        )
+        kit = ProtocolKitSpec(
+            float(kentry["drill_tip_length_mm"]),
+            tuple(float(x) for x in cat_lengths),
+            kit_ref,
+            (catalog_ref,),
+            hp,
+            implant_ref=catalog_ref,
+            sleeve_ref=sleeve_ref,
+            source=kit_source,
+            catalog_version=meta_ver,
+            drills=drills,
+            drill_stop=drill_stop,
+        )
+        if is_simulated_kit(kit):
+            return None
+
+        plan = pose.to_plan()
+        apex_val = (
+            float(matched.apex_diameter_mm)
+            if getattr(matched, "apex_diameter_mm", None) is not None
+            else float(matched.diameter_mm)
+        )
+        imp_saved = {
+            "catalog_ref": catalog_ref,
+            "component": "implant",
+            "diameter_mm": float(matched.diameter_mm),
+            "length_mm": float(matched.length_mm),
+            "apex_diameter_mm": apex_val,
+        }
+        slv_saved = dict(catalog_ref=sleeve_ref, component="sleeve", **asdict(sleeve))
+        saved_doc = {
+            "schema_version": 11,
+            "units": "mm",
+            "catalog_version": meta_ver,
+            "kit_ref": kit_ref,
+            "handpiece": asdict(hp),
+            "components": [imp_saved, slv_saved],
+        }
+        current_doc = {
+            "units": "mm",
+            "catalog_version": meta_ver,
+            "items": [dict(imp_saved, ref=catalog_ref)],
+            "components": [dict(slv_saved, ref=sleeve_ref)],
+        }
+        review = review_catalog(saved_doc, current_doc)
+        seq = build_drilling_sequence(plan, sleeve, kit, review)
+        if _verify_real_catalog_match(pose, seq) is not None:
+            return None
+        return seq
+    except Exception:  # noqa: BLE001 - fail closed -> MISSING_KIT without crashing UI
+        return None
 
 
 ACTOR_REQUIRED_MESSAGE_VI = "Chưa xác định được người duyệt tại máy — không gọi cổng duyệt."
@@ -175,7 +392,8 @@ class ImplantVNShellView:
         self.prosthetic_panel: Any = None
         self.pdf_export_button: Any = None
         self.pdf_output_dir = Path.home() / "ImplantVN_demo_reports"
-        self.drilling_sequence_provider: Optional[Callable[[], Any]] = None
+        self.selected_drill_kit_ref: Optional[str] = None
+        self.drilling_sequence_provider: Optional[Callable[[], Any]] = self._resolve_real_drilling_sequence
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
         self._refresh_listeners: List[Callable[[], None]] = []
@@ -183,6 +401,16 @@ class ImplantVNShellView:
         if _HAS_QT:
             self._build_ui()
             self.refresh()
+
+    def _resolve_real_drilling_sequence(self) -> Any:
+        return build_verified_drilling_sequence_for_session(
+            self.session,
+            selected_kit_ref=getattr(self, "selected_drill_kit_ref", None),
+        )
+
+    def _provide_drilling_sequence(self) -> Any:
+        provider = getattr(self, "drilling_sequence_provider", None)
+        return provider() if callable(provider) else None
 
     def add_refresh_listener(self, callback: Callable[[], None]) -> None:
         """Register an external UI chrome callback invoked after ``refresh()``."""
@@ -427,8 +655,13 @@ class ImplantVNShellView:
             from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
 
             self.guide_export_panel = attach_guide_export_panel(
-                layout, self.session, ios_provider=self._registered_ios_model,
-                pose_provider=self.session.current_real_pose, actor_provider=self._actor_id)
+                layout,
+                self.session,
+                ios_provider=self._registered_ios_model,
+                pose_provider=self.session.current_real_pose,
+                actor_provider=self._actor_id,
+                drilling_sequence_provider=self._provide_drilling_sequence,
+            )
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -833,10 +1066,10 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            text = str(message)
+            text = _sanitize_ui_status_text(str(message))
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
-            self._status_label.setText(text)  # nguyên văn (script đọc .text); nhãn bị chặn chiều cao, đủ chữ ở tooltip
+            self._status_label.setText(text)  # đã khử đường dẫn máy trạm/PHI; đủ chữ ở tooltip
             if self.chairside is not None:
                 self.chairside.show_message(text)
 
@@ -997,7 +1230,8 @@ class ImplantVNShellView:
             self.chairside.prepare_masks()
 
     def _export_blocked_text(self, exc: Exception) -> str:
-        text = f"BLOCKED: {exc}"
+        safe_exc = _sanitize_ui_status_text(str(exc))
+        text = f"BLOCKED: {safe_exc}"
         return text + " | " + EXPORT_BLOCKED_DEMO_VI if self.session.demo_mode else text
 
     def open_drill_protocol(self) -> bool:
@@ -1033,13 +1267,16 @@ class ImplantVNShellView:
         return True
 
     def _on_export_pdf(self) -> Optional[Path]:
-        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+        if (
+            self.session.layers.mode != "clinician"
+            or getattr(self.session.gate, "is_intake_blocked", None) is not False
+        ):
             self._set_status("BLOCKED: Cần chế độ bác sĩ và hồ sơ không bị khóa QC để xuất PDF.")
             return None
         try:
             if self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case():
                 out = self.session.export_draft_report(self.pdf_output_dir)
-                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {out}")
+                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {Path(out).name}")
                 return out
             actor = self._actor_id()
             seq_provider = getattr(self, "drilling_sequence_provider", None)
@@ -1054,20 +1291,23 @@ class ImplantVNShellView:
                 )
             else:
                 out = self.session.export_demo_report(self.pdf_output_dir, actor)
-            self._set_status(f"Đã xuất PDF: {out}")
+            self._set_status(f"Đã xuất PDF: {Path(out).name}")
             return out
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
             return None
 
     def _on_export_xnav(self) -> None:
-        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+        if (
+            self.session.layers.mode != "clinician"
+            or getattr(self.session.gate, "is_intake_blocked", None) is not False
+        ):
             return
         try:
             dest = Path.home() / "ImplantVN_demo_reports"
             out = self.session.export_xnav_research(dest, self._actor_id())
             folder = next(iter(out.values())).parent
-            self._set_status(f"Đã xuất XNav NGHIÊN CỨU (RESEARCH ONLY, không dùng dẫn đường): {folder}")
+            self._set_status(f"Đã xuất XNav NGHIÊN CỨU (RESEARCH ONLY, không dùng dẫn đường): {folder.name}")
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
 
@@ -1280,8 +1520,12 @@ class ImplantVNShellView:
             if panel is not None and hasattr(panel, "dispose"):
                 try:
                     panel.dispose()
-                except Exception:  # noqa: BLE001 - dọn dẹp không được làm hỏng việc đóng module
-                    pass
+                except Exception as exc:  # noqa: BLE001 - dọn dẹp không được làm hỏng việc đóng module
+                    _LOGGER.warning(
+                        "ImplantVNShellView.cleanup: %s.dispose failed (%s)",
+                        name,
+                        type(exc).__name__,
+                    )
 
     def refresh(self) -> None:
         """Synchronize UI buttons, read-only guards, layers, and audit log with state."""
@@ -1424,6 +1668,8 @@ class ImplantVNShellView:
         self._refresh_pano()
         self._refresh_tooth_seg()
         self._refresh_mesh_io()
+        if self.ios_close_panel is not None:
+            self.ios_close_panel.refresh()
         if self.reslice_measure_panel is not None:  # sau panel sửa implant (theo A10-02)
             self.reslice_measure_panel.refresh()
 
@@ -1456,5 +1702,8 @@ class ImplantVNShellView:
         for listener in list(self._refresh_listeners):
             try:
                 listener()
-            except Exception:  # noqa: BLE001 - outer chrome must never break core shell refresh
-                pass
+            except Exception as exc:  # noqa: BLE001 - outer chrome must never break core shell refresh
+                _LOGGER.warning(
+                    "ImplantVNShellView._refresh_impl: refresh listener failed (%s)",
+                    type(exc).__name__,
+                )

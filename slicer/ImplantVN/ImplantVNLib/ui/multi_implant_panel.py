@@ -163,7 +163,8 @@ class MultiImplantPanel:
         s = self.session
         return (not self._disposed and s.demo_bundle is self.bundle and self.owner.editor is self.editor
                 and self.editor.gate is s.gate and s.current_step == 7 and s.workflow_mode == self.mode
-                and s.layers.mode == "clinician" and not s.gate.is_intake_blocked
+                and s.layers.mode == "clinician"
+                and getattr(s.gate, "is_intake_blocked", None) is False
                 and self.editor.edit_blocker() is None)
 
     def active(self):

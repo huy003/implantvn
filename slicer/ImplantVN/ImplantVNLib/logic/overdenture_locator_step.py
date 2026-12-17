@@ -45,7 +45,7 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS, _AuditLogList as _AUDIT_LOG_LIST_CLS
 
 __all__ = [
     "OverdentureLocatorStepError",
@@ -631,7 +631,7 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         log_entries = object.__getattribute__(review_graph, "log")
     except AttributeError:
         raise OverdentureLocatorStepError("review_graph: MALFORMED_STATE") from None
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    if type(artifacts) is not dict or type(log_entries) not in (list, _AUDIT_LOG_LIST_CLS):
         raise OverdentureLocatorStepError("review_graph: MALFORMED_CONTAINERS")
     return {"attached": True, "mutated": False}
 

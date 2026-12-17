@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 import json
 import math
@@ -25,7 +26,21 @@ import unicodedata
 from .atomic_io import atomic_replace_with_retry
 from .phi_f06_guard import (
     DICOM_FORBIDDEN_IDENTIFIER_TAGS as _PHI_DICOM_TAGS,
+    _CAMEL_SPLIT_RE as _GUARD_CAMEL_SPLIT_RE,
     _CONFUSABLE_MAP as _PHI_CONFUSABLE_MAP,
+    _DICOM_TAG_RAW_RE as _GUARD_DICOM_RAW_RE,
+    _DICOM_TAG_STRIPPED_RE as _GUARD_DICOM_STRIPPED_RE,
+    _DIGIT_SEP_STRIP_RE as _GUARD_DIGIT_SEP_STRIP_RE,
+    _F06_RAW_RE as _GUARD_F06_RAW_RE,
+    _F06_STRIPPED_RE as _GUARD_F06_STRIPPED_RE,
+    _LONG_DIGIT_RUN_RE as _GUARD_LONG_DIGIT_RUN_RE,
+    _PHI_EXPLICIT_PATH_RE as _GUARD_EXPLICIT_PATH_RE,
+    _PHI_RAW_MARKER_RE as _GUARD_PHI_RAW_RE,
+    _PHI_SSN_RE as _GUARD_SSN_RE,
+    _PHI_STRIPPED_MARKER_RE as _GUARD_PHI_STRIPPED_RE,
+    _SEP_STRIP_RE as _GUARD_SEP_STRIP_RE,
+    _has_non_latin_script_letter as _guard_has_non_latin_script_letter,
+    _has_phone_match as _guard_has_phone_match,
 )
 
 REQUIRED_UNIT = "mm"
@@ -65,6 +80,9 @@ class CatalogItem:
     kind: str
     platform: str
     apex_diameter_mm: float | None = None
+    platform_diameter_mm: float | None = None
+    collar_height_mm: float | None = None
+    apical_dome_height_mm: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("manufacturer", "model", "ref", "kind", "platform"):
@@ -92,6 +110,55 @@ class CatalogItem:
                     "Trường 'apex_diameter_mm' không được lớn hơn 'diameter_mm'"
                 )
             object.__setattr__(self, "apex_diameter_mm", apex_val)
+        if self.platform_diameter_mm is not None:
+            _dimension(self.platform_diameter_mm, "platform_diameter_mm")
+            object.__setattr__(self, "platform_diameter_mm", float(self.platform_diameter_mm))
+        if self.collar_height_mm is not None:
+            if (
+                isinstance(self.collar_height_mm, bool)
+                or type(self.collar_height_mm).__name__ == "bool_"
+                or not isinstance(self.collar_height_mm, (int, float))
+            ):
+                raise CatalogError("Trường 'collar_height_mm' phải là số thực hữu hạn >= 0 (mm)")
+            if type(self.collar_height_mm) is int and abs(self.collar_height_mm) > float_info.max:
+                raise CatalogError("Trường 'collar_height_mm' vượt phạm vi float hữu hạn")
+            try:
+                collar_val = float(self.collar_height_mm)
+            except OverflowError as exc:
+                raise CatalogError("Trường 'collar_height_mm' vượt phạm vi float hữu hạn") from exc
+            if not math.isfinite(collar_val) or collar_val < 0.0 or collar_val >= self.length_mm:
+                raise CatalogError("Trường 'collar_height_mm' phải nằm trong [0, length_mm)")
+            object.__setattr__(self, "collar_height_mm", collar_val)
+        if self.apical_dome_height_mm is not None:
+            if (
+                isinstance(self.apical_dome_height_mm, bool)
+                or type(self.apical_dome_height_mm).__name__ == "bool_"
+                or not isinstance(self.apical_dome_height_mm, (int, float))
+            ):
+                raise CatalogError("Trường 'apical_dome_height_mm' phải là số thực hữu hạn >= 0 (mm)")
+            if type(self.apical_dome_height_mm) is int and abs(self.apical_dome_height_mm) > float_info.max:
+                raise CatalogError("Trường 'apical_dome_height_mm' vượt phạm vi float hữu hạn")
+            try:
+                dome_val = float(self.apical_dome_height_mm)
+            except OverflowError as exc:
+                raise CatalogError("Trường 'apical_dome_height_mm' vượt phạm vi float hữu hạn") from exc
+            if not math.isfinite(dome_val) or dome_val < 0.0 or dome_val >= self.length_mm:
+                raise CatalogError("Trường 'apical_dome_height_mm' phải nằm trong [0, length_mm)")
+            object.__setattr__(self, "apical_dome_height_mm", dome_val)
+        eff_collar = 0.0 if self.collar_height_mm is None else self.collar_height_mm
+        eff_dome = 0.0 if self.apical_dome_height_mm is None else self.apical_dome_height_mm
+        z_dome = self.length_mm - eff_dome
+        body_h = z_dome - eff_collar
+        if eff_collar + eff_dome >= self.length_mm or not (math.isfinite(body_h) and body_h > 0.0):
+            raise CatalogError("Tổng 'collar_height_mm' và 'apical_dome_height_mm' phải nhỏ hơn 'length_mm'")
+        if eff_dome > 0.0 and not (eff_collar < z_dome < self.length_mm):
+            raise CatalogError("Trường 'apical_dome_height_mm' suy biến theo độ chính xác float64")
+        if (
+            self.platform_diameter_mm is not None
+            and eff_collar == 0.0
+            and self.platform_diameter_mm != self.diameter_mm
+        ):
+            raise CatalogError("Trường 'collar_height_mm' phải > 0 khi 'platform_diameter_mm' khác 'diameter_mm'")
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -238,8 +305,14 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
     if "units" not in raw:
         raise CatalogError("Catalog thiếu trường bắt buộc 'units' (phải là 'mm')")
     units = raw["units"]
-    if units != REQUIRED_UNIT:
+    if type(units) is not str or units != REQUIRED_UNIT:
         raise CatalogError(f"Catalog chỉ hỗ trợ đơn vị '{REQUIRED_UNIT}', nhận {units!r}")
+    nested_unit_errors = _scan_nested_units(raw, target="catalog", prefix="$", include_root=False)
+    if nested_unit_errors:
+        raise CatalogError(
+            f"Catalog có trường đơn vị (units) lồng nhau không khớp '{REQUIRED_UNIT}': "
+            f"{nested_unit_errors[0]['field_path']}"
+        )
 
     items_raw = raw.get("items")
     if not isinstance(items_raw, list) or len(items_raw) == 0:
@@ -253,10 +326,56 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
             raise CatalogError(f"Item #{idx} trong catalog phải là JSON object")
         if "component" in entry and (type(entry["component"]) is not str or entry["component"] != "implant"):
             raise CatalogError(f"Item #{idx} trong catalog.items chỉ được chứa component='implant'")
+        if "units" in entry and entry["units"] != REQUIRED_UNIT:
+            raise CatalogError(
+                f"Item #{idx} trong catalog.items có đơn vị không khớp '{REQUIRED_UNIT}': {entry['units']!r}"
+            )
 
         missing = [field for field in REQUIRED_ITEM_FIELDS if field not in entry]
         if missing:
             raise CatalogError(f"Item #{idx} thiếu trường bắt buộc: {', '.join(missing)}")
+
+        def _resolve_entry_aliases(
+            aliases: tuple[str, ...],
+            canonical_name: str,
+            *,
+            allow_zero: bool = False,
+        ) -> float | None:
+            found_vals: list[float] = []
+            for key_name in aliases:
+                raw_v = entry.get(key_name)
+                if raw_v is None:
+                    continue
+                if allow_zero:
+                    _dimension_nonneg(raw_v, key_name)
+                else:
+                    _dimension(raw_v, key_name)
+                f_v = 0.0 if float(raw_v) == 0.0 else float(raw_v)
+                if found_vals and _dec(found_vals[0]) != _dec(f_v):
+                    raise CatalogError(
+                        f"Item #{idx} có xung đột giữa các bí danh của '{canonical_name}'"
+                    )
+                found_vals.append(f_v)
+            return found_vals[0] if found_vals else None
+
+        resolved_apex = _resolve_entry_aliases(
+            ("apex_diameter_mm", "apical_diameter_mm"),
+            "apex_diameter_mm",
+        )
+        resolved_plat = _resolve_entry_aliases(
+            ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+            "platform_diameter_mm",
+        )
+        resolved_collar = _resolve_entry_aliases(
+            ("collar_height_mm", "neck_height_mm"),
+            "collar_height_mm",
+            allow_zero=True,
+        )
+        resolved_dome = _resolve_entry_aliases(
+            ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+            "apical_dome_height_mm",
+            allow_zero=True,
+        )
 
         try:
             item = CatalogItem(
@@ -267,7 +386,10 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
                 length_mm=entry["length_mm"],
                 kind=entry["kind"],
                 platform=entry["platform"],
-                apex_diameter_mm=entry.get("apex_diameter_mm"),
+                apex_diameter_mm=resolved_apex,
+                platform_diameter_mm=resolved_plat,
+                collar_height_mm=resolved_collar,
+                apical_dome_height_mm=resolved_dome,
             )
         except CatalogError as exc:
             raise CatalogError(f"Item #{idx} không hợp lệ: {exc}") from exc
@@ -327,6 +449,13 @@ def _dimension(value: Any, field: str) -> None:
         raise CatalogError(f"{field}: kích thước không hợp lệ")
 
 
+def _dimension_nonneg(value: Any, field: str) -> None:
+    if type(value) is int and abs(value) > float_info.max:
+        raise _DimensionOverflow(f"{field}: số vượt phạm vi float")
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise CatalogError(f"{field}: kích thước phải là số thực hữu hạn >= 0")
+
+
 @dataclass(frozen=True)
 class HandpiecePreset:
     """Sourced short/long settings, never the working lengths or depth of a drill."""
@@ -356,17 +485,123 @@ class CatalogDifference:
     current: Any
 
 
+def _plan_optional_float(plan: Any, aliases: tuple[str, ...]) -> tuple[bool, bool, float | None]:
+    found: list[float] = []
+    present = False
+    for name in aliases:
+        raw = getattr(plan, name, None)
+        if raw is None:
+            continue
+        present = True
+        if isinstance(raw, bool) or type(raw).__name__ == "bool_" or not isinstance(raw, numbers.Real):
+            return True, False, None
+        try:
+            fv = 0.0 if float(raw) == 0.0 else float(raw)
+        except (OverflowError, TypeError, ValueError):
+            return True, False, None
+        if not math.isfinite(fv):
+            return True, False, None
+        if found and found[0] != fv:
+            return True, False, None
+        found.append(fv)
+    if not present:
+        return False, True, None
+    return True, True, found[0]
+
+
 @dataclass(frozen=True)
 class ReviewedImplant:
     ref: str
-    diameter_mm: float  # platform / occlusal
+    diameter_mm: float  # body diameter
     apex_diameter_mm: float
     length_mm: float
+    platform_diameter_mm: float | None = None
+    collar_height_mm: float | None = 0.0
+    apical_dome_height_mm: float | None = 0.0
+
+    def __post_init__(self) -> None:
+        if not _identifier(self.ref):
+            raise CatalogError(f"ReviewedImplant.ref phải là chuỗi sạch không rỗng, nhận {self.ref!r}")
+        for field_name in ("diameter_mm", "apex_diameter_mm", "length_mm"):
+            value = getattr(self, field_name)
+            _dimension(value, field_name)
+            object.__setattr__(self, field_name, float(value))
+        if self.collar_height_mm is None:
+            collar_val = 0.0
+        else:
+            _dimension_nonneg(self.collar_height_mm, "collar_height_mm")
+            collar_val = 0.0 if float(self.collar_height_mm) == 0.0 else float(self.collar_height_mm)
+        if collar_val >= self.length_mm:
+            raise CatalogError("ReviewedImplant.collar_height_mm phải nhỏ hơn length_mm")
+        if self.apical_dome_height_mm is None:
+            dome_val = 0.0
+        else:
+            _dimension_nonneg(self.apical_dome_height_mm, "apical_dome_height_mm")
+            dome_val = 0.0 if float(self.apical_dome_height_mm) == 0.0 else float(self.apical_dome_height_mm)
+        if dome_val >= self.length_mm:
+            raise CatalogError("ReviewedImplant.apical_dome_height_mm phải nhỏ hơn length_mm")
+        if self.platform_diameter_mm is None:
+            plat_val = self.diameter_mm
+        else:
+            _dimension(self.platform_diameter_mm, "platform_diameter_mm")
+            plat_val = float(self.platform_diameter_mm)
+        z_dome = self.length_mm - dome_val
+        body_h = z_dome - collar_val
+        if collar_val + dome_val >= self.length_mm or not (math.isfinite(body_h) and body_h > 0.0):
+            raise CatalogError("ReviewedImplant: collar_height_mm + apical_dome_height_mm phải nhỏ hơn length_mm")
+        if dome_val > 0.0 and not (collar_val < z_dome < self.length_mm):
+            raise CatalogError("ReviewedImplant.apical_dome_height_mm suy biến theo độ chính xác float64")
+        if plat_val != self.diameter_mm and collar_val == 0.0:
+            raise CatalogError("ReviewedImplant.collar_height_mm phải > 0 khi platform_diameter_mm khác diameter_mm")
+        object.__setattr__(self, "platform_diameter_mm", plat_val)
+        object.__setattr__(self, "collar_height_mm", collar_val)
+        object.__setattr__(self, "apical_dome_height_mm", dome_val)
+
+    @property
+    def apical_diameter_mm(self) -> float:
+        return self.apex_diameter_mm
 
     def matches(self, plan: Any) -> bool:
-        return (self.ref, self.diameter_mm, self.length_mm) == (
-            plan.catalog_ref, plan.diameter_mm, plan.length_mm
-        )
+        p_ref = getattr(plan, "catalog_ref", None)
+        p_diam = getattr(plan, "diameter_mm", None)
+        p_len = getattr(plan, "length_mm", None)
+        if (
+            isinstance(p_diam, bool)
+            or type(p_diam).__name__ == "bool_"
+            or isinstance(p_len, bool)
+            or type(p_len).__name__ == "bool_"
+        ):
+            return False
+        if (self.ref, self.diameter_mm, self.length_mm) != (p_ref, p_diam, p_len):
+            return False
+        # Require explicit matching profile dims whenever the reviewed implant carries
+        # non-default coronal collar/platform or apical dome geometry (AUDIT_V2174 P0-1).
+        for aliases, expected, required in (
+            (("apex_diameter_mm", "apical_diameter_mm"), self.apex_diameter_mm, False),
+            (
+                ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+                self.platform_diameter_mm,
+                self.platform_diameter_mm != self.diameter_mm,
+            ),
+            (
+                ("collar_height_mm", "neck_height_mm"),
+                self.collar_height_mm,
+                (self.collar_height_mm is not None and self.collar_height_mm > 0.0)
+                or (self.platform_diameter_mm != self.diameter_mm),
+            ),
+            (
+                ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+                self.apical_dome_height_mm,
+                self.apical_dome_height_mm is not None and self.apical_dome_height_mm > 0.0,
+            ),
+        ):
+            has_attr, ok_attr, val_attr = _plan_optional_float(plan, aliases)
+            if has_attr:
+                if not ok_attr or val_attr != expected:
+                    return False
+            elif required:
+                return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -460,6 +695,46 @@ def _compare_flange(saved: dict, current: dict, index: int, problems: list) -> t
     return None
 
 
+_IMPLANT_REVIEW_ALIASES: dict[str, tuple[str, ...]] = {
+    "apex_diameter_mm": ("apex_diameter_mm", "apical_diameter_mm"),
+    "platform_diameter_mm": ("platform_diameter_mm", "neck_diameter_mm", "collar_diameter_mm"),
+    "collar_height_mm": ("collar_height_mm", "neck_height_mm"),
+    "apical_dome_height_mm": ("apical_dome_height_mm", "dome_height_mm", "apex_dome_height_mm"),
+}
+
+
+def _extract_review_implant_dim(
+    record: dict[str, Any],
+    canonical: str,
+    *,
+    allow_zero: bool = False,
+) -> tuple[bool, bool, Any]:
+    aliases = _IMPLANT_REVIEW_ALIASES[canonical]
+    present_keys = [k for k in aliases if k in record]
+    if not present_keys:
+        return False, False, None
+    raw_primary = record.get(canonical, record[present_keys[0]])
+    parsed_vals: list[float] = []
+    for key_name in present_keys:
+        raw_v = record[key_name]
+        if raw_v is None:
+            return True, False, None
+        try:
+            if allow_zero:
+                _dimension_nonneg(raw_v, canonical)
+            else:
+                _dimension(raw_v, canonical)
+        except _DimensionOverflow:
+            raise
+        except CatalogError:
+            return True, False, raw_v
+        fv = 0.0 if float(raw_v) == 0.0 else float(raw_v)
+        if parsed_vals and _dec(parsed_vals[0]) != _dec(fv):
+            return True, False, raw_primary
+        parsed_vals.append(fv)
+    return True, True, parsed_vals[0]
+
+
 def review_catalog(plan: dict, catalog: dict, *, allow_wider_apex: bool = True) -> CatalogReview:
     """Compare saved components in plan order, without editing either document.
 
@@ -497,12 +772,90 @@ def review_catalog(plan: dict, catalog: dict, *, allow_wider_apex: bool = True) 
             continue
         current = lookup[kind, ref]
         before = len(problems)
+        if kind == "implant":
+            old_d, new_d = saved.get("diameter_mm"), current.get("diameter_mm")
+            if schema <= 10 and "diameter_mm" not in saved:
+                problems.append(CatalogDifference(i, kind, ref, "unverified_neck", None, new_d))
+            elif not _equal_dimension(old_d, new_d, "diameter_mm"):
+                problems.append(CatalogDifference(i, kind, ref, "diameter_mm", old_d, new_d))
+
+            _, s_ap_ok, s_ap_v = _extract_review_implant_dim(saved, "apex_diameter_mm")
+            _, c_ap_ok, c_ap_v = _extract_review_implant_dim(current, "apex_diameter_mm")
+            if not (s_ap_ok and c_ap_ok and s_ap_v == c_ap_v):
+                problems.append(CatalogDifference(i, kind, ref, "apex_diameter_mm", s_ap_v, c_ap_v))
+
+            old_l, new_l = saved.get("length_mm"), current.get("length_mm")
+            if not _equal_dimension(old_l, new_l, "length_mm"):
+                problems.append(CatalogDifference(i, kind, ref, "length_mm", old_l, new_l))
+
+            s_pl_has, s_pl_ok, s_pl_v = _extract_review_implant_dim(saved, "platform_diameter_mm")
+            c_pl_has, c_pl_ok, c_pl_v = _extract_review_implant_dim(current, "platform_diameter_mm")
+            s_co_has, s_co_ok, s_co_v = _extract_review_implant_dim(saved, "collar_height_mm", allow_zero=True)
+            c_co_has, c_co_ok, c_co_v = _extract_review_implant_dim(current, "collar_height_mm", allow_zero=True)
+            s_dm_has, s_dm_ok, s_dm_v = _extract_review_implant_dim(saved, "apical_dome_height_mm", allow_zero=True)
+            c_dm_has, c_dm_ok, c_dm_v = _extract_review_implant_dim(current, "apical_dome_height_mm", allow_zero=True)
+
+            has_nondefault_plat = (
+                (s_pl_ok and not _equal_dimension(s_pl_v, old_d, "diameter_mm"))
+                or (c_pl_ok and not _equal_dimension(c_pl_v, new_d, "diameter_mm"))
+            )
+            need_plat = s_pl_has or c_pl_has
+            need_collar = s_co_has or c_co_has or has_nondefault_plat
+            need_dome = s_dm_has or c_dm_has
+
+            if need_plat and not (s_pl_ok and c_pl_ok and s_pl_v == c_pl_v):
+                problems.append(CatalogDifference(i, kind, ref, "platform_diameter_mm", s_pl_v, c_pl_v))
+            if need_collar and not (s_co_ok and c_co_ok and s_co_v == c_co_v):
+                problems.append(CatalogDifference(i, kind, ref, "collar_height_mm", s_co_v, c_co_v))
+            if need_dome and not (s_dm_ok and c_dm_ok and s_dm_v == c_dm_v):
+                problems.append(CatalogDifference(i, kind, ref, "apical_dome_height_mm", s_dm_v, c_dm_v))
+
+            if before != len(problems):
+                continue
+            diam_v = float(saved["diameter_mm"])
+            apex_v = float(s_ap_v)
+            len_v = float(saved["length_mm"])
+            plat_v = float(s_pl_v) if s_pl_ok else diam_v
+            collar_v = float(s_co_v) if s_co_ok else 0.0
+            dome_v = float(s_dm_v) if s_dm_ok else 0.0
+            z_dome = len_v - dome_v
+            body_h = z_dome - collar_v
+            geom_invalid = (
+                (not allow_wider_apex and apex_v > diam_v)
+                or collar_v >= len_v
+                or dome_v >= len_v
+                or (collar_v + dome_v >= len_v)
+                or not (math.isfinite(body_h) and body_h > 0.0)
+                or (dome_v > 0.0 and not (collar_v < z_dome < len_v))
+                or (plat_v != diam_v and collar_v == 0.0)
+            )
+            if geom_invalid:
+                problems.append(
+                    CatalogDifference(
+                        i,
+                        kind,
+                        ref,
+                        "implant_geometry",
+                        (diam_v, apex_v, len_v, plat_v, collar_v, dome_v),
+                        None,
+                    )
+                )
+                continue
+            implants.append(
+                ReviewedImplant(
+                    ref,
+                    diam_v,
+                    apex_v,
+                    len_v,
+                    platform_diameter_mm=plat_v,
+                    collar_height_mm=collar_v,
+                    apical_dome_height_mm=dome_v,
+                )
+            )
+            continue
+
         for field in _COMPONENT_FIELDS[kind]:
             old, new = saved.get(field), current.get(field)
-            if kind == "implant" and field == "diameter_mm" and schema <= 10 and field not in saved:
-                # Missing neck in legacy projects is not evidence of a changed size.
-                problems.append(CatalogDifference(i, kind, ref, "unverified_neck", None, new))
-                continue
             if not _equal_dimension(old, new, field):
                 problems.append(CatalogDifference(i, kind, ref, field, old, new))
         if kind == "sleeve":
@@ -510,12 +863,7 @@ def review_catalog(plan: dict, catalog: dict, *, allow_wider_apex: bool = True) 
         if before != len(problems):
             continue
         values = tuple(saved[f] for f in _COMPONENT_FIELDS[kind])
-        if kind == "implant":
-            diam_v, apex_v, len_v = (float(values[0]), float(values[1]), float(values[2]))
-            if not allow_wider_apex and apex_v > diam_v:
-                problems.append(CatalogDifference(i, kind, ref, "implant_geometry", values, None))
-            implants.append(ReviewedImplant(ref, diam_v, apex_v, len_v))
-        elif kind == "sleeve":
+        if kind == "sleeve":
             inner, outer, _, offset = values
             if inner >= outer or offset < 0 or (lip is not None and lip[0] <= outer):
                 problems.append(CatalogDifference(i, kind, ref, "sleeve_geometry", values, None))
@@ -602,9 +950,58 @@ _PHI_MASK_RES = (
     ),
     re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
     re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
-    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
-    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
-    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_PHI_ISO_TIMESTAMP_RE = re.compile(
+    r"(?<!\d)(?P<y>[0-9]{4})-(?P<mo>[0-9]{2})-(?P<d>[0-9]{2})"
+    r"[Tt ](?P<h>[0-9]{2}):(?P<mi>[0-9]{2})"
+    r"(?::(?P<s>[0-9]{2})(?:\.(?P<frac>[0-9]{1,9}))?)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?(?!\d)"
+)
+_PHI_YMD_DATE_RE = re.compile(
+    r"(?<!\d)(?P<y>(?:19|20|21)\d{2})[-./](?P<mo>0?[1-9]|1[0-2])[-./](?P<d>0?[1-9]|[12]\d|3[01])(?!\d)"
+)
+_PHI_DMY_DATE_RE = re.compile(
+    r"(?<!\d)(?P<d>0?[1-9]|[12]\d|3[01])[-./](?P<mo>0?[1-9]|1[0-2])[-./](?P<y>(?:19|20|21)\d{2})(?!\d)"
+)
+_PHI_TECH_DIM_UNIT_MAX: dict[str, tuple[float, float]] = {
+    "mm": (0.0, 200.0),
+    "cm": (0.0, 100.0),
+    "deg": (0.0, 360.0),
+    "°": (0.0, 360.0),
+    "µm": (0.0, 1000.0),
+    "um": (0.0, 1000.0),
+    "ncm": (0.0, 200.0),
+    "n·cm": (0.0, 200.0),
+    "n.cm": (0.0, 200.0),
+    "rpm": (0.0, 5000.0),
+    "ml": (0.0, 100.0),
+    "cc": (0.0, 100.0),
+}
+_PHI_TECH_DIM_MAX_ITEMS = 12
+_PHI_TECH_DIM_ITEM_RE = re.compile(r"^(?:0|[1-9]\d{0,3})(?:\.\d{1,4})?$")
+_PHI_TECH_DIM_SEP_RE = re.compile(r"[ \t]*[,/][ \t]*|[ \t]+")
+_PHI_TECH_DECIMAL_DIM_RE = re.compile(
+    r"(?<![\d.])"
+    r"(?P<nums>\d+(?:\.\d+)?(?:(?:[ \t]*[,/][ \t]*|[ \t]+)\d+(?:\.\d+)?)*)"
+    r"[ \t]*(?P<unit>mm|cm|deg|°|µm|um|ncm|n[·.]cm|rpm|ml|cc)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_PHI_PRECEDING_DIGIT_RUN_RE = re.compile(r"\d[\s._\-/():;|,]*$")
+_PHI_EXPLICIT_ID_CONTEXT_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])"
+    r"(?:"
+    r"id|ids|uid|identifier|identifiers"
+    r"|card|cards|credit[\s_.-]*card|debit[\s_.-]*card|bank[\s_.-]*card|pan|visa|mastercard|amex"
+    r"|account|accounts|acct|iban|swift|routing"
+    r"|ssn|sin|tin|ein|mrn|cccd|cmnd|bhyt|sdt|dob"
+    r"|phone|tel|telephone|mobile|cell|fax"
+    r"|passport|licen[cs]e|badge|policy|insurance|serial|s/n"
+    r"|ma[\s_.-]*so|so[\s_.-]*the|tai[\s_.-]*khoan|stk|ho[\s_.-]*so"
+    r")"
+    r"(?:[\s._-]*(?:no\.?|num\.?|number|code|#))?"
+    r"(?:[ \t]*\([^)]{1,24}\))?"
+    r"[\s:=#(\[\"'/-]*$",
+    re.IGNORECASE,
 )
 _PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
 _PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
@@ -631,8 +1028,16 @@ _PHI_PHONE_DOMESTIC_RES = (
     ),
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
-_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PHI_ID_GROUPED_RE = re.compile(
+    r"(?<![\d.])(?:"
+    r"\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?"
+    r"|\d{4}[\s/-]\d{4}[\s/-]\d{4}(?:[\s/-]\d{4}){0,2}"
+    r")(?!\d)(?!\.\d)"
+)
+_PHI_ID_HYPHEN_CHAIN_RE = re.compile(
+    r"(?<![\d.])\d+(?:[ \t]*-[ \t]*\d+){2,}(?!\d)(?!\.\d)"
+)
+_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
 _PHI_EXTRA_DICOM_TAGS: frozenset[str] = frozenset({
     "RequestedProcedureID",
     "AdmissionID",
@@ -661,13 +1066,23 @@ _PHI_DICOM_MARKER_ALTS: tuple[str, ...] = tuple(
 )
 _PHI_PATIENT_MARKER_RE = re.compile(
     r"(?:^|[\s;,|(\[\"'/])(?:"
-    r"patient(?:[\s_.-]*(?:name|id|code))?"
-    r"|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"patient(?:[\s_.-]*(?:name|id|code|data|info(?:rmation)?|phi|record|identifiers?))?"
+    r"|benh[\s_.-]*nhan|(?:du[\s_.-]*lieu|thong[\s_.-]*tin)[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
     r"|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth|full[\s_.-]*name|medical[\s_.-]*record|national[\s_.-]*id"
-    r"|bn|mrn|dob|cccd|cmnd|sdt|ssn"
+    r"|b[._-]?n\.?|m[._-]?r[._-]?n\.?|d[._-]?o[._-]?b\.?|c[._-]?c[._-]?c[._-]?d\.?|c[._-]?m[._-]?n[._-]?d\.?|s[._-]?d[._-]?t\.?|s[._-]?s[._-]?n\.?"
     r"|" + "|".join(_PHI_DICOM_MARKER_ALTS) +
     r")[\"']?\s*[:=]\s*\S",
+    re.IGNORECASE,
+)
+_PHI_DICOM_PS315_GROUPS = r"(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)"
+_PHI_DICOM_HEX_TAG_RE = re.compile(
+    r"(?:"
+    r"\(\s*" + _PHI_DICOM_PS315_GROUPS + r"\s*[,:]\s*[0-9a-fA-F]{4}\s*\)"
+    r"|(?<![0-9a-fA-F])" + _PHI_DICOM_PS315_GROUPS + r"\s*[,:]\s*[0-9a-fA-F]{4}(?![0-9a-fA-F])"
+    r"|(?<![0-9a-fA-F])" + _PHI_DICOM_PS315_GROUPS + r"[0-9a-fA-F]{4}"
+    r"(?![0-9a-fA-F]|-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r")",
     re.IGNORECASE,
 )
 _PHI_COMPACT_VI_TOKENS: tuple[str, ...] = (
@@ -724,28 +1139,101 @@ _DRILL_ROLE_STAGE: dict[str, int] = {
 
 def _normalize_phi_text(text: str) -> str:
     cleaned = unicodedata.normalize("NFKC", text)
-    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cf", "Mc", "Me"))
     return cleaned.translate(_PHI_DASH_TRANSLATION)
 
 
+_LATIN_SMALL_CAP_AND_MOD_MAP = str.maketrans({
+    0x0131: "i",
+    0x017F: "s",
+    0x0237: "j",
+    0x0251: "a",
+    0x025B: "e",
+    0x0261: "g",
+    0x0262: "g",
+    0x0269: "i",
+    0x026A: "i",
+    0x026F: "m",
+    0x0271: "m",
+    0x0274: "n",
+    0x0275: "o",
+    0x0280: "r",
+    0x028B: "v",
+    0x028F: "y",
+    0x0299: "b",
+    0x029C: "h",
+    0x029F: "l",
+    0x03F2: "c",
+    0x03F9: "C",
+    0x1D00: "a",
+    0x1D01: "ae",
+    0x1D04: "c",
+    0x1D05: "d",
+    0x1D06: "d",
+    0x1D07: "e",
+    0x1D0A: "j",
+    0x1D0B: "k",
+    0x1D0D: "m",
+    0x1D0F: "o",
+    0x1D10: "o",
+    0x1D15: "ou",
+    0x1D18: "p",
+    0x1D1B: "t",
+    0x1D1C: "u",
+    0x1D20: "v",
+    0x1D21: "w",
+    0x1D22: "z",
+    0x1D26: "g",
+    0x1D27: "l",
+    0x1D28: "p",
+    0x1D29: "r",
+    0x1D2B: "l",
+    0x1D7F: "u",
+    0xA730: "f",
+    0xA731: "s",
+    0xA7AF: "q",
+    0xA7FA: "m",
+})
+_LATIN_SMALL_CAP_NAME_RE = re.compile(
+    r"^(?:LATIN LETTER SMALL CAPITAL|MODIFIER LETTER (?:SMALL|CAPITAL)) ([A-Z])$"
+)
+
+
+def _fold_latin_small_caps(text: str) -> str:
+    mapped = text.translate(_LATIN_SMALL_CAP_AND_MOD_MAP)
+    if mapped.isascii():
+        return mapped
+    out: list[str] = []
+    for ch in mapped:
+        if ord(ch) > 127:
+            uname = unicodedata.name(ch, "")
+            m = _LATIN_SMALL_CAP_NAME_RE.match(uname)
+            if m is not None:
+                out.append(m.group(1).lower())
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _fold_phi_text(text: str) -> str:
-    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables + strip NFD combining marks."""
+    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables & Latin small caps + strip combining marks."""
     cleaned = _normalize_phi_text(text)
     cleaned = cleaned.replace("\u0111", "d").replace("\u0110", "D")
     cleaned = cleaned.translate(_PHI_CONFUSABLE_MAP)
+    cleaned = _fold_latin_small_caps(cleaned)
     decomposed = unicodedata.normalize("NFD", cleaned)
-    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
 
 def _looks_like_compact_timestamp(run: str) -> bool:
     if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
         return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
+    year, month, day, hour = int(run[0:4]), int(run[4:6]), int(run[6:8]), int(run[8:10])
+    minute = int(run[10:12]) if len(run) >= 12 else 0
+    second = int(run[12:14]) if len(run) == 14 else 0
+    try:
+        datetime(year, month, day, hour, minute, second)
+    except ValueError:
         return False
     return True
 
@@ -773,21 +1261,185 @@ def _extract_str_variants_safe(value: str) -> tuple[str, ...]:
     return tuple(variants)
 
 
+_PHI_EXTRA_DICOM_RAW_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        r"[\s_.-]*".join(re.escape(part.lower()) for part in _PHI_CAMEL_SPLIT_RE.sub(" ", tag).split())
+        for tag in sorted(_PHI_EXTRA_DICOM_TAGS)
+    )
+    + r")",
+    re.IGNORECASE,
+)
+_PHI_EXTRA_DICOM_STRIPPED_RE = re.compile(
+    r"(?:" + "|".join(re.escape(tag.lower()) for tag in sorted(_PHI_EXTRA_DICOM_TAGS)) + r")"
+)
+_PHI_NEG_DISCLAIMER_RE = re.compile(
+    r"(?:"
+    r"\bkhong\s+chua\s+(?:du\s+lieu|thong\s+tin)\s+benh\s+nhan\b(?=$|\s*[.),;\]])"
+    r"|\b(?:never\s+(?:store|include)|no|without|zero)\s+patient\s+(?:phi|data|info(?:rmation)?|identifiers?)\b(?=$|\s*[.),;\]])"
+    r")",
+    re.IGNORECASE,
+)
+_CANONICAL_CATALOG_TPL_README = (
+    "NON-CLINICAL TEMPLATE ONLY. Enter real geometric dimensions strictly from the "
+    "authorized official manufacturer IFU/brochure in millimetres (mm). Remove or replace "
+    "all TEMPLATE_PLACEHOLDER_NOT_CLINICAL / UNVERIFIED_EXAMPLE strings and set "
+    "not_real_clinical_products=false and is_template=false before clinic validation. "
+    "NEVER store patient PHI, phone numbers, national IDs, emails, or local user paths."
+)
+_CANONICAL_KIT_TPL_README = (
+    "NON-CLINICAL DRILL KIT TEMPLATE ONLY. Pair with commercial_catalog_TEMPLATE.json "
+    "after transcribing official manufacturer drill lengths, tip length, handpiece presets, "
+    "drill stop dimensions, and strictly increasing drill_protocol steps. NEVER include PHI."
+)
+_CANONICAL_TPL_READMES = frozenset({_CANONICAL_CATALOG_TPL_README, _CANONICAL_KIT_TPL_README})
+
+
+def _has_invalid_iso_timestamp(text: str) -> bool:
+    """Return True if ``text`` contains an ISO-8601-shaped timestamp with an invalid calendar date/time."""
+    for m in _PHI_ISO_TIMESTAMP_RE.finditer(text):
+        try:
+            datetime(
+                int(m.group("y")),
+                int(m.group("mo")),
+                int(m.group("d")),
+                int(m.group("h")),
+                int(m.group("mi")),
+                int(m.group("s") or "0"),
+            )
+        except ValueError:
+            return True
+    return False
+
+
+def _mask_bounded_tech_dim_match(m: re.Match[str]) -> str:
+    """Mask bounded, unit-qualified technical dimension lists while leaving IDs/cards intact."""
+    raw = m.group(0)
+    prefix = m.string[: m.start()]
+    if _PHI_PRECEDING_DIGIT_RUN_RE.search(prefix) or _PHI_EXPLICIT_ID_CONTEXT_RE.search(prefix):
+        return raw
+    nums_text = m.group("nums")
+    unit = m.group("unit").casefold()
+    bounds = _PHI_TECH_DIM_UNIT_MAX.get(unit)
+    if bounds is None:
+        return raw
+    lo_val, hi_val = bounds
+    tokens = _PHI_TECH_DIM_SEP_RE.split(nums_text)
+    if not (1 <= len(tokens) <= _PHI_TECH_DIM_MAX_ITEMS):
+        return raw
+    if len(tokens) >= 2:
+        seps = _PHI_TECH_DIM_SEP_RE.findall(nums_text)
+        sep_kinds = {"," if "," in s else ("/" if "/" in s else "ws") for s in seps}
+        if len(sep_kinds) != 1:
+            return raw
+    max_int_digits = len(str(int(hi_val)))
+    values: list[float] = []
+    for tok in tokens:
+        if not _PHI_TECH_DIM_ITEM_RE.fullmatch(tok):
+            return raw
+        int_part = tok.split(".", 1)[0]
+        if len(int_part) > max_int_digits:
+            return raw
+        fv = float(tok)
+        if not math.isfinite(fv):
+            return raw
+        if unit in ("deg", "°"):
+            if not (lo_val <= fv <= hi_val):
+                return raw
+        else:
+            if not (lo_val < fv <= hi_val):
+                return raw
+        values.append(fv)
+    if len(values) >= 2:
+        strictly_inc = all(a < b for a, b in zip(values, values[1:]))
+        strictly_dec = all(a > b for a, b in zip(values, values[1:]))
+        if not (strictly_inc or strictly_dec):
+            return raw
+    return " "
+
+
+def _mask_valid_calendar_and_technical(text: str, *, mask_tech_dims: bool = False) -> str:
+    """Mask validated UUID/hash/OID tokens, real calendar timestamps/dates, and optional bounded unit-qualified dimensions."""
+    def _repl_ts(m: re.Match[str]) -> str:
+        try:
+            datetime(
+                int(m.group("y")),
+                int(m.group("mo")),
+                int(m.group("d")),
+                int(m.group("h")),
+                int(m.group("mi")),
+                int(m.group("s") or "0"),
+            )
+        except ValueError:
+            return m.group(0)
+        return " "
+
+    def _repl_date(m: re.Match[str]) -> str:
+        try:
+            datetime(int(m.group("y")), int(m.group("mo")), int(m.group("d")))
+        except ValueError:
+            return m.group(0)
+        return " "
+
+    masked = _PHI_ISO_TIMESTAMP_RE.sub(_repl_ts, text)
+    for rx in _PHI_MASK_RES:
+        masked = rx.sub(" ", masked)
+    masked = _PHI_YMD_DATE_RE.sub(_repl_date, masked)
+    masked = _PHI_DMY_DATE_RE.sub(_repl_date, masked)
+    if mask_tech_dims:
+        masked = _PHI_TECH_DECIMAL_DIM_RE.sub(_mask_bounded_tech_dim_match, masked)
+    return masked
+
+
 def _phi_code_for_text(text: str) -> str | None:
     """Return a standardized PHI error code or ``None`` (never echoes raw text)."""
     cleaned = _normalize_phi_text(text)
-    if _PHI_USER_PATH_RE.search(cleaned):
+    folded = _fold_phi_text(text)
+    if (
+        _PHI_USER_PATH_RE.search(cleaned)
+        or _GUARD_EXPLICIT_PATH_RE.search(cleaned)
+        or _GUARD_EXPLICIT_PATH_RE.search(folded)
+    ):
         return "PHI_USER_PATH"
     for m in _PHI_EMAIL_RE.finditer(cleaned):
         dom = m.group("dom")
         if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             return "PHI_EMAIL"
-    if _PHI_PATIENT_MARKER_RE.search(_fold_phi_text(text)):
+    camel_split = _GUARD_CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _GUARD_SEP_STRIP_RE.sub("", folded.lower())
+    if _PHI_DICOM_HEX_TAG_RE.search(cleaned) or _PHI_DICOM_HEX_TAG_RE.search(folded):
+        return "PHI_DICOM_TAG"
+    if (
+        _GUARD_DICOM_RAW_RE.search(folded)
+        or _GUARD_DICOM_RAW_RE.search(camel_split)
+        or _PHI_EXTRA_DICOM_RAW_RE.search(folded)
+        or _PHI_EXTRA_DICOM_RAW_RE.search(camel_split)
+        or _GUARD_DICOM_STRIPPED_RE.search(stripped)
+        or _PHI_EXTRA_DICOM_STRIPPED_RE.search(stripped)
+    ):
+        return "PHI_DICOM_TAG"
+    if _PHI_PATIENT_MARKER_RE.search(folded):
         return "PHI_PATIENT_NAME"
-    masked = cleaned
-    for rx in _PHI_MASK_RES:
-        masked = rx.sub(" ", masked)
-    if any(rx.search(masked) for rx in _PHI_PHONE_CONTIGUOUS_RES):
+    folded_no_disclaimer = _PHI_NEG_DISCLAIMER_RE.sub(" ", folded)
+    camel_no_disclaimer = _GUARD_CAMEL_SPLIT_RE.sub(" ", folded_no_disclaimer)
+    stripped_no_disclaimer = _GUARD_SEP_STRIP_RE.sub("", folded_no_disclaimer.lower())
+    if (
+        _GUARD_PHI_RAW_RE.search(folded_no_disclaimer)
+        or _GUARD_PHI_RAW_RE.search(camel_no_disclaimer)
+        or _GUARD_PHI_STRIPPED_RE.search(stripped_no_disclaimer)
+    ):
+        return "PHI_PATIENT_NAME"
+    if _GUARD_SSN_RE.search(cleaned) or _GUARD_SSN_RE.search(folded):
+        return "PHI_NATIONAL_ID"
+    if _has_invalid_iso_timestamp(cleaned) or _has_invalid_iso_timestamp(folded):
+        return "PHI_INVALID_TIMESTAMP"
+    masked = _mask_valid_calendar_and_technical(cleaned, mask_tech_dims=False)
+    masked_folded = _mask_valid_calendar_and_technical(folded, mask_tech_dims=False)
+    if (
+        _guard_has_phone_match(masked)
+        or _guard_has_phone_match(masked_folded)
+        or any(rx.search(masked) for rx in _PHI_PHONE_CONTIGUOUS_RES)
+    ):
         return "PHI_PHONE"
     for rx in _PHI_PHONE_INTL_RES:
         for m in rx.finditer(masked):
@@ -801,11 +1453,58 @@ def _phi_code_for_text(text: str) -> str | None:
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 9 <= digits <= 15:
                 return "PHI_PHONE"
-    if _PHI_ID_GROUPED_RE.search(masked):
+    if _PHI_ID_GROUPED_RE.search(masked) or _PHI_ID_GROUPED_RE.search(masked_folded):
         return "PHI_NATIONAL_ID"
+    for cand_hyphen in (masked, masked_folded):
+        for m in _PHI_ID_HYPHEN_CHAIN_RE.finditer(cand_hyphen):
+            chain_digits = "".join(ch for ch in m.group(0) if ch.isdigit())
+            if len(chain_digits) >= 9 and not _looks_like_compact_timestamp(chain_digits):
+                return "PHI_NATIONAL_ID"
     for m in _PHI_ID_RUN_RE.finditer(masked):
         if not _looks_like_compact_timestamp(m.group(0)):
             return "PHI_NATIONAL_ID"
+    # AUDIT_V2174R P1-1: Canonical ivn.phi_f06_guard separator-stripped digit-run check
+    # (catches grouped card/ID runs and decimal-suffixed IDs while preserving valid ISO timestamps
+    # and explicit decimal technical dimensions).
+    masked_dim = _mask_valid_calendar_and_technical(cleaned, mask_tech_dims=True)
+    masked_folded_dim = _mask_valid_calendar_and_technical(folded, mask_tech_dims=True)
+    for cand_text in (masked_dim, masked_folded_dim):
+        compact_digits = _GUARD_DIGIT_SEP_STRIP_RE.sub("", cand_text)
+        for m in _GUARD_LONG_DIGIT_RUN_RE.finditer(compact_digits):
+            if not _looks_like_compact_timestamp(m.group(0)):
+                return "PHI_NATIONAL_ID"
+    # Harmonize with #140 V2-171: allow dental diameter symbol 'Ø' (U+00D8) strictly as a
+    # standalone numeric diameter prefix (e.g. "Ø3.5/4.0 mm"), never inside letters/names ("Østergaard").
+    _diameter_safe_text = re.sub(r"(?<!\w)\u00d8(?=\s*\d)", "D", text)
+    _diameter_safe_cleaned = re.sub(r"(?<!\w)\u00d8(?=\s*\d)", "D", cleaned)
+    if _guard_has_non_latin_script_letter(_diameter_safe_text) or _guard_has_non_latin_script_letter(_diameter_safe_cleaned):
+        return "PHI_FORBIDDEN_UNICODE"
+    return None
+
+
+def _f06_code_for_text(text: str, *, allow_cortical_role: bool = False) -> str | None:
+    """Return ``F06_DENSITY_CLAIM_DETECTED`` on prohibited bone-density / HU / Misch claims (zero echo)."""
+    if allow_cortical_role and type(text) is str and text == "cortical":
+        return None
+    cleaned = _normalize_phi_text(text)
+    folded = _fold_phi_text(text)
+    camel_split = _GUARD_CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _GUARD_SEP_STRIP_RE.sub("", folded.lower())
+    if (
+        _GUARD_F06_RAW_RE.search(cleaned)
+        or _GUARD_F06_RAW_RE.search(folded)
+        or _GUARD_F06_RAW_RE.search(camel_split)
+        or _GUARD_F06_STRIPPED_RE.search(stripped)
+    ):
+        return "F06_DENSITY_CLAIM_DETECTED"
+    try:
+        from .bone_quality import BoneQualityError, reject_quantitative_density
+    except ImportError:
+        return None
+    try:
+        reject_quantitative_density(text, _path="catalog")
+    except BoneQualityError:
+        return "F06_DENSITY_CLAIM_DETECTED"
     return None
 
 
@@ -843,6 +1542,7 @@ def _safe_field_key(key: Any) -> str:
         and _SAFE_KEY_RE.fullmatch(key)
         and not _is_patient_key(key)
         and _phi_code_for_text(key) is None
+        and _f06_code_for_text(key) is None
     ):
         return key
     return "?"
@@ -879,8 +1579,21 @@ def scan_catalog_phi(obj: Any, *, target: str = "catalog") -> list[dict[str, str
                 code = _phi_code_for_text(digits) or ("PHI_PHONE" if len(digits) <= 15 else "PHI_NATIONAL_ID")
                 add(code, path, f"Prohibited numeric identifier pattern detected ({code}); value redacted.")
             return
+        if isinstance(node, numbers.Real):
+            try:
+                fv = float(node)
+            except OverflowError:
+                return
+            if math.isfinite(fv) and abs(fv) >= 1e8:
+                digits = str(int(abs(fv)))
+                if len(digits) >= 9 and not _looks_like_compact_timestamp(digits):
+                    code = _phi_code_for_text(digits) or ("PHI_PHONE" if len(digits) <= 15 else "PHI_NATIONAL_ID")
+                    add(code, path, f"Prohibited numeric identifier pattern detected ({code}); value redacted.")
+            return
         if isinstance(node, Mapping):
             for key, val in node.items():
+                if depth == 0 and type(key) is str and key == "_README" and type(val) is str and val in _CANONICAL_TPL_READMES:
+                    continue
                 key_phi: str | None = None
                 if isinstance(key, str):
                     for k_var in _extract_str_variants_safe(key):
@@ -899,6 +1612,64 @@ def scan_catalog_phi(obj: Any, *, target: str = "catalog") -> list[dict[str, str
         if isinstance(node, (list, tuple)):
             for idx, item in enumerate(node):
                 walk(item, f"{path}[{idx}]", depth + 1)
+
+    walk(obj, "$", 0)
+    return findings
+
+
+def scan_catalog_f06(obj: Any, *, target: str = "catalog") -> list[dict[str, str]]:
+    """Scan nested catalog/kit structures for prohibited F06 bone-density / HU claims (zero echo)."""
+    findings: list[dict[str, str]] = []
+
+    def add(code: str, field_path: str, detail: str) -> None:
+        findings.append({
+            "code": code,
+            "target": target,
+            "field_path": field_path,
+            "message": detail,
+        })
+
+    def walk(node: Any, path: str, depth: int, *, parent_key: Any = None) -> None:
+        if depth > _MAX_SCAN_DEPTH:
+            add("MAX_DEPTH_EXCEEDED", path, "Structure nesting exceeds safe validation depth.")
+            return
+        if isinstance(node, str):
+            allow_role = type(parent_key) is str and parent_key == "role"
+            for variant in _extract_str_variants_safe(node):
+                code = _f06_code_for_text(variant, allow_cortical_role=allow_role)
+                if code is not None:
+                    add(
+                        code,
+                        path,
+                        f"Prohibited quantitative bone-density / uncalibrated CBCT HU claim detected ({code}); value redacted.",
+                    )
+                    break
+            return
+        if isinstance(node, bool) or node is None or isinstance(node, numbers.Number):
+            return
+        if isinstance(node, Mapping):
+            for key, val in node.items():
+                if depth == 0 and type(key) is str and key == "_README" and type(val) is str and val in _CANONICAL_TPL_READMES:
+                    continue
+                key_f06: str | None = None
+                if isinstance(key, str):
+                    for k_var in _extract_str_variants_safe(key):
+                        key_f06 = _f06_code_for_text(k_var)
+                        if key_f06 is not None:
+                            break
+                safe_k = _safe_field_key(key)
+                child_path = f"{path}.{safe_k}"
+                if key_f06 is not None:
+                    add(
+                        key_f06,
+                        f"{path}.?",
+                        f"Prohibited quantitative bone-density / uncalibrated CBCT HU key detected ({key_f06}); key redacted.",
+                    )
+                walk(val, child_path, depth + 1, parent_key=key)
+            return
+        if isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]", depth + 1, parent_key=None)
 
     walk(obj, "$", 0)
     return findings
@@ -947,6 +1718,42 @@ def scan_placeholder_markers(obj: Any, *, target: str = "catalog") -> list[dict[
                 walk(item, f"{path}[{idx}]", depth + 1)
 
     walk(obj, "$", 0)
+    return findings
+
+
+def _scan_nested_units(
+    obj: Any,
+    *,
+    target: str,
+    prefix: str = "$",
+    include_root: bool = True,
+) -> list[dict[str, str]]:
+    """Recursively reject any nested ``units`` key whose value is not exact ``'mm'`` (AUDIT-P1-03)."""
+    findings: list[dict[str, str]] = []
+
+    def walk(node: Any, path: str, depth: int) -> None:
+        if depth > _MAX_SCAN_DEPTH:
+            return
+        if isinstance(node, Mapping):
+            for key, val in node.items():
+                if depth == 0 and isinstance(key, str) and key in ("_FIELD_GUIDE", "_README"):
+                    continue
+                child_path = f"{path}.{_safe_field_key(key)}"
+                if key == "units" and (depth > 0 or include_root):
+                    if type(val) is not str or val != REQUIRED_UNIT:
+                        findings.append({
+                            "code": "INVALID_UNITS",
+                            "target": target,
+                            "field_path": f"{path}.units",
+                            "message": "Units field must be exact string 'mm' when specified.",
+                        })
+                walk(val, child_path, depth + 1)
+            return
+        if isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]", depth + 1)
+
+    walk(obj, prefix, 0)
     return findings
 
 
@@ -1582,12 +2389,17 @@ def _validate_commercial_dicts(
             "warnings": warnings,
         }
 
-    # 1. PHI scan FIRST across full raw payloads (zero echo).
+    # 1. PHI & F06 density scan FIRST across full raw payloads (zero echo).
     phi_findings = scan_catalog_phi(catalog_raw, target="catalog")
     if kit_raw is not None:
         phi_findings.extend(scan_catalog_phi(kit_raw, target="kit"))
     errors.extend(phi_findings)
     phi_detected = len(phi_findings) > 0
+
+    f06_findings = scan_catalog_f06(catalog_raw, target="catalog")
+    if kit_raw is not None:
+        f06_findings.extend(scan_catalog_f06(kit_raw, target="kit"))
+    errors.extend(f06_findings)
 
     # 2. Placeholder / synthetic / template markers (blocks clinic unlock).
     ph_findings = scan_placeholder_markers(catalog_raw, target="catalog")
@@ -1596,9 +2408,12 @@ def _validate_commercial_dicts(
     errors.extend(ph_findings)
     is_placeholder = len(ph_findings) > 0
 
-    # 3. Top-level catalog metadata & units.
-    if catalog_raw.get("units") != REQUIRED_UNIT:
+    # 3. Top-level catalog metadata & recursive units scan (AUDIT-P1-03).
+    if type(catalog_raw.get("units")) is not str or catalog_raw.get("units") != REQUIRED_UNIT:
         add_err("INVALID_UNITS", "catalog", "$.units", "Catalog units must be exact string 'mm'.")
+    errors.extend(_scan_nested_units(catalog_raw, target="catalog", prefix="$", include_root=False))
+    if kit_raw is not None:
+        errors.extend(_scan_nested_units(kit_raw, target="kit", prefix="$", include_root=True))
     for key in ("manufacturer", "system", "catalog_version", "source_note"):
         val = catalog_raw.get(key)
         if isinstance(val, bool) or not _identifier(val):
@@ -2063,8 +2878,6 @@ def _validate_commercial_dicts(
             phi_detected=phi_detected,
         )
 
-    if "units" in kit_obj and kit_obj.get("units") != REQUIRED_UNIT:
-        add_err("INVALID_UNITS", kit_target, f"{kit_prefix}.units", "Kit units must be exact string 'mm'.")
     if (
         "catalog_version" in kit_obj
         and _identifier(catalog_raw.get("catalog_version"))

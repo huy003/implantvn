@@ -1,0 +1,54 @@
+VERDICT: FAIL
+Audited Commit SHA: 90d943c0
+Main Base SHA: 0ec9af4b
+Finding Counts: P0: 0 | P1: 1 | P2: 0 | P3: 0
+Auditor: Independent Opposite-Model Geometry Re-Auditor — `AUDIT-V2146R3` on `V2-146 R4`
+
+## 1. Prior `AUDIT-V2146R2` Closure & Verified Passing Checks (Dual-Runtime)
+Imports verified strictly inside `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V2146` on BOTH `.venv` (`Python 3.14.6`) and headless `~/Applications/Slicer.app/Contents/bin/PythonSlicer` (`Python 3.9.10`):
+
+- **Prior `P1-1R2` CLOSED (squared-quadratic cancellation block deleted in `ivn/metal_artifact_qc.py:1087-1123` & `slicer/ImplantVN/ImplantVNLib/logic/metal_artifact_step.py:340-365`):**
+  - `T_RAY_8` (`8.0°`, `SE(3) 1000 mm`, `seed=92001..92064` incl. `92041`): **`0/64` flips** in both runtimes (`3.14.6`: `id=FAIL 0.605907`, `[0.605690, 0.606132]`; `3.9.10`: `id=FAIL 0.605905`, `[0.605674, 0.606133]`).
+  - `T_RAY_15` (`15.0°`, `SE(3) 1000 mm`, `seed=91001..91064` incl. `91032`): **`0/64` flips** in both runtimes (`3.14.6`: `id=FAIL 0.580428`, `[0.580265, 0.580561]`; `3.9.10`: `id=FAIL 0.580427`, `[0.580291, 0.580567]`).
+  - `T_MONO_8` (`8.0°`, `s_tan=0.0`): **`0/128` flips** pure rotation `t=0` (`seed=501..628` incl. `587`, `[0.521721, 0.521801]` / `[0.521736, 0.521804]`) and **`0/64` flips** `SE(3) 1000 mm` (`seed=501..564`, `[0.521679, 0.521881]` / `[0.521668, 0.521872]`).
+  - Prior R1/R0 regressions preserved: `T_TAN_8` (`7001..7064`: `0/64` flips, `1.000000`), `T_H15` (`3301..3364`: `0/64` flips, `1.000000`), `T_SMAX` (`k=1e-10..1e-4`, `41001..41064`: `0/64` flips, `0.336675`) in both runtimes.
+- **Prior `P2-1R2` CLOSED (`g0 < 0.0` / `g1 < 0.0` endpoint brackets at `metal_artifact_qc.py:1115,1119` & `metal_artifact_step.py:357,361`):**
+  - `mult = (0.9, 1.1, 1.5, 2.0) * peak_tol` transitions smoothly: `[1.0, 0.917716, 0.903796, 0.888859]` (`3.14.6`) / `[1.0, 0.917815, 0.903884, 0.888910]` (`3.9.10`), no `0.738` cliff.
+- **Dual-Runtime Pytest, Real Bundles, Oracle, Guards & Static Gates PASS:**
+  - `.venv 3.14.6` (`resource_guard.py --kind python --wait --` + live `IMPLANTVN_DEMO_BUNDLE_DIR`): `pytest -q -n 2 --tb=short -p no:cacheprovider -rs tests/test_v2_146_cbct_metal_artifact_scatter_qc.py` → **`66 passed in 11.40s`** (`0` failed, `0` skipped).
+  - Headless `PythonSlicer 3.9.10` & `.venv 3.14.6` real bundles (`get_real_bundle`): `real_lower` (`span=50.9mm`, `free=PASS`, `metal=FAIL`, `bridges=1`) and `real_upper` (`span=61.3mm`, `free=PASS`, `metal=FAIL`, `bridges=1`), `ReviewGraph` immutable, `allow_nan=False` JSON.
+  - `2,000` randomized 3D trials (`0°..44.99°`, `t in {0, 10, 1000} mm`, `4,001`-sample oracle): **`0/2000` core-vs-Slicer parity mismatches** and **`0/2000` oracle anomalies** on BOTH `3.14.6` and `3.9.10`.
+  - F06 uncalibrated CBCT guard (ZERO fabricated HU / clinical defaults), zero-echo PHI/DICOM/F06 rejection, clean Vietnamese `"Hàm dưới: răng 46"` pass, `NaN`/`Inf`/`-Inf`/`bool`/`np.bool_`/`10**400`/`45.0°`/`-0.001°` fail-closed, `44.999°` parity: **PASS**.
+  - Static & merge gates: `git merge-tree --write-tree main HEAD` → clean tree `13d24537fd2b54c10e477826cfd553842a8ab54a` (`0` conflicts vs `main @ 0ec9af4b`); `git diff --check main...HEAD` → clean; `scripts/check_portability.py ivn slicer scripts` → `OK: 0 portability violations found.`; `scripts/check_windows_readiness.py ivn slicer scripts` → `Windows readiness: 276 files, 0 findings (advisory)`; `AST_39_OK 3`; `scripts/check_wp_gate.py --repo "$PWD" --wp V2-146 --base main` → `OK`.
+
+## 2. Blocking Finding (`1 P1`)
+- **`P1-1R3` (`ivn/metal_artifact_qc.py:1020-1033,1064-1085` & `slicer/ImplantVN/ImplantVNLib/logic/metal_artifact_step.py:294-304,325-338`) — Single-midpoint `rho_mid <= src_radius` Case A gate misclassifies core-cylinder-tangent exterior flare corridors as zero-flare linear pieces, causing `100%` overlap collapse → FALSE `PASS` (even at identity `R = I, t = 0` at default `8.0°`), FALSE `FAIL` (`0.4815 → 1.0000`), and `SE(3)` / pure-rotation flips in BOTH core & Slicer:**
+  - **Root cause:** Line `1071` (`327`) routes an entire sub-interval `[t0, t1]` into the zero-flare linear branch (Case A) whenever `slope_k == 0.0 or rho_mid <= src_radius`. When a corridor runs tangent to (or within float64 rounding of) the metal source's core cylinder `rho = src_radius` at `t_mid` while extending far into the flared exterior (`rho(t0), rho(t1) > 20 mm >> src_radius`):
+    1. `disc_r = a_coef * (src_radius * src_radius) - d_perp_sq` (`metal_artifact_qc.py:1021`, `metal_artifact_step.py:295`) rounds slightly negative (`< 0.0`) — **even at identity `(R = I, t = 0)`** for 10 standard 0.1 mm clinical crown radii in `[1.0, 6.0]` mm (`1.4, 1.7, 2.3, 2.8, 3.3, 3.4, 4.1, 4.3, 4.6, 5.6` mm at `L = 40 mm`) because IEEE 754 `L^2 * r^2 < (L * r)^2`, and for exact integer `r = 4.0 mm` under ~15–21% of zero-translation pure gantry rotations (`t = 0`) and under `SE(3) 1000 mm`.
+    2. Because `disc_r < 0.0`, no `rho = src_radius` breakpoint is inserted, yet `rho_mid = hypot(...) <= src_radius` still evaluates `True`, misrouting the entire exterior-flare piece `[t0, t1]` into Case A, which ignores `slope_k` completely.
+    3. Case A then either clamps linear root `sr = -(beta - h_tot) / alpha < 0` to `t0` (collapsing a deeply penetrating flare overlap to **`0.000000` → FALSE `PASS`** and dropping `CORRIDOR_SCATTER_OVERLAP_EXCEEDED`), or sees `g0 <= 0 and g1 <= 0` and appends `(t0, t1)` despite `g(t_mid) = +1.0 mm > 0` (inflating overlap to **`1.000000` → FALSE `FAIL`**).
+  - **Repro A — Identity `(R = I, t = 0)` FALSE `PASS` (`0.3002 → 0.0000`) & dropped `CORRIDOR_SCATTER_OVERLAP_EXCEEDED` at clinical default `8.0°` CBCT cone (reproduced identically on BOTH `.venv 3.14.6` & `PythonSlicer 3.9.10`):**
+    - `src = MetalSourceSpec("M_CYL_23", (0.0, 0.0, 0.0), 2.3, 2.0)`, `ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 8.0)`, `tgt = ArtifactTargetCorridorSpec("T_CYL_FP8", "guide_seating_zone", (-20.0, 2.3, 2.05), (20.0, 2.3, 4.7), 0.0)`, `thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)`.
+    - 60-digit `decimal.Decimal` ground truth: `g(0) = -2.4561 mm` (deep inside flare), `g(0.5) = +1.3750 mm`, `g(1) = +0.1939 mm`, exact overlap = **`0.300202001667 > 0.25` (`FAIL`)**.
+    - **Actual at identity (`R = I, t = 0`) in BOTH `evaluate_metal_artifact_qc` AND `metal_artifact_diagnostics` (3.14.6 & 3.9.10):** returns **`status = PASS`, `ov = 0.000000000000`, `reasons = ()`** (`err = 0.300202`, false `PASS`!). With `target_kind = "planned_implant"`, both core and Slicer report `ov = 0.0` and drop `CORRIDOR_SCATTER_OVERLAP_EXCEEDED`.
+    - **Pose flips (`seed = 1..128`):** flips `PASS ↔ FAIL` across both zero-translation rotations (`t = 0`: `6/128` `PASS 0.0` on `3.14.6`, `9/128` on `3.9.10`) and `SE(3) 1000 mm` (`3/128` `PASS 0.0` on `3.14.6`, `4/128` on `3.9.10`, incl. `seed = 20, 25, 37` on both; remaining poses return `FAIL 0.300202`).
+  - **Repro B — Exact INTEGER radius `r = 4.0 mm` FALSE `PASS` (`0.2880 → 0.0000`) under zero-translation gantry rotation (`t = 0`, coords `<= 21 mm`) & `SE(3) 1000 mm`:**
+    - `src = MetalSourceSpec("M_CYL_40", (0.0, 0.0, 0.0), 4.0, 2.0)`, `thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)`.
+    - At `8.0°`, `tgt = ArtifactTargetCorridorSpec("T_CYL_FP8_INT4", "guide_seating_zone", (-20.0, 4.0, 2.05), (20.0, 4.0, 4.5), 0.0)`: 60-digit exact `ov = 0.287994054191` (`FAIL`). Identity returns `FAIL`, while **`25/128` (`3.14.6`, incl. `seed = 2, 14, 23, 32`) / `19/128` (`3.9.10`, incl. `seed = 2, 4, 11, 13`)** pure rotations (`t = 0`) collapse to **`status = PASS`, `ov = 0.000000`**.
+    - At `15.0°`, `tgt = ArtifactTargetCorridorSpec("T_CYL_FP15", "guide_seating_zone", (-20.0, 4.0, 2.1), (20.0, 4.0, 6.8), 0.0)`: 60-digit exact `ov = 0.287090775118` (`FAIL`). **`17/128` (`3.14.6`, incl. `seed = 9, 13`) / `25/128` (`3.9.10`, incl. `seed = 2, 13`)** `t = 0` rotations and `seed = 34` (`SE(3) 1000 mm` on `3.9.10`) collapse to **`status = PASS`, `ov = 0.000000`**.
+  - **Repro C — Exact INTEGER radius `r = 4.0 mm` horizontal corridor FALSE `FAIL` (`0.4815 → 1.0000`, `+0.5185` error) at default `8.0°`:**
+    - `src = MetalSourceSpec("M_CYL_40", (0.0, 0.0, 0.0), 4.0, 2.0)`, `ax = CbctScanAxisSpec((0, 0, 0), (0, 0, 1), 8.0)`, `tgt = ArtifactTargetCorridorSpec("T_CYL_FF8", "guide_seating_zone", (-20.0, 4.0, 3.0), (20.0, 4.0, 3.0), 0.0)`, `thr = MetalArtifactThresholds(0.0, 0.0, 0.60, 0, 50.0)`.
+    - Exact `g(0) = g(1) = -1.3043 mm`, `g(0.5) = +1.0000 mm` (cleanly outside slab), exact `ov = 0.481464938347 < 0.60` (`PASS`). Identity returns `PASS`, while **`27/128` (`3.14.6`, incl. `seed = 2, 8, 13, 14`) / `21/128` (`3.9.10`, incl. `seed = 2, 11, 13`)** `t = 0` rotations and **`3/128` (`3.14.6`: `seed = 5, 42, 91`) / `1/128` (`3.9.10`: `seed = 5`)** `SE(3) 1000 mm` poses jump to **`status = FAIL`, `ov = 1.000000`**.
+  - **Non-midpoint `zeta = 0`-split variant (`t_mid = 0.6`):** `src = MetalSourceSpec("M7E", (0, 0, 0), 2.3, 2.0)`, `ax = 8.0°`, `tgt = ArtifactTargetCorridorSpec("T7E", "planned_implant", (-24.0, 2.3, -2.0), (16.0, 2.3, 8.0), 0.0)` returns `ov = 0.400000` vs exact `0.455235` (`err = 0.055235`).
+  - **Fix (apply identically in BOTH `ivn/metal_artifact_qc.py:1064-1071` and `slicer/ImplantVN/ImplantVNLib/logic/metal_artifact_step.py:325-327`):**
+    - By convexity of `rho(s) = ||p0 + s * vp||`, `rho(s) <= src_radius` on all of `[t0, t1]` if and only if BOTH endpoints satisfy `rho(t0) <= src_radius` and `rho(t1) <= src_radius`. Replace `rho_mid <= src_radius` with:
+      ```python
+      rho_0 = math.hypot(p0[0] + t0 * vp[0], p0[1] + t0 * vp[1], p0[2] + t0 * vp[2])
+      rho_1 = math.hypot(p0[0] + t1 * vp[0], p0[1] + t1 * vp[1], p0[2] + t1 * vp[2])
+      if slope_k == 0.0 or (rho_0 <= src_radius and rho_1 <= src_radius):
+      ```
+    - Any piece with `max(rho_0, rho_1) > src_radius` falls through to Case B (`_concave_peak` + `_bisect_root`), which is exact because `eval_g(s) = sigma * (z0 + s * dz) - h_tot - slope_k * max(0.0, rho(s) - src_radius)` is globally concave on `[t0, t1]` even across `rho = src_radius`. Verified in-memory across both runtimes: `id_err <= 2.78e-16`, `max_err_128_rot <= 1.67e-15`, `max_err_128_se3 <= 1.92e-14`, **`0/128` flips** on Repro A, B, and C.
+    - Add regression tests covering Repro A (`r=2.3, 8.0°` identity + `SE(3) 1000 mm` + `planned_implant`), Repro B (`r=4.0, 8.0°/15.0°` `t=0` rot + `SE(3) 1000 mm`), and Repro C (`r=4.0, 8.0°` horizontal `t=0` rot + `SE(3) 1000 mm`) in both core and `metal_artifact_diagnostics`.
+
+## 3. Non-Blocking Notes (`0 P2 · 0 P3`)
+- None. All `AUDIT-V2146R2` findings (`P1-1R2` & `P2-1R2`) are cleanly closed; fixing the 2-line `rho_mid <= src_radius` → `rho_0 <= src_radius and rho_1 <= src_radius` Case A gate in both files will clear the final geometric defect for `VERDICT: PASS`.

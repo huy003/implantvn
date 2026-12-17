@@ -35,6 +35,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import numbers
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,7 +186,9 @@ def planned_size_for_fdi(presets: PlanningPresets, fdi: int) -> Optional[Tuple[f
     rec = presets.demo.get(f"planned_size.fdi{int(fdi)}")
     if not isinstance(rec, dict):
         return None
-    return float(rec["diameter_mm"]), float(rec["length_mm"])
+    if "diameter_mm" not in rec or "length_mm" not in rec:
+        raise PlanningPresetError(f"preset planned_size.fdi{int(fdi)} thiếu diameter_mm/length_mm")
+    return _validate_planned_size_pair((rec["diameter_mm"], rec["length_mm"]))
 
 
 def pathway_for_fdi(fdi: int) -> str:
@@ -237,6 +240,36 @@ def _eligible_catalog_by_ref(
     }
 
 
+def _validate_planned_size_pair(planned_size: Any) -> Tuple[float, float]:
+    """Validate explicit ``planned_size = (D*, L*)`` strictly; reject bool/str/NaN/Inf/<=0 (P2-18)."""
+    if (
+        isinstance(planned_size, (str, bytes, bytearray))
+        or not isinstance(planned_size, (tuple, list))
+        or len(planned_size) != 2
+    ):
+        raise PlanningPresetError(
+            f"planned_size phải là cặp (diameter_mm, length_mm) gồm 2 số thực hữu hạn > 0, nhận {planned_size!r}"
+        )
+    vals: List[float] = []
+    for label, raw in (("diameter_mm", planned_size[0]), ("length_mm", planned_size[1])):
+        if isinstance(raw, bool) or type(raw).__name__ == "bool_" or not isinstance(raw, numbers.Real):
+            raise PlanningPresetError(
+                f"planned_size.{label} phải là số thực hữu hạn > 0 (không nhận bool/chuỗi), nhận {raw!r}"
+            )
+        try:
+            fval = float(raw)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise PlanningPresetError(
+                f"planned_size.{label} vượt phạm vi số thực hữu hạn, nhận {raw!r}"
+            ) from exc
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise PlanningPresetError(
+                f"planned_size.{label} phải là số thực hữu hạn > 0, nhận {raw!r}"
+            )
+        vals.append(fval)
+    return vals[0], vals[1]
+
+
 def _catalog_items(planner_input: PlannerInput) -> List[Any]:
     try:
         eligible = _extract_catalog_items(planner_input.catalog, planner_input.config.search_grid)
@@ -250,6 +283,10 @@ def _catalog_items(planner_input: PlannerInput) -> List[Any]:
             manufacturer=it.manufacturer,
             model=it.model,
             kind=it.implant_kind,
+            component=it.component,
+            apex_diameter_mm=it.apex_diameter_mm,
+            platform_diameter_mm=it.platform_diameter_mm,
+            collar_height_mm=it.collar_height_mm,
         )
         for it in eligible
     ]
@@ -260,14 +297,17 @@ def _select_catalog(planner_input: PlannerInput, planned_size: Optional[Tuple[fl
                     catalog_kwargs: Optional[Dict[str, Any]]) -> Tuple[PlannerInput, Dict[str, Any]]:
     info: Dict[str, Any] = {"method": method, "status": STATUS_OK, "planned_size_mm": None, "selected_ref": None,
                             "ranked": [], "subset_top_n": None, "subset_applied": False}
+    validated_size: Optional[Tuple[float, float]] = None
+    if planned_size is not None:
+        validated_size = _validate_planned_size_pair(planned_size)
     if presets is None:
         info["status"] = STATUS_UNKNOWN_CONFIG
         return planner_input, info
-    if planned_size is None:
+    if validated_size is None:
         info["status"] = STATUS_UNKNOWN_SIZE
         info["reason"] = "không có kích thước kế hoạch (D*, L*): không chọn catalog, lưới planner giữ nguyên"
         return planner_input, info
-    d_star, l_star = float(planned_size[0]), float(planned_size[1])
+    d_star, l_star = validated_size
     info["planned_size_mm"] = {"diameter_mm": d_star, "length_mm": l_star}
     try:
         ranked = select_catalog_refs(_catalog_items(planner_input), d_star, l_star, method=method,

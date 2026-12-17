@@ -13,12 +13,14 @@ PAGE_STEPS = ((1, 2, 3, 4), (5, 6, 7, 8), (7,), (9,))
 
 def page_for_step(step: int) -> int:
     """The persisted S7 always opens on the implant, never on an old preview."""
+    if isinstance(step, bool) or not isinstance(step, int):
+        raise ValueError("Bước không hợp lệ")
     return next(i for i, steps in enumerate(PAGE_STEPS, 1) if step in steps)
 
 
 def next_action_vi(session: Any, page: int, *, preview_ready: bool = False, busy: bool = False) -> str:
     """One short cue for the compact view. Never infer approval from a preview."""
-    if not 1 <= page <= len(TITLES):
+    if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= len(TITLES):
         raise ValueError("Trang không hợp lệ")
     if session.layers.mode != "clinician":
         return "Chỉ xem trong chế độ tư vấn."
@@ -66,10 +68,13 @@ class PageState:
 
 def page_state(session: Any, page: int, tool: Optional[int] = None) -> PageState:
     """Resolve a request without changing the selection, mode or graph."""
-    if not 1 <= page <= len(PAGE_STEPS):
+    if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= len(PAGE_STEPS):
         raise ValueError("Trang không hợp lệ")
     steps = PAGE_STEPS[page - 1]
-    if tool is not None and tool not in steps and (page, tool) != (2, 2):
+    if tool is not None and (
+        isinstance(tool, bool) or not isinstance(tool, int)
+        or (tool not in steps and (page, tool) != (2, 2))
+    ):
         raise ValueError("Công cụ không thuộc trang")
     todo = next((s.index for s in STEPS if session.gate.step_status(s.index).state != "approved"
                  and session.step_available_strict(s.index)), None)

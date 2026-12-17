@@ -6,8 +6,10 @@ and close to module cleanup. Workers do not access MRML or ReviewGraph.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import json
+import math
 from threading import Event, RLock
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -15,23 +17,96 @@ from ivn.seg_runner import check_cancelled
 from ivn.tooth_isolate import ToothIsolation, ToothIsolationError, isolate_tooth, validate_target
 
 
+def _finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ToothIsolationError(f"{field_name} must be a finite number")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ToothIsolationError(f"{field_name} must be finite (got NaN/Inf)")
+    return out
+
+
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (str, bytes, bytearray)):
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    if hasattr(obj, "__len__") and hasattr(obj, "__getitem__"):
+        try:
+            return any(_has_bool_elements(obj[i]) for i in range(len(obj)))
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def _finite_vec3(value: Any, field_name: str) -> list:
+    if (
+        value is None
+        or isinstance(value, (str, bytes, bytearray))
+        or _has_bool_elements(value)
+        or np.iscomplexobj(value)
+    ):
+        raise ToothIsolationError(f"{field_name} must be a finite 3-vector (booleans forbidden)")
+    raw = np.asarray(value)
+    if raw.dtype == np.dtype(bool):
+        raise ToothIsolationError(f"{field_name} must not be boolean")
+    if raw.dtype == object and any(_has_bool_elements(x) for x in raw.flat):
+        raise ToothIsolationError(f"{field_name} must not contain booleans")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ToothIsolationError(f"{field_name} must be a finite 3-vector") from exc
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ToothIsolationError(f"{field_name} must be a finite 3-vector")
+    return [float(arr[0]), float(arr[1]), float(arr[2])]
+
+
+def _strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ToothIsolationError(f"{field_name} must be an integer")
+    return int(value)
+
+
 def tooth_measurements(tooth: ToothIsolation) -> dict:
     """JSON-compatible review metrics. A missing cervical waist stays null."""
-    return dict(
-        frame="CBCT_LPS", units="mm", target_fdi=tooth.target_fdi, jaw=tooth.jaw,
+    vol_mm3 = _finite_float(tooth.volume_mm3, "volume_mm3")
+    mesh_vol_mm3 = _finite_float(tooth.mesh_volume_mm3, "mesh_volume_mm3")
+    void_mm3 = _finite_float(tooth.enclosed_void_mm3, "enclosed_void_mm3")
+    axis_lps = _finite_vec3(tooth.axis_lps, "axis_lps")
+    apex_lps = _finite_vec3(tooth.apex_lps, "apex_lps")
+    crown_tip_lps = _finite_vec3(tooth.crown_tip_lps, "crown_tip_lps")
+    neck_lps = None if tooth.neck_lps is None else _finite_vec3(tooth.neck_lps, "neck_lps")
+    out = dict(
+        frame="CBCT_LPS", units="mm", target_fdi=_strict_int(tooth.target_fdi, "target_fdi"), jaw=tooth.jaw,
         status=tooth.status, review_status=tooth.review_status,
-        requires_doctor_confirmation=tooth.requires_doctor_confirmation,
-        volume_mm3=tooth.volume_mm3, mesh_volume_mm3=tooth.mesh_volume_mm3,
-        enclosed_void_mm3=tooth.enclosed_void_mm3,
-        axis_lps=tooth.axis_lps.tolist(), apex_lps=tooth.apex_lps.tolist(),
-        crown_tip_lps=tooth.crown_tip_lps.tolist(),
-        neck_lps=None if tooth.neck_lps is None else tooth.neck_lps.tolist(),
+        requires_doctor_confirmation=bool(tooth.requires_doctor_confirmation),
+        volume_mm3=vol_mm3, mesh_volume_mm3=mesh_vol_mm3,
+        enclosed_void_mm3=void_mm3,
+        axis_lps=axis_lps, apex_lps=apex_lps,
+        crown_tip_lps=crown_tip_lps,
+        neck_lps=neck_lps,
         neck_method=tooth.neck_method, mesh_method=tooth.mesh_method,
-        n_components=tooth.n_components, euler_characteristic=tooth.euler_characteristic,
-        self_intersections=tooth.self_intersections,
+        n_components=_strict_int(tooth.n_components, "n_components"),
+        euler_characteristic=_strict_int(tooth.euler_characteristic, "euler_characteristic"),
+        self_intersections=(
+            None if tooth.self_intersections is None else _strict_int(tooth.self_intersections, "self_intersections")
+        ),
         warning_vi=("Ước lượng từ mask. Kiểm tra răng dính nhãn, FDI và trục. "
                     "Mốc cổ ước lượng theo tiếp xúc xương hoặc eo hình học. Cần bác sĩ xác nhận."),
     )
+    try:
+        json.dumps(out, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ToothIsolationError("Tooth measurements are not strict-JSON serializable") from exc
+    return out
 
 
 class ToothSegStep:

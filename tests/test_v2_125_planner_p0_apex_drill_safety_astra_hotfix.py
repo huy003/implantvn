@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+from types import SimpleNamespace
 from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
@@ -198,7 +199,16 @@ def test_p0_02_wider_apex_implant_hits_canal_and_rejected_by_decide() -> None:
     """Exact Astra P0-02 repro: diameter=3, apex_diameter=6, canal M(12.5, 14.5) must report collision=True & reject."""
     vol = _make_volume()
     canal_lm = _line_mask(vol, 12.5, 14.5)
-    wide_apex_item = CatalogItem("M", "X", "r", 3.0, 10.0, "standard", "P", 6.0)
+    wide_apex_item = SimpleNamespace(
+        manufacturer="M",
+        model="X",
+        ref="r",
+        diameter_mm=3.0,
+        length_mm=10.0,
+        kind="standard",
+        platform="P",
+        apex_diameter_mm=6.0,
+    )
     inp = _make_p(vol=vol, catalog=(wide_apex_item,), mandibular_canal=canal_lm)
 
     out = plan_with_diagnostics(inp)
