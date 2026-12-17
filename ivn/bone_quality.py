@@ -104,13 +104,31 @@ class ConcentricGvProfile:
             "requires_doctor_confirmation": bool(self.requires_doctor_confirmation),
         }
         reject_quantitative_density(payload)
+        try:
+            json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise BoneQualityError("Hồ sơ GV đồng tâm chứa giá trị không hữu hạn (NaN/Inf)") from exc
         return payload
+
+
+def _scaled_mean(values: np.ndarray, *, axis: int = 0) -> np.ndarray:
+    """Tính trung bình không tràn số bằng cách chia chuẩn ``max(|x|)`` trước khi cộng."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0 or not np.isfinite(arr).all():
+        raise BoneQualityError("Giá trị xám chứa NaN/Inf hoặc rỗng khi tính trung bình vòng")
+    scale = np.max(np.abs(arr), axis=axis, keepdims=True)
+    safe_scale = np.where(scale > 0.0, scale, 1.0)
+    mean_scaled = np.clip(np.mean(arr / safe_scale, axis=axis), -1.0, 1.0)
+    reduced = mean_scaled * np.squeeze(scale, axis=axis)
+    if not np.isfinite(reduced).all():
+        raise BoneQualityError("Kết quả trung bình vòng GV không hữu hạn")
+    return reduced
 
 
 def _validate_cbct_affine(affine_ijk_to_lps: object) -> np.ndarray:
     try:
         affine = np.asarray(affine_ijk_to_lps, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BoneQualityError("Ma trận affine CBCT không hợp lệ") from exc
     if affine.shape != (4, 4) or not np.isfinite(affine).all():
         raise BoneQualityError("Ma trận affine CBCT phải là 4×4 hữu hạn")
@@ -187,16 +205,38 @@ def trilinear_sample_gv(
         raise BoneQualityError("Volume CBCT chứa giá trị không hữu hạn tại vùng lấy mẫu GV chưa hiệu chuẩn")
 
     c000, c001, c010, c011, c100, c101, c110, c111 = corners
-    c00 = c000 * omi + c001 * di
-    c01 = c010 * omi + c011 * di
-    c10 = c100 * omi + c101 * di
-    c11 = c110 * omi + c111 * di
+    c_scale = np.maximum.reduce([np.abs(c) for c in corners])
+    safe_c_scale = np.where(c_scale > 0.0, c_scale, 1.0)
+    s000 = c000 / safe_c_scale
+    s001 = c001 / safe_c_scale
+    s010 = c010 / safe_c_scale
+    s011 = c011 / safe_c_scale
+    s100 = c100 / safe_c_scale
+    s101 = c101 / safe_c_scale
+    s110 = c110 / safe_c_scale
+    s111 = c111 / safe_c_scale
+    c00 = s000 * omi + s001 * di
+    c01 = s010 * omi + s011 * di
+    c10 = s100 * omi + s101 * di
+    c11 = s110 * omi + s111 * di
     c0 = c00 * omj + c01 * dj
     c1 = c10 * omj + c11 * dj
-    values = c0 * omk + c1 * dk
+    values = np.clip(c0 * omk + c1 * dk, -1.0, 1.0) * c_scale
     if not np.isfinite(values).all():
         raise BoneQualityError("Kết quả nội suy GV chưa hiệu chuẩn không hữu hạn")
     return values.reshape(orig_shape)
+
+
+def _require_positive_implant_dimension(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    return out
 
 
 def implant_concentric_gv_profile(
@@ -216,14 +256,15 @@ def implant_concentric_gv_profile(
     Dùng nội suy trilinear chính xác theo ``affine_ijk_to_lps`` (bất biến ``SE(3)``),
     fail closed khi thiếu dữ liệu, ``NaN``/``Inf`` hoặc bất kỳ điểm nào ngoài FOV.
     """
-    frame = np.asarray(implant_to_lps, dtype=np.float64)
+    try:
+        frame = np.asarray(implant_to_lps, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Tọa độ implant phải là ma trận 4×4 hữu hạn") from exc
     if frame.shape != (4, 4) or not np.isfinite(frame).all():
         raise BoneQualityError("Tọa độ implant phải là ma trận 4×4 hữu hạn")
     assert_rigid(frame, name="implant_to_lps")
-    for value in (length_mm, diameter_mm):
-        if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
-                or not np.isfinite(value) or float(value) <= 0.0):
-            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    length = _require_positive_implant_dimension(length_mm)
+    diameter = _require_positive_implant_dimension(diameter_mm)
     if isinstance(n_depths, bool) or not isinstance(n_depths, (int, np.integer)) or int(n_depths) < 2:
         raise BoneQualityError("Số mức độ sâu phải là số nguyên >= 2")
     if isinstance(ring_samples, bool) or not isinstance(ring_samples, (int, np.integer)) or int(ring_samples) < 4:
@@ -231,8 +272,7 @@ def implant_concentric_gv_profile(
 
     n_dep = int(n_depths)
     n_ang = int(ring_samples)
-    length = float(length_mm)
-    radius = float(diameter_mm) / 2.0
+    radius = diameter / 2.0
     r_mid = 0.6 * radius
     r_outer = 1.0 * radius
 
@@ -251,9 +291,14 @@ def implant_concentric_gv_profile(
     points = starts_arr[:, None, :] + depths[None, :, None] * axis[None, None, :]
     sampled = trilinear_sample_gv(volume_kji, affine_ijk_to_lps, points)
 
-    axis_gv = tuple(float(x) for x in sampled[0])
-    mid_ring_gv = tuple(float(x) for x in sampled[1:1 + n_ang].mean(axis=0))
-    outer_ring_gv = tuple(float(x) for x in sampled[1 + n_ang:].mean(axis=0))
+    axis_arr = sampled[0]
+    if not np.isfinite(axis_arr).all():
+        raise BoneQualityError("Giá trị xám dọc trục chứa NaN/Inf")
+    mid_arr = _scaled_mean(sampled[1:1 + n_ang], axis=0)
+    outer_arr = _scaled_mean(sampled[1 + n_ang:], axis=0)
+    axis_gv = tuple(float(x) for x in axis_arr)
+    mid_ring_gv = tuple(float(x) for x in mid_arr)
+    outer_ring_gv = tuple(float(x) for x in outer_arr)
     return ConcentricGvProfile(
         depths_mm=tuple(float(d) for d in depths),
         axis_gv=axis_gv,
@@ -279,22 +324,29 @@ def implant_gray_profile(
     Four perpendicular offsets at 60% of the radius (DenCT boneQuality.ts).
     Use the same voxel sampler on every ray. Never average a partial ring.
     """
-    frame = np.asarray(implant_to_lps, dtype=float)
+    try:
+        frame = np.asarray(implant_to_lps, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Tọa độ implant phải hữu hạn") from exc
     if not np.isfinite(frame).all():
         raise BoneQualityError("Tọa độ implant phải hữu hạn")
     assert_rigid(frame, name="implant_to_lps")
-    for value in (length_mm, diameter_mm):
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not np.isfinite(value) or value <= 0):
-            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
-    depths = np.linspace(0.0, length_mm, 11)
+    length = _require_positive_implant_dimension(length_mm)
+    diameter = _require_positive_implant_dimension(diameter_mm)
+    depths = np.linspace(0.0, length, 11)
     u, v, axis, origin = frame[:3].T
-    radius = 0.6 * diameter_mm / 2
+    radius = 0.6 * diameter / 2.0
     starts = (origin, origin + radius * u, origin - radius * u, origin + radius * v, origin - radius * v)
     values = np.asarray([sample_column(p, axis, depths) for p in starts], dtype=float)
     if values.shape != (5, len(depths)) or not np.isfinite(values).all():
         raise BoneQualityError("Thiếu giá trị xám dọc trục hoặc quanh implant")
-    return GrayProfile(tuple(depths), tuple(values[0]), tuple(values[1:].mean(axis=0)), radius)
+    ring_mean = _scaled_mean(values[1:], axis=0)
+    return GrayProfile(
+        tuple(float(d) for d in depths),
+        tuple(float(x) for x in values[0]),
+        tuple(float(x) for x in ring_mean),
+        float(radius),
+    )
 
 
 FIXED_INDICATORS: Mapping[str, str] = MappingProxyType({
@@ -350,81 +402,412 @@ _NOT_ALNUM_BEFORE = r"(?<![^\W_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
 
-# Bảng ánh xạ homoglyph Cyrillic/Greek phổ biến về ASCII để chặn lách luật
+# Bảng ánh xạ homoglyph Cyrillic/Greek/Armenian/IPA/Latin-mở-rộng về ASCII (đồng bộ với _VENDOR_CONFUSABLE_BASE)
 _CONFUSABLE_MAP = str.maketrans({
+    # Extended Latin & Turkish (giữ thường '\u0111' cho xử lý riêng tránh nhầm đơn vị tiền 'đ', nhưng ánh xạ '\u0110' -> 'D')
+    "\u0110": "D", "\u0126": "H", "\u0127": "h",
+    "\u0130": "I", "\u0131": "i", "\u0141": "L", "\u0142": "l",
+    "\u00d8": "O", "\u00f8": "o", "\u017f": "s",
+    "\u0189": "D", "\u018a": "D", "\u018b": "D", "\u018c": "d",
+    "\u0193": "G", "\u0194": "G", "\u01e4": "G", "\u01e5": "g", "\u01e6": "G", "\u01e7": "g",
+    "\u01b2": "V", "\u0244": "U", "\u0245": "V", "\u0256": "d", "\u0257": "d",
+    "\u0263": "g", "\u0266": "h", "\u0289": "u", "\u028a": "u",
+    "\u021e": "H", "\u021f": "h", "\u2c67": "H", "\u2c68": "h",
+    "\u2c71": "v", "\u2c74": "v",
+    "\ua726": "H", "\ua727": "h", "\ua75e": "V", "\ua75f": "v",
+    "\ua779": "D", "\ua77a": "d", "\ua77e": "G", "\ua77f": "g",
+    "\ua7a0": "G", "\ua7a1": "g", "\ua7aa": "H", "\ua7ac": "G", "\ua7ae": "I",
+    "\ua7f5": "H", "\ua7f6": "h", "\ua7f8": "H",
     # Cyrillic uppercase
-    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
-    "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
-    "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
-    "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+    "\u0401": "E", "\u0405": "S", "\u0406": "I", "\u0407": "I", "\u0408": "J",
+    "\u0410": "A", "\u0412": "B", "\u0413": "G", "\u0421": "C", "\u0415": "E",
+    "\u041d": "H", "\u04ba": "H", "\u04a2": "H", "\u04a4": "H", "\u04c7": "H", "\u04c9": "H", "\u0528": "H",
+    "\u0419": "I", "\u041a": "K", "\u049a": "K",
+    "\u041c": "M", "\u041e": "O", "\u0420": "P",
+    "\u0422": "T", "\u0423": "Y", "\u04ae": "Y", "\u0425": "X",
+    "\u0474": "V", "\u0476": "V", "\u04c0": "I",
+    "\u0490": "G", "\u0492": "G", "\u0500": "D", "\u0502": "D", "\u050c": "G",
     # Cyrillic lowercase
-    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
-    "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k",
-    "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u0455": "s",
-    "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u0458": "j",
+    "\u0430": "a", "\u0432": "b", "\u0433": "g", "\u0441": "c", "\u0435": "e", "\u0451": "e", "\u0454": "e",
+    "\u043d": "h", "\u04bb": "h", "\u04a3": "h", "\u04c8": "h", "\u04ca": "h", "\u0527": "h", "\u0529": "h",
+    "\u0456": "i", "\u0457": "i", "\u0439": "i",
+    "\u043a": "k", "\u049b": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+    "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u04af": "y", "\u0445": "x",
+    "\u0475": "v", "\u0477": "v", "\u0458": "j", "\u04cf": "l",
+    "\u0491": "g", "\u0493": "g", "\u0501": "d", "\u0503": "d", "\u050d": "g", "\u051b": "q", "\u051d": "w",
     # Greek uppercase
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+    "\u0391": "A", "\u0392": "B", "\u0393": "G", "\u0394": "D", "\u0395": "E", "\u0396": "Z",
     "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
     "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X",
+    "\u03a5": "U", "\u03a7": "X", "\u03f9": "C",
     # Greek lowercase
-    "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
-    "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
-    "\u03c7": "x",
+    "\u03b1": "a", "\u03b2": "b", "\u03b3": "g", "\u03b4": "d", "\u03b5": "e", "\u03b7": "n",
+    "\u03b9": "i", "\u03ba": "k", "\u03bc": "m", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c2": "s", "\u03c3": "s", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03f2": "c", "\u03f3": "j",
+    # Armenian uppercase & lowercase lookalikes
+    "\u0533": "G", "\u0534": "D", "\u0540": "H", "\u054d": "U", "\u054e": "V", "\u0555": "O",
+    "\u0561": "a", "\u0563": "g", "\u0564": "d", "\u0570": "h", "\u0575": "j", "\u0578": "n",
+    "\u057d": "u", "\u057e": "v", "\u0585": "o",
+    # IPA / Latin-extended & phonetic small-caps lookalikes (never touches standard Latin / Vietnamese vowels)
+    "\u0261": "g", "\u0260": "g", "\u026a": "I",
+    "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+    "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    "\u0262": "G", "\u0274": "N", "\u029f": "L",
+    "\u1d00": "A", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+    "\u1d0b": "K", "\u1d0d": "M", "\u1d0f": "O", "\u1d18": "P",
+    "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V", "\u1d22": "Z",
+    "\ua731": "S",
 })
 
+# Chuẩn hóa mọi biến thể gạch ngang Unicode (U+2010..U+2015, U+2212, v.v.) và dấu chấm giữa về ASCII
+_DASH_AND_SEP_MAP = str.maketrans({
+    **{chr(cp): "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)},
+    "\u00b7": ".",
+    "\u0387": ".",
+    "\u2022": ".",
+    "\u2024": ".",
+    "\u2027": ".",
+    "\u2218": ".",
+    "\u2219": ".",
+    "\u22c5": ".",
+    "\u2981": ".",
+    "\u2e31": ".",
+    "\u30fb": ".",
+    "\ufe52": ".",
+})
+
+# Mọi ký tự phi chữ-số (gồm khoảng trắng, dấu câu, ngoặc nhọn/nhọn, dấu nháy, toán tử '×', gạch dưới...)
+# làm ký tự phân tách tiềm ẩn giữa H..U, G..V, D..1-5 (không giới hạn {0,3}).
+_F06_SEP = r"[\W_]"
+_F06_TECH_PREFIX = (
+    r"(?:cbct|ct|bone|roi|voxel|cortical|trabecular|implant|axis|ring|peri"
+    r"|raw|mean|min|max|avg|average|std|med|median|val|values?|units?"
+    r"|scores?|levels?|scale|index|idx|cal|calibrated|map|density|est)"
+)
+_F06_TECH_SUFFIX = (
+    r"(?:cbct|ct|bone|roi|voxel|cortical|trabecular|implant|axis|ring|peri"
+    r"|raw|mean|min|max|avg|average|std|med|median|val|values?|units?"
+    r"|scores?|levels?|scale|index|idx|cal|calibrated|map|density|est|s)"
+)
+_F06_D_PREFIX = r"(?:bone|type|class|grade|misch|density|quality|cbct|cortical|trabecular|xuong|loai)"
+
+_F06_STRIP_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_F06_STRIPPED_UNAMBIGUOUS_RE = re.compile(r"(?:hounsfield|misch|lekholm|zarb)")
+
 _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}hu{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("H.U.", re.compile(rf"{_NOT_LETTER_BEFORE}h[./]u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("HU (camelCase)", re.compile(r"(?<=[a-z])HU")),
-    ("Hu (camelCase)", re.compile(rf"(?<=[a-z])Hu{_NOT_LETTER_AFTER}(?![a-z])")),
-    ("hu (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z0-9])")),
+    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}h{_F06_SEP}{{0,12}}u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU/GV suffixed", re.compile(rf"{_NOT_LETTER_BEFORE}(?:hu|gv){_F06_TECH_SUFFIX}{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU/GV prefixed", re.compile(rf"{_NOT_LETTER_BEFORE}{_F06_TECH_PREFIX}(?:hu|gv){_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU/GV upper+suffix", re.compile(r"(?<![A-Za-z])(?:HU|GV)[a-z][A-Za-z0-9_]*")),
+    ("HU/GV (camelCase)", re.compile(r"(?<=[a-z])(?:HU|GV)")),
+    ("Hu/Gv (camelCase)", re.compile(rf"(?<=[a-z])(?:Hu|Gv){_NOT_LETTER_AFTER}(?![a-z])")),
+    ("hu/gv (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}(?:hu|gv)(?=[A-Z0-9])")),
     ("Hounsfield", re.compile(r"hounsfield", re.IGNORECASE)),
-    ("D1-D4", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
-    ("D1-D4 (camelCase)", re.compile(rf"(?<=[a-z])D[\s_-]?[1-4]{_NOT_ALNUM_AFTER}")),
-    ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("Q&B", re.compile(rf"{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}", re.IGNORECASE)),
     (
-        "bone/density class/type 1-4",
+        "D1-D5",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb)[_\s-]+(?:class|type|grade)[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
+            rf"{_NOT_ALNUM_BEFORE}(?:d|(?<!\d\s)(?<!\d)\u0111){_F06_SEP}{{0,12}}[1-5]{_NOT_ALNUM_AFTER}",
             re.IGNORECASE,
         ),
     ),
     (
-        "xương loại 1-4",
+        "D1-D5 (compound)",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:xương[_\s-]+loại|loại[_\s-]+xương)[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
+            rf"{_NOT_LETTER_BEFORE}{_F06_D_PREFIX}d{_F06_SEP}{{0,12}}[1-5]{_NOT_ALNUM_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    ("D1-D5 (camelCase)", re.compile(rf"(?<=[a-z])D{_F06_SEP}{{0,12}}[1-5]{_NOT_ALNUM_AFTER}")),
+    ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Q&B", re.compile(rf"{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("BMD", re.compile(rf"{_NOT_LETTER_BEFORE}(?:bmd|bone[\s_-]+mineral[\s_-]+density){_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    (
+        "bone/density class/type 1-5",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb)[_\s-]+(?:class|type|grade)[_\s-]*(?:[1-5]|i{{1,3}}|iv|v){_NOT_ALNUM_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "xương loại 1-5",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:xương[_\s-]+loại|loại[_\s-]+xương)[_\s-]*(?:[1-5]|i{{1,3}}|iv|v){_NOT_ALNUM_AFTER}",
             re.IGNORECASE,
         ),
     ),
     (
         "gray/grey value",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:gr[ae]y[_\s-]+values?|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d){_NOT_LETTER_AFTER}",
+            rf"{_NOT_LETTER_BEFORE}(?:"
+            r"gr[ae]y[\s_-]*_[\s_-]*values?"
+            r"|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d"
+            rf"|\d+(?:[.,]\d+)?[\s_-]*g{_F06_SEP}{{0,12}}v"
+            rf"|g{_F06_SEP}{{0,12}}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
+            rf"|g{_F06_SEP}{{1,12}}v"
+            rf"){_NOT_LETTER_AFTER}",
             re.IGNORECASE,
         ),
     ),
     (
         "quantitative density value",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|voxel|quantitative|mean)[_\s-]+)*density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "mật độ định lượng số",
-        re.compile(
-            rf"{_NOT_LETTER_BEFORE}mật\s+độ(?:\s+xương|\s+định\s+lượng)?\s*(?:[:=~]|là)\s*[-+]?\d+",
+            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|ct|voxel|quantitative|mean)[_\s-]+)*(?:radio[_\s-]*)?density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
             re.IGNORECASE,
         ),
     ),
 )
 
+_QUANTITATIVE_FOLDED_VI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "xương loại 1-5 (folded)",
+        re.compile(
+            r"(?<![a-z0-9])(?:xuong[_\s-]+loai|loai[_\s-]+xuong)[_\s-]*(?:[1-5]|i{1,3}|iv|v)(?![a-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_F06_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?!\d)|[;!?\n]+")
+_F06_CAL_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"[,()\[\]{}]|--|[ \t]+-[ \t]+|\b(?:nhung|tuy[\s_-]+nhien|tuy[\s_-]+vay|song|ngoai[\s_-]+tru|tru[\s_-]+khi"
+    r"|but|however|(?<!not )(?<!never )(?<!n't )yet|except|unless|instead|whereas|while|although|though)\b",
+    re.IGNORECASE,
+)
+_F06_VI_DENSITY_HEAD = (
+    r"(?:mat[\s_-]+do|do[\s_-]+xam|gia[\s_-]+tri[\s_-]+xam|muc[\s_-]+xam"
+    r"|t[yi][\s_-]+trong(?:[\s_-]+xuong)?|do[\s_-]+can[\s_-]+quang(?:[\s_-]+xuong)?|gv)"
+)
+_F06_EN_DENSITY_HEAD = (
+    r"(?:(?:(?:bone|cbct|ct|voxel|cortical|trabecular|mean|quantitative)[\s_-]+)*(?:radio[\s_-]*)?density"
+    r"|radiodensity"
+    r"|ct[\s_-]+(?:numbers?|values?)"
+    r"|(?:bone|cbct|ct|voxel|x[\s_-]*ray)[\s_-]+attenuation"
+    r"|gr[ae]y[\s_-]*(?:levels?|scales?|values?|intensit(?:y|ies)))"
+)
+_F06_VI_CALIBRATED_FWD_RE = re.compile(
+    r"(?<![a-z0-9])"
+    + _F06_VI_DENSITY_HEAD
+    + r"(?:[\s_-]+[a-z0-9]+){0,6}[\s_-]+(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?)?hieu[\s_-]+chuan)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_CALIBRATED_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?|duoc[\s_-]+)?hieu[\s_-]+chuan)"
+    r"(?:[\s_-]+[a-z0-9]+){0,6}[\s_-]+"
+    + _F06_VI_DENSITY_HEAD
+    + r"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:chua|khong|chang|phi)(?:[\s_-]+(?:duoc|he|tung|bao[\s_-]+gio|co|the)){0,2}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_VI_DOUBLE_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chang|chua)[\s_-]+(?:phai|the|he|bao[\s_-]+gio|tung)(?:[\s_-]+duoc)?[\s_-]+(?:chua|khong)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_VI_LOCAL_NEG_BEFORE_DA_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong[\s_-]+phai|chua[\s_-]+tung|khong[\s_-]+he)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATED_FWD_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    + _F06_EN_DENSITY_HEAD
+    + r"|gv)(?:[\s_-]+[a-z0-9]+){0,5}[\s_-]+(?P<cal>calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATED_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibrated)(?:[\s_-]+[a-z0-9]+){0,4}[\s_-]+(?:"
+    + _F06_EN_DENSITY_HEAD
+    + r"|gv)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_LOCAL_NEG_BEFORE_CAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:not|never|no|non|without|neither|nor|cannot)"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|would|will|does|do|did)n't"
+    r"|won't"
+    r")(?:[\s_-]+(?:yet|ever|been|be|being|fully|properly|clinically|phantom|any)){0,3}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_ANY_CALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibrat(?:ed|es|ing|e))(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_CALIBRATION_FWD_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibration)(?:"
+    r"(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,7}[\s_-]+"
+    r"(?:verified|applied|performed|confirmed|completed|done|validated|established"
+    r"|active|enabled|available|present|valid|passed|ok|achieved|obtained|used|calibrated)"
+    r"|\s*[:=~]\s*(?:yes|true|ok|1|on|done|verified|applied|performed|confirmed|valid|active)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATION_NOUN_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>calibration)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CALIBRATION_SHORTHAND_RE = re.compile(
+    r"^\s*[:=~]\s*(?:yes|true|ok|1|on|done|verified|applied|performed|confirmed|valid|active)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_PRED_RE = re.compile(
+    r"(?<![a-z0-9])(?:verified|applied|performed|confirmed|completed|done|validated|established"
+    r"|active|activated|enabled|available|present|valid|passed|ok|achieved|obtained|used|finished|calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NO_ERROR_MODIFIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:with[\s_-]+)?(?:no|zero|without)(?:[\s_-]+(?:a(?:[\s_-]+single)?|an|any|single|further|detected|measurable|significant|apparent|known|major|minor|clinical|registration|systematic|residual|reported|recorded|observable))?"
+    r"[\s_-]+(?:errors?(?![\s_-]+budget\b)|faults?|failures?|fail|issues?|problems?|warnings?|deviations?|artifacts?|artefacts?|bias(?:es)?|drifts?|defects?|glitches?|incidents?|difficult(?:y|ies)|exceptions?)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_NO_ERROR_MODIFIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chua)[\s_-]+(?:co[\s_-]+)?(?:bat[\s_-]+ky[\s_-]+)?(?:loi|sai[\s_-]+sot|sai[\s_-]+lech|su[\s_-]+co|van[\s_-]+de|canh[\s_-]+bao)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_TEMPORAL_PIVOT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"until|till"
+    r"|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"[\s_-]+(?:is|are|was|were|has|have|had)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_TEMPORAL_PIVOT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:cho[\s_-]+)?(?:toi|den)[\s_-]+khi"
+    r"|va(?:[\s_-]+(?:sau[\s_-]+do|tiep[\s_-]+theo|doc[\s_-]+lap))?[\s_-]+(?:da(?:[\s_-]+duoc)?|duoc)"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_AFFIRM_PRED_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"hieu[\s_-]+chuan|chuan[\s_-]+hoa"
+    r"|xac[\s_-]+minh|xac[\s_-]+nhan|ap[\s_-]+dung|hoan[\s_-]+tat|hoan[\s_-]+thanh"
+    r"|thuc[\s_-]+hien|kich[\s_-]+hoat|kiem[\s_-]+chung|kiem[\s_-]+dinh|hieu[\s_-]+luc"
+    r"|su[\s_-]+dung|dat[\s_-]+chuan"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_NEG_WORD_INSIDE_RE = re.compile(
+    r"(?<![a-z0-9])(?:khong|chua|chang|phi)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NON_CAL_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:plan|implant|guide|surgery|prosthesis|crown|canal|sinus|root)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_NON_CAL_SUBJECT_RE = re.compile(
+    r"(?<![a-z0-9])(?:ke[\s_-]+hoach|tru|mang|phau[\s_-]+thuat|ong[\s_-]+than[\s_-]+kinh|day[\s_-]+xoang|chan[\s_-]+rang)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CAL_WORD_SPAN_RE = re.compile(
+    r"^(?:[\s_-]+(?!calibrat)[a-z0-9']+)*[\s_-]+$",
+    re.IGNORECASE,
+)
+# "until verified" starts a new predicate even without a repeated auxiliary.
+# Plain "and"/"or" can still share the negation in "not performed or verified".
+_F06_EN_NEW_PREDICATE_RE = re.compile(
+    r"(?<![a-z0-9])(?:until|till|and(?:[\s_-]+(?:then|later|subsequently|independently|still|already|now|here|properly|successfully|fully|clinically)){0,2}"
+    r"[\s_-]+(?:is|are|was|were|has|have|had))(?P<after>(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]*)$",
+    re.IGNORECASE,
+)
+_F06_EN_AFFIRM_CALIBRATION_REV_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:verified|applied|performed|confirmed|completed|validated|established"
+    r"|uses?|using|used|with|has|have|had|under|via|through|after)"
+    r"(?:[\s_-]+(?!calibrat)[a-z0-9']+){0,4}[\s_-]+calibration)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:not|never|no|non|without|neither|nor|cannot|lack(?:s|ed|ing)?|absent|missing)"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|would|will|does|do|did)n't"
+    r"|won't"
+    r")(?:[\s_-]+(?:any|a|the|phantom|clinical|clinically|valid|verified|proper|properly|full|fully|been|be|being)){0,3}[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_NEG_WORD_INSIDE_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"no|not|never|non|without|neither|nor|zero|none|absent|missing|lack(?:s|ed|ing)?|cannot"
+    r"|unverified|invalid|inactive|disabled|unvalidated|unavailable|failed|unapplied"
+    r"|(?:is|are|was|were|has|have|had|can|could|must|should|would|will|does|do|did)n't"
+    r"|won't"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_VI_ANY_CALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?P<cal>(?:da[\s_-]+(?:duoc[\s_-]+)?|duoc[\s_-]+)?(?:hieu[\s_-]+chuan|chuan[\s_-]+hoa))(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_CONTRASTIVE_PIVOT_RE = re.compile(
+    r"(?<![a-z0-9])(?:but|however|though|although|whereas|except|tuy[\s_-]+nhien|tuy[\s_-]+vay|ngoai[\s_-]+tru)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_YET_TOKEN_RE = re.compile(r"(?<![a-z0-9])yet(?![a-z0-9])", re.IGNORECASE)
+_F06_NEG_BEFORE_YET_RE = re.compile(
+    r"(?<![a-z0-9])(?:not|never|(?:is|are|was|were|has|have|had|does|do|did)n't)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_VI_CONTRASTIVE_PIVOT_RE = re.compile(
+    r"(?<![a-zà-ỹ0-9])(?:nhưng|nhung|song(?![\s_-]+(?:song|hàm|ham)\b))(?![a-zà-ỹ0-9])",
+    re.IGNORECASE,
+)
+_F06_ANY_CAL_TERM_RE = re.compile(
+    r"(?<![a-z0-9])(?:calibrat(?:ed|es|ing|e|ion)|uncalibrated|non[\s_-]+calibrated|hieu[\s_-]+chuan|chuan[\s_-]+hoa)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_GRAY_VALUE_PHRASE_RE = re.compile(
+    r"(?<![a-z0-9])gr[ae]y[\s-]+values?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_UNCALIBRATED_BEFORE_GRAY_RE = re.compile(
+    r"(?<![a-z0-9])(?:uncalibrated|non[\s-]+calibrated)(?:[\s-]+[a-z0-9]+){0,3}[\s-]+$",
+    re.IGNORECASE,
+)
+_F06_EN_UNCALIBRATED_AFTER_GRAY_RE = re.compile(
+    r"^(?:[\s-]+[a-z0-9]+){0,4}[\s-]+(?:uncalibrated|non[\s-]+calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_NEG_CAL_AFTER_GRAY_RE = re.compile(
+    r"^(?:[\s-]+[a-z0-9]+){0,5}[\s-]+(?P<cal>calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_EN_DOUBLE_NEG_BEFORE_RE = re.compile(
+    r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|cannot|can't|isn't|aren't|wasn't|weren't)"
+    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:not|never)[\s_-]+$",
+    re.IGNORECASE,
+)
+_F06_QUANT_HEAD_FOLDED_RE = re.compile(
+    r"(?<![a-z0-9])(?:" + _F06_VI_DENSITY_HEAD + r"|" + _F06_EN_DENSITY_HEAD + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_NUM_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?![.,]\d)|\d+(?:[.,]\d+)?)(?![a-z0-9])"
+)
+_F06_NON_DENSITY_AFTER_NUM_RE = re.compile(
+    r"^\s*(?:mm[23]?|cm[23]?|deg|°|vnd|d(?![a-z0-9])|%)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_F06_TOOTH_PREFIX_BEFORE_NUM_RE = re.compile(
+    r"(?<![a-z0-9])(?:rang(?:\s+so)?|tooth|fdi|phuong\s+an|lua\s+chon|buoc|phan|muc|option|step|section)\s*[:=#]?\s*$",
+    re.IGNORECASE,
+)
+_F06_AFTER_NUM_TO_HEAD_RE = re.compile(
+    r"^(?:\s*[:=~-]\s*|\s+)"
+    r"(?:(?:la|is|was|are|equals?|bang|cho|cua|doi|ung|voi|theo|don[\s_-]+vi|gia[\s_-]+tri|muc|chi[\s_-]+so"
+    r"|units?|values?|levels?|scores?|of|for|in)\s+){0,4}"
+    r"(?:" + _F06_VI_DENSITY_HEAD + r"|" + _F06_EN_DENSITY_HEAD + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
 _FORBIDDEN_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gray/grey key", re.compile(rf"{_NOT_LETTER_BEFORE}gr[ae]y{_NOT_LETTER_AFTER}|gr[ae]y[_\s-]*value", re.IGNORECASE)),
     ("density key", re.compile(r"density", re.IGNORECASE)),
+    ("ct number/value key", re.compile(r"(?<![a-z])ct[_\s-]*(?:number|value)s?(?![a-z])", re.IGNORECASE)),
+    ("bone attenuation key", re.compile(r"(?:bone|cbct|ct|voxel|x[_\s-]*ray)[_\s-]*attenuation", re.IGNORECASE)),
 )
 
 _AI_ASSESSOR_TOKENS = re.compile(
@@ -438,15 +821,353 @@ _ISO_UTC_RE = re.compile(
 
 
 def _normalize_text(text: str) -> str:
-    """Loại ký tự ẩn (Cf), ánh xạ homoglyph, chuẩn hóa NFKC rồi bỏ dấu tổ hợp dư thừa (Mn).
+    """Loại ký tự ẩn (Cf), phân rã NFD + bỏ dấu tổ hợp TRƯỚC NFKC, ánh xạ homoglyph/gạch ngang/chấm giữa, rồi NFKC + bỏ dấu & Lm.
 
-    Giữ nguyên chữ tiếng Việt hợp lệ đã gom thành NFC (vd 'chủ', 'hướng', 'BS. Ái'),
-    đồng thời chặn bypass kiểu 'H\\u200bU', '\\u041dU', 'H\\u0301U', 'D\\u200b1', 'a\\u200bi'.
+    Quy trình ``NFD -> strip Mn/Mc/Me -> map -> NFKC -> map -> NFD -> strip Mn/Mc/Me/Lm`` chặn trọn vẹn các dấu tổ hợp
+    tự gom thành chữ dựng sẵn (``H\\u0302U``, ``HU\\u0304``, ``G\\u0307V``, ``D\\u03072``) và ký tự bổ trợ ``Lm``
+    (``H\\u02bcU``, ``H\\u02c6U``) mà vẫn giữ nguyên các ký tự bổ trợ phân rã được qua NFKC (``H\\u1d58`` -> ``Hu``)
+    và không khớp nhầm tiếng Việt (``chủ``, ``hướng``, ``thử``, ``như``, ``đủ``, ``3D 1``, ``ID1``).
     """
     no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    mapped = no_cf.translate(_CONFUSABLE_MAP)
-    nfkc = unicodedata.normalize("NFKC", mapped)
-    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Mn")
+    nfd1 = unicodedata.normalize("NFD", no_cf)
+    stripped1 = "".join(ch for ch in nfd1 if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    mapped1 = stripped1.translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped1).translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfd2 = unicodedata.normalize("NFD", nfkc)
+    return "".join(ch for ch in nfd2 if unicodedata.category(ch) not in ("Mn", "Mc", "Me", "Lm"))
+
+
+def _normalize_assessor_text(text: str) -> str:
+    """Chuẩn hóa tên người đánh giá để chặn 'a\\u200bi'/'\\u0430i' mà vẫn giữ nguyên tên bác sĩ tiếng Việt như 'BS. Ái'."""
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    mapped = no_cf.translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped).translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+
+
+def _fold_ascii_for_f06(norm: str) -> str:
+    nfd = unicodedata.normalize("NFD", norm)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me", "Lm"))
+    return no_marks.replace("\u0111", "d").replace("\u0110", "D")
+
+
+def _normalize_preserve_vi_tones(text: str) -> str:
+    """Chuẩn hóa confusable/Cf/Lm/NFKC nhưng giữ thanh điệu tiếng Việt để phân biệt ``nhưng`` vs ``những`` và ``song`` vs ``sống``."""
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Lm"))
+    mapped = no_cf.translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped).translate(_CONFUSABLE_MAP).translate(_DASH_AND_SEP_MAP)
+    return unicodedata.normalize("NFC", nfkc).lower()
+
+
+def _has_contrastive_pivot(raw_text: str, folded: str) -> bool:
+    """Phát hiện liên từ đối lập / ngoại lệ (EN/VI) ở cấp toàn văn bản (trừ ``not yet`` / ``những`` / ``sống hàm``)."""
+    if _F06_EN_CONTRASTIVE_PIVOT_RE.search(folded) is not None:
+        return True
+    for ym in _F06_YET_TOKEN_RE.finditer(folded):
+        before_y = folded[max(0, ym.start() - 16) : ym.start()]
+        if _F06_NEG_BEFORE_YET_RE.search(before_y) is None:
+            return True
+    vi_norm = _normalize_preserve_vi_tones(raw_text)
+    if _F06_VI_CONTRASTIVE_PIVOT_RE.search(vi_norm) is not None:
+        return True
+    return False
+
+
+def _is_vi_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
+    cal_tok = m.group("cal").strip().lower()
+    cal_start = m.start("cal")
+    before_cal = sub[max(0, cal_start - 48) : cal_start]
+    if cal_tok.startswith("da") and not cal_tok.startswith("dax"):
+        return _F06_VI_LOCAL_NEG_BEFORE_DA_CAL_RE.search(before_cal) is not None
+    if _F06_VI_DOUBLE_NEG_BEFORE_CAL_RE.search(before_cal) is not None:
+        return False
+    return _F06_VI_LOCAL_NEG_BEFORE_CAL_RE.search(before_cal) is not None
+
+
+def _is_en_cal_match_negated(sub: str, m: re.Match[str]) -> bool:
+    cal_start = m.start("cal")
+    before_cal = sub[max(0, cal_start - 48) : cal_start]
+    if _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cal) is not None:
+        return False
+    return _F06_EN_LOCAL_NEG_BEFORE_CAL_RE.search(before_cal) is not None
+
+
+_F06_EN_NOT_UNCALIBRATED_RE = re.compile(
+    r"(?<![a-z0-9])(?:not|never|no[\s_-]+longer|isn't|aren't|wasn't|weren't)"
+    r"(?:[\s_-]+(?:be|been|being|yet|ever)){0,2}[\s_-]+(?:uncalibrated|non[\s_-]+calibrated)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _strip_en_no_error_modifiers(text: str) -> str:
+    """Loại cụm phủ định lỗi (``without error``, ``with no errors``, ``zero errors``...)
+    vì chúng phủ định lỗi chứ KHÔNG phủ định khẳng định hiệu chuẩn."""
+    return _F06_EN_NO_ERROR_MODIFIER_RE.sub(" ", text)
+
+
+def _strip_vi_no_error_modifiers(text: str) -> str:
+    """Loại cụm phủ định lỗi tiếng Việt (``khong co loi``, ``khong sai sot``...)."""
+    return _F06_VI_NO_ERROR_MODIFIER_RE.sub(" ", text)
+
+
+def _has_temporal_reversal_calibration_claim(clause: str) -> bool:
+    """Phát hiện khẳng định hiệu chuẩn đảo ngược theo thời gian trên toàn câu TRƯỚC khi tách dấu phẩy
+    (vd ``not calibrated until verified and applied``, ``calibration wasn't active, until verified ...``,
+    ``no calibration was active until verified and applied``, và tiếng Việt ``cho tới khi được hiệu chuẩn /
+    xác minh và áp dụng``).
+    """
+    if _F06_ANY_CAL_TERM_RE.search(clause) is None:
+        return False
+
+    for m_piv in _F06_EN_TEMPORAL_PIVOT_RE.finditer(clause):
+        after = clause[m_piv.end() :]
+        for m_pred in _F06_EN_AFFIRM_PRED_RE.finditer(after):
+            gap_clean = _strip_en_no_error_modifiers(after[: m_pred.start()])
+            gap_clean = re.sub(r"^\s*,\s*(?:,\s*)*", " ", gap_clean)
+            if "," in gap_clean:
+                break
+            if len(re.findall(r"[a-z0-9']+", gap_clean)) > 7:
+                break
+            if _F06_EN_NON_CAL_SUBJECT_RE.search(gap_clean) is not None:
+                continue
+            if _F06_EN_NEG_WORD_INSIDE_RE.search(gap_clean) is None:
+                return True
+
+    for m_piv in _F06_VI_TEMPORAL_PIVOT_RE.finditer(clause):
+        after = clause[m_piv.end() :]
+        for m_pred in _F06_VI_AFFIRM_PRED_RE.finditer(after):
+            gap_clean = _strip_vi_no_error_modifiers(after[: m_pred.start()])
+            gap_clean = re.sub(r"^\s*,\s*(?:,\s*)*", " ", gap_clean)
+            if "," in gap_clean:
+                break
+            if len(re.findall(r"[a-z0-9']+", gap_clean)) > 7:
+                break
+            if _F06_VI_NON_CAL_SUBJECT_RE.search(gap_clean) is not None:
+                continue
+            if _F06_VI_NEG_WORD_INSIDE_RE.search(gap_clean) is None:
+                return True
+
+    return False
+
+
+def _has_unnegated_en_calibration_fwd(cal_sub: str) -> bool:
+    """Đánh giá phủ định riêng theo từng vị ngữ sau ``calibration`` trong ``cal_sub``.
+
+    Tránh khớp tham lam xuyên qua vị ngữ khẳng định đầu (vd ``completed`` / ``verified``)
+    tới vị ngữ sau rồi đếm nhầm ``without error`` / ``with no errors`` thành phủ định hiệu chuẩn.
+    """
+    cal_matches = list(_F06_EN_CALIBRATION_NOUN_RE.finditer(cal_sub))
+    for idx, m_cal in enumerate(cal_matches):
+        cal_start = m_cal.start("cal")
+        cal_end = m_cal.end("cal")
+        before_clean = _strip_en_no_error_modifiers(cal_sub[max(0, cal_start - 48) : cal_start])
+        has_double_neg_before = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_clean) is not None
+        has_single_neg_before = (
+            not has_double_neg_before
+            and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_clean) is not None
+        )
+
+        next_cal_start = cal_matches[idx + 1].start("cal") if idx + 1 < len(cal_matches) else len(cal_sub)
+        tail = cal_sub[cal_end:next_cal_start]
+
+        if _F06_EN_CALIBRATION_SHORTHAND_RE.match(tail) is not None:
+            if not has_single_neg_before:
+                return True
+            continue
+
+        preds = list(_F06_EN_AFFIRM_PRED_RE.finditer(tail))
+        if not preds:
+            continue
+
+        first_pred = preds[0]
+        span_0 = tail[: first_pred.start()]
+        if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(span_0) is None:
+            continue
+        span_0_clean = _strip_en_no_error_modifiers(span_0)
+        if len(re.findall(r"[a-z0-9']+", span_0_clean)) > 7:
+            continue
+        restart = _F06_EN_NEW_PREDICATE_RE.search(span_0_clean)
+        if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+            return True
+        neg_0 = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(span_0_clean))
+        first_is_single_negated = (
+            (neg_0 == 1 and not has_single_neg_before and not has_double_neg_before)
+            or (neg_0 == 0 and has_single_neg_before)
+        )
+        if not first_is_single_negated:
+            return True
+
+        prev_end = first_pred.end()
+        for next_pred in preds[1:]:
+            between = tail[prev_end : next_pred.start()]
+            prev_end = next_pred.end()
+            if _F06_EN_CAL_WORD_SPAN_RE.fullmatch(between) is None:
+                break
+            between_clean = _strip_en_no_error_modifiers(between)
+            if len(re.findall(r"[a-z0-9']+", between_clean)) > 7:
+                break
+            restart = _F06_EN_NEW_PREDICATE_RE.search(between_clean)
+            if restart and not _F06_EN_NEG_WORD_INSIDE_RE.search(restart.group("after")):
+                return True
+    return False
+
+
+def _has_unnegated_calibration_claim(folded: str) -> bool:
+    """Kiểm tra toàn văn bản (xuyên mọi ranh giới câu/mệnh đề, ``but``/``however``/``yet``/``except``/``nhưng``/``tuy nhiên``/``.``/``;``)
+    xem có bất kỳ khẳng định hiệu chuẩn nào không bị phủ định cục bộ hay không (fail-closed cho F06).
+    """
+    for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
+        if not clause.strip():
+            continue
+        if _has_temporal_reversal_calibration_claim(clause):
+            return True
+        for cal_sub in _F06_CAL_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not cal_sub.strip():
+                continue
+            if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+                return True
+            for m_vi in _F06_VI_ANY_CALIBRATED_RE.finditer(cal_sub):
+                if not _is_vi_cal_match_negated(cal_sub, m_vi):
+                    return True
+            for m_en in _F06_EN_ANY_CALIBRATED_RE.finditer(cal_sub):
+                if not _is_en_cal_match_negated(cal_sub, m_en):
+                    return True
+            if _has_unnegated_en_calibration_fwd(cal_sub):
+                return True
+            for m_cr in _F06_EN_AFFIRM_CALIBRATION_REV_RE.finditer(cal_sub):
+                cal_cr_clean = _strip_en_no_error_modifiers(m_cr.group("cal"))
+                neg_inside_r = len(_F06_EN_NEG_WORD_INSIDE_RE.findall(cal_cr_clean))
+                before_cr_clean = _strip_en_no_error_modifiers(
+                    cal_sub[max(0, m_cr.start("cal") - 48) : m_cr.start("cal")]
+                )
+                has_double_neg_before_r = _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cr_clean) is not None
+                has_single_neg_before_r = (
+                    not has_double_neg_before_r
+                    and _F06_EN_LOCAL_NEG_BEFORE_CALIBRATION_RE.search(before_cr_clean) is not None
+                )
+                is_single_negated_r = (
+                    (neg_inside_r == 1 and not has_single_neg_before_r and not has_double_neg_before_r)
+                    or (neg_inside_r == 0 and has_single_neg_before_r)
+                )
+                if not is_single_negated_r:
+                    return True
+    return False
+
+
+def _is_gray_value_explicit_non_cal_disclaimer(
+    cal_sub: str,
+    gm: re.Match[str],
+    *,
+    full_folded: str | None = None,
+    full_has_contrastive: bool = False,
+) -> bool:
+    """Chỉ miễn trừ cụm ``gray/grey value(s)`` khi đi kèm tuyên bố phủ định hiệu chuẩn tường minh
+    trực tiếp trong cùng vế câu (vd ``CBCT gray values are not calibrated`` / ``uncalibrated CBCT gray values``)
+    VÀ toàn bộ văn bản không chứa liên từ đối lập (``but``/``however``/``yet``/``though``/``although``/``whereas``/
+    ``except``/``nhưng``/``tuy nhiên``/``ngoại trừ``/``song``) hay bất kỳ khẳng định hiệu chuẩn nào.
+    Mọi nhắc rời (``gray value``), khẳng định hiệu chuẩn, phủ định kép hoặc có giá trị số đều bị chặn."""
+    if full_has_contrastive:
+        return False
+    if full_folded is not None and _has_unnegated_calibration_claim(full_folded):
+        return False
+    if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+        return False
+    after_gm = cal_sub[gm.end() :]
+    m_after_cal = _F06_EN_NEG_CAL_AFTER_GRAY_RE.match(after_gm)
+    if m_after_cal is not None:
+        between = after_gm[: m_after_cal.start("cal")]
+        cal_abs_start = gm.end() + m_after_cal.start("cal")
+        before_cal = cal_sub[max(0, cal_abs_start - 48) : cal_abs_start]
+        if (
+            _F06_EN_DOUBLE_NEG_BEFORE_RE.search(before_cal) is None
+            and _F06_EN_LOCAL_NEG_BEFORE_CAL_RE.search(between) is not None
+        ):
+            return True
+    before_gm = cal_sub[: gm.start()]
+    if _F06_EN_UNCALIBRATED_BEFORE_GRAY_RE.search(before_gm) is not None:
+        return True
+    if _F06_EN_UNCALIBRATED_AFTER_GRAY_RE.match(after_gm) is not None:
+        return True
+    return False
+
+
+def _check_folded_quantitative_clauses(
+    folded: str,
+    *,
+    path: str,
+    has_contrastive: bool = False,
+) -> None:
+    """Kiểm tra cấu trúc theo mệnh đề cho tuyên bố mật độ/độ xám định lượng và hiệu chuẩn (VI & EN)."""
+    has_any_density_head = _F06_QUANT_HEAD_FOLDED_RE.search(folded) is not None
+    doc_has_unnegated_cal = _has_unnegated_calibration_claim(folded)
+    if has_any_density_head and doc_has_unnegated_cal:
+        raise BoneQualityError(
+            f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+        )
+    if has_any_density_head and has_contrastive and _F06_ANY_CAL_TERM_RE.search(folded) is not None:
+        raise BoneQualityError(
+            f"Cấm chỉ số định lượng (contrastive calibration override) tại {path}: phát hiện vi phạm F06"
+        )
+    for clause in _F06_CLAUSE_SPLIT_RE.split(folded):
+        if not clause.strip():
+            continue
+        for cal_sub in _F06_CAL_SUBCLAUSE_SPLIT_RE.split(clause):
+            if not cal_sub.strip():
+                continue
+            for rx_vi in (_F06_VI_CALIBRATED_FWD_RE, _F06_VI_CALIBRATED_REV_RE):
+                for m_vi in rx_vi.finditer(cal_sub):
+                    if not _is_vi_cal_match_negated(cal_sub, m_vi):
+                        raise BoneQualityError(
+                            f"Cấm chỉ số định lượng (mật độ/độ xám đã hiệu chuẩn) tại {path}: phát hiện vi phạm F06"
+                        )
+            for rx_en in (_F06_EN_CALIBRATED_FWD_RE, _F06_EN_CALIBRATED_REV_RE):
+                for m_en in rx_en.finditer(cal_sub):
+                    if not _is_en_cal_match_negated(cal_sub, m_en):
+                        raise BoneQualityError(
+                            f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+                        )
+            if _F06_EN_NOT_UNCALIBRATED_RE.search(cal_sub) is not None:
+                raise BoneQualityError(
+                    f"Cấm chỉ số định lượng (calibrated density/gray value) tại {path}: phát hiện vi phạm F06"
+                )
+            for gm in _F06_GRAY_VALUE_PHRASE_RE.finditer(cal_sub):
+                if not _is_gray_value_explicit_non_cal_disclaimer(
+                    cal_sub,
+                    gm,
+                    full_folded=folded,
+                    full_has_contrastive=has_contrastive,
+                ):
+                    raise BoneQualityError(
+                        f"Cấm chỉ số định lượng (gray/grey value) tại {path}: phát hiện vi phạm F06"
+                    )
+
+        for nm_rev in _F06_NUM_TOKEN_RE.finditer(clause):
+            before_num = clause[: nm_rev.start()]
+            after_num_rev = clause[nm_rev.end() :]
+            if _F06_TOOTH_PREFIX_BEFORE_NUM_RE.search(before_num) is not None:
+                continue
+            if _F06_NON_DENSITY_AFTER_NUM_RE.search(after_num_rev) is not None:
+                continue
+            if _F06_AFTER_NUM_TO_HEAD_RE.search(after_num_rev) is not None:
+                raise BoneQualityError(
+                    f"Cấm chỉ số định lượng (mật độ/độ xám định lượng số) tại {path}: phát hiện vi phạm F06"
+                )
+
+        for hm in _F06_QUANT_HEAD_FOLDED_RE.finditer(clause):
+            tail = clause[hm.end() :]
+            for nm in _F06_NUM_TOKEN_RE.finditer(tail):
+                between = tail[: nm.start()]
+                words_between = re.findall(r"[a-z0-9]+", between.lower())
+                if len(words_between) > 16:
+                    break
+                after_num = tail[nm.end() :]
+                if _F06_NON_DENSITY_AFTER_NUM_RE.search(after_num) is not None:
+                    continue
+                if _F06_TOOTH_PREFIX_BEFORE_NUM_RE.search(between) is not None:
+                    continue
+                raise BoneQualityError(
+                    f"Cấm chỉ số định lượng (mật độ/độ xám định lượng số) tại {path}: phát hiện vi phạm F06"
+                )
 
 
 def _check_string_for_quantitative(text: str, *, path: str) -> None:
@@ -455,8 +1176,24 @@ def _check_string_for_quantitative(text: str, *, path: str) -> None:
         m = pattern.search(norm)
         if m is not None:
             raise BoneQualityError(
-                f"Cấm chỉ số định lượng ({label}) tại {path}: phát hiện {m.group(0)!r}"
+                f"Cấm chỉ số định lượng ({label}) tại {path}: phát hiện vi phạm F06"
             )
+    folded = _fold_ascii_for_f06(norm)
+    for label, pattern in _QUANTITATIVE_FOLDED_VI_PATTERNS:
+        if pattern.search(folded) is not None:
+            raise BoneQualityError(
+                f"Cấm chỉ số định lượng ({label}) tại {path}: phát hiện vi phạm F06"
+            )
+    _check_folded_quantitative_clauses(
+        folded,
+        path=path,
+        has_contrastive=_has_contrastive_pivot(text, folded),
+    )
+    stripped = _F06_STRIP_NON_ALNUM_RE.sub("", folded.lower())
+    if _F06_STRIPPED_UNAMBIGUOUS_RE.search(stripped) is not None:
+        raise BoneQualityError(
+            f"Cấm chỉ số định lượng (Hounsfield/Misch/Lekholm-Zarb) tại {path}: phát hiện vi phạm F06"
+        )
 
 
 def _check_key_for_quantitative(key: str, *, path: str) -> None:
@@ -515,12 +1252,12 @@ def _validate_choice(value: object, allowed: tuple[str, ...], field_name: str) -
 def _validate_assessor(assessor: object) -> str:
     if not isinstance(assessor, str) or not assessor.strip():
         raise BoneQualityError("assessor phải là tên/mã bác sĩ không rỗng")
-    cleaned = _normalize_text(assessor).strip()
+    cleaned = _normalize_assessor_text(assessor).strip()
     if _AI_ASSESSOR_TOKENS.search(cleaned) or cleaned.lower().startswith("agent"):
         raise BoneQualityError(
             f"AI/agent không được phép đứng tên người đánh giá xương: {assessor!r}"
         )
-    _check_string_for_quantitative(cleaned, path="assessor")
+    _check_string_for_quantitative(assessor, path="assessor")
     return assessor
 
 
@@ -660,7 +1397,18 @@ VALID_CALIBRATION_INTENSITY_UNITS: frozenset[str] = frozenset({
 })
 
 CBCT_VENDOR_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
-    "planmeca": ("planmeca", "promax", "viso"),
+    "planmeca": (
+        "planmeca",
+        "promax",
+        "romexis",
+        "viso",
+        "visog1",
+        "visog3",
+        "visog5",
+        "visog7",
+        "viso3d",
+        "visocbct",
+    ),
     "carestream": (
         "carestream",
         "kodak",
@@ -675,10 +1423,47 @@ CBCT_VENDOR_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "cs9300",
         "cs9600",
     ),
-    "newtom": ("newtom", "qr s.r.l", "qr srl", "cefla"),
+    "newtom": ("newtom", "qr s.r.l", "qr srl", "cefla", "vgievo"),
     "morita": ("morita", "accuitomo", "veraview"),
-    "vatech": ("vatech", "pax-i", "paxi", "green ct", "green x"),
-    "icat": ("i-cat", "icat", "imaging sciences", "kavo", "dexis", "gendex"),
+    "vatech": (
+        "vatech",
+        "pax-i",
+        "paxi",
+        "paxi3d",
+        "paxiplus",
+        "paxinsight",
+        "paxflex",
+        "paxduo",
+        "paxprimo",
+        "paxuni",
+        "paxreve",
+        "paxzenith",
+        "paxsmart",
+        "pax3d",
+        "ez3d",
+        "green ct",
+        "green x",
+    ),
+    "icat": (
+        "i-cat",
+        "icat",
+        "icatflx",
+        "icatnext",
+        "icat1719",
+        "icatvision",
+        "icatclassic",
+        "icatprecise",
+        "icatmv",
+        "icat3d",
+        "icatcbct",
+        "icatcone",
+        "imaging sciences",
+        "kavo",
+        "dexis",
+        "gendex",
+        "orthopantomograph",
+        "op3d",
+    ),
     "cbct_other": (
         "cbct",
         "cone beam",
@@ -689,9 +1474,12 @@ CBCT_VENDOR_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "dentsply",
         "galileos",
         "orthophos",
+        "axeos",
         "acteon",
         "instrumentarium",
         "soredex",
+        "cranex",
+        "scanora",
         "myray",
         "owandy",
         "rayscan",
@@ -699,6 +1487,14 @@ CBCT_VENDOR_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType({
         "largev",
         "woodpecker",
         "eighteeth",
+        "genoray",
+        "papaya3d",
+        "hdxwill",
+        "dentri",
+        "xmindtrium",
+        "xmindprime",
+        "hyperionx5",
+        "hyperionx9",
     ),
 })
 
@@ -731,6 +1527,7 @@ ALLOWED_CALIBRATION_REASON_CODES: frozenset[str] = frozenset({
     "CBCT_VENDOR_UNCALIBRATED",
     "MISSING_OR_NON_HU_RESCALE_TYPE",
     "NON_ASCII_MANUFACTURER_UNVERIFIED",
+    "UNVERIFIED_CT_DEVICE",
 })
 
 # Bảng homoglyph riêng cho chuẩn hóa tên hãng/modality DICOM (Turkish/Cyrillic/Greek/extended Latin)
@@ -792,13 +1589,25 @@ _VENDOR_CONFUSABLE_MAP_ALT = str.maketrans({
 })
 _VENDOR_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
-# Token ngắn cần ranh giới từ để tránh khớp nhầm chuỗi CT y khoa (vd 'Application' != 'i-CAT')
+# Token ngắn cần ranh giới từ để tránh khớp nhầm chuỗi CT y khoa (vd 'Application' != 'i-CAT'),
+# đồng thời nhận diện đúng biến thể model viết liền không dấu ngăn (vd 'i-CATFLX', 'iCATFLX', 'VISOG7', 'OP3D').
 _BOUNDARY_VENDOR_PATTERNS: Mapping[str, tuple[re.Pattern[str], ...]] = MappingProxyType({
-    "planmeca": (re.compile(r"(?:^|[^a-z])v[^a-z0-9]*i[^a-z0-9]*s[^a-z0-9]*o(?:$|[^a-z])"),),
-    "vatech": (re.compile(r"(?:^|[^a-z])p[^a-z0-9]*a[^a-z0-9]*x[^a-z0-9]*i(?:$|[^a-z])"),),
-    "icat": (re.compile(r"(?:^|[^a-z])i[^a-z0-9]*c[^a-z0-9]*a[^a-z0-9]*t(?:$|[^a-z])"),),
+    "planmeca": (
+        re.compile(r"(?:^|[^a-z])v[^a-z0-9]*i[^a-z0-9]*s[^a-z0-9]*o(?:$|[^a-z]|g[0-9]|3d|cbct)"),
+    ),
+    "vatech": (
+        re.compile(
+            r"(?:^|[^a-z])p[^a-z0-9]*a[^a-z0-9]*x(?:$|[^a-z]|[^a-z0-9]*i(?:$|[^a-z]|3d|plus|insight|flex|duo|primo|uni|reve|smart|zenith)|3d|flex|duo|primo|uni|reve|smart|zenith)"
+        ),
+    ),
+    "icat": (
+        re.compile(
+            r"(?:^|[^a-z])i(?:[^a-z0-9]+c[^a-z0-9]*a[^a-z0-9]*t|[^a-z0-9]*c[^a-z0-9]*a[^a-z0-9]*t(?:$|[^a-z]|flx|next|vision|classic|precise|3d|cbct|cone|mv|1719|v\d))"
+        ),
+        re.compile(r"(?:^|[^a-z])o[^a-z0-9]*p[^a-z0-9]*3[^a-z0-9]*d"),
+    ),
 })
-_BOUNDARY_HANDLED_TOKENS: frozenset[str] = frozenset({"viso", "pax-i", "paxi", "i-cat", "icat"})
+_BOUNDARY_HANDLED_TOKENS: frozenset[str] = frozenset({"viso", "pax-i", "paxi", "i-cat", "icat", "op3d"})
 _COMPACT_VENDOR_TOKENS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     family: tuple(
         dict.fromkeys(
@@ -809,6 +1618,68 @@ _COMPACT_VENDOR_TOKENS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     )
     for family, tokens in CBCT_VENDOR_ALIASES.items()
 })
+
+# Danh sách hãng & dòng máy CT y khoa truyền thống (fan-beam / helical) đã được nhận diện dương tính.
+# Chỉ dùng khi Modality == 'CT' ASCII thuần và KHÔNG khớp bất kỳ dấu hiệu CBCT nha khoa nào.
+_CONVENTIONAL_CT_COMPACT_TOKENS: tuple[str, ...] = (
+    "siemens",
+    "somatom",
+    "naeotom",
+    "gemedical",
+    "gehealthcare",
+    "generalelectric",
+    "lightspeed",
+    "brightspeed",
+    "optima",
+    "discovery",
+    "revolution",
+    "philips",
+    "brilliance",
+    "ingenuity",
+    "iqon",
+    "incisive",
+    "mx8000",
+    "canon",
+    "toshiba",
+    "aquilion",
+    "asteion",
+    "alexion",
+    "activion",
+    "hitachi",
+    "scenaria",
+    "supria",
+    "fujifilm",
+    "neusoft",
+    "neuviz",
+    "unitedimaging",
+    "shimadzu",
+    "picker",
+    "marconi",
+    "elscint",
+    "neurologica",
+    "bodytom",
+    "ceretom",
+)
+_CONVENTIONAL_CT_BOUNDARY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|[^a-z])ge(?:$|[^a-z])"),
+    re.compile(r"(?:^|[^a-z])uct[\s_-]*\d"),
+)
+
+
+def _is_verified_conventional_ct_device(manufacturer: str | None) -> bool:
+    """Trả True chỉ khi có bằng chứng dương tính về hãng/model CT y khoa truyền thống (ASCII, không phải CBCT)."""
+    if manufacturer is None or not manufacturer.strip() or not manufacturer.isascii():
+        return False
+    if detect_cbct_vendor_family(manufacturer) != "unknown":
+        return False
+    if _is_cbct_modality_text(manufacturer):
+        return False
+    for clean, compact in _normalize_vendor_variants(manufacturer):
+        if any(tok in compact for tok in _CONVENTIONAL_CT_COMPACT_TOKENS):
+            return True
+        if any(pat.search(clean) is not None for pat in _CONVENTIONAL_CT_BOUNDARY_PATTERNS):
+            return True
+    return False
 
 
 def _normalize_vendor_variants(text: str) -> tuple[tuple[str, str], ...]:
@@ -976,7 +1847,11 @@ def _validate_calibration_provenance(provenance: CalibrationProvenance) -> tuple
                     f"Vi phạm F06: vendor_family={vfam!r} bắt buộc reason_code='CBCT_VENDOR_UNCALIBRATED'"
                 )
         else:
-            if reason not in ("MISSING_OR_NON_HU_RESCALE_TYPE", "NON_ASCII_MANUFACTURER_UNVERIFIED"):
+            if reason not in (
+                "MISSING_OR_NON_HU_RESCALE_TYPE",
+                "NON_ASCII_MANUFACTURER_UNVERIFIED",
+                "UNVERIFIED_CT_DEVICE",
+            ):
                 raise BoneQualityError(
                     f"Vi phạm F06: CT GV_uncalibrated không khớp reason_code={reason!r}"
                 )
@@ -1168,7 +2043,24 @@ def classify_intensity_calibration(
             disclaimer_label=GRAY_VALUE_LABEL,
         )
 
-    if is_exact_hu:
+    if not is_exact_hu and not pcal:
+        return CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_GV_UNCALIBRATED,
+            allows_misch_hu_classification=False,
+            requires_cbct_gv_disclaimer=True,
+            modality=modality_enum,
+            rescale_type=rt_enum,
+            phantom_calibrated=False,
+            vendor_family=vendor_family,
+            is_cbct_device=False,
+            rescale_slope=slope,
+            rescale_intercept=intercept,
+            reason_code="MISSING_OR_NON_HU_RESCALE_TYPE",
+            disclaimer_label=GRAY_VALUE_LABEL,
+        )
+
+    is_verified_ct = _is_verified_conventional_ct_device(raw_mfr)
+    if is_exact_hu and is_verified_ct:
         return CalibrationProvenance(
             intensity_unit=INTENSITY_UNIT_HU_CALIBRATED_CT,
             allows_misch_hu_classification=True,
@@ -1211,7 +2103,7 @@ def classify_intensity_calibration(
         is_cbct_device=False,
         rescale_slope=slope,
         rescale_intercept=intercept,
-        reason_code="MISSING_OR_NON_HU_RESCALE_TYPE",
+        reason_code="UNVERIFIED_CT_DEVICE",
         disclaimer_label=GRAY_VALUE_LABEL,
     )
 

@@ -1029,9 +1029,9 @@ def test_audit_v2161_p1_1_draft_pdf_str_subclass_non_str_and_phi_key_zero_echo(t
         )
     assert not sneaky_pdf.exists()
 
-    # PHI dict key containing F06 suffix MUST NOT echo raw PHI key in WorkflowGateError
+    # Mixed PHI+F06 dict key MUST fail closed (early ReportPDFError PHI gate or WorkflowGateError) with zero echo
     phi_key_pdf = tmp_path / "phi_key.pdf"
-    with pytest.raises(WorkflowGateError) as exc_key:
+    with pytest.raises((WorkflowGateError, ReportPDFError)) as exc_key:
         shell_logic._render_draft_pdf(
             [{"title": "T", "notes": [], "items": [], "PatientName_Nguyen_Van_A_density": 1}],
             "SYNTH-1",
@@ -1040,6 +1040,19 @@ def test_audit_v2161_p1_1_draft_pdf_str_subclass_non_str_and_phi_key_zero_echo(t
     assert "PatientName" not in str(exc_key.value)
     assert "Nguyen_Van_A" not in str(exc_key.value)
     assert not phi_key_pdf.exists()
+
+    # Pure non-PHI F06 dict key MUST strictly raise WorkflowGateError with zero echo and zero PDFs
+    f06_key_pdf = tmp_path / "f06_key.pdf"
+    with pytest.raises(WorkflowGateError) as exc_f06_key:
+        shell_logic._render_draft_pdf(
+            [{"title": "T", "notes": [], "items": [], "Site46_Misch_D2_density": 1}],
+            "SYNTH-1",
+            f06_key_pdf,
+        )
+    assert "Site46_Misch_D2_density" not in str(exc_f06_key.value)
+    assert "Site46" not in str(exc_f06_key.value)
+    assert "Misch_D2" not in str(exc_f06_key.value)
+    assert not f06_key_pdf.exists()
 
     # _reject_phi_in_sections executes BEFORE reject_quantitative_density
     phi_first_pdf = tmp_path / "phi_first.pdf"
