@@ -38,12 +38,19 @@ from ivn.multi_implant import (
     MultiImplantParallelismReport,
     evaluate_multi_implant_parallelism_and_crestal_spacing,
 )
-from slicer.ImplantVN.ImplantVNLib.logic.guide_window_step import (
+import sys
+from pathlib import Path
+
+_SLICER_MOD_DIR = str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN")
+if _SLICER_MOD_DIR not in sys.path:
+    sys.path.insert(0, _SLICER_MOD_DIR)
+
+from ImplantVNLib.logic.guide_window_step import (
     GuideWindowStepError,
     guide_seating_stability_diagnostics,
 )
-from slicer.ImplantVN.ImplantVNLib.logic.prosthetic_step import prosthetic_contact_and_channel_qc
-from slicer.ImplantVN.ImplantVNLib.logic.real_plan import multi_implant_parallelism_summary
+from ImplantVNLib.logic.prosthetic_step import prosthetic_contact_and_channel_qc
+from ImplantVNLib.logic.real_plan import multi_implant_parallelism_summary
 
 
 def make_box(low: Tuple[float, float, float], high: Tuple[float, float, float]) -> Tuple[np.ndarray, np.ndarray]:
