@@ -20,7 +20,7 @@ if str(_SLICER_LIB) not in sys.path:
     sys.path.insert(0, str(_SLICER_LIB))
 
 from ivn.case_store import _CASE_ID_MATCH_TAGS, _FORBIDDEN_IDENTIFIER_TAGS
-from ivn.review import ReviewGraph
+from ivn.review import Artifact, ReviewGraph
 from ivn.socket_engagement_qc import (
     ImmediateSocketEngagementQC,
     SOCKET_ENGAGEMENT_FAILURE_REASONS,
@@ -1676,3 +1676,337 @@ def test_r4_p1_1r_prime_opus55_dot_eq_ipa_phonetic_small_capital_f06_blocked() -
         assert _make_standard_spec(site_id=label).site_id == label
         diag = immediate_socket_engagement_diagnostics(None, case_tag=label)
         assert diag["case_tag"] == label and diag["phi_free"] is True
+
+
+# --------------------------------------------------------------------------- 10. AUDIT-V2111R3 R5 Regression Tests (P1-1R3, P1-2R3, P1-3R3)
+
+
+def test_r5_p1_1r3_all_f06_huraw_vn_grey_ascii_op_unicode_extended_latin_blocked_and_clean_pass() -> None:
+    """Close AUDIT-V2111R3 P1-1R3: HUraw/GVraw, VN grey/bone-type, ASCII ops, Unicode symbols/ext-Latin & PHI blocked 0-echo; 38+ clean labels pass."""
+    r5_blocked = (
+        # 18/18 HUraw/GVraw & uppercase-acronym compounds + lowercase/calc variants
+        "HUraw",
+        "GVraw",
+        "SITE_HUraw",
+        "SITE_GVraw",
+        "850HUraw",
+        "850GVraw",
+        "HUraw850",
+        "GVraw850",
+        "HUdata",
+        "GVdata",
+        "HUest",
+        "GVest",
+        "HUmap",
+        "GVmap",
+        "HUgrid",
+        "GVgrid",
+        "HUstats",
+        "GVstats",
+        "HUcalc",
+        "GVcalc",
+        "huraw",
+        "gvraw",
+        "SITEHUraw",
+        "H+Uraw",
+        # 5 Vietnamese CBCT gray-value & unaccented bone-type phrases + siblings
+        "m\u1ee9c x\u00e1m",
+        "thang x\u00e1m",
+        "thang_xam",
+        "xam+850",
+        "loai_xuong_2",
+        "m\u1ee9c_x\u00e1m",
+        "muc+xam",
+        "ch\u1ec9 s\u1ed1 x\u00e1m",
+        "loai_xuong_IV",
+        "loai+xuong+II",
+        "xuong_loai_III",
+        "850+xam",
+        # ASCII operator spoofs
+        "H+U",
+        "H~U",
+        "H*U",
+        "H,U",
+        "G+V_850",
+        "D+2",
+        "D~2",
+        "H!U",
+        "H#U",
+        "H%U",
+        "H&U",
+        "H?U",
+        "D*2",
+        "D,2",
+        # Unicode dot/operator/slash symbols
+        "H\u2218U",
+        "H\u2236U",
+        "H\u25cfU",
+        "H\u25e6U",
+        "H\u3002U",
+        "H\u2215U",
+        "H\u2044U",
+        "H\u2248U",
+        "D\u22182",
+        "D\u25cf2",
+        "G\u2218V_850",
+        # Enclosed symbols (category So)
+        "\U0001f157\U0001f164_850",
+        # Non-Vietnamese extended-Latin lookalikes
+        "\u0126U_850",
+        "\u00d02",
+        "\u01892",
+        "\u018a2",
+        "\u2c67U_850",
+        "\ua7aaU_850",
+        "\u01412",
+        "\u00d82",
+        # Fullwidth / superscript / ligature / Unicode dash rejected by strict allowlist
+        "\uff29\uff2d\uff30-46",
+        "IMP-\u00b2",
+        "\ufb01le_1",
+        "IMP\u201046",
+        "IMP\u201346",
+        # Canonical ivn.phi_f06_guard PHI/person-name/DICOM-PN/geometry-key protections
+        "Nguyen Van A",
+        "Tr\u1ea7n Th\u1ecb B\u00ecnh",
+        "Smith, John",
+        "Nguyen^Van^A",
+        "D   O   B",
+        "+84 912 345 678",
+        "123-45-6789",
+        "image_position_patient_mm",
+        "image_orientation_patient",
+        "QUAD1_HU",
+        "QUAD1_HUraw",
+        "QUAD1_PatientName",
+        "QUAD1_D2",
+        "SITED2",
+        "FOOBARD2",
+    )
+    for payload in r5_blocked:
+        with pytest.raises(SocketEngagementError) as e1:
+            _make_standard_spec(site_id=payload)
+        assert payload not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(SocketEngagementStepError) as e2:
+            immediate_socket_engagement_diagnostics(None, case_tag=payload)
+        assert payload not in str(e2.value) and e2.value.__cause__ is None
+
+    # All 38+ clean Vietnamese & clinical labels MUST PASS end-to-end with 0 mutation
+    bone, void, origin, spacing, direction = _make_analytical_socket_phantom()
+    thr = _make_standard_thresholds()
+    clean_38_plus = (
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "H\u00e0m tr\u00ean: r\u0103ng 11",
+        "H\u00e0m d\u01b0\u1edbi",
+        "H\u00e0m tr\u00ean",
+        "R\u0103ng_46",
+        "Ra\u0306ng_46",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "adobe",
+        "v\u00f9ng b\u00ean:1",
+        "nguy\u00ean nh\u00e2n:1",
+        "t\u00ean:46",
+        "\u0111\u01a1n:46",
+        "IMP-46",
+        "QUAD_1",
+        "QUAD1",
+        "QUAD-1",
+        "ID_1",
+        "CAD2",
+        "MOD1",
+        "END4",
+        "GUIDED2",
+        "mand_1",
+        "Site-11.A",
+        "BUILD_1",
+        "GRID_3",
+        "FIELD_1",
+        "SEED_2",
+        "IMP-36",
+        "site_46",
+        "case_A",
+        "real_lower",
+        "real_upper",
+        "socket_11",
+        "implant-21",
+        "Q2-site",
+        "thu_nghiem_2",
+        "Lower-36",
+        "ARCH-U1",
+        "SITE_ID_4",
+        "record",
+        "coord",
+        "accord",
+        "3D",
+    )
+    for label in clean_38_plus:
+        spec_ok = _make_standard_spec(site_id=label)
+        assert spec_ok.site_id == label
+        diag_ok = immediate_socket_engagement_diagnostics(None, case_tag=label)
+        assert diag_ok["case_tag"] == label and diag_ok["phi_free"] is True
+
+    # End-to-end certified PASS check on representative Vietnamese & technical labels
+    for e2e_label in ("H\u00e0m d\u01b0\u1edbi: r\u0103ng 46", "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh", "QUAD1", "GUIDED2"):
+        qc_ok = evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, _make_standard_spec(site_id=e2e_label),
+            thresholds=thr, bone_geometry_certified=True,
+        )
+        diag_e2e = immediate_socket_engagement_diagnostics(qc_ok, case_tag=e2e_label)
+        assert diag_e2e["overall_status"] == "PASS"
+        assert diag_e2e["phi_free"] is True
+        assert diag_e2e["case_tag"] == e2e_label
+        assert diag_e2e["sites"][0]["site_id"] == e2e_label
+
+
+def test_r5_p1_2r3_dicom_numeric_tags_all_groups_blocked_zero_echo() -> None:
+    """Close AUDIT-V2111R3 P1-2R3: 8-hex DICOM numeric tags across groups 0008..0040 blocked 0-echo in BOTH modules."""
+    dicom_numeric_payloads = (
+        "(0010,0010)",
+        "0010,0010",
+        "00100010",
+        "0010_0010",
+        "0010-0010",
+        "0010:0010",
+        "0010/0010",
+        "0010|0010",
+        "0010,0020",
+        "00100020",
+        "0010,0030",
+        "0010,0040",
+        "0008,0020",
+        "00080020",
+        "0008,0050",
+        "0008,0080",
+        "0008,0090",
+        "0008,0018",
+        "0020,0010",
+        "0020,000D",
+        "0020,000E",
+        "TAG_00100010",
+        "DICOM_0010_0010",
+        "00100010=Nguyen",
+        "TAG0020000D",
+        # Remaining required DICOM identifier/acquisition/visit/workflow groups: 0012, 0018, 0032, 0038, 0040
+        "(0012,0010)",
+        "00120010",
+        "0012-0020",
+        "(0018,1000)",
+        "00181000",
+        "0018:1000",
+        "0018/1000",
+        "0018-1000",
+        "(0032,1032)",
+        "00321032",
+        "(0038,0010)",
+        "00380010",
+        "(0040,0244)",
+        "00400244",
+        "0040:0244",
+        "0040/0244",
+        "0040-0244",
+    )
+    for payload in dicom_numeric_payloads:
+        with pytest.raises(SocketEngagementError) as e1:
+            _make_standard_spec(site_id=payload)
+        assert payload not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(SocketEngagementStepError) as e2:
+            immediate_socket_engagement_diagnostics(None, case_tag=payload)
+        assert payload not in str(e2.value) and e2.value.__cause__ is None
+
+
+def test_r5_p1_3r3_canonical_site_id_dedup_and_v2_138_review_graph_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close AUDIT-V2111R3 P1-3R3: NFC/NFD/NFKC/dash/case duplicate site_id rejected & #134 V2-138 ReviewGraph untouched."""
+    import ImplantVNLib.logic.socket_engagement_step as step_mod
+
+    bone, void, origin, spacing, direction = _make_analytical_socket_phantom()
+    thr = _make_standard_thresholds()
+
+    # 1. Valid NFC/NFD Vietnamese & case-equivalent duplicates MUST raise SocketEngagementStepError
+    valid_dup_pairs = (
+        ("R\u0103ng_46", "Ra\u0306ng_46"),
+        ("H\u00e0m d\u01b0\u1edbi", "Ha\u0300m du\u031bo\u031b\u0301i"),
+        ("IMP-46", "imp-46"),
+        ("R\u0103ng_46", "r\u0103ng_46"),
+        ("H\u00e0m d\u01b0\u1edbi", "H\u00c0M D\u01af\u1edaI"),
+    )
+    for sid_a, sid_b in valid_dup_pairs:
+        qc_a = evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, _make_standard_spec(site_id=sid_a),
+            thresholds=thr, bone_geometry_certified=True,
+        )
+        qc_b = evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, _make_standard_spec(site_id=sid_b),
+            thresholds=thr, bone_geometry_certified=False,
+        )
+        with pytest.raises(SocketEngagementStepError) as exc_dup:
+            immediate_socket_engagement_diagnostics([qc_a, qc_b], case_tag="case")
+        assert sid_a not in str(exc_dup.value) and sid_b not in str(exc_dup.value)
+        assert exc_dup.value.__cause__ is None
+
+    # Single NFC or NFD label stays intact in sites[0]["site_id"]
+    qc_nfd = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, _make_standard_spec(site_id="Ra\u0306ng_46"),
+        thresholds=thr, bone_geometry_certified=True,
+    )
+    diag_nfd = immediate_socket_engagement_diagnostics([qc_nfd], case_tag="H\u00e0m d\u01b0\u1edbi: r\u0103ng 46")
+    assert diag_nfd["overall_status"] == "PASS"
+    assert diag_nfd["sites"][0]["site_id"] == "Ra\u0306ng_46"
+
+    # 2. NFKC compatibility & Unicode dash duplicate pairs: rejected BOTH by allowlist AND by canonical dedup key
+    nfkc_dash_pairs = (
+        ("IMP-46", "\uff29\uff2d\uff30-46"),
+        ("IMP-2", "IMP-\u00b2"),
+        ("file_1", "\ufb01le_1"),
+        ("IMP-46", "IMP\u201046"),
+        ("IMP-46", "IMP\u201346"),
+    )
+    for base_id, spoof_id in nfkc_dash_pairs:
+        assert step_mod._ui_canonical_site_key(base_id) == step_mod._ui_canonical_site_key(spoof_id)
+        qc_base = evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, _make_standard_spec(site_id=base_id),
+            thresholds=thr, bone_geometry_certified=True,
+        )
+        qc_spoof = copy.copy(qc_base)
+        object.__setattr__(qc_spoof, "site_id", spoof_id)
+        # Blocked under normal validation (strict allowlist + canonical dedup)
+        with pytest.raises(SocketEngagementStepError) as exc_norm:
+            immediate_socket_engagement_diagnostics([qc_base, qc_spoof], case_tag="case")
+        assert spoof_id not in str(exc_norm.value) and exc_norm.value.__cause__ is None
+
+    # Defense-in-depth: even if label validation were stubbed out, seen_site_ids STILL collides on all 5 NFKC/dash pairs
+    with monkeypatch.context() as mp:
+        mp.setattr(ImmediateSocketEngagementQC, "validate", lambda self: None)
+        mp.setattr(step_mod, "_ui_validate_label", lambda value, name: value)
+        for base_id, spoof_id in nfkc_dash_pairs:
+            qc_base = evaluate_immediate_socket_engagement_qc(
+                bone, void, origin, spacing, direction, _make_standard_spec(site_id=base_id),
+                thresholds=thr, bone_geometry_certified=True,
+            )
+            qc_spoof = copy.copy(qc_base)
+            object.__setattr__(qc_spoof, "site_id", spoof_id)
+            with pytest.raises(SocketEngagementStepError):
+                immediate_socket_engagement_diagnostics([qc_base, qc_spoof], case_tag="case")
+
+    # 3. #134 V2-138 ReviewGraph (_AuditLogList / @property log / history_digest) 100% compatible & immutable
+    rg = ReviewGraph()
+    rg.add(Artifact(id="bone_mask", kind="mask"))
+    rg.transition("bone_mask", "under_review", by="BS. Tran Minh", note="kiem tra hinh thai")
+    rg.transition("bone_mask", "approved", by="BS. Tran Minh", note="duyet hinh hoc")
+    assert type(rg.log).__name__ == "_AuditLogList"
+    digest_before = rg.history_digest()
+    events_before = rg.events()
+    log_before = [dict(x) for x in rg.log]
+    assert digest_before is not None
+
+    diag_rg = immediate_socket_engagement_diagnostics(qc_nfd, case_tag="H\u00e0m d\u01b0\u1edbi: r\u0103ng 46", review_graph=rg)
+    assert diag_rg["overall_status"] == "PASS"
+    assert type(rg.log).__name__ == "_AuditLogList"
+    assert rg.history_digest() == digest_before
+    assert rg.events() == events_before
+    assert [dict(x) for x in rg.log] == log_before

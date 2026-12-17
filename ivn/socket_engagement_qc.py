@@ -31,6 +31,22 @@ import unicodedata
 import numpy as np
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+from ivn.phi_f06_guard import (
+    DICOM_GEOMETRY_ALLOWLIST_KEYS as _GUARD_DICOM_GEOM_KEYS,
+    PhiF06GuardError as _PhiF06GuardError,
+    has_dicom_numeric_tag as _guard_has_dicom_numeric_tag,
+    validate_clean_identifier as _guard_validate_clean_identifier,
+    validate_closed_failure_reasons as _guard_validate_closed_failure_reasons,
+    validate_strict_dataclass_dict as _guard_validate_strict_dataclass_dict,
+)
+
+# Module-load-bound canonical guard references (immune to post-import monkeypatching).
+_GUARD_CLEAN_ID = _guard_validate_clean_identifier
+_GUARD_DICOM_NUM_TAG = _guard_has_dicom_numeric_tag
+_GUARD_STRICT_DC_DICT = _guard_validate_strict_dataclass_dict
+_GUARD_CLOSED_REASONS = _guard_validate_closed_failure_reasons
+_GUARD_ERR = _PhiF06GuardError
+_GUARD_GEOM_KEYS = frozenset(_GUARD_DICOM_GEOM_KEYS)
 
 __all__ = [
     "SocketEngagementError",
@@ -181,6 +197,13 @@ _CONFUSABLE_MAP = str.maketrans(
 )
 
 _DICOM_TAG_RE = re.compile("|".join(_DICOM_PS315_TAGS), re.IGNORECASE)
+_DICOM_NUMERIC_TAG_RE = re.compile(
+    r"(?:^|[\W_]|(?<=[A-Za-z]))\(?\s*(?:0008|0010|0012|0018|0020|0032|0038|0040)\s*[\s_,.:/|\-+]{0,3}\s*[0-9a-f]{4}\s*\)?(?![0-9a-f])",
+    re.IGNORECASE,
+)
+_CLEAN_D_DIGIT_TOKEN_RE = re.compile(
+    r"(?:^|(?<=[\s_.\-]))(QUAD|CAD|MOD|END|GUIDED|BUILD|GRID|FIELD|SEED|MAND|ID)([1-5])(?=$|[\s_.\-])"
+)
 _PATH_OR_META_RE = re.compile(
     r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`;|]"
 )
@@ -221,19 +244,48 @@ _PHI_DELIM_RE = re.compile(
 )
 _PHI_UPPER_CODE_RE = re.compile(r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s]|$)")
 _F06_UNIT_RE = re.compile(
-    r"(?i:(?:^|[\W_])(?:h[\s_.\-/:=]*u\.?|g[\s_.\-/:=]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5]|do[\s_.\-:=]*xam|gia[\s_.\-:=]*tri[\s_.\-:=]*xam|xam[\s_.\-:=]*\d+|\d+[\s_.\-:=]*xam)(?:$|[\W_]))"
-    r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*(?:\d+|val(?:ue)?|unit|mean|min|max|avg|std|med|cal(?:ibrated)?|score|density|bone))"
-    r"|(?i:[0-9]+[\s_.\-]*(?:hu|gv)(?:$|[\W_]))"
+    r"(?i:(?:^|[\W_])(?:"
+    r"h[\W_]*u\.?"
+    r"|g[\W_]*v\.?"
+    r"|bmd"
+    r"|gr[ae]y(?:[\W_]*values?)?"
+    r"|cort(?:ical)?"
+    r"|trabec(?:ular)?"
+    r"|mineral"
+    r"|calibrated"
+    r"|hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|mat[\W_]*do(?:[\W_]*xuong)?"
+    r"|xuong[\W_]*loai[\W_]*(?:[1-5]|i{1,3}|iv|v)"
+    r"|loai[\W_]*xuong[\W_]*(?:[1-5]|i{1,3}|iv|v)"
+    r"|do[\W_]*xam"
+    r"|muc[\W_]*xam"
+    r"|thang[\W_]*xam"
+    r"|chi[\W_]*so[\W_]*xam"
+    r"|gia[\W_]*tri[\W_]*xam"
+    r"|xam[\W_]*\d+"
+    r"|\d+[\W_]*xam"
+    r")(?:$|[\W_]))"
+    r"|(?i:(?:^|[\W_0-9]|(?-i:[A-Z]{2,}))(?:hu|gv)[\W_]*(?:\d+|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|cal(?:ibrated)?|score|density|bone|raw|data|map|grid|stat(?:s)?|est|calc))"
+    r"|(?i:[0-9]+[\W_]*(?:h[\W_]*u\.?|g[\W_]*v\.?)(?:$|[\W_]))"
+    r"|(?:^|[\W_0-9]|[A-Z]{2,})(?:HU|GV)(?=[a-z])"
     r"|(?:^|[\W_])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
-    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])"
-    r"|(?i:(?:^|[\W_])d[\s_.\-/:=]*[1-5](?:$|[\W_]))"
-    r"|(?<=[a-z])D[\s_.\-/:=]*[1-5](?:$|[\W_])"
-    r"|(?<=[A-Z])d[\s_.\-/:=]*[1-5](?:$|[\W_])"
-    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|crn|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density|type|class|qual|grade|score|level|zone|region)[\s_.\-]*d[\s_.\-/:=]*[1-5](?:$|[\W_]))"
+    r"|(?<=[a-z])(?:HU|GV)"
+    r"|(?-i:(?<=[A-Z]{2})(?:hu|Hu|gv|Gv)(?:[\W_]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\W_]*\d+|(?![a-z])))"
+    r"|(?i:(?:^|[\W_])d[\W_]*[1-5](?:$|[\W_]))"
+    r"|(?<=[a-z])D[\W_]*[1-5](?:$|[\W_])"
+    r"|(?<=[A-Z])d[\W_]*[1-5](?:$|[\W_])"
+    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|crn|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density|type|class|qual|grade|score|level|zone|region|xuong|loai)[\W_]*d[\W_]*[1-5](?:$|[\W_]))"
 )
 _F06_STRIPPED_RE = re.compile(
-    r"(?:hounsfield|misch|lekholm|zarb|matdoxuong|matdodinhluong|doxam|giatrixam|grayvalue|greyvalue|bonedensity|density"
-    r"|huvalue|gvvalue|cort|trabec|mineral|bmd|calibrated)"
+    r"(?:hounsfield|misch|lekholm|zarb|matdoxuong|matdodinhluong"
+    r"|doxam|mucxam|thangxam|chisoxam|giatrixam|loaixuong|xuongloai"
+    r"|grayvalue|greyvalue|bonedensity|density"
+    r"|huvalue|gvvalue|huraw|gvraw|hudata|gvdata|humap|gvmap|hugrid|gvgrid|hustat|gvstat|huest|gvest|hucalc|gvcalc"
+    r"|cort|trabec|mineral|bmd|calibrated)"
 )
 
 _SPEC_FIELDS = frozenset(
@@ -290,17 +342,43 @@ def _has_forbidden_unicode(text: str) -> bool:
     )
 
 
-def _has_non_latin_script_letter(text: str) -> bool:
+def _has_disallowed_char(text: str) -> bool:
+    """Allowlist nghiêm ngặt: chỉ ASCII in được (0x20..0x7E), đ/Đ, dấu tổ hợp Mn Latin (0x0300..0x036F) sau chữ cái Latin, và chữ Latin NFC phân rã NFD về ASCII [A-Za-z] + Mn (0x0300..0x036F)."""
+    prev_latin_or_mn = False
     for ch in text:
         cp = ord(ch)
-        if 0x0250 <= cp <= 0x02AF or 0x1D00 <= cp <= 0x1DBF:
+        if 0x20 <= cp <= 0x7E:
+            prev_latin_or_mn = ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+            continue
+        if cp in (0x0110, 0x0111):
+            prev_latin_or_mn = True
+            continue
+        cat = unicodedata.category(ch)
+        if cat == "Mn":
+            if (not prev_latin_or_mn) or not (0x0300 <= cp <= 0x036F):
+                return True
+            prev_latin_or_mn = True
+            continue
+        if cat not in ("Lu", "Ll", "Lt"):
             return True
-        uname = unicodedata.name(ch, "")
-        if "SMALL CAPITAL" in uname:
+        if "LATIN" not in unicodedata.name(ch, ""):
             return True
-        if unicodedata.category(ch).startswith("L") and "LATIN" not in uname:
+        if unicodedata.normalize("NFKC", ch) != unicodedata.normalize("NFC", ch):
             return True
+        nfd = unicodedata.normalize("NFD", ch)
+        if len(nfd) < 2:
+            return True
+        base = nfd[0]
+        if not ("A" <= base <= "Z" or "a" <= base <= "z"):
+            return True
+        if not all(unicodedata.category(m) == "Mn" and 0x0300 <= ord(m) <= 0x036F for m in nfd[1:]):
+            return True
+        prev_latin_or_mn = True
     return False
+
+
+def _has_non_latin_script_letter(text: str) -> bool:
+    return _has_disallowed_char(text)
 
 
 def _fold_small_capitals(text: str) -> str:
@@ -327,21 +405,40 @@ def _strip_diacritics_for_scan(text: str) -> str:
 
 
 def validate_clean_label(value: Any, name: str = "site_id", *, allow_empty: bool = False) -> str:
-    """Bộ lọc zero-echo PHI / DICOM PS3.15 (49 thẻ) / Unicode / homoglyph / F06, bảo toàn nhãn sạch."""
+    """Bộ lọc zero-echo PHI / DICOM PS3.15 (49+ thẻ + 8-hex) / allowlist ASCII+Latin Việt / F06, ủy thác song song ivn.phi_f06_guard."""
     if type(value) is not str:
         raise SocketEngagementError(f"{name}: phải là chuỗi str thuần")
+    if allow_empty and value == "":
+        return ""
     if not value or value != value.strip() or len(value) > _MAX_SITE_ID_LEN:
-        if not (allow_empty and value == ""):
-            raise SocketEngagementError(f"{name}: chuỗi rỗng, dư khoảng trắng biên hoặc vượt {_MAX_SITE_ID_LEN} ký tự")
+        raise SocketEngagementError(f"{name}: chuỗi rỗng, dư khoảng trắng biên hoặc vượt {_MAX_SITE_ID_LEN} ký tự")
     if _has_forbidden_unicode(value):
         raise SocketEngagementError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn không hợp lệ")
     nfkc = unicodedata.normalize("NFKC", value)
     if _has_forbidden_unicode(nfkc):
         raise SocketEngagementError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn không hợp lệ")
+    if _has_disallowed_char(value) or _has_disallowed_char(nfkc):
+        raise SocketEngagementError(f"{name}: chứa ký tự ngoài bảng ASCII/Latin tiếng Việt cho phép (0 echo)")
+
+    if value in _GUARD_GEOM_KEYS:
+        raise SocketEngagementError(f"{name}: từ chối nhãn vi phạm quy tắc PHI / DICOM PS3.15 (0 echo)")
+
+    # Ủy thác trực tiếp song song với ivn.phi_f06_guard chuẩn hóa (bảo toàn nhóm mã kỹ thuật hợp lệ như QUAD1/CAD2/MOD1/END4/GUIDED2)
+    try:
+        _GUARD_CLEAN_ID(value, field_name=name, max_len=_MAX_SITE_ID_LEN)
+    except _GUARD_ERR as exc:
+        if str(exc).endswith(": F06_DENSITY_CLAIM_DETECTED") and _CLEAN_D_DIGIT_TOKEN_RE.search(value) is not None:
+            masked = _CLEAN_D_DIGIT_TOKEN_RE.sub(r"\1_\2", value)
+            try:
+                _GUARD_CLEAN_ID(masked, field_name=name, max_len=max(_MAX_SITE_ID_LEN, len(masked)))
+            except _GUARD_ERR:
+                raise SocketEngagementError(f"{name}: từ chối nhãn vi phạm quy tắc PHI / DICOM / F06 (0 echo)") from None
+        else:
+            raise SocketEngagementError(f"{name}: từ chối nhãn vi phạm quy tắc PHI / DICOM / F06 (0 echo)") from None
 
     nfkc_dash = nfkc.translate(_DASH_MAP)
     folded = _strip_diacritics_for_scan(value)
-    if folded.lower() in _FORBIDDEN_LITERALS:
+    if not folded.strip() or folded.lower() in _FORBIDDEN_LITERALS:
         raise SocketEngagementError(f"{name}: không được là literal đặc biệt bị cấm")
 
     if (
@@ -355,7 +452,12 @@ def validate_clean_label(value: Any, name: str = "site_id", *, allow_empty: bool
     stripped_sep = _SEP_STRIP_RE.sub("", folded.lower())
 
     if (
-        _DICOM_TAG_RE.search(folded) is not None
+        _GUARD_DICOM_NUM_TAG(value)
+        or _GUARD_DICOM_NUM_TAG(folded)
+        or _DICOM_NUMERIC_TAG_RE.search(nfkc_dash) is not None
+        or _DICOM_NUMERIC_TAG_RE.search(folded) is not None
+        or _DICOM_NUMERIC_TAG_RE.search(camel) is not None
+        or _DICOM_TAG_RE.search(folded) is not None
         or _DICOM_TAG_RE.search(stripped_sep) is not None
         or _PHI_SUBSTR_RE.search(folded) is not None
         or _PHI_SUBSTR_RE.search(stripped_sep) is not None
@@ -376,9 +478,6 @@ def validate_clean_label(value: Any, name: str = "site_id", *, allow_empty: bool
 
     if _PATH_OR_META_RE.search(value) is not None or _PATH_OR_META_RE.search(folded) is not None:
         raise SocketEngagementError(f"{name}: từ chối ký tự đường dẫn hoặc siêu ký tự bị cấm (0 echo)")
-
-    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
-        raise SocketEngagementError(f"{name}: từ chối ký tự chữ cái ngoài hệ Latin (0 echo)")
 
     try:
         reject_quantitative_density(value, _path=name)
@@ -564,6 +663,10 @@ def _check_dict_exact(obj: Any, expected_cls: type, expected_fields: frozenset, 
         raise SocketEngagementError(f"{name}: khóa __dict__ phải là str thuần (từ chối EvilStr)")
     if set(inst_dict.keys()) != expected_fields:
         raise SocketEngagementError(f"{name}: tập thuộc tính không khớp lược đồ chuẩn")
+    try:
+        _GUARD_STRICT_DC_DICT(obj, expected_fields, label=name, expected_type=expected_cls)
+    except _GUARD_ERR:
+        raise SocketEngagementError(f"{name}: thất bại kiểm định nghiêm ngặt dataclass __dict__") from None
     return inst_dict
 
 
@@ -767,6 +870,10 @@ class ImmediateSocketEngagementQC:
         if type(st) is not str or st not in _VALID_STATUSES:
             raise SocketEngagementError("status phải thuộc {'PASS', 'FAIL', 'UNKNOWN'}")
         reasons = d["failure_reasons"]
+        try:
+            _GUARD_CLOSED_REASONS(reasons, _FAILURE_REASON_SET, field_name="failure_reasons")
+        except _GUARD_ERR:
+            raise SocketEngagementError("failure_reasons chứa mã ngoài danh mục kỹ thuật cho phép hoặc trùng lặp") from None
         if type(reasons) is not tuple:
             raise SocketEngagementError("failure_reasons phải là tuple")
         for r in reasons:
