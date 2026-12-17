@@ -38,7 +38,11 @@ from ivn.phi_f06_guard import (
     validate_closed_failure_reasons,
     validate_strict_dataclass_dict,
 )
-from ivn.review import Artifact as _ARTIFACT_CLS, ReviewGraph as _REVIEW_GRAPH_CLS
+from ivn.review import (
+    Artifact as _ARTIFACT_CLS,
+    ReviewGraph as _REVIEW_GRAPH_CLS,
+    _AuditLogList as _AUDIT_LOG_LIST_CLS,
+)
 
 __all__ = [
     "BoneReductionStepError",
@@ -62,7 +66,8 @@ _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
 _THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
 _SITE_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_SITE_CLS))
 _ARTIFACT_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ARTIFACT_CLS))
-_REVIEW_GRAPH_FIELDS: FrozenSet[str] = frozenset({"a", "log"})
+_REVIEW_GRAPH_FIELDS: FrozenSet[str] = frozenset(_REVIEW_GRAPH_CLS().__dict__.keys())
+_REVIEW_GRAPH_LEGACY_FIELDS: FrozenSet[str] = frozenset({"a", "log"})
 
 _MAX_ABS_METRIC: float = 1e9
 _UNIT_NORM_TOL: float = 1e-6
@@ -194,11 +199,11 @@ def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
         raise BoneReductionStepError("review_graph: malformed ReviewGraph state") from None
     if type(rg_dict) is not dict or not all(type(k) is str for k in rg_dict.keys()):
         raise BoneReductionStepError("review_graph: invalid ReviewGraph __dict__")
-    if set(rg_dict.keys()) != _REVIEW_GRAPH_FIELDS:
+    if set(rg_dict.keys()) not in (_REVIEW_GRAPH_FIELDS, _REVIEW_GRAPH_LEGACY_FIELDS):
         raise BoneReductionStepError("review_graph: unexpected or missing ReviewGraph attributes")
     artifacts = rg_dict["a"]
-    log_entries = rg_dict["log"]
-    if type(artifacts) is not dict or type(log_entries) is not list:
+    log_entries = rg_dict["_log_entries"] if "_log_entries" in rg_dict else rg_dict["log"]
+    if type(artifacts) is not dict or type(log_entries) not in (list, _AUDIT_LOG_LIST_CLS):
         raise BoneReductionStepError("review_graph: malformed ReviewGraph containers")
     for k_art, art_obj in artifacts.items():
         if type(k_art) is not str or type(art_obj) is not _ARTIFACT_CLS:
