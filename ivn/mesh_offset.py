@@ -121,6 +121,88 @@ def _scalar(value: Any, name: str) -> float:
     return x
 
 
+def _signed_volume_exact(v: np.ndarray, comp_slices) -> float:
+    """Exact rational signed volume (mm³) per closed component when float64 error bound spans zero."""
+    from fractions import Fraction
+
+    total = Fraction(0)
+    for faces_c, ref in comp_slices:
+        rx = Fraction(float(ref[0]))
+        ry = Fraction(float(ref[1]))
+        rz = Fraction(float(ref[2]))
+        vmap = {}
+        for idx in np.unique(faces_c).tolist():
+            row = v[idx]
+            vmap[idx] = (
+                Fraction(float(row[0])) - rx,
+                Fraction(float(row[1])) - ry,
+                Fraction(float(row[2])) - rz,
+            )
+        for i0, i1, i2 in faces_c.tolist():
+            ax, ay, az = vmap[i0]
+            bx, by, bz = vmap[i1]
+            cx, cy, cz = vmap[i2]
+            total += (
+                ax * (by * cz - bz * cy)
+                + ay * (bz * cx - bx * cz)
+                + az * (bx * cy - by * cx)
+            )
+    vol = float(total / 6)
+    if vol == 0.0 and total != 0:
+        return math.copysign(float(np.finfo(np.float64).tiny), 1.0 if total > 0 else -1.0)
+    return vol
+
+
+def _signed_volume_closed(v: np.ndarray, f: np.ndarray) -> float:
+    """Translation-invariant signed volume (mm³) of a closed mesh via per-component local origin,
+    compensated summation (math.fsum), and exact Fraction fallback when the error bound spans zero."""
+    nf = int(f.shape[0])
+    if nf == 0:
+        return 0.0
+    if not np.all(np.isfinite(v)):
+        return float("nan")
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    nv = int(v.shape[0])
+    rows = np.concatenate([f[:, 0], f[:, 1]])
+    cols = np.concatenate([f[:, 1], f[:, 2]])
+    g = coo_matrix((np.ones(rows.shape[0], dtype=np.int8), (rows, cols)), shape=(nv, nv))
+    _, v_lab = connected_components(g, directed=False)
+    f_lab = v_lab[f[:, 0]]
+    uniq_c = np.unique(f_lab)
+
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
+    comp_slices = []
+    terms_all = []
+    err_terms = []
+    for c in uniq_c.tolist():
+        fc = f if uniq_c.size == 1 else f[f_lab == c]
+        ref = v[int(fc[0, 0])]
+        comp_slices.append((fc, ref))
+        a = v[fc[:, 0]] - ref
+        b = v[fc[:, 1]] - ref
+        cc = v[fc[:, 2]] - ref
+        t = np.einsum("ij,ij->i", a, np.cross(b, cc))
+        am = np.abs(a).max(axis=1)
+        bm = np.abs(b).max(axis=1)
+        cm = np.abs(cc).max(axis=1)
+        err_c = 64.0 * eps64 * am * bm * cm + 16.0 * tiny64
+        terms_all.append(t)
+        err_terms.append(err_c)
+
+    all_t = terms_all[0] if len(terms_all) == 1 else np.concatenate(terms_all)
+    all_e = err_terms[0] if len(err_terms) == 1 else np.concatenate(err_terms)
+    if not (np.all(np.isfinite(all_t)) and np.all(np.isfinite(all_e))):
+        return _signed_volume_exact(v, comp_slices)
+    s6 = math.fsum(all_t.tolist())
+    err_sum = math.fsum(all_e.tolist()) + eps64 * abs(s6)
+    if not (math.isfinite(s6) and math.isfinite(err_sum)) or abs(s6) <= err_sum:
+        return _signed_volume_exact(v, comp_slices)
+    return float(s6 / 6.0)
+
+
 def _check_closed_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray, float, int]:
     try:
         v = np.asarray(V)
@@ -154,7 +236,7 @@ def _check_closed_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray, float, i
         raise MeshOffsetError("mesh không kín (có cạnh biên): offset theo SDF cần mesh kín")
     if _has_pinch(f, nv):
         raise MeshOffsetError("mesh có đỉnh thắt (non-manifold vertex)")
-    vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+    vol = _signed_volume_closed(v, f)
     if not math.isfinite(vol) or vol <= 0.0:
         raise MeshOffsetError(f"thể tích có dấu <= 0 ({vol:.6g}): pháp tuyến phải hướng ra ngoài")
     used = np.unique(f)
@@ -800,8 +882,9 @@ def _extract_isosurface_vtk(phi: np.ndarray, s: float, origin: np.ndarray):
         raise MeshOffsetError("vtkFlyingEdges3D trả đa giác không phải tam giác")
     faces = conn.reshape(-1, 3)
     verts = pts + origin
-    a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
-    vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+    vol = _signed_volume_closed(verts, faces)
+    if not math.isfinite(vol):
+        raise MeshOffsetError("iso-surface (flying_edges): thể tích có dấu không hữu hạn")
     if vol < 0.0:  # VTK đặt pháp tuyến về phía phi giảm: đảo để khớp quy ước (hướng ra ngoài)
         faces = faces[:, ::-1].copy()
     return verts, faces
@@ -833,16 +916,24 @@ def iso_surface(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: s
     s = float(spacing_mm)
     org = np.asarray(origin, dtype=np.float64)
     if iso_shift != 0.0:
-        phi += np.float32(iso_shift * s)
-    tie = phi == 0
-    if np.any(tie):
-        phi[tie] = np.float32(_TIE_EPS * s)
+        phi += np.float32(iso_shift * s) if phi.dtype == np.float32 else float(iso_shift * s)
     if not np.all(np.isfinite(phi)):
         raise MeshOffsetError("SDF chứa giá trị không hữu hạn")
-    if phi.ndim == 3 and min(float(phi[0].min()), float(phi[-1].min()), float(phi[:, 0].min()),
-                             float(phi[:, -1].min()), float(phi[:, :, 0].min()), float(phi[:, :, -1].min())) <= 0.0:
-        # Hợp đồng đầu vào (audit Codex 11/12): mặt chạm/cắt biên lưới phải bị từ chối kể cả khi gộp đỉnh vô tình vá kín lỗ.
+    if phi.ndim != 3 or min(phi.shape) < 2:
+        raise MeshOffsetError("phi phải là mảng 3D kích thước >= 2 mỗi chiều")
+    if min(float(phi[0].min()), float(phi[-1].min()), float(phi[:, 0].min()),
+           float(phi[:, -1].min()), float(phi[:, :, 0].min()), float(phi[:, :, -1].min())) <= 0.0:
+        # Hợp đồng đầu vào (audit Codex 11/12 + XA-CORE-GEO2 P1-12): kiểm mọi nút biên > 0 TRƯỚC tie
+        # để không biến phi==0 ở biên thành mặt kín giả.
         raise MeshOffsetError("iso-surface chạm biên lưới (nút biên phi <= 0): hình học bị cắt, từ chối")
+    if min(phi.shape) >= 3:
+        interior = phi[1:-1, 1:-1, 1:-1]
+        tie = interior == 0
+        if np.any(tie):
+            eps_tie = np.float32(_TIE_EPS * s) if phi.dtype == np.float32 else float(_TIE_EPS * s)
+            if eps_tie <= 0.0:
+                eps_tie = np.finfo(phi.dtype).tiny if phi.dtype.kind == "f" else 1e-12
+            interior[tie] = eps_tie
 
     def _run(kind: str) -> IsoSurfaceResult:
         if kind == "flying_edges":
@@ -877,8 +968,7 @@ def iso_surface(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: s
                 raise
             _LOG.warning("flying_edges cho mặt không kín/đa tạp (%s): rơi về marching_tets", exc)
             return _run("marching_tets")
-    if res.faces.shape[0] and float(np.einsum("ij,ij->", res.vertices[res.faces[:, 0]],
-                                              np.cross(res.vertices[res.faces[:, 1]], res.vertices[res.faces[:, 2]]))) <= 0.0:
+    if res.faces.shape[0] and _signed_volume_closed(res.vertices, res.faces) <= 0.0:
         raise MeshOffsetError("iso-surface (flying_edges): thể tích có dấu <= 0 (định hướng sai)")
     return res
 
@@ -1025,7 +1115,7 @@ def offset_mesh(
     )
     verts, fcs, closed, euler = iso.vertices, iso.faces, iso.is_closed, iso.euler
     a, b, c = verts[fcs[:, 0]], verts[fcs[:, 1]], verts[fcs[:, 2]]
-    out_vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+    out_vol = _signed_volume_closed(verts, fcs)
     area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
     n_degen = int(np.count_nonzero(area2 <= 1e-12 * s * s))
 
