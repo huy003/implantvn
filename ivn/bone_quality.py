@@ -785,7 +785,8 @@ _F06_QUANT_HEAD_FOLDED_RE = re.compile(
     re.IGNORECASE,
 )
 _F06_NUM_TOKEN_RE = re.compile(
-    r"(?<![a-z0-9])[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?![.,]\d)|\d+(?:[.,]\d+)?)(?![a-z0-9])"
+    r"(?<![a-z0-9])[-+]?(?:\d{1,3}(?:[.\s]\d{3})+(?![.,]\d)|\d+(?:[.,]\d+)?)(?![a-z0-9])",
+    re.IGNORECASE,
 )
 _F06_NON_DENSITY_AFTER_NUM_RE = re.compile(
     r"^\s*(?:mm[23]?|cm[23]?|deg|°|vnd|d(?![a-z0-9])|%)(?![a-z0-9])",

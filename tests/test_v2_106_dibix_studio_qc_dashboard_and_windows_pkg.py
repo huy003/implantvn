@@ -1420,3 +1420,32 @@ def test_25_r4_p3_1r2_cpu_chairside_exact_singleton_reason_code() -> None:
         )
         assert res.reason_codes == expected_rc
 
+
+def test_26_post_merge_f06_rule_code_not_misread_as_numeric_density() -> None:
+    """Regression (#148 V2-106 x #143 V2-128): rule ID 'F06' after 'giá trị xám'
+    must NOT be split into letter 'F' + numeric token '06' while true numeric
+    density & HU/GV/D1-D5 payloads remain strictly blocked."""
+    from ivn.bone_quality import BoneQualityError
+
+    # Rule-code phrasing produced by format_dashboard_summary_vi must pass
+    for clean_f06_disclaimer in (
+        "Ảnh: Giá trị xám CBCT chưa hiệu chuẩn (F06)",
+        "Ảnh CBCT gắn nhãn giá trị xám chưa hiệu chuẩn đúng chuẩn F06",
+        "CBCT gray value uncalibrated per F06",
+    ):
+        reject_quantitative_density(clean_f06_disclaimer)
+
+    # Real quantitative density / HU / GV / D1-D5 attacks must remain strictly blocked
+    for attack in (
+        "Giá trị xám CBCT 850 (F06)",
+        "Giá trị xám CBCT -200 (F06)",
+        "Giá trị xám CBCT 1.200",
+        "Giá trị xám (850)",
+        "Giá trị xám HU850",
+        "Giá trị xám GV400",
+        "Giá trị xám D2",
+        "CBCT gray value 650 per F06",
+    ):
+        with pytest.raises(BoneQualityError):
+            reject_quantitative_density(attack)
+
