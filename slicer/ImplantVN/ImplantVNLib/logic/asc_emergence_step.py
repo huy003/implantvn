@@ -725,3 +725,1418 @@ def asc_emergence_diagnostics(
 
     json.dumps(payload, allow_nan=False, ensure_ascii=False)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 27 Slice 1 (#214): Hardened zero-echo preset loader, EditPose chairside
+# adapter & clinical-honesty status formatter for V2-132 ASC emergence QC
+# ---------------------------------------------------------------------------
+
+from collections.abc import Mapping as _a214_Mapping
+import os as _a214_os
+from pathlib import Path as _a214_Path
+import stat as _a214_stat
+import sys as _a214_sys
+from typing import Union as _a214_Union
+
+from ivn.asc_emergence_qc import (
+    AscEmergenceQC as _a214_QC_CLS,
+    AscEmergenceQCError as _a214_QC_ERROR_CLS,
+    AscEmergenceThresholds as _a214_THR_CLS,
+    AscImplantSiteSpec as _a214_SITE_SPEC_CLS,
+    AscPhiF06Error as _a214_QC_PHI_ERROR_CLS,
+    evaluate_asc_emergence_qc as _a214_EVAL_QC,
+)
+
+_a214_JSON_LOADS = json.loads
+_a214_JSON_DECODE_ERROR = json.JSONDecodeError
+_a214_ISFINITE = math.isfinite
+_a214_COPYSIGN = math.copysign
+_a214_HYPOT = math.hypot
+_a214_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a214_VALIDATE_CLEAN_ID = validate_clean_identifier
+_a214_CLEAN_TAG_STR = _clean_tag_str
+_a214_VALIDATE_RG = _validate_review_graph
+_a214_CROSS_NORM3 = _cross_norm3
+_a214_DIAG_FN = asc_emergence_diagnostics
+_a214_ALLOWED_UPSTREAM_REASONS_ORDER: Tuple[str, ...] = _ALLOWED_REASONS_ORDER
+_a214_ALLOWED_UPSTREAM_REASONS: FrozenSet[str] = _ALLOWED_REASONS
+
+DEFAULT_ASC_EMERGENCE_QC_PRESET: _a214_Path = (
+    _a214_Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "asc_emergence_qc_ivn.json"
+)
+
+_a214_MAX_PRESET_BYTES: int = 65536
+_a214_MAX_DISCLAIMER_CHARS: int = 1024
+_a214_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a214_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a214_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_screw_channel_radius_mm",
+        "assumed_pivot_offset_coronal_mm",
+        "assumed_asc_angle_deg",
+        "esthetic_zone_max_tooth_number",
+    }
+)
+_a214_PRESET_PARAMETER_KEYS: FrozenSet[str] = frozenset(
+    {
+        "max_allowed_asc_angle_deg",
+        "min_facial_margin_from_incisal_mm",
+        "min_ceramic_wall_thickness_mm",
+        "max_exit_facial_cos",
+        "min_channel_length_mm",
+    }
+)
+_a214_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "intc",
+        "uintc",
+        "longlong",
+        "ulonglong",
+    }
+)
+_a214_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a214_MIN_DIRECTION_NORM: float = 1.0e-12
+_a214_VALID_PERMANENT_FDI: FrozenSet[int] = frozenset(
+    (
+        11, 12, 13, 14, 15, 16, 17, 18,
+        21, 22, 23, 24, 25, 26, 27, 28,
+        31, 32, 33, 34, 35, 36, 37, 38,
+        41, 42, 43, 44, 45, 46, 47, 48,
+    )
+)
+
+_a214_REASON_CROWN_UNVERIFIED: str = "CROWN_CAD_MESH_UNVERIFIED"
+_a214_REASON_TIBASE_ASSUMED: str = "TIBASE_CHANNEL_GEOMETRY_ASSUMED"
+_a214_REASON_ASC_ANGLE_UNCONFIRMED: str = "ASC_CHANNEL_ANGLE_UNCONFIRMED"
+_a214_REASON_ASC_HEX_UNCONFIRMED: str = "ASC_HEX_AZIMUTH_UNCONFIRMED"
+_a214_REASON_FACIAL_ASSUMED: str = "FACIAL_NORMAL_ASSUMED_FROM_CBCT_AXES"
+_a214_REASON_ESTHETIC_UNCONFIRMED: str = "ESTHETIC_ZONE_UNCONFIRMED"
+
+_a214_ADAPTER_REASON_ORDER: Tuple[str, ...] = (
+    _a214_REASON_CROWN_UNVERIFIED,
+    _a214_REASON_TIBASE_ASSUMED,
+    _a214_REASON_ASC_ANGLE_UNCONFIRMED,
+    _a214_REASON_ASC_HEX_UNCONFIRMED,
+    _a214_REASON_FACIAL_ASSUMED,
+    _a214_REASON_ESTHETIC_UNCONFIRMED,
+)
+_a214_ADAPTER_REASON_SET: FrozenSet[str] = frozenset(_a214_ADAPTER_REASON_ORDER)
+
+# Closed F06-clean display map covering all upstream and adapter reason codes.
+_a214_REASON_DISPLAY: Dict[str, str] = {
+    code: code for code in (_a214_ALLOWED_UPSTREAM_REASONS_ORDER + _a214_ADAPTER_REASON_ORDER)
+}
+
+_a214_STATUS_TITLE: str = "QC kênh vít bẻ góc (ASC) và vách sứ phục hình"
+_a214_FAIL_LABEL: str = f"{_a214_STATUS_TITLE}: FAIL"
+_a214_FAIL_QC_STATUS: str = (
+    f"{_a214_FAIL_LABEL} · ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+_a214_UNKNOWN_QC_STATUS: str = (
+    f"{_a214_STATUS_TITLE}: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__ = [
+    *__all__,
+    "DEFAULT_ASC_EMERGENCE_QC_PRESET",
+    "AscEmergenceQCPreset",
+    "load_asc_emergence_qc_preset",
+    "evaluate_chairside_asc_emergence_qc",
+    "format_asc_emergence_qc_status",
+]
+
+
+class AscEmergenceQCPreset:
+    """Validated immutable chairside preset for V2-132 ASC emergence & ceramic wall QC.
+
+    Implemented as a plain ``__slots__`` class (standalone-safe under unregistered
+    ``importlib.util.spec_from_file_location`` loading with ``from __future__ import annotations``).
+    """
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "assumed_screw_channel_radius_mm",
+        "assumed_pivot_offset_coronal_mm",
+        "assumed_asc_angle_deg",
+        "esthetic_zone_max_tooth_number",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _a214_THR_CLS,
+        assumed_screw_channel_radius_mm: float,
+        assumed_pivot_offset_coronal_mm: float,
+        assumed_asc_angle_deg: float,
+        esthetic_zone_max_tooth_number: int,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        if type(self) is not AscEmergenceQCPreset:
+            raise AscEmergenceStepError("asc_emergence_qc_preset: SUBCLASS_FORBIDDEN")
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(
+            self, "assumed_screw_channel_radius_mm", assumed_screw_channel_radius_mm
+        )
+        object.__setattr__(
+            self, "assumed_pivot_offset_coronal_mm", assumed_pivot_offset_coronal_mm
+        )
+        object.__setattr__(self, "assumed_asc_angle_deg", assumed_asc_angle_deg)
+        object.__setattr__(
+            self, "esthetic_zone_max_tooth_number", esthetic_zone_max_tooth_number
+        )
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(
+            self, "requires_doctor_confirmation", requires_doctor_confirmation
+        )
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(
+            object.__getattribute__(self, fname)
+            for fname in AscEmergenceQCPreset.__slots__
+        )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("frozen preset instance")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("frozen preset instance")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not AscEmergenceQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(
+            f"{fname}={object.__getattribute__(self, fname)!r}"
+            for fname in AscEmergenceQCPreset.__slots__
+        )
+        return f"AscEmergenceQCPreset({parts})"
+
+
+def _a214_clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _a214_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a214_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a214_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a214_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a214_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise AscEmergenceStepError("asc_emergence_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a214_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise AscEmergenceStepError("asc_emergence_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a214_preset_exact_float(
+    value: object,
+    *,
+    allow_negative: bool = False,
+    allow_zero: bool = True,
+    max_abs: float = _MAX_DIM_MM,
+) -> float:
+    """Validate built-in int or float (rejecting bool, subclasses, NaN, Inf, -0.0)."""
+    if type(value) not in (int, float):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _a214_ISFINITE(fv):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a214_COPYSIGN(1.0, fv) < 0.0:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_abs:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if not allow_negative:
+        if allow_zero:
+            if fv < 0.0:
+                raise AscEmergenceStepError(
+                    "asc_emergence_qc_preset: NEGATIVE_PARAMETER_REJECTED"
+                )
+        else:
+            if fv <= 0.0:
+                raise AscEmergenceStepError(
+                    "asc_emergence_qc_preset: NON_POSITIVE_PARAMETER_REJECTED"
+                )
+    elif not allow_zero and fv == 0.0:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: ZERO_PARAMETER_REJECTED")
+    return _a214_clean_zero(fv)
+
+
+def _a214_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a214_MAX_DISCLAIMER_CHARS:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_DISCLAIMER")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_DISCLAIMER")
+    try:
+        return _a214_VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a214_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a214_PHI_F06_GUARD_ERROR:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_DISCLAIMER") from None
+
+
+def _a214_is_macos_root_alias(path: _a214_Path) -> bool:
+    return (
+        _a214_sys.platform == "darwin"
+        and path.is_absolute()
+        and str(path) in ("/var", "/tmp", "/etc")
+    )
+
+
+def _a214_assert_not_symlink_or_junction(cur: _a214_Path) -> None:
+    if _a214_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise AscEmergenceStepError("asc_emergence_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a214_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise AscEmergenceStepError("asc_emergence_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a214_os.lstat(cur)
+    except AscEmergenceStepError:
+        raise
+    except OSError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a214_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a214_WINDOWS_SYMLINK_REPARSE_TAGS
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a214_assert_no_symlink_chain(path: _a214_Path) -> None:
+    """Reject symlinks or junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a214_Path] = None
+        for part in path.parts:
+            cur = _a214_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a214_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a214_Path.cwd() / path
+        except OSError:
+            raise AscEmergenceStepError(
+                "asc_emergence_qc_preset: UNREADABLE_PRESET_FILE"
+            ) from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a214_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a214_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a214_read_regular_preset_text(path: _a214_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _a214_assert_no_symlink_chain(path)
+    try:
+        lst = _a214_os.lstat(path)
+    except OSError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a214_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a214_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a214_stat.S_ISREG(lst.st_mode)
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a214_MAX_PRESET_BYTES:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a214_os.lstat(resolved)
+    except OSError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a214_stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a214_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a214_stat.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a214_MAX_PRESET_BYTES:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a214_os.O_RDONLY | getattr(_a214_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _a214_os.open(_a214_os.fspath(path), flags)
+    except OSError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a214_os.fstat(fd)
+        if (
+            not _a214_stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _a214_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a214_os.read(fd, _a214_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a214_MAX_PRESET_BYTES:
+                raise AscEmergenceStepError("asc_emergence_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except AscEmergenceStepError:
+        raise
+    except OSError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a214_os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_UTF8") from None
+
+
+def load_asc_emergence_qc_preset(
+    preset_path: Optional[_a214_Union[_a214_Path, str, _a214_os.PathLike]] = None,
+) -> AscEmergenceQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/asc_emergence_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_ASC_EMERGENCE_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise AscEmergenceStepError("asc_emergence_qc_preset: EMPTY_PRESET_PATH")
+        path = _a214_Path(preset_path)
+    elif isinstance(preset_path, _a214_os.PathLike):
+        try:
+            raw_fspath = _a214_os.fspath(preset_path)
+        except (TypeError, ValueError, RuntimeError):
+            raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise AscEmergenceStepError("asc_emergence_qc_preset: EMPTY_PRESET_PATH")
+        path = _a214_Path(raw_fspath)
+    else:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a214_read_regular_preset_text(path)
+    try:
+        raw = _a214_JSON_LOADS(
+            text,
+            parse_constant=_a214_reject_non_finite_preset_constant,
+            object_pairs_hook=_a214_reject_duplicate_preset_keys,
+        )
+    except AscEmergenceStepError:
+        raise
+    except (_a214_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a214_PRESET_TOP_KEYS:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a214_is_valid_preset_token(preset_id):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _a214_VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=False,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a214_PHI_F06_GUARD_ERROR:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a214_ALLOWED_PRESET_SOURCES:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise AscEmergenceStepError("asc_emergence_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise AscEmergenceStepError("asc_emergence_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise AscEmergenceStepError("asc_emergence_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise AscEmergenceStepError("asc_emergence_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a214_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a214_PRESET_ASSUMPTIONS_KEYS:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_radius = _a214_preset_exact_float(
+        assumptions["assumed_screw_channel_radius_mm"],
+        allow_negative=False,
+        allow_zero=False,
+        max_abs=10.0,
+    )
+    assumed_pivot = _a214_preset_exact_float(
+        assumptions["assumed_pivot_offset_coronal_mm"],
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=20.0,
+    )
+    assumed_angle = _a214_preset_exact_float(
+        assumptions["assumed_asc_angle_deg"],
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=89.0,
+    )
+    if assumed_angle != 0.0:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: ASSUMED_ASC_ANGLE_MUST_BE_ZERO")
+
+    esthetic_max_tooth = assumptions["esthetic_zone_max_tooth_number"]
+    if type(esthetic_max_tooth) is not int or esthetic_max_tooth < 1 or esthetic_max_tooth > 8:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_ESTHETIC_ZONE_CUTOFF")
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _a214_PRESET_PARAMETER_KEYS:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    max_ang = _a214_preset_exact_float(
+        params["max_allowed_asc_angle_deg"],
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=90.0,
+    )
+    if max_ang >= 90.0:
+        raise AscEmergenceStepError("asc_emergence_qc_preset: PARAMETER_OUT_OF_RANGE")
+    min_fac = _a214_preset_exact_float(
+        params["min_facial_margin_from_incisal_mm"],
+        allow_negative=False,
+        allow_zero=True,
+        max_abs=_MAX_DIM_MM,
+    )
+    min_wall = _a214_preset_exact_float(
+        params["min_ceramic_wall_thickness_mm"],
+        allow_negative=False,
+        allow_zero=False,
+        max_abs=_MAX_DIM_MM,
+    )
+    max_cos = _a214_preset_exact_float(
+        params["max_exit_facial_cos"],
+        allow_negative=True,
+        allow_zero=True,
+        max_abs=1.0,
+    )
+    min_len = _a214_preset_exact_float(
+        params["min_channel_length_mm"],
+        allow_negative=False,
+        allow_zero=False,
+        max_abs=_MAX_DIM_MM,
+    )
+
+    try:
+        thresholds = _a214_THR_CLS(
+            max_allowed_asc_angle_deg=max_ang,
+            min_facial_margin_from_incisal_mm=min_fac,
+            min_ceramic_wall_thickness_mm=min_wall,
+            max_exit_facial_cos=max_cos,
+            min_channel_length_mm=min_len,
+        )
+    except (
+        _a214_QC_ERROR_CLS,
+        _a214_QC_PHI_ERROR_CLS,
+        _a214_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc_preset: INVALID_THRESHOLDS") from None
+
+    return AscEmergenceQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_screw_channel_radius_mm=assumed_radius,
+        assumed_pivot_offset_coronal_mm=assumed_pivot,
+        assumed_asc_angle_deg=assumed_angle,
+        esthetic_zone_max_tooth_number=esthetic_max_tooth,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a214_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (no numpy import)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise AscEmergenceStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy")
+        and vtype.__name__ in _a214_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise AscEmergenceStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError, ArithmeticError, AttributeError, RuntimeError):
+        raise AscEmergenceStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if type(fv) is not float or not _a214_ISFINITE(fv):
+        raise AscEmergenceStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _a214_clean_zero(fv)
+
+
+def _a214_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce tuple, list, or 1D non-bool ndarray of shape (3,) into a plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise AscEmergenceStepError(f"{code_prefix}: INVALID_VEC3")
+        try:
+            raw_seq = value.tolist()  # type: ignore[union-attr]
+        except (ValueError, TypeError, AttributeError, RuntimeError):
+            raise AscEmergenceStepError(f"{code_prefix}: INVALID_VEC3") from None
+        if type(raw_seq) is not list:
+            raise AscEmergenceStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise AscEmergenceStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise AscEmergenceStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a214_coerce_float(raw_seq[0], code_prefix),
+        _a214_coerce_float(raw_seq[1], code_prefix),
+        _a214_coerce_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise AscEmergenceStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a214_normalize_dir(
+    vec: Tuple[float, float, float],
+    code_prefix: str,
+) -> Tuple[float, float, float]:
+    """Max-scaled overflow-safe direction normalization (safe up to 1e308)."""
+    vmax = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    if not _a214_ISFINITE(vmax) or vmax <= _a214_MIN_DIRECTION_NORM:
+        raise AscEmergenceStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    sx, sy, sz = vec[0] / vmax, vec[1] / vmax, vec[2] / vmax
+    sn = _a214_HYPOT(sx, sy, sz)
+    if not _a214_ISFINITE(sn) or sn <= 0.0:
+        raise AscEmergenceStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    ux, uy, uz = sx / sn, sy / sn, sz / sn
+    if not (_a214_ISFINITE(ux) and _a214_ISFINITE(uy) and _a214_ISFINITE(uz)):
+        raise AscEmergenceStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (_a214_clean_zero(ux), _a214_clean_zero(uy), _a214_clean_zero(uz))
+
+
+def _a214_dedup_reasons(reasons: Sequence[str]) -> Tuple[str, ...]:
+    seen: Set[str] = set()
+    out: List[str] = []
+    for item in reasons:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+def _a214_assumed_facial_normal_from_fdi(fdi: int) -> Tuple[float, float, float]:
+    """CBCT_LPS (+L, +P, +S) quadrant facial-normal estimate from permanent FDI.
+
+    Anterior teeth (x1, x2, and canines x3 approximated as purely anterior) map to
+    ``(0.0, -1.0, 0.0)``; right posterior (quadrants 1, 4) maps to ``(-1.0, 0.0, 0.0)``;
+    left posterior (quadrants 2, 3) maps to ``(1.0, 0.0, 0.0)``.
+    """
+    tooth_num = fdi % 10
+    quadrant = fdi // 10
+    if tooth_num in (1, 2, 3):
+        return (0.0, -1.0, 0.0)
+    if quadrant in (1, 4):
+        return (-1.0, 0.0, 0.0)
+    return (1.0, 0.0, 0.0)
+
+
+def evaluate_chairside_asc_emergence_qc(
+    pose: Any,
+    crown_vertices_lps: Any,
+    crown_faces: Any,
+    *,
+    site_fdi: Optional[int] = None,
+    site_id: Optional[str] = None,
+    facial_normal_lps: Optional[Sequence[float]] = None,
+    measured_screw_channel_radius_mm: Optional[float] = None,
+    measured_pivot_offset_coronal_mm: Optional[float] = None,
+    asc_angle_deg: Optional[float] = None,
+    asc_tilt_direction_lps: Optional[Sequence[float]] = None,
+    is_esthetic_zone: Optional[bool] = None,
+    crown_cad_verified: bool = False,
+    preset_path: Optional[_a214_Union[_a214_Path, str, _a214_os.PathLike]] = None,
+    case_tag: str = "step6_asc_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib chairside adapter from ``EditPose`` + crown mesh to V2-132 ASC emergence QC.
+
+    - Takes site identity strictly from ``site_fdi`` / ``site_id`` kwargs (never reads
+      ``pose.fdi`` or ``pose.site_id``).
+    - Negates normalized ``EditPose.axis_lps`` (platform -> apex) to coronal
+      ``AscImplantSiteSpec.implant_axis_lps`` (apical -> coronal).
+    - When ``facial_normal_lps`` is omitted, estimates facial normal from permanent FDI
+      in ``CBCT_LPS`` (+L, +P, +S), approximating canines (x3) as purely anterior
+      ``(0, -1, 0)``, marks ``exit_facial_cos_assumed=True`` and
+      ``facial_incisal_margin_assumed=True``, and emits
+      ``FACIAL_NORMAL_ASSUMED_FROM_CBCT_AXES``.
+    - Rule-5 downgrade: emits ``ESTHETIC_ZONE_UNCONFIRMED`` whenever
+      ``is_esthetic_zone is None`` (even when ``site_fdi`` is given), plus adapter reasons
+      for unverified crown CAD, assumed Ti-base channel geometry, unconfirmed ASC angle,
+      and unconfirmed hex azimuth when ``asc_angle_deg > 0`` without tilt direction.
+      Preserves upstream ``FAIL``, downgrades upstream ``PASS`` to ``UNKNOWN`` if any
+      adapter reason is active, and never mutates ``review_graph``.
+    """
+    try:
+        clean_case_tag = _a214_CLEAN_TAG_STR(case_tag, "case_tag")
+    except (
+        AscEmergenceStepError,
+        _a214_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise AscEmergenceStepError("case_tag: INVALID_CASE_TAG") from None
+
+    if type(crown_cad_verified) is not bool:
+        raise AscEmergenceStepError("crown_cad_verified: INVALID_FLAG_TYPE")
+    if is_esthetic_zone is not None and type(is_esthetic_zone) is not bool:
+        raise AscEmergenceStepError("is_esthetic_zone: INVALID_FLAG_TYPE")
+
+    if review_graph is not None:
+        _a214_VALIDATE_RG(review_graph)
+
+    preset = load_asc_emergence_qc_preset(preset_path)
+
+    # Site identity strictly from kwargs (Opus 214-1: no pose.fdi / pose.site_id fallback).
+    if site_fdi is not None and site_id is not None:
+        raise AscEmergenceStepError("site_id: AMBIGUOUS_SITE_ID")
+    if site_fdi is not None:
+        if type(site_fdi) is not int or site_fdi not in _a214_VALID_PERMANENT_FDI:
+            raise AscEmergenceStepError("site_fdi: INVALID_PERMANENT_FDI")
+        resolved_fdi: Optional[int] = site_fdi
+        resolved_site_id = f"FDI-{site_fdi}"
+    elif site_id is not None:
+        if type(site_id) is not str:
+            raise AscEmergenceStepError("site_id: INVALID_SITE_ID")
+        try:
+            resolved_site_id = _a214_CLEAN_TAG_STR(site_id, "site_id")
+        except (
+            AscEmergenceStepError,
+            _a214_PHI_F06_GUARD_ERROR,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+        ):
+            raise AscEmergenceStepError("site_id: INVALID_SITE_ID") from None
+        resolved_fdi = None
+    else:
+        resolved_fdi = None
+        resolved_site_id = "SITE-UNCONFIRMED"
+
+    if pose is None:
+        raise AscEmergenceStepError("pose: INVALID_POSE")
+    try:
+        raw_plat = getattr(pose, "platform_lps")
+        raw_axis = getattr(pose, "axis_lps")
+    except (ValueError, TypeError, ArithmeticError, LookupError, AttributeError, RuntimeError):
+        raise AscEmergenceStepError("pose: INVALID_POSE") from None
+
+    platform_lps = _a214_coerce_vec3(raw_plat, "pose.platform_lps", max_abs=_MAX_COORD_MM)
+    axis_raw = _a214_coerce_vec3(raw_axis, "pose.axis_lps", max_abs=None)
+    axis_unit = _a214_normalize_dir(axis_raw, "pose.axis_lps")
+    # EditPose.axis_lps points platform -> apex; negate to coronal (apical -> coronal).
+    implant_axis_lps: Tuple[float, float, float] = (
+        _a214_clean_zero(-axis_unit[0]),
+        _a214_clean_zero(-axis_unit[1]),
+        _a214_clean_zero(-axis_unit[2]),
+    )
+
+    if facial_normal_lps is None:
+        facial_normal_assumed = True
+        if resolved_fdi is None:
+            raise AscEmergenceStepError("facial_normal_lps: MISSING_FACIAL_NORMAL")
+        eff_facial_normal = _a214_assumed_facial_normal_from_fdi(resolved_fdi)
+    else:
+        facial_normal_assumed = False
+        fac_raw = _a214_coerce_vec3(facial_normal_lps, "facial_normal_lps", max_abs=None)
+        eff_facial_normal = _a214_normalize_dir(fac_raw, "facial_normal_lps")
+
+    if _a214_CROSS_NORM3(implant_axis_lps, eff_facial_normal) <= _COLLINEAR_SIN_TOL:
+        raise AscEmergenceStepError("facial_normal_lps: COLLINEAR_FACIAL_NORMAL")
+
+    if is_esthetic_zone is None:
+        esthetic_zone_confirmed = False
+        eff_is_esthetic_zone = (
+            (resolved_fdi % 10) <= preset.esthetic_zone_max_tooth_number
+            if resolved_fdi is not None
+            else True
+        )
+    else:
+        esthetic_zone_confirmed = True
+        eff_is_esthetic_zone = is_esthetic_zone
+
+    if measured_screw_channel_radius_mm is None:
+        eff_radius = preset.assumed_screw_channel_radius_mm
+        radius_measured = False
+    else:
+        eff_radius = _a214_coerce_float(
+            measured_screw_channel_radius_mm, "measured_screw_channel_radius_mm"
+        )
+        if eff_radius <= 0.0 or eff_radius > _MAX_DIM_MM:
+            raise AscEmergenceStepError("measured_screw_channel_radius_mm: OUT_OF_RANGE")
+        radius_measured = True
+
+    if measured_pivot_offset_coronal_mm is None:
+        eff_pivot = preset.assumed_pivot_offset_coronal_mm
+        pivot_measured = False
+    else:
+        eff_pivot = _a214_coerce_float(
+            measured_pivot_offset_coronal_mm, "measured_pivot_offset_coronal_mm"
+        )
+        if eff_pivot < 0.0 or eff_pivot > _MAX_DIM_MM:
+            raise AscEmergenceStepError("measured_pivot_offset_coronal_mm: OUT_OF_RANGE")
+        pivot_measured = True
+
+    tibase_channel_geometry_measured = radius_measured and pivot_measured
+
+    if asc_angle_deg is None:
+        eff_asc_angle = preset.assumed_asc_angle_deg
+        asc_angle_confirmed = False
+    else:
+        eff_asc_angle = _a214_coerce_float(asc_angle_deg, "asc_angle_deg")
+        if eff_asc_angle < 0.0 or eff_asc_angle >= 90.0:
+            raise AscEmergenceStepError("asc_angle_deg: OUT_OF_RANGE")
+        asc_angle_confirmed = True
+
+    eff_tilt_dir: Optional[Tuple[float, float, float]]
+    if asc_tilt_direction_lps is None:
+        eff_tilt_dir = None
+    else:
+        tilt_raw = _a214_coerce_vec3(
+            asc_tilt_direction_lps, "asc_tilt_direction_lps", max_abs=None
+        )
+        eff_tilt_dir = _a214_normalize_dir(tilt_raw, "asc_tilt_direction_lps")
+        if _a214_CROSS_NORM3(implant_axis_lps, eff_tilt_dir) <= _COLLINEAR_SIN_TOL:
+            raise AscEmergenceStepError("asc_tilt_direction_lps: COLLINEAR_TILT_DIRECTION")
+
+    asc_hex_azimuth_confirmed = (eff_asc_angle == 0.0) or (eff_tilt_dir is not None)
+
+    try:
+        site_spec = _a214_SITE_SPEC_CLS(
+            site_id=resolved_site_id,
+            platform_lps=platform_lps,
+            implant_axis_lps=implant_axis_lps,
+            facial_normal_lps=eff_facial_normal,
+            screw_channel_radius_mm=eff_radius,
+            pivot_offset_coronal_mm=eff_pivot,
+            asc_angle_deg=eff_asc_angle,
+            asc_tilt_direction_lps=eff_tilt_dir,
+            is_esthetic_zone=eff_is_esthetic_zone,
+        )
+    except (
+        _a214_QC_ERROR_CLS,
+        _a214_QC_PHI_ERROR_CLS,
+        _a214_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc: INVALID_SITE_SPEC") from None
+
+    try:
+        qc = _a214_EVAL_QC(
+            site_spec,
+            crown_vertices_lps,
+            crown_faces,
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (
+        _a214_QC_ERROR_CLS,
+        _a214_QC_PHI_ERROR_CLS,
+        _a214_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc: EVALUATION_FAILED") from None
+
+    try:
+        diag = _a214_DIAG_FN((qc,), case_tag=clean_case_tag, review_graph=review_graph)
+    except AscEmergenceStepError:
+        raise
+    except (
+        _a214_QC_ERROR_CLS,
+        _a214_QC_PHI_ERROR_CLS,
+        _a214_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise AscEmergenceStepError("asc_emergence_qc: DIAGNOSTICS_FAILED") from None
+
+    upstream_status = diag["status"]
+    upstream_reasons: Tuple[str, ...] = tuple(diag["blocking_reasons"])
+
+    adapter_reason_list: List[str] = []
+    if not crown_cad_verified:
+        adapter_reason_list.append(_a214_REASON_CROWN_UNVERIFIED)
+    if not tibase_channel_geometry_measured:
+        adapter_reason_list.append(_a214_REASON_TIBASE_ASSUMED)
+    if not asc_angle_confirmed:
+        adapter_reason_list.append(_a214_REASON_ASC_ANGLE_UNCONFIRMED)
+    if not asc_hex_azimuth_confirmed:
+        adapter_reason_list.append(_a214_REASON_ASC_HEX_UNCONFIRMED)
+    if facial_normal_assumed:
+        adapter_reason_list.append(_a214_REASON_FACIAL_ASSUMED)
+    if not esthetic_zone_confirmed:
+        adapter_reason_list.append(_a214_REASON_ESTHETIC_UNCONFIRMED)
+    adapter_reasons: Tuple[str, ...] = tuple(adapter_reason_list)
+
+    if upstream_status == "FAIL":
+        effective_status = "FAIL"
+    elif upstream_status == "UNKNOWN" or len(adapter_reasons) > 0:
+        effective_status = "UNKNOWN"
+    else:
+        effective_status = "PASS"
+    effective_passed = effective_status == "PASS"
+    failure_reasons = _a214_dedup_reasons(upstream_reasons + adapter_reasons)
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "upstream_status": upstream_status,
+        "status": effective_status,
+        "effective_status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": failure_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "case_tag": clean_case_tag,
+        "site_id": resolved_site_id,
+        "site_fdi": resolved_fdi,
+        "caller_attested_crown_cad": crown_cad_verified,
+        "tibase_channel_geometry_measured": tibase_channel_geometry_measured,
+        "screw_channel_radius_measured": radius_measured,
+        "pivot_offset_measured": pivot_measured,
+        "asc_angle_confirmed": asc_angle_confirmed,
+        "asc_hex_azimuth_confirmed": asc_hex_azimuth_confirmed,
+        "facial_normal_assumed": facial_normal_assumed,
+        "esthetic_zone_confirmed": esthetic_zone_confirmed,
+        "exit_facial_cos_assumed": facial_normal_assumed,
+        "facial_incisal_margin_assumed": facial_normal_assumed,
+        "is_esthetic_zone": eff_is_esthetic_zone,
+        "screw_channel_radius_mm": eff_radius,
+        "pivot_offset_coronal_mm": eff_pivot,
+        "asc_angle_deg": eff_asc_angle,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a214_validate_formatted_lines(lines: Sequence[str]) -> Optional[str]:
+    for line in lines:
+        if type(line) is not str or not line or len(line) > _a214_MAX_DISCLAIMER_CHARS:
+            return None
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return None
+        try:
+            _a214_VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a214_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a214_PHI_F06_GUARD_ERROR:
+            return None
+    return "\n".join(lines)
+
+
+def _a214_map_display_reasons(reasons: Sequence[str]) -> Optional[Tuple[str, ...]]:
+    out: List[str] = []
+    for code in reasons:
+        mapped = _a214_REASON_DISPLAY.get(code)
+        if mapped is None:
+            return None
+        out.append(mapped)
+    return tuple(out)
+
+
+def format_asc_emergence_qc_status(
+    bundle: Optional[_a214_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for V2-132 ASC emergence QC.
+
+    - Independently re-verifies all governance tags, measurement/attestation flags,
+      assumption flags (``exit_facial_cos_assumed``, ``facial_incisal_margin_assumed``),
+      upstream ``diagnostics``, and Rule-5 downgrade consistency.
+    - Renders ``chưa đo (giả định)`` for exit cosine and facial-incisal margin whenever
+      computed under an assumed CBCT-axis facial normal.
+    - Returns static ``UNKNOWN (QC_UNAVAILABLE)`` on ``None``, ``error_code``, or tamper.
+    - If a tamper-verified ``FAIL`` bundle fails display F06 checks, falls back to static
+      ``FAIL`` status (never masking a verified ``FAIL`` as ``UNKNOWN``).
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a214_Mapping):
+        return _a214_UNKNOWN_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    upstream_status = bundle.get("upstream_status")
+    bundle_status = bundle.get("status")
+    bundle_eff_status = bundle.get("effective_status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    preset_source = bundle.get("preset_source")
+    evidence_tier = bundle.get("evidence_tier")
+    review_mode = bundle.get("review_mode")
+    req_confirm = bundle.get("requires_doctor_confirmation")
+    site_id = bundle.get("site_id")
+    site_fdi = bundle.get("site_fdi")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+
+    cad_verified = bundle.get("caller_attested_crown_cad")
+    tibase_measured = bundle.get("tibase_channel_geometry_measured")
+    radius_measured = bundle.get("screw_channel_radius_measured")
+    pivot_measured = bundle.get("pivot_offset_measured")
+    asc_angle_confirmed = bundle.get("asc_angle_confirmed")
+    asc_hex_confirmed = bundle.get("asc_hex_azimuth_confirmed")
+    facial_assumed = bundle.get("facial_normal_assumed")
+    esthetic_confirmed = bundle.get("esthetic_zone_confirmed")
+    exit_cos_assumed = bundle.get("exit_facial_cos_assumed")
+    facial_margin_assumed = bundle.get("facial_incisal_margin_assumed")
+    is_esthetic = bundle.get("is_esthetic_zone")
+
+    bundle_rad = bundle.get("screw_channel_radius_mm")
+    bundle_piv = bundle.get("pivot_offset_coronal_mm")
+    bundle_ang = bundle.get("asc_angle_deg")
+
+    if (
+        type(diag) is not dict
+        or type(upstream_status) is not str
+        or upstream_status not in ("PASS", "FAIL")
+        or type(bundle_status) is not str
+        or type(bundle_eff_status) is not str
+        or bundle_eff_status != bundle_status
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+        or type(preset_source) is not str
+        or preset_source not in _a214_ALLOWED_PRESET_SOURCES
+        or type(evidence_tier) is not str
+        or evidence_tier != "ESTIMATED"
+        or type(review_mode) is not str
+        or review_mode != "draft_ai"
+        or req_confirm is not True
+        or type(site_id) is not str
+        or (
+            site_fdi is not None
+            and (type(site_fdi) is not int or site_fdi not in _a214_VALID_PERMANENT_FDI)
+        )
+        or type(cad_verified) is not bool
+        or type(tibase_measured) is not bool
+        or type(radius_measured) is not bool
+        or type(pivot_measured) is not bool
+        or type(asc_angle_confirmed) is not bool
+        or type(asc_hex_confirmed) is not bool
+        or type(facial_assumed) is not bool
+        or type(esthetic_confirmed) is not bool
+        or type(exit_cos_assumed) is not bool
+        or type(facial_margin_assumed) is not bool
+        or type(is_esthetic) is not bool
+        or type(bundle_rad) is not float
+        or not _a214_ISFINITE(bundle_rad)
+        or bundle_rad <= 0.0
+        or bundle_rad > _MAX_DIM_MM
+        or type(bundle_piv) is not float
+        or not _a214_ISFINITE(bundle_piv)
+        or bundle_piv < 0.0
+        or bundle_piv > _MAX_DIM_MM
+        or type(bundle_ang) is not float
+        or not _a214_ISFINITE(bundle_ang)
+        or bundle_ang < 0.0
+        or bundle_ang >= 90.0
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    if (
+        tibase_measured is not (radius_measured and pivot_measured)
+        or exit_cos_assumed is not facial_assumed
+        or facial_margin_assumed is not facial_assumed
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    if site_fdi is not None and site_id != f"FDI-{site_fdi}":
+        return _a214_UNKNOWN_QC_STATUS
+    if facial_assumed and site_fdi is None:
+        return _a214_UNKNOWN_QC_STATUS
+    if bundle_ang == 0.0 and not asc_hex_confirmed:
+        return _a214_UNKNOWN_QC_STATUS
+    if not asc_angle_confirmed and bundle_ang != 0.0:
+        return _a214_UNKNOWN_QC_STATUS
+
+    try:
+        _a214_validate_preset_disclaimer(disclaimer_vi)
+        clean_site_id = _a214_CLEAN_TAG_STR(site_id, "site_id")
+    except (AscEmergenceStepError, _a214_PHI_F06_GUARD_ERROR):
+        return _a214_UNKNOWN_QC_STATUS
+    if clean_site_id != site_id:
+        return _a214_UNKNOWN_QC_STATUS
+
+    if any(type(r) is not str for r in bundle_reasons) or any(
+        type(r) is not str for r in bundle_adapter_reasons
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_overall = diag.get("overall_status")
+    diag_passed = diag.get("passed")
+    diag_reasons = diag.get("blocking_reasons")
+    diag_sites = diag.get("sites")
+
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL")
+        or diag_status != upstream_status
+        or diag_overall != diag_status
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+        or diag.get("n_sites") != 1
+        or type(diag_sites) is not list
+        or len(diag_sites) != 1
+        or type(diag_sites[0]) is not dict
+        or not isinstance(diag_reasons, (list, tuple))
+        or any(
+            type(r) is not str or r not in _a214_ALLOWED_UPSTREAM_REASONS
+            for r in diag_reasons
+        )
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (
+        diag_status == "FAIL" and len(diag_reasons) == 0
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    site = diag_sites[0]
+    site_reasons = site.get("failure_reasons")
+    topo_ok = site.get("mesh_topology_valid")
+    exits_ok = site.get("channel_exits_crown")
+    site_ang = site.get("asc_angle_deg")
+    site_rad = site.get("screw_channel_radius_mm")
+    site_piv = site.get("pivot_offset_coronal_mm")
+
+    if (
+        site.get("site_id") != site_id
+        or site.get("status") != diag_status
+        or site.get("passed") is not diag_passed
+        or site.get("is_esthetic_zone") is not is_esthetic
+        or not isinstance(site_reasons, (list, tuple))
+        or tuple(site_reasons) != tuple(diag_reasons)
+        or type(topo_ok) is not bool
+        or type(exits_ok) is not bool
+        or (not topo_ok and exits_ok)
+        or type(site_ang) is not float
+        or not _a214_ISFINITE(site_ang)
+        or site_ang != bundle_ang
+        or type(site_rad) is not float
+        or not _a214_ISFINITE(site_rad)
+        or site_rad != bundle_rad
+        or type(site_piv) is not float
+        or not _a214_ISFINITE(site_piv)
+        or site_piv != bundle_piv
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    exit_cos = site.get("exit_facial_cos")
+    fac_mrg = site.get("facial_incisal_margin_mm")
+    ch_len = site.get("channel_length_mm")
+    min_wall = site.get("min_wall_thickness_mm")
+
+    if topo_ok and exits_ok:
+        if (
+            type(exit_cos) is not float
+            or not _a214_ISFINITE(exit_cos)
+            or abs(exit_cos) > 1.0
+            or type(fac_mrg) is not float
+            or not _a214_ISFINITE(fac_mrg)
+            or fac_mrg < 0.0
+            or type(ch_len) is not float
+            or not _a214_ISFINITE(ch_len)
+            or ch_len <= 0.0
+            or type(min_wall) is not float
+            or not _a214_ISFINITE(min_wall)
+            or min_wall < 0.0
+        ):
+            return _a214_UNKNOWN_QC_STATUS
+    else:
+        if (
+            exit_cos is not None
+            or fac_mrg is not None
+            or ch_len is not None
+            or min_wall is not None
+        ):
+            return _a214_UNKNOWN_QC_STATUS
+
+    # Independently recompute Rule-5 downgrade verdict.
+    exp_adapter_list: List[str] = []
+    if not cad_verified:
+        exp_adapter_list.append(_a214_REASON_CROWN_UNVERIFIED)
+    if not tibase_measured:
+        exp_adapter_list.append(_a214_REASON_TIBASE_ASSUMED)
+    if not asc_angle_confirmed:
+        exp_adapter_list.append(_a214_REASON_ASC_ANGLE_UNCONFIRMED)
+    if not asc_hex_confirmed:
+        exp_adapter_list.append(_a214_REASON_ASC_HEX_UNCONFIRMED)
+    if facial_assumed:
+        exp_adapter_list.append(_a214_REASON_FACIAL_ASSUMED)
+    if not esthetic_confirmed:
+        exp_adapter_list.append(_a214_REASON_ESTHETIC_UNCONFIRMED)
+    exp_adapter = tuple(exp_adapter_list)
+    exp_combined = _a214_dedup_reasons(tuple(diag_reasons) + exp_adapter)
+
+    if diag_status == "FAIL":
+        exp_status = "FAIL"
+        exp_passed = False
+    elif len(exp_adapter) > 0:
+        exp_status = "UNKNOWN"
+        exp_passed = False
+    else:
+        exp_status = "PASS"
+        exp_passed = True
+
+    if (
+        bundle_status != exp_status
+        or bundle_passed is not exp_passed
+        or tuple(bundle_adapter_reasons) != exp_adapter
+        or tuple(bundle_reasons) != exp_combined
+    ):
+        return _a214_UNKNOWN_QC_STATUS
+
+    # Tamper verification passed; map reason codes via closed display table.
+    disp_adapter = _a214_map_display_reasons(exp_adapter)
+    disp_combined = _a214_map_display_reasons(exp_combined)
+    if disp_adapter is None or disp_combined is None:
+        return _a214_FAIL_QC_STATUS if exp_status == "FAIL" else _a214_UNKNOWN_QC_STATUS
+
+    if exp_status == "FAIL":
+        line1 = (
+            f"{_a214_FAIL_LABEL} · ESTIMATED · draft_ai · "
+            f"nguồn {preset_source} · cần bác sĩ xác nhận"
+        )
+    elif exp_status == "UNKNOWN":
+        line1 = (
+            f"{_a214_STATUS_TITLE}: UNKNOWN ({', '.join(disp_adapter)}) · "
+            f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+        )
+    else:
+        line1 = (
+            f"{_a214_STATUS_TITLE}: PASS · ESTIMATED · draft_ai · "
+            f"nguồn {preset_source} · cần bác sĩ xác nhận"
+        )
+
+    angle_tag = f"{site_ang:.1f} độ" if asc_angle_confirmed else f"{site_ang:.1f} độ (giả định)"
+    if not topo_ok:
+        metrics_body = "Lưới mão không hợp lệ về cấu trúc (chưa đo)"
+    elif not exits_ok:
+        metrics_body = "Kênh vít không thoát bề mặt mão (chưa đo)"
+    else:
+        if exit_cos_assumed or facial_margin_assumed:
+            cos_txt = "chưa đo (giả định)"
+            mrg_txt = "chưa đo (giả định)"
+        else:
+            cos_txt = f"{exit_cos:.2f}"
+            mrg_txt = f"{fac_mrg:.2f} mm"
+        metrics_body = (
+            f"Vách sứ nhỏ nhất: {min_wall:.2f} mm · "
+            f"Chiều dài kênh: {ch_len:.2f} mm · "
+            f"Cos mặt ngoài: {cos_txt} · "
+            f"Lề thẩm mỹ rìa cắn: {mrg_txt}"
+        )
+
+    reasons_suffix = f" · Lý do: {', '.join(disp_combined)}" if disp_combined else ""
+    line2 = f"Vị trí: {site_id} · Góc ASC: {angle_tag} · {metrics_body}{reasons_suffix}"
+
+    notes: List[str] = []
+    if not cad_verified:
+        notes.append("lưới mão xem trước chưa xác minh CAD sau cùng")
+    if not tibase_measured:
+        notes.append(
+            f"kênh vít giả định bán kính {site_rad:.2f} mm và tâm xoay {site_piv:.2f} mm"
+        )
+    if not asc_angle_confirmed:
+        notes.append("góc bẻ kênh vít lấy mặc định 0.0 độ")
+    if not asc_hex_confirmed:
+        notes.append("chưa khai báo hướng nghiêng lục giác nội trụ cho góc ASC")
+    if facial_assumed:
+        notes.append("pháp tuyến mặt ngoài giả định theo trục CBCT")
+    if not esthetic_confirmed:
+        notes.append("vùng thẩm mỹ chưa được bác sĩ xác nhận")
+
+    if exp_status == "FAIL" and len(disp_adapter) > 0:
+        line3 = (
+            f"FAIL tính trên giá trị giả định ({', '.join(disp_adapter)}): "
+            f"{'; '.join(notes)} — cần bác sĩ xác nhận."
+        )
+    elif len(notes) > 0:
+        line3 = f"Giả định chưa xác minh: {'; '.join(notes)} — cần bác sĩ xác nhận."
+    else:
+        line3 = (
+            f"Thông số thực tế tại ghế đã khai báo (kênh vít {site_rad:.2f} mm, "
+            f"tâm xoay {site_piv:.2f} mm, CAD đã xác minh, vùng thẩm mỹ "
+            f"{'có' if is_esthetic else 'không'}) — vẫn cần bác sĩ kiểm tra và xác nhận."
+        )
+
+    formatted = _a214_validate_formatted_lines((line1, line2, line3))
+    if formatted is None:
+        return _a214_FAIL_QC_STATUS if exp_status == "FAIL" else _a214_UNKNOWN_QC_STATUS
+    return formatted
