@@ -1,0 +1,22 @@
+{
+  "preset_id": "drill_sequence_qc_ivn",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "requires_doctor_confirmation": true,
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "Tham số kiểm định trình tự mũi khoan hướng dẫn NHÁP do ImplantVN đặt (KHÔNG phải ngưỡng lâm sàng hay thông số hãng đã duyệt). Giả định danh định chưa đo: nominal_rpm=800 và assumed_irrigation=true là giả định mặc định khi catalog chưa khai báo theo từng mũi; khe hở ống–mũi (max_sleeve_radial_play_mm=2.0 mm) chỉ kiểm va chạm, KHÔNG kiểm độ rơ dẫn hướng vì DrillSpec chưa có Ø thân/khoá mũi (shank/key Ø); các kit có drill_tip_length_mm > 1.0 mm sẽ gắn cờ ESTIMATED FAIL để bác sĩ đối chiếu phác đồ hãng và xác nhận lâm sàng. RESEARCH ONLY.",
+  "parameters": {
+    "max_diameter_step_jump_mm": 1.0,
+    "min_final_underprep_mm": 1.25,
+    "max_final_overprep_mm": 0.0,
+    "min_sleeve_radial_clearance_mm": 0.02,
+    "max_sleeve_radial_play_mm": 2.0,
+    "min_irrigation_clearance_mm": 0.02,
+    "max_rpm": 1200.0,
+    "require_irrigation": true,
+    "max_apical_overdrill_allowance_mm": 1.0,
+    "nominal_rpm": 800.0,
+    "assumed_irrigation": true
+  }
+}

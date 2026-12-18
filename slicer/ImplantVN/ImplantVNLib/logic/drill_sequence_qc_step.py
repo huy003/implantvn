@@ -17,10 +17,11 @@ Design invariants:
 """
 from __future__ import annotations
 
-from dataclasses import fields as _dc_fields
+from dataclasses import dataclass, fields as _dc_fields
 from fractions import Fraction
 import json
 import math
+from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 import unicodedata
 
@@ -31,6 +32,7 @@ from ivn.drill_sequence_qc import (
     OsteotomyDrillStep,
     OsteotomySequenceQC,
     OsteotomySequenceThresholds,
+    evaluate_guided_osteotomy_sequence_qc,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
@@ -47,9 +49,14 @@ from ivn.review import (
 )
 
 __all__ = [
+    "DEFAULT_DRILL_SEQUENCE_QC_PRESET",
+    "DrillSequenceQCPreset",
     "DrillSequenceQCStepError",
     "PhiF06GuardError",
+    "evaluate_drilling_sequence_with_preset",
+    "format_drill_sequence_qc_status",
     "guided_osteotomy_sequence_diagnostics",
+    "load_drill_sequence_qc_preset",
 ]
 
 
@@ -63,11 +70,13 @@ _GUARD_NESTED = validate_clean_nested_payload
 _GUARD_DC_DICT = validate_strict_dataclass_dict
 _GUARD_CLOSED_REASONS = validate_closed_failure_reasons
 _JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
 _UNICODE_NORMALIZE = unicodedata.normalize
 
 _QC_CLS = OsteotomySequenceQC
 _STEP_CLS = OsteotomyDrillStep
 _THRESH_CLS = OsteotomySequenceThresholds
+_EVAL_SEQ_QC = evaluate_guided_osteotomy_sequence_qc
 _RG_CLS = ReviewGraph
 _RG_EXPECTED_KEYS: FrozenSet[str] = frozenset(ReviewGraph().__dict__.keys())
 _RG_LEGACY_KEYS: FrozenSet[str] = frozenset({"a", "log"})
@@ -944,3 +953,405 @@ def guided_osteotomy_sequence_diagnostics(
     except (TypeError, ValueError):
         raise DrillSequenceQCStepError("payload failed allow_nan=False JSON serialization") from None
     return payload
+
+
+DEFAULT_DRILL_SEQUENCE_QC_PRESET: Path = (
+    Path(__file__).resolve().parents[4] / "config" / "presets" / "drill_sequence_qc_ivn.json"
+)
+_PRESET_TOKEN_FIRST_CHARS: FrozenSet[str] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+_PRESET_TOKEN_REST_CHARS: FrozenSet[str] = _PRESET_TOKEN_FIRST_CHARS | frozenset("_.-")
+_DRILL_QC_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "preset_id",
+        "preset_source",
+        "requires_doctor_confirmation",
+        "evidence_tier",
+        "review_mode",
+        "status_label",
+        "disclaimer_vi",
+        "parameters",
+    }
+)
+_DRILL_QC_PRESET_PARAM_KEYS: FrozenSet[str] = frozenset(
+    {
+        "max_diameter_step_jump_mm",
+        "min_final_underprep_mm",
+        "max_final_overprep_mm",
+        "min_sleeve_radial_clearance_mm",
+        "max_sleeve_radial_play_mm",
+        "min_irrigation_clearance_mm",
+        "max_rpm",
+        "require_irrigation",
+        "max_apical_overdrill_allowance_mm",
+        "nominal_rpm",
+        "assumed_irrigation",
+    }
+)
+_UNKNOWN_QC_STATUS: str = (
+    "QC trình tự khoan: UNKNOWN (không chứng nhận được) · ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+
+@dataclass(frozen=True)
+class DrillSequenceQCPreset:
+    """Validated chairside preset for guided osteotomy sequence QC (always draft ESTIMATED)."""
+
+    preset_id: str
+    preset_source: str
+    thresholds: OsteotomySequenceThresholds
+    max_apical_overdrill_allowance_mm: float
+    nominal_rpm: float
+    assumed_irrigation: bool
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _is_valid_preset_token(value: object) -> bool:
+    """Exact equivalent of ``\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\\Z`` without importing ``re``."""
+    return (
+        type(value) is str
+        and 1 <= len(value) <= 64
+        and value[0] in _PRESET_TOKEN_FIRST_CHARS
+        and all(ch in _PRESET_TOKEN_REST_CHARS for ch in value[1:])
+    )
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise DrillSequenceQCStepError("drill_sequence_qc_preset: non-finite JSON constant not allowed")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise DrillSequenceQCStepError("drill_sequence_qc_preset: duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    field_name: str,
+    *,
+    allow_zero: bool = False,
+    max_value: float = _MAX_FINITE_MM,
+) -> float:
+    """Validate JSON int/float (rejecting bool/subclasses/NaN/Inf/overflow) and return built-in float."""
+    if type(value) not in (int, float):
+        raise DrillSequenceQCStepError(f"{field_name}: expected finite built-in int or float")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise DrillSequenceQCStepError(f"{field_name}: numeric overflow") from None
+    if not math.isfinite(fv):
+        raise DrillSequenceQCStepError(f"{field_name}: non-finite number rejected")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise DrillSequenceQCStepError(f"{field_name}: negative zero forbidden")
+    if abs(fv) > max_value:
+        raise DrillSequenceQCStepError(f"{field_name}: magnitude exceeds bound")
+    if allow_zero:
+        if fv < 0.0:
+            raise DrillSequenceQCStepError(f"{field_name}: must be >= 0")
+    else:
+        if fv <= 0.0:
+            raise DrillSequenceQCStepError(f"{field_name}: must be > 0")
+    return 0.0 if fv == 0.0 else fv
+
+
+def load_drill_sequence_qc_preset(
+    preset_path: Optional[Union[Path, str]] = None,
+) -> DrillSequenceQCPreset:
+    """Fail-closed, F06 zero-echo loader for ``config/presets/drill_sequence_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_DRILL_SEQUENCE_QC_PRESET
+    elif isinstance(preset_path, Path):
+        path = preset_path
+    elif type(preset_path) is str:
+        if not preset_path.strip():
+            raise DrillSequenceQCStepError("preset_path: empty path rejected")
+        path = Path(preset_path)
+    else:
+        raise DrillSequenceQCStepError("preset_path: expected Path, str, or None")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise DrillSequenceQCStepError("drill_sequence_qc_preset: unreadable preset file") from None
+
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except DrillSequenceQCStepError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        raise DrillSequenceQCStepError("drill_sequence_qc_preset: invalid JSON syntax") from None
+
+    if type(raw) is not dict:
+        raise DrillSequenceQCStepError("drill_sequence_qc_preset: expected JSON object")
+
+    raw_keys = set(raw.keys())
+    missing = sorted(_DRILL_QC_PRESET_TOP_KEYS - raw_keys)
+    if missing:
+        raise DrillSequenceQCStepError(f"{missing[0]}: missing required key")
+    if raw_keys - _DRILL_QC_PRESET_TOP_KEYS:
+        raise DrillSequenceQCStepError("drill_sequence_qc_preset: unexpected unknown key")
+
+    preset_id = raw["preset_id"]
+    if not _is_valid_preset_token(preset_id):
+        raise DrillSequenceQCStepError("preset_id: expected clean ASCII token")
+    try:
+        preset_id = _GUARD_CLEAN_ID(preset_id, field_name="preset_id")
+    except PhiF06GuardError:
+        raise DrillSequenceQCStepError("preset_id: rejected by F06 identifier guard") from None
+
+    preset_source = raw["preset_source"]
+    if not _is_valid_preset_token(preset_source):
+        raise DrillSequenceQCStepError("preset_source: expected clean ASCII token")
+    try:
+        preset_source = _GUARD_CLEAN_ID(preset_source, field_name="preset_source")
+    except PhiF06GuardError:
+        raise DrillSequenceQCStepError("preset_source: rejected by F06 identifier guard") from None
+
+    if raw["requires_doctor_confirmation"] is not True:
+        raise DrillSequenceQCStepError("requires_doctor_confirmation: expected bool True")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise DrillSequenceQCStepError("evidence_tier: expected 'ESTIMATED'")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise DrillSequenceQCStepError("review_mode: expected 'draft_ai'")
+    if type(raw["status_label"]) is not str or raw["status_label"] != "ESTIMATED":
+        raise DrillSequenceQCStepError("status_label: expected 'ESTIMATED'")
+    disclaimer = raw["disclaimer_vi"]
+    if type(disclaimer) is not str or not disclaimer.strip():
+        raise DrillSequenceQCStepError("disclaimer_vi: expected non-empty str")
+
+    params = raw["parameters"]
+    if type(params) is not dict:
+        raise DrillSequenceQCStepError("parameters: expected JSON object")
+
+    param_keys = set(params.keys())
+    missing_p = sorted(_DRILL_QC_PRESET_PARAM_KEYS - param_keys)
+    if missing_p:
+        raise DrillSequenceQCStepError(f"{missing_p[0]}: missing required key")
+    if param_keys - _DRILL_QC_PRESET_PARAM_KEYS:
+        raise DrillSequenceQCStepError("parameters: unexpected unknown key")
+
+    max_jump = _preset_exact_float(
+        params["max_diameter_step_jump_mm"], "max_diameter_step_jump_mm", allow_zero=True
+    )
+    min_underprep = _preset_exact_float(
+        params["min_final_underprep_mm"], "min_final_underprep_mm", allow_zero=True
+    )
+    max_overprep = _preset_exact_float(
+        params["max_final_overprep_mm"], "max_final_overprep_mm", allow_zero=True
+    )
+    min_sleeve = _preset_exact_float(
+        params["min_sleeve_radial_clearance_mm"],
+        "min_sleeve_radial_clearance_mm",
+        allow_zero=True,
+    )
+    max_play = _preset_exact_float(
+        params["max_sleeve_radial_play_mm"], "max_sleeve_radial_play_mm", allow_zero=True
+    )
+    if _dec_frac(min_sleeve) > _dec_frac(max_play):
+        raise DrillSequenceQCStepError(
+            "parameters: min_sleeve_radial_clearance_mm exceeds max_sleeve_radial_play_mm"
+        )
+    min_irrig = _preset_exact_float(
+        params["min_irrigation_clearance_mm"], "min_irrigation_clearance_mm", allow_zero=True
+    )
+    max_rpm = _preset_exact_float(
+        params["max_rpm"], "max_rpm", allow_zero=False, max_value=_MAX_FINITE_RPM
+    )
+    req_irrig = _step_exact_bool(params["require_irrigation"], "require_irrigation")
+    max_overdrill = _preset_exact_float(
+        params["max_apical_overdrill_allowance_mm"],
+        "max_apical_overdrill_allowance_mm",
+        allow_zero=True,
+    )
+    nominal_rpm = _preset_exact_float(
+        params["nominal_rpm"], "nominal_rpm", allow_zero=False, max_value=_MAX_FINITE_RPM
+    )
+    assumed_irrig = _step_exact_bool(params["assumed_irrigation"], "assumed_irrigation")
+
+    try:
+        thresholds = _THRESH_CLS(
+            max_diameter_step_jump_mm=max_jump,
+            min_final_underprep_mm=min_underprep,
+            max_final_overprep_mm=max_overprep,
+            min_sleeve_radial_clearance_mm=min_sleeve,
+            max_sleeve_radial_play_mm=max_play,
+            min_irrigation_clearance_mm=min_irrig,
+            max_rpm=max_rpm,
+            require_irrigation=req_irrig,
+        )
+    except (DrillSequenceQCError, PhiF06GuardError, TypeError, ValueError):
+        raise DrillSequenceQCStepError("drill_sequence_qc_preset: invalid thresholds") from None
+
+    return DrillSequenceQCPreset(
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        max_apical_overdrill_allowance_mm=max_overdrill,
+        nominal_rpm=nominal_rpm,
+        assumed_irrigation=assumed_irrig,
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def evaluate_drilling_sequence_with_preset(
+    sequence: Any,
+    *,
+    preset_path: Optional[Union[Path, str]] = None,
+    site_id: str = "ACTIVE_SITE",
+) -> Tuple[OsteotomySequenceQC, Dict[str, Any], DrillSequenceQCPreset]:
+    """Adapt a validated :class:`ivn.drill_protocol.DrillingSequence` to V2-112 QC & diagnostics."""
+    from ivn.drill_protocol import DrillingSequence
+    from ivn.guide import GuideError
+
+    if type(sequence) is not DrillingSequence:
+        raise DrillSequenceQCStepError("sequence: exact DrillingSequence instance required")
+    try:
+        sequence.validate()
+    except (GuideError, TypeError, ValueError):
+        raise DrillSequenceQCStepError("sequence: failed DrillingSequence validation") from None
+
+    clean_site_id = _GUARD_CLEAN_ID(site_id, field_name="site_id")
+    preset = load_drill_sequence_qc_preset(preset_path)
+
+    for val, name in (
+        (sequence.sleeve.offset_mm, "sleeve.offset_mm"),
+        (sequence.sleeve.height_mm, "sleeve.height_mm"),
+        (sequence.sleeve.lip_height_mm, "sleeve.lip_height_mm"),
+        (sequence.sleeve.inner_diameter_mm, "sleeve.inner_diameter_mm"),
+        (sequence.plan.diameter_mm, "plan.diameter_mm"),
+        (sequence.plan.length_mm, "plan.length_mm"),
+        (sequence.kit.drill_tip_length_mm, "kit.drill_tip_length_mm"),
+    ):
+        if type(val) not in (int, float) or not math.isfinite(float(val)):
+            raise DrillSequenceQCStepError(f"{name}: finite numeric value required")
+
+    stack_f = (
+        _dec_frac(sequence.sleeve.offset_mm)
+        + _dec_frac(sequence.sleeve.height_mm)
+        + _dec_frac(sequence.sleeve.lip_height_mm)
+    )
+    target_f = _dec_frac(sequence.plan.length_mm) + _dec_frac(sequence.kit.drill_tip_length_mm)
+    if target_f <= 0:
+        raise DrillSequenceQCStepError("target_depth_mm: must be > 0")
+    target_depth_mm = _canon_float(target_f, "target_depth_mm")
+    sleeve_inner_f = _dec_frac(sequence.sleeve.inner_diameter_mm)
+    sleeve_inner_mm = _canon_float(sleeve_inner_f, "sleeve_inner_diameter_mm")
+
+    qc_steps: List[OsteotomyDrillStep] = []
+    for step in sequence.steps:
+        if type(step.tip_depth_mm) not in (int, float) or not math.isfinite(float(step.tip_depth_mm)):
+            raise DrillSequenceQCStepError("target_depth_mm: non-finite step tip_depth_mm")
+        if _dec_frac(step.tip_depth_mm) - stack_f != target_f:
+            raise DrillSequenceQCStepError("target_depth_mm: frame mismatch")
+        if type(step.drill_diameter_mm) not in (int, float) or not math.isfinite(
+            float(step.drill_diameter_mm)
+        ):
+            raise DrillSequenceQCStepError("diameter_mm: non-finite step drill_diameter_mm")
+        drill_d_f = _dec_frac(step.drill_diameter_mm)
+        diameter_mm = _canon_float(drill_d_f, "diameter_mm")
+        radial_clr_f = _HALF * (sleeve_inner_f - drill_d_f)
+        irrigation_clr_mm = (
+            0.0 if radial_clr_f <= 0 else _canon_float(radial_clr_f, "irrigation_clearance_radial_mm")
+        )
+        qc_steps.append(
+            _STEP_CLS(
+                step_index=_step_exact_int(step.step_index, "step_index"),
+                drill_id=step.drill_ref,
+                diameter_mm=diameter_mm,
+                target_depth_mm=target_depth_mm,
+                sleeve_inner_diameter_mm=sleeve_inner_mm,
+                rpm=preset.nominal_rpm,
+                has_internal_or_external_irrigation=preset.assumed_irrigation,
+                irrigation_clearance_radial_mm=irrigation_clr_mm,
+                is_countersink=False,
+            )
+        )
+
+    qc = _EVAL_SEQ_QC(
+        tuple(qc_steps),
+        planned_implant_diameter_mm=float(sequence.plan.diameter_mm),
+        planned_implant_length_mm=float(sequence.plan.length_mm),
+        max_apical_overdrill_allowance_mm=preset.max_apical_overdrill_allowance_mm,
+        thresholds=preset.thresholds,
+        site_id=clean_site_id,
+    )
+    diag = guided_osteotomy_sequence_diagnostics(qc, case_tag="step7_drill_qc")
+    return qc, diag, preset
+
+
+def format_drill_sequence_qc_status(
+    qc: Optional[OsteotomySequenceQC],
+    diag: Optional[Dict[str, Any]],
+    preset: Optional[DrillSequenceQCPreset],
+) -> str:
+    """Format a chairside Vietnamese QC summary line with explicit unmeasured-assumption disclosure."""
+    if (
+        qc is None
+        or diag is None
+        or preset is None
+        or type(diag) is not dict
+        or not isinstance(preset, DrillSequenceQCPreset)
+        or not (
+            hasattr(qc, "max_diameter_step_jump_mm_measured")
+            and hasattr(qc, "final_diameter_mm")
+        )
+    ):
+        return _UNKNOWN_QC_STATUS
+
+    overall = diag.get("overall_status")
+    if overall not in ("PASS", "FAIL"):
+        return _UNKNOWN_QC_STATUS
+    if (
+        not _is_valid_preset_token(preset.preset_source)
+        or type(preset.nominal_rpm) is not float
+        or not math.isfinite(preset.nominal_rpm)
+    ):
+        return _UNKNOWN_QC_STATUS
+
+    disclosure = (
+        f" · Giả định: RPM {preset.nominal_rpm:.0f} & tưới nguội (không đo)"
+        " · khe ống–mũi chỉ kiểm va chạm, CHƯA kiểm dẫn hướng (thiếu Ø thân/khoá mũi)"
+    )
+
+    if overall == "PASS":
+        jump_val = qc.max_diameter_step_jump_mm_measured
+        final_val = qc.final_diameter_mm
+        jump_txt = (
+            "—"
+            if jump_val is None or type(jump_val) is not float or not math.isfinite(jump_val)
+            else f"{jump_val:.2f} mm"
+        )
+        final_txt = (
+            "—"
+            if final_val is None or type(final_val) is not float or not math.isfinite(final_val)
+            else f"{final_val:.2f} mm"
+        )
+        return (
+            f"QC trình tự khoan: PASS · ESTIMATED · draft_ai · nguồn {preset.preset_source}"
+            f" · cần bác sĩ xác nhận · ΔØ_max {jump_txt} · Ø_cuối {final_txt}{disclosure}"
+        )
+
+    blocking = diag.get("blocking_reasons")
+    if (
+        not isinstance(blocking, (list, tuple))
+        or not blocking
+        or not all(type(code) is str and code in _ALLOWED_REASONS for code in blocking)
+    ):
+        return _UNKNOWN_QC_STATUS
+    return (
+        f"QC trình tự khoan: FAIL ({', '.join(blocking)}) · ESTIMATED · draft_ai"
+        f" · nguồn {preset.preset_source} · cần bác sĩ xác nhận{disclosure}"
+    )

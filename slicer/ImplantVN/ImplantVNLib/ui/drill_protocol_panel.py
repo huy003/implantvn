@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 from ivn.drill_protocol import build_drill_stop_mesh, build_drilling_sequence
+from ivn.drill_sequence_qc import DrillSequenceQCError
 from ivn.guide import GuideError
+from ivn.phi_f06_guard import PhiF06GuardError
 from ivn.report_data import build_drill_protocol_table
+from ..logic.drill_sequence_qc_step import (
+    DrillSequenceQCStepError,
+    evaluate_drilling_sequence_with_preset,
+    format_drill_sequence_qc_status,
+)
 from ..logic.mrml_bridge import model_node_from_mesh_lps
 
 
 class DrillProtocolPanel:
     _selection_signal = "currentCellChanged(int,int,int,int)"
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, qc_preset_path=None):
         import qt
 
         self.widget = qt.QWidget(parent) if parent is not None else qt.QWidget()
@@ -27,6 +34,7 @@ class DrillProtocolPanel:
         layout.addWidget(self.status)
         layout.addWidget(self.table)
         self.preview_node = None
+        self._qc_preset_path = qc_preset_path
         self.clear()
         self.table.connect(self._selection_signal, self._preview)
         self.widget.connect("destroyed(QObject*)", self._remove_preview)
@@ -49,11 +57,14 @@ class DrillProtocolPanel:
     def clear(self, reason="Chưa có trình tự khoan"):
         self._remove_preview()
         self.sequence = None
+        self.sequence_qc = None
+        self.sequence_qc_diagnostics = None
+        self.sequence_qc_error = None
         self._opening = None
         self.table.setRowCount(0)
         self.status.setText(f"BLOCKED · {reason}")
 
-    def refresh(self, plan, sleeve, kit, catalog_review, *, opening_direction_lps):
+    def refresh(self, plan, sleeve, kit, catalog_review, *, opening_direction_lps, qc_preset_path=None):
         import qt
 
         self.clear()
@@ -71,8 +82,21 @@ class DrillProtocolPanel:
             for col, value in enumerate(values):
                 self.table.setItem(row, col, qt.QTableWidgetItem(value))
         self.table.resizeColumnsToContents()
-        self.status.setText(f'{data["title"]}\nChọn một bước để xem cữ 3D. Nguồn {data["source"]}')
         self.sequence = sequence
+        eff_preset = qc_preset_path if qc_preset_path is not None else getattr(self, "_qc_preset_path", None)
+        try:
+            qc, diag, preset = evaluate_drilling_sequence_with_preset(sequence, preset_path=eff_preset)
+        except (DrillSequenceQCStepError, DrillSequenceQCError, PhiF06GuardError, GuideError, TypeError, ValueError):
+            self.sequence_qc = None
+            self.sequence_qc_diagnostics = None
+            self.sequence_qc_error = "QC_UNAVAILABLE"
+            qc_line = format_drill_sequence_qc_status(None, None, None)
+        else:
+            self.sequence_qc = qc
+            self.sequence_qc_diagnostics = diag
+            self.sequence_qc_error = None
+            qc_line = format_drill_sequence_qc_status(qc, diag, preset)
+        self.status.setText(f'{data["title"]}\nChọn một bước để xem cữ 3D. Nguồn {data["source"]}\n{qc_line}')
         self.table.setCurrentCell(0, 0)
 
     def _preview(self, row, _col, previous, _previous_col):
