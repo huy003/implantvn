@@ -890,7 +890,6 @@ import os as _a209_os
 import stat as _a209_stat
 import sys as _a209_sys
 from collections.abc import Iterable as _a209_Iterable, Mapping as _a209_Mapping
-from dataclasses import dataclass as _a209_dataclass
 from pathlib import Path as _a209_Path
 
 from ivn.provisional_pickup_qc import (
@@ -1018,27 +1017,89 @@ __all__ = [
 ]
 
 
-@_a209_dataclass(frozen=True)
 class ProvisionalPickupQCPreset:
-    """Validated chairside preset for immediate All-on-X provisional pick-up cylinder QC."""
+    """Immutable validated chairside preset for immediate All-on-X provisional pick-up cylinder QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    thresholds: _ThresholdsCls
-    cylinder_outer_radius_mm: float
-    assumed_trimmed_height_mm: float
-    assumed_retention_groove_count: int
-    assumed_base_buccolingual_offset_mm: float
-    assumed_opposing_plane_offset_mm: float
-    assumed_provisional_buccolingual_half_width_mm: float
-    labial_emergence_margin_deg: float
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "cylinder_outer_radius_mm",
+        "assumed_trimmed_height_mm",
+        "assumed_retention_groove_count",
+        "assumed_base_buccolingual_offset_mm",
+        "assumed_opposing_plane_offset_mm",
+        "assumed_provisional_buccolingual_half_width_mm",
+        "labial_emergence_margin_deg",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _ThresholdsCls,
+        cylinder_outer_radius_mm: float,
+        assumed_trimmed_height_mm: float,
+        assumed_retention_groove_count: int,
+        assumed_base_buccolingual_offset_mm: float,
+        assumed_opposing_plane_offset_mm: float,
+        assumed_provisional_buccolingual_half_width_mm: float,
+        labial_emergence_margin_deg: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "cylinder_outer_radius_mm", cylinder_outer_radius_mm)
+        object.__setattr__(self, "assumed_trimmed_height_mm", assumed_trimmed_height_mm)
+        object.__setattr__(self, "assumed_retention_groove_count", assumed_retention_groove_count)
+        object.__setattr__(self, "assumed_base_buccolingual_offset_mm", assumed_base_buccolingual_offset_mm)
+        object.__setattr__(self, "assumed_opposing_plane_offset_mm", assumed_opposing_plane_offset_mm)
+        object.__setattr__(
+            self, "assumed_provisional_buccolingual_half_width_mm", assumed_provisional_buccolingual_half_width_mm
+        )
+        object.__setattr__(self, "labial_emergence_margin_deg", labial_emergence_margin_deg)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("ProvisionalPickupQCPreset is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("ProvisionalPickupQCPreset is immutable")
+
+    def _a209_as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, slot) for slot in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not ProvisionalPickupQCPreset:
+            return NotImplemented
+        return self._a209_as_tuple() == other._a209_as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._a209_as_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"ProvisionalPickupQCPreset({parts})"
 
 
 def _a209_clean_zero(value: float) -> float:

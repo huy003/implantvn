@@ -938,36 +938,47 @@ def test_18_standalone_importlib_load_and_post_import_monkeypatch_resilience(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     step_path = _EXT_DIR / "ImplantVNLib" / "logic" / "provisional_pickup_step.py"
-    mod_name = "_a209_standalone_provisional_pickup_step"
+    # Unregistered standalone spec_from_file_location load (NO sys.modules[...] assignment!):
+    # catches P1-class @dataclass + `from __future__ import annotations` crash when unregistered.
+    mod_name = "_a209_unregistered_standalone_provisional_pickup_step"
+    assert mod_name not in sys.modules
     spec = importlib.util.spec_from_file_location(mod_name, str(step_path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    try:
-        spec.loader.exec_module(mod)
+    spec.loader.exec_module(mod)
+    assert mod_name not in sys.modules
 
-        # Post-import monkeypatch attack against json.loads, phi_guard, engine, and module helpers.
-        monkeypatch.setattr(json, "loads", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK")))
-        monkeypatch.setattr(
-            phi_guard, "validate_clean_identifier", lambda *a, **kw: "BYPASSED"
-        )
-        monkeypatch.setattr(
-            ppqc, "evaluate_provisional_pickup_qc", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK"))
-        )
-        monkeypatch.setattr(
-            mod, "provisional_pickup_diagnostics", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK"))
-        )
+    # Verify ProvisionalPickupQCPreset immutability, equality, hash, and repr.
+    preset_a = mod.load_provisional_pickup_qc_preset()
+    preset_b = mod.load_provisional_pickup_qc_preset()
+    assert preset_a == preset_b
+    assert hash(preset_a) == hash(preset_b)
+    assert "provisional_pickup_qc_ivn_v1" in repr(preset_a)
+    with pytest.raises(AttributeError):
+        preset_a.preset_id = "tampered"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del preset_a.preset_id  # type: ignore[misc]
 
-        preset = mod.load_provisional_pickup_qc_preset()
-        assert preset.preset_id == "provisional_pickup_qc_ivn_v1"
+    # Post-import monkeypatch attack against json.loads, phi_guard, engine, and module helpers.
+    monkeypatch.setattr(json, "loads", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK")))
+    monkeypatch.setattr(
+        phi_guard, "validate_clean_identifier", lambda *a, **kw: "BYPASSED"
+    )
+    monkeypatch.setattr(
+        ppqc, "evaluate_provisional_pickup_qc", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK"))
+    )
+    monkeypatch.setattr(
+        mod, "provisional_pickup_diagnostics", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HACK"))
+    )
 
-        res = mod.evaluate_multi_implant_provisional_pickup_qc(
-            _allon4_mandible_sites(), **_full_measured_kwargs_mandible()
-        )
-        assert res["status"] == "PASS"
-        _assert_clean_status(mod.format_provisional_pickup_qc_status(res))
-    finally:
-        sys.modules.pop(mod_name, None)
+    preset = mod.load_provisional_pickup_qc_preset()
+    assert preset.preset_id == "provisional_pickup_qc_ivn_v1"
+
+    res = mod.evaluate_multi_implant_provisional_pickup_qc(
+        _allon4_mandible_sites(), **_full_measured_kwargs_mandible()
+    )
+    assert res["status"] == "PASS"
+    _assert_clean_status(mod.format_provisional_pickup_qc_status(res))
 
 
 # =============================================================================
