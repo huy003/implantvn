@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "preset_id": "socket_engagement_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá độ bám chóp xương bản địa, khoảng hở nhảy mặt ngoài và bề dày bản xương ngoài khi đặt implant tức thì NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); chỉ tính trên mặt nạ hình học voxel, giả định cổ trụ thẳng 0.0 mm, bán kính dò 6.0 mm (36 góc x 32 mức sâu) và hướng mặt ngoài ước tính theo trục CBCT (khi mặt nạ xương chưa chứng nhận hoặc chưa phân vùng riêng hốc nhổ răng thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_collar_height_mm": 0.0,
+    "default_probe_max_mm": 6.0,
+    "default_n_angles": 36,
+    "default_n_depths": 32
+  },
+  "parameters": {
+    "min_apical_engagement_mm": 4.0,
+    "min_circumferential_contact_deg": 270.0,
+    "max_ungrafted_jumping_gap_mm": 2.0,
+    "min_buccal_plate_mm": 1.5,
+    "min_palatal_engagement_fraction": 0.6
+  }
+}
