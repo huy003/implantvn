@@ -28,6 +28,15 @@ _DICOM_0002_3006_BAD = [
 ]
 
 _GLUED_HU_GV_BAD = [
+    "SITEhU",
+    "SITEgV",
+    "sitehU",
+    "sitegV",
+    "Thử_SITEhU",
+    "Thử_SITEgV",
+    "CRNhU_850",
+    "bonegV",
+    "ThU_1",
     "Sitehu",
     "Sitehu_850",
     "Sitehu850",

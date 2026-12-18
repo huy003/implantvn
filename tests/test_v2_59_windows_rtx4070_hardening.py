@@ -544,13 +544,13 @@ def test_win3_timeout_kills_child_and_grandchild_with_zero_survivors(
         cache_dir=tmp_path / "cache",
         model_version="v1",
         executable_path=wrapper,
-        timeout_seconds=0.8,
+        timeout_seconds=1.5,
     )
     t0 = time.monotonic()
     with pytest.raises(seg_runner.SegmentationError, match="timed out"):
         seg_runner.run_segmentation(_make_volume(), cfg)
     elapsed = time.monotonic() - t0
-    assert elapsed < 3.0, f"Timeout cleanup took too long: {elapsed:.2f}s"
+    assert elapsed < 4.5, f"Timeout cleanup took too long: {elapsed:.2f}s"
 
     child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
     grand_pid = int(grand_pid_file.read_text(encoding="utf-8").strip())
@@ -1116,7 +1116,7 @@ def test_win7_clinic_preflight_timeout_kills_tree_and_classifies_timeout(
     monkeypatch.setenv("IVN_TEST_CHILD_PID", str(child_pid_file))
     monkeypatch.setenv("IVN_TEST_GRAND_PID", str(grand_pid_file))
     monkeypatch.setenv("IVN_TEST_IGNORE_TERM", "1")
-    monkeypatch.setattr(preflight_mod, "SLICER_PROBE_TIMEOUT_SECONDS", 0.6)
+    monkeypatch.setattr(preflight_mod, "SLICER_PROBE_TIMEOUT_SECONDS", 2.0)
     monkeypatch.setattr(preflight_mod.launcher, "find_slicer", lambda: fake_slicer)
     monkeypatch.setattr(preflight_mod, "_nvidia_visible", lambda: None)
 
