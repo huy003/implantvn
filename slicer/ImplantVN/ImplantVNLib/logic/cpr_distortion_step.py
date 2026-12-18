@@ -1340,3 +1340,1390 @@ _ORIG_INSPECT_REVIEW_GRAPH = _inspect_review_graph_readonly
 _ORIG_INDEPENDENT_RECOMPUTE = _independent_recompute
 _ORIG_VERIFY_SINGLE_QC = _verify_single_qc
 _ORIG_CPR_DISTORTION_DIAGNOSTICS = cpr_distortion_diagnostics
+
+
+# ===========================================================================
+# Wave 27 Slice 6 (#219 ADAPTER-CPR-DISTORTION-QC): Hardened chairside
+# adapter, zero-echo preset loader & tamper-evident Vietnamese status
+# formatter for V2-157 CPR curvature & obliquity distortion QC.
+# ===========================================================================
+
+from collections.abc import Mapping as _a219_Mapping
+from dataclasses import FrozenInstanceError as _a219_FrozenInstanceError
+import os as _a219_os_mod
+from pathlib import Path as _a219_Path
+import stat as _a219_stat_mod
+
+_a219_JSON_LOADS = json.loads
+_a219_JSON_DECODE_ERROR = json.JSONDecodeError
+_a219_MATH_COPYSIGN = math.copysign
+_a219_PHI_GUARD_ERR = PhiF06GuardError
+_a219_QC_ERR = CprDistortionQCError
+
+DEFAULT_CPR_DISTORTION_QC_PRESET: _a219_Path = (
+    _a219_Path(__file__).resolve().parents[4] / "config" / "presets" / "cpr_distortion_qc_ivn.json"
+)
+
+_a219_MAX_PRESET_BYTES = 65_536
+_a219_MAX_DISCLAIMER_CHARS = 1024
+_a219_MAX_ADAPTER_SITES = 128
+_a219_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a219_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a219_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a219_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_half_slab_width_mm",
+        "assumed_slice_thickness_mm",
+    }
+)
+_a219_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a219_ALLOWED_ARCH_INPUT_KINDS: FrozenSet[str] = frozenset(
+    {
+        "curve_spec",
+        "curve_dict",
+        "pano_arch_curve",
+        "control_points",
+    }
+)
+_a219_ALLOWED_SLICE_THICKNESS_SOURCES: FrozenSet[str] = frozenset(
+    {
+        "explicit",
+        "explicit_curve_spec",
+        "volume_affine_spacing",
+        "preset_assumed",
+    }
+)
+_a219_REASON_ARCH_UNVERIFIED = "ARCH_CURVE_TRACING_UNVERIFIED"
+_a219_REASON_SUP_FROM_VOLUME = "CPR_SUPERIOR_AXIS_FROM_VOLUME_AXIS"
+_a219_REASON_SLAB_ASSUMED = "CPR_SLAB_HALF_WIDTH_ASSUMED"
+_a219_REASON_SITES_ABSENT = "CPR_SITE_OBLIQUITY_CHECKS_ABSENT"
+_a219_REASON_SITES_UNVERIFIED = "CPR_SITE_MEASUREMENTS_UNVERIFIED"
+_a219_ALLOWED_ADAPTER_REASONS: FrozenSet[str] = frozenset(
+    {
+        _a219_REASON_ARCH_UNVERIFIED,
+        _a219_REASON_SUP_FROM_VOLUME,
+        _a219_REASON_SLAB_ASSUMED,
+        _a219_REASON_SITES_ABSENT,
+        _a219_REASON_SITES_UNVERIFIED,
+    }
+)
+_a219_UNKNOWN_QC_STATUS = (
+    "QC biến dạng độ cong và độ xiên lát cắt CPR: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · nguồn ivn_estimated_no_bsr_formula · cần bác sĩ xác nhận"
+)
+
+__all__.extend(
+    [
+        "DEFAULT_CPR_DISTORTION_QC_PRESET",
+        "CprDistortionQCPreset",
+        "load_cpr_distortion_qc_preset",
+        "evaluate_chairside_cpr_distortion_qc",
+        "format_cpr_distortion_qc_status",
+    ]
+)
+
+
+class CprDistortionQCPreset:
+    """Validated immutable chairside preset for CPR curvature & obliquity distortion QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "assumed_half_slab_width_mm",
+        "assumed_slice_thickness_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError("CprDistortionQCPreset cannot be subclassed")
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: CprDistortionThresholds,
+        assumed_half_slab_width_mm: float,
+        assumed_slice_thickness_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        if type(self) is not CprDistortionQCPreset:
+            raise TypeError("CprDistortionQCPreset cannot be subclassed")
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "assumed_half_slab_width_mm", assumed_half_slab_width_mm)
+        object.__setattr__(self, "assumed_slice_thickness_mm", assumed_slice_thickness_mm)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise _a219_FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise _a219_FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, slot) for slot in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not CprDistortionQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"{self.__class__.__name__}({parts})"
+
+
+def _a219_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a219_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a219_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a219_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a219_reject_non_finite_constant(_token: str) -> Any:
+    raise CprDistortionStepError("cpr_distortion_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a219_reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise CprDistortionStepError("cpr_distortion_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a219_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool, subclasses, NaN, Inf, -0.0)."""
+    if type(value) not in (int, float):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _ORIG_MATH_ISFINITE(fv):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a219_MATH_COPYSIGN(1.0, fv) < 0.0:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise CprDistortionStepError("cpr_distortion_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise CprDistortionStepError("cpr_distortion_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _ORIG_STEP_CLEAN_ZERO(fv)
+
+
+def _a219_validate_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a219_MAX_DISCLAIMER_CHARS:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: DISCLAIMER_TOO_LONG")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    try:
+        cleaned = _ORIG_VALIDATE_CLEAN_IDENTIFIER(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a219_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a219_PHI_GUARD_ERR:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+    if cleaned in _ORIG_DICOM_GEOMETRY_ALLOWLIST:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    return cleaned
+
+
+def _a219_is_macos_root_alias(path: _a219_Path) -> bool:
+    return sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _a219_assert_not_symlink_or_junction(cur: _a219_Path) -> None:
+    if _a219_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise CprDistortionStepError("cpr_distortion_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a219_os_mod.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise CprDistortionStepError("cpr_distortion_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a219_os_mod.lstat(cur)
+    except CprDistortionStepError:
+        raise
+    except OSError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a219_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a219_WINDOWS_SYMLINK_REPARSE_TAGS
+    ):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a219_assert_no_symlink_chain(path: _a219_Path) -> None:
+    """Reject symlinks and junctions anywhere along lexical or anchored parent chain."""
+    if not path.is_absolute():
+        cur: Optional[_a219_Path] = None
+        for part in path.parts:
+            cur = _a219_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a219_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a219_Path.cwd() / path
+        except OSError:
+            raise CprDistortionStepError("cpr_distortion_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a219_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a219_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a219_read_regular_preset_text(path: _a219_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _a219_assert_no_symlink_chain(path)
+    try:
+        lst = _a219_os_mod.lstat(path)
+    except OSError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a219_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a219_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a219_stat_mod.S_ISREG(lst.st_mode)
+    ):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a219_MAX_PRESET_BYTES:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a219_os_mod.lstat(resolved)
+    except OSError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a219_stat_mod.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a219_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a219_stat_mod.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a219_MAX_PRESET_BYTES:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a219_os_mod.O_RDONLY | getattr(_a219_os_mod, "O_NOFOLLOW", 0)
+    try:
+        fd = _a219_os_mod.open(_a219_os_mod.fspath(path), flags)
+    except OSError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a219_os_mod.fstat(fd)
+        if (
+            not _a219_stat_mod.S_ISREG(fst.st_mode)
+            or fst.st_size > _a219_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a219_os_mod.read(fd, _a219_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a219_MAX_PRESET_BYTES:
+                raise CprDistortionStepError("cpr_distortion_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except CprDistortionStepError:
+        raise
+    except OSError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a219_os_mod.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_UTF8") from None
+
+
+def load_cpr_distortion_qc_preset(
+    preset_path: Optional[Union[_a219_Path, str, _a219_os_mod.PathLike]] = None,
+) -> CprDistortionQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/cpr_distortion_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_CPR_DISTORTION_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise CprDistortionStepError("cpr_distortion_qc_preset: EMPTY_PRESET_PATH")
+        path = _a219_Path(preset_path)
+    elif isinstance(preset_path, _a219_os_mod.PathLike):
+        try:
+            raw_fspath = _a219_os_mod.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise CprDistortionStepError("cpr_distortion_qc_preset: EMPTY_PRESET_PATH")
+        path = _a219_Path(raw_fspath)
+    else:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a219_read_regular_preset_text(path)
+    try:
+        raw = _a219_JSON_LOADS(
+            text,
+            parse_constant=_a219_reject_non_finite_constant,
+            object_pairs_hook=_a219_reject_duplicate_keys,
+        )
+    except CprDistortionStepError:
+        raise
+    except (_a219_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a219_PRESET_TOP_KEYS:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a219_is_valid_preset_token(preset_id):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _ORIG_VALIDATE_CLEAN_IDENTIFIER(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=True,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a219_PHI_GUARD_ERR:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_ID") from None
+    if preset_id in _ORIG_DICOM_GEOMETRY_ALLOWLIST:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_ID")
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a219_ALLOWED_PRESET_SOURCES:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise CprDistortionStepError("cpr_distortion_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise CprDistortionStepError("cpr_distortion_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise CprDistortionStepError("cpr_distortion_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise CprDistortionStepError("cpr_distortion_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a219_validate_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a219_PRESET_ASSUMPTIONS_KEYS:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_half_slab_width_mm = _a219_preset_exact_float(
+        assumptions["assumed_half_slab_width_mm"], allow_zero=False, max_value=100.0
+    )
+    assumed_slice_thickness_mm = _a219_preset_exact_float(
+        assumptions["assumed_slice_thickness_mm"], allow_zero=False, max_value=50.0
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THRESHOLDS_FIELDS:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    min_caustic = _a219_preset_exact_float(
+        params["min_caustic_safety_ratio"], allow_zero=False, max_value=100.0
+    )
+    max_kink = _a219_preset_exact_float(
+        params["max_arch_kink_angle_deg"], allow_zero=True, max_value=180.0
+    )
+    max_oop = _a219_preset_exact_float(
+        params["max_out_of_plane_deviation_mm"], allow_zero=True, max_value=1000.0
+    )
+    max_obliq = _a219_preset_exact_float(
+        params["max_slice_obliquity_deg"], allow_zero=True, max_value=90.0
+    )
+    max_exag = _a219_preset_exact_float(
+        params["max_width_exaggeration_pct"], allow_zero=True, max_value=10000.0
+    )
+    max_seg_ratio = _a219_preset_exact_float(
+        params["max_segment_length_ratio"], allow_zero=False, max_value=1000.0
+    )
+    min_arch_len = _a219_preset_exact_float(
+        params["min_total_arch_length_mm"], allow_zero=False, max_value=10000.0
+    )
+
+    if min_caustic < 1.0 or max_kink >= 180.0 or max_obliq >= 90.0 or max_seg_ratio < 1.0:
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_THRESHOLDS")
+
+    try:
+        thresholds = _ORIG_THRESHOLDS(
+            min_caustic_safety_ratio=min_caustic,
+            max_arch_kink_angle_deg=max_kink,
+            max_out_of_plane_deviation_mm=max_oop,
+            max_slice_obliquity_deg=max_obliq,
+            max_width_exaggeration_pct=max_exag,
+            max_segment_length_ratio=max_seg_ratio,
+            min_total_arch_length_mm=min_arch_len,
+        )
+    except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError):
+        raise CprDistortionStepError("cpr_distortion_qc_preset: INVALID_THRESHOLDS") from None
+
+    return CprDistortionQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_half_slab_width_mm=assumed_half_slab_width_mm,
+        assumed_slice_thickness_mm=assumed_slice_thickness_mm,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a219_coerce_float(value: object, code_prefix: str) -> float:
+    """Coerce built-in int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _a219_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _ORIG_MATH_ISFINITE(fv):
+        raise CprDistortionStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _ORIG_STEP_CLEAN_ZERO(fv)
+
+
+def _a219_coerce_positive_float(
+    value: object,
+    code_prefix: str,
+    *,
+    max_value: Optional[float] = None,
+) -> float:
+    fv = _a219_coerce_float(value, code_prefix)
+    if fv <= 0.0:
+        raise CprDistortionStepError(f"{code_prefix}: MUST_BE_POSITIVE")
+    if max_value is not None and fv > max_value:
+        raise CprDistortionStepError(f"{code_prefix}: OUT_OF_RANGE")
+    return fv
+
+
+def _a219_coerce_vec3(value: object, code_prefix: str) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into a float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise CprDistortionStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise CprDistortionStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_VEC3")
+    return (
+        _a219_coerce_float(raw_seq[0], code_prefix),
+        _a219_coerce_float(raw_seq[1], code_prefix),
+        _a219_coerce_float(raw_seq[2], code_prefix),
+    )
+
+
+def _a219_coerce_control_points(
+    value: object,
+    code_prefix: str = "arch_curve.control_points_lps",
+) -> Tuple[Tuple[float, float, float], ...]:
+    """Coerce 3..1024 3D control points from list/tuple or (M, 3) non-bool ndarray."""
+    vtype = type(value)
+    raw_rows: Any
+    if vtype is tuple or vtype is list:
+        raw_rows = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 2
+        and callable(getattr(value, "tolist", None))
+    ):
+        shape = getattr(value, "shape", None)
+        dtype = getattr(value, "dtype", None)
+        if (
+            type(shape) is not tuple
+            or len(shape) != 2
+            or shape[1] != 3
+            or str(dtype) == "bool"
+            or getattr(dtype, "kind", None) not in ("i", "u", "f")
+        ):
+            raise CprDistortionStepError(f"{code_prefix}: INVALID_CONTROL_POINTS")
+        if shape[0] < 3 or shape[0] > _MAX_CONTROL_POINTS:
+            raise CprDistortionStepError(f"{code_prefix}: INVALID_CONTROL_POINT_COUNT")
+        raw_rows = value.tolist()  # type: ignore[union-attr]
+        if type(raw_rows) is not list:
+            raise CprDistortionStepError(f"{code_prefix}: INVALID_CONTROL_POINTS")
+    else:
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_CONTROL_POINTS")
+
+    n_pts = len(raw_rows)
+    if n_pts < 3 or n_pts > _MAX_CONTROL_POINTS:
+        raise CprDistortionStepError(f"{code_prefix}: INVALID_CONTROL_POINT_COUNT")
+
+    pts: List[Tuple[float, float, float]] = []
+    for row in raw_rows:
+        pts.append(_a219_coerce_vec3(row, code_prefix))
+    return tuple(pts)
+
+
+def _a219_validate_volume_affine_lps(
+    raw_affine: object,
+) -> Tuple[Tuple[float, float, float], float]:
+    """Validate rigid right-handed 4x4 ijk->CBCT_LPS affine; return sign-normalized k-axis & sz."""
+    vtype = type(raw_affine)
+    rows_raw: Any
+    if vtype is tuple or vtype is list:
+        rows_raw = raw_affine
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(raw_affine, "ndim", None) == 2
+        and getattr(raw_affine, "shape", None) == (4, 4)
+        and callable(getattr(raw_affine, "tolist", None))
+    ):
+        dtype = getattr(raw_affine, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise CprDistortionStepError("volume_affine_lps: INVALID_AFFINE_DTYPE")
+        rows_raw = raw_affine.tolist()  # type: ignore[union-attr]
+        if type(rows_raw) is not list:
+            raise CprDistortionStepError("volume_affine_lps: INVALID_AFFINE_SHAPE")
+    else:
+        raise CprDistortionStepError("volume_affine_lps: INVALID_AFFINE_TYPE")
+
+    if len(rows_raw) != 4:
+        raise CprDistortionStepError("volume_affine_lps: INVALID_AFFINE_SHAPE")
+
+    mat: List[List[float]] = []
+    for row in rows_raw:
+        if type(row) not in (tuple, list) or len(row) != 4:
+            raise CprDistortionStepError("volume_affine_lps: INVALID_AFFINE_SHAPE")
+        mat.append([_a219_coerce_float(cell, "volume_affine_lps") for cell in row])
+
+    if (
+        abs(mat[3][0]) > 1e-9
+        or abs(mat[3][1]) > 1e-9
+        or abs(mat[3][2]) > 1e-9
+        or abs(mat[3][3] - 1.0) > 1e-9
+    ):
+        raise CprDistortionStepError("volume_affine_lps: INVALID_BOTTOM_ROW")
+
+    c0 = (mat[0][0], mat[1][0], mat[2][0])
+    c1 = (mat[0][1], mat[1][1], mat[2][1])
+    c2 = (mat[0][2], mat[1][2], mat[2][2])
+
+    sx = _ORIG_MATH_HYPOT(c0[0], c0[1], c0[2])
+    sy = _ORIG_MATH_HYPOT(c1[0], c1[1], c1[2])
+    sz = _ORIG_MATH_HYPOT(c2[0], c2[1], c2[2])
+    for sp in (sx, sy, sz):
+        if not _ORIG_MATH_ISFINITE(sp) or sp <= 0.0 or sp > 50.0:
+            raise CprDistortionStepError("volume_affine_lps: INVALID_VOXEL_SPACING")
+
+    r0 = (c0[0] / sx, c0[1] / sx, c0[2] / sx)
+    r1 = (c1[0] / sy, c1[1] / sy, c1[2] / sy)
+    r2 = (c2[0] / sz, c2[1] / sz, c2[2] / sz)
+
+    if (
+        abs(_ORIG_STEP_DOT3(r0, r0) - 1.0) > 1e-5
+        or abs(_ORIG_STEP_DOT3(r1, r1) - 1.0) > 1e-5
+        or abs(_ORIG_STEP_DOT3(r2, r2) - 1.0) > 1e-5
+        or abs(_ORIG_STEP_DOT3(r0, r1)) > 1e-5
+        or abs(_ORIG_STEP_DOT3(r0, r2)) > 1e-5
+        or abs(_ORIG_STEP_DOT3(r1, r2)) > 1e-5
+    ):
+        raise CprDistortionStepError("volume_affine_lps: NON_ORTHONORMAL_AFFINE")
+
+    det_r = _ORIG_STEP_DOT3(r0, _ORIG_STEP_CROSS3(r1, r2))
+    if not _ORIG_MATH_ISFINITE(det_r) or abs(det_r - 1.0) > 1e-5:
+        raise CprDistortionStepError("volume_affine_lps: NON_RIGHT_HANDED_AFFINE")
+
+    # Opus 219-3: Sign-normalize derived k-axis so dot(axis, (0, 0, 1)) > 0 when nonzero.
+    if r2[2] < 0.0:
+        sup_unit = (
+            _ORIG_STEP_CLEAN_ZERO(-r2[0]),
+            _ORIG_STEP_CLEAN_ZERO(-r2[1]),
+            _ORIG_STEP_CLEAN_ZERO(-r2[2]),
+        )
+    else:
+        sup_unit = (
+            _ORIG_STEP_CLEAN_ZERO(r2[0]),
+            _ORIG_STEP_CLEAN_ZERO(r2[1]),
+            _ORIG_STEP_CLEAN_ZERO(r2[2]),
+        )
+    return sup_unit, _ORIG_STEP_CLEAN_ZERO(sz)
+
+
+def _a219_compute_adapter_reasons(
+    *,
+    arch_curve_verified: bool,
+    superior_axis_from_volume: bool,
+    slab_half_width_assumed: bool,
+    site_checks_present: bool,
+    site_measurements_verified: bool,
+) -> Tuple[str, ...]:
+    reasons: List[str] = []
+    if not arch_curve_verified:
+        reasons.append(_a219_REASON_ARCH_UNVERIFIED)
+    if superior_axis_from_volume:
+        reasons.append(_a219_REASON_SUP_FROM_VOLUME)
+    if slab_half_width_assumed:
+        reasons.append(_a219_REASON_SLAB_ASSUMED)
+    if not site_checks_present:
+        reasons.append(_a219_REASON_SITES_ABSENT)
+    elif not site_measurements_verified:
+        reasons.append(_a219_REASON_SITES_UNVERIFIED)
+    return tuple(reasons)
+
+
+def _a219_compute_effective_verdict(
+    upstream_status: str,
+    upstream_reasons: Tuple[str, ...],
+    adapter_reasons: Tuple[str, ...],
+) -> Tuple[str, bool, Tuple[str, ...]]:
+    combined = tuple(dict.fromkeys(upstream_reasons + adapter_reasons))
+    if upstream_status == "FAIL":
+        return "FAIL", False, combined
+    if upstream_status == "UNKNOWN" or len(adapter_reasons) > 0:
+        return "UNKNOWN", False, combined
+    return "PASS", True, ()
+
+
+def _a219_parse_site_checks(
+    site_checks: Optional[Sequence[Any]],
+    *,
+    site_measurements_verified: bool,
+) -> Tuple[Tuple[CprSliceSiteCheckSpec, ...], bool]:
+    if site_checks is None:
+        if site_measurements_verified:
+            raise CprDistortionStepError("site_checks: VERIFIED_SITE_CHECKS_REQUIRED")
+        return (), False
+
+    if type(site_checks) not in (list, tuple):
+        raise CprDistortionStepError("site_checks: INVALID_SITE_CHECKS_TYPE")
+    if len(site_checks) > _a219_MAX_ADAPTER_SITES:
+        raise CprDistortionStepError("site_checks: TOO_MANY_SITE_CHECKS")
+    if len(site_checks) == 0:
+        if site_measurements_verified:
+            raise CprDistortionStepError("site_checks: VERIFIED_SITE_CHECKS_REQUIRED")
+        return (), False
+
+    parsed: List[CprSliceSiteCheckSpec] = []
+    seen_keys: Set[str] = set()
+    for idx, entry in enumerate(site_checks):
+        etype = type(entry)
+        if etype is _ORIG_SITE_SPEC:
+            try:
+                raw_sc = _ORIG_VALIDATE_STRICT_DATACLASS_DICT(
+                    entry,
+                    _SITE_SPEC_FIELDS,
+                    label=f"site_checks[{idx}]",
+                    expected_type=_ORIG_SITE_SPEC,
+                )
+            except _a219_PHI_GUARD_ERR:
+                raise CprDistortionStepError("site_checks: INVALID_SITE_SPEC") from None
+            sid = _ORIG_STEP_GUARD_ID(raw_sc["site_id"], "site_id")
+            sp = _a219_coerce_vec3(raw_sc["site_point_lps"], "site_point_lps")
+            st = _a219_coerce_vec3(raw_sc["local_ridge_tangent_lps"], "local_ridge_tangent_lps")
+            sw = _a219_coerce_positive_float(
+                raw_sc["measured_buccolingual_width_mm"],
+                "measured_buccolingual_width_mm",
+            )
+        elif etype is dict:
+            if not all(type(k) is str for k in entry) or set(entry.keys()) != _SITE_SPEC_FIELDS:
+                raise CprDistortionStepError("site_checks: INVALID_SITE_DICT_KEYS")
+            sid = _ORIG_STEP_GUARD_ID(entry["site_id"], "site_id")
+            sp = _a219_coerce_vec3(entry["site_point_lps"], "site_point_lps")
+            st = _a219_coerce_vec3(entry["local_ridge_tangent_lps"], "local_ridge_tangent_lps")
+            sw = _a219_coerce_positive_float(
+                entry["measured_buccolingual_width_mm"],
+                "measured_buccolingual_width_mm",
+            )
+        else:
+            raise CprDistortionStepError("site_checks: INVALID_SITE_CHECK_ENTRY")
+
+        skey = _ORIG_STEP_NORM_ID_KEY(sid)
+        if skey in seen_keys:
+            raise CprDistortionStepError("site_checks: DUPLICATE_SITE_ID")
+        seen_keys.add(skey)
+
+        try:
+            spec = _ORIG_SITE_SPEC(
+                site_id=sid,
+                site_point_lps=sp,
+                local_ridge_tangent_lps=st,
+                measured_buccolingual_width_mm=sw,
+            )
+        except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError, ArithmeticError):
+            raise CprDistortionStepError("site_checks: INVALID_SITE_SPEC") from None
+        parsed.append(spec)
+
+    return tuple(parsed), True
+
+
+def evaluate_chairside_cpr_distortion_qc(
+    arch_curve: Any,
+    *,
+    site_checks: Optional[Sequence[Any]] = None,
+    superior_axis_lps: Optional[Any] = None,
+    volume_affine_lps: Optional[Any] = None,
+    half_slab_width_mm: Optional[float] = None,
+    slice_thickness_mm: Optional[float] = None,
+    arch_curve_verified: bool = False,
+    site_measurements_verified: bool = False,
+    preset_path: Optional[Union[_a219_Path, str, _a219_os_mod.PathLike]] = None,
+    case_tag: str = "pano_step2_cpr",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-157 CPR curvature & obliquity distortion QC.
+
+    - Calls pinned module integrity and read-only ``ReviewGraph`` validators at entry.
+    - Accepts ``CprArchCurveSpec``, plain curve ``dict``, ``ivn.pano.ArchCurve``, or
+      3..1024 3D ``CBCT_LPS`` control points (pure stdlib with duck-typed NumPy support).
+    - Enforces Rule-5 downgrades (``PASS -> UNKNOWN``) whenever arch tracing, superior
+      axis provenance, slab half-width, or oblique site measurements are unverified or
+      assumed, while preserving upstream ``FAIL`` verdicts verbatim.
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    _ORIG_STEP_ASSERT_NOT_MONKEYPATCHED()
+
+    if type(arch_curve_verified) is not bool:
+        raise CprDistortionStepError("arch_curve_verified: INVALID_BOOL")
+    if type(site_measurements_verified) is not bool:
+        raise CprDistortionStepError("site_measurements_verified: INVALID_BOOL")
+
+    clean_case_tag = _ORIG_STEP_GUARD_ID(case_tag, "case_tag")
+    _ORIG_INSPECT_REVIEW_GRAPH(review_graph)
+
+    preset = load_cpr_distortion_qc_preset(preset_path)
+
+    # Validate optional superior_axis_lps / volume_affine_lps upfront.
+    explicit_sup_unit: Optional[Tuple[float, float, float]] = None
+    if superior_axis_lps is not None:
+        raw_sup = _a219_coerce_vec3(superior_axis_lps, "superior_axis_lps")
+        explicit_sup_unit = _ORIG_STEP_SAFE_UNIT3(raw_sup, "superior_axis_lps")
+
+    affine_sup_unit: Optional[Tuple[float, float, float]] = None
+    affine_sz: Optional[float] = None
+    if volume_affine_lps is not None:
+        affine_sup_unit, affine_sz = _a219_validate_volume_affine_lps(volume_affine_lps)
+
+    if explicit_sup_unit is not None and affine_sup_unit is not None:
+        if 1.0 - abs(_ORIG_STEP_DOT3(explicit_sup_unit, affine_sup_unit)) > 1e-4:
+            raise CprDistortionStepError("superior_axis_lps: INCONSISTENT_SUPERIOR_AXIS")
+
+    # Parse arch_curve into a validated CprArchCurveSpec and provenance flags.
+    atype = type(arch_curve)
+    is_full_curve = False
+    arch_input_kind: str
+    curve_spec: CprArchCurveSpec
+    superior_axis_from_volume = False
+    slab_half_width_assumed = False
+    slice_thickness_source: str
+
+    if atype is _ORIG_CURVE_SPEC:
+        try:
+            raw_cs = _ORIG_VALIDATE_STRICT_DATACLASS_DICT(
+                arch_curve,
+                _CURVE_SPEC_FIELDS,
+                label="arch_curve",
+                expected_type=_ORIG_CURVE_SPEC,
+            )
+        except _a219_PHI_GUARD_ERR:
+            raise CprDistortionStepError("arch_curve: INVALID_CURVE_SPEC") from None
+        cid = _ORIG_STEP_GUARD_ID(raw_cs["curve_id"], "arch_curve.curve_id")
+        pts = _a219_coerce_control_points(raw_cs["control_points_lps"])
+        sup_raw = _a219_coerce_vec3(raw_cs["superior_axis_lps"], "arch_curve.superior_axis_lps")
+        sup_u = _ORIG_STEP_SAFE_UNIT3(sup_raw, "arch_curve.superior_axis_lps")
+        half_w = _a219_coerce_positive_float(raw_cs["half_slab_width_mm"], "arch_curve.half_slab_width_mm")
+        thick = _a219_coerce_positive_float(raw_cs["slice_thickness_mm"], "arch_curve.slice_thickness_mm")
+        try:
+            curve_spec = _ORIG_CURVE_SPEC(
+                curve_id=cid,
+                control_points_lps=pts,
+                superior_axis_lps=sup_raw,
+                half_slab_width_mm=half_w,
+                slice_thickness_mm=thick,
+            )
+        except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError, ArithmeticError):
+            raise CprDistortionStepError("arch_curve: INVALID_CURVE_GEOMETRY") from None
+        is_full_curve = True
+        arch_input_kind = "curve_spec"
+        slice_thickness_source = "explicit_curve_spec"
+    elif atype is dict:
+        if not all(type(k) is str for k in arch_curve) or set(arch_curve.keys()) != _CURVE_SPEC_FIELDS:
+            raise CprDistortionStepError("arch_curve: INVALID_CURVE_DICT_KEYS")
+        cid = _ORIG_STEP_GUARD_ID(arch_curve["curve_id"], "arch_curve.curve_id")
+        pts = _a219_coerce_control_points(arch_curve["control_points_lps"])
+        sup_raw = _a219_coerce_vec3(arch_curve["superior_axis_lps"], "arch_curve.superior_axis_lps")
+        sup_u = _ORIG_STEP_SAFE_UNIT3(sup_raw, "arch_curve.superior_axis_lps")
+        half_w = _a219_coerce_positive_float(
+            arch_curve["half_slab_width_mm"], "arch_curve.half_slab_width_mm"
+        )
+        thick = _a219_coerce_positive_float(
+            arch_curve["slice_thickness_mm"], "arch_curve.slice_thickness_mm"
+        )
+        try:
+            curve_spec = _ORIG_CURVE_SPEC(
+                curve_id=cid,
+                control_points_lps=pts,
+                superior_axis_lps=sup_raw,
+                half_slab_width_mm=half_w,
+                slice_thickness_mm=thick,
+            )
+        except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError, ArithmeticError):
+            raise CprDistortionStepError("arch_curve: INVALID_CURVE_GEOMETRY") from None
+        is_full_curve = True
+        arch_input_kind = "curve_dict"
+        slice_thickness_source = "explicit_curve_spec"
+    else:
+        if atype.__module__ == "ivn.pano" and atype.__name__ == "ArchCurve":
+            if getattr(arch_curve, "frame", None) != "CBCT_LPS":
+                raise CprDistortionStepError("arch_curve: INVALID_ARCH_CURVE_FRAME")
+            pts = _a219_coerce_control_points(getattr(arch_curve, "control_points_lps", None))
+            jaw_val = getattr(arch_curve, "arch_jaw", None)
+            if type(jaw_val) is str and jaw_val in ("upper", "lower", "combined"):
+                cid = f"ARCH_{jaw_val.upper()}"
+            else:
+                cid = "ARCH_CURVE_01"
+            arch_input_kind = "pano_arch_curve"
+        elif atype in (list, tuple) or (
+            atype.__module__ == "numpy" and atype.__name__ == "ndarray"
+        ):
+            pts = _a219_coerce_control_points(arch_curve)
+            cid = "ARCH_CURVE_01"
+            arch_input_kind = "control_points"
+        else:
+            raise CprDistortionStepError("arch_curve: INVALID_ARCH_CURVE_TYPE")
+
+        if explicit_sup_unit is not None:
+            resolved_sup = explicit_sup_unit
+            superior_axis_from_volume = False
+        elif affine_sup_unit is not None:
+            # Opus 219-3: volume k-axis cannot satisfy arch_curve_verified=True.
+            if arch_curve_verified:
+                raise CprDistortionStepError(
+                    "superior_axis_lps: EXPLICIT_SUPERIOR_AXIS_REQUIRED_WHEN_VERIFIED"
+                )
+            resolved_sup = affine_sup_unit
+            superior_axis_from_volume = True
+        else:
+            raise CprDistortionStepError("superior_axis_lps: MISSING_SUPERIOR_AXIS_OR_AFFINE")
+
+        if half_slab_width_mm is None:
+            if arch_curve_verified:
+                raise CprDistortionStepError(
+                    "half_slab_width_mm: EXPLICIT_SLAB_WIDTH_REQUIRED_WHEN_VERIFIED"
+                )
+            resolved_half_slab = preset.assumed_half_slab_width_mm
+            slab_half_width_assumed = True
+        else:
+            resolved_half_slab = _a219_coerce_positive_float(
+                half_slab_width_mm, "half_slab_width_mm", max_value=1000.0
+            )
+            slab_half_width_assumed = False
+
+        if slice_thickness_mm is not None:
+            resolved_thick = _a219_coerce_positive_float(
+                slice_thickness_mm, "slice_thickness_mm", max_value=100.0
+            )
+            slice_thickness_source = "explicit"
+        elif affine_sz is not None:
+            resolved_thick = affine_sz
+            slice_thickness_source = "volume_affine_spacing"
+        else:
+            resolved_thick = preset.assumed_slice_thickness_mm
+            slice_thickness_source = "preset_assumed"
+
+        try:
+            curve_spec = _ORIG_CURVE_SPEC(
+                curve_id=cid,
+                control_points_lps=pts,
+                superior_axis_lps=resolved_sup,
+                half_slab_width_mm=resolved_half_slab,
+                slice_thickness_mm=resolved_thick,
+            )
+        except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError, ArithmeticError):
+            raise CprDistortionStepError("arch_curve: INVALID_CURVE_GEOMETRY") from None
+        sup_u = resolved_sup
+
+    if is_full_curve:
+        if explicit_sup_unit is not None and (1.0 - abs(_ORIG_STEP_DOT3(sup_u, explicit_sup_unit)) > 1e-4):
+            raise CprDistortionStepError("superior_axis_lps: INCONSISTENT_SUPERIOR_AXIS")
+        if affine_sup_unit is not None and (1.0 - abs(_ORIG_STEP_DOT3(sup_u, affine_sup_unit)) > 1e-4):
+            raise CprDistortionStepError("superior_axis_lps: INCONSISTENT_SUPERIOR_AXIS")
+        if half_slab_width_mm is not None:
+            chk_half = _a219_coerce_positive_float(
+                half_slab_width_mm, "half_slab_width_mm", max_value=1000.0
+            )
+            if abs(chk_half - curve_spec.half_slab_width_mm) > 1e-9 * max(1.0, abs(curve_spec.half_slab_width_mm)):
+                raise CprDistortionStepError("half_slab_width_mm: CONFLICTING_SLAB_WIDTH")
+        if slice_thickness_mm is not None:
+            chk_thick = _a219_coerce_positive_float(
+                slice_thickness_mm, "slice_thickness_mm", max_value=100.0
+            )
+            if abs(chk_thick - curve_spec.slice_thickness_mm) > 1e-9 * max(1.0, abs(curve_spec.slice_thickness_mm)):
+                raise CprDistortionStepError("slice_thickness_mm: CONFLICTING_SLICE_THICKNESS")
+
+    resolved_sites, site_checks_present = _a219_parse_site_checks(
+        site_checks, site_measurements_verified=site_measurements_verified
+    )
+
+    try:
+        qc = _ORIG_EVALUATE_QC(
+            curve_spec,
+            site_checks=resolved_sites,
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (_a219_QC_ERR, _a219_PHI_GUARD_ERR, ValueError, TypeError, ArithmeticError):
+        raise CprDistortionStepError("cpr_distortion_qc: EVALUATION_FAILED") from None
+
+    diag = _ORIG_CPR_DISTORTION_DIAGNOSTICS(qc, case_tag=clean_case_tag, review_graph=review_graph)
+
+    upstream_status = str(diag["status"])
+    upstream_reasons = tuple(diag["failure_reasons"])
+    adapter_reasons = _a219_compute_adapter_reasons(
+        arch_curve_verified=arch_curve_verified,
+        superior_axis_from_volume=superior_axis_from_volume,
+        slab_half_width_assumed=slab_half_width_assumed,
+        site_checks_present=site_checks_present,
+        site_measurements_verified=site_measurements_verified,
+    )
+    effective_status, effective_passed, effective_failure_reasons = _a219_compute_effective_verdict(
+        upstream_status, upstream_reasons, adapter_reasons
+    )
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "upstream_status": upstream_status,
+        "status": effective_status,
+        "passed": effective_passed,
+        "adapter_reasons": adapter_reasons,
+        "failure_reasons": effective_failure_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "arch_input_kind": arch_input_kind,
+        "arch_curve_verified": arch_curve_verified,
+        "superior_axis_from_volume": superior_axis_from_volume,
+        "slab_half_width_assumed": slab_half_width_assumed,
+        "site_checks_present": site_checks_present,
+        "site_measurements_verified": site_measurements_verified,
+        "half_slab_width_mm": float(curve_spec.half_slab_width_mm),
+        "slice_thickness_mm": float(curve_spec.slice_thickness_mm),
+        "slice_thickness_source": slice_thickness_source,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a219_is_valid_nonneg_float(value: object) -> bool:
+    return type(value) is float and _ORIG_MATH_ISFINITE(value) and value >= 0.0
+
+
+def _a219_is_valid_pos_float(value: object) -> bool:
+    return type(value) is float and _ORIG_MATH_ISFINITE(value) and value > 0.0
+
+
+def format_cpr_distortion_qc_status(
+    bundle: Optional[_a219_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format tamper-evident 3-line Vietnamese chairside status for CPR distortion QC.
+
+    - Independently re-verifies governance flags, upstream diagnostics invariants,
+      attestation-vs-assumption consistency, recomputed ``adapter_reasons``, and Rule-5
+      verdict precedence.
+    - Enforces F06/PHI hygiene on every output line (zero slashes, zero micro symbols,
+      passes ``validate_clean_identifier(..., allow_dicom_geometry_keys=False)``).
+    - Fails closed to static 1-line ``UNKNOWN (QC_UNAVAILABLE)`` on any error or tamper.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a219_Mapping):
+        return _a219_UNKNOWN_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    upstream_status = bundle.get("upstream_status")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    bundle_failure_reasons = bundle.get("failure_reasons")
+    preset_id = bundle.get("preset_id")
+    preset_source = bundle.get("preset_source")
+    frame = bundle.get("frame")
+    units = bundle.get("units")
+    evidence_tier = bundle.get("evidence_tier")
+    review_mode = bundle.get("review_mode")
+    req_confirm = bundle.get("requires_doctor_confirmation")
+    arch_input_kind = bundle.get("arch_input_kind")
+    arch_curve_verified = bundle.get("arch_curve_verified")
+    superior_axis_from_volume = bundle.get("superior_axis_from_volume")
+    slab_half_width_assumed = bundle.get("slab_half_width_assumed")
+    site_checks_present = bundle.get("site_checks_present")
+    site_measurements_verified = bundle.get("site_measurements_verified")
+    half_slab_w = bundle.get("half_slab_width_mm")
+    slice_thick = bundle.get("slice_thickness_mm")
+    slice_thick_src = bundle.get("slice_thickness_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+
+    if (
+        type(diag) is not dict
+        or type(upstream_status) is not str
+        or upstream_status not in ("PASS", "FAIL")
+        or type(bundle_status) is not str
+        or bundle_status not in ("PASS", "FAIL", "UNKNOWN")
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+        or not isinstance(bundle_failure_reasons, (list, tuple))
+        or not _a219_is_valid_preset_token(preset_id)
+        or type(preset_source) is not str
+        or preset_source not in _a219_ALLOWED_PRESET_SOURCES
+        or type(frame) is not str
+        or frame != "CBCT_LPS"
+        or type(units) is not str
+        or units != "mm"
+        or type(evidence_tier) is not str
+        or evidence_tier != "ESTIMATED"
+        or type(review_mode) is not str
+        or review_mode != "draft_ai"
+        or req_confirm is not True
+        or type(arch_input_kind) is not str
+        or arch_input_kind not in _a219_ALLOWED_ARCH_INPUT_KINDS
+        or type(arch_curve_verified) is not bool
+        or type(superior_axis_from_volume) is not bool
+        or type(slab_half_width_assumed) is not bool
+        or type(site_checks_present) is not bool
+        or type(site_measurements_verified) is not bool
+        or not _a219_is_valid_pos_float(half_slab_w)
+        or not _a219_is_valid_pos_float(slice_thick)
+        or type(slice_thick_src) is not str
+        or slice_thick_src not in _a219_ALLOWED_SLICE_THICKNESS_SOURCES
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    # Validate disclaimer & preset_id against F06/PHI guard.
+    try:
+        _a219_validate_disclaimer(disclaimer_vi)
+        _ORIG_VALIDATE_CLEAN_IDENTIFIER(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=True,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except (CprDistortionStepError, _a219_PHI_GUARD_ERR):
+        return _a219_UNKNOWN_QC_STATUS
+
+    # Re-verify attestation vs assumption consistency (X-4 / 219-3 / X-D).
+    if arch_curve_verified and (superior_axis_from_volume or slab_half_width_assumed):
+        return _a219_UNKNOWN_QC_STATUS
+    if site_measurements_verified and not site_checks_present:
+        return _a219_UNKNOWN_QC_STATUS
+
+    # Re-verify upstream diagnostics invariants.
+    if (
+        diag.get("diagnostics_kind") != "cpr_arch_curvature_and_obliquity_distortion_qc"
+        or diag.get("frame") != "CBCT_LPS"
+        or diag.get("units") != "mm"
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+        or diag.get("not_for_clinical_use") is not True
+        or diag.get("review_graph_mutated") is not False
+        or diag.get("n_curves") != 1
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    diag_reasons = diag.get("failure_reasons")
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL")
+        or diag_status != upstream_status
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+        or not isinstance(diag_reasons, (list, tuple))
+        or any(type(r) is not str or r not in _ALLOWED_REASONS_SET for r in diag_reasons)
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (
+        diag_status == "FAIL" and len(diag_reasons) == 0
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    curves = diag.get("curves")
+    if type(curves) is not list or len(curves) != 1 or type(curves[0]) is not dict:
+        return _a219_UNKNOWN_QC_STATUS
+    curve0 = curves[0]
+    n_sites = curve0.get("n_sites")
+    if (
+        curve0.get("status") != diag_status
+        or curve0.get("passed") is not diag_passed
+        or type(curve0.get("failure_reasons")) is not list
+        or tuple(curve0["failure_reasons"]) != tuple(diag_reasons)
+        or type(n_sites) is not int
+        or n_sites < 0
+        or (n_sites > 0) is not site_checks_present
+        or curve0.get("slice_thickness_role") != "informational_metadata"
+        or not _a219_is_valid_pos_float(curve0.get("half_slab_width_mm"))
+        or not _a219_is_valid_pos_float(curve0.get("slice_thickness_mm"))
+        or abs(curve0["half_slab_width_mm"] - half_slab_w) > 1e-9 * max(1.0, abs(half_slab_w))
+        or abs(curve0["slice_thickness_mm"] - slice_thick) > 1e-9 * max(1.0, abs(slice_thick))
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    # Independently recompute adapter_reasons & Rule-5 verdict (X-D / X-5).
+    expected_adapter_reasons = _a219_compute_adapter_reasons(
+        arch_curve_verified=arch_curve_verified,
+        superior_axis_from_volume=superior_axis_from_volume,
+        slab_half_width_assumed=slab_half_width_assumed,
+        site_checks_present=site_checks_present,
+        site_measurements_verified=site_measurements_verified,
+    )
+    expected_status, expected_passed, expected_failure_reasons = _a219_compute_effective_verdict(
+        diag_status, tuple(diag_reasons), expected_adapter_reasons
+    )
+
+    if (
+        any(type(r) is not str or r not in _a219_ALLOWED_ADAPTER_REASONS for r in bundle_adapter_reasons)
+        or any(
+            type(r) is not str or (r not in _ALLOWED_REASONS_SET and r not in _a219_ALLOWED_ADAPTER_REASONS)
+            for r in bundle_failure_reasons
+        )
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+        or bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_failure_reasons) != expected_failure_reasons
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    summary = diag.get("summary")
+    if type(summary) is not dict:
+        return _a219_UNKNOWN_QC_STATUS
+
+    min_r = summary.get("min_radius_of_curvature_mm")
+    caustic_r = summary.get("caustic_safety_ratio")
+    max_kink = summary.get("max_arch_kink_angle_deg")
+    max_oop = summary.get("max_out_of_plane_deviation_mm")
+    max_obliq = summary.get("max_slice_obliquity_deg")
+    max_exag = summary.get("max_width_exaggeration_pct")
+    arch_len = summary.get("min_total_arch_length_mm")
+    any_self_x = summary.get("any_curve_self_intersects")
+
+    if (
+        type(any_self_x) is not bool
+        or (min_r is None) != (caustic_r is None)
+        or (min_r is not None and not _a219_is_valid_nonneg_float(min_r))
+        or (caustic_r is not None and not _a219_is_valid_nonneg_float(caustic_r))
+        or not _a219_is_valid_nonneg_float(max_kink)
+        or not _a219_is_valid_nonneg_float(max_oop)
+        or not _a219_is_valid_pos_float(arch_len)
+    ):
+        return _a219_UNKNOWN_QC_STATUS
+
+    if site_checks_present:
+        if not _a219_is_valid_nonneg_float(max_obliq):
+            return _a219_UNKNOWN_QC_STATUS
+        if max_exag is not None and not _a219_is_valid_nonneg_float(max_exag):
+            return _a219_UNKNOWN_QC_STATUS
+    else:
+        if max_obliq is not None or max_exag is not None:
+            return _a219_UNKNOWN_QC_STATUS
+
+    # Line 1: FROZEN per Opus X-A (never put "anh" next to "dang").
+    status_badge = (
+        f"UNKNOWN ({expected_adapter_reasons[0]})"
+        if expected_status == "UNKNOWN"
+        else expected_status
+    )
+    line1 = (
+        f"QC biến dạng độ cong và độ xiên lát cắt CPR: {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    min_r_phrase = "thẳng (không cong)" if min_r is None else f"{min_r:.2f} mm"
+    caustic_phrase = "không áp dụng" if caustic_r is None else f"{caustic_r:.2f}"
+    if site_checks_present:
+        exag_phrase = "kỳ dị (90 độ)" if max_exag is None else f"{max_exag:.1f}%"
+        site_metrics_suffix = (
+            f" · Độ xiên lát cắt lớn nhất: {max_obliq:.1f} độ"
+            f" · Phóng đại bề rộng: {exag_phrase}"
+        )
+    else:
+        site_metrics_suffix = ""
+    reasons_suffix = (
+        f" · Lý do: {', '.join(expected_failure_reasons)}" if expected_failure_reasons else ""
+    )
+    line2 = (
+        f"Bán kính cong nhỏ nhất: {min_r_phrase} · "
+        f"Tỷ lệ an toàn tụ quang: {caustic_phrase} · "
+        f"Góc gập lớn nhất: {max_kink:.1f} độ · "
+        f"Lệch ngoài mặt phẳng: {max_oop:.2f} mm · "
+        f"Chiều dài cung: {arch_len:.1f} mm"
+        f"{site_metrics_suffix}{reasons_suffix}"
+    )
+
+    slab_note = "giả định mặc định" if slab_half_width_assumed else "chỉ định"
+    axis_note = (
+        "trục trên-dưới suy từ trục k của ma trận thể tích (chưa xác nhận trục giải phẫu)"
+        if superior_axis_from_volume
+        else "trục trên-dưới cung cấp trực tiếp"
+    )
+    arch_note = (
+        "đường cung đã đánh dấu xác nhận"
+        if arch_curve_verified
+        else "đường cung chưa bác sĩ xác nhận"
+    )
+    if not site_checks_present:
+        site_note = "chưa có điểm kiểm tra độ xiên lát cắt"
+    elif site_measurements_verified:
+        site_note = "đo đạc điểm kiểm tra đã đánh dấu xác nhận"
+    else:
+        site_note = "đo đạc điểm kiểm tra chưa xác nhận"
+    line3 = (
+        f"Giả định: nửa bề rộng dải CPR {half_slab_w:.1f} mm ({slab_note}), "
+        f"bề dày lát cắt {slice_thick:.2f} mm (thông tin tái tạo, không khóa ngưỡng), "
+        f"{axis_note}, {arch_note}, {site_note} — cần bác sĩ xác nhận."
+    )
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a219_UNKNOWN_QC_STATUS
+        try:
+            _ORIG_VALIDATE_CLEAN_IDENTIFIER(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a219_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a219_PHI_GUARD_ERR:
+            return _a219_UNKNOWN_QC_STATUS
+
+    return "\n".join(lines)
