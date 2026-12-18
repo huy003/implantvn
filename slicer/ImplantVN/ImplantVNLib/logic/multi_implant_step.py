@@ -6,6 +6,7 @@ from dataclasses import dataclass, fields as _dc_fields, replace
 from fractions import Fraction
 import json
 import math
+from pathlib import Path
 import re
 from threading import Event
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -41,6 +42,165 @@ from ivn.guide import DrillKitSpec, LipSpec, SleeveSpec
 from ivn.multi_implant import EXACT, ImplantSite, check_common_insertion_path
 
 from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for
+
+
+DEFAULT_BRIDGE_BIOMECHANICS_PRESET = (
+    Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "bridge_biomechanics_ivn.json"
+)
+_BRIDGE_PRESET_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_BRIDGE_PRESET_TOP_KEYS = frozenset({
+    "preset_id",
+    "preset_source",
+    "requires_doctor_confirmation",
+    "evidence_tier",
+    "review_mode",
+    "status_label",
+    "disclaimer_vi",
+    "parameters",
+})
+_BRIDGE_PRESET_PARAM_KEYS = frozenset({
+    "min_connector_area_mm2",
+    "min_section_modulus_mm3",
+    "min_occluso_gingival_height_mm",
+    "max_pontic_compression_mm",
+    "n_stations",
+})
+
+
+def _reject_non_finite_json_constant(_token: str) -> Any:
+    raise ValueError("bridge_biomechanics_preset: non-finite JSON constant not allowed")
+
+
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("bridge_biomechanics_preset: duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def _preset_require_finite_number(
+    val: Any,
+    key: str,
+    *,
+    strictly_positive: bool,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{key}: expected finite number")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{key}: expected finite number")
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"{key}: expected positive number")
+    if not strictly_positive and fval < 0.0:
+        raise ValueError(f"{key}: expected non-negative number")
+    return fval
+
+
+def load_bridge_biomechanics_preset(
+    preset_path: Optional[Path] = None,
+) -> planner.BridgeBiomechanicsLimits:
+    """Fail-closed, F06 zero-echo loader for ``config/presets/bridge_biomechanics_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_BRIDGE_BIOMECHANICS_PRESET
+    elif isinstance(preset_path, (Path, str)):
+        path = Path(preset_path)
+    else:
+        raise ValueError("preset_path: expected Path or None")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ValueError("bridge_biomechanics_preset: unreadable preset file") from None
+
+    try:
+        raw = json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError:
+        raise ValueError("bridge_biomechanics_preset: invalid JSON syntax") from None
+
+    if type(raw) is not dict:
+        raise ValueError("bridge_biomechanics_preset: expected JSON object")
+
+    raw_keys = set(raw.keys())
+    missing = sorted(_BRIDGE_PRESET_TOP_KEYS - raw_keys)
+    if missing:
+        raise ValueError(f"{missing[0]}: missing required key")
+    if raw_keys - _BRIDGE_PRESET_TOP_KEYS:
+        raise ValueError("bridge_biomechanics_preset: unexpected unknown key")
+
+    preset_id = raw["preset_id"]
+    if type(preset_id) is not str or not _BRIDGE_PRESET_TOKEN_RE.match(preset_id):
+        raise ValueError("preset_id: expected clean ASCII str")
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or not _BRIDGE_PRESET_TOKEN_RE.match(preset_source):
+        raise ValueError("preset_source: expected clean ASCII str")
+
+    if raw["requires_doctor_confirmation"] is not True:
+        raise ValueError("requires_doctor_confirmation: expected bool True")
+    if raw["evidence_tier"] != "ESTIMATED":
+        raise ValueError("evidence_tier: expected str 'ESTIMATED'")
+    if raw["review_mode"] != "draft_ai":
+        raise ValueError("review_mode: expected str 'draft_ai'")
+    if raw["status_label"] != "ESTIMATED":
+        raise ValueError("status_label: expected str 'ESTIMATED'")
+    disclaimer = raw["disclaimer_vi"]
+    if type(disclaimer) is not str or not disclaimer.strip():
+        raise ValueError("disclaimer_vi: expected non-empty str")
+
+    params = raw["parameters"]
+    if type(params) is not dict:
+        raise ValueError("parameters: expected JSON object")
+
+    param_keys = set(params.keys())
+    missing_p = sorted(_BRIDGE_PRESET_PARAM_KEYS - param_keys)
+    if missing_p:
+        raise ValueError(f"{missing_p[0]}: missing required key")
+    if param_keys - _BRIDGE_PRESET_PARAM_KEYS:
+        raise ValueError("parameters: unexpected unknown key")
+
+    min_area = _preset_require_finite_number(
+        params["min_connector_area_mm2"],
+        "min_connector_area_mm2",
+        strictly_positive=True,
+    )
+    min_modulus = _preset_require_finite_number(
+        params["min_section_modulus_mm3"],
+        "min_section_modulus_mm3",
+        strictly_positive=True,
+    )
+    min_height = _preset_require_finite_number(
+        params["min_occluso_gingival_height_mm"],
+        "min_occluso_gingival_height_mm",
+        strictly_positive=True,
+    )
+    max_comp = _preset_require_finite_number(
+        params["max_pontic_compression_mm"],
+        "max_pontic_compression_mm",
+        strictly_positive=False,
+    )
+
+    n_st = params["n_stations"]
+    if type(n_st) is not int or not (1 <= n_st <= 1024):
+        raise ValueError("n_stations: expected int in 1..1024")
+
+    return planner.BridgeBiomechanicsLimits(
+        source=preset_id,
+        preset_source=preset_source,
+        min_connector_area_mm2=min_area,
+        min_section_modulus_mm3=min_modulus,
+        min_occluso_gingival_height_mm=min_height,
+        max_pontic_compression_mm=max_comp,
+        n_stations=n_st,
+    )
 
 
 def arch(pathway):
@@ -335,6 +495,7 @@ class AssessmentRequest:
     wax_up: Optional[WaxUp] = None
     clinician_canal: Any = None
     clinician_canal_error: Optional[str] = None
+    bridge_qc_preset_path: Optional[Path] = None
 
     @classmethod
     def for_session(
@@ -347,6 +508,7 @@ class AssessmentRequest:
         frame: np.ndarray,
         values: dict,
         wax_up: Optional[WaxUp] = None,
+        bridge_qc_preset_path: Optional[Path] = None,
     ) -> "AssessmentRequest":
         """Build a worker-safe request binding live Step-3 clinician canal from *session*/*ctx*."""
         masks = anatomy(bundle, ctx)
@@ -354,6 +516,7 @@ class AssessmentRequest:
         return cls(
             bundle.pathway, rows, catalog, frame, ctx.volume, masks, values, wax_up,
             clinician_canal=canal_path, clinician_canal_error=canal_error,
+            bridge_qc_preset_path=bridge_qc_preset_path,
         )
 
     def evaluate(self, cancel):
@@ -380,12 +543,16 @@ class AssessmentRequest:
             distances = planner._site_clearances(sites, path.jaw, review, self.volume, self.masks, limits)
             result = planner.MultiImplantAssessment(path, tuple(distances), None)
         else:
+            bridge_qc_limits = load_bridge_biomechanics_preset(self.bridge_qc_preset_path)
+            if cancel.is_set():
+                raise CancelledError()
             design, settings = self.wax_up.prepare(self.frame, teeth, fdis, v)
             design = replace(design, units=_Cancellable(design.units, cancel),
                              adjacent_meshes=_Cancellable(design.adjacent_meshes, cancel))
             result = planner.evaluate_multi_implant_plan(
                 sites, **args, volume=self.volume, masks=self.masks, limits=limits,
-                bridge_design=design, collision_settings=settings)
+                bridge_design=design, collision_settings=settings,
+                bridge_qc_limits=bridge_qc_limits)
         if cancel.is_set():
             raise CancelledError()
         if self.pathway == "mandible" and (self.clinician_canal is not None or self.clinician_canal_error is not None):
@@ -469,6 +636,27 @@ def describe(result):
         lines.append(f"Cầu · {b.n_components} mảnh · Euler {b.euler_characteristic} · "
                      f"nướu {mm(b.gingival_gap_mm)} · đối {mm(b.occlusal_gap_mm)}")
         lines.extend(f"R{c.sites[0]}–R{c.sites[1]} · {c.area_mm2:.2f} mm²" for c in b.connectors)
+    bridge_qc = getattr(result, "bridge_qc", None)
+    bridge_qc_error = getattr(result, "bridge_qc_error", None)
+    if bridge_qc is not None or bridge_qc_error is not None:
+        summary = bridge_and_tibase_biomechanics_summary(bridge_qc=bridge_qc or None)
+        preset_src = getattr(result, "bridge_qc_preset_source", None) or "UNKNOWN"
+        if bridge_qc_error is not None or summary["overall_status"] == "UNKNOWN":
+            lines.append(
+                f"QC cầu: UNKNOWN (không chứng nhận được) · nguồn {preset_src} · cần bác sĩ xác nhận"
+            )
+        else:
+            qc_line = (
+                f"QC cầu: {summary['bridge_status']} · nguồn {preset_src} · cần bác sĩ xác nhận · "
+                f"A_min {summary['min_connector_area_mm2']:.2f} mm² · "
+                f"Z_min {summary['min_section_modulus_mm3']:.2f} mm³ · "
+                f"h_min {summary['min_occluso_gingival_height_mm']:.2f} mm"
+            )
+            if summary["max_pontic_compression_mm"] is not None:
+                qc_line += f" · nén nhịp {summary['max_pontic_compression_mm']:.2f} mm"
+            lines.append(qc_line)
+            if summary["violations"]:
+                lines.append("Vi phạm QC cầu: " + ", ".join(summary["violations"]))
     return "\n".join(lines)
 
 

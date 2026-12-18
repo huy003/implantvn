@@ -34,13 +34,22 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 from scipy import ndimage
 
 from ivn.bone_audit import audit_sinus_fov
-from ivn.bridge import BridgeCollisionSettings, BridgeDesign, BridgeResult, BridgeSupport, build_bridge
+from ivn.bridge import (
+    BridgeCollisionSettings,
+    BridgeConnectorBiomechanics,
+    BridgeDesign,
+    BridgeError,
+    BridgeResult,
+    BridgeSupport,
+    build_bridge,
+    evaluate_bridge_connector_and_pontic_qc,
+)
 from ivn.canal import implant_canal_clearance_mm
 from ivn.catalog import CatalogError, CatalogReview
 from ivn.catalog_select import (
@@ -3266,17 +3275,81 @@ class SiteClearances:
 
 
 @dataclass(frozen=True)
+class BridgeBiomechanicsLimits:
+    """Caller/preset-sourced biomechanics limits for bridge connector & pontic QC."""
+
+    source: str
+    preset_source: str
+    min_connector_area_mm2: float
+    min_section_modulus_mm3: float
+    min_occluso_gingival_height_mm: float
+    max_pontic_compression_mm: float
+    n_stations: int = 21
+    evidence_tier: str = field(default="ESTIMATED", init=False)
+    review_mode: str = field(default="draft_ai", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    def __post_init__(self) -> None:
+        if type(self.source) is not str or not self.source.strip():
+            raise PlannerError("source: expected non-empty str")
+        if type(self.preset_source) is not str or not self.preset_source.strip():
+            raise PlannerError("preset_source: expected non-empty str")
+        for name, strictly_pos in (
+            ("min_connector_area_mm2", True),
+            ("min_section_modulus_mm3", True),
+            ("min_occluso_gingival_height_mm", True),
+            ("max_pontic_compression_mm", False),
+        ):
+            val = getattr(self, name)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or isinstance(val, (complex, np.complexfloating))
+                or not isinstance(val, (int, float, np.number))
+            ):
+                raise PlannerError(f"{name}: expected finite float")
+            try:
+                fval = float(val)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise PlannerError(f"{name}: expected finite float") from exc
+            if not math.isfinite(fval):
+                raise PlannerError(f"{name}: expected finite float")
+            if strictly_pos and fval <= 0.0:
+                raise PlannerError(f"{name}: expected positive float")
+            if not strictly_pos and fval < 0.0:
+                raise PlannerError(f"{name}: expected non-negative float")
+        if isinstance(self.n_stations, (bool, np.bool_)) or type(self.n_stations) is not int:
+            raise PlannerError("n_stations: expected int")
+        if not (1 <= self.n_stations <= 1024):
+            raise PlannerError("n_stations: expected int in 1..1024")
+
+
+@dataclass(frozen=True)
 class MultiImplantAssessment:
     path: CommonPathCheck
-    clearances: tuple[SiteClearances, ...]
-    bridge: BridgeResult | None
+    clearances: Tuple[SiteClearances, ...]
+    bridge: Optional[BridgeResult]
+    bridge_qc: Optional[Tuple[BridgeConnectorBiomechanics, ...]] = None
+    bridge_qc_preset_source: Optional[str] = None
+    bridge_qc_error: Optional[str] = None
     frame: str = field(default=REQUIRED_FRAME, init=False)
     status: str = field(default="ESTIMATED", init=False)
     requires_doctor_confirmation: bool = field(default=True, init=False)
 
     @property
     def blocked(self) -> bool:
-        return not self.path.compatible or self.bridge is None or any(c.violations for c in self.clearances)
+        qc_blocked = (
+            self.bridge_qc is not None
+            and (
+                len(self.bridge_qc) == 0
+                or any(q.overall_status != "PASS" for q in self.bridge_qc)
+            )
+        ) or (self.bridge_qc_error is not None)
+        return (
+            not self.path.compatible
+            or self.bridge is None
+            or any(c.violations for c in self.clearances)
+            or qc_blocked
+        )
 
 
 def _site_clearances(sites, jaw, review, volume, masks, limits):
@@ -3337,6 +3410,7 @@ def evaluate_multi_implant_plan(
     sites: Sequence[ImplantSite], *, catalog_review: CatalogReview, kit: DrillKitSpec,
     insertion_pose_lps: np.ndarray, volume: Volume, masks: AnatomyMasks, limits: MultiImplantLimits,
     bridge_design: BridgeDesign, collision_settings: BridgeCollisionSettings,
+    bridge_qc_limits: Optional[BridgeBiomechanicsLimits] = None,
 ) -> MultiImplantAssessment:
     """Evaluate saved poses and their bridge without replacing any plan.
 
@@ -3350,6 +3424,8 @@ def evaluate_multi_implant_plan(
         raise PlannerError("MultiImplantLimits, Volume and AnatomyMasks required")
     if not isinstance(collision_settings, BridgeCollisionSettings) or not isinstance(bridge_design, BridgeDesign):
         raise PlannerError("Bridge design and collision_settings required")
+    if bridge_qc_limits is not None and not isinstance(bridge_qc_limits, BridgeBiomechanicsLimits):
+        raise PlannerError("bridge_qc_limits must be BridgeBiomechanicsLimits or None")
     collision_settings.validate()
     path = check_common_insertion_path(
         sites, insertion_pose_lps=insertion_pose_lps, kit=kit, catalog_review=catalog_review,
@@ -3361,6 +3437,9 @@ def evaluate_multi_implant_plan(
         raise PlannerError("Confirmed bridge supports must match the implant sites")
     clearances = tuple(_site_clearances(sites, path.jaw, catalog_review, volume, masks, limits))
     bridge = None
+    bridge_qc: Optional[Tuple[BridgeConnectorBiomechanics, ...]] = None
+    bridge_qc_preset_source: Optional[str] = None
+    bridge_qc_error: Optional[str] = None
     if path.compatible:
         # A site ID alone does not bind a previously confirmed crown to a
         # new implant pose. Recheck actual geometry before meshing.
@@ -3373,7 +3452,46 @@ def evaluate_multi_implant_plan(
                 raise PlannerError(f"R{site.site_fdi}: common path misses the confirmed support")
         bridge = build_bridge(bridge_design, insertion_pose_lps=insertion_pose_lps,
                               collision_settings=collision_settings)
-    return MultiImplantAssessment(path, clearances, bridge)
+        if bridge_qc_limits is not None:
+            bridge_qc_preset_source = bridge_qc_limits.preset_source
+            gv, gf = bridge_design.gingival_mesh
+            n_units = len(bridge_design.units)
+            qc_items: list[BridgeConnectorBiomechanics] = []
+            try:
+                for idx in range(n_units - 1):
+                    u_a = bridge_design.units[idx]
+                    u_b = bridge_design.units[idx + 1]
+                    qc_items.append(
+                        evaluate_bridge_connector_and_pontic_qc(
+                            bridge.vertices_lps,
+                            bridge.faces,
+                            span_start_lps=u_a.center_lps,
+                            span_end_lps=u_b.center_lps,
+                            occlusal_axis_lps=collision_settings.crown.direction_lps,
+                            min_connector_area_mm2=float(bridge_qc_limits.min_connector_area_mm2),
+                            min_section_modulus_mm3=float(bridge_qc_limits.min_section_modulus_mm3),
+                            min_occluso_gingival_height_mm=float(
+                                bridge_qc_limits.min_occluso_gingival_height_mm
+                            ),
+                            gingiva_vertices_lps=gv,
+                            gingiva_faces=gf,
+                            max_pontic_compression_mm=float(bridge_qc_limits.max_pontic_compression_mm),
+                            n_stations=int(bridge_qc_limits.n_stations),
+                            bridge_id=f"R{u_a.site_fdi}_R{u_b.site_fdi}",
+                        )
+                    )
+                bridge_qc = tuple(qc_items)
+            except BridgeError:
+                bridge_qc = ()
+                bridge_qc_error = "bridge_qc_uncertifiable"
+    return MultiImplantAssessment(
+        path,
+        clearances,
+        bridge,
+        bridge_qc=bridge_qc,
+        bridge_qc_preset_source=bridge_qc_preset_source,
+        bridge_qc_error=bridge_qc_error,
+    )
 
 
 __all__ = [
@@ -3398,6 +3516,7 @@ __all__ = [
     "plan_with_diagnostics",
     "plan_candidates",
     "MultiImplantLimits",
+    "BridgeBiomechanicsLimits",
     "SiteClearances",
     "MultiImplantAssessment",
     "evaluate_multi_implant_plan",

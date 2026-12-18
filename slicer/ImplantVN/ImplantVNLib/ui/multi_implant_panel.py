@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 from ..logic import multi_implant_step as multi
 from ..logic.guide_export_step import mesh_from_model_node, points_from_markups_node
@@ -391,6 +392,23 @@ class MultiImplantPanel:
         if self.kit.currentData == "local" and self.catalog != multi.local_catalog():
             raise ValueError("Catalog đã đổi")
         bridge = result.bridge
+        bridge_qc = getattr(result, "bridge_qc", None)
+        bridge_qc_error = getattr(result, "bridge_qc_error", None)
+        qc_status: Optional[str] = None
+        if bridge_qc is not None or bridge_qc_error is not None:
+            if bridge_qc:
+                for item in bridge_qc:
+                    if (
+                        item.status != "ESTIMATED"
+                        or item.review_status != "draft_ai"
+                        or item.requires_doctor_confirmation is not True
+                    ):
+                        raise ValueError("QC cầu thiếu nhãn ESTIMATED/draft_ai hoặc xác nhận bác sĩ")
+            summary = multi.bridge_and_tibase_biomechanics_summary(bridge_qc=bridge_qc or None)
+            if bridge_qc_error is not None or summary["overall_status"] == "UNKNOWN":
+                qc_status = "UNKNOWN"
+            else:
+                qc_status = str(summary["bridge_status"])
         if bridge is not None:
             if not result.path.compatible or bridge.status != "ESTIMATED" or not bridge.requires_doctor_confirmation:
                 raise ValueError("Cầu thiếu nhãn nghiên cứu hoặc hướng lắp không hợp lệ")
@@ -399,9 +417,22 @@ class MultiImplantPanel:
             self.preview_node.SetSaveWithScene(False)
             self.preview_node.SetAttribute("ImplantVN.Status", "ESTIMATED")
             self.preview_node.SetAttribute("ImplantVN.Blocked", str(result.blocked))
+            if qc_status is not None:
+                self.preview_node.SetAttribute("ImplantVN.BridgeQCStatus", qc_status)
+                preset_src = getattr(result, "bridge_qc_preset_source", None)
+                if preset_src is not None:
+                    self.preview_node.SetAttribute("ImplantVN.PresetSource", str(preset_src))
         self.report.setPlainText(multi.describe(result))
-        self.status.setText(("BLOCKED · " if result.blocked else "") +
-                            "ESTIMATED · Chỉ xem hình học, chưa duyệt.")
+        qc_suffix = ""
+        if qc_status == "UNKNOWN":
+            qc_suffix = " · QC cầu: UNKNOWN (không chứng nhận được)"
+        elif qc_status is not None:
+            qc_suffix = f" · QC cầu: {qc_status}"
+        self.status.setText(
+            ("BLOCKED · " if result.blocked else "")
+            + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
+            + qc_suffix
+        )
         self._sync()
 
     def _reset_result(self):

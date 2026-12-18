@@ -1549,7 +1549,8 @@ def _v291_select_critical_vertex_planes(
     h_env = np.empty(m_pts, dtype=np.float64)
     w_env = np.empty(m_pts, dtype=np.float64)
     r2_env = np.empty(m_pts, dtype=np.float64)
-    crit: set = {0, m_pts - 1}
+    must_crit: set = {0, m_pts - 1}
+    aux_crit: set = set()
 
     def _bay_has_dip(
         m_a: Tuple[float, float, float, float, float, float],
@@ -1599,9 +1600,9 @@ def _v291_select_critical_vertex_planes(
             m_l = m_mid
 
         if _bay_has_dip(m_prev_r, m_mid, m_l):
-            crit.add(k)
+            must_crit.add(k)
             if k > 0:
-                crit.add(k - 1)
+                must_crit.add(k - 1)
 
         if gap_r > 4e-12 * span_len:
             d_r = min(1e-7 * span_len, 0.25 * gap_r)
@@ -1636,7 +1637,7 @@ def _v291_select_critical_vertex_planes(
             or z_k < req_modulus
             or h_k < req_height
         ):
-            crit.add(k)
+            must_crit.add(k)
 
         m_prev_r = m_r
 
@@ -1647,11 +1648,12 @@ def _v291_select_critical_vertex_planes(
         m_mid_end = _eval_at(0.5 * (cluster_hi[-1] + span_len))
         m_l_end = _eval_at(span_len - d_end)
         if _bay_has_dip(m_prev_r, m_mid_end, m_l_end):
-            crit.add(m_pts - 1)
+            must_crit.add(m_pts - 1)
     else:
         _eval_at(0.5 * (cluster_hi[-1] + span_len))
 
-    # 1. All local minima AND genuine sharp slope kinks of exact A, I, Z, h, w, and variance r2.
+    # 1. All discrete local minima (mandatory) AND non-minimum sharp slope kinks (auxiliary)
+    #    of exact A, I, Z, h, w, and variance r2.
     for arr in (a_exact, i_exact, z_exact, h_env, w_env, r2_env):
         for k in range(1, m_pts - 1):
             v_l = float(arr[k - 1])
@@ -1659,7 +1661,7 @@ def _v291_select_critical_vertex_planes(
             v_r = float(arr[k + 1])
             tol_v = 1e-9 * max(1.0, abs(v_c))
             if v_c <= v_l + tol_v and v_c <= v_r + tol_v and (v_c < v_l - tol_v or v_c < v_r - tol_v):
-                crit.add(k)
+                must_crit.add(k)
                 continue
             dx_l = uniq_vx[k] - uniq_vx[k - 1]
             dx_r = uniq_vx[k + 1] - uniq_vx[k]
@@ -1667,34 +1669,30 @@ def _v291_select_critical_vertex_planes(
                 sl_l = (v_c - v_l) / dx_l
                 sl_r = (v_r - v_c) / dx_r
                 if abs(sl_r - sl_l) > 0.05 * max(1.0, abs(sl_l), abs(sl_r)):
-                    crit.add(k)
+                    aux_crit.add(k)
 
     # 2. Global narrowest planes by exact A, Z, h, w (top-48) and I, r2 (top-32).
     k_top_primary = min(48, m_pts)
     for arr in (a_exact, z_exact, h_env, w_env):
         top_idx = np.argpartition(arr, k_top_primary - 1)[:k_top_primary]
-        crit.update(int(i) for i in top_idx.tolist())
+        must_crit.update(int(i) for i in top_idx.tolist())
     k_top_aux = min(32, m_pts)
     for arr in (i_exact, r2_env):
         top_idx = np.argpartition(arr, k_top_aux - 1)[:k_top_aux]
-        crit.update(int(i) for i in top_idx.tolist())
+        must_crit.update(int(i) for i in top_idx.tolist())
 
     # 3. 64 spatially uniform x-coordinate anchors (NOT index-uniform!).
     for x_anc in np.linspace(0.0, span_len, 66, dtype=np.float64)[1:-1].tolist():
         pos = _bisect_left(uniq_vx, x_anc)
         if pos < m_pts:
-            crit.add(pos)
+            must_crit.add(pos)
         if pos > 0:
-            crit.add(pos - 1)
+            must_crit.add(pos - 1)
 
-    if len(crit) <= 512:
-        return [uniq_vx[i] for i in sorted(crit)], False
-
-    # Prioritize the 512 most threatening critical planes by exact structural margin; caller fails closed if PASS!
     r2_med = max(1e-12, float(np.median(r2_env)))
-    ranked = sorted(
-        crit,
-        key=lambda i: (
+
+    def _margin_key(i: int) -> Tuple[float, int]:
+        return (
             min(
                 float(a_exact[i]) / req_area,
                 float(z_exact[i]) / req_modulus,
@@ -1702,9 +1700,24 @@ def _v291_select_critical_vertex_planes(
                 float(r2_env[i]) / r2_med,
             ),
             i,
-        ),
-    )[:512]
-    return [uniq_vx[i] for i in sorted(ranked)], True
+        )
+
+    if len(must_crit) > 512:
+        # Prioritize the 512 most threatening mandatory planes by exact structural margin;
+        # caller fails closed if PASS!
+        ranked = sorted(must_crit, key=_margin_key)[:512]
+        return [uniq_vx[i] for i in sorted(ranked)], True
+
+    aux_only = aux_crit - must_crit
+    remaining = 512 - len(must_crit)
+    if remaining > 0 and aux_only:
+        if len(aux_only) <= remaining:
+            selected = must_crit | aux_only
+        else:
+            selected = must_crit | set(sorted(aux_only, key=_margin_key)[:remaining])
+    else:
+        selected = must_crit
+    return [uniq_vx[i] for i in sorted(selected)], False
 
 
 def _v291_upper_envelope_kinks(
