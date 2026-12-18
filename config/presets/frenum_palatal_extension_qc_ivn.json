@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "preset_id": "frenum_palatal_extension_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định khoảng hở phanh môi má lưỡi, lỗ cằm và giới hạn bờ sau khẩu cái mềm của máng hướng dẫn NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); KHÔNG tự suy diễn mốc mô mềm hay đường rung khẩu cái khi chưa khảo sát; bắt buộc bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_flange_edge_thickness_mm": 2.0,
+    "assumed_flange_extension_depth_mm": 4.0
+  },
+  "parameters": {
+    "min_frenum_clearance_margin_mm": 0.0,
+    "min_mental_emergence_clearance_mm": 2.5,
+    "max_posterior_palatal_overextension_mm": 0.0,
+    "min_flange_edge_thickness_mm": 1.5,
+    "max_flange_extension_depth_mm": 8.0
+  }
+}
