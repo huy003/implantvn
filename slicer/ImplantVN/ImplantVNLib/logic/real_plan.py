@@ -21,6 +21,8 @@ from .implant_edit import (
     safety_report_blocker,
     sync_clinician_canal,
     sync_clinician_canal_checked,
+    sync_clinician_sinus,
+    sync_clinician_sinus_checked,
 )
 from .real_unlock import PROVENANCE_LABEL_VI, constraints_from_approved
 from .workflow_gate import WorkflowGateError, is_ai_actor
@@ -46,6 +48,7 @@ def evaluate_current(session: Any):
     """
     pose = current_pose(session)
     sync_clinician_canal(session)
+    sync_clinician_sinus(session)  # Wave20 R2: editor Bước 7 cùng nguồn xoang Bước 3
     ctx = edit_context_for_session(session, preview_only=False)
     return ctx, pose, evaluate_pose(ctx, pose)
 
@@ -99,6 +102,9 @@ def _require_export(session: Any, actor: str, what: str):
     _updated, fault = sync_clinician_canal_checked(session)
     if fault:
         raise WorkflowGateError(f"Không xuất {what}: {fault}")
+    _s_updated, s_fault = sync_clinician_sinus_checked(session)
+    if s_fault:
+        raise WorkflowGateError(f"Không xuất {what}: {s_fault}")
     miss = session.real_missing(9)
     if miss:
         raise WorkflowGateError(f"Ca mẫu thật chưa xuất được {what}: " + "; ".join(miss))

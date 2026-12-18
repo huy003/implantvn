@@ -548,7 +548,11 @@ def test_sinus_step_accepted_labelmap_and_panel_provider() -> None:
     orig = sinus_step.point_node_to_lps
     sinus_step.point_node_to_lps = lambda node: current["seed"] if node == "SEED_NODE" else None
     try:
-        assert panel.clinician_sinus_mask() is lm
+        got = panel.clinician_sinus_mask()
+        # Wave20 R2 (P2-2): defensive copy — equal content, never the cached object/arrays.
+        assert got is not lm and isinstance(got, LabelMap)
+        assert np.array_equal(got.data, lm.data) and np.array_equal(got.affine, lm.affine)
+        assert not np.shares_memory(got.data, lm.data) and not np.shares_memory(got.affine, lm.affine)
         current["seed"] = (1.0, 2.0, 3.5)  # seed moved after segmentation -> fail closed (raise)
         with pytest.raises(Exception):
             panel.clinician_sinus_mask()
@@ -577,3 +581,344 @@ def test_register_sinus_step_registers_provider(monkeypatch: pytest.MonkeyPatch)
     sinus_panel.register_sinus_step(session2, object())
     assert CLINICIAN_SINUS_INPUT not in session2.real_inputs
     assert ie.CLINICIAN_SINUS_INPUT == "clinician_sinus"
+
+
+# =============================================================================
+# 4. Wave20 R2 (AUDIT_WAVE20_CLINICAL_P1): live sync, stale cache, defensive copy, errored metrics
+# =============================================================================
+
+from ImplantVNLib.logic.demo_case import MeshData  # noqa: E402
+from ImplantVNLib.logic.implant_edit import (  # noqa: E402
+    build_editor_for_session,
+    sync_clinician_sinus,
+    sync_clinician_sinus_checked,
+)
+from ImplantVNLib.logic.real_sample import REAL_DATA_KIND, RealSampleBundle  # noqa: E402
+from ImplantVNLib.logic.shell_logic import ShellSession  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import STEPS  # noqa: E402
+
+_DOCTOR = "BAC-SI-TAI-MAY"
+# Apex z = 0 (platform z = -10): sinus floor > 5 mm away -> safe.
+_POSE_SAFE = EditPose((0.0, 0.0, -10.0), (0.0, 0.0, 1.0), 4.0, 10.0)
+_R2_VALS = dict(
+    _VALS,
+    **{
+        "safety.min_implant_nerve_distance_mm": 2.0,
+        "plan_tolerance.position_mm": 0.5,
+        "plan_tolerance.angle_deg": 2.0,
+        "registration.min_landmark_pairs": 4.0,
+        "registration.max_tre_mm": 1.0,
+        "registration.max_rms_mm": 0.5,
+    },
+)
+_R2_APPROVED = ApprovedValues(values=_R2_VALS, provenance={k: dict(_PROV) for k in _R2_VALS})
+
+
+class _SinusSource:
+    """Stand-in for the Step 3 SinusPanel provider: None (not run) | LabelMap | raise (seed moved)."""
+
+    def __init__(self) -> None:
+        self.state: Any = None
+
+    def __call__(self) -> Any:
+        if isinstance(self.state, Exception):
+            raise self.state
+        return self.state
+
+
+def _r2_bundle(tmp_path: Path, *, with_ai_sinus: bool = False) -> RealSampleBundle:
+    masks: Dict[str, Any] = {"maxilla_skull": _BONE.copy(), "upper_teeth": _TEETH.copy()}
+    if with_ai_sinus:
+        masks["maxillary_sinus"] = _SINUS.copy()
+    v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    f = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], dtype=np.int32)
+    return RealSampleBundle(
+        case_key="real_upper",
+        case_id="SYNTH-WAVE20-R2-UPPER",
+        pathway="maxilla",
+        data_kind=REAL_DATA_KIND,
+        disclaimer_vi="NGHIÊN CỨU — CHƯA DUYỆT",
+        volume_data=np.zeros((_N, _N, _N), np.float32),
+        volume_affine_lps=_AFF.copy(),
+        meshes=[MeshData(name="ios_maxilla", vertices_lps=v, faces=f)],
+        meta={"spacing_mm": [1.0, 1.0, 1.0], "frame": "CBCT_LPS", "bl_dir_lps": [1.0, 0.0, 0.0]},
+        locks={},
+        masks=masks,
+        out_dir=tmp_path,
+        fdi_suggestion={"fdi": 16},
+    )
+
+
+def _r2_session(tmp_path: Path, pose: EditPose, *, with_ai_sinus: bool = False) -> Tuple[ShellSession, _SinusSource]:
+    sess = ShellSession(pathway="maxilla", workflow_mode="audit")
+    sess.load_real_bundle(_r2_bundle(tmp_path, with_ai_sinus=with_ai_sinus))
+    sess.approved_values = lambda: _R2_APPROVED  # type: ignore[method-assign]
+    sess.real_fdi_confirmed = sess.site_fdi = 16
+    sess.real_seed = pose.to_plan()
+    sess.real_missing = lambda _s: []  # type: ignore[method-assign]
+    source = _SinusSource()
+    sess.real_inputs[CLINICIAN_SINUS_INPUT] = source
+    return sess, source
+
+
+def _open_step7(sess: ShellSession) -> Any:
+    sess.plan_edit = build_editor_for_session(sess, actor_provider=lambda: _DOCTOR)
+    assert sess.plan_edit is not None and sess.plan_edit.preview_only is False
+    return sess.plan_edit
+
+
+def _blockers(sess: ShellSession) -> Dict[str, Any]:
+    return {
+        "plan_safety": sess.plan_safety_blocker(),
+        **{f"step{i}": sess.approval_blocker(i) for i in (7, 8, 9)},
+    }
+
+
+def test_r2_p1_editor_opened_before_sinus_run_is_live_synced(tmp_path: Path) -> None:
+    sess, source = _r2_session(tmp_path, _POSE_TOUCH)
+    editor = _open_step7(sess)
+    assert "maxillary_sinus" not in editor.ctx.masks
+    # Before the Step 3 sinus run nothing is invented (real_upper has no AI sinus mask).
+    assert all(v is None for v in _blockers(sess).values())
+    v0 = editor.sinus_version
+    # Clinician now runs Step 3 sinus segmentation revealing the colliding floor (eff -0.2 mm).
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    out = _blockers(sess)  # OLD BUG: all None on the stale editor ctx/report
+    for key, val in out.items():
+        assert val is not None and "xoang" in val, key
+    assert editor.sinus_version == v0 + 1 and editor.report_is_current
+    assert "maxillary_sinus" in editor.ctx.masks
+    assert editor.last_report.metrics["clearance_sinus_effective_mm"] == pytest.approx(-0.2, abs=1e-9)
+    # Re-syncing the same content does not bump the version (content comparison, fresh copies).
+    assert sync_clinician_sinus_checked(sess) == (False, None)
+    assert editor.sinus_version == v0 + 1
+
+
+def test_r2_p1_seed_move_after_run_fails_closed_in_open_editor(tmp_path: Path) -> None:
+    sess, source = _r2_session(tmp_path, _POSE_SAFE)
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    editor = _open_step7(sess)
+    assert "maxillary_sinus" in editor.ctx.masks
+    assert editor.last_report.metrics["clearance_sinus_effective_mm"] > 0.0
+    assert all(v is None for v in _blockers(sess).values())
+    # Clinician moves/removes the sinus seed after the run -> provider raises (SinusPanel behaviour).
+    source.state = RuntimeError("seed moved")
+    out = _blockers(sess)  # OLD BUG: plan_safety None from the cached safe report
+    for key, val in out.items():
+        assert val is not None and "xoang" in val, key
+    assert editor.ctx.clinician_sinus_error is not None
+    assert "maxillary_sinus" not in editor.ctx.masks  # no AI mask to fall back on
+    # P3: errored source never leaves numeric sinus metrics in the editor report.
+    assert editor.last_report.metrics.get("clearance_sinus_effective_mm") is None
+    # Re-run (valid mask again) re-enables approval.
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    assert all(v is None for v in _blockers(sess).values())
+
+
+def test_r2_p1_revert_restores_original_ai_mask_and_versions(tmp_path: Path) -> None:
+    sess, source = _r2_session(tmp_path, _POSE_SAFE, with_ai_sinus=True)
+    editor = _open_step7(sess)
+    ai_mask = editor.ctx.masks["maxillary_sinus"]
+    assert np.array_equal(ai_mask.data, _SINUS)
+    bundle_masks = dict(sess.demo_bundle.masks)
+    clin = np.zeros_like(_SINUS)
+    clin[_SINUS] = True
+    clin[:, :, :18] = False  # smaller clinician cavity
+    source.state = LabelMap(clin, _AFF)
+    assert sync_clinician_sinus(sess) is True
+    assert np.array_equal(editor.ctx.masks["maxillary_sinus"].data, clin)
+    source.state = None  # Step 3 result cleared -> back to the bundle AI mask (not dropped!)
+    assert sync_clinician_sinus(sess) is True
+    assert editor.ctx.masks["maxillary_sinus"] is ai_mask
+    assert editor.ctx.clinician_sinus is None and editor.ctx.clinician_sinus_error is None
+    assert sess.demo_bundle.masks.keys() == bundle_masks.keys()
+    assert all(sess.demo_bundle.masks[k] is bundle_masks[k] for k in bundle_masks)
+
+
+def test_r2_p1_report_stale_while_dragging_until_remeasured(tmp_path: Path) -> None:
+    sess, source = _r2_session(tmp_path, _POSE_TOUCH)
+    editor = _open_step7(sess)
+    editor._dragging = True
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    sync_clinician_sinus(sess)
+    assert editor.report_is_current is False
+    assert editor.approval_blocker() is not None
+    editor._dragging = False
+    editor._refresh_report(editor.current_pose)
+    assert editor.report_is_current and "xoang" in (editor.approval_blocker() or "")
+
+
+def test_r2_p1_decision_guard_rebinds_sinus(tmp_path: Path) -> None:
+    sess, source = _r2_session(tmp_path, _POSE_SAFE)
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    for spec in STEPS:
+        sess.gate.approve_step(spec.index, _DOCTOR)
+    guard = sess._decision_approval_guard(sess.decision_inputs(), (None, None))  # binds current sinus
+    assert guard() is None
+    # A new Step 3 sinus run with different content invalidates the bound Step 8 approval.
+    moved = np.roll(_SINUS, 1, axis=0)
+    source.state = LabelMap(moved, _AFF)
+    msg = guard()
+    assert msg is not None and "xoang" in msg
+    # Seed moved (provider raises) -> fail closed as well.
+    source.state = RuntimeError("seed moved")
+    msg2 = guard()
+    assert msg2 is not None and "xoang" in msg2
+    # Explicit binding (bind_demo_decision_panel path) with the live source.
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    from ImplantVNLib.logic.implant_edit import clinician_canal_for, clinician_sinus_for
+
+    guard2 = sess._decision_approval_guard(sess.decision_inputs(), clinician_canal_for(sess), clinician_sinus_for(sess))
+    assert guard2() is None
+    source.state = None
+    assert "xoang" in (guard2() or "")
+
+
+def test_r2_p1_require_export_and_evaluate_current_sync_editor(tmp_path: Path) -> None:
+    from ImplantVNLib.logic import real_plan
+
+    sess, source = _r2_session(tmp_path, _POSE_SAFE)
+    source.state = LabelMap(_SINUS.copy(), _AFF)
+    editor = _open_step7(sess)
+    v0 = editor.sinus_version
+    source.state = RuntimeError("seed moved")
+    ctx, _pose, report = real_plan.evaluate_current(sess)
+    assert editor.sinus_version == v0 + 1 and editor.ctx.clinician_sinus_error is not None
+    assert ctx.clinician_sinus_error is not None
+    assert report.metrics.get("clearance_sinus_effective_mm") is None
+    with pytest.raises(Exception) as exc:
+        real_plan._require_export(sess, _DOCTOR, "PDF")
+    assert "xoang" in str(exc.value)
+
+
+def _r2_panel(volume: Any, seed: Tuple[float, float, float], lm: LabelMap) -> Any:
+    panel = object.__new__(sinus_panel.SinusPanel)
+    panel._disposed = False
+    panel._get_volume = lambda: volume
+    panel._points = {"seed": "SEED_NODE"}
+    panel._accepted_sinus = (lm, seed, volume)
+    panel._sinus_stale = None
+    panel._scene = None
+    panel._preview = panel._lift_preview = panel._graft_preview = None
+    panel.result = panel.graft_result = None
+    panel._status = NS(setText=lambda _t: None)
+    calls: List[int] = []
+    panel._on_sinus_change = lambda: calls.append(1)
+    return panel, calls
+
+
+class _Vol:
+    def __init__(self, scene: Any) -> None:
+        self.scene = scene
+
+    def GetScene(self) -> Any:
+        return self.scene
+
+
+def test_r2_p2_1_stale_cache_failed_rerun_volume_modified_detached(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm = LabelMap(_SINUS.copy(), _AFF)
+    seed = (1.0, 2.0, 3.0)
+    monkeypatch.setattr(sinus_step, "point_node_to_lps", lambda node: seed if node == "SEED_NODE" else None)
+    scene = object()
+
+    # (a) In-place volume modification (ImageData/Transform event) -> stale, fail closed.
+    vol = _Vol(scene)
+    panel, calls = _r2_panel(vol, seed, lm)
+    panel._scene = scene
+    assert isinstance(panel.clinician_sinus_mask(), LabelMap)
+    panel._on_volume_modified()
+    assert panel._accepted_sinus is None and calls  # editor notified
+    with pytest.raises(Exception):
+        panel.clinician_sinus_mask()
+
+    # (b) Failed re-run after an accepted run -> stale, fail closed (no silent previous mask).
+    panel, calls = _r2_panel(vol, seed, lm)
+    panel._scene = scene
+    panel._active = True
+    panel.refresh = lambda: None
+    panel._preset = NS()
+    panel._roi = ()
+    def _bad_number(_field: Any) -> float:
+        raise ValueError("bad ROI")  # e.g. clinician edited the ROI/threshold fields to an invalid value
+
+    for p in (panel,):
+        p._number = _bad_number
+        p._air = p._bone = p._budget = None
+    panel.run()
+    assert panel._accepted_sinus is None and calls
+    with pytest.raises(Exception):
+        panel.clinician_sinus_mask()
+    # ... but a failed FIRST run (nothing accepted yet) does not invent a blocker.
+    panel2, _c = _r2_panel(vol, seed, lm)
+    panel2._accepted_sinus = None
+    panel2._active = True
+    panel2.refresh = lambda: None
+    panel2._preset = NS()
+    panel2._roi = ()
+    panel2._number = _bad_number
+    panel2._air = panel2._bone = panel2._budget = None
+    panel2.run()
+    assert panel2.clinician_sinus_mask() is None
+
+    # (c) Detached volume node (GetScene() None or foreign scene) -> rejected (fail closed).
+    detached = _Vol(None)
+    panel, _calls = _r2_panel(detached, seed, lm)
+    panel._scene = scene
+    with pytest.raises(Exception):
+        panel.clinician_sinus_mask()
+    foreign = _Vol(object())
+    panel, _calls = _r2_panel(foreign, seed, lm)
+    panel._scene = scene
+    with pytest.raises(Exception):
+        panel.clinician_sinus_mask()
+
+    # Volume change / scene close clears the stale sentinel (new case -> no source).
+    panel, _calls = _r2_panel(vol, seed, lm)
+    panel._scene = scene
+    panel._on_volume_modified()
+    panel._clear_sinus_cache()
+    assert panel.clinician_sinus_mask() is None
+
+
+def test_r2_p2_2_defensive_copy_mutation_does_not_corrupt_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    lm = LabelMap(_SINUS.copy(), _AFF)
+    seed = (1.0, 2.0, 3.0)
+    monkeypatch.setattr(sinus_step, "point_node_to_lps", lambda node: seed)
+    panel, _calls = _r2_panel(object(), seed, lm)
+    first = panel.clinician_sinus_mask()
+    assert first is not lm and not np.shares_memory(first.data, lm.data)
+    if first.data.flags.writeable:
+        first.data[...] = False
+    second = panel.clinician_sinus_mask()
+    assert np.array_equal(second.data, _SINUS) and np.array_equal(second.affine, _AFF)
+
+
+def test_r2_p3_errored_clinician_sinus_blanks_stale_ai_metrics() -> None:
+    ctx = EditContext._from_real_bundle(_phantom_bundle(True), approved=_APPROVED)
+    rep_ok = evaluate_pose(ctx, _POSE_SAFE)
+    assert rep_ok.metrics["clearance_sinus_effective_mm"] is not None
+    ctx.clinician_sinus_error = "hạt giống xoang đã đổi"
+    rep = evaluate_pose(ctx, _POSE_SAFE)
+    for key in ("clearance_sinus_mm", "clearance_sinus_effective_mm", "collision_sinus"):
+        assert rep.metrics[key] is None, key
+        assert rep.reasons[key] == "hạt giống xoang đã đổi"
+    row = rep.row("clearance_sinus_effective_mm")
+    assert row is not None and row.value is None and row.status != PASS
+    blocker = safety_report_blocker(rep, ctx)
+    assert blocker is not None and "xoang" in blocker
+
+
+def test_r2_register_sinus_step_wires_live_sync_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_panel = object.__new__(sinus_panel.SinusPanel)
+    real_panel._disposed = False
+    real_panel._accepted_sinus = None
+    real_panel._get_volume = lambda: None
+    monkeypatch.setattr(sinus_panel, "attach_sinus_panel", lambda *_a, **_k: real_panel)
+    synced: List[Any] = []
+    monkeypatch.setattr(ie, "sync_clinician_sinus", lambda s: synced.append(s))
+    session = NS(real_inputs={}, demo_bundle=None, current_step=3)
+    sinus_panel.register_sinus_step(session, object())
+    assert session.real_inputs[CLINICIAN_SINUS_INPUT] == real_panel.clinician_sinus_mask
+    assert synced == [session]
+    real_panel._notify_sinus_change()
+    assert synced == [session, session]
