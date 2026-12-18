@@ -90,7 +90,7 @@ _COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
 _MAX_ROOF_INCLINATION = math.radians(20.0)
 _MAX_ROOF_TURN = math.radians(6.0)
 # A step whose chord stays steeper than this is a ledge on the facial wall.
-_STEP_WALL_INCLINATION = math.radians(45.0)
+_STEP_WALL_INCLINATION = math.radians(63.0)
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -2229,12 +2229,13 @@ def _compute_facial_incisal_margin_mm(
     # classifies it, never the bore exit. The step belongs to the facial
     # wall, and is climbed, if it lies in the lower half of the wall it
     # leads to (a cervical feature) or if the wall stays steeper than
-    # 45 degrees across it (a narrow ledge). Otherwise it is the occlusal
+    # 63 degrees across it (a narrow ledge). Otherwise it is the occlusal
     # table or fossa below an opposite cusp, and the crest stays before
     # it.
     slopes = [math.atan2(v - y, x - u) for (x, y), (u, v) in zip(roof, roof[1:])]
     steep = _MAX_ROOF_INCLINATION + 1.0e-10
     n_seg = len(slopes)
+    crown_w = roof[0][0] - roof[-1][0]
     crest = 0
     i = 0
     while i < n_seg:
@@ -2249,10 +2250,31 @@ def _compute_facial_incisal_margin_mm(
             top = run_end
             while top < n_seg and slopes[top] > steep:
                 top += 1
+            # Compound cervical emergence (ripple, groove, ripple): chain
+            # narrow shallow runs that lead on to a steep ascent while the
+            # point reached is still low against the wall it leads to.
+            while top < n_seg:
+                nxt = top
+                while nxt < n_seg and slopes[nxt] <= steep:
+                    nxt += 1
+                if nxt >= n_seg or roof[top][0] - roof[nxt][0] > 0.25 * crown_w:
+                    break
+                nxt_top = nxt
+                while nxt_top < n_seg and slopes[nxt_top] > steep:
+                    nxt_top += 1
+                if roof[top][1] - c_base >= roof[nxt_top][1] - roof[top][1]:
+                    break
+                top = nxt_top
             step = max(c for _, c in roof[i:run_end + 1])
             f_top, c_top = roof[top]
             chord = math.atan2(c_top - roof[i][1], roof[i][0] - f_top)
-            if step - c_base < c_top - step or chord > _STEP_WALL_INCLINATION:
+            # Only a narrow facial recession is a cervical feature or ledge;
+            # a wide one (occlusal table, fossa between cusps) is not.
+            narrow = (
+                roof[i][0] - roof[run_end][0] <= 0.25 * crown_w
+                and roof[i][0] - roof[run_end][0] <= 0.5 * (c_top - step)
+            )
+            if narrow and (step - c_base < c_top - step or chord > _STEP_WALL_INCLINATION):
                 crest = i = top
                 continue
         # A single sloped table may end directly at the opposite
