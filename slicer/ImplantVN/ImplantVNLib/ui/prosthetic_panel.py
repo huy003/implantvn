@@ -19,6 +19,12 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+
+from ..logic.crown_implant_ratio_step import (
+    evaluate_draft_crown_implant_ratio_qc,
+    format_crown_implant_ratio_qc_status,
+)
 from ..logic.guide_export_step import registered_ios_key
 from ..logic.prosthetic_step import (
     PROSTHETIC_LABELS_VI,
@@ -69,10 +75,17 @@ class _Identity:
 class ProstheticPanel:
     """Widget phục hình; ``presenter`` giữ trạng thái, panel chỉ đọc node MRML, gọi presenter và hiển thị nhãn."""
 
+    last_ci_ratio_qc: Any = None
+    last_ci_ratio_diagnostics: Any = None
+    ci_ratio_qc_error: Optional[str] = None
+    _ci_ratio_qc_preset_path: Any = None
+    ci_ratio_label: Any = None
+
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
                  ios_provider: Optional[Callable[[], Any]] = None, *,
                  margin_debounce_ms: int = _MARGIN_DEBOUNCE_MS,
-                 margin_timer_factory: Optional[Callable[[], Any]] = None) -> None:
+                 margin_timer_factory: Optional[Callable[[], Any]] = None,
+                 ci_ratio_qc_preset_path: Any = None) -> None:
         if isinstance(margin_debounce_ms, bool) or not isinstance(margin_debounce_ms, int) or margin_debounce_ms < 0:
             raise ProstheticStepError("margin_debounce_ms phải là số nguyên >= 0")
         self.session = session
@@ -100,6 +113,11 @@ class ProstheticPanel:
         self._print_timer = None
         self._worker = None
         self.last_print = self.last_collision = None
+        self.last_ci_ratio_qc: Any = None
+        self.last_ci_ratio_diagnostics: Any = None
+        self.ci_ratio_qc_error: Optional[str] = None
+        self._ci_ratio_qc_preset_path: Any = ci_ratio_qc_preset_path
+        self.ci_ratio_label: Any = None
         self.last_margin_preview: Optional[MarginPreviewResult] = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
@@ -261,6 +279,10 @@ class ProstheticPanel:
         self.collision_label = qt.QLabel("")
         self.collision_label.setWordWrap(True)
         form.addRow(self.collision_label)
+        self.ci_ratio_label = qt.QLabel("")
+        if hasattr(self.ci_ratio_label, "setWordWrap"):
+            self.ci_ratio_label.setWordWrap(True)
+        form.addRow(self.ci_ratio_label)
         self.shape_combo.connect("currentIndexChanged(int)", self._drop_crown)
         for spin in (self.md_spin, self.bl_spin, self.height_spin, self.gap_spin, self.proximal_spin, self.min_thk_spin):
             spin.connect("valueChanged(double)", self._drop_crown)
@@ -314,7 +336,9 @@ class ProstheticPanel:
         pose = self.session.current_real_pose()
         if pose is None:
             raise ProstheticStepError("Đặt vị trí implant ở Bước 7 trước khi tạo mão")
-        site = self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
+        raw_fdi_confirmed = getattr(self.session, "real_fdi_confirmed", None)
+        fdi_confirmed = raw_fdi_confirmed is not None
+        site = raw_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
         result = solve_draft_crown(
             pose, v, site_fdi=site, shape=self.shape_combo.currentData,
             md_mm=self.md_spin.value, bl_mm=self.bl_spin.value, height_mm=self.height_spin.value,
@@ -323,14 +347,58 @@ class ProstheticPanel:
         self._publish_draft("CrownContact", result.crown_vertices, result.crown_faces, _COLOR_CROWN)
         self.last_collision = result
         qc = result.qc_reports["collision"]
-        self.collision_label.setText(
-            f"ESTIMATED · {self.shape_combo.currentText} · {len(qc['modes'])} bước · "
-            f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
-            "Khe minh họa gần / xa / đối khớp "
-            f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
-            f"{result.distal_contact.min_signed_distance_mm:.3f} / "
-            f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
-        self._show("Mão minh họa · ESTIMATED · không đánh giá khớp cắn thật.", _WARN_STYLE)
+        collision_label = getattr(self, "collision_label", None)
+        if collision_label is not None:
+            collision_label.setText(
+                f"ESTIMATED · {self.shape_combo.currentText} · {len(qc['modes'])} bước · "
+                f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
+                "Khe minh họa gần / xa / đối khớp "
+                f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
+                f"{result.distal_contact.min_signed_distance_mm:.3f} / "
+                f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
+        rg = getattr(getattr(self.session, "gate", None), "graph", None)
+        live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
+        try:
+            ci_bundle = evaluate_draft_crown_implant_ratio_qc(
+                pose,
+                result,
+                site_fdi=site,
+                fdi_confirmed=fdi_confirmed,
+                preset_path=self._ci_ratio_qc_preset_path,
+                review_graph=live_rg,
+            )
+            ci_txt = format_crown_implant_ratio_qc_status(ci_bundle)
+            ci_status = ci_bundle["diagnostics"]["status"]
+            ci_src = ci_bundle["preset_source"]
+            self.last_ci_ratio_qc = ci_bundle["qc"]
+            self.last_ci_ratio_diagnostics = ci_bundle["diagnostics"]
+            self.ci_ratio_qc_error = None
+        except Exception:  # noqa: BLE001 - fail-closed QC must never discard CrownContact or echo raw exception
+            self.last_ci_ratio_qc = None
+            self.last_ci_ratio_diagnostics = None
+            self.ci_ratio_qc_error = "QC_UNAVAILABLE"
+            ci_txt = format_crown_implant_ratio_qc_status(None, error_code="QC_UNAVAILABLE")
+            ci_status = "UNKNOWN"
+            ci_src = "unknown"
+        node = self._draft_nodes.get("CrownContact")
+        if node is not None and callable(getattr(node, "SetAttribute", None)):
+            try:
+                node.SetAttribute("ImplantVN.CrownImplantRatioStatus", str(ci_status))
+                node.SetAttribute("ImplantVN.CrownImplantPresetSource", str(ci_src))
+            except Exception:  # noqa: BLE001 - MRML metadata failure must not abort Step 6 draft or lose QC state
+                pass
+        if self.ci_ratio_label is not None:
+            self.ci_ratio_label.setText(ci_txt)
+        if ci_status == "PASS":
+            self._show(
+                f"Mão minh họa · QC C-I PASS · nguồn {ci_src} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
+                _WARN_STYLE,
+            )
+        else:
+            self._show(
+                f"Mão minh họa · QC C-I {ci_status} · ESTIMATED · không đánh giá khớp cắn thật, cần bác sĩ xác nhận.",
+                _ERR_STYLE,
+            )
 
     def _on_print(self):
         self._drop_print()
@@ -405,8 +473,13 @@ class ProstheticPanel:
     def _drop_crown(self, *_args):
         self._remove_draft("CrownContact")
         self.last_collision = None
+        self.last_ci_ratio_qc = None
+        self.last_ci_ratio_diagnostics = None
+        self.ci_ratio_qc_error = None
         if self._print_timer is not None:
             self.collision_label.clear()
+        if self.ci_ratio_label is not None:
+            self.ci_ratio_label.clear()
 
     def _drop_print(self, *_args):
         if self._print_timer is not None:
@@ -810,6 +883,9 @@ class ProstheticPanel:
             and (
                 self._draft_nodes
                 or self._print_future is not None
+                or self.last_ci_ratio_qc is not None
+                or self.last_ci_ratio_diagnostics is not None
+                or self.ci_ratio_qc_error is not None
                 or self._margin_observers
                 or self._margin_preview_node is not None
                 or self._margin_timer is not None
