@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import unicodedata
 from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple, Union
 
@@ -1299,11 +1300,63 @@ def _validate_preset_disclaimer(value: object) -> str:
     return value
 
 
+def _is_macos_root_alias(p: Path) -> bool:
+    """Only macOS system root symlinks (/var, /tmp, /etc -> /private/*) may be traversed."""
+    return sys.platform == "darwin" and p.is_absolute() and str(p) in ("/var", "/tmp", "/etc")
+
+
+def _check_no_symlink_node(cur: Path) -> None:
+    if _is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected")
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction) and isjunction(cur):
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected")
+        lst = os.lstat(cur)
+    except GuideSleeveQCError:
+        raise
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected") from None
+    if stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in (0xA000000C, 0xA0000003):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected")
+
+
+def _assert_no_symlink_chain(path: Path) -> None:
+    """Reject symlinks/junctions anywhere in the lexical or anchored parent chain before resolve/open."""
+    if not path.is_absolute():
+        rel_cur: Optional[Path] = None
+        for part in path.parts:
+            if part in ("", "."):
+                continue
+            rel_cur = Path(part) if rel_cur is None else (rel_cur / part)
+            if part == "..":
+                continue
+            _check_no_symlink_node(rel_cur)
+
+    try:
+        anchored = path if path.is_absolute() else (Path.cwd() / path)
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected") from None
+
+    if len(anchored.parts) > 1:
+        cur = Path(anchored.anchor)
+        for part in anchored.parts[1:]:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if part == "..":
+                continue
+            _check_no_symlink_node(cur)
+
+
 def _read_regular_preset_text(path: Path) -> str:
     """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _assert_no_symlink_chain(path)
     try:
         if path.is_symlink():
-            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset rejected")
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset path rejected")
         lst = os.lstat(path)
     except GuideSleeveQCError:
         raise
