@@ -16,7 +16,14 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
   3. Exact max pairwise indexing-anchor axis divergence (deg) catching non-parallel binding pins.
   4. Exact signed bone-reduction plane clearance for every planned implant platform
      ``dot(platform - plane_point, -occlusal_normal)`` ensuring platforms sit safely below
-     the reduction cut plane.
+     the reduction cut plane. Wave20 SG-1: when the caller supplies BOTH per-platform
+     ``implant_platform_axes_lps`` and ``implant_platform_radii_mm`` the clearance is the exact
+     highest-rim clearance of the tilted circular platform
+     ``(plane_point - c).n - r * |a x n|`` (== ``r * sqrt(1 - (a.n)^2)``) and
+     ``platform_rim_clearance_checked=True``. Omitting both keeps the legacy point (centre-only)
+     model with ``platform_rim_clearance_checked=False`` so callers can REQUIRE rim-checked
+     clearance; supplying only one of them (or mismatched lengths / zero axis / negative or
+     non-finite radius) fails closed with ``StackableGuideError``.
   5. Total assembled stack height and inter-tier contact seating gap verification.
 - 100% ``SE(3) 1000 mm`` invariant (< 1e-11) with scale-aware ULP boundary consistency
   (``1e-9 * max(1.0, abs(thr))``) and direction norms scale-guarded against ``1e200`` and
@@ -526,6 +533,10 @@ class StackableGuideAssemblyQC:
     status: str
     passed: bool
     failure_reasons: Tuple[str, ...]
+    # Wave20 SG-1: optional tilted-platform rim model (both or neither; see module docstring).
+    implant_platform_axes_lps: Optional[Tuple[Tuple[float, float, float], ...]] = None
+    implant_platform_radii_mm: Optional[Tuple[float, ...]] = None
+    platform_rim_clearance_checked: bool = False
     frame: str = "CBCT_LPS"
     units: str = "mm"
     evidence_tier: str = "ESTIMATED"
@@ -574,6 +585,27 @@ class StackableGuideAssemblyQC:
         platforms_exact: List[Tuple[float, float, float]] = []
         for idx, pt in enumerate(raw_platforms):
             platforms_exact.append(_require_exact_vec3(pt, f"implant_platforms_lps[{idx}]"))
+
+        raw_axes = raw["implant_platform_axes_lps"]
+        raw_radii = raw["implant_platform_radii_mm"]
+        axes_exact: Optional[Tuple[Tuple[float, float, float], ...]] = None
+        radii_exact: Optional[Tuple[float, ...]] = None
+        if raw_axes is not None:
+            if type(raw_axes) is not tuple:
+                raise StackableGuideError("implant_platform_axes_lps: INVALID_TUPLE")
+            axes_exact = tuple(
+                _require_exact_vec3(ax, f"implant_platform_axes_lps[{idx}]") for idx, ax in enumerate(raw_axes)
+            )
+        if raw_radii is not None:
+            if type(raw_radii) is not tuple:
+                raise StackableGuideError("implant_platform_radii_mm: INVALID_TUPLE")
+            radii_exact = tuple(
+                _require_exact_float(rv, f"implant_platform_radii_mm[{idx}]") for idx, rv in enumerate(raw_radii)
+            )
+        _check_platform_rim_inputs(axes_exact, radii_exact, len(platforms_exact))
+        rim_checked = _require_exact_bool(raw["platform_rim_clearance_checked"], "platform_rim_clearance_checked")
+        if rim_checked is not (axes_exact is not None):
+            raise StackableGuideError("platform_rim_clearance_checked: MISMATCH_RECOMPUTED")
 
         stack_h = _require_exact_float(raw["total_stack_height_mm"], "total_stack_height_mm")
         if stack_h <= 0.0:
@@ -649,6 +681,8 @@ class StackableGuideAssemblyQC:
             stack_h,
             seating_gap,
             th,  # type: ignore[arg-type]
+            platform_axes=axes_exact,
+            platform_radii=radii_exact,
         )
 
         if n_anchors != exp["n_anchors"] or n_platforms != exp["n_implant_platforms"]:
@@ -1015,6 +1049,25 @@ def _kabsch_so3_and_reflection(
     return kabsch_rms, improper
 
 
+def _check_platform_rim_inputs(
+    axes: Optional[Tuple[Tuple[float, float, float], ...]],
+    radii: Optional[Tuple[float, ...]],
+    n_platforms: int,
+) -> None:
+    """Wave20 SG-1: both-or-neither, length-matched, non-zero axes, finite non-negative radii."""
+    if axes is None and radii is None:
+        return
+    if axes is None or radii is None:
+        raise StackableGuideError("implant_platform_rims: AXES_AND_RADII_MUST_BE_SUPPLIED_TOGETHER")
+    if len(axes) != n_platforms or len(radii) != n_platforms:
+        raise StackableGuideError("implant_platform_rims: LENGTH_MISMATCH_WITH_PLATFORMS")
+    for idx, ax in enumerate(axes):
+        _safe_unit_vec3(ax, f"implant_platform_axes_lps[{idx}]")
+    for idx, rv in enumerate(radii):
+        if not math.isfinite(rv) or rv < 0.0:
+            raise StackableGuideError(f"implant_platform_radii_mm[{idx}]: MUST_BE_FINITE_NON_NEGATIVE")
+
+
 def _compute_stackable_qc_core(
     anchors: Tuple[IndexingAnchorSpec, ...],
     reduction_plane: BoneReductionPlaneSpec,
@@ -1022,6 +1075,9 @@ def _compute_stackable_qc_core(
     total_stack_height_mm: float,
     inter_tier_seating_gap_mm: float,
     thresholds: StackableGuideThresholds,
+    *,
+    platform_axes: Optional[Tuple[Tuple[float, float, float], ...]] = None,
+    platform_radii: Optional[Tuple[float, ...]] = None,
 ) -> Dict[str, object]:
     rp = object.__getattribute__(reduction_plane, "__dict__")
     th = object.__getattribute__(thresholds, "__dict__")
@@ -1126,6 +1182,10 @@ def _compute_stackable_qc_core(
     # Exact signed bone-reduction plane clearance for every planned implant platform:
     # dot(platform - plane_point, -occlusal_normal) == (plane_point - platform) . occlusal_normal
     # (> 0 safely subcrestal below reduction cut; < 0 protruding above reduction cut).
+    # Wave20 SG-1: with a per-platform axis a and radius r the highest rim point of the tilted
+    # platform disk rises r * |a x n| above the centre along n, so the exact rim clearance is
+    # (plane_point - c).n - r * |a x n|  (|a x n| == sqrt(1 - (a.n)^2), cancellation-free).
+    _check_platform_rim_inputs(platform_axes, platform_radii, len(implant_platforms_lps))
     plat_clearances: List[float] = []
     for idx, plat in enumerate(implant_platforms_lps):
         dx = plane_pt[0] - plat[0]
@@ -1133,7 +1193,16 @@ def _compute_stackable_qc_core(
         dz = plane_pt[2] - plat[2]
         if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
             raise StackableGuideError(f"implant_platforms_lps[{idx}]: CLEARANCE_DIFFERENCE_OVERFLOW")
-        signed_clr = _clean_zero(_dot3((dx, dy, dz), n_occ))
+        centre_clr = _dot3((dx, dy, dz), n_occ)
+        if platform_axes is not None and platform_radii is not None:
+            a_hat = _safe_unit_vec3(platform_axes[idx], f"implant_platform_axes_lps[{idx}]")
+            sin_tilt = min(1.0, math.hypot(*_cross3(a_hat, n_occ)))
+            rim_clr = centre_clr - platform_radii[idx] * sin_tilt
+            if not math.isfinite(rim_clr):
+                raise StackableGuideError(f"implant_platforms_lps[{idx}]: RIM_CLEARANCE_OVERFLOW")
+            signed_clr = _clean_zero(rim_clr)
+        else:
+            signed_clr = _clean_zero(centre_clr)
         plat_clearances.append(signed_clr)
 
     min_clr = _clean_zero(min(plat_clearances))
@@ -1197,6 +1266,7 @@ def _compute_stackable_qc_core(
         "failure_reasons": reasons_tuple,
         "passed": passed,
         "status": "PASS" if passed else "FAIL",
+        "platform_rim_clearance_checked": platform_axes is not None,
     }
 
 
@@ -1291,6 +1361,40 @@ def _coerce_platforms_sequence(platforms: object) -> Tuple[Tuple[float, float, f
     raise StackableGuideError("implant_platforms_lps: INVALID_SEQUENCE_CONTAINER")
 
 
+def _coerce_platform_axes_sequence(axes: object) -> Optional[Tuple[Tuple[float, float, float], ...]]:
+    if axes is None:
+        return None
+    out: List[Tuple[float, float, float]] = []
+    if type(axes) is np.ndarray:
+        arr = axes
+        if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] > _MAX_IMPLANT_PLATFORMS or arr.dtype == np.bool_:  # type: ignore[union-attr]
+            raise StackableGuideError("implant_platform_axes_lps: INVALID_ARRAY_SHAPE_OR_DTYPE")
+        for idx in range(arr.shape[0]):  # type: ignore[union-attr]
+            out.append(_coerce_vec3(arr[idx], f"implant_platform_axes_lps[{idx}]"))  # type: ignore[index]
+        return tuple(out)
+    items = _materialize_bounded_sequence(
+        axes, max_len=_MAX_IMPLANT_PLATFORMS, allow_empty=True, label="implant_platform_axes_lps"
+    )
+    for idx, ax in enumerate(items):
+        out.append(_coerce_vec3(ax, f"implant_platform_axes_lps[{idx}]"))
+    return tuple(out)
+
+
+def _coerce_platform_radii_sequence(radii: object) -> Optional[Tuple[float, ...]]:
+    if radii is None:
+        return None
+    if type(radii) is np.ndarray:
+        arr = radii
+        if arr.ndim != 1 or arr.shape[0] > _MAX_IMPLANT_PLATFORMS or arr.dtype == np.bool_:  # type: ignore[union-attr]
+            raise StackableGuideError("implant_platform_radii_mm: INVALID_ARRAY_SHAPE_OR_DTYPE")
+        items: List[object] = [arr[idx] for idx in range(arr.shape[0])]  # type: ignore[index,union-attr]
+    else:
+        items = _materialize_bounded_sequence(
+            radii, max_len=_MAX_IMPLANT_PLATFORMS, allow_empty=True, label="implant_platform_radii_mm"
+        )
+    return tuple(_coerce_finite_float(rv, f"implant_platform_radii_mm[{idx}]") for idx, rv in enumerate(items))
+
+
 def evaluate_stackable_guide_assembly_qc(
     anchors: Sequence[IndexingAnchorSpec],
     *,
@@ -1300,9 +1404,17 @@ def evaluate_stackable_guide_assembly_qc(
     inter_tier_seating_gap_mm: float,
     thresholds: StackableGuideThresholds,
     assembly_id: str = "STK-46",
+    implant_platform_axes_lps: Optional[Sequence[Tuple[float, float, float]]] = None,
+    implant_platform_radii_mm: Optional[Sequence[float]] = None,
 ) -> StackableGuideAssemblyQC:
     """Evaluate SE(3)-invariant multi-piece stackable surgical guide alignment, bone-reduction
     plane clearance, tripod seating geometry, and stack-height QC in ``CBCT_LPS`` (mm).
+
+    Wave20 SG-1: pass BOTH ``implant_platform_axes_lps`` (one implant axis per platform, any
+    non-zero length/sign) and ``implant_platform_radii_mm`` (platform radius, >= 0) to gate the
+    exact tilted-platform highest-rim clearance; the result then carries
+    ``platform_rim_clearance_checked=True``. Omitting both keeps the legacy centre-point model
+    (``platform_rim_clearance_checked=False``); supplying only one fails closed.
     """
     clean_assembly_id = _guard_identifier(assembly_id, "assembly_id")
     _validate_reduction_plane_raw(reduction_plane)
@@ -1310,6 +1422,9 @@ def evaluate_stackable_guide_assembly_qc(
 
     anchors_tuple = _coerce_anchors_sequence(anchors)
     platforms_tuple = _coerce_platforms_sequence(implant_platforms_lps)
+    axes_tuple = _coerce_platform_axes_sequence(implant_platform_axes_lps)
+    radii_tuple = _coerce_platform_radii_sequence(implant_platform_radii_mm)
+    _check_platform_rim_inputs(axes_tuple, radii_tuple, len(platforms_tuple))
 
     stack_h = _coerce_finite_float(total_stack_height_mm, "total_stack_height_mm")
     if stack_h <= 0.0:
@@ -1326,6 +1441,8 @@ def evaluate_stackable_guide_assembly_qc(
         stack_h,
         seating_gap,
         thresholds,
+        platform_axes=axes_tuple,
+        platform_radii=radii_tuple,
     )
     return StackableGuideAssemblyQC(
         assembly_id=clean_assembly_id,
@@ -1351,4 +1468,7 @@ def evaluate_stackable_guide_assembly_qc(
         status=core["status"],  # type: ignore[arg-type]
         passed=core["passed"],  # type: ignore[arg-type]
         failure_reasons=core["failure_reasons"],  # type: ignore[arg-type]
+        implant_platform_axes_lps=axes_tuple,
+        implant_platform_radii_mm=radii_tuple,
+        platform_rim_clearance_checked=core["platform_rim_clearance_checked"],  # type: ignore[arg-type]
     )

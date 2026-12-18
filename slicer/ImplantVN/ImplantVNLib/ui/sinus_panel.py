@@ -6,6 +6,8 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable
 
+import numpy as np
+
 from ivn.frames import FrameError
 from ivn.geom.grid import GeometryError, LabelMap
 from ivn.graft_region import GraftRegionError
@@ -51,6 +53,15 @@ class SinusPanel:
         self.graft_result: sinus_step.RidgeGraft | None = None
         self._scene = slicer.mrmlScene
         self.result: sinus_step.SinusStepResult | None = None
+        # Wave20: last clinician-run sinus air mask + the seed/volume it was computed from. Survives
+        # implant-pose changes and leaving Step 3 (the air mask is pose-independent) so Step 7/8/9
+        # safety gates keep measuring the sinus; cleared on volume/scene change and dispose.
+        self._accepted_sinus: tuple[LabelMap, tuple[float, float, float], Any] | None = None
+        # Wave20 R2 (P2-1): an accepted segmentation went stale (failed re-run / CBCT modified in place) ->
+        # (reason, volume): the provider raises for that volume until a successful re-run (fail closed).
+        self._sinus_stale: tuple[str, Any] | None = None
+        # Wave20 R2 (P1): shell callback that live-syncs an open Step 7 editor (``sync_clinician_sinus``).
+        self._on_sinus_change: Callable[[], Any] | None = None
 
         self.widget = qt.QGroupBox("Vùng xoang hàm và chiều cao xương (RBH)")
         form = qt.QFormLayout(self.widget)
@@ -208,6 +219,30 @@ class SinusPanel:
         for node in nodes:
             sinus_step.remove_draft_node(node)
         self._status.setText(sinus_step.UNKNOWN_RBH)
+        # Seed moves arrive here through the point observers: let an open Step 7 editor re-read the sinus.
+        self._notify_sinus_change()
+
+    def _notify_sinus_change(self) -> None:
+        """Wave20 R2 (P1): push the current clinician sinus state into an open Step 7 editor."""
+        callback = getattr(self, "_on_sinus_change", None)
+        if callable(callback):
+            callback()
+
+    def _mark_sinus_stale(self, reason: str) -> None:
+        """Drop the cached mask; if one had been accepted, fail closed until a successful re-run."""
+        acc = getattr(self, "_accepted_sinus", None)
+        self._accepted_sinus = None
+        if acc is not None:
+            self._sinus_stale = (reason, acc[2])
+
+    def _clear_sinus_cache(self) -> None:
+        self._accepted_sinus = None
+        self._sinus_stale = None
+
+    def _on_volume_modified(self, *_args: Any) -> None:
+        """Wave20 R2 (P2-1): voxels/registration of the SAME volume node changed -> cached mask is stale."""
+        self._mark_sinus_stale("Ảnh CBCT đã thay đổi sau khi phân đoạn xoang: chạy lại phân đoạn xoang ở Bước 3.")
+        self._invalidate()
 
     def _detach(self) -> None:
         if self._close_observer is not None:
@@ -236,7 +271,38 @@ class SinusPanel:
         for field, value in zip((*self._roi, self._air, self._bone, self._budget), defaults):
             field.setText(f"{value:g}")
 
+    def clinician_sinus_mask(self) -> LabelMap | None:
+        """Provider for ``session.real_inputs[CLINICIAN_SINUS_INPUT]`` (see ``implant_edit``).
+
+        ``None`` = no clinician-run sinus segmentation for the current volume. Raises (-> fail closed
+        downstream) when the seed was moved/removed after the segmentation was run.
+        """
+        if getattr(self, "_disposed", False):
+            return None
+        live_volume = self._get_volume()
+        stale = getattr(self, "_sinus_stale", None)
+        if stale is not None and stale[1] is live_volume:
+            raise SinusError(stale[0])
+        acc = getattr(self, "_accepted_sinus", None)
+        if acc is None:
+            return None
+        mask, seed, volume = acc
+        if live_volume is not volume:
+            return None
+        get_scene = getattr(volume, "GetScene", None)
+        if callable(get_scene):
+            scene = get_scene()
+            own_scene = getattr(self, "_scene", None)
+            if scene is None or (own_scene is not None and scene is not own_scene):
+                raise SinusError("Ảnh CBCT của phân đoạn xoang không còn trong cảnh: chạy lại phân đoạn xoang.")
+        current = sinus_step.point_node_to_lps(self._points.get("seed"))
+        if current is None or tuple(float(c) for c in current) != seed:
+            raise SinusError("Hạt giống xoang đã đổi sau khi phân đoạn: chạy lại phân đoạn xoang ở Bước 3.")
+        # Wave20 R2 (P2-2): never hand out the cached arrays (callers may mutate in place).
+        return LabelMap(np.array(mask.data, dtype=bool, copy=True), np.array(mask.affine, dtype=float, copy=True))
+
     def _on_scene_close(self, *_args: Any) -> None:
+        self._clear_sinus_cache()
         self._detach()
         self._points.clear()
         self._volume = self._implant_key = None
@@ -272,6 +338,7 @@ class SinusPanel:
             self._detach()
             self._invalidate()
         if volume_changed:
+            self._clear_sinus_cache()
             self._clear_points()
             self._reset_fields()
         elif not active:
@@ -284,7 +351,7 @@ class SinusPanel:
             for name in ("ImageDataModifiedEvent", "TransformModifiedEvent"):
                 event = getattr(volume, name, None)
                 if event is not None:
-                    self._observers.append((volume, volume.AddObserver(event, self._invalidate)))
+                    self._observers.append((volume, volume.AddObserver(event, self._on_volume_modified)))
             for kind, node in self._points.items():
                 if node.GetScene() is not None:
                     self._watch_point(node)
@@ -307,6 +374,7 @@ class SinusPanel:
     def dispose(self) -> None:
         """Detach scene observers and remove the panel’s own MRML nodes."""
         self._disposed = True
+        self._clear_sinus_cache()
         self._detach()
         self._clear_points()
         self._invalidate()
@@ -388,9 +456,18 @@ class SinusPanel:
                 self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
                 self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
             self.result = result
+            self._accepted_sinus = (
+                sinus_step.accepted_sinus_labelmap(result),
+                tuple(float(c) for c in seed),
+                self._volume,
+            )
+            self._sinus_stale = None
+            self._notify_sinus_change()
             axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
             self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+            # Wave20 R2 (P2-1): a failed re-run must not keep serving the previous run's mask.
+            self._mark_sinus_stale("Lần chạy lại phân đoạn xoang gần nhất lỗi: chạy lại thành công ở Bước 3.")
             self._invalidate()
             self._status.setText(_sanitize_status(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}"))
 
@@ -468,5 +545,18 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
             and (not callable(step_avail) or step_avail(3) is True)
         )
 
-    return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
-                              is_active=_is_active)
+    panel = attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
+                               is_active=_is_active)
+    # Wave20: Step 7/8/9 + export safety gates read the clinician-run sinus mask via the session registry
+    # (mirrors CLINICIAN_CANAL_INPUT). Only a real panel exposes the provider.
+    inputs = getattr(session, "real_inputs", None)
+    provider = getattr(panel, "clinician_sinus_mask", None)
+    if isinstance(inputs, dict) and callable(provider):
+        from ..logic.implant_edit import CLINICIAN_SINUS_INPUT, sync_clinician_sinus
+
+        inputs[CLINICIAN_SINUS_INPUT] = provider
+        if isinstance(panel, SinusPanel):
+            # Wave20 R2 (P1): run / seed move / volume change / scene close -> live-sync an open Step 7 editor.
+            panel._on_sinus_change = lambda: sync_clinician_sinus(session)
+            sync_clinician_sinus(session)
+    return panel

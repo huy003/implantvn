@@ -496,11 +496,15 @@ class ShellSession:
     def approval_blocker(self, step_idx: int) -> Optional[str]:
         """Lý do chặn duyệt khi QC chưa hoàn tất hoặc phát hiện lỗi."""
         if step_idx >= 3 and self.demo_bundle is not None:
-            from .implant_edit import sync_clinician_canal_checked
+            from .implant_edit import sync_clinician_canal_checked, sync_clinician_sinus_checked
 
             _updated, fault = sync_clinician_canal_checked(self)
             if fault:
                 return "Không đồng bộ được ống thần kinh (%s): không duyệt" % fault
+            # Wave20 R2: editor Bước 7 đang mở phải đo với phân đoạn xoang Bước 3 hiện hành.
+            _s_updated, s_fault = sync_clinician_sinus_checked(self)
+            if s_fault:
+                return "Không đồng bộ được phân đoạn xoang hàm trên (%s): không duyệt" % s_fault
         if step_idx == 4 and self.registration_enabled and self.is_real_case():
             if self.registration_qc is None or self.registration_qc.failed_checks:
                 return "Bước 4: cần kết quả đăng ký với QC TRE, RMS và độ ổn định đạt yêu cầu."
@@ -523,6 +527,7 @@ class ShellSession:
             evaluate_pose,
             safety_report_blocker,
             sync_clinician_canal,
+            sync_clinician_sinus,
         )
 
         if self.demo_bundle is None:
@@ -530,6 +535,7 @@ class ShellSession:
         editor = self.plan_edit
         if editor is not None:
             sync_clinician_canal(self)
+            sync_clinician_sinus(self)  # Wave20 R2: báo cáo đệm hết hiệu lực khi xoang Bước 3 đổi/lỗi
             return editor.approval_blocker()
         try:
             if self.is_real_case():
@@ -792,9 +798,20 @@ class ShellSession:
             return f"Các bước còn lại đang khóa vì thiếu dữ liệu (bắt đầu từ Bước {first})." if first else "Đã duyệt xong."
         return "Đã duyệt xong cả 9 bước."
 
-    def _decision_approval_guard(self, bound_inputs: tuple, bound_canal: tuple) -> Callable[[], Optional[str]]:
-        """P1-A (AUDIT-V250R2): đồng bộ ống & kiểm lại đầu vào/phụ thuộc/an toàn trước khi ghi KB/graph."""
+    def _decision_approval_guard(
+        self, bound_inputs: tuple, bound_canal: tuple, bound_sinus: Optional[tuple] = None
+    ) -> Callable[[], Optional[str]]:
+        """P1-A (AUDIT-V250R2): đồng bộ ống & kiểm lại đầu vào/phụ thuộc/an toàn trước khi ghi KB/graph.
+
+        Wave20 R2: cũng gắn + kiểm lại phân đoạn xoang Bước 3 (``bound_sinus``; None = gắn nguồn hiện hành
+        lúc tạo guard) để chạy lại xoang / dời hạt giống sau khi nạp Bước 8 làm mất hiệu lực phê duyệt.
+        """
+        from .implant_edit import _same_sinus_mask, clinician_sinus_for
+
         bound_path, bound_error = bound_canal
+        if bound_sinus is None:
+            bound_sinus = clinician_sinus_for(self)
+        bound_sinus_mask, bound_sinus_error = bound_sinus
 
         def check() -> Optional[str]:
             if self.demo_bundle is None:
@@ -813,6 +830,14 @@ class ShellSession:
             live_path, live_error = clinician_canal_for(self)
             if live_path is not bound_path or live_error != bound_error:
                 return "Đầu vào ống thần kinh đã thay đổi: cần kiểm tra lại an toàn và nạp lại phương án Bước 8."
+            from .implant_edit import sync_clinician_sinus_checked
+
+            _s_updated, s_fault = sync_clinician_sinus_checked(self)
+            if s_fault:
+                return f"Không đồng bộ được phân đoạn xoang hàm trên ({s_fault}): cần kiểm tra lại và nạp lại phương án Bước 8."
+            live_sinus, live_sinus_error = clinician_sinus_for(self)
+            if not _same_sinus_mask(live_sinus, bound_sinus_mask) or live_sinus_error != bound_sinus_error:
+                return "Phân đoạn xoang hàm trên đã thay đổi: cần kiểm tra lại an toàn và nạp lại phương án Bước 8."
             if self.decision_inputs() != bound_inputs:
                 return "Đầu vào Bước 8 đã thay đổi: cần rà soát lại các bước trước và nạp lại phương án."
             if not self.step_available_strict(8):
@@ -836,13 +861,22 @@ class ShellSession:
         ):
             return False
         from dataclasses import replace as _dc_replace
-        from .implant_edit import clinician_canal_for, sync_clinician_canal_checked
+        from .implant_edit import (
+            clinician_canal_for,
+            clinician_sinus_for,
+            sync_clinician_canal_checked,
+            sync_clinician_sinus_checked,
+        )
 
         _updated, fault = sync_clinician_canal_checked(self)
         if fault:
             return False
+        _s_updated, s_fault = sync_clinician_sinus_checked(self)
+        if s_fault:
+            return False
         inputs = self.decision_inputs()
         bound_canal = clinician_canal_for(self)
+        bound_sinus = clinician_sinus_for(self)
         if self.is_real_case():
             if (
                 self.gate.is_preview_mode
@@ -854,7 +888,7 @@ class ShellSession:
 
             ctx = build_real_decision_context(self, actor)
             if ctx.before_approve is None:
-                ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal))
+                ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal, bound_sinus))
             panel.bind_context(ctx)
             self._demo_panel_actor = actor
             self._decision_inputs = inputs
@@ -871,7 +905,7 @@ class ShellSession:
             review_graph=self.gate.graph,
             upstream_approved=True,
         )
-        ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal))
+        ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal, bound_sinus))
         panel.bind_context(ctx)
         self._demo_panel_actor = actor
         self._decision_inputs = inputs
