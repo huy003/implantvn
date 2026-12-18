@@ -987,3 +987,1061 @@ def guide_export_package_diagnostics(
         raise GuideExportPackageStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 25 (#204): Hardened zero-echo preset loader, Step 7 adapter & formatter
+# ---------------------------------------------------------------------------
+
+from collections.abc import Mapping as _Mapping, Sequence as _Sequence
+from dataclasses import dataclass as _dataclass
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+import stat as _stat
+import sys as _sys
+from typing import Union as _Union
+
+import numpy as _np
+
+from ivn.guide_body import bore_diameter_mm as _bore_diameter_mm
+from ivn.guide_export_package_qc import (
+    GuideExportPackageError as _GuideExportPackageError,
+    evaluate_guide_export_package_qc as _evaluate_guide_export_package_qc,
+)
+
+# Bind core evaluator, JSON parser, and exact classes at module load so post-import
+# monkeypatching on json or core QC modules cannot weaken validation.
+_EVAL_EXPORT_PKG_QC = _evaluate_guide_export_package_qc
+_JSON_LOADS = _json.loads
+_BORE_DIAMETER_MM = _bore_diameter_mm
+_LABEL_SPEC_CLS = EmbossedGuideLabelSpec
+_BOM_ENTRY_CLS = GuideSleeveBomEntry
+_THRESHOLDS_CLS = GuideExportPackageThresholds
+_CORE_ERROR_CLS = _GuideExportPackageError
+_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_NP_NDARRAY = _np.ndarray
+_NP_FLOAT64 = _np.float64
+_NP_BOOL = _np.bool_
+_NP_INTEGER = _np.integer
+_NP_FLOATING = _np.floating
+
+DEFAULT_GUIDE_EXPORT_PACKAGE_QC_PRESET: _Path = (
+    _Path(__file__).resolve().parents[4] / "config" / "presets" / "guide_export_package_qc_ivn.json"
+)
+_MAX_PRESET_BYTES: int = 65536
+_MAX_DISCLAIMER_CHARS: int = 1024
+_MAX_COORD_MM: float = 1e6
+_AXIS_UNIT_TOL: float = 1e-3
+_SEAT_MATCH_TOL_MM: float = 1e-6
+_UNSPECIFIED_SLEEVE_REF: str = "UNSPECIFIED-SLEEVE"
+
+_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula", "ivn_estimated"})
+_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "printer_calibration_verified",
+        "disclaimer_vi",
+        "slab",
+        "default_embossed_label",
+        "profiles",
+    }
+)
+_PRESET_SLAB_KEYS: FrozenSet[str] = frozenset(
+    {
+        "axial_end_trim_voxels",
+        "min_axial_end_trim_mm",
+        "min_eval_slab_height_mm",
+    }
+)
+_PRESET_DEFAULT_LABEL_KEYS: FrozenSet[str] = frozenset(
+    {
+        "label_prefix",
+        "character_height_mm",
+        "relief_depth_mm",
+        "stroke_width_mm",
+    }
+)
+_PRESET_PROFILES_KEYS: FrozenSet[str] = frozenset({"export", "preview"})
+_EXPECTED_SEAT_DICT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "seat_diameter_mm",
+        "channel_diameter_mm",
+        "opening_side",
+        "shoulder_from_bottom_mm",
+    }
+)
+_ALLOWED_OPENING_SIDES: FrozenSet[str] = frozenset({"coronal", "apical"})
+_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_ADAPTER_REASON_STEPPED_SEAT: str = "STEPPED_SEAT_ENGINE_UNSUPPORTED"
+_ALLOWED_ADAPTER_REASONS: FrozenSet[str] = frozenset({_ADAPTER_REASON_STEPPED_SEAT})
+_ALLOWED_EFFECTIVE_REASONS: FrozenSet[str] = _ALLOWED_REASONS | _ALLOWED_ADAPTER_REASONS
+_ALLOWED_EFFECTIVE_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL", "UNKNOWN"})
+
+_UNKNOWN_EXPORT_PKG_STATUS: str = (
+    "QC gói xuất STL máng và danh mục ống dẫn (BOM): UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+
+@_dataclass(frozen=True)
+class GuideExportPackageQCPreset:
+    """Validated chairside preset for Step 7 surgical-guide STL export package & BOM QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    disclaimer_vi: str
+    axial_end_trim_voxels: float
+    min_axial_end_trim_mm: float
+    min_eval_slab_height_mm: float
+    default_label_prefix: str
+    default_label_character_height_mm: float
+    default_label_relief_depth_mm: float
+    default_label_stroke_width_mm: float
+    export_profile: GuideExportPackageThresholds
+    preview_profile: GuideExportPackageThresholds
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+    printer_calibration_verified: bool = False
+
+    def profile(self, name: str) -> GuideExportPackageThresholds:
+        if type(name) is str and name == "export":
+            return self.export_profile
+        if type(name) is str and name == "preview":
+            return self.preview_profile
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNKNOWN_PROFILE")
+
+
+def _clean_adapter_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else val
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _is_valid_preset_token(value: object, *, max_len: int = 64) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > max_len:
+        return False
+    if not _is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise GuideExportPackageStepError("guide_export_package_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _math_isfinite(fv):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _math_copysign(1.0, fv) < 0.0:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _clean_adapter_zero(fv)
+
+
+def _preset_exact_int(value: object, *, min_value: int, max_value: int) -> int:
+    if type(value) is not int:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_INT_PARAMETER")
+    if value < min_value or value > max_value:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: PARAMETER_OUT_OF_RANGE")
+    return value
+
+
+def _validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _MAX_DISCLAIMER_CHARS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: DISCLAIMER_TOO_LONG")
+    try:
+        return _validate_clean_identifier(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PHI_F06_GUARD_ERROR:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _is_macos_root_alias(path: _Path) -> bool:
+    return _sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _assert_not_symlink_or_junction(cur: _Path) -> None:
+    if _is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _os.lstat(cur)
+    except GuideExportPackageStepError:
+        raise
+    except OSError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _assert_no_symlink_chain(path: _Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_Path] = None
+        for part in path.parts:
+            cur = _Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _Path.cwd() / path
+        except OSError:
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        # Start at anchor + parts[1]; never lstat the anchor itself (drive root / UNC root).
+        cur_abs = _Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur_abs)
+
+
+def _read_regular_preset_text(path: _Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _assert_no_symlink_chain(path)
+    try:
+        lst = _os.lstat(path)
+    except OSError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _stat.S_ISREG(lst.st_mode)
+    ):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _MAX_PRESET_BYTES:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _os.lstat(resolved)
+    except OSError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _stat.S_ISREG(rst.st_mode)
+    ):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _MAX_PRESET_BYTES:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _os.open(_os.fspath(path), flags)
+    except OSError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _os.fstat(fd)
+        if (
+            not _stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+            or (rst.st_dev, rst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _os.read(fd, _MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRESET_BYTES:
+                raise GuideExportPackageStepError("guide_export_package_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except GuideExportPackageStepError:
+        raise
+    except OSError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_UTF8") from None
+
+
+def _parse_export_pkg_profile(raw_profile: object) -> GuideExportPackageThresholds:
+    if type(raw_profile) is not dict or set(raw_profile.keys()) != _THRESHOLDS_FIELDS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PROFILE_KEYS")
+
+    min_v = _preset_exact_float(raw_profile["min_mesh_volume_mm3"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG)
+    max_v = _preset_exact_float(raw_profile["max_mesh_volume_mm3"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG)
+    max_ext = _preset_exact_float(raw_profile["max_bbox_extent_mm"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG)
+    min_ch = _preset_exact_float(
+        raw_profile["min_emboss_char_height_mm"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG
+    )
+    min_rd = _preset_exact_float(
+        raw_profile["min_emboss_relief_depth_mm"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG
+    )
+    max_rd = _preset_exact_float(
+        raw_profile["max_emboss_relief_depth_mm"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG
+    )
+    min_sw = _preset_exact_float(
+        raw_profile["min_emboss_stroke_width_mm"], allow_zero=False, max_value=_MAX_THRESHOLD_MAG
+    )
+    max_br = _preset_exact_float(
+        raw_profile["max_bore_radius_error_mm"], allow_zero=True, max_value=_MAX_THRESHOLD_MAG
+    )
+    min_cnt = _preset_exact_int(raw_profile["min_bom_sleeve_count"], min_value=1, max_value=_MAX_BOM_SLEEVES)
+
+    if max_v < min_v or max_rd < min_rd:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVERTED_PROFILE_BOUNDS")
+
+    try:
+        return _THRESHOLDS_CLS(
+            min_mesh_volume_mm3=min_v,
+            max_mesh_volume_mm3=max_v,
+            max_bbox_extent_mm=max_ext,
+            min_emboss_char_height_mm=min_ch,
+            min_emboss_relief_depth_mm=min_rd,
+            max_emboss_relief_depth_mm=max_rd,
+            min_emboss_stroke_width_mm=min_sw,
+            max_bore_radius_error_mm=max_br,
+            min_bom_sleeve_count=min_cnt,
+        )
+    except (_CORE_ERROR_CLS, ValueError, TypeError):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_THRESHOLDS") from None
+
+
+def load_guide_export_package_qc_preset(
+    preset_path: Optional[_Union[_Path, str, _os.PathLike]] = None,
+) -> GuideExportPackageQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/guide_export_package_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_GUIDE_EXPORT_PACKAGE_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: EMPTY_PRESET_PATH")
+        path = _Path(preset_path)
+    elif isinstance(preset_path, _os.PathLike):
+        try:
+            raw_fspath = _os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise GuideExportPackageStepError("guide_export_package_qc_preset: EMPTY_PRESET_PATH")
+        path = _Path(raw_fspath)
+    else:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_PATH")
+
+    text = _read_regular_preset_text(path)
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except GuideExportPackageStepError:
+        raise
+    except (_json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _PRESET_TOP_KEYS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _is_valid_preset_token(preset_id):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _guard_id(preset_id, "preset_id")
+    except GuideExportPackageStepError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _ALLOWED_PRESET_SOURCES:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+    if raw["printer_calibration_verified"] is not False:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: PRINTER_CALIBRATION_MUST_BE_FALSE")
+
+    disclaimer_vi = _validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    slab = raw["slab"]
+    if type(slab) is not dict or set(slab.keys()) != _PRESET_SLAB_KEYS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_SLAB_SECTION")
+    axial_end_trim_voxels = _preset_exact_float(slab["axial_end_trim_voxels"], allow_zero=False, max_value=10.0)
+    min_axial_end_trim_mm = _preset_exact_float(slab["min_axial_end_trim_mm"], allow_zero=True, max_value=10.0)
+    min_eval_slab_height_mm = _preset_exact_float(slab["min_eval_slab_height_mm"], allow_zero=False, max_value=100.0)
+
+    def_lbl = raw["default_embossed_label"]
+    if type(def_lbl) is not dict or set(def_lbl.keys()) != _PRESET_DEFAULT_LABEL_KEYS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_DEFAULT_LABEL_SECTION")
+    lbl_prefix = def_lbl["label_prefix"]
+    if not _is_valid_preset_token(lbl_prefix, max_len=32):
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_DEFAULT_LABEL_PREFIX")
+    try:
+        lbl_prefix = _guard_id(lbl_prefix, "default_embossed_label.label_prefix")
+    except GuideExportPackageStepError:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_DEFAULT_LABEL_PREFIX") from None
+    lbl_ch = _preset_exact_float(def_lbl["character_height_mm"], allow_zero=False, max_value=100.0)
+    lbl_rd = _preset_exact_float(def_lbl["relief_depth_mm"], allow_zero=False, max_value=10.0)
+    lbl_sw = _preset_exact_float(def_lbl["stroke_width_mm"], allow_zero=False, max_value=10.0)
+
+    profiles = raw["profiles"]
+    if type(profiles) is not dict or set(profiles.keys()) != _PRESET_PROFILES_KEYS:
+        raise GuideExportPackageStepError("guide_export_package_qc_preset: INVALID_PROFILES_SECTION")
+    export_profile = _parse_export_pkg_profile(profiles["export"])
+    preview_profile = _parse_export_pkg_profile(profiles["preview"])
+
+    return GuideExportPackageQCPreset(
+        schema_version=1,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        disclaimer_vi=disclaimer_vi,
+        axial_end_trim_voxels=axial_end_trim_voxels,
+        min_axial_end_trim_mm=min_axial_end_trim_mm,
+        min_eval_slab_height_mm=min_eval_slab_height_mm,
+        default_label_prefix=lbl_prefix,
+        default_label_character_height_mm=lbl_ch,
+        default_label_relief_depth_mm=lbl_rd,
+        default_label_stroke_width_mm=lbl_sw,
+        export_profile=export_profile,
+        preview_profile=preview_profile,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+        printer_calibration_verified=False,
+    )
+
+
+def _coerce_adapter_scalar(value: object, *, allow_zero: bool = False) -> float:
+    if isinstance(value, (bool, _NP_BOOL)) or not isinstance(value, (int, float, _NP_INTEGER, _NP_FLOATING)):
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_NUMERIC_METADATA")
+    fv = float(value)
+    if not _math_isfinite(fv) or abs(fv) > _MAX_COORD_MM:
+        raise GuideExportPackageStepError("guide_export_package_qc: NON_FINITE_METADATA")
+    if allow_zero:
+        if fv < 0.0:
+            raise GuideExportPackageStepError("guide_export_package_qc: NEGATIVE_METADATA")
+    else:
+        if fv <= 0.0:
+            raise GuideExportPackageStepError("guide_export_package_qc: NON_POSITIVE_METADATA")
+    return _clean_adapter_zero(fv)
+
+
+def _coerce_adapter_vec3(value: object) -> _np.ndarray:
+    if isinstance(value, (str, bytes, bytearray)) or value is None:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_VEC3_METADATA")
+    if isinstance(value, _NP_NDARRAY):
+        if value.dtype == _np.bool_ or value.shape != (3,):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_VEC3_METADATA")
+        arr = _np.asarray(value, dtype=_NP_FLOAT64)
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 3 or any(
+            isinstance(c, (bool, _NP_BOOL)) or not isinstance(c, (int, float, _NP_INTEGER, _NP_FLOATING))
+            for c in value
+        ):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_VEC3_METADATA")
+        arr = _np.asarray([float(c) for c in value], dtype=_NP_FLOAT64)
+    else:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_VEC3_METADATA")
+    if arr.shape != (3,) or not bool(_np.all(_np.isfinite(arr))) or float(_np.max(_np.abs(arr))) > _MAX_COORD_MM:
+        raise GuideExportPackageStepError("guide_export_package_qc: NON_FINITE_VEC3_METADATA")
+    return arr
+
+
+def _cross_check_export_seat(seat_obj: Any, seat_md: Any) -> Optional[Tuple[float, float, str, float]]:
+    """Verify ``result.guide.seats[i]`` matches ``metadata['guide_parameters']['seats'][i]``."""
+    if seat_obj is None:
+        if seat_md is not None:
+            raise GuideExportPackageStepError("guide_export_package_qc: SEAT_METADATA_MISMATCH")
+        return None
+    if type(seat_md) is not dict or set(seat_md.keys()) != _EXPECTED_SEAT_DICT_KEYS:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SEAT_METADATA")
+
+    try:
+        obj_seat_d = _coerce_adapter_scalar(getattr(seat_obj, "seat_diameter_mm"), allow_zero=False)
+        obj_chan_d = _coerce_adapter_scalar(getattr(seat_obj, "channel_diameter_mm"), allow_zero=False)
+        obj_shoulder = _coerce_adapter_scalar(getattr(seat_obj, "shoulder_from_bottom_mm"), allow_zero=True)
+        obj_opening = getattr(seat_obj, "opening_side")
+    except AttributeError:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SEAT_OBJECT") from None
+
+    md_seat_d = _coerce_adapter_scalar(seat_md["seat_diameter_mm"], allow_zero=False)
+    md_chan_d = _coerce_adapter_scalar(seat_md["channel_diameter_mm"], allow_zero=False)
+    md_shoulder = _coerce_adapter_scalar(seat_md["shoulder_from_bottom_mm"], allow_zero=True)
+    md_opening = seat_md["opening_side"]
+
+    if (
+        type(obj_opening) is not str
+        or obj_opening not in _ALLOWED_OPENING_SIDES
+        or type(md_opening) is not str
+        or obj_opening != md_opening
+    ):
+        raise GuideExportPackageStepError("guide_export_package_qc: SEAT_OPENING_MISMATCH")
+    if (
+        abs(obj_seat_d - md_seat_d) > _SEAT_MATCH_TOL_MM
+        or abs(obj_chan_d - md_chan_d) > _SEAT_MATCH_TOL_MM
+        or abs(obj_shoulder - md_shoulder) > _SEAT_MATCH_TOL_MM
+    ):
+        raise GuideExportPackageStepError("guide_export_package_qc: SEAT_PARAMETER_MISMATCH")
+    if obj_seat_d <= obj_chan_d:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SEAT_DIAMETERS")
+    return obj_seat_d, obj_chan_d, obj_opening, obj_shoulder
+
+
+def _resolve_sleeve_catalog_ref(
+    idx: int,
+    *,
+    caller_refs: Optional[List[str]],
+    sleeve_sources: Any,
+    n_sleeves: int,
+) -> Tuple[str, str]:
+    """Resolve PHI-free BOM ``catalog_ref`` in priority order (Opus 204-1):
+
+    1. Explicit caller ``catalog_refs[i]`` (already validated; fail-closed on bad caller input).
+    2. ``metadata["sleeve_sources"][i]["sleeve_ref"]`` validated through ``_guard_id``.
+    3. Fallback ``"UNSPECIFIED-SLEEVE"`` when missing or rejected by ``_guard_id``.
+    """
+    if caller_refs is not None:
+        return caller_refs[idx], "caller"
+
+    if (
+        isinstance(sleeve_sources, (list, tuple))
+        and len(sleeve_sources) == n_sleeves
+        and type(sleeve_sources[idx]) is dict
+    ):
+        raw_ref = sleeve_sources[idx].get("sleeve_ref")
+        if type(raw_ref) is str and raw_ref.strip():
+            try:
+                clean_ref = _guard_id(raw_ref, f"sleeve_sources[{idx}].sleeve_ref")
+                return clean_ref, "sleeve_sources"
+            except GuideExportPackageStepError:
+                return _UNSPECIFIED_SLEEVE_REF, "unspecified_fallback"
+    return _UNSPECIFIED_SLEEVE_REF, "unspecified_fallback"
+
+
+def evaluate_guide_result_export_package_qc(
+    result: Any,
+    *,
+    embossed_label: Optional[EmbossedGuideLabelSpec] = None,
+    catalog_refs: Optional[_Sequence[str]] = None,
+    preset_path: Optional[_Union[_Path, str, _os.PathLike]] = None,
+    case_tag: str = "step7_export_pkg",
+    review_graph: Optional[ReviewGraph] = None,
+) -> Dict[str, Any]:
+    """Read-only chairside Step 7 adapter evaluating V2-156 export-package & BOM QC on ``GuidePipelineResult``.
+
+    - Strictly read-only on ``result.metadata``, ``result.metadata_path``, ``result.stl_path``,
+      and ``review_graph`` (zero mutation, zero disk writes).
+    - Selects ``"preview"`` profile ONLY when ``metadata.get("preview_only") is True``;
+      ``False`` or missing key selects the stricter ``"export"`` profile.
+    - Matches carved bore radii in ``ivn.guide_body`` exactly:
+      stepped seat -> ``0.5 * seat_diameter_mm``; plain bore -> ``0.5 * bore_diameter_mm(inner, gap)``.
+    """
+    _validate_review_graph(review_graph)
+    clean_case_tag = _guard_id(case_tag, "case_tag")
+    preset = load_guide_export_package_qc_preset(preset_path)
+
+    guide = getattr(result, "guide", None)
+    body = getattr(guide, "body", None)
+    seats_guide = getattr(guide, "seats", None)
+    md = getattr(result, "metadata", None)
+    if guide is None or body is None or type(md) is not dict:
+        raise GuideExportPackageStepError("guide_export_package_qc: MALFORMED_GUIDE_RESULT")
+
+    vertices = getattr(body, "vertices", None)
+    faces = getattr(body, "faces", None)
+    if vertices is None or faces is None:
+        raise GuideExportPackageStepError("guide_export_package_qc: MISSING_GUIDE_MESH")
+
+    gp = md.get("guide_parameters")
+    if type(gp) is not dict:
+        raise GuideExportPackageStepError("guide_export_package_qc: MISSING_GUIDE_PARAMETERS")
+    spacing_mm = _coerce_adapter_scalar(gp.get("spacing_mm"), allow_zero=False)
+    bore_gap_mm = _coerce_adapter_scalar(gp.get("bore_gap_mm"), allow_zero=True)
+    n_sleeves_gp = gp.get("n_sleeves")
+    if type(n_sleeves_gp) is not int or n_sleeves_gp < 1 or n_sleeves_gp > _MAX_BOM_SLEEVES:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_N_SLEEVES")
+
+    if "preview_only" in md and type(md["preview_only"]) is not bool:
+        raise GuideExportPackageStepError("guide_export_package_qc: INVALID_PREVIEW_ONLY_FLAG")
+    is_preview = md.get("preview_only") is True
+    profile_name = "preview" if is_preview else "export"
+    thresholds = preset.profile(profile_name)
+
+    sleeves_md = md.get("sleeves")
+    seats_gp = gp.get("seats")
+    if (
+        not isinstance(sleeves_md, (list, tuple))
+        or not isinstance(seats_guide, (list, tuple))
+        or not isinstance(seats_gp, (list, tuple))
+        or len(sleeves_md) != n_sleeves_gp
+        or len(seats_guide) != n_sleeves_gp
+        or len(seats_gp) != n_sleeves_gp
+    ):
+        raise GuideExportPackageStepError("guide_export_package_qc: SLEEVE_SEAT_COUNT_MISMATCH")
+
+    caller_refs: Optional[List[str]] = None
+    if catalog_refs is not None:
+        if isinstance(catalog_refs, (str, bytes, bytearray)) or not isinstance(catalog_refs, (list, tuple)):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_CATALOG_REFS")
+        if len(catalog_refs) != n_sleeves_gp:
+            raise GuideExportPackageStepError("guide_export_package_qc: CATALOG_REFS_LENGTH_MISMATCH")
+        caller_refs = [_guard_id(ref, f"catalog_refs[{i}]") for i, ref in enumerate(catalog_refs)]
+
+    if embossed_label is not None:
+        if type(embossed_label) is not _LABEL_SPEC_CLS:
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_EMBOSSED_LABEL_TYPE")
+        resolved_label = embossed_label
+        label_source = "caller"
+    else:
+        nom_text = _guard_id(f"{preset.default_label_prefix}-{clean_case_tag}"[:64], "embossed_label.label_text")
+        try:
+            resolved_label = _LABEL_SPEC_CLS(
+                label_text=nom_text,
+                character_height_mm=preset.default_label_character_height_mm,
+                relief_depth_mm=preset.default_label_relief_depth_mm,
+                stroke_width_mm=preset.default_label_stroke_width_mm,
+            )
+        except (_CORE_ERROR_CLS, ValueError, TypeError):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_DEFAULT_EMBOSSED_LABEL") from None
+        label_source = "preset_nominal"
+
+    sleeve_sources = md.get("sleeve_sources")
+    trim_mm = max(preset.min_axial_end_trim_mm, preset.axial_end_trim_voxels * spacing_mm)
+    bom_entries: List[GuideSleeveBomEntry] = []
+    catalog_ref_sources: List[str] = []
+    stepped_seat_unsupported_flags: List[bool] = []
+
+    for idx in range(n_sleeves_gp):
+        s_md = sleeves_md[idx]
+        if type(s_md) is not dict:
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SLEEVE_METADATA")
+        slv_dict = s_md.get("sleeve")
+        if type(slv_dict) is not dict:
+            raise GuideExportPackageStepError("guide_export_package_qc: MISSING_SLEEVE_GEOMETRY")
+
+        inner_d = _coerce_adapter_scalar(slv_dict.get("inner_diameter_mm"), allow_zero=False)
+        outer_d = _coerce_adapter_scalar(slv_dict.get("outer_diameter_mm"), allow_zero=False)
+        height_mm = _coerce_adapter_scalar(slv_dict.get("height_mm"), allow_zero=False)
+        if outer_d <= inner_d:
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SLEEVE_DIAMETERS")
+
+        axis_arr = _coerce_adapter_vec3(s_md.get("axis_lps"))
+        axis_norm = float(_np.linalg.norm(axis_arr))
+        if not _math_isfinite(axis_norm) or abs(axis_norm - 1.0) > _AXIS_UNIT_TOL:
+            raise GuideExportPackageStepError("guide_export_package_qc: NON_UNIT_SLEEVE_AXIS")
+        axis_u = axis_arr / axis_norm
+        u_cor = -axis_u  # apical -> coronal (opposite to platform -> apex axis_lps)
+
+        bottom_arr = _coerce_adapter_vec3(s_md.get("bottom_center_lps"))
+
+        seat_info = _cross_check_export_seat(seats_guide[idx], seats_gp[idx])
+        is_stepped_unsupported = False
+        if seat_info is not None:
+            seat_d, chan_d, opening, shoulder = seat_info
+            if shoulder > height_mm:
+                raise GuideExportPackageStepError("guide_export_package_qc: SHOULDER_OUTSIDE_SLEEVE_HEIGHT")
+            if opening == "coronal":
+                z0 = shoulder + trim_mm
+                z1 = height_mm - trim_mm
+            else:
+                z0 = trim_mm
+                z1 = shoulder - trim_mm
+            expected_bore_r = 0.5 * seat_d
+            # Frozen V2-156 runs an extended through-cylinder clearance check at
+            # radius min(r_min, exp_r - max_bore_radius_error_mm) beyond the slab.
+            # When the narrower stepped drill channel intrudes inside that envelope,
+            # V2-156 cannot model the stepped bore.
+            if 0.5 * chan_d < expected_bore_r - thresholds.max_bore_radius_error_mm:
+                is_stepped_unsupported = True
+        else:
+            z0 = trim_mm
+            z1 = height_mm - trim_mm
+            try:
+                expected_bore_r = 0.5 * float(_BORE_DIAMETER_MM(inner_d, bore_gap_mm))
+            except Exception:
+                raise GuideExportPackageStepError("guide_export_package_qc: INVALID_PLAIN_BORE_DIAMETER") from None
+        stepped_seat_unsupported_flags.append(is_stepped_unsupported)
+
+        slab_h = z1 - z0
+        if (
+            not _math_isfinite(z0)
+            or not _math_isfinite(z1)
+            or not _math_isfinite(slab_h)
+            or not _math_isfinite(expected_bore_r)
+            or z0 < 0.0
+            or z1 > height_mm
+            or slab_h < preset.min_eval_slab_height_mm
+            or expected_bore_r <= 0.0
+            or expected_bore_r >= 0.5 * outer_d
+        ):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_SLEEVE_EVAL_SLAB")
+
+        entry_arr = bottom_arr + z1 * u_cor
+        exit_arr = bottom_arr + z0 * u_cor
+        entry_lps = (
+            _clean_adapter_zero(float(entry_arr[0])),
+            _clean_adapter_zero(float(entry_arr[1])),
+            _clean_adapter_zero(float(entry_arr[2])),
+        )
+        exit_lps = (
+            _clean_adapter_zero(float(exit_arr[0])),
+            _clean_adapter_zero(float(exit_arr[1])),
+            _clean_adapter_zero(float(exit_arr[2])),
+        )
+        cref, cref_source = _resolve_sleeve_catalog_ref(
+            idx,
+            caller_refs=caller_refs,
+            sleeve_sources=sleeve_sources,
+            n_sleeves=n_sleeves_gp,
+        )
+        catalog_ref_sources.append(cref_source)
+
+        try:
+            bom_entries.append(
+                _BOM_ENTRY_CLS(
+                    site_id=f"SLV-{idx + 1}",
+                    catalog_ref=cref,
+                    entry_lps=entry_lps,
+                    exit_lps=exit_lps,
+                    expected_bore_radius_mm=_clean_adapter_zero(float(expected_bore_r)),
+                    sleeve_height_mm=_clean_adapter_zero(float(slab_h)),
+                )
+            )
+        except (_CORE_ERROR_CLS, ValueError, TypeError):
+            raise GuideExportPackageStepError("guide_export_package_qc: INVALID_BOM_ENTRY") from None
+
+    try:
+        qc = _EVAL_EXPORT_PKG_QC(
+            vertices,
+            faces,
+            embossed_label=resolved_label,
+            sleeve_bom=tuple(bom_entries),
+            thresholds=thresholds,
+            case_id=clean_case_tag,
+        )
+    except (_CORE_ERROR_CLS, ValueError, TypeError):
+        raise GuideExportPackageStepError("guide_export_package_qc: EVALUATION_FAILED") from None
+
+    diag = guide_export_package_diagnostics(qc, case_tag=clean_case_tag, review_graph=review_graph)
+    has_unspecified_sleeve_ref = any(src == "unspecified_fallback" for src in catalog_ref_sources)
+    stepped_flags_tuple = tuple(stepped_seat_unsupported_flags)
+    has_stepped_seat_engine_unsupported = any(stepped_flags_tuple)
+    other_bore_obstructed = any(
+        (not row["bore_open_and_unobstructed"]) and (not is_stepped)
+        for row, is_stepped in zip(diag["per_sleeve"], stepped_flags_tuple)
+    )
+    overall_status, adapter_reasons, effective_failure_reasons = _compute_effective_export_pkg_verdict(
+        diag["status"],
+        tuple(diag["failure_reasons"]),
+        has_stepped_seat_engine_unsupported=has_stepped_seat_engine_unsupported,
+        other_bore_obstructed=other_bore_obstructed,
+    )
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "overall_status": overall_status,
+        "adapter_reasons": adapter_reasons,
+        "effective_failure_reasons": effective_failure_reasons,
+        "has_stepped_seat_engine_unsupported": has_stepped_seat_engine_unsupported,
+        "stepped_seat_engine_unsupported_sleeves": stepped_flags_tuple,
+        "profile": profile_name,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "manifest_sha256": diag["manifest_sha256"],
+        "mesh_sha256": diag["mesh_sha256"],
+        "printer_calibration_verified": False,
+        "embossed_label_source": label_source,
+        "embossed_label_carved_in_mesh": False,
+        "has_unspecified_sleeve_ref": has_unspecified_sleeve_ref,
+        "catalog_ref_sources": tuple(catalog_ref_sources),
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _compute_effective_export_pkg_verdict(
+    raw_status: str,
+    raw_reasons: Tuple[str, ...],
+    *,
+    has_stepped_seat_engine_unsupported: bool,
+    other_bore_obstructed: bool,
+) -> Tuple[str, Tuple[str, ...], Tuple[str, ...]]:
+    """Compute effective chairside ``(overall_status, adapter_reasons, effective_failure_reasons)``.
+
+    Preserves raw ``qc`` untouched while preventing misleading ``FAIL`` /
+    ``SLEEVE_BORE_MISSING_OR_OBSTRUCTED`` verdicts on stepped-seat guides whose narrower
+    drill channel is incompatible with frozen V2-156's single-cylinder clearance model.
+    Real non-bore defects (topology, float32, volume, bbox, embossed label, bore radius
+    mismatch) or genuinely obstructed non-stepped bores ALWAYS keep ``overall_status == "FAIL"``.
+    """
+    if not has_stepped_seat_engine_unsupported:
+        return raw_status, (), raw_reasons
+
+    adapter_reasons: Tuple[str, ...] = (_ADAPTER_REASON_STEPPED_SEAT,)
+    if raw_status == "FAIL":
+        if other_bore_obstructed:
+            return "FAIL", adapter_reasons, raw_reasons + adapter_reasons
+        non_bore_reasons = tuple(r for r in raw_reasons if r != "SLEEVE_BORE_MISSING_OR_OBSTRUCTED")
+        if not non_bore_reasons:
+            return "UNKNOWN", adapter_reasons, adapter_reasons
+        return "FAIL", adapter_reasons, non_bore_reasons + adapter_reasons
+    return "UNKNOWN", adapter_reasons, adapter_reasons
+
+
+def format_guide_export_package_qc_status(
+    bundle: Optional[_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format a 3-line Vietnamese chairside status for Step 7 export-package & BOM QC.
+
+    - Zero forward slashes and zero hex digests in prose (``manifest_sha256`` stays only in bundle dict).
+    - Discloses unverified printer calibration, un-carved nominal embossed tag, any
+      ``UNSPECIFIED-SLEEVE`` fallback, and stepped-seat V2-156 single-cylinder limitation.
+    - Re-verifies consistency between raw diagnostics and effective adapter verdict; fails
+      closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error or tampering.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _Mapping):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    diag = bundle.get("diagnostics")
+    profile = bundle.get("profile")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    printer_cal = bundle.get("printer_calibration_verified")
+    label_carved = bundle.get("embossed_label_carved_in_mesh")
+    has_unspec = bundle.get("has_unspecified_sleeve_ref")
+    has_stepped = bundle.get("has_stepped_seat_engine_unsupported")
+    stepped_flags = bundle.get("stepped_seat_engine_unsupported_sleeves")
+    overall_status = bundle.get("overall_status")
+    adapter_reasons = bundle.get("adapter_reasons")
+    effective_reasons = bundle.get("effective_failure_reasons")
+
+    if (
+        type(diag) is not dict
+        or type(profile) is not str
+        or profile not in _PRESET_PROFILES_KEYS
+        or type(preset_source) is not str
+        or preset_source not in _ALLOWED_PRESET_SOURCES
+        or printer_cal is not False
+        or type(label_carved) is not bool
+        or type(has_unspec) is not bool
+        or type(has_stepped) is not bool
+        or type(stepped_flags) is not tuple
+        or any(type(f) is not bool for f in stepped_flags)
+        or type(overall_status) is not str
+        or overall_status not in _ALLOWED_EFFECTIVE_STATUSES
+        or type(adapter_reasons) is not tuple
+        or any(type(r) is not str or r not in _ALLOWED_ADAPTER_REASONS for r in adapter_reasons)
+        or type(effective_reasons) is not tuple
+        or any(type(r) is not str or r not in _ALLOWED_EFFECTIVE_REASONS for r in effective_reasons)
+    ):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    try:
+        _validate_preset_disclaimer(disclaimer_vi)
+    except GuideExportPackageStepError:
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    raw_status = diag.get("status")
+    if type(raw_status) is not str or raw_status not in ("PASS", "FAIL"):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    raw_reasons = diag.get("failure_reasons")
+    if not isinstance(raw_reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASONS for r in raw_reasons
+    ):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    f32_sec = diag.get("stl_float32")
+    metrics = diag.get("metrics")
+    per_sleeve = diag.get("per_sleeve")
+    if type(f32_sec) is not dict or type(metrics) is not dict or type(per_sleeve) is not list:
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    f32_safe = f32_sec.get("safe")
+    n_bom = metrics.get("n_bom_sleeves")
+    n_open = metrics.get("n_open_matched_sleeves")
+    max_err = metrics.get("max_bore_radius_error_mm")
+    if (
+        type(f32_safe) is not bool
+        or type(n_bom) is not int
+        or type(n_open) is not int
+        or n_bom < 0
+        or n_open < 0
+        or n_open > n_bom
+        or len(stepped_flags) != n_bom
+        or len(per_sleeve) != n_bom
+        or any(stepped_flags) is not has_stepped
+    ):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+    if max_err is not None and (type(max_err) is not float or not _math_isfinite(max_err) or max_err < 0.0):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    other_bore_obstructed = False
+    for row, is_stepped in zip(per_sleeve, stepped_flags):
+        if type(row) is not dict:
+            return _UNKNOWN_EXPORT_PKG_STATUS
+        row_open = row.get("bore_open_and_unobstructed")
+        if type(row_open) is not bool:
+            return _UNKNOWN_EXPORT_PKG_STATUS
+        if (not row_open) and (not is_stepped):
+            other_bore_obstructed = True
+
+    exp_overall, exp_adapter_reasons, exp_eff_reasons = _compute_effective_export_pkg_verdict(
+        raw_status,
+        tuple(raw_reasons),
+        has_stepped_seat_engine_unsupported=has_stepped,
+        other_bore_obstructed=other_bore_obstructed,
+    )
+    if (
+        overall_status != exp_overall
+        or adapter_reasons != exp_adapter_reasons
+        or effective_reasons != exp_eff_reasons
+    ):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
+    badge = "XEM TRƯỚC NHÁP" if profile == "preview" else "BẢN XUẤT"
+    line1 = (
+        f"QC gói xuất STL máng và danh mục ống dẫn (BOM) [{badge}]: {overall_status} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+    f32_txt = "ĐẠT" if f32_safe else "KHÔNG ĐẠT"
+    reasons_suffix = f" · Lý do: {', '.join(effective_reasons)}" if effective_reasons else ""
+    if has_stepped and not other_bore_obstructed:
+        line2 = (
+            f"Lượng tử hóa STL float32: {f32_txt} · "
+            f"Lỗ ống dẫn BOM: chưa đánh giá được trên lỗ bậc thang ({n_bom} ống){reasons_suffix}"
+        )
+    else:
+        err_txt = "—" if max_err is None else f"{max_err:.3f} mm"
+        line2 = (
+            f"Lượng tử hóa STL float32: {f32_txt} · Lỗ ống dẫn BOM: khớp {n_open} trên {n_bom} ống · "
+            f"Sai số bán kính lỗ tối đa: {err_txt}{reasons_suffix}"
+        )
+
+    notes: List[str] = [
+        "CHƯA hiệu chuẩn máy in và độ co nhựa in 3D (printer_calibration_verified=False)"
+    ]
+    if not label_carved:
+        notes.append("nhãn khắc nổi là thông số danh định chưa khắc hình học lên lưới")
+    if has_unspec:
+        notes.append("mã danh mục ống dẫn chưa được khai báo (UNSPECIFIED-SLEEVE)")
+    if has_stepped:
+        notes.append(
+            "máng hốc bậc thang: engine V2-156 chỉ mô hình lỗ trụ đơn nên không đánh giá lỗ bậc thang "
+            "(dùng QC khít ống dẫn V2-107)"
+        )
+    line3 = f"Cảnh báo chưa kiểm chứng: {'; '.join(notes)} — cần bác sĩ xác nhận."
+
+    for line in (line1, line2, line3):
+        try:
+            _validate_clean_identifier(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _PHI_F06_GUARD_ERROR:
+            return _UNKNOWN_EXPORT_PKG_STATUS
+    return "\n".join((line1, line2, line3))
+
+
+__all__.extend(
+    [
+        "DEFAULT_GUIDE_EXPORT_PACKAGE_QC_PRESET",
+        "GuideExportPackageQCPreset",
+        "load_guide_export_package_qc_preset",
+        "evaluate_guide_result_export_package_qc",
+        "format_guide_export_package_qc_status",
+    ]
+)
