@@ -703,9 +703,6 @@ from collections.abc import (
     Iterable as _a212_Iterable,
     Mapping as _a212_Mapping,
 )
-from dataclasses import (
-    dataclass as _a212_dataclass,
-)
 import os as _a212_os_mod
 from pathlib import (
     Path as _a212_Path,
@@ -821,22 +818,85 @@ __all__ = [
 ]
 
 
-@_a212_dataclass(frozen=True)
 class PlacementDeviationQCPreset:
-    """Validated chairside preset for planned-vs-actual 3D implant placement deviation QC."""
+    """Validated immutable chairside preset for planned-vs-actual 3D implant placement deviation QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    thresholds: _THR_CLS
-    default_symmetry_fold: int
-    max_postop_reg_rmse_mm: float
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "default_symmetry_fold",
+        "max_postop_reg_rmse_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _THR_CLS,
+        default_symmetry_fold: int,
+        max_postop_reg_rmse_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "default_symmetry_fold", default_symmetry_fold)
+        object.__setattr__(self, "max_postop_reg_rmse_mm", max_postop_reg_rmse_mm)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("PlacementDeviationQCPreset is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("PlacementDeviationQCPreset is immutable")
+
+    def _a212_tuple(self) -> Tuple[Any, ...]:
+        return (
+            self.schema_version,
+            self.preset_id,
+            self.preset_source,
+            self.thresholds,
+            self.default_symmetry_fold,
+            self.max_postop_reg_rmse_mm,
+            self.disclaimer_vi,
+            self.frame,
+            self.units,
+            self.evidence_tier,
+            self.review_mode,
+            self.requires_doctor_confirmation,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not PlacementDeviationQCPreset:
+            return NotImplemented
+        return self._a212_tuple() == other._a212_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._a212_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"PlacementDeviationQCPreset({parts})"
 
 
 def _a212_clean_zero(value: float) -> float:

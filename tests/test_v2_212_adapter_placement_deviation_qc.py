@@ -905,18 +905,32 @@ def test_py39_ast_zero_re_standalone_load_and_monkeypatch_resilience(monkeypatch
     assert "ivn" in imported
     assert imported.isdisjoint({"slicer", "vtk", "qt", "ctk", "PyQt5", "PyQt6", "PySide2", "PySide6"})
 
-    # Standalone importlib load
-    spec = importlib.util.spec_from_file_location("_standalone_dev_step_212", step_path)
+    # Standalone importlib load WITHOUT sys.modules registration (must not crash under future annotations!)
+    unreg_name = "_unregistered_standalone_dev_step_212"
+    assert unreg_name not in sys.modules
+    spec = importlib.util.spec_from_file_location(unreg_name, step_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_standalone_dev_step_212"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        loaded = mod.load_placement_deviation_qc_preset()
-        assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
-        assert loaded.default_symmetry_fold == 1
-    finally:
-        sys.modules.pop("_standalone_dev_step_212", None)
+    spec.loader.exec_module(mod)
+    assert unreg_name not in sys.modules
+    loaded = mod.load_placement_deviation_qc_preset()
+    loaded_again = mod.load_placement_deviation_qc_preset()
+    assert type(loaded) is mod.PlacementDeviationQCPreset
+    assert loaded == loaded_again
+    assert hash(loaded) == hash(loaded_again)
+    assert "PlacementDeviationQCPreset(" in repr(loaded)
+    assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
+    assert loaded.default_symmetry_fold == 1
+    with pytest.raises(AttributeError):
+        loaded.default_symmetry_fold = 6
+    with pytest.raises(AttributeError):
+        del loaded.default_symmetry_fold
+    planned_u, placed_u = _realistic_pair_sites(
+        lateral_mm=0.30, shallow_mm=0.20, tilt_deg=1.5, roll_deg=4.0, symmetry_fold=6
+    )
+    b_unreg = mod.evaluate_chairside_placement_deviation_qc(planned_u, placed_u, reg_rmse_mm=0.15)
+    assert b_unreg["status"] == "PASS"
+    _assert_clean_status(mod.format_placement_deviation_qc_status(b_unreg))
 
     # Post-import monkeypatch resilience
     import ivn.phi_f06_guard as phi_mod
