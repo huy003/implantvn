@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "preset_id": "guide_export_package_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "printer_calibration_verified": false,
+  "disclaimer_vi": "ESTIMATED — Kiểm định gói xuất STL máng hướng dẫn (đa tạp kín, lượng tử hóa float32, danh mục lỗ ống dẫn BOM và nhãn khắc nổi không chứa PHI) NHÁP nghiên cứu do ImplantVN ước lượng; CHƯA hiệu chuẩn máy in và độ co nhựa in 3D, thông số nhãn khắc là cấu hình danh định nếu chưa khắc hình học lên lưới; cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "slab": {
+    "axial_end_trim_voxels": 1.5,
+    "min_axial_end_trim_mm": 0.3,
+    "min_eval_slab_height_mm": 0.8
+  },
+  "default_embossed_label": {
+    "label_prefix": "IVN-GUIDE",
+    "character_height_mm": 2.5,
+    "relief_depth_mm": 0.6,
+    "stroke_width_mm": 0.45
+  },
+  "profiles": {
+    "export": {
+      "min_mesh_volume_mm3": 50.0,
+      "max_mesh_volume_mm3": 80000.0,
+      "max_bbox_extent_mm": 140.0,
+      "min_emboss_char_height_mm": 2.0,
+      "min_emboss_relief_depth_mm": 0.4,
+      "max_emboss_relief_depth_mm": 1.2,
+      "min_emboss_stroke_width_mm": 0.35,
+      "max_bore_radius_error_mm": 0.35,
+      "min_bom_sleeve_count": 1
+    },
+    "preview": {
+      "min_mesh_volume_mm3": 50.0,
+      "max_mesh_volume_mm3": 80000.0,
+      "max_bbox_extent_mm": 140.0,
+      "min_emboss_char_height_mm": 2.0,
+      "min_emboss_relief_depth_mm": 0.4,
+      "max_emboss_relief_depth_mm": 1.2,
+      "min_emboss_stroke_width_mm": 0.35,
+      "max_bore_radius_error_mm": 0.75,
+      "min_bom_sleeve_count": 1
+    }
+  }
+}
