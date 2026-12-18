@@ -69,7 +69,7 @@ def build_real_decision_context(session: Any, actor: str) -> Any:
     cons = constraints_from_approved(approved, bundle.pathway)
     approver = approved.provenance["decision.min_bone_wall_effective_mm"]["approved_by"]
     config = DecisionConfig(
-        version="real-case-approved-values/1", approved_by=approver, constraints=cons,
+        version="real-case-approved-values-v1", approved_by=approver, constraints=cons,
         objectives=(Objective("min_bone_wall_effective_mm", "max", "Thành xương hiệu dụng (mục tiêu hình thức: 1 phương án do bác sĩ đặt)"),),
     )
     cand = Candidate(id="doctor-placed", plan=pose.to_plan(ctx.kind_for(pose.catalog_ref)), metrics=dict(report.metrics))

@@ -318,15 +318,18 @@ class DecisionError(Exception):
 
 
 def _finite_number(x: object, label: str = "giá trị") -> float:
-    """Chuyển x sang Python float hữu hạn; chỉ nhận kiểu số thực thuần chính xác (không bool/timedelta64/lớp con)."""
+    """Chuyển x sang Python float hữu hạn; chỉ nhận kiểu số thực thuần chính xác (không bool/timedelta64/lớp con).
+
+    Thông báo lỗi có thể vào ``DecisionResult.rejected`` rồi vào EKB: không dùng "/" (bị cổng PHI coi là đường dẫn).
+    """
     if type(x) not in _EXACT_REAL_NUM_TYPES:
-        raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool/lớp con/kiểu khác)")
+        raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool, lớp con hay kiểu khác)")
     try:
         val = float(x)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError) as exc:
         raise DecisionError(f"{label}: giá trị tràn miền float64 (OverflowError)") from exc
     if not math.isfinite(val):
-        raise DecisionError(f"{label}: {x!r} không hữu hạn (NaN/Inf)")
+        raise DecisionError(f"{label}: {x!r} không hữu hạn (NaN hoặc Inf)")
     return val
 
 

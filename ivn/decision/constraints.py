@@ -28,6 +28,33 @@ _CMP = {"<=": operator.le, ">=": operator.ge, "<": operator.lt, ">": operator.gt
         "==": operator.eq, "!=": operator.ne}
 
 
+# Lý do loại đi vào ``DecisionResult.rejected`` rồi vào EKB; cổng PHI chặn mọi dãy >= 9 chữ số liền
+# (sau khi bỏ dấu phân cách) nên số trong thông báo chỉ hiển thị tối đa 8 chữ số liền. Chỉ đổi chữ hiển thị,
+# phép so sánh vẫn dùng giá trị gốc.
+_MSG_MAX_DIGITS = 8
+
+
+def _fmt_msg_num(x: float, sig: int = 6) -> str:
+    f = float(x)
+    if not math.isfinite(f):
+        return repr(f)
+    if f.is_integer() and abs(f) < 10.0 ** _MSG_MAX_DIGITS:
+        return str(int(f))
+    s = format(f, f".{sig}g")
+    if sum(ch.isdigit() for ch in s.split("e")[0]) > _MSG_MAX_DIGITS:
+        s = format(f, f".{sig - 1}e")
+    return s
+
+
+def _fmt_msg_pair(value: object, target: object) -> tuple[str, str]:
+    """(giá trị, ngưỡng) dạng chữ ngắn; nếu làm tròn khiến hai số trông bằng nhau thì hiện 8 chữ số có nghĩa."""
+    v, t = float(value), float(target)  # type: ignore[arg-type]
+    sv, st = _fmt_msg_num(v), _fmt_msg_num(t)
+    if sv == st and v != t:
+        sv, st = format(v, ".7e"), format(t, ".7e")
+    return sv, st
+
+
 def _missing(v: object) -> bool:
     if v is None:
         return True
@@ -59,7 +86,8 @@ def _check_metrics(metrics: dict[str, object], cons: Constraint) -> str | None:
             return f"{cons.id}: {cons.metric}={v!r} sai kiểu cho phép so sánh {cons.op} {cons.value}"
         if _CMP[cons.op](num_v, num_t):
             return None
-        return f"{cons.id}: {cons.metric}={num_v} vi phạm {cons.op} {cons.value}"
+        sv, st = _fmt_msg_pair(num_v, num_t)
+        return f"{cons.id}: {cons.metric}={sv} vi phạm {cons.op} {st}"
 
     # == / != : ép kiểu nghiêm ngặt (bool thuần chỉ so với bool thuần, số thực thuần chỉ so với số hữu hạn, str thuần với str thuần)
     target = cons.value
@@ -78,7 +106,8 @@ def _check_metrics(metrics: dict[str, object], cons: Constraint) -> str | None:
             return f"{cons.id}: {cons.metric}={v!r} sai kiểu (cần số hữu hạn cho {cons.op} {target})"
         if _CMP[cons.op](num_v, num_t):
             return None
-        return f"{cons.id}: {cons.metric}={num_v} vi phạm {cons.op} {target}"
+        sv, st = _fmt_msg_pair(num_v, num_t)
+        return f"{cons.id}: {cons.metric}={sv} vi phạm {cons.op} {st}"
 
     if type(target) is str:
         if type(v) is not str:
