@@ -66,6 +66,10 @@ _GLUED_HU_GV_BAD = [
 ]
 
 _CLEAN_OK = [
+    "virtualToothUUID",
+    "pathURI",
+    "meshVTK",
+    "hashUUID",
     "khu_1",
     "thu_2",
     "phu_1",
