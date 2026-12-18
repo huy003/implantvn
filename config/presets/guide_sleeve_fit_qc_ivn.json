@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "preset_id": "guide_sleeve_fit_qc_ivn_v1",
+  "preset_source": "ivn_estimated",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm tra độ khít hốc so với thiết kế CAD (đường bao vành lip) và độ dày vách cổ máng trên lưới STL nháp nghiên cứu; KHÔNG khẳng định độ khít thân sleeve kim loại thực tế; phụ thuộc cỡ voxel CAD và cần bác sĩ xác nhận.",
+  "slab": {
+    "axial_end_trim_voxels": 1.5,
+    "min_axial_end_trim_mm": 0.3,
+    "min_eval_slab_height_mm": 1.0
+  },
+  "profiles": {
+    "export": {
+      "check_self_intersections": true,
+      "min_radial_fit_clearance_mm": 0.0,
+      "max_radial_fit_clearance_mm": 0.45,
+      "min_surrounding_wall_mm": 1.5,
+      "max_axis_tilt_deg": 2.0,
+      "max_axial_offset_mm": 0.5
+    },
+    "preview": {
+      "check_self_intersections": false,
+      "min_radial_fit_clearance_mm": 0.0,
+      "max_radial_fit_clearance_mm": 0.65,
+      "min_surrounding_wall_mm": 1.3,
+      "max_axis_tilt_deg": 3.0,
+      "max_axial_offset_mm": 0.65
+    }
+  }
+}

@@ -12,13 +12,19 @@ from dataclasses import fields as _dc_fields
 from fractions import Fraction
 import json
 import math
+import os
+from pathlib import Path
 import re
+import stat
 import unicodedata
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple, Union
+
+import numpy as np
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
+    has_explicit_phi_text as _CANONICAL_EXPLICIT_PHI,
     validate_clean_identifier as _CANONICAL_CLEAN_ID,
     validate_strict_dataclass_dict as _CANONICAL_STRICT_DC_DICT,
 )
@@ -32,10 +38,17 @@ from ivn.sleeve_fit_qc import (
     SleeveBoreFitQC,
     SleeveFitQCError,
     SleeveGeometrySpec,
+    evaluate_guide_sleeve_bore_fit_qc,
 )
 
 __all__ = [
+    "DEFAULT_GUIDE_SLEEVE_FIT_QC_PRESET",
+    "GuideSleeveFitQCProfile",
+    "GuideSleeveFitQCPreset",
     "GuideSleeveQCError",
+    "evaluate_guide_result_sleeve_qc",
+    "format_guide_sleeve_qc_status",
+    "load_guide_sleeve_fit_qc_preset",
     "sleeve_bore_fit_diagnostics",
 ]
 
@@ -123,10 +136,12 @@ _AXIS_UNIT_TOL = 1e-6
 
 # Module-load immutable bindings (immune to runtime monkeypatching of upstream modules/classes).
 _JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
 _UNICODE_NORMALIZE = unicodedata.normalize
 _REJECT_QUANT_DENSITY = reject_quantitative_density
 _SPEC_CLS = SleeveGeometrySpec
 _QC_CLS = SleeveBoreFitQC
+_EVAL_SLEEVE_QC = evaluate_guide_sleeve_bore_fit_qc
 _SPEC_VALIDATE_ORIG = SleeveGeometrySpec.validate
 _QC_VALIDATE_ORIG = SleeveBoreFitQC.validate
 _ARTIFACT_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_ARTIFACT_CLS))
@@ -1071,3 +1086,707 @@ def sleeve_bore_fit_diagnostics(
         raise GuideSleeveQCError("Diagnostics summary failed allow_nan=False JSON validation") from None
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 23 (#195): Preset loader, GuidePipelineResult adapter & chairside text
+# ---------------------------------------------------------------------------
+
+DEFAULT_GUIDE_SLEEVE_FIT_QC_PRESET: Path = (
+    Path(__file__).resolve().parents[4] / "config" / "presets" / "guide_sleeve_fit_qc_ivn.json"
+)
+_MAX_PRESET_BYTES: int = 65536
+_MAX_DISCLAIMER_CHARS: int = 512
+_MAX_PRESET_SLAB_MM: float = 100.0
+_MAX_PRESET_METRIC_MM: float = 1000.0
+_PLAIN_BORE_VALIDATION_INNER_RATIO: float = 0.5  # Validation-only constant for unstepped bores (inner < outer_ref)
+_SEAT_MATCH_TOL_MM: float = 1e-12
+
+_PRESET_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"bsr_observed", "ivn_estimated"})
+_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "slab",
+        "profiles",
+    }
+)
+_PRESET_SLAB_KEYS: FrozenSet[str] = frozenset(
+    {
+        "axial_end_trim_voxels",
+        "min_axial_end_trim_mm",
+        "min_eval_slab_height_mm",
+    }
+)
+_PRESET_PROFILES_KEYS: FrozenSet[str] = frozenset({"export", "preview"})
+_PRESET_PROFILE_KEYS: FrozenSet[str] = frozenset(
+    {
+        "check_self_intersections",
+        "min_radial_fit_clearance_mm",
+        "max_radial_fit_clearance_mm",
+        "min_surrounding_wall_mm",
+        "max_axis_tilt_deg",
+        "max_axial_offset_mm",
+    }
+)
+_EXPECTED_SEAT_DICT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "seat_diameter_mm",
+        "channel_diameter_mm",
+        "opening_side",
+        "shoulder_from_bottom_mm",
+    }
+)
+_ALLOWED_OPENING_SIDES: FrozenSet[str] = frozenset({"coronal", "apical"})
+
+_UNKNOWN_SLEEVE_QC_STATUS: str = (
+    "QC độ khít hốc so với thiết kế CAD (đường bao vành lip): UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+
+class GuideSleeveFitQCProfile(NamedTuple):
+    """Validated per-profile tolerance and self-intersection settings (ESTIMATED)."""
+
+    check_self_intersections: bool
+    min_radial_fit_clearance_mm: float
+    max_radial_fit_clearance_mm: float
+    min_surrounding_wall_mm: float
+    max_axis_tilt_deg: float
+    max_axial_offset_mm: float
+
+
+class GuideSleeveFitQCPreset(NamedTuple):
+    """Validated chairside preset for Step 7 surgical guide sleeve pocket/collar QC.
+
+    Measures carved-pocket conformance against the CAD nominal lip/flange outline
+    (``seat_diameter_mm - bore_gap_mm``) on voxel-derived STL meshes — ESTIMATED,
+    NOT a physical metal-sleeve body fit check.
+    """
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    frame: str
+    units: str
+    evidence_tier: str
+    review_mode: str
+    requires_doctor_confirmation: bool
+    disclaimer_vi: str
+    axial_end_trim_voxels: float
+    min_axial_end_trim_mm: float
+    min_eval_slab_height_mm: float
+    export_profile: GuideSleeveFitQCProfile
+    preview_profile: GuideSleeveFitQCProfile
+
+    def profile(self, name: str) -> GuideSleeveFitQCProfile:
+        if name == "export":
+            return self.export_profile
+        if name == "preview":
+            return self.preview_profile
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unknown profile name")
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: non-finite JSON constant rejected")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: duplicate JSON key rejected")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool = False,
+    max_value: float = _MAX_PRESET_METRIC_MM,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid numeric parameter")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: numeric parameter overflow") from None
+    if not math.isfinite(fv):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: non-finite numeric parameter")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: negative zero parameter rejected")
+    if abs(fv) > max_value:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: numeric parameter out of range")
+    if allow_zero:
+        if fv < 0.0:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: negative parameter rejected")
+    else:
+        if fv <= 0.0:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: non-positive parameter rejected")
+    return 0.0 if fv == 0.0 else fv
+
+
+def _validate_preset_disclaimer(value: object) -> str:
+    """Validate Vietnamese disclaimer text against control chars, F06, and PHI/DICOM with zero echo."""
+    if type(value) is not str:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid disclaimer_vi")
+    if not value or not value.strip() or value != value.strip() or len(value) > _MAX_DISCLAIMER_CHARS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid disclaimer_vi")
+    if _has_forbidden_unicode(value):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: forbidden characters in disclaimer_vi")
+    nfkc = _UNICODE_NORMALIZE("NFKC", value)
+    if _has_forbidden_unicode(nfkc):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: forbidden characters in disclaimer_vi")
+
+    nfkc_dash = nfkc.translate(_DASH_MAP).translate(_DOT_SEP_MAP)
+    folded = _fold_diacritics_ascii(value)
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _SEP_STRIP_RE.sub("", folded.lower())
+
+    if (
+        _F06_RAW_RE.search(nfkc_dash)
+        or _F06_RAW_RE.search(folded)
+        or _F06_RAW_RE.search(camel_split)
+        or _F06_STRIPPED_RE.search(stripped)
+    ):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: disclaimer_vi rejected by F06 safety policy")
+    try:
+        _REJECT_QUANT_DENSITY(value, _path="disclaimer_vi")
+        _REJECT_QUANT_DENSITY(nfkc_dash, _path="disclaimer_vi")
+        _REJECT_QUANT_DENSITY(folded, _path="disclaimer_vi")
+    except BoneQualityError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: disclaimer_vi rejected by F06 safety policy") from None
+
+    if (
+        _CANONICAL_EXPLICIT_PHI(value)
+        or _PHI_PATH_RE.search(nfkc_dash)
+        or _PHI_PATH_RE.search(folded)
+        or _PHI_EMAIL_RE.search(nfkc_dash)
+        or _PHI_EMAIL_RE.search(folded)
+        or _PHI_SSN_RE.search(nfkc_dash)
+        or _PHI_SSN_RE.search(folded)
+        or _has_phone_match(nfkc_dash)
+        or _has_phone_match(folded)
+        or _PHI_DATE_RE.search(nfkc_dash)
+        or _PHI_DATE_RE.search(folded)
+        or _PHI_UID_UUID_RE.search(nfkc_dash)
+        or _PHI_UID_UUID_RE.search(folded)
+        or _DICOM_NUMERIC_TAG_RE.search(nfkc_dash)
+        or _DICOM_NUMERIC_TAG_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(camel_split)
+        or _DICOM_TAG_RAW_RE.search(folded)
+        or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _PHI_STRIPPED_MARKER_RE.search(stripped)
+        or _DICOM_TAG_STRIPPED_RE.search(stripped)
+        or _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", nfkc_dash))
+        or _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", folded))
+    ):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: disclaimer_vi rejected by privacy safety policy")
+
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: non-Latin script in disclaimer_vi rejected")
+    return value
+
+
+def _read_regular_preset_text(path: Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    try:
+        if path.is_symlink():
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: symlink preset rejected")
+        lst = os.lstat(path)
+    except GuideSleeveQCError:
+        raise
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unreadable preset file") from None
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: preset must be a regular non-symlink file")
+    if lst.st_size > _MAX_PRESET_BYTES:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: preset file exceeds maximum size")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = os.lstat(resolved)
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unreadable resolved preset file") from None
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISREG(rst.st_mode):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: resolved preset must be a regular non-symlink file")
+    if rst.st_size > _MAX_PRESET_BYTES:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: preset file exceeds maximum size")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unable to open preset file") from None
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PRESET_BYTES:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid preset file descriptor")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRESET_BYTES:
+                raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: preset file exceeds maximum size")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except GuideSleeveQCError:
+        raise
+    except OSError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unreadable preset file") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid UTF-8 encoding") from None
+
+
+def _parse_qc_profile(raw_profile: object) -> GuideSleeveFitQCProfile:
+    if type(raw_profile) is not dict:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid profile object")
+    if set(raw_profile.keys()) != _PRESET_PROFILE_KEYS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid profile key set")
+
+    check_si = raw_profile["check_self_intersections"]
+    if type(check_si) is not bool:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: check_self_intersections must be bool")
+    min_clr = _preset_exact_float(raw_profile["min_radial_fit_clearance_mm"], allow_zero=True)
+    max_clr = _preset_exact_float(raw_profile["max_radial_fit_clearance_mm"], allow_zero=True)
+    if Fraction(str(min_clr)) > Fraction(str(max_clr)):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: inverted radial clearance bounds")
+    min_wall = _preset_exact_float(raw_profile["min_surrounding_wall_mm"], allow_zero=False)
+    max_tilt = _preset_exact_float(raw_profile["max_axis_tilt_deg"], allow_zero=True, max_value=90.0)
+    max_off = _preset_exact_float(raw_profile["max_axial_offset_mm"], allow_zero=True)
+    return GuideSleeveFitQCProfile(
+        check_self_intersections=check_si,
+        min_radial_fit_clearance_mm=min_clr,
+        max_radial_fit_clearance_mm=max_clr,
+        min_surrounding_wall_mm=min_wall,
+        max_axis_tilt_deg=max_tilt,
+        max_axial_offset_mm=max_off,
+    )
+
+
+def load_guide_sleeve_fit_qc_preset(
+    preset_path: Optional[Union[Path, str]] = None,
+) -> GuideSleeveFitQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/guide_sleeve_fit_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_GUIDE_SLEEVE_FIT_QC_PRESET
+    elif isinstance(preset_path, Path):
+        path = preset_path
+    elif type(preset_path) is str:
+        if not preset_path.strip():
+            raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: empty preset path rejected")
+        path = Path(preset_path)
+    else:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid preset path type")
+
+    text = _read_regular_preset_text(path)
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except GuideSleeveQCError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid JSON syntax") from None
+
+    if type(raw) is not dict:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: expected JSON object")
+    if set(raw.keys()) != _PRESET_TOP_KEYS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid top-level key set")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: unsupported schema_version")
+
+    preset_id = raw["preset_id"]
+    if type(preset_id) is not str or _PRESET_TOKEN_RE.fullmatch(preset_id) is None:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid preset_id")
+    preset_id = _check_clean_id_independent(preset_id)
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _ALLOWED_PRESET_SOURCES:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid preset_source")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: frame must be CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: units must be mm")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: evidence_tier must be ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: review_mode must be draft_ai")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: requires_doctor_confirmation must be True")
+
+    disclaimer_vi = _validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    slab = raw["slab"]
+    if type(slab) is not dict or set(slab.keys()) != _PRESET_SLAB_KEYS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid slab section")
+    axial_end_trim_voxels = _preset_exact_float(
+        slab["axial_end_trim_voxels"], allow_zero=True, max_value=_MAX_PRESET_SLAB_MM
+    )
+    min_axial_end_trim_mm = _preset_exact_float(
+        slab["min_axial_end_trim_mm"], allow_zero=True, max_value=_MAX_PRESET_SLAB_MM
+    )
+    min_eval_slab_height_mm = _preset_exact_float(
+        slab["min_eval_slab_height_mm"], allow_zero=False, max_value=_MAX_PRESET_SLAB_MM
+    )
+
+    profiles = raw["profiles"]
+    if type(profiles) is not dict or set(profiles.keys()) != _PRESET_PROFILES_KEYS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc_preset: invalid profiles section")
+    export_profile = _parse_qc_profile(profiles["export"])
+    preview_profile = _parse_qc_profile(profiles["preview"])
+
+    return GuideSleeveFitQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+        disclaimer_vi=disclaimer_vi,
+        axial_end_trim_voxels=axial_end_trim_voxels,
+        min_axial_end_trim_mm=min_axial_end_trim_mm,
+        min_eval_slab_height_mm=min_eval_slab_height_mm,
+        export_profile=export_profile,
+        preview_profile=preview_profile,
+    )
+
+
+def _coerce_finite_scalar(value: object, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid numeric field in guide metadata")
+    fv = float(value)
+    if not math.isfinite(fv) or abs(fv) > _MAX_COORD_MM:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: non-finite numeric field in guide metadata")
+    if allow_zero:
+        if fv < 0.0:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: negative numeric field in guide metadata")
+    else:
+        if fv <= 0.0:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: non-positive numeric field in guide metadata")
+    return 0.0 if fv == 0.0 else fv
+
+
+def _coerce_vec3_array(value: object) -> np.ndarray:
+    if isinstance(value, (str, bytes)) or value is None:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid 3D vector in guide metadata")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_ or value.shape != (3,):
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid 3D vector array")
+        arr = np.asarray(value, dtype=np.float64)
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 3 or any(
+            isinstance(c, bool) or not isinstance(c, (int, float, np.integer, np.floating)) for c in value
+        ):
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid 3D vector sequence")
+        arr = np.asarray([float(c) for c in value], dtype=np.float64)
+    else:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid 3D vector type")
+    if arr.shape != (3,) or not bool(np.all(np.isfinite(arr))) or float(np.max(np.abs(arr))) > _MAX_COORD_MM:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: non-finite 3D vector in guide metadata")
+    return arr
+
+
+def _cross_check_seat(seat_obj: Any, seat_md: Any) -> Optional[Tuple[float, float, str, float]]:
+    """Verify ``result.guide.seats[i]`` matches ``metadata['guide_parameters']['seats'][i]``."""
+    if seat_obj is None:
+        if seat_md is not None:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: seat metadata mismatch")
+        return None
+    if type(seat_md) is not dict or set(seat_md.keys()) != _EXPECTED_SEAT_DICT_KEYS:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: seat metadata structure mismatch")
+
+    try:
+        obj_seat_d = _coerce_finite_scalar(getattr(seat_obj, "seat_diameter_mm"), allow_zero=False)
+        obj_chan_d = _coerce_finite_scalar(getattr(seat_obj, "channel_diameter_mm"), allow_zero=False)
+        obj_shoulder = _coerce_finite_scalar(getattr(seat_obj, "shoulder_from_bottom_mm"), allow_zero=True)
+        obj_opening = getattr(seat_obj, "opening_side")
+    except AttributeError:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid SleeveSeatSpec object") from None
+
+    md_seat_d = _coerce_finite_scalar(seat_md["seat_diameter_mm"], allow_zero=False)
+    md_chan_d = _coerce_finite_scalar(seat_md["channel_diameter_mm"], allow_zero=False)
+    md_shoulder = _coerce_finite_scalar(seat_md["shoulder_from_bottom_mm"], allow_zero=True)
+    md_opening = seat_md["opening_side"]
+
+    if (
+        type(obj_opening) is not str
+        or obj_opening not in _ALLOWED_OPENING_SIDES
+        or type(md_opening) is not str
+        or obj_opening != md_opening
+    ):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: seat opening_side mismatch")
+    if (
+        abs(obj_seat_d - md_seat_d) > _SEAT_MATCH_TOL_MM
+        or abs(obj_chan_d - md_chan_d) > _SEAT_MATCH_TOL_MM
+        or abs(obj_shoulder - md_shoulder) > _SEAT_MATCH_TOL_MM
+    ):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: seat parameter mismatch between guide and metadata")
+    if obj_seat_d <= obj_chan_d:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid stepped seat diameters")
+    return obj_seat_d, obj_chan_d, obj_opening, obj_shoulder
+
+
+def evaluate_guide_result_sleeve_qc(
+    result: Any,
+    *,
+    preset_path: Optional[Union[Path, str]] = None,
+    case_tag: str = "guide_step7",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate Step 7 sleeve pocket/collar QC on a ``GuidePipelineResult``.
+
+    Measures carved-pocket conformance against the CAD nominal lip/flange outline
+    (``seat_diameter_mm - bore_gap_mm``) for stepped seats or ``inner_diameter_mm``
+    for plain bores — ESTIMATED, NOT a physical metal-sleeve body fit check.
+
+    Thread-safety: background workers MUST pass ``review_graph=None``; UI callers
+    may pass the live ``ReviewGraph`` to ``sleeve_bore_fit_diagnostics`` on the UI
+    thread (strictly read-only, zero mutation).
+    """
+    clean_tag = _check_clean_id_independent(case_tag)
+    preset = load_guide_sleeve_fit_qc_preset(preset_path)
+
+    guide = getattr(result, "guide", None)
+    body = getattr(guide, "body", None)
+    seats_guide = getattr(guide, "seats", None)
+    md = getattr(result, "metadata", None)
+    if guide is None or body is None or type(md) is not dict:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: malformed GuidePipelineResult")
+
+    vertices = getattr(body, "vertices", None)
+    faces = getattr(body, "faces", None)
+    if vertices is None or faces is None:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: guide body mesh missing")
+
+    gp = md.get("guide_parameters")
+    if type(gp) is not dict:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: missing guide_parameters metadata")
+    spacing_mm = _coerce_finite_scalar(gp.get("spacing_mm"), allow_zero=False)
+    bore_gap_mm = _coerce_finite_scalar(gp.get("bore_gap_mm"), allow_zero=True)
+    n_sleeves_gp = gp.get("n_sleeves")
+    if type(n_sleeves_gp) is not int or n_sleeves_gp < 1:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid n_sleeves in guide_parameters")
+
+    if "preview_only" in md and type(md["preview_only"]) is not bool:
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: preview_only must be bool when present")
+    is_preview = bool(md.get("preview_only", False))
+    profile_name = "preview" if is_preview else "export"
+    prof = preset.profile(profile_name)
+
+    sleeves_md = md.get("sleeves")
+    seats_gp = gp.get("seats")
+    if (
+        not isinstance(sleeves_md, (list, tuple))
+        or not isinstance(seats_guide, (list, tuple))
+        or not isinstance(seats_gp, (list, tuple))
+        or len(sleeves_md) != n_sleeves_gp
+        or len(seats_guide) != n_sleeves_gp
+        or len(seats_gp) != n_sleeves_gp
+    ):
+        raise GuideSleeveQCError("guide_sleeve_fit_qc: sleeve and seat count mismatch")
+
+    trim_mm = max(preset.min_axial_end_trim_mm, preset.axial_end_trim_voxels * spacing_mm)
+    rad_clr_mm = 0.5 * bore_gap_mm
+    qc_list: List[SleeveBoreFitQC] = []
+
+    for idx in range(n_sleeves_gp):
+        s_md = sleeves_md[idx]
+        if type(s_md) is not dict:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid sleeve metadata entry")
+        slv_dict = s_md.get("sleeve")
+        if type(slv_dict) is not dict:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: missing sleeve geometry metadata")
+
+        inner_d = _coerce_finite_scalar(slv_dict.get("inner_diameter_mm"), allow_zero=False)
+        _coerce_finite_scalar(slv_dict.get("outer_diameter_mm"), allow_zero=False)
+        height_mm = _coerce_finite_scalar(slv_dict.get("height_mm"), allow_zero=False)
+        offset_mm = _coerce_finite_scalar(slv_dict.get("offset_mm"), allow_zero=True)
+
+        axis_arr = _coerce_vec3_array(s_md.get("axis_lps"))
+        axis_norm = float(np.linalg.norm(axis_arr))
+        if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > _AXIS_UNIT_TOL:
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: sleeve axis_lps must be unit length")
+        axis_u = axis_arr / axis_norm
+        u_cor = -axis_u  # SleeveGeometrySpec scans apex -> coronal (antiparallel to platform -> apex)
+
+        platform_arr = _coerce_vec3_array(s_md.get("platform_lps"))
+        bottom_arr = _coerce_vec3_array(s_md.get("bottom_center_lps"))
+
+        seat_info = _cross_check_seat(seats_guide[idx], seats_gp[idx])
+        if seat_info is not None:
+            seat_d, chan_d, opening, shoulder = seat_info
+            if opening == "coronal":
+                z0 = shoulder + trim_mm
+                z1 = height_mm - trim_mm
+            else:
+                z0 = trim_mm
+                z1 = shoulder - trim_mm
+            outer_ref_mm = seat_d - bore_gap_mm
+            inner_ref_mm = chan_d
+        else:
+            z0 = trim_mm
+            z1 = height_mm - trim_mm
+            outer_ref_mm = inner_d
+            inner_ref_mm = _PLAIN_BORE_VALIDATION_INNER_RATIO * outer_ref_mm
+
+        slab_h = z1 - z0
+        if (
+            not math.isfinite(z0)
+            or not math.isfinite(z1)
+            or not math.isfinite(slab_h)
+            or z0 < 0.0
+            or z1 > height_mm
+            or slab_h < preset.min_eval_slab_height_mm
+            or inner_ref_mm <= 0.0
+            or outer_ref_mm <= inner_ref_mm
+        ):
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: invalid sleeve evaluation slab or diameter bounds")
+
+        center_arr = bottom_arr + z0 * u_cor
+        center_lps = (float(center_arr[0]), float(center_arr[1]), float(center_arr[2]))
+        axis_lps = (float(u_cor[0]), float(u_cor[1]), float(u_cor[2]))
+        planned_axis_lps = (float(axis_u[0]), float(axis_u[1]), float(axis_u[2]))
+        planned_platform_lps = (float(platform_arr[0]), float(platform_arr[1]), float(platform_arr[2]))
+        expected_offset_mm = float(offset_mm + z0)
+
+        try:
+            spec = _SPEC_CLS(
+                sleeve_id=f"SLV-{idx + 1}",
+                center_lps=center_lps,
+                axis_lps=axis_lps,
+                outer_diameter_mm=float(outer_ref_mm),
+                inner_diameter_mm=float(inner_ref_mm),
+                height_mm=float(slab_h),
+                radial_fit_clearance_mm=float(rad_clr_mm),
+                min_radial_fit_clearance_mm=prof.min_radial_fit_clearance_mm,
+                max_radial_fit_clearance_mm=prof.max_radial_fit_clearance_mm,
+                min_surrounding_wall_mm=prof.min_surrounding_wall_mm,
+                max_axis_tilt_deg=prof.max_axis_tilt_deg,
+                max_axial_offset_mm=prof.max_axial_offset_mm,
+            )
+            check_si = bool(prof.check_self_intersections and idx == 0)
+            qc = _EVAL_SLEEVE_QC(
+                vertices,
+                faces,
+                spec,
+                planned_implant_axis_lps=planned_axis_lps,
+                planned_platform_lps=planned_platform_lps,
+                expected_offset_mm=expected_offset_mm,
+                check_self_intersections=check_si,
+            )
+        except (SleeveFitQCError, ValueError, TypeError):
+            raise GuideSleeveQCError("guide_sleeve_fit_qc: sleeve bore fit evaluation failed") from None
+        qc_list.append(qc)
+
+    diag = sleeve_bore_fit_diagnostics(qc_list, case_tag=clean_tag, review_graph=review_graph)
+    si_scope = "mesh_once" if prof.check_self_intersections else "disabled"
+    return {
+        "qc_items": tuple(qc_list),
+        "diagnostics": diag,
+        "profile": profile_name,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "self_intersection_scope": si_scope,
+        "fit_reference_semantic": "cad_lip_envelope_estimated",
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _fmt_opt_metric(value: object, fmt: str, unit: str) -> str:
+    if value is None or type(value) is not float or not math.isfinite(value):
+        return "—"
+    return f"{format(value, fmt)}{unit}"
+
+
+def format_guide_sleeve_qc_status(
+    bundle: Optional[Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format a plain-text Vietnamese chairside status for Step 7 sleeve pocket/collar QC.
+
+    Explicitly discloses that clearance measures carved-pocket conformance against the
+    CAD lip/flange outline (ESTIMATED), never a physical metal-sleeve body fit.
+    Fails closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, Mapping):
+        return _UNKNOWN_SLEEVE_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    profile = bundle.get("profile")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    if (
+        type(diag) is not dict
+        or type(profile) is not str
+        or profile not in _PRESET_PROFILES_KEYS
+        or type(preset_source) is not str
+        or preset_source not in _ALLOWED_PRESET_SOURCES
+    ):
+        return _UNKNOWN_SLEEVE_QC_STATUS
+    try:
+        clean_disclaimer = _validate_preset_disclaimer(disclaimer_vi)
+    except GuideSleeveQCError:
+        return _UNKNOWN_SLEEVE_QC_STATUS
+
+    overall = diag.get("overall_status")
+    if type(overall) is not str or overall not in _ALLOWED_STATUSES:
+        return _UNKNOWN_SLEEVE_QC_STATUS
+
+    reasons = diag.get("failure_reasons")
+    if not isinstance(reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASONS for r in reasons
+    ):
+        return _UNKNOWN_SLEEVE_QC_STATUS
+
+    badge = "XEM TRƯỚC NHÁP" if profile == "preview" else "BẢN XUẤT"
+    min_clr = _fmt_opt_metric(diag.get("min_radial_clearance_mm"), ".3f", "")
+    max_clr = _fmt_opt_metric(diag.get("max_radial_clearance_mm"), ".3f", "")
+    clr_txt = "—" if min_clr == "—" or max_clr == "—" else f"[{min_clr}..{max_clr}] mm"
+    enc_txt = _fmt_opt_metric(diag.get("min_azimuthal_enclosure_deg"), ".1f", "°")
+    wall_txt = _fmt_opt_metric(diag.get("min_surrounding_wall_mm"), ".2f", " mm")
+    tilt_txt = _fmt_opt_metric(diag.get("max_axis_tilt_deg"), ".2f", "°")
+    off_txt = _fmt_opt_metric(diag.get("max_axial_offset_error_mm"), ".3f", " mm")
+
+    lines = [
+        f"QC độ khít hốc so với thiết kế CAD (đường bao vành lip) [{badge}]: {overall} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận",
+        f"Khe hở xuyên tâm: {clr_txt} · Bao quanh: {enc_txt} · Vách cổ tối thiểu: {wall_txt} · "
+        f"Lệch trục/độ sâu: {tilt_txt} / {off_txt}",
+    ]
+    if reasons:
+        lines.append(f"Lý do: {', '.join(reasons)}")
+    lines.append(clean_disclaimer)
+    return "\n".join(lines)

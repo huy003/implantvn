@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -22,6 +22,7 @@ from ivn.guide_pipeline import (GuidePipelineError, GuidePipelineSettings, POSE_
                                 SleeveInput, default_arch_site_params, export_guide_preview, run_guide_from_pose)
 from ivn.guide_window import PRESET_PATH, load_guide_preset, window_matrix
 from ivn.mesh_qc import MeshError
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 
 from ..logic.guide_export_step import (
     STATUS_TEXT,
@@ -39,6 +40,11 @@ from ..logic.guide_export_step import (
     register_guide_export_step,
     run_pose_with_options,
     simulated_drill_inputs,
+)
+from ..logic.guide_sleeve_qc_step import (
+    evaluate_guide_result_sleeve_qc,
+    format_guide_sleeve_qc_status,
+    sleeve_bore_fit_diagnostics,
 )
 from ..logic.chairside_export import (
     Package,
@@ -58,6 +64,7 @@ _COMPONENT_BOUND = 1000.
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
+SLEEVE_QC_SYNC_STATIC_NOTE = "QC khít sleeve: chạy ở Xem trước/Gói"
 
 
 def _sanitize_status(text: str) -> str:
@@ -85,6 +92,10 @@ class GuideExportPanel:
     _suggestion_job = None
     undercut_heatmap_node: Any = None
     last_sleeve_check: Any = None
+    last_sleeve_fit_qc: Any = None
+    last_sleeve_fit_diagnostics: Any = None
+    sleeve_fit_qc_error: Optional[str] = None
+    _sleeve_fit_qc_preset_path: Any = None
     drill_panel = None
     actor_provider: Any = None
     drilling_sequence_provider: Any = None
@@ -127,6 +138,10 @@ class GuideExportPanel:
         self.last_insertion = None
         self.undercut_heatmap_node = None
         self.last_sleeve_check = None
+        self.last_sleeve_fit_qc = None
+        self.last_sleeve_fit_diagnostics = None
+        self.sleeve_fit_qc_error = None
+        self._sleeve_fit_qc_preset_path = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -298,6 +313,10 @@ class GuideExportPanel:
         self.status.setWordWrap(True)
         self.status.setTextFormat(qt.Qt.PlainText)
         layout.addWidget(self.status)
+        self.sleeve_fit_qc_status = qt.QLabel("")
+        self.sleeve_fit_qc_status.setWordWrap(True)
+        self.sleeve_fit_qc_status.setTextFormat(qt.Qt.PlainText)
+        layout.addWidget(self.sleeve_fit_qc_status)
         for field, _ in self.fields.values():
             field.connect("textChanged(QString)", self._input_changed)
         self.opening_side.connect("currentIndexChanged(int)", self._input_changed)
@@ -937,6 +956,132 @@ class GuideExportPanel:
             return export_guide_preview(output_dir, result, label=PREVIEW_LABEL,
                                         offset_source=preset["values"]["guide.offset_mm"]["source"], started=started)
 
+    @staticmethod
+    def _compute_sleeve_qc_worker(
+        result: Any,
+        *,
+        preset_path: Any = None,
+        case_tag: str = "guide_step7",
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Run Step 7 sleeve pocket/collar QC on a background worker (never passes ReviewGraph)."""
+        try:
+            bundle = evaluate_guide_result_sleeve_qc(
+                result,
+                preset_path=preset_path,
+                case_tag=case_tag,
+                review_graph=None,
+            )
+            return None, bundle
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on worker thread
+            return "QC_UNAVAILABLE", None
+
+    @staticmethod
+    def _unpack_worker_result(
+        raw: Any,
+    ) -> Tuple[Any, Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]]]:
+        if (
+            type(raw) is tuple
+            and len(raw) == 2
+            and type(raw[1]) is tuple
+            and len(raw[1]) == 2
+            and (raw[1][0] is None or type(raw[1][0]) is str)
+            and (raw[1][1] is None or isinstance(raw[1][1], dict))
+        ):
+            return raw[0], raw[1]
+        return raw, None
+
+    def _run_preview_with_qc(
+        self,
+        *args: Any,
+        qc_preset_path: Any = None,
+    ) -> Tuple[Any, Tuple[Optional[str], Optional[Dict[str, Any]]]]:
+        result = self._run_preview(*args)
+        qc_outcome = self._compute_sleeve_qc_worker(
+            result,
+            preset_path=qc_preset_path,
+            case_tag="guide_step7_preview",
+        )
+        return result, qc_outcome
+
+    def _run_package_with_qc(
+        self,
+        bundle: Any,
+        plan: ImplantPlan,
+        mesh: tuple,
+        output_dir: Path,
+        undercut: float,
+        eps: float,
+        spacing: float,
+        *,
+        publish: bool = True,
+        qc_preset_path: Any = None,
+    ) -> Tuple[Any, Tuple[Optional[str], Optional[Dict[str, Any]]]]:
+        result = self._run_from_pose(
+            bundle, plan, mesh, output_dir, undercut, eps, spacing, publish=publish,
+        )
+        qc_outcome = self._compute_sleeve_qc_worker(
+            result,
+            preset_path=qc_preset_path,
+            case_tag="guide_step7_package",
+        )
+        return result, qc_outcome
+
+    def _clear_sleeve_fit_qc(self, *, text: str = "") -> None:
+        self.last_sleeve_fit_qc = None
+        self.last_sleeve_fit_diagnostics = None
+        self.sleeve_fit_qc_error = None
+        if hasattr(self, "sleeve_fit_qc_status"):
+            self.sleeve_fit_qc_status.setText(text)
+
+    def _live_review_graph(self) -> Optional[Any]:
+        gate = getattr(getattr(self, "session", None), "gate", None)
+        graph = getattr(gate, "graph", None)
+        return graph if type(graph) is _REVIEW_GRAPH_CLS else None
+
+    def _apply_sleeve_fit_qc_outcome(
+        self,
+        qc_outcome: Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]],
+        *,
+        case_tag: str,
+    ) -> None:
+        """Commit worker QC outcome on the UI thread with read-only ReviewGraph diagnostics."""
+        if qc_outcome is None:
+            self._clear_sleeve_fit_qc()
+            return
+        err_code, bundle = qc_outcome
+        if err_code is not None or bundle is None:
+            self.last_sleeve_fit_qc = None
+            self.last_sleeve_fit_diagnostics = None
+            self.sleeve_fit_qc_error = "QC_UNAVAILABLE"
+            if hasattr(self, "sleeve_fit_qc_status"):
+                self.sleeve_fit_qc_status.setText(
+                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE")
+                )
+            return
+        try:
+            qc_items = bundle.get("qc_items")
+            diag_ui = sleeve_bore_fit_diagnostics(
+                qc_items,
+                case_tag=case_tag,
+                review_graph=self._live_review_graph(),
+            )
+            bundle_ui = dict(bundle)
+            bundle_ui["diagnostics"] = diag_ui
+            status_text = format_guide_sleeve_qc_status(bundle_ui)
+            self.last_sleeve_fit_qc = qc_items
+            self.last_sleeve_fit_diagnostics = diag_ui
+            self.sleeve_fit_qc_error = None
+            if hasattr(self, "sleeve_fit_qc_status"):
+                self.sleeve_fit_qc_status.setText(status_text)
+        except Exception:  # noqa: BLE001 - fail closed with zero echo on UI thread
+            self.last_sleeve_fit_qc = None
+            self.last_sleeve_fit_diagnostics = None
+            self.sleeve_fit_qc_error = "QC_UNAVAILABLE"
+            if hasattr(self, "sleeve_fit_qc_status"):
+                self.sleeve_fit_qc_status.setText(
+                    format_guide_sleeve_qc_status(None, error_code="QC_UNAVAILABLE")
+                )
+
     def _export_actor(self) -> str:
         provider = getattr(self, "actor_provider", None)
         return str(provider()) if callable(provider) else ""
@@ -978,6 +1123,7 @@ class GuideExportPanel:
         lines.extend(self._option_lines(md))
         lines.append(f"Tệp STL: {Path(result.stl_path).name}")
         self.status.setText("\n".join(lines))
+        self._clear_sleeve_fit_qc(text=SLEEVE_QC_SYNC_STATIC_NOTE)
 
     @staticmethod
     def _option_lines(metadata):
@@ -1103,6 +1249,7 @@ class GuideExportPanel:
                 self.drill_box.collapsed = True
             self.step.reset()
             self.status.setText("")
+            self._clear_sleeve_fit_qc()
         if self._preview_inputs is not None and (not demo or self._preview_inputs != context):
             self._clear_preview()
             self.status.setText("")
@@ -1182,6 +1329,7 @@ class GuideExportPanel:
 
     def _reset(self) -> None:
         self._clear_preview()
+        self._clear_sleeve_fit_qc()
         self.step.reset()
         self.status.setText("")
 
@@ -1202,6 +1350,7 @@ class GuideExportPanel:
         if self.preview_node is not None and self.preview_node.GetScene() is not None:
             self.preview_node.GetScene().RemoveNode(self.preview_node)
         self.preview_node = self.last_preview = None
+        self._clear_sleeve_fit_qc()
 
     def _on_preview(self) -> None:
         if (self._disposed or self._insertion_job or self._insertion_error
@@ -1228,7 +1377,10 @@ class GuideExportPanel:
                     self._opt("eps", 0.05))
             self._preview_inputs = key
             self._preview_plan = plan
-            self._preview_future = self._executor.submit(self._run_preview, *args)
+            qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
+            self._preview_future = self._executor.submit(
+                self._run_preview_with_qc, *args, qc_preset_path=qc_preset_path,
+            )
             self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
             self._preview_timer.start()
             self.refresh()
@@ -1269,7 +1421,7 @@ class GuideExportPanel:
                     self._clear_preview()
                     self.status.setText("")
                     return
-            result = future.result()
+            result, qc_outcome = self._unpack_worker_result(future.result())
             # A geometry-only preview can omit the optional processing summary.
             # Publishing always rebuilds the guide and validates its own metadata.
             metadata = getattr(result, "metadata", None)
@@ -1283,6 +1435,7 @@ class GuideExportPanel:
             node.SetSaveWithScene(False)
             self.last_preview = result
             self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
+            self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_preview")
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
             from .chairside_panel import _sanitize_ui_status_text
 
@@ -1335,9 +1488,12 @@ class GuideExportPanel:
         snapshot = self._snapshot()
         package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
         try:
+            qc_preset_path = getattr(self, "_sleeve_fit_qc_preset_path", None)
             future = self._executor.submit(
-                self._run_from_pose, snapshot, plan, mesh, package.folder,
-                self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing, publish=True)
+                self._run_package_with_qc, snapshot, plan, mesh, package.folder,
+                self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing,
+                publish=True, qc_preset_path=qc_preset_path,
+            )
         except Exception:
             self._package_plan = None
             package.discard()
@@ -1390,13 +1546,16 @@ class GuideExportPanel:
             return self.session.export_demo_report(folder, actor)
 
         try:
-            self.last_result = package.publish(future.result(), render, check)
+            raw_result, qc_outcome = self._unpack_worker_result(future.result())
+            self.last_result = package.publish(raw_result, render, check)
             self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF ({Path(package.destination).name})",
                                            *self._option_lines(self.last_result.metadata)]))
+            self._apply_sleeve_fit_qc_outcome(qc_outcome, case_tag="guide_step7_package")
         except Exception as exc:
             from .chairside_panel import _sanitize_ui_status_text
 
             package.discard()
+            self._clear_sleeve_fit_qc()
             self.status.setText(_sanitize_ui_status_text(f"Không xuất được gói. {exc}"))
         finally:
             self._package_job = None
@@ -1475,6 +1634,7 @@ class GuideExportPanel:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
             lines.append(f"Tệp STL: {Path(result.stl_path).name}")
             self.status.setText("\n".join(lines))
+            self._clear_sleeve_fit_qc(text=SLEEVE_QC_SYNC_STATIC_NOTE)
         except WorkflowGateError as exc:
             from .chairside_panel import _sanitize_ui_status_text
 
