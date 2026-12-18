@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "preset_id": "asc_emergence_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá kênh vít bẻ góc (ASC), vị trí thoát mặt ngoài thẩm mỹ và bề dày vách sứ phục hình NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định: bán kính kênh vít 1.00 mm, tâm xoay cổ trụ cao 1.20 mm, góc bẻ kênh vít 0.0 độ, pháp tuyến mặt ngoài ước tính theo trục CBCT và lưới mão xem trước chưa phải file CAD phục hình sau cùng (khi chưa có thông số thực tế tại ghế và CAD đã xác minh thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_screw_channel_radius_mm": 1.0,
+    "assumed_pivot_offset_coronal_mm": 1.2,
+    "assumed_asc_angle_deg": 0.0,
+    "esthetic_zone_max_tooth_number": 5
+  },
+  "parameters": {
+    "max_allowed_asc_angle_deg": 25.0,
+    "min_facial_margin_from_incisal_mm": 1.2,
+    "min_ceramic_wall_thickness_mm": 0.8,
+    "max_exit_facial_cos": 0.2,
+    "min_channel_length_mm": 3.0
+  }
+}
