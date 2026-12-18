@@ -16,18 +16,24 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
 """
 from __future__ import annotations
 
-from dataclasses import fields as _dc_fields
+from dataclasses import dataclass, fields as _dc_fields
 import json
 import math
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
+import os
+from pathlib import Path
+import stat
+import sys
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 import unicodedata
 
 from ivn.crown_implant_ratio_qc import (
     CROWN_IMPLANT_RATIO_FAILURE_REASONS,
     CROWN_IMPLANT_RATIO_FAILURE_REASON_SET,
     CrownImplantBiomechSpec,
+    CrownImplantRatioError,
     CrownImplantRatioQC,
     CrownImplantRatioThresholds,
+    evaluate_crown_implant_ratio_qc,
 )
 from ivn.phi_f06_guard import (
     PhiF06GuardError,
@@ -40,6 +46,11 @@ from ivn.review import ReviewGraph
 
 __all__ = [
     "CrownImplantRatioStepError",
+    "DEFAULT_CROWN_IMPLANT_RATIO_QC_PRESET",
+    "CrownImplantRatioQCPreset",
+    "load_crown_implant_ratio_qc_preset",
+    "evaluate_draft_crown_implant_ratio_qc",
+    "format_crown_implant_ratio_qc_status",
     "crown_implant_ratio_diagnostics",
 ]
 
@@ -52,9 +63,13 @@ _validate_closed_failure_reasons = validate_closed_failure_reasons
 _validate_strict_dataclass_dict = validate_strict_dataclass_dict
 
 _CrownImplantBiomechSpec = CrownImplantBiomechSpec
+_CrownImplantRatioError = CrownImplantRatioError
 _CrownImplantRatioThresholds = CrownImplantRatioThresholds
 _CrownImplantRatioQC = CrownImplantRatioQC
+_evaluate_crown_implant_ratio_qc = evaluate_crown_implant_ratio_qc
 _ReviewGraph = ReviewGraph
+_JSON_LOADS = json.loads
+_JSON_DUMPS = json.dumps
 
 _FAILURE_REASON_ORDER: Tuple[str, ...] = tuple(CROWN_IMPLANT_RATIO_FAILURE_REASONS)
 _FAILURE_REASON_SET: FrozenSet[str] = frozenset(CROWN_IMPLANT_RATIO_FAILURE_REASON_SET)
@@ -580,8 +595,676 @@ def crown_implant_ratio_diagnostics(
         raise CrownImplantRatioStepError(str(exc)) from None
 
     try:
-        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+        _JSON_DUMPS(payload, allow_nan=False, ensure_ascii=False)
     except (TypeError, ValueError):
         raise CrownImplantRatioStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 24 (#197): Hardened zero-echo preset loader, Step 6 adapter & formatter
+# ---------------------------------------------------------------------------
+
+DEFAULT_CROWN_IMPLANT_RATIO_QC_PRESET: Path = (
+    Path(__file__).resolve().parents[4] / "config" / "presets" / "crown_implant_ratio_qc_ivn.json"
+)
+_MAX_PRESET_BYTES: int = 65536
+_MAX_DISCLAIMER_CHARS: int = 1024
+_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula", "ivn_estimated"})
+_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "crestal_bone_loss_mm",
+        "occlusal_load_direction",
+    }
+)
+_ALLOWED_OCCLUSAL_LOAD_DIRECTIONS: FrozenSet[str] = frozenset({"implant_axis"})
+_VALID_PERMANENT_FDI: FrozenSet[int] = frozenset(
+    list(range(11, 19))
+    + list(range(21, 29))
+    + list(range(31, 39))
+    + list(range(41, 49))
+)
+_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_MIN_DIRECTION_NORM: float = 1e-12
+
+_UNKNOWN_CI_QC_STATUS: str = (
+    "QC tỷ lệ mão-implant (C-I): UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+
+@dataclass(frozen=True)
+class CrownImplantRatioQCPreset:
+    """Validated chairside preset for Step 6 Crown-to-Implant (C-I) ratio & lever-arm QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    thresholds: CrownImplantRatioThresholds
+    assumed_crestal_bone_loss_mm: float
+    assumed_occlusal_load_direction: str
+    disclaimer_vi: str
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NUMERIC_OVERFLOW") from None
+    if not math.isfinite(fv):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _clean_zero(fv)
+
+
+def _validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _MAX_DISCLAIMER_CHARS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: DISCLAIMER_TOO_LONG")
+    try:
+        return _validate_clean_identifier(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _is_macos_root_alias(path: Path) -> bool:
+    return sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _assert_not_symlink_or_junction(cur: Path) -> None:
+    if _is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = os.lstat(cur)
+    except CrownImplantRatioStepError:
+        raise
+    except OSError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _assert_no_symlink_chain(path: Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[Path] = None
+        for part in path.parts:
+            cur = Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur)
+        try:
+            anchored = Path.cwd() / path
+        except OSError:
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        # Start at anchor + parts[1]; never lstat the anchor itself (drive root / UNC root).
+        cur_abs = Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur_abs)
+
+
+def _read_regular_preset_text(path: Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _assert_no_symlink_chain(path)
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not stat.S_ISREG(lst.st_mode)
+    ):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _MAX_PRESET_BYTES:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = os.lstat(resolved)
+    except OSError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not stat.S_ISREG(rst.st_mode)
+    ):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _MAX_PRESET_BYTES:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PRESET_BYTES:
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRESET_BYTES:
+                raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except CrownImplantRatioStepError:
+        raise
+    except OSError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_UTF8") from None
+
+
+def load_crown_implant_ratio_qc_preset(
+    preset_path: Optional[Union[Path, str, os.PathLike]] = None,
+) -> CrownImplantRatioQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/crown_implant_ratio_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_CROWN_IMPLANT_RATIO_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: EMPTY_PRESET_PATH")
+        path = Path(preset_path)
+    elif isinstance(preset_path, os.PathLike):
+        try:
+            raw_fspath = os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str or not raw_fspath or not raw_fspath.strip():
+            raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: EMPTY_PRESET_PATH")
+        path = Path(raw_fspath)
+    else:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_PRESET_PATH")
+
+    text = _read_regular_preset_text(path)
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except CrownImplantRatioStepError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _PRESET_TOP_KEYS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _is_valid_preset_token(preset_id):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_PRESET_ID")
+    preset_id = _guard_id(preset_id, "preset_id")
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _ALLOWED_PRESET_SOURCES:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _PRESET_ASSUMPTIONS_KEYS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+    assumed_bone_loss = _preset_exact_float(
+        assumptions["crestal_bone_loss_mm"],
+        allow_zero=True,
+        max_value=_MAX_IMPLANT_LENGTH_MM,
+    )
+    load_dir = assumptions["occlusal_load_direction"]
+    if type(load_dir) is not str or load_dir not in _ALLOWED_OCCLUSAL_LOAD_DIRECTIONS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_OCCLUSAL_LOAD_DIRECTION")
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THRESHOLDS_FIELDS:
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    max_anat = _preset_exact_float(
+        params["max_anatomical_ci_ratio"], allow_zero=False, max_value=_MAX_THR_RATIO
+    )
+    max_clin = _preset_exact_float(
+        params["max_clinical_ci_ratio"], allow_zero=False, max_value=_MAX_THR_RATIO
+    )
+    max_ecc = _preset_exact_float(
+        params["max_occlusal_eccentricity_mm"], allow_zero=True, max_value=_MAX_THR_MM
+    )
+    max_ed = _preset_exact_float(
+        params["max_occlusal_eccentricity_to_diameter_ratio"], allow_zero=True, max_value=_MAX_THR_RATIO
+    )
+    max_ang = _preset_exact_float(
+        params["max_off_axis_load_angle_deg"], allow_zero=True, max_value=_MAX_THR_ANGLE_DEG
+    )
+    max_lever = _preset_exact_float(
+        params["max_normalized_bending_lever_index"], allow_zero=True, max_value=_MAX_THR_LEVER_INDEX
+    )
+    min_anch = _preset_exact_float(
+        params["min_engaged_intraosseous_length_mm"], allow_zero=False, max_value=_MAX_IMPLANT_LENGTH_MM
+    )
+
+    if not (0.0 <= assumed_bone_loss < min_anch):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: BONE_LOSS_EXCEEDS_MIN_ANCHORAGE")
+
+    try:
+        thresholds = _CrownImplantRatioThresholds(
+            max_anatomical_ci_ratio=max_anat,
+            max_clinical_ci_ratio=max_clin,
+            max_occlusal_eccentricity_mm=max_ecc,
+            max_occlusal_eccentricity_to_diameter_ratio=max_ed,
+            max_off_axis_load_angle_deg=max_ang,
+            max_normalized_bending_lever_index=max_lever,
+            min_engaged_intraosseous_length_mm=min_anch,
+        )
+    except (_CrownImplantRatioError, ValueError, TypeError):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc_preset: INVALID_THRESHOLDS") from None
+
+    return CrownImplantRatioQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_crestal_bone_loss_mm=assumed_bone_loss,
+        assumed_occlusal_load_direction=load_dir,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _coerce_adapter_float(value: object, label: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise CrownImplantRatioStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise CrownImplantRatioStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise CrownImplantRatioStepError(f"{label}: INVALID_NUMERIC_VALUE") from None
+    if not math.isfinite(fv):
+        raise CrownImplantRatioStepError(f"{label}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _coerce_adapter_vec3(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif callable(getattr(value, "tolist", None)) and getattr(value, "ndim", None) == 1:
+        shape = getattr(value, "shape", None)
+        dtype = getattr(value, "dtype", None)
+        if shape != (3,) or str(dtype) == "bool":
+            raise CrownImplantRatioStepError(f"{label}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise CrownImplantRatioStepError(f"{label}: INVALID_VEC3")
+    else:
+        raise CrownImplantRatioStepError(f"{label}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise CrownImplantRatioStepError(f"{label}: INVALID_VEC3")
+    out = (
+        _coerce_adapter_float(raw_seq[0], f"{label}[0]"),
+        _coerce_adapter_float(raw_seq[1], f"{label}[1]"),
+        _coerce_adapter_float(raw_seq[2], f"{label}[2]"),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise CrownImplantRatioStepError(f"{label}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _normalize_adapter_dir(vec: Tuple[float, float, float], label: str) -> Tuple[float, float, float]:
+    raw_norm = math.hypot(vec[0], vec[1], vec[2])
+    if not math.isfinite(raw_norm) or raw_norm <= _MIN_DIRECTION_NORM:
+        raise CrownImplantRatioStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    return _safe_unit3(vec, label)
+
+
+def evaluate_draft_crown_implant_ratio_qc(
+    pose: Any,
+    crown_result: Any,
+    *,
+    site_fdi: int,
+    fdi_confirmed: bool = True,
+    preset_path: Optional[Union[Path, str, os.PathLike]] = None,
+    occlusal_force_dir_lps: Optional[Sequence[float]] = None,
+    case_tag: str = "step6_ci_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate C-I ratio & off-axis biomechanics QC for a Step 6 draft crown.
+
+    - Duck-types ``pose`` (reading ``platform_lps``, ``axis_lps``, ``diameter_mm``,
+      ``length_mm``), normalizing ``axis_lps`` (platform -> apex) and flipping sign
+      to ``axis_apical_to_coronal_lps = -axis_unit``.
+    - Uses compressive axial biting load ``+axis_unit`` when ``occlusal_force_dir_lps``
+      is ``None`` (yielding ``off_axis_load_angle_deg == 0.0``).
+    - Reads ``crestal_bone_loss_mm`` exclusively from the validated preset
+      ``assumptions`` block.
+    - Never mutates ``review_graph`` and fails closed with zero-echo errors.
+    """
+    if type(site_fdi) is not int or site_fdi not in _VALID_PERMANENT_FDI:
+        raise CrownImplantRatioStepError("site_fdi: INVALID_PERMANENT_FDI")
+    if type(fdi_confirmed) is not bool:
+        raise CrownImplantRatioStepError("fdi_confirmed: INVALID_BOOL_FIELD")
+    if pose is None:
+        raise CrownImplantRatioStepError("pose: MISSING_POSE")
+    if crown_result is None:
+        raise CrownImplantRatioStepError("crown_result: MISSING_CROWN_RESULT")
+
+    preset = load_crown_implant_ratio_qc_preset(preset_path)
+
+    plat = _coerce_adapter_vec3(getattr(pose, "platform_lps", None), "pose.platform_lps", max_abs=_MAX_COORD_MM)
+    axis_raw = _coerce_adapter_vec3(getattr(pose, "axis_lps", None), "pose.axis_lps", max_abs=None)
+    axis_unit = _normalize_adapter_dir(axis_raw, "pose.axis_lps")
+
+    diameter_mm = _coerce_adapter_float(getattr(pose, "diameter_mm", None), "pose.diameter_mm")
+    if not (0.0 < diameter_mm <= 2.0 * _MAX_IMPLANT_RADIUS_MM):
+        raise CrownImplantRatioStepError("pose.diameter_mm: OUT_OF_RANGE")
+    implant_radius_mm = _clean_zero(0.5 * diameter_mm)
+
+    implant_length_mm = _coerce_adapter_float(getattr(pose, "length_mm", None), "pose.length_mm")
+    if not (0.0 < implant_length_mm <= _MAX_IMPLANT_LENGTH_MM):
+        raise CrownImplantRatioStepError("pose.length_mm: OUT_OF_RANGE")
+
+    bone_loss = preset.assumed_crestal_bone_loss_mm
+    if not (0.0 <= bone_loss < implant_length_mm):
+        raise CrownImplantRatioStepError("assumptions.crestal_bone_loss_mm: EXCEEDS_IMPLANT_LENGTH")
+
+    if getattr(crown_result, "frame", None) != "CBCT_LPS":
+        raise CrownImplantRatioStepError("crown_result.frame: MUST_BE_CBCT_LPS")
+    occ = getattr(crown_result, "occlusal_contact", None)
+    if occ is None or getattr(occ, "frame", None) != "CBCT_LPS":
+        raise CrownImplantRatioStepError("crown_result.occlusal_contact: INVALID_OR_NON_LPS")
+    contact_pt = _coerce_adapter_vec3(
+        getattr(occ, "closest_crown_point_lps", None),
+        "crown_result.occlusal_contact.closest_crown_point_lps",
+        max_abs=_MAX_COORD_MM,
+    )
+    crown_vertices = getattr(crown_result, "crown_vertices", None)
+    if crown_vertices is None:
+        raise CrownImplantRatioStepError("crown_result.crown_vertices: MISSING_VERTICES")
+
+    # EditPose.axis_lps points platform -> apex; spec requires apical -> coronal.
+    u_axis_coronal = (
+        _clean_zero(-axis_unit[0]),
+        _clean_zero(-axis_unit[1]),
+        _clean_zero(-axis_unit[2]),
+    )
+    if occlusal_force_dir_lps is None:
+        force_dir = axis_unit
+        assumed_axial_load = True
+    else:
+        force_raw = _coerce_adapter_vec3(occlusal_force_dir_lps, "occlusal_force_dir_lps", max_abs=None)
+        force_dir = _normalize_adapter_dir(force_raw, "occlusal_force_dir_lps")
+        assumed_axial_load = False
+
+    site_id = f"FDI-{site_fdi}"
+    case_id = f"STEP6-FDI-{site_fdi}"
+    try:
+        spec = _CrownImplantBiomechSpec(
+            site_id=site_id,
+            platform_center_lps=plat,
+            axis_apical_to_coronal_lps=u_axis_coronal,
+            implant_length_mm=implant_length_mm,
+            implant_radius_mm=implant_radius_mm,
+            occlusal_contact_point_lps=contact_pt,
+            occlusal_force_dir_lps=force_dir,
+            crestal_bone_loss_mm=bone_loss,
+            crown_vertices_lps=crown_vertices,
+        )
+        qc = _evaluate_crown_implant_ratio_qc(spec, thresholds=preset.thresholds, case_id=case_id)
+    except (_CrownImplantRatioError, ValueError, TypeError):
+        raise CrownImplantRatioStepError("crown_implant_ratio_qc: EVALUATION_FAILED") from None
+
+    diag = crown_implant_ratio_diagnostics(qc, case_tag=case_tag, review_graph=review_graph)
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "site_fdi": site_fdi,
+        "fdi_confirmed": fdi_confirmed,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "assumed_crestal_bone_loss_mm": bone_loss,
+        "assumed_occlusal_load_direction": preset.assumed_occlusal_load_direction,
+        "assumed_bone_loss": True,
+        "assumed_axial_load": assumed_axial_load,
+        "illustrative_occlusal_contact": True,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_crown_implant_ratio_qc_status(
+    bundle: Optional[Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for Step 6 C-I ratio QC.
+
+    Uses hyphenated ``C-I`` and ``mão-implant`` (zero forward slashes) and explicitly
+    discloses unmeasured bone loss, axial load assumption, illustrative opposing mesh,
+    omitted abutment/soft-tissue height, and unconfirmed FDI when applicable.
+    Fails closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, Mapping):
+        return _UNKNOWN_CI_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    bone_loss = bundle.get("assumed_crestal_bone_loss_mm")
+    assumed_axial_load = bundle.get("assumed_axial_load")
+    fdi_confirmed = bundle.get("fdi_confirmed")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _ALLOWED_PRESET_SOURCES
+        or type(bone_loss) is not float
+        or not math.isfinite(bone_loss)
+        or bone_loss < 0.0
+        or type(assumed_axial_load) is not bool
+        or type(fdi_confirmed) is not bool
+    ):
+        return _UNKNOWN_CI_QC_STATUS
+
+    try:
+        _validate_preset_disclaimer(disclaimer_vi)
+    except CrownImplantRatioStepError:
+        return _UNKNOWN_CI_QC_STATUS
+
+    status = diag.get("status")
+    if type(status) is not str or status not in ("PASS", "FAIL"):
+        return _UNKNOWN_CI_QC_STATUS
+
+    reasons = diag.get("failure_reasons")
+    if not isinstance(reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _FAILURE_REASON_SET for r in reasons
+    ):
+        return _UNKNOWN_CI_QC_STATUS
+
+    summary = diag.get("summary_metrics")
+    if type(summary) is not dict:
+        return _UNKNOWN_CI_QC_STATUS
+
+    anat_ci = summary.get("max_anatomical_ci_ratio")
+    clin_ci = summary.get("max_clinical_ci_ratio")
+    r_ecc = summary.get("max_occlusal_eccentricity_mm")
+    m_norm = summary.get("max_normalized_bending_lever_index")
+    l_clin = summary.get("min_engaged_intraosseous_length_mm")
+    alpha_deg = summary.get("max_off_axis_load_angle_deg")
+    for val in (anat_ci, clin_ci, r_ecc, m_norm, l_clin, alpha_deg):
+        if type(val) is not float or not math.isfinite(val):
+            return _UNKNOWN_CI_QC_STATUS
+
+    fdi_suffix = "" if fdi_confirmed else " · FDI chưa xác nhận"
+    line1 = (
+        f"QC tỷ lệ mão-implant (C-I): {status} · ESTIMATED · draft_ai · "
+        f"nguồn {preset_source} · cần bác sĩ xác nhận{fdi_suffix}"
+    )
+    reasons_suffix = f" · Lý do: {', '.join(reasons)}" if reasons else ""
+    line2 = (
+        f"C-I giải phẫu: {anat_ci:.2f} · C-I lâm sàng: {clin_ci:.2f} · "
+        f"Lệch tâm nhai: {r_ecc:.2f} mm · Chỉ số đòn bẩy: {m_norm:.2f} · "
+        f"Neo xương: {l_clin:.2f} mm{reasons_suffix}"
+    )
+    load_phrase = (
+        f"lực nhai dọc trục ({alpha_deg:.1f} độ)"
+        if assumed_axial_load
+        else f"lực nhai lệch trục ({alpha_deg:.1f} độ)"
+    )
+    line3 = (
+        f"Giả định chưa đo: tiêu xương mào {bone_loss:.1f} mm (ngang platform), "
+        f"{load_phrase} trên mặt đối khớp minh họa, chưa tính chiều cao trụ phục hình (abutment) "
+        "và mô mềm — cần bác sĩ xác nhận."
+    )
+    return "\n".join((line1, line2, line3))

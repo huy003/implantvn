@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "preset_id": "crown_implant_ratio_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định tỷ lệ chiều cao mão so với implant (C-I) và cánh tay đòn lệch tâm khớp cắn NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định chưa đo: tiêu xương mào 0.0 mm (ngang platform, tỷ lệ lâm sàng bằng giải phẫu), lực nhai dọc trục (0 độ) trên mặt đối khớp minh họa và chưa tính chiều cao trụ phục hình (abutment) và mô mềm; KHÔNG thay thế kiểm tra khớp cắn thật và cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "crestal_bone_loss_mm": 0.0,
+    "occlusal_load_direction": "implant_axis"
+  },
+  "parameters": {
+    "max_anatomical_ci_ratio": 1.25,
+    "max_clinical_ci_ratio": 1.5,
+    "max_occlusal_eccentricity_mm": 2.5,
+    "max_occlusal_eccentricity_to_diameter_ratio": 0.65,
+    "max_off_axis_load_angle_deg": 20.0,
+    "max_normalized_bending_lever_index": 2.5,
+    "min_engaged_intraosseous_length_mm": 7.0
+  }
+}
