@@ -710,37 +710,62 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 # vertex/edge and misses the overlap (AUDIT-V208R probes; ratio <= 0.34 on
 # rotated folds vs >= 1e9 for 5e-5 mm off-plane tips). Tips within this many
 # first-order one-ulp sensitivities count as coplanar for the 2D overlap test.
+# Wave19-Geom P1-1: the same rounding also lifts a coplanar overlap between
+# faces that share NO vertex (zero-thickness double sheet / face-to-face
+# self-contact) off exact coplanarity, so the fallback covers shared == 0 too.
 _SHARED_COPLANAR_ULPS = 4.0
 
 
 def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
-    """Shared-simplex pairs whose non-shared tips lie within input precision of the other face plane.
+    """Pairs whose non-shared tips lie within input precision of the other face plane.
 
-    Only selects pairs for the strict positive-area 2D overlap test; it never
-    reports a hit by itself, so a clean flat fan or flat edge neighbour stays clean.
+    Covers both shared-simplex folds (shared vertex/edge) and disjoint-vertex
+    pairs (every one of the six tips must be near the other plane). Only selects
+    pairs for the strict positive-area 2D overlap test; it never reports a hit by
+    itself, so a clean flat fan, flat edge neighbour or separated sheet stays clean.
+    Tips are tested one at a time on the shrinking survivor set (same verdict as
+    testing all six, but most broad-phase pairs are rejected by the first tip).
     """
     m = len(t1)
+    near = np.zeros(m, dtype=bool)
     if m == 0:
-        return np.zeros(0, dtype=bool)
+        return near
     match = fa[:, :, None] == fb[:, None, :]
     shared_a = match.any(axis=2)
     shared_b = match.any(axis=1)
     with np.errstate(over="ignore", invalid="ignore"):
         scale = np.maximum(np.abs(t1).max(axis=(1, 2)), np.abs(t2).max(axis=(1, 2)))
-        ulp = np.spacing(scale)
-        near = np.isfinite(scale)
-        for tri, other, other_shared in ((t1, t2, shared_b), (t2, t1, shared_a)):
+        idx = np.flatnonzero(np.isfinite(scale))
+        for side in (0, 1):
+            if not idx.size:
+                break
+            tri_all, other_all, osh_all = (t1, t2, shared_b) if side == 0 else (t2, t1, shared_a)
+            tri = tri_all[idx]
             e1 = tri[:, 1] - tri[:, 0]
             e2 = tri[:, 2] - tri[:, 0]
             n = np.cross(e1, e2)
             n_l1 = np.abs(n).sum(axis=1)
-            near &= n_l1 > 0.0
+            keep = n_l1 > 0.0
             for k in range(3):
-                rel = other[:, k] - tri[:, 0]
-                det = np.einsum("ij,ij->i", n, rel)
-                sens = (n_l1 + np.abs(np.cross(e2, rel)).sum(axis=1) + np.abs(np.cross(rel, e1)).sum(axis=1)) * ulp
+                sub = np.flatnonzero(keep)
+                if not sub.size:
+                    break
+                rows = idx[sub]
+                osh = osh_all[rows, k]
+                chk = sub[~osh]
+                if not chk.size:
+                    continue
+                rows = idx[chk]
+                t0 = tri[chk, 0]
+                rel = other_all[rows, k] - t0
+                nn = n[chk]
+                det = np.einsum("ij,ij->i", nn, rel)
+                sens = (n_l1[chk] + np.abs(np.cross(e2[chk], rel)).sum(axis=1)
+                        + np.abs(np.cross(rel, e1[chk])).sum(axis=1)) * np.spacing(scale[rows])
                 tip_ok = np.isfinite(det) & np.isfinite(sens) & (np.abs(det) <= _SHARED_COPLANAR_ULPS * sens)
-                near &= other_shared[:, k] | tip_ok
+                keep[chk[~tip_ok]] = False
+            idx = idx[keep]
+        near[idx] = True
     return near
 
 
@@ -808,8 +833,10 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
             h &= shared < 2  # planes intersect only on the shared edge
             if c.any():
                 h[c] = _coplanar_overlap(tri[pp[c, 0]], tri[pp[c, 1]])
-            # Fail closed on folds that rigid rounding lifted off exact coplanarity.
-            cand = np.flatnonzero((shared >= 1) & (shared < 3) & ~h & ~c)
+            # Fail closed on coplanar overlaps that rigid rounding lifted off exact
+            # coplanarity: shared-simplex folds (shared 1..2) AND disjoint-vertex
+            # double sheets / face-to-face contact (shared == 0, Wave19-Geom P1-1).
+            cand = np.flatnonzero((shared < 3) & ~h & ~c)
             if cand.size:
                 near = _near_coplanar_shared(tri[pp[cand, 0]], tri[pp[cand, 1]], fa[cand], fb[cand])
                 sel = cand[near]
