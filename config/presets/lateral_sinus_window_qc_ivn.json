@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "preset_id": "lateral_sinus_window_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định cửa sổ mở xoang bên (Caldwell-Luc) NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định chưa đánh giá: hướng trên lấy theo trục chóp implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ, bề dày thành xương ngoài do bác sĩ đo trực tiếp, và mạch máu PSAA cùng vách ngăn Underwood hoặc chân răng lân cận chưa vẽ mặc định; KHÔNG thay thế đánh giá giải phẫu trên CBCT và cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "superior_axis_source": "implant_apical_axis",
+    "psaa_canal_traced_by_default": false,
+    "antral_obstacles_traced_by_default": false
+  },
+  "parameters": {
+    "min_window_width_mm": 6.0,
+    "max_window_width_mm": 20.0,
+    "min_window_height_mm": 5.0,
+    "max_window_height_mm": 15.0,
+    "min_corner_radius_mm": 1.5,
+    "min_inferior_border_above_floor_mm": 2.0,
+    "max_inferior_border_above_floor_mm": 6.0,
+    "min_psaa_clearance_mm": 2.0,
+    "max_safe_unmanaged_psaa_diameter_mm": 2.0,
+    "min_septum_and_root_clearance_mm": 1.5,
+    "max_lateral_wall_thickness_mm": 3.5
+  }
+}

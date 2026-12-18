@@ -833,3 +833,753 @@ def lateral_sinus_window_diagnostics(
         raise LateralSinusWindowStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 25 (#200): Hardened zero-echo preset loader, Step 3 adapter & formatter
+# ---------------------------------------------------------------------------
+
+from collections.abc import Mapping as _Mapping  # noqa: E402
+from dataclasses import dataclass as _dataclass  # noqa: E402
+import os as _os  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+import stat as _stat  # noqa: E402
+import sys as _sys  # noqa: E402
+
+from ivn.lateral_sinus_window_qc import (  # noqa: E402
+    LateralSinusWindowError as _LateralSinusWindowError,
+    evaluate_lateral_sinus_window_qc as _evaluate_lateral_sinus_window_qc,
+)
+
+# Bind preset/evaluator callables and classes at module load for post-import monkeypatch immunity.
+_JSON_LOADS = json.loads
+_PhiF06GuardError = PhiF06GuardError
+_LateralSinusWindowSpec = LateralSinusWindowSpec
+_LateralSinusWindowThresholds = LateralSinusWindowThresholds
+
+DEFAULT_LATERAL_SINUS_WINDOW_QC_PRESET: _Path = (
+    _Path(__file__).resolve().parents[4] / "config" / "presets" / "lateral_sinus_window_qc_ivn.json"
+)
+_MAX_PRESET_BYTES: int = 65536
+_MAX_DISCLAIMER_CHARS: int = 1024
+_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "superior_axis_source",
+        "psaa_canal_traced_by_default",
+        "antral_obstacles_traced_by_default",
+    }
+)
+_ALLOWED_SUPERIOR_AXIS_SOURCES: FrozenSet[str] = frozenset({"implant_apical_axis"})
+_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_MIN_DIRECTION_NORM: float = 1e-12
+
+_UNKNOWN_LATERAL_WINDOW_QC_STATUS: str = (
+    "QC cửa sổ mở xoang bên: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+_STATIC_ERROR_STATUS_MAP: Dict[str, str] = {
+    "MISSING_CERTIFIED_FLOOR": (
+        "QC cửa sổ mở xoang bên: UNKNOWN · "
+        "chưa có sàn xoang đã chứng nhận (chạy mô phỏng Cửa sổ bên) · "
+        "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+    ),
+    "MISSING_INPUT": (
+        "QC cửa sổ mở xoang bên: UNKNOWN · "
+        "chưa nhập đủ kích thước cửa sổ hoặc bề dày thành xương ngoài · "
+        "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+    ),
+    "MISSING_WINDOW_CENTER": (
+        "QC cửa sổ mở xoang bên: UNKNOWN · "
+        "chưa đặt tâm cửa sổ bên trên thành xương ngoài · "
+        "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+    ),
+    "INPUT_INVALID": (
+        "QC cửa sổ mở xoang bên: UNKNOWN (INPUT_INVALID) · "
+        "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+    ),
+    "NON_MAXILLA_OR_AXIS": (
+        "QC cửa sổ mở xoang bên: UNKNOWN (QC_UNAVAILABLE) · "
+        "chỉ áp dụng cho hàm trên với trục implant hướng lên trên · "
+        "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+    ),
+}
+
+__all__.extend(
+    [
+        "DEFAULT_LATERAL_SINUS_WINDOW_QC_PRESET",
+        "LateralSinusWindowQCPreset",
+        "load_lateral_sinus_window_qc_preset",
+        "evaluate_draft_lateral_sinus_window_qc",
+        "format_lateral_sinus_window_qc_status",
+    ]
+)
+
+
+@_dataclass(frozen=True)
+class LateralSinusWindowQCPreset:
+    """Validated chairside preset for Step 3 lateral maxillary sinus-lift osteotomy window QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    thresholds: LateralSinusWindowThresholds
+    superior_axis_source: str
+    psaa_canal_traced_by_default: bool
+    antral_obstacles_traced_by_default: bool
+    disclaimer_vi: str
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _reject_non_finite_preset_constant(_token: str) -> Any:
+    raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float = _MAX_DIM_MM,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _math_isfinite(fv):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _clean_zero(fv)
+
+
+def _validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _MAX_DISCLAIMER_CHARS:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: DISCLAIMER_TOO_LONG")
+    try:
+        return _validate_clean_identifier(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _PhiF06GuardError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _is_macos_root_alias(path: _Path) -> bool:
+    return _sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _assert_not_symlink_or_junction(cur: _Path) -> None:
+    if _is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _os.lstat(cur)
+    except LateralSinusWindowStepError:
+        raise
+    except OSError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _assert_no_symlink_chain(path: _Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_Path] = None
+        for part in path.parts:
+            cur = _Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _Path.cwd() / path
+        except OSError:
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _assert_not_symlink_or_junction(cur_abs)
+
+
+def _read_regular_preset_text(path: _Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _assert_no_symlink_chain(path)
+    try:
+        lst = _os.lstat(path)
+    except OSError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _stat.S_ISREG(lst.st_mode)
+    ):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _MAX_PRESET_BYTES:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved_path = path.resolve(strict=True)
+        rst = _os.lstat(resolved_path)
+    except OSError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _stat.S_ISREG(rst.st_mode)
+    ):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _MAX_PRESET_BYTES:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _os.open(_os.fspath(path), flags)
+    except OSError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode) or fst.st_size > _MAX_PRESET_BYTES:
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _os.read(fd, _MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRESET_BYTES:
+                raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except LateralSinusWindowStepError:
+        raise
+    except OSError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_UTF8") from None
+
+
+def load_lateral_sinus_window_qc_preset(
+    preset_path: Optional[Union[_Path, str, _os.PathLike]] = None,
+) -> LateralSinusWindowQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/lateral_sinus_window_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_LATERAL_SINUS_WINDOW_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: EMPTY_PRESET_PATH")
+        path = _Path(preset_path)
+    elif isinstance(preset_path, _os.PathLike):
+        try:
+            raw_fspath = _os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str or not raw_fspath or not raw_fspath.strip():
+            raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: EMPTY_PRESET_PATH")
+        path = _Path(raw_fspath)
+    else:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PRESET_PATH")
+
+    text = _read_regular_preset_text(path)
+    try:
+        raw = _JSON_LOADS(
+            text,
+            parse_constant=_reject_non_finite_preset_constant,
+            object_pairs_hook=_reject_duplicate_preset_keys,
+        )
+    except LateralSinusWindowStepError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _PRESET_TOP_KEYS:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _is_valid_preset_token(preset_id):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PRESET_ID")
+    preset_id = _guard_id(preset_id, "preset_id")
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _ALLOWED_PRESET_SOURCES:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _PRESET_ASSUMPTIONS_KEYS:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+    sup_src = assumptions["superior_axis_source"]
+    if type(sup_src) is not str or sup_src not in _ALLOWED_SUPERIOR_AXIS_SOURCES:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_SUPERIOR_AXIS_SOURCE")
+    psaa_default = assumptions["psaa_canal_traced_by_default"]
+    if type(psaa_default) is not bool or psaa_default is not False:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PSAA_DEFAULT_FLAG")
+    obs_default = assumptions["antral_obstacles_traced_by_default"]
+    if type(obs_default) is not bool or obs_default is not False:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_OBSTACLES_DEFAULT_FLAG")
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THRESHOLDS_FIELDS:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    min_w = _preset_exact_float(params["min_window_width_mm"], allow_zero=False)
+    max_w = _preset_exact_float(params["max_window_width_mm"], allow_zero=False)
+    min_h = _preset_exact_float(params["min_window_height_mm"], allow_zero=False)
+    max_h = _preset_exact_float(params["max_window_height_mm"], allow_zero=False)
+    min_r = _preset_exact_float(params["min_corner_radius_mm"], allow_zero=True)
+    min_inf = _preset_exact_float(params["min_inferior_border_above_floor_mm"], allow_zero=True)
+    max_inf = _preset_exact_float(params["max_inferior_border_above_floor_mm"], allow_zero=True)
+    min_psaa = _preset_exact_float(params["min_psaa_clearance_mm"], allow_zero=True)
+    max_psaa_d = _preset_exact_float(params["max_safe_unmanaged_psaa_diameter_mm"], allow_zero=False)
+    min_sep = _preset_exact_float(params["min_septum_and_root_clearance_mm"], allow_zero=True)
+    max_wall = _preset_exact_float(params["max_lateral_wall_thickness_mm"], allow_zero=False)
+
+    if min_w > max_w or min_h > max_h or min_inf > max_inf:
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_THRESHOLD_ORDER")
+
+    try:
+        thresholds = _LateralSinusWindowThresholds(
+            min_window_width_mm=min_w,
+            max_window_width_mm=max_w,
+            min_window_height_mm=min_h,
+            max_window_height_mm=max_h,
+            min_corner_radius_mm=min_r,
+            min_inferior_border_above_floor_mm=min_inf,
+            max_inferior_border_above_floor_mm=max_inf,
+            min_psaa_clearance_mm=min_psaa,
+            max_safe_unmanaged_psaa_diameter_mm=max_psaa_d,
+            min_septum_and_root_clearance_mm=min_sep,
+            max_lateral_wall_thickness_mm=max_wall,
+        )
+    except (_LateralSinusWindowError, ValueError, TypeError):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc_preset: INVALID_THRESHOLDS") from None
+
+    return LateralSinusWindowQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        superior_axis_source=sup_src,
+        psaa_canal_traced_by_default=psaa_default,
+        antral_obstacles_traced_by_default=obs_default,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _coerce_adapter_float(value: object, label: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise LateralSinusWindowStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise LateralSinusWindowStepError(f"{label}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise LateralSinusWindowStepError(f"{label}: INVALID_NUMERIC_VALUE") from None
+    if not _math_isfinite(fv):
+        raise LateralSinusWindowStepError(f"{label}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _coerce_adapter_vec3(
+    value: object,
+    label: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif callable(getattr(value, "tolist", None)) and getattr(value, "ndim", None) == 1:
+        shape = getattr(value, "shape", None)
+        dtype = getattr(value, "dtype", None)
+        if shape != (3,) or str(dtype) == "bool":
+            raise LateralSinusWindowStepError(f"{label}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise LateralSinusWindowStepError(f"{label}: INVALID_VEC3")
+    else:
+        raise LateralSinusWindowStepError(f"{label}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise LateralSinusWindowStepError(f"{label}: INVALID_VEC3")
+    out = (
+        _coerce_adapter_float(raw_seq[0], f"{label}[0]"),
+        _coerce_adapter_float(raw_seq[1], f"{label}[1]"),
+        _coerce_adapter_float(raw_seq[2], f"{label}[2]"),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise LateralSinusWindowStepError(f"{label}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def evaluate_draft_lateral_sinus_window_qc(
+    implant: Any,
+    *,
+    pathway: Optional[str],
+    sinus_floor_point_lps: Any,
+    window_center_lps: Any,
+    width_mm: Any,
+    height_mm: Any,
+    corner_radius_mm: Any,
+    lateral_wall_thickness_mm: Any,
+    psaa_vessels: Sequence[PsaaVesselCanalSpec] = (),
+    obstacles: Sequence[AntralSeptumObstacleSpec] = (),
+    window_id: str = "WIN-STEP3-LATERAL",
+    case_id: str = "STEP3-LATERAL-SINUS",
+    case_tag: str = "step3_lateral_sinus_qc",
+    preset_path: Optional[Union[_Path, str, _os.PathLike]] = None,
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate lateral maxillary sinus-lift osteotomy window QC for Step 3 ``SinusPanel``.
+
+    - Enforces maxillary pathway (``pathway == "maxilla"``) and superior apical axis
+      (``implant.axis_lps[2] > 0.0`` in ``CBCT_LPS``).
+    - Derives ``buccal_normal_lps`` by orthogonalizing ``window_center_lps - implant.platform_lps``
+      against ``superior_dir_lps`` in 50-digit ``Decimal`` precision (failing closed when collinear).
+    - Passes every 3D vector into ``LateralSinusWindowSpec`` as an exact ``Tuple[float, float, float]``.
+    - Accepts optional traced ``psaa_vessels`` and ``obstacles``; passing empty sequences honestly
+      yields ``UNKNOWN`` (``PSAA_UNASSESSED``, ``OBSTACLES_UNASSESSED``) when window geometry passes.
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    if type(pathway) is not str or pathway != "maxilla":
+        raise LateralSinusWindowStepError("pathway: MUST_BE_MAXILLA")
+    if implant is None:
+        raise LateralSinusWindowStepError("implant: MISSING_IMPLANT")
+
+    preset = load_lateral_sinus_window_qc_preset(preset_path)
+
+    plat = _coerce_adapter_vec3(
+        getattr(implant, "platform_lps", None),
+        "implant.platform_lps",
+        max_abs=_MAX_COORD_MM,
+    )
+    axis_raw = _coerce_adapter_vec3(
+        getattr(implant, "axis_lps", None),
+        "implant.axis_lps",
+        max_abs=None,
+    )
+    axis_norm = math.hypot(axis_raw[0], axis_raw[1], axis_raw[2])
+    if not _math_isfinite(axis_norm) or axis_norm <= _MIN_DIRECTION_NORM:
+        raise LateralSinusWindowStepError("implant.axis_lps: ZERO_OR_NONFINITE_DIRECTION")
+    if axis_raw[2] <= 0.0:
+        raise LateralSinusWindowStepError("implant.axis_lps: NON_SUPERIOR_MAXILLA_AXIS")
+
+    floor_pt = _coerce_adapter_vec3(
+        sinus_floor_point_lps,
+        "sinus_floor_point_lps",
+        max_abs=_MAX_COORD_MM,
+    )
+    center_pt = _coerce_adapter_vec3(
+        window_center_lps,
+        "window_center_lps",
+        max_abs=_MAX_COORD_MM,
+    )
+
+    with localcontext(_GEOMETRY_CONTEXT):
+        s_dec = _unit3(tuple(map(Decimal, axis_raw)), "superior_dir_lps")
+        if s_dec[2] <= Decimal(0):
+            raise LateralSinusWindowStepError("implant.axis_lps: NON_SUPERIOR_MAXILLA_AXIS")
+        rel = _offset(center_pt, plat)
+        proj = _dot3(rel, s_dec)
+        radial = (
+            rel[0] - proj * s_dec[0],
+            rel[1] - proj * s_dec[1],
+            rel[2] - proj * s_dec[2],
+        )
+        radial_norm = _dot3(radial, radial).sqrt()
+        if radial_norm < Decimal(_COLLINEAR_PERP_MIN_NORM):
+            raise LateralSinusWindowStepError("window_center_lps: COLLINEAR_WITH_IMPLANT_AXIS")
+        b_dec = (radial[0] / radial_norm, radial[1] / radial_norm, radial[2] / radial_norm)
+        superior_dir_lps: Tuple[float, float, float] = (
+            _clean_zero(float(s_dec[0])),
+            _clean_zero(float(s_dec[1])),
+            _clean_zero(float(s_dec[2])),
+        )
+        buccal_normal_lps: Tuple[float, float, float] = (
+            _clean_zero(float(b_dec[0])),
+            _clean_zero(float(b_dec[1])),
+            _clean_zero(float(b_dec[2])),
+        )
+
+    w = _coerce_adapter_float(width_mm, "width_mm")
+    h = _coerce_adapter_float(height_mm, "height_mm")
+    r = _coerce_adapter_float(corner_radius_mm, "corner_radius_mm")
+    wall = _coerce_adapter_float(lateral_wall_thickness_mm, "lateral_wall_thickness_mm")
+    if w <= 0.0 or w > _MAX_DIM_MM:
+        raise LateralSinusWindowStepError("width_mm: OUT_OF_RANGE")
+    if h <= 0.0 or h > _MAX_DIM_MM:
+        raise LateralSinusWindowStepError("height_mm: OUT_OF_RANGE")
+    if r < 0.0 or 2.0 * r > min(w, h):
+        raise LateralSinusWindowStepError("corner_radius_mm: OUT_OF_RANGE")
+    if wall <= 0.0 or wall > _MAX_DIM_MM:
+        raise LateralSinusWindowStepError("lateral_wall_thickness_mm: OUT_OF_RANGE")
+
+    if type(psaa_vessels) not in (tuple, list):
+        raise LateralSinusWindowStepError("psaa_vessels: INVALID_SEQUENCE_TYPE")
+    if type(obstacles) not in (tuple, list):
+        raise LateralSinusWindowStepError("obstacles: INVALID_SEQUENCE_TYPE")
+    vessels_tuple = tuple(psaa_vessels)
+    obstacles_tuple = tuple(obstacles)
+
+    clean_window_id = _guard_id(window_id, "window_id")
+    clean_case_id = _guard_id(case_id, "case_id")
+    clean_case_tag = _guard_id(case_tag, "case_tag")
+
+    try:
+        spec = _LateralSinusWindowSpec(
+            window_id=clean_window_id,
+            center_lps=tuple(float(x) for x in center_pt),
+            buccal_normal_lps=tuple(float(x) for x in buccal_normal_lps),
+            superior_dir_lps=tuple(float(x) for x in superior_dir_lps),
+            width_mm=w,
+            height_mm=h,
+            corner_radius_mm=r,
+            lateral_wall_thickness_mm=wall,
+            sinus_floor_plane_point_lps=tuple(float(x) for x in floor_pt),
+        )
+        qc = _evaluate_lateral_sinus_window_qc(
+            spec,
+            psaa_vessels=vessels_tuple,
+            obstacles=obstacles_tuple,
+            thresholds=preset.thresholds,
+            case_id=clean_case_id,
+        )
+    except (_LateralSinusWindowError, ValueError, TypeError):
+        raise LateralSinusWindowStepError("lateral_sinus_window_qc: EVALUATION_FAILED") from None
+
+    diag = lateral_sinus_window_diagnostics(qc, case_tag=clean_case_tag, review_graph=review_graph)
+    cos_tilt = max(-1.0, min(1.0, superior_dir_lps[2]))
+    tilt_deg = _clean_zero(math.degrees(math.acos(cos_tilt)))
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "pathway": pathway,
+        "superior_axis_source": preset.superior_axis_source,
+        "implant_axis_tilt_from_superior_deg": tilt_deg,
+        "psaa_assessed": len(vessels_tuple) > 0,
+        "obstacles_assessed": len(obstacles_tuple) > 0,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_lateral_sinus_window_qc_status(
+    bundle: Optional[_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for Step 3 lateral sinus window QC.
+
+    Zero forward slashes and zero F06 tokens; discloses unassessed PSAA vessels,
+    unassessed antral obstacles, and tilted-implant reference frame coupling.
+    Fails closed to a static zero-echo ``UNKNOWN`` line on any error or malformed bundle.
+    """
+    if error_code is not None:
+        if type(error_code) is str and error_code in _STATIC_ERROR_STATUS_MAP:
+            return _STATIC_ERROR_STATUS_MAP[error_code]
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    if bundle is None or not isinstance(bundle, _Mapping):
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    psaa_assessed = bundle.get("psaa_assessed")
+    obstacles_assessed = bundle.get("obstacles_assessed")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _ALLOWED_PRESET_SOURCES
+        or type(psaa_assessed) is not bool
+        or type(obstacles_assessed) is not bool
+    ):
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    try:
+        _validate_preset_disclaimer(disclaimer_vi)
+    except LateralSinusWindowStepError:
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    status = diag.get("status")
+    if type(status) is not str or status not in ("PASS", "FAIL", "UNKNOWN"):
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    reasons = diag.get("blocking_reasons")
+    if not isinstance(reasons, (list, tuple)) or any(
+        type(reason) is not str or reason not in _ALLOWED_REASONS for reason in reasons
+    ):
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    windows = diag.get("windows")
+    if not isinstance(windows, list) or len(windows) != 1 or type(windows[0]) is not dict:
+        return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+    row = windows[0]
+
+    w = row.get("width_mm")
+    h = row.get("height_mm")
+    r = row.get("corner_radius_mm")
+    wall = row.get("lateral_wall_thickness_mm")
+    area = row.get("window_area_mm2")
+    inf_h = row.get("inferior_border_height_above_floor_mm")
+    for val in (w, h, r, wall, area, inf_h):
+        if type(val) is not float or not _math_isfinite(val):
+            return _UNKNOWN_LATERAL_WINDOW_QC_STATUS
+
+    line1 = (
+        f"QC cửa sổ mở xoang bên: {status} · ESTIMATED · draft_ai · "
+        f"nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+    reasons_suffix = f" · Lý do: {', '.join(reasons)}" if reasons else ""
+    line2 = (
+        f"Rộng: {w:.2f} mm · Cao: {h:.2f} mm · Bo góc: {r:.2f} mm · "
+        f"Diện tích: {area:.1f} mm² · Bờ dưới trên sàn xoang: {inf_h:.2f} mm · "
+        f"Thành xương ngoài: {wall:.2f} mm{reasons_suffix}"
+    )
+    if not psaa_assessed and not obstacles_assessed:
+        assess_note = "Chưa vẽ mạch máu PSAA và vách ngăn hoặc chân răng (không thể đạt PASS)"
+    elif not psaa_assessed:
+        assess_note = "Chưa vẽ mạch máu PSAA (không thể đạt PASS)"
+    elif not obstacles_assessed:
+        assess_note = "Chưa vẽ vách ngăn hoặc chân răng (không thể đạt PASS)"
+    else:
+        assess_note = "Đã đánh giá mạch máu PSAA và vật cản đã vẽ"
+
+    line3 = (
+        f"Ghi chú: {assess_note}. "
+        "Hướng trên lấy theo trục implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ — "
+        "cần bác sĩ xác nhận."
+    )
+    return "\n".join((line1, line2, line3))

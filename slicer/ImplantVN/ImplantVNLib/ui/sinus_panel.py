@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -11,10 +12,11 @@ import numpy as np
 from ivn.frames import FrameError
 from ivn.geom.grid import GeometryError, LabelMap
 from ivn.graft_region import GraftRegionError
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
 from ivn.sinus import SinusError
 from ivn.sinus_lift import SinusLiftPlanSpec
 
-from ..logic import sinus_step
+from ..logic import lateral_sinus_window_step, sinus_step
 
 
 def _sanitize_status(text: str) -> str:
@@ -24,6 +26,22 @@ def _sanitize_status(text: str) -> str:
 
 
 class SinusPanel:
+    last_lateral_window_qc: Any = None
+    last_lateral_window_diagnostics: dict[str, Any] | None = None
+    lateral_window_qc_error: str | None = None
+    _lateral_window_qc_preset_path: Any = None
+    _window_status: Any = None
+    _get_review_graph: Callable[[], Any] | None = None
+    _get_pathway: Callable[[], Any] | None = None
+    _window_box: Any = None
+    _window_center_button: Any = None
+    _window_width: Any = None
+    _window_height: Any = None
+    _window_corner_radius: Any = None
+    _window_wall_thickness: Any = None
+    _window_run_button: Any = None
+    _window_fields: tuple[Any, ...] = ()
+
     def __init__(
         self,
         get_volume_node: Callable[[], Any],
@@ -160,6 +178,36 @@ class SinusPanel:
         self._graft_button.clicked.connect(lambda _checked=False: self.run_graft())
         graft_form.addRow(self._graft_button)
         draft_form.addRow(self._graft)
+
+        self._window_box = qt.QGroupBox("QC cửa sổ mở xoang bên (Caldwell-Luc · NHÁP)")
+        window_form = qt.QFormLayout(self._window_box)
+        window_note = qt.QLabel(
+            "Chỉ ước lượng hình học (ESTIMATED · draft_ai). Bề dày thành xương ngoài do bác sĩ đo trực tiếp. "
+            "Chưa đánh giá mạch máu PSAA và vách ngăn hoặc chân răng. "
+            "Hướng trên lấy theo trục implant nên implant đặt nghiêng sẽ làm nghiêng khung tham chiếu cửa sổ."
+        )
+        window_note.setWordWrap(True)
+        window_form.addRow(window_note)
+        self._window_center_button = qt.QPushButton("Đặt tâm cửa sổ bên")
+        self._window_center_button.clicked.connect(lambda _checked=False: self._place_point("window_center"))
+        window_form.addRow(self._window_center_button)
+        self._window_width = qt.QLineEdit()
+        self._window_height = qt.QLineEdit()
+        self._window_corner_radius = qt.QLineEdit()
+        self._window_wall_thickness = qt.QLineEdit()
+        window_form.addRow("Chiều rộng cửa sổ (mm)", self._window_width)
+        window_form.addRow("Chiều cao cửa sổ (mm)", self._window_height)
+        window_form.addRow("Bán kính bo góc (mm)", self._window_corner_radius)
+        window_form.addRow("Bề dày thành xương ngoài (mm)", self._window_wall_thickness)
+        self._window_run_button = qt.QPushButton("Kiểm tra QC cửa sổ bên")
+        self._window_run_button.clicked.connect(lambda _checked=False: self.run_lateral_window_qc())
+        window_form.addRow(self._window_run_button)
+        self._window_status = qt.QLabel("")
+        self._window_status.setTextFormat(qt.Qt.PlainText)
+        self._window_status.setWordWrap(True)
+        window_form.addRow(self._window_status)
+        draft_form.addRow(self._window_box)
+
         self._clear_button = qt.QPushButton("Xóa xem trước")
         self._clear_button.clicked.connect(self._invalidate)
         draft_form.addRow(self._clear_button)
@@ -173,6 +221,14 @@ class SinusPanel:
                              self._graft_angle)
         for field in (*self._roi, self._air, self._bone, self._budget, *self._case_fields):
             field.textChanged.connect(self._invalidate)
+        self._window_fields = (
+            self._window_width,
+            self._window_height,
+            self._window_corner_radius,
+            self._window_wall_thickness,
+        )
+        for field in self._window_fields:
+            field.textChanged.connect(self._clear_lateral_window_qc)
         self._approach.currentIndexChanged.connect(self._invalidate)
         self.refresh()
 
@@ -181,18 +237,22 @@ class SinusPanel:
 
     def _toggle_draft(self, *_args: Any) -> None:
         active = self._active is True
-        direction = self._points.get("direction")
+        draft_nodes = []
+        for kind in ("direction", "window_center"):
+            node = self._points.get(kind)
+            if node is not None and node.GetScene() is not None:
+                draft_nodes.append(node)
         if not active:
-            if direction is not None and direction.GetScene() is not None:
-                direction.SetDisplayVisibility(False)
-                self._stop_placement(direction)
+            for node in draft_nodes:
+                node.SetDisplayVisibility(False)
+                self._stop_placement(node)
             return
         self._invalidate()
-        if direction is not None and direction.GetScene() is not None:
-            show_draft = not self._draft_collapsed()
-            direction.SetDisplayVisibility(show_draft)
+        show_draft = not self._draft_collapsed()
+        for node in draft_nodes:
+            node.SetDisplayVisibility(show_draft)
             if not show_draft:
-                self._stop_placement(direction)
+                self._stop_placement(node)
 
     def _draft_collapsed(self) -> bool:
         # Standalone QGroupBox has no `collapsed`: treat it as collapsed (drafts hidden).
@@ -212,12 +272,21 @@ class SinusPanel:
         if logic.GetSelectionNode().GetActivePlaceNodeID() == node.GetID():
             logic.GetInteractionNode().SwitchToViewTransformMode()
 
+    def _clear_lateral_window_qc(self, *_args: Any, text: str = "") -> None:
+        self.last_lateral_window_qc = None
+        self.last_lateral_window_diagnostics = None
+        self.lateral_window_qc_error = None
+        lbl = getattr(self, "_window_status", None)
+        if lbl is not None and hasattr(lbl, "setText"):
+            lbl.setText(text)
+
     def _invalidate(self, *_args: Any) -> None:
         nodes = self._preview, self._lift_preview, self._graft_preview
         self._preview = self._lift_preview = self._graft_preview = None
         self.result = self.graft_result = None
         for node in nodes:
             sinus_step.remove_draft_node(node)
+        self._clear_lateral_window_qc()
         self._status.setText(sinus_step.UNKNOWN_RBH)
         # Seed moves arrive here through the point observers: let an open Step 7 editor re-read the sinus.
         self._notify_sinus_change()
@@ -256,15 +325,23 @@ class SinusPanel:
                 self._stop_placement(node)
         self._active = False
 
-    def _watch_point(self, node: Any) -> None:
+    def _point_handler(self, kind: str) -> Callable[..., Any]:
+        return self._clear_lateral_window_qc if kind == "window_center" else self._invalidate
+
+    def _watch_point(self, node: Any, handler: Callable[..., Any] | None = None) -> None:
+        cb = self._invalidate if handler is None else handler
         for event in (node.PointAddedEvent, node.PointModifiedEvent, node.PointRemovedEvent,
                       node.TransformModifiedEvent):
-            self._observers.append((node, node.AddObserver(event, self._invalidate)))
+            self._observers.append((node, node.AddObserver(event, cb)))
 
     def _reset_fields(self) -> None:
         self._set_draft_collapsed(True)
         for field in self._case_fields:
             field.clear()
+        for field in getattr(self, "_window_fields", ()):
+            if field is not None and hasattr(field, "clear"):
+                field.clear()
+        self._clear_lateral_window_qc()
         self._approach.setCurrentIndex(0)
         preset = self._preset
         defaults = (*preset.roi_size_mm, preset.air_threshold, preset.bone_threshold, preset.error_budget_mm)
@@ -307,12 +384,15 @@ class SinusPanel:
         self._points.clear()
         self._volume = self._implant_key = None
         self._invalidate()
+        self._clear_lateral_window_qc()
         self._reset_fields()
         self._run.setEnabled(False)
         self._seed_button.setEnabled(False)
         self._site_button.setEnabled(False)
         self._lift.setEnabled(False)
         self._graft.setEnabled(False)
+        if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
+            self._window_box.setEnabled(False)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(False)
 
@@ -354,8 +434,10 @@ class SinusPanel:
                     self._observers.append((volume, volume.AddObserver(event, self._on_volume_modified)))
             for kind, node in self._points.items():
                 if node.GetScene() is not None:
-                    self._watch_point(node)
-                    node.SetDisplayVisibility(kind != "direction" or not self._draft_collapsed())
+                    self._watch_point(node, handler=self._point_handler(kind))
+                    node.SetDisplayVisibility(
+                        kind not in ("direction", "window_center") or not self._draft_collapsed()
+                    )
             self._active = True
         if volume_changed or implant_key != self._implant_key:
             self._coronal_offset.clear()
@@ -366,6 +448,8 @@ class SinusPanel:
         self._site_button.setEnabled(active)
         self._lift.setEnabled(active and implant is not None)
         self._graft.setEnabled(active and implant is not None)
+        if self._window_box is not None and hasattr(self._window_box, "setEnabled"):
+            self._window_box.setEnabled(active and implant is not None)
         if hasattr(self._draft, "setEnabled"):
             self._draft.setEnabled(active)
         if volume is None:
@@ -378,6 +462,7 @@ class SinusPanel:
         self._detach()
         self._clear_points()
         self._invalidate()
+        self._clear_lateral_window_qc()
 
     def _place_point(self, kind: str) -> None:
         import slicer
@@ -387,13 +472,20 @@ class SinusPanel:
             return
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
-            names = {"seed": "ImplantVN • Hạt giống xoang", "site": "ImplantVN • Điểm mào xương",
-                     "direction": "ImplantVN • Hướng ghép sống hàm"}
+            names = {
+                "seed": "ImplantVN • Hạt giống xoang",
+                "site": "ImplantVN • Điểm mào xương",
+                "direction": "ImplantVN • Hướng ghép sống hàm",
+                "window_center": "ImplantVN • Tâm cửa sổ xoang bên",
+            }
             node = sinus_step.create_point_node(names[kind])
-            self._watch_point(node)
+            self._watch_point(node, handler=self._point_handler(kind))
             self._points[kind] = node
         node.RemoveAllControlPoints()
-        self._invalidate()
+        if kind == "window_center":
+            self._clear_lateral_window_qc()
+        else:
+            self._invalidate()
         slicer.modules.markups.logic().SetActiveListID(node)
         interaction = slicer.app.applicationLogic().GetInteractionNode()
         interaction.SetPlaceModePersistence(0)
@@ -491,6 +583,139 @@ class SinusPanel:
             self._invalidate()
             self._status.setText(_sanitize_status(f"Ghép sống hàm BLOCKED • {exc}"))
 
+    @staticmethod
+    def _field_text(field: Any) -> str:
+        if field is None:
+            return ""
+        raw = getattr(field, "text", "")
+        if callable(raw):
+            raw = raw()
+        return "" if raw is None else str(raw).strip()
+
+    def _certified_lateral_floor_point(self) -> tuple[float, float, float] | None:
+        res = getattr(self, "result", None)
+        if res is None or getattr(res, "rbh_status", None) != "CERTIFIED":
+            return None
+        lift = getattr(res, "lift", None)
+        if lift is None:
+            return None
+        if getattr(lift, "approach", None) != "lateral":
+            return None
+        if getattr(lift, "rbh_status", None) != "CERTIFIED":
+            return None
+        pt = getattr(lift, "sinus_floor_lower_bound_point_lps", None)
+        if pt is None or sinus_step._has_bool_elements(pt):
+            return None
+        try:
+            arr = np.asarray(pt, dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if arr.shape != (3,) or not bool(np.isfinite(arr).all()):
+            return None
+        return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+    def _set_lateral_window_qc_error(self, error_code: str) -> None:
+        self.last_lateral_window_qc = None
+        self.last_lateral_window_diagnostics = None
+        self.lateral_window_qc_error = error_code
+        text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(None, error_code=error_code)
+        lbl = getattr(self, "_window_status", None)
+        if lbl is not None and hasattr(lbl, "setText"):
+            lbl.setText(text)
+
+    def run_lateral_window_qc(self) -> None:
+        """Evaluate chairside lateral maxillary sinus-lift osteotomy window QC (draft_ai · ESTIMATED)."""
+        self.refresh()
+        self._clear_lateral_window_qc()
+        if not self._active:
+            return
+
+        implant = self._implant()
+        pathway_getter = getattr(self, "_get_pathway", None)
+        pathway = pathway_getter() if callable(pathway_getter) else None
+        if implant is None or type(pathway) is not str or pathway != "maxilla":
+            self._set_lateral_window_qc_error("NON_MAXILLA_OR_AXIS")
+            return
+
+        floor_pt = self._certified_lateral_floor_point()
+        if floor_pt is None:
+            self._set_lateral_window_qc_error("MISSING_CERTIFIED_FLOOR")
+            return
+
+        raw_texts = [
+            self._field_text(self._window_width),
+            self._field_text(self._window_height),
+            self._field_text(self._window_corner_radius),
+            self._field_text(self._window_wall_thickness),
+        ]
+        if any(not txt for txt in raw_texts):
+            self._set_lateral_window_qc_error("MISSING_INPUT")
+            return
+
+        parsed: list[float] = []
+        for idx, txt in enumerate(raw_texts):
+            try:
+                val = float(txt.replace(",", "."))
+            except ValueError:
+                self._set_lateral_window_qc_error("INPUT_INVALID")
+                return
+            if not math.isfinite(val) or val > 1.0e6:
+                self._set_lateral_window_qc_error("INPUT_INVALID")
+                return
+            if idx == 2:
+                if val < 0.0 or (val == 0.0 and math.copysign(1.0, val) < 0.0):
+                    self._set_lateral_window_qc_error("INPUT_INVALID")
+                    return
+            elif val <= 0.0:
+                self._set_lateral_window_qc_error("INPUT_INVALID")
+                return
+            parsed.append(0.0 if val == 0.0 else val)
+
+        width_mm, height_mm, corner_radius_mm, wall_thickness_mm = parsed
+        if 2.0 * corner_radius_mm > min(width_mm, height_mm):
+            self._set_lateral_window_qc_error("INPUT_INVALID")
+            return
+
+        window_center = sinus_step.point_node_to_lps(self._points.get("window_center"))
+        if window_center is None:
+            self._set_lateral_window_qc_error("MISSING_WINDOW_CENTER")
+            return
+
+        getter = getattr(self, "_get_review_graph", None)
+        rg = getter() if callable(getter) else None
+        live_rg = rg if type(rg) is _REVIEW_GRAPH_CLS else None
+
+        try:
+            bundle = lateral_sinus_window_step.evaluate_draft_lateral_sinus_window_qc(
+                implant,
+                pathway=pathway,
+                sinus_floor_point_lps=floor_pt,
+                window_center_lps=tuple(float(c) for c in window_center),
+                width_mm=width_mm,
+                height_mm=height_mm,
+                corner_radius_mm=corner_radius_mm,
+                lateral_wall_thickness_mm=wall_thickness_mm,
+                psaa_vessels=(),
+                obstacles=(),
+                preset_path=self._lateral_window_qc_preset_path,
+                review_graph=live_rg,
+            )
+            status_text = lateral_sinus_window_step.format_lateral_sinus_window_qc_status(bundle)
+        except Exception as exc:
+            err_msg = str(exc)
+            if "NON_SUPERIOR_MAXILLA_AXIS" in err_msg or "MUST_BE_MAXILLA" in err_msg:
+                self._set_lateral_window_qc_error("NON_MAXILLA_OR_AXIS")
+            else:
+                self._set_lateral_window_qc_error("QC_UNAVAILABLE")
+            return
+
+        self.last_lateral_window_qc = bundle["qc"]
+        self.last_lateral_window_diagnostics = bundle["diagnostics"]
+        self.lateral_window_qc_error = None
+        lbl = getattr(self, "_window_status", None)
+        if lbl is not None and hasattr(lbl, "setText"):
+            lbl.setText(status_text)
+
 
 def attach_sinus_panel(
     layout: Any,
@@ -559,4 +784,16 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
             # Wave20 R2 (P1): run / seed move / volume change / scene close -> live-sync an open Step 7 editor.
             panel._on_sinus_change = lambda: sync_clinician_sinus(session)
             sync_clinician_sinus(session)
+    if isinstance(panel, SinusPanel):
+        def _get_pathway() -> str | None:
+            bundle = getattr(session, "demo_bundle", None)
+            p = getattr(bundle, "pathway", None)
+            if p is not None:
+                return str(p)
+            gate = getattr(session, "gate", None)
+            gp = getattr(gate, "pathway", None)
+            return None if gp is None else str(gp)
+
+        panel._get_review_graph = lambda: getattr(getattr(session, "gate", None), "graph", None)
+        panel._get_pathway = _get_pathway
     return panel
