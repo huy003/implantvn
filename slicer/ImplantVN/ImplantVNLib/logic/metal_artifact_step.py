@@ -1089,3 +1089,1475 @@ def metal_artifact_diagnostics(
         raise MetalArtifactStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# =============================================================================
+# Wave 27 Slice 5 (#218 ADAPTER-METAL-ARTIFACT-QC):
+# Hardened Zero-Echo Preset Loader, Chairside CBCT Adapter, Read-Only
+# ReviewGraph Validator & Clinical-Honesty Status Formatter (V2-146)
+# =============================================================================
+
+from collections.abc import Mapping as _a218_Mapping  # noqa: E402
+from dataclasses import FrozenInstanceError as _a218_FrozenInstanceError  # noqa: E402
+import os as _a218_os_mod  # noqa: E402
+from pathlib import Path as _a218_Path  # noqa: E402
+import stat as _a218_stat_mod  # noqa: E402
+import sys as _a218_sys_mod  # noqa: E402
+from typing import Union as _a218_Union  # noqa: E402
+
+from ivn.metal_artifact_qc import (  # noqa: E402
+    evaluate_metal_artifact_qc as _a218_EVAL_METAL_ARTIFACT_QC,
+)
+from ivn.review import _AuditLogList as _a218_AUDIT_LOG_LIST_CLS  # noqa: E402
+
+# Private module-load bindings immune to post-import monkeypatching.
+_a218_JSON_LOADS = json.loads
+_a218_JSON_DECODE_ERROR = json.JSONDecodeError
+_a218_ISFINITE = math.isfinite
+_a218_HYPOT = math.hypot
+_a218_COPYSIGN = math.copysign
+_a218_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a218_DIAGNOSTICS_FN = metal_artifact_diagnostics
+
+_a218_RG_ORIG_LOG_DESC = type.__getattribute__(_REVIEW_GRAPH_CLS, "__dict__").get("log")
+_a218_RG_ORIG_DICT_DESC = type.__getattribute__(_REVIEW_GRAPH_CLS, "__dict__").get("__dict__")
+_a218_RG_DICT_DESC_TYPE = type(_a218_RG_ORIG_DICT_DESC)
+
+DEFAULT_METAL_ARTIFACT_QC_PRESET: _a218_Path = (
+    _a218_Path(__file__).resolve().parents[4] / "config" / "presets" / "metal_artifact_qc_ivn.json"
+)
+_a218_MAX_PRESET_BYTES: int = 65536
+_a218_MAX_DISCLAIMER_CHARS: int = 1024
+_a218_MAX_PARAM_MM: float = 1.0e6
+_a218_MAX_ASSUMED_RADIUS_MM: float = 25.0
+_a218_MAX_FIDUCIAL_CONTAM_COUNT: int = 256
+_a218_MAX_ADAPTER_METAL_SOURCES: int = 64
+_a218_MAX_AFFINE_SPACING_MM: float = 50.0
+_a218_MAX_VOLUME_DIM: int = 1_000_000
+_a218_AFFINE_RIGID_TOL: float = 1.0e-5
+_a218_AFFINE_BOTTOM_TOL: float = 1.0e-9
+
+_a218_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a218_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a218_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_cone_beam_half_angle_deg",
+        "assumed_implant_corridor_radius_mm",
+        "assumed_fiducial_radius_mm",
+    }
+)
+_a218_TARGET_REQUIRED_DICT_KEYS: FrozenSet[str] = frozenset(
+    {"target_id", "target_kind", "start_lps", "end_lps"}
+)
+_a218_SOURCE_REQUIRED_DICT_KEYS: FrozenSet[str] = frozenset(
+    {"source_id", "center_lps", "radius_mm", "axial_half_height_mm"}
+)
+_a218_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a218_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+
+_a218_REASON_SCAN_AXIS_AFFINE: str = "CBCT_SCAN_AXIS_CONE_ANGLE_ASSUMED"
+_a218_REASON_SCAN_AXIS_UNVERIFIED: str = "CBCT_SCAN_AXIS_UNVERIFIED"
+_a218_REASON_METAL_UNSURVEYED: str = "METAL_SOURCES_UNSURVEYED"
+_a218_REASON_METAL_UNVERIFIED: str = "METAL_SEGMENTATION_UNVERIFIED"
+_a218_REASON_TARGET_RADII_ASSUMED: str = "TARGET_CORRIDOR_RADIUS_ASSUMED"
+
+_a218_ALLOWED_ADAPTER_REASONS: FrozenSet[str] = frozenset(
+    {
+        _a218_REASON_SCAN_AXIS_AFFINE,
+        _a218_REASON_SCAN_AXIS_UNVERIFIED,
+        _a218_REASON_METAL_UNSURVEYED,
+        _a218_REASON_METAL_UNVERIFIED,
+        _a218_REASON_TARGET_RADII_ASSUMED,
+    }
+)
+
+_a218_UNKNOWN_METAL_QC_STATUS: str = (
+    "QC vùng bóng nhiễu tán xạ và cầu vệt kim loại CBCT: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · nguồn ivn_estimated_no_bsr_formula · cần bác sĩ xác nhận"
+)
+
+__all__.extend(
+    [
+        "DEFAULT_METAL_ARTIFACT_QC_PRESET",
+        "MetalArtifactQCPreset",
+        "load_metal_artifact_qc_preset",
+        "evaluate_cbct_metal_artifact_qc",
+        "format_metal_artifact_qc_status",
+    ]
+)
+
+
+class MetalArtifactQCPreset:
+    """Validated immutable chairside preset for CBCT metal-artifact scatter & streak-bridge QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "assumed_cone_beam_half_angle_deg",
+        "assumed_implant_corridor_radius_mm",
+        "assumed_fiducial_radius_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError("MetalArtifactQCPreset cannot be subclassed")
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: MetalArtifactThresholds,
+        assumed_cone_beam_half_angle_deg: float,
+        assumed_implant_corridor_radius_mm: float,
+        assumed_fiducial_radius_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        if type(self) is not MetalArtifactQCPreset:
+            raise TypeError("MetalArtifactQCPreset cannot be subclassed")
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "assumed_cone_beam_half_angle_deg", assumed_cone_beam_half_angle_deg)
+        object.__setattr__(self, "assumed_implant_corridor_radius_mm", assumed_implant_corridor_radius_mm)
+        object.__setattr__(self, "assumed_fiducial_radius_mm", assumed_fiducial_radius_mm)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise _a218_FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise _a218_FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, slot) for slot in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not MetalArtifactQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()  # type: ignore[attr-defined]
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"{self.__class__.__name__}({parts})"
+
+
+def _a218_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a218_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a218_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a218_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a218_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise MetalArtifactStepError("metal_artifact_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a218_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a218_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+    strict_less_than_max: bool = False,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _a218_ISFINITE(fv):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a218_COPYSIGN(1.0, fv) < 0.0:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if strict_less_than_max:
+        if fv >= max_value:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: PARAMETER_OUT_OF_RANGE")
+    elif abs(fv) > max_value:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _clean_zero(fv)
+
+
+def _a218_preset_exact_int(value: object, *, min_value: int, max_value: int) -> int:
+    """Validate exact built-in int (rejecting bool/float/subclasses) with static error."""
+    if type(value) is not int:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_INT_PARAMETER")
+    if value < min_value or value > max_value:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: PARAMETER_OUT_OF_RANGE")
+    return value
+
+
+def _a218_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a218_MAX_DISCLAIMER_CHARS:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: DISCLAIMER_TOO_LONG")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a218_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a218_PHI_F06_GUARD_ERROR:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _a218_is_macos_root_alias(path: _a218_Path) -> bool:
+    return _a218_sys_mod.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _a218_assert_not_symlink_or_junction(cur: _a218_Path) -> None:
+    if _a218_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise MetalArtifactStepError("metal_artifact_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a218_os_mod.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise MetalArtifactStepError("metal_artifact_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a218_os_mod.lstat(cur)
+    except MetalArtifactStepError:
+        raise
+    except OSError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _a218_stat_mod.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _a218_WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a218_assert_no_symlink_chain(path: _a218_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a218_Path] = None
+        for part in path.parts:
+            cur = _a218_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a218_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a218_Path.cwd() / path
+        except OSError:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a218_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a218_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a218_read_regular_preset_text(path: _a218_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _a218_assert_no_symlink_chain(path)
+    try:
+        lst = _a218_os_mod.lstat(path)
+    except OSError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a218_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a218_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a218_stat_mod.S_ISREG(lst.st_mode)
+    ):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a218_MAX_PRESET_BYTES:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a218_os_mod.lstat(resolved)
+    except OSError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a218_stat_mod.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a218_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a218_stat_mod.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a218_MAX_PRESET_BYTES:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a218_os_mod.O_RDONLY | getattr(_a218_os_mod, "O_NOFOLLOW", 0)
+    try:
+        fd = _a218_os_mod.open(_a218_os_mod.fspath(path), flags)
+    except OSError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a218_os_mod.fstat(fd)
+        if (
+            not _a218_stat_mod.S_ISREG(fst.st_mode)
+            or fst.st_size > _a218_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a218_os_mod.read(fd, _a218_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a218_MAX_PRESET_BYTES:
+                raise MetalArtifactStepError("metal_artifact_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except MetalArtifactStepError:
+        raise
+    except OSError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a218_os_mod.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_UTF8") from None
+
+
+def load_metal_artifact_qc_preset(
+    preset_path: Optional[_a218_Union[_a218_Path, str, _a218_os_mod.PathLike]] = None,
+) -> MetalArtifactQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/metal_artifact_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_METAL_ARTIFACT_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise MetalArtifactStepError("metal_artifact_qc_preset: EMPTY_PRESET_PATH")
+        path = _a218_Path(preset_path)
+    elif isinstance(preset_path, _a218_os_mod.PathLike):
+        try:
+            raw_fspath = _a218_os_mod.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise MetalArtifactStepError("metal_artifact_qc_preset: EMPTY_PRESET_PATH")
+        path = _a218_Path(raw_fspath)
+    else:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a218_read_regular_preset_text(path)
+    try:
+        raw = _a218_JSON_LOADS(
+            text,
+            parse_constant=_a218_reject_non_finite_preset_constant,
+            object_pairs_hook=_a218_reject_duplicate_preset_keys,
+        )
+    except MetalArtifactStepError:
+        raise
+    except (_a218_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a218_PRESET_TOP_KEYS:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a218_is_valid_preset_token(preset_id):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=False,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a218_PHI_F06_GUARD_ERROR:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a218_ALLOWED_PRESET_SOURCES:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise MetalArtifactStepError("metal_artifact_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise MetalArtifactStepError("metal_artifact_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise MetalArtifactStepError("metal_artifact_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise MetalArtifactStepError("metal_artifact_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a218_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a218_PRESET_ASSUMPTIONS_KEYS:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_cone_deg = _a218_preset_exact_float(
+        assumptions["assumed_cone_beam_half_angle_deg"],
+        allow_zero=False,
+        max_value=_MAX_CONE_HALF_ANGLE_DEG_EXCL,
+        strict_less_than_max=True,
+    )
+    assumed_implant_r = _a218_preset_exact_float(
+        assumptions["assumed_implant_corridor_radius_mm"],
+        allow_zero=False,
+        max_value=_a218_MAX_ASSUMED_RADIUS_MM,
+    )
+    assumed_fiducial_r = _a218_preset_exact_float(
+        assumptions["assumed_fiducial_radius_mm"],
+        allow_zero=False,
+        max_value=_a218_MAX_ASSUMED_RADIUS_MM,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    min_slab = _a218_preset_exact_float(
+        params["min_scatter_slab_clearance_mm"],
+        allow_zero=True,
+        max_value=_a218_MAX_PARAM_MM,
+    )
+    min_bridge = _a218_preset_exact_float(
+        params["min_streak_bridge_clearance_mm"],
+        allow_zero=True,
+        max_value=_a218_MAX_PARAM_MM,
+    )
+    max_overlap = _a218_preset_exact_float(
+        params["max_corridor_scatter_overlap_fraction"],
+        allow_zero=True,
+        max_value=1.0,
+    )
+    max_fid_count = _a218_preset_exact_int(
+        params["max_fiducial_streak_contamination_count"],
+        min_value=0,
+        max_value=_a218_MAX_FIDUCIAL_CONTAM_COUNT,
+    )
+    max_bridge_span = _a218_preset_exact_float(
+        params["max_inter_metal_bridge_span_mm"],
+        allow_zero=True,
+        max_value=_a218_MAX_PARAM_MM,
+    )
+
+    try:
+        thresholds = _THR_CLS(
+            min_scatter_slab_clearance_mm=min_slab,
+            min_streak_bridge_clearance_mm=min_bridge,
+            max_corridor_scatter_overlap_fraction=max_overlap,
+            max_fiducial_streak_contamination_count=max_fid_count,
+            max_inter_metal_bridge_span_mm=max_bridge_span,
+        )
+    except (_QC_ERR_CLS, ValueError, TypeError):
+        raise MetalArtifactStepError("metal_artifact_qc_preset: INVALID_THRESHOLDS") from None
+
+    return MetalArtifactQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_cone_beam_half_angle_deg=assumed_cone_deg,
+        assumed_implant_corridor_radius_mm=assumed_implant_r,
+        assumed_fiducial_radius_mm=assumed_fiducial_r,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a218_verify_review_graph(review_graph: Any) -> Dict[str, Any]:
+    """Read-only inspection of optional ``ReviewGraph`` (NEVER invokes descriptors or mutates state)."""
+    if review_graph is None:
+        return {"attached": False, "mutated": False}
+    if type(review_graph) is not _REVIEW_GRAPH_CLS:
+        raise MetalArtifactStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    for base in type.__getattribute__(_REVIEW_GRAPH_CLS, "__mro__"):
+        if base is object:
+            break
+        cls_dict = type.__getattribute__(base, "__dict__")
+        if "__dict__" in cls_dict:
+            dict_desc = cls_dict["__dict__"]
+            if base is _REVIEW_GRAPH_CLS:
+                if dict_desc is not _a218_RG_ORIG_DICT_DESC:
+                    raise MetalArtifactStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+            elif type(dict_desc) is not _a218_RG_DICT_DESC_TYPE:
+                raise MetalArtifactStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if "a" in cls_dict or "_log_entries" in cls_dict:
+            raise MetalArtifactStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+        if "log" in cls_dict and not (base is _REVIEW_GRAPH_CLS and cls_dict["log"] is _a218_RG_ORIG_LOG_DESC):
+            raise MetalArtifactStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
+    try:
+        raw_dict = object.__getattribute__(review_graph, "__dict__")
+    except AttributeError:
+        raise MetalArtifactStepError("review_graph: MALFORMED_STATE") from None
+    if type(raw_dict) is not dict or not all(type(k) is str for k in raw_dict.keys()):
+        raise MetalArtifactStepError("review_graph: MALFORMED_STATE")
+    if "a" not in raw_dict:
+        raise MetalArtifactStepError("review_graph: MALFORMED_STATE")
+    artifacts = raw_dict["a"]
+    if "_log_entries" in raw_dict:
+        log_entries = raw_dict["_log_entries"]
+    elif "log" in raw_dict:
+        log_entries = raw_dict["log"]
+    else:
+        raise MetalArtifactStepError("review_graph: MALFORMED_STATE")
+    if type(artifacts) is not dict or type(log_entries) not in (list, _a218_AUDIT_LOG_LIST_CLS):
+        raise MetalArtifactStepError("review_graph: MALFORMED_CONTAINERS")
+    return {
+        "attached": True,
+        "mutated": False,
+        "n_artifacts": int(len(artifacts)),
+        "n_log_entries": int(len(log_entries)),
+    }
+
+
+def _a218_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise MetalArtifactStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _a218_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise MetalArtifactStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise MetalArtifactStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _a218_ISFINITE(fv):
+        raise MetalArtifactStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _a218_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise MetalArtifactStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise MetalArtifactStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise MetalArtifactStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise MetalArtifactStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a218_coerce_float(raw_seq[0], code_prefix),
+        _a218_coerce_float(raw_seq[1], code_prefix),
+        _a218_coerce_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise MetalArtifactStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a218_coerce_affine_4x4(value: object) -> Tuple[Tuple[float, float, float, float], ...]:
+    """Coerce duck-typed 4x4 affine matrix (nested tuple/list or 2D non-bool ndarray)."""
+    vtype = type(value)
+    raw_rows: Any
+    if vtype is tuple or vtype is list:
+        raw_rows = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 2
+        and getattr(value, "shape", None) == (4, 4)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise MetalArtifactStepError("volume_affine_lps: INVALID_AFFINE_TYPE")
+        raw_rows = value.tolist()  # type: ignore[union-attr]
+        if type(raw_rows) is not list:
+            raise MetalArtifactStepError("volume_affine_lps: INVALID_AFFINE_TYPE")
+    else:
+        raise MetalArtifactStepError("volume_affine_lps: INVALID_AFFINE_TYPE")
+
+    if len(raw_rows) != 4:
+        raise MetalArtifactStepError("volume_affine_lps: INVALID_AFFINE_SHAPE")
+    rows: List[Tuple[float, float, float, float]] = []
+    for row in raw_rows:
+        if type(row) not in (tuple, list) or len(row) != 4:
+            raise MetalArtifactStepError("volume_affine_lps: INVALID_AFFINE_SHAPE")
+        rows.append(
+            (
+                _a218_coerce_float(row[0], "volume_affine_lps"),
+                _a218_coerce_float(row[1], "volume_affine_lps"),
+                _a218_coerce_float(row[2], "volume_affine_lps"),
+                _a218_coerce_float(row[3], "volume_affine_lps"),
+            )
+        )
+    return tuple(rows)
+
+
+def _a218_validate_volume_shape_zyx(volume_shape_zyx: Any) -> Tuple[int, int, int]:
+    """Validate optional ``volume_shape_zyx`` as 3 exact positive Python ints."""
+    if type(volume_shape_zyx) not in (tuple, list) or len(volume_shape_zyx) != 3:
+        raise MetalArtifactStepError("volume_shape_zyx: INVALID_VOLUME_SHAPE")
+    dims: List[int] = []
+    for d in volume_shape_zyx:
+        if type(d) is not int or d <= 0 or d > _a218_MAX_VOLUME_DIM:
+            raise MetalArtifactStepError("volume_shape_zyx: INVALID_VOLUME_SHAPE")
+        dims.append(d)
+    return (dims[0], dims[1], dims[2])
+
+
+def _a218_derive_scan_axis_from_affine(
+    volume_affine_lps: Any,
+    assumed_cone_beam_half_angle_deg: float,
+) -> CbctScanAxisSpec:
+    """Validate a right-handed rigid 4x4 CBCT affine and derive ``CbctScanAxisSpec``."""
+    m = _a218_coerce_affine_4x4(volume_affine_lps)
+    if (
+        abs(m[3][0]) > _a218_AFFINE_BOTTOM_TOL
+        or abs(m[3][1]) > _a218_AFFINE_BOTTOM_TOL
+        or abs(m[3][2]) > _a218_AFFINE_BOTTOM_TOL
+        or abs(m[3][3] - 1.0) > _a218_AFFINE_BOTTOM_TOL
+    ):
+        raise MetalArtifactStepError("volume_affine_lps: INVALID_BOTTOM_ROW")
+
+    origin = (m[0][3], m[1][3], m[2][3])
+    if max(abs(origin[0]), abs(origin[1]), abs(origin[2])) > _MAX_COORD_MM:
+        raise MetalArtifactStepError("volume_affine_lps: ORIGIN_OUT_OF_RANGE")
+
+    cols = (
+        (m[0][0], m[1][0], m[2][0]),
+        (m[0][1], m[1][1], m[2][1]),
+        (m[0][2], m[1][2], m[2][2]),
+    )
+    unit_cols: List[Tuple[float, float, float]] = []
+    for col in cols:
+        sp = _a218_HYPOT(col[0], col[1], col[2])
+        if not _a218_ISFINITE(sp) or sp <= 0.0 or sp > _a218_MAX_AFFINE_SPACING_MM:
+            raise MetalArtifactStepError("volume_affine_lps: INVALID_VOXEL_SPACING")
+        u = (_clean_zero(col[0] / sp), _clean_zero(col[1] / sp), _clean_zero(col[2] / sp))
+        if not (_a218_ISFINITE(u[0]) and _a218_ISFINITE(u[1]) and _a218_ISFINITE(u[2])):
+            raise MetalArtifactStepError("volume_affine_lps: NON_ORTHONORMAL_AFFINE")
+        unit_cols.append(u)
+
+    r0, r1, r2 = unit_cols[0], unit_cols[1], unit_cols[2]
+    for i in range(3):
+        for j in range(3):
+            expected = 1.0 if i == j else 0.0
+            if abs(_dot3(unit_cols[i], unit_cols[j]) - expected) > _a218_AFFINE_RIGID_TOL:
+                raise MetalArtifactStepError("volume_affine_lps: NON_ORTHONORMAL_AFFINE")
+
+    det_r = _dot3(r0, _cross3(r1, r2))
+    if not _a218_ISFINITE(det_r) or abs(det_r - 1.0) > _a218_AFFINE_RIGID_TOL:
+        raise MetalArtifactStepError("volume_affine_lps: NON_RIGHT_HANDED_AFFINE")
+
+    try:
+        return _AXIS_CLS(
+            scan_origin_lps=origin,
+            superior_axis_lps=r2,
+            cone_beam_half_angle_deg=assumed_cone_beam_half_angle_deg,
+        )
+    except (_QC_ERR_CLS, ValueError, TypeError):
+        raise MetalArtifactStepError("volume_affine_lps: INVALID_SCAN_AXIS_SPEC") from None
+
+
+def _a218_parse_explicit_scan_axis(scan_axis: Any) -> CbctScanAxisSpec:
+    if type(scan_axis) is _AXIS_CLS:
+        try:
+            raw = _VALIDATE_STRICT_DC(
+                scan_axis,
+                _AXIS_FIELDS,
+                label="scan_axis",
+                expected_type=_AXIS_CLS,
+            )
+        except _a218_PHI_F06_GUARD_ERROR:
+            raise MetalArtifactStepError("scan_axis: INVALID_SCAN_AXIS_SPEC") from None
+        orig = _a218_coerce_vec3(raw["scan_origin_lps"], "scan_axis.scan_origin_lps", max_abs=_MAX_COORD_MM)
+        sup = _a218_coerce_vec3(raw["superior_axis_lps"], "scan_axis.superior_axis_lps", max_abs=None)
+        _safe_unit3(sup, "scan_axis.superior_axis_lps")
+        ang = _a218_coerce_float(raw["cone_beam_half_angle_deg"], "scan_axis.cone_beam_half_angle_deg")
+        if not (0.0 <= ang < _MAX_CONE_HALF_ANGLE_DEG_EXCL):
+            raise MetalArtifactStepError("scan_axis: CONE_ANGLE_OUT_OF_RANGE")
+        return scan_axis
+
+    if type(scan_axis) is dict:
+        if set(scan_axis.keys()) != _AXIS_FIELDS:
+            raise MetalArtifactStepError("scan_axis: INVALID_SCAN_AXIS_SPEC")
+        orig = _a218_coerce_vec3(scan_axis["scan_origin_lps"], "scan_axis.scan_origin_lps", max_abs=_MAX_COORD_MM)
+        sup = _a218_coerce_vec3(scan_axis["superior_axis_lps"], "scan_axis.superior_axis_lps", max_abs=None)
+        _safe_unit3(sup, "scan_axis.superior_axis_lps")
+        ang = _a218_coerce_float(scan_axis["cone_beam_half_angle_deg"], "scan_axis.cone_beam_half_angle_deg")
+        if not (0.0 <= ang < _MAX_CONE_HALF_ANGLE_DEG_EXCL):
+            raise MetalArtifactStepError("scan_axis: CONE_ANGLE_OUT_OF_RANGE")
+        try:
+            return _AXIS_CLS(
+                scan_origin_lps=orig,
+                superior_axis_lps=sup,
+                cone_beam_half_angle_deg=ang,
+            )
+        except (_QC_ERR_CLS, ValueError, TypeError):
+            raise MetalArtifactStepError("scan_axis: INVALID_SCAN_AXIS_SPEC") from None
+
+    raise MetalArtifactStepError("scan_axis: INVALID_SCAN_AXIS_SPEC")
+
+
+def _a218_parse_targets(
+    targets: Any,
+    preset: MetalArtifactQCPreset,
+) -> Tuple[Tuple[ArtifactTargetCorridorSpec, ...], bool]:
+    if type(targets) not in (list, tuple):
+        raise MetalArtifactStepError("targets: INVALID_SEQUENCE_TYPE")
+    n_tgt = len(targets)
+    if n_tgt == 0:
+        raise MetalArtifactStepError("targets: EMPTY_TARGETS")
+    if n_tgt > _MAX_TARGETS:
+        raise MetalArtifactStepError("targets: TOO_MANY_TARGETS")
+
+    resolved: List[ArtifactTargetCorridorSpec] = []
+    seen_keys: set[str] = set()
+    target_radii_assumed = False
+
+    for item in targets:
+        if type(item) is _TGT_CLS:
+            try:
+                raw = _VALIDATE_STRICT_DC(
+                    item,
+                    _TGT_FIELDS,
+                    label="target",
+                    expected_type=_TGT_CLS,
+                )
+                clean_tid = _VALIDATE_CLEAN_ID(
+                    raw["target_id"],
+                    field_name="target_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a218_PHI_F06_GUARD_ERROR:
+                raise MetalArtifactStepError("targets: INVALID_TARGET_SPEC") from None
+            tk = raw["target_kind"]
+            if type(tk) is not str or tk not in _ALLOWED_TARGET_KINDS:
+                raise MetalArtifactStepError("targets: INVALID_TARGET_KIND")
+            _a218_coerce_vec3(raw["start_lps"], "targets.start_lps", max_abs=_MAX_COORD_MM)
+            _a218_coerce_vec3(raw["end_lps"], "targets.end_lps", max_abs=_MAX_COORD_MM)
+            rad = _a218_coerce_float(raw["radius_mm"], "targets.radius_mm")
+            if rad < 0.0 or rad > _MAX_COORD_MM:
+                raise MetalArtifactStepError("targets: INVALID_TARGET_RADIUS")
+            spec = item
+        elif type(item) is dict:
+            keys = set(item.keys())
+            if not _a218_TARGET_REQUIRED_DICT_KEYS.issubset(keys) or not keys.issubset(_TGT_FIELDS):
+                raise MetalArtifactStepError("targets: INVALID_TARGET_SPEC")
+            try:
+                clean_tid = _VALIDATE_CLEAN_ID(
+                    item["target_id"],
+                    field_name="target_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a218_PHI_F06_GUARD_ERROR:
+                raise MetalArtifactStepError("targets: INVALID_TARGET_ID") from None
+            tk = item["target_kind"]
+            if type(tk) is not str or tk not in _ALLOWED_TARGET_KINDS:
+                raise MetalArtifactStepError("targets: INVALID_TARGET_KIND")
+            start = _a218_coerce_vec3(item["start_lps"], "targets.start_lps", max_abs=_MAX_COORD_MM)
+            end = _a218_coerce_vec3(item["end_lps"], "targets.end_lps", max_abs=_MAX_COORD_MM)
+            raw_rad = item.get("radius_mm")
+            if raw_rad is None:
+                if tk == "planned_implant":
+                    rad = preset.assumed_implant_corridor_radius_mm
+                    target_radii_assumed = True
+                elif tk == "fiducial_marker":
+                    rad = preset.assumed_fiducial_radius_mm
+                    target_radii_assumed = True
+                else:
+                    raise MetalArtifactStepError("targets: EXPLICIT_RADIUS_REQUIRED")
+            else:
+                rad = _a218_coerce_float(raw_rad, "targets.radius_mm")
+                if rad < 0.0 or rad > _MAX_COORD_MM:
+                    raise MetalArtifactStepError("targets: INVALID_TARGET_RADIUS")
+            try:
+                spec = _TGT_CLS(
+                    target_id=clean_tid,
+                    target_kind=tk,
+                    start_lps=start,
+                    end_lps=end,
+                    radius_mm=rad,
+                )
+            except (_QC_ERR_CLS, ValueError, TypeError):
+                raise MetalArtifactStepError("targets: INVALID_TARGET_SPEC") from None
+        else:
+            raise MetalArtifactStepError("targets: INVALID_TARGET_SPEC")
+
+        ckey = _canon_key(clean_tid)
+        if ckey in seen_keys:
+            raise MetalArtifactStepError("targets: DUPLICATE_TARGET_ID")
+        seen_keys.add(ckey)
+        resolved.append(spec)
+
+    return tuple(resolved), target_radii_assumed
+
+
+def _a218_parse_metal_sources(metal_sources: Any) -> Tuple[MetalSourceSpec, ...]:
+    if type(metal_sources) not in (list, tuple):
+        raise MetalArtifactStepError("metal_sources: INVALID_SEQUENCE_TYPE")
+    if len(metal_sources) > _a218_MAX_ADAPTER_METAL_SOURCES:
+        raise MetalArtifactStepError("metal_sources: TOO_MANY_METAL_SOURCES")
+
+    resolved: List[MetalSourceSpec] = []
+    seen_keys: set[str] = set()
+
+    for item in metal_sources:
+        if type(item) is _SRC_CLS:
+            try:
+                raw = _VALIDATE_STRICT_DC(
+                    item,
+                    _SRC_FIELDS,
+                    label="metal_source",
+                    expected_type=_SRC_CLS,
+                )
+                clean_sid = _VALIDATE_CLEAN_ID(
+                    raw["source_id"],
+                    field_name="source_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a218_PHI_F06_GUARD_ERROR:
+                raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_SPEC") from None
+            _a218_coerce_vec3(raw["center_lps"], "metal_sources.center_lps", max_abs=_MAX_COORD_MM)
+            rad = _a218_coerce_float(raw["radius_mm"], "metal_sources.radius_mm")
+            hh = _a218_coerce_float(raw["axial_half_height_mm"], "metal_sources.axial_half_height_mm")
+            mk = raw["material_kind"]
+            if rad <= 0.0 or rad > _MAX_COORD_MM or hh <= 0.0 or hh > _MAX_COORD_MM:
+                raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_GEOMETRY")
+            if type(mk) is not str or mk not in _ALLOWED_MATERIALS:
+                raise MetalArtifactStepError("metal_sources: INVALID_MATERIAL_KIND")
+            spec = item
+        elif type(item) is dict:
+            keys = set(item.keys())
+            if not _a218_SOURCE_REQUIRED_DICT_KEYS.issubset(keys) or not keys.issubset(_SRC_FIELDS):
+                raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_SPEC")
+            try:
+                clean_sid = _VALIDATE_CLEAN_ID(
+                    item["source_id"],
+                    field_name="source_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a218_PHI_F06_GUARD_ERROR:
+                raise MetalArtifactStepError("metal_sources: INVALID_SOURCE_ID") from None
+            center = _a218_coerce_vec3(item["center_lps"], "metal_sources.center_lps", max_abs=_MAX_COORD_MM)
+            rad = _a218_coerce_float(item["radius_mm"], "metal_sources.radius_mm")
+            hh = _a218_coerce_float(item["axial_half_height_mm"], "metal_sources.axial_half_height_mm")
+            if rad <= 0.0 or rad > _MAX_COORD_MM or hh <= 0.0 or hh > _MAX_COORD_MM:
+                raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_GEOMETRY")
+            mk = item.get("material_kind", "metal_restoration")
+            if type(mk) is not str or mk not in _ALLOWED_MATERIALS:
+                raise MetalArtifactStepError("metal_sources: INVALID_MATERIAL_KIND")
+            try:
+                spec = _SRC_CLS(
+                    source_id=clean_sid,
+                    center_lps=center,
+                    radius_mm=rad,
+                    axial_half_height_mm=hh,
+                    material_kind=mk,
+                )
+            except (_QC_ERR_CLS, ValueError, TypeError):
+                raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_SPEC") from None
+        else:
+            raise MetalArtifactStepError("metal_sources: INVALID_METAL_SOURCE_SPEC")
+
+        ckey = _canon_key(clean_sid)
+        if ckey in seen_keys:
+            raise MetalArtifactStepError("metal_sources: DUPLICATE_SOURCE_ID")
+        seen_keys.add(ckey)
+        resolved.append(spec)
+
+    return tuple(resolved)
+
+
+def _a218_compute_adapter_reasons(
+    *,
+    scan_axis_from_affine: bool,
+    scan_axis_calibrated: bool,
+    metal_sources_surveyed: bool,
+    metal_segmentation_verified: bool,
+    target_radii_assumed: bool,
+) -> Tuple[str, ...]:
+    reasons: List[str] = []
+    if scan_axis_from_affine:
+        reasons.append(_a218_REASON_SCAN_AXIS_AFFINE)
+    elif not scan_axis_calibrated:
+        reasons.append(_a218_REASON_SCAN_AXIS_UNVERIFIED)
+
+    if not metal_sources_surveyed:
+        reasons.append(_a218_REASON_METAL_UNSURVEYED)
+    elif not metal_segmentation_verified:
+        reasons.append(_a218_REASON_METAL_UNVERIFIED)
+
+    if target_radii_assumed:
+        reasons.append(_a218_REASON_TARGET_RADII_ASSUMED)
+    return tuple(reasons)
+
+
+def _a218_dedup_reasons(
+    upstream_reasons: Sequence[str],
+    adapter_reasons: Sequence[str],
+) -> Tuple[str, ...]:
+    out: List[str] = []
+    for code in (*upstream_reasons, *adapter_reasons):
+        if code not in out:
+            out.append(code)
+    return tuple(out)
+
+
+def evaluate_cbct_metal_artifact_qc(
+    targets: Sequence[Any],
+    *,
+    metal_sources: Optional[Sequence[Any]] = None,
+    scan_axis: Optional[Any] = None,
+    volume_affine_lps: Optional[Any] = None,
+    volume_shape_zyx: Optional[Any] = None,
+    scan_axis_calibrated: bool = False,
+    metal_segmentation_verified: bool = False,
+    preset_path: Optional[_a218_Union[_a218_Path, str, _a218_os_mod.PathLike]] = None,
+    case_tag: str = "cbct_step1_mar",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-146 CBCT metal-artifact scatter & streak-bridge QC.
+
+    - Preserves upstream ``qc`` and ``diagnostics`` verbatim without mutating ``diagnostics``.
+    - Enforces Rule 5 downgrade (``FAIL > UNKNOWN > PASS``): unmeasured / assumed scan axis,
+      unsurveyed or unverified metal sources, or assumed target corridor radii downgrade
+      upstream ``PASS`` to ``UNKNOWN`` while preserving upstream ``FAIL``.
+    - Enforces anti-forgery attestation flags, read-only ``ReviewGraph`` integrity, and
+      static zero-echo errors (``from None``).
+    """
+    try:
+        clean_case_tag = _VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a218_PHI_F06_GUARD_ERROR:
+        raise MetalArtifactStepError("case_tag: INVALID_CASE_TAG") from None
+
+    _a218_verify_review_graph(review_graph)
+
+    if type(scan_axis_calibrated) is not bool:
+        raise MetalArtifactStepError("scan_axis_calibrated: INVALID_BOOL")
+    if type(metal_segmentation_verified) is not bool:
+        raise MetalArtifactStepError("metal_segmentation_verified: INVALID_BOOL")
+
+    if volume_shape_zyx is not None:
+        _a218_validate_volume_shape_zyx(volume_shape_zyx)
+
+    preset = load_metal_artifact_qc_preset(preset_path)
+
+    if scan_axis is None and volume_affine_lps is None:
+        raise MetalArtifactStepError("scan_axis: MISSING_SCAN_AXIS_OR_AFFINE")
+    if scan_axis is not None and volume_affine_lps is not None:
+        raise MetalArtifactStepError("scan_axis: AMBIGUOUS_SCAN_AXIS_INPUTS")
+    if scan_axis_calibrated is True and scan_axis is None:
+        raise MetalArtifactStepError("scan_axis: VERIFIED_SCAN_AXIS_REQUIRED")
+
+    if scan_axis is not None:
+        scan_axis_from_affine = False
+        resolved_axis = _a218_parse_explicit_scan_axis(scan_axis)
+    else:
+        scan_axis_from_affine = True
+        resolved_axis = _a218_derive_scan_axis_from_affine(
+            volume_affine_lps,
+            preset.assumed_cone_beam_half_angle_deg,
+        )
+
+    if metal_sources is None:
+        if metal_segmentation_verified is True:
+            raise MetalArtifactStepError("metal_sources: VERIFIED_METAL_SOURCES_REQUIRED")
+        metal_sources_surveyed = False
+        resolved_sources: Tuple[MetalSourceSpec, ...] = ()
+    else:
+        metal_sources_surveyed = True
+        resolved_sources = _a218_parse_metal_sources(metal_sources)
+
+    resolved_targets, target_radii_assumed = _a218_parse_targets(targets, preset)
+
+    try:
+        qc = _a218_EVAL_METAL_ARTIFACT_QC(
+            resolved_sources,
+            scan_axis=resolved_axis,
+            targets=resolved_targets,
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (_QC_ERR_CLS, _a218_PHI_F06_GUARD_ERROR, ValueError, TypeError, ArithmeticError):
+        raise MetalArtifactStepError("metal_artifact_qc: EVALUATION_FAILED") from None
+
+    diag = _a218_DIAGNOSTICS_FN((qc,), case_tag=clean_case_tag, review_graph=review_graph)
+
+    upstream_status = diag["status"]
+    upstream_reasons = tuple(diag["blocking_reasons"])
+    adapter_reasons = _a218_compute_adapter_reasons(
+        scan_axis_from_affine=scan_axis_from_affine,
+        scan_axis_calibrated=scan_axis_calibrated,
+        metal_sources_surveyed=metal_sources_surveyed,
+        metal_segmentation_verified=metal_segmentation_verified,
+        target_radii_assumed=target_radii_assumed,
+    )
+
+    if upstream_status == "FAIL":
+        effective_status = "FAIL"
+        effective_passed = False
+        effective_failure_reasons = _a218_dedup_reasons(upstream_reasons, adapter_reasons)
+    elif upstream_status == "UNKNOWN" or len(adapter_reasons) > 0:
+        effective_status = "UNKNOWN"
+        effective_passed = False
+        effective_failure_reasons = _a218_dedup_reasons(upstream_reasons, adapter_reasons)
+    else:
+        effective_status = "PASS"
+        effective_passed = True
+        effective_failure_reasons = ()
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "upstream_status": upstream_status,
+        "status": effective_status,
+        "passed": effective_passed,
+        "adapter_reasons": adapter_reasons,
+        "failure_reasons": effective_failure_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "frame": preset.frame,
+        "units": preset.units,
+        "evidence_tier": preset.evidence_tier,
+        "review_mode": preset.review_mode,
+        "requires_doctor_confirmation": preset.requires_doctor_confirmation,
+        "scan_axis_from_affine": scan_axis_from_affine,
+        "scan_axis_calibrated": scan_axis_calibrated,
+        "metal_sources_surveyed": metal_sources_surveyed,
+        "metal_segmentation_verified": metal_segmentation_verified,
+        "target_radii_assumed": target_radii_assumed,
+        "cone_beam_half_angle_deg": resolved_axis.cone_beam_half_angle_deg,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_metal_artifact_qc_status(
+    bundle: Optional[_a218_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format tamper-evident 3-line Vietnamese chairside status for CBCT metal-artifact QC.
+
+    - Re-verifies governance flags, ``disclaimer_vi``, upstream ``diagnostics`` invariants,
+      attestation-vs-assumption consistency, recomputed ``adapter_reasons``, and Rule-5
+      precedence (``FAIL > UNKNOWN > PASS``).
+    - Validates every output line via ``validate_clean_identifier(..., allow_dicom_geometry_keys=False)``
+      and rejects ``/``, ``\\``, ``\u00b5``, and ``\u03bc``.
+    - Fails closed to static 1-line ``UNKNOWN (QC_UNAVAILABLE)`` on any error or tamper.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a218_Mapping):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_id = bundle.get("preset_id")
+    preset_source = bundle.get("preset_source")
+    frame = bundle.get("frame")
+    units = bundle.get("units")
+    evidence_tier = bundle.get("evidence_tier")
+    review_mode = bundle.get("review_mode")
+    req_confirm = bundle.get("requires_doctor_confirmation")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+
+    scan_axis_from_affine = bundle.get("scan_axis_from_affine")
+    scan_axis_calibrated = bundle.get("scan_axis_calibrated")
+    metal_sources_surveyed = bundle.get("metal_sources_surveyed")
+    metal_segmentation_verified = bundle.get("metal_segmentation_verified")
+    target_radii_assumed = bundle.get("target_radii_assumed")
+    cone_deg = bundle.get("cone_beam_half_angle_deg")
+
+    bundle_upstream_status = bundle.get("upstream_status")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    bundle_failure_reasons = bundle.get("failure_reasons")
+
+    if (
+        type(diag) is not dict
+        or not _a218_is_valid_preset_token(preset_id)
+        or type(preset_source) is not str
+        or preset_source not in _a218_ALLOWED_PRESET_SOURCES
+        or type(frame) is not str
+        or frame != "CBCT_LPS"
+        or type(units) is not str
+        or units != "mm"
+        or type(evidence_tier) is not str
+        or evidence_tier != "ESTIMATED"
+        or type(review_mode) is not str
+        or review_mode != "draft_ai"
+        or req_confirm is not True
+        or type(scan_axis_from_affine) is not bool
+        or type(scan_axis_calibrated) is not bool
+        or type(metal_sources_surveyed) is not bool
+        or type(metal_segmentation_verified) is not bool
+        or type(target_radii_assumed) is not bool
+        or type(cone_deg) is not float
+        or not _a218_ISFINITE(cone_deg)
+        or not (0.0 <= cone_deg < _MAX_CONE_HALF_ANGLE_DEG_EXCL)
+        or type(bundle_upstream_status) is not str
+        or type(bundle_status) is not str
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+        or not isinstance(bundle_failure_reasons, (list, tuple))
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    # Reject impossible attestation combinations.
+    if scan_axis_from_affine and scan_axis_calibrated:
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if (not metal_sources_surveyed) and metal_segmentation_verified:
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    try:
+        _a218_validate_preset_disclaimer(disclaimer_vi)
+        _VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=False,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except (MetalArtifactStepError, _a218_PHI_F06_GUARD_ERROR):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    # Validate upstream diagnostics governance & invariants.
+    if (
+        diag.get("diagnostics_kind") != "cbct_metal_artifact_scatter_qc"
+        or diag.get("frame") != "CBCT_LPS"
+        or diag.get("units") != "mm"
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+        or diag.get("not_for_clinical_use") is not True
+        or diag.get("review_graph_mutated") is not False
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_overall = diag.get("overall_status")
+    diag_passed = diag.get("passed")
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL")
+        or diag_overall != diag_status
+        or diag_passed is not (diag_status == "PASS")
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    n_cases = diag.get("n_cases")
+    n_passed = diag.get("n_passed")
+    n_failed = diag.get("n_failed")
+    cases = diag.get("cases")
+    if (
+        type(n_cases) is not int
+        or n_cases != 1
+        or type(n_passed) is not int
+        or type(n_failed) is not int
+        or n_passed + n_failed != 1
+        or (n_failed == 0) is not (diag_status == "PASS")
+        or type(cases) is not list
+        or len(cases) != 1
+        or type(cases[0]) is not dict
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    case0 = cases[0]
+    diag_reasons = diag.get("blocking_reasons")
+    case0_reasons = case0.get("failure_reasons")
+    if (
+        not isinstance(diag_reasons, (list, tuple))
+        or not isinstance(case0_reasons, (list, tuple))
+        or any(type(r) is not str or r not in _ALLOWED_REASONS for r in diag_reasons)
+        or tuple(diag_reasons) != tuple(case0_reasons)
+        or case0.get("status") != diag_status
+        or case0.get("passed") is not (diag_status == "PASS")
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (diag_status == "FAIL" and len(diag_reasons) == 0):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    case0_axis = case0.get("scan_axis")
+    if type(case0_axis) is not dict:
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    case0_cone = case0_axis.get("cone_beam_half_angle_deg")
+    if type(case0_cone) is not float or not _a218_ISFINITE(case0_cone) or not _fmatch(case0_cone, cone_deg):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    n_src = diag.get("total_metal_sources")
+    n_tgt = diag.get("total_targets")
+    n_br = diag.get("total_active_streak_bridges")
+    n_contam_fid = diag.get("total_contaminated_fiducials")
+    min_slab = diag.get("min_scatter_slab_clearance_mm_overall")
+    min_bridge = diag.get("min_streak_bridge_clearance_mm_overall")
+    max_ov = diag.get("max_corridor_scatter_overlap_fraction_overall")
+
+    if (
+        type(n_src) is not int
+        or n_src < 0
+        or n_src > _a218_MAX_ADAPTER_METAL_SOURCES
+        or type(n_tgt) is not int
+        or n_tgt < 1
+        or n_tgt > _MAX_TARGETS
+        or type(n_br) is not int
+        or n_br < 0
+        or type(n_contam_fid) is not int
+        or n_contam_fid < 0
+        or type(max_ov) is not float
+        or not _a218_ISFINITE(max_ov)
+        or not (0.0 <= max_ov <= 1.0)
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    if (not metal_sources_surveyed) and n_src != 0:
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if n_src == 0 and (min_slab is not None or min_bridge is not None or n_br != 0 or max_ov != 0.0):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if min_slab is not None and (type(min_slab) is not float or not _a218_ISFINITE(min_slab)):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if min_bridge is not None and (type(min_bridge) is not float or not _a218_ISFINITE(min_bridge)):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    # Cross-check optional qc object when present.
+    qc_obj = bundle.get("qc")
+    if qc_obj is not None:
+        if type(qc_obj) is not _QC_CLS:
+            return _a218_UNKNOWN_METAL_QC_STATUS
+        try:
+            raw_qc = _VALIDATE_STRICT_DC(qc_obj, _QC_FIELDS, label="qc", expected_type=_QC_CLS)
+        except _a218_PHI_F06_GUARD_ERROR:
+            return _a218_UNKNOWN_METAL_QC_STATUS
+        if (
+            raw_qc.get("status") != diag_status
+            or raw_qc.get("passed") is not (diag_status == "PASS")
+            or raw_qc.get("failure_reasons") != tuple(diag_reasons)
+        ):
+            return _a218_UNKNOWN_METAL_QC_STATUS
+
+    # Independently recompute adapter_reasons & Rule-5 verdict from bundle flags (X-D).
+    expected_adapter_reasons = _a218_compute_adapter_reasons(
+        scan_axis_from_affine=scan_axis_from_affine,
+        scan_axis_calibrated=scan_axis_calibrated,
+        metal_sources_surveyed=metal_sources_surveyed,
+        metal_segmentation_verified=metal_segmentation_verified,
+        target_radii_assumed=target_radii_assumed,
+    )
+    if any(type(r) is not str or r not in _a218_ALLOWED_ADAPTER_REASONS for r in bundle_adapter_reasons):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+    if tuple(bundle_adapter_reasons) != expected_adapter_reasons:
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    if diag_status == "FAIL":
+        expected_status = "FAIL"
+        expected_passed = False
+        expected_failure_reasons = _a218_dedup_reasons(diag_reasons, expected_adapter_reasons)
+    elif len(expected_adapter_reasons) > 0:
+        expected_status = "UNKNOWN"
+        expected_passed = False
+        expected_failure_reasons = _a218_dedup_reasons(diag_reasons, expected_adapter_reasons)
+    else:
+        expected_status = "PASS"
+        expected_passed = True
+        expected_failure_reasons = ()
+
+    if (
+        bundle_upstream_status != diag_status
+        or bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_failure_reasons) != expected_failure_reasons
+    ):
+        return _a218_UNKNOWN_METAL_QC_STATUS
+
+    if expected_status == "UNKNOWN":
+        badge = f"UNKNOWN ({', '.join(expected_adapter_reasons)})" if expected_adapter_reasons else "UNKNOWN"
+    else:
+        badge = expected_status
+
+    line1 = (
+        f"QC vùng bóng nhiễu tán xạ và cầu vệt kim loại CBCT: {badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    slab_txt = "không áp dụng" if min_slab is None else f"{min_slab:.2f} mm"
+    bridge_txt = "không áp dụng" if min_bridge is None else f"{min_bridge:.2f} mm"
+    ov_pct = max_ov * 100.0
+    reasons_suffix = f" · Lý do: {', '.join(expected_failure_reasons)}" if expected_failure_reasons else ""
+    line2 = (
+        f"Nguồn kim loại: {n_src} · "
+        f"Mục tiêu: {n_tgt} · "
+        f"Cầu vệt hoạt động: {n_br} · "
+        f"Mốc nhiễm nhiễu: {n_contam_fid} · "
+        f"Khoảng hở vùng tán xạ nhỏ nhất: {slab_txt} · "
+        f"Khoảng hở cầu vệt nhỏ nhất: {bridge_txt} · "
+        f"Chồng lấn tán xạ lớn nhất: {ov_pct:.1f}%{reasons_suffix}"
+    )
+
+    if scan_axis_from_affine:
+        axis_phrase = f"trục quét và góc mở chùm tia {cone_deg:.1f} độ giả định từ biến đổi tọa độ CBCT"
+    elif not scan_axis_calibrated:
+        axis_phrase = f"trục quét và góc mở chùm tia {cone_deg:.1f} độ chưa xác minh"
+    else:
+        axis_phrase = f"trục quét và góc mở chùm tia {cone_deg:.1f} độ đã xác minh"
+
+    if not metal_sources_surveyed:
+        metal_phrase = "nguồn kim loại chưa khảo sát"
+    elif not metal_segmentation_verified:
+        metal_phrase = "phân đoạn nguồn kim loại chưa xác minh"
+    else:
+        metal_phrase = "nguồn kim loại đã xác minh"
+
+    radius_phrase = (
+        "bán kính hành lang mục tiêu dùng giá trị giả định"
+        if target_radii_assumed
+        else "bán kính hành lang mục tiêu do người dùng cung cấp"
+    )
+    line3_head = "Giả định" if expected_adapter_reasons else "Xác nhận đầu vào"
+    line3 = f"{line3_head}: {axis_phrase}, {metal_phrase}, {radius_phrase} — cần bác sĩ xác nhận."
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a218_UNKNOWN_METAL_QC_STATUS
+        try:
+            _VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a218_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a218_PHI_F06_GUARD_ERROR:
+            return _a218_UNKNOWN_METAL_QC_STATUS
+
+    return "\n".join(lines)
+
