@@ -1156,7 +1156,10 @@ def test_coincident_sites_rejected_even_on_same_side(coords, monkeypatch):
 @pytest.mark.parametrize("coords", [
     tuple((x, 0, 0) for x in (-18, -8, 8, 18)),
     tuple((x, 2*x, 3*x) for x in (-18, -8, 8, 18)),
-    ((-18, 0, 0), (-8, 0, 1), (8, 0, 1), (18, 0, 0)),
+    # Wave19 P1-1: degeneracy is 3D collinearity (frame-independent, SE(3)-invariant).
+    # The former row ((-18,0,0),(-8,0,1),(8,0,1),(18,0,0)) is 3D non-collinear and only
+    # degenerate in the LPS X/Y projection, which flipped PASS->FAIL under rotation.
+    tuple((x, 0, x / 18.0) for x in (-18, -8, 8, 18)),
 ])
 def test_full_arch_requires_nonzero_support_area_and_ap_spread(coords, monkeypatch):
     qc = _full_arch(_all_on_4_sites(coords=coords))

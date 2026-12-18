@@ -350,26 +350,46 @@ def _safe_dist3(a: Tuple[float, float, float], b: Tuple[float, float, float]) ->
 
 
 def _has_support_area(points: Sequence[Tuple[float, float, float]]) -> bool:
-    """Require support in the transverse LPS plane, including A-P (Y) spread.
+    """Require 3D non-collinear support, independent of the LPS frame (Wave19 P1-1).
 
-    Test perpendicular distance from a long baseline, avoiding products of
-    unscaled coordinates. Height alone cannot give a line of supports area.
-    This is a degeneracy check only, not a clinical A-P or cantilever limit.
+    Take the farthest-apart platform pair ``(p_i, p_j)`` as the baseline, with
+    unit direction ``u = (p_j - p_i) / L``. Support has area only if some
+    platform lies off that line by more than ``max(1e-6, 8 * ulp(L))``. Only
+    differences of points and their 3D cross product with ``u`` are used, so the
+    verdict does not change under any rigid motion (rotation + translation) of
+    the arch. The pair is chosen with a deterministic, permutation-invariant
+    tie-break. Each offset is scaled by its largest component before the cross
+    product so ``1e200`` coordinates cannot overflow. This is a degeneracy check
+    only, not a clinical A-P or cantilever limit.
     """
-    if len(points) < 3:
+    n_pts = len(points)
+    if n_pts < 3:
         return False
-    x0, y0, _ = min(points)
-    dx, dy = max(
-        ((x - x0, y - y0) for x, y, _ in points),
-        key=lambda v: (math.hypot(*v), v),
-    )
-    length = math.hypot(dx, dy)
+    best_key = None
+    for i in range(n_pts):
+        for j in range(i + 1, n_pts):
+            lo_pt, hi_pt = sorted((points[i], points[j]))
+            key = (_safe_dist3(lo_pt, hi_pt), lo_pt, hi_pt)
+            if best_key is None or key > best_key:
+                best_key = key
+    length, origin, far = best_key
     if length <= _MIN_COINCIDENT_MM:
         return False
-    ux, uy = dx / length, dy / length
+    ux = (far[0] - origin[0]) / length
+    uy = (far[1] - origin[1]) / length
+    uz = (far[2] - origin[2]) / length
     # At extreme scales, allow for rounding of the unit vector and both products.
     tolerance = max(_MIN_COINCIDENT_MM, 8 * math.ulp(length))
-    return any(abs(ux * (y - y0) - uy * (x - x0)) > tolerance for x, y, _ in points)
+    for x, y, z in points:
+        rx, ry, rz = x - origin[0], y - origin[1], z - origin[2]
+        scale = max(abs(rx), abs(ry), abs(rz))
+        if scale == 0.0:
+            continue
+        rx, ry, rz = rx / scale, ry / scale, rz / scale
+        perp = scale * math.hypot(ry * uz - rz * uy, rz * ux - rx * uz, rx * uy - ry * ux)
+        if perp > tolerance:
+            return True
+    return False
 
 
 def _safe_mean(values: Sequence[float], label: str) -> float:
