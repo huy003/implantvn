@@ -940,18 +940,27 @@ def test_20_ast_hygiene_zero_re_zero_ortho_no_module_numpy_and_standalone_load()
         elif isinstance(node, ast.ImportFrom):
             assert (node.module or "").split(".")[0] != "numpy"
 
-    # Standalone importlib load
-    mod_name = "_standalone_passive_fit_step_206"
-    spec = importlib.util.spec_from_file_location(mod_name, step_path)
+    # Unregistered standalone importlib load (NO sys.modules[...] assignment!)
+    unreg_name = "_unregistered_standalone_passive_fit_step_206"
+    assert unreg_name not in sys.modules
+    spec = importlib.util.spec_from_file_location(unreg_name, step_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    try:
-        spec.loader.exec_module(mod)
-        loaded = mod.load_passive_fit_qc_preset()
-        assert loaded.preset_id == "passive_fit_qc_ivn_v1"
-    finally:
-        sys.modules.pop(mod_name, None)
+    spec.loader.exec_module(mod)
+    assert unreg_name not in sys.modules
+
+    loaded = mod.load_passive_fit_qc_preset()
+    loaded_again = mod.load_passive_fit_qc_preset()
+    assert loaded.preset_id == "passive_fit_qc_ivn_v1"
+    assert loaded == loaded_again
+    assert hash(loaded) == hash(loaded_again)
+    assert "PassiveFitQCPreset(" in repr(loaded)
+    with pytest.raises(AttributeError):
+        loaded.preset_id = "tampered"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del loaded.preset_id  # type: ignore[misc]
+    bundle = mod.evaluate_multi_implant_passive_fit_qc(_parallel_mandible_sites())
+    assert bundle["status"] == "PASS"
 
 
 def test_21_monkeypatch_detection_206_2_and_guard_binding_resilience(

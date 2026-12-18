@@ -463,7 +463,6 @@ __all__ = [
 from collections.abc import Iterable as _a206_Iterable
 from collections.abc import Mapping as _a206_Mapping
 from collections.abc import Sequence as _a206_Sequence
-from dataclasses import dataclass as _a206_dataclass
 import os as _a206_os
 from pathlib import Path as _a206_Path
 import stat as _a206_stat
@@ -579,23 +578,91 @@ __all__.extend(
 )
 
 
-@_a206_dataclass(frozen=True)
 class PassiveFitQCPreset:
-    """Validated chairside preset for Multi-Unit Passive-Fit & MUA Divergence QC."""
+    """Validated immutable chairside preset for Multi-Unit Passive-Fit & MUA Divergence QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    thresholds: _pqc.PassiveFitThresholds
-    allowed_mua_angles_deg: Tuple[float, ...]
-    screw_channel_radius_mm: float
-    default_optimize_mua_angles: bool
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "allowed_mua_angles_deg",
+        "screw_channel_radius_mm",
+        "default_optimize_mua_angles",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _pqc.PassiveFitThresholds,
+        allowed_mua_angles_deg: Tuple[float, ...],
+        screw_channel_radius_mm: float,
+        default_optimize_mua_angles: bool,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "allowed_mua_angles_deg", allowed_mua_angles_deg)
+        object.__setattr__(self, "screw_channel_radius_mm", screw_channel_radius_mm)
+        object.__setattr__(self, "default_optimize_mua_angles", default_optimize_mua_angles)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, _name: str, _value: Any) -> None:
+        raise AttributeError("PassiveFitQCPreset is immutable")
+
+    def __delattr__(self, _name: str) -> None:
+        raise AttributeError("PassiveFitQCPreset is immutable")
+
+    def _a206_as_tuple(self) -> Tuple[Any, ...]:
+        return (
+            self.schema_version,
+            self.preset_id,
+            self.preset_source,
+            self.thresholds,
+            self.allowed_mua_angles_deg,
+            self.screw_channel_radius_mm,
+            self.default_optimize_mua_angles,
+            self.disclaimer_vi,
+            self.frame,
+            self.units,
+            self.evidence_tier,
+            self.review_mode,
+            self.requires_doctor_confirmation,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._a206_as_tuple() == other._a206_as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._a206_as_tuple())
+
+    def __repr__(self) -> str:
+        fields = ", ".join(
+            f"{name}={getattr(self, name)!r}" for name in self.__slots__
+        )
+        return f"PassiveFitQCPreset({fields})"
 
 
 def _a206_clean_zero(value: float) -> float:
