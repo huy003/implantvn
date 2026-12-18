@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "preset_id": "mua_drawpath_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá trục lắp chung và khe hở tua-vít trụ đa đơn vị (MUA) NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định: chiều cao cổ trụ xuyên nướu 2.0 mm, góc trụ danh định 0.0 độ, bán kính bệ phục hình MUA 2.40 mm, bán kính đầu vít 1.20 mm và chiều dài trục tua-vít 15.0 mm là thông số danh mục giả định (khi chưa đo bề dày niêm mạc và chưa xác nhận góc MUA thực tế thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_mua_nominal_angle_deg": 0.0,
+    "assumed_mua_collar_height_mm": 2.0,
+    "mua_platform_radius_mm": 2.4,
+    "prosthetic_screw_head_radius_mm": 1.2,
+    "driver_access_length_mm": 15.0
+  },
+  "parameters": {
+    "max_site_divergence_from_draw_path_deg": 20.0,
+    "max_pairwise_mua_divergence_deg": 40.0,
+    "min_inter_mua_edge_clearance_mm": 1.5,
+    "min_screw_driver_clearance_mm": 1.0,
+    "max_platform_plane_step_mm": 4.0,
+    "min_arch_span_mm": 15.0
+  }
+}
