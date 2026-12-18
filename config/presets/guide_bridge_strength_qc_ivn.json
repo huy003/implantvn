@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "preset_id": "guide_bridge_strength_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định bề dày cầu nối nhựa giữa các ống dẫn và độ võng cánh vươn tự do phía xa của máng hướng dẫn NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); KHÔNG tự bịa cơ tính nhựa in hay chiều dài mũi khoan khi chưa đo; bắt buộc bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_resin_code": "DRAFT_GUIDE_RESIN_UNVERIFIED",
+    "assumed_flexural_modulus_mpa": 2200.0,
+    "assumed_flexural_strength_mpa": 75.0,
+    "assumed_implant_length_mm": 11.5
+  },
+  "parameters": {
+    "min_inter_sleeve_bridge_wall_mm": 1.2,
+    "max_cantilever_wing_span_mm": 12.0,
+    "max_wing_deflection_mm": 0.15,
+    "max_induced_apical_error_mm": 0.50,
+    "max_wing_bending_stress_ratio": 0.35,
+    "min_supporting_teeth_for_free_end": 2
+  }
+}
