@@ -89,6 +89,8 @@ _COS_APERTURE_TURN = math.cos(math.radians(45.0)) - 1.0e-9
 # Roof classification in the tooth frame, independent of QC policy.
 _MAX_ROOF_INCLINATION = math.radians(20.0)
 _MAX_ROOF_TURN = math.radians(6.0)
+# A step whose chord stays steeper than this is a ledge on the facial wall.
+_STEP_WALL_INCLINATION = math.radians(45.0)
 
 _FORBIDDEN_ID_LITERALS: FrozenSet[str] = frozenset(
     {
@@ -1755,22 +1757,75 @@ def _find_aperture_faces(
     # A side exit can reach the incisal roof. Classify the transition at
     # the shared edge, independently of the height of a distant cusp.
     # Climb from a steeper flank onto a roof whenever the shared edge is
-    # coronal to the exit point itself; the bore radius plays no part,
-    # so the walk is continuous in the exit position. The reverse
-    # transition (roof -> flank) is an exposed shoulder.
+    # coronal to the exit point itself (measured where the edge meets, or
+    # comes closest to, the bore); the bore radius plays no part, so the
+    # walk is continuous in the exit position. The reverse transition
+    # (roof -> flank) is an exposed shoulder.
     if coronal_axis_frame is not None:
         heights = V_frame @ coronal_axis_frame
         exit_height = float(p_cap_frame @ coronal_axis_frame)
-        # The near lip is the minimum axial coordinate of the intersection
-        # of the bore cylinder and the exit plane, over all azimuths.
-        rim_start = p_cap_frame[2] - bore_radius_mm * math.hypot(
-            cap_nrm_frame[0], cap_nrm_frame[1]
-        ) / cap_nrm_frame[2]
         roof = (
             (face_normals_frame[:, 2] > 1.0e-6)
             & (face_normals_frame @ coronal_axis_frame >= math.cos(_MAX_ROOF_INCLINATION) - 1.0e-10)
         )
-        pending = deque(fid for fid in table if not roof[fid])
+        cos_ridge = math.cos(_MAX_ROOF_INCLINATION) - 1.0e-10
+        summits: Dict[int, bool] = {}
+
+        def is_summit(start: int) -> bool:
+            # A planar facet bounded on every side by convex folds down
+            # into roof facets is the top of a cap (a frustum plateau):
+            # its rim is the edge of the end table, however shallow the
+            # taper. A facet that also meets a flank (the crown wall) is
+            # part of a wider occlusal surface, so its ridges are anatomy.
+            if start not in summits:
+                patch = {start}
+                stack = [start]
+                closed = True
+                while stack:
+                    i = stack.pop()
+                    for j, a, b in face_adj_edges[i]:
+                        if j in patch:
+                            continue
+                        delta = face_normals_frame[j] - face_normals_frame[i]
+                        if math.hypot(*delta) <= 1.0e-9:
+                            patch.add(j)
+                            stack.append(j)
+                        elif not roof[j] or delta @ _cross3(V_frame[b] - V_frame[a], face_normals_frame[i]) <= 0.0:
+                            closed = False
+                for i in patch:
+                    summits[i] = closed
+            return summits[start]
+
+        def height_near_bore(u: int, v: int) -> float:
+            # Lowest coronal height of the part of edge (u, v) inside the
+            # projected disk; if the edge misses the disk, the height at its
+            # point closest to the axis. Distant proximal corners of a
+            # mesiodistally sloped incisal edge play no part.
+            pu, pv = V_frame[u], V_frame[v]
+            hu, hv = float(heights[u]), float(heights[v])
+            dx, dy = float(pv[0] - pu[0]), float(pv[1] - pu[1])
+            a_q = dx * dx + dy * dy
+            if a_q <= 1.0e-24:
+                return min(hu, hv)
+            b_q = float(pu[0]) * dx + float(pu[1]) * dy
+            rr = bore_radius_mm + radial_tol
+            c_q = float(pu[0]) ** 2 + float(pu[1]) ** 2 - rr * rr
+            disc = b_q * b_q - a_q * c_q
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                t0 = max(0.0, (-b_q - sq) / a_q)
+                t1 = min(1.0, (-b_q + sq) / a_q)
+                if t0 <= t1:
+                    return min(hu + t0 * (hv - hu), hu + t1 * (hv - hu))
+            t_c = min(1.0, max(0.0, -b_q / a_q))
+            return hu + t_c * (hv - hu)
+
+        # Seed from the flanks of the table and from every roof facet
+        # pierced by the bore, so a roof exit crosses a gentle occlusal
+        # ridge exactly as a flank exit does. A roof facet reached only
+        # outside the disk (the rising cusp wall of a fossa) is not a
+        # seed: its cusp tip stays the edge of the table.
+        pending = deque(fid for fid in table if not roof[fid] or fid in opening)
         while pending:
             fid = pending.popleft()
             for nb, u, v in face_adj_edges[fid]:
@@ -1782,7 +1837,19 @@ def _find_aperture_faces(
                 # roof -> flank shoulder. A coplanar pair is one facet: its
                 # diagonal is a triangulation artifact, never a boundary.
                 coplanar = math.hypot(*(face_normals_frame[nb] - face_normals_frame[fid])) <= 1.0e-9
-                if not roof[fid] and min(heights[u], heights[v]) <= exit_height + tol_dist:
+                if not roof[fid] and height_near_bore(u, v) <= exit_height + tol_dist:
+                    continue
+                # A ridge level with or above the exit, turning by no more
+                # than the roof cone, is anatomy. A sharper fold is a cusp
+                # tip (the outer edge of a fossa wall); a fold below the
+                # exit is a shoulder falling away from the opening; the rim
+                # of a summit cap is the table edge.
+                if roof[fid] and not coplanar and (
+                    float(face_normals_frame[fid] @ face_normals_frame[nb]) < cos_ridge
+                    or is_summit(fid)
+                    or is_summit(nb)
+                    or height_near_bore(u, v) < exit_height - tol_dist
+                ):
                     continue
                 segment = [tuple(V_frame[u]), tuple(V_frame[v])]
                 cuts_disk = _min_radial_dist_origin_to_convex_poly_xy(segment) <= bore_radius_mm + radial_tol
@@ -1790,12 +1857,9 @@ def _find_aperture_faces(
                     if fid not in opening:
                         continue
                 else:
-                    # A roof can continue past the disk on its forward
-                    # side. Keep the boundary where an uncut facet turns
-                    # back into the channel, and never bridge to another
-                    # piece of the disk via the exterior of the aperture.
-                    if roof[fid] and not coplanar and min(V_frame[u, 2], V_frame[v, 2]) <= rim_start + tol_dist:
-                        continue
+                    # A roof can continue past the disk. Never bridge to
+                    # another piece of the disk via the exterior of the
+                    # aperture.
                     if _min_radial_dist_origin_to_convex_poly_xy(tri_all[nb].tolist()) < bore_radius_mm - radial_tol:
                         continue
                 seams[fid].add(nb)
@@ -2104,10 +2168,13 @@ def _compute_facial_incisal_margin_mm(
     straddle = np.flatnonzero((np.min(tri_m, axis=1) <= m_exit + tol_m) & (np.max(tri_m, axis=1) >= m_exit - tol_m))
     # The coronal-facing part of the section retains local cusps and
     # fossae. A convex hull would replace them with a single chord.
-    straddle = straddle[face_normals_lps[straddle] @ c_hat > 0.0]
+    # The whole section (including the cervical margin) fixes the base.
+    coronal = set(straddle[face_normals_lps[straddle] @ c_hat > 0.0].tolist())
 
     all_slice_pts: List[Tuple[float, float]] = []
+    c_base = math.inf
     for fid in straddle.tolist():
+        face_pts: List[Tuple[float, float]] = []
         idxs = (int(F_w[fid, 0]), int(F_w[fid, 1]), int(F_w[fid, 2]))
         for e0, e1 in ((0, 1), (1, 2), (2, 0)):
             ia, ib = idxs[e0], idxs[e1]
@@ -2118,14 +2185,18 @@ def _compute_facial_incisal_margin_mm(
             da = ma - m_exit
             db = mb - m_exit
             if abs(da) <= tol_m and abs(db) <= tol_m:
-                all_slice_pts.append((float(f_coords[ia]), float(c_coords[ia])))
-                all_slice_pts.append((float(f_coords[ib]), float(c_coords[ib])))
+                face_pts.append((float(f_coords[ia]), float(c_coords[ia])))
+                face_pts.append((float(f_coords[ib]), float(c_coords[ib])))
             elif (da <= 0.0 <= db) or (db <= 0.0 <= da):
                 denom = mb - ma
                 t = 0.0 if abs(denom) <= 1.0e-24 * m_scale else max(0.0, min(1.0, (m_exit - ma) / denom))
                 fp = float(f_coords[ia]) + t * (float(f_coords[ib]) - float(f_coords[ia]))
                 cp = float(c_coords[ia]) + t * (float(c_coords[ib]) - float(c_coords[ia]))
-                all_slice_pts.append((fp, cp))
+                face_pts.append((fp, cp))
+        for _, cp in face_pts:
+            c_base = min(c_base, cp)
+        if fid in coronal:
+            all_slice_pts.extend(face_pts)
 
     if not all_slice_pts:
         return 0.0
@@ -2153,31 +2224,47 @@ def _compute_facial_incisal_margin_mm(
     # Ascend the facial wall to the first local crest. A shallow bevel
     # turning abruptly into a flatter roof still belongs to the wall.
     # On a gradual vault use the first tangent within the roof bound.
-    # A shallow segment followed by a steep ascent is a step: either a
-    # cervical collar / bulge below the facial wall, or the occlusal table
-    # below a taller opposite cusp. The bore exit decides: the step is
-    # passed while the top of the steep run is not palatal to the exit,
-    # so the crest found is never on the far side of the opening.
-    f_exit = float(np.dot(p_exit_rel, facial_normal_hat))
+    # A shallow run (any number of segments: a collar, a curved bulge,
+    # a groove) followed by a steep ascent is a step. The tooth alone
+    # classifies it, never the bore exit. The step belongs to the facial
+    # wall, and is climbed, if it lies in the lower half of the wall it
+    # leads to (a cervical feature) or if the wall stays steeper than
+    # 45 degrees across it (a narrow ledge). Otherwise it is the occlusal
+    # table or fossa below an opposite cusp, and the crest stays before
+    # it.
     slopes = [math.atan2(v - y, x - u) for (x, y), (u, v) in zip(roof, roof[1:])]
     steep = _MAX_ROOF_INCLINATION + 1.0e-10
+    n_seg = len(slopes)
     crest = 0
-    for i, inclination in enumerate(slopes):
-        if inclination <= steep:
-            # A single sloped table may end directly at the opposite
-            # wall. Only a flatter roof segment can identify a bevel.
-            following = slopes[i + 1] if i + 1 < len(slopes) else inclination
-            if following > steep:
-                top = i + 1
-                while top < len(slopes) and slopes[top] > steep:
-                    top += 1
-                if roof[top][0] >= f_exit - tol:
-                    crest += 1
-                    continue
-                break
-            if following < -_MAX_ROOF_INCLINATION or inclination - max(0.0, following) <= _MAX_ROOF_TURN + 1.0e-10:
-                break
-        crest += 1
+    i = 0
+    while i < n_seg:
+        inclination = slopes[i]
+        if inclination > steep:
+            crest = i = i + 1
+            continue
+        run_end = i
+        while run_end < n_seg and slopes[run_end] <= steep:
+            run_end += 1
+        if run_end < n_seg:
+            top = run_end
+            while top < n_seg and slopes[top] > steep:
+                top += 1
+            step = max(c for _, c in roof[i:run_end + 1])
+            f_top, c_top = roof[top]
+            chord = math.atan2(c_top - roof[i][1], roof[i][0] - f_top)
+            if step - c_base < c_top - step or chord > _STEP_WALL_INCLINATION:
+                crest = i = top
+                continue
+        # A single sloped table may end directly at the opposite
+        # wall. Only a flatter roof segment can identify a bevel.
+        following = slopes[i + 1] if i + 1 < n_seg else inclination
+        if (
+            following > steep
+            or following < -_MAX_ROOF_INCLINATION
+            or inclination - max(0.0, following) <= _MAX_ROOF_TURN + 1.0e-10
+        ):
+            break
+        crest = i = i + 1
     f_fi, c_fi = roof[crest]
 
     p_fi_rel = m_exit * m_hat + f_fi * facial_normal_hat + c_fi * c_hat

@@ -2844,3 +2844,126 @@ def test_39b_collar_rule_never_climbs_a_taller_opposite_cusp(asc_pose) -> None:
         qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds,
                        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
         assert qc.facial_incisal_margin_mm == pytest.approx(3.0 - platform_y, abs=1e-11, rel=0), platform_y
+
+
+# AUDIT_V2132R6 — roof-exit ridges, sloped incisal seams and exit-independent facial crest
+_RIDGE_KW = dict(half_x=4.0, pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, is_esthetic_zone=False)
+
+
+@pytest.mark.parametrize("profile", [
+    *(pytest.param([(-4., 0.), (4., 0.), (4., 6. - 3.8 * math.tan(math.radians(t))), (0.2, 6.), (-4., 6.)],
+                   id=f"ridge-{t}deg") for t in (0.5, 2.0, 5.0, 9.5, 15.0)),
+    pytest.param([(-4., 0.), (4., 0.), (4., 5.6675), (0.2, 6.), (-4., 5.6325)], id="gable-in-disk"),
+    pytest.param([(-4., 0.), (4., 0.), (4., 5.755), (1.2, 6.), (-4., 5.545)], id="gable-past-rim"),
+    pytest.param([(-4., 0.), (4., 0.), (4., 6. - 2.8 * math.tan(math.radians(5.))), (1.2, 6.), (-4., 6.)],
+                 id="flat-ridge-past-rim"),
+])
+def test_40_roof_exit_crosses_gentle_occlusal_ridge(asc_pose, profile) -> None:
+    # The bore exits a roof facet. A gentle ridge (inside the disk or past
+    # the rim, level with or above the exit) is anatomy: the wall is the
+    # 3.2 mm crown side, never the 0.0 / 0.4 mm ridge.
+    qc = _posed_qc(asc_pose, profile, **_RIDGE_KW)
+    assert qc.min_wall_thickness_mm == pytest.approx(3.2, abs=1e-11, rel=0)
+    assert qc.status == "PASS" and qc.failure_reasons == ()
+
+
+def test_40b_roof_ridge_never_hides_fossa_cusp_or_shoulder(asc_pose) -> None:
+    # Planar 19.2° fossa wall to a cusp tip 0.15 mm past the rim, then an 8°
+    # descent: the 27° fold is a cusp tip, not a ridge (P0-1 stays closed).
+    kw = dict(half_x=4.0, pivot_offset_coronal_mm=1.0, is_esthetic_zone=False)
+    for profile in (
+        [(-4., 0.), (4., 0.), (4., 6.), (1.15, 6.40), (0., 6.), (-1.5, 6.7), (-4., 6.7)],
+        [(-4., 0.), (4., 0.), (4., 6.), (1.15, 6.40), (0., 6.), (-1.15, 6.40), (-4., 6.)],
+    ):
+        qc = _posed_qc(asc_pose, profile, **kw)
+        assert qc.min_wall_thickness_mm == pytest.approx(0.15, abs=1e-11, rel=0)
+        assert qc.status == "FAIL" and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+    # The same cusp opening onto a level table is the crater rim of a thick crown.
+    qc = _posed_qc(asc_pose, [(-4., 0.), (4., 0.), (4., 6.40), (1.15, 6.40), (0., 6.), (-1.5, 6.7), (-4., 6.7)], **kw)
+    assert qc.min_wall_thickness_mm == pytest.approx(3.0, abs=1e-11, rel=0) and qc.status == "PASS"
+    # A frustum plateau swallowed by the bore keeps its taper as the wall.
+    rotation, shift = asc_pose
+    site = _default_site_spec(
+        platform_lps=tuple(shift.tolist()), implant_axis_lps=tuple(rotation[:, 2].tolist()),
+        facial_normal_lps=tuple(rotation[:, 1].tolist()), pivot_offset_coronal_mm=1.0, is_esthetic_zone=False,
+    )
+    vertices, faces = _make_tapered_frustum_mesh(z_mid=9.20, r_top=0.5)
+    qc = evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+    assert qc.min_wall_thickness_mm == 0.0 and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+
+def _tilted_incisal_qc(asc_pose, half_x, z_tilt, platform_y):
+    rotation, shift = asc_pose
+    profile = [(-3., 0.), (3.5, 0.), (3.5, 3.), (3.5, 6.), (-0.3, 6.), (-3., 3.)]
+    vertices, faces = _make_extruded_sagittal_mesh(profile, half_x=half_x)
+    coronal = vertices[:, 2] > 1.0
+    vertices[coronal, 2] += z_tilt * vertices[coronal, 0] / 4.0
+    site = _default_site_spec(
+        platform_lps=tuple((shift + platform_y * rotation[:, 1]).tolist()),
+        implant_axis_lps=tuple(rotation[:, 2].tolist()), facial_normal_lps=tuple(rotation[:, 1].tolist()),
+        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8, asc_angle_deg=15.0,
+    )
+    return evaluate_asc_emergence_qc(site, vertices @ rotation.T + shift, faces, thresholds=_default_thresholds())
+
+
+@pytest.mark.parametrize("half_x", [3.5, 4.0])
+def test_41_flank_to_roof_seam_is_judged_at_the_bore_not_proximal_corners(asc_pose, half_x) -> None:
+    # Mesiodistal tilt z += t x / 4 of the incisal edge: at x = ±4 a corner dips
+    # below the exit (5.56) but across the disk the edge stays near z = 6.
+    # The limit is the tilted palatal shoulder: |a| / sqrt(1 + b^2) - R with
+    # a = 3.456 cos15° - 2 sin15°, b = t sin15° / 4.
+    angle = math.radians(15.0)
+    a = 3.456 * math.cos(angle) - 2.0 * math.sin(angle)
+    for z_tilt in (-0.8, -0.5, -0.3, 0.5):
+        qc = _tilted_incisal_qc(asc_pose, half_x, z_tilt, 0.456)
+        expected = a / math.sqrt(1.0 + (z_tilt * math.sin(angle) / 4.0) ** 2) - 0.8
+        assert qc.min_wall_thickness_mm == pytest.approx(expected, abs=1e-11, rel=0), z_tilt
+        assert qc.status == "PASS" and qc.failure_reasons == ()
+    # Past py* = 1.039746 the exit is on the roof: roof -> flank stays fail-closed.
+    for z_tilt in (-0.5, 0.0, 0.5):
+        qc = _tilted_incisal_qc(asc_pose, half_x, z_tilt, 1.05)
+        assert qc.min_wall_thickness_mm == 0.0 and qc.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+
+@pytest.mark.parametrize("profile", [
+    pytest.param([(-3.5, 0.), (3.5, 0.), (4.0, 1.2), (3.85, 1.23), (3.7, 1.25), (3.5, 5.2), (-3.5, 5.2)],
+                 id="2-segment-bulge"),
+    pytest.param([(-3.5, 0.), (3.5, 0.), (4.0, 1.2), (3.92, 1.22), (3.82, 1.25), (3.70, 1.30), (3.58, 1.38),
+                  (3.5, 5.2), (-3.5, 5.2)], id="5-point-arc"),
+    pytest.param([(-3.5, 0.), (3.5, 0.), (4.0, 1.2), (3.85, 1.15), (3.7, 1.20), (3.5, 5.2), (-3.5, 5.2)],
+                 id="2-segment-groove"),
+    pytest.param([(-3.5, 0.), (3.8, 0.), (3.8, 3.0), (3.6, 3.05), (3.5, 5.2), (1.5, 5.2), (-3.5, 6.)],
+                 id="mid-wall-ledge"),
+])
+def test_42_facial_crest_climbs_multisegment_cervical_features(asc_pose, profile) -> None:
+    kw = dict(pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
+    for platform_y, max_cos, expected in ((2.4, 0.1, 0.60), (1.2, 0.2, 1.80), (0.0, 0.2, 3.00)):
+        thresholds = _default_thresholds(
+            min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=max_cos,
+        )
+        qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds, **kw)
+        assert qc.exit_facial_cos < max_cos
+        # True crest (3.5, 5.2) atop the facial wall, never the bulge/groove/ledge.
+        assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
+        assert qc.status == ("FAIL" if expected < 2.0 else "PASS")
+
+
+def test_43_facial_crest_is_independent_of_the_exit_position(asc_pose) -> None:
+    thresholds = _default_thresholds(
+        min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1,
+    )
+    kw = dict(thresholds=thresholds, pivot_offset_coronal_mm=1.0, is_esthetic_zone=True)
+    # Two-cusp premolar: the crest is the buccal cusp (3.5, 5.2) for every
+    # exit, never the taller palatal cusp (1.0, 6.0); margin 3.0 - py.
+    premolar = [(-3.5, 0.), (3.5, 0.), (3.5, 5.2), (2.0, 4.9), (1.0, 6.0), (-3.5, 6.0)]
+    for platform_y in (2.4, 1.05, 1.0, 0.95, 0.0, -1.0):
+        qc = _posed_qc(asc_pose, premolar, platform_y=platform_y, screw_channel_radius_mm=0.5, **kw)
+        assert qc.facial_incisal_margin_mm == pytest.approx(3.0 - platform_y, abs=1e-11, rel=0), platform_y
+    assert qc.status == "PASS" and qc.failure_reasons == ()
+    # Tapered facial wall over a cervical collar: crest (3.0, 5.2), monotone.
+    tapered = [(-3.5, 0.), (3.8, 0.), (3.8, 1.0), (3.6, 1.05), (3.0, 5.2), (1.0, 5.2), (-3.5, 6.0)]
+    for platform_y in (2.0, 2.5, 2.95, 3.05):
+        qc = _posed_qc(asc_pose, tapered, platform_y=platform_y, screw_channel_radius_mm=0.3, **kw)
+        expected = max(0.0, 3.0 - platform_y - 0.3)
+        assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
+        assert qc.status == "FAIL"
