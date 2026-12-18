@@ -268,6 +268,23 @@ class HuggingContext:
     checked_by_builder: bool = False
 
 
+def _iso_self_intersection_count(vertices_lps: np.ndarray, faces: np.ndarray) -> int:
+    """Self-intersecting face pairs of an iso-surface, measured on the float32 STL coordinates.
+
+    Đo trên đúng tọa độ sẽ GHI: STL là float32, hai tấm chạm nhau trong ~1e-5 mm bị làm tròn thành
+    cắt nhau (đo ca thật: 2 cặp chỉ hiện ở file STL). Wave19-Geom P2-1: dùng CÙNG vị từ với cổng cuối
+    (``insertion.check_prepared_surface`` -> ``mesh_ops._brush_intersection_count``, tức
+    ``self_intersections(..., check_patch=True)`` + lọc dấu chính xác), nên chồng đồng phẳng có diện tích
+    dương (tấm kép) cũng bị đếm, trước đây ``check_patch=False`` bỏ qua. ``cops`` KHÔNG cộng vào: ở chế độ
+    ``check_patch=True`` nó đếm mọi cặp đồng phẳng (kể cả hàng xóm phẳng sạch), còn chồng lấn thật đã nằm
+    trong số cặp cắt.
+    """
+    from ivn.mesh_ops import _brush_intersection_count
+
+    rounded = np.asarray(vertices_lps, dtype=np.float64).astype(np.float32).astype(np.float64)
+    return int(_brush_intersection_count(rounded, np.asarray(faces)))
+
+
 def _mesh_sha256(vertices: np.ndarray, faces: np.ndarray) -> str:
     """Cryptographic digest binding exact float64 vertices and int64 faces."""
     v_c = np.ascontiguousarray(vertices, dtype=np.float64)
@@ -1688,11 +1705,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     vi, fi = iso_res.vertices, iso_res.faces
     # tự cắt: hai tấm bề mặt gần chạm nhau (khe/nêm dưới một ô lưới) làm iso-surface cắt chính nó dù đóng kín/đa tạp. Kiểm NGAY (mẫu hẹp, rẻ); nếu có và backend tự
     # động thì thử lại bằng marching tets (không có ca mơ hồ của marching cubes) trên CÙNG trường; còn tự cắt -> từ chối (không xuất mesh tự cắt).
-    from ivn.mesh_selfint import self_intersections
-
     def _n_self_int(vv: np.ndarray, ff: np.ndarray) -> int:
-        # đo trên đúng tọa độ sẽ GHI: STL là float32, hai tấm chạm nhau trong ~1e-5 mm bị làm tròn thành cắt nhau (đo ca thật: 2 cặp chỉ hiện ở file STL)
-        return int(self_intersections((vv @ R + org).astype(np.float32).astype(np.float64), ff)[0])
+        return _iso_self_intersection_count(vv @ R + org, ff)
 
     si_iso = _n_self_int(vi, fi)
     iso_si_info: Dict[str, Any] = {"method": iso_res.method, "self_intersections": si_iso}

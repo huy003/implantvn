@@ -710,37 +710,120 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 # vertex/edge and misses the overlap (AUDIT-V208R probes; ratio <= 0.34 on
 # rotated folds vs >= 1e9 for 5e-5 mm off-plane tips). Tips within this many
 # first-order one-ulp sensitivities count as coplanar for the 2D overlap test.
+# Wave19-Geom P1-1: the same rounding also lifts a coplanar overlap between
+# faces that share NO vertex (zero-thickness double sheet / face-to-face
+# self-contact) off exact coplanarity, so the fallback covers shared == 0 too.
 _SHARED_COPLANAR_ULPS = 4.0
 
 
-def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
-    """Shared-simplex pairs whose non-shared tips lie within input precision of the other face plane.
+def _exact_tip_near_plane(tri: np.ndarray, tip: np.ndarray, ulp: float) -> bool:
+    """Exact-rational ``|det| <= _SHARED_COPLANAR_ULPS * sens`` for one tip (no rounding at all).
 
-    Only selects pairs for the strict positive-area 2D overlap test; it never
-    reports a hit by itself, so a clean flat fan or flat edge neighbour stays clean.
+    ``det = (e1 x e2) . rel`` and ``sens = (|n|_1 + |e2 x rel|_1 + |rel x e1|_1) * ulp`` are
+    evaluated over ``Fraction`` of the exact float coordinates. A zero exact normal has no plane
+    (returns False), same as the float fast path.
+    """
+    from fractions import Fraction
+
+    a = [Fraction(float(x)) for x in tri[0]]
+    e1 = [Fraction(float(x)) - a[i] for i, x in enumerate(tri[1])]
+    e2 = [Fraction(float(x)) - a[i] for i, x in enumerate(tri[2])]
+    rel = [Fraction(float(x)) - a[i] for i, x in enumerate(tip)]
+
+    def cross(u, w):
+        return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+
+    n = cross(e1, e2)
+    if not any(n):
+        return False
+    det = n[0] * rel[0] + n[1] * rel[1] + n[2] * rel[2]
+    sens = (sum(abs(x) for x in n) + sum(abs(x) for x in cross(e2, rel))
+            + sum(abs(x) for x in cross(rel, e1))) * Fraction(float(ulp))
+    return abs(det) <= Fraction(_SHARED_COPLANAR_ULPS) * sens
+
+
+def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
+    """Pairs whose non-shared tips lie within input precision of the other face plane.
+
+    Covers both shared-simplex folds (shared vertex/edge) and disjoint-vertex
+    pairs (every one of the six tips must be near the other plane). Only selects
+    pairs for the strict positive-area 2D overlap test; it never reports a hit by
+    itself, so a clean flat fan, flat edge neighbour or separated sheet stays clean.
+    Tips are tested one at a time on the shrinking survivor set (same verdict as
+    testing all six, but most broad-phase pairs are rejected by the first tip).
+
+    Wave19-Geom R2 (P1-1): ``n`` and ``det`` are float64 expressions that cancel
+    catastrophically on rotated slivers (error ~ eps*L^3 vs a 1-ulp sensitivity
+    ~ ulp*L*h). Like ``_tri_tri``/``_coplanar_overlap`` the verdict is filtered:
+    a rigorous float error bound decides clear accept/reject vectorised, and only
+    pairs inside the uncertain band (or with an uncertain normal) are re-decided
+    with exact ``Fraction`` arithmetic - ~0 pairs on ordinary meshes.
     """
     m = len(t1)
+    near = np.zeros(m, dtype=bool)
     if m == 0:
-        return np.zeros(0, dtype=bool)
+        return near
+    eps64 = float(np.finfo(np.float64).eps)
+    tiny64 = float(np.finfo(np.float64).tiny)
     match = fa[:, :, None] == fb[:, None, :]
     shared_a = match.any(axis=2)
     shared_b = match.any(axis=1)
     with np.errstate(over="ignore", invalid="ignore"):
         scale = np.maximum(np.abs(t1).max(axis=(1, 2)), np.abs(t2).max(axis=(1, 2)))
-        ulp = np.spacing(scale)
-        near = np.isfinite(scale)
-        for tri, other, other_shared in ((t1, t2, shared_b), (t2, t1, shared_a)):
+        idx = np.flatnonzero(np.isfinite(scale))
+        for side in (0, 1):
+            if not idx.size:
+                break
+            tri_all, other_all, osh_all = (t1, t2, shared_b) if side == 0 else (t2, t1, shared_a)
+            tri = tri_all[idx]
             e1 = tri[:, 1] - tri[:, 0]
             e2 = tri[:, 2] - tri[:, 0]
             n = np.cross(e1, e2)
             n_l1 = np.abs(n).sum(axis=1)
-            near &= n_l1 > 0.0
+            e1m = np.abs(e1).max(axis=1)
+            e2m = np.abs(e2).max(axis=1)
+            n_bnd = 16.0 * eps64 * e1m * e2m + 16.0 * tiny64
+            # exactly degenerate (an edge is exactly zero) -> exact normal is zero -> no plane
+            keep = (e1m > 0.0) & (e2m > 0.0)
+            # float normal not distinguishable from rounding noise (or non-finite): exact decides
+            n_unc = ~(n_l1 > 3.0 * n_bnd) | ~np.isfinite(n_l1) | ~np.isfinite(n_bnd)
+            ulp_all = np.spacing(scale[idx])
             for k in range(3):
-                rel = other[:, k] - tri[:, 0]
-                det = np.einsum("ij,ij->i", n, rel)
-                sens = (n_l1 + np.abs(np.cross(e2, rel)).sum(axis=1) + np.abs(np.cross(rel, e1)).sum(axis=1)) * ulp
-                tip_ok = np.isfinite(det) & np.isfinite(sens) & (np.abs(det) <= _SHARED_COPLANAR_ULPS * sens)
-                near &= other_shared[:, k] | tip_ok
+                sub = np.flatnonzero(keep)
+                if not sub.size:
+                    break
+                rows = idx[sub]
+                osh = osh_all[rows, k]
+                chk = sub[~osh]
+                if not chk.size:
+                    continue
+                rows = idx[chk]
+                t0 = tri[chk, 0]
+                rel = other_all[rows, k] - t0
+                nn = n[chk]
+                det = np.einsum("ij,ij->i", nn, rel)
+                c2 = np.cross(e2[chk], rel)
+                c3 = np.cross(rel, e1[chk])
+                ulp = ulp_all[chk]
+                sens = (n_l1[chk] + np.abs(c2).sum(axis=1) + np.abs(c3).sum(axis=1)) * ulp
+                wm = np.abs(rel).max(axis=1)
+                um, vm = e1m[chk], e2m[chk]
+                det_err = 64.0 * eps64 * (um * vm) * wm + 16.0 * tiny64 * np.maximum(wm, 1.0)
+                c2_bnd = 16.0 * eps64 * vm * wm + 16.0 * tiny64
+                c3_bnd = 16.0 * eps64 * wm * um + 16.0 * tiny64
+                sens_err = (3.0 * (n_bnd[chk] + c2_bnd + c3_bnd)) * ulp + 8.0 * eps64 * sens + 16.0 * tiny64
+                ad = np.abs(det)
+                lim_hi = _SHARED_COPLANAR_ULPS * (sens + sens_err)
+                lim_lo = _SHARED_COPLANAR_ULPS * (sens - sens_err)
+                finite = np.isfinite(det) & np.isfinite(sens) & np.isfinite(det_err) & np.isfinite(sens_err)
+                clear_rej = finite & ~n_unc[chk] & (ad - det_err > lim_hi)
+                clear_acc = finite & ~n_unc[chk] & (ad + det_err <= lim_lo)
+                tip_ok = clear_acc.copy()
+                for j in np.flatnonzero(~clear_rej & ~clear_acc).tolist():
+                    tip_ok[j] = _exact_tip_near_plane(tri[chk[j]], other_all[rows[j], k], float(ulp[j]))
+                keep[chk[~tip_ok]] = False
+            idx = idx[keep]
+        near[idx] = True
     return near
 
 
@@ -808,8 +891,10 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
             h &= shared < 2  # planes intersect only on the shared edge
             if c.any():
                 h[c] = _coplanar_overlap(tri[pp[c, 0]], tri[pp[c, 1]])
-            # Fail closed on folds that rigid rounding lifted off exact coplanarity.
-            cand = np.flatnonzero((shared >= 1) & (shared < 3) & ~h & ~c)
+            # Fail closed on coplanar overlaps that rigid rounding lifted off exact
+            # coplanarity: shared-simplex folds (shared 1..2) AND disjoint-vertex
+            # double sheets / face-to-face contact (shared == 0, Wave19-Geom P1-1).
+            cand = np.flatnonzero((shared < 3) & ~h & ~c)
             if cand.size:
                 near = _near_coplanar_shared(tri[pp[cand, 0]], tri[pp[cand, 1]], fa[cand], fb[cand])
                 sel = cand[near]

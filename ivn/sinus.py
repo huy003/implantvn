@@ -1890,6 +1890,11 @@ def implant_sinus_protrusion_mm(
        ``None`` (``rbh_status == 'UNKNOWN'``), returns ``None`` whenever the ray has no certified
        8-corner bone interval (e.g. 1-slice thick anisotropic CBCT bone) or whenever ``length_mm``
        reaches beyond the certified bony floor interval into the uncertified floor boundary cell.
+    3. **Certified RBH uses the K11 lower-bound floor (Wave19-Geom):** when
+       ``rbh_lower_bound_mm`` is set, the apex is measured against
+       ``min(t_floor_display, t_floor_lower_bound)`` along ``axis_lps`` (conservative, never
+       smaller than the display-floor value); a missing ``sinus_floor_lower_bound_point_lps``
+       returns ``None``.
     """
     platform_tuple = _validate_vec3(platform_lps, "platform_lps")
     axis_tuple, axis_unit = _validate_unit_vector(axis_lps, "axis_lps")
@@ -1992,6 +1997,34 @@ def implant_sinus_protrusion_mm(
         t_floor_cert = float(np.dot(cert_floor_vec - platform_vec, axis_unit))
         if length <= t_floor and length > (t_floor_cert - d_apex_perp - 1e-9):
             return None
+    elif (
+        rbh_result.rbh_lower_bound_mm is not None
+        or rbh_result.provenance.get("rbh_status") == RBH_STATUS_CERTIFIED
+    ):
+        # Wave19-Geom R2 (P3-1): a hand-built result claiming CERTIFIED with no lower bound is
+        # contradictory, and a NaN/inf/bool lower bound is not a bound: fail closed (None) instead
+        # of falling back to the display floor.
+        if rbh_result.rbh_lower_bound_mm is None:
+            return None
+        try:
+            _validate_finite_float(rbh_result.rbh_lower_bound_mm, "rbh_result.rbh_lower_bound_mm")
+        except SinusError:
+            return None
+        # Wave19-Geom (Audit part 2, P2-1): the certified path must not measure against the
+        # DISPLAY floor (``rbh_mm`` may exceed the true height by ~one voxel step). Use the K11
+        # proven floor on the measurement ray: protrusion = L - min(t_floor, t_floor_cert).
+        # Missing / invalid lower-bound point -> fail closed (None), never a false-safe 0.0.
+        lb_floor_raw = rbh_result.sinus_floor_lower_bound_point_lps
+        if lb_floor_raw is None:
+            return None
+        lb_floor_vec = np.array(
+            _validate_vec3(lb_floor_raw, "rbh_result.sinus_floor_lower_bound_point_lps"),
+            dtype=np.float64,
+        )
+        t_floor_lb = float(np.dot(lb_floor_vec - platform_vec, axis_unit))
+        if not math.isfinite(t_floor_lb):
+            return None
+        t_floor = min(t_floor, t_floor_lb)
 
     protrusion = float(max(0.0, length - t_floor))
     if not math.isfinite(protrusion):
