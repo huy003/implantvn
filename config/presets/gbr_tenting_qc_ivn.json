@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "preset_id": "gbr_tenting_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá độ lưu xương vít chống sập màng (GBR tenting), khoảng nâng vòm màng và che phủ khuyết hổng xương NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định vít dài 8.0 mm, bán kính thân 0.75 mm, bán kính mũ 1.75 mm, độ nhô mục tiêu 2.50 mm và bề dày ghép yêu cầu 2.00 mm (khi chưa khai báo đủ kích thước vít thực tế, điểm khuyết hổng và cấu trúc giải phẫu lân cận thì không thể đạt PASS); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_screw_total_length_mm": 8.0,
+    "assumed_screw_shaft_radius_mm": 0.75,
+    "assumed_screw_head_radius_mm": 1.75,
+    "assumed_target_tenting_standoff_mm": 2.5,
+    "assumed_required_graft_thickness_mm": 2.0
+  },
+  "parameters": {
+    "min_tenting_screws": 2,
+    "min_intraosseous_purchase_mm": 3.5,
+    "max_apical_overpenetration_mm": 0.25,
+    "min_tenting_dome_height_mm": 1.5,
+    "max_tenting_dome_height_mm": 4.5,
+    "min_obstacle_clearance_mm": 1.0,
+    "min_inter_screw_clearance_mm": 2.0,
+    "max_inter_screw_span_mm": 10.0
+  }
+}
