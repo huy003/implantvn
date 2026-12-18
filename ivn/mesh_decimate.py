@@ -200,6 +200,11 @@ def decimate_quadric(
             or not np.isfinite(before.signed_volume) or before.signed_volume == 0):
         raise MeshDecimateError("Decimate input: expected a closed oriented manifold")
     nv, nf0 = v.shape[0], f.shape[0]
+    # Exact world coordinates for vertices never moved off an original/endpoint position. The recentered
+    # working copy ``v`` rounds ``v_world - c_shift + c_shift`` by up to 1 ULP, which would break the
+    # bit-for-bit preservation of protected/unmoved vertices; those keep their original bits instead.
+    v_world_cur = v_world.copy()
+    exact_world = np.ones(nv, dtype=bool)
     e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     prot = np.zeros(nv, dtype=bool)
     if protected_vertices is not None:
@@ -367,6 +372,13 @@ def decimate_quadric(
         if not ok:
             continue
         # co b -> a
+        if np.array_equal(pos, v[a]) and exact_world[a]:
+            pass  # a keeps its exact world bits
+        elif np.array_equal(pos, v[b]) and exact_world[b]:
+            v_world_cur[a] = v_world_cur[b]
+            exact_world[a] = True
+        else:
+            exact_world[a] = False
         v[a] = pos
         vl[a] = pp
         Q[a] = Q[a] + Q[b]
@@ -407,7 +419,7 @@ def decimate_quadric(
             or after.n_components != before.n_components or not np.isfinite(after.signed_volume)
             or before.signed_volume * after.signed_volume <= 0):
         raise MeshDecimateError("Decimate output: invalid topology or volume")
-    out_vertices = v[used] + c_shift
+    out_vertices = np.where(exact_world[used, None], v_world_cur[used], v[used] + c_shift)
     if not bool(np.all(np.isfinite(out_vertices))):
         raise MeshDecimateError("Decimate output: non-finite restored vertices")
     return DecimateResult(
