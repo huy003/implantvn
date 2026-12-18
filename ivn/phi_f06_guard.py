@@ -339,8 +339,11 @@ _PSEUDONYMOUS_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _PSEUDONYMOUS_ID_NO_DOT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 # Clinician title prefix allowed ONLY in explicit reviewer/clinician actor fields.
+# Dot-joined academic title chains ("PGS.TS. ", "TS.BS. ") are accepted only between known titles; the
+# last title must still be followed by whitespace before the name ("BS.Nguyễn ..." stays unmatched).
+_CLINICIAN_TITLE_TOKEN = r"(?:BS(?:CKI{1,2})?|TS|PGS|GS|ThS|Dr)"
 _CLINICIAN_TITLE_PREFIX_RE = re.compile(
-    r"\A(?:(?:BS(?:CKI{1,2})?\.?|TS\.?|PGS\.?|GS\.?|ThS\.?|Dr\.?)\s+)+\S",
+    r"\A(?:(?:" + _CLINICIAN_TITLE_TOKEN + r"\.)*" + _CLINICIAN_TITLE_TOKEN + r"\.?\s+)+\S",
     re.IGNORECASE,
 )
 
@@ -397,6 +400,11 @@ _VN_NON_SURNAME_ACCENTED: FrozenSet[str] = frozenset(
         "vỏ", "đảo", "tầng", "hạ",
     }
 )
+# Progressive verb "đang" (bare "a" + "đ"): diacritics differ from surname "Đặng"/"Đằng" and from unaccented "Dang".
+# Exempt ONLY as the first token of a pure-space, non-TitleCase 3-token span, spelled "đang"/"Đang" (never "ĐANG"),
+# and never when both following tokens are capitalized (e.g. "đang Văn Minh" stays rejected).
+_VN_PROGRESSIVE_DANG: FrozenSet[str] = frozenset({"đang"})
+_VN_PROGRESSIVE_DANG_FOLDED: FrozenSet[str] = frozenset({"dang", "Dang"})
 _VN_NON_MIDDLE_ACCENTED: FrozenSet[str] = frozenset({"đỉnh"})
 _VN_NON_GIVEN_ACCENTED: FrozenSet[str] = frozenset({"tệp"})
 _VN_TECH_SPACE_TRIPLE_EXEMPT: FrozenSet[Tuple[str, str, str]] = frozenset(
@@ -899,6 +907,12 @@ def _has_person_name_match(
             all_cap_name = (not any_camel) and (w0[0].isupper() and w1[0].isupper() and w2[0].isupper())
             if pure_space and not all_cap_name:
                 if _is_exact_vn_technical_span(l0, l1, l2, orig0, orig1, orig2):
+                    continue
+                if (
+                    orig0 in _VN_PROGRESSIVE_DANG
+                    and w0 in _VN_PROGRESSIVE_DANG_FOLDED
+                    and not (w1[0].isupper() and w2[0].isupper())
+                ):
                     continue
             return True
 

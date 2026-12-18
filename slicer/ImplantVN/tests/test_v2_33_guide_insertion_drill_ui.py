@@ -28,8 +28,10 @@ def _plan(z=1):
 
 @pytest.mark.parametrize("z,jaw", [(1, "upper"), (-1, "lower")])
 def test_footprint_area_threshold_and_direction(monkeypatch, z, jaw):
-    # The four end triangles have centroids inside the rim. Only the far
-    # end is occluded along withdrawal. Side triangles are outside the rim.
+    # box((3,3,1)) has half-extents 3 mm, so each end face is 6x6 = 36 mm^2. Since V2-122 R2
+    # (c74c3929, exact FootprintSpec clip) triangles are clipped exactly to the 4x4 rim, so each
+    # end face contributes 4x4 = 16 mm^2: region = top + bottom = 32, undercut = occluded far end
+    # = 16, fraction = 0.5. Side faces (|x| or |y| = 3) lie outside the rim and contribute 0.
     v, f = box((3., 3., 1.))
     rim = np.array([[-2., -2., 0.], [2., -2., 0.], [2., 2., 0.], [-2., 2., 0.]])
     def close(_factory, up, *_args):
@@ -44,7 +46,7 @@ def test_footprint_area_threshold_and_direction(monkeypatch, z, jaw):
     for limit, expected in ((.5, "ESTIMATED"), (np.nextafter(.5, 0.), "BLOCKED")):
         result = step.measure_pose_insertion((v, f), _plan(z), teeth, jaw, step.GuideOptions(), limit, .001)
         assert result.status == expected and result.requires_doctor_confirmation
-        assert result.check.region_area_mm2 == 72 and result.check.undercut_area_mm2 == 36
+        assert result.check.region_area_mm2 == 32 and result.check.undercut_area_mm2 == 16
         assert result.check.fraction == .5 and result.check.direction == (0., 0., z)
     options = step.GuideOptions(insertion_direction=(.1, 0., z))
     assert options.active and not step.GuideOptions().active

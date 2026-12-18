@@ -101,7 +101,7 @@ def _make_tolerance() -> PlanTolerance:
 
 def _make_candidates() -> List[Candidate]:
     # P1 & P2: Front 1 (Pareto trade-off: P1 safer clearance/higher cost, P2 better angle/lower cost)
-    # D1: Front 2 (dominated by P1 on all objectives)
+    # DOM1 (synthetic id, not Misch D1): Front 2 (dominated by P1 on all objectives)
     # R1: Rejected (clearance_canal_mm = 1.0 < 2.0)
     return [
         Candidate(
@@ -128,7 +128,7 @@ def _make_candidates() -> List[Candidate]:
             },
         ),
         Candidate(
-            "D1",
+            "DOM1",
             _make_plan(d=4.0, L=11.5, p=(1.0, 0.0, 0.0), graft="gbr", graft_vol=150.0),
             {
                 "clearance_canal_mm": 2.8,
@@ -265,7 +265,7 @@ def test_three_sections_columns_ordering_disclaimer_and_zero_best_labels(tmp_pat
 
     # Section A (Pareto Front 1), Section B (Dominated Front 2+), Section C (Rejected)
     assert [r.candidate_id for r in presenter.pareto_rows] == ["P1", "P2"]
-    assert [r.candidate_id for r in presenter.dominated_rows] == ["D1"]
+    assert [r.candidate_id for r in presenter.dominated_rows] == ["DOM1"]
     assert [r.candidate_id for r in presenter.rejected_rows] == ["R1"]
 
     dom_row = presenter.dominated_rows[0]
@@ -431,17 +431,17 @@ def test_flagged_violation_ids_restricted_to_presented_and_deduplicated(tmp_path
     with pytest.raises(DecisionPanelError):
         presenter.toggle_violation_flag("UNKNOWN")
 
-    assert presenter.toggle_violation_flag("D1", flagged=True) == ("D1",)
-    assert presenter.toggle_violation_flag("P1", flagged=True) == ("P1", "D1")
+    assert presenter.toggle_violation_flag("DOM1", flagged=True) == ("DOM1",)
+    assert presenter.toggle_violation_flag("P1", flagged=True) == ("P1", "DOM1")
     # Calling flagged=True again does not duplicate
-    assert presenter.toggle_violation_flag("P1", flagged=True) == ("P1", "D1")
+    assert presenter.toggle_violation_flag("P1", flagged=True) == ("P1", "DOM1")
     assert len(presenter.flagged_violation_ids) == len(set(presenter.flagged_violation_ids))
 
     presenter.select_base_candidate("P1")
     out = presenter.approve(_REVIEWER)
-    assert out["flagged_violation_ids"] == ("P1", "D1")
+    assert out["flagged_violation_ids"] == ("P1", "DOM1")
     [rec] = kb.records()
-    assert rec["review"]["flagged_violation_ids"] == ["P1", "D1"]
+    assert rec["review"]["flagged_violation_ids"] == ["P1", "DOM1"]
     kb.verify()
 
 
