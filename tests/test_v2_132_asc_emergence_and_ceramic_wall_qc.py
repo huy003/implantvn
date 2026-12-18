@@ -2967,3 +2967,26 @@ def test_43_facial_crest_is_independent_of_the_exit_position(asc_pose) -> None:
         expected = max(0.0, 3.0 - platform_y - 0.3)
         assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
         assert qc.status == "FAIL"
+
+
+# AUDIT_V2132R7 — compound cervical emergence (P1-1), occlusal fossa / 45° chord cliff (P1-2)
+@pytest.mark.parametrize("profile, kwargs, cases", [
+    pytest.param(
+        [(-3.5, 0.), (4.0, 0.), (4.0, 1.14), (3.70, 1.16), (3.60, 1.21), (3.52, 1.21), (3.50, 5.20), (-3.5, 5.20)],
+        dict(min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1),
+        ((1.4, 1.6), (1.2, 1.8), (2.4, 0.6), (0.0, 3.0)), id="ADV2a-cerv-S-curve-groove"),
+    pytest.param(
+        [(-3.5, 0.), (4.2, 0.), (4.2, 3.80), (1.10, 3.65), (0.20, 7.85), (-3.5, 7.85)],
+        dict(min_ceramic_wall_thickness_mm=0.8, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1),
+        ((2.85, 0.85), (2.2, 1.5), (1.6, 2.1)), id="ADV3b-worn-buccal-tall-palatal"),
+    pytest.param(
+        [(-3.5, 0.), (3.5, 0.), (3.5, 5.20), (3.25, 5.15), (2.95, 5.75), (-3.5, 5.75)],
+        dict(min_ceramic_wall_thickness_mm=0.4, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1),
+        ((0.4, 2.6), (2.1, 0.9)), id="ADV3c-buccal-subtle-groove-45deg"),
+])
+def test_44_compound_cervical_and_occlusal_fossa_crest(asc_pose, profile, kwargs, cases) -> None:
+    thresholds = _default_thresholds(**kwargs)
+    for platform_y, expected in cases:
+        qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds,
+                       pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
+        assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
