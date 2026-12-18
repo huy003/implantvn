@@ -2619,6 +2619,10 @@ def _em_validate_crown_id(crown_id: Any) -> Optional[str]:
     ):
         raise CrownBottomError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc DICOM bị cấm (PHI)")
 
+    # AUDIT-V2118R P1-3: invariant bất biến, không phụ thuộc việc guard trung tâm có ném F06 hay không.
+    if _EM_ASCII_HU_GV_UPPER_RE.search(folded) is not None or _EM_ASCII_HU_GV_DIGIT_RE.search(folded) is not None:
+        raise CrownBottomError("crown_id chứa dấu hiệu PHI/DICOM/F06 hoặc ký tự không hợp lệ")
+
     try:
         _validate_clean_identifier_em(crown_id, field_name="crown_id", max_len=64, allow_iso_utc=False)
     except _PhiF06GuardError_em as exc:
