@@ -217,15 +217,26 @@ def test_composite_optimizer_score_cannot_veto_or_change_measured_improvement(en
     ref = vns.refine_candidates_vns(pi, seed, cfg, planning.build_bsr_vns_config(presets))
     assert ref.refined
     candidate = ref.refined[0]
+    # V2-125 (2711a46f, P1-07) validates optimizer payloads against the planner id/scenario format and
+    # remeasures them live. A live optimizer returns planner-form candidates; the finished VNS output id
+    # carries its own "__vns_bsr" suffix, so hand the same geometry back in planner form.
+    assert candidate.id.endswith("__vns_bsr")
+    payload = replace(candidate, id=candidate.id[: -len("__vns_bsr")])
 
     for score in (-1.e10, 1.e10):
         def optimizer(*args, **kwargs):
-            return dict(payload=candidate, value=score, q=ref.reports[0].q_after,
+            return dict(payload=payload, value=score, q=ref.reports[0].q_after,
                         evaluations=1, termination="composite")
 
         result = refine_candidates(pi, seed, cfg, optimizer=optimizer)
         assert result.refined[0].plan == candidate.plan
         assert result.reports[0].slack_after == slack_of_metrics(candidate.metrics, cfg)
+
+    # A payload whose id breaks the planner scenario format is still refused (fail closed).
+    def forged(*args, **kwargs):
+        return dict(payload=candidate, value=1.e10, q=ref.reports[0].q_after, evaluations=1, termination="composite")
+
+    assert refine_candidates(pi, seed, cfg, optimizer=forged).refined == ()
 
 
 def test_preview_rejects_reflected_basis_before_measurement():

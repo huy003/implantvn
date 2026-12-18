@@ -394,15 +394,22 @@ def test_hugging_in_pipeline_remeasures_thickness():
                          pull_b=0.2, ramp_rings=3), require_converged=False)
     # A11-26 (W-2): SmoothSpec(4, 0.5, -0.53) đã GẬP mặt phantom này ngay cả khi không có hook (tự cắt), hugging không gỡ được
     # -> không còn bỏ hit ngắn nên cổng độ dày phải từ chối, thay vì bỏ qua giao điểm < 0.05*spacing như trước
+    # V2-135 (6846a379): taubin_smooth tự chặn gập mặt (foldover) ngay ở bước làm mịn, trước cả hugging -> cổng mạnh hơn
+    # bắt sớm hơn. Vẫn phải fail-closed; nhánh "hugging xong đo lại" được kiểm bằng hook gập mặt sau Hugger bên dưới.
+    with pytest.raises(GuideBodyError, match="thân mỏng|foldover|gấp ngược"):
+        _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
     seen = []
 
     def spy(vw, fi, ctx):
-        out = h(vw, fi, ctx)
+        out = np.array(h(vw, fi, ctx), dtype=np.float64, copy=True)
+        free = np.flatnonzero(~ctx.protected)
+        k = free[np.argmin(out[free, 2])]                   # đáy mặt ngoài máng, xa ống
+        out[k, 2] += ctx.thickness_mm + ctx.offset_mm + 1.0  # đâm xuyên mặt trong -> gập/tự cắt
         seen.append(self_intersections(out, fi, backend="numpy")[0])
         return out
 
     with pytest.raises(GuideBodyError, match="thân mỏng"):
-        _build(hugging=spy, smooth=SmoothSpec(4, 0.5, -0.53))
+        _build(hugging=spy)
     assert h.last is not None and h.last.iterations >= 1
     assert seen and seen[0] > 0
 
@@ -419,7 +426,11 @@ def test_hook_in_pipeline_remeasures_thickness():
 
 
 def test_smooth_decimate_pipeline_checks():
-    r = _build(smooth=bsr_observed_taubin(4.0), decimate=DecimateSpec(0.75, 0.05))
+    # V2-135 (6846a379): taubin_smooth chặn mọi tam giác lật ở TỪNG vòng. Lát mỏng marching-tets của phantom này
+    # lật ở vòng 0 với lịch BSR (7 mặt, hồi lại từ vòng 4) -> nay fail-closed; giữ nguyên cổng, kiểm decimate riêng.
+    with pytest.raises(GuideBodyError, match="foldover|gấp ngược"):
+        _build(smooth=bsr_observed_taubin(4.0), decimate=DecimateSpec(0.75, 0.05))
+    r = _build(decimate=DecimateSpec(0.75, 0.05))
     c = r.checks
     assert c["decimation"]["faces_after"] <= 0.76 * c["decimation"]["faces_before"] or c["decimation"]["stopped_by"] != "target"
     assert c["post_process_dev_mm"] <= 0.2
@@ -522,7 +533,8 @@ def test_grid_bound_fraction_fail_closed():
 
 
 def test_dense_sampling_not_worse_than_vertices_and_reported(small_result=None):
-    r = _build(smooth=bsr_observed_taubin(4.0), decimate=DecimateSpec(0.75, 0.05))
+    # V2-135 per-iteration Taubin foldover gate refuses BSR smoothing on this phantom (see above): decimate only.
+    r = _build(decimate=DecimateSpec(0.75, 0.05))
     c = r.checks
     assert c["n_dense_samples"] > 0
     assert c["min_gap_mm"] <= c["min_gap_vertices_only_mm"] + 1e-12     # mẫu dày đặc chỉ có thể giảm giá trị đo
@@ -554,13 +566,17 @@ def _hug_params(n_iter):
 def test_hugging_not_converged_flag_and_require_converged():
     # N=1: không thể hội tụ -> cờ converged=False, vẫn dựng được khi require_converged=False
     h = Hugger(_hug_params(1), require_converged=False)
-    with pytest.raises(GuideBodyError, match="thân mỏng"):       # A11-26: mesh sau hugging bị gập -> cổng độ dày từ chối
+    # V2-135 (6846a379): taubin_smooth tự chặn gập mặt trước hugging -> SmoothSpec gập phantom vẫn fail-closed.
+    with pytest.raises(GuideBodyError, match="thân mỏng|foldover|gấp ngược"):
         _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
+    # Cờ hội tụ kiểm trên thân không qua làm mịn gập: hugging N=1 chạy thật, vẫn dựng được khi require_converged=False.
+    r = _build(hugging=h)
+    assert r.checks["hugging"]["converged"] is False and r.checks["hugging"]["exit_reason"] == "max_iterations"
     assert h.last.exit_reason == "max_iterations" and h.last.converged is False
     # require_converged=True -> fail closed
     h2 = Hugger(_hug_params(1), require_converged=True)
     with pytest.raises(GuideBodyError, match="hội tụ"):
-        _build(hugging=h2, smooth=SmoothSpec(4, 0.5, -0.53))
+        _build(hugging=h2)
     with pytest.raises(TypeError):
         Hugger(_hug_params(1))                       # require_converged bắt buộc
     with pytest.raises(HuggingError):

@@ -3026,3 +3026,48 @@ def test_46_wide_occlusal_fossa_never_teleports_to_palatal_cusp(asc_pose) -> Non
 def test_47_step_gate_boundaries_have_no_se3_cliff(asc_pose, profile, platform_y, half_x) -> None:
     reference = _r8_margin((np.eye(3), np.zeros(3)), profile, platform_y, half_x)
     assert _r8_margin(asc_pose, profile, platform_y, half_x) == pytest.approx(reference, abs=1e-11, rel=0)
+
+
+# AUDIT_V2132R9 — cervical emergence + occlusal fossa (P1-1), lo/hi ramp-edge and chain cliffs (P1-2)
+_T15 = math.tan(math.radians(15.0))
+_T63 = math.tan(math.radians(63.0))
+_R10_FOSSA_TAIL = [(5.25, 4.15), (2.30, 4.10), (-2.00, 8.60), (-5.70, 8.60)]
+
+
+@pytest.mark.parametrize("profile", [
+    pytest.param([(-5.70, 0.), (6.30, 0.), (6.30, 0.80), (5.95, 0.82), *_R10_FOSSA_TAIL], id="1-ripple"),
+    pytest.param([(-5.70, 0.), (6.30, 0.), (6.30, 0.65), (6.12, 0.66), (6.02, 0.80), (5.88, 0.82), *_R10_FOSSA_TAIL],
+                 id="2-ripple"),
+])
+def test_48_cervical_emergence_never_drops_buccal_wall_for_palatal_cusp(asc_pose, profile) -> None:
+    # True buccal crest (5.25, 4.15): margin 1.10 FAIL, never the CEJ (2.16 PASS).
+    qc = _posed_qc(asc_pose, profile, platform_y=3.65, half_x=4.5, thresholds=_default_thresholds(**_R8_DEFAULT),
+                   pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
+    assert qc.facial_incisal_margin_mm == pytest.approx(1.1, abs=1e-11, rel=0)
+    assert qc.status == "FAIL" and qc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+
+
+_R10_EDGE_CLIFFS = [
+    pytest.param(lambda e: [(-4, 0.), (4, 0.), (4, 1.), (2.5, 1.), (2. - e, 5.), (0.5 - e, 5. + 1.5 * _T15),
+                            (-4, 5. + 1.5 * _T15)], -0.80, 3.5, 0.8, id="ADV2a-lo-setback-vault"),
+    pytest.param(lambda e: [(-4, 0.), (4, 0.), (4, 1.), (2.5 - e, 1.), (2.4 - e, 4.), (0.8, 4. + 1.6 * _T15),
+                            (-4, 4. + 1.6 * _T15)], -0.50, 3.5, 0.8, id="ADV2b-lo-run-rise-vault"),
+    pytest.param(lambda e: [(-4, 0.), (4, 0.), (4, 3.2), (3.75, 3.15), (3.5 + e, 3.2 + 0.5 * _T63),
+                            (2., 3.2 + 0.5 * _T63 + 1.5 * _T15), (-4, 3.2 + 0.5 * _T63 + 1.5 * _T15)],
+                 0.80, 3.5, 0.7, id="ADV2c-lo-chord-63-vault"),
+    pytest.param(lambda e: [(-3.5, 0.), (4, 0.), (4, 1.2), (3.45, 1.2), (3.4, 2. + e), (3.3, 2. + e), (3.2, 4.),
+                            (-3.5, 4.)], 1.10, 3.5, 1.6, id="ADV3a-chain-midheight"),
+    pytest.param(lambda e: [(-8, 0.), (8, 0.), (8, 1.), (7.8, 1.), (7.1, 4.1), (6.9, 4.1), (6.8, 6.), (3.3 - e, 6.),
+                            (3.2 - e, 13.), (-8, 13.)], 5.30, 4.5, 1.0, id="ADV3b-hi-setback-030W"),
+    pytest.param(lambda e: [(-5.7, 0.), (6.3, 0.), (6.3, 0.8), (5.95, 0.82), (5.25, 4.15), (2.25 + e, 4.1), (-2, 8.6),
+                            (-5.7, 8.6)], 3.65, 4.5, 1.1, id="ADV3c-fossa-025W"),
+]
+
+
+@pytest.mark.parametrize("build, platform_y, half_x, expected", _R10_EDGE_CLIFFS)
+def test_49_ramp_edges_and_chain_peaks_have_no_se3_cliff(asc_pose, build, platform_y, half_x, expected) -> None:
+    # On each gate edge the crest is the continued walk from the peak; the
+    # recursion blends it, so a 1e-9 mm edge shift moves the margin O(1e-8).
+    assert _r8_margin(asc_pose, build(0.0), platform_y, half_x) == pytest.approx(expected, abs=1e-11, rel=0)
+    for eps in (-1.0e-9, 1.0e-9):
+        assert _r8_margin(asc_pose, build(eps), platform_y, half_x) == pytest.approx(expected, abs=1e-7, rel=0), eps

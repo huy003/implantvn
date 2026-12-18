@@ -62,6 +62,14 @@ def _storage_layout(cls):
     # CPython caches __slotnames__ on the first deepcopy. Prime that cache
     # before pinning so a later snapshot cannot change the set of class keys.
     copyreg._slotnames(cls)
+    # Py3.14 (PEP 649) lazily adds __annotate_func__/__annotations_cache__ to the class on first
+    # get_type_hints (another step module does this at import). Prime it BEFORE pinning so import
+    # order across modules/tests cannot change the pinned namespace.
+    try:
+        from typing import get_type_hints as _prime_type_hints
+        _prime_type_hints(cls)
+    except Exception:
+        pass
     # Pin the entire namespace, including non-descriptors. PythonSlicer 3.9
     # has a native list.__getattribute__, so only pin user-defined classes.
     mro = type.__getattribute__(cls, "__mro__")

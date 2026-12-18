@@ -71,6 +71,14 @@ def _storage_layout(cls):
     # deepcopy otherwise adds __slotnames__ lazily, changing a valid namespace
     # after capture on both CPython 3.9 and 3.14. Prime its cache only at import.
     copyreg._slotnames(cls)
+    # Py3.14 (PEP 649) lazily adds __annotate_func__/__annotations_cache__ to the class on first
+    # get_type_hints (another step module does this at import). Prime it BEFORE pinning so import
+    # order across modules/tests cannot change the pinned namespace.
+    try:
+        from typing import get_type_hints as _prime_type_hints
+        _prime_type_hints(cls)
+    except Exception:
+        pass
     # Capture raw namespaces, including the absence of inherited methods.
     # PythonSlicer 3.9 has a native list.__getattribute__. Skip built-in bases.
     mro = type.__getattribute__(cls, "__mro__")

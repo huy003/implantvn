@@ -289,8 +289,11 @@ def test_rc2_bridge_marching_tets_fan_passes_while_c1_foldover_blocked(seed: int
         profile=prof,
         max_move_mm=1.0,
     )
-    with pytest.raises(crown.CrownError, match="self-intersecting"):
+    # V2-129 (20c7091a): the closed-outward validation inside the wall audit now
+    # refuses the folded envelope first; the cause must remain the self-intersection.
+    with pytest.raises(crown.CrownError, match="self-intersecting|closed outward mesh") as err:
         crown.resolve_collisions_bsr((verts, faces_c1), [], opposing_mesh=(v_opp, f_opp), settings=c1_settings)
+    assert "self-intersecting" in str(err.value) or "self-intersecting" in str(err.value.__cause__)
 
 
 # ===========================================================================

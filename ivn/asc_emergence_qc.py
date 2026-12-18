@@ -2253,100 +2253,87 @@ def _compute_facial_incisal_margin_mm(
     # 63 degrees across it (a narrow ledge). Otherwise it is the occlusal
     # table or fossa below an opposite cusp, and the crest stays before
     # it.
+    #
+    # The walk is a backward recursion: crest[j] is the crest reached
+    # from roof vertex j. From a shallow vertex the walk starts at its
+    # bevel target and blends, peak by peak, towards the continued walk
+    # from every steep-ascent peak inside the facial envelope with a
+    # piecewise-linear gate weight. No gate ever switches crisply, so the
+    # crest is Lipschitz in the vertices; a gate of 0 keeps the wall
+    # already climbed, never the cervical margin.
     slopes = [math.atan2(v - y, x - u) for (x, y), (u, v) in zip(roof, roof[1:])]
     steep = _MAX_ROOF_INCLINATION + 1.0e-10
     n_seg = len(slopes)
     crown_w = roof[0][0] - roof[-1][0]
-    crest = 0
-    blend: Optional[Tuple[float, float]] = None
-    i = 0
-    while i < n_seg:
-        inclination = slopes[i]
+    f_face = roof[0][0]
+    setback_lo = 0.25 * crown_w
+    setback_band = (_STEP_SETBACK_HI - 0.25) * crown_w
+    width_band = _STEP_BAND * crown_w
+    chord_lo = _STEP_WALL_INCLINATION - _STEP_CHORD_BAND
+    # First steep / shallow segment at or after j.
+    next_steep = [n_seg] * (n_seg + 1)
+    next_shallow = [n_seg] * (n_seg + 1)
+    for j in range(n_seg - 1, -1, -1):
+        is_steep = slopes[j] > steep
+        next_steep[j] = j if is_steep else next_steep[j + 1]
+        next_shallow[j] = next_shallow[j + 1] if is_steep else j
+    crest_pts: List[Tuple[float, float]] = [roof[-1]] * (n_seg + 1)
+    for j in range(n_seg - 1, -1, -1):
+        inclination = slopes[j]
         if inclination > steep:
-            crest = i = i + 1
+            crest_pts[j] = crest_pts[j + 1]
             continue
-        run_end = i
-        while run_end < n_seg and slopes[run_end] <= steep:
-            run_end += 1
-        if run_end < n_seg:
-            top = run_end
-            while top < n_seg and slopes[top] > steep:
-                top += 1
-            # Compound cervical emergence (ripple, groove, ripple): chain
-            # narrow shallow runs that lead on to a steep ascent while the
-            # point reached is still low against the wall it leads to.
-            while top < n_seg:
-                nxt = top
-                while nxt < n_seg and slopes[nxt] <= steep:
-                    nxt += 1
-                if nxt >= n_seg or roof[top][0] - roof[nxt][0] > 0.25 * crown_w:
-                    break
-                nxt_top = nxt
-                while nxt_top < n_seg and slopes[nxt_top] > steep:
-                    nxt_top += 1
-                if roof[top][1] - c_base >= roof[nxt_top][1] - roof[top][1]:
-                    break
-                top = nxt_top
-            # Multi-ripple cervical S-curve: scan the whole chain of narrow
-            # steps inside the facial envelope; take the furthest wall peak
-            # that dominates every intermediate cervical step.
-            scan = top
-            while scan < n_seg:
-                nxt = scan
-                while nxt < n_seg and slopes[nxt] <= steep:
-                    nxt += 1
-                if nxt >= n_seg or roof[scan][0] - roof[nxt][0] > 0.25 * crown_w:
-                    break
-                cand = nxt
-                while cand < n_seg and slopes[cand] > steep:
-                    cand += 1
-                if roof[0][0] - roof[cand][0] > _STEP_SETBACK_HI * crown_w:
-                    break
-                c_step = max(c for _, c in roof[i:nxt + 1])
-                if c_step - c_base < roof[cand][1] - c_step:
-                    top = cand
-                scan = cand
-            step = max(c for _, c in roof[i:run_end + 1])
-            f_top, c_top = roof[top]
-            chord = math.atan2(c_top - roof[i][1], roof[i][0] - f_top)
-            # Continuous (piecewise-linear) step gates: a narrow facial
-            # recession is a cervical feature or ledge; a wide one (occlusal
-            # table, fossa, palatal cusp) is not. Each gate ramps 1 -> 0
-            # across a narrow band, so the crest is Lipschitz in the vertices.
-            run_w = roof[i][0] - roof[run_end][0]
-            rise = c_top - step
-            span = max(c_top - c_base, 1.0e-300)
-            w_gate = min(
-                _ramp_down(run_w, 0.25 * crown_w, _STEP_BAND * crown_w),
-                _ramp_down(run_w, 0.5 * rise, 0.5 * _STEP_BAND * 2.0 * max(rise, 0.0)),
-                _ramp_down(roof[0][0] - f_top, 0.25 * crown_w, (_STEP_SETBACK_HI - 0.25) * crown_w),
-                max(
-                    _ramp_down((step - c_base) / span, 0.5, _STEP_BAND),
-                    _ramp_up(chord, _STEP_WALL_INCLINATION - _STEP_CHORD_BAND, _STEP_CHORD_BAND),
-                ),
-            )
-            if w_gate >= 1.0:
-                crest = i = top
-                continue
-            if w_gate > 0.0:
-                f_fi = (1.0 - w_gate) * roof[i][0] + w_gate * f_top
-                c_fi = (1.0 - w_gate) * roof[i][1] + w_gate * c_top
-                blend = (f_fi, c_fi)
-                break
         # A single sloped table may end directly at the opposite
         # wall. Only a flatter roof segment can identify a bevel.
-        following = slopes[i + 1] if i + 1 < n_seg else inclination
-        if (
-            following > steep
-            or following < -_MAX_ROOF_INCLINATION
-            or inclination - max(0.0, following) <= _MAX_ROOF_TURN + 1.0e-10
-        ):
-            break
-        crest = i = i + 1
-    if blend is None:
-        f_fi, c_fi = roof[crest]
-    else:
-        f_fi, c_fi = blend
+        following = slopes[j + 1] if j + 1 < n_seg else inclination
+        is_bevel = (
+            following <= steep
+            and following >= -_MAX_ROOF_INCLINATION
+            and inclination - max(0.0, following) > _MAX_ROOF_TURN + 1.0e-10
+        )
+        f_cur, c_cur = crest_pts[j + 1] if is_bevel else roof[j]
+        f_j, c_j = roof[j]
+        pos = j
+        tread = 0.0
+        w_runs = 1.0
+        c_before = c_j
+        while True:
+            wall = next_steep[pos]
+            if wall >= n_seg:
+                break
+            # Every shallow run on the way must be a narrow recession.
+            run_w = roof[pos][0] - roof[wall][0]
+            w_runs = min(w_runs, _ramp_down(run_w, setback_lo, width_band))
+            if w_runs <= 0.0:
+                break
+            tread += run_w
+            c_before = max(c_before, max(c for _, c in roof[pos:wall + 1]))
+            peak = next_shallow[wall]
+            f_pk, c_pk = roof[peak]
+            # Facial envelope: the setback grows along the roof, so past
+            # the band no later peak can be climbed.
+            w_total = _ramp_down(f_face - f_pk, setback_lo, setback_band)
+            if w_total <= 0.0:
+                break
+            rise = c_pk - c_before
+            span = max(c_pk - c_base, 1.0e-300)
+            chord = math.atan2(c_pk - c_j, f_j - f_pk)
+            w_k = min(
+                w_runs,
+                w_total,
+                _ramp_down(tread, 0.5 * rise, _STEP_BAND * max(rise, 0.0)),
+                max(
+                    _ramp_down((c_before - c_base) / span, 0.5, _STEP_BAND),
+                    _ramp_up(chord, chord_lo, _STEP_CHORD_BAND),
+                ),
+            )
+            if w_k > 0.0:
+                f_pc, c_pc = crest_pts[peak]
+                f_cur = (1.0 - w_k) * f_cur + w_k * f_pc
+                c_cur = (1.0 - w_k) * c_cur + w_k * c_pc
+            pos = peak
+        crest_pts[j] = (f_cur, c_cur)
+    f_fi, c_fi = crest_pts[0]
 
     p_fi_rel = m_exit * m_hat + f_fi * facial_normal_hat + c_fi * c_hat
     d_vec = p_fi_rel - piv_delta
