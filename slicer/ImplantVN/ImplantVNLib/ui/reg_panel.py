@@ -20,6 +20,7 @@ from ..logic.workflow_gate import assert_human_clinician
 _LOGGER = logging.getLogger(__name__)
 _MODES = ("Bộ ba BSR + ICP", "Landmark + ICP", "Thân răng + ICP")
 _LISTS = ("Khớp trên IOS", "Khớp trên CBCT", "Kiểm định trên IOS", "Kiểm định trên CBCT")
+_AUTO_BUSY_STATUS = "Đang ghép tự động IOS–CBCT ở nền… (bấm 'Hủy ghép tự động' để dừng)"
 _QC_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, reg.RegistrationError,
               frames.FrameError, reg_init_triplet.TripletInitError, reg_metrics.SurfaceMetricsError,
               np.linalg.LinAlgError, ReviewError, GeometryError)
@@ -651,6 +652,22 @@ class RegistrationPanel:
             if callable(shell_refresh):
                 shell_refresh()
 
+    def wait_auto(self, timeout_s: float = 180.0) -> Optional[reg_auto.AutoRegProposal]:
+        """Chờ đề xuất ghép tự động đang chạy hoàn tất (dùng cho script/harness; bơm Qt processEvents)."""
+        import time
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while self.auto_busy:
+            slicer_mod = sys.modules.get("slicer")
+            app = getattr(slicer_mod, "app", None) if slicer_mod is not None else None
+            if app is not None and hasattr(app, "processEvents"):
+                app.processEvents()
+            self._poll_auto_propose()
+            if not self.auto_busy or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return self.last_proposal
+
     def _sync_ios_mesh_visibility(self, *, active_model: Any = None, active_index: Optional[int] = None) -> None:
         """Ẩn các lưới IOS phụ chưa được chọn/chưa đăng ký để tránh hàm đối diện trôi lơ lửng trong 3D."""
         session = getattr(self, "session", None)
@@ -698,7 +715,9 @@ class RegistrationPanel:
         disp = model.GetDisplayNode() if hasattr(model, "GetDisplayNode") else None
         if disp is None:
             return
-        if hasattr(disp, "SetSliceIntersectionVisibility"):
+        if hasattr(disp, "SetVisibility2D"):
+            disp.SetVisibility2D(bool(visible))
+        elif hasattr(disp, "SetSliceIntersectionVisibility"):
             disp.SetSliceIntersectionVisibility(bool(visible))
         if visible and hasattr(disp, "SetSliceIntersectionThickness"):
             disp.SetSliceIntersectionThickness(int(thickness))
@@ -1201,6 +1220,15 @@ class RegistrationPanel:
         self._shell_refresh()
         self._refit_views()
 
+    def _clear_stale_auto_status(self) -> None:
+        if getattr(self, "_disposed", False):
+            return
+        status = getattr(self, "_status", None)
+        if status is not None and hasattr(status, "setText"):
+            cur = str(getattr(status, "text", "") or "")
+            if cur == _AUTO_BUSY_STATUS or cur.startswith("Đang ghép tự động"):
+                status.setText("Đề xuất ghép tự động trước đã bị hủy do thay đổi ngữ cảnh.")
+
     def _poll_auto_propose(self) -> None:
         job = getattr(self, "_auto_job", None)
         if job is None:
@@ -1211,6 +1239,7 @@ class RegistrationPanel:
         future, context = job
         if not self._auto_context_valid(context):
             self._invalidate_auto_job()
+            self._clear_stale_auto_status()
             return
         if not future.done():
             return
@@ -1220,6 +1249,7 @@ class RegistrationPanel:
             timer.stop()
         self._sync_auto_controls()
         if not self._auto_context_valid(context):
+            self._clear_stale_auto_status()
             return
         try:
             prop = future.result()
@@ -1277,7 +1307,7 @@ class RegistrationPanel:
             preset = self._preset
             context = (bundle, model, mesh_index, workflow_mode, generation)
 
-            self._status.setText("Đang ghép tự động IOS–CBCT ở nền… (bấm 'Hủy ghép tự động' để dừng)")
+            self._status.setText(_AUTO_BUSY_STATUS)
             executor = self._ensure_auto_executor()
             future = executor.submit(
                 step.propose_auto_registration,

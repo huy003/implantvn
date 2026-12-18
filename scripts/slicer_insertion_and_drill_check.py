@@ -118,8 +118,12 @@ def _run_case(shell, key, _folder, _manager, previous_case):
         print("[V2-33] case switch PASS", flush=True)
     shell._step_buttons[4].click()
     reg = shell.reg_panel
+    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+        reg.wait_auto()
     if reg.last_proposal is None:
         reg._auto_btn.click()
+        if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+            reg.wait_auto()
     assert reg.last_proposal.status == "ESTIMATED"
     shell._step_buttons[7].click()
     pose = _drag_pose(shell, reg._model)

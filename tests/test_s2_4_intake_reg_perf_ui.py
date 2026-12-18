@@ -980,3 +980,190 @@ def test_real_upper_ios_roundtrip_through_clinic_obj_reader(tmp_path):
     assert loaded.name == "IOS_upper"
     assert len(loaded.faces) == len(upper_mesh.faces)
     np.testing.assert_allclose(loaded.vertices_lps, upper_mesh.vertices_lps, atol=1e-6)
+
+
+# ===========================================================================
+# 6. R2 Audit Fixes (P1-1, P2-1, P3-1, P3-3, P3-4a, P3-5)
+# ===========================================================================
+
+
+def test_r2_p1_1_wait_auto_pumps_process_events_and_returns_proposal(monkeypatch):
+    ui_tid = threading.get_ident()
+    fake_scene = Mock(RemoveNode=Mock())
+    bundle = _make_demo_bundle_stub()
+    session = ShellSession(workflow_mode="demo")
+    session.load_demo_bundle(bundle)
+    m0 = _ThreadGuardedModelNode("Mandibular_Jaw_Scan", ui_tid, fake_scene)
+    m1 = _ThreadGuardedModelNode("Maxilla_Jaw_Scan", ui_tid, fake_scene)
+    panel = _make_fake_panel(session, bundle, [m0, m1], ui_tid=ui_tid, fake_scene=fake_scene, monkeypatch=monkeypatch)
+
+    pumps = []
+    sys.modules["slicer"].app = SimpleNamespace(processEvents=lambda: pumps.append(1))
+
+    pose = np.eye(4)
+    pose[:3, 3] = [0.5, -0.5, 1.0]
+
+    def delayed_propose(*_a, **_kw):
+        time.sleep(0.06)
+        return _fake_proposal(pose)
+
+    monkeypatch.setattr(step, "propose_auto_registration", delayed_propose)
+    panel._auto_propose(from_demo=True)
+    assert panel.auto_busy is True
+
+    result = panel.wait_auto(timeout_s=5.0)
+    assert panel.auto_busy is False
+    assert result is not None and result.status == reg_auto.STATUS_ESTIMATED
+    assert panel.last_proposal is result
+    assert len(pumps) >= 1
+    assert session.gate.graph.a["registration"].state != "approved"
+    # Second wait_auto when idle returns immediately
+    assert panel.wait_auto(timeout_s=1.0) is result
+    panel.dispose()
+
+
+def test_r2_p2_1_dicom_qc_uses_real_measurements_and_never_fakes_zero_on_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("IVN_CLINIC_CASE_DIR", str(tmp_path / "clinic_store"))
+    dcm_dir = tmp_path / "dicom"
+    _make_dicom(dcm_dir)
+    ios_path = tmp_path / "arch.obj"
+    v, f = _valid_tetra()
+    mesh_io.write_mesh(ios_path, v, f)
+
+    # Path A: real DICOM folder -> uses inspect_dicom_geometry_and_calibration (measures real was_reordered!)
+    bundle = clinic.import_clinic_case(dcm_dir, ios_path, "lower", 46)
+    qc = bundle.meta["dicom_qc_summary"]
+    assert qc is not None
+    # phantom.write_phantom writes slices not in pure sorted order -> real measured was_reordered is True!
+    assert qc["was_reordered"] is True
+    assert isinstance(qc["spacing_rel_jitter"], float)
+    qcd._audit_input_tree(qc, field_name="imaging_qc")
+
+    # Path B: when header inspection is unavailable, unmeasured metrics MUST be None (never fake 0.0 / False)
+    monkeypatch.setattr(clinic, "_inspect_measured_dicom_qc", lambda *_a, **_kw: None)
+    bundle_fb = clinic.import_clinic_case(dcm_dir, ios_path, "lower", 46)
+    qc_fb = bundle_fb.meta["dicom_qc_summary"]
+    assert qc_fb is not None
+    assert qc_fb["max_shear_cos"] is None
+    assert qc_fb["max_lateral_drift_mm"] is None
+    assert qc_fb["spacing_rel_jitter"] is None
+    assert qc_fb["was_reordered"] is None
+    assert qc_fb["was_reversed"] is None
+    assert qc_fb["gantry_tilt_deg"] is None
+    qcd._audit_input_tree(qc_fb, field_name="imaging_qc")
+    session = ShellSession(workflow_mode="audit")
+    session.load_real_bundle(bundle_fb)
+    card = qcd._build_imaging_f06_card(session, bundle_fb, qc_fb, intake_blocked=False)
+    assert card.status == "PASS" and card.f06_calibrated_hu is False
+
+
+def test_r2_p3_5_dicom_qc_builder_exception_falls_back_to_none_without_aborting_import(tmp_path, monkeypatch):
+    monkeypatch.setenv("IVN_CLINIC_CASE_DIR", str(tmp_path / "clinic_store"))
+    dcm_dir = tmp_path / "dicom"
+    _make_dicom(dcm_dir)
+    ios_path = tmp_path / "arch.obj"
+    v, f = _valid_tetra()
+    mesh_io.write_mesh(ios_path, v, f)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("unexpected QC metadata bug")
+
+    monkeypatch.setattr(clinic, "_build_clinic_dicom_qc_summary", boom)
+    bundle = clinic.import_clinic_case(dcm_dir, ios_path, "lower", 46)
+    assert bundle.meta["dicom_qc_summary"] is None
+
+
+def test_r2_p3_1_prefers_set_visibility_2d_over_deprecated_slice_intersection(monkeypatch):
+    class _Slicer58Display:
+        def __init__(self):
+            self.vis2d_calls = []
+            self.legacy_calls = []
+            self.thickness_calls = []
+
+        def SetVisibility2D(self, val: bool) -> None:
+            self.vis2d_calls.append(bool(val))
+
+        def SetSliceIntersectionVisibility(self, val: bool) -> None:
+            self.legacy_calls.append(bool(val))
+
+        def SetSliceIntersectionThickness(self, val: int) -> None:
+            self.thickness_calls.append(int(val))
+
+    disp = _Slicer58Display()
+    panel = RegistrationPanel.__new__(RegistrationPanel)
+    panel._model = SimpleNamespace(GetScene=lambda: object(), GetDisplayNode=lambda: disp)
+
+    panel._set_model_mpr_contour(True, thickness=2)
+    assert disp.vis2d_calls == [True]
+    assert disp.legacy_calls == []
+    assert disp.thickness_calls == [2]
+
+    panel._set_model_mpr_contour(False)
+    assert disp.vis2d_calls == [True, False]
+    assert disp.legacy_calls == []
+
+
+def test_r2_p3_3_attach_precomputed_segmentation_rebuilds_seg_meta_from_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setenv("IVN_CLINIC_CASE_DIR", str(tmp_path / "clinic_store"))
+    dcm_dir = tmp_path / "dicom"
+    _make_dicom(dcm_dir)
+    ios_path = tmp_path / "arch.obj"
+    v, f = _valid_tetra()
+    mesh_io.write_mesh(ios_path, v, f)
+
+    bundle = clinic.import_clinic_case(dcm_dir, ios_path, "lower", 46)
+    seg_dir = _produce_valid_seg_dir(tmp_path, bundle, monkeypatch)
+
+    # Inject foreign untrusted keys & free-text source into seg_meta.json
+    meta_path = seg_dir / "seg_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["source"] = "UNTRUSTED_FREE_TEXT /Users/evil/patient_name"
+    meta["approved_by"] = "Dr. Forged"
+    meta["patient_name"] = "NGUYEN VAN SECRET"
+    meta["voxels"] = {"lower_teeth": 999999999}
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    attached = clinic.attach_precomputed_segmentation(bundle, seg_dir)
+    assert "approved_by" not in attached.seg_meta
+    assert "patient_name" not in attached.seg_meta
+    assert attached.seg_meta["source"] == seg.SEG_SOURCE_VI
+    assert attached.seg_meta["review_status"] == "draft_ai"
+    assert attached.seg_meta["voxels"]["lower_teeth"] == int(attached.masks["lower_teeth"].sum())
+    # Persisted seg_meta.json on disk is also clean
+    saved_text = (bundle.out_dir / "seg_meta.json").read_text(encoding="utf-8")
+    assert "Dr. Forged" not in saved_text
+    assert "NGUYEN VAN SECRET" not in saved_text
+    assert "UNTRUSTED_FREE_TEXT" not in saved_text
+
+
+def test_r2_p3_4a_context_change_clears_stale_busy_status_text(monkeypatch):
+    ui_tid = threading.get_ident()
+    fake_scene = Mock(RemoveNode=Mock())
+    bundle = _make_demo_bundle_stub()
+    session = ShellSession(workflow_mode="demo")
+    session.load_demo_bundle(bundle)
+    m0 = _ThreadGuardedModelNode("Mandibular_Jaw_Scan", ui_tid, fake_scene)
+    m1 = _ThreadGuardedModelNode("Maxilla_Jaw_Scan", ui_tid, fake_scene)
+    panel = _make_fake_panel(session, bundle, [m0, m1], ui_tid=ui_tid, fake_scene=fake_scene, monkeypatch=monkeypatch)
+
+    gate_ev = threading.Event()
+    started_ev = threading.Event()
+
+    def slow_propose(*_a, **_kw):
+        started_ev.set()
+        gate_ev.wait(timeout=5.0)
+        return _fake_proposal(np.eye(4))
+
+    monkeypatch.setattr(step, "propose_auto_registration", slow_propose)
+    panel._auto_propose(from_demo=True)
+    assert started_ev.wait(timeout=3.0)
+    assert "Đang ghép tự động" in panel._status.text
+
+    # Switch workflow_mode without calling cancel_auto -> _poll_auto_propose drops job & clears stale busy text
+    session.set_workflow_mode("audit")
+    panel._auto_timer.tick()
+    assert panel.auto_busy is False
+    assert "Đang ghép tự động" not in panel._status.text
+
+    gate_ev.set()
+    panel.dispose()

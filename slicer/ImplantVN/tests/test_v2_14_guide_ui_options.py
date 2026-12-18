@@ -36,8 +36,12 @@ def _run_case(shell, key, folder, _manager):
 
     shell._step_buttons[4].click()
     reg = shell.reg_panel
+    if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+        reg.wait_auto()
     if reg.last_proposal is None:
         reg._auto_btn.click()
+        if getattr(reg, "auto_busy", False) and hasattr(reg, "wait_auto"):
+            reg.wait_auto()
     shell._step_buttons[7].click()
     plan = _drag_pose(shell, reg._model).to_plan()
     panel = shell.guide_export_panel

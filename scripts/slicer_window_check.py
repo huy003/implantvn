@@ -191,6 +191,8 @@ def _run_case(shell, key, case_dir, manager):
 
     if not shell.chairside.advanced.checked:
         _click(shell.chairside.advanced)
+    if getattr(shell.reg_panel, "auto_busy", False) and hasattr(shell.reg_panel, "wait_auto"):
+        shell.reg_panel.wait_auto()
     assert shell.session.demo_mode and shell.reg_panel.last_proposal.status == "ESTIMATED"
     _step(shell, 7)
     pose = _drag_pose(shell, shell.reg_panel._model)

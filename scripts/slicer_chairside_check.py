@@ -73,6 +73,8 @@ def run(shell, key, folder, route):
         report("BLOCKED S2 requires S1 review")
         return
 
+    if getattr(shell.reg_panel, "auto_busy", False) and hasattr(shell.reg_panel, "wait_auto"):
+        shell.reg_panel.wait_auto()
     model = shell.reg_panel._model
     assert s.demo_mode and model is not None and model.GetParentTransformNode() is not None
     assert shell.reg_panel.last_proposal.status == "ESTIMATED"
