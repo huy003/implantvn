@@ -1140,3 +1140,1527 @@ def gbr_tenting_diagnostics(
         raise GbrTentingStepError("payload: INVALID_JSON_OUTPUT")
 
     return payload
+
+
+# =============================================================================
+# Wave 27 Slice 3 (#216 ADAPTER-GBR-TENTING-QC): Chairside Adapter & Preset
+# =============================================================================
+
+from collections.abc import Iterable as _a216_Iterable, Mapping as _a216_Mapping
+import os as _a216_os
+from pathlib import Path as _a216_Path
+import stat as _a216_stat
+import sys as _a216_sys
+from typing import Union as _a216_Union
+
+from ivn.gbr_tenting_qc import evaluate_gbr_tenting_qc as _a216_evaluate_gbr_tenting_qc
+
+# Module-load immutable bindings for full monkeypatch resilience.
+_a216_JSON_LOADS = _json_mod.loads
+_a216_JSON_DECODE_ERROR = _json_mod.JSONDecodeError
+_a216_COPYSIGN = _math_mod.copysign
+_a216_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a216_EVAL_QC = _a216_evaluate_gbr_tenting_qc
+_a216_DIAGNOSTICS_FN = gbr_tenting_diagnostics
+
+DEFAULT_GBR_TENTING_QC_PRESET: _a216_Path = (
+    _a216_Path(__file__).resolve().parents[4] / "config" / "presets" / "gbr_tenting_qc_ivn.json"
+)
+
+_a216_MAX_PRESET_BYTES: int = 65536
+_a216_MAX_DISCLAIMER_CHARS: int = 1024
+_a216_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a216_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a216_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_screw_total_length_mm",
+        "assumed_screw_shaft_radius_mm",
+        "assumed_screw_head_radius_mm",
+        "assumed_target_tenting_standoff_mm",
+        "assumed_required_graft_thickness_mm",
+    }
+)
+_a216_SCREW_REQUIRED_KEYS: FrozenSet[str] = frozenset(
+    {
+        "screw_id",
+        "head_center_lps",
+        "axis_head_to_tip_lps",
+    }
+)
+_a216_SCREW_OPTIONAL_KEYS: FrozenSet[str] = frozenset(
+    {
+        "total_length_mm",
+        "shaft_radius_mm",
+        "head_radius_mm",
+        "target_tenting_standoff_mm",
+    }
+)
+_a216_SCREW_ALLOWED_KEYS: FrozenSet[str] = _a216_SCREW_REQUIRED_KEYS | _a216_SCREW_OPTIONAL_KEYS
+_a216_TARGET_REQUIRED_KEYS: FrozenSet[str] = frozenset(
+    {
+        "target_id",
+        "defect_point_lps",
+    }
+)
+_a216_TARGET_OPTIONAL_KEYS: FrozenSet[str] = frozenset(
+    {
+        "required_graft_thickness_mm",
+    }
+)
+_a216_TARGET_ALLOWED_KEYS: FrozenSet[str] = _a216_TARGET_REQUIRED_KEYS | _a216_TARGET_OPTIONAL_KEYS
+_a216_VALID_PERMANENT_FDI: FrozenSet[int] = frozenset(
+    tuple(range(11, 19)) + tuple(range(21, 29)) + tuple(range(31, 39)) + tuple(range(41, 49))
+)
+_a216_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a216_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a216_ADAPTER_REASON_ORDER: Tuple[str, ...] = (
+    "SCREW_CATALOG_DIMENSIONS_ASSUMED",
+    "DEFECT_TARGETS_UNSPECIFIED",
+    "DEFECT_GRAFT_THICKNESS_ASSUMED",
+    "ANATOMICAL_OBSTACLES_UNSPECIFIED",
+)
+_a216_REASON_DISPLAY: Dict[str, str] = {
+    "INSUFFICIENT_TENTING_SCREWS": "INSUFFICIENT_TENTING_SCREWS",
+    "MESH_TOPOLOGY_INVALID": "MESH_TOPOLOGY_INVALID",
+    "INSUFFICIENT_SCREW_PURCHASE": "INSUFFICIENT_SCREW_PURCHASE",
+    "APICAL_CORTEX_OVERPENETRATION": "APICAL_TIP_OVERPENETRATION",
+    "TENTING_HEIGHT_OUT_OF_RANGE": "TENTING_HEIGHT_OUT_OF_RANGE",
+    "OBSTACLE_CLEARANCE_VIOLATION": "OBSTACLE_CLEARANCE_VIOLATION",
+    "INTER_SCREW_COLLISION_OR_CROWDING": "INTER_SCREW_COLLISION_OR_CROWDING",
+    "MEMBRANE_SPAN_UNSUPPORTED": "MEMBRANE_SPAN_UNSUPPORTED",
+    "DEFECT_COVERAGE_INSUFFICIENT": "DEFECT_COVERAGE_INSUFFICIENT",
+    "SCREW_CATALOG_DIMENSIONS_ASSUMED": "SCREW_CATALOG_DIMENSIONS_ASSUMED",
+    "DEFECT_TARGETS_UNSPECIFIED": "DEFECT_TARGETS_UNSPECIFIED",
+    "DEFECT_GRAFT_THICKNESS_ASSUMED": "DEFECT_GRAFT_THICKNESS_ASSUMED",
+    "ANATOMICAL_OBSTACLES_UNSPECIFIED": "ANATOMICAL_OBSTACLES_UNSPECIFIED",
+}
+_a216_NON_NEG_METRIC_KEYS: FrozenSet[str] = frozenset(
+    {
+        "min_intraosseous_purchase_mm",
+        "max_apical_overpenetration_mm",
+        "min_tenting_standoff_mm",
+        "max_tenting_standoff_mm",
+        "max_inter_screw_span_mm",
+    }
+)
+_a216_ALL_METRIC_KEYS: Tuple[str, ...] = (
+    "min_intraosseous_purchase_mm",
+    "max_apical_overpenetration_mm",
+    "min_tenting_standoff_mm",
+    "max_tenting_standoff_mm",
+    "min_obstacle_clearance_mm",
+    "min_head_obstacle_clearance_mm",
+    "min_inter_screw_clearance_mm",
+    "min_inter_screw_head_clearance_mm",
+    "max_inter_screw_span_mm",
+    "min_defect_graft_thickness_mm",
+    "min_defect_thickness_margin_mm",
+)
+_a216_UNKNOWN_QC_STATUS: str = (
+    "UNKNOWN (QC_UNAVAILABLE) · QC vít chống sập màng GBR (tenting) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+_a216_FAIL_QC_STATUS: str = (
+    "FAIL · QC vít chống sập màng GBR (tenting) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__ = [
+    *__all__,
+    "DEFAULT_GBR_TENTING_QC_PRESET",
+    "GbrTentingQCPreset",
+    "load_gbr_tenting_qc_preset",
+    "evaluate_chairside_gbr_tenting_qc",
+    "format_gbr_tenting_qc_status",
+]
+
+
+class GbrTentingQCPreset:
+    """Standalone-safe immutable preset for chairside GBR tenting-screw & dome QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "assumed_screw_total_length_mm",
+        "assumed_screw_shaft_radius_mm",
+        "assumed_screw_head_radius_mm",
+        "assumed_target_tenting_standoff_mm",
+        "assumed_required_graft_thickness_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: Any,
+        assumed_screw_total_length_mm: float,
+        assumed_screw_shaft_radius_mm: float,
+        assumed_screw_head_radius_mm: float,
+        assumed_target_tenting_standoff_mm: float,
+        assumed_required_graft_thickness_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        if type(self) is not GbrTentingQCPreset:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: SUBCLASS_FORBIDDEN")
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "assumed_screw_total_length_mm", assumed_screw_total_length_mm)
+        object.__setattr__(self, "assumed_screw_shaft_radius_mm", assumed_screw_shaft_radius_mm)
+        object.__setattr__(self, "assumed_screw_head_radius_mm", assumed_screw_head_radius_mm)
+        object.__setattr__(self, "assumed_target_tenting_standoff_mm", assumed_target_tenting_standoff_mm)
+        object.__setattr__(self, "assumed_required_graft_thickness_mm", assumed_required_graft_thickness_mm)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("GbrTentingQCPreset is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("GbrTentingQCPreset is immutable")
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return (
+            self.schema_version,
+            self.preset_id,
+            self.preset_source,
+            self.thresholds,
+            self.assumed_screw_total_length_mm,
+            self.assumed_screw_shaft_radius_mm,
+            self.assumed_screw_head_radius_mm,
+            self.assumed_target_tenting_standoff_mm,
+            self.assumed_required_graft_thickness_mm,
+            self.disclaimer_vi,
+            self.frame,
+            self.units,
+            self.evidence_tier,
+            self.review_mode,
+            self.requires_doctor_confirmation,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not GbrTentingQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        return (
+            "GbrTentingQCPreset("
+            f"schema_version={self.schema_version!r}, "
+            f"preset_id={self.preset_id!r}, "
+            f"preset_source={self.preset_source!r}, "
+            f"frame={self.frame!r}, "
+            f"units={self.units!r}, "
+            f"evidence_tier={self.evidence_tier!r}, "
+            f"review_mode={self.review_mode!r}, "
+            f"requires_doctor_confirmation={self.requires_doctor_confirmation!r})"
+        )
+
+
+def _a216_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a216_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a216_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a216_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a216_reject_non_finite_constant(_token: str) -> Any:
+    raise GbrTentingStepError("gbr_tenting_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a216_reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a216_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    max_value: float,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _ISFINITE(fv):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a216_COPYSIGN(1.0, fv) < 0.0:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if abs(fv) > max_value:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < 0.0:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: NEGATIVE_PARAMETER_REJECTED")
+    else:
+        if fv <= 0.0:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: NON_POSITIVE_PARAMETER_REJECTED")
+    return _clean_zero(fv)
+
+
+def _a216_preset_exact_int(value: object, *, min_value: int, max_value: int) -> int:
+    if type(value) is not int or value < min_value or value > max_value:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_INT_PARAMETER")
+    return value
+
+
+def _a216_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a216_MAX_DISCLAIMER_CHARS:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: DISCLAIMER_TOO_LONG")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a216_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a216_PHI_F06_GUARD_ERROR:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _a216_is_macos_root_alias(path: _a216_Path) -> bool:
+    return _a216_sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _a216_assert_not_symlink_or_junction(cur: _a216_Path) -> None:
+    if _a216_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise GbrTentingStepError("gbr_tenting_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a216_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise GbrTentingStepError("gbr_tenting_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a216_os.lstat(cur)
+    except GbrTentingStepError:
+        raise
+    except OSError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _a216_stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _a216_WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a216_assert_no_symlink_chain(path: _a216_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a216_Path] = None
+        for part in path.parts:
+            cur = _a216_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a216_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a216_Path.cwd() / path
+        except OSError:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a216_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a216_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a216_read_regular_preset_text(path: _a216_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with double TOCTOU guard."""
+    _a216_assert_no_symlink_chain(path)
+    try:
+        lst = _a216_os.lstat(path)
+    except OSError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a216_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a216_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a216_stat.S_ISREG(lst.st_mode)
+    ):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a216_MAX_PRESET_BYTES:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a216_os.lstat(resolved)
+    except OSError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a216_stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a216_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a216_stat.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a216_MAX_PRESET_BYTES:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a216_os.O_RDONLY | getattr(_a216_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _a216_os.open(_a216_os.fspath(path), flags)
+    except OSError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a216_os.fstat(fd)
+        if (
+            not _a216_stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _a216_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+            or (rst.st_dev, rst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a216_os.read(fd, _a216_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a216_MAX_PRESET_BYTES:
+                raise GbrTentingStepError("gbr_tenting_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except GbrTentingStepError:
+        raise
+    except OSError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a216_os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_UTF8") from None
+
+
+def load_gbr_tenting_qc_preset(
+    preset_path: Optional[_a216_Union[_a216_Path, str, _a216_os.PathLike]] = None,
+) -> GbrTentingQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/gbr_tenting_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_GBR_TENTING_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise GbrTentingStepError("gbr_tenting_qc_preset: EMPTY_PRESET_PATH")
+        path = _a216_Path(preset_path)
+    elif isinstance(preset_path, _a216_os.PathLike):
+        try:
+            raw_fspath = _a216_os.fspath(preset_path)
+        except (TypeError, ValueError, AttributeError, RuntimeError):
+            raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise GbrTentingStepError("gbr_tenting_qc_preset: EMPTY_PRESET_PATH")
+        path = _a216_Path(raw_fspath)
+    else:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a216_read_regular_preset_text(path)
+    try:
+        raw = _a216_JSON_LOADS(
+            text,
+            parse_constant=_a216_reject_non_finite_constant,
+            object_pairs_hook=_a216_reject_duplicate_keys,
+        )
+    except GbrTentingStepError:
+        raise
+    except (_a216_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a216_PRESET_TOP_KEYS:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a216_is_valid_preset_token(preset_id):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _VALIDATE_CLEAN_ID(preset_id, field_name="preset_id")
+    except _a216_PHI_F06_GUARD_ERROR:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a216_ALLOWED_PRESET_SOURCES:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise GbrTentingStepError("gbr_tenting_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise GbrTentingStepError("gbr_tenting_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise GbrTentingStepError("gbr_tenting_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise GbrTentingStepError("gbr_tenting_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a216_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a216_PRESET_ASSUMPTIONS_KEYS:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_len = _a216_preset_exact_float(
+        assumptions["assumed_screw_total_length_mm"], allow_zero=False, max_value=50.0
+    )
+    assumed_shaft_r = _a216_preset_exact_float(
+        assumptions["assumed_screw_shaft_radius_mm"], allow_zero=False, max_value=10.0
+    )
+    assumed_head_r = _a216_preset_exact_float(
+        assumptions["assumed_screw_head_radius_mm"], allow_zero=False, max_value=10.0
+    )
+    assumed_standoff = _a216_preset_exact_float(
+        assumptions["assumed_target_tenting_standoff_mm"], allow_zero=True, max_value=50.0
+    )
+    assumed_graft_th = _a216_preset_exact_float(
+        assumptions["assumed_required_graft_thickness_mm"], allow_zero=False, max_value=20.0
+    )
+    if assumed_shaft_r > assumed_head_r or not (0.0 <= assumed_standoff < assumed_len):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVERTED_ASSUMPTION_BOUNDS")
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    min_screws = _a216_preset_exact_int(params["min_tenting_screws"], min_value=1, max_value=_MAX_SCREWS)
+    min_purchase = _a216_preset_exact_float(
+        params["min_intraosseous_purchase_mm"], allow_zero=False, max_value=_MAX_DIMENSION_MM
+    )
+    max_overpen = _a216_preset_exact_float(
+        params["max_apical_overpenetration_mm"], allow_zero=True, max_value=_MAX_DIMENSION_MM
+    )
+    min_dome = _a216_preset_exact_float(
+        params["min_tenting_dome_height_mm"], allow_zero=True, max_value=_MAX_DIMENSION_MM
+    )
+    max_dome = _a216_preset_exact_float(
+        params["max_tenting_dome_height_mm"], allow_zero=False, max_value=_MAX_DIMENSION_MM
+    )
+    min_obs_clr = _a216_preset_exact_float(
+        params["min_obstacle_clearance_mm"], allow_zero=True, max_value=_MAX_DIMENSION_MM
+    )
+    min_isc_clr = _a216_preset_exact_float(
+        params["min_inter_screw_clearance_mm"], allow_zero=True, max_value=_MAX_DIMENSION_MM
+    )
+    max_span = _a216_preset_exact_float(
+        params["max_inter_screw_span_mm"], allow_zero=False, max_value=_MAX_DIMENSION_MM
+    )
+    if max_dome < min_dome:
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVERTED_PARAMETER_BOUNDS")
+
+    try:
+        thresholds = _THR_CLS(
+            min_tenting_screws=min_screws,
+            min_intraosseous_purchase_mm=min_purchase,
+            max_apical_overpenetration_mm=max_overpen,
+            min_tenting_dome_height_mm=min_dome,
+            max_tenting_dome_height_mm=max_dome,
+            min_obstacle_clearance_mm=min_obs_clr,
+            min_inter_screw_clearance_mm=min_isc_clr,
+            max_inter_screw_span_mm=max_span,
+        )
+    except (
+        _QC_ERROR_CLS,
+        _a216_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise GbrTentingStepError("gbr_tenting_qc_preset: INVALID_THRESHOLDS") from None
+
+    return GbrTentingQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_screw_total_length_mm=assumed_len,
+        assumed_screw_shaft_radius_mm=assumed_shaft_r,
+        assumed_screw_head_radius_mm=assumed_head_r,
+        assumed_target_tenting_standoff_mm=assumed_standoff,
+        assumed_required_graft_thickness_mm=assumed_graft_th,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a216_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (no numpy dependency)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise GbrTentingStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _a216_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise GbrTentingStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (ArithmeticError, TypeError, ValueError, RuntimeError):
+        raise GbrTentingStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _ISFINITE(fv):
+        raise GbrTentingStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _a216_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_ABS_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce tuple, list, or 1D (3,) non-bool ndarray into plain Python float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype.__module__ == "numpy"
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise GbrTentingStepError(f"{code_prefix}: INVALID_VEC3")
+        try:
+            raw_seq = value.tolist()  # type: ignore[union-attr]
+        except (ValueError, TypeError, ArithmeticError, LookupError, AttributeError, RuntimeError):
+            raise GbrTentingStepError(f"{code_prefix}: INVALID_VEC3") from None
+        if type(raw_seq) is not list:
+            raise GbrTentingStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise GbrTentingStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise GbrTentingStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a216_coerce_float(raw_seq[0], code_prefix),
+        _a216_coerce_float(raw_seq[1], code_prefix),
+        _a216_coerce_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise GbrTentingStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a216_normalize_dir(vec: Tuple[float, float, float], code_prefix: str) -> Tuple[float, float, float]:
+    """Scale-safe unit direction vector immune to 1e200 overflow and 1e-300 underflow."""
+    x, y, z = vec
+    scale = max(abs(x), abs(y), abs(z))
+    if not _ISFINITE(scale) or scale == 0.0:
+        raise GbrTentingStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    sx, sy, sz = x / scale, y / scale, z / scale
+    sn = _HYPOT(sx, sy, sz)
+    if not _ISFINITE(sn) or sn <= 0.0:
+        raise GbrTentingStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    ux, uy, uz = _clean_zero(sx / sn), _clean_zero(sy / sn), _clean_zero(sz / sn)
+    nrm2 = _HYPOT(ux, uy, uz)
+    if not _ISFINITE(nrm2) or nrm2 <= 0.0:
+        raise GbrTentingStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (_clean_zero(ux / nrm2), _clean_zero(uy / nrm2), _clean_zero(uz / nrm2))
+
+
+def _a216_coerce_ordered_items(raw: object, label: str, max_items: int) -> List[Any]:
+    if raw is None or isinstance(
+        raw, (bool, str, bytes, bytearray, memoryview, _a216_Mapping, set, frozenset)
+    ):
+        raise GbrTentingStepError(f"{label}: EXPECTED_ORDERED_SEQUENCE")
+    vtype = type(raw)
+    if vtype.__module__ == "numpy" and vtype.__name__ == "ndarray" and getattr(raw, "ndim", None) == 0:
+        raise GbrTentingStepError(f"{label}: EXPECTED_ORDERED_SEQUENCE")
+    if not isinstance(raw, _a216_Iterable):
+        raise GbrTentingStepError(f"{label}: EXPECTED_ORDERED_SEQUENCE")
+    items: List[Any] = []
+    try:
+        for item in raw:
+            if len(items) >= max_items:
+                raise GbrTentingStepError(f"{label}: EXCEEDS_MAX_ITEMS")
+            items.append(item)
+    except GbrTentingStepError:
+        raise
+    except (ValueError, TypeError, ArithmeticError, LookupError, AttributeError, RuntimeError):
+        raise GbrTentingStepError(f"{label}: ITERATION_FAILED") from None
+    return items
+
+
+def _a216_coerce_screws(
+    screws: Sequence[Any],
+    preset: GbrTentingQCPreset,
+) -> Tuple[Tuple[Any, ...], bool]:
+    raw_items = _a216_coerce_ordered_items(screws, "screws", _MAX_SCREWS)
+    specs: List[Any] = []
+    screw_ids: List[str] = []
+    screw_dims_assumed = False
+
+    for item in raw_items:
+        if type(item) is _SCREW_SPEC_CLS:
+            try:
+                sd = _SCREW_SPEC_CLS.validate(item)
+            except (
+                _QC_ERROR_CLS,
+                _a216_PHI_F06_GUARD_ERROR,
+                ValueError,
+                TypeError,
+                ArithmeticError,
+                LookupError,
+                AttributeError,
+                RuntimeError,
+            ):
+                raise GbrTentingStepError("screws: INVALID_SCREW_SPEC") from None
+            specs.append(item)
+            screw_ids.append(sd["screw_id"])
+            continue
+
+        if not _plain_string_dict(item):
+            raise GbrTentingStepError("screws: EXPECTED_TENTING_SCREW_SPEC_OR_PLAIN_DICT")
+        keys = set(item.keys())
+        if not _a216_SCREW_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_a216_SCREW_ALLOWED_KEYS):
+            raise GbrTentingStepError("screws: INVALID_SCREW_DICT_KEYS")
+
+        try:
+            sid = _VALIDATE_CLEAN_ID(
+                item["screw_id"],
+                field_name="screw_id",
+                ascii_only=False,
+                max_len=128,
+                allow_iso_utc=False,
+            )
+        except _a216_PHI_F06_GUARD_ERROR:
+            raise GbrTentingStepError("screws: INVALID_SCREW_ID") from None
+
+        hc = _a216_coerce_vec3(item["head_center_lps"], "screws.head_center_lps", max_abs=_MAX_ABS_COORD_MM)
+        ax_raw = _a216_coerce_vec3(item["axis_head_to_tip_lps"], "screws.axis_head_to_tip_lps", max_abs=None)
+        u_ax = _a216_normalize_dir(ax_raw, "screws.axis_head_to_tip_lps")
+
+        if "total_length_mm" in item:
+            tlen = _a216_coerce_float(item["total_length_mm"], "screws.total_length_mm")
+        else:
+            tlen = preset.assumed_screw_total_length_mm
+            screw_dims_assumed = True
+
+        if "shaft_radius_mm" in item:
+            srad = _a216_coerce_float(item["shaft_radius_mm"], "screws.shaft_radius_mm")
+        else:
+            srad = preset.assumed_screw_shaft_radius_mm
+            screw_dims_assumed = True
+
+        if "head_radius_mm" in item:
+            hrad = _a216_coerce_float(item["head_radius_mm"], "screws.head_radius_mm")
+        else:
+            hrad = preset.assumed_screw_head_radius_mm
+            screw_dims_assumed = True
+
+        if "target_tenting_standoff_mm" in item:
+            t_st = _a216_coerce_float(item["target_tenting_standoff_mm"], "screws.target_tenting_standoff_mm")
+        else:
+            t_st = preset.assumed_target_tenting_standoff_mm
+            screw_dims_assumed = True
+
+        try:
+            spec = _SCREW_SPEC_CLS(
+                screw_id=sid,
+                head_center_lps=hc,
+                axis_head_to_tip_lps=u_ax,
+                total_length_mm=tlen,
+                shaft_radius_mm=srad,
+                head_radius_mm=hrad,
+                target_tenting_standoff_mm=t_st,
+            )
+        except (
+            _QC_ERROR_CLS,
+            _a216_PHI_F06_GUARD_ERROR,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+            LookupError,
+            AttributeError,
+            RuntimeError,
+        ):
+            raise GbrTentingStepError("screws: INVALID_SCREW_SPEC") from None
+        specs.append(spec)
+        screw_ids.append(sid)
+
+    _check_unique_unicode(screw_ids, "screws")
+    return tuple(specs), screw_dims_assumed
+
+
+def _a216_coerce_defect_targets(
+    defect_targets: Optional[Sequence[Any]],
+    preset: GbrTentingQCPreset,
+) -> Tuple[Tuple[Any, ...], bool, bool]:
+    if defect_targets is None:
+        return (), True, False
+    raw_items = _a216_coerce_ordered_items(defect_targets, "defect_targets", _MAX_TARGETS)
+    if len(raw_items) == 0:
+        return (), True, False
+
+    specs: List[Any] = []
+    target_ids: List[str] = []
+    graft_thickness_assumed = False
+
+    for item in raw_items:
+        if type(item) is _DEFECT_SPEC_CLS:
+            try:
+                dtd = _DEFECT_SPEC_CLS.validate(item)
+            except (
+                _QC_ERROR_CLS,
+                _a216_PHI_F06_GUARD_ERROR,
+                ValueError,
+                TypeError,
+                ArithmeticError,
+                LookupError,
+                AttributeError,
+                RuntimeError,
+            ):
+                raise GbrTentingStepError("defect_targets: INVALID_DEFECT_TARGET_SPEC") from None
+            specs.append(item)
+            target_ids.append(dtd["target_id"])
+            continue
+
+        if not _plain_string_dict(item):
+            raise GbrTentingStepError("defect_targets: EXPECTED_DEFECT_TARGET_SPEC_OR_PLAIN_DICT")
+        keys = set(item.keys())
+        if not _a216_TARGET_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_a216_TARGET_ALLOWED_KEYS):
+            raise GbrTentingStepError("defect_targets: INVALID_DEFECT_TARGET_DICT_KEYS")
+
+        try:
+            tid = _VALIDATE_CLEAN_ID(
+                item["target_id"],
+                field_name="target_id",
+                ascii_only=False,
+                max_len=128,
+                allow_iso_utc=False,
+            )
+        except _a216_PHI_F06_GUARD_ERROR:
+            raise GbrTentingStepError("defect_targets: INVALID_DEFECT_TARGET_ID") from None
+
+        pt = _a216_coerce_vec3(
+            item["defect_point_lps"], "defect_targets.defect_point_lps", max_abs=_MAX_ABS_COORD_MM
+        )
+        if "required_graft_thickness_mm" in item:
+            req_t = _a216_coerce_float(
+                item["required_graft_thickness_mm"], "defect_targets.required_graft_thickness_mm"
+            )
+        else:
+            req_t = preset.assumed_required_graft_thickness_mm
+            graft_thickness_assumed = True
+
+        try:
+            spec = _DEFECT_SPEC_CLS(
+                target_id=tid,
+                defect_point_lps=pt,
+                required_graft_thickness_mm=req_t,
+            )
+        except (
+            _QC_ERROR_CLS,
+            _a216_PHI_F06_GUARD_ERROR,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+            LookupError,
+            AttributeError,
+            RuntimeError,
+        ):
+            raise GbrTentingStepError("defect_targets: INVALID_DEFECT_TARGET_SPEC") from None
+        specs.append(spec)
+        target_ids.append(tid)
+
+    _check_unique_unicode(target_ids, "defect_targets")
+    return tuple(specs), False, graft_thickness_assumed
+
+
+def _a216_coerce_planned_implants(
+    planned_implants: Optional[Sequence[Any]],
+) -> Tuple[Any, ...]:
+    if planned_implants is None:
+        return ()
+    raw_items = _a216_coerce_ordered_items(planned_implants, "planned_implants", _MAX_OBSTACLES)
+    out: List[Any] = []
+
+    for idx, entry in enumerate(raw_items, start=1):
+        if type(entry) in (tuple, list):
+            if len(entry) != 2:
+                raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_ENTRY")
+            raw_id, pose = entry[0], entry[1]
+            if type(raw_id) is int:
+                if raw_id not in _a216_VALID_PERMANENT_FDI:
+                    raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_ID")
+                obs_id = f"IMPLANT-FDI-{raw_id}"
+            elif type(raw_id) is str:
+                try:
+                    obs_id = _VALIDATE_CLEAN_ID(
+                        raw_id,
+                        field_name="planned_implant_id",
+                        ascii_only=False,
+                        max_len=128,
+                        allow_iso_utc=False,
+                    )
+                except _a216_PHI_F06_GUARD_ERROR:
+                    raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_ID") from None
+            else:
+                raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_ID")
+        else:
+            if entry is None or isinstance(
+                entry, (bool, int, float, str, bytes, bytearray, memoryview, _a216_Mapping, set, frozenset)
+            ):
+                raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_ENTRY")
+            obs_id = f"IMPLANT-{idx}"
+            pose = entry
+
+        if pose is None or isinstance(
+            pose,
+            (bool, int, float, str, bytes, bytearray, memoryview, _a216_Mapping, list, tuple, set, frozenset),
+        ):
+            raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_POSE")
+
+        try:
+            raw_plat = pose.platform_lps
+            raw_axis = pose.axis_lps
+            raw_diam = pose.diameter_mm
+            raw_len = pose.length_mm
+        except (ValueError, TypeError, ArithmeticError, LookupError, AttributeError, RuntimeError):
+            raise GbrTentingStepError("planned_implants: INVALID_IMPLANT_POSE") from None
+
+        plat = _a216_coerce_vec3(raw_plat, "planned_implants.platform_lps", max_abs=_MAX_ABS_COORD_MM)
+        ax_vec = _a216_coerce_vec3(raw_axis, "planned_implants.axis_lps", max_abs=None)
+        # EditPose.axis_lps runs platform -> apex; DO NOT NEGATE for GBR planned-implant polyline.
+        u_ax = _a216_normalize_dir(ax_vec, "planned_implants.axis_lps")
+        diam = _a216_coerce_float(raw_diam, "planned_implants.diameter_mm")
+        length = _a216_coerce_float(raw_len, "planned_implants.length_mm")
+        if not (0.0 < diam <= _MAX_DIMENSION_MM):
+            raise GbrTentingStepError("planned_implants.diameter_mm: OUT_OF_RANGE")
+        if not (_MIN_POLYLINE_SEG_MM < length <= _MAX_DIMENSION_MM):
+            raise GbrTentingStepError("planned_implants.length_mm: OUT_OF_RANGE")
+
+        apex = (
+            _clean_zero(plat[0] + length * u_ax[0]),
+            _clean_zero(plat[1] + length * u_ax[1]),
+            _clean_zero(plat[2] + length * u_ax[2]),
+        )
+        if not all(_ISFINITE(c) and abs(c) <= _MAX_ABS_COORD_MM for c in apex):
+            raise GbrTentingStepError("planned_implants: APEX_OUT_OF_RANGE")
+
+        safety_radius = _clean_zero(0.5 * diam)
+        try:
+            ob_spec = _OBSTACLE_SPEC_CLS(
+                obstacle_id=obs_id,
+                obstacle_kind="planned_implant",
+                points_lps=(plat, apex),
+                safety_radius_mm=safety_radius,
+            )
+        except (
+            _QC_ERROR_CLS,
+            _a216_PHI_F06_GUARD_ERROR,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+            LookupError,
+            AttributeError,
+            RuntimeError,
+        ):
+            raise GbrTentingStepError("planned_implants: INVALID_OBSTACLE_SPEC") from None
+        out.append(ob_spec)
+
+    return tuple(out)
+
+
+def _a216_coerce_anatomical_obstacles(
+    anatomical_obstacles: Optional[Sequence[Any]],
+) -> Tuple[Any, ...]:
+    if anatomical_obstacles is None:
+        return ()
+    raw_items = _a216_coerce_ordered_items(anatomical_obstacles, "anatomical_obstacles", _MAX_OBSTACLES)
+    out: List[Any] = []
+    for item in raw_items:
+        if type(item) is not _OBSTACLE_SPEC_CLS:
+            raise GbrTentingStepError("anatomical_obstacles: EXPECTED_GBR_OBSTACLE_POLYLINE_SPEC")
+        try:
+            _OBSTACLE_SPEC_CLS.validate(item)
+        except (
+            _QC_ERROR_CLS,
+            _a216_PHI_F06_GUARD_ERROR,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+            LookupError,
+            AttributeError,
+            RuntimeError,
+        ):
+            raise GbrTentingStepError("anatomical_obstacles: INVALID_OBSTACLE_SPEC") from None
+        out.append(item)
+    return tuple(out)
+
+
+def evaluate_chairside_gbr_tenting_qc(
+    screws: Sequence[Any],
+    bone_vertices_lps: Any,
+    bone_faces: Any,
+    *,
+    defect_targets: Optional[Sequence[Any]] = None,
+    planned_implants: Optional[Sequence[Any]] = None,
+    anatomical_obstacles: Optional[Sequence[Any]] = None,
+    preset_path: Optional[_a216_Union[_a216_Path, str, _a216_os.PathLike]] = None,
+    case_tag: str = "step4_gbr_tenting_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-147 GBR tenting-screw & membrane dome QC.
+
+    - Strict anti-forgery inputs: screws must be exact ``TentingScrewSpec`` or plain ``dict``;
+      defect targets must be exact ``DefectCoverageTargetSpec`` or plain ``dict``; anatomical
+      obstacles must be exact ``GbrObstaclePolylineSpec``.
+    - Planned implant poses (``EditPose`` or ``(raw_id, pose)``) are converted to
+      ``planned_implant`` polylines along ``platform + length * axis_lps`` (no negation) with
+      ``safety_radius_mm = 0.5 * diameter_mm`` and deterministic IDs ``IMPLANT-{k}``.
+    - Rule 5 (No Forged PASS): omitted screw catalog dimensions, unspecified defect targets,
+      assumed required graft thickness, or missing non-implant anatomical obstacles downgrade
+      an upstream ``PASS`` to ``UNKNOWN`` while preserving any upstream ``FAIL``.
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    try:
+        clean_case_tag = _VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
+    except _a216_PHI_F06_GUARD_ERROR:
+        raise GbrTentingStepError("case_tag: INVALID_CASE_TAG") from None
+
+    preset = load_gbr_tenting_qc_preset(preset_path)
+
+    screw_specs, screw_dims_assumed = _a216_coerce_screws(screws, preset)
+    target_specs, targets_unspecified, graft_thickness_assumed = _a216_coerce_defect_targets(
+        defect_targets, preset
+    )
+    planned_obstacle_specs = _a216_coerce_planned_implants(planned_implants)
+    anat_obstacle_specs = _a216_coerce_anatomical_obstacles(anatomical_obstacles)
+
+    merged_obstacles = planned_obstacle_specs + anat_obstacle_specs
+    if len(merged_obstacles) > _MAX_OBSTACLES:
+        raise GbrTentingStepError("obstacles: EXCEEDS_MAX_ITEMS")
+    _check_unique_unicode([ob.obstacle_id for ob in merged_obstacles], "obstacles")
+
+    has_non_implant_anat = any(ob.obstacle_kind != "planned_implant" for ob in merged_obstacles)
+    anatomical_obstacles_unspecified = not has_non_implant_anat
+
+    try:
+        qc = _a216_EVAL_QC(
+            screw_specs,
+            bone_vertices_lps=bone_vertices_lps,
+            bone_faces=bone_faces,
+            defect_targets=target_specs,
+            obstacles=merged_obstacles,
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (
+        _QC_ERROR_CLS,
+        _a216_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise GbrTentingStepError("gbr_tenting_qc: EVALUATION_FAILED") from None
+
+    try:
+        diag = _a216_DIAGNOSTICS_FN(
+            qc,
+            case_tag=clean_case_tag,
+            review_graph=review_graph,
+            bone_vertices_lps=bone_vertices_lps,
+            bone_faces=bone_faces,
+        )
+    except GbrTentingStepError:
+        raise
+    except (
+        _QC_ERROR_CLS,
+        _a216_PHI_F06_GUARD_ERROR,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        LookupError,
+        AttributeError,
+        RuntimeError,
+    ):
+        raise GbrTentingStepError("gbr_tenting_qc: DIAGNOSTICS_FAILED") from None
+
+    adapter_list: List[str] = []
+    if screw_dims_assumed:
+        adapter_list.append("SCREW_CATALOG_DIMENSIONS_ASSUMED")
+    if targets_unspecified:
+        adapter_list.append("DEFECT_TARGETS_UNSPECIFIED")
+    if graft_thickness_assumed:
+        adapter_list.append("DEFECT_GRAFT_THICKNESS_ASSUMED")
+    if anatomical_obstacles_unspecified:
+        adapter_list.append("ANATOMICAL_OBSTACLES_UNSPECIFIED")
+    adapter_reasons: Tuple[str, ...] = tuple(adapter_list)
+
+    upstream_status: str = diag["status"]
+    upstream_reasons: Tuple[str, ...] = tuple(diag["failure_reasons"])
+    if upstream_status == "FAIL":
+        effective_status = "FAIL"
+    elif upstream_status == "UNKNOWN" or len(adapter_reasons) > 0:
+        effective_status = "UNKNOWN"
+    else:
+        effective_status = "PASS"
+    effective_passed = effective_status == "PASS"
+    failure_reasons: Tuple[str, ...] = tuple(dict.fromkeys(upstream_reasons + adapter_reasons))
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "status": effective_status,
+        "effective_status": effective_status,
+        "upstream_status": upstream_status,
+        "passed": effective_passed,
+        "failure_reasons": failure_reasons,
+        "upstream_reasons": upstream_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "n_screws": len(screw_specs),
+        "n_defect_targets": len(target_specs),
+        "n_planned_implants": len(planned_obstacle_specs),
+        "n_anatomical_obstacles": len(anat_obstacle_specs),
+        "n_obstacles": len(merged_obstacles),
+        "screw_catalog_dimensions_assumed": screw_dims_assumed,
+        "defect_targets_unspecified": targets_unspecified,
+        "defect_graft_thickness_assumed": graft_thickness_assumed,
+        "anatomical_obstacles_unspecified": anatomical_obstacles_unspecified,
+        "screw_metrics_assumed": screw_dims_assumed,
+        "defect_margin_assumed": (screw_dims_assumed or graft_thickness_assumed),
+        "obstacle_clearance_assumed": (screw_dims_assumed or anatomical_obstacles_unspecified),
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a216_display_reasons(reasons: Sequence[str]) -> Tuple[str, ...]:
+    return tuple(_a216_REASON_DISPLAY[r] for r in reasons)
+
+
+def format_gbr_tenting_qc_status(
+    bundle: Optional[_a216_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for GBR tenting-screw & dome QC.
+
+    - Independently re-verifies diagnostics consistency, Rule-5 downgrade flags, and
+      assumption-derived metric tags before formatting.
+    - Maps upstream reason codes through closed ``_a216_REASON_DISPLAY`` for F06-clean
+      prose (keeping raw codes intact in ``bundle``).
+    - Preserves verified ``FAIL`` via static ``_a216_FAIL_QC_STATUS`` if the display F06
+      gate ever trips, and fails closed to ``_a216_UNKNOWN_QC_STATUS`` on tamper or error.
+    - Never echoes ``bone_mesh_sha256``, forward/back slashes, or micro symbols.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a216_Mapping):
+        return _a216_UNKNOWN_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    bundle_status = bundle.get("status")
+    bundle_effective_status = bundle.get("effective_status")
+    bundle_upstream_status = bundle.get("upstream_status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_upstream_reasons = bundle.get("upstream_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    screw_dims_assumed = bundle.get("screw_catalog_dimensions_assumed")
+    targets_unspecified = bundle.get("defect_targets_unspecified")
+    graft_thickness_assumed = bundle.get("defect_graft_thickness_assumed")
+    anat_unspecified = bundle.get("anatomical_obstacles_unspecified")
+    screw_metrics_assumed = bundle.get("screw_metrics_assumed")
+    defect_margin_assumed = bundle.get("defect_margin_assumed")
+    obs_clearance_assumed = bundle.get("obstacle_clearance_assumed")
+    n_screws = bundle.get("n_screws")
+    n_targets = bundle.get("n_defect_targets")
+    n_planned = bundle.get("n_planned_implants")
+    n_anat = bundle.get("n_anatomical_obstacles")
+    n_obs = bundle.get("n_obstacles")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _a216_ALLOWED_PRESET_SOURCES
+        or type(bundle.get("frame")) is not str
+        or bundle.get("frame") != "CBCT_LPS"
+        or type(bundle.get("units")) is not str
+        or bundle.get("units") != "mm"
+        or type(bundle.get("evidence_tier")) is not str
+        or bundle.get("evidence_tier") != "ESTIMATED"
+        or type(bundle.get("review_mode")) is not str
+        or bundle.get("review_mode") != "draft_ai"
+        or bundle.get("requires_doctor_confirmation") is not True
+        or type(bundle_status) is not str
+        or type(bundle_effective_status) is not str
+        or type(bundle_upstream_status) is not str
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_upstream_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+        or type(screw_dims_assumed) is not bool
+        or type(targets_unspecified) is not bool
+        or type(graft_thickness_assumed) is not bool
+        or type(anat_unspecified) is not bool
+        or type(screw_metrics_assumed) is not bool
+        or type(defect_margin_assumed) is not bool
+        or type(obs_clearance_assumed) is not bool
+        or type(n_screws) is not int
+        or type(n_targets) is not int
+        or type(n_planned) is not int
+        or type(n_anat) is not int
+        or type(n_obs) is not int
+        or n_screws < 0
+        or n_screws > _MAX_SCREWS
+        or n_targets < 0
+        or n_targets > _MAX_TARGETS
+        or n_planned < 0
+        or n_anat < 0
+        or n_obs < 0
+        or n_obs > _MAX_OBSTACLES
+        or n_planned + n_anat != n_obs
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+
+    # Cross-check X-4 assumption-derived metric tags.
+    if (
+        screw_metrics_assumed is not screw_dims_assumed
+        or defect_margin_assumed is not (screw_dims_assumed or graft_thickness_assumed)
+        or obs_clearance_assumed is not (screw_dims_assumed or anat_unspecified)
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+
+    try:
+        _a216_validate_preset_disclaimer(disclaimer_vi)
+    except GbrTentingStepError:
+        return _a216_UNKNOWN_QC_STATUS
+
+    # Re-verify diagnostics contract metadata.
+    if (
+        diag.get("diagnostics_kind") != "gbr_tenting_screw_and_membrane_space_qc"
+        or diag.get("frame") != "CBCT_LPS"
+        or diag.get("units") != "mm"
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    diag_reasons = diag.get("failure_reasons")
+    mesh_topo_ok = diag.get("mesh_topology_valid")
+    if (
+        type(diag_status) is not str
+        or diag_status not in _ALLOWED_STATUSES
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+        or type(mesh_topo_ok) is not bool
+        or not isinstance(diag_reasons, (list, tuple))
+        or any(type(r) is not str or r not in _ALLOWED_REASONS for r in diag_reasons)
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (diag_status == "FAIL" and len(diag_reasons) == 0):
+        return _a216_UNKNOWN_QC_STATUS
+
+    if (
+        diag.get("n_screws") != n_screws
+        or diag.get("n_defect_targets") != n_targets
+        or diag.get("n_obstacles") != n_obs
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+
+    if targets_unspecified is not (n_targets == 0):
+        return _a216_UNKNOWN_QC_STATUS
+    if targets_unspecified and graft_thickness_assumed:
+        return _a216_UNKNOWN_QC_STATUS
+
+    diag_obs = diag.get("obstacles")
+    if type(diag_obs) is not list or len(diag_obs) != n_obs:
+        return _a216_UNKNOWN_QC_STATUS
+    has_non_implant_anat = False
+    for ob in diag_obs:
+        if type(ob) is not dict:
+            return _a216_UNKNOWN_QC_STATUS
+        okind = ob.get("obstacle_kind")
+        if type(okind) is not str or okind not in _ALLOWED_OBSTACLE_KINDS:
+            return _a216_UNKNOWN_QC_STATUS
+        if okind != "planned_implant":
+            has_non_implant_anat = True
+    if anat_unspecified is not (not has_non_implant_anat):
+        return _a216_UNKNOWN_QC_STATUS
+
+    # Independently recompute expected Rule-5 adapter reasons and effective verdict.
+    exp_adapter_list: List[str] = []
+    if screw_dims_assumed:
+        exp_adapter_list.append("SCREW_CATALOG_DIMENSIONS_ASSUMED")
+    if targets_unspecified:
+        exp_adapter_list.append("DEFECT_TARGETS_UNSPECIFIED")
+    if graft_thickness_assumed:
+        exp_adapter_list.append("DEFECT_GRAFT_THICKNESS_ASSUMED")
+    if anat_unspecified:
+        exp_adapter_list.append("ANATOMICAL_OBSTACLES_UNSPECIFIED")
+    expected_adapter_reasons = tuple(exp_adapter_list)
+    expected_upstream_reasons = tuple(diag_reasons)
+    if diag_status == "FAIL":
+        expected_status = "FAIL"
+    elif len(expected_adapter_reasons) > 0:
+        expected_status = "UNKNOWN"
+    else:
+        expected_status = "PASS"
+    expected_passed = expected_status == "PASS"
+    expected_reasons = tuple(dict.fromkeys(expected_upstream_reasons + expected_adapter_reasons))
+
+    if (
+        bundle_upstream_status != diag_status
+        or bundle_status != expected_status
+        or bundle_effective_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_upstream_reasons) != expected_upstream_reasons
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+        or tuple(bundle_reasons) != expected_reasons
+    ):
+        return _a216_UNKNOWN_QC_STATUS
+
+    metrics = diag.get("metrics")
+    if type(metrics) is not dict:
+        return _a216_UNKNOWN_QC_STATUS
+    for mk in _a216_ALL_METRIC_KEYS:
+        if mk not in metrics:
+            return _a216_UNKNOWN_QC_STATUS
+        mv = metrics[mk]
+        if not mesh_topo_ok:
+            if mv is not None:
+                return _a216_UNKNOWN_QC_STATUS
+        elif mv is not None:
+            if type(mv) is not float or not _ISFINITE(mv) or abs(mv) > _MAX_DIMENSION_MM:
+                return _a216_UNKNOWN_QC_STATUS
+            if mk in _a216_NON_NEG_METRIC_KEYS and mv < 0.0:
+                return _a216_UNKNOWN_QC_STATUS
+
+    # Tamper verification PASSED from here onward.
+    display_all_reasons = _a216_display_reasons(expected_reasons)
+    display_adapter_reasons = _a216_display_reasons(expected_adapter_reasons)
+
+    if expected_status == "PASS":
+        status_prefix = "PASS"
+    elif expected_status == "FAIL":
+        status_prefix = f"FAIL ({', '.join(display_all_reasons)})"
+    else:
+        status_prefix = f"UNKNOWN ({', '.join(display_all_reasons)})"
+
+    line1 = (
+        f"{status_prefix} · QC vít chống sập màng GBR (tenting) · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    if not mesh_topo_ok:
+        line2 = (
+            f"Vít: {n_screws} · Lưới xương không hợp lệ (MESH_TOPOLOGY_INVALID): "
+            "chưa thể đo độ lưu xương và vòm nâng"
+        )
+    else:
+        min_pur = metrics["min_intraosseous_purchase_mm"]
+        max_ovp = metrics["max_apical_overpenetration_mm"]
+        min_st = metrics["min_tenting_standoff_mm"]
+        max_st = metrics["max_tenting_standoff_mm"]
+        max_span = metrics["max_inter_screw_span_mm"]
+        min_obs = metrics["min_obstacle_clearance_mm"]
+        min_dt_th = metrics["min_defect_graft_thickness_mm"]
+        min_dt_mar = metrics["min_defect_thickness_margin_mm"]
+
+        assumed_suffix = " (giả định)" if screw_metrics_assumed else ""
+        pur_phrase = "chưa đo" if min_pur is None else f"{min_pur:.2f} mm{assumed_suffix}"
+        ovp_phrase = "chưa đo" if max_ovp is None else f"{max_ovp:.2f} mm{assumed_suffix}"
+        if min_st is None or max_st is None:
+            st_phrase = "chưa đo"
+        else:
+            st_phrase = f"{min_st:.2f}-{max_st:.2f} mm{assumed_suffix}"
+        span_phrase = "chưa đo" if max_span is None else f"{max_span:.2f} mm"
+
+        if anat_unspecified:
+            if min_obs is None:
+                obs_phrase = "chưa đo giải phẫu lân cận"
+            else:
+                obs_phrase = f"{min_obs:.2f} mm (chỉ implant dự kiến, giả định)"
+        elif min_obs is None:
+            obs_phrase = "chưa đo"
+        else:
+            obs_phrase = f"{min_obs:.2f} mm{assumed_suffix}"
+
+        if targets_unspecified:
+            graft_phrase = "chưa đo"
+        elif min_dt_th is None or min_dt_mar is None:
+            graft_phrase = "chưa phủ kín"
+        else:
+            mar_text = (
+                f"dư {min_dt_mar:.2f} mm"
+                if min_dt_mar >= 0.0
+                else f"thiếu {abs(min_dt_mar):.2f} mm"
+            )
+            if defect_margin_assumed:
+                graft_phrase = f"{min_dt_th:.2f} mm ({mar_text}, giả định)"
+            else:
+                graft_phrase = f"{min_dt_th:.2f} mm ({mar_text})"
+
+        line2 = (
+            f"Vít: {n_screws} · Độ lưu xương nhỏ nhất: {pur_phrase} · "
+            f"Xuyên chóp lớn nhất: {ovp_phrase} · Vòm nâng: {st_phrase} · "
+            f"Nhịp liên vít: {span_phrase} · Khoảng cách vật cản: {obs_phrase} · "
+            f"Bề dày ghép: {graft_phrase}"
+        )
+
+    assumed_notes: List[str] = []
+    if screw_dims_assumed:
+        assumed_notes.append("kích thước vít lấy từ preset")
+    if targets_unspecified:
+        assumed_notes.append("chưa khai báo điểm khuyết hổng")
+    if graft_thickness_assumed:
+        assumed_notes.append("bề dày ghép yêu cầu lấy từ preset")
+    if anat_unspecified:
+        assumed_notes.append("chưa khai báo cấu trúc giải phẫu lân cận")
+
+    if expected_status == "FAIL":
+        if display_adapter_reasons:
+            line3 = (
+                f"FAIL tính trên giá trị giả định ({', '.join(display_adapter_reasons)}): "
+                f"{', '.join(assumed_notes)} — cần bác sĩ xác nhận."
+            )
+        else:
+            line3 = (
+                "Thông số vít, điểm khuyết hổng và cấu trúc giải phẫu lân cận đã khai báo tường minh "
+                "(FAIL theo ngưỡng ESTIMATED) — cần bác sĩ xác nhận."
+            )
+    elif expected_status == "UNKNOWN":
+        line3 = (
+            f"Giả định chưa xác minh ({', '.join(display_adapter_reasons)}): "
+            f"{', '.join(assumed_notes)} — không thể đạt PASS, cần bác sĩ xác nhận."
+        )
+    else:
+        line3 = (
+            "Thông số vít, điểm khuyết hổng và cấu trúc giải phẫu lân cận đã khai báo tường minh "
+            "(ngưỡng vẫn là ESTIMATED) — cần bác sĩ xác nhận."
+        )
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a216_FAIL_QC_STATUS if expected_status == "FAIL" else _a216_UNKNOWN_QC_STATUS
+        try:
+            _VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a216_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a216_PHI_F06_GUARD_ERROR:
+            return _a216_FAIL_QC_STATUS if expected_status == "FAIL" else _a216_UNKNOWN_QC_STATUS
+
+    return "\n".join(lines)
