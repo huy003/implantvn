@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "preset_id": "guide_shrinkage_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định co ngót dị hướng nhựa in SLA hoặc DLP, độ méo bầu dục lỗ ống dẫn và sai lệch nhịp ngang cung hàm NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); hệ số co ngót và lan quang học là giả định chưa xác minh lô nhựa IFU và chưa xác minh hiệu chuẩn máy in thực tế; cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "resin_profile_id": "SLA_DLP_GUIDE_SHRINK_EST",
+    "xy_shrinkage_percent": 0.4,
+    "z_shrinkage_percent": 0.8,
+    "xy_cure_bleed_mm": 0.02,
+    "z_cure_bleed_mm": 0.03,
+    "default_precompensated": false
+  },
+  "parameters": {
+    "max_sleeve_bore_radial_error_mm": 0.06,
+    "max_sleeve_bore_ovality_mm": 0.05,
+    "max_cross_arch_span_drift_mm": 0.2,
+    "min_post_cure_wall_thickness_mm": 1.2,
+    "max_angular_axis_drift_deg": 0.5
+  }
+}
