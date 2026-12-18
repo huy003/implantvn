@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "preset_id": "papilla_platform_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định độ chìm bệ implant dưới mào xương, vách xương mặt ngoài và khoảng cách mào liên trụ NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định chưa đo: trụ ngang xương (bone_level) kết nối ngang mặt bệ (độ lùi chuyển bệ 0.0 mm), chưa đo điểm tiếp xúc bên và răng tự nhiên kế cận trừ khi nạp mốc riêng; mặt nạ xương trích từ phân đoạn AI chưa được bác sĩ duyệt; cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "fixture_type": "bone_level",
+    "abutment_to_platform_radius_ratio": 1.0,
+    "polished_collar_height_mm": 0.0,
+    "roi_radius_mm": 7.0,
+    "target_roi_voxel_mm": 0.4
+  },
+  "parameters": {
+    "min_subcrestal_sink_mm": -0.5,
+    "max_subcrestal_sink_mm": 2.5,
+    "min_tissue_level_supracrestal_collar_mm": 1.0,
+    "min_platform_switch_offset_mm": 0.0,
+    "min_implant_to_implant_crestal_mm": 3.0,
+    "min_implant_to_tooth_crestal_mm": 1.5,
+    "max_contact_to_bone_crest_papilla_mm": 5.0,
+    "min_buccal_collar_wall_mm": 1.5
+  }
+}

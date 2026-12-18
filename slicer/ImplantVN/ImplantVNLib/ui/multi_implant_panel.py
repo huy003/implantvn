@@ -1,14 +1,44 @@
 """Step 7 research drawer. Only the UI thread owns widgets and MRML nodes."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import math
+from threading import Event
 from typing import Optional
 
+from ivn.review import ReviewGraph
+
 from ..logic import multi_implant_step as multi
+from ..logic import papilla_platform_step as papilla_step
 from ..logic.guide_export_step import mesh_from_model_node, points_from_markups_node
 from ..logic.implant_edit import PlacementEditor, SlicerImplantScene
 from ..logic.mrml_bridge import model_node_from_mesh_lps
 from ..logic.real_sample import is_real_key
+
+_LOG = logging.getLogger(__name__)
+_PAPILLA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="papilla-qc")
+
+
+def _run_papilla_worker(
+    sites,
+    bone_labelmap,
+    buccal_dir_lps,
+    cancel_event,
+    case_tag="step7_multi_implant",
+):
+    """Background worker: computes PapillaPlatformQC only (never touches MRML or ReviewGraph)."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    return papilla_step.evaluate_multi_implant_papilla_platform_qc(
+        sites,
+        bone_labelmap=bone_labelmap,
+        buccal_dir_lps=buccal_dir_lps,
+        case_tag=case_tag,
+        review_graph=None,
+        include_diagnostics=False,
+        cancel_event=cancel_event,
+    )
 
 
 # Visible examples from the V2-21 bench, filled only on an explicit simulation selection.
@@ -30,6 +60,12 @@ _CAD = (
 
 
 class MultiImplantPanel:
+    _papilla_future = None
+    _papilla_cancel = None
+    papilla_qc_bundle = None
+    papilla_qc_error = None
+    papilla_label = None
+
     def __init__(self, owner):
         import ctk
         import qt
@@ -43,6 +79,10 @@ class MultiImplantPanel:
         self.primary_pose = self.editor.current_pose
         self.step = multi.MultiImplantStep()
         self.preview_node = None
+        self._papilla_future = None
+        self._papilla_cancel = None
+        self.papilla_qc_bundle = None
+        self.papilla_qc_error = None
         self._observers = []
         self._disposed = False
         self._visible = True
@@ -133,6 +173,12 @@ class MultiImplantPanel:
         self.remove_button = button(layout, "Xóa trụ đang chọn", self._remove)
         self.order = note(layout, "Chọn một hàng để kéo trụ đó trong 3D/MPR.")
         node(layout, "axis", "3 mốc hướng lắp · gốc → phía chóp (+Z) → phía gần/xa (+X)", "MarkupsFiducial")
+        node(
+            layout,
+            "buccal",
+            "2 mốc hướng má ngoài (gốc → phía má, tùy chọn — để trống = chưa kiểm vách má)",
+            "MarkupsFiducial",
+        )
         inputs(layout, "Giới hạn đánh giá (mm, °)", _LIMITS)
         self.evaluate_button = button(layout, "Đánh giá các trụ", lambda: self._run(False))
         self.bridge_box = ctk.ctkCollapsibleButton()
@@ -154,6 +200,7 @@ class MultiImplantPanel:
         self.preview_button = button(cad, "Xem trước cầu phục hình (ESTIMATED)", lambda: self._run(True))
         self.cancel_button = button(layout, "Hủy / xóa kết quả", self.invalidate)
         self.status = note(layout, "")
+        self.papilla_label = note(layout, "")
         self.report = qt.QPlainTextEdit()
         self.report.setReadOnly(True)
         self.report.setMaximumHeight(180)
@@ -206,13 +253,18 @@ class MultiImplantPanel:
         )
 
     def _sync(self):
-        idle = self.step.future is None
+        idle = self.step.future is None and getattr(self, "_papilla_future", None) is None
         count = len(self.editors)
         self.add_button.setEnabled(count < 6 and self._catalog_ready())
         self.remove_button.setEnabled(count > 0)
         self.evaluate_button.setEnabled(idle and count >= 2)
         self.preview_button.setEnabled(idle and count >= 2 and self.confirm.checked)
-        self.cancel_button.setEnabled(not idle or self.step.result is not None)
+        self.cancel_button.setEnabled(
+            not idle
+            or self.step.result is not None
+            or getattr(self, "papilla_qc_bundle", None) is not None
+            or getattr(self, "papilla_qc_error", None) is not None
+        )
 
     def _confirmation_changed(self):
         if self.confirm.checked:
@@ -366,7 +418,96 @@ class MultiImplantPanel:
         self.step.start(request)
         self.status.setText("Đang đánh giá · An toàn UNKNOWN")
         self.timer.start()
+        self._start_papilla_qc(ctx)
         self._sync()
+
+    def _start_papilla_qc(self, ctx):
+        """Submit optional decoupled papilla & crestal platform QC after primary timer starts."""
+        try:
+            sites = tuple((int(fdi), ed.current_pose) for fdi, ed in self.editors.items())
+            if not sites:
+                raise ValueError("no_sites")
+            buccal_dir = None
+            buccal_box = getattr(self, "nodes", {}).get("buccal")
+            if buccal_box is not None and buccal_box.currentNode() is not None:
+                pts = self._points("buccal", 2)
+                if len(pts) != 2:
+                    raise ValueError("buccal_points_must_be_2")
+                buccal_dir = tuple(float(c) for c in (pts[1] - pts[0]))
+            bone_lm = multi.anatomy(self.bundle, ctx).bone
+            if bone_lm is None:
+                raise ValueError("missing_bone_labelmap")
+            cancel_event = Event()
+            self._papilla_cancel = cancel_event
+            self.papilla_qc_bundle = None
+            self.papilla_qc_error = None
+            self._papilla_future = _PAPILLA_EXECUTOR.submit(
+                _run_papilla_worker,
+                sites,
+                bone_lm,
+                buccal_dir,
+                cancel_event,
+                "step7_multi_implant",
+            )
+        except Exception:
+            self._papilla_future = None
+            self._papilla_cancel = None
+            self.papilla_qc_bundle = None
+            self.papilla_qc_error = "QC_UNAVAILABLE"
+            if getattr(self, "papilla_label", None) is not None:
+                self.papilla_label.setText(
+                    papilla_step.format_papilla_platform_qc_status(
+                        None, error_code="QC_UNAVAILABLE"
+                    )
+                )
+
+    def _stop_timer_if_idle(self):
+        step_future = getattr(getattr(self, "step", None), "future", None)
+        if step_future is None and getattr(self, "_papilla_future", None) is None:
+            timer = getattr(self, "timer", None)
+            if timer is not None:
+                timer.stop()
+
+    def _apply_papilla_to_report_and_preview(self):
+        bundle = getattr(self, "papilla_qc_bundle", None)
+        err = getattr(self, "papilla_qc_error", None)
+        if bundle is not None:
+            pap_text = papilla_step.format_papilla_platform_qc_status(bundle)
+            raw_status = bundle.get("status") if isinstance(bundle, dict) else None
+            pap_status = raw_status if raw_status in ("PASS", "FAIL", "UNKNOWN") else "UNKNOWN"
+        elif err is not None:
+            pap_text = papilla_step.format_papilla_platform_qc_status(None, error_code=err)
+            pap_status = "UNKNOWN"
+        else:
+            return
+        report = getattr(self, "report", None)
+        if report is not None:
+            to_plain = getattr(report, "toPlainText", None)
+            cur = to_plain() if callable(to_plain) else getattr(report, "plainText", "")
+            if cur is None:
+                cur = ""
+            if pap_text not in cur:
+                report.setPlainText((cur + "\n" + pap_text) if cur else pap_text)
+        preview_node = getattr(self, "preview_node", None)
+        if preview_node is not None:
+            try:
+                preview_node.SetAttribute("ImplantVN.PapillaPlatformQCStatus", pap_status)
+            except Exception as exc:
+                _LOG.warning("MultiImplantPanel: failed to tag preview_node papilla status (%s)", type(exc).__name__)
+
+    def _cancel_papilla(self):
+        cancel_ev = getattr(self, "_papilla_cancel", None)
+        self._papilla_cancel = None
+        if cancel_ev is not None:
+            cancel_ev.set()
+        pf = getattr(self, "_papilla_future", None)
+        self._papilla_future = None
+        if pf is not None:
+            pf.cancel()
+        self.papilla_qc_bundle = None
+        self.papilla_qc_error = None
+        if getattr(self, "papilla_label", None) is not None:
+            self.papilla_label.setText("")
 
     def _finish(self):
         if not self.active() or self.primary_pose != self.editor.current_pose:
@@ -383,12 +524,55 @@ class MultiImplantPanel:
                 self.invalidate()
                 return
         self._guard(self._publish)
+        if getattr(self, "_papilla_future", None) is not None:
+            self._guard(self._publish_papilla)
+
+    def _publish_papilla(self):
+        """Collect decoupled papilla QC result on UI thread; safe no-op on bare instances."""
+        pf = getattr(self, "_papilla_future", None)
+        if pf is None or not pf.done():
+            return
+        self._papilla_future = None
+        cancel_ev = getattr(self, "_papilla_cancel", None)
+        self._papilla_cancel = None
+        if cancel_ev is not None and cancel_ev.is_set():
+            self._stop_timer_if_idle()
+            return
+        try:
+            worker_bundle = pf.result()
+            if worker_bundle is None:
+                self._stop_timer_if_idle()
+                return
+            session = getattr(self, "session", None)
+            rg = getattr(getattr(session, "gate", None), "graph", None)
+            rg_clean = rg if type(rg) is ReviewGraph else None
+            bundle = papilla_step.attach_papilla_platform_qc_diagnostics(
+                worker_bundle,
+                case_tag="step7_multi_implant",
+                review_graph=rg_clean,
+            )
+            pap_text = papilla_step.format_papilla_platform_qc_status(bundle)
+            self.papilla_qc_bundle = bundle
+            self.papilla_qc_error = None
+        except Exception:
+            self.papilla_qc_bundle = None
+            self.papilla_qc_error = "QC_UNAVAILABLE"
+            pap_text = papilla_step.format_papilla_platform_qc_status(
+                None, error_code="QC_UNAVAILABLE"
+            )
+        if getattr(self, "papilla_label", None) is not None:
+            self.papilla_label.setText(pap_text)
+        if getattr(getattr(self, "step", None), "result", None) is not None:
+            self._apply_papilla_to_report_and_preview()
+        self._stop_timer_if_idle()
+        if hasattr(self, "editors") and hasattr(self, "add_button"):
+            self._sync()
 
     def _publish(self):
         result = self.step.collect()
         if result is None:
             return
-        self.timer.stop()
+        self._stop_timer_if_idle()
         if self.kit.currentData == "local" and self.catalog != multi.local_catalog():
             raise ValueError("Catalog đã đổi")
         bridge = result.bridge
@@ -433,10 +617,16 @@ class MultiImplantPanel:
             + "ESTIMATED · Chỉ xem hình học, chưa duyệt."
             + qc_suffix
         )
+        if (
+            getattr(self, "papilla_qc_bundle", None) is not None
+            or getattr(self, "papilla_qc_error", None) is not None
+        ):
+            self._apply_papilla_to_report_and_preview()
         self._sync()
 
     def _reset_result(self):
         self.timer.stop()
+        self._cancel_papilla()
         self.step.invalidate()
         for node, tag in self._observers:
             node.RemoveObserver(tag)
@@ -457,6 +647,7 @@ class MultiImplantPanel:
         self._sync()
 
     def dispose(self):
+        self._cancel_papilla()
         self._clear_rows()
         self._disposed = True
         self.step.dispose()
