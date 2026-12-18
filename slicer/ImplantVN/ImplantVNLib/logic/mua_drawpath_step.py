@@ -944,3 +944,1300 @@ def mua_drawpath_diagnostics(
 
     json.dumps(payload, allow_nan=False, ensure_ascii=False)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Wave 26 Slice 2 (#207): Preset loader, multi-implant adapter & chairside formatter
+# ---------------------------------------------------------------------------
+
+from collections.abc import (
+    Iterable as _a207_Iterable,
+    Mapping as _a207_Mapping,
+    Sequence as _a207_Sequence,
+)
+from dataclasses import dataclass as _a207_dataclass
+import os as _a207_os
+from pathlib import Path as _a207_Path
+import stat as _a207_stat
+import sys as _a207_sys
+from typing import Union as _a207_Union
+
+from ivn.mua_drawpath_qc import evaluate_mua_drawpath_qc as _a207_EVAL_MUA_QC
+
+# Module-load bindings immune to post-import monkeypatching (X-2 / X-3).
+_a207_VALIDATE_CLEAN_ID = _validate_clean_identifier
+_a207_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a207_JSON_LOADS = json.loads
+_a207_JSON_DUMPS = json.dumps
+_a207_MUA_ERROR = MuaDrawPathError
+_a207_MUA_SITE_SPEC = _MuaSiteSpec
+_a207_MUA_THRESHOLDS = _MuaDrawPathThresholds
+_a207_MUA_DIAGNOSTICS = mua_drawpath_diagnostics
+
+DEFAULT_MUA_DRAWPATH_QC_PRESET: _a207_Path = (
+    _a207_Path(__file__).resolve().parents[4] / "config" / "presets" / "mua_drawpath_qc_ivn.json"
+)
+_a207_MAX_PRESET_BYTES: int = 65536
+_a207_MAX_DISCLAIMER_CHARS: int = 1024
+_a207_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a207_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a207_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_mua_nominal_angle_deg",
+        "assumed_mua_collar_height_mm",
+        "mua_platform_radius_mm",
+        "prosthetic_screw_head_radius_mm",
+        "driver_access_length_mm",
+    }
+)
+_a207_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a207_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a207_MIN_DIRECTION_NORM: float = 1e-12
+_a207_COINCIDENT_PLATFORM_TOL_MM: float = 1e-6
+_a207_COLLINEAR_AZIMUTH_TOL: float = 1e-6
+_a207_MIN_ADAPTER_SITES: int = 1
+_a207_MAX_ADAPTER_SITES: int = 16
+_a207_MAX_COLLAR_HEIGHT_MM: float = 10.0
+_a207_MAX_PLATFORM_RADIUS_MM: float = 20.0
+_a207_MAX_DRIVER_LENGTH_MM: float = 200.0
+_a207_MISSING_SENTINEL: object = object()
+
+# Canonical Right-to-Left permanent FDI arch ordering.
+_a207_MANDIBLE_FDI_ORDER: Dict[int, int] = {
+    fdi: idx
+    for idx, fdi in enumerate(
+        (48, 47, 46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36, 37, 38)
+    )
+}
+_a207_MAXILLA_FDI_ORDER: Dict[int, int] = {
+    fdi: idx
+    for idx, fdi in enumerate(
+        (18, 17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27, 28)
+    )
+}
+_a207_ALLOWED_ORDERING_MODES: FrozenSet[str] = frozenset({"canonical_fdi_arch", "caller_sequence"})
+
+_a207_REASON_COLLAR_UNMEASURED: str = "MUA_COLLAR_HEIGHT_UNMEASURED"
+_a207_REASON_ANGLES_UNCONFIRMED: str = "MUA_SITE_ANGLES_UNCONFIRMED"
+_a207_UNKNOWN_MUA_QC_STATUS: str = (
+    "QC trục lắp và khe hở tua-vít MUA: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__.extend(
+    [
+        "DEFAULT_MUA_DRAWPATH_QC_PRESET",
+        "MuaDrawPathQCPreset",
+        "load_mua_drawpath_qc_preset",
+        "evaluate_multi_implant_mua_drawpath_qc",
+        "format_mua_drawpath_qc_status",
+    ]
+)
+
+
+@_a207_dataclass(frozen=True)
+class MuaDrawPathQCPreset:
+    """Validated chairside preset for multi-implant MUA draw-path & screw-clearance QC."""
+
+    schema_version: int
+    preset_id: str
+    preset_source: str
+    thresholds: MuaDrawPathThresholds
+    assumed_mua_nominal_angle_deg: float
+    assumed_mua_collar_height_mm: float
+    mua_platform_radius_mm: float
+    prosthetic_screw_head_radius_mm: float
+    driver_access_length_mm: float
+    disclaimer_vi: str
+    frame: str = "CBCT_LPS"
+    units: str = "mm"
+    evidence_tier: str = "ESTIMATED"
+    review_mode: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+
+def _a207_clean_zero(v: float) -> float:
+    return 0.0 if v == 0.0 else v
+
+
+def _a207_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a207_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a207_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a207_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a207_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise MuaDrawPathStepError("mua_drawpath_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a207_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a207_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    min_value: float = 0.0,
+    max_value: float,
+    strict_upper: bool = False,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: NUMERIC_OVERFLOW") from None
+    if not math.isfinite(fv):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and math.copysign(1.0, fv) < 0.0:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if (fv >= max_value) if strict_upper else (fv > max_value):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < min_value:
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: PARAMETER_BELOW_MIN")
+    else:
+        if fv <= 0.0 or fv < min_value:
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: NON_POSITIVE_OR_BELOW_MIN")
+    return _a207_clean_zero(fv)
+
+
+def _a207_has_forbidden_prose_char(text: str) -> bool:
+    return ("/" in text) or ("\\" in text) or ("\u00b5" in text) or ("\u03bc" in text)
+
+
+def _a207_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a207_MAX_DISCLAIMER_CHARS:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: DISCLAIMER_TOO_LONG")
+    if _a207_has_forbidden_prose_char(value):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    try:
+        return _a207_VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a207_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a207_PHI_F06_GUARD_ERROR:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _a207_is_macos_root_alias(path: _a207_Path) -> bool:
+    return _a207_sys.platform == "darwin" and path.is_absolute() and str(path) in ("/var", "/tmp", "/etc")
+
+
+def _a207_assert_not_symlink_or_junction(cur: _a207_Path) -> None:
+    if _a207_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a207_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a207_os.lstat(cur)
+    except MuaDrawPathStepError:
+        raise
+    except OSError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if _a207_stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) in _a207_WINDOWS_SYMLINK_REPARSE_TAGS:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a207_assert_no_symlink_chain(path: _a207_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a207_Path] = None
+        for part in path.parts:
+            cur = _a207_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a207_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a207_Path.cwd() / path
+        except OSError:
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a207_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a207_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a207_read_regular_preset_text(path: _a207_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with TOCTOU inode checks."""
+    _a207_assert_no_symlink_chain(path)
+    try:
+        lst = _a207_os.lstat(path)
+    except OSError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a207_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a207_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a207_stat.S_ISREG(lst.st_mode)
+    ):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a207_MAX_PRESET_BYTES:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a207_os.lstat(resolved)
+    except OSError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a207_stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a207_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a207_stat.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a207_MAX_PRESET_BYTES:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a207_os.O_RDONLY | getattr(_a207_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _a207_os.open(_a207_os.fspath(path), flags)
+    except OSError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a207_os.fstat(fd)
+        if (
+            not _a207_stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _a207_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a207_os.read(fd, _a207_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a207_MAX_PRESET_BYTES:
+                raise MuaDrawPathStepError("mua_drawpath_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except MuaDrawPathStepError:
+        raise
+    except OSError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a207_os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_UTF8") from None
+
+
+def load_mua_drawpath_qc_preset(
+    preset_path: Optional[_a207_Union[_a207_Path, str, _a207_os.PathLike]] = None,
+) -> MuaDrawPathQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/mua_drawpath_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_MUA_DRAWPATH_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: EMPTY_PRESET_PATH")
+        path = _a207_Path(preset_path)
+    elif isinstance(preset_path, _a207_os.PathLike):
+        try:
+            raw_fspath = _a207_os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise MuaDrawPathStepError("mua_drawpath_qc_preset: EMPTY_PRESET_PATH")
+        path = _a207_Path(raw_fspath)
+    else:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a207_read_regular_preset_text(path)
+    try:
+        raw = _a207_JSON_LOADS(
+            text,
+            parse_constant=_a207_reject_non_finite_preset_constant,
+            object_pairs_hook=_a207_reject_duplicate_preset_keys,
+        )
+    except MuaDrawPathStepError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a207_PRESET_TOP_KEYS:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a207_is_valid_preset_token(preset_id):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _a207_VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a207_PHI_F06_GUARD_ERROR:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a207_ALLOWED_PRESET_SOURCES:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a207_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a207_PRESET_ASSUMPTIONS_KEYS:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_angle = _a207_preset_exact_float(
+        assumptions["assumed_mua_nominal_angle_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=90.0,
+        strict_upper=True,
+    )
+    if assumed_angle != 0.0:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: ASSUMED_MUA_ANGLE_MUST_BE_ZERO")
+
+    assumed_collar = _a207_preset_exact_float(
+        assumptions["assumed_mua_collar_height_mm"],
+        allow_zero=False,
+        min_value=0.0,
+        max_value=_a207_MAX_COLLAR_HEIGHT_MM,
+    )
+    plat_r = _a207_preset_exact_float(
+        assumptions["mua_platform_radius_mm"],
+        allow_zero=False,
+        min_value=0.0,
+        max_value=_a207_MAX_PLATFORM_RADIUS_MM,
+    )
+    screw_r = _a207_preset_exact_float(
+        assumptions["prosthetic_screw_head_radius_mm"],
+        allow_zero=False,
+        min_value=0.0,
+        max_value=_a207_MAX_PLATFORM_RADIUS_MM,
+    )
+    if screw_r >= plat_r:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: SCREW_HEAD_RADIUS_NOT_LESS_THAN_PLATFORM")
+    drv_len = _a207_preset_exact_float(
+        assumptions["driver_access_length_mm"],
+        allow_zero=False,
+        min_value=0.0,
+        max_value=_a207_MAX_DRIVER_LENGTH_MM,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    max_site_div = _a207_preset_exact_float(
+        params["max_site_divergence_from_draw_path_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=90.0,
+        strict_upper=True,
+    )
+    max_pair_div = _a207_preset_exact_float(
+        params["max_pairwise_mua_divergence_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=180.0,
+        strict_upper=True,
+    )
+    min_edge = _a207_preset_exact_float(
+        params["min_inter_mua_edge_clearance_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_MAX_GEOM_MM,
+    )
+    min_drv = _a207_preset_exact_float(
+        params["min_screw_driver_clearance_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_MAX_GEOM_MM,
+    )
+    max_step = _a207_preset_exact_float(
+        params["max_platform_plane_step_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_MAX_GEOM_MM,
+    )
+    min_span = _a207_preset_exact_float(
+        params["min_arch_span_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_MAX_GEOM_MM,
+    )
+
+    try:
+        thresholds = _a207_MUA_THRESHOLDS(
+            max_site_divergence_from_draw_path_deg=max_site_div,
+            max_pairwise_mua_divergence_deg=max_pair_div,
+            min_inter_mua_edge_clearance_mm=min_edge,
+            min_screw_driver_clearance_mm=min_drv,
+            max_platform_plane_step_mm=max_step,
+            min_arch_span_mm=min_span,
+        )
+    except (_a207_MUA_ERROR, MuaDrawPathStepError, _a207_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise MuaDrawPathStepError("mua_drawpath_qc_preset: INVALID_THRESHOLDS") from None
+
+    return MuaDrawPathQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_mua_nominal_angle_deg=assumed_angle,
+        assumed_mua_collar_height_mm=assumed_collar,
+        mua_platform_radius_mm=plat_r,
+        prosthetic_screw_head_radius_mm=screw_r,
+        driver_access_length_mm=drv_len,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a207_coerce_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy real scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise MuaDrawPathStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float):
+        is_np_scalar = (
+            (vtype.__module__ == "numpy" or vtype.__module__.startswith("numpy."))
+            and vtype.__name__ in _a207_ALLOWED_SCALAR_TYPE_NAMES
+            and getattr(np, vtype.__name__, None) is vtype
+        )
+        if not is_np_scalar:
+            raise MuaDrawPathStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise MuaDrawPathStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not math.isfinite(fv):
+        raise MuaDrawPathStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _a207_clean_zero(fv)
+
+
+def _a207_coerce_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce duck-typed 3-vector (tuple, list, or 1D non-bool ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif vtype is np.ndarray:
+        if value.ndim != 1 or value.shape != (3,) or value.dtype == bool or value.dtype.kind not in ("i", "u", "f"):
+            raise MuaDrawPathStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()
+        if type(raw_seq) is not list:
+            raise MuaDrawPathStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise MuaDrawPathStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise MuaDrawPathStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a207_coerce_float(raw_seq[0], code_prefix),
+        _a207_coerce_float(raw_seq[1], code_prefix),
+        _a207_coerce_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise MuaDrawPathStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a207_normalize_dir(vec: Tuple[float, float, float], code_prefix: str) -> Tuple[float, float, float]:
+    """Scale-safe unit normalization rejecting norms <= 1e-12."""
+    m = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    if not math.isfinite(m) or m <= 0.0:
+        raise MuaDrawPathStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    sx, sy, sz = vec[0] / m, vec[1] / m, vec[2] / m
+    sn = math.hypot(sx, sy, sz)
+    if not math.isfinite(sn) or sn <= 0.0:
+        raise MuaDrawPathStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    if m * sn <= _a207_MIN_DIRECTION_NORM:
+        raise MuaDrawPathStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    ux, uy, uz = sx / sn, sy / sn, sz / sn
+    if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+        raise MuaDrawPathStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (_a207_clean_zero(ux), _a207_clean_zero(uy), _a207_clean_zero(uz))
+
+
+def _a207_extract_site_entry(entry: Any) -> Tuple[Any, Any]:
+    if type(entry) in (tuple, list):
+        if len(entry) != 2:
+            raise MuaDrawPathStepError("sites: INVALID_SITE_ENTRY")
+        raw_id, pose = entry[0], entry[1]
+    elif entry is not None and getattr(entry, "pose", _a207_MISSING_SENTINEL) is not _a207_MISSING_SENTINEL:
+        raw_id = getattr(entry, "fdi", _a207_MISSING_SENTINEL)
+        if raw_id is _a207_MISSING_SENTINEL or raw_id is None:
+            raw_id = getattr(entry, "site_id", _a207_MISSING_SENTINEL)
+        pose = getattr(entry, "pose")
+    elif entry is not None and getattr(entry, "platform_lps", _a207_MISSING_SENTINEL) is not _a207_MISSING_SENTINEL:
+        raw_id = getattr(entry, "fdi", _a207_MISSING_SENTINEL)
+        if raw_id is _a207_MISSING_SENTINEL or raw_id is None:
+            raw_id = getattr(entry, "site_id", _a207_MISSING_SENTINEL)
+        pose = entry
+    else:
+        raise MuaDrawPathStepError("sites: INVALID_SITE_ENTRY")
+
+    if raw_id is _a207_MISSING_SENTINEL or pose is None:
+        raise MuaDrawPathStepError("sites: INVALID_SITE_ENTRY")
+    return raw_id, pose
+
+
+def _a207_lookup_site_key(
+    key: Any,
+    fdi_to_idx: Dict[int, int],
+    id_to_idx: Dict[str, int],
+    code_prefix: str,
+) -> int:
+    if type(key) is int:
+        idx_opt = fdi_to_idx.get(key)
+    elif type(key) is str:
+        try:
+            clean_key = _a207_VALIDATE_CLEAN_ID(
+                key,
+                field_name="site_key",
+                max_len=128,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a207_PHI_F06_GUARD_ERROR:
+            raise MuaDrawPathStepError(f"{code_prefix}: INVALID_SITE_KEY") from None
+        idx_opt = id_to_idx.get(clean_key)
+    else:
+        raise MuaDrawPathStepError(f"{code_prefix}: INVALID_SITE_KEY")
+    if idx_opt is None:
+        raise MuaDrawPathStepError(f"{code_prefix}: UNKNOWN_SITE_KEY")
+    return idx_opt
+
+
+def _a207_resolve_per_site_floats(
+    raw_input: Any,
+    parsed_sites: List[Dict[str, Any]],
+    *,
+    code_prefix: str,
+    allow_zero: bool,
+    max_value: float,
+    strict_upper: bool = False,
+) -> List[float]:
+    n = len(parsed_sites)
+    fdi_to_idx: Dict[int, int] = {}
+    id_to_idx: Dict[str, int] = {}
+    for idx, rec in enumerate(parsed_sites):
+        if rec["fdi"] is not None:
+            fdi_to_idx[rec["fdi"]] = idx
+        id_to_idx[rec["site_id"]] = idx
+
+    def _validate_val(v: Any) -> float:
+        fv = _a207_coerce_float(v, code_prefix)
+        if allow_zero:
+            if fv < 0.0:
+                raise MuaDrawPathStepError(f"{code_prefix}: OUT_OF_RANGE")
+        else:
+            if fv <= 0.0:
+                raise MuaDrawPathStepError(f"{code_prefix}: OUT_OF_RANGE")
+        if (fv >= max_value) if strict_upper else (fv > max_value):
+            raise MuaDrawPathStepError(f"{code_prefix}: OUT_OF_RANGE")
+        return fv
+
+    if isinstance(raw_input, _a207_Mapping):
+        if len(raw_input) != n:
+            raise MuaDrawPathStepError(f"{code_prefix}: SITE_COUNT_MISMATCH")
+        resolved: Dict[int, float] = {}
+        for key, raw_v in raw_input.items():
+            idx_val = _a207_lookup_site_key(key, fdi_to_idx, id_to_idx, code_prefix)
+            if idx_val in resolved:
+                raise MuaDrawPathStepError(f"{code_prefix}: DUPLICATE_SITE_KEY")
+            resolved[idx_val] = _validate_val(raw_v)
+        if len(resolved) != n:
+            raise MuaDrawPathStepError(f"{code_prefix}: MISSING_SITE_ENTRY")
+        return [resolved[i] for i in range(n)]
+
+    if type(raw_input) in (tuple, list):
+        if len(raw_input) != n:
+            raise MuaDrawPathStepError(f"{code_prefix}: LENGTH_MISMATCH")
+        return [_validate_val(v) for v in raw_input]
+
+    raise MuaDrawPathStepError(f"{code_prefix}: INVALID_TYPE")
+
+
+def _a207_resolve_per_site_azimuths(
+    raw_input: Any,
+    parsed_sites: List[Dict[str, Any]],
+) -> List[Optional[Tuple[float, float, float]]]:
+    n = len(parsed_sites)
+    code_prefix = "site_mua_azimuth_dirs_lps"
+    fdi_to_idx: Dict[int, int] = {}
+    id_to_idx: Dict[str, int] = {}
+    for idx, rec in enumerate(parsed_sites):
+        if rec["fdi"] is not None:
+            fdi_to_idx[rec["fdi"]] = idx
+        id_to_idx[rec["site_id"]] = idx
+
+    def _validate_dir(v: Any) -> Optional[Tuple[float, float, float]]:
+        if v is None:
+            return None
+        vec = _a207_coerce_vec3(v, code_prefix, max_abs=None)
+        return _a207_normalize_dir(vec, code_prefix)
+
+    if isinstance(raw_input, _a207_Mapping):
+        if len(raw_input) > n:
+            raise MuaDrawPathStepError(f"{code_prefix}: SITE_COUNT_MISMATCH")
+        resolved: Dict[int, Optional[Tuple[float, float, float]]] = {}
+        for key, raw_v in raw_input.items():
+            idx_val = _a207_lookup_site_key(key, fdi_to_idx, id_to_idx, code_prefix)
+            if idx_val in resolved:
+                raise MuaDrawPathStepError(f"{code_prefix}: DUPLICATE_SITE_KEY")
+            resolved[idx_val] = _validate_dir(raw_v)
+        return [resolved.get(i, None) for i in range(n)]
+
+    if type(raw_input) in (tuple, list):
+        if len(raw_input) != n:
+            raise MuaDrawPathStepError(f"{code_prefix}: LENGTH_MISMATCH")
+        return [_validate_dir(v) for v in raw_input]
+
+    raise MuaDrawPathStepError(f"{code_prefix}: INVALID_TYPE")
+
+
+def evaluate_multi_implant_mua_drawpath_qc(
+    sites: _a207_Sequence[Any],
+    *,
+    measured_collar_heights_mm: Optional[
+        _a207_Union[_a207_Mapping[Any, float], _a207_Sequence[float]]
+    ] = None,
+    site_mua_angles_deg: Optional[
+        _a207_Union[_a207_Mapping[Any, float], _a207_Sequence[float]]
+    ] = None,
+    site_mua_azimuth_dirs_lps: Optional[
+        _a207_Union[
+            _a207_Mapping[Any, Optional[_a207_Sequence[float]]],
+            _a207_Sequence[Optional[_a207_Sequence[float]]],
+        ]
+    ] = None,
+    mua_platform_radius_mm: Optional[float] = None,
+    prosthetic_screw_head_radius_mm: Optional[float] = None,
+    driver_access_length_mm: Optional[float] = None,
+    preferred_draw_path_lps: Optional[_a207_Sequence[float]] = None,
+    preset_path: Optional[_a207_Union[_a207_Path, str, _a207_os.PathLike]] = None,
+    case_tag: str = "step7_mua_drawpath_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-141 Multi-Unit Abutment draw-path & screw-clearance QC.
+
+    - Converts platform-to-apex ``EditPose.axis_lps`` / ``ImplantPlan.axis_lps`` into coronal
+      emergence vectors ``u_coronal = -normalize(axis_lps)`` required by ``ivn.mua_drawpath_qc``.
+    - Aligns positional per-site sequences (``measured_collar_heights_mm``, ``site_mua_angles_deg``,
+      ``site_mua_azimuth_dirs_lps``) with caller ``sites`` order BEFORE canonical Right-to-Left FDI
+      arch sorting.
+    - Enforces Rule 5 clinical honesty: omitted ``measured_collar_heights_mm`` or omitted
+      ``site_mua_angles_deg`` computes with preset assumptions but downgrades upstream ``PASS`` to
+      ``UNKNOWN`` with closed ``adapter_reasons`` in fixed order
+      ``("MUA_COLLAR_HEIGHT_UNMEASURED", "MUA_SITE_ANGLES_UNCONFIRMED")``. Upstream ``FAIL`` stays
+      ``FAIL`` with upstream ``failure_reasons`` preserved and ``adapter_reasons`` disclosed.
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    try:
+        clean_case_tag = _a207_VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a207_PHI_F06_GUARD_ERROR:
+        raise MuaDrawPathStepError("case_tag: INVALID_CASE_TAG") from None
+
+    if review_graph is not None and type(review_graph) is not _ReviewGraph:
+        raise MuaDrawPathStepError("review_graph: INVALID_REVIEW_GRAPH")
+
+    preset = load_mua_drawpath_qc_preset(preset_path)
+
+    if mua_platform_radius_mm is None:
+        eff_plat_r = preset.mua_platform_radius_mm
+    else:
+        eff_plat_r = _a207_coerce_float(mua_platform_radius_mm, "mua_platform_radius_mm")
+        if eff_plat_r <= 0.0 or eff_plat_r > _a207_MAX_PLATFORM_RADIUS_MM:
+            raise MuaDrawPathStepError("mua_platform_radius_mm: OUT_OF_RANGE")
+
+    if prosthetic_screw_head_radius_mm is None:
+        eff_screw_r = preset.prosthetic_screw_head_radius_mm
+    else:
+        eff_screw_r = _a207_coerce_float(prosthetic_screw_head_radius_mm, "prosthetic_screw_head_radius_mm")
+        if eff_screw_r <= 0.0 or eff_screw_r > _a207_MAX_PLATFORM_RADIUS_MM:
+            raise MuaDrawPathStepError("prosthetic_screw_head_radius_mm: OUT_OF_RANGE")
+
+    if eff_screw_r >= eff_plat_r:
+        raise MuaDrawPathStepError("mua_drawpath_qc: SCREW_HEAD_RADIUS_NOT_LESS_THAN_PLATFORM")
+
+    if driver_access_length_mm is None:
+        eff_drv_len = preset.driver_access_length_mm
+    else:
+        eff_drv_len = _a207_coerce_float(driver_access_length_mm, "driver_access_length_mm")
+        if eff_drv_len <= 0.0 or eff_drv_len > _a207_MAX_DRIVER_LENGTH_MM:
+            raise MuaDrawPathStepError("driver_access_length_mm: OUT_OF_RANGE")
+
+    eff_pref_draw: Optional[Tuple[float, float, float]] = None
+    if preferred_draw_path_lps is not None:
+        pref_raw = _a207_coerce_vec3(preferred_draw_path_lps, "preferred_draw_path_lps", max_abs=None)
+        eff_pref_draw = _a207_normalize_dir(pref_raw, "preferred_draw_path_lps")
+
+    if (
+        sites is None
+        or isinstance(sites, (bool, str, bytes, bytearray, _a207_Mapping, set, frozenset))
+        or not isinstance(sites, _a207_Iterable)
+    ):
+        raise MuaDrawPathStepError("sites: EXPECTED_ORDERED_SEQUENCE")
+
+    raw_items: List[Any] = []
+    for item in sites:
+        if len(raw_items) >= _a207_MAX_ADAPTER_SITES:
+            raise MuaDrawPathStepError("mua_drawpath_qc: TOO_MANY_SITES")
+        raw_items.append(item)
+    if len(raw_items) < _a207_MIN_ADAPTER_SITES:
+        raise MuaDrawPathStepError("mua_drawpath_qc: EMPTY_SITES")
+
+    parsed_sites: List[Dict[str, Any]] = []
+    seen_site_keys: set = set()
+    seen_arches: set = set()
+    has_fdi = False
+    has_custom = False
+
+    for item in raw_items:
+        raw_id, pose = _a207_extract_site_entry(item)
+        if type(raw_id) is int:
+            has_fdi = True
+            if raw_id in _a207_MANDIBLE_FDI_ORDER:
+                arch = "mandible"
+                order_key = _a207_MANDIBLE_FDI_ORDER[raw_id]
+            elif raw_id in _a207_MAXILLA_FDI_ORDER:
+                arch = "maxilla"
+                order_key = _a207_MAXILLA_FDI_ORDER[raw_id]
+            else:
+                raise MuaDrawPathStepError("sites: INVALID_PERMANENT_FDI")
+            seen_arches.add(arch)
+            site_id = f"FDI-{raw_id}"
+            fdi_val: Optional[int] = raw_id
+        elif type(raw_id) is str:
+            has_custom = True
+            try:
+                site_id = _a207_VALIDATE_CLEAN_ID(
+                    raw_id,
+                    field_name="site_id",
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a207_PHI_F06_GUARD_ERROR:
+                raise MuaDrawPathStepError("sites: INVALID_SITE_ID") from None
+            order_key = len(parsed_sites)
+            fdi_val = None
+        else:
+            raise MuaDrawPathStepError("sites: INVALID_SITE_ID")
+
+        if has_fdi and has_custom:
+            raise MuaDrawPathStepError("sites: MIXED_FDI_AND_CUSTOM_IDS")
+        if len(seen_arches) > 1:
+            raise MuaDrawPathStepError("sites: MIXED_ARCH_FDI_REJECTED")
+
+        dup_key = _step_normalize_site_id_key(site_id)
+        if dup_key in seen_site_keys:
+            raise MuaDrawPathStepError("sites: DUPLICATE_SITE_ID")
+        seen_site_keys.add(dup_key)
+
+        plat = _a207_coerce_vec3(getattr(pose, "platform_lps", None), "pose.platform_lps", max_abs=_MAX_COORD_MM)
+        axis_raw = _a207_coerce_vec3(getattr(pose, "axis_lps", None), "pose.axis_lps", max_abs=None)
+        axis_unit = _a207_normalize_dir(axis_raw, "pose.axis_lps")
+        # EditPose / ImplantPlan axis_lps points platform -> apex; negate to apical -> coronal for MUA engine.
+        u_coronal = (
+            _a207_clean_zero(-axis_unit[0]),
+            _a207_clean_zero(-axis_unit[1]),
+            _a207_clean_zero(-axis_unit[2]),
+        )
+
+        for prev in parsed_sites:
+            pp = prev["platform_lps"]
+            if math.hypot(plat[0] - pp[0], plat[1] - pp[1], plat[2] - pp[2]) <= _a207_COINCIDENT_PLATFORM_TOL_MM:
+                raise MuaDrawPathStepError("mua_drawpath_qc: COINCIDENT_PLATFORMS")
+
+        parsed_sites.append(
+            {
+                "fdi": fdi_val,
+                "site_id": site_id,
+                "order_key": order_key,
+                "platform_lps": plat,
+                "axis_coronal_lps": u_coronal,
+            }
+        )
+
+    # Resolve per-site sequences BEFORE canonical FDI sorting so positional indices match caller order.
+    if measured_collar_heights_mm is None:
+        collar_heights_measured = False
+        collar_heights = [preset.assumed_mua_collar_height_mm] * len(parsed_sites)
+    else:
+        collar_heights_measured = True
+        collar_heights = _a207_resolve_per_site_floats(
+            measured_collar_heights_mm,
+            parsed_sites,
+            code_prefix="measured_collar_heights_mm",
+            allow_zero=False,
+            max_value=_a207_MAX_COLLAR_HEIGHT_MM,
+            strict_upper=False,
+        )
+
+    if site_mua_angles_deg is None:
+        site_angles_confirmed = False
+        mua_angles = [preset.assumed_mua_nominal_angle_deg] * len(parsed_sites)
+    else:
+        site_angles_confirmed = True
+        mua_angles = _a207_resolve_per_site_floats(
+            site_mua_angles_deg,
+            parsed_sites,
+            code_prefix="site_mua_angles_deg",
+            allow_zero=True,
+            max_value=90.0,
+            strict_upper=True,
+        )
+
+    if site_mua_azimuth_dirs_lps is None:
+        mua_azimuths: List[Optional[Tuple[float, float, float]]] = [None] * len(parsed_sites)
+    else:
+        mua_azimuths = _a207_resolve_per_site_azimuths(site_mua_azimuth_dirs_lps, parsed_sites)
+
+    for rec, collar_h, ang_deg, az_dir in zip(parsed_sites, collar_heights, mua_angles, mua_azimuths):
+        if ang_deg > 0.0:
+            if az_dir is None:
+                raise MuaDrawPathStepError("mua_drawpath_qc: MISSING_OR_COLLINEAR_MUA_AZIMUTH")
+            u_cor = rec["axis_coronal_lps"]
+            dot_au = az_dir[0] * u_cor[0] + az_dir[1] * u_cor[1] + az_dir[2] * u_cor[2]
+            perp_nrm = math.hypot(
+                az_dir[0] - dot_au * u_cor[0],
+                az_dir[1] - dot_au * u_cor[1],
+                az_dir[2] - dot_au * u_cor[2],
+            )
+            if not math.isfinite(perp_nrm) or perp_nrm <= _a207_COLLINEAR_AZIMUTH_TOL:
+                raise MuaDrawPathStepError("mua_drawpath_qc: MISSING_OR_COLLINEAR_MUA_AZIMUTH")
+        rec["mua_collar_height_mm"] = collar_h
+        rec["mua_nominal_angle_deg"] = ang_deg
+        rec["mua_azimuth_dir_lps"] = az_dir
+
+    if has_fdi:
+        ordered_sites = sorted(parsed_sites, key=lambda r: r["order_key"])
+        ordering_mode = "canonical_fdi_arch"
+        arch_label = next(iter(seen_arches))
+    else:
+        ordered_sites = parsed_sites
+        ordering_mode = "caller_sequence"
+        arch_label = "custom"
+
+    ordered_specs: List[MuaSiteSpec] = []
+    for rec in ordered_sites:
+        try:
+            spec = _a207_MUA_SITE_SPEC(
+                site_id=rec["site_id"],
+                implant_platform_lps=rec["platform_lps"],
+                implant_axis_lps=rec["axis_coronal_lps"],
+                mua_nominal_angle_deg=rec["mua_nominal_angle_deg"],
+                mua_azimuth_dir_lps=rec["mua_azimuth_dir_lps"],
+                mua_collar_height_mm=rec["mua_collar_height_mm"],
+                mua_platform_radius_mm=eff_plat_r,
+                prosthetic_screw_head_radius_mm=eff_screw_r,
+                driver_access_length_mm=eff_drv_len,
+            )
+        except (_a207_MUA_ERROR, MuaDrawPathStepError, _a207_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise MuaDrawPathStepError("mua_drawpath_qc: INVALID_SITE_SPEC") from None
+        ordered_specs.append(spec)
+
+    try:
+        qc = _a207_EVAL_MUA_QC(
+            tuple(ordered_specs),
+            thresholds=preset.thresholds,
+            preferred_draw_path_lps=eff_pref_draw,
+            case_id=clean_case_tag,
+        )
+    except _a207_MUA_ERROR as exc:
+        if "hemisphere" in str(exc).lower():
+            raise MuaDrawPathStepError("mua_drawpath_qc: NON_HEMISPHERE_MUA_AXES") from None
+        raise MuaDrawPathStepError("mua_drawpath_qc: EVALUATION_FAILED") from None
+    except (MuaDrawPathStepError, _a207_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise MuaDrawPathStepError("mua_drawpath_qc: EVALUATION_FAILED") from None
+
+    try:
+        diag = _a207_MUA_DIAGNOSTICS(qc, case_tag=clean_case_tag, review_graph=review_graph)
+    except (_a207_MUA_ERROR, MuaDrawPathStepError, _a207_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise MuaDrawPathStepError("mua_drawpath_qc: DIAGNOSTICS_FAILED") from None
+
+    # Rule 5 / 207-2 / X-5: fixed-order adapter_reasons; FAIL preserved; PASS downgraded if unmeasured.
+    adapter_reason_list: List[str] = []
+    if not collar_heights_measured:
+        adapter_reason_list.append(_a207_REASON_COLLAR_UNMEASURED)
+    if not site_angles_confirmed:
+        adapter_reason_list.append(_a207_REASON_ANGLES_UNCONFIRMED)
+    adapter_reasons: Tuple[str, ...] = tuple(adapter_reason_list)
+
+    if diag["status"] == "FAIL":
+        effective_status = "FAIL"
+        effective_passed = False
+        effective_failure_reasons = tuple(diag["failure_reasons"])
+    elif adapter_reasons:
+        effective_status = "UNKNOWN"
+        effective_passed = False
+        effective_failure_reasons = adapter_reasons
+    else:
+        effective_status = "PASS"
+        effective_passed = True
+        effective_failure_reasons = ()
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": effective_failure_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "arch": arch_label,
+        "ordering_mode": ordering_mode,
+        "ordered_site_ids": tuple(s.site_id for s in ordered_specs),
+        "collar_heights_measured": collar_heights_measured,
+        "site_angles_confirmed": site_angles_confirmed,
+        "assumed_mua_collar_height_mm": preset.assumed_mua_collar_height_mm,
+        "assumed_mua_nominal_angle_deg": preset.assumed_mua_nominal_angle_deg,
+        "mua_platform_radius_mm": eff_plat_r,
+        "prosthetic_screw_head_radius_mm": eff_screw_r,
+        "driver_access_length_mm": eff_drv_len,
+        "preferred_draw_path_used": eff_pref_draw is not None,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def format_mua_drawpath_qc_status(
+    bundle: Optional[_a207_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for multi-implant MUA draw-path QC.
+
+    - Independently re-verifies Rule 5 downgrade consistency (blocks tampered PASS bundles).
+    - Discloses unmeasured assumptions on line 3 even when ``status == "FAIL"`` (X-5).
+    - Validates every output line via module-bound ``validate_clean_identifier`` with zero
+      slashes, micro symbols, or F06 banned tokens; fails closed to static ``UNKNOWN (QC_UNAVAILABLE)``.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a207_Mapping):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    ordering_mode = bundle.get("ordering_mode")
+    collar_measured = bundle.get("collar_heights_measured")
+    angles_confirmed = bundle.get("site_angles_confirmed")
+    pref_draw_used = bundle.get("preferred_draw_path_used")
+    assumed_collar_h = bundle.get("assumed_mua_collar_height_mm")
+    assumed_angle_deg = bundle.get("assumed_mua_nominal_angle_deg")
+    plat_r = bundle.get("mua_platform_radius_mm")
+    screw_r = bundle.get("prosthetic_screw_head_radius_mm")
+    drv_len = bundle.get("driver_access_length_mm")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _a207_ALLOWED_PRESET_SOURCES
+        or type(ordering_mode) is not str
+        or ordering_mode not in _a207_ALLOWED_ORDERING_MODES
+        or type(collar_measured) is not bool
+        or type(angles_confirmed) is not bool
+        or type(pref_draw_used) is not bool
+        or type(bundle_status) is not str
+        or bundle_status not in ("PASS", "FAIL", "UNKNOWN")
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    if (
+        type(assumed_collar_h) is not float
+        or not math.isfinite(assumed_collar_h)
+        or not (0.0 < assumed_collar_h <= _a207_MAX_COLLAR_HEIGHT_MM)
+        or type(assumed_angle_deg) is not float
+        or not math.isfinite(assumed_angle_deg)
+        or assumed_angle_deg != 0.0
+        or type(plat_r) is not float
+        or not math.isfinite(plat_r)
+        or not (0.0 < plat_r <= _a207_MAX_PLATFORM_RADIUS_MM)
+        or type(screw_r) is not float
+        or not math.isfinite(screw_r)
+        or not (0.0 < screw_r < plat_r)
+        or type(drv_len) is not float
+        or not math.isfinite(drv_len)
+        or not (0.0 < drv_len <= _a207_MAX_DRIVER_LENGTH_MM)
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    try:
+        _a207_validate_preset_disclaimer(disclaimer_vi)
+    except MuaDrawPathStepError:
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL")
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    diag_reasons = diag.get("failure_reasons")
+    if not isinstance(diag_reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASONS for r in diag_reasons
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (diag_status == "FAIL" and len(diag_reasons) == 0):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    n_sites = diag.get("n_sites")
+    site_rows = diag.get("sites")
+    if (
+        type(n_sites) is not int
+        or not (_a207_MIN_ADAPTER_SITES <= n_sites <= _a207_MAX_ADAPTER_SITES)
+        or type(site_rows) is not list
+        or len(site_rows) != n_sites
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    for row in site_rows:
+        if type(row) is not dict:
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        row_h = row.get("mua_collar_height_mm")
+        row_a = row.get("mua_nominal_angle_deg")
+        if (
+            type(row_h) is not float
+            or not math.isfinite(row_h)
+            or not (0.0 < row_h <= _a207_MAX_COLLAR_HEIGHT_MM)
+            or type(row_a) is not float
+            or not math.isfinite(row_a)
+            or not (0.0 <= row_a < 90.0)
+        ):
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        if not collar_measured and row_h != assumed_collar_h:
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        if not angles_confirmed and row_a != 0.0:
+            return _a207_UNKNOWN_MUA_QC_STATUS
+
+    # Independently re-verify Rule 5 downgrade consistency.
+    exp_adapter_list: List[str] = []
+    if not collar_measured:
+        exp_adapter_list.append(_a207_REASON_COLLAR_UNMEASURED)
+    if not angles_confirmed:
+        exp_adapter_list.append(_a207_REASON_ANGLES_UNCONFIRMED)
+    expected_adapter_reasons: Tuple[str, ...] = tuple(exp_adapter_list)
+
+    if diag_status == "FAIL":
+        expected_status = "FAIL"
+        expected_passed = False
+        expected_reasons = tuple(diag_reasons)
+    elif expected_adapter_reasons:
+        expected_status = "UNKNOWN"
+        expected_passed = False
+        expected_reasons = expected_adapter_reasons
+    else:
+        expected_status = "PASS"
+        expected_passed = True
+        expected_reasons = ()
+
+    if (
+        bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+        or tuple(bundle_reasons) != expected_reasons
+    ):
+        return _a207_UNKNOWN_MUA_QC_STATUS
+
+    max_site_div = diag.get("max_site_divergence_deg")
+    max_pair_div = diag.get("max_pairwise_divergence_deg")
+    min_edge = diag.get("min_inter_mua_edge_clearance_mm")
+    min_drv = diag.get("min_driver_cylinder_clearance_mm")
+    plat_step = diag.get("platform_plane_step_mm")
+    arch_span = diag.get("arch_span_mm")
+
+    if n_sites < 2:
+        if diag_status != "FAIL" or tuple(diag_reasons) != ("INSUFFICIENT_MUA_SITES",):
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        if any(v is not None for v in (max_site_div, max_pair_div, min_edge, min_drv, plat_step, arch_span)):
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        line2 = f"Số vị trí MUA: {n_sites} (cần tối thiểu 2 vị trí) · Lý do: {', '.join(expected_reasons)}"
+    else:
+        for val, allow_neg in (
+            (max_site_div, False),
+            (max_pair_div, False),
+            (min_edge, True),
+            (min_drv, True),
+            (plat_step, False),
+            (arch_span, False),
+        ):
+            if type(val) is not float or not math.isfinite(val) or (not allow_neg and val < 0.0):
+                return _a207_UNKNOWN_MUA_QC_STATUS
+        reasons_suffix = f" · Lý do: {', '.join(expected_reasons)}" if expected_reasons else ""
+        line2 = (
+            f"Lệch trục lắp lớn nhất: {max_site_div:.1f} độ · "
+            f"Lệch cặp MUA lớn nhất: {max_pair_div:.1f} độ · "
+            f"Khe hở viền MUA: {min_edge:.2f} mm · "
+            f"Khe hở tua-vít: {min_drv:.2f} mm · "
+            f"Chênh cao bệ: {plat_step:.2f} mm · "
+            f"Nhịp cung: {arch_span:.1f} mm{reasons_suffix}"
+        )
+
+    status_badge = (
+        f"UNKNOWN ({', '.join(expected_adapter_reasons)})"
+        if expected_status == "UNKNOWN"
+        else expected_status
+    )
+    line1 = (
+        f"QC trục lắp và khe hở tua-vít MUA: {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    line3_parts: List[str] = []
+    if collar_measured:
+        line3_parts.append("chiều cao cổ MUA đã nhập đo thực tế")
+    else:
+        line3_parts.append(
+            f"chiều cao cổ trụ xuyên nướu {assumed_collar_h:.1f} mm là giả định CHƯA ĐO ({_a207_REASON_COLLAR_UNMEASURED})"
+        )
+    if angles_confirmed:
+        line3_parts.append("góc trụ MUA đã xác nhận")
+    else:
+        line3_parts.append(
+            f"góc trụ MUA danh định {assumed_angle_deg:.1f} độ chưa xác nhận ({_a207_REASON_ANGLES_UNCONFIRMED})"
+        )
+    line3_parts.append(
+        f"bán kính bệ MUA {plat_r:.2f} mm, đầu vít {screw_r:.2f} mm, trục tua-vít {drv_len:.1f} mm"
+    )
+    if ordering_mode == "caller_sequence":
+        line3_parts.append("thứ tự vị trí theo trình tự đầu vào tùy chỉnh")
+
+    if expected_status == "FAIL" and expected_adapter_reasons:
+        line3_prefix = "FAIL tính trên giá trị giả định: "
+    else:
+        line3_prefix = "Giả định: "
+    line3 = line3_prefix + ", ".join(line3_parts) + " — cần bác sĩ xác nhận."
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if _a207_has_forbidden_prose_char(line):
+            return _a207_UNKNOWN_MUA_QC_STATUS
+        try:
+            _a207_VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a207_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a207_PHI_F06_GUARD_ERROR:
+            return _a207_UNKNOWN_MUA_QC_STATUS
+
+    return "\n".join(lines)
