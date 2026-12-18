@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "preset_id": "passive_fit_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Đánh giá hình học trục lắp thụ động và bù góc trụ đa đơn vị (MUA) NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); giả định: chỉ xét hình học trục implant và danh mục góc MUA (0, 17, 30 độ) xoay tự do 360 độ (chưa khóa rãnh chống xoay hex), khoảng cách tính giữa hai tâm bệ implant (chưa cộng chiều cao cổ trụ xuyên nướu), và CHƯA ĐO khe hở Sheffield 1 vít thực tế sau chế tác; cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "allowed_mua_angles_deg": [0.0, 17.0, 30.0],
+    "screw_channel_radius_mm": 1.0,
+    "default_optimize_mua_angles": true
+  },
+  "parameters": {
+    "max_pairwise_divergence_deg": 25.0,
+    "max_draw_path_deviation_deg": 15.0,
+    "min_passive_fit_margin_deg": 2.0,
+    "max_abutment_correction_deg": 30.0,
+    "min_platform_spacing_mm": 4.0
+  }
+}
