@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 import pydicom
 from pydicom.dataset import Dataset
 
+from ivn.atomic_io import atomic_replace_with_retry
+
 
 def _is_macos_root_alias(parent: Path) -> bool:
     """Allow traversal of macOS system root symlinks (/var, /tmp, /etc -> /private/*) only."""
@@ -74,7 +76,7 @@ def write_dicom(path: str | os.PathLike[str], ds: Dataset) -> None:
         staged = Path(tmp_dir) / "staged.dcm"
         pydicom.dcmwrite(staged, ds, **fmt_kwargs)
         _assert_safe_dicom_output_target(target)
-        os.replace(staged, target)
+        atomic_replace_with_retry(staged, target)
 
 
 def write_multiframe_ct(

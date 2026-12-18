@@ -1,4 +1,4 @@
-# Bootstrap and verify external nnU-Net v2 CUDA GPU environment on Windows RTX 4070 (sm_89).
+# Bootstrap and verify external nnU-Net v2 CUDA GPU environment on Windows RTX 3060 (sm_86) / RTX 4070 (sm_89).
 # Safe, offline-first, zero personal paths, zero PHI or silent weight downloads.
 #
 # Usage:
@@ -68,6 +68,28 @@ function Test-IsReparsePoint {
     }
 }
 
+# Mirrors ivn/seg_runner.py::_has_symlink_in_chain and real_segmentation.py: a symlink/junction on the
+# leaf OR on ANY existing ancestor (for example %USERPROFILE%\ImplantVN_seg -> D:\) fails closed.
+function Test-ReparseInChain {
+    param([string]$TargetPath)
+    try {
+        $cur = [System.IO.Path]::GetFullPath($TargetPath)
+    } catch {
+        return $true
+    }
+    for ($depth = 0; $depth -lt 64; $depth++) {
+        if (Test-IsReparsePoint $cur) {
+            return $true
+        }
+        $parent = Split-Path -LiteralPath $cur -Parent
+        if ([string]::IsNullOrEmpty($parent) -or ($parent -eq $cur)) {
+            return $false
+        }
+        $cur = $parent
+    }
+    return $true
+}
+
 function Test-HostPythonCandidate {
     param(
         [string]$Exe,
@@ -89,6 +111,10 @@ Write-Host "[DIBIX Studio GPU] PyTorch CUDA wheel tag: $CudaTag ($TorchWheelUrl)
 Write-Host "[DIBIX Studio GPU] Mode: $(if ($CheckOnly) { 'CheckOnly (read-only)' } elseif ($PrintCommandsOnly) { 'PrintCommandsOnly' } else { 'Bootstrap + Verify' })"
 
 if (-not $CheckOnly) {
+    if (Test-ReparseInChain $SegHome) {
+        Write-Error "[DIBIX Studio GPU] IVN_SEG_HOME (or one of its parent folders) is a symlink/junction/reparse point. Use a real folder."
+        exit 1
+    }
     foreach ($dir in @($SegHome, $ResultsDir, (Join-Path $SegHome "nnUNet_raw"), (Join-Path $SegHome "nnUNet_preprocessed"))) {
         if (-not (Test-Path -LiteralPath $dir)) {
             if ($PrintCommandsOnly) {
@@ -167,7 +193,8 @@ $CheckSegHomeOk = Test-Path -LiteralPath $SegHome -PathType Container
 $CheckNvidiaOk = $false
 $CheckVenvPythonOk = $false
 $CheckCudaOk = $false
-$CheckSm89Ok = $false
+$CheckGpuArchOk = $false
+$CheckSegHomeLinkFree = $true
 $CheckNativeExeOk = $false
 $CheckWeightsOk = $false
 
@@ -183,34 +210,65 @@ if ($NvidiaSmi) {
     }
 }
 
-if ((Test-Path -LiteralPath $VenvPython -PathType Leaf) -and -not (Test-IsReparsePoint $VenvDir) -and -not (Test-IsReparsePoint $VenvScripts) -and -not (Test-IsReparsePoint $VenvPython)) {
+if (Test-ReparseInChain $SegHome) {
+    $CheckSegHomeLinkFree = $false
+}
+
+if ($CheckSegHomeLinkFree -and (Test-Path -LiteralPath $VenvPython -PathType Leaf) -and -not (Test-IsReparsePoint $VenvDir) -and -not (Test-IsReparsePoint $VenvScripts) -and -not (Test-IsReparsePoint $VenvPython)) {
     $CheckVenvPythonOk = $true
-    $ProbeCode = @"
+    # Literal here-string with NO double quote characters: Windows PowerShell 5.1 does not escape
+    # embedded double quotes when it builds the native command line for python.exe -c.
+    $ProbeCode = @'
 import json
 import torch
 avail = bool(torch.cuda.is_available())
-arch_list = list(torch.cuda.get_arch_list()) if hasattr(torch.cuda, "get_arch_list") else []
+archs = list(torch.cuda.get_arch_list()) if hasattr(torch.cuda, 'get_arch_list') else []
 cap = list(torch.cuda.get_device_capability(0)) if avail else None
-sm89 = ("sm_89" in arch_list) or (cap == [8, 9])
+arch = ('sm_%d%d' % (cap[0], cap[1])) if cap else ''
+supported = bool(cap) and (cap[0], cap[1]) >= (7, 5) and (arch in archs)
+sm89 = ('sm_89' in archs) or (cap == [8, 9])
 print(json.dumps({
-    "torch_version": str(getattr(torch, "__version__", "")),
-    "cuda_version": str(getattr(torch.version, "cuda", "") or ""),
-    "cuda_available": avail,
-    "capability": cap,
-    "sm_89_supported": bool(sm89),
+    'torch_version': str(getattr(torch, '__version__', '')),
+    'cuda_version': str(getattr(torch.version, 'cuda', '') or ''),
+    'cuda_available': avail,
+    'capability': cap,
+    'device_arch': arch,
+    'gpu_arch_supported': supported,
+    'sm_89_supported': bool(sm89),
 }))
-"@
+'@
+    $ProbeCode = $ProbeCode.Replace([string][char]13, '')
+    $ProbeExit = -1
+    $ProbeOut = ''
+    $PrevErrorActionPreference = $ErrorActionPreference
     try {
-        $ProbeOut = (& $VenvPython -X utf8 -c $ProbeCode 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $ProbeOut) {
+        # Native stderr must not become a terminating error here; it is captured (never silently
+        # discarded) and only a fixed, path-free exit-code diagnostic is printed on failure.
+        $ErrorActionPreference = 'Continue'
+        $ProbeRaw = @(& $VenvPython -X utf8 -c $ProbeCode 2>&1)
+        $ProbeExit = $LASTEXITCODE
+        $ProbeLines = @($ProbeRaw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+        $ProbeOut = ($ProbeLines -join [Environment]::NewLine).Trim()
+    } catch {
+        $ProbeExit = -1
+    } finally {
+        $ErrorActionPreference = $PrevErrorActionPreference
+    }
+    if ($ProbeExit -eq 0 -and $ProbeOut) {
+        try {
             $Probe = $ProbeOut | ConvertFrom-Json
             $CheckCudaOk = [bool]$Probe.cuda_available
-            $CheckSm89Ok = [bool]$Probe.sm_89_supported
-            Write-Host "[DIBIX Studio GPU] PyTorch=$($Probe.torch_version) | CUDA=$($Probe.cuda_version) | cuda_available=$CheckCudaOk | sm_89=$CheckSm89Ok"
+            $CheckGpuArchOk = [bool]$Probe.gpu_arch_supported
+            Write-Host "[DIBIX Studio GPU] PyTorch=$($Probe.torch_version) | CUDA=$($Probe.cuda_version) | cuda_available=$CheckCudaOk | device_arch=$($Probe.device_arch) | gpu_arch_supported=$CheckGpuArchOk"
+        } catch {
+            $CheckCudaOk = $false
+            $CheckGpuArchOk = $false
+            Write-Host "[DIBIX Studio GPU] CUDA probe output could not be parsed (probe exit=$ProbeExit)"
         }
-    } catch {
+    } else {
         $CheckCudaOk = $false
-        $CheckSm89Ok = $false
+        $CheckGpuArchOk = $false
+        Write-Host "[DIBIX Studio GPU] CUDA probe failed (probe exit=$ProbeExit)"
     }
 }
 
@@ -229,13 +287,14 @@ if (Test-Path -LiteralPath $DatasetDir -PathType Container) {
 }
 
 Write-Host "------------------------------------------------------------------------"
-Write-Host "DIBIX Studio - Windows RTX 4070 nnU-Net GPU Readiness Summary"
+Write-Host "DIBIX Studio - Windows RTX 3060/4070 nnU-Net GPU Readiness Summary"
 Write-Host "------------------------------------------------------------------------"
 Write-Host "  [$(if ($CheckSegHomeOk) { 'PASS' } else { 'FAIL' })] IVN_SEG_HOME directory exists"
+Write-Host "  [$(if ($CheckSegHomeLinkFree) { 'PASS' } else { 'FAIL' })] IVN_SEG_HOME and parents are not symlink/junction/reparse points"
 Write-Host "  [$(if ($CheckNvidiaOk) { 'PASS' } else { 'WARN' })] NVIDIA driver (nvidia-smi) visible"
 Write-Host "  [$(if ($CheckVenvPythonOk) { 'PASS' } else { 'FAIL' })] Isolated venv\Scripts\python.exe (regular file, no reparse point)"
 Write-Host "  [$(if ($CheckCudaOk) { 'PASS' } else { 'FAIL' })] torch.cuda.is_available() == True"
-Write-Host "  [$(if ($CheckSm89Ok) { 'PASS' } else { 'FAIL' })] RTX 4070 Ada Lovelace (sm_89) supported"
+Write-Host "  [$(if ($CheckGpuArchOk) { 'PASS' } else { 'FAIL' })] GPU compute capability >= 7.5 and compiled into the torch wheel (RTX 3060 sm_86, RTX 4070 sm_89)"
 Write-Host "  [$(if ($CheckNativeExeOk) { 'PASS' } else { 'FAIL' })] Native venv\Scripts\nnUNetv2_predict.exe (avoids BatBadBut .cmd/.bat)"
 Write-Host "  [$(if ($CheckWeightsOk) { 'PASS' } else { 'FAIL' })] Offline weights ($DatasetName\...\checkpoint_final.pth)"
 Write-Host "------------------------------------------------------------------------"
@@ -246,7 +305,7 @@ if (-not $CheckWeightsOk) {
     Write-Host "  $DatasetDir\nnUNetTrainer__nnUNetPlans__3d_fullres\fold_0\checkpoint_final.pth"
 }
 
-$OverallOk = $CheckSegHomeOk -and $CheckVenvPythonOk -and $CheckCudaOk -and $CheckSm89Ok -and $CheckNativeExeOk -and $CheckWeightsOk
+$OverallOk = $CheckSegHomeOk -and $CheckSegHomeLinkFree -and $CheckVenvPythonOk -and $CheckCudaOk -and $CheckGpuArchOk -and $CheckNativeExeOk -and $CheckWeightsOk
 Write-Host "OVERALL: $(if ($OverallOk) { 'PASS' } else { 'FAIL' })"
 if ($OverallOk) {
     exit 0

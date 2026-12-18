@@ -23,6 +23,7 @@ QUICK = (
     ("check_windows_readiness.py", "--strict"),
     ("check_wp_gate.py", "--exhaustion-status"),
 )
+STEP_TIMEOUT_SECONDS = 1800
 _OPEN_EXHAUSTION_RE = re.compile(r"\bopen=([1-9]\d*)\b")
 
 # Slicer can exit successfully after a script import error. Require evidence
@@ -48,10 +49,12 @@ SLICER = {
 def _run(name, command, env, markers=()):
     step = {"step": name}
     try:
-        child = subprocess.run(
-            command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        # Process-tree runner: a hung Slicer.exe launcher (grandchild holding the pipe) can never
+        # outlive the timeout, and the whole tree is killed (taskkill /T /F or killpg).
+        child = launcher.run_tree(
+            command, cwd=ROOT,
             env={**env, "PYTHONUTF8": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
-            encoding="utf-8", errors="replace", timeout=1800, check=False,
+            encoding="utf-8", errors="replace", timeout=STEP_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return {**step, "status": "timeout"}

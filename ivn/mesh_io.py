@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.mesh_qc import check_mesh
 
 SUPPORTED_EXTENSIONS = frozenset({".stl", ".ply", ".obj"})
@@ -1273,7 +1274,7 @@ def write_mesh(
                     np.savetxt(out, v, fmt="v %.17g %.17g %.17g")
                     np.savetxt(out, f + 1, fmt="f %d %d %d")
                 _assert_safe_output_target(dest)
-                os.replace(staged, dest)
+                atomic_replace_with_retry(staged, dest)
         else:
             if f.max() > np.iinfo(np.int32).max:
                 raise MeshIOError("PLY vertex index exceeds int32")
@@ -1289,7 +1290,7 @@ def write_mesh(
                     v.astype("<f8", copy=False).tofile(out)
                     records.tofile(out)
                 _assert_safe_output_target(dest)
-                os.replace(staged, dest)
+                atomic_replace_with_retry(staged, dest)
     except MeshIOError:
         raise
     except (OSError, ValueError, TypeError, OverflowError) as exc:
@@ -1394,7 +1395,7 @@ def write_stl_binary(
                 fh.write(struct.pack("<I", len(f)))
                 fh.write(rec.tobytes())
             _assert_safe_output_target(target)
-            os.replace(staged, target)
+            atomic_replace_with_retry(staged, target)
     except MeshIOError:
         raise
     except OSError as exc:

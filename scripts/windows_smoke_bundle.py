@@ -86,6 +86,7 @@ _PROBE_STATUSES = frozenset({"ok", "timeout", "error", "not_found", "unknown"})
 _PLATFORMS = frozenset({"Windows", "macOS", "Other"})
 _SAFE_SLICER_NAMES = frozenset({"Slicer.exe", "Slicer"})
 PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS = 330
+SLICER_SMOKE_TIMEOUT_SECONDS = 180
 
 
 def _platform_label(plat: Optional[str] = None) -> str:
@@ -180,16 +181,15 @@ def check_clinic_preflight(
     if bundle_dir is not None:
         cmd.extend(["--bundle-dir", str(bundle_dir)])
     try:
-        proc = subprocess.run(
+        # Process-tree runner: a hung preflight/Slicer grandchild can never outlive the timeout.
+        proc = launcher.run_tree(
             cmd,
             cwd=str(root),
             env={**os.environ, "PYTHONUTF8": "1"},
-            capture_output=True,
-            text=True,
             encoding="utf-8",
             errors="replace",
             timeout=PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS,
-            check=False,
+            merge_stderr=False,  # stdout must stay pure JSON
         )
         parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -374,16 +374,14 @@ def check_slicer_studio_smoke(
             bundle_dir=env.get(launcher.BUNDLE_ENV),
             headless_smoke=True,
         )
-        proc = subprocess.run(
+        proc = launcher.run_tree(
             cmd,
             cwd=str(root),
             env={**env, **_THREAD_ENV, "PYTHONUTF8": "1"},
-            capture_output=True,
-            text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=180,
-            check=False,
+            timeout=SLICER_SMOKE_TIMEOUT_SECONDS,
+            merge_stderr=False,  # markers were always matched on stdout only
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return {"status": "FAIL", "case": case, "startup_ok": False, "scene_closed_ok": False}

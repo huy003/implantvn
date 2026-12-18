@@ -125,7 +125,7 @@ def test_only_valid_changes_version_the_canal(monkeypatch, actor, state):
 
 def test_quick_runs_only_static_checks(monkeypatch, capsys):
     run = Mock(return_value=subprocess.CompletedProcess([], 0, "private log"))
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(release.launcher, "run_tree", run)
     assert release.main(["--quick"]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["ok"] and "private" not in captured.out and not captured.err
@@ -165,7 +165,7 @@ def test_slicer_commands_and_environment(local_slicer, monkeypatch, capsys):
         log = "\n".join(m.format(case=key) for key in release.launcher.CASES for m in release.SLICER[script.name])
         return subprocess.CompletedProcess(cmd, 0, log)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(release.launcher, "run_tree", run)
     assert release.main(["--slicer"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"]
     assert scripts == list(release.SLICER)
@@ -181,7 +181,7 @@ def test_slicer_commands_and_environment(local_slicer, monkeypatch, capsys):
 ])
 def test_slicer_stops_and_redacts(local_slicer, monkeypatch, capsys, failure, status):
     run = Mock(side_effect=[failure])
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(release.launcher, "run_tree", run)
     assert release.main(["--slicer"]) != 0
     run.assert_called_once()
     captured = capsys.readouterr()
@@ -193,7 +193,7 @@ def test_slicer_stops_and_redacts(local_slicer, monkeypatch, capsys, failure, st
 def test_slicer_requires_both_bundles(local_slicer, monkeypatch, capsys):
     (local_slicer / "real_upper" / "manifest.json").unlink()
     run = Mock()
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(release.launcher, "run_tree", run)
     assert release.main(["--slicer"]) != 0
     run.assert_not_called()
     assert json.loads(capsys.readouterr().out)["steps"][0]["status"] == "missing_bundles"
