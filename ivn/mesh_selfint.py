@@ -704,6 +704,46 @@ def _coplanar_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return overlap
 
 
+# Rigid motion rounds every coordinate by a few ulps. An ideally coplanar
+# shared-simplex fold then becomes a hair-thin wedge whose tips sit on one
+# side of the other plane, so exact orient3d alone sees only the shared
+# vertex/edge and misses the overlap (AUDIT-V208R probes; ratio <= 0.34 on
+# rotated folds vs >= 1e9 for 5e-5 mm off-plane tips). Tips within this many
+# first-order one-ulp sensitivities count as coplanar for the 2D overlap test.
+_SHARED_COPLANAR_ULPS = 4.0
+
+
+def _near_coplanar_shared(t1: np.ndarray, t2: np.ndarray, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
+    """Shared-simplex pairs whose non-shared tips lie within input precision of the other face plane.
+
+    Only selects pairs for the strict positive-area 2D overlap test; it never
+    reports a hit by itself, so a clean flat fan or flat edge neighbour stays clean.
+    """
+    m = len(t1)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    match = fa[:, :, None] == fb[:, None, :]
+    shared_a = match.any(axis=2)
+    shared_b = match.any(axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        scale = np.maximum(np.abs(t1).max(axis=(1, 2)), np.abs(t2).max(axis=(1, 2)))
+        ulp = np.spacing(scale)
+        near = np.isfinite(scale)
+        for tri, other, other_shared in ((t1, t2, shared_b), (t2, t1, shared_a)):
+            e1 = tri[:, 1] - tri[:, 0]
+            e2 = tri[:, 2] - tri[:, 0]
+            n = np.cross(e1, e2)
+            n_l1 = np.abs(n).sum(axis=1)
+            near &= n_l1 > 0.0
+            for k in range(3):
+                rel = other[:, k] - tri[:, 0]
+                det = np.einsum("ij,ij->i", n, rel)
+                sens = (n_l1 + np.abs(np.cross(e2, rel)).sum(axis=1) + np.abs(np.cross(rel, e1)).sum(axis=1)) * ulp
+                tip_ok = np.isfinite(det) & np.isfinite(sens) & (np.abs(det) <= _SHARED_COPLANAR_ULPS * sens)
+                near &= other_shared[:, k] | tip_ok
+    return near
+
+
 def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarray] = None,
                        eps: Optional[float] = None, return_pairs: bool = False, backend: str = "auto",
                        check_patch: bool = False):
@@ -768,6 +808,13 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
             h &= shared < 2  # planes intersect only on the shared edge
             if c.any():
                 h[c] = _coplanar_overlap(tri[pp[c, 0]], tri[pp[c, 1]])
+            # Fail closed on folds that rigid rounding lifted off exact coplanarity.
+            cand = np.flatnonzero((shared >= 1) & (shared < 3) & ~h & ~c)
+            if cand.size:
+                near = _near_coplanar_shared(tri[pp[cand, 0]], tri[pp[cand, 1]], fa[cand], fb[cand])
+                sel = cand[near]
+                if sel.size:
+                    h[sel] = _coplanar_overlap(tri[pp[sel, 0]], tri[pp[sel, 1]])
         hits.append(pp[h])
         cops += int(c.sum())
     hp = np.concatenate(hits) if hits else np.zeros((0, 2), dtype=np.int64)
