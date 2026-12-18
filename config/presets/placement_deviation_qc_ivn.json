@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "preset_id": "placement_deviation_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định độ lệch đặt implant thực tế sau mổ so với kế hoạch 3D (cổ trụ, chóp trụ, chiều sâu và góc xoay khóa chống xoay) NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); bắt buộc có tư thế hậu phẫu đo thật và sai số đăng ký chồng ảnh CBCT trước và sau mổ (reg_rmse_mm); cần bác sĩ xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "default_symmetry_fold": 1
+  },
+  "adapter_thresholds": {
+    "max_postop_reg_rmse_mm": 0.5
+  },
+  "parameters": {
+    "max_coronal_3d_mm": 1.5,
+    "max_coronal_lateral_mm": 1.2,
+    "max_apical_3d_mm": 2.0,
+    "max_apical_lateral_mm": 1.6,
+    "max_shallow_depth_mm": 1.0,
+    "max_overdrill_depth_mm": 0.8,
+    "max_angular_deviation_deg": 5.0,
+    "max_clocking_roll_deg": 15.0,
+    "max_length_discrepancy_mm": 0.5
+  }
+}
