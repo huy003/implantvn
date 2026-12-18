@@ -751,7 +751,6 @@ from collections.abc import (
     Mapping as _a210_Mapping,
 )
 from dataclasses import (
-    dataclass as _a210_dataclass,
     fields as _a210_dc_fields,
 )
 import os as _a210_os
@@ -925,22 +924,98 @@ __all__ = [
 ]
 
 
-@_a210_dataclass(frozen=True)
 class GuideSterilizationQCPreset:
-    """Validated chairside preset for surgical guide sterilization & thermal-warpage QC."""
+    """Immutable validated chairside preset for surgical guide sterilization & thermal-warpage QC."""
 
-    schema_version: int
-    preset_id: str
-    preset_source: str
-    resin_profile: _a210_RESIN_CLS
-    cycle: _a210_CYCLE_CLS
-    thresholds: _a210_THR_CLS
-    disclaimer_vi: str
-    frame: str = "CBCT_LPS"
-    units: str = "mm"
-    evidence_tier: str = "ESTIMATED"
-    review_mode: str = "draft_ai"
-    requires_doctor_confirmation: bool = True
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "resin_profile",
+        "cycle",
+        "thresholds",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        resin_profile: _a210_RESIN_CLS,
+        cycle: _a210_CYCLE_CLS,
+        thresholds: _a210_THR_CLS,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "resin_profile", resin_profile)
+        object.__setattr__(self, "cycle", cycle)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"GuideSterilizationQCPreset is immutable; cannot set attribute {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"GuideSterilizationQCPreset is immutable; cannot delete attribute {name!r}")
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return (
+            self.schema_version,
+            self.preset_id,
+            self.preset_source,
+            self.resin_profile,
+            self.cycle,
+            self.thresholds,
+            self.disclaimer_vi,
+            self.frame,
+            self.units,
+            self.evidence_tier,
+            self.review_mode,
+            self.requires_doctor_confirmation,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not GuideSterilizationQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        return (
+            "GuideSterilizationQCPreset("
+            f"schema_version={self.schema_version!r}, "
+            f"preset_id={self.preset_id!r}, "
+            f"preset_source={self.preset_source!r}, "
+            f"resin_profile={self.resin_profile!r}, "
+            f"cycle={self.cycle!r}, "
+            f"thresholds={self.thresholds!r}, "
+            f"disclaimer_vi={self.disclaimer_vi!r}, "
+            f"frame={self.frame!r}, "
+            f"units={self.units!r}, "
+            f"evidence_tier={self.evidence_tier!r}, "
+            f"review_mode={self.review_mode!r}, "
+            f"requires_doctor_confirmation={self.requires_doctor_confirmation!r})"
+        )
 
 
 def _a210_clean_zero(value: float) -> float:

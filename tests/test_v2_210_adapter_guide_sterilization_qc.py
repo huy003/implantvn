@@ -1096,27 +1096,35 @@ def test_16_py39_ast_zero_re_standalone_load_and_monkeypatch_resilience(monkeypa
                     assert not alias.asname.startswith("re")
     assert imported.isdisjoint({"re", "slicer", "vtk", "qt", "ctk", "PyQt5", "PyQt6", "PySide2", "PySide6"})
 
-    # Standalone importlib load
-    spec = importlib.util.spec_from_file_location("_standalone_gs_step_210", step_path)
+    # Unregistered standalone importlib load (NO sys.modules[...] registration!)
+    unreg_name = "_standalone_gs_step_210_unregistered"
+    assert unreg_name not in sys.modules
+    spec = importlib.util.spec_from_file_location(unreg_name, step_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_standalone_gs_step_210"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        assert "re" not in mod.__dict__
-        loaded = mod.load_guide_sterilization_qc_preset()
-        assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
-        for exp_name in (
-            "DEFAULT_GUIDE_STERILIZATION_QC_PRESET",
-            "GuideSterilizationQCPreset",
-            "load_guide_sterilization_qc_preset",
-            "evaluate_guide_result_sterilization_qc",
-            "format_guide_sterilization_qc_status",
-        ):
-            assert exp_name in mod.__all__
-            assert hasattr(mod, exp_name)
-    finally:
-        sys.modules.pop("_standalone_gs_step_210", None)
+    spec.loader.exec_module(mod)
+    assert unreg_name not in sys.modules
+    assert "re" not in mod.__dict__
+    loaded = mod.load_guide_sterilization_qc_preset()
+    loaded_again = mod.load_guide_sterilization_qc_preset()
+    assert loaded.preset_source == "ivn_estimated_no_bsr_formula"
+    assert loaded == loaded_again
+    assert hash(loaded) == hash(loaded_again)
+    assert "GuideSterilizationQCPreset(" in repr(loaded)
+    assert not hasattr(loaded, "__dict__")
+    with pytest.raises(AttributeError):
+        loaded.preset_id = "mutated"
+    with pytest.raises(AttributeError):
+        del loaded.preset_id
+    for exp_name in (
+        "DEFAULT_GUIDE_STERILIZATION_QC_PRESET",
+        "GuideSterilizationQCPreset",
+        "load_guide_sterilization_qc_preset",
+        "evaluate_guide_result_sterilization_qc",
+        "format_guide_sterilization_qc_status",
+    ):
+        assert exp_name in mod.__all__
+        assert hasattr(mod, exp_name)
 
     # Post-import monkeypatch resilience
     import ivn.guide_sterilization_qc as steril_mod
