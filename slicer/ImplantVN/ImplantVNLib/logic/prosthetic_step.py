@@ -15,9 +15,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from ivn.print_model import PrintModel
 
 import numpy as np
 
@@ -63,6 +67,9 @@ __all__ = [
     "snap_margin_curve_geodesic",
     "morphology_mesh",
     "solve_draft_crown",
+    "DEFAULT_PRINT_READINESS_PRESET",
+    "PrintReadinessPreset",
+    "load_print_readiness_preset",
     "draft_print_model",
     "prosthetic_contact_and_channel_qc",
 ]
@@ -655,11 +662,220 @@ def solve_draft_crown(pose, ios_vertices_lps, *, site_fdi, shape, md_mm, bl_mm, 
     return result
 
 
-def draft_print_model(vertices_lps, faces, wall_mm, *, smooth_iterations=1, decimate_fraction=0.05):
-    from ivn.print_model import hollow_print_model
+DEFAULT_PRINT_READINESS_PRESET = (
+    Path(__file__).resolve().parents[4] / "config" / "presets" / "print_model_readiness_ivn.json"
+)
+_PRINT_READINESS_TOP_KEYS = frozenset(
+    {
+        "preset_id",
+        "preset_source",
+        "requires_doctor_confirmation",
+        "evidence_tier",
+        "review_mode",
+        "status_label",
+        "disclaimer_vi",
+        "parameters",
+    }
+)
+_PRINT_READINESS_PARAM_KEYS = frozenset(
+    {
+        "min_wall_thickness_mm",
+        "min_base_contact_area_mm2",
+        "max_base_planarity_tol_mm",
+        "min_drain_radius_mm",
+        "min_mount_edge_margin_mm",
+    }
+)
+_PRESET_TOKEN_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
 
-    return hollow_print_model(vertices_lps, faces, wall_mm=wall_mm, prepare_open_ios=True,
-                              smooth_iterations=smooth_iterations, decimate_fraction=decimate_fraction)
+
+@dataclass(frozen=True)
+class PrintReadinessPreset:
+    """Tham số kiểm định mẫu in rỗng nạp fail-closed từ JSON (ESTIMATED / draft_ai)."""
+
+    preset_id: str
+    preset_source: str
+    min_wall_thickness_mm: float
+    min_base_contact_area_mm2: float
+    max_base_planarity_tol_mm: float
+    min_drain_radius_mm: float
+    min_mount_edge_margin_mm: float
+    disclaimer_vi: str
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+    evidence_tier: str = field(default="ESTIMATED", init=False)
+    review_mode: str = field(default="draft_ai", init=False)
+    status_label: str = field(default="ESTIMATED", init=False)
+
+
+def _reject_preset_json_constant(_token: str) -> Any:
+    raise ProstheticStepError("print_readiness_preset: expected finite JSON numbers (NaN/Infinity forbidden)")
+
+
+def _strict_preset_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ProstheticStepError("print_readiness_preset: duplicate JSON key forbidden")
+        out[key] = value
+    return out
+
+
+def _preset_strict_token(payload: Dict[str, Any], key: str) -> str:
+    val = payload[key]
+    if type(val) is not str or _PRESET_TOKEN_RE.fullmatch(val) is None:
+        raise ProstheticStepError(f"{key}: expected non-empty ASCII token str")
+    return val
+
+
+def _preset_strict_real(params: Dict[str, Any], key: str, *, allow_zero: bool) -> float:
+    raw = params[key]
+    if isinstance(raw, (bool, np.bool_)) or type(raw) not in (int, float):
+        raise ProstheticStepError(f"parameters.{key}: expected finite real number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ProstheticStepError(f"parameters.{key}: expected finite real number") from None
+    if not math.isfinite(val):
+        raise ProstheticStepError(f"parameters.{key}: expected finite real number")
+    if allow_zero:
+        if val < 0.0:
+            raise ProstheticStepError(f"parameters.{key}: expected finite real number >= 0")
+    elif val <= 0.0:
+        raise ProstheticStepError(f"parameters.{key}: expected finite real number > 0")
+    return 0.0 if val == 0.0 else val
+
+
+def load_print_readiness_preset(preset_path: Any = DEFAULT_PRINT_READINESS_PRESET) -> PrintReadinessPreset:
+    """Nạp preset QC mẫu in rỗng theo cơ chế fail-closed và F06 zero-echo (không fallback mặc định)."""
+    if preset_path is None or isinstance(preset_path, bool) or not isinstance(preset_path, (str, Path)):
+        raise ProstheticStepError("preset_path: expected str or Path")
+    path = Path(preset_path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ProstheticStepError("print_readiness_preset: unable to read UTF-8 preset file") from None
+    try:
+        payload = json.loads(
+            raw_text,
+            parse_constant=_reject_preset_json_constant,
+            object_pairs_hook=_strict_preset_object_pairs,
+        )
+    except ProstheticStepError:
+        raise
+    except (ValueError, TypeError):
+        raise ProstheticStepError("print_readiness_preset: expected valid UTF-8 JSON object") from None
+
+    if type(payload) is not dict:
+        raise ProstheticStepError("print_readiness_preset: expected JSON object")
+
+    missing = sorted(_PRINT_READINESS_TOP_KEYS.difference(payload.keys()))
+    if missing:
+        raise ProstheticStepError(f"print_readiness_preset: missing required key ({missing[0]})")
+    if set(payload.keys()).difference(_PRINT_READINESS_TOP_KEYS):
+        raise ProstheticStepError("print_readiness_preset: unexpected unknown key in root object")
+
+    preset_id = _preset_strict_token(payload, "preset_id")
+    preset_source = _preset_strict_token(payload, "preset_source")
+
+    req_doc = payload["requires_doctor_confirmation"]
+    if type(req_doc) is not bool or req_doc is not True:
+        raise ProstheticStepError("requires_doctor_confirmation: expected bool True")
+    ev_tier = payload["evidence_tier"]
+    if type(ev_tier) is not str or ev_tier != "ESTIMATED":
+        raise ProstheticStepError("evidence_tier: expected str 'ESTIMATED'")
+    rev_mode = payload["review_mode"]
+    if type(rev_mode) is not str or rev_mode != "draft_ai":
+        raise ProstheticStepError("review_mode: expected str 'draft_ai'")
+    st_label = payload["status_label"]
+    if type(st_label) is not str or st_label != "ESTIMATED":
+        raise ProstheticStepError("status_label: expected str 'ESTIMATED'")
+    disclaimer = payload["disclaimer_vi"]
+    if type(disclaimer) is not str or not disclaimer.strip():
+        raise ProstheticStepError("disclaimer_vi: expected non-empty str")
+
+    params = payload["parameters"]
+    if type(params) is not dict:
+        raise ProstheticStepError("parameters: expected JSON object")
+    missing_p = sorted(_PRINT_READINESS_PARAM_KEYS.difference(params.keys()))
+    if missing_p:
+        raise ProstheticStepError(f"parameters: missing required key ({missing_p[0]})")
+    if set(params.keys()).difference(_PRINT_READINESS_PARAM_KEYS):
+        raise ProstheticStepError("parameters: unexpected unknown key")
+
+    return PrintReadinessPreset(
+        preset_id=preset_id,
+        preset_source=preset_source,
+        min_wall_thickness_mm=_preset_strict_real(params, "min_wall_thickness_mm", allow_zero=False),
+        min_base_contact_area_mm2=_preset_strict_real(params, "min_base_contact_area_mm2", allow_zero=False),
+        max_base_planarity_tol_mm=_preset_strict_real(params, "max_base_planarity_tol_mm", allow_zero=True),
+        min_drain_radius_mm=_preset_strict_real(params, "min_drain_radius_mm", allow_zero=False),
+        min_mount_edge_margin_mm=_preset_strict_real(params, "min_mount_edge_margin_mm", allow_zero=True),
+        disclaimer_vi=disclaimer,
+    )
+
+
+def draft_print_model(
+    vertices_lps: Any,
+    faces: Any,
+    wall_mm: Any,
+    *,
+    smooth_iterations: int = 1,
+    decimate_fraction: float = 0.05,
+    readiness_preset_path: Path = DEFAULT_PRINT_READINESS_PRESET,
+) -> "PrintModel":
+    from ivn.print_model import (
+        DrainHoleSpec,
+        PrintModelError,
+        evaluate_hollow_print_readiness,
+        hollow_print_model,
+    )
+
+    preset = load_print_readiness_preset(readiness_preset_path)
+    try:
+        model = hollow_print_model(
+            vertices_lps,
+            faces,
+            wall_mm=wall_mm,
+            prepare_open_ios=True,
+            smooth_iterations=smooth_iterations,
+            decimate_fraction=decimate_fraction,
+        )
+    except (PrintModelError, MeshError):
+        raise ProstheticStepError("Không dựng được mẫu in rỗng từ IOS (fail closed)") from None
+    if (
+        model.build_plate_normal_lps is None
+        or model.base_plane_point_lps is None
+        or model.drain_center_lps is None
+    ):
+        raise ProstheticStepError("Thiếu thông tin mặt bàn in hoặc lỗ thoát nhựa cho kiểm định QC (fail closed)")
+    try:
+        drain = DrainHoleSpec(
+            hole_id="DRAIN_1",
+            center_lps=model.drain_center_lps,
+            radius_mm=float(model.drain_radius_mm),
+            axis_lps=model.build_plate_normal_lps,
+        )
+        qc = evaluate_hollow_print_readiness(
+            model.vertices_lps,
+            model.faces,
+            build_plate_normal_lps=model.build_plate_normal_lps,
+            base_plane_point_lps=model.base_plane_point_lps,
+            min_wall_thickness_mm=preset.min_wall_thickness_mm,
+            min_base_contact_area_mm2=preset.min_base_contact_area_mm2,
+            max_base_planarity_tol_mm=preset.max_base_planarity_tol_mm,
+            drain_holes=(drain,),
+            min_drain_radius_mm=preset.min_drain_radius_mm,
+            articulator_mounts=(),
+            min_mount_edge_margin_mm=preset.min_mount_edge_margin_mm,
+            is_hollow=True,
+        )
+    except (PrintModelError, MeshError):
+        raise ProstheticStepError("Kiểm định sẵn sàng in rỗng thất bại (fail closed)") from None
+    return replace(
+        model,
+        readiness_qc=qc,
+        readiness_preset_source=preset.preset_source,
+    )
 
 
 # --------------------------------------------------------------------------------------------------

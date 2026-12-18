@@ -1,0 +1,16 @@
+{
+  "preset_id": "print_model_readiness_ivn",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "requires_doctor_confirmation": true,
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "Tham số kiểm định mẫu in rỗng NHÁP do ImplantVN đặt (KHÔNG phải ngưỡng lâm sàng đã duyệt, KHÔNG có công thức QC bàn in trong BSR). Bác sĩ/kỹ thuật viên phải xác nhận trước khi in hoặc duyệt. RESEARCH ONLY.",
+  "parameters": {
+    "min_wall_thickness_mm": 1.0,
+    "min_base_contact_area_mm2": 50.0,
+    "max_base_planarity_tol_mm": 0.35,
+    "min_drain_radius_mm": 0.75,
+    "min_mount_edge_margin_mm": 1.0
+  }
+}
