@@ -629,7 +629,10 @@ def test_win3_windows_taskkill_and_creationflags(monkeypatch: pytest.MonkeyPatch
             cancel_requested=_cancel_second_poll,
         )
 
-    assert captured_popen["creationflags"] == seg_runner._WIN_CREATE_NEW_PROCESS_GROUP
+    # Wave19 P2-1: new process group (taskkill /T) AND no console window popup.
+    assert captured_popen["creationflags"] == (
+        seg_runner._WIN_CREATE_NEW_PROCESS_GROUP | seg_runner._WIN_CREATE_NO_WINDOW
+    )
     assert taskkill_calls == [["taskkill", "/T", "/F", "/PID", "424242"]]
 
 

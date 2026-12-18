@@ -4,8 +4,11 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -13,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[4]
 BUNDLE_ENV = "IMPLANTVN_DEMO_BUNDLE_DIR"
 CASES = ("real_lower", "real_upper")
 MODES = ("demo", "audit")
+MIN_SLICER_VERSION = (5, 8)
 
 
 def find_slicer(env: Optional[Mapping[str, str]] = None, *, platform=None, home=None,
@@ -65,12 +69,172 @@ def find_slicer(env: Optional[Mapping[str, str]] = None, *, platform=None, home=
                 )
                 if match and usable(path):
                     ver_tuple = tuple(map(int, match[1].split(".")))
+                    # Slicer >= 5.8 only (5.6.x / 5.7.x are rejected, same as Launch_ImplantVN.bat).
+                    if ver_tuple[:2] < MIN_SLICER_VERSION:
+                        continue
                     suffix = match[2] or ""
-                    # Prefer stable releases (no suffix) over dated/preview builds at the same version.
-                    installs.append(((ver_tuple, 1 if not suffix else 0, suffix), path))
+                    # Stable releases (no suffix) always outrank dated/preview builds, even when the
+                    # preview carries a higher version number (5.8.1 beats 5.9.0-2026-01-01).
+                    installs.append((((0 if suffix else 1), ver_tuple, suffix), path))
         if installs:
             return max(installs, key=lambda item: item[0])[1]
     return None
+
+
+# ---------------------------------------------------------------------------
+# Bounded process-tree runner (shared by run_release_gate.py / windows_smoke_bundle.py)
+# ---------------------------------------------------------------------------
+_WIN_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_RUN_TREE_CAPTURE_BYTES = 8 * 1024 * 1024
+_RUN_TREE_DRAIN_SECONDS = 5.0
+
+
+class _BoundedCollector:
+    """Keep at most ``cap`` head bytes and ``cap`` tail bytes while always draining the pipe."""
+
+    def __init__(self, cap=_RUN_TREE_CAPTURE_BYTES):
+        self.cap = int(cap)
+        self.head = bytearray()
+        self.tail = bytearray()
+
+    def feed(self, chunk):
+        room = self.cap - len(self.head)
+        if room > 0:
+            self.head += chunk[:room]
+            chunk = chunk[room:]
+        if chunk:
+            self.tail += chunk
+            if len(self.tail) > self.cap:
+                del self.tail[:-self.cap]
+
+    def text(self, encoding, errors):
+        return bytes(self.head + self.tail).decode(encoding, errors=errors)
+
+
+def _drain(stream, collector):
+    try:
+        while True:
+            reader = getattr(stream, "read1", None) or stream.read
+            chunk = reader(65536)
+            if not chunk:
+                break
+            collector.feed(chunk)
+    except (OSError, ValueError):
+        pass
+
+
+def _posix_descendants(pid):
+    """Best-effort descendant PIDs (catches children that left the process group)."""
+    try:
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=5, check=False,
+                                 env={**os.environ, "PYTHONUTF8": "1"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children = {}
+    for line in listing.decode("ascii", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, stack = [], [int(pid)]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in found:
+                found.append(child)
+                stack.append(child)
+    return found
+
+
+def kill_process_tree(proc, grace_seconds=0.5):
+    """Terminate ``proc`` and every descendant (taskkill /T /F on Windows, killpg elsewhere)."""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if sys.platform == "win32":
+        root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:" + chr(92) + "Windows"
+        taskkill = os.path.join(root, "System32", "taskkill.exe")
+        if not os.path.isfile(taskkill):
+            taskkill = "taskkill"
+        try:
+            subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10, check=False,
+                           env={**os.environ, "PYTHONUTF8": "1"})
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        descendants = _posix_descendants(pid)
+
+        def signal_all(sig):
+            try:
+                if pid != os.getpgrp():
+                    os.killpg(pid, sig)  # start_new_session=True made pgid == pid
+            except OSError:
+                pass
+            for target in [pid] + descendants:
+                try:
+                    os.kill(target, sig)
+                except OSError:
+                    pass
+
+        signal_all(signal.SIGTERM)
+        time.sleep(max(0.0, float(grace_seconds)))
+        signal_all(signal.SIGKILL)
+    try:
+        proc.wait(timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_tree(cmd, *, cwd=None, env=None, timeout, encoding="utf-8", errors="replace", merge_stderr=True):
+    """``subprocess.run`` replacement whose timeout can never hang on an inherited pipe.
+
+    The child starts in its own process group/session. When ``timeout`` expires the whole tree is
+    killed, stdout (merged with stderr unless ``merge_stderr=False``, which discards stderr) is
+    drained under a bounded wait, and
+    ``subprocess.TimeoutExpired`` is raised. Returns ``subprocess.CompletedProcess`` otherwise.
+    """
+    options = {}
+    if sys.platform == "win32":
+        options["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    child_env = {**(os.environ if env is None else env), "PYTHONUTF8": "1"}
+    proc = subprocess.Popen(list(cmd), cwd=None if cwd is None else str(cwd), env=child_env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+                            shell=False, **options)
+    collector = _BoundedCollector()
+    reader = threading.Thread(target=_drain, args=(proc.stdout, collector), name="ivn-run-tree", daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = None
+    except BaseException:
+        kill_process_tree(proc)
+        raise
+    if timed_out or reader.is_alive():
+        # Either the deadline passed, or a grandchild still holds the pipe after the launcher exited.
+        if not timed_out:
+            reader.join(timeout=_RUN_TREE_DRAIN_SECONDS)
+        if timed_out or reader.is_alive():
+            kill_process_tree(proc)
+        reader.join(timeout=_RUN_TREE_DRAIN_SECONDS)
+    if not reader.is_alive():
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    output = collector.text(encoding, errors)
+    if timed_out:
+        raise subprocess.TimeoutExpired(list(cmd), timeout, output=output)
+    return subprocess.CompletedProcess(list(cmd), returncode, output, None)
 
 
 def bundle_root(root, env, bundle_dir=None):

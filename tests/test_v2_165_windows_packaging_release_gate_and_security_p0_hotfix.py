@@ -137,7 +137,7 @@ def test_p0_01_run_release_gate_uses_strict_windows_readiness_and_blocks_open_ex
             )
         return subprocess.CompletedProcess(cmd, 0, "OK\n")
 
-    monkeypatch.setattr(release_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(release_gate.launcher, "run_tree", fake_run)
     rc = release_gate.main(["--quick", "--json"])
     assert rc == 1
     payload = json.loads(capsys.readouterr().out)

@@ -756,6 +756,7 @@ def test_windows_smoke_bundle_json_and_text_redacts_paths_and_phi(
         raise AssertionError(f"Unexpected command: {cmd}")
 
     monkeypatch.setattr(smoke_bundle.subprocess, "run", fake_run)
+    monkeypatch.setattr(smoke_bundle.launcher, "run_tree", fake_run)  # Wave19: tree-kill runner
 
     # JSON mode with --with-slicer-smoke
     rc = smoke_bundle.main(["--json", "--with-slicer-smoke", "--case", "real_lower"])

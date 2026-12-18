@@ -193,14 +193,17 @@ set "PATCH=%NUM_RAW%"
 set "NUM_RAW=%BUILD%"
 call :strip_leading_zeros
 set "BUILD=%NUM_RAW%"
+rem Slicer 5.8+ is required: reject 5.6.x / 5.7.x (same rule as launcher.find_slicer).
+if %MINOR% LSS 8 exit /b
+rem Stable releases always outrank dated/preview builds (5.8.1 beats 5.9.0-2026-01-01).
+if %IS_STABLE% LSS %BEST_STABLE% exit /b
+if %IS_STABLE% GTR %BEST_STABLE% goto accept_candidate
 if %MINOR% LSS %BEST_MINOR% exit /b
 if %MINOR% GTR %BEST_MINOR% goto accept_candidate
 if %PATCH% LSS %BEST_PATCH% exit /b
 if %PATCH% GTR %BEST_PATCH% goto accept_candidate
 if %BUILD% LSS %BEST_BUILD% exit /b
 if %BUILD% GTR %BEST_BUILD% goto accept_candidate
-if %IS_STABLE% LSS %BEST_STABLE% exit /b
-if %IS_STABLE% GTR %BEST_STABLE% goto accept_candidate
 if %IS_STABLE% EQU 1 exit /b
 if "%SUFFIX%" LEQ "%BEST_SUFFIX%" exit /b
 
@@ -221,9 +224,14 @@ goto strip_leading_zeros
 
 :trim_trailing_backslash
 if not "%SAFE_CHECK:~-1%"=="\" exit /b 0
-if "%SAFE_CHECK:~-2%"==":\" exit /b 0
+if "%SAFE_CHECK:~-2%"==":\" goto drive_root_dot
 set "SAFE_CHECK=%SAFE_CHECK:~0,-1%"
 goto trim_trailing_backslash
+
+:drive_root_dot
+rem Drive root X:\ becomes X:\. so a trailing backslash can never escape the closing quote in argv.
+set "SAFE_CHECK=%SAFE_CHECK%."
+exit /b 0
 
 :validate_safe_token
 if not defined SAFE_CHECK exit /b 1

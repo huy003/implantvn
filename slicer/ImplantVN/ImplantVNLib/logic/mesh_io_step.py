@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ivn import frames
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.mesh_io import (
     STL_RESEARCH_LABEL,
     SUPPORTED_EXTENSIONS,
@@ -1227,7 +1228,7 @@ class MeshIOStep:
                     )
 
                 _assert_safe_output_target(dest)
-                os.replace(staged, dest)
+                atomic_replace_with_retry(staged, dest)
         except MeshIOStepError:
             raise
         except (MeshIOError, OSError) as exc:

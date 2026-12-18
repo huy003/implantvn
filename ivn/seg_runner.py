@@ -156,6 +156,9 @@ _MAX_STREAM_HEAD_BYTES: int = 16384
 _MAX_STREAM_TAIL_BYTES: int = 65536
 _MAX_STREAM_CAPTURE_BYTES: int = _MAX_STREAM_HEAD_BYTES + _MAX_STREAM_TAIL_BYTES
 _WIN_CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+# Console children (nnUNetv2_predict.exe, venv python.exe) spawned from the GUI-subsystem
+# SlicerApp-real.exe must never allocate a visible console window (closing it kills nnU-Net).
+_WIN_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _IO_REPARSE_TAG_MOUNT_POINT: int = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 _IO_REPARSE_TAG_SYMLINK: int = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
 _LINK_REPARSE_TAGS: tuple[int, int] = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
@@ -1010,7 +1013,7 @@ def _run_managed_subprocess(
     child_env.pop(ENV_IN_ISOLATED_PGROUP, None)
     extra_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
-        extra_kwargs["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP
+        extra_kwargs["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP | _WIN_CREATE_NO_WINDOW
     elif not in_isolated_pgroup:
         extra_kwargs["start_new_session"] = True
 

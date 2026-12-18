@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pydicom
 
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.catalog import CatalogError, CatalogReview, review_catalog
 from ivn.phi_f06_guard import has_explicit_phi_text as _guard_has_explicit_phi_text
 
@@ -459,8 +460,16 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     if tmp_path.is_symlink():
         raise CaseError("Từ chối ghi file tạm JSON qua symlink")
-    tmp_path.write_text(serialized + "\n", encoding="utf-8")
-    os.replace(tmp_path, path)
+    try:
+        tmp_path.write_text(serialized + "\n", encoding="utf-8")
+        atomic_replace_with_retry(tmp_path, path)
+    except BaseException:
+        # Never leak ``.<name>.tmp.<pid>`` when the write or the replace fails.
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _sha256_file(path: Path) -> str:
