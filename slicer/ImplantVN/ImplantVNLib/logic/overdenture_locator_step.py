@@ -404,6 +404,14 @@ def _independent_minimax_axis(
     return best_unit, _clean_zero(exact_max)
 
 
+def _reach_bl(stack_h: float, hous_r: float, cos_t: float, sin_t: float) -> float:
+    """Independent worst-case horizontal housing reach (Wave20 P1-2; mirrors core support function)."""
+    diag = _HYPOT(stack_h, hous_r)
+    if sin_t * diag >= stack_h:
+        return diag
+    return stack_h * sin_t + hous_r * abs(cos_t)
+
+
 def _independent_recompute(
     atts_clean: List[Dict[str, Any]],
     af_clean: Dict[str, Any],
@@ -470,8 +478,12 @@ def _independent_recompute(
         plat_h = _clean_zero(_dot3(rel, e_occ))
         heights.append(plat_h)
         stack_h = _clean_zero(ad["cuff_height_mm"] + ad["housing_height_mm"])
-        overhead = _clean_zero(opp_offset - (plat_h + stack_h))
-        flange_w = _clean_zero(flange_hw - ad["housing_outer_radius_mm"])
+        # Wave20 P1-2: independent tilt-aware housing rim overhead & conservative flange wall (mirrors core).
+        hous_r = ad["housing_outer_radius_mm"]
+        cos_t = _dot3(ax, e_occ)
+        sin_t = _HYPOT(*_cross3(ax, e_occ))
+        overhead = _clean_zero(opp_offset - (plat_h + max(0.0, stack_h * cos_t) + hous_r * sin_t))
+        flange_w = _clean_zero(flange_hw - _reach_bl(stack_h, hous_r, cos_t, sin_t))
         per_exp.append(
             {
                 "site_id": ad["site_id"],

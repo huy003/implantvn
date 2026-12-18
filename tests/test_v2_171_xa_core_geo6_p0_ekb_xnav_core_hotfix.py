@@ -652,8 +652,10 @@ def test_p1_5_mesh_decimate_recentered_quadrics_invariant_at_1e6_and_bool_overfl
 def test_p1_6_mesh_qc_bool_rejection_and_unwelded_3_sheet_tjunction_stl_soup() -> None:
     # Unwelded 3-sheet T-junction STL triangle soup: 3 sheets sharing edge (0,0,0)-(20,0,0) with duplicated vertices
     for offset in (0.0, 5000.0):
-        scale = max(1.0, offset + 20.0)
-        eps = 0.5e-9 * scale  # strictly <= 1e-9 * max(1, scale)
+        # Wave20 P1-4: weld tolerance is translation-invariant 1e-9 * max(1, bbox extent) on recentred
+        # coordinates (extent = 30 mm here), no longer scaled by the absolute offset.
+        scale = 30.0
+        eps = 0.5e-9 * scale  # strictly <= 1e-9 * max(1, extent)
         v_soup = (
             np.array(
                 [

@@ -12,9 +12,9 @@ Thuật toán hình học liên tục (không có điểm mù giữa voxel):
   * Dọc trục implant tại ``n_angles`` phương vị: tổng hợp chính xác độ dài tiếp xúc xương bản địa
     vùng chóp (``apical_engagement_mm``, 0 lỗi lượng tử hóa theo trục) và tỉ lệ diện tích tiếp xúc
     mặt khẩu cái/lưỡi (``palatal_engagement_fraction`` trong cung ``±45°`` quanh ``-buccal_dir``).
-  * Tia hướng tâm mặt ngoài/môi (cung ``±30°`` quanh ``+buccal_dir``) tại các lát trục dày đặc:
-    đo chính xác khoảng hở nhảy mặt ngoài (``buccal_jumping_gap_mm``) xuyên hốc nhổ tới vách xương
-    ngoài và bề dày tối thiểu bản xương ngoài (``min_buccal_plate_mm``).
+  * Tia hướng tâm mặt ngoài/môi tại các lát trục dày đặc: đo chính xác khoảng hở nhảy mặt ngoài
+    (``buccal_jumping_gap_mm``, cung ``±30°`` quanh ``+buccal_dir``) xuyên hốc nhổ tới vách xương ngoài
+    và bề dày tối thiểu bản xương ngoài (``min_buccal_plate_mm``, trọn nửa mặt ngoài ``±90°`` — Wave20 SE-1).
   * Kiểm tra xuyên vỏ chóp (``apex_fenestration_detected``) trên đĩa chóp implant.
 - Fail-closed F06/chứng nhận: khi ``bone_geometry_certified=False``, luôn trả ``status="UNKNOWN"``,
   ``failure_reasons=("BONE_GEOMETRY_UNCERTIFIED",)`` — không bao giờ tạo ``PASS`` trên mặt nạ chưa duyệt.
@@ -1131,7 +1131,7 @@ def evaluate_immediate_socket_engagement_qc(
     - ``bone_geometry_certified=False`` luôn trả ``status="UNKNOWN"``, ``failure_reasons=("BONE_GEOMETRY_UNCERTIFIED",)``.
     - Không có ngưỡng lâm sàng mặc định (``thresholds`` là tham số bắt buộc).
     - Sử dụng truy vết tia biên voxel liên tục (Amanatides–Woo 3D DDA) với mật độ Nyquist theo cả phương vị
-      mặt ngoài (±30°) lẫn chiều trục để không bỏ sót hở bản xương 1 voxel.
+      mặt ngoài (gap ±30°, bản xương ±90°) lẫn chiều trục để không bỏ sót hở bản xương 1 voxel.
     """
     if type(spec) is not SocketImplantSpec:
         raise SocketEngagementError("spec phải là thực thể SocketImplantSpec thuần")
@@ -1238,25 +1238,39 @@ def evaluate_immediate_socket_engagement_qc(
 
     # Phương vị mặt ngoài ±30°: đảm bảo bước cung <= 0.5*lat_sp tại bán kính ngoài cùng r_max + probe_max
     r_max_outer = max(r_body, r_collar) + probe_max
+
+    def _nyquist_arc_thetas(arc_rad: float, n_cap: int) -> List[float]:
+        n_nyq = min(n_cap, max(3, int(math.ceil((arc_rad * r_max_outer) / max(0.5 * lat_sp_mm, 1e-3))) + 1))
+        if n_nyq % 2 == 0:
+            n_nyq += 1
+        raw = [-0.5 * arc_rad + arc_rad * (float(k) / float(n_nyq - 1)) for k in range(n_nyq)]
+        cos_half = math.cos(0.5 * arc_rad) - 1e-12
+        for th in angles_rad:
+            if math.cos(th) >= cos_half:
+                raw.append(th if th <= math.pi else th - 2.0 * math.pi)
+        raw.sort()
+        out: List[float] = [raw[0]]
+        for th in raw[1:]:
+            if th - out[-1] > 1e-9:
+                out.append(th)
+        return out
+
+    # Cung khoảng hở nhảy/đánh dấu hốc nhổ giữ nguyên ±30° quanh +buccal_dir (định nghĩa jumping gap mặt ngoài).
     buccal_arc_rad = math.radians(60.0)
-    n_buccal_nyquist = min(1025, max(3, int(math.ceil((buccal_arc_rad * r_max_outer) / max(0.5 * lat_sp_mm, 1e-3))) + 1))
-    if n_buccal_nyquist % 2 == 0:
-        n_buccal_nyquist += 1
-    buccal_thetas_raw: List[float] = [
-        -0.5 * buccal_arc_rad + buccal_arc_rad * (float(k) / float(n_buccal_nyquist - 1))
-        for k in range(n_buccal_nyquist)
-    ]
-    cos30 = math.cos(math.radians(30.0)) - 1e-12
-    for th in angles_rad:
-        if math.cos(th) >= cos30:
-            th_wrap = th if th <= math.pi else th - 2.0 * math.pi
-            buccal_thetas_raw.append(th_wrap)
-    buccal_thetas_raw.sort()
-    buccal_thetas: List[float] = [buccal_thetas_raw[0]]
-    for th in buccal_thetas_raw[1:]:
-        if th - buccal_thetas[-1] > 1e-9:
-            buccal_thetas.append(th)
+    buccal_thetas: List[float] = _nyquist_arc_thetas(buccal_arc_rad, 1025)
     buccal_dirs_idx = [_dir_idx(th) for th in buccal_thetas]
+    # Wave20 SE-1: bề dày bản xương ngoài lấy mẫu trọn nửa mặt ngoài ±90° (cung ±30° cũ bỏ mù 30°–90°, hở
+    # bản xương toàn bề dày tại 45° vẫn PASS). Tập tia plate là hợp (±30° cũ) ∪ (±90° Nyquist, <= 3073 tia)
+    # nên min_buccal_plate chỉ có thể giảm (an toàn); gap/void chỉ lấy từ tia ±30° cũ (cờ in_gap_arc=True).
+    plate_arc_rad = math.pi
+    plate_rays: List[Tuple[Tuple[float, float, float], bool]] = [(d_idx, True) for d_idx in buccal_dirs_idx]
+    g_ptr = 0
+    for th in _nyquist_arc_thetas(plate_arc_rad, 3073):
+        while g_ptr < len(buccal_thetas) and buccal_thetas[g_ptr] < th - 1e-9:
+            g_ptr += 1
+        if g_ptr < len(buccal_thetas) and abs(buccal_thetas[g_ptr] - th) <= 1e-9:
+            continue
+        plate_rays.append((_dir_idx(th), False))
 
     # 2. Truy vết liên tục theo trục (z in [0, L]) tại n_angles phương vị + tia phụ vùng cận mặt ngoài (+0.5*min_sp)
     axial_segs_per_angle: List[List[Tuple[float, float, bool, bool, bool]]] = []
@@ -1328,7 +1342,7 @@ def evaluate_immediate_socket_engagement_qc(
             return r_collar
         return r_body
 
-    # 3. Tia hướng tâm mặt ngoài/môi (cung ±30° chuẩn Nyquist cả phương vị lẫn chiều trục tới L <= 100 mm)
+    # 3. Tia hướng tâm mặt ngoài/môi (gap ±30°, plate ±90° — Wave20 SE-1; Nyquist cả phương vị lẫn chiều trục)
     n_grid_depths = max(n_dep, min(4096, int(math.ceil(2.0 * length / max(ax_sp_mm, 1e-3)))))
     depth_stations: List[float] = [((float(k) + 0.5) / float(n_grid_depths)) * length for k in range(n_grid_depths)]
     for m_i in range(n_intervals):
@@ -1351,17 +1365,19 @@ def evaluate_immediate_socket_engagement_qc(
         cy = py0 + z_s * ay_i
         cz = pz0 + z_s * az_i
         depth_hit_void = False
-        for dx_r, dy_r, dz_r in buccal_dirs_idx:
+        for (dx_r, dy_r, dz_r), in_gap_arc in plate_rays:
             segs = _dda_ray_segments_idx(
                 native_bone, void,
                 cx + r_s * dx_r, cy + r_s * dy_r, cz + r_s * dz_r,
                 dx_r, dy_r, dz_r, probe_max,
             )
             gap_mm, plate_mm, ray_void = _measure_buccal_ray_gap_and_plate(segs, probe_max, sliver_tol)
-            if gap_mm > max_jumping_gap:
-                max_jumping_gap = gap_mm
             if plate_mm < min_buccal_plate:
                 min_buccal_plate = plate_mm
+            if not in_gap_arc:
+                continue
+            if gap_mm > max_jumping_gap:
+                max_jumping_gap = gap_mm
             if ray_void:
                 depth_hit_void = True
         if depth_hit_void and (uniq_bp[interval_ptr] + 1e-9 < z_s < uniq_bp[interval_ptr + 1] - 1e-9):

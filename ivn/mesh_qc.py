@@ -258,7 +258,12 @@ def _weld_vertex_clusters(v: np.ndarray, tol: float) -> tuple[np.ndarray, np.nda
 
 
 def _weld_coincident_vertices_for_topology(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, int]:
-    """Hàn các đỉnh trùng/gần trùng trong phạm vi <= 1e-9 * max(1, scale) trước khi kiểm cạnh non-manifold."""
+    """Hàn các đỉnh trùng/gần trùng trong phạm vi <= 1e-9 * max(1, extent) trước khi kiểm cạnh non-manifold.
+
+    Wave20 P1-4: hàn trên tọa độ đã trừ tâm hai lượt (``v - two_pass_centroid(v)``) với dung sai chỉ phụ
+    thuộc kích thước bao ``max_ext`` (không dùng ``max|v|``), nên ``check_mesh`` bất biến tịnh tiến SE(3)
+    (dịch lưới +1000 mm không còn lật ``degenerate_faces`` / ``ok``).
+    """
     v_min = v.min(axis=0)
     v_max = v.max(axis=0)
     with np.errstate(over="ignore", invalid="ignore"):
@@ -267,12 +272,16 @@ def _weld_coincident_vertices_for_topology(v: np.ndarray, f: np.ndarray) -> tupl
     if not np.isfinite(max_abs) or max_abs > _MAX_SAFE_MESH_ABS_COORD or not bool(np.all(np.isfinite(ext))):
         raise MeshError("tọa độ lưới tràn giới hạn số học an toàn khi kiểm tra tô-pô")
     max_ext = float(np.max(ext))
-    scale = max(1.0, max_abs, max_ext)
+    scale = max(1.0, max_ext)
     tol = 1e-9 * scale
     if not np.isfinite(tol):
         raise MeshError("dung sai hàn đỉnh không hữu hạn")
 
-    uniq_v, welded_map, _ = _weld_vertex_clusters(v, tol)
+    with np.errstate(over="ignore", invalid="ignore"):
+        v_rel = v - _pqc_two_pass_centroid(v)
+    if not bool(np.all(np.isfinite(v_rel))):
+        raise MeshError("tọa độ lưới trừ tâm không hữu hạn khi kiểm tra tô-pô")
+    uniq_v, welded_map, _ = _weld_vertex_clusters(v_rel, tol)
     return welded_map[f].astype(np.int64, copy=False), int(len(uniq_v))
 
 

@@ -12,8 +12,10 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
   ``S^2`` or a caller-specified preferred insertion axis.
 - Evaluates exact bilateral retention coverage, inter-attachment chord span, bilateral
   hinge-line anterior-posterior asymmetry relative to the right-handed arch frame,
-  vertical platform coplanarity step, residual acrylic overhead clearance above the
-  cuff + metal housing stack, and residual buccal-lingual flange acrylic wall thickness.
+  vertical platform coplanarity step, residual acrylic overhead clearance above the tilted
+  cuff + metal housing cylinder rim (``max(0, stack*cos t) + r*sin t``), and residual
+  buccal-lingual flange acrylic wall thickness against the worst-case horizontal housing reach
+  (``stack*sin t + r*|cos t|``, capped at ``hypot(stack, r)``) — Wave20 P1-2 tilt-aware.
 - 100% ``SE(3) 1000 mm`` invariant (< 1e-11), exact bit-for-bit permutation invariant,
   scale-aware ULP boundary consistent (``1e-9 * max(1.0, abs(thr))``), and norm-safe on
   extreme ``1e200`` and subnormal ``1e-320`` direction vectors.
@@ -1099,6 +1101,21 @@ def _solve_minimax_insertion_axis(
 # =============================================================================
 
 
+def _housing_horizontal_reach(stack_h: float, hous_r: float, cos_t: float, sin_t: float) -> float:
+    """Worst-case horizontal reach of the tilted cuff + housing cylinder from its platform centre.
+
+    The cylinder of radius ``r`` on segment ``[0, stack] * a`` has support ``stack * max(0, a.e) +
+    r * sqrt(1 - (a.e)^2)`` along a horizontal unit ``e`` (``e . e_occ = 0``). Because the buccolingual
+    direction at each site is not an input, the reach is maximised over all horizontal ``e``, where
+    ``a.e`` spans ``[-sin_t, sin_t]``: ``stack * sin_t + r * |cos_t|`` below the stationary point
+    ``sin_t = stack / hypot(stack, r)``, otherwise ``hypot(stack, r)``. Equal to ``r`` at 0 deg tilt.
+    """
+    diag = _HYPOT(stack_h, hous_r)
+    if sin_t * diag >= stack_h:
+        return diag
+    return stack_h * sin_t + hous_r * abs(cos_t)
+
+
 def _compute_overdenture_core(
     attachments: Tuple[LocatorAttachmentSpec, ...],
     arch_frame: OverdentureArchFrameSpec,
@@ -1176,8 +1193,13 @@ def _compute_overdenture_core(
         hous_h: float = ad["housing_height_mm"]
         hous_r: float = ad["housing_outer_radius_mm"]
         stack_h = _clean_zero(cuff_h + hous_h)
-        overhead = _clean_zero(opp_offset - (plat_h + stack_h))
-        flange_wall = _clean_zero(flange_hw - hous_r)
+        # Wave20 P1-2: tilt-aware housing cylinder (radius hous_r along ax). Topmost rim point rises
+        # max(0, stack*cos(t)) + r*sin(t) above the platform (provisional_pickup_qc rim formula); the
+        # flange wall uses the worst-case horizontal reach over every buccolingual direction.
+        cos_t = _dot3(ax, e_occ)
+        sin_t = _HYPOT(*_cross3(ax, e_occ))
+        overhead = _clean_zero(opp_offset - (plat_h + max(0.0, stack_h * cos_t) + hous_r * sin_t))
+        flange_wall = _clean_zero(flange_hw - _housing_horizontal_reach(stack_h, hous_r, cos_t, sin_t))
 
         if not (_ISFINITE(div_deg) and _ISFINITE(plat_h) and _ISFINITE(stack_h) and _ISFINITE(overhead) and _ISFINITE(flange_wall)):
             raise OverdentureLocatorError("per_attachment: NON_FINITE_METRIC")

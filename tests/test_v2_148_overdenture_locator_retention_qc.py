@@ -159,7 +159,10 @@ def _mand_frame(**overrides: Any) -> OverdentureArchFrameSpec:
         "anterior_dir_lps": (0.0, -1.0, 0.0),
         "occlusal_normal_lps": (0.0, 0.0, 1.0),
         "opposing_occlusal_plane_offset_mm": 10.0,
-        "available_flange_half_width_mm": 4.5,
+        # Wave20 P1-2: widened 4.5 -> 5.6 mm so the tilted (5-19 deg) PASS fixtures keep a physical
+        # >= 1.5 mm wall under the tilt-aware worst-case housing reach (legacy 4.5 relied on the
+        # vertical-stack bug that ignored stack * sin(tilt)).
+        "available_flange_half_width_mm": 5.6,
     }
     kw.update(overrides)
     return OverdentureArchFrameSpec(**kw)
@@ -172,7 +175,8 @@ def _max_frame(**overrides: Any) -> OverdentureArchFrameSpec:
         "anterior_dir_lps": (0.0, -1.0, 0.0),
         "occlusal_normal_lps": (0.0, 0.0, -1.0),
         "opposing_occlusal_plane_offset_mm": 12.0,
-        "available_flange_half_width_mm": 5.0,
+        # Wave20 P1-2: widened 5.0 -> 5.5 mm for the tilt-aware 8 deg housing reach (>= 2.0 mm wall).
+        "available_flange_half_width_mm": 5.5,
     }
     kw.update(overrides)
     return OverdentureArchFrameSpec(**kw)
@@ -300,10 +304,13 @@ def test_01_analytic_2_implant_mandibular_and_4_implant_maxillary_pass() -> None
     assert qc_m.max_pairwise_span_mm == pytest.approx(22.0, abs=1e-13)
     assert qc_m.hinge_line_tilt_deg == pytest.approx(0.0, abs=1e-14)
     assert qc_m.platform_height_step_mm == pytest.approx(0.0, abs=1e-14)
-    # 10.0 - (0.0 + 2.0 + 3.0) = 5.0 mm
-    assert qc_m.min_acrylic_overhead_clearance_mm == pytest.approx(5.0, abs=1e-14)
-    # 4.5 - 2.7 = 1.8 mm
-    assert qc_m.min_housing_flange_wall_mm == pytest.approx(1.8, abs=1e-14)
+    # Wave20 P1-2 tilt-aware rim: 10.0 - (0.0 + 5.0 * cos(5) + 2.7 * sin(5)) mm
+    t5 = math.radians(5.0)
+    assert qc_m.min_acrylic_overhead_clearance_mm == pytest.approx(
+        10.0 - (5.0 * math.cos(t5) + 2.7 * math.sin(t5)), abs=1e-13
+    )
+    # Worst-case horizontal reach: 5.6 - (5.0 * sin(5) + 2.7 * cos(5)) mm
+    assert qc_m.min_housing_flange_wall_mm == pytest.approx(5.6 - (5.0 * math.sin(t5) + 2.7 * math.cos(t5)), abs=1e-13)
 
     # 4-implant maxillary unsplinted overdenture PASS
     frame_u = _max_frame()
@@ -342,11 +349,15 @@ def test_01_analytic_2_implant_mandibular_and_4_implant_maxillary_pass() -> None
     assert qc_u.hinge_line_tilt_deg == pytest.approx(0.0, abs=1e-13)
     # Platform heights along e_occ=(0,0,-1) relative to z=20: 0.0 and +0.5 -> step = 0.5 mm
     assert qc_u.platform_height_step_mm == pytest.approx(0.5, abs=1e-13)
-    # BALL_23: h=+0.5, cuff=2.0, housing=3.2 -> stack_top=5.7 -> overhead=12.0-5.7=6.3
-    # BALL_25: h=0.0, cuff=2.5, housing=3.2 -> stack_top=5.7 -> overhead=12.0-5.7=6.3
-    assert qc_u.min_acrylic_overhead_clearance_mm == pytest.approx(6.3, abs=1e-13)
-    # Flange wall min = 5.0 - 2.6 = 2.4 mm
-    assert qc_u.min_housing_flange_wall_mm == pytest.approx(2.4, abs=1e-13)
+    # Wave20 P1-2 tilt-aware rim (8 deg): BALL_23 h=+0.5, stack=5.2, r=2.6 / BALL_25 h=0.0, stack=5.7, r=2.6
+    t8 = math.radians(8.0)
+    exp_over = min(
+        12.0 - (h + st * math.cos(t8) + rr * math.sin(t8))
+        for h, st, rr in ((0.0, 5.3, 2.5), (0.0, 4.8, 2.5), (0.5, 5.2, 2.6), (0.0, 5.7, 2.6))
+    )
+    assert qc_u.min_acrylic_overhead_clearance_mm == pytest.approx(exp_over, abs=1e-12)
+    # Worst-case flange wall = 5.5 - (5.7 * sin(8) + 2.6 * cos(8)) mm (BALL_25)
+    assert qc_u.min_housing_flange_wall_mm == pytest.approx(5.5 - (5.7 * math.sin(t8) + 2.6 * math.cos(t8)), abs=1e-12)
 
 
 # =============================================================================
@@ -389,7 +400,8 @@ def test_02_exact_3point_spherical_cap_minimax_and_divergent_attachment_fail() -
     ]
     qc_div_pref = evaluate_overdenture_locator_qc(
         atts_div,
-        arch_frame=_mand_frame(),
+        # Wave20 P1-2: wide flange isolates the divergence reasons from the tilt-aware 25 deg housing reach.
+        arch_frame=_mand_frame(available_flange_half_width_mm=7.0),
         thresholds=_base_thresholds(max_individual_divergence_deg=20.0, max_pairwise_divergence_deg=40.0),
         preferred_insertion_axis_lps=(0.0, 0.0, 1.0),
         case_id="OVD-DIV-PREF",
@@ -406,7 +418,7 @@ def test_02_exact_3point_spherical_cap_minimax_and_divergent_attachment_fail() -
     # (c) Same 45 deg pairwise under minimax common path -> exact 22.5 deg individual (>20) & 45 deg pairwise (>40)
     qc_div_mm = evaluate_overdenture_locator_qc(
         atts_div,
-        arch_frame=_mand_frame(),
+        arch_frame=_mand_frame(available_flange_half_width_mm=7.0),  # Wave20 P1-2: isolate divergence
         thresholds=_base_thresholds(max_individual_divergence_deg=20.0, max_pairwise_divergence_deg=40.0),
         case_id="OVD-DIV-MM",
     )
@@ -421,7 +433,7 @@ def test_02_exact_3point_spherical_cap_minimax_and_divergent_attachment_fail() -
     # (d) Isolated PAIRWISE_DIVERGENCE_EXCEEDED (22.5 <= 25 individual, 45 > 40 pairwise)
     qc_pair_only = evaluate_overdenture_locator_qc(
         atts_div,
-        arch_frame=_mand_frame(),
+        arch_frame=_mand_frame(available_flange_half_width_mm=7.0),  # Wave20 P1-2: isolate divergence
         thresholds=_base_thresholds(max_individual_divergence_deg=25.0, max_pairwise_divergence_deg=40.0),
         case_id="OVD-PAIR-ONLY",
     )
@@ -556,14 +568,16 @@ def test_05_platform_height_step_vertical_space_and_flange_wall_fail() -> None:
     assert qc_vneg.min_acrylic_overhead_clearance_mm == pytest.approx(-0.7, abs=1e-13)
     assert qc_vneg.failure_reasons == ("INSUFFICIENT_HOUSING_VERTICAL_SPACE",)
 
-    # (c) Thin buccal-lingual flange acrylic wall: 3.6 - 2.7 = 0.9 mm < 1.5 mm
+    # (c) Thin buccal-lingual flange acrylic wall (Wave20 P1-2 tilt-aware, 5 deg):
+    #     3.6 - (5.0 * sin(5) + 2.7 * cos(5)) = 0.4745 mm < 1.5 mm
+    reach5 = 5.0 * math.sin(math.radians(5.0)) + 2.7 * math.cos(math.radians(5.0))
     qc_wall = evaluate_overdenture_locator_qc(
         _mand2_pass_attachments(),
         arch_frame=_mand_frame(available_flange_half_width_mm=3.6),
         thresholds=_base_thresholds(min_housing_flange_wall_mm=1.5),
     )
     assert qc_wall.status == "FAIL"
-    assert qc_wall.min_housing_flange_wall_mm == pytest.approx(0.9, abs=1e-13)
+    assert qc_wall.min_housing_flange_wall_mm == pytest.approx(3.6 - reach5, abs=1e-13)
     assert qc_wall.failure_reasons == ("HOUSING_FLANGE_WALL_TOO_THIN",)
 
     # Negative flange wall (housing perforates flange) is never clamped to 0
@@ -573,7 +587,7 @@ def test_05_platform_height_step_vertical_space_and_flange_wall_fail() -> None:
         thresholds=_base_thresholds(min_housing_flange_wall_mm=1.5),
     )
     assert qc_wneg.status == "FAIL"
-    assert qc_wneg.min_housing_flange_wall_mm == pytest.approx(-0.3, abs=1e-13)
+    assert qc_wneg.min_housing_flange_wall_mm == pytest.approx(2.4 - reach5, abs=1e-13)
     assert qc_wneg.failure_reasons == ("HOUSING_FLANGE_WALL_TOO_THIN",)
 
 
@@ -647,7 +661,7 @@ def test_07_se3_1000mm_16x_invariance_and_ulp_boundary_consistency() -> None:
         anterior_dir_lps=(0.0, -1.0, 0.25),  # non-orthogonal raw anterior -> exact orthonormalized basis
         occlusal_normal_lps=(0.0, 0.0, 1.0),
         opposing_occlusal_plane_offset_mm=11.0,
-        available_flange_half_width_mm=4.6,
+        available_flange_half_width_mm=5.6,  # Wave20 P1-2: 4.6 -> 5.6 for the tilt-aware 10-12 deg housing reach
     )
     atts = [
         LocatorAttachmentSpec("A_L1", (12.5, -13.5, 4.0), _tilt_cone(12.0, 20.0), "left", 2.0, 3.0, 2.7),
@@ -1184,7 +1198,10 @@ def test_14_review_graph_immutability_safety_flags_and_canonical_guard_reuse() -
     assert diag_mix["overall_status"] == "FAIL" and diag_mix["passed"] is False
     assert diag_mix["n_cases"] == 2 and diag_mix["n_passed"] == 1 and diag_mix["n_failed"] == 1
     assert diag_mix["blocking_reasons"] == ["HOUSING_FLANGE_WALL_TOO_THIN"]
-    assert diag_mix["summary"]["min_housing_flange_wall_mm"] == pytest.approx(0.8, abs=1e-13)
+    # Wave20 P1-2 tilt-aware worst-case reach at 5 deg: 3.5 - (5.0 * sin(5) + 2.7 * cos(5)) mm
+    assert diag_mix["summary"]["min_housing_flange_wall_mm"] == pytest.approx(
+        3.5 - (5.0 * math.sin(math.radians(5.0)) + 2.7 * math.cos(math.radians(5.0))), abs=1e-13
+    )
     json.dumps(diag_mix, allow_nan=False, ensure_ascii=False)
 
     # Empty qc_results fails closed (never PASS)
