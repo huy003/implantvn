@@ -272,12 +272,14 @@ def _slab_clearance_and_intervals(
     c_coef = _dot3(p0, p0)
     cpv = _cross3(p0, vp)
     d_perp_sq = _dot3(cpv, cpv)
+    lip_l = math.sqrt(1.0 + slope_k * slope_k) if slope_k > 0.0 else 1.0
 
     def eval_g(s: float) -> float:
         zs = z0 + s * dz
         rho = math.hypot(p0[0] + s * vp[0], p0[1] + s * vp[1], p0[2] + s * vp[2])
         flare = slope_k * max(0.0, rho - src_r) if slope_k > 0.0 else 0.0
-        val = abs(zs) - src_h - flare - t_rad
+        # Wave20 P1-1: Lipschitz-normalised Euclidean lower bound phi / sqrt(1 + k^2) - t (mirrors core).
+        val = (abs(zs) - src_h - flare) / lip_l - t_rad
         if not math.isfinite(val):
             raise MetalArtifactStepError("scatter_clearance: NON_FINITE")
         return val
@@ -309,7 +311,7 @@ def _slab_clearance_and_intervals(
     min_c = min(bp_vals)
 
     ivs: List[Tuple[float, float]] = []
-    h_tot = src_h + t_rad
+    h_tot = src_h + t_rad * lip_l
     for idx in range(len(bps) - 1):
         t0, t1 = bps[idx], bps[idx + 1]
         if t1 - t0 <= 1e-15:

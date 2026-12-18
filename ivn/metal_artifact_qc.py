@@ -11,7 +11,9 @@ RESEARCH ONLY — NOT FOR CLINICAL USE.
   * Cone-beam axial scatter flare zone around each metal source ``M_i``:
     ``H_i(rho) = h_i + tan(cone_beam_half_angle_deg) * max(0, rho - r_i)`` with
     exact piecewise linear/concave closed-form signed clearance and exact interval-union
-    overlap fraction along every target corridor ``s in [0, 1]``.
+    overlap fraction along every target corridor ``s in [0, 1]``. The clearance of a radius-``t``
+    corridor is the Lipschitz-normalised Euclidean lower bound ``phi / sqrt(1 + k^2) - t`` with
+    ``phi = |zeta| - H_i(rho)`` (Wave20 P1-1; exact in the flare, conservative in the core).
   * Inter-metal photon-starvation streak-bridge corridors for every pair ``(M_i, M_j)``
     within ``max_inter_metal_bridge_span_mm`` whose cone-beam axial scatter slabs overlap
     along the inter-metal span, modeled as exact 3D capsules of radius ``min(r_i, r_j)``
@@ -970,7 +972,12 @@ def _target_scatter_slab_analysis(
     For ``x(s) = start + s * (end - start)`` (``s in [0, 1]``):
       ``zeta(s) = (x(s) - src_center) . u_hat``
       ``rho(s)  = ||(x(s) - src_center) - zeta(s) * u_hat||``
-      ``g(s)    = |zeta(s)| - (src_half_height + slope_k * max(0, rho(s) - src_radius)) - target_radius``
+      ``phi(s)  = |zeta(s)| - (src_half_height + slope_k * max(0, rho(s) - src_radius))``
+      ``g(s)    = phi(s) / L - target_radius`` with ``L = sqrt(1 + slope_k**2)``
+
+    ``phi`` is ``L``-Lipschitz, so ``g`` is a certified lower bound on the Euclidean clearance of
+    the radius-``target_radius`` swept sphere from the flared scatter zone (exact in the flare,
+    conservative in the core; identical to the legacy vertical offset when ``slope_k == 0``).
 
     Splitting ``[0, 1]`` at the exact roots of ``zeta(s) = 0`` and ``rho(s) = src_radius`` makes
     ``g(s)`` either affine (``rho <= src_radius``) or smooth concave (``rho >= src_radius``) on every
@@ -991,6 +998,7 @@ def _target_scatter_slab_analysis(
     c_coef = _dot3(p0, p0)
     cross_pv = _cross3(p0, vp)
     d_perp_sq = _dot3(cross_pv, cross_pv)
+    lip_l = math.sqrt(1.0 + slope_k * slope_k) if slope_k > 0.0 else 1.0
 
     def eval_g(s: float) -> float:
         zs = z0 + s * dz
@@ -999,7 +1007,10 @@ def _target_scatter_slab_analysis(
         pz = p0[2] + s * vp[2]
         rho = math.hypot(px, py, pz)
         flare = slope_k * max(0.0, rho - src_radius) if slope_k > 0.0 else 0.0
-        val = abs(zs) - src_half_height - flare - target_radius
+        # Lipschitz-normalised Euclidean lower bound (Wave20 P1-1): phi = |zeta| - h - k*max(0, rho-r)
+        # is L-Lipschitz with L = sqrt(1 + k^2), so dist(x, Z) >= phi / L and the certified clearance
+        # of a radius-t sphere/capsule is phi / L - t (exact in the flare region; L == 1 when k == 0).
+        val = (abs(zs) - src_half_height - flare) / lip_l - target_radius
         if not math.isfinite(val):
             raise MetalArtifactError("scatter_clearance: NON_FINITE_VALUE")
         return val
@@ -1041,7 +1052,7 @@ def _target_scatter_slab_analysis(
 
     # 2. Exact overlap sub-intervals on each smooth piece [t0, t1].
     intervals: List[Tuple[float, float]] = []
-    h_tot = src_half_height + target_radius
+    h_tot = src_half_height + target_radius * lip_l
 
     for idx in range(len(bps) - 1):
         t0 = bps[idx]

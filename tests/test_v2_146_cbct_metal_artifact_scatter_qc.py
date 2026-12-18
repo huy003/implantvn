@@ -263,7 +263,8 @@ def test_02_metal_crown_far_superior_to_mandibular_implant_pass_exact_cone_flare
         targets=[implant],
         thresholds=_base_thresholds(min_scatter_slab_clearance_mm=5.0),
     )
-    expected_clearance = 25.0 - (3.0 + 10.0 * math.tan(math.radians(10.0))) - 2.0
+    # Wave20 P1-1: certified Euclidean lower bound phi / sqrt(1 + k^2) - t (legacy vertical phi - t retired).
+    expected_clearance = (25.0 - (3.0 + 10.0 * math.tan(math.radians(10.0)))) * math.cos(math.radians(10.0)) - 2.0
     assert qc.status == "PASS" and qc.passed is True and qc.failure_reasons == ()
     assert qc.min_scatter_slab_clearance_mm == pytest.approx(expected_clearance, abs=1e-13)
     assert qc.min_streak_bridge_clearance_mm is None
@@ -330,8 +331,10 @@ def test_03_adjacent_crown_scatter_slab_and_overlap_fail_and_cone_flare_activati
         [crown], scan_axis=_base_axis(cone_beam_half_angle_deg=15.0), targets=[imp_high], thresholds=th
     )
     flare_15 = 10.0 * math.tan(math.radians(15.0))
-    expected_c = 6.5 - (3.0 + flare_15) - 2.0
-    expected_ov = (3.0 + flare_15 + 2.0 - 6.5) / 10.0
+    # Wave20 P1-1: Lipschitz-normalised clearance phi / L - t and overlap {phi < t * L}, L = 1 / cos(15 deg).
+    lip_15 = 1.0 / math.cos(math.radians(15.0))
+    expected_c = (6.5 - (3.0 + flare_15)) / lip_15 - 2.0
+    expected_ov = (3.0 + flare_15 + 2.0 * lip_15 - 6.5) / 10.0
     assert qc_cone.status == "FAIL"
     assert qc_cone.failure_reasons == (
         "PLANNED_IMPLANT_IN_SCATTER_SLAB",
@@ -584,7 +587,8 @@ def test_08_concave_double_crossing_and_brute_force_numerical_oracle() -> None:
     rho_cross = 2.0 + 2.0 * math.sqrt(3.0)
     x_cross = math.sqrt(rho_cross * rho_cross - 16.0)
     expected_ov = (20.0 - 2.0 * x_cross) / 20.0
-    expected_min_c = 4.0 - (2.0 + (math.hypot(10.0, 4.0) - 2.0) / math.sqrt(3.0))
+    # Wave20 P1-1: clearance is phi / L with L = sqrt(1 + 1/3) (R = 0 so overlap roots are unchanged).
+    expected_min_c = (4.0 - (2.0 + (math.hypot(10.0, 4.0) - 2.0) / math.sqrt(3.0))) / math.sqrt(4.0 / 3.0)
 
     qc_arch = evaluate_metal_artifact_qc(
         [_base_source(source_id="CONE_M", center_lps=(0.0, 0.0, 0.0), radius_mm=2.0, axial_half_height_mm=2.0)],
@@ -630,7 +634,8 @@ def test_08_concave_double_crossing_and_brute_force_numerical_oracle() -> None:
             z = w @ u_vec
             p_perp = w - z[:, None] * u_vec[None, :]
             rho = np.linalg.norm(p_perp, axis=1)
-            g_vals = np.abs(z) - (src.axial_half_height_mm + slope_k * np.maximum(0.0, rho - src.radius_mm)) - r_t
+            # Wave20 P1-1: Lipschitz-normalised oracle phi / sqrt(1 + k^2) - r_t.
+            g_vals = (np.abs(z) - (src.axial_half_height_mm + slope_k * np.maximum(0.0, rho - src.radius_mm))) / math.sqrt(1.0 + slope_k * slope_k) - r_t
             min_g_bf = min(min_g_bf, float(np.min(g_vals)))
             inside_any |= g_vals < 0.0
         ov_bf = float(np.mean(inside_any))
@@ -1441,7 +1446,8 @@ def test_19_r3_p1_1r_near_tangent_8deg_concave_arch_full_overlap_and_se3_zero_fl
     tgt = ArtifactTargetCorridorSpec("T_TAN_8", "guide_seating_zone", (x_max - 50.0, 5.0, z0), (x_max + 50.0, 5.0, z0 + alpha), 0.0)
 
     qc = evaluate_metal_artifact_qc([src], scan_axis=ax, targets=[tgt], thresholds=MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0))
-    assert qc.per_target[0].min_scatter_slab_clearance_mm == pytest.approx(-0.659264, abs=1e-6)
+    # Wave20 P1-1: reported clearance is now phi / L (R = 0): -0.659264 * cos(8 deg).
+    assert qc.per_target[0].min_scatter_slab_clearance_mm == pytest.approx(-0.659264 * math.cos(math.radians(8.0)), abs=1e-6)
     _assert_full_overlap_fail_se3(src, ax, tgt, base_seed=1461000, n_poses=32)
 
 

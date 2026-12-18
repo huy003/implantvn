@@ -60,7 +60,9 @@ def _make_standard_thresholds(
 def _make_analytical_socket_phantom(
     *,
     spacing_mm: float = 0.25,
-    bone_x: Tuple[float, float] = (-6.0, 6.0),
+    # Wave20 SE-1: mesiodistal bone widened (-6, 6) -> (-7.5, 7.5) so the +-90 deg buccal-half plate rays
+    # see a 3.0 mm wall past the 9 mm socket void instead of the legacy 1.5 mm box-edge artifact.
+    bone_x: Tuple[float, float] = (-7.5, 7.5),
     bone_y: Tuple[float, float] = (-6.0, 5.0),
     bone_z: Tuple[float, float] = (0.0, 14.0),
     void_x: Tuple[float, float] = (-4.5, 4.5),
@@ -408,8 +410,10 @@ def test_oblique_implant_anisotropic_spacing_and_se3_1000mm_invariance() -> None
         implant_length_mm=10.0,
     )
     thr = _make_standard_thresholds(min_apical=3.0, min_deg=240.0, max_gap=3.0, min_plate=1.0, min_palatal=0.6)
+    # Wave20 SE-1: the +-90 deg buccal-half plate rays cross the 14 mm-wide mesiodistal socket void; a 10 mm
+    # probe window lets them reach the lateral wall (the 6 mm default truncates them -> fail-closed plate 0).
     ref = evaluate_immediate_socket_engagement_qc(
-        bone, void, origin, spacing, direction, spec, thresholds=thr, bone_geometry_certified=True
+        bone, void, origin, spacing, direction, spec, thresholds=thr, bone_geometry_certified=True, probe_max_mm=10.0
     )
     assert ref.status == "PASS"
 
@@ -424,7 +428,8 @@ def test_oblique_implant_anisotropic_spacing_and_se3_1000mm_invariance() -> None
         implant_length_mm=10.0,
     )
     got = evaluate_immediate_socket_engagement_qc(
-        bone, void, R @ origin + t, spacing, R @ direction, spec_t, thresholds=thr, bone_geometry_certified=True
+        bone, void, R @ origin + t, spacing, R @ direction, spec_t, thresholds=thr, bone_geometry_certified=True,
+        probe_max_mm=10.0,
     )
     assert got.status == ref.status
     assert abs(got.apical_engagement_mm - ref.apical_engagement_mm) < 1e-10
