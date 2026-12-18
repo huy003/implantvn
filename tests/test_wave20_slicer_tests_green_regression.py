@@ -134,10 +134,12 @@ def _record_with(tmp_path: Path, metrics: dict, value: object, op: str = ">=") -
 @pytest.mark.parametrize("v,t,shown_v,shown_t", [
     (0.799999999998962, 1.5, "0.8", "1.5"),
     (-0.30000000000103566, 1.5, "-0.3", "1.5"),
-    (1.4999999999, 1.5, "1.5000000e+00", "1.5000000e+00"),
+    (1.4999999999, 1.5, "1.500000e+00 (sát ngưỡng, lệch dưới độ phân giải hiển thị)", "1.500000e+00"),
+    (1.4999991, 1.5, "1.499999e+00", "1.500000e+00"),
     (1.49999, 1.5, "1.49999", "1.5"),
     (0.000123456789, 0.5, "1.23457e-04", "0.5"),
-    (2.0, 2.5, "2", "2.5"),
+    (2.0, 2.5, "2.0", "2.5"),
+    (1, 2, "1", "2"),
 ])
 def test_constraint_violation_reason_is_ekb_safe(tmp_path, v, t, shown_v, shown_t):
     rid, reasons = _record_with(tmp_path, {_WALL: v}, t)
@@ -294,3 +296,113 @@ def test_rim_clipped_insertion_footprint_area(monkeypatch, z, jaw, half_u, half_
     assert result.check.direction == (0., 0., z)
     if (half_u, half_v) == (2.0, 2.0):
         assert result.check.region_area_mm2 == 32.0 and result.check.undercut_area_mm2 == 16.0
+
+
+# --------------------------------------------------------------------------------------------
+# R2 (AUDIT_WAVE20_SLICER_TESTS_GREEN P0-1 / P1-1 / P2-1): contract "1.0", DICOM hex-tag collisions,
+# type-error branches.
+# --------------------------------------------------------------------------------------------
+import math  # noqa: E402
+
+from ivn.decision.constraints import check as _check_constraint  # noqa: E402
+
+_IAN = "clearance_ian_mm"
+_DICOM_GROUPS = ("0002", "0008", "0010", "0012", "0016", "0018", "0020", "0028", "0032", "0038",
+                 "0040", "0042", "3006")
+
+
+def _reason(v: object, t: object, op: str = ">=") -> "str | None":
+    cand = Candidate("P1", _plan(), {_IAN: v})
+    return _check_constraint(cand, Constraint("C-IAN", _IAN, op, t, source="synthetic-test"))
+
+
+def _record_reason(tmp_path: Path, v: object, t: object, op: str = ">=") -> tuple:
+    cand = Candidate("P1", _plan(), {_IAN: v, "cost_mvnd": 10.0})
+    cfg = DecisionConfig(version="SYNTH-1", approved_by=REVIEWER,
+                         constraints=(Constraint("C-IAN", _IAN, op, t, source="synthetic-test"),),
+                         objectives=(Objective("cost_mvnd", "min"),))
+    result = decide([cand], cfg)
+    kb = KnowledgeBase(tmp_path / "ekb.jsonl")
+    rid = kb.record_proposal(case_ref="SYNTH-CASE-1", site_fdi=46, candidates=[cand], result=result, config=cfg)
+    return rid, result.rejected.get("P1", [])
+
+
+def test_contract_parity_integral_float_keeps_dot_zero(tmp_path):
+    # tests/contracts/test_de01_decision_engine.py:56 expects "1.0" for clr=1.0
+    assert _reason(1.0, 2.0) == f"C-IAN: {_IAN}=1.0 vi phạm >= 2.0"
+    assert _reason(1.0, 2) == f"C-IAN: {_IAN}=1.0 vi phạm >= 2"
+    assert _reason(123456.0, 999999.0) == f"C-IAN: {_IAN}=123456.0 vi phạm >= 999999.0"
+    assert _reason(1234567.0, 9999999.0) == f"C-IAN: {_IAN}=1.23457e+06 vi phạm >= 1e+07"
+    assert _reason(1234567, 9999999) == f"C-IAN: {_IAN}=1234567 vi phạm >= 9999999"
+    assert _reason(12345678, 99999999) == f"C-IAN: {_IAN}=1.23457e+07 vi phạm >= 1e+08"
+    rid, reasons = _record_reason(tmp_path, 1.0, 2.0)
+    assert rid and reasons == [f"C-IAN: {_IAN}=1.0 vi phạm >= 2.0"]
+
+
+@pytest.mark.parametrize("x", [1.00105, 0.0010038531, 2.0008123, 1.3006123, 30060010.0, 30060010, 0.00200081,
+                               0.00100123, 1.0010500, 3006.0010])
+def test_dicom_hex_tag_collision_pairs_are_ekb_safe(tmp_path, x):
+    lo = math.nextafter(float(x), 0.0)
+    for v, t, op in ((lo, x, ">="), (x, lo, "<="), (x, 2 * float(x) + 1, ">=")):
+        msg = _reason(v, t, op)
+        assert msg is not None and _guard_ok(msg), msg
+    rid, reasons = _record_reason(tmp_path, lo, x)
+    assert rid and len(reasons) == 1 and _guard_ok(reasons[0])
+
+
+def _dicom_fuzz_values() -> list:
+    import random
+
+    rnd = random.Random(20261218)
+    out: list = []
+    for g in _DICOM_GROUPS:
+        for e in ("0010", "0020", "1234", "0000", "9999", "0301", "1032", "0018"):
+            for s in (f"1.{g}{e}", f"0.{g}{e}", f"0.0{g}{e}", f"0.00{g}{e}", f"{g}.{e}", f"2.{g}{e[:3]}",
+                      f"{g[1:]}.{e}", f"9.{g}{e}1", f"1{g}{e}", f"-1.{g}{e}"):
+                out.append(float(s))
+            out.append(int(g + e))
+    while len(out) < 10000:
+        out.append(rnd.uniform(-1e3, 1e3) * 10 ** rnd.randint(-6, 6))
+    return out
+
+
+def test_dicom_prefix_fuzz_sweep_zero_guard_collisions(tmp_path):
+    values = _dicom_fuzz_values()
+    assert len(values) >= 10000
+    n = 0
+    for i, v in enumerate(values):
+        lo = math.nextafter(float(v), 0.0)
+        for vv, tt, op in ((lo, v, ">="), (v, lo, "<="), (v, 1.5, "=="), (v, float(v) + 1, ">=")):
+            msg = _reason(vv, tt, op)
+            if msg is None:
+                continue
+            n += 1
+            assert _guard_ok(msg), msg
+        if i % 500 == 0:  # strided end-to-end EKB writes keep the sweep fast
+            rid, reasons = _record_reason(tmp_path / f"r{i}", lo, v)
+            assert rid and all(_guard_ok(r) for r in reasons)
+    assert n > 30000
+
+
+@pytest.mark.parametrize("v,t,op,expected", [
+    (True, 2.0, ">=", "C-IAN: clearance_ian_mm=True sai kiểu cho phép so sánh >= 2.0"),
+    (True, 0.7999999999999999, ">=", "C-IAN: clearance_ian_mm=True sai kiểu cho phép so sánh >= 0.8"),
+    (True, 0.7999999999999999, "==", "C-IAN: clearance_ian_mm=True sai kiểu (cần số hữu hạn cho == 0.8)"),
+    (1.0, True, "==", "C-IAN: clearance_ian_mm=1.0 sai kiểu (cần bool cho == True)"),
+    (0.7999999999999999, "ok", "==", "C-IAN: clearance_ian_mm=0.8 sai kiểu (cần chuỗi cho == 'ok')"),
+    ("bad/path", 2.0, ">=", "C-IAN: clearance_ian_mm=<str> sai kiểu cho phép so sánh >= 2.0"),
+    ("123456789", 2.0, "==", "C-IAN: clearance_ian_mm=<str> sai kiểu (cần số hữu hạn cho == 2.0)"),
+    ("bad/path", "ok", "==", "C-IAN: clearance_ian_mm=<str> vi phạm == 'ok'"),
+])
+def test_type_error_branch_messages_are_ekb_safe(tmp_path, v, t, op, expected):
+    msg = _reason(v, t, op)
+    assert msg == expected and _guard_ok(msg)
+    if type(v) is str:
+        # The raw metric string itself is stored verbatim in the EKB candidate record, so the PHI gate still
+        # (correctly) rejects that record; the rejection reason text adds nothing the gate would flag.
+        if not _guard_ok(v):
+            with pytest.raises(KnowledgeError):
+                _record_reason(tmp_path, v, t, op)
+            return
+    rid, reasons = _record_reason(tmp_path, v, t, op)
+    assert rid and reasons == [expected]
