@@ -1597,3 +1597,1795 @@ def guide_bridge_strength_diagnostics(
         raise GuideBridgeStrengthStepError("payload: JSON_SERIALIZATION_FAILED") from None
 
     return payload
+
+
+# =============================================================================
+# Wave 27 Slice 7 (#220 ADAPTER-GUIDE-BRIDGE-STRENGTH-QC):
+# Hardened zero-echo preset loader, GuidePipelineResult chairside adapter,
+# stepped-lip / stepped-seat / drill-stop safeguards & Vietnamese formatter.
+# =============================================================================
+
+from collections.abc import Mapping as _a220_Mapping
+from dataclasses import FrozenInstanceError as _a220_FrozenInstanceError
+import os as _a220_os_mod
+from pathlib import Path as _a220_Path
+import stat as _a220_stat_mod
+import sys as _a220_sys_mod
+from typing import Union as _a220_Union
+
+from ivn.guide_bridge_strength_qc import (
+    evaluate_guide_bridge_strength_qc as _a220_EVAL_BRIDGE_QC,
+)
+
+_a220_JSON_LOADS = _json_mod.loads
+_a220_JSON_DECODE_ERROR = _json_mod.JSONDecodeError
+_a220_COPYSIGN = _math_mod.copysign
+_a220_PHI_F06_GUARD_ERROR = PhiF06GuardError
+_a220_DIAGNOSTICS_FN = guide_bridge_strength_diagnostics
+_a220_INSPECT_RG_FN = _inspect_review_graph_readonly
+_a220_NP_BOOL = _np_mod.bool_
+_a220_NP_NDARRAY = _np_mod.ndarray
+
+DEFAULT_GUIDE_BRIDGE_STRENGTH_QC_PRESET: _a220_Path = (
+    _a220_Path(__file__).resolve().parents[4]
+    / "config"
+    / "presets"
+    / "guide_bridge_strength_qc_ivn.json"
+)
+
+_a220_MAX_PRESET_BYTES: int = 65536
+_a220_MAX_DISCLAIMER_CHARS: int = 1024
+_a220_MAX_IMPLANT_LENGTH_MM: float = 60.0
+_a220_SEAT_MATCH_TOL_MM: float = 1.0e-6
+_a220_ENDPOINT_BASE_TOL_MM: float = 1.0e-5
+_a220_ENDPOINT_REL_TOL: float = 1.0e-6
+
+_a220_ALLOWED_PRESET_SOURCES: FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a220_PRESET_TOP_KEYS: FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a220_PRESET_ASSUMPTIONS_KEYS: FrozenSet[str] = frozenset(
+    {
+        "assumed_resin_code",
+        "assumed_flexural_modulus_mpa",
+        "assumed_flexural_strength_mpa",
+        "assumed_implant_length_mm",
+    }
+)
+_a220_SLEEVE_PLACEMENT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "sleeve",
+        "axis_lps",
+        "platform_lps",
+        "bottom_center_lps",
+        "top_center_lps",
+        "reference_point_lps",
+    }
+)
+_a220_SLEEVE_SPEC_DICT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "inner_diameter_mm",
+        "outer_diameter_mm",
+        "height_mm",
+        "offset_mm",
+        "lip",
+    }
+)
+_a220_LIP_SPEC_DICT_KEYS: FrozenSet[str] = frozenset({"diameter_mm", "height_mm"})
+_a220_SEAT_DICT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "seat_diameter_mm",
+        "channel_diameter_mm",
+        "opening_side",
+        "shoulder_from_bottom_mm",
+    }
+)
+_a220_ALLOWED_OPENING_SIDES: FrozenSet[str] = frozenset({"coronal", "apical"})
+_a220_ALLOWED_SCALAR_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a220_ALLOWED_INT_TYPE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a220_WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+
+_a220_REASON_DRILL_STOP: str = "DRILL_STOP_HOUSING_NOT_MODELED"
+_a220_REASON_SINGLE_SLEEVE: str = "SINGLE_SLEEVE_NO_INTER_SLEEVE_BRIDGE"
+_a220_REASON_RESIN_UNVERIFIED: str = "RESIN_MECHANICS_UNVERIFIED"
+_a220_REASON_DRILL_REACH_ASSUMED: str = "DRILL_REACH_TO_APEX_ASSUMED"
+_a220_REASON_WINGS_UNSURVEYED: str = "CANTILEVER_WINGS_UNSURVEYED"
+_a220_REASON_LIP_AMBIGUOUS: str = "STEPPED_LIP_HOUSING_CLEARANCE_AMBIGUOUS"
+_a220_REASON_STEPPED_SEAT: str = "STEPPED_SEAT_CAVITY_NOT_MODELED"
+
+_a220_ALLOWED_ADAPTER_REASONS: FrozenSet[str] = frozenset(
+    {
+        _a220_REASON_DRILL_STOP,
+        _a220_REASON_SINGLE_SLEEVE,
+        _a220_REASON_RESIN_UNVERIFIED,
+        _a220_REASON_DRILL_REACH_ASSUMED,
+        _a220_REASON_WINGS_UNSURVEYED,
+        _a220_REASON_LIP_AMBIGUOUS,
+        _a220_REASON_STEPPED_SEAT,
+    }
+)
+
+_a220_TITLE_PREFIX: str = "QC cầu nối nhựa giữa ống dẫn và cánh vươn tự do của máng hướng dẫn"
+_a220_UNKNOWN_BRIDGE_QC_STATUS: str = (
+    f"{_a220_TITLE_PREFIX}: UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · nguồn ivn_estimated_no_bsr_formula · cần bác sĩ xác nhận"
+)
+
+__all__.extend(
+    [
+        "DEFAULT_GUIDE_BRIDGE_STRENGTH_QC_PRESET",
+        "GuideBridgeStrengthQCPreset",
+        "load_guide_bridge_strength_qc_preset",
+        "evaluate_guide_result_bridge_strength_qc",
+        "format_guide_bridge_strength_qc_status",
+    ]
+)
+
+
+class GuideBridgeStrengthQCPreset:
+    """Validated immutable chairside preset for surgical guide bridge strength & cantilever wing QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "assumed_resin_code",
+        "assumed_flexural_modulus_mpa",
+        "assumed_flexural_strength_mpa",
+        "assumed_implant_length_mm",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError("GuideBridgeStrengthQCPreset cannot be subclassed")
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _THR_CLS,
+        assumed_resin_code: str,
+        assumed_flexural_modulus_mpa: float,
+        assumed_flexural_strength_mpa: float,
+        assumed_implant_length_mm: float,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        if type(self) is not GuideBridgeStrengthQCPreset:
+            raise TypeError("GuideBridgeStrengthQCPreset cannot be subclassed")
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "assumed_resin_code", assumed_resin_code)
+        object.__setattr__(self, "assumed_flexural_modulus_mpa", assumed_flexural_modulus_mpa)
+        object.__setattr__(self, "assumed_flexural_strength_mpa", assumed_flexural_strength_mpa)
+        object.__setattr__(self, "assumed_implant_length_mm", assumed_implant_length_mm)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise _a220_FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise _a220_FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def _as_tuple(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, slot) for slot in self.__slots__)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not GuideBridgeStrengthQCPreset:
+            return NotImplemented
+        return self._as_tuple() == other._as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._as_tuple())
+
+    def __repr__(self) -> str:
+        parts = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"{self.__class__.__name__}({parts})"
+
+
+def _a220_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a220_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a220_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a220_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a220_plain_dict(value: Any) -> bool:
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _a220_has_forbidden_display_chars(text: str) -> bool:
+    return ("/" in text) or ("\\" in text) or ("\u00b5" in text) or ("\u03bc" in text)
+
+
+def _a220_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a220_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a220_preset_exact_float(
+    value: object,
+    *,
+    min_value: float,
+    min_inclusive: bool,
+    max_value: float,
+    max_inclusive: bool,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _ISFINITE(fv):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a220_COPYSIGN(1.0, fv) < 0.0:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if min_inclusive:
+        if fv < min_value:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PARAMETER_OUT_OF_RANGE")
+    else:
+        if fv <= min_value:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if max_inclusive:
+        if fv > max_value:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PARAMETER_OUT_OF_RANGE")
+    else:
+        if fv >= max_value:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PARAMETER_OUT_OF_RANGE")
+    return _clean_zero(fv)
+
+
+def _a220_preset_exact_int(value: object, *, min_value: int, max_value: int) -> int:
+    if type(value) is not int:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_INT_PARAMETER")
+    if value < min_value or value > max_value:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PARAMETER_OUT_OF_RANGE")
+    return value
+
+
+def _a220_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a220_MAX_DISCLAIMER_CHARS or _a220_has_forbidden_display_chars(value):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_DISCLAIMER")
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a220_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a220_PHI_F06_GUARD_ERROR:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_DISCLAIMER") from None
+
+
+def _a220_is_macos_root_alias(path: _a220_Path) -> bool:
+    return (
+        _a220_sys_mod.platform == "darwin"
+        and path.is_absolute()
+        and str(path) in ("/var", "/tmp", "/etc")
+    )
+
+
+def _a220_assert_not_symlink_or_junction(cur: _a220_Path) -> None:
+    if _a220_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a220_os_mod.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a220_os_mod.lstat(cur)
+    except GuideBridgeStrengthStepError:
+        raise
+    except OSError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a220_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a220_WINDOWS_SYMLINK_REPARSE_TAGS
+    ):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a220_assert_no_symlink_chain(path: _a220_Path) -> None:
+    """Reject symlinks or junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a220_Path] = None
+        for part in path.parts:
+            cur = _a220_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a220_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a220_Path.cwd() / path
+        except OSError:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a220_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a220_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a220_read_regular_preset_text(path: _a220_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with zero-echo errors."""
+    _a220_assert_no_symlink_chain(path)
+    try:
+        lst = _a220_os_mod.lstat(path)
+    except OSError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a220_stat_mod.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a220_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a220_stat_mod.S_ISREG(lst.st_mode)
+    ):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a220_MAX_PRESET_BYTES:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a220_os_mod.lstat(resolved)
+    except OSError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a220_stat_mod.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a220_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a220_stat_mod.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a220_MAX_PRESET_BYTES:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a220_os_mod.O_RDONLY | getattr(_a220_os_mod, "O_NOFOLLOW", 0)
+    try:
+        fd = _a220_os_mod.open(_a220_os_mod.fspath(path), flags)
+    except OSError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a220_os_mod.fstat(fd)
+        if (
+            not _a220_stat_mod.S_ISREG(fst.st_mode)
+            or fst.st_size > _a220_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a220_os_mod.read(fd, _a220_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a220_MAX_PRESET_BYTES:
+                raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except GuideBridgeStrengthStepError:
+        raise
+    except OSError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a220_os_mod.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_UTF8") from None
+
+
+def load_guide_bridge_strength_qc_preset(
+    preset_path: Optional[_a220_Union[_a220_Path, str, _a220_os_mod.PathLike]] = None,
+) -> GuideBridgeStrengthQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/guide_bridge_strength_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_GUIDE_BRIDGE_STRENGTH_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: EMPTY_PRESET_PATH")
+        path = _a220_Path(preset_path)
+    elif isinstance(preset_path, _a220_os_mod.PathLike):
+        try:
+            raw_fspath = _a220_os_mod.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: EMPTY_PRESET_PATH")
+        path = _a220_Path(raw_fspath)
+    else:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a220_read_regular_preset_text(path)
+    try:
+        raw = _a220_JSON_LOADS(
+            text,
+            parse_constant=_a220_reject_non_finite_preset_constant,
+            object_pairs_hook=_a220_reject_duplicate_preset_keys,
+        )
+    except GuideBridgeStrengthStepError:
+        raise
+    except (_a220_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a220_PRESET_TOP_KEYS:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a220_is_valid_preset_token(preset_id):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a220_PHI_F06_GUARD_ERROR:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a220_ALLOWED_PRESET_SOURCES:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a220_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a220_PRESET_ASSUMPTIONS_KEYS:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    assumed_resin_code = assumptions["assumed_resin_code"]
+    if not _a220_is_valid_preset_token(assumed_resin_code):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_ASSUMED_RESIN_CODE")
+    try:
+        assumed_resin_code = _VALIDATE_CLEAN_ID(
+            assumed_resin_code,
+            field_name="assumed_resin_code",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a220_PHI_F06_GUARD_ERROR:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_ASSUMED_RESIN_CODE") from None
+
+    assumed_modulus_mpa = _a220_preset_exact_float(
+        assumptions["assumed_flexural_modulus_mpa"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_MODULUS_MPA,
+        max_inclusive=True,
+    )
+    assumed_strength_mpa = _a220_preset_exact_float(
+        assumptions["assumed_flexural_strength_mpa"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_STRENGTH_MPA,
+        max_inclusive=True,
+    )
+    assumed_implant_length_mm = _a220_preset_exact_float(
+        assumptions["assumed_implant_length_mm"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_a220_MAX_IMPLANT_LENGTH_MM,
+        max_inclusive=True,
+    )
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _THR_FIELDS:
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    min_wall_mm = _a220_preset_exact_float(
+        params["min_inter_sleeve_bridge_wall_mm"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_GEOM_SIZE_MM,
+        max_inclusive=True,
+    )
+    max_span_mm = _a220_preset_exact_float(
+        params["max_cantilever_wing_span_mm"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_GEOM_SIZE_MM,
+        max_inclusive=True,
+    )
+    max_defl_mm = _a220_preset_exact_float(
+        params["max_wing_deflection_mm"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_GEOM_SIZE_MM,
+        max_inclusive=True,
+    )
+    max_apex_mm = _a220_preset_exact_float(
+        params["max_induced_apical_error_mm"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_GEOM_SIZE_MM,
+        max_inclusive=True,
+    )
+    max_sr = _a220_preset_exact_float(
+        params["max_wing_bending_stress_ratio"],
+        min_value=0.0,
+        min_inclusive=False,
+        max_value=_MAX_STRESS_RATIO_THR,
+        max_inclusive=True,
+    )
+    min_teeth = _a220_preset_exact_int(
+        params["min_supporting_teeth_for_free_end"],
+        min_value=0,
+        max_value=_MAX_SUPPORT_TEETH,
+    )
+
+    try:
+        _RESIN_CLS(
+            resin_code=assumed_resin_code,
+            flexural_modulus_mpa=assumed_modulus_mpa,
+            flexural_strength_mpa=assumed_strength_mpa,
+        )
+        thresholds = _THR_CLS(
+            min_inter_sleeve_bridge_wall_mm=min_wall_mm,
+            max_cantilever_wing_span_mm=max_span_mm,
+            max_wing_deflection_mm=max_defl_mm,
+            max_induced_apical_error_mm=max_apex_mm,
+            max_wing_bending_stress_ratio=max_sr,
+            min_supporting_teeth_for_free_end=min_teeth,
+        )
+    except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc_preset: INVALID_THRESHOLDS") from None
+
+    return GuideBridgeStrengthQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        assumed_resin_code=assumed_resin_code,
+        assumed_flexural_modulus_mpa=assumed_modulus_mpa,
+        assumed_flexural_strength_mpa=assumed_strength_mpa,
+        assumed_implant_length_mm=assumed_implant_length_mm,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+def _a220_coerce_adapter_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype is _a220_NP_BOOL or vtype.__name__ == "bool_":
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        vtype.__module__.startswith("numpy") and vtype.__name__ in _a220_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _ISFINITE(fv):
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _clean_zero(fv)
+
+
+def _a220_coerce_adapter_int(value: object, code_prefix: str) -> int:
+    """Accept exact Python int or concrete NumPy integer scalar (reject bool/float/subclasses)."""
+    vtype = type(value)
+    if vtype is bool or vtype is _a220_NP_BOOL or vtype.__name__ == "bool_":
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_INT_TYPE")
+    if vtype is int:
+        return value  # type: ignore[return-value]
+    if vtype.__module__.startswith("numpy") and vtype.__name__ in _a220_ALLOWED_INT_TYPE_NAMES:
+        try:
+            return int(value)  # type: ignore[arg-type]
+        except (OverflowError, TypeError, ValueError):
+            raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_INT_VALUE") from None
+    raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_INT_TYPE")
+
+
+def _a220_coerce_adapter_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _MAX_COORD_MM,
+) -> Tuple[float, float, float]:
+    """Coerce exact tuple, list, or 1D non-bool ndarray of length 3 into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        vtype is _a220_NP_NDARRAY
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if dtype == _a220_NP_BOOL or str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a220_coerce_adapter_float(raw_seq[0], code_prefix),
+        _a220_coerce_adapter_float(raw_seq[1], code_prefix),
+        _a220_coerce_adapter_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a220_validate_clean_resin_code(value: object, code_prefix: str) -> str:
+    if type(value) is not str or not value or len(value) > 128 or _a220_has_forbidden_display_chars(value):
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_RESIN_SPEC")
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name="resin_code",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a220_PHI_F06_GUARD_ERROR:
+        raise GuideBridgeStrengthStepError(f"{code_prefix}: INVALID_RESIN_SPEC") from None
+
+
+def _a220_resolve_verified_resin(verified_resin: Any) -> _RESIN_CLS:
+    if type(verified_resin) is _RESIN_CLS:
+        try:
+            raw_r = _VALIDATE_STRICT_DC(
+                verified_resin,
+                _RESIN_FIELDS,
+                label="verified_resin",
+                expected_type=_RESIN_CLS,
+            )
+            _RESIN_CLS.validate(verified_resin)
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("verified_resin: INVALID_RESIN_SPEC") from None
+        clean_code = _a220_validate_clean_resin_code(raw_r["resin_code"], "verified_resin")
+        e_mpa = _a220_coerce_adapter_float(raw_r["flexural_modulus_mpa"], "verified_resin")
+        sig_mpa = _a220_coerce_adapter_float(raw_r["flexural_strength_mpa"], "verified_resin")
+        try:
+            return _RESIN_CLS(
+                resin_code=clean_code,
+                flexural_modulus_mpa=e_mpa,
+                flexural_strength_mpa=sig_mpa,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("verified_resin: INVALID_RESIN_SPEC") from None
+
+    if _a220_plain_dict(verified_resin) and set(verified_resin.keys()) == _RESIN_FIELDS:
+        clean_code = _a220_validate_clean_resin_code(verified_resin["resin_code"], "verified_resin")
+        e_mpa = _a220_coerce_adapter_float(verified_resin["flexural_modulus_mpa"], "verified_resin")
+        sig_mpa = _a220_coerce_adapter_float(verified_resin["flexural_strength_mpa"], "verified_resin")
+        try:
+            return _RESIN_CLS(
+                resin_code=clean_code,
+                flexural_modulus_mpa=e_mpa,
+                flexural_strength_mpa=sig_mpa,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("verified_resin: INVALID_RESIN_SPEC") from None
+
+    raise GuideBridgeStrengthStepError("verified_resin: INVALID_RESIN_SPEC")
+
+
+def _a220_resolve_cantilever_wings(cantilever_wings: Any) -> Tuple[bool, Tuple[_WING_CLS, ...]]:
+    if cantilever_wings is None:
+        return False, ()
+    if type(cantilever_wings) not in (list, tuple):
+        raise GuideBridgeStrengthStepError("cantilever_wings: MUST_BE_EXACT_LIST_OR_TUPLE")
+    if len(cantilever_wings) > _MAX_WINGS:
+        raise GuideBridgeStrengthStepError("cantilever_wings: EXCEEDS_MAX_COUNT")
+
+    resolved: List[_WING_CLS] = []
+    seen_wing_keys: Set[str] = set()
+    for item in cantilever_wings:
+        if type(item) is _WING_CLS:
+            try:
+                raw_w = _VALIDATE_STRICT_DC(
+                    item,
+                    _WING_FIELDS,
+                    label="cantilever_wings",
+                    expected_type=_WING_CLS,
+                )
+                _WING_CLS.validate(item)
+                clean_wid = _VALIDATE_CLEAN_ID(
+                    raw_w["wing_id"],
+                    field_name="wing_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+                raise GuideBridgeStrengthStepError("cantilever_wings: INVALID_WING_SPEC") from None
+            wing_obj = item
+        elif _a220_plain_dict(item) and set(item.keys()) == _WING_FIELDS:
+            try:
+                clean_wid = _VALIDATE_CLEAN_ID(
+                    item["wing_id"],
+                    field_name="wing_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a220_PHI_F06_GUARD_ERROR:
+                raise GuideBridgeStrengthStepError("cantilever_wings: INVALID_WING_SPEC") from None
+            anc = _a220_coerce_adapter_vec3(item["anchor_fulcrum_lps"], "cantilever_wings")
+            lod = _a220_coerce_adapter_vec3(item["loaded_sleeve_lps"], "cantilever_wings")
+            width = _a220_coerce_adapter_float(item["wing_width_mm"], "cantilever_wings")
+            thick = _a220_coerce_adapter_float(item["wing_thickness_mm"], "cantilever_wings")
+            load = _a220_coerce_adapter_float(item["axial_drill_load_n"], "cantilever_wings")
+            teeth = _a220_coerce_adapter_int(item["supporting_tooth_count"], "cantilever_wings")
+            stop = item["has_mucosa_stop_or_pin"]
+            if type(stop) is not bool:
+                raise GuideBridgeStrengthStepError("cantilever_wings: INVALID_WING_SPEC")
+            try:
+                wing_obj = _WING_CLS(
+                    wing_id=clean_wid,
+                    anchor_fulcrum_lps=anc,
+                    loaded_sleeve_lps=lod,
+                    wing_width_mm=width,
+                    wing_thickness_mm=thick,
+                    axial_drill_load_n=load,
+                    supporting_tooth_count=teeth,
+                    has_mucosa_stop_or_pin=stop,
+                )
+            except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+                raise GuideBridgeStrengthStepError("cantilever_wings: INVALID_WING_SPEC") from None
+        else:
+            raise GuideBridgeStrengthStepError("cantilever_wings: INVALID_WING_SPEC")
+
+        wkey = _canon_key(clean_wid)
+        if wkey in seen_wing_keys:
+            raise GuideBridgeStrengthStepError("cantilever_wings: DUPLICATE_WING_ID")
+        seen_wing_keys.add(wkey)
+        resolved.append(wing_obj)
+
+    return True, tuple(resolved)
+
+
+def _a220_cross_check_seat(
+    seat_obj: Any,
+    seat_md: Any,
+) -> Optional[Tuple[float, float, str, float]]:
+    """Verify ``result.guide.seats[i]`` matches ``metadata['guide_parameters']['seats'][i]``."""
+    if seat_obj is None:
+        if seat_md is not None:
+            raise GuideBridgeStrengthStepError("seats: SEAT_METADATA_MISMATCH")
+        return None
+    if not _a220_plain_dict(seat_md) or set(seat_md.keys()) != _a220_SEAT_DICT_KEYS:
+        raise GuideBridgeStrengthStepError("seats: INVALID_SEAT_METADATA")
+
+    try:
+        obj_seat_d = _a220_coerce_adapter_float(getattr(seat_obj, "seat_diameter_mm"), "seats.seat_diameter_mm")
+        obj_chan_d = _a220_coerce_adapter_float(getattr(seat_obj, "channel_diameter_mm"), "seats.channel_diameter_mm")
+        obj_shoulder = _a220_coerce_adapter_float(
+            getattr(seat_obj, "shoulder_from_bottom_mm"), "seats.shoulder_from_bottom_mm"
+        )
+        obj_opening = getattr(seat_obj, "opening_side")
+    except AttributeError:
+        raise GuideBridgeStrengthStepError("seats: INVALID_SEAT_OBJECT") from None
+
+    md_seat_d = _a220_coerce_adapter_float(seat_md["seat_diameter_mm"], "seats.seat_diameter_mm")
+    md_chan_d = _a220_coerce_adapter_float(seat_md["channel_diameter_mm"], "seats.channel_diameter_mm")
+    md_shoulder = _a220_coerce_adapter_float(
+        seat_md["shoulder_from_bottom_mm"], "seats.shoulder_from_bottom_mm"
+    )
+    md_opening = seat_md["opening_side"]
+
+    if (
+        type(obj_opening) is not str
+        or obj_opening not in _a220_ALLOWED_OPENING_SIDES
+        or type(md_opening) is not str
+        or obj_opening != md_opening
+    ):
+        raise GuideBridgeStrengthStepError("seats: SEAT_OPENING_MISMATCH")
+    if (
+        abs(obj_seat_d - md_seat_d) > _a220_SEAT_MATCH_TOL_MM
+        or abs(obj_chan_d - md_chan_d) > _a220_SEAT_MATCH_TOL_MM
+        or abs(obj_shoulder - md_shoulder) > _a220_SEAT_MATCH_TOL_MM
+    ):
+        raise GuideBridgeStrengthStepError("seats: SEAT_PARAMETER_MISMATCH")
+    if obj_chan_d <= 0.0 or obj_seat_d <= obj_chan_d or obj_shoulder < 0.0:
+        raise GuideBridgeStrengthStepError("seats: INVALID_SEAT_DIMENSIONS")
+    return obj_seat_d, obj_chan_d, obj_opening, obj_shoulder
+
+
+def _a220_check_source_seat_match(
+    seat_info: Optional[Tuple[float, float, str, float]],
+    ss_seat: Any,
+) -> None:
+    if ss_seat is None:
+        return
+    if seat_info is None:
+        raise GuideBridgeStrengthStepError("sleeve_sources: SEAT_MISMATCH")
+    if not _a220_plain_dict(ss_seat) or set(ss_seat.keys()) != _a220_SEAT_DICT_KEYS:
+        raise GuideBridgeStrengthStepError("sleeve_sources: INVALID_SEAT_METADATA")
+    ss_seat_d = _a220_coerce_adapter_float(ss_seat["seat_diameter_mm"], "sleeve_sources.seat_diameter_mm")
+    ss_chan_d = _a220_coerce_adapter_float(ss_seat["channel_diameter_mm"], "sleeve_sources.channel_diameter_mm")
+    ss_shoulder = _a220_coerce_adapter_float(
+        ss_seat["shoulder_from_bottom_mm"], "sleeve_sources.shoulder_from_bottom_mm"
+    )
+    ss_opening = ss_seat["opening_side"]
+    if (
+        type(ss_opening) is not str
+        or ss_opening != seat_info[2]
+        or abs(ss_seat_d - seat_info[0]) > _a220_SEAT_MATCH_TOL_MM
+        or abs(ss_chan_d - seat_info[1]) > _a220_SEAT_MATCH_TOL_MM
+        or abs(ss_shoulder - seat_info[3]) > _a220_SEAT_MATCH_TOL_MM
+    ):
+        raise GuideBridgeStrengthStepError("sleeve_sources: SEAT_MISMATCH")
+
+
+def _a220_assert_segment_along_axis(
+    p_apical: Tuple[float, float, float],
+    p_coronal: Tuple[float, float, float],
+    axis_unit: Tuple[float, float, float],
+    expected_len_mm: float,
+) -> None:
+    """Verify ``p_apical - p_coronal == expected_len_mm * axis_unit`` within float64 SE(3) tolerance."""
+    dx = p_apical[0] - p_coronal[0]
+    dy = p_apical[1] - p_coronal[1]
+    dz = p_apical[2] - p_coronal[2]
+    dist = _HYPOT(dx, dy, dz)
+    ex = dx - expected_len_mm * axis_unit[0]
+    ey = dy - expected_len_mm * axis_unit[1]
+    ez = dz - expected_len_mm * axis_unit[2]
+    vec_err = _HYPOT(ex, ey, ez)
+    tol = max(_a220_ENDPOINT_BASE_TOL_MM, _a220_ENDPOINT_REL_TOL * max(1.0, expected_len_mm))
+    if (
+        not _ISFINITE(dist)
+        or not _ISFINITE(vec_err)
+        or abs(dist - expected_len_mm) > tol
+        or vec_err > tol
+    ):
+        raise GuideBridgeStrengthStepError("sleeves: INCONSISTENT_SLEEVE_ENDPOINTS")
+
+
+def _a220_compute_adapter_reasons(
+    *,
+    resin_mechanics_verified: bool,
+    drill_reach_assumed: bool,
+    cantilever_wings_surveyed: bool,
+    lip_clearance_ambiguous: bool,
+    stepped_seat_detected: bool,
+) -> Tuple[str, ...]:
+    reasons: List[str] = []
+    if not resin_mechanics_verified:
+        reasons.append(_a220_REASON_RESIN_UNVERIFIED)
+    if drill_reach_assumed:
+        reasons.append(_a220_REASON_DRILL_REACH_ASSUMED)
+    if not cantilever_wings_surveyed:
+        reasons.append(_a220_REASON_WINGS_UNSURVEYED)
+    if lip_clearance_ambiguous:
+        reasons.append(_a220_REASON_LIP_AMBIGUOUS)
+    if stepped_seat_detected:
+        reasons.append(_a220_REASON_STEPPED_SEAT)
+    return tuple(reasons)
+
+
+def _a220_resolve_effective_verdict(
+    upstream_status: str,
+    upstream_reasons: Tuple[str, ...],
+    adapter_reasons: Tuple[str, ...],
+) -> Tuple[str, bool, Tuple[str, ...]]:
+    """Shared Wave 27 X-5 downgrade rule (used identically by adapter and formatter)."""
+    combined: List[str] = []
+    seen: Set[str] = set()
+    for token in (*upstream_reasons, *adapter_reasons):
+        if token not in seen:
+            seen.add(token)
+            combined.append(token)
+    if upstream_status == "FAIL":
+        effective_status = "FAIL"
+    elif upstream_status == "UNKNOWN" or len(adapter_reasons) > 0:
+        effective_status = "UNKNOWN"
+    else:
+        effective_status = "PASS"
+    effective_passed = effective_status == "PASS"
+    return effective_status, effective_passed, tuple(combined)
+
+
+def evaluate_guide_result_bridge_strength_qc(
+    result: Any,
+    *,
+    verified_resin: Optional[Any] = None,
+    implant_lengths_mm: Optional[Sequence[float]] = None,
+    cantilever_wings: Optional[Sequence[Any]] = None,
+    resin_mechanics_verified: bool = False,
+    site_ids: Optional[Sequence[str]] = None,
+    preset_path: Optional[_a220_Union[_a220_Path, str, _a220_os_mod.PathLike]] = None,
+    case_tag: str = "guide_step7_bridge",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pure-Python chairside adapter for V2-167 surgical guide bridge strength & cantilever wing QC.
+
+    - Strictly read-only on ``result.metadata`` and ``review_graph`` (zero mutation, zero
+      echo of ``mesh_sha256``, ``prepared_digest``, ``guide_preset``, or ``footprint_points_lps``).
+    - Detects drill-stop configurations via ``md["drill_stop"]``, ``guide.provenance["drill_stop"]``,
+      or seat-without-source-seat and returns non-raising ``UNKNOWN (DRILL_STOP_HOUSING_NOT_MODELED)``.
+    - Returns non-raising ``UNKNOWN`` on single-sleeve zero-wing guides without fabricating wings.
+    - Enforces stepped-lip bounding sandwich checks and stepped-seat cavity conservatism
+      (``STEPPED_SEAT_CAVITY_NOT_MODELED``), preserving upstream ``FAIL`` verdicts verbatim.
+    """
+    try:
+        clean_case_tag = _VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a220_PHI_F06_GUARD_ERROR:
+        raise GuideBridgeStrengthStepError("case_tag: INVALID_CASE_TAG") from None
+
+    _a220_INSPECT_RG_FN(review_graph)
+
+    if type(resin_mechanics_verified) is not bool:
+        raise GuideBridgeStrengthStepError("resin_mechanics_verified: INVALID_FLAG_TYPE")
+
+    preset = load_guide_bridge_strength_qc_preset(preset_path)
+
+    if verified_resin is None:
+        if resin_mechanics_verified:
+            raise GuideBridgeStrengthStepError("resin_verification: VERIFIED_RESIN_SPEC_REQUIRED")
+        try:
+            eff_resin = _RESIN_CLS(
+                resin_code=preset.assumed_resin_code,
+                flexural_modulus_mpa=preset.assumed_flexural_modulus_mpa,
+                flexural_strength_mpa=preset.assumed_flexural_strength_mpa,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("resin: INVALID_ASSUMED_RESIN_SPEC") from None
+    else:
+        eff_resin = _a220_resolve_verified_resin(verified_resin)
+
+    wings_surveyed, resolved_wings = _a220_resolve_cantilever_wings(cantilever_wings)
+
+    # Validate GuidePipelineResult structure (read-only).
+    guide = getattr(result, "guide", None)
+    seats_guide = getattr(guide, "seats", None)
+    md = getattr(result, "metadata", None)
+    if guide is None or not _a220_plain_dict(md):
+        raise GuideBridgeStrengthStepError("result: INVALID_GUIDE_RESULT")
+
+    gp = md.get("guide_parameters")
+    if not _a220_plain_dict(gp):
+        raise GuideBridgeStrengthStepError("guide_parameters: INVALID_METADATA")
+
+    n_sleeves_gp = gp.get("n_sleeves")
+    if type(n_sleeves_gp) is not int or n_sleeves_gp < 1:
+        raise GuideBridgeStrengthStepError("guide_parameters.n_sleeves: OUT_OF_RANGE")
+    if n_sleeves_gp > _MAX_HOUSINGS:
+        raise GuideBridgeStrengthStepError("sleeves: TOO_MANY_SLEEVES")
+
+    sleeves_md = md.get("sleeves")
+    seats_gp = gp.get("seats")
+    if (
+        type(sleeves_md) is not list
+        or type(seats_guide) not in (tuple, list)
+        or type(seats_gp) not in (list, tuple)
+        or len(sleeves_md) != n_sleeves_gp
+        or len(seats_guide) != n_sleeves_gp
+        or len(seats_gp) != n_sleeves_gp
+    ):
+        raise GuideBridgeStrengthStepError("sleeves: COUNT_OR_TYPE_MISMATCH")
+
+    sleeve_sources = md.get("sleeve_sources")
+    if sleeve_sources is not None:
+        if (
+            type(sleeve_sources) not in (list, tuple)
+            or len(sleeve_sources) != n_sleeves_gp
+            or any(not _a220_plain_dict(entry) for entry in sleeve_sources)
+        ):
+            raise GuideBridgeStrengthStepError("sleeve_sources: INVALID_SLEEVE_SOURCES")
+
+    # Validate optional site_ids early (zero-echo PHI protection even on early returns).
+    if site_ids is not None:
+        if type(site_ids) not in (list, tuple):
+            raise GuideBridgeStrengthStepError("site_ids: MUST_BE_EXACT_LIST_OR_TUPLE")
+        if len(site_ids) != n_sleeves_gp:
+            raise GuideBridgeStrengthStepError("site_ids: LENGTH_MISMATCH")
+        resolved_site_ids: List[str] = []
+        seen_site_keys: Set[str] = set()
+        for raw_sid in site_ids:
+            try:
+                clean_sid = _VALIDATE_CLEAN_ID(
+                    raw_sid,
+                    field_name="site_id",
+                    ascii_only=False,
+                    max_len=128,
+                    allow_iso_utc=False,
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a220_PHI_F06_GUARD_ERROR:
+                raise GuideBridgeStrengthStepError("site_ids: INVALID_SITE_ID") from None
+            skey = _canon_key(clean_sid)
+            if skey in seen_site_keys:
+                raise GuideBridgeStrengthStepError("site_ids: DUPLICATE_SITE_ID")
+            seen_site_keys.add(skey)
+            resolved_site_ids.append(clean_sid)
+    else:
+        resolved_site_ids = [f"SLV-{idx + 1:02d}" for idx in range(n_sleeves_gp)]
+
+    # Validate optional implant_lengths_mm early.
+    if implant_lengths_mm is not None:
+        if type(implant_lengths_mm) not in (list, tuple):
+            raise GuideBridgeStrengthStepError("implant_lengths_mm: MUST_BE_EXACT_LIST_OR_TUPLE")
+        if len(implant_lengths_mm) != n_sleeves_gp:
+            raise GuideBridgeStrengthStepError("implant_lengths_mm: LENGTH_MISMATCH")
+        resolved_implant_lengths: List[float] = []
+        for raw_len in implant_lengths_mm:
+            imp_len = _a220_coerce_adapter_float(raw_len, "implant_lengths_mm")
+            if not (0.0 < imp_len <= _a220_MAX_IMPLANT_LENGTH_MM):
+                raise GuideBridgeStrengthStepError("implant_lengths_mm: OUT_OF_RANGE")
+            resolved_implant_lengths.append(imp_len)
+        implant_lengths_provided = True
+    else:
+        resolved_implant_lengths = [preset.assumed_implant_length_mm] * n_sleeves_gp
+        implant_lengths_provided = False
+
+    # Opus 220-4: Drill-stop detector (md["drill_stop"], guide.provenance["drill_stop"],
+    # or seat-without-source-seat) -> non-raising UNKNOWN.
+    guide_prov = getattr(guide, "provenance", None)
+    is_drill_stop = ("drill_stop" in md) or (
+        _a220_plain_dict(guide_prov) and "drill_stop" in guide_prov
+    )
+    if not is_drill_stop and sleeve_sources is not None:
+        for idx in range(n_sleeves_gp):
+            if seats_gp[idx] is not None and sleeve_sources[idx].get("seat") is None:
+                is_drill_stop = True
+                break
+
+    if is_drill_stop:
+        drill_stop_reasons: Tuple[str, ...] = (_a220_REASON_DRILL_STOP,)
+        return {
+            "qc": None,
+            "diagnostics": None,
+            "upstream_status": None,
+            "status": "UNKNOWN",
+            "passed": False,
+            "failure_reasons": drill_stop_reasons,
+            "adapter_reasons": drill_stop_reasons,
+            "preset_id": preset.preset_id,
+            "preset_source": preset.preset_source,
+            "resin_code": eff_resin.resin_code,
+            "caller_attested_resin_mechanics": resin_mechanics_verified,
+            "implant_lengths_provided": implant_lengths_provided,
+            "drill_reach_assumed": False,
+            "cantilever_wings_surveyed": wings_surveyed,
+            "lip_clearance_ambiguous": False,
+            "stepped_seat_detected": False,
+            "drill_stop_detected": True,
+            "single_sleeve_no_wings": False,
+            "n_sleeves": n_sleeves_gp,
+            "n_wings": len(resolved_wings),
+            "frame": "CBCT_LPS",
+            "units": "mm",
+            "evidence_tier": "ESTIMATED",
+            "review_mode": "draft_ai",
+            "requires_doctor_confirmation": True,
+            "review_graph_attached": review_graph is not None,
+            "review_graph_mutated": False,
+            "disclaimer_vi": preset.disclaimer_vi,
+        }
+
+    # Extract and validate per-sleeve geometry, endpoints, lips, and seats.
+    body_housings: List[_HOUSING_CLS] = []
+    lip_bounding_housings: List[_HOUSING_CLS] = []
+    parsed_seats: List[Optional[Tuple[float, float, str, float]]] = []
+    has_any_lip = False
+
+    for idx in range(n_sleeves_gp):
+        s_md = sleeves_md[idx]
+        if not _a220_plain_dict(s_md) or set(s_md.keys()) != _a220_SLEEVE_PLACEMENT_KEYS:
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_PLACEMENT_ENTRY")
+
+        slv = s_md["sleeve"]
+        if not _a220_plain_dict(slv) or set(slv.keys()) != _a220_SLEEVE_SPEC_DICT_KEYS:
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_SLEEVE_SPEC_ENTRY")
+
+        inner_d = _a220_coerce_adapter_float(slv["inner_diameter_mm"], "sleeves.inner_diameter_mm")
+        outer_d = _a220_coerce_adapter_float(slv["outer_diameter_mm"], "sleeves.outer_diameter_mm")
+        height_mm = _a220_coerce_adapter_float(slv["height_mm"], "sleeves.height_mm")
+        slv_offset_mm = _a220_coerce_adapter_float(slv["offset_mm"], "sleeves.offset_mm")
+        if (
+            not (0.0 < inner_d <= _MAX_GEOM_SIZE_MM)
+            or not (inner_d < outer_d <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 < height_mm <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 <= slv_offset_mm <= _MAX_GEOM_SIZE_MM)
+        ):
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_SLEEVE_DIMENSIONS")
+
+        lip = slv["lip"]
+        lip_d: Optional[float] = None
+        lip_h: float = 0.0
+        if lip is not None:
+            if not _a220_plain_dict(lip) or set(lip.keys()) != _a220_LIP_SPEC_DICT_KEYS:
+                raise GuideBridgeStrengthStepError("sleeves: INVALID_LIP_METADATA")
+            lip_d = _a220_coerce_adapter_float(lip["diameter_mm"], "sleeves.lip.diameter_mm")
+            lip_h = _a220_coerce_adapter_float(lip["height_mm"], "sleeves.lip.height_mm")
+            if not (outer_d < lip_d <= _MAX_GEOM_SIZE_MM) or not (0.0 < lip_h <= _MAX_GEOM_SIZE_MM):
+                raise GuideBridgeStrengthStepError("sleeves: INVALID_LIP_DIMENSIONS")
+            has_any_lip = True
+
+        platform_lps = _a220_coerce_adapter_vec3(s_md["platform_lps"], "sleeves.platform_lps")
+        bottom_lps = _a220_coerce_adapter_vec3(s_md["bottom_center_lps"], "sleeves.bottom_center_lps")
+        top_lps = _a220_coerce_adapter_vec3(s_md["top_center_lps"], "sleeves.top_center_lps")
+        ref_lps = _a220_coerce_adapter_vec3(s_md["reference_point_lps"], "sleeves.reference_point_lps")
+        axis_raw = _a220_coerce_adapter_vec3(s_md["axis_lps"], "sleeves.axis_lps", max_abs=None)
+        axis_unit = _safe_unit3(axis_raw, "sleeves.axis_lps")
+
+        _a220_assert_segment_along_axis(platform_lps, bottom_lps, axis_unit, slv_offset_mm)
+        _a220_assert_segment_along_axis(bottom_lps, top_lps, axis_unit, height_mm)
+        _a220_assert_segment_along_axis(top_lps, ref_lps, axis_unit, lip_h)
+
+        seat_info = _a220_cross_check_seat(seats_guide[idx], seats_gp[idx])
+        if sleeve_sources is not None:
+            _a220_check_source_seat_match(seat_info, sleeve_sources[idx].get("seat"))
+        parsed_seats.append(seat_info)
+
+        center_lps = (
+            _clean_zero(0.5 * (bottom_lps[0] + top_lps[0])),
+            _clean_zero(0.5 * (bottom_lps[1] + top_lps[1])),
+            _clean_zero(0.5 * (bottom_lps[2] + top_lps[2])),
+        )
+        reach_mm = _clean_zero(slv_offset_mm + height_mm + lip_h + resolved_implant_lengths[idx])
+        if not (_ISFINITE(reach_mm) and 0.0 < reach_mm <= _MAX_GEOM_SIZE_MM):
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_DRILL_REACH")
+
+        try:
+            body_h = _HOUSING_CLS(
+                site_id=resolved_site_ids[idx],
+                center_lps=center_lps,
+                axis_lps=axis_unit,
+                outer_housing_radius_mm=_clean_zero(0.5 * outer_d),
+                sleeve_height_mm=height_mm,
+                drill_reach_to_apex_mm=reach_mm,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_HOUSING_SPEC") from None
+        body_housings.append(body_h)
+
+        bound_center_lps = (
+            _clean_zero(0.5 * (bottom_lps[0] + ref_lps[0])),
+            _clean_zero(0.5 * (bottom_lps[1] + ref_lps[1])),
+            _clean_zero(0.5 * (bottom_lps[2] + ref_lps[2])),
+        )
+        bound_d = max(outer_d, lip_d) if lip_d is not None else outer_d
+        bound_h_mm = _clean_zero(height_mm + lip_h)
+        if not (_ISFINITE(bound_h_mm) and 0.0 < bound_h_mm <= _MAX_GEOM_SIZE_MM):
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_BOUNDING_HOUSING")
+        try:
+            bound_h = _HOUSING_CLS(
+                site_id=resolved_site_ids[idx],
+                center_lps=bound_center_lps,
+                axis_lps=axis_unit,
+                outer_housing_radius_mm=_clean_zero(0.5 * bound_d),
+                sleeve_height_mm=bound_h_mm,
+                drill_reach_to_apex_mm=reach_mm,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError):
+            raise GuideBridgeStrengthStepError("sleeves: INVALID_BOUNDING_HOUSING") from None
+        lip_bounding_housings.append(bound_h)
+
+    stepped_seat_detected = any(st is not None for st in parsed_seats)
+
+    # Single-sleeve zero-wing early non-raising UNKNOWN (do NOT fabricate a wing).
+    if n_sleeves_gp == 1 and len(resolved_wings) == 0:
+        early_reasons: Tuple[str, ...] = (
+            (_a220_REASON_SINGLE_SLEEVE, _a220_REASON_WINGS_UNSURVEYED)
+            if not wings_surveyed
+            else (_a220_REASON_SINGLE_SLEEVE,)
+        )
+        return {
+            "qc": None,
+            "diagnostics": None,
+            "upstream_status": None,
+            "status": "UNKNOWN",
+            "passed": False,
+            "failure_reasons": early_reasons,
+            "adapter_reasons": early_reasons,
+            "preset_id": preset.preset_id,
+            "preset_source": preset.preset_source,
+            "resin_code": eff_resin.resin_code,
+            "caller_attested_resin_mechanics": resin_mechanics_verified,
+            "implant_lengths_provided": implant_lengths_provided,
+            "drill_reach_assumed": False,
+            "cantilever_wings_surveyed": wings_surveyed,
+            "lip_clearance_ambiguous": False,
+            "stepped_seat_detected": stepped_seat_detected,
+            "drill_stop_detected": False,
+            "single_sleeve_no_wings": True,
+            "n_sleeves": 1,
+            "n_wings": 0,
+            "frame": "CBCT_LPS",
+            "units": "mm",
+            "evidence_tier": "ESTIMATED",
+            "review_mode": "draft_ai",
+            "requires_doctor_confirmation": True,
+            "review_graph_attached": review_graph is not None,
+            "review_graph_mutated": False,
+            "disclaimer_vi": preset.disclaimer_vi,
+        }
+
+    # Evaluate upstream body cylinders + resolved cantilever wings.
+    try:
+        qc = _a220_EVAL_BRIDGE_QC(
+            eff_resin,
+            tuple(body_housings),
+            resolved_wings,
+            thresholds=preset.thresholds,
+            case_id=clean_case_tag,
+        )
+    except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError, ArithmeticError):
+        raise GuideBridgeStrengthStepError("guide_bridge_strength_qc: EVALUATION_FAILED") from None
+
+    diag = _a220_DIAGNOSTICS_FN([qc], case_tag=clean_case_tag, review_graph=review_graph)
+
+    try:
+        _JSON_DUMPS(diag, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise GuideBridgeStrengthStepError("diagnostics: JSON_SERIALIZATION_FAILED") from None
+
+    if (
+        qc.mechanical_test_verified is not False
+        or diag.get("mechanical_test_verified") is not False
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+        or diag.get("frame") != "CBCT_LPS"
+        or diag.get("units") != "mm"
+    ):
+        raise GuideBridgeStrengthStepError("diagnostics: GOVERNANCE_INVARIANT_VIOLATION")
+
+    upstream_status = diag["status"]
+    upstream_reasons = tuple(diag["failure_reasons"])
+
+    # Opus 220-2: Stepped-lip sandwich check (body PASS + lip-bounding FAIL -> UNKNOWN;
+    # body FAIL + lip-bounding FAIL -> true FAIL preserved).
+    lip_clearance_ambiguous = False
+    if n_sleeves_gp >= 2 and has_any_lip:
+        try:
+            lip_qc = _a220_EVAL_BRIDGE_QC(
+                eff_resin,
+                tuple(lip_bounding_housings),
+                (),
+                thresholds=preset.thresholds,
+                case_id=clean_case_tag,
+            )
+        except (_QC_ERROR_CLS, _a220_PHI_F06_GUARD_ERROR, ValueError, TypeError, ArithmeticError):
+            raise GuideBridgeStrengthStepError("guide_bridge_strength_qc: LIP_BOUNDING_EVALUATION_FAILED") from None
+        if (
+            "INTER_SLEEVE_BRIDGE_TOO_THIN" not in upstream_reasons
+            and "INTER_SLEEVE_BRIDGE_TOO_THIN" in lip_qc.failure_reasons
+        ):
+            lip_clearance_ambiguous = True
+
+    # Opus T-2: DRILL_REACH_TO_APEX_ASSUMED only applies when wings exist or are unsurveyed.
+    drill_reach_assumed = (not implant_lengths_provided) and (
+        (not wings_surveyed) or (len(resolved_wings) > 0)
+    )
+
+    adapter_reasons = _a220_compute_adapter_reasons(
+        resin_mechanics_verified=resin_mechanics_verified,
+        drill_reach_assumed=drill_reach_assumed,
+        cantilever_wings_surveyed=wings_surveyed,
+        lip_clearance_ambiguous=lip_clearance_ambiguous,
+        stepped_seat_detected=stepped_seat_detected,
+    )
+    effective_status, effective_passed, effective_reasons = _a220_resolve_effective_verdict(
+        upstream_status,
+        upstream_reasons,
+        adapter_reasons,
+    )
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "upstream_status": upstream_status,
+        "status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": effective_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "resin_code": eff_resin.resin_code,
+        "caller_attested_resin_mechanics": resin_mechanics_verified,
+        "implant_lengths_provided": implant_lengths_provided,
+        "drill_reach_assumed": drill_reach_assumed,
+        "cantilever_wings_surveyed": wings_surveyed,
+        "lip_clearance_ambiguous": lip_clearance_ambiguous,
+        "stepped_seat_detected": stepped_seat_detected,
+        "drill_stop_detected": False,
+        "single_sleeve_no_wings": False,
+        "n_sleeves": n_sleeves_gp,
+        "n_wings": len(resolved_wings),
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "review_graph_attached": review_graph is not None,
+        "review_graph_mutated": False,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a220_validate_status_lines(lines: Tuple[str, ...]) -> Optional[str]:
+    for line in lines:
+        if _a220_has_forbidden_display_chars(line):
+            return None
+        try:
+            _VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a220_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a220_PHI_F06_GUARD_ERROR:
+            return None
+    return "\n".join(lines)
+
+
+def format_guide_bridge_strength_qc_status(
+    bundle: Optional[_a220_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for guide bridge strength & cantilever wing QC.
+
+    - Independently re-verifies governance fields, ``disclaimer_vi``, upstream diagnostics
+      invariants, attestation-vs-assumption flags, and Wave 27 X-5 verdict precedence.
+    - Enforces frozen Opus X-A Line-1 title, zero slashes / micro symbols, and F06 hygiene.
+    - Fails closed to static 1-line ``UNKNOWN (QC_UNAVAILABLE)`` on any tamper or error.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a220_Mapping):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    resin_code = bundle.get("resin_code")
+    caller_resin = bundle.get("caller_attested_resin_mechanics")
+    implant_lengths_provided = bundle.get("implant_lengths_provided")
+    drill_reach_assumed = bundle.get("drill_reach_assumed")
+    wings_surveyed = bundle.get("cantilever_wings_surveyed")
+    lip_ambiguous = bundle.get("lip_clearance_ambiguous")
+    stepped_seat_detected = bundle.get("stepped_seat_detected")
+    drill_stop_detected = bundle.get("drill_stop_detected")
+    single_sleeve_no_wings = bundle.get("single_sleeve_no_wings")
+    n_sleeves = bundle.get("n_sleeves")
+    n_wings = bundle.get("n_wings")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+    frame = bundle.get("frame")
+    units = bundle.get("units")
+    evidence_tier = bundle.get("evidence_tier")
+    review_mode = bundle.get("review_mode")
+    req_doc = bundle.get("requires_doctor_confirmation")
+
+    if (
+        type(preset_source) is not str
+        or preset_source not in _a220_ALLOWED_PRESET_SOURCES
+        or type(resin_code) is not str
+        or not resin_code
+        or len(resin_code) > 128
+        or _a220_has_forbidden_display_chars(resin_code)
+        or type(caller_resin) is not bool
+        or type(implant_lengths_provided) is not bool
+        or type(drill_reach_assumed) is not bool
+        or type(wings_surveyed) is not bool
+        or type(lip_ambiguous) is not bool
+        or type(stepped_seat_detected) is not bool
+        or type(drill_stop_detected) is not bool
+        or type(single_sleeve_no_wings) is not bool
+        or (drill_stop_detected and single_sleeve_no_wings)
+        or type(n_sleeves) is not int
+        or not (1 <= n_sleeves <= _MAX_HOUSINGS)
+        or type(n_wings) is not int
+        or not (0 <= n_wings <= _MAX_WINGS)
+        or (not wings_surveyed and n_wings != 0)
+        or type(bundle_status) is not str
+        or bundle_status not in ("PASS", "FAIL", "UNKNOWN")
+        or type(bundle_passed) is not bool
+        or type(bundle_reasons) not in (list, tuple)
+        or type(bundle_adapter_reasons) not in (list, tuple)
+        or type(frame) is not str
+        or frame != "CBCT_LPS"
+        or type(units) is not str
+        or units != "mm"
+        or type(evidence_tier) is not str
+        or evidence_tier != "ESTIMATED"
+        or type(review_mode) is not str
+        or review_mode != "draft_ai"
+        or req_doc is not True
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    try:
+        _a220_validate_preset_disclaimer(disclaimer_vi)
+        _VALIDATE_CLEAN_ID(
+            resin_code,
+            field_name="resin_code",
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except (GuideBridgeStrengthStepError, _a220_PHI_F06_GUARD_ERROR):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    # 1. Drill-stop early-UNKNOWN path
+    if drill_stop_detected:
+        if (
+            bundle.get("diagnostics") is not None
+            or bundle.get("qc") is not None
+            or bundle.get("upstream_status") is not None
+            or drill_reach_assumed is not False
+            or lip_ambiguous is not False
+            or stepped_seat_detected is not False
+            or bundle_status != "UNKNOWN"
+            or bundle_passed is not False
+            or tuple(bundle_adapter_reasons) != (_a220_REASON_DRILL_STOP,)
+            or tuple(bundle_reasons) != (_a220_REASON_DRILL_STOP,)
+        ):
+            return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+        ds_line1 = (
+            f"{_a220_TITLE_PREFIX}: UNKNOWN ({_a220_REASON_DRILL_STOP}) · "
+            f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+        )
+        ds_line2 = (
+            f"Phát hiện cấu hình cữ chặn mũi khoan trên {n_sleeves} ống dẫn · "
+            f"Hình học vỏ hốc cữ chặn chưa được mô hình hóa · Lý do: {_a220_REASON_DRILL_STOP}"
+        )
+        ds_line3 = (
+            f"Vật liệu nhựa {resin_code} · Không tự suy luận bề dày cầu nối cho vỏ hốc cữ chặn "
+            "— cần bác sĩ kiểm tra trực tiếp và xác nhận."
+        )
+        validated_ds = _a220_validate_status_lines((ds_line1, ds_line2, ds_line3))
+        return validated_ds if validated_ds is not None else _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    # 2. Single-sleeve zero-wing early-UNKNOWN path
+    if single_sleeve_no_wings:
+        expected_early: Tuple[str, ...] = (
+            (_a220_REASON_SINGLE_SLEEVE, _a220_REASON_WINGS_UNSURVEYED)
+            if not wings_surveyed
+            else (_a220_REASON_SINGLE_SLEEVE,)
+        )
+        if (
+            n_sleeves != 1
+            or n_wings != 0
+            or bundle.get("diagnostics") is not None
+            or bundle.get("qc") is not None
+            or bundle.get("upstream_status") is not None
+            or drill_reach_assumed is not False
+            or lip_ambiguous is not False
+            or bundle_status != "UNKNOWN"
+            or bundle_passed is not False
+            or tuple(bundle_adapter_reasons) != expected_early
+            or tuple(bundle_reasons) != expected_early
+        ):
+            return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+        reasons_joined = ", ".join(expected_early)
+        ss_line1 = (
+            f"{_a220_TITLE_PREFIX}: UNKNOWN ({reasons_joined}) · "
+            f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+        )
+        if not wings_surveyed:
+            ss_line2 = (
+                "Máng hướng dẫn có 1 ống dẫn và chưa khảo sát cánh vươn tự do nên chưa có cặp cầu nối để kiểm định · "
+                f"Lý do: {reasons_joined}"
+            )
+        else:
+            ss_line2 = (
+                "Máng hướng dẫn có 1 ống dẫn và không có cánh vươn tự do phía xa nên không có cặp cầu nối để kiểm định · "
+                f"Lý do: {reasons_joined}"
+            )
+        ss_line3 = (
+            f"Vật liệu nhựa {resin_code} · Không tự tạo cánh vươn giả định trên máng 1 ống dẫn "
+            "— cần bác sĩ kiểm tra trực tiếp và xác nhận."
+        )
+        validated_ss = _a220_validate_status_lines((ss_line1, ss_line2, ss_line3))
+        return validated_ss if validated_ss is not None else _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    # 3. Evaluated path (re-verify upstream diagnostics & X-D / X-5 invariants)
+    if n_sleeves < 2 and n_wings == 0:
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+    if lip_ambiguous and n_sleeves < 2:
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    expected_drill_reach_assumed = (not implant_lengths_provided) and (
+        (not wings_surveyed) or (n_wings > 0)
+    )
+    if drill_reach_assumed is not expected_drill_reach_assumed:
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    upstream_status = bundle.get("upstream_status")
+    if type(diag) is not dict or type(upstream_status) is not str:
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    cases = diag.get("cases")
+    if (
+        diag.get("mechanical_test_verified") is not False
+        or diag.get("evidence_tier") != "ESTIMATED"
+        or diag.get("review_mode") != "draft_ai"
+        or diag.get("requires_doctor_confirmation") is not True
+        or diag.get("phi_free") is not True
+        or diag.get("frame") != "CBCT_LPS"
+        or diag.get("units") != "mm"
+        or diag.get("n_cases") != 1
+        or type(cases) is not list
+        or len(cases) != 1
+        or type(cases[0]) is not dict
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    case0 = cases[0]
+    case0_resin = case0.get("resin")
+    if (
+        case0.get("n_housings") != n_sleeves
+        or case0.get("n_wings") != n_wings
+        or type(case0_resin) is not dict
+        or case0_resin.get("resin_code") != resin_code
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_passed = diag.get("passed")
+    diag_reasons = diag.get("failure_reasons")
+    case0_reasons = case0.get("failure_reasons")
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL")
+        or upstream_status != diag_status
+        or diag.get("overall_status") != diag_status
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+        or case0.get("status") != diag_status
+        or case0.get("passed") is not diag_passed
+        or type(diag_reasons) not in (list, tuple)
+        or type(case0_reasons) not in (list, tuple)
+        or tuple(diag_reasons) != tuple(case0_reasons)
+        or any(type(r) is not str or r not in _REASON_SET for r in diag_reasons)
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+    if (diag_status == "PASS" and len(diag_reasons) != 0) or (
+        diag_status == "FAIL" and len(diag_reasons) == 0
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    if any(type(r) is not str or r not in _a220_ALLOWED_ADAPTER_REASONS for r in bundle_adapter_reasons):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    expected_adapter_reasons = _a220_compute_adapter_reasons(
+        resin_mechanics_verified=caller_resin,
+        drill_reach_assumed=expected_drill_reach_assumed,
+        cantilever_wings_surveyed=wings_surveyed,
+        lip_clearance_ambiguous=lip_ambiguous,
+        stepped_seat_detected=stepped_seat_detected,
+    )
+    expected_status, expected_passed, expected_reasons = _a220_resolve_effective_verdict(
+        diag_status,
+        tuple(diag_reasons),
+        expected_adapter_reasons,
+    )
+
+    if (
+        bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+        or tuple(bundle_reasons) != expected_reasons
+    ):
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    metrics = case0.get("metrics")
+    if type(metrics) is not dict:
+        return _a220_UNKNOWN_BRIDGE_QC_STATUS
+
+    min_wall = metrics.get("min_inter_sleeve_bridge_wall_mm")
+    max_span = metrics.get("max_cantilever_wing_span_mm")
+    max_defl = metrics.get("max_wing_deflection_mm")
+    max_apex = metrics.get("max_induced_apical_error_mm")
+    max_sr = metrics.get("max_wing_bending_stress_ratio")
+
+    if n_sleeves >= 2:
+        if type(min_wall) is not float or not _ISFINITE(min_wall) or min_wall < 0.0:
+            return _a220_UNKNOWN_BRIDGE_QC_STATUS
+        wall_part = f"Bề dày cầu nối nhỏ nhất: {min_wall:.2f} mm"
+    else:
+        if min_wall is not None:
+            return _a220_UNKNOWN_BRIDGE_QC_STATUS
+        wall_part = "Số cặp ống dẫn: 0"
+
+    if n_wings > 0:
+        for val in (max_span, max_defl, max_apex, max_sr):
+            if type(val) is not float or not _ISFINITE(val) or val <= 0.0:
+                return _a220_UNKNOWN_BRIDGE_QC_STATUS
+        wing_part = (
+            f"Nhịp cánh vươn lớn nhất: {max_span:.2f} mm · "
+            f"Độ võng lớn nhất: {max_defl:.3f} mm · "
+            f"Sai lệch chóp ước tính: {max_apex:.3f} mm · "
+            f"Tỷ số ứng suất uốn: {max_sr:.2f}"
+        )
+    else:
+        if any(v is not None for v in (max_span, max_defl, max_apex, max_sr)):
+            return _a220_UNKNOWN_BRIDGE_QC_STATUS
+        wing_part = "Số cánh vươn tự do: 0"
+
+    status_badge = (
+        f"UNKNOWN ({', '.join(expected_reasons)})"
+        if expected_status == "UNKNOWN"
+        else expected_status
+    )
+    line1 = (
+        f"{_a220_TITLE_PREFIX}: {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+    reasons_suffix = f" · Lý do: {', '.join(expected_reasons)}" if expected_reasons else ""
+    line2 = f"{wall_part} · {wing_part}{reasons_suffix}"
+
+    resin_phrase = (
+        "người gọi tự xác nhận cơ tính nhựa"
+        if caller_resin
+        else "chưa xác minh cơ tính nhựa in"
+    )
+    if expected_drill_reach_assumed:
+        reach_phrase = "chiều sâu mũi khoan tới chóp giả định theo preset"
+    elif implant_lengths_provided:
+        reach_phrase = "chiều dài implant do người gọi cung cấp"
+    else:
+        reach_phrase = "không dùng cánh vươn nên không phụ thuộc chiều sâu chóp"
+    wing_phrase = (
+        "chưa khảo sát cánh vươn tự do"
+        if not wings_surveyed
+        else f"đã khảo sát {n_wings} cánh vươn tự do"
+    )
+    lip_phrase = (
+        " · khoảng hở vành bậc ống dẫn chưa đủ chứng cứ kết luận"
+        if lip_ambiguous
+        else ""
+    )
+    seat_phrase = (
+        " · hốc vai bậc ống dẫn chưa được mô hình hóa hình học"
+        if stepped_seat_detected
+        else ""
+    )
+    line3 = (
+        f"Vật liệu nhựa {resin_code}: "
+        f"{resin_phrase} · {reach_phrase} · {wing_phrase}{lip_phrase}{seat_phrase} — cần bác sĩ xác nhận."
+    )
+
+    validated = _a220_validate_status_lines((line1, line2, line3))
+    return validated if validated is not None else _a220_UNKNOWN_BRIDGE_QC_STATUS
