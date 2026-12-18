@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 try:
     import qt  # type: ignore
@@ -51,6 +51,33 @@ _DEMO_PREVIEW_BLOCK_VI = (
 )
 
 
+def bundle_drafts_token(bundle: Any) -> Optional[Tuple[int, str, str]]:
+    """Stable per-loaded-case token binding ``session.multi_implant_drafts`` to one bundle."""
+    if bundle is None:
+        return None
+    return (
+        id(bundle),
+        str(getattr(bundle, "case_id", "") or ""),
+        str(getattr(bundle, "case_key", "") or ""),
+    )
+
+
+def set_mpr_projection_visible(scene: Any, visible: bool) -> None:
+    """Toggle 2D MPR slice intersection on a model scene, preferring non-deprecated SetVisibility2D."""
+    model = getattr(scene, "model_node", None)
+    if model is None or not hasattr(model, "GetDisplayNode"):
+        return
+    disp = model.GetDisplayNode()
+    if disp is None:
+        return
+    if hasattr(disp, "SetVisibility2D"):
+        disp.SetVisibility2D(bool(visible))
+    elif hasattr(disp, "SetSliceIntersectionVisibility"):
+        disp.SetSliceIntersectionVisibility(bool(visible))
+    if visible and hasattr(disp, "SetSliceIntersectionThickness"):
+        disp.SetSliceIntersectionThickness(2)
+
+
 class ImplantEditPanel:
     """Widget chỉnh tay implant; tạo editor khi ca đang nạp đủ điều kiện hiển thị."""
 
@@ -68,6 +95,7 @@ class ImplantEditPanel:
     primary_stability_label: Any = None
     _seed_ref: Any = None
     _preview_mode_ref: Optional[bool] = None
+    _demo_step_return_rebind: bool = False
 
     @staticmethod
     def _sanitize_clinician_error(msg: Any) -> str:
@@ -79,18 +107,25 @@ class ImplantEditPanel:
 
     @staticmethod
     def _enable_mpr_projection(scene: Any, visible: bool) -> None:
-        model = getattr(scene, "model_node", None)
-        if model is None or not hasattr(model, "GetDisplayNode"):
+        set_mpr_projection_visible(scene, visible)
+
+    def _clear_stale_session_drafts_for_bundle(self, bundle: Any) -> None:
+        """Clear ``session.multi_implant_drafts`` whenever the active bundle changes (prevents cross-case leak)."""
+        session = getattr(self, "session", None)
+        if session is None:
             return
-        disp = model.GetDisplayNode()
-        if disp is None:
-            return
-        if hasattr(disp, "SetSliceIntersectionVisibility"):
-            disp.SetSliceIntersectionVisibility(bool(visible))
-        elif hasattr(disp, "SetVisibility2D"):
-            disp.SetVisibility2D(bool(visible))
-        if visible and hasattr(disp, "SetSliceIntersectionThickness"):
-            disp.SetSliceIntersectionThickness(2)
+        cur_owner = getattr(session, "_multi_implant_drafts_bundle", None)
+        cur_tok = getattr(session, "_multi_implant_drafts_token", None)
+        new_tok = bundle_drafts_token(bundle)
+        prev_ref = getattr(self, "_bundle_ref", None)
+        bundle_changed = (prev_ref is not None and bundle is not prev_ref) or (
+            cur_owner is not None and cur_owner is not bundle
+        ) or (cur_tok is not None and cur_tok != new_tok)
+        if bundle_changed or bundle is None:
+            if hasattr(session, "multi_implant_drafts") or cur_owner is not None or cur_tok is not None:
+                session.multi_implant_drafts = ()
+            session._multi_implant_drafts_bundle = bundle
+            session._multi_implant_drafts_token = new_tok
 
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
                  on_commit: Optional[Callable[[Any], None]] = None,
@@ -102,6 +137,7 @@ class ImplantEditPanel:
         self._bundle_ref: Any = None
         self._seed_ref: Any = None
         self._preview_mode_ref: Optional[bool] = None
+        self._demo_step_return_rebind: bool = False
         self._error = ""
         self._syncing = False
         self.widget: Any = None
@@ -336,6 +372,7 @@ class ImplantEditPanel:
         box = getattr(self, "multi_box", None)
         if box is None:
             return
+        self._clear_stale_session_drafts_for_bundle(getattr(self.session, "demo_bundle", None))
         panel = getattr(self, "multi_panel", None)
         session = self.session
         gate = getattr(session, "gate", None)
@@ -356,16 +393,7 @@ class ImplantEditPanel:
                     self._close_multi()
             return
         if panel is not None:
-            if not case_alive:
-                self._close_multi()
-                panel = None
-            elif getattr(panel, "editor", None) is not self.editor:
-                if hasattr(panel, "rebind_editor"):
-                    panel.rebind_editor(self.editor)
-                else:
-                    self._close_multi()
-                    panel = None
-            elif not panel.same_context():
+            if not case_alive or getattr(panel, "editor", None) is not self.editor or not panel.same_context():
                 self._close_multi()
                 panel = None
         if box.collapsed:
@@ -427,12 +455,19 @@ class ImplantEditPanel:
             if arch_fdis is not None and fdi not in arch_fdis:
                 raise ValueError(f"R{fdi} không thuộc hàm của ca đang mở")
             seen_fdi.add(fdi)
-            pose_obj = pose if isinstance(pose, EditPose) else EditPose.from_pose(pose)
+            if isinstance(pose, EditPose):
+                pose_obj = pose
+            elif all(hasattr(pose, attr) for attr in ("platform_lps", "axis_lps", "diameter_mm", "length_mm")):
+                pose_obj = EditPose.from_pose(pose)
+            else:
+                raise ValueError("Pose đa-implant phải là EditPose hợp lệ")
             normalized.append((int(fdi), pose_obj, str(kit_ref or ""), str(sleeve_ref or "")))
         if len(normalized) > multi.MAX_MULTI_SITES:
             raise ValueError(f"Tối đa {multi.MAX_MULTI_SITES} trụ đa-implant")
         drafts_tuple = tuple(normalized)
         self.session.multi_implant_drafts = drafts_tuple
+        self.session._multi_implant_drafts_bundle = bundle
+        self.session._multi_implant_drafts_token = bundle_drafts_token(bundle)
         panel = getattr(self, "multi_panel", None)
         if panel is not None and not getattr(panel, "_disposed", False) and hasattr(panel, "restore_drafts"):
             panel.restore_drafts(drafts_tuple)
@@ -475,6 +510,7 @@ class ImplantEditPanel:
 
     def _ensure_editor(self) -> Optional[PlacementEditor]:
         bundle = self.session.demo_bundle
+        self._clear_stale_session_drafts_for_bundle(bundle)
         real = self.session.is_real_case()
         demo_mode = bool(getattr(self.session, "demo_mode", False))
         preview = real and (self.session.real_seed is None or demo_mode)
@@ -490,8 +526,10 @@ class ImplantEditPanel:
                 and self.session.current_step != 7
                 and getattr(getattr(self.session, "layers", None), "mode", None) == "clinician"
                 and self.session.step_available(7)
+                and getattr(self, "_seed_ref", None) is getattr(self.session, "real_seed", None)
                 and self._multi_case_alive(getattr(self, "multi_panel", None))
             )
+            self._demo_step_return_rebind = bool(keep_multi)
             self._drop_editor(keep_multi=keep_multi)
             self._error = ""
             return None
@@ -503,11 +541,19 @@ class ImplantEditPanel:
         ):
             if (preview and self.editor.preview_only) or self.session.plan_edit is self.editor:
                 return self.editor
-        keep_multi_on_rebuild = (
-            bundle is getattr(self, "_bundle_ref", None)
+        # P2-1: Only allow rebinding on Demo preview step-return (same bundle, same seed, preview_only).
+        # Audit plan_edit rebuilds, L8 re-seeds, and mode/bundle changes dispose multi_panel cleanly.
+        demo_step_return = (
+            bool(getattr(self, "_demo_step_return_rebind", False))
+            and preview
+            and demo_mode
+            and bundle is getattr(self, "_bundle_ref", None)
+            and getattr(self.session, "real_seed", None) is getattr(self, "_seed_ref", None)
+            and getattr(self, "_preview_mode_ref", None) is True
             and self._multi_case_alive(getattr(self, "multi_panel", None))
         )
-        self._drop_editor(keep_multi=keep_multi_on_rebuild)
+        self._demo_step_return_rebind = False
+        self._drop_editor(keep_multi=demo_step_return)
         self.session.drop_plan_edit()
         self._bundle_ref = bundle
         self._seed_ref = getattr(self.session, "real_seed", None)
@@ -528,6 +574,7 @@ class ImplantEditPanel:
                 )
         except Exception as exc:  # noqa: BLE001 — fail closed: không có chỉnh tay, báo lý do
             self.editor = None
+            self._close_multi()
             self._error = self._sanitize_clinician_error(exc)
             return None
         self._error = ""
@@ -539,6 +586,10 @@ class ImplantEditPanel:
             if saved is not None:
                 self.editor.restore_pose(saved)
             self.session.draft_implant_pose = self.editor.current_pose
+            if demo_step_return:
+                panel = getattr(self, "multi_panel", None)
+                if panel is not None and hasattr(panel, "rebind_editor"):
+                    panel.rebind_editor(self.editor)
         else:
             self.session.plan_edit = self.editor
         if self.catalog_combo is not None:

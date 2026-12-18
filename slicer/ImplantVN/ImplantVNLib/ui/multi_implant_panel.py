@@ -20,6 +20,7 @@ from ..logic.implant_edit import EditPose, PlacementEditor, SlicerImplantScene
 from ..logic.mrml_bridge import model_node_from_mesh_lps
 from ..logic.multi_implant_step import MAX_MULTI_SITES
 from ..logic.real_sample import is_real_key
+from .implant_edit import bundle_drafts_token, set_mpr_projection_visible
 
 _LOG = logging.getLogger(__name__)
 _PAPILLA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="papilla-qc")
@@ -53,18 +54,7 @@ def _empty_allonx_bundles() -> Dict[str, Optional[Dict[str, Any]]]:
 
 
 def _set_scene_mpr_projection(scene: Any, visible: bool) -> None:
-    model = getattr(scene, "model_node", None)
-    if model is None or not hasattr(model, "GetDisplayNode"):
-        return
-    disp = model.GetDisplayNode()
-    if disp is None:
-        return
-    if hasattr(disp, "SetSliceIntersectionVisibility"):
-        disp.SetSliceIntersectionVisibility(bool(visible))
-    elif hasattr(disp, "SetVisibility2D"):
-        disp.SetVisibility2D(bool(visible))
-    if visible and hasattr(disp, "SetSliceIntersectionThickness"):
-        disp.SetSliceIntersectionThickness(2)
+    set_mpr_projection_visible(scene, visible)
 
 
 def _format_clinician_vi_text(text: str) -> str:
@@ -449,11 +439,20 @@ class MultiImplantPanel:
 
         self._prefill_limits_from_preset()
         saved_drafts = getattr(self.session, "multi_implant_drafts", None)
+        expected_tok = bundle_drafts_token(self.bundle)
+        owner_bundle = getattr(self.session, "_multi_implant_drafts_bundle", None)
+        owner_tok = getattr(self.session, "_multi_implant_drafts_token", None)
         if saved_drafts:
-            try:
-                self.restore_drafts(saved_drafts)
-            except Exception as exc:
-                _LOG.warning("MultiImplantPanel: failed to restore saved drafts (%s)", type(exc).__name__)
+            if owner_bundle is self.bundle and owner_tok == expected_tok:
+                try:
+                    self.restore_drafts(saved_drafts)
+                except Exception as exc:
+                    _LOG.warning("MultiImplantPanel: failed to restore saved drafts (%s)", type(exc).__name__)
+            else:
+                # P1-1 fail-closed: never restore drafts from another bundle / unbound session!
+                self.session.multi_implant_drafts = ()
+                self.session._multi_implant_drafts_bundle = self.bundle
+                self.session._multi_implant_drafts_token = expected_tok
         self._sync()
 
     def _prefill_limits_from_preset(self):
@@ -498,18 +497,6 @@ class MultiImplantPanel:
             container.setVisible(mode == MODE_ALLONX_BAR_MUA)
         self.invalidate()
 
-    def same_case_context(self):
-        s = self.session
-        return (
-            not self._disposed
-            and s.demo_bundle is self.bundle
-            and self.bundle is not None
-            and getattr(self.editor, "gate", None) is s.gate
-            and s.workflow_mode == self.mode
-            and s.layers.mode == "clinician"
-            and getattr(s.gate, "is_intake_blocked", None) is False
-        )
-
     def same_context(self):
         s = self.session
         return (not self._disposed and s.demo_bundle is self.bundle and self.owner.editor is self.editor
@@ -522,8 +509,12 @@ class MultiImplantPanel:
         return self.same_context() and not self.owner.multi_box.collapsed
 
     def rebind_editor(self, editor):
-        """Rebind primary editor after returning to Step 7 in Demo mode without losing placed sites."""
+        """Rebind primary editor strictly on Demo preview step-return (same bundle, preview_only)."""
         if self._disposed or editor is None:
+            return
+        if not bool(getattr(editor, "preview_only", False)) or not bool(getattr(self.session, "demo_mode", False)):
+            return
+        if getattr(self.session, "demo_bundle", None) is not self.bundle:
             return
         if self.editor is not editor:
             self.editor = editor
@@ -574,6 +565,8 @@ class MultiImplantPanel:
             )
             for fdi, ed in getattr(self, "editors", {}).items()
         )
+        session._multi_implant_drafts_bundle = self.bundle
+        session._multi_implant_drafts_token = bundle_drafts_token(self.bundle)
 
     def _guard(self, action):
         if not self.active():

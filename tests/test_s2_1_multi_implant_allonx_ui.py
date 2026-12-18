@@ -17,8 +17,10 @@ Covers:
 from __future__ import annotations
 
 import ast
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from copy import deepcopy
+import logging
+import math
 from pathlib import Path
 import sys
 from threading import Event
@@ -35,7 +37,8 @@ for _p in (str(_REPO_ROOT), str(_SLICER_MOD)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ivn import frames  # noqa: E402
+from ivn import frames, planner  # noqa: E402
+from ivn.multi_implant import check_common_insertion_path  # noqa: E402
 from ivn.phi_f06_guard import has_explicit_phi_text  # noqa: E402
 from ivn.review import Artifact, ReviewGraph  # noqa: E402
 
@@ -724,7 +727,9 @@ def test_2d_mpr_slice_intersection_visibility_enabled_on_primary_and_secondary_i
     panel.refresh()
     assert panel.editor is not None and panel.editor.scene is not None
     disp = panel.editor.scene.model_node.GetDisplayNode()
-    assert disp.slice_intersection_visibility is True
+    # P3-1: Prefer non-deprecated SetVisibility2D over SetSliceIntersectionVisibility
+    assert disp.visibility_2d is True
+    assert disp.slice_intersection_visibility is False
     assert disp.slice_intersection_thickness == 2
 
     assert panel.open_multi() is True
@@ -733,13 +738,30 @@ def test_2d_mpr_slice_intersection_visibility_enabled_on_primary_and_secondary_i
     mp.fdi.select_data(46)
     mp._guard(mp._add)
     sec_disp = mp.editors[46].scene.model_node.GetDisplayNode()
-    assert sec_disp.slice_intersection_visibility is True
+    assert sec_disp.visibility_2d is True
+    assert sec_disp.slice_intersection_visibility is False
     assert sec_disp.slice_intersection_thickness == 2
 
     mp.show_drafts(False)
-    assert sec_disp.slice_intersection_visibility is False
+    assert sec_disp.visibility_2d is False
     mp.show_drafts(True)
-    assert sec_disp.slice_intersection_visibility is True
+    assert sec_disp.visibility_2d is True
+
+    # Fallback when display node exposes only SetSliceIntersectionVisibility
+    class _LegacyDisp:
+        def __init__(self) -> None:
+            self.flag = False
+            self.thick = 1
+
+        def SetSliceIntersectionVisibility(self, v: bool) -> None:
+            self.flag = bool(v)
+
+        def SetSliceIntersectionThickness(self, t: int) -> None:
+            self.thick = int(t)
+
+    legacy = _LegacyDisp()
+    edit_ui.set_mpr_projection_visible(NS(model_node=NS(GetDisplayNode=lambda: legacy)), True)
+    assert legacy.flag is True and legacy.thick == 2
 
     panel.dispose()
     assert counter.removed == counter.added
@@ -1046,11 +1068,291 @@ def test_empty_limits_stays_unknown_never_zero_and_worker_generation_counter_dro
     mp._allonx_future = disp_future
     mp._allonx_submitted_gen = disp_gen
     mp._publish_allonx()
+    assert all(v is None for v in mp.allonx_qc_bundles.values())
+    assert mp.allonx_label.text == ""
     assert counter.removed == counter.added
 
 
 # ---------------------------------------------------------------------------
-# 6. Python 3.9 AST Hygiene
+# 6. P1-1 Cross-Case Leak Prevention + P2-1 Narrow Rebind + P2-2/P2-3 Preset
+#    + P2-4 Analytic Geometry & Extended Parity + P3-4 Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_bundle(case_id: str, pathway: str = "mandible") -> Any:
+    vol = np.zeros((17, 17, 17), dtype=np.float32)
+    affine = np.eye(4, dtype=float)
+    affine[:3, 3] = (-8.0, -8.0, -8.0)
+    bone_key = "mandible" if pathway == "mandible" else "maxilla_skull"
+    return NS(
+        is_real=True,
+        case_id=case_id,
+        case_key="real_lower" if pathway == "mandible" else "real_upper",
+        site_fdi=46 if pathway == "mandible" else 16,
+        pathway=pathway,
+        volume_data=vol,
+        volume_affine_lps=affine,
+        masks={bone_key: np.ones_like(vol, dtype=bool)},
+    )
+
+
+def test_p1_1_no_cross_case_draft_leak_on_real_shell_session_case_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Case A secondary sites MUST NEVER leak into Case B on real ShellSession.load_demo_bundle()."""
+    counter = _ObserverCounter()
+    _install_fake_qt_slicer(monkeypatch, counter)
+
+    session = ShellSession(workflow_mode="demo")
+    bundle_a = _make_synthetic_bundle("CASE-A", "mandible")
+    bundle_b = _make_synthetic_bundle("CASE-B", "mandible")
+    session.load_demo_bundle(bundle_a, NS(volume_node=object()))
+    session.select_step(7)
+
+    panel = ImplantEditPanel(session, lambda: "BS. Demo", lambda: None)
+    panel.refresh()
+    assert panel.open_multi() is True
+    mp_a = panel.multi_panel
+    mp_a.kit.select_data("simulation")
+    for fdi in (46, 44, 34):
+        mp_a.fdi.select_data(fdi)
+        mp_a._guard(mp_a._add)
+    assert tuple(mp_a.editors.keys()) == (46, 44, 34)
+    assert len(session.multi_implant_drafts) == 3
+
+    # Swap to Case B on the unmodified real ShellSession (before S2-3 merges shell_logic clearing!)
+    session.load_demo_bundle(bundle_b, NS(volume_node=object()))
+    session.select_step(7)
+    panel.refresh()
+    assert panel.multi_panel is None
+    assert session.multi_implant_drafts == ()
+
+    assert panel.open_multi() is True
+    mp_b = panel.multi_panel
+    assert mp_b is not mp_a
+    assert tuple(mp_b.editors.keys()) == ()
+    assert session.multi_implant_drafts == ()
+
+    # Defense in depth: even if a brand-new ImplantEditPanel opens on Case C while stale drafts
+    # bound to Case B are still on session, Case C MUST start with 0 sites!
+    mp_b.kit.select_data("simulation")
+    mp_b.fdi.select_data(46)
+    mp_b._guard(mp_b._add)
+    assert len(session.multi_implant_drafts) == 1
+    stale_drafts_from_b = session.multi_implant_drafts
+
+    bundle_c = _make_synthetic_bundle("CASE-C", "mandible")
+    session.load_demo_bundle(bundle_c, NS(volume_node=object()))
+    session.select_step(7)
+    # Force stale attribute as if old panel never ran refresh before being replaced
+    session.multi_implant_drafts = stale_drafts_from_b
+    panel_c = ImplantEditPanel(session, lambda: "BS. Demo", lambda: None)
+    panel_c.refresh()
+    assert panel_c.open_multi() is True
+    assert tuple(panel_c.multi_panel.editors.keys()) == ()
+    assert session.multi_implant_drafts == ()
+
+    # Restoring rows explicitly bound to Case C works and rejects raw tuple poses with ValueError (P3-4)
+    with pytest.raises(ValueError, match="EditPose"):
+        panel_c.restore_multi_implant_drafts([(46, (1.0, 2.0, 3.0), "sim-kit", "sim-S")])
+    pose_c = EditPose((2.0, -1.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0, "sim-I")
+    panel_c.restore_multi_implant_drafts([(45, pose_c, "sim-kit", "sim-S")])
+    assert tuple(panel_c.multi_panel.editors.keys()) == (45,)
+
+    panel.dispose()
+    panel_c.dispose()
+    assert counter.removed == counter.added
+
+
+def test_p2_1_rebind_restricted_to_demo_step_return_and_disposes_on_reseed_or_audit_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L8 re-seed in Demo mode and Audit plan_edit rebuild MUST dispose multi_panel (no rebind)."""
+    counter = _ObserverCounter()
+    _install_fake_qt_slicer(monkeypatch, counter)
+
+    session = _synthetic_real_session("mandible")
+    panel = ImplantEditPanel(session, lambda: "BS. Demo", lambda: None)
+    panel.refresh()
+    assert panel.open_multi() is True
+    mp = panel.multi_panel
+    mp.kit.select_data("simulation")
+    mp.fdi.select_data(46)
+    mp._guard(mp._add)
+    assert len(mp.editors) == 1
+
+    # 1) L8 re-seed in Demo mode changes real_seed -> MUST dispose multi_panel cleanly
+    session.set_real_implant_seed((1.0, 1.0, 1.0), (0.0, 0.0, -1.0), 4.0, 10.0, "BS. Demo")
+    panel.refresh()
+    assert mp._disposed is True
+    assert panel.multi_panel is None
+    assert panel.multi_box.collapsed is True
+
+    # 2) Audit mode plan_edit rebuild -> MUST dispose multi_panel cleanly (no rebind)
+    session.set_workflow_mode("audit")
+    session.real_missing = lambda _step: []
+    for step_idx in range(1, 7):
+        session.gate.approve_step(step_idx, "BS. Audit")
+    session.select_step(7)
+    panel_audit = ImplantEditPanel(session, lambda: "BS. Audit", lambda: None)
+    panel_audit.refresh()
+    assert panel_audit.editor is not None and panel_audit.editor.preview_only is False
+    assert panel_audit.open_multi() is True
+    mp_audit = panel_audit.multi_panel
+    monkeypatch.setattr(multi, "local_catalog", multi.simulation_catalog)
+    mp_audit.kit.select_data("local")
+    mp_audit.fdi.select_data(46)
+    mp_audit._guard(mp_audit._add)
+    assert len(mp_audit.editors) == 1
+
+    # Drop plan_edit to force an Audit editor rebuild -> multi_panel MUST be disposed
+    session.drop_plan_edit()
+    panel_audit.refresh()
+    assert mp_audit._disposed is True
+    assert panel_audit.multi_panel is None
+
+    # Dead method same_case_context removed (P3-4)
+    assert not hasattr(MultiImplantPanel, "same_case_context")
+
+    panel.dispose()
+    panel_audit.dispose()
+    assert counter.removed == counter.added
+
+
+def test_p2_2_and_p2_3_preset_per_field_sources_and_honest_ivn_default_fallback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    preset = multi.load_multi_limits_bsr_preset()
+    assert preset["preset_source"] == "bsr_observed"
+    assert preset["evidence_tier"] == "ESTIMATED"
+    assert preset["requires_doctor_confirmation"] is True
+    vs = preset["value_sources"]
+    assert vs["sleeve"] == "bsr_observed"
+    assert vs["budget"] == "bsr_observed"
+    for ivn_key in ("surface", "angle", "correction", "canal", "sinus", "bone"):
+        assert vs[ivn_key] == "ivn_bench_v2_21"
+    assert "guide.tube_gap_g_mm" in preset["source_mapping"]["sleeve"]
+    assert "guide.offset_mm" in preset["source_mapping"]["budget"]
+
+    # Missing / corrupt preset logs warning and falls back honestly to ivn_default (zero bare pass)
+    corrupt = tmp_path / "corrupt_bsr.json"
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        fb = multi.load_multi_limits_bsr_preset(preset_path=corrupt)
+    assert fb["preset_source"] == "ivn_default"
+    assert fb["value_sources"]["sleeve"] == "ivn_default"
+    assert fb["value_sources"]["budget"] == "ivn_default"
+    assert any("JSONDecodeError" in rec.getMessage() for rec in caplog.records)
+    assert "corrupt_bsr.json" not in " ".join(rec.getMessage() for rec in caplog.records)
+
+
+def test_p2_4_analytic_auto_insertion_frame() -> None:
+    # Symmetric ±10 deg tilted axes around (0, 0, -1): exact mean z == (0, 0, -1)
+    a10 = math.radians(10.0)
+    p1 = EditPose((-10.0, 2.0, 4.0), (math.sin(a10), 0.0, -math.cos(a10)), 4.0, 10.0)
+    p2 = EditPose((10.0, 6.0, 4.0), (-math.sin(a10), 0.0, -math.cos(a10)), 4.0, 10.0)
+    f = multi.auto_insertion_frame([p1, p2])
+    frames.assert_rigid(f)
+    np.testing.assert_allclose(f[:3, 2], [0.0, 0.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(f[:3, 3], [0.0, 4.0, 4.0], atol=1e-12)
+    span_unit = np.array([20.0, 4.0, 0.0]) / math.hypot(20.0, 4.0)
+    np.testing.assert_allclose(f[:3, 0], span_unit, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.det(f[:3, :3]), 1.0, atol=1e-12)
+
+    # Opposing axes cancel to zero -> fail closed
+    opp1 = EditPose((0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+    opp2 = EditPose((10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0, 10.0)
+    with pytest.raises(PlacementEditError):
+        multi.auto_insertion_frame([opp1, opp2])
+
+    # Fewer than 2 poses -> ValueError
+    with pytest.raises(ValueError):
+        multi.auto_insertion_frame([p1])
+
+    # Span vector parallel to z -> still rigid right-handed frame
+    v1 = EditPose((0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+    v2 = EditPose((0.0, 0.0, -8.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+    fv = multi.auto_insertion_frame([v1, v2])
+    frames.assert_rigid(fv)
+    np.testing.assert_allclose(fv[:3, 2], [0.0, 0.0, -1.0], atol=1e-12)
+
+
+@pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
+@pytest.mark.parametrize("count", [2, 3, 4, 6])
+def test_p2_4_check_common_path_extended_parity_with_unmodified_core(
+    case_key: str,
+    count: int,
+) -> None:
+    bundle = _real_bundle_or_skip(case_key)
+    lower = bundle.pathway == "mandible"
+    pool = (46, 44, 42, 32, 34, 36) if lower else (16, 14, 12, 22, 24, 26)
+    fdis = pool[:count]
+    sites = _make_arch_poses(bundle, fdis)
+    cat = multi.simulation_catalog()
+    preset = multi.load_multi_limits_bsr_preset()["values"]
+    limits = planner.MultiImplantLimits(
+        "parity", preset["surface"], preset["angle"], preset["sleeve"],
+        preset["canal"], preset["sinus"], preset["bone"], preset["budget"],
+    )
+    rows = tuple(multi.Draft(fdi, pose, "sim-kit", "sim-S") for fdi, pose in sites)
+    frame = multi.auto_insertion_frame([r.pose for r in rows])
+    checked, review, kit = multi.checked_sites(rows, cat, preset["correction"])
+
+    ref = check_common_insertion_path(
+        checked,
+        catalog_review=review,
+        kit=kit,
+        insertion_pose_lps=frame,
+        min_surface_distance_mm=limits.min_surface_distance_mm,
+        max_axis_angle_deg=limits.max_axis_angle_deg,
+        min_sleeve_gap_mm=limits.min_sleeve_gap_mm,
+    )
+    ext = multi._check_common_path_extended(rows, cat, preset["correction"], frame, limits, Event())
+
+    assert ext.jaw == ref.jaw
+    np.testing.assert_allclose(ext.insertion_axis_lps, ref.insertion_axis_lps, atol=1e-12)
+    np.testing.assert_allclose(ext.deviations_deg, ref.deviations_deg, atol=1e-9)
+    assert ext.drill_depths == ref.drill_depths
+    assert ext.compatible == ref.compatible
+    assert set(ext.violations) == set(ref.violations)
+    assert ext.pairs == ref.pairs
+
+
+def test_p2_4_check_common_path_extended_n8_collision_n9_reject_and_cancel() -> None:
+    cat = multi.simulation_catalog()
+    preset = multi.load_multi_limits_bsr_preset()["values"]
+    limits = planner.MultiImplantLimits(
+        "collision", preset["surface"], preset["angle"], preset["sleeve"],
+        preset["canal"], preset["sinus"], preset["bone"], preset["budget"],
+    )
+    fdis8 = (47, 46, 44, 42, 32, 34, 36, 37)
+    # Place first 2 implants only 1.0 mm apart (guaranteed collision for D=4.0 mm)
+    xs = (-30.0, -29.0, -15.0, -5.0, 5.0, 15.0, 25.0, 35.0)
+    rows8 = tuple(
+        multi.Draft(fdi, EditPose((x, 0.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0, "sim-I"), "sim-kit", "sim-S")
+        for fdi, x in zip(fdis8, xs)
+    )
+    frame = multi.auto_insertion_frame([r.pose for r in rows8])
+    res8 = multi._check_common_path_extended(rows8, cat, preset["correction"], frame, limits, Event())
+    assert len(res8.pairs) == 28
+    assert res8.compatible is False
+    assert any("R47/R46" in v for v in res8.violations)
+
+    # n=9 rejected
+    row9 = multi.Draft(38, EditPose((45.0, 0.0, 0.0), (0.0, 0.0, -1.0), 4.0, 10.0, "sim-I"), "sim-kit", "sim-S")
+    with pytest.raises(ValueError, match="2–8"):
+        multi._check_common_path_extended(rows8 + (row9,), cat, preset["correction"], frame, limits, Event())
+
+    # Pre-cancelled event honours CancelledError immediately
+    cancelled = Event()
+    cancelled.set()
+    with pytest.raises(CancelledError):
+        multi._check_common_path_extended(rows8, cat, preset["correction"], frame, limits, cancelled)
+
+
+# ---------------------------------------------------------------------------
+# 7. Python 3.9 AST Hygiene & Zero Bare except: pass
 # ---------------------------------------------------------------------------
 
 
@@ -1063,4 +1365,9 @@ def test_python39_ast_clean_on_all_s2_1_files() -> None:
     )
     for path in targets:
         src = path.read_text(encoding="utf-8")
-        ast.parse(src, filename=str(path), feature_version=(3, 9))
+        tree = ast.parse(src, filename=str(path), feature_version=(3, 9))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                assert not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)), (
+                    f"Bare except: pass found at {path.name}:{node.lineno}"
+                )

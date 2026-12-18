@@ -6,6 +6,7 @@ from dataclasses import dataclass, fields as _dc_fields, replace
 from fractions import Fraction
 from itertools import combinations
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -45,6 +46,7 @@ from ivn.multi_implant import EXACT, CommonPathCheck, ImplantSite, check_common_
 from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for, perpendicular_basis
 
 MAX_MULTI_SITES = 8
+_LOG = logging.getLogger(__name__)
 _GUIDE_BSR_PRESET_PATH = (
     Path(__file__).resolve().parents[4]
     / "config"
@@ -271,27 +273,45 @@ def auto_insertion_frame(poses: Sequence[EditPose]) -> np.ndarray:
     return pose
 
 
-def load_multi_limits_bsr_preset() -> Dict[str, Any]:
-    """Return ESTIMATED multi-implant limit suggestions tagged ``preset_source='bsr_observed'``.
+def load_multi_limits_bsr_preset(preset_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return ESTIMATED multi-implant limit suggestions with per-field source provenance.
 
-    Reads observed tube gap and surgical guide offset from ``config/presets/guide_bsr_observed.json``
-    when available, keeping all fields visibly editable and requiring clinician confirmation.
+    Reads ``guide.tube_gap_g_mm`` (BSR GuideTubeDistance -> ``sleeve``) and ``guide.offset_mm``
+    (BSR SurgicalGuideOffset -> ``budget``) from ``config/presets/guide_bsr_observed.json`` when
+    available; the other 6 defaults come from the IVN V2-21 bench (``ivn_bench_v2_21``).
+    On missing/corrupt preset JSON, logs the exception class name (zero path echo) and falls back
+    honestly with ``preset_source='ivn_default'``.
     """
+    path = _GUIDE_BSR_PRESET_PATH if preset_path is None else Path(preset_path)
     sleeve_gap = 0.2
     budget_mm = 0.2
+    sleeve_source = "ivn_default"
+    budget_source = "ivn_default"
+    bsr_loaded = False
     try:
-        raw = json.loads(_GUIDE_BSR_PRESET_PATH.read_text(encoding="utf-8"))
-        vals = raw.get("values", {}) if isinstance(raw, dict) else {}
-        g_gap = vals.get("guide.tube_gap_g_mm", {}).get("value")
-        g_off = vals.get("guide.offset_mm", {}).get("value")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("preset_root_not_dict")
+        vals = raw.get("values")
+        if not isinstance(vals, dict):
+            raise ValueError("preset_values_not_dict")
+        g_gap = (vals.get("guide.tube_gap_g_mm") or {}).get("value")
+        g_off = (vals.get("guide.offset_mm") or {}).get("value")
         if isinstance(g_gap, (int, float)) and not isinstance(g_gap, bool) and math.isfinite(g_gap) and g_gap > 0:
             sleeve_gap = float(g_gap)
+            sleeve_source = "bsr_observed"
+            bsr_loaded = True
         if isinstance(g_off, (int, float)) and not isinstance(g_off, bool) and math.isfinite(g_off) and g_off > 0:
             budget_mm = float(g_off)
-    except Exception:
-        pass
+            budget_source = "bsr_observed"
+            bsr_loaded = True
+    except Exception as exc:
+        _LOG.warning("load_multi_limits_bsr_preset: falling back to ivn_default (%s)", type(exc).__name__)
+        sleeve_source = "ivn_default"
+        budget_source = "ivn_default"
+        bsr_loaded = False
     return {
-        "preset_source": "bsr_observed",
+        "preset_source": "bsr_observed" if bsr_loaded else "ivn_default",
         "evidence_tier": "ESTIMATED",
         "requires_doctor_confirmation": True,
         "values": {
@@ -303,6 +323,20 @@ def load_multi_limits_bsr_preset() -> Dict[str, Any]:
             "sinus": 1.0,
             "bone": 1.0,
             "budget": budget_mm,
+        },
+        "value_sources": {
+            "surface": "ivn_bench_v2_21",
+            "angle": "ivn_bench_v2_21",
+            "correction": "ivn_bench_v2_21",
+            "sleeve": sleeve_source,
+            "canal": "ivn_bench_v2_21",
+            "sinus": "ivn_bench_v2_21",
+            "bone": "ivn_bench_v2_21",
+            "budget": budget_source,
+        },
+        "source_mapping": {
+            "sleeve": "guide.tube_gap_g_mm (GuideTubeDistance)" if sleeve_source == "bsr_observed" else "ivn_default",
+            "budget": "guide.offset_mm (SurgicalGuideOffset)" if budget_source == "bsr_observed" else "ivn_default",
         },
     }
 
