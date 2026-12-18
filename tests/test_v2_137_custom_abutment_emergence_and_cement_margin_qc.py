@@ -1134,6 +1134,7 @@ def test_11_review_graph_immutability_diagnostics_contract_and_no_dup_regexes() 
         "SOFT_TISSUE_OVERCOMPRESSION",
         "MESH_TOPOLOGY_INVALID",
         "NO_GINGIVAL_SURFACE_OVERLAP",
+        "INDEXING_CLEARANCE_UNVERIFIED",
     )
     assert INDEXING_GEOMETRIES == frozenset({"internal_hex", "conical_hex", "trilobe", "non_engaging"})
     assert "re" not in abt_mod.__dict__

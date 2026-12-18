@@ -185,6 +185,22 @@ class SinusStepResult:
         return lines
 
 
+def accepted_sinus_labelmap(result: SinusStepResult | None) -> LabelMap | None:
+    """Wave20: clinician-run seeded sinus air mask (draft_ai / ESTIMATED) for the Step 7/8/9 safety gate.
+
+    Returns a fresh copy (never shares arrays with the panel result) on the CBCT voxel grid in LPS mm,
+    or ``None`` when the step has not been run. Empty or malformed masks raise ``SinusError`` so the
+    consumer (``implant_edit.clinician_sinus_for``) fails closed instead of silently skipping the gate.
+    """
+    if result is None:
+        return None
+    seg = result.segmentation
+    air = np.array(seg.air_mask, dtype=bool, copy=True)
+    if air.ndim != 3 or not air.any():
+        raise sinus.SinusError("Phân đoạn xoang rỗng hoặc sai cấu trúc.")
+    return LabelMap(air, np.array(seg.affine, dtype=float, copy=True))
+
+
 def _roi_slices(seg: sinus.SinusSegmentationResult) -> tuple[slice, slice, slice]:
     return tuple(slice(lo, hi) for lo, hi in seg.provenance["roi_voxel_bounds_kji"])
 

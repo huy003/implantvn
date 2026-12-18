@@ -73,6 +73,9 @@ RBH_MANUAL_VI = "bác sĩ đo tay xác nhận"
 DEFAULT_DEBOUNCE_MS = 350
 # Khóa ``ShellSession.real_inputs`` mà panel Bước 3 đăng ký để Bước 7 đọc ống bác sĩ vẽ (P1-1).
 CLINICIAN_CANAL_INPUT = "clinician_canal"
+# Wave20 maxilla sinus gate: Step 3 sinus panel registers the clinician-run (seeded) sinus air
+# mask provider here; ``edit_context_for_session`` attaches it as ``masks["maxillary_sinus"]``.
+CLINICIAN_SINUS_INPUT = "clinician_sinus"
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 _STATUS_VI = {PASS: "PASS (ĐẠT)", FAIL: "FAIL (KHÔNG ĐẠT)", UNKNOWN: "UNKNOWN (CHƯA XÁC ĐỊNH)"}
@@ -567,6 +570,8 @@ class EditContext:
     clinician_canal: Any = None
     clinician_canal_error: Optional[str] = None
     bl_dir_error: Optional[str] = None
+    # Wave20: nguồn xoang bác sĩ chạy ở Bước 3 đọc lỗi -> số đo xoang bắt buộc UNKNOWN (chặn duyệt).
+    clinician_sinus_error: Optional[str] = None
 
     @classmethod
     def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None,
@@ -1094,6 +1099,34 @@ def sync_clinician_canal(session: Any) -> bool:
     return updated
 
 
+def clinician_sinus_for(session: Any) -> Tuple[Optional[LabelMap], Optional[str]]:
+    """(LabelMap, None) | (None, lý do) | (None, None) khi Bước 3 chưa có phân đoạn xoang bác sĩ chạy.
+
+    Panel xoang Bước 3 đăng ký ``session.real_inputs[CLINICIAN_SINUS_INPUT]`` (callable trả ``LabelMap``
+    khoang khí xoang hoặc ``None``). Trả bản sao mới (không chia sẻ mảng với panel/bundle). Đọc lỗi, mask
+    rỗng hoặc sai cấu trúc -> lỗi (fail closed: số đo xoang bắt buộc UNKNOWN, chặn duyệt).
+    """
+    inputs = getattr(session, "real_inputs", None)
+    provider = inputs.get(CLINICIAN_SINUS_INPUT) if isinstance(inputs, dict) else None
+    if provider is None:
+        return None, None
+    try:
+        value = provider()
+    except Exception as exc:  # noqa: BLE001 - panel lỗi = không biết xoang, không để PASS
+        return None, "không đọc được phân đoạn xoang bác sĩ chạy (%s)" % type(exc).__name__
+    if value is None:
+        return None, None
+    try:
+        data = np.array(getattr(value, "data"), dtype=bool, copy=True)
+        affine = np.array(getattr(value, "affine"), dtype=float, copy=True)
+        lm = LabelMap(data, affine)
+    except (AttributeError, GeometryError, TypeError, ValueError):
+        return None, "phân đoạn xoang bác sĩ chạy không hợp lệ"
+    if not bool(lm.data.any()):
+        return None, "phân đoạn xoang bác sĩ chạy rỗng"
+    return lm, None
+
+
 def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = None) -> EditContext:
     """P1-1a: MỘT hàm dựng ``EditContext`` theo session cho Bước 7, Bước 8 và báo cáo PDF.
 
@@ -1114,6 +1147,14 @@ def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = Non
     )
     if not preview:
         ctx.clinician_canal, ctx.clinician_canal_error = clinician_canal_for(session)
+        sinus_lm, sinus_err = clinician_sinus_for(session)
+        if sinus_lm is not None:
+            # Dict MỚI: không sửa ``bundle.masks``; mask bác sĩ chạy thay mask AI (nếu có) cho số đo xoang.
+            masks = dict(ctx.masks)
+            masks["maxillary_sinus"] = sinus_lm
+            ctx.masks = masks
+            ctx.notes.append("xoang hàm trên: dùng phân đoạn xoang bác sĩ chạy ở Bước 3 (draft_ai / ESTIMATED)")
+        ctx.clinician_sinus_error = sinus_err
     return ctx
 
 
@@ -1331,6 +1372,15 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
             )
             return "Thiếu số đo chân răng kề bắt buộc (%s): không duyệt, không xuất báo cáo" % why
 
+    ctx_sinus_err = getattr(ctx, "clinician_sinus_error", None)
+    if ctx_sinus_err is not None:
+        why = (
+            ctx_sinus_err
+            if isinstance(ctx_sinus_err, str) and ctx_sinus_err.strip()
+            else "phân đoạn xoang bác sĩ chạy chưa hợp lệ"
+        )
+        return "Thiếu số đo xoang hàm trên bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
     if "maxillary_sinus" in ctx_masks:
         missing_sinus_row = next(
             (
@@ -1351,6 +1401,13 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
                 or "không tính được"
             )
             return "Thiếu số đo xoang hàm trên bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+        # Wave20 (OPUS-E2E-SAFETY-AUDIT-1 P2-1): khoảng cách xoang SAU sai số âm (nằm trong biên sai số,
+        # vd. -0.2 mm) = có thể chạm/thủng đáy xoang -> chặn, kể cả khi collision_sinus=False.
+        if float(report.metrics["clearance_sinus_effective_mm"]) < 0.0:
+            return (
+                "Khoảng cách tới đáy xoang sau sai số âm (%.3g mm): implant có thể chạm/thủng đáy xoang trong "
+                "biên sai số — không duyệt, không xuất báo cáo" % float(report.metrics["clearance_sinus_effective_mm"])
+            )
     return None
 
 
@@ -2633,6 +2690,8 @@ __all__ = [
     "axis_tilt_deg",
     "build_editor_for_session",
     "clinician_canal_for",
+    "clinician_sinus_for",
+    "CLINICIAN_SINUS_INPUT",
     "edit_context_for_session",
     "implant_bone_envelope_summary",
     "safety_report_blocker",

@@ -70,6 +70,8 @@ CUSTOM_ABUTMENT_FAILURE_REASONS: Tuple[str, ...] = (
     "SOFT_TISSUE_OVERCOMPRESSION",
     "MESH_TOPOLOGY_INVALID",
     "NO_GINGIVAL_SURFACE_OVERLAP",
+    # Wave20 P1-3: engaging indexing geometry without a caller-measured radial clearance.
+    "INDEXING_CLEARANCE_UNVERIFIED",
 )
 CUSTOM_ABUTMENT_FAILURE_REASON_SET: FrozenSet[str] = frozenset(CUSTOM_ABUTMENT_FAILURE_REASONS)
 
@@ -637,13 +639,14 @@ def _validate_abutment_spec_raw(obj: object) -> Tuple[Dict[str, object], float, 
     idx_geom = raw["indexing_geometry"]
     if type(idx_geom) is not str or idx_geom not in INDEXING_GEOMETRIES:
         raise CustomAbutmentError("indexing_geometry: INVALID_ENUM")
-    _require_exact_float(
-        raw["indexing_radial_clearance_mm"],
-        "indexing_radial_clearance_mm",
-        allow_negative=False,
-        allow_zero=True,
-        max_abs=_MAX_DIM_MM,
-    )
+    if raw["indexing_radial_clearance_mm"] is not None:
+        _require_exact_float(
+            raw["indexing_radial_clearance_mm"],
+            "indexing_radial_clearance_mm",
+            allow_negative=False,
+            allow_zero=True,
+            max_abs=_MAX_DIM_MM,
+        )
 
     m_curve = raw["margin_curve_lps"]
     if type(m_curve) is not tuple or len(m_curve) > _MAX_MARGIN_POINTS:
@@ -724,7 +727,14 @@ def _validate_thresholds_raw(obj: object) -> Dict[str, object]:
 
 @dataclass(frozen=True)
 class CustomAbutmentSpec:
-    """Explicit custom Ti-Base / hybrid abutment geometry in ``CBCT_LPS`` (mm)."""
+    """Explicit custom Ti-Base / hybrid abutment geometry in ``CBCT_LPS`` (mm).
+
+    ``indexing_radial_clearance_mm`` defaults to ``None`` (= NOT measured). Wave20 P1-3: the former
+    fabricated ``0.02`` default silently certified an unmeasured anti-rotation fit; an engaging
+    ``indexing_geometry`` (anything but ``"non_engaging"``) without a caller-measured clearance now
+    fails closed with ``INDEXING_CLEARANCE_UNVERIFIED`` (``status="UNKNOWN"`` unless another measured
+    reason already makes it ``FAIL``).
+    """
 
     site_id: str
     platform_center_lps: Tuple[float, float, float]
@@ -734,7 +744,7 @@ class CustomAbutmentSpec:
     chimney_height_mm: float
     chimney_radius_mm: float
     indexing_geometry: str = "internal_hex"
-    indexing_radial_clearance_mm: float = 0.02
+    indexing_radial_clearance_mm: Optional[float] = None
     margin_curve_lps: Tuple[Tuple[float, float, float], ...] = ()
 
     def __post_init__(self) -> None:
@@ -762,13 +772,15 @@ class CustomAbutmentSpec:
         )
         if type(self.indexing_geometry) is not str or self.indexing_geometry not in INDEXING_GEOMETRIES:
             raise CustomAbutmentError("indexing_geometry: INVALID_ENUM")
-        idx_clr = _coerce_finite_float(
-            self.indexing_radial_clearance_mm,
-            "indexing_radial_clearance_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_DIM_MM,
-        )
+        idx_clr: Optional[float] = None
+        if self.indexing_radial_clearance_mm is not None:
+            idx_clr = _coerce_finite_float(
+                self.indexing_radial_clearance_mm,
+                "indexing_radial_clearance_mm",
+                allow_negative=False,
+                allow_zero=True,
+                max_abs=_MAX_DIM_MM,
+            )
         curve = _coerce_margin_curve(self.margin_curve_lps)
         object.__setattr__(self, "site_id", sid)
         object.__setattr__(self, "platform_center_lps", plat)
@@ -891,11 +903,15 @@ def _compute_expected_verdict(
     max_soft_tissue_blanching_mm: float,
     chimney_height_mm: float,
     indexing_geometry: str,
-    indexing_radial_clearance_mm: float,
+    indexing_radial_clearance_mm: Optional[float],
     is_esthetic_zone: bool,
     th: Dict[str, object],
 ) -> Tuple[str, bool, Tuple[str, ...]]:
-    """Compute canonical closed failure reasons, passed flag, and status with scale-aware ULP boundary."""
+    """Compute canonical closed failure reasons, passed flag, and status with scale-aware ULP boundary.
+
+    ``INDEXING_CLEARANCE_UNVERIFIED`` alone -> ``UNKNOWN`` (fail closed, never ``PASS``); any measured
+    failure reason -> ``FAIL``.
+    """
     reasons: List[str] = []
     thr_sub = float(th["max_subgingival_cement_depth_mm"])  # type: ignore[arg-type]
     thr_sup = float(th["max_supragingival_margin_exposure_mm"])  # type: ignore[arg-type]
@@ -914,7 +930,9 @@ def _compute_expected_verdict(
     if max_emergence_flare_deg > thr_flare + _boundary_tol(thr_flare):
         reasons.append("EMERGENCE_FLARE_ANGLE_EXCEEDED")
     if indexing_geometry != "non_engaging":
-        if (
+        if indexing_radial_clearance_mm is None:
+            reasons.append("INDEXING_CLEARANCE_UNVERIFIED")
+        elif (
             indexing_radial_clearance_mm < thr_idx_min - _boundary_tol(thr_idx_min)
             or indexing_radial_clearance_mm > thr_idx_max + _boundary_tol(thr_idx_max)
         ):
@@ -924,7 +942,18 @@ def _compute_expected_verdict(
 
     reasons_t = tuple(reasons)
     passed = len(reasons_t) == 0
-    return ("PASS" if passed else "FAIL"), passed, reasons_t
+    if passed:
+        return "PASS", True, reasons_t
+    if reasons_t == ("INDEXING_CLEARANCE_UNVERIFIED",):
+        return "UNKNOWN", False, reasons_t
+    return "FAIL", False, reasons_t
+
+
+def _coverage_unknown_reasons(indexing_geometry: str, indexing_radial_clearance_mm: Optional[float]) -> Tuple[str, ...]:
+    """Closed reasons for the incomplete-gingival-coverage ``UNKNOWN`` state (Wave20 P1-3 aware)."""
+    if indexing_geometry != "non_engaging" and indexing_radial_clearance_mm is None:
+        return ("NO_GINGIVAL_SURFACE_OVERLAP", "INDEXING_CLEARANCE_UNVERIFIED")
+    return ("NO_GINGIVAL_SURFACE_OVERLAP",)
 
 
 @dataclass(frozen=True)
@@ -946,7 +975,7 @@ class CustomAbutmentQC:
     max_soft_tissue_blanching_mm: Optional[float]
     chimney_height_mm: float
     indexing_geometry: str
-    indexing_radial_clearance_mm: float
+    indexing_radial_clearance_mm: Optional[float]
     status: str
     passed: bool
     failure_reasons: Tuple[str, ...]
@@ -1015,15 +1044,22 @@ class CustomAbutmentQC:
         if type(idx_geom) is not str or idx_geom != spec_dict["indexing_geometry"]:
             raise CustomAbutmentError("indexing_geometry: MISMATCH_WITH_SPEC")
 
-        idx_clr = _require_exact_float(
-            raw["indexing_radial_clearance_mm"],
-            "indexing_radial_clearance_mm",
-            allow_negative=False,
-            allow_zero=True,
-            max_abs=_MAX_DIM_MM,
-        )
-        if not _float_matches(idx_clr, float(spec_dict["indexing_radial_clearance_mm"])):  # type: ignore[arg-type]
-            raise CustomAbutmentError("indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
+        spec_idx_clr = spec_dict["indexing_radial_clearance_mm"]
+        idx_clr: Optional[float]
+        if raw["indexing_radial_clearance_mm"] is None or spec_idx_clr is None:
+            if raw["indexing_radial_clearance_mm"] is not None or spec_idx_clr is not None:
+                raise CustomAbutmentError("indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
+            idx_clr = None
+        else:
+            idx_clr = _require_exact_float(
+                raw["indexing_radial_clearance_mm"],
+                "indexing_radial_clearance_mm",
+                allow_negative=False,
+                allow_zero=True,
+                max_abs=_MAX_DIM_MM,
+            )
+            if not _float_matches(idx_clr, float(spec_idx_clr)):  # type: ignore[arg-type]
+                raise CustomAbutmentError("indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
 
         try:
             reasons = _validate_closed_failure_reasons(
@@ -1055,10 +1091,10 @@ class CustomAbutmentQC:
         mean_raw = raw["mean_cement_margin_depth_mm"]
         blanch_raw = raw["max_soft_tissue_blanching_mm"]
 
-        if status == "UNKNOWN":
+        if status == "UNKNOWN" and "NO_GINGIVAL_SURFACE_OVERLAP" in reasons:
             if (
                 passed is not False
-                or reasons != ("NO_GINGIVAL_SURFACE_OVERLAP",)
+                or reasons != _coverage_unknown_reasons(idx_geom, idx_clr)
                 or cov >= 1.0 - _COVERAGE_COMPLETE_TOL
                 or sub_raw is not None
                 or sup_raw is not None
@@ -5565,7 +5601,8 @@ def evaluate_custom_abutment_qc(
     cuff_h = float(spec_dict["gingival_cuff_height_mm"])  # type: ignore[arg-type]
     chim_h = float(spec_dict["chimney_height_mm"])  # type: ignore[arg-type]
     idx_geom = str(spec_dict["indexing_geometry"])
-    idx_clr = float(spec_dict["indexing_radial_clearance_mm"])  # type: ignore[arg-type]
+    idx_clr_raw = spec_dict["indexing_radial_clearance_mm"]
+    idx_clr: Optional[float] = None if idx_clr_raw is None else float(idx_clr_raw)  # type: ignore[arg-type]
     m_curve: Tuple[Tuple[float, float, float], ...] = spec_dict["margin_curve_lps"]  # type: ignore[assignment]
     used_explicit = len(m_curve) > 0
 
@@ -5664,7 +5701,7 @@ def evaluate_custom_abutment_qc(
             indexing_radial_clearance_mm=idx_clr,
             status="UNKNOWN",
             passed=False,
-            failure_reasons=("NO_GINGIVAL_SURFACE_OVERLAP",),
+            failure_reasons=_coverage_unknown_reasons(idx_geom, idx_clr),
         )
 
     # Fail closed explicitly whenever steep-wall or near-platform flare conditioning error makes an active threshold comparison indeterminate.

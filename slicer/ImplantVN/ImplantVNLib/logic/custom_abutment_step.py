@@ -362,7 +362,7 @@ def _independent_verdict(
     blanch: float,
     chim_h: float,
     idx_geom: str,
-    idx_clr: float,
+    idx_clr: Optional[float],
     is_esthetic: bool,
     th: Dict[str, float],
 ) -> Tuple[str, bool, Tuple[str, ...]]:
@@ -378,7 +378,10 @@ def _independent_verdict(
     if flare_deg > th["max_emergence_flare_angle_deg"] + _btol(th["max_emergence_flare_angle_deg"]):
         reasons.append("EMERGENCE_FLARE_ANGLE_EXCEEDED")
     if idx_geom != "non_engaging":
-        if (
+        if idx_clr is None:
+            # Wave20 P1-3: unmeasured anti-rotation fit is never certified.
+            reasons.append("INDEXING_CLEARANCE_UNVERIFIED")
+        elif (
             idx_clr < th["min_indexing_clearance_mm"] - _btol(th["min_indexing_clearance_mm"])
             or idx_clr > th["max_indexing_clearance_mm"] + _btol(th["max_indexing_clearance_mm"])
         ):
@@ -388,7 +391,17 @@ def _independent_verdict(
 
     reasons_t = tuple(reasons)
     passed = len(reasons_t) == 0
-    return ("PASS" if passed else "FAIL"), passed, reasons_t
+    if passed:
+        return "PASS", True, reasons_t
+    if reasons_t == ("INDEXING_CLEARANCE_UNVERIFIED",):
+        return "UNKNOWN", False, reasons_t
+    return "FAIL", False, reasons_t
+
+
+def _independent_coverage_unknown_reasons(idx_geom: str, idx_clr: Optional[float]) -> Tuple[str, ...]:
+    if idx_geom != "non_engaging" and idx_clr is None:
+        return ("NO_GINGIVAL_SURFACE_OVERLAP", "INDEXING_CLEARANCE_UNVERIFIED")
+    return ("NO_GINGIVAL_SURFACE_OVERLAP",)
 
 
 def _verify_and_serialize_site_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
@@ -454,13 +467,15 @@ def _verify_and_serialize_site_qc(qc: object, idx: int) -> Tuple[Dict[str, Any],
     spec_idx_geom = raw_spec["indexing_geometry"]
     if type(spec_idx_geom) is not str or spec_idx_geom not in _ALLOWED_INDEXING:
         raise CustomAbutmentStepError(f"{prefix}.indexing_geometry: INVALID_ENUM")
-    spec_idx_clr = _req_float(
-        raw_spec["indexing_radial_clearance_mm"],
-        f"{prefix}.indexing_radial_clearance_mm",
-        allow_negative=False,
-        allow_zero=True,
-        max_abs=_MAX_DIM_MM,
-    )
+    spec_idx_clr: Optional[float] = None
+    if raw_spec["indexing_radial_clearance_mm"] is not None:
+        spec_idx_clr = _req_float(
+            raw_spec["indexing_radial_clearance_mm"],
+            f"{prefix}.indexing_radial_clearance_mm",
+            allow_negative=False,
+            allow_zero=True,
+            max_abs=_MAX_DIM_MM,
+        )
 
     m_curve = raw_spec["margin_curve_lps"]
     if type(m_curve) is not tuple or len(m_curve) > _MAX_MARGIN_POINTS or (0 < len(m_curve) < 3):
@@ -600,15 +615,21 @@ def _verify_and_serialize_site_qc(qc: object, idx: int) -> Tuple[Dict[str, Any],
     if type(idx_geom) is not str or idx_geom != spec_idx_geom:
         raise CustomAbutmentStepError(f"{prefix}.indexing_geometry: MISMATCH_WITH_SPEC")
 
-    idx_clr = _req_float(
-        raw_qc["indexing_radial_clearance_mm"],
-        f"{prefix}.indexing_radial_clearance_mm",
-        allow_negative=False,
-        allow_zero=True,
-        max_abs=_MAX_DIM_MM,
-    )
-    if not _fmatch(idx_clr, spec_idx_clr):
-        raise CustomAbutmentStepError(f"{prefix}.indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
+    idx_clr: Optional[float]
+    if raw_qc["indexing_radial_clearance_mm"] is None or spec_idx_clr is None:
+        if raw_qc["indexing_radial_clearance_mm"] is not None or spec_idx_clr is not None:
+            raise CustomAbutmentStepError(f"{prefix}.indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
+        idx_clr = None
+    else:
+        idx_clr = _req_float(
+            raw_qc["indexing_radial_clearance_mm"],
+            f"{prefix}.indexing_radial_clearance_mm",
+            allow_negative=False,
+            allow_zero=True,
+            max_abs=_MAX_DIM_MM,
+        )
+        if not _fmatch(idx_clr, spec_idx_clr):
+            raise CustomAbutmentStepError(f"{prefix}.indexing_radial_clearance_mm: MISMATCH_WITH_SPEC")
 
     try:
         reasons = _validate_closed_failure_reasons(
@@ -634,10 +655,10 @@ def _verify_and_serialize_site_qc(qc: object, idx: int) -> Tuple[Dict[str, Any],
     mean_out: Optional[float]
     blanch_out: Optional[float]
 
-    if status == "UNKNOWN":
+    if status == "UNKNOWN" and "NO_GINGIVAL_SURFACE_OVERLAP" in reasons:
         if (
             passed is not False
-            or reasons != ("NO_GINGIVAL_SURFACE_OVERLAP",)
+            or reasons != _independent_coverage_unknown_reasons(idx_geom, idx_clr)
             or cov >= 1.0 - _COVERAGE_COMPLETE_TOL
             or sub_raw is not None
             or sup_raw is not None

@@ -347,6 +347,8 @@ def _independent_recompute(
     stack_h: float,
     seating_gap: float,
     th_clean: Dict[str, Any],
+    platform_axes: Optional[List[Tuple[float, float, float]]] = None,
+    platform_radii: Optional[List[float]] = None,
 ) -> Dict[str, Any]:
     """Independent analytical recomputation immune to monkeypatching of ivn.stackable_guide_qc."""
     plane_pt: Tuple[float, float, float] = rp_clean["plane_point_lps"]
@@ -589,6 +591,7 @@ def _independent_recompute(
                             ):
                                 improper_ref = True
 
+    # Wave20 SG-1: tilted platform rim clearance (plane_pt - c).n - r * |a x n| when supplied.
     plat_clearances: List[float] = []
     for idx, plat in enumerate(platforms_clean):
         dx = plane_pt[0] - plat[0]
@@ -596,7 +599,14 @@ def _independent_recompute(
         dz = plane_pt[2] - plat[2]
         if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
             raise StackableGuideStepError(f"implant_platforms_lps[{idx}]: CLEARANCE_OVERFLOW")
-        plat_clearances.append(_clean_zero(_dot3((dx, dy, dz), n_occ)))
+        clr = _dot3((dx, dy, dz), n_occ)
+        if platform_axes is not None and platform_radii is not None:
+            a_hat = _safe_unit3(platform_axes[idx], f"implant_platform_axes_lps[{idx}]")
+            sin_tilt = min(1.0, math.hypot(*_cross3(a_hat, n_occ)))
+            clr = clr - platform_radii[idx] * sin_tilt
+            if not math.isfinite(clr):
+                raise StackableGuideStepError(f"implant_platforms_lps[{idx}]: RIM_CLEARANCE_OVERFLOW")
+        plat_clearances.append(_clean_zero(clr))
 
     min_clr = _clean_zero(min(plat_clearances))
     min_conv = _clean_zero(target_space + min_clr)
@@ -802,6 +812,36 @@ def stackable_guide_assembly_diagnostics(
         _req_vec3(pt, f"implant_platforms_lps[{idx}]") for idx, pt in enumerate(raw_platforms)
     ]
 
+    # Wave20 SG-1: optional per-platform rim model — both or neither, length-matched, independent check.
+    raw_axes = raw_qc["implant_platform_axes_lps"]
+    raw_radii = raw_qc["implant_platform_radii_mm"]
+    axes_clean: Optional[List[Tuple[float, float, float]]] = None
+    radii_clean: Optional[List[float]] = None
+    if (raw_axes is None) is not (raw_radii is None):
+        raise StackableGuideStepError("implant_platform_rims: AXES_AND_RADII_MUST_BE_SUPPLIED_TOGETHER")
+    if raw_axes is not None:
+        if (
+            type(raw_axes) is not tuple
+            or type(raw_radii) is not tuple
+            or len(raw_axes) != len(platforms_clean)
+            or len(raw_radii) != len(platforms_clean)
+        ):
+            raise StackableGuideStepError("implant_platform_rims: LENGTH_MISMATCH_WITH_PLATFORMS")
+        axes_clean = []
+        for idx, ax in enumerate(raw_axes):
+            ax_c = _req_vec3(ax, f"implant_platform_axes_lps[{idx}]")
+            _safe_unit3(ax_c, f"implant_platform_axes_lps[{idx}]")
+            axes_clean.append(ax_c)
+        radii_clean = []
+        for idx, rv in enumerate(raw_radii):
+            rf = _req_float(rv, f"implant_platform_radii_mm[{idx}]")
+            if rf < 0.0:
+                raise StackableGuideStepError(f"implant_platform_radii_mm[{idx}]: MUST_BE_FINITE_NON_NEGATIVE")
+            radii_clean.append(rf)
+    rim_checked = _req_bool(raw_qc["platform_rim_clearance_checked"], "platform_rim_clearance_checked")
+    if rim_checked is not (axes_clean is not None):
+        raise StackableGuideStepError("platform_rim_clearance_checked: MISMATCH_RECOMPUTED")
+
     stack_h = _req_float(raw_qc["total_stack_height_mm"], "total_stack_height_mm")
     if stack_h <= 0.0:
         raise StackableGuideStepError("total_stack_height_mm: MUST_BE_POSITIVE")
@@ -842,7 +882,9 @@ def stackable_guide_assembly_diagnostics(
         raise StackableGuideStepError(str(exc)) from None
 
     # Full independent analytical verification (immune to validate monkeypatching)
-    exp = _independent_recompute(anchors_clean, rp_clean, platforms_clean, stack_h, seating_gap, th_clean)
+    exp = _independent_recompute(
+        anchors_clean, rp_clean, platforms_clean, stack_h, seating_gap, th_clean, axes_clean, radii_clean
+    )
 
     n_anchors = _req_int(raw_qc["n_anchors"], "n_anchors")
     n_platforms = _req_int(raw_qc["n_implant_platforms"], "n_implant_platforms")
@@ -969,6 +1011,9 @@ def stackable_guide_assembly_diagnostics(
         "anchors": anchors_out,
         "per_anchor_position_mismatch_mm": per_anc_out,
         "per_platform_reduction_clearance_mm": per_plat_out,
+        "platform_rim_clearance_checked": rim_checked,
+        "implant_platform_axes_lps": None if axes_clean is None else [list(a) for a in axes_clean],
+        "implant_platform_radii_mm": radii_clean,
         "evidence_tier": "ESTIMATED",
         "review_mode": "draft_ai",
         "requires_doctor_confirmation": True,

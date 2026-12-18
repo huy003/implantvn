@@ -51,6 +51,10 @@ class SinusPanel:
         self.graft_result: sinus_step.RidgeGraft | None = None
         self._scene = slicer.mrmlScene
         self.result: sinus_step.SinusStepResult | None = None
+        # Wave20: last clinician-run sinus air mask + the seed/volume it was computed from. Survives
+        # implant-pose changes and leaving Step 3 (the air mask is pose-independent) so Step 7/8/9
+        # safety gates keep measuring the sinus; cleared on volume/scene change and dispose.
+        self._accepted_sinus: tuple[LabelMap, tuple[float, float, float], Any] | None = None
 
         self.widget = qt.QGroupBox("Vùng xoang hàm và chiều cao xương (RBH)")
         form = qt.QFormLayout(self.widget)
@@ -236,7 +240,25 @@ class SinusPanel:
         for field, value in zip((*self._roi, self._air, self._bone, self._budget), defaults):
             field.setText(f"{value:g}")
 
+    def clinician_sinus_mask(self) -> LabelMap | None:
+        """Provider for ``session.real_inputs[CLINICIAN_SINUS_INPUT]`` (see ``implant_edit``).
+
+        ``None`` = no clinician-run sinus segmentation for the current volume. Raises (-> fail closed
+        downstream) when the seed was moved/removed after the segmentation was run.
+        """
+        acc = getattr(self, "_accepted_sinus", None)
+        if acc is None or getattr(self, "_disposed", False):
+            return None
+        mask, seed, volume = acc
+        if self._get_volume() is not volume:
+            return None
+        current = sinus_step.point_node_to_lps(self._points.get("seed"))
+        if current is None or tuple(float(c) for c in current) != seed:
+            raise SinusError("Hạt giống xoang đã đổi sau khi phân đoạn: chạy lại phân đoạn xoang ở Bước 3.")
+        return mask
+
     def _on_scene_close(self, *_args: Any) -> None:
+        self._accepted_sinus = None
         self._detach()
         self._points.clear()
         self._volume = self._implant_key = None
@@ -272,6 +294,7 @@ class SinusPanel:
             self._detach()
             self._invalidate()
         if volume_changed:
+            self._accepted_sinus = None
             self._clear_points()
             self._reset_fields()
         elif not active:
@@ -307,6 +330,7 @@ class SinusPanel:
     def dispose(self) -> None:
         """Detach scene observers and remove the panel’s own MRML nodes."""
         self._disposed = True
+        self._accepted_sinus = None
         self._detach()
         self._clear_points()
         self._invalidate()
@@ -388,6 +412,11 @@ class SinusPanel:
                 self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
                 self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
             self.result = result
+            self._accepted_sinus = (
+                sinus_step.accepted_sinus_labelmap(result),
+                tuple(float(c) for c in seed),
+                self._volume,
+            )
             axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
             self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
         except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
@@ -468,5 +497,14 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
             and (not callable(step_avail) or step_avail(3) is True)
         )
 
-    return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
-                              is_active=_is_active)
+    panel = attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
+                               is_active=_is_active)
+    # Wave20: Step 7/8/9 + export safety gates read the clinician-run sinus mask via the session registry
+    # (mirrors CLINICIAN_CANAL_INPUT). Only a real panel exposes the provider.
+    inputs = getattr(session, "real_inputs", None)
+    provider = getattr(panel, "clinician_sinus_mask", None)
+    if isinstance(inputs, dict) and callable(provider):
+        from ..logic.implant_edit import CLINICIAN_SINUS_INPUT
+
+        inputs[CLINICIAN_SINUS_INPUT] = provider
+    return panel
