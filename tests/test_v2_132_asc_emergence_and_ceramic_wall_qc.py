@@ -2990,3 +2990,39 @@ def test_44_compound_cervical_and_occlusal_fossa_crest(asc_pose, profile, kwargs
         qc = _posed_qc(asc_pose, profile, platform_y=platform_y, thresholds=thresholds,
                        pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5, is_esthetic_zone=True)
         assert qc.facial_incisal_margin_mm == pytest.approx(expected, abs=1e-11, rel=0), platform_y
+
+
+# AUDIT_V2132R8 — multi-ripple S-curve (P1-1), occlusal-fossa teleport + SE(3) cliffs (P1-2)
+_R8_DEFAULT = dict(min_ceramic_wall_thickness_mm=0.8, min_facial_margin_from_incisal_mm=2.0, max_exit_facial_cos=0.1)
+_R8_CLIFFS = [
+    pytest.param([(-4, 0.), (4, 0.), (4, 1.2), (2, 1.2), (1.8, 5.6), (-4, 5.6)], -0.5, 3.5, id="ADV4a-quarter-crown-w"),
+    pytest.param([(-3.5, 0.), (3.5, 0.), (3.5, 5.0), (3.2, 4.95), (3.195, 5.6), (-3.5, 5.6)], 0.9, 3.5, id="ADV4b-half-height"),
+    pytest.param([(-3.5, 0.), (3.8, 0.), (3.8, 2.6), (3.5, 2.6), (2.4, 5.2), (-3.5, 5.2)], 0.9, 3.5, id="ADV4c-midheight"),
+    pytest.param([(-3.5, 0.), (3.5, 0.), (3.5, 5.0), (3.25, 4.95), (3.0, 5.0 + 0.5 * math.tan(math.radians(63.0))),
+                  (-3.5, 6.0)], 0.8, 3.5, id="ADV4d-chord-63deg"),
+]
+
+
+def _r8_margin(pose, profile, platform_y, half_x):
+    return _posed_qc(pose, profile, platform_y=platform_y, half_x=half_x, thresholds=_default_thresholds(**_R8_DEFAULT),
+                     pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.5,
+                     is_esthetic_zone=True).facial_incisal_margin_mm
+
+
+def test_45_three_ripple_cervical_s_curve_climbs_to_primary_wall(asc_pose) -> None:
+    profile = [(-3.5, 0.), (4.0, 0.), (4.0, 1.00), (3.85, 1.02), (3.75, 1.10), (3.65, 1.12), (3.55, 1.25),
+               (3.48, 1.25), (3.45, 5.50), (-3.5, 5.50)]
+    for platform_y, expected in ((1.35, 1.6), (1.15, 1.8)):
+        assert _r8_margin(asc_pose, profile, platform_y, 3.5) == pytest.approx(expected, abs=1e-11, rel=0)
+
+
+def test_46_wide_occlusal_fossa_never_teleports_to_palatal_cusp(asc_pose) -> None:
+    molar = [(-5.4, 0.), (5.4, 0.), (5.4, 2.65), (2.75, 2.55), (-2.0, 8.05), (-5.4, 8.05)]
+    for platform_y, expected in ((4.08, 0.82), (3.6, 1.3), (0.5, 4.4), (-1.5, 6.4)):
+        assert _r8_margin(asc_pose, molar, platform_y, 4.5) == pytest.approx(expected, abs=1e-11, rel=0), platform_y
+
+
+@pytest.mark.parametrize("profile, platform_y, half_x", _R8_CLIFFS)
+def test_47_step_gate_boundaries_have_no_se3_cliff(asc_pose, profile, platform_y, half_x) -> None:
+    reference = _r8_margin((np.eye(3), np.zeros(3)), profile, platform_y, half_x)
+    assert _r8_margin(asc_pose, profile, platform_y, half_x) == pytest.approx(reference, abs=1e-11, rel=0)
