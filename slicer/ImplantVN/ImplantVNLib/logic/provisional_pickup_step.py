@@ -565,6 +565,12 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
         grooves = _exact_int(cd["retention_groove_count"], f"{prefix}.cylinders[{c_idx}].retention_groove_count")
         lab_raw = _exact_vec3(cd["labial_dir_lps"], f"{prefix}.cylinders[{c_idx}].labial_dir_lps", max_abs=None)
         u_lab = _unit_vec3(lab_raw, f"{prefix}.cylinders[{c_idx}].labial_dir_lps")
+        base_off = _exact_float(
+            cd["base_buccolingual_offset_mm"],
+            f"{prefix}.cylinders[{c_idx}].base_buccolingual_offset_mm",
+            allow_negative=False,
+            allow_zero=True,
+        )
 
         u_lab_perp = _orthogonalize_labial_unit(
             lab_raw,
@@ -583,7 +589,7 @@ def _verify_and_serialize_qc(qc: object, idx: int) -> Tuple[Dict[str, Any], List
         cx_ao = _cross3(u_axis, u_occ)
         sin_tilt = math.hypot(cx_ao[0], cx_ao[1], cx_ao[2])
         opp_clr = min(-_dot3(delta_top, u_occ), -_dot3(delta_base, u_occ)) - rad * sin_tilt
-        acrylic_wall = half_width - rad - ht * abs(_dot3(u_axis, u_lab_perp))
+        acrylic_wall = half_width - base_off - rad - ht * abs(_dot3(u_axis, u_lab_perp))
 
         lab_cos = _dot3(u_axis, u_lab_perp)
         if lab_cos > 1.0:

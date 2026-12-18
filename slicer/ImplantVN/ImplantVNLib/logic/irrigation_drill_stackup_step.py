@@ -396,6 +396,12 @@ def _verify_single_qc(
         slen = _bound_scaled_norm3(svec)
         if slen < _MIN_SLEEVE_LEN_MM:
             raise IrrigationDrillStackupStepError(f"{label}.vent_spec: degenerate sleeve length")
+        # Independent physical bound: the remaining collar wall cannot exceed
+        # max(radial wall, sleeve length) (+1e-9 mm), even if validate() is patched.
+        if v_dict["sleeve_wall_remaining_mm"] > max(r_out - r_in, slen) + 1.0e-9:
+            raise IrrigationDrillStackupStepError(
+                f"{label}.vent_spec.sleeve_wall_remaining_mm exceeds the physical sleeve/collar wall"
+            )
         udir = _bound_scaled_unit_vec3(svec, "sleeve_axis")
         crest_delta = _bound_sub3(p_crest, p_api)
         if _bound_radial_distance(crest_delta, udir) > 1.0e-9:

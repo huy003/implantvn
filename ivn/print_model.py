@@ -660,7 +660,10 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed, *, _bedges=None
     local = frames.apply(rot_inv, v - frame[:3, 3])
     s = min(wall / 3., max(base, wall / 6.), 0.5)
     extents = np.ptp(local, axis=0) + [0., 0., base]
-    if min(extents) <= 2 * wall:
+    # Scale-aware slack: a flat slab must be rejected here with the same
+    # message at identity and after an SE(3) transform of ~1000 mm.
+    tol = 1e-9 * max(1.0, float(np.linalg.norm(frame[:3, 3])), float(np.max(extents)))
+    if min(extents) <= 2.0 * wall + tol:
         raise MeshError("Không đủ chỗ cho hai thành và khoang rỗng")
     outer, origin, shape = _envelope(local, f, base, s)
     grid = mesh_offset.signed_distance_grid(
