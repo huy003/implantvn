@@ -454,3 +454,1388 @@ __all__ = [
     "PassiveFitStepError",
     "multi_unit_passive_fit_diagnostics",
 ]
+
+
+# =============================================================================
+# Wave 26 Slice 1 (#206 ADAPTER-PASSIVE-FIT-QC): Chairside Preset & Multi-Implant Adapter
+# =============================================================================
+
+from collections.abc import Iterable as _a206_Iterable
+from collections.abc import Mapping as _a206_Mapping
+from collections.abc import Sequence as _a206_Sequence
+import os as _a206_os
+from pathlib import Path as _a206_Path
+import stat as _a206_stat
+import sys as _a206_sys
+from typing import FrozenSet as _a206_FrozenSet
+from typing import Union as _a206_Union
+import unicodedata as _a206_unicodedata
+
+from ivn.phi_f06_guard import (
+    PhiF06GuardError as _a206_PhiF06GuardError,
+    validate_clean_identifier as _a206_VALIDATE_CLEAN_ID,
+)
+
+# Bind immutable module-load references for the #206 adapter block (X-2, X-3, 206-2).
+_a206_JSON_LOADS = json.loads
+_a206_JSON_DECODE_ERROR = json.JSONDecodeError
+_a206_PassiveFitQCError = _pqc.PassiveFitQCError
+_a206_DIAGNOSTICS_FN = multi_unit_passive_fit_diagnostics
+_a206_DASH_MAP = _pqc._DASH_MAP
+_a206_NORMALIZE = _a206_unicodedata.normalize
+_a206_ISFINITE = math.isfinite
+_a206_ISCLOSE = math.isclose
+_a206_COPYSIGN = math.copysign
+_a206_HYPOT = math.hypot
+_a206_ALLOWED_UPSTREAM_REASONS: _a206_FrozenSet[str] = _pqc._PASSIVE_FIT_FAILURE_REASON_SET
+_a206_COORD_MAX_MM: float = float(_pqc.COORD_MAX_MM)
+_a206_CHANNEL_RADIUS_MIN_MM: float = float(_pqc.CHANNEL_RADIUS_MIN_MM)
+_a206_CHANNEL_RADIUS_MAX_MM: float = float(_pqc.CHANNEL_RADIUS_MAX_MM)
+_a206_COINCIDENT_TOL_MM: float = float(_pqc.COINCIDENT_PLATFORM_TOL_MM)
+_a206_MAX_ALLOWED_MUA_ANGLES: int = int(_pqc.MAX_ALLOWED_MUA_ANGLES)
+_a206_INSUFFICIENT_SITES_REASON: str = str(_pqc.FAIL_REASON_INSUFFICIENT_SITES)
+
+DEFAULT_PASSIVE_FIT_QC_PRESET: _a206_Path = (
+    _a206_Path(__file__).resolve().parents[4] / "config" / "presets" / "passive_fit_qc_ivn.json"
+)
+_a206_MAX_PRESET_BYTES: int = 65536
+_a206_MAX_DISCLAIMER_CHARS: int = 1024
+_a206_ALLOWED_PRESET_SOURCES: _a206_FrozenSet[str] = frozenset({"ivn_estimated_no_bsr_formula"})
+_a206_PRESET_TOP_KEYS: _a206_FrozenSet[str] = frozenset(
+    {
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+        "disclaimer_vi",
+        "assumptions",
+        "parameters",
+    }
+)
+_a206_PRESET_ASSUMPTIONS_KEYS: _a206_FrozenSet[str] = frozenset(
+    {
+        "allowed_mua_angles_deg",
+        "screw_channel_radius_mm",
+        "default_optimize_mua_angles",
+    }
+)
+_a206_MANDIBLE_FDI_SEQ: Tuple[int, ...] = (
+    48, 47, 46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36, 37, 38
+)
+_a206_MAXILLA_FDI_SEQ: Tuple[int, ...] = (
+    18, 17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27, 28
+)
+_a206_MANDIBLE_FDI_ORDER: Dict[int, int] = {
+    fdi: idx for idx, fdi in enumerate(_a206_MANDIBLE_FDI_SEQ)
+}
+_a206_MAXILLA_FDI_ORDER: Dict[int, int] = {
+    fdi: idx for idx, fdi in enumerate(_a206_MAXILLA_FDI_SEQ)
+}
+_a206_ALLOWED_SCALAR_TYPE_NAMES: _a206_FrozenSet[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
+)
+_a206_WINDOWS_SYMLINK_REPARSE_TAGS: _a206_FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_a206_MIN_DIRECTION_NORM: float = 1e-12
+_a206_MIN_ROTATION_PERP_NORM: float = 1e-7
+_a206_MIN_ADAPTER_IMPLANTS: int = 1
+_a206_MAX_ADAPTER_IMPLANTS: int = 16
+_a206_ANGLED_MUA_UNCONFIRMED_REASON: str = "ANGLED_MUA_HEX_INDEX_UNCONFIRMED"
+_a206_ALLOWED_ORDERING_MODES: _a206_FrozenSet[str] = frozenset(
+    {"canonical_fdi_arch", "caller_sequence"}
+)
+_a206_DRAW_PATH_CONVENTION: str = "apical_to_coronal_lps"
+_a206_MISSING_SENTINEL: object = object()
+
+_a206_UNKNOWN_PASSIVE_FIT_QC_STATUS: str = (
+    "QC trục lắp thụ động và bù góc MUA (hình học): UNKNOWN (QC_UNAVAILABLE) · "
+    "ESTIMATED · draft_ai · cần bác sĩ xác nhận"
+)
+
+__all__.extend(
+    [
+        "DEFAULT_PASSIVE_FIT_QC_PRESET",
+        "PassiveFitQCPreset",
+        "load_passive_fit_qc_preset",
+        "evaluate_multi_implant_passive_fit_qc",
+        "format_passive_fit_qc_status",
+    ]
+)
+
+
+class PassiveFitQCPreset:
+    """Validated immutable chairside preset for Multi-Unit Passive-Fit & MUA Divergence QC."""
+
+    __slots__ = (
+        "schema_version",
+        "preset_id",
+        "preset_source",
+        "thresholds",
+        "allowed_mua_angles_deg",
+        "screw_channel_radius_mm",
+        "default_optimize_mua_angles",
+        "disclaimer_vi",
+        "frame",
+        "units",
+        "evidence_tier",
+        "review_mode",
+        "requires_doctor_confirmation",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        preset_id: str,
+        preset_source: str,
+        thresholds: _pqc.PassiveFitThresholds,
+        allowed_mua_angles_deg: Tuple[float, ...],
+        screw_channel_radius_mm: float,
+        default_optimize_mua_angles: bool,
+        disclaimer_vi: str,
+        frame: str = "CBCT_LPS",
+        units: str = "mm",
+        evidence_tier: str = "ESTIMATED",
+        review_mode: str = "draft_ai",
+        requires_doctor_confirmation: bool = True,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "preset_id", preset_id)
+        object.__setattr__(self, "preset_source", preset_source)
+        object.__setattr__(self, "thresholds", thresholds)
+        object.__setattr__(self, "allowed_mua_angles_deg", allowed_mua_angles_deg)
+        object.__setattr__(self, "screw_channel_radius_mm", screw_channel_radius_mm)
+        object.__setattr__(self, "default_optimize_mua_angles", default_optimize_mua_angles)
+        object.__setattr__(self, "disclaimer_vi", disclaimer_vi)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "evidence_tier", evidence_tier)
+        object.__setattr__(self, "review_mode", review_mode)
+        object.__setattr__(self, "requires_doctor_confirmation", requires_doctor_confirmation)
+
+    def __setattr__(self, _name: str, _value: Any) -> None:
+        raise AttributeError("PassiveFitQCPreset is immutable")
+
+    def __delattr__(self, _name: str) -> None:
+        raise AttributeError("PassiveFitQCPreset is immutable")
+
+    def _a206_as_tuple(self) -> Tuple[Any, ...]:
+        return (
+            self.schema_version,
+            self.preset_id,
+            self.preset_source,
+            self.thresholds,
+            self.allowed_mua_angles_deg,
+            self.screw_channel_radius_mm,
+            self.default_optimize_mua_angles,
+            self.disclaimer_vi,
+            self.frame,
+            self.units,
+            self.evidence_tier,
+            self.review_mode,
+            self.requires_doctor_confirmation,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return self._a206_as_tuple() == other._a206_as_tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._a206_as_tuple())
+
+    def __repr__(self) -> str:
+        fields = ", ".join(
+            f"{name}={getattr(self, name)!r}" for name in self.__slots__
+        )
+        return f"PassiveFitQCPreset({fields})"
+
+
+def _a206_clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _a206_canonical_dup_key(text: str) -> str:
+    return _a206_NORMALIZE("NFKC", _a206_NORMALIZE("NFC", text)).translate(_a206_DASH_MAP).casefold()
+
+
+def _a206_is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _a206_is_valid_preset_token(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    n = len(value)
+    if n < 1 or n > 64:
+        return False
+    if not _a206_is_ascii_alnum(value[0]):
+        return False
+    for ch in value[1:]:
+        if not (_a206_is_ascii_alnum(ch) or ch in ("_", ".", "-")):
+            return False
+    return True
+
+
+def _a206_reject_non_finite_preset_constant(_token: str) -> Any:
+    raise PassiveFitStepError("passive_fit_qc_preset: NON_FINITE_JSON_CONSTANT")
+
+
+def _a206_reject_duplicate_preset_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise PassiveFitStepError("passive_fit_qc_preset: DUPLICATE_JSON_KEY")
+        out[key] = val
+    return out
+
+
+def _a206_preset_exact_float(
+    value: object,
+    *,
+    allow_zero: bool,
+    min_value: float = 0.0,
+    max_value: float,
+    strict_upper: bool = False,
+) -> float:
+    """Validate built-in int/float (rejecting bool/subclasses/NaN/Inf/-0.0) with static error."""
+    if type(value) not in (int, float):
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_NUMERIC_PARAMETER")
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise PassiveFitStepError("passive_fit_qc_preset: NUMERIC_OVERFLOW") from None
+    if not _a206_ISFINITE(fv):
+        raise PassiveFitStepError("passive_fit_qc_preset: NON_FINITE_PARAMETER")
+    if fv == 0.0 and _a206_COPYSIGN(1.0, fv) < 0.0:
+        raise PassiveFitStepError("passive_fit_qc_preset: NEGATIVE_ZERO_REJECTED")
+    if strict_upper:
+        if fv >= max_value:
+            raise PassiveFitStepError("passive_fit_qc_preset: PARAMETER_OUT_OF_RANGE")
+    else:
+        if fv > max_value:
+            raise PassiveFitStepError("passive_fit_qc_preset: PARAMETER_OUT_OF_RANGE")
+    if allow_zero:
+        if fv < min_value:
+            raise PassiveFitStepError("passive_fit_qc_preset: PARAMETER_BELOW_MIN")
+    else:
+        if fv <= 0.0 or fv < min_value:
+            raise PassiveFitStepError("passive_fit_qc_preset: NON_POSITIVE_OR_BELOW_MIN")
+    return _a206_clean_zero(fv)
+
+
+def _a206_validate_preset_disclaimer(value: object) -> str:
+    if type(value) is not str or not value or not value.strip() or value != value.strip():
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_DISCLAIMER")
+    if len(value) > _a206_MAX_DISCLAIMER_CHARS:
+        raise PassiveFitStepError("passive_fit_qc_preset: DISCLAIMER_TOO_LONG")
+    if "/" in value or "\\" in value or "\u00b5" in value or "\u03bc" in value:
+        raise PassiveFitStepError("passive_fit_qc_preset: DISCLAIMER_POLICY_REJECTED")
+    try:
+        return _a206_VALIDATE_CLEAN_ID(
+            value,
+            field_name="disclaimer_vi",
+            ascii_only=False,
+            max_len=_a206_MAX_DISCLAIMER_CHARS,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a206_PhiF06GuardError:
+        raise PassiveFitStepError("passive_fit_qc_preset: DISCLAIMER_POLICY_REJECTED") from None
+
+
+def _a206_is_macos_root_alias(path: _a206_Path) -> bool:
+    return (
+        _a206_sys.platform == "darwin"
+        and path.is_absolute()
+        and str(path) in ("/var", "/tmp", "/etc")
+    )
+
+
+def _a206_assert_not_symlink_or_junction(cur: _a206_Path) -> None:
+    if _a206_is_macos_root_alias(cur):
+        return
+    try:
+        if cur.is_symlink():
+            raise PassiveFitStepError("passive_fit_qc_preset: SYMLINK_PATH_REJECTED")
+        is_junction = getattr(_a206_os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(cur):
+            raise PassiveFitStepError("passive_fit_qc_preset: SYMLINK_PATH_REJECTED")
+        lst = _a206_os.lstat(cur)
+    except PassiveFitStepError:
+        raise
+    except OSError:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a206_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a206_WINDOWS_SYMLINK_REPARSE_TAGS
+    ):
+        raise PassiveFitStepError("passive_fit_qc_preset: SYMLINK_PATH_REJECTED")
+
+
+def _a206_assert_no_symlink_chain(path: _a206_Path) -> None:
+    """Reject symlinks/junctions anywhere along the lexical parent chain or leaf."""
+    if not path.is_absolute():
+        cur: Optional[_a206_Path] = None
+        for part in path.parts:
+            cur = _a206_Path(part) if cur is None else (cur / part)
+            if part in ("", ".", ".."):
+                continue
+            _a206_assert_not_symlink_or_junction(cur)
+        try:
+            anchored = _a206_Path.cwd() / path
+        except OSError:
+            raise PassiveFitStepError("passive_fit_qc_preset: UNREADABLE_PRESET_FILE") from None
+    else:
+        anchored = path
+
+    parts = anchored.parts
+    if anchored.anchor and len(parts) >= 2:
+        cur_abs = _a206_Path(anchored.anchor)
+        for part in parts[1:]:
+            cur_abs = cur_abs / part
+            if part in ("", ".", ".."):
+                continue
+            _a206_assert_not_symlink_or_junction(cur_abs)
+
+
+def _a206_read_regular_preset_text(path: _a206_Path) -> str:
+    """Read a regular non-symlink UTF-8 preset file <= 65536 bytes with TOCTOU inode checks."""
+    _a206_assert_no_symlink_chain(path)
+    try:
+        lst = _a206_os.lstat(path)
+    except OSError:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNREADABLE_PRESET_FILE") from None
+
+    if (
+        _a206_stat.S_ISLNK(lst.st_mode)
+        or getattr(lst, "st_reparse_tag", 0) in _a206_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a206_stat.S_ISREG(lst.st_mode)
+    ):
+        raise PassiveFitStepError("passive_fit_qc_preset: NOT_REGULAR_FILE")
+    if lst.st_size > _a206_MAX_PRESET_BYTES:
+        raise PassiveFitStepError("passive_fit_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    try:
+        resolved = path.resolve(strict=True)
+        rst = _a206_os.lstat(resolved)
+    except OSError:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNREADABLE_PRESET_FILE") from None
+    if (
+        _a206_stat.S_ISLNK(rst.st_mode)
+        or getattr(rst, "st_reparse_tag", 0) in _a206_WINDOWS_SYMLINK_REPARSE_TAGS
+        or not _a206_stat.S_ISREG(rst.st_mode)
+        or (rst.st_dev, rst.st_ino) != (lst.st_dev, lst.st_ino)
+    ):
+        raise PassiveFitStepError("passive_fit_qc_preset: NOT_REGULAR_FILE")
+    if rst.st_size > _a206_MAX_PRESET_BYTES:
+        raise PassiveFitStepError("passive_fit_qc_preset: PRESET_FILE_TOO_LARGE")
+
+    flags = _a206_os.O_RDONLY | getattr(_a206_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _a206_os.open(_a206_os.fspath(path), flags)
+    except OSError:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNABLE_TO_OPEN_PRESET") from None
+
+    try:
+        fst = _a206_os.fstat(fd)
+        if (
+            not _a206_stat.S_ISREG(fst.st_mode)
+            or fst.st_size > _a206_MAX_PRESET_BYTES
+            or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino)
+        ):
+            raise PassiveFitStepError("passive_fit_qc_preset: INVALID_FILE_DESCRIPTOR")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = _a206_os.read(fd, _a206_MAX_PRESET_BYTES - total + 1)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _a206_MAX_PRESET_BYTES:
+                raise PassiveFitStepError("passive_fit_qc_preset: PRESET_FILE_TOO_LARGE")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except PassiveFitStepError:
+        raise
+    except OSError:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNREADABLE_PRESET_FILE") from None
+    finally:
+        try:
+            _a206_os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeError:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_UTF8") from None
+
+
+def load_passive_fit_qc_preset(
+    preset_path: Optional[_a206_Union[_a206_Path, str, _a206_os.PathLike]] = None,
+) -> PassiveFitQCPreset:
+    """Fail-closed, zero-echo loader for ``config/presets/passive_fit_qc_ivn.json``."""
+    if preset_path is None:
+        path = DEFAULT_PASSIVE_FIT_QC_PRESET
+    elif type(preset_path) is str:
+        if not preset_path or not preset_path.strip():
+            raise PassiveFitStepError("passive_fit_qc_preset: EMPTY_PRESET_PATH")
+        path = _a206_Path(preset_path)
+    elif isinstance(preset_path, _a206_os.PathLike):
+        try:
+            raw_fspath = _a206_os.fspath(preset_path)
+        except (TypeError, ValueError):
+            raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_PATH") from None
+        if type(raw_fspath) is not str:
+            raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_PATH")
+        if not raw_fspath or not raw_fspath.strip():
+            raise PassiveFitStepError("passive_fit_qc_preset: EMPTY_PRESET_PATH")
+        path = _a206_Path(raw_fspath)
+    else:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_PATH")
+
+    text = _a206_read_regular_preset_text(path)
+    try:
+        raw = _a206_JSON_LOADS(
+            text,
+            parse_constant=_a206_reject_non_finite_preset_constant,
+            object_pairs_hook=_a206_reject_duplicate_preset_keys,
+        )
+    except PassiveFitStepError:
+        raise
+    except (_a206_JSON_DECODE_ERROR, RecursionError, ValueError, TypeError):
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_JSON_SYNTAX") from None
+
+    if type(raw) is not dict:
+        raise PassiveFitStepError("passive_fit_qc_preset: EXPECTED_JSON_OBJECT")
+    if set(raw.keys()) != _a206_PRESET_TOP_KEYS:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_TOP_LEVEL_KEYS")
+
+    schema_version = raw["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise PassiveFitStepError("passive_fit_qc_preset: UNSUPPORTED_SCHEMA_VERSION")
+
+    preset_id = raw["preset_id"]
+    if not _a206_is_valid_preset_token(preset_id):
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_ID")
+    try:
+        preset_id = _a206_VALIDATE_CLEAN_ID(
+            preset_id,
+            field_name="preset_id",
+            ascii_only=True,
+            max_len=64,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+    except _a206_PhiF06GuardError:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_ID") from None
+
+    preset_source = raw["preset_source"]
+    if type(preset_source) is not str or preset_source not in _a206_ALLOWED_PRESET_SOURCES:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PRESET_SOURCE")
+
+    if type(raw["frame"]) is not str or raw["frame"] != "CBCT_LPS":
+        raise PassiveFitStepError("passive_fit_qc_preset: FRAME_MUST_BE_CBCT_LPS")
+    if type(raw["units"]) is not str or raw["units"] != "mm":
+        raise PassiveFitStepError("passive_fit_qc_preset: UNITS_MUST_BE_MM")
+    if type(raw["evidence_tier"]) is not str or raw["evidence_tier"] != "ESTIMATED":
+        raise PassiveFitStepError("passive_fit_qc_preset: EVIDENCE_TIER_MUST_BE_ESTIMATED")
+    if type(raw["review_mode"]) is not str or raw["review_mode"] != "draft_ai":
+        raise PassiveFitStepError("passive_fit_qc_preset: REVIEW_MODE_MUST_BE_DRAFT_AI")
+    if raw["requires_doctor_confirmation"] is not True:
+        raise PassiveFitStepError("passive_fit_qc_preset: CONFIRMATION_MUST_BE_TRUE")
+
+    disclaimer_vi = _a206_validate_preset_disclaimer(raw["disclaimer_vi"])
+
+    assumptions = raw["assumptions"]
+    if type(assumptions) is not dict or set(assumptions.keys()) != _a206_PRESET_ASSUMPTIONS_KEYS:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_ASSUMPTIONS_SECTION")
+
+    raw_allowed_angles = assumptions["allowed_mua_angles_deg"]
+    if (
+        type(raw_allowed_angles) is not list
+        or not (1 <= len(raw_allowed_angles) <= _a206_MAX_ALLOWED_MUA_ANGLES)
+    ):
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_ALLOWED_MUA_ANGLES")
+    parsed_allowed: List[float] = []
+    prev_ang = -1.0
+    for raw_ang in raw_allowed_angles:
+        ang_val = _a206_preset_exact_float(
+            raw_ang,
+            allow_zero=True,
+            min_value=0.0,
+            max_value=90.0,
+            strict_upper=True,
+        )
+        if ang_val <= prev_ang:
+            raise PassiveFitStepError("passive_fit_qc_preset: MUA_ANGLES_NOT_STRICTLY_INCREASING")
+        prev_ang = ang_val
+        parsed_allowed.append(ang_val)
+    allowed_mua_angles = tuple(parsed_allowed)
+
+    screw_channel_radius = _a206_preset_exact_float(
+        assumptions["screw_channel_radius_mm"],
+        allow_zero=False,
+        min_value=_a206_CHANNEL_RADIUS_MIN_MM,
+        max_value=_a206_CHANNEL_RADIUS_MAX_MM,
+    )
+
+    default_optimize = assumptions["default_optimize_mua_angles"]
+    if type(default_optimize) is not bool:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_DEFAULT_OPTIMIZE_FLAG")
+
+    params = raw["parameters"]
+    if type(params) is not dict or set(params.keys()) != _ORIG_THR_FIELDS:
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_PARAMETERS_SECTION")
+
+    max_pair = _a206_preset_exact_float(
+        params["max_pairwise_divergence_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=180.0,
+        strict_upper=True,
+    )
+    max_draw = _a206_preset_exact_float(
+        params["max_draw_path_deviation_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=90.0,
+        strict_upper=True,
+    )
+    min_margin = _a206_preset_exact_float(
+        params["min_passive_fit_margin_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=max_draw,
+    )
+    max_mua = _a206_preset_exact_float(
+        params["max_abutment_correction_deg"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=90.0,
+        strict_upper=True,
+    )
+    min_space = _a206_preset_exact_float(
+        params["min_platform_spacing_mm"],
+        allow_zero=True,
+        min_value=0.0,
+        max_value=_a206_COORD_MAX_MM,
+    )
+
+    if not any(a <= max_mua for a in allowed_mua_angles):
+        raise PassiveFitStepError("passive_fit_qc_preset: NO_ALLOWED_MUA_WITHIN_MAX_CORRECTION")
+
+    try:
+        thresholds = _ORIG_THR_CLS(
+            max_pairwise_divergence_deg=max_pair,
+            max_draw_path_deviation_deg=max_draw,
+            min_passive_fit_margin_deg=min_margin,
+            max_abutment_correction_deg=max_mua,
+            min_platform_spacing_mm=min_space,
+        )
+    except (_a206_PassiveFitQCError, ValueError, TypeError):
+        raise PassiveFitStepError("passive_fit_qc_preset: INVALID_THRESHOLDS") from None
+
+    return PassiveFitQCPreset(
+        schema_version=schema_version,
+        preset_id=preset_id,
+        preset_source=preset_source,
+        thresholds=thresholds,
+        allowed_mua_angles_deg=allowed_mua_angles,
+        screw_channel_radius_mm=screw_channel_radius,
+        default_optimize_mua_angles=default_optimize,
+        disclaimer_vi=disclaimer_vi,
+        frame="CBCT_LPS",
+        units="mm",
+        evidence_tier="ESTIMATED",
+        review_mode="draft_ai",
+        requires_doctor_confirmation=True,
+    )
+
+
+_a206_LOAD_PRESET = load_passive_fit_qc_preset
+
+
+def _a206_scaled_norm3(x: float, y: float, z: float) -> float:
+    m = max(abs(x), abs(y), abs(z))
+    if not _a206_ISFINITE(m) or m == 0.0:
+        return 0.0 if m == 0.0 else float("nan")
+    return m * _a206_HYPOT(x / m, y / m, z / m)
+
+
+def _a206_coerce_adapter_float(value: object, code_prefix: str) -> float:
+    """Accept exact Python int/float or concrete NumPy numeric scalar (reject bool/subclasses/NaN/Inf)."""
+    vtype = type(value)
+    if vtype is bool or vtype.__name__ == "bool_":
+        raise PassiveFitStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    if vtype not in (int, float) and not (
+        (vtype.__module__ == "numpy" or vtype.__module__.startswith("numpy."))
+        and vtype.__name__ in _a206_ALLOWED_SCALAR_TYPE_NAMES
+    ):
+        raise PassiveFitStepError(f"{code_prefix}: INVALID_NUMERIC_TYPE")
+    try:
+        fv = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise PassiveFitStepError(f"{code_prefix}: INVALID_NUMERIC_VALUE") from None
+    if not _a206_ISFINITE(fv):
+        raise PassiveFitStepError(f"{code_prefix}: NON_FINITE_NUMBER")
+    return _a206_clean_zero(fv)
+
+
+def _a206_coerce_adapter_vec3(
+    value: object,
+    code_prefix: str,
+    *,
+    max_abs: Optional[float] = _a206_COORD_MAX_MM,
+) -> Tuple[float, float, float]:
+    """Coerce a duck-typed 3-vector (tuple, list, or 1D numeric ndarray) into plain float 3-tuple."""
+    vtype = type(value)
+    raw_seq: Any
+    if vtype is tuple or vtype is list:
+        raw_seq = value
+    elif (
+        (vtype.__module__ == "numpy" or vtype.__module__.startswith("numpy."))
+        and vtype.__name__ == "ndarray"
+        and getattr(value, "ndim", None) == 1
+        and getattr(value, "shape", None) == (3,)
+        and callable(getattr(value, "tolist", None))
+    ):
+        dtype = getattr(value, "dtype", None)
+        if str(dtype) == "bool" or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+            raise PassiveFitStepError(f"{code_prefix}: INVALID_VEC3")
+        raw_seq = value.tolist()  # type: ignore[union-attr]
+        if type(raw_seq) is not list:
+            raise PassiveFitStepError(f"{code_prefix}: INVALID_VEC3")
+    else:
+        raise PassiveFitStepError(f"{code_prefix}: INVALID_VEC3")
+
+    if len(raw_seq) != 3:
+        raise PassiveFitStepError(f"{code_prefix}: INVALID_VEC3")
+    out = (
+        _a206_coerce_adapter_float(raw_seq[0], code_prefix),
+        _a206_coerce_adapter_float(raw_seq[1], code_prefix),
+        _a206_coerce_adapter_float(raw_seq[2], code_prefix),
+    )
+    if max_abs is not None and max(abs(out[0]), abs(out[1]), abs(out[2])) > max_abs:
+        raise PassiveFitStepError(f"{code_prefix}: COORD_MAGNITUDE_EXCEEDED")
+    return out
+
+
+def _a206_normalize_adapter_dir(
+    vec: Tuple[float, float, float],
+    code_prefix: str,
+) -> Tuple[float, float, float]:
+    nrm = _a206_scaled_norm3(vec[0], vec[1], vec[2])
+    if not _a206_ISFINITE(nrm) or nrm <= _a206_MIN_DIRECTION_NORM:
+        raise PassiveFitStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    m = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+    sx, sy, sz = vec[0] / m, vec[1] / m, vec[2] / m
+    sn = _a206_HYPOT(sx, sy, sz)
+    if not _a206_ISFINITE(sn) or sn <= 0.0:
+        raise PassiveFitStepError(f"{code_prefix}: ZERO_OR_NONFINITE_DIRECTION")
+    return (
+        _a206_clean_zero(sx / sn),
+        _a206_clean_zero(sy / sn),
+        _a206_clean_zero(sz / sn),
+    )
+
+
+def _a206_extract_site_entry(entry: Any) -> Tuple[Any, Any]:
+    if type(entry) in (tuple, list):
+        if len(entry) != 2:
+            raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_ENTRY")
+        raw_id, pose = entry[0], entry[1]
+    elif entry is not None and getattr(entry, "pose", _a206_MISSING_SENTINEL) is not _a206_MISSING_SENTINEL:
+        raw_id = getattr(entry, "fdi", _a206_MISSING_SENTINEL)
+        if raw_id is _a206_MISSING_SENTINEL or raw_id is None:
+            raw_id = getattr(entry, "site_id", _a206_MISSING_SENTINEL)
+        pose = getattr(entry, "pose")
+    elif entry is not None and getattr(entry, "platform_lps", _a206_MISSING_SENTINEL) is not _a206_MISSING_SENTINEL:
+        raw_id = getattr(entry, "fdi", _a206_MISSING_SENTINEL)
+        if raw_id is _a206_MISSING_SENTINEL or raw_id is None:
+            raw_id = getattr(entry, "site_id", _a206_MISSING_SENTINEL)
+        pose = entry
+    else:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_ENTRY")
+
+    if raw_id is _a206_MISSING_SENTINEL or pose is None:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_ENTRY")
+    return raw_id, pose
+
+
+def _a206_resolve_site_map_indices(
+    raw_mapping: _a206_Mapping[Any, Any],
+    parsed_sites: List[Dict[str, Any]],
+    *,
+    field_label: str,
+) -> Dict[int, Any]:
+    n = len(parsed_sites)
+    if len(raw_mapping) != n:
+        raise PassiveFitStepError(f"passive_fit_qc: {field_label}_SITE_COUNT_MISMATCH")
+    fdi_to_idx: Dict[int, int] = {}
+    id_to_idx: Dict[str, int] = {}
+    for idx, rec in enumerate(parsed_sites):
+        if rec["fdi"] is not None:
+            fdi_to_idx[rec["fdi"]] = idx
+        id_to_idx[rec["site_id"]] = idx
+
+    resolved: Dict[int, Any] = {}
+    for key, val in raw_mapping.items():
+        if type(key) is int:
+            idx_opt = fdi_to_idx.get(key)
+        elif type(key) is str:
+            try:
+                clean_key = _a206_VALIDATE_CLEAN_ID(
+                    key,
+                    field_name=f"{field_label}_key",
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a206_PhiF06GuardError:
+                raise PassiveFitStepError(f"passive_fit_qc: {field_label}_INVALID_SITE_KEY") from None
+            idx_opt = id_to_idx.get(clean_key)
+        else:
+            raise PassiveFitStepError(f"passive_fit_qc: {field_label}_INVALID_SITE_KEY")
+        if idx_opt is None:
+            raise PassiveFitStepError(f"passive_fit_qc: {field_label}_UNKNOWN_SITE_KEY")
+        if idx_opt in resolved:
+            raise PassiveFitStepError(f"passive_fit_qc: {field_label}_DUPLICATE_SITE_KEY")
+        resolved[idx_opt] = val
+    if len(resolved) != n:
+        raise PassiveFitStepError(f"passive_fit_qc: {field_label}_MISSING_SITE_ENTRY")
+    return resolved
+
+
+def _a206_resolve_site_mua_angles(
+    raw_angles: Any,
+    parsed_sites: List[Dict[str, Any]],
+) -> List[float]:
+    n = len(parsed_sites)
+    raw_list: List[Any]
+    if isinstance(raw_angles, _a206_Mapping):
+        by_idx = _a206_resolve_site_map_indices(raw_angles, parsed_sites, field_label="MUA_ANGLES")
+        raw_list = [by_idx[i] for i in range(n)]
+    elif type(raw_angles) in (tuple, list):
+        if len(raw_angles) != n:
+            raise PassiveFitStepError("passive_fit_qc: MUA_ANGLES_LENGTH_MISMATCH")
+        raw_list = list(raw_angles)
+    else:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_MUA_ANGLES_TYPE")
+
+    out: List[float] = []
+    for item in raw_list:
+        ang = _a206_coerce_adapter_float(item, "passive_fit_qc")
+        if not (0.0 <= ang < 90.0):
+            raise PassiveFitStepError("passive_fit_qc: INVALID_MUA_ANGLE_DEG")
+        out.append(ang)
+    return out
+
+
+def _a206_resolve_site_rotation_dirs(
+    raw_dirs: Any,
+    parsed_sites: List[Dict[str, Any]],
+) -> List[Optional[Tuple[float, float, float]]]:
+    n = len(parsed_sites)
+    raw_list: List[Any]
+    if isinstance(raw_dirs, _a206_Mapping):
+        by_idx = _a206_resolve_site_map_indices(raw_dirs, parsed_sites, field_label="ROTATION_DIRS")
+        raw_list = [by_idx[i] for i in range(n)]
+    elif type(raw_dirs) in (tuple, list):
+        if len(raw_dirs) != n:
+            raise PassiveFitStepError("passive_fit_qc: ROTATION_DIRS_LENGTH_MISMATCH")
+        raw_list = list(raw_dirs)
+    else:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_ROTATION_DIRS_TYPE")
+
+    out: List[Optional[Tuple[float, float, float]]] = []
+    for item in raw_list:
+        if item is None:
+            out.append(None)
+        else:
+            vec = _a206_coerce_adapter_vec3(item, "passive_fit_qc", max_abs=None)
+            out.append(_a206_normalize_adapter_dir(vec, "passive_fit_qc"))
+    return out
+
+
+def evaluate_multi_implant_passive_fit_qc(
+    sites: _a206_Sequence[Any],
+    *,
+    optimize_mua_angles: Optional[bool] = None,
+    site_mua_angles_deg: Optional[_a206_Union[_a206_Mapping[Any, float], _a206_Sequence[float]]] = None,
+    site_mua_rotation_dirs_lps: Optional[
+        _a206_Union[
+            _a206_Mapping[Any, Optional[_a206_Sequence[float]]],
+            _a206_Sequence[Optional[_a206_Sequence[float]]],
+        ]
+    ] = None,
+    screw_channel_radius_mm: Optional[float] = None,
+    preset_path: Optional[_a206_Union[_a206_Path, str, _a206_os.PathLike]] = None,
+    case_tag: str = "step7_passive_fit_qc",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Chairside adapter for V2-110 Multi-Unit Passive-Fit & MUA Divergence QC.
+
+    - Calls ``_assert_not_monkeypatched()`` before any work.
+    - Negates duck-typed ``EditPose.axis_lps`` (platform -> apex) to apical -> coronal
+      and reports ``optimal_draw_path_coronal_lps`` in the coronal convention.
+    - Enforces Rule 5 honesty:
+      * Providing ``site_mua_angles_deg`` (or ``site_mua_rotation_dirs_lps``) while
+        effective ``optimize_mua_angles`` is ``True`` fails closed
+        (``AMBIGUOUS_MUA_ANGLE_MODE``).
+      * Fixed mode (``optimize_mua_angles=False``) with any ``angle > 0`` and missing
+        or collinear rotation direction fails closed
+        (``MISSING_ROTATION_DIR_FOR_FIXED_ANGLED_MUA``).
+      * Optimized mode (``optimize_mua_angles=True``) that auto-selects any angled MUA
+        (``selected_mua_angles_deg > 0``) downgrades upstream ``PASS`` to ``UNKNOWN``
+        with ``adapter_reasons=("ANGLED_MUA_HEX_INDEX_UNCONFIRMED",)``.
+      * Upstream ``FAIL`` and ``< 2``-site ``UNKNOWN`` pass through unchanged in
+        ``failure_reasons`` while preserving ``adapter_reasons``.
+    - Never mutates ``review_graph`` and fails closed with static zero-echo errors.
+    """
+    try:
+        _assert_not_monkeypatched()
+    except PassiveFitStepError:
+        raise PassiveFitStepError("passive_fit_qc: MONKEYPATCH_DETECTED") from None
+
+    if review_graph is not None and type(review_graph) is not _ORIG_REVIEW_GRAPH_CLS:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_REVIEW_GRAPH")
+
+    try:
+        clean_case_tag = _a206_VALIDATE_CLEAN_ID(
+            case_tag,
+            field_name="case_tag",
+            allow_dicom_geometry_keys=False,
+        )
+    except _a206_PhiF06GuardError:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_CASE_TAG") from None
+
+    preset = _a206_LOAD_PRESET(preset_path)
+
+    if optimize_mua_angles is None:
+        eff_optimize = preset.default_optimize_mua_angles
+    elif type(optimize_mua_angles) is bool:
+        eff_optimize = optimize_mua_angles
+    else:
+        raise PassiveFitStepError("passive_fit_qc: INVALID_OPTIMIZE_FLAG")
+
+    if eff_optimize and (site_mua_angles_deg is not None or site_mua_rotation_dirs_lps is not None):
+        raise PassiveFitStepError("passive_fit_qc: AMBIGUOUS_MUA_ANGLE_MODE")
+
+    if screw_channel_radius_mm is None:
+        eff_channel_radius = preset.screw_channel_radius_mm
+    else:
+        eff_channel_radius = _a206_coerce_adapter_float(screw_channel_radius_mm, "passive_fit_qc")
+        if not (_a206_CHANNEL_RADIUS_MIN_MM <= eff_channel_radius <= _a206_CHANNEL_RADIUS_MAX_MM):
+            raise PassiveFitStepError("passive_fit_qc: INVALID_SCREW_CHANNEL_RADIUS")
+
+    if (
+        sites is None
+        or isinstance(sites, (bool, str, bytes, bytearray, _a206_Mapping, set, frozenset))
+        or not isinstance(sites, _a206_Iterable)
+    ):
+        raise PassiveFitStepError("passive_fit_qc: EXPECTED_ORDERED_SEQUENCE")
+
+    raw_items: List[Any] = []
+    for item in sites:
+        if len(raw_items) >= _a206_MAX_ADAPTER_IMPLANTS:
+            raise PassiveFitStepError("passive_fit_qc: TOO_MANY_IMPLANTS")
+        raw_items.append(item)
+    if len(raw_items) < _a206_MIN_ADAPTER_IMPLANTS:
+        raise PassiveFitStepError("passive_fit_qc: AT_LEAST_1_IMPLANT_REQUIRED")
+
+    parsed_sites: List[Dict[str, Any]] = []
+    seen_site_keys: set = set()
+    seen_arches: set = set()
+    has_fdi = False
+    has_custom = False
+
+    for item in raw_items:
+        raw_id, pose = _a206_extract_site_entry(item)
+        if type(raw_id) is int:
+            has_fdi = True
+            if raw_id in _a206_MANDIBLE_FDI_ORDER:
+                arch = "mandible"
+                order_key = _a206_MANDIBLE_FDI_ORDER[raw_id]
+            elif raw_id in _a206_MAXILLA_FDI_ORDER:
+                arch = "maxilla"
+                order_key = _a206_MAXILLA_FDI_ORDER[raw_id]
+            else:
+                raise PassiveFitStepError("passive_fit_qc: INVALID_PERMANENT_FDI")
+            seen_arches.add(arch)
+            site_id = f"FDI-{raw_id}"
+            fdi_val: Optional[int] = raw_id
+        elif type(raw_id) is str:
+            has_custom = True
+            try:
+                site_id = _a206_VALIDATE_CLEAN_ID(
+                    raw_id,
+                    field_name="site_id",
+                    allow_dicom_geometry_keys=False,
+                )
+            except _a206_PhiF06GuardError:
+                raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_ID") from None
+            order_key = len(parsed_sites)
+            fdi_val = None
+        else:
+            raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_ID")
+
+        if has_fdi and has_custom:
+            raise PassiveFitStepError("passive_fit_qc: MIXED_FDI_AND_CUSTOM_IDS")
+        if len(seen_arches) > 1:
+            raise PassiveFitStepError("passive_fit_qc: MIXED_ARCH_FDI_REJECTED")
+
+        dk = _a206_canonical_dup_key(site_id)
+        if dk in seen_site_keys:
+            raise PassiveFitStepError("passive_fit_qc: DUPLICATE_SITE_ID")
+        seen_site_keys.add(dk)
+
+        plat = _a206_coerce_adapter_vec3(
+            getattr(pose, "platform_lps", None),
+            "passive_fit_qc",
+            max_abs=_a206_COORD_MAX_MM,
+        )
+        axis_raw = _a206_coerce_adapter_vec3(
+            getattr(pose, "axis_lps", None),
+            "passive_fit_qc",
+            max_abs=None,
+        )
+        axis_unit = _a206_normalize_adapter_dir(axis_raw, "passive_fit_qc")
+        # EditPose / ImplantPlan axis_lps points platform -> apex; negate to apical -> coronal.
+        u_coronal = (
+            _a206_clean_zero(-axis_unit[0]),
+            _a206_clean_zero(-axis_unit[1]),
+            _a206_clean_zero(-axis_unit[2]),
+        )
+
+        parsed_sites.append(
+            {
+                "fdi": fdi_val,
+                "site_id": site_id,
+                "order_key": order_key,
+                "platform_lps": plat,
+                "axis_coronal_lps": u_coronal,
+            }
+        )
+
+    # Reject coincident platforms (dist <= 1e-6 mm) fail-closed.
+    n_sites = len(parsed_sites)
+    for i in range(n_sites):
+        pi = parsed_sites[i]["platform_lps"]
+        for j in range(i + 1, n_sites):
+            pj = parsed_sites[j]["platform_lps"]
+            dx = pj[0] - pi[0]
+            dy = pj[1] - pi[1]
+            dz = pj[2] - pi[2]
+            dist = _a206_HYPOT(dx, dy, dz)
+            if not _a206_ISFINITE(dist) or dist <= _a206_COINCIDENT_TOL_MM:
+                raise PassiveFitStepError("passive_fit_qc: COINCIDENT_PLATFORMS")
+
+    # Resolve positional per-site overrides BEFORE canonical FDI sorting.
+    if site_mua_angles_deg is None:
+        resolved_angles = [0.0] * n_sites
+    else:
+        resolved_angles = _a206_resolve_site_mua_angles(site_mua_angles_deg, parsed_sites)
+
+    if site_mua_rotation_dirs_lps is None:
+        resolved_rot_dirs: List[Optional[Tuple[float, float, float]]] = [None] * n_sites
+    else:
+        resolved_rot_dirs = _a206_resolve_site_rotation_dirs(site_mua_rotation_dirs_lps, parsed_sites)
+
+    for rec, ang, rdir in zip(parsed_sites, resolved_angles, resolved_rot_dirs):
+        if not eff_optimize and ang > 0.0:
+            if rdir is None:
+                raise PassiveFitStepError(
+                    "passive_fit_qc: MISSING_ROTATION_DIR_FOR_FIXED_ANGLED_MUA"
+                )
+            u_cor = rec["axis_coronal_lps"]
+            dot_ur = rdir[0] * u_cor[0] + rdir[1] * u_cor[1] + rdir[2] * u_cor[2]
+            px = rdir[0] - dot_ur * u_cor[0]
+            py = rdir[1] - dot_ur * u_cor[1]
+            pz = rdir[2] - dot_ur * u_cor[2]
+            perp_norm = _a206_scaled_norm3(px, py, pz)
+            if not _a206_ISFINITE(perp_norm) or perp_norm <= _a206_MIN_ROTATION_PERP_NORM:
+                raise PassiveFitStepError(
+                    "passive_fit_qc: MISSING_ROTATION_DIR_FOR_FIXED_ANGLED_MUA"
+                )
+        rec["abutment_angle_deg"] = ang
+        rec["abutment_rotation_dir_lps"] = rdir
+
+    if has_fdi:
+        ordered_sites = sorted(parsed_sites, key=lambda r: r["order_key"])
+        ordering_mode = "canonical_fdi_arch"
+        arch_label = next(iter(seen_arches))
+    else:
+        ordered_sites = parsed_sites
+        ordering_mode = "caller_sequence"
+        arch_label = "custom"
+
+    ordered_specs: List[Any] = []
+    for rec in ordered_sites:
+        try:
+            spec = _ORIG_SITE_CLS(
+                site_id=rec["site_id"],
+                platform_lps=rec["platform_lps"],
+                implant_axis_lps=rec["axis_coronal_lps"],
+                abutment_angle_deg=float(rec["abutment_angle_deg"]),
+                abutment_rotation_dir_lps=rec["abutment_rotation_dir_lps"],
+                screw_channel_radius_mm=float(eff_channel_radius),
+                allowed_mua_angles_deg=preset.allowed_mua_angles_deg,
+            )
+        except (
+            _a206_PassiveFitQCError,
+            PassiveFitStepError,
+            _a206_PhiF06GuardError,
+            ValueError,
+            TypeError,
+        ):
+            raise PassiveFitStepError("passive_fit_qc: INVALID_SITE_SPEC") from None
+        ordered_specs.append(spec)
+
+    try:
+        qc = _ORIG_EVALUATE_QC(
+            tuple(ordered_specs),
+            thresholds=preset.thresholds,
+            optimize_mua_angles=eff_optimize,
+            case_tag=clean_case_tag,
+        )
+    except (
+        _a206_PassiveFitQCError,
+        PassiveFitStepError,
+        _a206_PhiF06GuardError,
+        ValueError,
+        TypeError,
+    ):
+        raise PassiveFitStepError("passive_fit_qc: EVALUATION_FAILED") from None
+
+    try:
+        diag = _a206_DIAGNOSTICS_FN(qc, case_tag=clean_case_tag, review_graph=review_graph)
+    except (
+        _a206_PassiveFitQCError,
+        PassiveFitStepError,
+        _a206_PhiF06GuardError,
+        ValueError,
+        TypeError,
+    ):
+        raise PassiveFitStepError("passive_fit_qc: DIAGNOSTICS_FAILED") from None
+
+    # Opus 206-3 & X-5 Rule 5 Decision Table.
+    any_angled_auto = bool(eff_optimize and any(a > 0.0 for a in qc.selected_mua_angles_deg))
+    adapter_reasons: Tuple[str, ...] = (
+        (_a206_ANGLED_MUA_UNCONFIRMED_REASON,) if any_angled_auto else ()
+    )
+
+    diag_status = diag["status"]
+    if diag_status == "UNKNOWN":
+        effective_status = "UNKNOWN"
+        effective_passed = False
+        effective_failure_reasons = tuple(diag["failure_reasons"])
+        adapter_reasons = ()
+    elif diag_status == "FAIL":
+        effective_status = "FAIL"
+        effective_passed = False
+        effective_failure_reasons = tuple(diag["failure_reasons"])
+    elif any_angled_auto:
+        effective_status = "UNKNOWN"
+        effective_passed = False
+        effective_failure_reasons = (_a206_ANGLED_MUA_UNCONFIRMED_REASON,)
+    else:
+        effective_status = "PASS"
+        effective_passed = True
+        effective_failure_reasons = ()
+
+    return {
+        "qc": qc,
+        "diagnostics": diag,
+        "status": effective_status,
+        "passed": effective_passed,
+        "failure_reasons": effective_failure_reasons,
+        "adapter_reasons": adapter_reasons,
+        "preset_id": preset.preset_id,
+        "preset_source": preset.preset_source,
+        "arch": arch_label,
+        "ordering_mode": ordering_mode,
+        "ordered_site_ids": tuple(s.site_id for s in ordered_specs),
+        "optimize_mua_angles": eff_optimize,
+        "draw_path_convention": _a206_DRAW_PATH_CONVENTION,
+        "optimal_draw_path_coronal_lps": qc.optimal_draw_path_lps,
+        "selected_mua_angles_deg": qc.selected_mua_angles_deg,
+        "allowed_mua_angles_deg": preset.allowed_mua_angles_deg,
+        "screw_channel_radius_mm": eff_channel_radius,
+        "sheffield_gap_measured": False,
+        "disclaimer_vi": preset.disclaimer_vi,
+    }
+
+
+def _a206_is_valid_unit_vec3(raw: Any) -> bool:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        return False
+    if not all(type(c) is float and _a206_ISFINITE(c) for c in raw):
+        return False
+    nrm = _a206_scaled_norm3(raw[0], raw[1], raw[2])
+    return _a206_ISFINITE(nrm) and abs(nrm - 1.0) <= 1e-4
+
+
+def format_passive_fit_qc_status(
+    bundle: Optional[_a206_Mapping[str, Any]],
+    *,
+    error_code: Optional[str] = None,
+) -> str:
+    """Format plain-text Vietnamese chairside status for Multi-Unit Passive-Fit & MUA QC.
+
+    - Zero forward/back slashes, zero micro symbols, and full ``ivn.phi_f06_guard`` validation
+      on every line.
+    - Independently re-verifies Rule 5 downgrade consistency (auto angled MUA -> UNKNOWN)
+      and blocks tampered PASS bundles.
+    - Discloses assumed MUA catalog, unconfirmed hex azimuth on FAIL or UNKNOWN, coronal draw
+      path convention, and unmeasured post-fabrication Sheffield 1-screw gap.
+    - Fails closed to static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` on any error or tampering.
+    """
+    if bundle is None or error_code is not None or not isinstance(bundle, _a206_Mapping):
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    diag = bundle.get("diagnostics")
+    preset_source = bundle.get("preset_source")
+    disclaimer_vi = bundle.get("disclaimer_vi")
+    ordering_mode = bundle.get("ordering_mode")
+    eff_optimize = bundle.get("optimize_mua_angles")
+    draw_conv = bundle.get("draw_path_convention")
+    sheffield_measured = bundle.get("sheffield_gap_measured")
+    allowed_angles = bundle.get("allowed_mua_angles_deg")
+    bundle_sel_angles = bundle.get("selected_mua_angles_deg")
+    bundle_draw = bundle.get("optimal_draw_path_coronal_lps")
+    bundle_status = bundle.get("status")
+    bundle_passed = bundle.get("passed")
+    bundle_reasons = bundle.get("failure_reasons")
+    bundle_adapter_reasons = bundle.get("adapter_reasons")
+
+    if (
+        type(diag) is not dict
+        or type(preset_source) is not str
+        or preset_source not in _a206_ALLOWED_PRESET_SOURCES
+        or type(ordering_mode) is not str
+        or ordering_mode not in _a206_ALLOWED_ORDERING_MODES
+        or type(eff_optimize) is not bool
+        or type(draw_conv) is not str
+        or draw_conv != _a206_DRAW_PATH_CONVENTION
+        or sheffield_measured is not False
+        or not isinstance(allowed_angles, (list, tuple))
+        or not (1 <= len(allowed_angles) <= _a206_MAX_ALLOWED_MUA_ANGLES)
+        or not isinstance(bundle_sel_angles, (list, tuple))
+        or type(bundle_status) is not str
+        or type(bundle_passed) is not bool
+        or not isinstance(bundle_reasons, (list, tuple))
+        or not isinstance(bundle_adapter_reasons, (list, tuple))
+    ):
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    prev_allow = -1.0
+    for ang in allowed_angles:
+        if type(ang) is not float or not _a206_ISFINITE(ang) or not (0.0 <= ang < 90.0) or ang <= prev_allow:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+        prev_allow = ang
+
+    try:
+        _a206_validate_preset_disclaimer(disclaimer_vi)
+    except PassiveFitStepError:
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    diag_status = diag.get("status")
+    diag_overall = diag.get("overall_status")
+    diag_passed = diag.get("passed")
+    n_sites = diag.get("n_sites")
+    diag_opt = diag.get("optimize_mua_angles")
+    diag_reasons = diag.get("failure_reasons")
+    diag_sel_angles = diag.get("selected_mua_angles_deg")
+
+    if (
+        type(diag_status) is not str
+        or diag_status not in ("PASS", "FAIL", "UNKNOWN")
+        or diag_overall != diag_status
+        or type(diag_passed) is not bool
+        or diag_passed is not (diag_status == "PASS")
+        or type(n_sites) is not int
+        or not (_a206_MIN_ADAPTER_IMPLANTS <= n_sites <= _a206_MAX_ADAPTER_IMPLANTS)
+        or type(diag_opt) is not bool
+        or diag_opt is not eff_optimize
+        or not isinstance(diag_reasons, (list, tuple))
+        or not isinstance(diag_sel_angles, (list, tuple))
+    ):
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    if any(type(r) is not str or r not in _a206_ALLOWED_UPSTREAM_REASONS for r in diag_reasons):
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    if diag_status == "PASS":
+        if len(diag_reasons) != 0 or n_sites < 2:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+    elif diag_status == "FAIL":
+        if len(diag_reasons) == 0 or _a206_INSUFFICIENT_SITES_REASON in diag_reasons or n_sites < 2:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+    else:
+        if tuple(diag_reasons) != (_a206_INSUFFICIENT_SITES_REASON,) or n_sites >= 2:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    expected_angle_len = 0 if n_sites < 2 else n_sites
+    if len(diag_sel_angles) != expected_angle_len or len(bundle_sel_angles) != expected_angle_len:
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+    for da, ba in zip(diag_sel_angles, bundle_sel_angles):
+        if (
+            type(da) is not float
+            or type(ba) is not float
+            or not _a206_ISFINITE(da)
+            or not _a206_ISFINITE(ba)
+            or not (0.0 <= da < 90.0)
+            or not _a206_ISCLOSE(da, ba, rel_tol=0.0, abs_tol=1e-9)
+        ):
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    # Independently re-verify Rule 5 downgrade consistency (blocks tampered PASS bundles).
+    any_angled_auto = bool(eff_optimize and any(a > 0.0 for a in diag_sel_angles))
+    if diag_status == "UNKNOWN":
+        expected_status = "UNKNOWN"
+        expected_passed = False
+        expected_reasons = tuple(diag_reasons)
+        expected_adapter_reasons: Tuple[str, ...] = ()
+    elif diag_status == "FAIL":
+        expected_status = "FAIL"
+        expected_passed = False
+        expected_reasons = tuple(diag_reasons)
+        expected_adapter_reasons = (_a206_ANGLED_MUA_UNCONFIRMED_REASON,) if any_angled_auto else ()
+    elif any_angled_auto:
+        expected_status = "UNKNOWN"
+        expected_passed = False
+        expected_reasons = (_a206_ANGLED_MUA_UNCONFIRMED_REASON,)
+        expected_adapter_reasons = (_a206_ANGLED_MUA_UNCONFIRMED_REASON,)
+    else:
+        expected_status = "PASS"
+        expected_passed = True
+        expected_reasons = ()
+        expected_adapter_reasons = ()
+
+    if (
+        bundle_status != expected_status
+        or bundle_passed is not expected_passed
+        or tuple(bundle_reasons) != expected_reasons
+        or tuple(bundle_adapter_reasons) != expected_adapter_reasons
+    ):
+        return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    max_uncorr = diag.get("max_uncorrected_divergence_deg")
+    max_corr = diag.get("max_corrected_divergence_deg")
+    max_draw = diag.get("max_draw_path_deviation_deg")
+    margin = diag.get("passive_fit_margin_deg")
+    min_space = diag.get("min_platform_spacing_mm")
+    diag_draw = diag.get("optimal_draw_path_lps")
+
+    if n_sites < 2:
+        if any(
+            v is not None
+            for v in (max_uncorr, max_corr, max_draw, margin, min_space, diag_draw, bundle_draw)
+        ):
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+    else:
+        for val, non_neg in (
+            (max_uncorr, True),
+            (max_corr, True),
+            (max_draw, True),
+            (margin, False),
+            (min_space, True),
+        ):
+            if type(val) is not float or not _a206_ISFINITE(val) or (non_neg and val < 0.0):
+                return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+        if max_uncorr > 180.0 or max_corr > 180.0 or max_draw >= 90.0:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+        if not _a206_is_valid_unit_vec3(diag_draw) or not _a206_is_valid_unit_vec3(bundle_draw):
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+        if not all(
+            _a206_ISCLOSE(dc, bc, rel_tol=0.0, abs_tol=1e-7)
+            for dc, bc in zip(diag_draw, bundle_draw)
+        ):
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    status_badge = (
+        f"UNKNOWN ({', '.join(expected_reasons)})"
+        if expected_status == "UNKNOWN"
+        else expected_status
+    )
+    line1 = (
+        f"QC trục lắp thụ động và bù góc MUA (hình học): {status_badge} · "
+        f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
+    )
+
+    if n_sites < 2:
+        line2 = (
+            f"Số trụ: {n_sites} · Chưa đủ tối thiểu 2 trụ để đánh giá trục lắp chung · "
+            f"Lý do: {', '.join(expected_reasons)}"
+        )
+    else:
+        max_mua = max(diag_sel_angles)
+        mode_txt = "tối ưu MUA tự do" if eff_optimize else "góc MUA cố định"
+        reasons_suffix = f" · Lý do: {', '.join(expected_reasons)}" if expected_reasons else ""
+        line2 = (
+            f"Số trụ: {n_sites} ({mode_txt}) · "
+            f"Phân kỳ gốc: {max_uncorr:.1f} độ · "
+            f"Sau bù: {max_corr:.1f} độ · "
+            f"Lệch trục lắp: {max_draw:.1f} độ · "
+            f"Biên dự phòng: {margin:.1f} độ · "
+            f"Góc MUA lớn nhất: {max_mua:.1f} độ · "
+            f"Khoảng cách bệ nhỏ nhất: {min_space:.2f} mm{reasons_suffix}"
+        )
+
+    fail_note = (
+        f"FAIL tính trên giá trị giả định ({', '.join(expected_adapter_reasons)}); "
+        if (expected_status == "FAIL" and expected_adapter_reasons)
+        else ""
+    )
+    angles_txt = ", ".join(f"{a:.0f}" if a == int(a) else f"{a:.1f}" for a in allowed_angles)
+    if n_sites < 2:
+        hex_note = "chưa chọn góc MUA do chưa đủ 2 trụ"
+    elif any_angled_auto:
+        hex_note = "chưa xác nhận rãnh khóa chống xoay hex cho MUA góc"
+    elif not eff_optimize:
+        hex_note = "góc MUA cố định theo đầu vào"
+    else:
+        hex_note = "tất cả trụ thẳng 0 độ"
+    order_note = (
+        ", thứ tự trụ theo trình tự đầu vào tùy chỉnh"
+        if ordering_mode == "caller_sequence"
+        else ""
+    )
+    line3 = (
+        f"Giả định: {fail_note}trục lắp tính theo hướng từ chóp lên thân răng (coronal), "
+        f"danh mục MUA ({angles_txt} độ), {hex_note}, "
+        f"chưa đo khe hở Sheffield 1 vít sau chế tác{order_note} — cần bác sĩ xác nhận."
+    )
+
+    lines = (line1, line2, line3)
+    for line in lines:
+        if "/" in line or "\\" in line or "\u00b5" in line or "\u03bc" in line:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+        try:
+            _a206_VALIDATE_CLEAN_ID(
+                line,
+                field_name="status_line",
+                ascii_only=False,
+                max_len=_a206_MAX_DISCLAIMER_CHARS,
+                allow_iso_utc=False,
+                allow_dicom_geometry_keys=False,
+            )
+        except _a206_PhiF06GuardError:
+            return _a206_UNKNOWN_PASSIVE_FIT_QC_STATUS
+
+    return "\n".join(lines)
