@@ -279,6 +279,62 @@ QPushButton#ivnStep:checked { background-color: #1d4ed8; color: #ffffff; font-we
 """
 
 
+_BONE_SEGMENT_IDS = ("ivn_bone", "ivn_mandible", "ivn_maxilla")
+_AUTO_TRANSLUCENT_BONE_STEPS = frozenset({3, 7})
+_AUTO_TRANSLUCENT_BONE_OPACITY = 0.40
+_DEFAULT_BONE_OPACITY = 0.95
+
+
+def _format_clinician_gate_note(note_vi: str) -> str:
+    """Replace slash/colon gate tokens (e.g. ``Gate C/D:``) with clean Vietnamese so zero ``phi_text`` regex hits."""
+    text = str(note_vi or "")
+    for raw, clean in (
+        ("Gate C/D:", "Cổng C–D —"),
+        ("Gate A:", "Cổng A —"),
+        ("Gate B:", "Cổng B —"),
+    ):
+        text = text.replace(raw, clean)
+    return text
+
+
+def _format_clinician_missing_note(step_idx: int, note: str) -> str:
+    """Sanitize raw catalog paths and deduplicate nested ``Bước X đang khóa`` prefixes."""
+    text = str(note or "").strip()
+    if not text:
+        return ""
+    text = text.replace(
+        "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+        "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+    )
+    text = text.replace(
+        "config/catalogs/real_catalog.local.json",
+        "file cấu hình catalog hãng tại máy",
+    )
+    dup_prefix = f"Bước {step_idx} đang khóa vì thiếu dữ liệu: "
+    if text.startswith(dup_prefix):
+        rest = text[len(dup_prefix):].strip()
+        if rest.startswith(f"Bước {step_idx}"):
+            text = rest
+    return "Thiếu để dùng đầy đủ: " + text
+
+
+def _visible_fit_meshes(scene: Any) -> List[Any]:
+    """Return only visible, registered IOS mesh nodes so floating raw arches do not skew 3D camera fit."""
+    meshes = getattr(scene, "mesh_nodes", None) or ()
+    selected: List[Any] = []
+    for node in meshes:
+        if node is None:
+            continue
+        get_parent = getattr(node, "GetParentTransformNode", None)
+        if not callable(get_parent) or get_parent() is None:
+            continue
+        get_vis = getattr(node, "GetDisplayVisibility", None)
+        if callable(get_vis) and not get_vis():
+            continue
+        selected.append(node)
+    return selected
+
+
 def _mn(text: str) -> str:
     """Thoát ký tự '&' (Qt coi là phím tắt và nuốt mất)."""
     return text.replace("&", "&&")
@@ -396,6 +452,13 @@ class ImplantVNShellView:
         self.drilling_sequence_provider: Optional[Callable[[], Any]] = self._resolve_real_drilling_sequence
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
+        self.case_qc_dashboard: Any = None
+        self.case_qc_state: Any = None
+        self._case_picker: Any = None
+        self._quick_row_widget: Any = None
+        self._case_picker_toggle_btn: Any = None
+        self._case_picker_expanded: bool = False
+        self._bone_opacity_user_adjusted: bool = False
         self._refresh_listeners: List[Callable[[], None]] = []
 
         if _HAS_QT:
@@ -452,16 +515,24 @@ class ImplantVNShellView:
         wf_row.addWidget(self._workflow_combo, 1)
         advanced.addLayout(wf_row)
 
-        # 2. Chọn ca: ca thật mặc định; nút mở nhanh hàm dưới/trên.
+        # 2. Chọn ca: ca thật mặc định; nút mở nhanh hàm dưới/trên (tự thu gọn khi đã mở ca).
         self._demo_case_combo = qt.QComboBox()
         self._demo_case_combo.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+        if hasattr(self._demo_case_combo, "setSizeAdjustPolicy") and hasattr(
+            qt.QComboBox, "AdjustToMinimumContentsLengthWithIcon"
+        ):
+            self._demo_case_combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for label, key in case_combo_entries(real_samples_available(), show_phantom_enabled()):
             self._demo_case_combo.addItem(label, key)
+        self._demo_case_combo.currentIndexChanged.connect(self._sync_combo_tooltip)
+        self._sync_combo_tooltip()
         self._case_picker = qt.QWidget()
         picker = qt.QVBoxLayout(self._case_picker)
         picker.setContentsMargins(0, 0, 0, 0)
         picker.addWidget(self._demo_case_combo)
-        quick = qt.QHBoxLayout()
+        self._quick_row_widget = qt.QWidget()
+        quick = qt.QHBoxLayout(self._quick_row_widget)
+        quick.setContentsMargins(0, 0, 0, 0)
         self._quick_buttons: Dict[str, Any] = {}
         for key, text in (("real_lower", "Mở Ca Mẫu Thật: Hàm dưới"), ("real_upper", "Mở Ca Mẫu Thật: Hàm trên")):
             b = qt.QPushButton(text)
@@ -470,7 +541,13 @@ class ImplantVNShellView:
             quick.addWidget(b)
             self._quick_buttons[key] = b
             b.setVisible(self._demo_case_combo.findData(key) >= 0)
-        advanced.addLayout(quick)
+        self._case_picker_toggle_btn = qt.QPushButton("Chọn / Đổi ca…")
+        self._case_picker_toggle_btn.setObjectName("ivnToggleCasePicker")
+        self._case_picker_toggle_btn.setToolTip("Mở/thu gọn khu vực chọn ca mẫu hoặc ca DICOM + IOS.")
+        self._case_picker_toggle_btn.clicked.connect(self._toggle_case_picker)
+        self._case_picker_toggle_btn.setVisible(False)
+        advanced.addWidget(self._case_picker_toggle_btn)
+        advanced.addWidget(self._quick_row_widget)
         self._load_btn = qt.QPushButton("Nạp ca đã chọn")
         self._load_btn.clicked.connect(lambda _c=False: self._on_load_demo())
         picker.addWidget(self._load_btn)
@@ -480,7 +557,6 @@ class ImplantVNShellView:
         self._status_label.setWordWrap(True)
         self._status_label.setObjectName("ivnStatus")
         self._status_label.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
-        self._status_label.setMaximumHeight(3 * LINE_PX + 4)
         advanced.addWidget(self._status_label)
 
         # 3. Hai tab: Quy trình | Kiểm định / Audit
@@ -571,6 +647,14 @@ class ImplantVNShellView:
         self._demo_warning_label = qt.QLabel(DEMO_DISCLAIMER_VI)
         self._demo_warning_label.setWordWrap(True)
         audit_layout.addWidget(self._demo_warning_label)
+        from .case_qc_dashboard import StudioCaseQcDashboard
+
+        self.case_qc_dashboard = StudioCaseQcDashboard(
+            on_navigate_step=self.go_step,
+            on_refresh_requested=self._refresh_case_qc_dashboard,
+            qt_module=qt,
+        )
+        audit_layout.addWidget(self.case_qc_dashboard.widget)
         audit_layout.addWidget(qt.QLabel("Lịch sử phiên bản & Audit (ivn.review):"))
         self._audit_text = qt.QPlainTextEdit()
         self._audit_text.setReadOnly(True)
@@ -609,7 +693,7 @@ class ImplantVNShellView:
         title = qt.QLabel(f"Bước {step.index}: {step.title_vi} ({', '.join(step.f_codes)})")
         title.setWordWrap(True)
         title.setObjectName("ivnStepTitle")
-        note = qt.QLabel(step.gate_note_vi)
+        note = qt.QLabel(_format_clinician_gate_note(step.gate_note_vi))
         note.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(note)
@@ -842,6 +926,8 @@ class ImplantVNShellView:
             self.session_adapter.bind_case()
 
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+        self._bone_opacity_user_adjusted = False
+        self._case_picker_expanded = False
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1066,12 +1152,103 @@ class ImplantVNShellView:
 
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
-            text = _sanitize_ui_status_text(str(message))
+            raw = str(message)
+            raw = raw.replace(
+                "Thiếu catalog implant tại máy: config/catalogs/real_catalog.local.json",
+                "Thiếu catalog implant thật tại máy (cần nạp file cấu hình catalog hãng)",
+            )
+            raw = raw.replace(
+                "config/catalogs/real_catalog.local.json",
+                "file cấu hình catalog hãng tại máy",
+            )
+            text = _sanitize_ui_status_text(raw)
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
             self._status_label.setText(text)  # đã khử đường dẫn máy trạm/PHI; đủ chữ ở tooltip
             if self.chairside is not None:
                 self.chairside.show_message(text)
+
+    def _sync_combo_tooltip(self, *_args: Any) -> None:
+        combo = getattr(self, "_demo_case_combo", None)
+        if combo is None or not hasattr(combo, "setToolTip"):
+            return
+        cur_text = getattr(combo, "currentText", "")
+        if callable(cur_text):
+            cur_text = cur_text()
+        combo.setToolTip(str(cur_text or ""))
+
+    def _toggle_case_picker(self, *_args: Any) -> None:
+        self._case_picker_expanded = not self._case_picker_expanded
+        self.refresh()
+
+    def _apply_bone_opacity_3d(self, opacity: float) -> None:
+        scene = getattr(self.session, "demo_scene", None)
+        seg_node = getattr(scene, "segmentation_node", None) if scene is not None else None
+        if seg_node is None:
+            return
+        get_disp = getattr(seg_node, "GetDisplayNode", None)
+        disp = get_disp() if callable(get_disp) else None
+        set_seg_op = getattr(disp, "SetSegmentOpacity3D", None) if disp is not None else None
+        if not callable(set_seg_op):
+            return
+        get_seg = getattr(seg_node, "GetSegmentation", None)
+        seg = get_seg() if callable(get_seg) else None
+        for sid in _BONE_SEGMENT_IDS:
+            if seg is not None and callable(getattr(seg, "GetSegment", None)) and seg.GetSegment(sid) is None:
+                continue
+            try:
+                set_seg_op(sid, float(opacity))
+            except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                _LOGGER.debug("ImplantVNShellView._apply_bone_opacity_3d(%s) skipped (%s)", sid, type(exc).__name__)
+
+    def _auto_adjust_bone_opacity_for_step(self, step_idx: int) -> None:
+        if self._bone_opacity_user_adjusted or self.session.demo_bundle is None:
+            return
+        if self.session.layers.mode != "clinician":
+            return
+        target = _AUTO_TRANSLUCENT_BONE_OPACITY if step_idx in _AUTO_TRANSLUCENT_BONE_STEPS else _DEFAULT_BONE_OPACITY
+        try:
+            self.session.layers.set_layer_opacity("bone", target)
+        except (ValueError, RuntimeError) as exc:
+            _LOGGER.debug("ImplantVNShellView._auto_adjust_bone_opacity_for_step skipped (%s)", type(exc).__name__)
+            return
+        slider = self._layer_sliders.get("bone")
+        if slider is not None:
+            slider.blockSignals(True)
+            slider.setValue(int(round(target * 100)))
+            slider.blockSignals(False)
+        self._apply_bone_opacity_3d(target)
+
+    def _refresh_case_qc_dashboard(self) -> Any:
+        from .case_qc_dashboard import build_case_qc_dashboard_state, collect_live_case_qc_inputs
+
+        try:
+            inputs = collect_live_case_qc_inputs(self)
+            state = build_case_qc_dashboard_state(self.session, **inputs)
+            self.case_qc_state = state
+            if self.case_qc_dashboard is not None:
+                self.case_qc_dashboard.apply_state(state)
+            return state
+        except Exception as exc:  # noqa: BLE001 - read-only QC refresh must never break shell
+            _LOGGER.debug("ImplantVNShellView._refresh_case_qc_dashboard skipped (%s)", type(exc).__name__)
+            return None
+
+    def go_step(self, step_idx: int) -> bool:
+        """Navigate to *step_idx* (1..9) strictly gated by ``session.step_available``."""
+        if self._loading or self._closing or self.session.layers.mode != "clinician":
+            return False
+        if type(step_idx) is not int or not (1 <= step_idx <= len(STEPS)):
+            return False
+        if not self.session.step_available(step_idx):
+            self._set_status(self.session.locked_message(step_idx))
+            return False
+        if self.chairside is not None and not self.chairside.advanced.checked:
+            self.chairside.open_tool(step_idx)
+            return self.session.current_step == step_idx
+        if self._tabs is not None and hasattr(self._tabs, "setCurrentIndex"):
+            self._tabs.setCurrentIndex(0)
+        self._on_select_step(step_idx)
+        return self.session.current_step == step_idx
 
     def select_demo_case(self, key: str) -> None:
         """Đặt ô chọn ca theo mã ca (``r46``/``r16``) mà không kích hoạt nạp."""
@@ -1093,16 +1270,23 @@ class ImplantVNShellView:
         return bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI
 
     def _pick_clinic_case(self) -> Optional[tuple]:
+        from ..logic import clinic_case_import
+
         folder = qt.QFileDialog.getExistingDirectory(self.root_widget, "Thư mục chứa một series DICOM CBCT")
         if not folder:
             return None
-        ios = qt.QFileDialog.getOpenFileName(self.root_widget, "Lưới IOS cùng ca (mm)", "",
-                                            "IOS (*.stl *.ply *.STL *.PLY)")
+        suffixes = tuple(getattr(clinic_case_import, "CLINIC_IOS_SUFFIXES", (".stl", ".ply")))
+        patterns = " ".join(f"*{s.lower()} *{s.upper()}" for s in suffixes)
+        ios = qt.QFileDialog.getOpenFileName(
+            self.root_widget, "Lưới IOS cùng ca (mm)", "", f"IOS ({patterns})"
+        )
         if not ios:
             return None
         return self._pick_clinic_site(folder, ios)
 
     def _pick_clinic_site(self, folder: str, ios: str) -> Optional[tuple]:
+        from ..logic import clinic_case_import
+
         dialog = qt.QDialog(self.root_widget)
         dialog.setObjectName("ivnClinicSite")
         dialog.setWindowTitle("Xác định hàm của IOS")
@@ -1115,6 +1299,25 @@ class ImplantVNShellView:
         jaw.addItem("Hàm trên", "upper")
         form.addRow("Hàm của IOS", jaw)
         form.addRow("FDI (tùy chọn, chưa xác nhận)", fdi)
+        seg_state: Dict[str, Optional[str]] = {"dir": None}
+        if callable(getattr(clinic_case_import, "attach_precomputed_segmentation", None)):
+            seg_row = qt.QHBoxLayout()
+            seg_label = qt.QLabel("Chưa chọn (chạy phân đoạn sau)")
+            seg_label.setWordWrap(True)
+            seg_btn = qt.QPushButton("Chọn thư mục phân đoạn IVN…")
+
+            def _choose_seg(*_args: Any) -> None:
+                picked = qt.QFileDialog.getExistingDirectory(
+                    dialog, "Thư mục chứa seg.npz và seg_meta.json cùng ca"
+                )
+                if picked:
+                    seg_state["dir"] = picked
+                    seg_label.setText("Đã chọn thư mục phân đoạn IVN (sẽ kiểm khớp SHA-256).")
+
+            seg_btn.clicked.connect(_choose_seg)
+            seg_row.addWidget(seg_btn)
+            seg_row.addWidget(seg_label, 1)
+            form.addRow("Phân đoạn sẵn (tùy chọn)", seg_row)
         form.addRow(qt.QLabel("Chỉ lưu tại máy. Kiểm tra đúng ca và chiều trái/phải."))
         buttons = qt.QDialogButtonBox()
         buttons.setStandardButtons(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
@@ -1139,12 +1342,15 @@ class ImplantVNShellView:
         try:
             if not dialog.exec_():
                 return None
+            if seg_state["dir"]:
+                return folder, ios, jaw.currentData, fdi.currentData, seg_state["dir"]
             return folder, ios, jaw.currentData, fdi.currentData
         finally:
             dialog.deleteLater()
 
     def open_clinic_case(self) -> None:
         """Keep the current case intact if selection is cancelled or either input fails QC."""
+        from ..logic import clinic_case_import
         from ..logic.clinic_case_import import ClinicImportError, import_clinic_case
 
         if self._loading or self._closing or self.session.layers.mode != "clinician":
@@ -1153,7 +1359,12 @@ class ImplantVNShellView:
             choice = (self.clinic_case_provider or self._pick_clinic_case)()
             if not choice or self._closing or self.session.layers.mode != "clinician":
                 return
-            bundle = import_clinic_case(*choice)
+            seg_dir = choice[4] if len(choice) >= 5 else None
+            bundle = import_clinic_case(*choice[:4])
+            if seg_dir:
+                attach_fn = getattr(clinic_case_import, "attach_precomputed_segmentation", None)
+                if callable(attach_fn):
+                    bundle = attach_fn(bundle, seg_dir)
         except ClinicImportError as exc:
             self._set_status(f"Không mở được ca mới. {exc}")
             return
@@ -1179,7 +1390,7 @@ class ImplantVNShellView:
             self._bind_session_case()
             if scene is not None and self._scene_sync is not None:
                 self._scene_sync(scene)
-                fit_views(scene.volume_node, scene.mesh_nodes)
+                fit_views(scene.volume_node, _visible_fit_meshes(scene))
             self._set_status(f"Đã nạp ca phòng khám. {bundle.disclaimer_vi}")
         except Exception:
             # stageBundleScene may already have removed the previous volume.
@@ -1343,6 +1554,7 @@ class ImplantVNShellView:
             return
         try:
             self.session.select_step(step_idx)
+            self._auto_adjust_bone_opacity_for_step(step_idx)
             if not chairside and self.chairside is not None:
                 self.chairside.technical_step(step_idx)
             if step_idx == 8:
@@ -1473,12 +1685,18 @@ class ImplantVNShellView:
 
     def _on_layer_opacity(self, layer_id: str, value: int) -> None:
         try:
-            self.session.layers.set_layer_opacity(layer_id, float(value) / 100.0)
+            opacity = float(value) / 100.0
+            self.session.layers.set_layer_opacity(layer_id, opacity)
+            if layer_id == "bone":
+                self._bone_opacity_user_adjusted = True
+                self._apply_bone_opacity_3d(opacity)
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 
     def scene_closing(self) -> None:
         self._closing = True
+        self._bone_opacity_user_adjusted = False
+        self._case_picker_expanded = False
         self._drop_pano()
         self._drop_tooth_seg()
         self._drop_mesh_io()
@@ -1514,7 +1732,7 @@ class ImplantVNShellView:
                 self.chairside.dispose()
             else:
                 self.chairside.cancel()
-        for name in ("guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
+        for name in ("case_qc_dashboard", "guide_window_panel", "guide_export_panel", "prosthetic_panel", "sinus_panel",
                      "reslice_measure_panel", "canal_panel", "implant_edit_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
@@ -1605,10 +1823,10 @@ class ImplantVNShellView:
                 note = self.session.missing_note(status.index) if demo else None
                 lab.setVisible(bool(note))
                 if note:
-                    lab.setText("Thiếu để dùng đầy đủ: " + note)
+                    formatted = _format_clinician_missing_note(status.index, note)
+                    lab.setText(formatted)
                     lab.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
-                    lab.setMaximumHeight(4 * LINE_PX + 8)
-                    lab.setToolTip(note)
+                    lab.setToolTip(formatted)
 
         if self._next_step_label is not None:
             self._next_step_label.setText(self.session.next_step_hint())
@@ -1697,8 +1915,23 @@ class ImplantVNShellView:
                 slider.setEnabled(not is_patient)
 
         self._refresh_audit_text()
+        self._refresh_case_qc_dashboard()
         if self.chairside is not None:
             self.chairside.refresh()
+        # Auto-collapse case picker in Full 9-step mode once a case is loaded (1-click expandable).
+        has_case = self.session.demo_bundle is not None
+        in_advanced = self.chairside is None or bool(self.chairside.advanced.checked)
+        if self._case_picker_toggle_btn is not None:
+            self._case_picker_toggle_btn.setVisible(has_case and in_advanced)
+            self._case_picker_toggle_btn.setText(
+                "Thu gọn chọn ca ▲" if self._case_picker_expanded else "Chọn / Đổi ca… ▼"
+            )
+        show_picker = (not in_advanced) or (not has_case) or self._case_picker_expanded
+        if self._case_picker is not None:
+            self._case_picker.setVisible(show_picker)
+        if self._quick_row_widget is not None:
+            self._quick_row_widget.setVisible((not has_case) or self._case_picker_expanded)
+        self._auto_adjust_bone_opacity_for_step(self.session.current_step)
         for listener in list(self._refresh_listeners):
             try:
                 listener()

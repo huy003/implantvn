@@ -32,17 +32,85 @@ from .real_unlock import _SEP_NORM_MAP, _has_extra_phi_f06, _has_spoof_unicode
 from .workflow_gate import STEPS, WorkflowGate, assert_human_clinician, is_ai_actor
 
 SESSION_FORMAT = "implantvn-session"
-SESSION_VERSION = 1
+SESSION_VERSION = 2
+_SUPPORTED_SESSION_VERSIONS = (1, 2)
 SESSION_SUFFIX = ".ivnsess.json"
+SESSION_WORKFLOW_MODES = ("audit", "demo", "patient_consultation")
 DATA_KINDS = ("SYNTHETIC_PHANTOM", "REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND)
+MAX_MULTI_IMPLANT_DRAFTS = 8
+_SINUS_POINT_KINDS = ("seed", "site")
+_SAMPLE_BUNDLE_SPECS = {
+    "real_lower": ("REAL_ANONYMIZED_CBCT", "mandible"),
+    "real_upper": ("REAL_ANONYMIZED_CBCT", "maxilla"),
+    "r46": ("SYNTHETIC_PHANTOM", "mandible"),
+    "r16": ("SYNTHETIC_PHANTOM", "maxilla"),
+}
+_GUIDE_OPTION_KEYS = (
+    "decimate",
+    "hugging",
+    "insertion_mode",
+    "direction_lps",
+    "opening_side",
+    "margins_mm",
+    "fields",
+)
+_GUIDE_OPTION_FIELD_KEYS = frozenset({
+    "implant_diameter",
+    "seat",
+    "channel",
+    "outer",
+    "height",
+    "offset",
+    "shoulder",
+    "undercut",
+    "eps",
+    "spacing",
+})
+_V1_CAD_KEYS = (
+    "implant_pose",
+    "canal_points_lps",
+    "canal_radius_mm",
+    "registration_matrix_lps",
+    "registration_mesh_index",
+    "registration_landmarks_lps",
+    "guide_windows",
+    "user_edited",
+    "requires_doctor_confirmation",
+)
+_V2_CAD_KEYS = (
+    *_V1_CAD_KEYS,
+    "draft_implant_pose",
+    "multi_implant_drafts",
+    "sinus_points_lps",
+    "guide_ui_options",
+)
+_V1_SESSION_KEYS = (
+    "format",
+    "version",
+    "frame",
+    "case_id",
+    "data_kind",
+    "bundle_ref",
+    "gate",
+    "cad",
+    "current_step",
+    "site_fdi",
+    "real_fdi_confirmed_by",
+    "bundle_manifest_sha256",
+)
+_V2_SESSION_KEYS = (*_V1_SESSION_KEYS, "workflow_mode")
 _FIELDS_TO_ARTIFACTS = {
     "implant_pose": "implant_candidates",
+    "draft_implant_pose": "implant_candidates",
+    "multi_implant_drafts": "implant_candidates",
     "canal_points_lps": "anatomy_canal",
     "canal_radius_mm": "anatomy_canal",
+    "sinus_points_lps": "anatomy_sinus",
     "registration_matrix_lps": "registration",
     "registration_mesh_index": "registration",
     "registration_landmarks_lps": "registration",
     "guide_windows": "approved_plan",
+    "guide_ui_options": "approved_plan",
 }
 _ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MACHINE_HASH_ID_RE = re.compile(
@@ -77,6 +145,11 @@ class CADState:
     guide_windows: tuple[WindowDraft, ...] = ()
     user_edited: bool = False
     requires_doctor_confirmation: bool = False
+    # v2 fields (defaulted so v1 callers and legacy files decode identically).
+    draft_implant_pose: Optional[EditPose] = None
+    multi_implant_drafts: tuple = ()
+    sinus_points_lps: tuple = ()
+    guide_ui_options: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +163,7 @@ class SessionState:
     site_fdi: Optional[int] = None
     real_fdi_confirmed_by: Optional[str] = None
     bundle_manifest_sha256: Optional[str] = None
+    workflow_mode: str = "audit"
 
 
 def _fields(raw: Any, names: Any, label: str) -> dict:
@@ -271,8 +345,95 @@ def _window(raw: Any) -> WindowDraft:
     return window
 
 
-def _decode_cad(raw: Any) -> CADState:
-    c = _record(raw, CADState)
+def _optional_identifier(value: Any) -> str:
+    if value == "":
+        return ""
+    return _identifier(value)
+
+
+def _decode_multi_implant_drafts(raw: Any) -> tuple:
+    items = _sequence(raw)
+    if len(items) > MAX_MULTI_IMPLANT_DRAFTS:
+        raise SessionStateError("Danh sách trụ đa-implant vượt quá giới hạn cho phép.")
+    seen_fdi: set[int] = set()
+    rows = []
+    for item in items:
+        rec = _fields(item, ("fdi", "pose", "kit_ref", "sleeve_ref"), "multi_implant_draft")
+        fdi = _fdi(rec["fdi"])
+        if fdi is None:
+            raise SessionStateError("Mỗi trụ đa-implant cần mã răng FDI hợp lệ.")
+        if fdi in seen_fdi:
+            raise SessionStateError("Mã răng FDI trong danh sách đa-implant bị trùng.")
+        seen_fdi.add(fdi)
+        pose = _pose(rec["pose"])
+        if pose is None:
+            raise SessionStateError("Mỗi trụ đa-implant cần tư thế EditPose hợp lệ.")
+        kit_ref = _optional_identifier(rec["kit_ref"])
+        sleeve_ref = _optional_identifier(rec["sleeve_ref"])
+        rows.append((fdi, pose, kit_ref, sleeve_ref))
+    return tuple(rows)
+
+
+def _decode_sinus_points(raw: Any) -> tuple:
+    rec = _fields(raw, _SINUS_POINT_KINDS, "sinus_points_lps")
+    out = []
+    for kind in _SINUS_POINT_KINDS:
+        val = rec[kind]
+        if val is not None:
+            out.append((kind, _vector(val, 3)))
+    return tuple(out)
+
+
+def _decode_guide_ui_options(raw: Any) -> Optional[dict]:
+    if raw is None:
+        return None
+    rec = _fields(raw, _GUIDE_OPTION_KEYS, "guide_ui_options")
+    if type(rec["decimate"]) is not bool or type(rec["hugging"]) is not bool:
+        raise SessionStateError("Tùy chọn bề mặt máng phải có kiểu boolean.")
+    insertion_mode = _integer(rec["insertion_mode"], 0, 2)
+    opening_side = _integer(rec["opening_side"], 0, 2)
+    raw_dir = rec["direction_lps"]
+    direction_lps: Optional[tuple] = None
+    if raw_dir is not None:
+        direction_lps = _vector(raw_dir, 3)
+        if any(abs(c) >= 1000.0 for c in direction_lps):
+            raise SessionStateError("Vector hướng lắp máng vượt miền cho phép.")
+    margins_mm = _vector(rec["margins_mm"], 2)
+    if any(m < 0.0 or m > 100.0 for m in margins_mm):
+        raise SessionStateError("Khoảng mở rộng đường nướu ngoài miền cho phép.")
+    raw_fields = rec["fields"]
+    if not isinstance(raw_fields, dict):
+        raise SessionStateError("Danh sách thông số máng không hợp lệ.")
+    clean_fields: dict[str, str] = {}
+    for key in sorted(raw_fields):
+        if type(key) is not str or key not in _GUIDE_OPTION_FIELD_KEYS:
+            raise SessionStateError("Khóa thông số máng không hợp lệ.")
+        val = raw_fields[key]
+        if type(val) is not str or len(val) > 32 or not _is_clean_metadata_text(val, allow_empty=True, max_len=32):
+            raise SessionStateError("Giá trị thông số máng không hợp lệ.")
+        stripped = val.strip()
+        if stripped:
+            try:
+                num = float(stripped.replace(",", "."))
+            except ValueError as exc:
+                raise SessionStateError("Thông số máng phải là giá trị số hợp lệ.") from exc
+            if not math.isfinite(num):
+                raise SessionStateError("Thông số máng phải hữu hạn.")
+        clean_fields[key] = stripped
+    return {
+        "decimate": rec["decimate"],
+        "hugging": rec["hugging"],
+        "insertion_mode": insertion_mode,
+        "direction_lps": direction_lps,
+        "opening_side": opening_side,
+        "margins_mm": margins_mm,
+        "fields": clean_fields,
+    }
+
+
+def _decode_cad(raw: Any, *, version: int = SESSION_VERSION) -> CADState:
+    expected_keys = _V1_CAD_KEYS if version == 1 else _V2_CAD_KEYS
+    c = _fields(raw, expected_keys, "CADState")
     matrix = c["registration_matrix_lps"]
     if matrix is not None:
         matrix = tuple(_vector(row, 4) for row in _sequence(matrix, 4))
@@ -293,10 +454,24 @@ def _decode_cad(raw: Any) -> CADState:
     radius = c["canal_radius_mm"]
     if points and radius is None:
         raise SessionStateError("Thiếu bán kính nháp của ống thần kinh.")
+    if version == 1:
+        return CADState(
+            _pose(c["implant_pose"]), points,
+            None if radius is None else _number(radius, positive=True),
+            matrix, mesh, landmarks, windows, *flags,
+        )
+    draft_pose = _pose(c["draft_implant_pose"])
+    multi_drafts = _decode_multi_implant_drafts(c["multi_implant_drafts"])
+    sinus_pts = _decode_sinus_points(c["sinus_points_lps"])
+    guide_opts = _decode_guide_ui_options(c["guide_ui_options"])
     return CADState(
         _pose(c["implant_pose"]), points,
         None if radius is None else _number(radius, positive=True),
         matrix, mesh, landmarks, windows, *flags,
+        draft_implant_pose=draft_pose,
+        multi_implant_drafts=multi_drafts,
+        sinus_points_lps=sinus_pts,
+        guide_ui_options=guide_opts,
     )
 
 
@@ -357,8 +532,60 @@ def _manifest_sha256(bundle_dir: Path) -> str:
     return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
 
-def _bundle_root(kind: str, ref: str, case_id: str, pathway: str, path: Path) -> Path:
+def _parse_sample_ref(ref: Any) -> Optional[str]:
+    """Return the validated sample key for ``sample:<key>`` refs, or None for ordinary refs."""
+    if type(ref) is not str or not ref.startswith("sample:"):
+        return None
+    key = ref[len("sample:"):]
+    if key not in _SAMPLE_BUNDLE_SPECS:
+        raise SessionStateError("Tham chiếu ca mẫu không hợp lệ.")
+    return key
+
+
+def sample_bundle_reference(case_key: Any, bundle_dir: Path) -> Optional[str]:
+    """Return ``sample:<key>`` iff *bundle_dir* is the verified local sample bundle for *case_key*."""
+    key = str(case_key).lower() if type(case_key) is str else ""
+    if key not in _SAMPLE_BUNDLE_SPECS:
+        return None
+    expected_root = real_bundle_dir(key)
+    if expected_root.is_symlink():
+        return None
+    resolved_expected = expected_root.resolve()
+    raw_dir = Path(bundle_dir)
+    if raw_dir.is_symlink() or raw_dir.resolve() != resolved_expected:
+        return None
+    for name in _BUNDLE_CORE_FILES:
+        raw_entry = expected_root / name
+        res_entry = resolved_expected / name
+        if raw_entry.is_symlink() or res_entry.is_symlink():
+            return None
+        if res_entry.exists() and not res_entry.resolve().is_relative_to(resolved_expected):
+            return None
+    if not (resolved_expected / "manifest.json").is_file():
+        return None
+    return f"sample:{key}"
+
+
+def _bundle_root(
+    kind: str, ref: str, case_id: str, pathway: str, path: Path, *, version: int = SESSION_VERSION
+) -> Path:
     if kind != CLINIC_DATA_KIND:
+        if version >= 2 and type(ref) is str and ref.startswith("sample:"):
+            sample_key = _parse_sample_ref(ref)
+            if sample_key is None or _SAMPLE_BUNDLE_SPECS[sample_key] != (kind, pathway):
+                raise SessionStateError("Tham chiếu ca mẫu không khớp loại dữ liệu hoặc hàm.")
+            root = real_bundle_dir(sample_key)
+            if root.is_symlink():
+                raise SessionStateError("Tham chiếu ca mẫu chứa liên kết tượng trưng không hợp lệ.")
+            resolved = root.resolve()
+            for name in _BUNDLE_CORE_FILES:
+                raw_entry = root / name
+                res_entry = resolved / name
+                if raw_entry.is_symlink() or res_entry.is_symlink():
+                    raise SessionStateError("Manifest hoặc tệp ca mẫu chứa liên kết tượng trưng không hợp lệ.")
+                if res_entry.exists() and not res_entry.resolve().is_relative_to(resolved):
+                    raise SessionStateError("Tệp ca mẫu nằm ngoài thư mục ca mẫu.")
+            return resolved
         return _bundle_path(ref, path)
     # A clinic reference is an opaque import key. Never resolve it relative
     # to the session or fall back to a sample when the workstation changes.
@@ -396,6 +623,21 @@ def _clinic_catalog_kind(catalog_ref: str) -> str:
     return next(iter(kinds))
 
 
+def _validate_clinic_pose(pose: dict) -> Optional[str]:
+    if pose["graft_type"] not in ("none", "gbr", "sinus_lift_crestal", "sinus_lift_lateral"):
+        raise SessionStateError("Loại ghép không hợp lệ.")
+    if pose["catalog_ref"] is not None:
+        expected_kind = _clinic_catalog_kind(pose["catalog_ref"])
+        if "implant_kind" in pose:
+            if pose["implant_kind"] != expected_kind:
+                raise SessionStateError("Loại implant không khớp catalog tại máy.")
+            return None
+        return expected_kind
+    if "implant_kind" in pose and pose["implant_kind"] != "custom":
+        raise SessionStateError("Implant không có mã catalog trong ca phòng khám chỉ chấp nhận loại 'custom'.")
+    return None
+
+
 def _clinic_metadata(payload: dict) -> Optional[str]:
     """Keep only machine-generated strings required to replay the review graph.
 
@@ -413,20 +655,18 @@ def _clinic_metadata(payload: dict) -> Optional[str]:
     gate["intake_block_reasons"] = ["Hồ sơ đang khóa QC tại máy."] * len(gate["intake_block_reasons"])
     if payload["real_fdi_confirmed_by"] is not None:
         payload["real_fdi_confirmed_by"] = _clinic_actor(payload["real_fdi_confirmed_by"])
+    if payload.get("workflow_mode") == "demo":
+        raise SessionStateError("Ca phòng khám không chấp nhận chế độ Trải nghiệm (demo).")
     inferred_kind: Optional[str] = None
-    pose = payload["cad"]["implant_pose"]
+    cad = payload["cad"]
+    if cad.get("draft_implant_pose") is not None:
+        raise SessionStateError("Ca phòng khám không chấp nhận vị trí nháp chế độ demo.")
+    pose = cad["implant_pose"]
     if pose:
-        if pose["graft_type"] not in ("none", "gbr", "sinus_lift_crestal", "sinus_lift_lateral"):
-            raise SessionStateError("Loại ghép không hợp lệ.")
-        if pose["catalog_ref"] is not None:
-            expected_kind = _clinic_catalog_kind(pose["catalog_ref"])
-            if "implant_kind" in pose:
-                if pose["implant_kind"] != expected_kind:
-                    raise SessionStateError("Loại implant không khớp catalog tại máy.")
-            else:
-                inferred_kind = expected_kind
-        elif "implant_kind" in pose and pose["implant_kind"] != "custom":
-            raise SessionStateError("Implant không có mã catalog trong ca phòng khám chỉ chấp nhận loại 'custom'.")
+        inferred_kind = _validate_clinic_pose(pose)
+    for row in cad.get("multi_implant_drafts", ()):
+        if isinstance(row, dict) and isinstance(row.get("pose"), dict):
+            _validate_clinic_pose(row["pose"])
     return inferred_kind
 
 
@@ -539,20 +779,104 @@ def _gate_requires_edit_flags(gate: WorkflowGate) -> bool:
     )
 
 
+def _last_approved_index(log: list[dict], artifact_id: str) -> Optional[int]:
+    """Return index of the final event for *artifact_id* iff it is a human approval."""
+    last_idx: Optional[int] = None
+    last_ev: Optional[dict] = None
+    for idx, ev in enumerate(log):
+        if ev.get("artifact") == artifact_id:
+            last_idx = idx
+            last_ev = ev
+    if last_ev is None or last_ev.get("to") != "approved":
+        return None
+    if is_ai_actor(last_ev.get("by")):
+        return None
+    return last_idx
+
+
+def _has_edit_after_index(log: list[dict], artifact_ids: set[str], after_idx: int) -> bool:
+    for ev in log[after_idx + 1:]:
+        if ev.get("artifact") not in artifact_ids:
+            continue
+        if ev.get("to") == "edited_by_clinician" or ev.get("from") == "edited_by_clinician":
+            return True
+    return False
+
+
+def derive_real_decision_pose(state: SessionState, *, bundle: Any = None) -> Optional[EditPose]:
+    """Safely derive ``real_decision_pose`` from verified ReviewGraph approval replay.
+
+    ``decision_pose`` is never stored as its own field in ``.ivnsess.json``.
+    Returns ``state.cad.implant_pose`` iff:
+    (a) ``approved_plan``, ``implant_candidates``, and all upstream artifacts are ``approved``,
+    (b) neither current version has an ``edited_by_clinician`` event after approval and
+        ``implant_candidates`` was approved before ``approved_plan``, and
+    (c) this is NOT a demo draft (``workflow_mode != "demo"``, ``draft_implant_pose is None``).
+    """
+    if state.workflow_mode == "demo":
+        return None
+    pose = state.cad.implant_pose
+    if pose is None or state.cad.draft_implant_pose is not None:
+        return None
+    gate = state.gate
+    if gate.is_intake_blocked or gate.is_preview_mode:
+        return None
+    graph = gate.graph
+    if "approved_plan" not in graph.a or "implant_candidates" not in graph.a:
+        return None
+    if _gate_requires_edit_flags(gate):
+        return None
+    required = {"implant_candidates", "approved_plan"} | set(graph.upstream("approved_plan"))
+    for aid in required:
+        if aid not in graph.a or graph.a[aid].state != "approved":
+            return None
+    cand_idx = _last_approved_index(graph.log, "implant_candidates")
+    plan_idx = _last_approved_index(graph.log, "approved_plan")
+    if cand_idx is None or plan_idx is None or cand_idx >= plan_idx:
+        return None
+    if _has_edit_after_index(graph.log, {"implant_candidates"}, cand_idx):
+        return None
+    if _has_edit_after_index(graph.log, required, plan_idx):
+        return None
+    if (
+        state.data_kind == "SYNTHETIC_PHANTOM"
+        and bundle is not None
+        and getattr(bundle, "selected_implant", None) is not None
+        and not _artifact_current_version_edited(gate, "implant_candidates")
+    ):
+        if not pose.same_as(EditPose.from_pose(bundle.selected_implant)):
+            return None
+    return pose
+
+
 def _decode(raw: Any, path: Path) -> SessionState:
     try:
-        s = _fields(raw, ("format", "version", "frame", *(f.name for f in fields(SessionState))), "session")
-        if s["format"] != SESSION_FORMAT or type(s["version"]) is not int or s["version"] != SESSION_VERSION:
+        if not isinstance(raw, dict):
+            raise SessionStateError("Metadata phiên phải là một đối tượng JSON.")
+        version = raw.get("version")
+        if type(version) is not int or version not in _SUPPORTED_SESSION_VERSIONS:
+            raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
+        expected_keys = _V1_SESSION_KEYS if version == 1 else _V2_SESSION_KEYS
+        s = _fields(raw, expected_keys, "session")
+        if s["format"] != SESSION_FORMAT:
             raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
         if type(s["frame"]) is not str or s["frame"] != "CBCT_LPS" or type(s["data_kind"]) is not str or s["data_kind"] not in DATA_KINDS:
             raise SessionStateError("Hệ tọa độ hoặc loại dữ liệu không hợp lệ.")
+        workflow_mode = "audit"
+        if version == 2:
+            wf = s["workflow_mode"]
+            if type(wf) is not str or wf not in SESSION_WORKFLOW_MODES:
+                raise SessionStateError("Chế độ quy trình trong phiên ca không hợp lệ.")
+            workflow_mode = wf
         digest = s["bundle_manifest_sha256"]
         if type(digest) is not str or re.fullmatch(r"\A[0-9a-f]{64}\Z", digest) is None:
             raise SessionStateError("Thiếu SHA-256 manifest của bundle.")
-        gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"])
+        gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"], version=version)
+        if workflow_mode == "patient_consultation" and not gate.can_enter_patient_mode():
+            raise SessionStateError("Chế độ tư vấn bệnh nhân chỉ hợp lệ khi toàn bộ chuỗi đã được duyệt.")
         if _gate_requires_edit_flags(gate) and (not cad.user_edited or not cad.requires_doctor_confirmation):
             raise SessionStateError("Phiên có chỉnh sửa của bác sĩ nhưng thiếu cờ xác nhận CAD.")
-        _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
+        _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path, version=version)
         if s["data_kind"] == CLINIC_DATA_KIND:
             clean = deepcopy(s)
             inferred_kind = _clinic_metadata(clean)
@@ -565,6 +889,8 @@ def _decode(raw: Any, path: Path) -> SessionState:
                 cad = replace(cad, implant_pose=upgraded_pose)
         if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
             raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
+        if "anatomy_sinus" not in gate.graph.a and cad.sinus_points_lps:
+            raise SessionStateError("Phiên ca này không có bước phân đoạn xoang hàm trên.")
         site = _fdi(s["site_fdi"])
         actor = s["real_fdi_confirmed_by"]
         if actor is not None:
@@ -574,7 +900,7 @@ def _decode(raw: Any, path: Path) -> SessionState:
                 raise SessionStateError("Xác nhận FDI không khớp hồ sơ.")
         return SessionState(
             _identifier(s["case_id"]), s["data_kind"], s["bundle_ref"], gate, cad,
-            _integer(s["current_step"], 1, len(STEPS)), site, actor, digest,
+            _integer(s["current_step"], 1, len(STEPS)), site, actor, digest, workflow_mode,
         )
     except SessionStateError:
         raise
@@ -582,13 +908,58 @@ def _decode(raw: Any, path: Path) -> SessionState:
         raise SessionStateError("Dữ liệu phiên ca không hợp lệ.") from exc
 
 
-def _encode_cad(cad: CADState) -> dict:
-    raw = asdict(cad)
-    if cad.implant_pose is not None:
-        if not isinstance(cad.implant_pose, EditPose):
-            raise SessionStateError("Tư thế implant phải là EditPose hợp lệ.")
-        raw["implant_pose"]["implant_kind"] = cad.implant_pose.implant_kind
+def _encode_pose(pose: Any) -> dict:
+    if not isinstance(pose, EditPose):
+        raise SessionStateError("Tư thế implant phải là EditPose hợp lệ.")
+    raw = asdict(pose)
+    raw["implant_kind"] = pose.implant_kind
     return raw
+
+
+def _encode_multi_implant_drafts(rows: Any) -> list:
+    items = _sequence(rows)
+    if len(items) > MAX_MULTI_IMPLANT_DRAFTS:
+        raise SessionStateError("Danh sách trụ đa-implant vượt quá giới hạn cho phép.")
+    encoded = []
+    for item in items:
+        fdi, pose, kit_ref, sleeve_ref = _sequence(item, 4)
+        encoded.append({
+            "fdi": fdi,
+            "pose": _encode_pose(pose),
+            "kit_ref": kit_ref,
+            "sleeve_ref": sleeve_ref,
+        })
+    return encoded
+
+
+def _encode_sinus_points(points: Any) -> dict:
+    out: dict[str, Any] = {kind: None for kind in _SINUS_POINT_KINDS}
+    seen: set[str] = set()
+    for item in _sequence(points):
+        kind, pt = _sequence(item, 2)
+        if type(kind) is not str or kind not in out or kind in seen:
+            raise SessionStateError("Loại mốc xoang không hợp lệ hoặc bị trùng.")
+        seen.add(kind)
+        out[kind] = list(_vector(pt, 3))
+    return out
+
+
+def _encode_cad(cad: CADState) -> dict:
+    return {
+        "implant_pose": None if cad.implant_pose is None else _encode_pose(cad.implant_pose),
+        "canal_points_lps": cad.canal_points_lps,
+        "canal_radius_mm": cad.canal_radius_mm,
+        "registration_matrix_lps": cad.registration_matrix_lps,
+        "registration_mesh_index": cad.registration_mesh_index,
+        "registration_landmarks_lps": cad.registration_landmarks_lps,
+        "guide_windows": [asdict(w) for w in cad.guide_windows],
+        "user_edited": cad.user_edited,
+        "requires_doctor_confirmation": cad.requires_doctor_confirmation,
+        "draft_implant_pose": None if cad.draft_implant_pose is None else _encode_pose(cad.draft_implant_pose),
+        "multi_implant_drafts": _encode_multi_implant_drafts(cad.multi_implant_drafts),
+        "sinus_points_lps": _encode_sinus_points(cad.sinus_points_lps),
+        "guide_ui_options": None if cad.guide_ui_options is None else deepcopy(cad.guide_ui_options),
+    }
 
 
 def _encode(state: SessionState) -> dict:
@@ -599,6 +970,7 @@ def _encode(state: SessionState) -> dict:
         "current_step": state.current_step, "site_fdi": state.site_fdi,
         "real_fdi_confirmed_by": state.real_fdi_confirmed_by,
         "bundle_manifest_sha256": state.bundle_manifest_sha256,
+        "workflow_mode": state.workflow_mode,
     }
 
 
@@ -673,12 +1045,17 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
     """Load and verify the referenced bundle before changing the live Slicer session."""
     try:
         sess_path = Path(path)
+        sample_key = _parse_sample_ref(state.bundle_ref) if state.data_kind != CLINIC_DATA_KIND else None
         root = _bundle_root(state.data_kind, state.bundle_ref, state.case_id, state.gate.pathway, sess_path)
         manifest_path = root / "manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise SessionStateError("Manifest bundle không hợp lệ.")
-        if state.data_kind != CLINIC_DATA_KIND and not manifest_path.resolve().is_relative_to(sess_path.parent.resolve()):
-            raise SessionStateError("Manifest bundle nằm ngoài thư mục phiên.")
+        if state.data_kind != CLINIC_DATA_KIND and sample_key is None:
+            if not manifest_path.resolve().is_relative_to(sess_path.parent.resolve()):
+                raise SessionStateError("Manifest bundle nằm ngoài thư mục phiên.")
+        elif sample_key is not None:
+            if not manifest_path.resolve().is_relative_to(root.resolve()):
+                raise SessionStateError("Manifest ca mẫu nằm ngoài thư mục ca mẫu.")
         manifest_bytes = manifest_path.read_bytes()
         if hashlib.sha256(manifest_bytes).hexdigest() != state.bundle_manifest_sha256:
             raise SessionStateError("Manifest bundle đã thay đổi hoặc không khớp phiên.")
@@ -719,6 +1096,8 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
             state.case_id, state.data_kind, state.gate.pathway
         ):
             raise SessionStateError("Bundle không khớp mã ca, loại dữ liệu hoặc workflow.")
+        if sample_key is not None and str(getattr(bundle, "case_key", "")).lower() != sample_key:
+            raise SessionStateError("Ca mẫu không khớp tham chiếu phiên.")
         mesh_index = state.cad.registration_mesh_index
         mesh_count = 1 if state.data_kind == "SYNTHETIC_PHANTOM" else len(bundle.meshes)
         if mesh_index is not None and mesh_index >= mesh_count:
