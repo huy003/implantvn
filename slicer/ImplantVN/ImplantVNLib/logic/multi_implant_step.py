@@ -50,7 +50,7 @@ DEFAULT_BRIDGE_BIOMECHANICS_PRESET = (
     / "presets"
     / "bridge_biomechanics_ivn.json"
 )
-_BRIDGE_PRESET_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_BRIDGE_PRESET_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _BRIDGE_PRESET_TOP_KEYS = frozenset({
     "preset_id",
     "preset_source",
