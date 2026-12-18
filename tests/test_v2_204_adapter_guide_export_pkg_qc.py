@@ -650,9 +650,16 @@ def test_adapter_stepped_seat_uses_seat_diameter_without_adding_bore_gap(opening
     seg_len = float(np.linalg.norm(np.asarray(bom0.exit_lps) - np.asarray(bom0.entry_lps)))
     assert bom0.sleeve_height_mm == pytest.approx(seg_len, abs=1e-12)
 
-    # Document & verify engine fail-closed behavior on deep counterbore step (r_chan = 1.60 < r_seat - thr = 2.75):
-    # V2-156's extended through-cylinder clearance check (guide_export_package_qc.py:3087-3131) flags the narrower
-    # lower drill channel as SLEEVE_BORE_MISSING_OR_OBSTRUCTED (not an adapter bug; engine is frozen).
+    assert bundle["has_stepped_seat_engine_unsupported"] is False
+    assert bundle["stepped_seat_engine_unsupported_sleeves"] == (False,)
+    assert bundle["overall_status"] == "PASS"
+    assert bundle["adapter_reasons"] == ()
+    assert bundle["effective_failure_reasons"] == ()
+
+    # P1-1 Option (a): Deep BSR stepped seat (6.2 / 3.2 mm -> r_chan = 1.60 < r_seat - thr = 2.75):
+    # Raw frozen V2-156 qc is kept untouched, while the adapter detects engine incompatibility and
+    # downgrades the effective verdict to UNKNOWN + STEPPED_SEAT_ENGINE_UNSUPPORTED (NEVER displaying
+    # misleading FAIL / SLEEVE_BORE_MISSING_OR_OBSTRUCTED / "khớp 0 trên 1 ống").
     deep_seat = SleeveSeatSpec(6.20, 3.20, opening_side, 3.50)
     r_lo_d, r_hi_d = (1.60, 3.10) if opening_side == "coronal" else (3.10, 1.60)
     vd, fd = _make_stepped_bore_cylinder_mesh(
@@ -678,10 +685,125 @@ def test_adapter_stepped_seat_uses_seat_diameter_without_adding_bore_gap(opening
         preview_only=False,
     )
     b_deep = pkg_step.evaluate_guide_result_export_package_qc(res_deep)
+    # Raw engine qc preserved untouched
     assert b_deep["qc"].is_watertight_manifold is True
     assert b_deep["qc"].per_sleeve[0].expected_bore_radius_mm == pytest.approx(3.10, abs=1e-12)
     assert b_deep["qc"].status == "FAIL"
-    assert "SLEEVE_BORE_MISSING_OR_OBSTRUCTED" in b_deep["qc"].failure_reasons
+    assert b_deep["qc"].failure_reasons == ("SLEEVE_BORE_MISSING_OR_OBSTRUCTED",)
+    # Effective chairside verdict downgraded cleanly to UNKNOWN
+    assert b_deep["has_stepped_seat_engine_unsupported"] is True
+    assert b_deep["stepped_seat_engine_unsupported_sleeves"] == (True,)
+    assert b_deep["overall_status"] == "UNKNOWN"
+    assert b_deep["adapter_reasons"] == ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)
+    assert b_deep["effective_failure_reasons"] == ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)
+
+    txt_deep = pkg_step.format_guide_export_package_qc_status(b_deep)
+    lines_deep = txt_deep.splitlines()
+    assert len(lines_deep) == 3
+    assert "[BẢN XUẤT]: UNKNOWN" in lines_deep[0]
+    assert "FAIL" not in lines_deep[0]
+    assert "STEPPED_SEAT_ENGINE_UNSUPPORTED" in lines_deep[1]
+    assert "SLEEVE_BORE_MISSING_OR_OBSTRUCTED" not in txt_deep
+    assert "khớp 0 trên 1 ống" not in txt_deep
+    assert (
+        "máng hốc bậc thang: engine V2-156 chỉ mô hình lỗ trụ đơn nên không đánh giá lỗ bậc thang "
+        "(dùng QC khít ống dẫn V2-107)"
+    ) in lines_deep[2]
+    assert "/" not in txt_deep and "\\" not in txt_deep
+    for line in lines_deep:
+        validate_clean_identifier(
+            line,
+            field_name="stepped_status_line",
+            ascii_only=False,
+            max_len=1024,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+
+
+def test_adapter_stepped_seat_preserves_fail_on_real_defects_and_tamper_guards():
+    # Production BSR stepped seat (6.2 / 3.2 mm, shoulder 3.0, height 8.0) on BOTH preview and export
+    seat_bsr = SleeveSeatSpec(6.20, 3.20, "coronal", 3.0)
+    v_bsr, f_bsr = _make_stepped_bore_cylinder_mesh(
+        r_lower=1.60, r_upper=3.10, r_out=5.80, z_shoulder=3.0, height=8.0
+    )
+    cfg_bsr = [
+        {
+            "inner_diameter_mm": 3.0,
+            "outer_diameter_mm": 6.95,
+            "height_mm": 8.0,
+            "offset_mm": 4.0,
+            "axis_lps": (0.0, 0.0, -1.0),
+            "bottom_center_lps": (0.0, 0.0, 0.0),
+            "platform_lps": (0.0, 0.0, -4.0),
+            "seat": seat_bsr,
+        }
+    ]
+
+    # 1. Preview profile (0.38 mm, max_bore_err=0.75 -> 1.60 < 3.10 - 0.75 = 2.35): also UNKNOWN, not FAIL
+    res_prev = _make_synthetic_guide_result(v_bsr, f_bsr, sleeves_cfg=cfg_bsr, spacing_mm=0.38, preview_only=True)
+    b_prev = pkg_step.evaluate_guide_result_export_package_qc(res_prev)
+    assert b_prev["has_stepped_seat_engine_unsupported"] is True
+    assert b_prev["overall_status"] == "UNKNOWN"
+    assert b_prev["effective_failure_reasons"] == ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)
+    txt_prev = pkg_step.format_guide_export_package_qc_status(b_prev)
+    assert "[XEM TRƯỚC NHÁP]: UNKNOWN" in txt_prev
+    assert "SLEEVE_BORE_MISSING_OR_OBSTRUCTED" not in txt_prev
+    assert "khớp 0 trên 1 ống" not in txt_prev
+
+    # 2. Stepped seat + REAL embossed label defect -> MUST stay FAIL (never hide real defects!)
+    res_exp = _make_synthetic_guide_result(v_bsr, f_bsr, sleeves_cfg=cfg_bsr, spacing_mm=0.23, preview_only=False)
+    tiny_label = EmbossedGuideLabelSpec("IVN-TINY", 1.0, 0.6, 0.45)  # < min_emboss_char_height_mm (2.0)
+    b_fail_lbl = pkg_step.evaluate_guide_result_export_package_qc(res_exp, embossed_label=tiny_label)
+    assert b_fail_lbl["has_stepped_seat_engine_unsupported"] is True
+    assert b_fail_lbl["overall_status"] == "FAIL"
+    assert b_fail_lbl["adapter_reasons"] == ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)
+    assert b_fail_lbl["effective_failure_reasons"] == (
+        "EMBOSS_CHARACTER_TOO_SMALL",
+        "STEPPED_SEAT_ENGINE_UNSUPPORTED",
+    )
+    txt_lbl = pkg_step.format_guide_export_package_qc_status(b_fail_lbl)
+    assert "[BẢN XUẤT]: FAIL" in txt_lbl
+    assert "EMBOSS_CHARACTER_TOO_SMALL" in txt_lbl
+    assert "STEPPED_SEAT_ENGINE_UNSUPPORTED" in txt_lbl
+    assert "SLEEVE_BORE_MISSING_OR_OBSTRUCTED" not in txt_lbl
+    assert "dùng QC khít ống dẫn V2-107" in txt_lbl
+    for line in txt_lbl.splitlines():
+        validate_clean_identifier(
+            line,
+            field_name="stepped_fail_lbl_line",
+            ascii_only=False,
+            max_len=1024,
+            allow_iso_utc=False,
+            allow_dicom_geometry_keys=False,
+        )
+
+    # 3. Stepped seat + REAL volume/bbox violation (> 80000 mm3 & extent > 140 mm) -> MUST stay FAIL!
+    v_huge, f_huge = _make_stepped_bore_cylinder_mesh(
+        r_lower=1.60, r_upper=3.10, r_out=75.0, z_shoulder=3.0, height=8.0
+    )
+    res_vol = _make_synthetic_guide_result(v_huge, f_huge, sleeves_cfg=cfg_bsr, spacing_mm=0.23, preview_only=False)
+    b_fail_vol = pkg_step.evaluate_guide_result_export_package_qc(res_vol)
+    assert b_fail_vol["has_stepped_seat_engine_unsupported"] is True
+    assert b_fail_vol["overall_status"] == "FAIL"
+    assert "MESH_VOLUME_OUT_OF_RANGE" in b_fail_vol["effective_failure_reasons"]
+    assert "BOUNDING_BOX_EXCEEDED" in b_fail_vol["effective_failure_reasons"]
+    assert "STEPPED_SEAT_ENGINE_UNSUPPORTED" in b_fail_vol["effective_failure_reasons"]
+    assert "SLEEVE_BORE_MISSING_OR_OBSTRUCTED" not in b_fail_vol["effective_failure_reasons"]
+
+    # 4. Tamper-proofing in formatter: inconsistent stepped flags / forged status -> UNKNOWN (QC_UNAVAILABLE)
+    unk = pkg_step.format_guide_export_package_qc_status(None)
+    tampered_cases = [
+        {**b_prev, "overall_status": "PASS"},
+        {**b_prev, "has_stepped_seat_engine_unsupported": False},
+        {**b_prev, "stepped_seat_engine_unsupported_sleeves": (False,)},
+        {**b_prev, "stepped_seat_engine_unsupported_sleeves": (True, True)},
+        {**b_prev, "adapter_reasons": ()},
+        {**b_prev, "effective_failure_reasons": ()},
+        {**b_fail_lbl, "overall_status": "UNKNOWN", "effective_failure_reasons": ("STEPPED_SEAT_ENGINE_UNSUPPORTED",)},
+    ]
+    for bad in tampered_cases:
+        assert pkg_step.format_guide_export_package_qc_status(bad) == unk
 
 
 @pytest.mark.parametrize("opening_side", ["coronal", "apical"])

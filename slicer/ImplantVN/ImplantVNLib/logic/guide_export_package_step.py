@@ -1080,6 +1080,10 @@ _EXPECTED_SEAT_DICT_KEYS: FrozenSet[str] = frozenset(
 )
 _ALLOWED_OPENING_SIDES: FrozenSet[str] = frozenset({"coronal", "apical"})
 _WINDOWS_SYMLINK_REPARSE_TAGS: FrozenSet[int] = frozenset({0xA000000C, 0xA0000003})
+_ADAPTER_REASON_STEPPED_SEAT: str = "STEPPED_SEAT_ENGINE_UNSUPPORTED"
+_ALLOWED_ADAPTER_REASONS: FrozenSet[str] = frozenset({_ADAPTER_REASON_STEPPED_SEAT})
+_ALLOWED_EFFECTIVE_REASONS: FrozenSet[str] = _ALLOWED_REASONS | _ALLOWED_ADAPTER_REASONS
+_ALLOWED_EFFECTIVE_STATUSES: FrozenSet[str] = frozenset({"PASS", "FAIL", "UNKNOWN"})
 
 _UNKNOWN_EXPORT_PKG_STATUS: str = (
     "QC gói xuất STL máng và danh mục ống dẫn (BOM): UNKNOWN (QC_UNAVAILABLE) · "
@@ -1693,6 +1697,7 @@ def evaluate_guide_result_export_package_qc(
     trim_mm = max(preset.min_axial_end_trim_mm, preset.axial_end_trim_voxels * spacing_mm)
     bom_entries: List[GuideSleeveBomEntry] = []
     catalog_ref_sources: List[str] = []
+    stepped_seat_unsupported_flags: List[bool] = []
 
     for idx in range(n_sleeves_gp):
         s_md = sleeves_md[idx]
@@ -1718,8 +1723,9 @@ def evaluate_guide_result_export_package_qc(
         bottom_arr = _coerce_adapter_vec3(s_md.get("bottom_center_lps"))
 
         seat_info = _cross_check_export_seat(seats_guide[idx], seats_gp[idx])
+        is_stepped_unsupported = False
         if seat_info is not None:
-            seat_d, _chan_d, opening, shoulder = seat_info
+            seat_d, chan_d, opening, shoulder = seat_info
             if shoulder > height_mm:
                 raise GuideExportPackageStepError("guide_export_package_qc: SHOULDER_OUTSIDE_SLEEVE_HEIGHT")
             if opening == "coronal":
@@ -1729,6 +1735,12 @@ def evaluate_guide_result_export_package_qc(
                 z0 = trim_mm
                 z1 = shoulder - trim_mm
             expected_bore_r = 0.5 * seat_d
+            # Frozen V2-156 runs an extended through-cylinder clearance check at
+            # radius min(r_min, exp_r - max_bore_radius_error_mm) beyond the slab.
+            # When the narrower stepped drill channel intrudes inside that envelope,
+            # V2-156 cannot model the stepped bore.
+            if 0.5 * chan_d < expected_bore_r - thresholds.max_bore_radius_error_mm:
+                is_stepped_unsupported = True
         else:
             z0 = trim_mm
             z1 = height_mm - trim_mm
@@ -1736,6 +1748,7 @@ def evaluate_guide_result_export_package_qc(
                 expected_bore_r = 0.5 * float(_BORE_DIAMETER_MM(inner_d, bore_gap_mm))
             except Exception:
                 raise GuideExportPackageStepError("guide_export_package_qc: INVALID_PLAIN_BORE_DIAMETER") from None
+        stepped_seat_unsupported_flags.append(is_stepped_unsupported)
 
         slab_h = z1 - z0
         if (
@@ -1799,9 +1812,26 @@ def evaluate_guide_result_export_package_qc(
 
     diag = guide_export_package_diagnostics(qc, case_tag=clean_case_tag, review_graph=review_graph)
     has_unspecified_sleeve_ref = any(src == "unspecified_fallback" for src in catalog_ref_sources)
+    stepped_flags_tuple = tuple(stepped_seat_unsupported_flags)
+    has_stepped_seat_engine_unsupported = any(stepped_flags_tuple)
+    other_bore_obstructed = any(
+        (not row["bore_open_and_unobstructed"]) and (not is_stepped)
+        for row, is_stepped in zip(diag["per_sleeve"], stepped_flags_tuple)
+    )
+    overall_status, adapter_reasons, effective_failure_reasons = _compute_effective_export_pkg_verdict(
+        diag["status"],
+        tuple(diag["failure_reasons"]),
+        has_stepped_seat_engine_unsupported=has_stepped_seat_engine_unsupported,
+        other_bore_obstructed=other_bore_obstructed,
+    )
     return {
         "qc": qc,
         "diagnostics": diag,
+        "overall_status": overall_status,
+        "adapter_reasons": adapter_reasons,
+        "effective_failure_reasons": effective_failure_reasons,
+        "has_stepped_seat_engine_unsupported": has_stepped_seat_engine_unsupported,
+        "stepped_seat_engine_unsupported_sleeves": stepped_flags_tuple,
         "profile": profile_name,
         "preset_id": preset.preset_id,
         "preset_source": preset.preset_source,
@@ -1816,6 +1846,35 @@ def evaluate_guide_result_export_package_qc(
     }
 
 
+def _compute_effective_export_pkg_verdict(
+    raw_status: str,
+    raw_reasons: Tuple[str, ...],
+    *,
+    has_stepped_seat_engine_unsupported: bool,
+    other_bore_obstructed: bool,
+) -> Tuple[str, Tuple[str, ...], Tuple[str, ...]]:
+    """Compute effective chairside ``(overall_status, adapter_reasons, effective_failure_reasons)``.
+
+    Preserves raw ``qc`` untouched while preventing misleading ``FAIL`` /
+    ``SLEEVE_BORE_MISSING_OR_OBSTRUCTED`` verdicts on stepped-seat guides whose narrower
+    drill channel is incompatible with frozen V2-156's single-cylinder clearance model.
+    Real non-bore defects (topology, float32, volume, bbox, embossed label, bore radius
+    mismatch) or genuinely obstructed non-stepped bores ALWAYS keep ``overall_status == "FAIL"``.
+    """
+    if not has_stepped_seat_engine_unsupported:
+        return raw_status, (), raw_reasons
+
+    adapter_reasons: Tuple[str, ...] = (_ADAPTER_REASON_STEPPED_SEAT,)
+    if raw_status == "FAIL":
+        if other_bore_obstructed:
+            return "FAIL", adapter_reasons, raw_reasons + adapter_reasons
+        non_bore_reasons = tuple(r for r in raw_reasons if r != "SLEEVE_BORE_MISSING_OR_OBSTRUCTED")
+        if not non_bore_reasons:
+            return "UNKNOWN", adapter_reasons, adapter_reasons
+        return "FAIL", adapter_reasons, non_bore_reasons + adapter_reasons
+    return "UNKNOWN", adapter_reasons, adapter_reasons
+
+
 def format_guide_export_package_qc_status(
     bundle: Optional[_Mapping[str, Any]],
     *,
@@ -1824,9 +1883,10 @@ def format_guide_export_package_qc_status(
     """Format a 3-line Vietnamese chairside status for Step 7 export-package & BOM QC.
 
     - Zero forward slashes and zero hex digests in prose (``manifest_sha256`` stays only in bundle dict).
-    - Discloses unverified printer calibration, un-carved nominal embossed tag, and any
-      ``UNSPECIFIED-SLEEVE`` fallback.
-    - Fails closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error.
+    - Discloses unverified printer calibration, un-carved nominal embossed tag, any
+      ``UNSPECIFIED-SLEEVE`` fallback, and stepped-seat V2-156 single-cylinder limitation.
+    - Re-verifies consistency between raw diagnostics and effective adapter verdict; fails
+      closed to a static zero-echo ``UNKNOWN (QC_UNAVAILABLE)`` line on any error or tampering.
     """
     if bundle is None or error_code is not None or not isinstance(bundle, _Mapping):
         return _UNKNOWN_EXPORT_PKG_STATUS
@@ -1838,6 +1898,11 @@ def format_guide_export_package_qc_status(
     printer_cal = bundle.get("printer_calibration_verified")
     label_carved = bundle.get("embossed_label_carved_in_mesh")
     has_unspec = bundle.get("has_unspecified_sleeve_ref")
+    has_stepped = bundle.get("has_stepped_seat_engine_unsupported")
+    stepped_flags = bundle.get("stepped_seat_engine_unsupported_sleeves")
+    overall_status = bundle.get("overall_status")
+    adapter_reasons = bundle.get("adapter_reasons")
+    effective_reasons = bundle.get("effective_failure_reasons")
 
     if (
         type(diag) is not dict
@@ -1848,6 +1913,15 @@ def format_guide_export_package_qc_status(
         or printer_cal is not False
         or type(label_carved) is not bool
         or type(has_unspec) is not bool
+        or type(has_stepped) is not bool
+        or type(stepped_flags) is not tuple
+        or any(type(f) is not bool for f in stepped_flags)
+        or type(overall_status) is not str
+        or overall_status not in _ALLOWED_EFFECTIVE_STATUSES
+        or type(adapter_reasons) is not tuple
+        or any(type(r) is not str or r not in _ALLOWED_ADAPTER_REASONS for r in adapter_reasons)
+        or type(effective_reasons) is not tuple
+        or any(type(r) is not str or r not in _ALLOWED_EFFECTIVE_REASONS for r in effective_reasons)
     ):
         return _UNKNOWN_EXPORT_PKG_STATUS
 
@@ -1856,19 +1930,20 @@ def format_guide_export_package_qc_status(
     except GuideExportPackageStepError:
         return _UNKNOWN_EXPORT_PKG_STATUS
 
-    status = diag.get("status")
-    if type(status) is not str or status not in ("PASS", "FAIL"):
+    raw_status = diag.get("status")
+    if type(raw_status) is not str or raw_status not in ("PASS", "FAIL"):
         return _UNKNOWN_EXPORT_PKG_STATUS
 
-    reasons = diag.get("failure_reasons")
-    if not isinstance(reasons, (list, tuple)) or any(
-        type(r) is not str or r not in _ALLOWED_REASONS for r in reasons
+    raw_reasons = diag.get("failure_reasons")
+    if not isinstance(raw_reasons, (list, tuple)) or any(
+        type(r) is not str or r not in _ALLOWED_REASONS for r in raw_reasons
     ):
         return _UNKNOWN_EXPORT_PKG_STATUS
 
     f32_sec = diag.get("stl_float32")
     metrics = diag.get("metrics")
-    if type(f32_sec) is not dict or type(metrics) is not dict:
+    per_sleeve = diag.get("per_sleeve")
+    if type(f32_sec) is not dict or type(metrics) is not dict or type(per_sleeve) is not list:
         return _UNKNOWN_EXPORT_PKG_STATUS
 
     f32_safe = f32_sec.get("safe")
@@ -1882,23 +1957,55 @@ def format_guide_export_package_qc_status(
         or n_bom < 0
         or n_open < 0
         or n_open > n_bom
+        or len(stepped_flags) != n_bom
+        or len(per_sleeve) != n_bom
+        or any(stepped_flags) is not has_stepped
     ):
         return _UNKNOWN_EXPORT_PKG_STATUS
     if max_err is not None and (type(max_err) is not float or not _math_isfinite(max_err) or max_err < 0.0):
         return _UNKNOWN_EXPORT_PKG_STATUS
 
+    other_bore_obstructed = False
+    for row, is_stepped in zip(per_sleeve, stepped_flags):
+        if type(row) is not dict:
+            return _UNKNOWN_EXPORT_PKG_STATUS
+        row_open = row.get("bore_open_and_unobstructed")
+        if type(row_open) is not bool:
+            return _UNKNOWN_EXPORT_PKG_STATUS
+        if (not row_open) and (not is_stepped):
+            other_bore_obstructed = True
+
+    exp_overall, exp_adapter_reasons, exp_eff_reasons = _compute_effective_export_pkg_verdict(
+        raw_status,
+        tuple(raw_reasons),
+        has_stepped_seat_engine_unsupported=has_stepped,
+        other_bore_obstructed=other_bore_obstructed,
+    )
+    if (
+        overall_status != exp_overall
+        or adapter_reasons != exp_adapter_reasons
+        or effective_reasons != exp_eff_reasons
+    ):
+        return _UNKNOWN_EXPORT_PKG_STATUS
+
     badge = "XEM TRƯỚC NHÁP" if profile == "preview" else "BẢN XUẤT"
     line1 = (
-        f"QC gói xuất STL máng và danh mục ống dẫn (BOM) [{badge}]: {status} · "
+        f"QC gói xuất STL máng và danh mục ống dẫn (BOM) [{badge}]: {overall_status} · "
         f"ESTIMATED · draft_ai · nguồn {preset_source} · cần bác sĩ xác nhận"
     )
     f32_txt = "ĐẠT" if f32_safe else "KHÔNG ĐẠT"
-    err_txt = "—" if max_err is None else f"{max_err:.3f} mm"
-    reasons_suffix = f" · Lý do: {', '.join(reasons)}" if reasons else ""
-    line2 = (
-        f"Lượng tử hóa STL float32: {f32_txt} · Lỗ ống dẫn BOM: khớp {n_open} trên {n_bom} ống · "
-        f"Sai số bán kính lỗ tối đa: {err_txt}{reasons_suffix}"
-    )
+    reasons_suffix = f" · Lý do: {', '.join(effective_reasons)}" if effective_reasons else ""
+    if has_stepped and not other_bore_obstructed:
+        line2 = (
+            f"Lượng tử hóa STL float32: {f32_txt} · "
+            f"Lỗ ống dẫn BOM: chưa đánh giá được trên lỗ bậc thang ({n_bom} ống){reasons_suffix}"
+        )
+    else:
+        err_txt = "—" if max_err is None else f"{max_err:.3f} mm"
+        line2 = (
+            f"Lượng tử hóa STL float32: {f32_txt} · Lỗ ống dẫn BOM: khớp {n_open} trên {n_bom} ống · "
+            f"Sai số bán kính lỗ tối đa: {err_txt}{reasons_suffix}"
+        )
 
     notes: List[str] = [
         "CHƯA hiệu chuẩn máy in và độ co nhựa in 3D (printer_calibration_verified=False)"
@@ -1907,6 +2014,11 @@ def format_guide_export_package_qc_status(
         notes.append("nhãn khắc nổi là thông số danh định chưa khắc hình học lên lưới")
     if has_unspec:
         notes.append("mã danh mục ống dẫn chưa được khai báo (UNSPECIFIED-SLEEVE)")
+    if has_stepped:
+        notes.append(
+            "máng hốc bậc thang: engine V2-156 chỉ mô hình lỗ trụ đơn nên không đánh giá lỗ bậc thang "
+            "(dùng QC khít ống dẫn V2-107)"
+        )
     line3 = f"Cảnh báo chưa kiểm chứng: {'; '.join(notes)} — cần bác sĩ xác nhận."
 
     for line in (line1, line2, line3):
