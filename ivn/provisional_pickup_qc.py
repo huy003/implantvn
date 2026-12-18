@@ -15,7 +15,8 @@ at the boundary so float64 pose-transform rounding cannot admit a horizontal axi
 3. Continuous 3D rim-worst-case opposing occlusal plane clearance, accounting for tilted top/base
    cylinder rim overhang ``outer_radius_mm * ||axis x occlusal_up||``.
 4. Conservative surrounding conversion-denture acrylic/PMMA buccolingual wall thickness lower bound
-   accounting for cylinder radius and coronal buccolingual projection
+   accounting for cylinder radius, the base's buccolingual offset from the prosthesis midline
+   (``base_buccolingual_offset_mm``, default 0.0) and coronal buccolingual projection
    ``trimmed_height_mm * |dot(axis, labial_dir_perp)|`` against orthogonalized ``labial_dir_perp``.
 5. Conservative 3D capsule-envelope pairwise cylinder-to-cylinder clearance (exact segment-to-segment
    distance over ``[0, trimmed_height_mm]`` minus the sum of outer radii) across every cylinder pair.
@@ -574,6 +575,10 @@ class PickupCylinderSpec:
     trimmed_height_mm: float
     retention_groove_count: int
     labial_dir_lps: Tuple[float, float, float]
+    # Distance of the cylinder base centre from the prosthesis buccolingual midline
+    # (measured along the orthogonalized labial direction). Default 0.0 keeps the
+    # historical "base sits on the midline" model for every existing caller.
+    base_buccolingual_offset_mm: float = 0.0
 
     def __post_init__(self) -> None:
         clean_site = _clean_id(self.site_id, "site_id")
@@ -589,6 +594,13 @@ class PickupCylinderSpec:
         grooves = _coerce_nonneg_int(self.retention_groove_count, "retention_groove_count", max_val=_MAX_GROOVES)
         lab_v = _coerce_vec3(self.labial_dir_lps, "labial_dir_lps", max_abs=None)
         _unit_vec3(lab_v, "labial_dir_lps")
+        offset = _coerce_finite_float(
+            self.base_buccolingual_offset_mm,
+            "base_buccolingual_offset_mm",
+            allow_negative=False,
+            allow_zero=True,
+            max_abs=_MAX_LENGTH_MM,
+        )
 
         object.__setattr__(self, "site_id", clean_site)
         object.__setattr__(self, "base_center_lps", base_v)
@@ -597,6 +609,7 @@ class PickupCylinderSpec:
         object.__setattr__(self, "trimmed_height_mm", ht)
         object.__setattr__(self, "retention_groove_count", grooves)
         object.__setattr__(self, "labial_dir_lps", lab_v)
+        object.__setattr__(self, "base_buccolingual_offset_mm", offset)
         PickupCylinderSpec.validate(self)
 
     def validate(self) -> None:
@@ -627,6 +640,9 @@ class PickupCylinderSpec:
 
         lab_v = _check_strict_float_tuple3(d["labial_dir_lps"], "labial_dir_lps", max_abs=None)
         _unit_vec3(lab_v, "labial_dir_lps")
+        off = d["base_buccolingual_offset_mm"]
+        if type(off) is not float or not math.isfinite(off) or off < 0.0 or off > _MAX_LENGTH_MM:
+            raise ProvisionalPickupQCError("base_buccolingual_offset_mm: INVALID_NONNEG_FLOAT")
 
 
 @dataclass(frozen=True)
@@ -871,6 +887,7 @@ def _compute_pickup_metrics(
         # 4. Conservative surrounding conversion-denture acrylic/PMMA wall thickness lower bound.
         acrylic_wall = (
             half_width
+            - cyl.base_buccolingual_offset_mm
             - cyl.outer_radius_mm
             - cyl.trimmed_height_mm * abs(_dot3(u_axis, u_labial_perp))
         )

@@ -79,8 +79,26 @@ class IrrigationDrillStackupError(ValueError):
 
 
 def _boundary_tol(threshold: float) -> float:
-    """Roundoff for projected geometry only. Signed clearance uses strict comparisons."""
+    """Scale-aware roundoff slack applied symmetrically to every threshold comparison."""
     return 1.0e-12 * max(1.0, abs(threshold))
+
+
+# Absolute slack of the physical upper bound on the remaining collar wall.
+_WALL_REMAINING_BOUND_SLACK_MM = 1.0e-9
+
+
+def _wall_remaining_upper_bound_mm(
+    sleeve_inner_radius_mm: float, sleeve_outer_radius_mm: float, sleeve_length_mm: float
+) -> float:
+    """Largest physically possible remaining wall around the vent.
+
+    ``sleeve_wall_remaining_mm`` is the sleeve/guide *collar* wall left around
+    the vent: it may be the radial wall (outer - inner) or an axial collar
+    ligament. A collar cannot retain more material than the sleeve body
+    itself, so the claim is bounded by the larger of the radial wall and the
+    sleeve length. Anything above is an impossible caller claim.
+    """
+    return max(sleeve_outer_radius_mm - sleeve_inner_radius_mm, sleeve_length_mm)
 
 
 def _reject_glued_f06(
@@ -355,6 +373,10 @@ class SleeveIrrigationVentSpec:
         sleeve_len = _scaled_norm3(sleeve_vec)
         if sleeve_len < _MIN_SLEEVE_LEN_MM:
             raise IrrigationDrillStackupError("sleeve_coronal_lps and sleeve_apical_lps are degenerate")
+        if self.sleeve_wall_remaining_mm > (
+            _wall_remaining_upper_bound_mm(r_in, r_out, sleeve_len) + _WALL_REMAINING_BOUND_SLACK_MM
+        ):
+            raise IrrigationDrillStackupError("sleeve_wall_remaining_mm exceeds the physical sleeve/collar wall")
         u_drill = _scaled_unit_vec3(sleeve_vec, "sleeve_axis")
         crest_delta = _sub3(p_crest, p_api)
         if _radial_distance(crest_delta, u_drill) > 1.0e-9:
@@ -632,14 +654,18 @@ def _evaluate_failure_reasons(
             or (raw_vent_height_mm > 0.0 and effective_vent_height_mm <= 1.0e-12)
         ):
             reasons.append("IRRIGATION_VENT_MISALIGNED_FROM_CREST")
-        if sleeve_wall_remaining_mm < thresholds.min_sleeve_wall_around_vent_mm:
+        if sleeve_wall_remaining_mm < thresholds.min_sleeve_wall_around_vent_mm - _tol(thresholds.min_sleeve_wall_around_vent_mm):
             reasons.append("SLEEVE_WALL_WEAKENED_BY_VENT")
 
     if stop_mismatch:
         reasons.append("DRILL_STOP_PLAN_MISMATCH")
-    if cumulative_axial_overshoot_linear_mm > thresholds.max_cumulative_axial_overshoot_mm:
+    if cumulative_axial_overshoot_linear_mm > (
+        thresholds.max_cumulative_axial_overshoot_mm + _tol(thresholds.max_cumulative_axial_overshoot_mm)
+    ):
         reasons.append("CUMULATIVE_OVERSHOOT_EXCEEDED")
-    if worst_case_vital_clearance_mm < thresholds.min_worst_case_vital_clearance_mm:
+    if worst_case_vital_clearance_mm < (
+        thresholds.min_worst_case_vital_clearance_mm - _tol(thresholds.min_worst_case_vital_clearance_mm)
+    ):
         reasons.append("WORST_CASE_VITAL_CLEARANCE_VIOLATION")
     if angular_play_deg > thresholds.max_angular_play_deg + _tol(thresholds.max_angular_play_deg):
         reasons.append("DRILL_ANGULAR_PLAY_EXCEEDED")
@@ -669,6 +695,11 @@ def _compute_irrigation_drill_stackup(
 
     if stackup_spec.guided_sleeve_height_mm > sleeve_len + _tol(sleeve_len):
         raise IrrigationDrillStackupError("Guided height exceeds physical sleeve length")
+    if vent_spec.sleeve_wall_remaining_mm > (
+        _wall_remaining_upper_bound_mm(vent_spec.sleeve_inner_radius_mm, vent_spec.sleeve_outer_radius_mm, sleeve_len)
+        + _WALL_REMAINING_BOUND_SLACK_MM
+    ):
+        raise IrrigationDrillStackupError("sleeve_wall_remaining_mm exceeds the physical sleeve/collar wall")
     cor_to_crest = _dot3(_sub3(p_crest, p_cor), u_drill)
     api_to_crest_axial = _dot3(_sub3(p_crest, p_api), u_drill)
 
