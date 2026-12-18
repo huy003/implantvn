@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "preset_id": "cpr_distortion_qc_ivn_v1",
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "frame": "CBCT_LPS",
+  "units": "mm",
+  "evidence_tier": "ESTIMATED",
+  "review_mode": "draft_ai",
+  "requires_doctor_confirmation": true,
+  "disclaimer_vi": "ESTIMATED — Kiểm định biến dạng độ cong và độ xiên lát cắt toàn cảnh tái tạo cong CPR NHÁP nghiên cứu do ImplantVN ước lượng (KHÔNG phải ngưỡng lâm sàng đã duyệt); KHÔNG dùng ảnh CPR để đo bề rộng xương thực tế khi chưa đối chiếu lát cắt vuông góc; bắt buộc bác sĩ kiểm tra và xác nhận. RESEARCH ONLY.",
+  "assumptions": {
+    "assumed_half_slab_width_mm": 8.0,
+    "assumed_slice_thickness_mm": 1.0
+  },
+  "parameters": {
+    "min_caustic_safety_ratio": 1.25,
+    "max_arch_kink_angle_deg": 25.0,
+    "max_out_of_plane_deviation_mm": 1.5,
+    "max_slice_obliquity_deg": 15.0,
+    "max_width_exaggeration_pct": 5.0,
+    "max_segment_length_ratio": 2.5,
+    "min_total_arch_length_mm": 30.0
+  }
+}
